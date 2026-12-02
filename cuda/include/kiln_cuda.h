@@ -1,0 +1,306 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    int32_t device_id;
+    int32_t compute_major;
+    int32_t compute_minor;
+    uint64_t total_vram_bytes;
+    uint64_t free_vram_bytes;
+    char name[128];
+} KilnGpuInfo;
+
+// Page encodings for the 8 full-attention visits (page_size = 16 tokens)
+enum KilnKvEncoding {
+    KILN_KV_FP8_EXACT = 0,          // Full FP8 E4M3 per visit
+    KILN_KV_LOOP_RESIDUAL_INT2 = 1, // Pass-2 FP8 anchor + rotated INT2 residuals for Pass 0/1
+    KILN_KV_LOOP_ANCHOR_SHARED = 2, // Pass 0/1 reuse Pass-2 FP8 anchor directly
+};
+
+// Constants matching Inkling 2 Mini
+#define KILN_PAGE_TOKENS 16
+#define KILN_HEAD_DIM 128
+#define KILN_KV_HEADS 8
+#define KILN_Q_HEADS 24
+#define KILN_REL_LEN 16
+#define KILN_REL_EXTENT 1024
+#define KILN_CONV_LEN 4
+#define KILN_CONV_RING 16
+
+// ---- Device, Stream, & Memory (device.cu) ----
+int32_t kiln_cuda_device_count(void);
+int32_t kiln_cuda_init(int32_t device_id, KilnGpuInfo* out_info);
+int32_t kiln_cuda_mem_info(int32_t device_id, uint64_t* out_free, uint64_t* out_total);
+
+int32_t kiln_cuda_stream_create(void** out_stream);
+int32_t kiln_cuda_stream_destroy(void* stream);
+int32_t kiln_cuda_stream_sync(void* stream);
+
+int32_t kiln_cuda_malloc(void** out_ptr, size_t bytes);
+int32_t kiln_cuda_free(void* ptr);
+int32_t kiln_cuda_malloc_pinned(void** out_ptr, size_t bytes);
+int32_t kiln_cuda_free_pinned(void* ptr);
+int32_t kiln_cuda_memset_async(void* ptr, int32_t value, size_t bytes, void* stream);
+int32_t kiln_cuda_memcpy_h2d_async(void* dst, const void* src, size_t bytes, void* stream);
+int32_t kiln_cuda_memcpy_d2h_async(void* dst, const void* src, size_t bytes, void* stream);
+int32_t kiln_cuda_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream);
+const char* kiln_cuda_last_error(void);
+
+int32_t kiln_cuda_vec_add_f32(const float* a, const float* b, float* out, int32_t n, void* stream);
+
+// ---- Dense & Embedding Kernels (dense_gemv.cu) ----
+
+// Embed token_ids[rows] from BF16 table [vocab, n_embd], apply RMSNorm(weight, eps) -> out[rows, n_embd]
+int32_t kiln_embed_rmsnorm_bf16(
+    const uint16_t* embed_bf16,
+    const float* norm_w,
+    const int32_t* token_ids,
+    float* out_f32,
+    int32_t rows,
+    int32_t n_embd,
+    float eps,
+    void* stream
+);
+
+// Weighted RMSNorm: out[r, c] = x[r, c] * rsqrt(mean(x^2) + eps) * w[c]
+int32_t kiln_rmsnorm_f32(
+    const float* x,
+    const float* w,
+    float* out,
+    int32_t rows,
+    int32_t dim,
+    float eps,
+    void* stream
+);
+
+// Q8_0 matrix [out_dim, in_dim] * x_f32[rows, in_dim] -> out_f32[rows, out_dim]
+int32_t kiln_q8_0_gemm_f32(
+    const void* w_q8_0,
+    const float* x_f32,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
+
+// BF16 matrix [out_dim, in_dim] * x_f32[rows, in_dim] -> out_f32[rows, out_dim]
+int32_t kiln_bf16_gemm_f32(
+    const uint16_t* w_bf16,
+    const float* x_f32,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
+
+// F32 matrix [out_dim, in_dim] * x_f32[rows, in_dim] -> out_f32[rows, out_dim]
+int32_t kiln_f32_gemm_f32(
+    const float* w_f32,
+    const float* x_f32,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
+
+// ---- Inkling 2 Architectural Ops (inkling_ops.cu) ----
+
+// Block-attention residual mix:
+// states[0..n_states-1] each [rows, dim]; queries[n_queries, dim]
+// out[q * out_stride + r * dim ..]
+int32_t kiln_attnres_mix(
+    const float* const* state_ptrs_host, // host array of n_states device pointers (up to 6)
+    int32_t n_states,
+    const float* queries,
+    int32_t n_queries,
+    int32_t rows,
+    int32_t dim,
+    float eps,
+    float* out,
+    int64_t out_stride,
+    void* stream
+);
+
+// Gated loop controller:
+// pair = [rms(dest) | rms(msg)] -> z = down @ pair -> g = gain @ z, f = forget @ z
+// out = (1 - tanh(f)) * dest + tanh(g) * msg
+int32_t kiln_ctrl_pair_norm(
+    const float* dest,
+    const float* msg,
+    float* pair_out, // [rows, 2 * dim]
+    int32_t rows,
+    int32_t dim,
+    float eps,
+    void* stream
+);
+
+int32_t kiln_ctrl_blend(
+    const float* dest,
+    const float* msg,
+    const float* gain_out,   // [rows, dim]
+    const float* forget_out, // [rows, dim]
+    float* out,              // [rows, dim] (may alias dest)
+    int32_t rows,
+    int32_t dim,
+    void* stream
+);
+
+// Attention prep + KV cache store (supports BOTH SWA ring and Paged Full-Attention FP8 pool!):
+// If is_full == 0: writes into swa_k_ring / swa_v_ring at pos % swa_cap.
+// If is_full == 1: writes into fp8_page_pool at page_ids[pos / 16], full_visit_idx, slot (pos % 16).
+int32_t kiln_attn_prep_and_store(
+    const float* yq,         // [rows, 3072]
+    const float* yr,         // [rows, 384]
+    const float* yk,         // [rows, 1024]
+    const float* yv,         // [rows, 1024]
+    const float* yk_taps,    // [rows, 32] (NULL if !is_full)
+    const float* yv_taps,    // [rows, 32] (NULL if !is_full)
+    const float* k_conv_w,   // [1024, 4]
+    const float* v_conv_w,   // [1024, 4]
+    const float* q_clip_w,   // [24, 128]
+    const float* r_clip_w,   // [24, 16]
+    float* k_ring,           // [16, 1024]
+    float* v_ring,           // [16, 1024]
+    const int32_t* pos,      // [rows]
+    int32_t rows,
+    int32_t is_full,
+    float qk_clip,
+    float rel_clip,
+    float log_floor,
+    float log_alpha,
+    float eps,
+    // SWA target (used when is_full == 0)
+    uint8_t* swa_k_fp8,      // [swa_cap, 8, 128]
+    uint8_t* swa_v_fp8,      // [swa_cap, 8, 128]
+    int32_t swa_cap,
+    // Paged Full target (used when is_full == 1)
+    uint8_t* fp8_page_pool,  // [num_pages, 8_full_visits, 2_kv, 16_tok, 8_heads, 128]
+    const uint32_t* page_ids,// [max_pages] device ptr
+    int32_t full_visit_idx,  // 0..7
+    // Outputs
+    float* q_out,            // [rows, 24, 128]
+    float* r_out,            // [rows, 24, 16]
+    void* stream
+);
+
+// Post-sublayer 4-tap short conv + ring update + optional residual add:
+// out = (conv(x, taps, ring) + x) * rsqrt(5) + (add_resid ? resid : 0)
+int32_t kiln_post_conv_resid(
+    const float* x,          // [rows, dim]
+    const float* taps,       // [dim, 4]
+    float* ring,             // [16, dim]
+    const float* resid,      // [rows, dim] or NULL
+    const int32_t* pos,      // [rows]
+    float* out,              // [rows, dim]
+    int32_t rows,
+    int32_t dim,
+    void* stream
+);
+
+// Logit softcapping: out[i] = cap * tanh(x[i] / cap)
+int32_t kiln_logit_softcap_f32(float* logits, int32_t n, float cap, void* stream);
+
+// ---- Attention & Cross-Loop ResidualQuant Kernels (attention.cu) ----
+
+// SWA ring attention + fused sigmoid(gate) -> out[rows, 3072]
+int32_t kiln_swa_attn_f32(
+    const float* q,          // [rows, 24, 128]
+    const float* r,          // [rows, 24, 16]
+    const float* sink,       // [rows, 24]
+    const float* gate,       // [rows, 3072]
+    const float* rel_table,  // [16, 1024]
+    const uint8_t* k_ring_fp8, // [swa_cap, 8, 128]
+    const uint8_t* v_ring_fp8, // [swa_cap, 8, 128]
+    const int32_t* pos,      // [rows]
+    int32_t rows,
+    int32_t swa_cap,
+    int32_t window,
+    float* out,              // [rows, 3072]
+    void* stream
+);
+
+// Paged full-attention decode supporting mixed Fp8Exact + LoopResidualInt2 + LoopAnchorShared pages!
+// fp8_page_pool layout: [page_id][8 full visits][2 (K=0,V=1)][16 tokens][8 kv_heads][128] (E4M3, 256 KiB/page)
+// res2_page_pool layout: [res2_page_id][4 looped non-anchor visits][2 (K=0,V=1)][16 tokens][8 kv_heads]
+//   where each 128-dim vector = 32 bytes packed INT2 + 4 bytes FP16(alpha) + FP16(scale) = 36 bytes!
+int32_t kiln_paged_full_attn_f32(
+    const float* q,                // [rows, 24, 128]
+    const float* r,                // [rows, 24, 16]
+    const float* sink,             // [rows, 24]
+    const float* gate,             // [rows, 3072]
+    const float* rel_table,        // [16, 1024]
+    const uint8_t* fp8_page_pool,
+    const uint8_t* res2_page_pool, // may be NULL if no pages use LoopResidualInt2
+    const uint32_t* page_ids,      // [num_pages] physical page index in fp8_page_pool
+    const uint32_t* res2_page_ids, // [num_pages] physical page index in res2_page_pool (or UINT32_MAX)
+    const uint8_t* page_encodings, // [num_pages] KilnKvEncoding
+    const int32_t* pos,            // [rows]
+    int32_t rows,
+    int32_t full_visit_idx,        // 0..7
+    int32_t anchor_visit_idx,      // pass-2 visit idx (5 or 6) or -1
+    int32_t res_slot_idx,          // 0..3 for looped non-anchor visits, or -1
+    float* out,                    // [rows, 3072]
+    void* stream
+);
+
+// Cross-loop ResidualQuant compactor:
+// Compresses a single 16-token page's 4 non-anchor looped visits (full visits 1,2,3,4 -> L11p0, L17p0, L11p1, L17p1)
+// relative to their Pass-2 FP8 anchors (full visits 5,6 -> L11p2, L17p2) using Walsh-Hadamard rotation + LS scale + INT2.
+int32_t kiln_residual_compact_page(
+    const uint8_t* fp8_page_pool,
+    uint32_t src_fp8_page_id,
+    uint8_t* res2_page_pool,
+    uint32_t dst_res2_page_id,
+    void* stream
+);
+
+// ---- MoE Routing & Live RSI Overlay Dispatch (moe_overlay.cu) ----
+
+// Sigmoid router + exp_probs_b top-k selection + normalized weights * weight_scale
+int32_t kiln_moe_route_sigmoid(
+    const float* logits,     // [rows, n_expert]
+    const float* bias,       // [n_expert]
+    int32_t* out_ids,        // [rows, k]
+    float* out_weights,      // [rows, k]
+    int32_t rows,
+    int32_t n_expert,
+    int32_t k,
+    float weight_scale,
+    void* stream
+);
+
+// MoE Top-K expert forward using per-layer device pointer table `expert_ptrs[128]` (live RSI overlay!)
+// Supports quant_type == 40 (NVFP4: 36B blocks + 16B FP32 {s_gate, s_up, s_down, 0} tail)
+// and quant_type == 8 (Q8_0: 34B blocks).
+// Computes exact softcapped SwiGLU:
+//   h = gate_softcap * tanh(g / gate_softcap) * sigmoid(g) * up_softcap * tanh(u / up_softcap)
+// and accumulates weighted sum over k experts into out_f32[rows, n_embd].
+int32_t kiln_moe_forward_overlay(
+    const float* x_f32,            // [rows, n_embd]
+    const int32_t* expert_ids,     // [rows, k]
+    const float* expert_weights,   // [rows, k]
+    const uint64_t* expert_ptrs,   // [n_expert] device array of device pointers (from active RSI overlay!)
+    float* scratch_gu,             // [rows * k * n_ff] FP32 scratch for hidden h
+    float* out_f32,                // [rows, n_embd]
+    int32_t rows,
+    int32_t n_embd,
+    int32_t n_ff,
+    int32_t k,
+    int32_t quant_type,            // 40 = NVFP4, 8 = Q8_0
+    float gate_softcap,
+    float up_softcap,
+    void* stream
+);
+
+#ifdef __cplusplus
+}
+#endif

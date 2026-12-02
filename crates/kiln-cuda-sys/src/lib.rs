@@ -1,0 +1,736 @@
+//! Safe RAII Rust wrappers over `kiln_cuda.h` (CUDA 13.0 / SM 12.0 Blackwell).
+
+use std::ffi::{c_char, c_void, CStr};
+use std::ptr::NonNull;
+use thiserror::Error;
+
+pub const KILN_PAGE_TOKENS: usize = 16;
+pub const KILN_HEAD_DIM: usize = 128;
+pub const KILN_KV_HEADS: usize = 8;
+pub const KILN_Q_HEADS: usize = 24;
+pub const KILN_FULL_VISITS: usize = 8;
+pub const KILN_RES_VISITS: usize = 4;
+pub const KILN_RES_VEC_BYTES: usize = 36;
+
+/// Bytes per 16-token full-attention page in FP8 (`8 visits * 2 (K,V) * 16 tok * 8 heads * 128`).
+pub const KILN_FP8_PAGE_BYTES: usize =
+    KILN_FULL_VISITS * 2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM; // 262,144 B (256 KiB)
+
+/// Bytes per 16-token ResidualQuant INT2 page (`4 non-anchor visits * 2 (K,V) * 16 tok * 8 heads * 36 B`).
+pub const KILN_RES2_PAGE_BYTES: usize =
+    KILN_RES_VISITS * 2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_RES_VEC_BYTES; // 36,864 B (36 KiB)
+
+#[derive(Debug, Error)]
+pub enum CudaError {
+    #[error("CUDA error ({code}): {message}")]
+    Runtime { code: i32, message: String },
+    #[error("buffer size mismatch: expected {expected} bytes, got {actual}")]
+    SizeMismatch { expected: usize, actual: usize },
+}
+
+pub type Result<T> = std::result::Result<T, CudaError>;
+
+#[repr(C)]
+#[derive(Debug, Clone)]
+pub struct RawGpuInfo {
+    pub device_id: i32,
+    pub compute_major: i32,
+    pub compute_minor: i32,
+    pub total_vram_bytes: u64,
+    pub free_vram_bytes: u64,
+    pub name: [c_char; 128],
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuInfo {
+    pub device_id: i32,
+    pub compute_major: i32,
+    pub compute_minor: i32,
+    pub total_vram_bytes: u64,
+    pub free_vram_bytes: u64,
+    pub name: String,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KilnKvEncoding {
+    Fp8Exact = 0,
+    LoopResidualInt2 = 1,
+    LoopAnchorShared = 2,
+}
+
+pub mod ffi {
+    use super::*;
+    extern "C" {
+        pub fn kiln_cuda_device_count() -> i32;
+        pub fn kiln_cuda_init(device_id: i32, out_info: *mut RawGpuInfo) -> i32;
+        pub fn kiln_cuda_mem_info(device_id: i32, out_free: *mut u64, out_total: *mut u64) -> i32;
+
+        pub fn kiln_cuda_stream_create(out_stream: *mut *mut c_void) -> i32;
+        pub fn kiln_cuda_stream_destroy(stream: *mut c_void) -> i32;
+        pub fn kiln_cuda_stream_sync(stream: *mut c_void) -> i32;
+
+        pub fn kiln_cuda_malloc(out_ptr: *mut *mut c_void, bytes: usize) -> i32;
+        pub fn kiln_cuda_free(ptr: *mut c_void) -> i32;
+        pub fn kiln_cuda_malloc_pinned(out_ptr: *mut *mut c_void, bytes: usize) -> i32;
+        pub fn kiln_cuda_free_pinned(ptr: *mut c_void) -> i32;
+        pub fn kiln_cuda_memset_async(ptr: *mut c_void, value: i32, bytes: usize, stream: *mut c_void) -> i32;
+        pub fn kiln_cuda_memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
+        pub fn kiln_cuda_memcpy_d2h_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
+        pub fn kiln_cuda_memcpy_d2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
+
+        pub fn kiln_cuda_last_error() -> *const c_char;
+        pub fn kiln_cuda_vec_add_f32(a: *const f32, b: *const f32, out: *mut f32, n: i32, stream: *mut c_void) -> i32;
+
+        // Dense & Embedding
+        pub fn kiln_embed_rmsnorm_bf16(
+            embed_bf16: *const u16,
+            norm_w: *const f32,
+            token_ids: *const i32,
+            out_f32: *mut f32,
+            rows: i32,
+            n_embd: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_rmsnorm_f32(
+            x: *const f32,
+            w: *const f32,
+            out: *mut f32,
+            rows: i32,
+            dim: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_q8_0_gemm_f32(
+            w_q8_0: *const c_void,
+            x_f32: *const f32,
+            out_f32: *mut f32,
+            rows: i32,
+            out_dim: i32,
+            in_dim: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_bf16_gemm_f32(
+            w_bf16: *const u16,
+            x_f32: *const f32,
+            out_f32: *mut f32,
+            rows: i32,
+            out_dim: i32,
+            in_dim: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_f32_gemm_f32(
+            w_f32: *const f32,
+            x_f32: *const f32,
+            out_f32: *mut f32,
+            rows: i32,
+            out_dim: i32,
+            in_dim: i32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        // Inkling 2 ops
+        pub fn kiln_attnres_mix(
+            state_ptrs_host: *const *const f32,
+            n_states: i32,
+            queries: *const f32,
+            n_queries: i32,
+            rows: i32,
+            dim: i32,
+            eps: f32,
+            out: *mut f32,
+            out_stride: i64,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_ctrl_pair_norm(
+            dest: *const f32,
+            msg: *const f32,
+            pair_out: *mut f32,
+            rows: i32,
+            dim: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_ctrl_blend(
+            dest: *const f32,
+            msg: *const f32,
+            gain_out: *const f32,
+            forget_out: *const f32,
+            out: *mut f32,
+            rows: i32,
+            dim: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_attn_prep_and_store(
+            yq: *const f32,
+            yr: *const f32,
+            yk: *const f32,
+            yv: *const f32,
+            yk_taps: *const f32,
+            yv_taps: *const f32,
+            k_conv_w: *const f32,
+            v_conv_w: *const f32,
+            q_clip_w: *const f32,
+            r_clip_w: *const f32,
+            k_ring: *mut f32,
+            v_ring: *mut f32,
+            pos: *const i32,
+            rows: i32,
+            is_full: i32,
+            qk_clip: f32,
+            rel_clip: f32,
+            log_floor: f32,
+            log_alpha: f32,
+            eps: f32,
+            swa_k_fp8: *mut u8,
+            swa_v_fp8: *mut u8,
+            swa_cap: i32,
+            fp8_page_pool: *mut u8,
+            page_ids: *const u32,
+            full_visit_idx: i32,
+            q_out: *mut f32,
+            r_out: *mut f32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_post_conv_resid(
+            x: *const f32,
+            taps: *const f32,
+            ring: *mut f32,
+            resid: *const f32,
+            pos: *const i32,
+            out: *mut f32,
+            rows: i32,
+            dim: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_logit_softcap_f32(logits: *mut f32, n: i32, cap: f32, stream: *mut c_void) -> i32;
+
+        // Attention & Cross-Loop ResidualQuant
+        pub fn kiln_swa_attn_f32(
+            q: *const f32,
+            r: *const f32,
+            sink: *const f32,
+            gate: *const f32,
+            rel_table: *const f32,
+            k_ring_fp8: *const u8,
+            v_ring_fp8: *const u8,
+            pos: *const i32,
+            rows: i32,
+            swa_cap: i32,
+            window: i32,
+            out: *mut f32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_paged_full_attn_f32(
+            q: *const f32,
+            r: *const f32,
+            sink: *const f32,
+            gate: *const f32,
+            rel_table: *const f32,
+            fp8_page_pool: *const u8,
+            res2_page_pool: *const u8,
+            page_ids: *const u32,
+            res2_page_ids: *const u32,
+            page_encodings: *const u8,
+            pos: *const i32,
+            rows: i32,
+            full_visit_idx: i32,
+            anchor_visit_idx: i32,
+            res_slot_idx: i32,
+            out: *mut f32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_residual_compact_page(
+            fp8_page_pool: *const u8,
+            src_fp8_page_id: u32,
+            res2_page_pool: *mut u8,
+            dst_res2_page_id: u32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        // MoE & Overlay Dispatch
+        pub fn kiln_moe_route_sigmoid(
+            logits: *const f32,
+            bias: *const f32,
+            out_ids: *mut i32,
+            out_weights: *mut f32,
+            rows: i32,
+            n_expert: i32,
+            k: i32,
+            weight_scale: f32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_moe_forward_overlay(
+            x_f32: *const f32,
+            expert_ids: *const i32,
+            expert_weights: *const f32,
+            expert_ptrs: *const u64,
+            scratch_gu: *mut f32,
+            out_f32: *mut f32,
+            rows: i32,
+            n_embd: i32,
+            n_ff: i32,
+            k: i32,
+            quant_type: i32,
+            gate_softcap: f32,
+            up_softcap: f32,
+            stream: *mut c_void,
+        ) -> i32;
+    }
+}
+
+pub fn check(code: i32) -> Result<()> {
+    if code == 0 {
+        return Ok(());
+    }
+    let msg = unsafe {
+        let ptr = ffi::kiln_cuda_last_error();
+        if ptr.is_null() {
+            format!("CUDA error code {code}")
+        } else {
+            let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            if s.is_empty() {
+                format!("CUDA error code {code}")
+            } else {
+                s
+            }
+        }
+    };
+    Err(CudaError::Runtime { code, message: msg })
+}
+
+pub fn device_count() -> Result<i32> {
+    let n = unsafe { ffi::kiln_cuda_device_count() };
+    if n < 0 {
+        check(1)?;
+    }
+    Ok(n)
+}
+
+pub fn init_device(device_id: i32) -> Result<GpuInfo> {
+    let mut raw = RawGpuInfo {
+        device_id: 0,
+        compute_major: 0,
+        compute_minor: 0,
+        total_vram_bytes: 0,
+        free_vram_bytes: 0,
+        name: [0; 128],
+    };
+    check(unsafe { ffi::kiln_cuda_init(device_id, &mut raw) })?;
+    let name = unsafe { CStr::from_ptr(raw.name.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    Ok(GpuInfo {
+        device_id: raw.device_id,
+        compute_major: raw.compute_major,
+        compute_minor: raw.compute_minor,
+        total_vram_bytes: raw.total_vram_bytes,
+        free_vram_bytes: raw.free_vram_bytes,
+        name,
+    })
+}
+
+pub fn mem_info(device_id: i32) -> Result<(u64, u64)> {
+    let mut free = 0u64;
+    let mut total = 0u64;
+    check(unsafe { ffi::kiln_cuda_mem_info(device_id, &mut free, &mut total) })?;
+    Ok((free, total))
+}
+
+pub struct CudaStream {
+    raw: NonNull<c_void>,
+}
+
+unsafe impl Send for CudaStream {}
+unsafe impl Sync for CudaStream {}
+
+impl CudaStream {
+    pub fn new() -> Result<Self> {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        check(unsafe { ffi::kiln_cuda_stream_create(&mut raw) })?;
+        Ok(Self {
+            raw: NonNull::new(raw).expect("non-null cudaStream_t"),
+        })
+    }
+
+    pub fn raw(&self) -> *mut c_void {
+        self.raw.as_ptr()
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        check(unsafe { ffi::kiln_cuda_stream_sync(self.raw.as_ptr()) })
+    }
+}
+
+impl Drop for CudaStream {
+    fn drop(&mut self) {
+        let _ = unsafe { ffi::kiln_cuda_stream_destroy(self.raw.as_ptr()) };
+    }
+}
+
+pub struct DeviceBuf {
+    ptr: NonNull<c_void>,
+    bytes: usize,
+}
+
+unsafe impl Send for DeviceBuf {}
+unsafe impl Sync for DeviceBuf {}
+
+impl DeviceBuf {
+    pub fn alloc(bytes: usize) -> Result<Self> {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        check(unsafe { ffi::kiln_cuda_malloc(&mut raw, bytes) })?;
+        Ok(Self {
+            ptr: NonNull::new(raw).expect("non-null device ptr"),
+            bytes,
+        })
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn as_ptr(&self) -> *const c_void {
+        self.ptr.as_ptr() as *const c_void
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut c_void {
+        self.ptr.as_ptr()
+    }
+
+    pub fn device_addr(&self) -> u64 {
+        self.ptr.as_ptr() as u64
+    }
+
+    pub fn zero_async(&mut self, stream: &CudaStream) -> Result<()> {
+        check(unsafe { ffi::kiln_cuda_memset_async(self.ptr.as_ptr(), 0, self.bytes, stream.raw()) })
+    }
+
+    pub fn copy_from_host_async(&mut self, src: &[u8], stream: &CudaStream) -> Result<()> {
+        if src.len() > self.bytes {
+            return Err(CudaError::SizeMismatch {
+                expected: self.bytes,
+                actual: src.len(),
+            });
+        }
+        check(unsafe {
+            ffi::kiln_cuda_memcpy_h2d_async(
+                self.ptr.as_ptr(),
+                src.as_ptr() as *const c_void,
+                src.len(),
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn copy_to_host_async(&self, dst: &mut [u8], stream: &CudaStream) -> Result<()> {
+        if dst.len() > self.bytes {
+            return Err(CudaError::SizeMismatch {
+                expected: self.bytes,
+                actual: dst.len(),
+            });
+        }
+        check(unsafe {
+            ffi::kiln_cuda_memcpy_d2h_async(
+                dst.as_mut_ptr() as *mut c_void,
+                self.ptr.as_ptr() as *const c_void,
+                dst.len(),
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn copy_from_device_async(&mut self, src: &DeviceBuf, stream: &CudaStream) -> Result<()> {
+        let n = src.bytes.min(self.bytes);
+        check(unsafe {
+            ffi::kiln_cuda_memcpy_d2d_async(
+                self.ptr.as_ptr(),
+                src.ptr.as_ptr() as *const c_void,
+                n,
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn copy_range_h2d_async(&mut self, dst_off: usize, src: &[u8], stream: &CudaStream) -> Result<()> {
+        if dst_off + src.len() > self.bytes {
+            return Err(CudaError::SizeMismatch {
+                expected: self.bytes,
+                actual: dst_off + src.len(),
+            });
+        }
+        check(unsafe {
+            ffi::kiln_cuda_memcpy_h2d_async(
+                (self.ptr.as_ptr() as *mut u8).add(dst_off) as *mut c_void,
+                src.as_ptr() as *const c_void,
+                src.len(),
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn copy_range_d2h_async(&self, src_off: usize, dst: &mut [u8], stream: &CudaStream) -> Result<()> {
+        if src_off + dst.len() > self.bytes {
+            return Err(CudaError::SizeMismatch {
+                expected: self.bytes,
+                actual: src_off + dst.len(),
+            });
+        }
+        check(unsafe {
+            ffi::kiln_cuda_memcpy_d2h_async(
+                dst.as_mut_ptr() as *mut c_void,
+                (self.ptr.as_ptr() as *const u8).add(src_off) as *const c_void,
+                dst.len(),
+                stream.raw(),
+            )
+        })
+    }
+}
+
+impl Drop for DeviceBuf {
+    fn drop(&mut self) {
+        let _ = unsafe { ffi::kiln_cuda_free(self.ptr.as_ptr()) };
+    }
+}
+
+pub struct PinnedBuf {
+    ptr: NonNull<u8>,
+    bytes: usize,
+}
+
+unsafe impl Send for PinnedBuf {}
+unsafe impl Sync for PinnedBuf {}
+
+impl PinnedBuf {
+    pub fn alloc(bytes: usize) -> Result<Self> {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        check(unsafe { ffi::kiln_cuda_malloc_pinned(&mut raw, bytes) })?;
+        Ok(Self {
+            ptr: NonNull::new(raw as *mut u8).expect("non-null pinned ptr"),
+            bytes,
+        })
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.bytes) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.bytes) }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for PinnedBuf {
+    fn drop(&mut self) {
+        let _ = unsafe { ffi::kiln_cuda_free_pinned(self.ptr.as_ptr() as *mut c_void) };
+    }
+}
+
+pub fn vec_add_f32(a: &DeviceBuf, b: &DeviceBuf, out: &mut DeviceBuf, n: usize, stream: &CudaStream) -> Result<()> {
+    check(unsafe {
+        ffi::kiln_cuda_vec_add_f32(
+            a.as_ptr() as *const f32,
+            b.as_ptr() as *const f32,
+            out.as_mut_ptr() as *mut f32,
+            n as i32,
+            stream.raw(),
+        )
+    })
+}
+
+pub fn residual_compact_page(
+    fp8_page_pool: &DeviceBuf,
+    src_fp8_page_id: u32,
+    res2_page_pool: &mut DeviceBuf,
+    dst_res2_page_id: u32,
+    stream: &CudaStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::kiln_residual_compact_page(
+            fp8_page_pool.as_ptr() as *const u8,
+            src_fp8_page_id,
+            res2_page_pool.as_mut_ptr() as *mut u8,
+            dst_res2_page_id,
+            stream.raw(),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f32_as_bytes(s: &[f32]) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) }
+    }
+
+    fn bytes_as_f32(s: &[u8]) -> &[f32] {
+        unsafe { std::slice::from_raw_parts(s.as_ptr() as *const f32, s.len() / 4) }
+    }
+
+    #[test]
+    fn cuda_blackwell_smoke_vec_add() {
+        let info = init_device(0).expect("init_device(0)");
+        assert!(info.compute_major >= 8);
+        let stream = CudaStream::new().unwrap();
+        let a_host: Vec<f32> = (0..1024).map(|i| i as f32 * 0.5).collect();
+        let b_host: Vec<f32> = (0..1024).map(|i| 100.0 - i as f32 * 0.25).collect();
+        let bytes = a_host.len() * 4;
+        let mut a_dev = DeviceBuf::alloc(bytes).unwrap();
+        let mut b_dev = DeviceBuf::alloc(bytes).unwrap();
+        let mut out_dev = DeviceBuf::alloc(bytes).unwrap();
+        a_dev.copy_from_host_async(f32_as_bytes(&a_host), &stream).unwrap();
+        b_dev.copy_from_host_async(f32_as_bytes(&b_host), &stream).unwrap();
+        vec_add_f32(&a_dev, &b_dev, &mut out_dev, a_host.len(), &stream).unwrap();
+        let mut pinned = PinnedBuf::alloc(bytes).unwrap();
+        out_dev.copy_to_host_async(pinned.as_mut_slice(), &stream).unwrap();
+        stream.sync().unwrap();
+        let out = bytes_as_f32(pinned.as_slice());
+        for i in 0..a_host.len() {
+            assert!((out[i] - (a_host[i] + b_host[i])).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn cuda_residual_compact_and_paged_full_attn_parity() {
+        init_device(0).unwrap();
+        let stream = CudaStream::new().unwrap();
+
+        // Build a synthetic 1-page FP8 pool where Pass 0 (visit 1) is highly correlated with Pass 2 (visit 5)
+        // (simulating real cross-loop KV correlation in Inkling 2!).
+        let mut fp8_host = vec![0u8; KILN_FP8_PAGE_BYTES];
+        let visit_stride = 2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
+        let kv_stride = KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
+
+        // Fill visit 5 (L11 pass 2 anchor) and visit 1 (L11 pass 0):
+        // Use realistic ~10% cross-loop drift (e.g., 1.0 -> 1.125, -1.0 -> -0.875) across 128 dims.
+        // E4M3 codes: 0x38=1.0, 0x39=1.125, 0xB8=-1.0, 0xB6=-0.875, 0x34=0.75, 0x35=0.8125, 0xB4=-0.75, 0xB5=-0.8125
+        let anc_pal: [u8; 4] = [0x38, 0xB8, 0x34, 0xB4];
+        let p0_pal: [u8; 4] = [0x39, 0xB6, 0x35, 0xB5];
+        for kv in 0..2 {
+            for t in 0..KILN_PAGE_TOKENS {
+                for h in 0..KILN_KV_HEADS {
+                    for d in 0..KILN_HEAD_DIM {
+                        let off = kv * kv_stride + ((t * KILN_KV_HEADS + h) * KILN_HEAD_DIM + d);
+                        let sel = ((t * 7 + h * 13 + d * 3) ^ (d >> 2)) & 3;
+                        fp8_host[5 * visit_stride + off] = anc_pal[sel];
+                        fp8_host[1 * visit_stride + off] = if (d & 3) == 0 { p0_pal[sel] } else { anc_pal[sel] };
+                    }
+                }
+            }
+        }
+
+        let mut fp8_dev = DeviceBuf::alloc(KILN_FP8_PAGE_BYTES).unwrap();
+        let mut res2_dev = DeviceBuf::alloc(KILN_RES2_PAGE_BYTES).unwrap();
+        fp8_dev.copy_from_host_async(&fp8_host, &stream).unwrap();
+        res2_dev.zero_async(&stream).unwrap();
+
+        // Compact page 0 -> res2 page 0 on GPU via Walsh-Hadamard ResidualQuant
+        residual_compact_page(&fp8_dev, 0, &mut res2_dev, 0, &stream).unwrap();
+
+        // Run Paged Full Attention on visit 1 in BOTH Fp8Exact and LoopResidualInt2 modes and compare outputs!
+        let q_host = vec![0.25f32; KILN_Q_HEADS * KILN_HEAD_DIM];
+        let r_host = vec![0.0f32; KILN_Q_HEADS * 16];
+        let sink_host = vec![0.0f32; KILN_Q_HEADS];
+        let gate_host = vec![1.0f32; KILN_Q_HEADS * KILN_HEAD_DIM];
+        let rel_host = vec![0.0f32; 16 * 1024];
+        let pos_host = [15i32];
+        let page_ids_host = [0u32];
+        let res2_ids_host = [0u32];
+        let enc_exact = [KilnKvEncoding::Fp8Exact as u8];
+        let enc_res2 = [KilnKvEncoding::LoopResidualInt2 as u8];
+
+        let mut q_dev = DeviceBuf::alloc(q_host.len() * 4).unwrap();
+        let mut r_dev = DeviceBuf::alloc(r_host.len() * 4).unwrap();
+        let mut sink_dev = DeviceBuf::alloc(sink_host.len() * 4).unwrap();
+        let mut gate_dev = DeviceBuf::alloc(gate_host.len() * 4).unwrap();
+        let mut rel_dev = DeviceBuf::alloc(rel_host.len() * 4).unwrap();
+        let mut pos_dev = DeviceBuf::alloc(4).unwrap();
+        let mut pids_dev = DeviceBuf::alloc(4).unwrap();
+        let mut rids_dev = DeviceBuf::alloc(4).unwrap();
+        let mut enc_dev = DeviceBuf::alloc(1).unwrap();
+        let mut out_exact_dev = DeviceBuf::alloc(KILN_Q_HEADS * KILN_HEAD_DIM * 4).unwrap();
+        let mut out_res2_dev = DeviceBuf::alloc(KILN_Q_HEADS * KILN_HEAD_DIM * 4).unwrap();
+
+        q_dev.copy_from_host_async(f32_as_bytes(&q_host), &stream).unwrap();
+        r_dev.copy_from_host_async(f32_as_bytes(&r_host), &stream).unwrap();
+        sink_dev.copy_from_host_async(f32_as_bytes(&sink_host), &stream).unwrap();
+        gate_dev.copy_from_host_async(f32_as_bytes(&gate_host), &stream).unwrap();
+        rel_dev.copy_from_host_async(f32_as_bytes(&rel_host), &stream).unwrap();
+        pos_dev.copy_from_host_async(&pos_host[0].to_le_bytes(), &stream).unwrap();
+        pids_dev.copy_from_host_async(&page_ids_host[0].to_le_bytes(), &stream).unwrap();
+        rids_dev.copy_from_host_async(&res2_ids_host[0].to_le_bytes(), &stream).unwrap();
+
+        // Exact FP8 run
+        enc_dev.copy_from_host_async(&enc_exact, &stream).unwrap();
+        check(unsafe {
+            ffi::kiln_paged_full_attn_f32(
+                q_dev.as_ptr() as *const f32,
+                r_dev.as_ptr() as *const f32,
+                sink_dev.as_ptr() as *const f32,
+                gate_dev.as_ptr() as *const f32,
+                rel_dev.as_ptr() as *const f32,
+                fp8_dev.as_ptr() as *const u8,
+                res2_dev.as_ptr() as *const u8,
+                pids_dev.as_ptr() as *const u32,
+                rids_dev.as_ptr() as *const u32,
+                enc_dev.as_ptr() as *const u8,
+                pos_dev.as_ptr() as *const i32,
+                1,
+                1, // full_visit_idx = L11 pass 0
+                5, // anchor_visit_idx = L11 pass 2
+                0, // res_slot_idx = 0
+                out_exact_dev.as_mut_ptr() as *mut f32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+
+        // ResidualQuant INT2 run
+        enc_dev.copy_from_host_async(&enc_res2, &stream).unwrap();
+        check(unsafe {
+            ffi::kiln_paged_full_attn_f32(
+                q_dev.as_ptr() as *const f32,
+                r_dev.as_ptr() as *const f32,
+                sink_dev.as_ptr() as *const f32,
+                gate_dev.as_ptr() as *const f32,
+                rel_dev.as_ptr() as *const f32,
+                fp8_dev.as_ptr() as *const u8,
+                res2_dev.as_ptr() as *const u8,
+                pids_dev.as_ptr() as *const u32,
+                rids_dev.as_ptr() as *const u32,
+                enc_dev.as_ptr() as *const u8,
+                pos_dev.as_ptr() as *const i32,
+                1,
+                1,
+                5,
+                0,
+                out_res2_dev.as_mut_ptr() as *mut f32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+
+        let mut out_exact_bytes = vec![0u8; KILN_Q_HEADS * KILN_HEAD_DIM * 4];
+        let mut out_res2_bytes = vec![0u8; KILN_Q_HEADS * KILN_HEAD_DIM * 4];
+        out_exact_dev.copy_to_host_async(&mut out_exact_bytes, &stream).unwrap();
+        out_res2_dev.copy_to_host_async(&mut out_res2_bytes, &stream).unwrap();
+        stream.sync().unwrap();
+
+        let ex = bytes_as_f32(&out_exact_bytes);
+        let r2 = bytes_as_f32(&out_res2_bytes);
+        let mut mae = 0.0f32;
+        for i in 0..ex.len() {
+            assert!(ex[i].is_finite() && r2[i].is_finite());
+            mae += (ex[i] - r2[i]).abs();
+        }
+        mae /= ex.len() as f32;
+        println!("ResidualQuant INT2 vs FP8 exact attention MAE = {mae:.6}");
+        assert!(mae < 0.015, "ResidualQuant attention MAE too high: {mae}");
+    }
+}

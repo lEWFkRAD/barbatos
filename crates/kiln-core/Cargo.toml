@@ -1,0 +1,17 @@
+[package]
+name = "kiln-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+kiln-cuda-sys = { path = "../kiln-cuda-sys" }
+kiln-kv = { path = "../kiln-kv" }
+kiln-loader = { path = "../kiln-loader" }
+kiln-rsi = { path = "../kiln-rsi" }
+kiln-tir = { path = "../kiln-tir" }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
