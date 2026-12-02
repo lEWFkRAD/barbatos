@@ -1,0 +1,201 @@
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelArch {
+    Inkling2Loop,
+    GlmLoop,
+    CustomLooped,
+}
+
+/// One logical application of a physical layer during a single token forward pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Visit {
+    pub visit_idx: usize,
+    pub layer: usize,
+    pub pass: usize,
+    pub is_swa: bool,
+    /// For full-attention visits (`!is_swa`), the dense index in `0..num_full_visits`.
+    pub full_visit_idx: Option<usize>,
+    /// For looped full-attention visits (`pass < loop_passes - 1`), the `full_visit_idx` of the final pass anchor.
+    pub anchor_full_visit_idx: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoopModelGeometry {
+    pub arch: ModelArch,
+    pub model_name: String,
+    pub n_layers: usize,
+    pub n_embd: usize,
+    pub n_vocab: usize,
+    pub unpadded_vocab: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    pub sliding_window: usize,
+    pub swa_pattern: Vec<bool>,
+    pub rel_len: usize,
+    pub rel_extent: usize,
+    pub conv_len: usize,
+    pub attn_res_block_size: usize,
+    pub qk_clip: f32,
+    pub rel_clip: f32,
+    pub log_floor: f32,
+    pub log_alpha: f32,
+    pub rms_eps: f32,
+    pub n_expert: usize,
+    pub n_expert_used: usize,
+    pub n_ff_exp: usize,
+    pub expert_scale: f32,
+    pub gate_softcap: f32,
+    pub up_softcap: f32,
+    pub logit_softcap: f32,
+    pub loop_start: usize,
+    pub loop_end: usize,
+    pub loop_passes: usize,
+    pub gate_rank: usize,
+    pub context_length: usize,
+    pub image_token_id: Option<i32>,
+    pub visits: Vec<Visit>,
+    pub num_full_visits: usize,
+    pub num_swa_visits: usize,
+}
+
+impl LoopModelGeometry {
+    /// Bytes per token across all full-attention visits in FP8 (E4M3, 1 byte/element, K+V).
+    pub fn full_kv_bytes_per_token_fp8(&self) -> usize {
+        self.num_full_visits * 2 * self.n_head_kv * self.head_dim
+    }
+
+    /// Fixed micro-state bytes per slot for all SWA rings + short-conv rings.
+    pub fn micro_state_bytes_per_slot_fp8(&self, max_decode_rows: usize) -> usize {
+        let swa_cells = self.sliding_window + max_decode_rows;
+        let swa_bytes = self.num_swa_visits * swa_cells * 2 * self.n_head_kv * self.head_dim;
+        // 4 conv rings per visit (k_ring[16][1024], v_ring[16][1024], a_ring[16][n_embd], m_ring[16][n_embd]) in f32
+        let kv_dim = self.n_head_kv * self.head_dim;
+        let conv_ring = 16usize;
+        let conv_bytes = self.visits.len() * conv_ring * (2 * kv_dim + 2 * self.n_embd) * 4;
+        swa_bytes + conv_bytes
+    }
+
+    pub fn build_visits(
+        n_layers: usize,
+        loop_start: usize,
+        loop_end: usize,
+        loop_passes: usize,
+        swa_pattern: &[bool],
+    ) -> (Vec<Visit>, usize, usize) {
+        let mut raw = Vec::new();
+        for l in 0..loop_start {
+            raw.push((l, 0usize));
+        }
+        for p in 0..loop_passes {
+            for l in loop_start..loop_end {
+                raw.push((l, p));
+            }
+        }
+        for l in loop_end..n_layers {
+            raw.push((l, 0usize));
+        }
+
+        let mut full_count = 0usize;
+        let mut swa_count = 0usize;
+        let mut visits = Vec::with_capacity(raw.len());
+        let mut last_pass_full_idx = std::collections::HashMap::<usize, usize>::new();
+
+        for (visit_idx, &(layer, pass)) in raw.iter().enumerate() {
+            let is_swa = swa_pattern.get(layer).copied().unwrap_or(true);
+            let full_visit_idx = if is_swa {
+                swa_count += 1;
+                None
+            } else {
+                let idx = full_count;
+                full_count += 1;
+                if layer >= loop_start && layer < loop_end && pass == loop_passes - 1 {
+                    last_pass_full_idx.insert(layer, idx);
+                }
+                Some(idx)
+            };
+            visits.push(Visit {
+                visit_idx,
+                layer,
+                pass,
+                is_swa,
+                full_visit_idx,
+                anchor_full_visit_idx: None,
+            });
+        }
+
+        for v in &mut visits {
+            if !v.is_swa && v.layer >= loop_start && v.layer < loop_end && v.pass < loop_passes - 1 {
+                v.anchor_full_visit_idx = last_pass_full_idx.get(&v.layer).copied();
+            }
+        }
+
+        (visits, full_count, swa_count)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Dflash2Geometry {
+    pub block_count: usize,
+    pub block_size: usize,
+    pub head_count: usize,
+    pub head_count_kv: usize,
+    pub head_dim: usize,
+    pub feed_forward_length: usize,
+    pub sliding_window: usize,
+    pub mask_token_id: u32,
+    pub selector_rank: usize,
+    pub selector_top_k: usize,
+    pub conv_group: usize,
+    pub conv_kernel: usize,
+    pub rope_base: f32,
+    pub rms_eps: f32,
+    pub logit_softcap: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TensorSpec {
+    pub name: String,
+    pub dtype_name: String,
+    pub type_id: i32,
+    pub shape: Vec<u64>,
+    pub section: String,
+    /// Absolute byte offset within the container file.
+    pub file_offset: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ExpertLayerSpec {
+    pub layer: usize,
+    pub gu_type: i32,
+    pub d_type: i32,
+    /// Relative byte offset inside the `experts` section.
+    pub section_offset: u64,
+    /// Absolute byte offset within the container file.
+    pub file_offset: u64,
+    /// Bytes per individual expert blob (128 experts laid out contiguously).
+    pub blob_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TokenizerAssets {
+    pub tokenizer_json: String,
+    pub vocab_json: String,
+    pub merges_txt: String,
+    pub token_type_json: Option<String>,
+    pub chat_template_jinja: String,
+}
+
+pub trait ModelPack: Send + Sync {
+    fn arch(&self) -> ModelArch;
+    fn geometry(&self) -> &LoopModelGeometry;
+    fn dflash2_geometry(&self) -> Option<&Dflash2Geometry>;
+    fn tensor_meta(&self, name: &str) -> Option<&TensorSpec>;
+    fn expert_layer(&self, layer: usize) -> Option<&ExpertLayerSpec>;
+    fn read_tensor_into(&self, name: &str, dst: &mut [u8]) -> Result<()>;
+    fn read_expert_blob_into(&self, layer: usize, expert: usize, dst: &mut [u8]) -> Result<()>;
+    fn tokenizer_assets(&self) -> Result<TokenizerAssets>;
+}
