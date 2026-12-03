@@ -1,4 +1,6 @@
+mod multimodal;
 mod server;
+mod worker_supervisor;
 
 use std::path::PathBuf;
 
@@ -10,6 +12,10 @@ use kiln_core::{
 };
 use kiln_cuda_sys::{CudaStream, KilnKvEncoding, KILN_PAGE_TOKENS};
 use kiln_loader::{BasaltContainer, ChatMessage, ChatTemplateOptions, InklingTokenizer, ModelPack};
+
+use crate::worker_supervisor::{
+    TirWorkerSupervisor, WorkerSupervisorConfig, DEFAULT_TIR_WORKER_SCRIPT,
+};
 
 #[derive(Parser)]
 #[command(name = "kiln", about = "Clean-slate Looped MoE + TIR + RSI Inference Engine")]
@@ -60,6 +66,12 @@ enum Cmd {
         load_dflash2: bool,
         #[arg(long, default_value_t = true)]
         auto_residual_compact: bool,
+        /// Auto-spawn and supervise tir_worker.py if no worker is already running at the socket
+        #[arg(long, default_value_t = false)]
+        auto_spawn_tir_worker: bool,
+        /// Optional custom path to tir_worker.py (used with --auto-spawn-tir-worker)
+        #[arg(long)]
+        tir_worker_script: Option<PathBuf>,
     },
 }
 
@@ -215,17 +227,17 @@ async fn main() -> Result<()> {
 
             let mut pos = prompt_ids.len();
             let mut generated = Vec::with_capacity(max_tokens);
+            let mut next_id = sample_token(&logits, temperature);
             let t_dec = std::time::Instant::now();
             for step in 0..max_tokens {
-                let next_id = sample_token(&logits, temperature);
                 generated.push(next_id);
                 if next_id == tok.eos_token_id {
                     break;
                 }
                 if step + 1 < max_tokens {
-                    logits = exec
-                        .forward_chunk(
-                            &[next_id],
+                    if temperature <= 0.0 {
+                        next_id = exec.decode_step_greedy_graph(
+                            next_id,
                             pos,
                             &mut micro,
                             &mut arena,
@@ -234,19 +246,36 @@ async fn main() -> Result<()> {
                             &page_encs,
                             None,
                             LoopScheduleMode::Exact,
-                            true,
-                        )?
-                        .unwrap();
+                        )?;
+                    } else {
+                        logits = exec
+                            .forward_chunk(
+                                &[next_id],
+                                pos,
+                                &mut micro,
+                                &mut arena,
+                                &page_ids,
+                                &res2_ids,
+                                &page_encs,
+                                None,
+                                LoopScheduleMode::Exact,
+                                true,
+                            )?
+                            .unwrap();
+                        next_id = sample_token(&logits, temperature);
+                    }
                     pos += 1;
                 }
             }
             let dec_s = t_dec.elapsed().as_secs_f64();
             let text = tok.decode(&generated, false);
             println!(
-                "Generated {} tok (prefill {:.1} ms, decode {:.1} tok/s): {}",
+                "Generated {} tok (prefill {:.1} ms, decode {:.1} tok/s, cuda_graphs: {} cap / {} replay): {}",
                 generated.len(),
                 prefill_ms,
                 generated.len() as f64 / dec_s.max(1e-6),
+                exec.graph_captures,
+                exec.graph_replays,
                 text
             );
             println!("Token IDs: {:?}", generated);
@@ -261,17 +290,130 @@ async fn main() -> Result<()> {
             nvme_slab_path,
             load_dflash2,
             auto_residual_compact,
+            auto_spawn_tir_worker,
+            tir_worker_script,
         } => {
+            let mut worker_supervisor = if auto_spawn_tir_worker {
+                let script_path = tir_worker_script
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_TIR_WORKER_SCRIPT));
+                let sup = TirWorkerSupervisor::ensure_or_spawn(WorkerSupervisorConfig {
+                    socket_path: tir_worker_socket.clone(),
+                    script_path,
+                    ..WorkerSupervisorConfig::default()
+                })?;
+                Some(sup)
+            } else {
+                None
+            };
+
+            let resolved_worker_socket = worker_supervisor
+                .as_ref()
+                .map(|sup| sup.socket_path().to_path_buf())
+                .or(tir_worker_socket);
+
             let mut cfg = EngineConfig::default_for_model(model);
             cfg.max_context_tokens = max_ctx;
-            cfg.tir_worker_socket = tir_worker_socket;
+            cfg.tir_worker_socket = resolved_worker_socket;
             cfg.tir_kernel_token_file = tir_kernel_token_file;
             cfg.nvme_slab_path = nvme_slab_path;
             cfg.load_dflash2 = load_dflash2;
             cfg.auto_residual_compact = auto_residual_compact;
             let engine = KilnEngine::load(cfg)?;
-            server::serve(engine, &bind).await?;
+            let serve_res = server::serve(engine, &bind).await;
+            if let Some(mut sup) = worker_supervisor.take() {
+                sup.shutdown();
+            }
+            serve_res?;
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_serve_flags_backwards_compatible_with_verify_e2e_live() {
+        let cli = Cli::try_parse_from([
+            "kiln",
+            "serve",
+            "--model",
+            "/tmp/test.basalt",
+            "--bind",
+            "127.0.0.1:8012",
+            "--max-ctx",
+            "32768",
+            "--tir-kernel-token-file",
+            "/tmp/.kiln_kernel_token",
+            "--nvme-slab-path",
+            "/tmp/kv_slab.bin",
+            "--load-dflash2",
+            "--auto-residual-compact",
+        ])
+        .expect("verify_e2e_live.py CLI invocation must parse cleanly");
+
+        match cli.cmd {
+            Cmd::Serve {
+                model,
+                bind,
+                max_ctx,
+                tir_worker_socket,
+                tir_kernel_token_file,
+                nvme_slab_path,
+                load_dflash2,
+                auto_residual_compact,
+                auto_spawn_tir_worker,
+                tir_worker_script,
+            } => {
+                assert_eq!(model, PathBuf::from("/tmp/test.basalt"));
+                assert_eq!(bind, "127.0.0.1:8012");
+                assert_eq!(max_ctx, 32768);
+                assert_eq!(tir_worker_socket, None);
+                assert_eq!(
+                    tir_kernel_token_file,
+                    Some(PathBuf::from("/tmp/.kiln_kernel_token"))
+                );
+                assert_eq!(nvme_slab_path, Some(PathBuf::from("/tmp/kv_slab.bin")));
+                assert!(load_dflash2);
+                assert!(auto_residual_compact);
+                assert!(!auto_spawn_tir_worker);
+                assert_eq!(tir_worker_script, None);
+            }
+            _ => panic!("expected Cmd::Serve"),
+        }
+    }
+
+    #[test]
+    fn cli_serve_accepts_auto_spawn_tir_worker_and_script() {
+        let cli = Cli::try_parse_from([
+            "kiln",
+            "serve",
+            "--model",
+            "/tmp/test.basalt",
+            "--tir-worker-socket",
+            "/tmp/tir.sock",
+            "--auto-spawn-tir-worker",
+            "--tir-worker-script",
+            "/opt/custom/tir_worker.py",
+        ])
+        .expect("auto-spawn flags must parse cleanly");
+
+        match cli.cmd {
+            Cmd::Serve {
+                tir_worker_socket,
+                auto_spawn_tir_worker,
+                tir_worker_script,
+                ..
+            } => {
+                assert_eq!(tir_worker_socket, Some(PathBuf::from("/tmp/tir.sock")));
+                assert!(auto_spawn_tir_worker);
+                assert_eq!(
+                    tir_worker_script,
+                    Some(PathBuf::from("/opt/custom/tir_worker.py"))
+                );
+            }
+            _ => panic!("expected Cmd::Serve"),
         }
     }
 }

@@ -275,12 +275,12 @@ impl InklingTokenizer {
         tools: &[Value],
         opts: &ChatTemplateOptions,
     ) -> Result<String> {
-        let effort_num: f64 = match opts.reasoning_effort.trim() {
-            "none" => 0.0,
+        let effort_num: f64 = match opts.reasoning_effort.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "disabled" | "false" | "" => 0.0,
             "minimal" => 0.1,
             "low" => 0.2,
-            "medium" => 0.7,
-            "high" => 0.9,
+            "medium" | "med" => 0.7,
+            "high" | "on" => 0.9,
             "xhigh" | "max" => 0.99,
             other => other
                 .parse::<f64>()

@@ -81,6 +81,12 @@ pub mod ffi {
 
         pub fn kiln_cuda_last_error() -> *const c_char;
         pub fn kiln_cuda_vec_add_f32(a: *const f32, b: *const f32, out: *mut f32, n: i32, stream: *mut c_void) -> i32;
+        pub fn kiln_argmax_f32(logits: *const f32, out_ids: *mut i32, rows: i32, vocab: i32, stream: *mut c_void) -> i32;
+        pub fn kiln_graph_begin_capture(stream: *mut c_void) -> i32;
+        pub fn kiln_graph_end_capture(stream: *mut c_void, out_exec: *mut *mut c_void) -> i32;
+        pub fn kiln_graph_launch(exec: *mut c_void, stream: *mut c_void) -> i32;
+        pub fn kiln_graph_destroy(exec: *mut c_void) -> i32;
+        pub fn kiln_contrastive_blend_f32(dst_logits: *mut f32, early_logits: *const f32, n: i32, alpha: f32, stream: *mut c_void) -> i32;
 
         // Dense & Embedding
         pub fn kiln_embed_rmsnorm_bf16(
@@ -108,6 +114,32 @@ pub mod ffi {
             out_f32: *mut f32,
             rows: i32,
             out_dim: i32,
+            in_dim: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_quantize_q8_1_f32(
+            x_f32: *const f32,
+            x_q8_1: *mut c_void,
+            rows: i32,
+            in_dim: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_q8_0_gemm_preq_f32(
+            w_q8_0: *const c_void,
+            x_q8_1: *const c_void,
+            out_f32: *mut f32,
+            rows: i32,
+            out_dim: i32,
+            in_dim: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_q8_0_gemm_q4_preq_f32(
+            w0: *const c_void, out0: *mut f32, d0: i32,
+            w1: *const c_void, out1: *mut f32, d1: i32,
+            w2: *const c_void, out2: *mut f32, d2: i32,
+            w3: *const c_void, out3: *mut f32, d3: i32,
+            x_q8_1: *const c_void,
+            rows: i32,
             in_dim: i32,
             stream: *mut c_void,
         ) -> i32;
@@ -160,6 +192,18 @@ pub mod ffi {
             out: *mut f32,
             rows: i32,
             dim: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_ctrl_gain_forget_blend_bf16(
+            dest: *const f32,
+            msg: *const f32,
+            z_f32: *const f32,
+            gain_bf16: *const u16,
+            forget_bf16: *const u16,
+            out: *mut f32,
+            rows: i32,
+            dim: i32,
+            rank: i32,
             stream: *mut c_void,
         ) -> i32;
         pub fn kiln_attn_prep_and_store(
@@ -366,6 +410,37 @@ impl CudaStream {
 impl Drop for CudaStream {
     fn drop(&mut self) {
         let _ = unsafe { ffi::kiln_cuda_stream_destroy(self.raw.as_ptr()) };
+    }
+}
+
+pub struct CudaGraphExec {
+    raw: NonNull<c_void>,
+}
+
+unsafe impl Send for CudaGraphExec {}
+unsafe impl Sync for CudaGraphExec {}
+
+impl CudaGraphExec {
+    pub fn begin_capture(stream: &CudaStream) -> Result<()> {
+        check(unsafe { ffi::kiln_graph_begin_capture(stream.raw()) })
+    }
+
+    pub fn end_capture(stream: &CudaStream) -> Result<Self> {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        check(unsafe { ffi::kiln_graph_end_capture(stream.raw(), &mut raw) })?;
+        Ok(Self {
+            raw: NonNull::new(raw).expect("non-null cudaGraphExec_t"),
+        })
+    }
+
+    pub fn launch(&self, stream: &CudaStream) -> Result<()> {
+        check(unsafe { ffi::kiln_graph_launch(self.raw.as_ptr(), stream.raw()) })
+    }
+}
+
+impl Drop for CudaGraphExec {
+    fn drop(&mut self) {
+        let _ = unsafe { ffi::kiln_graph_destroy(self.raw.as_ptr()) };
     }
 }
 

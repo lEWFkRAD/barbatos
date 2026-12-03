@@ -4,10 +4,11 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use axum::extract::{ConnectInfo, Path, State};
+use axum::http::header::{HeaderName, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -15,22 +16,90 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use kiln_core::{ChatTurnRequest, EngineEvent, KilnEngine, LoopScheduleMode};
-use kiln_loader::ChatMessage;
 use kiln_rsi::OverlayId;
 use kiln_tir::{AuthDecision, TirMode};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
+
+use crate::multimodal::{normalize_messages, FlexibleChatMessage};
+
+const GPU_TEMP_CACHE_TTL: Duration = Duration::from_secs(5);
+const GPU_TEMP_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
+const HEADER_BASALT_SESSION: &str = "x-basalt-session";
+
+#[derive(Clone, Default)]
+pub struct GpuTempCache {
+    inner: Arc<Mutex<Option<(Instant, f64)>>>,
+}
+
+impl GpuTempCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return cached GPU temperature in Celsius (5s TTL), querying `nvidia-smi` on miss and
+    /// falling back to `0.0` if unavailable.
+    pub async fn get_temp_c(&self, device_id: i32) -> f64 {
+        {
+            let guard = self.inner.lock().await;
+            if let Some((ts, temp_c)) = *guard {
+                if ts.elapsed() < GPU_TEMP_CACHE_TTL {
+                    return temp_c;
+                }
+            }
+        }
+
+        let measured = query_gpu_temp_c(device_id).await;
+        let mut guard = self.inner.lock().await;
+        *guard = Some((Instant::now(), measured));
+        measured
+    }
+}
+
+async fn query_gpu_temp_c(device_id: i32) -> f64 {
+    let idx = device_id.max(0).to_string();
+    let fut = tokio::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=temperature.gpu",
+            "--format=csv,noheader,nounits",
+            "-i",
+            &idx,
+        ])
+        .output();
+
+    match tokio::time::timeout(GPU_TEMP_QUERY_TIMEOUT, fut).await {
+        Ok(Ok(output)) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            parse_nvidia_smi_temp(&stdout)
+        }
+        _ => 0.0,
+    }
+}
+
+fn parse_nvidia_smi_temp(stdout: &str) -> f64 {
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .and_then(|line| line.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0)
+}
 
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<KilnEngine>,
+    pub gpu_temp: GpuTempCache,
 }
 
 pub fn build_router(engine: Arc<KilnEngine>) -> Router {
-    let state = AppState { engine };
+    let state = AppState {
+        engine,
+        gpu_temp: GpuTempCache::new(),
+    };
     Router::new()
         // Modesty & OpenAI drop-in endpoints
         .route("/v1/health", get(health))
@@ -57,8 +126,37 @@ pub async fn serve(engine: Arc<KilnEngine>, bind: &str) -> Result<()> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await?;
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {
+            println!("kiln received SIGINT, shutting down gracefully...");
+        }
+        _ = terminate => {
+            println!("kiln received SIGTERM, shutting down gracefully...");
+        }
+    }
 }
 
 fn header_pairs(headers: &HeaderMap) -> Vec<(&str, &str)> {
@@ -66,6 +164,25 @@ fn header_pairs(headers: &HeaderMap) -> Vec<(&str, &str)> {
         .iter()
         .filter_map(|(k, v)| v.to_str().ok().map(|vs| (k.as_str(), vs)))
         .collect()
+}
+
+fn extract_basalt_session(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(HEADER_BASALT_SESSION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn attach_basalt_session_header(mut resp: Response, session: Option<&str>) -> Response {
+    if let Some(sid) = session {
+        if let Ok(val) = HeaderValue::from_str(sid) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static(HEADER_BASALT_SESSION), val);
+        }
+    }
+    resp
 }
 
 fn require_control_auth(
@@ -108,6 +225,7 @@ async fn status(State(st): State<AppState>) -> Json<Value> {
     let (used_mib, total_mib) = st.engine.gpu_vram_mib();
     let kv = st.engine.kv_telemetry();
     let overlays = st.engine.overlays();
+    let temp_c = st.gpu_temp.get_temp_c(st.engine.gpu_info.device_id).await;
     Json(json!({
         "loaded": true,
         "engine": "kiln",
@@ -116,14 +234,14 @@ async fn status(State(st): State<AppState>) -> Json<Value> {
         "ctx": st.engine.max_context_tokens,
         "vram_used_mib": used_mib,
         "vram_total_mib": total_mib,
-        "temp_c": 0.0,
+        "temp_c": temp_c,
         "machine": {
             "gpu": {
                 "name": st.engine.gpu_info.name,
                 "sm": format!("{}.{}", st.engine.gpu_info.compute_major, st.engine.gpu_info.compute_minor),
                 "used_mib": used_mib,
                 "total_mib": total_mib,
-                "temp_c": 0.0,
+                "temp_c": temp_c,
             }
         },
         "kiln": {
@@ -131,6 +249,7 @@ async fn status(State(st): State<AppState>) -> Json<Value> {
             "tir_worker_configured": st.engine.worker_client.is_some(),
             "kv": kv,
             "overlays": overlays,
+            "perf": st.engine.engine_perf_stats(),
         }
     }))
 }
@@ -240,7 +359,7 @@ async fn unload_overlay(
 struct ChatCompletionReq {
     #[serde(default)]
     model: Option<String>,
-    messages: Vec<ChatMessage>,
+    messages: Vec<FlexibleChatMessage>,
     #[serde(default)]
     tools: Vec<Value>,
     #[serde(default)]
@@ -278,6 +397,11 @@ async fn chat_completions(
         AuthDecision::Denied { .. } => (false, TirMode::Off, None, "guest".to_string()),
     };
 
+    let basalt_session = extract_basalt_session(&headers);
+    if let Some(ref sid) = basalt_session {
+        tracing::debug!(session = %sid, stream = req.stream, "handling Modesty chat turn");
+    }
+
     let overlay_tag = headers
         .get("x-kiln-overlay")
         .and_then(|v| v.to_str().ok())
@@ -295,8 +419,10 @@ async fn chat_completions(
         _ => LoopScheduleMode::Exact,
     };
 
+    let messages = normalize_messages(req.messages);
+
     let turn_req = ChatTurnRequest {
-        messages: req.messages,
+        messages,
         tools: req.tools,
         max_tokens: req.max_tokens.unwrap_or(512).min(8192),
         temperature: req.temperature.unwrap_or(0.0),
@@ -306,6 +432,7 @@ async fn chat_completions(
         tier1_authorized,
         cwd,
         scope,
+        session_id: basalt_session.clone(),
         overlay_tag,
         loop_mode,
     };
@@ -330,9 +457,10 @@ async fn chat_completions(
 
     if req.stream {
         let sse_stream = build_sse_stream(rx, req_id, model_id, created);
-        Sse::new(sse_stream)
+        let resp = Sse::new(sse_stream)
             .keep_alive(KeepAlive::default())
-            .into_response()
+            .into_response();
+        attach_basalt_session_header(resp, basalt_session.as_deref())
     } else {
         let mut reasoning = String::new();
         let mut content = String::new();
@@ -380,7 +508,7 @@ async fn chat_completions(
         if !tool_calls.is_empty() {
             msg["tool_calls"] = json!(tool_calls);
         }
-        Json(json!({
+        let resp = Json(json!({
             "id": req_id,
             "object": "chat.completion",
             "created": created,
@@ -392,8 +520,16 @@ async fn chat_completions(
             }],
             "usage": usage,
         }))
-        .into_response()
+        .into_response();
+        attach_basalt_session_header(resp, basalt_session.as_deref())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SseStreamState {
+    Streaming,
+    EmitDoneSentinel,
+    Closed,
 }
 
 fn build_sse_stream(
@@ -402,100 +538,295 @@ fn build_sse_stream(
     model_id: String,
     created: u64,
 ) -> impl Stream<Item = std::result::Result<Event, Infallible>> {
-    stream::unfold((rx, false), move |(mut rx, finished)| {
-        let req_id = req_id.clone();
-        let model_id = model_id.clone();
-        async move {
-            if finished {
-                return None;
-            }
-            match rx.recv().await {
-                Some(EngineEvent::ReasoningDelta(text)) => {
-                    let payload = json!({
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_id,
-                        "choices": [{
-                            "index": 0,
-                            "delta": { "reasoning_content": text },
-                            "finish_reason": Value::Null
-                        }]
-                    });
-                    Some((Ok(Event::default().data(payload.to_string())), (rx, false)))
-                }
-                Some(EngineEvent::ContentDelta(text)) => {
-                    let payload = json!({
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_id,
-                        "choices": [{
-                            "index": 0,
-                            "delta": { "content": text },
-                            "finish_reason": Value::Null
-                        }]
-                    });
-                    Some((Ok(Event::default().data(payload.to_string())), (rx, false)))
-                }
-                Some(EngineEvent::ToolCall(tc)) => {
-                    let payload = json!({
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_id,
-                        "choices": [{
-                            "index": 0,
-                            "delta": { "tool_calls": [tc] },
-                            "finish_reason": Value::Null
-                        }]
-                    });
-                    Some((Ok(Event::default().data(payload.to_string())), (rx, false)))
-                }
-                Some(EngineEvent::Usage {
-                    prompt_tokens,
-                    completion_tokens,
-                    cached_prompt_tokens,
-                    decode_tps,
-                    tir_hops,
-                    kv_rollbacks,
-                    kv_folds,
-                }) => {
-                    let payload = json!({
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_id,
-                        "choices": [],
-                        "usage": {
-                            "prompt_tokens": prompt_tokens,
-                            "completion_tokens": completion_tokens,
-                            "total_tokens": prompt_tokens + completion_tokens,
-                            "prompt_tokens_details": { "cached_tokens": cached_prompt_tokens },
-                            "kiln_decode_tps": decode_tps,
-                            "kiln_tir_hops": tir_hops,
-                            "kiln_kv_rollbacks": kv_rollbacks,
-                            "kiln_kv_folds": kv_folds,
+    stream::unfold(
+        (rx, SseStreamState::Streaming, 0usize),
+        move |(mut rx, state, mut next_tc_idx)| {
+            let req_id = req_id.clone();
+            let model_id = model_id.clone();
+            async move {
+                match state {
+                    SseStreamState::Closed => None,
+                    SseStreamState::EmitDoneSentinel => Some((
+                        Ok(Event::default().data("[DONE]")),
+                        (rx, SseStreamState::Closed, next_tc_idx),
+                    )),
+                    SseStreamState::Streaming => match rx.recv().await {
+                        Some(EngineEvent::ReasoningDelta(text)) => {
+                            let payload = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": { "reasoning_content": text },
+                                    "finish_reason": Value::Null
+                                }]
+                            });
+                            Some((
+                                Ok(Event::default().data(payload.to_string())),
+                                (rx, SseStreamState::Streaming, next_tc_idx),
+                            ))
                         }
-                    });
-                    Some((Ok(Event::default().data(payload.to_string())), (rx, false)))
+                        Some(EngineEvent::ContentDelta(text)) => {
+                            let payload = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": { "content": text },
+                                    "finish_reason": Value::Null
+                                }]
+                            });
+                            Some((
+                                Ok(Event::default().data(payload.to_string())),
+                                (rx, SseStreamState::Streaming, next_tc_idx),
+                            ))
+                        }
+                        Some(EngineEvent::ToolCall(mut tc)) => {
+                            if let Some(obj) = tc.as_object_mut() {
+                                obj.entry("index".to_string()).or_insert_with(|| json!(next_tc_idx));
+                            }
+                            next_tc_idx += 1;
+                            let payload = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": { "tool_calls": [tc] },
+                                    "finish_reason": Value::Null
+                                }]
+                            });
+                            Some((
+                                Ok(Event::default().data(payload.to_string())),
+                                (rx, SseStreamState::Streaming, next_tc_idx),
+                            ))
+                        }
+                        Some(EngineEvent::Usage {
+                            prompt_tokens,
+                            completion_tokens,
+                            cached_prompt_tokens,
+                            decode_tps,
+                            tir_hops,
+                            kv_rollbacks,
+                            kv_folds,
+                        }) => {
+                            let payload = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": prompt_tokens,
+                                    "completion_tokens": completion_tokens,
+                                    "total_tokens": prompt_tokens + completion_tokens,
+                                    "prompt_tokens_details": { "cached_tokens": cached_prompt_tokens },
+                                    "kiln_decode_tps": decode_tps,
+                                    "kiln_tir_hops": tir_hops,
+                                    "kiln_kv_rollbacks": kv_rollbacks,
+                                    "kiln_kv_folds": kv_folds,
+                                }
+                            });
+                            Some((
+                                Ok(Event::default().data(payload.to_string())),
+                                (rx, SseStreamState::Streaming, next_tc_idx),
+                            ))
+                        }
+                        Some(EngineEvent::Done { finish_reason }) => {
+                            let payload = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {},
+                                    "finish_reason": finish_reason
+                                }]
+                            });
+                            Some((
+                                Ok(Event::default().data(payload.to_string())),
+                                (rx, SseStreamState::EmitDoneSentinel, next_tc_idx),
+                            ))
+                        }
+                        None => Some((
+                            Ok(Event::default().data("[DONE]")),
+                            (rx, SseStreamState::Closed, next_tc_idx),
+                        )),
+                    },
                 }
-                Some(EngineEvent::Done { finish_reason }) => {
-                    let payload = json!({
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_id,
-                        "choices": [{
-                            "index": 0,
-                            "delta": {},
-                            "finish_reason": finish_reason
-                        }]
-                    });
-                    Some((Ok(Event::default().data(payload.to_string())), (rx, true)))
-                }
-                None => Some((Ok(Event::default().data("[DONE]")), (rx, true))),
             }
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+
+    async fn collect_sse_data_frames(rx: mpsc::UnboundedReceiver<EngineEvent>) -> Vec<String> {
+        let sse = Sse::new(build_sse_stream(
+            rx,
+            "chatcmpl-test123".to_string(),
+            "Inkling 2 Mini".to_string(),
+            1_700_000_000,
+        ));
+        let resp = sse.into_response();
+        let mut body_stream = resp.into_body().into_data_stream();
+        let mut raw = Vec::new();
+        while let Some(chunk) = body_stream.next().await {
+            raw.extend_from_slice(&chunk.expect("sse chunk"));
         }
-    })
+        let wire = String::from_utf8(raw).expect("valid utf-8 sse wire");
+        wire.lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(|rest| rest.trim().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn sse_emits_reasoning_content_usage_finish_reason_and_done_in_order() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(EngineEvent::ReasoningDelta("Thinking step 1.".to_string()))
+            .unwrap();
+        tx.send(EngineEvent::ContentDelta("Answer is 42.".to_string()))
+            .unwrap();
+        tx.send(EngineEvent::ToolCall(json!({
+            "id": "call_calc",
+            "type": "function",
+            "function": { "name": "python_calc", "arguments": "{\"code\":\"6*7\"}" }
+        })))
+        .unwrap();
+        tx.send(EngineEvent::Usage {
+            prompt_tokens: 120,
+            completion_tokens: 34,
+            cached_prompt_tokens: 64,
+            decode_tps: 145.2,
+            tir_hops: 1,
+            kv_rollbacks: 0,
+            kv_folds: 0,
+        })
+        .unwrap();
+        tx.send(EngineEvent::Done {
+            finish_reason: "stop".to_string(),
+        })
+        .unwrap();
+        drop(tx);
+
+        let frames = collect_sse_data_frames(rx).await;
+        assert_eq!(
+            frames.len(),
+            6,
+            "expected 5 JSON chunks + final [DONE], got: {frames:?}"
+        );
+
+        let f0: Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(f0["choices"][0]["delta"]["reasoning_content"], "Thinking step 1.");
+        assert!(f0["choices"][0]["finish_reason"].is_null());
+
+        let f1: Value = serde_json::from_str(&frames[1]).unwrap();
+        assert_eq!(f1["choices"][0]["delta"]["content"], "Answer is 42.");
+        assert!(f1["choices"][0]["finish_reason"].is_null());
+
+        let f2: Value = serde_json::from_str(&frames[2]).unwrap();
+        assert_eq!(f2["choices"][0]["delta"]["tool_calls"][0]["index"], 0);
+        assert_eq!(
+            f2["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
+            "python_calc"
+        );
+
+        let f3: Value = serde_json::from_str(&frames[3]).unwrap();
+        assert_eq!(f3["choices"], json!([]));
+        assert_eq!(f3["usage"]["prompt_tokens"], 120);
+        assert_eq!(f3["usage"]["completion_tokens"], 34);
+        assert_eq!(f3["usage"]["total_tokens"], 154);
+        assert_eq!(f3["usage"]["prompt_tokens_details"]["cached_tokens"], 64);
+
+        let f4: Value = serde_json::from_str(&frames[4]).unwrap();
+        assert_eq!(f4["choices"][0]["delta"], json!({}));
+        assert_eq!(f4["choices"][0]["finish_reason"], "stop");
+
+        assert_eq!(frames[5], "[DONE]");
+    }
+
+    #[tokio::test]
+    async fn sse_emits_done_even_if_channel_closes_early() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(EngineEvent::ContentDelta("partial".to_string()))
+            .unwrap();
+        drop(tx);
+
+        let frames = collect_sse_data_frames(rx).await;
+        assert_eq!(frames.len(), 2);
+        let f0: Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(f0["choices"][0]["delta"]["content"], "partial");
+        assert_eq!(frames[1], "[DONE]");
+    }
+
+    #[test]
+    fn parses_modesty_multimodal_chat_completion_request() {
+        let req: ChatCompletionReq = serde_json::from_value(json!({
+            "model": "Inkling 2 Mini",
+            "messages": [
+                { "role": "system", "content": "You are Modesty." },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "Inspect this screenshot." },
+                        { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,/9j/4AAQ" } }
+                    ]
+                }
+            ],
+            "stream": true,
+            "stream_options": { "include_usage": true },
+            "reasoning_effort": "medium",
+            "reasoning_budget": true,
+            "reasoning_budget_tokens": 2048
+        }))
+        .expect("Modesty multimodal ChatCompletionReq must deserialize cleanly");
+
+        assert!(req.stream);
+        assert_eq!(req.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(req.reasoning_budget_tokens, Some(2048));
+        let norm = normalize_messages(req.messages);
+        assert_eq!(norm.len(), 2);
+        assert_eq!(norm[0].content.as_deref(), Some("You are Modesty."));
+        let user_text = norm[1].content.as_deref().unwrap();
+        assert!(user_text.contains("Inspect this screenshot."));
+        assert!(user_text.contains("[image: image/jpeg]"));
+    }
+
+    #[test]
+    fn basalt_session_header_extract_and_passthrough() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            HeaderName::from_static("x-basalt-session"),
+            HeaderValue::from_static("sess-modesty-42"),
+        );
+        let sid = extract_basalt_session(&hdrs);
+        assert_eq!(sid.as_deref(), Some("sess-modesty-42"));
+
+        let resp = attach_basalt_session_header(StatusCode::OK.into_response(), sid.as_deref());
+        assert_eq!(
+            resp.headers()
+                .get("x-basalt-session")
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-modesty-42")
+        );
+    }
+
+    #[test]
+    fn parses_nvidia_smi_temperature_with_safe_fallback() {
+        assert_eq!(parse_nvidia_smi_temp("57\n"), 57.0);
+        assert_eq!(parse_nvidia_smi_temp("  63.5 \n70\n"), 63.5);
+        assert_eq!(parse_nvidia_smi_temp(""), 0.0);
+        assert_eq!(parse_nvidia_smi_temp("[N/A]\n"), 0.0);
+        assert_eq!(parse_nvidia_smi_temp("-5\n"), 0.0);
+    }
 }
