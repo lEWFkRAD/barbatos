@@ -1,0 +1,1765 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>KILN — Looped MoE Inference Engine Architecture</title>
+<style>
+  :root {
+    --bg: #090b10;
+    --bg-elev: #111520;
+    --bg-card: #151a27;
+    --bg-card-hover: #1a2133;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --text: #e8edf7;
+    --text-muted: #93a0b8;
+    --text-dim: #64718a;
+    --ember: #ff6b35;
+    --ember-soft: rgba(255, 107, 53, 0.14);
+    --amber: #f59e0b;
+    --amber-soft: rgba(245, 158, 11, 0.14);
+    --cyan: #38bdf8;
+    --cyan-soft: rgba(56, 189, 248, 0.14);
+    --teal: #2dd4bf;
+    --teal-soft: rgba(45, 212, 191, 0.14);
+    --violet: #a78bfa;
+    --violet-soft: rgba(167, 139, 250, 0.14);
+    --rose: #fb7185;
+    --rose-soft: rgba(251, 113, 133, 0.14);
+    --mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --radius: 16px;
+    --radius-sm: 10px;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body {
+    font-family: var(--sans);
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.65;
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Atmospheric forged-silicon background */
+  .bg-glow {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: -1;
+    background:
+      radial-gradient(900px 500px at 15% -5%, rgba(255, 107, 53, 0.12), transparent 65%),
+      radial-gradient(800px 500px at 88% 8%, rgba(56, 189, 248, 0.09), transparent 65%),
+      radial-gradient(700px 500px at 50% 95%, rgba(45, 212, 191, 0.07), transparent 65%);
+  }
+
+  /* Navigation */
+  nav {
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    background: rgba(9, 11, 16, 0.78);
+    border-bottom: 1px solid var(--border);
+  }
+  .nav-inner {
+    max-width: 1220px;
+    margin: 0 auto;
+    padding: 14px 28px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    font-weight: 800;
+    letter-spacing: 0.14em;
+    font-size: 14px;
+    color: var(--text);
+    text-decoration: none;
+  }
+  .brand-mark {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: linear-gradient(135deg, var(--ember), var(--amber));
+    display: grid;
+    place-items: center;
+    box-shadow: 0 0 24px rgba(255, 107, 53, 0.35);
+    font-family: var(--mono);
+    font-size: 13px;
+    color: #0b0d12;
+    font-weight: 900;
+  }
+  .nav-links {
+    display: flex;
+    gap: 24px;
+    flex-wrap: wrap;
+  }
+  .nav-links a {
+    color: var(--text-muted);
+    text-decoration: none;
+    font-size: 13px;
+    font-weight: 500;
+    transition: color 0.18s;
+  }
+  .nav-links a:hover { color: var(--text); }
+  .nav-badge {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: var(--ember-soft);
+    color: var(--ember);
+    border: 1px solid rgba(255, 107, 53, 0.3);
+    white-space: nowrap;
+  }
+
+  /* Layout */
+  .container {
+    max-width: 1220px;
+    margin: 0 auto;
+    padding: 0 28px;
+  }
+  section {
+    padding: 78px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  section:last-of-type { border-bottom: none; }
+
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.16em;
+    color: var(--ember);
+    margin-bottom: 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .eyebrow::before {
+    content: "";
+    width: 18px;
+    height: 2px;
+    background: linear-gradient(90deg, var(--ember), var(--amber));
+    border-radius: 2px;
+  }
+  h1 {
+    font-size: clamp(2.4rem, 5vw, 4.1rem);
+    font-weight: 800;
+    line-height: 1.08;
+    letter-spacing: -0.03em;
+    margin-bottom: 22px;
+  }
+  .grad-text {
+    background: linear-gradient(110deg, #ffffff 10%, #ffd2b8 48%, #ff7b47 78%, #38bdf8 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+  }
+  h2 {
+    font-size: clamp(1.7rem, 3vw, 2.35rem);
+    font-weight: 750;
+    letter-spacing: -0.025em;
+    margin-bottom: 14px;
+    line-height: 1.18;
+  }
+  h3 {
+    font-size: 1.08rem;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    margin-bottom: 8px;
+  }
+  .lead {
+    font-size: 1.12rem;
+    color: var(--text-muted);
+    max-width: 760px;
+    margin-bottom: 36px;
+  }
+
+  /* Hero */
+  .hero {
+    padding: 84px 0 72px;
+    border-bottom: 1px solid var(--border);
+  }
+  .hero-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 24px;
+  }
+  .pill {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border-strong);
+    color: var(--text-muted);
+  }
+  .pill strong { color: var(--text); }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 16px;
+    margin-top: 40px;
+  }
+  .kpi-card {
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.012));
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 22px 22px 20px;
+    position: relative;
+    overflow: hidden;
+    transition: transform 0.2s, border-color 0.2s;
+  }
+  .kpi-card:hover {
+    transform: translateY(-3px);
+    border-color: var(--border-strong);
+  }
+  .kpi-card::after {
+    content: "";
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 2px;
+    background: linear-gradient(90deg, var(--accent, var(--ember)), transparent);
+  }
+  .kpi-val {
+    font-family: var(--mono);
+    font-size: clamp(1.75rem, 2.6vw, 2.3rem);
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    color: var(--text);
+    line-height: 1.1;
+  }
+  .kpi-unit {
+    font-size: 0.95rem;
+    font-weight: 600;
+    color: var(--accent, var(--ember));
+    margin-left: 4px;
+  }
+  .kpi-label {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    margin-top: 8px;
+  }
+  .kpi-sub {
+    font-size: 12px;
+    color: var(--text-muted);
+    margin-top: 4px;
+  }
+
+  /* Pillars Grid */
+  .pillars-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 18px;
+  }
+  .pillar {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 24px;
+    transition: border-color 0.2s, background 0.2s, transform 0.2s;
+  }
+  .pillar:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-card-hover);
+    transform: translateY(-2px);
+  }
+  .pillar-icon {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    display: grid;
+    place-items: center;
+    font-family: var(--mono);
+    font-size: 14px;
+    font-weight: 800;
+    margin-bottom: 16px;
+  }
+  .pillar p {
+    font-size: 13.8px;
+    color: var(--text-muted);
+    margin-bottom: 14px;
+  }
+  .vs-line {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.28);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+  }
+  .vs-line span { color: var(--teal); font-weight: 600; }
+
+  /* Interactive 48-Visit Pipeline */
+  .pipeline-shell {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 26px;
+  }
+  .stage-bar {
+    display: grid;
+    grid-template-columns: 1.05fr 1.25fr 1.35fr 1.35fr 1.05fr 1.15fr;
+    gap: 10px;
+    margin-bottom: 22px;
+  }
+  .stage-btn {
+    text-align: left;
+    cursor: pointer;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 14px 14px 12px;
+    color: var(--text);
+    transition: all 0.18s;
+    position: relative;
+  }
+  .stage-btn:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-card-hover);
+  }
+  .stage-btn.active {
+    border-color: var(--stage-color, var(--ember));
+    background: linear-gradient(180deg, rgba(255, 107, 53, 0.12), rgba(21, 26, 39, 0.95));
+    box-shadow: 0 0 0 1px var(--stage-color, var(--ember)), 0 10px 26px rgba(0, 0, 0, 0.35);
+  }
+  .stage-tag {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--stage-color, var(--ember));
+  }
+  .stage-name {
+    font-size: 14px;
+    font-weight: 700;
+    margin-top: 4px;
+  }
+  .stage-meta {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 4px;
+  }
+  .tap-dot {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--violet);
+    box-shadow: 0 0 8px var(--violet);
+    margin-left: 5px;
+    vertical-align: middle;
+  }
+
+  .inspector {
+    display: grid;
+    grid-template-columns: 1.45fr 1fr;
+    gap: 20px;
+    background: rgba(7, 9, 14, 0.58);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 22px;
+  }
+  .inspector-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .inspector-badge {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 6px;
+    font-weight: 700;
+  }
+  .inspector p {
+    color: var(--text-muted);
+    font-size: 14px;
+    margin-bottom: 14px;
+  }
+  .inspector-list {
+    list-style: none;
+    display: grid;
+    gap: 8px;
+  }
+  .inspector-list li {
+    font-size: 13.2px;
+    color: var(--text);
+    padding-left: 16px;
+    position: relative;
+  }
+  .inspector-list li::before {
+    content: "▸";
+    position: absolute;
+    left: 0;
+    color: var(--ember);
+  }
+  .spec-box {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+    display: grid;
+    gap: 10px;
+    align-content: start;
+  }
+  .spec-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12.5px;
+    padding-bottom: 8px;
+    border-bottom: 1px dashed rgba(255, 255, 255, 0.07);
+  }
+  .spec-row:last-child { border-bottom: none; padding-bottom: 0; }
+  .spec-row span:first-child { color: var(--text-muted); }
+  .spec-row span:last-child { font-family: var(--mono); color: var(--text); font-weight: 600; text-align: right; }
+
+  /* Visit Strip Visualization */
+  .visit-strip-wrap {
+    margin-top: 20px;
+    padding-top: 18px;
+    border-top: 1px solid var(--border);
+  }
+  .visit-strip-label {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 10px;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .legend {
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  .legend i {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    margin-right: 5px;
+    vertical-align: -1px;
+  }
+  .visit-strip {
+    display: grid;
+    grid-template-columns: repeat(48, 1fr);
+    gap: 3px;
+  }
+  .vcell {
+    height: 26px;
+    border-radius: 4px;
+    position: relative;
+    transition: transform 0.15s, filter 0.15s;
+    cursor: default;
+  }
+  .vcell:hover { transform: scaleY(1.22); filter: brightness(1.25); z-index: 2; }
+  .vcell.swa { background: rgba(56, 189, 248, 0.35); border: 1px solid rgba(56, 189, 248, 0.55); }
+  .vcell.full { background: rgba(255, 107, 53, 0.55); border: 1px solid rgba(255, 107, 53, 0.9); }
+  .vcell.anchor { background: rgba(45, 212, 191, 0.65); border: 1px solid rgba(45, 212, 191, 1); }
+  .vcell.tap::after {
+    content: "";
+    position: absolute;
+    top: -6px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--violet);
+    box-shadow: 0 0 7px var(--violet);
+  }
+  .vcell.dim { opacity: 0.24; }
+
+  /* Split-State KV Interactive Section */
+  .kv-grid {
+    display: grid;
+    grid-template-columns: 1fr 1.15fr;
+    gap: 20px;
+  }
+  .panel {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 24px;
+  }
+  .tier-stack {
+    display: grid;
+    gap: 10px;
+    margin-top: 16px;
+  }
+  .tier-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: rgba(0, 0, 0, 0.26);
+    border: 1px solid var(--border);
+  }
+  .tier-row strong { font-size: 13.5px; display: block; }
+  .tier-row small { font-size: 12px; color: var(--text-muted); }
+  .tier-metric {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 700;
+    padding: 4px 10px;
+    border-radius: 6px;
+    white-space: nowrap;
+  }
+
+  .mode-tabs {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin: 14px 0 16px;
+  }
+  .tab-btn {
+    cursor: pointer;
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 7px 13px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    transition: all 0.16s;
+  }
+  .tab-btn:hover { color: var(--text); border-color: var(--border-strong); }
+  .tab-btn.active {
+    background: var(--teal-soft);
+    border-color: var(--teal);
+    color: var(--teal);
+  }
+  .page-bar-track {
+    height: 36px;
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    overflow: hidden;
+    display: flex;
+    margin-bottom: 12px;
+  }
+  .page-seg {
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    color: #090b10;
+    transition: width 0.35s cubic-bezier(.2,.8,.2,1);
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  /* Adaptive Scheduler Interactive Section */
+  .sched-controls {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 22px;
+  }
+  .conc-btn {
+    cursor: pointer;
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 700;
+    padding: 10px 18px;
+    border-radius: 10px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    transition: all 0.18s;
+  }
+  .conc-btn:hover { color: var(--text); border-color: var(--border-strong); }
+  .conc-btn.active {
+    background: linear-gradient(135deg, rgba(255, 107, 53, 0.2), rgba(245, 158, 11, 0.15));
+    border-color: var(--ember);
+    color: #fff;
+    box-shadow: 0 0 22px rgba(255, 107, 53, 0.22);
+  }
+
+  .sched-display {
+    display: grid;
+    grid-template-columns: 1.25fr 1fr;
+    gap: 20px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 24px;
+  }
+  .batch-lanes {
+    display: grid;
+    grid-template-columns: repeat(16, 1fr);
+    gap: 5px;
+    margin: 16px 0 12px;
+  }
+  .lane {
+    height: 52px;
+    border-radius: 7px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 700;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.025);
+    color: var(--text-dim);
+    transition: all 0.25s;
+  }
+  .lane.anchor {
+    background: rgba(255, 107, 53, 0.26);
+    border-color: var(--ember);
+    color: #ffd7c6;
+  }
+  .lane.draft {
+    background: rgba(167, 139, 250, 0.22);
+    border-color: var(--violet);
+    color: #e4d8ff;
+  }
+  .lane.batch {
+    background: rgba(56, 189, 248, 0.22);
+    border-color: var(--cyan);
+    color: #cdefff;
+  }
+
+  .sched-stats {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 12px;
+  }
+  .s-stat {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .s-stat .num {
+    font-family: var(--mono);
+    font-size: 1.55rem;
+    font-weight: 800;
+    line-height: 1.15;
+  }
+  .s-stat .lbl {
+    font-size: 12px;
+    color: var(--text-muted);
+    margin-top: 4px;
+  }
+
+  /* Charts */
+  .charts-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 20px;
+  }
+  .bar-group {
+    display: grid;
+    gap: 13px;
+    margin-top: 16px;
+  }
+  .bar-item {
+    display: grid;
+    gap: 5px;
+  }
+  .bar-head {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12.8px;
+  }
+  .bar-head span:first-child { color: var(--text); font-weight: 600; }
+  .bar-head span:last-child { font-family: var(--mono); color: var(--text-muted); }
+  .bar-track {
+    height: 11px;
+    background: rgba(255, 255, 255, 0.05);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.5s ease;
+  }
+  .dual-bars {
+    display: grid;
+    gap: 4px;
+  }
+  .dual-bars .bar-track { height: 8px; }
+
+  /* Kernel Breakdown */
+  .stack-bar {
+    height: 34px;
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex;
+    border: 1px solid var(--border);
+    margin: 18px 0 14px;
+  }
+  .stack-seg {
+    height: 100%;
+    display: grid;
+    place-items: center;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #090b10;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  /* RSI & TIR Two-Column */
+  .dual-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 20px;
+  }
+  .ptr-table {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    gap: 6px;
+    margin: 16px 0;
+  }
+  .ptr-cell {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 8px 4px;
+    text-align: center;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    transition: all 0.25s;
+  }
+  .ptr-cell.patched {
+    background: var(--ember-soft);
+    border-color: var(--ember);
+    color: #ffd7c6;
+    box-shadow: 0 0 14px rgba(255, 107, 53, 0.28);
+    font-weight: 700;
+  }
+
+  /* Crate Architecture Table */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+    margin-top: 16px;
+  }
+  th, td {
+    text-align: left;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  th {
+    font-family: var(--mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--text-dim);
+  }
+  td code {
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.055);
+    color: var(--cyan);
+  }
+  tr:hover td { background: rgba(255, 255, 255, 0.02); }
+
+  footer {
+    padding: 46px 0 64px;
+    color: var(--text-muted);
+    font-size: 13px;
+  }
+  .footer-inner {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 16px;
+  }
+
+  /* Responsive */
+  @media (max-width: 980px) {
+    .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+    .pillars-grid { grid-template-columns: repeat(2, 1fr); }
+    .stage-bar { grid-template-columns: repeat(3, 1fr); }
+    .inspector, .kv-grid, .sched-display, .charts-grid, .dual-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 640px) {
+    .kpi-grid, .pillars-grid, .stage-bar { grid-template-columns: 1fr; }
+    .nav-links { display: none; }
+    .batch-lanes { grid-template-columns: repeat(8, 1fr); }
+  }
+</style>
+</head>
+<body>
+<div class="bg-glow"></div>
+
+<nav>
+  <div class="nav-inner">
+    <a class="brand" href="#top">
+      <span class="brand-mark">K</span>
+      KILN ENGINE
+    </a>
+    <div class="nav-links">
+      <a href="#unique">Why Clean-Slate</a>
+      <a href="#loop48">48-Visit Loop</a>
+      <a href="#kv">Split-State KV</a>
+      <a href="#scheduler">Adaptive Batching</a>
+      <a href="#benchmarks">Benchmarks</a>
+      <a href="#rsi-tir">Live RSI &amp; TIR</a>
+      <a href="#crates">Codebase</a>
+    </div>
+    <span class="nav-badge">SM 12.0 BLACKWELL · RUST + CUDA</span>
+  </div>
+</nav>
+
+<main id="top">
+  <!-- HERO -->
+  <header class="hero">
+    <div class="container">
+      <div class="hero-pills">
+        <span class="pill"><strong>Target:</strong> Inkling 2 Mini (48-Visit Looped MoE)</span>
+        <span class="pill"><strong>Hardware:</strong> RTX PRO 6000 Blackwell (96 GiB)</span>
+        <span class="pill"><strong>Contract:</strong> Drop-in Modesty :8010 / :8012</span>
+        <span class="pill"><strong>Status:</strong> 76/76 Tests · 5/5 E2E · 5/5 Live Soak</span>
+      </div>
+      <h1>
+        <span class="grad-text">Kiln</span>: A Clean-Slate Inference Engine<br />
+        Forged for Looped MoE &amp; Live RSI.
+      </h1>
+      <p class="lead">
+        Standard transformer servers assume linear layers, static weights, and flat KV caches.
+        <strong>Kiln</strong> was built from scratch in Rust and SM 12.0 CUDA for
+        <strong>recurrent 48-visit looped reasoning</strong>, <strong>split-state Copy-on-Write KV</strong>,
+        <strong>batched DFlash2 diffusion speculation</strong>, <strong>native in-loop TIR</strong>, and
+        <strong>zero-restart surgical MoE expert hot-swapping</strong>.
+      </p>
+
+      <div class="kpi-grid">
+        <div class="kpi-card" style="--accent: var(--ember);">
+          <div class="kpi-val">360<span class="kpi-unit">tok/s</span></div>
+          <div class="kpi-label">Single-Stream DFlash2 Decode</div>
+          <div class="kpi-sub">355–360 tok/s code/math · 292 tok/s HTTP SSE · 36 ms TTFT</div>
+        </div>
+        <div class="kpi-card" style="--accent: var(--cyan);">
+          <div class="kpi-val">548<span class="kpi-unit">tok/s</span></div>
+          <div class="kpi-label">Concurrent c=16 Aggregate</div>
+          <div class="kpi-sub">650 tok/s steady batch · 96.3% batch fill · 6.0× vs baseline</div>
+        </div>
+        <div class="kpi-card" style="--accent: var(--teal);">
+          <div class="kpi-val">1,674<span class="kpi-unit">GB/s</span></div>
+          <div class="kpi-label">Blackwell HBM Roofline</div>
+          <div class="kpi-sub">98.5% physical bandwidth on zero-stack NVFP4 grouped MoE</div>
+        </div>
+        <div class="kpi-card" style="--accent: var(--violet);">
+          <div class="kpi-val">2.8<span class="kpi-unit">ms</span></div>
+          <div class="kpi-label">Zero-Restart RSI Expert Swap</div>
+          <div class="kpi-sub">[24][128] GPU pointer table · A/B shadow route &amp; &lt;1 ms rollback</div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- 6 PILLARS -->
+  <section id="unique">
+    <div class="container">
+      <div class="eyebrow">What Makes Kiln Unique</div>
+      <h2>Six capabilities bolted-on engines can’t fake</h2>
+      <p class="lead">
+        Instead of patching a generic Llama runtime, every data structure in Kiln—from memory pages to CUDA Graphs to HTTP routing—knows that Inkling 2 loops, branches, calls tools mid-thought, and mutates individual experts live.
+      </p>
+
+      <div class="pillars-grid">
+        <div class="pillar">
+          <div class="pillar-icon" style="background: var(--ember-soft); color: var(--ember);">48×</div>
+          <h3>First-Class Looped Recurrence</h3>
+          <p>
+            Inkling 2 Mini executes 24 physical layers as <strong>48 logical visits</strong> (3 passes through layers 6–17) wired with gated loop controllers, cross-pass message banks, and 4-tap short convolutions—collapsed into <strong>one CUDA Graph launch</strong> per step.
+          </p>
+          <div class="vs-line">Generic engines: <span>~1,050 serial launches</span> → Kiln: <span>1 cudaGraphLaunch</span></div>
+        </div>
+
+        <div class="pillar">
+          <div class="pillar-icon" style="background: var(--cyan-soft); color: var(--cyan);">KV</div>
+          <h3>Split-State CoW Paged KV</h3>
+          <p>
+            Decouples fixed <strong>~100 MiB/slot micro-state</strong> (40 SWA rings + 4 conv rings, constant size at 32K or 1M context) from <strong>16-token paged full-attention CoW blocks</strong>—enabling O(1) snapshots, rollbacks, and parallel <code>fork_think</code> branches.
+          </p>
+          <div class="vs-line">Multi-tab follow-up: <span>4-slot LRU warm cache</span> → <span>24 ms TTFT (117.6×)</span></div>
+        </div>
+
+        <div class="pillar">
+          <div class="pillar-icon" style="background: var(--teal-soft); color: var(--teal);">2b</div>
+          <h3>Cross-Loop ResidualQuant INT2</h3>
+          <p>
+            Exploits high KV correlation across loop passes: keeps Pass-2 full-attention pages in exact FP8 as anchors, and compresses Pass-0/Pass-1 deltas via <strong>Randomized Walsh-Hadamard INT2</strong> right on the GPU.
+          </p>
+          <div class="vs-line">Page footprint: <span>256 KiB → 164 KiB</span> (<span>MAE = 0.0038</span> vs FP8)</div>
+        </div>
+
+        <div class="pillar">
+          <div class="pillar-icon" style="background: var(--violet-soft); color: var(--violet);">DF2</div>
+          <h3>Batched DFlash2 Block Speculation</h3>
+          <p>
+            Runs a 5-layer GPU diffusion drafter with a 32K-token SoA <code>Q8_0</code> shortlist head and rank-256 bilinear selector in <strong>1.05 ms</strong>—and automatically batches <strong>c=2..4</strong> users (`2×8`, `3×5`, `4×4`) into a single 16-row verify graph.
+          </p>
+          <div class="vs-line">c=2 throughput: <span>192 tok/s plain</span> → <span>346.6 tok/s batched DF2</span></div>
+        </div>
+
+        <div class="pillar">
+          <div class="pillar-icon" style="background: var(--amber-soft); color: var(--amber);">RSI</div>
+          <h3>Zero-Restart Surgical MoE Overlays</h3>
+          <p>
+            Every MoE kernel indexes experts through a tiny <code>[24][128]</code> GPU pointer table. Mounting a new RSI-v7/v8 expert delta uploads only the patched 4.5 MiB NVFP4 blobs—with lock-free shadow A/B routing via <code>X-Kiln-Overlay</code>.
+          </p>
+          <div class="vs-line">Reloading 19 GiB pack: <span>~12 s downtime</span> → Kiln: <span>2.8 ms live</span></div>
+        </div>
+
+        <div class="pillar">
+          <div class="pillar-icon" style="background: var(--rose-soft); color: var(--rose);">TIR</div>
+          <h3>In-Loop TIR &amp; O(1) KV Rollback</h3>
+          <p>
+            Intercepts tool calls mid-stream inside the decode loop: Tier-0 runs natively in Rust, Tier-1 calls an auto-spawned <code>0600</code> Unix-socket worker behind a triple-lock HMAC gate, and dead-end loops roll back KV cleanly with a tombstone summary.
+          </p>
+          <div class="vs-line">Failed tool branch: <span>re-prefill whole turn</span> → <span>O(1) KV revert</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 48-VISIT INTERACTIVE PIPELINE -->
+  <section id="loop48">
+    <div class="container">
+      <div class="eyebrow">Execution Architecture</div>
+      <h2>Inside the 48-Visit Looped Forward Pass</h2>
+      <p class="lead">
+        Click any stage below to inspect how Kiln maps Inkling 2 Mini’s 24 physical layers across 48 logical visits, captures 4 feature taps for DFlash2, and fuses attention-residual mixing, loop controllers, and grouped MoE on SM 12.0.
+      </p>
+
+      <div class="pipeline-shell">
+        <div class="stage-bar" id="stageBar">
+          <button class="stage-btn active" data-stage="stem" style="--stage-color: var(--cyan);">
+            <div class="stage-tag">Visits 0 – 5</div>
+            <div class="stage-name">Stem (L0–L5) <span class="tap-dot" title="DFlash2 Tap 0 at Visit 5"></span></div>
+            <div class="stage-meta">5 SWA · 1 Full · NVFP4 MoE</div>
+          </button>
+          <button class="stage-btn" data-stage="pass0" style="--stage-color: var(--ember);">
+            <div class="stage-tag">Visits 6 – 17</div>
+            <div class="stage-name">Loop Pass 0 (L6–L17)</div>
+            <div class="stage-meta">10 SWA · 2 Full (Res2)</div>
+          </button>
+          <button class="stage-btn" data-stage="pass1" style="--stage-color: var(--amber);">
+            <div class="stage-tag">Visits 18 – 29</div>
+            <div class="stage-name">Loop Pass 1 <span class="tap-dot" title="DFlash2 Tap 1 at Visit 23"></span></div>
+            <div class="stage-meta">Gated Loop Ctrl · 2 Full (Res2)</div>
+          </button>
+          <button class="stage-btn" data-stage="pass2" style="--stage-color: var(--teal);">
+            <div class="stage-tag">Visits 30 – 41</div>
+            <div class="stage-name">Loop Pass 2 <span class="tap-dot" title="DFlash2 Tap 2 at Visit 41"></span></div>
+            <div class="stage-meta">FP8 Anchors · Deep Refine</div>
+          </button>
+          <button class="stage-btn" data-stage="coda" style="--stage-color: var(--rose);">
+            <div class="stage-tag">Visits 42 – 47</div>
+            <div class="stage-name">Coda (L18–L23) <span class="tap-dot" title="DFlash2 Tap 3 at Visit 48"></span></div>
+            <div class="stage-meta">L20–23 Q8_0 MoE · BF16 Head</div>
+          </button>
+          <button class="stage-btn" data-stage="df2" style="--stage-color: var(--violet);">
+            <div class="stage-tag">Parallel Drafter</div>
+            <div class="stage-name">DFlash2 Block-8</div>
+            <div class="stage-meta">5 Layers · 1.05 ms Graph</div>
+          </button>
+        </div>
+
+        <div class="inspector" id="stageInspector"></div>
+
+        <div class="visit-strip-wrap">
+          <div class="visit-strip-label">
+            <span><strong>48 Logical Visits Map</strong> — hover any block to see its physical layer, pass, and KV type</span>
+            <div class="legend">
+              <span><i style="background: rgba(56,189,248,0.6);"></i>40 SWA Ring Visits</span>
+              <span><i style="background: rgba(255,107,53,0.75);"></i>Full KV (Res2 Eligible)</span>
+              <span><i style="background: rgba(45,212,191,0.85);"></i>Pass-2 FP8 Anchor</span>
+              <span><i style="background: var(--violet); border-radius: 50%;"></i>DFlash2 Tap (5,23,41,48)</span>
+            </div>
+          </div>
+          <div class="visit-strip" id="visitStrip"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SPLIT-STATE KV -->
+  <section id="kv">
+    <div class="container">
+      <div class="eyebrow">Memory &amp; Prefix Caching</div>
+      <h2>Split-State CoW KV &amp; Cross-Loop ResidualQuant</h2>
+      <p class="lead">
+        Because 40 of Inkling 2’s 48 visits use bounded sliding-window attention (`W = 1024`) and 4-tap short convolutions, Kiln refuses to bloat paged KV with them. Only the 8 full-attention visits live in CoW pages—and looped passes compress against Pass-2 anchors.
+      </p>
+
+      <div class="kv-grid">
+        <div class="panel">
+          <h3>Two Decoupled GPU Memory Arenas</h3>
+          <p style="font-size:13.5px; color:var(--text-muted); margin-top:6px;">
+            Managed via zero-allocation <code>ExternalMetaOnly</code> metadata tracking in Rust (`&lt; 5 µs` per step, zero CPU checksum overhead) backed by contiguous CUDA arenas.
+          </p>
+          <div class="tier-stack">
+            <div class="tier-row">
+              <div>
+                <strong>1. Fixed Per-Slot Micro-State Pool (20 Slots)</strong>
+                <small>40 SWA FP8 rings (`cap=2048` power-of-2 bitmask) + 4×48 short-conv rings. 16 active + 4 TIR/fork reserve.</small>
+              </div>
+              <span class="tier-metric" style="background: var(--cyan-soft); color: var(--cyan);">~100 MiB / slot</span>
+            </div>
+            <div class="tier-row">
+              <div>
+                <strong>2. Paged Full-Attention CoW Arena (12,288 Pages)</strong>
+                <small>16 tokens/page across 8 full visits (`L5, L11p0..2, L17p0..2, L23`). O(1) refcounted forks &amp; rollbacks.</small>
+              </div>
+              <span class="tier-metric" style="background: var(--ember-soft); color: var(--ember);">196,608 tok</span>
+            </div>
+            <div class="tier-row">
+              <div>
+                <strong>3. 4-Slot LRU Multi-Tab Warm Cache</strong>
+                <small>Keeps BOTH paged full KV and SWA/conv rings hot across 4 alternating Modesty sessions.</small>
+              </div>
+              <span class="tier-metric" style="background: var(--teal-soft); color: var(--teal);">24 ms TTFT</span>
+            </div>
+            <div class="tier-row">
+              <div>
+                <strong>4. 3-Tier Spillover Ready (RAM + 4 KiB NVMe)</strong>
+                <small>Chained-hash Radix Prefix Tree, pinned-RAM pool, and CRC32+FNV NVMe slab store (16/16 fuzz-verified).</small>
+              </div>
+              <span class="tier-metric" style="background: var(--violet-soft); color: var(--violet);">Zero Leaks</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>Interactive Page Encoding Compactor (16 Tokens)</h3>
+          <p style="font-size:13.5px; color:var(--text-muted); margin-top:6px;">
+            Switch page states below to see how Kiln shrinks cold full-attention pages while preserving attention accuracy inside the fused SM 12.0 paged attention kernel.
+          </p>
+
+          <div class="mode-tabs" id="kvTabs">
+            <button class="tab-btn active" data-kv="fp8">Fp8Exact · 256 KiB</button>
+            <button class="tab-btn" data-kv="res2">LoopResidualInt2 · 164 KiB</button>
+            <button class="tab-btn" data-kv="anchor">LoopAnchorShared · 128 KiB</button>
+          </div>
+
+          <div class="page-bar-track" id="kvBar"></div>
+          <div id="kvDesc" style="font-size:13.5px; color:var(--text-muted); margin-bottom:14px;"></div>
+
+          <div class="spec-box" id="kvSpecs"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ADAPTIVE SCHEDULER -->
+  <section id="scheduler">
+    <div class="container">
+      <div class="eyebrow">Continuous Batching + Speculation</div>
+      <h2>Adaptive Pareto-Frontier Scheduler (c = 1 to c = 16)</h2>
+      <p class="lead">
+        Most engines force a painful trade-off: speculation kills batching, or batching kills low-concurrency latency. Kiln’s decoupled Tokio dispatcher inspects live concurrency and automatically picks the fastest GPU execution regime for every step.
+      </p>
+
+      <div class="sched-controls" id="concBtns">
+        <button class="conc-btn active" data-c="1">c = 1 (Solo)</button>
+        <button class="conc-btn" data-c="2">c = 2 (Batched DF2)</button>
+        <button class="conc-btn" data-c="3">c = 3 (Batched DF2)</button>
+        <button class="conc-btn" data-c="4">c = 4 (Batched DF2)</button>
+        <button class="conc-btn" data-c="8">c = 8 (Cont. Batch)</button>
+        <button class="conc-btn" data-c="16">c = 16 (Full Batch)</button>
+      </div>
+
+      <div class="sched-display">
+        <div>
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+            <h3 id="schedTitle" style="margin:0;"></h3>
+            <span id="schedPill" class="nav-badge"></span>
+          </div>
+          <p id="schedDesc" style="font-size:13.5px; color:var(--text-muted); margin-top:8px;"></p>
+
+          <div style="margin-top:14px; font-family:var(--mono); font-size:11px; color:var(--text-dim);">
+            16-ROW GPU FORWARD PASS SLOT ALLOCATION (1 CUDA GRAPH LAUNCH):
+          </div>
+          <div class="batch-lanes" id="batchLanes"></div>
+          <div class="legend" style="margin-top:8px;">
+            <span><i style="background: rgba(255,107,53,0.65);"></i>Anchor Token</span>
+            <span><i style="background: rgba(167,139,250,0.65);"></i>DFlash2 Draft Token</span>
+            <span><i style="background: rgba(56,189,248,0.65);"></i>Independent Batch Token</span>
+            <span><i style="background: rgba(255,255,255,0.12);"></i>Idle Row</span>
+          </div>
+          <div class="vs-line" style="margin-top:14px;">
+            Chunked Prefill Guard: <span>128-token slices</span> yield to active decoders — <span>1,677-tok</span> long prompt causes only <span>178 ms</span> max stream gap (vs 2.4 s freeze).
+          </div>
+        </div>
+
+        <div class="sched-stats" id="schedStats"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- BENCHMARKS -->
+  <section id="benchmarks">
+    <div class="container">
+      <div class="eyebrow">Verified Blackwell Numbers</div>
+      <h2>From 46.9 tok/s to 360 tok/s Solo &amp; 548 tok/s Concurrent</h2>
+      <p class="lead">
+        Every optimization was gated by hardware <code>cudaEventElapsedTime</code> profiling and live staging benchmarks on RTX PRO 6000 Blackwell—keeping only changes that moved wall-clock speed.
+      </p>
+
+      <div class="charts-grid">
+        <div class="panel">
+          <h3>Single-Stream Hillclimb Progression</h3>
+          <p style="font-size:13px; color:var(--text-muted);">End-to-end &amp; steady decode progression on Inkling 2 Mini NVFP4/Q8_0.</p>
+          <div class="bar-group">
+            <div class="bar-item">
+              <div class="bar-head"><span>Initial Clean-Slate v1</span><span>46.9 tok/s (1.0×)</span></div>
+              <div class="bar-track"><div class="bar-fill" style="width:13%; background: var(--text-dim);"></div></div>
+            </div>
+            <div class="bar-item">
+              <div class="bar-head"><span>Unified CUDA Graph + Argmax</span><span>90.0 tok/s (1.9×)</span></div>
+              <div class="bar-track"><div class="bar-fill" style="width:25%; background: var(--cyan);"></div></div>
+            </div>
+            <div class="bar-item">
+              <div class="bar-head"><span>8-Step SM 12.0 Raw Hillclimb</span><span>153.2 tok/s (3.3×)</span></div>
+              <div class="bar-track"><div class="bar-fill" style="width:42.5%; background: var(--teal);"></div></div>
+            </div>
+            <div class="bar-item">
+              <div class="bar-head"><span>HTTP SSE + DFlash2 Block-8 (128 tok)</span><span>291.6 tok/s (6.2×)</span></div>
+              <div class="bar-track"><div class="bar-fill" style="width:81%; background: var(--amber);"></div></div>
+            </div>
+            <div class="bar-item">
+              <div class="bar-head"><span>Live Non-Stream Chat (verify_e2e)</span><span>312.5 tok/s (6.7×)</span></div>
+              <div class="bar-track"><div class="bar-fill" style="width:86.8%; background: linear-gradient(90deg, var(--amber), var(--ember));"></div></div>
+            </div>
+            <div class="bar-item">
+              <div class="bar-head"><span>CLI Steady DFlash2 (Code / Math)</span><span>360.0 tok/s (7.7×)</span></div>
+              <div class="bar-track"><div class="bar-fill" style="width:100%; background: linear-gradient(90deg, var(--ember), var(--violet));"></div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>Concurrency Scaling: Baseline vs. Final (max_tokens = 128)</h3>
+          <p style="font-size:13px; color:var(--text-muted);">Gray = initial staging baseline (exhausted pool at c=8/16). Color = final Kiln.</p>
+          <div class="bar-group">
+            <div class="bar-item">
+              <div class="bar-head"><span>c = 1 (DFlash2 Block-8)</span><span>180.2 → <strong style="color:var(--ember)">291.6 tok/s</strong></span></div>
+              <div class="dual-bars">
+                <div class="bar-track"><div class="bar-fill" style="width:32.9%; background: rgba(255,255,255,0.2);"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:53.2%; background: var(--ember);"></div></div>
+              </div>
+            </div>
+            <div class="bar-item">
+              <div class="bar-head"><span>c = 2 (Batched DFlash2 2×8)</span><span>80.1 → <strong style="color:var(--violet)">346.6 tok/s</strong> (4.3×)</span></div>
+              <div class="dual-bars">
+                <div class="bar-track"><div class="bar-fill" style="width:14.6%; background: rgba(255,255,255,0.2);"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:63.2%; background: var(--violet);"></div></div>
+              </div>
+            </div>
+            <div class="bar-item">
+              <div class="bar-head"><span>c = 4 (Batched DFlash2 4×4)</span><span>76.2 → <strong style="color:var(--amber)">340.7 tok/s</strong> (4.5×)</span></div>
+              <div class="dual-bars">
+                <div class="bar-track"><div class="bar-fill" style="width:13.9%; background: rgba(255,255,255,0.2);"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:62.2%; background: var(--amber);"></div></div>
+              </div>
+            </div>
+            <div class="bar-item">
+              <div class="bar-head"><span>c = 8 (Continuous Batch)</span><span>90.5* → <strong style="color:var(--teal)">391.4 tok/s</strong> (4.3×)</span></div>
+              <div class="dual-bars">
+                <div class="bar-track"><div class="bar-fill" style="width:16.5%; background: rgba(251,113,133,0.45);"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:71.4%; background: var(--teal);"></div></div>
+              </div>
+            </div>
+            <div class="bar-item">
+              <div class="bar-head"><span>c = 16 (Full 16-Slot Batch)</span><span>91.4* → <strong style="color:var(--cyan)">548.0 tok/s</strong> (6.0×)</span></div>
+              <div class="dual-bars">
+                <div class="bar-track"><div class="bar-fill" style="width:16.7%; background: rgba(251,113,133,0.45);"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:100%; background: linear-gradient(90deg, var(--teal), var(--cyan));"></div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Hardware Roofline Bar -->
+      <div class="panel" style="margin-top:20px;">
+        <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:10px;">
+          <h3>Hardware Event Breakdown — 16-Row GPU Pass (~21.8 ms → 734 tok/s raw)</h3>
+          <span style="font-family:var(--mono); font-size:12px; color:var(--teal);">MoE reads 20.0 GB across 48 visits @ 1,674 GB/s (98.5% HBM roofline)</span>
+        </div>
+        <div class="stack-bar">
+          <div class="stack-seg" style="width:54.8%; background: var(--ember);" title="moe_ffn: 11.95 ms">moe_ffn 11.95ms (55%)</div>
+          <div class="stack-seg" style="width:15.2%; background: var(--cyan);" title="attn_proj: 3.31 ms">attn_proj 3.31ms</div>
+          <div class="stack-seg" style="width:7.5%; background: var(--amber);" title="ctrl+mix: 1.63 ms">ctrl 1.6</div>
+          <div class="stack-seg" style="width:7.0%; background: var(--violet);" title="ffn_ctrl: 1.53 ms">ffn 1.5</div>
+          <div class="stack-seg" style="width:6.5%; background: var(--teal);" title="lm_head: 1.42 ms">head 1.4</div>
+          <div class="stack-seg" style="width:3.8%; background: #94a3b8;" title="attn_o: 0.82 ms">o</div>
+          <div class="stack-seg" style="width:5.2%; background: var(--rose);" title="attn_core 0.61ms + moe_route 0.51ms">att+rt</div>
+        </div>
+        <div class="legend">
+          <span><i style="background: var(--ember);"></i>MoE FFN (CNT=1..8 NVFP4/Q8) · 11.95 ms</span>
+          <span><i style="background: var(--cyan);"></i>6-Way SoA Q8_0 Attn Proj · 3.31 ms</span>
+          <span><i style="background: var(--amber);"></i>3× Loop Ctrl + AttnRes · 1.63 ms</span>
+          <span><i style="background: var(--violet);"></i>Post-Conv + FFN Ctrl · 1.53 ms</span>
+          <span><i style="background: var(--teal);"></i>BF16 LM Head (200K vocab) · 1.42 ms</span>
+          <span><i style="background: #94a3b8;"></i>Attn O Proj · 0.82 ms</span>
+          <span><i style="background: var(--rose);"></i>Split-K Attn + Route · 1.12 ms</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- LIVE RSI & TIR -->
+  <section id="rsi-tir">
+    <div class="container">
+      <div class="eyebrow">Self-Improvement &amp; Agentic Runtime</div>
+      <h2>Zero-Restart Surgical MoE RSI &amp; Native In-Loop TIR</h2>
+      <p class="lead">
+        Kiln turns recursive self-improvement and tool-integrated reasoning from fragile external wrapper scripts into sub-millisecond engine primitives.
+      </p>
+
+      <div class="dual-grid">
+        <div class="panel">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+            <h3 style="margin:0;">Surgical MoE Pointer-Table Overlays</h3>
+            <button class="tab-btn active" id="rsiToggle" style="margin:0;">Simulate Live Patch</button>
+          </div>
+          <p style="font-size:13.5px; color:var(--text-muted); margin-top:8px;">
+            Base model weights stay immutable in VRAM. Each mounted <code>KILNRSI1</code> overlay holds its own lightweight <code>[24][128]</code> device pointer table—swapping only trained experts while sharing 99% of base VRAM.
+          </p>
+          <div class="ptr-table" id="ptrTable"></div>
+          <div id="rsiStatus" class="vs-line"></div>
+          <div class="tier-stack" style="margin-top:14px;">
+            <div class="tier-row">
+              <div><strong>Mount → Shadow A/B → Promote → Rollback</strong><small>Route eval traffic via <code>X-Kiln-Overlay: tag</code> without touching production default.</small></div>
+              <span class="tier-metric" style="background: var(--ember-soft); color: var(--ember);">2.8 / 0.7 / 0.5 ms</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>Native In-Loop TIR &amp; Security Gate</h3>
+          <p style="font-size:13.5px; color:var(--text-muted); margin-top:8px;">
+            Streaming tool detection runs directly inside the token emission loop with zero client round-trips for internal cognitive tools.
+          </p>
+          <div class="tier-stack">
+            <div class="tier-row">
+              <div>
+                <strong>Triple-Lock Loopback HMAC Gate</strong>
+                <small>Strict loopback IP check + proxy/Origin rejection + constant-time <code>0600</code> kernel token verification.</small>
+              </div>
+              <span class="tier-metric" style="background: var(--rose-soft); color: var(--rose);">403 by default</span>
+            </div>
+            <div class="tier-row">
+              <div>
+                <strong>Tier-0 Native Rust + Auto-Spawned Tier-1 Worker</strong>
+                <small><code>ctx_grep</code>, <code>ctx_lines</code>, <code>python_calc</code> in-process; supervised <code>tir_worker.py</code> over <code>0600</code> Unix socket (0.02 ms ping).</small>
+              </div>
+              <span class="tier-metric" style="background: var(--cyan-soft); color: var(--cyan);">0.02 ms RPC</span>
+            </div>
+            <div class="tier-row">
+              <div>
+                <strong>CoW <code>fork_think</code> &amp; O(1) KV Rollback</strong>
+                <small>Forks parent full-attention KV pages with zero copy to explore sub-tasks; reverts failed tool loops cleanly and injects a concise tombstone.</small>
+              </div>
+              <span class="tier-metric" style="background: var(--teal-soft); color: var(--teal);">O(1) Revert</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- CODEBASE MAP -->
+  <section id="crates">
+    <div class="container">
+      <div class="eyebrow">System Blueprint</div>
+      <h2>Clean 7-Crate Rust + SM 12.0 CUDA Architecture</h2>
+      <p class="lead">
+        Zero legacy C++ glue, zero compiler warnings, offline reproducible Cargo builds, and full Modesty drop-in compatibility (`:8010` / staging `:8012`).
+      </p>
+
+      <div class="panel" style="padding: 8px 20px 18px; overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Module</th>
+              <th>Responsibility</th>
+              <th>Key Primitives</th>
+              <th>Verification</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>cuda/</code> + <code>kiln-cuda-sys</code></td>
+              <td>SM 12.0 Blackwell kernels &amp; safe FFI</td>
+              <td>Hardware FP4 <code>cvt.rn.f16x2.e2m1x2</code>, CNT=1..8 grouped MoE, SoA Q8_0, Split-K SWA &amp; Paged Full Attn, RHT INT2, DFlash2</td>
+              <td>2/2 GPU parity (<code>MAE=0.0038</code>)</td>
+            </tr>
+            <tr>
+              <td><code>kiln-loader</code></td>
+              <td>Native <code>BASALTMF</code> v2 pack &amp; BPE</td>
+              <td>48-visit geometry parser, DFlash2 tap layout, 200,058-vocab GPT-2 BPE, Modesty <code>reasoning_effort</code> renderer</td>
+              <td>2/2 live 19 GiB pack tests</td>
+            </tr>
+            <tr>
+              <td><code>kiln-kv</code></td>
+              <td>Split-state CoW KV &amp; 3-tier storage</td>
+              <td><code>MicroStatePool</code>, <code>ExternalMetaOnly</code>, Radix Prefix Tree, O(1) rollback/fork, spec verify reserve/commit, NVMe slabs</td>
+              <td>16/16 (incl. 1,500-op fuzz)</td>
+            </tr>
+            <tr>
+              <td><code>kiln-rsi</code></td>
+              <td>Zero-restart surgical MoE overlays</td>
+              <td>Exact NVFP4/Q8_0 codecs, <code>KILNRSI1</code> bundles, 16-slot lock-free GPU overlay registry, <code>kiln_rsi_bridge.py</code></td>
+              <td>15/15 (8-thread live stress)</td>
+            </tr>
+            <tr>
+              <td><code>kiln-tir</code></td>
+              <td>In-loop tool reasoning &amp; security</td>
+              <td>Streaming call detector, Tier-0 engines, Unix-socket RPC client, secret redaction, triple-lock HMAC gate, KV rollback FSM</td>
+              <td>27/27 security &amp; FSM tests</td>
+            </tr>
+            <tr>
+              <td><code>kiln-core</code></td>
+              <td>Unified looped executor &amp; scheduler</td>
+              <td>CUDA Graph cache (1-row, 8-row, B=1..16), <code>MicroSlotTables</code>, Batched DFlash2, 4-slot LRU warm cache, 128-tok chunked prefill</td>
+              <td>Verified via E2E &amp; c=1..16</td>
+            </tr>
+            <tr>
+              <td><code>kiln-server</code></td>
+              <td>Drop-in Modesty HTTP/SSE server</td>
+              <td>OpenAI SSE + <code>reasoning_content</code>, multimodal normalization, <code>X-Basalt-Session</code>, auto-spawned <code>tir_worker.py</code>, systemd + cutover CLI</td>
+              <td>14/14 + 5/5 E2E + 5/5 Soak</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="container footer-inner">
+    <div>
+      <strong style="color:var(--text);">KILN</strong> — Clean-slate Rust + SM 12.0 CUDA inference engine for Inkling 2 Mini &amp; Modesty.
+    </div>
+    <div style="font-family:var(--mono); font-size:11.5px;">
+      76/76 unit tests · 5/5 live E2E · 5/5 live Modesty soak · commit 56d58e4
+    </div>
+  </div>
+</footer>
+
+<script>
+  // ---- 1. Interactive 48-Visit Pipeline ----
+  const STAGES = {
+    stem: {
+      title: "Stem Layers (L0 – L5 · Visits 0 – 5)",
+      badge: "TAP 0 @ VISIT 5",
+      badgeBg: "var(--cyan-soft)",
+      badgeColor: "var(--cyan)",
+      desc: "Initial feature extraction across 6 physical layers with no loop recurrence yet. Layer 5 is the first full-attention layer (stored in CoW FP8 pages), and its hidden state feeds Tap 0 of the DFlash2 speculative drafter.",
+      bullets: [
+        "Fused multi-row SMEM super-kernel combines AttnRes block mixing + RMSNorm + in-register Q8_1 quantization in 1 launch.",
+        "6-way fused SoA Q8_0 attention projection reads 128-bit int4 weights at 1,587 GB/s peak bandwidth.",
+        "4-tap short causal convolutions update per-slot ring buffers inline—zero separate ring-update launches.",
+        "Top-8 sigmoid+bias router dispatches to CNT=1..8 grouped NVFP4 experts via [24][128] pointer table."
+      ],
+      specs: [
+        ["Visits", "0 .. 5 (6 visits)"],
+        ["Attention Mix", "5 SWA (W=1024) + 1 Full (L5)"],
+        ["MoE Precision", "NVFP4 hardware fp4x2"],
+        ["DFlash2 Tap", "Tap 0 captured at Visit 5"]
+      ],
+      range: [0, 5]
+    },
+    pass0: {
+      title: "Looped Core — Pass 0 (L6 – L17 · Visits 6 – 17)",
+      badge: "PASS 0 · RES2 ELIGIBLE",
+      badgeBg: "var(--ember-soft)",
+      badgeColor: "var(--ember)",
+      desc: "First sweep through the 12-layer recurrent reasoning core. Populates the cross-pass message banks (BUF_I12A & BUF_BANKOUT) that Pass 1 and Pass 2 will gate against.",
+      bullets: [
+        "Saves pre-loop AttnRes block stack so Pass 1 and Pass 2 cleanly re-enter Layer 6 with exact residual ancestry.",
+        "Full-attention visits L11 (v11) and L17 (v17) use dynamic 4-tap KV conv projections and write into Paged FP8 KV.",
+        "Cold pages from Pass 0 automatically compact to 2-bit Walsh-Hadamard residuals relative to Pass-2 anchors (36% smaller).",
+        "Supports LoopCD contrastive decoding by capturing Pass-0 exit logits when requested."
+      ],
+      specs: [
+        ["Visits", "6 .. 17 (12 visits)"],
+        ["Full-Attn Visits", "L11p0 (fv=1), L17p0 (fv=2)"],
+        ["Compaction", "LoopResidualInt2 (164 KiB)"],
+        ["Loop Controllers", "Inactive on Pass 0"]
+      ],
+      range: [6, 17]
+    },
+    pass1: {
+      title: "Looped Core — Pass 1 (L6 – L17 · Visits 18 – 29)",
+      badge: "LOOP CTRL ACTIVE · TAP 1 @ 23",
+      badgeBg: "var(--amber-soft)",
+      badgeColor: "var(--amber)",
+      desc: "Second iterative refinement pass over the exact same 12 physical weight layers, steered by low-rank BF16 gated loop controllers that blend current state with cross-pass messages.",
+      bullets: [
+        "Super-kernel fuses cross-pass msg_mix(2→4) + attnres_mix + 3-slot ctrl_pair_norm into 1 launch.",
+        "Parallel 3-way attention controllers (Q, K, V) run simultaneously across all 188 Blackwell SMs instead of 12 serial launches.",
+        "Fused gain + forget + tanh blend (ctrl_gfb_3x_bf16) collapses 3 kernels into 1 per attention & FFN sublayer.",
+        "Captures DFlash2 Tap 1 at Visit 23 (mid-Pass 1 hidden state)."
+      ],
+      specs: [
+        ["Visits", "18 .. 29 (12 visits)"],
+        ["Full-Attn Visits", "L11p1 (fv=3), L17p1 (fv=4)"],
+        ["Controllers", "3× Attn + 1× FFN BF16 gates"],
+        ["DFlash2 Tap", "Tap 1 captured at Visit 23"]
+      ],
+      range: [18, 29]
+    },
+    pass2: {
+      title: "Looped Core — Pass 2 (L6 – L17 · Visits 30 – 41)",
+      badge: "FP8 ANCHORS · TAP 2 @ 41",
+      badgeBg: "var(--teal-soft)",
+      badgeColor: "var(--teal)",
+      desc: "Final recurrent reasoning pass. Its full-attention KV caches (L11p2 & L17p2) serve as the high-precision FP8 anchors for Cross-Loop ResidualQuant INT2 compaction of Pass 0 and Pass 1.",
+      bullets: [
+        "Reads updated cross-pass message bank from Pass 1, completing 3× effective reasoning depth with 1× parameter footprint.",
+        "Full-attention visits L11p2 (fv=5) and L17p2 (fv=6) remain exact FP8 anchors across both ResidualInt2 and AnchorShared modes.",
+        "Split-K FlashDecoding saturates all 188 SMs for single-row decode; batched paged attention handles B=1..16 in parallel.",
+        "Captures DFlash2 Tap 2 at Visit 41 (loop exit representation)."
+      ],
+      specs: [
+        ["Visits", "30 .. 41 (12 visits)"],
+        ["Full-Attn Anchors", "L11p2 (fv=5), L17p2 (fv=6)"],
+        ["Anchor Precision", "Exact E4M3 FP8"],
+        ["DFlash2 Tap", "Tap 2 captured at Visit 41"]
+      ],
+      range: [30, 41]
+    },
+    coda: {
+      title: "Coda & Output Head (L18 – L23 · Visits 42 – 47)",
+      badge: "Q8_0 CODA · TAP 3 @ 48",
+      badgeBg: "var(--rose-soft)",
+      badgeColor: "var(--rose)",
+      desc: "High-precision output decoding layers. Layers 20–23 upgrade MoE experts from NVFP4 to Q8_0 for crisp token calibration, followed by the 200,058-vocab BF16 LM head, softcapping, and GPU argmax.",
+      bullets: [
+        "Layers 20–23 execute zero-stack grouped Q8_0 MoE (CNT=1..8) reading pre-quantized Q8_1 activations directly from L1/L2.",
+        "Final normed hidden state is captured as DFlash2 Tap 3 (Visit 48) before the LM head.",
+        "Tile-8 vectorized uint4 BF16 LM head scores 8 rows × 200,058 vocab in 0.79 ms (1.56 TB/s achieved).",
+        "GPU-side argmax transfers only 4 bytes/row D2H instead of 800 KiB FP32 logits."
+      ],
+      specs: [
+        ["Visits", "42 .. 47 (6 visits)"],
+        ["Coda MoE (L20–23)", "Q8_0 (8.46 MiB/expert)"],
+        ["LM Head (8 rows)", "0.79 ms · 200,058 vocab"],
+        ["D2H Transfer", "4 B / row (greedy argmax)"]
+      ],
+      range: [42, 47]
+    },
+    df2: {
+      title: "5-Layer GPU DFlash2 Block-8 Diffusion Drafter",
+      badge: "1.05 MS CUDA GRAPH",
+      badgeBg: "var(--violet-soft)",
+      badgeColor: "var(--violet)",
+      desc: "A dedicated 5-layer non-causal sliding-window diffusion drafter conditioned on the 4 captured target taps [5, 23, 41, 48]. Proposes up to 7 next tokens in parallel in ~1.05 ms with exact greedy verification.",
+      bullets: [
+        "Projects concatenated [4 × 2304] target taps into per-slot NeoX-RoPE FP16 KV rings (0.02 ms commit per step).",
+        "Runs 5 layers of group-16 dynamic conv2 + tile-8 SoA Q8_0 GEMMs + fused SwiGLU + in-register FlashAttention in 1 CUDA Graph.",
+        "32,768-token SoA Q8_0 shortlist head (79 MiB, 11.7× smaller than full BF16 head) + Top-16 calibrated tail LSE + rank-256 bilinear selector.",
+        "Per-slot KV rings enable Batched DFlash2 at c=2..4 (2×8, 3×5, 4×4) verified in a single 16-row target CUDA Graph!"
+      ],
+      specs: [
+        ["Draft Latency", "1.03 – 1.15 ms (1 Graph)"],
+        ["Context Commit", "0.02 ms async on stream"],
+        ["Mean Accept (code)", "+4.29 to +5.18 / 7 drafts"],
+        ["Solo / c=2 Speed", "360 tok/s / 346.6 tok/s"]
+      ],
+      range: [-1, -1]
+    }
+  };
+
+  const FULL_VISITS = new Set([5, 11, 17, 23, 29, 35, 41, 47]);
+  const ANCHOR_VISITS = new Set([35, 41]);
+  const TAP_VISITS = new Set([5, 23, 41, 47]);
+
+  function visitInfo(vi) {
+    if (vi < 6) return { layer: vi, pass: 0 };
+    if (vi < 18) return { layer: 6 + (vi - 6), pass: 0 };
+    if (vi < 30) return { layer: 6 + (vi - 18), pass: 1 };
+    if (vi < 42) return { layer: 6 + (vi - 30), pass: 2 };
+    return { layer: 18 + (vi - 42), pass: 0 };
+  }
+
+  const visitStrip = document.getElementById("visitStrip");
+  for (let vi = 0; vi < 48; vi++) {
+    const info = visitInfo(vi);
+    const el = document.createElement("div");
+    let cls = "vcell ";
+    if (ANCHOR_VISITS.has(vi)) cls += "anchor";
+    else if (FULL_VISITS.has(vi)) cls += "full";
+    else cls += "swa";
+    if (TAP_VISITS.has(vi)) cls += " tap";
+    el.className = cls;
+    el.dataset.vi = vi;
+    const kind = ANCHOR_VISITS.has(vi) ? "Pass-2 FP8 Anchor Full-Attn" : FULL_VISITS.has(vi) ? "Paged Full-Attn" : "SWA Ring (W=1024)";
+    const tapTxt = TAP_VISITS.has(vi) ? " · DFlash2 Tap" : "";
+    el.title = `Visit ${vi}: Layer ${info.layer} (Pass ${info.pass}) — ${kind}${tapTxt}`;
+    visitStrip.appendChild(el);
+  }
+
+  function renderStage(key) {
+    const s = STAGES[key];
+    document.querySelectorAll(".stage-btn").forEach(b => b.classList.toggle("active", b.dataset.stage === key));
+    document.getElementById("stageInspector").innerHTML = `
+      <div>
+        <div class="inspector-title">
+          <h3 style="margin:0;">${s.title}</h3>
+          <span class="inspector-badge" style="background:${s.badgeBg}; color:${s.badgeColor};">${s.badge}</span>
+        </div>
+        <p>${s.desc}</p>
+        <ul class="inspector-list">${s.bullets.map(b => `<li>${b}</li>`).join("")}</ul>
+      </div>
+      <div class="spec-box">
+        ${s.specs.map(([k, v]) => `<div class="spec-row"><span>${k}</span><span>${v}</span></div>`).join("")}
+      </div>
+    `;
+    const [lo, hi] = s.range;
+    document.querySelectorAll(".vcell").forEach(c => {
+      const vi = Number(c.dataset.vi);
+      if (lo < 0) c.classList.toggle("dim", !TAP_VISITS.has(vi));
+      else c.classList.toggle("dim", vi < lo || vi > hi);
+    });
+  }
+
+  document.getElementById("stageBar").addEventListener("click", e => {
+    const btn = e.target.closest(".stage-btn");
+    if (btn) renderStage(btn.dataset.stage);
+  });
+  renderStage("stem");
+
+  // ---- 2. Interactive KV Page Compaction Explorer ----
+  const KV_MODES = {
+    fp8: {
+      segs: [
+        { pct: 25, label: "Stem/Coda (L5,L23) 64K", bg: "var(--cyan)" },
+        { pct: 25, label: "Pass-2 Anchors 64K", bg: "var(--teal)" },
+        { pct: 50, label: "Pass-0 & Pass-1 Full FP8 128K", bg: "var(--ember)" }
+      ],
+      desc: "Hot window pages (most recent 16 pages = 256 tokens) stay in full E4M3 FP8 across all 8 full-attention visits for zero quantization work during active writes.",
+      specs: [
+        ["Page Size (16 tokens)", "256 KiB"],
+        ["Memory Savings", "Baseline (1.00×)"],
+        ["Accuracy vs FP8", "Exact (MAE = 0.0000)"],
+        ["Used For", "Active hot window + newly prefetched pages"]
+      ]
+    },
+    res2: {
+      segs: [
+        { pct: 25, label: "L5,L23 FP8 64K", bg: "var(--cyan)" },
+        { pct: 25, label: "Pass-2 Anchors 64K", bg: "var(--teal)" },
+        { pct: 14, label: "INT2 36K", bg: "var(--violet)" },
+        { pct: 36, label: "Saved 92 KiB", bg: "rgba(255,255,255,0.07)", color: "var(--text-muted)" }
+      ],
+      desc: "Cold pages run a fused GPU Walsh-Hadamard compaction kernel: Pass-0 & Pass-1 KV deltas against Pass-2 anchors are rotated, scaled, and packed to 2-bit integers—reconstructed on the fly inside paged attention.",
+      specs: [
+        ["Page Size (16 tokens)", "164 KiB (-36%)"],
+        ["Compression Ratio", "1.56×"],
+        ["Measured Parity", "MAE = 0.003779 vs exact FP8"],
+        ["Used For", "Auto-compacted cold pages (live on every turn)"]
+      ]
+    },
+    anchor: {
+      segs: [
+        { pct: 25, label: "L5,L23 FP8 64K", bg: "var(--cyan)" },
+        { pct: 25, label: "Pass-2 Anchors 64K", bg: "var(--teal)" },
+        { pct: 50, label: "Reclaimed 128 KiB (50% Saved)", bg: "rgba(255,255,255,0.07)", color: "var(--text-muted)" }
+      ],
+      desc: "Triggered by TIR deep-turn KV folding (≥4 tool hops & ≥1,200 older tokens): drops Pass-0/Pass-1 residuals completely and points those visits directly to their Pass-2 FP8 anchors—cutting KV in half instantly.",
+      specs: [
+        ["Page Size (16 tokens)", "128 KiB (-50%)"],
+        ["Compression Ratio", "2.00×"],
+        ["Kernel Overhead", "0 extra decode ops (direct anchor pointer)"],
+        ["Used For", "Deep multi-hop TIR sessions & ultra-long context"]
+      ]
+    }
+  };
+
+  function renderKv(mode) {
+    const m = KV_MODES[mode];
+    document.querySelectorAll("#kvTabs .tab-btn").forEach(b => b.classList.toggle("active", b.dataset.kv === mode));
+    document.getElementById("kvBar").innerHTML = m.segs.map(s =>
+      `<div class="page-seg" style="width:${s.pct}%; background:${s.bg}; ${s.color ? `color:${s.color};` : ""}">${s.label}</div>`
+    ).join("");
+    document.getElementById("kvDesc").textContent = m.desc;
+    document.getElementById("kvSpecs").innerHTML = m.specs.map(([k, v]) =>
+      `<div class="spec-row"><span>${k}</span><span>${v}</span></div>`
+    ).join("");
+  }
+
+  document.getElementById("kvTabs").addEventListener("click", e => {
+    const btn = e.target.closest(".tab-btn");
+    if (btn) renderKv(btn.dataset.kv);
+  });
+  renderKv("fp8");
+
+  // ---- 3. Interactive Adaptive Scheduler Explorer ----
+  const SCHED = {
+    1: {
+      title: "Solo DFlash2 Block-8 Speculative Decoding",
+      pill: "1 SEQ × 8 ROWS · 15.0 ms VERIFY",
+      desc: "Single-user interactive turns bypass the batch queue entirely: DFlash2 drafts 7 tokens in 1.05 ms, the target model verifies all 8 rows in one 15 ms CUDA Graph, accepting +4.29 drafts on average (5.29 tok/step).",
+      lanes: Array.from({length: 16}, (_, i) => i === 0 ? ["anchor", "S0", "anc"] : i < 8 ? ["draft", "S0", "d" + i] : ["", "—", "idle"]),
+      stats: [
+        ["291.6 tok/s", "HTTP SSE (360 steady CLI)", "var(--ember)"],
+        ["292.1 tok/s", "Per-User Throughput", "var(--amber)"],
+        ["36.0 ms", "TTFT p50 / p95", "var(--teal)"],
+        ["5.29 tok/step", "Mean Accepted (acc=+4.29)", "var(--violet)"]
+      ]
+    },
+    2: {
+      title: "Batched DFlash2 — 2 Sequences × Block-8 (16 Rows)",
+      pill: "2 SEQS × 8 ROWS = 16 ROWS · 1 GRAPH",
+      desc: "Closes the classic c=2 batching dip! Both sequences draft 7 tokens from their own DFlash2 KV rings and verify all 16 rows together in ONE 22 ms CUDA Graph—averaging 10.17 accepted tokens per step (+81% over plain c=2).",
+      lanes: Array.from({length: 16}, (_, i) => {
+        const s = i < 8 ? 0 : 1, k = i % 8;
+        return k === 0 ? ["anchor", "S" + s, "anc"] : ["draft", "S" + s, "d" + k];
+      }),
+      stats: [
+        ["346.6 tok/s", "Aggregate (+4.33× vs base)", "var(--violet)"],
+        ["189.6 tok/s", "Per-User Throughput", "var(--ember)"],
+        ["52.1 / 69.0 ms", "TTFT p50 / p95", "var(--teal)"],
+        ["10.17 tok/step", "Avg Accepted Across 2 Seqs", "var(--cyan)"]
+      ]
+    },
+    3: {
+      title: "Batched DFlash2 — 3 Sequences × Block-5 (15 Rows)",
+      pill: "3 SEQS × 5 ROWS = 15 ROWS · 1 GRAPH",
+      desc: "Each of the 3 concurrent turns drafts 4 tokens and shares one 15-row target CUDA Graph with race-free intra-sequence conv lookback—lifting per-user speed by +44% over plain continuous batching.",
+      lanes: Array.from({length: 16}, (_, i) => {
+        if (i >= 15) return ["", "—", "idle"];
+        const s = Math.floor(i / 5), k = i % 5;
+        return k === 0 ? ["anchor", "S" + s, "anc"] : ["draft", "S" + s, "d" + k];
+      }),
+      stats: [
+        ["278.9 tok/s", "Aggregate Throughput", "var(--violet)"],
+        ["123.0 tok/s", "Per-User (+44% vs plain)", "var(--ember)"],
+        ["73.2 / 104.6 ms", "TTFT p50 / p95", "var(--teal)"],
+        ["8.69 tok/step", "Avg Accepted Across 3 Seqs", "var(--cyan)"]
+      ]
+    },
+    4: {
+      title: "Batched DFlash2 — 4 Sequences × Block-4 (16 Rows)",
+      pill: "4 SEQS × 4 ROWS = 16 ROWS · 1 GRAPH",
+      desc: "Four independent sequences each propose 3 speculative drafts, filling all 16 GPU rows in one pass—averaging 9.98 tokens/step and ~99 tok/s per concurrent user.",
+      lanes: Array.from({length: 16}, (_, i) => {
+        const s = Math.floor(i / 4), k = i % 4;
+        return k === 0 ? ["anchor", "S" + s, "anc"] : ["draft", "S" + s, "d" + k];
+      }),
+      stats: [
+        ["340.7 tok/s", "Aggregate (4.47× vs base)", "var(--amber)"],
+        ["98.9 tok/s", "Per-User (+31% vs plain)", "var(--ember)"],
+        ["88.9 / 140.4 ms", "TTFT p50 / p95", "var(--teal)"],
+        ["9.98 tok/step", "Avg Accepted Across 4 Seqs", "var(--cyan)"]
+      ]
+    },
+    8: {
+      title: "Pure Continuous Batching — 8 Independent Sequences",
+      pill: "8 SEQS × 1 ROW · 0 ms DRAFT OVERHEAD",
+      desc: "At c ≥ 5, independent tokens already saturate the 8-row weight-reuse tiles with 100% acceptance and zero draft overhead. Burst-prefill priority drains all 8 prompts quickly and locks them into 128 synchronized steps.",
+      lanes: Array.from({length: 16}, (_, i) => i < 8 ? ["batch", "S" + i, "tok"] : ["", "—", "idle"]),
+      stats: [
+        ["391.4 tok/s", "Aggregate (4.32× vs base)", "var(--teal)"],
+        ["50.6 tok/s", "Per-User Throughput", "var(--cyan)"],
+        ["166.5 / 286 ms", "TTFT p50 / p95", "var(--amber)"],
+        ["7.66 / 8.0", "95.8% Batch Fill Efficiency", "var(--ember)"]
+      ]
+    },
+    16: {
+      title: "Full-Throttle Continuous Batching — 16 Sequences",
+      pill: "16 SEQS × 1 ROW · 650 TOK/S STEADY",
+      desc: "All 16 active micro-state slots run in lock-step via MicroSlotTables device indirection and CNT=1..8 grouped MoE at 1,674 GB/s—leaving 4 reserved slots intact for TIR snapshots and fork_think.",
+      lanes: Array.from({length: 16}, (_, i) => ["batch", "S" + i, "tok"]),
+      stats: [
+        ["548.0 tok/s", "Aggregate (6.00× vs base)", "var(--cyan)"],
+        ["35.1 tok/s", "Per-User (16/16 OK)", "var(--teal)"],
+        ["323 / 590 ms", "TTFT p50 / p95", "var(--amber)"],
+        ["15.40 / 16.0", "96.3% Fill · 650 tok/s Decode", "var(--ember)"]
+      ]
+    }
+  };
+
+  function renderSched(c) {
+    const s = SCHED[c];
+    document.querySelectorAll(".conc-btn").forEach(b => b.classList.toggle("active", Number(b.dataset.c) === c));
+    document.getElementById("schedTitle").textContent = s.title;
+    document.getElementById("schedPill").textContent = s.pill;
+    document.getElementById("schedDesc").textContent = s.desc;
+    document.getElementById("batchLanes").innerHTML = s.lanes.map(([cls, top, bot]) =>
+      `<div class="lane ${cls}"><span>${top}</span><span style="opacity:0.75;font-size:9px;">${bot}</span></div>`
+    ).join("");
+    document.getElementById("schedStats").innerHTML = s.stats.map(([num, lbl, col]) =>
+      `<div class="s-stat"><div class="num" style="color:${col};">${num}</div><div class="lbl">${lbl}</div></div>`
+    ).join("");
+  }
+
+  document.getElementById("concBtns").addEventListener("click", e => {
+    const btn = e.target.closest(".conc-btn");
+    if (btn) renderSched(Number(btn.dataset.c));
+  });
+  renderSched(1);
+
+  // ---- 4. Interactive RSI Pointer Table ----
+  let rsiPatched = false;
+  const PATCHED_SET = new Set([0, 7, 14]);
+  function renderRsi() {
+    const tbl = document.getElementById("ptrTable");
+    tbl.innerHTML = Array.from({length: 16}, (_, i) => {
+      const p = rsiPatched && PATCHED_SET.has(i);
+      return `<div class="ptr-cell ${p ? "patched" : ""}">E${i}<br>${p ? "RSI-v8" : "base"}</div>`;
+    }).join("");
+    document.getElementById("rsiStatus").innerHTML = rsiPatched
+      ? `Active Overlay <span>rsi-v8-cand1</span>: 3 experts (13.4 MiB) hot-swapped in <span>2.8 ms</span> · 125/128 experts still zero-copy shared with base VRAM.`
+      : `Active Table <span>base</span>: All 128 experts point to immutable base pack VRAM · Click "Simulate Live Patch" to hot-swap 3 trained experts.`;
+    document.getElementById("rsiToggle").textContent = rsiPatched ? "Rollback to Base (<0.5 ms)" : "Simulate Live Patch";
+  }
+  document.getElementById("rsiToggle").addEventListener("click", () => {
+    rsiPatched = !rsiPatched;
+    renderRsi();
+  });
+  renderRsi();
+</script>
+</body>
+</html>
