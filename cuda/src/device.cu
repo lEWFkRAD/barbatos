@@ -26,6 +26,89 @@ __global__ void vec_add_f32_kernel(const float* __restrict__ a,
     }
 }
 
+__global__ void argmax_f32_kernel(const float* __restrict__ logits,
+                                  int32_t* __restrict__ out_ids,
+                                  int32_t vocab) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* row = logits + (size_t)r * vocab;
+
+    float best_v = -INFINITY;
+    int32_t best_i = 0;
+    for (int i = tid; i < vocab; i += blockDim.x) {
+        float v = row[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+
+    // Warp reduce
+    for (int m = 16; m > 0; m >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best_v, m);
+        int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, m);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+    if ((tid & 31) == 0) {
+        sm_v[tid >> 5] = best_v;
+        sm_i[tid >> 5] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = sm_v[0];
+        int32_t fi = sm_i[0];
+        for (int w = 1; w < (blockDim.x >> 5); ++w) {
+            if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                fv = sm_v[w];
+                fi = sm_i[w];
+            }
+        }
+        out_ids[r] = fi;
+    }
+}
+
+// Textbook Plausibility-Masked Contrastive Decoding (LoopCD):
+// Restricts contrast strictly to V_head = { i : dst[i] >= max(dst) + log(0.1) }
+// so implausible/EOS tokens can NEVER be boosted by subtracting negative early logits!
+__global__ void contrastive_blend_f32_kernel(float* __restrict__ dst,
+                                             const float* __restrict__ early,
+                                             int32_t n,
+                                             float alpha) {
+    const int tid = threadIdx.x;
+    float local_max = -INFINITY;
+    for (int32_t i = tid; i < n; i += blockDim.x) {
+        local_max = fmaxf(local_max, dst[i]);
+    }
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, m));
+    }
+    __shared__ float sm[8];
+    if ((tid & 31) == 0) sm[tid >> 5] = local_max;
+    __syncthreads();
+    if (tid == 0) {
+        float m = sm[0];
+        for (int w = 1; w < (blockDim.x >> 5); ++w) m = fmaxf(m, sm[w]);
+        sm[0] = m - 2.30258509f; // max_logit + ln(0.1)
+    }
+    __syncthreads();
+    const float thresh = sm[0];
+    for (int32_t i = tid; i < n; i += blockDim.x) {
+        float v = dst[i];
+        if (v >= thresh) {
+            dst[i] = (1.0f + alpha) * v - alpha * early[i];
+        } else {
+            dst[i] = -1.0e9f;
+        }
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -144,6 +227,43 @@ int32_t kiln_cuda_vec_add_f32(const float* a, const float* b, float* out, int32_
     int32_t blocks = (n + threads - 1) / threads;
     vec_add_f32_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(a, b, out, n);
     return set_err(cudaGetLastError(), "vec_add_f32_kernel");
+}
+
+int32_t kiln_argmax_f32(const float* logits, int32_t* out_ids, int32_t rows, int32_t vocab, void* stream) {
+    if (rows <= 0 || vocab <= 0) return 0;
+    argmax_f32_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(logits, out_ids, vocab);
+    return set_err(cudaGetLastError(), "argmax_f32_kernel");
+}
+
+int32_t kiln_graph_begin_capture(void* stream) {
+    return set_err(cudaStreamBeginCapture((cudaStream_t)stream, cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
+}
+
+int32_t kiln_graph_end_capture(void* stream, void** out_exec) {
+    cudaGraph_t graph = nullptr;
+    cudaError_t err = cudaStreamEndCapture((cudaStream_t)stream, &graph);
+    if (err != cudaSuccess) return set_err(err, "cudaStreamEndCapture");
+    cudaGraphExec_t exec = nullptr;
+    err = cudaGraphInstantiate(&exec, graph, 0);
+    cudaGraphDestroy(graph);
+    if (err != cudaSuccess) return set_err(err, "cudaGraphInstantiate");
+    *out_exec = (void*)exec;
+    return 0;
+}
+
+int32_t kiln_graph_launch(void* exec, void* stream) {
+    return set_err(cudaGraphLaunch((cudaGraphExec_t)exec, (cudaStream_t)stream), "cudaGraphLaunch");
+}
+
+int32_t kiln_graph_destroy(void* exec) {
+    if (!exec) return 0;
+    return set_err(cudaGraphExecDestroy((cudaGraphExec_t)exec), "cudaGraphExecDestroy");
+}
+
+int32_t kiln_contrastive_blend_f32(float* dst_logits, const float* early_logits, int32_t n, float alpha, void* stream) {
+    if (n <= 0) return 0;
+    contrastive_blend_f32_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(dst_logits, early_logits, n, alpha);
+    return set_err(cudaGetLastError(), "contrastive_blend_f32_kernel");
 }
 
 } // extern "C"

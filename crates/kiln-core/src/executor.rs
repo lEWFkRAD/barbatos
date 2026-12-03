@@ -1,9 +1,13 @@
-//! Inkling-2-Mini 48-visit looped GPU executor using Split-State Paged CoW KV + Live RSI Overlay Pointer Tables.
+//! Inkling-2-Mini 48-visit looped GPU executor using Split-State Paged CoW KV,
+//! SM 12.0 CUDA Graph decode replay, GPU argmax, LoopCD contrastive decoding,
+//! batched speculative verification, and Live RSI Overlay Pointer Tables.
+
+use std::collections::HashMap;
 
 use anyhow::{bail, Result};
 use kiln_cuda_sys::{
-    check, ffi, CudaStream, DeviceBuf, KILN_FP8_PAGE_BYTES, KILN_HEAD_DIM, KILN_KV_HEADS,
-    KILN_PAGE_TOKENS, KILN_RES2_PAGE_BYTES,
+    check, ffi, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf, KILN_FP8_PAGE_BYTES, KILN_HEAD_DIM,
+    KILN_KV_HEADS, KILN_PAGE_TOKENS, KILN_RES2_PAGE_BYTES,
 };
 
 use crate::weights::Inkling2Weights;
@@ -15,20 +19,17 @@ const CONV_RING_LEN: usize = 16;
 pub enum LoopScheduleMode {
     /// Exact Inkling 2 Mini 3-pass loop (48 visits).
     Exact,
-    /// Loop-wise Contrastive Decoding (LoopCD): contrasts pass-3 logits against pass-1 logits.
+    /// Loop-wise Contrastive Decoding (LoopCD): contrasts final logits against Pass-1 early logits.
     Contrastive { alpha: f32 },
     /// Adaptive depth override (1, 2, or 3 passes).
     Passes(usize),
 }
 
 /// GPU Micro-State for one active slot (fixed ~100 MiB regardless of 32K vs 1M context!).
-/// Holds the 40 SWA visit KV rings + 48*4 short-convolution rings.
 pub struct SlotMicroGpu {
     pub swa_cap: usize,
-    /// Per SWA visit (indexed 0..40): FP8 K ring `[swa_cap, 8, 128]` and V ring `[swa_cap, 8, 128]`
     pub swa_k: Vec<DeviceBuf>,
     pub swa_v: Vec<DeviceBuf>,
-    /// Per visit (0..48): short-conv rings (`k_ring`, `v_ring` [16, 1024]; `a_ring`, `m_ring` [16, 2304])
     pub k_ring: Vec<DeviceBuf>,
     pub v_ring: Vec<DeviceBuf>,
     pub a_ring: Vec<DeviceBuf>,
@@ -83,6 +84,10 @@ impl SlotMicroGpu {
         })
     }
 
+    pub fn identity_key(&self) -> u64 {
+        self.swa_k.first().map(|b| b.device_addr()).unwrap_or(0)
+    }
+
     pub fn zero_all(&mut self, stream: &CudaStream) -> Result<()> {
         for b in &mut self.swa_k { b.zero_async(stream)?; }
         for b in &mut self.swa_v { b.zero_async(stream)?; }
@@ -93,7 +98,6 @@ impl SlotMicroGpu {
         Ok(())
     }
 
-    /// Snapshot this micro-state into `dst` (for O(1) TIR rollback or CoW `fork_think`).
     pub fn copy_into(&self, dst: &mut SlotMicroGpu, stream: &CudaStream) -> Result<()> {
         for (s, d) in self.swa_k.iter().zip(dst.swa_k.iter_mut()) { d.copy_from_device_async(s, stream)?; }
         for (s, d) in self.swa_v.iter().zip(dst.swa_v.iter_mut()) { d.copy_from_device_async(s, stream)?; }
@@ -105,8 +109,6 @@ impl SlotMicroGpu {
     }
 }
 
-/// GPU Paged Full-Attention Arena (16-token blocks for the 8 full-attention visits)
-/// + ResidualQuant INT2 compact page arena.
 pub struct PagedKvArenaGpu {
     pub fp8_pool: DeviceBuf,
     pub res2_pool: DeviceBuf,
@@ -130,47 +132,57 @@ impl PagedKvArenaGpu {
     }
 }
 
-/// Forward scratch buffers shared across sequential GPU launches (sized for `max_rows`).
 struct ExecScratch {
-    // 8 named row buffers matching Inkling 2's walk roles:
-    // 0:X0, 1:Pre, 2:I12a, 3:I12b, 4:BankOut, 5:I18, 6:H0, 7:H1
     role: [DeviceBuf; 8],
-    msgs: DeviceBuf,      // [4, max_rows, E]
-    mix: DeviceBuf,       // [3, max_rows, E]
-    nrm: DeviceBuf,       // [3, max_rows, E]
-    ctrl_pair: DeviceBuf, // [max_rows, 2*E]
-    ctrl_z: DeviceBuf,    // [max_rows, gate_rank]
-    ctrl_g: DeviceBuf,    // [max_rows, E]
-    ctrl_f: DeviceBuf,    // [max_rows, E]
+    msgs: DeviceBuf,
+    mix: DeviceBuf,
+    nrm: DeviceBuf,
+    ctrl_pair: DeviceBuf,
+    ctrl_z: DeviceBuf,
+    ctrl_g: DeviceBuf,
 
-    yq: DeviceBuf,        // [max_rows, 3072]
-    yr: DeviceBuf,        // [max_rows, 384]
-    ygate: DeviceBuf,     // [max_rows, 3072]
-    ysink: DeviceBuf,     // [max_rows, 24]
-    yk: DeviceBuf,        // [max_rows, 1024]
-    yv: DeviceBuf,        // [max_rows, 1024]
-    yk_taps: DeviceBuf,   // [max_rows, 32]
-    yv_taps: DeviceBuf,   // [max_rows, 32]
+    yq: DeviceBuf,
+    yr: DeviceBuf,
+    ygate: DeviceBuf,
+    ysink: DeviceBuf,
+    yk: DeviceBuf,
+    yv: DeviceBuf,
+    yk_taps: DeviceBuf,
+    yv_taps: DeviceBuf,
 
-    q_prep: DeviceBuf,    // [max_rows, 3072]
-    r_prep: DeviceBuf,    // [max_rows, 384]
-    attn_out: DeviceBuf,  // [max_rows, 3072]
-    o_proj: DeviceBuf,    // [max_rows, E]
-    resid: DeviceBuf,     // [max_rows, E]
+    q_prep: DeviceBuf,
+    r_prep: DeviceBuf,
+    attn_out: DeviceBuf,
+    o_proj: DeviceBuf,
+    resid: DeviceBuf,
 
-    r_logits: DeviceBuf,  // [max_rows, 128]
-    r_ids: DeviceBuf,     // [max_rows, 8] i32
-    r_weights: DeviceBuf, // [max_rows, 8] f32
-    moe_h: DeviceBuf,     // [max_rows * 8, n_ff]
-    moe_sum: DeviceBuf,   // [max_rows, E]
+    r_logits: DeviceBuf,
+    r_ids: DeviceBuf,
+    r_weights: DeviceBuf,
+    moe_h: DeviceBuf,
+    moe_sum: DeviceBuf,
+    /// Pre-quantized Q8_1 activation staging buffer (`[MAX_EXEC_ROWS, 128 * 36]`, fits in L1/L2 cache!)
+    q8_act: DeviceBuf,
 
-    logits: DeviceBuf,    // [unpadded_vocab] f32 (for last row)
-    tok_dev: DeviceBuf,   // [max_rows] i32
-    pos_dev: DeviceBuf,   // [max_rows] i32
-    page_ids_dev: DeviceBuf,  // [max_pages] u32
-    res2_ids_dev: DeviceBuf,  // [max_pages] u32
-    page_enc_dev: DeviceBuf,  // [max_pages] u8
+    /// Multi-row logits buffer (`[MAX_VERIFY_ROWS, unpadded_vocab]`) for speculative verification
+    logits: DeviceBuf,
+    /// Early-pass logits buffer (`[unpadded_vocab]`) for LoopCD contrastive decoding
+    early_logits: DeviceBuf,
+    /// GPU argmax output IDs (`[MAX_EXEC_ROWS] i32`)
+    argmax_dev: DeviceBuf,
+    /// Reusable pinned host buffer for 4-byte..128-byte argmax + token/pos staging
+    pinned_io: PinnedBuf,
+    /// Reusable pinned host buffer for full logits when temperature > 0
+    pinned_logits: PinnedBuf,
+
+    tok_dev: DeviceBuf,
+    pos_dev: DeviceBuf,
+    page_ids_dev: DeviceBuf,
+    res2_ids_dev: DeviceBuf,
+    page_enc_dev: DeviceBuf,
 }
+
+const MAX_VERIFY_LOGIT_ROWS: usize = 9; // anchor + up to 8 speculative draft tokens
 
 impl ExecScratch {
     fn alloc(max_rows: usize, n_embd: usize, n_ff: usize, gate_rank: usize, unpadded_vocab: usize, max_pages: usize) -> Result<Self> {
@@ -193,7 +205,6 @@ impl ExecScratch {
             ctrl_pair: DeviceBuf::alloc(2 * re)?,
             ctrl_z: DeviceBuf::alloc(max_rows * gate_rank * 4)?,
             ctrl_g: DeviceBuf::alloc(re)?,
-            ctrl_f: DeviceBuf::alloc(re)?,
             yq: DeviceBuf::alloc(max_rows * 3072 * 4)?,
             yr: DeviceBuf::alloc(max_rows * 384 * 4)?,
             ygate: DeviceBuf::alloc(max_rows * 3072 * 4)?,
@@ -212,7 +223,12 @@ impl ExecScratch {
             r_weights: DeviceBuf::alloc(max_rows * 8 * 4)?,
             moe_h: DeviceBuf::alloc(max_rows * 8 * n_ff * 4)?,
             moe_sum: DeviceBuf::alloc(re)?,
-            logits: DeviceBuf::alloc(unpadded_vocab * 4)?,
+            q8_act: DeviceBuf::alloc(max_rows * 128 * 36)?,
+            logits: DeviceBuf::alloc(MAX_VERIFY_LOGIT_ROWS * unpadded_vocab * 4)?,
+            early_logits: DeviceBuf::alloc(unpadded_vocab * 4)?,
+            argmax_dev: DeviceBuf::alloc(max_rows * 4)?,
+            pinned_io: PinnedBuf::alloc(64 * 1024)?,
+            pinned_logits: PinnedBuf::alloc(unpadded_vocab * 4)?,
             tok_dev: DeviceBuf::alloc(max_rows * 4)?,
             pos_dev: DeviceBuf::alloc(max_rows * 4)?,
             page_ids_dev: DeviceBuf::alloc(max_pages * 4)?,
@@ -222,12 +238,24 @@ impl ExecScratch {
     }
 }
 
+/// Cache key for captured single-token decode CUDA Graphs (collapses ~1,050 launches -> 1 launch!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GraphKey {
+    micro_addr: u64,
+    arena_addr: u64,
+    overlay_key: u64,
+    passes: usize,
+    contrastive_alpha_bits: u32,
+}
+
 pub struct Inkling2Executor {
     pub weights: Inkling2Weights,
     pub stream: CudaStream,
     scratch: ExecScratch,
-    /// Map from `visit_idx (0..48)` -> dense SWA index `0..40` (or usize::MAX for full visits)
     swa_idx_of_visit: Vec<usize>,
+    decode_graphs: HashMap<GraphKey, CudaGraphExec>,
+    pub graph_replays: u64,
+    pub graph_captures: u64,
 }
 
 const BUF_X0: usize = 0;
@@ -264,12 +292,166 @@ impl Inkling2Executor {
             stream,
             scratch,
             swa_idx_of_visit,
+            decode_graphs: HashMap::new(),
+            graph_replays: 0,
+            graph_captures: 0,
         })
     }
 
-    /// Runs a chunk of `tokens` starting at sequence position `pos0` through all 48 visits,
-    /// updating `micro` (SWA + conv rings) and `arena` (paged full-attention KV).
-    /// Returns `[unpadded_vocab]` FP32 logits for the **last** token in `tokens` when `compute_logits` is true.
+    pub fn invalidate_graphs(&mut self) {
+        self.decode_graphs.clear();
+    }
+
+    fn upload_step_meta(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        page_ids: &[u32],
+        res2_page_ids: &[u32],
+        page_encodings: &[u8],
+    ) -> Result<()> {
+        let rows = tokens.len();
+        let st = &self.stream;
+        // Stage tokens + positions in pinned memory for zero-stall H2D DMA
+        {
+            let p = self.scratch.pinned_io.as_mut_slice();
+            for (i, &t) in tokens.iter().enumerate() {
+                p[i * 4..(i + 1) * 4].copy_from_slice(&(t as i32).to_le_bytes());
+                let pos_off = rows * 4 + i * 4;
+                p[pos_off..pos_off + 4].copy_from_slice(&((pos0 + i) as i32).to_le_bytes());
+            }
+        }
+        let p = self.scratch.pinned_io.as_slice();
+        self.scratch.tok_dev.copy_from_host_async(&p[..rows * 4], st)?;
+        self.scratch.pos_dev.copy_from_host_async(&p[rows * 4..rows * 8], st)?;
+
+        if !page_ids.is_empty() {
+            let pid_bytes = unsafe { std::slice::from_raw_parts(page_ids.as_ptr() as *const u8, page_ids.len() * 4) };
+            self.scratch.page_ids_dev.copy_from_host_async(pid_bytes, st)?;
+        }
+        if !res2_page_ids.is_empty() {
+            let rid_bytes = unsafe { std::slice::from_raw_parts(res2_page_ids.as_ptr() as *const u8, res2_page_ids.len() * 4) };
+            self.scratch.res2_ids_dev.copy_from_host_async(rid_bytes, st)?;
+        }
+        if !page_encodings.is_empty() {
+            self.scratch.page_enc_dev.copy_from_host_async(page_encodings, st)?;
+        }
+        Ok(())
+    }
+
+    /// Ultra-fast CUDA-Graph-accelerated single-token greedy decode!
+    /// Collapses all ~1,050 launches across 48 visits + LM head + GPU argmax into ONE `cudaGraphLaunch`
+    /// and transfers only 4 bytes D2H!
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_step_greedy_graph(
+        &mut self,
+        token: u32,
+        pos: usize,
+        micro: &mut SlotMicroGpu,
+        arena: &mut PagedKvArenaGpu,
+        page_ids: &[u32],
+        res2_page_ids: &[u32],
+        page_encodings: &[u8],
+        overlay_layer_ptrs: Option<&[&DeviceBuf]>,
+        mode: LoopScheduleMode,
+    ) -> Result<u32> {
+        self.upload_step_meta(&[token], pos, page_ids, res2_page_ids, page_encodings)?;
+
+        let effective_passes = match mode {
+            LoopScheduleMode::Exact | LoopScheduleMode::Contrastive { .. } => self.weights.geo.loop_passes,
+            LoopScheduleMode::Passes(p) => p.clamp(1, self.weights.geo.loop_passes),
+        };
+        let alpha_bits = match mode {
+            LoopScheduleMode::Contrastive { alpha } => alpha.to_bits(),
+            _ => 0,
+        };
+        let overlay_key = overlay_layer_ptrs
+            .and_then(|v| v.first().map(|b| b.device_addr()))
+            .unwrap_or(0);
+        let key = GraphKey {
+            micro_addr: micro.identity_key(),
+            arena_addr: arena.fp8_pool.device_addr(),
+            overlay_key,
+            passes: effective_passes,
+            contrastive_alpha_bits: alpha_bits,
+        };
+
+        if let Some(graph) = self.decode_graphs.get(&key) {
+            graph.launch(&self.stream)?;
+            self.graph_replays += 1;
+        } else {
+            // Capture the entire 48-visit forward + LM head + GPU argmax into a CUDA Graph!
+            self.stream.sync()?;
+            CudaGraphExec::begin_capture(&self.stream)?;
+            let cap_res = self.launch_forward_kernels(
+                1,
+                micro,
+                arena,
+                overlay_layer_ptrs,
+                mode,
+                true,
+                false,
+                true,
+            );
+            if let Err(e) = cap_res {
+                let _ = CudaGraphExec::end_capture(&self.stream);
+                return Err(e);
+            }
+            let graph = CudaGraphExec::end_capture(&self.stream)?;
+            graph.launch(&self.stream)?;
+            self.decode_graphs.insert(key, graph);
+            self.graph_captures += 1;
+        }
+
+        self.scratch
+            .argmax_dev
+            .copy_range_d2h_async(0, &mut self.scratch.pinned_io.as_mut_slice()[..4], &self.stream)?;
+        self.stream.sync()?;
+        let id = i32::from_le_bytes(self.scratch.pinned_io.as_slice()[..4].try_into().unwrap());
+        Ok(id as u32)
+    }
+
+    /// Batched multi-token greedy verification for speculative decoding (`CorpusNgram` / `DFlash2`).
+    /// Runs `tokens` (`1..=MAX_VERIFY_LOGIT_ROWS`) in ONE batched forward pass and returns
+    /// GPU-argmaxed next tokens for EVERY row `0..tokens.len()`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_window_greedy(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        micro: &mut SlotMicroGpu,
+        arena: &mut PagedKvArenaGpu,
+        page_ids: &[u32],
+        res2_page_ids: &[u32],
+        page_encodings: &[u8],
+        overlay_layer_ptrs: Option<&[&DeviceBuf]>,
+        mode: LoopScheduleMode,
+    ) -> Result<Vec<u32>> {
+        let rows = tokens.len();
+        if rows == 0 || rows > MAX_VERIFY_LOGIT_ROWS {
+            bail!("verify_window_greedy rows {rows} must be in 1..={MAX_VERIFY_LOGIT_ROWS}");
+        }
+        self.upload_step_meta(tokens, pos0, page_ids, res2_page_ids, page_encodings)?;
+        self.launch_forward_kernels(rows, micro, arena, overlay_layer_ptrs, mode, true, true, true)?;
+
+        let byte_len = rows * 4;
+        self.scratch
+            .argmax_dev
+            .copy_range_d2h_async(0, &mut self.scratch.pinned_io.as_mut_slice()[..byte_len], &self.stream)?;
+        self.stream.sync()?;
+
+        let p = self.scratch.pinned_io.as_slice();
+        let mut out = Vec::with_capacity(rows);
+        for i in 0..rows {
+            let id = i32::from_le_bytes(p[i * 4..(i + 1) * 4].try_into().unwrap());
+            out.push(id as u32);
+        }
+        Ok(out)
+    }
+
+    /// Runs a chunk of `tokens` starting at sequence position `pos0`, returning full `[unpadded_vocab]`
+    /// FP32 logits for the last token when `compute_logits` is true (used for prefill & temperature > 0).
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_chunk(
         &mut self,
         tokens: &[u32],
@@ -286,74 +468,75 @@ impl Inkling2Executor {
         if tokens.is_empty() {
             return Ok(None);
         }
-        // Process in slices of MAX_EXEC_ROWS
         let mut off = 0usize;
         let mut last_logits = None;
         while off < tokens.len() {
             let take = (tokens.len() - off).min(MAX_EXEC_ROWS);
             let is_last_chunk = off + take == tokens.len();
-            let res = self.forward_window(
-                &tokens[off..off + take],
-                pos0 + off,
-                micro,
-                arena,
-                page_ids,
-                res2_page_ids,
-                page_encodings,
-                overlay_layer_ptrs,
-                mode,
-                compute_logits && is_last_chunk,
-            )?;
-            if is_last_chunk {
-                last_logits = res;
+            let want_logits = compute_logits && is_last_chunk;
+            self.upload_step_meta(&tokens[off..off + take], pos0 + off, page_ids, res2_page_ids, page_encodings)?;
+            self.launch_forward_kernels(take, micro, arena, overlay_layer_ptrs, mode, want_logits, false, false)?;
+            if want_logits {
+                let vocab = self.weights.geo.unpadded_vocab;
+                let bytes = vocab * 4;
+                self.scratch
+                    .logits
+                    .copy_range_d2h_async(0, &mut self.scratch.pinned_logits.as_mut_slice()[..bytes], &self.stream)?;
+                self.stream.sync()?;
+                let slice_f32: &[f32] = unsafe {
+                    std::slice::from_raw_parts(self.scratch.pinned_logits.as_slice().as_ptr() as *const f32, vocab)
+                };
+                last_logits = Some(slice_f32.to_vec());
+            } else {
+                self.stream.sync()?;
             }
             off += take;
         }
         Ok(last_logits)
     }
 
+    /// Pure device-only kernel sequence (graph-capturable: zero host allocations or syncs!).
     #[allow(clippy::too_many_arguments)]
-    fn forward_window(
+    fn launch_forward_kernels(
         &mut self,
-        tokens: &[u32],
-        pos0: usize,
+        rows: usize,
         micro: &mut SlotMicroGpu,
         arena: &mut PagedKvArenaGpu,
-        page_ids: &[u32],
-        res2_page_ids: &[u32],
-        page_encodings: &[u8],
         overlay_layer_ptrs: Option<&[&DeviceBuf]>,
         mode: LoopScheduleMode,
         compute_logits: bool,
-    ) -> Result<Option<Vec<f32>>> {
-        let rows = tokens.len();
-        if rows > MAX_EXEC_ROWS {
-            bail!("window rows {rows} > MAX_EXEC_ROWS {MAX_EXEC_ROWS}");
-        }
+        all_rows_logits: bool,
+        compute_argmax: bool,
+    ) -> Result<()> {
         let g = &self.weights.geo;
         let e = g.n_embd;
         let re_floats = rows * e;
         let re_bytes = re_floats * 4;
         let st = self.stream.raw();
 
-        // Upload tokens, positions, and page tables for this window
-        let tok_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-        let pos_i32: Vec<i32> = (0..rows).map(|i| (pos0 + i) as i32).collect();
-        let tok_bytes = unsafe { std::slice::from_raw_parts(tok_i32.as_ptr() as *const u8, rows * 4) };
-        let pos_bytes = unsafe { std::slice::from_raw_parts(pos_i32.as_ptr() as *const u8, rows * 4) };
-        self.scratch.tok_dev.copy_from_host_async(tok_bytes, &self.stream)?;
-        self.scratch.pos_dev.copy_from_host_async(pos_bytes, &self.stream)?;
-
-        if !page_ids.is_empty() {
-            let pid_bytes = unsafe { std::slice::from_raw_parts(page_ids.as_ptr() as *const u8, page_ids.len() * 4) };
-            self.scratch.page_ids_dev.copy_from_host_async(pid_bytes, &self.stream)?;
-        }
-        if !res2_page_ids.is_empty() {
-            let rid_bytes = unsafe { std::slice::from_raw_parts(res2_page_ids.as_ptr() as *const u8, res2_page_ids.len() * 4) };
-            self.scratch.res2_ids_dev.copy_from_host_async(rid_bytes, &self.stream)?;
-        }
-        if !page_encodings.is_empty() {
-            self.scratch.page_enc_dev.copy_from_host_async(page_encodings, &self.stream)?;
+        static PROFILE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let do_profile = rows == 1
+            && !compute_argmax
+            && *PROFILE_ENABLED.get_or_init(|| std::env::var_os("KILN_PROFILE").is_some());
+        let mut p_ctrl = 0.0f64;
+        let mut p_attn_proj = 0.0f64;
+        let mut p_attn_core = 0.0f64;
+        let mut p_attn_o = 0.0f64;
+        let mut p_moe_route = 0.0f64;
+        let mut p_moe_ffn = 0.0f64;
+        let mut p_misc = 0.0f64;
+        let mut p_lm = 0.0f64;
+        let mark = |acc: &mut f64, t0: &mut std::time::Instant| {
+            if do_profile {
+                let _ = self.stream.sync();
+                *acc += t0.elapsed().as_secs_f64() * 1000.0;
+                *t0 = std::time::Instant::now();
+            }
+        };
+        let mut t0 = std::time::Instant::now();
+        if do_profile {
+            let _ = self.stream.sync();
+            t0 = std::time::Instant::now();
         }
 
         // 1. Embedding + RMSNorm -> role[BUF_X0]
@@ -370,10 +553,13 @@ impl Inkling2Executor {
             )
         })?;
 
-        // Build walk dynamically according to LoopScheduleMode
         let effective_passes = match mode {
             LoopScheduleMode::Exact | LoopScheduleMode::Contrastive { .. } => g.loop_passes,
             LoopScheduleMode::Passes(p) => p.clamp(1, g.loop_passes),
+        };
+        let contrastive_alpha = match mode {
+            LoopScheduleMode::Contrastive { alpha } => Some(alpha),
+            _ => None,
         };
 
         let mut blocks: Vec<usize> = Vec::with_capacity(6);
@@ -387,6 +573,8 @@ impl Inkling2Executor {
             .filter(|v| v.layer < g.loop_start || v.layer >= g.loop_end || v.pass < effective_passes)
             .map(|v| v.visit_idx)
             .collect();
+
+        let mut captured_early_logits = false;
 
         for (step_idx, &vi) in active_visits.iter().enumerate() {
             let v = g.visits[vi];
@@ -422,7 +610,6 @@ impl Inkling2Executor {
 
             let has_msgs = v.pass > 0;
             if has_msgs {
-                // Mix 4 messages (Q, K, V, FFN) from previous pass's bank [mid(pass-1), BankOut]
                 let bank0 = self.scratch.role[mid_buf(v.pass - 1)].as_ptr() as *const f32;
                 let bank1 = self.scratch.role[BUF_BANKOUT].as_ptr() as *const f32;
                 let ptrs = [bank0, bank1];
@@ -443,7 +630,6 @@ impl Inkling2Executor {
                 })?;
             }
 
-            // ---- Attention Input Mix (+ Loop Controllers) + RMSNorm ----
             let n_in = if lw.is_full { 3 } else { 1 };
             let mut mix_ptrs = [std::ptr::null::<f32>(); 6];
             for (bi, &b_idx) in blocks.iter().enumerate() {
@@ -453,7 +639,6 @@ impl Inkling2Executor {
             let n_states = blocks.len() + 1;
 
             if l == 0 {
-                // Layer 0 uses X0 directly as attention input
                 check(unsafe {
                     ffi::kiln_cuda_memcpy_d2d_async(
                         self.scratch.mix.as_mut_ptr(),
@@ -504,90 +689,66 @@ impl Inkling2Executor {
                         ffi::kiln_ctrl_pair_norm(dest_ptr, msg_ptr, self.scratch.ctrl_pair.as_mut_ptr() as *mut f32, rows as i32, e as i32, g.rms_eps, st)
                     })?;
                     check(unsafe {
-                        ffi::kiln_bf16_gemm_f32(
-                            ctrl.down[s].as_ptr() as *const u16,
-                            self.scratch.ctrl_pair.as_ptr() as *const f32,
-                            self.scratch.ctrl_z.as_mut_ptr() as *mut f32,
-                            rows as i32,
-                            g.gate_rank as i32,
-                            (2 * e) as i32,
-                            st,
-                        )
+                        ffi::kiln_bf16_gemm_f32(ctrl.down[s].as_ptr() as *const u16, self.scratch.ctrl_pair.as_ptr() as *const f32, self.scratch.ctrl_z.as_mut_ptr() as *mut f32, rows as i32, g.gate_rank as i32, (2 * e) as i32, st)
                     })?;
                     check(unsafe {
-                        ffi::kiln_bf16_gemm_f32(
-                            ctrl.gain[s].as_ptr() as *const u16,
-                            self.scratch.ctrl_z.as_ptr() as *const f32,
-                            self.scratch.ctrl_g.as_mut_ptr() as *mut f32,
-                            rows as i32,
-                            e as i32,
-                            g.gate_rank as i32,
-                            st,
-                        )
-                    })?;
-                    check(unsafe {
-                        ffi::kiln_bf16_gemm_f32(
-                            ctrl.forget[s].as_ptr() as *const u16,
-                            self.scratch.ctrl_z.as_ptr() as *const f32,
-                            self.scratch.ctrl_f.as_mut_ptr() as *mut f32,
-                            rows as i32,
-                            e as i32,
-                            g.gate_rank as i32,
-                            st,
-                        )
-                    })?;
-                    // Blend into ctrl_g scratch then RMSNorm into nrm[s]
-                    check(unsafe {
-                        ffi::kiln_ctrl_blend(
+                        ffi::kiln_ctrl_gain_forget_blend_bf16(
                             dest_ptr,
                             msg_ptr,
-                            self.scratch.ctrl_g.as_ptr() as *const f32,
-                            self.scratch.ctrl_f.as_ptr() as *const f32,
+                            self.scratch.ctrl_z.as_ptr() as *const f32,
+                            ctrl.gain[s].as_ptr() as *const u16,
+                            ctrl.forget[s].as_ptr() as *const u16,
                             self.scratch.ctrl_g.as_mut_ptr() as *mut f32,
                             rows as i32,
                             e as i32,
+                            g.gate_rank as i32,
                             st,
                         )
                     })?;
                     check(unsafe {
-                        ffi::kiln_rmsnorm_f32(
-                            self.scratch.ctrl_g.as_ptr() as *const f32,
-                            norms[s].as_ptr() as *const f32,
-                            out_nrm,
-                            rows as i32,
-                            e as i32,
-                            g.rms_eps,
-                            st,
-                        )
+                        ffi::kiln_rmsnorm_f32(self.scratch.ctrl_g.as_ptr() as *const f32, norms[s].as_ptr() as *const f32, out_nrm, rows as i32, e as i32, g.rms_eps, st)
                     })?;
                 }
             }
 
             let xq_ptr = self.scratch.nrm.as_ptr() as *const f32;
-            let xk_ptr = if lw.is_full || has_msgs {
-                unsafe { xq_ptr.add(re_floats) }
-            } else {
-                xq_ptr
-            };
-            let xv_ptr = if lw.is_full || has_msgs {
-                unsafe { xq_ptr.add(2 * re_floats) }
-            } else {
-                xq_ptr
-            };
+            mark(&mut p_ctrl, &mut t0);
+            let distinct_kv = lw.is_full || has_msgs;
+            let xk_ptr = if distinct_kv { unsafe { xq_ptr.add(re_floats) } } else { xq_ptr };
+            let xv_ptr = if distinct_kv { unsafe { xq_ptr.add(2 * re_floats) } } else { xq_ptr };
 
-            // ---- Q, Rel, Gate, Sink, K, V (+ dynamic conv taps on Full layers) Projections ----
-            check(unsafe { ffi::kiln_q8_0_gemm_f32(lw.attn_q.as_ptr(), xq_ptr, self.scratch.yq.as_mut_ptr() as *mut f32, rows as i32, 3072, e as i32, st) })?;
-            check(unsafe { ffi::kiln_q8_0_gemm_f32(lw.attn_rel.as_ptr(), xq_ptr, self.scratch.yr.as_mut_ptr() as *mut f32, rows as i32, 384, e as i32, st) })?;
-            check(unsafe { ffi::kiln_q8_0_gemm_f32(lw.attn_gate.as_ptr(), xq_ptr, self.scratch.ygate.as_mut_ptr() as *mut f32, rows as i32, 3072, e as i32, st) })?;
-            check(unsafe { ffi::kiln_q8_0_gemm_f32(lw.attn_sink.as_ptr(), xq_ptr, self.scratch.ysink.as_mut_ptr() as *mut f32, rows as i32, 24, e as i32, st) })?;
-            check(unsafe { ffi::kiln_q8_0_gemm_f32(lw.attn_k.as_ptr(), xk_ptr, self.scratch.yk.as_mut_ptr() as *mut f32, rows as i32, 1024, e as i32, st) })?;
-            check(unsafe { ffi::kiln_q8_0_gemm_f32(lw.attn_v.as_ptr(), xv_ptr, self.scratch.yv.as_mut_ptr() as *mut f32, rows as i32, 1024, e as i32, st) })?;
-            if lw.is_full {
-                check(unsafe { ffi::kiln_q8_0_gemm_f32(lw.attn_k_conv_proj.as_ref().unwrap().as_ptr(), xk_ptr, self.scratch.yk_taps.as_mut_ptr() as *mut f32, rows as i32, 32, e as i32, st) })?;
-                check(unsafe { ffi::kiln_q8_0_gemm_f32(lw.attn_v_conv_proj.as_ref().unwrap().as_ptr(), xv_ptr, self.scratch.yv_taps.as_mut_ptr() as *mut f32, rows as i32, 32, e as i32, st) })?;
+            // Pre-quantize xq ONCE and fuse Q(3072)+Rel(384)+Gate(3072)+Sink(24) into ONE Blackwell launch!
+            check(unsafe { ffi::kiln_quantize_q8_1_f32(xq_ptr, self.scratch.q8_act.as_mut_ptr(), rows as i32, e as i32, st) })?;
+            check(unsafe {
+                ffi::kiln_q8_0_gemm_q4_preq_f32(
+                    lw.attn_q.as_ptr(), self.scratch.yq.as_mut_ptr() as *mut f32, 3072,
+                    lw.attn_rel.as_ptr(), self.scratch.yr.as_mut_ptr() as *mut f32, 384,
+                    lw.attn_gate.as_ptr(), self.scratch.ygate.as_mut_ptr() as *mut f32, 3072,
+                    lw.attn_sink.as_ptr(), self.scratch.ysink.as_mut_ptr() as *mut f32, 24,
+                    self.scratch.q8_act.as_ptr(),
+                    rows as i32,
+                    e as i32,
+                    st,
+                )
+            })?;
+            if !distinct_kv {
+                // Share the exact same pre-quantized xq_q8_1 for K and V (zero extra quantization!)
+                check(unsafe { ffi::kiln_q8_0_gemm_preq_f32(lw.attn_k.as_ptr(), self.scratch.q8_act.as_ptr(), self.scratch.yk.as_mut_ptr() as *mut f32, rows as i32, 1024, e as i32, st) })?;
+                check(unsafe { ffi::kiln_q8_0_gemm_preq_f32(lw.attn_v.as_ptr(), self.scratch.q8_act.as_ptr(), self.scratch.yv.as_mut_ptr() as *mut f32, rows as i32, 1024, e as i32, st) })?;
+            } else {
+                check(unsafe { ffi::kiln_quantize_q8_1_f32(xk_ptr, self.scratch.q8_act.as_mut_ptr(), rows as i32, e as i32, st) })?;
+                check(unsafe { ffi::kiln_q8_0_gemm_preq_f32(lw.attn_k.as_ptr(), self.scratch.q8_act.as_ptr(), self.scratch.yk.as_mut_ptr() as *mut f32, rows as i32, 1024, e as i32, st) })?;
+                if lw.is_full {
+                    check(unsafe { ffi::kiln_q8_0_gemm_preq_f32(lw.attn_k_conv_proj.as_ref().unwrap().as_ptr(), self.scratch.q8_act.as_ptr(), self.scratch.yk_taps.as_mut_ptr() as *mut f32, rows as i32, 32, e as i32, st) })?;
+                }
+                check(unsafe { ffi::kiln_quantize_q8_1_f32(xv_ptr, self.scratch.q8_act.as_mut_ptr(), rows as i32, e as i32, st) })?;
+                check(unsafe { ffi::kiln_q8_0_gemm_preq_f32(lw.attn_v.as_ptr(), self.scratch.q8_act.as_ptr(), self.scratch.yv.as_mut_ptr() as *mut f32, rows as i32, 1024, e as i32, st) })?;
+                if lw.is_full {
+                    check(unsafe { ffi::kiln_q8_0_gemm_preq_f32(lw.attn_v_conv_proj.as_ref().unwrap().as_ptr(), self.scratch.q8_act.as_ptr(), self.scratch.yv_taps.as_mut_ptr() as *mut f32, rows as i32, 32, e as i32, st) })?;
+                }
             }
+            mark(&mut p_attn_proj, &mut t0);
 
-            // ---- Attention Prep + KV Store + Attention ----
             if lw.is_full {
                 let fv = v.full_visit_idx.unwrap();
                 let anc = v.anchor_full_visit_idx.map(|x| x as i32).unwrap_or(-1);
@@ -702,11 +863,20 @@ impl Inkling2Executor {
                 })?;
             }
 
-            // ---- Output Projection + Post-Attention Conv + Block Residual ----
+            mark(&mut p_attn_core, &mut t0);
             check(unsafe {
-                ffi::kiln_q8_0_gemm_f32(
-                    lw.attn_output.as_ptr(),
+                ffi::kiln_quantize_q8_1_f32(
                     self.scratch.attn_out.as_ptr() as *const f32,
+                    self.scratch.q8_act.as_mut_ptr(),
+                    rows as i32,
+                    3072,
+                    st,
+                )
+            })?;
+            check(unsafe {
+                ffi::kiln_q8_0_gemm_preq_f32(
+                    lw.attn_output.as_ptr(),
+                    self.scratch.q8_act.as_ptr(),
                     self.scratch.o_proj.as_mut_ptr() as *mut f32,
                     rows as i32,
                     e as i32,
@@ -714,6 +884,7 @@ impl Inkling2Executor {
                     st,
                 )
             })?;
+            mark(&mut p_attn_o, &mut t0);
 
             let is_boundary = (l % g.attn_res_block_size) == 0;
             let resid_add = if is_boundary {
@@ -735,12 +906,10 @@ impl Inkling2Executor {
                 )
             })?;
 
-            // If this layer is a block boundary, its input `hid` joins finished blocks before FFN mix!
             if is_boundary {
                 blocks.push(hid);
             }
 
-            // ---- FFN Mix (+ Loop Controller 3) + RMSNorm ----
             let mut ffn_ptrs = [std::ptr::null::<f32>(); 6];
             for (bi, &b_idx) in blocks.iter().enumerate() {
                 ffn_ptrs[bi] = self.scratch.role[b_idx].as_ptr() as *const f32;
@@ -774,13 +943,18 @@ impl Inkling2Executor {
                     ffi::kiln_bf16_gemm_f32(ctrl.down[3].as_ptr() as *const u16, self.scratch.ctrl_pair.as_ptr() as *const f32, self.scratch.ctrl_z.as_mut_ptr() as *mut f32, rows as i32, g.gate_rank as i32, (2 * e) as i32, st)
                 })?;
                 check(unsafe {
-                    ffi::kiln_bf16_gemm_f32(ctrl.gain[3].as_ptr() as *const u16, self.scratch.ctrl_z.as_ptr() as *const f32, self.scratch.ctrl_g.as_mut_ptr() as *mut f32, rows as i32, e as i32, g.gate_rank as i32, st)
-                })?;
-                check(unsafe {
-                    ffi::kiln_bf16_gemm_f32(ctrl.forget[3].as_ptr() as *const u16, self.scratch.ctrl_z.as_ptr() as *const f32, self.scratch.ctrl_f.as_mut_ptr() as *mut f32, rows as i32, e as i32, g.gate_rank as i32, st)
-                })?;
-                check(unsafe {
-                    ffi::kiln_ctrl_blend(dest_ptr, msg_ptr, self.scratch.ctrl_g.as_ptr() as *const f32, self.scratch.ctrl_f.as_ptr() as *const f32, self.scratch.ctrl_g.as_mut_ptr() as *mut f32, rows as i32, e as i32, st)
+                    ffi::kiln_ctrl_gain_forget_blend_bf16(
+                        dest_ptr,
+                        msg_ptr,
+                        self.scratch.ctrl_z.as_ptr() as *const f32,
+                        ctrl.gain[3].as_ptr() as *const u16,
+                        ctrl.forget[3].as_ptr() as *const u16,
+                        self.scratch.ctrl_g.as_mut_ptr() as *mut f32,
+                        rows as i32,
+                        e as i32,
+                        g.gate_rank as i32,
+                        st,
+                    )
                 })?;
                 self.scratch.ctrl_g.as_ptr() as *const f32
             };
@@ -797,7 +971,7 @@ impl Inkling2Executor {
                 )
             })?;
 
-            // ---- MoE Router + Live RSI Overlay Expert Dispatch ----
+            mark(&mut p_misc, &mut t0);
             check(unsafe {
                 ffi::kiln_f32_gemm_f32(
                     lw.router_w.as_ptr() as *const f32,
@@ -822,6 +996,7 @@ impl Inkling2Executor {
                     st,
                 )
             })?;
+            mark(&mut p_moe_route, &mut t0);
 
             let exp_ptrs_dev = overlay_layer_ptrs
                 .and_then(|ov| ov.get(l).copied())
@@ -844,8 +1019,8 @@ impl Inkling2Executor {
                     st,
                 )
             })?;
+            mark(&mut p_moe_ffn, &mut t0);
 
-            // ---- Post-FFN Conv + Residual -> role[out_buf] ----
             check(unsafe {
                 ffi::kiln_post_conv_resid(
                     self.scratch.moe_sum.as_ptr() as *const f32,
@@ -860,7 +1035,29 @@ impl Inkling2Executor {
                 )
             })?;
 
-            // Advance `hid` (a later pass reads Pre again!)
+            // LoopCD: capture Pass-0 exit logits on last row when contrastive decoding is enabled!
+            if compute_logits && !all_rows_logits && contrastive_alpha.is_some() && v.pass == 0 && l == g.loop_end - 1 {
+                let last_off = (rows - 1) * e;
+                let mut eptrs = [std::ptr::null::<f32>(); 6];
+                for (bi, &b_idx) in blocks.iter().enumerate() {
+                    eptrs[bi] = unsafe { (self.scratch.role[b_idx].as_ptr() as *const f32).add(last_off) };
+                }
+                eptrs[blocks.len()] = unsafe { (self.scratch.role[out_buf].as_ptr() as *const f32).add(last_off) };
+                check(unsafe {
+                    ffi::kiln_attnres_mix(eptrs.as_ptr(), (blocks.len() + 1) as i32, self.weights.output_res_query.as_ptr() as *const f32, 1, 1, e as i32, g.rms_eps, self.scratch.mix.as_mut_ptr() as *mut f32, e as i64, st)
+                })?;
+                check(unsafe {
+                    ffi::kiln_rmsnorm_f32(self.scratch.mix.as_ptr() as *const f32, self.weights.output_norm.as_ptr() as *const f32, self.scratch.nrm.as_mut_ptr() as *mut f32, 1, e as i32, g.rms_eps, st)
+                })?;
+                check(unsafe {
+                    ffi::kiln_bf16_gemm_f32(self.weights.output_weight.as_ptr() as *const u16, self.scratch.nrm.as_ptr() as *const f32, self.scratch.early_logits.as_mut_ptr() as *mut f32, 1, g.unpadded_vocab as i32, e as i32, st)
+                })?;
+                check(unsafe {
+                    ffi::kiln_logit_softcap_f32(self.scratch.early_logits.as_mut_ptr() as *mut f32, g.unpadded_vocab as i32, g.logit_softcap, st)
+                })?;
+                captured_early_logits = true;
+            }
+
             hid = if let Some(nx) = nx_visit {
                 if nx.layer == g.loop_start { BUF_PRE } else { out_buf }
             } else {
@@ -869,17 +1066,16 @@ impl Inkling2Executor {
         }
 
         if !compute_logits {
-            self.stream.sync()?;
-            return Ok(None);
+            return Ok(());
         }
 
-        // ---- Final Output Mix + RMSNorm + BF16 LM Head + Softcap (last row only) ----
-        let last_row_off = (rows - 1) * e;
+        let logit_rows = if all_rows_logits { rows } else { 1 };
+        let row_off = if all_rows_logits { 0 } else { (rows - 1) * e };
         let mut head_ptrs = [std::ptr::null::<f32>(); 6];
         for (bi, &b_idx) in blocks.iter().enumerate() {
-            head_ptrs[bi] = unsafe { (self.scratch.role[b_idx].as_ptr() as *const f32).add(last_row_off) };
+            head_ptrs[bi] = unsafe { (self.scratch.role[b_idx].as_ptr() as *const f32).add(row_off) };
         }
-        head_ptrs[blocks.len()] = unsafe { (self.scratch.role[hid].as_ptr() as *const f32).add(last_row_off) };
+        head_ptrs[blocks.len()] = unsafe { (self.scratch.role[hid].as_ptr() as *const f32).add(row_off) };
 
         check(unsafe {
             ffi::kiln_attnres_mix(
@@ -887,11 +1083,11 @@ impl Inkling2Executor {
                 (blocks.len() + 1) as i32,
                 self.weights.output_res_query.as_ptr() as *const f32,
                 1,
-                1,
+                logit_rows as i32,
                 e as i32,
                 g.rms_eps,
                 self.scratch.mix.as_mut_ptr() as *mut f32,
-                e as i64,
+                (logit_rows * e) as i64,
                 st,
             )
         })?;
@@ -900,7 +1096,7 @@ impl Inkling2Executor {
                 self.scratch.mix.as_ptr() as *const f32,
                 self.weights.output_norm.as_ptr() as *const f32,
                 self.scratch.nrm.as_mut_ptr() as *mut f32,
-                1,
+                logit_rows as i32,
                 e as i32,
                 g.rms_eps,
                 st,
@@ -911,7 +1107,7 @@ impl Inkling2Executor {
                 self.weights.output_weight.as_ptr() as *const u16,
                 self.scratch.nrm.as_ptr() as *const f32,
                 self.scratch.logits.as_mut_ptr() as *mut f32,
-                1,
+                logit_rows as i32,
                 g.unpadded_vocab as i32,
                 e as i32,
                 st,
@@ -920,19 +1116,45 @@ impl Inkling2Executor {
         check(unsafe {
             ffi::kiln_logit_softcap_f32(
                 self.scratch.logits.as_mut_ptr() as *mut f32,
-                g.unpadded_vocab as i32,
+                (logit_rows * g.unpadded_vocab) as i32,
                 g.logit_softcap,
                 st,
             )
         })?;
 
-        let mut logits_host = vec![0.0f32; g.unpadded_vocab];
-        let logits_bytes = unsafe {
-            std::slice::from_raw_parts_mut(logits_host.as_mut_ptr() as *mut u8, logits_host.len() * 4)
-        };
-        self.scratch.logits.copy_to_host_async(logits_bytes, &self.stream)?;
-        self.stream.sync()?;
-        Ok(Some(logits_host))
+        if captured_early_logits {
+            if let Some(alpha) = contrastive_alpha {
+                check(unsafe {
+                    ffi::kiln_contrastive_blend_f32(
+                        self.scratch.logits.as_mut_ptr() as *mut f32,
+                        self.scratch.early_logits.as_ptr() as *const f32,
+                        g.unpadded_vocab as i32,
+                        alpha,
+                        st,
+                    )
+                })?;
+            }
+        }
+
+        if compute_argmax {
+            check(unsafe {
+                ffi::kiln_argmax_f32(
+                    self.scratch.logits.as_ptr() as *const f32,
+                    self.scratch.argmax_dev.as_mut_ptr() as *mut i32,
+                    logit_rows as i32,
+                    g.unpadded_vocab as i32,
+                    st,
+                )
+            })?;
+        }
+        mark(&mut p_lm, &mut t0);
+        if do_profile {
+            let tot = p_ctrl + p_attn_proj + p_attn_core + p_attn_o + p_misc + p_moe_route + p_moe_ffn + p_lm;
+            eprintln!(
+                "[KILN_PROFILE] total={tot:.2}ms | ctrl+mix={p_ctrl:.2}ms attn_proj={p_attn_proj:.2}ms attn_core={p_attn_core:.2}ms attn_o={p_attn_o:.2}ms ffn_ctrl+misc={p_misc:.2}ms moe_route={p_moe_route:.2}ms moe_ffn={p_moe_ffn:.2}ms lm_head={p_lm:.2}ms"
+            );
+        }
+        Ok(())
     }
 
     pub fn compact_page_to_residual(&self, arena: &mut PagedKvArenaGpu, fp8_page_id: u32, res2_page_id: u32) -> Result<()> {
@@ -942,7 +1164,6 @@ impl Inkling2Executor {
     }
 }
 
-/// Simple deterministic & nucleus sampler.
 pub fn sample_token(logits: &[f32], temperature: f32) -> u32 {
     if temperature <= 0.0 || logits.is_empty() {
         let mut best_i = 0usize;
@@ -955,7 +1176,6 @@ pub fn sample_token(logits: &[f32], temperature: f32) -> u32 {
         }
         return best_i as u32;
     }
-    // Softmax + top-k=40 sampling with fast xorshift RNG
     let mut top: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
     top.sort_by(|a, b| b.1.total_cmp(&a.1));
     top.truncate(40);
@@ -993,7 +1213,7 @@ impl Default for CorpusNgramDrafter {
     fn default() -> Self {
         Self {
             max_n: 5,
-            max_draft: 8,
+            max_draft: 6,
         }
     }
 }
@@ -1001,12 +1221,11 @@ impl Default for CorpusNgramDrafter {
 impl CorpusNgramDrafter {
     pub fn propose(&self, context: &[u32]) -> Vec<u32> {
         let len = context.len();
-        if len < 3 {
+        if len < 4 {
             return Vec::new();
         }
         for n in (2..=self.max_n.min(len - 1)).rev() {
             let needle = &context[len - n..];
-            // Search backwards for most recent occurrence in context
             for pos in (0..len - n).rev() {
                 if &context[pos..pos + n] == needle {
                     let start = pos + n;

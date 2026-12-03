@@ -54,6 +54,30 @@ const char* kiln_cuda_last_error(void);
 
 int32_t kiln_cuda_vec_add_f32(const float* a, const float* b, float* out, int32_t n, void* stream);
 
+// GPU-side batched argmax: out_ids[r] = argmax_j logits[r * vocab + j] (eliminates 800 KiB D2H on greedy decode!)
+int32_t kiln_argmax_f32(
+    const float* logits,
+    int32_t* out_ids,
+    int32_t rows,
+    int32_t vocab,
+    void* stream
+);
+
+// CUDA Graph capture/replay for zero-launch-overhead 48-visit decode!
+int32_t kiln_graph_begin_capture(void* stream);
+int32_t kiln_graph_end_capture(void* stream, void** out_exec);
+int32_t kiln_graph_launch(void* exec, void* stream);
+int32_t kiln_graph_destroy(void* exec);
+
+// LoopCD contrastive logit blend: dst[i] = (1 + alpha) * dst[i] - alpha * early[i]
+int32_t kiln_contrastive_blend_f32(
+    float* dst_logits,
+    const float* early_logits,
+    int32_t n,
+    float alpha,
+    void* stream
+);
+
 // ---- Dense & Embedding Kernels (dense_gemv.cu) ----
 
 // Embed token_ids[rows] from BF16 table [vocab, n_embd], apply RMSNorm(weight, eps) -> out[rows, n_embd]
@@ -86,6 +110,38 @@ int32_t kiln_q8_0_gemm_f32(
     float* out_f32,
     int32_t rows,
     int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
+
+// Pre-quantize x_f32[rows, in_dim] -> Q8_1 blocks (36 bytes per 32 floats) ONCE per activation vector
+int32_t kiln_quantize_q8_1_f32(
+    const float* x_f32,
+    void* x_q8_1,
+    int32_t rows,
+    int32_t in_dim,
+    void* stream
+);
+
+// Zero-SMEM, zero-barrier Q8_0 GEMV/GEMM against pre-quantized Q8_1 activation in L1/L2 cache
+int32_t kiln_q8_0_gemm_preq_f32(
+    const void* w_q8_0,
+    const void* x_q8_1,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
+
+// Fused 4-way Q8_0 projection sharing a single pre-quantized Q8_1 activation (e.g. Q+Rel+Gate+Sink)
+int32_t kiln_q8_0_gemm_q4_preq_f32(
+    const void* w0, float* out0, int32_t d0,
+    const void* w1, float* out1, int32_t d1,
+    const void* w2, float* out2, int32_t d2,
+    const void* w3, float* out3, int32_t d3,
+    const void* x_q8_1,
+    int32_t rows,
     int32_t in_dim,
     void* stream
 );
@@ -151,6 +207,20 @@ int32_t kiln_ctrl_blend(
     float* out,              // [rows, dim] (may alias dest)
     int32_t rows,
     int32_t dim,
+    void* stream
+);
+
+// Fused loop-controller gain + forget BF16 projections + tanh blend (replaces 3 serial launches with 1!)
+int32_t kiln_ctrl_gain_forget_blend_bf16(
+    const float* dest,
+    const float* msg,
+    const float* z_f32,
+    const uint16_t* gain_bf16,
+    const uint16_t* forget_bf16,
+    float* out,
+    int32_t rows,
+    int32_t dim,
+    int32_t rank,
     void* stream
 );
 

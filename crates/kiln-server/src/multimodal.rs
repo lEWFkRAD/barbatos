@@ -1,0 +1,449 @@
+//! Flexible OpenAI / Modesty multimodal chat message deserializer and normalizer.
+//!
+//! Normalizes:
+//! - `content`: plain `String`, `null` / omitted, or multimodal part arrays
+//!   (`[{"type": "text", "text": "..."}, {"type": "image_url", "image_url": {"url": "..."}}]`)
+//!   into `kiln_loader::ChatMessage` without ever returning HTTP 422 on multimodal turns.
+//! - `role`: case-normalized, mapping `"developer"` -> `"system"` and `"function"` -> `"tool"`.
+//! - `reasoning_content` (and `"reasoning"` alias)
+//! - `tool_calls` (both OpenAI `{id, type, function}` and compact `{name, arguments}` shapes)
+//! - `tool` role messages (`tool_call_id`, `name`, string/multimodal/JSON content).
+
+use kiln_loader::ChatMessage;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+const MAX_INLINE_IMAGE_URL_LEN: usize = 160;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ImageUrlField {
+    Object {
+        url: String,
+        #[serde(default)]
+        detail: Option<String>,
+    },
+    Plain(String),
+}
+
+impl ImageUrlField {
+    fn url(&self) -> &str {
+        match self {
+            ImageUrlField::Object { url, .. } => url.as_str(),
+            ImageUrlField::Plain(url) => url.as_str(),
+        }
+    }
+
+    fn detail(&self) -> Option<&str> {
+        match self {
+            ImageUrlField::Object { detail, .. } => detail.as_deref(),
+            ImageUrlField::Plain(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ContentPart {
+    Structured {
+        #[serde(rename = "type")]
+        kind: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        image_url: Option<ImageUrlField>,
+        #[serde(default)]
+        url: Option<String>,
+    },
+    PlainText(String),
+    Other(Value),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum FlexibleContent {
+    Text(String),
+    Parts(Vec<ContentPart>),
+    Other(Value),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FlexibleChatMessage {
+    pub role: String,
+    #[serde(default)]
+    pub content: Option<FlexibleContent>,
+    #[serde(default, alias = "reasoning")]
+    pub reasoning_content: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<Value>>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl FlexibleChatMessage {
+    /// Normalize this wire message into `kiln_loader::ChatMessage`.
+    pub fn into_chat_message(self) -> ChatMessage {
+        let role = normalize_role(&self.role);
+        let content = self.content.and_then(flatten_content);
+        let reasoning_content = self.reasoning_content.filter(|s| !s.is_empty());
+        let tool_calls = self.tool_calls.and_then(normalize_tool_calls);
+        let tool_call_id = self
+            .tool_call_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let name = self
+            .name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        ChatMessage {
+            role,
+            content,
+            reasoning_content,
+            tool_calls,
+            tool_call_id,
+            name,
+        }
+    }
+}
+
+impl From<FlexibleChatMessage> for ChatMessage {
+    fn from(msg: FlexibleChatMessage) -> Self {
+        msg.into_chat_message()
+    }
+}
+
+pub fn normalize_messages(messages: Vec<FlexibleChatMessage>) -> Vec<ChatMessage> {
+    messages
+        .into_iter()
+        .map(FlexibleChatMessage::into_chat_message)
+        .collect()
+}
+
+fn normalize_role(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "system" | "developer" => "system".to_string(),
+        "user" => "user".to_string(),
+        "assistant" | "model" => "assistant".to_string(),
+        "tool" | "function" => "tool".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn format_image_placeholder(url: Option<&str>, detail: Option<&str>) -> String {
+    let detail_suffix = detail
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(|d| format!(", detail={d}"))
+        .unwrap_or_default();
+
+    let Some(raw_url) = url.map(str::trim).filter(|u| !u.is_empty()) else {
+        return if detail_suffix.is_empty() {
+            "[image]".to_string()
+        } else {
+            format!("[image{detail_suffix}]")
+        };
+    };
+
+    if let Some(after_data) = raw_url.strip_prefix("data:") {
+        let mime = after_data
+            .split([';', ','])
+            .next()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("embedded");
+        return format!("[image: {mime}{detail_suffix}]");
+    }
+
+    if raw_url.len() <= MAX_INLINE_IMAGE_URL_LEN {
+        format!("[image: {raw_url}{detail_suffix}]")
+    } else {
+        let prefix: String = raw_url.chars().take(MAX_INLINE_IMAGE_URL_LEN).collect();
+        format!("[image: {prefix}...{detail_suffix}]")
+    }
+}
+
+fn flatten_part(part: ContentPart) -> Option<String> {
+    match part {
+        ContentPart::PlainText(text) => (!text.is_empty()).then_some(text),
+        ContentPart::Structured {
+            kind,
+            text,
+            image_url,
+            url,
+        } => {
+            let kind_norm = kind.trim().to_ascii_lowercase();
+            match kind_norm.as_str() {
+                "text" | "input_text" | "output_text" => text.filter(|t| !t.is_empty()),
+                "image_url" | "image" | "input_image" => {
+                    let resolved_url = image_url
+                        .as_ref()
+                        .map(ImageUrlField::url)
+                        .or(url.as_deref());
+                    let detail = image_url.as_ref().and_then(ImageUrlField::detail);
+                    Some(format_image_placeholder(resolved_url, detail))
+                }
+                "input_audio" | "audio" => Some("[audio]".to_string()),
+                "file" | "document" => Some("[file]".to_string()),
+                _ => {
+                    if let Some(t) = text.filter(|t| !t.is_empty()) {
+                        Some(t)
+                    } else if !kind_norm.is_empty() {
+                        Some(format!("[{kind_norm}]"))
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+        ContentPart::Other(val) => flatten_unknown_value(val),
+    }
+}
+
+fn flatten_unknown_value(val: Value) -> Option<String> {
+    match val {
+        Value::Null => None,
+        Value::String(s) => (!s.is_empty()).then_some(s),
+        Value::Object(ref map) => {
+            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                if !text.is_empty() {
+                    return Some(text.to_string());
+                }
+            }
+            if map.get("image_url").is_some() {
+                let url = map
+                    .get("image_url")
+                    .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)));
+                return Some(format_image_placeholder(url, None));
+            }
+            Some(val.to_string())
+        }
+        other => Some(other.to_string()),
+    }
+}
+
+fn flatten_content(content: FlexibleContent) -> Option<String> {
+    match content {
+        FlexibleContent::Text(s) => Some(s),
+        FlexibleContent::Parts(parts) => {
+            let mut segments = Vec::with_capacity(parts.len());
+            for part in parts {
+                if let Some(seg) = flatten_part(part) {
+                    segments.push(seg);
+                }
+            }
+            if segments.is_empty() {
+                None
+            } else {
+                Some(segments.join("\n"))
+            }
+        }
+        FlexibleContent::Other(val) => flatten_unknown_value(val),
+    }
+}
+
+fn normalize_tool_calls(calls: Vec<Value>) -> Option<Vec<Value>> {
+    if calls.is_empty() {
+        return None;
+    }
+    let normalized: Vec<Value> = calls
+        .into_iter()
+        .enumerate()
+        .map(|(idx, tc)| normalize_single_tool_call(idx, tc))
+        .collect();
+    Some(normalized)
+}
+
+fn stringify_arguments(val: Option<&Value>) -> String {
+    match val {
+        None | Some(Value::Null) => "{}".to_string(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
+    }
+}
+
+fn normalize_single_tool_call(idx: usize, tc: Value) -> Value {
+    let Some(obj) = tc.as_object() else {
+        return tc;
+    };
+
+    if let Some(func) = obj.get("function").and_then(Value::as_object) {
+        let name = func
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let arguments = stringify_arguments(func.get("arguments"));
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("call_{idx}"));
+        let kind = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("function");
+        return json!({
+            "id": id,
+            "type": kind,
+            "function": {
+                "name": name,
+                "arguments": arguments,
+            }
+        });
+    }
+
+    if let Some(name) = obj.get("name").and_then(Value::as_str) {
+        let arguments = stringify_arguments(obj.get("arguments").or_else(|| obj.get("args")));
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("call_{idx}"));
+        return json!({
+            "id": id,
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": arguments,
+            }
+        });
+    }
+
+    tc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_plain_string_and_null_content() {
+        let msgs: Vec<FlexibleChatMessage> = serde_json::from_value(json!([
+            { "role": "developer", "content": "Be concise." },
+            { "role": "user", "content": "Hello world" },
+            { "role": "assistant", "content": null },
+            { "role": "user" }
+        ]))
+        .expect("should deserialize string, null, and omitted content");
+
+        let norm = normalize_messages(msgs);
+        assert_eq!(norm.len(), 4);
+        assert_eq!(norm[0].role, "system");
+        assert_eq!(norm[0].content.as_deref(), Some("Be concise."));
+        assert_eq!(norm[1].role, "user");
+        assert_eq!(norm[1].content.as_deref(), Some("Hello world"));
+        assert_eq!(norm[2].role, "assistant");
+        assert_eq!(norm[2].content, None);
+        assert_eq!(norm[3].role, "user");
+        assert_eq!(norm[3].content, None);
+    }
+
+    #[test]
+    fn deserializes_multimodal_text_and_image_array() {
+        let payload = json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "What is shown in these two images?" },
+                { "type": "image_url", "image_url": { "url": "https://example.com/diagram.png", "detail": "high" } },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==" } },
+                { "type": "input_text", "text": "Focus on the legend." }
+            ]
+        });
+
+        let msg: FlexibleChatMessage =
+            serde_json::from_value(payload).expect("multimodal array must never fail");
+        let norm = msg.into_chat_message();
+        assert_eq!(norm.role, "user");
+        let text = norm.content.expect("normalized multimodal text");
+        assert!(text.contains("What is shown in these two images?"));
+        assert!(text.contains("[image: https://example.com/diagram.png, detail=high]"));
+        assert!(text.contains("[image: image/png]"));
+        assert!(!text.contains("iVBORw0KGgo"), "base64 bytes should not bloat prompt");
+        assert!(text.contains("Focus on the legend."));
+    }
+
+    #[test]
+    fn deserializes_assistant_tool_calls_reasoning_and_tool_role() {
+        let msgs: Vec<FlexibleChatMessage> = serde_json::from_value(json!([
+            {
+                "role": "assistant",
+                "content": null,
+                "reasoning_content": "Need to inspect Cargo.toml first.",
+                "tool_calls": [
+                    {
+                        "id": "call_read_1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": "{\"path\":\"Cargo.toml\"}"
+                        }
+                    },
+                    {
+                        "name": "python_calc",
+                        "arguments": { "code": "2 + 2" }
+                    }
+                ]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_read_1",
+                "name": "read_file",
+                "content": [
+                    { "type": "text", "text": "[workspace]\nmembers = [\"crates/kiln-server\"]" }
+                ]
+            }
+        ]))
+        .expect("assistant tool_calls + reasoning_content + tool role must deserialize");
+
+        let norm = normalize_messages(msgs);
+        assert_eq!(norm.len(), 2);
+
+        let asst = &norm[0];
+        assert_eq!(asst.role, "assistant");
+        assert_eq!(asst.content, None);
+        assert_eq!(
+            asst.reasoning_content.as_deref(),
+            Some("Need to inspect Cargo.toml first.")
+        );
+        let tcs = asst.tool_calls.as_ref().expect("normalized tool_calls");
+        assert_eq!(tcs.len(), 2);
+        assert_eq!(tcs[0]["id"], "call_read_1");
+        assert_eq!(tcs[0]["type"], "function");
+        assert_eq!(tcs[0]["function"]["name"], "read_file");
+        assert_eq!(tcs[0]["function"]["arguments"], "{\"path\":\"Cargo.toml\"}");
+        assert_eq!(tcs[1]["id"], "call_1");
+        assert_eq!(tcs[1]["type"], "function");
+        assert_eq!(tcs[1]["function"]["name"], "python_calc");
+        assert_eq!(tcs[1]["function"]["arguments"], "{\"code\":\"2 + 2\"}");
+
+        let tool_msg = &norm[1];
+        assert_eq!(tool_msg.role, "tool");
+        assert_eq!(tool_msg.tool_call_id.as_deref(), Some("call_read_1"));
+        assert_eq!(tool_msg.name.as_deref(), Some("read_file"));
+        assert_eq!(
+            tool_msg.content.as_deref(),
+            Some("[workspace]\nmembers = [\"crates/kiln-server\"]")
+        );
+    }
+
+    #[test]
+    fn deserializes_reasoning_alias_and_empty_tool_calls() {
+        let msg: FlexibleChatMessage = serde_json::from_value(json!({
+            "role": "assistant",
+            "content": "Final answer",
+            "reasoning": "Step-by-step thought",
+            "tool_calls": []
+        }))
+        .unwrap();
+        let norm = msg.into_chat_message();
+        assert_eq!(norm.reasoning_content.as_deref(), Some("Step-by-step thought"));
+        assert_eq!(norm.tool_calls, None);
+        assert_eq!(norm.content.as_deref(), Some("Final answer"));
+    }
+}

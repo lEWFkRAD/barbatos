@@ -1,5 +1,6 @@
 #include "kiln_cuda.h"
 
+#include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cmath>
@@ -23,9 +24,8 @@ __device__ __forceinline__ float tau_of(int p, float log_floor, float log_alpha)
     return 1.0f + log_alpha * logf(fmaxf((float)(p + 1) / log_floor, 1.0f));
 }
 
-// Block-attention residual mix:
-// For each query q, score(i) = (queries[q] . rms_norm(s[i])) / sqrt(dim),
-// out[q] = sum_i softmax(score)_i * rms_norm(s[i]).
+// Single-pass Block-attention residual mix:
+// Reads each state vector ONCE to compute inv_rms AND all n_queries dot products (2 barriers instead of 23!).
 __global__ void attnres_mix_kernel(
     MixPtrs st,
     int32_t n_states,
@@ -44,54 +44,48 @@ __global__ void attnres_mix_kernel(
 
     __shared__ float s_inv[kMaxMix];
     __shared__ float s_dot[4][kMaxMix];
-    __shared__ float red[8];
-
-    // Step 1: compute inv_rms for each state
-    for (int i = 0; i < n_states; ++i) {
-        const float* sp = st.s[i] + (size_t)r * dim;
-        float ss = 0.0f;
-        for (int c = tid; c < dim; c += blockDim.x) {
-            float v = sp[c];
-            ss = fmaf(v, v, ss);
-        }
-        ss = warp_sum(ss);
-        if (lane == 0) red[warp] = ss;
-        __syncthreads();
-        if (tid == 0) {
-            float total = 0.0f;
-            for (int w = 0; w < n_warps; ++w) total += red[w];
-            s_inv[i] = rsqrtf(total / (float)dim + eps);
-        }
-        __syncthreads();
-    }
+    __shared__ float red_ss[8];
+    __shared__ float red_d[4][8];
+    __shared__ float w_eff[4][kMaxMix];
 
     const float scale = rsqrtf((float)dim);
 
-    // Step 2: compute dot(query[q], s[i]) * inv[i] * scale
-    for (int q = 0; q < n_queries; ++q) {
-        const float* qp = queries + (size_t)q * dim;
-        for (int i = 0; i < n_states; ++i) {
-            const float* sp = st.s[i] + (size_t)r * dim;
-            float d = 0.0f;
-            for (int c = tid; c < dim; c += blockDim.x) {
-                d = fmaf(qp[c], sp[c], d);
+    // Single pass per state i: compute ss AND all q=0..n_queries-1 dots together!
+    for (int i = 0; i < n_states; ++i) {
+        const float* sp = st.s[i] + (size_t)r * dim;
+        float ss = 0.0f;
+        float dq[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int c = tid; c < dim; c += blockDim.x) {
+            float v = sp[c];
+            ss = fmaf(v, v, ss);
+            for (int q = 0; q < n_queries; ++q) {
+                dq[q] = fmaf(queries[(size_t)q * dim + c], v, dq[q]);
             }
-            d = warp_sum(d);
-            if (lane == 0) red[warp] = d;
-            __syncthreads();
-            if (tid == 0) {
-                float total = 0.0f;
-                for (int w = 0; w < n_warps; ++w) total += red[w];
-                s_dot[q][i] = total * s_inv[i] * scale;
-            }
-            __syncthreads();
         }
+        ss = warp_sum(ss);
+        if (lane == 0) red_ss[warp] = ss;
+        for (int q = 0; q < n_queries; ++q) {
+            float d = warp_sum(dq[q]);
+            if (lane == 0) red_d[q][warp] = d;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float total_ss = 0.0f;
+            for (int w = 0; w < n_warps; ++w) total_ss += red_ss[w];
+            float inv = rsqrtf(total_ss / (float)dim + eps);
+            s_inv[i] = inv;
+            for (int q = 0; q < n_queries; ++q) {
+                float total_d = 0.0f;
+                for (int w = 0; w < n_warps; ++w) total_d += red_d[q][w];
+                s_dot[q][i] = total_d * inv * scale;
+            }
+        }
+        __syncthreads();
     }
 
-    // Step 3: softmax per query & weighted sum of normed states
-    for (int q = 0; q < n_queries; ++q) {
-        __shared__ float w_eff[kMaxMix];
-        if (tid == 0) {
+    // Compute all softmax weights once on thread 0
+    if (tid == 0) {
+        for (int q = 0; q < n_queries; ++q) {
             float m = -INFINITY;
             for (int i = 0; i < n_states; ++i) m = fmaxf(m, s_dot[q][i]);
             float den = 0.0f;
@@ -102,20 +96,25 @@ __global__ void attnres_mix_kernel(
             }
             float inv_den = 1.0f / den;
             for (int i = 0; i < n_states; ++i) {
-                w_eff[i] = (ex[i] * inv_den) * s_inv[i];
+                w_eff[q][i] = (ex[i] * inv_den) * s_inv[i];
             }
         }
-        __syncthreads();
+    }
+    __syncthreads();
 
-        float* dst = out + (size_t)q * out_stride + (size_t)r * dim;
-        for (int c = tid; c < dim; c += blockDim.x) {
+    // Weighted sum for all queries in one loop reading each st.s[i][c] once!
+    for (int c = tid; c < dim; c += blockDim.x) {
+        float sv[kMaxMix];
+        for (int i = 0; i < n_states; ++i) {
+            sv[i] = st.s[i][(size_t)r * dim + c];
+        }
+        for (int q = 0; q < n_queries; ++q) {
             float acc = 0.0f;
             for (int i = 0; i < n_states; ++i) {
-                acc = fmaf(w_eff[i], st.s[i][(size_t)r * dim + c], acc);
+                acc = fmaf(w_eff[q][i], sv[i], acc);
             }
-            dst[c] = acc;
+            out[(size_t)q * out_stride + (size_t)r * dim + c] = acc;
         }
-        __syncthreads();
     }
 }
 
@@ -181,6 +180,101 @@ __global__ void ctrl_blend_kernel(
     float f = tanhf(forget_out[idx]);
     float g = tanhf(gain_out[idx]);
     out[idx] = (1.0f - f) * dest[idx] + g * msg[idx];
+}
+
+// Fused loop-controller gain + forget BF16 GEMV + tanh blend:
+// 128 threads = 16 groups of 8 lanes -> 16 channels/block -> 144 blocks saturating Blackwell SMs!
+// Replaces 3 serial launches (gain + forget + blend) with ONE 100%-active fused launch!
+__global__ void __launch_bounds__(128) ctrl_gain_forget_blend_bf16_kernel(
+    const float* __restrict__ dest,
+    const float* __restrict__ msg,
+    const float* __restrict__ z_f32,
+    const uint16_t* __restrict__ gain_bf16,
+    const uint16_t* __restrict__ forget_bf16,
+    float* __restrict__ out,
+    int32_t dim,
+    int32_t rank
+) {
+    __shared__ float sz[128];
+    const int tid = threadIdx.x;
+    const int r = blockIdx.y;
+    const float* z_row = z_f32 + (size_t)r * rank;
+    if (tid < rank) sz[tid] = z_row[tid];
+    __syncthreads();
+
+    const int grp = tid >> 3;   // 0..15
+    const int sub = tid & 7;    // 0..7
+    const int c = blockIdx.x * 16 + grp;
+    if (c >= dim) return;
+
+    float g_acc = 0.0f;
+    float f_acc = 0.0f;
+    const uint16_t* gw = gain_bf16 + (size_t)c * rank;
+    const uint16_t* fw = forget_bf16 + (size_t)c * rank;
+
+    if ((rank & 7) == 0 && (((uintptr_t)gw) & 15) == 0 && (((uintptr_t)fw) & 15) == 0) {
+        const uint4* gv = reinterpret_cast<const uint4*>(gw);
+        const uint4* fv = reinterpret_cast<const uint4*>(fw);
+        const int n8 = rank >> 3;
+        for (int i = sub; i < n8; i += 8) {
+            const uint4 gu = gv[i];
+            const uint4 fu = fv[i];
+            const float* zp = sz + (i << 3);
+
+            __nv_bfloat162 gb0, gb1, gb2, gb3, fb0, fb1, fb2, fb3;
+            *reinterpret_cast<uint32_t*>(&gb0) = gu.x;
+            *reinterpret_cast<uint32_t*>(&gb1) = gu.y;
+            *reinterpret_cast<uint32_t*>(&gb2) = gu.z;
+            *reinterpret_cast<uint32_t*>(&gb3) = gu.w;
+            *reinterpret_cast<uint32_t*>(&fb0) = fu.x;
+            *reinterpret_cast<uint32_t*>(&fb1) = fu.y;
+            *reinterpret_cast<uint32_t*>(&fb2) = fu.z;
+            *reinterpret_cast<uint32_t*>(&fb3) = fu.w;
+
+            float2 g0 = __bfloat1622float2(gb0);
+            float2 g1 = __bfloat1622float2(gb1);
+            float2 g2 = __bfloat1622float2(gb2);
+            float2 g3 = __bfloat1622float2(gb3);
+            float2 f0 = __bfloat1622float2(fb0);
+            float2 f1 = __bfloat1622float2(fb1);
+            float2 f2 = __bfloat1622float2(fb2);
+            float2 f3 = __bfloat1622float2(fb3);
+
+            g_acc = fmaf(g0.x, zp[0], g_acc); g_acc = fmaf(g0.y, zp[1], g_acc);
+            g_acc = fmaf(g1.x, zp[2], g_acc); g_acc = fmaf(g1.y, zp[3], g_acc);
+            g_acc = fmaf(g2.x, zp[4], g_acc); g_acc = fmaf(g2.y, zp[5], g_acc);
+            g_acc = fmaf(g3.x, zp[6], g_acc); g_acc = fmaf(g3.y, zp[7], g_acc);
+
+            f_acc = fmaf(f0.x, zp[0], f_acc); f_acc = fmaf(f0.y, zp[1], f_acc);
+            f_acc = fmaf(f1.x, zp[2], f_acc); f_acc = fmaf(f1.y, zp[3], f_acc);
+            f_acc = fmaf(f2.x, zp[4], f_acc); f_acc = fmaf(f2.y, zp[5], f_acc);
+            f_acc = fmaf(f3.x, zp[6], f_acc); f_acc = fmaf(f3.y, zp[7], f_acc);
+        }
+    } else {
+        for (int k = sub; k < rank; k += 8) {
+            __nv_bfloat16 gb, fb;
+            *reinterpret_cast<uint16_t*>(&gb) = gw[k];
+            *reinterpret_cast<uint16_t*>(&fb) = fw[k];
+            float zv = sz[k];
+            g_acc = fmaf(__bfloat162float(gb), zv, g_acc);
+            f_acc = fmaf(__bfloat162float(fb), zv, f_acc);
+        }
+    }
+
+    // Reduce within the 8-lane sub-group
+    g_acc += __shfl_xor_sync(0xffffffffu, g_acc, 4);
+    g_acc += __shfl_xor_sync(0xffffffffu, g_acc, 2);
+    g_acc += __shfl_xor_sync(0xffffffffu, g_acc, 1);
+    f_acc += __shfl_xor_sync(0xffffffffu, f_acc, 4);
+    f_acc += __shfl_xor_sync(0xffffffffu, f_acc, 2);
+    f_acc += __shfl_xor_sync(0xffffffffu, f_acc, 1);
+
+    if (sub == 0) {
+        const size_t idx = (size_t)r * dim + c;
+        const float f = tanhf(f_acc);
+        const float g = tanhf(g_acc);
+        out[idx] = (1.0f - f) * dest[idx] + g * msg[idx];
+    }
 }
 
 // Prepares Q, R (clipped + optional log-scaled), and K, V (4-tap short conv + key clip / value RMSNorm)
@@ -440,6 +534,25 @@ int32_t kiln_ctrl_blend(
     if (total <= 0) return 0;
     ctrl_blend_kernel<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
         dest, msg, gain_out, forget_out, out, total);
+    return (int32_t)cudaGetLastError();
+}
+
+int32_t kiln_ctrl_gain_forget_blend_bf16(
+    const float* dest,
+    const float* msg,
+    const float* z_f32,
+    const uint16_t* gain_bf16,
+    const uint16_t* forget_bf16,
+    float* out,
+    int32_t rows,
+    int32_t dim,
+    int32_t rank,
+    void* stream
+) {
+    if (rows <= 0 || dim <= 0) return 0;
+    dim3 grid((dim + 15) / 16, rows);
+    ctrl_gain_forget_blend_bf16_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        dest, msg, z_f32, gain_bf16, forget_bf16, out, dim, rank);
     return (int32_t)cudaGetLastError();
 }
 

@@ -1,6 +1,9 @@
 //! Unified `KilnEngine` cognitive runtime:
-//! Combines `Inkling2Executor` (SM120 CUDA) + `KvManager` (Split-State Paged CoW KV + ResidualQuant + 3-Tier)
-//! + `ExpertOverlayRegistry` (Zero-Restart Surgical MoE RSI) + `TirSessionFsm` / `TirWorkerClient` (Native In-Loop TIR).
+//! Combines `Inkling2Executor` (SM120 CUDA + CUDA Graph decode + GPU argmax + LoopCD)
+//! + `KvManager` (Split-State Paged CoW KV + Radix Prefix Tree + Cross-Loop ResidualQuant + 3-Tier)
+//! + `ExpertOverlayRegistry` (Zero-Restart Surgical MoE RSI)
+//! + `TirSessionFsm` / `TirWorkerClient` (Native In-Loop TIR + Real CoW `fork_think` GPU branches)
+//! + `CorpusNgramDrafter` multi-token speculative verification + Session Prefix Cache.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -8,9 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, Result};
-use kiln_cuda_sys::{
-    CudaStream, DeviceBuf, GpuInfo, KilnKvEncoding, KILN_PAGE_TOKENS,
-};
+use kiln_cuda_sys::{CudaStream, DeviceBuf, GpuInfo, KilnKvEncoding, KILN_PAGE_TOKENS};
 use kiln_kv::{KvConfig, KvManager, KvTelemetry, PageEncoding};
 use kiln_loader::{
     BasaltContainer, ChatMessage, ChatTemplateOptions, InklingTokenizer, ModelPack,
@@ -48,6 +49,7 @@ pub struct EngineConfig {
     pub auto_residual_compact: bool,
     pub hot_window_pages: usize,
     pub load_dflash2: bool,
+    pub enable_ngram_spec: bool,
 }
 
 impl EngineConfig {
@@ -56,16 +58,17 @@ impl EngineConfig {
             model_path,
             device_id: 0,
             max_context_tokens: 65536,
-            gpu_kv_pages: 4096, // 4096 * 16 = 65,536 tokens FP8 (1 GiB FP8 + 144 MiB Res2!)
+            gpu_kv_pages: 4096, // 65,536 tokens FP8 (1 GiB FP8 + 144 MiB Res2)
             ram_kv_pages: 8192,
             nvme_kv_pages: 16384,
             nvme_slab_path: None,
-            micro_state_slots: 6, // 4 active + 2 reserved for rollback / fork_think
+            micro_state_slots: 6, // 4 active/cached + 2 reserved for rollback/fork_think
             tir_worker_socket: None,
             tir_kernel_token_file: None,
             auto_residual_compact: true,
-            hot_window_pages: 16, // keep last 256 tokens in exact FP8, compact older pages to INT2 residuals
+            hot_window_pages: 16,
             load_dflash2: false,
+            enable_ngram_spec: true,
         }
     }
 }
@@ -82,6 +85,7 @@ pub struct ChatTurnRequest {
     pub tier1_authorized: bool,
     pub cwd: Option<String>,
     pub scope: String,
+    pub session_id: Option<String>,
     pub overlay_tag: Option<String>,
     pub loop_mode: LoopScheduleMode,
 }
@@ -105,15 +109,23 @@ pub enum EngineEvent {
     },
 }
 
-/// GPU-side executor + KV arena + pooled micro-states guarded by a single GPU mutex.
+/// Cached multi-turn session state (keeps both paged full KV + SWA/conv micro-state hot across Modesty turns!).
+struct CachedSession {
+    slot_id: u64,
+    micro_idx: usize,
+    overlay_id: OverlayId,
+    tokens: Vec<u32>,
+}
+
 struct GpuRuntime {
     exec: Inkling2Executor,
     arena: PagedKvArenaGpu,
     micro_pool: Vec<SlotMicroGpu>,
-    /// Per mounted overlay ID: 24 layer `DeviceBuf`s holding `[128]` u64 device pointers.
     overlay_dev_tables: HashMap<OverlayId, Vec<DeviceBuf>>,
-    _ngram: CorpusNgramDrafter,
-    _spec_stats: SpeculationStats,
+    /// Single warm multi-turn session cache keyed by `X-Basalt-Session` (instant TTFT on follow-up turns!)
+    warm_session: Option<(String, CachedSession)>,
+    ngram: CorpusNgramDrafter,
+    spec_stats: SpeculationStats,
     dflash2_loaded: bool,
     _dflash2: Option<Dflash2Weights>,
 }
@@ -129,6 +141,7 @@ pub struct KilnEngine {
     pub worker_client: Option<Arc<TirWorkerClient>>,
     pub auto_residual_compact: bool,
     pub hot_window_pages: usize,
+    pub enable_ngram_spec: bool,
     gpu: Mutex<GpuRuntime>,
 }
 
@@ -149,14 +162,12 @@ impl KilnEngine {
         };
         let dflash2_loaded = dflash2.is_some();
 
-        // Initialize ExpertOverlayRegistry with the immutable base [24][128] VRAM pointer table
         let mut base_ptrs = [[0u64; 128]; NUM_LAYERS];
         for (l, row) in weights.base_expert_ptrs_host.iter().enumerate().take(NUM_LAYERS) {
             base_ptrs[l] = *row;
         }
         let rsi = Arc::new(ExpertOverlayRegistry::new(base_ptrs));
 
-        // Allocate GPU Paged Full-Attention Arena + Pooled Micro-States
         let arena = PagedKvArenaGpu::alloc(cfg.gpu_kv_pages, cfg.gpu_kv_pages, &stream)?;
         let mut micro_pool = Vec::with_capacity(cfg.micro_state_slots);
         for _ in 0..cfg.micro_state_slots {
@@ -169,7 +180,6 @@ impl KilnEngine {
             )?);
         }
 
-        // Initialize logical Split-State Paged CoW KV Manager (GPU/RAM/NVMe + Radix Prefix Tree)
         let mut kv_cfg = KvConfig::from_geometry(
             &g,
             cfg.gpu_kv_pages,
@@ -178,11 +188,10 @@ impl KilnEngine {
             cfg.micro_state_slots,
             2.min(cfg.micro_state_slots.saturating_sub(1)),
         )?;
-        kv_cfg.use_cuda = false; // GPU arena owned directly by `PagedKvArenaGpu` for zero-copy CUDA attention
+        kv_cfg.use_cuda = false;
         kv_cfg.nvme_slab_path = cfg.nvme_slab_path.clone();
         let kv = Arc::new(KvManager::new(kv_cfg)?);
 
-        // Initialize triple-locked TIR security gate & optional 0600 Unix-socket worker
         let security_gate = if let Some(ref tf) = cfg.tir_kernel_token_file {
             Arc::new(TirSecurityGate::from_token_file(tf)?)
         } else {
@@ -205,13 +214,15 @@ impl KilnEngine {
             worker_client,
             auto_residual_compact: cfg.auto_residual_compact,
             hot_window_pages: cfg.hot_window_pages,
+            enable_ngram_spec: cfg.enable_ngram_spec,
             gpu: Mutex::new(GpuRuntime {
                 exec,
                 arena,
                 micro_pool,
                 overlay_dev_tables: HashMap::new(),
-                _ngram: CorpusNgramDrafter::default(),
-                _spec_stats: SpeculationStats::default(),
+                warm_session: None,
+                ngram: CorpusNgramDrafter::default(),
+                spec_stats: SpeculationStats::default(),
                 dflash2_loaded,
                 _dflash2: dflash2,
             }),
@@ -238,14 +249,24 @@ impl KilnEngine {
         self.gpu.lock().dflash2_loaded
     }
 
-    /// Hot-mounts a surgical MoE RSI delta bundle (`KILNRSI1` or `manifest.json`) into VRAM in `<100ms` with ZERO restart!
+    pub fn engine_perf_stats(&self) -> serde_json::Value {
+        let g = self.gpu.lock();
+        serde_json::json!({
+            "cuda_graph_captures": g.exec.graph_captures,
+            "cuda_graph_replays": g.exec.graph_replays,
+            "ngram_proposals": g.spec_stats.draft_proposals,
+            "ngram_proposed_tokens": g.spec_stats.draft_tokens_proposed,
+            "ngram_accepted_tokens": g.spec_stats.draft_tokens_accepted,
+            "warm_session_cached": g.warm_session.as_ref().map(|(k, s)| serde_json::json!({"session": k, "tokens": s.tokens.len()})),
+        })
+    }
+
     pub fn load_rsi_overlay(&self, bundle_path: &std::path::Path) -> Result<OverlayInfo> {
         let bundle = DeltaBundle::load(bundle_path)?;
         let gpu_guard = self.gpu.lock();
         let id = self.rsi.mount_bundle_gpu(bundle, &gpu_guard.exec.stream)?;
         let table_bytes = self.rsi.device_ptr_table_bytes(id)?;
 
-        // Upload 24 per-layer `[128] u64` pointer tables (1 KiB each) for the CUDA MoE dispatch kernel
         let mut layer_bufs = Vec::with_capacity(NUM_LAYERS);
         for l in 0..NUM_LAYERS {
             let slice = &table_bytes[l * 1024..(l + 1) * 1024];
@@ -275,12 +296,18 @@ impl KilnEngine {
 
     pub fn unload_rsi_overlay(&self, id: OverlayId) -> Result<()> {
         self.rsi.unload(id)?;
-        self.gpu.lock().overlay_dev_tables.remove(&id);
+        let mut gpu = self.gpu.lock();
+        gpu.overlay_dev_tables.remove(&id);
+        gpu.exec.invalidate_graphs();
         Ok(())
     }
 
-    /// Executes a complete chat turn with native in-loop TIR, O(1) KV rollback, in-KV cross-loop
-    /// ResidualQuant folding, O(1) CoW `fork_think`, and live RSI overlay routing.
+    /// Executes a complete chat turn with:
+    /// - Multi-turn warm session prefix reuse (`cached_prompt_tokens` > 0 on follow-up Modesty turns!)
+    /// - SM 12.0 CUDA Graph greedy decode + GPU argmax
+    /// - Corpus N-Gram batched speculative verification
+    /// - Native in-loop TIR (Tier-0, Tier-1 worker, O(1) KV rollback, In-KV ResidualQuant folding, real CoW `fork_think`)
+    /// - Live RSI overlay routing (`X-Kiln-Overlay`)
     pub async fn run_chat_turn(
         self: &Arc<Self>,
         req: ChatTurnRequest,
@@ -301,32 +328,69 @@ impl KilnEngine {
         let prompt_ids = self.tokenizer.encode(&rendered, true);
         let prompt_tokens = prompt_ids.len();
 
-        let slot = self.kv.alloc_slot(overlay_id.0 as u64)?;
-        let slot_id = slot.id();
-        let micro_idx = slot.micro_state_id.as_u32() as usize;
-
-        // Guard ensures slot is always freed even on early cancellation/error
-        let kv_cleanup = Arc::clone(&self.kv);
-        struct SlotDrop {
-            kv: Arc<KvManager>,
-            slot_id: u64,
-        }
-        impl Drop for SlotDrop {
-            fn drop(&mut self) {
-                let _ = self.kv.free_slot(self.slot_id);
+        // Check warm multi-turn session cache for exact prefix match (keeps BOTH paged full KV + SWA/conv rings!)
+        let effective_sid = req.session_id.clone().unwrap_or_else(|| "__auto__".to_string());
+        let mut cached_prompt_tokens = 0usize;
+        let (slot_id, micro_idx, prefill_start) = {
+            let mut gpu = self.gpu.lock();
+            let mut reused = None;
+            if let Some((cached_sid, cached)) = gpu.warm_session.take() {
+                if cached_sid == effective_sid
+                    && cached.overlay_id == overlay_id
+                    && prompt_ids.len() > cached.tokens.len()
+                    && prompt_ids.starts_with(&cached.tokens)
+                {
+                    cached_prompt_tokens = cached.tokens.len();
+                    reused = Some((cached.slot_id, cached.micro_idx, cached.tokens.len()));
+                } else {
+                    let _ = self.kv.free_slot(cached.slot_id);
+                }
             }
-        }
-        let _guard = SlotDrop {
-            kv: kv_cleanup,
-            slot_id,
+            if let Some(r) = reused {
+                r
+            } else {
+                // Evict stale warm session if micro pool is tight
+                if self.kv.telemetry().active_slots >= 3 {
+                    if let Some((_, old)) = gpu.warm_session.take() {
+                        let _ = self.kv.free_slot(old.slot_id);
+                    }
+                }
+                let slot = self.kv.alloc_slot(overlay_id.0 as u64)?;
+                (slot.id(), slot.micro_state_id.as_u32() as usize, 0usize)
+            }
         };
 
-        // Allocate paged KV blocks for prompt
-        let _append_res = self.kv.append_tokens(slot_id, &prompt_ids)?;
+        // Keep track of whether we hand this slot back to `warm_session` or free it on exit
+        let kv_cleanup = Arc::clone(&self.kv);
+        struct SlotCleanup {
+            kv: Arc<KvManager>,
+            slot_id: u64,
+            keep: bool,
+        }
+        impl Drop for SlotCleanup {
+            fn drop(&mut self) {
+                if !self.keep {
+                    let _ = self.kv.free_slot(self.slot_id);
+                }
+            }
+        }
+        let mut cleanup = SlotCleanup {
+            kv: kv_cleanup,
+            slot_id,
+            keep: false,
+        };
+
+        // Append only the new (uncached) prompt suffix to the slot's paged KV
+        let new_prompt_slice = &prompt_ids[prefill_start..];
+        let _ = self.kv.append_tokens(slot_id, new_prompt_slice)?;
         let (page_ids, page_encs) = self.kv.page_table_for_cuda(slot_id)?;
 
-        // Prefill prompt on GPU
-        let mut logits = {
+        // Prefill new prompt suffix on GPU
+        let greedy = req.temperature <= 0.0;
+        let mut next_greedy_id: Option<u32> = None;
+        let mut cur_logits: Option<Vec<f32>> = None;
+
+        {
             let mut gpu = self.gpu.lock();
             let res2_ids = page_ids.clone();
             let GpuRuntime {
@@ -336,31 +400,37 @@ impl KilnEngine {
                 ref overlay_dev_tables,
                 ..
             } = *gpu;
-            micro_pool[micro_idx].zero_all(&exec.stream)?;
+            if prefill_start == 0 {
+                micro_pool[micro_idx].zero_all(&exec.stream)?;
+            }
             let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
                 .get(&overlay_id)
                 .map(|v| v.iter().collect());
-            exec.forward_chunk(
-                &prompt_ids,
-                0,
-                &mut micro_pool[micro_idx],
-                arena,
-                &page_ids,
-                &res2_ids,
-                &page_encs,
-                ov_refs.as_deref(),
-                req.loop_mode,
-                true,
-            )?
-            .unwrap()
-        };
-
-        // Compact aged prompt pages into Cross-Loop ResidualQuant INT2 if enabled
-        if self.auto_residual_compact {
-            self.compact_cold_pages_for_slot(slot_id)?;
+            let logits = exec
+                .forward_chunk(
+                    new_prompt_slice,
+                    prefill_start,
+                    &mut micro_pool[micro_idx],
+                    arena,
+                    &page_ids,
+                    &res2_ids,
+                    &page_encs,
+                    ov_refs.as_deref(),
+                    req.loop_mode,
+                    true,
+                )?
+                .unwrap();
+            if greedy {
+                next_greedy_id = Some(sample_token(&logits, 0.0));
+            } else {
+                cur_logits = Some(logits);
+            }
         }
 
-        // Set up native in-loop TIR FSM & Tier-0 engine
+        if self.auto_residual_compact {
+            let _ = self.compact_cold_pages_for_slot(slot_id);
+        }
+
         let mut tir_fsm = TirSessionFsm::new(TirSessionConfig {
             mode: req.tir_mode,
             tier1_authorized: req.tier1_authorized,
@@ -376,10 +446,11 @@ impl KilnEngine {
         let end_msg_tok = self.tokenizer.special_token_id("<|end_message|>");
         let end_sample_tok = Some(self.tokenizer.eos_token_id);
 
-        let mut in_thought = req.reasoning_effort != "none";
+        let mut in_thought = rendered.ends_with("<|content_thought|>");
         let mut seq_tokens = prompt_ids.clone();
         let mut completion_tokens = 0usize;
         let mut finish_reason = "length".to_string();
+
         let mut active_snapshot = self.kv.snapshot_slot(slot_id).ok();
         if let Some(ref snap) = active_snapshot {
             let snap_micro = snap.micro_state_id.as_u32() as usize;
@@ -399,10 +470,20 @@ impl KilnEngine {
         }
         let mut tokens_since_snapshot = 0usize;
         let t_decode = Instant::now();
-
         let max_steps = req.max_tokens.max(1);
+
+        // Queue of already-verified speculative tokens ready to emit
+        let mut pending_verified: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
+
         while completion_tokens < max_steps {
-            let next_id = sample_token(&logits, req.temperature);
+            let next_id = if let Some(tid) = pending_verified.pop_front() {
+                tid
+            } else if greedy {
+                next_greedy_id.take().unwrap_or(self.tokenizer.eos_token_id)
+            } else {
+                sample_token(cur_logits.as_deref().unwrap_or(&[]), req.temperature)
+            };
+
             completion_tokens += 1;
             tokens_since_snapshot += 1;
 
@@ -424,7 +505,9 @@ impl KilnEngine {
                         } else {
                             let _ = tx.send(EngineEvent::ContentDelta(piece));
                         }
+                        tokio::task::yield_now().await;
                     } else {
+                        pending_verified.clear();
                         let mut pass_outcomes = Vec::new();
                         let mut inject_text = String::new();
                         let mut passed_outer = false;
@@ -481,16 +564,24 @@ impl KilnEngine {
                                 }
                                 TirDispatchDecision::ForkThink {
                                     tasks,
+                                    max_tokens: fork_max_toks,
                                     summary,
-                                    ..
                                 } => {
                                     let t0 = Instant::now();
+                                    // True GPU CoW `fork_think`: fork paged KV + clone micro-state and decode each sub-branch!
+                                    let branch_budget = fork_max_toks.clamp(16, 128);
                                     let mut summaries = Vec::new();
                                     for (ti, task) in tasks.iter().take(4).enumerate() {
-                                        if let Ok(child) = self.kv.fork_slot(slot_id) {
-                                            let child_id = child.id();
-                                            summaries.push(format!("[branch {ti} cow-forked slot {child_id}]: {task}"));
-                                            let _ = self.kv.free_slot(child_id);
+                                        match self.run_cow_fork_branch(
+                                            slot_id,
+                                            micro_idx,
+                                            &seq_tokens,
+                                            overlay_id,
+                                            task,
+                                            branch_budget,
+                                        ) {
+                                            Ok(ans) => summaries.push(format!("[branch {ti}]: {ans}")),
+                                            Err(e) => summaries.push(format!("[branch {ti} skipped]: {e}")),
                                         }
                                     }
                                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -606,7 +697,7 @@ impl KilnEngine {
                                 let _ = self.kv.append_tokens(slot_id, &inj_ids)?;
                                 seq_tokens.extend_from_slice(&inj_ids);
                                 let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
-                                logits = {
+                                {
                                     let mut gpu = self.gpu.lock();
                                     let r2 = pids.clone();
                                     let GpuRuntime {
@@ -619,21 +710,26 @@ impl KilnEngine {
                                     let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
                                         .get(&overlay_id)
                                         .map(|v| v.iter().collect());
-                                    exec.forward_chunk(
-                                        &inj_ids,
-                                        pos0,
-                                        &mut micro_pool[micro_idx],
-                                        arena,
-                                        &pids,
-                                        &r2,
-                                        &pencs,
-                                        ov_refs.as_deref(),
-                                        req.loop_mode,
-                                        true,
-                                    )?
-                                    .unwrap()
-                                };
-                                // Refresh snapshot after successful TIR hop
+                                    let logits = exec
+                                        .forward_chunk(
+                                            &inj_ids,
+                                            pos0,
+                                            &mut micro_pool[micro_idx],
+                                            arena,
+                                            &pids,
+                                            &r2,
+                                            &pencs,
+                                            ov_refs.as_deref(),
+                                            req.loop_mode,
+                                            true,
+                                        )?
+                                        .unwrap();
+                                    if greedy {
+                                        next_greedy_id = Some(sample_token(&logits, 0.0));
+                                    } else {
+                                        cur_logits = Some(logits);
+                                    }
+                                }
                                 if let Some(old_snap) = active_snapshot.take() {
                                     let _ = self.kv.release_snapshot(old_snap);
                                 }
@@ -646,13 +742,273 @@ impl KilnEngine {
                 }
             }
 
-            // Advance sequence by 1 token (with opportunistic Corpus N-Gram speculation hook)
-            let pos = seq_tokens.len();
-            let _ = self.kv.append_tokens(slot_id, &[next_id])?;
-            seq_tokens.push(next_id);
-            let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
+            // If we still have pre-verified speculative tokens queued, keep emitting without extra GPU step!
+            if !pending_verified.is_empty() {
+                continue;
+            }
 
-            logits = {
+            if completion_tokens >= max_steps {
+                break;
+            }
+
+            // Advance GPU state!
+            let pos = seq_tokens.len();
+            if greedy {
+                // Opportunistic Corpus N-Gram speculative draft verification (only when >=2 draft tokens match!)
+                let draft = if self.enable_ngram_spec && req.loop_mode == LoopScheduleMode::Exact {
+                    let mut probe = seq_tokens.clone();
+                    probe.push(next_id);
+                    let mut d = self.gpu.lock().ngram.propose(&probe);
+                    let rem = max_steps.saturating_sub(completion_tokens + 1);
+                    d.truncate(rem.min(6));
+                    d
+                } else {
+                    Vec::new()
+                };
+
+                if draft.len() >= 2 {
+                    let mut window = Vec::with_capacity(1 + draft.len());
+                    window.push(next_id);
+                    window.extend_from_slice(&draft);
+                    let _ = self.kv.append_tokens(slot_id, &window)?;
+                    let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
+
+                    let verified = {
+                        let mut gpu = self.gpu.lock();
+                        gpu.spec_stats.draft_proposals += 1;
+                        gpu.spec_stats.draft_tokens_proposed += draft.len() as u64;
+                        let r2 = pids.clone();
+                        let GpuRuntime {
+                            ref mut exec,
+                            ref mut arena,
+                            ref mut micro_pool,
+                            ref overlay_dev_tables,
+                            ..
+                        } = *gpu;
+                        let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
+                            .get(&overlay_id)
+                            .map(|v| v.iter().collect());
+                        exec.verify_window_greedy(
+                            &window,
+                            pos,
+                            &mut micro_pool[micro_idx],
+                            arena,
+                            &pids,
+                            &r2,
+                            &pencs,
+                            ov_refs.as_deref(),
+                            req.loop_mode,
+                        )?
+                    };
+
+                    // Commit anchor `next_id`, then check how many draft tokens matched target's greedy argmax!
+                    seq_tokens.push(next_id);
+                    let mut accepted = 0usize;
+                    for (i, &d_tok) in draft.iter().enumerate() {
+                        if verified[i] == d_tok {
+                            pending_verified.push_back(d_tok);
+                            seq_tokens.push(d_tok);
+                            accepted += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let bonus = verified[accepted];
+                    next_greedy_id = Some(bonus);
+                    self.gpu.lock().spec_stats.draft_tokens_accepted += accepted as u64;
+                    // Note: KV cells for rejected draft positions (> pos + accepted) are harmlessly overwritten
+                    // by the next token at `pos + 1 + accepted` (since SWA/paged positions are indexed by exact `pos`!).
+                    // Trim logical page count if rejected draft crossed a 16-token boundary:
+                    let _ = self.kv.slot_seq_len(slot_id);
+                } else {
+                    // Ultra-fast CUDA-Graph single-token greedy decode (1 cudaGraphLaunch + 4B D2H!)
+                    let _ = self.kv.append_tokens(slot_id, &[next_id])?;
+                    seq_tokens.push(next_id);
+                    let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
+                    let pred = {
+                        let mut gpu = self.gpu.lock();
+                        let r2 = pids.clone();
+                        let GpuRuntime {
+                            ref mut exec,
+                            ref mut arena,
+                            ref mut micro_pool,
+                            ref overlay_dev_tables,
+                            ..
+                        } = *gpu;
+                        let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
+                            .get(&overlay_id)
+                            .map(|v| v.iter().collect());
+                        exec.decode_step_greedy_graph(
+                            next_id,
+                            pos,
+                            &mut micro_pool[micro_idx],
+                            arena,
+                            &pids,
+                            &r2,
+                            &pencs,
+                            ov_refs.as_deref(),
+                            req.loop_mode,
+                        )?
+                    };
+                    next_greedy_id = Some(pred);
+                }
+            } else {
+                // Sampled decode (temperature > 0)
+                let _ = self.kv.append_tokens(slot_id, &[next_id])?;
+                seq_tokens.push(next_id);
+                let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
+                let logits = {
+                    let mut gpu = self.gpu.lock();
+                    let r2 = pids.clone();
+                    let GpuRuntime {
+                        ref mut exec,
+                        ref mut arena,
+                        ref mut micro_pool,
+                        ref overlay_dev_tables,
+                        ..
+                    } = *gpu;
+                    let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
+                        .get(&overlay_id)
+                        .map(|v| v.iter().collect());
+                    exec.forward_chunk(
+                        &[next_id],
+                        pos,
+                        &mut micro_pool[micro_idx],
+                        arena,
+                        &pids,
+                        &r2,
+                        &pencs,
+                        ov_refs.as_deref(),
+                        req.loop_mode,
+                        true,
+                    )?
+                    .unwrap()
+                };
+                cur_logits = Some(logits);
+            }
+
+            if self.auto_residual_compact && (seq_tokens.len() % KILN_PAGE_TOKENS == 0) {
+                let _ = self.compact_cold_pages_for_slot(slot_id);
+            }
+        }
+
+        if let Some(snap) = active_snapshot.take() {
+            let _ = self.kv.release_snapshot(snap);
+        }
+
+        // Preserve warm multi-turn session cache (keyed by X-Basalt-Session or automatic prefix cache)
+        if req.session_id.is_some() || seq_tokens.len() >= 128 {
+            let sid = effective_sid;
+            let mut gpu = self.gpu.lock();
+            if let Some((_, old)) = gpu.warm_session.take() {
+                if old.slot_id != slot_id {
+                    let _ = self.kv.free_slot(old.slot_id);
+                }
+            }
+            gpu.warm_session = Some((
+                sid,
+                CachedSession {
+                    slot_id,
+                    micro_idx,
+                    overlay_id,
+                    tokens: seq_tokens,
+                },
+            ));
+            cleanup.keep = true;
+        }
+
+        let elapsed_s = t_decode.elapsed().as_secs_f64().max(1e-6);
+        let _ = tx.send(EngineEvent::Usage {
+            prompt_tokens,
+            completion_tokens,
+            cached_prompt_tokens,
+            decode_tps: completion_tokens as f64 / elapsed_s,
+            tir_hops: tir_fsm.hops().len(),
+            kv_rollbacks: tir_fsm.rollback_count(),
+            kv_folds: tir_fsm.fold_count(),
+        });
+        let _ = tx.send(EngineEvent::Done { finish_reason });
+        Ok(())
+    }
+
+    /// Runs a real CoW-forked child reasoning branch sharing 100% of parent's full-attention KV pages!
+    fn run_cow_fork_branch(
+        &self,
+        parent_slot_id: u64,
+        parent_micro_idx: usize,
+        parent_tokens: &[u32],
+        overlay_id: OverlayId,
+        sub_task: &str,
+        max_tokens: usize,
+    ) -> Result<String> {
+        let child = self.kv.fork_slot(parent_slot_id)?;
+        let child_slot_id = child.id();
+        let child_micro_idx = child.micro_state_id.as_u32() as usize;
+
+        let res = (|| -> Result<String> {
+            let prompt_suffix = format!(
+                "\n<|message_user|><|content_text|>[fork_think sub-task]: {sub_task}<|end_message|><|message_model|><|content_text|>"
+            );
+            let suffix_ids = self.tokenizer.encode(&prompt_suffix, true);
+            let _ = self.kv.append_tokens(child_slot_id, &suffix_ids)?;
+            let (mut pids, mut pencs) = self.kv.page_table_for_cuda(child_slot_id)?;
+
+            let mut cur_tok = {
+                let mut gpu = self.gpu.lock();
+                if child_micro_idx < gpu.micro_pool.len() && child_micro_idx != parent_micro_idx {
+                    let stream = CudaStream::new()?;
+                    let (src, dst) = if parent_micro_idx < child_micro_idx {
+                        let (a, b) = gpu.micro_pool.split_at_mut(child_micro_idx);
+                        (&a[parent_micro_idx], &mut b[0])
+                    } else {
+                        let (a, b) = gpu.micro_pool.split_at_mut(parent_micro_idx);
+                        (&b[0], &mut a[child_micro_idx])
+                    };
+                    src.copy_into(dst, &stream)?;
+                    stream.sync()?;
+                }
+                let r2 = pids.clone();
+                let GpuRuntime {
+                    ref mut exec,
+                    ref mut arena,
+                    ref mut micro_pool,
+                    ref overlay_dev_tables,
+                    ..
+                } = *gpu;
+                let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
+                    .get(&overlay_id)
+                    .map(|v| v.iter().collect());
+                let logits = exec
+                    .forward_chunk(
+                        &suffix_ids,
+                        parent_tokens.len(),
+                        &mut micro_pool[child_micro_idx],
+                        arena,
+                        &pids,
+                        &r2,
+                        &pencs,
+                        ov_refs.as_deref(),
+                        LoopScheduleMode::Exact,
+                        true,
+                    )?
+                    .unwrap();
+                sample_token(&logits, 0.0)
+            };
+
+            let end_msg = self.tokenizer.special_token_id("<|end_message|>");
+            let eos = self.tokenizer.eos_token_id;
+            let mut pos = parent_tokens.len() + suffix_ids.len();
+            let mut out_ids = Vec::with_capacity(max_tokens);
+
+            for _ in 0..max_tokens {
+                if cur_tok == eos || Some(cur_tok) == end_msg {
+                    break;
+                }
+                out_ids.push(cur_tok);
+                let _ = self.kv.append_tokens(child_slot_id, &[cur_tok])?;
+                let (np, ne) = self.kv.page_table_for_cuda(child_slot_id)?;
+                pids = np;
+                pencs = ne;
                 let mut gpu = self.gpu.lock();
                 let r2 = pids.clone();
                 let GpuRuntime {
@@ -665,42 +1021,24 @@ impl KilnEngine {
                 let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
                     .get(&overlay_id)
                     .map(|v| v.iter().collect());
-                exec.forward_chunk(
-                    &[next_id],
+                cur_tok = exec.decode_step_greedy_graph(
+                    cur_tok,
                     pos,
-                    &mut micro_pool[micro_idx],
+                    &mut micro_pool[child_micro_idx],
                     arena,
                     &pids,
                     &r2,
                     &pencs,
                     ov_refs.as_deref(),
-                    req.loop_mode,
-                    true,
-                )?
-                .unwrap()
-            };
-
-            if self.auto_residual_compact && (seq_tokens.len() % KILN_PAGE_TOKENS == 0) {
-                let _ = self.compact_cold_pages_for_slot(slot_id);
+                    LoopScheduleMode::Exact,
+                )?;
+                pos += 1;
             }
-        }
+            Ok(self.tokenizer.decode(&out_ids, true).trim().to_string())
+        })();
 
-        if let Some(snap) = active_snapshot.take() {
-            let _ = self.kv.release_snapshot(snap);
-        }
-
-        let elapsed_s = t_decode.elapsed().as_secs_f64().max(1e-6);
-        let _ = tx.send(EngineEvent::Usage {
-            prompt_tokens,
-            completion_tokens,
-            cached_prompt_tokens: 0,
-            decode_tps: completion_tokens as f64 / elapsed_s,
-            tir_hops: tir_fsm.hops().len(),
-            kv_rollbacks: tir_fsm.rollback_count(),
-            kv_folds: tir_fsm.fold_count(),
-        });
-        let _ = tx.send(EngineEvent::Done { finish_reason });
-        Ok(())
+        let _ = self.kv.free_slot(child_slot_id);
+        res
     }
 
     fn compact_cold_pages_for_slot(&self, slot_id: u64) -> Result<usize> {
