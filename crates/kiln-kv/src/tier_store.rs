@@ -947,6 +947,7 @@ impl Drop for NvmeSlabStore {
 /// or by an exact byte-level CPU simulation for tests and fuzzing.
 pub enum GpuTierBackend {
     Simulated(SimulatedGpuPool),
+    ExternalMetaOnly(ExternalMetaGpuPool),
     Cuda(CudaGpuPool),
 }
 
@@ -954,9 +955,18 @@ impl std::fmt::Debug for GpuTierBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             GpuTierBackend::Simulated(p) => f.debug_tuple("Simulated").field(p).finish(),
+            GpuTierBackend::ExternalMetaOnly(p) => f.debug_tuple("ExternalMetaOnly").field(p).finish(),
             GpuTierBackend::Cuda(p) => f.debug_tuple("Cuda").field(p).finish(),
         }
     }
+}
+
+#[derive(Debug)]
+pub struct ExternalMetaGpuPool {
+    capacity: usize,
+    page_stride: usize,
+    free_slots: Vec<u32>,
+    occupied_lens: Vec<Option<usize>>,
 }
 
 #[derive(Debug)]
@@ -998,6 +1008,18 @@ impl GpuTierBackend {
         })
     }
 
+    /// Zero-CPU-allocation metadata-only GPU slot tracker for when real CUDA VRAM is owned externally
+    /// (e.g. `PagedKvArenaGpu` in `KilnEngine`), eliminating per-token simulated RAM writes & checksums!
+    pub fn new_external_meta(max_pages: usize, max_page_bytes: usize) -> Self {
+        let free_slots = (0..max_pages as u32).rev().collect();
+        GpuTierBackend::ExternalMetaOnly(ExternalMetaGpuPool {
+            capacity: max_pages,
+            page_stride: max_page_bytes,
+            free_slots,
+            occupied_lens: vec![None; max_pages],
+        })
+    }
+
     pub fn new_cuda(max_pages: usize, max_page_bytes: usize) -> Result<Self> {
         let total_bytes = max_pages
             .checked_mul(max_page_bytes)
@@ -1025,7 +1047,7 @@ impl GpuTierBackend {
     /// Returns the base CUDA device pointer of the contiguous VRAM KV pool (or `None` in simulated mode).
     pub fn device_base_addr(&self) -> Option<u64> {
         match self {
-            GpuTierBackend::Simulated(_) => None,
+            GpuTierBackend::Simulated(_) | GpuTierBackend::ExternalMetaOnly(_) => None,
             GpuTierBackend::Cuda(c) => Some(c.device_buf.device_addr()),
         }
     }
@@ -1033,6 +1055,7 @@ impl GpuTierBackend {
     pub fn capacity(&self) -> usize {
         match self {
             GpuTierBackend::Simulated(s) => s.capacity,
+            GpuTierBackend::ExternalMetaOnly(e) => e.capacity,
             GpuTierBackend::Cuda(c) => c.capacity,
         }
     }
@@ -1040,6 +1063,7 @@ impl GpuTierBackend {
     pub fn page_stride(&self) -> usize {
         match self {
             GpuTierBackend::Simulated(s) => s.page_stride,
+            GpuTierBackend::ExternalMetaOnly(e) => e.page_stride,
             GpuTierBackend::Cuda(c) => c.page_stride,
         }
     }
@@ -1047,6 +1071,7 @@ impl GpuTierBackend {
     pub fn free_slots(&self) -> usize {
         match self {
             GpuTierBackend::Simulated(s) => s.free_slots.len(),
+            GpuTierBackend::ExternalMetaOnly(e) => e.free_slots.len(),
             GpuTierBackend::Cuda(c) => c.free_slots.len(),
         }
     }
@@ -1065,6 +1090,20 @@ impl GpuTierBackend {
                     available: 0,
                 })?;
                 s.slots[slot as usize] = Some(vec![0u8; byte_len]);
+                Ok(slot)
+            }
+            GpuTierBackend::ExternalMetaOnly(e) => {
+                if byte_len > e.page_stride {
+                    return Err(KvError::PayloadSizeMismatch {
+                        expected: e.page_stride,
+                        actual: byte_len,
+                    });
+                }
+                let slot = e.free_slots.pop().ok_or(KvError::OutOfGpuPages {
+                    requested: 1,
+                    available: 0,
+                })?;
+                e.occupied_lens[slot as usize] = Some(byte_len);
                 Ok(slot)
             }
             GpuTierBackend::Cuda(c) => {
@@ -1119,6 +1158,19 @@ impl GpuTierBackend {
                 entry.copy_from_slice(data);
                 Ok(())
             }
+            GpuTierBackend::ExternalMetaOnly(e) => {
+                if data.len() > e.page_stride {
+                    return Err(KvError::PayloadSizeMismatch {
+                        expected: e.page_stride,
+                        actual: data.len(),
+                    });
+                }
+                if e.occupied_lens.get(slot as usize).and_then(|o| *o).is_none() {
+                    return Err(KvError::Internal(format!("GPU slot {slot} not allocated")));
+                }
+                e.occupied_lens[slot as usize] = Some(data.len());
+                Ok(())
+            }
             GpuTierBackend::Cuda(c) => {
                 if data.len() > c.page_stride {
                     return Err(KvError::PayloadSizeMismatch {
@@ -1155,6 +1207,14 @@ impl GpuTierBackend {
                     .and_then(|o| o.as_ref())
                     .ok_or_else(|| KvError::Internal(format!("GPU slot {slot} not allocated")))?;
                 Ok(entry.clone())
+            }
+            GpuTierBackend::ExternalMetaOnly(e) => {
+                let len = e
+                    .occupied_lens
+                    .get(slot as usize)
+                    .and_then(|o| *o)
+                    .ok_or_else(|| KvError::Internal(format!("GPU slot {slot} not allocated")))?;
+                Ok(vec![0u8; len])
             }
             GpuTierBackend::Cuda(c) => {
                 let len = c
@@ -1194,6 +1254,21 @@ impl GpuTierBackend {
                     available: 0,
                 })?;
                 s.slots[dst_slot as usize] = Some(data);
+                Ok(dst_slot)
+            }
+            GpuTierBackend::ExternalMetaOnly(e) => {
+                let len = e
+                    .occupied_lens
+                    .get(src_slot as usize)
+                    .and_then(|o| *o)
+                    .ok_or_else(|| {
+                        KvError::Internal(format!("GPU slot {src_slot} not allocated"))
+                    })?;
+                let dst_slot = e.free_slots.pop().ok_or(KvError::OutOfGpuPages {
+                    requested: 1,
+                    available: 0,
+                })?;
+                e.occupied_lens[dst_slot as usize] = Some(len);
                 Ok(dst_slot)
             }
             GpuTierBackend::Cuda(c) => {
@@ -1262,7 +1337,7 @@ impl GpuTierBackend {
                 }
                 Ok(Some(page_checksum(buf)))
             }
-            GpuTierBackend::Cuda(_) => Ok(None),
+            GpuTierBackend::Cuda(_) | GpuTierBackend::ExternalMetaOnly(_) => Ok(None),
         }
     }
 
@@ -1277,6 +1352,17 @@ impl GpuTierBackend {
                     return Err(KvError::Internal(format!("double-free of GPU slot {slot}")));
                 }
                 s.free_slots.push(slot);
+                Ok(())
+            }
+            GpuTierBackend::ExternalMetaOnly(e) => {
+                let entry = e
+                    .occupied_lens
+                    .get_mut(slot as usize)
+                    .ok_or_else(|| KvError::Internal(format!("GPU slot {slot} out of range")))?;
+                if entry.take().is_none() {
+                    return Err(KvError::Internal(format!("double-free of GPU slot {slot}")));
+                }
+                e.free_slots.push(slot);
                 Ok(())
             }
             GpuTierBackend::Cuda(c) => {

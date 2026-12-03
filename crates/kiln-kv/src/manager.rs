@@ -46,6 +46,9 @@ pub struct KvConfig {
     pub micro_state_sim_bytes: usize,
     /// Allocate real CUDA VRAM (`DeviceBuf`) for Tier 1 instead of simulated host buffers.
     pub use_cuda: bool,
+    /// When `true` (and `use_cuda == false`), GPU page payloads live in an external CUDA arena
+    /// (`PagedKvArenaGpu`), so Tier 1 tracks only slot IDs/metadata with zero CPU payload copies/checksums!
+    pub external_gpu_arena: bool,
     /// Prefer CUDA pinned host memory (`PinnedBuf`) for Tier 2 (falls back to heap `Vec<u8>` if unavailable).
     pub use_pinned_ram: bool,
     /// Cross-loop compaction geometry (anchor visits + residual pairs + Hadamard group size).
@@ -67,6 +70,7 @@ impl KvConfig {
             micro_state_logical_bytes: DEFAULT_MICRO_STATE_BYTES,
             micro_state_sim_bytes: 64,
             use_cuda: false,
+            external_gpu_arena: false,
             use_pinned_ram: false,
             compaction_layout: CompactionLayout::inkling2_mini(),
         }
@@ -96,6 +100,7 @@ impl KvConfig {
             micro_state_logical_bytes,
             micro_state_sim_bytes: 64,
             use_cuda: false,
+            external_gpu_arena: false,
             use_pinned_ram: false,
             compaction_layout,
         })
@@ -997,6 +1002,8 @@ impl KvManager {
 
         let gpu = if config.use_cuda {
             GpuTierBackend::new_cuda(config.max_gpu_pages, max_page_bytes)?
+        } else if config.external_gpu_arena {
+            GpuTierBackend::new_external_meta(config.max_gpu_pages, max_page_bytes)
         } else {
             GpuTierBackend::new_simulated(config.max_gpu_pages, max_page_bytes)
         };
@@ -1389,6 +1396,242 @@ impl KvManager {
             new_seq_len,
             allocated_pages,
             cow_splits,
+            completed_blocks_indexed,
+        })
+    }
+
+    /// Prepares GPU pages for speculative multi-token verification (`extra_tokens`, e.g. 8)
+    /// without mutating `slot.seq_len` or indexing unverified draft tokens into the Radix tree.
+    ///
+    /// CoW-splits any shared partial tail page, allocates any extra GPU pages needed so the CUDA
+    /// verify pass can write KV directly to physical GPU slots, and returns
+    /// `(reserved_pages, gpu_page_ids, page_encodings)`.
+    /// Always pair with [`KvManager::commit_spec_verify`] to adopt used pages and release leftovers.
+    pub fn begin_spec_verify(
+        &self,
+        slot_id: SlotId,
+        extra_tokens: usize,
+    ) -> Result<(Vec<PageId>, Vec<u32>, Vec<u8>)> {
+        let mut s = self.inner.write();
+        let page_tokens = s.config.page_tokens;
+
+        let (seq_len, overlay_id, pinned_hot, tail_page_opt) = {
+            let slot = s.slots.get(&slot_id).ok_or(KvError::SlotNotFound(slot_id))?;
+            (
+                slot.seq_len,
+                slot.overlay_id,
+                slot.pinned_hot,
+                slot.pages.last().copied(),
+            )
+        };
+
+        // Ensure any partial tail page is private (refcount == 1) and resident on GPU before speculative writes!
+        let tail_offset = seq_len % page_tokens;
+        if tail_offset != 0 {
+            if let Some(tail_pid) = tail_page_opt {
+                let (tail_refcount, tail_tier, tail_encoding, tail_token_count, tail_gpu_slot) = {
+                    let m = &s.pages[&tail_pid];
+                    (m.refcount, m.tier, m.encoding, m.token_count, m.gpu_slot)
+                };
+                if tail_refcount > 1 {
+                    let mut ex = HashSet::new();
+                    ex.insert(tail_pid);
+                    let new_tail_pid = if tail_tier == PageTier::GpuVram {
+                        s.ensure_gpu_slots(1, &ex)?;
+                        let src_gpu_slot = tail_gpu_slot.expect("GpuVram tail missing gpu_slot");
+                        let dst_gpu_slot = s.gpu.clone_slot_d2d(src_gpu_slot)?;
+                        let tail_meta = s.pages[&tail_pid].clone();
+                        let pid = s.alloc_logical_page_id();
+                        let tick = s.next_tick();
+                        s.pages.insert(
+                            pid,
+                            PageMeta {
+                                page_id: pid,
+                                refcount: 1,
+                                tier: PageTier::GpuVram,
+                                encoding: tail_meta.encoding,
+                                token_count: tail_meta.token_count,
+                                content_hash: None,
+                                overlay_id,
+                                last_access: tick,
+                                pinned_hot,
+                                byte_len: tail_meta.byte_len,
+                                checksum: tail_meta.checksum,
+                                gpu_slot: Some(dst_gpu_slot),
+                                ram_slot: None,
+                                nvme_slab: None,
+                                radix_node: None,
+                            },
+                        );
+                        s.add_tier_metrics(PageTier::GpuVram, tail_meta.encoding, tail_meta.byte_len);
+                        pid
+                    } else {
+                        let tail_bytes = s.read_page_bytes(tail_pid)?;
+                        let pid = s.alloc_gpu_page(
+                            overlay_id,
+                            pinned_hot,
+                            tail_encoding,
+                            Some(&tail_bytes),
+                            &ex,
+                        )?;
+                        s.pages.get_mut(&pid).unwrap().token_count = tail_token_count;
+                        pid
+                    };
+                    let tick = s.next_tick();
+                    s.dec_page_ref(tail_pid, tick)?;
+                    *s.slots.get_mut(&slot_id).unwrap().pages.last_mut().unwrap() = new_tail_pid;
+                    s.telemetry.cow_splits += 1;
+                } else if tail_tier != PageTier::GpuVram {
+                    s.restore_page_to_gpu_internal(tail_pid, &HashSet::new())?;
+                }
+            }
+        }
+
+        let current_pages = s.slots[&slot_id].pages.len();
+        let needed_pages = (seq_len + extra_tokens).div_ceil(page_tokens);
+        let extra_needed = needed_pages.saturating_sub(current_pages);
+        let mut reserved = Vec::with_capacity(extra_needed);
+        for _ in 0..extra_needed {
+            let pid = s.alloc_gpu_page(
+                overlay_id,
+                pinned_hot,
+                PageEncoding::Fp8Exact,
+                None,
+                &HashSet::new(),
+            )?;
+            reserved.push(pid);
+        }
+
+        let slot = &s.slots[&slot_id];
+        let mut gpu_page_ids = Vec::with_capacity(slot.pages.len() + reserved.len());
+        let mut encodings = Vec::with_capacity(slot.pages.len() + reserved.len());
+        for &pid in slot.pages.iter().chain(reserved.iter()) {
+            let meta = s.pages.get(&pid).ok_or(KvError::PageNotFound(pid))?;
+            if meta.tier != PageTier::GpuVram {
+                return Err(KvError::PageNotResidentOnGpu {
+                    page_id: pid,
+                    tier: meta.tier,
+                });
+            }
+            gpu_page_ids.push(meta.gpu_slot.expect("GpuVram page missing gpu_slot"));
+            encodings.push(meta.encoding.to_cuda() as u8);
+        }
+        s.sync_gauge_telemetry();
+        Ok((reserved, gpu_page_ids, encodings))
+    }
+
+    /// Commits `accepted_tokens` after speculative verification, adopting the physical GPU pages
+    /// from `reserved_pages` in order (zero-copy!) and releasing any unused tail pages.
+    pub fn commit_spec_verify(
+        &self,
+        slot_id: SlotId,
+        accepted_tokens: &[u32],
+        reserved_pages: Vec<PageId>,
+    ) -> Result<AppendResult> {
+        let mut s = self.inner.write();
+        let page_tokens = s.config.page_tokens;
+        let (overlay_id, pinned_hot, micro_id) = {
+            let slot = s.slots.get(&slot_id).ok_or(KvError::SlotNotFound(slot_id))?;
+            (slot.overlay_id, slot.pinned_hot, slot.micro_state_id)
+        };
+
+        let mut res_iter = reserved_pages.into_iter();
+        let mut allocated_pages = 0usize;
+        let mut completed_blocks_indexed = 0usize;
+
+        for &tok in accepted_tokens {
+            let cur_seq_len = s.slots[&slot_id].seq_len;
+            let pos_in_page = cur_seq_len % page_tokens;
+
+            let active_page_id = if pos_in_page == 0 {
+                let new_pid = if let Some(rpid) = res_iter.next() {
+                    rpid
+                } else {
+                    s.alloc_gpu_page(
+                        overlay_id,
+                        pinned_hot,
+                        PageEncoding::Fp8Exact,
+                        None,
+                        &HashSet::new(),
+                    )?
+                };
+                s.slots.get_mut(&slot_id).unwrap().pages.push(new_pid);
+                allocated_pages += 1;
+                new_pid
+            } else {
+                *s.slots[&slot_id].pages.last().unwrap()
+            };
+
+            let tick = s.next_tick();
+            let gpu_slot = s.pages[&active_page_id]
+                .gpu_slot
+                .expect("active tail page must be on GPU");
+            let new_crc_opt =
+                s.gpu
+                    .stamp_simulated_token(gpu_slot, pos_in_page, page_tokens, tok, overlay_id)?;
+
+            {
+                let meta = s.pages.get_mut(&active_page_id).unwrap();
+                meta.token_count += 1;
+                meta.last_access = tick;
+                if let Some(crc) = new_crc_opt {
+                    meta.checksum = crc;
+                }
+            }
+
+            s.micro_states.advance_token(micro_id, cur_seq_len, tok)?;
+
+            let block_completed = {
+                let slot = s.slots.get_mut(&slot_id).unwrap();
+                slot.seq_len += 1;
+                slot.tail_tokens.push(tok);
+                slot.tail_tokens.len() == page_tokens
+            };
+
+            if block_completed {
+                let (parent_hash, parent_radix, block_tokens) = {
+                    let slot = s.slots.get_mut(&slot_id).unwrap();
+                    let toks = std::mem::take(&mut slot.tail_tokens);
+                    (slot.last_full_block_hash, slot.last_full_radix_node, toks)
+                };
+                let block_hash = compute_block_hash(parent_hash, overlay_id, &block_tokens);
+                s.pages.get_mut(&active_page_id).unwrap().content_hash = Some(block_hash);
+
+                let active_refs = s.pages[&active_page_id].refcount;
+                let new_radix_node = match s.radix.insert_block(
+                    parent_radix,
+                    overlay_id,
+                    block_hash,
+                    active_page_id,
+                    active_refs,
+                    tick,
+                ) {
+                    RadixInsertOutcome::Inserted(nid) => {
+                        s.pages.get_mut(&active_page_id).unwrap().radix_node = Some(nid);
+                        completed_blocks_indexed += 1;
+                        Some(nid)
+                    }
+                    RadixInsertOutcome::AlreadyPresent { node_id, .. } => Some(node_id),
+                };
+
+                let slot = s.slots.get_mut(&slot_id).unwrap();
+                slot.last_full_block_hash = block_hash;
+                slot.last_full_radix_node = new_radix_node;
+            }
+        }
+
+        // Release any leftover reserved pages that were not consumed by accepted tokens!
+        for unused_pid in res_iter {
+            let tick = s.next_tick();
+            s.dec_page_ref(unused_pid, tick)?;
+        }
+
+        s.sync_gauge_telemetry();
+        let new_seq_len = s.slots[&slot_id].seq_len;
+        Ok(AppendResult {
+            new_seq_len,
+            allocated_pages,
+            cow_splits: 0,
             completed_blocks_indexed,
         })
     }
@@ -2023,6 +2266,7 @@ mod tests {
             micro_state_logical_bytes: DEFAULT_MICRO_STATE_BYTES,
             micro_state_sim_bytes: 32,
             use_cuda: false,
+            external_gpu_arena: false,
             use_pinned_ram: false,
             // 8 visits * 256 B = 2048 B FP8, 1344 B LoopResidualInt2, 1024 B LoopAnchorShared
             compaction_layout: CompactionLayout::custom_inkling_scaled(256, 64).unwrap(),
@@ -2681,5 +2925,70 @@ mod tests {
         kv.free_slot(s.slot_id).unwrap();
         kv.clear_unreferenced_radix().unwrap();
         kv.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn spec_verify_begin_commit_and_reclaim() {
+        let cfg = compact_test_config(16, 8, 0, 4, 1, "spec_verify");
+        let kv = KvManager::new(cfg).unwrap();
+        let s = kv.alloc_slot(0).unwrap();
+
+        // Append 14 tokens (page 0 has 2 free slots left)
+        let init: Vec<u32> = (100..114).collect();
+        kv.append_tokens(s.slot_id, &init).unwrap();
+        assert_eq!(kv.slot_pages(s.slot_id).unwrap().len(), 1);
+
+        // Speculative verify window of 8 tokens crosses the 16-token page boundary -> reserves 1 extra page!
+        let (reserved, pids, pencs) = kv.begin_spec_verify(s.slot_id, 8).unwrap();
+        assert_eq!(reserved.len(), 1);
+        assert_eq!(pids.len(), 2);
+        assert_eq!(pencs.len(), 2);
+
+        // Suppose only 1 token (the anchor) is accepted -> extra reserved page is reclaimed cleanly!
+        kv.commit_spec_verify(s.slot_id, &[200], reserved).unwrap();
+        assert_eq!(kv.slot_pages(s.slot_id).unwrap().len(), 1);
+        kv.verify_invariants().unwrap();
+
+        // Now verify another 8-token window where 6 tokens ARE accepted (crosses boundary onto page 1)
+        let (reserved2, pids2, _) = kv.begin_spec_verify(s.slot_id, 8).unwrap();
+        assert_eq!(reserved2.len(), 1);
+        assert_eq!(pids2.len(), 2);
+        let accepted = [201, 202, 203, 204, 205, 206];
+        kv.commit_spec_verify(s.slot_id, &accepted, reserved2).unwrap();
+        assert_eq!(kv.slot_pages(s.slot_id).unwrap().len(), 2);
+
+        kv.free_slot(s.slot_id).unwrap();
+        kv.clear_unreferenced_radix().unwrap();
+        kv.verify_invariants().unwrap();
+        assert_eq!(kv.telemetry().total_allocated_pages, 0);
+    }
+
+    #[test]
+    fn external_gpu_arena_meta_only_lifecycle() {
+        let mut cfg = compact_test_config(32, 16, 0, 20, 4, "ext_meta");
+        cfg.external_gpu_arena = true;
+        let kv = KvManager::new(cfg).unwrap();
+
+        // Allocate all 16 active slots concurrently (leaving 4 reserve slots intact)
+        let mut slots = Vec::new();
+        for i in 0..16u32 {
+            let s = kv.alloc_slot(0).unwrap();
+            let toks: Vec<u32> = (0..20).map(|t| i * 100 + t).collect();
+            kv.append_tokens(s.slot_id, &toks).unwrap();
+            let (pids, pencs) = kv.page_table_for_cuda(s.slot_id).unwrap();
+            assert_eq!(pids.len(), 2);
+            assert_eq!(pencs.len(), 2);
+            slots.push(s.slot_id);
+        }
+        assert_eq!(kv.telemetry().active_slots, 16);
+        assert_eq!(kv.telemetry().total_allocated_pages, 32);
+
+        for sid in slots {
+            kv.free_slot(sid).unwrap();
+        }
+        kv.clear_unreferenced_radix().unwrap();
+        kv.verify_invariants().unwrap();
+        assert_eq!(kv.telemetry().active_slots, 0);
+        assert_eq!(kv.telemetry().total_allocated_pages, 0);
     }
 }

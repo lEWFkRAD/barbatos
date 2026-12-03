@@ -140,6 +140,18 @@ int32_t kiln_q8_0_soa_gemm_preq_f32(
     void* stream
 );
 
+// Fused SoA Q8_0 Gate + Up + standard SiLU SwiGLU (`silu(gate) * up`) with 8-row weight reuse (for DFlash2 MLPs)!
+int32_t kiln_q8_0_soa_swiglu_preq_f32(
+    const void* w_gate_soa,
+    const void* w_up_soa,
+    const void* x_q8_1,
+    float* out_f32,
+    int32_t rows,
+    int32_t n_ff,
+    int32_t in_dim,
+    void* stream
+);
+
 // Fused 6-way (or 4-way when d4=d5=0) SoA Q8_0 projection sharing a single pre-quantized Q8_1 activation!
 int32_t kiln_q8_0_soa_gemm_q6_preq_f32(
     const void* w0, float* out0, int32_t d0,
@@ -347,6 +359,41 @@ int32_t kiln_attn_prep_and_store(
     void* stream
 );
 
+// Independent-sequence batched attention prep + KV store (continuous batching B = 2..16!)
+int32_t kiln_attn_prep_and_store_batch(
+    const float* yq,
+    const float* yr,
+    const float* yk,
+    const float* yv,
+    const float* yk_taps,
+    const float* yv_taps,
+    const float* k_conv_w,
+    const float* v_conv_w,
+    const float* q_clip_w,
+    const float* r_clip_w,
+    const uint64_t* k_ring_tbl,
+    const uint64_t* v_ring_tbl,
+    const uint64_t* swa_k_tbl,
+    const uint64_t* swa_v_tbl,
+    const int32_t* batch_slots,
+    int32_t batch_page_stride,
+    const int32_t* pos,
+    int32_t rows,
+    int32_t is_full,
+    float qk_clip,
+    float rel_clip,
+    float log_floor,
+    float log_alpha,
+    float eps,
+    int32_t swa_cap,
+    uint8_t* fp8_page_pool,
+    const uint32_t* batch_page_ids,
+    int32_t full_visit_idx,
+    float* q_out,
+    float* r_out,
+    void* stream
+);
+
 // Post-sublayer 4-tap short conv + ring update + optional residual add:
 // out = (conv(x, taps, ring) + x) * rsqrt(5) + (add_resid ? resid : 0)
 int32_t kiln_post_conv_resid(
@@ -361,7 +408,20 @@ int32_t kiln_post_conv_resid(
     void* stream
 );
 
-// Single-row super-kernel fusing attnres_mix + rmsnorm + in-register Q8_1 quantization (for !has_msgs attention inputs!)
+int32_t kiln_post_conv_resid_batch(
+    const float* x,
+    const float* taps,
+    const uint64_t* ring_tbl,
+    const int32_t* batch_slots,
+    const float* resid,
+    const int32_t* pos,
+    float* out,
+    int32_t rows,
+    int32_t dim,
+    void* stream
+);
+
+// Multi-row super-kernel fusing attnres_mix + rmsnorm + in-register Q8_1 quantization (for !has_msgs attention inputs!)
 int32_t kiln_attnres_rmsnorm_q8_1row(
     const float* const* state_ptrs_host,
     int32_t n_states,
@@ -371,12 +431,13 @@ int32_t kiln_attnres_rmsnorm_q8_1row(
     const float* w1,
     const float* w2,
     void* q8_1_out_base,
+    int32_t rows,
     int32_t dim,
     float eps,
     void* stream
 );
 
-// Single-row super-kernel fusing msg_mix(2->4) + attn_mix(N->n_in) + ctrl_pair_norm_3x into ONE launch (-48 launches/tok!)
+// Multi-row super-kernel fusing msg_mix(2->4) + attn_mix(N->n_in) + ctrl_pair_norm_3x into ONE launch!
 int32_t kiln_loop_pre_ctrl_1row(
     const float* bank0,
     const float* bank1,
@@ -388,12 +449,13 @@ int32_t kiln_loop_pre_ctrl_1row(
     float* msgs_out,
     float* mix_out,
     float* pair_out_3x,
+    int32_t rows,
     int32_t dim,
     float eps,
     void* stream
 );
 
-// Single-row super-kernel fusing post_conv_resid + ring_update + attnres_mix (+ rmsnorm OR ctrl_pair_norm)!
+// Multi-row super-kernel fusing post_conv_resid + ring_update + attnres_mix (+ rmsnorm OR ctrl_pair_norm)!
 int32_t kiln_post_conv_attnres_rmsnorm_1row(
     const float* x,
     const float* taps,
@@ -408,6 +470,28 @@ int32_t kiln_post_conv_attnres_rmsnorm_1row(
     const float* msg3_for_pair, // optional: if non-NULL (looped FFN), fuses ctrl_pair_norm(mix, msg3) -> pair_out!
     float* pair_out,
     float* final_out,
+    int32_t rows,
+    int32_t dim,
+    float eps,
+    void* stream
+);
+
+int32_t kiln_post_conv_attnres_rmsnorm_batch(
+    const float* x,
+    const float* taps,
+    const uint64_t* ring_tbl,
+    const int32_t* batch_slots,
+    const float* resid_add,
+    const int32_t* pos,
+    float* resid_out,
+    const float* const* prior_block_ptrs_host,
+    int32_t n_prior_blocks,
+    const float* res_query,
+    const float* norm_w,
+    const float* msg3_for_pair,
+    float* pair_out,
+    float* final_out,
+    int32_t rows,
     int32_t dim,
     float eps,
     void* stream
@@ -437,6 +521,24 @@ int32_t kiln_swa_attn_f32(
     void* stream
 );
 
+int32_t kiln_swa_attn_batch_f32(
+    const float* q,
+    const float* r,
+    const float* sink,
+    const float* gate,
+    const float* rel_table,
+    const uint64_t* k_ring_tbl,
+    const uint64_t* v_ring_tbl,
+    const int32_t* batch_slots,
+    const int32_t* pos,
+    int32_t rows,
+    int32_t swa_cap,
+    int32_t window,
+    float* out,
+    void* out_q8_1,
+    void* stream
+);
+
 // Paged full-attention decode supporting mixed Fp8Exact + LoopResidualInt2 + LoopAnchorShared pages!
 // fp8_page_pool layout: [page_id][8 full visits][2 (K=0,V=1)][16 tokens][8 kv_heads][128] (E4M3, 256 KiB/page)
 // res2_page_pool layout: [res2_page_id][4 looped non-anchor visits][2 (K=0,V=1)][16 tokens][8 kv_heads]
@@ -460,6 +562,28 @@ int32_t kiln_paged_full_attn_f32(
     float* out,                    // [rows, 3072] (may be NULL if out_q8_1 is provided)
     void* out_q8_1,                // optional [rows, 96] SmemQ8_1 output
     float* splitk_scratch,         // optional [4 * 24 * 130] scratch for multi-block Split-K when rows==1
+    void* stream
+);
+
+int32_t kiln_paged_full_attn_batch_f32(
+    const float* q,
+    const float* r,
+    const float* sink,
+    const float* gate,
+    const float* rel_table,
+    const uint8_t* fp8_page_pool,
+    const uint8_t* res2_page_pool,
+    const uint32_t* batch_page_ids,
+    const uint32_t* batch_res2_page_ids,
+    const uint8_t* batch_page_encodings,
+    int32_t batch_page_stride,
+    const int32_t* pos,
+    int32_t rows,
+    int32_t full_visit_idx,
+    int32_t anchor_visit_idx,
+    int32_t res_slot_idx,
+    float* out,
+    void* out_q8_1,
     void* stream
 );
 
@@ -510,6 +634,156 @@ int32_t kiln_moe_forward_overlay(
     int32_t quant_type,            // 40 = NVFP4, 8 = Q8_0
     float gate_softcap,
     float up_softcap,
+    void* stream
+);
+
+// ---- DFlash2 Block-8 Speculative Drafter Kernels (dflash2.cu) ----
+
+int32_t kiln_dflash2_make_mask(
+    const uint16_t* emb_bf16,
+    int32_t mask_id,
+    const float* embed_norm,
+    float eps,
+    float* mask_out,
+    void* stream
+);
+
+int32_t kiln_dflash2_gather_q8_soa_rows(
+    const uint16_t* src_bf16,
+    const int32_t* ids,
+    void* dst_q8_soa,
+    int32_t n_short,
+    int32_t dim,
+    void* stream
+);
+
+int32_t kiln_dflash2_gather_bf16_rows(
+    const uint16_t* src_bf16,
+    const int32_t* ids,
+    uint16_t* dst_bf16,
+    int32_t n_short,
+    int32_t dim,
+    void* stream
+);
+
+int32_t kiln_dflash2_pack_taps_q8_1(
+    const float* tap,
+    int32_t tap_stride_rows,
+    int32_t row0,
+    int32_t rows,
+    void* out_q8_1,
+    void* stream
+);
+
+int32_t kiln_dflash2_kv_commit(
+    const float* kb,
+    const float* vb,
+    const float* k_norm,
+    float eps,
+    float rope_base,
+    const int32_t* pos_dev,
+    int32_t rows,
+    uint16_t* k_ring,
+    uint16_t* v_ring,
+    int32_t cap,
+    void* stream
+);
+
+int32_t kiln_dflash2_block_inputs_norm_q8(
+    const uint16_t* emb_bf16,
+    const int32_t* meta_dev,
+    const float* embed_norm,
+    float target_eps,
+    const float* mask_vec,
+    const float* l0_attn_norm,
+    float df2_eps,
+    float* x_out,
+    float* xn_out,
+    void* act_q8_out,
+    void* stream
+);
+
+int32_t kiln_dflash2_conv2_pre_q8(
+    const float* z,
+    const float* dyn,
+    const float* base,
+    void* act_q8_out,
+    void* stream
+);
+
+int32_t kiln_dflash2_conv2_post_add_norm_q8(
+    const float* z,
+    const float* dyn,
+    const float* base,
+    float* x,
+    const float* norm_w,
+    float eps,
+    float* xn_out,
+    void* act_q8_out,
+    void* stream
+);
+
+int32_t kiln_dflash2_block_qk_prep(
+    const float* q,
+    const float* kb,
+    const float* vb,
+    const float* q_norm,
+    const float* k_norm,
+    float eps,
+    float rope_base,
+    const int32_t* meta_dev,
+    float* q_rot_out,
+    uint16_t* k_ring,
+    uint16_t* v_ring,
+    int32_t cap,
+    void* stream
+);
+
+int32_t kiln_dflash2_block_attn_q8(
+    const float* q_rot,
+    const uint16_t* k_ring,
+    const uint16_t* v_ring,
+    const int32_t* meta_dev,
+    int32_t cap,
+    int32_t window,
+    void* out_q8,
+    void* stream
+);
+
+int32_t kiln_dflash2_norm_draft_rows(
+    const float* x,
+    const float* norm_w,
+    float eps,
+    int32_t n_drafts,
+    float* hd_out,
+    void* hd_q8_out,
+    void* stream
+);
+
+int32_t kiln_dflash2_top16(
+    const float* logits,
+    int32_t n_drafts,
+    int32_t n_vocab,
+    int32_t n_cols,
+    const int32_t* col_map,
+    float cap,
+    void* scratch,
+    int32_t* cand_out,
+    float* tail_lse_out,
+    void* stream
+);
+
+int32_t kiln_dflash2_select(
+    const int32_t* meta_dev,
+    const int32_t* cand,
+    const float* tail_lse,
+    const float* g,
+    const uint16_t* pred,
+    const uint16_t* succ,
+    int32_t n_drafts,
+    float cap,
+    int32_t* ids_out,
+    float* conf_out,
     void* stream
 );
 
