@@ -260,6 +260,27 @@ int32_t kiln_graph_destroy(void* exec) {
     return set_err(cudaGraphExecDestroy((cudaGraphExec_t)exec), "cudaGraphExecDestroy");
 }
 
+int32_t kiln_cuda_event_create(void** out_event) {
+    cudaEvent_t ev = nullptr;
+    cudaError_t err = cudaEventCreate(&ev);
+    if (err != cudaSuccess) return set_err(err, "cudaEventCreate");
+    *out_event = (void*)ev;
+    return 0;
+}
+
+int32_t kiln_cuda_event_destroy(void* event) {
+    if (!event) return 0;
+    return set_err(cudaEventDestroy((cudaEvent_t)event), "cudaEventDestroy");
+}
+
+int32_t kiln_cuda_event_record(void* event, void* stream) {
+    return set_err(cudaEventRecord((cudaEvent_t)event, (cudaStream_t)stream), "cudaEventRecord");
+}
+
+int32_t kiln_cuda_event_elapsed_ms(float* out_ms, void* start_event, void* end_event) {
+    return set_err(cudaEventElapsedTime(out_ms, (cudaEvent_t)start_event, (cudaEvent_t)end_event), "cudaEventElapsedTime");
+}
+
 int32_t kiln_contrastive_blend_f32(float* dst_logits, const float* early_logits, int32_t n, float alpha, void* stream) {
     if (n <= 0) return 0;
     contrastive_blend_f32_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(dst_logits, early_logits, n, alpha);

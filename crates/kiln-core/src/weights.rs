@@ -80,6 +80,72 @@ pub struct Inkling2Weights {
     pub load_elapsed_ms: u64,
 }
 
+/// Repacks legacy 34-byte AoS Q8_0 tensor (`[out_dim, in_dim/32] * 34 B`) into 16-byte-aligned SoA
+/// (`[qs: out_dim * in_dim bytes | ds: out_dim * (in_dim/32) * 2 bytes]`) for 128-bit `int4` coalesced loads!
+/// Uses exact same byte count (0 extra VRAM!).
+fn upload_q8_0_soa_tensor(
+    pack: &dyn ModelPack,
+    name: &str,
+    staging: &mut PinnedBuf,
+    stream: &CudaStream,
+    total_vram: &mut u64,
+) -> Result<DeviceBuf> {
+    let spec = pack
+        .tensor_meta(name)
+        .ok_or_else(|| anyhow!("missing tensor '{name}'"))?;
+    let bytes = spec.bytes as usize;
+    let mut raw = vec![0u8; bytes];
+    pack.read_tensor_into(name, &mut raw)?;
+
+    let n_blocks = bytes / 34;
+    let qs_total = n_blocks * 32;
+    let dst = &mut staging.as_mut_slice()[..bytes];
+    let (qs_dst, ds_dst) = dst.split_at_mut(qs_total);
+    for b in 0..n_blocks {
+        let s = &raw[b * 34..(b + 1) * 34];
+        ds_dst[b * 2] = s[0];
+        ds_dst[b * 2 + 1] = s[1];
+        qs_dst[b * 32..(b + 1) * 32].copy_from_slice(&s[2..34]);
+    }
+
+    let mut dev = DeviceBuf::alloc(bytes).with_context(|| format!("allocating VRAM for SoA {name} ({bytes} B)"))?;
+    *total_vram += bytes as u64;
+    dev.copy_from_host_async(&staging.as_slice()[..bytes], stream)?;
+    stream.sync()?;
+    Ok(dev)
+}
+
+/// Transposes `attn_rel_bias.weight` from `[16, 1024]` -> `[1024, 16]` at load time so attention
+/// reads all 16 relative-bias taps for a distance `dist` in ONE coalesced 64B cache line (32x less L1 traffic!).
+fn upload_rel_bias_transposed(
+    pack: &dyn ModelPack,
+    name: &str,
+    staging: &mut PinnedBuf,
+    stream: &CudaStream,
+    total_vram: &mut u64,
+) -> Result<DeviceBuf> {
+    let spec = pack
+        .tensor_meta(name)
+        .ok_or_else(|| anyhow!("missing tensor '{name}'"))?;
+    let bytes = spec.bytes as usize;
+    assert_eq!(bytes, 16 * 1024 * 4, "expected [16, 1024] f32 rel_bias");
+    let mut raw = vec![0u8; bytes];
+    pack.read_tensor_into(name, &mut raw)?;
+    let dst = &mut staging.as_mut_slice()[..bytes];
+    for r in 0..16usize {
+        for c in 0..1024usize {
+            let src_off = (r * 1024 + c) * 4;
+            let dst_off = (c * 16 + r) * 4;
+            dst[dst_off..dst_off + 4].copy_from_slice(&raw[src_off..src_off + 4]);
+        }
+    }
+    let mut dev = DeviceBuf::alloc(bytes).with_context(|| format!("allocating VRAM for transposed {name}"))?;
+    *total_vram += bytes as u64;
+    dev.copy_from_host_async(&staging.as_slice()[..bytes], stream)?;
+    stream.sync()?;
+    Ok(dev)
+}
+
 fn upload_tensor(
     pack: &dyn ModelPack,
     name: &str,
@@ -156,29 +222,29 @@ impl Inkling2Weights {
                 )
             };
 
-            let attn_q = upload_tensor(pack, &format!("{p}.attn_q.weight"), &mut staging, stream, &mut total_vram)?;
-            let attn_rel = upload_tensor(pack, &format!("{p}.attn_rel.weight"), &mut staging, stream, &mut total_vram)?;
-            let attn_gate = upload_tensor(pack, &format!("{p}.attn_gate.weight"), &mut staging, stream, &mut total_vram)?;
-            let attn_sink = upload_tensor(pack, &format!("{p}.attn_sink.weight"), &mut staging, stream, &mut total_vram)?;
-            let attn_k = upload_tensor(pack, &format!("{p}.attn_k.weight"), &mut staging, stream, &mut total_vram)?;
-            let attn_v = upload_tensor(pack, &format!("{p}.attn_v.weight"), &mut staging, stream, &mut total_vram)?;
+            let attn_q = upload_q8_0_soa_tensor(pack, &format!("{p}.attn_q.weight"), &mut staging, stream, &mut total_vram)?;
+            let attn_rel = upload_q8_0_soa_tensor(pack, &format!("{p}.attn_rel.weight"), &mut staging, stream, &mut total_vram)?;
+            let attn_gate = upload_q8_0_soa_tensor(pack, &format!("{p}.attn_gate.weight"), &mut staging, stream, &mut total_vram)?;
+            let attn_sink = upload_q8_0_soa_tensor(pack, &format!("{p}.attn_sink.weight"), &mut staging, stream, &mut total_vram)?;
+            let attn_k = upload_q8_0_soa_tensor(pack, &format!("{p}.attn_k.weight"), &mut staging, stream, &mut total_vram)?;
+            let attn_v = upload_q8_0_soa_tensor(pack, &format!("{p}.attn_v.weight"), &mut staging, stream, &mut total_vram)?;
             let attn_k_conv_proj = if is_full {
-                Some(upload_tensor(pack, &format!("{p}.attn_k_conv_proj.weight"), &mut staging, stream, &mut total_vram)?)
+                Some(upload_q8_0_soa_tensor(pack, &format!("{p}.attn_k_conv_proj.weight"), &mut staging, stream, &mut total_vram)?)
             } else {
                 None
             };
             let attn_v_conv_proj = if is_full {
-                Some(upload_tensor(pack, &format!("{p}.attn_v_conv_proj.weight"), &mut staging, stream, &mut total_vram)?)
+                Some(upload_q8_0_soa_tensor(pack, &format!("{p}.attn_v_conv_proj.weight"), &mut staging, stream, &mut total_vram)?)
             } else {
                 None
             };
-            let attn_output = upload_tensor(pack, &format!("{p}.attn_output.weight"), &mut staging, stream, &mut total_vram)?;
+            let attn_output = upload_q8_0_soa_tensor(pack, &format!("{p}.attn_output.weight"), &mut staging, stream, &mut total_vram)?;
 
             let attn_k_conv = upload_tensor(pack, &format!("{p}.attn_k_conv.weight"), &mut staging, stream, &mut total_vram)?;
             let attn_v_conv = upload_tensor(pack, &format!("{p}.attn_v_conv.weight"), &mut staging, stream, &mut total_vram)?;
             let attn_q_clip = upload_tensor(pack, &format!("{p}.attn_q_clip.weight"), &mut staging, stream, &mut total_vram)?;
             let attn_rel_clip = upload_tensor(pack, &format!("{p}.attn_rel_clip.weight"), &mut staging, stream, &mut total_vram)?;
-            let attn_rel_bias = upload_tensor(pack, &format!("{p}.attn_rel_bias.weight"), &mut staging, stream, &mut total_vram)?;
+            let attn_rel_bias = upload_rel_bias_transposed(pack, &format!("{p}.attn_rel_bias.weight"), &mut staging, stream, &mut total_vram)?;
             let attn_post_conv = upload_tensor(pack, &format!("{p}.attn_post_conv.weight"), &mut staging, stream, &mut total_vram)?;
 
             let ffn_res_query = upload_tensor(pack, &format!("{p}.ffn_res_query.weight"), &mut staging, stream, &mut total_vram)?;

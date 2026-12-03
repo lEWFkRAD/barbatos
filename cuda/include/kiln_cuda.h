@@ -69,6 +69,12 @@ int32_t kiln_graph_end_capture(void* stream, void** out_exec);
 int32_t kiln_graph_launch(void* exec, void* stream);
 int32_t kiln_graph_destroy(void* exec);
 
+// CUDA Events for zero-sync GPU hardware profiling
+int32_t kiln_cuda_event_create(void** out_event);
+int32_t kiln_cuda_event_destroy(void* event);
+int32_t kiln_cuda_event_record(void* event, void* stream);
+int32_t kiln_cuda_event_elapsed_ms(float* out_ms, void* start_event, void* end_event);
+
 // LoopCD contrastive logit blend: dst[i] = (1 + alpha) * dst[i] - alpha * early[i]
 int32_t kiln_contrastive_blend_f32(
     float* dst_logits,
@@ -114,10 +120,35 @@ int32_t kiln_q8_0_gemm_f32(
     void* stream
 );
 
-// Pre-quantize x_f32[rows, in_dim] -> Q8_1 blocks (36 bytes per 32 floats) ONCE per activation vector
+// Pre-quantize x_f32[rows, in_dim] -> 16-byte-aligned Q8_1 blocks (48 bytes per 32 floats) ONCE per activation vector
 int32_t kiln_quantize_q8_1_f32(
     const float* x_f32,
     void* x_q8_1,
+    int32_t rows,
+    int32_t in_dim,
+    void* stream
+);
+
+// Zero-SMEM, 128-bit int4 coalesced SoA Q8_0 GEMV/GEMM against pre-quantized Q8_1 activation!
+int32_t kiln_q8_0_soa_gemm_preq_f32(
+    const void* w_q8_soa,
+    const void* x_q8_1,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
+
+// Fused 6-way (or 4-way when d4=d5=0) SoA Q8_0 projection sharing a single pre-quantized Q8_1 activation!
+int32_t kiln_q8_0_soa_gemm_q6_preq_f32(
+    const void* w0, float* out0, int32_t d0,
+    const void* w1, float* out1, int32_t d1,
+    const void* w2, float* out2, int32_t d2,
+    const void* w3, float* out3, int32_t d3,
+    const void* w4, float* out4, int32_t d4,
+    const void* w5, float* out5, int32_t d5,
+    const void* x_q8_1,
     int32_t rows,
     int32_t in_dim,
     void* stream
@@ -224,6 +255,60 @@ int32_t kiln_ctrl_gain_forget_blend_bf16(
     void* stream
 );
 
+// 3-way parallel attention loop controller kernels (Q, K, V in parallel across 188 SMs!)
+int32_t kiln_ctrl_pair_norm_3x(
+    const float* dest_base,
+    int32_t dest_is_distinct,
+    const float* msg_base,
+    float* pair_out_3x,
+    int32_t rows,
+    int32_t dim,
+    float eps,
+    void* stream
+);
+
+int32_t kiln_ctrl_down_bf16(
+    const uint16_t* down0,
+    const uint16_t* down1,
+    const uint16_t* down2,
+    const float* pair_in,
+    float* z_out,
+    int32_t n_slots,
+    int32_t rows,
+    int32_t rank,
+    int32_t in_dim,
+    void* stream
+);
+
+int32_t kiln_ctrl_gfb_3x_bf16(
+    const float* dest_base,
+    int32_t dest_is_distinct,
+    const float* msg_base,
+    const float* z_3x,
+    const uint16_t* g0, const uint16_t* f0,
+    const uint16_t* g1, const uint16_t* f1,
+    const uint16_t* g2, const uint16_t* f2,
+    float* out_3x,
+    int32_t rows,
+    int32_t dim,
+    int32_t rank,
+    void* stream
+);
+
+int32_t kiln_rmsnorm_multi_f32(
+    const float* x_base,
+    const float* w0,
+    const float* w1,
+    const float* w2,
+    float* out_base,
+    void* q8_1_out_base, // optional: if non-NULL, fuses Q8_1 quantization for all n_slots directly in registers!
+    int32_t n_slots,
+    int32_t rows,
+    int32_t dim,
+    float eps,
+    void* stream
+);
+
 // Attention prep + KV cache store (supports BOTH SWA ring and Paged Full-Attention FP8 pool!):
 // If is_full == 0: writes into swa_k_ring / swa_v_ring at pos % swa_cap.
 // If is_full == 1: writes into fp8_page_pool at page_ids[pos / 16], full_visit_idx, slot (pos % 16).
@@ -276,25 +361,79 @@ int32_t kiln_post_conv_resid(
     void* stream
 );
 
+// Single-row super-kernel fusing attnres_mix + rmsnorm + in-register Q8_1 quantization (for !has_msgs attention inputs!)
+int32_t kiln_attnres_rmsnorm_q8_1row(
+    const float* const* state_ptrs_host,
+    int32_t n_states,
+    const float* queries,
+    int32_t n_queries,
+    const float* w0,
+    const float* w1,
+    const float* w2,
+    void* q8_1_out_base,
+    int32_t dim,
+    float eps,
+    void* stream
+);
+
+// Single-row super-kernel fusing msg_mix(2->4) + attn_mix(N->n_in) + ctrl_pair_norm_3x into ONE launch (-48 launches/tok!)
+int32_t kiln_loop_pre_ctrl_1row(
+    const float* bank0,
+    const float* bank1,
+    const float* msg_query,
+    const float* const* state_ptrs_host,
+    int32_t n_states,
+    const float* attn_res_query,
+    int32_t n_in,
+    float* msgs_out,
+    float* mix_out,
+    float* pair_out_3x,
+    int32_t dim,
+    float eps,
+    void* stream
+);
+
+// Single-row super-kernel fusing post_conv_resid + ring_update + attnres_mix (+ rmsnorm OR ctrl_pair_norm)!
+int32_t kiln_post_conv_attnres_rmsnorm_1row(
+    const float* x,
+    const float* taps,
+    float* ring,
+    const float* resid_add,
+    const int32_t* pos,
+    float* resid_out,
+    const float* const* prior_block_ptrs_host,
+    int32_t n_prior_blocks,
+    const float* res_query,
+    const float* norm_w,
+    const float* msg3_for_pair, // optional: if non-NULL (looped FFN), fuses ctrl_pair_norm(mix, msg3) -> pair_out!
+    float* pair_out,
+    float* final_out,
+    int32_t dim,
+    float eps,
+    void* stream
+);
+
 // Logit softcapping: out[i] = cap * tanh(x[i] / cap)
 int32_t kiln_logit_softcap_f32(float* logits, int32_t n, float cap, void* stream);
 
 // ---- Attention & Cross-Loop ResidualQuant Kernels (attention.cu) ----
 
-// SWA ring attention + fused sigmoid(gate) -> out[rows, 3072]
+// SWA ring attention + fused sigmoid(gate) -> out[rows, 3072] (and optional fused Q8_1 output!)
 int32_t kiln_swa_attn_f32(
     const float* q,          // [rows, 24, 128]
     const float* r,          // [rows, 24, 16]
     const float* sink,       // [rows, 24]
     const float* gate,       // [rows, 3072]
-    const float* rel_table,  // [16, 1024]
+    const float* rel_table,  // [1024, 16] transposed
     const uint8_t* k_ring_fp8, // [swa_cap, 8, 128]
     const uint8_t* v_ring_fp8, // [swa_cap, 8, 128]
     const int32_t* pos,      // [rows]
     int32_t rows,
     int32_t swa_cap,
     int32_t window,
-    float* out,              // [rows, 3072]
+    float* out,              // [rows, 3072] (may be NULL if out_q8_1 is provided)
+    void* out_q8_1,          // optional [rows, 96] SmemQ8_1 output
+    float* splitk_scratch,   // optional [4 * 24 * 130] scratch for multi-block Split-K when rows==1
     void* stream
 );
 
@@ -307,7 +446,7 @@ int32_t kiln_paged_full_attn_f32(
     const float* r,                // [rows, 24, 16]
     const float* sink,             // [rows, 24]
     const float* gate,             // [rows, 3072]
-    const float* rel_table,        // [16, 1024]
+    const float* rel_table,        // [1024, 16] transposed
     const uint8_t* fp8_page_pool,
     const uint8_t* res2_page_pool, // may be NULL if no pages use LoopResidualInt2
     const uint32_t* page_ids,      // [num_pages] physical page index in fp8_page_pool
@@ -318,7 +457,9 @@ int32_t kiln_paged_full_attn_f32(
     int32_t full_visit_idx,        // 0..7
     int32_t anchor_visit_idx,      // pass-2 visit idx (5 or 6) or -1
     int32_t res_slot_idx,          // 0..3 for looped non-anchor visits, or -1
-    float* out,                    // [rows, 3072]
+    float* out,                    // [rows, 3072] (may be NULL if out_q8_1 is provided)
+    void* out_q8_1,                // optional [rows, 96] SmemQ8_1 output
+    float* splitk_scratch,         // optional [4 * 24 * 130] scratch for multi-block Split-K when rows==1
     void* stream
 );
 
@@ -361,6 +502,7 @@ int32_t kiln_moe_forward_overlay(
     const uint64_t* expert_ptrs,   // [n_expert] device array of device pointers (from active RSI overlay!)
     float* scratch_gu,             // [rows * k * n_ff] FP32 scratch for hidden h
     float* out_f32,                // [rows, n_embd]
+    void* scratch_q8_1,            // pre-quantized Q8_1 scratch for Q8_0 coda experts (L20..23)
     int32_t rows,
     int32_t n_embd,
     int32_t n_ff,
