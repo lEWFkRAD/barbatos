@@ -32,7 +32,6 @@ pub const TAG_END_MESSAGE: &str = "<|end_message|>";
 pub const TIER0_TOOL_NAMES: &[&str] = &[
     "python_calc",
     "calc",
-    "tax_lookup",
     "ctx_grep",
     "ctx_lines",
     "ctx_info",

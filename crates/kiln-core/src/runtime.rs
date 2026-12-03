@@ -3,7 +3,7 @@
 //! + `KvManager` (Split-State Paged CoW KV + Radix Prefix Tree + Cross-Loop ResidualQuant + 3-Tier)
 //! + `ExpertOverlayRegistry` (Zero-Restart Surgical MoE RSI)
 //! + `TirSessionFsm` / `TirWorkerClient` (Native In-Loop TIR + Real CoW `fork_think` GPU branches)
-//! + `CorpusNgramDrafter` multi-token speculative verification + Session Prefix Cache.
+//! + DFlash2 Block-8 multi-token speculative verification + Session Prefix Cache.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -30,7 +30,7 @@ use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 
 use crate::dflash2::{Dflash2Runtime, Dflash2Weights, SpeculationStats, DF2_MAX_DRAFTS};
 use crate::executor::{
-    sample_token, BatchDecodeItem, CorpusNgramDrafter, Inkling2Executor, LoopScheduleMode,
+    sample_token, BatchDecodeItem, Inkling2Executor, LoopScheduleMode,
     MicroSlotTables, PagedKvArenaGpu, SlotMicroGpu, MAX_BATCH_DECODE,
 };
 use crate::weights::Inkling2Weights;
@@ -50,7 +50,6 @@ pub struct EngineConfig {
     pub auto_residual_compact: bool,
     pub hot_window_pages: usize,
     pub load_dflash2: bool,
-    pub enable_ngram_spec: bool,
 }
 
 impl EngineConfig {
@@ -69,7 +68,6 @@ impl EngineConfig {
             auto_residual_compact: true,
             hot_window_pages: 16,
             load_dflash2: false,
-            enable_ngram_spec: true,
         }
     }
 }
@@ -185,7 +183,6 @@ struct GpuRuntime {
     overlay_dev_tables: HashMap<OverlayId, Vec<DeviceBuf>>,
     /// 4-slot LRU warm multi-turn session cache keyed by `X-Basalt-Session` (instant TTFT across multi-tab Modesty!)
     warm_sessions: VecDeque<(String, CachedSession)>,
-    ngram: CorpusNgramDrafter,
     spec_stats: SpeculationStats,
     batch_stats: BatchPerfStats,
     dflash2_loaded: bool,
@@ -204,7 +201,6 @@ pub struct KilnEngine {
     pub worker_client: Option<Arc<TirWorkerClient>>,
     pub auto_residual_compact: bool,
     pub hot_window_pages: usize,
-    pub enable_ngram_spec: bool,
     slot_semaphore: Arc<Semaphore>,
     active_turns: AtomicUsize,
     prefilling_turns: AtomicUsize,
@@ -297,7 +293,6 @@ impl KilnEngine {
             worker_client,
             auto_residual_compact: cfg.auto_residual_compact,
             hot_window_pages: cfg.hot_window_pages,
-            enable_ngram_spec: cfg.enable_ngram_spec,
             slot_semaphore: Arc::new(Semaphore::new(max_active_slots)),
             active_turns: AtomicUsize::new(0),
             prefilling_turns: AtomicUsize::new(0),
@@ -312,7 +307,6 @@ impl KilnEngine {
                 micro_tables,
                 overlay_dev_tables: HashMap::new(),
                 warm_sessions: VecDeque::new(),
-                ngram: CorpusNgramDrafter::default(),
                 spec_stats: SpeculationStats::default(),
                 batch_stats: BatchPerfStats::default(),
                 dflash2_loaded,
@@ -356,9 +350,6 @@ impl KilnEngine {
         serde_json::json!({
             "cuda_graph_captures": g.exec.graph_captures,
             "cuda_graph_replays": g.exec.graph_replays,
-            "ngram_proposals": g.spec_stats.draft_proposals,
-            "ngram_proposed_tokens": g.spec_stats.draft_tokens_proposed,
-            "ngram_accepted_tokens": g.spec_stats.draft_tokens_accepted,
             "dflash2_blocks": g.spec_stats.dflash2_blocks,
             "dflash2_proposed_tokens": g.spec_stats.dflash2_proposed_tokens,
             "dflash2_accepted_tokens": g.spec_stats.dflash2_accepted_tokens,
@@ -1597,9 +1588,9 @@ impl KilnEngine {
                 let allow_spec = req.loop_mode == LoopScheduleMode::Exact
                     && rem >= 2
                     && req.temperature <= 0.6;
-                // 1. Prefer real 5-layer GPU DFlash2 Block-8 drafter when single-stream, loaded & eligible!
-                let (draft, is_dflash2) = if allow_spec {
-                    let df_draft = tokio::task::block_in_place(|| -> Result<Vec<u32>> {
+                // 1. Real 5-layer GPU DFlash2 Block-8 drafter when single-stream, loaded & eligible!
+                let draft = if allow_spec {
+                    tokio::task::block_in_place(|| -> Result<Vec<u32>> {
                         let mut gpu = self.gpu.lock();
                         let GpuRuntime {
                             ref exec,
@@ -1615,23 +1606,12 @@ impl KilnEngine {
                         } else {
                             Ok(Vec::new())
                         }
-                    })?;
-                    if !df_draft.is_empty() {
-                        (df_draft, true)
-                    } else if self.enable_ngram_spec && greedy {
-                        let mut probe = seq_tokens.clone();
-                        probe.push(next_id);
-                        let mut d = self.gpu.lock().ngram.propose(&probe);
-                        d.truncate(rem.min(6));
-                        (d, false)
-                    } else {
-                        (Vec::new(), false)
-                    }
+                    })?
                 } else {
-                    (Vec::new(), false)
+                    Vec::new()
                 };
 
-                if is_dflash2 || draft.len() >= 2 {
+                if !draft.is_empty() {
                     let mut window = Vec::with_capacity(1 + draft.len());
                     window.push(next_id);
                     window.extend_from_slice(&draft);
@@ -1639,13 +1619,8 @@ impl KilnEngine {
 
                     let verified = tokio::task::block_in_place(|| -> Result<Vec<u32>> {
                         let mut gpu = self.gpu.lock();
-                        if is_dflash2 {
-                            gpu.spec_stats.dflash2_blocks += 1;
-                            gpu.spec_stats.dflash2_proposed_tokens += draft.len() as u64;
-                        } else {
-                            gpu.spec_stats.draft_proposals += 1;
-                            gpu.spec_stats.draft_tokens_proposed += draft.len() as u64;
-                        }
+                        gpu.spec_stats.dflash2_blocks += 1;
+                        gpu.spec_stats.dflash2_proposed_tokens += draft.len() as u64;
                         let r2 = pids.clone();
                         let GpuRuntime {
                             ref mut exec,
@@ -1696,11 +1671,7 @@ impl KilnEngine {
                     next_ready_id = Some(bonus);
                     tokio::task::block_in_place(|| -> Result<()> {
                         let mut gpu = self.gpu.lock();
-                        if is_dflash2 {
-                            gpu.spec_stats.dflash2_accepted_tokens += matched_total as u64;
-                        } else {
-                            gpu.spec_stats.draft_tokens_accepted += matched_total as u64;
-                        }
+                        gpu.spec_stats.dflash2_accepted_tokens += matched_total as u64;
                         let GpuRuntime {
                             ref exec,
                             ref mut dflash2,

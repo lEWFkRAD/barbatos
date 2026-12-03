@@ -864,7 +864,7 @@ impl Inkling2Executor {
         Ok(out)
     }
 
-    /// CUDA-Graph-accelerated batched multi-token greedy verification (`CorpusNgram` / `DFlash2`).
+    /// CUDA-Graph-accelerated batched multi-token greedy verification (`DFlash2`).
     /// Runs `tokens` (`1..=MAX_VERIFY_LOGIT_ROWS`) in ONE captured CUDA Graph forward pass,
     /// optionally capturing all 4 target taps into `dflash2.tap_buf`, and returns
     /// GPU-argmaxed next tokens for EVERY row `0..tokens.len()`!
@@ -2296,41 +2296,4 @@ pub fn sample_token(logits: &[f32], temperature: f32) -> u32 {
         }
     }
     top[0].0 as u32
-}
-
-/// Native Rust Corpus N-Gram speculative drafter (replaces C++ corpus_ngram.* patch).
-pub struct CorpusNgramDrafter {
-    max_n: usize,
-    max_draft: usize,
-}
-
-impl Default for CorpusNgramDrafter {
-    fn default() -> Self {
-        Self {
-            max_n: 5,
-            max_draft: 6,
-        }
-    }
-}
-
-impl CorpusNgramDrafter {
-    pub fn propose(&self, context: &[u32]) -> Vec<u32> {
-        let len = context.len();
-        if len < 4 {
-            return Vec::new();
-        }
-        for n in (2..=self.max_n.min(len - 1)).rev() {
-            let needle = &context[len - n..];
-            for pos in (0..len - n).rev() {
-                if &context[pos..pos + n] == needle {
-                    let start = pos + n;
-                    let end = (start + self.max_draft).min(len - n);
-                    if end > start {
-                        return context[start..end].to_vec();
-                    }
-                }
-            }
-        }
-        Vec::new()
-    }
 }

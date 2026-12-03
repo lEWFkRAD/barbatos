@@ -1180,9 +1180,6 @@ impl Dflash2Runtime {
 
 #[derive(Debug, Clone, Default)]
 pub struct SpeculationStats {
-    pub draft_proposals: u64,
-    pub draft_tokens_proposed: u64,
-    pub draft_tokens_accepted: u64,
     pub dflash2_blocks: u64,
     pub dflash2_proposed_tokens: u64,
     pub dflash2_accepted_tokens: u64,
