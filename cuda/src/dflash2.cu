@@ -451,10 +451,21 @@ __global__ void __launch_bounds__(kDf2HeadDim) df2_block_qk_prep_kernel(
     v_ring[dst_off] = __half_as_ushort(__float2half_rn(vb[((int64_t)t * kDf2KvHeads + head) * kDf2HeadDim + d]));
 }
 
-// ---- 9. Non-causal sliding-window FlashAttention + fused in-register Q8_1 quantization! ----
-// Grid (32 Q heads, 8 block rows) = 256 CTAs x 32 threads (1 warp/CTA, zero SMEM, zero barriers!).
+constexpr int kDf2AttnWarps = 16;
+
+__device__ __forceinline__ float4 load_fp16x4_f32(const uint16_t* ptr) {
+    const uint2 u = __ldg(reinterpret_cast<const uint2*>(ptr));
+    const __half2 h0 = *reinterpret_cast<const __half2*>(&u.x);
+    const __half2 h1 = *reinterpret_cast<const __half2*>(&u.y);
+    const float2 f0 = __half22float2(h0);
+    const float2 f1 = __half22float2(h1);
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+
+// ---- 9. 16-Warp Split-K Non-causal sliding-window FlashAttention + uint2 FP16x4 + fused sub-warp Q8_1! ----
+// Grid (32 Q heads, 8 block rows) = 256 CTAs x 512 threads (16 warps/CTA, 8.2 KiB SMEM -> 2 CTAs/SM = 1 wave!).
 // Reads pos0=meta[1], lo=meta[2] from device memory -> 100% CUDA-Graph-capturable!
-__global__ void __launch_bounds__(32) df2_block_attn_q8_kernel(
+__global__ void __launch_bounds__(512) df2_block_attn_q8_kernel(
     const float* __restrict__ q_rot,
     const uint16_t* __restrict__ k_ring,
     const uint16_t* __restrict__ v_ring,
@@ -463,9 +474,14 @@ __global__ void __launch_bounds__(32) df2_block_attn_q8_kernel(
     int32_t window,
     SmemQ8_1* __restrict__ out_q8
 ) {
+    __shared__ float sm_m[kDf2AttnWarps];
+    __shared__ float sm_l[kDf2AttnWarps];
+    __shared__ float sm_acc[kDf2AttnWarps][kDf2HeadDim];
+
     const int head = blockIdx.x;
     const int t = blockIdx.y;
-    const int lane = threadIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
     const int kv_head = head >> 2; // 32 Q / 8 KV = 4
 
     const int64_t pos0 = (int64_t)meta[1];
@@ -475,61 +491,91 @@ __global__ void __launch_bounds__(32) df2_block_attn_q8_kernel(
     const int64_t k_lo = block_win ? lo : (raw_lo > 0 ? raw_lo : 0);
     const int64_t k_hi = pos0 + kDf2Block; // exclusive: attends to ALL past + ALL 8 block rows!
 
-    const float* q_ptr = q_rot + ((int64_t)t * kDf2Heads + head) * kDf2HeadDim;
     const float scale = 0.08838834764831845f; // 1 / sqrt(128)
-    const float q0 = q_ptr[lane] * scale;
-    const float q1 = q_ptr[lane + 32] * scale;
-    const float q2 = q_ptr[lane + 64] * scale;
-    const float q3 = q_ptr[lane + 96] * scale;
+    const float4 qv_raw = *reinterpret_cast<const float4*>(
+        q_rot + ((int64_t)t * kDf2Heads + head) * kDf2HeadDim + lane * 4);
+    const float4 qv = make_float4(qv_raw.x * scale, qv_raw.y * scale, qv_raw.z * scale, qv_raw.w * scale);
 
     float m = -INFINITY;
     float l = 0.0f;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
-    for (int64_t pk = k_lo; pk < k_hi; ++pk) {
+    for (int64_t pk = k_lo + warp; pk < k_hi; pk += kDf2AttnWarps) {
         const int64_t cell = pk & (int64_t)cap_mask;
-        const int64_t kv_off = (cell * kDf2KvHeads + kv_head) * kDf2HeadDim;
-        const uint16_t* kp = k_ring + kv_off;
-        const uint16_t* vp = v_ring + kv_off;
+        const int64_t kv_off = (cell * kDf2KvHeads + kv_head) * kDf2HeadDim + lane * 4;
+        const float4 kv = load_fp16x4_f32(k_ring + kv_off);
+        const float4 vv = load_fp16x4_f32(v_ring + kv_off);
 
-        const float k0 = __half2float(__ushort_as_half(__ldg(kp + lane)));
-        const float k1 = __half2float(__ushort_as_half(__ldg(kp + lane + 32)));
-        const float k2 = __half2float(__ushort_as_half(__ldg(kp + lane + 64)));
-        const float k3 = __half2float(__ushort_as_half(__ldg(kp + lane + 96)));
-
-        float dot = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)));
+        float dot = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w)));
         dot = warp_sum(dot);
-
-        const float v0 = __half2float(__ushort_as_half(__ldg(vp + lane)));
-        const float v1 = __half2float(__ushort_as_half(__ldg(vp + lane + 32)));
-        const float v2 = __half2float(__ushort_as_half(__ldg(vp + lane + 64)));
-        const float v3 = __half2float(__ushort_as_half(__ldg(vp + lane + 96)));
 
         if (dot <= m) {
             const float p = __expf(dot - m);
             l += p;
-            a0 = fmaf(p, v0, a0);
-            a1 = fmaf(p, v1, a1);
-            a2 = fmaf(p, v2, a2);
-            a3 = fmaf(p, v3, a3);
+            a0 = fmaf(p, vv.x, a0);
+            a1 = fmaf(p, vv.y, a1);
+            a2 = fmaf(p, vv.z, a2);
+            a3 = fmaf(p, vv.w, a3);
         } else {
-            const float alpha = __expf(m - dot);
+            const float alpha = (l > 0.0f) ? __expf(m - dot) : 0.0f;
             m = dot;
             l = fmaf(l, alpha, 1.0f);
-            a0 = fmaf(a0, alpha, v0);
-            a1 = fmaf(a1, alpha, v1);
-            a2 = fmaf(a2, alpha, v2);
-            a3 = fmaf(a3, alpha, v3);
+            a0 = fmaf(a0, alpha, vv.x);
+            a1 = fmaf(a1, alpha, vv.y);
+            a2 = fmaf(a2, alpha, vv.z);
+            a3 = fmaf(a3, alpha, vv.w);
         }
     }
 
-    const float inv_l = l > 0.0f ? (1.0f / l) : 0.0f;
-    // Fuse in-register Q8_1 quantization for all 4 blocks of 32 dims of this head!
-    SmemQ8_1* dst = out_q8 + (int64_t)t * (kDf2Heads * 4) + head * 4;
-    warp_quantize_q8_1(a0 * inv_l, lane, &dst[0]);
-    warp_quantize_q8_1(a1 * inv_l, lane, &dst[1]);
-    warp_quantize_q8_1(a2 * inv_l, lane, &dst[2]);
-    warp_quantize_q8_1(a3 * inv_l, lane, &dst[3]);
+    if (lane == 0) {
+        sm_m[warp] = m;
+        sm_l[warp] = l;
+    }
+    *reinterpret_cast<float4*>(&sm_acc[warp][lane * 4]) = make_float4(a0, a1, a2, a3);
+    __syncthreads();
+
+    if (warp == 0) {
+        float mg = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < kDf2AttnWarps; ++w) {
+            if (sm_l[w] > 0.0f) mg = fmaxf(mg, sm_m[w]);
+        }
+        float lg = 0.0f;
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kDf2AttnWarps; ++w) {
+            if (sm_l[w] > 0.0f) {
+                const float c = __expf(sm_m[w] - mg);
+                lg += sm_l[w] * c;
+                const float4 av = *reinterpret_cast<const float4*>(&sm_acc[w][lane * 4]);
+                o0 = fmaf(c, av.x, o0);
+                o1 = fmaf(c, av.y, o1);
+                o2 = fmaf(c, av.z, o2);
+                o3 = fmaf(c, av.w, o3);
+            }
+        }
+        const float inv_l = lg > 0.0f ? (1.0f / lg) : 0.0f;
+        const float y0 = o0 * inv_l;
+        const float y1 = o1 * inv_l;
+        const float y2 = o2 * inv_l;
+        const float y3 = o3 * inv_l;
+
+        // 8 consecutive lanes hold 32 dims = 1 exact Q8_1 block (3 shuffles total vs 20)!
+        float amax = fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        const float d = amax / 127.0f;
+        const float inv_d = d > 0.0f ? (127.0f / amax) : 0.0f;
+        const int32_t q0 = max(-127, min(127, __float2int_rn(y0 * inv_d))) & 0xFF;
+        const int32_t q1 = max(-127, min(127, __float2int_rn(y1 * inv_d))) & 0xFF;
+        const int32_t q2 = max(-127, min(127, __float2int_rn(y2 * inv_d))) & 0xFF;
+        const int32_t q3 = max(-127, min(127, __float2int_rn(y3 * inv_d))) & 0xFF;
+        SmemQ8_1* dst = out_q8 + (int64_t)t * (kDf2Heads * 4) + head * 4 + (lane >> 3);
+        const int sub = lane & 7;
+        dst->qs[sub] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        if (sub == 0) dst->d = d;
+    }
 }
 
 // ---- 10. Norm draft rows x[1..n_drafts] with dflash2.norm.weight -> hd[n_drafts, 2304] + optional Q8_1 ----
@@ -1022,7 +1068,7 @@ int32_t kiln_dflash2_block_attn_q8(
     void* stream
 ) {
     dim3 grid(kDf2Heads, kDf2Block);
-    df2_block_attn_q8_kernel<<<grid, 32, 0, (cudaStream_t)stream>>>(
+    df2_block_attn_q8_kernel<<<grid, kDf2AttnWarps * 32, 0, (cudaStream_t)stream>>>(
         q_rot, k_ring, v_ring, meta_dev, cap - 1, window, (SmemQ8_1*)out_q8);
     return (int32_t)cudaGetLastError();
 }

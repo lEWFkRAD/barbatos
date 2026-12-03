@@ -356,6 +356,7 @@ struct GraphKey {
     tap_addr: u64,
     passes: usize,
     contrastive_alpha_bits: u32,
+    compute_logits: bool,
 }
 
 pub struct Inkling2Executor {
@@ -433,26 +434,41 @@ impl Inkling2Executor {
         res2_page_ids: &[u32],
         page_encodings: &[u8],
     ) -> Result<()> {
+        self.upload_step_meta_ring(0, tokens, pos0, page_ids, res2_page_ids, page_encodings)
+    }
+
+    fn upload_step_meta_ring(
+        &mut self,
+        ring_slot: usize,
+        tokens: &[u32],
+        pos0: usize,
+        page_ids: &[u32],
+        res2_page_ids: &[u32],
+        page_encodings: &[u8],
+    ) -> Result<()> {
         let rows = tokens.len();
         let st = &self.stream;
-        // Stage tokens + positions in pinned memory for zero-stall H2D DMA
+        // 16-slot pinned ring [0..4096] (256 B/slot = 32 tok + 32 pos) for zero-sync pipelined prefill H2D DMA!
+        let base = (ring_slot & 15) * (MAX_EXEC_ROWS * 8);
         {
             let p = self.scratch.pinned_io.as_mut_slice();
             for (i, &t) in tokens.iter().enumerate() {
-                p[i * 4..(i + 1) * 4].copy_from_slice(&(t as i32).to_le_bytes());
-                let pos_off = rows * 4 + i * 4;
-                p[pos_off..pos_off + 4].copy_from_slice(&((pos0 + i) as i32).to_le_bytes());
+                let toff = base + i * 4;
+                p[toff..toff + 4].copy_from_slice(&(t as i32).to_le_bytes());
+                let poff = base + rows * 4 + i * 4;
+                p[poff..poff + 4].copy_from_slice(&((pos0 + i) as i32).to_le_bytes());
             }
         }
         let p = self.scratch.pinned_io.as_slice();
-        self.scratch.tok_dev.copy_from_host_async(&p[..rows * 4], st)?;
-        self.scratch.pos_dev.copy_from_host_async(&p[rows * 4..rows * 8], st)?;
+        self.scratch.tok_dev.copy_from_host_async(&p[base..base + rows * 4], st)?;
+        self.scratch.pos_dev.copy_from_host_async(&p[base + rows * 4..base + rows * 8], st)?;
 
-        // Dirty-checked pinned page-table DMA (avoids 3 synchronous pageable H2D stalls per decode step!)
+        // Dirty-checked pinned page-table DMA starting at offset 4096 (disjoint from the 16-slot tok/pos ring!)
+        const PAGE_TBL_BASE: usize = 16 * MAX_EXEC_ROWS * 8;
         if !page_ids.is_empty() && self.last_page_ids.as_slice() != page_ids {
             let byte_len = page_ids.len() * 4;
             let pid_bytes = unsafe { std::slice::from_raw_parts(page_ids.as_ptr() as *const u8, byte_len) };
-            let off = rows * 8;
+            let off = PAGE_TBL_BASE;
             if off + byte_len <= self.scratch.pinned_io.as_slice().len() {
                 self.scratch.pinned_io.as_mut_slice()[off..off + byte_len].copy_from_slice(pid_bytes);
                 self.scratch.page_ids_dev.copy_from_host_async(&self.scratch.pinned_io.as_slice()[off..off + byte_len], st)?;
@@ -465,7 +481,7 @@ impl Inkling2Executor {
         if !res2_page_ids.is_empty() && self.last_res2_ids.as_slice() != res2_page_ids {
             let byte_len = res2_page_ids.len() * 4;
             let rid_bytes = unsafe { std::slice::from_raw_parts(res2_page_ids.as_ptr() as *const u8, byte_len) };
-            let off = rows * 8 + page_ids.len() * 4;
+            let off = PAGE_TBL_BASE + page_ids.len() * 4;
             if off + byte_len <= self.scratch.pinned_io.as_slice().len() {
                 self.scratch.pinned_io.as_mut_slice()[off..off + byte_len].copy_from_slice(rid_bytes);
                 self.scratch.res2_ids_dev.copy_from_host_async(&self.scratch.pinned_io.as_slice()[off..off + byte_len], st)?;
@@ -477,7 +493,7 @@ impl Inkling2Executor {
         }
         if !page_encodings.is_empty() && self.last_page_enc.as_slice() != page_encodings {
             let byte_len = page_encodings.len();
-            let off = rows * 8 + page_ids.len() * 4 + res2_page_ids.len() * 4;
+            let off = PAGE_TBL_BASE + page_ids.len() * 4 + res2_page_ids.len() * 4;
             if off + byte_len <= self.scratch.pinned_io.as_slice().len() {
                 self.scratch.pinned_io.as_mut_slice()[off..off + byte_len].copy_from_slice(page_encodings);
                 self.scratch.page_enc_dev.copy_from_host_async(&self.scratch.pinned_io.as_slice()[off..off + byte_len], st)?;
@@ -537,6 +553,7 @@ impl Inkling2Executor {
             tap_addr,
             passes: effective_passes,
             contrastive_alpha_bits: alpha_bits,
+            compute_logits: true,
         };
 
         if let Some(graph) = self.decode_graphs.get(&key) {
@@ -714,6 +731,7 @@ impl Inkling2Executor {
                 tap_addr,
                 passes: effective_passes,
                 contrastive_alpha_bits: 0,
+                compute_logits: true,
             };
             if let Some(graph) = self.decode_graphs.get(&key) {
                 graph.launch(&self.stream)?;
@@ -852,6 +870,7 @@ impl Inkling2Executor {
                 tap_addr,
                 passes: effective_passes,
                 contrastive_alpha_bits: alpha_bits,
+                compute_logits: true,
             };
             if let Some(graph) = self.decode_graphs.get(&key) {
                 graph.launch(&self.stream)?;
@@ -917,13 +936,37 @@ impl Inkling2Executor {
         if tokens.is_empty() {
             return Ok(None);
         }
+        static PROFILE_PREFILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let profile_prefill = *PROFILE_PREFILL.get_or_init(|| std::env::var_os("KILN_PROFILE_PREFILL").is_some());
+
+        let effective_passes = match mode {
+            LoopScheduleMode::Exact | LoopScheduleMode::Contrastive { .. } => self.weights.geo.loop_passes,
+            LoopScheduleMode::Passes(p) => p.clamp(1, self.weights.geo.loop_passes),
+        };
+        let overlay_key = overlay_layer_ptrs
+            .and_then(|v| v.first().map(|b| b.device_addr()))
+            .unwrap_or(0);
+
         let mut off = 0usize;
+        let mut chunk_idx = 0usize;
         let mut last_logits = None;
+        let mut synced_at_end = false;
         while off < tokens.len() {
             let take = (tokens.len() - off).min(MAX_EXEC_ROWS);
             let is_last_chunk = off + take == tokens.len();
             let want_logits = compute_logits && is_last_chunk;
-            self.upload_step_meta(&tokens[off..off + take], pos0 + off, page_ids, res2_page_ids, page_encodings)?;
+            // Sync only when wrapping the 16-slot pinned tok/pos ring (every 512 tokens)!
+            if chunk_idx > 0 && (chunk_idx & 15) == 0 {
+                self.stream.sync()?;
+            }
+            self.upload_step_meta_ring(
+                chunk_idx & 15,
+                &tokens[off..off + take],
+                pos0 + off,
+                page_ids,
+                res2_page_ids,
+                page_encodings,
+            )?;
             let tap_capture = dflash2.as_ref().map(|(df, _)| {
                 let tl = df.target_layers();
                 (
@@ -931,17 +974,60 @@ impl Inkling2Executor {
                     [tl[0], tl[1], tl[2]],
                 )
             });
-            self.launch_forward_kernels(
-                take,
-                ForwardTarget::Single(micro),
-                arena,
-                overlay_layer_ptrs,
-                mode,
-                want_logits,
-                false,
-                false,
-                tap_capture,
-            )?;
+            let tap_addr = dflash2.as_ref().map(|(df, _)| df.tap_buf.device_addr()).unwrap_or(0);
+
+            if take == MAX_EXEC_ROWS && !want_logits && !profile_prefill {
+                // CUDA-Graph capture & replay for 32-row prefill chunks (eliminates ~580 CPU launches/chunk!)
+                let key = GraphKey {
+                    rows: take,
+                    batch_page_stride: 0,
+                    micro_addr: micro.identity_key(),
+                    arena_addr: arena.fp8_pool.device_addr(),
+                    overlay_key,
+                    tap_addr,
+                    passes: effective_passes,
+                    contrastive_alpha_bits: 0,
+                    compute_logits: false,
+                };
+                if let Some(graph) = self.decode_graphs.get(&key) {
+                    graph.launch(&self.stream)?;
+                    self.graph_replays += 1;
+                } else {
+                    self.stream.sync()?;
+                    CudaGraphExec::begin_capture(&self.stream)?;
+                    let cap_res = self.launch_forward_kernels(
+                        take,
+                        ForwardTarget::Single(micro),
+                        arena,
+                        overlay_layer_ptrs,
+                        mode,
+                        false,
+                        false,
+                        false,
+                        tap_capture,
+                    );
+                    if let Err(e) = cap_res {
+                        let _ = CudaGraphExec::end_capture(&self.stream);
+                        return Err(e);
+                    }
+                    let graph = CudaGraphExec::end_capture(&self.stream)?;
+                    graph.launch(&self.stream)?;
+                    self.decode_graphs.insert(key, graph);
+                    self.graph_captures += 1;
+                }
+            } else {
+                self.launch_forward_kernels(
+                    take,
+                    ForwardTarget::Single(micro),
+                    arena,
+                    overlay_layer_ptrs,
+                    mode,
+                    want_logits,
+                    false,
+                    false,
+                    tap_capture,
+                )?;
+            }
             if let Some((ref mut df, df_slot)) = dflash2 {
                 df.commit_taps(df_slot, &self.scratch.pos_dev, 0, take, pos0 + off, &self.stream)?;
             }
@@ -956,10 +1042,13 @@ impl Inkling2Executor {
                     std::slice::from_raw_parts(self.scratch.pinned_logits.as_slice().as_ptr() as *const f32, vocab)
                 };
                 last_logits = Some(slice_f32.to_vec());
-            } else {
-                self.stream.sync()?;
+                synced_at_end = true;
             }
             off += take;
+            chunk_idx += 1;
+        }
+        if !synced_at_end {
+            self.stream.sync()?;
         }
         Ok(last_logits)
     }
@@ -987,6 +1076,7 @@ impl Inkling2Executor {
         static PROFILE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static PROFILE_VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static PROFILE_BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static PROFILE_PREFILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let is_batch_target = matches!(target, ForwardTarget::Batch { .. });
         let do_profile = (rows == 1
             && !compute_argmax
@@ -995,6 +1085,10 @@ impl Inkling2Executor {
                 && rows > 1
                 && compute_argmax
                 && *PROFILE_VERIFY.get_or_init(|| std::env::var_os("KILN_PROFILE_VERIFY").is_some()))
+            || (!is_batch_target
+                && rows > 1
+                && !compute_argmax
+                && *PROFILE_PREFILL.get_or_init(|| std::env::var_os("KILN_PROFILE_PREFILL").is_some()))
             || (is_batch_target
                 && *PROFILE_BATCH.get_or_init(|| std::env::var_os("KILN_PROFILE_BATCH").is_some()));
         let mut prof_events: Vec<(usize, *mut std::ffi::c_void)> = Vec::new();

@@ -1035,6 +1035,115 @@ impl Dflash2Runtime {
         }
         Ok(out)
     }
+
+    /// Pipelined multi-sequence DFlash2 drafting: enqueues all `reqs` (`(slot_idx, anchor, pos, n_drafts)`)
+    /// back-to-back on `stream` with disjoint pinned H2D/D2H staging slices and ONE single `stream.sync()`!
+    pub fn draft_block_many(
+        &mut self,
+        reqs: &[(usize, u32, usize, usize)],
+        target_weights: &Inkling2Weights,
+        stream: &CudaStream,
+    ) -> Result<Vec<Vec<u32>>> {
+        let count = reqs.len();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if count == 1 {
+            let (slot_idx, anchor, pos, n_drafts) = reqs[0];
+            return Ok(vec![self.draft_block(
+                slot_idx,
+                anchor,
+                pos,
+                n_drafts,
+                target_weights,
+                stream,
+            )?]);
+        }
+        // Up to 16 sequences fit cleanly in pinned_io (meta: [0..256], out: [256..768])
+        assert!(count <= 16, "draft_block_many supports up to 16 sequences");
+
+        let mut plan: Vec<Option<(usize, usize, u64)>> = Vec::with_capacity(count);
+        {
+            let slots = &self.slots;
+            let p = self.pinned_io.as_mut_slice();
+            for (i, &(slot_idx, anchor, pos, n_drafts)) in reqs.iter().enumerate() {
+                let n = n_drafts.min(DF2_MAX_DRAFTS);
+                let s = match slots.get(slot_idx).and_then(|o| o.as_ref()) {
+                    Some(s) if n > 0 && s.can_draft(pos) => s,
+                    _ => {
+                        plan.push(None);
+                        continue;
+                    }
+                };
+                let moff = i * 16;
+                p[moff..moff + 4].copy_from_slice(&(anchor as i32).to_le_bytes());
+                p[moff + 4..moff + 8].copy_from_slice(&(pos as i32).to_le_bytes());
+                p[moff + 8..moff + 12].copy_from_slice(&(s.lo as i32).to_le_bytes());
+                plan.push(Some((slot_idx, n, s.identity_key())));
+            }
+        }
+
+        for (i, item) in plan.iter().enumerate() {
+            let Some((slot_idx, n, slot_key)) = *item else {
+                continue;
+            };
+            let moff = i * 16;
+            self.meta_dev
+                .copy_from_host_async(&self.pinned_io.as_slice()[moff..moff + 12], stream)?;
+
+            let key = (slot_key, n);
+            if let Some(graph) = self.draft_graphs.get(&key) {
+                graph.launch(stream)?;
+                self.graph_replays += 1;
+            } else {
+                stream.sync()?;
+                CudaGraphExec::begin_capture(stream)?;
+                let res = self.launch_draft_kernels(slot_idx, n, target_weights, stream);
+                if let Err(e) = res {
+                    let _ = CudaGraphExec::end_capture(stream);
+                    return Err(e);
+                }
+                let graph = CudaGraphExec::end_capture(stream)?;
+                graph.launch(stream)?;
+                self.draft_graphs.insert(key, graph);
+                self.graph_captures += 1;
+            }
+
+            let out_off = 256 + i * 32;
+            let ids_bytes = n * 4;
+            self.ids_dev.copy_range_d2h_async(
+                0,
+                &mut self.pinned_io.as_mut_slice()[out_off..out_off + ids_bytes],
+                stream,
+            )?;
+        }
+
+        // Single sync for the entire multi-sequence draft pipeline!
+        stream.sync()?;
+
+        let p = self.pinned_io.as_slice();
+        let n_vocab = self.weights.n_vocab as i32;
+        let mut results = Vec::with_capacity(count);
+        for (i, item) in plan.iter().enumerate() {
+            let Some((_, n, _)) = *item else {
+                results.push(Vec::new());
+                continue;
+            };
+            let out_off = 256 + i * 32;
+            let mut out = Vec::with_capacity(n);
+            for j in 0..n {
+                let id = i32::from_le_bytes(
+                    p[out_off + j * 4..out_off + (j + 1) * 4].try_into().unwrap(),
+                );
+                if id < 0 || id >= n_vocab {
+                    break;
+                }
+                out.push(id as u32);
+            }
+            results.push(out);
+        }
+        Ok(results)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
