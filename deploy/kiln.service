@@ -39,22 +39,7 @@ Environment=LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64
 Environment=RUST_LOG=info
 
 ExecStartPre=/bin/mkdir -p %h/.cache/kiln %t/kiln
-ExecStart=/usr/bin/env bash -euo pipefail -c ' \
-  EXTRA_ARGS=(); \
-  if [[ -f "$KILN_TOKEN_FILE" ]]; then \
-    EXTRA_ARGS+=(--tir-kernel-token-file "$KILN_TOKEN_FILE"); \
-  fi; \
-  if [[ -f "$KILN_TIR_WORKER" ]]; then \
-    EXTRA_ARGS+=(--auto-spawn-tir-worker --tir-worker-script "$KILN_TIR_WORKER" --tir-worker-socket "$KILN_TIR_SOCKET"); \
-  fi; \
-  exec "$KILN_BIN" serve \
-    --model "$KILN_MODEL" \
-    --bind "$KILN_BIND" \
-    --max-ctx "$KILN_MAX_CTX" \
-    --nvme-slab-path "$KILN_NVME_SLAB" \
-    --load-dflash2 \
-    --auto-residual-compact \
-    "${EXTRA_ARGS[@]}"'
+ExecStart=%h/kiln/deploy/kiln-start.sh
 
 KillMode=control-group
 TimeoutStopSec=20
