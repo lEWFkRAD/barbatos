@@ -522,6 +522,38 @@ impl Dflash2Runtime {
         }
     }
 
+    pub fn copy_slot(&mut self, src_idx: usize, dst_idx: usize, stream: &CudaStream) -> Result<()> {
+        if src_idx == dst_idx {
+            return Ok(());
+        }
+        let has_src = self
+            .slots
+            .get(src_idx)
+            .and_then(|s| s.as_ref())
+            .is_some();
+        if !has_src {
+            self.reset_slot(dst_idx);
+            return Ok(());
+        }
+        self.ensure_slot(dst_idx, stream)?;
+        let (src, dst) = if src_idx < dst_idx {
+            let (a, b) = self.slots.split_at_mut(dst_idx);
+            (a[src_idx].as_ref().unwrap(), b[0].as_mut().unwrap())
+        } else {
+            let (a, b) = self.slots.split_at_mut(src_idx);
+            (b[0].as_ref().unwrap(), a[dst_idx].as_mut().unwrap())
+        };
+        for (sk, dk) in src.k_ring.iter().zip(dst.k_ring.iter_mut()) {
+            dk.copy_from_device_async(sk, stream)?;
+        }
+        for (sv, dv) in src.v_ring.iter().zip(dst.v_ring.iter_mut()) {
+            dv.copy_from_device_async(sv, stream)?;
+        }
+        dst.lo = src.lo;
+        dst.hi = src.hi;
+        Ok(())
+    }
+
     pub fn can_draft(&self, slot_idx: usize, pos: usize) -> bool {
         self.slots
             .get(slot_idx)

@@ -1374,4 +1374,247 @@ mod tests {
         assert!(max_sk < 1e-4, "GQA-3 SPLIT_K=3 max err too high: {max_sk}");
         assert!(max_g1 < 1e-4, "GQA-3 SPLIT_K=1 max err too high: {max_g1}");
     }
+
+    #[test]
+    fn cuda_moe_large_batch_mma_parity() {
+        let count = device_count().unwrap_or(0);
+        if count <= 0 {
+            return;
+        }
+        init_device(0).unwrap();
+        let stream = CudaStream::new().unwrap();
+
+        const ROWS: usize = 96;
+        const N_EMBD: usize = 256;
+        const N_FF: usize = 128;
+        const K: usize = 4;
+        const N_EXPERTS: usize = 128;
+
+        // Activations, routing (hitting exp_cnt > 64 multi-pass and n_mt = 1..4), and weights
+        let mut x_host = vec![0.0f32; ROWS * N_EMBD];
+        for (i, v) in x_host.iter_mut().enumerate() {
+            *v = (((i * 19 + 7) % 37) as f32 - 18.0) * 0.04;
+        }
+        let mut ids_host = vec![0i32; ROWS * K];
+        let mut ws_host = vec![0.0f32; ROWS * K];
+        for r in 0..ROWS {
+            for j in 0..K {
+                let eid = if j == 0 && r < 72 {
+                    0 // 72 tokens -> multi-pass m_base (64 + 8)
+                } else if j == 1 && r < 33 {
+                    1 // 33 tokens -> n_mt = 3
+                } else if j == 2 && r < 17 {
+                    2 // 17 tokens -> n_mt = 2
+                } else if j == 3 && r < 5 {
+                    3 // 5 tokens -> n_mt = 1
+                } else {
+                    4 + ((r * 7 + j * 13) % (N_EXPERTS - 4))
+                };
+                ids_host[r * K + j] = eid as i32;
+                ws_host[r * K + j] = 0.15 + 0.05 * (j as f32);
+            }
+        }
+
+        // Build 4 distinct NVFP4 expert blobs (36B per 64-elem block + 16B FP32 tail)
+        let nv_gu_row = (N_EMBD / 64) * 36;
+        let nv_d_row = (N_FF / 64) * 36;
+        let nv_blob_bytes = 2 * N_FF * nv_gu_row + N_EMBD * nv_d_row + 16;
+        let mut nv_slab_host = vec![0u8; 4 * nv_blob_bytes];
+        let e4m3_scales: [u8; 4] = [0x28, 0x2C, 0x30, 0x34]; // 0.25, 0.375, 0.5, 0.75
+        for e in 0..4 {
+            let base = e * nv_blob_bytes;
+            let body = nv_blob_bytes - 16;
+            for blk in 0..(body / 36) {
+                let off = base + blk * 36;
+                for s in 0..4 {
+                    nv_slab_host[off + s] = e4m3_scales[(e + blk + s) & 3];
+                }
+                for q in 0..32 {
+                    let lo = ((e * 3 + blk * 5 + q * 7) & 0x0F) as u8;
+                    let hi = ((e * 11 + blk * 3 + q * 13 + 1) & 0x0F) as u8;
+                    nv_slab_host[off + 4 + q] = (hi << 4) | lo;
+                }
+            }
+            let tail = [0.25f32, 0.3f32, 0.2f32, 0.0f32];
+            for (ti, tv) in tail.iter().enumerate() {
+                nv_slab_host[base + body + ti * 4..base + body + (ti + 1) * 4]
+                    .copy_from_slice(&tv.to_le_bytes());
+            }
+        }
+
+        // Build 4 distinct Q8_0 expert blobs (34B per 32-elem block: FP16 d + 32x i8)
+        let q8_gu_row = (N_EMBD / 32) * 34;
+        let q8_d_row = (N_FF / 32) * 34;
+        let q8_blob_bytes = 2 * N_FF * q8_gu_row + N_EMBD * q8_d_row;
+        let mut q8_slab_host = vec![0u8; 4 * q8_blob_bytes];
+        let fp16_scales: [u16; 4] = [0x2400, 0x2600, 0x2800, 0x2A00]; // small positive scales
+        for e in 0..4 {
+            let base = e * q8_blob_bytes;
+            for blk in 0..(q8_blob_bytes / 34) {
+                let off = base + blk * 34;
+                let sc = fp16_scales[(e + blk) & 3].to_le_bytes();
+                q8_slab_host[off] = sc[0];
+                q8_slab_host[off + 1] = sc[1];
+                for q in 0..32 {
+                    let v = (((e * 17 + blk * 11 + q * 23) % 91) as i32 - 45) as i8;
+                    q8_slab_host[off + 2 + q] = v as u8;
+                }
+            }
+        }
+
+        let mut x_dev = DeviceBuf::alloc(x_host.len() * 4).unwrap();
+        let mut ids_dev = DeviceBuf::alloc(ids_host.len() * 4).unwrap();
+        let mut ws_dev = DeviceBuf::alloc(ws_host.len() * 4).unwrap();
+        let mut moe_h_dev = DeviceBuf::alloc(ROWS * K * N_FF * 4).unwrap();
+        let mut out_ref_dev = DeviceBuf::alloc(ROWS * N_EMBD * 4).unwrap();
+        let mut out_mma_dev = DeviceBuf::alloc(ROWS * N_EMBD * 4).unwrap();
+        let mut q8_act_dev = DeviceBuf::alloc(24 * 1024 * 1024).unwrap();
+        let mut nv_slab_dev = DeviceBuf::alloc(nv_slab_host.len()).unwrap();
+        let mut q8_slab_dev = DeviceBuf::alloc(q8_slab_host.len()).unwrap();
+        let mut nv_ptrs_dev = DeviceBuf::alloc(N_EXPERTS * 8).unwrap();
+        let mut q8_ptrs_dev = DeviceBuf::alloc(N_EXPERTS * 8).unwrap();
+
+        x_dev.copy_from_host_async(f32_as_bytes(&x_host), &stream).unwrap();
+        let ids_bytes: Vec<u8> = ids_host.iter().flat_map(|x| x.to_le_bytes()).collect();
+        ids_dev.copy_from_host_async(&ids_bytes, &stream).unwrap();
+        ws_dev.copy_from_host_async(f32_as_bytes(&ws_host), &stream).unwrap();
+        nv_slab_dev.copy_from_host_async(&nv_slab_host, &stream).unwrap();
+        q8_slab_dev.copy_from_host_async(&q8_slab_host, &stream).unwrap();
+
+        let nv_ptrs: Vec<u64> = (0..N_EXPERTS)
+            .map(|i| nv_slab_dev.device_addr() + ((i & 3) * nv_blob_bytes) as u64)
+            .collect();
+        let q8_ptrs: Vec<u64> = (0..N_EXPERTS)
+            .map(|i| q8_slab_dev.device_addr() + ((i & 3) * q8_blob_bytes) as u64)
+            .collect();
+        let nv_ptr_b: Vec<u8> = nv_ptrs.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let q8_ptr_b: Vec<u8> = q8_ptrs.iter().flat_map(|x| x.to_le_bytes()).collect();
+        nv_ptrs_dev.copy_from_host_async(&nv_ptr_b, &stream).unwrap();
+        q8_ptrs_dev.copy_from_host_async(&q8_ptr_b, &stream).unwrap();
+
+        // 1. NVFP4 (quant_type = 40): reference (scratch_q8_1 == null) vs MMA (scratch_q8_1 != null)
+        check(unsafe {
+            ffi::kiln_moe_forward_overlay(
+                x_dev.as_ptr() as *const f32,
+                ids_dev.as_ptr() as *const i32,
+                ws_dev.as_ptr() as *const f32,
+                nv_ptrs_dev.as_ptr() as *const u64,
+                moe_h_dev.as_mut_ptr() as *mut f32,
+                out_ref_dev.as_mut_ptr() as *mut f32,
+                std::ptr::null_mut(),
+                ROWS as i32,
+                N_EMBD as i32,
+                N_FF as i32,
+                K as i32,
+                40,
+                10.0,
+                10.0,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        check(unsafe {
+            ffi::kiln_moe_forward_overlay(
+                x_dev.as_ptr() as *const f32,
+                ids_dev.as_ptr() as *const i32,
+                ws_dev.as_ptr() as *const f32,
+                nv_ptrs_dev.as_ptr() as *const u64,
+                moe_h_dev.as_mut_ptr() as *mut f32,
+                out_mma_dev.as_mut_ptr() as *mut f32,
+                q8_act_dev.as_mut_ptr(),
+                ROWS as i32,
+                N_EMBD as i32,
+                N_FF as i32,
+                K as i32,
+                40,
+                10.0,
+                10.0,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+
+        let nbytes = ROWS * N_EMBD * 4;
+        let mut ref_b = vec![0u8; nbytes];
+        let mut mma_b = vec![0u8; nbytes];
+        out_ref_dev.copy_to_host_async(&mut ref_b, &stream).unwrap();
+        out_mma_dev.copy_to_host_async(&mut mma_b, &stream).unwrap();
+        stream.sync().unwrap();
+
+        let rf = bytes_as_f32(&ref_b);
+        let mm = bytes_as_f32(&mma_b);
+        let mut nv_max_err = 0.0f32;
+        let mut nv_max_abs = 0.0f32;
+        for i in 0..rf.len() {
+            assert!(rf[i].is_finite() && mm[i].is_finite());
+            nv_max_abs = nv_max_abs.max(rf[i].abs());
+            nv_max_err = nv_max_err.max((rf[i] - mm[i]).abs());
+        }
+        assert!(nv_max_abs > 1e-3, "NVFP4 reference output unexpectedly near zero: {nv_max_abs}");
+        assert!(
+            nv_max_err < 0.05 * nv_max_abs.max(1.0),
+            "NVFP4 MMA parity err too high: max_err={nv_max_err}, max_abs={nv_max_abs}"
+        );
+
+        // 2. Q8_0 (quant_type = 8): reference (scratch_q8_1 == null) vs MMA (scratch_q8_1 != null)
+        check(unsafe {
+            ffi::kiln_moe_forward_overlay(
+                x_dev.as_ptr() as *const f32,
+                ids_dev.as_ptr() as *const i32,
+                ws_dev.as_ptr() as *const f32,
+                q8_ptrs_dev.as_ptr() as *const u64,
+                moe_h_dev.as_mut_ptr() as *mut f32,
+                out_ref_dev.as_mut_ptr() as *mut f32,
+                std::ptr::null_mut(),
+                ROWS as i32,
+                N_EMBD as i32,
+                N_FF as i32,
+                K as i32,
+                8,
+                10.0,
+                10.0,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        check(unsafe {
+            ffi::kiln_moe_forward_overlay(
+                x_dev.as_ptr() as *const f32,
+                ids_dev.as_ptr() as *const i32,
+                ws_dev.as_ptr() as *const f32,
+                q8_ptrs_dev.as_ptr() as *const u64,
+                moe_h_dev.as_mut_ptr() as *mut f32,
+                out_mma_dev.as_mut_ptr() as *mut f32,
+                q8_act_dev.as_mut_ptr(),
+                ROWS as i32,
+                N_EMBD as i32,
+                N_FF as i32,
+                K as i32,
+                8,
+                10.0,
+                10.0,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+
+        out_ref_dev.copy_to_host_async(&mut ref_b, &stream).unwrap();
+        out_mma_dev.copy_to_host_async(&mut mma_b, &stream).unwrap();
+        stream.sync().unwrap();
+
+        let rf = bytes_as_f32(&ref_b);
+        let mm = bytes_as_f32(&mma_b);
+        let mut q8_max_err = 0.0f32;
+        let mut q8_max_abs = 0.0f32;
+        for i in 0..rf.len() {
+            assert!(rf[i].is_finite() && mm[i].is_finite());
+            q8_max_abs = q8_max_abs.max(rf[i].abs());
+            q8_max_err = q8_max_err.max((rf[i] - mm[i]).abs());
+        }
+        assert!(q8_max_abs > 1e-3, "Q8_0 reference output unexpectedly near zero: {q8_max_abs}");
+        assert!(
+            q8_max_err < 0.05 * q8_max_abs.max(1.0),
+            "Q8_0 MMA parity err too high: max_err={q8_max_err}, max_abs={q8_max_abs}"
+        );
+    }
 }

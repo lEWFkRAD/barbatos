@@ -13,7 +13,7 @@ use kiln_cuda_sys::{
 use crate::dflash2::Dflash2Runtime;
 use crate::weights::Inkling2Weights;
 
-pub const MAX_EXEC_ROWS: usize = 32;
+pub const MAX_EXEC_ROWS: usize = 512;
 pub const MAX_BATCH_DECODE: usize = 16;
 const CONV_RING_LEN: usize = 16;
 
@@ -316,7 +316,7 @@ impl ExecScratch {
             yv_taps: DeviceBuf::alloc(max_rows * 32 * 4)?,
             q_prep: DeviceBuf::alloc(max_rows * 3072 * 4)?,
             r_prep: DeviceBuf::alloc(max_rows * 384 * 4)?,
-            attn_splitk: DeviceBuf::alloc(max_rows.max(32) * 24 * 8 * 132 * 4)?,
+            attn_splitk: DeviceBuf::alloc(32 * 24 * 8 * 132 * 4)?,
             o_proj: DeviceBuf::alloc(re)?,
             resid: DeviceBuf::alloc(re)?,
             r_logits: DeviceBuf::alloc(max_rows * 128 * 4)?,
@@ -328,7 +328,7 @@ impl ExecScratch {
             logits: DeviceBuf::alloc(MAX_VERIFY_LOGIT_ROWS * unpadded_vocab * 4)?,
             early_logits: DeviceBuf::alloc(unpadded_vocab * 4)?,
             argmax_dev: DeviceBuf::alloc(max_rows * 4)?,
-            pinned_io: PinnedBuf::alloc(64 * 1024)?,
+            pinned_io: PinnedBuf::alloc(256 * 1024)?,
             pinned_logits: PinnedBuf::alloc(unpadded_vocab * 4)?,
             tok_dev: DeviceBuf::alloc(max_rows * 4)?,
             pos_dev: DeviceBuf::alloc(max_rows * 4)?,

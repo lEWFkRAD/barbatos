@@ -112,6 +112,31 @@ pub enum EngineEvent {
 
 const MAX_WARM_SESSIONS: usize = 4;
 const PREFILL_SLICE_TOKENS: usize = 128;
+const PREFILL_SLICE_TOKENS_SOLO: usize = 512;
+const DF2_PREFILL_TAIL_TOKENS: usize = 512;
+
+fn fnv1a_tokens(tokens: &[u32]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &t in tokens {
+        h ^= t as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn find_system_prefix_end(prompt_ids: &[u32], sys_tok: Option<u32>, end_msg_tok: Option<u32>) -> Option<usize> {
+    let (Some(st), Some(et)) = (sys_tok, end_msg_tok) else {
+        return None;
+    };
+    let s0 = prompt_ids.iter().position(|&t| t == st)?;
+    let rel_e = prompt_ids[s0 + 1..].iter().position(|&t| t == et)?;
+    let end_idx = s0 + 1 + rel_e + 1;
+    if end_idx >= 256 && end_idx + 16 < prompt_ids.len() {
+        Some(end_idx)
+    } else {
+        None
+    }
+}
 
 /// Cached multi-turn session state (keeps both paged full KV + SWA/conv micro-state hot across Modesty turns!).
 struct CachedSession {
@@ -858,21 +883,84 @@ impl KilnEngine {
         let prompt_ids = self.tokenizer.encode(&rendered, true);
         let prompt_tokens = prompt_ids.len();
 
-        // Check 4-slot LRU warm multi-turn session cache for exact prefix match (keeps BOTH paged full KV + SWA/conv rings!)
+        // Check 4-slot LRU warm session + CoW prompt/system prefix cache:
+        // 1. Exact `X-Basalt-Session` match -> move slot in-place (zero copy).
+        // 2. Longest prefix match across ALL warm sessions & `__pfx__:` snapshots -> O(1) CoW fork + D2D micro copy!
         let effective_sid = req.session_id.clone().unwrap_or_else(|| "__auto__".to_string());
         let mut cached_prompt_tokens = 0usize;
         let (slot_id, micro_idx, prefill_start) = {
             let mut gpu = self.gpu.lock();
             let mut reused = None;
-            if let Some(pos_idx) = gpu.warm_sessions.iter().rposition(|(cached_sid, cached)| {
-                cached_sid == &effective_sid
-                    && cached.overlay_id == overlay_id
-                    && prompt_ids.len() > cached.tokens.len()
-                    && prompt_ids.starts_with(&cached.tokens)
-            }) {
-                let (_, cached) = gpu.warm_sessions.remove(pos_idx).unwrap();
-                cached_prompt_tokens = cached.tokens.len();
-                reused = Some((cached.slot_id, cached.micro_idx, cached.tokens.len()));
+            if effective_sid != "__auto__" {
+                if let Some(pos_idx) = gpu.warm_sessions.iter().rposition(|(cached_sid, cached)| {
+                    cached_sid == &effective_sid
+                        && cached.overlay_id == overlay_id
+                        && prompt_ids.len() > cached.tokens.len()
+                        && prompt_ids.starts_with(&cached.tokens)
+                }) {
+                    let (_, cached) = gpu.warm_sessions.remove(pos_idx).unwrap();
+                    cached_prompt_tokens = cached.tokens.len();
+                    reused = Some((cached.slot_id, cached.micro_idx, cached.tokens.len()));
+                }
+            }
+            if reused.is_none() {
+                // Find longest matching cached prefix (handles exact repeat, shared system prompt, & anonymous follow-up!)
+                let best_idx = gpu
+                    .warm_sessions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, cached))| {
+                        cached.overlay_id == overlay_id
+                            && prompt_ids.len() > cached.tokens.len()
+                            && cached.tokens.len() >= 16
+                            && prompt_ids.starts_with(&cached.tokens)
+                    })
+                    .max_by_key(|(_, (_, cached))| cached.tokens.len())
+                    .map(|(idx, _)| idx);
+                if let Some(idx) = best_idx {
+                    let is_pfx = gpu.warm_sessions[idx].0.starts_with("__pfx__:");
+                    let same_auto = gpu.warm_sessions[idx].0 == "__auto__" && effective_sid == "__auto__";
+                    if same_auto && !is_pfx {
+                        // Move anonymous follow-up slot in-place (zero copy)
+                        let (_, cached) = gpu.warm_sessions.remove(idx).unwrap();
+                        cached_prompt_tokens = cached.tokens.len();
+                        reused = Some((cached.slot_id, cached.micro_idx, cached.tokens.len()));
+                    } else {
+                        // Immutable CoW fork from prefix snapshot (or cross-session prefix): keeps snapshot reusable!
+                        let src_slot = gpu.warm_sessions[idx].1.slot_id;
+                        let src_micro = gpu.warm_sessions[idx].1.micro_idx;
+                        let src_len = gpu.warm_sessions[idx].1.tokens.len();
+                        // Touch LRU position
+                        if let Some(entry) = gpu.warm_sessions.remove(idx) {
+                            gpu.warm_sessions.push_back(entry);
+                        }
+                        if let Ok(child) = self.kv.fork_slot(src_slot) {
+                            let child_slot = child.id();
+                            let child_micro = child.micro_state_id.as_u32() as usize;
+                            let GpuRuntime {
+                                ref exec,
+                                ref mut micro_pool,
+                                ref mut dflash2,
+                                ..
+                            } = *gpu;
+                            if child_micro < micro_pool.len() && src_micro < micro_pool.len() && child_micro != src_micro {
+                                let (src_m, dst_m) = if src_micro < child_micro {
+                                    let (a, b) = micro_pool.split_at_mut(child_micro);
+                                    (&a[src_micro], &mut b[0])
+                                } else {
+                                    let (a, b) = micro_pool.split_at_mut(src_micro);
+                                    (&b[0], &mut a[child_micro])
+                                };
+                                src_m.copy_into(dst_m, &exec.stream)?;
+                            }
+                            if let Some(df) = dflash2.as_mut() {
+                                df.copy_slot(src_micro, child_micro, &exec.stream)?;
+                            }
+                            cached_prompt_tokens = src_len;
+                            reused = Some((child_slot, child_micro, src_len));
+                        }
+                    }
+                }
             }
             if let Some(r) = reused {
                 r
@@ -923,16 +1011,32 @@ impl KilnEngine {
             keep: false,
         };
 
-        // Append only the new (uncached) prompt suffix to the slot's paged KV
+        // Build prefill checkpoints so long prompts (>= 128 tok) snapshot an immutable CoW prefix
+        // at `prompt_tokens - 1` (and optional `sys_end` >= 256) for instant ~15 ms repeat/shared-system TTFT!
         let new_prompt_slice = &prompt_ids[prefill_start..];
-        let _ = self.kv.append_tokens(slot_id, new_prompt_slice)?;
-        let (page_ids, page_encs) = self.kv.page_table_for_cuda(slot_id)?;
+        let want_prefix_snap = prompt_tokens >= 128
+            && new_prompt_slice.len() >= 64
+            && self.active_turns.load(Ordering::Relaxed) <= 2;
+        let mut checkpoints: Vec<(usize, bool)> = Vec::with_capacity(3);
+        if want_prefix_snap {
+            let sys_tok = self.tokenizer.special_token_id("<|message_system|>");
+            let end_msg_t = self.tokenizer.special_token_id("<|end_message|>");
+            if let Some(sys_end) = find_system_prefix_end(&prompt_ids, sys_tok, end_msg_t) {
+                if sys_end > prefill_start && sys_end + 16 < prompt_tokens {
+                    checkpoints.push((sys_end, true));
+                }
+            }
+            if prompt_tokens - 1 > prefill_start {
+                checkpoints.push((prompt_tokens - 1, true));
+            }
+        }
+        checkpoints.push((prompt_tokens, false));
 
-        // Chunked Prefill (`PREFILL_SLICE_TOKENS = 128`) on GPU:
+        // Chunked Prefill on GPU:
         // - Short prompts (<= 256 tok) signal `prefilling_turns` for burst TTFT priority.
-        // - Long prompts (> 128 tok) release `self.gpu` between 128-token slices when sibling decoders
-        //   are active, so long-context prefills interleave cleanly without stalling active SSE streams!
-        // - Commits DFlash2 taps whenever `active_turns <= 4` (enabling Batched DFlash2 for c=1..4!).
+        // - Solo long prompts (`decoding_turns == 0`) use `PREFILL_SLICE_TOKENS_SOLO = 512` to minimize lock/sync churn.
+        // - When sibling decoders are active, yields between 128-token slices so SSE streams stay smooth.
+        // - Commits DFlash2 taps only on the last `DF2_PREFILL_TAIL_TOKENS` (512) tokens before each checkpoint/end!
         let greedy = req.temperature <= 0.0;
         let mut next_ready_id: Option<u32> = None;
         let mut cur_logits: Option<Vec<f32>> = None;
@@ -953,65 +1057,148 @@ impl KilnEngine {
             None
         };
         let want_df2_prefill = self.active_turns.load(Ordering::Relaxed) <= 4;
-        let mut pf_off = 0usize;
-        while pf_off < new_prompt_slice.len() {
-            let take = (new_prompt_slice.len() - pf_off).min(PREFILL_SLICE_TOKENS);
-            let is_final_slice = pf_off + take == new_prompt_slice.len();
-            let slice_toks = &new_prompt_slice[pf_off..pf_off + take];
-            let slice_pos0 = prefill_start + pf_off;
-            let reset_df2 = pf_off == 0 && prefill_start == 0;
-
-            tokio::task::block_in_place(|| -> Result<()> {
-                let mut gpu = self.gpu.lock();
-                let res2_ids = page_ids.clone();
-                let GpuRuntime {
-                    ref mut exec,
-                    ref mut arena,
-                    ref mut micro_pool,
-                    ref overlay_dev_tables,
-                    ref mut dflash2,
-                    ..
-                } = *gpu;
-                if reset_df2 {
-                    if let Some(df) = dflash2.as_mut() {
-                        df.reset_slot(micro_idx);
-                    }
-                }
-                let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
-                    .get(&overlay_id)
-                    .map(|v| v.iter().collect());
-                let df_arg = if want_df2_prefill {
-                    dflash2.as_mut().map(|df| (df, micro_idx))
+        let df2_tail_start = prompt_tokens.saturating_sub(DF2_PREFILL_TAIL_TOKENS);
+        let mut cur_pf_pos = prefill_start;
+        for (ckpt_end, do_snapshot) in checkpoints {
+            if ckpt_end <= cur_pf_pos {
+                continue;
+            }
+            let seg_slice = &prompt_ids[cur_pf_pos..ckpt_end];
+            let _ = self.kv.append_tokens(slot_id, seg_slice)?;
+            let (page_ids, page_encs) = self.kv.page_table_for_cuda(slot_id)?;
+            let is_final_ckpt = ckpt_end == prompt_tokens;
+            let mut seg_off = 0usize;
+            while seg_off < seg_slice.len() {
+                let slice_cap = if self.decoding_turns.load(Ordering::Relaxed) > 0 {
+                    PREFILL_SLICE_TOKENS
                 } else {
-                    None
+                    PREFILL_SLICE_TOKENS_SOLO
                 };
-                let maybe_logits = exec.forward_chunk(
-                    slice_toks,
-                    slice_pos0,
-                    &mut micro_pool[micro_idx],
-                    arena,
-                    &page_ids,
-                    &res2_ids,
-                    &page_encs,
-                    ov_refs.as_deref(),
-                    req.loop_mode,
-                    is_final_slice,
-                    df_arg,
-                )?;
-                if let Some(logits) = maybe_logits {
-                    if greedy || self.active_turns.load(Ordering::Relaxed) >= 2 {
-                        next_ready_id = Some(sample_token(&logits, req.temperature));
-                    } else {
-                        cur_logits = Some(logits);
-                    }
-                }
-                Ok(())
-            })?;
+                let take = (seg_slice.len() - seg_off).min(slice_cap);
+                let is_final_slice = is_final_ckpt && (seg_off + take == seg_slice.len());
+                let slice_toks = &seg_slice[seg_off..seg_off + take];
+                let slice_pos0 = cur_pf_pos + seg_off;
+                let reset_df2 = slice_pos0 == 0;
+                let need_df2_this_slice = want_df2_prefill
+                    && (slice_pos0 + take > df2_tail_start
+                        || (do_snapshot && slice_pos0 + take > ckpt_end.saturating_sub(128)));
 
-            pf_off += take;
-            if !is_final_slice && self.decoding_turns.load(Ordering::Relaxed) > 0 {
-                // Yield briefly between 128-token slices so active decoding streams get a GPU turn!
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                tokio::task::block_in_place(|| -> Result<()> {
+                    let mut gpu = self.gpu.lock();
+                    let res2_ids = page_ids.clone();
+                    let GpuRuntime {
+                        ref mut exec,
+                        ref mut arena,
+                        ref mut micro_pool,
+                        ref overlay_dev_tables,
+                        ref mut dflash2,
+                        ..
+                    } = *gpu;
+                    if reset_df2 {
+                        if let Some(df) = dflash2.as_mut() {
+                            df.reset_slot(micro_idx);
+                        }
+                    }
+                    let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
+                        .get(&overlay_id)
+                        .map(|v| v.iter().collect());
+                    let df_arg = if need_df2_this_slice {
+                        dflash2.as_mut().map(|df| (df, micro_idx))
+                    } else {
+                        None
+                    };
+                    let maybe_logits = exec.forward_chunk(
+                        slice_toks,
+                        slice_pos0,
+                        &mut micro_pool[micro_idx],
+                        arena,
+                        &page_ids,
+                        &res2_ids,
+                        &page_encs,
+                        ov_refs.as_deref(),
+                        req.loop_mode,
+                        is_final_slice,
+                        df_arg,
+                    )?;
+                    if let Some(logits) = maybe_logits {
+                        if greedy || self.active_turns.load(Ordering::Relaxed) >= 2 {
+                            next_ready_id = Some(sample_token(&logits, req.temperature));
+                        } else {
+                            cur_logits = Some(logits);
+                        }
+                    }
+                    Ok(())
+                })?;
+
+                seg_off += take;
+                if !is_final_slice && self.decoding_turns.load(Ordering::Relaxed) > 0 {
+                    // Yield briefly between 128-token slices so active decoding streams get a GPU turn!
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+            cur_pf_pos = ckpt_end;
+
+            if do_snapshot
+                && self.active_turns.load(Ordering::Relaxed) <= 2
+                && self.kv.telemetry().active_slots + 1 <= self.max_active_slots.saturating_sub(1)
+            {
+                let pfx_tokens = prompt_ids[..ckpt_end].to_vec();
+                let pfx_key = format!("__pfx__:{}:{:016x}", ckpt_end, fnv1a_tokens(&pfx_tokens));
+                tokio::task::block_in_place(|| -> Result<()> {
+                    let mut gpu = self.gpu.lock();
+                    if gpu.warm_sessions.iter().any(|(k, c)| k == &pfx_key && c.overlay_id == overlay_id) {
+                        return Ok(());
+                    }
+                    // Keep total warm_sessions + prefix snapshots <= MAX_WARM_SESSIONS (4)
+                    while gpu.warm_sessions.len() >= MAX_WARM_SESSIONS {
+                        if let Some(evict_idx) = gpu
+                            .warm_sessions
+                            .iter()
+                            .position(|(k, _)| k.starts_with("__pfx__:") || k == "__auto__")
+                            .or(Some(0))
+                        {
+                            if let Some((_, old)) = gpu.warm_sessions.remove(evict_idx) {
+                                if old.slot_id != slot_id {
+                                    let _ = self.kv.free_slot(old.slot_id);
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(snap_slot) = self.kv.fork_slot(slot_id) {
+                        let snap_id = snap_slot.id();
+                        let snap_micro = snap_slot.micro_state_id.as_u32() as usize;
+                        let GpuRuntime {
+                            ref exec,
+                            ref mut micro_pool,
+                            ref mut dflash2,
+                            ..
+                        } = *gpu;
+                        if snap_micro < micro_pool.len() && micro_idx < micro_pool.len() && snap_micro != micro_idx {
+                            let (src_m, dst_m) = if micro_idx < snap_micro {
+                                let (a, b) = micro_pool.split_at_mut(snap_micro);
+                                (&a[micro_idx], &mut b[0])
+                            } else {
+                                let (a, b) = micro_pool.split_at_mut(micro_idx);
+                                (&b[0], &mut a[snap_micro])
+                            };
+                            src_m.copy_into(dst_m, &exec.stream)?;
+                        }
+                        if let Some(df) = dflash2.as_mut() {
+                            df.copy_slot(micro_idx, snap_micro, &exec.stream)?;
+                        }
+                        exec.stream.sync()?;
+                        gpu.warm_sessions.push_back((
+                            pfx_key,
+                            CachedSession {
+                                slot_id: snap_id,
+                                micro_idx: snap_micro,
+                                overlay_id,
+                                tokens: pfx_tokens,
+                            },
+                        ));
+                    }
+                    Ok(())
+                })?;
             }
         }
         drop(_pf_guard);
