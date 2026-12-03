@@ -153,6 +153,7 @@ pub struct Dflash2Geometry {
     pub rope_base: f32,
     pub rms_eps: f32,
     pub logit_softcap: f32,
+    pub target_layers: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

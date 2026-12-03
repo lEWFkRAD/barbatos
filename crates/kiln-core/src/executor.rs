@@ -10,9 +10,11 @@ use kiln_cuda_sys::{
     KILN_KV_HEADS, KILN_PAGE_TOKENS, KILN_RES2_PAGE_BYTES,
 };
 
+use crate::dflash2::Dflash2Runtime;
 use crate::weights::Inkling2Weights;
 
 pub const MAX_EXEC_ROWS: usize = 32;
+pub const MAX_BATCH_DECODE: usize = 16;
 const CONV_RING_LEN: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -110,6 +112,95 @@ impl SlotMicroGpu {
     }
 }
 
+/// Device pointer tables indexing into a pool of `SlotMicroGpu`s for independent-sequence
+/// continuous batching (`B = 2..=16`). Built ONCE at startup; pointers stay valid forever!
+pub struct MicroSlotTables {
+    pub num_slots: usize,
+    pub swa_cap: usize,
+    pub k_ring_tbl: Vec<DeviceBuf>,
+    pub v_ring_tbl: Vec<DeviceBuf>,
+    pub a_ring_tbl: Vec<DeviceBuf>,
+    pub m_ring_tbl: Vec<DeviceBuf>,
+    pub swa_k_tbl: Vec<DeviceBuf>,
+    pub swa_v_tbl: Vec<DeviceBuf>,
+}
+
+impl MicroSlotTables {
+    pub fn from_pool(pool: &[SlotMicroGpu], stream: &CudaStream) -> Result<Self> {
+        let num_slots = pool.len();
+        if num_slots == 0 {
+            bail!("MicroSlotTables::from_pool requires at least 1 SlotMicroGpu");
+        }
+        let n_visits = pool[0].k_ring.len();
+        let n_swa = pool[0].swa_k.len();
+        let swa_cap = pool[0].swa_cap;
+
+        let upload_u64s = |addrs: &[u64]| -> Result<DeviceBuf> {
+            let mut dev = DeviceBuf::alloc(addrs.len() * 8)?;
+            let raw = unsafe { std::slice::from_raw_parts(addrs.as_ptr() as *const u8, addrs.len() * 8) };
+            dev.copy_from_host_async(raw, stream)?;
+            Ok(dev)
+        };
+
+        let mut k_ring_tbl = Vec::with_capacity(n_visits);
+        let mut v_ring_tbl = Vec::with_capacity(n_visits);
+        let mut a_ring_tbl = Vec::with_capacity(n_visits);
+        let mut m_ring_tbl = Vec::with_capacity(n_visits);
+        for vi in 0..n_visits {
+            let ks: Vec<u64> = pool.iter().map(|s| s.k_ring[vi].device_addr()).collect();
+            let vs: Vec<u64> = pool.iter().map(|s| s.v_ring[vi].device_addr()).collect();
+            let as_: Vec<u64> = pool.iter().map(|s| s.a_ring[vi].device_addr()).collect();
+            let ms: Vec<u64> = pool.iter().map(|s| s.m_ring[vi].device_addr()).collect();
+            k_ring_tbl.push(upload_u64s(&ks)?);
+            v_ring_tbl.push(upload_u64s(&vs)?);
+            a_ring_tbl.push(upload_u64s(&as_)?);
+            m_ring_tbl.push(upload_u64s(&ms)?);
+        }
+
+        let mut swa_k_tbl = Vec::with_capacity(n_swa);
+        let mut swa_v_tbl = Vec::with_capacity(n_swa);
+        for si in 0..n_swa {
+            let ks: Vec<u64> = pool.iter().map(|s| s.swa_k[si].device_addr()).collect();
+            let vs: Vec<u64> = pool.iter().map(|s| s.swa_v[si].device_addr()).collect();
+            swa_k_tbl.push(upload_u64s(&ks)?);
+            swa_v_tbl.push(upload_u64s(&vs)?);
+        }
+        stream.sync()?;
+        Ok(Self {
+            num_slots,
+            swa_cap,
+            k_ring_tbl,
+            v_ring_tbl,
+            a_ring_tbl,
+            m_ring_tbl,
+            swa_k_tbl,
+            swa_v_tbl,
+        })
+    }
+
+    pub fn identity_key(&self) -> u64 {
+        self.k_ring_tbl.first().map(|b| b.device_addr()).unwrap_or(0)
+    }
+}
+
+/// One sequence item inside a continuous-batch decode step (`decode_batch_greedy`).
+pub struct BatchDecodeItem<'a> {
+    pub token: u32,
+    pub pos: usize,
+    pub micro_idx: usize,
+    pub page_ids: &'a [u32],
+    pub res2_page_ids: &'a [u32],
+    pub page_encodings: &'a [u8],
+}
+
+enum ForwardTarget<'a> {
+    Single(&'a mut SlotMicroGpu),
+    Batch {
+        tables: &'a MicroSlotTables,
+        page_stride: usize,
+    },
+}
+
 pub struct PagedKvArenaGpu {
     pub fp8_pool: DeviceBuf,
     pub res2_pool: DeviceBuf,
@@ -181,9 +272,17 @@ struct ExecScratch {
     page_ids_dev: DeviceBuf,
     res2_ids_dev: DeviceBuf,
     page_enc_dev: DeviceBuf,
+
+    // Continuous-batch per-row slot & page-table buffers (up to MAX_BATCH_DECODE sequences!)
+    batch_slots_dev: DeviceBuf,
+    batch_page_ids_dev: DeviceBuf,
+    batch_res2_ids_dev: DeviceBuf,
+    batch_page_enc_dev: DeviceBuf,
+    batch_page_cap_stride: usize,
+    batch_pinned_io: PinnedBuf,
 }
 
-const MAX_VERIFY_LOGIT_ROWS: usize = 9; // anchor + up to 8 speculative draft tokens
+const MAX_VERIFY_LOGIT_ROWS: usize = 16; // up to 16 batched decode / speculative verify rows
 
 impl ExecScratch {
     fn alloc(max_rows: usize, n_embd: usize, n_ff: usize, gate_rank: usize, unpadded_vocab: usize, max_pages: usize) -> Result<Self> {
@@ -198,6 +297,7 @@ impl ExecScratch {
             DeviceBuf::alloc(re)?,
             DeviceBuf::alloc(re)?,
         ];
+        let batch_cap_stride = max_pages.max(64);
         Ok(Self {
             role,
             msgs: DeviceBuf::alloc(4 * re)?,
@@ -235,16 +335,25 @@ impl ExecScratch {
             page_ids_dev: DeviceBuf::alloc(max_pages * 4)?,
             res2_ids_dev: DeviceBuf::alloc(max_pages * 4)?,
             page_enc_dev: DeviceBuf::alloc(max_pages)?,
+            batch_slots_dev: DeviceBuf::alloc(MAX_BATCH_DECODE * 4)?,
+            batch_page_ids_dev: DeviceBuf::alloc(MAX_BATCH_DECODE * batch_cap_stride * 4)?,
+            batch_res2_ids_dev: DeviceBuf::alloc(MAX_BATCH_DECODE * batch_cap_stride * 4)?,
+            batch_page_enc_dev: DeviceBuf::alloc(MAX_BATCH_DECODE * batch_cap_stride)?,
+            batch_page_cap_stride: batch_cap_stride,
+            batch_pinned_io: PinnedBuf::alloc(MAX_BATCH_DECODE * batch_cap_stride * 9 + 4096)?,
         })
     }
 }
 
-/// Cache key for captured single-token decode CUDA Graphs (collapses ~1,050 launches -> 1 launch!).
+/// Cache key for captured CUDA Graphs (1-row decode, 8-row verify, AND B-row continuous batch!).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct GraphKey {
+    rows: usize,
+    batch_page_stride: usize,
     micro_addr: u64,
     arena_addr: u64,
     overlay_key: u64,
+    tap_addr: u64,
     passes: usize,
     contrastive_alpha_bits: u32,
 }
@@ -310,6 +419,10 @@ impl Inkling2Executor {
         self.last_page_ids.clear();
         self.last_res2_ids.clear();
         self.last_page_enc.clear();
+    }
+
+    pub fn pos_dev(&self) -> &DeviceBuf {
+        &self.scratch.pos_dev
     }
 
     fn upload_step_meta(
@@ -392,6 +505,7 @@ impl Inkling2Executor {
         page_encodings: &[u8],
         overlay_layer_ptrs: Option<&[&DeviceBuf]>,
         mode: LoopScheduleMode,
+        dflash2: Option<(&mut Dflash2Runtime, usize)>,
     ) -> Result<u32> {
         self.upload_step_meta(&[token], pos, page_ids, res2_page_ids, page_encodings)?;
 
@@ -406,10 +520,21 @@ impl Inkling2Executor {
         let overlay_key = overlay_layer_ptrs
             .and_then(|v| v.first().map(|b| b.device_addr()))
             .unwrap_or(0);
+        let tap_capture = dflash2.as_ref().map(|(df, _)| {
+            let tl = df.target_layers();
+            (
+                df.tap_buf.as_ptr() as *mut f32,
+                [tl[0], tl[1], tl[2]],
+            )
+        });
+        let tap_addr = dflash2.as_ref().map(|(df, _)| df.tap_buf.device_addr()).unwrap_or(0);
         let key = GraphKey {
+            rows: 1,
+            batch_page_stride: 0,
             micro_addr: micro.identity_key(),
             arena_addr: arena.fp8_pool.device_addr(),
             overlay_key,
+            tap_addr,
             passes: effective_passes,
             contrastive_alpha_bits: alpha_bits,
         };
@@ -423,13 +548,14 @@ impl Inkling2Executor {
             CudaGraphExec::begin_capture(&self.stream)?;
             let cap_res = self.launch_forward_kernels(
                 1,
-                micro,
+                ForwardTarget::Single(micro),
                 arena,
                 overlay_layer_ptrs,
                 mode,
                 true,
                 false,
                 true,
+                tap_capture,
             );
             if let Err(e) = cap_res {
                 let _ = CudaGraphExec::end_capture(&self.stream);
@@ -441,6 +567,10 @@ impl Inkling2Executor {
             self.graph_captures += 1;
         }
 
+        if let Some((df, df_slot)) = dflash2 {
+            df.commit_taps(df_slot, &self.scratch.pos_dev, 0, 1, pos, &self.stream)?;
+        }
+
         self.scratch
             .argmax_dev
             .copy_range_d2h_async(0, &mut self.scratch.pinned_io.as_mut_slice()[..4], &self.stream)?;
@@ -449,8 +579,204 @@ impl Inkling2Executor {
         Ok(id as u32)
     }
 
-    /// Batched multi-token greedy verification for speculative decoding (`CorpusNgram` / `DFlash2`).
-    /// Runs `tokens` (`1..=MAX_VERIFY_LOGIT_ROWS`) in ONE batched forward pass and returns
+    /// CUDA-Graph-accelerated continuous-batch decode for `B = 1..=16` independent sequences!
+    /// Each item reads/writes its OWN micro-state slot (`SWA` + 4 short-conv rings) and its OWN
+    /// paged KV tables, while sharing ALL 48-visit dense, MoE, and LM-head weights in ONE GPU pass!
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_batch_step(
+        &mut self,
+        items: &[BatchDecodeItem<'_>],
+        temperatures: &[f32],
+        tables: &MicroSlotTables,
+        arena: &mut PagedKvArenaGpu,
+        overlay_layer_ptrs: Option<&[&DeviceBuf]>,
+        mode: LoopScheduleMode,
+    ) -> Result<Vec<u32>> {
+        let rows = items.len();
+        if rows == 0 || rows > MAX_BATCH_DECODE {
+            bail!("decode_batch_step rows {rows} must be in 1..={MAX_BATCH_DECODE}");
+        }
+        let max_pages_needed = items
+            .iter()
+            .map(|it| it.page_ids.len().max(1))
+            .max()
+            .unwrap_or(1);
+        if max_pages_needed > self.scratch.batch_page_cap_stride {
+            bail!(
+                "batch sequence needs {} KV pages > cap {}",
+                max_pages_needed,
+                self.scratch.batch_page_cap_stride
+            );
+        }
+        let batch_page_stride = if max_pages_needed <= 64 {
+            64
+        } else if max_pages_needed <= 256 {
+            256
+        } else if max_pages_needed <= 1024 {
+            1024
+        } else {
+            self.scratch.batch_page_cap_stride
+        }
+        .min(self.scratch.batch_page_cap_stride);
+
+        // Stage tokens, positions, micro-slot indices, and per-row paged KV tables in pinned memory!
+        let tok_bytes = rows * 4;
+        let pos_off = tok_bytes;
+        let slot_off = pos_off + rows * 4;
+        let pid_off = slot_off + rows * 4;
+        let pid_bytes = rows * batch_page_stride * 4;
+        let rid_off = pid_off + pid_bytes;
+        let rid_bytes = rows * batch_page_stride * 4;
+        let enc_off = rid_off + rid_bytes;
+        let enc_bytes = rows * batch_page_stride;
+
+        {
+            let p = self.scratch.batch_pinned_io.as_mut_slice();
+            // Zero only the compact page tables slice we're sending
+            p[pid_off..enc_off + enc_bytes].fill(0);
+            for (r, it) in items.iter().enumerate() {
+                p[r * 4..(r + 1) * 4].copy_from_slice(&(it.token as i32).to_le_bytes());
+                p[pos_off + r * 4..pos_off + (r + 1) * 4].copy_from_slice(&(it.pos as i32).to_le_bytes());
+                p[slot_off + r * 4..slot_off + (r + 1) * 4].copy_from_slice(&(it.micro_idx as i32).to_le_bytes());
+
+                let p_dst = pid_off + r * batch_page_stride * 4;
+                if !it.page_ids.is_empty() {
+                    let src = unsafe {
+                        std::slice::from_raw_parts(it.page_ids.as_ptr() as *const u8, it.page_ids.len() * 4)
+                    };
+                    p[p_dst..p_dst + src.len()].copy_from_slice(src);
+                }
+                let r_dst = rid_off + r * batch_page_stride * 4;
+                if !it.res2_page_ids.is_empty() {
+                    let src = unsafe {
+                        std::slice::from_raw_parts(it.res2_page_ids.as_ptr() as *const u8, it.res2_page_ids.len() * 4)
+                    };
+                    p[r_dst..r_dst + src.len()].copy_from_slice(src);
+                }
+                let e_dst = enc_off + r * batch_page_stride;
+                if !it.page_encodings.is_empty() {
+                    p[e_dst..e_dst + it.page_encodings.len()].copy_from_slice(it.page_encodings);
+                }
+            }
+        }
+        {
+            let p = self.scratch.batch_pinned_io.as_slice();
+            let st = &self.stream;
+            self.scratch.tok_dev.copy_from_host_async(&p[..tok_bytes], st)?;
+            self.scratch.pos_dev.copy_from_host_async(&p[pos_off..pos_off + tok_bytes], st)?;
+            self.scratch.batch_slots_dev.copy_from_host_async(&p[slot_off..slot_off + tok_bytes], st)?;
+            self.scratch.batch_page_ids_dev.copy_from_host_async(&p[pid_off..pid_off + pid_bytes], st)?;
+            self.scratch.batch_res2_ids_dev.copy_from_host_async(&p[rid_off..rid_off + rid_bytes], st)?;
+            self.scratch.batch_page_enc_dev.copy_from_host_async(&p[enc_off..enc_off + enc_bytes], st)?;
+        }
+
+        static PROFILE_BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let profile_batch = *PROFILE_BATCH.get_or_init(|| std::env::var_os("KILN_PROFILE_BATCH").is_some());
+
+        if profile_batch {
+            self.launch_forward_kernels(
+                rows,
+                ForwardTarget::Batch {
+                    tables,
+                    page_stride: batch_page_stride,
+                },
+                arena,
+                overlay_layer_ptrs,
+                mode,
+                true,
+                true,
+                true,
+                None,
+            )?;
+        } else {
+            let effective_passes = match mode {
+                LoopScheduleMode::Exact | LoopScheduleMode::Contrastive { .. } => self.weights.geo.loop_passes,
+                LoopScheduleMode::Passes(p) => p.clamp(1, self.weights.geo.loop_passes),
+            };
+            let overlay_key = overlay_layer_ptrs
+                .and_then(|v| v.first().map(|b| b.device_addr()))
+                .unwrap_or(0);
+            let key = GraphKey {
+                rows,
+                batch_page_stride,
+                micro_addr: tables.identity_key(),
+                arena_addr: arena.fp8_pool.device_addr(),
+                overlay_key,
+                tap_addr: 0,
+                passes: effective_passes,
+                contrastive_alpha_bits: 0,
+            };
+            if let Some(graph) = self.decode_graphs.get(&key) {
+                graph.launch(&self.stream)?;
+                self.graph_replays += 1;
+            } else {
+                self.stream.sync()?;
+                CudaGraphExec::begin_capture(&self.stream)?;
+                let cap_res = self.launch_forward_kernels(
+                    rows,
+                    ForwardTarget::Batch {
+                        tables,
+                        page_stride: batch_page_stride,
+                    },
+                    arena,
+                    overlay_layer_ptrs,
+                    mode,
+                    true,
+                    true,
+                    true,
+                    None,
+                );
+                if let Err(e) = cap_res {
+                    let _ = CudaGraphExec::end_capture(&self.stream);
+                    return Err(e);
+                }
+                let graph = CudaGraphExec::end_capture(&self.stream)?;
+                graph.launch(&self.stream)?;
+                self.decode_graphs.insert(key, graph);
+                self.graph_captures += 1;
+            }
+        }
+
+        // Read back greedy argmax IDs for ALL rows (only 4*B bytes D2H!)
+        let byte_len = rows * 4;
+        self.scratch
+            .argmax_dev
+            .copy_range_d2h_async(0, &mut self.scratch.pinned_io.as_mut_slice()[..byte_len], &self.stream)?;
+        self.stream.sync()?;
+
+        let mut out = Vec::with_capacity(rows);
+        {
+            let p = self.scratch.pinned_io.as_slice();
+            for r in 0..rows {
+                let id = i32::from_le_bytes(p[r * 4..(r + 1) * 4].try_into().unwrap());
+                out.push(id as u32);
+            }
+        }
+
+        // If any row requested temperature > 0.0, sample from that row's logits!
+        let vocab = self.weights.geo.unpadded_vocab;
+        let row_bytes = vocab * 4;
+        for (r, &temp) in temperatures.iter().enumerate().take(rows) {
+            if temp > 0.0 {
+                self.scratch.logits.copy_range_d2h_async(
+                    r * row_bytes,
+                    &mut self.scratch.pinned_logits.as_mut_slice()[..row_bytes],
+                    &self.stream,
+                )?;
+                self.stream.sync()?;
+                let slice_f32: &[f32] = unsafe {
+                    std::slice::from_raw_parts(self.scratch.pinned_logits.as_slice().as_ptr() as *const f32, vocab)
+                };
+                out[r] = sample_token(slice_f32, temp);
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// CUDA-Graph-accelerated batched multi-token greedy verification (`CorpusNgram` / `DFlash2`).
+    /// Runs `tokens` (`1..=MAX_VERIFY_LOGIT_ROWS`) in ONE captured CUDA Graph forward pass,
+    /// optionally capturing all 4 target taps into `dflash2.tap_buf`, and returns
     /// GPU-argmaxed next tokens for EVERY row `0..tokens.len()`!
     #[allow(clippy::too_many_arguments)]
     pub fn verify_window_greedy(
@@ -464,13 +790,87 @@ impl Inkling2Executor {
         page_encodings: &[u8],
         overlay_layer_ptrs: Option<&[&DeviceBuf]>,
         mode: LoopScheduleMode,
+        dflash2: Option<&Dflash2Runtime>,
     ) -> Result<Vec<u32>> {
         let rows = tokens.len();
         if rows == 0 || rows > MAX_VERIFY_LOGIT_ROWS {
             bail!("verify_window_greedy rows {rows} must be in 1..={MAX_VERIFY_LOGIT_ROWS}");
         }
         self.upload_step_meta(tokens, pos0, page_ids, res2_page_ids, page_encodings)?;
-        self.launch_forward_kernels(rows, micro, arena, overlay_layer_ptrs, mode, true, true, true)?;
+
+        let tap_capture = dflash2.map(|df| {
+            let tl = df.target_layers();
+            (
+                df.tap_buf.as_ptr() as *mut f32,
+                [tl[0], tl[1], tl[2]],
+            )
+        });
+        let tap_addr = dflash2.map(|df| df.tap_buf.device_addr()).unwrap_or(0);
+
+        static PROFILE_VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let profile_verify = *PROFILE_VERIFY.get_or_init(|| std::env::var_os("KILN_PROFILE_VERIFY").is_some());
+
+        if profile_verify {
+            self.launch_forward_kernels(
+                rows,
+                ForwardTarget::Single(micro),
+                arena,
+                overlay_layer_ptrs,
+                mode,
+                true,
+                true,
+                true,
+                tap_capture,
+            )?;
+        } else {
+            let effective_passes = match mode {
+                LoopScheduleMode::Exact | LoopScheduleMode::Contrastive { .. } => self.weights.geo.loop_passes,
+                LoopScheduleMode::Passes(p) => p.clamp(1, self.weights.geo.loop_passes),
+            };
+            let alpha_bits = match mode {
+                LoopScheduleMode::Contrastive { alpha } => alpha.to_bits(),
+                _ => 0,
+            };
+            let overlay_key = overlay_layer_ptrs
+                .and_then(|v| v.first().map(|b| b.device_addr()))
+                .unwrap_or(0);
+            let key = GraphKey {
+                rows,
+                batch_page_stride: 0,
+                micro_addr: micro.identity_key(),
+                arena_addr: arena.fp8_pool.device_addr(),
+                overlay_key,
+                tap_addr,
+                passes: effective_passes,
+                contrastive_alpha_bits: alpha_bits,
+            };
+            if let Some(graph) = self.decode_graphs.get(&key) {
+                graph.launch(&self.stream)?;
+                self.graph_replays += 1;
+            } else {
+                self.stream.sync()?;
+                CudaGraphExec::begin_capture(&self.stream)?;
+                let cap_res = self.launch_forward_kernels(
+                    rows,
+                    ForwardTarget::Single(micro),
+                    arena,
+                    overlay_layer_ptrs,
+                    mode,
+                    true,
+                    true,
+                    true,
+                    tap_capture,
+                );
+                if let Err(e) = cap_res {
+                    let _ = CudaGraphExec::end_capture(&self.stream);
+                    return Err(e);
+                }
+                let graph = CudaGraphExec::end_capture(&self.stream)?;
+                graph.launch(&self.stream)?;
+                self.decode_graphs.insert(key, graph);
+                self.graph_captures += 1;
+            }
+        }
 
         let byte_len = rows * 4;
         self.scratch
@@ -489,6 +889,7 @@ impl Inkling2Executor {
 
     /// Runs a chunk of `tokens` starting at sequence position `pos0`, returning full `[unpadded_vocab]`
     /// FP32 logits for the last token when `compute_logits` is true (used for prefill & temperature > 0).
+    /// When `dflash2` is `Some`, captures and commits target feature taps for EVERY prefilled chunk!
     #[allow(clippy::too_many_arguments)]
     pub fn forward_chunk(
         &mut self,
@@ -502,6 +903,7 @@ impl Inkling2Executor {
         overlay_layer_ptrs: Option<&[&DeviceBuf]>,
         mode: LoopScheduleMode,
         compute_logits: bool,
+        mut dflash2: Option<(&mut Dflash2Runtime, usize)>,
     ) -> Result<Option<Vec<f32>>> {
         if tokens.is_empty() {
             return Ok(None);
@@ -513,7 +915,27 @@ impl Inkling2Executor {
             let is_last_chunk = off + take == tokens.len();
             let want_logits = compute_logits && is_last_chunk;
             self.upload_step_meta(&tokens[off..off + take], pos0 + off, page_ids, res2_page_ids, page_encodings)?;
-            self.launch_forward_kernels(take, micro, arena, overlay_layer_ptrs, mode, want_logits, false, false)?;
+            let tap_capture = dflash2.as_ref().map(|(df, _)| {
+                let tl = df.target_layers();
+                (
+                    df.tap_buf.as_ptr() as *mut f32,
+                    [tl[0], tl[1], tl[2]],
+                )
+            });
+            self.launch_forward_kernels(
+                take,
+                ForwardTarget::Single(micro),
+                arena,
+                overlay_layer_ptrs,
+                mode,
+                want_logits,
+                false,
+                false,
+                tap_capture,
+            )?;
+            if let Some((ref mut df, df_slot)) = dflash2 {
+                df.commit_taps(df_slot, &self.scratch.pos_dev, 0, take, pos0 + off, &self.stream)?;
+            }
             if want_logits {
                 let vocab = self.weights.geo.unpadded_vocab;
                 let bytes = vocab * 4;
@@ -538,13 +960,14 @@ impl Inkling2Executor {
     fn launch_forward_kernels(
         &mut self,
         rows: usize,
-        micro: &mut SlotMicroGpu,
+        mut target: ForwardTarget<'_>,
         arena: &mut PagedKvArenaGpu,
         overlay_layer_ptrs: Option<&[&DeviceBuf]>,
         mode: LoopScheduleMode,
         compute_logits: bool,
         all_rows_logits: bool,
         compute_argmax: bool,
+        tap_capture: Option<(*mut f32, [usize; 3])>,
     ) -> Result<()> {
         let g = &self.weights.geo;
         let e = g.n_embd;
@@ -553,9 +976,18 @@ impl Inkling2Executor {
         let st = self.stream.raw();
 
         static PROFILE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let do_profile = rows == 1
+        static PROFILE_VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static PROFILE_BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let is_batch_target = matches!(target, ForwardTarget::Batch { .. });
+        let do_profile = (rows == 1
             && !compute_argmax
-            && *PROFILE_ENABLED.get_or_init(|| std::env::var_os("KILN_PROFILE").is_some());
+            && *PROFILE_ENABLED.get_or_init(|| std::env::var_os("KILN_PROFILE").is_some()))
+            || (!is_batch_target
+                && rows > 1
+                && compute_argmax
+                && *PROFILE_VERIFY.get_or_init(|| std::env::var_os("KILN_PROFILE_VERIFY").is_some()))
+            || (is_batch_target
+                && *PROFILE_BATCH.get_or_init(|| std::env::var_os("KILN_PROFILE_BATCH").is_some()));
         let mut prof_events: Vec<(usize, *mut std::ffi::c_void)> = Vec::new();
         let mut rec_ev = |bucket: usize| {
             if do_profile {
@@ -611,6 +1043,23 @@ impl Inkling2Executor {
             let l = v.layer;
             let lw = &self.weights.layers[l];
 
+            // DFlash2 target feature tap capture: copy visit input hidden state `role[hid]` for visits 5, 23, 41!
+            if let Some((tap_ptr, tap_visits)) = tap_capture {
+                for (slot_k, &tv) in tap_visits.iter().enumerate() {
+                    if vi == tv {
+                        let dst = unsafe { tap_ptr.add(slot_k * MAX_EXEC_ROWS * e) as *mut std::ffi::c_void };
+                        check(unsafe {
+                            ffi::kiln_cuda_memcpy_d2d_async(
+                                dst,
+                                self.scratch.role[hid].as_ptr(),
+                                re_bytes,
+                                st,
+                            )
+                        })?;
+                    }
+                }
+            }
+
             if l == g.loop_start {
                 if v.pass == 0 {
                     pre_blocks = blocks.clone();
@@ -651,8 +1100,8 @@ impl Inkling2Executor {
             let k_norm_w = if lw.is_full { lw.attn_k_norm.as_ref().unwrap() } else { lw.attn_norm.as_ref().unwrap() };
             let v_norm_w = if lw.is_full { lw.attn_v_norm.as_ref().unwrap() } else { lw.attn_norm.as_ref().unwrap() };
 
-            if !has_msgs && rows == 1 && l > 0 {
-                // Single-row super-kernel fusing attnres_mix + rmsnorm + Q8_1 quantization in ONE launch!
+            if !has_msgs && l > 0 {
+                // Multi-row super-kernel fusing attnres_mix + rmsnorm + Q8_1 quantization in ONE launch!
                 check(unsafe {
                     ffi::kiln_attnres_rmsnorm_q8_1row(
                         mix_ptrs.as_ptr(),
@@ -663,13 +1112,14 @@ impl Inkling2Executor {
                         k_norm_w.as_ptr() as *const f32,
                         v_norm_w.as_ptr() as *const f32,
                         self.scratch.q8_act.as_mut_ptr(),
+                        rows as i32,
                         e as i32,
                         g.rms_eps,
                         st,
                     )
                 })?;
-            } else if has_msgs && rows == 1 {
-                // Looped single-row super-kernel: msg_mix + attn_mix + ctrl_pair_norm_3x in ONE launch (-48 launches/tok!)
+            } else if has_msgs {
+                // Multi-row looped super-kernel: msg_mix + attn_mix + ctrl_pair_norm_3x in ONE launch!
                 let bank0 = self.scratch.role[mid_buf(v.pass - 1)].as_ptr() as *const f32;
                 let bank1 = self.scratch.role[BUF_BANKOUT].as_ptr() as *const f32;
                 let ctrl = lw.loop_ctrl.as_ref().unwrap();
@@ -686,6 +1136,7 @@ impl Inkling2Executor {
                         self.scratch.msgs.as_mut_ptr() as *mut f32,
                         self.scratch.mix.as_mut_ptr() as *mut f32,
                         self.scratch.ctrl_pair.as_mut_ptr() as *mut f32,
+                        rows as i32,
                         e as i32,
                         g.rms_eps,
                         st,
@@ -699,7 +1150,7 @@ impl Inkling2Executor {
                         self.scratch.ctrl_pair.as_ptr() as *const f32,
                         self.scratch.ctrl_z.as_mut_ptr() as *mut f32,
                         3,
-                        1,
+                        rows as i32,
                         g.gate_rank as i32,
                         (2 * e) as i32,
                         st,
@@ -718,7 +1169,7 @@ impl Inkling2Executor {
                         ctrl.gain[2].as_ptr() as *const u16,
                         ctrl.forget[2].as_ptr() as *const u16,
                         self.scratch.ctrl_g.as_mut_ptr() as *mut f32,
-                        1,
+                        rows as i32,
                         e as i32,
                         g.gate_rank as i32,
                         st,
@@ -733,7 +1184,7 @@ impl Inkling2Executor {
                         std::ptr::null_mut(),
                         self.scratch.q8_act.as_mut_ptr(),
                         3,
-                        1,
+                        rows as i32,
                         e as i32,
                         g.rms_eps,
                         st,
@@ -967,118 +1418,244 @@ impl Inkling2Executor {
                 let fv = v.full_visit_idx.unwrap();
                 let anc = v.anchor_full_visit_idx.map(|x| x as i32).unwrap_or(-1);
                 let res_slot = if (1..=4).contains(&fv) { (fv - 1) as i32 } else { -1 };
-                check(unsafe {
-                    ffi::kiln_attn_prep_and_store(
-                        self.scratch.yq.as_ptr() as *const f32,
-                        self.scratch.yr.as_ptr() as *const f32,
-                        self.scratch.yk.as_ptr() as *const f32,
-                        self.scratch.yv.as_ptr() as *const f32,
-                        self.scratch.yk_taps.as_ptr() as *const f32,
-                        self.scratch.yv_taps.as_ptr() as *const f32,
-                        lw.attn_k_conv.as_ptr() as *const f32,
-                        lw.attn_v_conv.as_ptr() as *const f32,
-                        lw.attn_q_clip.as_ptr() as *const f32,
-                        lw.attn_rel_clip.as_ptr() as *const f32,
-                        micro.k_ring[vi].as_mut_ptr() as *mut f32,
-                        micro.v_ring[vi].as_mut_ptr() as *mut f32,
-                        self.scratch.pos_dev.as_ptr() as *const i32,
-                        rows as i32,
-                        1,
-                        g.qk_clip,
-                        g.rel_clip,
-                        g.log_floor,
-                        g.log_alpha,
-                        g.rms_eps,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        0,
-                        arena.fp8_pool.as_mut_ptr() as *mut u8,
-                        self.scratch.page_ids_dev.as_ptr() as *const u32,
-                        fv as i32,
-                        self.scratch.q_prep.as_mut_ptr() as *mut f32,
-                        self.scratch.r_prep.as_mut_ptr() as *mut f32,
-                        st,
-                    )
-                })?;
+                match &mut target {
+                    ForwardTarget::Single(micro) => {
+                        check(unsafe {
+                            ffi::kiln_attn_prep_and_store(
+                                self.scratch.yq.as_ptr() as *const f32,
+                                self.scratch.yr.as_ptr() as *const f32,
+                                self.scratch.yk.as_ptr() as *const f32,
+                                self.scratch.yv.as_ptr() as *const f32,
+                                self.scratch.yk_taps.as_ptr() as *const f32,
+                                self.scratch.yv_taps.as_ptr() as *const f32,
+                                lw.attn_k_conv.as_ptr() as *const f32,
+                                lw.attn_v_conv.as_ptr() as *const f32,
+                                lw.attn_q_clip.as_ptr() as *const f32,
+                                lw.attn_rel_clip.as_ptr() as *const f32,
+                                micro.k_ring[vi].as_mut_ptr() as *mut f32,
+                                micro.v_ring[vi].as_mut_ptr() as *mut f32,
+                                self.scratch.pos_dev.as_ptr() as *const i32,
+                                rows as i32,
+                                1,
+                                g.qk_clip,
+                                g.rel_clip,
+                                g.log_floor,
+                                g.log_alpha,
+                                g.rms_eps,
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                0,
+                                arena.fp8_pool.as_mut_ptr() as *mut u8,
+                                self.scratch.page_ids_dev.as_ptr() as *const u32,
+                                fv as i32,
+                                self.scratch.q_prep.as_mut_ptr() as *mut f32,
+                                self.scratch.r_prep.as_mut_ptr() as *mut f32,
+                                st,
+                            )
+                        })?;
 
-                check(unsafe {
-                    ffi::kiln_paged_full_attn_f32(
-                        self.scratch.q_prep.as_ptr() as *const f32,
-                        self.scratch.r_prep.as_ptr() as *const f32,
-                        self.scratch.ysink.as_ptr() as *const f32,
-                        self.scratch.ygate.as_ptr() as *const f32,
-                        lw.attn_rel_bias.as_ptr() as *const f32,
-                        arena.fp8_pool.as_ptr() as *const u8,
-                        arena.res2_pool.as_ptr() as *const u8,
-                        self.scratch.page_ids_dev.as_ptr() as *const u32,
-                        self.scratch.res2_ids_dev.as_ptr() as *const u32,
-                        self.scratch.page_enc_dev.as_ptr() as *const u8,
-                        self.scratch.pos_dev.as_ptr() as *const i32,
-                        rows as i32,
-                        fv as i32,
-                        anc,
-                        res_slot,
-                        std::ptr::null_mut(),
-                        self.scratch.q8_act.as_mut_ptr(),
-                        self.scratch.attn_splitk.as_mut_ptr() as *mut f32,
-                        st,
-                    )
-                })?;
+                        check(unsafe {
+                            ffi::kiln_paged_full_attn_f32(
+                                self.scratch.q_prep.as_ptr() as *const f32,
+                                self.scratch.r_prep.as_ptr() as *const f32,
+                                self.scratch.ysink.as_ptr() as *const f32,
+                                self.scratch.ygate.as_ptr() as *const f32,
+                                lw.attn_rel_bias.as_ptr() as *const f32,
+                                arena.fp8_pool.as_ptr() as *const u8,
+                                arena.res2_pool.as_ptr() as *const u8,
+                                self.scratch.page_ids_dev.as_ptr() as *const u32,
+                                self.scratch.res2_ids_dev.as_ptr() as *const u32,
+                                self.scratch.page_enc_dev.as_ptr() as *const u8,
+                                self.scratch.pos_dev.as_ptr() as *const i32,
+                                rows as i32,
+                                fv as i32,
+                                anc,
+                                res_slot,
+                                std::ptr::null_mut(),
+                                self.scratch.q8_act.as_mut_ptr(),
+                                self.scratch.attn_splitk.as_mut_ptr() as *mut f32,
+                                st,
+                            )
+                        })?;
+                    }
+                    ForwardTarget::Batch { tables, page_stride } => {
+                        check(unsafe {
+                            ffi::kiln_attn_prep_and_store_batch(
+                                self.scratch.yq.as_ptr() as *const f32,
+                                self.scratch.yr.as_ptr() as *const f32,
+                                self.scratch.yk.as_ptr() as *const f32,
+                                self.scratch.yv.as_ptr() as *const f32,
+                                self.scratch.yk_taps.as_ptr() as *const f32,
+                                self.scratch.yv_taps.as_ptr() as *const f32,
+                                lw.attn_k_conv.as_ptr() as *const f32,
+                                lw.attn_v_conv.as_ptr() as *const f32,
+                                lw.attn_q_clip.as_ptr() as *const f32,
+                                lw.attn_rel_clip.as_ptr() as *const f32,
+                                tables.k_ring_tbl[vi].as_ptr() as *const u64,
+                                tables.v_ring_tbl[vi].as_ptr() as *const u64,
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                self.scratch.batch_slots_dev.as_ptr() as *const i32,
+                                *page_stride as i32,
+                                self.scratch.pos_dev.as_ptr() as *const i32,
+                                rows as i32,
+                                1,
+                                g.qk_clip,
+                                g.rel_clip,
+                                g.log_floor,
+                                g.log_alpha,
+                                g.rms_eps,
+                                0,
+                                arena.fp8_pool.as_mut_ptr() as *mut u8,
+                                self.scratch.batch_page_ids_dev.as_ptr() as *const u32,
+                                fv as i32,
+                                self.scratch.q_prep.as_mut_ptr() as *mut f32,
+                                self.scratch.r_prep.as_mut_ptr() as *mut f32,
+                                st,
+                            )
+                        })?;
+
+                        check(unsafe {
+                            ffi::kiln_paged_full_attn_batch_f32(
+                                self.scratch.q_prep.as_ptr() as *const f32,
+                                self.scratch.r_prep.as_ptr() as *const f32,
+                                self.scratch.ysink.as_ptr() as *const f32,
+                                self.scratch.ygate.as_ptr() as *const f32,
+                                lw.attn_rel_bias.as_ptr() as *const f32,
+                                arena.fp8_pool.as_ptr() as *const u8,
+                                arena.res2_pool.as_ptr() as *const u8,
+                                self.scratch.batch_page_ids_dev.as_ptr() as *const u32,
+                                self.scratch.batch_res2_ids_dev.as_ptr() as *const u32,
+                                self.scratch.batch_page_enc_dev.as_ptr() as *const u8,
+                                *page_stride as i32,
+                                self.scratch.pos_dev.as_ptr() as *const i32,
+                                rows as i32,
+                                fv as i32,
+                                anc,
+                                res_slot,
+                                std::ptr::null_mut(),
+                                self.scratch.q8_act.as_mut_ptr(),
+                                st,
+                            )
+                        })?;
+                    }
+                }
             } else {
                 let swa_i = self.swa_idx_of_visit[vi];
-                check(unsafe {
-                    ffi::kiln_attn_prep_and_store(
-                        self.scratch.yq.as_ptr() as *const f32,
-                        self.scratch.yr.as_ptr() as *const f32,
-                        self.scratch.yk.as_ptr() as *const f32,
-                        self.scratch.yv.as_ptr() as *const f32,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        lw.attn_k_conv.as_ptr() as *const f32,
-                        lw.attn_v_conv.as_ptr() as *const f32,
-                        lw.attn_q_clip.as_ptr() as *const f32,
-                        lw.attn_rel_clip.as_ptr() as *const f32,
-                        micro.k_ring[vi].as_mut_ptr() as *mut f32,
-                        micro.v_ring[vi].as_mut_ptr() as *mut f32,
-                        self.scratch.pos_dev.as_ptr() as *const i32,
-                        rows as i32,
-                        0,
-                        g.qk_clip,
-                        g.rel_clip,
-                        g.log_floor,
-                        g.log_alpha,
-                        g.rms_eps,
-                        micro.swa_k[swa_i].as_mut_ptr() as *mut u8,
-                        micro.swa_v[swa_i].as_mut_ptr() as *mut u8,
-                        micro.swa_cap as i32,
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        0,
-                        self.scratch.q_prep.as_mut_ptr() as *mut f32,
-                        self.scratch.r_prep.as_mut_ptr() as *mut f32,
-                        st,
-                    )
-                })?;
+                match &mut target {
+                    ForwardTarget::Single(micro) => {
+                        check(unsafe {
+                            ffi::kiln_attn_prep_and_store(
+                                self.scratch.yq.as_ptr() as *const f32,
+                                self.scratch.yr.as_ptr() as *const f32,
+                                self.scratch.yk.as_ptr() as *const f32,
+                                self.scratch.yv.as_ptr() as *const f32,
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                lw.attn_k_conv.as_ptr() as *const f32,
+                                lw.attn_v_conv.as_ptr() as *const f32,
+                                lw.attn_q_clip.as_ptr() as *const f32,
+                                lw.attn_rel_clip.as_ptr() as *const f32,
+                                micro.k_ring[vi].as_mut_ptr() as *mut f32,
+                                micro.v_ring[vi].as_mut_ptr() as *mut f32,
+                                self.scratch.pos_dev.as_ptr() as *const i32,
+                                rows as i32,
+                                0,
+                                g.qk_clip,
+                                g.rel_clip,
+                                g.log_floor,
+                                g.log_alpha,
+                                g.rms_eps,
+                                micro.swa_k[swa_i].as_mut_ptr() as *mut u8,
+                                micro.swa_v[swa_i].as_mut_ptr() as *mut u8,
+                                micro.swa_cap as i32,
+                                std::ptr::null_mut(),
+                                std::ptr::null(),
+                                0,
+                                self.scratch.q_prep.as_mut_ptr() as *mut f32,
+                                self.scratch.r_prep.as_mut_ptr() as *mut f32,
+                                st,
+                            )
+                        })?;
 
-                check(unsafe {
-                    ffi::kiln_swa_attn_f32(
-                        self.scratch.q_prep.as_ptr() as *const f32,
-                        self.scratch.r_prep.as_ptr() as *const f32,
-                        self.scratch.ysink.as_ptr() as *const f32,
-                        self.scratch.ygate.as_ptr() as *const f32,
-                        lw.attn_rel_bias.as_ptr() as *const f32,
-                        micro.swa_k[swa_i].as_ptr() as *const u8,
-                        micro.swa_v[swa_i].as_ptr() as *const u8,
-                        self.scratch.pos_dev.as_ptr() as *const i32,
-                        rows as i32,
-                        micro.swa_cap as i32,
-                        g.sliding_window as i32,
-                        std::ptr::null_mut(),
-                        self.scratch.q8_act.as_mut_ptr(),
-                        self.scratch.attn_splitk.as_mut_ptr() as *mut f32,
-                        st,
-                    )
-                })?;
+                        check(unsafe {
+                            ffi::kiln_swa_attn_f32(
+                                self.scratch.q_prep.as_ptr() as *const f32,
+                                self.scratch.r_prep.as_ptr() as *const f32,
+                                self.scratch.ysink.as_ptr() as *const f32,
+                                self.scratch.ygate.as_ptr() as *const f32,
+                                lw.attn_rel_bias.as_ptr() as *const f32,
+                                micro.swa_k[swa_i].as_ptr() as *const u8,
+                                micro.swa_v[swa_i].as_ptr() as *const u8,
+                                self.scratch.pos_dev.as_ptr() as *const i32,
+                                rows as i32,
+                                micro.swa_cap as i32,
+                                g.sliding_window as i32,
+                                std::ptr::null_mut(),
+                                self.scratch.q8_act.as_mut_ptr(),
+                                self.scratch.attn_splitk.as_mut_ptr() as *mut f32,
+                                st,
+                            )
+                        })?;
+                    }
+                    ForwardTarget::Batch { tables, .. } => {
+                        check(unsafe {
+                            ffi::kiln_attn_prep_and_store_batch(
+                                self.scratch.yq.as_ptr() as *const f32,
+                                self.scratch.yr.as_ptr() as *const f32,
+                                self.scratch.yk.as_ptr() as *const f32,
+                                self.scratch.yv.as_ptr() as *const f32,
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                lw.attn_k_conv.as_ptr() as *const f32,
+                                lw.attn_v_conv.as_ptr() as *const f32,
+                                lw.attn_q_clip.as_ptr() as *const f32,
+                                lw.attn_rel_clip.as_ptr() as *const f32,
+                                tables.k_ring_tbl[vi].as_ptr() as *const u64,
+                                tables.v_ring_tbl[vi].as_ptr() as *const u64,
+                                tables.swa_k_tbl[swa_i].as_ptr() as *const u64,
+                                tables.swa_v_tbl[swa_i].as_ptr() as *const u64,
+                                self.scratch.batch_slots_dev.as_ptr() as *const i32,
+                                0,
+                                self.scratch.pos_dev.as_ptr() as *const i32,
+                                rows as i32,
+                                0,
+                                g.qk_clip,
+                                g.rel_clip,
+                                g.log_floor,
+                                g.log_alpha,
+                                g.rms_eps,
+                                tables.swa_cap as i32,
+                                std::ptr::null_mut(),
+                                std::ptr::null(),
+                                0,
+                                self.scratch.q_prep.as_mut_ptr() as *mut f32,
+                                self.scratch.r_prep.as_mut_ptr() as *mut f32,
+                                st,
+                            )
+                        })?;
+
+                        check(unsafe {
+                            ffi::kiln_swa_attn_batch_f32(
+                                self.scratch.q_prep.as_ptr() as *const f32,
+                                self.scratch.r_prep.as_ptr() as *const f32,
+                                self.scratch.ysink.as_ptr() as *const f32,
+                                self.scratch.ygate.as_ptr() as *const f32,
+                                lw.attn_rel_bias.as_ptr() as *const f32,
+                                tables.swa_k_tbl[swa_i].as_ptr() as *const u64,
+                                tables.swa_v_tbl[swa_i].as_ptr() as *const u64,
+                                self.scratch.batch_slots_dev.as_ptr() as *const i32,
+                                self.scratch.pos_dev.as_ptr() as *const i32,
+                                rows as i32,
+                                tables.swa_cap as i32,
+                                g.sliding_window as i32,
+                                std::ptr::null_mut(),
+                                self.scratch.q8_act.as_mut_ptr(),
+                                st,
+                            )
+                        })?;
+                    }
+                }
             }
 
             rec_ev(2); // attn_core
@@ -1106,58 +1683,116 @@ impl Inkling2Executor {
                 blocks.push(hid);
             }
 
-            if rows == 1 {
-                // Fused single-row super-kernel: post_conv_resid + ring_update + attnres_mix (+ rmsnorm for !has_msgs)!
+            {
+                // Fused multi-row super-kernel: post_conv_resid + ring_update + attnres_mix (+ rmsnorm OR ctrl_pair_norm)!
                 let mut prior_ptrs = [std::ptr::null::<f32>(); 6];
                 for (bi, &b_idx) in blocks.iter().enumerate() {
                     prior_ptrs[bi] = self.scratch.role[b_idx].as_ptr() as *const f32;
                 }
                 if !has_msgs {
-                    check(unsafe {
-                        ffi::kiln_post_conv_attnres_rmsnorm_1row(
-                            self.scratch.o_proj.as_ptr() as *const f32,
-                            lw.attn_post_conv.as_ptr() as *const f32,
-                            micro.a_ring[vi].as_mut_ptr() as *mut f32,
-                            resid_add,
-                            self.scratch.pos_dev.as_ptr() as *const i32,
-                            self.scratch.resid.as_mut_ptr() as *mut f32,
-                            prior_ptrs.as_ptr(),
-                            blocks.len() as i32,
-                            lw.ffn_res_query.as_ptr() as *const f32,
-                            lw.ffn_norm.as_ptr() as *const f32,
-                            std::ptr::null(),
-                            std::ptr::null_mut(),
-                            self.scratch.nrm.as_mut_ptr() as *mut f32,
-                            e as i32,
-                            g.rms_eps,
-                            st,
-                        )
-                    })?;
+                    match &mut target {
+                        ForwardTarget::Single(micro) => {
+                            check(unsafe {
+                                ffi::kiln_post_conv_attnres_rmsnorm_1row(
+                                    self.scratch.o_proj.as_ptr() as *const f32,
+                                    lw.attn_post_conv.as_ptr() as *const f32,
+                                    micro.a_ring[vi].as_mut_ptr() as *mut f32,
+                                    resid_add,
+                                    self.scratch.pos_dev.as_ptr() as *const i32,
+                                    self.scratch.resid.as_mut_ptr() as *mut f32,
+                                    prior_ptrs.as_ptr(),
+                                    blocks.len() as i32,
+                                    lw.ffn_res_query.as_ptr() as *const f32,
+                                    lw.ffn_norm.as_ptr() as *const f32,
+                                    std::ptr::null(),
+                                    std::ptr::null_mut(),
+                                    self.scratch.nrm.as_mut_ptr() as *mut f32,
+                                    rows as i32,
+                                    e as i32,
+                                    g.rms_eps,
+                                    st,
+                                )
+                            })?;
+                        }
+                        ForwardTarget::Batch { tables, .. } => {
+                            check(unsafe {
+                                ffi::kiln_post_conv_attnres_rmsnorm_batch(
+                                    self.scratch.o_proj.as_ptr() as *const f32,
+                                    lw.attn_post_conv.as_ptr() as *const f32,
+                                    tables.a_ring_tbl[vi].as_ptr() as *const u64,
+                                    self.scratch.batch_slots_dev.as_ptr() as *const i32,
+                                    resid_add,
+                                    self.scratch.pos_dev.as_ptr() as *const i32,
+                                    self.scratch.resid.as_mut_ptr() as *mut f32,
+                                    prior_ptrs.as_ptr(),
+                                    blocks.len() as i32,
+                                    lw.ffn_res_query.as_ptr() as *const f32,
+                                    lw.ffn_norm.as_ptr() as *const f32,
+                                    std::ptr::null(),
+                                    std::ptr::null_mut(),
+                                    self.scratch.nrm.as_mut_ptr() as *mut f32,
+                                    rows as i32,
+                                    e as i32,
+                                    g.rms_eps,
+                                    st,
+                                )
+                            })?;
+                        }
+                    }
                 } else {
                     let ctrl = lw.loop_ctrl.as_ref().unwrap();
                     let dest_ptr = self.scratch.mix.as_ptr() as *const f32;
                     let msg_ptr = unsafe { (self.scratch.msgs.as_ptr() as *const f32).add(3 * re_floats) };
                     // Fuses post_conv_resid + ring_update + attnres_mix + ctrl_pair_norm(mix, msg3) into ONE launch!
-                    check(unsafe {
-                        ffi::kiln_post_conv_attnres_rmsnorm_1row(
-                            self.scratch.o_proj.as_ptr() as *const f32,
-                            lw.attn_post_conv.as_ptr() as *const f32,
-                            micro.a_ring[vi].as_mut_ptr() as *mut f32,
-                            resid_add,
-                            self.scratch.pos_dev.as_ptr() as *const i32,
-                            self.scratch.resid.as_mut_ptr() as *mut f32,
-                            prior_ptrs.as_ptr(),
-                            blocks.len() as i32,
-                            lw.ffn_res_query.as_ptr() as *const f32,
-                            std::ptr::null(),
-                            msg_ptr,
-                            self.scratch.ctrl_pair.as_mut_ptr() as *mut f32,
-                            self.scratch.mix.as_mut_ptr() as *mut f32,
-                            e as i32,
-                            g.rms_eps,
-                            st,
-                        )
-                    })?;
+                    match &mut target {
+                        ForwardTarget::Single(micro) => {
+                            check(unsafe {
+                                ffi::kiln_post_conv_attnres_rmsnorm_1row(
+                                    self.scratch.o_proj.as_ptr() as *const f32,
+                                    lw.attn_post_conv.as_ptr() as *const f32,
+                                    micro.a_ring[vi].as_mut_ptr() as *mut f32,
+                                    resid_add,
+                                    self.scratch.pos_dev.as_ptr() as *const i32,
+                                    self.scratch.resid.as_mut_ptr() as *mut f32,
+                                    prior_ptrs.as_ptr(),
+                                    blocks.len() as i32,
+                                    lw.ffn_res_query.as_ptr() as *const f32,
+                                    std::ptr::null(),
+                                    msg_ptr,
+                                    self.scratch.ctrl_pair.as_mut_ptr() as *mut f32,
+                                    self.scratch.mix.as_mut_ptr() as *mut f32,
+                                    rows as i32,
+                                    e as i32,
+                                    g.rms_eps,
+                                    st,
+                                )
+                            })?;
+                        }
+                        ForwardTarget::Batch { tables, .. } => {
+                            check(unsafe {
+                                ffi::kiln_post_conv_attnres_rmsnorm_batch(
+                                    self.scratch.o_proj.as_ptr() as *const f32,
+                                    lw.attn_post_conv.as_ptr() as *const f32,
+                                    tables.a_ring_tbl[vi].as_ptr() as *const u64,
+                                    self.scratch.batch_slots_dev.as_ptr() as *const i32,
+                                    resid_add,
+                                    self.scratch.pos_dev.as_ptr() as *const i32,
+                                    self.scratch.resid.as_mut_ptr() as *mut f32,
+                                    prior_ptrs.as_ptr(),
+                                    blocks.len() as i32,
+                                    lw.ffn_res_query.as_ptr() as *const f32,
+                                    std::ptr::null(),
+                                    msg_ptr,
+                                    self.scratch.ctrl_pair.as_mut_ptr() as *mut f32,
+                                    self.scratch.mix.as_mut_ptr() as *mut f32,
+                                    rows as i32,
+                                    e as i32,
+                                    g.rms_eps,
+                                    st,
+                                )
+                            })?;
+                        }
+                    }
                     check(unsafe {
                         ffi::kiln_ctrl_down_bf16(
                             ctrl.down[3].as_ptr() as *const u16,
@@ -1198,92 +1833,6 @@ impl Inkling2Executor {
                         )
                     })?;
                 }
-            } else {
-                check(unsafe {
-                    ffi::kiln_post_conv_resid(
-                        self.scratch.o_proj.as_ptr() as *const f32,
-                        lw.attn_post_conv.as_ptr() as *const f32,
-                        micro.a_ring[vi].as_mut_ptr() as *mut f32,
-                        resid_add,
-                        self.scratch.pos_dev.as_ptr() as *const i32,
-                        self.scratch.resid.as_mut_ptr() as *mut f32,
-                        rows as i32,
-                        e as i32,
-                        st,
-                    )
-                })?;
-
-                let mut ffn_ptrs = [std::ptr::null::<f32>(); 6];
-                for (bi, &b_idx) in blocks.iter().enumerate() {
-                    ffn_ptrs[bi] = self.scratch.role[b_idx].as_ptr() as *const f32;
-                }
-                ffn_ptrs[blocks.len()] = self.scratch.resid.as_ptr() as *const f32;
-                check(unsafe {
-                    ffi::kiln_attnres_mix(
-                        ffn_ptrs.as_ptr(),
-                        (blocks.len() + 1) as i32,
-                        lw.ffn_res_query.as_ptr() as *const f32,
-                        1,
-                        rows as i32,
-                        e as i32,
-                        g.rms_eps,
-                        self.scratch.mix.as_mut_ptr() as *mut f32,
-                        re_floats as i64,
-                        st,
-                    )
-                })?;
-
-                let ffn_in_ptr = if !has_msgs {
-                    self.scratch.mix.as_ptr() as *const f32
-                } else {
-                    let ctrl = lw.loop_ctrl.as_ref().unwrap();
-                    let dest_ptr = self.scratch.mix.as_ptr() as *const f32;
-                    let msg_ptr = unsafe { (self.scratch.msgs.as_ptr() as *const f32).add(3 * re_floats) };
-                    check(unsafe {
-                        ffi::kiln_ctrl_pair_norm(dest_ptr, msg_ptr, self.scratch.ctrl_pair.as_mut_ptr() as *mut f32, rows as i32, e as i32, g.rms_eps, st)
-                    })?;
-                    check(unsafe {
-                        ffi::kiln_ctrl_down_bf16(
-                            ctrl.down[3].as_ptr() as *const u16,
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            self.scratch.ctrl_pair.as_ptr() as *const f32,
-                            self.scratch.ctrl_z.as_mut_ptr() as *mut f32,
-                            1,
-                            rows as i32,
-                            g.gate_rank as i32,
-                            (2 * e) as i32,
-                            st,
-                        )
-                    })?;
-                    check(unsafe {
-                        ffi::kiln_ctrl_gain_forget_blend_bf16(
-                            dest_ptr,
-                            msg_ptr,
-                            self.scratch.ctrl_z.as_ptr() as *const f32,
-                            ctrl.gain[3].as_ptr() as *const u16,
-                            ctrl.forget[3].as_ptr() as *const u16,
-                            self.scratch.ctrl_g.as_mut_ptr() as *mut f32,
-                            rows as i32,
-                            e as i32,
-                            g.gate_rank as i32,
-                            st,
-                        )
-                    })?;
-                    self.scratch.ctrl_g.as_ptr() as *const f32
-                };
-
-                check(unsafe {
-                    ffi::kiln_rmsnorm_f32(
-                        ffn_in_ptr,
-                        lw.ffn_norm.as_ptr() as *const f32,
-                        self.scratch.nrm.as_mut_ptr() as *mut f32,
-                        rows as i32,
-                        e as i32,
-                        g.rms_eps,
-                        st,
-                    )
-                })?;
             }
 
             rec_ev(4); // ffn_ctrl+misc
@@ -1337,19 +1886,39 @@ impl Inkling2Executor {
             })?;
             rec_ev(6); // moe_ffn
 
-            check(unsafe {
-                ffi::kiln_post_conv_resid(
-                    self.scratch.moe_sum.as_ptr() as *const f32,
-                    lw.ffn_post_conv.as_ptr() as *const f32,
-                    micro.m_ring[vi].as_mut_ptr() as *mut f32,
-                    self.scratch.resid.as_ptr() as *const f32,
-                    self.scratch.pos_dev.as_ptr() as *const i32,
-                    self.scratch.role[out_buf].as_mut_ptr() as *mut f32,
-                    rows as i32,
-                    e as i32,
-                    st,
-                )
-            })?;
+            match &mut target {
+                ForwardTarget::Single(micro) => {
+                    check(unsafe {
+                        ffi::kiln_post_conv_resid(
+                            self.scratch.moe_sum.as_ptr() as *const f32,
+                            lw.ffn_post_conv.as_ptr() as *const f32,
+                            micro.m_ring[vi].as_mut_ptr() as *mut f32,
+                            self.scratch.resid.as_ptr() as *const f32,
+                            self.scratch.pos_dev.as_ptr() as *const i32,
+                            self.scratch.role[out_buf].as_mut_ptr() as *mut f32,
+                            rows as i32,
+                            e as i32,
+                            st,
+                        )
+                    })?;
+                }
+                ForwardTarget::Batch { tables, .. } => {
+                    check(unsafe {
+                        ffi::kiln_post_conv_resid_batch(
+                            self.scratch.moe_sum.as_ptr() as *const f32,
+                            lw.ffn_post_conv.as_ptr() as *const f32,
+                            tables.m_ring_tbl[vi].as_ptr() as *const u64,
+                            self.scratch.batch_slots_dev.as_ptr() as *const i32,
+                            self.scratch.resid.as_ptr() as *const f32,
+                            self.scratch.pos_dev.as_ptr() as *const i32,
+                            self.scratch.role[out_buf].as_mut_ptr() as *mut f32,
+                            rows as i32,
+                            e as i32,
+                            st,
+                        )
+                    })?;
+                }
+            }
 
             // LoopCD: capture Pass-0 exit logits on last row when contrastive decoding is enabled!
             if compute_logits && !all_rows_logits && contrastive_alpha.is_some() && v.pass == 0 && l == g.loop_end - 1 {
@@ -1381,47 +1950,95 @@ impl Inkling2Executor {
             };
         }
 
-        if !compute_logits {
+        if !compute_logits && tap_capture.is_none() {
             return Ok(());
         }
 
-        let logit_rows = if all_rows_logits { rows } else { 1 };
-        let row_off = if all_rows_logits { 0 } else { (rows - 1) * e };
-        let mut head_ptrs = [std::ptr::null::<f32>(); 6];
-        for (bi, &b_idx) in blocks.iter().enumerate() {
-            head_ptrs[bi] = unsafe { (self.scratch.role[b_idx].as_ptr() as *const f32).add(row_off) };
-        }
-        head_ptrs[blocks.len()] = unsafe { (self.scratch.role[hid].as_ptr() as *const f32).add(row_off) };
+        // If DFlash2 is capturing taps, compute final normed state for ALL `rows` into tap slot 3!
+        let lm_in_ptr: *const f32;
+        let logit_rows: usize;
+        if let Some((tap_ptr, _)) = tap_capture {
+            let mut all_ptrs = [std::ptr::null::<f32>(); 6];
+            for (bi, &b_idx) in blocks.iter().enumerate() {
+                all_ptrs[bi] = self.scratch.role[b_idx].as_ptr() as *const f32;
+            }
+            all_ptrs[blocks.len()] = self.scratch.role[hid].as_ptr() as *const f32;
+            check(unsafe {
+                ffi::kiln_attnres_mix(
+                    all_ptrs.as_ptr(),
+                    (blocks.len() + 1) as i32,
+                    self.weights.output_res_query.as_ptr() as *const f32,
+                    1,
+                    rows as i32,
+                    e as i32,
+                    g.rms_eps,
+                    self.scratch.mix.as_mut_ptr() as *mut f32,
+                    re_floats as i64,
+                    st,
+                )
+            })?;
+            let tap3_dst = unsafe { tap_ptr.add(3 * MAX_EXEC_ROWS * e) };
+            check(unsafe {
+                ffi::kiln_rmsnorm_f32(
+                    self.scratch.mix.as_ptr() as *const f32,
+                    self.weights.output_norm.as_ptr() as *const f32,
+                    tap3_dst,
+                    rows as i32,
+                    e as i32,
+                    g.rms_eps,
+                    st,
+                )
+            })?;
+            if !compute_logits {
+                return Ok(());
+            }
+            if all_rows_logits {
+                logit_rows = rows;
+                lm_in_ptr = tap3_dst as *const f32;
+            } else {
+                logit_rows = 1;
+                lm_in_ptr = unsafe { tap3_dst.add((rows - 1) * e) as *const f32 };
+            }
+        } else {
+            logit_rows = if all_rows_logits { rows } else { 1 };
+            let row_off = if all_rows_logits { 0 } else { (rows - 1) * e };
+            let mut head_ptrs = [std::ptr::null::<f32>(); 6];
+            for (bi, &b_idx) in blocks.iter().enumerate() {
+                head_ptrs[bi] = unsafe { (self.scratch.role[b_idx].as_ptr() as *const f32).add(row_off) };
+            }
+            head_ptrs[blocks.len()] = unsafe { (self.scratch.role[hid].as_ptr() as *const f32).add(row_off) };
 
-        check(unsafe {
-            ffi::kiln_attnres_mix(
-                head_ptrs.as_ptr(),
-                (blocks.len() + 1) as i32,
-                self.weights.output_res_query.as_ptr() as *const f32,
-                1,
-                logit_rows as i32,
-                e as i32,
-                g.rms_eps,
-                self.scratch.mix.as_mut_ptr() as *mut f32,
-                (logit_rows * e) as i64,
-                st,
-            )
-        })?;
-        check(unsafe {
-            ffi::kiln_rmsnorm_f32(
-                self.scratch.mix.as_ptr() as *const f32,
-                self.weights.output_norm.as_ptr() as *const f32,
-                self.scratch.nrm.as_mut_ptr() as *mut f32,
-                logit_rows as i32,
-                e as i32,
-                g.rms_eps,
-                st,
-            )
-        })?;
+            check(unsafe {
+                ffi::kiln_attnres_mix(
+                    head_ptrs.as_ptr(),
+                    (blocks.len() + 1) as i32,
+                    self.weights.output_res_query.as_ptr() as *const f32,
+                    1,
+                    logit_rows as i32,
+                    e as i32,
+                    g.rms_eps,
+                    self.scratch.mix.as_mut_ptr() as *mut f32,
+                    (logit_rows * e) as i64,
+                    st,
+                )
+            })?;
+            check(unsafe {
+                ffi::kiln_rmsnorm_f32(
+                    self.scratch.mix.as_ptr() as *const f32,
+                    self.weights.output_norm.as_ptr() as *const f32,
+                    self.scratch.nrm.as_mut_ptr() as *mut f32,
+                    logit_rows as i32,
+                    e as i32,
+                    g.rms_eps,
+                    st,
+                )
+            })?;
+            lm_in_ptr = self.scratch.nrm.as_ptr() as *const f32;
+        }
         check(unsafe {
             ffi::kiln_bf16_gemm_f32(
                 self.weights.output_weight.as_ptr() as *const u16,
-                self.scratch.nrm.as_ptr() as *const f32,
+                lm_in_ptr,
                 self.scratch.logits.as_mut_ptr() as *mut f32,
                 logit_rows as i32,
                 g.unpadded_vocab as i32,
@@ -1482,8 +2099,8 @@ impl Inkling2Executor {
             }
             let tot: f64 = b.iter().sum();
             eprintln!(
-                "[CUDA_EVENT] total={tot:.2}ms ({:.1} tok/s) | ctrl+mix={:.2}ms attn_proj={:.2}ms attn_core={:.2}ms attn_o={:.2}ms ffn_ctrl+misc={:.2}ms moe_route={:.2}ms moe_ffn={:.2}ms lm_head={:.2}ms",
-                1000.0 / tot.max(1e-6), b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]
+                "[CUDA_EVENT rows={rows}] total={tot:.2}ms ({:.1} tok/s) | ctrl+mix={:.2}ms attn_proj={:.2}ms attn_core={:.2}ms attn_o={:.2}ms ffn_ctrl+misc={:.2}ms moe_route={:.2}ms moe_ffn={:.2}ms lm_head={:.2}ms",
+                1000.0 * (rows as f64) / tot.max(1e-6), b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]
             );
         }
         Ok(())

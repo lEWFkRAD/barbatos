@@ -265,6 +265,9 @@ __global__ void __launch_bounds__(256) swa_attn_f32_kernel(
     const float* __restrict__ rel_table, // transposed [1024, 16] for coalesced 64B cache-line reads!
     const uint8_t* __restrict__ k_ring_fp8,
     const uint8_t* __restrict__ v_ring_fp8,
+    const uint64_t* __restrict__ k_ring_tbl,
+    const uint64_t* __restrict__ v_ring_tbl,
+    const int32_t* __restrict__ batch_slots,
     const int32_t* __restrict__ pos,
     int32_t swa_cap,
     int32_t window,
@@ -280,6 +283,12 @@ __global__ void __launch_bounds__(256) swa_attn_f32_kernel(
     const int g = h / 3;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
+
+    if (batch_slots) {
+        const int slot = batch_slots[row];
+        k_ring_fp8 = reinterpret_cast<const uint8_t*>(k_ring_tbl[slot]);
+        v_ring_fp8 = reinterpret_cast<const uint8_t*>(v_ring_tbl[slot]);
+    }
 
     const int pr = pos[row];
     const int lo = max(0, pr - window + 1);
@@ -380,6 +389,7 @@ __global__ void __launch_bounds__(256) paged_full_attn_f32_kernel(
     const uint32_t* __restrict__ page_ids,
     const uint32_t* __restrict__ res2_page_ids,
     const uint8_t* __restrict__ page_encodings,
+    int32_t batch_page_stride,
     const int32_t* __restrict__ pos,
     int32_t full_visit_idx,
     int32_t anchor_visit_idx,
@@ -396,6 +406,13 @@ __global__ void __launch_bounds__(256) paged_full_attn_f32_kernel(
     const int g = h / 3;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
+
+    if (batch_page_stride > 0) {
+        const size_t boff = (size_t)row * batch_page_stride;
+        page_ids += boff;
+        if (res2_page_ids) res2_page_ids += boff;
+        if (page_encodings) page_encodings += boff;
+    }
 
     const int pr = pos[row];
     const float scale = rsqrtf((float)KILN_HEAD_DIM);
@@ -845,7 +862,33 @@ int32_t kiln_swa_attn_f32(
     }
     dim3 grid(rows, KILN_Q_HEADS);
     swa_attn_f32_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
-        q, r, sink, gate, rel_table, k_ring_fp8, v_ring_fp8, pos, swa_cap, window, out, (SmemQ8_1*)out_q8_1);
+        q, r, sink, gate, rel_table, k_ring_fp8, v_ring_fp8, nullptr, nullptr, nullptr,
+        pos, swa_cap, window, out, (SmemQ8_1*)out_q8_1);
+    return (int32_t)cudaGetLastError();
+}
+
+int32_t kiln_swa_attn_batch_f32(
+    const float* q,
+    const float* r,
+    const float* sink,
+    const float* gate,
+    const float* rel_table,
+    const uint64_t* k_ring_tbl,
+    const uint64_t* v_ring_tbl,
+    const int32_t* batch_slots,
+    const int32_t* pos,
+    int32_t rows,
+    int32_t swa_cap,
+    int32_t window,
+    float* out,
+    void* out_q8_1,
+    void* stream
+) {
+    if (rows <= 0) return 0;
+    dim3 grid(rows, KILN_Q_HEADS);
+    swa_attn_f32_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+        q, r, sink, gate, rel_table, nullptr, nullptr, k_ring_tbl, v_ring_tbl, batch_slots,
+        pos, swa_cap, window, out, (SmemQ8_1*)out_q8_1);
     return (int32_t)cudaGetLastError();
 }
 
@@ -886,7 +929,37 @@ int32_t kiln_paged_full_attn_f32(
     dim3 grid(rows, KILN_Q_HEADS);
     paged_full_attn_f32_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
         q, r, sink, gate, rel_table, fp8_page_pool, res2_page_pool,
-        page_ids, res2_page_ids, page_encodings, pos,
+        page_ids, res2_page_ids, page_encodings, 0, pos,
+        full_visit_idx, anchor_visit_idx, res_slot_idx, out, (SmemQ8_1*)out_q8_1);
+    return (int32_t)cudaGetLastError();
+}
+
+int32_t kiln_paged_full_attn_batch_f32(
+    const float* q,
+    const float* r,
+    const float* sink,
+    const float* gate,
+    const float* rel_table,
+    const uint8_t* fp8_page_pool,
+    const uint8_t* res2_page_pool,
+    const uint32_t* batch_page_ids,
+    const uint32_t* batch_res2_page_ids,
+    const uint8_t* batch_page_encodings,
+    int32_t batch_page_stride,
+    const int32_t* pos,
+    int32_t rows,
+    int32_t full_visit_idx,
+    int32_t anchor_visit_idx,
+    int32_t res_slot_idx,
+    float* out,
+    void* out_q8_1,
+    void* stream
+) {
+    if (rows <= 0) return 0;
+    dim3 grid(rows, KILN_Q_HEADS);
+    paged_full_attn_f32_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+        q, r, sink, gate, rel_table, fp8_page_pool, res2_page_pool,
+        batch_page_ids, batch_res2_page_ids, batch_page_encodings, batch_page_stride, pos,
         full_visit_idx, anchor_visit_idx, res_slot_idx, out, (SmemQ8_1*)out_q8_1);
     return (int32_t)cudaGetLastError();
 }

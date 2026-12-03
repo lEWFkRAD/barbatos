@@ -244,6 +244,16 @@ impl BasaltContainer {
                 rope_base: get_f("dflash2.rope.freq_base", 10000.0),
                 rms_eps: get_f("dflash2.attention.layer_norm_rms_epsilon", 1e-6),
                 logit_softcap: get_f("dflash2.logit_softcap", 30.0),
+                target_layers: kv
+                    .get("inkling2.dflash2.target_layers")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_u64().map(|u| u as usize))
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|v| v.len() == 4)
+                    .unwrap_or_else(|| vec![5, 23, 41, 48]),
             })
         } else {
             None

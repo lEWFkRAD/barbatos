@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use kiln_core::{
-    sample_token, EngineConfig, Inkling2Executor, Inkling2Weights, KilnEngine, LoopScheduleMode,
-    PagedKvArenaGpu, SlotMicroGpu,
+    sample_token, Dflash2Runtime, Dflash2Weights, EngineConfig, Inkling2Executor, Inkling2Weights,
+    KilnEngine, LoopScheduleMode, PagedKvArenaGpu, SlotMicroGpu, DF2_MAX_DRAFTS,
 };
 use kiln_cuda_sys::{CudaStream, KilnKvEncoding, KILN_PAGE_TOKENS};
 use kiln_loader::{BasaltContainer, ChatMessage, ChatTemplateOptions, InklingTokenizer, ModelPack};
@@ -47,6 +47,9 @@ enum Cmd {
         reasoning_effort: String,
         #[arg(long, default_value_t = false)]
         residual_compact: bool,
+        /// Enable 5-layer GPU DFlash2 Block-8 speculative decoding (greedy exact!)
+        #[arg(long, default_value_t = false)]
+        spec: bool,
     },
     /// Start the Modesty-compatible HTTP/SSE + TIR + Live RSI inference server
     Serve {
@@ -155,6 +158,7 @@ async fn main() -> Result<()> {
             temperature,
             reasoning_effort,
             residual_compact,
+            spec,
         } => {
             let gpu = kiln_cuda_sys::init_device(0)?;
             let stream = CudaStream::new()?;
@@ -168,6 +172,28 @@ async fn main() -> Result<()> {
                 weights.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 weights.load_elapsed_ms
             );
+
+            let mut dflash2 = if spec {
+                match Dflash2Weights::load_if_present(&pack, &weights, &stream)? {
+                    Some(w) => {
+                        println!(
+                            "Loaded DFlash2 drafter ({} layers x block {}, head_cols={}, {:.2} GiB VRAM in {} ms)",
+                            w.geo.block_count,
+                            w.geo.block_size,
+                            w.head_cols,
+                            w.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                            w.load_elapsed_ms
+                        );
+                        Some(Dflash2Runtime::new(w, &stream)?)
+                    }
+                    None => {
+                        println!("Warning: --spec requested but pack has no DFlash2 weights; running standard decode");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
 
             let rendered = tok.render_chat(
                 &[ChatMessage {
@@ -212,6 +238,7 @@ async fn main() -> Result<()> {
                     None,
                     LoopScheduleMode::Exact,
                     true,
+                    dflash2.as_mut().map(|df| (df, 0usize)),
                 )?
                 .unwrap();
             let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
@@ -230,7 +257,149 @@ async fn main() -> Result<()> {
             let mut next_id = sample_token(&logits, temperature);
             let t_dec = std::time::Instant::now();
             let mut t_steady = None;
+            let mut steady_start_toks = 0usize;
             let mut capture_ms = 0.0f64;
+
+            if temperature <= 0.0 && dflash2.is_some() {
+                let mut df2_blocks = 0usize;
+                let mut df2_proposed = 0usize;
+                let mut df2_accepted = 0usize;
+                let mut total_draft_ms = 0.0f64;
+                let mut total_verify_ms = 0.0f64;
+                let mut total_commit_ms = 0.0f64;
+
+                while generated.len() < max_tokens {
+                    generated.push(next_id);
+                    if next_id == tok.eos_token_id || generated.len() >= max_tokens {
+                        break;
+                    }
+                    let rem = max_tokens - generated.len();
+                    let n_draft = rem.min(DF2_MAX_DRAFTS);
+
+                    // Start steady-state timer after first speculative block (which captures both CUDA Graphs!)
+                    if df2_blocks == 1 && t_steady.is_none() {
+                        capture_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+                        t_steady = Some(std::time::Instant::now());
+                        steady_start_toks = generated.len();
+                    }
+
+                    if n_draft >= 1 {
+                        let td0 = std::time::Instant::now();
+                        let draft = dflash2.as_mut().unwrap().draft_block(
+                            0,
+                            next_id,
+                            pos,
+                            n_draft,
+                            &exec.weights,
+                            &exec.stream,
+                        )?;
+                        let td_ms = td0.elapsed().as_secs_f64() * 1000.0;
+
+                        let mut window = Vec::with_capacity(1 + draft.len());
+                        window.push(next_id);
+                        window.extend_from_slice(&draft);
+
+                        let tv0 = std::time::Instant::now();
+                        let verified = exec.verify_window_greedy(
+                            &window,
+                            pos,
+                            &mut micro,
+                            &mut arena,
+                            &page_ids,
+                            &res2_ids,
+                            &page_encs,
+                            None,
+                            LoopScheduleMode::Exact,
+                            dflash2.as_ref(),
+                        )?;
+                        let tv_ms = tv0.elapsed().as_secs_f64() * 1000.0;
+
+                        let mut accepted = 0usize;
+                        let mut hit_eos = false;
+                        for (i, &d_tok) in draft.iter().enumerate() {
+                            if verified[i] == d_tok {
+                                generated.push(d_tok);
+                                accepted += 1;
+                                if d_tok == tok.eos_token_id || generated.len() >= max_tokens {
+                                    hit_eos = true;
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        let tc0 = std::time::Instant::now();
+                        dflash2.as_mut().unwrap().commit_taps(
+                            0,
+                            exec.pos_dev(),
+                            0,
+                            1 + accepted,
+                            pos,
+                            &exec.stream,
+                        )?;
+                        let tc_ms = tc0.elapsed().as_secs_f64() * 1000.0;
+
+                        if df2_blocks >= 1 {
+                            total_draft_ms += td_ms;
+                            total_verify_ms += tv_ms;
+                            total_commit_ms += tc_ms;
+                        }
+                        df2_blocks += 1;
+                        df2_proposed += draft.len();
+                        df2_accepted += accepted;
+
+                        pos += 1 + accepted;
+                        if hit_eos {
+                            break;
+                        }
+                        next_id = verified[accepted];
+                    } else {
+                        next_id = exec.decode_step_greedy_graph(
+                            next_id,
+                            pos,
+                            &mut micro,
+                            &mut arena,
+                            &page_ids,
+                            &res2_ids,
+                            &page_encs,
+                            None,
+                            LoopScheduleMode::Exact,
+                            dflash2.as_mut().map(|df| (df, 0usize)),
+                        )?;
+                        pos += 1;
+                    }
+                }
+                let dec_s = t_dec.elapsed().as_secs_f64();
+                let steady_toks = generated.len().saturating_sub(steady_start_toks);
+                let steady_tps = t_steady
+                    .map(|ts| steady_toks as f64 / ts.elapsed().as_secs_f64().max(1e-6))
+                    .unwrap_or(generated.len() as f64 / dec_s.max(1e-6));
+                let steady_blocks = df2_blocks.saturating_sub(1).max(1) as f64;
+                let mean_accept = df2_accepted as f64 / df2_blocks.max(1) as f64;
+                let tok_per_step = (df2_accepted + df2_blocks) as f64 / df2_blocks.max(1) as f64;
+                let text = tok.decode(&generated, false);
+                println!(
+                    "Generated {} tok (prefill {:.1} ms, capture {:.1} ms, steady {:.1} tok/s [{:.2} ms/tok], overall {:.1} tok/s | DFlash2: {} blocks, accept={}/{} [mean +{:.2} draft -> {:.2} tok/step], avg draft={:.2}ms verify={:.2}ms commit={:.2}ms): {}",
+                    generated.len(),
+                    prefill_ms,
+                    capture_ms,
+                    steady_tps,
+                    1000.0 / steady_tps.max(1e-6),
+                    generated.len() as f64 / dec_s.max(1e-6),
+                    df2_blocks,
+                    df2_accepted,
+                    df2_proposed,
+                    mean_accept,
+                    tok_per_step,
+                    total_draft_ms / steady_blocks,
+                    total_verify_ms / steady_blocks,
+                    total_commit_ms / steady_blocks,
+                    text
+                );
+                println!("Token IDs: {:?}", generated);
+                return Ok(());
+            }
+
             for step in 0..max_tokens {
                 generated.push(next_id);
                 if next_id == tok.eos_token_id {
@@ -252,6 +421,7 @@ async fn main() -> Result<()> {
                             &page_encs,
                             None,
                             LoopScheduleMode::Exact,
+                            None,
                         )?;
                     } else {
                         logits = exec
@@ -266,6 +436,7 @@ async fn main() -> Result<()> {
                                 None,
                                 LoopScheduleMode::Exact,
                                 true,
+                                None,
                             )?
                             .unwrap();
                         next_id = sample_token(&logits, temperature);

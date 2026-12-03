@@ -146,6 +146,7 @@ __global__ void __launch_bounds__(256) attnres_rmsnorm_q8_1row_kernel(
     const float* __restrict__ w1,
     const float* __restrict__ w2,
     SmemQ8_1* __restrict__ q8_out_base,
+    int32_t rows,
     int32_t dim,
     float eps
 ) {
@@ -156,15 +157,17 @@ __global__ void __launch_bounds__(256) attnres_rmsnorm_q8_1row_kernel(
     __shared__ float red_d[3][8];
     __shared__ float w_eff[3][kMaxMix];
 
+    const int r = blockIdx.x;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const float scale = rsqrtf((float)dim);
     const int n4 = dim >> 2;
     const int n_blocks = dim >> 5;
+    const size_t row_off = (size_t)r * dim;
 
     for (int i = 0; i < n_states; ++i) {
-        const float4* sp4 = reinterpret_cast<const float4*>(st.s[i]);
+        const float4* sp4 = reinterpret_cast<const float4*>(st.s[i] + row_off);
         float ss = 0.0f;
         float dq[3] = {0.0f, 0.0f, 0.0f};
         for (int idx = tid; idx < n4; idx += 256) {
@@ -215,7 +218,7 @@ __global__ void __launch_bounds__(256) attnres_rmsnorm_q8_1row_kernel(
         for (int idx = tid; idx < n4; idx += 256) {
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             for (int i = 0; i < n_states; ++i) {
-                float4 v = reinterpret_cast<const float4*>(st.s[i])[idx];
+                float4 v = reinterpret_cast<const float4*>(st.s[i] + row_off)[idx];
                 float wi = w_eff[q][i];
                 a0 = fmaf(wi, v.x, a0); a1 = fmaf(wi, v.y, a1);
                 a2 = fmaf(wi, v.z, a2); a3 = fmaf(wi, v.w, a3);
@@ -234,7 +237,7 @@ __global__ void __launch_bounds__(256) attnres_rmsnorm_q8_1row_kernel(
         __syncthreads();
         const float inv_n = red_ss[0];
         const float* nw = (q == 0) ? w0 : (q == 1 ? w1 : w2);
-        SmemQ8_1* qdst = q8_out_base + (size_t)q * n_blocks;
+        SmemQ8_1* qdst = q8_out_base + ((size_t)q * rows + r) * n_blocks;
         for (int b = warp; b < n_blocks; b += 8) {
             const int c = (b << 5) + lane;
             const float val = s_buf[c] * inv_n * nw[c];
@@ -519,6 +522,76 @@ __global__ void __launch_bounds__(128) ctrl_down_bf16_kernel(
     }
 }
 
+// 8-Row Weight-Reuse Tiled BF16 controller down projection (reads BF16 down weights ONCE across up to 8 rows!)
+__global__ void __launch_bounds__(128) ctrl_down_bf16_tile8_kernel(
+    const uint16_t* __restrict__ d0,
+    const uint16_t* __restrict__ d1,
+    const uint16_t* __restrict__ d2,
+    const float* __restrict__ pair_in,
+    float* __restrict__ z_out,
+    int32_t rows,
+    int32_t rank,
+    int32_t in_dim
+) {
+    const int o = blockIdx.x;
+    const int r0 = blockIdx.y * 8;
+    const int s = blockIdx.z;
+    if (r0 >= rows) return;
+    const int r_cnt = min(8, rows - r0);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const uint16_t* w = (s == 0) ? d0 : (s == 1 ? d1 : d2);
+    const uint4* wv = reinterpret_cast<const uint4*>(w + (size_t)o * in_dim);
+    const float* slot_pair = pair_in + (size_t)s * ((size_t)rows * in_dim);
+    const int n8 = in_dim >> 3;
+
+    float acc[8];
+#pragma unroll
+    for (int ri = 0; ri < 8; ++ri) acc[ri] = 0.0f;
+
+    for (int i = tid; i < n8; i += 128) {
+        const uint4 u = wv[i];
+        __nv_bfloat162 b0, b1, b2, b3;
+        *reinterpret_cast<uint32_t*>(&b0) = u.x;
+        *reinterpret_cast<uint32_t*>(&b1) = u.y;
+        *reinterpret_cast<uint32_t*>(&b2) = u.z;
+        *reinterpret_cast<uint32_t*>(&b3) = u.w;
+        const float2 f0 = __bfloat1622float2(b0);
+        const float2 f1 = __bfloat1622float2(b1);
+        const float2 f2 = __bfloat1622float2(b2);
+        const float2 f3 = __bfloat1622float2(b3);
+#pragma unroll
+        for (int ri = 0; ri < 8; ++ri) {
+            if (ri < r_cnt) {
+                const float4* xv = reinterpret_cast<const float4*>(slot_pair + (size_t)(r0 + ri) * in_dim);
+                const float4 x0 = __ldg(&xv[i * 2]);
+                const float4 x1 = __ldg(&xv[i * 2 + 1]);
+                float a = acc[ri];
+                a = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, a));
+                a = fmaf(f1.x, x0.z, fmaf(f1.y, x0.w, a));
+                a = fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, a));
+                a = fmaf(f3.x, x1.z, fmaf(f3.y, x1.w, a));
+                acc[ri] = a;
+            }
+        }
+    }
+    __shared__ float sm[8][4];
+#pragma unroll
+    for (int ri = 0; ri < 8; ++ri) {
+        if (ri < r_cnt) {
+            const float sum = warp_sum(acc[ri]);
+            if (lane == 0) sm[ri][warp] = sum;
+        }
+    }
+    __syncthreads();
+    if (tid < r_cnt) {
+        z_out[(size_t)s * ((size_t)rows * rank) + (size_t)(r0 + tid) * rank + o] =
+            sm[tid][0] + sm[tid][1] + sm[tid][2] + sm[tid][3];
+    }
+}
+
 // 3-way parallel fused gain+forget+blend (432 blocks across 188 SMs in ONE launch!)
 __global__ void __launch_bounds__(128) ctrl_gfb_3x_bf16_kernel(
     const float* __restrict__ dest_base,
@@ -582,6 +655,97 @@ __global__ void __launch_bounds__(128) ctrl_gfb_3x_bf16_kernel(
         const size_t dst_idx = (size_t)s * slot_stride + (size_t)r * dim + c;
         const size_t src_idx = (dest_is_distinct ? (size_t)s * slot_stride : 0) + (size_t)r * dim + c;
         out_3x[dst_idx] = (1.0f - tanhf(f_acc)) * dest_base[src_idx] + tanhf(g_acc) * msg_base[dst_idx];
+    }
+}
+
+// 8-Row Weight-Reuse Tiled 3-way fused gain+forget+blend (reads BF16 gain+forget ONCE across up to 8 rows!)
+__global__ void __launch_bounds__(128) ctrl_gfb_3x_bf16_tile8_kernel(
+    const float* __restrict__ dest_base,
+    int32_t dest_is_distinct,
+    const float* __restrict__ msg_base,
+    const float* __restrict__ z_3x,
+    const uint16_t* __restrict__ g0, const uint16_t* __restrict__ f0,
+    const uint16_t* __restrict__ g1, const uint16_t* __restrict__ f1,
+    const uint16_t* __restrict__ g2, const uint16_t* __restrict__ f2,
+    float* __restrict__ out_3x,
+    int32_t rows,
+    int32_t dim,
+    int32_t rank
+) {
+    __shared__ float sz[8][64]; // 8 rows x rank(64) = 2 KiB
+    const int tid = threadIdx.x;
+    const int r0 = blockIdx.y * 8;
+    const int s = blockIdx.z;
+    if (r0 >= rows) return;
+    const int r_cnt = min(8, rows - r0);
+
+    const float* z_slot = z_3x + (size_t)s * ((size_t)rows * rank);
+    const int total_z = r_cnt * rank;
+    for (int idx = tid; idx < total_z; idx += 128) {
+        const int ri = idx / rank;
+        const int k = idx - ri * rank;
+        sz[ri][k] = z_slot[(size_t)(r0 + ri) * rank + k];
+    }
+    __syncthreads();
+
+    const int grp = tid >> 3;
+    const int sub = tid & 7;
+    const int c = blockIdx.x * 16 + grp;
+    if (c >= dim) return;
+
+    const uint16_t* gw = ((s == 0) ? g0 : (s == 1 ? g1 : g2)) + (size_t)c * rank;
+    const uint16_t* fw = ((s == 0) ? f0 : (s == 1 ? f1 : f2)) + (size_t)c * rank;
+    const uint4* gv = reinterpret_cast<const uint4*>(gw);
+    const uint4* fv = reinterpret_cast<const uint4*>(fw);
+    const int n8 = rank >> 3;
+
+    float g_acc[8], f_acc[8];
+#pragma unroll
+    for (int ri = 0; ri < 8; ++ri) { g_acc[ri] = 0.0f; f_acc[ri] = 0.0f; }
+
+    for (int i = sub; i < n8; i += 8) {
+        const uint4 gu = gv[i];
+        const uint4 fu = fv[i];
+        __nv_bfloat162 gb0, gb1, gb2, gb3, fb0, fb1, fb2, fb3;
+        *reinterpret_cast<uint32_t*>(&gb0) = gu.x; *reinterpret_cast<uint32_t*>(&gb1) = gu.y;
+        *reinterpret_cast<uint32_t*>(&gb2) = gu.z; *reinterpret_cast<uint32_t*>(&gb3) = gu.w;
+        *reinterpret_cast<uint32_t*>(&fb0) = fu.x; *reinterpret_cast<uint32_t*>(&fb1) = fu.y;
+        *reinterpret_cast<uint32_t*>(&fb2) = fu.z; *reinterpret_cast<uint32_t*>(&fb3) = fu.w;
+        const float2 p0 = __bfloat1622float2(gb0), p1 = __bfloat1622float2(gb1);
+        const float2 p2 = __bfloat1622float2(gb2), p3 = __bfloat1622float2(gb3);
+        const float2 q0 = __bfloat1622float2(fb0), q1 = __bfloat1622float2(fb1);
+        const float2 q2 = __bfloat1622float2(fb2), q3 = __bfloat1622float2(fb3);
+#pragma unroll
+        for (int ri = 0; ri < 8; ++ri) {
+            if (ri < r_cnt) {
+                const float* zp = &sz[ri][i << 3];
+                g_acc[ri] = fmaf(p0.x, zp[0], fmaf(p0.y, zp[1], fmaf(p1.x, zp[2], fmaf(p1.y, zp[3], g_acc[ri]))));
+                g_acc[ri] = fmaf(p2.x, zp[4], fmaf(p2.y, zp[5], fmaf(p3.x, zp[6], fmaf(p3.y, zp[7], g_acc[ri]))));
+                f_acc[ri] = fmaf(q0.x, zp[0], fmaf(q0.y, zp[1], fmaf(q1.x, zp[2], fmaf(q1.y, zp[3], f_acc[ri]))));
+                f_acc[ri] = fmaf(q2.x, zp[4], fmaf(q2.y, zp[5], fmaf(q3.x, zp[6], fmaf(q3.y, zp[7], f_acc[ri]))));
+            }
+        }
+    }
+
+    const size_t slot_stride = (size_t)rows * dim;
+#pragma unroll
+    for (int ri = 0; ri < 8; ++ri) {
+        if (ri < r_cnt) {
+            float ga = g_acc[ri];
+            float fa = f_acc[ri];
+            ga += __shfl_xor_sync(0xffffffffu, ga, 4);
+            ga += __shfl_xor_sync(0xffffffffu, ga, 2);
+            ga += __shfl_xor_sync(0xffffffffu, ga, 1);
+            fa += __shfl_xor_sync(0xffffffffu, fa, 4);
+            fa += __shfl_xor_sync(0xffffffffu, fa, 2);
+            fa += __shfl_xor_sync(0xffffffffu, fa, 1);
+            if (sub == 0) {
+                const int r = r0 + ri;
+                const size_t dst_idx = (size_t)s * slot_stride + (size_t)r * dim + c;
+                const size_t src_idx = (dest_is_distinct ? (size_t)s * slot_stride : 0) + (size_t)r * dim + c;
+                out_3x[dst_idx] = (1.0f - tanhf(fa)) * dest_base[src_idx] + tanhf(ga) * msg_base[dst_idx];
+            }
+        }
     }
 }
 
@@ -670,6 +834,12 @@ __global__ void attn_prep_and_store_kernel(
     const float* __restrict__ r_clip_w,
     float* __restrict__ k_ring,
     float* __restrict__ v_ring,
+    const uint64_t* __restrict__ k_ring_tbl,
+    const uint64_t* __restrict__ v_ring_tbl,
+    const uint64_t* __restrict__ swa_k_tbl,
+    const uint64_t* __restrict__ swa_v_tbl,
+    const int32_t* __restrict__ batch_slots,
+    int32_t batch_page_stride,
     const int32_t* __restrict__ pos,
     int32_t is_full,
     int32_t inline_ring_upd,
@@ -693,6 +863,19 @@ __global__ void attn_prep_and_store_kernel(
     const int lane = threadIdx.x & 31;
     const int pr = pos[r];
     constexpr int kKvDim = KILN_KV_HEADS * KILN_HEAD_DIM; // 1024
+    const bool indep_batch = (batch_slots != nullptr);
+
+    if (indep_batch) {
+        const int slot = batch_slots[r];
+        k_ring = reinterpret_cast<float*>(k_ring_tbl[slot]);
+        v_ring = reinterpret_cast<float*>(v_ring_tbl[slot]);
+        if (!is_full) {
+            swa_k_fp8 = reinterpret_cast<uint8_t*>(swa_k_tbl[slot]);
+            swa_v_fp8 = reinterpret_cast<uint8_t*>(swa_v_tbl[slot]);
+        } else if (batch_page_stride > 0) {
+            page_ids += (size_t)r * batch_page_stride;
+        }
+    }
 
     if (w < 2) {
         // w == 0 -> K, w == 1 -> V
@@ -712,12 +895,12 @@ __global__ void attn_prep_and_store_kernel(
 #pragma unroll
             for (int j = 0; j < KILN_CONV_LEN; ++j) {
                 float x_in = 0.0f;
-                if (r - j >= 0) {
+                if (j == 0 || (!indep_batch && r - j >= 0)) {
                     x_in = yall[(size_t)(r - j) * kKvDim + c];
                 } else {
                     int p_old = pr - j;
                     if (p_old >= 0) {
-                        x_in = ring[(size_t)(p_old % KILN_CONV_RING) * kKvDim + c];
+                        x_in = ring[(size_t)(p_old & (KILN_CONV_RING - 1)) * kKvDim + c];
                     }
                 }
                 if (j == 0) raw0 = x_in;
@@ -822,6 +1005,8 @@ __global__ void post_conv_resid_kernel(
     const float* __restrict__ x,
     const float* __restrict__ taps,
     float* __restrict__ ring,
+    const uint64_t* __restrict__ ring_tbl,
+    const int32_t* __restrict__ batch_slots,
     const float* __restrict__ resid,
     const int32_t* __restrict__ pos,
     float* __restrict__ out,
@@ -833,6 +1018,10 @@ __global__ void post_conv_resid_kernel(
     const int r = blockIdx.y;
     if (c >= dim || r >= rows) return;
 
+    const bool indep_batch = (batch_slots != nullptr);
+    if (indep_batch) {
+        ring = reinterpret_cast<float*>(ring_tbl[batch_slots[r]]);
+    }
     const int pr = pos[r];
     const float inv = rsqrtf((float)KILN_CONV_LEN + 1.0f);
     float acc = 0.0f;
@@ -840,7 +1029,7 @@ __global__ void post_conv_resid_kernel(
 #pragma unroll
     for (int j = 0; j < KILN_CONV_LEN; ++j) {
         float xj = 0.0f;
-        if (r - j >= 0) {
+        if (j == 0 || (!indep_batch && r - j >= 0)) {
             xj = x[(size_t)(r - j) * dim + c];
         } else {
             int p_old = pr - j;
@@ -861,7 +1050,7 @@ __global__ void post_conv_resid_kernel(
     out[(size_t)r * dim + c] = res;
 }
 
-// Single-row super-kernel fusing msg_mix(2->4) + attn_mix(N->n_in) + ctrl_pair_norm_3x into ONE launch!
+// Multi-row super-kernel fusing msg_mix(2->4) + attn_mix(N->n_in) + ctrl_pair_norm_3x into ONE launch!
 __global__ void __launch_bounds__(256) loop_pre_ctrl_1row_kernel(
     const float* __restrict__ bank0,
     const float* __restrict__ bank1,
@@ -873,6 +1062,7 @@ __global__ void __launch_bounds__(256) loop_pre_ctrl_1row_kernel(
     float* __restrict__ msgs_out,
     float* __restrict__ mix_out,
     float* __restrict__ pair_out_3x,
+    int32_t rows,
     int32_t dim,
     float eps
 ) {
@@ -884,14 +1074,17 @@ __global__ void __launch_bounds__(256) loop_pre_ctrl_1row_kernel(
     __shared__ float inv_m[3];
     __shared__ float inv_d[3];
 
+    const int r = blockIdx.x;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const float scale = rsqrtf((float)dim);
     const int n4 = dim >> 2;
+    const size_t row_off = (size_t)r * dim;
+    const size_t slot_stride = (size_t)rows * dim;
 
     // 1. msg_mix: 2 states (bank0, bank1) -> 4 queries -> msgs_out[0..4] + inv_m[0..3]
-    const float* banks[2] = {bank0, bank1};
+    const float* banks[2] = {bank0 + row_off, bank1 + row_off};
     for (int i = 0; i < 2; ++i) {
         const float4* b4 = reinterpret_cast<const float4*>(banks[i]);
         float ss = 0.0f;
@@ -938,8 +1131,8 @@ __global__ void __launch_bounds__(256) loop_pre_ctrl_1row_kernel(
     __syncthreads();
 
     float ss_m[3] = {0.0f, 0.0f, 0.0f};
-    const float4* b0_4 = reinterpret_cast<const float4*>(bank0);
-    const float4* b1_4 = reinterpret_cast<const float4*>(bank1);
+    const float4* b0_4 = reinterpret_cast<const float4*>(banks[0]);
+    const float4* b1_4 = reinterpret_cast<const float4*>(banks[1]);
     for (int idx = tid; idx < n4; idx += 256) {
         float4 v0 = b0_4[idx], v1 = b1_4[idx];
 #pragma unroll
@@ -949,7 +1142,7 @@ __global__ void __launch_bounds__(256) loop_pre_ctrl_1row_kernel(
             float a1 = fmaf(w1, v1.y, w0 * v0.y);
             float a2 = fmaf(w1, v1.z, w0 * v0.z);
             float a3 = fmaf(w1, v1.w, w0 * v0.w);
-            reinterpret_cast<float4*>(msgs_out + (size_t)q * dim)[idx] = make_float4(a0, a1, a2, a3);
+            reinterpret_cast<float4*>(msgs_out + (size_t)q * slot_stride + row_off)[idx] = make_float4(a0, a1, a2, a3);
             if (q < 3) ss_m[q] = fmaf(a0, a0, fmaf(a1, a1, fmaf(a2, a2, fmaf(a3, a3, ss_m[q]))));
         }
     }
@@ -970,7 +1163,7 @@ __global__ void __launch_bounds__(256) loop_pre_ctrl_1row_kernel(
 
     // 2. attn_mix: n_states -> n_in queries -> mix_out[0..n_in] + inv_d[0..n_in]
     for (int i = 0; i < n_states; ++i) {
-        const float4* sp4 = reinterpret_cast<const float4*>(st.s[i]);
+        const float4* sp4 = reinterpret_cast<const float4*>(st.s[i] + row_off);
         float ss = 0.0f;
         float dq[3] = {0.0f, 0.0f, 0.0f};
         for (int idx = tid; idx < n4; idx += 256) {
@@ -1017,7 +1210,7 @@ __global__ void __launch_bounds__(256) loop_pre_ctrl_1row_kernel(
     float ss_d[3] = {0.0f, 0.0f, 0.0f};
     for (int idx = tid; idx < n4; idx += 256) {
         float4 sv[kMaxMix];
-        for (int i = 0; i < n_states; ++i) sv[i] = reinterpret_cast<const float4*>(st.s[i])[idx];
+        for (int i = 0; i < n_states; ++i) sv[i] = reinterpret_cast<const float4*>(st.s[i] + row_off)[idx];
         for (int q = 0; q < n_in; ++q) {
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             for (int i = 0; i < n_states; ++i) {
@@ -1025,7 +1218,7 @@ __global__ void __launch_bounds__(256) loop_pre_ctrl_1row_kernel(
                 a0 = fmaf(wi, sv[i].x, a0); a1 = fmaf(wi, sv[i].y, a1);
                 a2 = fmaf(wi, sv[i].z, a2); a3 = fmaf(wi, sv[i].w, a3);
             }
-            reinterpret_cast<float4*>(mix_out + (size_t)q * dim)[idx] = make_float4(a0, a1, a2, a3);
+            reinterpret_cast<float4*>(mix_out + (size_t)q * slot_stride + row_off)[idx] = make_float4(a0, a1, a2, a3);
             ss_d[q] = fmaf(a0, a0, fmaf(a1, a1, fmaf(a2, a2, fmaf(a3, a3, ss_d[q]))));
         }
     }
@@ -1044,27 +1237,31 @@ __global__ void __launch_bounds__(256) loop_pre_ctrl_1row_kernel(
     __syncthreads();
 
     // 3. ctrl_pair_norm_3x straight from L1-resident mix_out & msgs_out!
+    const size_t pair_slot_stride = (size_t)rows * 2 * dim;
+    const size_t pair_row_off = (size_t)r * (2 * dim);
     for (int idx = tid; idx < n4; idx += 256) {
-        float4 d0 = reinterpret_cast<const float4*>(mix_out)[idx];
+        float4 d0 = reinterpret_cast<const float4*>(mix_out + row_off)[idx];
 #pragma unroll
         for (int s = 0; s < 3; ++s) {
             int si = (n_in > 1) ? s : 0;
-            float4 dv = (si == 0) ? d0 : reinterpret_cast<const float4*>(mix_out + (size_t)si * dim)[idx];
-            float4 mv = reinterpret_cast<const float4*>(msgs_out + (size_t)s * dim)[idx];
+            float4 dv = (si == 0) ? d0 : reinterpret_cast<const float4*>(mix_out + (size_t)si * slot_stride + row_off)[idx];
+            float4 mv = reinterpret_cast<const float4*>(msgs_out + (size_t)s * slot_stride + row_off)[idx];
             float id = inv_d[si], im = inv_m[s];
-            float* pbase = pair_out_3x + (size_t)s * (2 * dim);
+            float* pbase = pair_out_3x + (size_t)s * pair_slot_stride + pair_row_off;
             reinterpret_cast<float4*>(pbase)[idx] = make_float4(dv.x * id, dv.y * id, dv.z * id, dv.w * id);
             reinterpret_cast<float4*>(pbase + dim)[idx] = make_float4(mv.x * im, mv.y * im, mv.z * im, mv.w * im);
         }
     }
 }
 
-// Single-row super-kernel fusing post_conv_resid + inline ring update + attnres_mix (+ rmsnorm OR ctrl_pair_norm)!
+// Multi-row super-kernel fusing post_conv_resid + attnres_mix (+ rmsnorm OR ctrl_pair_norm)!
 // Keeps resid[2304] hot in SMEM (9 KiB) -> collapses 3-4 launches into ONE across all 48 visits!
 __global__ void __launch_bounds__(256) post_conv_attnres_rmsnorm_1row_kernel(
     const float* __restrict__ x,
     const float* __restrict__ taps,
     float* __restrict__ ring,
+    const uint64_t* __restrict__ ring_tbl,
+    const int32_t* __restrict__ batch_slots,
     const float* __restrict__ resid_add,
     const int32_t* __restrict__ pos,
     float* __restrict__ resid_out,
@@ -1075,6 +1272,7 @@ __global__ void __launch_bounds__(256) post_conv_attnres_rmsnorm_1row_kernel(
     const float* __restrict__ msg3_for_pair,
     float* __restrict__ pair_out,
     float* __restrict__ final_out,
+    int32_t inline_ring_upd,
     int32_t dim,
     float eps
 ) {
@@ -1085,30 +1283,43 @@ __global__ void __launch_bounds__(256) post_conv_attnres_rmsnorm_1row_kernel(
     __shared__ float red_d[8];
     __shared__ float w_eff[kMaxMix];
 
+    const int r = blockIdx.x;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int pr = pos[0];
+    const bool indep_batch = (batch_slots != nullptr);
+    if (indep_batch) {
+        ring = reinterpret_cast<float*>(ring_tbl[batch_slots[r]]);
+    }
+    const int pr = pos[r];
+    const size_t row_off = (size_t)r * dim;
     const float inv_conv = rsqrtf((float)KILN_CONV_LEN + 1.0f);
 
-    // Phase 1: post_conv_resid + inline ring update + resid ss & dot(query, resid) in ONE pass!
+    // Phase 1: post_conv_resid (+ inline ring update when rows == 1 or indep_batch) + resid ss & dot(query, resid)!
     float ss_res = 0.0f;
     float d_res = 0.0f;
     for (int c = tid; c < dim; c += 256) {
-        float x0 = x[c];
+        float x0 = x[row_off + c];
         float acc = taps[c * KILN_CONV_LEN + (KILN_CONV_LEN - 1)] * x0;
 #pragma unroll
         for (int j = 1; j < KILN_CONV_LEN; ++j) {
-            int p_old = pr - j;
-            if (p_old >= 0) {
-                float xj = ring[(size_t)(p_old & (KILN_CONV_RING - 1)) * dim + c];
-                acc = fmaf(taps[c * KILN_CONV_LEN + (KILN_CONV_LEN - 1 - j)], xj, acc);
+            float xj = 0.0f;
+            if (!indep_batch && r - j >= 0) {
+                xj = x[(size_t)(r - j) * dim + c];
+            } else {
+                int p_old = pr - j;
+                if (p_old >= 0) {
+                    xj = ring[(size_t)(p_old & (KILN_CONV_RING - 1)) * dim + c];
+                }
             }
+            acc = fmaf(taps[c * KILN_CONV_LEN + (KILN_CONV_LEN - 1 - j)], xj, acc);
         }
-        ring[(size_t)(pr & (KILN_CONV_RING - 1)) * dim + c] = x0;
+        if (inline_ring_upd) {
+            ring[(size_t)(pr & (KILN_CONV_RING - 1)) * dim + c] = x0;
+        }
         float rval = (acc + x0) * inv_conv;
-        if (resid_add) rval += resid_add[c];
-        resid_out[c] = rval;
+        if (resid_add) rval += resid_add[row_off + c];
+        resid_out[row_off + c] = rval;
         s_res[c] = rval;
         ss_res = fmaf(rval, rval, ss_res);
         d_res = fmaf(res_query[c], rval, d_res);
@@ -1132,7 +1343,7 @@ __global__ void __launch_bounds__(256) post_conv_attnres_rmsnorm_1row_kernel(
     const int n4 = dim >> 2;
     const float4* q4 = reinterpret_cast<const float4*>(res_query);
     for (int i = 0; i < n_prior; ++i) {
-        const float4* s4 = reinterpret_cast<const float4*>(prior_blocks.s[i]);
+        const float4* s4 = reinterpret_cast<const float4*>(prior_blocks.s[i] + row_off);
         float ss = 0.0f, dq = 0.0f;
         for (int idx = tid; idx < n4; idx += 256) {
             float4 v = s4[idx];
@@ -1168,14 +1379,14 @@ __global__ void __launch_bounds__(256) post_conv_attnres_rmsnorm_1row_kernel(
 
     // Phase 3: weighted sum (+ fused RMSNorm OR fused ctrl_pair_norm!)
     if (!norm_w && !msg3_for_pair) {
-        float4* dst4 = reinterpret_cast<float4*>(final_out);
+        float4* dst4 = reinterpret_cast<float4*>(final_out + row_off);
         const float4* sr4 = reinterpret_cast<const float4*>(s_res);
         for (int idx = tid; idx < n4; idx += 256) {
-            float4 r = sr4[idx];
+            float4 rv = sr4[idx];
             float wlast = w_eff[n_prior];
-            float a0 = wlast * r.x, a1 = wlast * r.y, a2 = wlast * r.z, a3 = wlast * r.w;
+            float a0 = wlast * rv.x, a1 = wlast * rv.y, a2 = wlast * rv.z, a3 = wlast * rv.w;
             for (int i = 0; i < n_prior; ++i) {
-                float4 v = reinterpret_cast<const float4*>(prior_blocks.s[i])[idx];
+                float4 v = reinterpret_cast<const float4*>(prior_blocks.s[i] + row_off)[idx];
                 float wi = w_eff[i];
                 a0 = fmaf(wi, v.x, a0); a1 = fmaf(wi, v.y, a1);
                 a2 = fmaf(wi, v.z, a2); a3 = fmaf(wi, v.w, a3);
@@ -1186,14 +1397,14 @@ __global__ void __launch_bounds__(256) post_conv_attnres_rmsnorm_1row_kernel(
         // Looped FFN path: write mix -> final_out AND compute ctrl_pair_norm(mix, msg3) -> pair_out in ONE kernel!
         float ss_d = 0.0f, ss_m = 0.0f;
         float4* sr4 = reinterpret_cast<float4*>(s_res);
-        float4* dst4 = reinterpret_cast<float4*>(final_out);
-        const float4* m4 = reinterpret_cast<const float4*>(msg3_for_pair);
+        float4* dst4 = reinterpret_cast<float4*>(final_out + row_off);
+        const float4* m4 = reinterpret_cast<const float4*>(msg3_for_pair + row_off);
         for (int idx = tid; idx < n4; idx += 256) {
-            float4 r = sr4[idx];
+            float4 rv = sr4[idx];
             float wlast = w_eff[n_prior];
-            float a0 = wlast * r.x, a1 = wlast * r.y, a2 = wlast * r.z, a3 = wlast * r.w;
+            float a0 = wlast * rv.x, a1 = wlast * rv.y, a2 = wlast * rv.z, a3 = wlast * rv.w;
             for (int i = 0; i < n_prior; ++i) {
-                float4 v = reinterpret_cast<const float4*>(prior_blocks.s[i])[idx];
+                float4 v = reinterpret_cast<const float4*>(prior_blocks.s[i] + row_off)[idx];
                 float wi = w_eff[i];
                 a0 = fmaf(wi, v.x, a0); a1 = fmaf(wi, v.y, a1);
                 a2 = fmaf(wi, v.z, a2); a3 = fmaf(wi, v.w, a3);
@@ -1216,8 +1427,9 @@ __global__ void __launch_bounds__(256) post_conv_attnres_rmsnorm_1row_kernel(
         }
         __syncthreads();
         const float inv_d = red_ss[0], inv_m = red_d[0];
-        float4* p0 = reinterpret_cast<float4*>(pair_out);
-        float4* p1 = reinterpret_cast<float4*>(pair_out + dim);
+        float* p_row = pair_out + (size_t)r * (2 * dim);
+        float4* p0 = reinterpret_cast<float4*>(p_row);
+        float4* p1 = reinterpret_cast<float4*>(p_row + dim);
         for (int idx = tid; idx < n4; idx += 256) {
             float4 dv = sr4[idx];
             float4 mv = m4[idx];
@@ -1228,11 +1440,11 @@ __global__ void __launch_bounds__(256) post_conv_attnres_rmsnorm_1row_kernel(
         float ss_mix = 0.0f;
         float4* sr4 = reinterpret_cast<float4*>(s_res);
         for (int idx = tid; idx < n4; idx += 256) {
-            float4 r = sr4[idx];
+            float4 rv = sr4[idx];
             float wlast = w_eff[n_prior];
-            float a0 = wlast * r.x, a1 = wlast * r.y, a2 = wlast * r.z, a3 = wlast * r.w;
+            float a0 = wlast * rv.x, a1 = wlast * rv.y, a2 = wlast * rv.z, a3 = wlast * rv.w;
             for (int i = 0; i < n_prior; ++i) {
-                float4 v = reinterpret_cast<const float4*>(prior_blocks.s[i])[idx];
+                float4 v = reinterpret_cast<const float4*>(prior_blocks.s[i] + row_off)[idx];
                 float wi = w_eff[i];
                 a0 = fmaf(wi, v.x, a0); a1 = fmaf(wi, v.y, a1);
                 a2 = fmaf(wi, v.z, a2); a3 = fmaf(wi, v.w, a3);
@@ -1251,7 +1463,7 @@ __global__ void __launch_bounds__(256) post_conv_attnres_rmsnorm_1row_kernel(
         __syncthreads();
         const float inv_n = red_ss[0];
         const float4* nw4 = reinterpret_cast<const float4*>(norm_w);
-        float4* dst4 = reinterpret_cast<float4*>(final_out);
+        float4* dst4 = reinterpret_cast<float4*>(final_out + row_off);
         for (int idx = tid; idx < n4; idx += 256) {
             float4 v = sr4[idx];
             float4 wv = nw4[idx];
@@ -1334,6 +1546,14 @@ int32_t kiln_ctrl_gain_forget_blend_bf16(
     void* stream
 ) {
     if (rows <= 0 || dim <= 0) return 0;
+    if (rows >= 2 && rank <= 64) {
+        dim3 grid((dim + 15) / 16, (rows + 7) / 8, 1);
+        ctrl_gfb_3x_bf16_tile8_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+            dest, 0, msg, z_f32,
+            gain_bf16, forget_bf16, gain_bf16, forget_bf16, gain_bf16, forget_bf16,
+            out, rows, dim, rank);
+        return (int32_t)cudaGetLastError();
+    }
     dim3 grid((dim + 15) / 16, rows);
     ctrl_gain_forget_blend_bf16_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
         dest, msg, z_f32, gain_bf16, forget_bf16, out, dim, rank);
@@ -1370,6 +1590,12 @@ int32_t kiln_ctrl_down_bf16(
     void* stream
 ) {
     if (rows <= 0 || rank <= 0 || n_slots <= 0) return 0;
+    if (rows >= 2) {
+        dim3 grid(rank, (rows + 7) / 8, n_slots);
+        ctrl_down_bf16_tile8_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+            down0, down1, down2, pair_in, z_out, rows, rank, in_dim);
+        return (int32_t)cudaGetLastError();
+    }
     dim3 grid(rank, rows, n_slots);
     ctrl_down_bf16_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
         down0, down1, down2, pair_in, z_out, rows, rank, in_dim);
@@ -1391,6 +1617,13 @@ int32_t kiln_ctrl_gfb_3x_bf16(
     void* stream
 ) {
     if (rows <= 0 || dim <= 0) return 0;
+    if (rows >= 2 && rank <= 64) {
+        dim3 grid((dim + 15) / 16, (rows + 7) / 8, 3);
+        ctrl_gfb_3x_bf16_tile8_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+            dest_base, dest_is_distinct, msg_base, z_3x,
+            g0, f0, g1, f1, g2, f2, out_3x, rows, dim, rank);
+        return (int32_t)cudaGetLastError();
+    }
     dim3 grid((dim + 15) / 16, rows, 3);
     ctrl_gfb_3x_bf16_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
         dest_base, dest_is_distinct, msg_base, z_3x,
@@ -1454,7 +1687,8 @@ int32_t kiln_attn_prep_and_store(
     const int32_t inline_upd = (rows == 1) ? 1 : 0;
     attn_prep_and_store_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
         yq, yr, yk, yv, yk_taps, yv_taps, k_conv_w, v_conv_w, q_clip_w, r_clip_w,
-        k_ring, v_ring, pos, is_full, inline_upd, qk_clip, rel_clip, log_floor, log_alpha, eps,
+        k_ring, v_ring, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+        pos, is_full, inline_upd, qk_clip, rel_clip, log_floor, log_alpha, eps,
         swa_k_fp8, swa_v_fp8, swa_cap, fp8_page_pool, page_ids, full_visit_idx, q_out, r_out);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess || inline_upd) return (int32_t)err;
@@ -1464,6 +1698,49 @@ int32_t kiln_attn_prep_and_store(
     dim3 rgrid((kv_dim + 255) / 256, n_upd);
     ring_update_kernel<<<rgrid, 256, 0, (cudaStream_t)stream>>>(yk, k_ring, pos, rows, kv_dim);
     ring_update_kernel<<<rgrid, 256, 0, (cudaStream_t)stream>>>(yv, v_ring, pos, rows, kv_dim);
+    return (int32_t)cudaGetLastError();
+}
+
+int32_t kiln_attn_prep_and_store_batch(
+    const float* yq,
+    const float* yr,
+    const float* yk,
+    const float* yv,
+    const float* yk_taps,
+    const float* yv_taps,
+    const float* k_conv_w,
+    const float* v_conv_w,
+    const float* q_clip_w,
+    const float* r_clip_w,
+    const uint64_t* k_ring_tbl,
+    const uint64_t* v_ring_tbl,
+    const uint64_t* swa_k_tbl,
+    const uint64_t* swa_v_tbl,
+    const int32_t* batch_slots,
+    int32_t batch_page_stride,
+    const int32_t* pos,
+    int32_t rows,
+    int32_t is_full,
+    float qk_clip,
+    float rel_clip,
+    float log_floor,
+    float log_alpha,
+    float eps,
+    int32_t swa_cap,
+    uint8_t* fp8_page_pool,
+    const uint32_t* batch_page_ids,
+    int32_t full_visit_idx,
+    float* q_out,
+    float* r_out,
+    void* stream
+) {
+    if (rows <= 0) return 0;
+    dim3 grid(rows, KILN_KV_HEADS);
+    attn_prep_and_store_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        yq, yr, yk, yv, yk_taps, yv_taps, k_conv_w, v_conv_w, q_clip_w, r_clip_w,
+        nullptr, nullptr, k_ring_tbl, v_ring_tbl, swa_k_tbl, swa_v_tbl, batch_slots, batch_page_stride,
+        pos, is_full, 1, qk_clip, rel_clip, log_floor, log_alpha, eps,
+        nullptr, nullptr, swa_cap, fp8_page_pool, batch_page_ids, full_visit_idx, q_out, r_out);
     return (int32_t)cudaGetLastError();
 }
 
@@ -1482,13 +1759,32 @@ int32_t kiln_post_conv_resid(
     const int32_t inline_upd = (rows == 1) ? 1 : 0;
     dim3 grid((dim + 255) / 256, rows);
     post_conv_resid_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
-        x, taps, ring, resid, pos, out, rows, dim, inline_upd);
+        x, taps, ring, nullptr, nullptr, resid, pos, out, rows, dim, inline_upd);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess || inline_upd) return (int32_t)err;
 
     const int n_upd = rows < KILN_CONV_RING ? rows : KILN_CONV_RING;
     dim3 rgrid((dim + 255) / 256, n_upd);
     ring_update_kernel<<<rgrid, 256, 0, (cudaStream_t)stream>>>(x, ring, pos, rows, dim);
+    return (int32_t)cudaGetLastError();
+}
+
+int32_t kiln_post_conv_resid_batch(
+    const float* x,
+    const float* taps,
+    const uint64_t* ring_tbl,
+    const int32_t* batch_slots,
+    const float* resid,
+    const int32_t* pos,
+    float* out,
+    int32_t rows,
+    int32_t dim,
+    void* stream
+) {
+    if (rows <= 0) return 0;
+    dim3 grid((dim + 255) / 256, rows);
+    post_conv_resid_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+        x, taps, nullptr, ring_tbl, batch_slots, resid, pos, out, rows, dim, 1);
     return (int32_t)cudaGetLastError();
 }
 
@@ -1501,15 +1797,16 @@ int32_t kiln_attnres_rmsnorm_q8_1row(
     const float* w1,
     const float* w2,
     void* q8_1_out_base,
+    int32_t rows,
     int32_t dim,
     float eps,
     void* stream
 ) {
-    if (n_states <= 0 || n_states > kMaxMix || n_queries <= 0 || n_queries > 3) return 0;
+    if (rows <= 0 || n_states <= 0 || n_states > kMaxMix || n_queries <= 0 || n_queries > 3) return 0;
     MixPtrs mp{};
     for (int i = 0; i < n_states; ++i) mp.s[i] = state_ptrs_host[i];
-    attnres_rmsnorm_q8_1row_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
-        mp, n_states, queries, n_queries, w0, w1, w2, (SmemQ8_1*)q8_1_out_base, dim, eps);
+    attnres_rmsnorm_q8_1row_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(
+        mp, n_states, queries, n_queries, w0, w1, w2, (SmemQ8_1*)q8_1_out_base, rows, dim, eps);
     return (int32_t)cudaGetLastError();
 }
 
@@ -1524,16 +1821,17 @@ int32_t kiln_loop_pre_ctrl_1row(
     float* msgs_out,
     float* mix_out,
     float* pair_out_3x,
+    int32_t rows,
     int32_t dim,
     float eps,
     void* stream
 ) {
-    if (n_states <= 0 || n_states > kMaxMix) return 0;
+    if (rows <= 0 || n_states <= 0 || n_states > kMaxMix) return 0;
     MixPtrs mp{};
     for (int i = 0; i < n_states; ++i) mp.s[i] = state_ptrs_host[i];
-    loop_pre_ctrl_1row_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
+    loop_pre_ctrl_1row_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(
         bank0, bank1, msg_query, mp, n_states, attn_res_query, n_in,
-        msgs_out, mix_out, pair_out_3x, dim, eps);
+        msgs_out, mix_out, pair_out_3x, rows, dim, eps);
     return (int32_t)cudaGetLastError();
 }
 
@@ -1551,15 +1849,52 @@ int32_t kiln_post_conv_attnres_rmsnorm_1row(
     const float* msg3_for_pair,
     float* pair_out,
     float* final_out,
+    int32_t rows,
     int32_t dim,
     float eps,
     void* stream
 ) {
+    if (rows <= 0) return 0;
     MixPtrs mp{};
     for (int i = 0; i < n_prior_blocks; ++i) mp.s[i] = prior_block_ptrs_host[i];
-    post_conv_attnres_rmsnorm_1row_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
-        x, taps, ring, resid_add, pos, resid_out, mp, n_prior_blocks, res_query, norm_w,
-        msg3_for_pair, pair_out, final_out, dim, eps);
+    const int32_t inline_upd = (rows == 1) ? 1 : 0;
+    post_conv_attnres_rmsnorm_1row_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(
+        x, taps, ring, nullptr, nullptr, resid_add, pos, resid_out, mp, n_prior_blocks, res_query, norm_w,
+        msg3_for_pair, pair_out, final_out, inline_upd, dim, eps);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess || inline_upd) return (int32_t)err;
+    const int n_upd = rows < KILN_CONV_RING ? rows : KILN_CONV_RING;
+    dim3 rgrid((dim + 255) / 256, n_upd);
+    ring_update_kernel<<<rgrid, 256, 0, (cudaStream_t)stream>>>(x, ring, pos, rows, dim);
+    return (int32_t)cudaGetLastError();
+}
+
+int32_t kiln_post_conv_attnres_rmsnorm_batch(
+    const float* x,
+    const float* taps,
+    const uint64_t* ring_tbl,
+    const int32_t* batch_slots,
+    const float* resid_add,
+    const int32_t* pos,
+    float* resid_out,
+    const float* const* prior_block_ptrs_host,
+    int32_t n_prior_blocks,
+    const float* res_query,
+    const float* norm_w,
+    const float* msg3_for_pair,
+    float* pair_out,
+    float* final_out,
+    int32_t rows,
+    int32_t dim,
+    float eps,
+    void* stream
+) {
+    if (rows <= 0) return 0;
+    MixPtrs mp{};
+    for (int i = 0; i < n_prior_blocks; ++i) mp.s[i] = prior_block_ptrs_host[i];
+    post_conv_attnres_rmsnorm_1row_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(
+        x, taps, nullptr, ring_tbl, batch_slots, resid_add, pos, resid_out, mp, n_prior_blocks,
+        res_query, norm_w, msg3_for_pair, pair_out, final_out, 1, dim, eps);
     return (int32_t)cudaGetLastError();
 }
 
