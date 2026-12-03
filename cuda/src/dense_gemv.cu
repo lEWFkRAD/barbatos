@@ -24,10 +24,11 @@ __device__ __forceinline__ float warp_max(float v) {
     return v;
 }
 
-// Fast 32-element Q8_1 quantized activation block held in shared memory (36 bytes: float d + 8x int32_t qs)
-struct __align__(4) SmemQ8_1 {
+// 16-byte-aligned 32-element Q8_1 quantized activation block (48 bytes: 8x int32_t qs at offset 0 for int4 loads + float d)
+struct __align__(16) SmemQ8_1 {
+    int32_t qs[8]; // 32 packed int8_t -> two 16-byte int4 loads!
     float d;
-    int32_t qs[8]; // 32 packed int8_t
+    float _pad[3];
 };
 
 __global__ void embed_rmsnorm_bf16_kernel(
@@ -81,10 +82,12 @@ __global__ void rmsnorm_f32_kernel(
     const float* src = x + (size_t)r * dim;
     float* dst = out + (size_t)r * dim;
 
+    const int n4 = dim >> 2;
+    const float4* s4 = reinterpret_cast<const float4*>(src);
     float ss = 0.0f;
-    for (int c = tid; c < dim; c += blockDim.x) {
-        float v = src[c];
-        ss = fmaf(v, v, ss);
+    for (int i = tid; i < n4; i += blockDim.x) {
+        float4 v = s4[i];
+        ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
     }
     ss = warp_sum(ss);
     __shared__ float red[8];
@@ -97,8 +100,19 @@ __global__ void rmsnorm_f32_kernel(
     }
     __syncthreads();
     const float inv = red[0];
-    for (int c = tid; c < dim; c += blockDim.x) {
-        dst[c] = src[c] * inv * (w ? w[c] : 1.0f);
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    if (w) {
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        for (int i = tid; i < n4; i += blockDim.x) {
+            float4 v = s4[i];
+            float4 wv = w4[i];
+            d4[i] = make_float4(v.x * inv * wv.x, v.y * inv * wv.y, v.z * inv * wv.z, v.w * inv * wv.w);
+        }
+    } else {
+        for (int i = tid; i < n4; i += blockDim.x) {
+            float4 v = s4[i];
+            d4[i] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+        }
     }
 }
 
@@ -129,6 +143,239 @@ __global__ void quantize_q8_1_f32_kernel(
             dst[b].qs[lane >> 2] = qi | (q1 << 8) | (q2 << 16) | (q3 << 24);
         }
         if (lane == 0) dst[b].d = d;
+    }
+}
+
+// 128-bit int4 coalesced dot product on 16-byte-aligned SoA Q8_0 weights!
+// 2 lanes per 32-element block -> 16 blocks (512 weights) per loop iteration -> 1x LDG.128 + 4x __dp4a + 1x FMA per 16 weights!
+__device__ __forceinline__ float warp_dot_q8_0_soa(
+    const int8_t* __restrict__ w_qs_row,
+    const uint16_t* __restrict__ w_ds_row,
+    const SmemQ8_1* __restrict__ xq,
+    int32_t n_blocks,
+    int lane
+) {
+    const int sub_blk = lane >> 1; // 0..15
+    const int half_b = lane & 1;   // 0 (elems 0..15) or 1 (elems 16..31)
+    const int4* wq4 = reinterpret_cast<const int4*>(w_qs_row);
+    float acc = 0.0f;
+    for (int b0 = 0; b0 < n_blocks; b0 += 16) {
+        const int b = b0 + sub_blk;
+        if (b < n_blocks) {
+            const int4 w16 = wq4[b * 2 + half_b];
+            const int4 x16 = __ldg(reinterpret_cast<const int4*>(&xq[b].qs[half_b * 4]));
+            const uint16_t d_bits = w_ds_row[b];
+            __half dh;
+            *reinterpret_cast<uint16_t*>(&dh) = d_bits;
+            const float dw = __half2float(dh);
+            const float dx = __ldg(&xq[b].d);
+            int32_t dot = __dp4a(w16.x, x16.x, 0);
+            dot = __dp4a(w16.y, x16.y, dot);
+            dot = __dp4a(w16.z, x16.z, dot);
+            dot = __dp4a(w16.w, x16.w, dot);
+            acc = fmaf(dw * dx, (float)dot, acc);
+        }
+    }
+    return warp_sum(acc);
+}
+
+// 4-Row Weight-Reuse Tiled SoA Q8_0 GEMM for Prefill & Batched Speculative Verification!
+// Reads each 128-bit weight int4 ONCE and reuses it across 4 rows in registers -> 4x LESS HBM TRAFFIC!
+__device__ __forceinline__ void warp_dot_q8_0_soa_tile4(
+    const int8_t* __restrict__ w_qs_row,
+    const uint16_t* __restrict__ w_ds_row,
+    const SmemQ8_1* __restrict__ x_q8_1,
+    int32_t r0,
+    int32_t n_rows,
+    int32_t n_blocks,
+    int lane,
+    float (&acc)[4]
+) {
+    const int sub_blk = lane >> 1;
+    const int half_b = lane & 1;
+    const int4* wq4 = reinterpret_cast<const int4*>(w_qs_row);
+    acc[0] = 0.0f; acc[1] = 0.0f; acc[2] = 0.0f; acc[3] = 0.0f;
+    const int r_cnt = min(4, n_rows - r0);
+    for (int b0 = 0; b0 < n_blocks; b0 += 16) {
+        const int b = b0 + sub_blk;
+        if (b < n_blocks) {
+            const int4 w16 = wq4[b * 2 + half_b];
+            __half dh;
+            *reinterpret_cast<uint16_t*>(&dh) = w_ds_row[b];
+            const float dw = __half2float(dh);
+#pragma unroll
+            for (int ri = 0; ri < 4; ++ri) {
+                if (ri < r_cnt) {
+                    const SmemQ8_1* xq = x_q8_1 + (size_t)(r0 + ri) * n_blocks;
+                    const int4 x16 = __ldg(reinterpret_cast<const int4*>(&xq[b].qs[half_b * 4]));
+                    const float dx = __ldg(&xq[b].d);
+                    int32_t dot = __dp4a(w16.x, x16.x, 0);
+                    dot = __dp4a(w16.y, x16.y, dot);
+                    dot = __dp4a(w16.z, x16.z, dot);
+                    dot = __dp4a(w16.w, x16.w, dot);
+                    acc[ri] = fmaf(dw * dx, (float)dot, acc[ri]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int ri = 0; ri < 4; ++ri) {
+        if (ri < r_cnt) acc[ri] = warp_sum(acc[ri]);
+    }
+}
+
+__global__ void __launch_bounds__(64) q8_0_soa_gemm_preq_tile4_kernel(
+    const uint8_t* __restrict__ w_soa,
+    const SmemQ8_1* __restrict__ x_q8_1,
+    float* __restrict__ out,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r0 = blockIdx.y * 4;
+    const int o = blockIdx.x * 2 + warp;
+    if (o >= out_dim || r0 >= rows) return;
+
+    const int n_blocks = in_dim >> 5;
+    const int8_t* qs_base = reinterpret_cast<const int8_t*>(w_soa);
+    const uint16_t* ds_base = reinterpret_cast<const uint16_t*>(w_soa + (size_t)out_dim * in_dim);
+    float acc[4];
+    warp_dot_q8_0_soa_tile4(
+        qs_base + (size_t)o * in_dim,
+        ds_base + (size_t)o * n_blocks,
+        x_q8_1, r0, rows, n_blocks, lane, acc
+    );
+    if (lane == 0) {
+        const int r_cnt = min(4, rows - r0);
+        for (int ri = 0; ri < r_cnt; ++ri) {
+            out[(size_t)(r0 + ri) * out_dim + o] = acc[ri];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128) q8_0_soa_gemm_q6_preq_tile4_kernel(
+    const uint8_t* __restrict__ w0, float* __restrict__ out0, int32_t d0,
+    const uint8_t* __restrict__ w1, float* __restrict__ out1, int32_t d1,
+    const uint8_t* __restrict__ w2, float* __restrict__ out2, int32_t d2,
+    const uint8_t* __restrict__ w3, float* __restrict__ out3, int32_t d3,
+    const uint8_t* __restrict__ w4, float* __restrict__ out4, int32_t d4,
+    const uint8_t* __restrict__ w5, float* __restrict__ out5, int32_t d5,
+    const SmemQ8_1* __restrict__ x_q8_1,
+    int32_t rows,
+    int32_t in_dim
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r0 = blockIdx.y * 4;
+    const int g_o = blockIdx.x * 4 + warp;
+    const int total = d0 + d1 + d2 + d3 + d4 + d5;
+    if (g_o >= total || r0 >= rows) return;
+
+    const uint8_t* w_base;
+    float* dst_base;
+    int32_t local_o, d_cur;
+    if (g_o < d0) { w_base = w0; dst_base = out0; local_o = g_o; d_cur = d0; }
+    else if (g_o < d0 + d1) { w_base = w1; dst_base = out1; local_o = g_o - d0; d_cur = d1; }
+    else if (g_o < d0 + d1 + d2) { w_base = w2; dst_base = out2; local_o = g_o - d0 - d1; d_cur = d2; }
+    else if (g_o < d0 + d1 + d2 + d3) { w_base = w3; dst_base = out3; local_o = g_o - d0 - d1 - d2; d_cur = d3; }
+    else if (g_o < d0 + d1 + d2 + d3 + d4) { w_base = w4; dst_base = out4; local_o = g_o - d0 - d1 - d2 - d3; d_cur = d4; }
+    else { w_base = w5; dst_base = out5; local_o = g_o - d0 - d1 - d2 - d3 - d4; d_cur = d5; }
+
+    const int n_blocks = in_dim >> 5;
+    const int8_t* qs_base = reinterpret_cast<const int8_t*>(w_base);
+    const uint16_t* ds_base = reinterpret_cast<const uint16_t*>(w_base + (size_t)d_cur * in_dim);
+    float acc[4];
+    warp_dot_q8_0_soa_tile4(
+        qs_base + (size_t)local_o * in_dim,
+        ds_base + (size_t)local_o * n_blocks,
+        x_q8_1, r0, rows, n_blocks, lane, acc
+    );
+    if (lane == 0) {
+        const int r_cnt = min(4, rows - r0);
+        for (int ri = 0; ri < r_cnt; ++ri) {
+            dst_base[(size_t)(r0 + ri) * d_cur + local_o] = acc[ri];
+        }
+    }
+}
+
+// Zero-SMEM 128-bit int4 SoA Q8_0 GEMV/GEMM (2 warps/block -> saturates all 188 Blackwell SMs!)
+__global__ void __launch_bounds__(64) q8_0_soa_gemm_preq_kernel(
+    const uint8_t* __restrict__ w_soa,
+    const SmemQ8_1* __restrict__ x_q8_1,
+    float* __restrict__ out,
+    int32_t out_dim,
+    int32_t in_dim
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.y;
+    const int o = blockIdx.x * 2 + warp;
+    if (o >= out_dim) return;
+
+    const int n_blocks = in_dim >> 5;
+    const int8_t* qs_base = reinterpret_cast<const int8_t*>(w_soa);
+    const uint16_t* ds_base = reinterpret_cast<const uint16_t*>(w_soa + (size_t)out_dim * in_dim);
+    const float acc = warp_dot_q8_0_soa(
+        qs_base + (size_t)o * in_dim,
+        ds_base + (size_t)o * n_blocks,
+        x_q8_1 + (size_t)r * n_blocks,
+        n_blocks,
+        lane
+    );
+    if (lane == 0) {
+        out[(size_t)r * out_dim + o] = acc;
+    }
+}
+
+// Fused up-to-6-way 128-bit int4 SoA Q8_0 projection (e.g. Q+Rel+Gate+Sink+K+V = 8,600 rows in ONE Blackwell launch!)
+__global__ void __launch_bounds__(128) q8_0_soa_gemm_q6_preq_kernel(
+    const uint8_t* __restrict__ w0, float* __restrict__ out0, int32_t d0,
+    const uint8_t* __restrict__ w1, float* __restrict__ out1, int32_t d1,
+    const uint8_t* __restrict__ w2, float* __restrict__ out2, int32_t d2,
+    const uint8_t* __restrict__ w3, float* __restrict__ out3, int32_t d3,
+    const uint8_t* __restrict__ w4, float* __restrict__ out4, int32_t d4,
+    const uint8_t* __restrict__ w5, float* __restrict__ out5, int32_t d5,
+    const SmemQ8_1* __restrict__ x_q8_1,
+    int32_t in_dim
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.y;
+    const int g_o = blockIdx.x * 4 + warp;
+    const int total = d0 + d1 + d2 + d3 + d4 + d5;
+    if (g_o >= total) return;
+
+    const uint8_t* w_base;
+    float* dst_base;
+    int32_t local_o, d_cur;
+    if (g_o < d0) {
+        w_base = w0; dst_base = out0; local_o = g_o; d_cur = d0;
+    } else if (g_o < d0 + d1) {
+        w_base = w1; dst_base = out1; local_o = g_o - d0; d_cur = d1;
+    } else if (g_o < d0 + d1 + d2) {
+        w_base = w2; dst_base = out2; local_o = g_o - d0 - d1; d_cur = d2;
+    } else if (g_o < d0 + d1 + d2 + d3) {
+        w_base = w3; dst_base = out3; local_o = g_o - d0 - d1 - d2; d_cur = d3;
+    } else if (g_o < d0 + d1 + d2 + d3 + d4) {
+        w_base = w4; dst_base = out4; local_o = g_o - d0 - d1 - d2 - d3; d_cur = d4;
+    } else {
+        w_base = w5; dst_base = out5; local_o = g_o - d0 - d1 - d2 - d3 - d4; d_cur = d5;
+    }
+
+    const int n_blocks = in_dim >> 5;
+    const int8_t* qs_base = reinterpret_cast<const int8_t*>(w_base);
+    const uint16_t* ds_base = reinterpret_cast<const uint16_t*>(w_base + (size_t)d_cur * in_dim);
+    const float acc = warp_dot_q8_0_soa(
+        qs_base + (size_t)local_o * in_dim,
+        ds_base + (size_t)local_o * n_blocks,
+        x_q8_1 + (size_t)r * n_blocks,
+        n_blocks,
+        lane
+    );
+    if (lane == 0) {
+        dst_base[(size_t)r * d_cur + local_o] = acc;
     }
 }
 
@@ -354,15 +601,17 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_vec_kernel(
     }
 }
 
-// 1 warp per block (32 threads, zero SMEM, float4 __ldg!) -> saturates 128 SMs for router [128 x 2304]!
-__global__ void __launch_bounds__(32) f32_gemm_vec_kernel(
+// 4-warp Split-K F32 GEMV (128 threads x 128 blocks = 16,384 threads across 128 SMs for router [128 x 2304]!)
+__global__ void __launch_bounds__(128) f32_gemm_vec_kernel(
     const float* __restrict__ w_f32,
     const float* __restrict__ x,
     float* __restrict__ out,
     int32_t out_dim,
     int32_t in_dim
 ) {
-    const int lane = threadIdx.x & 31;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     const int r = blockIdx.y;
     const int o = blockIdx.x;
     if (o >= out_dim) return;
@@ -374,7 +623,7 @@ __global__ void __launch_bounds__(32) f32_gemm_vec_kernel(
         const float4* w4 = reinterpret_cast<const float4*>(w_row);
         const float4* x4 = reinterpret_cast<const float4*>(xp);
         const int n4 = in_dim >> 2;
-        for (int i = lane; i < n4; i += 32) {
+        for (int i = tid; i < n4; i += 128) {
             float4 wv = w4[i];
             float4 xv = __ldg(&x4[i]);
             acc = fmaf(wv.x, xv.x, acc);
@@ -383,11 +632,14 @@ __global__ void __launch_bounds__(32) f32_gemm_vec_kernel(
             acc = fmaf(wv.w, xv.w, acc);
         }
     } else {
-        for (int c = lane; c < in_dim; c += 32) acc = fmaf(w_row[c], __ldg(&xp[c]), acc);
+        for (int c = tid; c < in_dim; c += 128) acc = fmaf(w_row[c], __ldg(&xp[c]), acc);
     }
     acc = warp_sum(acc);
-    if (lane == 0) {
-        out[(size_t)r * out_dim + o] = acc;
+    __shared__ float sm[4];
+    if (lane == 0) sm[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        out[(size_t)r * out_dim + o] = sm[0] + sm[1] + sm[2] + sm[3];
     }
 }
 
@@ -451,6 +703,66 @@ int32_t kiln_quantize_q8_1_f32(
     if (rows <= 0 || in_dim <= 0) return 0;
     quantize_q8_1_f32_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(
         x_f32, (SmemQ8_1*)x_q8_1, in_dim);
+    return (int32_t)cudaGetLastError();
+}
+
+int32_t kiln_q8_0_soa_gemm_preq_f32(
+    const void* w_q8_soa,
+    const void* x_q8_1,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+) {
+    if (rows <= 0 || out_dim <= 0) return 0;
+    if (rows >= 2) {
+        dim3 grid((out_dim + 1) / 2, (rows + 3) / 4);
+        q8_0_soa_gemm_preq_tile4_kernel<<<grid, 64, 0, (cudaStream_t)stream>>>(
+            (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
+        return (int32_t)cudaGetLastError();
+    }
+    dim3 grid((out_dim + 1) / 2, rows);
+    q8_0_soa_gemm_preq_kernel<<<grid, 64, 0, (cudaStream_t)stream>>>(
+        (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, out_dim, in_dim);
+    return (int32_t)cudaGetLastError();
+}
+
+int32_t kiln_q8_0_soa_gemm_q6_preq_f32(
+    const void* w0, float* out0, int32_t d0,
+    const void* w1, float* out1, int32_t d1,
+    const void* w2, float* out2, int32_t d2,
+    const void* w3, float* out3, int32_t d3,
+    const void* w4, float* out4, int32_t d4,
+    const void* w5, float* out5, int32_t d5,
+    const void* x_q8_1,
+    int32_t rows,
+    int32_t in_dim,
+    void* stream
+) {
+    int32_t total = d0 + d1 + d2 + d3 + d4 + d5;
+    if (rows <= 0 || total <= 0) return 0;
+    if (rows >= 2) {
+        dim3 grid((total + 3) / 4, (rows + 3) / 4);
+        q8_0_soa_gemm_q6_preq_tile4_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+            (const uint8_t*)w0, out0, d0,
+            (const uint8_t*)w1, out1, d1,
+            (const uint8_t*)w2, out2, d2,
+            (const uint8_t*)w3, out3, d3,
+            (const uint8_t*)w4, out4, d4,
+            (const uint8_t*)w5, out5, d5,
+            (const SmemQ8_1*)x_q8_1, rows, in_dim);
+        return (int32_t)cudaGetLastError();
+    }
+    dim3 grid((total + 3) / 4, rows);
+    q8_0_soa_gemm_q6_preq_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        (const uint8_t*)w0, out0, d0,
+        (const uint8_t*)w1, out1, d1,
+        (const uint8_t*)w2, out2, d2,
+        (const uint8_t*)w3, out3, d3,
+        (const uint8_t*)w4, out4, d4,
+        (const uint8_t*)w5, out5, d5,
+        (const SmemQ8_1*)x_q8_1, in_dim);
     return (int32_t)cudaGetLastError();
 }
 
@@ -525,7 +837,7 @@ int32_t kiln_f32_gemm_f32(
 ) {
     if (rows <= 0 || out_dim <= 0) return 0;
     dim3 grid(out_dim, rows);
-    f32_gemm_vec_kernel<<<grid, 32, 0, (cudaStream_t)stream>>>(
+    f32_gemm_vec_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
         w_f32, x_f32, out_f32, out_dim, in_dim);
     return (int32_t)cudaGetLastError();
 }

@@ -86,6 +86,10 @@ pub mod ffi {
         pub fn kiln_graph_end_capture(stream: *mut c_void, out_exec: *mut *mut c_void) -> i32;
         pub fn kiln_graph_launch(exec: *mut c_void, stream: *mut c_void) -> i32;
         pub fn kiln_graph_destroy(exec: *mut c_void) -> i32;
+        pub fn kiln_cuda_event_create(out_event: *mut *mut c_void) -> i32;
+        pub fn kiln_cuda_event_destroy(event: *mut c_void) -> i32;
+        pub fn kiln_cuda_event_record(event: *mut c_void, stream: *mut c_void) -> i32;
+        pub fn kiln_cuda_event_elapsed_ms(out_ms: *mut f32, start_event: *mut c_void, end_event: *mut c_void) -> i32;
         pub fn kiln_contrastive_blend_f32(dst_logits: *mut f32, early_logits: *const f32, n: i32, alpha: f32, stream: *mut c_void) -> i32;
 
         // Dense & Embedding
@@ -120,6 +124,27 @@ pub mod ffi {
         pub fn kiln_quantize_q8_1_f32(
             x_f32: *const f32,
             x_q8_1: *mut c_void,
+            rows: i32,
+            in_dim: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_q8_0_soa_gemm_preq_f32(
+            w_q8_soa: *const c_void,
+            x_q8_1: *const c_void,
+            out_f32: *mut f32,
+            rows: i32,
+            out_dim: i32,
+            in_dim: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_q8_0_soa_gemm_q6_preq_f32(
+            w0: *const c_void, out0: *mut f32, d0: i32,
+            w1: *const c_void, out1: *mut f32, d1: i32,
+            w2: *const c_void, out2: *mut f32, d2: i32,
+            w3: *const c_void, out3: *mut f32, d3: i32,
+            w4: *const c_void, out4: *mut f32, d4: i32,
+            w5: *const c_void, out5: *mut f32, d5: i32,
+            x_q8_1: *const c_void,
             rows: i32,
             in_dim: i32,
             stream: *mut c_void,
@@ -206,6 +231,55 @@ pub mod ffi {
             rank: i32,
             stream: *mut c_void,
         ) -> i32;
+        pub fn kiln_ctrl_pair_norm_3x(
+            dest_base: *const f32,
+            dest_is_distinct: i32,
+            msg_base: *const f32,
+            pair_out_3x: *mut f32,
+            rows: i32,
+            dim: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_ctrl_down_bf16(
+            down0: *const u16,
+            down1: *const u16,
+            down2: *const u16,
+            pair_in: *const f32,
+            z_out: *mut f32,
+            n_slots: i32,
+            rows: i32,
+            rank: i32,
+            in_dim: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_ctrl_gfb_3x_bf16(
+            dest_base: *const f32,
+            dest_is_distinct: i32,
+            msg_base: *const f32,
+            z_3x: *const f32,
+            g0: *const u16, f0: *const u16,
+            g1: *const u16, f1: *const u16,
+            g2: *const u16, f2: *const u16,
+            out_3x: *mut f32,
+            rows: i32,
+            dim: i32,
+            rank: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_rmsnorm_multi_f32(
+            x_base: *const f32,
+            w0: *const f32,
+            w1: *const f32,
+            w2: *const f32,
+            out_base: *mut f32,
+            q8_1_out_base: *mut c_void,
+            n_slots: i32,
+            rows: i32,
+            dim: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
         pub fn kiln_attn_prep_and_store(
             yq: *const f32,
             yr: *const f32,
@@ -248,6 +322,52 @@ pub mod ffi {
             dim: i32,
             stream: *mut c_void,
         ) -> i32;
+        pub fn kiln_attnres_rmsnorm_q8_1row(
+            state_ptrs_host: *const *const f32,
+            n_states: i32,
+            queries: *const f32,
+            n_queries: i32,
+            w0: *const f32,
+            w1: *const f32,
+            w2: *const f32,
+            q8_1_out_base: *mut c_void,
+            dim: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_loop_pre_ctrl_1row(
+            bank0: *const f32,
+            bank1: *const f32,
+            msg_query: *const f32,
+            state_ptrs_host: *const *const f32,
+            n_states: i32,
+            attn_res_query: *const f32,
+            n_in: i32,
+            msgs_out: *mut f32,
+            mix_out: *mut f32,
+            pair_out_3x: *mut f32,
+            dim: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn kiln_post_conv_attnres_rmsnorm_1row(
+            x: *const f32,
+            taps: *const f32,
+            ring: *mut f32,
+            resid_add: *const f32,
+            pos: *const i32,
+            resid_out: *mut f32,
+            prior_block_ptrs_host: *const *const f32,
+            n_prior_blocks: i32,
+            res_query: *const f32,
+            norm_w: *const f32,
+            msg3_for_pair: *const f32,
+            pair_out: *mut f32,
+            final_out: *mut f32,
+            dim: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
         pub fn kiln_logit_softcap_f32(logits: *mut f32, n: i32, cap: f32, stream: *mut c_void) -> i32;
 
         // Attention & Cross-Loop ResidualQuant
@@ -264,6 +384,8 @@ pub mod ffi {
             swa_cap: i32,
             window: i32,
             out: *mut f32,
+            out_q8_1: *mut c_void,
+            splitk_scratch: *mut f32,
             stream: *mut c_void,
         ) -> i32;
         pub fn kiln_paged_full_attn_f32(
@@ -283,6 +405,8 @@ pub mod ffi {
             anchor_visit_idx: i32,
             res_slot_idx: i32,
             out: *mut f32,
+            out_q8_1: *mut c_void,
+            splitk_scratch: *mut f32,
             stream: *mut c_void,
         ) -> i32;
         pub fn kiln_residual_compact_page(
@@ -312,6 +436,7 @@ pub mod ffi {
             expert_ptrs: *const u64,
             scratch_gu: *mut f32,
             out_f32: *mut f32,
+            scratch_q8_1: *mut c_void,
             rows: i32,
             n_embd: i32,
             n_ff: i32,
@@ -761,6 +886,8 @@ mod tests {
                 5, // anchor_visit_idx = L11 pass 2
                 0, // res_slot_idx = 0
                 out_exact_dev.as_mut_ptr() as *mut f32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 stream.raw(),
             )
         })
@@ -786,6 +913,8 @@ mod tests {
                 5,
                 0,
                 out_res2_dev.as_mut_ptr() as *mut f32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 stream.raw(),
             )
         })

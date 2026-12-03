@@ -229,12 +229,18 @@ async fn main() -> Result<()> {
             let mut generated = Vec::with_capacity(max_tokens);
             let mut next_id = sample_token(&logits, temperature);
             let t_dec = std::time::Instant::now();
+            let mut t_steady = None;
+            let mut capture_ms = 0.0f64;
             for step in 0..max_tokens {
                 generated.push(next_id);
                 if next_id == tok.eos_token_id {
                     break;
                 }
                 if step + 1 < max_tokens {
+                    if step == 1 && t_steady.is_none() {
+                        capture_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+                        t_steady = Some(std::time::Instant::now());
+                    }
                     if temperature <= 0.0 {
                         next_id = exec.decode_step_greedy_graph(
                             next_id,
@@ -268,11 +274,18 @@ async fn main() -> Result<()> {
                 }
             }
             let dec_s = t_dec.elapsed().as_secs_f64();
+            let steady_toks = generated.len().saturating_sub(2);
+            let steady_tps = t_steady
+                .map(|ts| steady_toks as f64 / ts.elapsed().as_secs_f64().max(1e-6))
+                .unwrap_or(generated.len() as f64 / dec_s.max(1e-6));
             let text = tok.decode(&generated, false);
             println!(
-                "Generated {} tok (prefill {:.1} ms, decode {:.1} tok/s, cuda_graphs: {} cap / {} replay): {}",
+                "Generated {} tok (prefill {:.1} ms, capture {:.1} ms, steady {:.1} tok/s [{:.2} ms/tok], overall {:.1} tok/s, cuda_graphs: {} cap / {} replay): {}",
                 generated.len(),
                 prefill_ms,
+                capture_ms,
+                steady_tps,
+                1000.0 / steady_tps.max(1e-6),
                 generated.len() as f64 / dec_s.max(1e-6),
                 exec.graph_captures,
                 exec.graph_replays,
