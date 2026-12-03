@@ -2,7 +2,7 @@
 //! command / code classifiers for Kiln's native in-loop TIR kernel.
 //!
 //! Security invariants:
-//! - Tier 0 (`python_calc`, `calc`, `tax_lookup`, `ctx_grep`, `ctx_lines`, `ctx_info`)
+//! - Tier 0 (`python_calc`, `calc`, `ctx_grep`, `ctx_lines`, `ctx_info`)
 //!   is stateless/public and safe for remote callers.
 //! - Tier 1 (`fs_inspect`, `kb_recall`, `sys_probe`, `fork_think`, `sandbox_*`, and
 //!   read-only interception of outer tools) STRICTLY requires ALL THREE locks:

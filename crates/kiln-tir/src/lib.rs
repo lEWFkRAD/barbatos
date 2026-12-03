@@ -19,7 +19,7 @@ pub use security::{
     AuthDecision, AuthDenyReason, ReadOnlyRpc, TirSecurityGate,
 };
 pub use tier0::{
-    extract_calc_arg, tax_lookup, CtxInfo, Tier0Engine, Tier0Result, DEFAULT_PYTHON_CALC_TIMEOUT,
+    extract_calc_arg, CtxInfo, Tier0Engine, Tier0Result, DEFAULT_PYTHON_CALC_TIMEOUT,
     DEFAULT_TIER0_MAX_OUTPUT_CHARS,
 };
 pub use worker_client::{
@@ -574,23 +574,6 @@ normal_line=hello_world
         assert_eq!(ci_hits[0].0, 2);
     }
 
-    #[test]
-    fn tier0_tax_lookup_topics_and_aliases() {
-        let list = tax_lookup("list");
-        let arr = list.as_array().unwrap();
-        assert!(arr.iter().any(|v| v == "1031"));
-        assert!(arr.iter().any(|v| v == "brackets_2026"));
-
-        let sec1031 = tax_lookup("1031");
-        assert!(sec1031["title"].as_str().unwrap().contains("1031"));
-
-        let alias = tax_lookup("scorp");
-        assert!(alias["title"].as_str().unwrap().contains("1367"));
-
-        let unknown = tax_lookup("nonexistent_rule_xyz");
-        assert!(unknown.get("error").is_some());
-    }
-
     #[tokio::test]
     async fn tier0_python_calc_executes_math_blocks_fs_and_enforces_timeout() {
         let eng = Tier0Engine::new("line1 alpha\nline2 beta 42\nline3 gamma")
@@ -657,10 +640,10 @@ normal_line=hello_world
         assert_eq!(calls2[0].arguments["code"], "2+2");
 
         // Bare standalone JSON tool call
-        let calls3 = det.feed("{\"name\": \"tax_lookup\", \"arguments\": {\"topic\": \"1031\"}}");
+        let calls3 = det.feed("{\"name\": \"ctx_grep\", \"arguments\": {\"pattern\": \"alpha\"}}");
         assert_eq!(calls3.len(), 1);
-        assert_eq!(calls3[0].name, "tax_lookup");
-        assert_eq!(calls3[0].arguments["topic"], "1031");
+        assert_eq!(calls3[0].name, "ctx_grep");
+        assert_eq!(calls3[0].arguments["pattern"], "alpha");
     }
 
     #[test]
@@ -798,8 +781,8 @@ normal_line=hello_world
         ));
         assert!(matches!(
             unauth_fsm.decide(&ToolCall {
-                name: "tax_lookup".into(),
-                arguments: json!({"topic": "1031"}),
+                name: "ctx_info".into(),
+                arguments: json!({}),
                 raw_payload: String::new(),
             }),
             TirDispatchDecision::InterceptTier0 { .. }
@@ -1192,12 +1175,6 @@ normal_line=hello_world
         assert!(r_grep.ok);
         assert!(r_grep.output.contains("3: gamma 200"));
 
-        let r_tax = eng
-            .execute("tax_lookup", &json!({"topic": "brackets_2026"}))
-            .await;
-        assert!(r_tax.ok);
-        assert!(r_tax.output.contains("32200"));
-
         let r_calc = eng
             .execute("python_calc", &json!({"code": "sum(range(1, 11))"}))
             .await;
@@ -1209,11 +1186,11 @@ normal_line=hello_world
     fn streaming_detector_ignores_non_tool_json_and_handles_args_first() {
         let mut det = ToolCallDetector::new();
         let calls = det.feed(
-            "User object {\"name\": \"Alice\", \"age\": 30} then {\"args\": {\"topic\": \"qbi\"}, \"name\": \"tax_lookup\"}",
+            "User object {\"name\": \"Alice\", \"age\": 30} then {\"args\": {\"pattern\": \"beta\"}, \"name\": \"ctx_grep\"}",
         );
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "tax_lookup");
-        assert_eq!(calls[0].arguments["topic"], "qbi");
+        assert_eq!(calls[0].name, "ctx_grep");
+        assert_eq!(calls[0].arguments["pattern"], "beta");
     }
 
     #[tokio::test]

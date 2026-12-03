@@ -10,9 +10,9 @@
 | **`kiln-cuda-sys`** | `crates/kiln-cuda-sys/` | `build.rs` invoking `nvcc -arch=sm_120 -O3` + safe RAII `CudaStream`, `DeviceBuf`, `PinnedBuf`, and FFI wrappers. |
 | **`kiln-loader`** | `crates/kiln-loader/` | Pluggable `ModelPack` trait, byte-exact `BASALTMF` v2 (`.basalt`) container reader with SHA-256 verification, GPT-2 byte-level BPE tokenizer, and Inkling 2 chat template renderer. |
 | **`kiln-kv`** | `crates/kiln-kv/` | Split-State Paged CoW KV Manager: fixed ~100 MiB/slot Micro-State Pool (40 SWA rings + 4 conv rings) + 16-tok Paged CoW Full-Attention KV (8 full visits: `256 KiB Fp8Exact -> 164 KiB LoopResidualInt2 -> 128 KiB LoopAnchorShared`) + Radix Prefix Tree + 3-tier GPU/RAM/NVMe (`4 KiB`-aligned) mover. |
-| **`kiln-tir`** | `crates/kiln-tir/` | Native in-loop TIR FSM, triple-locked loopback/HMAC security gate, read-only vs. mutating classifier, secret redactor, native Tier-0 (`ctx_grep`/`ctx_lines`/`tax_lookup`/`python_calc`), async `0600` Unix-socket `tir_worker.py` client, and Modesty `TirEventParser` telemetry markers. |
+| **`kiln-tir`** | `crates/kiln-tir/` | Native in-loop TIR FSM, triple-locked loopback/HMAC security gate, read-only vs. mutating classifier, secret redactor, native Tier-0 (`ctx_grep`/`ctx_lines`/`python_calc`), async `0600` Unix-socket `tir_worker.py` client, and Modesty `TirEventParser` telemetry markers. |
 | **`kiln-rsi`** | `crates/kiln-rsi/` | Zero-restart Surgical MoE Expert Delta Overlay Engine: exact Inkling 2 NVFP4 (`4,478,992` B) & Q8_0 (`8,460,288` B) quantizers, `KILNRSI1` & `manifest.json` bundle loaders, lock-free `[24][128]` GPU pointer table overlays, live Shadow A/B routing (`X-Kiln-Overlay`), atomic promote/rollback, and refcounted VRAM reclamation. |
-| **`kiln-core`** | `crates/kiln-core/` | 48-visit `Inkling2Executor`, `Dflash2Weights` loader, `CorpusNgramDrafter`, `LoopScheduleMode`, and unified `KilnEngine` runtime. |
+| **`kiln-core`** | `crates/kiln-core/` | 48-visit `Inkling2Executor`, `Dflash2Weights` loader, `LoopScheduleMode`, and unified `KilnEngine` runtime. |
 | **`kiln-server`** | `crates/kiln-server/` | Drop-in Modesty/OpenAI Axum HTTP/SSE server (`/v1/health`, `/v1/status`, `/v1/models`, `/v1/chat/completions`, `/v1/kv/telemetry`, `/v1/rsi/overlays/*`) + `kiln inspect|generate|serve` CLI. |
 
 ## Quickstart
