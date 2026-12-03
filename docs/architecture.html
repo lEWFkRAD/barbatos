@@ -932,7 +932,7 @@
           <div class="pillar-icon" style="background: var(--violet-soft); color: var(--violet);">DF2</div>
           <h3>Batched DFlash2 Block Speculation</h3>
           <p>
-            Runs a 5-layer GPU diffusion drafter with a 32K-token SoA <code>Q8_0</code> shortlist head and rank-256 bilinear selector in <strong>1.05 ms</strong>—and automatically batches <strong>c=2..4</strong> users (`2×8`, `3×5`, `4×4`) into a single 16-row verify graph.
+            Runs a 5-layer GPU diffusion drafter with a 32K-token SoA <code>Q8_0</code> shortlist head, 16-warp Split-K FP16×4 attention, and rank-256 bilinear selector in <strong>0.96–1.24 ms</strong> (even at 1.7K context)—and pipelines <strong>c=2..4</strong> users (`2×8`, `3×5`, `4×4`) into a single 16-row verify graph with one stream sync.
           </p>
           <div class="vs-line">c=2 throughput: <span>192 tok/s plain</span> → <span>346.6 tok/s batched DF2</span></div>
         </div>
@@ -997,7 +997,7 @@
           <button class="stage-btn" data-stage="df2" style="--stage-color: var(--violet);">
             <div class="stage-tag">Parallel Drafter</div>
             <div class="stage-name">DFlash2 Block-8</div>
-            <div class="stage-meta">5 Layers · 1.05 ms Graph</div>
+            <div class="stage-meta">5 Layers · 0.96 ms Graph</div>
           </button>
         </div>
 
@@ -1160,12 +1160,12 @@
               <div class="bar-track"><div class="bar-fill" style="width:42.5%; background: var(--teal);"></div></div>
             </div>
             <div class="bar-item">
-              <div class="bar-head"><span>HTTP SSE + DFlash2 Block-8 (128 tok)</span><span>291.6 tok/s (6.2×)</span></div>
-              <div class="bar-track"><div class="bar-fill" style="width:81%; background: var(--amber);"></div></div>
+              <div class="bar-head"><span>HTTP SSE + DFlash2 Block-8 (128 tok)</span><span>311.4 tok/s (6.6×)</span></div>
+              <div class="bar-track"><div class="bar-fill" style="width:86.5%; background: var(--amber);"></div></div>
             </div>
             <div class="bar-item">
-              <div class="bar-head"><span>Live Non-Stream Chat (verify_e2e)</span><span>312.5 tok/s (6.7×)</span></div>
-              <div class="bar-track"><div class="bar-fill" style="width:86.8%; background: linear-gradient(90deg, var(--amber), var(--ember));"></div></div>
+              <div class="bar-head"><span>Live Non-Stream Chat (verify_e2e)</span><span>316.7 tok/s (6.8×)</span></div>
+              <div class="bar-track"><div class="bar-fill" style="width:88%; background: linear-gradient(90deg, var(--amber), var(--ember));"></div></div>
             </div>
             <div class="bar-item">
               <div class="bar-head"><span>CLI Steady DFlash2 (Code / Math)</span><span>360.0 tok/s (7.7×)</span></div>
@@ -1179,10 +1179,10 @@
           <p style="font-size:13px; color:var(--text-muted);">Gray = initial staging baseline (exhausted pool at c=8/16). Color = final Kiln.</p>
           <div class="bar-group">
             <div class="bar-item">
-              <div class="bar-head"><span>c = 1 (DFlash2 Block-8)</span><span>180.2 → <strong style="color:var(--ember)">291.6 tok/s</strong></span></div>
+              <div class="bar-head"><span>c = 1 (DFlash2 Block-8)</span><span>180.2 → <strong style="color:var(--ember)">311.4 tok/s</strong></span></div>
               <div class="dual-bars">
                 <div class="bar-track"><div class="bar-fill" style="width:32.9%; background: rgba(255,255,255,0.2);"></div></div>
-                <div class="bar-track"><div class="bar-fill" style="width:53.2%; background: var(--ember);"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:56.8%; background: var(--ember);"></div></div>
               </div>
             </div>
             <div class="bar-item">
@@ -1200,10 +1200,10 @@
               </div>
             </div>
             <div class="bar-item">
-              <div class="bar-head"><span>c = 8 (Continuous Batch)</span><span>90.5* → <strong style="color:var(--teal)">391.4 tok/s</strong> (4.3×)</span></div>
+              <div class="bar-head"><span>c = 8 (Continuous Batch)</span><span>90.5* → <strong style="color:var(--teal)">401.2 tok/s</strong> (4.4×)</span></div>
               <div class="dual-bars">
                 <div class="bar-track"><div class="bar-fill" style="width:16.5%; background: rgba(251,113,133,0.45);"></div></div>
-                <div class="bar-track"><div class="bar-fill" style="width:71.4%; background: var(--teal);"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:73.2%; background: var(--teal);"></div></div>
               </div>
             </div>
             <div class="bar-item">
@@ -1491,18 +1491,18 @@
     },
     df2: {
       title: "5-Layer GPU DFlash2 Block-8 Diffusion Drafter",
-      badge: "1.05 MS CUDA GRAPH",
+      badge: "0.96 MS CUDA GRAPH",
       badgeBg: "var(--violet-soft)",
       badgeColor: "var(--violet)",
-      desc: "A dedicated 5-layer non-causal sliding-window diffusion drafter conditioned on the 4 captured target taps [5, 23, 41, 48]. Proposes up to 7 next tokens in parallel in ~1.05 ms with exact greedy verification.",
+      desc: "A dedicated 5-layer non-causal sliding-window diffusion drafter conditioned on the 4 captured target taps [5, 23, 41, 48], with 16-warp Split-K FP16×4 attention. Proposes up to 7 next tokens in parallel in 0.96 ms (1.24 ms at 1.7K ctx) with exact greedy verification.",
       bullets: [
         "Projects concatenated [4 × 2304] target taps into per-slot NeoX-RoPE FP16 KV rings (0.02 ms commit per step).",
-        "Runs 5 layers of group-16 dynamic conv2 + tile-8 SoA Q8_0 GEMMs + fused SwiGLU + in-register FlashAttention in 1 CUDA Graph.",
+        "Runs 5 layers of group-16 dynamic conv2 + tile-8 SoA Q8_0 GEMMs + fused SwiGLU + 16-warp Split-K FP16×4 FlashAttention in 1 CUDA Graph.",
         "32,768-token SoA Q8_0 shortlist head (79 MiB, 11.7× smaller than full BF16 head) + Top-16 calibrated tail LSE + rank-256 bilinear selector.",
-        "Per-slot KV rings enable Batched DFlash2 at c=2..4 (2×8, 3×5, 4×4) verified in a single 16-row target CUDA Graph!"
+        "Pipelined draft_block_many (1 sync) powers Batched DFlash2 at c=2..4 (2×8, 3×5, 4×4) verified in a single 16-row target CUDA Graph!"
       ],
       specs: [
-        ["Draft Latency", "1.03 – 1.15 ms (1 Graph)"],
+        ["Draft Latency", "0.96 – 1.24 ms (1 Graph)"],
         ["Context Commit", "0.02 ms async on stream"],
         ["Mean Accept (code)", "+4.29 to +5.18 / 7 drafts"],
         ["Solo / c=2 Speed", "360 tok/s / 346.6 tok/s"]
@@ -1639,60 +1639,60 @@
   const SCHED = {
     1: {
       title: "Solo DFlash2 Block-8 Speculative Decoding",
-      pill: "1 SEQ × 8 ROWS · 15.0 ms VERIFY",
-      desc: "Single-user interactive turns bypass the batch queue entirely: DFlash2 drafts 7 tokens in 1.05 ms, the target model verifies all 8 rows in one 15 ms CUDA Graph, accepting +4.29 drafts on average (5.29 tok/step).",
+      pill: "1 SEQ × 8 ROWS · 14.2 ms VERIFY",
+      desc: "Single-user interactive turns bypass the batch queue entirely: DFlash2 drafts 7 tokens in 0.96 ms, the target model verifies all 8 rows in one 14.2–14.6 ms CUDA Graph, accepting +4.29 drafts on average (5.29 tok/step).",
       lanes: Array.from({length: 16}, (_, i) => i === 0 ? ["anchor", "S0", "anc"] : i < 8 ? ["draft", "S0", "d" + i] : ["", "—", "idle"]),
       stats: [
-        ["291.6 tok/s", "HTTP SSE (360 steady CLI)", "var(--ember)"],
-        ["292.1 tok/s", "Per-User Throughput", "var(--amber)"],
-        ["36.0 ms", "TTFT p50 / p95", "var(--teal)"],
+        ["311.4 tok/s", "HTTP SSE (360 steady CLI)", "var(--ember)"],
+        ["311.8 tok/s", "Per-User Throughput", "var(--amber)"],
+        ["34.6 ms", "TTFT p50 / p95", "var(--teal)"],
         ["5.29 tok/step", "Mean Accepted (acc=+4.29)", "var(--violet)"]
       ]
     },
     2: {
       title: "Batched DFlash2 — 2 Sequences × Block-8 (16 Rows)",
       pill: "2 SEQS × 8 ROWS = 16 ROWS · 1 GRAPH",
-      desc: "Closes the classic c=2 batching dip! Both sequences draft 7 tokens from their own DFlash2 KV rings and verify all 16 rows together in ONE 22 ms CUDA Graph—averaging 10.17 accepted tokens per step (+81% over plain c=2).",
+      desc: "Closes the classic c=2 batching dip! Both sequences draft 7 tokens via pipelined draft_block_many (1 sync) and verify all 16 rows together in ONE CUDA Graph—averaging 191.4 tok/s per user (+85% over plain c=2).",
       lanes: Array.from({length: 16}, (_, i) => {
         const s = i < 8 ? 0 : 1, k = i % 8;
         return k === 0 ? ["anchor", "S" + s, "anc"] : ["draft", "S" + s, "d" + k];
       }),
       stats: [
         ["346.6 tok/s", "Aggregate (+4.33× vs base)", "var(--violet)"],
-        ["189.6 tok/s", "Per-User Throughput", "var(--ember)"],
-        ["52.1 / 69.0 ms", "TTFT p50 / p95", "var(--teal)"],
-        ["10.17 tok/step", "Avg Accepted Across 2 Seqs", "var(--cyan)"]
+        ["191.4 tok/s", "Per-User Throughput", "var(--ember)"],
+        ["50.6 / 67.0 ms", "TTFT p50 / p95", "var(--teal)"],
+        ["9.95 tok/step", "Avg Accepted Across 2 Seqs", "var(--cyan)"]
       ]
     },
     3: {
       title: "Batched DFlash2 — 3 Sequences × Block-5 (15 Rows)",
       pill: "3 SEQS × 5 ROWS = 15 ROWS · 1 GRAPH",
-      desc: "Each of the 3 concurrent turns drafts 4 tokens and shares one 15-row target CUDA Graph with race-free intra-sequence conv lookback—lifting per-user speed by +44% over plain continuous batching.",
+      desc: "Each of the 3 concurrent turns drafts 4 tokens via pipelined single-sync drafting and shares one 15-row target CUDA Graph with race-free intra-sequence conv lookback—lifting per-user speed to 126.7 tok/s.",
       lanes: Array.from({length: 16}, (_, i) => {
         if (i >= 15) return ["", "—", "idle"];
         const s = Math.floor(i / 5), k = i % 5;
         return k === 0 ? ["anchor", "S" + s, "anc"] : ["draft", "S" + s, "d" + k];
       }),
       stats: [
-        ["278.9 tok/s", "Aggregate Throughput", "var(--violet)"],
-        ["123.0 tok/s", "Per-User (+44% vs plain)", "var(--ember)"],
-        ["73.2 / 104.6 ms", "TTFT p50 / p95", "var(--teal)"],
-        ["8.69 tok/step", "Avg Accepted Across 3 Seqs", "var(--cyan)"]
+        ["285.7 tok/s", "Aggregate Throughput", "var(--violet)"],
+        ["126.7 tok/s", "Per-User (+42% vs plain)", "var(--ember)"],
+        ["66.2 / 96.6 ms", "TTFT p50 / p95", "var(--teal)"],
+        ["7.95 tok/step", "Avg Accepted Across 3 Seqs", "var(--cyan)"]
       ]
     },
     4: {
       title: "Batched DFlash2 — 4 Sequences × Block-4 (16 Rows)",
       pill: "4 SEQS × 4 ROWS = 16 ROWS · 1 GRAPH",
-      desc: "Four independent sequences each propose 3 speculative drafts, filling all 16 GPU rows in one pass—averaging 9.98 tokens/step and ~99 tok/s per concurrent user.",
+      desc: "Four independent sequences each propose 3 speculative drafts in a single pipelined sync, filling all 16 GPU rows in one pass—breaking 101+ tok/s per concurrent user.",
       lanes: Array.from({length: 16}, (_, i) => {
         const s = Math.floor(i / 4), k = i % 4;
         return k === 0 ? ["anchor", "S" + s, "anc"] : ["draft", "S" + s, "d" + k];
       }),
       stats: [
-        ["340.7 tok/s", "Aggregate (4.47× vs base)", "var(--amber)"],
-        ["98.9 tok/s", "Per-User (+31% vs plain)", "var(--ember)"],
-        ["88.9 / 140.4 ms", "TTFT p50 / p95", "var(--teal)"],
-        ["9.98 tok/step", "Avg Accepted Across 4 Seqs", "var(--cyan)"]
+        ["338.1 tok/s", "Aggregate (4.44× vs base)", "var(--amber)"],
+        ["101.3 tok/s", "Per-User (+32% vs plain)", "var(--ember)"],
+        ["82.9 / 129.1 ms", "TTFT p50 / p95", "var(--teal)"],
+        ["9.18 tok/step", "Avg Accepted Across 4 Seqs", "var(--cyan)"]
       ]
     },
     8: {
@@ -1701,10 +1701,10 @@
       desc: "At c ≥ 5, independent tokens already saturate the 8-row weight-reuse tiles with 100% acceptance and zero draft overhead. Burst-prefill priority drains all 8 prompts quickly and locks them into 128 synchronized steps.",
       lanes: Array.from({length: 16}, (_, i) => i < 8 ? ["batch", "S" + i, "tok"] : ["", "—", "idle"]),
       stats: [
-        ["391.4 tok/s", "Aggregate (4.32× vs base)", "var(--teal)"],
-        ["50.6 tok/s", "Per-User Throughput", "var(--cyan)"],
-        ["166.5 / 286 ms", "TTFT p50 / p95", "var(--amber)"],
-        ["7.66 / 8.0", "95.8% Batch Fill Efficiency", "var(--ember)"]
+        ["401.2 tok/s", "Aggregate (4.43× vs base)", "var(--teal)"],
+        ["51.9 tok/s", "Per-User Throughput", "var(--cyan)"],
+        ["151.4 / 294 ms", "TTFT p50 / p95", "var(--amber)"],
+        ["7.64 / 8.0", "95.5% Batch Fill Efficiency", "var(--ember)"]
       ]
     },
     16: {

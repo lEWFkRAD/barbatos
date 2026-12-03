@@ -581,16 +581,13 @@ impl KilnEngine {
                             ..
                         } = *gpu;
                         let df = dflash2.as_mut().unwrap();
-                        for p in &batch {
-                            let n_d = max_d.min(p.rem_tokens);
-                            let d = df.draft_block(
-                                p.micro_idx,
-                                p.token,
-                                p.pos,
-                                n_d,
-                                &exec.weights,
-                                &exec.stream,
-                            )?;
+                        let draft_reqs: Vec<(usize, u32, usize, usize)> = batch
+                            .iter()
+                            .map(|p| (p.micro_idx, p.token, p.pos, max_d.min(p.rem_tokens)))
+                            .collect();
+                        let batch_drafts =
+                            df.draft_block_many(&draft_reqs, &exec.weights, &exec.stream)?;
+                        for (p, d) in batch.iter().zip(batch_drafts) {
                             let mut w = Vec::with_capacity(1 + d.len());
                             w.push(p.token);
                             w.extend_from_slice(&d);
