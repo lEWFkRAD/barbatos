@@ -82,6 +82,14 @@ pub mod ffi {
         pub fn kiln_cuda_last_error() -> *const c_char;
         pub fn kiln_cuda_vec_add_f32(a: *const f32, b: *const f32, out: *mut f32, n: i32, stream: *mut c_void) -> i32;
         pub fn kiln_argmax_f32(logits: *const f32, out_ids: *mut i32, rows: i32, vocab: i32, stream: *mut c_void) -> i32;
+        pub fn kiln_sample_gumbel_f32(
+            logits: *const f32,
+            out_ids: *mut i32,
+            rows: i32,
+            vocab: i32,
+            sample_params_dev: *const c_void,
+            stream: *mut c_void,
+        ) -> i32;
         pub fn kiln_graph_begin_capture(stream: *mut c_void) -> i32;
         pub fn kiln_graph_end_capture(stream: *mut c_void, out_exec: *mut *mut c_void) -> i32;
         pub fn kiln_graph_launch(exec: *mut c_void, stream: *mut c_void) -> i32;
@@ -1384,7 +1392,7 @@ mod tests {
         init_device(0).unwrap();
         let stream = CudaStream::new().unwrap();
 
-        const ROWS: usize = 96;
+        const ROWS: usize = 576; // exercises rows > 512 (1024-row bucket, 8-warp MMA, 16 MiB Q8 aux offset)
         const N_EMBD: usize = 256;
         const N_FF: usize = 128;
         const K: usize = 4;
@@ -1616,5 +1624,729 @@ mod tests {
             q8_max_err < 0.05 * q8_max_abs.max(1.0),
             "Q8_0 MMA parity err too high: max_err={q8_max_err}, max_abs={q8_max_abs}"
         );
+    }
+
+    #[test]
+    fn cuda_q8_0_soa_tile64_mma_parity() {
+        if device_count().unwrap_or(0) == 0 {
+            return;
+        }
+        init_device(0).unwrap();
+        let stream = CudaStream::new().unwrap();
+
+        const ROWS: usize = 97; // exercises 64x64 MMA + non-multiple tail rows
+        const IN_DIM: usize = 256; // multiple of 128 -> triggers tile64 MMA
+        const N_BLOCKS: usize = IN_DIM / 32;
+        const DIMS: [usize; 6] = [137, 128, 96, 24, 64, 64]; // includes non-64 multiples (137, 24)
+
+        let mut rng_f: u64 = 0x51a7_9c33_dead_f00d;
+        let mut next_f = || -> f32 {
+            rng_f = rng_f.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((rng_f >> 40) as u32) as f32 / (1u32 << 24) as f32;
+            (u - 0.5) * 2.0
+        };
+        let mut rng_i8: u64 = 0x8b1e_4721_cafe_babe;
+        let mut next_i8 = || -> i8 {
+            rng_i8 = rng_i8.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rng_i8 >> 56) as i8).clamp(-120, 120)
+        };
+
+        let make_soa = |out_dim: usize, next_i8: &mut dyn FnMut() -> i8| -> Vec<u8> {
+            let qs_bytes = out_dim * IN_DIM;
+            let ds_bytes = out_dim * N_BLOCKS * 2;
+            let mut buf = vec![0u8; qs_bytes + ds_bytes];
+            for b in buf[..qs_bytes].iter_mut() {
+                *b = next_i8() as u8;
+            }
+            // Populate f16 scales (0x3800 = 0.5, 0x3400 = 0.25, 0x3c00 = 1.0)
+            let scales: [u16; 4] = [0x3400, 0x3800, 0x3a00, 0x3c00];
+            for idx in 0..(out_dim * N_BLOCKS) {
+                let s = scales[idx & 3].to_le_bytes();
+                buf[qs_bytes + idx * 2] = s[0];
+                buf[qs_bytes + idx * 2 + 1] = s[1];
+            }
+            buf
+        };
+
+        let x_host: Vec<f32> = (0..ROWS * IN_DIM).map(|_| next_f()).collect();
+        let x_bytes = unsafe {
+            std::slice::from_raw_parts(x_host.as_ptr() as *const u8, x_host.len() * 4)
+        };
+        let mut x_dev = DeviceBuf::alloc(x_bytes.len()).unwrap();
+        x_dev.copy_from_host_async(x_bytes, &stream).unwrap();
+
+        let mut x_q8_dev = DeviceBuf::alloc(ROWS * N_BLOCKS * 48).unwrap();
+        check(unsafe {
+            ffi::kiln_quantize_q8_1_f32(
+                x_dev.as_ptr() as *const f32,
+                x_q8_dev.as_mut_ptr(),
+                ROWS as i32,
+                IN_DIM as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+
+        let mut w_devs = Vec::new();
+        let mut out_mma_devs = Vec::new();
+        let mut out_ref_devs = Vec::new();
+        for &d in &DIMS {
+            let w_host = make_soa(d, &mut next_i8);
+            let mut w_dev = DeviceBuf::alloc(w_host.len()).unwrap();
+            w_dev.copy_from_host_async(&w_host, &stream).unwrap();
+            w_devs.push(w_dev);
+            out_mma_devs.push(DeviceBuf::alloc(ROWS * d * 4).unwrap());
+            out_ref_devs.push(DeviceBuf::alloc(ROWS * d * 4).unwrap());
+        }
+
+        // 1. Single GEMM tile64 MMA vs row-by-row (rows=1) scalar SoA reference
+        check(unsafe {
+            ffi::kiln_q8_0_soa_gemm_preq_f32(
+                w_devs[0].as_ptr(),
+                x_q8_dev.as_ptr(),
+                out_mma_devs[0].as_mut_ptr() as *mut f32,
+                ROWS as i32,
+                DIMS[0] as i32,
+                IN_DIM as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        for r in 0..ROWS {
+            check(unsafe {
+                ffi::kiln_q8_0_soa_gemm_preq_f32(
+                    w_devs[0].as_ptr(),
+                    (x_q8_dev.as_ptr() as *const u8).add(r * N_BLOCKS * 48) as *const c_void,
+                    (out_ref_devs[0].as_mut_ptr() as *mut f32).add(r * DIMS[0]),
+                    1,
+                    DIMS[0] as i32,
+                    IN_DIM as i32,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        }
+        let mut mma_b = vec![0u8; ROWS * DIMS[0] * 4];
+        let mut ref_b = vec![0u8; ROWS * DIMS[0] * 4];
+        out_mma_devs[0].copy_to_host_async(&mut mma_b, &stream).unwrap();
+        out_ref_devs[0].copy_to_host_async(&mut ref_b, &stream).unwrap();
+        stream.sync().unwrap();
+
+        let bytes_as_f32 = |b: &[u8]| -> &[f32] {
+            unsafe { std::slice::from_raw_parts(b.as_ptr() as *const f32, b.len() / 4) }
+        };
+        let mm = bytes_as_f32(&mma_b);
+        let rf = bytes_as_f32(&ref_b);
+        let mut max_err = 0.0f32;
+        let mut max_abs = 0.0f32;
+        for i in 0..rf.len() {
+            assert!(rf[i].is_finite() && mm[i].is_finite());
+            max_abs = max_abs.max(rf[i].abs());
+            max_err = max_err.max((rf[i] - mm[i]).abs());
+        }
+        assert!(max_abs > 1.0, "single SoA reference near zero: {max_abs}");
+        assert!(
+            max_err < 1e-3 * max_abs.max(1.0),
+            "single SoA tile64 MMA parity err too high: max_err={max_err}, max_abs={max_abs}"
+        );
+
+        // 2. Fused 6-way GEMM tile64 MMA vs row-by-row (rows=1) q6 reference
+        check(unsafe {
+            ffi::kiln_q8_0_soa_gemm_q6_preq_f32(
+                w_devs[0].as_ptr(), out_mma_devs[0].as_mut_ptr() as *mut f32, DIMS[0] as i32,
+                w_devs[1].as_ptr(), out_mma_devs[1].as_mut_ptr() as *mut f32, DIMS[1] as i32,
+                w_devs[2].as_ptr(), out_mma_devs[2].as_mut_ptr() as *mut f32, DIMS[2] as i32,
+                w_devs[3].as_ptr(), out_mma_devs[3].as_mut_ptr() as *mut f32, DIMS[3] as i32,
+                w_devs[4].as_ptr(), out_mma_devs[4].as_mut_ptr() as *mut f32, DIMS[4] as i32,
+                w_devs[5].as_ptr(), out_mma_devs[5].as_mut_ptr() as *mut f32, DIMS[5] as i32,
+                x_q8_dev.as_ptr(),
+                ROWS as i32,
+                IN_DIM as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        for r in 0..ROWS {
+            check(unsafe {
+                ffi::kiln_q8_0_soa_gemm_q6_preq_f32(
+                    w_devs[0].as_ptr(), (out_ref_devs[0].as_mut_ptr() as *mut f32).add(r * DIMS[0]), DIMS[0] as i32,
+                    w_devs[1].as_ptr(), (out_ref_devs[1].as_mut_ptr() as *mut f32).add(r * DIMS[1]), DIMS[1] as i32,
+                    w_devs[2].as_ptr(), (out_ref_devs[2].as_mut_ptr() as *mut f32).add(r * DIMS[2]), DIMS[2] as i32,
+                    w_devs[3].as_ptr(), (out_ref_devs[3].as_mut_ptr() as *mut f32).add(r * DIMS[3]), DIMS[3] as i32,
+                    w_devs[4].as_ptr(), (out_ref_devs[4].as_mut_ptr() as *mut f32).add(r * DIMS[4]), DIMS[4] as i32,
+                    w_devs[5].as_ptr(), (out_ref_devs[5].as_mut_ptr() as *mut f32).add(r * DIMS[5]), DIMS[5] as i32,
+                    (x_q8_dev.as_ptr() as *const u8).add(r * N_BLOCKS * 48) as *const c_void,
+                    1,
+                    IN_DIM as i32,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        }
+        for k in 0..6 {
+            let mut mb = vec![0u8; ROWS * DIMS[k] * 4];
+            let mut rb = vec![0u8; ROWS * DIMS[k] * 4];
+            out_mma_devs[k].copy_to_host_async(&mut mb, &stream).unwrap();
+            out_ref_devs[k].copy_to_host_async(&mut rb, &stream).unwrap();
+            stream.sync().unwrap();
+            let mm = bytes_as_f32(&mb);
+            let rf = bytes_as_f32(&rb);
+            let mut ke = 0.0f32;
+            let mut ka = 0.0f32;
+            for i in 0..rf.len() {
+                assert!(rf[i].is_finite() && mm[i].is_finite());
+                ka = ka.max(rf[i].abs());
+                ke = ke.max((rf[i] - mm[i]).abs());
+            }
+            assert!(ka > 1.0, "q6[{k}] reference near zero: {ka}");
+            assert!(
+                ke < 1e-3 * ka.max(1.0),
+                "q6[{k}] tile64 MMA parity err too high: max_err={ke}, max_abs={ka}"
+            );
+        }
+    }
+
+    #[test]
+    fn cuda_prefill_attn_mma_parity() {
+        if device_count().unwrap_or(0) == 0 {
+            return;
+        }
+        init_device(0).unwrap();
+        let stream = CudaStream::new().unwrap();
+
+        const ROWS: usize = 73; // > 32 triggers flash_prefill_gqa3_mma_kernel; 73%16 = 9 tests tail > 8
+        const POS0: usize = 80;
+        const NUM_PAGES: usize = 10; // covers pos 0..159 (pos0 + rows - 1 = 152)
+        const SWA_CAP: usize = 256;
+        const SWA_WIN: usize = 64;
+
+        let mut rng: u64 = 0x1357_2468_abcd_ef01;
+        let mut next_f = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((rng >> 40) as u32) as f32 / (1u32 << 24) as f32;
+            (u - 0.5) * 1.5
+        };
+
+        let f32_as_bytes = |s: &[f32]| -> &[u8] {
+            unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) }
+        };
+        let bytes_as_f32 = |b: &[u8]| -> &[f32] {
+            unsafe { std::slice::from_raw_parts(b.as_ptr() as *const f32, b.len() / 4) }
+        };
+
+        let q_h: Vec<f32> = (0..ROWS * KILN_Q_HEADS * KILN_HEAD_DIM).map(|_| next_f()).collect();
+        let r_h: Vec<f32> = (0..ROWS * KILN_Q_HEADS * 16).map(|_| next_f() * 0.2).collect();
+        let sink_h: Vec<f32> = (0..ROWS * KILN_Q_HEADS).map(|_| next_f() * 0.5).collect();
+        let gate_h: Vec<f32> = (0..ROWS * KILN_Q_HEADS * KILN_HEAD_DIM).map(|_| next_f()).collect();
+        let rel_h: Vec<f32> = (0..1024 * 16).map(|_| next_f() * 0.2).collect();
+        let pos_h: Vec<i32> = (0..ROWS).map(|i| (POS0 + i) as i32).collect();
+        let pos_bytes: Vec<u8> = pos_h.iter().flat_map(|x| x.to_le_bytes()).collect();
+
+        // Safe finite FP8 E4M3 codes (0x20..0x4f, +/- 0.0625..3.75)
+        let mut fp8_rng: u64 = 0x9988_7766_5544_3322;
+        let mut next_fp8 = || -> u8 {
+            fp8_rng = fp8_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let mag = 0x20u8 + (((fp8_rng >> 56) as u8) % 0x28u8);
+            let sign = (((fp8_rng >> 48) & 1) as u8) << 7;
+            sign | mag
+        };
+
+        let mut q_dev = DeviceBuf::alloc(q_h.len() * 4).unwrap();
+        let mut r_dev = DeviceBuf::alloc(r_h.len() * 4).unwrap();
+        let mut sink_dev = DeviceBuf::alloc(sink_h.len() * 4).unwrap();
+        let mut gate_dev = DeviceBuf::alloc(gate_h.len() * 4).unwrap();
+        let mut rel_dev = DeviceBuf::alloc(rel_h.len() * 4).unwrap();
+        let mut pos_dev = DeviceBuf::alloc(pos_bytes.len()).unwrap();
+        q_dev.copy_from_host_async(f32_as_bytes(&q_h), &stream).unwrap();
+        r_dev.copy_from_host_async(f32_as_bytes(&r_h), &stream).unwrap();
+        sink_dev.copy_from_host_async(f32_as_bytes(&sink_h), &stream).unwrap();
+        gate_dev.copy_from_host_async(f32_as_bytes(&gate_h), &stream).unwrap();
+        rel_dev.copy_from_host_async(f32_as_bytes(&rel_h), &stream).unwrap();
+        pos_dev.copy_from_host_async(&pos_bytes, &stream).unwrap();
+
+        let out_bytes = ROWS * KILN_Q_HEADS * KILN_HEAD_DIM * 4;
+        let q8_bytes = ROWS * (KILN_Q_HEADS * KILN_HEAD_DIM / 32) * 48;
+        let mut out_mma_dev = DeviceBuf::alloc(out_bytes).unwrap();
+        let mut out_ref_dev = DeviceBuf::alloc(out_bytes).unwrap();
+        let mut out_q8_dev = DeviceBuf::alloc(q8_bytes).unwrap();
+
+        // ---- 1. SWA FlashAttention-2 MMA vs rows=1 scalar reference ----
+        let swa_bytes = SWA_CAP * KILN_KV_HEADS * KILN_HEAD_DIM;
+        let k_ring_h: Vec<u8> = (0..swa_bytes).map(|_| next_fp8()).collect();
+        let v_ring_h: Vec<u8> = (0..swa_bytes).map(|_| next_fp8()).collect();
+        let mut k_ring_dev = DeviceBuf::alloc(swa_bytes).unwrap();
+        let mut v_ring_dev = DeviceBuf::alloc(swa_bytes).unwrap();
+        k_ring_dev.copy_from_host_async(&k_ring_h, &stream).unwrap();
+        v_ring_dev.copy_from_host_async(&v_ring_h, &stream).unwrap();
+
+        check(unsafe {
+            ffi::kiln_swa_attn_f32(
+                q_dev.as_ptr() as *const f32,
+                r_dev.as_ptr() as *const f32,
+                sink_dev.as_ptr() as *const f32,
+                gate_dev.as_ptr() as *const f32,
+                rel_dev.as_ptr() as *const f32,
+                k_ring_dev.as_ptr() as *const u8,
+                v_ring_dev.as_ptr() as *const u8,
+                pos_dev.as_ptr() as *const i32,
+                ROWS as i32,
+                SWA_CAP as i32,
+                SWA_WIN as i32,
+                out_mma_dev.as_mut_ptr() as *mut f32,
+                out_q8_dev.as_mut_ptr(),
+                std::ptr::null_mut(),
+                stream.raw(),
+            )
+        })
+        .unwrap();
+
+        for row in 0..ROWS {
+            check(unsafe {
+                ffi::kiln_swa_attn_f32(
+                    (q_dev.as_ptr() as *const f32).add(row * KILN_Q_HEADS * KILN_HEAD_DIM),
+                    (r_dev.as_ptr() as *const f32).add(row * KILN_Q_HEADS * 16),
+                    (sink_dev.as_ptr() as *const f32).add(row * KILN_Q_HEADS),
+                    (gate_dev.as_ptr() as *const f32).add(row * KILN_Q_HEADS * KILN_HEAD_DIM),
+                    rel_dev.as_ptr() as *const f32,
+                    k_ring_dev.as_ptr() as *const u8,
+                    v_ring_dev.as_ptr() as *const u8,
+                    (pos_dev.as_ptr() as *const i32).add(row),
+                    1,
+                    SWA_CAP as i32,
+                    SWA_WIN as i32,
+                    (out_ref_dev.as_mut_ptr() as *mut f32).add(row * KILN_Q_HEADS * KILN_HEAD_DIM),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        }
+        let mut mma_b = vec![0u8; out_bytes];
+        let mut ref_b = vec![0u8; out_bytes];
+        out_mma_dev.copy_to_host_async(&mut mma_b, &stream).unwrap();
+        out_ref_dev.copy_to_host_async(&mut ref_b, &stream).unwrap();
+        stream.sync().unwrap();
+
+        let mm = bytes_as_f32(&mma_b);
+        let rf = bytes_as_f32(&ref_b);
+        let mut swa_err = 0.0f32;
+        let mut swa_abs = 0.0f32;
+        for i in 0..rf.len() {
+            assert!(rf[i].is_finite() && mm[i].is_finite(), "SWA NaN/Inf at {i}");
+            swa_abs = swa_abs.max(rf[i].abs());
+            swa_err = swa_err.max((rf[i] - mm[i]).abs());
+        }
+        assert!(swa_abs > 1e-2, "SWA ref unexpectedly near zero: {swa_abs}");
+        assert!(
+            swa_err < 5e-3 * swa_abs.max(1.0),
+            "SWA FlashAttention MMA parity err too high: max_err={swa_err}, max_abs={swa_abs}"
+        );
+
+        // ---- 2. Paged Full FlashAttention-2 MMA (FP8 + Residual INT2) vs rows=1 reference ----
+        let fp8_pool_h: Vec<u8> = (0..NUM_PAGES * KILN_FP8_PAGE_BYTES).map(|_| next_fp8()).collect();
+        let mut fp8_dev = DeviceBuf::alloc(fp8_pool_h.len()).unwrap();
+        fp8_dev.copy_from_host_async(&fp8_pool_h, &stream).unwrap();
+        let mut res2_dev = DeviceBuf::alloc(NUM_PAGES * KILN_RES2_PAGE_BYTES).unwrap();
+        // Compact pages 0..3 into res2 pool to exercise KILN_KV_LOOP_RESIDUAL_INT2 path too!
+        for pg in 0..4u32 {
+            check(unsafe {
+                ffi::kiln_residual_compact_page(
+                    fp8_dev.as_ptr() as *const u8,
+                    pg,
+                    res2_dev.as_mut_ptr() as *mut u8,
+                    pg,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        }
+        let pids_h: Vec<u32> = (0..NUM_PAGES as u32).collect();
+        let rids_h: Vec<u32> = (0..NUM_PAGES as u32).map(|p| if p < 4 { p } else { 0xFFFFFFFFu32 }).collect();
+        let enc_h: Vec<u8> = (0..NUM_PAGES).map(|p| if p < 4 { 1u8 } else { 0u8 }).collect();
+        let pids_b: Vec<u8> = pids_h.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let rids_b: Vec<u8> = rids_h.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let mut pids_dev = DeviceBuf::alloc(pids_b.len()).unwrap();
+        let mut rids_dev = DeviceBuf::alloc(rids_b.len()).unwrap();
+        let mut enc_dev = DeviceBuf::alloc(enc_h.len()).unwrap();
+        pids_dev.copy_from_host_async(&pids_b, &stream).unwrap();
+        rids_dev.copy_from_host_async(&rids_b, &stream).unwrap();
+        enc_dev.copy_from_host_async(&enc_h, &stream).unwrap();
+
+        check(unsafe {
+            ffi::kiln_paged_full_attn_f32(
+                q_dev.as_ptr() as *const f32,
+                r_dev.as_ptr() as *const f32,
+                sink_dev.as_ptr() as *const f32,
+                gate_dev.as_ptr() as *const f32,
+                rel_dev.as_ptr() as *const f32,
+                fp8_dev.as_ptr() as *const u8,
+                res2_dev.as_ptr() as *const u8,
+                pids_dev.as_ptr() as *const u32,
+                rids_dev.as_ptr() as *const u32,
+                enc_dev.as_ptr() as *const u8,
+                pos_dev.as_ptr() as *const i32,
+                ROWS as i32,
+                1, // full_visit_idx = 1 (res_slot = 0, anchor = 5)
+                5,
+                0,
+                out_mma_dev.as_mut_ptr() as *mut f32,
+                out_q8_dev.as_mut_ptr(),
+                std::ptr::null_mut(),
+                stream.raw(),
+            )
+        })
+        .unwrap();
+
+        for row in 0..ROWS {
+            check(unsafe {
+                ffi::kiln_paged_full_attn_f32(
+                    (q_dev.as_ptr() as *const f32).add(row * KILN_Q_HEADS * KILN_HEAD_DIM),
+                    (r_dev.as_ptr() as *const f32).add(row * KILN_Q_HEADS * 16),
+                    (sink_dev.as_ptr() as *const f32).add(row * KILN_Q_HEADS),
+                    (gate_dev.as_ptr() as *const f32).add(row * KILN_Q_HEADS * KILN_HEAD_DIM),
+                    rel_dev.as_ptr() as *const f32,
+                    fp8_dev.as_ptr() as *const u8,
+                    res2_dev.as_ptr() as *const u8,
+                    pids_dev.as_ptr() as *const u32,
+                    rids_dev.as_ptr() as *const u32,
+                    enc_dev.as_ptr() as *const u8,
+                    (pos_dev.as_ptr() as *const i32).add(row),
+                    1,
+                    1,
+                    5,
+                    0,
+                    (out_ref_dev.as_mut_ptr() as *mut f32).add(row * KILN_Q_HEADS * KILN_HEAD_DIM),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        }
+        out_mma_dev.copy_to_host_async(&mut mma_b, &stream).unwrap();
+        out_ref_dev.copy_to_host_async(&mut ref_b, &stream).unwrap();
+        stream.sync().unwrap();
+
+        let mm = bytes_as_f32(&mma_b);
+        let rf = bytes_as_f32(&ref_b);
+        let mut full_err = 0.0f32;
+        let mut full_abs = 0.0f32;
+        for i in 0..rf.len() {
+            assert!(rf[i].is_finite() && mm[i].is_finite(), "Paged Full NaN/Inf at {i}");
+            full_abs = full_abs.max(rf[i].abs());
+            full_err = full_err.max((rf[i] - mm[i]).abs());
+        }
+        assert!(full_abs > 1e-2, "Paged Full ref unexpectedly near zero: {full_abs}");
+        assert!(
+            full_err < 5e-3 * full_abs.max(1.0),
+            "Paged Full FlashAttention MMA parity err too high: max_err={full_err}, max_abs={full_abs}"
+        );
+    }
+
+    #[test]
+    fn cuda_sample_gumbel_parity() {
+        if device_count().unwrap_or(0) == 0 {
+            return;
+        }
+        init_device(0).unwrap();
+        let stream = CudaStream::new().unwrap();
+
+        const ROWS: usize = 8;
+        const VOCAB: usize = 4096;
+        let mut logits = vec![-10.0f32; ROWS * VOCAB];
+        for r in 0..ROWS {
+            logits[r * VOCAB + (r * 317 + 42)] = 12.0; // sharp peak
+            logits[r * VOCAB + (r * 317 + 43)] = 11.5; // close runner-up
+        }
+        let logits_b = unsafe {
+            std::slice::from_raw_parts(logits.as_ptr() as *const u8, logits.len() * 4)
+        };
+        let mut logits_dev = DeviceBuf::alloc(logits_b.len()).unwrap();
+        logits_dev.copy_from_host_async(logits_b, &stream).unwrap();
+        let mut out_dev = DeviceBuf::alloc(ROWS * 4).unwrap();
+        let mut params_dev = DeviceBuf::alloc(16).unwrap();
+
+        // 1. Greedy mode (inv_temp = 0.0) -> must pick exact peaks
+        let mut params_b = [0u8; 16];
+        params_dev.copy_from_host_async(&params_b, &stream).unwrap();
+        check(unsafe {
+            ffi::kiln_sample_gumbel_f32(
+                logits_dev.as_ptr() as *const f32,
+                out_dev.as_mut_ptr() as *mut i32,
+                ROWS as i32,
+                VOCAB as i32,
+                params_dev.as_ptr(),
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        let mut out_b = vec![0u8; ROWS * 4];
+        out_dev.copy_to_host_async(&mut out_b, &stream).unwrap();
+        stream.sync().unwrap();
+        for r in 0..ROWS {
+            let id = i32::from_le_bytes(out_b[r * 4..(r + 1) * 4].try_into().unwrap());
+            assert_eq!(id, (r * 317 + 42) as i32, "greedy mismatch at row {r}");
+        }
+
+        // 2. Sampled mode (temp = 0.5 -> inv_temp = 2.0): top-2 peaks have >99.99% mass; over 16 seeds both should appear
+        let inv_t: f32 = 2.0;
+        params_b[0..4].copy_from_slice(&inv_t.to_le_bytes());
+        let mut saw_first = 0usize;
+        let mut saw_second = 0usize;
+        for s in 1u64..=16 {
+            params_b[8..16].copy_from_slice(&(s * 0x517cc1b727220a95u64).to_le_bytes());
+            params_dev.copy_from_host_async(&params_b, &stream).unwrap();
+            check(unsafe {
+                ffi::kiln_sample_gumbel_f32(
+                    logits_dev.as_ptr() as *const f32,
+                    out_dev.as_mut_ptr() as *mut i32,
+                    ROWS as i32,
+                    VOCAB as i32,
+                    params_dev.as_ptr(),
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+            out_dev.copy_to_host_async(&mut out_b, &stream).unwrap();
+            stream.sync().unwrap();
+            for r in 0..ROWS {
+                let id = i32::from_le_bytes(out_b[r * 4..(r + 1) * 4].try_into().unwrap());
+                let p0 = (r * 317 + 42) as i32;
+                let p1 = p0 + 1;
+                assert!(id == p0 || id == p1, "unexpected low-prob token {id} at row {r}");
+                if id == p0 { saw_first += 1; }
+                if id == p1 { saw_second += 1; }
+            }
+        }
+        assert!(saw_first > 0 && saw_second > 0, "Gumbel sampler failed to explore both peaks: {saw_first}/{saw_second}");
+    }
+
+    #[test]
+    fn cuda_f32_and_ctrl_bf16_tile64_mma_parity() {
+        if device_count().unwrap_or(0) == 0 {
+            return;
+        }
+        init_device(0).unwrap();
+        let stream = CudaStream::new().unwrap();
+
+        const ROWS: usize = 73; // >= 32 triggers tile64 MMA; 73%64=9 exercises partial tail
+        const IN_DIM: usize = 256;
+        const OUT_DIM: usize = 128;
+        const RANK: usize = 64;
+        const CTRL_DIM: usize = 137; // non-64 multiple tail
+
+        let mut rng: u64 = 0x7711_3399_aabb_ccdd;
+        let mut next_f = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((rng >> 40) as u32) as f32 / (1u32 << 24) as f32;
+            (u - 0.5) * 1.2
+        };
+        let f32_to_bf16 = |v: f32| -> u16 { ((v.to_bits().wrapping_add(0x7fff + ((v.to_bits() >> 16) & 1))) >> 16) as u16 };
+        let f32_as_bytes = |s: &[f32]| -> &[u8] {
+            unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) }
+        };
+        let u16_as_bytes = |s: &[u16]| -> &[u8] {
+            unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 2) }
+        };
+        let bytes_as_f32 = |b: &[u8]| -> &[f32] {
+            unsafe { std::slice::from_raw_parts(b.as_ptr() as *const f32, b.len() / 4) }
+        };
+
+        // ---- 1. kiln_f32_gemm_f32 (TF32 tile64 MMA vs rows=1 F32 reference) ----
+        let w_h: Vec<f32> = (0..OUT_DIM * IN_DIM).map(|_| next_f()).collect();
+        let x_h: Vec<f32> = (0..ROWS * IN_DIM).map(|_| next_f()).collect();
+        let mut w_dev = DeviceBuf::alloc(w_h.len() * 4).unwrap();
+        let mut x_dev = DeviceBuf::alloc(x_h.len() * 4).unwrap();
+        let mut out_mma = DeviceBuf::alloc(ROWS * OUT_DIM * 4).unwrap();
+        let mut out_ref = DeviceBuf::alloc(ROWS * OUT_DIM * 4).unwrap();
+        w_dev.copy_from_host_async(f32_as_bytes(&w_h), &stream).unwrap();
+        x_dev.copy_from_host_async(f32_as_bytes(&x_h), &stream).unwrap();
+
+        check(unsafe {
+            ffi::kiln_f32_gemm_f32(
+                w_dev.as_ptr() as *const f32,
+                x_dev.as_ptr() as *const f32,
+                out_mma.as_mut_ptr() as *mut f32,
+                ROWS as i32,
+                OUT_DIM as i32,
+                IN_DIM as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        for r in 0..ROWS {
+            check(unsafe {
+                ffi::kiln_f32_gemm_f32(
+                    w_dev.as_ptr() as *const f32,
+                    (x_dev.as_ptr() as *const f32).add(r * IN_DIM),
+                    (out_ref.as_mut_ptr() as *mut f32).add(r * OUT_DIM),
+                    1,
+                    OUT_DIM as i32,
+                    IN_DIM as i32,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        }
+        let mut mb = vec![0u8; ROWS * OUT_DIM * 4];
+        let mut rb = vec![0u8; ROWS * OUT_DIM * 4];
+        out_mma.copy_to_host_async(&mut mb, &stream).unwrap();
+        out_ref.copy_to_host_async(&mut rb, &stream).unwrap();
+        stream.sync().unwrap();
+        let (mm, rf) = (bytes_as_f32(&mb), bytes_as_f32(&rb));
+        let mut max_err = 0.0f32;
+        let mut max_abs = 0.0f32;
+        for i in 0..rf.len() {
+            assert!(rf[i].is_finite() && mm[i].is_finite());
+            max_abs = max_abs.max(rf[i].abs());
+            max_err = max_err.max((rf[i] - mm[i]).abs());
+        }
+        assert!(max_abs > 1.0);
+        assert!(max_err < 5e-3 * max_abs, "TF32 F32 GEMM err={max_err}, abs={max_abs}");
+
+        // ---- 2. kiln_ctrl_down_bf16 (BF16 tile64 MMA vs rows=1 reference, 3 slots) ----
+        let d_h: Vec<Vec<u16>> = (0..3)
+            .map(|_| (0..RANK * IN_DIM).map(|_| f32_to_bf16(next_f())).collect())
+            .collect();
+        let pair_h: Vec<f32> = (0..3 * ROWS * IN_DIM).map(|_| next_f()).collect();
+        let mut d_devs: Vec<DeviceBuf> = Vec::new();
+        for s in 0..3 {
+            let mut b = DeviceBuf::alloc(d_h[s].len() * 2).unwrap();
+            b.copy_from_host_async(u16_as_bytes(&d_h[s]), &stream).unwrap();
+            d_devs.push(b);
+        }
+        let mut pair_dev = DeviceBuf::alloc(pair_h.len() * 4).unwrap();
+        pair_dev.copy_from_host_async(f32_as_bytes(&pair_h), &stream).unwrap();
+        let mut z_mma = DeviceBuf::alloc(3 * ROWS * RANK * 4).unwrap();
+        let mut z_ref = DeviceBuf::alloc(3 * ROWS * RANK * 4).unwrap();
+
+        check(unsafe {
+            ffi::kiln_ctrl_down_bf16(
+                d_devs[0].as_ptr() as *const u16,
+                d_devs[1].as_ptr() as *const u16,
+                d_devs[2].as_ptr() as *const u16,
+                pair_dev.as_ptr() as *const f32,
+                z_mma.as_mut_ptr() as *mut f32,
+                3,
+                ROWS as i32,
+                RANK as i32,
+                IN_DIM as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        for s in 0..3 {
+            for r in 0..ROWS {
+                check(unsafe {
+                    ffi::kiln_ctrl_down_bf16(
+                        d_devs[s].as_ptr() as *const u16,
+                        d_devs[s].as_ptr() as *const u16,
+                        d_devs[s].as_ptr() as *const u16,
+                        (pair_dev.as_ptr() as *const f32).add((s * ROWS + r) * IN_DIM),
+                        (z_ref.as_mut_ptr() as *mut f32).add((s * ROWS + r) * RANK),
+                        1,
+                        1,
+                        RANK as i32,
+                        IN_DIM as i32,
+                        stream.raw(),
+                    )
+                })
+                .unwrap();
+            }
+        }
+        let mut zmb = vec![0u8; 3 * ROWS * RANK * 4];
+        let mut zrb = vec![0u8; 3 * ROWS * RANK * 4];
+        z_mma.copy_to_host_async(&mut zmb, &stream).unwrap();
+        z_ref.copy_to_host_async(&mut zrb, &stream).unwrap();
+        stream.sync().unwrap();
+        let (zm, zr) = (bytes_as_f32(&zmb), bytes_as_f32(&zrb));
+        let mut z_err = 0.0f32;
+        let mut z_abs = 0.0f32;
+        for i in 0..zr.len() {
+            assert!(zr[i].is_finite() && zm[i].is_finite());
+            z_abs = z_abs.max(zr[i].abs());
+            z_err = z_err.max((zr[i] - zm[i]).abs());
+        }
+        assert!(z_abs > 1.0);
+        assert!(z_err < 2e-2 * z_abs, "ctrl_down BF16 MMA err={z_err}, abs={z_abs}");
+
+        // ---- 3. kiln_ctrl_gfb_3x_bf16 (BF16 tile64 MMA vs rows=1 reference, non-64 dim=137) ----
+        let dest_h: Vec<f32> = (0..3 * ROWS * CTRL_DIM).map(|_| next_f()).collect();
+        let msg_h: Vec<f32> = (0..3 * ROWS * CTRL_DIM).map(|_| next_f()).collect();
+        let z_in_h: Vec<f32> = (0..3 * ROWS * RANK).map(|_| next_f() * 0.25).collect();
+        let mut dest_dev = DeviceBuf::alloc(dest_h.len() * 4).unwrap();
+        let mut msg_dev = DeviceBuf::alloc(msg_h.len() * 4).unwrap();
+        let mut zin_dev = DeviceBuf::alloc(z_in_h.len() * 4).unwrap();
+        dest_dev.copy_from_host_async(f32_as_bytes(&dest_h), &stream).unwrap();
+        msg_dev.copy_from_host_async(f32_as_bytes(&msg_h), &stream).unwrap();
+        zin_dev.copy_from_host_async(f32_as_bytes(&z_in_h), &stream).unwrap();
+
+        let mut g_devs = Vec::new();
+        let mut f_devs = Vec::new();
+        for _ in 0..3 {
+            let gh: Vec<u16> = (0..CTRL_DIM * RANK).map(|_| f32_to_bf16(next_f() * 0.3)).collect();
+            let fh: Vec<u16> = (0..CTRL_DIM * RANK).map(|_| f32_to_bf16(next_f() * 0.3)).collect();
+            let mut gd = DeviceBuf::alloc(gh.len() * 2).unwrap();
+            let mut fd = DeviceBuf::alloc(fh.len() * 2).unwrap();
+            gd.copy_from_host_async(u16_as_bytes(&gh), &stream).unwrap();
+            fd.copy_from_host_async(u16_as_bytes(&fh), &stream).unwrap();
+            g_devs.push(gd);
+            f_devs.push(fd);
+        }
+        let mut gfb_mma = DeviceBuf::alloc(3 * ROWS * CTRL_DIM * 4).unwrap();
+        let mut gfb_ref = DeviceBuf::alloc(3 * ROWS * CTRL_DIM * 4).unwrap();
+
+        check(unsafe {
+            ffi::kiln_ctrl_gfb_3x_bf16(
+                dest_dev.as_ptr() as *const f32,
+                1,
+                msg_dev.as_ptr() as *const f32,
+                zin_dev.as_ptr() as *const f32,
+                g_devs[0].as_ptr() as *const u16, f_devs[0].as_ptr() as *const u16,
+                g_devs[1].as_ptr() as *const u16, f_devs[1].as_ptr() as *const u16,
+                g_devs[2].as_ptr() as *const u16, f_devs[2].as_ptr() as *const u16,
+                gfb_mma.as_mut_ptr() as *mut f32,
+                ROWS as i32,
+                CTRL_DIM as i32,
+                RANK as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        for s in 0..3 {
+            for r in 0..ROWS {
+                check(unsafe {
+                    ffi::kiln_ctrl_gain_forget_blend_bf16(
+                        (dest_dev.as_ptr() as *const f32).add((s * ROWS + r) * CTRL_DIM),
+                        (msg_dev.as_ptr() as *const f32).add((s * ROWS + r) * CTRL_DIM),
+                        (zin_dev.as_ptr() as *const f32).add((s * ROWS + r) * RANK),
+                        g_devs[s].as_ptr() as *const u16,
+                        f_devs[s].as_ptr() as *const u16,
+                        (gfb_ref.as_mut_ptr() as *mut f32).add((s * ROWS + r) * CTRL_DIM),
+                        1,
+                        CTRL_DIM as i32,
+                        RANK as i32,
+                        stream.raw(),
+                    )
+                })
+                .unwrap();
+            }
+        }
+        let mut gmb = vec![0u8; 3 * ROWS * CTRL_DIM * 4];
+        let mut grb = vec![0u8; 3 * ROWS * CTRL_DIM * 4];
+        gfb_mma.copy_to_host_async(&mut gmb, &stream).unwrap();
+        gfb_ref.copy_to_host_async(&mut grb, &stream).unwrap();
+        stream.sync().unwrap();
+        let (gm, gr) = (bytes_as_f32(&gmb), bytes_as_f32(&grb));
+        let mut g_err = 0.0f32;
+        let mut g_abs = 0.0f32;
+        for i in 0..gr.len() {
+            assert!(gr[i].is_finite() && gm[i].is_finite());
+            g_abs = g_abs.max(gr[i].abs());
+            g_err = g_err.max((gr[i] - gm[i]).abs());
+        }
+        assert!(g_abs > 0.1);
+        assert!(g_err < 2e-2 * g_abs.max(1.0), "ctrl_gfb_3x BF16 MMA err={g_err}, abs={g_abs}");
     }
 }

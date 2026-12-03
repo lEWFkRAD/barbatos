@@ -73,6 +73,119 @@ __global__ void argmax_f32_kernel(const float* __restrict__ logits,
     }
 }
 
+struct __align__(16) GumbelSampleParams {
+    float inv_temp;
+    uint32_t _pad;
+    uint64_t seed;
+};
+
+__global__ void sample_gumbel_f32_kernel(
+    const float* __restrict__ logits,
+    int32_t* __restrict__ out_ids,
+    int32_t vocab,
+    const GumbelSampleParams* __restrict__ params
+) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* row = logits + (size_t)r * vocab;
+
+    const float inv_temp = params ? params->inv_temp : 0.0f;
+
+    // Pass 1: find exact row max & greedy argmax
+    float best_v = -INFINITY;
+    int32_t best_i = 0;
+    for (int i = tid; i < vocab; i += blockDim.x) {
+        const float v = row[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    for (int m = 16; m > 0; m >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, m);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, m);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+    if ((tid & 31) == 0) {
+        sm_v[tid >> 5] = best_v;
+        sm_i[tid >> 5] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = sm_v[0];
+        int32_t fi = sm_i[0];
+        for (int w = 1; w < (blockDim.x >> 5); ++w) {
+            if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                fv = sm_v[w];
+                fi = sm_i[w];
+            }
+        }
+        sm_v[0] = fv;
+        sm_i[0] = fi;
+        if (inv_temp <= 0.0f) {
+            out_ids[r] = fi;
+        }
+    }
+    __syncthreads();
+    if (inv_temp <= 0.0f) return;
+
+    // Pass 2: exact Gumbel-Max restricted to min_p = 0.05 plausible head (prob >= e^-3 * p_max)
+    // Eliminates 200K-vocab tail garbage while staying 100% CUDA-Graph-capturable!
+    const float row_max = sm_v[0];
+    const float thresh = row_max - (3.0f / inv_temp);
+    const uint64_t base_seed = params->seed ^ ((uint64_t)(r + 1) * 0x9e3779b97f4a7c15ULL);
+
+    float s_best_v = -INFINITY;
+    int32_t s_best_i = sm_i[0];
+    for (int i = tid; i < vocab; i += blockDim.x) {
+        const float lv = row[i];
+        if (lv >= thresh) {
+            uint64_t z = base_seed + (uint64_t)i * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z ^= (z >> 31);
+            const float u = ((float)((uint32_t)(z >> 40)) + 0.5f) * (1.0f / 16777216.0f);
+            const float g = -__logf(-__logf(u));
+            const float v = fmaf(lv - row_max, inv_temp, g);
+            if (v > s_best_v) {
+                s_best_v = v;
+                s_best_i = i;
+            }
+        }
+    }
+
+    for (int m = 16; m > 0; m >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, s_best_v, m);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, s_best_i, m);
+        if (ov > s_best_v || (ov == s_best_v && oi < s_best_i)) {
+            s_best_v = ov;
+            s_best_i = oi;
+        }
+    }
+    if ((tid & 31) == 0) {
+        sm_v[tid >> 5] = s_best_v;
+        sm_i[tid >> 5] = s_best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = sm_v[0];
+        int32_t fi = sm_i[0];
+        for (int w = 1; w < (blockDim.x >> 5); ++w) {
+            if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                fv = sm_v[w];
+                fi = sm_i[w];
+            }
+        }
+        out_ids[r] = fi;
+    }
+}
+
 // Textbook Plausibility-Masked Contrastive Decoding (LoopCD):
 // Restricts contrast strictly to V_head = { i : dst[i] >= max(dst) + log(0.1) }
 // so implausible/EOS tokens can NEVER be boosted by subtracting negative early logits!
@@ -233,6 +346,20 @@ int32_t kiln_argmax_f32(const float* logits, int32_t* out_ids, int32_t rows, int
     if (rows <= 0 || vocab <= 0) return 0;
     argmax_f32_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(logits, out_ids, vocab);
     return set_err(cudaGetLastError(), "argmax_f32_kernel");
+}
+
+int32_t kiln_sample_gumbel_f32(
+    const float* logits,
+    int32_t* out_ids,
+    int32_t rows,
+    int32_t vocab,
+    const void* sample_params_dev,
+    void* stream
+) {
+    if (rows <= 0 || vocab <= 0) return 0;
+    sample_gumbel_f32_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(
+        logits, out_ids, vocab, (const GumbelSampleParams*)sample_params_dev);
+    return set_err(cudaGetLastError(), "sample_gumbel_f32_kernel");
 }
 
 int32_t kiln_graph_begin_capture(void* stream) {

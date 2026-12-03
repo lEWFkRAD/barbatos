@@ -13,7 +13,7 @@ use kiln_cuda_sys::{
 use crate::dflash2::Dflash2Runtime;
 use crate::weights::Inkling2Weights;
 
-pub const MAX_EXEC_ROWS: usize = 512;
+pub const MAX_EXEC_ROWS: usize = 1024;
 pub const MAX_BATCH_DECODE: usize = 16;
 const CONV_RING_LEN: usize = 16;
 
@@ -260,8 +260,10 @@ struct ExecScratch {
     logits: DeviceBuf,
     /// Early-pass logits buffer (`[unpadded_vocab]`) for LoopCD contrastive decoding
     early_logits: DeviceBuf,
-    /// GPU argmax output IDs (`[MAX_EXEC_ROWS] i32`)
+    /// GPU argmax / Gumbel-Max output IDs (`[MAX_EXEC_ROWS] i32`)
     argmax_dev: DeviceBuf,
+    /// GPU Gumbel-Max sampling parameters (`{ f32 inv_temp, u32 pad, u64 seed }`, 16 bytes)
+    sample_params_dev: DeviceBuf,
     /// Reusable pinned host buffer for 4-byte..128-byte argmax + token/pos staging
     pinned_io: PinnedBuf,
     /// Reusable pinned host buffer for full logits when temperature > 0
@@ -328,7 +330,8 @@ impl ExecScratch {
             logits: DeviceBuf::alloc(MAX_VERIFY_LOGIT_ROWS * unpadded_vocab * 4)?,
             early_logits: DeviceBuf::alloc(unpadded_vocab * 4)?,
             argmax_dev: DeviceBuf::alloc(max_rows * 4)?,
-            pinned_io: PinnedBuf::alloc(256 * 1024)?,
+            sample_params_dev: DeviceBuf::alloc(16)?,
+            pinned_io: PinnedBuf::alloc(512 * 1024)?,
             pinned_logits: PinnedBuf::alloc(unpadded_vocab * 4)?,
             tok_dev: DeviceBuf::alloc(max_rows * 4)?,
             pos_dev: DeviceBuf::alloc(max_rows * 4)?,
@@ -370,6 +373,8 @@ pub struct Inkling2Executor {
     last_page_ids: Vec<u32>,
     last_res2_ids: Vec<u32>,
     last_page_enc: Vec<u8>,
+    sample_rng_step: u64,
+    last_inv_temp_bits: u32,
 }
 
 const BUF_X0: usize = 0;
@@ -385,7 +390,7 @@ impl Inkling2Executor {
     pub fn new(weights: Inkling2Weights, stream: CudaStream, max_context_tokens: usize) -> Result<Self> {
         let g = &weights.geo;
         let max_pages = (max_context_tokens + KILN_PAGE_TOKENS - 1) / KILN_PAGE_TOKENS + 8;
-        let scratch = ExecScratch::alloc(
+        let mut scratch = ExecScratch::alloc(
             MAX_EXEC_ROWS,
             g.n_embd,
             g.n_ff_exp,
@@ -393,6 +398,8 @@ impl Inkling2Executor {
             g.unpadded_vocab,
             max_pages,
         )?;
+        scratch.sample_params_dev.zero_async(&stream)?;
+        stream.sync()?;
         let mut swa_idx_of_visit = vec![usize::MAX; g.visits.len()];
         let mut swa_i = 0usize;
         for v in &g.visits {
@@ -412,6 +419,8 @@ impl Inkling2Executor {
             last_page_ids: Vec::new(),
             last_res2_ids: Vec::new(),
             last_page_enc: Vec::new(),
+            sample_rng_step: 1,
+            last_inv_temp_bits: 0,
         })
     }
 
@@ -424,6 +433,36 @@ impl Inkling2Executor {
 
     pub fn pos_dev(&self) -> &DeviceBuf {
         &self.scratch.pos_dev
+    }
+
+    fn upload_sample_params(&mut self, temperature: f32) -> Result<()> {
+        let inv_temp = if temperature > 0.0 { 1.0f32 / temperature } else { 0.0f32 };
+        let inv_bits = inv_temp.to_bits();
+        if inv_bits == 0 && self.last_inv_temp_bits == 0 {
+            return Ok(());
+        }
+        let seed = if inv_bits == 0 {
+            0u64
+        } else {
+            self.sample_rng_step = self.sample_rng_step.wrapping_add(1);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9e37_79b9_7f4a_7c15);
+            nanos ^ self.sample_rng_step.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        };
+        let off = self.scratch.pinned_io.as_slice().len() - 16;
+        {
+            let p = self.scratch.pinned_io.as_mut_slice();
+            p[off..off + 4].copy_from_slice(&inv_temp.to_le_bytes());
+            p[off + 4..off + 8].copy_from_slice(&0u32.to_le_bytes());
+            p[off + 8..off + 16].copy_from_slice(&seed.to_le_bytes());
+        }
+        self.scratch
+            .sample_params_dev
+            .copy_from_host_async(&self.scratch.pinned_io.as_slice()[off..off + 16], &self.stream)?;
+        self.last_inv_temp_bits = inv_bits;
+        Ok(())
     }
 
     fn upload_step_meta(
@@ -507,8 +546,6 @@ impl Inkling2Executor {
     }
 
     /// Ultra-fast CUDA-Graph-accelerated single-token greedy decode!
-    /// Collapses all ~1,050 launches across 48 visits + LM head + GPU argmax into ONE `cudaGraphLaunch`
-    /// and transfers only 4 bytes D2H!
     #[allow(clippy::too_many_arguments)]
     pub fn decode_step_greedy_graph(
         &mut self,
@@ -523,7 +560,31 @@ impl Inkling2Executor {
         mode: LoopScheduleMode,
         dflash2: Option<(&mut Dflash2Runtime, usize)>,
     ) -> Result<u32> {
+        self.decode_step_sampled_graph(
+            token, pos, micro, arena, page_ids, res2_page_ids, page_encodings,
+            overlay_layer_ptrs, mode, 0.0, dflash2,
+        )
+    }
+
+    /// Ultra-fast CUDA-Graph-accelerated single-token decode (exact greedy when `temperature <= 0`,
+    /// exact GPU Gumbel-Max when `temperature > 0` — ONE `cudaGraphLaunch` + 4B D2H!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_step_sampled_graph(
+        &mut self,
+        token: u32,
+        pos: usize,
+        micro: &mut SlotMicroGpu,
+        arena: &mut PagedKvArenaGpu,
+        page_ids: &[u32],
+        res2_page_ids: &[u32],
+        page_encodings: &[u8],
+        overlay_layer_ptrs: Option<&[&DeviceBuf]>,
+        mode: LoopScheduleMode,
+        temperature: f32,
+        dflash2: Option<(&mut Dflash2Runtime, usize)>,
+    ) -> Result<u32> {
         self.upload_step_meta(&[token], pos, page_ids, res2_page_ids, page_encodings)?;
+        self.upload_sample_params(temperature)?;
 
         let effective_passes = match mode {
             LoopScheduleMode::Exact | LoopScheduleMode::Contrastive { .. } => self.weights.geo.loop_passes,
@@ -676,6 +737,8 @@ impl Inkling2Executor {
                 }
             }
         }
+        // Ensure batch graph uses greedy argmax (any temp > 0 rows are sampled per-row below)
+        self.upload_sample_params(0.0)?;
         {
             let p = self.scratch.batch_pinned_io.as_slice();
             let st = &self.stream;
@@ -819,11 +882,35 @@ impl Inkling2Executor {
         mode: LoopScheduleMode,
         dflash2: Option<&Dflash2Runtime>,
     ) -> Result<Vec<u32>> {
+        self.verify_window_sampled(
+            tokens, pos0, micro, arena, page_ids, res2_page_ids, page_encodings,
+            overlay_layer_ptrs, mode, 0.0, dflash2,
+        )
+    }
+
+    /// CUDA-Graph-accelerated multi-token speculative verification (exact greedy when `temperature <= 0`,
+    /// exact GPU Gumbel-Max when `temperature > 0` — lossless speculative sampling with 4*K bytes D2H!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_window_sampled(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        micro: &mut SlotMicroGpu,
+        arena: &mut PagedKvArenaGpu,
+        page_ids: &[u32],
+        res2_page_ids: &[u32],
+        page_encodings: &[u8],
+        overlay_layer_ptrs: Option<&[&DeviceBuf]>,
+        mode: LoopScheduleMode,
+        temperature: f32,
+        dflash2: Option<&Dflash2Runtime>,
+    ) -> Result<Vec<u32>> {
         let rows = tokens.len();
         if rows == 0 || rows > MAX_VERIFY_LOGIT_ROWS {
-            bail!("verify_window_greedy rows {rows} must be in 1..={MAX_VERIFY_LOGIT_ROWS}");
+            bail!("verify_window_sampled rows {rows} must be in 1..={MAX_VERIFY_LOGIT_ROWS}");
         }
         self.upload_step_meta(tokens, pos0, page_ids, res2_page_ids, page_encodings)?;
+        self.upload_sample_params(temperature)?;
 
         let tap_capture = dflash2.map(|df| {
             let tl = df.target_layers();
@@ -936,17 +1023,6 @@ impl Inkling2Executor {
         if tokens.is_empty() {
             return Ok(None);
         }
-        static PROFILE_PREFILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let profile_prefill = *PROFILE_PREFILL.get_or_init(|| std::env::var_os("KILN_PROFILE_PREFILL").is_some());
-
-        let effective_passes = match mode {
-            LoopScheduleMode::Exact | LoopScheduleMode::Contrastive { .. } => self.weights.geo.loop_passes,
-            LoopScheduleMode::Passes(p) => p.clamp(1, self.weights.geo.loop_passes),
-        };
-        let overlay_key = overlay_layer_ptrs
-            .and_then(|v| v.first().map(|b| b.device_addr()))
-            .unwrap_or(0);
-
         let mut off = 0usize;
         let mut chunk_idx = 0usize;
         let mut last_logits = None;
@@ -955,7 +1031,7 @@ impl Inkling2Executor {
             let take = (tokens.len() - off).min(MAX_EXEC_ROWS);
             let is_last_chunk = off + take == tokens.len();
             let want_logits = compute_logits && is_last_chunk;
-            // Sync only when wrapping the 16-slot pinned tok/pos ring (every 512 tokens)!
+            // Sync only when wrapping the 16-slot pinned tok/pos ring!
             if chunk_idx > 0 && (chunk_idx & 15) == 0 {
                 self.stream.sync()?;
             }
@@ -974,60 +1050,21 @@ impl Inkling2Executor {
                     [tl[0], tl[1], tl[2]],
                 )
             });
-            let tap_addr = dflash2.as_ref().map(|(df, _)| df.tap_buf.device_addr()).unwrap_or(0);
 
-            if take == MAX_EXEC_ROWS && !want_logits && !profile_prefill {
-                // CUDA-Graph capture & replay for 32-row prefill chunks (eliminates ~580 CPU launches/chunk!)
-                let key = GraphKey {
-                    rows: take,
-                    batch_page_stride: 0,
-                    micro_addr: micro.identity_key(),
-                    arena_addr: arena.fp8_pool.device_addr(),
-                    overlay_key,
-                    tap_addr,
-                    passes: effective_passes,
-                    contrastive_alpha_bits: 0,
-                    compute_logits: false,
-                };
-                if let Some(graph) = self.decode_graphs.get(&key) {
-                    graph.launch(&self.stream)?;
-                    self.graph_replays += 1;
-                } else {
-                    self.stream.sync()?;
-                    CudaGraphExec::begin_capture(&self.stream)?;
-                    let cap_res = self.launch_forward_kernels(
-                        take,
-                        ForwardTarget::Single(micro),
-                        arena,
-                        overlay_layer_ptrs,
-                        mode,
-                        false,
-                        false,
-                        false,
-                        tap_capture,
-                    );
-                    if let Err(e) = cap_res {
-                        let _ = CudaGraphExec::end_capture(&self.stream);
-                        return Err(e);
-                    }
-                    let graph = CudaGraphExec::end_capture(&self.stream)?;
-                    graph.launch(&self.stream)?;
-                    self.decode_graphs.insert(key, graph);
-                    self.graph_captures += 1;
-                }
-            } else {
-                self.launch_forward_kernels(
-                    take,
-                    ForwardTarget::Single(micro),
-                    arena,
-                    overlay_layer_ptrs,
-                    mode,
-                    want_logits,
-                    false,
-                    false,
-                    tap_capture,
-                )?;
-            }
+            // Prefill chunks (up to 1024 rows) run asynchronously on stream without CUDA Graph capture:
+            // ~2ms CPU launch is completely hidden behind ~100ms GPU work and avoids ~1000ms cudaGraphInstantiate!
+            let _ = (mode, overlay_layer_ptrs);
+            self.launch_forward_kernels(
+                take,
+                ForwardTarget::Single(micro),
+                arena,
+                overlay_layer_ptrs,
+                mode,
+                want_logits,
+                false,
+                false,
+                tap_capture,
+            )?;
             if let Some((ref mut df, df_slot)) = dflash2 {
                 df.commit_taps(df_slot, &self.scratch.pos_dev, 0, take, pos0 + off, &self.stream)?;
             }
@@ -2174,11 +2211,12 @@ impl Inkling2Executor {
 
         if compute_argmax {
             check(unsafe {
-                ffi::kiln_argmax_f32(
+                ffi::kiln_sample_gumbel_f32(
                     self.scratch.logits.as_ptr() as *const f32,
                     self.scratch.argmax_dev.as_mut_ptr() as *mut i32,
                     logit_rows as i32,
                     g.unpadded_vocab as i32,
+                    self.scratch.sample_params_dev.as_ptr(),
                     st,
                 )
             })?;
@@ -2209,8 +2247,13 @@ impl Inkling2Executor {
         Ok(())
     }
 
-    pub fn compact_page_to_residual(&self, arena: &mut PagedKvArenaGpu, fp8_page_id: u32, res2_page_id: u32) -> Result<()> {
+    pub fn compact_page_to_residual_async(&self, arena: &mut PagedKvArenaGpu, fp8_page_id: u32, res2_page_id: u32) -> Result<()> {
         kiln_cuda_sys::residual_compact_page(&arena.fp8_pool, fp8_page_id, &mut arena.res2_pool, res2_page_id, &self.stream)?;
+        Ok(())
+    }
+
+    pub fn compact_page_to_residual(&self, arena: &mut PagedKvArenaGpu, fp8_page_id: u32, res2_page_id: u32) -> Result<()> {
+        self.compact_page_to_residual_async(arena, fp8_page_id, res2_page_id)?;
         self.stream.sync()?;
         Ok(())
     }

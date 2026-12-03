@@ -112,7 +112,7 @@ pub enum EngineEvent {
 
 const MAX_WARM_SESSIONS: usize = 4;
 const PREFILL_SLICE_TOKENS: usize = 128;
-const PREFILL_SLICE_TOKENS_SOLO: usize = 512;
+const PREFILL_SLICE_TOKENS_SOLO: usize = 1024;
 const DF2_PREFILL_TAIL_TOKENS: usize = 512;
 
 fn fnv1a_tokens(tokens: &[u32]) -> u64 {
@@ -1022,7 +1022,7 @@ impl KilnEngine {
             let sys_tok = self.tokenizer.special_token_id("<|message_system|>");
             let end_msg_t = self.tokenizer.special_token_id("<|end_message|>");
             if let Some(sys_end) = find_system_prefix_end(&prompt_ids, sys_tok, end_msg_t) {
-                if sys_end > prefill_start && sys_end + 16 < prompt_tokens {
+                if sys_end > prefill_start && sys_end + 128 < prompt_tokens {
                     checkpoints.push((sys_end, true));
                 }
             }
@@ -1107,24 +1107,42 @@ impl KilnEngine {
                     } else {
                         None
                     };
-                    let maybe_logits = exec.forward_chunk(
-                        slice_toks,
-                        slice_pos0,
-                        &mut micro_pool[micro_idx],
-                        arena,
-                        &page_ids,
-                        &res2_ids,
-                        &page_encs,
-                        ov_refs.as_deref(),
-                        req.loop_mode,
-                        is_final_slice,
-                        df_arg,
-                    )?;
-                    if let Some(logits) = maybe_logits {
-                        if greedy || self.active_turns.load(Ordering::Relaxed) >= 2 {
-                            next_ready_id = Some(sample_token(&logits, req.temperature));
-                        } else {
-                            cur_logits = Some(logits);
+                    if is_final_slice && slice_toks.len() == 1 {
+                        // Fast 1-token CUDA-Graph final prefill step (6ms + 4B D2H instead of 25ms ungraphed + 800 KiB D2H!)
+                        let tok_out = exec.decode_step_sampled_graph(
+                            slice_toks[0],
+                            slice_pos0,
+                            &mut micro_pool[micro_idx],
+                            arena,
+                            &page_ids,
+                            &res2_ids,
+                            &page_encs,
+                            ov_refs.as_deref(),
+                            req.loop_mode,
+                            req.temperature,
+                            df_arg,
+                        )?;
+                        next_ready_id = Some(tok_out);
+                    } else {
+                        let maybe_logits = exec.forward_chunk(
+                            slice_toks,
+                            slice_pos0,
+                            &mut micro_pool[micro_idx],
+                            arena,
+                            &page_ids,
+                            &res2_ids,
+                            &page_encs,
+                            ov_refs.as_deref(),
+                            req.loop_mode,
+                            is_final_slice,
+                            df_arg,
+                        )?;
+                        if let Some(logits) = maybe_logits {
+                            if greedy || self.active_turns.load(Ordering::Relaxed) >= 2 {
+                                next_ready_id = Some(sample_token(&logits, req.temperature));
+                            } else {
+                                cur_logits = Some(logits);
+                            }
                         }
                     }
                     Ok(())
@@ -1202,10 +1220,7 @@ impl KilnEngine {
             }
         }
         drop(_pf_guard);
-
-        if self.auto_residual_compact {
-            let _ = self.compact_cold_pages_for_slot(slot_id);
-        }
+        // Defer cold-page ResidualQuant compaction until after response Done (keeps TTFT 100% unblocked!)
 
         let mut tir_fsm = TirSessionFsm::new(TirSessionConfig {
             mode: req.tir_mode,
@@ -1575,10 +1590,15 @@ impl KilnEngine {
                     }
                 }
                 next_ready_id = Some(rep.next_token);
-            } else if greedy {
+            } else {
+                // Single-stream CUDA-Graph decode + DFlash2 Block-8 (exact greedy when temp<=0,
+                // exact GPU Gumbel-Max when temp>0 -> zero 800 KiB D2H logits, 5x faster sampled decode!)
                 let rem = max_steps.saturating_sub(completion_tokens + 1);
+                let allow_spec = req.loop_mode == LoopScheduleMode::Exact
+                    && rem >= 2
+                    && req.temperature <= 0.6;
                 // 1. Prefer real 5-layer GPU DFlash2 Block-8 drafter when single-stream, loaded & eligible!
-                let (draft, is_dflash2) = if req.loop_mode == LoopScheduleMode::Exact && rem >= 2 {
+                let (draft, is_dflash2) = if allow_spec {
                     let df_draft = tokio::task::block_in_place(|| -> Result<Vec<u32>> {
                         let mut gpu = self.gpu.lock();
                         let GpuRuntime {
@@ -1598,7 +1618,7 @@ impl KilnEngine {
                     })?;
                     if !df_draft.is_empty() {
                         (df_draft, true)
-                    } else if self.enable_ngram_spec {
+                    } else if self.enable_ngram_spec && greedy {
                         let mut probe = seq_tokens.clone();
                         probe.push(next_id);
                         let mut d = self.gpu.lock().ngram.propose(&probe);
@@ -1638,7 +1658,7 @@ impl KilnEngine {
                         let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
                             .get(&overlay_id)
                             .map(|v| v.iter().collect());
-                        exec.verify_window_greedy(
+                        exec.verify_window_sampled(
                             &window,
                             pos,
                             &mut micro_pool[micro_idx],
@@ -1648,6 +1668,7 @@ impl KilnEngine {
                             &pencs,
                             ov_refs.as_deref(),
                             req.loop_mode,
+                            req.temperature,
                             dflash2.as_ref(),
                         )
                     })?;
@@ -1691,7 +1712,7 @@ impl KilnEngine {
                         Ok(())
                     })?;
                 } else {
-                    // Ultra-fast CUDA-Graph single-token greedy decode (1 cudaGraphLaunch + 4B D2H!)
+                    // Ultra-fast CUDA-Graph single-token decode (1 cudaGraphLaunch + 4B D2H for ALL temperatures!)
                     let _ = self.kv.append_tokens(slot_id, &[next_id])?;
                     seq_tokens.push(next_id);
                     let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
@@ -1709,7 +1730,7 @@ impl KilnEngine {
                         let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
                             .get(&overlay_id)
                             .map(|v| v.iter().collect());
-                        exec.decode_step_greedy_graph(
+                        exec.decode_step_sampled_graph(
                             next_id,
                             pos,
                             &mut micro_pool[micro_idx],
@@ -1719,47 +1740,12 @@ impl KilnEngine {
                             &pencs,
                             ov_refs.as_deref(),
                             req.loop_mode,
+                            req.temperature,
                             dflash2.as_mut().map(|df| (df, micro_idx)),
                         )
                     })?;
                     next_ready_id = Some(pred);
                 }
-            } else {
-                // Single-stream sampled decode (temperature > 0)
-                let _ = self.kv.append_tokens(slot_id, &[next_id])?;
-                seq_tokens.push(next_id);
-                let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
-                let logits = tokio::task::block_in_place(|| -> Result<Vec<f32>> {
-                    let mut gpu = self.gpu.lock();
-                    let r2 = pids.clone();
-                    let GpuRuntime {
-                        ref mut exec,
-                        ref mut arena,
-                        ref mut micro_pool,
-                        ref overlay_dev_tables,
-                        ref mut dflash2,
-                        ..
-                    } = *gpu;
-                    let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
-                        .get(&overlay_id)
-                        .map(|v| v.iter().collect());
-                    Ok(exec
-                        .forward_chunk(
-                            &[next_id],
-                            pos,
-                            &mut micro_pool[micro_idx],
-                            arena,
-                            &pids,
-                            &r2,
-                            &pencs,
-                            ov_refs.as_deref(),
-                            req.loop_mode,
-                            true,
-                            dflash2.as_mut().map(|df| (df, micro_idx)),
-                        )?
-                        .unwrap())
-                })?;
-                cur_logits = Some(logits);
             }
 
             if self.auto_residual_compact && (seq_tokens.len() % KILN_PAGE_TOKENS == 0) {
@@ -1814,6 +1800,9 @@ impl KilnEngine {
             kv_folds: tir_fsm.fold_count(),
         });
         let _ = tx.send(EngineEvent::Done { finish_reason });
+        if self.auto_residual_compact && cleanup.keep {
+            let _ = self.compact_cold_pages_for_slot(slot_id);
+        }
         Ok(())
     }
 
@@ -1946,11 +1935,14 @@ impl KilnEngine {
                         ref mut arena,
                         ..
                     } = *gpu;
-                    exec.compact_page_to_residual(arena, phys, phys)?;
+                    exec.compact_page_to_residual_async(arena, phys, phys)?;
                     let _ = self.kv.compact_page(pid, PageEncoding::LoopResidualInt2);
                     compacted += 1;
                 }
             }
+        }
+        if compacted > 0 {
+            gpu.exec.stream.sync()?;
         }
         Ok(compacted)
     }

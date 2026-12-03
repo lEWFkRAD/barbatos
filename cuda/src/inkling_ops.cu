@@ -856,6 +856,290 @@ __global__ void __launch_bounds__(128) ctrl_gfb_3x_bf16_tile8_kernel(
     }
 }
 
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float& c0, float& c1, float& c2, float& c3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ uint32_t u32_from_bf162(__nv_bfloat162 v) {
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+// 64x64 SMEM-Tiled SM 12.0 BF16 Tensor Core controller down projection (8x fewer weight HBM reads!)
+__global__ void __launch_bounds__(128) ctrl_down_bf16_tile64_mma_kernel(
+    const uint16_t* __restrict__ d0,
+    const uint16_t* __restrict__ d1,
+    const uint16_t* __restrict__ d2,
+    const float* __restrict__ pair_in,
+    float* __restrict__ z_out,
+    int32_t rows,
+    int32_t rank,
+    int32_t in_dim
+) {
+    __shared__ uint32_t s_w[64][17]; // 64 x 32 bf16 (packed as 16 u32 + 1 pad = bank-conflict-free!)
+    __shared__ uint32_t s_x[64][17];
+
+    const int m0 = blockIdx.x * 64;
+    const int r0 = blockIdx.y * 64;
+    const int s = blockIdx.z;
+    if (m0 >= rank || r0 >= rows) return;
+
+    const uint16_t* w = (s == 0) ? d0 : (s == 1 ? d1 : d2);
+    const float* slot_pair = pair_in + (size_t)s * ((size_t)rows * in_dim);
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = lane >> 2;
+    const int t4 = lane & 3;
+    const int wm_base = (warp >> 1) * 32;
+    const int wn_base = (warp & 1) * 32;
+
+    const int ld_row = tid >> 2;      // 0..31 (2 passes for 64 rows)
+    const int ld_k8 = (tid & 3) << 3; // 0, 8, 16, 24 bf16 elems (= 4 u32 words)
+    const int ld_u4 = (tid & 3) << 2; // 0, 4, 8, 12 u32 words
+
+    float acc[2][4][4];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            acc[mt][nt][0] = 0.0f; acc[mt][nt][1] = 0.0f;
+            acc[mt][nt][2] = 0.0f; acc[mt][nt][3] = 0.0f;
+        }
+    }
+
+    for (int k0 = 0; k0 < in_dim; k0 += 32) {
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int idx = p * 32 + ld_row;
+            const int gm = m0 + idx;
+            const int gr = r0 + idx;
+            if (gm < rank) {
+                const uint4 wu = __ldg(reinterpret_cast<const uint4*>(w + (size_t)gm * in_dim + k0 + ld_k8));
+                s_w[idx][ld_u4 + 0] = wu.x;
+                s_w[idx][ld_u4 + 1] = wu.y;
+                s_w[idx][ld_u4 + 2] = wu.z;
+                s_w[idx][ld_u4 + 3] = wu.w;
+            } else {
+                s_w[idx][ld_u4 + 0] = 0u; s_w[idx][ld_u4 + 1] = 0u;
+                s_w[idx][ld_u4 + 2] = 0u; s_w[idx][ld_u4 + 3] = 0u;
+            }
+            if (gr < rows) {
+                const float* xp = slot_pair + (size_t)gr * in_dim + k0 + ld_k8;
+                const float4 x0 = __ldg(reinterpret_cast<const float4*>(xp));
+                const float4 x1 = __ldg(reinterpret_cast<const float4*>(xp + 4));
+                s_x[idx][ld_u4 + 0] = u32_from_bf162(__floats2bfloat162_rn(x0.x, x0.y));
+                s_x[idx][ld_u4 + 1] = u32_from_bf162(__floats2bfloat162_rn(x0.z, x0.w));
+                s_x[idx][ld_u4 + 2] = u32_from_bf162(__floats2bfloat162_rn(x1.x, x1.y));
+                s_x[idx][ld_u4 + 3] = u32_from_bf162(__floats2bfloat162_rn(x1.z, x1.w));
+            } else {
+                s_x[idx][ld_u4 + 0] = 0u; s_x[idx][ld_u4 + 1] = 0u;
+                s_x[idx][ld_u4 + 2] = 0u; s_x[idx][ld_u4 + 3] = 0u;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int ks = 0; ks < 16; ks += 8) {
+            uint32_t a0[2], a1[2], a2[2], a3[2];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const int mr = wm_base + mt * 16;
+                a0[mt] = s_w[mr + grp    ][ks + t4    ];
+                a1[mt] = s_w[mr + grp + 8][ks + t4    ];
+                a2[mt] = s_w[mr + grp    ][ks + t4 + 4];
+                a3[mt] = s_w[mr + grp + 8][ks + t4 + 4];
+            }
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int nr = wn_base + nt * 8;
+                const uint32_t b0 = s_x[nr + grp][ks + t4    ];
+                const uint32_t b1 = s_x[nr + grp][ks + t4 + 4];
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    mma_m16n8k16_bf16(
+                        acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3],
+                        a0[mt], a1[mt], a2[mt], a3[mt], b0, b1);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    float* z_slot = z_out + (size_t)s * ((size_t)rows * rank);
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        const int om0 = m0 + wm_base + mt * 16 + grp;
+        const int om1 = om0 + 8;
+        const bool v0 = (om0 < rank);
+        const bool v1 = (om1 < rank);
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int or0 = r0 + wn_base + nt * 8 + t4 * 2;
+            const int or1 = or0 + 1;
+            if (v0 && or0 < rows) z_slot[(size_t)or0 * rank + om0] = acc[mt][nt][0];
+            if (v0 && or1 < rows) z_slot[(size_t)or1 * rank + om0] = acc[mt][nt][1];
+            if (v1 && or0 < rows) z_slot[(size_t)or0 * rank + om1] = acc[mt][nt][2];
+            if (v1 && or1 < rows) z_slot[(size_t)or1 * rank + om1] = acc[mt][nt][3];
+        }
+    }
+}
+
+// 64x64 SMEM-Tiled SM 12.0 BF16 Tensor Core fused gain+forget+blend (8x fewer weight HBM reads!)
+__global__ void __launch_bounds__(128) ctrl_gfb_3x_bf16_tile64_mma_kernel(
+    const float* __restrict__ dest_base,
+    int32_t dest_is_distinct,
+    const float* __restrict__ msg_base,
+    const float* __restrict__ z_3x,
+    const uint16_t* __restrict__ g0, const uint16_t* __restrict__ f0,
+    const uint16_t* __restrict__ g1, const uint16_t* __restrict__ f1,
+    const uint16_t* __restrict__ g2, const uint16_t* __restrict__ f2,
+    float* __restrict__ out_3x,
+    int32_t rows,
+    int32_t dim,
+    int32_t rank
+) {
+    __shared__ uint32_t s_z[64][33]; // 64 rows x up to 64 bf16 (32 u32 + 1 pad = 8.4 KiB)
+    __shared__ uint32_t s_g[64][9];  // 64 ch x 16 bf16 (8 u32 + 1 pad = 2.3 KiB)
+    __shared__ uint32_t s_f[64][9];  // 64 ch x 16 bf16 (2.3 KiB)
+
+    const int m0 = blockIdx.x * 64;
+    const int r0 = blockIdx.y * 64;
+    const int s = blockIdx.z;
+    if (m0 >= dim || r0 >= rows) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = lane >> 2;
+    const int t4 = lane & 3;
+    const int wm_base = (warp >> 1) * 32;
+    const int wn_base = (warp & 1) * 32;
+
+    // Load z[r0..r0+63, 0..rank-1] ONCE into s_z as packed bf16x2
+    const float* z_slot = z_3x + (size_t)s * ((size_t)rows * rank);
+    const int rank_u32 = rank >> 1;
+    const int total_zu = 64 * rank_u32;
+    for (int idx = tid; idx < total_zu; idx += 128) {
+        const int ri = idx / rank_u32;
+        const int ku = idx - ri * rank_u32;
+        const int gr = r0 + ri;
+        if (gr < rows) {
+            const float2 zv = *reinterpret_cast<const float2*>(z_slot + (size_t)gr * rank + (ku << 1));
+            s_z[ri][ku] = u32_from_bf162(__floats2bfloat162_rn(zv.x, zv.y));
+        } else {
+            s_z[ri][ku] = 0u;
+        }
+    }
+    __syncthreads();
+
+    const uint16_t* gw_base = (s == 0) ? g0 : (s == 1 ? g1 : g2);
+    const uint16_t* fw_base = (s == 0) ? f0 : (s == 1 ? f1 : f2);
+
+    float ga[2][4][4], fa[2][4][4];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            ga[mt][nt][0] = 0.0f; ga[mt][nt][1] = 0.0f; ga[mt][nt][2] = 0.0f; ga[mt][nt][3] = 0.0f;
+            fa[mt][nt][0] = 0.0f; fa[mt][nt][1] = 0.0f; fa[mt][nt][2] = 0.0f; fa[mt][nt][3] = 0.0f;
+        }
+    }
+
+    const int ld_m = tid >> 1;      // 0..63
+    const int ld_h = tid & 1;       // 0 or 1 (8 bf16 = uint4 = 4 u32)
+    const int gm_ld = m0 + ld_m;
+    const bool vm_ld = (gm_ld < dim);
+
+    for (int k0 = 0; k0 < rank; k0 += 16) {
+        const int u0 = ld_h << 2;
+        if (vm_ld) {
+            const uint4 gu = __ldg(reinterpret_cast<const uint4*>(gw_base + (size_t)gm_ld * rank + k0 + (ld_h << 3)));
+            const uint4 fu = __ldg(reinterpret_cast<const uint4*>(fw_base + (size_t)gm_ld * rank + k0 + (ld_h << 3)));
+            s_g[ld_m][u0 + 0] = gu.x; s_g[ld_m][u0 + 1] = gu.y; s_g[ld_m][u0 + 2] = gu.z; s_g[ld_m][u0 + 3] = gu.w;
+            s_f[ld_m][u0 + 0] = fu.x; s_f[ld_m][u0 + 1] = fu.y; s_f[ld_m][u0 + 2] = fu.z; s_f[ld_m][u0 + 3] = fu.w;
+        } else {
+            s_g[ld_m][u0 + 0] = 0u; s_g[ld_m][u0 + 1] = 0u; s_g[ld_m][u0 + 2] = 0u; s_g[ld_m][u0 + 3] = 0u;
+            s_f[ld_m][u0 + 0] = 0u; s_f[ld_m][u0 + 1] = 0u; s_f[ld_m][u0 + 2] = 0u; s_f[ld_m][u0 + 3] = 0u;
+        }
+        __syncthreads();
+
+        uint32_t ga0[2], ga1[2], ga2[2], ga3[2];
+        uint32_t fa0[2], fa1[2], fa2[2], fa3[2];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int mr = wm_base + mt * 16;
+            ga0[mt] = s_g[mr + grp    ][t4    ];
+            ga1[mt] = s_g[mr + grp + 8][t4    ];
+            ga2[mt] = s_g[mr + grp    ][t4 + 4];
+            ga3[mt] = s_g[mr + grp + 8][t4 + 4];
+            fa0[mt] = s_f[mr + grp    ][t4    ];
+            fa1[mt] = s_f[mr + grp + 8][t4    ];
+            fa2[mt] = s_f[mr + grp    ][t4 + 4];
+            fa3[mt] = s_f[mr + grp + 8][t4 + 4];
+        }
+        const int ku0 = k0 >> 1;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int nr = wn_base + nt * 8;
+            const uint32_t b0 = s_z[nr + grp][ku0 + t4    ];
+            const uint32_t b1 = s_z[nr + grp][ku0 + t4 + 4];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                mma_m16n8k16_bf16(ga[mt][nt][0], ga[mt][nt][1], ga[mt][nt][2], ga[mt][nt][3],
+                                  ga0[mt], ga1[mt], ga2[mt], ga3[mt], b0, b1);
+                mma_m16n8k16_bf16(fa[mt][nt][0], fa[mt][nt][1], fa[mt][nt][2], fa[mt][nt][3],
+                                  fa0[mt], fa1[mt], fa2[mt], fa3[mt], b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+
+    const size_t slot_stride = (size_t)rows * dim;
+    const size_t dst_slot_off = (size_t)s * slot_stride;
+    const size_t src_slot_off = dest_is_distinct ? dst_slot_off : 0;
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        const int c0 = m0 + wm_base + mt * 16 + grp;
+        const int c1 = c0 + 8;
+        const bool vc0 = (c0 < dim);
+        const bool vc1 = (c1 < dim);
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int or0 = r0 + wn_base + nt * 8 + t4 * 2;
+            const int or1 = or0 + 1;
+            if (vc0 && or0 < rows) {
+                const size_t off = (size_t)or0 * dim + c0;
+                out_3x[dst_slot_off + off] = (1.0f - fast_tanh(fa[mt][nt][0])) * dest_base[src_slot_off + off]
+                                           + fast_tanh(ga[mt][nt][0]) * msg_base[dst_slot_off + off];
+            }
+            if (vc0 && or1 < rows) {
+                const size_t off = (size_t)or1 * dim + c0;
+                out_3x[dst_slot_off + off] = (1.0f - fast_tanh(fa[mt][nt][1])) * dest_base[src_slot_off + off]
+                                           + fast_tanh(ga[mt][nt][1]) * msg_base[dst_slot_off + off];
+            }
+            if (vc1 && or0 < rows) {
+                const size_t off = (size_t)or0 * dim + c1;
+                out_3x[dst_slot_off + off] = (1.0f - fast_tanh(fa[mt][nt][2])) * dest_base[src_slot_off + off]
+                                           + fast_tanh(ga[mt][nt][2]) * msg_base[dst_slot_off + off];
+            }
+            if (vc1 && or1 < rows) {
+                const size_t off = (size_t)or1 * dim + c1;
+                out_3x[dst_slot_off + off] = (1.0f - fast_tanh(fa[mt][nt][3])) * dest_base[src_slot_off + off]
+                                           + fast_tanh(ga[mt][nt][3]) * msg_base[dst_slot_off + off];
+            }
+        }
+    }
+}
+
 // Single-read multi-slot vectorized RMSNorm + fused in-register Q8_1 quantization (keeps x hot in SMEM!)
 __global__ void __launch_bounds__(256) rmsnorm_multi_f32_kernel(
     const float* __restrict__ x_base,
@@ -1756,6 +2040,14 @@ int32_t kiln_ctrl_gain_forget_blend_bf16(
     void* stream
 ) {
     if (rows <= 0 || dim <= 0) return 0;
+    if (rows >= 32 && rank <= 64 && (rank & 15) == 0) {
+        dim3 grid((dim + 63) / 64, (rows + 63) / 64, 1);
+        ctrl_gfb_3x_bf16_tile64_mma_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+            dest, 0, msg, z_f32,
+            gain_bf16, forget_bf16, gain_bf16, forget_bf16, gain_bf16, forget_bf16,
+            out, rows, dim, rank);
+        return (int32_t)cudaGetLastError();
+    }
     if (rows >= 2 && rank <= 64) {
         dim3 grid((dim + 15) / 16, (rows + 7) / 8, 1);
         ctrl_gfb_3x_bf16_tile8_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
@@ -1800,6 +2092,12 @@ int32_t kiln_ctrl_down_bf16(
     void* stream
 ) {
     if (rows <= 0 || rank <= 0 || n_slots <= 0) return 0;
+    if (rows >= 32 && (in_dim & 31) == 0) {
+        dim3 grid((rank + 63) / 64, (rows + 63) / 64, n_slots);
+        ctrl_down_bf16_tile64_mma_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+            down0, down1, down2, pair_in, z_out, rows, rank, in_dim);
+        return (int32_t)cudaGetLastError();
+    }
     if (rows >= 2) {
         if (n_slots == 1) {
             dim3 grid(rank, (rows + 3) / 4, 1);
@@ -1833,6 +2131,13 @@ int32_t kiln_ctrl_gfb_3x_bf16(
     void* stream
 ) {
     if (rows <= 0 || dim <= 0) return 0;
+    if (rows >= 32 && rank <= 64 && (rank & 15) == 0) {
+        dim3 grid((dim + 63) / 64, (rows + 63) / 64, 3);
+        ctrl_gfb_3x_bf16_tile64_mma_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+            dest_base, dest_is_distinct, msg_base, z_3x,
+            g0, f0, g1, f1, g2, f2, out_3x, rows, dim, rank);
+        return (int32_t)cudaGetLastError();
+    }
     if (rows >= 2 && rank <= 64) {
         dim3 grid((dim + 15) / 16, (rows + 7) / 8, 3);
         ctrl_gfb_3x_bf16_tile8_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(

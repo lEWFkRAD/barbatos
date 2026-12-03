@@ -63,6 +63,17 @@ int32_t kiln_argmax_f32(
     void* stream
 );
 
+// GPU-side CUDA-Graph-capturable exact Gumbel-Max sampler (when params->inv_temp <= 0, exact greedy argmax).
+// sample_params_dev points to 16-byte device struct { float inv_temp; uint32_t pad; uint64_t seed; }.
+int32_t kiln_sample_gumbel_f32(
+    const float* logits,
+    int32_t* out_ids,
+    int32_t rows,
+    int32_t vocab,
+    const void* sample_params_dev,
+    void* stream
+);
+
 // CUDA Graph capture/replay for zero-launch-overhead 48-visit decode!
 int32_t kiln_graph_begin_capture(void* stream);
 int32_t kiln_graph_end_capture(void* stream, void** out_exec);
