@@ -457,15 +457,13 @@ __global__ void __launch_bounds__(64) q8_0_soa_swiglu_preq_tile8_kernel(
     }
 }
 
-// ---- SM 12.0 Blackwell INT8 Tensor Core mma.sync.m16n8k32 + 128-bit int4 ldmatrix.x4 SoA Q8_0 x Q8_1 GEMM ----
-// Exact 1:1 K=32 match with Q8_0's 32-element block size!
-// 1x LDG.E.128 (int4) per lane -> 32 contiguous bytes/row (100% HBM sector efficiency!) -> ldmatrix.x4 -> mma.sync!
+// ---- SM 12.0 Blackwell INT8 Tensor Core mma.sync.m16n8k32 SoA Q8_0 x Q8_1 GEMM ----
+// Exact 1:1 K=32 match with Q8_0's 32-element block size! Zero SMEM in K-loop (direct register loads -> mma.sync)!
 template <int N_TILES>
-__device__ __forceinline__ void mma_q8_0_soa_kslice_ldm(
+__device__ __forceinline__ void mma_q8_0_soa_kslice(
     const int8_t* __restrict__ qs_base,
     const uint16_t* __restrict__ ds_base,
     const SmemQ8_1* __restrict__ x_q8_1,
-    int4 sm_a_warp[16][2],
     int32_t m0,
     int32_t out_dim,
     int32_t r0,
@@ -477,23 +475,17 @@ __device__ __forceinline__ void mma_q8_0_soa_kslice_ldm(
     int lane,
     float (&acc)[N_TILES][4]
 ) {
-    const int grp = lane >> 2;  // 0..7
-    const int tg = lane & 3;    // 0..3
-    const int r_ld = lane >> 1; // 0..15 (2 consecutive lanes load 32 contiguous bytes of row m0+r_ld!)
-    const int h_ld = lane & 1;  // 0 (bytes 0..15) or 1 (bytes 16..31)
-    const int row_ld = m0 + r_ld;
-    const bool v_ld = (row_ld < out_dim);
-    const int4* wq4_ld = reinterpret_cast<const int4*>(qs_base + (size_t)(v_ld ? row_ld : 0) * in_dim);
-
+    const int grp = lane >> 2; // 0..7
+    const int tg = lane & 3;   // 0..3
     const int row_m0 = m0 + grp;
     const int row_m1 = m0 + grp + 8;
     const bool v_m0 = (row_m0 < out_dim);
     const bool v_m1 = (row_m1 < out_dim);
+
+    const int32_t* wq_m0 = reinterpret_cast<const int32_t*>(qs_base + (size_t)(v_m0 ? row_m0 : 0) * in_dim);
+    const int32_t* wq_m1 = reinterpret_cast<const int32_t*>(qs_base + (size_t)(v_m1 ? row_m1 : 0) * in_dim);
     const uint16_t* wd_m0 = ds_base + (size_t)(v_m0 ? row_m0 : 0) * n_blocks;
     const uint16_t* wd_m1 = ds_base + (size_t)(v_m1 ? row_m1 : 0) * n_blocks;
-
-    const uint32_t sm_ldm_addr = static_cast<uint32_t>(
-        __cvta_generic_to_shared(&sm_a_warp[lane & 15][lane >> 4]));
 
 #pragma unroll
     for (int nt = 0; nt < N_TILES; ++nt) {
@@ -501,19 +493,11 @@ __device__ __forceinline__ void mma_q8_0_soa_kslice_ldm(
     }
 
     for (int b = b_start; b < b_end; ++b) {
-        // 100% coalesced 128-bit load: 32 lanes x 16B = all 16 rows x 32B in ONE instruction!
-        const int4 w16 = v_ld ? wq4_ld[b * 2 + h_ld] : make_int4(0, 0, 0, 0);
-        sm_a_warp[r_ld][h_ld] = w16;
-        __syncwarp();
-
-        int32_t a0, a1, a2, a3;
-        asm volatile(
-            "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-            : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
-            : "r"(sm_ldm_addr)
-        );
-        __syncwarp();
-
+        const int w_off = (b << 3) + tg;
+        const int32_t a0 = v_m0 ? wq_m0[w_off]     : 0;
+        const int32_t a1 = v_m1 ? wq_m1[w_off]     : 0;
+        const int32_t a2 = v_m0 ? wq_m0[w_off + 4] : 0;
+        const int32_t a3 = v_m1 ? wq_m1[w_off + 4] : 0;
         __half h0, h1;
         *reinterpret_cast<uint16_t*>(&h0) = v_m0 ? wd_m0[b] : 0;
         *reinterpret_cast<uint16_t*>(&h1) = v_m1 ? wd_m1[b] : 0;
@@ -611,10 +595,7 @@ __global__ void __launch_bounds__(SPLIT_K * 32) q8_0_soa_gemm_preq_mma_kernel(
     int32_t out_dim,
     int32_t in_dim
 ) {
-    __shared__ union {
-        int4 sm_a[SPLIT_K][16][2];
-        float sm_out[SPLIT_K][N_TILES][16][8];
-    } sm;
+    __shared__ float sm_out[SPLIT_K][N_TILES][16][8];
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int m0 = blockIdx.x * 16;
@@ -628,11 +609,10 @@ __global__ void __launch_bounds__(SPLIT_K * 32) q8_0_soa_gemm_preq_mma_kernel(
     const uint16_t* ds_base = reinterpret_cast<const uint16_t*>(w_soa + (size_t)out_dim * in_dim);
 
     float acc[N_TILES][4];
-    mma_q8_0_soa_kslice_ldm<N_TILES>(
-        qs_base, ds_base, x_q8_1, sm.sm_a[warp], m0, out_dim, r0, rows, in_dim, n_blocks, b_start, b_end, lane, acc
+    mma_q8_0_soa_kslice<N_TILES>(
+        qs_base, ds_base, x_q8_1, m0, out_dim, r0, rows, in_dim, n_blocks, b_start, b_end, lane, acc
     );
-    __syncthreads(); // ensure all warps done with sm.sm_a before reusing union for sm.sm_out!
-    mma_splitk_merge_store<N_TILES, SPLIT_K>(acc, sm.sm_out, out, m0, out_dim, r0, rows, warp, lane);
+    mma_splitk_merge_store<N_TILES, SPLIT_K>(acc, sm_out, out, m0, out_dim, r0, rows, warp, lane);
 }
 
 template <int N_TILES, int SPLIT_K>
@@ -647,10 +627,7 @@ __global__ void __launch_bounds__(SPLIT_K * 32) q8_0_soa_gemm_q6_preq_mma_kernel
     int32_t rows,
     int32_t in_dim
 ) {
-    __shared__ union {
-        int4 sm_a[SPLIT_K][16][2];
-        float sm_out[SPLIT_K][N_TILES][16][8];
-    } sm;
+    __shared__ float sm_out[SPLIT_K][N_TILES][16][8];
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int tile = blockIdx.x;
@@ -675,191 +652,10 @@ __global__ void __launch_bounds__(SPLIT_K * 32) q8_0_soa_gemm_q6_preq_mma_kernel
     const uint16_t* ds_base = reinterpret_cast<const uint16_t*>(w_base + (size_t)d_cur * in_dim);
 
     float acc[N_TILES][4];
-    mma_q8_0_soa_kslice_ldm<N_TILES>(
-        qs_base, ds_base, x_q8_1, sm.sm_a[warp], m0, d_cur, r0, rows, in_dim, n_blocks, b_start, b_end, lane, acc
+    mma_q8_0_soa_kslice<N_TILES>(
+        qs_base, ds_base, x_q8_1, m0, d_cur, r0, rows, in_dim, n_blocks, b_start, b_end, lane, acc
     );
-    __syncthreads();
-    mma_splitk_merge_store<N_TILES, SPLIT_K>(acc, sm.sm_out, dst_base, m0, d_cur, r0, rows, warp, lane);
-}
-
-template <int N_TILES>
-__global__ void __launch_bounds__(64) q8_0_soa_swiglu_preq_mma_kernel(
-    const uint8_t* __restrict__ w_gate_soa,
-    const uint8_t* __restrict__ w_up_soa,
-    const SmemQ8_1* __restrict__ x_q8_1,
-    float* __restrict__ out,
-    int32_t rows,
-    int32_t n_ff,
-    int32_t in_dim
-) {
-    __shared__ union {
-        int4 sm_a[2][16][2];
-        struct {
-            float g[N_TILES][16][8];
-            float u[N_TILES][16][8];
-        } out;
-    } sm;
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int m0 = blockIdx.x * 16;
-    const int r0 = blockIdx.y * (N_TILES * 8);
-    if (m0 >= n_ff || r0 >= rows) return;
-
-    const int n_blocks = in_dim >> 5;
-    const int b_mid = n_blocks >> 1;
-    const int b_start = (warp == 0) ? 0 : b_mid;
-    const int b_end = (warp == 0) ? b_mid : n_blocks;
-
-    float ag[N_TILES][4], au[N_TILES][4];
-    mma_q8_0_soa_kslice_ldm<N_TILES>(
-        reinterpret_cast<const int8_t*>(w_gate_soa),
-        reinterpret_cast<const uint16_t*>(w_gate_soa + (size_t)n_ff * in_dim),
-        x_q8_1, sm.sm_a[warp], m0, n_ff, r0, rows, in_dim, n_blocks, b_start, b_end, lane, ag
-    );
-    mma_q8_0_soa_kslice_ldm<N_TILES>(
-        reinterpret_cast<const int8_t*>(w_up_soa),
-        reinterpret_cast<const uint16_t*>(w_up_soa + (size_t)n_ff * in_dim),
-        x_q8_1, sm.sm_a[warp], m0, n_ff, r0, rows, in_dim, n_blocks, b_start, b_end, lane, au
-    );
-    __syncthreads();
-
-    const int grp = lane >> 2;
-    const int tg = lane & 3;
-    const int c0 = tg * 2;
-    const int c1 = c0 + 1;
-    if (warp == 1) {
-#pragma unroll
-        for (int nt = 0; nt < N_TILES; ++nt) {
-            sm.out.g[nt][grp][c0]     = ag[nt][0]; sm.out.u[nt][grp][c0]     = au[nt][0];
-            sm.out.g[nt][grp][c1]     = ag[nt][1]; sm.out.u[nt][grp][c1]     = au[nt][1];
-            sm.out.g[nt][grp + 8][c0] = ag[nt][2]; sm.out.u[nt][grp + 8][c0] = au[nt][2];
-            sm.out.g[nt][grp + 8][c1] = ag[nt][3]; sm.out.u[nt][grp + 8][c1] = au[nt][3];
-        }
-    }
-    __syncthreads();
-    if (warp == 0) {
-        const int row_m0 = m0 + grp;
-        const int row_m1 = m0 + grp + 8;
-        const bool v_m0 = (row_m0 < n_ff);
-        const bool v_m1 = (row_m1 < n_ff);
-#pragma unroll
-        for (int nt = 0; nt < N_TILES; ++nt) {
-            const int rn0 = r0 + nt * 8 + c0;
-            const int rn1 = rn0 + 1;
-            const float g0 = ag[nt][0] + sm.out.g[nt][grp][c0],     u0 = au[nt][0] + sm.out.u[nt][grp][c0];
-            const float g1 = ag[nt][1] + sm.out.g[nt][grp][c1],     u1 = au[nt][1] + sm.out.u[nt][grp][c1];
-            const float g2 = ag[nt][2] + sm.out.g[nt][grp + 8][c0], u2 = au[nt][2] + sm.out.u[nt][grp + 8][c0];
-            const float g3 = ag[nt][3] + sm.out.g[nt][grp + 8][c1], u3 = au[nt][3] + sm.out.u[nt][grp + 8][c1];
-            if (v_m0 && rn0 < rows) out[(size_t)rn0 * n_ff + row_m0] = (g0 / (1.0f + __expf(-g0))) * u0;
-            if (v_m0 && rn1 < rows) out[(size_t)rn1 * n_ff + row_m0] = (g1 / (1.0f + __expf(-g1))) * u1;
-            if (v_m1 && rn0 < rows) out[(size_t)rn0 * n_ff + row_m1] = (g2 / (1.0f + __expf(-g2))) * u2;
-            if (v_m1 && rn1 < rows) out[(size_t)rn1 * n_ff + row_m1] = (g3 / (1.0f + __expf(-g3))) * u3;
-        }
-    }
-}
-
-// ---- SM 12.0 Blackwell BF16 Tensor Core mma.sync.m16n8k16 + 128-bit uint4 ldmatrix.x4 + Dual-BF16 FP32-Precision ----
-// 1x LDG.E.128 (uint4) per lane (100% HBM sector utilization!) + dual (x_hi + x_lo) MMA for exact FP32 parity!
-template <int N_TILES>
-__global__ void __launch_bounds__(128) bf16_gemm_mma_kernel(
-    const uint16_t* __restrict__ w_bf16,
-    const float* __restrict__ x,
-    float* __restrict__ out,
-    int32_t rows,
-    int32_t out_dim,
-    int32_t in_dim
-) {
-    __shared__ uint4 sm_a[4][16][2]; // 2 KiB total (512B per warp)
-    const int warp = threadIdx.x >> 5; // 0..3 -> 64 output channels per CTA!
-    const int lane = threadIdx.x & 31;
-    const int m0 = (blockIdx.x * 4 + warp) * 16;
-    const int r0 = blockIdx.y * (N_TILES * 8);
-    if (m0 >= out_dim || r0 >= rows) return;
-
-    const int grp = lane >> 2;
-    const int tg = lane & 3;
-    const int r_ld = lane >> 1; // 0..15
-    const int h_ld = lane & 1;  // 0..1
-    const int row_ld = m0 + r_ld;
-    const bool v_ld = (row_ld < out_dim);
-    const uint4* wv_ld = reinterpret_cast<const uint4*>(w_bf16 + (size_t)(v_ld ? row_ld : 0) * in_dim);
-
-    const uint32_t sm_ldm_addr = static_cast<uint32_t>(
-        __cvta_generic_to_shared(&sm_a[warp][lane & 15][lane >> 4]));
-
-    const int n16 = in_dim >> 4;
-    float c[N_TILES][4];
-#pragma unroll
-    for (int nt = 0; nt < N_TILES; ++nt) {
-        c[nt][0] = 0.0f; c[nt][1] = 0.0f; c[nt][2] = 0.0f; c[nt][3] = 0.0f;
-    }
-
-    for (int k = 0; k < n16; ++k) {
-        // 100% coalesced 128-bit load: 2 lanes read 32 contiguous bytes of row m0+r_ld!
-        sm_a[warp][r_ld][h_ld] = v_ld ? wv_ld[k * 2 + h_ld] : make_uint4(0u, 0u, 0u, 0u);
-        __syncwarp();
-
-        uint32_t a0, a1, a2, a3;
-        asm volatile(
-            "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-            : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
-            : "r"(sm_ldm_addr)
-        );
-        __syncwarp();
-
-        const int xk0 = (k << 4) + (tg << 1);
-        const int xk1 = xk0 + 8;
-
-#pragma unroll
-        for (int nt = 0; nt < N_TILES; ++nt) {
-            const int rn_b = r0 + nt * 8 + grp;
-            uint32_t b0_hi = 0u, b1_hi = 0u, b0_lo = 0u, b1_lo = 0u;
-            if (rn_b < rows) {
-                const float* xr = x + (size_t)rn_b * in_dim;
-                const float2 f0 = __ldg(reinterpret_cast<const float2*>(xr + xk0));
-                const float2 f1 = __ldg(reinterpret_cast<const float2*>(xr + xk1));
-                const __nv_bfloat162 hi0 = __float22bfloat162_rn(f0);
-                const __nv_bfloat162 hi1 = __float22bfloat162_rn(f1);
-                const float2 r0f = __bfloat1622float2(hi0);
-                const float2 r1f = __bfloat1622float2(hi1);
-                const __nv_bfloat162 lo0 = __float22bfloat162_rn(make_float2(f0.x - r0f.x, f0.y - r0f.y));
-                const __nv_bfloat162 lo1 = __float22bfloat162_rn(make_float2(f1.x - r1f.x, f1.y - r1f.y));
-                b0_hi = *reinterpret_cast<const uint32_t*>(&hi0);
-                b1_hi = *reinterpret_cast<const uint32_t*>(&hi1);
-                b0_lo = *reinterpret_cast<const uint32_t*>(&lo0);
-                b1_lo = *reinterpret_cast<const uint32_t*>(&lo1);
-            }
-            asm volatile(
-                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-                : "+f"(c[nt][0]), "+f"(c[nt][1]), "+f"(c[nt][2]), "+f"(c[nt][3])
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
-                  "r"(b0_hi), "r"(b1_hi)
-            );
-            asm volatile(
-                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-                : "+f"(c[nt][0]), "+f"(c[nt][1]), "+f"(c[nt][2]), "+f"(c[nt][3])
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
-                  "r"(b0_lo), "r"(b1_lo)
-            );
-        }
-    }
-
-    const int row_m0 = m0 + grp;
-    const int row_m1 = m0 + grp + 8;
-    const bool v_m0 = (row_m0 < out_dim);
-    const bool v_m1 = (row_m1 < out_dim);
-    const int c0 = tg * 2;
-#pragma unroll
-    for (int nt = 0; nt < N_TILES; ++nt) {
-        const int rn0 = r0 + nt * 8 + c0;
-        const int rn1 = rn0 + 1;
-        if (v_m0 && rn0 < rows) out[(size_t)rn0 * out_dim + row_m0] = c[nt][0];
-        if (v_m0 && rn1 < rows) out[(size_t)rn1 * out_dim + row_m0] = c[nt][1];
-        if (v_m1 && rn0 < rows) out[(size_t)rn0 * out_dim + row_m1] = c[nt][2];
-        if (v_m1 && rn1 < rows) out[(size_t)rn1 * out_dim + row_m1] = c[nt][3];
-    }
+    mma_splitk_merge_store<N_TILES, SPLIT_K>(acc, sm_out, dst_base, m0, d_cur, r0, rows, warp, lane);
 }
 
 // Zero-SMEM 128-bit int4 SoA Q8_0 GEMV/GEMM (2 warps/block -> saturates all 188 Blackwell SMs!)
@@ -1391,25 +1187,14 @@ int32_t kiln_q8_0_soa_gemm_preq_f32(
     void* stream
 ) {
     if (rows <= 0 || out_dim <= 0) return 0;
-    if (rows >= 5 && (in_dim & 127) == 0) {
+    if (rows >= 9 && (in_dim & 127) == 0) {
         const int32_t n_tiles = (out_dim + 15) / 16;
-        if (rows >= 9) {
-            dim3 grid(n_tiles, (rows + 15) / 16);
-            if (n_tiles < 200) {
-                q8_0_soa_gemm_preq_mma_kernel<2, 4><<<grid, 128, 0, (cudaStream_t)stream>>>(
-                    (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
-            } else {
-                q8_0_soa_gemm_preq_mma_kernel<2, 2><<<grid, 64, 0, (cudaStream_t)stream>>>(
-                    (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
-            }
-            return (int32_t)cudaGetLastError();
-        }
-        dim3 grid(n_tiles, (rows + 7) / 8);
+        dim3 grid(n_tiles, (rows + 15) / 16);
         if (n_tiles < 200) {
-            q8_0_soa_gemm_preq_mma_kernel<1, 4><<<grid, 128, 0, (cudaStream_t)stream>>>(
+            q8_0_soa_gemm_preq_mma_kernel<2, 4><<<grid, 128, 0, (cudaStream_t)stream>>>(
                 (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
         } else {
-            q8_0_soa_gemm_preq_mma_kernel<1, 2><<<grid, 64, 0, (cudaStream_t)stream>>>(
+            q8_0_soa_gemm_preq_mma_kernel<2, 2><<<grid, 64, 0, (cudaStream_t)stream>>>(
                 (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
         }
         return (int32_t)cudaGetLastError();
@@ -1443,13 +1228,6 @@ int32_t kiln_q8_0_soa_swiglu_preq_f32(
     void* stream
 ) {
     if (rows <= 0 || n_ff <= 0) return 0;
-    if (rows >= 5 && (in_dim & 63) == 0) {
-        dim3 grid((n_ff + 15) / 16, (rows + 7) / 8);
-        q8_0_soa_swiglu_preq_mma_kernel<1><<<grid, 64, 0, (cudaStream_t)stream>>>(
-            (const uint8_t*)w_gate_soa, (const uint8_t*)w_up_soa, (const SmemQ8_1*)x_q8_1,
-            out_f32, rows, n_ff, in_dim);
-        return (int32_t)cudaGetLastError();
-    }
     dim3 grid((n_ff + 1) / 2, (rows + 7) / 8);
     q8_0_soa_swiglu_preq_tile8_kernel<<<grid, 64, 0, (cudaStream_t)stream>>>(
         (const uint8_t*)w_gate_soa, (const uint8_t*)w_up_soa, (const SmemQ8_1*)x_q8_1,
@@ -1496,21 +1274,16 @@ int32_t kiln_q8_0_soa_gemm_q6_preq_f32(
             }
             return (int32_t)cudaGetLastError();
         }
-        dim3 grid(total_t, (rows + 7) / 8);
-        if (total_t < 200) {
-            q8_0_soa_gemm_q6_preq_mma_kernel<1, 4><<<grid, 128, 0, (cudaStream_t)stream>>>(
-                (const uint8_t*)w0, out0, d0, t0, (const uint8_t*)w1, out1, d1, t1,
-                (const uint8_t*)w2, out2, d2, t2, (const uint8_t*)w3, out3, d3, t3,
-                (const uint8_t*)w4, out4, d4, t4, (const uint8_t*)w5, out5, d5, t5,
-                (const SmemQ8_1*)x_q8_1, rows, in_dim);
-        } else {
+        // For rows = 5..8, direct-register INT8 Tensor Core mma.sync beats tile8 on large fused q6 (total >= 200 tiles)!
+        if (total_t >= 200) {
+            dim3 grid(total_t, (rows + 7) / 8);
             q8_0_soa_gemm_q6_preq_mma_kernel<1, 2><<<grid, 64, 0, (cudaStream_t)stream>>>(
                 (const uint8_t*)w0, out0, d0, t0, (const uint8_t*)w1, out1, d1, t1,
                 (const uint8_t*)w2, out2, d2, t2, (const uint8_t*)w3, out3, d3, t3,
                 (const uint8_t*)w4, out4, d4, t4, (const uint8_t*)w5, out5, d5, t5,
                 (const SmemQ8_1*)x_q8_1, rows, in_dim);
+            return (int32_t)cudaGetLastError();
         }
-        return (int32_t)cudaGetLastError();
     }
     if (rows >= 5) {
         dim3 grid((total + 3) / 4, (rows + 7) / 8);
@@ -1596,18 +1369,6 @@ int32_t kiln_bf16_gemm_f32(
     void* stream
 ) {
     if (rows <= 0 || out_dim <= 0) return 0;
-    if (rows >= 9 && out_dim > 256 && (in_dim & 15) == 0 && (((uintptr_t)w_bf16) & 15) == 0) {
-        dim3 grid((out_dim + 63) / 64, (rows + 15) / 16);
-        bf16_gemm_mma_kernel<2><<<grid, 128, 0, (cudaStream_t)stream>>>(
-            w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
-        return (int32_t)cudaGetLastError();
-    }
-    if (rows >= 5 && out_dim > 256 && (in_dim & 15) == 0 && (((uintptr_t)w_bf16) & 15) == 0) {
-        dim3 grid((out_dim + 63) / 64, (rows + 7) / 8);
-        bf16_gemm_mma_kernel<1><<<grid, 128, 0, (cudaStream_t)stream>>>(
-            w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
-        return (int32_t)cudaGetLastError();
-    }
     if (rows >= 2 && (in_dim & 7) == 0 && (((uintptr_t)w_bf16) & 15) == 0) {
         if (out_dim <= 256) {
             dim3 grid(out_dim, (rows + 7) / 8);

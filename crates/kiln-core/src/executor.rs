@@ -316,7 +316,7 @@ impl ExecScratch {
             yv_taps: DeviceBuf::alloc(max_rows * 32 * 4)?,
             q_prep: DeviceBuf::alloc(max_rows * 3072 * 4)?,
             r_prep: DeviceBuf::alloc(max_rows * 384 * 4)?,
-            attn_splitk: DeviceBuf::alloc(8 * 24 * 132 * 4)?,
+            attn_splitk: DeviceBuf::alloc(max_rows.max(32) * 24 * 8 * 132 * 4)?,
             o_proj: DeviceBuf::alloc(re)?,
             resid: DeviceBuf::alloc(re)?,
             r_logits: DeviceBuf::alloc(max_rows * 128 * 4)?,
