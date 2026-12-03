@@ -865,8 +865,8 @@ __global__ void attn_prep_and_store_kernel(
     constexpr int kKvDim = KILN_KV_HEADS * KILN_HEAD_DIM; // 1024
     const bool indep_batch = (batch_slots != nullptr);
 
+    const int slot = indep_batch ? batch_slots[r] : 0;
     if (indep_batch) {
-        const int slot = batch_slots[r];
         k_ring = reinterpret_cast<float*>(k_ring_tbl[slot]);
         v_ring = reinterpret_cast<float*>(v_ring_tbl[slot]);
         if (!is_full) {
@@ -895,7 +895,7 @@ __global__ void attn_prep_and_store_kernel(
 #pragma unroll
             for (int j = 0; j < KILN_CONV_LEN; ++j) {
                 float x_in = 0.0f;
-                if (j == 0 || (!indep_batch && r - j >= 0)) {
+                if (j == 0 || (r - j >= 0 && (!indep_batch || (batch_slots[r - j] == slot && pos[r - j] == pr - j)))) {
                     x_in = yall[(size_t)(r - j) * kKvDim + c];
                 } else {
                     int p_old = pr - j;
@@ -1019,8 +1019,9 @@ __global__ void post_conv_resid_kernel(
     if (c >= dim || r >= rows) return;
 
     const bool indep_batch = (batch_slots != nullptr);
+    const int slot = indep_batch ? batch_slots[r] : 0;
     if (indep_batch) {
-        ring = reinterpret_cast<float*>(ring_tbl[batch_slots[r]]);
+        ring = reinterpret_cast<float*>(ring_tbl[slot]);
     }
     const int pr = pos[r];
     const float inv = rsqrtf((float)KILN_CONV_LEN + 1.0f);
@@ -1029,7 +1030,7 @@ __global__ void post_conv_resid_kernel(
 #pragma unroll
     for (int j = 0; j < KILN_CONV_LEN; ++j) {
         float xj = 0.0f;
-        if (j == 0 || (!indep_batch && r - j >= 0)) {
+        if (j == 0 || (r - j >= 0 && (!indep_batch || (batch_slots[r - j] == slot && pos[r - j] == pr - j)))) {
             xj = x[(size_t)(r - j) * dim + c];
         } else {
             int p_old = pr - j;
@@ -1288,8 +1289,9 @@ __global__ void __launch_bounds__(256) post_conv_attnres_rmsnorm_1row_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const bool indep_batch = (batch_slots != nullptr);
+    const int slot = indep_batch ? batch_slots[r] : 0;
     if (indep_batch) {
-        ring = reinterpret_cast<float*>(ring_tbl[batch_slots[r]]);
+        ring = reinterpret_cast<float*>(ring_tbl[slot]);
     }
     const int pr = pos[r];
     const size_t row_off = (size_t)r * dim;
@@ -1304,7 +1306,7 @@ __global__ void __launch_bounds__(256) post_conv_attnres_rmsnorm_1row_kernel(
 #pragma unroll
         for (int j = 1; j < KILN_CONV_LEN; ++j) {
             float xj = 0.0f;
-            if (!indep_batch && r - j >= 0) {
+            if (r - j >= 0 && (!indep_batch || (batch_slots[r - j] == slot && pos[r - j] == pr - j))) {
                 xj = x[(size_t)(r - j) * dim + c];
             } else {
                 int p_old = pr - j;

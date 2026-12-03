@@ -579,9 +579,9 @@ impl Inkling2Executor {
         Ok(id as u32)
     }
 
-    /// CUDA-Graph-accelerated continuous-batch decode for `B = 1..=16` independent sequences!
-    /// Each item reads/writes its OWN micro-state slot (`SWA` + 4 short-conv rings) and its OWN
-    /// paged KV tables, while sharing ALL 48-visit dense, MoE, and LM-head weights in ONE GPU pass!
+    /// CUDA-Graph-accelerated continuous-batch decode (AND batched DFlash2 speculative verify!)
+    /// for `rows = 1..=16` across independent or multi-token-windowed sequences!
+    /// When `dflash2` is `Some`, captures all 4 target taps for every row into `dflash2.tap_buf`!
     #[allow(clippy::too_many_arguments)]
     pub fn decode_batch_step(
         &mut self,
@@ -591,6 +591,7 @@ impl Inkling2Executor {
         arena: &mut PagedKvArenaGpu,
         overlay_layer_ptrs: Option<&[&DeviceBuf]>,
         mode: LoopScheduleMode,
+        dflash2: Option<&Dflash2Runtime>,
     ) -> Result<Vec<u32>> {
         let rows = items.len();
         if rows == 0 || rows > MAX_BATCH_DECODE {
@@ -632,7 +633,6 @@ impl Inkling2Executor {
 
         {
             let p = self.scratch.batch_pinned_io.as_mut_slice();
-            // Zero only the compact page tables slice we're sending
             p[pid_off..enc_off + enc_bytes].fill(0);
             for (r, it) in items.iter().enumerate() {
                 p[r * 4..(r + 1) * 4].copy_from_slice(&(it.token as i32).to_le_bytes());
@@ -670,6 +670,15 @@ impl Inkling2Executor {
             self.scratch.batch_page_enc_dev.copy_from_host_async(&p[enc_off..enc_off + enc_bytes], st)?;
         }
 
+        let tap_capture = dflash2.map(|df| {
+            let tl = df.target_layers();
+            (
+                df.tap_buf.as_ptr() as *mut f32,
+                [tl[0], tl[1], tl[2]],
+            )
+        });
+        let tap_addr = dflash2.map(|df| df.tap_buf.device_addr()).unwrap_or(0);
+
         static PROFILE_BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let profile_batch = *PROFILE_BATCH.get_or_init(|| std::env::var_os("KILN_PROFILE_BATCH").is_some());
 
@@ -686,7 +695,7 @@ impl Inkling2Executor {
                 true,
                 true,
                 true,
-                None,
+                tap_capture,
             )?;
         } else {
             let effective_passes = match mode {
@@ -702,7 +711,7 @@ impl Inkling2Executor {
                 micro_addr: tables.identity_key(),
                 arena_addr: arena.fp8_pool.device_addr(),
                 overlay_key,
-                tap_addr: 0,
+                tap_addr,
                 passes: effective_passes,
                 contrastive_alpha_bits: 0,
             };
@@ -724,7 +733,7 @@ impl Inkling2Executor {
                     true,
                     true,
                     true,
-                    None,
+                    tap_capture,
                 );
                 if let Err(e) = cap_res {
                     let _ = CudaGraphExec::end_capture(&self.stream);

@@ -59,7 +59,7 @@ impl EngineConfig {
             model_path,
             device_id: 0,
             max_context_tokens: 65536,
-            gpu_kv_pages: 6144, // 98,304 tokens FP8 (1.5 GiB FP8 + 216 MiB Res2 -> fits c=16 cleanly!)
+            gpu_kv_pages: 12288, // 196,608 tokens FP8 (3.0 GiB FP8 + 432 MiB Res2 -> fits c=16 + 4 warm tabs!)
             ram_kv_pages: 8192,
             nvme_kv_pages: 16384,
             nvme_slab_path: None,
@@ -110,6 +110,9 @@ pub enum EngineEvent {
     },
 }
 
+const MAX_WARM_SESSIONS: usize = 4;
+const PREFILL_SLICE_TOKENS: usize = 128;
+
 /// Cached multi-turn session state (keeps both paged full KV + SWA/conv micro-state hot across Modesty turns!).
 struct CachedSession {
     slot_id: u64,
@@ -118,17 +121,21 @@ struct CachedSession {
     tokens: Vec<u32>,
 }
 
+struct BatchDecodeReply {
+    accepted_drafts: Vec<u32>,
+    next_token: u32,
+}
+
 struct PendingDecode {
+    slot_id: u64,
     token: u32,
     pos: usize,
     micro_idx: usize,
-    page_ids: Vec<u32>,
-    res2_page_ids: Vec<u32>,
-    page_encodings: Vec<u8>,
+    rem_tokens: usize,
     temperature: f32,
     overlay_id: OverlayId,
     loop_mode: LoopScheduleMode,
-    reply: oneshot::Sender<std::result::Result<u32, String>>,
+    reply: oneshot::Sender<std::result::Result<BatchDecodeReply, String>>,
 }
 
 #[derive(Default)]
@@ -142,6 +149,7 @@ struct BatchPerfStats {
     steps: u64,
     tokens: u64,
     max_batch: usize,
+    batched_spec_steps: u64,
 }
 
 struct GpuRuntime {
@@ -150,8 +158,8 @@ struct GpuRuntime {
     micro_pool: Vec<SlotMicroGpu>,
     micro_tables: MicroSlotTables,
     overlay_dev_tables: HashMap<OverlayId, Vec<DeviceBuf>>,
-    /// Single warm multi-turn session cache keyed by `X-Basalt-Session` (instant TTFT on follow-up turns!)
-    warm_session: Option<(String, CachedSession)>,
+    /// 4-slot LRU warm multi-turn session cache keyed by `X-Basalt-Session` (instant TTFT across multi-tab Modesty!)
+    warm_sessions: VecDeque<(String, CachedSession)>,
     ngram: CorpusNgramDrafter,
     spec_stats: SpeculationStats,
     batch_stats: BatchPerfStats,
@@ -278,7 +286,7 @@ impl KilnEngine {
                 micro_pool,
                 micro_tables,
                 overlay_dev_tables: HashMap::new(),
-                warm_session: None,
+                warm_sessions: VecDeque::new(),
                 ngram: CorpusNgramDrafter::default(),
                 spec_stats: SpeculationStats::default(),
                 batch_stats: BatchPerfStats::default(),
@@ -335,9 +343,11 @@ impl KilnEngine {
             "continuous_batch_tokens": g.batch_stats.tokens,
             "continuous_batch_max_size": g.batch_stats.max_batch,
             "continuous_batch_avg_size": (avg_batch * 100.0).round() / 100.0,
+            "batched_spec_steps": g.batch_stats.batched_spec_steps,
             "active_turns": self.active_turns.load(Ordering::Relaxed),
             "max_active_slots": self.max_active_slots,
-            "warm_session_cached": g.warm_session.as_ref().map(|(k, s)| serde_json::json!({"session": k, "tokens": s.tokens.len()})),
+            "warm_sessions_cached": g.warm_sessions.len(),
+            "warm_session_cached": g.warm_sessions.back().map(|(k, s)| serde_json::json!({"session": k, "tokens": s.tokens.len()})),
         })
     }
 
@@ -384,29 +394,28 @@ impl KilnEngine {
 
     /// Submits one token decode step to the decoupled Continuous Batching dispatcher task.
     /// Because the dispatcher runs on its own Tokio task (never borrowing a request task!),
-    /// ALL `c` concurrent requests (up to `MAX_BATCH_DECODE = 16`) can enter `batch_queue`
-    /// simultaneously and execute in ONE `B`-row CUDA Graph pass with zero straggler splits!
+    /// ALL `c` concurrent requests (up to `MAX_BATCH_DECODE = 16`) enter `batch_queue`
+    /// simultaneously — automatically upgrading `c = 2..4` into Batched DFlash2 Speculation
+    /// (`2x8`, `3x5`, `4x4` rows in ONE 16-row CUDA Graph!) and `c = 5..16` into pure `B`-row batching!
     #[allow(clippy::too_many_arguments)]
     async fn submit_batch_decode(
         self: &Arc<Self>,
+        slot_id: u64,
         token: u32,
         pos: usize,
         micro_idx: usize,
-        page_ids: Vec<u32>,
-        res2_page_ids: Vec<u32>,
-        page_encodings: Vec<u8>,
+        rem_tokens: usize,
         temperature: f32,
         overlay_id: OverlayId,
         loop_mode: LoopScheduleMode,
-    ) -> Result<u32> {
+    ) -> Result<BatchDecodeReply> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let item = PendingDecode {
+            slot_id,
             token,
             pos,
             micro_idx,
-            page_ids,
-            res2_page_ids,
-            page_encodings,
+            rem_tokens,
             temperature,
             overlay_id,
             loop_mode,
@@ -460,8 +469,8 @@ impl KilnEngine {
         let guard = LeaderGuard(&self);
 
         loop {
-            // 1. If sibling requests are actively prefilling on a burst arrival, let prefills
-            //    finish cleanly (up to 120ms wait, waking immediately when prefilling_turns == 0)
+            // 1. If sibling short-prompt requests are actively prefilling on a burst arrival,
+            //    let prefills finish cleanly (up to 120ms wait, waking immediately when prefilling_turns == 0)
             //    so burst arrivals drain TTFT fast AND lock-step into full B=16 decode!
             if self.prefilling_turns.load(Ordering::Relaxed) > 0 {
                 let pf_deadline = tokio::time::Instant::now() + Duration::from_millis(120);
@@ -540,53 +549,254 @@ impl KilnEngine {
                 );
             }
 
-            let res = tokio::task::block_in_place(|| {
+            let res: Result<Vec<BatchDecodeReply>> = tokio::task::block_in_place(|| {
                 let mut gpu = self.gpu.lock();
-                let GpuRuntime {
-                    ref mut exec,
-                    ref mut arena,
-                    ref micro_tables,
-                    ref overlay_dev_tables,
-                    ref mut batch_stats,
-                    ..
-                } = *gpu;
-                let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
-                    .get(&key_ov)
-                    .map(|v| v.iter().collect());
-                let items: Vec<BatchDecodeItem<'_>> = batch
-                    .iter()
-                    .map(|p| BatchDecodeItem {
-                        token: p.token,
-                        pos: p.pos,
-                        micro_idx: p.micro_idx,
-                        page_ids: &p.page_ids,
-                        res2_page_ids: &p.res2_page_ids,
-                        page_encodings: &p.page_encodings,
-                    })
-                    .collect();
-                let temps: Vec<f32> = batch.iter().map(|p| p.temperature).collect();
-                let preds = exec.decode_batch_step(
-                    &items,
-                    &temps,
-                    micro_tables,
-                    arena,
-                    ov_refs.as_deref(),
-                    key_mode,
-                );
-                if preds.is_ok() {
+                let max_d = match b_len {
+                    2 => DF2_MAX_DRAFTS, // 7 -> exact 2x8=16 rows (1 CUDA Graph!)
+                    3 => 4,              // 4 -> exact 3x5=15 rows (1 CUDA Graph!)
+                    4 => 3,              // 3 -> exact 4x4=16 rows (1 CUDA Graph!)
+                    _ => 0,
+                };
+                let can_batched_df2 = max_d > 0
+                    && key_mode == LoopScheduleMode::Exact
+                    && batch.iter().all(|p| p.temperature <= 0.0 && p.rem_tokens >= max_d)
+                    && gpu.dflash2.as_ref().is_some_and(|df| {
+                        batch.iter().all(|p| df.can_draft(p.micro_idx, p.pos))
+                    });
+
+                if can_batched_df2 {
+                    let td0 = Instant::now();
+                    // Batched DFlash2 Speculative Verify for c = 2..3 (exact fixed 16 / 15 row CUDA Graph!)
+                    let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(b_len);
+                    let mut windows: Vec<Vec<u32>> = Vec::with_capacity(b_len);
+                    let mut kv_prep: Vec<(Vec<kiln_kv::PageId>, Vec<u32>, Vec<u8>)> =
+                        Vec::with_capacity(b_len);
+                    let mut row_offsets: Vec<usize> = Vec::with_capacity(b_len);
+                    let mut total_rows = 0usize;
+
+                    {
+                        let GpuRuntime {
+                            ref exec,
+                            ref mut dflash2,
+                            ..
+                        } = *gpu;
+                        let df = dflash2.as_mut().unwrap();
+                        for p in &batch {
+                            let n_d = max_d.min(p.rem_tokens);
+                            let d = df.draft_block(
+                                p.micro_idx,
+                                p.token,
+                                p.pos,
+                                n_d,
+                                &exec.weights,
+                                &exec.stream,
+                            )?;
+                            let mut w = Vec::with_capacity(1 + d.len());
+                            w.push(p.token);
+                            w.extend_from_slice(&d);
+                            let (reserved, pids, pencs) =
+                                self.kv.begin_spec_verify(p.slot_id, w.len())?;
+                            row_offsets.push(total_rows);
+                            total_rows += w.len();
+                            drafts.push(d);
+                            windows.push(w);
+                            kv_prep.push((reserved, pids, pencs));
+                        }
+                    }
+
+                    let draft_ms = td0.elapsed().as_secs_f64() * 1000.0;
+                    let tv0 = Instant::now();
+                    // Flatten all sequences' verify windows into ONE <= 16-row batch pass!
+                    let verified = {
+                        let GpuRuntime {
+                            ref mut exec,
+                            ref mut arena,
+                            ref micro_tables,
+                            ref overlay_dev_tables,
+                            ref dflash2,
+                            ..
+                        } = *gpu;
+                        let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
+                            .get(&key_ov)
+                            .map(|v| v.iter().collect());
+                        let mut flat_items: Vec<BatchDecodeItem<'_>> =
+                            Vec::with_capacity(total_rows);
+                        for (si, p) in batch.iter().enumerate() {
+                            let (_, ref pids, ref pencs) = kv_prep[si];
+                            for (k, &tok) in windows[si].iter().enumerate() {
+                                flat_items.push(BatchDecodeItem {
+                                    token: tok,
+                                    pos: p.pos + k,
+                                    micro_idx: p.micro_idx,
+                                    page_ids: pids,
+                                    res2_page_ids: pids,
+                                    page_encodings: pencs,
+                                });
+                            }
+                        }
+                        let flat_temps = vec![0.0f32; total_rows];
+                        exec.decode_batch_step(
+                            &flat_items,
+                            &flat_temps,
+                            micro_tables,
+                            arena,
+                            ov_refs.as_deref(),
+                            key_mode,
+                            dflash2.as_ref(),
+                        )?
+                    };
+
+                    let verify_ms = tv0.elapsed().as_secs_f64() * 1000.0;
+                    let tc0 = Instant::now();
+                    // Verify & commit each sequence's accepted drafts + DFlash2 taps independently!
+                    let mut replies = Vec::with_capacity(b_len);
+                    let mut total_accepted_all = 0u64;
+                    let GpuRuntime {
+                        ref exec,
+                        ref mut dflash2,
+                        ref mut spec_stats,
+                        ref mut batch_stats,
+                        ..
+                    } = *gpu;
+                    let df = dflash2.as_mut().unwrap();
+                    let eos_tok = self.tokenizer.eos_token_id;
+                    let end_msg_tok = self.tokenizer.special_token_id("<|end_message|>");
+                    for (si, (p, (reserved, _, _))) in
+                        batch.iter().zip(kv_prep.into_iter()).enumerate()
+                    {
+                        let r0 = row_offsets[si];
+                        let mut accepted_drafts = Vec::new();
+                        let mut commit_drafts = 0usize;
+                        for (k, &d_tok) in drafts[si].iter().enumerate() {
+                            if verified[r0 + k] == d_tok {
+                                accepted_drafts.push(d_tok);
+                                if d_tok == eos_tok || Some(d_tok) == end_msg_tok {
+                                    // Emit stop token to end turn cleanly, but don't commit past it into KV/warm cache!
+                                    break;
+                                }
+                                commit_drafts += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let acc = commit_drafts;
+                        let bonus = verified[r0 + accepted_drafts.len()];
+                        let _ = self.kv.commit_spec_verify(
+                            p.slot_id,
+                            &windows[si][..1 + acc],
+                            reserved,
+                        )?;
+                        df.commit_taps(
+                            p.micro_idx,
+                            exec.pos_dev(),
+                            r0,
+                            1 + acc,
+                            p.pos,
+                            &exec.stream,
+                        )?;
+                        spec_stats.dflash2_blocks += 1;
+                        spec_stats.dflash2_proposed_tokens += drafts[si].len() as u64;
+                        spec_stats.dflash2_accepted_tokens += accepted_drafts.len() as u64;
+                        total_accepted_all += (1 + accepted_drafts.len()) as u64;
+                        replies.push(BatchDecodeReply {
+                            accepted_drafts,
+                            next_token: bonus,
+                        });
+                    }
+                    let commit_ms = tc0.elapsed().as_secs_f64() * 1000.0;
+                    if *TRACE_BATCH.get_or_init(|| std::env::var_os("KILN_TRACE_BATCH").is_some()) {
+                        eprintln!(
+                            "[DF2_BATCH] b_seq={} rows={} acc_tot={} draft={:.2}ms verify={:.2}ms commit={:.2}ms",
+                            b_len, total_rows, total_accepted_all, draft_ms, verify_ms, commit_ms
+                        );
+                    }
+                    batch_stats.steps += 1;
+                    batch_stats.batched_spec_steps += 1;
+                    batch_stats.tokens += total_accepted_all;
+                    if total_rows > batch_stats.max_batch {
+                        batch_stats.max_batch = total_rows;
+                    }
+                    Ok(replies)
+                } else {
+                    // Pure Continuous Batching (K=1 per sequence, B up to 16!)
+                    // When active_turns <= 4 and DFlash2 is loaded, still capture & commit 1-row taps (~20 us)
+                    // so early-starting turns keep contiguous DFlash2 KV rings for Batched DFlash2!
+                    let keep_df2_taps = b_len <= 4
+                        && self.active_turns.load(Ordering::Relaxed) <= 4
+                        && key_mode == LoopScheduleMode::Exact
+                        && gpu.dflash2.is_some();
+                    let mut kv_tables: Vec<(Vec<u32>, Vec<u8>)> = Vec::with_capacity(b_len);
+                    for p in &batch {
+                        let _ = self.kv.append_tokens(p.slot_id, &[p.token])?;
+                        kv_tables.push(self.kv.page_table_for_cuda(p.slot_id)?);
+                    }
+                    let GpuRuntime {
+                        ref mut exec,
+                        ref mut arena,
+                        ref micro_tables,
+                        ref overlay_dev_tables,
+                        ref mut batch_stats,
+                        ref mut dflash2,
+                        ..
+                    } = *gpu;
+                    let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
+                        .get(&key_ov)
+                        .map(|v| v.iter().collect());
+                    let items: Vec<BatchDecodeItem<'_>> = batch
+                        .iter()
+                        .zip(kv_tables.iter())
+                        .map(|(p, (pids, pencs))| BatchDecodeItem {
+                            token: p.token,
+                            pos: p.pos,
+                            micro_idx: p.micro_idx,
+                            page_ids: pids,
+                            res2_page_ids: pids,
+                            page_encodings: pencs,
+                        })
+                        .collect();
+                    let temps: Vec<f32> = batch.iter().map(|p| p.temperature).collect();
+                    let preds = exec.decode_batch_step(
+                        &items,
+                        &temps,
+                        micro_tables,
+                        arena,
+                        ov_refs.as_deref(),
+                        key_mode,
+                        if keep_df2_taps { dflash2.as_ref() } else { None },
+                    )?;
+                    if keep_df2_taps {
+                        if let Some(df) = dflash2.as_mut() {
+                            for (si, p) in batch.iter().enumerate() {
+                                df.commit_taps(
+                                    p.micro_idx,
+                                    exec.pos_dev(),
+                                    si,
+                                    1,
+                                    p.pos,
+                                    &exec.stream,
+                                )?;
+                            }
+                        }
+                    }
                     batch_stats.steps += 1;
                     batch_stats.tokens += b_len as u64;
                     if b_len > batch_stats.max_batch {
                         batch_stats.max_batch = b_len;
                     }
+                    Ok(preds
+                        .into_iter()
+                        .map(|pred| BatchDecodeReply {
+                            accepted_drafts: Vec::new(),
+                            next_token: pred,
+                        })
+                        .collect())
                 }
-                preds
             });
 
             match res {
-                Ok(preds) => {
-                    for (item, pred) in batch.into_iter().zip(preds.into_iter()) {
-                        let _ = item.reply.send(Ok(pred));
+                Ok(replies) => {
+                    for (item, rep) in batch.into_iter().zip(replies.into_iter()) {
+                        let _ = item.reply.send(Ok(rep));
                     }
                 }
                 Err(e) => {
@@ -651,32 +861,43 @@ impl KilnEngine {
         let prompt_ids = self.tokenizer.encode(&rendered, true);
         let prompt_tokens = prompt_ids.len();
 
-        // Check warm multi-turn session cache for exact prefix match (keeps BOTH paged full KV + SWA/conv rings!)
+        // Check 4-slot LRU warm multi-turn session cache for exact prefix match (keeps BOTH paged full KV + SWA/conv rings!)
         let effective_sid = req.session_id.clone().unwrap_or_else(|| "__auto__".to_string());
         let mut cached_prompt_tokens = 0usize;
         let (slot_id, micro_idx, prefill_start) = {
             let mut gpu = self.gpu.lock();
             let mut reused = None;
-            if let Some((cached_sid, cached)) = gpu.warm_session.take() {
-                if cached_sid == effective_sid
+            if let Some(pos_idx) = gpu.warm_sessions.iter().rposition(|(cached_sid, cached)| {
+                cached_sid == &effective_sid
                     && cached.overlay_id == overlay_id
                     && prompt_ids.len() > cached.tokens.len()
                     && prompt_ids.starts_with(&cached.tokens)
-                {
-                    cached_prompt_tokens = cached.tokens.len();
-                    reused = Some((cached.slot_id, cached.micro_idx, cached.tokens.len()));
-                } else {
-                    let _ = self.kv.free_slot(cached.slot_id);
-                }
+            }) {
+                let (_, cached) = gpu.warm_sessions.remove(pos_idx).unwrap();
+                cached_prompt_tokens = cached.tokens.len();
+                reused = Some((cached.slot_id, cached.micro_idx, cached.tokens.len()));
             }
             if let Some(r) = reused {
                 r
             } else {
-                // Evict stale warm session whenever pool is near capacity or under concurrency
-                if self.kv.telemetry().active_slots >= self.max_active_slots.saturating_sub(1)
-                    || self.active_turns.load(Ordering::Relaxed) >= 2
+                // Evict stale entry with the same explicit session_id if conversation diverged
+                if effective_sid != "__auto__" {
+                    if let Some(stale_idx) = gpu
+                        .warm_sessions
+                        .iter()
+                        .position(|(sid, _)| sid == &effective_sid)
+                    {
+                        let (_, old) = gpu.warm_sessions.remove(stale_idx).unwrap();
+                        let _ = self.kv.free_slot(old.slot_id);
+                    }
+                }
+                // Evict LRU warm sessions whenever micro-state pool is tight or concurrency needs slots
+                while !gpu.warm_sessions.is_empty()
+                    && (self.kv.telemetry().active_slots >= self.max_active_slots.saturating_sub(1)
+                        || (self.active_turns.load(Ordering::Relaxed) >= 4
+                            && self.kv.telemetry().active_slots + 2 > self.max_active_slots))
                 {
-                    if let Some((_, old)) = gpu.warm_session.take() {
+                    if let Some((_, old)) = gpu.warm_sessions.pop_front() {
                         let _ = self.kv.free_slot(old.slot_id);
                     }
                 }
@@ -710,7 +931,11 @@ impl KilnEngine {
         let _ = self.kv.append_tokens(slot_id, new_prompt_slice)?;
         let (page_ids, page_encs) = self.kv.page_table_for_cuda(slot_id)?;
 
-        // Prefill new prompt suffix on GPU
+        // Chunked Prefill (`PREFILL_SLICE_TOKENS = 128`) on GPU:
+        // - Short prompts (<= 256 tok) signal `prefilling_turns` for burst TTFT priority.
+        // - Long prompts (> 128 tok) release `self.gpu` between 128-token slices when sibling decoders
+        //   are active, so long-context prefills interleave cleanly without stalling active SSE streams!
+        // - Commits DFlash2 taps whenever `active_turns <= 4` (enabling Batched DFlash2 for c=1..4!).
         let greedy = req.temperature <= 0.0;
         let mut next_ready_id: Option<u32> = None;
         let mut cur_logits: Option<Vec<f32>> = None;
@@ -723,13 +948,25 @@ impl KilnEngine {
                 }
             }
         }
-        self.prefilling_turns.fetch_add(1, Ordering::AcqRel);
-        {
-            let _pf_guard = PrefillGuard(self);
+        let is_short_burst = new_prompt_slice.len() <= 256;
+        let _pf_guard = if is_short_burst {
+            self.prefilling_turns.fetch_add(1, Ordering::AcqRel);
+            Some(PrefillGuard(self))
+        } else {
+            None
+        };
+        let want_df2_prefill = self.active_turns.load(Ordering::Relaxed) <= 4;
+        let mut pf_off = 0usize;
+        while pf_off < new_prompt_slice.len() {
+            let take = (new_prompt_slice.len() - pf_off).min(PREFILL_SLICE_TOKENS);
+            let is_final_slice = pf_off + take == new_prompt_slice.len();
+            let slice_toks = &new_prompt_slice[pf_off..pf_off + take];
+            let slice_pos0 = prefill_start + pf_off;
+            let reset_df2 = pf_off == 0 && prefill_start == 0;
+
             tokio::task::block_in_place(|| -> Result<()> {
                 let mut gpu = self.gpu.lock();
                 let res2_ids = page_ids.clone();
-                let is_single_stream = self.active_turns.load(Ordering::Relaxed) <= 1;
                 let GpuRuntime {
                     ref mut exec,
                     ref mut arena,
@@ -738,9 +975,7 @@ impl KilnEngine {
                     ref mut dflash2,
                     ..
                 } = *gpu;
-                if prefill_start == 0 {
-                    // All conv/SWA kernels guard `p_old >= 0` & `lo = max(0, p - window + 1)` —
-                    // zeroing 100 MiB of micro-state VRAM per request is unnecessary!
+                if reset_df2 {
                     if let Some(df) = dflash2.as_mut() {
                         df.reset_slot(micro_idx);
                     }
@@ -748,34 +983,41 @@ impl KilnEngine {
                 let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
                     .get(&overlay_id)
                     .map(|v| v.iter().collect());
-                let df_arg = if is_single_stream {
+                let df_arg = if want_df2_prefill {
                     dflash2.as_mut().map(|df| (df, micro_idx))
                 } else {
                     None
                 };
-                let logits = exec
-                    .forward_chunk(
-                        new_prompt_slice,
-                        prefill_start,
-                        &mut micro_pool[micro_idx],
-                        arena,
-                        &page_ids,
-                        &res2_ids,
-                        &page_encs,
-                        ov_refs.as_deref(),
-                        req.loop_mode,
-                        true,
-                        df_arg,
-                    )?
-                    .unwrap();
-                if greedy || self.active_turns.load(Ordering::Relaxed) >= 2 {
-                    next_ready_id = Some(sample_token(&logits, req.temperature));
-                } else {
-                    cur_logits = Some(logits);
+                let maybe_logits = exec.forward_chunk(
+                    slice_toks,
+                    slice_pos0,
+                    &mut micro_pool[micro_idx],
+                    arena,
+                    &page_ids,
+                    &res2_ids,
+                    &page_encs,
+                    ov_refs.as_deref(),
+                    req.loop_mode,
+                    is_final_slice,
+                    df_arg,
+                )?;
+                if let Some(logits) = maybe_logits {
+                    if greedy || self.active_turns.load(Ordering::Relaxed) >= 2 {
+                        next_ready_id = Some(sample_token(&logits, req.temperature));
+                    } else {
+                        cur_logits = Some(logits);
+                    }
                 }
                 Ok(())
             })?;
+
+            pf_off += take;
+            if !is_final_slice && self.decoding_turns.load(Ordering::Relaxed) > 0 {
+                // Yield briefly between 128-token slices so active decoding streams get a GPU turn!
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
         }
+        drop(_pf_guard);
 
         if self.auto_residual_compact {
             let _ = self.compact_cold_pages_for_slot(slot_id);
@@ -1112,8 +1354,8 @@ impl KilnEngine {
                 }
             }
 
-            // If we still have pre-verified speculative tokens queued, keep emitting without extra GPU step!
-            if !pending_verified.is_empty() {
+            // If we still have pre-verified speculative tokens OR a bonus token ready, keep emitting without extra GPU step!
+            if !pending_verified.is_empty() || next_ready_id.is_some() {
                 continue;
             }
 
@@ -1127,25 +1369,28 @@ impl KilnEngine {
                 && !matches!(req.loop_mode, LoopScheduleMode::Contrastive { .. });
 
             if use_continuous_batch {
-                // Multi-user Continuous Batching (B = 2..=16 independent sequences in ONE CUDA Graph pass!)
-                let _ = self.kv.append_tokens(slot_id, &[next_id])?;
-                seq_tokens.push(next_id);
-                let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
-                let r2 = pids.clone();
-                let pred = self
+                // Multi-user Continuous Batching (c=2..4 auto-upgrades to Batched DFlash2; c=5..16 pure B-row!)
+                let rem = max_steps.saturating_sub(completion_tokens + 1);
+                let rep = self
                     .submit_batch_decode(
+                        slot_id,
                         next_id,
                         pos,
                         micro_idx,
-                        pids,
-                        r2,
-                        pencs,
+                        rem,
                         req.temperature,
                         overlay_id,
                         req.loop_mode,
                     )
                     .await?;
-                next_ready_id = Some(pred);
+                seq_tokens.push(next_id);
+                for d_tok in rep.accepted_drafts {
+                    pending_verified.push_back(d_tok);
+                    if Some(d_tok) != end_sample_tok && Some(d_tok) != end_msg_tok {
+                        seq_tokens.push(d_tok);
+                    }
+                }
+                next_ready_id = Some(rep.next_token);
             } else if greedy {
                 let rem = max_steps.saturating_sub(completion_tokens + 1);
                 // 1. Prefer real 5-layer GPU DFlash2 Block-8 drafter when single-stream, loaded & eligible!
@@ -1223,11 +1468,16 @@ impl KilnEngine {
                         )
                     })?;
 
-                    // Commit anchor `next_id` + all matching draft tokens (exact greedy parity!)
+                    // Commit anchor `next_id` + all matching non-stop draft tokens (preserves exact warm prefix cache!)
                     let mut accepted = 0usize;
+                    let mut matched_total = 0usize;
                     for (i, &d_tok) in draft.iter().enumerate() {
                         if verified[i] == d_tok {
                             pending_verified.push_back(d_tok);
+                            matched_total += 1;
+                            if Some(d_tok) == end_sample_tok || Some(d_tok) == end_msg_tok {
+                                break;
+                            }
                             accepted += 1;
                         } else {
                             break;
@@ -1237,14 +1487,14 @@ impl KilnEngine {
                     let _ = self.kv.commit_spec_verify(slot_id, accepted_slice, reserved)?;
                     seq_tokens.extend_from_slice(accepted_slice);
 
-                    let bonus = verified[accepted];
+                    let bonus = verified[matched_total];
                     next_ready_id = Some(bonus);
                     tokio::task::block_in_place(|| -> Result<()> {
                         let mut gpu = self.gpu.lock();
                         if is_dflash2 {
-                            gpu.spec_stats.dflash2_accepted_tokens += accepted as u64;
+                            gpu.spec_stats.dflash2_accepted_tokens += matched_total as u64;
                         } else {
-                            gpu.spec_stats.draft_tokens_accepted += accepted as u64;
+                            gpu.spec_stats.draft_tokens_accepted += matched_total as u64;
                         }
                         let GpuRuntime {
                             ref exec,
@@ -1337,18 +1587,27 @@ impl KilnEngine {
             let _ = self.kv.release_snapshot(snap);
         }
 
-        // Preserve warm multi-turn session cache when single-stream or explicitly named (never starve c=16!)
+        // Preserve up to 4 LRU warm multi-turn sessions (keeps multi-tab Modesty instant without starving c=16!)
         if (req.session_id.is_some() || seq_tokens.len() >= 128)
-            && self.active_turns.load(Ordering::Relaxed) <= 1
+            && self.active_turns.load(Ordering::Relaxed) <= MAX_WARM_SESSIONS
+            && self.kv.telemetry().active_slots <= self.max_active_slots.saturating_sub(1)
         {
             let sid = effective_sid;
             let mut gpu = self.gpu.lock();
-            if let Some((_, old)) = gpu.warm_session.take() {
+            if let Some(dup_idx) = gpu.warm_sessions.iter().position(|(k, _)| k == &sid) {
+                let (_, old) = gpu.warm_sessions.remove(dup_idx).unwrap();
                 if old.slot_id != slot_id {
                     let _ = self.kv.free_slot(old.slot_id);
                 }
             }
-            gpu.warm_session = Some((
+            while gpu.warm_sessions.len() >= MAX_WARM_SESSIONS {
+                if let Some((_, old)) = gpu.warm_sessions.pop_front() {
+                    if old.slot_id != slot_id {
+                        let _ = self.kv.free_slot(old.slot_id);
+                    }
+                }
+            }
+            gpu.warm_sessions.push_back((
                 sid,
                 CachedSession {
                     slot_id,

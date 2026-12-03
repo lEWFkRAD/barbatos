@@ -591,19 +591,19 @@ __global__ void __launch_bounds__(64) moe_down_sum_kernel(
     }
 }
 
-// ---- Expert-Grouped Weight-Reuse Tiled MoE (rows in 2..=32, 100% CUDA-Graph-capturable!) ----
-// Deduplicates active experts into groups of size CNT in {1, 2, 3, 4} so every shared expert's
+// ---- Expert-Grouped Weight-Reuse Tiled MoE (rows in 2..=32, CNT in 1..=8, 100% CUDA-Graph-capturable!) ----
+// Deduplicates active experts into groups of size CNT in {1..8} so every shared expert's
 // NVFP4/Q8_0 weights are loaded & decoded ONCE and reused across all matching tokens in pure
-// scalar registers (0 bytes stack frame, <= 48 registers -> maximum SM 12.0 Blackwell occupancy!).
+// scalar registers (0 bytes stack frame -> maximum SM 12.0 Blackwell occupancy!).
 struct __align__(16) MoeGroupMeta {
     int32_t n_groups;
     int32_t _pad[3];
     int32_t grp_exp[256];
     int32_t grp_cnt[256];
-    int32_t grp_pairs[256][4];
+    int32_t grp_pairs[256][8];
 };
 
-// 1-block 128-thread expert grouper (~2 us): supports rows <= 32 (total_pairs <= 256), splits any expert with >4 hits!
+// 1-block 128-thread expert grouper (~2 us): supports rows <= 32 (total_pairs <= 256), splits any expert with >8 hits!
 __global__ void __launch_bounds__(128) moe_group_experts_kernel(
     const int32_t* __restrict__ expert_ids,
     int32_t total_pairs,
@@ -618,19 +618,17 @@ __global__ void __launch_bounds__(128) moe_group_experts_kernel(
     }
     __syncthreads();
 
-    int32_t cur_p[4];
+    int32_t cur_p[8];
     int cur_c = 0;
     for (int p = 0; p < total_pairs; ++p) {
         if (s_ids[p] == tid) {
             cur_p[cur_c++] = p;
-            if (cur_c == 4) {
+            if (cur_c == 8) {
                 const int g = atomicAdd(&s_ng, 1);
                 meta->grp_exp[g] = tid;
-                meta->grp_cnt[g] = 4;
-                meta->grp_pairs[g][0] = cur_p[0];
-                meta->grp_pairs[g][1] = cur_p[1];
-                meta->grp_pairs[g][2] = cur_p[2];
-                meta->grp_pairs[g][3] = cur_p[3];
+                meta->grp_cnt[g] = 8;
+#pragma unroll
+                for (int u = 0; u < 8; ++u) meta->grp_pairs[g][u] = cur_p[u];
                 cur_c = 0;
             }
         }
@@ -639,9 +637,7 @@ __global__ void __launch_bounds__(128) moe_group_experts_kernel(
         const int g = atomicAdd(&s_ng, 1);
         meta->grp_exp[g] = tid;
         meta->grp_cnt[g] = cur_c;
-        meta->grp_pairs[g][0] = cur_p[0];
-        if (cur_c > 1) meta->grp_pairs[g][1] = cur_p[1];
-        if (cur_c > 2) meta->grp_pairs[g][2] = cur_p[2];
+        for (int u = 0; u < cur_c; ++u) meta->grp_pairs[g][u] = cur_p[u];
     }
     __syncthreads();
     if (tid == 0) meta->n_groups = s_ng;
@@ -826,8 +822,8 @@ __global__ void __launch_bounds__(128) moe_gate_up_swiglu_nvfp4_grouped_kernel(
     const int g = blockIdx.y;
     if (g >= meta->n_groups) return;
 
-    __shared__ int32_t s_pairs[4];
-    __shared__ int32_t s_rows[4];
+    __shared__ int32_t s_pairs[8];
+    __shared__ int32_t s_rows[8];
     const int cnt = meta->grp_cnt[g];
     if (threadIdx.x < cnt) {
         const int p = meta->grp_pairs[g][threadIdx.x];
@@ -853,10 +849,16 @@ __global__ void __launch_bounds__(128) moe_gate_up_swiglu_nvfp4_grouped_kernel(
     const uint8_t* gate_row = blob + (size_t)j * row_bytes;
     const uint8_t* up_row = blob + gu_bytes + (size_t)j * row_bytes;
 
-    if (cnt == 1) nvfp4_gu_epilogue<1>(gate_row, up_row, x_h2, s_rows, s_pairs, n_blocks, row_h2_stride, n_ff, j, tail[0], tail[1], gate_softcap, up_softcap, lane, h_out);
-    else if (cnt == 2) nvfp4_gu_epilogue<2>(gate_row, up_row, x_h2, s_rows, s_pairs, n_blocks, row_h2_stride, n_ff, j, tail[0], tail[1], gate_softcap, up_softcap, lane, h_out);
-    else if (cnt == 3) nvfp4_gu_epilogue<3>(gate_row, up_row, x_h2, s_rows, s_pairs, n_blocks, row_h2_stride, n_ff, j, tail[0], tail[1], gate_softcap, up_softcap, lane, h_out);
-    else nvfp4_gu_epilogue<4>(gate_row, up_row, x_h2, s_rows, s_pairs, n_blocks, row_h2_stride, n_ff, j, tail[0], tail[1], gate_softcap, up_softcap, lane, h_out);
+    switch (cnt) {
+        case 1: nvfp4_gu_epilogue<1>(gate_row, up_row, x_h2, s_rows, s_pairs, n_blocks, row_h2_stride, n_ff, j, tail[0], tail[1], gate_softcap, up_softcap, lane, h_out); break;
+        case 2: nvfp4_gu_epilogue<2>(gate_row, up_row, x_h2, s_rows, s_pairs, n_blocks, row_h2_stride, n_ff, j, tail[0], tail[1], gate_softcap, up_softcap, lane, h_out); break;
+        case 3: nvfp4_gu_epilogue<3>(gate_row, up_row, x_h2, s_rows, s_pairs, n_blocks, row_h2_stride, n_ff, j, tail[0], tail[1], gate_softcap, up_softcap, lane, h_out); break;
+        case 4: nvfp4_gu_epilogue<4>(gate_row, up_row, x_h2, s_rows, s_pairs, n_blocks, row_h2_stride, n_ff, j, tail[0], tail[1], gate_softcap, up_softcap, lane, h_out); break;
+        case 5: nvfp4_gu_epilogue<5>(gate_row, up_row, x_h2, s_rows, s_pairs, n_blocks, row_h2_stride, n_ff, j, tail[0], tail[1], gate_softcap, up_softcap, lane, h_out); break;
+        case 6: nvfp4_gu_epilogue<6>(gate_row, up_row, x_h2, s_rows, s_pairs, n_blocks, row_h2_stride, n_ff, j, tail[0], tail[1], gate_softcap, up_softcap, lane, h_out); break;
+        case 7: nvfp4_gu_epilogue<7>(gate_row, up_row, x_h2, s_rows, s_pairs, n_blocks, row_h2_stride, n_ff, j, tail[0], tail[1], gate_softcap, up_softcap, lane, h_out); break;
+        default: nvfp4_gu_epilogue<8>(gate_row, up_row, x_h2, s_rows, s_pairs, n_blocks, row_h2_stride, n_ff, j, tail[0], tail[1], gate_softcap, up_softcap, lane, h_out); break;
+    }
 }
 
 template <int CNT>
@@ -900,7 +902,7 @@ __global__ void __launch_bounds__(128) moe_down_sum_nvfp4_grouped_kernel(
     const int g = blockIdx.y;
     if (g >= meta->n_groups) return;
 
-    __shared__ int32_t s_pairs[4];
+    __shared__ int32_t s_pairs[8];
     const int cnt = meta->grp_cnt[g];
     if (threadIdx.x < cnt) s_pairs[threadIdx.x] = meta->grp_pairs[g][threadIdx.x];
     __syncthreads();
@@ -921,10 +923,16 @@ __global__ void __launch_bounds__(128) moe_down_sum_nvfp4_grouped_kernel(
     const float* tail = reinterpret_cast<const float*>(blob + tail_off);
     const uint8_t* d_row = blob + down_off + (size_t)c * d_row_bytes;
 
-    if (cnt == 1) nvfp4_down_epilogue<1>(d_row, h_h2, s_pairs, expert_weights, n_blocks, row_h2_stride, n_embd, k, c, tail[2], lane, out_f32);
-    else if (cnt == 2) nvfp4_down_epilogue<2>(d_row, h_h2, s_pairs, expert_weights, n_blocks, row_h2_stride, n_embd, k, c, tail[2], lane, out_f32);
-    else if (cnt == 3) nvfp4_down_epilogue<3>(d_row, h_h2, s_pairs, expert_weights, n_blocks, row_h2_stride, n_embd, k, c, tail[2], lane, out_f32);
-    else nvfp4_down_epilogue<4>(d_row, h_h2, s_pairs, expert_weights, n_blocks, row_h2_stride, n_embd, k, c, tail[2], lane, out_f32);
+    switch (cnt) {
+        case 1: nvfp4_down_epilogue<1>(d_row, h_h2, s_pairs, expert_weights, n_blocks, row_h2_stride, n_embd, k, c, tail[2], lane, out_f32); break;
+        case 2: nvfp4_down_epilogue<2>(d_row, h_h2, s_pairs, expert_weights, n_blocks, row_h2_stride, n_embd, k, c, tail[2], lane, out_f32); break;
+        case 3: nvfp4_down_epilogue<3>(d_row, h_h2, s_pairs, expert_weights, n_blocks, row_h2_stride, n_embd, k, c, tail[2], lane, out_f32); break;
+        case 4: nvfp4_down_epilogue<4>(d_row, h_h2, s_pairs, expert_weights, n_blocks, row_h2_stride, n_embd, k, c, tail[2], lane, out_f32); break;
+        case 5: nvfp4_down_epilogue<5>(d_row, h_h2, s_pairs, expert_weights, n_blocks, row_h2_stride, n_embd, k, c, tail[2], lane, out_f32); break;
+        case 6: nvfp4_down_epilogue<6>(d_row, h_h2, s_pairs, expert_weights, n_blocks, row_h2_stride, n_embd, k, c, tail[2], lane, out_f32); break;
+        case 7: nvfp4_down_epilogue<7>(d_row, h_h2, s_pairs, expert_weights, n_blocks, row_h2_stride, n_embd, k, c, tail[2], lane, out_f32); break;
+        default: nvfp4_down_epilogue<8>(d_row, h_h2, s_pairs, expert_weights, n_blocks, row_h2_stride, n_embd, k, c, tail[2], lane, out_f32); break;
+    }
 }
 
 template <int CNT>
@@ -1009,8 +1017,8 @@ __global__ void __launch_bounds__(128) moe_gate_up_swiglu_q8_grouped_kernel(
     const int g = blockIdx.y;
     if (g >= meta->n_groups) return;
 
-    __shared__ int32_t s_pairs[4];
-    __shared__ int32_t s_rows[4];
+    __shared__ int32_t s_pairs[8];
+    __shared__ int32_t s_rows[8];
     const int cnt = meta->grp_cnt[g];
     if (threadIdx.x < cnt) {
         const int p = meta->grp_pairs[g][threadIdx.x];
@@ -1032,10 +1040,16 @@ __global__ void __launch_bounds__(128) moe_gate_up_swiglu_q8_grouped_kernel(
     const uint8_t* gr = blob + (size_t)j * row_bytes;
     const uint8_t* ur = blob + gu_bytes + (size_t)j * row_bytes;
 
-    if (cnt == 1) q8_gu_epilogue<1>(gr, ur, x_q8_1, s_rows, s_pairs, n_blocks, n_ff, j, gate_softcap, up_softcap, lane, h_out);
-    else if (cnt == 2) q8_gu_epilogue<2>(gr, ur, x_q8_1, s_rows, s_pairs, n_blocks, n_ff, j, gate_softcap, up_softcap, lane, h_out);
-    else if (cnt == 3) q8_gu_epilogue<3>(gr, ur, x_q8_1, s_rows, s_pairs, n_blocks, n_ff, j, gate_softcap, up_softcap, lane, h_out);
-    else q8_gu_epilogue<4>(gr, ur, x_q8_1, s_rows, s_pairs, n_blocks, n_ff, j, gate_softcap, up_softcap, lane, h_out);
+    switch (cnt) {
+        case 1: q8_gu_epilogue<1>(gr, ur, x_q8_1, s_rows, s_pairs, n_blocks, n_ff, j, gate_softcap, up_softcap, lane, h_out); break;
+        case 2: q8_gu_epilogue<2>(gr, ur, x_q8_1, s_rows, s_pairs, n_blocks, n_ff, j, gate_softcap, up_softcap, lane, h_out); break;
+        case 3: q8_gu_epilogue<3>(gr, ur, x_q8_1, s_rows, s_pairs, n_blocks, n_ff, j, gate_softcap, up_softcap, lane, h_out); break;
+        case 4: q8_gu_epilogue<4>(gr, ur, x_q8_1, s_rows, s_pairs, n_blocks, n_ff, j, gate_softcap, up_softcap, lane, h_out); break;
+        case 5: q8_gu_epilogue<5>(gr, ur, x_q8_1, s_rows, s_pairs, n_blocks, n_ff, j, gate_softcap, up_softcap, lane, h_out); break;
+        case 6: q8_gu_epilogue<6>(gr, ur, x_q8_1, s_rows, s_pairs, n_blocks, n_ff, j, gate_softcap, up_softcap, lane, h_out); break;
+        case 7: q8_gu_epilogue<7>(gr, ur, x_q8_1, s_rows, s_pairs, n_blocks, n_ff, j, gate_softcap, up_softcap, lane, h_out); break;
+        default: q8_gu_epilogue<8>(gr, ur, x_q8_1, s_rows, s_pairs, n_blocks, n_ff, j, gate_softcap, up_softcap, lane, h_out); break;
+    }
 }
 
 template <int CNT>
@@ -1077,7 +1091,7 @@ __global__ void __launch_bounds__(128) moe_down_sum_q8_grouped_kernel(
     const int g = blockIdx.y;
     if (g >= meta->n_groups) return;
 
-    __shared__ int32_t s_pairs[4];
+    __shared__ int32_t s_pairs[8];
     const int cnt = meta->grp_cnt[g];
     if (threadIdx.x < cnt) s_pairs[threadIdx.x] = meta->grp_pairs[g][threadIdx.x];
     __syncthreads();
@@ -1095,10 +1109,16 @@ __global__ void __launch_bounds__(128) moe_down_sum_q8_grouped_kernel(
     const size_t down_off = 2 * (size_t)n_ff * gu_row_bytes;
     const uint8_t* dr = blob + down_off + (size_t)c * d_row_bytes;
 
-    if (cnt == 1) q8_down_epilogue<1>(dr, h_q8_1, s_pairs, expert_weights, n_blocks, n_embd, k, c, lane, out_f32);
-    else if (cnt == 2) q8_down_epilogue<2>(dr, h_q8_1, s_pairs, expert_weights, n_blocks, n_embd, k, c, lane, out_f32);
-    else if (cnt == 3) q8_down_epilogue<3>(dr, h_q8_1, s_pairs, expert_weights, n_blocks, n_embd, k, c, lane, out_f32);
-    else q8_down_epilogue<4>(dr, h_q8_1, s_pairs, expert_weights, n_blocks, n_embd, k, c, lane, out_f32);
+    switch (cnt) {
+        case 1: q8_down_epilogue<1>(dr, h_q8_1, s_pairs, expert_weights, n_blocks, n_embd, k, c, lane, out_f32); break;
+        case 2: q8_down_epilogue<2>(dr, h_q8_1, s_pairs, expert_weights, n_blocks, n_embd, k, c, lane, out_f32); break;
+        case 3: q8_down_epilogue<3>(dr, h_q8_1, s_pairs, expert_weights, n_blocks, n_embd, k, c, lane, out_f32); break;
+        case 4: q8_down_epilogue<4>(dr, h_q8_1, s_pairs, expert_weights, n_blocks, n_embd, k, c, lane, out_f32); break;
+        case 5: q8_down_epilogue<5>(dr, h_q8_1, s_pairs, expert_weights, n_blocks, n_embd, k, c, lane, out_f32); break;
+        case 6: q8_down_epilogue<6>(dr, h_q8_1, s_pairs, expert_weights, n_blocks, n_embd, k, c, lane, out_f32); break;
+        case 7: q8_down_epilogue<7>(dr, h_q8_1, s_pairs, expert_weights, n_blocks, n_embd, k, c, lane, out_f32); break;
+        default: q8_down_epilogue<8>(dr, h_q8_1, s_pairs, expert_weights, n_blocks, n_embd, k, c, lane, out_f32); break;
+    }
 }
 
 } // namespace
@@ -1145,11 +1165,11 @@ int32_t kiln_moe_forward_overlay(
 
     if (quant_type == 40) {
         if (rows >= 2 && rows <= 32 && k <= 8 && scratch_q8_1 != nullptr) {
-            // Expert-Grouped Weight-Reuse Tiled NVFP4 with pre-packed __half2 activations (supports B=2..32!)
+            // Expert-Grouped Weight-Reuse Tiled NVFP4 with pre-packed __half2 activations (supports B=2..32, CNT=1..8!)
             uint8_t* aux = static_cast<uint8_t*>(scratch_q8_1) + 524288;
             auto* meta = reinterpret_cast<MoeGroupMeta*>(aux);
-            auto* x_h2 = reinterpret_cast<__half2*>(aux + 8192);
-            auto* h_h2 = reinterpret_cast<__half2*>(aux + 8192 + 163840);
+            auto* x_h2 = reinterpret_cast<__half2*>(aux + 12288);
+            auto* h_h2 = reinterpret_cast<__half2*>(aux + 12288 + 163840);
 
             moe_group_experts_kernel<<<1, 128, 0, (cudaStream_t)stream>>>(expert_ids, rows * k, meta);
             pack_nvfp4_h2_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(x_f32, x_h2, n_embd);
