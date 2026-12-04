@@ -658,8 +658,8 @@ __global__ void __launch_bounds__(SPLIT_K * 32) q8_0_soa_gemm_q6_preq_mma_kernel
     mma_splitk_merge_store<N_TILES, SPLIT_K>(acc, sm_out, dst_base, m0, d_cur, r0, rows, warp, lane);
 }
 
-// ---- Prefill 64x64 SMEM-Tiled SM 12.0 INT8 Tensor Core GEMM (4x fewer weight & act HBM reads!) ----
-// 4 warps (128 threads, 2x2 warp grid): each warp computes 32 M (out_dim) x 32 N (rows) via 8x mma.m16n8k32/K-block.
+// ---- Prefill 64x128 SMEM-Tiled SM 12.0 INT8 Tensor Core GEMM (8x fewer weight HBM reads!) ----
+// 8 warps (256 threads, 2x4 warp grid): each warp computes 32 M (out_dim) x 32 N (rows) via 8x mma.m16n8k32/K-block.
 __device__ __forceinline__ void q8_0_soa_gemm_tile64_mma_body(
     const uint8_t* __restrict__ w_base,
     const SmemQ8_1* __restrict__ x_q8_1,
@@ -670,24 +670,25 @@ __device__ __forceinline__ void q8_0_soa_gemm_tile64_mma_body(
     int32_t rows,
     int32_t in_dim
 ) {
-    __shared__ int32_t s_wq[64][9]; // 2304 B (bank-conflict-free LDS.32)
-    __shared__ float s_wd[64];      // 256 B
-    __shared__ int32_t s_xq[64][9]; // 2304 B
-    __shared__ float s_xd[64];      // 256 B
+    __shared__ int32_t s_wq[2][64][9];  // 4608 B (2-stage double buffer, bank-conflict-free LDS.32)
+    __shared__ float s_wd[2][64];       // 512 B
+    __shared__ int32_t s_xq[2][128][9]; // 9216 B
+    __shared__ float s_xd[2][128];      // 1024 B (total 15.36 KiB -> 4+ CTAs/SM!)
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int grp = lane >> 2;
     const int tg = lane & 3;
-    const int wm_base = (warp >> 1) * 32;
-    const int wn_base = (warp & 1) * 32;
+    const int wm_base = (warp >> 2) * 32; // 0 or 32
+    const int wn_base = (warp & 3) * 32;  // 0, 32, 64, 96
 
-    const int ld_idx = tid >> 1; // 0..63
+    const int ld_idx = tid >> 1; // 0..127
     const int ld_h = tid & 1;    // 0 or 1 (16B = int4)
+    const int q0 = ld_h << 2;
     const int ld_m = m0 + ld_idx;
     const int ld_r = r0 + ld_idx;
-    const bool vm_ld = (ld_m < out_dim);
+    const bool vm_ld = (tid < 128) && (ld_m < out_dim);
     const bool vr_ld = (ld_r < rows);
 
     const int n_blocks = in_dim >> 5;
@@ -708,66 +709,83 @@ __device__ __forceinline__ void q8_0_soa_gemm_tile64_mma_body(
         }
     }
 
-    for (int b = 0; b < n_blocks; ++b) {
+    // Prologue: load K-block 0 into stage 0
+    if (tid < 128) {
         if (vm_ld) {
-            const int4 w16 = __ldg(&wq4_row[b * 2 + ld_h]);
-            const int q0 = ld_h << 2;
-            s_wq[ld_idx][q0 + 0] = w16.x;
-            s_wq[ld_idx][q0 + 1] = w16.y;
-            s_wq[ld_idx][q0 + 2] = w16.z;
-            s_wq[ld_idx][q0 + 3] = w16.w;
+            const int4 w16 = __ldg(&wq4_row[ld_h]);
+            s_wq[0][ld_idx][q0 + 0] = w16.x;
+            s_wq[0][ld_idx][q0 + 1] = w16.y;
+            s_wq[0][ld_idx][q0 + 2] = w16.z;
+            s_wq[0][ld_idx][q0 + 3] = w16.w;
             if (ld_h == 0) {
                 __half dh;
-                *reinterpret_cast<uint16_t*>(&dh) = __ldg(&wd_row[b]);
-                s_wd[ld_idx] = __half2float(dh);
+                *reinterpret_cast<uint16_t*>(&dh) = __ldg(&wd_row[0]);
+                s_wd[0][ld_idx] = __half2float(dh);
             }
         } else {
-            const int q0 = ld_h << 2;
-            s_wq[ld_idx][q0 + 0] = 0;
-            s_wq[ld_idx][q0 + 1] = 0;
-            s_wq[ld_idx][q0 + 2] = 0;
-            s_wq[ld_idx][q0 + 3] = 0;
-            if (ld_h == 0) s_wd[ld_idx] = 0.0f;
+            s_wq[0][ld_idx][q0 + 0] = 0;
+            s_wq[0][ld_idx][q0 + 1] = 0;
+            s_wq[0][ld_idx][q0 + 2] = 0;
+            s_wq[0][ld_idx][q0 + 3] = 0;
+            if (ld_h == 0) s_wd[0][ld_idx] = 0.0f;
         }
+    }
+    if (vr_ld) {
+        const int4 x16 = __ldg(reinterpret_cast<const int4*>(&xq_row[0].qs[q0]));
+        s_xq[0][ld_idx][q0 + 0] = x16.x;
+        s_xq[0][ld_idx][q0 + 1] = x16.y;
+        s_xq[0][ld_idx][q0 + 2] = x16.z;
+        s_xq[0][ld_idx][q0 + 3] = x16.w;
+        if (ld_h == 0) s_xd[0][ld_idx] = __ldg(&xq_row[0].d);
+    } else {
+        s_xq[0][ld_idx][q0 + 0] = 0;
+        s_xq[0][ld_idx][q0 + 1] = 0;
+        s_xq[0][ld_idx][q0 + 2] = 0;
+        s_xq[0][ld_idx][q0 + 3] = 0;
+        if (ld_h == 0) s_xd[0][ld_idx] = 0.0f;
+    }
+    __syncthreads();
 
-        if (vr_ld) {
-            const int4 x16 = __ldg(reinterpret_cast<const int4*>(&xq_row[b].qs[ld_h << 2]));
-            const int q0 = ld_h << 2;
-            s_xq[ld_idx][q0 + 0] = x16.x;
-            s_xq[ld_idx][q0 + 1] = x16.y;
-            s_xq[ld_idx][q0 + 2] = x16.z;
-            s_xq[ld_idx][q0 + 3] = x16.w;
-            if (ld_h == 0) s_xd[ld_idx] = __ldg(&xq_row[b].d);
-        } else {
-            const int q0 = ld_h << 2;
-            s_xq[ld_idx][q0 + 0] = 0;
-            s_xq[ld_idx][q0 + 1] = 0;
-            s_xq[ld_idx][q0 + 2] = 0;
-            s_xq[ld_idx][q0 + 3] = 0;
-            if (ld_h == 0) s_xd[ld_idx] = 0.0f;
+    for (int b = 0; b < n_blocks; ++b) {
+        const int cur = b & 1;
+        const int nxt = cur ^ 1;
+        // Prefetch b+1 into registers BEFORE MMAs to overlap global HBM latency with Tensor Core compute!
+        int4 nw16 = make_int4(0, 0, 0, 0);
+        uint16_t nwd = 0;
+        int4 nx16 = make_int4(0, 0, 0, 0);
+        float nxd = 0.0f;
+        if (b + 1 < n_blocks) {
+            const int bn = b + 1;
+            if (vm_ld) {
+                nw16 = __ldg(&wq4_row[bn * 2 + ld_h]);
+                if (ld_h == 0) nwd = __ldg(&wd_row[bn]);
+            }
+            if (vr_ld) {
+                nx16 = __ldg(reinterpret_cast<const int4*>(&xq_row[bn].qs[q0]));
+                if (ld_h == 0) nxd = __ldg(&xq_row[bn].d);
+            }
         }
-        __syncthreads();
 
         uint32_t a0[2], a1[2], a2[2], a3[2];
         float dw0[2], dw1[2];
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt) {
             const int mr = wm_base + mt * 16;
-            a0[mt] = (uint32_t)s_wq[mr + grp    ][tg    ];
-            a1[mt] = (uint32_t)s_wq[mr + grp + 8][tg    ];
-            a2[mt] = (uint32_t)s_wq[mr + grp    ][tg + 4];
-            a3[mt] = (uint32_t)s_wq[mr + grp + 8][tg + 4];
-            dw0[mt] = s_wd[mr + grp];
-            dw1[mt] = s_wd[mr + grp + 8];
+            a0[mt] = (uint32_t)s_wq[cur][mr + grp    ][tg    ];
+            a1[mt] = (uint32_t)s_wq[cur][mr + grp + 8][tg    ];
+            a2[mt] = (uint32_t)s_wq[cur][mr + grp    ][tg + 4];
+            a3[mt] = (uint32_t)s_wq[cur][mr + grp + 8][tg + 4];
+            dw0[mt] = s_wd[cur][mr + grp];
+            dw1[mt] = s_wd[cur][mr + grp + 8];
         }
 
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
             const int nr = wn_base + nt * 8;
-            const uint32_t b0 = (uint32_t)s_xq[nr + grp][tg    ];
-            const uint32_t b1 = (uint32_t)s_xq[nr + grp][tg + 4];
-            const float dx0 = s_xd[nr + tg * 2];
-            const float dx1 = s_xd[nr + tg * 2 + 1];
+            const uint32_t b0 = (uint32_t)s_xq[cur][nr + grp][tg    ];
+            const uint32_t b1 = (uint32_t)s_xq[cur][nr + grp][tg + 4];
+            const float dx0 = s_xd[cur][nr + tg * 2];
+            const float dx1 = s_xd[cur][nr + tg * 2 + 1];
 #pragma unroll
             for (int mt = 0; mt < 2; ++mt) {
                 int32_t d0, d1, d2, d3;
@@ -785,7 +803,26 @@ __device__ __forceinline__ void q8_0_soa_gemm_tile64_mma_body(
                 acc[mt][nt][3] = fmaf(dw1[mt] * dx1, (float)d3, acc[mt][nt][3]);
             }
         }
-        __syncthreads();
+
+        if (b + 1 < n_blocks) {
+            if (tid < 128) {
+                s_wq[nxt][ld_idx][q0 + 0] = nw16.x;
+                s_wq[nxt][ld_idx][q0 + 1] = nw16.y;
+                s_wq[nxt][ld_idx][q0 + 2] = nw16.z;
+                s_wq[nxt][ld_idx][q0 + 3] = nw16.w;
+                if (ld_h == 0) {
+                    __half dh;
+                    *reinterpret_cast<uint16_t*>(&dh) = nwd;
+                    s_wd[nxt][ld_idx] = vm_ld ? __half2float(dh) : 0.0f;
+                }
+            }
+            s_xq[nxt][ld_idx][q0 + 0] = nx16.x;
+            s_xq[nxt][ld_idx][q0 + 1] = nx16.y;
+            s_xq[nxt][ld_idx][q0 + 2] = nx16.z;
+            s_xq[nxt][ld_idx][q0 + 3] = nx16.w;
+            if (ld_h == 0) s_xd[nxt][ld_idx] = nxd;
+            __syncthreads();
+        }
     }
 
 #pragma unroll
@@ -806,7 +843,7 @@ __device__ __forceinline__ void q8_0_soa_gemm_tile64_mma_body(
     }
 }
 
-__global__ void __launch_bounds__(128) q8_0_soa_gemm_preq_tile64_mma_kernel(
+__global__ void __launch_bounds__(256) q8_0_soa_gemm_preq_tile64_mma_kernel(
     const uint8_t* __restrict__ w_soa,
     const SmemQ8_1* __restrict__ x_q8_1,
     float* __restrict__ out,
@@ -815,12 +852,12 @@ __global__ void __launch_bounds__(128) q8_0_soa_gemm_preq_tile64_mma_kernel(
     int32_t in_dim
 ) {
     const int m0 = blockIdx.x * 64;
-    const int r0 = blockIdx.y * 64;
+    const int r0 = blockIdx.y * 128;
     if (m0 >= out_dim || r0 >= rows) return;
     q8_0_soa_gemm_tile64_mma_body(w_soa, x_q8_1, out, m0, out_dim, r0, rows, in_dim);
 }
 
-__global__ void __launch_bounds__(128) q8_0_soa_gemm_q6_preq_tile64_mma_kernel(
+__global__ void __launch_bounds__(256) q8_0_soa_gemm_q6_preq_tile64_mma_kernel(
     const uint8_t* __restrict__ w0, float* __restrict__ out0, int32_t d0, int32_t t0,
     const uint8_t* __restrict__ w1, float* __restrict__ out1, int32_t d1, int32_t t1,
     const uint8_t* __restrict__ w2, float* __restrict__ out2, int32_t d2, int32_t t2,
@@ -832,7 +869,7 @@ __global__ void __launch_bounds__(128) q8_0_soa_gemm_q6_preq_tile64_mma_kernel(
     int32_t in_dim
 ) {
     const int tile = blockIdx.x;
-    const int r0 = blockIdx.y * 64;
+    const int r0 = blockIdx.y * 128;
     if (r0 >= rows) return;
 
     const uint8_t* w_base;
@@ -1501,8 +1538,8 @@ int32_t kiln_q8_0_soa_gemm_preq_f32(
 ) {
     if (rows <= 0 || out_dim <= 0) return 0;
     if (rows >= 64 && (in_dim & 127) == 0) {
-        dim3 grid((out_dim + 63) / 64, (rows + 63) / 64);
-        q8_0_soa_gemm_preq_tile64_mma_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        dim3 grid((out_dim + 63) / 64, (rows + 127) / 128);
+        q8_0_soa_gemm_preq_tile64_mma_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
             (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
         return (int32_t)cudaGetLastError();
     }
@@ -1576,8 +1613,8 @@ int32_t kiln_q8_0_soa_gemm_q6_preq_f32(
         const int32_t t4 = (d4 + 63) / 64;
         const int32_t t5 = (d5 + 63) / 64;
         const int32_t total_t = t0 + t1 + t2 + t3 + t4 + t5;
-        dim3 grid(total_t, (rows + 63) / 64);
-        q8_0_soa_gemm_q6_preq_tile64_mma_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        dim3 grid(total_t, (rows + 127) / 128);
+        q8_0_soa_gemm_q6_preq_tile64_mma_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
             (const uint8_t*)w0, out0, d0, t0, (const uint8_t*)w1, out1, d1, t1,
             (const uint8_t*)w2, out2, d2, t2, (const uint8_t*)w3, out3, d3, t3,
             (const uint8_t*)w4, out4, d4, t4, (const uint8_t*)w5, out5, d5, t5,

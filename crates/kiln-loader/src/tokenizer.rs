@@ -160,41 +160,41 @@ impl InklingTokenizer {
 
     /// Encodes text into token IDs, preserving control/special tokens verbatim when `parse_special` is true.
     pub fn encode(&self, text: &str, parse_special: bool) -> Vec<u32> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(text.len() / 3 + 8);
+        let mut cache: HashMap<&str, Vec<u32>> = HashMap::new();
         if !parse_special || self.special_tokens.is_empty() {
-            self.encode_ordinary(text, &mut out);
+            self.encode_ordinary(text, &mut out, &mut cache);
             return out;
         }
         let mut rest = text;
         while !rest.is_empty() {
-            // Find earliest special token occurrence
-            let mut best: Option<(usize, usize, u32)> = None;
-            if rest.contains("<|") {
+            // Fast scan: jump directly to the next `<|` instead of scanning the entire string N_special times!
+            let mut search_from = 0usize;
+            let mut matched: Option<(usize, usize, u32)> = None;
+            while let Some(rel) = rest[search_from..].find("<|") {
+                let pos = search_from + rel;
+                let tail = &rest[pos..];
                 for (tok, id) in &self.special_tokens {
-                    if let Some(pos) = rest.find(tok.as_str()) {
-                        let better = match best {
-                            None => true,
-                            Some((bp, bl, _)) => pos < bp || (pos == bp && tok.len() > bl),
-                        };
-                        if better {
-                            best = Some((pos, tok.len(), *id));
-                            if pos == 0 {
-                                break;
-                            }
-                        }
+                    if tail.starts_with(tok.as_str()) {
+                        matched = Some((pos, tok.len(), *id));
+                        break;
                     }
                 }
+                if matched.is_some() {
+                    break;
+                }
+                search_from = pos + 2;
             }
-            match best {
+            match matched {
                 Some((pos, len, id)) => {
                     if pos > 0 {
-                        self.encode_ordinary(&rest[..pos], &mut out);
+                        self.encode_ordinary(&rest[..pos], &mut out, &mut cache);
                     }
                     out.push(id);
                     rest = &rest[pos + len..];
                 }
                 None => {
-                    self.encode_ordinary(rest, &mut out);
+                    self.encode_ordinary(rest, &mut out, &mut cache);
                     break;
                 }
             }
@@ -202,9 +202,13 @@ impl InklingTokenizer {
         out
     }
 
-    fn encode_ordinary(&self, text: &str, out: &mut Vec<u32>) {
+    fn encode_ordinary<'a>(&self, text: &'a str, out: &mut Vec<u32>, cache: &mut HashMap<&'a str, Vec<u32>>) {
         for m in self.pre_regex.find_iter(text) {
             let chunk = m.as_str();
+            if let Some(cached) = cache.get(chunk) {
+                out.extend_from_slice(cached);
+                continue;
+            }
             let mut symbols: Vec<String> = chunk
                 .as_bytes()
                 .iter()
@@ -230,11 +234,14 @@ impl InklingTokenizer {
                 symbols.remove(idx + 1);
             }
 
+            let mut ids = Vec::with_capacity(symbols.len());
             for sym in symbols {
                 if let Some(&id) = self.vocab.get(&sym) {
-                    out.push(id);
+                    ids.push(id);
                 }
             }
+            out.extend_from_slice(&ids);
+            cache.insert(chunk, ids);
         }
     }
 

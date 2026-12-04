@@ -13,7 +13,7 @@ use kiln_cuda_sys::{
 use crate::dflash2::Dflash2Runtime;
 use crate::weights::Inkling2Weights;
 
-pub const MAX_EXEC_ROWS: usize = 1024;
+pub const MAX_EXEC_ROWS: usize = 3584;
 pub const MAX_BATCH_DECODE: usize = 16;
 const CONV_RING_LEN: usize = 16;
 
@@ -331,7 +331,7 @@ impl ExecScratch {
             early_logits: DeviceBuf::alloc(unpadded_vocab * 4)?,
             argmax_dev: DeviceBuf::alloc(max_rows * 4)?,
             sample_params_dev: DeviceBuf::alloc(16)?,
-            pinned_io: PinnedBuf::alloc(512 * 1024)?,
+            pinned_io: PinnedBuf::alloc((16 * max_rows * 8 + max_pages * 9 + 4096).max(512 * 1024))?,
             pinned_logits: PinnedBuf::alloc(unpadded_vocab * 4)?,
             tok_dev: DeviceBuf::alloc(max_rows * 4)?,
             pos_dev: DeviceBuf::alloc(max_rows * 4)?,
@@ -1028,7 +1028,9 @@ impl Inkling2Executor {
         let mut last_logits = None;
         let mut synced_at_end = false;
         while off < tokens.len() {
-            let take = (tokens.len() - off).min(MAX_EXEC_ROWS);
+            let rem = tokens.len() - off;
+            let n_chunks = rem.div_ceil(MAX_EXEC_ROWS);
+            let take = rem.div_ceil(n_chunks);
             let is_last_chunk = off + take == tokens.len();
             let want_logits = compute_logits && is_last_chunk;
             // Sync only when wrapping the 16-slot pinned tok/pos ring!
@@ -1043,16 +1045,20 @@ impl Inkling2Executor {
                 res2_page_ids,
                 page_encodings,
             )?;
-            let tap_capture = dflash2.as_ref().map(|(df, _)| {
-                let tl = df.target_layers();
-                (
-                    df.tap_buf.as_ptr() as *mut f32,
-                    [tl[0], tl[1], tl[2]],
-                )
-            });
+            let tap_capture = if is_last_chunk {
+                dflash2.as_ref().map(|(df, _)| {
+                    let tl = df.target_layers();
+                    (
+                        df.tap_buf.as_ptr() as *mut f32,
+                        [tl[0], tl[1], tl[2]],
+                    )
+                })
+            } else {
+                None
+            };
 
-            // Prefill chunks (up to 1024 rows) run asynchronously on stream without CUDA Graph capture:
-            // ~2ms CPU launch is completely hidden behind ~100ms GPU work and avoids ~1000ms cudaGraphInstantiate!
+            // Prefill chunks (up to MAX_EXEC_ROWS) run asynchronously on stream without CUDA Graph capture:
+            // ~2ms CPU launch is completely hidden behind GPU work and avoids ~1000ms cudaGraphInstantiate!
             let _ = (mode, overlay_layer_ptrs);
             self.launch_forward_kernels(
                 take,
@@ -1065,8 +1071,13 @@ impl Inkling2Executor {
                 false,
                 tap_capture,
             )?;
-            if let Some((ref mut df, df_slot)) = dflash2 {
-                df.commit_taps(df_slot, &self.scratch.pos_dev, 0, take, pos0 + off, &self.stream)?;
+            if is_last_chunk {
+                if let Some((ref mut df, df_slot)) = dflash2 {
+                    // Only commit up to the last 512 tokens of a large prefill chunk (DFlash2 only needs recent context!)
+                    let df_rows = take.min(512);
+                    let df_row0 = take - df_rows;
+                    df.commit_taps(df_slot, &self.scratch.pos_dev, df_row0, df_rows, pos0 + off + df_row0, &self.stream)?;
+                }
             }
             if want_logits {
                 let vocab = self.weights.geo.unpadded_vocab;
