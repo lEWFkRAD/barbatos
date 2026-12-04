@@ -708,6 +708,7 @@ int32_t kiln_dflash2_block_inputs_norm_q8(
     const float* mask_vec,
     const float* l0_attn_norm,
     float df2_eps,
+    int32_t batch,
     float* x_out,
     float* xn_out,
     void* act_q8_out,
@@ -718,6 +719,7 @@ int32_t kiln_dflash2_conv2_pre_q8(
     const float* z,
     const float* dyn,
     const float* base,
+    int32_t batch,
     void* act_q8_out,
     void* stream
 );
@@ -729,6 +731,7 @@ int32_t kiln_dflash2_conv2_post_add_norm_q8(
     float* x,
     const float* norm_w,
     float eps,
+    int32_t batch,
     float* xn_out,
     void* act_q8_out,
     void* stream
@@ -743,18 +746,20 @@ int32_t kiln_dflash2_block_qk_prep(
     float eps,
     float rope_base,
     const int32_t* meta_dev,
+    int32_t batch,
     float* q_rot_out,
-    uint16_t* k_ring,
-    uint16_t* v_ring,
+    const uint64_t* k_rings_dev,
+    const uint64_t* v_rings_dev,
     int32_t cap,
     void* stream
 );
 
 int32_t kiln_dflash2_block_attn_q8(
     const float* q_rot,
-    const uint16_t* k_ring,
-    const uint16_t* v_ring,
+    const uint64_t* k_rings_dev,
+    const uint64_t* v_rings_dev,
     const int32_t* meta_dev,
+    int32_t batch,
     int32_t cap,
     int32_t window,
     void* out_q8,
@@ -765,6 +770,7 @@ int32_t kiln_dflash2_norm_draft_rows(
     const float* x,
     const float* norm_w,
     float eps,
+    int32_t batch,
     int32_t n_drafts,
     float* hd_out,
     void* hd_q8_out,
@@ -791,6 +797,7 @@ int32_t kiln_dflash2_select(
     const float* g,
     const uint16_t* pred,
     const uint16_t* succ,
+    int32_t batch,
     int32_t n_drafts,
     float cap,
     int32_t* ids_out,

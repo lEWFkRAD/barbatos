@@ -625,6 +625,7 @@ pub mod ffi {
             mask_vec: *const f32,
             l0_attn_norm: *const f32,
             df2_eps: f32,
+            batch: i32,
             x_out: *mut f32,
             xn_out: *mut f32,
             act_q8_out: *mut c_void,
@@ -634,6 +635,7 @@ pub mod ffi {
             z: *const f32,
             dyn_w: *const f32,
             base: *const f32,
+            batch: i32,
             act_q8_out: *mut c_void,
             stream: *mut c_void,
         ) -> i32;
@@ -644,6 +646,7 @@ pub mod ffi {
             x: *mut f32,
             norm_w: *const f32,
             eps: f32,
+            batch: i32,
             xn_out: *mut f32,
             act_q8_out: *mut c_void,
             stream: *mut c_void,
@@ -657,17 +660,19 @@ pub mod ffi {
             eps: f32,
             rope_base: f32,
             meta_dev: *const i32,
+            batch: i32,
             q_rot_out: *mut f32,
-            k_ring: *mut u16,
-            v_ring: *mut u16,
+            k_rings_dev: *const u64,
+            v_rings_dev: *const u64,
             cap: i32,
             stream: *mut c_void,
         ) -> i32;
         pub fn kiln_dflash2_block_attn_q8(
             q_rot: *const f32,
-            k_ring: *const u16,
-            v_ring: *const u16,
+            k_rings_dev: *const u64,
+            v_rings_dev: *const u64,
             meta_dev: *const i32,
+            batch: i32,
             cap: i32,
             window: i32,
             out_q8: *mut c_void,
@@ -677,6 +682,7 @@ pub mod ffi {
             x: *const f32,
             norm_w: *const f32,
             eps: f32,
+            batch: i32,
             n_drafts: i32,
             hd_out: *mut f32,
             hd_q8_out: *mut c_void,
@@ -701,6 +707,7 @@ pub mod ffi {
             g: *const f32,
             pred: *const u16,
             succ: *const u16,
+            batch: i32,
             n_drafts: i32,
             cap: f32,
             ids_out: *mut i32,
@@ -2624,6 +2631,121 @@ mod tests {
                     "PDL coherency mismatch for rows={rows} trial={trial}: max_err={max_err}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn cuda_q8_0_soa_swiglu_mma_parity() {
+        if device_count().unwrap_or(0) == 0 {
+            return;
+        }
+        init_device(0).unwrap();
+        let stream = CudaStream::new().unwrap();
+
+        // Exercise SM 12.0 INT8 Tensor Core SwiGLU path (`rows >= 9 && in_dim % 128 == 0`)
+        // on DFlash2 batched dimensions (`rows = 32`, plus partial-tile `rows = 16, 24`).
+        const OUT_DIM: usize = 512;
+        const IN_DIM: usize = 256;
+        const N_BLOCKS: usize = IN_DIM / 32;
+
+        let mut rng: u64 = 0x55aa_1234_9876_fedc;
+        let mut next_u8 = || -> u8 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((rng >> 56) as i8).clamp(-64, 64)) as u8
+        };
+        let mut make_soa = |scale_f16: u16| -> Vec<u8> {
+            let qs_bytes = OUT_DIM * IN_DIM;
+            let ds_bytes = OUT_DIM * N_BLOCKS * 2;
+            let mut v = vec![0u8; qs_bytes + ds_bytes];
+            for b in v[..qs_bytes].iter_mut() {
+                *b = next_u8();
+            }
+            let sb = scale_f16.to_le_bytes();
+            for bi in 0..(OUT_DIM * N_BLOCKS) {
+                v[qs_bytes + bi * 2] = sb[0];
+                v[qs_bytes + bi * 2 + 1] = sb[1];
+            }
+            v
+        };
+
+        let wg_h = make_soa(0x2800);
+        let wu_h = make_soa(0x2800);
+        let mut wg_dev = DeviceBuf::alloc(wg_h.len()).unwrap();
+        let mut wu_dev = DeviceBuf::alloc(wu_h.len()).unwrap();
+        wg_dev.copy_from_host_async(&wg_h, &stream).unwrap();
+        wu_dev.copy_from_host_async(&wu_h, &stream).unwrap();
+
+        for &rows in &[16usize, 24usize, 32usize] {
+            let x_h: Vec<f32> = (0..rows * IN_DIM)
+                .map(|i| (((i * 37 + 11) % 29) as f32 - 14.0) * 0.05)
+                .collect();
+            let mut x_dev = DeviceBuf::alloc(x_h.len() * 4).unwrap();
+            let mut q8_dev = DeviceBuf::alloc(rows * N_BLOCKS * 48).unwrap();
+            let mut out_mma = DeviceBuf::alloc(rows * OUT_DIM * 4).unwrap();
+            let mut out_ref = DeviceBuf::alloc(rows * OUT_DIM * 4).unwrap();
+            x_dev.copy_from_host_async(f32_as_bytes(&x_h), &stream).unwrap();
+
+            check(unsafe {
+                ffi::kiln_quantize_q8_1_f32(
+                    x_dev.as_ptr() as *const f32,
+                    q8_dev.as_mut_ptr(),
+                    rows as i32,
+                    IN_DIM as i32,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+
+            // Batched MMA kernel
+            check(unsafe {
+                ffi::kiln_q8_0_soa_swiglu_preq_f32(
+                    wg_dev.as_ptr(),
+                    wu_dev.as_ptr(),
+                    q8_dev.as_ptr(),
+                    out_mma.as_mut_ptr() as *mut f32,
+                    rows as i32,
+                    OUT_DIM as i32,
+                    IN_DIM as i32,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+
+            // Row-by-row dp4a reference (`rows = 1` bypasses MMA)
+            for r in 0..rows {
+                check(unsafe {
+                    ffi::kiln_q8_0_soa_swiglu_preq_f32(
+                        wg_dev.as_ptr(),
+                        wu_dev.as_ptr(),
+                        (q8_dev.as_ptr() as *const u8).add(r * N_BLOCKS * 48) as *const c_void,
+                        (out_ref.as_mut_ptr() as *mut f32).add(r * OUT_DIM),
+                        1,
+                        OUT_DIM as i32,
+                        IN_DIM as i32,
+                        stream.raw(),
+                    )
+                })
+                .unwrap();
+            }
+
+            let mut mb = vec![0u8; rows * OUT_DIM * 4];
+            let mut rb = vec![0u8; rows * OUT_DIM * 4];
+            out_mma.copy_to_host_async(&mut mb, &stream).unwrap();
+            out_ref.copy_to_host_async(&mut rb, &stream).unwrap();
+            stream.sync().unwrap();
+            let (mm, rf) = (bytes_as_f32(&mb), bytes_as_f32(&rb));
+            let mut max_err = 0.0f32;
+            let mut max_abs = 0.0f32;
+            for i in 0..rf.len() {
+                assert!(rf[i].is_finite() && mm[i].is_finite());
+                max_abs = max_abs.max(rf[i].abs());
+                max_err = max_err.max((rf[i] - mm[i]).abs());
+            }
+            assert!(max_abs > 0.05);
+            assert!(
+                max_err < 1e-4 * max_abs.max(1.0),
+                "q8_0_soa_swiglu_mma mismatch for rows={rows}: max_err={max_err}, max_abs={max_abs}"
+            );
         }
     }
 }

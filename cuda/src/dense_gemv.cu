@@ -614,6 +614,81 @@ __device__ __forceinline__ void mma_splitk_merge_store(
 }
 
 template <int N_TILES, int SPLIT_K>
+__global__ void __launch_bounds__(SPLIT_K * 32) q8_0_soa_swiglu_preq_mma_kernel(
+    const uint8_t* __restrict__ w_gate_soa,
+    const uint8_t* __restrict__ w_up_soa,
+    const SmemQ8_1* __restrict__ x_q8_1,
+    float* __restrict__ out,
+    int32_t rows,
+    int32_t n_ff,
+    int32_t in_dim
+) {
+    __shared__ float sm_g[SPLIT_K][N_TILES][16][8];
+    __shared__ float sm_u[SPLIT_K][N_TILES][16][8];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int m0 = blockIdx.x * 16;
+    const int r0 = blockIdx.y * (N_TILES * 8);
+    if (m0 >= n_ff || r0 >= rows) return;
+
+    const int n_blocks = in_dim >> 5;
+    const int b_start = (n_blocks * warp) / SPLIT_K;
+    const int b_end = (n_blocks * (warp + 1)) / SPLIT_K;
+
+    float ag[N_TILES][4], au[N_TILES][4];
+    mma_q8_0_soa_kslice<N_TILES>(
+        reinterpret_cast<const int8_t*>(w_gate_soa),
+        reinterpret_cast<const uint16_t*>(w_gate_soa + (size_t)n_ff * in_dim),
+        x_q8_1, m0, n_ff, r0, rows, in_dim, n_blocks, b_start, b_end, lane, ag
+    );
+    mma_q8_0_soa_kslice<N_TILES>(
+        reinterpret_cast<const int8_t*>(w_up_soa),
+        reinterpret_cast<const uint16_t*>(w_up_soa + (size_t)n_ff * in_dim),
+        x_q8_1, m0, n_ff, r0, rows, in_dim, n_blocks, b_start, b_end, lane, au
+    );
+
+    const int grp = lane >> 2;
+    const int tg = lane & 3;
+    const int c0 = tg * 2;
+    const int c1 = c0 + 1;
+    if (warp > 0) {
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            sm_g[warp][nt][grp][c0]     = ag[nt][0]; sm_g[warp][nt][grp][c1]     = ag[nt][1];
+            sm_g[warp][nt][grp + 8][c0] = ag[nt][2]; sm_g[warp][nt][grp + 8][c1] = ag[nt][3];
+            sm_u[warp][nt][grp][c0]     = au[nt][0]; sm_u[warp][nt][grp][c1]     = au[nt][1];
+            sm_u[warp][nt][grp + 8][c0] = au[nt][2]; sm_u[warp][nt][grp + 8][c1] = au[nt][3];
+        }
+    }
+    __syncthreads();
+    kiln_pdl_launch_dependents();
+    if (warp == 0) {
+        const int row_m0 = m0 + grp;
+        const int row_m1 = m0 + grp + 8;
+        const bool v_m0 = (row_m0 < n_ff);
+        const bool v_m1 = (row_m1 < n_ff);
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            float g0 = ag[nt][0], g1 = ag[nt][1], g2 = ag[nt][2], g3 = ag[nt][3];
+            float u0 = au[nt][0], u1 = au[nt][1], u2 = au[nt][2], u3 = au[nt][3];
+#pragma unroll
+            for (int w = 1; w < SPLIT_K; ++w) {
+                g0 += sm_g[w][nt][grp][c0];     g1 += sm_g[w][nt][grp][c1];
+                g2 += sm_g[w][nt][grp + 8][c0]; g3 += sm_g[w][nt][grp + 8][c1];
+                u0 += sm_u[w][nt][grp][c0];     u1 += sm_u[w][nt][grp][c1];
+                u2 += sm_u[w][nt][grp + 8][c0]; u3 += sm_u[w][nt][grp + 8][c1];
+            }
+            const int rn0 = r0 + nt * 8 + c0;
+            const int rn1 = rn0 + 1;
+            if (v_m0 && rn0 < rows) out[(size_t)rn0 * n_ff + row_m0] = (g0 / (1.0f + __expf(-g0))) * u0;
+            if (v_m0 && rn1 < rows) out[(size_t)rn1 * n_ff + row_m0] = (g1 / (1.0f + __expf(-g1))) * u1;
+            if (v_m1 && rn0 < rows) out[(size_t)rn0 * n_ff + row_m1] = (g2 / (1.0f + __expf(-g2))) * u2;
+            if (v_m1 && rn1 < rows) out[(size_t)rn1 * n_ff + row_m1] = (g3 / (1.0f + __expf(-g3))) * u3;
+        }
+    }
+}
+
+template <int N_TILES, int SPLIT_K>
 __global__ void __launch_bounds__(SPLIT_K * 32) q8_0_soa_gemm_preq_mma_kernel(
     const uint8_t* __restrict__ w_soa,
     const SmemQ8_1* __restrict__ x_q8_1,
@@ -1687,6 +1762,12 @@ int32_t kiln_q8_0_soa_swiglu_preq_f32(
     void* stream
 ) {
     if (rows <= 0 || n_ff <= 0) return 0;
+    if (rows >= 9 && (in_dim & 127) == 0) {
+        dim3 grid((n_ff + 15) / 16, (rows + 15) / 16);
+        return (int32_t)kiln_launch_pdl(q8_0_soa_swiglu_preq_mma_kernel<2, 2>, grid, dim3(64), 0, stream,
+            (const uint8_t*)w_gate_soa, (const uint8_t*)w_up_soa, (const SmemQ8_1*)x_q8_1,
+            out_f32, rows, n_ff, in_dim);
+    }
     dim3 grid((n_ff + 1) / 2, (rows + 7) / 8);
     return (int32_t)kiln_launch_pdl(q8_0_soa_swiglu_preq_tile8_kernel, grid, dim3(64), 0, stream,
         (const uint8_t*)w_gate_soa, (const uint8_t*)w_up_soa, (const SmemQ8_1*)x_q8_1,
