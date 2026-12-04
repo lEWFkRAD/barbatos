@@ -554,7 +554,7 @@ impl KvState {
                 nvme.read_page(slab)?
             }
         };
-        if !self.gpu.is_cuda() || meta.tier != PageTier::GpuVram {
+        if !(self.gpu.is_cuda() || self.gpu.is_external_meta()) || meta.tier != PageTier::GpuVram {
             let actual = page_checksum(&data);
             if actual != meta.checksum {
                 return Err(KvError::ChecksumMismatch {
@@ -751,7 +751,7 @@ impl KvState {
             }
             None => {
                 let slot = self.gpu.alloc_zeroed(byte_len)?;
-                let zero_crc = if self.gpu.is_cuda() {
+                let zero_crc = if self.gpu.is_cuda() || self.gpu.is_external_meta() {
                     0
                 } else {
                     page_checksum(&vec![0u8; byte_len])

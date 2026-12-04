@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
-use kiln_cuda_sys::{CudaStream, DeviceBuf, GpuInfo, KilnKvEncoding, KILN_PAGE_TOKENS};
+use kiln_cuda_sys::{CudaStream, DeviceBuf, GpuInfo, KilnKvEncoding};
 use kiln_kv::{KvConfig, KvManager, KvTelemetry, PageEncoding};
 use kiln_loader::{
     BasaltContainer, ChatMessage, ChatTemplateOptions, InklingTokenizer, ModelPack,
@@ -110,7 +110,7 @@ pub enum EngineEvent {
 
 const MAX_WARM_SESSIONS: usize = 4;
 const PREFILL_SLICE_TOKENS: usize = 128;
-const PREFILL_SLICE_TOKENS_SOLO: usize = 1024;
+const PREFILL_SLICE_TOKENS_SOLO: usize = 3584;
 const DF2_PREFILL_TAIL_TOKENS: usize = 512;
 
 fn fnv1a_tokens(tokens: &[u32]) -> u64 {
@@ -221,7 +221,7 @@ impl KilnEngine {
         let g = weights.geo.clone();
         let model_name = g.model_name.clone();
 
-        let dflash2 = if cfg.load_dflash2 {
+        let mut dflash2 = if cfg.load_dflash2 {
             match Dflash2Weights::load_if_present(&pack, &weights, &stream)? {
                 Some(w) => Some(Dflash2Runtime::new(w, &stream)?),
                 None => None,
@@ -237,7 +237,7 @@ impl KilnEngine {
         }
         let rsi = Arc::new(ExpertOverlayRegistry::new(base_ptrs));
 
-        let arena = PagedKvArenaGpu::alloc(cfg.gpu_kv_pages, cfg.gpu_kv_pages, &stream)?;
+        let mut arena = PagedKvArenaGpu::alloc(cfg.gpu_kv_pages, cfg.gpu_kv_pages, &stream)?;
         let mut micro_pool = Vec::with_capacity(cfg.micro_state_slots);
         for _ in 0..cfg.micro_state_slots {
             micro_pool.push(SlotMicroGpu::alloc(
@@ -279,7 +279,73 @@ impl KilnEngine {
             Arc::new(TirWorkerClient::new(TirWorkerConfig::new(sock.clone())))
         });
 
-        let exec = Inkling2Executor::new(weights, stream, cfg.max_context_tokens)?;
+        let mut exec = Inkling2Executor::new(weights, stream, cfg.max_context_tokens)?;
+
+        // Warm up 1-row & 8-row CUDA Graphs for the first 6 micro-slots (plus batch 2..=4) at startup so
+        // cold requests, first-time prefix snapshots, and 4x bursts NEVER pay cudaGraphInstantiate stalls!
+        {
+            let warm_slots = micro_pool.len().min(6);
+            let dummy_pages = [0u32];
+            let dummy_encs = [0u8];
+            let dummy_win = [1u32; 8];
+            for m_idx in 0..warm_slots {
+                let _ = exec.decode_step_sampled_graph(
+                    1,
+                    0,
+                    &mut micro_pool[m_idx],
+                    &mut arena,
+                    &dummy_pages,
+                    &dummy_pages,
+                    &dummy_encs,
+                    None,
+                    LoopScheduleMode::Exact,
+                    0.0,
+                    dflash2.as_mut().map(|df| (df, m_idx)),
+                );
+                let _ = exec.verify_window_sampled(
+                    &dummy_win,
+                    0,
+                    &mut micro_pool[m_idx],
+                    &mut arena,
+                    &dummy_pages,
+                    &dummy_pages,
+                    &dummy_encs,
+                    None,
+                    LoopScheduleMode::Exact,
+                    0.0,
+                    dflash2.as_ref(),
+                );
+                if let Some(df) = dflash2.as_mut() {
+                    df.reset_slot(m_idx);
+                }
+            }
+            for bsz in [2usize, 3, 4, 15, 16] {
+                if micro_pool.is_empty() {
+                    break;
+                }
+                let items: Vec<BatchDecodeItem<'_>> = (0..bsz)
+                    .map(|i| BatchDecodeItem {
+                        token: 1,
+                        pos: 0,
+                        micro_idx: i % micro_pool.len().min(4),
+                        page_ids: &dummy_pages,
+                        res2_page_ids: &dummy_pages,
+                        page_encodings: &dummy_encs,
+                    })
+                    .collect();
+                let temps = vec![0.0f32; bsz];
+                let _ = exec.decode_batch_step(
+                    &items,
+                    &temps,
+                    &micro_tables,
+                    &mut arena,
+                    None,
+                    LoopScheduleMode::Exact,
+                    dflash2.as_ref(),
+                );
+            }
+            let _ = exec.stream.sync();
+        }
 
         Ok(Arc::new(Self {
             gpu_info,
@@ -862,6 +928,9 @@ impl KilnEngine {
         let overlay_handle = self.rsi.resolve_overlay(req.overlay_tag.as_deref())?;
         let overlay_id = overlay_handle.id();
 
+        static PROF_TTFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let prof_ttft = *PROF_TTFT.get_or_init(|| std::env::var_os("KILN_PROFILE_TTFT").is_some());
+        let t_req0 = Instant::now();
         let rendered = self.tokenizer.render_chat(
             &req.messages,
             &req.tools,
@@ -873,6 +942,7 @@ impl KilnEngine {
         )?;
         let prompt_ids = self.tokenizer.encode(&rendered, true);
         let prompt_tokens = prompt_ids.len();
+        let ms_tok = t_req0.elapsed().as_secs_f64() * 1000.0;
 
         // Check 4-slot LRU warm session + CoW prompt/system prefix cache:
         // 1. Exact `X-Basalt-Session` match -> move slot in-place (zero copy).
@@ -1050,6 +1120,10 @@ impl KilnEngine {
         let want_df2_prefill = self.active_turns.load(Ordering::Relaxed) <= 4;
         let df2_tail_start = prompt_tokens.saturating_sub(DF2_PREFILL_TAIL_TOKENS);
         let mut cur_pf_pos = prefill_start;
+        let ms_pfx = t_req0.elapsed().as_secs_f64() * 1000.0;
+        let mut ms_pf_gpu = 0.0f64;
+        let mut ms_snap = 0.0f64;
+        let mut ms_step1 = 0.0f64;
         for (ckpt_end, do_snapshot) in checkpoints {
             if ckpt_end <= cur_pf_pos {
                 continue;
@@ -1065,7 +1139,14 @@ impl KilnEngine {
                 } else {
                     PREFILL_SLICE_TOKENS_SOLO
                 };
-                let take = (seg_slice.len() - seg_off).min(slice_cap);
+                let rem = seg_slice.len() - seg_off;
+                let take = if slice_cap == PREFILL_SLICE_TOKENS_SOLO {
+                    // Solo prefill: pass the entire segment in one `forward_chunk` call so balanced
+                    // 3584-row chunks pipeline back-to-back on GPU with ZERO inter-chunk CPU sync bubbles!
+                    rem
+                } else {
+                    rem.min(slice_cap)
+                };
                 let is_final_slice = is_final_ckpt && (seg_off + take == seg_slice.len());
                 let slice_toks = &seg_slice[seg_off..seg_off + take];
                 let slice_pos0 = cur_pf_pos + seg_off;
@@ -1100,6 +1181,7 @@ impl KilnEngine {
                     };
                     if is_final_slice && slice_toks.len() == 1 {
                         // Fast 1-token CUDA-Graph final prefill step (6ms + 4B D2H instead of 25ms ungraphed + 800 KiB D2H!)
+                        let ts1 = Instant::now();
                         let tok_out = exec.decode_step_sampled_graph(
                             slice_toks[0],
                             slice_pos0,
@@ -1113,8 +1195,10 @@ impl KilnEngine {
                             req.temperature,
                             df_arg,
                         )?;
+                        ms_step1 += ts1.elapsed().as_secs_f64() * 1000.0;
                         next_ready_id = Some(tok_out);
                     } else {
+                        let tpf = Instant::now();
                         let maybe_logits = exec.forward_chunk(
                             slice_toks,
                             slice_pos0,
@@ -1128,6 +1212,7 @@ impl KilnEngine {
                             is_final_slice,
                             df_arg,
                         )?;
+                        ms_pf_gpu += tpf.elapsed().as_secs_f64() * 1000.0;
                         if let Some(logits) = maybe_logits {
                             if greedy || self.active_turns.load(Ordering::Relaxed) >= 2 {
                                 next_ready_id = Some(sample_token(&logits, req.temperature));
@@ -1151,6 +1236,7 @@ impl KilnEngine {
                 && self.active_turns.load(Ordering::Relaxed) <= 2
                 && self.kv.telemetry().active_slots + 1 <= self.max_active_slots.saturating_sub(1)
             {
+                let tsn = Instant::now();
                 let pfx_tokens = prompt_ids[..ckpt_end].to_vec();
                 let pfx_key = format!("__pfx__:{}:{:016x}", ckpt_end, fnv1a_tokens(&pfx_tokens));
                 tokio::task::block_in_place(|| -> Result<()> {
@@ -1195,7 +1281,6 @@ impl KilnEngine {
                         if let Some(df) = dflash2.as_mut() {
                             df.copy_slot(micro_idx, snap_micro, &exec.stream)?;
                         }
-                        exec.stream.sync()?;
                         gpu.warm_sessions.push_back((
                             pfx_key,
                             CachedSession {
@@ -1208,9 +1293,21 @@ impl KilnEngine {
                     }
                     Ok(())
                 })?;
+                ms_snap += tsn.elapsed().as_secs_f64() * 1000.0;
             }
         }
         drop(_pf_guard);
+        if prof_ttft {
+            eprintln!(
+                "[TTFT_PROF tok={prompt_tokens} cached={cached_prompt_tokens} micro={micro_idx}] total={:.1}ms | encode={:.1}ms pfx_chk={:.1}ms pf_gpu={:.1}ms snap={:.1}ms step1={:.1}ms",
+                t_req0.elapsed().as_secs_f64() * 1000.0,
+                ms_tok,
+                ms_pfx - ms_tok,
+                ms_pf_gpu,
+                ms_snap,
+                ms_step1,
+            );
+        }
         // Defer cold-page ResidualQuant compaction until after response Done (keeps TTFT 100% unblocked!)
 
         let mut tir_fsm = TirSessionFsm::new(TirSessionConfig {
@@ -1719,9 +1816,8 @@ impl KilnEngine {
                 }
             }
 
-            if self.auto_residual_compact && (seq_tokens.len() % KILN_PAGE_TOKENS == 0) {
-                let _ = self.compact_cold_pages_for_slot(slot_id);
-            }
+            // Cold-page ResidualQuant compaction runs asynchronously after `EngineEvent::Done` so it
+            // never stalls mid-decode streaming throughput on cold long prompts!
         }
 
         if let Some(snap) = active_snapshot.take() {
@@ -1890,6 +1986,16 @@ impl KilnEngine {
     }
 
     fn compact_cold_pages_for_slot(&self, slot_id: u64) -> Result<usize> {
+        // Skip compaction when another turn is waiting/active or GPU KV pressure is low (<50% used),
+        // so back-to-back warm prefix repeats NEVER stall waiting on background compaction!
+        if self.active_turns.load(Ordering::Relaxed) > 0 {
+            return Ok(0);
+        }
+        let tel = self.kv.telemetry();
+        let gpu_used = tel.gpu_fp8_pages + tel.gpu_res2_pages;
+        if gpu_used < tel.free_gpu_pages {
+            return Ok(0);
+        }
         let pages = self.kv.slot_pages(slot_id)?;
         if pages.len() <= self.hot_window_pages + 1 {
             return Ok(0);
@@ -1898,6 +2004,9 @@ impl KilnEngine {
         let mut compacted = 0usize;
         let mut gpu = self.gpu.lock();
         for &pid in &pages[..compact_end] {
+            if self.active_turns.load(Ordering::Relaxed) > 0 {
+                break;
+            }
             if let Some(meta) = self.kv.page_meta(pid) {
                 if meta.encoding == PageEncoding::Fp8Exact {
                     let phys = pid.as_u32();

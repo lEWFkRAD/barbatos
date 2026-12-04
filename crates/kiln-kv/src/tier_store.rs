@@ -1044,6 +1044,10 @@ impl GpuTierBackend {
         matches!(self, GpuTierBackend::Cuda(_))
     }
 
+    pub fn is_external_meta(&self) -> bool {
+        matches!(self, GpuTierBackend::ExternalMetaOnly(_))
+    }
+
     /// Returns the base CUDA device pointer of the contiguous VRAM KV pool (or `None` in simulated mode).
     pub fn device_base_addr(&self) -> Option<u64> {
         match self {

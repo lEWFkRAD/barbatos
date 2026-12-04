@@ -1407,12 +1407,12 @@ mod tests {
         let mut ws_host = vec![0.0f32; ROWS * K];
         for r in 0..ROWS {
             for j in 0..K {
-                let eid = if j == 0 && r < 72 {
-                    0 // 72 tokens -> multi-pass m_base (64 + 8)
-                } else if j == 1 && r < 33 {
-                    1 // 33 tokens -> n_mt = 3
-                } else if j == 2 && r < 17 {
-                    2 // 17 tokens -> n_mt = 2
+                let eid = if j == 0 && r < 145 {
+                    0 // 145 tokens -> parallel M_TILE=128 tiles (128 + 17)
+                } else if j == 1 && r < 100 {
+                    1 // 100 tokens -> n_mt = 7
+                } else if j == 2 && r < 72 {
+                    2 // 72 tokens -> n_mt = 5
                 } else if j == 3 && r < 5 {
                     3 // 5 tokens -> n_mt = 1
                 } else {
@@ -1634,7 +1634,7 @@ mod tests {
         init_device(0).unwrap();
         let stream = CudaStream::new().unwrap();
 
-        const ROWS: usize = 97; // exercises 64x64 MMA + non-multiple tail rows
+        const ROWS: usize = 161; // exercises 64x128 MMA (128 full + 33 partial tail rows)
         const IN_DIM: usize = 256; // multiple of 128 -> triggers tile64 MMA
         const N_BLOCKS: usize = IN_DIM / 32;
         const DIMS: [usize; 6] = [137, 128, 96, 24, 64, 64]; // includes non-64 multiples (137, 24)
