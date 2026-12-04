@@ -1624,6 +1624,72 @@ mod tests {
             q8_max_err < 0.05 * q8_max_abs.max(1.0),
             "Q8_0 MMA parity err too high: max_err={q8_max_err}, max_abs={q8_max_abs}"
         );
+
+        // 3. Grouped NVFP4 + Q8_0 (rows = 45 <= 64): exercises fused prep, s_ids[512], and PDL!
+        const GRP_ROWS: usize = 45;
+        let grp_bytes = GRP_ROWS * N_EMBD * 4;
+        for &qt in &[40i32, 8i32] {
+            let ptrs = if qt == 40 { nv_ptrs_dev.as_ptr() } else { q8_ptrs_dev.as_ptr() };
+            check(unsafe {
+                ffi::kiln_moe_forward_overlay(
+                    x_dev.as_ptr() as *const f32,
+                    ids_dev.as_ptr() as *const i32,
+                    ws_dev.as_ptr() as *const f32,
+                    ptrs as *const u64,
+                    moe_h_dev.as_mut_ptr() as *mut f32,
+                    out_ref_dev.as_mut_ptr() as *mut f32,
+                    std::ptr::null_mut(),
+                    GRP_ROWS as i32,
+                    N_EMBD as i32,
+                    N_FF as i32,
+                    K as i32,
+                    qt,
+                    10.0,
+                    10.0,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+            check(unsafe {
+                ffi::kiln_moe_forward_overlay(
+                    x_dev.as_ptr() as *const f32,
+                    ids_dev.as_ptr() as *const i32,
+                    ws_dev.as_ptr() as *const f32,
+                    ptrs as *const u64,
+                    moe_h_dev.as_mut_ptr() as *mut f32,
+                    out_mma_dev.as_mut_ptr() as *mut f32,
+                    q8_act_dev.as_mut_ptr(),
+                    GRP_ROWS as i32,
+                    N_EMBD as i32,
+                    N_FF as i32,
+                    K as i32,
+                    qt,
+                    10.0,
+                    10.0,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+            let mut gref = vec![0u8; grp_bytes];
+            let mut gopt = vec![0u8; grp_bytes];
+            out_ref_dev.copy_to_host_async(&mut gref, &stream).unwrap();
+            out_mma_dev.copy_to_host_async(&mut gopt, &stream).unwrap();
+            stream.sync().unwrap();
+            let rf = bytes_as_f32(&gref);
+            let op = bytes_as_f32(&gopt);
+            let mut max_err = 0.0f32;
+            let mut max_abs = 0.0f32;
+            for i in 0..rf.len() {
+                assert!(rf[i].is_finite() && op[i].is_finite());
+                max_abs = max_abs.max(rf[i].abs());
+                max_err = max_err.max((rf[i] - op[i]).abs());
+            }
+            assert!(max_abs > 1e-3, "Grouped qt={qt} ref near zero");
+            assert!(
+                max_err < 0.05 * max_abs.max(1.0),
+                "Grouped qt={qt} parity err too high: max_err={max_err}, max_abs={max_abs}"
+            );
+        }
     }
 
     #[test]
@@ -2349,8 +2415,8 @@ mod tests {
         assert!(g_abs > 0.1);
         assert!(g_err < 2e-2 * g_abs.max(1.0), "ctrl_gfb_3x BF16 MMA err={g_err}, abs={g_abs}");
 
-        // 4. kiln_bf16_gemm_f32 (lm_head BF16 Tensor Core MMA SPLIT_K=2 for rows=8, out_dim=4096, in_dim=256)
-        const LM_ROWS: usize = 8;
+        // 4. kiln_bf16_gemm_f32 (lm_head tilek<4, 16> for rows=16, out_dim=4096, in_dim=256)
+        const LM_ROWS: usize = 16;
         const LM_OUT: usize = 4096;
         const LM_IN: usize = 256;
         let mut lm_w_bf16 = vec![0u16; LM_OUT * LM_IN];
@@ -2404,5 +2470,160 @@ mod tests {
         }
         assert!(lm_abs > 0.1);
         assert!(lm_err < 2e-2 * lm_abs.max(1.0), "lm_head BF16 MMA err={lm_err}, abs={lm_abs}");
+    }
+
+    #[test]
+    fn cuda_pdl_chain_coherency_parity() {
+        if device_count().unwrap_or(0) == 0 {
+            return;
+        }
+        init_device(0).unwrap();
+        let stream = CudaStream::new().unwrap();
+
+        const DIM: usize = 2304;
+        const N_BLOCKS: usize = DIM / 32;
+        const STEPS: usize = 48;
+
+        let mut rng: u64 = 0x1234_5678_9abc_def0;
+        let mut next_f = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((rng >> 40) as u32) as f32 / (1u32 << 24) as f32;
+            (u - 0.5) * 0.25
+        };
+
+        // Q8_0 SoA square weight [DIM, DIM]
+        let qs_bytes = DIM * DIM;
+        let ds_bytes = DIM * N_BLOCKS * 2;
+        let mut w_soa = vec![0u8; qs_bytes + ds_bytes];
+        let mut rng_w: u64 = 0xfeed_face_cafe_babe;
+        for b in w_soa[..qs_bytes].iter_mut() {
+            rng_w = rng_w.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (((rng_w >> 56) as i8).clamp(-64, 64)) as u8;
+        }
+        let scale_f16: u16 = 0x2400; // small scale so 48 iterations stay bounded
+        for bi in 0..(DIM * N_BLOCKS) {
+            let b = scale_f16.to_le_bytes();
+            w_soa[qs_bytes + bi * 2] = b[0];
+            w_soa[qs_bytes + bi * 2 + 1] = b[1];
+        }
+        let mut w_soa_dev = DeviceBuf::alloc(w_soa.len()).unwrap();
+        w_soa_dev.copy_from_host_async(&w_soa, &stream).unwrap();
+
+        let nw_host = vec![1.0f32; DIM];
+        let mut nw_dev = DeviceBuf::alloc(DIM * 4).unwrap();
+        nw_dev.copy_from_host_async(f32_as_bytes(&nw_host), &stream).unwrap();
+
+        for &rows in &[1usize, 4usize, 8usize] {
+            let x_init: Vec<f32> = (0..rows * DIM).map(|_| next_f()).collect();
+            let mut x_ref = DeviceBuf::alloc(rows * DIM * 4).unwrap();
+            let mut x_pdl = DeviceBuf::alloc(rows * DIM * 4).unwrap();
+            let mut y_tmp = DeviceBuf::alloc(rows * DIM * 4).unwrap();
+            let mut q8_buf = DeviceBuf::alloc(rows * N_BLOCKS * 48).unwrap();
+
+            // 1. Strictly serialized reference (stream.sync() after EVERY kernel)
+            x_ref.copy_from_host_async(f32_as_bytes(&x_init), &stream).unwrap();
+            stream.sync().unwrap();
+            for _ in 0..STEPS {
+                check(unsafe {
+                    ffi::kiln_rmsnorm_f32(
+                        x_ref.as_ptr() as *const f32,
+                        nw_dev.as_ptr() as *const f32,
+                        y_tmp.as_mut_ptr() as *mut f32,
+                        rows as i32,
+                        DIM as i32,
+                        1e-6,
+                        stream.raw(),
+                    )
+                })
+                .unwrap();
+                stream.sync().unwrap();
+                check(unsafe {
+                    ffi::kiln_quantize_q8_1_f32(
+                        y_tmp.as_ptr() as *const f32,
+                        q8_buf.as_mut_ptr(),
+                        rows as i32,
+                        DIM as i32,
+                        stream.raw(),
+                    )
+                })
+                .unwrap();
+                stream.sync().unwrap();
+                check(unsafe {
+                    ffi::kiln_q8_0_soa_gemm_preq_f32(
+                        w_soa_dev.as_ptr(),
+                        q8_buf.as_ptr(),
+                        x_ref.as_mut_ptr() as *mut f32,
+                        rows as i32,
+                        DIM as i32,
+                        DIM as i32,
+                        stream.raw(),
+                    )
+                })
+                .unwrap();
+                stream.sync().unwrap();
+            }
+
+            // 2. Full 48-step PDL CUDA Graph reusing exact same scratch buffers back-to-back!
+            x_pdl.copy_from_host_async(f32_as_bytes(&x_init), &stream).unwrap();
+            stream.sync().unwrap();
+            CudaGraphExec::begin_capture(&stream).unwrap();
+            for _ in 0..STEPS {
+                check(unsafe {
+                    ffi::kiln_rmsnorm_f32(
+                        x_pdl.as_ptr() as *const f32,
+                        nw_dev.as_ptr() as *const f32,
+                        y_tmp.as_mut_ptr() as *mut f32,
+                        rows as i32,
+                        DIM as i32,
+                        1e-6,
+                        stream.raw(),
+                    )
+                })
+                .unwrap();
+                check(unsafe {
+                    ffi::kiln_quantize_q8_1_f32(
+                        y_tmp.as_ptr() as *const f32,
+                        q8_buf.as_mut_ptr(),
+                        rows as i32,
+                        DIM as i32,
+                        stream.raw(),
+                    )
+                })
+                .unwrap();
+                check(unsafe {
+                    ffi::kiln_q8_0_soa_gemm_preq_f32(
+                        w_soa_dev.as_ptr(),
+                        q8_buf.as_ptr(),
+                        x_pdl.as_mut_ptr() as *mut f32,
+                        rows as i32,
+                        DIM as i32,
+                        DIM as i32,
+                        stream.raw(),
+                    )
+                })
+                .unwrap();
+            }
+            let graph = CudaGraphExec::end_capture(&stream).unwrap();
+            // Replay 5 times from same initial state to catch any non-deterministic race!
+            for trial in 0..5 {
+                x_pdl.copy_from_host_async(f32_as_bytes(&x_init), &stream).unwrap();
+                graph.launch(&stream).unwrap();
+                let mut ref_b = vec![0u8; rows * DIM * 4];
+                let mut pdl_b = vec![0u8; rows * DIM * 4];
+                x_ref.copy_to_host_async(&mut ref_b, &stream).unwrap();
+                x_pdl.copy_to_host_async(&mut pdl_b, &stream).unwrap();
+                stream.sync().unwrap();
+                let rf = bytes_as_f32(&ref_b);
+                let pf = bytes_as_f32(&pdl_b);
+                let mut max_err = 0.0f32;
+                for i in 0..rf.len() {
+                    max_err = max_err.max((rf[i] - pf[i]).abs());
+                }
+                assert_eq!(
+                    max_err, 0.0,
+                    "PDL coherency mismatch for rows={rows} trial={trial}: max_err={max_err}"
+                );
+            }
+        }
     }
 }

@@ -1077,8 +1077,10 @@ impl Dflash2Runtime {
         static FIXED_DRAFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let fixed_draft = *FIXED_DRAFT.get_or_init(|| std::env::var_os("KILN_DF2_FIXED").is_some());
         if !fixed_draft && out.len() >= 3 {
-            // Calibrated total step latency (draft 0.9ms + sparse-MoE verify(1+d)) for K = 2, 4, 6, 8:
-            const BUCKETS: [(usize, f32); 4] = [(1, 8.2), (3, 10.6), (5, 12.6), (7, 14.2)];
+            // Calibrated post-PDL total step latency (draft 0.95ms + sparse-MoE verify(1+d)) for K = 2, 4, 6, 8,
+            // plus context-dependent full-attention cost so long contexts (6K+) don't truncate prematurely:
+            const BUCKETS: [(usize, f32); 4] = [(1, 8.9), (3, 11.1), (5, 13.0), (7, 14.8)];
+            let ctx_ms = (pos as f32 / 1024.0) * 0.18;
             let mut best_d = out.len();
             let mut best_tps = -1.0f32;
             let mut cum = 1.0f32;
@@ -1087,9 +1089,9 @@ impl Dflash2Runtime {
                 cum *= confs[i];
                 exp_toks += cum;
                 let d = i + 1;
-                for &(bd, step_ms) in &BUCKETS {
+                for &(bd, base_ms) in &BUCKETS {
                     if d == bd || (d == out.len() && d < bd && best_tps < 0.0) {
-                        let tps = exp_toks / step_ms;
+                        let tps = exp_toks / (base_ms + ctx_ms);
                         if tps > best_tps {
                             best_tps = tps;
                             best_d = d;
@@ -1100,7 +1102,7 @@ impl Dflash2Runtime {
             }
             // If out.len() isn't one of {1,3,5,7} (e.g., near max_tokens), evaluate full out.len() too
             if !matches!(out.len(), 1 | 3 | 5 | 7) {
-                let est_ms = 7.0 + 1.05 * (out.len() as f32);
+                let est_ms = 7.9 + ctx_ms + 0.98 * (out.len() as f32);
                 if exp_toks / est_ms > best_tps {
                     best_d = out.len();
                 }
