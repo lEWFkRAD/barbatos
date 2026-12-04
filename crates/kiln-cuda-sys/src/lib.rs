@@ -2348,5 +2348,61 @@ mod tests {
         }
         assert!(g_abs > 0.1);
         assert!(g_err < 2e-2 * g_abs.max(1.0), "ctrl_gfb_3x BF16 MMA err={g_err}, abs={g_abs}");
+
+        // 4. kiln_bf16_gemm_f32 (lm_head BF16 Tensor Core MMA SPLIT_K=2 for rows=8, out_dim=4096, in_dim=256)
+        const LM_ROWS: usize = 8;
+        const LM_OUT: usize = 4096;
+        const LM_IN: usize = 256;
+        let mut lm_w_bf16 = vec![0u16; LM_OUT * LM_IN];
+        let mut lm_w_f32 = vec![0.0f32; LM_OUT * LM_IN];
+        for i in 0..lm_w_bf16.len() {
+            let v = (((i * 29 + 7) % 31) as f32 - 15.0) * 0.03;
+            let b = f32_to_bf16(v);
+            lm_w_bf16[i] = b;
+            lm_w_f32[i] = f32::from_bits((b as u32) << 16);
+        }
+        let mut lm_x = vec![0.0f32; LM_ROWS * LM_IN];
+        for i in 0..lm_x.len() {
+            lm_x[i] = (((i * 19 + 5) % 23) as f32 - 11.0) * 0.04;
+        }
+        let mut lm_w_dev = DeviceBuf::alloc(LM_OUT * LM_IN * 2).unwrap();
+        let mut lm_x_dev = DeviceBuf::alloc(LM_ROWS * LM_IN * 4).unwrap();
+        let mut lm_out_dev = DeviceBuf::alloc(LM_ROWS * LM_OUT * 4).unwrap();
+        let lm_w_bytes = unsafe { std::slice::from_raw_parts(lm_w_bf16.as_ptr() as *const u8, lm_w_bf16.len() * 2) };
+        let lm_x_bytes = unsafe { std::slice::from_raw_parts(lm_x.as_ptr() as *const u8, lm_x.len() * 4) };
+        lm_w_dev.copy_from_host_async(lm_w_bytes, &stream).unwrap();
+        lm_x_dev.copy_from_host_async(lm_x_bytes, &stream).unwrap();
+        check(unsafe {
+            ffi::kiln_bf16_gemm_f32(
+                lm_w_dev.as_ptr() as *const u16,
+                lm_x_dev.as_ptr() as *const f32,
+                lm_out_dev.as_mut_ptr() as *mut f32,
+                LM_ROWS as i32,
+                LM_OUT as i32,
+                LM_IN as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        let mut lm_ob = vec![0u8; LM_ROWS * LM_OUT * 4];
+        lm_out_dev.copy_to_host_async(&mut lm_ob, &stream).unwrap();
+        stream.sync().unwrap();
+        let lm_gpu = bytes_as_f32(&lm_ob);
+        let mut lm_err = 0.0f32;
+        let mut lm_abs = 0.0f32;
+        for r in 0..LM_ROWS {
+            for o in (0..LM_OUT).step_by(17) {
+                let mut acc = 0.0f32;
+                for k in 0..LM_IN {
+                    acc += lm_w_f32[o * LM_IN + k] * lm_x[r * LM_IN + k];
+                }
+                let got = lm_gpu[r * LM_OUT + o];
+                assert!(got.is_finite());
+                lm_abs = lm_abs.max(acc.abs());
+                lm_err = lm_err.max((got - acc).abs());
+            }
+        }
+        assert!(lm_abs > 0.1);
+        assert!(lm_err < 2e-2 * lm_abs.max(1.0), "lm_head BF16 MMA err={lm_err}, abs={lm_abs}");
     }
 }

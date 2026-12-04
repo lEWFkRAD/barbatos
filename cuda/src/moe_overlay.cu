@@ -649,6 +649,77 @@ __global__ void __launch_bounds__(128) moe_group_experts_kernel(
     if (tid == 0) meta->n_groups = s_ng;
 }
 
+// Fused Prep Kernel for Grouped NVFP4 MoE (rows in 1..=32):
+// Replaces 3 sequential grid launches (cudaMemsetAsync(out_f32, 0) + moe_group_experts + pack_nvfp4_h2)
+// with ONE launch! Block `rows` groups experts; blocks `0..rows-1` pack x_f32->x_h2 AND zero out_f32 in parallel!
+__global__ void __launch_bounds__(256) moe_prep_nvfp4_grouped_kernel(
+    const float* __restrict__ x_f32,
+    __half2* __restrict__ x_h2,
+    float* __restrict__ out_f32,
+    const int32_t* __restrict__ expert_ids,
+    int32_t rows,
+    int32_t dim,
+    int32_t total_pairs,
+    MoeGroupMeta* __restrict__ meta
+) {
+    const int bx = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (bx == rows) {
+        __shared__ int32_t s_ids[256];
+        __shared__ int32_t s_ng;
+        if (tid == 0) s_ng = 0;
+        for (int p = tid; p < total_pairs; p += 256) {
+            s_ids[p] = expert_ids[p];
+        }
+        __syncthreads();
+        if (tid < 128) {
+            int32_t cur_p[8];
+            int cur_c = 0;
+            for (int p = 0; p < total_pairs; ++p) {
+                if (s_ids[p] == tid) {
+                    cur_p[cur_c++] = p;
+                    if (cur_c == 8) {
+                        const int g = atomicAdd(&s_ng, 1);
+                        meta->grp_exp[g] = tid;
+                        meta->grp_cnt[g] = 8;
+#pragma unroll
+                        for (int u = 0; u < 8; ++u) meta->grp_pairs[g][u] = cur_p[u];
+                        cur_c = 0;
+                    }
+                }
+            }
+            if (cur_c > 0) {
+                const int g = atomicAdd(&s_ng, 1);
+                meta->grp_exp[g] = tid;
+                meta->grp_cnt[g] = cur_c;
+                for (int u = 0; u < cur_c; ++u) meta->grp_pairs[g][u] = cur_p[u];
+            }
+        }
+        __syncthreads();
+        if (tid == 0) meta->n_groups = s_ng;
+        return;
+    }
+
+    // Blocks 0..rows-1: pack x_f32 -> interleaved __half2 AND zero out_f32 in parallel!
+    const int n_blocks = dim >> 6;
+    const int total_h2 = n_blocks * 32;
+    const float* sr = x_f32 + (size_t)bx * dim;
+    __half2* dr = x_h2 + (size_t)bx * total_h2;
+    for (int idx = tid; idx < total_h2; idx += 256) {
+        const int b = idx >> 5;
+        const int s = (idx >> 3) & 3;
+        const int u = idx & 7;
+        const int base = (b << 6) + (s << 4) + u;
+        dr[idx] = __floats2half2_rn(sr[base], sr[base + 8]);
+    }
+    float4* o4 = reinterpret_cast<float4*>(out_f32 + (size_t)bx * dim);
+    const int n4 = dim >> 2;
+    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int i = tid; i < n4; i += 256) {
+        o4[i] = z4;
+    }
+}
+
 // Pre-packs float[rows, dim] into interleaved NVFP4 __half2 pairs (x[0..7], x[8..15]) so
 // grouped NVFP4 dots do ZERO float->half2 conversions and 2x fewer L1 loads!
 __global__ void __launch_bounds__(256) pack_nvfp4_h2_kernel(
@@ -2021,8 +2092,6 @@ int32_t kiln_moe_forward_overlay(
     void* stream
 ) {
     if (rows <= 0) return 0;
-    cudaError_t err = cudaMemsetAsync(out_f32, 0, (size_t)rows * n_embd * sizeof(float), (cudaStream_t)stream);
-    if (err != cudaSuccess) return (int32_t)err;
 
     if (quant_type == 40) {
         const size_t nv_x_bytes = (size_t)rows * n_embd * sizeof(__half);
@@ -2031,6 +2100,8 @@ int32_t kiln_moe_forward_overlay(
             && nv_x_bytes <= 18u * 1024u * 1024u
             && nv_h_bytes <= 68u * 1024u * 1024u) {
             // Large-Batch SM 12.0 Tensor Core NVFP4 MoE (M_TILE=128 parallel tiles, 2-stage cp.async double buffer!)
+            cudaError_t err = cudaMemsetAsync(out_f32, 0, (size_t)rows * n_embd * sizeof(float), (cudaStream_t)stream);
+            if (err != cudaSuccess) return (int32_t)err;
             uint8_t* aux = static_cast<uint8_t*>(scratch_q8_1);
             auto* bkt = reinterpret_cast<MoeExpertBuckets*>(aux);
             auto* x_f16 = reinterpret_cast<__half*>(aux + 131072);
@@ -2054,8 +2125,8 @@ int32_t kiln_moe_forward_overlay(
                 h_f16, bkt, expert_weights, expert_ptrs, out_f32, n_embd, n_ff, k);
             return (int32_t)cudaGetLastError();
         }
-        if (rows >= 2 && rows <= 32 && k <= 8 && (n_ff & 63) == 0 && scratch_q8_1 != nullptr) {
-            // Expert-Grouped Weight-Reuse Tiled NVFP4 with FUSED Stage-1 __half2 output packing (zero pack_h2 launch!)
+        if (rows >= 2 && rows <= 32 && k <= 8 && (n_ff & 63) == 0 && (n_embd & 63) == 0 && scratch_q8_1 != nullptr) {
+            // Fused Prep (group + pack_h2 + zero out_f32 in 1 launch!) + Expert-Grouped Weight-Reuse __half2 NVFP4 MoE!
             uint8_t* aux = static_cast<uint8_t*>(scratch_q8_1) + 524288;
             auto* meta = reinterpret_cast<MoeGroupMeta*>(aux);
             auto* x_h2 = reinterpret_cast<__half2*>(aux + 12288);
@@ -2063,13 +2134,13 @@ int32_t kiln_moe_forward_overlay(
             const int32_t total_pairs = rows * k;
             const int32_t max_groups = total_pairs < (128 + total_pairs / 8) ? total_pairs : (128 + total_pairs / 8);
 
-            moe_group_experts_kernel<<<1, 128, 0, (cudaStream_t)stream>>>(expert_ids, total_pairs, meta);
-            pack_nvfp4_h2_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(x_f32, x_h2, n_embd);
+            moe_prep_nvfp4_grouped_kernel<<<rows + 1, 256, 0, (cudaStream_t)stream>>>(
+                x_f32, x_h2, out_f32, expert_ids, rows, n_embd, total_pairs, meta);
 
             dim3 g1(n_ff / 8, max_groups);
             moe_gate_up_swiglu_nvfp4_grouped_kernel<<<g1, 256, 0, (cudaStream_t)stream>>>(
                 x_h2, meta, expert_ptrs, h_h2, n_embd, n_ff, k, gate_softcap, up_softcap);
-            err = cudaGetLastError();
+            cudaError_t err = cudaGetLastError();
             if (err != cudaSuccess) return (int32_t)err;
 
             dim3 g2((n_embd + 3) / 4, max_groups);
@@ -2077,6 +2148,8 @@ int32_t kiln_moe_forward_overlay(
                 h_h2, meta, expert_weights, expert_ptrs, out_f32, n_embd, n_ff, k);
             return (int32_t)cudaGetLastError();
         }
+        cudaError_t err = cudaMemsetAsync(out_f32, 0, (size_t)rows * n_embd * sizeof(float), (cudaStream_t)stream);
+        if (err != cudaSuccess) return (int32_t)err;
         dim3 g1((n_ff + 3) / 4, rows * k);
         moe_gate_up_swiglu_nvfp4_kernel<<<g1, 128, 0, (cudaStream_t)stream>>>(
             x_f32, expert_ids, expert_ptrs, scratch_gu,
@@ -2090,6 +2163,9 @@ int32_t kiln_moe_forward_overlay(
             n_embd, n_ff, k);
         return (int32_t)cudaGetLastError();
     }
+
+    cudaError_t err = cudaMemsetAsync(out_f32, 0, (size_t)rows * n_embd * sizeof(float), (cudaStream_t)stream);
+    if (err != cudaSuccess) return (int32_t)err;
 
     if (scratch_q8_1 != nullptr) {
         int32_t qerr = kiln_quantize_q8_1_f32(x_f32, scratch_q8_1, rows, n_embd, stream);

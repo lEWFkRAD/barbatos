@@ -1053,17 +1053,59 @@ impl Dflash2Runtime {
         let ids_bytes = n * 4;
         self.ids_dev
             .copy_range_d2h_async(0, &mut self.pinned_io.as_mut_slice()[64..64 + ids_bytes], stream)?;
+        self.conf_dev
+            .copy_range_d2h_async(0, &mut self.pinned_io.as_mut_slice()[128..128 + ids_bytes], stream)?;
         stream.sync()?;
 
         let p = self.pinned_io.as_slice();
         let n_vocab = self.weights.n_vocab as i32;
         let mut out = Vec::with_capacity(n);
+        let mut confs = Vec::with_capacity(n);
         for i in 0..n {
             let id = i32::from_le_bytes(p[64 + i * 4..64 + (i + 1) * 4].try_into().unwrap());
             if id < 0 || id >= n_vocab {
                 break;
             }
+            let c = f32::from_le_bytes(p[128 + i * 4..128 + (i + 1) * 4].try_into().unwrap());
             out.push(id as u32);
+            confs.push(if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
+        }
+
+        // Confidence-gated adaptive verify window for sparse 128-expert MoE:
+        // Maximize E[accepted_tokens(d)] / T_step(1 + d) across CUDA-Graph-cached buckets d in {1, 3, 5, 7}
+        // (verify window K in {2, 4, 6, 8}) so uncertain tokens skip expensive 51-expert HBM sweeps!
+        static FIXED_DRAFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fixed_draft = *FIXED_DRAFT.get_or_init(|| std::env::var_os("KILN_DF2_FIXED").is_some());
+        if !fixed_draft && out.len() >= 3 {
+            // Calibrated total step latency (draft 0.9ms + sparse-MoE verify(1+d)) for K = 2, 4, 6, 8:
+            const BUCKETS: [(usize, f32); 4] = [(1, 8.2), (3, 10.6), (5, 12.6), (7, 14.2)];
+            let mut best_d = out.len();
+            let mut best_tps = -1.0f32;
+            let mut cum = 1.0f32;
+            let mut exp_toks = 1.0f32;
+            for i in 0..out.len() {
+                cum *= confs[i];
+                exp_toks += cum;
+                let d = i + 1;
+                for &(bd, step_ms) in &BUCKETS {
+                    if d == bd || (d == out.len() && d < bd && best_tps < 0.0) {
+                        let tps = exp_toks / step_ms;
+                        if tps > best_tps {
+                            best_tps = tps;
+                            best_d = d;
+                        }
+                        break;
+                    }
+                }
+            }
+            // If out.len() isn't one of {1,3,5,7} (e.g., near max_tokens), evaluate full out.len() too
+            if !matches!(out.len(), 1 | 3 | 5 | 7) {
+                let est_ms = 7.0 + 1.05 * (out.len() as f32);
+                if exp_toks / est_ms > best_tps {
+                    best_d = out.len();
+                }
+            }
+            out.truncate(best_d);
         }
         Ok(out)
     }
