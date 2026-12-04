@@ -72,6 +72,14 @@ impl EngineConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnPriority {
+    #[default]
+    Interactive,
+    Background,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatTurnRequest {
     pub messages: Vec<ChatMessage>,
@@ -87,6 +95,8 @@ pub struct ChatTurnRequest {
     pub session_id: Option<String>,
     pub overlay_tag: Option<String>,
     pub loop_mode: LoopScheduleMode,
+    pub priority: TurnPriority,
+    pub tir_readonly: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +112,9 @@ pub enum EngineEvent {
         tir_hops: usize,
         kv_rollbacks: usize,
         kv_folds: usize,
+        loop_passes: usize,
+        overlay_id: u32,
+        loop_mode: String,
     },
     Done {
         finish_reason: String,
@@ -142,6 +155,7 @@ struct CachedSession {
     micro_idx: usize,
     overlay_id: OverlayId,
     tokens: Vec<u32>,
+    is_background: bool,
 }
 
 struct BatchDecodeReply {
@@ -192,6 +206,10 @@ struct GpuRuntime {
 pub struct KilnEngine {
     pub gpu_info: GpuInfo,
     pub model_name: String,
+    pub model_sha256: String,
+    pub loop_config_desc: String,
+    pub quantization_desc: String,
+    pub base_loop_passes: usize,
     pub max_context_tokens: usize,
     pub max_active_slots: usize,
     pub tokenizer: Arc<InklingTokenizer>,
@@ -203,6 +221,7 @@ pub struct KilnEngine {
     pub hot_window_pages: usize,
     slot_semaphore: Arc<Semaphore>,
     active_turns: AtomicUsize,
+    interactive_turns: AtomicUsize,
     prefilling_turns: AtomicUsize,
     decoding_turns: AtomicUsize,
     batch_state: Mutex<BatchQueueState>,
@@ -220,6 +239,25 @@ impl KilnEngine {
         let weights = Inkling2Weights::load_from_pack(&pack, &stream)?;
         let g = weights.geo.clone();
         let model_name = g.model_name.clone();
+        let model_sha256 = pack
+            .sections()
+            .get("meta")
+            .map(|s| s.sha256_hex())
+            .unwrap_or_default();
+        let loop_config_desc = format!("core{}-{}/passes{}", g.loop_start, g.loop_end, g.loop_passes);
+        let quantization_desc = {
+            let l0 = pack.expert_layer(0).map(|l| l.gu_type);
+            let l_last = g
+                .n_layers
+                .checked_sub(1)
+                .and_then(|idx| pack.expert_layer(idx))
+                .map(|l| l.gu_type);
+            match (l0, l_last) {
+                (Some(a), Some(b)) if a != b => "nvfp4+q8_0".to_string(),
+                _ => "nvfp4".to_string(),
+            }
+        };
+        let base_loop_passes = g.loop_passes.max(1);
 
         let mut dflash2 = if cfg.load_dflash2 {
             match Dflash2Weights::load_if_present(&pack, &weights, &stream)? {
@@ -302,19 +340,21 @@ impl KilnEngine {
                     0.0,
                     dflash2.as_mut().map(|df| (df, m_idx)),
                 );
-                let _ = exec.verify_window_sampled(
-                    &dummy_win,
-                    0,
-                    &mut micro_pool[m_idx],
-                    &mut arena,
-                    &dummy_pages,
-                    &dummy_pages,
-                    &dummy_encs,
-                    None,
-                    LoopScheduleMode::Exact,
-                    0.0,
-                    dflash2.as_ref(),
-                );
+                for &k_win in &[2usize, 4, 6, 8] {
+                    let _ = exec.verify_window_sampled(
+                        &dummy_win[..k_win],
+                        0,
+                        &mut micro_pool[m_idx],
+                        &mut arena,
+                        &dummy_pages,
+                        &dummy_pages,
+                        &dummy_encs,
+                        None,
+                        LoopScheduleMode::Exact,
+                        0.0,
+                        dflash2.as_ref(),
+                    );
+                }
                 if let Some(df) = dflash2.as_mut() {
                     df.reset_slot(m_idx);
                 }
@@ -350,6 +390,10 @@ impl KilnEngine {
         Ok(Arc::new(Self {
             gpu_info,
             model_name,
+            model_sha256,
+            loop_config_desc,
+            quantization_desc,
+            base_loop_passes,
             max_context_tokens: cfg.max_context_tokens,
             max_active_slots,
             tokenizer,
@@ -361,6 +405,7 @@ impl KilnEngine {
             hot_window_pages: cfg.hot_window_pages,
             slot_semaphore: Arc::new(Semaphore::new(max_active_slots)),
             active_turns: AtomicUsize::new(0),
+            interactive_turns: AtomicUsize::new(0),
             prefilling_turns: AtomicUsize::new(0),
             decoding_turns: AtomicUsize::new(0),
             batch_state: Mutex::new(BatchQueueState::default()),
@@ -472,6 +517,14 @@ impl KilnEngine {
         gpu.overlay_dev_tables.remove(&id);
         gpu.exec.invalidate_graphs();
         Ok(())
+    }
+
+    pub fn pin_rsi_overlay(&self, id: OverlayId, holder: &str) -> Result<()> {
+        self.rsi.pin_overlay(id, holder)
+    }
+
+    pub fn unpin_rsi_overlay(&self, id: OverlayId, holder: &str) -> bool {
+        self.rsi.unpin_overlay(id, holder)
     }
 
     /// Submits one token decode step to the decoupled Continuous Batching dispatcher task.
@@ -909,6 +962,17 @@ impl KilnEngine {
         req: ChatTurnRequest,
         tx: mpsc::UnboundedSender<EngineEvent>,
     ) -> Result<()> {
+        // Background turns yield briefly when interactive turns are active so
+        // desktop/phone chats keep first claim on GPU prefill & decode slots.
+        if req.priority == TurnPriority::Background {
+            for _ in 0..10 {
+                if self.interactive_turns.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }
+
         let _slot_permit = self
             .slot_semaphore
             .clone()
@@ -924,6 +988,12 @@ impl KilnEngine {
         }
         self.active_turns.fetch_add(1, Ordering::AcqRel);
         let _active_guard = AtomicCounterGuard(&self.active_turns);
+        let _interactive_guard = if req.priority == TurnPriority::Interactive {
+            self.interactive_turns.fetch_add(1, Ordering::AcqRel);
+            Some(AtomicCounterGuard(&self.interactive_turns))
+        } else {
+            None
+        };
 
         let overlay_handle = self.rsi.resolve_overlay(req.overlay_tag.as_deref())?;
         let overlay_id = overlay_handle.id();
@@ -1288,6 +1358,7 @@ impl KilnEngine {
                                 micro_idx: snap_micro,
                                 overlay_id,
                                 tokens: pfx_tokens,
+                                is_background: req.priority == TurnPriority::Background,
                             },
                         ));
                     }
@@ -1316,6 +1387,7 @@ impl KilnEngine {
             cwd: req.cwd.clone(),
             kv_rollback_enabled: true,
             kv_fold_enabled: true,
+            readonly_only: req.tir_readonly,
             ..TirSessionConfig::default()
         });
         let tier0 = Tier0Engine::new(rendered.clone());
@@ -1824,12 +1896,14 @@ impl KilnEngine {
             let _ = self.kv.release_snapshot(snap);
         }
 
-        // Preserve up to 4 LRU warm multi-turn sessions (keeps multi-tab Modesty instant without starving c=16!)
+        // Preserve up to 4 LRU warm multi-turn sessions (keeps multi-tab Modesty instant without starving c=16!).
+        // Background turns never evict interactive sessions; interactive turns evict background sessions first.
         if (req.session_id.is_some() || seq_tokens.len() >= 128)
             && self.active_turns.load(Ordering::Relaxed) <= MAX_WARM_SESSIONS
             && self.kv.telemetry().active_slots <= self.max_active_slots.saturating_sub(1)
         {
             let sid = effective_sid;
+            let is_bg = req.priority == TurnPriority::Background;
             let mut gpu = self.gpu.lock();
             if let Some(dup_idx) = gpu.warm_sessions.iter().position(|(k, _)| k == &sid) {
                 let (_, old) = gpu.warm_sessions.remove(dup_idx).unwrap();
@@ -1837,26 +1911,62 @@ impl KilnEngine {
                     let _ = self.kv.free_slot(old.slot_id);
                 }
             }
-            while gpu.warm_sessions.len() >= MAX_WARM_SESSIONS {
-                if let Some((_, old)) = gpu.warm_sessions.pop_front() {
+            let can_insert = if gpu.warm_sessions.len() < MAX_WARM_SESSIONS {
+                true
+            } else if is_bg {
+                // Background turn may only evict another background warm session.
+                if let Some(bg_idx) = gpu.warm_sessions.iter().position(|(_, s)| s.is_background) {
+                    let (_, old) = gpu.warm_sessions.remove(bg_idx).unwrap();
+                    if old.slot_id != slot_id {
+                        let _ = self.kv.free_slot(old.slot_id);
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                // Interactive turn prefers evicting background sessions first, then LRU.
+                let evict_idx = gpu
+                    .warm_sessions
+                    .iter()
+                    .position(|(_, s)| s.is_background)
+                    .unwrap_or(0);
+                if let Some((_, old)) = gpu.warm_sessions.remove(evict_idx) {
                     if old.slot_id != slot_id {
                         let _ = self.kv.free_slot(old.slot_id);
                     }
                 }
+                true
+            };
+            if can_insert {
+                gpu.warm_sessions.push_back((
+                    sid,
+                    CachedSession {
+                        slot_id,
+                        micro_idx,
+                        overlay_id,
+                        tokens: seq_tokens,
+                        is_background: is_bg,
+                    },
+                ));
+                cleanup.keep = true;
             }
-            gpu.warm_sessions.push_back((
-                sid,
-                CachedSession {
-                    slot_id,
-                    micro_idx,
-                    overlay_id,
-                    tokens: seq_tokens,
-                },
-            ));
-            cleanup.keep = true;
         }
 
         let elapsed_s = t_decode.elapsed().as_secs_f64().max(1e-6);
+        let passes_per_tok = match req.loop_mode {
+            LoopScheduleMode::Passes(p) => p.max(1),
+            LoopScheduleMode::Exact | LoopScheduleMode::Contrastive { .. } => self.base_loop_passes,
+        };
+        let loop_mode_str = match req.loop_mode {
+            LoopScheduleMode::Exact => "exact",
+            LoopScheduleMode::Contrastive { .. } => "contrastive",
+            LoopScheduleMode::Passes(1) => "pass1",
+            LoopScheduleMode::Passes(2) => "pass2",
+            LoopScheduleMode::Passes(_) => "custom",
+        };
+        let uncached_prompt = prompt_tokens.saturating_sub(cached_prompt_tokens);
+        let loop_passes = (uncached_prompt + completion_tokens).saturating_mul(passes_per_tok);
         let _ = tx.send(EngineEvent::Usage {
             prompt_tokens,
             completion_tokens,
@@ -1865,6 +1975,9 @@ impl KilnEngine {
             tir_hops: tir_fsm.hops().len(),
             kv_rollbacks: tir_fsm.rollback_count(),
             kv_folds: tir_fsm.fold_count(),
+            loop_passes,
+            overlay_id: overlay_id.0,
+            loop_mode: loop_mode_str.to_string(),
         });
         let _ = tx.send(EngineEvent::Done { finish_reason });
         if self.auto_residual_compact && cleanup.keep {

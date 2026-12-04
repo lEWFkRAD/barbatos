@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
-use kiln_core::{ChatTurnRequest, EngineEvent, KilnEngine, LoopScheduleMode};
+use kiln_core::{ChatTurnRequest, EngineEvent, KilnEngine, LoopScheduleMode, TurnPriority};
 use kiln_rsi::OverlayId;
 use kiln_tir::{AuthDecision, TirMode};
 use serde::Deserialize;
@@ -29,6 +29,38 @@ use crate::multimodal::{normalize_messages, FlexibleChatMessage};
 const GPU_TEMP_CACHE_TTL: Duration = Duration::from_secs(5);
 const GPU_TEMP_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 const HEADER_BASALT_SESSION: &str = "x-basalt-session";
+const DEFAULT_BG_MAX_TEMP_C: f64 = 82.0;
+
+fn bg_max_temp_c() -> f64 {
+    std::env::var("KILN_BG_MAX_TEMP_C")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(DEFAULT_BG_MAX_TEMP_C)
+}
+
+fn parse_turn_priority(headers: &HeaderMap) -> TurnPriority {
+    match headers
+        .get("x-kiln-priority")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("background") | Some("bg") | Some("low") => TurnPriority::Background,
+        _ => TurnPriority::Interactive,
+    }
+}
+
+fn parse_tir_readonly(headers: &HeaderMap) -> bool {
+    matches!(
+        headers
+            .get("x-kiln-tir-policy")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("readonly") | Some("read_only") | Some("read-only")
+    )
+}
 
 #[derive(Clone, Default)]
 pub struct GpuTempCache {
@@ -112,6 +144,7 @@ pub fn build_router(engine: Arc<KilnEngine>) -> Router {
         .route("/v1/rsi/overlays/load", post(load_overlay))
         .route("/v1/rsi/overlays/rollback", post(rollback_overlay))
         .route("/v1/rsi/overlays/:id/promote", post(promote_overlay))
+        .route("/v1/rsi/overlays/:id/pin", post(pin_overlay).delete(unpin_overlay))
         .route("/v1/rsi/overlays/:id", delete(unload_overlay))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -245,6 +278,12 @@ async fn status(State(st): State<AppState>) -> Json<Value> {
             }
         },
         "kiln": {
+            "model_sha256": st.engine.model_sha256,
+            "loop_config": st.engine.loop_config_desc,
+            "quantization": st.engine.quantization_desc,
+            "default_loop_mode": "exact",
+            "kv_compaction": if st.engine.auto_residual_compact { "res2" } else { "fp8" },
+            "bg_max_temp_c": bg_max_temp_c(),
             "dflash2_loaded": st.engine.dflash2_loaded(),
             "tir_worker_configured": st.engine.worker_client.is_some(),
             "kv": kv,
@@ -339,6 +378,40 @@ async fn rollback_overlay(
     Ok(Json(json!({ "ok": true, "active_overlay": 0 })))
 }
 
+#[derive(Debug, Deserialize)]
+struct OverlayPinReq {
+    holder: String,
+}
+
+async fn pin_overlay(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+    State(st): State<AppState>,
+    Json(body): Json<OverlayPinReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_control_auth(&st.engine, Some(peer), &headers)?;
+    match st.engine.pin_rsi_overlay(OverlayId(id), &body.holder) {
+        Ok(()) => Ok(Json(json!({ "ok": true, "pinned": id, "holder": body.holder }))),
+        Err(e) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )),
+    }
+}
+
+async fn unpin_overlay(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+    State(st): State<AppState>,
+    Json(body): Json<OverlayPinReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_control_auth(&st.engine, Some(peer), &headers)?;
+    let removed = st.engine.unpin_rsi_overlay(OverlayId(id), &body.holder);
+    Ok(Json(json!({ "ok": true, "unpinned": id, "holder": body.holder, "removed": removed })))
+}
+
 async fn unload_overlay(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
@@ -419,6 +492,30 @@ async fn chat_completions(
         _ => LoopScheduleMode::Exact,
     };
 
+    let priority = parse_turn_priority(&headers);
+    let tir_readonly = parse_tir_readonly(&headers);
+
+    if priority == TurnPriority::Background {
+        let max_temp = bg_max_temp_c();
+        if max_temp > 0.0 {
+            let temp_c = st.gpu_temp.get_temp_c(st.engine.gpu_info.device_id).await;
+            if temp_c >= max_temp {
+                let mut resp = (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "error": "background turn deferred due to GPU thermal guard",
+                        "temp_c": temp_c,
+                        "max_temp_c": max_temp,
+                    })),
+                )
+                    .into_response();
+                resp.headers_mut()
+                    .insert(HeaderName::from_static("retry-after"), HeaderValue::from_static("30"));
+                return resp;
+            }
+        }
+    }
+
     let messages = normalize_messages(req.messages);
 
     let turn_req = ChatTurnRequest {
@@ -435,6 +532,8 @@ async fn chat_completions(
         session_id: basalt_session.clone(),
         overlay_tag,
         loop_mode,
+        priority,
+        tir_readonly,
     };
 
     let model_id = req.model.unwrap_or_else(|| st.engine.model_name.clone());
@@ -480,6 +579,9 @@ async fn chat_completions(
                     tir_hops,
                     kv_rollbacks,
                     kv_folds,
+                    loop_passes,
+                    overlay_id,
+                    loop_mode,
                 } => {
                     usage = json!({
                         "prompt_tokens": prompt_tokens,
@@ -490,6 +592,9 @@ async fn chat_completions(
                         "kiln_tir_hops": tir_hops,
                         "kiln_kv_rollbacks": kv_rollbacks,
                         "kiln_kv_folds": kv_folds,
+                        "kiln_loop_passes": loop_passes,
+                        "kiln_overlay_id": overlay_id,
+                        "kiln_loop_mode": loop_mode,
                     });
                 }
                 EngineEvent::Done { finish_reason: fr } => {
@@ -614,6 +719,9 @@ fn build_sse_stream(
                             tir_hops,
                             kv_rollbacks,
                             kv_folds,
+                            loop_passes,
+                            overlay_id,
+                            loop_mode,
                         }) => {
                             let payload = json!({
                                 "id": req_id,
@@ -630,6 +738,9 @@ fn build_sse_stream(
                                     "kiln_tir_hops": tir_hops,
                                     "kiln_kv_rollbacks": kv_rollbacks,
                                     "kiln_kv_folds": kv_folds,
+                                    "kiln_loop_passes": loop_passes,
+                                    "kiln_overlay_id": overlay_id,
+                                    "kiln_loop_mode": loop_mode,
                                 }
                             });
                             Some((
@@ -711,6 +822,9 @@ mod tests {
             tir_hops: 1,
             kv_rollbacks: 0,
             kv_folds: 0,
+            loop_passes: 270,
+            overlay_id: 2,
+            loop_mode: "exact".to_string(),
         })
         .unwrap();
         tx.send(EngineEvent::Done {
@@ -828,5 +942,23 @@ mod tests {
         assert_eq!(parse_nvidia_smi_temp(""), 0.0);
         assert_eq!(parse_nvidia_smi_temp("[N/A]\n"), 0.0);
         assert_eq!(parse_nvidia_smi_temp("-5\n"), 0.0);
+    }
+
+    #[test]
+    fn parses_kiln_job_priority_and_readonly_tir_headers() {
+        let mut hdrs = HeaderMap::new();
+        assert_eq!(parse_turn_priority(&hdrs), TurnPriority::Interactive);
+        assert!(!parse_tir_readonly(&hdrs));
+
+        hdrs.insert(
+            HeaderName::from_static("x-kiln-priority"),
+            HeaderValue::from_static("background"),
+        );
+        hdrs.insert(
+            HeaderName::from_static("x-kiln-tir-policy"),
+            HeaderValue::from_static("readonly"),
+        );
+        assert_eq!(parse_turn_priority(&hdrs), TurnPriority::Background);
+        assert!(parse_tir_readonly(&hdrs));
     }
 }

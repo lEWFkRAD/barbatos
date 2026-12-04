@@ -12,7 +12,7 @@
 //! - `promote(id)` and `rollback_to_base()` perform atomic pointer-table swaps with zero
 //!   process restart and zero `.basalt` repatching.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -54,6 +54,9 @@ pub struct OverlayInfo {
     /// Number of live external `Arc<OverlayHandle>` references (e.g. in-flight decode slots).
     #[serde(default)]
     pub active_refs: usize,
+    /// Job/operator pin holders protecting this overlay from unload (e.g. `["job:<uuid>"]`).
+    #[serde(default)]
+    pub pinned_by: Vec<String>,
 }
 
 /// Type-erased owner of an uploaded expert weight allocation (e.g. `kiln_cuda_sys::DeviceBuf`
@@ -251,6 +254,9 @@ pub struct ExpertOverlayRegistry {
     /// during PCIe H2D uploads.
     write_mu: Mutex<()>,
     next_id: AtomicU32,
+    /// Active pin holders per overlay ID (e.g. long-running Modesty jobs pinning
+    /// an overlay across zero-restart promotions).
+    pins: Mutex<HashMap<OverlayId, HashSet<String>>>,
 }
 
 impl ExpertOverlayRegistry {
@@ -275,6 +281,7 @@ impl ExpertOverlayRegistry {
             table: RwLock::new(table),
             write_mu: Mutex::new(()),
             next_id: AtomicU32::new(1),
+            pins: Mutex::new(HashMap::new()),
         }
     }
 
@@ -490,9 +497,45 @@ impl ExpertOverlayRegistry {
         }
     }
 
+    /// Pin an overlay so `unload` refuses to remove it while `holder` (e.g. an
+    /// in-flight Modesty durable job) relies on `X-Kiln-Overlay` routing to it.
+    pub fn pin_overlay(&self, id: OverlayId, holder: &str) -> Result<()> {
+        let holder = holder.trim();
+        ensure!(!holder.is_empty(), "pin holder id must not be empty");
+        let _guard = self.write_mu.lock();
+        let snap = self.snapshot();
+        ensure!(
+            snap.get_by_id(id).is_some(),
+            "cannot pin unknown overlay id {}",
+            id.0
+        );
+        self.pins
+            .lock()
+            .entry(id)
+            .or_default()
+            .insert(holder.to_string());
+        Ok(())
+    }
+
+    /// Release a previously registered pin held by `holder` on `id`.
+    pub fn unpin_overlay(&self, id: OverlayId, holder: &str) -> bool {
+        let _guard = self.write_mu.lock();
+        let mut pins = self.pins.lock();
+        if let Some(set) = pins.get_mut(&id) {
+            let removed = set.remove(holder.trim());
+            if set.is_empty() {
+                pins.remove(&id);
+            }
+            removed
+        } else {
+            false
+        }
+    }
+
     /// Unload a mounted overlay from the registry.
     ///
     /// - Refuses to unload `OverlayId(0)` (immutable base model).
+    /// - Refuses to unload an overlay currently pinned via [`Self::pin_overlay`].
     /// - If `id` is currently the active default, atomically rolls the active default back
     ///   to `OverlayId(0)` before removing `id`.
     /// - Any in-flight decode slots holding an `Arc<OverlayHandle>` continue executing safely;
@@ -503,6 +546,17 @@ impl ExpertOverlayRegistry {
             "cannot unload immutable base overlay (OverlayId(0))"
         );
         let _guard = self.write_mu.lock();
+        if let Some(holders) = self.pins.lock().get(&id) {
+            if !holders.is_empty() {
+                let mut sorted: Vec<&str> = holders.iter().map(String::as_str).collect();
+                sorted.sort();
+                bail!(
+                    "cannot unload overlay {}: pinned by {:?}",
+                    id.0,
+                    sorted
+                );
+            }
+        }
         let mut w = self.table.write();
         let pos = w
             .overlays
@@ -537,7 +591,17 @@ impl ExpertOverlayRegistry {
     /// List `OverlayId(0)` (base) plus all currently mounted overlays.
     pub fn list_overlays(&self) -> Vec<OverlayInfo> {
         let snap = self.snapshot();
+        let pins = self.pins.lock();
         let mut out = Vec::with_capacity(1 + snap.overlays.len());
+
+        let pinned_for = |id: OverlayId| -> Vec<String> {
+            let mut v: Vec<String> = pins
+                .get(&id)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            v.sort();
+            v
+        };
 
         // Strong count minus 1 (for the table snapshot's own Arc). Note if another snapshot
         // exists concurrently, external_refs reflects all other live references.
@@ -549,6 +613,7 @@ impl ExpertOverlayRegistry {
             active_default: snap.active_default == BASE_OVERLAY_ID,
             vram_bytes: 0,
             active_refs: base_refs,
+            pinned_by: pinned_for(BASE_OVERLAY_ID),
         });
 
         for h in &snap.overlays {
@@ -559,6 +624,7 @@ impl ExpertOverlayRegistry {
                 active_default: snap.active_default == h.id,
                 vram_bytes: h.vram_bytes,
                 active_refs: Arc::strong_count(h).saturating_sub(1),
+                pinned_by: pinned_for(h.id),
             });
         }
         out
@@ -919,5 +985,26 @@ mod tests {
         reg.rollback_to_base();
         reg.unload(id).unwrap();
         drop(handle);
+    }
+
+    #[test]
+    fn overlay_pin_blocks_unload_until_unpinned() {
+        let reg = ExpertOverlayRegistry::new(make_base_ptrs());
+        let p = vec![ExpertPatch::new(0, 1, ExpertFormat::Nvfp4, vec![7u8; 16])];
+        let id = reg
+            .mount_prequantized_overlay("rsi-job-pin", p, |patch| {
+                Ok(UploadedExpert::from_mock(0xdead_0000, patch.data.len(), ()))
+            })
+            .unwrap();
+        reg.pin_overlay(id, "job:abc-123").unwrap();
+        let listed = reg.list_overlays();
+        let info = listed.iter().find(|o| o.id == id).unwrap();
+        assert_eq!(info.pinned_by, vec!["job:abc-123".to_string()]);
+        // Unload must be refused while pinned.
+        let err = reg.unload(id).unwrap_err();
+        assert!(err.to_string().contains("pinned"), "{err}");
+        // Unpinning allows unload.
+        assert!(reg.unpin_overlay(id, "job:abc-123"));
+        reg.unload(id).unwrap();
     }
 }
