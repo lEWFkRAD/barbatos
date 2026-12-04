@@ -1399,12 +1399,17 @@ impl KilnEngine {
         });
         let tier0 = Tier0Engine::new(rendered.clone());
 
-        let thought_tok = self.tokenizer.special_token_id("<|content_thought|>");
+        let thought_tok = self
+            .tokenizer
+            .special_token_id("<|content_thought|>")
+            .or_else(|| self.tokenizer.special_token_id("<|content_thinking|>"));
         let text_tok = self.tokenizer.special_token_id("<|content_text|>");
         let end_msg_tok = self.tokenizer.special_token_id("<|end_message|>");
         let end_sample_tok = Some(self.tokenizer.eos_token_id);
 
-        let mut in_thought = rendered.ends_with("<|content_thought|>");
+        let mut in_thought = rendered.ends_with("<|content_thought|>")
+            || rendered.ends_with("<|content_thinking|>");
+        let mut reason_guard = ReasoningLoopGuard::new(req.reasoning_budget_tokens);
         let mut seq_tokens = prompt_ids.clone();
         let mut completion_tokens = 0usize;
         let mut finish_reason = "length".to_string();
@@ -1459,13 +1464,136 @@ impl KilnEngine {
             tokens_since_snapshot += 1;
 
             if Some(next_id) == end_sample_tok || Some(next_id) == end_msg_tok {
-                finish_reason = "stop".to_string();
-                break;
+                let is_end_msg = Some(next_id) == end_msg_tok;
+                match reason_guard.on_stop_token(in_thought, is_end_msg) {
+                    ReasoningGuardAction::None => {
+                        finish_reason = "stop".to_string();
+                        break;
+                    }
+                    ReasoningGuardAction::WrapToModelHeader { reason, .. } => {
+                        let inj_text = "<|end_message|><|message_model|>";
+                        let inj_ids = self.tokenizer.encode(inj_text, true);
+                        if inj_ids.is_empty() || completion_tokens >= max_steps {
+                            finish_reason = "stop".to_string();
+                            break;
+                        }
+                        tracing::info!(
+                            reason,
+                            reasoning_tokens = reason_guard.reasoning_tokens,
+                            "kiln: thinking closed before answer; opening model turn"
+                        );
+                        pending_verified.clear();
+                        in_thought = false;
+                        let pos0 = seq_tokens.len();
+                        let _ = self.kv.append_tokens(slot_id, &inj_ids)?;
+                        seq_tokens.extend_from_slice(&inj_ids);
+                        let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
+                        {
+                            let mut gpu = self.gpu.lock();
+                            let r2 = pids.clone();
+                            let GpuRuntime {
+                                ref mut exec,
+                                ref mut arena,
+                                ref mut micro_pool,
+                                ref overlay_dev_tables,
+                                ref mut dflash2,
+                                ..
+                            } = *gpu;
+                            let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
+                                .get(&overlay_id)
+                                .map(|v| v.iter().collect());
+                            let logits = exec
+                                .forward_chunk(
+                                    &inj_ids,
+                                    pos0,
+                                    &mut micro_pool[micro_idx],
+                                    arena,
+                                    &pids,
+                                    &r2,
+                                    &pencs,
+                                    ov_refs.as_deref(),
+                                    req.loop_mode,
+                                    true,
+                                    dflash2.as_mut().map(|df| (df, micro_idx)),
+                                )?
+                                .unwrap();
+                            if greedy {
+                                next_ready_id = Some(sample_token(&logits, 0.0));
+                            } else {
+                                cur_logits = Some(logits);
+                            }
+                        }
+                        continue;
+                    }
+                    ReasoningGuardAction::ForceOpenAnswer {
+                        include_end_msg,
+                        reason,
+                    } => {
+                        let inj_text = if include_end_msg {
+                            "<|end_message|><|message_model|><|content_text|>"
+                        } else {
+                            "<|message_model|><|content_text|>"
+                        };
+                        let inj_ids = self.tokenizer.encode(inj_text, true);
+                        if inj_ids.is_empty() || completion_tokens >= max_steps {
+                            finish_reason = "stop".to_string();
+                            break;
+                        }
+                        tracing::warn!(
+                            reason,
+                            reasoning_tokens = reason_guard.reasoning_tokens,
+                            "kiln: stop reached after thinking with no answer; opening answer block"
+                        );
+                        pending_verified.clear();
+                        in_thought = false;
+                        let pos0 = seq_tokens.len();
+                        let _ = self.kv.append_tokens(slot_id, &inj_ids)?;
+                        seq_tokens.extend_from_slice(&inj_ids);
+                        let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
+                        {
+                            let mut gpu = self.gpu.lock();
+                            let r2 = pids.clone();
+                            let GpuRuntime {
+                                ref mut exec,
+                                ref mut arena,
+                                ref mut micro_pool,
+                                ref overlay_dev_tables,
+                                ref mut dflash2,
+                                ..
+                            } = *gpu;
+                            let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
+                                .get(&overlay_id)
+                                .map(|v| v.iter().collect());
+                            let logits = exec
+                                .forward_chunk(
+                                    &inj_ids,
+                                    pos0,
+                                    &mut micro_pool[micro_idx],
+                                    arena,
+                                    &pids,
+                                    &r2,
+                                    &pencs,
+                                    ov_refs.as_deref(),
+                                    req.loop_mode,
+                                    true,
+                                    dflash2.as_mut().map(|df| (df, micro_idx)),
+                                )?
+                                .unwrap();
+                            if greedy {
+                                next_ready_id = Some(sample_token(&logits, 0.0));
+                            } else {
+                                cur_logits = Some(logits);
+                            }
+                        }
+                        continue;
+                    }
+                }
             }
             if Some(next_id) == thought_tok {
                 in_thought = true;
             } else if Some(next_id) == text_tok {
                 in_thought = false;
+                reason_guard.note_left_thought();
             } else {
                 let piece = self.tokenizer.decode(&[next_id], false);
                 if !piece.is_empty() {
@@ -1474,6 +1602,7 @@ impl KilnEngine {
                         if in_thought {
                             let _ = tx.send(EngineEvent::ReasoningDelta(piece));
                         } else {
+                            reason_guard.note_content(&piece);
                             let _ = tx.send(EngineEvent::ContentDelta(piece));
                         }
                         if self.active_turns.load(Ordering::Relaxed) <= 1 {
@@ -1606,6 +1735,7 @@ impl KilnEngine {
                                     });
                                 }
                                 TirDispatchDecision::PassThroughToOuter { call, .. } => {
+                                    reason_guard.note_tool_call();
                                     let _ = tx.send(EngineEvent::ToolCall(format_openai_tool_call(&call)));
                                     finish_reason = "tool_calls".to_string();
                                     passed_outer = true;
@@ -1717,6 +1847,84 @@ impl KilnEngine {
                             }
                         }
                     }
+                }
+            }
+
+            // Check reasoning cycle / budget guard when safely aligned at a non-speculative boundary.
+            if in_thought && Some(next_id) != thought_tok {
+                let guard_act = reason_guard.on_reasoning_token(next_id, pending_verified.is_empty());
+                if !matches!(guard_act, ReasoningGuardAction::None) {
+                    let (inj_text, log_label, detail) = match guard_act {
+                        ReasoningGuardAction::WrapToModelHeader { reason, detail } => (
+                            "<|end_message|><|message_model|>",
+                            reason,
+                            detail,
+                        ),
+                        ReasoningGuardAction::ForceOpenAnswer {
+                            include_end_msg,
+                            reason,
+                        } => (
+                            if include_end_msg {
+                                "<|end_message|><|message_model|><|content_text|>"
+                            } else {
+                                "<|message_model|><|content_text|>"
+                            },
+                            reason,
+                            reason_guard.reasoning_tokens,
+                        ),
+                        ReasoningGuardAction::None => unreachable!(),
+                    };
+                    let mut inj_ids = Vec::with_capacity(8);
+                    inj_ids.push(next_id);
+                    inj_ids.extend_from_slice(&self.tokenizer.encode(inj_text, true));
+                    tracing::warn!(
+                        reason = log_label,
+                        detail,
+                        reasoning_tokens = reason_guard.reasoning_tokens,
+                        "kiln: forcing wrap out of reasoning"
+                    );
+                    in_thought = false;
+                    next_ready_id = None;
+                    let pos0 = seq_tokens.len();
+                    let _ = self.kv.append_tokens(slot_id, &inj_ids)?;
+                    seq_tokens.extend_from_slice(&inj_ids);
+                    let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
+                    {
+                        let mut gpu = self.gpu.lock();
+                        let r2 = pids.clone();
+                        let GpuRuntime {
+                            ref mut exec,
+                            ref mut arena,
+                            ref mut micro_pool,
+                            ref overlay_dev_tables,
+                            ref mut dflash2,
+                            ..
+                        } = *gpu;
+                        let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
+                            .get(&overlay_id)
+                            .map(|v| v.iter().collect());
+                        let logits = exec
+                            .forward_chunk(
+                                &inj_ids,
+                                pos0,
+                                &mut micro_pool[micro_idx],
+                                arena,
+                                &pids,
+                                &r2,
+                                &pencs,
+                                ov_refs.as_deref(),
+                                req.loop_mode,
+                                true,
+                                dflash2.as_mut().map(|df| (df, micro_idx)),
+                            )?
+                            .unwrap();
+                        if greedy {
+                            next_ready_id = Some(sample_token(&logits, 0.0));
+                        } else {
+                            cur_logits = Some(logits);
+                        }
+                    }
+                    continue;
                 }
             }
 
@@ -2164,5 +2372,281 @@ pub fn encoding_to_cuda(enc: PageEncoding) -> KilnKvEncoding {
         PageEncoding::Fp8Exact => KilnKvEncoding::Fp8Exact,
         PageEncoding::LoopResidualInt2 => KilnKvEncoding::LoopResidualInt2,
         PageEncoding::LoopAnchorShared => KilnKvEncoding::LoopAnchorShared,
+    }
+}
+
+const REASONING_LOOP_MIN_SPAN: usize = 192;
+const REASONING_LOOP_WINDOW: usize = 512;
+const REASONING_LOOP_MAX_PERIOD: usize = 64;
+const REASONING_SINGLE_TOK_CAP: usize = 256;
+const REASONING_POST_WRAP_REOPEN_CAP: usize = 128;
+
+/// Return period `p` (`1..=max_period`) if the tail of `ids` is a consecutive cycle spanning
+/// at least `min_span` tokens (parity with Basalt's `_detect_token_cycle`).
+fn detect_reasoning_token_cycle(ids: &[u32], min_span: usize, max_period: usize) -> usize {
+    let n = ids.len();
+    if min_span == 0 || n < min_span {
+        return 0;
+    }
+    let upper = max_period.min(n / 4);
+    for p in 1..=upper {
+        let reps = 4.max(min_span.div_ceil(p));
+        let span = p * reps;
+        if n < span {
+            continue;
+        }
+        let unit = &ids[n - p..];
+        if (1..reps).all(|k| &ids[n - (k + 1) * p..n - k * p] == unit) {
+            return p;
+        }
+    }
+    0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReasoningGuardAction {
+    None,
+    WrapToModelHeader { reason: &'static str, detail: usize },
+    ForceOpenAnswer { include_end_msg: bool, reason: &'static str },
+}
+
+#[derive(Debug)]
+struct ReasoningLoopGuard {
+    reasoning_tokens: usize,
+    post_wrap_reasoning_tokens: usize,
+    answered: bool,
+    wrapped: bool,
+    forced_answer_open: bool,
+    budget: Option<usize>,
+    run_id: Option<u32>,
+    run_n: usize,
+    tail: Vec<u32>,
+}
+
+impl ReasoningLoopGuard {
+    fn new(budget: Option<usize>) -> Self {
+        Self {
+            reasoning_tokens: 0,
+            post_wrap_reasoning_tokens: 0,
+            answered: false,
+            wrapped: false,
+            forced_answer_open: false,
+            budget: budget.filter(|&b| b > 0),
+            run_id: None,
+            run_n: 0,
+            tail: Vec::with_capacity(REASONING_LOOP_WINDOW),
+        }
+    }
+
+    fn note_content(&mut self, piece: &str) {
+        if !piece.trim().is_empty() {
+            self.answered = true;
+        }
+    }
+
+    fn note_tool_call(&mut self) {
+        self.answered = true;
+    }
+
+    fn note_left_thought(&mut self) {
+        self.run_id = None;
+        self.run_n = 0;
+        self.tail.clear();
+    }
+
+    fn on_reasoning_token(&mut self, tok: u32, can_wrap: bool) -> ReasoningGuardAction {
+        self.reasoning_tokens += 1;
+        if self.run_id == Some(tok) {
+            self.run_n += 1;
+        } else {
+            self.run_id = Some(tok);
+            self.run_n = 1;
+        }
+        self.tail.push(tok);
+        if self.tail.len() > REASONING_LOOP_WINDOW {
+            let drain = self.tail.len() - REASONING_LOOP_WINDOW;
+            self.tail.drain(0..drain);
+        }
+        if !can_wrap {
+            if self.wrapped && !self.forced_answer_open {
+                self.post_wrap_reasoning_tokens += 1;
+            }
+            return ReasoningGuardAction::None;
+        }
+
+        if !self.wrapped && !self.forced_answer_open {
+            if self.run_n >= REASONING_SINGLE_TOK_CAP {
+                let n = self.run_n;
+                self.wrapped = true;
+                self.budget = None;
+                self.note_left_thought();
+                return ReasoningGuardAction::WrapToModelHeader {
+                    reason: "single_token_repeat",
+                    detail: n,
+                };
+            }
+            if self.tail.len() >= REASONING_LOOP_MIN_SPAN {
+                let p = detect_reasoning_token_cycle(
+                    &self.tail,
+                    REASONING_LOOP_MIN_SPAN,
+                    REASONING_LOOP_MAX_PERIOD,
+                );
+                if p > 0 {
+                    self.wrapped = true;
+                    self.budget = None;
+                    self.note_left_thought();
+                    return ReasoningGuardAction::WrapToModelHeader {
+                        reason: "token_cycle",
+                        detail: p,
+                    };
+                }
+            }
+            if let Some(b) = self.budget {
+                if self.reasoning_tokens >= b {
+                    self.wrapped = true;
+                    self.budget = None;
+                    self.note_left_thought();
+                    return ReasoningGuardAction::WrapToModelHeader {
+                        reason: "budget",
+                        detail: self.reasoning_tokens,
+                    };
+                }
+            }
+        } else if self.wrapped && !self.forced_answer_open {
+            // If the model reopened thinking after a forced wrap, cap it and open content directly.
+            self.post_wrap_reasoning_tokens += 1;
+            if self.post_wrap_reasoning_tokens >= REASONING_POST_WRAP_REOPEN_CAP {
+                self.forced_answer_open = true;
+                self.note_left_thought();
+                return ReasoningGuardAction::ForceOpenAnswer {
+                    include_end_msg: true,
+                    reason: "reopened_thought_after_wrap",
+                };
+            }
+        }
+        ReasoningGuardAction::None
+    }
+
+    fn on_stop_token(&mut self, in_thought: bool, is_end_msg: bool) -> ReasoningGuardAction {
+        if self.answered || self.forced_answer_open {
+            return ReasoningGuardAction::None;
+        }
+        if in_thought {
+            if is_end_msg && !self.wrapped {
+                // Model closed its thought block with `<|end_message|>` before emitting an answer
+                // or tool call: open `<|message_model|>` so it can emit either text or a tool call.
+                self.wrapped = true;
+                self.note_left_thought();
+                return ReasoningGuardAction::WrapToModelHeader {
+                    reason: "thought_end_msg",
+                    detail: self.reasoning_tokens,
+                };
+            }
+            self.forced_answer_open = true;
+            self.note_left_thought();
+            return ReasoningGuardAction::ForceOpenAnswer {
+                include_end_msg: true,
+                reason: "ended_in_thought",
+            };
+        }
+        if self.wrapped && self.reasoning_tokens > 0 {
+            self.forced_answer_open = true;
+            self.note_left_thought();
+            return ReasoningGuardAction::ForceOpenAnswer {
+                include_end_msg: is_end_msg,
+                reason: "empty_after_wrap",
+            };
+        }
+        ReasoningGuardAction::None
+    }
+}
+
+#[cfg(test)]
+mod reasoning_guard_tests {
+    use super::*;
+
+    #[test]
+    fn detects_period_57_reasoning_cycle_and_wraps_then_catches_empty_stop() {
+        let mut g = ReasoningLoopGuard::new(None);
+        let unit: Vec<u32> = (1000..1057).collect();
+        let mut wrapped_act = None;
+        for _ in 0..5 {
+            for &t in &unit {
+                let act = g.on_reasoning_token(t, true);
+                if !matches!(act, ReasoningGuardAction::None) {
+                    wrapped_act = Some(act);
+                    break;
+                }
+            }
+            if wrapped_act.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            wrapped_act,
+            Some(ReasoningGuardAction::WrapToModelHeader {
+                reason: "token_cycle",
+                detail: 57,
+            })
+        );
+
+        // Simulate model immediately hitting EOS after wrap with no content/tool call.
+        assert_eq!(
+            g.on_stop_token(false, false),
+            ReasoningGuardAction::ForceOpenAnswer {
+                include_end_msg: false,
+                reason: "empty_after_wrap",
+            }
+        );
+
+        // Second stop must terminate cleanly (no infinite loop).
+        assert_eq!(g.on_stop_token(false, false), ReasoningGuardAction::None);
+    }
+
+    #[test]
+    fn closes_thought_end_message_into_model_header_and_respects_answered() {
+        let mut g = ReasoningLoopGuard::new(None);
+        assert_eq!(g.on_reasoning_token(42, true), ReasoningGuardAction::None);
+        assert_eq!(
+            g.on_stop_token(true, true),
+            ReasoningGuardAction::WrapToModelHeader {
+                reason: "thought_end_msg",
+                detail: 1,
+            }
+        );
+        // Once content is emitted, stopping terminates normally.
+        g.note_content("Top-3 plan ready.");
+        assert_eq!(g.on_stop_token(false, true), ReasoningGuardAction::None);
+    }
+
+    #[test]
+    fn enforces_reasoning_budget_and_caps_reopened_thought() {
+        let mut g = ReasoningLoopGuard::new(Some(10));
+        for i in 0..9 {
+            assert_eq!(g.on_reasoning_token(i, true), ReasoningGuardAction::None);
+        }
+        assert_eq!(
+            g.on_reasoning_token(9, true),
+            ReasoningGuardAction::WrapToModelHeader {
+                reason: "budget",
+                detail: 10,
+            }
+        );
+        // If model reopens thinking after wrap, cap at REASONING_POST_WRAP_REOPEN_CAP.
+        let mut escalated = None;
+        for i in 0..REASONING_POST_WRAP_REOPEN_CAP {
+            let act = g.on_reasoning_token(500 + i as u32, true);
+            if !matches!(act, ReasoningGuardAction::None) {
+                escalated = Some(act);
+                break;
+            }
+        }
+        assert_eq!(
+            escalated,
+            Some(ReasoningGuardAction::ForceOpenAnswer {
+                include_end_msg: true,
+                reason: "reopened_thought_after_wrap",
+            })
+        );
     }
 }
