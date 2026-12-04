@@ -23,6 +23,7 @@ use crate::weights::Inkling2Weights;
 
 pub const DF2_WIDTH: usize = 2304;
 pub const DF2_BLOCK: usize = 8;
+pub const DF2_MAX_BATCH: usize = 4;
 pub const DF2_MAX_DRAFTS: usize = 7;
 pub const DF2_HEADS: usize = 32;
 pub const DF2_KV_HEADS: usize = 8;
@@ -397,32 +398,33 @@ pub struct Dflash2Runtime {
     tap_q8: DeviceBuf, // [MAX_EXEC_ROWS, 288] SmemQ8_1
     c_raw: DeviceBuf,  // [MAX_EXEC_ROWS, 2304] F32
 
-    // Block-8 draft scratch
-    x: DeviceBuf,       // [8, 2304] F32
-    xn: DeviceBuf,      // [8, 2304] F32
-    z: DeviceBuf,       // [8, 2304] F32
-    dyn_buf: DeviceBuf, // [8, 576] F32
-    q: DeviceBuf,       // [8, 4096] F32
-    q_rot: DeviceBuf,   // [8, 4096] F32
+    // Batched Block-8 draft scratch (supports up to DF2_MAX_BATCH = 4 concurrent slots in ONE graph!)
+    x: DeviceBuf,       // [DF2_MAX_BATCH * 8, 2304] F32
+    xn: DeviceBuf,      // [DF2_MAX_BATCH * 8, 2304] F32
+    z: DeviceBuf,       // [DF2_MAX_BATCH * 8, 2304] F32
+    dyn_buf: DeviceBuf, // [DF2_MAX_BATCH * 8, 576] F32
+    q: DeviceBuf,       // [DF2_MAX_BATCH * 8, 4096] F32
+    q_rot: DeviceBuf,   // [DF2_MAX_BATCH * 8, 4096] F32
     kb: DeviceBuf,      // [MAX_EXEC_ROWS, 1024] F32
     vb: DeviceBuf,      // [MAX_EXEC_ROWS, 1024] F32
-    mlp_h: DeviceBuf,   // [8, n_ff] F32
+    mlp_h: DeviceBuf,   // [DF2_MAX_BATCH * 8, n_ff] F32
     act_q8: DeviceBuf,  // [MAX_EXEC_ROWS, max_q8_blocks] SmemQ8_1
-    hd: DeviceBuf,      // [7, 2304] F32
-    g: DeviceBuf,       // [7, 256] F32
-    logits: DeviceBuf,  // [7, head_cols] F32
-    top_scr: DeviceBuf, // [7, chunks, 17] float2
-    cand: DeviceBuf,    // [7, 32] i32
-    tail_lse: DeviceBuf, // [7, 2] f32
+    hd: DeviceBuf,      // [DF2_MAX_BATCH * 7, 2304] F32
+    g: DeviceBuf,       // [DF2_MAX_BATCH * 7, 256] F32
+    logits: DeviceBuf,  // [DF2_MAX_BATCH * 7, head_cols] F32
+    top_scr: DeviceBuf, // [DF2_MAX_BATCH * 7, chunks, 17] float2
+    cand: DeviceBuf,    // [DF2_MAX_BATCH * 7, 32] i32
+    tail_lse: DeviceBuf, // [DF2_MAX_BATCH * 7, 2] f32
 
     // Device/pinned control & output I/O
-    meta_dev: DeviceBuf, // [3] i32: {anchor_id, pos0, lo}
-    ids_dev: DeviceBuf,  // [7] i32
-    conf_dev: DeviceBuf, // [7] f32
+    meta_dev: DeviceBuf,      // [DF2_MAX_BATCH * 3] i32: {anchor_id, pos0, lo} per slot
+    ring_ptrs_dev: DeviceBuf, // [n_layers * 2 * DF2_MAX_BATCH] u64: per-layer K/V ring addresses
+    ids_dev: DeviceBuf,       // [DF2_MAX_BATCH * 7] i32
+    conf_dev: DeviceBuf,      // [DF2_MAX_BATCH * 7] f32
     pinned_io: PinnedBuf,
 
-    // Captured full-block CUDA Graphs keyed by (slot_addr, n_drafts)
-    draft_graphs: HashMap<(u64, usize), CudaGraphExec>,
+    // Slot-agnostic full-block CUDA Graphs keyed ONLY by (batch, n_drafts) — zero recaptures across slot rotations!
+    draft_graphs: HashMap<(usize, usize), CudaGraphExec>,
     pub graph_captures: u64,
     pub graph_replays: u64,
 }
@@ -441,26 +443,30 @@ impl Dflash2Runtime {
         let tap_q8 = DeviceBuf::alloc(MAX_EXEC_ROWS * (4 * DF2_WIDTH / 32) * 48)?;
         let c_raw = DeviceBuf::alloc(MAX_EXEC_ROWS * DF2_WIDTH * 4)?;
 
-        let x = DeviceBuf::alloc(DF2_BLOCK * DF2_WIDTH * 4)?;
-        let xn = DeviceBuf::alloc(DF2_BLOCK * DF2_WIDTH * 4)?;
-        let z = DeviceBuf::alloc(DF2_BLOCK * DF2_WIDTH * 4)?;
-        let dyn_buf = DeviceBuf::alloc(DF2_BLOCK * DF2_DYN * 4)?;
-        let q = DeviceBuf::alloc(DF2_BLOCK * (DF2_HEADS * DF2_HEAD_DIM) * 4)?;
-        let q_rot = DeviceBuf::alloc(DF2_BLOCK * (DF2_HEADS * DF2_HEAD_DIM) * 4)?;
-        let kb = DeviceBuf::alloc(MAX_EXEC_ROWS * (DF2_KV_HEADS * DF2_HEAD_DIM) * 4)?;
-        let vb = DeviceBuf::alloc(MAX_EXEC_ROWS * (DF2_KV_HEADS * DF2_HEAD_DIM) * 4)?;
-        let mlp_h = DeviceBuf::alloc(DF2_BLOCK * n_ff * 4)?;
-        let act_q8 = DeviceBuf::alloc(MAX_EXEC_ROWS * max_q8_blocks * 48)?;
-        let hd = DeviceBuf::alloc(DF2_MAX_DRAFTS * DF2_WIDTH * 4)?;
-        let g = DeviceBuf::alloc(DF2_MAX_DRAFTS * DF2_RANK * 4)?;
-        let logits = DeviceBuf::alloc(DF2_MAX_DRAFTS * head_cols * 4)?;
-        let top_scr = DeviceBuf::alloc(DF2_MAX_DRAFTS * chunks * (DF2_TOPK + 1) * 8)?;
-        let cand = DeviceBuf::alloc(DF2_MAX_DRAFTS * 2 * DF2_TOPK * 4)?;
-        let tail_lse = DeviceBuf::alloc(DF2_MAX_DRAFTS * 2 * 4)?;
+        let max_blk_rows = DF2_MAX_BATCH * DF2_BLOCK;
+        let max_draft_rows = DF2_MAX_BATCH * DF2_MAX_DRAFTS;
+        let exec_rows = MAX_EXEC_ROWS.max(max_blk_rows);
+        let x = DeviceBuf::alloc(max_blk_rows * DF2_WIDTH * 4)?;
+        let xn = DeviceBuf::alloc(max_blk_rows * DF2_WIDTH * 4)?;
+        let z = DeviceBuf::alloc(max_blk_rows * DF2_WIDTH * 4)?;
+        let dyn_buf = DeviceBuf::alloc(max_blk_rows * DF2_DYN * 4)?;
+        let q = DeviceBuf::alloc(max_blk_rows * (DF2_HEADS * DF2_HEAD_DIM) * 4)?;
+        let q_rot = DeviceBuf::alloc(max_blk_rows * (DF2_HEADS * DF2_HEAD_DIM) * 4)?;
+        let kb = DeviceBuf::alloc(exec_rows * (DF2_KV_HEADS * DF2_HEAD_DIM) * 4)?;
+        let vb = DeviceBuf::alloc(exec_rows * (DF2_KV_HEADS * DF2_HEAD_DIM) * 4)?;
+        let mlp_h = DeviceBuf::alloc(max_blk_rows * n_ff * 4)?;
+        let act_q8 = DeviceBuf::alloc(exec_rows * max_q8_blocks * 48)?;
+        let hd = DeviceBuf::alloc(max_draft_rows * DF2_WIDTH * 4)?;
+        let g = DeviceBuf::alloc(max_draft_rows * DF2_RANK * 4)?;
+        let logits = DeviceBuf::alloc(max_draft_rows * head_cols * 4)?;
+        let top_scr = DeviceBuf::alloc(max_draft_rows * chunks * (DF2_TOPK + 1) * 8)?;
+        let cand = DeviceBuf::alloc(max_draft_rows * 2 * DF2_TOPK * 4)?;
+        let tail_lse = DeviceBuf::alloc(max_draft_rows * 2 * 4)?;
 
-        let meta_dev = DeviceBuf::alloc(3 * 4)?;
-        let ids_dev = DeviceBuf::alloc(DF2_MAX_DRAFTS * 4)?;
-        let conf_dev = DeviceBuf::alloc(DF2_MAX_DRAFTS * 4)?;
+        let meta_dev = DeviceBuf::alloc(DF2_MAX_BATCH * 3 * 4)?;
+        let ring_ptrs_dev = DeviceBuf::alloc(n_layers * 2 * DF2_MAX_BATCH * 8)?;
+        let ids_dev = DeviceBuf::alloc(max_draft_rows * 4)?;
+        let conf_dev = DeviceBuf::alloc(max_draft_rows * 4)?;
         let pinned_io = PinnedBuf::alloc(4096)?;
 
         Ok(Self {
@@ -486,6 +492,7 @@ impl Dflash2Runtime {
             cand,
             tail_lse,
             meta_dev,
+            ring_ptrs_dev,
             ids_dev,
             conf_dev,
             pinned_io,
@@ -676,21 +683,26 @@ impl Dflash2Runtime {
         Ok(())
     }
 
-    /// Pure device-only 5-layer DFlash2 block-8 draft kernel sequence (100% CUDA-Graph-capturable!).
+    /// Pure device-only slot-agnostic batched 5-layer DFlash2 block-8 draft kernel sequence (B = 1..=4 slots).
     fn launch_draft_kernels(
         &mut self,
-        slot_idx: usize,
+        batch: usize,
         n_drafts: usize,
         target_weights: &Inkling2Weights,
         stream: &CudaStream,
     ) -> Result<()> {
+        assert!((1..=DF2_MAX_BATCH).contains(&batch));
         let st = stream.raw();
         let d = &self.weights.geo;
         let n_ff = d.feed_forward_length as i32;
         let q_dim = (DF2_HEADS * DF2_HEAD_DIM) as i32;
         let kv_dim = (DF2_KV_HEADS * DF2_HEAD_DIM) as i32;
+        let batch_i32 = batch as i32;
+        let total_rows = (batch * DF2_BLOCK) as i32;
+        let total_drafts = (batch * n_drafts) as i32;
+        let ring_cap = DF2_RING_CAP as i32;
 
-        // 0. Block inputs (row 0 = anchor embed, rows 1..7 = mask_vec) + fused L0 attn_norm + Q8_1
+        // 0. Block inputs (row b*8+0 = anchor embed, rows b*8+1..7 = mask_vec) + fused L0 attn_norm + Q8_1
         check(unsafe {
             ffi::kiln_dflash2_block_inputs_norm_q8(
                 target_weights.token_embd.as_ptr() as *const u16,
@@ -700,6 +712,7 @@ impl Dflash2Runtime {
                 self.weights.mask_vec.as_ptr() as *const f32,
                 self.weights.layers[0].attn_norm.as_ptr() as *const f32,
                 d.rms_eps,
+                batch_i32,
                 self.x.as_mut_ptr() as *mut f32,
                 self.xn.as_mut_ptr() as *mut f32,
                 self.act_q8.as_mut_ptr(),
@@ -716,7 +729,7 @@ impl Dflash2Runtime {
                     lw.conv_a.as_ptr(),
                     self.act_q8.as_ptr(),
                     self.dyn_buf.as_mut_ptr() as *mut f32,
-                    DF2_BLOCK as i32,
+                    total_rows,
                     DF2_DYN as i32,
                     DF2_WIDTH as i32,
                     st,
@@ -727,12 +740,13 @@ impl Dflash2Runtime {
                     self.xn.as_ptr() as *const f32,
                     self.dyn_buf.as_ptr() as *const f32,
                     lw.base_a.as_ptr() as *const f32,
+                    batch_i32,
                     self.act_q8.as_mut_ptr(),
                     st,
                 )
             })?;
 
-            // 2. Fused 3-way Q+K+V SoA Q8_0 (tile-8 weight reuse!)
+            // 2. Fused 3-way Q+K+V SoA Q8_0 (tile-8 / MMA weight reuse across all B*8 rows!)
             check(unsafe {
                 ffi::kiln_q8_0_soa_gemm_q6_preq_f32(
                     lw.wq.as_ptr(),
@@ -754,14 +768,16 @@ impl Dflash2Runtime {
                     std::ptr::null_mut(),
                     0,
                     self.act_q8.as_ptr(),
-                    DF2_BLOCK as i32,
+                    total_rows,
                     DF2_WIDTH as i32,
                     st,
                 )
             })?;
 
-            // 3. Per-head QK RMSNorm + NeoX RoPE + ring KV write for block rows 0..7
-            let slot = self.slots[slot_idx].as_mut().unwrap();
+            // 3. Per-head QK RMSNorm + NeoX RoPE + per-slot ring KV write via slot-agnostic device pointer table
+            let ring_base = self.ring_ptrs_dev.as_ptr() as *const u64;
+            let k_rings_dev = unsafe { ring_base.add(l * 2 * DF2_MAX_BATCH) };
+            let v_rings_dev = unsafe { ring_base.add((l * 2 + 1) * DF2_MAX_BATCH) };
             check(unsafe {
                 ffi::kiln_dflash2_block_qk_prep(
                     self.q.as_ptr() as *const f32,
@@ -772,35 +788,37 @@ impl Dflash2Runtime {
                     d.rms_eps,
                     d.rope_base,
                     self.meta_dev.as_ptr() as *const i32,
+                    batch_i32,
                     self.q_rot.as_mut_ptr() as *mut f32,
-                    slot.k_ring[l].as_mut_ptr() as *mut u16,
-                    slot.v_ring[l].as_mut_ptr() as *mut u16,
-                    slot.cap as i32,
+                    k_rings_dev,
+                    v_rings_dev,
+                    ring_cap,
                     st,
                 )
             })?;
 
-            // 4. Non-causal sliding-window attention + fused in-register Q8_1 quantization!
+            // 4. Batched non-causal sliding-window attention + fused in-register Q8_1 quantization!
             check(unsafe {
                 ffi::kiln_dflash2_block_attn_q8(
                     self.q_rot.as_ptr() as *const f32,
-                    slot.k_ring[l].as_ptr() as *const u16,
-                    slot.v_ring[l].as_ptr() as *const u16,
+                    k_rings_dev,
+                    v_rings_dev,
                     self.meta_dev.as_ptr() as *const i32,
-                    slot.cap as i32,
+                    batch_i32,
+                    ring_cap,
                     d.sliding_window as i32,
                     self.act_q8.as_mut_ptr(),
                     st,
                 )
             })?;
 
-            // 5. O projection (SoA Q8_0 tile-8) -> z[8, 2304]
+            // 5. O projection (SoA Q8_0 tile-8 / MMA) -> z[B*8, 2304]
             check(unsafe {
                 ffi::kiln_q8_0_soa_gemm_preq_f32(
                     lw.wo.as_ptr(),
                     self.act_q8.as_ptr(),
                     self.z.as_mut_ptr() as *mut f32,
-                    DF2_BLOCK as i32,
+                    total_rows,
                     DF2_WIDTH as i32,
                     q_dim,
                     st,
@@ -816,6 +834,7 @@ impl Dflash2Runtime {
                     self.x.as_mut_ptr() as *mut f32,
                     lw.post_norm.as_ptr() as *const f32,
                     d.rms_eps,
+                    batch_i32,
                     self.xn.as_mut_ptr() as *mut f32,
                     self.act_q8.as_mut_ptr(),
                     st,
@@ -828,7 +847,7 @@ impl Dflash2Runtime {
                     lw.conv_f.as_ptr(),
                     self.act_q8.as_ptr(),
                     self.dyn_buf.as_mut_ptr() as *mut f32,
-                    DF2_BLOCK as i32,
+                    total_rows,
                     DF2_DYN as i32,
                     DF2_WIDTH as i32,
                     st,
@@ -839,19 +858,20 @@ impl Dflash2Runtime {
                     self.xn.as_ptr() as *const f32,
                     self.dyn_buf.as_ptr() as *const f32,
                     lw.base_f.as_ptr() as *const f32,
+                    batch_i32,
                     self.act_q8.as_mut_ptr(),
                     st,
                 )
             })?;
 
-            // 8. Fused SwiGLU MLP: gate + up + silu(g)*u (tile-8) -> quantize -> down (tile-8)
+            // 8. Fused SwiGLU MLP: gate + up + silu(g)*u (tile-8 / INT8 MMA) -> quantize -> down
             check(unsafe {
                 ffi::kiln_q8_0_soa_swiglu_preq_f32(
                     lw.gate.as_ptr(),
                     lw.up.as_ptr(),
                     self.act_q8.as_ptr(),
                     self.mlp_h.as_mut_ptr() as *mut f32,
-                    DF2_BLOCK as i32,
+                    total_rows,
                     n_ff,
                     DF2_WIDTH as i32,
                     st,
@@ -861,7 +881,7 @@ impl Dflash2Runtime {
                 ffi::kiln_quantize_q8_1_f32(
                     self.mlp_h.as_ptr() as *const f32,
                     self.act_q8.as_mut_ptr(),
-                    DF2_BLOCK as i32,
+                    total_rows,
                     n_ff,
                     st,
                 )
@@ -871,7 +891,7 @@ impl Dflash2Runtime {
                     lw.down.as_ptr(),
                     self.act_q8.as_ptr(),
                     self.z.as_mut_ptr() as *mut f32,
-                    DF2_BLOCK as i32,
+                    total_rows,
                     DF2_WIDTH as i32,
                     n_ff,
                     st,
@@ -892,6 +912,7 @@ impl Dflash2Runtime {
                     self.x.as_mut_ptr() as *mut f32,
                     next_norm,
                     d.rms_eps,
+                    batch_i32,
                     self.xn.as_mut_ptr() as *mut f32,
                     self.act_q8.as_mut_ptr(),
                     st,
@@ -899,13 +920,14 @@ impl Dflash2Runtime {
             })?;
         }
 
-        // 10. Norm draft rows 1..n_drafts -> hd[n_drafts, 2304] (+ fused Q8_1 into act_q8 for SoA Q8 shortlist head!)
+        // 10. Norm draft rows x[b*8 + 1..n_drafts] -> hd[B * n_drafts, 2304] (+ fused Q8_1 into act_q8)
         let use_q8_shortlist = self.weights.shortlist_head_q8_soa.is_some();
         check(unsafe {
             ffi::kiln_dflash2_norm_draft_rows(
                 self.x.as_ptr() as *const f32,
                 self.weights.norm.as_ptr() as *const f32,
                 d.rms_eps,
+                batch_i32,
                 n_drafts as i32,
                 self.hd.as_mut_ptr() as *mut f32,
                 if use_q8_shortlist {
@@ -917,7 +939,7 @@ impl Dflash2Runtime {
             )
         })?;
 
-        // 11. Shortlist SoA Q8_0 (32,768 rows, 79 MiB!) or full BF16 LM head fallback
+        // 11. Shortlist SoA Q8_0 (32,768 rows, 79 MiB, read ONCE for all B slots!) or full BF16 LM head fallback
         let col_map_ptr = match (
             self.weights.shortlist_head_q8_soa.as_ref(),
             self.weights.shortlist_ids_dev.as_ref(),
@@ -928,7 +950,7 @@ impl Dflash2Runtime {
                         hq8.as_ptr(),
                         self.act_q8.as_ptr(),
                         self.logits.as_mut_ptr() as *mut f32,
-                        n_drafts as i32,
+                        total_drafts,
                         self.weights.head_cols as i32,
                         DF2_WIDTH as i32,
                         st,
@@ -942,7 +964,7 @@ impl Dflash2Runtime {
                         target_weights.output_weight.as_ptr() as *const u16,
                         self.hd.as_ptr() as *const f32,
                         self.logits.as_mut_ptr() as *mut f32,
-                        n_drafts as i32,
+                        total_drafts,
                         self.weights.head_cols as i32,
                         DF2_WIDTH as i32,
                         st,
@@ -958,18 +980,18 @@ impl Dflash2Runtime {
                 self.weights.selector_hidden.as_ptr() as *const u16,
                 self.hd.as_ptr() as *const f32,
                 self.g.as_mut_ptr() as *mut f32,
-                n_drafts as i32,
+                total_drafts,
                 DF2_RANK as i32,
                 DF2_WIDTH as i32,
                 st,
             )
         })?;
 
-        // 13. Top-16 + softcapped tail LSE extraction
+        // 13. Top-16 + softcapped tail LSE extraction across all B * n_drafts rows
         check(unsafe {
             ffi::kiln_dflash2_top16(
                 self.logits.as_ptr() as *const f32,
-                n_drafts as i32,
+                total_drafts,
                 self.weights.n_vocab as i32,
                 self.weights.head_cols as i32,
                 col_map_ptr,
@@ -981,7 +1003,7 @@ impl Dflash2Runtime {
             )
         })?;
 
-        // 14. Exact 16-warp rank-256 bilinear candidate selector
+        // 14. Exact batched 16-warp rank-256 bilinear candidate selector (B parallel CTAs!)
         check(unsafe {
             ffi::kiln_dflash2_select(
                 self.meta_dev.as_ptr() as *const i32,
@@ -990,6 +1012,7 @@ impl Dflash2Runtime {
                 self.g.as_ptr() as *const f32,
                 self.weights.selector_pred.as_ptr() as *const u16,
                 self.weights.selector_succ.as_ptr() as *const u16,
+                batch_i32,
                 n_drafts as i32,
                 d.logit_softcap,
                 self.ids_dev.as_mut_ptr() as *mut i32,
@@ -1017,29 +1040,37 @@ impl Dflash2Runtime {
             return Ok(Vec::new());
         }
 
-        let (slot_lo, slot_key) = {
-            let s = self.slots[slot_idx].as_ref().unwrap();
-            (s.lo, s.identity_key())
-        };
+        let n_layers = self.weights.geo.block_count;
+        let rp_bytes = n_layers * 2 * DF2_MAX_BATCH * 8;
 
-        // Upload 12 bytes {anchor, pos, lo} via pinned memory
+        // Upload 12 bytes {anchor, pos, lo} + 320 bytes per-layer K/V ring addresses via pinned memory
         {
+            let s = self.slots[slot_idx].as_ref().unwrap();
             let p = self.pinned_io.as_mut_slice();
             p[0..4].copy_from_slice(&(anchor as i32).to_le_bytes());
             p[4..8].copy_from_slice(&(pos as i32).to_le_bytes());
-            p[8..12].copy_from_slice(&(slot_lo as i32).to_le_bytes());
+            p[8..12].copy_from_slice(&(s.lo as i32).to_le_bytes());
+            let rp_base = 1024usize;
+            for l in 0..n_layers {
+                let ko = rp_base + (l * 2 * DF2_MAX_BATCH) * 8;
+                let vo = rp_base + ((l * 2 + 1) * DF2_MAX_BATCH) * 8;
+                p[ko..ko + 8].copy_from_slice(&s.k_ring[l].device_addr().to_le_bytes());
+                p[vo..vo + 8].copy_from_slice(&s.v_ring[l].device_addr().to_le_bytes());
+            }
         }
         self.meta_dev
-            .copy_from_host_async(&self.pinned_io.as_slice()[..12], stream)?;
+            .copy_range_h2d_async(0, &self.pinned_io.as_slice()[..12], stream)?;
+        self.ring_ptrs_dev
+            .copy_range_h2d_async(0, &self.pinned_io.as_slice()[1024..1024 + rp_bytes], stream)?;
 
-        let key = (slot_key, n);
+        let key = (1usize, n);
         if let Some(graph) = self.draft_graphs.get(&key) {
             graph.launch(stream)?;
             self.graph_replays += 1;
         } else {
             stream.sync()?;
             CudaGraphExec::begin_capture(stream)?;
-            let res = self.launch_draft_kernels(slot_idx, n, target_weights, stream);
+            let res = self.launch_draft_kernels(1, n, target_weights, stream);
             if let Err(e) = res {
                 let _ = CudaGraphExec::end_capture(stream);
                 return Err(e);
@@ -1112,8 +1143,9 @@ impl Dflash2Runtime {
         Ok(out)
     }
 
-    /// Pipelined multi-sequence DFlash2 drafting: enqueues all `reqs` (`(slot_idx, anchor, pos, n_drafts)`)
-    /// back-to-back on `stream` with disjoint pinned H2D/D2H staging slices and ONE single `stream.sync()`!
+    /// True batched multi-sequence DFlash2 drafting: combines up to `DF2_MAX_BATCH` (4) active slots
+    /// into ONE `B*8`-row CUDA Graph pass (reading the 447.5 MB DFlash2 + shortlist weights ONCE!)
+    /// with ONE single `stream.sync()`!
     pub fn draft_block_many(
         &mut self,
         reqs: &[(usize, u32, usize, usize)],
@@ -1135,46 +1167,82 @@ impl Dflash2Runtime {
                 stream,
             )?]);
         }
-        // Up to 16 sequences fit cleanly in pinned_io (meta: [0..256], out: [256..768])
+        // Up to 16 sequences fit cleanly in pinned_io (meta: [0..256], out: [512..1024])
         assert!(count <= 16, "draft_block_many supports up to 16 sequences");
 
-        let mut plan: Vec<Option<(usize, usize, u64)>> = Vec::with_capacity(count);
+        // Collect draft-eligible requests: (req_idx, slot_idx, anchor, pos, orig_n, slot_lo)
+        let mut valid: Vec<(usize, usize, u32, usize, usize, i64)> = Vec::with_capacity(count);
+        for (req_idx, &(slot_idx, anchor, pos, n_drafts)) in reqs.iter().enumerate() {
+            let n = n_drafts.min(DF2_MAX_DRAFTS);
+            if n == 0 {
+                continue;
+            }
+            if let Some(s) = self.slots.get(slot_idx).and_then(|o| o.as_ref()) {
+                if s.can_draft(pos) {
+                    valid.push((req_idx, slot_idx, anchor, pos, n, s.lo));
+                }
+            }
+        }
+        if valid.is_empty() {
+            return Ok(vec![Vec::new(); count]);
+        }
+
+        // Pack per-chunk metadata [ci * 64 ..] and per-layer K/V ring pointers [1024 + ci * 512 ..]
+        let n_layers = self.weights.geo.block_count;
+        let rp_bytes = n_layers * 2 * DF2_MAX_BATCH * 8;
+        let n_chunks = valid.len().div_ceil(DF2_MAX_BATCH);
+        let mut chunk_max_n = Vec::with_capacity(n_chunks);
         {
             let slots = &self.slots;
             let p = self.pinned_io.as_mut_slice();
-            for (i, &(slot_idx, anchor, pos, n_drafts)) in reqs.iter().enumerate() {
-                let n = n_drafts.min(DF2_MAX_DRAFTS);
-                let s = match slots.get(slot_idx).and_then(|o| o.as_ref()) {
-                    Some(s) if n > 0 && s.can_draft(pos) => s,
-                    _ => {
-                        plan.push(None);
-                        continue;
+            for (ci, chunk) in valid.chunks(DF2_MAX_BATCH).enumerate() {
+                let mut max_n = 0usize;
+                let base = ci * 64;
+                let rp_base = 1024 + ci * 512;
+                for (bi, &(_, slot_idx, anchor, pos, orig_n, slot_lo)) in chunk.iter().enumerate() {
+                    max_n = max_n.max(orig_n);
+                    let off = base + bi * 12;
+                    p[off..off + 4].copy_from_slice(&(anchor as i32).to_le_bytes());
+                    p[off + 4..off + 8].copy_from_slice(&(pos as i32).to_le_bytes());
+                    p[off + 8..off + 12].copy_from_slice(&(slot_lo as i32).to_le_bytes());
+                    let s = slots[slot_idx].as_ref().unwrap();
+                    for l in 0..n_layers {
+                        let ko = rp_base + (l * 2 * DF2_MAX_BATCH + bi) * 8;
+                        let vo = rp_base + ((l * 2 + 1) * DF2_MAX_BATCH + bi) * 8;
+                        p[ko..ko + 8].copy_from_slice(&s.k_ring[l].device_addr().to_le_bytes());
+                        p[vo..vo + 8].copy_from_slice(&s.v_ring[l].device_addr().to_le_bytes());
                     }
-                };
-                let moff = i * 16;
-                p[moff..moff + 4].copy_from_slice(&(anchor as i32).to_le_bytes());
-                p[moff + 4..moff + 8].copy_from_slice(&(pos as i32).to_le_bytes());
-                p[moff + 8..moff + 12].copy_from_slice(&(s.lo as i32).to_le_bytes());
-                plan.push(Some((slot_idx, n, s.identity_key())));
+                }
+                chunk_max_n.push(max_n);
             }
         }
 
-        for (i, item) in plan.iter().enumerate() {
-            let Some((slot_idx, n, slot_key)) = *item else {
-                continue;
-            };
-            let moff = i * 16;
-            self.meta_dev
-                .copy_from_host_async(&self.pinned_io.as_slice()[moff..moff + 12], stream)?;
+        // Launch ONE slot-agnostic batched CUDA Graph per chunk (1 graph total for B = 2..4!)
+        for (ci, chunk) in valid.chunks(DF2_MAX_BATCH).enumerate() {
+            let b = chunk.len();
+            let max_n = chunk_max_n[ci];
+            let meta_base = ci * 64;
+            let meta_bytes = b * 12;
+            let rp_base = 1024 + ci * 512;
+            self.meta_dev.copy_range_h2d_async(
+                0,
+                &self.pinned_io.as_slice()[meta_base..meta_base + meta_bytes],
+                stream,
+            )?;
+            self.ring_ptrs_dev.copy_range_h2d_async(
+                0,
+                &self.pinned_io.as_slice()[rp_base..rp_base + rp_bytes],
+                stream,
+            )?;
 
-            let key = (slot_key, n);
+            let key = (b, max_n);
             if let Some(graph) = self.draft_graphs.get(&key) {
                 graph.launch(stream)?;
                 self.graph_replays += 1;
             } else {
                 stream.sync()?;
                 CudaGraphExec::begin_capture(stream)?;
-                let res = self.launch_draft_kernels(slot_idx, n, target_weights, stream);
+                let res = self.launch_draft_kernels(b, max_n, target_weights, stream);
                 if let Err(e) = res {
                     let _ = CudaGraphExec::end_capture(stream);
                     return Err(e);
@@ -1185,38 +1253,38 @@ impl Dflash2Runtime {
                 self.graph_captures += 1;
             }
 
-            let out_off = 256 + i * 32;
-            let ids_bytes = n * 4;
+            let out_base = 512 + ci * 128;
+            let ids_bytes = b * max_n * 4;
             self.ids_dev.copy_range_d2h_async(
                 0,
-                &mut self.pinned_io.as_mut_slice()[out_off..out_off + ids_bytes],
+                &mut self.pinned_io.as_mut_slice()[out_base..out_base + ids_bytes],
                 stream,
             )?;
         }
 
-        // Single sync for the entire multi-sequence draft pipeline!
+        // Single sync for the entire batched multi-sequence draft pass!
         stream.sync()?;
 
         let p = self.pinned_io.as_slice();
         let n_vocab = self.weights.n_vocab as i32;
-        let mut results = Vec::with_capacity(count);
-        for (i, item) in plan.iter().enumerate() {
-            let Some((_, n, _)) = *item else {
-                results.push(Vec::new());
-                continue;
-            };
-            let out_off = 256 + i * 32;
-            let mut out = Vec::with_capacity(n);
-            for j in 0..n {
-                let id = i32::from_le_bytes(
-                    p[out_off + j * 4..out_off + (j + 1) * 4].try_into().unwrap(),
-                );
-                if id < 0 || id >= n_vocab {
-                    break;
+        let mut results = vec![Vec::new(); count];
+        for (ci, chunk) in valid.chunks(DF2_MAX_BATCH).enumerate() {
+            let max_n = chunk_max_n[ci];
+            let out_base = 512 + ci * 128;
+            for (bi, &(req_idx, _, _, _, orig_n, _)) in chunk.iter().enumerate() {
+                let row_off = out_base + bi * max_n * 4;
+                let mut out = Vec::with_capacity(orig_n);
+                for j in 0..orig_n {
+                    let id = i32::from_le_bytes(
+                        p[row_off + j * 4..row_off + (j + 1) * 4].try_into().unwrap(),
+                    );
+                    if id < 0 || id >= n_vocab {
+                        break;
+                    }
+                    out.push(id as u32);
                 }
-                out.push(id as u32);
+                results[req_idx] = out;
             }
-            results.push(out);
         }
         Ok(results)
     }

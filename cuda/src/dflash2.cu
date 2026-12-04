@@ -21,6 +21,7 @@ constexpr int kDf2Rank = 256;
 constexpr int kDf2TopK = 16;
 constexpr int kDf2TopChunk = 4096;
 constexpr int kDf2BlocksPerRow = kDf2Width / 32;          // 72
+constexpr int kDf2MaxBatch = 4;
 
 struct __align__(16) SmemQ8_1 {
     int32_t qs[8];
@@ -243,7 +244,7 @@ __global__ void __launch_bounds__(kDf2HeadDim) df2_kv_commit_kernel(
     v_ring[dst_off] = __half_as_ushort(__float2half_rn(vb[((int64_t)r * kDf2KvHeads + head) * kDf2HeadDim + d]));
 }
 
-// ---- 5. Block inputs (row 0 = normed anchor embed, rows 1..7 = mask_vec) + fused L0 attn_norm + Q8_1 ----
+// ---- 5. Batched Block inputs (row 0 = normed anchor embed, rows 1..7 = mask_vec per seq) + fused L0 attn_norm + Q8_1 ----
 __global__ void __launch_bounds__(256) df2_block_inputs_norm_q8_kernel(
     const uint16_t* __restrict__ emb,
     const int32_t* __restrict__ meta,
@@ -258,14 +259,16 @@ __global__ void __launch_bounds__(256) df2_block_inputs_norm_q8_kernel(
 ) {
     __shared__ float red[8];
     __shared__ float sh[kDf2Width];
-    const int t = blockIdx.x;
+    const int row = blockIdx.x;
+    const int b = row >> 3;
+    const int t = row & 7;
     const int tid = threadIdx.x;
-    float* xr = x_out + (int64_t)t * kDf2Width;
-    float* xnr = xn_out + (int64_t)t * kDf2Width;
+    float* xr = x_out + (int64_t)row * kDf2Width;
+    float* xnr = xn_out + (int64_t)row * kDf2Width;
 
     float xv[9];
     if (t == 0) {
-        const int32_t anchor = meta[0];
+        const int32_t anchor = meta[b * 3];
         const uint16_t* e = emb + (int64_t)anchor * kDf2Width;
         float ss = 0.0f;
 #pragma unroll
@@ -307,14 +310,14 @@ __global__ void __launch_bounds__(256) df2_block_inputs_norm_q8_kernel(
 
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    SmemQ8_1* qrow = act_q8_out + (int64_t)t * kDf2BlocksPerRow;
+    SmemQ8_1* qrow = act_q8_out + (int64_t)row * kDf2BlocksPerRow;
     kiln_pdl_launch_dependents();
-    for (int b = warp; b < kDf2BlocksPerRow; b += 8) {
-        warp_quantize_q8_1(sh[b * 32 + lane], lane, &qrow[b]);
+    for (int blk = warp; blk < kDf2BlocksPerRow; blk += 8) {
+        warp_quantize_q8_1(sh[blk * 32 + lane], lane, &qrow[blk]);
     }
 }
 
-// ---- 6. Dynamic 2-tap group-16 causal pre-conv + fused Q8_1 quantization ----
+// ---- 6. Batched Dynamic 2-tap group-16 causal pre-conv + fused Q8_1 quantization ----
 __global__ void __launch_bounds__(256) df2_conv2_pre_q8_kernel(
     const float* __restrict__ z,
     const float* __restrict__ dyn,
@@ -322,10 +325,11 @@ __global__ void __launch_bounds__(256) df2_conv2_pre_q8_kernel(
     SmemQ8_1* __restrict__ act_q8_out
 ) {
     __shared__ float sh[kDf2Width];
-    const int t = blockIdx.x;
+    const int row = blockIdx.x;
+    const int t = row & 7;
     const int tid = threadIdx.x;
-    const float* dr = dyn + (int64_t)t * kDf2Dyn;
-    const float* zr = z + (int64_t)t * kDf2Width;
+    const float* dr = dyn + (int64_t)row * kDf2Dyn;
+    const float* zr = z + (int64_t)row * kDf2Width;
     const float* zp = zr - kDf2Width;
     kiln_pdl_wait();
 
@@ -341,14 +345,14 @@ __global__ void __launch_bounds__(256) df2_conv2_pre_q8_kernel(
 
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    SmemQ8_1* qrow = act_q8_out + (int64_t)t * kDf2BlocksPerRow;
+    SmemQ8_1* qrow = act_q8_out + (int64_t)row * kDf2BlocksPerRow;
     kiln_pdl_launch_dependents();
-    for (int b = warp; b < kDf2BlocksPerRow; b += 8) {
-        warp_quantize_q8_1(sh[b * 32 + lane], lane, &qrow[b]);
+    for (int blk = warp; blk < kDf2BlocksPerRow; blk += 8) {
+        warp_quantize_q8_1(sh[blk * 32 + lane], lane, &qrow[blk]);
     }
 }
 
-// ---- 7. Dynamic 2-tap group-16 causal post-conv + residual add + optional fused RMSNorm + Q8_1 ----
+// ---- 7. Batched Dynamic 2-tap group-16 causal post-conv + residual add + optional fused RMSNorm + Q8_1 ----
 __global__ void __launch_bounds__(256) df2_conv2_post_add_norm_q8_kernel(
     const float* __restrict__ z,
     const float* __restrict__ dyn,
@@ -361,13 +365,14 @@ __global__ void __launch_bounds__(256) df2_conv2_post_add_norm_q8_kernel(
 ) {
     __shared__ float red[8];
     __shared__ float sh[kDf2Width];
-    const int t = blockIdx.x;
+    const int row = blockIdx.x;
+    const int t = row & 7;
     const int tid = threadIdx.x;
-    const float* dr = dyn + (int64_t)t * kDf2Dyn + 2 * kDf2ConvGroups;
+    const float* dr = dyn + (int64_t)row * kDf2Dyn + 2 * kDf2ConvGroups;
     const float* b2 = base + 2 * kDf2Width;
-    const float* zr = z + (int64_t)t * kDf2Width;
+    const float* zr = z + (int64_t)row * kDf2Width;
     const float* zp = zr - kDf2Width;
-    float* xr = x + (int64_t)t * kDf2Width;
+    float* xr = x + (int64_t)row * kDf2Width;
     kiln_pdl_wait();
 
     float xv[9];
@@ -390,7 +395,7 @@ __global__ void __launch_bounds__(256) df2_conv2_post_add_norm_q8_kernel(
     }
 
     const float inv = rsqrtf(block_sum256(ss, red) / (float)kDf2Width + eps);
-    float* xnr = xn_out + (int64_t)t * kDf2Width;
+    float* xnr = xn_out + (int64_t)row * kDf2Width;
 #pragma unroll
     for (int i = 0; i < 9; ++i) {
         const int c = tid + i * 256;
@@ -402,14 +407,14 @@ __global__ void __launch_bounds__(256) df2_conv2_post_add_norm_q8_kernel(
 
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    SmemQ8_1* qrow = act_q8_out + (int64_t)t * kDf2BlocksPerRow;
+    SmemQ8_1* qrow = act_q8_out + (int64_t)row * kDf2BlocksPerRow;
     kiln_pdl_launch_dependents();
-    for (int b = warp; b < kDf2BlocksPerRow; b += 8) {
-        warp_quantize_q8_1(sh[b * 32 + lane], lane, &qrow[b]);
+    for (int blk = warp; blk < kDf2BlocksPerRow; blk += 8) {
+        warp_quantize_q8_1(sh[blk * 32 + lane], lane, &qrow[blk]);
     }
 }
 
-// ---- 8. Block QK per-head RMSNorm + NeoX RoPE + ring KV write ----
+// ---- 8. Batched Block QK per-head RMSNorm + NeoX RoPE + per-slot ring KV write ----
 __global__ void __launch_bounds__(kDf2HeadDim) df2_block_qk_prep_kernel(
     const float* __restrict__ q,
     const float* __restrict__ kb,
@@ -420,13 +425,15 @@ __global__ void __launch_bounds__(kDf2HeadDim) df2_block_qk_prep_kernel(
     const __grid_constant__ Df2RopeFreq rope,
     const int32_t* __restrict__ meta,
     float* __restrict__ q_rot_out,
-    uint16_t* __restrict__ k_ring,
-    uint16_t* __restrict__ v_ring,
+    const uint64_t* __restrict__ k_rings_dev,
+    const uint64_t* __restrict__ v_rings_dev,
     int32_t cap_mask
 ) {
     __shared__ float red[4];
     __shared__ float y_sh[kDf2HeadDim];
-    const int t = blockIdx.x;
+    const int row = blockIdx.x;
+    const int b = row >> 3;
+    const int t = row & 7;
     const int h = blockIdx.y;
     const int d = threadIdx.x;
     const int lane = d & 31;
@@ -435,8 +442,8 @@ __global__ void __launch_bounds__(kDf2HeadDim) df2_block_qk_prep_kernel(
     const int head = is_q ? h : (h - kDf2Heads);
     kiln_pdl_wait();
 
-    const float xv = is_q ? q[((int64_t)t * kDf2Heads + head) * kDf2HeadDim + d]
-                          : kb[((int64_t)t * kDf2KvHeads + head) * kDf2HeadDim + d];
+    const float xv = is_q ? q[((int64_t)row * kDf2Heads + head) * kDf2HeadDim + d]
+                          : kb[((int64_t)row * kDf2KvHeads + head) * kDf2HeadDim + d];
     const float ws = warp_sum(xv * xv);
     if (lane == 0) red[warp] = ws;
     __syncthreads();
@@ -446,20 +453,22 @@ __global__ void __launch_bounds__(kDf2HeadDim) df2_block_qk_prep_kernel(
     __syncthreads();
 
     const int pair = d & 63;
-    const int32_t p = meta[1] + t;
+    const int32_t p = meta[b * 3 + 1] + t;
     float sn = 0.0f, cs = 1.0f;
     __sincosf((float)p * rope.inv[pair], &sn, &cs);
     const float rot = (d < 64) ? (y_sh[pair] * cs - y_sh[pair + 64] * sn)
                                : (y_sh[pair] * sn + y_sh[pair + 64] * cs);
     kiln_pdl_launch_dependents();
     if (is_q) {
-        q_rot_out[((int64_t)t * kDf2Heads + head) * kDf2HeadDim + d] = rot;
+        q_rot_out[((int64_t)row * kDf2Heads + head) * kDf2HeadDim + d] = rot;
         return;
     }
     const int64_t cell = (int64_t)(p & cap_mask);
     const int64_t dst_off = (cell * kDf2KvHeads + head) * kDf2HeadDim + d;
+    uint16_t* k_ring = reinterpret_cast<uint16_t*>(__ldg(k_rings_dev + b));
+    uint16_t* v_ring = reinterpret_cast<uint16_t*>(__ldg(v_rings_dev + b));
     k_ring[dst_off] = __half_as_ushort(__float2half_rn(rot));
-    v_ring[dst_off] = __half_as_ushort(__float2half_rn(vb[((int64_t)t * kDf2KvHeads + head) * kDf2HeadDim + d]));
+    v_ring[dst_off] = __half_as_ushort(__float2half_rn(vb[((int64_t)row * kDf2KvHeads + head) * kDf2HeadDim + d]));
 }
 
 constexpr int kDf2AttnWarps = 16;
@@ -473,13 +482,12 @@ __device__ __forceinline__ float4 load_fp16x4_f32(const uint16_t* ptr) {
     return make_float4(f0.x, f0.y, f1.x, f1.y);
 }
 
-// ---- 9. 16-Warp Split-K Non-causal sliding-window FlashAttention + uint2 FP16x4 + fused sub-warp Q8_1! ----
-// Grid (32 Q heads, 8 block rows) = 256 CTAs x 512 threads (16 warps/CTA, 8.2 KiB SMEM -> 2 CTAs/SM = 1 wave!).
-// Reads pos0=meta[1], lo=meta[2] from device memory -> 100% CUDA-Graph-capturable!
+// ---- 9. Batched 16-Warp Split-K Non-causal sliding-window FlashAttention + uint2 FP16x4 + fused sub-warp Q8_1! ----
+// Grid (32 Q heads, batch * 8 block rows) -> 100% slot-agnostic CUDA-Graph-capturable across B=1..4!
 __global__ void __launch_bounds__(512) df2_block_attn_q8_kernel(
     const float* __restrict__ q_rot,
-    const uint16_t* __restrict__ k_ring,
-    const uint16_t* __restrict__ v_ring,
+    const uint64_t* __restrict__ k_rings_dev,
+    const uint64_t* __restrict__ v_rings_dev,
     const int32_t* __restrict__ meta,
     int32_t cap_mask,
     int32_t window,
@@ -490,13 +498,17 @@ __global__ void __launch_bounds__(512) df2_block_attn_q8_kernel(
     __shared__ float sm_acc[kDf2AttnWarps][kDf2HeadDim];
 
     const int head = blockIdx.x;
-    const int t = blockIdx.y;
+    const int row = blockIdx.y;
+    const int b = row >> 3;
+    const int t = row & 7;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int kv_head = head >> 2; // 32 Q / 8 KV = 4
 
-    const int64_t pos0 = (int64_t)meta[1];
-    const int64_t lo = (int64_t)meta[2];
+    const uint16_t* k_ring = reinterpret_cast<const uint16_t*>(__ldg(k_rings_dev + b));
+    const uint16_t* v_ring = reinterpret_cast<const uint16_t*>(__ldg(v_rings_dev + b));
+    const int64_t pos0 = (int64_t)meta[b * 3 + 1];
+    const int64_t lo = (int64_t)meta[b * 3 + 2];
     const bool block_win = (lo > 0 && (pos0 - lo) < (int64_t)window - 1);
     const int64_t raw_lo = pos0 + t - (int64_t)window + 1;
     const int64_t k_lo = block_win ? lo : (raw_lo > 0 ? raw_lo : 0);
@@ -505,7 +517,7 @@ __global__ void __launch_bounds__(512) df2_block_attn_q8_kernel(
     const float scale = 0.08838834764831845f; // 1 / sqrt(128)
     kiln_pdl_wait();
     const float4 qv_raw = *reinterpret_cast<const float4*>(
-        q_rot + ((int64_t)t * kDf2Heads + head) * kDf2HeadDim + lane * 4);
+        q_rot + ((int64_t)row * kDf2Heads + head) * kDf2HeadDim + lane * 4);
     const float4 qv = make_float4(qv_raw.x * scale, qv_raw.y * scale, qv_raw.z * scale, qv_raw.w * scale);
 
     float m = -INFINITY;
@@ -583,7 +595,7 @@ __global__ void __launch_bounds__(512) df2_block_attn_q8_kernel(
         const int32_t q1 = max(-127, min(127, __float2int_rn(y1 * inv_d))) & 0xFF;
         const int32_t q2 = max(-127, min(127, __float2int_rn(y2 * inv_d))) & 0xFF;
         const int32_t q3 = max(-127, min(127, __float2int_rn(y3 * inv_d))) & 0xFF;
-        SmemQ8_1* dst = out_q8 + (int64_t)t * (kDf2Heads * 4) + head * 4 + (lane >> 3);
+        SmemQ8_1* dst = out_q8 + (int64_t)row * (kDf2Heads * 4) + head * 4 + (lane >> 3);
         const int sub = lane & 7;
         kiln_pdl_launch_dependents();
         dst->qs[sub] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
@@ -591,20 +603,23 @@ __global__ void __launch_bounds__(512) df2_block_attn_q8_kernel(
     }
 }
 
-// ---- 10. Norm draft rows x[1..n_drafts] with dflash2.norm.weight -> hd[n_drafts, 2304] + optional Q8_1 ----
+// ---- 10. Batched Norm draft rows x[b*8 + 1..n_drafts] -> hd[b*n_drafts + d, 2304] + optional Q8_1 ----
 __global__ void __launch_bounds__(256) df2_norm_draft_rows_kernel(
     const float* __restrict__ x,
     const float* __restrict__ norm_w,
     float eps,
+    int32_t n_drafts,
     float* __restrict__ hd_out,
     SmemQ8_1* __restrict__ hd_q8_out
 ) {
     __shared__ float red[8];
     __shared__ float sh[kDf2Width];
-    const int d = blockIdx.x; // 0..n_drafts-1 -> reads x row (1 + d)
+    const int out_r = blockIdx.x;
+    const int b = out_r / n_drafts;
+    const int d = out_r - b * n_drafts;
     const int tid = threadIdx.x;
-    const float* xr = x + (int64_t)(1 + d) * kDf2Width;
-    float* hr = hd_out + (int64_t)d * kDf2Width;
+    const float* xr = x + (int64_t)(b * kDf2Block + 1 + d) * kDf2Width;
+    float* hr = hd_out + (int64_t)out_r * kDf2Width;
     kiln_pdl_wait();
 
     float xv[9];
@@ -627,10 +642,10 @@ __global__ void __launch_bounds__(256) df2_norm_draft_rows_kernel(
         __syncthreads();
         const int warp = tid >> 5;
         const int lane = tid & 31;
-        SmemQ8_1* qrow = hd_q8_out + (int64_t)d * kDf2BlocksPerRow;
+        SmemQ8_1* qrow = hd_q8_out + (int64_t)out_r * kDf2BlocksPerRow;
         kiln_pdl_launch_dependents();
-        for (int b = warp; b < kDf2BlocksPerRow; b += 8) {
-            warp_quantize_q8_1(sh[b * 32 + lane], lane, &qrow[b]);
+        for (int blk = warp; blk < kDf2BlocksPerRow; blk += 8) {
+            warp_quantize_q8_1(sh[blk * 32 + lane], lane, &qrow[blk]);
         }
     }
 }
@@ -860,21 +875,28 @@ __global__ void __launch_bounds__(512) df2_select_kernel(
     __shared__ float sc_sh[kDf2TopK];
     __shared__ int32_t prev_s;
 
+    const int b = blockIdx.x;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const int32_t anchor = meta[b * 3];
+    const int32_t* cand_b = cand + (int64_t)(b * n_drafts) * 2 * kDf2TopK;
+    const float* tail_b = tail_lse ? (tail_lse + (int64_t)(b * n_drafts) * 2) : nullptr;
+    const float* g_b = g + (int64_t)(b * n_drafts) * kDf2Rank;
+    int32_t* ids_b = ids_out + (int64_t)(b * n_drafts);
+    float* conf_b = conf_out + (int64_t)(b * n_drafts);
     kiln_pdl_wait();
 
     for (int d = 0; d < n_drafts; ++d) {
-        const int32_t prev = (d == 0) ? meta[0] : prev_s;
+        const int32_t prev = (d == 0) ? anchor : prev_s;
         if (tid < kDf2Rank) {
             pg[tid] = is_token_id(prev)
-                ? bf16f(__ldg(pred + (int64_t)prev * kDf2Rank + tid)) * g[(int64_t)d * kDf2Rank + tid]
+                ? bf16f(__ldg(pred + (int64_t)prev * kDf2Rank + tid)) * g_b[(int64_t)d * kDf2Rank + tid]
                 : 0.0f;
         }
         __syncthreads();
 
-        const int32_t id = cand[d * 2 * kDf2TopK + warp];
+        const int32_t id = cand_b[d * 2 * kDf2TopK + warp];
         float dot = 0.0f;
         if (is_token_id(id)) {
             const uint4 sv = __ldg(reinterpret_cast<const uint4*>(succ + (int64_t)id * kDf2Rank) + lane);
@@ -891,13 +913,13 @@ __global__ void __launch_bounds__(512) df2_select_kernel(
             dot = warp_sum(dot);
         }
         if (lane == 0) {
-            sc_sh[warp] = __int_as_float(cand[d * 2 * kDf2TopK + kDf2TopK + warp]) + dot;
+            sc_sh[warp] = __int_as_float(cand_b[d * 2 * kDf2TopK + kDf2TopK + warp]) + dot;
         }
         __syncthreads();
 
         if (warp == 0) {
             float bv = lane < kDf2TopK ? sc_sh[lane] : -INFINITY;
-            int32_t bi = lane < kDf2TopK ? cand[d * 2 * kDf2TopK + lane] : 0x7fffffff;
+            int32_t bi = lane < kDf2TopK ? cand_b[d * 2 * kDf2TopK + lane] : 0x7fffffff;
             const float my_sc = bv;
             const bool my_real = is_token_id(bi);
 #pragma unroll
@@ -912,9 +934,9 @@ __global__ void __launch_bounds__(512) df2_select_kernel(
             const float top = softcap_val(bv, cap);
             float m_ref = top;
             float tail_term = 0.0f;
-            if (tail_lse) {
-                const float m_t = tail_lse[2 * d];
-                const float l_t = tail_lse[2 * d + 1];
+            if (tail_b) {
+                const float m_t = tail_b[2 * d];
+                const float l_t = tail_b[2 * d + 1];
                 if (isfinite(m_t) && l_t > 0.0f) {
                     m_ref = fmaxf(top, m_t);
                     tail_term = l_t * __expf(m_t - m_ref);
@@ -922,8 +944,8 @@ __global__ void __launch_bounds__(512) df2_select_kernel(
             }
             const float z16 = warp_sum(my_real ? __expf(softcap_val(my_sc, cap) - m_ref) : 0.0f);
             if (lane == 0) {
-                ids_out[d] = bi;
-                conf_out[d] = is_token_id(bi) ? (__expf(top - m_ref) / (z16 + tail_term)) : 0.0f;
+                ids_b[d] = bi;
+                conf_b[d] = is_token_id(bi) ? (__expf(top - m_ref) / (z16 + tail_term)) : 0.0f;
                 prev_s = bi;
             }
         }
@@ -1017,12 +1039,14 @@ int32_t kiln_dflash2_block_inputs_norm_q8(
     const float* mask_vec,
     const float* l0_attn_norm,
     float df2_eps,
+    int32_t batch,
     float* x_out,
     float* xn_out,
     void* act_q8_out,
     void* stream
 ) {
-    return (int32_t)kiln_launch_pdl(df2_block_inputs_norm_q8_kernel, dim3(kDf2Block), dim3(256), 0, stream,
+    if (batch <= 0 || batch > kDf2MaxBatch) return (int32_t)cudaErrorInvalidValue;
+    return (int32_t)kiln_launch_pdl(df2_block_inputs_norm_q8_kernel, dim3(batch * kDf2Block), dim3(256), 0, stream,
         emb_bf16, meta_dev, embed_norm, target_eps, mask_vec, l0_attn_norm, df2_eps,
         x_out, xn_out, (SmemQ8_1*)act_q8_out);
 }
@@ -1031,10 +1055,12 @@ int32_t kiln_dflash2_conv2_pre_q8(
     const float* z,
     const float* dyn,
     const float* base,
+    int32_t batch,
     void* act_q8_out,
     void* stream
 ) {
-    return (int32_t)kiln_launch_pdl(df2_conv2_pre_q8_kernel, dim3(kDf2Block), dim3(256), 0, stream,
+    if (batch <= 0 || batch > kDf2MaxBatch) return (int32_t)cudaErrorInvalidValue;
+    return (int32_t)kiln_launch_pdl(df2_conv2_pre_q8_kernel, dim3(batch * kDf2Block), dim3(256), 0, stream,
         z, dyn, base, (SmemQ8_1*)act_q8_out);
 }
 
@@ -1045,11 +1071,13 @@ int32_t kiln_dflash2_conv2_post_add_norm_q8(
     float* x,
     const float* norm_w,
     float eps,
+    int32_t batch,
     float* xn_out,
     void* act_q8_out,
     void* stream
 ) {
-    return (int32_t)kiln_launch_pdl(df2_conv2_post_add_norm_q8_kernel, dim3(kDf2Block), dim3(256), 0, stream,
+    if (batch <= 0 || batch > kDf2MaxBatch) return (int32_t)cudaErrorInvalidValue;
+    return (int32_t)kiln_launch_pdl(df2_conv2_post_add_norm_q8_kernel, dim3(batch * kDf2Block), dim3(256), 0, stream,
         z, dyn, base, x, norm_w, eps, xn_out, (SmemQ8_1*)act_q8_out);
 }
 
@@ -1062,45 +1090,50 @@ int32_t kiln_dflash2_block_qk_prep(
     float eps,
     float rope_base,
     const int32_t* meta_dev,
+    int32_t batch,
     float* q_rot_out,
-    uint16_t* k_ring,
-    uint16_t* v_ring,
+    const uint64_t* k_rings_dev,
+    const uint64_t* v_rings_dev,
     int32_t cap,
     void* stream
 ) {
-    dim3 grid(kDf2Block, kDf2Heads + kDf2KvHeads);
+    if (batch <= 0 || batch > kDf2MaxBatch) return (int32_t)cudaErrorInvalidValue;
+    dim3 grid(batch * kDf2Block, kDf2Heads + kDf2KvHeads);
     return (int32_t)kiln_launch_pdl(df2_block_qk_prep_kernel, grid, dim3(kDf2HeadDim), 0, stream,
         q, kb, vb, q_norm, k_norm, eps, make_df2_rope(rope_base), meta_dev,
-        q_rot_out, k_ring, v_ring, cap - 1);
+        q_rot_out, k_rings_dev, v_rings_dev, cap - 1);
 }
 
 int32_t kiln_dflash2_block_attn_q8(
     const float* q_rot,
-    const uint16_t* k_ring,
-    const uint16_t* v_ring,
+    const uint64_t* k_rings_dev,
+    const uint64_t* v_rings_dev,
     const int32_t* meta_dev,
+    int32_t batch,
     int32_t cap,
     int32_t window,
     void* out_q8,
     void* stream
 ) {
-    dim3 grid(kDf2Heads, kDf2Block);
+    if (batch <= 0 || batch > kDf2MaxBatch) return (int32_t)cudaErrorInvalidValue;
+    dim3 grid(kDf2Heads, batch * kDf2Block);
     return (int32_t)kiln_launch_pdl(df2_block_attn_q8_kernel, grid, dim3(kDf2AttnWarps * 32), 0, stream,
-        q_rot, k_ring, v_ring, meta_dev, cap - 1, window, (SmemQ8_1*)out_q8);
+        q_rot, k_rings_dev, v_rings_dev, meta_dev, cap - 1, window, (SmemQ8_1*)out_q8);
 }
 
 int32_t kiln_dflash2_norm_draft_rows(
     const float* x,
     const float* norm_w,
     float eps,
+    int32_t batch,
     int32_t n_drafts,
     float* hd_out,
     void* hd_q8_out,
     void* stream
 ) {
-    if (n_drafts <= 0) return 0;
-    return (int32_t)kiln_launch_pdl(df2_norm_draft_rows_kernel, dim3(n_drafts), dim3(256), 0, stream,
-        x, norm_w, eps, hd_out, (SmemQ8_1*)hd_q8_out);
+    if (batch <= 0 || batch > kDf2MaxBatch || n_drafts <= 0) return 0;
+    return (int32_t)kiln_launch_pdl(df2_norm_draft_rows_kernel, dim3(batch * n_drafts), dim3(256), 0, stream,
+        x, norm_w, eps, n_drafts, hd_out, (SmemQ8_1*)hd_q8_out);
 }
 
 int32_t kiln_dflash2_top16(
@@ -1134,14 +1167,15 @@ int32_t kiln_dflash2_select(
     const float* g,
     const uint16_t* pred,
     const uint16_t* succ,
+    int32_t batch,
     int32_t n_drafts,
     float cap,
     int32_t* ids_out,
     float* conf_out,
     void* stream
 ) {
-    if (n_drafts <= 0) return 0;
-    return (int32_t)kiln_launch_pdl(df2_select_kernel, dim3(1), dim3(512), 0, stream,
+    if (batch <= 0 || batch > kDf2MaxBatch || n_drafts <= 0) return 0;
+    return (int32_t)kiln_launch_pdl(df2_select_kernel, dim3(batch), dim3(512), 0, stream,
         meta_dev, cand, tail_lse, g, pred, succ, n_drafts, cap, ids_out, conf_out);
 }
 

@@ -121,7 +121,7 @@ pub enum EngineEvent {
     },
 }
 
-const MAX_WARM_SESSIONS: usize = 4;
+const MAX_WARM_SESSIONS: usize = 6;
 const PREFILL_SLICE_TOKENS: usize = 128;
 const PREFILL_SLICE_TOKENS_SOLO: usize = 3584;
 const DF2_PREFILL_TAIL_TOKENS: usize = 512;
@@ -1142,12 +1142,12 @@ impl KilnEngine {
             keep: false,
         };
 
-        // Build prefill checkpoints so long prompts (>= 128 tok) snapshot an immutable CoW prefix
-        // at `prompt_tokens - 1` (and optional `sys_end` >= 256) for instant ~15 ms repeat/shared-system TTFT!
+        // Build prefill checkpoints so prompts (>= 32 tok) snapshot an immutable CoW prefix
+        // at `prompt_tokens - 1` (and optional `sys_end` >= 256) for instant repeat / burst-prefix TTFT!
         let new_prompt_slice = &prompt_ids[prefill_start..];
-        let want_prefix_snap = prompt_tokens >= 128
-            && new_prompt_slice.len() >= 64
-            && self.active_turns.load(Ordering::Relaxed) <= 2;
+        let want_prefix_snap = prompt_tokens >= 32
+            && new_prompt_slice.len() >= 16
+            && self.active_turns.load(Ordering::Relaxed) <= 4;
         let mut checkpoints: Vec<(usize, bool)> = Vec::with_capacity(3);
         if want_prefix_snap {
             let sys_tok = self.tokenizer.special_token_id("<|message_system|>");
@@ -1217,7 +1217,8 @@ impl KilnEngine {
                 } else {
                     rem.min(slice_cap)
                 };
-                let is_final_slice = is_final_ckpt && (seg_off + take == seg_slice.len());
+                let is_last_slice_of_ckpt = seg_off + take == seg_slice.len();
+                let is_final_slice = is_final_ckpt && is_last_slice_of_ckpt;
                 let slice_toks = &seg_slice[seg_off..seg_off + take];
                 let slice_pos0 = cur_pf_pos + seg_off;
                 let reset_df2 = slice_pos0 == 0;
@@ -1227,69 +1228,140 @@ impl KilnEngine {
 
                 tokio::task::block_in_place(|| -> Result<()> {
                     let mut gpu = self.gpu.lock();
-                    let res2_ids = page_ids.clone();
-                    let GpuRuntime {
-                        ref mut exec,
-                        ref mut arena,
-                        ref mut micro_pool,
-                        ref overlay_dev_tables,
-                        ref mut dflash2,
-                        ..
-                    } = *gpu;
-                    if reset_df2 {
-                        if let Some(df) = dflash2.as_mut() {
-                            df.reset_slot(micro_idx);
-                        }
-                    }
-                    let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
-                        .get(&overlay_id)
-                        .map(|v| v.iter().collect());
-                    let df_arg = if need_df2_this_slice {
-                        dflash2.as_mut().map(|df| (df, micro_idx))
-                    } else {
-                        None
-                    };
-                    if is_final_slice && slice_toks.len() == 1 {
-                        // Fast 1-token CUDA-Graph final prefill step (6ms + 4B D2H instead of 25ms ungraphed + 800 KiB D2H!)
-                        let ts1 = Instant::now();
-                        let tok_out = exec.decode_step_sampled_graph(
-                            slice_toks[0],
-                            slice_pos0,
-                            &mut micro_pool[micro_idx],
-                            arena,
-                            &page_ids,
-                            &res2_ids,
-                            &page_encs,
-                            ov_refs.as_deref(),
-                            req.loop_mode,
-                            req.temperature,
-                            df_arg,
-                        )?;
-                        ms_step1 += ts1.elapsed().as_secs_f64() * 1000.0;
-                        next_ready_id = Some(tok_out);
-                    } else {
-                        let tpf = Instant::now();
-                        let maybe_logits = exec.forward_chunk(
-                            slice_toks,
-                            slice_pos0,
-                            &mut micro_pool[micro_idx],
-                            arena,
-                            &page_ids,
-                            &res2_ids,
-                            &page_encs,
-                            ov_refs.as_deref(),
-                            req.loop_mode,
-                            is_final_slice,
-                            df_arg,
-                        )?;
-                        ms_pf_gpu += tpf.elapsed().as_secs_f64() * 1000.0;
-                        if let Some(logits) = maybe_logits {
-                            if greedy || self.active_turns.load(Ordering::Relaxed) >= 2 {
-                                next_ready_id = Some(sample_token(&logits, req.temperature));
-                            } else {
-                                cur_logits = Some(logits);
+                    {
+                        let res2_ids = page_ids.clone();
+                        let GpuRuntime {
+                            ref mut exec,
+                            ref mut arena,
+                            ref mut micro_pool,
+                            ref overlay_dev_tables,
+                            ref mut dflash2,
+                            ..
+                        } = *gpu;
+                        if reset_df2 {
+                            if let Some(df) = dflash2.as_mut() {
+                                df.reset_slot(micro_idx);
                             }
                         }
+                        let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
+                            .get(&overlay_id)
+                            .map(|v| v.iter().collect());
+                        let df_arg = if need_df2_this_slice {
+                            dflash2.as_mut().map(|df| (df, micro_idx))
+                        } else {
+                            None
+                        };
+                        if is_final_slice && slice_toks.len() == 1 {
+                            // Fast 1-token CUDA-Graph final prefill step (6ms + 4B D2H instead of 25ms ungraphed + 800 KiB D2H!)
+                            let ts1 = Instant::now();
+                            let tok_out = exec.decode_step_sampled_graph(
+                                slice_toks[0],
+                                slice_pos0,
+                                &mut micro_pool[micro_idx],
+                                arena,
+                                &page_ids,
+                                &res2_ids,
+                                &page_encs,
+                                ov_refs.as_deref(),
+                                req.loop_mode,
+                                req.temperature,
+                                df_arg,
+                            )?;
+                            ms_step1 += ts1.elapsed().as_secs_f64() * 1000.0;
+                            next_ready_id = Some(tok_out);
+                        } else {
+                            let tpf = Instant::now();
+                            let maybe_logits = exec.forward_chunk(
+                                slice_toks,
+                                slice_pos0,
+                                &mut micro_pool[micro_idx],
+                                arena,
+                                &page_ids,
+                                &res2_ids,
+                                &page_encs,
+                                ov_refs.as_deref(),
+                                req.loop_mode,
+                                is_final_slice,
+                                df_arg,
+                            )?;
+                            ms_pf_gpu += tpf.elapsed().as_secs_f64() * 1000.0;
+                            if let Some(logits) = maybe_logits {
+                                if greedy || self.active_turns.load(Ordering::Relaxed) >= 2 {
+                                    next_ready_id = Some(sample_token(&logits, req.temperature));
+                                } else {
+                                    cur_logits = Some(logits);
+                                }
+                            }
+                        }
+                    }
+
+                    // Atomically publish CoW prefix snapshot BEFORE releasing `gpu.lock()` so concurrent
+                    // sibling requests queued on `gpu.lock()` immediately hit this prefix without re-prefilling!
+                    if is_last_slice_of_ckpt
+                        && do_snapshot
+                        && self.active_turns.load(Ordering::Relaxed) <= 4
+                        && self.kv.telemetry().active_slots + 2 <= self.max_active_slots
+                    {
+                        let tsn = Instant::now();
+                        let pfx_tokens = prompt_ids[..ckpt_end].to_vec();
+                        let pfx_key = format!("__pfx__:{}:{:016x}", ckpt_end, fnv1a_tokens(&pfx_tokens));
+                        if !gpu
+                            .warm_sessions
+                            .iter()
+                            .any(|(k, c)| k == &pfx_key && c.overlay_id == overlay_id)
+                        {
+                            while gpu.warm_sessions.len() >= MAX_WARM_SESSIONS {
+                                if let Some(evict_idx) = gpu
+                                    .warm_sessions
+                                    .iter()
+                                    .position(|(k, _)| k.starts_with("__pfx__:") || k == "__auto__")
+                                    .or(Some(0))
+                                {
+                                    if let Some((_, old)) = gpu.warm_sessions.remove(evict_idx) {
+                                        if old.slot_id != slot_id {
+                                            let _ = self.kv.free_slot(old.slot_id);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Ok(snap_slot) = self.kv.fork_slot(slot_id) {
+                                let snap_id = snap_slot.id();
+                                let snap_micro = snap_slot.micro_state_id.as_u32() as usize;
+                                let GpuRuntime {
+                                    ref exec,
+                                    ref mut micro_pool,
+                                    ref mut dflash2,
+                                    ..
+                                } = *gpu;
+                                if snap_micro < micro_pool.len()
+                                    && micro_idx < micro_pool.len()
+                                    && snap_micro != micro_idx
+                                {
+                                    let (src_m, dst_m) = if micro_idx < snap_micro {
+                                        let (a, b) = micro_pool.split_at_mut(snap_micro);
+                                        (&a[micro_idx], &mut b[0])
+                                    } else {
+                                        let (a, b) = micro_pool.split_at_mut(micro_idx);
+                                        (&b[0], &mut a[snap_micro])
+                                    };
+                                    src_m.copy_into(dst_m, &exec.stream)?;
+                                }
+                                if let Some(df) = dflash2.as_mut() {
+                                    df.copy_slot(micro_idx, snap_micro, &exec.stream)?;
+                                }
+                                gpu.warm_sessions.push_back((
+                                    pfx_key,
+                                    CachedSession {
+                                        slot_id: snap_id,
+                                        micro_idx: snap_micro,
+                                        overlay_id,
+                                        tokens: pfx_tokens,
+                                        is_background: req.priority == TurnPriority::Background,
+                                    },
+                                ));
+                            }
+                        }
+                        ms_snap += tsn.elapsed().as_secs_f64() * 1000.0;
                     }
                     Ok(())
                 })?;
@@ -1301,71 +1373,6 @@ impl KilnEngine {
                 }
             }
             cur_pf_pos = ckpt_end;
-
-            if do_snapshot
-                && self.active_turns.load(Ordering::Relaxed) <= 2
-                && self.kv.telemetry().active_slots + 1 <= self.max_active_slots.saturating_sub(1)
-            {
-                let tsn = Instant::now();
-                let pfx_tokens = prompt_ids[..ckpt_end].to_vec();
-                let pfx_key = format!("__pfx__:{}:{:016x}", ckpt_end, fnv1a_tokens(&pfx_tokens));
-                tokio::task::block_in_place(|| -> Result<()> {
-                    let mut gpu = self.gpu.lock();
-                    if gpu.warm_sessions.iter().any(|(k, c)| k == &pfx_key && c.overlay_id == overlay_id) {
-                        return Ok(());
-                    }
-                    // Keep total warm_sessions + prefix snapshots <= MAX_WARM_SESSIONS (4)
-                    while gpu.warm_sessions.len() >= MAX_WARM_SESSIONS {
-                        if let Some(evict_idx) = gpu
-                            .warm_sessions
-                            .iter()
-                            .position(|(k, _)| k.starts_with("__pfx__:") || k == "__auto__")
-                            .or(Some(0))
-                        {
-                            if let Some((_, old)) = gpu.warm_sessions.remove(evict_idx) {
-                                if old.slot_id != slot_id {
-                                    let _ = self.kv.free_slot(old.slot_id);
-                                }
-                            }
-                        }
-                    }
-                    if let Ok(snap_slot) = self.kv.fork_slot(slot_id) {
-                        let snap_id = snap_slot.id();
-                        let snap_micro = snap_slot.micro_state_id.as_u32() as usize;
-                        let GpuRuntime {
-                            ref exec,
-                            ref mut micro_pool,
-                            ref mut dflash2,
-                            ..
-                        } = *gpu;
-                        if snap_micro < micro_pool.len() && micro_idx < micro_pool.len() && snap_micro != micro_idx {
-                            let (src_m, dst_m) = if micro_idx < snap_micro {
-                                let (a, b) = micro_pool.split_at_mut(snap_micro);
-                                (&a[micro_idx], &mut b[0])
-                            } else {
-                                let (a, b) = micro_pool.split_at_mut(micro_idx);
-                                (&b[0], &mut a[snap_micro])
-                            };
-                            src_m.copy_into(dst_m, &exec.stream)?;
-                        }
-                        if let Some(df) = dflash2.as_mut() {
-                            df.copy_slot(micro_idx, snap_micro, &exec.stream)?;
-                        }
-                        gpu.warm_sessions.push_back((
-                            pfx_key,
-                            CachedSession {
-                                slot_id: snap_id,
-                                micro_idx: snap_micro,
-                                overlay_id,
-                                tokens: pfx_tokens,
-                                is_background: req.priority == TurnPriority::Background,
-                            },
-                        ));
-                    }
-                    Ok(())
-                })?;
-                ms_snap += tsn.elapsed().as_secs_f64() * 1000.0;
-            }
         }
         drop(_pf_guard);
         if prof_ttft {
