@@ -49,6 +49,14 @@ pub const TIER1_KERNEL_NAMES: &[&str] = &[
     "sandbox_shell",
 ];
 
+/// Subset of Tier-1 kernel syscalls that mutate state or execute arbitrary code;
+/// refused when `TirSessionConfig::readonly_only` is set (`X-Kiln-Tir-Policy: readonly`).
+pub const TIER1_MUTATING_NAMES: &[&str] = &[
+    "sandbox_patch",
+    "sandbox_test",
+    "sandbox_shell",
+];
+
 /// Outer harness (Hermes/Modesty) tools eligible for transparent strictly-read-only interception.
 pub const INTERCEPT_CANDIDATE_TOOLS: &[&str] = &[
     "read_file",
@@ -211,6 +219,10 @@ pub struct TirSessionConfig {
     pub max_fork_tokens: usize,
     pub fork_depth: usize,
     pub max_tir_calls: usize,
+    /// When true (`X-Kiln-Tir-Policy: readonly`), refuse mutating / code-exec
+    /// Tier-1 syscalls (`sandbox_patch`, `sandbox_test`, `sandbox_shell`) while
+    /// still permitting read-only Tier-0 and Tier-1 introspection tools.
+    pub readonly_only: bool,
 }
 
 impl Default for TirSessionConfig {
@@ -233,6 +245,7 @@ impl Default for TirSessionConfig {
             max_fork_tokens: 1536,
             fork_depth: 0,
             max_tir_calls: 24,
+            readonly_only: false,
         }
     }
 }
@@ -807,6 +820,14 @@ impl TirSessionFsm {
                         .to_string(),
                 };
             }
+            if self.config.readonly_only && TIER1_MUTATING_NAMES.contains(&name) {
+                return TirDispatchDecision::RefusedTier1 {
+                    tool_name: call.name.clone(),
+                    reason: format!(
+                        "Tier-1 mutating tool '{name}' refused under X-Kiln-Tir-Policy: readonly"
+                    ),
+                };
+            }
             if name == "fork_think" {
                 if !self.config.fork_allowed() {
                     return TirDispatchDecision::RefusedTier1 {
@@ -1375,4 +1396,50 @@ fn sanitize_inline(s: &str, max_chars: usize) -> String {
 
 fn estimate_tokens(text: &str) -> usize {
     text.len().div_ceil(4)
+}
+
+#[cfg(test)]
+mod readonly_policy_tests {
+    use super::*;
+
+    #[test]
+    fn readonly_policy_blocks_mutating_tier1_and_allows_readonly() {
+        let fsm = TirSessionFsm::new(TirSessionConfig {
+            mode: TirMode::KernelMerge,
+            tier1_authorized: true,
+            readonly_only: true,
+            ..TirSessionConfig::default()
+        });
+        for blocked in ["sandbox_patch", "sandbox_shell", "sandbox_test"] {
+            let call = ToolCall {
+                name: blocked.into(),
+                arguments: json!({"cmd": "ls"}),
+                raw_payload: "{}".into(),
+            };
+            let dec = fsm.decide(&call);
+            assert!(
+                matches!(dec, TirDispatchDecision::RefusedTier1 { .. }),
+                "{blocked} should be refused in readonly mode, got {dec:?}"
+            );
+        }
+        // Read-only Tier-1 and Tier-0 tools still pass.
+        let ro_call = ToolCall {
+            name: "fs_inspect".into(),
+            arguments: json!({"op": "list", "path": "."}),
+            raw_payload: "{}".into(),
+        };
+        assert!(matches!(
+            fsm.decide(&ro_call),
+            TirDispatchDecision::InterceptTier1 { .. }
+        ));
+        let fork_call = ToolCall {
+            name: "fork_think".into(),
+            arguments: json!({"tasks": ["option A", "option B"]}),
+            raw_payload: "{}".into(),
+        };
+        assert!(matches!(
+            fsm.decide(&fork_call),
+            TirDispatchDecision::ForkThink { .. }
+        ));
+    }
 }

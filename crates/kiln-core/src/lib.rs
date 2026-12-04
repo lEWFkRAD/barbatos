@@ -10,5 +10,5 @@ pub use executor::{
     sample_token, BatchDecodeItem, Inkling2Executor, LoopScheduleMode,
     MicroSlotTables, PagedKvArenaGpu, SlotMicroGpu, MAX_BATCH_DECODE, MAX_EXEC_ROWS,
 };
-pub use runtime::{ChatTurnRequest, EngineConfig, EngineEvent, KilnEngine};
+pub use runtime::{ChatTurnRequest, EngineConfig, EngineEvent, KilnEngine, TurnPriority};
 pub use weights::{Inkling2Weights, LayerWeights, LoopCtrlWeights};
