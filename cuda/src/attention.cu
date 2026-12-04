@@ -1,4 +1,5 @@
 #include "kiln_cuda.h"
+#include "kiln_pdl.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -288,6 +289,7 @@ __global__ void __launch_bounds__(512) swa_attn_f32_kernel(
     const int cap_mask = swa_cap - 1;
     const bool pow2_cap = (swa_cap & cap_mask) == 0;
     const float scale = rsqrtf((float)KILN_HEAD_DIM);
+    kiln_pdl_wait();
 
     const float4 qv_raw = *reinterpret_cast<const float4*>(q + ((size_t)row * KILN_Q_HEADS + h) * KILN_HEAD_DIM + lane * 4);
     const float4 qv = make_float4(qv_raw.x * scale, qv_raw.y * scale, qv_raw.z * scale, qv_raw.w * scale);
@@ -358,6 +360,7 @@ __global__ void __launch_bounds__(512) swa_attn_f32_kernel(
         const float inv_l = 1.0f / lg;
         const size_t goff = ((size_t)row * KILN_Q_HEADS + h) * KILN_HEAD_DIM + lane * 4;
         const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
+        kiln_pdl_launch_dependents();
         store_attn_head_out(
             row, h, lane,
             (o0 * inv_l) * sigmoidf_(gv.x),
@@ -408,6 +411,7 @@ __global__ void __launch_bounds__(512) paged_full_attn_f32_kernel(
 
     const int pr = pos[row];
     const float scale = rsqrtf((float)KILN_HEAD_DIM);
+    kiln_pdl_wait();
 
     const float4 qv_raw = *reinterpret_cast<const float4*>(q + ((size_t)row * KILN_Q_HEADS + h) * KILN_HEAD_DIM + lane * 4);
     const float4 qv = make_float4(qv_raw.x * scale, qv_raw.y * scale, qv_raw.z * scale, qv_raw.w * scale);
@@ -515,6 +519,7 @@ __global__ void __launch_bounds__(512) paged_full_attn_f32_kernel(
         const float inv_l = 1.0f / lg;
         const size_t goff = ((size_t)row * KILN_Q_HEADS + h) * KILN_HEAD_DIM + lane * 4;
         const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
+        kiln_pdl_launch_dependents();
         store_attn_head_out(
             row, h, lane,
             (o0 * inv_l) * sigmoidf_(gv.x),
@@ -560,6 +565,7 @@ __global__ void __launch_bounds__(64) swa_attn_splitk_part_kernel(
     const int cap_mask = swa_cap - 1;
     const bool pow2_cap = (swa_cap & cap_mask) == 0;
     const float scale = rsqrtf((float)KILN_HEAD_DIM);
+    kiln_pdl_wait();
 
     const float4 qv_raw = *reinterpret_cast<const float4*>(q + (size_t)h * KILN_HEAD_DIM + lane * 4);
     const float4 qv = make_float4(qv_raw.x * scale, qv_raw.y * scale, qv_raw.z * scale, qv_raw.w * scale);
@@ -623,6 +629,7 @@ __global__ void __launch_bounds__(64) swa_attn_splitk_part_kernel(
             }
         }
         float* dst = splitk_buf + (size_t)(h * kSplitKBlocks + sp) * kSplitKStride;
+        kiln_pdl_launch_dependents();
         *reinterpret_cast<float4*>(dst + lane * 4) = make_float4(o0, o1, o2, o3);
         if (lane == 0) { dst[KILN_HEAD_DIM] = mg; dst[KILN_HEAD_DIM + 1] = lg; }
     }
@@ -657,6 +664,7 @@ __global__ void __launch_bounds__(64) paged_full_attn_splitk_part_kernel(
 
     const int pr = pos[0];
     const float scale = rsqrtf((float)KILN_HEAD_DIM);
+    kiln_pdl_wait();
     const float4 qv_raw = *reinterpret_cast<const float4*>(q + (size_t)h * KILN_HEAD_DIM + lane * 4);
     const float4 qv = make_float4(qv_raw.x * scale, qv_raw.y * scale, qv_raw.z * scale, qv_raw.w * scale);
     const float* r_ptr = r + (size_t)h * KILN_REL_LEN;
@@ -758,6 +766,7 @@ __global__ void __launch_bounds__(64) paged_full_attn_splitk_part_kernel(
             }
         }
         float* dst = splitk_buf + (size_t)(h * kSplitKBlocks + sp) * kSplitKStride;
+        kiln_pdl_launch_dependents();
         *reinterpret_cast<float4*>(dst + lane * 4) = make_float4(o0, o1, o2, o3);
         if (lane == 0) { dst[KILN_HEAD_DIM] = mg; dst[KILN_HEAD_DIM + 1] = lg; }
     }
@@ -773,6 +782,8 @@ __global__ void __launch_bounds__(32) attn_splitk_merge_kernel(
     const int h = blockIdx.x;
     const int lane = threadIdx.x;
     const float* base = splitk_buf + (size_t)(h * kSplitKBlocks) * kSplitKStride;
+    const float4 gv = *reinterpret_cast<const float4*>(gate + (size_t)h * KILN_HEAD_DIM + lane * 4);
+    kiln_pdl_wait();
 
     float ms[kSplitKBlocks], ls[kSplitKBlocks];
     float mg = -INFINITY;
@@ -796,7 +807,7 @@ __global__ void __launch_bounds__(32) attn_splitk_merge_kernel(
         }
     }
     const float inv_l = 1.0f / lg;
-    const float4 gv = *reinterpret_cast<const float4*>(gate + (size_t)h * KILN_HEAD_DIM + lane * 4);
+    kiln_pdl_launch_dependents();
     store_attn_head_out(
         0, h, lane,
         (o0 * inv_l) * sigmoidf_(gv.x),
@@ -851,6 +862,7 @@ __global__ void __launch_bounds__(512, 2) swa_attn_gqa3_f32_kernel(
     const int cap_mask = swa_cap - 1;
     const bool pow2_cap = (swa_cap & cap_mask) == 0;
     const float scale = rsqrtf((float)KILN_HEAD_DIM);
+    kiln_pdl_wait();
 
     const int h0 = g * 3;
     const float4 q0r = *reinterpret_cast<const float4*>(q + ((size_t)row * KILN_Q_HEADS + h0 + 0) * KILN_HEAD_DIM + lane * 4);
@@ -953,6 +965,7 @@ __global__ void __launch_bounds__(512, 2) swa_attn_gqa3_f32_kernel(
                 }
             }
             if constexpr (SPLIT_K > 1) {
+                if (qi == 2) kiln_pdl_launch_dependents();
                 float* dst = splitk_buf + (size_t)(((size_t)row * KILN_Q_HEADS + h) * SPLIT_K + sp) * kSplitKStride;
                 *reinterpret_cast<float4*>(dst + lane * 4) = make_float4(o0, o1, o2, o3);
                 if (lane == 0) { dst[KILN_HEAD_DIM] = mg; dst[KILN_HEAD_DIM + 1] = lg; }
@@ -960,6 +973,7 @@ __global__ void __launch_bounds__(512, 2) swa_attn_gqa3_f32_kernel(
                 const float inv_l = 1.0f / lg;
                 const size_t goff = ((size_t)row * KILN_Q_HEADS + h) * KILN_HEAD_DIM + lane * 4;
                 const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
+                if (qi == 2) kiln_pdl_launch_dependents();
                 store_attn_head_out(
                     row, h, lane,
                     (o0 * inv_l) * sigmoidf_(gv.x), (o1 * inv_l) * sigmoidf_(gv.y),
@@ -1012,6 +1026,7 @@ __global__ void __launch_bounds__(512) paged_full_attn_gqa3_f32_kernel(
 
     const int pr = pos[row];
     const float scale = rsqrtf((float)KILN_HEAD_DIM);
+    kiln_pdl_wait();
     const int h0 = g * 3;
     const float4 q0r = *reinterpret_cast<const float4*>(q + ((size_t)row * KILN_Q_HEADS + h0 + 0) * KILN_HEAD_DIM + lane * 4);
     const float4 q1r = *reinterpret_cast<const float4*>(q + ((size_t)row * KILN_Q_HEADS + h0 + 1) * KILN_HEAD_DIM + lane * 4);
@@ -1147,6 +1162,7 @@ __global__ void __launch_bounds__(512) paged_full_attn_gqa3_f32_kernel(
                 }
             }
             if constexpr (SPLIT_K > 1) {
+                if (qi == 2) kiln_pdl_launch_dependents();
                 float* dst = splitk_buf + (size_t)(((size_t)row * KILN_Q_HEADS + h) * SPLIT_K + sp) * kSplitKStride;
                 *reinterpret_cast<float4*>(dst + lane * 4) = make_float4(o0, o1, o2, o3);
                 if (lane == 0) { dst[KILN_HEAD_DIM] = mg; dst[KILN_HEAD_DIM + 1] = lg; }
@@ -1154,6 +1170,7 @@ __global__ void __launch_bounds__(512) paged_full_attn_gqa3_f32_kernel(
                 const float inv_l = 1.0f / lg;
                 const size_t goff = ((size_t)row * KILN_Q_HEADS + h) * KILN_HEAD_DIM + lane * 4;
                 const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
+                if (qi == 2) kiln_pdl_launch_dependents();
                 store_attn_head_out(
                     row, h, lane,
                     (o0 * inv_l) * sigmoidf_(gv.x), (o1 * inv_l) * sigmoidf_(gv.y),
@@ -1177,6 +1194,9 @@ __global__ void __launch_bounds__(32) attn_gqa_splitk_merge_kernel(
     const int h = blockIdx.y;
     const int lane = threadIdx.x;
     const float* base = splitk_buf + (size_t)((size_t)row * KILN_Q_HEADS + h) * SPLIT_K * kSplitKStride;
+    const size_t goff = ((size_t)row * KILN_Q_HEADS + h) * KILN_HEAD_DIM + lane * 4;
+    const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
+    kiln_pdl_wait();
 
     float ms[SPLIT_K], ls[SPLIT_K];
     float mg = -INFINITY;
@@ -1200,8 +1220,7 @@ __global__ void __launch_bounds__(32) attn_gqa_splitk_merge_kernel(
         }
     }
     const float inv_l = 1.0f / lg;
-    const size_t goff = ((size_t)row * KILN_Q_HEADS + h) * KILN_HEAD_DIM + lane * 4;
-    const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
+    kiln_pdl_launch_dependents();
     store_attn_head_out(
         row, h, lane,
         (o0 * inv_l) * sigmoidf_(gv.x), (o1 * inv_l) * sigmoidf_(gv.y),
@@ -1699,25 +1718,22 @@ int32_t kiln_swa_attn_f32(
     if (rows <= 0) return 0;
     if (rows == 1 && splitk_scratch != nullptr) {
         dim3 g1(kSplitKBlocks, KILN_Q_HEADS);
-        swa_attn_splitk_part_kernel<<<g1, 64, 0, (cudaStream_t)stream>>>(
+        cudaError_t err = kiln_launch_pdl(swa_attn_splitk_part_kernel, g1, dim3(64), 0, stream,
             q, r, sink, rel_table, k_ring_fp8, v_ring_fp8, pos, swa_cap, window, splitk_scratch);
-        cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) return (int32_t)err;
-        attn_splitk_merge_kernel<<<KILN_Q_HEADS, 32, 0, (cudaStream_t)stream>>>(
+        return (int32_t)kiln_launch_pdl(attn_splitk_merge_kernel, dim3(KILN_Q_HEADS), dim3(32), 0, stream,
             splitk_scratch, gate, out, (SmemQ8_1*)out_q8_1);
-        return (int32_t)cudaGetLastError();
     }
     if (rows >= 2 && rows <= 32 && splitk_scratch != nullptr) {
         dim3 g1(rows, KILN_KV_HEADS, kGqaSplitK);
-        swa_attn_gqa3_f32_kernel<kGqaSplitK><<<g1, kAttnWarps * 32, 0, (cudaStream_t)stream>>>(
-            q, r, sink, gate, rel_table, k_ring_fp8, v_ring_fp8, nullptr, nullptr, nullptr,
-            pos, swa_cap, window, nullptr, nullptr, splitk_scratch);
-        cudaError_t err = cudaGetLastError();
+        cudaError_t err = kiln_launch_pdl(swa_attn_gqa3_f32_kernel<kGqaSplitK>, g1, dim3(kAttnWarps * 32), 0, stream,
+            q, r, sink, gate, rel_table, k_ring_fp8, v_ring_fp8,
+            (const uint64_t*)nullptr, (const uint64_t*)nullptr, (const int32_t*)nullptr,
+            pos, swa_cap, window, (float*)nullptr, (SmemQ8_1*)nullptr, splitk_scratch);
         if (err != cudaSuccess) return (int32_t)err;
         dim3 g2(rows, KILN_Q_HEADS);
-        attn_gqa_splitk_merge_kernel<kGqaSplitK><<<g2, 32, 0, (cudaStream_t)stream>>>(
+        return (int32_t)kiln_launch_pdl(attn_gqa_splitk_merge_kernel<kGqaSplitK>, g2, dim3(32), 0, stream,
             splitk_scratch, gate, out, (SmemQ8_1*)out_q8_1);
-        return (int32_t)cudaGetLastError();
     }
     if (rows > 32) {
         dim3 grid((rows + 31) / 32, KILN_KV_HEADS);
@@ -1728,18 +1744,18 @@ int32_t kiln_swa_attn_f32(
             pos, rows, out, (SmemQ8_1*)out_q8_1);
         return (int32_t)cudaGetLastError();
     }
-    if (rows >= 16) {
+    if (rows >= 8) {
         dim3 grid(rows, KILN_KV_HEADS);
-        swa_attn_gqa3_f32_kernel<1><<<grid, kAttnWarps * 32, 0, (cudaStream_t)stream>>>(
-            q, r, sink, gate, rel_table, k_ring_fp8, v_ring_fp8, nullptr, nullptr, nullptr,
-            pos, swa_cap, window, out, (SmemQ8_1*)out_q8_1, nullptr);
-        return (int32_t)cudaGetLastError();
+        return (int32_t)kiln_launch_pdl(swa_attn_gqa3_f32_kernel<1>, grid, dim3(kAttnWarps * 32), 0, stream,
+            q, r, sink, gate, rel_table, k_ring_fp8, v_ring_fp8,
+            (const uint64_t*)nullptr, (const uint64_t*)nullptr, (const int32_t*)nullptr,
+            pos, swa_cap, window, out, (SmemQ8_1*)out_q8_1, (float*)nullptr);
     }
     dim3 grid(rows, KILN_Q_HEADS);
-    swa_attn_f32_kernel<<<grid, kAttnWarps * 32, 0, (cudaStream_t)stream>>>(
-        q, r, sink, gate, rel_table, k_ring_fp8, v_ring_fp8, nullptr, nullptr, nullptr,
+    return (int32_t)kiln_launch_pdl(swa_attn_f32_kernel, grid, dim3(kAttnWarps * 32), 0, stream,
+        q, r, sink, gate, rel_table, k_ring_fp8, v_ring_fp8,
+        (const uint64_t*)nullptr, (const uint64_t*)nullptr, (const int32_t*)nullptr,
         pos, swa_cap, window, out, (SmemQ8_1*)out_q8_1);
-    return (int32_t)cudaGetLastError();
 }
 
 int32_t kiln_swa_attn_batch_f32(
@@ -1760,18 +1776,18 @@ int32_t kiln_swa_attn_batch_f32(
     void* stream
 ) {
     if (rows <= 0) return 0;
-    if (rows >= 16) {
+    if (rows >= 8) {
         dim3 grid(rows, KILN_KV_HEADS);
-        swa_attn_gqa3_f32_kernel<1><<<grid, kAttnWarps * 32, 0, (cudaStream_t)stream>>>(
-            q, r, sink, gate, rel_table, nullptr, nullptr, k_ring_tbl, v_ring_tbl, batch_slots,
-            pos, swa_cap, window, out, (SmemQ8_1*)out_q8_1, nullptr);
-        return (int32_t)cudaGetLastError();
+        return (int32_t)kiln_launch_pdl(swa_attn_gqa3_f32_kernel<1>, grid, dim3(kAttnWarps * 32), 0, stream,
+            q, r, sink, gate, rel_table, (const uint8_t*)nullptr, (const uint8_t*)nullptr,
+            k_ring_tbl, v_ring_tbl, batch_slots,
+            pos, swa_cap, window, out, (SmemQ8_1*)out_q8_1, (float*)nullptr);
     }
     dim3 grid(rows, KILN_Q_HEADS);
-    swa_attn_f32_kernel<<<grid, kAttnWarps * 32, 0, (cudaStream_t)stream>>>(
-        q, r, sink, gate, rel_table, nullptr, nullptr, k_ring_tbl, v_ring_tbl, batch_slots,
+    return (int32_t)kiln_launch_pdl(swa_attn_f32_kernel, grid, dim3(kAttnWarps * 32), 0, stream,
+        q, r, sink, gate, rel_table, (const uint8_t*)nullptr, (const uint8_t*)nullptr,
+        k_ring_tbl, v_ring_tbl, batch_slots,
         pos, swa_cap, window, out, (SmemQ8_1*)out_q8_1);
-    return (int32_t)cudaGetLastError();
 }
 
 int32_t kiln_paged_full_attn_f32(
@@ -1798,28 +1814,24 @@ int32_t kiln_paged_full_attn_f32(
     if (rows <= 0) return 0;
     if (rows == 1 && splitk_scratch != nullptr) {
         dim3 g1(kSplitKBlocks, KILN_Q_HEADS);
-        paged_full_attn_splitk_part_kernel<<<g1, 64, 0, (cudaStream_t)stream>>>(
+        cudaError_t err = kiln_launch_pdl(paged_full_attn_splitk_part_kernel, g1, dim3(64), 0, stream,
             q, r, sink, rel_table, fp8_page_pool, res2_page_pool,
             page_ids, res2_page_ids, page_encodings, pos,
             full_visit_idx, anchor_visit_idx, res_slot_idx, splitk_scratch);
-        cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) return (int32_t)err;
-        attn_splitk_merge_kernel<<<KILN_Q_HEADS, 32, 0, (cudaStream_t)stream>>>(
+        return (int32_t)kiln_launch_pdl(attn_splitk_merge_kernel, dim3(KILN_Q_HEADS), dim3(32), 0, stream,
             splitk_scratch, gate, out, (SmemQ8_1*)out_q8_1);
-        return (int32_t)cudaGetLastError();
     }
     if (rows >= 2 && rows <= 32 && splitk_scratch != nullptr) {
         dim3 g1(rows, KILN_KV_HEADS, kGqaSplitK);
-        paged_full_attn_gqa3_f32_kernel<kGqaSplitK><<<g1, kAttnWarps * 32, 0, (cudaStream_t)stream>>>(
+        cudaError_t err = kiln_launch_pdl(paged_full_attn_gqa3_f32_kernel<kGqaSplitK>, g1, dim3(kAttnWarps * 32), 0, stream,
             q, r, sink, gate, rel_table, fp8_page_pool, res2_page_pool,
-            page_ids, res2_page_ids, page_encodings, 0, pos,
-            full_visit_idx, anchor_visit_idx, res_slot_idx, nullptr, nullptr, splitk_scratch);
-        cudaError_t err = cudaGetLastError();
+            page_ids, res2_page_ids, page_encodings, (int32_t)0, pos,
+            full_visit_idx, anchor_visit_idx, res_slot_idx, (float*)nullptr, (SmemQ8_1*)nullptr, splitk_scratch);
         if (err != cudaSuccess) return (int32_t)err;
         dim3 g2(rows, KILN_Q_HEADS);
-        attn_gqa_splitk_merge_kernel<kGqaSplitK><<<g2, 32, 0, (cudaStream_t)stream>>>(
+        return (int32_t)kiln_launch_pdl(attn_gqa_splitk_merge_kernel<kGqaSplitK>, g2, dim3(32), 0, stream,
             splitk_scratch, gate, out, (SmemQ8_1*)out_q8_1);
-        return (int32_t)cudaGetLastError();
     }
     if (rows > 32) {
         dim3 grid((rows + 31) / 32, KILN_KV_HEADS);
@@ -1831,20 +1843,18 @@ int32_t kiln_paged_full_attn_f32(
             pos, rows, out, (SmemQ8_1*)out_q8_1);
         return (int32_t)cudaGetLastError();
     }
-    if (rows >= 16) {
+    if (rows >= 8) {
         dim3 grid(rows, KILN_KV_HEADS);
-        paged_full_attn_gqa3_f32_kernel<1><<<grid, kAttnWarps * 32, 0, (cudaStream_t)stream>>>(
+        return (int32_t)kiln_launch_pdl(paged_full_attn_gqa3_f32_kernel<1>, grid, dim3(kAttnWarps * 32), 0, stream,
             q, r, sink, gate, rel_table, fp8_page_pool, res2_page_pool,
-            page_ids, res2_page_ids, page_encodings, 0, pos,
-            full_visit_idx, anchor_visit_idx, res_slot_idx, out, (SmemQ8_1*)out_q8_1, nullptr);
-        return (int32_t)cudaGetLastError();
+            page_ids, res2_page_ids, page_encodings, (int32_t)0, pos,
+            full_visit_idx, anchor_visit_idx, res_slot_idx, out, (SmemQ8_1*)out_q8_1, (float*)nullptr);
     }
     dim3 grid(rows, KILN_Q_HEADS);
-    paged_full_attn_f32_kernel<<<grid, kAttnWarps * 32, 0, (cudaStream_t)stream>>>(
+    return (int32_t)kiln_launch_pdl(paged_full_attn_f32_kernel, grid, dim3(kAttnWarps * 32), 0, stream,
         q, r, sink, gate, rel_table, fp8_page_pool, res2_page_pool,
-        page_ids, res2_page_ids, page_encodings, 0, pos,
+        page_ids, res2_page_ids, page_encodings, (int32_t)0, pos,
         full_visit_idx, anchor_visit_idx, res_slot_idx, out, (SmemQ8_1*)out_q8_1);
-    return (int32_t)cudaGetLastError();
 }
 
 int32_t kiln_paged_full_attn_batch_f32(
@@ -1869,20 +1879,18 @@ int32_t kiln_paged_full_attn_batch_f32(
     void* stream
 ) {
     if (rows <= 0) return 0;
-    if (rows >= 16) {
+    if (rows >= 8) {
         dim3 grid(rows, KILN_KV_HEADS);
-        paged_full_attn_gqa3_f32_kernel<1><<<grid, kAttnWarps * 32, 0, (cudaStream_t)stream>>>(
+        return (int32_t)kiln_launch_pdl(paged_full_attn_gqa3_f32_kernel<1>, grid, dim3(kAttnWarps * 32), 0, stream,
             q, r, sink, gate, rel_table, fp8_page_pool, res2_page_pool,
             batch_page_ids, batch_res2_page_ids, batch_page_encodings, batch_page_stride, pos,
-            full_visit_idx, anchor_visit_idx, res_slot_idx, out, (SmemQ8_1*)out_q8_1, nullptr);
-        return (int32_t)cudaGetLastError();
+            full_visit_idx, anchor_visit_idx, res_slot_idx, out, (SmemQ8_1*)out_q8_1, (float*)nullptr);
     }
     dim3 grid(rows, KILN_Q_HEADS);
-    paged_full_attn_f32_kernel<<<grid, kAttnWarps * 32, 0, (cudaStream_t)stream>>>(
+    return (int32_t)kiln_launch_pdl(paged_full_attn_f32_kernel, grid, dim3(kAttnWarps * 32), 0, stream,
         q, r, sink, gate, rel_table, fp8_page_pool, res2_page_pool,
         batch_page_ids, batch_res2_page_ids, batch_page_encodings, batch_page_stride, pos,
         full_visit_idx, anchor_visit_idx, res_slot_idx, out, (SmemQ8_1*)out_q8_1);
-    return (int32_t)cudaGetLastError();
 }
 
 int32_t kiln_residual_compact_page(

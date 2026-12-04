@@ -11,6 +11,7 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
     println!("cargo:rerun-if-changed={}", include_dir.join("kiln_cuda.h").display());
+    println!("cargo:rerun-if-changed={}", include_dir.join("kiln_pdl.cuh").display());
 
     let mut cu_files: Vec<PathBuf> = std::fs::read_dir(&src_dir)
         .expect("read cuda/src")
