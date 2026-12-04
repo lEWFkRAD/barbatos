@@ -1187,6 +1187,142 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_vec_kernel(
     }
 }
 
+// Direct-Register SM 12.0 BF16 Tensor Core GEMM (m16n8k16.f32.bf16.bf16.f32, SPLIT_K=2)
+// Eliminates scalar BF16->FP32 FMA bottleneck on lm_head [200058, 2304] for rows = 4..16!
+template <int N_TILES, int SPLIT_K>
+__global__ void __launch_bounds__(SPLIT_K * 32) bf16_gemm_mma_splitk_kernel(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim
+) {
+    __shared__ float sm_out[SPLIT_K][N_TILES][16][8];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int grp = lane >> 2;
+    const int t4 = lane & 3;
+    const int m0 = blockIdx.x * 16;
+    const int r0 = blockIdx.y * (N_TILES * 8);
+    if (m0 >= out_dim || r0 >= rows) return;
+
+    const int n_k16 = in_dim >> 4;
+    const int k_start = (n_k16 * warp) / SPLIT_K;
+    const int k_end = (n_k16 * (warp + 1)) / SPLIT_K;
+
+    const int rm0 = m0 + grp;
+    const int rm1 = rm0 + 8;
+    const bool vm0 = (rm0 < out_dim);
+    const bool vm1 = (rm1 < out_dim);
+    const uint32_t* w32_0 = reinterpret_cast<const uint32_t*>(w_bf16 + (size_t)(vm0 ? rm0 : 0) * in_dim);
+    const uint32_t* w32_1 = reinterpret_cast<const uint32_t*>(w_bf16 + (size_t)(vm1 ? rm1 : 0) * in_dim);
+
+    float acc[N_TILES][4];
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+        acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
+    }
+
+    for (int kb = k_start; kb < k_end; ++kb) {
+        const int u0 = kb * 8 + t4;
+        const uint32_t a0 = vm0 ? __ldg(&w32_0[u0])     : 0u;
+        const uint32_t a1 = vm1 ? __ldg(&w32_1[u0])     : 0u;
+        const uint32_t a2 = vm0 ? __ldg(&w32_0[u0 + 4]) : 0u;
+        const uint32_t a3 = vm1 ? __ldg(&w32_1[u0 + 4]) : 0u;
+        const int xk0 = kb * 16 + t4 * 2;
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            const int rn = r0 + nt * 8 + grp;
+            uint32_t b0 = 0u, b1 = 0u;
+            if (rn < rows) {
+                const float* xr = x + (size_t)rn * in_dim + xk0;
+                const float2 f0 = __ldg(reinterpret_cast<const float2*>(xr));
+                const float2 f1 = __ldg(reinterpret_cast<const float2*>(xr + 8));
+                const __nv_bfloat162 h0 = __floats2bfloat162_rn(f0.x, f0.y);
+                const __nv_bfloat162 h1 = __floats2bfloat162_rn(f1.x, f1.y);
+                b0 = *reinterpret_cast<const uint32_t*>(&h0);
+                b1 = *reinterpret_cast<const uint32_t*>(&h1);
+            }
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+    }
+
+    mma_splitk_merge_store<N_TILES, SPLIT_K>(acc, sm_out, out, m0, out_dim, r0, rows, warp, lane);
+}
+
+// Specialized K-Row Weight-Reuse Tiled SM 12.0 BF16 GEMM (128-bit uint4 weight loads, zero branch/register waste for K=2,4,6,8!)
+template <int WARPS_PER_BLOCK, int K_ROWS>
+__global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_tilek_kernel(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r0 = blockIdx.y * K_ROWS;
+    const int o = blockIdx.x * WARPS_PER_BLOCK + warp;
+    if (o >= out_dim || r0 >= rows) return;
+
+    const int r_cnt = min(K_ROWS, rows - r0);
+    const uint16_t* w_row = w_bf16 + (size_t)o * in_dim;
+    const uint4* wv = reinterpret_cast<const uint4*>(w_row);
+    const int n8 = in_dim >> 3;
+
+    float acc[K_ROWS];
+#pragma unroll
+    for (int ri = 0; ri < K_ROWS; ++ri) acc[ri] = 0.0f;
+
+    for (int i = lane; i < n8; i += 32) {
+        const uint4 u = __ldg(&wv[i]);
+        __nv_bfloat162 b0, b1, b2, b3;
+        *reinterpret_cast<uint32_t*>(&b0) = u.x;
+        *reinterpret_cast<uint32_t*>(&b1) = u.y;
+        *reinterpret_cast<uint32_t*>(&b2) = u.z;
+        *reinterpret_cast<uint32_t*>(&b3) = u.w;
+        const float2 f0 = __bfloat1622float2(b0);
+        const float2 f1 = __bfloat1622float2(b1);
+        const float2 f2 = __bfloat1622float2(b2);
+        const float2 f3 = __bfloat1622float2(b3);
+#pragma unroll
+        for (int ri = 0; ri < K_ROWS; ++ri) {
+            if (ri < r_cnt) {
+                const float4* xv = reinterpret_cast<const float4*>(x + (size_t)(r0 + ri) * in_dim);
+                const float4 x0 = __ldg(&xv[i * 2]);
+                const float4 x1 = __ldg(&xv[i * 2 + 1]);
+                float a = acc[ri];
+                a = fmaf(f0.x, x0.x, a);
+                a = fmaf(f0.y, x0.y, a);
+                a = fmaf(f1.x, x0.z, a);
+                a = fmaf(f1.y, x0.w, a);
+                a = fmaf(f2.x, x1.x, a);
+                a = fmaf(f2.y, x1.y, a);
+                a = fmaf(f3.x, x1.z, a);
+                a = fmaf(f3.y, x1.w, a);
+                acc[ri] = a;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int ri = 0; ri < K_ROWS; ++ri) {
+        if (ri < r_cnt) acc[ri] = warp_sum(acc[ri]);
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int ri = 0; ri < K_ROWS; ++ri) {
+            if (ri < r_cnt) out[(size_t)(r0 + ri) * out_dim + o] = acc[ri];
+        }
+    }
+}
+
 // 8-Row Weight-Reuse Tiled SM 12.0 BF16 GEMM (reads each 128-bit weight uint4 ONCE across up to 8 rows -> 7.5x faster LM Head!)
 template <int WARPS_PER_BLOCK>
 __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_tile8_kernel(
@@ -1621,7 +1757,7 @@ int32_t kiln_q8_0_soa_gemm_q6_preq_f32(
             (const SmemQ8_1*)x_q8_1, rows, in_dim);
         return (int32_t)cudaGetLastError();
     }
-    if (rows >= 5 && (in_dim & 127) == 0) {
+    if (rows >= 4 && (in_dim & 127) == 0) {
         const int32_t t0 = (d0 + 15) / 16;
         const int32_t t1 = (d1 + 15) / 16;
         const int32_t t2 = (d2 + 15) / 16;
@@ -1646,16 +1782,22 @@ int32_t kiln_q8_0_soa_gemm_q6_preq_f32(
             }
             return (int32_t)cudaGetLastError();
         }
-        // For rows = 5..8, direct-register INT8 Tensor Core mma.sync beats tile8 on large fused q6 (total >= 200 tiles)!
-        if (total_t >= 200) {
-            dim3 grid(total_t, (rows + 7) / 8);
+        // For rows = 4..8, direct-register INT8 Tensor Core mma.sync beats scalar dp4a across ALL q6 projections!
+        dim3 grid(total_t, 1);
+        if (total_t < 200) {
+            q8_0_soa_gemm_q6_preq_mma_kernel<1, 4><<<grid, 128, 0, (cudaStream_t)stream>>>(
+                (const uint8_t*)w0, out0, d0, t0, (const uint8_t*)w1, out1, d1, t1,
+                (const uint8_t*)w2, out2, d2, t2, (const uint8_t*)w3, out3, d3, t3,
+                (const uint8_t*)w4, out4, d4, t4, (const uint8_t*)w5, out5, d5, t5,
+                (const SmemQ8_1*)x_q8_1, rows, in_dim);
+        } else {
             q8_0_soa_gemm_q6_preq_mma_kernel<1, 2><<<grid, 64, 0, (cudaStream_t)stream>>>(
                 (const uint8_t*)w0, out0, d0, t0, (const uint8_t*)w1, out1, d1, t1,
                 (const uint8_t*)w2, out2, d2, t2, (const uint8_t*)w3, out3, d3, t3,
                 (const uint8_t*)w4, out4, d4, t4, (const uint8_t*)w5, out5, d5, t5,
                 (const SmemQ8_1*)x_q8_1, rows, in_dim);
-            return (int32_t)cudaGetLastError();
         }
+        return (int32_t)cudaGetLastError();
     }
     if (rows >= 5) {
         dim3 grid((total + 3) / 4, (rows + 7) / 8);
@@ -1746,9 +1888,21 @@ int32_t kiln_bf16_gemm_f32(
             dim3 grid(out_dim, (rows + 7) / 8);
             bf16_gemm_tile8_kernel<1><<<grid, 32, 0, (cudaStream_t)stream>>>(
                 w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
+        } else if (rows <= 2) {
+            dim3 grid((out_dim + 3) / 4, 1);
+            bf16_gemm_tilek_kernel<4, 2><<<grid, 128, 0, (cudaStream_t)stream>>>(
+                w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
+        } else if (rows <= 4) {
+            dim3 grid((out_dim + 3) / 4, 1);
+            bf16_gemm_tilek_kernel<4, 4><<<grid, 128, 0, (cudaStream_t)stream>>>(
+                w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
+        } else if (rows <= 6) {
+            dim3 grid((out_dim + 3) / 4, 1);
+            bf16_gemm_tilek_kernel<4, 6><<<grid, 128, 0, (cudaStream_t)stream>>>(
+                w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
         } else {
             dim3 grid((out_dim + 3) / 4, (rows + 7) / 8);
-            bf16_gemm_tile8_kernel<4><<<grid, 128, 0, (cudaStream_t)stream>>>(
+            bf16_gemm_tilek_kernel<4, 8><<<grid, 128, 0, (cudaStream_t)stream>>>(
                 w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
         }
         return (int32_t)cudaGetLastError();
