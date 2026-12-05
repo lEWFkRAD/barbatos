@@ -1,8 +1,8 @@
-// kiln/cuda/src/qwen4_hc.cu
+// barbatos/cuda/src/qwen4_hc.cu
 // Qwen4-35B-A3B 4-stream Hyper-Connection Gated-Residual kernels.
 // Compiled WITHOUT --use_fast_math (build.rs) for strict IEEE FP32 precision across 40 layers + loop passes.
 
-#include "kiln_cuda.h"
+#include "barbatos_cuda.h"
 
 #include <cuda_runtime.h>
 #include <cmath>
@@ -514,7 +514,7 @@ __global__ void __launch_bounds__(256) qwen4_loop_v4_loop_cd_kernel(
 
 extern "C" {
 
-int32_t kiln_qwen4_hc_expand_f32(
+int32_t barbatos_qwen4_hc_expand_f32(
     const float* x,
     float* h_out,
     int32_t rows,
@@ -528,7 +528,7 @@ int32_t kiln_qwen4_hc_expand_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_hc_group_rmsnorm_f32(
+int32_t barbatos_qwen4_hc_group_rmsnorm_f32(
     const float* h,
     const float* w,
     float* out,
@@ -543,7 +543,7 @@ int32_t kiln_qwen4_hc_group_rmsnorm_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_hc_silu_div_f32(
+int32_t barbatos_qwen4_hc_silu_div_f32(
     float* z,
     int32_t rows,
     int32_t lowrank,
@@ -556,7 +556,7 @@ int32_t kiln_qwen4_hc_silu_div_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_hc_mix_f32(
+int32_t barbatos_qwen4_hc_mix_f32(
     const float* h_norm,
     const float* up_logits,
     float* mixed_out,
@@ -571,7 +571,7 @@ int32_t kiln_qwen4_hc_mix_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_hc_inject_add_f32(
+int32_t barbatos_qwen4_hc_inject_add_f32(
     float* h_inout,
     const float* branch_out,
     const float* inj_logits,
@@ -586,7 +586,7 @@ int32_t kiln_qwen4_hc_inject_add_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_loop_exit_blend_f32(
+int32_t barbatos_qwen4_loop_exit_blend_f32(
     const float* h_pass0,
     float* h_pass1_inout,
     int32_t n_elems,
@@ -598,7 +598,7 @@ int32_t kiln_qwen4_loop_exit_blend_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_loop_adaptive_blend_f32(
+int32_t barbatos_qwen4_loop_adaptive_blend_f32(
     const float* h_pass0,
     float* h_pass1_inout,
     float* out_drift,
@@ -613,7 +613,7 @@ int32_t kiln_qwen4_loop_adaptive_blend_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_loop_v4_entry_prep_f32(
+int32_t barbatos_qwen4_loop_v4_entry_prep_f32(
     const float* anchor,
     const float* s_prev,
     const float* norm_a_w1p,
@@ -632,7 +632,7 @@ int32_t kiln_qwen4_loop_v4_entry_prep_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_loop_v4_entry_finish_f32(
+int32_t barbatos_qwen4_loop_v4_entry_finish_f32(
     const float* anchor,
     const float* s_hat,
     const float* delta,
@@ -651,7 +651,7 @@ int32_t kiln_qwen4_loop_v4_entry_finish_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_loop_v4_mixer_finish_f32(
+int32_t barbatos_qwen4_loop_v4_mixer_finish_f32(
     float* h_inout,
     const float* delta,
     const float* one_plus_dk_eff,
@@ -668,7 +668,7 @@ int32_t kiln_qwen4_loop_v4_mixer_finish_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_loop_v4_loop_cd_f32(
+int32_t barbatos_qwen4_loop_v4_loop_cd_f32(
     float* h_inout,
     const float* h_ref,
     int32_t rows,

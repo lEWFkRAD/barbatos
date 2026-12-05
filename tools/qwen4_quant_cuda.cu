@@ -1,6 +1,6 @@
-// kiln/tools/qwen4_quant_cuda.cu
+// barbatos/tools/qwen4_quant_cuda.cu
 // Blackwell SM 12.0 GPU quantizer for Qwen4-35B-A3B -> BASALTMF v2 (.basalt):
-//   - fp4q_rows_packed: MSE-optimal NVFP4 (type 40, 36-byte 64-elem Basalt/Kiln blocks)
+//   - fp4q_rows_packed: MSE-optimal NVFP4 (type 40, 36-byte 64-elem Basalt/Barbatos blocks)
 //   - q8_0_rows:        GGML Q8_0 (type 8, 34-byte 32-elem blocks)
 //   - q4_0_rows:        GGML Q4_0 (type 2, 18-byte 32-elem blocks, for offloaded PLE n-gram table)
 //
@@ -46,7 +46,7 @@ __device__ inline int e2m1_round(float x) {
     return c | ((x < 0.0f && c > 0) ? 8 : 0);
 }
 
-// 1 thread per 64-element Basalt/Kiln NVFP4 block (4 sub-blocks of 16 values -> 36 bytes):
+// 1 thread per 64-element Basalt/Barbatos NVFP4 block (4 sub-blocks of 16 values -> 36 bytes):
 //   out[0..3]:       4 UE4M3 sub-block scales
 //   out[4 + s*8 + j]: low nibble = value (s*16 + j), high nibble = value (s*16 + j + 8), j in 0..7
 __global__ void fp4q_packed_kernel(

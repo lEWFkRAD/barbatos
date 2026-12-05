@@ -140,6 +140,106 @@ dependencies = [
 ]
 
 [[package]]
+name = "barbatos-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "barbatos-cuda-sys",
+ "barbatos-kv",
+ "barbatos-loader",
+ "barbatos-rsi",
+ "barbatos-tir",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "barbatos-cuda-sys"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "barbatos-kv"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "barbatos-cuda-sys",
+ "barbatos-loader",
+ "parking_lot",
+ "serde",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "barbatos-loader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "barbatos-rsi"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "barbatos-cuda-sys",
+ "barbatos-loader",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "barbatos-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "barbatos-core",
+ "barbatos-cuda-sys",
+ "barbatos-kv",
+ "barbatos-loader",
+ "barbatos-rsi",
+ "barbatos-tir",
+ "bytes",
+ "clap",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "barbatos-tir"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hmac",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -439,106 +539,6 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "kiln-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "kiln-cuda-sys",
- "kiln-kv",
- "kiln-loader",
- "kiln-rsi",
- "kiln-tir",
- "parking_lot",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "kiln-cuda-sys"
-version = "0.1.0"
-dependencies = [
- "thiserror",
-]
-
-[[package]]
-name = "kiln-kv"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "kiln-cuda-sys",
- "kiln-loader",
- "parking_lot",
- "serde",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "kiln-loader"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "regex",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "kiln-rsi"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "kiln-cuda-sys",
- "kiln-loader",
- "parking_lot",
- "serde",
- "serde_json",
- "tracing",
-]
-
-[[package]]
-name = "kiln-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "bytes",
- "clap",
- "futures-util",
- "kiln-core",
- "kiln-cuda-sys",
- "kiln-kv",
- "kiln-loader",
- "kiln-rsi",
- "kiln-tir",
- "serde",
- "serde_json",
- "tokio",
- "tower-http",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "kiln-tir"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "hmac",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "tokio",
- "tracing",
 ]
 
 [[package]]

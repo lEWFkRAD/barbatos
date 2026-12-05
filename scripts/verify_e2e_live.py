@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live Blackwell GPU end-to-end verification suite for Kiln staging server (:8012).
+"""Live Blackwell GPU end-to-end verification suite for Barbatos staging server (:8012).
 
 Tests:
 1. Modesty drop-in /v1/health, /v1/status, /v1/models (verifying VRAM, DFlash2, KV telemetry).
@@ -27,7 +27,7 @@ MODEL_PATH = Path(
     "/home/jeffrey-watts/model-tests/basalt-inkling-20261121/models/"
     "Inkling-2-Mini-Uncensored-Onyx-RSI-v7-TIR-s5-DFlash2-NVFP4-q8coda.basalt"
 )
-KILN_BIN = Path("/home/jeffrey-watts/kiln/target/release/kiln")
+BARBATOS_BIN = Path("/home/jeffrey-watts/barbatos/target/release/barbatos")
 BIND = "127.0.0.1:8012"
 BASE_URL = f"http://{BIND}"
 
@@ -46,7 +46,7 @@ def http_req(path: str, *, method: str = "GET", headers: dict | None = None, bod
 
 
 def build_live_rsi_bundle(out_path: Path, tag: str = "e2e_shadow_l6e0") -> None:
-    """Extract real expert (layer=6, expert=0) NVFP4 blob from the live pack and wrap as a KILNRSI1 bundle."""
+    """Extract real expert (layer=6, expert=0) NVFP4 blob from the live pack and wrap as a BARBRSI1 bundle."""
     with open(MODEL_PATH, "rb") as f:
         hdr = f.read(64)
         _, _, nsec, _ = struct.unpack("<8sIIQ", hdr[:24])
@@ -72,10 +72,10 @@ def build_live_rsi_bundle(out_path: Path, tag: str = "e2e_shadow_l6e0") -> None:
         f.seek(secs["experts"][0] + l6_off)
         blob = f.read(l6_sz)
 
-    # Write KILNRSI1 single-file binary bundle (exact format matching kiln-rsi/src/bundle.rs)
+    # Write BARBRSI1 single-file binary bundle (exact format matching barbatos-rsi/src/bundle.rs)
     tag_bytes = tag.encode("utf-8")
     with open(out_path, "wb") as out:
-        out.write(b"KILNRSI1")
+        out.write(b"BARBRSI1")
         out.write(struct.pack("<IIIII", 1, 0, len(tag_bytes), 0, 1))  # version=1, flags=0, tag_len, meta_len=0, num_patches=1
         out.write(tag_bytes)
         # Patch entry: layer(u16), expert(u16), format(u8: 1=Nvfp4), reserved(3B), payload_len(u64)
@@ -84,16 +84,16 @@ def build_live_rsi_bundle(out_path: Path, tag: str = "e2e_shadow_l6e0") -> None:
 
 
 def main() -> int:
-    if not KILN_BIN.exists():
-        print(f"FAIL: missing {KILN_BIN}")
+    if not BARBATOS_BIN.exists():
+        print(f"FAIL: missing {BARBATOS_BIN}")
         return 1
     if not MODEL_PATH.exists():
         print(f"FAIL: missing {MODEL_PATH}")
         return 1
 
-    with tempfile.TemporaryDirectory(prefix="kiln-e2e-") as td:
+    with tempfile.TemporaryDirectory(prefix="barbatos-e2e-") as td:
         td_path = Path(td)
-        tok_file = td_path / ".kiln_kernel_token"
+        tok_file = td_path / ".barbatos_kernel_token"
         token = secrets.token_hex(32)
         tok_file.write_text(token + "\n")
         os.chmod(tok_file, 0o600)
@@ -104,7 +104,7 @@ def main() -> int:
 
         proc = subprocess.Popen(
             [
-                str(KILN_BIN),
+                str(BARBATOS_BIN),
                 "serve",
                 "--model", str(MODEL_PATH),
                 "--bind", BIND,
@@ -125,7 +125,7 @@ def main() -> int:
             while time.time() - t0 < 30.0:
                 if proc.poll() is not None:
                     out = proc.stdout.read() if proc.stdout else ""
-                    print(f"FAIL: kiln exited prematurely ({proc.returncode}):\n{out}")
+                    print(f"FAIL: barbatos exited prematurely ({proc.returncode}):\n{out}")
                     return 1
                 try:
                     code, body = http_req("/v1/health", timeout=1.5)
@@ -135,7 +135,7 @@ def main() -> int:
                 except Exception:
                     time.sleep(0.3)
             if not ready:
-                print("FAIL: kiln did not become ready within 30s")
+                print("FAIL: barbatos did not become ready within 30s")
                 return 1
             print(f"[PASS 1/5] Server ready in {time.time() - t0:.2f}s on http://{BIND}")
 
@@ -144,14 +144,14 @@ def main() -> int:
             assert code == 200, f"/v1/status returned {code}"
             st = json.loads(body)
             assert st["loaded"] is True
-            assert st["engine"] == "kiln"
-            assert st["kiln"]["dflash2_loaded"] is True
+            assert st["engine"] == "barbatos"
+            assert st["barbatos"]["dflash2_loaded"] is True
             print(
                 f"          model={st['model']}, vram={st['vram_used_mib']:.0f}/{st['vram_total_mib']:.0f} MiB, "
-                f"dflash2_loaded={st['kiln']['dflash2_loaded']}"
+                f"dflash2_loaded={st['barbatos']['dflash2_loaded']}"
             )
             code, body = http_req("/v1/models")
-            assert code == 200 and json.loads(body)["data"][0]["owned_by"] == "kiln"
+            assert code == 200 and json.loads(body)["data"][0]["owned_by"] == "barbatos"
 
             # 2. Triple-lock security gate checks
             c_notok, _ = http_req("/v1/kv/telemetry")
@@ -188,7 +188,7 @@ def main() -> int:
             assert "156" in combined, f"expected 156 in output: {combined!r}"
             print(
                 f"[PASS 3/5] Non-stream chat: 156 verified ({usage['completion_tokens']} tok @ "
-                f"{usage['kiln_decode_tps']:.1f} tok/s)"
+                f"{usage['barbatos_decode_tps']:.1f} tok/s)"
             )
 
             # Streaming SSE check
@@ -240,7 +240,7 @@ def main() -> int:
             code, body = http_req(
                 "/v1/chat/completions",
                 method="POST",
-                headers={**auth_hdrs, "X-Kiln-Overlay": "e2e_shadow_l6e0"},
+                headers={**auth_hdrs, "X-Barbatos-Overlay": "e2e_shadow_l6e0"},
                 body={
                     "model": "Inkling 2 Mini",
                     "messages": [{"role": "user", "content": "What is the capital of Japan? One word."}],

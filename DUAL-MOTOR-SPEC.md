@@ -1,7 +1,7 @@
-# Dual-Motor Kiln — Mathematical & Engineering Specification
+# Barbatos Twin-Reactor — Mathematical & Engineering Specification
 
 **Status:** Active Takeover Specification (2026-12-04)  
-**Target Engine:** `/home/jeffrey-watts/kiln` (Rust + SM 12.0 CUDA)  
+**Target Engine:** `/home/jeffrey-watts/barbatos` (Rust + SM 12.0 CUDA)  
 **Target Hardware:** Single NVIDIA RTX PRO 6000 Blackwell (`95.59 GiB` VRAM, `sm_120a`), `62 GiB` host RAM, `1.8 TB` Gen4 NVMe  
 **Motors:**
 - **Motor A (Default Driver):** Inkling 2 Mini (`24L`, looped `[6,18)×3` → 48 visits, `H=2304`, 128 experts top-8, `nvfp4+q8coda` + DFlash2)
@@ -11,7 +11,7 @@
 
 ## 1. Non-Negotiable Constraints & Safety Invariants
 
-1. **Zero Production Disruption:** Live Inkling (`inkling-basalt-pinned.service` `:8011`, `basalt-door-8010.service` `:8010`) and live Looped Qwen4 (`qwen4-35b.service` `:8013`/`:8015`) remain untouched until every parity, speed, and blind-eval gate passes on staging `:8012` (`kiln.service`).
+1. **Zero Production Disruption:** Live Inkling (`inkling-basalt-pinned.service` `:8011`, `basalt-door-8010.service` `:8010`) and live Looped Qwen4 (`qwen4-35b.service` `:8013`/`:8015`) remain untouched until every parity, speed, and blind-eval gate passes on staging `:8012` (`barbatos.service`).
 2. **Preserve Existing Builds:** Never delete existing GGUF builds without explicit approval.
 3. **No Weight Merging / No Brute-Force Double Decoding:** Both models stay intact in their own native spaces; coupling is sparse, event-driven, and mathematically justified by Expected Value of Information (EVOI).
 4. **Honest Gating:** Every milestone requires deterministic numeric parity and blind held-out wins (never promote on regressions; report losses transparently). Production Inkling cutover rules from `CLIMB-PREFILL-BRIEF.md` (`76/76` tests, TTFT `≤ 0.65s`, decode `≥ 270 t/s`) remain binding.
@@ -22,12 +22,12 @@
 
 ### 2.1 VRAM Budget on RTX PRO 6000 Blackwell (`95.59 GiB`)
 
-**Critical Kiln Fix Identified (`kiln-core/src/executor.rs:42-77`):**
+**Critical Barbatos Fix Identified (`barbatos-core/src/executor.rs:42-77`):**
 `SlotMicroGpu::alloc` currently sets `swa_cap = (1024 + MAX_EXEC_ROWS=3584).next_power_of_two() = 8192`, costing `659.5 MiB/slot` (`12.88 GiB` for 20 slots). Decoupling `swa_cap` from prefill chunk size to `2048` (`179.5 MiB/slot`) reclaims **9.37 GiB VRAM** with zero accuracy change (SWA window is 1024).
 
 | Component | Allocation | VRAM (GiB) | Notes |
 |---|---:|---:|---|
-| Host fixed (Onyx sidecar + Desktop/CUDA ctx) | Fixed | **8.00** | Leaves `87.59 GiB` for Kiln |
+| Host fixed (Onyx sidecar + Desktop/CUDA ctx) | Fixed | **8.00** | Leaves `87.59 GiB` for Barbatos |
 | **Motor A — Inkling 2 Mini** | | **24.64** | |
 | • Weights (`nvfp4+q8coda`, DFlash2, scratch) | Static | 19.12 | Existing live `.basalt` |
 | • Full-Attn Paged KV (196K tokens, FP8 + Res2) | Paged Arena | 3.42 | 8 full visits |
@@ -55,7 +55,7 @@ Qwen4's Per-Layer N-Gram Embedding (`ple_layer_ids = [2]` → 0-indexed **Layer 
   - Each 128-dim row is 4 independent 32-element blocks (`f16 scale + 16 nibble bytes = 18 B`, 4 × 18 = `72 B` exact).
   - Row byte offset is pure `row_idx * 72` — zero index indirection, single `pread` per head!
   - Per token, Qwen4 hashes `(tok[t], tok[t-1], tok[t-2])` into **16 row indices** (`16 × 72 B = 1,152 B` total per token!).
-  - **100% Latency Hiding:** Because the 16 row indices depend **only on token IDs** (known before Layer 0 starts!), Kiln issues the 16 `pread` + AVX2 dequant calls on a dedicated CPU thread **in parallel with Layer 0 GPU execution** (`~150 µs` on GPU vs `~25–40 µs` NVMe/page-cache gather). By the time Layer 0 finishes, the `16 × 128 × BF16 = 4 KiB` gathered vector is already in pinned host memory and DMA-copied asynchronously onto the Layer 1 stream.
+  - **100% Latency Hiding:** Because the 16 row indices depend **only on token IDs** (known before Layer 0 starts!), Barbatos issues the 16 `pread` + AVX2 dequant calls on a dedicated CPU thread **in parallel with Layer 0 GPU execution** (`~150 µs` on GPU vs `~25–40 µs` NVMe/page-cache gather). By the time Layer 0 finishes, the `16 × 128 × BF16 = 4 KiB` gathered vector is already in pinned host memory and DMA-copied asynchronously onto the Layer 1 stream.
   - **Zero host RAM pressure:** The `10.73 GiB` section is read via `pread` (or `mmap` with `MADV_RANDOM`), letting the Linux page cache hold hot n-grams in spare RAM (`25 GiB` available) without ever locking memory or risking OOM.
 
 ### 2.3 Disk Budget (`/dev/nvme0n1p3`)
@@ -73,7 +73,7 @@ Qwen4's Per-Layer N-Gram Embedding (`ple_layer_ids = [2]` → 0-indexed **Layer 
 
 ## 3. `BASALTMF v2` Pack Schema for `qwen4_moe`
 
-Every section is `2 MiB`-aligned with SHA-256 verification in the 64-byte header + 128-byte TOC entries, fully compatible with `kiln-loader/src/basalt_mf.rs`:
+Every section is `2 MiB`-aligned with SHA-256 verification in the 64-byte header + 128-byte TOC entries, fully compatible with `barbatos-loader/src/basalt_mf.rs`:
 
 | Section Name | Format / Contents | Loaded At |
 |---|---|---|
@@ -112,11 +112,11 @@ Every section is `2 MiB`-aligned with SHA-256 verification in the 64-byte header
 
 ## 4. Mathematical Framework for Dual-Motor Coupling
 
-Rather than brute-force running both models on every token, Dual-Motor Kiln implements a **3-tier mathematically principled hierarchy** where compute is spent strictly when marginal expected value exceeds marginal latency cost.
+Rather than brute-force running both models on every token, Barbatos Twin-Reactor implements a **3-tier mathematically principled hierarchy** where compute is spent strictly when marginal expected value exceeds marginal latency cost.
 
 ### 4.1 Level 1 — Value-of-Information (EVOI) Optimal Stopping & TIR Bus
 
-At decode step $t$ of the driver motor (Motor A = Inkling 2 Mini), let $p_A(\cdot \mid x_{<t})$ be Motor A's top-$K$ ($K=64$) next-token distribution (computed in `<2 µs` via warp-bitonic `kiln_topk_logits_f32`), with Shannon entropy $H_t = -\sum_{i=1}^K p_i \log p_i$, top-2 margin $m_t = p_{(1)} - p_{(2)}$, and loop-pass divergence $D_t = \mathrm{JS}(p_A^{(\text{pass } 2)} \,\|\, p_A^{(\text{pass } 3)})$ (available for free from Inkling's existing looped forward pass!).
+At decode step $t$ of the driver motor (Motor A = Inkling 2 Mini), let $p_A(\cdot \mid x_{<t})$ be Motor A's top-$K$ ($K=64$) next-token distribution (computed in `<2 µs` via warp-bitonic `barbatos_topk_logits_f32`), with Shannon entropy $H_t = -\sum_{i=1}^K p_i \log p_i$, top-2 margin $m_t = p_{(1)} - p_{(2)}$, and loop-pass divergence $D_t = \mathrm{JS}(p_A^{(\text{pass } 2)} \,\|\, p_A^{(\text{pass } 3)})$ (available for free from Inkling's existing looped forward pass!).
 
 Define Motor A's calibrated epistemic uncertainty score:
 $$u_t = w_H \cdot \frac{H_t}{\log K} + w_m \cdot (1 - m_t) + w_D \cdot \frac{D_t}{\log 2} \in [0, 1]$$
@@ -145,7 +145,7 @@ Because Inkling (`V_A = 200,058`) and Qwen4 (`V_B = 248,320`) have **disjoint vo
 
 ### 4.3 Level 1C — Deadlock-Free Bipartite Depth-1 TIR Bus & 3-Pool Token Accounting
 
-Inside `kiln-tir/src/fsm.rs` and `kiln-core/src/dual_motor.rs`:
+Inside `barbatos-tir/src/fsm.rs` and `barbatos-core/src/dual_motor.rs`:
 - **New TIR tools:** `motor_consult(query, budget_tokens)` (short verification/second-opinion) and `motor_delegate(subproblem, budget_tokens)` (deep symbolic/math solve by Looped Qwen4).
 - **Deadlock Freedom (Proof by Bipartite Acyclicity):**
   1. Partition each motor's execution slots into disjoint semaphores: `external_slot_semaphore` (HTTP/client requests) and `callee_slot_semaphore` (inter-motor TIR calls, strictly reserved `2` slots per motor).
@@ -181,7 +181,7 @@ Trained strictly offline on **version-pinned L1 paired journals** (never online 
 | Milestone | Scope | Concrete Exit Gate |
 |---|---|---|
 | **M1 — Comprehensive Qwen4 `.basalt` Packer** | `tools/pack_qwen4_basalt.py` + Blackwell `fp4q_cuda.so`: converts BF16 `Qwen/Qwen4-35B-A3B` + Gen-4 BF16 loop controls → `34.2 GiB` `BASALTMF v2` (`nvfp4+q8coda`, Q8 dense, BF16 emb/head, MTP, offloaded Q4_0 PLE, lazy vision, native `tiktoken.model`). | All section SHA-256 pass; exact tensor count/shape audit; NVMe headroom `≥ 25 GiB`. |
-| **M2 — Qwen4 Loader, Tokenizer & SM 12.0 Kernels** | `kiln-loader` (`ModelArch::Qwen4Moe`, `Qwen4Tokenizer` w/ exact `tiktoken.model` + Qwen4 chat/tool template, lazy PLE `pread` slice reader); `kiln-cuda-sys` (`moe_overlay.cu` 256-exp + softmax + un-softcapped SwiGLU, `qwen4_gdn.cu`, `qwen4_hc.cu` w/o `--use_fast_math`, `qwen4_qsa.cu`, `qwen4_ple.cu`, `kiln_topk_logits_f32`); `kiln-kv` (parameterized page size, CoW partial-page D2D fix, `SlotStateGpu::Qwen4`, Inkling `swa_cap=2048` fix). | `cargo test --release --workspace` passes; `Qwen4Tokenizer` 100% bit-exact vs `tokenization_qwen4.py` on 1,000 multilingual/code/tool strings; zero regression on Inkling tests. |
-| **M3 — Qwen4 Executor & Numeric Parity** | `Qwen4Executor` in `kiln-core` with runtime `[16,24)×2, α=0.35, blend=exit` loop + async Layer-0-overlapped PLE prefetch; generalize `KilnEngine` over `ModelExecutor::{Inkling2, Qwen4}`. | Greedy token & top-1 logit parity vs live `:8015` `llama-server` on `eval_loop_ab.py` prompts; Inkling staging scorecard (`76/76`, TTFT `≤ 0.65s`, decode `≥ 270 t/s`) passes cleanly. |
-| **M4 — Dual-Motor Residency + L1/L2 Coupling** | `DualMotorCoordinator` (`external`/`callee` semaphores, `DecodePauseGuard`, `ThreePoolTokenBudget`, version-pinned journal); `kiln-tir` `motor_consult` / `motor_delegate`; `kiln-core/src/coupling/{evoi, byte_barycenter, handoff}.rs`. | Dual-resident VRAM `≤ 63 GiB` on staging `:8012`; `<8 µs` byte-barycenter bench; 0 deadlocks under 16-way concurrent stress; 3-way blind eval proves Dual-Motor beats the stronger single motor with full token/loop-pass cost ledger. |
+| **M2 — Qwen4 Loader, Tokenizer & SM 12.0 Kernels** | `barbatos-loader` (`ModelArch::Qwen4Moe`, `Qwen4Tokenizer` w/ exact `tiktoken.model` + Qwen4 chat/tool template, lazy PLE `pread` slice reader); `barbatos-cuda-sys` (`moe_overlay.cu` 256-exp + softmax + un-softcapped SwiGLU, `qwen4_gdn.cu`, `qwen4_hc.cu` w/o `--use_fast_math`, `qwen4_qsa.cu`, `qwen4_ple.cu`, `barbatos_topk_logits_f32`); `barbatos-kv` (parameterized page size, CoW partial-page D2D fix, `SlotStateGpu::Qwen4`, Inkling `swa_cap=2048` fix). | `cargo test --release --workspace` passes; `Qwen4Tokenizer` 100% bit-exact vs `tokenization_qwen4.py` on 1,000 multilingual/code/tool strings; zero regression on Inkling tests. |
+| **M3 — Qwen4 Executor & Numeric Parity** | `Qwen4Executor` in `barbatos-core` with runtime `[16,24)×2, α=0.35, blend=exit` loop + async Layer-0-overlapped PLE prefetch; generalize `BarbatosEngine` over `ModelExecutor::{Inkling2, Qwen4}`. | Greedy token & top-1 logit parity vs live `:8015` `llama-server` on `eval_loop_ab.py` prompts; Inkling staging scorecard (`76/76`, TTFT `≤ 0.65s`, decode `≥ 270 t/s`) passes cleanly. |
+| **M4 — Dual-Motor Residency + L1/L2 Coupling** | `DualMotorCoordinator` (`external`/`callee` semaphores, `DecodePauseGuard`, `ThreePoolTokenBudget`, version-pinned journal); `barbatos-tir` `motor_consult` / `motor_delegate`; `barbatos-core/src/coupling/{evoi, byte_barycenter, handoff}.rs`. | Dual-resident VRAM `≤ 63 GiB` on staging `:8012`; `<8 µs` byte-barycenter bench; 0 deadlocks under 16-way concurrent stress; 3-way blind eval proves Dual-Motor beats the stronger single motor with full token/loop-pass cost ledger. |
 | **M5 — Level 3 Plato's Key (Gated Research)** | Offline orthogonal Procrustes + diversity-preserving gate trained on L1 paired journals; inject into `hc_stream[3]` / `BUF_BANKOUT`. | Blind held-out GPQA + DSR-Hard win over L1+L2 Dual-Motor without losing productive disagreement. |

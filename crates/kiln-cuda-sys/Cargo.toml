@@ -1,7 +1,0 @@
-[package]
-name = "kiln-cuda-sys"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-thiserror.workspace = true

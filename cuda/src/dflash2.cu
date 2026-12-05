@@ -1,5 +1,5 @@
-#include "kiln_cuda.h"
-#include "kiln_pdl.cuh"
+#include "barbatos_cuda.h"
+#include "barbatos_pdl.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -311,7 +311,7 @@ __global__ void __launch_bounds__(256) df2_block_inputs_norm_q8_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     SmemQ8_1* qrow = act_q8_out + (int64_t)row * kDf2BlocksPerRow;
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     for (int blk = warp; blk < kDf2BlocksPerRow; blk += 8) {
         warp_quantize_q8_1(sh[blk * 32 + lane], lane, &qrow[blk]);
     }
@@ -331,7 +331,7 @@ __global__ void __launch_bounds__(256) df2_conv2_pre_q8_kernel(
     const float* dr = dyn + (int64_t)row * kDf2Dyn;
     const float* zr = z + (int64_t)row * kDf2Width;
     const float* zp = zr - kDf2Width;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
 
 #pragma unroll
     for (int i = 0; i < 9; ++i) {
@@ -346,7 +346,7 @@ __global__ void __launch_bounds__(256) df2_conv2_pre_q8_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     SmemQ8_1* qrow = act_q8_out + (int64_t)row * kDf2BlocksPerRow;
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     for (int blk = warp; blk < kDf2BlocksPerRow; blk += 8) {
         warp_quantize_q8_1(sh[blk * 32 + lane], lane, &qrow[blk]);
     }
@@ -373,7 +373,7 @@ __global__ void __launch_bounds__(256) df2_conv2_post_add_norm_q8_kernel(
     const float* zr = z + (int64_t)row * kDf2Width;
     const float* zp = zr - kDf2Width;
     float* xr = x + (int64_t)row * kDf2Width;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
 
     float xv[9];
     float ss = 0.0f;
@@ -390,7 +390,7 @@ __global__ void __launch_bounds__(256) df2_conv2_post_add_norm_q8_kernel(
     }
 
     if (!norm_w) {
-        kiln_pdl_launch_dependents();
+        barbatos_pdl_launch_dependents();
         return;
     }
 
@@ -408,7 +408,7 @@ __global__ void __launch_bounds__(256) df2_conv2_post_add_norm_q8_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     SmemQ8_1* qrow = act_q8_out + (int64_t)row * kDf2BlocksPerRow;
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     for (int blk = warp; blk < kDf2BlocksPerRow; blk += 8) {
         warp_quantize_q8_1(sh[blk * 32 + lane], lane, &qrow[blk]);
     }
@@ -440,7 +440,7 @@ __global__ void __launch_bounds__(kDf2HeadDim) df2_block_qk_prep_kernel(
     const int warp = d >> 5;
     const bool is_q = h < kDf2Heads;
     const int head = is_q ? h : (h - kDf2Heads);
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
 
     const float xv = is_q ? q[((int64_t)row * kDf2Heads + head) * kDf2HeadDim + d]
                           : kb[((int64_t)row * kDf2KvHeads + head) * kDf2HeadDim + d];
@@ -458,7 +458,7 @@ __global__ void __launch_bounds__(kDf2HeadDim) df2_block_qk_prep_kernel(
     __sincosf((float)p * rope.inv[pair], &sn, &cs);
     const float rot = (d < 64) ? (y_sh[pair] * cs - y_sh[pair + 64] * sn)
                                : (y_sh[pair] * sn + y_sh[pair + 64] * cs);
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (is_q) {
         q_rot_out[((int64_t)row * kDf2Heads + head) * kDf2HeadDim + d] = rot;
         return;
@@ -515,7 +515,7 @@ __global__ void __launch_bounds__(512) df2_block_attn_q8_kernel(
     const int64_t k_hi = pos0 + kDf2Block; // exclusive: attends to ALL past + ALL 8 block rows!
 
     const float scale = 0.08838834764831845f; // 1 / sqrt(128)
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     const float4 qv_raw = *reinterpret_cast<const float4*>(
         q_rot + ((int64_t)row * kDf2Heads + head) * kDf2HeadDim + lane * 4);
     const float4 qv = make_float4(qv_raw.x * scale, qv_raw.y * scale, qv_raw.z * scale, qv_raw.w * scale);
@@ -597,7 +597,7 @@ __global__ void __launch_bounds__(512) df2_block_attn_q8_kernel(
         const int32_t q3 = max(-127, min(127, __float2int_rn(y3 * inv_d))) & 0xFF;
         SmemQ8_1* dst = out_q8 + (int64_t)row * (kDf2Heads * 4) + head * 4 + (lane >> 3);
         const int sub = lane & 7;
-        kiln_pdl_launch_dependents();
+        barbatos_pdl_launch_dependents();
         dst->qs[sub] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
         if (sub == 0) dst->d = d;
     }
@@ -620,7 +620,7 @@ __global__ void __launch_bounds__(256) df2_norm_draft_rows_kernel(
     const int tid = threadIdx.x;
     const float* xr = x + (int64_t)(b * kDf2Block + 1 + d) * kDf2Width;
     float* hr = hd_out + (int64_t)out_r * kDf2Width;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
 
     float xv[9];
     float ss = 0.0f;
@@ -630,7 +630,7 @@ __global__ void __launch_bounds__(256) df2_norm_draft_rows_kernel(
         ss = fmaf(xv[i], xv[i], ss);
     }
     const float inv = rsqrtf(block_sum256(ss, red) / (float)kDf2Width + eps);
-    if (!hd_q8_out) kiln_pdl_launch_dependents();
+    if (!hd_q8_out) barbatos_pdl_launch_dependents();
 #pragma unroll
     for (int i = 0; i < 9; ++i) {
         const int c = tid + i * 256;
@@ -643,7 +643,7 @@ __global__ void __launch_bounds__(256) df2_norm_draft_rows_kernel(
         const int warp = tid >> 5;
         const int lane = tid & 31;
         SmemQ8_1* qrow = hd_q8_out + (int64_t)out_r * kDf2BlocksPerRow;
-        kiln_pdl_launch_dependents();
+        barbatos_pdl_launch_dependents();
         for (int blk = warp; blk < kDf2BlocksPerRow; blk += 8) {
             warp_quantize_q8_1(sh[blk * 32 + lane], lane, &qrow[blk]);
         }
@@ -669,7 +669,7 @@ __global__ void __launch_bounds__(256) df2_top16_part_kernel(
     const int chunk = blockIdx.y;
     const int c0 = chunk * kDf2TopChunk;
     const float* row = logits + (int64_t)r * n_cols;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
 
     float vals[16];
     uint32_t alive = 0u;
@@ -753,7 +753,7 @@ __global__ void __launch_bounds__(256) df2_top16_part_kernel(
     __syncthreads();
     if (lane == 0) lse_sh[warp] = wl;
     __syncthreads();
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (tid == 0) {
         float sl = 0.0f;
 #pragma unroll
@@ -785,7 +785,7 @@ __global__ void __launch_bounds__(512) df2_top16_merge_kernel(
     const int r = blockIdx.x;
     const int n_cand = chunks * kDf2TopK;
     const float2* src = part + (int64_t)r * n_cand;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
 
     for (int idx = tid; idx < kSlots; idx += 512) {
         float vo = -INFINITY;
@@ -841,7 +841,7 @@ __global__ void __launch_bounds__(512) df2_top16_merge_kernel(
     }
 
     int32_t* out = cand_out + (int64_t)r * 2 * kDf2TopK;
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (tid < kDf2TopK) {
         out[tid] = all_id[tid];
         out[kDf2TopK + tid] = __float_as_int(all_v[tid]);
@@ -885,7 +885,7 @@ __global__ void __launch_bounds__(512) df2_select_kernel(
     const float* g_b = g + (int64_t)(b * n_drafts) * kDf2Rank;
     int32_t* ids_b = ids_out + (int64_t)(b * n_drafts);
     float* conf_b = conf_out + (int64_t)(b * n_drafts);
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
 
     for (int d = 0; d < n_drafts; ++d) {
         const int32_t prev = (d == 0) ? anchor : prev_s;
@@ -957,7 +957,7 @@ __global__ void __launch_bounds__(512) df2_select_kernel(
 
 extern "C" {
 
-int32_t kiln_dflash2_make_mask(
+int32_t barbatos_dflash2_make_mask(
     const uint16_t* emb_bf16,
     int32_t mask_id,
     const float* embed_norm,
@@ -969,7 +969,7 @@ int32_t kiln_dflash2_make_mask(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_dflash2_gather_q8_soa_rows(
+int32_t barbatos_dflash2_gather_q8_soa_rows(
     const uint16_t* src_bf16,
     const int32_t* ids,
     void* dst_q8_soa,
@@ -983,7 +983,7 @@ int32_t kiln_dflash2_gather_q8_soa_rows(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_dflash2_gather_bf16_rows(
+int32_t barbatos_dflash2_gather_bf16_rows(
     const uint16_t* src_bf16,
     const int32_t* ids,
     uint16_t* dst_bf16,
@@ -996,7 +996,7 @@ int32_t kiln_dflash2_gather_bf16_rows(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_dflash2_pack_taps_q8_1(
+int32_t barbatos_dflash2_pack_taps_q8_1(
     const float* tap,
     int32_t tap_stride_rows,
     int32_t row0,
@@ -1011,7 +1011,7 @@ int32_t kiln_dflash2_pack_taps_q8_1(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_dflash2_kv_commit(
+int32_t barbatos_dflash2_kv_commit(
     const float* kb,
     const float* vb,
     const float* k_norm,
@@ -1031,7 +1031,7 @@ int32_t kiln_dflash2_kv_commit(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_dflash2_block_inputs_norm_q8(
+int32_t barbatos_dflash2_block_inputs_norm_q8(
     const uint16_t* emb_bf16,
     const int32_t* meta_dev,
     const float* embed_norm,
@@ -1046,12 +1046,12 @@ int32_t kiln_dflash2_block_inputs_norm_q8(
     void* stream
 ) {
     if (batch <= 0 || batch > kDf2MaxBatch) return (int32_t)cudaErrorInvalidValue;
-    return (int32_t)kiln_launch_pdl(df2_block_inputs_norm_q8_kernel, dim3(batch * kDf2Block), dim3(256), 0, stream,
+    return (int32_t)barbatos_launch_pdl(df2_block_inputs_norm_q8_kernel, dim3(batch * kDf2Block), dim3(256), 0, stream,
         emb_bf16, meta_dev, embed_norm, target_eps, mask_vec, l0_attn_norm, df2_eps,
         x_out, xn_out, (SmemQ8_1*)act_q8_out);
 }
 
-int32_t kiln_dflash2_conv2_pre_q8(
+int32_t barbatos_dflash2_conv2_pre_q8(
     const float* z,
     const float* dyn,
     const float* base,
@@ -1060,11 +1060,11 @@ int32_t kiln_dflash2_conv2_pre_q8(
     void* stream
 ) {
     if (batch <= 0 || batch > kDf2MaxBatch) return (int32_t)cudaErrorInvalidValue;
-    return (int32_t)kiln_launch_pdl(df2_conv2_pre_q8_kernel, dim3(batch * kDf2Block), dim3(256), 0, stream,
+    return (int32_t)barbatos_launch_pdl(df2_conv2_pre_q8_kernel, dim3(batch * kDf2Block), dim3(256), 0, stream,
         z, dyn, base, (SmemQ8_1*)act_q8_out);
 }
 
-int32_t kiln_dflash2_conv2_post_add_norm_q8(
+int32_t barbatos_dflash2_conv2_post_add_norm_q8(
     const float* z,
     const float* dyn,
     const float* base,
@@ -1077,11 +1077,11 @@ int32_t kiln_dflash2_conv2_post_add_norm_q8(
     void* stream
 ) {
     if (batch <= 0 || batch > kDf2MaxBatch) return (int32_t)cudaErrorInvalidValue;
-    return (int32_t)kiln_launch_pdl(df2_conv2_post_add_norm_q8_kernel, dim3(batch * kDf2Block), dim3(256), 0, stream,
+    return (int32_t)barbatos_launch_pdl(df2_conv2_post_add_norm_q8_kernel, dim3(batch * kDf2Block), dim3(256), 0, stream,
         z, dyn, base, x, norm_w, eps, xn_out, (SmemQ8_1*)act_q8_out);
 }
 
-int32_t kiln_dflash2_block_qk_prep(
+int32_t barbatos_dflash2_block_qk_prep(
     const float* q,
     const float* kb,
     const float* vb,
@@ -1099,12 +1099,12 @@ int32_t kiln_dflash2_block_qk_prep(
 ) {
     if (batch <= 0 || batch > kDf2MaxBatch) return (int32_t)cudaErrorInvalidValue;
     dim3 grid(batch * kDf2Block, kDf2Heads + kDf2KvHeads);
-    return (int32_t)kiln_launch_pdl(df2_block_qk_prep_kernel, grid, dim3(kDf2HeadDim), 0, stream,
+    return (int32_t)barbatos_launch_pdl(df2_block_qk_prep_kernel, grid, dim3(kDf2HeadDim), 0, stream,
         q, kb, vb, q_norm, k_norm, eps, make_df2_rope(rope_base), meta_dev,
         q_rot_out, k_rings_dev, v_rings_dev, cap - 1);
 }
 
-int32_t kiln_dflash2_block_attn_q8(
+int32_t barbatos_dflash2_block_attn_q8(
     const float* q_rot,
     const uint64_t* k_rings_dev,
     const uint64_t* v_rings_dev,
@@ -1117,11 +1117,11 @@ int32_t kiln_dflash2_block_attn_q8(
 ) {
     if (batch <= 0 || batch > kDf2MaxBatch) return (int32_t)cudaErrorInvalidValue;
     dim3 grid(kDf2Heads, batch * kDf2Block);
-    return (int32_t)kiln_launch_pdl(df2_block_attn_q8_kernel, grid, dim3(kDf2AttnWarps * 32), 0, stream,
+    return (int32_t)barbatos_launch_pdl(df2_block_attn_q8_kernel, grid, dim3(kDf2AttnWarps * 32), 0, stream,
         q_rot, k_rings_dev, v_rings_dev, meta_dev, cap - 1, window, (SmemQ8_1*)out_q8);
 }
 
-int32_t kiln_dflash2_norm_draft_rows(
+int32_t barbatos_dflash2_norm_draft_rows(
     const float* x,
     const float* norm_w,
     float eps,
@@ -1132,11 +1132,11 @@ int32_t kiln_dflash2_norm_draft_rows(
     void* stream
 ) {
     if (batch <= 0 || batch > kDf2MaxBatch || n_drafts <= 0) return 0;
-    return (int32_t)kiln_launch_pdl(df2_norm_draft_rows_kernel, dim3(batch * n_drafts), dim3(256), 0, stream,
+    return (int32_t)barbatos_launch_pdl(df2_norm_draft_rows_kernel, dim3(batch * n_drafts), dim3(256), 0, stream,
         x, norm_w, eps, n_drafts, hd_out, (SmemQ8_1*)hd_q8_out);
 }
 
-int32_t kiln_dflash2_top16(
+int32_t barbatos_dflash2_top16(
     const float* logits,
     int32_t n_drafts,
     int32_t n_vocab,
@@ -1153,14 +1153,14 @@ int32_t kiln_dflash2_top16(
     float2* part = (float2*)scratch;
     float2* part_lse = part + (size_t)n_drafts * chunks * kDf2TopK;
     dim3 grid_p(n_drafts, chunks);
-    cudaError_t err = kiln_launch_pdl(df2_top16_part_kernel, grid_p, dim3(256), 0, stream,
+    cudaError_t err = barbatos_launch_pdl(df2_top16_part_kernel, grid_p, dim3(256), 0, stream,
         logits, n_cols, cap, part, part_lse);
     if (err != cudaSuccess) return (int32_t)err;
-    return (int32_t)kiln_launch_pdl(df2_top16_merge_kernel, dim3(n_drafts), dim3(512), 0, stream,
+    return (int32_t)barbatos_launch_pdl(df2_top16_merge_kernel, dim3(n_drafts), dim3(512), 0, stream,
         part, part_lse, chunks, n_vocab, n_cols, col_map, cap, cand_out, tail_lse_out);
 }
 
-int32_t kiln_dflash2_select(
+int32_t barbatos_dflash2_select(
     const int32_t* meta_dev,
     const int32_t* cand,
     const float* tail_lse,
@@ -1175,7 +1175,7 @@ int32_t kiln_dflash2_select(
     void* stream
 ) {
     if (batch <= 0 || batch > kDf2MaxBatch || n_drafts <= 0) return 0;
-    return (int32_t)kiln_launch_pdl(df2_select_kernel, dim3(batch), dim3(512), 0, stream,
+    return (int32_t)barbatos_launch_pdl(df2_select_kernel, dim3(batch), dim3(512), 0, stream,
         meta_dev, cand, tail_lse, g, pred, succ, n_drafts, cap, ids_out, conf_out);
 }
 

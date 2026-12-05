@@ -141,7 +141,7 @@ def run_suite(label: str, port: int, model: str, auth: bool, repeats: int = 120)
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--target", choices=["current", "kiln"], required=True)
+    ap.add_argument("--target", choices=["current", "barbatos"], required=True)
     ap.add_argument("--repeats", type=int, default=120)
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
@@ -151,9 +151,9 @@ def main() -> None:
         out["suites"]["basalt_inkling"] = run_suite("basalt:inkling", 8011, "inkling2-mini", True, args.repeats)
         out["suites"]["llama_qwen4"] = run_suite("llama:qwen4", 8013, "qwen4-35b-a3b", False, args.repeats)
     else:
-        out["suites"]["kiln_inkling"] = run_suite("barbatos:inkling", 8012, "inkling2-mini", False, args.repeats)
-        out["suites"]["kiln_qwen4"] = run_suite("barbatos:qwen4", 8012, "qwen4-35b-a3b", False, args.repeats)
-        out["suites"]["kiln_barbatos"] = run_suite("barbatos:dual", 8012, "barbatos", False, args.repeats)
+        out["suites"]["barbatos_inkling"] = run_suite("barbatos:inkling", 8012, "inkling2-mini", False, args.repeats)
+        out["suites"]["barbatos_qwen4"] = run_suite("barbatos:qwen4", 8012, "qwen4-35b-a3b", False, args.repeats)
+        out["suites"]["barbatos_barbatos"] = run_suite("barbatos:dual", 8012, "barbatos", False, args.repeats)
 
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:

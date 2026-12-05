@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Dual-Motor Kiln Verification & Numeric Parity Harness:
+"""Barbatos Twin-Reactor Verification & Numeric Parity Harness:
   1. Verifies Rust Qwen4Tokenizer vs HuggingFace `tokenization_qwen4.py` (`tiktoken`) bit-exactness.
-  2. Runs live `kiln generate` on Qwen4-35B-A3B-Looped-Gen4-NVFP4-q8coda.basalt and compares
+  2. Runs live `barbatos generate` on Qwen4-35B-A3B-Looped-Gen4-NVFP4-q8coda.basalt and compares
      greedy output & latency against the live `:8015` looped Qwen4 llama-server reference.
-  3. Runs live staging Dual-Motor Kiln (`:8012`) health/models/chat/TIR checks when launched.
+  3. Runs live staging Barbatos Twin-Reactor (`:8012`) health/models/chat/TIR checks when launched.
 """
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from pathlib import Path
 
 MODEL_DIR = Path("/home/jeffrey-watts/models/Qwen4-35B-A3B")
 QWEN4_BASALT = Path("/home/jeffrey-watts/models/Qwen4-35B-A3B-Looped-Gen4-NVFP4-q8coda.basalt")
-KILN_BIN = Path("/home/jeffrey-watts/kiln/target/release/kiln")
+BARBATOS_BIN = Path("/home/jeffrey-watts/barbatos/target/release/barbatos")
 
 PARITY_PROMPTS = [
     "Compute 987654 * 424701 and reply with only the exact integer.",
@@ -46,9 +46,9 @@ def query_openai(url: str, model: str, prompt: str, max_tokens: int = 48) -> str
     return (msg.get("content") or msg.get("reasoning_content") or "").strip()
 
 
-def run_kiln_generate(prompt: str, max_tokens: int = 32, passes: int = 2) -> str:
+def run_barbatos_generate(prompt: str, max_tokens: int = 32, passes: int = 2) -> str:
     cmd = [
-        str(KILN_BIN),
+        str(BARBATOS_BIN),
         "generate",
         "--model", str(QWEN4_BASALT),
         "--prompt", prompt,
@@ -65,7 +65,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ref-url", default="http://127.0.0.1:8015")
     ap.add_argument("--staging-url", default="http://127.0.0.1:8012")
-    ap.add_argument("--mode", choices=["ref-check", "kiln-parity", "staging-smoke"], default="kiln-parity")
+    ap.add_argument("--mode", choices=["ref-check", "barbatos-parity", "staging-smoke"], default="barbatos-parity")
     ap.add_argument("--max-tokens", type=int, default=32)
     args = ap.parse_args()
 
@@ -75,13 +75,13 @@ def main() -> None:
             print(f"[ref :8015] Q: {p}\n            A: {out}\n")
         return
 
-    if args.mode == "kiln-parity":
+    if args.mode == "barbatos-parity":
         for p in PARITY_PROMPTS:
             print(f"=== Prompt: {p} ===")
             ref = query_openai(args.ref_url, "qwen4-35b-a3b", p, args.max_tokens)
             print(f"[ref :8015]  {ref}")
-            kiln_out = run_kiln_generate(p, args.max_tokens)
-            print(f"[kiln GPU]\n{kiln_out}\n")
+            barbatos_out = run_barbatos_generate(p, args.max_tokens)
+            print(f"[barbatos GPU]\n{barbatos_out}\n")
         return
 
     if args.mode == "staging-smoke":

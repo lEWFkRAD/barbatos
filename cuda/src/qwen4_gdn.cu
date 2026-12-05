@@ -1,11 +1,11 @@
-// kiln/cuda/src/qwen4_gdn.cu
+// barbatos/cuda/src/qwen4_gdn.cu
 // Qwen4-35B-A3B Gated DeltaNet (GDN) linear-attention kernels:
 //   - 16 K-heads, 32 V-heads (tiled mapping: k_head = v_head % 16), head_dim = 128, conv_kernel = 4
 //   - Causal depthwise conv1d + SiLU with per-slot 3-tap history state [conv_dim, 3]
 //   - Exact Gated Delta Rule recurrence (decode rows=1 & multi-token prefill rows=N)
 //   - Gated RMSNorm (`ssm_norm.weight` has NO +1 offset; gate activation = sigmoid!)
 
-#include "kiln_cuda.h"
+#include "barbatos_cuda.h"
 
 #include <cuda_runtime.h>
 #include <cmath>
@@ -330,7 +330,7 @@ __global__ void __launch_bounds__(128) qwen4_gdn_norm_gate_kernel(
 
 extern "C" {
 
-int32_t kiln_qwen4_gdn_conv1d_silu_f32(
+int32_t barbatos_qwen4_gdn_conv1d_silu_f32(
     const float* qkv_in,
     const float* conv_w,
     float* conv_state,
@@ -344,7 +344,7 @@ int32_t kiln_qwen4_gdn_conv1d_silu_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_gdn_recurrence_f32(
+int32_t barbatos_qwen4_gdn_recurrence_f32(
     const float* qkv_silu,
     const float* alpha,
     const float* beta_raw,
@@ -371,7 +371,7 @@ int32_t kiln_qwen4_gdn_recurrence_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_gdn_norm_gate_f32(
+int32_t barbatos_qwen4_gdn_norm_gate_f32(
     float* x_inout,
     const float* z,
     const float* norm_w,

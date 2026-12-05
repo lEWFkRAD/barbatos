@@ -20,7 +20,7 @@ MODEL_PATH = Path(
     "/home/jeffrey-watts/model-tests/basalt-inkling-20261121/models/"
     "Inkling-2-Mini-Uncensored-Onyx-RSI-v7-TIR-s5-DFlash2-NVFP4-q8coda.basalt"
 )
-KILN_BIN = Path("/home/jeffrey-watts/kiln/target/release/kiln")
+BARBATOS_BIN = Path("/home/jeffrey-watts/barbatos/target/release/barbatos")
 BIND = "127.0.0.1:8012"
 BASE_URL = f"http://{BIND}"
 
@@ -121,7 +121,7 @@ def build_live_rsi_bundle(out_path: Path, tag: str = "soak_l6e0") -> None:
 
     tag_b = tag.encode("utf-8")
     with open(out_path, "wb") as out:
-        out.write(b"KILNRSI1")
+        out.write(b"BARBRSI1")
         out.write(struct.pack("<IIIII", 1, 0, len(tag_b), 0, 1))
         out.write(tag_b)
         out.write(struct.pack("<HHB3xQ", 6, 0, 1, len(blob)))
@@ -129,18 +129,18 @@ def build_live_rsi_bundle(out_path: Path, tag: str = "soak_l6e0") -> None:
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="kiln_soak_") as td:
+    with tempfile.TemporaryDirectory(prefix="barbatos_soak_") as td:
         td_path = Path(td)
         tok_path = td_path / "tir.token"
         token = secrets.token_hex(32)
         tok_path.write_text(token)
         os.chmod(tok_path, 0o600)
 
-        bundle_path = td_path / "soak.kilnrsi"
+        bundle_path = td_path / "soak.barbatosrsi"
         build_live_rsi_bundle(bundle_path)
 
         cmd = [
-            str(KILN_BIN),
+            str(BARBATOS_BIN),
             "serve",
             "--model", str(MODEL_PATH),
             "--bind", BIND,
@@ -148,7 +148,7 @@ def main() -> int:
             "--tir-kernel-token-file", str(tok_path),
             "--auto-spawn-tir-worker",
         ]
-        log_path = td_path / "kiln_soak.log"
+        log_path = td_path / "barbatos_soak.log"
         with open(log_path, "wb") as lf:
             proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT)
         try:
@@ -164,7 +164,7 @@ def main() -> int:
                     pass
                 time.sleep(0.5)
             assert ready, f"server failed to start:\n{log_path.read_text(errors='replace')}"
-            print(f"[SOAK 1/5] Ready in {time.perf_counter() - t0:.2f}s | dflash2={st['kiln']['dflash2_loaded']} tir_worker={st['kiln']['tir_worker_configured']}")
+            print(f"[SOAK 1/5] Ready in {time.perf_counter() - t0:.2f}s | dflash2={st['barbatos']['dflash2_loaded']} tir_worker={st['barbatos']['tir_worker_configured']}")
 
             # 1. Test 4-Slot LRU Warm Multi-Tab Session Cache!
             tabs = [
@@ -182,7 +182,7 @@ def main() -> int:
                 histories[sid] = msgs
 
             _, st_mid = http_json("/v1/status")
-            warm_n = st_mid["kiln"]["perf"]["warm_sessions_cached"]
+            warm_n = st_mid["barbatos"]["perf"]["warm_sessions_cached"]
             assert warm_n == 4, f"expected 4 warm sessions cached, got {warm_n}"
 
             # Now hit ALL 4 tabs on Turn 2 in reverse order and verify EVERY ONE gets a warm prefix cache hit!
@@ -238,7 +238,7 @@ def main() -> int:
                         stream_chat,
                         [{"role": "user", "content": f"Compute {10 + i} * {20 + i} step by step."}],
                         max_tokens=48,
-                        headers_extra={"X-Kiln-Overlay": "soak_l6e0"},
+                        headers_extra={"X-Barbatos-Overlay": "soak_l6e0"},
                     )
                     for i in range(4)
                 ]
@@ -252,8 +252,8 @@ def main() -> int:
 
             # 4. Verify zero slot leaks & healthy perf telemetry
             _, st_end = http_json("/v1/status")
-            kv = st_end["kiln"]["kv"]
-            perf = st_end["kiln"]["perf"]
+            kv = st_end["barbatos"]["kv"]
+            perf = st_end["barbatos"]["perf"]
             assert perf["active_turns"] == 0, f"leaked active_turns: {perf}"
             assert kv["active_slots"] <= 4, f"unexpected active_slots (only <=4 warm allowed): {kv['active_slots']}"
             print(

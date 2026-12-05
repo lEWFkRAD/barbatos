@@ -11,7 +11,7 @@ hidden states in `dual_motor_journal.jsonl` via closed-form Stiefel-manifold Ort
     W_{B->A} = V U^T  (2304 x 2048, W^T W = I_2048)
 
 Exports version-pinned `.pkey` (`PKEY0001`, BF16, SHA-256 footer) readable directly by Rust
-`kiln_core::coupling::PlatosKeyBridge::load_file` and `PlatosKeyGpu::upload`.
+`barbatos_core::coupling::PlatosKeyBridge::load_file` and `PlatosKeyGpu::upload`.
 """
 
 from __future__ import annotations
@@ -158,9 +158,9 @@ def main() -> None:
         "--qwen4",
         default="/home/jeffrey-watts/models/Qwen4-35B-A3B-Looped-Gen4-NVFP4-q8coda.basalt",
     )
-    ap.add_argument("--journal", default="/home/jeffrey-watts/kiln/dual_motor_journal.jsonl")
+    ap.add_argument("--journal", default="/home/jeffrey-watts/barbatos/dual_motor_journal.jsonl")
     ap.add_argument("--tensor", default="output.weight", choices=["output.weight", "token_embd.weight"])
-    ap.add_argument("--out", default="/home/jeffrey-watts/kiln/platos_key_v1.pkey")
+    ap.add_argument("--out", default="/home/jeffrey-watts/barbatos/platos_key_v1.pkey")
     args = ap.parse_args()
 
     t0 = time.perf_counter()

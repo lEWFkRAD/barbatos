@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dual-Motor Kiln Owner-Only Loopback Coordinator (127.0.0.1:8014).
+"""Barbatos Twin-Reactor Owner-Only Loopback Coordinator (127.0.0.1:8014).
 
 Zero extra VRAM, zero impact to production (:8011 Inkling 2 Mini + :8015 Looped Qwen4-35B-A3B).
 Exposes two mathematical dual-motor models strictly on loopback for Jeff's Modesty & Hermes:
@@ -47,13 +47,13 @@ _KEY_PATH = os.environ.get("BASALT_API_KEY_FILE") or (
 )
 BASALT_KEY = open(_KEY_PATH).read().strip() if os.path.exists(_KEY_PATH) else ""
 JOURNAL_PATH = os.environ.get(
-    "KILN_DUAL_JOURNAL",
-    os.path.expanduser("~/kiln/dual_motor_journal.jsonl"),
+    "BARBATOS_DUAL_JOURNAL",
+    os.path.expanduser("~/barbatos/dual_motor_journal.jsonl"),
 )
 _JOURNAL_LOCK = threading.Lock()
 _GPU_SEM = threading.Semaphore(2)
 
-# Calibrated EVOI constants matching kiln-core/src/coupling/evoi.rs & byte_barycenter.rs
+# Calibrated EVOI constants matching barbatos-core/src/coupling/evoi.rs & byte_barycenter.rs
 THETA_HI = 0.42
 THETA_LO = 0.26
 BARY_GAMMA = 1.0
@@ -190,7 +190,7 @@ def fuse_utf8_byte_trie_barycenter(
     gamma: float = BARY_GAMMA,
     eps: float = BARY_EPS,
 ) -> tuple[str, float, float, float]:
-    """Exact Precision-Weighted UTF-8 Byte-Trie KL-Barycenter (matches kiln-core byte_barycenter.rs).
+    """Exact Precision-Weighted UTF-8 Byte-Trie KL-Barycenter (matches barbatos-core byte_barycenter.rs).
 
     Builds a shared byte-level trie over both motors' candidate byte strings, aggregates
     prefix mass at every byte node, computes precision weights w_m = (1 / (H_m + eps))^gamma,
@@ -1352,7 +1352,7 @@ def main() -> None:
     if args.host not in ("127.0.0.1", "::1", "localhost"):
         raise SystemExit("Refusing to bind dual-motor coordinator on non-loopback address!")
     srv = ThreadedServer((args.host, args.port), DualMotorHandler)
-    print(f"Dual-Motor Kiln owner-only coordinator listening on http://{args.host}:{args.port}", flush=True)
+    print(f"Barbatos Twin-Reactor owner-only coordinator listening on http://{args.host}:{args.port}", flush=True)
     srv.serve_forever()
 
 

@@ -1,0 +1,18 @@
+[package]
+name = "barbatos-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+barbatos-cuda-sys = { path = "../barbatos-cuda-sys" }
+barbatos-kv = { path = "../barbatos-kv" }
+barbatos-loader = { path = "../barbatos-loader" }
+barbatos-rsi = { path = "../barbatos-rsi" }
+barbatos-tir = { path = "../barbatos-tir" }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "barbatos-rsi"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+barbatos-cuda-sys = { path = "../barbatos-cuda-sys" }
+barbatos-loader = { path = "../barbatos-loader" }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

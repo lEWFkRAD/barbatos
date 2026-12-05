@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/kiln-loader",
-    "crates/kiln-cuda-sys",
-    "crates/kiln-kv",
-    "crates/kiln-rsi",
-    "crates/kiln-tir",
-    "crates/kiln-core",
-    "crates/kiln-server",
+    "crates/barbatos-loader",
+    "crates/barbatos-cuda-sys",
+    "crates/barbatos-kv",
+    "crates/barbatos-rsi",
+    "crates/barbatos-tir",
+    "crates/barbatos-core",
+    "crates/barbatos-server",
 ]
 
 [workspace.package]

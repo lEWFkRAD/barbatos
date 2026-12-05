@@ -1,5 +1,5 @@
-#include "kiln_cuda.h"
-#include "kiln_pdl.cuh"
+#include "barbatos_cuda.h"
+#include "barbatos_pdl.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -179,7 +179,7 @@ __global__ void __launch_bounds__(256) attnres_rmsnorm_q8_1row_kernel(
         sh_s[3] = st.s[3]; sh_s[4] = st.s[4]; sh_s[5] = st.s[5];
     }
     __syncthreads();
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
 
     for (int i = 0; i < n_states; ++i) {
         const float4* sp4 = reinterpret_cast<const float4*>(sh_s[i] + row_off);
@@ -270,7 +270,7 @@ __global__ void __launch_bounds__(256) attnres_rmsnorm_q8_1row_kernel(
         const float inv_n = red_ss[0][0];
         const float* nw = (q == 0) ? w0 : (q == 1 ? w1 : w2);
         SmemQ8_1* qdst = q8_out_base + ((size_t)q * rows + r) * n_blocks;
-        if (q == n_queries - 1) kiln_pdl_launch_dependents();
+        if (q == n_queries - 1) barbatos_pdl_launch_dependents();
         for (int b = warp; b < n_blocks; b += 8) {
             const int c = (b << 5) + lane;
             const float val = s_buf[c] * inv_n * nw[c];
@@ -369,7 +369,7 @@ __global__ void __launch_bounds__(128) ctrl_gain_forget_blend_bf16_kernel(
     const int tid = threadIdx.x;
     const int r = blockIdx.y;
     const float* z_row = z_f32 + (size_t)r * rank;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     if (tid < rank) sz[tid] = z_row[tid];
     __syncthreads();
 
@@ -440,7 +440,7 @@ __global__ void __launch_bounds__(128) ctrl_gain_forget_blend_bf16_kernel(
     f_acc += __shfl_xor_sync(0xffffffffu, f_acc, 2);
     f_acc += __shfl_xor_sync(0xffffffffu, f_acc, 1);
 
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (sub == 0) {
         const size_t idx = (size_t)r * dim + c;
         const float f = fast_tanh(f_acc);
@@ -541,7 +541,7 @@ __global__ void __launch_bounds__(128) ctrl_down_bf16_kernel(
         float2 f1 = __bfloat1622float2(b1);
         float2 f2 = __bfloat1622float2(b2);
         float2 f3 = __bfloat1622float2(b3);
-        if (i == tid) kiln_pdl_wait();
+        if (i == tid) barbatos_pdl_wait();
         const float4 x0 = __ldg(&xv[i * 2]);
         const float4 x1 = __ldg(&xv[i * 2 + 1]);
         acc = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, acc));
@@ -553,7 +553,7 @@ __global__ void __launch_bounds__(128) ctrl_down_bf16_kernel(
     __shared__ float sm[4];
     if (lane == 0) sm[warp] = acc;
     __syncthreads();
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (tid == 0) {
         z_out[(size_t)s * ((size_t)rows * rank) + (size_t)r * rank + o] = sm[0] + sm[1] + sm[2] + sm[3];
     }
@@ -599,7 +599,7 @@ __global__ void __launch_bounds__(128) ctrl_down_bf16_tile8_kernel(
         const float2 f1 = __bfloat1622float2(b1);
         const float2 f2 = __bfloat1622float2(b2);
         const float2 f3 = __bfloat1622float2(b3);
-        if (i == tid) kiln_pdl_wait();
+        if (i == tid) barbatos_pdl_wait();
 #pragma unroll
         for (int ri = 0; ri < 8; ++ri) {
             if (ri < r_cnt) {
@@ -624,7 +624,7 @@ __global__ void __launch_bounds__(128) ctrl_down_bf16_tile8_kernel(
         }
     }
     __syncthreads();
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (tid < r_cnt) {
         z_out[(size_t)s * ((size_t)rows * rank) + (size_t)(r0 + tid) * rank + o] =
             sm[tid][0] + sm[tid][1] + sm[tid][2] + sm[tid][3];
@@ -673,7 +673,7 @@ __global__ void __launch_bounds__(128) ctrl_down_bf16_tile4_kernel(
         const float2 f1 = __bfloat1622float2(b1);
         const float2 f2 = __bfloat1622float2(b2);
         const float2 f3 = __bfloat1622float2(b3);
-        if (i == tid) kiln_pdl_wait();
+        if (i == tid) barbatos_pdl_wait();
         const int i2 = i << 1;
         {
             const float4 x0 = __ldg(&p0[i2]), x1 = __ldg(&p0[i2 + 1]);
@@ -702,7 +702,7 @@ __global__ void __launch_bounds__(128) ctrl_down_bf16_tile4_kernel(
     if (r_cnt > 2) { a2 = warp_sum(a2); if (lane == 0) sm[2][warp] = a2; }
     if (r_cnt > 3) { a3 = warp_sum(a3); if (lane == 0) sm[3][warp] = a3; }
     __syncthreads();
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (tid < r_cnt) {
         z_out[(size_t)s * ((size_t)rows * rank) + (size_t)(r0 + tid) * rank + o] =
             sm[tid][0] + sm[tid][1] + sm[tid][2] + sm[tid][3];
@@ -728,7 +728,7 @@ __global__ void __launch_bounds__(128) ctrl_gfb_3x_bf16_kernel(
     const int r = blockIdx.y;
     const int s = blockIdx.z; // 0, 1, 2
     const float* z_row = z_3x + (size_t)s * ((size_t)rows * rank) + (size_t)r * rank;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     if (tid < rank) sz[tid] = z_row[tid];
     __syncthreads();
 
@@ -768,7 +768,7 @@ __global__ void __launch_bounds__(128) ctrl_gfb_3x_bf16_kernel(
     f_acc += __shfl_xor_sync(0xffffffffu, f_acc, 2);
     f_acc += __shfl_xor_sync(0xffffffffu, f_acc, 1);
 
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (sub == 0) {
         const size_t slot_stride = (size_t)rows * dim;
         const size_t dst_idx = (size_t)s * slot_stride + (size_t)r * dim + c;
@@ -800,7 +800,7 @@ __global__ void __launch_bounds__(128) ctrl_gfb_3x_bf16_tile8_kernel(
 
     const float* z_slot = z_3x + (size_t)s * ((size_t)rows * rank);
     const int total_z = r_cnt * rank;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     for (int idx = tid; idx < total_z; idx += 128) {
         const int ri = idx / rank;
         const int k = idx - ri * rank;
@@ -849,7 +849,7 @@ __global__ void __launch_bounds__(128) ctrl_gfb_3x_bf16_tile8_kernel(
     }
 
     const size_t slot_stride = (size_t)rows * dim;
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
 #pragma unroll
     for (int ri = 0; ri < 8; ++ri) {
         if (ri < r_cnt) {
@@ -1182,7 +1182,7 @@ __global__ void __launch_bounds__(256) rmsnorm_multi_f32_kernel(
     const int n4 = dim >> 2;
     const float4* s4 = reinterpret_cast<const float4*>(src);
     float4* sx4 = reinterpret_cast<float4*>(s_x);
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     float ss = 0.0f;
     for (int i = tid; i < n4; i += 256) {
         const float4 v = s4[i];
@@ -1201,7 +1201,7 @@ __global__ void __launch_bounds__(256) rmsnorm_multi_f32_kernel(
     __syncthreads();
     const float inv = red[0];
     const float* x_rd = (dim <= 2304) ? s_x : src;
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
 
     if (q8_out_base) {
         const int n_blocks = dim >> 5;
@@ -1276,7 +1276,7 @@ __global__ void attn_prep_and_store_kernel(
     const int w = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int pr = pos[r];
-    constexpr int kKvDim = KILN_KV_HEADS * KILN_HEAD_DIM; // 1024
+    constexpr int kKvDim = BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM; // 1024
     const bool indep_batch = (batch_slots != nullptr);
 
     const int slot = indep_batch ? batch_slots[r] : 0;
@@ -1290,7 +1290,7 @@ __global__ void attn_prep_and_store_kernel(
             page_ids += (size_t)r * batch_page_stride;
         }
     }
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
 
     if (w < 2) {
         // w == 0 -> K, w == 1 -> V
@@ -1298,35 +1298,35 @@ __global__ void attn_prep_and_store_kernel(
         float* ring = w ? v_ring : k_ring;
         const float* conv_w = w ? v_conv_w : k_conv_w;
         const float* dyn_taps = w ? yv_taps : yk_taps;
-        const float inv_k = is_full ? (1.0f / 3.0f) : rsqrtf((float)KILN_CONV_LEN + 1.0f);
+        const float inv_k = is_full ? (1.0f / 3.0f) : rsqrtf((float)BARBATOS_CONV_LEN + 1.0f);
 
         float val[4];
         float ss = 0.0f;
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
-            const int c = g * KILN_HEAD_DIM + lane * 4 + u;
+            const int c = g * BARBATOS_HEAD_DIM + lane * 4 + u;
             float acc = 0.0f;
             float raw0 = 0.0f;
 #pragma unroll
-            for (int j = 0; j < KILN_CONV_LEN; ++j) {
+            for (int j = 0; j < BARBATOS_CONV_LEN; ++j) {
                 float x_in = 0.0f;
                 if (j == 0 || (r - j >= 0 && (!indep_batch || (batch_slots[r - j] == slot && pos[r - j] == pr - j)))) {
                     x_in = yall[(size_t)(r - j) * kKvDim + c];
                 } else {
                     int p_old = pr - j;
                     if (p_old >= 0) {
-                        x_in = ring[(size_t)(p_old & (KILN_CONV_RING - 1)) * kKvDim + c];
+                        x_in = ring[(size_t)(p_old & (BARBATOS_CONV_RING - 1)) * kKvDim + c];
                     }
                 }
                 if (j == 0) raw0 = x_in;
-                float t = conv_w[c * KILN_CONV_LEN + (KILN_CONV_LEN - 1 - j)];
+                float t = conv_w[c * BARBATOS_CONV_LEN + (BARBATOS_CONV_LEN - 1 - j)];
                 if (is_full && dyn_taps) {
-                    t += dyn_taps[(size_t)r * (KILN_KV_HEADS * KILN_CONV_LEN) + g * KILN_CONV_LEN + j];
+                    t += dyn_taps[(size_t)r * (BARBATOS_KV_HEADS * BARBATOS_CONV_LEN) + g * BARBATOS_CONV_LEN + j];
                 }
                 acc = fmaf(t, x_in, acc);
             }
             if (inline_ring_upd) {
-                ring[(size_t)(pr & (KILN_CONV_RING - 1)) * kKvDim + c] = raw0;
+                ring[(size_t)(pr & (BARBATOS_CONV_RING - 1)) * kKvDim + c] = raw0;
             }
             val[u] = (acc + raw0) * inv_k;
             ss = fmaf(val[u], val[u], ss);
@@ -1334,28 +1334,28 @@ __global__ void attn_prep_and_store_kernel(
         ss = warp_sum(ss);
         float factor = (w == 0)
             ? fminf(qk_clip / (sqrtf(ss) + 1e-6f), 1.0f)
-            : rsqrtf(ss / (float)KILN_HEAD_DIM + eps);
+            : rsqrtf(ss / (float)BARBATOS_HEAD_DIM + eps);
 
         uint8_t* dst_row = nullptr;
         if (!is_full) {
             int cell = pr % swa_cap;
             uint8_t* base = w ? swa_v_fp8 : swa_k_fp8;
-            dst_row = base + ((size_t)cell * KILN_KV_HEADS + g) * KILN_HEAD_DIM;
+            dst_row = base + ((size_t)cell * BARBATOS_KV_HEADS + g) * BARBATOS_HEAD_DIM;
         } else {
-            uint32_t phys_page = page_ids[pr / KILN_PAGE_TOKENS];
-            int tok_in_page = pr % KILN_PAGE_TOKENS;
+            uint32_t phys_page = page_ids[pr / BARBATOS_PAGE_TOKENS];
+            int tok_in_page = pr % BARBATOS_PAGE_TOKENS;
             // Layout: [phys_page][8 full visits][2 (K=0,V=1)][16 tokens][8 kv_heads][128]
-            size_t page_stride = (size_t)kFullVisits * 2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
-            size_t visit_stride = (size_t)2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
-            size_t kv_stride = (size_t)KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
+            size_t page_stride = (size_t)kFullVisits * 2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
+            size_t visit_stride = (size_t)2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
+            size_t kv_stride = (size_t)BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
             dst_row = fp8_page_pool
                 + (size_t)phys_page * page_stride
                 + (size_t)full_visit_idx * visit_stride
                 + (size_t)w * kv_stride
-                + ((size_t)tok_in_page * KILN_KV_HEADS + g) * KILN_HEAD_DIM;
+                + ((size_t)tok_in_page * BARBATOS_KV_HEADS + g) * BARBATOS_HEAD_DIM;
         }
 
-        kiln_pdl_launch_dependents();
+        barbatos_pdl_launch_dependents();
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
             __nv_fp8_e4m3 qfp8(val[u] * factor);
@@ -1366,7 +1366,7 @@ __global__ void attn_prep_and_store_kernel(
         const float tau = is_full ? tau_of(pr, log_floor, log_alpha) : 1.0f;
         const int h0 = g * 3 + (w == 2 ? 0 : 2);
         const int nh = (w == 2) ? 2 : 1;
-        const float* yq_row = yq + (size_t)r * (KILN_Q_HEADS * KILN_HEAD_DIM);
+        const float* yq_row = yq + (size_t)r * (BARBATOS_Q_HEADS * BARBATOS_HEAD_DIM);
         for (int k = 0; k < nh; ++k) {
             const int h = h0 + k;
             float qv[4];
@@ -1374,30 +1374,30 @@ __global__ void attn_prep_and_store_kernel(
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 int c = lane * 4 + u;
-                qv[u] = yq_row[h * KILN_HEAD_DIM + c] * q_clip_w[h * KILN_HEAD_DIM + c];
+                qv[u] = yq_row[h * BARBATOS_HEAD_DIM + c] * q_clip_w[h * BARBATOS_HEAD_DIM + c];
                 ss = fmaf(qv[u], qv[u], ss);
             }
             ss = warp_sum(ss);
             float f = fminf(qk_clip / (sqrtf(ss) + 1e-6f), 1.0f) * tau;
-            float* dst = q_out + ((size_t)r * KILN_Q_HEADS + h) * KILN_HEAD_DIM;
-            if (w == 2 && k == nh - 1) kiln_pdl_launch_dependents();
+            float* dst = q_out + ((size_t)r * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM;
+            if (w == 2 && k == nh - 1) barbatos_pdl_launch_dependents();
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 dst[lane * 4 + u] = qv[u] * f;
             }
         }
         if (w == 3) {
-            const float* yr_row = yr + (size_t)r * (KILN_Q_HEADS * KILN_REL_LEN);
+            const float* yr_row = yr + (size_t)r * (BARBATOS_Q_HEADS * BARBATOS_REL_LEN);
             for (int k = 0; k < 3; ++k) {
                 const int h = g * 3 + k;
-                float rv = (lane < KILN_REL_LEN)
-                    ? yr_row[h * KILN_REL_LEN + lane] * r_clip_w[h * KILN_REL_LEN + lane]
+                float rv = (lane < BARBATOS_REL_LEN)
+                    ? yr_row[h * BARBATOS_REL_LEN + lane] * r_clip_w[h * BARBATOS_REL_LEN + lane]
                     : 0.0f;
                 float rs = warp_sum(rv * rv);
                 float fr = fminf(rel_clip / (sqrtf(rs) + 1e-6f), 1.0f) * tau;
-                if (k == 2) kiln_pdl_launch_dependents();
-                if (lane < KILN_REL_LEN) {
-                    r_out[((size_t)r * KILN_Q_HEADS + h) * KILN_REL_LEN + lane] = rv * fr;
+                if (k == 2) barbatos_pdl_launch_dependents();
+                if (lane < BARBATOS_REL_LEN) {
+                    r_out[((size_t)r * BARBATOS_Q_HEADS + h) * BARBATOS_REL_LEN + lane] = rv * fr;
                 }
             }
         }
@@ -1411,11 +1411,11 @@ __global__ void ring_update_kernel(
     int32_t rows,
     int32_t width
 ) {
-    const int start = rows > KILN_CONV_RING ? (rows - KILN_CONV_RING) : 0;
+    const int start = rows > BARBATOS_CONV_RING ? (rows - BARBATOS_CONV_RING) : 0;
     const int r = start + blockIdx.y;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows || c >= width) return;
-    int slot = pos[r] % KILN_CONV_RING;
+    int slot = pos[r] % BARBATOS_CONV_RING;
     ring[(size_t)slot * width + c] = src[(size_t)r * width + c];
 }
 
@@ -1433,7 +1433,7 @@ __global__ void ring_update_2x_kernel(
     if (c >= width) return;
     const int r = rows - 1 - k;
     if (r < 0) return;
-    const int slot = pos[r] & (KILN_CONV_RING - 1);
+    const int slot = pos[r] & (BARBATOS_CONV_RING - 1);
     ring0[(size_t)slot * width + c] = src0[(size_t)r * width + c];
     ring1[(size_t)slot * width + c] = src1[(size_t)r * width + c];
 }
@@ -1461,32 +1461,32 @@ __global__ void post_conv_resid_kernel(
         ring = reinterpret_cast<float*>(ring_tbl[slot]);
     }
     const int pr = pos[r];
-    const float inv = rsqrtf((float)KILN_CONV_LEN + 1.0f);
-    kiln_pdl_wait();
+    const float inv = rsqrtf((float)BARBATOS_CONV_LEN + 1.0f);
+    barbatos_pdl_wait();
     float acc = 0.0f;
     float x0 = x[(size_t)r * dim + c];
 #pragma unroll
-    for (int j = 0; j < KILN_CONV_LEN; ++j) {
+    for (int j = 0; j < BARBATOS_CONV_LEN; ++j) {
         float xj = 0.0f;
         if (j == 0 || (r - j >= 0 && (!indep_batch || (batch_slots[r - j] == slot && pos[r - j] == pr - j)))) {
             xj = x[(size_t)(r - j) * dim + c];
         } else {
             int p_old = pr - j;
             if (p_old >= 0) {
-                xj = ring[(size_t)(p_old & (KILN_CONV_RING - 1)) * dim + c];
+                xj = ring[(size_t)(p_old & (BARBATOS_CONV_RING - 1)) * dim + c];
             }
         }
-        float wj = taps[c * KILN_CONV_LEN + (KILN_CONV_LEN - 1 - j)];
+        float wj = taps[c * BARBATOS_CONV_LEN + (BARBATOS_CONV_LEN - 1 - j)];
         acc = fmaf(wj, xj, acc);
     }
     if (inline_ring_upd) {
-        ring[(size_t)(pr & (KILN_CONV_RING - 1)) * dim + c] = x0;
+        ring[(size_t)(pr & (BARBATOS_CONV_RING - 1)) * dim + c] = x0;
     }
     float res = (acc + x0) * inv;
     if (resid) {
         res += resid[(size_t)r * dim + c];
     }
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     out[(size_t)r * dim + c] = res;
 }
 
@@ -1536,7 +1536,7 @@ __global__ void __launch_bounds__(256) loop_pre_ctrl_1row_kernel(
     const float4* mq1 = reinterpret_cast<const float4*>(msg_query + dim);
     const float4* mq2 = reinterpret_cast<const float4*>(msg_query + (size_t)2 * dim);
     const float4* mq3 = reinterpret_cast<const float4*>(msg_query + (size_t)3 * dim);
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     float ss0 = 0.0f, ss1 = 0.0f;
     float d00 = 0.0f, d10 = 0.0f, d20 = 0.0f, d30 = 0.0f;
     float d01 = 0.0f, d11 = 0.0f, d21 = 0.0f, d31 = 0.0f;
@@ -1751,7 +1751,7 @@ __global__ void __launch_bounds__(256) loop_pre_ctrl_1row_kernel(
     __syncthreads();
 
     // 3. ctrl_pair_norm_3x straight from L1-resident mix_out & msgs_out!
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     const size_t pair_slot_stride = (size_t)rows * 2 * dim;
     const size_t pair_row_off = (size_t)r * (2 * dim);
     for (int idx = tid; idx < n4; idx += 256) {
@@ -1814,30 +1814,30 @@ __global__ void __launch_bounds__(256) post_conv_attnres_rmsnorm_1row_kernel(
     }
     const int pr = pos[r];
     const size_t row_off = (size_t)r * dim;
-    const float inv_conv = rsqrtf((float)KILN_CONV_LEN + 1.0f);
+    const float inv_conv = rsqrtf((float)BARBATOS_CONV_LEN + 1.0f);
 
     // Phase 1: post_conv_resid (+ inline ring update when rows == 1 or indep_batch) + resid ss & dot(query, resid)!
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     float ss_res = 0.0f;
     float d_res = 0.0f;
     for (int c = tid; c < dim; c += 256) {
         float x0 = x[row_off + c];
-        float acc = taps[c * KILN_CONV_LEN + (KILN_CONV_LEN - 1)] * x0;
+        float acc = taps[c * BARBATOS_CONV_LEN + (BARBATOS_CONV_LEN - 1)] * x0;
 #pragma unroll
-        for (int j = 1; j < KILN_CONV_LEN; ++j) {
+        for (int j = 1; j < BARBATOS_CONV_LEN; ++j) {
             float xj = 0.0f;
             if (r - j >= 0 && (!indep_batch || (batch_slots[r - j] == slot && pos[r - j] == pr - j))) {
                 xj = x[(size_t)(r - j) * dim + c];
             } else {
                 int p_old = pr - j;
                 if (p_old >= 0) {
-                    xj = ring[(size_t)(p_old & (KILN_CONV_RING - 1)) * dim + c];
+                    xj = ring[(size_t)(p_old & (BARBATOS_CONV_RING - 1)) * dim + c];
                 }
             }
-            acc = fmaf(taps[c * KILN_CONV_LEN + (KILN_CONV_LEN - 1 - j)], xj, acc);
+            acc = fmaf(taps[c * BARBATOS_CONV_LEN + (BARBATOS_CONV_LEN - 1 - j)], xj, acc);
         }
         if (inline_ring_upd) {
-            ring[(size_t)(pr & (KILN_CONV_RING - 1)) * dim + c] = x0;
+            ring[(size_t)(pr & (BARBATOS_CONV_RING - 1)) * dim + c] = x0;
         }
         float rval = (acc + x0) * inv_conv;
         if (resid_add) rval += resid_add[row_off + c];
@@ -1897,7 +1897,7 @@ __global__ void __launch_bounds__(256) post_conv_attnres_rmsnorm_1row_kernel(
 
     // Phase 3: weighted sum (+ fused RMSNorm OR fused ctrl_pair_norm!)
     if (!norm_w && !msg3_for_pair) {
-        kiln_pdl_launch_dependents();
+        barbatos_pdl_launch_dependents();
         float4* dst4 = reinterpret_cast<float4*>(final_out + row_off);
         const float4* sr4 = reinterpret_cast<const float4*>(s_res);
         for (int idx = tid; idx < n4; idx += 256) {
@@ -1950,7 +1950,7 @@ __global__ void __launch_bounds__(256) post_conv_attnres_rmsnorm_1row_kernel(
         float* p_row = pair_out + (size_t)r * (2 * dim);
         float4* p0 = reinterpret_cast<float4*>(p_row);
         float4* p1 = reinterpret_cast<float4*>(p_row + dim);
-        kiln_pdl_launch_dependents();
+        barbatos_pdl_launch_dependents();
         for (int idx = tid; idx < n4; idx += 256) {
             const float4 dv = sr4[idx];
             const float4 mv = m4[idx];
@@ -1986,7 +1986,7 @@ __global__ void __launch_bounds__(256) post_conv_attnres_rmsnorm_1row_kernel(
         const float inv_n = red_ss[0][0];
         const float4* nw4 = reinterpret_cast<const float4*>(norm_w);
         float4* dst4 = reinterpret_cast<float4*>(final_out + row_off);
-        kiln_pdl_launch_dependents();
+        barbatos_pdl_launch_dependents();
         for (int idx = tid; idx < n4; idx += 256) {
             const float4 v = sr4[idx];
             const float4 wv = nw4[idx];
@@ -1998,7 +1998,7 @@ __global__ void __launch_bounds__(256) post_conv_attnres_rmsnorm_1row_kernel(
 __global__ void logit_softcap_kernel(float* __restrict__ logits, int32_t n, float cap) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n) return;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     logits[idx] = cap * fast_tanh(logits[idx] / cap);
 }
 
@@ -2006,7 +2006,7 @@ __global__ void logit_softcap_kernel(float* __restrict__ logits, int32_t n, floa
 
 extern "C" {
 
-int32_t kiln_attnres_mix(
+int32_t barbatos_attnres_mix(
     const float* const* state_ptrs_host,
     int32_t n_states,
     const float* queries,
@@ -2026,7 +2026,7 @@ int32_t kiln_attnres_mix(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_ctrl_pair_norm(
+int32_t barbatos_ctrl_pair_norm(
     const float* dest,
     const float* msg,
     float* pair_out,
@@ -2040,7 +2040,7 @@ int32_t kiln_ctrl_pair_norm(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_ctrl_blend(
+int32_t barbatos_ctrl_blend(
     const float* dest,
     const float* msg,
     const float* gain_out,
@@ -2057,7 +2057,7 @@ int32_t kiln_ctrl_blend(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_ctrl_gain_forget_blend_bf16(
+int32_t barbatos_ctrl_gain_forget_blend_bf16(
     const float* dest,
     const float* msg,
     const float* z_f32,
@@ -2080,17 +2080,17 @@ int32_t kiln_ctrl_gain_forget_blend_bf16(
     }
     if (rows >= 2 && rank <= 64) {
         dim3 grid((dim + 15) / 16, (rows + 7) / 8, 1);
-        return (int32_t)kiln_launch_pdl(ctrl_gfb_3x_bf16_tile8_kernel, grid, dim3(128), 0, stream,
+        return (int32_t)barbatos_launch_pdl(ctrl_gfb_3x_bf16_tile8_kernel, grid, dim3(128), 0, stream,
             dest, 0, msg, z_f32,
             gain_bf16, forget_bf16, gain_bf16, forget_bf16, gain_bf16, forget_bf16,
             out, rows, dim, rank);
     }
     dim3 grid((dim + 15) / 16, rows);
-    return (int32_t)kiln_launch_pdl(ctrl_gain_forget_blend_bf16_kernel, grid, dim3(128), 0, stream,
+    return (int32_t)barbatos_launch_pdl(ctrl_gain_forget_blend_bf16_kernel, grid, dim3(128), 0, stream,
         dest, msg, z_f32, gain_bf16, forget_bf16, out, dim, rank);
 }
 
-int32_t kiln_ctrl_pair_norm_3x(
+int32_t barbatos_ctrl_pair_norm_3x(
     const float* dest_base,
     int32_t dest_is_distinct,
     const float* msg_base,
@@ -2107,7 +2107,7 @@ int32_t kiln_ctrl_pair_norm_3x(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_ctrl_down_bf16(
+int32_t barbatos_ctrl_down_bf16(
     const uint16_t* down0,
     const uint16_t* down1,
     const uint16_t* down2,
@@ -2129,19 +2129,19 @@ int32_t kiln_ctrl_down_bf16(
     if (rows >= 2) {
         if (n_slots == 1 && rows < 12) {
             dim3 grid(rank, (rows + 3) / 4, 1);
-            return (int32_t)kiln_launch_pdl(ctrl_down_bf16_tile4_kernel, grid, dim3(128), 0, stream,
+            return (int32_t)barbatos_launch_pdl(ctrl_down_bf16_tile4_kernel, grid, dim3(128), 0, stream,
                 down0, down1, down2, pair_in, z_out, rows, rank, in_dim);
         }
         dim3 grid(rank, (rows + 7) / 8, n_slots);
-        return (int32_t)kiln_launch_pdl(ctrl_down_bf16_tile8_kernel, grid, dim3(128), 0, stream,
+        return (int32_t)barbatos_launch_pdl(ctrl_down_bf16_tile8_kernel, grid, dim3(128), 0, stream,
             down0, down1, down2, pair_in, z_out, rows, rank, in_dim);
     }
     dim3 grid(rank, rows, n_slots);
-    return (int32_t)kiln_launch_pdl(ctrl_down_bf16_kernel, grid, dim3(128), 0, stream,
+    return (int32_t)barbatos_launch_pdl(ctrl_down_bf16_kernel, grid, dim3(128), 0, stream,
         down0, down1, down2, pair_in, z_out, rows, rank, in_dim);
 }
 
-int32_t kiln_ctrl_gfb_3x_bf16(
+int32_t barbatos_ctrl_gfb_3x_bf16(
     const float* dest_base,
     int32_t dest_is_distinct,
     const float* msg_base,
@@ -2165,17 +2165,17 @@ int32_t kiln_ctrl_gfb_3x_bf16(
     }
     if (rows >= 2 && rank <= 64) {
         dim3 grid((dim + 15) / 16, (rows + 7) / 8, 3);
-        return (int32_t)kiln_launch_pdl(ctrl_gfb_3x_bf16_tile8_kernel, grid, dim3(128), 0, stream,
+        return (int32_t)barbatos_launch_pdl(ctrl_gfb_3x_bf16_tile8_kernel, grid, dim3(128), 0, stream,
             dest_base, dest_is_distinct, msg_base, z_3x,
             g0, f0, g1, f1, g2, f2, out_3x, rows, dim, rank);
     }
     dim3 grid((dim + 15) / 16, rows, 3);
-    return (int32_t)kiln_launch_pdl(ctrl_gfb_3x_bf16_kernel, grid, dim3(128), 0, stream,
+    return (int32_t)barbatos_launch_pdl(ctrl_gfb_3x_bf16_kernel, grid, dim3(128), 0, stream,
         dest_base, dest_is_distinct, msg_base, z_3x,
         g0, f0, g1, f1, g2, f2, out_3x, rows, dim, rank);
 }
 
-int32_t kiln_rmsnorm_multi_f32(
+int32_t barbatos_rmsnorm_multi_f32(
     const float* x_base,
     const float* w0,
     const float* w1,
@@ -2190,11 +2190,11 @@ int32_t kiln_rmsnorm_multi_f32(
 ) {
     if (rows <= 0 || n_slots <= 0) return 0;
     dim3 grid(rows, n_slots);
-    return (int32_t)kiln_launch_pdl(rmsnorm_multi_f32_kernel, grid, dim3(256), 0, stream,
+    return (int32_t)barbatos_launch_pdl(rmsnorm_multi_f32_kernel, grid, dim3(256), 0, stream,
         x_base, w0, w1, w2, out_base, (SmemQ8_1*)q8_1_out_base, rows, dim, eps);
 }
 
-int32_t kiln_attn_prep_and_store(
+int32_t barbatos_attn_prep_and_store(
     const float* yq,
     const float* yr,
     const float* yk,
@@ -2226,10 +2226,10 @@ int32_t kiln_attn_prep_and_store(
     void* stream
 ) {
     if (rows <= 0) return 0;
-    dim3 grid(rows, KILN_KV_HEADS);
-    const int32_t inline_upd = (rows <= (KILN_CONV_RING - KILN_CONV_LEN + 1)) ? 1 : 0;
+    dim3 grid(rows, BARBATOS_KV_HEADS);
+    const int32_t inline_upd = (rows <= (BARBATOS_CONV_RING - BARBATOS_CONV_LEN + 1)) ? 1 : 0;
     if (inline_upd) {
-        return (int32_t)kiln_launch_pdl(attn_prep_and_store_kernel, grid, dim3(128), 0, stream,
+        return (int32_t)barbatos_launch_pdl(attn_prep_and_store_kernel, grid, dim3(128), 0, stream,
             yq, yr, yk, yv, yk_taps, yv_taps, k_conv_w, v_conv_w, q_clip_w, r_clip_w,
             k_ring, v_ring, (const uint64_t*)nullptr, (const uint64_t*)nullptr,
             (const uint64_t*)nullptr, (const uint64_t*)nullptr, (const int32_t*)nullptr, (int32_t)0,
@@ -2244,14 +2244,14 @@ int32_t kiln_attn_prep_and_store(
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return (int32_t)err;
 
-    const int n_upd = rows < KILN_CONV_RING ? rows : KILN_CONV_RING;
-    const int kv_dim = KILN_KV_HEADS * KILN_HEAD_DIM;
+    const int n_upd = rows < BARBATOS_CONV_RING ? rows : BARBATOS_CONV_RING;
+    const int kv_dim = BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
     dim3 rgrid((kv_dim + 255) / 256, n_upd);
     ring_update_2x_kernel<<<rgrid, 256, 0, (cudaStream_t)stream>>>(yk, k_ring, yv, v_ring, pos, rows, kv_dim);
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_attn_prep_and_store_batch(
+int32_t barbatos_attn_prep_and_store_batch(
     const float* yq,
     const float* yr,
     const float* yk,
@@ -2285,15 +2285,15 @@ int32_t kiln_attn_prep_and_store_batch(
     void* stream
 ) {
     if (rows <= 0) return 0;
-    dim3 grid(rows, KILN_KV_HEADS);
-    return (int32_t)kiln_launch_pdl(attn_prep_and_store_kernel, grid, dim3(128), 0, stream,
+    dim3 grid(rows, BARBATOS_KV_HEADS);
+    return (int32_t)barbatos_launch_pdl(attn_prep_and_store_kernel, grid, dim3(128), 0, stream,
         yq, yr, yk, yv, yk_taps, yv_taps, k_conv_w, v_conv_w, q_clip_w, r_clip_w,
         (float*)nullptr, (float*)nullptr, k_ring_tbl, v_ring_tbl, swa_k_tbl, swa_v_tbl, batch_slots, batch_page_stride,
         pos, is_full, (int32_t)1, qk_clip, rel_clip, log_floor, log_alpha, eps,
         (uint8_t*)nullptr, (uint8_t*)nullptr, swa_cap, fp8_page_pool, batch_page_ids, full_visit_idx, q_out, r_out);
 }
 
-int32_t kiln_post_conv_resid(
+int32_t barbatos_post_conv_resid(
     const float* x,
     const float* taps,
     float* ring,
@@ -2305,10 +2305,10 @@ int32_t kiln_post_conv_resid(
     void* stream
 ) {
     if (rows <= 0) return 0;
-    const int32_t inline_upd = (rows <= (KILN_CONV_RING - KILN_CONV_LEN + 1)) ? 1 : 0;
+    const int32_t inline_upd = (rows <= (BARBATOS_CONV_RING - BARBATOS_CONV_LEN + 1)) ? 1 : 0;
     dim3 grid((dim + 255) / 256, rows);
     if (inline_upd) {
-        return (int32_t)kiln_launch_pdl(post_conv_resid_kernel, grid, dim3(256), 0, stream,
+        return (int32_t)barbatos_launch_pdl(post_conv_resid_kernel, grid, dim3(256), 0, stream,
             x, taps, ring, (const uint64_t*)nullptr, (const int32_t*)nullptr, resid, pos, out, rows, dim, inline_upd);
     }
     post_conv_resid_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
@@ -2316,13 +2316,13 @@ int32_t kiln_post_conv_resid(
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return (int32_t)err;
 
-    const int n_upd = rows < KILN_CONV_RING ? rows : KILN_CONV_RING;
+    const int n_upd = rows < BARBATOS_CONV_RING ? rows : BARBATOS_CONV_RING;
     dim3 rgrid((dim + 255) / 256, n_upd);
     ring_update_kernel<<<rgrid, 256, 0, (cudaStream_t)stream>>>(x, ring, pos, rows, dim);
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_post_conv_resid_batch(
+int32_t barbatos_post_conv_resid_batch(
     const float* x,
     const float* taps,
     const uint64_t* ring_tbl,
@@ -2336,11 +2336,11 @@ int32_t kiln_post_conv_resid_batch(
 ) {
     if (rows <= 0) return 0;
     dim3 grid((dim + 255) / 256, rows);
-    return (int32_t)kiln_launch_pdl(post_conv_resid_kernel, grid, dim3(256), 0, stream,
+    return (int32_t)barbatos_launch_pdl(post_conv_resid_kernel, grid, dim3(256), 0, stream,
         x, taps, (float*)nullptr, ring_tbl, batch_slots, resid, pos, out, rows, dim, (int32_t)1);
 }
 
-int32_t kiln_attnres_rmsnorm_q8_1row(
+int32_t barbatos_attnres_rmsnorm_q8_1row(
     const float* const* state_ptrs_host,
     int32_t n_states,
     const float* queries,
@@ -2357,11 +2357,11 @@ int32_t kiln_attnres_rmsnorm_q8_1row(
     if (rows <= 0 || n_states <= 0 || n_states > kMaxMix || n_queries <= 0 || n_queries > 3) return 0;
     MixPtrs mp{};
     for (int i = 0; i < n_states; ++i) mp.s[i] = state_ptrs_host[i];
-    return (int32_t)kiln_launch_pdl(attnres_rmsnorm_q8_1row_kernel, dim3(rows), dim3(256), 0, stream,
+    return (int32_t)barbatos_launch_pdl(attnres_rmsnorm_q8_1row_kernel, dim3(rows), dim3(256), 0, stream,
         mp, n_states, queries, n_queries, w0, w1, w2, (SmemQ8_1*)q8_1_out_base, rows, dim, eps);
 }
 
-int32_t kiln_loop_pre_ctrl_1row(
+int32_t barbatos_loop_pre_ctrl_1row(
     const float* bank0,
     const float* bank1,
     const float* msg_query,
@@ -2380,12 +2380,12 @@ int32_t kiln_loop_pre_ctrl_1row(
     if (rows <= 0 || n_states <= 0 || n_states > kMaxMix) return 0;
     MixPtrs mp{};
     for (int i = 0; i < n_states; ++i) mp.s[i] = state_ptrs_host[i];
-    return (int32_t)kiln_launch_pdl(loop_pre_ctrl_1row_kernel, dim3(rows), dim3(256), 0, stream,
+    return (int32_t)barbatos_launch_pdl(loop_pre_ctrl_1row_kernel, dim3(rows), dim3(256), 0, stream,
         bank0, bank1, msg_query, mp, n_states, attn_res_query, n_in,
         msgs_out, mix_out, pair_out_3x, rows, dim, eps);
 }
 
-int32_t kiln_post_conv_attnres_rmsnorm_1row(
+int32_t barbatos_post_conv_attnres_rmsnorm_1row(
     const float* x,
     const float* taps,
     float* ring,
@@ -2407,9 +2407,9 @@ int32_t kiln_post_conv_attnres_rmsnorm_1row(
     if (rows <= 0) return 0;
     MixPtrs mp{};
     for (int i = 0; i < n_prior_blocks; ++i) mp.s[i] = prior_block_ptrs_host[i];
-    const int32_t inline_upd = (rows <= (KILN_CONV_RING - KILN_CONV_LEN + 1)) ? 1 : 0;
+    const int32_t inline_upd = (rows <= (BARBATOS_CONV_RING - BARBATOS_CONV_LEN + 1)) ? 1 : 0;
     if (inline_upd) {
-        return (int32_t)kiln_launch_pdl(post_conv_attnres_rmsnorm_1row_kernel, dim3(rows), dim3(256), 0, stream,
+        return (int32_t)barbatos_launch_pdl(post_conv_attnres_rmsnorm_1row_kernel, dim3(rows), dim3(256), 0, stream,
             x, taps, ring, (const uint64_t*)nullptr, (const int32_t*)nullptr, resid_add, pos, resid_out, mp, n_prior_blocks, res_query, norm_w,
             msg3_for_pair, pair_out, final_out, inline_upd, dim, eps);
     }
@@ -2418,13 +2418,13 @@ int32_t kiln_post_conv_attnres_rmsnorm_1row(
         msg3_for_pair, pair_out, final_out, inline_upd, dim, eps);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return (int32_t)err;
-    const int n_upd = rows < KILN_CONV_RING ? rows : KILN_CONV_RING;
+    const int n_upd = rows < BARBATOS_CONV_RING ? rows : BARBATOS_CONV_RING;
     dim3 rgrid((dim + 255) / 256, n_upd);
     ring_update_kernel<<<rgrid, 256, 0, (cudaStream_t)stream>>>(x, ring, pos, rows, dim);
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_post_conv_attnres_rmsnorm_batch(
+int32_t barbatos_post_conv_attnres_rmsnorm_batch(
     const float* x,
     const float* taps,
     const uint64_t* ring_tbl,
@@ -2447,14 +2447,14 @@ int32_t kiln_post_conv_attnres_rmsnorm_batch(
     if (rows <= 0) return 0;
     MixPtrs mp{};
     for (int i = 0; i < n_prior_blocks; ++i) mp.s[i] = prior_block_ptrs_host[i];
-    return (int32_t)kiln_launch_pdl(post_conv_attnres_rmsnorm_1row_kernel, dim3(rows), dim3(256), 0, stream,
+    return (int32_t)barbatos_launch_pdl(post_conv_attnres_rmsnorm_1row_kernel, dim3(rows), dim3(256), 0, stream,
         x, taps, (float*)nullptr, ring_tbl, batch_slots, resid_add, pos, resid_out, mp, n_prior_blocks,
         res_query, norm_w, msg3_for_pair, pair_out, final_out, (int32_t)1, dim, eps);
 }
 
-int32_t kiln_logit_softcap_f32(float* logits, int32_t n, float cap, void* stream) {
+int32_t barbatos_logit_softcap_f32(float* logits, int32_t n, float cap, void* stream) {
     if (n <= 0 || cap <= 0.0f) return 0;
-    return (int32_t)kiln_launch_pdl(logit_softcap_kernel, dim3((n + 255) / 256), dim3(256), 0, stream, logits, n, cap);
+    return (int32_t)barbatos_launch_pdl(logit_softcap_kernel, dim3((n + 255) / 256), dim3(256), 0, stream, logits, n, cap);
 }
 
 } // extern "C"

@@ -1,0 +1,27 @@
+[package]
+name = "barbatos-server"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "barbatos"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+barbatos-core = { path = "../barbatos-core" }
+barbatos-cuda-sys = { path = "../barbatos-cuda-sys" }
+barbatos-kv = { path = "../barbatos-kv" }
+barbatos-loader = { path = "../barbatos-loader" }
+barbatos-rsi = { path = "../barbatos-rsi" }
+barbatos-tir = { path = "../barbatos-tir" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tower-http.workspace = true
+tracing.workspace = true
+uuid.workspace = true

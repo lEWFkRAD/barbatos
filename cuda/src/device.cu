@@ -1,4 +1,4 @@
-#include "kiln_cuda.h"
+#include "barbatos_cuda.h"
 
 #include <cuda_runtime.h>
 #include <cstdio>
@@ -226,7 +226,7 @@ __global__ void contrastive_blend_f32_kernel(float* __restrict__ dst,
 
 extern "C" {
 
-int32_t kiln_cuda_device_count(void) {
+int32_t barbatos_cuda_device_count(void) {
     int count = 0;
     cudaError_t err = cudaGetDeviceCount(&count);
     if (err != cudaSuccess) {
@@ -236,7 +236,7 @@ int32_t kiln_cuda_device_count(void) {
     return count;
 }
 
-int32_t kiln_cuda_init(int32_t device_id, KilnGpuInfo* out_info) {
+int32_t barbatos_cuda_init(int32_t device_id, BarbatosGpuInfo* out_info) {
     cudaError_t err = cudaSetDevice(device_id);
     if (err != cudaSuccess) return set_err(err, "cudaSetDevice");
 
@@ -260,7 +260,7 @@ int32_t kiln_cuda_init(int32_t device_id, KilnGpuInfo* out_info) {
     return 0;
 }
 
-int32_t kiln_cuda_mem_info(int32_t device_id, uint64_t* out_free, uint64_t* out_total) {
+int32_t barbatos_cuda_mem_info(int32_t device_id, uint64_t* out_free, uint64_t* out_total) {
     cudaError_t err = cudaSetDevice(device_id);
     if (err != cudaSuccess) return set_err(err, "cudaSetDevice");
     size_t free_b = 0, total_b = 0;
@@ -271,7 +271,7 @@ int32_t kiln_cuda_mem_info(int32_t device_id, uint64_t* out_free, uint64_t* out_
     return 0;
 }
 
-int32_t kiln_cuda_stream_create(void** out_stream) {
+int32_t barbatos_cuda_stream_create(void** out_stream) {
     cudaStream_t s = nullptr;
     cudaError_t err = cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
     if (err != cudaSuccess) return set_err(err, "cudaStreamCreateWithFlags");
@@ -279,16 +279,16 @@ int32_t kiln_cuda_stream_create(void** out_stream) {
     return 0;
 }
 
-int32_t kiln_cuda_stream_destroy(void* stream) {
+int32_t barbatos_cuda_stream_destroy(void* stream) {
     if (!stream) return 0;
     return set_err(cudaStreamDestroy((cudaStream_t)stream), "cudaStreamDestroy");
 }
 
-int32_t kiln_cuda_stream_sync(void* stream) {
+int32_t barbatos_cuda_stream_sync(void* stream) {
     return set_err(cudaStreamSynchronize((cudaStream_t)stream), "cudaStreamSynchronize");
 }
 
-int32_t kiln_cuda_malloc(void** out_ptr, size_t bytes) {
+int32_t barbatos_cuda_malloc(void** out_ptr, size_t bytes) {
     void* p = nullptr;
     cudaError_t err = cudaMalloc(&p, bytes == 0 ? 16 : bytes);
     if (err != cudaSuccess) return set_err(err, "cudaMalloc");
@@ -296,12 +296,12 @@ int32_t kiln_cuda_malloc(void** out_ptr, size_t bytes) {
     return 0;
 }
 
-int32_t kiln_cuda_free(void* ptr) {
+int32_t barbatos_cuda_free(void* ptr) {
     if (!ptr) return 0;
     return set_err(cudaFree(ptr), "cudaFree");
 }
 
-int32_t kiln_cuda_malloc_pinned(void** out_ptr, size_t bytes) {
+int32_t barbatos_cuda_malloc_pinned(void** out_ptr, size_t bytes) {
     void* p = nullptr;
     cudaError_t err = cudaMallocHost(&p, bytes == 0 ? 16 : bytes);
     if (err != cudaSuccess) return set_err(err, "cudaMallocHost");
@@ -309,32 +309,32 @@ int32_t kiln_cuda_malloc_pinned(void** out_ptr, size_t bytes) {
     return 0;
 }
 
-int32_t kiln_cuda_free_pinned(void* ptr) {
+int32_t barbatos_cuda_free_pinned(void* ptr) {
     if (!ptr) return 0;
     return set_err(cudaFreeHost(ptr), "cudaFreeHost");
 }
 
-int32_t kiln_cuda_memset_async(void* ptr, int32_t value, size_t bytes, void* stream) {
+int32_t barbatos_cuda_memset_async(void* ptr, int32_t value, size_t bytes, void* stream) {
     return set_err(cudaMemsetAsync(ptr, value, bytes, (cudaStream_t)stream), "cudaMemsetAsync");
 }
 
-int32_t kiln_cuda_memcpy_h2d_async(void* dst, const void* src, size_t bytes, void* stream) {
+int32_t barbatos_cuda_memcpy_h2d_async(void* dst, const void* src, size_t bytes, void* stream) {
     return set_err(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, (cudaStream_t)stream), "cudaMemcpyH2D");
 }
 
-int32_t kiln_cuda_memcpy_d2h_async(void* dst, const void* src, size_t bytes, void* stream) {
+int32_t barbatos_cuda_memcpy_d2h_async(void* dst, const void* src, size_t bytes, void* stream) {
     return set_err(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, (cudaStream_t)stream), "cudaMemcpyD2H");
 }
 
-int32_t kiln_cuda_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream) {
+int32_t barbatos_cuda_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream) {
     return set_err(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, (cudaStream_t)stream), "cudaMemcpyD2D");
 }
 
-const char* kiln_cuda_last_error(void) {
+const char* barbatos_cuda_last_error(void) {
     return g_last_err;
 }
 
-int32_t kiln_cuda_vec_add_f32(const float* a, const float* b, float* out, int32_t n, void* stream) {
+int32_t barbatos_cuda_vec_add_f32(const float* a, const float* b, float* out, int32_t n, void* stream) {
     if (n <= 0) return 0;
     int32_t threads = 256;
     int32_t blocks = (n + threads - 1) / threads;
@@ -342,13 +342,13 @@ int32_t kiln_cuda_vec_add_f32(const float* a, const float* b, float* out, int32_
     return set_err(cudaGetLastError(), "vec_add_f32_kernel");
 }
 
-int32_t kiln_argmax_f32(const float* logits, int32_t* out_ids, int32_t rows, int32_t vocab, void* stream) {
+int32_t barbatos_argmax_f32(const float* logits, int32_t* out_ids, int32_t rows, int32_t vocab, void* stream) {
     if (rows <= 0 || vocab <= 0) return 0;
     argmax_f32_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(logits, out_ids, vocab);
     return set_err(cudaGetLastError(), "argmax_f32_kernel");
 }
 
-int32_t kiln_sample_gumbel_f32(
+int32_t barbatos_sample_gumbel_f32(
     const float* logits,
     int32_t* out_ids,
     int32_t rows,
@@ -362,11 +362,11 @@ int32_t kiln_sample_gumbel_f32(
     return set_err(cudaGetLastError(), "sample_gumbel_f32_kernel");
 }
 
-int32_t kiln_graph_begin_capture(void* stream) {
+int32_t barbatos_graph_begin_capture(void* stream) {
     return set_err(cudaStreamBeginCapture((cudaStream_t)stream, cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
 }
 
-int32_t kiln_graph_end_capture(void* stream, void** out_exec) {
+int32_t barbatos_graph_end_capture(void* stream, void** out_exec) {
     cudaGraph_t graph = nullptr;
     cudaError_t err = cudaStreamEndCapture((cudaStream_t)stream, &graph);
     if (err != cudaSuccess) return set_err(err, "cudaStreamEndCapture");
@@ -378,16 +378,16 @@ int32_t kiln_graph_end_capture(void* stream, void** out_exec) {
     return 0;
 }
 
-int32_t kiln_graph_launch(void* exec, void* stream) {
+int32_t barbatos_graph_launch(void* exec, void* stream) {
     return set_err(cudaGraphLaunch((cudaGraphExec_t)exec, (cudaStream_t)stream), "cudaGraphLaunch");
 }
 
-int32_t kiln_graph_destroy(void* exec) {
+int32_t barbatos_graph_destroy(void* exec) {
     if (!exec) return 0;
     return set_err(cudaGraphExecDestroy((cudaGraphExec_t)exec), "cudaGraphExecDestroy");
 }
 
-int32_t kiln_cuda_event_create(void** out_event) {
+int32_t barbatos_cuda_event_create(void** out_event) {
     cudaEvent_t ev = nullptr;
     cudaError_t err = cudaEventCreate(&ev);
     if (err != cudaSuccess) return set_err(err, "cudaEventCreate");
@@ -395,20 +395,20 @@ int32_t kiln_cuda_event_create(void** out_event) {
     return 0;
 }
 
-int32_t kiln_cuda_event_destroy(void* event) {
+int32_t barbatos_cuda_event_destroy(void* event) {
     if (!event) return 0;
     return set_err(cudaEventDestroy((cudaEvent_t)event), "cudaEventDestroy");
 }
 
-int32_t kiln_cuda_event_record(void* event, void* stream) {
+int32_t barbatos_cuda_event_record(void* event, void* stream) {
     return set_err(cudaEventRecord((cudaEvent_t)event, (cudaStream_t)stream), "cudaEventRecord");
 }
 
-int32_t kiln_cuda_event_elapsed_ms(float* out_ms, void* start_event, void* end_event) {
+int32_t barbatos_cuda_event_elapsed_ms(float* out_ms, void* start_event, void* end_event) {
     return set_err(cudaEventElapsedTime(out_ms, (cudaEvent_t)start_event, (cudaEvent_t)end_event), "cudaEventElapsedTime");
 }
 
-int32_t kiln_contrastive_blend_f32(float* dst_logits, const float* early_logits, int32_t n, float alpha, void* stream) {
+int32_t barbatos_contrastive_blend_f32(float* dst_logits, const float* early_logits, int32_t n, float alpha, void* stream) {
     if (n <= 0) return 0;
     contrastive_blend_f32_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(dst_logits, early_logits, n, alpha);
     return set_err(cudaGetLastError(), "contrastive_blend_f32_kernel");

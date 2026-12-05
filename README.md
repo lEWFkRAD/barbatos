@@ -2,7 +2,7 @@
   <img src="assets/barbatos-hero.jpg" alt="BARBATOS // ASW-G-08 Twin-Reactor Looped-MoE Engine" width="100%" />
 </p>
 
-<h1 align="center">KILN // BARBATOS (<code>ASW-G-08</code>)</h1>
+<h1 align="center">BARBATOS (<code>ASW-G-08</code>)</h1>
 
 <p align="center">
   <strong>Native Rust + NVIDIA Blackwell (SM 12.0) Twin-Reactor Looped-MoE Inference Engine</strong><br/>
@@ -19,7 +19,7 @@
 
 ---
 
-**Kiln** is a ground-up **Rust + CUDA 13.0 (`sm_120`)** inference engine powering **Barbatos (`ASW-G-08`)** — a single-process, single-GPU **Twin-Reactor** runtime that co-hosts two heterogeneous looped Mixture-of-Experts models simultaneously on one **RTX PRO 6000 Blackwell (`96 GiB`)**:
+**Barbatos (`ASW-G-08`)** is a ground-up **Rust + CUDA 13.0 (`sm_120`)** single-process, single-GPU **Twin-Reactor** inference engine that co-hosts two heterogeneous looped Mixture-of-Experts models simultaneously on one **RTX PRO 6000 Blackwell (`96 GiB`)**:
 
 - **Motor A (Cobalt Reactor) — `Inkling 2 Mini`:** 48-visit looped MoE with Split-State Paged CoW KV, Cross-Loop `ResidualQuant` INT2 compression, 5-layer GPU **DFlash2** block-8 speculative decoding, native in-loop **Tool-Integrated Reasoning (TIR)**, and zero-restart **Surgical RSI** expert overlays.
 - **Motor B (Crimson Reactor) — `Looped Qwen4-35B-A3B`:** 40-layer hybrid **Gated DeltaNet (GDN)** + **Query-Sparse Attention (QSA)** + 4-stream **Hyper-Connections (HC)** with NVMe-offloaded `Q4_0` Per-Layer Embeddings (`0 GiB` VRAM), Blackwell CUDA-Graph decode, and native **Open-Channel `v4` Pure-Recurrence (`T=3`, `L12..27`)** sidecar support (`0` active LoRAs, `100%` frozen base weights).
@@ -86,23 +86,23 @@ All scores below are evaluated on the official cached datasets with deterministi
 | **NVFP4 & Q8_0 MoE Dispatch** | `cuda/src/moe_overlay.cu` | Sigmoid / softmax-256 routers, per-layer lock-free overlay pointer tables, fused Q8_1 prep + grouped expert dispatch, and large-batch `M_TILE=128` Tensor Core NVFP4 & Q8_0 MoE kernels. |
 | **Gated DeltaNet (GDN)** | `cuda/src/qwen4_gdn.cu` | Zero-spill 128-CTA (`dim3(32, 4)`, `float col[32]`/thread) Blackwell GDN recurrence + causal depthwise `conv1d + SiLU` + gated RMSNorm (`0` local-memory register spills). |
 | **Query-Sparse Attention (QSA)** | `cuda/src/qwen4_qsa.cu` | Warp-cooperative GQA-8 shared-KV (`TK=4` FP8→SMEM) kernel with 8× parallel warp indexer block scoring and device-position (`d_pos`) CUDA-Graph compatibility. |
-| **4-Stream HC & Open-Channel `v4` Loop** | `cuda/src/qwen4_hc.cu`, `crates/kiln-core/src/qwen4_loop_v4.rs` | Strict IEEE FP32 (compiled *without* `--use_fast_math`) 4-stream Hyper-Connections, Gen-5 contraction-gated adaptive exit blend, and bit-exact **Open-Channel `v4` (`delta_rms_match=true`, `s_hat_mode="rms_match"`, `LoopCD-Hidden`)** pure-recurrence adapter loader for [`Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) (`T=3, L12..27`, `24 MB` VRAM, `0` LoRAs). |
-| **DFlash2 Speculative Decoding** | `cuda/src/dflash2.cu`, `crates/kiln-core/src/dflash2.rs` | 5-layer GPU block-8 confidence-gated speculative drafter with slot-agnostic batched verification. |
-| **Split-State Paged CoW KV + Prefix Snapshots** | `crates/kiln-kv/`, `crates/kiln-core/src/runtime.rs` | Fixed micro-state pool + 16-tok Paged CoW full-attention KV with `ResidualQuant` INT2 (`256 KiB → 164 KiB → 128 KiB`), multi-system CoW prefix snapshots (`152K tok/s` warm reuse on Motor A), and 4-aligned ~88 MiB GPU D2D recurrent snapshots (`98K tok/s` warm reuse on Motor B). |
-| **Native TIR & Zero-Restart RSI** | `crates/kiln-tir/`, `crates/kiln-rsi/` | In-loop TIR FSM (`python_calc`, `ctx_grep`, `ctx_lines`, `motor_consult`, `motor_delegate`), HMAC-gated Unix socket workers, and live Shadow A/B surgical MoE expert delta overlays (`X-Kiln-Overlay`). |
+| **4-Stream HC & Open-Channel `v4` Loop** | `cuda/src/qwen4_hc.cu`, `crates/barbatos-core/src/qwen4_loop_v4.rs` | Strict IEEE FP32 (compiled *without* `--use_fast_math`) 4-stream Hyper-Connections, Gen-5 contraction-gated adaptive exit blend, and bit-exact **Open-Channel `v4` (`delta_rms_match=true`, `s_hat_mode="rms_match"`, `LoopCD-Hidden`)** pure-recurrence adapter loader for [`Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) (`T=3, L12..27`, `24 MB` VRAM, `0` LoRAs). |
+| **DFlash2 Speculative Decoding** | `cuda/src/dflash2.cu`, `crates/barbatos-core/src/dflash2.rs` | 5-layer GPU block-8 confidence-gated speculative drafter with slot-agnostic batched verification. |
+| **Split-State Paged CoW KV + Prefix Snapshots** | `crates/barbatos-kv/`, `crates/barbatos-core/src/runtime.rs` | Fixed micro-state pool + 16-tok Paged CoW full-attention KV with `ResidualQuant` INT2 (`256 KiB → 164 KiB → 128 KiB`), multi-system CoW prefix snapshots (`152K tok/s` warm reuse on Motor A), and 4-aligned ~88 MiB GPU D2D recurrent snapshots (`98K tok/s` warm reuse on Motor B). |
+| **Native TIR & Zero-Restart RSI** | `crates/barbatos-tir/`, `crates/barbatos-rsi/` | In-loop TIR FSM (`python_calc`, `ctx_grep`, `ctx_lines`, `motor_consult`, `motor_delegate`), HMAC-gated Unix socket workers, and live Shadow A/B surgical MoE expert delta overlays (`X-Barbatos-Overlay`). |
 
 ### Crate Map (`7 Rust Crates + SM 12.0 CUDA Library`)
 
 | Crate / Directory | Role |
 |---|---|
 | `cuda/` | Blackwell SM 12.0 C-ABI kernels (`dense_gemv`, `moe_overlay`, `inkling_ops`, `attention`, `dflash2`, `qwen4_hc`, `qwen4_gdn`, `qwen4_qsa`, `qwen4_ple`, `dual_ops`) |
-| `crates/kiln-cuda-sys` | `nvcc -arch=sm_120 -O3` build system, safe RAII `DeviceBuf` / `CudaStream` / `CudaGraphExec`, and hardware parity test suite |
-| `crates/kiln-loader` | `BASALTMF v2` (`.basalt`) SHA-256 verified container reader, Inkling BPE & Qwen4 tiktoken/chat tokenizers |
-| `crates/kiln-kv` | Split-State Paged CoW KV arena, radix prefix tree, `ResidualQuant` INT2 compaction, 3-tier GPU/RAM/NVMe mover |
-| `crates/kiln-tir` | Native in-loop TIR state machine, secret redactor, read-only/mutating gate, Unix-socket worker client |
-| `crates/kiln-rsi` | Surgical NVFP4 / Q8_0 MoE expert delta overlays with atomic promote/rollback and refcounted VRAM reclamation |
-| `crates/kiln-core` | `Inkling2Executor`, `Qwen4Executor`, `Qwen4LoopAdapterV4`, `DualMotorCoordinator`, EVOI v3, UTF-8 Byte-Trie KL-Barycenter, Plato's Key bridge |
-| `crates/kiln-server` | OpenAI-compatible Axum HTTP/SSE server (`/v1/chat/completions`, `/v1/models`, `/v1/health`, `/v1/status`, `/v1/kv/telemetry`, `/v1/rsi/overlays/*`) |
+| `crates/barbatos-cuda-sys` | `nvcc -arch=sm_120 -O3` build system, safe RAII `DeviceBuf` / `CudaStream` / `CudaGraphExec`, and hardware parity test suite |
+| `crates/barbatos-loader` | `BASALTMF v2` (`.basalt`) SHA-256 verified container reader, Inkling BPE & Qwen4 tiktoken/chat tokenizers |
+| `crates/barbatos-kv` | Split-State Paged CoW KV arena, radix prefix tree, `ResidualQuant` INT2 compaction, 3-tier GPU/RAM/NVMe mover |
+| `crates/barbatos-tir` | Native in-loop TIR state machine, secret redactor, read-only/mutating gate, Unix-socket worker client |
+| `crates/barbatos-rsi` | Surgical NVFP4 / Q8_0 MoE expert delta overlays with atomic promote/rollback and refcounted VRAM reclamation |
+| `crates/barbatos-core` | `Inkling2Executor`, `Qwen4Executor`, `Qwen4LoopAdapterV4`, `DualMotorCoordinator`, EVOI v3, UTF-8 Byte-Trie KL-Barycenter, Plato's Key bridge |
+| `crates/barbatos-server` | OpenAI-compatible Axum HTTP/SSE server (`/v1/chat/completions`, `/v1/models`, `/v1/health`, `/v1/status`, `/v1/kv/telemetry`, `/v1/rsi/overlays/*`) |
 | `tools/` | `pack_qwen4_basalt.py` (BF16 → NVFP4/Q8_0 `.basalt` packer), `dual_motor_service.py`, `train_platos_key.py`, `bench_standard_frontier.py`, `bench_barbatos_speed.py` |
 
 ---
@@ -113,7 +113,7 @@ All scores below are evaluated on the official cached datasets with deterministi
 
 ```bash
 cargo test --release --workspace
-cargo build --release -p kiln-server
+cargo build --release -p barbatos-server
 ```
 
 ### 2. Pack a BF16 `Qwen4-35B-A3B` Checkpoint into `.basalt` (NVFP4 + Q8_0 Coda)
@@ -129,7 +129,7 @@ python3 tools/pack_qwen4_basalt.py \
 ### 3. Direct GPU Generation with Open-Channel `v4` (`T=3`) Pure Recurrence
 
 ```bash
-./target/release/kiln generate \
+./target/release/barbatos generate \
   --model /path/to/Qwen4-35B-A3B-Base-NVFP4-q8coda.basalt \
   --qwen4-loop-adapter /path/to/qwen4-loop-v4-t3 \
   --prompt "Solve for all real x: x^3 - 6x^2 + 11x - 6 = 0" \
@@ -139,7 +139,7 @@ python3 tools/pack_qwen4_basalt.py \
 ### 4. Launch Co-Resident Barbatos Twin-Reactor Server (`:8012`)
 
 ```bash
-./target/release/kiln serve \
+./target/release/barbatos serve \
   --model /path/to/Inkling-2-Mini.basalt \
   --peer-model /path/to/Qwen4-35B-A3B-Base-NVFP4-q8coda.basalt \
   --qwen4-loop-adapter /path/to/qwen4-loop-v4-t3 \

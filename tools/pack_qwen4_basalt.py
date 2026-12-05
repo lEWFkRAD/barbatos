@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Pack BF16 Qwen/Qwen4-35B-A3B (+ Gen-4 looped control weights) into a comprehensive
-BASALTMF v2 (.basalt) model pack for Dual-Motor Kiln.
+BASALTMF v2 (.basalt) model pack for Barbatos Twin-Reactor.
 
 Sections written (2 MiB aligned, SHA-256 verified):
   experts          40 layers x 256 routed experts [gate | up | down]:
@@ -737,7 +737,7 @@ def main() -> None:
     ap.add_argument("--out", default="/home/jeffrey-watts/models/Qwen4-35B-A3B-Looped-Gen4-NVFP4-q8coda.basalt")
     ap.add_argument("--name", default=None)
     ap.add_argument("--tokenizer-basalt", default="/home/jeffrey-watts/models/Qwen4-35B-A3B-Looped-Gen4-NVFP4-q8coda.basalt")
-    ap.add_argument("--so", default="/home/jeffrey-watts/kiln/tools/libqwen4_quant.so")
+    ap.add_argument("--so", default="/home/jeffrey-watts/barbatos/tools/libqwen4_quant.so")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
 
