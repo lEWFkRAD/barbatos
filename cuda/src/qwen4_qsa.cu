@@ -6,6 +6,7 @@
 //     Pools 4 RAW keys by mean -> RMSNorm (+1 folded) -> NEOX RoPE at block's first cell b*4
 
 #include "barbatos_cuda.h"
+#include "barbatos_pdl.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -13,6 +14,12 @@
 #include <cmath>
 
 namespace {
+
+struct __align__(16) QsaSmemQ8_1 {
+    int32_t qs[8];
+    float d;
+    float _pad[3];
+};
 
 __device__ __forceinline__ float sigmoid_qsa(float x) {
     return 1.0f / (1.0f + __expf(-x));
@@ -576,6 +583,7 @@ __global__ void __launch_bounds__(256) qwen4_qsa_attn_gate_gqa8_kernel(
         __shared__ float s_wmax[8];
         __shared__ int s_hist[64];
         __shared__ int s_sel[512];
+        __shared__ float s_bscores[2048]; // 8 KiB SMEM cache: eliminates 3x redundant indexer scoring for ctx <= 9K!
         __shared__ int s_sel_cnt;
         __shared__ float s_bmin;
         __shared__ float s_inv_span;
@@ -592,10 +600,10 @@ __global__ void __launch_bounds__(256) qwen4_qsa_attn_gate_gqa8_kernel(
 
         auto score_block = [&](int b) -> float {
             const uint8_t* bk = idx_k_blk + (size_t)b * 128;
-            const float k0 = fp8_e4m3_to_f32(bk[lane]);
-            const float k1 = fp8_e4m3_to_f32(bk[lane + 32]);
-            const float k2 = fp8_e4m3_to_f32(bk[lane + 64]);
-            const float k3 = fp8_e4m3_to_f32(bk[lane + 96]);
+            const float k0 = fp8_e4m3_to_f32(__ldg(&bk[lane]));
+            const float k1 = fp8_e4m3_to_f32(__ldg(&bk[lane + 32]));
+            const float k2 = fp8_e4m3_to_f32(__ldg(&bk[lane + 64]));
+            const float k3 = fp8_e4m3_to_f32(__ldg(&bk[lane + 96]));
             float sc = 0.0f;
 #pragma unroll
             for (int ih = 0; ih < 4; ++ih) {
@@ -608,12 +616,14 @@ __global__ void __launch_bounds__(256) qwen4_qsa_attn_gate_gqa8_kernel(
             return sc;
         };
 
-        // Pass A: min/max block score (8 warps parallel, zero barriers inside loop!)
+        // Pass A: min/max block score (8 warps parallel) + cache all scores in s_bscores when n_blocks <= 2048!
+        const bool cached = (n_blocks <= 2048);
         float wmin = INFINITY;
         float wmax = -INFINITY;
         for (int b = warp; b < n_blocks; b += 8) {
             const float sc = score_block(b);
             if (lane == 0) {
+                if (cached) s_bscores[b] = sc;
                 wmin = fminf(wmin, sc);
                 wmax = fmaxf(wmax, sc);
             }
@@ -636,13 +646,21 @@ __global__ void __launch_bounds__(256) qwen4_qsa_attn_gate_gqa8_kernel(
         const float b_min = s_bmin;
         const float inv_span = s_inv_span;
 
-        // Pass B: 64-bin quantile histogram (8 warps parallel, zero barriers inside loop!)
-        for (int b = warp; b < n_blocks; b += 8) {
-            const float sc = score_block(b);
-            if (lane == 0) {
-                int bin = (int)((sc - b_min) * inv_span);
+        // Pass B: 64-bin quantile histogram (reads cached s_bscores across 256 threads in 1 pass when cached!)
+        if (cached) {
+            for (int b = tid; b < n_blocks; b += 256) {
+                int bin = (int)((s_bscores[b] - b_min) * inv_span);
                 bin = max(0, min(63, bin));
                 atomicAdd(&s_hist[bin], 1);
+            }
+        } else {
+            for (int b = warp; b < n_blocks; b += 8) {
+                const float sc = score_block(b);
+                if (lane == 0) {
+                    int bin = (int)((sc - b_min) * inv_span);
+                    bin = max(0, min(63, bin));
+                    atomicAdd(&s_hist[bin], 1);
+                }
             }
         }
         __syncthreads();
@@ -661,13 +679,24 @@ __global__ void __launch_bounds__(256) qwen4_qsa_attn_gate_gqa8_kernel(
         __syncthreads();
         const float thresh = s_thresh;
 
-        // Pass C: collect up to keep_blocks winning block indices into SMEM (8 warps parallel!)
-        for (int b = warp; b < n_blocks; b += 8) {
-            const float sc = score_block(b);
-            if (lane == 0 && sc >= thresh) {
-                const int idx = atomicAdd(&s_sel_cnt, 1);
-                if (idx < keep_blocks) {
-                    s_sel[idx] = b;
+        // Pass C: collect up to keep_blocks winning block indices (reads cached s_bscores across 256 threads when cached!)
+        if (cached) {
+            for (int b = tid; b < n_blocks; b += 256) {
+                if (s_bscores[b] >= thresh) {
+                    const int idx = atomicAdd(&s_sel_cnt, 1);
+                    if (idx < keep_blocks) {
+                        s_sel[idx] = b;
+                    }
+                }
+            }
+        } else {
+            for (int b = warp; b < n_blocks; b += 8) {
+                const float sc = score_block(b);
+                if (lane == 0 && sc >= thresh) {
+                    const int idx = atomicAdd(&s_sel_cnt, 1);
+                    if (idx < keep_blocks) {
+                        s_sel[idx] = b;
+                    }
                 }
             }
         }
@@ -706,6 +735,717 @@ __global__ void __launch_bounds__(256) qwen4_qsa_attn_gate_gqa8_kernel(
     for (int i = 0; i < 8; ++i) {
         const int d = lane + i * 32;
         out[q_base + d] = (od[i] * inv_l) * sigmoid_qsa(gate[q_base + d]);
+    }
+}
+
+// ============================================================================
+// Blackwell FlashDecoding Split-KV GQA-8 + Parallel 1-Pass Sparse QSA Indexer
+// Launches 64 CTAs (2 KV heads x 32 KV splits) instead of 2 CTAs on rows=1!
+// Scratch layout (caller provides >= 1 MiB device buffer):
+//   [0 .. 512 KiB)   : float   part_o[32 * 16 * 256]
+//   [512 .. 516 KiB) : float   part_m[32 * 16] + float part_l[32 * 16]
+//   [516 .. 520 KiB) : int32_t sel_blocks[512] + int32_t sel_cnt[1]
+//   [520 .. 776 KiB) : float   idx_scores[65536] (supports up to 262K ctx!)
+// ============================================================================
+static constexpr int QSA_SPLIT_K = 32;
+static constexpr size_t QSA_OFF_PART_M   = (size_t)QSA_SPLIT_K * 16 * 256 * sizeof(float); // 524288
+static constexpr size_t QSA_OFF_PART_L   = QSA_OFF_PART_M + (size_t)QSA_SPLIT_K * 16 * sizeof(float);
+static constexpr size_t QSA_OFF_SEL_BLK  = QSA_OFF_PART_L + (size_t)QSA_SPLIT_K * 16 * sizeof(float);
+static constexpr size_t QSA_OFF_SEL_CNT  = QSA_OFF_SEL_BLK + 512 * sizeof(int32_t);
+static constexpr size_t QSA_OFF_IDX_SCR  = (QSA_OFF_SEL_CNT + 255u) & ~size_t(255u);
+
+// Step 0a (rows == 1, sparse only): 64 CTAs x 8 warps = 512 warps score all indexer blocks in ONE pass!
+__global__ void __launch_bounds__(256) qwen4_qsa_sparse_score_1row_kernel(
+    const float* __restrict__ idx_q,        // [4 * 128]
+    const uint8_t* __restrict__ idx_k_blk,  // [max_ctx/4, 128] FP8
+    float* __restrict__ idx_scores,         // [n_blocks]
+    int32_t pos_start,
+    const int32_t* __restrict__ pos_dev,
+    int32_t budget
+) {
+    barbatos_pdl_wait();
+    const int32_t pos = (pos_dev != nullptr) ? *pos_dev : pos_start;
+    const int32_t seq_len = pos + 1;
+    if (seq_len <= budget) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+    const int local_start = ((seq_len - (budget / 2)) & ~3);
+    const int n_blocks = min(local_start >> 2, 65536);
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g_warp = blockIdx.x * 8 + warp;
+    const int n_warps = gridDim.x * 8;
+
+    __shared__ float s_idx_q[4][128];
+    if (tid < 128) {
+#pragma unroll
+        for (int ih = 0; ih < 4; ++ih) {
+            s_idx_q[ih][tid] = idx_q[(size_t)ih * 128 + tid];
+        }
+    }
+    __syncthreads();
+
+    for (int b = g_warp; b < n_blocks; b += n_warps) {
+        const uint8_t* bk = idx_k_blk + (size_t)b * 128;
+        const float k0 = fp8_e4m3_to_f32(bk[lane]);
+        const float k1 = fp8_e4m3_to_f32(bk[lane + 32]);
+        const float k2 = fp8_e4m3_to_f32(bk[lane + 64]);
+        const float k3 = fp8_e4m3_to_f32(bk[lane + 96]);
+        float sc = 0.0f;
+#pragma unroll
+        for (int ih = 0; ih < 4; ++ih) {
+            const float d0 = s_idx_q[ih][lane] * k0
+                           + s_idx_q[ih][lane + 32] * k1
+                           + s_idx_q[ih][lane + 64] * k2
+                           + s_idx_q[ih][lane + 96] * k3;
+            sc += fmaxf(warp_sum_qsa(d0), 0.0f);
+        }
+        if (lane == 0) {
+            idx_scores[b] = sc;
+        }
+    }
+    barbatos_pdl_launch_dependents();
+}
+
+// Step 0b (rows == 1, sparse only): 1 CTA selects top-keep_blocks from L2-cached idx_scores in 1 pass!
+__global__ void __launch_bounds__(256) qwen4_qsa_sparse_select_1row_kernel(
+    const float* __restrict__ idx_scores,
+    int32_t* __restrict__ sel_blocks,
+    int32_t* __restrict__ sel_cnt_out,
+    int32_t pos_start,
+    const int32_t* __restrict__ pos_dev,
+    int32_t budget
+) {
+    barbatos_pdl_wait();
+    const int32_t pos = (pos_dev != nullptr) ? *pos_dev : pos_start;
+    const int32_t seq_len = pos + 1;
+    if (seq_len <= budget) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+    const int local_start = ((seq_len - (budget / 2)) & ~3);
+    const int n_blocks = min(local_start >> 2, 65536);
+    const int keep_blocks = min((budget / 2) >> 2, 512);
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ float s_wmin[8];
+    __shared__ float s_wmax[8];
+    __shared__ int s_hist[64];
+    __shared__ int s_sel_cnt;
+    __shared__ float s_bmin;
+    __shared__ float s_inv_span;
+    __shared__ float s_thresh;
+
+    if (tid < 64) s_hist[tid] = 0;
+    if (tid == 0) s_sel_cnt = 0;
+
+    float tmin = INFINITY, tmax = -INFINITY;
+    for (int b = tid; b < n_blocks; b += 256) {
+        const float sc = idx_scores[b];
+        tmin = fminf(tmin, sc);
+        tmax = fmaxf(tmax, sc);
+    }
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        tmin = fminf(tmin, __shfl_xor_sync(0xffffffffu, tmin, m));
+        tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, m));
+    }
+    if (lane == 0) {
+        s_wmin[warp] = tmin;
+        s_wmax[warp] = tmax;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float mn = INFINITY, mx = -INFINITY;
+        for (int w = 0; w < 8; ++w) {
+            mn = fminf(mn, s_wmin[w]);
+            mx = fmaxf(mx, s_wmax[w]);
+        }
+        s_bmin = (n_blocks > 0) ? mn : 0.0f;
+        s_inv_span = (n_blocks > 0 && mx > mn + 1e-6f) ? (63.0f / (mx - mn)) : 0.0f;
+    }
+    __syncthreads();
+    const float b_min = s_bmin;
+    const float inv_span = s_inv_span;
+
+    for (int b = tid; b < n_blocks; b += 256) {
+        int bin = (int)((idx_scores[b] - b_min) * inv_span);
+        bin = max(0, min(63, bin));
+        atomicAdd(&s_hist[bin], 1);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int acc = 0;
+        int cut_bin = 0;
+        for (int bin = 63; bin >= 0; --bin) {
+            acc += s_hist[bin];
+            if (acc >= keep_blocks) {
+                cut_bin = bin;
+                break;
+            }
+        }
+        s_thresh = (inv_span > 0.0f) ? (b_min + ((float)cut_bin / inv_span)) : b_min;
+    }
+    __syncthreads();
+    const float thresh = s_thresh;
+
+    for (int b = tid; b < n_blocks; b += 256) {
+        if (idx_scores[b] >= thresh) {
+            const int idx = atomicAdd(&s_sel_cnt, 1);
+            if (idx < keep_blocks) {
+                sel_blocks[idx] = b;
+            }
+        }
+    }
+    __syncthreads();
+    barbatos_pdl_launch_dependents();
+    if (tid == 0) {
+        *sel_cnt_out = min(s_sel_cnt, keep_blocks);
+    }
+}
+
+// Step 1 (rows == 1): 64 CTAs (2 KV heads x 32 splits) x 8 warps (all 8 GQA Q-heads!)
+__global__ void __launch_bounds__(256) qwen4_qsa_decode_splitk_gqa8_kernel(
+    const float* __restrict__ q,            // [16 * 256]
+    const uint8_t* __restrict__ k_cache,    // [max_ctx, 2 * 256] FP8
+    const uint8_t* __restrict__ v_cache,    // [max_ctx, 2 * 256] FP8
+    const int32_t* __restrict__ sel_blocks, // [512]
+    const int32_t* __restrict__ sel_cnt_ptr,// [1]
+    float* __restrict__ part_o,             // [32, 16, 256]
+    float* __restrict__ part_m,             // [32, 16]
+    float* __restrict__ part_l,             // [32, 16]
+    int32_t pos_start,
+    const int32_t* __restrict__ pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget
+) {
+    const int hk = blockIdx.x;
+    const int sk = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;   // 0..7 -> Q-head offset in GQA group
+    const int lane = tid & 31;   // 0..31 -> 8 dims: lane + i*32
+    const int h = hk * 8 + warp;
+    const float scale = rsqrtf(256.0f);
+
+    barbatos_pdl_wait();
+    const int32_t pos = (pos_dev != nullptr) ? *pos_dev : pos_start;
+    const int32_t seq_len = pos + 1;
+
+    const bool is_sparse = (seq_len > budget);
+    const int local_start = is_sparse ? ((seq_len - (budget / 2)) & ~3) : 0;
+    const int n_sel = is_sparse ? (*sel_cnt_ptr) : 0;
+    const int local_tiles = (pos - local_start + 1 + 3) >> 2;
+    const int total_tiles = is_sparse ? (n_sel + local_tiles) : ((seq_len + 3) >> 2);
+
+    const int tile_start = (total_tiles * sk) / QSA_SPLIT_K;
+    const int tile_end = (total_tiles * (sk + 1)) / QSA_SPLIT_K;
+
+    if (tile_start >= tile_end) {
+        barbatos_pdl_launch_dependents();
+        if (lane == 0) {
+            part_m[sk * n_head + h] = -INFINITY;
+            part_l[sk * n_head + h] = 0.0f;
+        }
+        return;
+    }
+
+    const size_t q_base = (size_t)h * 256;
+    float qd[8];
+    float od[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        qd[i] = __ldg(&q[q_base + lane + i * 32]) * scale;
+        od[i] = 0.0f;
+    }
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+
+    __shared__ float s_k[4][256];
+    __shared__ float s_v[4][256];
+
+    for (int ti = tile_start; ti < tile_end; ++ti) {
+        int t0, n_t;
+        if (is_sparse && ti < n_sel) {
+            t0 = sel_blocks[ti] << 2;
+            n_t = 4;
+        } else {
+            t0 = local_start + ((ti - n_sel) << 2);
+            n_t = min(4, pos - t0 + 1);
+        }
+        for (int u = 0; u < n_t; ++u) {
+            const size_t kv_base = ((size_t)(t0 + u) * n_head_kv + hk) * 256;
+            s_k[u][tid] = fp8_e4m3_to_f32(__ldg(&k_cache[kv_base + tid]));
+            s_v[u][tid] = fp8_e4m3_to_f32(__ldg(&v_cache[kv_base + tid]));
+        }
+        __syncthreads();
+        for (int u = 0; u < n_t; ++u) {
+            float dot = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                dot = fmaf(qd[i], s_k[u][lane + i * 32], dot);
+            }
+            const float score = warp_sum_qsa(dot);
+            const float m_new = fmaxf(m_run, score);
+            const float alpha = __expf(m_run - m_new);
+            const float p = __expf(score - m_new);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                od[i] = fmaf(p, s_v[u][lane + i * 32], od[i] * alpha);
+            }
+            l_run = l_run * alpha + p;
+            m_run = m_new;
+        }
+        __syncthreads();
+    }
+
+    barbatos_pdl_launch_dependents();
+    const size_t out_off = ((size_t)sk * n_head + h) * 256;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        part_o[out_off + lane + i * 32] = od[i];
+    }
+    if (lane == 0) {
+        part_m[sk * n_head + h] = m_run;
+        part_l[sk * n_head + h] = l_run;
+    }
+}
+
+// Fused 1-row QSA Prep (replaces 3 sequential tiny launches: q_prep + kv_commit + indexer_prep -> ONE 23-CTA launch!)
+// blockIdx.x: 0..15 = Q heads (256 threads), 16..17 = KV heads (256 threads), 18..21 = idx_q (128 threads), 22 = idx_k (128 threads)
+__global__ void __launch_bounds__(256) qwen4_qsa_prep_all_1row_kernel(
+    const float* __restrict__ q_proj,
+    const float* __restrict__ k_proj,
+    const float* __restrict__ v_proj,
+    const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm,
+    const float* __restrict__ idx_q_in,
+    const float* __restrict__ idx_k_in,
+    const float* __restrict__ idx_q_norm,
+    const float* __restrict__ idx_k_norm,
+    float* __restrict__ q_out,
+    float* __restrict__ gate_out,
+    uint8_t* __restrict__ k_cache,
+    uint8_t* __restrict__ v_cache,
+    float* __restrict__ idx_q_out,
+    float* __restrict__ idx_k_raw_cache,
+    uint8_t* __restrict__ idx_k_blk_cache,
+    int32_t pos_start,
+    const int32_t* __restrict__ pos_dev,
+    int32_t max_ctx,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps
+) {
+    barbatos_pdl_wait();
+    const int32_t pos = (pos_dev != nullptr) ? *pos_dev : pos_start;
+    const int d = threadIdx.x;
+    const int lane = d & 31;
+    const int warp = d >> 5;
+    const int half = n_rot >> 1;
+    __shared__ float s_v[256];
+    __shared__ float s_red[8];
+
+    const int bid = blockIdx.x;
+    if (bid < n_head) {
+        const int h = bid;
+        const size_t src_base = (size_t)h * (2 * head_dim);
+        const size_t dst_base = (size_t)h * head_dim;
+        const float qv = q_proj[src_base + d];
+        gate_out[dst_base + d] = q_proj[src_base + head_dim + d];
+        float sq = warp_sum_qsa(qv * qv);
+        if (lane == 0) s_red[warp] = sq;
+        __syncthreads();
+        if (warp == 0) {
+            float tot = (lane < 8) ? s_red[lane] : 0.0f;
+            tot = warp_sum_qsa(tot);
+            if (lane == 0) s_red[0] = rsqrtf(tot / (float)head_dim + eps);
+        }
+        __syncthreads();
+        s_v[d] = qv * s_red[0] * q_norm[d];
+        __syncthreads();
+        float out_v = s_v[d];
+        if (d < n_rot) {
+            const int i = (d < half) ? d : (d - half);
+            const float ang = (float)pos * powf(rope_theta, -(float)(2 * i) / (float)n_rot);
+            float sv, cv;
+            __sincosf(ang, &sv, &cv);
+            out_v = (d < half) ? (s_v[i] * cv - s_v[i + half] * sv)
+                               : (s_v[i + half] * cv + s_v[i] * sv);
+        }
+        barbatos_pdl_launch_dependents();
+        q_out[dst_base + d] = out_v;
+        return;
+    }
+
+    if (bid < n_head + n_head_kv) {
+        if (pos >= max_ctx) {
+            barbatos_pdl_launch_dependents();
+            return;
+        }
+        const int hk = bid - n_head;
+        const size_t src_base = (size_t)hk * head_dim;
+        const size_t dst_base = ((size_t)pos * n_head_kv + hk) * head_dim;
+        const float kv = k_proj[src_base + d];
+        v_cache[dst_base + d] = f32_to_fp8_e4m3(v_proj[src_base + d]);
+        float sq = warp_sum_qsa(kv * kv);
+        if (lane == 0) s_red[warp] = sq;
+        __syncthreads();
+        if (warp == 0) {
+            float tot = (lane < 8) ? s_red[lane] : 0.0f;
+            tot = warp_sum_qsa(tot);
+            if (lane == 0) s_red[0] = rsqrtf(tot / (float)head_dim + eps);
+        }
+        __syncthreads();
+        s_v[d] = kv * s_red[0] * k_norm[d];
+        __syncthreads();
+        float out_v = s_v[d];
+        if (d < n_rot) {
+            const int i = (d < half) ? d : (d - half);
+            const float ang = (float)pos * powf(rope_theta, -(float)(2 * i) / (float)n_rot);
+            float sv, cv;
+            __sincosf(ang, &sv, &cv);
+            out_v = (d < half) ? (s_v[i] * cv - s_v[i + half] * sv)
+                               : (s_v[i + half] * cv + s_v[i] * sv);
+        }
+        barbatos_pdl_launch_dependents();
+        k_cache[dst_base + d] = f32_to_fp8_e4m3(out_v);
+        return;
+    }
+
+    // Indexer Q heads (4 blocks) and Indexer K commit/compress (1 block): use first 128 threads!
+    const int ibid = bid - (n_head + n_head_kv);
+    if (ibid < 4) {
+        const float qv = (d < 128) ? idx_q_in[(size_t)ibid * 128 + d] : 0.0f;
+        float sq = warp_sum_qsa(qv * qv);
+        if (lane == 0) s_red[warp] = sq;
+        __syncthreads();
+        if (warp == 0) {
+            float tot = (lane < 4) ? s_red[lane] : 0.0f;
+            tot = warp_sum_qsa(tot);
+            if (lane == 0) s_red[0] = rsqrtf(tot / 128.0f + eps);
+        }
+        __syncthreads();
+        if (d < 128) s_v[d] = qv * s_red[0] * idx_q_norm[d];
+        __syncthreads();
+        if (d < 128) {
+            float out_v = s_v[d];
+            if (d < n_rot) {
+                const int i = (d < half) ? d : (d - half);
+                const float ang = (float)pos * powf(rope_theta, -(float)(2 * i) / (float)n_rot);
+                float sv, cv;
+                __sincosf(ang, &sv, &cv);
+                out_v = (d < half) ? (s_v[i] * cv - s_v[i + half] * sv)
+                                   : (s_v[i + half] * cv + s_v[i] * sv);
+            }
+            idx_q_out[(size_t)ibid * 128 + d] = out_v;
+        }
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    // ibid == 4: raw key append + 4-token block compression when (pos & 3) == 3
+    if (pos < max_ctx && d < 128) {
+        idx_k_raw_cache[(size_t)pos * 128 + d] = idx_k_in[d];
+    }
+    __syncthreads();
+    if ((pos & 3) == 3 && pos < max_ctx) {
+        const int b = pos >> 2;
+        const int p0 = b << 2;
+        const float mean_k = (d < 128) ? (0.25f * (
+            idx_k_raw_cache[(size_t)(p0 + 0) * 128 + d] +
+            idx_k_raw_cache[(size_t)(p0 + 1) * 128 + d] +
+            idx_k_raw_cache[(size_t)(p0 + 2) * 128 + d] +
+            idx_k_raw_cache[(size_t)(p0 + 3) * 128 + d])) : 0.0f;
+        float sq = warp_sum_qsa(mean_k * mean_k);
+        if (lane == 0) s_red[warp] = sq;
+        __syncthreads();
+        if (warp == 0) {
+            float tot = (lane < 4) ? s_red[lane] : 0.0f;
+            tot = warp_sum_qsa(tot);
+            if (lane == 0) s_red[0] = rsqrtf(tot / 128.0f + eps);
+        }
+        __syncthreads();
+        if (d < 128) s_v[d] = mean_k * s_red[0] * idx_k_norm[d];
+        __syncthreads();
+        if (d < 128) {
+            float out_v = s_v[d];
+            if (d < n_rot) {
+                const int i = (d < half) ? d : (d - half);
+                const float ang = (float)p0 * powf(rope_theta, -(float)(2 * i) / (float)n_rot);
+                float sv, cv;
+                __sincosf(ang, &sv, &cv);
+                out_v = (d < half) ? (s_v[i] * cv - s_v[i + half] * sv)
+                                   : (s_v[i + half] * cv + s_v[i] * sv);
+            }
+            idx_k_blk_cache[(size_t)b * 128 + d] = f32_to_fp8_e4m3(out_v);
+        }
+    }
+    barbatos_pdl_launch_dependents();
+}
+
+// Step 2 (rows == 1): 16 CTAs (1 per Q-head) merge 32 splits via exact warp LSE + sigmoid gate + optional direct Q8_1 quant!
+__global__ void __launch_bounds__(256) qwen4_qsa_decode_splitk_reduce_kernel(
+    const float* __restrict__ part_o,   // [32, 16, 256]
+    const float* __restrict__ part_m,   // [32, 16]
+    const float* __restrict__ part_l,   // [32, 16]
+    const float* __restrict__ gate,     // [16 * 256]
+    float* __restrict__ out,            // [16 * 256] (optional if out_q8 != nullptr)
+    QsaSmemQ8_1* __restrict__ out_q8,   // [16 * 8] (optional direct Q8_1 output -> skips quantize_q8_1 launch!)
+    int32_t n_head
+) {
+    const int h = blockIdx.x;
+    const int d = threadIdx.x;  // 0..255
+    const int lane = d & 31;
+    const int warp = d >> 5;    // 0..7 = exact 8 Q8_1 blocks per 256-dim head!
+    __shared__ float s_scale[QSA_SPLIT_K];
+
+    barbatos_pdl_wait();
+    if (d < QSA_SPLIT_K) {
+        const float mk = part_m[d * n_head + h];
+        const float lk = part_l[d * n_head + h];
+        const float m_max = warp_max_qsa(mk);
+        const float wk = (lk > 0.0f) ? __expf(mk - m_max) : 0.0f;
+        const float l_tot = warp_sum_qsa(lk * wk);
+        s_scale[d] = (l_tot > 0.0f) ? (wk / l_tot) : 0.0f;
+    }
+    __syncthreads();
+
+    float acc = 0.0f;
+#pragma unroll 4
+    for (int sk = 0; sk < QSA_SPLIT_K; ++sk) {
+        const float sc = s_scale[sk];
+        if (sc > 0.0f) {
+            acc = fmaf(sc, part_o[((size_t)sk * n_head + h) * 256 + d], acc);
+        }
+    }
+    const size_t q_base = (size_t)h * 256 + d;
+    const float y = acc * sigmoid_qsa(gate[q_base]);
+    if (out_q8 != nullptr) {
+        const float amax = warp_max_qsa(fabsf(y));
+        const float scale = amax / 127.0f;
+        const float inv_s = (scale > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int32_t qi = max(-127, min(127, __float2int_rn(y * inv_s))) & 0xFF;
+        const int32_t q1 = __shfl_down_sync(0xffffffffu, qi, 1);
+        const int32_t q2 = __shfl_down_sync(0xffffffffu, qi, 2);
+        const int32_t q3 = __shfl_down_sync(0xffffffffu, qi, 3);
+        barbatos_pdl_launch_dependents();
+        QsaSmemQ8_1* dst = out_q8 + h * 8 + warp;
+        if ((lane & 3) == 0) {
+            dst->qs[lane >> 2] = qi | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        }
+        if (lane == 0) dst->d = scale;
+    } else {
+        barbatos_pdl_launch_dependents();
+        out[q_base] = y;
+    }
+}
+
+// ============================================================================
+// Blackwell FP16 Tensor Core Prefill FlashAttention for QSA (BQ=16, BK=16, D=256)
+// Exact causal attention when (pos_start + rows) <= budget: 16x fewer KV reads + FP16 MMA!
+// Grid: (n_head, (rows + 15) / 16), Block: 128 (4 warps split D=256 -> 64 dims/warp!)
+// ============================================================================
+__device__ __forceinline__ uint32_t qsa_h2_u32(__half2 v) {
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+__device__ __forceinline__ void qsa_mma_m16n8k16_f16(
+    float& c0, float& c1, float& c2, float& c3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+}
+
+__global__ void __launch_bounds__(128, 3) qwen4_qsa_prefill_exact_mma_kernel(
+    const float* __restrict__ q,          // [rows, n_head * 256]
+    const float* __restrict__ gate,       // [rows, n_head * 256]
+    const uint8_t* __restrict__ k_cache,  // [max_ctx, n_head_kv * 256] FP8 E4M3
+    const uint8_t* __restrict__ v_cache,  // [max_ctx, n_head_kv * 256] FP8 E4M3
+    float* __restrict__ out,              // [rows, n_head * 256]
+    int32_t rows,
+    int32_t pos_start,
+    int32_t n_head,
+    int32_t n_head_kv
+) {
+    const int h = blockIdx.x;
+    const int q_blk = blockIdx.y;
+    const int r0 = q_blk * 16;
+    if (h >= n_head || r0 >= rows) return;
+    const int hk = h / (n_head / n_head_kv);
+    const int n_q = min(16, rows - r0);
+    const int max_pos = pos_start + r0 + n_q - 1;
+    const float scale = rsqrtf(256.0f);
+
+    const int tid = threadIdx.x;  // 0..127
+    const int warp = tid >> 5;    // 0..3 -> owns d_base = warp*64 .. +63
+    const int lane = tid & 31;    // 0..31
+    const int grp = lane >> 2;    // 0..7
+    const int t4 = lane & 3;      // 0..3
+
+    __shared__ __half s_q[16][264];    // 8,448 B (padded for bank-conflict-free LDS)
+    __shared__ __half s_k[16][264];    // 8,448 B
+    __shared__ __half s_v[16][264];    // 8,448 B
+    __shared__ float s_part[4][16][16];// 4,096 B (4 warps split-D partial QK^T)
+    __shared__ __half s_p[16][24];     //   768 B (softmax weights P[16, 16] FP16)
+    __shared__ float s_m[16];          //    64 B
+    __shared__ float s_l[16];          //    64 B
+    __shared__ float s_alpha[16];      //    64 B
+
+    // Load 16 Q rows x 256 dims -> FP16 in SMEM ONCE!
+    for (int idx = tid; idx < 16 * 256; idx += 128) {
+        const int qi = idx >> 8;
+        const int d = idx & 255;
+        float qv = 0.0f;
+        if (qi < n_q) {
+            qv = q[((size_t)(r0 + qi) * n_head + h) * 256 + d] * scale;
+        }
+        s_q[qi][d] = __float2half(qv);
+    }
+    if (tid < 16) {
+        s_m[tid] = -INFINITY;
+        s_l[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    // Per-warp output accumulator: 16 rows x 64 dims = 8 tiles of (16 x 8) = 32 floats/thread!
+    float o_acc[8][4];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        o_acc[nt][0] = 0.0f; o_acc[nt][1] = 0.0f; o_acc[nt][2] = 0.0f; o_acc[nt][3] = 0.0f;
+    }
+    const int d_warp = warp * 64;
+
+    for (int t0 = 0; t0 <= max_pos; t0 += 16) {
+        const int n_k = min(16, max_pos - t0 + 1);
+        // Load 16 KV rows x 256 FP8 -> FP16 in SMEM!
+        for (int idx = tid; idx < 16 * 256; idx += 128) {
+            const int ki = idx >> 8;
+            const int d = idx & 255;
+            if (ki < n_k) {
+                const size_t kv_base = ((size_t)(t0 + ki) * n_head_kv + hk) * 256;
+                s_k[ki][d] = __float2half(fp8_e4m3_to_f32(__ldg(&k_cache[kv_base + d])));
+                s_v[ki][d] = __float2half(fp8_e4m3_to_f32(__ldg(&v_cache[kv_base + d])));
+            } else {
+                s_k[ki][d] = __float2half(0.0f);
+                s_v[ki][d] = __float2half(0.0f);
+            }
+        }
+        __syncthreads();
+
+        // 1. Q[16, 64] @ K[16, 64]^T per warp (4 warps split D=256 -> 4 steps of k=16 x 2 n-tiles!)
+        float sc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float sc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int ks = 0; ks < 64; ks += 16) {
+            const int kd = d_warp + ks;
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_q[grp    ][kd + t4 * 2    ]);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_q[grp + 8][kd + t4 * 2    ]);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_q[grp    ][kd + t4 * 2 + 8]);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_q[grp + 8][kd + t4 * 2 + 8]);
+            const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&s_k[grp    ][kd + t4 * 2    ]);
+            const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&s_k[grp    ][kd + t4 * 2 + 8]);
+            qsa_mma_m16n8k16_f16(sc0[0], sc0[1], sc0[2], sc0[3], a0, a1, a2, a3, b00, b01);
+            const uint32_t b10 = *reinterpret_cast<const uint32_t*>(&s_k[grp + 8][kd + t4 * 2    ]);
+            const uint32_t b11 = *reinterpret_cast<const uint32_t*>(&s_k[grp + 8][kd + t4 * 2 + 8]);
+            qsa_mma_m16n8k16_f16(sc1[0], sc1[1], sc1[2], sc1[3], a0, a1, a2, a3, b10, b11);
+        }
+        s_part[warp][grp    ][t4 * 2    ] = sc0[0];
+        s_part[warp][grp    ][t4 * 2 + 1] = sc0[1];
+        s_part[warp][grp + 8][t4 * 2    ] = sc0[2];
+        s_part[warp][grp + 8][t4 * 2 + 1] = sc0[3];
+        s_part[warp][grp    ][8 + t4 * 2    ] = sc1[0];
+        s_part[warp][grp    ][8 + t4 * 2 + 1] = sc1[1];
+        s_part[warp][grp + 8][8 + t4 * 2    ] = sc1[2];
+        s_part[warp][grp + 8][8 + t4 * 2 + 1] = sc1[3];
+        __syncthreads();
+
+        // 2. Causal online softmax across 16 query rows (4 warps x 4 rows each, 16 active lanes/row!)
+        for (int ri = 0; ri < 4; ++ri) {
+            const int qi = warp * 4 + ri;
+            const int q_pos = pos_start + r0 + qi;
+            const int k_pos = t0 + lane;
+            float s_val = -INFINITY;
+            if (lane < 16 && qi < n_q && k_pos <= q_pos) {
+                s_val = s_part[0][qi][lane] + s_part[1][qi][lane]
+                      + s_part[2][qi][lane] + s_part[3][qi][lane];
+            }
+            // Reduce max over lanes 0..15 (lanes 16..31 have -INFINITY!)
+            float row_max = warp_max_qsa(s_val);
+            const float m_old = s_m[qi];
+            const float m_new = fmaxf(m_old, row_max);
+            const float alpha = (m_new > -INFINITY) ? __expf(m_old - m_new) : 1.0f;
+            const float p = (lane < 16 && s_val > -INFINITY) ? __expf(s_val - m_new) : 0.0f;
+            const float p_sum = warp_sum_qsa(p);
+            if (lane < 16) {
+                s_p[qi][lane] = __float2half(p);
+            }
+            if (lane == 0) {
+                s_alpha[qi] = alpha;
+                s_m[qi] = m_new;
+                s_l[qi] = s_l[qi] * alpha + p_sum;
+            }
+        }
+        __syncthreads();
+
+        // 3. Rescale O by alpha and accumulate P[16, 16] @ V[16, 64] via FP16 MMA (8 tiles per warp!)
+        const float al0 = s_alpha[grp];
+        const float al1 = s_alpha[grp + 8];
+        const uint32_t pa0 = *reinterpret_cast<const uint32_t*>(&s_p[grp    ][t4 * 2    ]);
+        const uint32_t pa1 = *reinterpret_cast<const uint32_t*>(&s_p[grp + 8][t4 * 2    ]);
+        const uint32_t pa2 = *reinterpret_cast<const uint32_t*>(&s_p[grp    ][t4 * 2 + 8]);
+        const uint32_t pa3 = *reinterpret_cast<const uint32_t*>(&s_p[grp + 8][t4 * 2 + 8]);
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            o_acc[nt][0] *= al0;
+            o_acc[nt][1] *= al0;
+            o_acc[nt][2] *= al1;
+            o_acc[nt][3] *= al1;
+            const int vn = d_warp + nt * 8 + grp;
+            // B-matrix is V[k=0..15, n=vn] (col-major B[k, n] -> 2 halfs along k!)
+            const uint32_t vb0 = qsa_h2_u32(__halves2half2(s_v[t4 * 2    ][vn], s_v[t4 * 2 + 1][vn]));
+            const uint32_t vb1 = qsa_h2_u32(__halves2half2(s_v[t4 * 2 + 8][vn], s_v[t4 * 2 + 9][vn]));
+            qsa_mma_m16n8k16_f16(
+                o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3],
+                pa0, pa1, pa2, pa3, vb0, vb1);
+        }
+        __syncthreads();
+    }
+
+    // Normalize by 1/l_run, multiply by sigmoid(gate), write out!
+    const float inv_l0 = (s_l[grp] > 0.0f) ? (1.0f / s_l[grp]) : 0.0f;
+    const float inv_l1 = (s_l[grp + 8] > 0.0f) ? (1.0f / s_l[grp + 8]) : 0.0f;
+    const int qr0 = r0 + grp;
+    const int qr1 = r0 + grp + 8;
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        const int dc0 = d_warp + nt * 8 + t4 * 2;
+        const int dc1 = dc0 + 1;
+        if (qr0 < rows) {
+            const size_t ob = ((size_t)qr0 * n_head + h) * 256;
+            out[ob + dc0] = (o_acc[nt][0] * inv_l0) * sigmoid_qsa(gate[ob + dc0]);
+            out[ob + dc1] = (o_acc[nt][1] * inv_l0) * sigmoid_qsa(gate[ob + dc1]);
+        }
+        if (qr1 < rows) {
+            const size_t ob = ((size_t)qr1 * n_head + h) * 256;
+            out[ob + dc0] = (o_acc[nt][2] * inv_l1) * sigmoid_qsa(gate[ob + dc0]);
+            out[ob + dc1] = (o_acc[nt][3] * inv_l1) * sigmoid_qsa(gate[ob + dc1]);
+        }
     }
 }
 
@@ -854,6 +1594,12 @@ int32_t barbatos_qwen4_qsa_attn_gate_f32(
     void* stream
 ) {
     if (head_dim == 256 && n_head_kv > 0 && n_head == n_head_kv * 8) {
+        if (rows >= 16 && (pos_start + rows) <= budget) {
+            dim3 grid((unsigned)n_head, (unsigned)((rows + 15) / 16));
+            qwen4_qsa_prefill_exact_mma_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+                q, gate, k_cache, v_cache, out, rows, pos_start, n_head, n_head_kv);
+            return (int32_t)cudaGetLastError();
+        }
         qwen4_qsa_attn_gate_gqa8_kernel<<<(unsigned)(rows * n_head_kv), 256, 0, (cudaStream_t)stream>>>(
             q, gate, k_cache, v_cache, idx_q, idx_k_blk, out,
             pos_start, nullptr, n_head, n_head_kv, budget);
@@ -891,6 +1637,164 @@ int32_t barbatos_qwen4_qsa_attn_gate_dpos_f32(
         q, gate, k_cache, v_cache, idx_q, idx_k_blk, out,
         0, pos_dev, n_head, n_head_kv, head_dim, budget);
     return (int32_t)cudaGetLastError();
+}
+
+static int32_t launch_qsa_splitk_1row(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    float* out,
+    void* out_q8,
+    void* split_scratch,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+) {
+    uint8_t* base = static_cast<uint8_t*>(split_scratch);
+    float* part_o = reinterpret_cast<float*>(base);
+    float* part_m = reinterpret_cast<float*>(base + QSA_OFF_PART_M);
+    float* part_l = reinterpret_cast<float*>(base + QSA_OFF_PART_L);
+    int32_t* sel_blocks = reinterpret_cast<int32_t*>(base + QSA_OFF_SEL_BLK);
+    int32_t* sel_cnt = reinterpret_cast<int32_t*>(base + QSA_OFF_SEL_CNT);
+    float* idx_scores = reinterpret_cast<float*>(base + QSA_OFF_IDX_SCR);
+
+    cudaError_t err = barbatos_launch_pdl(
+        qwen4_qsa_sparse_score_1row_kernel, dim3(64), dim3(256), 0, stream,
+        idx_q, idx_k_blk, idx_scores, pos_start, pos_dev, budget);
+    if (err != cudaSuccess) return (int32_t)err;
+
+    err = barbatos_launch_pdl(
+        qwen4_qsa_sparse_select_1row_kernel, dim3(1), dim3(256), 0, stream,
+        idx_scores, sel_blocks, sel_cnt, pos_start, pos_dev, budget);
+    if (err != cudaSuccess) return (int32_t)err;
+
+    err = barbatos_launch_pdl(
+        qwen4_qsa_decode_splitk_gqa8_kernel, dim3((unsigned)n_head_kv, QSA_SPLIT_K), dim3(256), 0, stream,
+        q, k_cache, v_cache, sel_blocks, sel_cnt, part_o, part_m, part_l,
+        pos_start, pos_dev, n_head, n_head_kv, budget);
+    if (err != cudaSuccess) return (int32_t)err;
+
+    err = barbatos_launch_pdl(
+        qwen4_qsa_decode_splitk_reduce_kernel, dim3((unsigned)n_head), dim3(256), 0, stream,
+        part_o, part_m, part_l, gate, out, (QsaSmemQ8_1*)out_q8, n_head);
+    return (int32_t)err;
+}
+
+int32_t barbatos_qwen4_qsa_prep_all_1row_f32(
+    const float* q_proj,
+    const float* k_proj,
+    const float* v_proj,
+    const float* q_norm,
+    const float* k_norm,
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    float* q_out,
+    float* gate_out,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    float* idx_q_out,
+    float* idx_k_raw_cache,
+    uint8_t* idx_k_blk_cache,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t max_ctx,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+) {
+    const unsigned grid = (unsigned)(n_head + n_head_kv + 5);
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_qsa_prep_all_1row_kernel, dim3(grid), dim3(256), 0, stream,
+        q_proj, k_proj, v_proj, q_norm, k_norm, idx_q_in, idx_k_in, idx_q_norm, idx_k_norm,
+        q_out, gate_out, k_cache, v_cache, idx_q_out, idx_k_raw_cache, idx_k_blk_cache,
+        pos_start, pos_dev, max_ctx, n_head, n_head_kv, head_dim, n_rot, rope_theta, eps);
+}
+
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    float* out,
+    void* split_scratch,
+    int32_t rows,
+    int32_t pos_start,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t budget,
+    void* stream
+) {
+    if (rows == 1 && head_dim == 256 && n_head == 16 && n_head_kv == 2 && split_scratch != nullptr) {
+        return launch_qsa_splitk_1row(
+            q, gate, k_cache, v_cache, idx_q, idx_k_blk, out, nullptr, split_scratch,
+            pos_start, nullptr, n_head, n_head_kv, budget, stream);
+    }
+    return barbatos_qwen4_qsa_attn_gate_f32(
+        q, gate, k_cache, v_cache, idx_q, idx_k_blk, out,
+        rows, pos_start, n_head, n_head_kv, head_dim, budget, stream);
+}
+
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_dpos_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    float* out,
+    void* split_scratch,
+    int32_t rows,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t budget,
+    void* stream
+) {
+    if (rows == 1 && head_dim == 256 && n_head == 16 && n_head_kv == 2 && split_scratch != nullptr) {
+        return launch_qsa_splitk_1row(
+            q, gate, k_cache, v_cache, idx_q, idx_k_blk, out, nullptr, split_scratch,
+            0, pos_dev, n_head, n_head_kv, budget, stream);
+    }
+    return barbatos_qwen4_qsa_attn_gate_dpos_f32(
+        q, gate, k_cache, v_cache, idx_q, idx_k_blk, out,
+        rows, pos_dev, n_head, n_head_kv, head_dim, budget, stream);
+}
+
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_1row_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    void* out_q8,
+    void* split_scratch,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+) {
+    return launch_qsa_splitk_1row(
+        q, gate, k_cache, v_cache, idx_q, idx_k_blk, nullptr, out_q8, split_scratch,
+        pos_start, pos_dev, n_head, n_head_kv, budget, stream);
 }
 
 }  // extern "C"

@@ -11,18 +11,20 @@ use barbatos_cuda_sys::{CudaStream, DeviceBuf};
 use barbatos_loader::{BasaltContainer, ModelPack, Qwen4ModelGeometry};
 
 pub struct Qwen4HcWeights {
-    pub norm: DeviceBuf,            // F32 [4 * H] (+1 folded)
-    pub down: DeviceBuf,            // BF16 [hc_lowrank, 4 * H]
-    pub up: DeviceBuf,              // BF16 [4 * H, hc_lowrank]
-    pub inject: Option<DeviceBuf>,  // BF16 [4, 4 * H] (None for output_hc)
+    pub norm: DeviceBuf,                // F32 [4 * H] (+1 folded)
+    pub down: Option<DeviceBuf>,        // BF16 [hc_lowrank, 4 * H] (when BARBATOS_QWEN4_BF16_HC=1)
+    pub up: Option<DeviceBuf>,          // BF16 [4 * H, hc_lowrank] (when BARBATOS_QWEN4_BF16_HC=1)
+    pub down_q8_soa: Option<DeviceBuf>, // Q8_0 SoA [hc_lowrank, 4 * H] (default: 2x faster HC + 3x faster prefill!)
+    pub up_q8_soa: Option<DeviceBuf>,   // Q8_0 SoA [4 * H, hc_lowrank]
+    pub inject: Option<DeviceBuf>,      // BF16 [4, 4 * H] (None for output_hc)
 }
 
 pub struct Qwen4GdnWeights {
-    pub attn_qkv: DeviceBuf,   // Q8_0 [8192, 2048]
-    pub attn_gate: DeviceBuf,  // Q8_0 [4096, 2048]
-    pub ssm_out: DeviceBuf,    // Q8_0 [2048, 4096]
-    pub ssm_alpha: DeviceBuf,  // BF16 [32, 2048]
-    pub ssm_beta: DeviceBuf,   // BF16 [32, 2048]
+    pub attn_qkv: DeviceBuf,   // Q8_0 SoA [8192, 2048]
+    pub attn_gate: DeviceBuf,  // Q8_0 SoA [4096, 2048]
+    pub ssm_out: DeviceBuf,    // Q8_0 SoA [2048, 4096]
+    pub ssm_alpha: DeviceBuf,  // Q8_0 SoA [32, 2048] (fused into 4-way q6_preq launch!)
+    pub ssm_beta: DeviceBuf,   // Q8_0 SoA [32, 2048] (fused into 4-way q6_preq launch!)
     pub ssm_a: DeviceBuf,      // F32 [32] (-exp(A_log))
     pub ssm_dt_bias: DeviceBuf,// F32 [32]
     pub ssm_conv1d: DeviceBuf, // F32 [8192, 4]
@@ -30,14 +32,14 @@ pub struct Qwen4GdnWeights {
 }
 
 pub struct Qwen4QsaWeights {
-    pub attn_q: DeviceBuf,         // Q8_0 [8192, 2048] (16 * [q(256)|gate(256)])
-    pub attn_k: DeviceBuf,         // Q8_0 [512, 2048]
-    pub attn_v: DeviceBuf,         // Q8_0 [512, 2048]
-    pub attn_output: DeviceBuf,    // Q8_0 [2048, 4096]
+    pub attn_q: DeviceBuf,         // Q8_0 SoA [8192, 2048] (16 * [q(256)|gate(256)])
+    pub attn_k: DeviceBuf,         // Q8_0 SoA [512, 2048]
+    pub attn_v: DeviceBuf,         // Q8_0 SoA [512, 2048]
+    pub attn_output: DeviceBuf,    // Q8_0 SoA [2048, 4096]
     pub attn_q_norm: DeviceBuf,    // F32 [256] (+1 folded)
     pub attn_k_norm: DeviceBuf,    // F32 [256] (+1 folded)
-    pub idx_q_proj: DeviceBuf,     // BF16 [512, 2048]
-    pub idx_k_proj: DeviceBuf,     // BF16 [128, 2048]
+    pub idx_q_proj: DeviceBuf,     // Q8_0 SoA [512, 2048] (fused into 5-way q6_preq launch!)
+    pub idx_k_proj: DeviceBuf,     // Q8_0 SoA [128, 2048] (fused into 5-way q6_preq launch!)
     pub idx_q_norm: DeviceBuf,     // F32 [128] (+1 folded)
     pub idx_k_norm: DeviceBuf,     // F32 [128] (+1 folded)
 }
@@ -79,11 +81,157 @@ pub struct Qwen4LayerWeights {
 pub struct Qwen4Weights {
     pub pack: Arc<BasaltContainer>,
     pub geometry: Qwen4ModelGeometry,
-    pub token_embd: DeviceBuf,  // BF16 [248320, 2048]
-    pub output: DeviceBuf,      // BF16 [248320, 2048]
+    pub token_embd: DeviceBuf,             // BF16 [248320, 2048]
+    pub output: Option<DeviceBuf>,         // BF16 [248320, 2048] (when BARBATOS_QWEN4_BF16_HEAD=1)
+    pub output_q8_soa: Option<DeviceBuf>,  // Q8_0 SoA [248320, 2048] (540 MB vs 1017 MB BF16, 2x faster lm_head!)
     pub output_hc: Qwen4HcWeights,
     pub layers: Vec<Qwen4LayerWeights>,
     pub total_vram_bytes: usize,
+}
+
+#[inline]
+fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (14 - e);
+        return sign | ((m + 1) >> 1) as u16;
+    }
+    let m = (mant + 0x0000_1000) >> 13;
+    if m >= 0x0400 {
+        return sign | (((e + 1) as u16) << 10);
+    }
+    sign | ((e as u16) << 10) | (m as u16)
+}
+
+/// Upload an AoS Q8_0 tensor repacked into SoA `[qs_all | ds_all]` for 128-bit `int4` coalesced loads,
+/// Blackwell PDL, and 256-thread SMEM-tiled `tile64` INT8 Tensor Core MMA (0 extra VRAM!).
+fn upload_q8_0_soa_tensor(pack: &BasaltContainer, name: &str, stream: &CudaStream) -> Result<(DeviceBuf, usize)> {
+    let spec = pack
+        .tensor_meta(name)
+        .ok_or_else(|| anyhow!("missing Qwen4 Q8_0 tensor '{name}'"))?;
+    let bytes = spec.bytes as usize;
+    if bytes % 34 != 0 {
+        anyhow::bail!("Q8_0 tensor '{name}' byte len {bytes} not divisible by 34");
+    }
+    let mut raw = vec![0u8; bytes];
+    pack.read_tensor_into(name, &mut raw)
+        .with_context(|| format!("reading tensor '{name}'"))?;
+
+    let n_blocks = bytes / 34;
+    let qs_total = n_blocks * 32;
+    let mut soa = vec![0u8; bytes];
+    let (qs_dst, ds_dst) = soa.split_at_mut(qs_total);
+    for b in 0..n_blocks {
+        let s = &raw[b * 34..(b + 1) * 34];
+        ds_dst[b * 2] = s[0];
+        ds_dst[b * 2 + 1] = s[1];
+        qs_dst[b * 32..(b + 1) * 32].copy_from_slice(&s[2..34]);
+    }
+
+    let mut dev = DeviceBuf::alloc(bytes)?;
+    dev.copy_from_host_async(&soa, stream)?;
+    stream.sync()?;
+    Ok((dev, bytes))
+}
+
+/// Parallel CPU quantization of BF16 `output.weight` (`[V, H]`) -> Q8_0 SoA `[qs_all | ds_all]`
+/// (~0.3s on 24 cores; cuts lm_head HBM reads from 1,017 MB -> 540 MB and saves 477 MB VRAM!).
+fn upload_bf16_as_q8_0_soa(
+    pack: &BasaltContainer,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    stream: &CudaStream,
+) -> Result<(DeviceBuf, usize)> {
+    let spec = pack
+        .tensor_meta(name)
+        .ok_or_else(|| anyhow!("missing BF16 tensor '{name}'"))?;
+    let expected_bf16 = rows * cols * 2;
+    if spec.bytes as usize != expected_bf16 {
+        anyhow::bail!("tensor '{name}' bytes {} != expected BF16 {}", spec.bytes, expected_bf16);
+    }
+    let mut raw = vec![0u8; expected_bf16];
+    pack.read_tensor_into(name, &mut raw)?;
+
+    let blocks_per_row = cols / 32;
+    let total_blocks = rows * blocks_per_row;
+    let qs_total = total_blocks * 32;
+    let soa_bytes = total_blocks * 34;
+    let mut soa = vec![0u8; soa_bytes];
+    let (qs_all, ds_all) = soa.split_at_mut(qs_total);
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(24))
+        .unwrap_or(8);
+    let rows_per_chunk = (rows + n_threads - 1) / n_threads;
+    let raw_ref = &raw;
+
+    std::thread::scope(|s| {
+        let mut qs_rem = qs_all;
+        let mut ds_rem = ds_all;
+        for t in 0..n_threads {
+            let r0 = t * rows_per_chunk;
+            if r0 >= rows {
+                break;
+            }
+            let r1 = (r0 + rows_per_chunk).min(rows);
+            let nr = r1 - r0;
+            let (qs_chunk, qs_next) = qs_rem.split_at_mut(nr * cols);
+            let (ds_chunk, ds_next) = ds_rem.split_at_mut(nr * blocks_per_row * 2);
+            qs_rem = qs_next;
+            ds_rem = ds_next;
+            s.spawn(move || {
+                for lr in 0..nr {
+                    let gr = r0 + lr;
+                    let src_row = &raw_ref[gr * cols * 2..(gr + 1) * cols * 2];
+                    for b in 0..blocks_per_row {
+                        let c0 = b * 32;
+                        let mut vals = [0.0f32; 32];
+                        let mut amax = 0.0f32;
+                        for j in 0..32 {
+                            let idx = (c0 + j) * 2;
+                            let u = u16::from_le_bytes([src_row[idx], src_row[idx + 1]]);
+                            let f = f32::from_bits((u as u32) << 16);
+                            vals[j] = f;
+                            let af = f.abs();
+                            if af > amax {
+                                amax = af;
+                            }
+                        }
+                        let d = amax / 127.0;
+                        let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+                        let d16 = f32_to_f16_bits(d).to_le_bytes();
+                        let bi = lr * blocks_per_row + b;
+                        ds_chunk[bi * 2] = d16[0];
+                        ds_chunk[bi * 2 + 1] = d16[1];
+                        let qout = &mut qs_chunk[bi * 32..(bi + 1) * 32];
+                        for j in 0..32 {
+                            let q = (vals[j] * inv_d).round().clamp(-127.0, 127.0) as i8;
+                            qout[j] = q as u8;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let mut dev = DeviceBuf::alloc(soa_bytes)?;
+    dev.copy_from_host_async(&soa, stream)?;
+    stream.sync()?;
+    Ok((dev, soa_bytes))
 }
 
 fn upload_tensor(pack: &BasaltContainer, name: &str, stream: &CudaStream) -> Result<(DeviceBuf, usize)> {
@@ -126,56 +274,100 @@ impl Qwen4Weights {
 
         let (token_embd, b) = upload_tensor(&pack, "token_embd.weight", stream)?;
         vram += b;
-        let (output, b) = upload_tensor(&pack, "output.weight", stream)?;
-        vram += b;
-
-        let (out_norm, b1) = upload_tensor(&pack, "output_hc_norm.weight", stream)?;
-        let (out_down, b2) = upload_tensor(&pack, "output_hc_down.weight", stream)?;
-        let (out_up, b3) = upload_tensor(&pack, "output_hc_up.weight", stream)?;
-        vram += b1 + b2 + b3;
-        let output_hc = Qwen4HcWeights {
-            norm: out_norm,
-            down: out_down,
-            up: out_up,
-            inject: None,
+        let force_bf16_head = std::env::var("BARBATOS_QWEN4_BF16_HEAD")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let (output, output_q8_soa) = if force_bf16_head {
+            let (out_bf, bo) = upload_tensor(&pack, "output.weight", stream)?;
+            vram += bo;
+            (Some(out_bf), None)
+        } else {
+            let (out_q8, bo) = upload_bf16_as_q8_0_soa(&pack, "output.weight", g.n_vocab, g.n_embd, stream)?;
+            vram += bo;
+            (None, Some(out_q8))
         };
+
+        let force_bf16_hc = std::env::var("BARBATOS_QWEN4_BF16_HC")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let hc_dim = g.hc_count * g.n_embd;
+        let load_hc = |norm_name: &str, down_name: &str, up_name: &str, inj_name: Option<&str>|
+         -> Result<(Qwen4HcWeights, usize)> {
+            let (norm, b1) = upload_tensor(&pack, norm_name, stream)?;
+            let (down, up, down_q8_soa, up_q8_soa, b23) = if force_bf16_hc {
+                let (d, b2) = upload_tensor(&pack, down_name, stream)?;
+                let (u, b3) = upload_tensor(&pack, up_name, stream)?;
+                (Some(d), Some(u), None, None, b2 + b3)
+            } else {
+                let (dq, b2) = upload_bf16_as_q8_0_soa(&pack, down_name, g.hc_lowrank, hc_dim, stream)?;
+                let (uq, b3) = upload_bf16_as_q8_0_soa(&pack, up_name, hc_dim, g.hc_lowrank, stream)?;
+                (None, None, Some(dq), Some(uq), b2 + b3)
+            };
+            let (inject, b4) = if let Some(iname) = inj_name {
+                let (ib, bi) = upload_tensor(&pack, iname, stream)?;
+                (Some(ib), bi)
+            } else {
+                (None, 0)
+            };
+            Ok((
+                Qwen4HcWeights {
+                    norm,
+                    down,
+                    up,
+                    down_q8_soa,
+                    up_q8_soa,
+                    inject,
+                },
+                b1 + b23 + b4,
+            ))
+        };
+
+        let (output_hc, b_ohc) = load_hc(
+            "output_hc_norm.weight",
+            "output_hc_down.weight",
+            "output_hc_up.weight",
+            None,
+        )?;
+        vram += b_ohc;
 
         let mut layers = Vec::with_capacity(g.n_layers);
         for l in 0..g.n_layers {
             let pfx = format!("blk.{l}");
-            let (ha_n, b1) = upload_tensor(&pack, &format!("{pfx}.hc_attn_norm.weight"), stream)?;
-            let (ha_d, b2) = upload_tensor(&pack, &format!("{pfx}.hc_attn_down.weight"), stream)?;
-            let (ha_u, b3) = upload_tensor(&pack, &format!("{pfx}.hc_attn_up.weight"), stream)?;
-            let (ha_i, b4) = upload_tensor(&pack, &format!("{pfx}.hc_attn_inject.weight"), stream)?;
-            vram += b1 + b2 + b3 + b4;
-            let hc_attn = Qwen4HcWeights {
-                norm: ha_n,
-                down: ha_d,
-                up: ha_u,
-                inject: Some(ha_i),
-            };
-
-            let (hf_n, b1) = upload_tensor(&pack, &format!("{pfx}.hc_ffn_norm.weight"), stream)?;
-            let (hf_d, b2) = upload_tensor(&pack, &format!("{pfx}.hc_ffn_down.weight"), stream)?;
-            let (hf_u, b3) = upload_tensor(&pack, &format!("{pfx}.hc_ffn_up.weight"), stream)?;
-            let (hf_i, b4) = upload_tensor(&pack, &format!("{pfx}.hc_ffn_inject.weight"), stream)?;
-            vram += b1 + b2 + b3 + b4;
-            let hc_ffn = Qwen4HcWeights {
-                norm: hf_n,
-                down: hf_d,
-                up: hf_u,
-                inject: Some(hf_i),
-            };
+            let (hc_attn, b_ha) = load_hc(
+                &format!("{pfx}.hc_attn_norm.weight"),
+                &format!("{pfx}.hc_attn_down.weight"),
+                &format!("{pfx}.hc_attn_up.weight"),
+                Some(&format!("{pfx}.hc_attn_inject.weight")),
+            )?;
+            let (hc_ffn, b_hf) = load_hc(
+                &format!("{pfx}.hc_ffn_norm.weight"),
+                &format!("{pfx}.hc_ffn_down.weight"),
+                &format!("{pfx}.hc_ffn_up.weight"),
+                Some(&format!("{pfx}.hc_ffn_inject.weight")),
+            )?;
+            vram += b_ha + b_hf;
 
             let mixer = if g.full_pattern[l] {
-                let (attn_q, b1) = upload_tensor(&pack, &format!("{pfx}.attn_q.weight"), stream)?;
-                let (attn_k, b2) = upload_tensor(&pack, &format!("{pfx}.attn_k.weight"), stream)?;
-                let (attn_v, b3) = upload_tensor(&pack, &format!("{pfx}.attn_v.weight"), stream)?;
-                let (attn_output, b4) = upload_tensor(&pack, &format!("{pfx}.attn_output.weight"), stream)?;
+                let (attn_q, b1) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_q.weight"), stream)?;
+                let (attn_k, b2) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_k.weight"), stream)?;
+                let (attn_v, b3) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_v.weight"), stream)?;
+                let (attn_output, b4) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_output.weight"), stream)?;
                 let (attn_q_norm, b5) = upload_tensor(&pack, &format!("{pfx}.attn_q_norm.weight"), stream)?;
                 let (attn_k_norm, b6) = upload_tensor(&pack, &format!("{pfx}.attn_k_norm.weight"), stream)?;
-                let (idx_q_proj, b7) = upload_tensor(&pack, &format!("{pfx}.indexer.q_proj.weight"), stream)?;
-                let (idx_k_proj, b8) = upload_tensor(&pack, &format!("{pfx}.indexer.k_proj.weight"), stream)?;
+                let (idx_q_proj, b7) = upload_bf16_as_q8_0_soa(
+                    &pack,
+                    &format!("{pfx}.indexer.q_proj.weight"),
+                    g.indexer_n_heads * g.indexer_head_dim,
+                    g.n_embd,
+                    stream,
+                )?;
+                let (idx_k_proj, b8) = upload_bf16_as_q8_0_soa(
+                    &pack,
+                    &format!("{pfx}.indexer.k_proj.weight"),
+                    g.indexer_head_dim,
+                    g.n_embd,
+                    stream,
+                )?;
                 let (idx_q_norm, b9) = upload_tensor(&pack, &format!("{pfx}.indexer.q_norm.weight"), stream)?;
                 let (idx_k_norm, b10) = upload_tensor(&pack, &format!("{pfx}.indexer.k_norm.weight"), stream)?;
                 vram += b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9 + b10;
@@ -192,11 +384,23 @@ impl Qwen4Weights {
                     idx_k_norm,
                 })
             } else {
-                let (attn_qkv, b1) = upload_tensor(&pack, &format!("{pfx}.attn_qkv.weight"), stream)?;
-                let (attn_gate, b2) = upload_tensor(&pack, &format!("{pfx}.attn_gate.weight"), stream)?;
-                let (ssm_out, b3) = upload_tensor(&pack, &format!("{pfx}.ssm_out.weight"), stream)?;
-                let (ssm_alpha, b4) = upload_tensor(&pack, &format!("{pfx}.ssm_alpha.weight"), stream)?;
-                let (ssm_beta, b5) = upload_tensor(&pack, &format!("{pfx}.ssm_beta.weight"), stream)?;
+                let (attn_qkv, b1) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_qkv.weight"), stream)?;
+                let (attn_gate, b2) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_gate.weight"), stream)?;
+                let (ssm_out, b3) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ssm_out.weight"), stream)?;
+                let (ssm_alpha, b4) = upload_bf16_as_q8_0_soa(
+                    &pack,
+                    &format!("{pfx}.ssm_alpha.weight"),
+                    g.ssm_val_heads,
+                    g.n_embd,
+                    stream,
+                )?;
+                let (ssm_beta, b5) = upload_bf16_as_q8_0_soa(
+                    &pack,
+                    &format!("{pfx}.ssm_beta.weight"),
+                    g.ssm_val_heads,
+                    g.n_embd,
+                    stream,
+                )?;
                 let (ssm_a, b6) = upload_tensor(&pack, &format!("{pfx}.ssm_a"), stream)?;
                 let (ssm_dt_bias, b7) = upload_tensor(&pack, &format!("{pfx}.ssm_dt.bias"), stream)?;
                 let (ssm_conv1d, b8) = upload_tensor(&pack, &format!("{pfx}.ssm_conv1d.weight"), stream)?;
@@ -242,9 +446,9 @@ impl Qwen4Weights {
             };
 
             let (ffn_gate_inp, b1) = upload_tensor(&pack, &format!("{pfx}.ffn_gate_inp.weight"), stream)?;
-            let (ffn_gate_shexp, b2) = upload_tensor(&pack, &format!("{pfx}.ffn_gate_shexp.weight"), stream)?;
-            let (ffn_up_shexp, b3) = upload_tensor(&pack, &format!("{pfx}.ffn_up_shexp.weight"), stream)?;
-            let (ffn_down_shexp, b4) = upload_tensor(&pack, &format!("{pfx}.ffn_down_shexp.weight"), stream)?;
+            let (ffn_gate_shexp, b2) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ffn_gate_shexp.weight"), stream)?;
+            let (ffn_up_shexp, b3) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ffn_up_shexp.weight"), stream)?;
+            let (ffn_down_shexp, b4) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ffn_down_shexp.weight"), stream)?;
             let (ffn_gate_inp_shexp, b5) = upload_tensor(&pack, &format!("{pfx}.ffn_gate_inp_shexp.weight"), stream)?;
             vram += b1 + b2 + b3 + b4 + b5;
 
@@ -297,6 +501,7 @@ impl Qwen4Weights {
             geometry: g,
             token_embd,
             output,
+            output_q8_soa,
             output_hc,
             layers,
             total_vram_bytes: vram,

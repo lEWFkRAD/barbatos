@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -39,6 +40,84 @@ impl SectionEntry {
     }
 }
 
+struct PleMmap {
+    ptr: *const u8,
+    len: usize,
+}
+
+unsafe impl Send for PleMmap {}
+unsafe impl Sync for PleMmap {}
+
+impl PleMmap {
+    fn map_section(file: &File, offset: u64, bytes: u64) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            extern "C" {
+                fn mmap(
+                    addr: *mut std::ffi::c_void,
+                    length: usize,
+                    prot: i32,
+                    flags: i32,
+                    fd: i32,
+                    offset: i64,
+                ) -> *mut std::ffi::c_void;
+                fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+            }
+            const PROT_READ: i32 = 1;
+            const MAP_PRIVATE: i32 = 2;
+            const MADV_RANDOM: i32 = 1;
+            if (offset & 4095) != 0 || bytes == 0 {
+                return None;
+            }
+            let len = bytes as usize;
+            let ptr = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    PROT_READ,
+                    MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    offset as i64,
+                )
+            };
+            if ptr as isize == -1 {
+                return None;
+            }
+            unsafe {
+                madvise(ptr, len, MADV_RANDOM);
+            }
+            Some(Self {
+                ptr: ptr as *const u8,
+                len,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (file, offset, bytes);
+            None
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for PleMmap {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            extern "C" {
+                fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+            }
+            unsafe {
+                munmap(self.ptr as *mut std::ffi::c_void, self.len);
+            }
+        }
+    }
+}
+
 pub struct BasaltContainer {
     path: PathBuf,
     file: File,
@@ -51,6 +130,7 @@ pub struct BasaltContainer {
     experts: Vec<ExpertLayerSpec>,
     mtp_experts: Vec<ExpertLayerSpec>,
     rsi_patch_tag: Option<String>,
+    ple_mmap: Option<PleMmap>,
 }
 
 impl BasaltContainer {
@@ -561,6 +641,10 @@ impl BasaltContainer {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
+        let ple_mmap = sections
+            .get("ple")
+            .and_then(|sec| PleMmap::map_section(&file, sec.offset, sec.bytes));
+
         Ok(Self {
             path,
             file,
@@ -573,6 +657,7 @@ impl BasaltContainer {
             experts,
             mtp_experts,
             rsi_patch_tag,
+            ple_mmap,
         })
     }
 
@@ -742,27 +827,68 @@ impl ModelPack for BasaltContainer {
                 dim
             );
         }
-        let mut raw = [0u8; 72];
-        for (i, &rid) in row_ids.iter().enumerate() {
-            if rid >= ple.total_rows {
-                bail!("PLE row_id {rid} >= total_rows {}", ple.total_rows);
-            }
-            let off = ple.file_offset + rid * (row_bytes as u64);
-            self.file.read_exact_at(&mut raw[..row_bytes], off)?;
-            let out = &mut dst_f32[i * dim..(i + 1) * dim];
-            // 4 blocks of 32 elements (18 bytes/block: f16 d + 16 packed nibble bytes)
-            for b in 0..(dim / 32) {
-                let blk = &raw[b * 18..(b + 1) * 18];
-                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                let base = b * 32;
-                for j in 0..16 {
-                    let byte = blk[2 + j];
-                    let lo = ((byte & 0x0f) as i32) - 8;
-                    let hi = ((byte >> 4) as i32) - 8;
-                    out[base + j] = (lo as f32) * d;
-                    out[base + j + 16] = (hi as f32) * d;
+        let mmap_bytes = self.ple_mmap.as_ref().map(|m| m.as_slice());
+        let decode_slice = |rids: &[u64], out_slice: &mut [f32]| -> Result<()> {
+            let mut raw = [0u8; 72];
+            for (i, &rid) in rids.iter().enumerate() {
+                if rid >= ple.total_rows {
+                    bail!("PLE row_id {rid} >= total_rows {}", ple.total_rows);
+                }
+                let src: &[u8] = if let Some(mb) = mmap_bytes {
+                    let rel = (rid as usize) * row_bytes;
+                    &mb[rel..rel + row_bytes]
+                } else {
+                    let off = ple.file_offset + rid * (row_bytes as u64);
+                    self.file.read_exact_at(&mut raw[..row_bytes], off)?;
+                    &raw[..row_bytes]
+                };
+                let out = &mut out_slice[i * dim..(i + 1) * dim];
+                for b in 0..(dim / 32) {
+                    let blk = &src[b * 18..(b + 1) * 18];
+                    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    let base = b * 32;
+                    for j in 0..16 {
+                        let byte = blk[2 + j];
+                        let lo = ((byte & 0x0f) as i32) - 8;
+                        let hi = ((byte >> 4) as i32) - 8;
+                        out[base + j] = (lo as f32) * d;
+                        out[base + j + 16] = (hi as f32) * d;
+                    }
                 }
             }
+            Ok(())
+        };
+        if row_ids.len() >= 1024 {
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get().min(16))
+                .unwrap_or(8);
+            let chunk_rows = (row_ids.len() + n_threads - 1) / n_threads;
+            let mut results: Vec<Result<()>> = Vec::with_capacity(n_threads);
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(n_threads);
+                let mut out_rem = dst_f32;
+                let mut idx = 0usize;
+                while idx < row_ids.len() {
+                    let take = (row_ids.len() - idx).min(chunk_rows);
+                    let r_chunk = &row_ids[idx..idx + take];
+                    let (o_chunk, o_next) = out_rem.split_at_mut(take * dim);
+                    out_rem = o_next;
+                    idx += take;
+                    handles.push(s.spawn(move || decode_slice(r_chunk, o_chunk)));
+                }
+                for h in handles {
+                    results.push(
+                        h.join()
+                            .map_err(|_| anyhow!("PLE parallel reader thread panicked"))
+                            .and_then(|r| r),
+                    );
+                }
+            });
+            for r in results {
+                r?;
+            }
+        } else {
+            decode_slice(row_ids, dst_f32)?;
         }
         Ok(())
     }
