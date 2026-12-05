@@ -647,18 +647,18 @@ async fn chat_completions(
                 })
                 .await;
                 match res {
-                    Ok(Ok((ntok, tps, passes, prompt_toks))) => {
+                    Ok(Ok((ntok, tps, passes, prompt_toks, tir_hops, loop_mode))) => {
                         let _ = tx.send(EngineEvent::Usage {
                             prompt_tokens: prompt_toks,
                             completion_tokens: ntok,
                             cached_prompt_tokens: 0,
                             decode_tps: tps,
-                            tir_hops: 0,
+                            tir_hops,
                             kv_rollbacks: 0,
                             kv_folds: 0,
                             loop_passes: passes,
                             overlay_id: 0,
-                            loop_mode: "qwen4-loop-exit".to_string(),
+                            loop_mode,
                         });
                         let _ = tx.send(EngineEvent::Done {
                             finish_reason: "stop".to_string(),
