@@ -647,7 +647,11 @@ def build_pack(
                 raise FileNotFoundError(f"Missing tokenizer asset {sec_name} (tried {candidates})")
 
         eff_name = pack_name or ("Qwen4-35B-A3B-Looped-Gen4-NVFP4-q8coda" if gen4_pt else "Qwen4-35B-A3B-Base-NVFP4-q8coda")
-        layer_is_full = [lt == "full_attention" for lt in tc["layer_types"]]
+        layer_is_full = [lt in ("full_attention", "indexed_attention") for lt in tc["layer_types"]]
+        assert sum(layer_is_full) == 10, f"expected 10 QSA full_attention/indexed_attention layers, got {sum(layer_is_full)}"
+        partial_rotary = float(
+            tc.get("partial_rotary_factor", tc.get("rope_parameters", {}).get("partial_rotary_factor", 0.25))
+        )
         gguf_kv = {
             "general.architecture": "qwen4_moe",
             "general.name": pack_name or ("Qwen4-35B-A3B-Looped-Gen4" if gen4_pt else "Qwen4-35B-A3B"),
@@ -662,7 +666,7 @@ def build_pack(
             "qwen4_moe.attention.key_length": int(tc["head_dim"]),
             "qwen4_moe.attention.layer_norm_rms_epsilon": float(tc["rms_norm_eps"]),
             "qwen4_moe.attention.full_pattern": layer_is_full,
-            "qwen4_moe.rope.dimension_count": int(round(int(tc["head_dim"]) * float(tc["partial_rotary_factor"]))),
+            "qwen4_moe.rope.dimension_count": int(round(int(tc["head_dim"]) * partial_rotary)),
             "qwen4_moe.rope.freq_base": float(tc["rope_parameters"]["rope_theta"]),
             "qwen4_moe.indexer.head_count": int(tc["indexer_n_heads"]),
             "qwen4_moe.indexer.head_count_kv": int(tc["indexer_kv_heads"]),
