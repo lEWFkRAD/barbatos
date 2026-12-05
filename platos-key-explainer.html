@@ -1,0 +1,870 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Plato's Key — Barbatos Level-3 Isometric Latent Bridge</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+
+  :root {
+    --bg: #1b1b1f;
+    --surface: #26262a;
+    --panel: #2e2e33;
+    --inset: #212126;
+    --border: rgba(130, 134, 139, 0.28);
+    --border-strong: rgba(130, 134, 139, 0.48);
+    --text: #e9e6dd;
+    --muted: #9a9da2;
+    --steel: #82868b;
+    --coral: #ff6556;
+    --coral-dim: rgba(255, 101, 86, 0.14);
+    --teal: #3fbdb6;
+    --teal-dim: rgba(63, 189, 182, 0.14);
+    --amber: #e2b86b;
+    --amber-dim: rgba(226, 184, 107, 0.14);
+    --sage: #9fc490;
+    --font-sans: "Chakra Petch", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    line-height: 1.55;
+    padding: 28px 18px 64px;
+    background-image:
+      linear-gradient(rgba(130, 134, 139, 0.04) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(130, 134, 139, 0.04) 1px, transparent 1px);
+    background-size: 32px 32px;
+  }
+
+  .wrap {
+    max-width: 1080px;
+    margin: 0 auto;
+  }
+
+  /* Rack chassis header */
+  .hero {
+    background: linear-gradient(160deg, #2b2b30 0%, #202025 100%);
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    padding: 32px 34px;
+    position: relative;
+    overflow: hidden;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+    margin-bottom: 24px;
+  }
+
+  .hero::before {
+    content: "";
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 3px;
+    background: linear-gradient(90deg, var(--coral) 0%, var(--coral) 72%, var(--teal) 72%, var(--teal) 100%);
+  }
+
+  .screw {
+    position: absolute;
+    width: 11px; height: 11px;
+    border-radius: 50%;
+    background: #17171a;
+    border: 1px solid rgba(130, 134, 139, 0.45);
+    box-shadow: inset 0 1px 2px rgba(0,0,0,0.9);
+  }
+  .screw.tl { top: 12px; left: 12px; }
+  .screw.tr { top: 12px; right: 12px; }
+  .screw.bl { bottom: 12px; left: 12px; }
+  .screw.br { bottom: 12px; right: 12px; }
+
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--teal);
+    margin-bottom: 10px;
+  }
+  .led {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: var(--teal);
+    box-shadow: 0 0 10px var(--teal);
+    display: inline-block;
+  }
+  .led.coral {
+    background: var(--coral);
+    box-shadow: 0 0 10px var(--coral);
+  }
+  .led.amber {
+    background: var(--amber);
+    box-shadow: 0 0 10px var(--amber);
+  }
+
+  h1 {
+    font-size: clamp(28px, 4vw, 42px);
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    line-height: 1.12;
+    margin-bottom: 10px;
+  }
+  h1 span { color: var(--coral); }
+
+  .subtitle {
+    color: var(--muted);
+    font-size: 15.5px;
+    max-width: 780px;
+    margin-bottom: 22px;
+  }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px;
+  }
+  .kpi {
+    background: var(--inset);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 13px 15px;
+  }
+  .kpi-label {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--steel);
+    margin-bottom: 4px;
+  }
+  .kpi-val {
+    font-size: 22px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .kpi-val.teal { color: var(--teal); }
+  .kpi-val.coral { color: var(--coral); }
+  .kpi-sub {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+
+  /* Sections */
+  section {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 26px 28px;
+    margin-bottom: 20px;
+  }
+
+  .sec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 12px;
+    margin-bottom: 18px;
+  }
+  .sec-title {
+    font-size: 19px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  .tag {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--inset);
+    color: var(--muted);
+  }
+  .tag.teal { border-color: rgba(63,189,182,0.5); color: var(--teal); background: var(--teal-dim); }
+  .tag.coral { border-color: rgba(255,101,86,0.5); color: var(--coral); background: var(--coral-dim); }
+  .tag.amber { border-color: rgba(226,184,107,0.5); color: var(--amber); background: var(--amber-dim); }
+
+  p { margin-bottom: 12px; color: #d6d3ca; font-size: 14.5px; }
+  p:last-child { margin-bottom: 0; }
+  code {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    background: var(--inset);
+    border: 1px solid rgba(130,134,139,0.22);
+    padding: 1px 6px;
+    border-radius: 5px;
+    color: var(--teal);
+  }
+
+  /* 3-level ladder */
+  .ladder {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 14px;
+  }
+  .level-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 18px;
+  }
+  .level-card.active {
+    border-color: var(--coral);
+    box-shadow: 0 0 0 1px rgba(255, 101, 86, 0.25), inset 0 0 28px rgba(255, 101, 86, 0.05);
+  }
+  .level-num {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--steel);
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+  }
+  .level-card.active .level-num { color: var(--coral); }
+  .level-card h3 {
+    font-size: 16.5px;
+    margin: 4px 0 8px;
+    color: var(--text);
+  }
+  .level-card p { font-size: 13.5px; color: var(--muted); }
+
+  /* Architecture SVG container */
+  .diagram-box {
+    background: var(--inset);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px 12px;
+    overflow-x: auto;
+  }
+  svg.arch {
+    width: 100%;
+    min-width: 720px;
+    height: auto;
+    display: block;
+  }
+
+  /* Formula block */
+  .formula-box {
+    background: var(--inset);
+    border-left: 3px solid var(--teal);
+    border-radius: 0 8px 8px 0;
+    padding: 14px 18px;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    color: var(--text);
+    margin: 14px 0;
+    overflow-x: auto;
+    line-height: 1.75;
+  }
+  .formula-box .hl-c { color: var(--coral); }
+  .formula-box .hl-t { color: var(--teal); }
+  .formula-box .hl-a { color: var(--amber); }
+
+  /* Interactive gate simulator */
+  .sim-grid {
+    display: grid;
+    grid-template-columns: 1fr 1.25fr;
+    gap: 18px;
+    align-items: start;
+  }
+  @media (max-width: 780px) {
+    .sim-grid { grid-template-columns: 1fr; }
+  }
+  .controls {
+    background: var(--inset);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+  }
+  .ctrl {
+    margin-bottom: 13px;
+  }
+  .ctrl:last-child { margin-bottom: 0; }
+  .ctrl-row {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    margin-bottom: 5px;
+  }
+  .ctrl-row span:first-child { color: var(--muted); }
+  .ctrl-row span:last-child { color: var(--teal); font-weight: 600; }
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--coral);
+    cursor: pointer;
+  }
+  .readout-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-top: 14px;
+  }
+  .readout {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 10px;
+    text-align: center;
+  }
+  .readout .rl {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--steel);
+    text-transform: uppercase;
+  }
+  .readout .rv {
+    font-family: var(--font-mono);
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--text);
+    margin-top: 2px;
+  }
+  .verdict {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+  }
+
+  /* Binary layout strip */
+  .bin-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin: 14px 0;
+  }
+  .bin-seg {
+    background: var(--inset);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 9px 11px;
+    font-family: var(--font-mono);
+    flex: 1 1 115px;
+  }
+  .bin-seg.payload {
+    flex: 2.5 1 220px;
+    border-color: rgba(63, 189, 182, 0.45);
+    background: rgba(63, 189, 182, 0.06);
+  }
+  .bin-seg.sha {
+    border-color: rgba(255, 101, 86, 0.45);
+    background: rgba(255, 101, 86, 0.06);
+  }
+  .bin-off { font-size: 10px; color: var(--steel); }
+  .bin-name { font-size: 12px; font-weight: 600; color: var(--text); margin: 2px 0; }
+  .bin-desc { font-size: 10.5px; color: var(--muted); }
+
+  /* Tables */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+    margin-top: 8px;
+  }
+  th, td {
+    text-align: left;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  th {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--steel);
+    background: var(--inset);
+  }
+  td.mono { font-family: var(--font-mono); font-size: 12px; }
+
+  .status-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 14px;
+  }
+  .status-box {
+    background: var(--inset);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 18px;
+  }
+  .status-box h4 {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    margin-bottom: 10px;
+  }
+  .status-box ul {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    font-size: 13.5px;
+    color: #d0cdc4;
+  }
+  .status-box li::before {
+    content: "▸ ";
+    color: var(--teal);
+    font-family: var(--font-mono);
+  }
+  .status-box.next li::before { color: var(--amber); }
+
+  footer {
+    text-align: center;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--steel);
+    margin-top: 28px;
+    letter-spacing: 0.08em;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- HERO -->
+  <header class="hero">
+    <span class="screw tl"></span><span class="screw tr"></span>
+    <span class="screw bl"></span><span class="screw br"></span>
+    <div class="eyebrow"><span class="led"></span> BARBATOS TWIN-REACTOR · LEVEL-3 COUPLING · M-01</div>
+    <h1>PLATO'S <span>KEY</span> — ISOMETRIC LATENT BRIDGE</h1>
+    <p class="subtitle">
+      An 18&nbsp;MiB, SHA-256 version-pinned Stiefel-manifold orthogonal projection (<code>2304 ↔ 2048</code>) with a
+      diversity-preserving, zero-init Blackwell CUDA injection gate bridging <strong>Inkling 2 Mini</strong> (Motor A)
+      and <strong>Looped Qwen4-35B-A3B Obliterated</strong> (Motor B).
+    </p>
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-label">Bridge Footprint</div>
+        <div class="kpi-val teal">18.00 MiB</div>
+        <div class="kpi-sub">BF16 on disk &amp; VRAM</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Held-Out Retrieval</div>
+        <div class="kpi-val coral">99.2% R@1</div>
+        <div class="kpi-sub">99.9% R@5 · N=2,000 unseen</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Isometry Error</div>
+        <div class="kpi-val">0.000013</div>
+        <div class="kpi-sub">‖W·Wᵀ − I₂₀₄₈‖ exact SVD</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Held-Out Cosine</div>
+        <div class="kpi-val teal">0.4982</div>
+        <div class="kpi-sub">baseline 0.0004 (FP32=BF16)</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Offline CPU Train</div>
+        <div class="kpi-val">15.73 s</div>
+        <div class="kpi-sub">80,251 anchors · 0% GPU</div>
+      </div>
+    </div>
+  </header>
+
+  <!-- 1. COUPLING LADDER -->
+  <section>
+    <div class="sec-head">
+      <div class="sec-title">1. Where Plato's Key Sits in Barbatos</div>
+      <span class="tag teal">3-Level Coupling Ladder</span>
+    </div>
+    <p>
+      Barbatos runs <strong>Motor A</strong> (Inkling 2 Mini, <code>d_A = 2304</code>, 200K BPE vocab) and
+      <strong>Motor B</strong> (Looped Qwen4-35B-A3B Obliterated, <code>d_B = 2048</code>, 248K tiktoken vocab)
+      co-resident on one RTX PRO 6000 Blackwell. Rather than coupling them only through text, Barbatos layers three
+      increasingly tight coupling mechanisms:
+    </p>
+    <div class="ladder">
+      <div class="level-card">
+        <div class="level-num">Level 1 · Semantic / Tool</div>
+        <h3><code>dual-motor</code> / <code>barbatos</code></h3>
+        <p>Motor A runs at full speed (DFlash2 + TIR) and calls Motor B in-process via zero-HTTP <code>motor_consult</code> and <code>motor_delegate</code> tools. Live in production.</p>
+      </div>
+      <div class="level-card">
+        <div class="level-num">Level 2 · Probability Space</div>
+        <h3><code>barbatos-barycenter</code></h3>
+        <p>EVOI monitors Motor A's entropy &amp; margin at every step; only on uncertain tokens does it lazily catch Motor B up and intersect both top-64 distributions in a UTF-8 byte-trie KL-barycenter.</p>
+      </div>
+      <div class="level-card active">
+        <div class="level-num">Level 3 · Latent Residual Space</div>
+        <h3>Plato's Key (<code>2304 ↔ 2048</code>)</h3>
+        <p>Projects Motor B's hidden vector directly into Motor A's residual stream (and vice versa) via an isometric orthogonal map + diversity-damped zero-init gate. Injects <em>orthogonal</em> peer insight without mutating base weights.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. ARCHITECTURE DIAGRAM -->
+  <section>
+    <div class="sec-head">
+      <div class="sec-title">2. Isometric Bridge Architecture</div>
+      <span class="tag">crates/barbatos-core/src/coupling/platos_key.rs</span>
+    </div>
+    <div class="diagram-box">
+      <svg class="arch" viewBox="0 0 960 270" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="arrT" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fbdb6"/>
+          </marker>
+          <marker id="arrC" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#ff6556"/>
+          </marker>
+        </defs>
+
+        <!-- Motor A -->
+        <rect x="20" y="34" width="215" height="202" rx="10" fill="#26262a" stroke="#ff6556" stroke-width="1.5"/>
+        <text x="38" y="62" fill="#ff6556" font-family="JetBrains Mono" font-size="11" letter-spacing="1.2">MOTOR A · INKLING 2 MINI</text>
+        <text x="38" y="88" fill="#e9e6dd" font-family="Chakra Petch" font-size="17" font-weight="700">Residual Stream h_A</text>
+        <text x="38" y="110" fill="#9a9da2" font-family="JetBrains Mono" font-size="11.5">dim_a = 2304 (BF16/FP32)</text>
+        <text x="38" y="128" fill="#9a9da2" font-family="JetBrains Mono" font-size="11.5">vocab = 199,998 BPE</text>
+        <rect x="38" y="148" width="179" height="68" rx="7" fill="#1b1b1f" stroke="rgba(130,134,139,0.35)"/>
+        <text x="50" y="170" fill="#3fbdb6" font-family="JetBrains Mono" font-size="11">h_A_out = h_A + g · h̃_B→A</text>
+        <text x="50" y="190" fill="#82868b" font-family="JetBrains Mono" font-size="10.5">pack_sha256_a pinned:</text>
+        <text x="50" y="205" fill="#e9e6dd" font-family="JetBrains Mono" font-size="10.5">af200b69...9b2080</text>
+
+        <!-- Bridge Center -->
+        <rect x="315" y="20" width="330" height="230" rx="12" fill="#2e2e33" stroke="rgba(63,189,182,0.65)" stroke-width="1.5"/>
+        <text x="335" y="46" fill="#3fbdb6" font-family="JetBrains Mono" font-size="11" letter-spacing="1.2">PLATO'S KEY · PKEY0001 (18 MiB GPU)</text>
+
+        <!-- W_A->B box -->
+        <rect x="335" y="60" width="290" height="44" rx="7" fill="#1b1b1f" stroke="#ff6556" stroke-width="1"/>
+        <text x="348" y="79" fill="#e9e6dd" font-family="JetBrains Mono" font-size="12" font-weight="600">W_A→B = U·Vᵀ  [2048 × 2304]</text>
+        <text x="348" y="96" fill="#9a9da2" font-family="JetBrains Mono" font-size="10.5">Stiefel isometric: W·Wᵀ = I₂₀₄₈ (norm-preserving)</text>
+
+        <!-- W_B->A box -->
+        <rect x="335" y="114" width="290" height="44" rx="7" fill="#1b1b1f" stroke="#3fbdb6" stroke-width="1"/>
+        <text x="348" y="133" fill="#e9e6dd" font-family="JetBrains Mono" font-size="12" font-weight="600">W_B→A = V·Uᵀ  [2304 × 2048]</text>
+        <text x="348" y="150" fill="#9a9da2" font-family="JetBrains Mono" font-size="10.5">Exact transpose W_A→Bᵀ · 99.2% unseen R@1</text>
+
+        <!-- Gate Kernel box -->
+        <rect x="335" y="168" width="290" height="66" rx="7" fill="#1b1b1f" stroke="#e2b86b" stroke-width="1"/>
+        <text x="348" y="187" fill="#e2b86b" font-family="JetBrains Mono" font-size="11.5" font-weight="600">CUDA: barbatos_platos_key_inject_f32</text>
+        <text x="348" y="205" fill="#e9e6dd" font-family="JetBrains Mono" font-size="10.5">if cos(h, h̃) &lt; -1e-4 → g = 0 (block conflict)</text>
+        <text x="348" y="222" fill="#9a9da2" font-family="JetBrains Mono" font-size="10.5">g = g_max·σ(z+b_g)·max(0, 1 − λ_div·cos²)</text>
+
+        <!-- Motor B -->
+        <rect x="725" y="34" width="215" height="202" rx="10" fill="#26262a" stroke="#3fbdb6" stroke-width="1.5"/>
+        <text x="743" y="62" fill="#3fbdb6" font-family="JetBrains Mono" font-size="11" letter-spacing="1.2">MOTOR B · QWEN4-35B-A3B</text>
+        <text x="743" y="88" fill="#e9e6dd" font-family="Chakra Petch" font-size="17" font-weight="700">Residual Stream h_B</text>
+        <text x="743" y="110" fill="#9a9da2" font-family="JetBrains Mono" font-size="11.5">dim_b = 2048 (Looped T=3)</text>
+        <text x="743" y="128" fill="#9a9da2" font-family="JetBrains Mono" font-size="11.5">vocab = 248,044 tiktoken</text>
+        <rect x="743" y="148" width="179" height="68" rx="7" fill="#1b1b1f" stroke="rgba(130,134,139,0.35)"/>
+        <text x="755" y="170" fill="#ff6556" font-family="JetBrains Mono" font-size="11">h_B_out = h_B + g · h̃_A→B</text>
+        <text x="755" y="190" fill="#82868b" font-family="JetBrains Mono" font-size="10.5">pack_sha256_b pinned:</text>
+        <text x="755" y="205" fill="#e9e6dd" font-family="JetBrains Mono" font-size="10.5">a9a5a2bd...bb4170</text>
+
+        <!-- Arrows -->
+        <line x1="235" y1="82" x2="331" y2="82" stroke="#ff6556" stroke-width="2" marker-end="url(#arrC)"/>
+        <line x1="629" y1="82" x2="721" y2="82" stroke="#ff6556" stroke-width="2" marker-end="url(#arrC)"/>
+        <line x1="725" y1="136" x2="629" y2="136" stroke="#3fbdb6" stroke-width="2" marker-end="url(#arrT)"/>
+        <line x1="331" y1="136" x2="239" y2="136" stroke="#3fbdb6" stroke-width="2" marker-end="url(#arrT)"/>
+      </svg>
+    </div>
+  </section>
+
+  <!-- 3. MATH + INTERACTIVE GATE SIMULATOR -->
+  <section>
+    <div class="sec-head">
+      <div class="sec-title">3. Diversity-Preserving Zero-Init Injection Gate (Interactive)</div>
+      <span class="tag coral">platos_key_inject_kernel · dual_ops.cu</span>
+    </div>
+    <p>
+      Naively adding a peer's hidden state causes two failure modes: <strong>amplifying redundant agreement</strong>
+      (echo-chamber norm blowup) and <strong>injecting contradictory guesses</strong> when the peer disagrees.
+      Our fused Blackwell kernel solves both with a cosine-gated damping term and a negative-bias zero-init guard:
+    </p>
+    <div class="formula-box">
+      <span class="hl-t">cos_sim</span> = (h · h̃) / (‖h‖₂ · ‖h̃‖₂)<br>
+      <span class="hl-c">if cos_sim &lt; -1e-4:</span> return g = 0.0 &nbsp;&nbsp;<span style="color:#82868b">// hard block contradictory peer vectors</span><br>
+      <span class="hl-a">div_damp</span> = max(0, 1 − λ_div · max(0, cos_sim)²)<br>
+      <span class="hl-t">g(h, h̃)</span> = g_max · σ(gate_logit + bias_g) · div_damp<br>
+      h_out = h + g(h, h̃) · h̃
+    </div>
+
+    <div class="sim-grid">
+      <div class="controls">
+        <div class="ctrl">
+          <div class="ctrl-row"><span>Cosine Similarity cos(h, h̃)</span><span id="v-cos">0.15</span></div>
+          <input id="s-cos" type="range" min="-1" max="1" step="0.01" value="0.15">
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-row"><span>EVOI Gate Logit (z)</span><span id="v-logit">6.50</span></div>
+          <input id="s-logit" type="range" min="-2" max="12" step="0.1" value="6.5">
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-row"><span>Zero-Init Bias (b_g)</span><span id="v-bias">-6.00</span></div>
+          <input id="s-bias" type="range" min="-8" max="0" step="0.25" value="-6.0">
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-row"><span>Max Gain (g_max)</span><span id="v-gmax">0.25</span></div>
+          <input id="s-gmax" type="range" min="0.05" max="0.5" step="0.01" value="0.25">
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-row"><span>Diversity Damping (λ_div)</span><span id="v-ldiv">0.75</span></div>
+          <input id="s-ldiv" type="range" min="0" max="1" step="0.05" value="0.75">
+        </div>
+        <div class="readout-grid">
+          <div class="readout"><div class="rl">σ(z + b_g)</div><div class="rv" id="o-sig">0.622</div></div>
+          <div class="readout"><div class="rl">div_damp</div><div class="rv" id="o-div">0.983</div></div>
+          <div class="readout"><div class="rl">Effective g</div><div class="rv" id="o-g" style="color:var(--coral)">0.153</div></div>
+        </div>
+        <div class="verdict" id="o-verdict"></div>
+      </div>
+
+      <div class="diagram-box" style="padding:14px;">
+        <svg id="gate-plot" viewBox="0 0 520 280" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg"></svg>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. OFFLINE PROCRUSTES TRAINING -->
+  <section>
+    <div class="sec-head">
+      <div class="sec-title">4. Offline Orthogonal Procrustes Training &amp; Live v2 Results</div>
+      <span class="tag teal">tools/train_platos_key.py · 0% GPU</span>
+    </div>
+    <p>
+      Training runs 100% offline on CPU + NVMe (zero VRAM, zero disruption to serving). It extracts exact BF16
+      unembedding rows (<code>output.weight</code>) for every shared UTF-8 token (length ≥ 2) across Inkling 2 Mini
+      and Qwen4-35B-A3B Obliterated, centers and L2-normalizes each space, and solves the closed-form Procrustes SVD
+      on the Stiefel manifold:
+    </p>
+    <div class="formula-box">
+      M = E_Bᵀ · E_A = U · Σ · Vᵀ &nbsp;&nbsp;⇒&nbsp;&nbsp; <span class="hl-c">W_A→B = U · Vᵀ</span>, &nbsp;<span class="hl-t">W_B→A = V · Uᵀ</span>
+    </div>
+    <table>
+      <thead>
+        <tr><th>Artifact / Metric</th><th>platos_key_v1.pkey (Legacy Base Qwen4)</th><th>platos_key_v2_obliterated.pkey (Current Live Pair)</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Pinned Motor A SHA-256</td>
+          <td class="mono">af200b69b8dc...f9b2080 (Inkling RSI-v7)</td>
+          <td class="mono" style="color:var(--teal)">af200b69b8dc...f9b2080 (Inkling RSI-v7)</td>
+        </tr>
+        <tr>
+          <td>Pinned Motor B SHA-256</td>
+          <td class="mono" style="color:var(--coral)">fa5a73f36fe3...1472364 (MISMATCH!)</td>
+          <td class="mono" style="color:var(--teal)">a9a5a2bde038...cbb4170 (Qwen4 Obliterated)</td>
+        </tr>
+        <tr>
+          <td>Shared Vocabulary Anchors</td>
+          <td class="mono">80,251 (75,251 train / 5,000 val)</td>
+          <td class="mono">80,251 (75,251 train / 5,000 val)</td>
+        </tr>
+        <tr>
+          <td>Isometry Error ‖WWᵀ − I‖</td>
+          <td class="mono">~1.3e-5</td>
+          <td class="mono" style="color:var(--teal)">0.000013</td>
+        </tr>
+        <tr>
+          <td>Held-Out Cosine (baseline → trained)</td>
+          <td class="mono">0.0004 → ~0.49</td>
+          <td class="mono" style="color:var(--teal)">0.0004 → 0.4982 (FP32 = BF16)</td>
+        </tr>
+        <tr>
+          <td>Blind Retrieval (N=2,000 unseen)</td>
+          <td class="mono">—</td>
+          <td class="mono" style="color:var(--coral)">R@1 = 99.2% · R@5 = 99.9% · R@10 = 99.9%</td>
+        </tr>
+        <tr>
+          <td>File Size / Format</td>
+          <td class="mono">18.00 MiB · PKEY0001 BF16</td>
+          <td class="mono">18.00 MiB · PKEY0001 BF16 (sha256=485efd43...)</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- 5. BINARY FORMAT & CUDA KERNEL -->
+  <section>
+    <div class="sec-head">
+      <div class="sec-title">5. Version-Pinned Binary Format (<code>PKEY0001</code>) &amp; Blackwell Kernel</div>
+      <span class="tag">Cryptographic Integrity + SM 12.0</span>
+    </div>
+    <p>
+      Every <code>.pkey</code> file carries both motor pack SHA-256 digests in its 160-byte header and a full-file
+      SHA-256 integrity trailer. <code>PlatosKeyBridge::load_file()</code> refuses to load any bridge whose pinned pack
+      hash doesn't match the live loaded models — which prevented a silent latent-space mismatch when Motor B moved from
+      base Qwen4 to Obliterated Qwen4.
+    </p>
+    <div class="bin-strip">
+      <div class="bin-seg">
+        <div class="bin-off">[0..8]</div>
+        <div class="bin-name">Magic</div>
+        <div class="bin-desc">b"PKEY0001"</div>
+      </div>
+      <div class="bin-seg">
+        <div class="bin-off">[8..32]</div>
+        <div class="bin-name">Dims &amp; Gate</div>
+        <div class="bin-desc">2304, 2048, g_max, b_g, λ_div, flags</div>
+      </div>
+      <div class="bin-seg sha">
+        <div class="bin-off">[32..160]</div>
+        <div class="bin-name">Pinned Pack SHAs</div>
+        <div class="bin-desc">sha256_a (64B) + sha256_b (64B)</div>
+      </div>
+      <div class="bin-seg payload">
+        <div class="bin-off">[160 .. 18,874,528]</div>
+        <div class="bin-name">BF16 Isometric Weights</div>
+        <div class="bin-desc">W_A→B [2048×2304] + W_B→A [2304×2048]</div>
+      </div>
+      <div class="bin-seg sha">
+        <div class="bin-off">[last 32B]</div>
+        <div class="bin-name">SHA-256 Trailer</div>
+        <div class="bin-desc">Tamper-evident digest</div>
+      </div>
+    </div>
+    <p>
+      On GPU, <code>PlatosKeyGpu::upload()</code> stages both BF16 matrices in <strong>~18.9&nbsp;MiB</strong> of VRAM.
+      <code>barbatos_platos_key_inject_f32</code> launches one 256-thread CUDA block per row using warp-shuffle
+      reductions (<code>__shfl_xor_sync</code>) to compute <code>h·h̃</code>, <code>‖h‖²</code>, and <code>‖h̃‖²</code>
+      in a single pass with zero host sync, matching CPU FP64 reference to <code>&lt; 2e-3</code> on Blackwell SM 12.0.
+    </p>
+  </section>
+
+  <!-- 6. CURRENT STATUS & ROADMAP -->
+  <section>
+    <div class="sec-head">
+      <div class="sec-title">6. Current Deployment Status &amp; Activation Plan</div>
+      <span class="tag amber">Ready on Disk · Gated Activation</span>
+    </div>
+    <div class="status-list">
+      <div class="status-box">
+        <h4><span class="led"></span> Shipped &amp; Verified Today</h4>
+        <ul>
+          <li><code>PlatosKeyBridge</code> + <code>PlatosKeyGpu</code> + <code>barbatos_platos_key_inject_f32</code> compiled and hardware-verified on RTX PRO 6000 Blackwell.</li>
+          <li><code>platos_key_v2_obliterated.pkey</code> trained on CPU (99.2% unseen R@1, 0.000013 isometry error) and pinned to live Inkling RSI-v7 + Qwen4 Obliterated.</li>
+          <li>Wired in <code>deploy/barbatos.service</code> and <code>~/.config/systemd/user/barbatos.service</code> via <code>BARBATOS_PLATOS_KEY</code> (loads on next <code>barbatos.service</code> restart; surfaced as <code>platos_key_loaded: true</code> in <code>/v1/status</code>).</li>
+        </ul>
+      </div>
+      <div class="status-box next">
+        <h4><span class="led amber"></span> Next Steps to Activate in Live Decode</h4>
+        <ul>
+          <li>Enable <code>BARBATOS_DUAL_JOURNAL</code> during <code>barbatos-barycenter</code> runs to log paired deep hidden states <code>(h_a, h_b)</code> at high-uncertainty steps.</li>
+          <li>Re-run <code>train_platos_key.py --journal dual_motor_journal.jsonl</code> to align both token embeddings <em>and</em> mid-stream reasoning latents.</li>
+          <li>Hook <code>inject_b_to_a</code> into <code>run_dual_barycenter_sync</code> behind an opt-in header/model flag (e.g. <code>x-barbatos-platos-key: on</code>) and A/B eval against Level-2 barycenter on held-out math &amp; coding gates.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <footer>BARBATOS TWIN-REACTOR · MODESTY VARIATION 6 RACK SPEC · ONYX-LINUX · 2026-12-05</footer>
+</div>
+
+<script>
+(function () {
+  const els = {
+    cos: document.getElementById('s-cos'),
+    logit: document.getElementById('s-logit'),
+    bias: document.getElementById('s-bias'),
+    gmax: document.getElementById('s-gmax'),
+    ldiv: document.getElementById('s-ldiv'),
+    vCos: document.getElementById('v-cos'),
+    vLogit: document.getElementById('v-logit'),
+    vBias: document.getElementById('v-bias'),
+    vGmax: document.getElementById('v-gmax'),
+    vLdiv: document.getElementById('v-ldiv'),
+    oSig: document.getElementById('o-sig'),
+    oDiv: document.getElementById('o-div'),
+    oG: document.getElementById('o-g'),
+    oVerdict: document.getElementById('o-verdict'),
+    svg: document.getElementById('gate-plot'),
+  };
+
+  function calcG(cos, logit, bias, gmax, ldiv) {
+    const sig = 1 / (1 + Math.exp(-(logit + bias)));
+    if (cos < -1e-4) return { sig, div: 0, g: 0, blocked: true };
+    const pos = Math.max(0, cos);
+    const div = Math.max(0, 1 - ldiv * pos * pos);
+    return { sig, div, g: gmax * sig * div, blocked: false };
+  }
+
+  function render() {
+    const cos = parseFloat(els.cos.value);
+    const logit = parseFloat(els.logit.value);
+    const bias = parseFloat(els.bias.value);
+    const gmax = parseFloat(els.gmax.value);
+    const ldiv = parseFloat(els.ldiv.value);
+
+    els.vCos.textContent = cos.toFixed(2);
+    els.vLogit.textContent = logit.toFixed(2);
+    els.vBias.textContent = bias.toFixed(2);
+    els.vGmax.textContent = gmax.toFixed(2);
+    els.vLdiv.textContent = ldiv.toFixed(2);
+
+    const res = calcG(cos, logit, bias, gmax, ldiv);
+    els.oSig.textContent = res.sig.toFixed(3);
+    els.oDiv.textContent = res.div.toFixed(3);
+    els.oG.textContent = res.g.toFixed(4);
+
+    if (res.blocked) {
+      els.oVerdict.style.borderColor = 'rgba(255,101,86,0.6)';
+      els.oVerdict.innerHTML = '<span style="color:#ff6556;font-weight:700">BLOCKED (g = 0):</span> Anti-aligned peer vector (cos &lt; 0) — contradiction is never injected.';
+    } else if (cos < 0.35) {
+      els.oVerdict.style.borderColor = 'rgba(63,189,182,0.6)';
+      els.oVerdict.innerHTML = '<span style="color:#3fbdb6;font-weight:700">ORTHOGONAL INSIGHT:</span> Near-full injection weight — peer supplies complementary information.';
+    } else {
+      els.oVerdict.style.borderColor = 'rgba(226,184,107,0.6)';
+      els.oVerdict.innerHTML = '<span style="color:#e2b86b;font-weight:700">REDUNDANT AGREEMENT DAMPED:</span> High cosine similarity attenuates gain by ' + ((1 - res.div) * 100).toFixed(0) + '%.';
+    }
+
+    // Plot curve g(cos) for cos in [-1, 1]
+    const W = 520, H = 280, padL = 48, padR = 20, padT = 24, padB = 38;
+    const pw = W - padL - padR, ph = H - padT - padB;
+    const yMax = Math.max(0.3, gmax * 1.15);
+    const xOf = c => padL + ((c + 1) / 2) * pw;
+    const yOf = g => padT + ph - (g / yMax) * ph;
+
+    let pathNeg = `M ${xOf(-1).toFixed(1)} ${yOf(0).toFixed(1)} L ${xOf(0).toFixed(1)} ${yOf(0).toFixed(1)}`;
+    let pathPos = '';
+    for (let i = 0; i <= 100; i++) {
+      const c = i / 100;
+      const g = calcG(c, logit, bias, gmax, ldiv).g;
+      pathPos += (i === 0 ? 'M ' : 'L ') + `${xOf(c).toFixed(1)} ${yOf(g).toFixed(1)} `;
+    }
+    const cx = xOf(cos), cy = yOf(res.g);
+    const zeroX = xOf(0);
+
+    els.svg.innerHTML = `
+      <rect x="${padL}" y="${padT}" width="${zeroX - padL}" height="${ph}" fill="rgba(255,101,86,0.06)"/>
+      <rect x="${zeroX}" y="${padT}" width="${padL + pw - zeroX}" height="${ph}" fill="rgba(63,189,182,0.04)"/>
+      <line x1="${padL}" y1="${yOf(0)}" x2="${padL + pw}" y2="${yOf(0)}" stroke="#82868b" stroke-width="1"/>
+      <line x1="${zeroX}" y1="${padT}" x2="${zeroX}" y2="${padT + ph}" stroke="#82868b" stroke-dasharray="4 4" stroke-width="1"/>
+      <line x1="${padL}" y1="${yOf(gmax)}" x2="${padL + pw}" y2="${yOf(gmax)}" stroke="rgba(226,184,107,0.35)" stroke-dasharray="3 4" stroke-width="1"/>
+      <text x="${padL + 6}" y="${yOf(gmax) - 5}" fill="#e2b86b" font-family="JetBrains Mono" font-size="10">g_max = ${gmax.toFixed(2)}</text>
+      <text x="${padL + 10}" y="${padT + 16}" fill="#ff6556" font-family="JetBrains Mono" font-size="10">CONFLICT BLOCKED (cos &lt; 0)</text>
+      <text x="${zeroX + 10}" y="${padT + 16}" fill="#3fbdb6" font-family="JetBrains Mono" font-size="10">DIVERSITY-DAMPED INJECTION</text>
+      <path d="${pathNeg}" fill="none" stroke="#ff6556" stroke-width="2.5"/>
+      <path d="${pathPos}" fill="none" stroke="#3fbdb6" stroke-width="2.8"/>
+      <line x1="${cx.toFixed(1)}" y1="${yOf(0)}" x2="${cx.toFixed(1)}" y2="${cy.toFixed(1)}" stroke="#e9e6dd" stroke-dasharray="2 3" stroke-width="1"/>
+      <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="6" fill="#ff6556" stroke="#e9e6dd" stroke-width="2"/>
+      <text x="${padL}" y="${H - 12}" fill="#82868b" font-family="JetBrains Mono" font-size="10.5">-1.0</text>
+      <text x="${zeroX - 10}" y="${H - 12}" fill="#e9e6dd" font-family="JetBrains Mono" font-size="10.5">0.0</text>
+      <text x="${padL + pw - 22}" y="${H - 12}" fill="#82868b" font-family="JetBrains Mono" font-size="10.5">+1.0</text>
+      <text x="${W / 2 - 42}" y="${H - 1}" fill="#9a9da2" font-family="JetBrains Mono" font-size="10">cos(h, h̃)</text>
+      <text x="6" y="${yOf(0) + 4}" fill="#82868b" font-family="JetBrains Mono" font-size="10">0.00</text>
+      <text x="6" y="${padT + 8}" fill="#82868b" font-family="JetBrains Mono" font-size="10">${yMax.toFixed(2)}</text>
+    `;
+  }
+
+  ['cos', 'logit', 'bias', 'gmax', 'ldiv'].forEach(k => els[k].addEventListener('input', render));
+  render();
+})();
+</script>
+</body>
+</html>
