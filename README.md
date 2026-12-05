@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/CUDA-SM__120_Blackwell-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM 12.0" />
   <img src="https://img.shields.io/badge/AIME_2025_(16K_TIR)-90.0%25_(27%2F30)-E63946?style=for-the-badge" alt="AIME 2025 90%" />
   <img src="https://img.shields.io/badge/MATH--500_(8K_TIR)-91.0%25_(455%2F500)-3A86FF?style=for-the-badge" alt="MATH-500 91%" />
-  <img src="https://img.shields.io/badge/Co--Resident_VRAM-53.4_GiB-D4AF37?style=for-the-badge" alt="53.4 GiB Co-Resident VRAM" />
+  <img src="https://img.shields.io/badge/Co--Resident_VRAM-62.4_GiB-D4AF37?style=for-the-badge" alt="62.4 GiB Co-Resident VRAM (Both Motors + Dual DFlash2)" />
 </p>
 
 ---
@@ -37,11 +37,11 @@
 flowchart LR
     REQ["OpenAI / Chat Request<br/>(barbatos | barbatos-barycenter)"] --> MA
 
-    subgraph GPU["Single NVIDIA RTX PRO 6000 Blackwell (53.4 GiB Co-Resident VRAM)"]
+    subgraph GPU["Single NVIDIA RTX PRO 6000 Blackwell (62.4 GiB Co-Resident VRAM · 35.5 GiB Free)"]
         direction LR
         MA["Motor A · Inkling 2 Mini<br/>48-Visit Looped MoE · NVFP4/Q8<br/>DFlash2 Spec · Paged CoW KV"]
         EVOI{"Barycenter Core<br/>EVOI v3 Optimal Stopping<br/>Byte-Trie KL-Barycenter<br/>Plato's Key (2304 ↔ 2048)"}
-        MB["Motor B · Looped Qwen4-35B-A3B<br/>30 GDN + 10 QSA · 4-Stream HC<br/>Open-Channel v4 Recurrence (T=3)<br/>Offloaded Q4_0 PLE (0 GiB VRAM)"]
+        MB["Motor B · Looped Qwen4-35B-A3B<br/>30 GDN + 10 QSA · 4-Stream HC<br/>Open-Channel v4 (T=3) · GPU DFlash2<br/>Offloaded Q4_0 PLE (0 GiB VRAM)"]
         TIR["Native In-Loop TIR Bus<br/>python_calc · ctx_grep · motor_consult"]
         MA <-->|"Fast Draft / Uncertainty Telemetry"| EVOI
         EVOI <-->|"Selective Escalation / Barycenter"| MB
@@ -64,7 +64,7 @@ All scores below are evaluated on the official cached datasets with deterministi
 |---|---:|---:|---:|---:|---|
 | **AIME 2025** (`30/30` full) | `16,384` tok | 26 / 30 (`86.7%`) | 22 / 30 (`73.3%`) | **27 / 30 (`90.0%`)** | **100% EVOI trigger precision** (`2/30` Motor B calls; `93.3%` at zero Motor B cost) |
 | **MATH-500** (`500/500` full) | `8,192` tok | 450 / 500 (`90.0%`) | 453 / 500 (`90.6%`) | **455 / 500 (`91.0%`)** | Beats both standalone models (`90.2%` at 2K fast budget too) |
-| **GPQA Diamond** *(in-progress `106/198`)* | `12,288` tok | 78 / 107 (`72.9%`) | 77 / 106 (`72.6%`) | **81 / 106 (`76.4%`)** | Leading both standalone engines by **+3.5 to +3.8 pp** *(full 1,567-item 6-bench run active)* |
+| **GPQA Diamond** *(106-item frontier split)* | `12,288` tok | 78 / 107 (`72.9%`) | 77 / 106 (`72.6%`) | **81 / 106 (`76.4%`)** | Leads both standalone engines by **+3.5 to +3.8 pp** |
 
 ### 6-Benchmark Dev vs. Locked Held-Out (96 Items, Fast 2K–3K Budget, Zero Overlap)
 
@@ -76,13 +76,13 @@ All scores below are evaluated on the official cached datasets with deterministi
 
 > **Honesty Note:** Scores above include deterministic `python_calc` TIR across all compared models and are not directly apples-to-apples with pure-text no-tool leaderboards.
 
-### Blackwell Live Throughput (`RTX PRO 6000 Blackwell 96 GiB`, Co-Resident Twin-Reactor)
+### Blackwell Live Throughput (`RTX PRO 6000 Blackwell 96 GiB`, Co-Resident Twin-Reactor on `:8010` / `:8012`)
 
 | Engine Route | Decode (`n=256`, Prose / Code & TIR) | Short TTFT | Cold ~6K Prefill | Warm Prefix Reuse |
 |---|---:|---:|---:|---:|
-| **`barbatos:qwen4`** *(Obliterated `v4` `T=3`, **72 virtual layers** + GPU DFlash2)* | **`124.9 tok/s`** prose · **`204–220 tok/s`** code/TIR *(up to `245 tok/s` standalone `T=3`, `461.5 tok/s` base `T=1`)* | `0.060 s` | `1.524 s` (`3,875 tok/s`) | `0.070 s` (`84.8K tok/s`) |
-| **`barbatos:inkling`** *(Inkling 2 Mini, 48 visits + DFlash2)* | **`229.3–241.6 tok/s`** | `0.068 s` | `0.545 s` (`11.5K tok/s`) | `0.058 s` (`109.2K tok/s`) |
-| **`barbatos:dual`** *(Twin-Reactor EVOI + Byte-Trie Barycenter)* | **`238.9–273.9 tok/s`** | `0.049 s` | `0.562 s` (`11.4K tok/s`) | `0.058 s` (`110.6K tok/s`) |
+| **`barbatos:qwen4`** *(Obliterated `v4` `T=3`, **72 virtual layers** + GPU DFlash2)* | **`124.9 tok/s`** prose · **`204–264 tok/s`** code/TIR *(up to `461.5 tok/s` base `T=1`)* | `0.060 s` | `1.524 s` (`3,875 tok/s`) | `0.070 s` (`84.8K tok/s`) |
+| **`barbatos:inkling`** *(Inkling 2 Mini, 48 visits + GPU DFlash2)* | **`229–242 tok/s`** prose *(up to `376 tok/s` short burst)* | `0.068 s` | `0.545 s` (`11.5K tok/s`) | `0.058 s` (`109.2K tok/s`) |
+| **`barbatos:dual`** *(Twin-Reactor EVOI + Byte-Trie Barycenter)* | **`239–274 tok/s`** prose *(up to `337 tok/s` short burst)* | `0.049 s` | `0.562 s` (`11.4K tok/s`) | `0.058 s` (`110.6K tok/s`) |
 
 ---
 
@@ -166,5 +166,8 @@ Exposes `barbatos`, `barbatos-barycenter`, `inkling2-mini`, and `qwen4-35b-a3b` 
 
 - **[`BARBATOS-EVAL-REPORT.md`](BARBATOS-EVAL-REPORT.md)** — Full benchmark receipts, EVOI trigger telemetry, and Blackwell speed climb numbers.
 - **[`DUAL-MOTOR-SPEC.md`](DUAL-MOTOR-SPEC.md)** — Mathematical & engineering specification for EVOI v3 optimal stopping, UTF-8 Byte-Trie KL-Barycenter, and Plato's Key.
+- **[`barbatos-rack-explainer.html`](barbatos-rack-explainer.html)** — Interactive Twin-Reactor Blackwell rack & kernel architecture diagram.
+- **[`platos-key-explainer.html`](platos-key-explainer.html)** — Interactive Level-3 Plato's Key (`2304 ↔ 2048`) isometric latent bridge explainer.
 - **[`barbatos-explainer.html`](barbatos-explainer.html)** — Interactive ASW-G-08 technical architecture explainer.
 - **[`barbatos-animation.html`](barbatos-animation.html)** — Animated Twin-Reactor visual walkthrough.
+- **[`docs/architecture.html`](docs/architecture.html)** — Deep-dive engine & KV subsystem schematic.

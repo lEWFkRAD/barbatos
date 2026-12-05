@@ -1,0 +1,737 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BARBATOS (ASW-G-08) — Twin-Reactor Blackwell Engine Architecture</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+
+  :root {
+    --bg: #1b1b1f;
+    --surface: #26262a;
+    --panel: #2e2e33;
+    --inset: #212126;
+    --border: rgba(130, 134, 139, 0.28);
+    --border-strong: rgba(130, 134, 139, 0.48);
+    --text: #e9e6dd;
+    --muted: #9a9da2;
+    --steel: #82868b;
+    --coral: #ff6556;
+    --coral-dim: rgba(255, 101, 86, 0.14);
+    --teal: #3fbdb6;
+    --teal-dim: rgba(63, 189, 182, 0.14);
+    --amber: #e2b86b;
+    --amber-dim: rgba(226, 184, 107, 0.14);
+    --sage: #9fc490;
+    --fleet: #7cb0e0;
+    --font-sans: "Chakra Petch", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    line-height: 1.55;
+    padding: 28px 18px 64px;
+    background-image:
+      linear-gradient(rgba(130, 134, 139, 0.04) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(130, 134, 139, 0.04) 1px, transparent 1px);
+    background-size: 32px 32px;
+  }
+
+  .wrap { max-width: 1080px; margin: 0 auto; }
+
+  /* Hero chassis */
+  .hero {
+    background: linear-gradient(160deg, #2b2b30 0%, #202025 100%);
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    padding: 32px 34px;
+    position: relative;
+    overflow: hidden;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+    margin-bottom: 24px;
+  }
+  .hero::before {
+    content: "";
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 3px;
+    background: linear-gradient(90deg, var(--coral) 0%, var(--coral) 62%, var(--amber) 62%, var(--amber) 76%, var(--teal) 76%, var(--teal) 100%);
+  }
+  .screw {
+    position: absolute;
+    width: 11px; height: 11px;
+    border-radius: 50%;
+    background: #17171a;
+    border: 1px solid rgba(130, 134, 139, 0.45);
+    box-shadow: inset 0 1px 2px rgba(0,0,0,0.9);
+  }
+  .screw.tl { top: 12px; left: 12px; }
+  .screw.tr { top: 12px; right: 12px; }
+  .screw.bl { bottom: 12px; left: 12px; }
+  .screw.br { bottom: 12px; right: 12px; }
+
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--teal);
+    margin-bottom: 10px;
+  }
+  .led {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: var(--teal);
+    box-shadow: 0 0 10px var(--teal);
+    display: inline-block;
+  }
+  .led.coral { background: var(--coral); box-shadow: 0 0 10px var(--coral); }
+  .led.amber { background: var(--amber); box-shadow: 0 0 10px var(--amber); }
+
+  h1 {
+    font-size: clamp(28px, 4vw, 44px);
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    line-height: 1.1;
+    margin-bottom: 10px;
+  }
+  h1 span { color: var(--coral); }
+
+  .subtitle {
+    color: var(--muted);
+    font-size: 15.5px;
+    max-width: 820px;
+    margin-bottom: 22px;
+  }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px;
+  }
+  .kpi {
+    background: var(--inset);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 13px 15px;
+  }
+  .kpi-label {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--steel);
+    margin-bottom: 4px;
+  }
+  .kpi-val { font-size: 22px; font-weight: 700; color: var(--text); }
+  .kpi-val.teal { color: var(--teal); }
+  .kpi-val.coral { color: var(--coral); }
+  .kpi-val.amber { color: var(--amber); }
+  .kpi-sub { font-family: var(--font-mono); font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+  section {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 26px 28px;
+    margin-bottom: 20px;
+  }
+  .sec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 12px;
+    margin-bottom: 18px;
+  }
+  .sec-title {
+    font-size: 19px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  .tag {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--inset);
+    color: var(--muted);
+  }
+  .tag.teal { border-color: rgba(63,189,182,0.5); color: var(--teal); background: var(--teal-dim); }
+  .tag.coral { border-color: rgba(255,101,86,0.5); color: var(--coral); background: var(--coral-dim); }
+  .tag.amber { border-color: rgba(226,184,107,0.5); color: var(--amber); background: var(--amber-dim); }
+
+  p { margin-bottom: 12px; color: #d6d3ca; font-size: 14.5px; }
+  p:last-child { margin-bottom: 0; }
+  code {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    background: var(--inset);
+    border: 1px solid rgba(130,134,139,0.22);
+    padding: 1px 6px;
+    border-radius: 5px;
+    color: var(--teal);
+  }
+
+  .diagram-box {
+    background: var(--inset);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px 12px;
+    overflow-x: auto;
+  }
+  svg.arch { width: 100%; min-width: 760px; height: auto; display: block; }
+
+  /* Interactive Route Tabs */
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 16px;
+  }
+  .tab-btn {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    padding: 8px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--inset);
+    color: var(--muted);
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .tab-btn:hover { border-color: var(--border-strong); color: var(--text); }
+  .tab-btn.active {
+    background: var(--coral-dim);
+    border-color: var(--coral);
+    color: var(--text);
+    box-shadow: inset 0 -2px 0 0 var(--coral);
+  }
+  .route-panel {
+    background: var(--inset);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px 20px;
+  }
+  .route-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .route-head h3 { font-size: 18px; color: var(--text); }
+  .route-specs {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+    gap: 10px;
+    margin-top: 14px;
+  }
+  .spec-pill {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .spec-pill .sl {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--steel);
+  }
+  .spec-pill .sv {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    color: var(--text);
+    font-weight: 600;
+    margin-top: 3px;
+  }
+
+  /* Speed bars */
+  .bar-group { display: flex; flex-direction: column; gap: 12px; margin-top: 10px; }
+  .bar-row { display: grid; grid-template-columns: 205px 1fr 115px; gap: 12px; align-items: center; }
+  @media (max-width: 680px) { .bar-row { grid-template-columns: 1fr; gap: 4px; } }
+  .bar-name { font-family: var(--font-mono); font-size: 12px; color: var(--text); }
+  .bar-track {
+    height: 16px;
+    background: var(--inset);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  .bar-fill { height: 100%; border-radius: 5px; transition: width 0.35s ease; }
+  .bar-fill.coral { background: linear-gradient(90deg, #d94c3f, var(--coral)); }
+  .bar-fill.teal { background: linear-gradient(90deg, #2a908b, var(--teal)); }
+  .bar-fill.amber { background: linear-gradient(90deg, #b88c3e, var(--amber)); }
+  .bar-val { font-family: var(--font-mono); font-size: 12px; color: var(--teal); text-align: right; font-weight: 600; }
+
+  /* Subsystem grid */
+  .sub-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 14px;
+  }
+  .sub-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 18px;
+  }
+  .sub-card h3 {
+    font-size: 15.5px;
+    color: var(--text);
+    margin-bottom: 6px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .sub-card p { font-size: 13.5px; color: var(--muted); }
+  .sub-file {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--teal);
+    margin-bottom: 6px;
+  }
+
+  /* Tables */
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; margin-top: 8px; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); }
+  th {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--steel);
+    background: var(--inset);
+  }
+  td.mono { font-family: var(--font-mono); font-size: 12px; }
+  td.win { color: var(--coral); font-weight: 700; font-family: var(--font-mono); font-size: 12.5px; }
+  td.teal { color: var(--teal); font-weight: 600; font-family: var(--font-mono); font-size: 12.5px; }
+
+  .table-wrap { overflow-x: auto; }
+
+  footer {
+    text-align: center;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--steel);
+    margin-top: 28px;
+    letter-spacing: 0.08em;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- HERO -->
+  <header class="hero">
+    <span class="screw tl"></span><span class="screw tr"></span>
+    <span class="screw bl"></span><span class="screw br"></span>
+    <div class="eyebrow"><span class="led"></span> ASW-G-08 · RUST + CUDA SM 12.0 BLACKWELL · TWIN-REACTOR ENGINE</div>
+    <h1><span>BARBATOS</span> — TWIN-REACTOR LOOPED-MOE ENGINE</h1>
+    <p class="subtitle">
+      A ground-up, single-process Rust + Blackwell CUDA 13.0 inference server co-hosting
+      <strong>Inkling 2 Mini</strong> (Motor A) and <strong>Looped Qwen4-35B-A3B Obliterated</strong> (Motor B)
+      on one RTX PRO 6000 Blackwell — complete with dual GPU DFlash2 speculative decoding, Split-State Paged CoW KV,
+      native in-loop TIR, zero-restart Surgical RSI overlays, and OpenAI tool-call parity.
+    </p>
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-label">Co-Resident VRAM</div>
+        <div class="kpi-val teal">~55 GiB</div>
+        <div class="kpi-sub">Both motors + DFlash2 · 96 GiB card</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">AIME 2025 (Full 30)</div>
+        <div class="kpi-val coral">90.0%</div>
+        <div class="kpi-sub">27/30 · 100% EVOI precision (2 calls)</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">MATH-500 (Full 500)</div>
+        <div class="kpi-val coral">91.0%</div>
+        <div class="kpi-sub">455/500 · beats both solo motors</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Live Decode Speed</div>
+        <div class="kpi-val teal">240–274 t/s</div>
+        <div class="kpi-sub">Qwen4 T=3 up to 220 t/s w/ DFlash2</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Warm Prefix Reuse</div>
+        <div class="kpi-val amber">110–152K t/s</div>
+        <div class="kpi-sub">0.041–0.058 s TTFT via CoW snap</div>
+      </div>
+    </div>
+  </header>
+
+  <!-- 1. TWIN-REACTOR DIAGRAM -->
+  <section>
+    <div class="sec-head">
+      <div class="sec-title">1. Single-Process Twin-Reactor Topology</div>
+      <span class="tag teal">RTX PRO 6000 Blackwell · sm_120</span>
+    </div>
+    <p>
+      Instead of splitting VRAM across separate Python/C++ servers and burning HTTP hops between them, Barbatos boots
+      both heterogeneous MoE architectures inside one Rust binary (<code>:8012</code>, behind the <code>:8010</code>
+      owner-gated door), sharing one CUDA runtime, zero-copy TIR bus, and unified OpenAI SSE/JSON frontend.
+    </p>
+    <div class="diagram-box">
+      <svg class="arch" viewBox="0 0 980 340" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="aC" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#ff6556"/>
+          </marker>
+          <marker id="aT" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fbdb6"/>
+          </marker>
+          <marker id="aA" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#e2b86b"/>
+          </marker>
+        </defs>
+
+        <!-- Door + Server Header -->
+        <rect x="20" y="14" width="940" height="52" rx="9" fill="#26262a" stroke="rgba(130,134,139,0.45)"/>
+        <text x="38" y="36" fill="#ff6556" font-family="JetBrains Mono" font-size="11" letter-spacing="1">INGRESS · :8010 DOOR (DOOR_PREFER_BARBATOS=1) → :8012 AXUM SERVER</text>
+        <text x="38" y="54" fill="#e9e6dd" font-family="JetBrains Mono" font-size="11.5">/v1/chat/completions (SSE + JSON) · Zero-Leak Tool-Call Parser · /v1/rsi/overlays/* · /v1/kv/telemetry · HMAC Loopback Auth</text>
+
+        <!-- Motor A -->
+        <rect x="20" y="92" width="295" height="172" rx="10" fill="#26262a" stroke="#ff6556" stroke-width="1.6"/>
+        <text x="36" y="116" fill="#ff6556" font-family="JetBrains Mono" font-size="11" letter-spacing="1">MOTOR A · INKLING 2 MINI (RSI-v7)</text>
+        <text x="36" y="139" fill="#e9e6dd" font-family="Chakra Petch" font-size="16.5" font-weight="700">48-Visit Looped MoE (d=2304)</text>
+        <text x="36" y="160" fill="#9a9da2" font-family="JetBrains Mono" font-size="11">• NVFP4 + Q8_0 Coda · core6-18/passes3</text>
+        <text x="36" y="178" fill="#9a9da2" font-family="JetBrains Mono" font-size="11">• 5-Layer GPU DFlash2 Block-8 Drafter</text>
+        <text x="36" y="196" fill="#9a9da2" font-family="JetBrains Mono" font-size="11">• Split-State Paged CoW KV + Res2 INT2</text>
+        <text x="36" y="214" fill="#9a9da2" font-family="JetBrains Mono" font-size="11">• Zero-Restart Surgical RSI Overlays</text>
+        <text x="36" y="232" fill="#3fbdb6" font-family="JetBrains Mono" font-size="11">• 262K ctx · 229–242 tok/s · 0.54s 6K PF</text>
+        <text x="36" y="250" fill="#e2b86b" font-family="JetBrains Mono" font-size="11">• Native Inkling2StreamParser (0-leak)</text>
+
+        <!-- Barycenter Core -->
+        <rect x="355" y="92" width="270" height="172" rx="10" fill="#2e2e33" stroke="#e2b86b" stroke-width="1.6"/>
+        <text x="371" y="116" fill="#e2b86b" font-family="JetBrains Mono" font-size="11" letter-spacing="1">BARYCENTER CORE · COUPLING</text>
+        <text x="371" y="139" fill="#e9e6dd" font-family="Chakra Petch" font-size="16.5" font-weight="700">3-Level Dual-Motor Bus</text>
+        <rect x="371" y="152" width="238" height="28" rx="6" fill="#1b1b1f" stroke="rgba(255,101,86,0.45)"/>
+        <text x="382" y="170" fill="#e9e6dd" font-family="JetBrains Mono" font-size="11">L1: Depth-1 TIR consult / delegate</text>
+        <rect x="371" y="187" width="238" height="28" rx="6" fill="#1b1b1f" stroke="rgba(226,184,107,0.5)"/>
+        <text x="382" y="205" fill="#e9e6dd" font-family="JetBrains Mono" font-size="11">L2: EVOI v3 + Byte-Trie Barycenter</text>
+        <rect x="371" y="222" width="238" height="28" rx="6" fill="#1b1b1f" stroke="rgba(63,189,182,0.5)"/>
+        <text x="382" y="240" fill="#3fbdb6" font-family="JetBrains Mono" font-size="11">L3: Plato's Key v2 (2304↔2048)</text>
+
+        <!-- Motor B -->
+        <rect x="665" y="92" width="295" height="172" rx="10" fill="#26262a" stroke="#3fbdb6" stroke-width="1.6"/>
+        <text x="681" y="116" fill="#3fbdb6" font-family="JetBrains Mono" font-size="11" letter-spacing="1">MOTOR B · QWEN4-35B-A3B OBLIT.</text>
+        <text x="681" y="139" fill="#e9e6dd" font-family="Chakra Petch" font-size="16.5" font-weight="700">30 GDN + 10 QSA · 4-Stream HC</text>
+        <text x="681" y="160" fill="#9a9da2" font-family="JetBrains Mono" font-size="11">• Open-Channel v4 T=3 (72 virt layers)</text>
+        <text x="681" y="178" fill="#9a9da2" font-family="JetBrains Mono" font-size="11">• Qwen4 GPU DFlash2 (515 MiB, AL 5–6)</text>
+        <text x="681" y="196" fill="#9a9da2" font-family="JetBrains Mono" font-size="11">• NVMe mmap Q4_0 PLE (0 GiB VRAM)</text>
+        <text x="681" y="214" fill="#9a9da2" font-family="JetBrains Mono" font-size="11">• Chunked WY-16 GDN + FlashDecoding QSA</text>
+        <text x="681" y="232" fill="#3fbdb6" font-family="JetBrains Mono" font-size="11">• 125–220 t/s T=3 · 461 t/s base T=1</text>
+        <text x="681" y="250" fill="#e2b86b" font-family="JetBrains Mono" font-size="11">• Native &lt;tool_call&gt; → OpenAI tool_calls</text>
+
+        <!-- Bottom TIR + KV Plane -->
+        <rect x="20" y="284" width="940" height="44" rx="9" fill="#212126" stroke="rgba(63,189,182,0.4)"/>
+        <text x="38" y="311" fill="#e9e6dd" font-family="JetBrains Mono" font-size="11.5">
+          IN-LOOP TIR &amp; KV PLANE:  Tier-0 (python_calc, ctx_grep/lines/info) · Tier-1 0600 Unix Worker (fs_inspect, kb_recall, sys_probe, fork_think CoW) · GPU/RAM/NVMe 3-Tier KV
+        </text>
+
+        <!-- Connectors -->
+        <line x1="168" y1="66" x2="168" y2="88" stroke="#ff6556" stroke-width="1.8" marker-end="url(#aC)"/>
+        <line x1="490" y1="66" x2="490" y2="88" stroke="#e2b86b" stroke-width="1.8" marker-end="url(#aA)"/>
+        <line x1="812" y1="66" x2="812" y2="88" stroke="#3fbdb6" stroke-width="1.8" marker-end="url(#aT)"/>
+
+        <line x1="315" y1="178" x2="351" y2="178" stroke="#e2b86b" stroke-width="2" marker-end="url(#aA)" marker-start="url(#aA)"/>
+        <line x1="625" y1="178" x2="661" y2="178" stroke="#3fbdb6" stroke-width="2" marker-end="url(#aT)" marker-start="url(#aT)"/>
+
+        <line x1="168" y1="264" x2="168" y2="282" stroke="#82868b" stroke-width="1.5"/>
+        <line x1="812" y1="264" x2="812" y2="282" stroke="#82868b" stroke-width="1.5"/>
+      </svg>
+    </div>
+  </section>
+
+  <!-- 2. INTERACTIVE ROUTE EXPLORER -->
+  <section>
+    <div class="sec-head">
+      <div class="sec-title">2. Live Model Routes on <code>:8010</code> / <code>:8012</code> (Interactive)</div>
+      <span class="tag coral">Click a Model ID</span>
+    </div>
+    <div class="tabs" id="route-tabs">
+      <button class="tab-btn active" data-route="inkling">inkling2-mini</button>
+      <button class="tab-btn" data-route="qwen4">qwen4-35b-a3b</button>
+      <button class="tab-btn" data-route="dual">barbatos / dual-motor</button>
+      <button class="tab-btn" data-route="bary">barbatos-barycenter</button>
+    </div>
+    <div class="route-panel" id="route-panel"></div>
+  </section>
+
+  <!-- 3. BLACKWELL THROUGHPUT & KERNELS -->
+  <section>
+    <div class="sec-head">
+      <div class="sec-title">3. Blackwell SM 12.0 Throughput &amp; Custom CUDA Stack</div>
+      <span class="tag teal">CUDA 13.0 · PTX mma.sync</span>
+    </div>
+    <div class="tabs" id="metric-tabs" style="margin-bottom:12px;">
+      <button class="tab-btn active" data-metric="decode">Decode Throughput (tok/s)</button>
+      <button class="tab-btn" data-metric="prefill">Cold 6K Prefill (tok/s)</button>
+      <button class="tab-btn" data-metric="warm">Warm Prefix Reuse (tok/s)</button>
+    </div>
+    <div class="bar-group" id="speed-bars"></div>
+
+    <div class="sub-grid" style="margin-top:22px;">
+      <div class="sub-card">
+        <div class="sub-file">cuda/src/dense_gemv.cu · moe_overlay.cu</div>
+        <h3><span class="led coral"></span> Tensor Core MMA &amp; NVFP4 MoE</h3>
+        <p>SM 12.0 <code>mma.sync.m16n8k32</code> Q8_0×Q8_1 64×64 tiles, 4/5-way fused GDN/QSA input projections, fused 2-launch shared expert, Q8_0 SoA <code>lm_head</code> (<code>1.59 TB/s</code>), and <code>M_TILE=128</code> grouped NVFP4/Q8_0 MoE with lock-free RSI overlay tables.</p>
+      </div>
+      <div class="sub-card">
+        <div class="sub-file">cuda/src/qwen4_gdn.cu · qwen4_qsa.cu</div>
+        <h3><span class="led"></span> Chunked WY-16 GDN + FlashDecoding QSA</h3>
+        <p>All-MMA TF32 Tensor Core chunked parallel WY-16 GDN prefill (<code>max_err = 8e-6</code>), zero-spill 128-CTA PDL decode recurrence, and <code>SPLIT_K=32</code> FlashDecoding QSA with 1-pass SMEM sparse indexer (<code>17×</code> faster decode).</p>
+      </div>
+      <div class="sub-card">
+        <div class="sub-file">cuda/src/dflash2.cu · qwen4_dflash2.cu</div>
+        <h3><span class="led amber"></span> Dual GPU DFlash2 Block-8 Drafters</h3>
+        <p>Native 5-layer GPU speculative drafters for <strong>both</strong> Motor A and Motor B (Qwen4 DFlash2: 515 MiB VRAM, ~0.5 ms CUDA-Graphed draft + 72-visit block-8 verify with exact GDN/QSA/PLE state rollback, <code>AL = 5.2–6.4</code> on code/TIR).</p>
+      </div>
+      <div class="sub-card">
+        <div class="sub-file">cuda/src/qwen4_hc.cu · qwen4_loop_v4.rs</div>
+        <h3><span class="led"></span> 4-Stream HC + Open-Channel v4 (T=3)</h3>
+        <p>Strict IEEE FP32 (no <code>--use_fast_math</code>) 4-stream Hyper-Connections with fused PDL kernels eliminating &gt;250 launches/token, zero-syscall <code>mmap</code> Q4_0 PLE (0 GiB VRAM), and bit-exact <code>T=3</code> recurrence over <code>L12..27</code> (72 virtual layers).</p>
+      </div>
+      <div class="sub-card">
+        <div class="sub-file">crates/barbatos-kv/ · runtime.rs</div>
+        <h3><span class="led coral"></span> Split-State Paged CoW KV + Res2 INT2</h3>
+        <p>16-token FP8 KV pages with GPU D2D CoW tail-page mirroring, Cross-Loop <code>ResidualQuant</code> INT2 compaction (<code>256 → 164 → 128 KiB</code>), page-aligned CoW prefix snapshots, and 3-tier GPU/RAM/NVMe eviction.</p>
+      </div>
+      <div class="sub-card">
+        <div class="sub-file">crates/barbatos-tir/ · barbatos-rsi/</div>
+        <h3><span class="led amber"></span> Zero-Leak Tool Parity + Live RSI</h3>
+        <p>Basalt-exact <code>Inkling2StreamParser</code> + Qwen4 XML/JSON tool parser (streaming, non-streaming, parallel &amp; multi-turn OpenAI <code>tool_calls</code>), in-loop CoW <code>fork_think</code>, and atomic zero-restart MoE expert delta overlays.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. BENCHMARK RECEIPTS -->
+  <section>
+    <div class="sec-head">
+      <div class="sec-title">4. Verified Frontier Benchmark Receipts</div>
+      <span class="tag amber">Official Datasets · Deterministic Graders + TIR</span>
+    </div>
+    <p>
+      Evaluated across official cached datasets with deterministic graders (<code>python_calc</code> TIR enabled
+      uniformly across all three arms; zero overlap between Dev and Locked Held-Out splits).
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Benchmark Split</th>
+            <th>Budget</th>
+            <th>inkling2-mini (Motor A)</th>
+            <th>qwen4-35b-a3b (Motor B)</th>
+            <th>barbatos (Twin-Reactor)</th>
+            <th>Key Receipt</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>AIME 2025</strong> (Full 30)</td>
+            <td class="mono">16,384 tok</td>
+            <td class="mono">26 / 30 (86.7%)</td>
+            <td class="mono">22 / 30 (73.3%)</td>
+            <td class="win">27 / 30 (90.0%)</td>
+            <td>100% EVOI trigger precision (2/30 Motor B calls; 93.3% zero Motor B cost)</td>
+          </tr>
+          <tr>
+            <td><strong>MATH-500</strong> (Full 500)</td>
+            <td class="mono">8,192 tok</td>
+            <td class="mono">450 / 500 (90.0%)</td>
+            <td class="mono">453 / 500 (90.6%)</td>
+            <td class="win">455 / 500 (91.0%)</td>
+            <td>Beats both solo motors at 8K and 2K (90.2%)</td>
+          </tr>
+          <tr>
+            <td><strong>GPQA Diamond</strong> (106/198)</td>
+            <td class="mono">12,288 tok</td>
+            <td class="mono">78 / 107 (72.9%)</td>
+            <td class="mono">77 / 106 (72.6%)</td>
+            <td class="win">81 / 106 (76.4%)</td>
+            <td>+3.5 to +3.8 pp over both solo models</td>
+          </tr>
+          <tr>
+            <td><strong>6-Bench Combined</strong> (96)</td>
+            <td class="mono">2K–3K fast</td>
+            <td class="mono">65 / 96 (67.7%)</td>
+            <td class="mono">69 / 96 (71.9%)</td>
+            <td class="win">75 / 96 (78.1%)</td>
+            <td>+10.4 pp over Inkling, +6.2 pp over Qwen4 (Dev 87.5% · Held-Out 68.8%)</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 5. CRATE MAP -->
+  <section>
+    <div class="sec-head">
+      <div class="sec-title">5. Workspace Architecture (7 Rust Crates + SM 12.0 CUDA)</div>
+      <span class="tag">/home/jeffrey-watts/barbatos</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Crate / Path</th><th>Responsibility</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="teal">cuda/</td><td>11 Blackwell SM 12.0 C-ABI kernel files (<code>dense_gemv</code>, <code>moe_overlay</code>, <code>inkling_ops</code>, <code>attention</code>, <code>dflash2</code>, <code>qwen4_dflash2</code>, <code>qwen4_hc</code>, <code>qwen4_gdn</code>, <code>qwen4_qsa</code>, <code>qwen4_ple</code>, <code>dual_ops</code>)</td></tr>
+          <tr><td class="teal">barbatos-cuda-sys</td><td><code>nvcc -arch=sm_120 -O3</code> build pipeline, RAII <code>DeviceBuf</code> / <code>CudaStream</code> / <code>CudaGraphExec</code>, D2D range copies, hardware parity tests</td></tr>
+          <tr><td class="teal">barbatos-loader</td><td><code>BASALTMF v2</code> SHA-256 verified reader, Basalt-parity Inkling 2 BPE + chat template, Qwen4 tiktoken + tool-call renderer</td></tr>
+          <tr><td class="teal">barbatos-kv</td><td>Split-State Paged CoW KV manager, radix prefix tree, <code>ResidualQuant</code> INT2 compaction, GPU/RAM/NVMe 3-tier mover, GPU CoW copy queue</td></tr>
+          <tr><td class="teal">barbatos-tir</td><td>Zero-leak <code>Inkling2StreamParser</code>, in-loop TIR FSM, secret redactor, readonly/mutating policy gate, 0600 Unix-socket worker client</td></tr>
+          <tr><td class="teal">barbatos-rsi</td><td>Zero-restart surgical NVFP4/Q8_0 MoE expert delta overlays with atomic promote, rollback, and refcounted VRAM reclamation</td></tr>
+          <tr><td class="teal">barbatos-core</td><td><code>Inkling2Executor</code>, <code>Qwen4Executor</code>, <code>Qwen4LoopAdapterV4</code>, <code>Dflash2</code> (A &amp; B), EVOI v3, UTF-8 Byte-Trie KL-Barycenter, Plato's Key bridge</td></tr>
+          <tr><td class="teal">barbatos-server</td><td>OpenAI-compatible Axum HTTP/SSE server, multimodal normalizer, GPU thermal guard, background job priority, supervised TIR worker</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>BARBATOS (ASW-G-08) · MODESTY VARIATION 6 RACK SPEC · ONYX-LINUX · 2026-12-05</footer>
+</div>
+
+<script>
+(function () {
+  const ROUTES = {
+    inkling: {
+      title: 'inkling2-mini — Motor A (Primary Fast Agent & Modesty Workhorse)',
+      badge: 'ALL PEERS · MOTOR A',
+      desc: 'Runs Inkling 2 Mini RSI-v7 (48-visit looped MoE) with 5-layer GPU DFlash2 block-8 drafting, page-aligned CoW prefix snapshots, full Tier-0/Tier-1 TIR, and zero-leak Basalt-parity OpenAI tool-call streaming (single, multi-turn, and parallel calls).',
+      specs: [
+        ['Decode Speed', '229–242 tok/s'],
+        ['Cold 6K Prefill', '0.545 s (11.5K tok/s)'],
+        ['Warm Prefix Reuse', '0.041–0.058 s (109–152K t/s)'],
+        ['Context Ceiling', '262,144 tokens (paged CoW)'],
+        ['Speculative Drafter', 'Inkling DFlash2 Block-8'],
+        ['Tool Calling', 'Native Inkling2StreamParser'],
+      ]
+    },
+    qwen4: {
+      title: 'qwen4-35b-a3b — Motor B (Looped Obliterated Qwen4, 72 Virtual Layers)',
+      badge: 'ALL PEERS · MOTOR B',
+      desc: 'Runs Qwen4-35B-A3B Obliterated (30 GDN + 10 QSA + 4-stream HC) with Open-Channel v4 T=3 recurrence across L12..27, native Qwen4 GPU DFlash2 speculative decoding (exact GDN/QSA/PLE rollback), NVMe-offloaded Q4_0 PLE (0 GiB VRAM), Tier-0 TIR, and OpenAI tool_calls.',
+      specs: [
+        ['Decode (T=3 + DFlash2)', '125 prose · 204–220 code/TIR'],
+        ['Standalone Base T=1', 'up to 461.5 tok/s'],
+        ['Warm Prefix Reuse', '0.057–0.070 s (85–98K t/s)'],
+        ['Context Ceiling', '65,536 tokens (2 hot slots)'],
+        ['Speculative Drafter', 'Qwen4 DFlash2 (515 MiB)'],
+        ['Tool Calling', '<tool_call> → OpenAI JSON'],
+      ]
+    },
+    dual: {
+      title: 'barbatos / dual-motor — Twin-Reactor Tool-Level Coupling',
+      badge: 'OWNER-ONLY · LEVEL 1',
+      desc: 'Runs Motor A at full DFlash2 + TIR speed with zero-HTTP in-process tools motor_consult(query) and motor_delegate(subproblem) routed directly to co-resident Motor B. Delivers full agentic tool-calling speed while escalating hard math or verification subproblems to Qwen4.',
+      specs: [
+        ['Decode Speed', '239–274 tok/s'],
+        ['Short TTFT', '0.049 s'],
+        ['AIME 2025 / MATH-500', '90.0% (27/30) · 91.0% (455/500)'],
+        ['6-Bench Combined', '75 / 96 (78.1%, +10.4 pp)'],
+        ['Inter-Motor Latency', 'Zero-HTTP in-process GPU call'],
+        ['Best For', 'Daily Modesty, coding & agents'],
+      ]
+    },
+    bary: {
+      title: 'barbatos-barycenter — Token-Level EVOI Byte-Trie KL-Barycenter',
+      badge: 'OWNER-ONLY · LEVEL 2 + L3 READY',
+      desc: 'Decodes with Motor A while EVOI v3 monitors entropy and top-2 margin at every step. On confident tokens Motor B spends zero compute; when uncertainty spikes, Motor B lazily catches up and both top-64 distributions are fused in a cross-tokenizer UTF-8 byte-trie KL-barycenter (with Plato\'s Key v2 ready for gated Level-3 latent injection).',
+      specs: [
+        ['Confident Token Cost', '0 Motor B flops (lazy sync)'],
+        ['Tokenizer Fusion', 'UTF-8 Byte-Trie KL-Barycenter'],
+        ['Level-3 Bridge', 'platos_key_v2_obliterated (18 MiB)'],
+        ['EVOI Precision', '100% on AIME 2025 (2/30 calls)'],
+        ['Journal Logging', 'Optional paired (h_a, h_b) JSONL'],
+        ['Best For', 'Hard math, proofs & deep reasoning'],
+      ]
+    }
+  };
+
+  const METRICS = {
+    decode: [
+      { name: 'qwen4 base T=1 (standalone)', val: 461.5, max: 480, cls: 'teal', label: '461.5 tok/s' },
+      { name: 'barbatos:dual (Twin-Reactor)', val: 273.9, max: 480, cls: 'coral', label: '273.9 tok/s' },
+      { name: 'barbatos:inkling (48v + DF2)', val: 241.6, max: 480, cls: 'coral', label: '241.6 tok/s' },
+      { name: 'barbatos:qwen4 T=3 code/TIR', val: 220.0, max: 480, cls: 'teal', label: '220.0 tok/s' },
+      { name: 'barbatos:qwen4 T=3 prose', val: 124.9, max: 480, cls: 'amber', label: '124.9 tok/s' },
+    ],
+    prefill: [
+      { name: 'barbatos:inkling (6K cold)', val: 11500, max: 13000, cls: 'coral', label: '11.5K tok/s (0.545s)' },
+      { name: 'barbatos:dual (6K cold)', val: 11400, max: 13000, cls: 'amber', label: '11.4K tok/s (0.562s)' },
+      { name: 'barbatos:qwen4 T=3 (6K cold)', val: 3875, max: 13000, cls: 'teal', label: '3.9K tok/s (1.524s)' },
+    ],
+    warm: [
+      { name: 'barbatos:inkling (CoW snap)', val: 152140, max: 160000, cls: 'coral', label: '152.1K tok/s (0.041s)' },
+      { name: 'barbatos:dual (CoW snap)', val: 110600, max: 160000, cls: 'amber', label: '110.6K tok/s (0.058s)' },
+      { name: 'barbatos:qwen4 (88M D2D)', val: 98384, max: 160000, cls: 'teal', label: '98.4K tok/s (0.057s)' },
+    ]
+  };
+
+  function renderRoute(key) {
+    const r = ROUTES[key];
+    document.getElementById('route-panel').innerHTML = `
+      <div class="route-head">
+        <h3>${r.title}</h3>
+        <span class="tag teal">${r.badge}</span>
+      </div>
+      <p>${r.desc}</p>
+      <div class="route-specs">
+        ${r.specs.map(([l, v]) => `<div class="spec-pill"><div class="sl">${l}</div><div class="sv">${v}</div></div>`).join('')}
+      </div>
+    `;
+  }
+
+  function renderBars(key) {
+    const rows = METRICS[key];
+    document.getElementById('speed-bars').innerHTML = rows.map(r => `
+      <div class="bar-row">
+        <div class="bar-name">${r.name}</div>
+        <div class="bar-track"><div class="bar-fill ${r.cls}" style="width:${Math.max(4, (r.val / r.max) * 100).toFixed(1)}%"></div></div>
+        <div class="bar-val">${r.label}</div>
+      </div>
+    `).join('');
+  }
+
+  document.querySelectorAll('#route-tabs .tab-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#route-tabs .tab-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      renderRoute(btn.dataset.route);
+    });
+  });
+  document.querySelectorAll('#metric-tabs .tab-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#metric-tabs .tab-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      renderBars(btn.dataset.metric);
+    });
+  });
+
+  renderRoute('inkling');
+  renderBars('decode');
+})();
+</script>
+</body>
+</html>

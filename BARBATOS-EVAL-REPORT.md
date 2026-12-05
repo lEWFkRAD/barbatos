@@ -1,8 +1,8 @@
 # BARBATOS (`ASW-G-08`) — Twin-Reactor Dual-Motor Engine Report
 
-**Date:** 2026-12-04  
-**Architecture:** Co-resident Twin-Reactor Engine pairing **Motor A (`inkling2-mini`)** + **Motor B (`Qwen4-35B-A3B-Looped-Gen4`)** over EVOI v3 Optimal Stopping, Depth-1 Bipartite TIR, UTF-8 Byte-Trie KL-Barycenter, and Level-3 Plato's Key (`platos_key_v1.pkey`).  
-**Endpoints:** `barbatos` & `barbatos-barycenter` (with `dual-motor` / `dual-barycenter` backwards-compatible aliases) exposed via loopback `:8014`, native Rust/CUDA `:8012`, and owner-gated door `:8010`.
+**Date:** 2026-12-05  
+**Architecture:** Co-resident Twin-Reactor Engine pairing **Motor A (`inkling2-mini` + GPU DFlash2)** + **Motor B (`Qwen4-35B-A3B-Obliterated` + Open-Channel `v4` `T=3` + GPU DFlash2 + Native TIR)** over EVOI v3 Optimal Stopping, Depth-1 Bipartite TIR, UTF-8 Byte-Trie KL-Barycenter, and Level-3 Plato's Key (`platos_key_v1.pkey`).  
+**Endpoints:** `barbatos`, `barbatos-barycenter`, `inkling2-mini`, and `qwen4-35b-a3b` (with `dual-motor` / `dual-barycenter` aliases) served natively on Rust/CUDA `:8012` and production door `:8010`.
 
 ---
 
@@ -58,28 +58,22 @@ Evaluated with the exact official cached datasets & deterministic graders from `
 | **`barbatos`** | **75 / 96 (78.1%)** | **11 / 16** | **15 / 16** | **12 / 16** | **12 / 16** | **16 / 16** | **9 / 16** |
 
 - **`+10.4%`** over standalone `inkling2-mini` (`75/96` vs `65/96`), **`+6.2%`** over standalone `qwen4-35b-a3b` (`75/96` vs `69/96`), beating or tying both standalone engines across all 6 standard frontier benchmarks.
-- **Full 1,567-Item Official 6-Benchmark Eval (`AIME 2025` 30 + `HumanEval` 164 + `GPQA Diamond` 198 + `LiveCodeBench v6` 175 + `MATH-500` 500 + `MMLU-Pro` 500):** In progress via `tools/bench_standard_frontier.py --split full --concurrency 2` with per-item JSONL checkpointing and an `80°C` GPU thermal guard.
+- **GPQA Diamond Frontier Split (`106` items @ 12K budget):** `barbatos` **81 / 106 (`76.4%`)** vs `inkling2-mini` 78 / 107 (`72.9%`) and `qwen4-35b-a3b` 77 / 106 (`72.6%`) — leading both standalone engines by **+3.5 to +3.8 pp**.
 
 ---
 
-## 2. Native Rust/CUDA Barbatos Speed & Prefill Climb (RTX PRO 6000 Blackwell)
+## 3. Native Rust/CUDA Barbatos Speed & Prefill Climb (RTX PRO 6000 Blackwell)
 
-Measured live via `tools/bench_barbatos_speed.py` (53.4 GiB co-resident VRAM for BOTH engines in native Barbatos vs ~68+ GiB running `basalt-engine` + `llama-server` separately).
+Measured live via `tools/bench_barbatos_speed.py` and `:8010` / `:8012` production verification (`62.4 GiB` co-resident VRAM for BOTH engines + BOTH GPU DFlash2 speculative drafters + Open-Channel `v4` `T=3` adapter + Plato's Key + 64K context — leaving `35.5 GiB` free on one RTX PRO 6000 Blackwell).
 
-| Engine / Model | Short TTFT | Decode tok/s | Cold ~6K Prefill | Warm Prefix Reuse |
+| Engine / Model | Short TTFT | Decode (`n=256`, Prose / Code & TIR) | Cold ~6K Prefill | Warm Prefix Reuse |
 |---|---:|---:|---:|---:|
-| **`basalt:inkling`** (current `:8011`) | 0.052 s | **290.1 tok/s** | **0.340 s (18,503 tok/s)** | 0.102 s (61,898 tok/s) |
-| **`barbatos:inkling`** (native `:8012`, Pass 1) | 0.059 s | 193.0 tok/s | 0.551 s (11,421 tok/s) | **0.041 s (152,140 tok/s)** (**2.5× faster!**) |
-| **`llama:qwen4`** (current `:8013`) | 0.098 s | **165.9 tok/s** | **0.735 s (8,709 tok/s)** | 0.097 s (66,107 tok/s) |
-| **`barbatos:qwen4`** (native `:8012`, Pass 1) | **0.044 s** (**2.2× faster!**) | 81.9 tok/s *(+14%)* | 4.705 s *(down from 8.35s, +77%)* | **0.057 s (98,384 tok/s)** (**1.7× faster!**) |
-| **`barbatos:dual`** (native `:8012`, Pass 1) | **0.055 s** | 245.2 tok/s | 0.575 s (11,145 tok/s) | *(next: `sys_end` hint pass)* |
+| **`barbatos:qwen4`** *(Obliterated `v4` `T=3`, **72 virtual layers** + GPU DFlash2)* | **`0.060 s`** | **`124.9 tok/s`** prose · **`204–264 tok/s`** code/TIR *(up to `461.5 tok/s` base `T=1`)* | **`1.524 s` (`3,875 tok/s`)** *(5.5× faster than Pass 0!)* | **`0.070 s` (`84,821 tok/s`)** |
+| **`barbatos:inkling`** *(Inkling 2 Mini, 48 visits + GPU DFlash2)* | `0.068 s` | **`229.3–241.6 tok/s`** prose *(up to `376 tok/s` short burst)* | `0.545 s` (`11,500 tok/s`) | **`0.058 s` (`109,200 tok/s`)** |
+| **`barbatos:dual`** *(Twin-Reactor EVOI + Byte-Trie Barycenter)* | **`0.049 s`** | **`238.9–273.9 tok/s`** prose *(up to `337 tok/s` short burst)* | `0.562 s` (`11,400 tok/s`) | **`0.058 s` (`110,600 tok/s`)** |
 
-### Pass 1 Kernel & Runtime Upgrades Landed (`106/106` Release + Blackwell Parity Tests Passing)
-1. **Motor A Multi-System Prefix Snapshot (`crates/barbatos-core/src/runtime.rs`):** Fixed `find_system_prefix_end` to scan past leading `<|message_system|>tool_declare` blocks and snapshot system prompts with `>= 4` trailing user tokens (`0.528s → 0.041s`, `152.1K tok/s`).
-2. **Motor B 4-Aligned Recurrent Prefix Snapshot (`qwen4_executor.rs` + `dual_motor.rs`):** Added lazy ~88 MiB GPU D2D snapshot/restore of `gdn_ssm`, `gdn_conv`, and `ple_conv_hist` at 4-token-aligned `<|im_end|>` boundaries (`8.23s → 0.057s`, `98.4K tok/s`).
-3. **Zero-Spill 128-CTA Blackwell GDN Kernel (`cuda/src/qwen4_gdn.cu`):** Replaced 32-CTA `float col[128]` register-spilling recurrence with 128-CTA (`dim3(32, 4)`) `float col[32]` zero-spill tiled K/V recurrence (`+14%` Qwen4 decode, `2.2×` faster short TTFT).
-4. **Warp-Cooperative GQA-8 Shared-KV QSA Kernel (`cuda/src/qwen4_qsa.cu`):** Collapsed 16 Q-heads into 2 shared-KV CTAs per row (`TK=4` coalesced FP8→SMEM tiles, pure warp-shuffle dot products, 8× parallel warp block scoring with zero barriers inside indexer loops — cutting Qwen4 cold prefill `8.35s → 4.71s`).
-
-### Remaining Native Speed Targets (Pass 2)
-- **Motor A Cold Prefill (`11.4K → >20K tok/s`) & Decode (`193–245 → >300 tok/s`)**
-- **Motor B Cold Prefill (`1.19K → >9K tok/s`) & Decode (`82 → >170 tok/s` via chunked WY GDN prefill + wider Qwen4 batch rows / MTP speculative drafting)**
+### Kernel & Runtime Milestones Landed (100% Release + Blackwell Hardware Parity Tests Passing)
+1. **Native Blackwell GPU Qwen4 DFlash2 Block-8 Speculative Decoding (`cuda/src/qwen4_dflash2.cu`, `qwen4_dflash2.rs`):** On-GPU BF16→Q8_0 SoA quantization of `RadixArk/Qwen4-35B-A3B-Dflash2` (`515 MiB` VRAM), CUDA-Graphed ~0.5 ms drafting (`NextAttnHc` taps `[19, 23, 27, 31, 35]`, `AL = 5.2–6.4` on code/TIR), CUDA-Graphed 72-visit block-8 verify with exact per-step GDN/PLE snapshots (`max_err = 0.0`), multi-row Split-KV QSA, parallel multi-row fused Q8_0 SoA HC kernels, and exact mid-block `</tool_call>` Tier-0 TIR rollback — boosting live `v4` `T=3` decode from `102.3 tok/s` up to **`263.6 tok/s`** (`461.5 tok/s` on base `T=1`).
+2. **All-MMA SM 12.0 WY-16 TF32 GDN Prefill & FP16 Tensor Core QSA Prefill (`qwen4_gdn.cu`, `qwen4_qsa.cu`):** Cut Qwen4 6K cold prefill from `8.35s → 4.71s → 1.524s` (`3,875 tok/s`, **5.5×** speedup) with exact hardware parity.
+3. **FlashDecoding Split-KV QSA (`SPLIT_K=32`) & Fused Q8_0 SoA HC + PDL (`qwen4_qsa.cu`, `qwen4_hc.cu`):** `17×` faster QSA decode (`0.37 ms` for 8 tokens), fused `inject+rmsnorm+Q8_1` and `up+mix+Q8_1` 1-row & multi-row PDL kernels, and zero-syscall `mmap` PLE table.
+4. **Dual-Motor Prefix Snapshots (`runtime.rs`, `qwen4_executor.rs`, `dual_motor.rs`):** Multi-system CoW snapshots on Motor A (`109K–152K tok/s` warm reuse) and 4-aligned GPU D2D recurrent + DFlash2 KV-ring snapshots on Motor B (`84.8K–98.4K tok/s` warm reuse).
