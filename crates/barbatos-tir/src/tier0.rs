@@ -338,6 +338,22 @@ impl Tier0Engine {
             },
         }
     }
+
+    /// Synchronous wrapper around `execute` for in-loop blocking decode paths (e.g. Qwen4 Motor B TIR).
+    pub fn execute_blocking(&self, tool_name: &str, args: &Value) -> Tier0Result {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.block_on(self.execute(tool_name, args))
+        } else {
+            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt.block_on(self.execute(tool_name, args)),
+                Err(e) => Tier0Result {
+                    ok: false,
+                    output: format!("ERROR: failed to init Tier-0 runtime: {e}"),
+                    latency_ms: 0.0,
+                },
+            }
+        }
+    }
 }
 
 /// Extract Python code or topic string from a tool_call arguments JSON object/string.
