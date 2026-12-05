@@ -76,17 +76,25 @@ All scores below are evaluated on the official cached datasets with deterministi
 
 > **Honesty Note:** Scores above include deterministic `python_calc` TIR across all compared models and are not directly apples-to-apples with pure-text no-tool leaderboards.
 
+### Blackwell Live Throughput (`RTX PRO 6000 Blackwell 96 GiB`, Co-Resident Twin-Reactor)
+
+| Engine Route | Decode (`n=256`) | Short TTFT | Cold ~6K Prefill | Warm Prefix Reuse |
+|---|---:|---:|---:|---:|
+| **`barbatos:qwen4`** *(Obliterated `v4` `T=3`, **72 virtual layers**)* | **`102.3 tok/s`** | `0.090 s` | `1.566 s` (`3,770 tok/s`) | `0.077 s` (`76.4K tok/s`) |
+| **`barbatos:inkling`** *(Inkling 2 Mini, 48 visits + DFlash2)* | **`241.6 tok/s`** | `0.068 s` | `0.545 s` (`11.5K tok/s`) | `0.058 s` (`109.2K tok/s`) |
+| **`barbatos:dual`** *(Twin-Reactor EVOI + Byte-Trie Barycenter)* | **`239.6–273.9 tok/s`** | `0.049 s` | `0.562 s` (`11.4K tok/s`) | `0.058 s` (`110.6K tok/s`) |
+
 ---
 
 ## Blackwell SM 12.0 Kernel & Engine Highlights
 
 | Subsystem | Source | Highlights |
 |---|---|---|
-| **INT8 & BF16 Tensor Core GEMMs** | `cuda/src/dense_gemv.cu` | Blackwell SM 12.0 `mma.sync.m16n8k32` (both SoA & AoS `Q8_0 × Q8_1` 64×64 MMA tiles, cutting Qwen4 prefill HBM reads up to `64×`), `mma.sync.m16n8k16` 64×64 SMEM-tiled BF16 MMA, PDL kernel chaining, K-specialized `lm_head`. |
-| **NVFP4 & Q8_0 MoE Dispatch** | `cuda/src/moe_overlay.cu` | Sigmoid / softmax-256 routers, per-layer lock-free overlay pointer tables, fused Q8_1 prep + grouped expert dispatch, and large-batch `M_TILE=128` Tensor Core NVFP4 & Q8_0 MoE kernels. |
-| **Gated DeltaNet (GDN)** | `cuda/src/qwen4_gdn.cu` | Zero-spill 128-CTA (`dim3(32, 4)`, `float col[32]`/thread) Blackwell GDN recurrence + causal depthwise `conv1d + SiLU` + gated RMSNorm (`0` local-memory register spills). |
-| **Query-Sparse Attention (QSA)** | `cuda/src/qwen4_qsa.cu` | Warp-cooperative GQA-8 shared-KV (`TK=4` FP8→SMEM) kernel with 8× parallel warp indexer block scoring and device-position (`d_pos`) CUDA-Graph compatibility. |
-| **4-Stream HC & Open-Channel `v4` Loop** | `cuda/src/qwen4_hc.cu`, `crates/barbatos-core/src/qwen4_loop_v4.rs` | Strict IEEE FP32 (compiled *without* `--use_fast_math`) 4-stream Hyper-Connections, Gen-5 contraction-gated adaptive exit blend, and bit-exact **Open-Channel `v4` (`delta_rms_match=true`, `s_hat_mode="rms_match"`, `LoopCD-Hidden`)** pure-recurrence adapter loader for [`Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) (`T=3, L12..27`, `24 MB` VRAM, `0` LoRAs). |
+| **INT8 & BF16 Tensor Core GEMMs** | `cuda/src/dense_gemv.cu` | Blackwell SM 12.0 `mma.sync.m16n8k32` (SoA & AoS `Q8_0 × Q8_1` 64×64 MMA tiles + occupancy-guarded dispatch), 4/5-way fused GDN/QSA input projections, fused 2-launch 1-row shared expert, 4-warp split-K BF16 router, Q8_0 SoA `lm_head` (`1.59 TB/s`). |
+| **NVFP4 & Q8_0 MoE Dispatch** | `cuda/src/moe_overlay.cu` | Sigmoid / softmax-256 routers with fused 1-row zero-init (eliminating `cudaMemsetAsync`), per-layer lock-free overlay pointer tables, grouped expert dispatch, and large-batch `M_TILE=128` Tensor Core NVFP4 & Q8_0 MoE kernels (`QWEN4_MAX_EXEC_ROWS=2048`). |
+| **Gated DeltaNet (GDN)** | `cuda/src/qwen4_gdn.cu` | All-MMA SM 12.0 TF32 Tensor Core **Chunked Parallel WY-16 GDN Prefill** (`max_err = 8e-6`), zero-spill 128-CTA (`dim3(32, 4)`) decode recurrence with PDL, and fused `norm_gate + Q8_1` quantization. |
+| **Query-Sparse Attention (QSA)** | `cuda/src/qwen4_qsa.cu` | **FlashDecoding Split-KV (`SPLIT_K=32`, 64 CTAs)** + parallel 1-pass sparse indexer for `17×` faster decode (`max_err = 1e-6`), fused 23-CTA `q_prep + kv_commit + indexer_prep`, **FP16 Tensor Core `mma.m16n8k16` QSA Prefill** (`max_err = 6.7e-5`), and 1-pass SMEM-cached sparse indexer. |
+| **4-Stream HC & Open-Channel `v4` Loop** | `cuda/src/qwen4_hc.cu`, `crates/barbatos-core/src/qwen4_loop_v4.rs` | Strict IEEE FP32 (compiled *without* `--use_fast_math`) 4-stream Hyper-Connections, Q8_0 SoA `hc_down/hc_up` with fused `inject+rmsnorm+Q8_1` and `up+mix+Q8_1` 1-row PDL kernels (eliminating `> 250` launches/token), zero-syscall `mmap` PLE table, and bit-exact **Open-Channel `v4` (`T=3, L12..27`)** pure-recurrence adapter loader. |
 | **DFlash2 Speculative Decoding** | `cuda/src/dflash2.cu`, `crates/barbatos-core/src/dflash2.rs` | 5-layer GPU block-8 confidence-gated speculative drafter with slot-agnostic batched verification. |
 | **Split-State Paged CoW KV + Prefix Snapshots** | `crates/barbatos-kv/`, `crates/barbatos-core/src/runtime.rs` | Fixed micro-state pool + 16-tok Paged CoW full-attention KV with `ResidualQuant` INT2 (`256 KiB → 164 KiB → 128 KiB`), multi-system CoW prefix snapshots (`152K tok/s` warm reuse on Motor A), and 4-aligned ~88 MiB GPU D2D recurrent snapshots (`98K tok/s` warm reuse on Motor B). |
 | **Native TIR & Zero-Restart RSI** | `crates/barbatos-tir/`, `crates/barbatos-rsi/` | In-loop TIR FSM (`python_calc`, `ctx_grep`, `ctx_lines`, `motor_consult`, `motor_delegate`), HMAC-gated Unix socket workers, and live Shadow A/B surgical MoE expert delta overlays (`X-Barbatos-Overlay`). |
