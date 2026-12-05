@@ -394,6 +394,7 @@ struct KvState {
     ram: RamTierPool,
     nvme: Option<NvmeSlabStore>,
     telemetry: KvTelemetry,
+    pending_gpu_copies: Vec<(u32, u32)>,
 }
 
 impl KvState {
@@ -1039,6 +1040,7 @@ impl KvManager {
             ram,
             nvme,
             telemetry: KvTelemetry::default(),
+            pending_gpu_copies: Vec::new(),
         };
         state.sync_gauge_telemetry();
         Ok(Self {
@@ -1052,6 +1054,13 @@ impl KvManager {
 
     pub fn telemetry(&self) -> KvTelemetry {
         self.inner.read().telemetry.clone()
+    }
+
+    /// Drains any pending `(src_gpu_slot, dst_gpu_slot)` page copies created by CoW splits on
+    /// `ExternalMetaOnly` GPU arenas so the caller can mirror them onto the real CUDA KV pool.
+    pub fn drain_pending_gpu_copies(&self) -> Vec<(u32, u32)> {
+        let mut s = self.inner.write();
+        std::mem::take(&mut s.pending_gpu_copies)
     }
 
     /// Returns the base CUDA VRAM address of the GPU KV page pool (or `None` in simulated mode).
@@ -1274,6 +1283,9 @@ impl KvManager {
                         s.ensure_gpu_slots(1, &ex)?;
                         let src_gpu_slot = tail_gpu_slot.expect("GpuVram tail missing gpu_slot");
                         let dst_gpu_slot = s.gpu.clone_slot_d2d(src_gpu_slot)?;
+                        if s.config.external_gpu_arena {
+                            s.pending_gpu_copies.push((src_gpu_slot, dst_gpu_slot));
+                        }
                         let tail_meta = s.pages[&tail_pid].clone();
                         let pid = s.alloc_logical_page_id();
                         let tick = s.next_tick();
@@ -1440,6 +1452,9 @@ impl KvManager {
                         s.ensure_gpu_slots(1, &ex)?;
                         let src_gpu_slot = tail_gpu_slot.expect("GpuVram tail missing gpu_slot");
                         let dst_gpu_slot = s.gpu.clone_slot_d2d(src_gpu_slot)?;
+                        if s.config.external_gpu_arena {
+                            s.pending_gpu_copies.push((src_gpu_slot, dst_gpu_slot));
+                        }
                         let tail_meta = s.pages[&tail_pid].clone();
                         let pid = s.alloc_logical_page_id();
                         let tick = s.next_tick();

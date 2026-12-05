@@ -4,6 +4,7 @@ pub mod coupling;
 pub mod dflash2;
 pub mod dual_motor;
 pub mod executor;
+pub mod qwen4_dflash2;
 pub mod qwen4_executor;
 pub mod qwen4_loop_v4;
 pub mod qwen4_weights;
@@ -23,9 +24,13 @@ pub use executor::{
     sample_token, BatchDecodeItem, Inkling2Executor, LoopScheduleMode,
     MicroSlotTables, PagedKvArenaGpu, SlotMicroGpu, MAX_BATCH_DECODE, MAX_EXEC_ROWS,
 };
+pub use qwen4_dflash2::{
+    Qwen4Dflash2Config, Qwen4Dflash2Runtime, Qwen4Dflash2SlotState, Qwen4Dflash2Weights,
+    Qwen4TapMode, QDF2_BLOCK, QDF2_MAX_DRAFTS,
+};
 pub use qwen4_executor::{
-    compute_ple_row_ids, Qwen4Executor, Qwen4LoopConfig, Qwen4SlotStateGpu, TopKLogitSummary,
-    QWEN4_MAX_EXEC_ROWS,
+    compute_ple_row_ids, Qwen4Executor, Qwen4LoopConfig, Qwen4SlotStateGpu, Qwen4SpecStepResult,
+    TopKLogitSummary, QWEN4_MAX_EXEC_ROWS,
 };
 pub use qwen4_loop_v4::{Qwen4LoopAdapterV4, Qwen4LoopV4Meta};
 pub use qwen4_weights::{

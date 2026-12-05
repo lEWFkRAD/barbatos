@@ -289,6 +289,13 @@ async fn status(State(st): State<AppState>) -> Json<Value> {
             "tir_worker_configured": st.engine.worker_client.is_some(),
             "dual_motor": st.engine.qwen4_peer().map(|p| {
                 let (caps, reps) = p.graph_stats();
+                let df2 = p.dflash2_stats();
+                let (df_steps, df_acc, df_caps, df_reps) = df2.unwrap_or((0, 0, 0, 0));
+                let df_al = if df_steps > 0 {
+                    ((df_acc as f64 / df_steps as f64) * 100.0).round() / 100.0
+                } else {
+                    0.0
+                };
                 json!({
                     "enabled": true,
                     "peer_model": p.model_name,
@@ -296,6 +303,12 @@ async fn status(State(st): State<AppState>) -> Json<Value> {
                     "qwen4_slots": p.num_slots(),
                     "qwen4_graph_captures": caps,
                     "qwen4_graph_replays": reps,
+                    "qwen4_dflash2_loaded": df2.is_some(),
+                    "qwen4_dflash2_steps": df_steps,
+                    "qwen4_dflash2_accepted_tokens": df_acc,
+                    "qwen4_dflash2_mean_accept_len": df_al,
+                    "qwen4_dflash2_graph_captures": df_caps,
+                    "qwen4_dflash2_graph_replays": df_reps,
                     "platos_key_loaded": p.platos_key_loaded(),
                 })
             }).unwrap_or_else(|| json!({"enabled": false})),
@@ -632,22 +645,46 @@ async fn chat_completions(
     } else if model_lc.contains("qwen4") {
         if let Some(peer) = st.engine.qwen4_peer() {
             let msgs = turn_req.messages.clone();
+            let tools = turn_req.tools.clone();
             let max_tok = turn_req.max_tokens;
             let effort = turn_req.reasoning_effort.clone();
             tokio::spawn(async move {
                 let tx_stream = tx.clone();
+                let tx_tc = tx.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    peer.generate_chat_streaming_sync(&msgs, max_tok, &effort, None, |delta, is_reasoning| {
-                        if is_reasoning {
-                            let _ = tx_stream.send(EngineEvent::ReasoningDelta(delta.to_string()));
-                        } else {
-                            let _ = tx_stream.send(EngineEvent::ContentDelta(delta.to_string()));
-                        }
-                    })
+                    let mut tc_seq = 0usize;
+                    peer.generate_chat_with_tools_sync(
+                        &msgs,
+                        &tools,
+                        max_tok,
+                        &effort,
+                        None,
+                        |delta, is_reasoning| {
+                            if is_reasoning {
+                                let _ = tx_stream.send(EngineEvent::ReasoningDelta(delta.to_string()));
+                            } else {
+                                let _ = tx_stream.send(EngineEvent::ContentDelta(delta.to_string()));
+                            }
+                        },
+                        |name, args| {
+                            tc_seq += 1;
+                            let id = format!("call_{}", &Uuid::new_v4().simple().to_string()[..24]);
+                            let args_json =
+                                serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
+                            let _ = tx_tc.send(EngineEvent::ToolCall(json!({
+                                "id": id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": args_json,
+                                }
+                            })));
+                        },
+                    )
                 })
                 .await;
                 match res {
-                    Ok(Ok((ntok, tps, passes, prompt_toks, tir_hops, loop_mode))) => {
+                    Ok(Ok((ntok, tps, passes, prompt_toks, tir_hops, loop_mode, has_tool_calls))) => {
                         let _ = tx.send(EngineEvent::Usage {
                             prompt_tokens: prompt_toks,
                             completion_tokens: ntok,
@@ -661,7 +698,11 @@ async fn chat_completions(
                             loop_mode,
                         });
                         let _ = tx.send(EngineEvent::Done {
-                            finish_reason: "stop".to_string(),
+                            finish_reason: if has_tool_calls {
+                                "tool_calls".to_string()
+                            } else {
+                                "stop".to_string()
+                            },
                         });
                     }
                     Ok(Err(e)) => {
@@ -772,9 +813,14 @@ async fn chat_completions(
                 }
             }
         }
+        let content_val = if content.is_empty() && !tool_calls.is_empty() {
+            Value::Null
+        } else {
+            json!(content)
+        };
         let mut msg = json!({
             "role": "assistant",
-            "content": content,
+            "content": content_val,
         });
         if !reasoning.is_empty() {
             msg["reasoning_content"] = json!(reasoning);

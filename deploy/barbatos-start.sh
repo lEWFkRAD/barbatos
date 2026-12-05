@@ -20,6 +20,9 @@ fi
 if [[ -n "${BARBATOS_QWEN4_LOOP_ADAPTER:-}" && -d "$BARBATOS_QWEN4_LOOP_ADAPTER" ]]; then
   args+=(--qwen4-loop-adapter "$BARBATOS_QWEN4_LOOP_ADAPTER")
 fi
+if [[ -n "${BARBATOS_QWEN4_DFLASH2:-}" && -d "$BARBATOS_QWEN4_DFLASH2" ]]; then
+  args+=(--qwen4-dflash2 "$BARBATOS_QWEN4_DFLASH2")
+fi
 if [[ -n "${BARBATOS_DUAL_JOURNAL:-}" ]]; then
   args+=(--dual-journal "$BARBATOS_DUAL_JOURNAL")
 fi

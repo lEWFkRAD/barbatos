@@ -22,7 +22,7 @@
 **Barbatos (`ASW-G-08`)** is a ground-up **Rust + CUDA 13.0 (`sm_120`)** single-process, single-GPU **Twin-Reactor** inference engine that co-hosts two heterogeneous looped Mixture-of-Experts models simultaneously on one **RTX PRO 6000 Blackwell (`96 GiB`)**:
 
 - **Motor A (Cobalt Reactor) — `Inkling 2 Mini`:** 48-visit looped MoE with Split-State Paged CoW KV, Cross-Loop `ResidualQuant` INT2 compression, 5-layer GPU **DFlash2** block-8 speculative decoding, native in-loop **Tool-Integrated Reasoning (TIR)**, and zero-restart **Surgical RSI** expert overlays.
-- **Motor B (Crimson Reactor) — `Looped Qwen4-35B-A3B`:** 40-layer hybrid **Gated DeltaNet (GDN)** + **Query-Sparse Attention (QSA)** + 4-stream **Hyper-Connections (HC)** with NVMe-offloaded `Q4_0` Per-Layer Embeddings (`0 GiB` VRAM), Blackwell CUDA-Graph decode, and native **Open-Channel `v4` Pure-Recurrence (`T=3`, `L12..27`)** sidecar support (`0` active LoRAs, `100%` frozen base weights).
+- **Motor B (Crimson Reactor) — `Looped Qwen4-35B-A3B`:** 40-layer hybrid **Gated DeltaNet (GDN)** + **Query-Sparse Attention (QSA)** + 4-stream **Hyper-Connections (HC)** with NVMe-offloaded `Q4_0` Per-Layer Embeddings (`0 GiB` VRAM), Blackwell CUDA-Graph decode & block-8 verify, native **GPU Qwen4 DFlash2** speculative decoding (`515 MiB` VRAM, exact GDN/QSA/PLE state rollback), native in-loop **TIR** (`python_calc`, `ctx_grep`, `ctx_lines`, `ctx_info`), and **Open-Channel `v4` Pure-Recurrence (`T=3`, `L12..27`)** sidecar support (`0` active LoRAs, `100%` frozen base weights).
 - **The Barycenter Core (Gold Bridge):** Couples both reactors through **EVOI v3 Optimal Stopping** (calling Motor B only when Motor A's metacognitive uncertainty spikes), **Depth-1 Bipartite TIR**, cross-tokenizer **UTF-8 Byte-Trie KL-Barycenter** decoding, and **Level-3 Plato's Key** (`2304 ↔ 2048`) latent-space bridging.
 
 <p align="center">
@@ -78,11 +78,11 @@ All scores below are evaluated on the official cached datasets with deterministi
 
 ### Blackwell Live Throughput (`RTX PRO 6000 Blackwell 96 GiB`, Co-Resident Twin-Reactor)
 
-| Engine Route | Decode (`n=256`) | Short TTFT | Cold ~6K Prefill | Warm Prefix Reuse |
+| Engine Route | Decode (`n=256`, Prose / Code & TIR) | Short TTFT | Cold ~6K Prefill | Warm Prefix Reuse |
 |---|---:|---:|---:|---:|
-| **`barbatos:qwen4`** *(Obliterated `v4` `T=3`, **72 virtual layers**)* | **`102.3 tok/s`** | `0.090 s` | `1.566 s` (`3,770 tok/s`) | `0.077 s` (`76.4K tok/s`) |
-| **`barbatos:inkling`** *(Inkling 2 Mini, 48 visits + DFlash2)* | **`241.6 tok/s`** | `0.068 s` | `0.545 s` (`11.5K tok/s`) | `0.058 s` (`109.2K tok/s`) |
-| **`barbatos:dual`** *(Twin-Reactor EVOI + Byte-Trie Barycenter)* | **`239.6–273.9 tok/s`** | `0.049 s` | `0.562 s` (`11.4K tok/s`) | `0.058 s` (`110.6K tok/s`) |
+| **`barbatos:qwen4`** *(Obliterated `v4` `T=3`, **72 virtual layers** + GPU DFlash2)* | **`124.9 tok/s`** prose · **`204–220 tok/s`** code/TIR *(up to `245 tok/s` standalone `T=3`, `461.5 tok/s` base `T=1`)* | `0.060 s` | `1.524 s` (`3,875 tok/s`) | `0.070 s` (`84.8K tok/s`) |
+| **`barbatos:inkling`** *(Inkling 2 Mini, 48 visits + DFlash2)* | **`229.3–241.6 tok/s`** | `0.068 s` | `0.545 s` (`11.5K tok/s`) | `0.058 s` (`109.2K tok/s`) |
+| **`barbatos:dual`** *(Twin-Reactor EVOI + Byte-Trie Barycenter)* | **`238.9–273.9 tok/s`** | `0.049 s` | `0.562 s` (`11.4K tok/s`) | `0.058 s` (`110.6K tok/s`) |
 
 ---
 
@@ -95,7 +95,7 @@ All scores below are evaluated on the official cached datasets with deterministi
 | **Gated DeltaNet (GDN)** | `cuda/src/qwen4_gdn.cu` | All-MMA SM 12.0 TF32 Tensor Core **Chunked Parallel WY-16 GDN Prefill** (`max_err = 8e-6`), zero-spill 128-CTA (`dim3(32, 4)`) decode recurrence with PDL, and fused `norm_gate + Q8_1` quantization. |
 | **Query-Sparse Attention (QSA)** | `cuda/src/qwen4_qsa.cu` | **FlashDecoding Split-KV (`SPLIT_K=32`, 64 CTAs)** + parallel 1-pass sparse indexer for `17×` faster decode (`max_err = 1e-6`), fused 23-CTA `q_prep + kv_commit + indexer_prep`, **FP16 Tensor Core `mma.m16n8k16` QSA Prefill** (`max_err = 6.7e-5`), and 1-pass SMEM-cached sparse indexer. |
 | **4-Stream HC & Open-Channel `v4` Loop** | `cuda/src/qwen4_hc.cu`, `crates/barbatos-core/src/qwen4_loop_v4.rs` | Strict IEEE FP32 (compiled *without* `--use_fast_math`) 4-stream Hyper-Connections, Q8_0 SoA `hc_down/hc_up` with fused `inject+rmsnorm+Q8_1` and `up+mix+Q8_1` 1-row PDL kernels (eliminating `> 250` launches/token), zero-syscall `mmap` PLE table, and bit-exact **Open-Channel `v4` (`T=3, L12..27`)** pure-recurrence adapter loader. |
-| **DFlash2 Speculative Decoding** | `cuda/src/dflash2.cu`, `crates/barbatos-core/src/dflash2.rs` | 5-layer GPU block-8 confidence-gated speculative drafter with slot-agnostic batched verification. |
+| **DFlash2 Speculative Decoding** | `cuda/src/dflash2.cu`, `cuda/src/qwen4_dflash2.cu`, `crates/barbatos-core/src/{dflash2,qwen4_dflash2}.rs` | Native Blackwell SM 12.0 5-layer GPU block-8 speculative drafters for **both** Motor A (`Inkling 2 Mini`) and Motor B (`Qwen4-35B-A3B` via `RadixArk/Qwen4-35B-A3B-Dflash2`, `515 MiB` Q8_0 SoA VRAM, CUDA-Graphed ~0.5 ms draft + 72-visit block-8 verify with exact GDN/QSA/PLE state snapshots & mid-block TIR rollback, `AL = 5.2–6.4` on code/TIR). |
 | **Split-State Paged CoW KV + Prefix Snapshots** | `crates/barbatos-kv/`, `crates/barbatos-core/src/runtime.rs` | Fixed micro-state pool + 16-tok Paged CoW full-attention KV with `ResidualQuant` INT2 (`256 KiB → 164 KiB → 128 KiB`), multi-system CoW prefix snapshots (`152K tok/s` warm reuse on Motor A), and 4-aligned ~88 MiB GPU D2D recurrent snapshots (`98K tok/s` warm reuse on Motor B). |
 | **Native TIR & Zero-Restart RSI** | `crates/barbatos-tir/`, `crates/barbatos-rsi/` | In-loop TIR FSM (`python_calc`, `ctx_grep`, `ctx_lines`, `motor_consult`, `motor_delegate`), HMAC-gated Unix socket workers, and live Shadow A/B surgical MoE expert delta overlays (`X-Barbatos-Overlay`). |
 
@@ -103,7 +103,7 @@ All scores below are evaluated on the official cached datasets with deterministi
 
 | Crate / Directory | Role |
 |---|---|
-| `cuda/` | Blackwell SM 12.0 C-ABI kernels (`dense_gemv`, `moe_overlay`, `inkling_ops`, `attention`, `dflash2`, `qwen4_hc`, `qwen4_gdn`, `qwen4_qsa`, `qwen4_ple`, `dual_ops`) |
+| `cuda/` | Blackwell SM 12.0 C-ABI kernels (`dense_gemv`, `moe_overlay`, `inkling_ops`, `attention`, `dflash2`, `qwen4_dflash2`, `qwen4_hc`, `qwen4_gdn`, `qwen4_qsa`, `qwen4_ple`, `dual_ops`) |
 | `crates/barbatos-cuda-sys` | `nvcc -arch=sm_120 -O3` build system, safe RAII `DeviceBuf` / `CudaStream` / `CudaGraphExec`, and hardware parity test suite |
 | `crates/barbatos-loader` | `BASALTMF v2` (`.basalt`) SHA-256 verified container reader, Inkling BPE & Qwen4 tiktoken/chat tokenizers |
 | `crates/barbatos-kv` | Split-State Paged CoW KV arena, radix prefix tree, `ResidualQuant` INT2 compaction, 3-tier GPU/RAM/NVMe mover |
@@ -134,12 +134,13 @@ python3 tools/pack_qwen4_basalt.py \
   --out /path/to/Qwen4-35B-A3B-Base-NVFP4-q8coda.basalt
 ```
 
-### 3. Direct GPU Generation with Open-Channel `v4` (`T=3`) Pure Recurrence
+### 3. Direct GPU Generation with Open-Channel `v4` (`T=3`) + Qwen4 DFlash2
 
 ```bash
 ./target/release/barbatos generate \
-  --model /path/to/Qwen4-35B-A3B-Base-NVFP4-q8coda.basalt \
+  --model /path/to/Qwen4-35B-A3B-Obliterated-NVFP4-q8coda.basalt \
   --qwen4-loop-adapter /path/to/qwen4-loop-v4-t3 \
+  --qwen4-dflash2 /path/to/Qwen4-35B-A3B-Dflash2 \
   --prompt "Solve for all real x: x^3 - 6x^2 + 11x - 6 = 0" \
   --max-tokens 512 --reasoning-effort high
 ```
@@ -149,8 +150,9 @@ python3 tools/pack_qwen4_basalt.py \
 ```bash
 ./target/release/barbatos serve \
   --model /path/to/Inkling-2-Mini.basalt \
-  --peer-model /path/to/Qwen4-35B-A3B-Base-NVFP4-q8coda.basalt \
+  --peer-model /path/to/Qwen4-35B-A3B-Obliterated-NVFP4-q8coda.basalt \
   --qwen4-loop-adapter /path/to/qwen4-loop-v4-t3 \
+  --qwen4-dflash2 /path/to/Qwen4-35B-A3B-Dflash2 \
   --bind 127.0.0.1:8012 \
   --load-dflash2 \
   --auto-residual-compact

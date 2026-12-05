@@ -63,6 +63,9 @@ enum Cmd {
         /// Optional Open-Channel v4 pure-recurrence loop adapter directory (`Looped-Qwen4-35B-A3B`)
         #[arg(long)]
         qwen4_loop_adapter: Option<PathBuf>,
+        /// Optional Qwen4 DFlash2 speculative drafter directory (`RadixArk/Qwen4-35B-A3B-Dflash2`)
+        #[arg(long)]
+        qwen4_dflash2: Option<PathBuf>,
     },
     /// Start the Modesty-compatible HTTP/SSE + TIR + Live RSI + Dual-Motor inference server
     Serve {
@@ -100,6 +103,9 @@ enum Cmd {
         /// Optional Open-Channel v4 pure-recurrence loop adapter directory (`Looped-Qwen4-35B-A3B`) for Motor B
         #[arg(long)]
         qwen4_loop_adapter: Option<PathBuf>,
+        /// Optional Qwen4 DFlash2 speculative drafter directory (`RadixArk/Qwen4-35B-A3B-Dflash2`) for Motor B
+        #[arg(long)]
+        qwen4_dflash2: Option<PathBuf>,
     },
 }
 
@@ -209,6 +215,7 @@ async fn main() -> Result<()> {
             loop_passes,
             loop_alpha,
             qwen4_loop_adapter,
+            qwen4_dflash2,
         } => {
             let gpu = barbatos_cuda_sys::init_device(0)?;
             let stream = CudaStream::new()?;
@@ -260,6 +267,18 @@ async fn main() -> Result<()> {
                     );
                     exec.set_loop_v4_adapter(adp)?;
                 }
+                if let Some(ref df_dir) = qwen4_dflash2 {
+                    let vram = exec.attach_dflash2(df_dir)?;
+                    let df = exec.dflash2.as_ref().unwrap();
+                    println!(
+                        "Attached Qwen4 DFlash2 drafter {} ({:.2} MiB VRAM, tap_mode={:?}, tap_first_pass={}, layers={:?})",
+                        df_dir.display(),
+                        vram as f64 / (1024.0 * 1024.0),
+                        df.tap_mode,
+                        df.tap_first_pass,
+                        df.weights.target_layers,
+                    );
+                }
                 if let Some(p) = loop_passes {
                     exec.loop_cfg.passes = p.clamp(1, 3);
                 }
@@ -289,7 +308,8 @@ async fn main() -> Result<()> {
                 let mut generated = Vec::with_capacity(max_tokens);
                 let mut next = first_top.token_ids[0];
                 let t_dec = std::time::Instant::now();
-                while generated.len() < max_tokens {
+                let use_qwen4_spec = exec.dflash2.is_some();
+                'q4_gen: while generated.len() < max_tokens {
                     if next == tok.eos_token_id || next == tok.im_end_id {
                         break;
                     }
@@ -297,11 +317,39 @@ async fn main() -> Result<()> {
                     if generated.len() >= max_tokens {
                         break;
                     }
-                    let top = exec.forward_tokens_topk(&mut slot, &[next], 8, false)?;
-                    next = top.token_ids[0];
+                    if use_qwen4_spec {
+                        let rem = max_tokens - generated.len();
+                        let max_d = (rem.saturating_sub(1)).min(barbatos_core::QDF2_MAX_DRAFTS);
+                        let res = exec.speculative_step(&mut slot, next, max_d.max(1))?;
+                        let m = res.tokens.len();
+                        for &t in &res.tokens[..m.saturating_sub(1)] {
+                            if t == tok.eos_token_id || t == tok.im_end_id {
+                                break 'q4_gen;
+                            }
+                            generated.push(t);
+                            if generated.len() >= max_tokens {
+                                break 'q4_gen;
+                            }
+                        }
+                        next = res.tokens[m - 1];
+                    } else {
+                        let top = exec.forward_tokens_topk(&mut slot, &[next], 8, false)?;
+                        next = top.token_ids[0];
+                    }
                 }
                 let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
                 let text = tok.decode(&generated);
+                if let Some(ref df) = exec.dflash2 {
+                    let al = if df.total_steps > 0 {
+                        df.total_accepted_tokens as f64 / df.total_steps as f64
+                    } else {
+                        0.0
+                    };
+                    println!(
+                        "DFlash2 Spec Stats: steps={}, accepted_toks={}, AL={:.3} tok/step, draft_graphs={} cap / {} replay",
+                        df.total_steps, df.total_accepted_tokens, al, df.graph_captures, df.graph_replays
+                    );
+                }
                 println!(
                     "\nGenerated {} tokens in {:.2}s ({:.1} tok/s):\n{}\n",
                     generated.len(),
@@ -629,6 +677,7 @@ async fn main() -> Result<()> {
             dual_journal,
             platos_key,
             qwen4_loop_adapter,
+            qwen4_dflash2,
         } => {
             let mut worker_supervisor = if auto_spawn_tir_worker {
                 let script_path = tir_worker_script
@@ -674,6 +723,14 @@ async fn main() -> Result<()> {
                     println!(
                         "Open-Channel v4 Qwen4 Loop Adapter loaded from {} ({:.2} MiB VRAM)",
                         adp_dir.display(),
+                        vram as f64 / (1024.0 * 1024.0)
+                    );
+                }
+                if let Some(df_dir) = qwen4_dflash2 {
+                    let vram = peer.attach_dflash2_dir(&df_dir)?;
+                    println!(
+                        "Qwen4 DFlash2 Block-8 Speculative Drafter loaded from {} ({:.2} MiB VRAM)",
+                        df_dir.display(),
                         vram as f64 / (1024.0 * 1024.0)
                     );
                 }
@@ -741,11 +798,13 @@ mod tests {
                 dual_journal,
                 platos_key,
                 qwen4_loop_adapter,
+                qwen4_dflash2,
             } => {
                 assert_eq!(peer_model, None);
                 assert_eq!(dual_journal, None);
                 assert_eq!(platos_key, None);
                 assert_eq!(qwen4_loop_adapter, None);
+                assert_eq!(qwen4_dflash2, None);
                 assert_eq!(model, PathBuf::from("/tmp/test.basalt"));
                 assert_eq!(bind, "127.0.0.1:8012");
                 assert_eq!(max_ctx, 32768);
