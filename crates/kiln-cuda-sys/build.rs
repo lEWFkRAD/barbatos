@@ -34,21 +34,27 @@ fn main() {
         println!("cargo:rerun-if-changed={}", cu.display());
         let stem = cu.file_stem().unwrap().to_string_lossy();
         let obj = out_dir.join(format!("{stem}.o"));
+        let mut args = vec![
+            "-c".to_string(),
+            "-std=c++20".to_string(),
+            "-O3".to_string(),
+        ];
+        // Pitfall #7: Qwen4 hyper-connection, GDN recurrent decay, and QSA long-ctx RoPE MUST NOT use --use_fast_math
+        if stem != "qwen4_hc" && stem != "qwen4_gdn" && stem != "qwen4_qsa" {
+            args.push("--use_fast_math".to_string());
+        }
+        args.extend([
+            format!("-arch={cuda_arch}"),
+            "-Xcompiler".to_string(),
+            "-fPIC".to_string(),
+            "-I".to_string(),
+            include_dir.to_str().unwrap().to_string(),
+            cu.to_str().unwrap().to_string(),
+            "-o".to_string(),
+            obj.to_str().unwrap().to_string(),
+        ]);
         let status = Command::new(&nvcc)
-            .args([
-                "-c",
-                "-std=c++20",
-                "-O3",
-                "--use_fast_math",
-                &format!("-arch={cuda_arch}"),
-                "-Xcompiler",
-                "-fPIC",
-                "-I",
-                include_dir.to_str().unwrap(),
-                cu.to_str().unwrap(),
-                "-o",
-                obj.to_str().unwrap(),
-            ])
+            .args(&args)
             .status()
             .expect("failed to invoke nvcc");
         assert!(status.success(), "nvcc failed compiling {}", cu.display());

@@ -158,6 +158,23 @@ impl InklingTokenizer {
         self.vocab.get(token).copied()
     }
 
+    /// Raw UTF-8/byte sequence for token `id` (used by UTF-8 Byte-Trie KL-Barycenter).
+    pub fn token_bytes(&self, id: u32) -> Vec<u8> {
+        let Some(piece) = self.id_to_piece.get(id as usize) else {
+            return Vec::new();
+        };
+        if piece.starts_with("<|") && piece.ends_with("|>") {
+            return piece.as_bytes().to_vec();
+        }
+        let mut out = Vec::with_capacity(piece.len());
+        for ch in piece.chars() {
+            if let Some(&b) = self.byte_decoder.get(&ch) {
+                out.push(b);
+            }
+        }
+        out
+    }
+
     /// Encodes text into token IDs, preserving control/special tokens verbatim when `parse_special` is true.
     pub fn encode(&self, text: &str, parse_special: bool) -> Vec<u32> {
         let mut out = Vec::with_capacity(text.len() / 3 + 8);

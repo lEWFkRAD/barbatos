@@ -8,10 +8,14 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use kiln_core::{
     sample_token, Dflash2Runtime, Dflash2Weights, EngineConfig, Inkling2Executor, Inkling2Weights,
-    KilnEngine, LoopScheduleMode, PagedKvArenaGpu, SlotMicroGpu, DF2_MAX_DRAFTS,
+    KilnEngine, LoopScheduleMode, PagedKvArenaGpu, Qwen4Executor, Qwen4PeerRuntime,
+    Qwen4SlotStateGpu, Qwen4Weights, SlotMicroGpu, DF2_MAX_DRAFTS,
 };
 use kiln_cuda_sys::{CudaStream, KilnKvEncoding, KILN_PAGE_TOKENS};
-use kiln_loader::{BasaltContainer, ChatMessage, ChatTemplateOptions, InklingTokenizer, ModelPack};
+use kiln_loader::{
+    BasaltContainer, ChatMessage, ChatTemplateOptions, InklingTokenizer, ModelArch, ModelPack,
+    Qwen4Tokenizer,
+};
 
 use crate::worker_supervisor::{
     TirWorkerSupervisor, WorkerSupervisorConfig, DEFAULT_TIR_WORKER_SCRIPT,
@@ -50,8 +54,17 @@ enum Cmd {
         /// Enable 5-layer GPU DFlash2 Block-8 speculative decoding (greedy exact!)
         #[arg(long, default_value_t = false)]
         spec: bool,
+        /// Optional loop pass override for Qwen4-35B-A3B (1, 2, or 3; defaults to pack's Gen-4 passes=2)
+        #[arg(long)]
+        loop_passes: Option<usize>,
+        /// Optional loop exit-blend alpha override for Qwen4-35B-A3B (defaults to 0.35)
+        #[arg(long)]
+        loop_alpha: Option<f32>,
+        /// Optional Open-Channel v4 pure-recurrence loop adapter directory (`Looped-Qwen4-35B-A3B`)
+        #[arg(long)]
+        qwen4_loop_adapter: Option<PathBuf>,
     },
-    /// Start the Modesty-compatible HTTP/SSE + TIR + Live RSI inference server
+    /// Start the Modesty-compatible HTTP/SSE + TIR + Live RSI + Dual-Motor inference server
     Serve {
         #[arg(long)]
         model: PathBuf,
@@ -75,6 +88,18 @@ enum Cmd {
         /// Optional custom path to tir_worker.py (used with --auto-spawn-tir-worker)
         #[arg(long)]
         tir_worker_script: Option<PathBuf>,
+        /// Optional co-resident Motor B (Qwen4-35B-A3B .basalt pack) for Dual-Motor Kiln
+        #[arg(long)]
+        peer_model: Option<PathBuf>,
+        /// Optional JSONL path for version-pinned Level 1/2 paired journals (Level 3 Plato's Key data)
+        #[arg(long)]
+        dual_journal: Option<PathBuf>,
+        /// Optional version-pinned `.pkey` Level-3 Plato's Key latent bridge (`2304 <-> 2048`)
+        #[arg(long)]
+        platos_key: Option<PathBuf>,
+        /// Optional Open-Channel v4 pure-recurrence loop adapter directory (`Looped-Qwen4-35B-A3B`) for Motor B
+        #[arg(long)]
+        qwen4_loop_adapter: Option<PathBuf>,
     },
 }
 
@@ -132,13 +157,35 @@ async fn main() -> Result<()> {
             }
 
             let assets = pack.tokenizer_assets()?;
-            let tok = InklingTokenizer::from_assets(&assets)?;
-            println!(
-                "Tokenizer: {} vocab tokens, eos={}, pad={}",
-                tok.vocab_size(),
-                tok.eos_token_id,
-                tok.pad_token_id
-            );
+            if pack.arch() == ModelArch::Qwen4Moe {
+                let qg = pack.qwen4_geometry().unwrap();
+                println!(
+                    "Qwen4-35B-A3B: {}L (30 GDN + 10 QSA), H={}, HC={}, experts={} top-{}, loop=[{}, {})x{} alpha={}",
+                    qg.n_layers, qg.n_embd, qg.hc_count, qg.n_expert, qg.n_expert_used,
+                    qg.loop_start, qg.loop_end, qg.loop_passes, qg.loop_alpha
+                );
+                if let Some(ref ple) = qg.ple {
+                    println!(
+                        "Offloaded PLE: {} rows x {} ({} B/row, 0 GiB VRAM)",
+                        ple.total_rows, ple.dim, ple.row_bytes
+                    );
+                }
+                let qtok = Qwen4Tokenizer::from_assets(&assets)?;
+                println!(
+                    "Tokenizer (tiktoken): {} vocab tokens, eos={}, im_start={}",
+                    qtok.vocab_size(),
+                    qtok.eos_token_id,
+                    qtok.im_start_id
+                );
+            } else {
+                let tok = InklingTokenizer::from_assets(&assets)?;
+                println!(
+                    "Tokenizer: {} vocab tokens, eos={}, pad={}",
+                    tok.vocab_size(),
+                    tok.eos_token_id,
+                    tok.pad_token_id
+                );
+            }
 
             if verify_all_sha {
                 for name in pack.sections().keys() {
@@ -159,10 +206,112 @@ async fn main() -> Result<()> {
             reasoning_effort,
             residual_compact,
             spec,
+            loop_passes,
+            loop_alpha,
+            qwen4_loop_adapter,
         } => {
             let gpu = kiln_cuda_sys::init_device(0)?;
             let stream = CudaStream::new()?;
             let pack = BasaltContainer::open(&model)?;
+            if pack.arch() == ModelArch::Qwen4Moe {
+                let pack = std::sync::Arc::new(pack);
+                let tok = Qwen4Tokenizer::from_assets(&pack.tokenizer_assets()?)?;
+                let t_load = std::time::Instant::now();
+                let weights = std::sync::Arc::new(Qwen4Weights::load(pack, &stream)?);
+                println!(
+                    "Loaded {} onto {} ({:.2} GiB VRAM in {:.0} ms; PLE 10.73 GiB offloaded)",
+                    weights.geometry.model_name,
+                    gpu.name,
+                    weights.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    t_load.elapsed().as_secs_f64() * 1000.0,
+                );
+                let rendered = tok.render_chat_prompt(
+                    &[ChatMessage {
+                        role: "user".to_string(),
+                        content: Some(prompt),
+                        reasoning_content: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                    }],
+                    &ChatTemplateOptions {
+                        reasoning_effort,
+                        add_generation_prompt: true,
+                        preserve_thinking: false,
+                    },
+                );
+                let prompt_ids = tok.encode(&rendered, true);
+                println!("Prompt ({} tok): {}", prompt_ids.len(), rendered.replace('\n', "\\n"));
+                println!("Prompt IDs: {:?}", prompt_ids);
+                let max_ctx = (prompt_ids.len() + max_tokens + 64).max(512);
+                let mut slot = Qwen4SlotStateGpu::alloc(&weights, max_ctx, &stream)?;
+                let mut exec = Qwen4Executor::new(weights)?;
+                if let Some(ref adp_dir) = qwen4_loop_adapter {
+                    let adp = std::sync::Arc::new(kiln_core::Qwen4LoopAdapterV4::load(adp_dir, &exec.stream)?);
+                    println!(
+                        "Attached v4 loop adapter {} (core=[{}, {}), T={}, delta_rms_match={}, cd_omega={:.2}, {:.2} MiB VRAM)",
+                        adp_dir.display(),
+                        adp.core_start,
+                        adp.core_end,
+                        adp.num_passes,
+                        adp.delta_rms_match,
+                        adp.loop_cd_omega,
+                        adp.total_vram_bytes as f64 / (1024.0 * 1024.0),
+                    );
+                    exec.set_loop_v4_adapter(adp)?;
+                }
+                if let Some(p) = loop_passes {
+                    exec.loop_cfg.passes = p.clamp(1, 3);
+                }
+                if let Some(a) = loop_alpha {
+                    exec.loop_cfg.alpha = a;
+                }
+                println!(
+                    "Loop schedule: [{}, {}) x {} passes, alpha={:.2} (exit blend)",
+                    exec.loop_cfg.loop_start,
+                    exec.loop_cfg.loop_end,
+                    exec.loop_cfg.passes,
+                    exec.loop_cfg.alpha
+                );
+
+                let t_pre = std::time::Instant::now();
+                let first_top = exec.forward_tokens_topk(&mut slot, &prompt_ids, 16, false)?;
+                let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "Prefill: {:.1} ms | top-1 id={} (p={:.4}, H={:.3}, margin={:.3})",
+                    prefill_ms,
+                    first_top.token_ids[0],
+                    first_top.probs[0],
+                    first_top.entropy,
+                    first_top.margin
+                );
+
+                let mut generated = Vec::with_capacity(max_tokens);
+                let mut next = first_top.token_ids[0];
+                let t_dec = std::time::Instant::now();
+                while generated.len() < max_tokens {
+                    if next == tok.eos_token_id || next == tok.im_end_id {
+                        break;
+                    }
+                    generated.push(next);
+                    if generated.len() >= max_tokens {
+                        break;
+                    }
+                    let top = exec.forward_tokens_topk(&mut slot, &[next], 8, false)?;
+                    next = top.token_ids[0];
+                }
+                let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
+                let text = tok.decode(&generated);
+                println!(
+                    "\nGenerated {} tokens in {:.2}s ({:.1} tok/s):\n{}\n",
+                    generated.len(),
+                    dec_s,
+                    generated.len() as f64 / dec_s,
+                    text
+                );
+                println!("Token IDs: {:?}", generated);
+                return Ok(());
+            }
             let tok = InklingTokenizer::from_assets(&pack.tokenizer_assets()?)?;
             let weights = Inkling2Weights::load_from_pack(&pack, &stream)?;
             println!(
@@ -476,6 +625,10 @@ async fn main() -> Result<()> {
             auto_residual_compact,
             auto_spawn_tir_worker,
             tir_worker_script,
+            peer_model,
+            dual_journal,
+            platos_key,
+            qwen4_loop_adapter,
         } => {
             let mut worker_supervisor = if auto_spawn_tir_worker {
                 let script_path = tir_worker_script
@@ -502,7 +655,42 @@ async fn main() -> Result<()> {
             cfg.nvme_slab_path = nvme_slab_path;
             cfg.load_dflash2 = load_dflash2;
             cfg.auto_residual_compact = auto_residual_compact;
+            if peer_model.is_some() {
+                // Dual-Motor residency budget: 12 micro slots with swa_cap=2048 saves 9.37 GiB VRAM!
+                cfg.micro_state_slots = 12;
+                cfg.dual_motor_swa_cap = Some(2048);
+            }
             let engine = KilnEngine::load(cfg)?;
+            if let Some(peer_path) = peer_model {
+                println!("Dual-Motor Kiln: loading co-resident Motor B from {}...", peer_path.display());
+                let peer = Qwen4PeerRuntime::load(
+                    &peer_path,
+                    max_ctx.min(65536),
+                    engine.model_sha256.clone(),
+                    dual_journal,
+                )?;
+                if let Some(adp_dir) = qwen4_loop_adapter {
+                    let vram = peer.attach_loop_v4_file(&adp_dir)?;
+                    println!(
+                        "Open-Channel v4 Qwen4 Loop Adapter loaded from {} ({:.2} MiB VRAM)",
+                        adp_dir.display(),
+                        vram as f64 / (1024.0 * 1024.0)
+                    );
+                }
+                if let Some(pkey_path) = platos_key {
+                    let vram = peer.attach_platos_key_file(&pkey_path)?;
+                    println!(
+                        "Level 3 Plato's Key loaded from {} ({:.2} MiB BF16 VRAM, SHA-pinned)",
+                        pkey_path.display(),
+                        vram as f64 / (1024.0 * 1024.0)
+                    );
+                }
+                println!(
+                    "Dual-Motor Kiln ready: Motor A = {} + Motor B = {}",
+                    engine.model_name, peer.model_name
+                );
+                engine.attach_qwen4_peer(peer);
+            }
             let serve_res = server::serve(engine, &bind).await;
             if let Some(mut sup) = worker_supervisor.take() {
                 sup.shutdown();
@@ -549,7 +737,15 @@ mod tests {
                 auto_residual_compact,
                 auto_spawn_tir_worker,
                 tir_worker_script,
+                peer_model,
+                dual_journal,
+                platos_key,
+                qwen4_loop_adapter,
             } => {
+                assert_eq!(peer_model, None);
+                assert_eq!(dual_journal, None);
+                assert_eq!(platos_key, None);
+                assert_eq!(qwen4_loop_adapter, None);
                 assert_eq!(model, PathBuf::from("/tmp/test.basalt"));
                 assert_eq!(bind, "127.0.0.1:8012");
                 assert_eq!(max_ctx, 32768);

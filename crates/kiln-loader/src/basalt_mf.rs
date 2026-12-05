@@ -10,8 +10,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::traits::{
-    Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry, ModelArch, ModelPack, TensorSpec,
-    TokenizerAssets,
+    Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry, ModelArch, ModelPack, PleTableSpec,
+    Qwen4ModelGeometry, TensorSpec, TokenizerAssets,
 };
 
 pub const BASALTMF_MAGIC: &[u8; 8] = b"BASALTMF";
@@ -45,9 +45,11 @@ pub struct BasaltContainer {
     file_bytes: u64,
     sections: BTreeMap<String, SectionEntry>,
     geometry: LoopModelGeometry,
+    qwen4_geometry: Option<Qwen4ModelGeometry>,
     dflash2: Option<Dflash2Geometry>,
     tensors: BTreeMap<String, TensorSpec>,
     experts: Vec<ExpertLayerSpec>,
+    mtp_experts: Vec<ExpertLayerSpec>,
     rsi_patch_tag: Option<String>,
 }
 
@@ -117,14 +119,193 @@ impl BasaltContainer {
             .get("arch")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
-        if arch_str != "inkling2" {
-            bail!("unsupported pack architecture '{arch_str}' (V1 expects 'inkling2')");
+        if arch_str != "inkling2" && arch_str != "qwen4_moe" {
+            bail!("unsupported pack architecture '{arch_str}' (expected 'inkling2' or 'qwen4_moe')");
         }
 
         let kv = meta
             .get("gguf_kv")
             .and_then(|v| v.as_object())
             .ok_or_else(|| anyhow!("meta missing gguf_kv"))?;
+
+        let (geometry, qwen4_geometry, dflash2, n_layers) = if arch_str == "qwen4_moe" {
+            let get_qu = |suffix: &str| -> Result<usize> {
+                let key = format!("qwen4_moe.{suffix}");
+                kv.get(&key)
+                    .and_then(|v| v.as_u64())
+                    .map(|x| x as usize)
+                    .ok_or_else(|| anyhow!("missing gguf_kv '{key}'"))
+            };
+            let get_qf = |suffix: &str, default: f32| -> f32 {
+                let key = format!("qwen4_moe.{suffix}");
+                kv.get(&key)
+                    .and_then(|v| v.as_f64())
+                    .map(|x| x as f32)
+                    .unwrap_or(default)
+            };
+            let n_layers = get_qu("block_count")?;
+            let n_embd = get_qu("embedding_length")?;
+            let n_vocab = get_qu("vocab_size").unwrap_or(248320);
+            let context_length = get_qu("context_length").unwrap_or(1048576);
+            let hc_count = get_qu("hc_count").unwrap_or(4);
+            let hc_lowrank = get_qu("hc_lowrank").unwrap_or(256);
+            let n_head = get_qu("attention.head_count")?;
+            let n_head_kv = get_qu("attention.head_count_kv")?;
+            let head_dim = get_qu("attention.key_length")?;
+            let rms_eps = get_qf("attention.layer_norm_rms_epsilon", 1e-6);
+            let full_pattern: Vec<bool> = kv
+                .get("qwen4_moe.attention.full_pattern")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow!("missing qwen4_moe.attention.full_pattern"))?
+                .iter()
+                .map(|x| x.as_bool().unwrap_or_else(|| x.as_u64().unwrap_or(0) != 0))
+                .collect();
+            if full_pattern.len() != n_layers {
+                bail!("full_pattern length {} != n_layers {}", full_pattern.len(), n_layers);
+            }
+            let loop_start = get_qu("loop.start").unwrap_or(16);
+            let loop_end = get_qu("loop.end").unwrap_or(24);
+            let loop_passes = get_qu("loop.count").unwrap_or(2);
+            let loop_alpha = get_qf("loop.alpha", 0.35);
+            let loop_blend = kv
+                .get("qwen4_moe.loop.blend")
+                .and_then(|v| v.as_str())
+                .unwrap_or("exit")
+                .to_string();
+            let n_expert = get_qu("expert_count").unwrap_or(256);
+            let n_expert_used = get_qu("expert_used_count").unwrap_or(8);
+            let n_ff_exp = get_qu("expert_feed_forward_length").unwrap_or(512);
+            let n_ff_shared = get_qu("shared_expert_feed_forward_length").unwrap_or(512);
+
+            let (qvisits, num_linear_visits, num_full_visits) = Qwen4ModelGeometry::build_visits(
+                n_layers,
+                loop_start,
+                loop_end,
+                loop_passes,
+                &full_pattern,
+            );
+            let ple = sections.get("ple").map(|sec| PleTableSpec {
+                section: "ple".to_string(),
+                file_offset: sec.offset,
+                total_rows: kv
+                    .get("qwen4_moe.ple.total_rows")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(sec.bytes / 72),
+                dim: kv
+                    .get("qwen4_moe.ple.embed_dim")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| (v as usize) / 16)
+                    .unwrap_or(128),
+                row_bytes: kv
+                    .get("qwen4_moe.ple.row_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(72) as usize,
+                layer_idx: get_qu("ple.layer_idx").unwrap_or(1),
+                ngram_size: get_qu("ple.ngram_size").unwrap_or(3),
+                heads_per_ngram: get_qu("ple.heads_per_ngram").unwrap_or(8),
+                conv_kernel: get_qu("ple.conv_kernel").unwrap_or(4),
+                conv_dilation: get_qu("ple.conv_dilation").unwrap_or(3),
+            });
+
+            let model_name = meta
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Qwen4-35B-A3B-Looped")
+                .to_string();
+
+            let qg = Qwen4ModelGeometry {
+                model_name: model_name.clone(),
+                n_layers,
+                n_embd,
+                n_vocab,
+                context_length,
+                hc_count,
+                hc_lowrank,
+                n_head,
+                n_head_kv,
+                head_dim,
+                rms_eps,
+                full_pattern: full_pattern.clone(),
+                rope_dim: get_qu("rope.dimension_count").unwrap_or(64),
+                rope_theta: get_qf("rope.freq_base", 10_000_000.0),
+                indexer_n_heads: get_qu("indexer.head_count").unwrap_or(4),
+                indexer_kv_heads: get_qu("indexer.head_count_kv").unwrap_or(1),
+                indexer_head_dim: get_qu("indexer.head_dim").unwrap_or(128),
+                indexer_compress_ratio: get_qu("indexer.compress_ratio").unwrap_or(4),
+                indexer_budget: get_qu("indexer.budget").unwrap_or(2048),
+                ssm_key_heads: get_qu("ssm.key_head_count").unwrap_or(16),
+                ssm_val_heads: get_qu("ssm.value_head_count").unwrap_or(32),
+                ssm_head_dim: get_qu("ssm.head_dim").unwrap_or(128),
+                ssm_conv_kernel: get_qu("ssm.conv_kernel").unwrap_or(4),
+                n_expert,
+                n_expert_used,
+                n_ff_exp,
+                n_ff_shared,
+                bos_token_id: get_qu("bos_token_id").unwrap_or(248044) as u32,
+                eos_token_id: get_qu("eos_token_id").unwrap_or(248044) as u32,
+                image_token_id: kv
+                    .get("qwen4_moe.image_token_id")
+                    .and_then(|v| v.as_i64())
+                    .map(|x| x as i32),
+                loop_start,
+                loop_end,
+                loop_passes,
+                loop_alpha,
+                loop_blend,
+                ple,
+                visits: qvisits,
+                num_linear_visits,
+                num_full_visits,
+            };
+
+            let swa_pattern: Vec<bool> = full_pattern.iter().map(|&f| !f).collect();
+            let (visits, fv, sv) = LoopModelGeometry::build_visits(
+                n_layers,
+                loop_start,
+                loop_end,
+                loop_passes,
+                &swa_pattern,
+            );
+            let compat_geom = LoopModelGeometry {
+                arch: ModelArch::Qwen4Moe,
+                model_name,
+                n_layers,
+                n_embd,
+                n_vocab,
+                unpadded_vocab: n_vocab,
+                n_head,
+                n_head_kv,
+                head_dim,
+                sliding_window: 0,
+                swa_pattern,
+                rel_len: 0,
+                rel_extent: 0,
+                conv_len: qg.ssm_conv_kernel,
+                attn_res_block_size: 0,
+                qk_clip: 0.0,
+                rel_clip: 0.0,
+                log_floor: 0.0,
+                log_alpha: 0.0,
+                rms_eps,
+                n_expert,
+                n_expert_used,
+                n_ff_exp,
+                expert_scale: 1.0,
+                gate_softcap: 0.0,
+                up_softcap: 0.0,
+                logit_softcap: 0.0,
+                loop_start,
+                loop_end,
+                loop_passes,
+                gate_rank: hc_lowrank,
+                context_length,
+                image_token_id: qg.image_token_id,
+                visits,
+                num_full_visits: fv,
+                num_swa_visits: sv,
+            };
+            (compat_geom, Some(qg), None, n_layers)
+        } else {
         let get_u = |suffix: &str| -> Result<usize> {
             let key = format!("inkling2.{suffix}");
             kv.get(&key)
@@ -258,6 +439,8 @@ impl BasaltContainer {
         } else {
             None
         };
+        (geometry, None, dflash2, n_layers)
+        };
 
         // Parse meta.tensors
         let mut tensors = BTreeMap::new();
@@ -341,6 +524,38 @@ impl BasaltContainer {
             .map(|(l, e)| e.ok_or_else(|| anyhow!("experts.layout missing layer {l}")))
             .collect::<Result<_>>()?;
 
+        let mut mtp_experts = Vec::new();
+        if let (Some(mtp_exp_sec), Some(mtp_lay_sec)) = (
+            sections.get("mtp/experts"),
+            sections.get("mtp/experts.layout"),
+        ) {
+            let mut mbuf = vec![0u8; mtp_lay_sec.bytes as usize];
+            file.read_exact_at(&mut mbuf, mtp_lay_sec.offset)?;
+            let mstr = String::from_utf8(mbuf).context("decoding mtp/experts.layout")?;
+            for line in mstr.lines() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    continue;
+                }
+                let parts: Vec<&str> = t.split_whitespace().collect();
+                if parts.len() >= 5 {
+                    let layer: usize = parts[0].parse()?;
+                    let gu_type: i32 = parts[1].parse()?;
+                    let d_type: i32 = parts[2].parse()?;
+                    let section_offset: u64 = parts[3].parse()?;
+                    let blob_bytes: u64 = parts[4].parse()?;
+                    mtp_experts.push(ExpertLayerSpec {
+                        layer,
+                        gu_type,
+                        d_type,
+                        section_offset,
+                        file_offset: mtp_exp_sec.offset + section_offset,
+                        blob_bytes,
+                    });
+                }
+            }
+        }
+
         let rsi_patch_tag = meta
             .pointer("/rsi_patch/tag")
             .and_then(|v| v.as_str())
@@ -352,9 +567,11 @@ impl BasaltContainer {
             file_bytes,
             sections,
             geometry,
+            qwen4_geometry,
             dflash2,
             tensors,
             experts,
+            mtp_experts,
             rsi_patch_tag,
         })
     }
@@ -410,11 +627,41 @@ impl BasaltContainer {
         Ok(digest == sec.sha256)
     }
 
+    pub fn mtp_expert_layer(&self, layer: usize) -> Option<&ExpertLayerSpec> {
+        self.mtp_experts.get(layer)
+    }
+
     pub fn read_exact_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<()> {
         self.file
             .read_exact_at(dst, file_offset)
             .with_context(|| format!("reading {} bytes at offset {file_offset}", dst.len()))
     }
+}
+
+#[inline]
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let frac = (bits & 0x03ff) as u32;
+    let f_bits = if exp == 0 {
+        if frac == 0 {
+            sign << 31
+        } else {
+            let mut m = frac;
+            let mut e = -14i32;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            (sign << 31) | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        (sign << 31) | (0xff << 23) | (frac << 13)
+    } else {
+        (sign << 31) | (((exp - 15 + 127) as u32) << 23) | (frac << 13)
+    };
+    f32::from_bits(f_bits)
 }
 
 impl ModelPack for BasaltContainer {
@@ -424,6 +671,10 @@ impl ModelPack for BasaltContainer {
 
     fn geometry(&self) -> &LoopModelGeometry {
         &self.geometry
+    }
+
+    fn qwen4_geometry(&self) -> Option<&Qwen4ModelGeometry> {
+        self.qwen4_geometry.as_ref()
     }
 
     fn dflash2_geometry(&self) -> Option<&Dflash2Geometry> {
@@ -472,6 +723,50 @@ impl ModelPack for BasaltContainer {
         self.read_exact_at(off, dst)
     }
 
+    fn read_ple_rows_q4_0(&self, row_ids: &[u64], dst_f32: &mut [f32]) -> Result<()> {
+        let qg = self
+            .qwen4_geometry
+            .as_ref()
+            .ok_or_else(|| anyhow!("not a qwen4_moe pack"))?;
+        let ple = qg
+            .ple
+            .as_ref()
+            .ok_or_else(|| anyhow!("pack has no offloaded 'ple' section"))?;
+        let dim = ple.dim; // 128
+        let row_bytes = ple.row_bytes; // 72
+        if dst_f32.len() != row_ids.len() * dim {
+            bail!(
+                "PLE dst_f32 len {} != {} * {}",
+                dst_f32.len(),
+                row_ids.len(),
+                dim
+            );
+        }
+        let mut raw = [0u8; 72];
+        for (i, &rid) in row_ids.iter().enumerate() {
+            if rid >= ple.total_rows {
+                bail!("PLE row_id {rid} >= total_rows {}", ple.total_rows);
+            }
+            let off = ple.file_offset + rid * (row_bytes as u64);
+            self.file.read_exact_at(&mut raw[..row_bytes], off)?;
+            let out = &mut dst_f32[i * dim..(i + 1) * dim];
+            // 4 blocks of 32 elements (18 bytes/block: f16 d + 16 packed nibble bytes)
+            for b in 0..(dim / 32) {
+                let blk = &raw[b * 18..(b + 1) * 18];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let base = b * 32;
+                for j in 0..16 {
+                    let byte = blk[2 + j];
+                    let lo = ((byte & 0x0f) as i32) - 8;
+                    let hi = ((byte >> 4) as i32) - 8;
+                    out[base + j] = (lo as f32) * d;
+                    out[base + j + 16] = (hi as f32) * d;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn tokenizer_assets(&self) -> Result<TokenizerAssets> {
         let tokenizer_json = String::from_utf8(self.read_section("tokenizer/tokenizer.json")?)?;
         let vocab_json = String::from_utf8(self.read_section("tokenizer/vocab.json")?)?;
@@ -482,12 +777,22 @@ impl ModelPack for BasaltContainer {
             .and_then(|b| String::from_utf8(b).ok());
         let chat_template_jinja =
             String::from_utf8(self.read_section("tokenizer/chat_template.jinja")?)?;
+        let tiktoken_model = self
+            .read_section("tokenizer/tiktoken.model")
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok());
+        let tokenizer_config_json = self
+            .read_section("tokenizer/tokenizer_config.json")
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok());
         Ok(TokenizerAssets {
             tokenizer_json,
             vocab_json,
             merges_txt,
             token_type_json,
             chat_template_jinja,
+            tiktoken_model,
+            tokenizer_config_json,
         })
     }
 }
@@ -546,5 +851,55 @@ mod tests {
         let mut norm0 = vec![0u8; 2304 * 4];
         pack.read_tensor_into("blk.0.attn_norm.weight", &mut norm0).unwrap();
         assert!(pack.dflash2_geometry().is_some());
+    }
+
+    #[test]
+    fn open_qwen4_looped_pack_and_verify_ple_and_sha256() {
+        let qwen_pack = "/home/jeffrey-watts/models/Qwen4-35B-A3B-Looped-Gen4-NVFP4-q8coda.basalt";
+        if !Path::new(qwen_pack).exists() {
+            return;
+        }
+        let pack = BasaltContainer::open(qwen_pack).expect("open Qwen4 BASALTMF v2 pack");
+        assert_eq!(pack.arch(), ModelArch::Qwen4Moe);
+        let qg = pack.qwen4_geometry().expect("qwen4_geometry");
+        assert_eq!(qg.n_layers, 40);
+        assert_eq!(qg.n_embd, 2048);
+        assert_eq!(qg.hc_count, 4);
+        assert_eq!(qg.hc_lowrank, 256);
+        assert_eq!(qg.n_expert, 256);
+        assert_eq!(qg.n_expert_used, 8);
+        assert_eq!(qg.n_ff_exp, 512);
+        assert_eq!(qg.loop_start, 16);
+        assert_eq!(qg.loop_end, 24);
+        assert_eq!(qg.loop_passes, 2);
+        assert!((qg.loop_alpha - 0.35).abs() < 1e-6);
+        assert_eq!(qg.visits.len(), 48);
+        assert_eq!(qg.num_linear_visits, 36);
+        assert_eq!(qg.num_full_visits, 12);
+
+        // Verify NVFP4 L0..35 & Q8_0 L36..39
+        assert_eq!(pack.expert_layer(0).unwrap().gu_type, 40);
+        assert_eq!(pack.expert_layer(0).unwrap().blob_bytes, 1_769_488);
+        assert_eq!(pack.expert_layer(36).unwrap().gu_type, 8);
+        assert_eq!(pack.expert_layer(36).unwrap().blob_bytes, 3_342_336);
+
+        // Verify SHA-256 on metadata, experts.layout, and tokenizer sections
+        for sec in ["meta", "experts.layout", "tokenizer/tiktoken.model", "tokenizer/tokenizer_config.json"] {
+            assert!(pack.verify_section_sha256(sec).unwrap(), "SHA-256 mismatch on {sec}");
+        }
+
+        // Verify offloaded PLE Q4_0 row read (16 rows = 2048 floats, 0 VRAM!)
+        let mut ple_vec = vec![0.0f32; 16 * 128];
+        let row_ids: [u64; 16] = [0, 1, 42, 1000, 123456, 999999, 5_000_000, 10_000_000,
+                                  25_000_000, 50_000_000, 75_000_000, 100_000_000,
+                                  120_000_000, 140_000_000, 155_000_000, 160_003_583];
+        pack.read_ple_rows_q4_0(&row_ids, &mut ple_vec).unwrap();
+        assert!(ple_vec.iter().all(|v| v.is_finite()));
+        assert!(ple_vec.iter().any(|&v| v.abs() > 1e-5));
+
+        // Verify tokenizer loads cleanly from pack sections
+        let assets = pack.tokenizer_assets().unwrap();
+        let tok = crate::Qwen4Tokenizer::from_assets(&assets).unwrap();
+        assert_eq!(tok.vocab_size(), 248_320);
     }
 }
