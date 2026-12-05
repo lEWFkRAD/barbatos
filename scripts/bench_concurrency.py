@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Concurrency scaling benchmark (c=1, 2, 4, 8, 16) for Kiln staging server."""
+"""Concurrency scaling benchmark (c=1, 2, 4, 8, 16) for Barbatos staging server."""
 
 import argparse
 import asyncio
@@ -135,9 +135,9 @@ def main():
     print(f"{'Conc':>4} | {'OK/Tot':>7} | {'TotTok':>6} | {'Agg tok/s':>10} | {'Req tok/s':>10} | {'TTFT p50':>9} | {'TTFT p95':>9} | {'Wall s':>6} | Notes")
     print("-" * 114)
     for c in levels:
-        st0 = get_status(args.url)["kiln"]["perf"]
+        st0 = get_status(args.url)["barbatos"]["perf"]
         r = run_level(args.url, c, args.max_tokens)
-        st1 = get_status(args.url)["kiln"]["perf"]
+        st1 = get_status(args.url)["barbatos"]["perf"]
         d_blk = st1.get("dflash2_blocks", 0) - st0.get("dflash2_blocks", 0)
         d_acc = st1.get("dflash2_accepted_tokens", 0) - st0.get("dflash2_accepted_tokens", 0)
         d_bsteps = st1.get("continuous_batch_steps", 0) - st0.get("continuous_batch_steps", 0)

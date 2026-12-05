@@ -1,5 +1,5 @@
-#include "kiln_cuda.h"
-#include "kiln_pdl.cuh"
+#include "barbatos_cuda.h"
+#include "barbatos_pdl.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
@@ -71,7 +71,7 @@ __global__ void __launch_bounds__(32) moe_route_sigmoid_kernel(
     float score[8];
     float biased[8];
     int n_local = 0;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     for (int e = lane; e < n_expert; e += 32) {
         float p = sigmoidf_(logits[(size_t)r * n_expert + e]);
         score[n_local] = p;
@@ -119,7 +119,7 @@ __global__ void __launch_bounds__(32) moe_route_sigmoid_kernel(
             wsum += cur_sc;
         }
     }
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
         float norm = wsum > 1e-12f ? (weight_scale / wsum) : 0.0f;
         for (int j = 0; j < k; ++j) {
@@ -143,7 +143,7 @@ __global__ void __launch_bounds__(32) moe_route_softmax_kernel(
     float vals[8];
     int n_local = 0;
     float lmax = -INFINITY;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     for (int e = lane; e < n_expert; e += 32) {
         float v = logits[(size_t)r * n_expert + e];
         vals[n_local++] = v;
@@ -196,7 +196,7 @@ __global__ void __launch_bounds__(32) moe_route_softmax_kernel(
             wsum += cur_val;
         }
     }
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
         const float inv = (wsum > 1e-20f) ? (1.0f / wsum) : 0.0f;
         for (int j = 0; j < k; ++j) {
@@ -229,7 +229,7 @@ __device__ __forceinline__ float warp_dot_nvfp4_fast(
             w0 = qp[0];
             w1 = qp[1];
         }
-        if (b0 == 0) kiln_pdl_wait();
+        if (b0 == 0) barbatos_pdl_wait();
         if (b < n_blocks) {
             const float4* x4 = reinterpret_cast<const float4*>(sx + (b << 6) + (s << 4));
             const float4 x0 = __ldg(&x4[0]); // xp[0..3]
@@ -366,7 +366,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_swiglu_nvfp4_kernel(
 
     const int row = pair / k;
     const float* x = x_f32 + (size_t)row * n_embd;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     const int exp_id = expert_ids[pair];
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(expert_ptrs[exp_id]);
 
@@ -382,7 +382,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_swiglu_nvfp4_kernel(
         x, n_embd, lane, g_raw, u_raw
     );
 
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
         float g_val = g_raw * tail[0];
         float u_val = u_raw * tail[1];
@@ -425,7 +425,7 @@ __global__ void __launch_bounds__(128) moe_down_sum_nvfp4_kernel(
     const float* tail = reinterpret_cast<const float*>(blob + tail_off);
     const float* hs = h_in + (size_t)pair * n_ff;
     float d_val = warp_dot_nvfp4_fast(blob + down_off + (size_t)c * d_row_bytes, hs, n_ff, lane) * tail[2];
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
         atomicAdd(&out_f32[(size_t)row * n_embd + c], w * d_val);
     }
@@ -452,7 +452,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_swiglu_q8_preq_kernel(
     const int row = pair / k;
     const int n_blocks = n_embd >> 5;
     const SmemQ8_1* xq = x_q8_1 + (size_t)row * n_blocks;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     const int exp_id = expert_ids[pair];
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(expert_ptrs[exp_id]);
     const size_t row_bytes = (size_t)n_blocks * 34;
@@ -484,7 +484,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_swiglu_q8_preq_kernel(
     }
     float g_val = warp_sum(acc_g);
     float u_val = warp_sum(acc_u);
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
         float g_act = (gate_softcap > 0.0f)
             ? (gate_softcap * tanhf(g_val / gate_softcap) * sigmoidf_(g_val))
@@ -538,7 +538,7 @@ __global__ void __launch_bounds__(128) moe_down_sum_q8_preq_kernel(
             const uint16_t* qp16 = reinterpret_cast<const uint16_t*>(blk + 2 + sub_w * 4);
             w4 = (int32_t)((uint32_t)qp16[0] | ((uint32_t)qp16[1] << 16));
         }
-        if (b0 == 0) kiln_pdl_wait();
+        if (b0 == 0) barbatos_pdl_wait();
         if (b < n_blocks) {
             const int32_t x4 = __ldg(&hq[b].qs[sub_w]);
             const float dx = __ldg(&hq[b].d);
@@ -546,7 +546,7 @@ __global__ void __launch_bounds__(128) moe_down_sum_q8_preq_kernel(
         }
     }
     float d_val = warp_sum(acc);
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
         atomicAdd(&out_f32[(size_t)row * n_embd + c], w * d_val);
     }
@@ -715,7 +715,7 @@ __global__ void __launch_bounds__(256) moe_group_experts_kernel(
     __shared__ int32_t s_ng;
     const int tid = threadIdx.x;
     if (tid == 0) s_ng = 0;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     for (int p = tid; p < total_pairs; p += 256) {
         s_ids[p] = expert_ids[p];
     }
@@ -747,7 +747,7 @@ __global__ void __launch_bounds__(256) moe_group_experts_kernel(
         }
     }
     __syncthreads();
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (tid == 0) meta->n_groups = s_ng < 320 ? s_ng : 320;
 }
 
@@ -766,7 +766,7 @@ __global__ void __launch_bounds__(256) moe_prep_nvfp4_grouped_kernel(
 ) {
     const int bx = blockIdx.x;
     const int tid = threadIdx.x;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     if (bx == rows) {
         __shared__ int32_t s_ids[512];
         __shared__ int32_t s_ng;
@@ -803,7 +803,7 @@ __global__ void __launch_bounds__(256) moe_prep_nvfp4_grouped_kernel(
             }
         }
         __syncthreads();
-        kiln_pdl_launch_dependents();
+        barbatos_pdl_launch_dependents();
         if (tid == 0) meta->n_groups = s_ng < 320 ? s_ng : 320;
         return;
     }
@@ -820,7 +820,7 @@ __global__ void __launch_bounds__(256) moe_prep_nvfp4_grouped_kernel(
         const int base = (b << 6) + (s << 4) + u;
         dr[idx] = __floats2half2_rn(sr[base], sr[base + 8]);
     }
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     float4* o4 = reinterpret_cast<float4*>(out_f32 + (size_t)bx * dim);
     const int n4 = dim >> 2;
     const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -844,7 +844,7 @@ __global__ void __launch_bounds__(256) moe_prep_q8_grouped_kernel(
 ) {
     const int bx = blockIdx.x;
     const int tid = threadIdx.x;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     if (bx == rows) {
         __shared__ int32_t s_ids[512];
         __shared__ int32_t s_ng;
@@ -881,7 +881,7 @@ __global__ void __launch_bounds__(256) moe_prep_q8_grouped_kernel(
             }
         }
         __syncthreads();
-        kiln_pdl_launch_dependents();
+        barbatos_pdl_launch_dependents();
         if (tid == 0) meta->n_groups = s_ng < 320 ? s_ng : 320;
         return;
     }
@@ -906,7 +906,7 @@ __global__ void __launch_bounds__(256) moe_prep_q8_grouped_kernel(
         }
         if (lane == 0) dst[b].d = d;
     }
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     float4* o4 = reinterpret_cast<float4*>(out_f32 + (size_t)bx * dim);
     const int n4 = dim >> 2;
     const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -973,7 +973,7 @@ __device__ __forceinline__ void nvfp4_dot_row_grouped(
             f6 = fp4x2_to_half2((uint8_t)(w1 >> 16));
             f7 = fp4x2_to_half2((uint8_t)(w1 >> 24));
         }
-        if (b0 == 0) kiln_pdl_wait();
+        if (b0 == 0) barbatos_pdl_wait();
         if (b < n_blocks) {
             const int x_off = b * 32 + s * 8;
 #pragma unroll
@@ -1088,7 +1088,7 @@ __device__ __forceinline__ void nvfp4_gu_epilogue_h2(
         }
     }
     __syncthreads();
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (is_hi && lane == 0) {
 #pragma unroll
         for (int i = 0; i < CNT; ++i) {
@@ -1111,7 +1111,7 @@ __global__ void __launch_bounds__(256) moe_gate_up_swiglu_nvfp4_grouped_kernel(
     float up_softcap
 ) {
     const int g = blockIdx.y;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     if (g >= meta->n_groups) return;
 
     __shared__ int32_t s_pairs[8];
@@ -1176,7 +1176,7 @@ __device__ __forceinline__ void nvfp4_down_epilogue(
 ) {
     float acc[CNT];
     nvfp4_dot_row_grouped<CNT>(d_row, h_h2, s_pairs, n_blocks, row_h2_stride, lane, acc);
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
 #pragma unroll
         for (int i = 0; i < CNT; ++i) {
@@ -1258,7 +1258,7 @@ __device__ __forceinline__ void q8_dot_row_grouped(
             const uint16_t* qp16 = reinterpret_cast<const uint16_t*>(blk + 2 + sub_w * 4);
             w4 = (int32_t)((uint32_t)qp16[0] | ((uint32_t)qp16[1] << 16));
         }
-        if (b0 == 0) kiln_pdl_wait();
+        if (b0 == 0) barbatos_pdl_wait();
         if (b < n_blocks) {
 #pragma unroll
             for (int i = 0; i < CNT; ++i) {
@@ -1291,7 +1291,7 @@ __device__ __forceinline__ void q8_gu_epilogue(
     float ag[CNT], au[CNT];
     q8_dot_row_grouped<CNT>(gr, x_q8_1, s_rows, n_blocks, lane, ag);
     q8_dot_row_grouped<CNT>(ur, x_q8_1, s_rows, n_blocks, lane, au);
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
 #pragma unroll
         for (int i = 0; i < CNT; ++i) {
@@ -1320,7 +1320,7 @@ __global__ void __launch_bounds__(128) moe_gate_up_swiglu_q8_grouped_kernel(
     float up_softcap
 ) {
     const int g = blockIdx.y;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     if (g >= meta->n_groups) return;
 
     __shared__ int32_t s_pairs[8];
@@ -1373,7 +1373,7 @@ __device__ __forceinline__ void q8_down_epilogue(
 ) {
     float acc[CNT];
     q8_dot_row_grouped<CNT>(dr, h_q8_1, s_pairs, n_blocks, lane, acc);
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
 #pragma unroll
         for (int i = 0; i < CNT; ++i) {
@@ -2268,7 +2268,7 @@ __global__ void __launch_bounds__(256) moe_down_sum_q8_mma_kernel(
 
 extern "C" {
 
-int32_t kiln_moe_route_sigmoid(
+int32_t barbatos_moe_route_sigmoid(
     const float* logits,
     const float* bias,
     int32_t* out_ids,
@@ -2280,11 +2280,11 @@ int32_t kiln_moe_route_sigmoid(
     void* stream
 ) {
     if (rows <= 0) return 0;
-    return (int32_t)kiln_launch_pdl(moe_route_sigmoid_kernel, dim3(rows), dim3(32), 0, stream,
+    return (int32_t)barbatos_launch_pdl(moe_route_sigmoid_kernel, dim3(rows), dim3(32), 0, stream,
         logits, bias, out_ids, out_weights, n_expert, k, weight_scale);
 }
 
-int32_t kiln_moe_route_softmax(
+int32_t barbatos_moe_route_softmax(
     const float* logits,
     int32_t* out_ids,
     float* out_weights,
@@ -2294,11 +2294,11 @@ int32_t kiln_moe_route_softmax(
     void* stream
 ) {
     if (rows <= 0) return 0;
-    return (int32_t)kiln_launch_pdl(moe_route_softmax_kernel, dim3(rows), dim3(32), 0, stream,
+    return (int32_t)barbatos_launch_pdl(moe_route_softmax_kernel, dim3(rows), dim3(32), 0, stream,
         logits, out_ids, out_weights, n_expert, k);
 }
 
-int32_t kiln_moe_forward_overlay(
+int32_t barbatos_moe_forward_overlay(
     const float* x_f32,
     const int32_t* expert_ids,
     const float* expert_weights,
@@ -2360,29 +2360,29 @@ int32_t kiln_moe_forward_overlay(
             const int32_t total_pairs = rows * k;
             const int32_t max_groups = total_pairs < (256 + total_pairs / 8) ? (total_pairs < 320 ? total_pairs : 320) : 320;
 
-            cudaError_t err = kiln_launch_pdl(moe_prep_nvfp4_grouped_kernel, dim3(rows + 1), dim3(256), 0, stream,
+            cudaError_t err = barbatos_launch_pdl(moe_prep_nvfp4_grouped_kernel, dim3(rows + 1), dim3(256), 0, stream,
                 x_f32, x_h2, out_f32, expert_ids, rows, n_embd, total_pairs, meta);
             if (err != cudaSuccess) return (int32_t)err;
 
             dim3 g1(n_ff / 8, max_groups);
-            err = kiln_launch_pdl(moe_gate_up_swiglu_nvfp4_grouped_kernel, g1, dim3(256), 0, stream,
+            err = barbatos_launch_pdl(moe_gate_up_swiglu_nvfp4_grouped_kernel, g1, dim3(256), 0, stream,
                 x_h2, meta, expert_ptrs, h_h2, n_embd, n_ff, k, gate_softcap, up_softcap);
             if (err != cudaSuccess) return (int32_t)err;
 
             dim3 g2((n_embd + 3) / 4, max_groups);
-            return (int32_t)kiln_launch_pdl(moe_down_sum_nvfp4_grouped_kernel, g2, dim3(128), 0, stream,
+            return (int32_t)barbatos_launch_pdl(moe_down_sum_nvfp4_grouped_kernel, g2, dim3(128), 0, stream,
                 h_h2, meta, expert_weights, expert_ptrs, out_f32, n_embd, n_ff, k);
         }
         cudaError_t err = cudaMemsetAsync(out_f32, 0, (size_t)rows * n_embd * sizeof(float), (cudaStream_t)stream);
         if (err != cudaSuccess) return (int32_t)err;
         dim3 g1((n_ff + 3) / 4, rows * k);
-        err = kiln_launch_pdl(moe_gate_up_swiglu_nvfp4_kernel, g1, dim3(128), 0, stream,
+        err = barbatos_launch_pdl(moe_gate_up_swiglu_nvfp4_kernel, g1, dim3(128), 0, stream,
             x_f32, expert_ids, expert_ptrs, scratch_gu,
             n_embd, n_ff, k, gate_softcap, up_softcap);
         if (err != cudaSuccess) return (int32_t)err;
 
         dim3 g2((n_embd + 3) / 4, rows * k);
-        return (int32_t)kiln_launch_pdl(moe_down_sum_nvfp4_kernel, g2, dim3(128), 0, stream,
+        return (int32_t)barbatos_launch_pdl(moe_down_sum_nvfp4_kernel, g2, dim3(128), 0, stream,
             scratch_gu, expert_ids, expert_weights, expert_ptrs, out_f32,
             n_embd, n_ff, k);
     }
@@ -2397,27 +2397,27 @@ int32_t kiln_moe_forward_overlay(
             auto* meta = reinterpret_cast<MoeGroupMeta*>(static_cast<uint8_t*>(scratch_q8_1) + q8_off);
             const int32_t max_groups = total_pairs < (256 + total_pairs / 8) ? (total_pairs < 320 ? total_pairs : 320) : 320;
 
-            cudaError_t err = kiln_launch_pdl(moe_prep_q8_grouped_kernel, dim3(rows + 1), dim3(256), 0, stream,
+            cudaError_t err = barbatos_launch_pdl(moe_prep_q8_grouped_kernel, dim3(rows + 1), dim3(256), 0, stream,
                 x_f32, (SmemQ8_1*)scratch_q8_1, out_f32, expert_ids, rows, n_embd, total_pairs, meta);
             if (err != cudaSuccess) return (int32_t)err;
 
             dim3 g1((n_ff + 3) / 4, max_groups);
-            err = kiln_launch_pdl(moe_gate_up_swiglu_q8_grouped_kernel, g1, dim3(128), 0, stream,
+            err = barbatos_launch_pdl(moe_gate_up_swiglu_q8_grouped_kernel, g1, dim3(128), 0, stream,
                 (const SmemQ8_1*)scratch_q8_1, meta, expert_ptrs, scratch_gu,
                 n_embd, n_ff, k, gate_softcap, up_softcap);
             if (err != cudaSuccess) return (int32_t)err;
 
-            int32_t qerr = kiln_quantize_q8_1_f32(scratch_gu, scratch_q8_1, total_pairs, n_ff, stream);
+            int32_t qerr = barbatos_quantize_q8_1_f32(scratch_gu, scratch_q8_1, total_pairs, n_ff, stream);
             if (qerr != 0) return qerr;
             dim3 g2((n_embd + 3) / 4, max_groups);
-            return (int32_t)kiln_launch_pdl(moe_down_sum_q8_grouped_kernel, g2, dim3(128), 0, stream,
+            return (int32_t)barbatos_launch_pdl(moe_down_sum_q8_grouped_kernel, g2, dim3(128), 0, stream,
                 (const SmemQ8_1*)scratch_q8_1, meta, expert_weights, expert_ptrs, out_f32,
                 n_embd, n_ff, k);
         }
 
         cudaError_t err = cudaMemsetAsync(out_f32, 0, (size_t)rows * n_embd * sizeof(float), (cudaStream_t)stream);
         if (err != cudaSuccess) return (int32_t)err;
-        int32_t qerr = kiln_quantize_q8_1_f32(x_f32, scratch_q8_1, rows, n_embd, stream);
+        int32_t qerr = barbatos_quantize_q8_1_f32(x_f32, scratch_q8_1, rows, n_embd, stream);
         if (qerr != 0) return qerr;
         const size_t q8_aux_off = (rows <= 512) ? (8u * 1024u * 1024u)
             : (rows <= 1024) ? (16u * 1024u * 1024u)
@@ -2439,7 +2439,7 @@ int32_t kiln_moe_forward_overlay(
             err = cudaGetLastError();
             if (err != cudaSuccess) return (int32_t)err;
 
-            qerr = kiln_quantize_q8_1_f32(scratch_gu, scratch_q8_1, total_pairs, n_ff, stream);
+            qerr = barbatos_quantize_q8_1_f32(scratch_gu, scratch_q8_1, total_pairs, n_ff, stream);
             if (qerr != 0) return qerr;
             dim3 g2((n_embd + 127) / 128, max_tiles);
             moe_down_sum_q8_mma_kernel<<<g2, 256, 0, (cudaStream_t)stream>>>(
@@ -2448,15 +2448,15 @@ int32_t kiln_moe_forward_overlay(
             return (int32_t)cudaGetLastError();
         }
         dim3 g1((n_ff + 3) / 4, rows * k);
-        err = kiln_launch_pdl(moe_gate_up_swiglu_q8_preq_kernel, g1, dim3(128), 0, stream,
+        err = barbatos_launch_pdl(moe_gate_up_swiglu_q8_preq_kernel, g1, dim3(128), 0, stream,
             (const SmemQ8_1*)scratch_q8_1, expert_ids, expert_ptrs, scratch_gu,
             n_embd, n_ff, k, gate_softcap, up_softcap);
         if (err != cudaSuccess) return (int32_t)err;
 
-        qerr = kiln_quantize_q8_1_f32(scratch_gu, scratch_q8_1, rows * k, n_ff, stream);
+        qerr = barbatos_quantize_q8_1_f32(scratch_gu, scratch_q8_1, rows * k, n_ff, stream);
         if (qerr != 0) return qerr;
         dim3 g2((n_embd + 3) / 4, rows * k);
-        return (int32_t)kiln_launch_pdl(moe_down_sum_q8_preq_kernel, g2, dim3(128), 0, stream,
+        return (int32_t)barbatos_launch_pdl(moe_down_sum_q8_preq_kernel, g2, dim3(128), 0, stream,
             (const SmemQ8_1*)scratch_q8_1, expert_ids, expert_weights, expert_ptrs, out_f32,
             n_embd, n_ff, k);
     }

@@ -1,5 +1,5 @@
-#include "kiln_cuda.h"
-#include "kiln_pdl.cuh"
+#include "barbatos_cuda.h"
+#include "barbatos_pdl.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -85,7 +85,7 @@ __global__ void rmsnorm_f32_kernel(
 
     const int n4 = dim >> 2;
     const float4* s4 = reinterpret_cast<const float4*>(src);
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     float ss = 0.0f;
     for (int i = tid; i < n4; i += blockDim.x) {
         float4 v = s4[i];
@@ -103,7 +103,7 @@ __global__ void rmsnorm_f32_kernel(
     __syncthreads();
     const float inv = red[0];
     float4* d4 = reinterpret_cast<float4*>(dst);
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (w) {
         const float4* w4 = reinterpret_cast<const float4*>(w);
         for (int i = tid; i < n4; i += blockDim.x) {
@@ -132,10 +132,10 @@ __global__ void quantize_q8_1_f32_kernel(
     const int n_blocks = in_dim >> 5;
     const float* x_row = x + (size_t)r * in_dim;
     SmemQ8_1* dst = x_q8_1 + (size_t)r * n_blocks;
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
 
     for (int b = warp; b < n_blocks; b += n_warps) {
-        if (b + n_warps >= n_blocks) kiln_pdl_launch_dependents();
+        if (b + n_warps >= n_blocks) barbatos_pdl_launch_dependents();
         float v = x_row[(b << 5) + lane];
         float amax = warp_max(fabsf(v));
         float d = amax / 127.0f;
@@ -175,7 +175,7 @@ __device__ __forceinline__ float warp_dot_q8_0_soa(
             *reinterpret_cast<uint16_t*>(&dh) = d_bits;
             dw = __half2float(dh);
         }
-        if (b0 == 0) kiln_pdl_wait();
+        if (b0 == 0) barbatos_pdl_wait();
         if (b < n_blocks) {
             const int4 x16 = __ldg(reinterpret_cast<const int4*>(&xq[b].qs[half_b * 4]));
             const float dx = __ldg(&xq[b].d);
@@ -216,7 +216,7 @@ __device__ __forceinline__ void warp_dot_q8_0_soa_tile4(
             *reinterpret_cast<uint16_t*>(&dh) = w_ds_row[b];
             dw = __half2float(dh);
         }
-        if (b0 == 0) kiln_pdl_wait();
+        if (b0 == 0) barbatos_pdl_wait();
         if (b < n_blocks) {
 #pragma unroll
             for (int ri = 0; ri < 4; ++ri) {
@@ -262,7 +262,7 @@ __global__ void __launch_bounds__(64) q8_0_soa_gemm_preq_tile4_kernel(
         ds_base + (size_t)o * n_blocks,
         x_q8_1, r0, rows, n_blocks, lane, acc
     );
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
         const int r_cnt = min(4, rows - r0);
         for (int ri = 0; ri < r_cnt; ++ri) {
@@ -308,7 +308,7 @@ __global__ void __launch_bounds__(128) q8_0_soa_gemm_q6_preq_tile4_kernel(
         ds_base + (size_t)local_o * n_blocks,
         x_q8_1, r0, rows, n_blocks, lane, acc
     );
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
         const int r_cnt = min(4, rows - r0);
         for (int ri = 0; ri < r_cnt; ++ri) {
@@ -345,7 +345,7 @@ __device__ __forceinline__ void warp_dot_q8_0_soa_tile8(
             *reinterpret_cast<uint16_t*>(&dh) = w_ds_row[b];
             dw = __half2float(dh);
         }
-        if (b0 == 0) kiln_pdl_wait();
+        if (b0 == 0) barbatos_pdl_wait();
         if (b < n_blocks) {
 #pragma unroll
             for (int ri = 0; ri < 8; ++ri) {
@@ -391,7 +391,7 @@ __global__ void __launch_bounds__(64) q8_0_soa_gemm_preq_tile8_kernel(
         ds_base + (size_t)o * n_blocks,
         x_q8_1, r0, rows, n_blocks, lane, acc
     );
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
         const int r_cnt = min(8, rows - r0);
         for (int ri = 0; ri < r_cnt; ++ri) {
@@ -437,7 +437,7 @@ __global__ void __launch_bounds__(128) q8_0_soa_gemm_q6_preq_tile8_kernel(
         ds_base + (size_t)local_o * n_blocks,
         x_q8_1, r0, rows, n_blocks, lane, acc
     );
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
         const int r_cnt = min(8, rows - r0);
         for (int ri = 0; ri < r_cnt; ++ri) {
@@ -471,7 +471,7 @@ __global__ void __launch_bounds__(64) q8_0_soa_swiglu_preq_tile8_kernel(
     float ag[8], au[8];
     warp_dot_q8_0_soa_tile8(g_qs, g_ds, x_q8_1, r0, rows, n_blocks, lane, ag);
     warp_dot_q8_0_soa_tile8(u_qs, u_ds, x_q8_1, r0, rows, n_blocks, lane, au);
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
         const int r_cnt = min(8, rows - r0);
         for (int ri = 0; ri < r_cnt; ++ri) {
@@ -528,7 +528,7 @@ __device__ __forceinline__ void mma_q8_0_soa_kslice(
         *reinterpret_cast<uint16_t*>(&h1) = v_m1 ? wd_m1[b] : 0;
         const float dw0 = __half2float(h0);
         const float dw1 = __half2float(h1);
-        if (b == b_start) kiln_pdl_wait();
+        if (b == b_start) barbatos_pdl_wait();
 
 #pragma unroll
         for (int nt = 0; nt < N_TILES; ++nt) {
@@ -587,7 +587,7 @@ __device__ __forceinline__ void mma_splitk_merge_store(
         }
     }
     __syncthreads();
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (warp == 0) {
         const int row_m0 = m0 + grp;
         const int row_m1 = m0 + grp + 8;
@@ -661,7 +661,7 @@ __global__ void __launch_bounds__(SPLIT_K * 32) q8_0_soa_swiglu_preq_mma_kernel(
         }
     }
     __syncthreads();
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (warp == 0) {
         const int row_m0 = m0 + grp;
         const int row_m1 = m0 + grp + 8;
@@ -1012,7 +1012,7 @@ __global__ void __launch_bounds__(64) q8_0_soa_gemm_preq_kernel(
         n_blocks,
         lane
     );
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
         out[(size_t)r * out_dim + o] = acc;
     }
@@ -1063,7 +1063,7 @@ __global__ void __launch_bounds__(128) q8_0_soa_gemm_q6_preq_kernel(
         n_blocks,
         lane
     );
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
         dst_base[(size_t)r * d_cur + local_o] = acc;
     }
@@ -1266,7 +1266,7 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_vec_kernel(
             float2 f1 = __bfloat1622float2(b1);
             float2 f2 = __bfloat1622float2(b2);
             float2 f3 = __bfloat1622float2(b3);
-            if (i == lane) kiln_pdl_wait();
+            if (i == lane) barbatos_pdl_wait();
             const float4 x0 = __ldg(&xv[i * 2]);
             const float4 x1 = __ldg(&xv[i * 2 + 1]);
             acc = fmaf(f0.x, x0.x, acc);
@@ -1279,7 +1279,7 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_vec_kernel(
             acc = fmaf(f3.y, x1.w, acc);
         }
     } else {
-        kiln_pdl_wait();
+        barbatos_pdl_wait();
         for (int c = lane; c < in_dim; c += 32) {
             __nv_bfloat16 b;
             *reinterpret_cast<uint16_t*>(&b) = w_row[c];
@@ -1288,7 +1288,7 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_vec_kernel(
     }
 
     acc = warp_sum(acc);
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
         out[(size_t)r * out_dim + o] = acc;
     }
@@ -1330,7 +1330,7 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_tilek_kernel(
         const float2 f1 = __bfloat1622float2(b1);
         const float2 f2 = __bfloat1622float2(b2);
         const float2 f3 = __bfloat1622float2(b3);
-        if (i == lane) kiln_pdl_wait();
+        if (i == lane) barbatos_pdl_wait();
 #pragma unroll
         for (int ri = 0; ri < K_ROWS; ++ri) {
             if (ri < r_cnt) {
@@ -1355,7 +1355,7 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_tilek_kernel(
     for (int ri = 0; ri < K_ROWS; ++ri) {
         if (ri < r_cnt) acc[ri] = warp_sum(acc[ri]);
     }
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
 #pragma unroll
         for (int ri = 0; ri < K_ROWS; ++ri) {
@@ -1400,7 +1400,7 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_tile8_kernel(
         const float2 f1 = __bfloat1622float2(b1);
         const float2 f2 = __bfloat1622float2(b2);
         const float2 f3 = __bfloat1622float2(b3);
-        if (i == lane) kiln_pdl_wait();
+        if (i == lane) barbatos_pdl_wait();
 #pragma unroll
         for (int ri = 0; ri < 8; ++ri) {
             if (ri < r_cnt) {
@@ -1425,7 +1425,7 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_tile8_kernel(
     for (int ri = 0; ri < 8; ++ri) {
         if (ri < r_cnt) acc[ri] = warp_sum(acc[ri]);
     }
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (lane == 0) {
         for (int ri = 0; ri < r_cnt; ++ri) {
             out[(size_t)(r0 + ri) * out_dim + o] = acc[ri];
@@ -1457,7 +1457,7 @@ __global__ void __launch_bounds__(128) f32_gemm_vec_kernel(
         const int n4 = in_dim >> 2;
         for (int i = tid; i < n4; i += 128) {
             float4 wv = w4[i];
-            if (i == tid) kiln_pdl_wait();
+            if (i == tid) barbatos_pdl_wait();
             float4 xv = __ldg(&x4[i]);
             acc = fmaf(wv.x, xv.x, acc);
             acc = fmaf(wv.y, xv.y, acc);
@@ -1465,14 +1465,14 @@ __global__ void __launch_bounds__(128) f32_gemm_vec_kernel(
             acc = fmaf(wv.w, xv.w, acc);
         }
     } else {
-        kiln_pdl_wait();
+        barbatos_pdl_wait();
         for (int c = tid; c < in_dim; c += 128) acc = fmaf(w_row[c], __ldg(&xp[c]), acc);
     }
     acc = warp_sum(acc);
     __shared__ float sm[4];
     if (lane == 0) sm[warp] = acc;
     __syncthreads();
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (tid == 0) {
         out[(size_t)r * out_dim + o] = sm[0] + sm[1] + sm[2] + sm[3];
     }
@@ -1501,7 +1501,7 @@ __global__ void __launch_bounds__(128) f32_gemm_tile4_kernel(
 
     for (int i = tid; i < n4; i += 128) {
         const float4 wv = w4[i];
-        if (i == tid) kiln_pdl_wait();
+        if (i == tid) barbatos_pdl_wait();
 #pragma unroll
         for (int ri = 0; ri < 4; ++ri) {
             if (ri < r_cnt) {
@@ -1520,7 +1520,7 @@ __global__ void __launch_bounds__(128) f32_gemm_tile4_kernel(
         }
     }
     __syncthreads();
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     if (tid < r_cnt) {
         out[(size_t)(r0 + tid) * out_dim + o] = sm[tid][0] + sm[tid][1] + sm[tid][2] + sm[tid][3];
     }
@@ -1691,7 +1691,7 @@ __global__ void __launch_bounds__(128) q8_0_aos_preq_mma_kernel(
         acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
     }
 
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     for (int b = 0; b < n_blocks; ++b) {
         const uint8_t* blk0 = w0 + (size_t)b * 34;
         const uint8_t* blk1 = w1 + (size_t)b * 34;
@@ -1735,7 +1735,7 @@ __global__ void __launch_bounds__(128) q8_0_aos_preq_mma_kernel(
         }
     }
 
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
 #pragma unroll
     for (int nt = 0; nt < N_TILES; ++nt) {
         const int rn0 = r0 + nt * 8 + tg * 2;
@@ -1789,7 +1789,7 @@ __global__ void __launch_bounds__(128) bf16_gemm_tile64_mma_kernel(
         }
     }
 
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
     for (int k0 = 0; k0 < in_dim; k0 += 32) {
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
@@ -1851,7 +1851,7 @@ __global__ void __launch_bounds__(128) bf16_gemm_tile64_mma_kernel(
         __syncthreads();
     }
 
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
         const int om0 = m0 + wm_base + mt * 16 + grp;
@@ -1874,7 +1874,7 @@ __global__ void __launch_bounds__(128) bf16_gemm_tile64_mma_kernel(
 
 extern "C" {
 
-int32_t kiln_embed_rmsnorm_bf16(
+int32_t barbatos_embed_rmsnorm_bf16(
     const uint16_t* embed_bf16,
     const float* norm_w,
     const int32_t* token_ids,
@@ -1890,7 +1890,7 @@ int32_t kiln_embed_rmsnorm_bf16(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_rmsnorm_f32(
+int32_t barbatos_rmsnorm_f32(
     const float* x,
     const float* w,
     float* out,
@@ -1900,10 +1900,10 @@ int32_t kiln_rmsnorm_f32(
     void* stream
 ) {
     if (rows <= 0) return 0;
-    return (int32_t)kiln_launch_pdl(rmsnorm_f32_kernel, dim3(rows), dim3(256), 0, stream, x, w, out, dim, eps);
+    return (int32_t)barbatos_launch_pdl(rmsnorm_f32_kernel, dim3(rows), dim3(256), 0, stream, x, w, out, dim, eps);
 }
 
-int32_t kiln_q8_0_gemm_f32(
+int32_t barbatos_q8_0_gemm_f32(
     const void* w_q8_0,
     const float* x_f32,
     float* out_f32,
@@ -1919,7 +1919,7 @@ int32_t kiln_q8_0_gemm_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_quantize_q8_1_f32(
+int32_t barbatos_quantize_q8_1_f32(
     const float* x_f32,
     void* x_q8_1,
     int32_t rows,
@@ -1927,11 +1927,11 @@ int32_t kiln_quantize_q8_1_f32(
     void* stream
 ) {
     if (rows <= 0 || in_dim <= 0) return 0;
-    return (int32_t)kiln_launch_pdl(quantize_q8_1_f32_kernel, dim3(rows), dim3(256), 0, stream,
+    return (int32_t)barbatos_launch_pdl(quantize_q8_1_f32_kernel, dim3(rows), dim3(256), 0, stream,
         x_f32, (SmemQ8_1*)x_q8_1, in_dim);
 }
 
-int32_t kiln_q8_0_soa_gemm_preq_f32(
+int32_t barbatos_q8_0_soa_gemm_preq_f32(
     const void* w_q8_soa,
     const void* x_q8_1,
     float* out_f32,
@@ -1951,29 +1951,29 @@ int32_t kiln_q8_0_soa_gemm_preq_f32(
         const int32_t n_tiles = (out_dim + 15) / 16;
         dim3 grid(n_tiles, (rows + 15) / 16);
         if (n_tiles < 200) {
-            return (int32_t)kiln_launch_pdl(q8_0_soa_gemm_preq_mma_kernel<2, 4>, grid, dim3(128), 0, stream,
+            return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_kernel<2, 4>, grid, dim3(128), 0, stream,
                 (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
         } else {
-            return (int32_t)kiln_launch_pdl(q8_0_soa_gemm_preq_mma_kernel<2, 2>, grid, dim3(64), 0, stream,
+            return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_kernel<2, 2>, grid, dim3(64), 0, stream,
                 (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
         }
     }
     if (rows >= 5) {
         dim3 grid((out_dim + 1) / 2, (rows + 7) / 8);
-        return (int32_t)kiln_launch_pdl(q8_0_soa_gemm_preq_tile8_kernel, grid, dim3(64), 0, stream,
+        return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_tile8_kernel, grid, dim3(64), 0, stream,
             (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
     }
     if (rows >= 2) {
         dim3 grid((out_dim + 1) / 2, (rows + 3) / 4);
-        return (int32_t)kiln_launch_pdl(q8_0_soa_gemm_preq_tile4_kernel, grid, dim3(64), 0, stream,
+        return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_tile4_kernel, grid, dim3(64), 0, stream,
             (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
     }
     dim3 grid((out_dim + 1) / 2, rows);
-    return (int32_t)kiln_launch_pdl(q8_0_soa_gemm_preq_kernel, grid, dim3(64), 0, stream,
+    return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_kernel, grid, dim3(64), 0, stream,
         (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, out_dim, in_dim);
 }
 
-int32_t kiln_q8_0_soa_swiglu_preq_f32(
+int32_t barbatos_q8_0_soa_swiglu_preq_f32(
     const void* w_gate_soa,
     const void* w_up_soa,
     const void* x_q8_1,
@@ -1986,17 +1986,17 @@ int32_t kiln_q8_0_soa_swiglu_preq_f32(
     if (rows <= 0 || n_ff <= 0) return 0;
     if (rows >= 9 && (in_dim & 127) == 0) {
         dim3 grid((n_ff + 15) / 16, (rows + 15) / 16);
-        return (int32_t)kiln_launch_pdl(q8_0_soa_swiglu_preq_mma_kernel<2, 2>, grid, dim3(64), 0, stream,
+        return (int32_t)barbatos_launch_pdl(q8_0_soa_swiglu_preq_mma_kernel<2, 2>, grid, dim3(64), 0, stream,
             (const uint8_t*)w_gate_soa, (const uint8_t*)w_up_soa, (const SmemQ8_1*)x_q8_1,
             out_f32, rows, n_ff, in_dim);
     }
     dim3 grid((n_ff + 1) / 2, (rows + 7) / 8);
-    return (int32_t)kiln_launch_pdl(q8_0_soa_swiglu_preq_tile8_kernel, grid, dim3(64), 0, stream,
+    return (int32_t)barbatos_launch_pdl(q8_0_soa_swiglu_preq_tile8_kernel, grid, dim3(64), 0, stream,
         (const uint8_t*)w_gate_soa, (const uint8_t*)w_up_soa, (const SmemQ8_1*)x_q8_1,
         out_f32, rows, n_ff, in_dim);
 }
 
-int32_t kiln_q8_0_soa_gemm_q6_preq_f32(
+int32_t barbatos_q8_0_soa_gemm_q6_preq_f32(
     const void* w0, float* out0, int32_t d0,
     const void* w1, float* out1, int32_t d1,
     const void* w2, float* out2, int32_t d2,
@@ -2037,13 +2037,13 @@ int32_t kiln_q8_0_soa_gemm_q6_preq_f32(
         if (rows >= 9) {
             dim3 grid(total_t, (rows + 15) / 16);
             if (total_t < 200) {
-                return (int32_t)kiln_launch_pdl(q8_0_soa_gemm_q6_preq_mma_kernel<2, 4>, grid, dim3(128), 0, stream,
+                return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_mma_kernel<2, 4>, grid, dim3(128), 0, stream,
                     (const uint8_t*)w0, out0, d0, t0, (const uint8_t*)w1, out1, d1, t1,
                     (const uint8_t*)w2, out2, d2, t2, (const uint8_t*)w3, out3, d3, t3,
                     (const uint8_t*)w4, out4, d4, t4, (const uint8_t*)w5, out5, d5, t5,
                     (const SmemQ8_1*)x_q8_1, rows, in_dim);
             } else {
-                return (int32_t)kiln_launch_pdl(q8_0_soa_gemm_q6_preq_mma_kernel<2, 2>, grid, dim3(64), 0, stream,
+                return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_mma_kernel<2, 2>, grid, dim3(64), 0, stream,
                     (const uint8_t*)w0, out0, d0, t0, (const uint8_t*)w1, out1, d1, t1,
                     (const uint8_t*)w2, out2, d2, t2, (const uint8_t*)w3, out3, d3, t3,
                     (const uint8_t*)w4, out4, d4, t4, (const uint8_t*)w5, out5, d5, t5,
@@ -2053,13 +2053,13 @@ int32_t kiln_q8_0_soa_gemm_q6_preq_f32(
         // For rows = 4..8, direct-register INT8 Tensor Core mma.sync beats scalar dp4a across ALL q6 projections!
         dim3 grid(total_t, 1);
         if (total_t < 200) {
-            return (int32_t)kiln_launch_pdl(q8_0_soa_gemm_q6_preq_mma_kernel<1, 4>, grid, dim3(128), 0, stream,
+            return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_mma_kernel<1, 4>, grid, dim3(128), 0, stream,
                 (const uint8_t*)w0, out0, d0, t0, (const uint8_t*)w1, out1, d1, t1,
                 (const uint8_t*)w2, out2, d2, t2, (const uint8_t*)w3, out3, d3, t3,
                 (const uint8_t*)w4, out4, d4, t4, (const uint8_t*)w5, out5, d5, t5,
                 (const SmemQ8_1*)x_q8_1, rows, in_dim);
         } else {
-            return (int32_t)kiln_launch_pdl(q8_0_soa_gemm_q6_preq_mma_kernel<1, 2>, grid, dim3(64), 0, stream,
+            return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_mma_kernel<1, 2>, grid, dim3(64), 0, stream,
                 (const uint8_t*)w0, out0, d0, t0, (const uint8_t*)w1, out1, d1, t1,
                 (const uint8_t*)w2, out2, d2, t2, (const uint8_t*)w3, out3, d3, t3,
                 (const uint8_t*)w4, out4, d4, t4, (const uint8_t*)w5, out5, d5, t5,
@@ -2068,7 +2068,7 @@ int32_t kiln_q8_0_soa_gemm_q6_preq_f32(
     }
     if (rows >= 5) {
         dim3 grid((total + 3) / 4, (rows + 7) / 8);
-        return (int32_t)kiln_launch_pdl(q8_0_soa_gemm_q6_preq_tile8_kernel, grid, dim3(128), 0, stream,
+        return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_tile8_kernel, grid, dim3(128), 0, stream,
             (const uint8_t*)w0, out0, d0, (const uint8_t*)w1, out1, d1,
             (const uint8_t*)w2, out2, d2, (const uint8_t*)w3, out3, d3,
             (const uint8_t*)w4, out4, d4, (const uint8_t*)w5, out5, d5,
@@ -2076,21 +2076,21 @@ int32_t kiln_q8_0_soa_gemm_q6_preq_f32(
     }
     if (rows >= 2) {
         dim3 grid((total + 3) / 4, (rows + 3) / 4);
-        return (int32_t)kiln_launch_pdl(q8_0_soa_gemm_q6_preq_tile4_kernel, grid, dim3(128), 0, stream,
+        return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_tile4_kernel, grid, dim3(128), 0, stream,
             (const uint8_t*)w0, out0, d0, (const uint8_t*)w1, out1, d1,
             (const uint8_t*)w2, out2, d2, (const uint8_t*)w3, out3, d3,
             (const uint8_t*)w4, out4, d4, (const uint8_t*)w5, out5, d5,
             (const SmemQ8_1*)x_q8_1, rows, in_dim);
     }
     dim3 grid((total + 3) / 4, rows);
-    return (int32_t)kiln_launch_pdl(q8_0_soa_gemm_q6_preq_kernel, grid, dim3(128), 0, stream,
+    return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_kernel, grid, dim3(128), 0, stream,
         (const uint8_t*)w0, out0, d0, (const uint8_t*)w1, out1, d1,
         (const uint8_t*)w2, out2, d2, (const uint8_t*)w3, out3, d3,
         (const uint8_t*)w4, out4, d4, (const uint8_t*)w5, out5, d5,
         (const SmemQ8_1*)x_q8_1, in_dim);
 }
 
-int32_t kiln_q8_0_gemm_preq_f32(
+int32_t barbatos_q8_0_gemm_preq_f32(
     const void* w_q8_0,
     const void* x_q8_1,
     float* out_f32,
@@ -2103,15 +2103,15 @@ int32_t kiln_q8_0_gemm_preq_f32(
     if (rows >= 4 && (in_dim & 31) == 0) {
         if (rows >= 32 && out_dim >= 1024) {
             dim3 grid((out_dim + 63) / 64, (rows + 63) / 64);
-            return (int32_t)kiln_launch_pdl(q8_0_aos_preq_mma_kernel<8>, grid, dim3(128), 0, stream,
+            return (int32_t)barbatos_launch_pdl(q8_0_aos_preq_mma_kernel<8>, grid, dim3(128), 0, stream,
                 (const uint8_t*)w_q8_0, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
         } else if (rows >= 16) {
             dim3 grid((out_dim + 63) / 64, (rows + 31) / 32);
-            return (int32_t)kiln_launch_pdl(q8_0_aos_preq_mma_kernel<4>, grid, dim3(128), 0, stream,
+            return (int32_t)barbatos_launch_pdl(q8_0_aos_preq_mma_kernel<4>, grid, dim3(128), 0, stream,
                 (const uint8_t*)w_q8_0, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
         } else {
             dim3 grid((out_dim + 63) / 64, (rows + 15) / 16);
-            return (int32_t)kiln_launch_pdl(q8_0_aos_preq_mma_kernel<2>, grid, dim3(128), 0, stream,
+            return (int32_t)barbatos_launch_pdl(q8_0_aos_preq_mma_kernel<2>, grid, dim3(128), 0, stream,
                 (const uint8_t*)w_q8_0, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
         }
     }
@@ -2121,7 +2121,7 @@ int32_t kiln_q8_0_gemm_preq_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_q8_0_gemm_q4_preq_f32(
+int32_t barbatos_q8_0_gemm_q4_preq_f32(
     const void* w0, float* out0, int32_t d0,
     const void* w1, float* out1, int32_t d1,
     const void* w2, float* out2, int32_t d2,
@@ -2143,7 +2143,7 @@ int32_t kiln_q8_0_gemm_q4_preq_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_bf16_gemm_f32(
+int32_t barbatos_bf16_gemm_f32(
     const uint16_t* w_bf16,
     const float* x_f32,
     float* out_f32,
@@ -2156,53 +2156,53 @@ int32_t kiln_bf16_gemm_f32(
     if (rows >= 16 && out_dim >= 32 && (in_dim & 31) == 0
         && (((uintptr_t)w_bf16) & 15) == 0 && (((uintptr_t)x_f32) & 15) == 0) {
         dim3 grid((out_dim + 63) / 64, (rows + 63) / 64);
-        return (int32_t)kiln_launch_pdl(bf16_gemm_tile64_mma_kernel, grid, dim3(128), 0, stream,
+        return (int32_t)barbatos_launch_pdl(bf16_gemm_tile64_mma_kernel, grid, dim3(128), 0, stream,
             w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
     }
     if (rows >= 2 && (in_dim & 7) == 0 && (((uintptr_t)w_bf16) & 15) == 0) {
         if (out_dim <= 256) {
             dim3 grid(out_dim, (rows + 7) / 8);
-            return (int32_t)kiln_launch_pdl(bf16_gemm_tile8_kernel<1>, grid, dim3(32), 0, stream,
+            return (int32_t)barbatos_launch_pdl(bf16_gemm_tile8_kernel<1>, grid, dim3(32), 0, stream,
                 w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
         } else if (rows <= 2) {
             dim3 grid((out_dim + 3) / 4, 1);
-            return (int32_t)kiln_launch_pdl(bf16_gemm_tilek_kernel<4, 2>, grid, dim3(128), 0, stream,
+            return (int32_t)barbatos_launch_pdl(bf16_gemm_tilek_kernel<4, 2>, grid, dim3(128), 0, stream,
                 w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
         } else if (rows <= 4) {
             dim3 grid((out_dim + 3) / 4, 1);
-            return (int32_t)kiln_launch_pdl(bf16_gemm_tilek_kernel<4, 4>, grid, dim3(128), 0, stream,
+            return (int32_t)barbatos_launch_pdl(bf16_gemm_tilek_kernel<4, 4>, grid, dim3(128), 0, stream,
                 w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
         } else if (rows <= 6) {
             dim3 grid((out_dim + 3) / 4, 1);
-            return (int32_t)kiln_launch_pdl(bf16_gemm_tilek_kernel<4, 6>, grid, dim3(128), 0, stream,
+            return (int32_t)barbatos_launch_pdl(bf16_gemm_tilek_kernel<4, 6>, grid, dim3(128), 0, stream,
                 w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
         } else if (rows <= 8) {
             dim3 grid((out_dim + 3) / 4, 1);
-            return (int32_t)kiln_launch_pdl(bf16_gemm_tilek_kernel<4, 8>, grid, dim3(128), 0, stream,
+            return (int32_t)barbatos_launch_pdl(bf16_gemm_tilek_kernel<4, 8>, grid, dim3(128), 0, stream,
                 w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
         } else if (rows <= 16) {
             // Single HBM pass over 922 MB lm_head for batched 15/16-row speculative verify (2x less HBM than 2x tile8)!
             dim3 grid((out_dim + 3) / 4, 1);
-            return (int32_t)kiln_launch_pdl(bf16_gemm_tilek_kernel<4, 16>, grid, dim3(128), 0, stream,
+            return (int32_t)barbatos_launch_pdl(bf16_gemm_tilek_kernel<4, 16>, grid, dim3(128), 0, stream,
                 w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
         } else {
             dim3 grid((out_dim + 3) / 4, (rows + 7) / 8);
-            return (int32_t)kiln_launch_pdl(bf16_gemm_tilek_kernel<4, 8>, grid, dim3(128), 0, stream,
+            return (int32_t)barbatos_launch_pdl(bf16_gemm_tilek_kernel<4, 8>, grid, dim3(128), 0, stream,
                 w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
         }
     }
     if (out_dim <= 128) {
         dim3 grid(out_dim, rows);
-        return (int32_t)kiln_launch_pdl(bf16_gemm_vec_kernel<1>, grid, dim3(32), 0, stream,
+        return (int32_t)barbatos_launch_pdl(bf16_gemm_vec_kernel<1>, grid, dim3(32), 0, stream,
             w_bf16, x_f32, out_f32, out_dim, in_dim);
     } else {
         dim3 grid((out_dim + 3) / 4, rows);
-        return (int32_t)kiln_launch_pdl(bf16_gemm_vec_kernel<4>, grid, dim3(128), 0, stream,
+        return (int32_t)barbatos_launch_pdl(bf16_gemm_vec_kernel<4>, grid, dim3(128), 0, stream,
             w_bf16, x_f32, out_f32, out_dim, in_dim);
     }
 }
 
-int32_t kiln_f32_gemm_f32(
+int32_t barbatos_f32_gemm_f32(
     const float* w_f32,
     const float* x_f32,
     float* out_f32,
@@ -2220,11 +2220,11 @@ int32_t kiln_f32_gemm_f32(
     }
     if (rows >= 2 && (in_dim & 3) == 0) {
         dim3 grid(out_dim, (rows + 3) / 4);
-        return (int32_t)kiln_launch_pdl(f32_gemm_tile4_kernel, grid, dim3(128), 0, stream,
+        return (int32_t)barbatos_launch_pdl(f32_gemm_tile4_kernel, grid, dim3(128), 0, stream,
             w_f32, x_f32, out_f32, rows, out_dim, in_dim);
     }
     dim3 grid(out_dim, rows);
-    return (int32_t)kiln_launch_pdl(f32_gemm_vec_kernel, grid, dim3(128), 0, stream,
+    return (int32_t)barbatos_launch_pdl(f32_gemm_vec_kernel, grid, dim3(128), 0, stream,
         w_f32, x_f32, out_f32, out_dim, in_dim);
 }
 

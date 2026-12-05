@@ -1,11 +1,11 @@
-// kiln/cuda/src/dual_ops.cu
-// Dual-Motor Kiln primitives:
-//   - kiln_embed_bf16_f32:            plain BF16 token embedding gather (no RMSNorm, for Qwen4)
-//   - kiln_shared_expert_gate_add_f32: out[r, c] += sigmoid(gate[r]) * shexp[r, c]
-//   - kiln_topk_logits_f32:           <2 us GPU Top-K (K <= 64) + exact probs + Shannon entropy + top-2 margin
-//   - kiln_platos_key_inject_f32:     Level 3 diversity-preserving zero-init orthogonal bridge injection
+// barbatos/cuda/src/dual_ops.cu
+// Barbatos Twin-Reactor primitives:
+//   - barbatos_embed_bf16_f32:            plain BF16 token embedding gather (no RMSNorm, for Qwen4)
+//   - barbatos_shared_expert_gate_add_f32: out[r, c] += sigmoid(gate[r]) * shexp[r, c]
+//   - barbatos_topk_logits_f32:           <2 us GPU Top-K (K <= 64) + exact probs + Shannon entropy + top-2 margin
+//   - barbatos_platos_key_inject_f32:     Level 3 diversity-preserving zero-init orthogonal bridge injection
 
-#include "kiln_cuda.h"
+#include "barbatos_cuda.h"
 
 #include <cuda_runtime.h>
 #include <cmath>
@@ -267,7 +267,7 @@ __global__ void __launch_bounds__(256) platos_key_inject_kernel(
 
 extern "C" {
 
-int32_t kiln_embed_bf16_f32(
+int32_t barbatos_embed_bf16_f32(
     const uint16_t* embed_bf16,
     const int32_t* token_ids,
     float* out_f32,
@@ -281,7 +281,7 @@ int32_t kiln_embed_bf16_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_shared_expert_gate_add_f32(
+int32_t barbatos_shared_expert_gate_add_f32(
     float* out_inout,
     const float* shexp_out,
     const float* gate_scalar,
@@ -295,7 +295,7 @@ int32_t kiln_shared_expert_gate_add_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_silu_mul_f32(
+int32_t barbatos_silu_mul_f32(
     const float* gate,
     const float* up,
     float* out,
@@ -307,7 +307,7 @@ int32_t kiln_silu_mul_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_topk_logits_f32(
+int32_t barbatos_topk_logits_f32(
     const float* logits,
     int32_t* out_ids,
     float* out_probs,
@@ -324,7 +324,7 @@ int32_t kiln_topk_logits_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_platos_key_inject_f32(
+int32_t barbatos_platos_key_inject_f32(
     float* h_inout,
     const float* peer_proj,
     const float* gate_logit,

@@ -1,0 +1,799 @@
+mod multimodal;
+mod server;
+mod worker_supervisor;
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use barbatos_core::{
+    sample_token, Dflash2Runtime, Dflash2Weights, EngineConfig, Inkling2Executor, Inkling2Weights,
+    BarbatosEngine, LoopScheduleMode, PagedKvArenaGpu, Qwen4Executor, Qwen4PeerRuntime,
+    Qwen4SlotStateGpu, Qwen4Weights, SlotMicroGpu, DF2_MAX_DRAFTS,
+};
+use barbatos_cuda_sys::{CudaStream, BarbatosKvEncoding, BARBATOS_PAGE_TOKENS};
+use barbatos_loader::{
+    BasaltContainer, ChatMessage, ChatTemplateOptions, InklingTokenizer, ModelArch, ModelPack,
+    Qwen4Tokenizer,
+};
+
+use crate::worker_supervisor::{
+    TirWorkerSupervisor, WorkerSupervisorConfig, DEFAULT_TIR_WORKER_SCRIPT,
+};
+
+#[derive(Parser)]
+#[command(name = "barbatos", about = "Clean-slate Looped MoE + TIR + RSI Inference Engine")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Inspect a BASALTMF v2 (.basalt) pack and verify CUDA device readiness
+    Inspect {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value_t = false)]
+        verify_all_sha: bool,
+    },
+    /// Run greedy or sampled generation directly on GPU (Phase 2 verification)
+    Generate {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long, default_value_t = 32)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        #[arg(long, default_value = "none")]
+        reasoning_effort: String,
+        #[arg(long, default_value_t = false)]
+        residual_compact: bool,
+        /// Enable 5-layer GPU DFlash2 Block-8 speculative decoding (greedy exact!)
+        #[arg(long, default_value_t = false)]
+        spec: bool,
+        /// Optional loop pass override for Qwen4-35B-A3B (1, 2, or 3; defaults to pack's Gen-4 passes=2)
+        #[arg(long)]
+        loop_passes: Option<usize>,
+        /// Optional loop exit-blend alpha override for Qwen4-35B-A3B (defaults to 0.35)
+        #[arg(long)]
+        loop_alpha: Option<f32>,
+        /// Optional Open-Channel v4 pure-recurrence loop adapter directory (`Looped-Qwen4-35B-A3B`)
+        #[arg(long)]
+        qwen4_loop_adapter: Option<PathBuf>,
+    },
+    /// Start the Modesty-compatible HTTP/SSE + TIR + Live RSI + Dual-Motor inference server
+    Serve {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:8012")]
+        bind: String,
+        #[arg(long, default_value_t = 65536)]
+        max_ctx: usize,
+        #[arg(long)]
+        tir_worker_socket: Option<PathBuf>,
+        #[arg(long)]
+        tir_kernel_token_file: Option<PathBuf>,
+        #[arg(long)]
+        nvme_slab_path: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        load_dflash2: bool,
+        #[arg(long, default_value_t = true)]
+        auto_residual_compact: bool,
+        /// Auto-spawn and supervise tir_worker.py if no worker is already running at the socket
+        #[arg(long, default_value_t = false)]
+        auto_spawn_tir_worker: bool,
+        /// Optional custom path to tir_worker.py (used with --auto-spawn-tir-worker)
+        #[arg(long)]
+        tir_worker_script: Option<PathBuf>,
+        /// Optional co-resident Motor B (Qwen4-35B-A3B .basalt pack) for Barbatos Twin-Reactor
+        #[arg(long)]
+        peer_model: Option<PathBuf>,
+        /// Optional JSONL path for version-pinned Level 1/2 paired journals (Level 3 Plato's Key data)
+        #[arg(long)]
+        dual_journal: Option<PathBuf>,
+        /// Optional version-pinned `.pkey` Level-3 Plato's Key latent bridge (`2304 <-> 2048`)
+        #[arg(long)]
+        platos_key: Option<PathBuf>,
+        /// Optional Open-Channel v4 pure-recurrence loop adapter directory (`Looped-Qwen4-35B-A3B`) for Motor B
+        #[arg(long)]
+        qwen4_loop_adapter: Option<PathBuf>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Inspect {
+            model,
+            verify_all_sha,
+        } => {
+            let gpu = barbatos_cuda_sys::init_device(0)?;
+            println!(
+                "GPU [{}]: {} (SM {}.{}, VRAM {:.2} / {:.2} GiB free)",
+                gpu.device_id,
+                gpu.name,
+                gpu.compute_major,
+                gpu.compute_minor,
+                gpu.free_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                gpu.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+
+            let pack = BasaltContainer::open(&model)?;
+            let g = pack.geometry();
+            println!(
+                "Pack: {} ({:.2} GiB, {} sections, {} dense tensors, rsi_tag={:?})",
+                g.model_name,
+                pack.file_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                pack.sections().len(),
+                pack.tensor_count(),
+                pack.rsi_patch_tag(),
+            );
+            println!(
+                "Looped Geometry: {} physical layers ({} prelude + {}..{} x {} passes + {} coda = {} visits)",
+                g.n_layers,
+                g.loop_start,
+                g.loop_start,
+                g.loop_end,
+                g.loop_passes,
+                g.n_layers - g.loop_end,
+                g.visits.len(),
+            );
+            println!(
+                "Split-State KV (FP8): {} SWA visits + {} full visits ({:.1} KiB/tok full, {:.1} MiB/slot fixed micro-state)",
+                g.num_swa_visits,
+                g.num_full_visits,
+                g.full_kv_bytes_per_token_fp8() as f64 / 1024.0,
+                g.micro_state_bytes_per_slot_fp8(8) as f64 / (1024.0 * 1024.0),
+            );
+            if let Some(df) = pack.dflash2_geometry() {
+                println!(
+                    "DFlash2 Drafter: {} blocks x block_size {}, {} heads/{} KV, mask_id={}",
+                    df.block_count, df.block_size, df.head_count, df.head_count_kv, df.mask_token_id
+                );
+            }
+
+            let assets = pack.tokenizer_assets()?;
+            if pack.arch() == ModelArch::Qwen4Moe {
+                let qg = pack.qwen4_geometry().unwrap();
+                println!(
+                    "Qwen4-35B-A3B: {}L (30 GDN + 10 QSA), H={}, HC={}, experts={} top-{}, loop=[{}, {})x{} alpha={}",
+                    qg.n_layers, qg.n_embd, qg.hc_count, qg.n_expert, qg.n_expert_used,
+                    qg.loop_start, qg.loop_end, qg.loop_passes, qg.loop_alpha
+                );
+                if let Some(ref ple) = qg.ple {
+                    println!(
+                        "Offloaded PLE: {} rows x {} ({} B/row, 0 GiB VRAM)",
+                        ple.total_rows, ple.dim, ple.row_bytes
+                    );
+                }
+                let qtok = Qwen4Tokenizer::from_assets(&assets)?;
+                println!(
+                    "Tokenizer (tiktoken): {} vocab tokens, eos={}, im_start={}",
+                    qtok.vocab_size(),
+                    qtok.eos_token_id,
+                    qtok.im_start_id
+                );
+            } else {
+                let tok = InklingTokenizer::from_assets(&assets)?;
+                println!(
+                    "Tokenizer: {} vocab tokens, eos={}, pad={}",
+                    tok.vocab_size(),
+                    tok.eos_token_id,
+                    tok.pad_token_id
+                );
+            }
+
+            if verify_all_sha {
+                for name in pack.sections().keys() {
+                    let ok = pack.verify_section_sha256(name)?;
+                    println!("  SHA-256 [{name}]: {}", if ok { "OK" } else { "MISMATCH" });
+                    if !ok {
+                        anyhow::bail!("SHA-256 mismatch on section {name}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        Cmd::Generate {
+            model,
+            prompt,
+            max_tokens,
+            temperature,
+            reasoning_effort,
+            residual_compact,
+            spec,
+            loop_passes,
+            loop_alpha,
+            qwen4_loop_adapter,
+        } => {
+            let gpu = barbatos_cuda_sys::init_device(0)?;
+            let stream = CudaStream::new()?;
+            let pack = BasaltContainer::open(&model)?;
+            if pack.arch() == ModelArch::Qwen4Moe {
+                let pack = std::sync::Arc::new(pack);
+                let tok = Qwen4Tokenizer::from_assets(&pack.tokenizer_assets()?)?;
+                let t_load = std::time::Instant::now();
+                let weights = std::sync::Arc::new(Qwen4Weights::load(pack, &stream)?);
+                println!(
+                    "Loaded {} onto {} ({:.2} GiB VRAM in {:.0} ms; PLE 10.73 GiB offloaded)",
+                    weights.geometry.model_name,
+                    gpu.name,
+                    weights.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    t_load.elapsed().as_secs_f64() * 1000.0,
+                );
+                let rendered = tok.render_chat_prompt(
+                    &[ChatMessage {
+                        role: "user".to_string(),
+                        content: Some(prompt),
+                        reasoning_content: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                    }],
+                    &ChatTemplateOptions {
+                        reasoning_effort,
+                        add_generation_prompt: true,
+                        preserve_thinking: false,
+                    },
+                );
+                let prompt_ids = tok.encode(&rendered, true);
+                println!("Prompt ({} tok): {}", prompt_ids.len(), rendered.replace('\n', "\\n"));
+                println!("Prompt IDs: {:?}", prompt_ids);
+                let max_ctx = (prompt_ids.len() + max_tokens + 64).max(512);
+                let mut slot = Qwen4SlotStateGpu::alloc(&weights, max_ctx, &stream)?;
+                let mut exec = Qwen4Executor::new(weights)?;
+                if let Some(ref adp_dir) = qwen4_loop_adapter {
+                    let adp = std::sync::Arc::new(barbatos_core::Qwen4LoopAdapterV4::load(adp_dir, &exec.stream)?);
+                    println!(
+                        "Attached v4 loop adapter {} (core=[{}, {}), T={}, delta_rms_match={}, cd_omega={:.2}, {:.2} MiB VRAM)",
+                        adp_dir.display(),
+                        adp.core_start,
+                        adp.core_end,
+                        adp.num_passes,
+                        adp.delta_rms_match,
+                        adp.loop_cd_omega,
+                        adp.total_vram_bytes as f64 / (1024.0 * 1024.0),
+                    );
+                    exec.set_loop_v4_adapter(adp)?;
+                }
+                if let Some(p) = loop_passes {
+                    exec.loop_cfg.passes = p.clamp(1, 3);
+                }
+                if let Some(a) = loop_alpha {
+                    exec.loop_cfg.alpha = a;
+                }
+                println!(
+                    "Loop schedule: [{}, {}) x {} passes, alpha={:.2} (exit blend)",
+                    exec.loop_cfg.loop_start,
+                    exec.loop_cfg.loop_end,
+                    exec.loop_cfg.passes,
+                    exec.loop_cfg.alpha
+                );
+
+                let t_pre = std::time::Instant::now();
+                let first_top = exec.forward_tokens_topk(&mut slot, &prompt_ids, 16, false)?;
+                let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "Prefill: {:.1} ms | top-1 id={} (p={:.4}, H={:.3}, margin={:.3})",
+                    prefill_ms,
+                    first_top.token_ids[0],
+                    first_top.probs[0],
+                    first_top.entropy,
+                    first_top.margin
+                );
+
+                let mut generated = Vec::with_capacity(max_tokens);
+                let mut next = first_top.token_ids[0];
+                let t_dec = std::time::Instant::now();
+                while generated.len() < max_tokens {
+                    if next == tok.eos_token_id || next == tok.im_end_id {
+                        break;
+                    }
+                    generated.push(next);
+                    if generated.len() >= max_tokens {
+                        break;
+                    }
+                    let top = exec.forward_tokens_topk(&mut slot, &[next], 8, false)?;
+                    next = top.token_ids[0];
+                }
+                let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
+                let text = tok.decode(&generated);
+                println!(
+                    "\nGenerated {} tokens in {:.2}s ({:.1} tok/s):\n{}\n",
+                    generated.len(),
+                    dec_s,
+                    generated.len() as f64 / dec_s,
+                    text
+                );
+                println!("Token IDs: {:?}", generated);
+                return Ok(());
+            }
+            let tok = InklingTokenizer::from_assets(&pack.tokenizer_assets()?)?;
+            let weights = Inkling2Weights::load_from_pack(&pack, &stream)?;
+            println!(
+                "Loaded {} onto {} ({:.2} GiB VRAM in {} ms)",
+                weights.geo.model_name,
+                gpu.name,
+                weights.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                weights.load_elapsed_ms
+            );
+
+            let mut dflash2 = if spec {
+                match Dflash2Weights::load_if_present(&pack, &weights, &stream)? {
+                    Some(w) => {
+                        println!(
+                            "Loaded DFlash2 drafter ({} layers x block {}, head_cols={}, {:.2} GiB VRAM in {} ms)",
+                            w.geo.block_count,
+                            w.geo.block_size,
+                            w.head_cols,
+                            w.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                            w.load_elapsed_ms
+                        );
+                        Some(Dflash2Runtime::new(w, &stream)?)
+                    }
+                    None => {
+                        println!("Warning: --spec requested but pack has no DFlash2 weights; running standard decode");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let rendered = tok.render_chat(
+                &[ChatMessage {
+                    role: "user".to_string(),
+                    content: Some(prompt),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                }],
+                &[],
+                &ChatTemplateOptions {
+                    reasoning_effort,
+                    add_generation_prompt: true,
+                    preserve_thinking: false,
+                },
+            )?;
+            let prompt_ids = tok.encode(&rendered, true);
+            println!("Prompt ({} tok): {}", prompt_ids.len(), rendered.replace('\n', "\\n"));
+
+            let g = weights.geo.clone();
+            let max_ctx = (prompt_ids.len() + max_tokens + 64).max(512);
+            let max_pages = (max_ctx + BARBATOS_PAGE_TOKENS - 1) / BARBATOS_PAGE_TOKENS + 2;
+            let mut micro = SlotMicroGpu::alloc(g.num_swa_visits, g.visits.len(), g.sliding_window, g.n_embd, &stream)?;
+            let mut arena = PagedKvArenaGpu::alloc(max_pages, max_pages, &stream)?;
+            let mut exec = Inkling2Executor::new(weights, stream, max_ctx)?;
+
+            let page_ids: Vec<u32> = (0..max_pages as u32).collect();
+            let res2_ids: Vec<u32> = (0..max_pages as u32).collect();
+            let mut page_encs = vec![BarbatosKvEncoding::Fp8Exact as u8; max_pages];
+
+            let t_prefill = std::time::Instant::now();
+            let mut logits = exec
+                .forward_chunk(
+                    &prompt_ids,
+                    0,
+                    &mut micro,
+                    &mut arena,
+                    &page_ids,
+                    &res2_ids,
+                    &page_encs,
+                    None,
+                    LoopScheduleMode::Exact,
+                    true,
+                    dflash2.as_mut().map(|df| (df, 0usize)),
+                )?
+                .unwrap();
+            let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+
+            if residual_compact {
+                let full_pages = prompt_ids.len() / BARBATOS_PAGE_TOKENS;
+                for pg in 0..full_pages {
+                    exec.compact_page_to_residual(&mut arena, page_ids[pg], res2_ids[pg])?;
+                    page_encs[pg] = BarbatosKvEncoding::LoopResidualInt2 as u8;
+                }
+                println!("Compacted {full_pages} full prompt page(s) to Cross-Loop ResidualQuant INT2");
+            }
+
+            let mut pos = prompt_ids.len();
+            let mut generated = Vec::with_capacity(max_tokens);
+            let mut next_id = sample_token(&logits, temperature);
+            let t_dec = std::time::Instant::now();
+            let mut t_steady = None;
+            let mut steady_start_toks = 0usize;
+            let mut capture_ms = 0.0f64;
+
+            if temperature <= 0.0 && dflash2.is_some() {
+                let mut df2_blocks = 0usize;
+                let mut df2_proposed = 0usize;
+                let mut df2_accepted = 0usize;
+                let mut total_draft_ms = 0.0f64;
+                let mut total_verify_ms = 0.0f64;
+                let mut total_commit_ms = 0.0f64;
+
+                while generated.len() < max_tokens {
+                    generated.push(next_id);
+                    if next_id == tok.eos_token_id || generated.len() >= max_tokens {
+                        break;
+                    }
+                    let rem = max_tokens - generated.len();
+                    let n_draft = rem.min(DF2_MAX_DRAFTS);
+
+                    // Start steady-state timer after first speculative block (which captures both CUDA Graphs!)
+                    if df2_blocks == 1 && t_steady.is_none() {
+                        capture_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+                        t_steady = Some(std::time::Instant::now());
+                        steady_start_toks = generated.len();
+                    }
+
+                    if n_draft >= 1 {
+                        let td0 = std::time::Instant::now();
+                        let draft = dflash2.as_mut().unwrap().draft_block(
+                            0,
+                            next_id,
+                            pos,
+                            n_draft,
+                            &exec.weights,
+                            &exec.stream,
+                        )?;
+                        let td_ms = td0.elapsed().as_secs_f64() * 1000.0;
+
+                        let mut window = Vec::with_capacity(1 + draft.len());
+                        window.push(next_id);
+                        window.extend_from_slice(&draft);
+
+                        let tv0 = std::time::Instant::now();
+                        let verified = exec.verify_window_greedy(
+                            &window,
+                            pos,
+                            &mut micro,
+                            &mut arena,
+                            &page_ids,
+                            &res2_ids,
+                            &page_encs,
+                            None,
+                            LoopScheduleMode::Exact,
+                            dflash2.as_ref(),
+                        )?;
+                        let tv_ms = tv0.elapsed().as_secs_f64() * 1000.0;
+
+                        let mut accepted = 0usize;
+                        let mut hit_eos = false;
+                        for (i, &d_tok) in draft.iter().enumerate() {
+                            if verified[i] == d_tok {
+                                generated.push(d_tok);
+                                accepted += 1;
+                                if d_tok == tok.eos_token_id || generated.len() >= max_tokens {
+                                    hit_eos = true;
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        let tc0 = std::time::Instant::now();
+                        dflash2.as_mut().unwrap().commit_taps(
+                            0,
+                            exec.pos_dev(),
+                            0,
+                            1 + accepted,
+                            pos,
+                            &exec.stream,
+                        )?;
+                        let tc_ms = tc0.elapsed().as_secs_f64() * 1000.0;
+
+                        if df2_blocks >= 1 {
+                            total_draft_ms += td_ms;
+                            total_verify_ms += tv_ms;
+                            total_commit_ms += tc_ms;
+                        }
+                        df2_blocks += 1;
+                        df2_proposed += draft.len();
+                        df2_accepted += accepted;
+
+                        pos += 1 + accepted;
+                        if hit_eos {
+                            break;
+                        }
+                        next_id = verified[accepted];
+                    } else {
+                        next_id = exec.decode_step_greedy_graph(
+                            next_id,
+                            pos,
+                            &mut micro,
+                            &mut arena,
+                            &page_ids,
+                            &res2_ids,
+                            &page_encs,
+                            None,
+                            LoopScheduleMode::Exact,
+                            dflash2.as_mut().map(|df| (df, 0usize)),
+                        )?;
+                        pos += 1;
+                    }
+                }
+                let dec_s = t_dec.elapsed().as_secs_f64();
+                let steady_toks = generated.len().saturating_sub(steady_start_toks);
+                let steady_tps = t_steady
+                    .map(|ts| steady_toks as f64 / ts.elapsed().as_secs_f64().max(1e-6))
+                    .unwrap_or(generated.len() as f64 / dec_s.max(1e-6));
+                let steady_blocks = df2_blocks.saturating_sub(1).max(1) as f64;
+                let mean_accept = df2_accepted as f64 / df2_blocks.max(1) as f64;
+                let tok_per_step = (df2_accepted + df2_blocks) as f64 / df2_blocks.max(1) as f64;
+                let text = tok.decode(&generated, false);
+                println!(
+                    "Generated {} tok (prefill {:.1} ms, capture {:.1} ms, steady {:.1} tok/s [{:.2} ms/tok], overall {:.1} tok/s | DFlash2: {} blocks, accept={}/{} [mean +{:.2} draft -> {:.2} tok/step], avg draft={:.2}ms verify={:.2}ms commit={:.2}ms): {}",
+                    generated.len(),
+                    prefill_ms,
+                    capture_ms,
+                    steady_tps,
+                    1000.0 / steady_tps.max(1e-6),
+                    generated.len() as f64 / dec_s.max(1e-6),
+                    df2_blocks,
+                    df2_accepted,
+                    df2_proposed,
+                    mean_accept,
+                    tok_per_step,
+                    total_draft_ms / steady_blocks,
+                    total_verify_ms / steady_blocks,
+                    total_commit_ms / steady_blocks,
+                    text
+                );
+                println!("Token IDs: {:?}", generated);
+                return Ok(());
+            }
+
+            for step in 0..max_tokens {
+                generated.push(next_id);
+                if next_id == tok.eos_token_id {
+                    break;
+                }
+                if step + 1 < max_tokens {
+                    if step == 1 && t_steady.is_none() {
+                        capture_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+                        t_steady = Some(std::time::Instant::now());
+                    }
+                    if temperature <= 0.0 {
+                        next_id = exec.decode_step_greedy_graph(
+                            next_id,
+                            pos,
+                            &mut micro,
+                            &mut arena,
+                            &page_ids,
+                            &res2_ids,
+                            &page_encs,
+                            None,
+                            LoopScheduleMode::Exact,
+                            None,
+                        )?;
+                    } else {
+                        logits = exec
+                            .forward_chunk(
+                                &[next_id],
+                                pos,
+                                &mut micro,
+                                &mut arena,
+                                &page_ids,
+                                &res2_ids,
+                                &page_encs,
+                                None,
+                                LoopScheduleMode::Exact,
+                                true,
+                                None,
+                            )?
+                            .unwrap();
+                        next_id = sample_token(&logits, temperature);
+                    }
+                    pos += 1;
+                }
+            }
+            let dec_s = t_dec.elapsed().as_secs_f64();
+            let steady_toks = generated.len().saturating_sub(2);
+            let steady_tps = t_steady
+                .map(|ts| steady_toks as f64 / ts.elapsed().as_secs_f64().max(1e-6))
+                .unwrap_or(generated.len() as f64 / dec_s.max(1e-6));
+            let text = tok.decode(&generated, false);
+            println!(
+                "Generated {} tok (prefill {:.1} ms, capture {:.1} ms, steady {:.1} tok/s [{:.2} ms/tok], overall {:.1} tok/s, cuda_graphs: {} cap / {} replay): {}",
+                generated.len(),
+                prefill_ms,
+                capture_ms,
+                steady_tps,
+                1000.0 / steady_tps.max(1e-6),
+                generated.len() as f64 / dec_s.max(1e-6),
+                exec.graph_captures,
+                exec.graph_replays,
+                text
+            );
+            println!("Token IDs: {:?}", generated);
+            Ok(())
+        }
+        Cmd::Serve {
+            model,
+            bind,
+            max_ctx,
+            tir_worker_socket,
+            tir_kernel_token_file,
+            nvme_slab_path,
+            load_dflash2,
+            auto_residual_compact,
+            auto_spawn_tir_worker,
+            tir_worker_script,
+            peer_model,
+            dual_journal,
+            platos_key,
+            qwen4_loop_adapter,
+        } => {
+            let mut worker_supervisor = if auto_spawn_tir_worker {
+                let script_path = tir_worker_script
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_TIR_WORKER_SCRIPT));
+                let sup = TirWorkerSupervisor::ensure_or_spawn(WorkerSupervisorConfig {
+                    socket_path: tir_worker_socket.clone(),
+                    script_path,
+                    ..WorkerSupervisorConfig::default()
+                })?;
+                Some(sup)
+            } else {
+                None
+            };
+
+            let resolved_worker_socket = worker_supervisor
+                .as_ref()
+                .map(|sup| sup.socket_path().to_path_buf())
+                .or(tir_worker_socket);
+
+            let mut cfg = EngineConfig::default_for_model(model);
+            cfg.max_context_tokens = max_ctx;
+            cfg.tir_worker_socket = resolved_worker_socket;
+            cfg.tir_kernel_token_file = tir_kernel_token_file;
+            cfg.nvme_slab_path = nvme_slab_path;
+            cfg.load_dflash2 = load_dflash2;
+            cfg.auto_residual_compact = auto_residual_compact;
+            if peer_model.is_some() {
+                // Dual-Motor residency budget: 12 micro slots with swa_cap=2048 saves 9.37 GiB VRAM!
+                cfg.micro_state_slots = 12;
+                cfg.dual_motor_swa_cap = Some(2048);
+            }
+            let engine = BarbatosEngine::load(cfg)?;
+            if let Some(peer_path) = peer_model {
+                println!("Barbatos Twin-Reactor: loading co-resident Motor B from {}...", peer_path.display());
+                let peer = Qwen4PeerRuntime::load(
+                    &peer_path,
+                    max_ctx.min(65536),
+                    engine.model_sha256.clone(),
+                    dual_journal,
+                )?;
+                if let Some(adp_dir) = qwen4_loop_adapter {
+                    let vram = peer.attach_loop_v4_file(&adp_dir)?;
+                    println!(
+                        "Open-Channel v4 Qwen4 Loop Adapter loaded from {} ({:.2} MiB VRAM)",
+                        adp_dir.display(),
+                        vram as f64 / (1024.0 * 1024.0)
+                    );
+                }
+                if let Some(pkey_path) = platos_key {
+                    let vram = peer.attach_platos_key_file(&pkey_path)?;
+                    println!(
+                        "Level 3 Plato's Key loaded from {} ({:.2} MiB BF16 VRAM, SHA-pinned)",
+                        pkey_path.display(),
+                        vram as f64 / (1024.0 * 1024.0)
+                    );
+                }
+                println!(
+                    "Barbatos Twin-Reactor ready: Motor A = {} + Motor B = {}",
+                    engine.model_name, peer.model_name
+                );
+                engine.attach_qwen4_peer(peer);
+            }
+            let serve_res = server::serve(engine, &bind).await;
+            if let Some(mut sup) = worker_supervisor.take() {
+                sup.shutdown();
+            }
+            serve_res?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_serve_flags_backwards_compatible_with_verify_e2e_live() {
+        let cli = Cli::try_parse_from([
+            "barbatos",
+            "serve",
+            "--model",
+            "/tmp/test.basalt",
+            "--bind",
+            "127.0.0.1:8012",
+            "--max-ctx",
+            "32768",
+            "--tir-kernel-token-file",
+            "/tmp/.barbatos_kernel_token",
+            "--nvme-slab-path",
+            "/tmp/kv_slab.bin",
+            "--load-dflash2",
+            "--auto-residual-compact",
+        ])
+        .expect("verify_e2e_live.py CLI invocation must parse cleanly");
+
+        match cli.cmd {
+            Cmd::Serve {
+                model,
+                bind,
+                max_ctx,
+                tir_worker_socket,
+                tir_kernel_token_file,
+                nvme_slab_path,
+                load_dflash2,
+                auto_residual_compact,
+                auto_spawn_tir_worker,
+                tir_worker_script,
+                peer_model,
+                dual_journal,
+                platos_key,
+                qwen4_loop_adapter,
+            } => {
+                assert_eq!(peer_model, None);
+                assert_eq!(dual_journal, None);
+                assert_eq!(platos_key, None);
+                assert_eq!(qwen4_loop_adapter, None);
+                assert_eq!(model, PathBuf::from("/tmp/test.basalt"));
+                assert_eq!(bind, "127.0.0.1:8012");
+                assert_eq!(max_ctx, 32768);
+                assert_eq!(tir_worker_socket, None);
+                assert_eq!(
+                    tir_kernel_token_file,
+                    Some(PathBuf::from("/tmp/.barbatos_kernel_token"))
+                );
+                assert_eq!(nvme_slab_path, Some(PathBuf::from("/tmp/kv_slab.bin")));
+                assert!(load_dflash2);
+                assert!(auto_residual_compact);
+                assert!(!auto_spawn_tir_worker);
+                assert_eq!(tir_worker_script, None);
+            }
+            _ => panic!("expected Cmd::Serve"),
+        }
+    }
+
+    #[test]
+    fn cli_serve_accepts_auto_spawn_tir_worker_and_script() {
+        let cli = Cli::try_parse_from([
+            "barbatos",
+            "serve",
+            "--model",
+            "/tmp/test.basalt",
+            "--tir-worker-socket",
+            "/tmp/tir.sock",
+            "--auto-spawn-tir-worker",
+            "--tir-worker-script",
+            "/opt/custom/tir_worker.py",
+        ])
+        .expect("auto-spawn flags must parse cleanly");
+
+        match cli.cmd {
+            Cmd::Serve {
+                tir_worker_socket,
+                auto_spawn_tir_worker,
+                tir_worker_script,
+                ..
+            } => {
+                assert_eq!(tir_worker_socket, Some(PathBuf::from("/tmp/tir.sock")));
+                assert!(auto_spawn_tir_worker);
+                assert_eq!(
+                    tir_worker_script,
+                    Some(PathBuf::from("/opt/custom/tir_worker.py"))
+                );
+            }
+            _ => panic!("expected Cmd::Serve"),
+        }
+    }
+}

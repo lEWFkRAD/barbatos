@@ -1,5 +1,5 @@
-#include "kiln_cuda.h"
-#include "kiln_pdl.cuh"
+#include "barbatos_cuda.h"
+#include "barbatos_pdl.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -32,7 +32,7 @@ __device__ __forceinline__ void store_attn_head_out(
     SmemQ8_1* __restrict__ out_q8_1
 ) {
     if (out) {
-        const size_t goff = ((size_t)row * KILN_Q_HEADS + h) * KILN_HEAD_DIM + lane * 4;
+        const size_t goff = ((size_t)row * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM + lane * 4;
         *reinterpret_cast<float4*>(out + goff) = make_float4(y0, y1, y2, y3);
     }
     if (out_q8_1) {
@@ -47,7 +47,7 @@ __device__ __forceinline__ void store_attn_head_out(
         const int32_t q1 = max(-127, min(127, __float2int_rn(y1 * inv_d))) & 0xFF;
         const int32_t q2 = max(-127, min(127, __float2int_rn(y2 * inv_d))) & 0xFF;
         const int32_t q3 = max(-127, min(127, __float2int_rn(y3 * inv_d))) & 0xFF;
-        const int blk = (row * KILN_Q_HEADS + h) * 4 + (lane >> 3);
+        const int blk = (row * BARBATOS_Q_HEADS + h) * 4 + (lane >> 3);
         const int sub = lane & 7;
         out_q8_1[blk].qs[sub] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
         if (sub == 0) out_q8_1[blk].d = d;
@@ -176,20 +176,20 @@ __global__ void residual_compact_page_kernel(
     const int idx = blockIdx.x;
     const int lane = threadIdx.x;
 
-    const int head = idx % KILN_KV_HEADS;
-    const int t1 = idx / KILN_KV_HEADS;
-    const int tok = t1 % KILN_PAGE_TOKENS;
-    const int t2 = t1 / KILN_PAGE_TOKENS;
+    const int head = idx % BARBATOS_KV_HEADS;
+    const int t1 = idx / BARBATOS_KV_HEADS;
+    const int tok = t1 % BARBATOS_PAGE_TOKENS;
+    const int t2 = t1 / BARBATOS_PAGE_TOKENS;
     const int kv = t2 % 2;
     const int res_slot = t2 / 2;
 
     const int src_visit = res_slot + 1;
     const int anc_visit = (res_slot & 1) == 0 ? 5 : 6;
 
-    const size_t page_stride = (size_t)kFullVisits * 2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
-    const size_t visit_stride = (size_t)2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
-    const size_t kv_stride = (size_t)KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
-    const size_t vec_off = ((size_t)tok * KILN_KV_HEADS + head) * KILN_HEAD_DIM;
+    const size_t page_stride = (size_t)kFullVisits * 2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
+    const size_t visit_stride = (size_t)2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
+    const size_t kv_stride = (size_t)BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
+    const size_t vec_off = ((size_t)tok * BARBATOS_KV_HEADS + head) * BARBATOS_HEAD_DIM;
 
     const uint8_t* page_base = fp8_page_pool + (size_t)src_fp8_page_id * page_stride;
     const uint8_t* src_ptr = page_base + (size_t)src_visit * visit_stride + (size_t)kv * kv_stride + vec_off;
@@ -220,7 +220,7 @@ __global__ void residual_compact_page_kernel(
 #pragma unroll
     for (int u = 0; u < 4; ++u) ss = fmaf(res[u], res[u], ss);
     ss = warp_sum(ss);
-    float rms = sqrtf(ss / (float)KILN_HEAD_DIM);
+    float rms = sqrtf(ss / (float)BARBATOS_HEAD_DIM);
     float scale = rms * 0.9957f;
     __half scale_h = __float2half_rn(scale);
     scale = __half2float(scale_h);
@@ -234,7 +234,7 @@ __global__ void residual_compact_page_kernel(
         packed |= (uint8_t)(code << (u * 2));
     }
 
-    const size_t res_page_stride = (size_t)kResVisits * 2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * kResVecBytes;
+    const size_t res_page_stride = (size_t)kResVisits * 2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * kResVecBytes;
     uint8_t* dst = res2_page_pool
         + (size_t)dst_res2_page_id * res_page_stride
         + (size_t)idx * kResVecBytes;
@@ -270,7 +270,7 @@ __global__ void __launch_bounds__(512) swa_attn_f32_kernel(
 ) {
     __shared__ float sm_m[kAttnWarps];
     __shared__ float sm_l[kAttnWarps];
-    __shared__ float sm_acc[kAttnWarps][KILN_HEAD_DIM];
+    __shared__ float sm_acc[kAttnWarps][BARBATOS_HEAD_DIM];
 
     const int row = blockIdx.x;
     const int h = blockIdx.y;
@@ -288,28 +288,28 @@ __global__ void __launch_bounds__(512) swa_attn_f32_kernel(
     const int lo = max(0, pr - window + 1);
     const int cap_mask = swa_cap - 1;
     const bool pow2_cap = (swa_cap & cap_mask) == 0;
-    const float scale = rsqrtf((float)KILN_HEAD_DIM);
-    kiln_pdl_wait();
+    const float scale = rsqrtf((float)BARBATOS_HEAD_DIM);
+    barbatos_pdl_wait();
 
-    const float4 qv_raw = *reinterpret_cast<const float4*>(q + ((size_t)row * KILN_Q_HEADS + h) * KILN_HEAD_DIM + lane * 4);
+    const float4 qv_raw = *reinterpret_cast<const float4*>(q + ((size_t)row * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM + lane * 4);
     const float4 qv = make_float4(qv_raw.x * scale, qv_raw.y * scale, qv_raw.z * scale, qv_raw.w * scale);
-    const float* r_ptr = r + ((size_t)row * KILN_Q_HEADS + h) * KILN_REL_LEN;
-    const float rv = (lane < KILN_REL_LEN) ? r_ptr[lane] : 0.0f;
+    const float* r_ptr = r + ((size_t)row * BARBATOS_Q_HEADS + h) * BARBATOS_REL_LEN;
+    const float rv = (lane < BARBATOS_REL_LEN) ? r_ptr[lane] : 0.0f;
 
-    float m = (warp == 0) ? sink[(size_t)row * KILN_Q_HEADS + h] : -INFINITY;
+    float m = (warp == 0) ? sink[(size_t)row * BARBATOS_Q_HEADS + h] : -INFINITY;
     float l = (warp == 0) ? 1.0f : 0.0f;
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
     for (int pk = lo + warp; pk <= pr; pk += kAttnWarps) {
         const int cell = pow2_cap ? (pk & cap_mask) : (pk % swa_cap);
-        const size_t kv_off = ((size_t)cell * KILN_KV_HEADS + g) * KILN_HEAD_DIM + lane * 4;
+        const size_t kv_off = ((size_t)cell * BARBATOS_KV_HEADS + g) * BARBATOS_HEAD_DIM + lane * 4;
         const float4 kv = load_fp8x4_f32(k_ring_fp8 + kv_off);
         const float4 vv = load_fp8x4_f32(v_ring_fp8 + kv_off);
 
         float lane_dot = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w)));
         const int dist = pr - pk;
-        if (dist < KILN_REL_EXTENT && lane < KILN_REL_LEN) {
-            lane_dot = fmaf(rv, __ldg(&rel_table[(size_t)dist * KILN_REL_LEN + lane]), lane_dot);
+        if (dist < BARBATOS_REL_EXTENT && lane < BARBATOS_REL_LEN) {
+            lane_dot = fmaf(rv, __ldg(&rel_table[(size_t)dist * BARBATOS_REL_LEN + lane]), lane_dot);
         }
         const float dot = warp_sum(lane_dot);
 
@@ -358,9 +358,9 @@ __global__ void __launch_bounds__(512) swa_attn_f32_kernel(
             }
         }
         const float inv_l = 1.0f / lg;
-        const size_t goff = ((size_t)row * KILN_Q_HEADS + h) * KILN_HEAD_DIM + lane * 4;
+        const size_t goff = ((size_t)row * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM + lane * 4;
         const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
-        kiln_pdl_launch_dependents();
+        barbatos_pdl_launch_dependents();
         store_attn_head_out(
             row, h, lane,
             (o0 * inv_l) * sigmoidf_(gv.x),
@@ -394,7 +394,7 @@ __global__ void __launch_bounds__(512) paged_full_attn_f32_kernel(
 ) {
     __shared__ float sm_m[kAttnWarps];
     __shared__ float sm_l[kAttnWarps];
-    __shared__ float sm_acc[kAttnWarps][KILN_HEAD_DIM];
+    __shared__ float sm_acc[kAttnWarps][BARBATOS_HEAD_DIM];
 
     const int row = blockIdx.x;
     const int h = blockIdx.y;
@@ -410,41 +410,41 @@ __global__ void __launch_bounds__(512) paged_full_attn_f32_kernel(
     }
 
     const int pr = pos[row];
-    const float scale = rsqrtf((float)KILN_HEAD_DIM);
-    kiln_pdl_wait();
+    const float scale = rsqrtf((float)BARBATOS_HEAD_DIM);
+    barbatos_pdl_wait();
 
-    const float4 qv_raw = *reinterpret_cast<const float4*>(q + ((size_t)row * KILN_Q_HEADS + h) * KILN_HEAD_DIM + lane * 4);
+    const float4 qv_raw = *reinterpret_cast<const float4*>(q + ((size_t)row * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM + lane * 4);
     const float4 qv = make_float4(qv_raw.x * scale, qv_raw.y * scale, qv_raw.z * scale, qv_raw.w * scale);
-    const float* r_ptr = r + ((size_t)row * KILN_Q_HEADS + h) * KILN_REL_LEN;
-    const float rv = (lane < KILN_REL_LEN) ? r_ptr[lane] : 0.0f;
+    const float* r_ptr = r + ((size_t)row * BARBATOS_Q_HEADS + h) * BARBATOS_REL_LEN;
+    const float rv = (lane < BARBATOS_REL_LEN) ? r_ptr[lane] : 0.0f;
 
-    float m = (warp == 0) ? sink[(size_t)row * KILN_Q_HEADS + h] : -INFINITY;
+    float m = (warp == 0) ? sink[(size_t)row * BARBATOS_Q_HEADS + h] : -INFINITY;
     float l = (warp == 0) ? 1.0f : 0.0f;
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
-    const size_t page_stride = (size_t)kFullVisits * 2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
-    const size_t visit_stride = (size_t)2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
-    const size_t kv_stride = (size_t)KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
-    const size_t res_page_stride = (size_t)kResVisits * 2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * kResVecBytes;
-    const size_t res_slot_stride = (size_t)2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * kResVecBytes;
-    const size_t res_kv_stride = (size_t)KILN_PAGE_TOKENS * KILN_KV_HEADS * kResVecBytes;
-    const size_t vec_off = ((size_t)warp * KILN_KV_HEADS + g) * KILN_HEAD_DIM;
-    const size_t res_vec_off = ((size_t)warp * KILN_KV_HEADS + g) * kResVecBytes;
+    const size_t page_stride = (size_t)kFullVisits * 2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
+    const size_t visit_stride = (size_t)2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
+    const size_t kv_stride = (size_t)BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
+    const size_t res_page_stride = (size_t)kResVisits * 2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * kResVecBytes;
+    const size_t res_slot_stride = (size_t)2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * kResVecBytes;
+    const size_t res_kv_stride = (size_t)BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * kResVecBytes;
+    const size_t vec_off = ((size_t)warp * BARBATOS_KV_HEADS + g) * BARBATOS_HEAD_DIM;
+    const size_t res_vec_off = ((size_t)warp * BARBATOS_KV_HEADS + g) * kResVecBytes;
 
     // 16 warps == 16 tokens/page -> 1 exact token per page per warp, ZERO inner token loop!
-    const int num_pages = (pr / KILN_PAGE_TOKENS) + 1;
+    const int num_pages = (pr / BARBATOS_PAGE_TOKENS) + 1;
     for (int pg = 0; pg < num_pages; ++pg) {
-        const int pk = pg * KILN_PAGE_TOKENS + warp;
+        const int pk = pg * BARBATOS_PAGE_TOKENS + warp;
         if (pk > pr) break;
         const uint32_t phys = page_ids[pg];
-        const uint8_t enc = page_encodings ? page_encodings[pg] : (uint8_t)KILN_KV_FP8_EXACT;
+        const uint8_t enc = page_encodings ? page_encodings[pg] : (uint8_t)BARBATOS_KV_FP8_EXACT;
         const uint8_t* page_base = fp8_page_pool + (size_t)phys * page_stride;
 
-        const bool use_res2 = (enc == KILN_KV_LOOP_RESIDUAL_INT2)
+        const bool use_res2 = (enc == BARBATOS_KV_LOOP_RESIDUAL_INT2)
             && (res_slot_idx >= 0) && (anchor_visit_idx >= 0)
             && (res2_page_pool != nullptr) && (res2_page_ids != nullptr)
             && (res2_page_ids[pg] != 0xFFFFFFFFu);
-        const bool use_shared = (enc == KILN_KV_LOOP_ANCHOR_SHARED) && (anchor_visit_idx >= 0);
+        const bool use_shared = (enc == BARBATOS_KV_LOOP_ANCHOR_SHARED) && (anchor_visit_idx >= 0);
 
         const int read_visit = (use_res2 || use_shared) ? anchor_visit_idx : full_visit_idx;
         const uint8_t* k_ptr = page_base + (size_t)read_visit * visit_stride + vec_off;
@@ -467,8 +467,8 @@ __global__ void __launch_bounds__(512) paged_full_attn_f32_kernel(
 
         float lane_dot = fmaf(qv.x, kf.x, fmaf(qv.y, kf.y, fmaf(qv.z, kf.z, qv.w * kf.w)));
         const int dist = pr - pk;
-        if (dist < KILN_REL_EXTENT && lane < KILN_REL_LEN) {
-            lane_dot = fmaf(rv, __ldg(&rel_table[(size_t)dist * KILN_REL_LEN + lane]), lane_dot);
+        if (dist < BARBATOS_REL_EXTENT && lane < BARBATOS_REL_LEN) {
+            lane_dot = fmaf(rv, __ldg(&rel_table[(size_t)dist * BARBATOS_REL_LEN + lane]), lane_dot);
         }
         const float dot = warp_sum(lane_dot);
 
@@ -517,9 +517,9 @@ __global__ void __launch_bounds__(512) paged_full_attn_f32_kernel(
             }
         }
         const float inv_l = 1.0f / lg;
-        const size_t goff = ((size_t)row * KILN_Q_HEADS + h) * KILN_HEAD_DIM + lane * 4;
+        const size_t goff = ((size_t)row * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM + lane * 4;
         const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
-        kiln_pdl_launch_dependents();
+        barbatos_pdl_launch_dependents();
         store_attn_head_out(
             row, h, lane,
             (o0 * inv_l) * sigmoidf_(gv.x),
@@ -536,7 +536,7 @@ __global__ void __launch_bounds__(512) paged_full_attn_f32_kernel(
 // Each block has 2 warps (64 threads) -> 16 warps per head splitting KV tokens in parallel!
 constexpr int kSplitKBlocks = 8;
 constexpr int kSplitKWarps = 2;
-constexpr int kSplitKStride = KILN_HEAD_DIM + 4; // 132 floats (528B, 16-byte aligned for float4!)
+constexpr int kSplitKStride = BARBATOS_HEAD_DIM + 4; // 132 floats (528B, 16-byte aligned for float4!)
 
 __global__ void __launch_bounds__(64) swa_attn_splitk_part_kernel(
     const float* __restrict__ q,
@@ -552,7 +552,7 @@ __global__ void __launch_bounds__(64) swa_attn_splitk_part_kernel(
 ) {
     __shared__ float sm_m[kSplitKWarps];
     __shared__ float sm_l[kSplitKWarps];
-    __shared__ float sm_acc[kSplitKWarps][KILN_HEAD_DIM];
+    __shared__ float sm_acc[kSplitKWarps][BARBATOS_HEAD_DIM];
 
     const int sp = blockIdx.x; // 0..7
     const int h = blockIdx.y;  // 0..23
@@ -564,13 +564,13 @@ __global__ void __launch_bounds__(64) swa_attn_splitk_part_kernel(
     const int lo = max(0, pr - window + 1);
     const int cap_mask = swa_cap - 1;
     const bool pow2_cap = (swa_cap & cap_mask) == 0;
-    const float scale = rsqrtf((float)KILN_HEAD_DIM);
-    kiln_pdl_wait();
+    const float scale = rsqrtf((float)BARBATOS_HEAD_DIM);
+    barbatos_pdl_wait();
 
-    const float4 qv_raw = *reinterpret_cast<const float4*>(q + (size_t)h * KILN_HEAD_DIM + lane * 4);
+    const float4 qv_raw = *reinterpret_cast<const float4*>(q + (size_t)h * BARBATOS_HEAD_DIM + lane * 4);
     const float4 qv = make_float4(qv_raw.x * scale, qv_raw.y * scale, qv_raw.z * scale, qv_raw.w * scale);
-    const float* r_ptr = r + (size_t)h * KILN_REL_LEN;
-    const float rv = (lane < KILN_REL_LEN) ? r_ptr[lane] : 0.0f;
+    const float* r_ptr = r + (size_t)h * BARBATOS_REL_LEN;
+    const float rv = (lane < BARBATOS_REL_LEN) ? r_ptr[lane] : 0.0f;
 
     const int global_w = sp * kSplitKWarps + warp;
     const int total_w = kSplitKBlocks * kSplitKWarps;
@@ -581,14 +581,14 @@ __global__ void __launch_bounds__(64) swa_attn_splitk_part_kernel(
 
     for (int pk = lo + global_w; pk <= pr; pk += total_w) {
         const int cell = pow2_cap ? (pk & cap_mask) : (pk % swa_cap);
-        const size_t kv_off = ((size_t)cell * KILN_KV_HEADS + g) * KILN_HEAD_DIM + lane * 4;
+        const size_t kv_off = ((size_t)cell * BARBATOS_KV_HEADS + g) * BARBATOS_HEAD_DIM + lane * 4;
         const float4 kv = load_fp8x4_f32(k_ring_fp8 + kv_off);
         const float4 vv = load_fp8x4_f32(v_ring_fp8 + kv_off);
 
         float lane_dot = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w)));
         const int dist = pr - pk;
-        if (dist < KILN_REL_EXTENT && lane < KILN_REL_LEN) {
-            lane_dot = fmaf(rv, __ldg(&rel_table[(size_t)dist * KILN_REL_LEN + lane]), lane_dot);
+        if (dist < BARBATOS_REL_EXTENT && lane < BARBATOS_REL_LEN) {
+            lane_dot = fmaf(rv, __ldg(&rel_table[(size_t)dist * BARBATOS_REL_LEN + lane]), lane_dot);
         }
         const float dot = warp_sum(lane_dot);
 
@@ -629,9 +629,9 @@ __global__ void __launch_bounds__(64) swa_attn_splitk_part_kernel(
             }
         }
         float* dst = splitk_buf + (size_t)(h * kSplitKBlocks + sp) * kSplitKStride;
-        kiln_pdl_launch_dependents();
+        barbatos_pdl_launch_dependents();
         *reinterpret_cast<float4*>(dst + lane * 4) = make_float4(o0, o1, o2, o3);
-        if (lane == 0) { dst[KILN_HEAD_DIM] = mg; dst[KILN_HEAD_DIM + 1] = lg; }
+        if (lane == 0) { dst[BARBATOS_HEAD_DIM] = mg; dst[BARBATOS_HEAD_DIM + 1] = lg; }
     }
 }
 
@@ -654,7 +654,7 @@ __global__ void __launch_bounds__(64) paged_full_attn_splitk_part_kernel(
 ) {
     __shared__ float sm_m[kSplitKWarps];
     __shared__ float sm_l[kSplitKWarps];
-    __shared__ float sm_acc[kSplitKWarps][KILN_HEAD_DIM];
+    __shared__ float sm_acc[kSplitKWarps][BARBATOS_HEAD_DIM];
 
     const int sp = blockIdx.x;
     const int h = blockIdx.y;
@@ -663,12 +663,12 @@ __global__ void __launch_bounds__(64) paged_full_attn_splitk_part_kernel(
     const int lane = threadIdx.x & 31;
 
     const int pr = pos[0];
-    const float scale = rsqrtf((float)KILN_HEAD_DIM);
-    kiln_pdl_wait();
-    const float4 qv_raw = *reinterpret_cast<const float4*>(q + (size_t)h * KILN_HEAD_DIM + lane * 4);
+    const float scale = rsqrtf((float)BARBATOS_HEAD_DIM);
+    barbatos_pdl_wait();
+    const float4 qv_raw = *reinterpret_cast<const float4*>(q + (size_t)h * BARBATOS_HEAD_DIM + lane * 4);
     const float4 qv = make_float4(qv_raw.x * scale, qv_raw.y * scale, qv_raw.z * scale, qv_raw.w * scale);
-    const float* r_ptr = r + (size_t)h * KILN_REL_LEN;
-    const float rv = (lane < KILN_REL_LEN) ? r_ptr[lane] : 0.0f;
+    const float* r_ptr = r + (size_t)h * BARBATOS_REL_LEN;
+    const float rv = (lane < BARBATOS_REL_LEN) ? r_ptr[lane] : 0.0f;
 
     const int global_w = sp * kSplitKWarps + warp;
 
@@ -676,33 +676,33 @@ __global__ void __launch_bounds__(64) paged_full_attn_splitk_part_kernel(
     float l = (global_w == 0) ? 1.0f : 0.0f;
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
-    const size_t page_stride = (size_t)kFullVisits * 2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
-    const size_t visit_stride = (size_t)2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
-    const size_t kv_stride = (size_t)KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
-    const size_t res_page_stride = (size_t)kResVisits * 2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * kResVecBytes;
-    const size_t res_slot_stride = (size_t)2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * kResVecBytes;
-    const size_t res_kv_stride = (size_t)KILN_PAGE_TOKENS * KILN_KV_HEADS * kResVecBytes;
+    const size_t page_stride = (size_t)kFullVisits * 2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
+    const size_t visit_stride = (size_t)2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
+    const size_t kv_stride = (size_t)BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
+    const size_t res_page_stride = (size_t)kResVisits * 2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * kResVecBytes;
+    const size_t res_slot_stride = (size_t)2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * kResVecBytes;
+    const size_t res_kv_stride = (size_t)BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * kResVecBytes;
 
     // Each global warp handles token offset global_w (0..15) inside EVERY 16-token page!!
     // ZERO inner token loop overhead — 1 exact token per page per warp!
-    const int num_pages = (pr / KILN_PAGE_TOKENS) + 1;
+    const int num_pages = (pr / BARBATOS_PAGE_TOKENS) + 1;
     for (int pg = 0; pg < num_pages; ++pg) {
-        const int pk = pg * KILN_PAGE_TOKENS + global_w;
+        const int pk = pg * BARBATOS_PAGE_TOKENS + global_w;
         if (pk > pr) break;
         const uint32_t phys = page_ids[pg];
-        const uint8_t enc = page_encodings ? page_encodings[pg] : (uint8_t)KILN_KV_FP8_EXACT;
+        const uint8_t enc = page_encodings ? page_encodings[pg] : (uint8_t)BARBATOS_KV_FP8_EXACT;
         const uint8_t* page_base = fp8_page_pool + (size_t)phys * page_stride;
 
-        const bool use_res2 = (enc == KILN_KV_LOOP_RESIDUAL_INT2)
+        const bool use_res2 = (enc == BARBATOS_KV_LOOP_RESIDUAL_INT2)
             && (res_slot_idx >= 0) && (anchor_visit_idx >= 0)
             && (res2_page_pool != nullptr) && (res2_page_ids != nullptr)
             && (res2_page_ids[pg] != 0xFFFFFFFFu);
-        const bool use_shared = (enc == KILN_KV_LOOP_ANCHOR_SHARED) && (anchor_visit_idx >= 0);
+        const bool use_shared = (enc == BARBATOS_KV_LOOP_ANCHOR_SHARED) && (anchor_visit_idx >= 0);
 
         const int read_visit = (use_res2 || use_shared) ? anchor_visit_idx : full_visit_idx;
         const uint8_t* k_visit_base = page_base + (size_t)read_visit * visit_stride;
         const uint8_t* v_visit_base = k_visit_base + kv_stride;
-        const size_t vec_off = ((size_t)global_w * KILN_KV_HEADS + g) * KILN_HEAD_DIM;
+        const size_t vec_off = ((size_t)global_w * BARBATOS_KV_HEADS + g) * BARBATOS_HEAD_DIM;
         const uint8_t* k_ptr = k_visit_base + vec_off;
         const uint8_t* v_ptr = v_visit_base + vec_off;
 
@@ -711,7 +711,7 @@ __global__ void __launch_bounds__(64) paged_full_attn_splitk_part_kernel(
             const uint8_t* rb = res2_page_pool
                 + (size_t)res2_page_ids[pg] * res_page_stride
                 + (size_t)res_slot_idx * res_slot_stride;
-            const size_t roff = ((size_t)global_w * KILN_KV_HEADS + g) * kResVecBytes;
+            const size_t roff = ((size_t)global_w * BARBATOS_KV_HEADS + g) * kResVecBytes;
             float kv_arr[4], vv_arr[4];
             load_res2_vec4(k_ptr, rb + roff, lane, kv_arr);
             load_res2_vec4(v_ptr, rb + res_kv_stride + roff, lane, vv_arr);
@@ -724,8 +724,8 @@ __global__ void __launch_bounds__(64) paged_full_attn_splitk_part_kernel(
 
         float lane_dot = fmaf(qv.x, kf.x, fmaf(qv.y, kf.y, fmaf(qv.z, kf.z, qv.w * kf.w)));
         const int dist = pr - pk;
-        if (dist < KILN_REL_EXTENT && lane < KILN_REL_LEN) {
-            lane_dot = fmaf(rv, __ldg(&rel_table[(size_t)dist * KILN_REL_LEN + lane]), lane_dot);
+        if (dist < BARBATOS_REL_EXTENT && lane < BARBATOS_REL_LEN) {
+            lane_dot = fmaf(rv, __ldg(&rel_table[(size_t)dist * BARBATOS_REL_LEN + lane]), lane_dot);
         }
         const float dot = warp_sum(lane_dot);
 
@@ -766,9 +766,9 @@ __global__ void __launch_bounds__(64) paged_full_attn_splitk_part_kernel(
             }
         }
         float* dst = splitk_buf + (size_t)(h * kSplitKBlocks + sp) * kSplitKStride;
-        kiln_pdl_launch_dependents();
+        barbatos_pdl_launch_dependents();
         *reinterpret_cast<float4*>(dst + lane * 4) = make_float4(o0, o1, o2, o3);
-        if (lane == 0) { dst[KILN_HEAD_DIM] = mg; dst[KILN_HEAD_DIM + 1] = lg; }
+        if (lane == 0) { dst[BARBATOS_HEAD_DIM] = mg; dst[BARBATOS_HEAD_DIM + 1] = lg; }
     }
 }
 
@@ -782,16 +782,16 @@ __global__ void __launch_bounds__(32) attn_splitk_merge_kernel(
     const int h = blockIdx.x;
     const int lane = threadIdx.x;
     const float* base = splitk_buf + (size_t)(h * kSplitKBlocks) * kSplitKStride;
-    const float4 gv = *reinterpret_cast<const float4*>(gate + (size_t)h * KILN_HEAD_DIM + lane * 4);
-    kiln_pdl_wait();
+    const float4 gv = *reinterpret_cast<const float4*>(gate + (size_t)h * BARBATOS_HEAD_DIM + lane * 4);
+    barbatos_pdl_wait();
 
     float ms[kSplitKBlocks], ls[kSplitKBlocks];
     float mg = -INFINITY;
 #pragma unroll
     for (int sp = 0; sp < kSplitKBlocks; ++sp) {
         const float* p = base + sp * kSplitKStride;
-        ms[sp] = p[KILN_HEAD_DIM];
-        ls[sp] = p[KILN_HEAD_DIM + 1];
+        ms[sp] = p[BARBATOS_HEAD_DIM];
+        ls[sp] = p[BARBATOS_HEAD_DIM + 1];
         if (ls[sp] > 0.0f) mg = fmaxf(mg, ms[sp]);
     }
     float lg = 0.0f;
@@ -807,7 +807,7 @@ __global__ void __launch_bounds__(32) attn_splitk_merge_kernel(
         }
     }
     const float inv_l = 1.0f / lg;
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     store_attn_head_out(
         0, h, lane,
         (o0 * inv_l) * sigmoidf_(gv.x),
@@ -843,7 +843,7 @@ __global__ void __launch_bounds__(512, 2) swa_attn_gqa3_f32_kernel(
 ) {
     __shared__ float sm_m[kAttnWarps];
     __shared__ float sm_l[kAttnWarps];
-    __shared__ float sm_acc[kAttnWarps][KILN_HEAD_DIM];
+    __shared__ float sm_acc[kAttnWarps][BARBATOS_HEAD_DIM];
 
     const int row = blockIdx.x;
     const int g = blockIdx.y; // 0..7
@@ -861,24 +861,24 @@ __global__ void __launch_bounds__(512, 2) swa_attn_gqa3_f32_kernel(
     const int lo = max(0, pr - window + 1);
     const int cap_mask = swa_cap - 1;
     const bool pow2_cap = (swa_cap & cap_mask) == 0;
-    const float scale = rsqrtf((float)KILN_HEAD_DIM);
-    kiln_pdl_wait();
+    const float scale = rsqrtf((float)BARBATOS_HEAD_DIM);
+    barbatos_pdl_wait();
 
     const int h0 = g * 3;
-    const float4 q0r = *reinterpret_cast<const float4*>(q + ((size_t)row * KILN_Q_HEADS + h0 + 0) * KILN_HEAD_DIM + lane * 4);
-    const float4 q1r = *reinterpret_cast<const float4*>(q + ((size_t)row * KILN_Q_HEADS + h0 + 1) * KILN_HEAD_DIM + lane * 4);
-    const float4 q2r = *reinterpret_cast<const float4*>(q + ((size_t)row * KILN_Q_HEADS + h0 + 2) * KILN_HEAD_DIM + lane * 4);
+    const float4 q0r = *reinterpret_cast<const float4*>(q + ((size_t)row * BARBATOS_Q_HEADS + h0 + 0) * BARBATOS_HEAD_DIM + lane * 4);
+    const float4 q1r = *reinterpret_cast<const float4*>(q + ((size_t)row * BARBATOS_Q_HEADS + h0 + 1) * BARBATOS_HEAD_DIM + lane * 4);
+    const float4 q2r = *reinterpret_cast<const float4*>(q + ((size_t)row * BARBATOS_Q_HEADS + h0 + 2) * BARBATOS_HEAD_DIM + lane * 4);
     const float4 q0 = make_float4(q0r.x * scale, q0r.y * scale, q0r.z * scale, q0r.w * scale);
     const float4 q1 = make_float4(q1r.x * scale, q1r.y * scale, q1r.z * scale, q1r.w * scale);
     const float4 q2 = make_float4(q2r.x * scale, q2r.y * scale, q2r.z * scale, q2r.w * scale);
-    const float rv0 = (lane < KILN_REL_LEN) ? r[((size_t)row * KILN_Q_HEADS + h0 + 0) * KILN_REL_LEN + lane] : 0.0f;
-    const float rv1 = (lane < KILN_REL_LEN) ? r[((size_t)row * KILN_Q_HEADS + h0 + 1) * KILN_REL_LEN + lane] : 0.0f;
-    const float rv2 = (lane < KILN_REL_LEN) ? r[((size_t)row * KILN_Q_HEADS + h0 + 2) * KILN_REL_LEN + lane] : 0.0f;
+    const float rv0 = (lane < BARBATOS_REL_LEN) ? r[((size_t)row * BARBATOS_Q_HEADS + h0 + 0) * BARBATOS_REL_LEN + lane] : 0.0f;
+    const float rv1 = (lane < BARBATOS_REL_LEN) ? r[((size_t)row * BARBATOS_Q_HEADS + h0 + 1) * BARBATOS_REL_LEN + lane] : 0.0f;
+    const float rv2 = (lane < BARBATOS_REL_LEN) ? r[((size_t)row * BARBATOS_Q_HEADS + h0 + 2) * BARBATOS_REL_LEN + lane] : 0.0f;
 
     const bool is_sink_w = (sp == 0 && warp == 0);
-    float m0 = is_sink_w ? sink[(size_t)row * KILN_Q_HEADS + h0 + 0] : -INFINITY;
-    float m1 = is_sink_w ? sink[(size_t)row * KILN_Q_HEADS + h0 + 1] : -INFINITY;
-    float m2 = is_sink_w ? sink[(size_t)row * KILN_Q_HEADS + h0 + 2] : -INFINITY;
+    float m0 = is_sink_w ? sink[(size_t)row * BARBATOS_Q_HEADS + h0 + 0] : -INFINITY;
+    float m1 = is_sink_w ? sink[(size_t)row * BARBATOS_Q_HEADS + h0 + 1] : -INFINITY;
+    float m2 = is_sink_w ? sink[(size_t)row * BARBATOS_Q_HEADS + h0 + 2] : -INFINITY;
     float l0 = is_sink_w ? 1.0f : 0.0f;
     float l1 = is_sink_w ? 1.0f : 0.0f;
     float l2 = is_sink_w ? 1.0f : 0.0f;
@@ -889,7 +889,7 @@ __global__ void __launch_bounds__(512, 2) swa_attn_gqa3_f32_kernel(
     constexpr int kStride = SPLIT_K * kAttnWarps;
     for (int pk = lo + sp * kAttnWarps + warp; pk <= pr; pk += kStride) {
         const int cell = pow2_cap ? (pk & cap_mask) : (pk % swa_cap);
-        const size_t kv_off = ((size_t)cell * KILN_KV_HEADS + g) * KILN_HEAD_DIM + lane * 4;
+        const size_t kv_off = ((size_t)cell * BARBATOS_KV_HEADS + g) * BARBATOS_HEAD_DIM + lane * 4;
         const float4 kv = load_fp8x4_f32(k_ring_fp8 + kv_off);
         const float4 vv = load_fp8x4_f32(v_ring_fp8 + kv_off);
 
@@ -897,8 +897,8 @@ __global__ void __launch_bounds__(512, 2) swa_attn_gqa3_f32_kernel(
         float d1 = fmaf(q1.x, kv.x, fmaf(q1.y, kv.y, fmaf(q1.z, kv.z, q1.w * kv.w)));
         float d2 = fmaf(q2.x, kv.x, fmaf(q2.y, kv.y, fmaf(q2.z, kv.z, q2.w * kv.w)));
         const int dist = pr - pk;
-        if (dist < KILN_REL_EXTENT && lane < KILN_REL_LEN) {
-            const float rt = __ldg(&rel_table[(size_t)dist * KILN_REL_LEN + lane]);
+        if (dist < BARBATOS_REL_EXTENT && lane < BARBATOS_REL_LEN) {
+            const float rt = __ldg(&rel_table[(size_t)dist * BARBATOS_REL_LEN + lane]);
             d0 = fmaf(rv0, rt, d0);
             d1 = fmaf(rv1, rt, d1);
             d2 = fmaf(rv2, rt, d2);
@@ -965,15 +965,15 @@ __global__ void __launch_bounds__(512, 2) swa_attn_gqa3_f32_kernel(
                 }
             }
             if constexpr (SPLIT_K > 1) {
-                if (qi == 2) kiln_pdl_launch_dependents();
-                float* dst = splitk_buf + (size_t)(((size_t)row * KILN_Q_HEADS + h) * SPLIT_K + sp) * kSplitKStride;
+                if (qi == 2) barbatos_pdl_launch_dependents();
+                float* dst = splitk_buf + (size_t)(((size_t)row * BARBATOS_Q_HEADS + h) * SPLIT_K + sp) * kSplitKStride;
                 *reinterpret_cast<float4*>(dst + lane * 4) = make_float4(o0, o1, o2, o3);
-                if (lane == 0) { dst[KILN_HEAD_DIM] = mg; dst[KILN_HEAD_DIM + 1] = lg; }
+                if (lane == 0) { dst[BARBATOS_HEAD_DIM] = mg; dst[BARBATOS_HEAD_DIM + 1] = lg; }
             } else {
                 const float inv_l = 1.0f / lg;
-                const size_t goff = ((size_t)row * KILN_Q_HEADS + h) * KILN_HEAD_DIM + lane * 4;
+                const size_t goff = ((size_t)row * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM + lane * 4;
                 const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
-                if (qi == 2) kiln_pdl_launch_dependents();
+                if (qi == 2) barbatos_pdl_launch_dependents();
                 store_attn_head_out(
                     row, h, lane,
                     (o0 * inv_l) * sigmoidf_(gv.x), (o1 * inv_l) * sigmoidf_(gv.y),
@@ -1009,7 +1009,7 @@ __global__ void __launch_bounds__(512) paged_full_attn_gqa3_f32_kernel(
 ) {
     __shared__ float sm_m[kAttnWarps];
     __shared__ float sm_l[kAttnWarps];
-    __shared__ float sm_acc[kAttnWarps][KILN_HEAD_DIM];
+    __shared__ float sm_acc[kAttnWarps][BARBATOS_HEAD_DIM];
 
     const int row = blockIdx.x;
     const int g = blockIdx.y; // 0..7
@@ -1025,23 +1025,23 @@ __global__ void __launch_bounds__(512) paged_full_attn_gqa3_f32_kernel(
     }
 
     const int pr = pos[row];
-    const float scale = rsqrtf((float)KILN_HEAD_DIM);
-    kiln_pdl_wait();
+    const float scale = rsqrtf((float)BARBATOS_HEAD_DIM);
+    barbatos_pdl_wait();
     const int h0 = g * 3;
-    const float4 q0r = *reinterpret_cast<const float4*>(q + ((size_t)row * KILN_Q_HEADS + h0 + 0) * KILN_HEAD_DIM + lane * 4);
-    const float4 q1r = *reinterpret_cast<const float4*>(q + ((size_t)row * KILN_Q_HEADS + h0 + 1) * KILN_HEAD_DIM + lane * 4);
-    const float4 q2r = *reinterpret_cast<const float4*>(q + ((size_t)row * KILN_Q_HEADS + h0 + 2) * KILN_HEAD_DIM + lane * 4);
+    const float4 q0r = *reinterpret_cast<const float4*>(q + ((size_t)row * BARBATOS_Q_HEADS + h0 + 0) * BARBATOS_HEAD_DIM + lane * 4);
+    const float4 q1r = *reinterpret_cast<const float4*>(q + ((size_t)row * BARBATOS_Q_HEADS + h0 + 1) * BARBATOS_HEAD_DIM + lane * 4);
+    const float4 q2r = *reinterpret_cast<const float4*>(q + ((size_t)row * BARBATOS_Q_HEADS + h0 + 2) * BARBATOS_HEAD_DIM + lane * 4);
     const float4 q0 = make_float4(q0r.x * scale, q0r.y * scale, q0r.z * scale, q0r.w * scale);
     const float4 q1 = make_float4(q1r.x * scale, q1r.y * scale, q1r.z * scale, q1r.w * scale);
     const float4 q2 = make_float4(q2r.x * scale, q2r.y * scale, q2r.z * scale, q2r.w * scale);
-    const float rv0 = (lane < KILN_REL_LEN) ? r[((size_t)row * KILN_Q_HEADS + h0 + 0) * KILN_REL_LEN + lane] : 0.0f;
-    const float rv1 = (lane < KILN_REL_LEN) ? r[((size_t)row * KILN_Q_HEADS + h0 + 1) * KILN_REL_LEN + lane] : 0.0f;
-    const float rv2 = (lane < KILN_REL_LEN) ? r[((size_t)row * KILN_Q_HEADS + h0 + 2) * KILN_REL_LEN + lane] : 0.0f;
+    const float rv0 = (lane < BARBATOS_REL_LEN) ? r[((size_t)row * BARBATOS_Q_HEADS + h0 + 0) * BARBATOS_REL_LEN + lane] : 0.0f;
+    const float rv1 = (lane < BARBATOS_REL_LEN) ? r[((size_t)row * BARBATOS_Q_HEADS + h0 + 1) * BARBATOS_REL_LEN + lane] : 0.0f;
+    const float rv2 = (lane < BARBATOS_REL_LEN) ? r[((size_t)row * BARBATOS_Q_HEADS + h0 + 2) * BARBATOS_REL_LEN + lane] : 0.0f;
 
     const bool is_sink_w = (sp == 0 && warp == 0);
-    float m0 = is_sink_w ? sink[(size_t)row * KILN_Q_HEADS + h0 + 0] : -INFINITY;
-    float m1 = is_sink_w ? sink[(size_t)row * KILN_Q_HEADS + h0 + 1] : -INFINITY;
-    float m2 = is_sink_w ? sink[(size_t)row * KILN_Q_HEADS + h0 + 2] : -INFINITY;
+    float m0 = is_sink_w ? sink[(size_t)row * BARBATOS_Q_HEADS + h0 + 0] : -INFINITY;
+    float m1 = is_sink_w ? sink[(size_t)row * BARBATOS_Q_HEADS + h0 + 1] : -INFINITY;
+    float m2 = is_sink_w ? sink[(size_t)row * BARBATOS_Q_HEADS + h0 + 2] : -INFINITY;
     float l0 = is_sink_w ? 1.0f : 0.0f;
     float l1 = is_sink_w ? 1.0f : 0.0f;
     float l2 = is_sink_w ? 1.0f : 0.0f;
@@ -1049,28 +1049,28 @@ __global__ void __launch_bounds__(512) paged_full_attn_gqa3_f32_kernel(
     float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f;
     float a20 = 0.0f, a21 = 0.0f, a22 = 0.0f, a23 = 0.0f;
 
-    const size_t page_stride = (size_t)kFullVisits * 2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
-    const size_t visit_stride = (size_t)2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
-    const size_t kv_stride = (size_t)KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
-    const size_t res_page_stride = (size_t)kResVisits * 2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * kResVecBytes;
-    const size_t res_slot_stride = (size_t)2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * kResVecBytes;
-    const size_t res_kv_stride = (size_t)KILN_PAGE_TOKENS * KILN_KV_HEADS * kResVecBytes;
-    const size_t vec_off = ((size_t)warp * KILN_KV_HEADS + g) * KILN_HEAD_DIM;
-    const size_t res_vec_off = ((size_t)warp * KILN_KV_HEADS + g) * kResVecBytes;
+    const size_t page_stride = (size_t)kFullVisits * 2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
+    const size_t visit_stride = (size_t)2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
+    const size_t kv_stride = (size_t)BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
+    const size_t res_page_stride = (size_t)kResVisits * 2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * kResVecBytes;
+    const size_t res_slot_stride = (size_t)2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * kResVecBytes;
+    const size_t res_kv_stride = (size_t)BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * kResVecBytes;
+    const size_t vec_off = ((size_t)warp * BARBATOS_KV_HEADS + g) * BARBATOS_HEAD_DIM;
+    const size_t res_vec_off = ((size_t)warp * BARBATOS_KV_HEADS + g) * kResVecBytes;
 
-    const int num_pages = (pr / KILN_PAGE_TOKENS) + 1;
+    const int num_pages = (pr / BARBATOS_PAGE_TOKENS) + 1;
     for (int pg = sp; pg < num_pages; pg += SPLIT_K) {
-        const int pk = pg * KILN_PAGE_TOKENS + warp;
+        const int pk = pg * BARBATOS_PAGE_TOKENS + warp;
         if (pk > pr) break;
         const uint32_t phys = page_ids[pg];
-        const uint8_t enc = page_encodings ? page_encodings[pg] : (uint8_t)KILN_KV_FP8_EXACT;
+        const uint8_t enc = page_encodings ? page_encodings[pg] : (uint8_t)BARBATOS_KV_FP8_EXACT;
         const uint8_t* page_base = fp8_page_pool + (size_t)phys * page_stride;
 
-        const bool use_res2 = (enc == KILN_KV_LOOP_RESIDUAL_INT2)
+        const bool use_res2 = (enc == BARBATOS_KV_LOOP_RESIDUAL_INT2)
             && (res_slot_idx >= 0) && (anchor_visit_idx >= 0)
             && (res2_page_pool != nullptr) && (res2_page_ids != nullptr)
             && (res2_page_ids[pg] != 0xFFFFFFFFu);
-        const bool use_shared = (enc == KILN_KV_LOOP_ANCHOR_SHARED) && (anchor_visit_idx >= 0);
+        const bool use_shared = (enc == BARBATOS_KV_LOOP_ANCHOR_SHARED) && (anchor_visit_idx >= 0);
 
         const int read_visit = (use_res2 || use_shared) ? anchor_visit_idx : full_visit_idx;
         const uint8_t* k_ptr = page_base + (size_t)read_visit * visit_stride + vec_off;
@@ -1095,8 +1095,8 @@ __global__ void __launch_bounds__(512) paged_full_attn_gqa3_f32_kernel(
         float d1 = fmaf(q1.x, kf.x, fmaf(q1.y, kf.y, fmaf(q1.z, kf.z, q1.w * kf.w)));
         float d2 = fmaf(q2.x, kf.x, fmaf(q2.y, kf.y, fmaf(q2.z, kf.z, q2.w * kf.w)));
         const int dist = pr - pk;
-        if (dist < KILN_REL_EXTENT && lane < KILN_REL_LEN) {
-            const float rt = __ldg(&rel_table[(size_t)dist * KILN_REL_LEN + lane]);
+        if (dist < BARBATOS_REL_EXTENT && lane < BARBATOS_REL_LEN) {
+            const float rt = __ldg(&rel_table[(size_t)dist * BARBATOS_REL_LEN + lane]);
             d0 = fmaf(rv0, rt, d0);
             d1 = fmaf(rv1, rt, d1);
             d2 = fmaf(rv2, rt, d2);
@@ -1162,15 +1162,15 @@ __global__ void __launch_bounds__(512) paged_full_attn_gqa3_f32_kernel(
                 }
             }
             if constexpr (SPLIT_K > 1) {
-                if (qi == 2) kiln_pdl_launch_dependents();
-                float* dst = splitk_buf + (size_t)(((size_t)row * KILN_Q_HEADS + h) * SPLIT_K + sp) * kSplitKStride;
+                if (qi == 2) barbatos_pdl_launch_dependents();
+                float* dst = splitk_buf + (size_t)(((size_t)row * BARBATOS_Q_HEADS + h) * SPLIT_K + sp) * kSplitKStride;
                 *reinterpret_cast<float4*>(dst + lane * 4) = make_float4(o0, o1, o2, o3);
-                if (lane == 0) { dst[KILN_HEAD_DIM] = mg; dst[KILN_HEAD_DIM + 1] = lg; }
+                if (lane == 0) { dst[BARBATOS_HEAD_DIM] = mg; dst[BARBATOS_HEAD_DIM + 1] = lg; }
             } else {
                 const float inv_l = 1.0f / lg;
-                const size_t goff = ((size_t)row * KILN_Q_HEADS + h) * KILN_HEAD_DIM + lane * 4;
+                const size_t goff = ((size_t)row * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM + lane * 4;
                 const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
-                if (qi == 2) kiln_pdl_launch_dependents();
+                if (qi == 2) barbatos_pdl_launch_dependents();
                 store_attn_head_out(
                     row, h, lane,
                     (o0 * inv_l) * sigmoidf_(gv.x), (o1 * inv_l) * sigmoidf_(gv.y),
@@ -1193,18 +1193,18 @@ __global__ void __launch_bounds__(32) attn_gqa_splitk_merge_kernel(
     const int row = blockIdx.x;
     const int h = blockIdx.y;
     const int lane = threadIdx.x;
-    const float* base = splitk_buf + (size_t)((size_t)row * KILN_Q_HEADS + h) * SPLIT_K * kSplitKStride;
-    const size_t goff = ((size_t)row * KILN_Q_HEADS + h) * KILN_HEAD_DIM + lane * 4;
+    const float* base = splitk_buf + (size_t)((size_t)row * BARBATOS_Q_HEADS + h) * SPLIT_K * kSplitKStride;
+    const size_t goff = ((size_t)row * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM + lane * 4;
     const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
-    kiln_pdl_wait();
+    barbatos_pdl_wait();
 
     float ms[SPLIT_K], ls[SPLIT_K];
     float mg = -INFINITY;
 #pragma unroll
     for (int sp = 0; sp < SPLIT_K; ++sp) {
         const float* p = base + sp * kSplitKStride;
-        ms[sp] = p[KILN_HEAD_DIM];
-        ls[sp] = p[KILN_HEAD_DIM + 1];
+        ms[sp] = p[BARBATOS_HEAD_DIM];
+        ls[sp] = p[BARBATOS_HEAD_DIM + 1];
         if (ls[sp] > 0.0f) mg = fmaxf(mg, ms[sp]);
     }
     float lg = 0.0f;
@@ -1220,7 +1220,7 @@ __global__ void __launch_bounds__(32) attn_gqa_splitk_merge_kernel(
         }
     }
     const float inv_l = 1.0f / lg;
-    kiln_pdl_launch_dependents();
+    barbatos_pdl_launch_dependents();
     store_attn_head_out(
         row, h, lane,
         (o0 * inv_l) * sigmoidf_(gv.x), (o1 * inv_l) * sigmoidf_(gv.y),
@@ -1346,7 +1346,7 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
         __half2 hv = __floats2half2_rn(0.0f, 0.0f);
         if (rm < chunk) {
             const float2 rv = *reinterpret_cast<const float2*>(
-                r + ((size_t)(r0 + rm) * KILN_Q_HEADS + (g * 3 + qh)) * KILN_REL_LEN + c2 * 2);
+                r + ((size_t)(r0 + rm) * BARBATOS_Q_HEADS + (g * 3 + qh)) * BARBATOS_REL_LEN + c2 * 2);
             hv = __floats2half2_rn(rv.x, rv.y);
         }
         *reinterpret_cast<__half2*>(&sm.main.r[qh][rm][c2 * 2]) = hv;
@@ -1364,12 +1364,12 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
     }
 
     // Load Q[16, 128] for this warp's (wm, qi) slice scaled by rsqrt(128) into FP16 MMA registers
-    const float scale = rsqrtf((float)KILN_HEAD_DIM);
+    const float scale = rsqrtf((float)BARBATOS_HEAD_DIM);
     uint32_t q_reg[8][4];
     const int rm0 = wm * 16 + group;
     const int rm1 = rm0 + 8;
-    const float* qp0 = (rm0 < chunk) ? (q + ((size_t)(r0 + rm0) * KILN_Q_HEADS + h) * KILN_HEAD_DIM) : nullptr;
-    const float* qp1 = (rm1 < chunk) ? (q + ((size_t)(r0 + rm1) * KILN_Q_HEADS + h) * KILN_HEAD_DIM) : nullptr;
+    const float* qp0 = (rm0 < chunk) ? (q + ((size_t)(r0 + rm0) * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM) : nullptr;
+    const float* qp1 = (rm1 < chunk) ? (q + ((size_t)(r0 + rm1) * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM) : nullptr;
 #pragma unroll
     for (int kc = 0; kc < 8; ++kc) {
         const int k0 = kc * 16 + t4 * 2;
@@ -1394,8 +1394,8 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
     }
 
     // Initialize online softmax with exact attention sink
-    float m0 = (rm0 < chunk) ? sink[(size_t)(r0 + rm0) * KILN_Q_HEADS + h] : 0.0f;
-    float m1 = (rm1 < chunk) ? sink[(size_t)(r0 + rm1) * KILN_Q_HEADS + h] : 0.0f;
+    float m0 = (rm0 < chunk) ? sink[(size_t)(r0 + rm0) * BARBATOS_Q_HEADS + h] : 0.0f;
+    float m1 = (rm1 < chunk) ? sink[(size_t)(r0 + rm1) * BARBATOS_Q_HEADS + h] : 0.0f;
     float l0 = 1.0f;
     float l1 = 1.0f;
     float o_reg[16][4];
@@ -1412,20 +1412,20 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
     const int cap_mask = swa_cap - 1;
     const bool pow2_cap = IS_SWA ? ((swa_cap & cap_mask) == 0) : false;
 
-    const size_t page_stride = (size_t)kFullVisits * 2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
-    const size_t visit_stride = (size_t)2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
-    const size_t kv_stride = (size_t)KILN_PAGE_TOKENS * KILN_KV_HEADS * KILN_HEAD_DIM;
-    const size_t res_page_stride = (size_t)kResVisits * 2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * kResVecBytes;
-    const size_t res_slot_stride = (size_t)2 * KILN_PAGE_TOKENS * KILN_KV_HEADS * kResVecBytes;
-    const size_t res_kv_stride = (size_t)KILN_PAGE_TOKENS * KILN_KV_HEADS * kResVecBytes;
+    const size_t page_stride = (size_t)kFullVisits * 2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
+    const size_t visit_stride = (size_t)2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
+    const size_t kv_stride = (size_t)BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
+    const size_t res_page_stride = (size_t)kResVisits * 2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * kResVecBytes;
+    const size_t res_slot_stride = (size_t)2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * kResVecBytes;
+    const size_t res_kv_stride = (size_t)BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * kResVecBytes;
 
     const int k_tile_start = IS_SWA ? (max(0, pr_min - window + 1)) : 0;
     const int num_tiles = IS_SWA
-        ? ((pr_max - k_tile_start) / KILN_PAGE_TOKENS + 1)
-        : ((pr_max / KILN_PAGE_TOKENS) + 1);
+        ? ((pr_max - k_tile_start) / BARBATOS_PAGE_TOKENS + 1)
+        : ((pr_max / BARBATOS_PAGE_TOKENS) + 1);
 
     for (int tile = 0; tile < num_tiles; ++tile) {
-        const int k_base = IS_SWA ? (k_tile_start + tile * KILN_PAGE_TOKENS) : (tile * KILN_PAGE_TOKENS);
+        const int k_base = IS_SWA ? (k_tile_start + tile * BARBATOS_PAGE_TOKENS) : (tile * BARBATOS_PAGE_TOKENS);
 
         // 1. All 6 warps cooperatively load 16-token KV tile (2-3 tokens/warp instead of 5-6!)
         if constexpr (IS_SWA) {
@@ -1433,7 +1433,7 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
                 const int pk = k_base + tok;
                 if (pk <= pr_max) {
                     const int cell = pow2_cap ? (pk & cap_mask) : (pk % swa_cap);
-                    const size_t kv_off = ((size_t)cell * KILN_KV_HEADS + g) * KILN_HEAD_DIM + lane * 4;
+                    const size_t kv_off = ((size_t)cell * BARBATOS_KV_HEADS + g) * BARBATOS_HEAD_DIM + lane * 4;
                     __half2 kh0, kh1, vh0, vh1;
                     load_fp8x4_h2(k_ring_fp8 + kv_off, kh0, kh1);
                     load_fp8x4_h2(v_ring_fp8 + kv_off, vh0, vh1);
@@ -1454,13 +1454,13 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
             }
         } else {
             const uint32_t phys = page_ids[tile];
-            const uint8_t enc = page_encodings ? page_encodings[tile] : (uint8_t)KILN_KV_FP8_EXACT;
+            const uint8_t enc = page_encodings ? page_encodings[tile] : (uint8_t)BARBATOS_KV_FP8_EXACT;
             const uint8_t* page_base = fp8_page_pool + (size_t)phys * page_stride;
-            const bool use_res2 = (enc == KILN_KV_LOOP_RESIDUAL_INT2)
+            const bool use_res2 = (enc == BARBATOS_KV_LOOP_RESIDUAL_INT2)
                 && (res_slot_idx >= 0) && (anchor_visit_idx >= 0)
                 && (res2_page_pool != nullptr) && (res2_page_ids != nullptr)
                 && (res2_page_ids[tile] != 0xFFFFFFFFu);
-            const bool use_shared = (enc == KILN_KV_LOOP_ANCHOR_SHARED) && (anchor_visit_idx >= 0);
+            const bool use_shared = (enc == BARBATOS_KV_LOOP_ANCHOR_SHARED) && (anchor_visit_idx >= 0);
             const int read_visit = (use_res2 || use_shared) ? anchor_visit_idx : full_visit_idx;
             const uint8_t* visit_base = page_base + (size_t)read_visit * visit_stride;
             const uint8_t* res_base = use_res2
@@ -1470,11 +1470,11 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
             for (int tok = warp; tok < 16; tok += 6) {
                 const int pk = k_base + tok;
                 if (pk <= pr_max) {
-                    const size_t vec_off = ((size_t)tok * KILN_KV_HEADS + g) * KILN_HEAD_DIM;
+                    const size_t vec_off = ((size_t)tok * BARBATOS_KV_HEADS + g) * BARBATOS_HEAD_DIM;
                     const uint8_t* k_ptr = visit_base + vec_off;
                     const uint8_t* v_ptr = k_ptr + kv_stride;
                     if (use_res2) {
-                        const size_t res_vec_off = ((size_t)tok * KILN_KV_HEADS + g) * kResVecBytes;
+                        const size_t res_vec_off = ((size_t)tok * BARBATOS_KV_HEADS + g) * kResVecBytes;
                         float kv_arr[4], vv_arr[4];
                         load_res2_vec4(k_ptr, res_base + res_vec_off, lane, kv_arr);
                         load_res2_vec4(v_ptr, res_base + res_kv_stride + res_vec_off, lane, vv_arr);
@@ -1508,12 +1508,12 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
             }
         }
 
-        // Load relevant rel_table slice into sm.main.rel[48][16] (FP16) if any (pr - pk) < KILN_REL_EXTENT
+        // Load relevant rel_table slice into sm.main.rel[48][16] (FP16) if any (pr - pk) < BARBATOS_REL_EXTENT
         const int d_lo_raw = pr_min - (k_base + 15);
         const int d_hi_raw = pr_max - k_base;
-        const bool has_rel = (d_hi_raw >= 0) && (d_lo_raw < KILN_REL_EXTENT);
+        const bool has_rel = (d_hi_raw >= 0) && (d_lo_raw < BARBATOS_REL_EXTENT);
         const int d_base = max(0, d_lo_raw);
-        const int d_end = min(KILN_REL_EXTENT - 1, d_hi_raw);
+        const int d_end = min(BARBATOS_REL_EXTENT - 1, d_hi_raw);
         const int d_span = d_end - d_base + 1;
         const bool use_sm_rel = has_rel && (d_span <= 48);
         if (use_sm_rel) {
@@ -1522,7 +1522,7 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
                 const int du = idx >> 3;
                 const int c2 = idx & 7;
                 const float2 rv = __ldg(reinterpret_cast<const float2*>(
-                    rel_table + (size_t)(d_base + du) * KILN_REL_LEN + c2 * 2));
+                    rel_table + (size_t)(d_base + du) * BARBATOS_REL_LEN + c2 * 2));
                 *reinterpret_cast<__half2*>(&sm.main.rel[du][c2 * 2]) = __floats2half2_rn(rv.x, rv.y);
             }
         }
@@ -1557,11 +1557,11 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
             }
             if (has_rel) {
                 const int dist = pr - pk;
-                if (dist >= 0 && dist < KILN_REL_EXTENT) {
+                if (dist >= 0 && dist < BARBATOS_REL_EXTENT) {
                     if (use_sm_rel) {
                         val += dot16_h2(&sm.main.r[qi][rm][0], &sm.main.rel[dist - d_base][0]);
                     } else {
-                        val += dot16_hf(&sm.main.r[qi][rm][0], rel_table + (size_t)dist * KILN_REL_LEN);
+                        val += dot16_hf(&sm.main.r[qi][rm][0], rel_table + (size_t)dist * BARBATOS_REL_LEN);
                     }
                 }
             }
@@ -1656,7 +1656,7 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
                     const int m = m_base + ms;
                     const float inv_l = s_inv_l[qi][m];
                     const float4 ov = *reinterpret_cast<const float4*>(&sm.epilogue_o[qi][ms][lane * 4]);
-                    const size_t goff = ((size_t)(r0 + m) * KILN_Q_HEADS + h) * KILN_HEAD_DIM + lane * 4;
+                    const size_t goff = ((size_t)(r0 + m) * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM + lane * 4;
                     const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
                     store_attn_head_out(
                         r0 + m, h, lane,
@@ -1678,7 +1678,7 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
                         const int m = m_base + 8 + ms;
                         const float inv_l = s_inv_l[qi][m];
                         const float4 ov = *reinterpret_cast<const float4*>(&sm.epilogue_o[qi][ms][lane * 4]);
-                        const size_t goff = ((size_t)(r0 + m) * KILN_Q_HEADS + h) * KILN_HEAD_DIM + lane * 4;
+                        const size_t goff = ((size_t)(r0 + m) * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM + lane * 4;
                         const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
                         store_attn_head_out(
                             r0 + m, h, lane,
@@ -1698,7 +1698,7 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
 
 extern "C" {
 
-int32_t kiln_swa_attn_f32(
+int32_t barbatos_swa_attn_f32(
     const float* q,
     const float* r,
     const float* sink,
@@ -1717,26 +1717,26 @@ int32_t kiln_swa_attn_f32(
 ) {
     if (rows <= 0) return 0;
     if (rows == 1 && splitk_scratch != nullptr) {
-        dim3 g1(kSplitKBlocks, KILN_Q_HEADS);
-        cudaError_t err = kiln_launch_pdl(swa_attn_splitk_part_kernel, g1, dim3(64), 0, stream,
+        dim3 g1(kSplitKBlocks, BARBATOS_Q_HEADS);
+        cudaError_t err = barbatos_launch_pdl(swa_attn_splitk_part_kernel, g1, dim3(64), 0, stream,
             q, r, sink, rel_table, k_ring_fp8, v_ring_fp8, pos, swa_cap, window, splitk_scratch);
         if (err != cudaSuccess) return (int32_t)err;
-        return (int32_t)kiln_launch_pdl(attn_splitk_merge_kernel, dim3(KILN_Q_HEADS), dim3(32), 0, stream,
+        return (int32_t)barbatos_launch_pdl(attn_splitk_merge_kernel, dim3(BARBATOS_Q_HEADS), dim3(32), 0, stream,
             splitk_scratch, gate, out, (SmemQ8_1*)out_q8_1);
     }
     if (rows >= 2 && rows <= 32 && splitk_scratch != nullptr) {
-        dim3 g1(rows, KILN_KV_HEADS, kGqaSplitK);
-        cudaError_t err = kiln_launch_pdl(swa_attn_gqa3_f32_kernel<kGqaSplitK>, g1, dim3(kAttnWarps * 32), 0, stream,
+        dim3 g1(rows, BARBATOS_KV_HEADS, kGqaSplitK);
+        cudaError_t err = barbatos_launch_pdl(swa_attn_gqa3_f32_kernel<kGqaSplitK>, g1, dim3(kAttnWarps * 32), 0, stream,
             q, r, sink, gate, rel_table, k_ring_fp8, v_ring_fp8,
             (const uint64_t*)nullptr, (const uint64_t*)nullptr, (const int32_t*)nullptr,
             pos, swa_cap, window, (float*)nullptr, (SmemQ8_1*)nullptr, splitk_scratch);
         if (err != cudaSuccess) return (int32_t)err;
-        dim3 g2(rows, KILN_Q_HEADS);
-        return (int32_t)kiln_launch_pdl(attn_gqa_splitk_merge_kernel<kGqaSplitK>, g2, dim3(32), 0, stream,
+        dim3 g2(rows, BARBATOS_Q_HEADS);
+        return (int32_t)barbatos_launch_pdl(attn_gqa_splitk_merge_kernel<kGqaSplitK>, g2, dim3(32), 0, stream,
             splitk_scratch, gate, out, (SmemQ8_1*)out_q8_1);
     }
     if (rows > 32) {
-        dim3 grid((rows + 31) / 32, KILN_KV_HEADS);
+        dim3 grid((rows + 31) / 32, BARBATOS_KV_HEADS);
         flash_prefill_gqa3_mma_kernel<true><<<grid, 192, 0, (cudaStream_t)stream>>>(
             q, r, sink, gate, rel_table,
             k_ring_fp8, v_ring_fp8, swa_cap, window,
@@ -1745,20 +1745,20 @@ int32_t kiln_swa_attn_f32(
         return (int32_t)cudaGetLastError();
     }
     if (rows >= 8) {
-        dim3 grid(rows, KILN_KV_HEADS);
-        return (int32_t)kiln_launch_pdl(swa_attn_gqa3_f32_kernel<1>, grid, dim3(kAttnWarps * 32), 0, stream,
+        dim3 grid(rows, BARBATOS_KV_HEADS);
+        return (int32_t)barbatos_launch_pdl(swa_attn_gqa3_f32_kernel<1>, grid, dim3(kAttnWarps * 32), 0, stream,
             q, r, sink, gate, rel_table, k_ring_fp8, v_ring_fp8,
             (const uint64_t*)nullptr, (const uint64_t*)nullptr, (const int32_t*)nullptr,
             pos, swa_cap, window, out, (SmemQ8_1*)out_q8_1, (float*)nullptr);
     }
-    dim3 grid(rows, KILN_Q_HEADS);
-    return (int32_t)kiln_launch_pdl(swa_attn_f32_kernel, grid, dim3(kAttnWarps * 32), 0, stream,
+    dim3 grid(rows, BARBATOS_Q_HEADS);
+    return (int32_t)barbatos_launch_pdl(swa_attn_f32_kernel, grid, dim3(kAttnWarps * 32), 0, stream,
         q, r, sink, gate, rel_table, k_ring_fp8, v_ring_fp8,
         (const uint64_t*)nullptr, (const uint64_t*)nullptr, (const int32_t*)nullptr,
         pos, swa_cap, window, out, (SmemQ8_1*)out_q8_1);
 }
 
-int32_t kiln_swa_attn_batch_f32(
+int32_t barbatos_swa_attn_batch_f32(
     const float* q,
     const float* r,
     const float* sink,
@@ -1777,20 +1777,20 @@ int32_t kiln_swa_attn_batch_f32(
 ) {
     if (rows <= 0) return 0;
     if (rows >= 8) {
-        dim3 grid(rows, KILN_KV_HEADS);
-        return (int32_t)kiln_launch_pdl(swa_attn_gqa3_f32_kernel<1>, grid, dim3(kAttnWarps * 32), 0, stream,
+        dim3 grid(rows, BARBATOS_KV_HEADS);
+        return (int32_t)barbatos_launch_pdl(swa_attn_gqa3_f32_kernel<1>, grid, dim3(kAttnWarps * 32), 0, stream,
             q, r, sink, gate, rel_table, (const uint8_t*)nullptr, (const uint8_t*)nullptr,
             k_ring_tbl, v_ring_tbl, batch_slots,
             pos, swa_cap, window, out, (SmemQ8_1*)out_q8_1, (float*)nullptr);
     }
-    dim3 grid(rows, KILN_Q_HEADS);
-    return (int32_t)kiln_launch_pdl(swa_attn_f32_kernel, grid, dim3(kAttnWarps * 32), 0, stream,
+    dim3 grid(rows, BARBATOS_Q_HEADS);
+    return (int32_t)barbatos_launch_pdl(swa_attn_f32_kernel, grid, dim3(kAttnWarps * 32), 0, stream,
         q, r, sink, gate, rel_table, (const uint8_t*)nullptr, (const uint8_t*)nullptr,
         k_ring_tbl, v_ring_tbl, batch_slots,
         pos, swa_cap, window, out, (SmemQ8_1*)out_q8_1);
 }
 
-int32_t kiln_paged_full_attn_f32(
+int32_t barbatos_paged_full_attn_f32(
     const float* q,
     const float* r,
     const float* sink,
@@ -1813,28 +1813,28 @@ int32_t kiln_paged_full_attn_f32(
 ) {
     if (rows <= 0) return 0;
     if (rows == 1 && splitk_scratch != nullptr) {
-        dim3 g1(kSplitKBlocks, KILN_Q_HEADS);
-        cudaError_t err = kiln_launch_pdl(paged_full_attn_splitk_part_kernel, g1, dim3(64), 0, stream,
+        dim3 g1(kSplitKBlocks, BARBATOS_Q_HEADS);
+        cudaError_t err = barbatos_launch_pdl(paged_full_attn_splitk_part_kernel, g1, dim3(64), 0, stream,
             q, r, sink, rel_table, fp8_page_pool, res2_page_pool,
             page_ids, res2_page_ids, page_encodings, pos,
             full_visit_idx, anchor_visit_idx, res_slot_idx, splitk_scratch);
         if (err != cudaSuccess) return (int32_t)err;
-        return (int32_t)kiln_launch_pdl(attn_splitk_merge_kernel, dim3(KILN_Q_HEADS), dim3(32), 0, stream,
+        return (int32_t)barbatos_launch_pdl(attn_splitk_merge_kernel, dim3(BARBATOS_Q_HEADS), dim3(32), 0, stream,
             splitk_scratch, gate, out, (SmemQ8_1*)out_q8_1);
     }
     if (rows >= 2 && rows <= 32 && splitk_scratch != nullptr) {
-        dim3 g1(rows, KILN_KV_HEADS, kGqaSplitK);
-        cudaError_t err = kiln_launch_pdl(paged_full_attn_gqa3_f32_kernel<kGqaSplitK>, g1, dim3(kAttnWarps * 32), 0, stream,
+        dim3 g1(rows, BARBATOS_KV_HEADS, kGqaSplitK);
+        cudaError_t err = barbatos_launch_pdl(paged_full_attn_gqa3_f32_kernel<kGqaSplitK>, g1, dim3(kAttnWarps * 32), 0, stream,
             q, r, sink, gate, rel_table, fp8_page_pool, res2_page_pool,
             page_ids, res2_page_ids, page_encodings, (int32_t)0, pos,
             full_visit_idx, anchor_visit_idx, res_slot_idx, (float*)nullptr, (SmemQ8_1*)nullptr, splitk_scratch);
         if (err != cudaSuccess) return (int32_t)err;
-        dim3 g2(rows, KILN_Q_HEADS);
-        return (int32_t)kiln_launch_pdl(attn_gqa_splitk_merge_kernel<kGqaSplitK>, g2, dim3(32), 0, stream,
+        dim3 g2(rows, BARBATOS_Q_HEADS);
+        return (int32_t)barbatos_launch_pdl(attn_gqa_splitk_merge_kernel<kGqaSplitK>, g2, dim3(32), 0, stream,
             splitk_scratch, gate, out, (SmemQ8_1*)out_q8_1);
     }
     if (rows > 32) {
-        dim3 grid((rows + 31) / 32, KILN_KV_HEADS);
+        dim3 grid((rows + 31) / 32, BARBATOS_KV_HEADS);
         flash_prefill_gqa3_mma_kernel<false><<<grid, 192, 0, (cudaStream_t)stream>>>(
             q, r, sink, gate, rel_table,
             nullptr, nullptr, 0, 0,
@@ -1844,20 +1844,20 @@ int32_t kiln_paged_full_attn_f32(
         return (int32_t)cudaGetLastError();
     }
     if (rows >= 8) {
-        dim3 grid(rows, KILN_KV_HEADS);
-        return (int32_t)kiln_launch_pdl(paged_full_attn_gqa3_f32_kernel<1>, grid, dim3(kAttnWarps * 32), 0, stream,
+        dim3 grid(rows, BARBATOS_KV_HEADS);
+        return (int32_t)barbatos_launch_pdl(paged_full_attn_gqa3_f32_kernel<1>, grid, dim3(kAttnWarps * 32), 0, stream,
             q, r, sink, gate, rel_table, fp8_page_pool, res2_page_pool,
             page_ids, res2_page_ids, page_encodings, (int32_t)0, pos,
             full_visit_idx, anchor_visit_idx, res_slot_idx, out, (SmemQ8_1*)out_q8_1, (float*)nullptr);
     }
-    dim3 grid(rows, KILN_Q_HEADS);
-    return (int32_t)kiln_launch_pdl(paged_full_attn_f32_kernel, grid, dim3(kAttnWarps * 32), 0, stream,
+    dim3 grid(rows, BARBATOS_Q_HEADS);
+    return (int32_t)barbatos_launch_pdl(paged_full_attn_f32_kernel, grid, dim3(kAttnWarps * 32), 0, stream,
         q, r, sink, gate, rel_table, fp8_page_pool, res2_page_pool,
         page_ids, res2_page_ids, page_encodings, (int32_t)0, pos,
         full_visit_idx, anchor_visit_idx, res_slot_idx, out, (SmemQ8_1*)out_q8_1);
 }
 
-int32_t kiln_paged_full_attn_batch_f32(
+int32_t barbatos_paged_full_attn_batch_f32(
     const float* q,
     const float* r,
     const float* sink,
@@ -1880,27 +1880,27 @@ int32_t kiln_paged_full_attn_batch_f32(
 ) {
     if (rows <= 0) return 0;
     if (rows >= 8) {
-        dim3 grid(rows, KILN_KV_HEADS);
-        return (int32_t)kiln_launch_pdl(paged_full_attn_gqa3_f32_kernel<1>, grid, dim3(kAttnWarps * 32), 0, stream,
+        dim3 grid(rows, BARBATOS_KV_HEADS);
+        return (int32_t)barbatos_launch_pdl(paged_full_attn_gqa3_f32_kernel<1>, grid, dim3(kAttnWarps * 32), 0, stream,
             q, r, sink, gate, rel_table, fp8_page_pool, res2_page_pool,
             batch_page_ids, batch_res2_page_ids, batch_page_encodings, batch_page_stride, pos,
             full_visit_idx, anchor_visit_idx, res_slot_idx, out, (SmemQ8_1*)out_q8_1, (float*)nullptr);
     }
-    dim3 grid(rows, KILN_Q_HEADS);
-    return (int32_t)kiln_launch_pdl(paged_full_attn_f32_kernel, grid, dim3(kAttnWarps * 32), 0, stream,
+    dim3 grid(rows, BARBATOS_Q_HEADS);
+    return (int32_t)barbatos_launch_pdl(paged_full_attn_f32_kernel, grid, dim3(kAttnWarps * 32), 0, stream,
         q, r, sink, gate, rel_table, fp8_page_pool, res2_page_pool,
         batch_page_ids, batch_res2_page_ids, batch_page_encodings, batch_page_stride, pos,
         full_visit_idx, anchor_visit_idx, res_slot_idx, out, (SmemQ8_1*)out_q8_1);
 }
 
-int32_t kiln_residual_compact_page(
+int32_t barbatos_residual_compact_page(
     const uint8_t* fp8_page_pool,
     uint32_t src_fp8_page_id,
     uint8_t* res2_page_pool,
     uint32_t dst_res2_page_id,
     void* stream
 ) {
-    int32_t total_vecs = kResVisits * 2 * KILN_PAGE_TOKENS * KILN_KV_HEADS;
+    int32_t total_vecs = kResVisits * 2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS;
     residual_compact_page_kernel<<<total_vecs, 32, 0, (cudaStream_t)stream>>>(
         fp8_page_pool, src_fp8_page_id, res2_page_pool, dst_res2_page_id);
     return (int32_t)cudaGetLastError();

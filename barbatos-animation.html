@@ -466,7 +466,7 @@
       },
       eng: {
         eyebrow: "Chapter 3 of 6 • Qwen4-35B-A3B 4-Stream HC Loop + Adaptive Contraction Gate",
-        title: "L0–11 (PLE) → [L12–27 ×2: 12 GDN + 4 QSA + 256 MoE] → kiln_qwen4_loop_adaptive_blend_f32",
+        title: "L0–11 (PLE) → [L12–27 ×2: 12 GDN + 4 QSA + 256 MoE] → barbatos_qwen4_loop_adaptive_blend_f32",
         body: "Virtual slots 12..27 (Pass 0) and 40..55 (Pass 1) isolate GDN states & QSA Top-2048 64-bin quantile KV caches (strict IEEE FP32, no fast_math). Zero-init Qwen4Pass1Conditioning (9.5 KiB BF16) breaks pass symmetry on HC inject, MoE router, and GDN decay. At exit, per-stream ρ = clamp(||h0||/||h1||, 0.50, 1.25), pure angular δ = √(2(1−cos)), and g_stab = 0 for cos ≤ 0 guarantee safe contraction into L28–39."
       },
       metrics: [
@@ -488,7 +488,7 @@
       eng: {
         eyebrow: "Chapter 4 of 6 • Bidirectional TIR (consult_inkling) + CoW KV Rollback & Folding",
         title: "Symmetric Depth-1 Callee Pools + Snapshot Rewind on Failed Hops + Deep-Turn Folding",
-        body: "External Motor B turns (depth=0) invoke consult_inkling into Motor A's reserved callee_slots (depth=1, inter-motor tools masked). Kiln's CoW Paged KV snapshots before TIR hops: failed tool rounds trigger O(1) kv_rollback reclaiming dirty pages & restoring micro-state. Once tir_hops ≥ 4 and older_tokens ≥ 1200, kv_fold compacts stale tool transcripts to preserve attention sharpness & context headroom."
+        body: "External Motor B turns (depth=0) invoke consult_inkling into Motor A's reserved callee_slots (depth=1, inter-motor tools masked). Barbatos's CoW Paged KV snapshots before TIR hops: failed tool rounds trigger O(1) kv_rollback reclaiming dirty pages & restoring micro-state. Once tir_hops ≥ 4 and older_tokens ≥ 1200, kv_fold compacts stale tool transcripts to preserve attention sharpness & context headroom."
       },
       metrics: [
         { k: "Direction", v: "A ⇄ B Symmetric", c: "#38bdf8" },
@@ -1582,7 +1582,7 @@
 
     // === RIGHT: ADAPTIVE CONTRACTION-GATED EXIT BLEND COMPASS ===
     glassBox(xR, topY, rightW, boxH, { accent: "#10b981", glow: sstep(0.60, 0.90, p) * 0.85, r: 20 });
-    addHover(xR, topY, rightW, boxH, "Adaptive Norm-Preserving Stability Compass", "Live visualization of kiln_qwen4_loop_adaptive_blend_f32: rescales Pass-1's 1.54× norm blowup back onto Pass-0's circle (ρ ∈ [0.50, 1.25]) and slams alpha_eff to 0 if Pass-1 diverges (cos ≤ 0).");
+    addHover(xR, topY, rightW, boxH, "Adaptive Norm-Preserving Stability Compass", "Live visualization of barbatos_qwen4_loop_adaptive_blend_f32: rescales Pass-1's 1.54× norm blowup back onto Pass-0's circle (ρ ∈ [0.50, 1.25]) and slams alpha_eff to 0 if Pass-1 diverges (cos ≤ 0).");
     ctx.textAlign = "left";
     ctx.fillStyle = "#10b981"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
     ctx.fillText("ADAPTIVE STABILITY COMPASS (L27 EXIT)", xR + 18, topY + 24);
@@ -1736,7 +1736,7 @@
     // === BOTTOM LEFT: KV ROLLBACK ON FAILED TOOL HOP ===
     const halfW = (W - pad * 2 - 18) / 2;
     glassBox(pad, botY, halfW, botH, { accent: "#fb7185", glow: 0.45, r: 18 });
-    addHover(pad, botY, halfW, botH, "Self-Healing KV Rollback", "Before a TIR hop, Kiln snapshots the KV page table. If a tool call fails or returns junk, dirty pages are reclaimed in O(1) and the model cleanly retries without polluted context.");
+    addHover(pad, botY, halfW, botH, "Self-Healing KV Rollback", "Before a TIR hop, Barbatos snapshots the KV page table. If a tool call fails or returns junk, dirty pages are reclaimed in O(1) and the model cleanly retries without polluted context.");
     ctx.textAlign = "left";
     ctx.fillStyle = "#fb7185"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
     ctx.fillText("2. KV ROLLBACK ON FAILED TOOL HOPS (ZERO POISONED CONTEXT)", pad + 18, botY + 26);

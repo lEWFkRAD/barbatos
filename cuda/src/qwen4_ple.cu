@@ -1,8 +1,8 @@
-// kiln/cuda/src/qwen4_ple.cu
+// barbatos/cuda/src/qwen4_ple.cu
 // Qwen4-35B-A3B Per-Layer N-Gram Embedding (PLE) postops + dilated causal conv1d (k=4, d=3, history=9).
 // Pitfall #3 enforced: conv1d consumes `grouped_norm(gated, ple_norm_conv)`, NOT raw `gated`!
 
-#include "kiln_cuda.h"
+#include "barbatos_cuda.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -111,7 +111,7 @@ __global__ void qwen4_ple_dilated_conv_add_kernel(
 
 extern "C" {
 
-int32_t kiln_qwen4_ple_gate_f32(
+int32_t barbatos_qwen4_ple_gate_f32(
     const float* key_normed,
     const float* query_normed,
     const float* value,
@@ -126,7 +126,7 @@ int32_t kiln_qwen4_ple_gate_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_ple_dilated_conv_add_f32(
+int32_t barbatos_qwen4_ple_dilated_conv_add_f32(
     float* h_inout,
     const float* gated_raw,
     const float* gated_normed,

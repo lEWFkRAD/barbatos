@@ -1,11 +1,11 @@
-// kiln/cuda/src/qwen4_qsa.cu
+// barbatos/cuda/src/qwen4_qsa.cu
 // Qwen4-35B-A3B Qwen Sparse Attention (QSA) kernels:
 //   - 16 Q-heads, 2 KV-heads (GQA 8:1), head_dim = 256, n_rot = 64 (NEOX partial RoPE), theta = 1e7
 //   - Per-head contiguous [q (256) | gate (256)] from q_proj, sigmoid output gate
 //   - Sparse Indexer: 4 Q-heads, 1 KV-head, d=128, compress_ratio=4, budget=2048
 //     Pools 4 RAW keys by mean -> RMSNorm (+1 folded) -> NEOX RoPE at block's first cell b*4
 
-#include "kiln_cuda.h"
+#include "barbatos_cuda.h"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -713,7 +713,7 @@ __global__ void __launch_bounds__(256) qwen4_qsa_attn_gate_gqa8_kernel(
 
 extern "C" {
 
-int32_t kiln_qwen4_qsa_q_prep_f32(
+int32_t barbatos_qwen4_qsa_q_prep_f32(
     const float* q_proj,
     const float* q_norm,
     float* q_out,
@@ -732,7 +732,7 @@ int32_t kiln_qwen4_qsa_q_prep_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_qsa_q_prep_dpos_f32(
+int32_t barbatos_qwen4_qsa_q_prep_dpos_f32(
     const float* q_proj,
     const float* q_norm,
     float* q_out,
@@ -751,7 +751,7 @@ int32_t kiln_qwen4_qsa_q_prep_dpos_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_qsa_kv_commit_f32(
+int32_t barbatos_qwen4_qsa_kv_commit_f32(
     const float* k_proj,
     const float* v_proj,
     const float* k_norm,
@@ -772,7 +772,7 @@ int32_t kiln_qwen4_qsa_kv_commit_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_qsa_kv_commit_dpos_f32(
+int32_t barbatos_qwen4_qsa_kv_commit_dpos_f32(
     const float* k_proj,
     const float* v_proj,
     const float* k_norm,
@@ -793,7 +793,7 @@ int32_t kiln_qwen4_qsa_kv_commit_dpos_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_qsa_indexer_prep_f32(
+int32_t barbatos_qwen4_qsa_indexer_prep_f32(
     const float* idx_q_in,
     const float* idx_k_in,
     const float* idx_q_norm,
@@ -815,7 +815,7 @@ int32_t kiln_qwen4_qsa_indexer_prep_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_qsa_indexer_prep_dpos_f32(
+int32_t barbatos_qwen4_qsa_indexer_prep_dpos_f32(
     const float* idx_q_in,
     const float* idx_k_in,
     const float* idx_q_norm,
@@ -837,7 +837,7 @@ int32_t kiln_qwen4_qsa_indexer_prep_dpos_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_qsa_attn_gate_f32(
+int32_t barbatos_qwen4_qsa_attn_gate_f32(
     const float* q,
     const float* gate,
     const uint8_t* k_cache,
@@ -865,7 +865,7 @@ int32_t kiln_qwen4_qsa_attn_gate_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t kiln_qwen4_qsa_attn_gate_dpos_f32(
+int32_t barbatos_qwen4_qsa_attn_gate_dpos_f32(
     const float* q,
     const float* gate,
     const uint8_t* k_cache,

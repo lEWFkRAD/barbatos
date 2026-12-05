@@ -414,7 +414,7 @@
   </div>
 
   <div id="tab-loop" class="tab-panel card motorB">
-    <span class="tag b">Gen-5 Adaptive Loop · Built in Kiln &amp; Trainer</span>
+    <span class="tag b">Gen-5 Adaptive Loop · Built in Barbatos &amp; Trainer</span>
     <h3>How We Upgraded Qwen4's Internal Loop</h3>
     <p>
       Looped Qwen4 runs its middle reasoning layers (layers 16–24) <strong>twice</strong> before moving to its final layers. Previously, it combined Pass 1 and Pass 2 with a <strong>blind fixed recipe</strong> on every single token: <em>65% Pass 1 + 35% Pass 2</em>.
@@ -443,7 +443,7 @@
     </p>
     <ul>
       <li><strong>Shocking validation result:</strong> On 2,000 completely unseen words held out from training, projecting Inkling's vector through this tiny 18 MB matrix landed on Qwen4's exact matching word as the <strong>#1 closest match 99.2% of the time</strong> (99.9% in the top 5!).</li>
-      <li><strong>Anti-groupthink safety gate:</strong> When injecting translated thoughts inside native Kiln, a built-in diversity damper turns the injection <em>down</em> when both models already agree and <em>up</em> when they bring complementary perspectives — so they never collapse into echo-chamber agreement.</li>
+      <li><strong>Anti-groupthink safety gate:</strong> When injecting translated thoughts inside native Barbatos, a built-in diversity damper turns the injection <em>down</em> when both models already agree and <em>up</em> when they bring complementary perspectives — so they never collapse into echo-chamber agreement.</li>
     </ul>
   </div>
 
@@ -523,13 +523,13 @@
       <ul>
         <li>Other humans still see and use <span class="pill ok">inkling2-mini</span> and <span class="pill ok">qwen4-35b-a3b</span> at full speed.</li>
         <li><span class="pill no">dual-motor</span> and <span class="pill no">dual-barycenter</span> are completely hidden from their model list and blocked with <strong>HTTP 403</strong> if called from any non-local IP.</li>
-        <li>Meanwhile, the all-in-one Rust/CUDA <strong>Native Dual-Motor Kiln</strong> (with Blackwell CUDA Graph Qwen4 decode, multi-slot KV pool, fair fleet scheduling, and Plato's Key) sits compiled &amp; tested offline (106/106 tests passing) whenever you're ready for a future cutover.</li>
+        <li>Meanwhile, the all-in-one Rust/CUDA <strong>Native Barbatos Twin-Reactor</strong> (with Blackwell CUDA Graph Qwen4 decode, multi-slot KV pool, fair fleet scheduling, and Plato's Key) sits compiled &amp; tested offline (106/106 tests passing) whenever you're ready for a future cutover.</li>
       </ul>
     </div>
   </div>
 
   <footer>
-    Dual-Motor Kiln · Built on RTX PRO 6000 Blackwell · Source &amp; Eval Ledger: <code>~/kiln/DUAL-MOTOR-EVAL-REPORT.md</code>
+    Barbatos Twin-Reactor · Built on RTX PRO 6000 Blackwell · Source &amp; Eval Ledger: <code>~/barbatos/DUAL-MOTOR-EVAL-REPORT.md</code>
   </footer>
 </div>
 

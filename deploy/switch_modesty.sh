@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Safe Modesty <-> Kiln/Basalt backend cutover & rollback helper.
+# Safe Modesty <-> Barbatos/Basalt backend cutover & rollback helper.
 #
 # Safety invariants:
 #   - `--dry-run` is the DEFAULT. Nothing is ever modified unless `--apply` is passed.
@@ -8,20 +8,20 @@
 #
 # Usage:
 #   ./deploy/switch_modesty.sh --status
-#   ./deploy/switch_modesty.sh --mode kiln-staging                 # dry-run (default)
-#   ./deploy/switch_modesty.sh --mode kiln-staging --apply         # point Modesty to Kiln :8012
-#   ./deploy/switch_modesty.sh --mode kiln-prod --apply            # cutover :8010 to Kiln + restart Modesty
+#   ./deploy/switch_modesty.sh --mode barbatos-staging                 # dry-run (default)
+#   ./deploy/switch_modesty.sh --mode barbatos-staging --apply         # point Modesty to Barbatos :8012
+#   ./deploy/switch_modesty.sh --mode barbatos-prod --apply            # cutover :8010 to Barbatos + restart Modesty
 #   ./deploy/switch_modesty.sh --mode basalt-rollback --apply      # restore Basalt :8010 + restart Modesty
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-UNIT_TEMPLATE="${SCRIPT_DIR}/kiln.service"
+UNIT_TEMPLATE="${SCRIPT_DIR}/barbatos.service"
 
 MODESTY_CONFIG="${MODESTY_CONFIG:-$HOME/.modesty/config.toml}"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-KILN_UNIT_DEST="${SYSTEMD_USER_DIR}/kiln.service"
-KILN_DROPIN_DIR="${SYSTEMD_USER_DIR}/kiln.service.d"
-KILN_DROPIN_FILE="${KILN_DROPIN_DIR}/10-bind.conf"
+BARBATOS_UNIT_DEST="${SYSTEMD_USER_DIR}/barbatos.service"
+BARBATOS_DROPIN_DIR="${SYSTEMD_USER_DIR}/barbatos.service.d"
+BARBATOS_DROPIN_FILE="${BARBATOS_DROPIN_DIR}/10-bind.conf"
 
 STAGING_URL="http://127.0.0.1:8012/v1"
 PROD_URL="http://127.0.0.1:8010/v1"
@@ -38,11 +38,11 @@ usage() {
 Usage: switch_modesty.sh [OPTIONS]
 
 Modes (choose one, or --status):
-  --mode kiln-staging      Point Modesty base_url to Kiln staging (http://127.0.0.1:8012/v1).
+  --mode barbatos-staging      Point Modesty base_url to Barbatos staging (http://127.0.0.1:8012/v1).
                            Leaves Basalt :8010 untouched.
-  --mode kiln-prod         Stop Basalt (:8010), bind kiln.service to 127.0.0.1:8010 via systemd
-                           drop-in, start Kiln, verify /v1/health, and point Modesty to :8010/v1.
-  --mode basalt-rollback   Stop kiln.service, remove :8010 drop-in (returning Kiln to :8012),
+  --mode barbatos-prod         Stop Basalt (:8010), bind barbatos.service to 127.0.0.1:8010 via systemd
+                           drop-in, start Barbatos, verify /v1/health, and point Modesty to :8010/v1.
+  --mode basalt-rollback   Stop barbatos.service, remove :8010 drop-in (returning Barbatos to :8012),
                            restart Basalt (:8010), verify /v1/status, and point Modesty to :8010/v1.
   --status                 Read-only status check of Modesty config, ports :8010/:8012, and units.
 
@@ -169,11 +169,11 @@ expect = sys.argv[2]
 deadline = time.time() + float(sys.argv[3])
 while time.time() < deadline:
     try:
-        if expect == "kiln":
+        if expect == "barbatos":
             with urllib.request.urlopen(base + "/v1/health", timeout=2.5) as r:
                 d = json.loads(r.read().decode("utf-8"))
-                if d.get("ok") and d.get("engine") == "kiln":
-                    print(f"[health] OK: {base}/v1/health (engine=kiln, model={d.get('model')})")
+                if d.get("ok") and d.get("engine") == "barbatos":
+                    print(f"[health] OK: {base}/v1/health (engine=barbatos, model={d.get('model')})")
                     sys.exit(0)
         else:
             with urllib.request.urlopen(base + "/v1/status", timeout=2.5) as r:
@@ -235,14 +235,14 @@ run_or_plan() {
 
 if [[ "$DO_STATUS" -eq 1 ]]; then
   ensure_dbus_env
-  echo "=== Modesty / Kiln / Basalt Cutover Status ==="
+  echo "=== Modesty / Barbatos / Basalt Cutover Status ==="
   echo "Modesty config : ${MODESTY_CONFIG}"
   echo "Current base_url: $(read_current_base_url "$MODESTY_CONFIG")"
   echo "Staging (:8012) : $(probe_endpoint "$STAGING_URL")"
   echo "Prod    (:8010) : $(probe_endpoint "$PROD_URL")"
-  echo "Kiln drop-in    : $( [[ -f "$KILN_DROPIN_FILE" ]] && echo "PRESENT ($KILN_DROPIN_FILE)" || echo "none (default :8012)" )"
+  echo "Barbatos drop-in    : $( [[ -f "$BARBATOS_DROPIN_FILE" ]] && echo "PRESENT ($BARBATOS_DROPIN_FILE)" || echo "none (default :8012)" )"
   if command -v systemctl >/dev/null 2>&1; then
-    for unit in kiln.service inkling-basalt-pinned.service basalt-door-8010.service modesty.service; do
+    for unit in barbatos.service inkling-basalt-pinned.service basalt-door-8010.service modesty.service; do
       st="$(systemctl --user is-active "$unit" 2>/dev/null || echo "inactive/unavailable")"
       printf 'Unit %-30s: %s\n' "$unit" "$st"
     done
@@ -251,20 +251,20 @@ if [[ "$DO_STATUS" -eq 1 ]]; then
 fi
 
 case "$MODE" in
-  kiln-staging)
+  barbatos-staging)
     TARGET_URL="$STAGING_URL"
-    EXPECT_ENGINE="kiln"
+    EXPECT_ENGINE="barbatos"
     ;;
-  kiln-prod)
+  barbatos-prod)
     TARGET_URL="$PROD_URL"
-    EXPECT_ENGINE="kiln"
+    EXPECT_ENGINE="barbatos"
     ;;
   basalt-rollback)
     TARGET_URL="$PROD_URL"
     EXPECT_ENGINE="basalt"
     ;;
   *)
-    echo "ERROR: specify --mode kiln-staging|kiln-prod|basalt-rollback (or --status)" >&2
+    echo "ERROR: specify --mode barbatos-staging|barbatos-prod|basalt-rollback (or --status)" >&2
     usage >&2
     exit 2
     ;;
@@ -302,37 +302,37 @@ ensure_dbus_env
 # Step 1: Service transitions (unless --no-restart)
 if [[ "$NO_RESTART" -eq 0 ]]; then
   echo "--- Planned service steps ---"
-  if [[ "$MODE" == "kiln-staging" ]]; then
+  if [[ "$MODE" == "barbatos-staging" ]]; then
     if [[ "$SKIP_HEALTH" -eq 0 ]]; then
-      echo "  [CHECK] Kiln staging endpoint ${TARGET_URL}: $(probe_endpoint "$TARGET_URL")"
+      echo "  [CHECK] Barbatos staging endpoint ${TARGET_URL}: $(probe_endpoint "$TARGET_URL")"
       if [[ "$DRY_RUN" -eq 0 ]]; then
-        wait_for_engine "$TARGET_URL" "kiln" 10
+        wait_for_engine "$TARGET_URL" "barbatos" 10
       fi
     fi
-  elif [[ "$MODE" == "kiln-prod" ]]; then
-    if [[ ! -f "$KILN_UNIT_DEST" ]]; then
+  elif [[ "$MODE" == "barbatos-prod" ]]; then
+    if [[ ! -f "$BARBATOS_UNIT_DEST" ]]; then
       run_or_plan mkdir -p "$SYSTEMD_USER_DIR"
-      run_or_plan cp "$UNIT_TEMPLATE" "$KILN_UNIT_DEST"
+      run_or_plan cp "$UNIT_TEMPLATE" "$BARBATOS_UNIT_DEST"
     fi
-    run_or_plan mkdir -p "$KILN_DROPIN_DIR"
+    run_or_plan mkdir -p "$BARBATOS_DROPIN_DIR"
     if [[ "$DRY_RUN" -eq 1 ]]; then
-      printf '  [DRY-RUN] write %s -> [Service]\\nEnvironment=KILN_BIND=127.0.0.1:8010\\n\n' "$KILN_DROPIN_FILE"
+      printf '  [DRY-RUN] write %s -> [Service]\\nEnvironment=BARBATOS_BIND=127.0.0.1:8010\\n\n' "$BARBATOS_DROPIN_FILE"
     else
-      printf '[Service]\nEnvironment=KILN_BIND=127.0.0.1:8010\n' > "$KILN_DROPIN_FILE"
-      echo "  [EXEC] wrote $KILN_DROPIN_FILE (KILN_BIND=127.0.0.1:8010)"
+      printf '[Service]\nEnvironment=BARBATOS_BIND=127.0.0.1:8010\n' > "$BARBATOS_DROPIN_FILE"
+      echo "  [EXEC] wrote $BARBATOS_DROPIN_FILE (BARBATOS_BIND=127.0.0.1:8010)"
     fi
     run_or_plan systemctl --user stop basalt-door-8010.service inkling-basalt-pinned.service
     run_or_plan systemctl --user daemon-reload
-    run_or_plan systemctl --user restart kiln.service
+    run_or_plan systemctl --user restart barbatos.service
     if [[ "$DRY_RUN" -eq 0 && "$SKIP_HEALTH" -eq 0 ]]; then
-      wait_for_engine "$TARGET_URL" "kiln" 60
+      wait_for_engine "$TARGET_URL" "barbatos" 60
     else
-      echo "  [DRY-RUN] wait for ${TARGET_URL%/v1}/v1/health (engine=kiln)"
+      echo "  [DRY-RUN] wait for ${TARGET_URL%/v1}/v1/health (engine=barbatos)"
     fi
   elif [[ "$MODE" == "basalt-rollback" ]]; then
-    run_or_plan systemctl --user stop kiln.service
-    if [[ -f "$KILN_DROPIN_FILE" || "$DRY_RUN" -eq 1 ]]; then
-      run_or_plan rm -f "$KILN_DROPIN_FILE"
+    run_or_plan systemctl --user stop barbatos.service
+    if [[ -f "$BARBATOS_DROPIN_FILE" || "$DRY_RUN" -eq 1 ]]; then
+      run_or_plan rm -f "$BARBATOS_DROPIN_FILE"
     fi
     run_or_plan systemctl --user daemon-reload
     run_or_plan systemctl --user start inkling-basalt-pinned.service basalt-door-8010.service

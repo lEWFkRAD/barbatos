@@ -75,7 +75,7 @@ Measured live via `tools/bench_barbatos_speed.py` (53.4 GiB co-resident VRAM for
 | **`barbatos:dual`** (native `:8012`, Pass 1) | **0.055 s** | 245.2 tok/s | 0.575 s (11,145 tok/s) | *(next: `sys_end` hint pass)* |
 
 ### Pass 1 Kernel & Runtime Upgrades Landed (`106/106` Release + Blackwell Parity Tests Passing)
-1. **Motor A Multi-System Prefix Snapshot (`crates/kiln-core/src/runtime.rs`):** Fixed `find_system_prefix_end` to scan past leading `<|message_system|>tool_declare` blocks and snapshot system prompts with `>= 4` trailing user tokens (`0.528s → 0.041s`, `152.1K tok/s`).
+1. **Motor A Multi-System Prefix Snapshot (`crates/barbatos-core/src/runtime.rs`):** Fixed `find_system_prefix_end` to scan past leading `<|message_system|>tool_declare` blocks and snapshot system prompts with `>= 4` trailing user tokens (`0.528s → 0.041s`, `152.1K tok/s`).
 2. **Motor B 4-Aligned Recurrent Prefix Snapshot (`qwen4_executor.rs` + `dual_motor.rs`):** Added lazy ~88 MiB GPU D2D snapshot/restore of `gdn_ssm`, `gdn_conv`, and `ple_conv_hist` at 4-token-aligned `<|im_end|>` boundaries (`8.23s → 0.057s`, `98.4K tok/s`).
 3. **Zero-Spill 128-CTA Blackwell GDN Kernel (`cuda/src/qwen4_gdn.cu`):** Replaced 32-CTA `float col[128]` register-spilling recurrence with 128-CTA (`dim3(32, 4)`) `float col[32]` zero-spill tiled K/V recurrence (`+14%` Qwen4 decode, `2.2×` faster short TTFT).
 4. **Warp-Cooperative GQA-8 Shared-KV QSA Kernel (`cuda/src/qwen4_qsa.cu`):** Collapsed 16 Q-heads into 2 shared-KV CTAs per row (`TK=4` coalesced FP8→SMEM tiles, pure warp-shuffle dot products, 8× parallel warp block scoring with zero barriers inside indexer loops — cutting Qwen4 cold prefill `8.35s → 4.71s`).
