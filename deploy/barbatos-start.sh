@@ -14,6 +14,18 @@ fi
 if [[ -n "${BARBATOS_TIR_WORKER:-}" && -f "$BARBATOS_TIR_WORKER" ]]; then
   args+=(--auto-spawn-tir-worker --tir-worker-script "$BARBATOS_TIR_WORKER" --tir-worker-socket "$BARBATOS_TIR_SOCKET")
 fi
+if [[ -n "${BARBATOS_PEER_MODEL:-}" && -f "$BARBATOS_PEER_MODEL" ]]; then
+  args+=(--peer-model "$BARBATOS_PEER_MODEL")
+fi
+if [[ -n "${BARBATOS_QWEN4_LOOP_ADAPTER:-}" && -d "$BARBATOS_QWEN4_LOOP_ADAPTER" ]]; then
+  args+=(--qwen4-loop-adapter "$BARBATOS_QWEN4_LOOP_ADAPTER")
+fi
+if [[ -n "${BARBATOS_DUAL_JOURNAL:-}" ]]; then
+  args+=(--dual-journal "$BARBATOS_DUAL_JOURNAL")
+fi
+if [[ -n "${BARBATOS_PLATOS_KEY:-}" && -f "$BARBATOS_PLATOS_KEY" ]]; then
+  args+=(--platos-key "$BARBATOS_PLATOS_KEY")
+fi
 exec "$BARBATOS_BIN" serve \
   --model "$BARBATOS_MODEL" \
   --bind "$BARBATOS_BIND" \
