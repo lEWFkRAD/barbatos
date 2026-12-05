@@ -1,0 +1,2189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>BARBATOS (ASW-G-08) — Twin-Reactor Dual-Motor Architecture &amp; TIR Cinema</title>
+<style>
+  :root {
+    /* ASW-G-08 Gundam Barbatos Palette: Obsidian Inner Frame, Titanium White Armor, Crimson, Cobalt, V-Fin Gold */
+    --bg-0: #06080d;
+    --bg-1: #0c1018;
+    --bg-2: #141b28;
+    --glass: rgba(12, 16, 24, 0.88);
+    --border: rgba(226, 232, 240, 0.14);
+    --border-hi: rgba(234, 179, 8, 0.55);
+    --text: #f1f5f9;
+    --armor: #e8edf5;
+    --muted: #94a3b8;
+    --dim: #64748b;
+    --gold: #eab308;
+    --crimson: #dc2626;
+    --crimson-hi: #ef4444;
+    --cobalt: #2563eb;
+    --cyan: #38bdf8;
+    --indigo: #3b82f6;
+    --violet: #f59e0b;
+    --emerald: #10b981;
+    --rose: #ef4444;
+    --chamfer-lg: polygon(16px 0, 100% 0, 100% calc(100% - 16px), calc(100% - 16px) 100%, 0 100%, 0 16px);
+    --chamfer-md: polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px);
+    --chamfer-sm: polygon(7px 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%, 0 7px);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    background:
+      linear-gradient(135deg, rgba(220, 38, 38, 0.07) 0%, transparent 28%),
+      linear-gradient(225deg, rgba(37, 99, 235, 0.09) 0%, transparent 32%),
+      radial-gradient(900px 420px at 50% -10%, rgba(234, 179, 8, 0.08), transparent 62%),
+      repeating-linear-gradient(
+        -45deg,
+        rgba(226, 232, 240, 0.015) 0px,
+        rgba(226, 232, 240, 0.015) 1px,
+        transparent 1px,
+        transparent 18px
+      ),
+      var(--bg-0);
+    color: var(--text);
+    font-family: "Rajdhani", "Space Grotesk", -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+
+  .app {
+    max-width: 1420px;
+    margin: 0 auto;
+    padding: 18px 22px 44px;
+    display: flex;
+    flex-direction: column;
+    gap: 15px;
+  }
+
+  /* Barbatos Livery Stripe */
+  .livery-bar {
+    display: grid;
+    grid-template-columns: 3.5fr 1.2fr 0.7fr 1.4fr;
+    height: 4px;
+    gap: 4px;
+    margin-bottom: -4px;
+  }
+  .livery-bar .s-white { background: #e8edf5; }
+  .livery-bar .s-crimson { background: var(--crimson); }
+  .livery-bar .s-gold { background: var(--gold); }
+  .livery-bar .s-cobalt { background: var(--cobalt); }
+
+  /* Header */
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    padding: 12px 16px;
+    background: linear-gradient(90deg, rgba(20, 27, 40, 0.92), rgba(10, 14, 22, 0.92));
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--crimson);
+    clip-path: var(--chamfer-md);
+  }
+  .brand { display: flex; align-items: center; gap: 14px; }
+  .brand-mark {
+    width: 48px; height: 48px;
+    clip-path: var(--chamfer-sm);
+    background: linear-gradient(145deg, #1b2436 0%, #0a0e16 100%);
+    border: 1px solid rgba(234, 179, 8, 0.55);
+    display: grid; place-items: center;
+    box-shadow: 0 0 28px rgba(220, 38, 38, 0.24), inset 0 0 0 1px rgba(232, 237, 245, 0.16);
+  }
+  .brand-mark svg { width: 32px; height: 32px; }
+  .frame-tag {
+    display: inline-block;
+    font-family: ui-monospace, "JetBrains Mono", Menlo, monospace;
+    font-size: 0.66rem; font-weight: 700; letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: #06080d; background: var(--gold);
+    padding: 2px 8px; margin-right: 8px; vertical-align: middle;
+    clip-path: polygon(4px 0, 100% 0, calc(100% - 4px) 100%, 0 100%);
+  }
+  h1 {
+    font-size: 1.32rem; font-weight: 800; letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--armor);
+  }
+  .subtitle { font-size: 0.82rem; color: var(--muted); margin-top: 3px; }
+
+  .controls-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .seg {
+    display: inline-flex; background: rgba(7, 10, 17, 0.94);
+    border: 1px solid var(--border); clip-path: var(--chamfer-sm); padding: 3px; gap: 2px;
+  }
+  .seg button {
+    border: 0; background: transparent; color: var(--muted);
+    font-size: 0.74rem; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase;
+    padding: 6px 12px; clip-path: polygon(5px 0, 100% 0, calc(100% - 5px) 100%, 0 100%);
+    cursor: pointer; transition: all 0.16s ease;
+  }
+  .seg button.active {
+    background: linear-gradient(135deg, var(--crimson), #991b1b);
+    color: #fff;
+  }
+  .seg button:hover:not(.active) { color: #fff; background: rgba(232,237,245,0.06); }
+
+  /* Cinema Stage */
+  .stage-card {
+    position: relative;
+    background: linear-gradient(180deg, rgba(13, 18, 28, 0.96), rgba(6, 8, 13, 0.99));
+    border: 1px solid rgba(226, 232, 240, 0.18);
+    border-top: 2px solid var(--armor);
+    clip-path: var(--chamfer-lg);
+    overflow: hidden;
+    box-shadow: 0 36px 110px rgba(0, 0, 0, 0.72);
+  }
+  .stage-topbar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 11px 18px; border-bottom: 1px solid rgba(226, 232, 240, 0.12);
+    background: rgba(8, 11, 18, 0.92); gap: 10px; flex-wrap: wrap;
+  }
+  .chapter-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+  .ch-pill {
+    border: 1px solid rgba(226,232,240,0.16); background: rgba(18, 24, 38, 0.72);
+    color: var(--muted); font-size: 0.73rem; font-weight: 700; letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 6px 12px; clip-path: var(--chamfer-sm); cursor: pointer;
+    display: inline-flex; align-items: center; gap: 7px; transition: all 0.16s ease;
+  }
+  .ch-pill .n {
+    width: 18px; height: 18px;
+    background: rgba(226, 232, 240, 0.12); display: grid; place-items: center;
+    font-family: ui-monospace, monospace; font-size: 0.67rem; font-weight: 800;
+    clip-path: polygon(3px 0, 100% 0, calc(100% - 3px) 100%, 0 100%);
+  }
+  .ch-pill.active {
+    color: #fff; border-color: var(--gold);
+    background: linear-gradient(135deg, rgba(37, 99, 235, 0.34), rgba(220, 38, 38, 0.24));
+  }
+  .ch-pill.active .n { background: var(--gold); color: #06080d; }
+  .ch-pill:hover:not(.active) { border-color: var(--armor); color: #fff; }
+
+  .transport { display: flex; align-items: center; gap: 7px; }
+  .btn {
+    border: 1px solid rgba(226,232,240,0.20); background: rgba(18, 24, 38, 0.85);
+    color: var(--armor); height: 31px; padding: 0 13px; clip-path: var(--chamfer-sm);
+    font-size: 0.73rem; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px; transition: all 0.16s ease;
+  }
+  .btn:hover { border-color: var(--gold); background: rgba(30, 41, 59, 0.95); }
+  .btn.primary {
+    background: linear-gradient(135deg, var(--cobalt), #1d4ed8);
+    border-color: rgba(232, 237, 245, 0.45); color: #fff;
+  }
+
+  .canvas-wrap {
+    position: relative;
+    width: 100%;
+    height: 610px;
+  }
+  canvas#cinema { width: 100%; height: 100%; display: block; cursor: crosshair; }
+
+  /* Floating angular HUD tooltip on canvas */
+  .canvas-tip {
+    position: absolute;
+    pointer-events: none;
+    opacity: 0;
+    transform: translateY(4px);
+    transition: opacity 0.14s ease, transform 0.14s ease;
+    background: rgba(8, 11, 18, 0.96);
+    border: 1px solid var(--gold);
+    border-left: 3px solid var(--crimson);
+    clip-path: var(--chamfer-sm);
+    padding: 10px 13px;
+    max-width: 286px;
+    box-shadow: 0 14px 40px rgba(0,0,0,0.75);
+    z-index: 5;
+  }
+  .canvas-tip.show { opacity: 1; transform: translateY(0); }
+  .canvas-tip .t-title { font-size: 0.78rem; font-weight: 800; letter-spacing: 0.03em; color: var(--armor); margin-bottom: 3px; }
+  .canvas-tip .t-body { font-size: 0.73rem; line-height: 1.42; color: #cbd5e1; }
+
+  /* Trace selector bar (shown in Chapter 6) */
+  .trace-overlay {
+    position: absolute;
+    top: 12px; right: 16px;
+    display: none; gap: 6px; flex-wrap: wrap; z-index: 4;
+  }
+  .trace-overlay.show { display: flex; }
+  .trace-btn {
+    border: 1px solid rgba(226,232,240,0.22);
+    background: rgba(8, 11, 18, 0.92);
+    color: #cbd5e1; font-size: 0.71rem; font-weight: 700; letter-spacing: 0.04em;
+    padding: 5px 12px; clip-path: var(--chamfer-sm); cursor: pointer;
+    backdrop-filter: blur(8px); transition: all 0.16s ease;
+  }
+  .trace-btn.active {
+    border-color: var(--gold); color: #fff;
+    background: linear-gradient(135deg, rgba(220,38,38,0.42), rgba(37,99,235,0.34));
+  }
+
+  /* Scrubber */
+  .scrubber {
+    width: 100%; height: 6px; background: rgba(226, 232, 240, 0.10);
+    position: relative; cursor: pointer;
+  }
+  .scrubber-fill {
+    height: 100%; width: 0%;
+    background: linear-gradient(90deg, var(--crimson), var(--gold), var(--cobalt), var(--emerald));
+    box-shadow: 0 0 14px rgba(234, 179, 8, 0.55);
+  }
+
+  /* Caption & Beat Strip */
+  .caption-bar {
+    display: grid; grid-template-columns: 1fr auto; align-items: center;
+    gap: 20px; padding: 16px 22px 18px;
+    border-top: 1px solid rgba(226,232,240,0.12);
+    background: rgba(8, 11, 18, 0.94);
+  }
+  .eyebrow {
+    font-family: ui-monospace, monospace;
+    font-size: 0.70rem; font-weight: 700; letter-spacing: 0.12em;
+    text-transform: uppercase; margin-bottom: 5px;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .eyebrow .dot { width: 8px; height: 8px; transform: rotate(45deg); }
+  .c-title { font-size: 1.08rem; font-weight: 800; color: var(--armor); letter-spacing: 0.01em; margin-bottom: 5px; }
+  .c-body { font-size: 0.86rem; line-height: 1.52; color: #cbd5e1; max-width: 860px; }
+
+  .metric-pills { display: flex; gap: 9px; flex-wrap: wrap; justify-content: flex-end; }
+  .m-pill {
+    background: rgba(16, 22, 34, 0.92); border: 1px solid rgba(226,232,240,0.16);
+    border-left: 2px solid var(--gold);
+    clip-path: var(--chamfer-sm); padding: 8px 13px; min-width: 118px;
+  }
+  .m-pill .k { font-family: ui-monospace, monospace; font-size: 0.63rem; font-weight: 700; letter-spacing: 0.10em; text-transform: uppercase; color: var(--dim); }
+  .m-pill .v { font-size: 0.95rem; font-weight: 800; margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+  /* Lower Deep-Dive Reference Deck */
+  .deck {
+    display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px;
+  }
+  @media (max-width: 980px) {
+    .deck { grid-template-columns: 1fr; }
+    .canvas-wrap { height: 510px; }
+    .caption-bar { grid-template-columns: 1fr; }
+    .metric-pills { justify-content: flex-start; }
+  }
+  .panel {
+    background: var(--glass); border: 1px solid var(--border);
+    border-top: 2px solid var(--cobalt);
+    clip-path: var(--chamfer-md); padding: 18px 20px; backdrop-filter: blur(12px);
+  }
+  .panel.panel-crimson { border-top-color: var(--crimson); }
+  .panel h2 { font-size: 0.92rem; font-weight: 800; letter-spacing: 0.04em; text-transform: uppercase; color: var(--armor); margin-bottom: 4px; }
+  .panel .sub { font-size: 0.78rem; color: var(--muted); margin-bottom: 14px; }
+
+  .tir-steps {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px;
+  }
+  @media (max-width: 720px) { .tir-steps { grid-template-columns: 1fr; } }
+  .t-step {
+    background: rgba(16, 22, 34, 0.80); border: 1px solid rgba(226,232,240,0.14);
+    border-left: 2px solid var(--cobalt);
+    clip-path: var(--chamfer-sm); padding: 11px 12px; cursor: pointer; transition: all 0.16s ease;
+  }
+  .t-step:hover { border-color: var(--gold); border-left-color: var(--crimson); transform: translateY(-1px); }
+  .t-step .st-h { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; gap: 4px; }
+  .t-step .st-t { font-size: 0.78rem; font-weight: 800; color: var(--armor); }
+  .t-step .st-b {
+    font-family: ui-monospace, monospace;
+    font-size: 0.61rem; font-weight: 700; padding: 2px 6px;
+    clip-path: polygon(3px 0, 100% 0, calc(100% - 3px) 100%, 0 100%);
+    text-transform: uppercase;
+  }
+  .t-step .st-p { font-size: 0.74rem; line-height: 1.42; color: var(--muted); }
+
+  .bench-list { display: flex; flex-direction: column; gap: 11px; }
+  .b-row { display: flex; flex-direction: column; gap: 4px; }
+  .b-top { display: flex; justify-content: space-between; font-size: 0.79rem; gap: 8px; }
+  .b-name { font-weight: 800; color: var(--armor); }
+  .b-meta { font-family: ui-monospace, monospace; font-size: 0.72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .b-track {
+    height: 10px; background: rgba(226,232,240,0.10); overflow: hidden;
+    clip-path: polygon(4px 0, 100% 0, calc(100% - 4px) 100%, 0 100%);
+  }
+  .b-fill { height: 100%; }
+  .b-note { margin-top: 11px; padding-top: 10px; border-top: 1px solid rgba(226,232,240,0.12); font-size: 0.73rem; color: var(--muted); line-height: 1.48; }
+  .kbd-hint { font-family: ui-monospace, monospace; font-size: 0.70rem; color: var(--dim); text-align: right; margin-top: -6px; letter-spacing: 0.04em; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="livery-bar" aria-hidden="true">
+    <div class="s-white"></div>
+    <div class="s-crimson"></div>
+    <div class="s-gold"></div>
+    <div class="s-cobalt"></div>
+  </div>
+  <header>
+    <div class="brand">
+      <div class="brand-mark">
+        <!-- ASW-G-08 Barbatos Angular V-Fin + Twin Ahab Reactors Crest -->
+        <svg viewBox="0 0 36 36" fill="none">
+          <polygon points="18,3 33,10 29,14 18,9 7,14 3,10" fill="#eab308"/>
+          <polygon points="18,10 23,14 18,18 13,14" fill="#dc2626"/>
+          <polygon points="7,17 15,17 17,24 11,31 5,25" stroke="#e8edf5" stroke-width="1.8" fill="rgba(220,38,38,0.22)"/>
+          <polygon points="21,17 29,17 31,25 25,31 19,24" stroke="#3b82f6" stroke-width="1.8" fill="rgba(37,99,235,0.25)"/>
+          <polygon points="18,19 21,24 18,29 15,24" fill="#10b981"/>
+        </svg>
+      </div>
+      <div>
+        <h1><span class="frame-tag">ASW-G-08</span>Barbatos — Twin-Reactor Architecture &amp; TIR Cinema</h1>
+        <div class="subtitle">Twin Ahab Reactors on one Blackwell GPU: Motor A (Inkling 2 Mini) + Motor B (Looped Qwen4-35B-A3B) fused via Depth-1 TIR, EVOI, Byte-Trie &amp; Plato's Key.</div>
+      </div>
+    </div>
+
+    <div class="controls-row">
+      <div class="seg" id="depthSeg">
+        <button class="active" data-mode="clear">Intuitive + Detailed</button>
+        <button data-mode="eng">Systems / CUDA Spec</button>
+      </div>
+      <div class="seg" id="speedSeg">
+        <button data-speed="0.6">0.6×</button>
+        <button class="active" data-speed="1">1×</button>
+        <button data-speed="1.5">1.5×</button>
+      </div>
+    </div>
+  </header>
+
+  <section class="stage-card">
+    <div class="stage-topbar">
+      <div class="chapter-pills" id="chapterPills"></div>
+      <div class="transport">
+        <button class="btn" id="btnPrev">← Prev</button>
+        <button class="btn primary" id="btnPlay">❚❚ Pause</button>
+        <button class="btn" id="btnNext">Next →</button>
+      </div>
+    </div>
+
+    <div class="canvas-wrap">
+      <canvas id="cinema"></canvas>
+      <div class="trace-overlay" id="traceOverlay"></div>
+      <div class="canvas-tip" id="canvasTip">
+        <div class="t-title" id="tipTitle"></div>
+        <div class="t-body" id="tipBody"></div>
+      </div>
+    </div>
+
+    <div class="scrubber" id="scrubber" title="Click or drag anywhere to scrub timeline">
+      <div class="scrubber-fill" id="scrubberFill"></div>
+    </div>
+
+    <div class="caption-bar">
+      <div>
+        <div class="eyebrow" id="cEyebrow"><span class="dot" id="cDot"></span><span id="cEyebrowTxt"></span></div>
+        <div class="c-title" id="cTitle"></div>
+        <div class="c-body" id="cBody"></div>
+      </div>
+      <div class="metric-pills" id="metricPills"></div>
+    </div>
+  </section>
+
+  <div class="kbd-hint">Hover any glowing component on the canvas to inspect it • Keys: Space = Play/Pause • ←/→ = Chapters • 1–6 = Jump</div>
+
+  <section class="deck">
+    <div class="panel">
+      <h2>How TIR Lets Two Brains Converse Without Colliding or Deadlocking</h2>
+      <div class="sub">Click any mechanism below to jump straight to its live animated sequence above.</div>
+      <div class="tir-steps" id="tirSteps"></div>
+    </div>
+
+    <div class="panel panel-crimson">
+      <h2>Measured Standard Frontier Synergy (Barbatos ASW-G-08)</h2>
+      <div class="sub">96-item 6-benchmark Frontier suite (48 Dev + 48 strictly untouched Held-Out across AIME 2025, MATH-500, GPQA Diamond, MMLU-Pro, HumanEval, LiveCodeBench v6).</div>
+      <div class="bench-list" id="benchList"></div>
+      <div class="b-note">
+        <strong>Super-Additive Generalization:</strong> Barbatos beat both standalone engines on Dev (<strong>42/48 = 87.5%</strong>) AND strictly unseen Held-Out (<strong>33/48 = 68.8%</strong>), hitting <strong>16/16 HumanEval</strong>, <strong>15/16 MATH-500</strong>, <strong>12/16 GPQA</strong>, and <strong>9/16 LiveCodeBench</strong>. Native Rust/CUDA Pass-1 warm prefix caches hit <strong>152K tok/s</strong> (Motor A) and <strong>98K tok/s</strong> (Motor B) — beating both Basalt and llama.cpp.
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+(() => {
+  // =========================================================================
+  // DATA: 6 Deep Cinema Chapters + 4 Live Real Traces + Benchmarks
+  // =========================================================================
+  const CHAPTERS = [
+    {
+      id: "schema",
+      pill: "GPU Schema",
+      duration: 11.5,
+      accent: "#38bdf8",
+      clear: {
+        eyebrow: "Chapter 1 of 6 • Hardware & Memory Architecture",
+        title: "Two Co-Resident Brains on One GPU, Linked by a Live Tool-Reasoning Bus",
+        body: "Both engines live together on one 96 GB Blackwell GPU without swapping models in and out. Motor A (Fast Sprinter) holds a paged memory cache and a speculative draft head; Motor B (Deep Specialist) keeps its 20B vocabulary lookup table in fast system RAM while running 40 layers (looped into 56) on GPU. Between them sits the Shared TIR Bus — letting either brain invoke calculators, code sandboxes, or the other brain mid-thought — governed by a Three-Pool Token Vault that protects the final answer."
+      },
+      eng: {
+        eyebrow: "Chapter 1 of 6 • Blackwell RTX PRO 6000 Memory Topology",
+        title: "Co-Resident Inkling 2 Mini (2304-D) + Looped Qwen4-35B-A3B (2048-D) + TIR Bus",
+        body: "Motor A: 16L hybrid, 201K vocab, FP8/Q8 paged KV + DFlash2 draft head (~145 tok/s). Motor B: 40L MoE (256 experts, Top-8, 3:1 GDN:QSA), CPU-resident PLE n-gram table, mid-stack L12–L27 ×2 loop (56 virtual layers), multi-slot KV + dedicated tail barycenter slot. Shared TIR FSM arbitrates Tier-0/1 tools, depth-1 inter-motor RPC, and Three-Pool token accounting (Caller + Inter-Motor + Guaranteed Answer Floor)."
+      },
+      metrics: [
+        { k: "Motor A", v: "16L • 145 tok/s", c: "#f59e0b" },
+        { k: "Motor B", v: "40→56L MoE", c: "#38bdf8" },
+        { k: "Token Vault", v: "Answer Protected", c: "#10b981" }
+      ]
+    },
+    {
+      id: "tir_talk",
+      pill: "TIR Dialogue",
+      duration: 15.0,
+      accent: "#c084fc",
+      clear: {
+        eyebrow: "Chapter 2 of 6 • How TIR Lets Motor A & Motor B Talk Mid-Thought",
+        title: "Freeze Memory → Pass Structured Packet → Depth-1 Airlock → Verify w/ Calculator → Resume",
+        body: "Watch closely: as Motor A thinks token-by-token, either its Confidence Alarm (EVOI) spikes OR Motor A itself writes a structured <tool_call> motor_consult(...) right inside its thought stream. Instantly, the TIR Bus freezes Motor A's memory pages in place (zero lost work!), opens Motor B's reserved Callee Slot behind a Depth-1 one-way airlock (blocking A→B→A deadlocks), runs Motor B's 2-Pass Loop + python_calc calculator, and streams the verified <tool_response> straight back into Motor A so it finishes in one seamless voice."
+      },
+      eng: {
+        eyebrow: "Chapter 2 of 6 • Depth-1 Bipartite TIR Handoff Protocol",
+        title: "Streaming FSM Intercept → DecodePauseGuard → X-Peer-Depth: 1 → Tool Response Injection",
+        body: "Streaming tool detector catches motor_consult/motor_delegate (or EVOI u_t ≥ 0.42). DecodePauseGuard freezes Motor A's paged KV slot & micro-state and acquires a permit from Motor B's disjoint callee_slots semaphore (external → callee DAG, max path length = 1). At call_depth = 1, inter-motor tools are masked out of Motor B's FSM while python_calc/tax_lookup remain active. Verified JSON/text returns as <tool_response> into Motor A's frozen KV without re-prefilling."
+      },
+      metrics: [
+        { k: "KV Freeze", v: "0 Re-Prefill", c: "#38bdf8" },
+        { k: "Deadlock Proof", v: "Depth-1 DAG", c: "#fb7185" },
+        { k: "Calc Tool", v: "python_calc ✓", c: "#10b981" }
+      ]
+    },
+    {
+      id: "qwen4_loop",
+      pill: "Motor B Loop",
+      duration: 14.5,
+      accent: "#38bdf8",
+      clear: {
+        eyebrow: "Chapter 3 of 6 • Inside Motor B's Think-Twice Looped Brain",
+        title: "4 Braided Thought Streams, 256 Experts, Isolated Loop Memory & Adaptive Stability Ring",
+        body: "Inside Motor B, every token travels as 4 braided residual streams through Entry Layers (0–11, enriched by CPU n-gram memory at Layer 1), then circles TWICE through the 16-layer Reasoning Ring (Layers 12–27). Twelve blocks update compact recurrent memory (GDN) while four scan key past pages (QSA). A tiny Pass-1 bias recruits fresh experts out of 256 on the second lap, isolated memory slots keep Pass 1 & Pass 2 from colliding, and the Adaptive Stability Compass rescales radial norm growth (1.54× → 1.0×) and blocks off-manifold drift."
+      },
+      eng: {
+        eyebrow: "Chapter 3 of 6 • Qwen4-35B-A3B 4-Stream HC Loop + Adaptive Contraction Gate",
+        title: "L0–11 (PLE) → [L12–27 ×2: 12 GDN + 4 QSA + 256 MoE] → kiln_qwen4_loop_adaptive_blend_f32",
+        body: "Virtual slots 12..27 (Pass 0) and 40..55 (Pass 1) isolate GDN states & QSA Top-2048 64-bin quantile KV caches (strict IEEE FP32, no fast_math). Zero-init Qwen4Pass1Conditioning (9.5 KiB BF16) breaks pass symmetry on HC inject, MoE router, and GDN decay. At exit, per-stream ρ = clamp(||h0||/||h1||, 0.50, 1.25), pure angular δ = √(2(1−cos)), and g_stab = 0 for cos ≤ 0 guarantee safe contraction into L28–39."
+      },
+      metrics: [
+        { k: "Virtual Depth", v: "40 → 56 Layers", c: "#38bdf8" },
+        { k: "Active MoE", v: "8 / 256 Experts", c: "#f59e0b" },
+        { k: "Norm Guard", v: "ρ ∈ [0.50, 1.25]", c: "#10b981" }
+      ]
+    },
+    {
+      id: "bidir_kv",
+      pill: "B↔A & Self-Heal",
+      duration: 13.0,
+      accent: "#10b981",
+      clear: {
+        eyebrow: "Chapter 4 of 6 • Two-Way Collaboration & Self-Healing Memory",
+        title: "Motor B Can Call Motor A Too — Plus Automatic Memory Rewind & Compression",
+        body: "Collaboration isn't one-way. When Motor B leads (e.g., on a complex science or architecture task), it can pause in its own slot and call Motor A via consult_inkling for rapid code generation or verification — with the same Depth-1 lock preventing loops. Even better, the TIR Bus protects both brains' working memory: if a tool call errors out, KV Rollback rewinds the memory pages back to the exact clean snapshot before the error; after 4+ deep tool hops, KV Folding compresses bulky old tool logs into a crisp summary page."
+      },
+      eng: {
+        eyebrow: "Chapter 4 of 6 • Bidirectional TIR (consult_inkling) + CoW KV Rollback & Folding",
+        title: "Symmetric Depth-1 Callee Pools + Snapshot Rewind on Failed Hops + Deep-Turn Folding",
+        body: "External Motor B turns (depth=0) invoke consult_inkling into Motor A's reserved callee_slots (depth=1, inter-motor tools masked). Kiln's CoW Paged KV snapshots before TIR hops: failed tool rounds trigger O(1) kv_rollback reclaiming dirty pages & restoring micro-state. Once tir_hops ≥ 4 and older_tokens ≥ 1200, kv_fold compacts stale tool transcripts to preserve attention sharpness & context headroom."
+      },
+      metrics: [
+        { k: "Direction", v: "A ⇄ B Symmetric", c: "#38bdf8" },
+        { k: "Bad Tool Hop", v: "Instant KV Rewind", c: "#fb7185" },
+        { k: "Deep Turns", v: "Auto KV Fold", c: "#10b981" }
+      ]
+    },
+    {
+      id: "bridge_plato",
+      pill: "Byte-Trie & Plato",
+      duration: 13.5,
+      accent: "#a78bfa",
+      clear: {
+        eyebrow: "Chapter 5 of 6 • Fusing Two Different Languages & Thought Spaces",
+        title: "Letter-by-Letter Byte-Trie Fusion (<8 µs) + 3D Geometric Plato's Key Bridge",
+        body: "Because Motor A (201K dictionary) and Motor B (248K dictionary) chop words differently ('419' vs '4194'), direct word voting is impossible. Our Byte-Trie dissolves both top-64 guesses into single UTF-8 bytes, weights each brain by how sharp and certain it is (clamped 20%–80% so neither silences the other), and commits cleanly at the shortest shared boundary ('419') using just a 1-token probe when confirming. Underneath, Plato's Key rotates Motor A's 2304-D thought space into Motor B's 2048-D space at 99.2% accuracy — blocking opposite-direction noise automatically."
+      },
+      eng: {
+        eyebrow: "Chapter 5 of 6 • Level-1B Byte-Trie KL-Barycenter + Level-3 Stiefel Isometry",
+        title: "4096-Node Conditional Byte-Trie (q_A^πA · q_B^πB) + platos_key_v1.pkey (18 MB BF16)",
+        body: "Exact full-vocab Shannon entropy (CUDA Pass-1 log Z − Σ(dx·e)/Z) drives clamped precision weights π ∈ [0.20, 0.80] over conditional byte masses (mass/parent) with open-boundary stopping & 1-token confirmation probes. Offline Orthogonal Procrustes on 75,251 shared anchors yields ||WW^T−I||_F = 1.3e-5, R@1 = 99.2%; injection gate damps redundant agreement (cos≈1) 4×, preserves orthogonal insight (cos=0), and hard-zeros anti-aligned vectors (cos < −1e-4)."
+      },
+      metrics: [
+        { k: "Byte-Trie", v: "< 8 µs • 4096 nodes", c: "#c084fc" },
+        { k: "Probe Cost", v: "1 Token Confirm", c: "#38bdf8" },
+        { k: "Plato's Key", v: "99.2% R@1 • 18 MB", c: "#10b981" }
+      ]
+    },
+    {
+      id: "simulator",
+      pill: "Live Trace Sim",
+      duration: 14.0,
+      accent: "#10b981",
+      clear: {
+        eyebrow: "Chapter 6 of 6 • Real Verified Execution Traces (6 Synchronized Tracks)",
+        title: "Watch Real Questions Travel Through Every Layer, Lock, Loop, and Token Pool",
+        body: "Pick any of the 4 real benchmark & live Modesty traces in the top-right corner of the stage. Every glowing packet follows the exact recorded path: watch the Gatekeeper decide, Motor A draft or pause, the TIR Bus dispatch python_calc or motor_consult, Motor B spin its 2-pass loop, and the Three-Pool Token Vault guarantee the final answer never gets cut off."
+      },
+      eng: {
+        eyebrow: "Chapter 6 of 6 • End-to-End Multi-Track Execution Telemetry",
+        title: "Synchronized Swimlanes: Caller → EVOI/Router → Motor A → TIR Bus → Motor B → Token Vault",
+        body: "Replay actual verified runs from our 60-item blind eval & live Modesty proxy: (1) dsr_ho_1740 EVOI rescue via depth-1 Motor B + python_calc, (2) gpqa_d_015 Token-0 PhD science pre-route with 0 Motor A tokens, (3) code_dijkstra_0009 confident fast-path with 0 Motor B tokens, and (4) live Modesty shell tool summary streaming at 3 ms TTFT."
+      },
+      metrics: [
+        { k: "Unseen Eval", v: "22/24 (91.7%)", c: "#10b981" },
+        { k: "60-Item Total", v: "53/60 (88.3%)", c: "#38bdf8" },
+        { k: "Fast-Path TTFT", v: "3 ms Live SSE", c: "#f59e0b" }
+      ]
+    }
+  ];
+
+  const TRACES = [
+    {
+      id: "dsr",
+      label: "🧮 Math Rescue (dsr_ho_1740)",
+      prompt: "Competition combinatorics trap — Motor A hesitates → EVOI wakes Motor B + python_calc",
+      result: "PASS ✓ (Rescued Inkling miss • 1134 A tok + 622 B tok)",
+      events: [
+        { t0: 0.00, t1: 0.12, lane: 0, col: "#e2e8f0", txt: "User prompt arrives" },
+        { t0: 0.10, t1: 0.22, lane: 1, col: "#f59e0b", txt: "Route → Motor A" },
+        { t0: 0.18, t1: 0.44, lane: 2, col: "#f59e0b", txt: "Motor A drafts <think> (backtracks ×3)" },
+        { t0: 0.38, t1: 0.50, lane: 1, col: "#fb7185", txt: "EVOI ALARM! u_t spikes → Pause A" },
+        { t0: 0.45, t1: 0.56, lane: 3, col: "#c084fc", txt: "TIR Handoff (X-Peer-Depth: 1)" },
+        { t0: 0.52, t1: 0.78, lane: 4, col: "#38bdf8", txt: "Motor B L12–27 ×2 Loop" },
+        { t0: 0.62, t1: 0.72, lane: 3, col: "#10b981", txt: "python_calc exact check ✓" },
+        { t0: 0.76, t1: 0.86, lane: 3, col: "#c084fc", txt: "<tool_response> → Arbiter" },
+        { t0: 0.84, t1: 0.98, lane: 0, col: "#10b981", txt: "Unified verified \\boxed{} ✓" }
+      ],
+      vault: { caller: 0.42, inter: 0.28, answer: 0.30 }
+    },
+    {
+      id: "gpqa",
+      label: "🔬 PhD Science (gpqa_d_015)",
+      prompt: "4-choice quantum/spectroscopy MCQ — Token-0 Pre-Router skips Motor A completely",
+      result: "PASS ✓ (0 Motor A tok • 385 Motor B tok • Token-1 Live Stream)",
+      events: [
+        { t0: 0.00, t1: 0.12, lane: 0, col: "#e2e8f0", txt: "PhD 4-choice MCQ arrives" },
+        { t0: 0.10, t1: 0.26, lane: 1, col: "#38bdf8", txt: "Token-0 Pre-Route → Motor B!" },
+        { t0: 0.22, t1: 0.38, lane: 2, col: "#475569", txt: "Motor A skipped (0 tokens)" },
+        { t0: 0.24, t1: 0.36, lane: 3, col: "#c084fc", txt: "Direct TIR stream (Depth=1)" },
+        { t0: 0.30, t1: 0.76, lane: 4, col: "#38bdf8", txt: "Motor B L12–27 ×2 Loop + Adaptive Ring" },
+        { t0: 0.48, t1: 0.62, lane: 3, col: "#10b981", txt: "python_calc unit check ✓" },
+        { t0: 0.74, t1: 0.96, lane: 0, col: "#10b981", txt: "Live Token-1 stream → Exact choice ✓" }
+      ],
+      vault: { caller: 0.0, inter: 0.48, answer: 0.52 }
+    },
+    {
+      id: "code",
+      label: "⚡ Fast Code (code_dijkstra)",
+      prompt: "Graph algorithm synthesis — Motor A is sharp & calm; Motor B sleeps the entire turn",
+      result: "PASS ✓ (1.35s • 675 A tok • 0 B tok • 100% unit tests passed)",
+      events: [
+        { t0: 0.00, t1: 0.12, lane: 0, col: "#e2e8f0", txt: "Dijkstra Python prompt" },
+        { t0: 0.10, t1: 0.22, lane: 1, col: "#f59e0b", txt: "Default driver → Motor A" },
+        { t0: 0.18, t1: 0.76, lane: 2, col: "#f59e0b", txt: "Motor A generates clean code (145 tok/s)" },
+        { t0: 0.45, t1: 0.72, lane: 1, col: "#10b981", txt: "EVOI calm: p90 u_t = 0.03 < 0.42 ✓" },
+        { t0: 0.30, t1: 0.75, lane: 4, col: "#334155", txt: "Motor B asleep (0 VRAM / 0 tok)" },
+        { t0: 0.74, t1: 0.96, lane: 0, col: "#10b981", txt: "Direct commit → All tests PASS ✓" }
+      ],
+      vault: { caller: 0.55, inter: 0.0, answer: 0.45 }
+    },
+    {
+      id: "tool",
+      label: "🛠 Modesty Tool Turn",
+      prompt: "Fresh role='tool' shell output — Grounded fast-path streams live at 3 ms TTFT",
+      result: "3 ms TTFT ✓ (Grounded directly in live shell output • 0 B hallucination)",
+      events: [
+        { t0: 0.00, t1: 0.14, lane: 0, col: "#e2e8f0", txt: "Modesty submits role='tool' output" },
+        { t0: 0.12, t1: 0.26, lane: 1, col: "#10b981", txt: "Fresh tool result → Grounded Fast-Path!" },
+        { t0: 0.22, t1: 0.80, lane: 2, col: "#f59e0b", txt: "Motor A streams Token-1 SSE (3 ms TTFT)" },
+        { t0: 0.30, t1: 0.78, lane: 4, col: "#334155", txt: "Motor B asleep (never contradicts tool)" },
+        { t0: 0.26, t1: 0.96, lane: 0, col: "#10b981", txt: "Live grounded summary in 1 voice ✓" }
+      ],
+      vault: { caller: 0.20, inter: 0.0, answer: 0.80 }
+    }
+  ];
+
+  const TIR_CARDS = [
+    { ch: 1, title: "1. Pause & Freeze KV", badge: "Zero Rework", col: "#38bdf8", body: "Motor A's paged KV & micro-state freeze in place when TIR intercepts a call — resuming costs 0 re-prefill." },
+    { ch: 1, title: "2. Depth-1 Bipartite Airlock", badge: "No Deadlocks", col: "#fb7185", body: "External slots can only call reserved Callee slots at depth 1 where inter-motor tools are physically masked out." },
+    { ch: 1, title: "3. Structured Handoff + Calc", badge: "Verified", col: "#10b981", body: "Goal, facts, and exact token budget fly across TIR; Motor B runs its 2-pass loop + python_calc before replying." },
+    { ch: 2, title: "4. 4-Stream Looped Core", badge: "40 → 56L", col: "#38bdf8", body: "Layers 12–27 run twice with isolated KV slots, Pass-1 MoE diversity bias, and an adaptive radial norm guard." },
+    { ch: 3, title: "5. Self-Healing KV Memory", badge: "Rollback+Fold", col: "#f59e0b", body: "Failed tool hops rewind to clean CoW KV snapshots; deep multi-hop turns auto-fold stale logs." },
+    { ch: 4, title: "6. Byte-Trie + Plato's Key", badge: "<8µs • 99.2%", col: "#c084fc", body: "Fuses mismatched 201K↔248K vocabularies byte-by-byte and aligns 2304↔2048 thought spaces isometrically." }
+  ];
+
+  const BENCHMARKS = [
+    { name: "Reactor A alone (Inkling 2 Mini)", pct: 67.7, score: "65/96 (Dev 35/48 • Held 30/48)", spd: "2.8s avg", grad: "linear-gradient(90deg,#94a3b8,#e8edf5)" },
+    { name: "Reactor B alone (Looped Qwen4-35B)", pct: 71.9, score: "69/96 (Dev 37/48 • Held 32/48)", spd: "11.2s avg", grad: "linear-gradient(90deg,#1d4ed8,#3b82f6)" },
+    { name: "BARBATOS ASW-G-08 (Twin-Reactor)", pct: 78.1, score: "75/96 (Dev 42/48 • Held 33/48)", spd: "8.5s avg", grad: "linear-gradient(90deg,#dc2626,#eab308 55%,#10b981)" }
+  ];
+
+  // =========================================================================
+  // STATE & DOM WIRING
+  // =========================================================================
+  let mode = "clear";
+  let speed = 1.0;
+  let playing = true;
+  let chIdx = 1; // Start on Chapter 2 ("TIR Dialogue")? No, start Chapter 1 or let user see Schema -> TIR! Let's start at Chapter 1 (0) and make TIR Dialogue super prominent!
+  chIdx = 0;
+  let chTime = 0;
+  let activeTrace = 0;
+  let lastTs = performance.now();
+  let hoverRegions = [];
+  let mouseX = -999, mouseY = -999;
+
+  const canvas = document.getElementById("cinema");
+  const ctx = canvas.getContext("2d");
+  const pillsEl = document.getElementById("chapterPills");
+  const traceOverlay = document.getElementById("traceOverlay");
+  const scrubber = document.getElementById("scrubber");
+  const scrubberFill = document.getElementById("scrubberFill");
+  const btnPlay = document.getElementById("btnPlay");
+  const tipEl = document.getElementById("canvasTip");
+  const tipTitle = document.getElementById("tipTitle");
+  const tipBody = document.getElementById("tipBody");
+
+  function renderPills() {
+    pillsEl.innerHTML = "";
+    CHAPTERS.forEach((c, i) => {
+      const b = document.createElement("button");
+      b.className = "ch-pill" + (i === chIdx ? " active" : "");
+      b.innerHTML = `<span class="n">${i + 1}</span><span>${c.pill}</span>`;
+      b.onclick = () => goChapter(i);
+      pillsEl.appendChild(b);
+    });
+  }
+
+  function renderTraceButtons() {
+    traceOverlay.innerHTML = "";
+    traceOverlay.className = "trace-overlay" + (CHAPTERS[chIdx].id === "simulator" ? " show" : "");
+    TRACES.forEach((tr, i) => {
+      const b = document.createElement("button");
+      b.className = "trace-btn" + (i === activeTrace ? " active" : "");
+      b.textContent = tr.label;
+      b.onclick = () => { activeTrace = i; chTime = 0; playing = true; updatePlayBtn(); renderTraceButtons(); };
+      traceOverlay.appendChild(b);
+    });
+  }
+
+  function renderCaption() {
+    const ch = CHAPTERS[chIdx];
+    const copy = ch[mode];
+    document.getElementById("cDot").style.background = ch.accent;
+    document.getElementById("cDot").style.boxShadow = `0 0 12px ${ch.accent}`;
+    document.getElementById("cEyebrowTxt").style.color = ch.accent;
+    document.getElementById("cEyebrowTxt").textContent = copy.eyebrow;
+    document.getElementById("cTitle").textContent = copy.title;
+    document.getElementById("cBody").textContent = copy.body;
+    document.getElementById("metricPills").innerHTML = ch.metrics.map(m => `
+      <div class="m-pill">
+        <div class="k">${m.k}</div>
+        <div class="v" style="color:${m.c}">${m.v}</div>
+      </div>
+    `).join("");
+  }
+
+  function renderStaticDeck() {
+    document.getElementById("tirSteps").innerHTML = TIR_CARDS.map(c => `
+      <div class="t-step" data-ch="${c.ch}">
+        <div class="st-h">
+          <span class="st-t">${c.title}</span>
+          <span class="st-b" style="background:${c.col}22;color:${c.col}">${c.badge}</span>
+        </div>
+        <div class="st-p">${c.body}</div>
+      </div>
+    `).join("");
+    document.querySelectorAll(".t-step").forEach(el => {
+      el.onclick = () => { playing = true; updatePlayBtn(); goChapter(parseInt(el.dataset.ch, 10)); };
+    });
+
+    document.getElementById("benchList").innerHTML = BENCHMARKS.map(b => `
+      <div class="b-row">
+        <div class="b-top">
+          <span class="b-name">${b.name}</span>
+          <span class="b-meta"><strong>${b.pct.toFixed(1)}%</strong> • ${b.score} • ${b.spd}</span>
+        </div>
+        <div class="b-track"><div class="b-fill" style="width:${b.pct}%;background:${b.grad};"></div></div>
+      </div>
+    `).join("");
+  }
+
+  function updatePlayBtn() { btnPlay.textContent = playing ? "❚❚ Pause" : "▶ Play"; }
+
+  function goChapter(idx) {
+    chIdx = (idx + CHAPTERS.length) % CHAPTERS.length;
+    chTime = 0;
+    renderPills();
+    renderTraceButtons();
+    renderCaption();
+  }
+
+  btnPlay.onclick = () => { playing = !playing; updatePlayBtn(); };
+  document.getElementById("btnPrev").onclick = () => goChapter(chIdx - 1);
+  document.getElementById("btnNext").onclick = () => goChapter(chIdx + 1);
+
+  scrubber.onclick = (e) => {
+    const r = scrubber.getBoundingClientRect();
+    chTime = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * CHAPTERS[chIdx].duration;
+  };
+
+  document.querySelectorAll("#depthSeg button").forEach(b => {
+    b.onclick = () => {
+      document.querySelectorAll("#depthSeg button").forEach(x => x.classList.remove("active"));
+      b.classList.add("active");
+      mode = b.dataset.mode;
+      renderCaption();
+    };
+  });
+  document.querySelectorAll("#speedSeg button").forEach(b => {
+    b.onclick = () => {
+      document.querySelectorAll("#speedSeg button").forEach(x => x.classList.remove("active"));
+      b.classList.add("active");
+      speed = parseFloat(b.dataset.speed);
+    };
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Space") { e.preventDefault(); playing = !playing; updatePlayBtn(); }
+    else if (e.code === "ArrowRight") goChapter(chIdx + 1);
+    else if (e.code === "ArrowLeft") goChapter(chIdx - 1);
+    else if (e.key >= "1" && e.key <= "6") goChapter(parseInt(e.key, 10) - 1);
+  });
+
+  // Hover inspection on canvas
+  canvas.addEventListener("mousemove", (e) => {
+    const r = canvas.getBoundingClientRect();
+    mouseX = e.clientX - r.left;
+    mouseY = e.clientY - r.top;
+  });
+  canvas.addEventListener("mouseleave", () => {
+    mouseX = -999; mouseY = -999;
+    tipEl.classList.remove("show");
+  });
+
+  // =========================================================================
+  // CANVAS PRIMITIVES (High-Craft Studio Motion Graphics)
+  // =========================================================================
+  let W = 1320, H = 610, DPR = 1;
+  function resize() {
+    const r = canvas.parentElement.getBoundingClientRect();
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = r.width; H = r.height;
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const sstep = (e0, e1, x) => { const t = clamp((x - e0) / (e1 - e0), 0, 1); return t * t * (3 - 2 * t); };
+
+  function addHover(x, y, w, h, title, body) {
+    hoverRegions.push({ x, y, w, h, title, body });
+  }
+
+  // Angular 45-degree chamfered Gundam Barbatos armor polygon (replaces soft rounded rects)
+  function rrect(x, y, w, h, r = 12) {
+    const c = Math.max(2, Math.min(r * 0.85, w * 0.28, h * 0.28));
+    ctx.beginPath();
+    ctx.moveTo(x + c, y);
+    ctx.lineTo(x + w, y);
+    ctx.lineTo(x + w, y + h - c);
+    ctx.lineTo(x + w - c, y + h);
+    ctx.lineTo(x, y + h);
+    ctx.lineTo(x, y + c);
+    ctx.closePath();
+  }
+
+  function glowPool(cx, cy, radius, color, alpha) {
+    if (alpha <= 0.005) return;
+    ctx.save();
+    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
+    g.addColorStop(0, color);
+    g.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.globalAlpha = alpha;
+    ctx.globalCompositeOperation = "lighter";
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(cx, cy, radius, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  function glassBox(x, y, w, h, opts = {}) {
+    const r = opts.r ?? 13;
+    const accent = opts.accent || "#3b82f6";
+    const glow = opts.glow ?? 0;
+    const alpha = opts.alpha ?? 1;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    if (glow > 0.05) {
+      ctx.shadowColor = accent;
+      ctx.shadowBlur = 28 * glow;
+    }
+    rrect(x, y, w, h, r);
+    const bg = ctx.createLinearGradient(x, y, x, y + h);
+    bg.addColorStop(0, opts.top || "rgba(20, 27, 42, 0.92)");
+    bg.addColorStop(1, opts.bot || "rgba(8, 11, 18, 0.97)");
+    ctx.fillStyle = bg;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+
+    // Armored bevel frame + titanium top edge highlight
+    ctx.strokeStyle = glow > 0.25 ? accent : "rgba(226,232,240,0.22)";
+    ctx.lineWidth = glow > 0.25 ? 1.8 : 1.1;
+    ctx.stroke();
+
+    const c = Math.max(2, Math.min(r * 0.85, w * 0.28, h * 0.28));
+    ctx.beginPath();
+    ctx.moveTo(x + c, y + 1);
+    ctx.lineTo(x + w - 2, y + 1);
+    ctx.strokeStyle = glow > 0.25 ? "#eab308" : "rgba(232,237,245,0.22)";
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function pillTag(cx, cy, text, col, bg = "rgba(8,11,18,0.94)") {
+    ctx.save();
+    ctx.font = "800 10.5px ui-monospace, Menlo, sans-serif";
+    const w = ctx.measureText(text).width + 20;
+    const h = 21;
+    rrect(cx - w/2, cy - h/2, w, h, 7);
+    ctx.fillStyle = bg;
+    ctx.fill();
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.25;
+    ctx.stroke();
+    ctx.fillStyle = col;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, cx, cy + 0.5);
+    ctx.restore();
+  }
+
+  function bezPt(p0, p1, p2, p3, t) {
+    const u = 1 - t;
+    return {
+      x: u*u*u*p0.x + 3*u*u*t*p1.x + 3*u*t*t*p2.x + t*t*t*p3.x,
+      y: u*u*u*p0.y + 3*u*u*t*p1.y + 3*u*t*t*p2.y + t*t*t*p3.y
+    };
+  }
+
+  function wire(p0, p1, p2, p3, col, width = 2.2, alpha = 0.35, dash = null) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(p0.x, p0.y);
+    ctx.bezierCurveTo(p1.x, p1.y, p2.x, p2.y, p3.x, p3.y);
+    ctx.strokeStyle = col;
+    ctx.lineWidth = width;
+    ctx.globalAlpha = alpha;
+    if (dash) ctx.setLineDash(dash);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function photon(p0, p1, p2, p3, t, col, rad = 5, trail = 0.16) {
+    if (t < 0 || t > 1) return;
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    const steps = 18;
+    for (let i = 0; i < steps; i++) {
+      const f = i / steps;
+      const tt = t - f * trail;
+      if (tt < 0 || tt > 1) continue;
+      const pt = bezPt(p0, p1, p2, p3, tt);
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, rad * (1 - f * 0.72), 0, Math.PI * 2);
+      ctx.fillStyle = col;
+      ctx.globalAlpha = (1 - f) * 0.58;
+      ctx.fill();
+    }
+    const hd = bezPt(p0, p1, p2, p3, t);
+    ctx.shadowColor = col; ctx.shadowBlur = 18;
+    ctx.beginPath(); ctx.arc(hd.x, hd.y, rad * 0.9, 0, Math.PI * 2);
+    ctx.fillStyle = "#ffffff"; ctx.globalAlpha = 1; ctx.fill();
+    ctx.restore();
+  }
+
+  function drawBlueprintBg(t) {
+    // Subtle precision architectural dot matrix
+    ctx.save();
+    const step = 36;
+    ctx.fillStyle = "rgba(148,163,184,0.12)";
+    for (let x = (W % step)/2; x < W; x += step) {
+      for (let y = (H % step)/2; y < H; y += step) {
+        ctx.fillRect(x, y, 1.2, 1.2);
+      }
+    }
+    // Gentle scan shimmer
+    const scanY = ((t * 28) % (H + 180)) - 90;
+    const sg = ctx.createLinearGradient(0, scanY - 60, 0, scanY + 60);
+    sg.addColorStop(0, "rgba(56,189,248,0)");
+    sg.addColorStop(0.5, "rgba(56,189,248,0.028)");
+    sg.addColorStop(1, "rgba(56,189,248,0)");
+    ctx.fillStyle = sg;
+    ctx.fillRect(0, scanY - 60, W, 120);
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // CHAPTER 1: FULL GPU SCHEMA & MEMORY TOPOLOGY
+  // =========================================================================
+  function drawChapterSchema(p, t) {
+    const pad = Math.max(22, W * 0.025);
+    const gpuX = pad, gpuY = 24, gpuW = W - pad * 2, gpuH = H - 48;
+
+    glowPool(W * 0.25, H * 0.35, 280, "#f59e0b", 0.08 + 0.03 * Math.sin(t * 2));
+    glowPool(W * 0.74, H * 0.42, 310, "#38bdf8", 0.09 + 0.03 * Math.cos(t * 2));
+    glowPool(W * 0.50, H * 0.52, 220, "#c084fc", 0.07);
+
+    // Outer Blackwell GPU Chassis Frame
+    glassBox(gpuX, gpuY, gpuW, gpuH, { r: 22, accent: "rgba(148,163,184,0.3)", top: "rgba(9,15,29,0.72)", bot: "rgba(5,9,18,0.88)" });
+    ctx.fillStyle = "#64748b";
+    ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText("NVIDIA RTX PRO 6000 BLACKWELL (96 GiB VRAM)  •  CO-RESIDENT DUAL-MOTOR TOPOLOGY", gpuX + 20, gpuY + 24);
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#10b981";
+    ctx.fillText("● 100% LOCAL • LOOPBACK OWNER-ONLY GATE", gpuX + gpuW - 20, gpuY + 24);
+
+    // Layout columns: Left (Motor A) | Center (Shared TIR Bus + Token Vault) | Right (Motor B + CPU PLE)
+    const colGap = Math.max(18, gpuW * 0.022);
+    const leftW = gpuW * 0.31;
+    const midW  = gpuW * 0.30;
+    const rightW = gpuW - leftW - midW - colGap * 2 - 36;
+    const xA = gpuX + 18;
+    const xM = xA + leftW + colGap;
+    const xB = xM + midW + colGap;
+    const topY = gpuY + 42;
+    const bodyH = gpuH - 60;
+
+    // --- MOTOR A (Left) ---
+    const aGlow = 0.5 + 0.4 * Math.sin(p * Math.PI * 2);
+    glassBox(xA, topY, leftW, bodyH, { accent: "#f59e0b", glow: aGlow * 0.85, r: 18 });
+    addHover(xA, topY, leftW, bodyH, "Motor A — Inkling 2 Mini (Fast Sprinter)", "16-layer hybrid model (~145 tok/s, 201K vocab). Drives ~75–80% of requests alone at zero Motor B cost. Holds Paged KV + DFlash2 speculative draft head.");
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#f59e0b"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("MOTOR A • FAST SPRINTER", xA + 16, topY + 24);
+    ctx.fillStyle = "#fff"; ctx.font = "700 17px -apple-system, Inter, sans-serif";
+    ctx.fillText("Inkling 2 Mini", xA + 16, topY + 46);
+    ctx.fillStyle = "#94a3b8"; ctx.font = "500 11.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("16 Layers • 2304-dim • 201K vocab • ~145 tok/s", xA + 16, topY + 65);
+
+    // Animated 16-layer stack inside Motor A
+    const stX = xA + 16, stY = topY + 82, stW = leftW - 32, stH = 128;
+    glassBox(stX, stY, stW, stH, { r: 12, top: "rgba(24,18,12,0.7)", bot: "rgba(12,10,8,0.85)" });
+    ctx.fillStyle = "#fbbf24"; ctx.font = "700 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("HYBRID LAYER STACK (L0–L15) + DFLASH2 SPECULATION", stX + 10, stY + 18);
+    const barGap = 4, bw = (stW - 20 - 15 * barGap) / 16;
+    const scanA = (t * 10) % 16;
+    for (let i = 0; i < 16; i++) {
+      const dist = Math.abs(i - scanA);
+      const lit = Math.max(0, 1 - dist / 2.2);
+      const bx = stX + 10 + i * (bw + barGap);
+      const bh = 58 + (i % 4 === 3 ? 14 : 0);
+      const by = stY + stH - 18 - bh;
+      rrect(bx, by, bw, bh, 3);
+      ctx.fillStyle = lit > 0.1 ? `rgba(245,158,11,${0.35 + 0.65 * lit})` : "rgba(245,158,11,0.16)";
+      ctx.fill();
+    }
+    ctx.fillStyle = "#94a3b8"; ctx.font = "500 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("Rapid parallel token drafting + live per-token logprobs", stX + 10, stY + stH - 6);
+
+    // Paged KV Cache tiles inside Motor A
+    const kvY = stY + stH + 14, kvH = 112;
+    glassBox(stX, kvY, stW, kvH, { r: 12 });
+    ctx.fillStyle = "#fbbf24"; ctx.font = "700 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("PAGED KV CACHE (FP8/Q8) + SNAPSHOT LOCK", stX + 10, kvY + 18);
+    const cols = 10, rows = 3, cw = (stW - 20 - (cols - 1) * 4) / cols, chh = 18;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const idx = r * cols + c;
+        const active = idx < 22;
+        const px = stX + 10 + c * (cw + 4), py = kvY + 28 + r * (chh + 5);
+        rrect(px, py, cw, chh, 4);
+        ctx.fillStyle = active ? (idx < 8 ? "rgba(16,185,129,0.35)" : "rgba(245,158,11,0.30)") : "rgba(148,163,184,0.08)";
+        ctx.fill();
+        ctx.strokeStyle = active ? "rgba(245,158,11,0.45)" : "rgba(148,163,184,0.12)";
+        ctx.lineWidth = 0.8; ctx.stroke();
+      }
+    }
+    ctx.fillStyle = "#94a3b8"; ctx.font = "500 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("Freezes in-place during TIR peer calls • CoW Rollback ready", stX + 10, kvY + kvH - 8);
+
+    // Disjoint Slot Pools inside Motor A
+    const slY = kvY + kvH + 14, slH = topY + bodyH - slY - 14;
+    glassBox(stX, slY, stW, slH, { r: 12 });
+    ctx.fillStyle = "#e2e8f0"; ctx.font = "700 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("DISJOINT SEMAPHORE SLOTS (ANTI-DEADLOCK)", stX + 10, slY + 18);
+    pillTag(stX + stW * 0.30, slY + slH * 0.62, "External Slots (10)", "#f59e0b");
+    pillTag(stX + stW * 0.75, slY + slH * 0.62, "Callee (2)", "#c084fc");
+
+    // --- CENTER COLUMN: SHARED TIR BUS + EVOI GATE + THREE-POOL VAULT ---
+    const tirH = bodyH * 0.62;
+    glassBox(xM, topY, midW, tirH, { accent: "#c084fc", glow: 0.75, r: 18 });
+    addHover(xM, topY, midW, tirH, "Shared TIR Communication Bus & EVOI Gate", "Connects Motor A & Motor B via structured Tool-Integrated Reasoning (motor_consult, motor_delegate, consult_inkling, python_calc, tax_lookup) plus Byte-Trie & Plato's Key.");
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#c084fc"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("SHARED NERVOUS SYSTEM", xM + midW/2, topY + 24);
+    ctx.fillStyle = "#fff"; ctx.font = "700 16px -apple-system, Inter, sans-serif";
+    ctx.fillText("TIR Bus + EVOI Gatekeeper", xM + midW/2, topY + 46);
+
+    // 4 stacked protocol rails inside center box
+    const rails = [
+      { lbl: "EVOI Confidence Gate & Token-0 Router", sub: "θ_hi = 0.42 • Backtrack + Science Pre-Route", col: "#fb7185" },
+      { lbl: "Depth-1 Inter-Motor TIR Rail (A ⇄ B)", sub: "motor_consult • motor_delegate • consult_inkling", col: "#c084fc" },
+      { lbl: "Deterministic TIR Tool Sandbox", sub: "python_calc • tax_lookup • read_file • execute_code", col: "#10b981" },
+      { lbl: "Cross-Model Bridges (Levels 1B & 3)", sub: "UTF-8 Byte-Trie (<8µs) • Plato's Key (99.2% R@1)", col: "#38bdf8" }
+    ];
+    const rGap = 10, rStartY = topY + 64, rH = (tirH - 80 - rGap * 3) / 4;
+    rails.forEach((rl, i) => {
+      const ry = rStartY + i * (rH + rGap);
+      glassBox(xM + 14, ry, midW - 28, rH, { r: 11, accent: rl.col, glow: ((Math.floor(p * 4) % 4) === i) ? 0.6 : 0.1 });
+      ctx.textAlign = "left";
+      ctx.fillStyle = rl.col; ctx.font = "700 11px -apple-system, Inter, sans-serif";
+      ctx.fillText(rl.lbl, xM + 26, ry + rH * 0.42);
+      ctx.fillStyle = "#94a3b8"; ctx.font = "500 10px -apple-system, Inter, sans-serif";
+      ctx.fillText(rl.sub, xM + 26, ry + rH * 0.76);
+    });
+
+    // Three-Pool Token Budget Vault (Bottom Center)
+    const vY = topY + tirH + 14, vH = bodyH - tirH - 14;
+    glassBox(xM, vY, midW, vH, { accent: "#10b981", glow: 0.45, r: 18 });
+    addHover(xM, vY, midW, vH, "Three-Pool Token Budget Vault", "Divides max_tokens into 3 strict pools so inter-motor reasoning can NEVER starve the guaranteed final answer floor.");
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#10b981"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("THREE-POOL TOKEN BUDGET VAULT", xM + 16, vY + 24);
+    ctx.fillStyle = "#cbd5e1"; ctx.font = "500 11px -apple-system, Inter, sans-serif";
+    ctx.fillText("Guarantees peer calls NEVER cut off the final answer:", xM + 16, vY + 44);
+
+    // Animated 3-pool stacked bar
+    const pbX = xM + 16, pbY = vY + 60, pbW = midW - 32, pbH = 26;
+    const w1 = pbW * (0.40 + 0.06 * Math.sin(t * 1.5));
+    const w2 = pbW * (0.30 - 0.06 * Math.sin(t * 1.5));
+    const w3 = pbW - w1 - w2;
+    rrect(pbX, pbY, w1 - 2, pbH, 6); ctx.fillStyle = "rgba(245,158,11,0.75)"; ctx.fill();
+    rrect(pbX + w1 + 2, pbY, w2 - 4, pbH, 6); ctx.fillStyle = "rgba(192,132,252,0.82)"; ctx.fill();
+    rrect(pbX + w1 + w2 + 2, pbY, w3 - 2, pbH, 6); ctx.fillStyle = "rgba(16,185,129,0.85)"; ctx.fill();
+    ctx.textAlign = "center"; ctx.fillStyle = "#04101d"; ctx.font = "700 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("Caller Think", pbX + w1/2, pbY + 16);
+    ctx.fillText("TIR Peer Cap", pbX + w1 + w2/2, pbY + 16);
+    ctx.fillText("🔒 Answer Floor", pbX + w1 + w2 + w3/2, pbY + 16);
+
+    ctx.textAlign = "left"; ctx.fillStyle = "#94a3b8"; ctx.font = "500 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("• Inter-motor grant = min(pool_rem, total − answer_floor)", xM + 16, vY + 112);
+    ctx.fillText("• Transparent cost ledger logged on every single turn", xM + 16, vY + 130);
+
+    // --- MOTOR B (Right) ---
+    const bGlow = 0.5 + 0.4 * Math.cos(p * Math.PI * 2);
+    glassBox(xB, topY, rightW, bodyH, { accent: "#38bdf8", glow: bGlow * 0.85, r: 18 });
+    addHover(xB, topY, rightW, bodyH, "Motor B — Looped Qwen4-35B-A3B (Deep Specialist)", "40 physical layers (56 virtual via L12–L27 ×2 loop), 256 MoE experts (Top-8), 3:1 GDN:QSA hybrid, 248K vocab. Stays asleep until EVOI, TIR, or Pre-Router wakes it.");
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#38bdf8"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("MOTOR B • DEEP LOOPED SPECIALIST", xB + 16, topY + 24);
+    ctx.fillStyle = "#fff"; ctx.font = "700 17px -apple-system, Inter, sans-serif";
+    ctx.fillText("Looped Qwen4-35B-A3B", xB + 16, topY + 46);
+    ctx.fillStyle = "#94a3b8"; ctx.font = "500 11.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("40→56 Virtual Layers • 2048-dim • 248K vocab • 256 MoE", xB + 16, topY + 65);
+
+    // Looped Core Ring preview inside Motor B
+    const bInX = xB + 16, bInW = rightW - 32;
+    const ringBoxY = topY + 82, ringBoxH = 160;
+    glassBox(bInX, ringBoxY, bInW, ringBoxH, { r: 12, top: "rgba(10,20,38,0.8)", bot: "rgba(6,12,24,0.9)" });
+    ctx.fillStyle = "#7dd3fc"; ctx.font = "700 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("MID-STACK THINK-TWICE LOOP (L12–L27 × 2 PASSES)", bInX + 10, ringBoxY + 18);
+
+    const rcx = bInX + bInW * 0.5, rcy = ringBoxY + 92, rr = 44;
+    ctx.beginPath(); ctx.arc(rcx, rcy, rr + 8, 0, Math.PI * 2);
+    ctx.strokeStyle = "rgba(16,185,129,0.45)"; ctx.setLineDash([4, 4]); ctx.lineWidth = 1.5; ctx.stroke(); ctx.setLineDash([]);
+    ctx.beginPath(); ctx.arc(rcx, rcy, rr, 0, Math.PI * 2);
+    ctx.strokeStyle = "rgba(56,189,248,0.28)"; ctx.lineWidth = 6; ctx.stroke();
+    const ang = t * 2.8;
+    ctx.beginPath(); ctx.arc(rcx, rcy, rr, ang, ang + 2.2);
+    ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 5; ctx.stroke();
+    const hx = rcx + Math.cos(ang + 2.2) * rr, hy = rcy + Math.sin(ang + 2.2) * rr;
+    ctx.beginPath(); ctx.arc(hx, hy, 4.5, 0, Math.PI * 2); ctx.fillStyle = "#fff"; ctx.fill();
+    ctx.textAlign = "center"; ctx.fillStyle = "#fff"; ctx.font = "700 12px -apple-system, Inter, sans-serif";
+    ctx.fillText("L12–L27", rcx, rcy - 2);
+    ctx.fillStyle = "#34d399"; ctx.font = "600 9.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("Adaptive Blend", rcx, rcy + 13);
+    ctx.fillStyle = "#94a3b8"; ctx.font = "600 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("L0–11 →", rcx - rr - 34, rcy + 4);
+    ctx.fillText("→ L28–39", rcx + rr + 36, rcy + 4);
+
+    // GDN + QSA + CPU PLE cards inside Motor B
+    const mSubY = ringBoxY + ringBoxH + 14, mSubH = 82;
+    glassBox(bInX, mSubY, bInW, mSubH, { r: 12 });
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#7dd3fc"; ctx.font = "700 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("HYBRID MEMORY + CPU-OFFLOADED PLE", bInX + 10, mSubY + 18);
+    ctx.fillStyle = "#cbd5e1"; ctx.font = "500 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("• 30 GDN recurrent states + 10 QSA sparse-attn KV", bInX + 10, mSubY + 38);
+    ctx.fillText("• 20B PLE n-gram table on Host RAM (saves ~20 GiB VRAM)", bInX + 10, mSubY + 56);
+    ctx.fillText("• Dedicated tail slot reserved exclusively for Byte-Trie", bInX + 10, mSubY + 73);
+
+    // Disjoint Slot Pools inside Motor B
+    const slBY = mSubY + mSubH + 14, slBH = topY + bodyH - slBY - 14;
+    glassBox(bInX, slBY, bInW, slBH, { r: 12 });
+    ctx.fillStyle = "#e2e8f0"; ctx.font = "700 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("DISJOINT SEMAPHORE SLOTS (ANTI-DEADLOCK)", bInX + 10, slBY + 18);
+    pillTag(bInX + bInW * 0.28, slBY + slBH * 0.62, "External (4)", "#38bdf8");
+    pillTag(bInX + bInW * 0.62, slBY + slBH * 0.62, "Callee (2)", "#c084fc");
+    pillTag(bInX + bInW * 0.88, slBY + slBH * 0.62, "Bary", "#10b981");
+
+    // Live bidirectional photons zipping across TIR Bus between A <-> M <-> B!
+    const y1 = rStartY + rH * 1.5 + rGap;
+    const y2 = rStartY + rH * 3.5 + rGap * 3;
+    const wAM1 = [{ x: xA + leftW, y: y1 }, { x: xA + leftW + colGap/2, y: y1 }, { x: xM - colGap/2, y: y1 }, { x: xM, y: y1 }];
+    const wMB1 = [{ x: xM + midW, y: y1 }, { x: xM + midW + colGap/2, y: y1 }, { x: xB - colGap/2, y: y1 }, { x: xB, y: y1 }];
+    const wBM2 = [{ x: xB, y: y2 }, { x: xB - colGap/2, y: y2 }, { x: xM + midW + colGap/2, y: y2 }, { x: xM + midW, y: y2 }];
+    const wMA2 = [{ x: xM, y: y2 }, { x: xM - colGap/2, y: y2 }, { x: xA + leftW + colGap/2, y: y2 }, { x: xA + leftW, y: y2 }];
+    wire(...wAM1, "#c084fc", 2.8, 0.7); wire(...wMB1, "#c084fc", 2.8, 0.7);
+    wire(...wBM2, "#38bdf8", 2.8, 0.7); wire(...wMA2, "#38bdf8", 2.8, 0.7);
+    const cy = (t * 0.65) % 1;
+    photon(...wAM1, clamp(cy * 2, 0, 1), "#f59e0b", 5.5);
+    photon(...wMB1, clamp((cy - 0.35) * 2, 0, 1), "#c084fc", 5.5);
+    photon(...wBM2, clamp((cy + 0.5) % 1 * 2, 0, 1), "#38bdf8", 5.5);
+    photon(...wMA2, clamp(((cy + 0.5) % 1 - 0.35) * 2, 0, 1), "#10b981", 5.5);
+  }
+
+  // =========================================================================
+  // CHAPTER 2: HOW TIR LETS THEM TALK MID-THOUGHT (STAR CHAPTER!)
+  // =========================================================================
+  function drawChapterTirTalk(p, t) {
+    const pad = Math.max(20, W * 0.025);
+    const colGap = Math.max(20, W * 0.025);
+    const wA = W * 0.31;
+    const wAir = W * 0.28;
+    const wB = W - pad * 2 - colGap * 2 - wA - wAir;
+    const xA = pad, xAir = xA + wA + colGap, xB = xAir + wAir + colGap;
+    const topY = 48, boxH = H - 72;
+
+    // 7 synchronized choreography phases across p ∈ [0, 1]:
+    // 0.00-0.22: Motor A streams <think>, uncertainty rises, emits <tool_call> motor_consult(...)
+    // 0.22-0.34: DecodePauseGuard FREEZES Motor A's KV pages (crystalline ice lock!)
+    // 0.34-0.48: Structured Handoff Packet flies through Depth-1 Airlock (blocks A->B->A cycle!)
+    // 0.48-0.72: Motor B runs 2-Pass Loop AND invokes `python_calc` TIR tool!
+    // 0.72-0.84: Verified <tool_response> flies back into Motor A
+    // 0.84-1.00: Motor A THAWS seamlessly at exact paused token -> emits Unified Voice!
+    const phDraft  = sstep(0.00, 0.22, p);
+    const phFreeze = sstep(0.20, 0.30, p) * (1 - sstep(0.82, 0.90, p));
+    const phSend   = clamp((p - 0.30) / 0.18, 0, 1);
+    const phMotorB = sstep(0.46, 0.54, p) * (1 - sstep(0.80, 0.88, p));
+    const phCalc   = sstep(0.56, 0.68, p) * (1 - sstep(0.75, 0.82, p));
+    const phReturn = clamp((p - 0.72) / 0.14, 0, 1);
+    const phResume = sstep(0.84, 0.96, p);
+
+    // Top Beat Stepper Banner
+    const beats = [
+      { lbl: "1. Draft & Intercept", on: p < 0.24 },
+      { lbl: "2. Freeze A's KV", on: p >= 0.20 && p < 0.36 },
+      { lbl: "3. Depth-1 Airlock", on: p >= 0.30 && p < 0.50 },
+      { lbl: "4. Motor B + python_calc", on: p >= 0.48 && p < 0.74 },
+      { lbl: "5. Inject <tool_response>", on: p >= 0.72 && p < 0.86 },
+      { lbl: "6. Unfreeze & Reply ✓", on: p >= 0.84 }
+    ];
+    const bStepW = (W - pad * 2) / beats.length;
+    beats.forEach((b, i) => {
+      const bx = pad + i * bStepW + bStepW / 2;
+      pillTag(bx, 24, b.lbl, b.on ? "#38bdf8" : "#475569", b.on ? "rgba(56,189,248,0.16)" : "rgba(9,14,27,0.8)");
+    });
+
+    glowPool(xA + wA/2, topY + boxH/2, 230, phFreeze > 0.3 ? "#38bdf8" : "#f59e0b", 0.08 + 0.05 * phFreeze);
+    glowPool(xAir + wAir/2, topY + boxH/2, 210, "#c084fc", 0.09);
+    glowPool(xB + wB/2, topY + boxH/2, 250, "#38bdf8", 0.06 + 0.09 * phMotorB);
+
+    // === LEFT: MOTOR A LIVE STREAM + FROZEN KV ===
+    glassBox(xA, topY, wA, boxH, {
+      accent: phResume > 0.3 ? "#10b981" : (phFreeze > 0.3 ? "#38bdf8" : "#f59e0b"),
+      glow: phResume > 0.3 ? 0.9 : (phFreeze > 0.3 ? 0.7 : 0.65),
+      r: 18
+    });
+    addHover(xA, topY, wA, boxH, "Motor A Live Decode & KV Freeze", "Motor A streams tokens inside <think>. When TIR detects motor_consult (or EVOI triggers), DecodePauseGuard freezes KV pages in place so resuming requires zero recomputation.");
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#f59e0b"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("CALLER • MOTOR A (call_depth = 0)", xA + 16, topY + 24);
+    ctx.fillStyle = "#fff"; ctx.font = "700 16px -apple-system, Inter, sans-serif";
+    ctx.fillText("Inkling 2 Mini — Live Stream", xA + 16, topY + 46);
+
+    // Live Token Terminal inside Motor A
+    const tmX = xA + 14, tmY = topY + 62, tmW = wA - 28, tmH = 225;
+    glassBox(tmX, tmY, tmW, tmH, { r: 12, top: "rgba(5,9,18,0.95)", bot: "rgba(3,6,12,0.98)", accent: phFreeze > 0.4 ? "#38bdf8" : "rgba(148,163,184,0.2)" });
+    ctx.fillStyle = "#64748b"; ctx.font = "700 9.5px ui-monospace, monospace";
+    ctx.fillText("LIVE TOKEN STREAM (FSM WATCHING)", tmX + 10, tmY + 18);
+
+    const lines = [
+      { show: 0.02, col: "#94a3b8", txt: "<think>" },
+      { show: 0.06, col: "#e2e8f0", txt: "Checking boot recognized under §1031..." },
+      { show: 0.11, col: "#fbbf24", txt: "Wait — mortgage relief offsets cash?" },
+      { show: 0.15, col: "#fb7185", txt: "⚡ EVOI u_t = 0.68 ≥ 0.42  [INTERCEPT]" },
+      { show: 0.19, col: "#c084fc", txt: "<tool_call> motor_consult({" },
+      { show: 0.21, col: "#d8b4fe", txt: "  q: \"Verify net §1031 boot & basis\"," },
+      { show: 0.23, col: "#d8b4fe", txt: "  budget: 512 }) </tool_call>" },
+      { show: 0.83, col: "#34d399", txt: "<tool_response> Net boot = $45,000;" },
+      { show: 0.86, col: "#34d399", txt: "  calc_verified: true </tool_response>" },
+      { show: 0.90, col: "#94a3b8", txt: "</think>" },
+      { show: 0.93, col: "#ffffff", txt: "Recognized gain is \\boxed{45000}." }
+    ];
+    ctx.font = "500 10.8px ui-monospace, SFMono-Regular, monospace";
+    lines.forEach((ln, i) => {
+      if (p >= ln.show) {
+        const alpha = clamp((p - ln.show) / 0.04, 0, 1);
+        ctx.save(); ctx.globalAlpha = alpha;
+        ctx.fillStyle = ln.col;
+        ctx.fillText(ln.txt, tmX + 10, tmY + 38 + i * 17.2);
+        ctx.restore();
+      }
+    });
+
+    // Frozen Crystalline KV Cache Block inside Motor A
+    const fkY = tmY + tmH + 16, fkH = boxH - (fkY - topY) - 16;
+    glassBox(tmX, fkY, tmW, fkH, {
+      r: 12,
+      accent: phFreeze > 0.3 ? "#38bdf8" : (phResume > 0.3 ? "#10b981" : "#f59e0b"),
+      glow: phFreeze > 0.3 ? 0.85 : (phResume > 0.3 ? 0.7 : 0.1)
+    });
+    ctx.fillStyle = phFreeze > 0.3 ? "#7dd3fc" : (phResume > 0.3 ? "#34d399" : "#fbbf24");
+    ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText(
+      phFreeze > 0.3 ? "❄ KV CACHE FROZEN IN PLACE (DecodePauseGuard)" : (phResume > 0.3 ? "▶ KV THAWED AT EXACT PAUSED POSITION!" : "PAGED KV CACHE (ACTIVE DECODE)"),
+      tmX + 12, fkY + 22
+    );
+
+    // Draw individual KV page tiles; animate ice-crystalline shimmer when frozen!
+    const nPages = 9, pgGap = 5, pgW = (tmW - 24 - (nPages - 1) * pgGap) / nPages, pgH = 44;
+    for (let i = 0; i < nPages; i++) {
+      const filled = i < (phResume > 0.3 ? 9 : (p > 0.18 ? 6 : Math.ceil(phDraft * 6)));
+      const isNew = phResume > 0.3 && i >= 6;
+      const px = tmX + 12 + i * (pgW + pgGap), py = fkY + 36;
+      rrect(px, py, pgW, pgH, 5);
+      if (!filled) {
+        ctx.fillStyle = "rgba(148,163,184,0.08)";
+      } else if (isNew) {
+        ctx.fillStyle = "rgba(16,185,129,0.48)";
+      } else if (phFreeze > 0.3) {
+        ctx.fillStyle = `rgba(56,189,248,${0.32 + 0.18 * Math.sin(t * 5 + i)})`;
+      } else {
+        ctx.fillStyle = "rgba(245,158,11,0.38)";
+      }
+      ctx.fill();
+      ctx.strokeStyle = filled ? (isNew ? "#10b981" : (phFreeze > 0.3 ? "#7dd3fc" : "#f59e0b")) : "rgba(148,163,184,0.16)";
+      ctx.lineWidth = 1; ctx.stroke();
+      ctx.fillStyle = filled ? "#fff" : "#475569";
+      ctx.font = "700 9px ui-monospace, monospace";
+      ctx.textAlign = "center";
+      ctx.fillText("P" + i, px + pgW/2, py + 26);
+    }
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#94a3b8"; ctx.font = "500 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText(
+      phFreeze > 0.3
+        ? "GPU lock released → Motor B runs with zero contention"
+        : (phResume > 0.3 ? "Appends <tool_response> to P6–P8 • 0 re-prefill wasted!" : "Writing tokens directly to GPU FP8 pages P0–P5"),
+      tmX + 12, fkY + fkH - 14
+    );
+
+    // === CENTER: BIPARTITE DEPTH-1 TIR AIRLOCK & HANDOFF PACKET ===
+    glassBox(xAir, topY, wAir, boxH, { accent: "#c084fc", glow: (phSend > 0 && phSend < 1 || phReturn > 0 && phReturn < 1) ? 0.9 : 0.45, r: 18 });
+    addHover(xAir, topY, wAir, boxH, "Bipartite Depth-1 TIR Airlock", "Guarantees deadlock freedom mathematically: External slots (depth=0) may ONLY wait on reserved Callee slots (depth=1). Nested A→B→A calls are physically masked & rejected.");
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#c084fc"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("TIR PROTOCOL AIRLOCK", xAir + wAir/2, topY + 24);
+    ctx.fillStyle = "#fff"; ctx.font = "700 16px -apple-system, Inter, sans-serif";
+    ctx.fillText("Deadlock-Free Depth-1 Bus", xAir + wAir/2, topY + 46);
+
+    // Structured Handoff Packet Card (Top Half of Airlock)
+    const pkX = xAir + 14, pkY = topY + 66, pkW = wAir - 28, pkH = 152;
+    glassBox(pkX, pkY, pkW, pkH, { r: 12, accent: "#c084fc", glow: phSend > 0.05 && phSend < 0.95 ? 0.9 : 0.25 });
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#d8b4fe"; ctx.font = "700 10px ui-monospace, monospace";
+    ctx.fillText("STRUCTURED HANDOFF PACKET (A → B)", pkX + 12, pkY + 20);
+    const pktFields = [
+      ["header:", "X-Peer-Depth: 1  (Bipartite Lock)"],
+      ["caller_pool:", "external_slots[A] → callee_slots[B]"],
+      ["question:", "\"Verify §1031 net boot & basis\""],
+      ["budget_cap:", "512 tok (Answer Floor untouched)"],
+      ["callee_tools:", "python_calc ✓ | motor_consult ✕"]
+    ];
+    pktFields.forEach(([k, v], i) => {
+      ctx.fillStyle = "#94a3b8"; ctx.font = "700 10px ui-monospace, monospace";
+      ctx.fillText(k, pkX + 12, pkY + 42 + i * 21);
+      ctx.fillStyle = i === 4 ? "#fb7185" : "#e2e8f0"; ctx.font = "500 10px ui-monospace, monospace";
+      ctx.fillText(v, pkX + 96, pkY + 42 + i * 21);
+    });
+
+    // Deadlock-Free DAG Visual Shield (Middle of Airlock)
+    const shY = pkY + pkH + 16, shH = 148;
+    glassBox(pkX, shY, pkW, shH, { r: 12, accent: "#fb7185", glow: phMotorB > 0.2 ? 0.6 : 0.15 });
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#fda4af"; ctx.font = "700 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("WHY DEADLOCKS ARE IMPOSSIBLE (DAG PROOF)", pkX + pkW/2, shY + 20);
+
+    // Left node (Ext depth 0) -> Right node (Callee depth 1) + blocked return loop!
+    const n1x = pkX + pkW * 0.24, n2x = pkX + pkW * 0.76, ny = shY + 74;
+    ctx.beginPath(); ctx.arc(n1x, ny, 24, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(245,158,11,0.22)"; ctx.fill(); ctx.strokeStyle = "#f59e0b"; ctx.lineWidth = 1.8; ctx.stroke();
+    ctx.fillStyle = "#fff"; ctx.font = "700 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("Ext A", n1x, ny - 3); ctx.fillStyle = "#fbbf24"; ctx.font = "600 9px ui-monospace, monospace"; ctx.fillText("d = 0", n1x, ny + 10);
+
+    ctx.beginPath(); ctx.arc(n2x, ny, 24, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(56,189,248,0.22)"; ctx.fill(); ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.8; ctx.stroke();
+    ctx.fillStyle = "#fff"; ctx.font = "700 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("Callee B", n2x, ny - 3); ctx.fillStyle = "#7dd3fc"; ctx.font = "600 9px ui-monospace, monospace"; ctx.fillText("d = 1", n2x, ny + 10);
+
+    // Allowed forward edge
+    wire({ x: n1x + 25, y: ny - 8 }, { x: pkX + pkW/2, y: ny - 24 }, { x: pkX + pkW/2, y: ny - 24 }, { x: n2x - 25, y: ny - 8 }, "#10b981", 2.4, 0.9);
+    ctx.fillStyle = "#10b981"; ctx.font = "700 9.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("ALLOWED (depth 0 → 1) →", pkX + pkW/2, ny - 28);
+
+    // Blocked cycle edge (B -> A at depth 1) with red X shield
+    wire({ x: n2x - 25, y: ny + 12 }, { x: pkX + pkW/2, y: ny + 34 }, { x: pkX + pkW/2, y: ny + 34 }, { x: n1x + 25, y: ny + 12 }, "#fb7185", 2.0, 0.75, [4, 4]);
+    pillTag(pkX + pkW/2, ny + 36, "✕ NESTED B→A MASKED (NO CYCLES)", "#fb7185");
+
+    // Return Tool Response Card (Bottom of Airlock)
+    const rtY = shY + shH + 16, rtH = boxH - (rtY - topY) - 16;
+    glassBox(pkX, rtY, pkW, rtH, { r: 12, accent: "#10b981", glow: phReturn > 0.05 ? 0.85 : 0.1 });
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#34d399"; ctx.font = "700 10px ui-monospace, monospace";
+    ctx.fillText("VERIFIED RESPONSE PACKET (B → A)", pkX + 12, rtY + 20);
+    ctx.fillStyle = phReturn > 0.1 ? "#ffffff" : "#475569";
+    ctx.font = "500 10.5px ui-monospace, monospace";
+    ctx.fillText("answer: \"$45,000 recognized boot\"", pkX + 12, rtY + 44);
+    ctx.fillText("calc_verified: true • H_norm: 0.06", pkX + 12, rtY + 63);
+    ctx.fillStyle = "#94a3b8"; ctx.font = "500 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("Injected straight into Motor A's frozen KV!", pkX + 12, rtY + 84);
+
+    // === RIGHT: MOTOR B CALLEE SLOT + 2-PASS LOOP + PYTHON_CALC ===
+    glassBox(xB, topY, wB, boxH, { accent: "#38bdf8", glow: phMotorB * 0.9, r: 18 });
+    addHover(xB, topY, wB, boxH, "Motor B Callee Slot + Calculator TIR", "Receives Motor A's handoff inside a reserved Callee Slot (depth=1), runs its 2-pass L12–27 reasoning loop, executes python_calc for exact math, and returns a clean verified answer.");
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#38bdf8"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("CALLEE • MOTOR B (call_depth = 1)", xB + 16, topY + 24);
+    ctx.fillStyle = "#fff"; ctx.font = "700 16px -apple-system, Inter, sans-serif";
+    ctx.fillText("Looped Qwen4 + Pocket Calc", xB + 16, topY + 46);
+
+    // Loop Ring inside Motor B
+    const bCX = xB + wB * 0.5, bCY = topY + 188, bR = Math.min(wB * 0.27, 82);
+    ctx.beginPath(); ctx.arc(bCX, bCY, bR + 11, 0, Math.PI * 2);
+    ctx.strokeStyle = phMotorB > 0.3 ? "rgba(16,185,129,0.55)" : "rgba(148,163,184,0.16)";
+    ctx.setLineDash([5, 5]); ctx.lineWidth = 1.8; ctx.stroke(); ctx.setLineDash([]);
+    ctx.beginPath(); ctx.arc(bCX, bCY, bR, 0, Math.PI * 2);
+    ctx.strokeStyle = "rgba(56,189,248,0.22)"; ctx.lineWidth = 8; ctx.stroke();
+
+    if (phMotorB > 0.05) {
+      const lap = clamp((p - 0.46) / 0.28, 0, 1);
+      const a0 = -Math.PI / 2;
+      const sweep = lap * Math.PI * 4; // 2 full passes!
+      ctx.save();
+      ctx.beginPath(); ctx.arc(bCX, bCY, bR, a0, a0 + Math.min(sweep, Math.PI * 2));
+      ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 5; ctx.stroke();
+      if (sweep > Math.PI * 2) {
+        ctx.beginPath(); ctx.arc(bCX, bCY, bR, a0, a0 + (sweep - Math.PI * 2));
+        ctx.strokeStyle = "#10b981"; ctx.lineWidth = 6; ctx.shadowColor = "#10b981"; ctx.shadowBlur = 14; ctx.stroke();
+      }
+      const headA = a0 + sweep;
+      ctx.beginPath(); ctx.arc(bCX + Math.cos(headA) * bR, bCY + Math.sin(headA) * bR, 6, 0, Math.PI * 2);
+      ctx.fillStyle = "#fff"; ctx.fill();
+      ctx.restore();
+    }
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#fff"; ctx.font = "700 13px -apple-system, Inter, sans-serif";
+    ctx.fillText(phMotorB > 0.3 ? (p > 0.60 ? "PASS 2 ✓" : "PASS 1") : "DORMANT", bCX, bCY - 4);
+    ctx.fillStyle = "#7dd3fc"; ctx.font = "600 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("L12–L27 Loop Core", bCX, bCY + 12);
+    pillTag(bCX, bCY - bR - 22, "Reserved Callee Slot (Never Blocked)", "#38bdf8");
+
+    // Pocket Calculator TIR Sub-Box inside Motor B
+    const calcX = xB + 16, calcY = bCY + bR + 30, calcW = wB - 32, calcH = boxH - (calcY - topY) - 16;
+    glassBox(calcX, calcY, calcW, calcH, { r: 12, accent: "#10b981", glow: phCalc * 0.95 });
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#10b981"; ctx.font = "700 10.5px ui-monospace, monospace";
+    ctx.fillText("🧮 TIER-0 TIR: python_calc (STILL ACTIVE AT d=1!)", calcX + 12, calcY + 22);
+    ctx.fillStyle = phCalc > 0.1 || p > 0.68 ? "#e2e8f0" : "#475569";
+    ctx.font = "500 10.5px ui-monospace, monospace";
+    ctx.fillText(">>> cash_boot = 45000", calcX + 12, calcY + 46);
+    ctx.fillText(">>> debt_relief = max(0, 120000 - 140000)", calcX + 12, calcY + 64);
+    ctx.fillText(">>> realized_gain = 180000", calcX + 12, calcY + 82);
+    ctx.fillStyle = p > 0.64 ? "#34d399" : "#475569";
+    ctx.font = "700 11px ui-monospace, monospace";
+    ctx.fillText("=> min(realized_gain, 45000) == 45000 ✓", calcX + 12, calcY + 106);
+
+    // Connecting glowing conduits A -> Airlock -> B -> Airlock -> A
+    const topWire1 = [{ x: xA + wA, y: pkY + 76 }, { x: xA + wA + colGap/2, y: pkY + 76 }, { x: xAir - colGap/2, y: pkY + 76 }, { x: xAir, y: pkY + 76 }];
+    const topWire2 = [{ x: xAir + wAir, y: pkY + 76 }, { x: xAir + wAir + colGap/2, y: pkY + 76 }, { x: xB - colGap/2, y: bCY }, { x: xB, y: bCY }];
+    const botWire1 = [{ x: xB, y: rtY + 48 }, { x: xB - colGap/2, y: rtY + 48 }, { x: xAir + wAir + colGap/2, y: rtY + 48 }, { x: xAir + wAir, y: rtY + 48 }];
+    const botWire2 = [{ x: xAir, y: rtY + 48 }, { x: xAir - colGap/2, y: rtY + 48 }, { x: xA + wA + colGap/2, y: fkY + 55 }, { x: xA + wA, y: fkY + 55 }];
+
+    wire(...topWire1, "#c084fc", 3, 0.3 + 0.65 * (phSend > 0 ? 1 : 0));
+    wire(...topWire2, "#38bdf8", 3, 0.3 + 0.65 * (phSend > 0.4 ? 1 : 0));
+    wire(...botWire1, "#10b981", 3, 0.25 + 0.7 * (phReturn > 0 ? 1 : 0));
+    wire(...botWire2, "#10b981", 3, 0.25 + 0.7 * (phReturn > 0.4 ? 1 : 0));
+
+    if (phSend > 0 && phSend < 1) {
+      photon(...topWire1, clamp(phSend * 2, 0, 1), "#c084fc", 6.5);
+      photon(...topWire2, clamp((phSend - 0.5) * 2, 0, 1), "#38bdf8", 6.5);
+    }
+    if (phReturn > 0 && phReturn < 1) {
+      photon(...botWire1, clamp(phReturn * 2, 0, 1), "#10b981", 6.5);
+      photon(...botWire2, clamp((phReturn - 0.5) * 2, 0, 1), "#10b981", 6.5);
+    }
+  }
+
+  // =========================================================================
+  // CHAPTER 3: INSIDE MOTOR B'S 4-STREAM LOOPED CORE + ADAPTIVE COMPASS
+  // =========================================================================
+  function drawChapterQwen4Loop(p, t) {
+    const pad = Math.max(20, W * 0.025);
+    const leftW = W * 0.61;
+    const rightW = W - pad * 2 - 20 - leftW;
+    const xL = pad, xR = xL + leftW + 20, topY = 26, boxH = H - 52;
+
+    glowPool(xL + leftW * 0.52, topY + boxH * 0.5, 290, "#38bdf8", 0.10);
+    glowPool(xR + rightW * 0.5, topY + boxH * 0.42, 220, "#10b981", 0.08);
+
+    // === LEFT: 4-STREAM BRAIDED HYPER-CONNECTION LOOP RING ===
+    glassBox(xL, topY, leftW, boxH, { accent: "#38bdf8", glow: 0.55, r: 20 });
+    addHover(xL, topY, leftW, boxH, "Looped Qwen4-35B-A3B Core (4-Stream HC + 12 GDN + 4 QSA + 256 MoE)", "Every token flows as 4 parallel Hyper-Connection ribbons through L0–11, circles L12–27 TWICE with isolated virtual KV caches (slots 12..27 vs 40..55), and exits through L28–39.");
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#38bdf8"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("QWEN4-35B-A3B INTERNAL TOPOLOGY  •  4 BRAIDED HYPER-CONNECTION STREAMS", xL + 18, topY + 24);
+
+    const cy = topY + boxH * 0.50;
+    const entryX = xL + leftW * 0.13;
+    const ringCX = xL + leftW * 0.50;
+    const ringR  = Math.min(leftW * 0.23, boxH * 0.30);
+    const exitX  = xL + leftW * 0.87;
+
+    // Draw 4 braided glowing HC ribbons entering from Entry -> Ring & exiting Ring -> Exit
+    const streamCols = ["#38bdf8", "#818cf8", "#c084fc", "#10b981"];
+    for (let s = 0; s < 4; s++) {
+      const off = (s - 1.5) * 8;
+      // Entry -> Ring
+      ctx.save();
+      ctx.beginPath();
+      for (let k = 0; k <= 24; k++) {
+        const f = k / 24;
+        const x = lerp(entryX + 46, ringCX - ringR, f);
+        const y = cy + off * Math.cos(f * Math.PI * 2 + t * 2 + s * 0.8);
+        if (k === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = streamCols[s]; ctx.globalAlpha = 0.55; ctx.lineWidth = 1.8; ctx.stroke();
+
+      // Ring -> Exit
+      ctx.beginPath();
+      for (let k = 0; k <= 24; k++) {
+        const f = k / 24;
+        const x = lerp(ringCX + ringR, exitX - 46, f);
+        const y = cy + off * Math.cos(f * Math.PI * 2 - t * 2 + s * 0.8);
+        if (k === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = streamCols[s]; ctx.globalAlpha = 0.65; ctx.lineWidth = 2.0; ctx.stroke();
+      ctx.restore();
+    }
+
+    // Entry Block (L0–L11 + CPU PLE)
+    glassBox(entryX - 48, cy - 52, 96, 104, { r: 14, accent: "#38bdf8", glow: 0.45 });
+    ctx.textAlign = "center"; ctx.fillStyle = "#fff"; ctx.font = "700 12px -apple-system, Inter, sans-serif";
+    ctx.fillText("Entry", entryX, cy - 22);
+    ctx.fillStyle = "#7dd3fc"; ctx.font = "600 10px ui-monospace, monospace";
+    ctx.fillText("L0 – L11", entryX, cy - 4);
+    pillTag(entryX, cy + 26, "L1 PLE (CPU)", "#f59e0b");
+
+    // Exit Block (L28–L39 + LM Head)
+    glassBox(exitX - 48, cy - 52, 96, 104, { r: 14, accent: "#10b981", glow: sstep(0.70, 0.92, p) });
+    ctx.fillStyle = "#fff"; ctx.font = "700 12px -apple-system, Inter, sans-serif";
+    ctx.fillText("Exit Coda", exitX, cy - 22);
+    ctx.fillStyle = "#34d399"; ctx.font = "600 10px ui-monospace, monospace";
+    ctx.fillText("L28 – L39", exitX, cy - 4);
+    pillTag(exitX, cy + 26, "HC Mix → Out", "#10b981");
+
+    // Dual Concentric Ring Tracks: Inner = Pass 0 (Slots 12..27), Outer = Pass 1 (Slots 40..55)
+    ctx.save();
+    ctx.beginPath(); ctx.arc(ringCX, cy, ringR - 14, 0, Math.PI * 2);
+    ctx.strokeStyle = "rgba(56,189,248,0.22)"; ctx.lineWidth = 6; ctx.stroke();
+    ctx.beginPath(); ctx.arc(ringCX, cy, ringR + 10, 0, Math.PI * 2);
+    ctx.strokeStyle = "rgba(16,185,129,0.20)"; ctx.lineWidth = 6; ctx.stroke();
+
+    // 16 Physical Layer Nodes around the ring (3 GDN cyan : 1 QSA violet pattern!)
+    for (let i = 0; i < 16; i++) {
+      const a = -Math.PI + (i / 16) * Math.PI * 2;
+      const isQsa = (i % 4 === 3);
+      const nx = ringCX + Math.cos(a) * ringR;
+      const ny = cy + Math.sin(a) * ringR;
+      ctx.beginPath(); ctx.arc(nx, ny, isQsa ? 6.5 : 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = isQsa ? "#c084fc" : "#38bdf8";
+      ctx.fill();
+    }
+
+    // Animated Pass 0 (inner ring) then Pass 1 (outer ring)
+    const pPass0 = sstep(0.05, 0.44, p);
+    const pPass1 = sstep(0.44, 0.84, p);
+    if (pPass0 > 0.01) {
+      const e0 = -Math.PI + pPass0 * Math.PI * 2;
+      ctx.beginPath(); ctx.arc(ringCX, cy, ringR - 14, -Math.PI, e0);
+      ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 5; ctx.shadowColor = "#38bdf8"; ctx.shadowBlur = 14; ctx.stroke();
+      if (pPass0 < 0.99) {
+        ctx.beginPath(); ctx.arc(ringCX + Math.cos(e0) * (ringR - 14), cy + Math.sin(e0) * (ringR - 14), 6, 0, Math.PI * 2);
+        ctx.fillStyle = "#fff"; ctx.fill();
+      }
+    }
+    if (pPass1 > 0.01) {
+      const e1 = -Math.PI + pPass1 * Math.PI * 2;
+      ctx.beginPath(); ctx.arc(ringCX, cy, ringR + 10, -Math.PI, e1);
+      ctx.strokeStyle = "#10b981"; ctx.lineWidth = 5.5; ctx.shadowColor = "#10b981"; ctx.shadowBlur = 16; ctx.stroke();
+      if (pPass1 < 0.99) {
+        ctx.beginPath(); ctx.arc(ringCX + Math.cos(e1) * (ringR + 10), cy + Math.sin(e1) * (ringR + 10), 6.5, 0, Math.PI * 2);
+        ctx.fillStyle = "#fff"; ctx.fill();
+      }
+    }
+    ctx.restore();
+
+    // Center hub of ring
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#fff"; ctx.font = "700 13px -apple-system, Inter, sans-serif";
+    ctx.fillText(pPass1 > 0.05 ? "PASS 1 (Refining)" : "PASS 0 (Base Draft)", ringCX, cy - 14);
+    ctx.fillStyle = pPass1 > 0.05 ? "#34d399" : "#7dd3fc"; ctx.font = "600 10.5px ui-monospace, monospace";
+    ctx.fillText(pPass1 > 0.05 ? "Virtual KV Slots 40..55" : "Physical KV Slots 12..27", ringCX, cy + 4);
+    ctx.fillStyle = "#94a3b8"; ctx.font = "500 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("12 GDN (blue) + 4 QSA (violet)", ringCX, cy + 22);
+
+    // Bottom Strip inside Left Panel: 256-Expert MoE Switchboard + Pass-1 Conditioning
+    const moeX = xL + 18, moeY = topY + boxH - 114, moeW = leftW - 36, moeH = 96;
+    glassBox(moeX, moeY, moeW, moeH, { r: 12, accent: pPass1 > 0.05 ? "#f59e0b" : "#38bdf8", glow: 0.4 });
+    ctx.textAlign = "left";
+    ctx.fillStyle = pPass1 > 0.05 ? "#fbbf24" : "#7dd3fc"; ctx.font = "700 10px -apple-system, Inter, sans-serif";
+    ctx.fillText(
+      pPass1 > 0.05
+        ? "256-EXPERT MoE SWITCHBOARD  •  PASS-1 CONDITIONING (9.5 KiB) RECRUITS COMPLEMENTARY EXPERTS!"
+        : "256-EXPERT MoE SWITCHBOARD  •  PASS 0 ROUTES TOP-8 SPECIALISTS (100% BIT-EXACT BASE)",
+      moeX + 12, moeY + 18
+    );
+    // Draw 32 mini expert cells representing 256 experts (8 lit in cyan on Pass 0, shifted to 8 gold/emerald on Pass 1!)
+    const exCols = 32, exGap = 3, exW = (moeW - 24 - (exCols - 1) * exGap) / exCols;
+    const activeSet0 = [2, 6, 9, 14, 19, 22, 26, 30];
+    const activeSet1 = [1, 6, 11, 15, 19, 24, 28, 31];
+    for (let i = 0; i < exCols; i++) {
+      const lit0 = activeSet0.includes(i);
+      const lit1 = activeSet1.includes(i);
+      const on = pPass1 > 0.05 ? lit1 : lit0;
+      const ex = moeX + 12 + i * (exW + exGap), ey = moeY + 32;
+      rrect(ex, ey, exW, 32, 3);
+      ctx.fillStyle = on
+        ? (pPass1 > 0.05 ? (lit0 ? "#10b981" : "#f59e0b") : "#38bdf8")
+        : "rgba(148,163,184,0.10)";
+      ctx.fill();
+    }
+    ctx.fillStyle = "#94a3b8"; ctx.font = "500 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("Cyan = Pass-0 experts • Gold = new complementary Pass-1 experts • Zero Pass-0 distortion", moeX + 12, moeY + 82);
+
+    // === RIGHT: ADAPTIVE CONTRACTION-GATED EXIT BLEND COMPASS ===
+    glassBox(xR, topY, rightW, boxH, { accent: "#10b981", glow: sstep(0.60, 0.90, p) * 0.85, r: 20 });
+    addHover(xR, topY, rightW, boxH, "Adaptive Norm-Preserving Stability Compass", "Live visualization of kiln_qwen4_loop_adaptive_blend_f32: rescales Pass-1's 1.54× norm blowup back onto Pass-0's circle (ρ ∈ [0.50, 1.25]) and slams alpha_eff to 0 if Pass-1 diverges (cos ≤ 0).");
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#10b981"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("ADAPTIVE STABILITY COMPASS (L27 EXIT)", xR + 18, topY + 24);
+    ctx.fillStyle = "#fff"; ctx.font = "700 15px -apple-system, Inter, sans-serif";
+    ctx.fillText("Why the Loop Refines Instead of Spinning Out", xR + 18, topY + 46);
+
+    // Live Vector Geometry Compass
+    const cCX = xR + rightW * 0.5, cCY = topY + 215, cR = Math.min(rightW * 0.31, 110);
+    // Unit circle matching ||h_0||
+    ctx.save();
+    ctx.beginPath(); ctx.arc(cCX, cCY, cR, 0, Math.PI * 2);
+    ctx.strokeStyle = "rgba(148,163,184,0.28)"; ctx.setLineDash([4, 4]); ctx.lineWidth = 1.4; ctx.stroke(); ctx.setLineDash([]);
+    // Danger zone (cos <= 0 left half-plane)
+    ctx.beginPath(); ctx.arc(cCX, cCY, cR, Math.PI/2, Math.PI * 1.5);
+    ctx.fillStyle = "rgba(251,113,133,0.08)"; ctx.fill();
+    ctx.fillStyle = "#fb7185"; ctx.font = "700 9.5px -apple-system, Inter, sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("cos ≤ 0", cCX - cR * 0.52, cCY - 6);
+    ctx.fillText("GATE = 0", cCX - cR * 0.52, cCY + 8);
+
+    // Safe cone (cos > 0.35)
+    ctx.beginPath(); ctx.moveTo(cCX, cCY); ctx.arc(cCX, cCY, cR, -1.15, 1.15); ctx.closePath();
+    ctx.fillStyle = "rgba(16,185,129,0.09)"; ctx.fill();
+
+    function vec(angle, len, col, lbl, dashed = false) {
+      const vx = cCX + Math.cos(angle) * len;
+      const vy = cCY + Math.sin(angle) * len;
+      ctx.save();
+      ctx.beginPath(); ctx.moveTo(cCX, cCY); ctx.lineTo(vx, vy);
+      ctx.strokeStyle = col; ctx.lineWidth = dashed ? 2 : 3.2;
+      if (dashed) ctx.setLineDash([5, 4]);
+      ctx.stroke(); ctx.setLineDash([]);
+      ctx.beginPath(); ctx.arc(vx, vy, 5, 0, Math.PI * 2);
+      ctx.fillStyle = col; ctx.fill();
+      ctx.fillStyle = col; ctx.font = "700 10.5px ui-monospace, monospace";
+      ctx.textAlign = "left";
+      ctx.fillText(lbl, vx + 8, vy + 3);
+      ctx.restore();
+    }
+
+    // Pass 0 reference vector h0 at angle 0, length cR
+    vec(0, cR, "#38bdf8", "h0 (Pass 0)");
+
+    // Animate two scenarios inside the compass:
+    // First 70% of chapter: valid refinement with 1.54x norm blowup -> smoothly clamped by rho=0.65!
+    // Last 30%: wild off-manifold drift into red zone -> gate slams to 0.0 -> output stays locked on h0!
+    const isDriftDemo = p > 0.72;
+    const rawAngle = isDriftDemo ? lerp(-0.48, -2.35, sstep(0.72, 0.86, p)) : -0.48;
+    const rawLen = cR * 1.48; // 1.54x real Qwen4 norm blowup!
+    const rhoT = isDriftDemo ? 1 : sstep(0.25, 0.55, p);
+    const clampedLen = lerp(rawLen, cR * 1.0, rhoT);
+
+    // Show ghost raw h1 (oversized 1.54x)
+    vec(rawAngle, rawLen, "rgba(245,158,11,0.45)", "raw h1 (1.54×)", true);
+    // Show norm-matched rho*h1
+    vec(rawAngle, clampedLen, isDriftDemo ? "#fb7185" : "#f59e0b", isDriftDemo ? "drift!" : "ρ·h1");
+
+    // Resulting blended output vector
+    const cosVal = Math.cos(rawAngle);
+    const gStab = cosVal <= 0 ? 0 : 1 / (1 + Math.exp(-6 * (cosVal - 0.35)));
+    const aEff = clamp(0.35 * gStab, 0, 0.50);
+    const outX = (1 - aEff) * cR + aEff * Math.cos(rawAngle) * clampedLen;
+    const outY = aEff * Math.sin(rawAngle) * clampedLen;
+    const outAng = Math.atan2(outY, outX);
+    const outLen = Math.hypot(outX, outY);
+    vec(outAng, outLen, "#10b981", "h_out ✓");
+    ctx.restore();
+
+    // Live formula & status readout below compass
+    const fY = cCY + cR + 34;
+    glassBox(xR + 18, fY, rightW - 36, topY + boxH - fY - 18, { r: 12, accent: isDriftDemo ? "#fb7185" : "#10b981", glow: 0.45 });
+    ctx.textAlign = "left";
+    ctx.fillStyle = isDriftDemo ? "#fda4af" : "#34d399";
+    ctx.font = "700 11px -apple-system, Inter, sans-serif";
+    ctx.fillText(
+      isDriftDemo ? "🛡 OFF-MANIFOLD DRIFT BLOCKED (SAFE FALLBACK)" : "✓ VALID REFINEMENT BLENDED AT UNIT NORM",
+      xR + 30, fY + 24
+    );
+    ctx.fillStyle = "#e2e8f0"; ctx.font = "500 10.8px ui-monospace, monospace";
+    ctx.fillText(`cos(h0, h1) = ${cosVal.toFixed(2)}   ρ = 0.65 ∈ [0.50, 1.25]`, xR + 30, fY + 48);
+    ctx.fillText(`δ_ang = √(2(1−cos)) = ${Math.sqrt(Math.max(0, 2*(1-cosVal))).toFixed(2)}   α_eff = ${aEff.toFixed(2)}`, xR + 30, fY + 68);
+    ctx.fillStyle = "#94a3b8"; ctx.font = "500 11px -apple-system, Inter, sans-serif";
+    ctx.fillText(
+      isDriftDemo
+        ? "When Pass 1 points backward (cos ≤ 0), α_eff drops to 0.0 — preserving Pass 0!"
+        : "Rescaling ρ prevents 1.54× explosion while keeping Pass 1's directional fix.",
+      xR + 30, fY + 94
+    );
+  }
+
+  // =========================================================================
+  // CHAPTER 4: BIDIRECTIONAL TIR (B → A) + KV ROLLBACK & KV FOLDING
+  // =========================================================================
+  function drawChapterBidirKv(p, t) {
+    const pad = Math.max(22, W * 0.026);
+    const topH = (H - 68) * 0.46;
+    const botY = 26 + topH + 16;
+    const botH = H - botY - 26;
+
+    // === TOP HALF: SYMMETRIC REVERSE TIR (Motor B → consult_inkling → Motor A) ===
+    glassBox(pad, 26, W - pad * 2, topH, { accent: "#38bdf8", glow: 0.55, r: 18 });
+    addHover(pad, 26, W - pad * 2, topH, "Symmetric Reverse TIR (B → A via consult_inkling)", "When Motor B leads at depth=0, it can pause and call Motor A (Inkling) in a reserved Callee Slot (depth=1) for fast code synthesis or a second opinion — zero deadlocks!");
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#38bdf8"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("1. SYMMETRIC REVERSE TIR  •  MOTOR B CALLING MOTOR A VIA consult_inkling()", pad + 18, 50);
+
+    const cy1 = 26 + topH * 0.58;
+    const bBox = { x: pad + 26, y: cy1 - 52, w: W * 0.25, h: 104 };
+    const midGate = { x: W * 0.5 - 108, y: cy1 - 44, w: 216, h: 88 };
+    const aBox = { x: W - pad - 26 - W * 0.25, y: cy1 - 52, w: W * 0.25, h: 104 };
+
+    glassBox(bBox.x, bBox.y, bBox.w, bBox.h, { r: 14, accent: "#38bdf8", glow: 0.7 });
+    ctx.fillStyle = "#38bdf8"; ctx.font = "700 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("LEADER • MOTOR B (depth = 0)", bBox.x + 14, bBox.y + 24);
+    ctx.fillStyle = "#fff"; ctx.font = "700 14px -apple-system, Inter, sans-serif";
+    ctx.fillText("Looped Qwen4-35B", bBox.x + 14, bBox.y + 46);
+    ctx.fillStyle = "#94a3b8"; ctx.font = "500 10.8px ui-monospace, monospace";
+    ctx.fillText("consult_inkling(\"Write fast", bBox.x + 14, bBox.y + 70);
+    ctx.fillText("Python LRU + unit tests\")", bBox.x + 14, bBox.y + 86);
+
+    glassBox(midGate.x, midGate.y, midGate.w, midGate.h, { r: 14, accent: "#c084fc", glow: 0.65 });
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#d8b4fe"; ctx.font = "700 10px ui-monospace, monospace";
+    ctx.fillText("X-Peer-Depth: 1", midGate.x + midGate.w/2, midGate.y + 24);
+    ctx.fillStyle = "#fff"; ctx.font = "700 12.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("B → A Callee Airlock", midGate.x + midGate.w/2, midGate.y + 46);
+    ctx.fillStyle = "#fb7185"; ctx.font = "600 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("motor_consult masked on A", midGate.x + midGate.w/2, midGate.y + 68);
+
+    glassBox(aBox.x, aBox.y, aBox.w, aBox.h, { r: 14, accent: "#f59e0b", glow: sstep(0.25, 0.55, p) });
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#f59e0b"; ctx.font = "700 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("CALLEE • MOTOR A (depth = 1)", aBox.x + 14, aBox.y + 24);
+    ctx.fillStyle = "#fff"; ctx.font = "700 14px -apple-system, Inter, sans-serif";
+    ctx.fillText("Inkling 2 Mini (145 tok/s)", aBox.x + 14, aBox.y + 46);
+    ctx.fillStyle = "#34d399"; ctx.font = "500 10.8px ui-monospace, monospace";
+    ctx.fillText("Returns clean O(1) LRU code", aBox.x + 14, aBox.y + 70);
+    ctx.fillText("in 0.7s → <tool_response>", aBox.x + 14, aBox.y + 86);
+
+    const w1 = [{ x: bBox.x + bBox.w, y: cy1 - 14 }, { x: lerp(bBox.x + bBox.w, midGate.x, 0.5), y: cy1 - 24 }, { x: lerp(bBox.x + bBox.w, midGate.x, 0.5), y: cy1 - 24 }, { x: midGate.x, y: cy1 - 14 }];
+    const w2 = [{ x: midGate.x + midGate.w, y: cy1 - 14 }, { x: lerp(midGate.x + midGate.w, aBox.x, 0.5), y: cy1 - 24 }, { x: lerp(midGate.x + midGate.w, aBox.x, 0.5), y: cy1 - 24 }, { x: aBox.x, y: cy1 - 14 }];
+    const w3 = [{ x: aBox.x, y: cy1 + 16 }, { x: lerp(aBox.x, midGate.x + midGate.w, 0.5), y: cy1 + 26 }, { x: lerp(aBox.x, midGate.x + midGate.w, 0.5), y: cy1 + 26 }, { x: midGate.x + midGate.w, y: cy1 + 16 }];
+    const w4 = [{ x: midGate.x, y: cy1 + 16 }, { x: lerp(midGate.x, bBox.x + bBox.w, 0.5), y: cy1 + 26 }, { x: lerp(midGate.x, bBox.x + bBox.w, 0.5), y: cy1 + 26 }, { x: bBox.x + bBox.w, y: cy1 + 16 }];
+    wire(...w1, "#38bdf8", 2.5, 0.65); wire(...w2, "#c084fc", 2.5, 0.65);
+    wire(...w3, "#10b981", 2.5, 0.65); wire(...w4, "#10b981", 2.5, 0.65);
+    const cyc = (t * 0.45) % 1;
+    photon(...w1, clamp(cyc * 4, 0, 1), "#38bdf8", 5.5);
+    photon(...w2, clamp((cyc - 0.20) * 4, 0, 1), "#c084fc", 5.5);
+    photon(...w3, clamp((cyc - 0.50) * 4, 0, 1), "#10b981", 5.5);
+    photon(...w4, clamp((cyc - 0.72) * 4, 0, 1), "#10b981", 5.5);
+
+    // === BOTTOM LEFT: KV ROLLBACK ON FAILED TOOL HOP ===
+    const halfW = (W - pad * 2 - 18) / 2;
+    glassBox(pad, botY, halfW, botH, { accent: "#fb7185", glow: 0.45, r: 18 });
+    addHover(pad, botY, halfW, botH, "Self-Healing KV Rollback", "Before a TIR hop, Kiln snapshots the KV page table. If a tool call fails or returns junk, dirty pages are reclaimed in O(1) and the model cleanly retries without polluted context.");
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#fb7185"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("2. KV ROLLBACK ON FAILED TOOL HOPS (ZERO POISONED CONTEXT)", pad + 18, botY + 26);
+
+    const rbP = (p * 1.4) % 1;
+    const isErr = rbP > 0.30 && rbP < 0.68;
+    const isRewound = rbP >= 0.68;
+    const rbPages = 8, rbGap = 8, rbW = (halfW - 36 - (rbPages - 1) * rbGap) / rbPages;
+    for (let i = 0; i < rbPages; i++) {
+      const px = pad + 18 + i * (rbW + rbGap), py = botY + 56;
+      const isSnap = i === 3;
+      const isDirty = i >= 4 && i <= 6 && !isRewound && rbP > 0.20;
+      const isCleanRetry = i === 4 && isRewound;
+      rrect(px, py, rbW, 56, 8);
+      if (i <= 3) ctx.fillStyle = isSnap ? "rgba(56,189,248,0.45)" : "rgba(16,185,129,0.28)";
+      else if (isDirty) ctx.fillStyle = isErr ? "rgba(251,113,133,0.48)" : "rgba(245,158,11,0.32)";
+      else if (isCleanRetry) ctx.fillStyle = "rgba(16,185,129,0.52)";
+      else ctx.fillStyle = "rgba(148,163,184,0.08)";
+      ctx.fill();
+      ctx.strokeStyle = isSnap ? "#38bdf8" : (isDirty ? "#fb7185" : (isCleanRetry ? "#10b981" : "rgba(148,163,184,0.18)"));
+      ctx.lineWidth = isSnap ? 2 : 1; ctx.stroke();
+
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#fff"; ctx.font = "700 10px ui-monospace, monospace";
+      ctx.fillText(isSnap ? "SNAP" : (isDirty ? "ERR!" : (isCleanRetry ? "OK ✓" : "P" + i)), px + rbW/2, py + 32);
+    }
+    // Rewind arc arrow when rolling back
+    if (rbP > 0.55 && rbP < 0.85) {
+      const xFrom = pad + 18 + 6 * (rbW + rbGap) + rbW/2;
+      const xTo = pad + 18 + 3 * (rbW + rbGap) + rbW/2;
+      const arcW = [{ x: xFrom, y: botY + 116 }, { x: (xFrom+xTo)/2, y: botY + 154 }, { x: (xFrom+xTo)/2, y: botY + 154 }, { x: xTo, y: botY + 116 }];
+      wire(...arcW, "#fb7185", 2.8, 0.9);
+      photon(...arcW, clamp((rbP - 0.55) / 0.25, 0, 1), "#fb7185", 5.5);
+    }
+    ctx.textAlign = "left";
+    ctx.fillStyle = isRewound ? "#34d399" : (isErr ? "#fda4af" : "#cbd5e1");
+    ctx.font = "600 11.5px -apple-system, Inter, sans-serif";
+    ctx.fillText(
+      isRewound
+        ? "✓ Rolled back P4–P6 to SNAP in O(1) — clean retry succeeded!"
+        : (isErr ? "⚠ Tool error poisoned P4–P6 — triggering CoW KV Rollback..." : "Snapshotting P3 before executing speculative tool hop..."),
+      pad + 18, botY + botH - 22
+    );
+
+    // === BOTTOM RIGHT: DEEP-TURN KV FOLDING ===
+    const xBR = pad + halfW + 18;
+    glassBox(xBR, botY, halfW, botH, { accent: "#10b981", glow: 0.45, r: 18 });
+    addHover(xBR, botY, halfW, botH, "Deep-Turn KV Folding (≥ 4 Hops & ≥ 1200 Old Tokens)", "Automatically compacts bulky historical tool transcripts into one crisp summary KV page so long multi-step reasoning stays fast and sharp.");
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#10b981"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("3. DEEP-TURN KV FOLDING (≥ 4 TIR HOPS & ≥ 1,200 OLD TOKENS)", xBR + 18, botY + 26);
+
+    const foldT = sstep(0.25, 0.72, (p * 1.25) % 1);
+    // 6 wide noisy historical tool-output pages smoothly compressing into 1 glowing emerald summary block!
+    const fStartX = xBR + 20, fY = botY + 62;
+    const totalW = halfW - 40;
+    const compW = lerp(totalW * 0.68, 92, foldT);
+    for (let i = 0; i < 6; i++) {
+      const segW = (compW - 10) / 6;
+      const sx = fStartX + i * (segW + 2);
+      rrect(sx, fY, Math.max(8, segW), 50, 5);
+      ctx.fillStyle = foldT > 0.75 ? "rgba(16,185,129,0.55)" : "rgba(245,158,11,0.32)";
+      ctx.fill();
+      ctx.strokeStyle = foldT > 0.75 ? "#10b981" : "rgba(245,158,11,0.5)";
+      ctx.lineWidth = 1; ctx.stroke();
+    }
+    ctx.textAlign = "center"; ctx.fillStyle = "#fff"; ctx.font = "700 10px ui-monospace, monospace";
+    ctx.fillText(foldT > 0.75 ? "FOLDED ✓" : "4 OLD TOOL LOGS (1,600 tok)", fStartX + compW/2, fY + 29);
+
+    // Hot recent active window stays full-resolution right next to it!
+    const hotX = fStartX + compW + 14;
+    const hotW = totalW - compW - 14;
+    rrect(hotX, fY, hotW, 50, 8);
+    ctx.fillStyle = "rgba(56,189,248,0.28)"; ctx.fill();
+    ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = "#e0f2fe"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText(foldT > 0.75 ? "MASSIVE FREE CONTEXT + HOT ACTIVE WINDOW" : "Active Window", hotX + hotW/2, fY + 29);
+
+    ctx.textAlign = "left"; ctx.fillStyle = "#cbd5e1"; ctx.font = "600 11.5px -apple-system, Inter, sans-serif";
+    ctx.fillText(
+      foldT > 0.75
+        ? "✓ 1,600 bulky log tokens folded → 1 compact page (attention stays razor-sharp!)"
+        : "Detecting ≥ 4 tool hops with verbose logs → folding historical context...",
+      xBR + 18, botY + botH - 22
+    );
+  }
+
+  // =========================================================================
+  // CHAPTER 5: UTF-8 BYTE-TRIE + 3D ROTATING PLATO'S KEY STIEFEL MANIFOLDS
+  // =========================================================================
+  function drawChapterBridgePlato(p, t) {
+    const pad = Math.max(20, W * 0.024);
+    const topH = (H - 64) * 0.50;
+    const botY = 24 + topH + 16;
+    const botH = H - botY - 24;
+
+    // === TOP: CONDITIONAL UTF-8 BYTE-TRIE KL-BARYCENTER ===
+    glassBox(pad, 24, W - pad * 2, topH, { accent: "#c084fc", glow: 0.5, r: 18 });
+    addHover(pad, 24, W - pad * 2, topH, "Level-1B UTF-8 Byte-Trie KL-Barycenter (< 8 µs)", "Solves cross-tokenizer fusion (201K vs 248K): dissolves both Top-64 distributions into UTF-8 bytes, applies clamped inverse-entropy weights [0.20, 0.80], and stops cleanly at the shortest valid boundary.");
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#c084fc"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("1. LEVEL-1B: CROSS-TOKENIZER UTF-8 BYTE-TRIE KL-BARYCENTER (< 8 µs • 4096-NODE ARENA • 1-TOKEN PROBE)", pad + 18, 46);
+
+    const leftX = pad + 18, inW = W * 0.21;
+    // Motor A chunk box
+    glassBox(leftX, 60, inW, 88, { r: 12, accent: "#f59e0b", glow: 0.45 });
+    ctx.fillStyle = "#f59e0b"; ctx.font = "700 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("MOTOR A (201K VOCAB)", leftX + 12, 80);
+    ctx.fillStyle = "#fff"; ctx.font = "700 16px ui-monospace, monospace";
+    ctx.fillText("\"419\" 0.55 | \"418\" 0.45", leftX + 12, 106);
+    ctx.fillStyle = "#fbbf24"; ctx.font = "600 10px ui-monospace, monospace";
+    ctx.fillText("H_A = 0.69 → π_A = 0.38", leftX + 12, 130);
+
+    // Motor B chunk box
+    glassBox(leftX, 160, inW, 88, { r: 12, accent: "#38bdf8", glow: 0.65 });
+    ctx.fillStyle = "#38bdf8"; ctx.font = "700 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("MOTOR B (248K • 1-TOK PROBE)", leftX + 12, 180);
+    ctx.fillStyle = "#fff"; ctx.font = "700 16px ui-monospace, monospace";
+    ctx.fillText("\"4194\" 0.80 | \"4200\" 0.20", leftX + 12, 206);
+    ctx.fillStyle = "#7dd3fc"; ctx.font = "600 10px ui-monospace, monospace";
+    ctx.fillText("H_B = 0.42 → π_B = 0.62", leftX + 12, 230);
+
+    // Living Byte-Trie Tree (Center)
+    const tx0 = leftX + inW + 52, txW = W * 0.46;
+    const nR = { x: tx0, y: 154, lbl: "•" };
+    const n4 = { x: tx0 + txW * 0.24, y: 154, lbl: "'4'" };
+    const n1 = { x: tx0 + txW * 0.48, y: 118, lbl: "'1'" };
+    const n2 = { x: tx0 + txW * 0.48, y: 204, lbl: "'2'" };
+    const n9 = { x: tx0 + txW * 0.74, y: 98, lbl: "'9'" };
+    const n8 = { x: tx0 + txW * 0.74, y: 156, lbl: "'8'" };
+    const n4b = { x: tx0 + txW * 0.94, y: 98, lbl: "'4'" };
+
+    const b1 = sstep(0.06, 0.24, p), b2 = sstep(0.24, 0.42, p), b3 = sstep(0.42, 0.62, p), bOut = sstep(0.62, 0.82, p);
+    wire({ x: leftX + inW, y: 104 }, { x: leftX + inW + 25, y: 104 }, { x: nR.x - 25, y: nR.y }, nR, "#f59e0b", 2.4, 0.65);
+    wire({ x: leftX + inW, y: 204 }, { x: leftX + inW + 25, y: 204 }, { x: nR.x - 25, y: nR.y }, nR, "#38bdf8", 2.4, 0.75);
+
+    function tEdge(a, b, col, w, al, dash = null) {
+      ctx.save(); ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
+      ctx.strokeStyle = col; ctx.lineWidth = w; ctx.globalAlpha = al; if (dash) ctx.setLineDash(dash); ctx.stroke(); ctx.restore();
+    }
+    tEdge(n4, n2, "#38bdf8", 1.6, 0.22);
+    tEdge(n1, n8, "#f59e0b", 1.6, 0.22);
+    tEdge(n9, n4b, "#38bdf8", 1.8, 0.30, [4, 4]);
+    tEdge(nR, n4, "#c084fc", 3.5, 0.3 + 0.7 * b1);
+    tEdge(n4, n1, "#c084fc", 3.5, 0.25 + 0.75 * b2);
+    tEdge(n1, n9, "#10b981", 4.0, 0.25 + 0.75 * b3);
+
+    function tNode(pt, on, col, sub = "") {
+      ctx.save();
+      if (on > 0.3) { ctx.shadowColor = col; ctx.shadowBlur = 16 * on; }
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, 18, 0, Math.PI * 2);
+      ctx.fillStyle = on > 0.3 ? "#13203b" : "#0a1020"; ctx.fill();
+      ctx.lineWidth = on > 0.3 ? 2.2 : 1.1; ctx.strokeStyle = on > 0.3 ? col : "rgba(148,163,184,0.25)"; ctx.stroke();
+      ctx.shadowBlur = 0; ctx.fillStyle = on > 0.3 ? "#fff" : "#64748b";
+      ctx.font = "700 12px ui-monospace, monospace"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(pt.lbl, pt.x, pt.y);
+      if (sub) { ctx.fillStyle = col; ctx.font = "600 9px -apple-system, Inter, sans-serif"; ctx.fillText(sub, pt.x, pt.y + 27); }
+      ctx.restore();
+    }
+    tNode(nR, 1, "#e2e8f0");
+    tNode(n4, b1, "#c084fc", b1 > 0.5 ? "q*=0.99" : "");
+    tNode(n1, b2, "#c084fc", b2 > 0.5 ? "q*=0.91" : "");
+    tNode(n2, 0.1, "#38bdf8", "Pruned");
+    tNode(n9, b3, "#10b981", b3 > 0.5 ? "Open-Boundary Stop ✓" : "");
+    tNode(n8, 0.1, "#f59e0b", "Outvoted");
+    tNode(n4b, 0.15, "#38bdf8", "Next Step");
+
+    // Output Commit Box (Right of Trie)
+    const outX = tx0 + txW + 30, outW = W - pad - 18 - outX;
+    glassBox(outX, 74, outW, 160, { r: 14, accent: "#10b981", glow: bOut * 0.9 });
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#10b981"; ctx.font = "700 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("EXACT SHARED COMMIT", outX + outW/2, 100);
+    ctx.fillStyle = "#fff"; ctx.font = "700 28px ui-monospace, monospace";
+    ctx.fillText("\"419\"", outX + outW/2, 142);
+    ctx.fillStyle = "#94a3b8"; ctx.font = "500 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("Both tokenizers advance", outX + outW/2, 174);
+    ctx.fillText("in lockstep • Zero split UTF-8", outX + outW/2, 192);
+    pillTag(outX + outW/2, 216, "q*(b) ∝ q_A^πA · q_B^πB", "#34d399");
+
+    // === BOTTOM: 3D ROTATING PLATO'S KEY STIEFEL MANIFOLDS + ANTI-ALIGNED GATE ===
+    glassBox(pad, botY, W - pad * 2, botH, { accent: "#818cf8", glow: 0.55, r: 18 });
+    addHover(pad, botY, W - pad * 2, botH, "Level-3 Plato's Key Isometric Bridge (platos_key_v1.pkey)", "18 MB BF16 Stiefel-manifold Orthogonal Procrustes map (2304 ↔ 2048, R@1 = 99.2%) with a diversity-preserving gate that boosts orthogonal insight and blocks anti-aligned vectors (cos < 0 → g = 0).");
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#a5b4fc"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("2. LEVEL-3: PLATO'S KEY — 3D ISOMETRIC LATENT ALIGNMENT (2304-D ↔ 2048-D • 99.2% R@1 • ANTI-ALIGNED ZERO-GATE)", pad + 18, botY + 24);
+
+    // Draw two 3D rotating wireframe geodesic spheres connected by a glowing Orthogonal Procrustes prism!
+    function draw3DSphere(cx, cy, r, rotY, col, title, sub) {
+      ctx.save();
+      const rings = 5, segs = 18;
+      for (let lat = 1; lat < rings; lat++) {
+        const phi = (lat / rings) * Math.PI - Math.PI / 2;
+        ctx.beginPath();
+        for (let i = 0; i <= segs; i++) {
+          const th = (i / segs) * Math.PI * 2 + rotY;
+          const x3 = Math.cos(phi) * Math.cos(th);
+          const y3 = Math.sin(phi);
+          const z3 = Math.cos(phi) * Math.sin(th);
+          const px = cx + x3 * r;
+          const py = cy + (y3 * 0.92 + z3 * 0.24) * r;
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        ctx.strokeStyle = col; ctx.globalAlpha = 0.30; ctx.lineWidth = 1.1; ctx.stroke();
+      }
+      for (let lon = 0; lon < 6; lon++) {
+        const th = (lon / 6) * Math.PI + rotY;
+        ctx.beginPath();
+        for (let i = 0; i <= 24; i++) {
+          const phi = (i / 24) * Math.PI * 2;
+          const x3 = Math.cos(phi) * Math.cos(th);
+          const y3 = Math.sin(phi);
+          const z3 = Math.cos(phi) * Math.sin(th);
+          const px = cx + x3 * r;
+          const py = cy + (y3 * 0.92 + z3 * 0.24) * r;
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        ctx.strokeStyle = col; ctx.globalAlpha = 0.26; ctx.lineWidth = 1.0; ctx.stroke();
+      }
+      // 8 glowing shared vocabulary anchor stars on surface
+      for (let k = 0; k < 8; k++) {
+        const phi = ((k * 0.67) % 1 - 0.5) * 2.2;
+        const th = k * 1.1 + rotY;
+        const x3 = Math.cos(phi) * Math.cos(th);
+        const y3 = Math.sin(phi);
+        const z3 = Math.cos(phi) * Math.sin(th);
+        if (z3 > -0.3) {
+          const px = cx + x3 * r;
+          const py = cy + (y3 * 0.92 + z3 * 0.24) * r;
+          ctx.globalAlpha = 0.55 + 0.45 * z3;
+          ctx.fillStyle = "#fff";
+          ctx.beginPath(); ctx.arc(px, py, 2.8, 0, Math.PI * 2); ctx.fill();
+        }
+      }
+      ctx.globalAlpha = 1;
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#fff"; ctx.font = "700 12px -apple-system, Inter, sans-serif";
+      ctx.fillText(title, cx, cy + r + 18);
+      ctx.fillStyle = col; ctx.font = "600 10px ui-monospace, monospace";
+      ctx.fillText(sub, cx, cy + r + 32);
+      ctx.restore();
+    }
+
+    const spCY = botY + botH * 0.49;
+    const spR = Math.min(62, botH * 0.29);
+    const sp1X = pad + W * 0.12;
+    const sp2X = pad + W * 0.44;
+    const prismX = (sp1X + sp2X) / 2;
+
+    draw3DSphere(sp1X, spCY, spR, t * 0.55, "#f59e0b", "Inkling Thought Space", "2304-D Manifold");
+    draw3DSphere(sp2X, spCY, spR, t * 0.55 + 0.8, "#38bdf8", "Qwen4 Thought Space", "2048-D Manifold");
+
+    // Orthogonal Procrustes Prism between the two 3D spheres
+    const pW = { x: sp1X + spR + 8, y: spCY };
+    const pE = { x: sp2X - spR - 8, y: spCY };
+    wire(pW, { x: prismX, y: spCY - 22 }, { x: prismX, y: spCY - 22 }, pE, "#c084fc", 2.8, 0.75);
+    wire(pE, { x: prismX, y: spCY + 22 }, { x: prismX, y: spCY + 22 }, pW, "#818cf8", 2.8, 0.75);
+    photon(pW, { x: prismX, y: spCY - 22 }, { x: prismX, y: spCY - 22 }, pE, (t * 0.7) % 1, "#f59e0b", 5);
+    photon(pE, { x: prismX, y: spCY + 22 }, { x: prismX, y: spCY + 22 }, pW, (t * 0.7 + 0.5) % 1, "#38bdf8", 5);
+    pillTag(prismX, spCY, "W_A→B (||WW^T−I|| = 1e-5)", "#c084fc");
+
+    // Right Side of Bottom Panel: Live 3-Case Injection Gate Inspector
+    const gX = sp2X + spR + 40, gW = W - pad - 18 - gX, gY = botY + 38, gH = botH - 52;
+    glassBox(gX, gY, gW, gH, { r: 12, accent: "#10b981", glow: 0.3 });
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#e2e8f0"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("DIVERSITY-PRESERVING INJECTION GATE", gX + 14, gY + 22);
+    const gateCases = [
+      { lbl: "Orthogonal insight (cos = 0.0)", bar: 1.0, col: "#10b981", note: "FULL INJECTION (4× boost)" },
+      { lbl: "Redundant echo (cos = +1.0)", bar: 0.25, col: "#f59e0b", note: "Damped 4× (no groupthink)" },
+      { lbl: "Anti-aligned clash (cos < 0)", bar: 0.0, col: "#fb7185", note: "HARD BLOCKED (g = 0.0)" }
+    ];
+    gateCases.forEach((gc, i) => {
+      const gy = gY + 42 + i * 44;
+      ctx.fillStyle = "#cbd5e1"; ctx.font = "600 10.5px -apple-system, Inter, sans-serif";
+      ctx.fillText(gc.lbl, gX + 14, gy);
+      ctx.textAlign = "right"; ctx.fillStyle = gc.col; ctx.font = "700 10px ui-monospace, monospace";
+      ctx.fillText(gc.note, gX + gW - 14, gy);
+      ctx.textAlign = "left";
+      rrect(gX + 14, gy + 8, gW - 28, 10, 5); ctx.fillStyle = "rgba(148,163,184,0.12)"; ctx.fill();
+      if (gc.bar > 0) {
+        rrect(gX + 14, gy + 8, (gW - 28) * gc.bar, 10, 5); ctx.fillStyle = gc.col; ctx.fill();
+      }
+    });
+  }
+
+  // =========================================================================
+  // CHAPTER 6: LIVE 6-TRACK END-TO-END TRACE SIMULATOR
+  // =========================================================================
+  function drawChapterSimulator(p, t) {
+    const tr = TRACES[activeTrace];
+    const pad = Math.max(20, W * 0.024);
+    const topY = 54, mainH = H - 150;
+
+    glassBox(pad, topY, W - pad * 2, mainH, { accent: "#10b981", glow: 0.35, r: 18 });
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#10b981"; ctx.font = "700 10.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("LIVE SYNCHRONIZED 6-TRACK EXECUTION TRACE", pad + 18, topY + 24);
+    ctx.fillStyle = "#e2e8f0"; ctx.font = "600 12.5px -apple-system, Inter, sans-serif";
+    ctx.fillText(tr.prompt, pad + 18, topY + 44);
+
+    const lanes = [
+      { lbl: "User / Modesty Stream", col: "#10b981" },
+      { lbl: "EVOI Gate / Pre-Router", col: "#fb7185" },
+      { lbl: "Motor A (Inkling + KV)", col: "#f59e0b" },
+      { lbl: "Shared TIR Bus (d=1)", col: "#c084fc" },
+      { lbl: "Motor B (Qwen4 ×2 Loop)", col: "#38bdf8" }
+    ];
+    const lblW = Math.min(185, W * 0.16);
+    const tlX = pad + 16 + lblW;
+    const tlW = W - pad * 2 - 34 - lblW;
+    const laneTop = topY + 64;
+    const laneH = (mainH - 80) / lanes.length;
+
+    // Draw horizontal tracks
+    lanes.forEach((ln, i) => {
+      const ly = laneTop + i * laneH;
+      rrect(pad + 14, ly + 4, W - pad * 2 - 28, laneH - 8, 10);
+      ctx.fillStyle = i % 2 === 0 ? "rgba(15,23,42,0.52)" : "rgba(10,16,30,0.42)";
+      ctx.fill();
+      ctx.fillStyle = ln.col; ctx.font = "700 11px -apple-system, Inter, sans-serif";
+      ctx.textAlign = "left";
+      ctx.fillText(ln.lbl, pad + 26, ly + laneH * 0.54);
+      // Track hairline
+      ctx.beginPath(); ctx.moveTo(tlX, ly + laneH/2); ctx.lineTo(tlX + tlW, ly + laneH/2);
+      ctx.strokeStyle = "rgba(148,163,184,0.14)"; ctx.lineWidth = 1; ctx.stroke();
+    });
+
+    // Draw events up to current playhead p
+    tr.events.forEach((ev) => {
+      const ly = laneTop + ev.lane * laneH;
+      const ex = tlX + ev.t0 * tlW;
+      const ew = (ev.t1 - ev.t0) * tlW;
+      const vis = clamp((p - ev.t0) / Math.max(0.01, ev.t1 - ev.t0), 0, 1);
+      // Ghost outline
+      rrect(ex, ly + 11, ew, laneH - 22, 9);
+      ctx.strokeStyle = ev.col + "44"; ctx.lineWidth = 1; ctx.stroke();
+      if (vis > 0) {
+        ctx.save();
+        if (vis < 1) { ctx.shadowColor = ev.col; ctx.shadowBlur = 16; }
+        rrect(ex, ly + 11, Math.max(12, ew * vis), laneH - 22, 9);
+        ctx.fillStyle = ev.col + "36";
+        ctx.fill();
+        ctx.strokeStyle = ev.col; ctx.lineWidth = 1.6; ctx.stroke();
+        ctx.shadowBlur = 0;
+        if (vis > 0.25) {
+          ctx.fillStyle = "#ffffff";
+          ctx.font = "600 10.5px -apple-system, Inter, sans-serif";
+          ctx.textAlign = "left";
+          ctx.save();
+          ctx.beginPath(); ctx.rect(ex + 6, ly + 11, ew - 12, laneH - 22); ctx.clip();
+          ctx.fillText(ev.txt, ex + 10, ly + laneH * 0.54);
+          ctx.restore();
+        }
+        ctx.restore();
+      }
+    });
+
+    // Live vertical glowing playhead
+    const phX = tlX + p * tlW;
+    ctx.save();
+    ctx.beginPath(); ctx.moveTo(phX, laneTop); ctx.lineTo(phX, laneTop + lanes.length * laneH);
+    ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.8; ctx.shadowColor = "#38bdf8"; ctx.shadowBlur = 14; ctx.stroke();
+    ctx.restore();
+
+    // Bottom Strip: Live Three-Pool Token Vault + Final Verified Result
+    const bY = topY + mainH + 14, bH = H - bY - 22;
+    glassBox(pad, bY, W - pad * 2, bH, { accent: "#10b981", glow: p > 0.85 ? 0.85 : 0.2, r: 14 });
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#10b981"; ctx.font = "700 10px -apple-system, Inter, sans-serif";
+    ctx.fillText("THREE-POOL BUDGET ALLOCATION & VERIFIED OUTCOME", pad + 18, bY + 20);
+
+    const barX = pad + 18, barY = bY + 32, barW = (W - pad * 2) * 0.48, barH = 22;
+    const fC = tr.vault.caller * clamp(p * 1.4, 0, 1);
+    const fI = tr.vault.inter * clamp((p - 0.3) * 1.8, 0, 1);
+    const fA = tr.vault.answer;
+    rrect(barX, barY, barW, barH, 6); ctx.fillStyle = "rgba(148,163,184,0.12)"; ctx.fill();
+    if (fC > 0.01) { rrect(barX, barY, barW * fC, barH, 6); ctx.fillStyle = "#f59e0b"; ctx.fill(); }
+    if (fI > 0.01) { rrect(barX + barW * fC + 2, barY, barW * fI, barH, 6); ctx.fillStyle = "#c084fc"; ctx.fill(); }
+    // Protected Answer Floor always reserved on the right!
+    rrect(barX + barW * (1 - fA) + 2, barY, barW * fA - 2, barH, 6); ctx.fillStyle = "rgba(16,185,129,0.78)"; ctx.fill();
+    ctx.textAlign = "center"; ctx.fillStyle = "#04101d"; ctx.font = "700 9.5px -apple-system, Inter, sans-serif";
+    ctx.fillText("🔒 Protected Answer Floor", barX + barW * (1 - fA/2), barY + 14);
+
+    ctx.textAlign = "right";
+    ctx.fillStyle = p > 0.82 ? "#34d399" : "#94a3b8";
+    ctx.font = "700 12.5px -apple-system, Inter, sans-serif";
+    ctx.fillText(p > 0.82 ? tr.result : "Executing live trace...", W - pad - 18, bY + 46);
+  }
+
+  // =========================================================================
+  // MASTER RENDER LOOP
+  // =========================================================================
+  function loop(now) {
+    const dt = Math.min(0.05, (now - lastTs) / 1000);
+    lastTs = now;
+    const ch = CHAPTERS[chIdx];
+    if (playing) {
+      chTime += dt * speed;
+      if (chTime >= ch.duration) {
+        goChapter(chIdx + 1);
+      }
+    }
+    const p = clamp(chTime / CHAPTERS[chIdx].duration, 0, 1);
+    scrubberFill.style.width = `${(p * 100).toFixed(2)}%`;
+
+    hoverRegions = [];
+    ctx.clearRect(0, 0, W, H);
+    drawBlueprintBg(now / 1000);
+
+    const id = CHAPTERS[chIdx].id;
+    const t = now / 1000;
+    if (id === "schema") drawChapterSchema(p, t);
+    else if (id === "tir_talk") drawChapterTirTalk(p, t);
+    else if (id === "qwen4_loop") drawChapterQwen4Loop(p, t);
+    else if (id === "bidir_kv") drawChapterBidirKv(p, t);
+    else if (id === "bridge_plato") drawChapterBridgePlato(p, t);
+    else if (id === "simulator") drawChapterSimulator(p, t);
+
+    // Check hover tooltips
+    let hit = null;
+    for (let i = hoverRegions.length - 1; i >= 0; i--) {
+      const r = hoverRegions[i];
+      if (mouseX >= r.x && mouseX <= r.x + r.w && mouseY >= r.y && mouseY <= r.y + r.h) {
+        hit = r; break;
+      }
+    }
+    if (hit) {
+      tipTitle.textContent = hit.title;
+      tipBody.textContent = hit.body;
+      const tx = Math.min(W - 296, Math.max(12, mouseX + 16));
+      const ty = Math.min(H - 110, Math.max(12, mouseY + 16));
+      tipEl.style.left = tx + "px";
+      tipEl.style.top = ty + "px";
+      tipEl.classList.add("show");
+    } else {
+      tipEl.classList.remove("show");
+    }
+
+    requestAnimationFrame(loop);
+  }
+
+  // Init
+  renderStaticDeck();
+  goChapter(0);
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

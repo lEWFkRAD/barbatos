@@ -1648,6 +1648,228 @@ __global__ void __launch_bounds__(128) f32_gemm_tile64_mma_kernel(
     }
 }
 
+// ---- SM 12.0 Blackwell INT8 Tensor Core mma.sync.m16n8k32 AoS Q8_0 x Q8_1 GEMM ----
+// Eliminates 1-row GEMV weight re-reading during Qwen4 prefill (up to 64x less HBM traffic!).
+// 4 warps/CTA = 64 output channels x (8 * N_TILES) token rows per CTA, zero SMEM needed!
+__device__ __forceinline__ int32_t ld_q8_aos_word(const uint8_t* qs_ptr, int word_idx) {
+    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(qs_ptr) + (word_idx << 1);
+    const uint32_t lo = __ldg(p16);
+    const uint32_t hi = __ldg(p16 + 1);
+    return (int32_t)(lo | (hi << 16));
+}
+
+template <int N_TILES>
+__global__ void __launch_bounds__(128) q8_0_aos_preq_mma_kernel(
+    const uint8_t* __restrict__ w_q8_0,
+    const SmemQ8_1* __restrict__ x_q8_1,
+    float* __restrict__ out,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim
+) {
+    const int warp = threadIdx.x >> 5; // 0..3
+    const int lane = threadIdx.x & 31;
+    const int grp = lane >> 2;         // 0..7
+    const int tg = lane & 3;           // 0..3
+
+    const int m0 = blockIdx.x * 64 + warp * 16;
+    const int r0 = blockIdx.y * (N_TILES * 8);
+    if (m0 >= out_dim || r0 >= rows) return;
+
+    const int n_blocks = in_dim >> 5;
+    const size_t row_bytes = (size_t)n_blocks * 34;
+    const int row_m0 = m0 + grp;
+    const int row_m1 = m0 + grp + 8;
+    const bool v_m0 = (row_m0 < out_dim);
+    const bool v_m1 = (row_m1 < out_dim);
+    const uint8_t* w0 = w_q8_0 + (size_t)(v_m0 ? row_m0 : 0) * row_bytes;
+    const uint8_t* w1 = w_q8_0 + (size_t)(v_m1 ? row_m1 : 0) * row_bytes;
+
+    float acc[N_TILES][4];
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+        acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
+    }
+
+    kiln_pdl_wait();
+    for (int b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk0 = w0 + (size_t)b * 34;
+        const uint8_t* blk1 = w1 + (size_t)b * 34;
+        __half h0, h1;
+        *reinterpret_cast<uint16_t*>(&h0) = v_m0 ? __ldg(reinterpret_cast<const uint16_t*>(blk0)) : 0;
+        *reinterpret_cast<uint16_t*>(&h1) = v_m1 ? __ldg(reinterpret_cast<const uint16_t*>(blk1)) : 0;
+        const float dw0 = __half2float(h0);
+        const float dw1 = __half2float(h1);
+        const int32_t a0 = v_m0 ? ld_q8_aos_word(blk0 + 2, tg)     : 0;
+        const int32_t a1 = v_m1 ? ld_q8_aos_word(blk1 + 2, tg)     : 0;
+        const int32_t a2 = v_m0 ? ld_q8_aos_word(blk0 + 2, tg + 4) : 0;
+        const int32_t a3 = v_m1 ? ld_q8_aos_word(blk1 + 2, tg + 4) : 0;
+
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            const int nr0 = r0 + nt * 8;
+            const int rn_b = nr0 + grp;
+            const bool v_nb = (rn_b < rows);
+            const SmemQ8_1* xb = x_q8_1 + (size_t)(v_nb ? rn_b : 0) * n_blocks + b;
+            const int32_t b0 = v_nb ? __ldg(&xb->qs[tg])     : 0;
+            const int32_t b1 = v_nb ? __ldg(&xb->qs[tg + 4]) : 0;
+
+            int32_t d0, d1, d2, d3;
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+                  "r"(b0), "r"(b1),
+                  "r"(0), "r"(0), "r"(0), "r"(0)
+            );
+
+            const int rn0 = nr0 + tg * 2;
+            const int rn1 = rn0 + 1;
+            const float dx0 = (rn0 < rows) ? __ldg(&x_q8_1[(size_t)rn0 * n_blocks + b].d) : 0.0f;
+            const float dx1 = (rn1 < rows) ? __ldg(&x_q8_1[(size_t)rn1 * n_blocks + b].d) : 0.0f;
+            acc[nt][0] = fmaf(dw0 * dx0, (float)d0, acc[nt][0]);
+            acc[nt][1] = fmaf(dw0 * dx1, (float)d1, acc[nt][1]);
+            acc[nt][2] = fmaf(dw1 * dx0, (float)d2, acc[nt][2]);
+            acc[nt][3] = fmaf(dw1 * dx1, (float)d3, acc[nt][3]);
+        }
+    }
+
+    kiln_pdl_launch_dependents();
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+        const int rn0 = r0 + nt * 8 + tg * 2;
+        const int rn1 = rn0 + 1;
+        if (v_m0 && rn0 < rows) out[(size_t)rn0 * out_dim + row_m0] = acc[nt][0];
+        if (v_m0 && rn1 < rows) out[(size_t)rn1 * out_dim + row_m0] = acc[nt][1];
+        if (v_m1 && rn0 < rows) out[(size_t)rn0 * out_dim + row_m1] = acc[nt][2];
+        if (v_m1 && rn1 < rows) out[(size_t)rn1 * out_dim + row_m1] = acc[nt][3];
+    }
+}
+
+// ---- SM 12.0 Blackwell BF16 Tensor Core 64x64 SMEM-Tiled GEMM (8x less HBM traffic vs tile8!) ----
+__device__ __forceinline__ uint32_t u32_from_bf162_dg(__nv_bfloat162 v) {
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+__global__ void __launch_bounds__(128) bf16_gemm_tile64_mma_kernel(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ x_f32,
+    float* __restrict__ out,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim
+) {
+    __shared__ uint32_t s_w[64][17];
+    __shared__ uint32_t s_x[64][17];
+
+    const int m0 = blockIdx.x * 64;
+    const int r0 = blockIdx.y * 64;
+    if (m0 >= out_dim || r0 >= rows) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = lane >> 2;
+    const int t4 = lane & 3;
+    const int wm_base = (warp >> 1) * 32;
+    const int wn_base = (warp & 1) * 32;
+
+    const int ld_row = tid >> 2;      // 0..31
+    const int ld_k8 = (tid & 3) << 3; // 0, 8, 16, 24
+    const int ld_u4 = (tid & 3) << 2; // 0, 4, 8, 12
+
+    float acc[2][4][4];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            acc[mt][nt][0] = 0.0f; acc[mt][nt][1] = 0.0f;
+            acc[mt][nt][2] = 0.0f; acc[mt][nt][3] = 0.0f;
+        }
+    }
+
+    kiln_pdl_wait();
+    for (int k0 = 0; k0 < in_dim; k0 += 32) {
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int idx = p * 32 + ld_row;
+            const int gm = m0 + idx;
+            const int gr = r0 + idx;
+            if (gm < out_dim) {
+                const uint4 wu = __ldg(reinterpret_cast<const uint4*>(w_bf16 + (size_t)gm * in_dim + k0 + ld_k8));
+                s_w[idx][ld_u4 + 0] = wu.x;
+                s_w[idx][ld_u4 + 1] = wu.y;
+                s_w[idx][ld_u4 + 2] = wu.z;
+                s_w[idx][ld_u4 + 3] = wu.w;
+            } else {
+                s_w[idx][ld_u4 + 0] = 0u; s_w[idx][ld_u4 + 1] = 0u;
+                s_w[idx][ld_u4 + 2] = 0u; s_w[idx][ld_u4 + 3] = 0u;
+            }
+            if (gr < rows) {
+                const float* xp = x_f32 + (size_t)gr * in_dim + k0 + ld_k8;
+                const float4 x0 = __ldg(reinterpret_cast<const float4*>(xp));
+                const float4 x1 = __ldg(reinterpret_cast<const float4*>(xp + 4));
+                s_x[idx][ld_u4 + 0] = u32_from_bf162_dg(__floats2bfloat162_rn(x0.x, x0.y));
+                s_x[idx][ld_u4 + 1] = u32_from_bf162_dg(__floats2bfloat162_rn(x0.z, x0.w));
+                s_x[idx][ld_u4 + 2] = u32_from_bf162_dg(__floats2bfloat162_rn(x1.x, x1.y));
+                s_x[idx][ld_u4 + 3] = u32_from_bf162_dg(__floats2bfloat162_rn(x1.z, x1.w));
+            } else {
+                s_x[idx][ld_u4 + 0] = 0u; s_x[idx][ld_u4 + 1] = 0u;
+                s_x[idx][ld_u4 + 2] = 0u; s_x[idx][ld_u4 + 3] = 0u;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int ks = 0; ks < 16; ks += 8) {
+            uint32_t a0[2], a1[2], a2[2], a3[2];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const int mr = wm_base + mt * 16;
+                a0[mt] = s_w[mr + grp    ][ks + t4    ];
+                a1[mt] = s_w[mr + grp + 8][ks + t4    ];
+                a2[mt] = s_w[mr + grp    ][ks + t4 + 4];
+                a3[mt] = s_w[mr + grp + 8][ks + t4 + 4];
+            }
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int nr = wn_base + nt * 8;
+                const uint32_t b0 = s_x[nr + grp][ks + t4    ];
+                const uint32_t b1 = s_x[nr + grp][ks + t4 + 4];
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(acc[mt][nt][0]), "+f"(acc[mt][nt][1]), "+f"(acc[mt][nt][2]), "+f"(acc[mt][nt][3])
+                        : "r"(a0[mt]), "r"(a1[mt]), "r"(a2[mt]), "r"(a3[mt]), "r"(b0), "r"(b1)
+                    );
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    kiln_pdl_launch_dependents();
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        const int om0 = m0 + wm_base + mt * 16 + grp;
+        const int om1 = om0 + 8;
+        const bool v0 = (om0 < out_dim);
+        const bool v1 = (om1 < out_dim);
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int or0 = r0 + wn_base + nt * 8 + t4 * 2;
+            const int or1 = or0 + 1;
+            if (v0 && or0 < rows) out[(size_t)or0 * out_dim + om0] = acc[mt][nt][0];
+            if (v0 && or1 < rows) out[(size_t)or1 * out_dim + om0] = acc[mt][nt][1];
+            if (v1 && or0 < rows) out[(size_t)or0 * out_dim + om1] = acc[mt][nt][2];
+            if (v1 && or1 < rows) out[(size_t)or1 * out_dim + om1] = acc[mt][nt][3];
+        }
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -1878,6 +2100,21 @@ int32_t kiln_q8_0_gemm_preq_f32(
     void* stream
 ) {
     if (rows <= 0 || out_dim <= 0) return 0;
+    if (rows >= 4 && (in_dim & 31) == 0) {
+        if (rows >= 32 && out_dim >= 1024) {
+            dim3 grid((out_dim + 63) / 64, (rows + 63) / 64);
+            return (int32_t)kiln_launch_pdl(q8_0_aos_preq_mma_kernel<8>, grid, dim3(128), 0, stream,
+                (const uint8_t*)w_q8_0, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
+        } else if (rows >= 16) {
+            dim3 grid((out_dim + 63) / 64, (rows + 31) / 32);
+            return (int32_t)kiln_launch_pdl(q8_0_aos_preq_mma_kernel<4>, grid, dim3(128), 0, stream,
+                (const uint8_t*)w_q8_0, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
+        } else {
+            dim3 grid((out_dim + 63) / 64, (rows + 15) / 16);
+            return (int32_t)kiln_launch_pdl(q8_0_aos_preq_mma_kernel<2>, grid, dim3(128), 0, stream,
+                (const uint8_t*)w_q8_0, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
+        }
+    }
     dim3 grid((out_dim + 1) / 2, rows);
     q8_0_gemm_preq_kernel<<<grid, 64, 0, (cudaStream_t)stream>>>(
         (const uint8_t*)w_q8_0, (const SmemQ8_1*)x_q8_1, out_f32, out_dim, in_dim);
@@ -1916,6 +2153,12 @@ int32_t kiln_bf16_gemm_f32(
     void* stream
 ) {
     if (rows <= 0 || out_dim <= 0) return 0;
+    if (rows >= 16 && out_dim >= 32 && (in_dim & 31) == 0
+        && (((uintptr_t)w_bf16) & 15) == 0 && (((uintptr_t)x_f32) & 15) == 0) {
+        dim3 grid((out_dim + 63) / 64, (rows + 63) / 64);
+        return (int32_t)kiln_launch_pdl(bf16_gemm_tile64_mma_kernel, grid, dim3(128), 0, stream,
+            w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
+    }
     if (rows >= 2 && (in_dim & 7) == 0 && (((uintptr_t)w_bf16) & 15) == 0) {
         if (out_dim <= 256) {
             dim3 grid(out_dim, (rows + 7) / 8);

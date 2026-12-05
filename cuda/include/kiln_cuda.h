@@ -624,6 +624,17 @@ int32_t kiln_moe_route_sigmoid(
     void* stream
 );
 
+// Softmax router + top-k selection + renormalization (Qwen4-35B-A3B: 256 experts, top-8)
+int32_t kiln_moe_route_softmax(
+    const float* logits,     // [rows, n_expert]
+    int32_t* out_ids,        // [rows, k]
+    float* out_weights,      // [rows, k]
+    int32_t rows,
+    int32_t n_expert,
+    int32_t k,
+    void* stream
+);
+
 // MoE Top-K expert forward using per-layer device pointer table `expert_ptrs[128]` (live RSI overlay!)
 // Supports quant_type == 40 (NVFP4: 36B blocks + 16B FP32 {s_gate, s_up, s_down, 0} tail)
 // and quant_type == 8 (Q8_0: 34B blocks).
@@ -802,6 +813,370 @@ int32_t kiln_dflash2_select(
     float cap,
     int32_t* ids_out,
     float* conf_out,
+    void* stream
+);
+
+// ---- Qwen4-35B-A3B & Dual-Motor Kernels (qwen4_hc.cu, qwen4_gdn.cu, qwen4_qsa.cu, qwen4_ple.cu, dual_ops.cu) ----
+
+int32_t kiln_embed_bf16_f32(
+    const uint16_t* embed_bf16,
+    const int32_t* token_ids,
+    float* out_f32,
+    int32_t rows,
+    int32_t n_embd,
+    void* stream
+);
+
+int32_t kiln_shared_expert_gate_add_f32(
+    float* out_inout,
+    const float* shexp_out,
+    const float* gate_scalar,
+    int32_t rows,
+    int32_t dim,
+    void* stream
+);
+
+int32_t kiln_silu_mul_f32(
+    const float* gate,
+    const float* up,
+    float* out,
+    int32_t n,
+    void* stream
+);
+
+int32_t kiln_topk_logits_f32(
+    const float* logits,
+    int32_t* out_ids,
+    float* out_probs,
+    float* out_entropy,
+    float* out_margin,
+    int32_t rows,
+    int32_t vocab,
+    int32_t k,
+    void* stream
+);
+
+int32_t kiln_platos_key_inject_f32(
+    float* h_inout,
+    const float* peer_proj,
+    const float* gate_logit,
+    int32_t rows,
+    int32_t dim,
+    float g_max,
+    float bias_g,
+    float lambda_div,
+    void* stream
+);
+
+int32_t kiln_qwen4_hc_expand_f32(
+    const float* x,
+    float* h_out,
+    int32_t rows,
+    int32_t h_dim,
+    int32_t hc_count,
+    void* stream
+);
+
+int32_t kiln_qwen4_hc_group_rmsnorm_f32(
+    const float* h,
+    const float* w,
+    float* out,
+    int32_t rows,
+    int32_t h_dim,
+    int32_t hc_count,
+    float eps,
+    void* stream
+);
+
+int32_t kiln_qwen4_hc_silu_div_f32(
+    float* z,
+    int32_t rows,
+    int32_t lowrank,
+    int32_t hc_count,
+    void* stream
+);
+
+int32_t kiln_qwen4_hc_mix_f32(
+    const float* h_norm,
+    const float* up_logits,
+    float* mixed_out,
+    int32_t rows,
+    int32_t h_dim,
+    int32_t hc_count,
+    void* stream
+);
+
+int32_t kiln_qwen4_hc_inject_add_f32(
+    float* h_inout,
+    const float* branch_out,
+    const float* inj_logits,
+    int32_t rows,
+    int32_t h_dim,
+    int32_t hc_count,
+    void* stream
+);
+
+int32_t kiln_qwen4_loop_exit_blend_f32(
+    const float* h_pass0,
+    float* h_pass1_inout,
+    int32_t n_elems,
+    float alpha,
+    void* stream
+);
+
+int32_t kiln_qwen4_loop_adaptive_blend_f32(
+    const float* h_pass0,
+    float* h_pass1_inout,
+    float* out_drift,
+    int32_t rows,
+    int32_t h_dim,
+    int32_t hc_count,
+    float alpha_base,
+    void* stream
+);
+
+int32_t kiln_qwen4_loop_v4_entry_prep_f32(
+    const float* anchor,
+    const float* s_prev,
+    const float* norm_a_w1p,
+    const float* norm_s_w1p,
+    float* cat_out,
+    float* s_hat_out,
+    int32_t rows,
+    int32_t h_dim,
+    int32_t hc_count,
+    int32_t s_hat_rms_match,
+    float eps,
+    void* stream
+);
+
+int32_t kiln_qwen4_loop_v4_entry_finish_f32(
+    const float* anchor,
+    const float* s_hat,
+    const float* delta,
+    const float* gs_tanh,
+    const float* gm_eff,
+    float* h_out,
+    int32_t rows,
+    int32_t h_dim,
+    int32_t hc_count,
+    int32_t delta_rms_match,
+    float eps,
+    void* stream
+);
+
+int32_t kiln_qwen4_loop_v4_mixer_finish_f32(
+    float* h_inout,
+    const float* delta,
+    const float* one_plus_dk_eff,
+    const float* gamma_eff,
+    int32_t rows,
+    int32_t h_dim,
+    int32_t hc_count,
+    int32_t delta_rms_match,
+    float eps,
+    void* stream
+);
+
+int32_t kiln_qwen4_loop_v4_loop_cd_f32(
+    float* h_inout,
+    const float* h_ref,
+    int32_t rows,
+    int32_t h_dim,
+    int32_t hc_count,
+    int32_t per_stream,
+    float omega,
+    float eps,
+    void* stream
+);
+
+int32_t kiln_qwen4_gdn_conv1d_silu_f32(
+    const float* qkv_in,
+    const float* conv_w,
+    float* conv_state,
+    float* qkv_out,
+    int32_t rows,
+    int32_t conv_dim,
+    void* stream
+);
+
+int32_t kiln_qwen4_gdn_recurrence_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t kiln_qwen4_gdn_norm_gate_f32(
+    float* x_inout,
+    const float* z,
+    const float* norm_w,
+    int32_t rows,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    float eps,
+    void* stream
+);
+
+int32_t kiln_qwen4_qsa_q_prep_f32(
+    const float* q_proj,
+    const float* q_norm,
+    float* q_out,
+    float* gate_out,
+    int32_t rows,
+    int32_t pos_start,
+    int32_t n_head,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t kiln_qwen4_qsa_kv_commit_f32(
+    const float* k_proj,
+    const float* v_proj,
+    const float* k_norm,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    int32_t rows,
+    int32_t pos_start,
+    int32_t max_ctx,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t kiln_qwen4_qsa_indexer_prep_f32(
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    float* idx_q_out,
+    float* idx_k_raw_cache,
+    uint8_t* idx_k_blk_cache,
+    int32_t rows,
+    int32_t pos_start,
+    int32_t max_ctx,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t kiln_qwen4_qsa_attn_gate_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    float* out,
+    int32_t rows,
+    int32_t pos_start,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t budget,
+    void* stream
+);
+
+int32_t kiln_qwen4_qsa_q_prep_dpos_f32(
+    const float* q_proj,
+    const float* q_norm,
+    float* q_out,
+    float* gate_out,
+    int32_t rows,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t kiln_qwen4_qsa_kv_commit_dpos_f32(
+    const float* k_proj,
+    const float* v_proj,
+    const float* k_norm,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    int32_t rows,
+    const int32_t* pos_dev,
+    int32_t max_ctx,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t kiln_qwen4_qsa_indexer_prep_dpos_f32(
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    float* idx_q_out,
+    float* idx_k_raw_cache,
+    uint8_t* idx_k_blk_cache,
+    int32_t rows,
+    const int32_t* pos_dev,
+    int32_t max_ctx,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t kiln_qwen4_qsa_attn_gate_dpos_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    float* out,
+    int32_t rows,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t budget,
+    void* stream
+);
+
+int32_t kiln_qwen4_ple_gate_f32(
+    const float* key_normed,
+    const float* query_normed,
+    const float* value,
+    float* gated_out,
+    int32_t rows,
+    int32_t h_dim,
+    int32_t hc_count,
+    void* stream
+);
+
+int32_t kiln_qwen4_ple_dilated_conv_add_f32(
+    float* h_inout,
+    const float* gated_raw,
+    const float* gated_normed,
+    const uint16_t* conv_w_f16,
+    float* hist,
+    int32_t rows,
+    int32_t C,
     void* stream
 );
 

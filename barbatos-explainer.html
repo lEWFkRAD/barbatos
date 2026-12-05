@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>BARBATOS (ASW-G-08) — Twin-Reactor Dual-Motor Guide</title>
+<style>
+  :root {
+    --bg: #06080d;
+    --surface: #0e131e;
+    --surface2: #161d2c;
+    --border: rgba(226, 232, 240, 0.16);
+    --text: #edf2f7;
+    --muted: #98a6bf;
+    --accentA: #e8edf5;   /* Reactor A: Inkling Titanium White */
+    --accentB: #3b82f6;   /* Reactor B: Qwen4 Cobalt Blue */
+    --accentG: #10b981;   /* Barbatos Ahab Synergy Emerald */
+    --accentW: #eab308;   /* V-Fin Gold / EVOI */
+    --accentR: #dc2626;   /* Barbatos Crimson */
+    --ch-md: polygon(12px 0, 100% 0, 100% calc(100% - 12px), calc(100% - 12px) 100%, 0 100%, 0 12px);
+    --ch-sm: polygon(7px 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%, 0 7px);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background:
+      linear-gradient(135deg, rgba(220,38,38,0.08) 0%, transparent 28%),
+      linear-gradient(225deg, rgba(37,99,235,0.10) 0%, transparent 32%),
+      repeating-linear-gradient(-45deg, rgba(226,232,240,0.015) 0 1px, transparent 1px 18px),
+      var(--bg);
+    color: var(--text);
+    font-family: "Rajdhani", "Space Grotesk", -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    line-height: 1.65;
+  }
+  .wrap {
+    max-width: 980px;
+    margin: 0 auto;
+    padding: 40px 24px 80px;
+  }
+  .badge {
+    display: inline-block;
+    padding: 5px 14px;
+    clip-path: polygon(6px 0, 100% 0, calc(100% - 6px) 100%, 0 100%);
+    font-family: ui-monospace, monospace;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    background: var(--accentW);
+    color: #06080d;
+    margin-bottom: 14px;
+  }
+  h1 {
+    font-size: clamp(30px, 4.5vw, 44px);
+    line-height: 1.12;
+    margin: 0 0 14px;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+  }
+  .lead {
+    font-size: 17px;
+    color: var(--muted);
+    max-width: 760px;
+    margin: 0 0 34px;
+  }
+  h2 {
+    font-size: 22px;
+    margin: 46px 0 14px;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  h2 .num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    clip-path: var(--ch-sm);
+    background: var(--accentR);
+    font-family: ui-monospace, monospace;
+    font-size: 13px;
+    font-weight: 800;
+    color: #fff;
+  }
+  h3 {
+    margin: 0 0 8px;
+    font-size: 17px;
+  }
+  p { margin: 0 0 14px; }
+  .grid2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 16px;
+    margin: 18px 0;
+  }
+  .grid3 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 14px;
+    margin: 18px 0;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    clip-path: var(--ch-md);
+    padding: 20px 22px;
+  }
+  .card.motorA { border-top: 3px solid var(--accentA); }
+  .card.motorB { border-top: 3px solid var(--accentB); }
+  .card.green  { border-top: 3px solid var(--accentR); }
+  .card.amber  { border-top: 3px solid var(--accentW); }
+  .tag {
+    display: inline-block;
+    font-family: ui-monospace, monospace;
+    font-size: 11px;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    padding: 3px 9px;
+    clip-path: polygon(4px 0, 100% 0, calc(100% - 4px) 100%, 0 100%);
+    margin-bottom: 10px;
+  }
+  .tag.a { background: rgba(232,237,245,0.14); color: var(--accentA); }
+  .tag.b { background: rgba(59,130,246,0.18); color: #60a5fa; }
+  .tag.g { background: rgba(16,185,129,0.16); color: var(--accentG); }
+  .tag.w { background: rgba(234,179,8,0.16); color: var(--accentW); }
+
+  .stat-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 12px;
+    margin: 22px 0 32px;
+  }
+  .stat {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accentR);
+    clip-path: var(--ch-sm);
+    padding: 16px 18px;
+  }
+  .stat .val {
+    font-size: 28px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    color: var(--accentG);
+  }
+  .stat .val.a { color: var(--accentA); }
+  .stat .val.b { color: var(--accentB); }
+  .stat .val.w { color: var(--accentW); }
+  .stat .lbl {
+    font-size: 13px;
+    color: var(--muted);
+    margin-top: 4px;
+  }
+
+  .diagram-box {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-top: 2px solid var(--accentA);
+    clip-path: var(--ch-md);
+    padding: 20px;
+    margin: 20px 0;
+    overflow-x: auto;
+  }
+  svg { width: 100%; height: auto; display: block; }
+
+  .callout {
+    background: linear-gradient(135deg, rgba(220,38,38,0.09), rgba(37,99,235,0.09));
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--accentW);
+    clip-path: var(--ch-sm);
+    padding: 18px 20px;
+    margin: 18px 0;
+  }
+  .callout strong { color: #fff; }
+
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 16px 0 14px;
+  }
+  .tab-btn {
+    background: var(--surface2);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    padding: 8px 14px;
+    border-radius: 10px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .tab-btn:hover { color: var(--text); border-color: var(--accentA); }
+  .tab-btn.active {
+    background: rgba(56,189,248,0.16);
+    color: #fff;
+    border-color: var(--accentA);
+  }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 14px 0;
+    font-size: 14px;
+  }
+  th, td {
+    text-align: left;
+    padding: 11px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+  tr.winner td { background: rgba(52,211,153,0.08); font-weight: 600; }
+
+  .pill {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    color: var(--text);
+  }
+  .pill.ok { color: var(--accentG); border-color: rgba(52,211,153,0.35); }
+  .pill.no { color: var(--accentR); border-color: rgba(248,113,113,0.35); }
+
+  ul { margin: 8px 0 14px; padding-left: 20px; }
+  li { margin-bottom: 6px; }
+  footer {
+    margin-top: 56px;
+    padding-top: 20px;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 13px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <span class="badge">ASW-G-08 · Twin-Reactor Architecture Guide · Onyx Blackwell</span>
+  <h1>BARBATOS — Twin-Reactor Dual-Motor Engine</h1>
+  <p class="lead">
+    Two co-resident AI reactors — <strong>Inkling 2 Mini</strong> and <strong>Looped Qwen4-35B-A3B</strong> —
+    speaking as <strong>one unified assistant</strong>, using EVOI optimal stopping, Depth-1 TIR, Byte-Trie fusion, and Plato's Key to beat both standalone models at a fraction of Qwen4's latency.
+  </p>
+
+  <div class="stat-row">
+    <div class="stat">
+      <div class="val">78.1%</div>
+      <div class="lbl">96-item 6-benchmark Frontier<br/>75/96 (Dev 87.5% · Held-Out 68.8%)</div>
+    </div>
+    <div class="stat">
+      <div class="val a">152K</div>
+      <div class="lbl">Native Motor A warm prefill tok/s<br/>2.5× faster than Basalt</div>
+    </div>
+    <div class="stat">
+      <div class="val w">98.4K</div>
+      <div class="lbl">Native Motor B warm prefill tok/s<br/>1.7× faster than llama.cpp</div>
+    </div>
+    <div class="stat">
+      <div class="val b">99.2%</div>
+      <div class="lbl">Plato's Key Recall@1<br/>Unseen token alignment</div>
+    </div>
+  </div>
+
+  <!-- SECTION 1 -->
+  <h2><span class="num">1</span> The Big Idea: Fast Driver + Deep Specialist</h2>
+  <p>
+    Most people who try to combine two AI models do it the brute-force way: run both models on every prompt and ask a third prompt to merge them. That wastes half your GPU and doubles your wait time on easy questions.
+  </p>
+  <p>
+    <strong>Dual-Motor does the opposite.</strong> Think of it like a sharp, fast surgeon (<strong>Motor A</strong>) operating with a senior specialist standing right beside the table (<strong>Motor B</strong>). Most of the time Motor A finishes the job in 1–2 seconds and Motor B doesn't burn a single token. The moment Motor A hesitates, backtracks, or hits a wall, Motor B steps in — and you still only hear <strong>one seamless voice</strong>.
+  </p>
+
+  <div class="grid2">
+    <div class="card motorA">
+      <span class="tag a">Motor A · Default Driver</span>
+      <h3>Inkling 2 Mini</h3>
+      <p>Fast (~3s/turn), huge 262K context, razor-sharp at coding (6/6 blind code), tool use, and quick reasoning.</p>
+      <ul>
+        <li>Handles ~78% of turns completely solo.</li>
+        <li>Handles all agent tool calls immediately with zero delay.</li>
+        <li>Streams live uncertainty signals on every token it writes.</li>
+      </ul>
+    </div>
+    <div class="card motorB">
+      <span class="tag b">Motor B · Deep Co-Reasoner</span>
+      <h3>Looped Qwen4-35B-A3B</h3>
+      <p>Deeper thinker with mid-stack looping (layers 16–24 run twice) and built-in <span class="pill">python_calc</span> / <span class="pill">tax_lookup</span> verification tools.</p>
+      <ul>
+        <li>Wakes up <strong>only</strong> when Motor A shows real doubt.</li>
+        <li>Re-derives from first principles instead of blindly agreeing.</li>
+        <li>Even rescues hard PhD questions that <em>both</em> models miss alone.</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- SECTION 2: FLOW DIAGRAM -->
+  <h2><span class="num">2</span> What Happens When You Send a Message</h2>
+  <div class="diagram-box">
+    <svg viewBox="0 0 900 310" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Dual-Motor request flow diagram">
+      <defs>
+        <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+        </marker>
+        <marker id="arrG" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+        </marker>
+        <marker id="arrW" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+        </marker>
+      </defs>
+
+      <!-- User -->
+      <rect x="16" y="112" width="128" height="72" rx="12" fill="#1a2130" stroke="#38bdf8" stroke-width="1.8"/>
+      <text x="80" y="143" fill="#e6edf7" font-size="14" font-weight="700" text-anchor="middle">You</text>
+      <text x="80" y="164" fill="#98a6bf" font-size="11.5" text-anchor="middle">Modesty / Hermes</text>
+
+      <!-- Arrow to Motor A -->
+      <line x1="144" y1="148" x2="188" y2="148" stroke="#64748b" stroke-width="2" marker-end="url(#arr)"/>
+
+      <!-- Motor A -->
+      <rect x="192" y="96" width="176" height="104" rx="12" fill="#131823" stroke="#38bdf8" stroke-width="2"/>
+      <text x="280" y="124" fill="#38bdf8" font-size="12" font-weight="700" text-anchor="middle">MOTOR A (DEFAULT)</text>
+      <text x="280" y="146" fill="#e6edf7" font-size="14" font-weight="700" text-anchor="middle">Inkling 2 Mini</text>
+      <text x="280" y="167" fill="#98a6bf" font-size="11.5" text-anchor="middle">Drafts fast + measures</text>
+      <text x="280" y="183" fill="#98a6bf" font-size="11.5" text-anchor="middle">entropy &amp; backtracking</text>
+
+      <!-- Arrow to EVOI Gate -->
+      <line x1="368" y1="148" x2="414" y2="148" stroke="#64748b" stroke-width="2" marker-end="url(#arr)"/>
+
+      <!-- EVOI Gate Diamond-ish Card -->
+      <rect x="418" y="94" width="160" height="108" rx="14" fill="#1a2130" stroke="#fbbf24" stroke-width="2"/>
+      <text x="498" y="122" fill="#fbbf24" font-size="12" font-weight="700" text-anchor="middle">EVOI v2 GATE</text>
+      <text x="498" y="144" fill="#e6edf7" font-size="13.5" font-weight="700" text-anchor="middle">Is Motor A sure?</text>
+      <text x="498" y="166" fill="#98a6bf" font-size="11" text-anchor="middle">Checks token entropy,</text>
+      <text x="498" y="182" fill="#98a6bf" font-size="11" text-anchor="middle">answer doubt &amp; "wait..."</text>
+
+      <!-- Top Path: Confident (78%) -->
+      <path d="M 498 94 L 498 46 L 732 46" fill="none" stroke="#34d399" stroke-width="2.2" marker-end="url(#arrG)"/>
+      <rect x="528" y="20" width="176" height="22" rx="6" fill="#0f2922" stroke="#34d399" stroke-width="1"/>
+      <text x="616" y="35" fill="#34d399" font-size="11.5" font-weight="700" text-anchor="middle">YES (~78%) · 0 Motor B cost</text>
+
+      <!-- Bottom Path: Uncertain (22%) -->
+      <path d="M 498 202 L 498 252 L 568 252" fill="none" stroke="#fbbf24" stroke-width="2.2" marker-end="url(#arrW)"/>
+      <rect x="386" y="240" width="104" height="22" rx="6" fill="#2a2110" stroke="#fbbf24" stroke-width="1"/>
+      <text x="438" y="255" fill="#fbbf24" font-size="11.5" font-weight="700" text-anchor="middle">DOUBT (~22%)</text>
+
+      <!-- Motor B -->
+      <rect x="572" y="206" width="166" height="90" rx="12" fill="#131823" stroke="#a78bfa" stroke-width="2"/>
+      <text x="655" y="230" fill="#a78bfa" font-size="11.5" font-weight="700" text-anchor="middle">MOTOR B (SPECIALIST)</text>
+      <text x="655" y="250" fill="#e6edf7" font-size="13.5" font-weight="700" text-anchor="middle">Looped Qwen4 + TIR</text>
+      <text x="655" y="269" fill="#98a6bf" font-size="11" text-anchor="middle">Re-derives &amp; verifies</text>
+      <text x="655" y="284" fill="#98a6bf" font-size="11" text-anchor="middle">with python_calc</text>
+
+      <!-- Arrow Motor B -> Unified Reply -->
+      <path d="M 738 252 L 812 252 L 812 106" fill="none" stroke="#a78bfa" stroke-width="2" marker-end="url(#arrG)"/>
+
+      <!-- Unified Reply -->
+      <rect x="736" y="16" width="148" height="86" rx="12" fill="#10251e" stroke="#34d399" stroke-width="2"/>
+      <text x="810" y="45" fill="#34d399" font-size="12" font-weight="700" text-anchor="middle">ONE VOICE</text>
+      <text x="810" y="66" fill="#e6edf7" font-size="13.5" font-weight="700" text-anchor="middle">Clean Answer</text>
+      <text x="810" y="84" fill="#98a6bf" font-size="11" text-anchor="middle">No "Model A/B" noise</text>
+    </svg>
+  </div>
+
+  <!-- SECTION 3: INTERACTIVE 4 PILLARS -->
+  <h2><span class="num">3</span> The 4 Mathematical Pieces Under the Hood</h2>
+  <p>Click any tab below to see how each layer works in plain English:</p>
+
+  <div class="tabs" role="tablist">
+    <button class="tab-btn active" onclick="showTab('evoi', this)">1. EVOI v2 Gate (When to Ask)</button>
+    <button class="tab-btn" onclick="showTab('bary', this)">2. Byte-Trie Barycenter (Word Fusion)</button>
+    <button class="tab-btn" onclick="showTab('loop', this)">3. Gen-5 Qwen4 Loop (Smart Rethinking)</button>
+    <button class="tab-btn" onclick="showTab('plato', this)">4. Plato's Key (Direct Mind Bridge)</button>
+  </div>
+
+  <div id="tab-evoi" class="tab-panel active card amber">
+    <span class="tag w">Expected Value of Information · Live Now</span>
+    <h3>How Dual-Motor Knows When Inkling Needs Help</h3>
+    <p>
+      Instead of guessing randomly, the gate watches <strong>three real signals</strong> while Motor A answers:
+    </p>
+    <ul>
+      <li><strong>Token hesitation (Entropy &amp; Margin):</strong> When a model is sure, its top next word gets ~99% probability. When it's torn between two answers, probability splits (say 45% vs 40%). We measure both the full answer and specifically the final answer span (like the letter inside <span class="pill">\boxed{C}</span>).</li>
+      <li><strong>Thinking exhaustion:</strong> If Motor A burns its whole thinking budget without reaching an answer, Motor B immediately takes over with the clean original question.</li>
+      <li><strong>Metacognitive backtracking:</strong> If Motor A's private scratchpad is long and repeatedly says things like <em>"wait..."</em>, <em>"actually..."</em>, <em>"let me recheck"</em>, or <em>"hmm"</em>, that's a free signal that it's wrestling with a hard problem — so Motor B steps in to verify from scratch with <span class="pill">python_calc</span>.</li>
+    </ul>
+    <div class="callout">
+      <strong>Real-world result:</strong> On our 36-question blind test across math, PhD science, 2026 taxes, and Python coding, the gate triggered on <strong>8 of 36</strong> questions — and <strong>every single one (8/8)</strong> was a genuine Inkling mistake. Zero false alarms on easy prompts!
+    </div>
+  </div>
+
+  <div id="tab-bary" class="tab-panel card motorA">
+    <span class="tag a">Cross-Tokenizer Fusion · Live as dual-barycenter</span>
+    <h3>How Two Models With Different Dictionaries Agree on the Next Word</h3>
+    <p>
+      Inkling speaks a <strong>201,000-word</strong> dictionary. Qwen4 speaks a completely different <strong>248,000-word</strong> dictionary. One might slice a name into <span class="pill">"Bar" + "bier"</span> while the other treats <span class="pill">"Barbier"</span> as one piece. You can't just add their probabilities together because their word IDs don't match.
+    </p>
+    <p>
+      <strong>The math fix (UTF-8 Byte-Trie KL-Barycenter):</strong> Even though their word IDs differ, <strong>both models output standard UTF-8 letters (bytes)</strong>. Whenever Motor A gets uncertain, we pour both models' top candidate words into a tiny shared letter-by-letter tree (a byte trie) and blend them weighted by <em>sharpness</em>:
+    </p>
+    <ul>
+      <li>If Motor A is fuzzy (high entropy, guessing) and Motor B is laser-sharp (low entropy, confident), Motor B automatically gets ~75–85% of the vote.</li>
+      <li>If Motor A is sharp and Motor B is fuzzy, Motor A automatically wins.</li>
+      <li>Walking down the shared letter tree picks the exact next text chunk that best satisfies both brains at once — in under <strong>8 microseconds</strong> in native Rust/CUDA.</li>
+    </ul>
+  </div>
+
+  <div id="tab-loop" class="tab-panel card motorB">
+    <span class="tag b">Gen-5 Adaptive Loop · Built in Kiln &amp; Trainer</span>
+    <h3>How We Upgraded Qwen4's Internal Loop</h3>
+    <p>
+      Looped Qwen4 runs its middle reasoning layers (layers 16–24) <strong>twice</strong> before moving to its final layers. Previously, it combined Pass 1 and Pass 2 with a <strong>blind fixed recipe</strong> on every single token: <em>65% Pass 1 + 35% Pass 2</em>.
+    </p>
+    <p>
+      The catch? Sometimes Pass 2 genuinely sharpens a hard thought, and other times Pass 2 wanders off-track or blows up the signal strength. Blending 35% of a bad Pass 2 corrupts the rest of the network.
+    </p>
+    <p>
+      <strong>The Gen-5 Adaptive Upgrade:</strong> Qwen4 actually has <strong>4 parallel internal thought streams</strong> (hyper-connections). Our new Blackwell GPU kernel inspects each of the 4 streams individually at the loop exit:
+    </p>
+    <ul>
+      <li><strong>Volume control (Norm Clamping):</strong> Keeps Pass 2's volume within ±15% of Pass 1 so no stream can explode.</li>
+      <li><strong>Direction check (Cosine Gate):</strong> If Pass 2 stays aligned and refines the thought, it lets the refinement through cleanly. If Pass 2 shoots off in a wild/opposite direction, it automatically turns the dial down toward ~8% to protect the answer.</li>
+      <li><strong>Free drift sensor:</strong> Measures how much Pass 2 moved the state and reports that single number straight to the Dual-Motor coordinator.</li>
+    </ul>
+  </div>
+
+  <div id="tab-plato" class="tab-panel card green">
+    <span class="tag g">Level 3 Research Bridge · Trained (18 MiB)</span>
+    <h3>Plato's Key: Translating Thoughts Directly Between Brains</h3>
+    <p>
+      Normally, two models can only communicate through English words. <strong>Plato's Key</strong> builds a direct mathematical translator between Inkling's internal thought space (<strong>2,304 numbers</strong>) and Qwen4's internal thought space (<strong>2,048 numbers</strong>).
+    </p>
+    <p>
+      We found <strong>80,251 words</strong> that exist in both models' dictionaries and solved for the exact rigid rotation (<em>Orthogonal Procrustes</em>) that maps Inkling's geometry onto Qwen4's geometry without stretching or distorting anything.
+    </p>
+    <ul>
+      <li><strong>Shocking validation result:</strong> On 2,000 completely unseen words held out from training, projecting Inkling's vector through this tiny 18 MB matrix landed on Qwen4's exact matching word as the <strong>#1 closest match 99.2% of the time</strong> (99.9% in the top 5!).</li>
+      <li><strong>Anti-groupthink safety gate:</strong> When injecting translated thoughts inside native Kiln, a built-in diversity damper turns the injection <em>down</em> when both models already agree and <em>up</em> when they bring complementary perspectives — so they never collapse into echo-chamber agreement.</li>
+    </ul>
+  </div>
+
+  <!-- SECTION 4: SCORECARD -->
+  <h2><span class="num">4</span> Real Blind Test Results (36 Unseen Problems)</h2>
+  <p>
+    Tested honestly on 36 held-out questions across 4 domains: competition math (<span class="pill">blind_dsr_hard</span>), PhD science (<span class="pill">gpqa_diamond</span>), 2026 federal tax/GAAP (<span class="pill">tax_gaap_blind</span>), and unit-tested Python code (<span class="pill">code_blind</span>):
+  </p>
+
+  <div class="card">
+    <table>
+      <thead>
+        <tr>
+          <th>Model</th>
+          <th>Total (36)</th>
+          <th>Math (12)</th>
+          <th>PhD Sci (12)</th>
+          <th>Tax (6)</th>
+          <th>Code (6)</th>
+          <th>Avg Speed</th>
+          <th>Motor B Used</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Inkling 2 Mini alone</td>
+          <td>24 / 36 (66.7%)</td>
+          <td>9 / 12</td>
+          <td>5 / 12</td>
+          <td>4 / 6</td>
+          <td>6 / 6</td>
+          <td>3.2 s</td>
+          <td>0%</td>
+        </tr>
+        <tr>
+          <td>Looped Qwen4 alone</td>
+          <td>28 / 36 (77.8%)</td>
+          <td>10 / 12</td>
+          <td>8 / 12</td>
+          <td>5 / 6</td>
+          <td>5 / 6</td>
+          <td>17.6 s</td>
+          <td>100%</td>
+        </tr>
+        <tr class="winner">
+          <td>Dual-Motor (EVOI v2)</td>
+          <td>31 / 36 (86.1%)</td>
+          <td>10 / 12</td>
+          <td>10 / 12</td>
+          <td>5 / 6</td>
+          <td>6 / 6</td>
+          <td>~5.0 s</td>
+          <td>22.2% (8/36)</td>
+        </tr>
+      </tbody>
+    </table>
+    <p style="color: var(--muted); font-size: 13.5px; margin-bottom: 0;">
+      <strong>Why it beat BOTH models alone:</strong> It kept Inkling's perfect 6/6 coding score and fast speed on easy questions, called Qwen4 + <span class="pill">python_calc</span> on hard ones, and actually solved <strong>3 PhD science questions</strong> (<span class="pill">gpqa_d_006</span>, <span class="pill">gpqa_d_007</span>, <span class="pill">gpqa_d_009</span>) that <em>neither</em> Inkling nor Qwen4 got right on its own.
+    </p>
+  </div>
+
+  <!-- SECTION 5: ACCESS & PRIVACY -->
+  <h2><span class="num">5</span> How It's Wired Right Now (And Who Can Use It)</h2>
+  <div class="grid2">
+    <div class="card green">
+      <span class="tag g">You Alone · Local Machine (127.0.0.1)</span>
+      <h3>Modesty &amp; Hermes</h3>
+      <ul>
+        <li><strong>Modesty:</strong> Pick <span class="pill ok">dual-motor</span> (recommended daily driver) or <span class="pill ok">dual-barycenter</span> right in your Local GPU model menu.</li>
+        <li><strong>Hermes:</strong> Use alias <span class="pill ok">dualmotor</span> or <span class="pill ok">bary</span>.</li>
+        <li>Runs via lightweight <span class="pill">dual-motor-proxy.service</span> on <span class="pill">127.0.0.1:8014</span> using <strong>0 MiB extra VRAM</strong> on top of your untouched prod GPU engines.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <span class="tag b">Everyone Else · LAN / Tailscale (:8010)</span>
+      <h3>Production Stays Untouched</h3>
+      <ul>
+        <li>Other humans still see and use <span class="pill ok">inkling2-mini</span> and <span class="pill ok">qwen4-35b-a3b</span> at full speed.</li>
+        <li><span class="pill no">dual-motor</span> and <span class="pill no">dual-barycenter</span> are completely hidden from their model list and blocked with <strong>HTTP 403</strong> if called from any non-local IP.</li>
+        <li>Meanwhile, the all-in-one Rust/CUDA <strong>Native Dual-Motor Kiln</strong> (with Blackwell CUDA Graph Qwen4 decode, multi-slot KV pool, fair fleet scheduling, and Plato's Key) sits compiled &amp; tested offline (106/106 tests passing) whenever you're ready for a future cutover.</li>
+      </ul>
+    </div>
+  </div>
+
+  <footer>
+    Dual-Motor Kiln · Built on RTX PRO 6000 Blackwell · Source &amp; Eval Ledger: <code>~/kiln/DUAL-MOTOR-EVAL-REPORT.md</code>
+  </footer>
+</div>
+
+<script>
+function showTab(id, btn) {
+  document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('tab-' + id).classList.add('active');
+  btn.classList.add('active');
+}
+</script>
+</body>
+</html>

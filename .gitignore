@@ -4,6 +4,11 @@
 *.a
 *.so
 *.log
+*.pkey
+*.bak
+*.bak-*
+*.partial
+dual_motor_journal.jsonl
 .DS_Store
 __pycache__/
 *.pyc

@@ -1,0 +1,144 @@
+// kiln/cuda/src/qwen4_ple.cu
+// Qwen4-35B-A3B Per-Layer N-Gram Embedding (PLE) postops + dilated causal conv1d (k=4, d=3, history=9).
+// Pitfall #3 enforced: conv1d consumes `grouped_norm(gated, ple_norm_conv)`, NOT raw `gated`!
+
+#include "kiln_cuda.h"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cmath>
+
+namespace {
+
+__device__ __forceinline__ float warp_sum_ple(float v) {
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    return v;
+}
+
+__device__ __forceinline__ float sigmoid_ple(float x) {
+    return 1.0f / (1.0f + __expf(-x));
+}
+
+// Compute gated_value[r, s, c] = sigmoid(sign(dot) * sqrt(max(|dot|, 1e-6))) * value[r, c]
+// where dot = sum_c(norm_key(key)[r, s, c] * norm_query(H)[r, s, c]) / sqrt(h_dim).
+// Grid: (rows * hc_count), Block: 256
+__global__ void __launch_bounds__(256) qwen4_ple_gate_kernel(
+    const float* __restrict__ key_normed,    // [rows, hc_count * h_dim]
+    const float* __restrict__ query_normed,  // [rows, hc_count * h_dim]
+    const float* __restrict__ value,         // [rows, h_dim]
+    float* __restrict__ gated_out,           // [rows, hc_count * h_dim]
+    int32_t h_dim,
+    int32_t hc_count
+) {
+    const int rs = blockIdx.x;
+    const int r = rs / hc_count;
+    const float* k = key_normed + (size_t)rs * h_dim;
+    const float* q = query_normed + (size_t)rs * h_dim;
+    const float* v = value + (size_t)r * h_dim;
+    float* dst = gated_out + (size_t)rs * h_dim;
+
+    float dot = 0.0f;
+    for (int c = threadIdx.x; c < h_dim; c += 256) {
+        dot = fmaf(k[c], q[c], dot);
+    }
+    dot = warp_sum_ple(dot);
+    __shared__ float s_red[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) s_red[warp] = dot;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? s_red[lane] : 0.0f;
+        tot = warp_sum_ple(tot);
+        if (lane == 0) {
+            const float d_scaled = tot * rsqrtf((float)h_dim);
+            const float mag = sqrtf(fmaxf(fabsf(d_scaled), 1e-6f));
+            const float signed_g = (d_scaled > 0.0f) ? mag : ((d_scaled < 0.0f) ? -mag : 0.0f);
+            s_red[0] = sigmoid_ple(signed_g);
+        }
+    }
+    __syncthreads();
+    const float g = s_red[0];
+    for (int c = threadIdx.x; c < h_dim; c += 256) {
+        dst[c] = g * v[c];
+    }
+}
+
+// Dilated causal conv1d (kernel=4, dilation=3 -> taps at t-9, t-6, t-3, t) over `gated_normed[rows, C]`
+// with persistent 9-step history buffer `hist[C, 9]` (index 0 = t-9, ..., index 8 = t-1),
+// weight `conv_w_f16[C, 4]` (F16), and residual add into `h_inout += gated_raw + conv_out`!
+__global__ void qwen4_ple_dilated_conv_add_kernel(
+    float* __restrict__ h_inout,               // [rows, C]
+    const float* __restrict__ gated_raw,       // [rows, C]
+    const float* __restrict__ gated_normed,    // [rows, C]
+    const uint16_t* __restrict__ conv_w_f16,   // [C, 4] F16
+    float* __restrict__ hist,                  // [C, 9] (in/out)
+    int32_t rows,
+    int32_t C
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+
+    const __half* hw = reinterpret_cast<const __half*>(conv_w_f16 + (size_t)c * 4);
+    const float w0 = __half2float(hw[0]);
+    const float w1 = __half2float(hw[1]);
+    const float w2 = __half2float(hw[2]);
+    const float w3 = __half2float(hw[3]);
+
+    float* st = hist + (size_t)c * 9;
+    float hbuf[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) hbuf[i] = st[i];
+
+    for (int r = 0; r < rows; ++r) {
+        const size_t idx = (size_t)r * C + c;
+        const float xn = gated_normed[idx];
+        // Taps at t-9 (hbuf[0]), t-6 (hbuf[3]), t-3 (hbuf[6]), t (xn)
+        const float conv_v = hbuf[0] * w0 + hbuf[3] * w1 + hbuf[6] * w2 + xn * w3;
+        const float conv_silu = conv_v / (1.0f + __expf(-conv_v));
+        h_inout[idx] += gated_raw[idx] + conv_silu;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) hbuf[i] = hbuf[i + 1];
+        hbuf[8] = xn;
+    }
+
+#pragma unroll
+    for (int i = 0; i < 9; ++i) st[i] = hbuf[i];
+}
+
+}  // namespace
+
+extern "C" {
+
+int32_t kiln_qwen4_ple_gate_f32(
+    const float* key_normed,
+    const float* query_normed,
+    const float* value,
+    float* gated_out,
+    int32_t rows,
+    int32_t h_dim,
+    int32_t hc_count,
+    void* stream
+) {
+    qwen4_ple_gate_kernel<<<(unsigned)(rows * hc_count), 256, 0, (cudaStream_t)stream>>>(
+        key_normed, query_normed, value, gated_out, h_dim, hc_count);
+    return (int32_t)cudaGetLastError();
+}
+
+int32_t kiln_qwen4_ple_dilated_conv_add_f32(
+    float* h_inout,
+    const float* gated_raw,
+    const float* gated_normed,
+    const uint16_t* conv_w_f16,
+    float* hist,
+    int32_t rows,
+    int32_t C,
+    void* stream
+) {
+    qwen4_ple_dilated_conv_add_kernel<<<(unsigned)((C + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        h_inout, gated_raw, gated_normed, conv_w_f16, hist, rows, C);
+    return (int32_t)cudaGetLastError();
+}
+
+}  // extern "C"

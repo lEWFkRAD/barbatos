@@ -967,6 +967,8 @@ pub struct ExternalMetaGpuPool {
     page_stride: usize,
     free_slots: Vec<u32>,
     occupied_lens: Vec<Option<usize>>,
+    /// Queued `(src_slot, dst_slot, byte_len)` D2D clones for external GPU arenas (fixes partial-page CoW).
+    pending_d2d_clones: Vec<(u32, u32, usize)>,
 }
 
 #[derive(Debug)]
@@ -1017,6 +1019,7 @@ impl GpuTierBackend {
             page_stride: max_page_bytes,
             free_slots,
             occupied_lens: vec![None; max_pages],
+            pending_d2d_clones: Vec::new(),
         })
     }
 
@@ -1046,6 +1049,14 @@ impl GpuTierBackend {
 
     pub fn is_external_meta(&self) -> bool {
         matches!(self, GpuTierBackend::ExternalMetaOnly(_))
+    }
+
+    /// Drain queued `(src_slot, dst_slot, byte_len)` partial-page CoW D2D copies for external GPU arenas.
+    pub fn drain_pending_d2d_clones(&mut self) -> Vec<(u32, u32, usize)> {
+        match self {
+            GpuTierBackend::ExternalMetaOnly(e) => std::mem::take(&mut e.pending_d2d_clones),
+            _ => Vec::new(),
+        }
     }
 
     /// Returns the base CUDA device pointer of the contiguous VRAM KV pool (or `None` in simulated mode).
@@ -1273,6 +1284,7 @@ impl GpuTierBackend {
                     available: 0,
                 })?;
                 e.occupied_lens[dst_slot as usize] = Some(len);
+                e.pending_d2d_clones.push((src_slot, dst_slot, len));
                 Ok(dst_slot)
             }
             GpuTierBackend::Cuda(c) => {

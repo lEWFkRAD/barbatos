@@ -129,6 +129,83 @@ __global__ void __launch_bounds__(32) moe_route_sigmoid_kernel(
     }
 }
 
+// Warp-parallel softmax router + top-k selection + renormalization (supports up to 256 experts: 8/lane)
+__global__ void __launch_bounds__(32) moe_route_softmax_kernel(
+    const float* __restrict__ logits,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_weights,
+    int32_t n_expert,
+    int32_t k
+) {
+    const int r = blockIdx.x;
+    const int lane = threadIdx.x & 31;
+
+    float vals[8];
+    int n_local = 0;
+    float lmax = -INFINITY;
+    kiln_pdl_wait();
+    for (int e = lane; e < n_expert; e += 32) {
+        float v = logits[(size_t)r * n_expert + e];
+        vals[n_local++] = v;
+        lmax = fmaxf(lmax, v);
+    }
+    const float gmax = warp_max(lmax);
+
+    float lsum = 0.0f;
+    for (int i = 0; i < n_local; ++i) {
+        float ex = __expf(vals[i] - gmax);
+        vals[i] = ex;
+        lsum += ex;
+    }
+    const float inv_z = 1.0f / fmaxf(warp_sum(lsum), 1e-20f);
+    for (int i = 0; i < n_local; ++i) {
+        vals[i] *= inv_z;
+    }
+
+    int32_t ids[16];
+    float ws[16];
+    float wsum = 0.0f;
+    for (int j = 0; j < k; ++j) {
+        float best_val = -INFINITY;
+        int best_idx = -1;
+        int best_slot = -1;
+        for (int i = 0; i < n_local; ++i) {
+            if (vals[i] > best_val) {
+                best_val = vals[i];
+                best_idx = lane + i * 32;
+                best_slot = i;
+            }
+        }
+        float cur_val = best_val;
+        int cur_idx = best_idx;
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, cur_val, m);
+            int oi = __shfl_xor_sync(0xffffffffu, cur_idx, m);
+            if (ov > cur_val || (ov == cur_val && oi < cur_idx)) {
+                cur_val = ov;
+                cur_idx = oi;
+            }
+        }
+        if (best_idx == cur_idx && best_slot >= 0) {
+            vals[best_slot] = -INFINITY;
+        }
+        if (lane == 0) {
+            ids[j] = cur_idx;
+            ws[j] = cur_val;
+            wsum += cur_val;
+        }
+    }
+    kiln_pdl_launch_dependents();
+    if (lane == 0) {
+        const float inv = (wsum > 1e-20f) ? (1.0f / wsum) : 0.0f;
+        for (int j = 0; j < k; ++j) {
+            out_ids[(size_t)r * k + j] = ids[j];
+            out_weights[(size_t)r * k + j] = ws[j] * inv;
+        }
+    }
+}
+
 // SM 12.0 Hardware-FP4 + native __hfma2 vectorized row dot against L1/L2-cached float4 x!
 __device__ __forceinline__ float warp_dot_nvfp4_fast(
     const uint8_t* __restrict__ row_ptr,
@@ -623,13 +700,13 @@ __global__ void __launch_bounds__(64) moe_down_sum_kernel(
 struct __align__(16) MoeGroupMeta {
     int32_t n_groups;
     int32_t _pad[3];
-    int32_t grp_exp[256];
-    int32_t grp_cnt[256];
-    int32_t grp_pairs[256][8];
+    int32_t grp_exp[320];
+    int32_t grp_cnt[320];
+    int32_t grp_pairs[320][8];
 };
 
-// 1-block 128-thread expert grouper (~2 us): supports rows <= 64 (total_pairs <= 512), splits any expert with >8 hits!
-__global__ void __launch_bounds__(128) moe_group_experts_kernel(
+// 1-block 256-thread expert grouper (~2 us): supports up to 256 experts & rows <= 64 (total_pairs <= 512), splits any expert with >8 hits!
+__global__ void __launch_bounds__(256) moe_group_experts_kernel(
     const int32_t* __restrict__ expert_ids,
     int32_t total_pairs,
     MoeGroupMeta* __restrict__ meta
@@ -639,7 +716,7 @@ __global__ void __launch_bounds__(128) moe_group_experts_kernel(
     const int tid = threadIdx.x;
     if (tid == 0) s_ng = 0;
     kiln_pdl_wait();
-    for (int p = tid; p < total_pairs; p += 128) {
+    for (int p = tid; p < total_pairs; p += 256) {
         s_ids[p] = expert_ids[p];
     }
     __syncthreads();
@@ -651,23 +728,27 @@ __global__ void __launch_bounds__(128) moe_group_experts_kernel(
             cur_p[cur_c++] = p;
             if (cur_c == 8) {
                 const int g = atomicAdd(&s_ng, 1);
-                meta->grp_exp[g] = tid;
-                meta->grp_cnt[g] = 8;
+                if (g < 320) {
+                    meta->grp_exp[g] = tid;
+                    meta->grp_cnt[g] = 8;
 #pragma unroll
-                for (int u = 0; u < 8; ++u) meta->grp_pairs[g][u] = cur_p[u];
+                    for (int u = 0; u < 8; ++u) meta->grp_pairs[g][u] = cur_p[u];
+                }
                 cur_c = 0;
             }
         }
     }
     if (cur_c > 0) {
         const int g = atomicAdd(&s_ng, 1);
-        meta->grp_exp[g] = tid;
-        meta->grp_cnt[g] = cur_c;
-        for (int u = 0; u < cur_c; ++u) meta->grp_pairs[g][u] = cur_p[u];
+        if (g < 320) {
+            meta->grp_exp[g] = tid;
+            meta->grp_cnt[g] = cur_c;
+            for (int u = 0; u < cur_c; ++u) meta->grp_pairs[g][u] = cur_p[u];
+        }
     }
     __syncthreads();
     kiln_pdl_launch_dependents();
-    if (tid == 0) meta->n_groups = s_ng;
+    if (tid == 0) meta->n_groups = s_ng < 320 ? s_ng : 320;
 }
 
 // Fused Prep Kernel for Grouped NVFP4 MoE (rows in 2..=64, total_pairs <= 512):
@@ -694,7 +775,7 @@ __global__ void __launch_bounds__(256) moe_prep_nvfp4_grouped_kernel(
             s_ids[p] = expert_ids[p];
         }
         __syncthreads();
-        if (tid < 128) {
+        if (tid < 256) {
             int32_t cur_p[8];
             int cur_c = 0;
             for (int p = 0; p < total_pairs; ++p) {
@@ -702,24 +783,28 @@ __global__ void __launch_bounds__(256) moe_prep_nvfp4_grouped_kernel(
                     cur_p[cur_c++] = p;
                     if (cur_c == 8) {
                         const int g = atomicAdd(&s_ng, 1);
-                        meta->grp_exp[g] = tid;
-                        meta->grp_cnt[g] = 8;
+                        if (g < 320) {
+                            meta->grp_exp[g] = tid;
+                            meta->grp_cnt[g] = 8;
 #pragma unroll
-                        for (int u = 0; u < 8; ++u) meta->grp_pairs[g][u] = cur_p[u];
+                            for (int u = 0; u < 8; ++u) meta->grp_pairs[g][u] = cur_p[u];
+                        }
                         cur_c = 0;
                     }
                 }
             }
             if (cur_c > 0) {
                 const int g = atomicAdd(&s_ng, 1);
-                meta->grp_exp[g] = tid;
-                meta->grp_cnt[g] = cur_c;
-                for (int u = 0; u < cur_c; ++u) meta->grp_pairs[g][u] = cur_p[u];
+                if (g < 320) {
+                    meta->grp_exp[g] = tid;
+                    meta->grp_cnt[g] = cur_c;
+                    for (int u = 0; u < cur_c; ++u) meta->grp_pairs[g][u] = cur_p[u];
+                }
             }
         }
         __syncthreads();
         kiln_pdl_launch_dependents();
-        if (tid == 0) meta->n_groups = s_ng;
+        if (tid == 0) meta->n_groups = s_ng < 320 ? s_ng : 320;
         return;
     }
 
@@ -768,7 +853,7 @@ __global__ void __launch_bounds__(256) moe_prep_q8_grouped_kernel(
             s_ids[p] = expert_ids[p];
         }
         __syncthreads();
-        if (tid < 128) {
+        if (tid < 256) {
             int32_t cur_p[8];
             int cur_c = 0;
             for (int p = 0; p < total_pairs; ++p) {
@@ -776,24 +861,28 @@ __global__ void __launch_bounds__(256) moe_prep_q8_grouped_kernel(
                     cur_p[cur_c++] = p;
                     if (cur_c == 8) {
                         const int g = atomicAdd(&s_ng, 1);
-                        meta->grp_exp[g] = tid;
-                        meta->grp_cnt[g] = 8;
+                        if (g < 320) {
+                            meta->grp_exp[g] = tid;
+                            meta->grp_cnt[g] = 8;
 #pragma unroll
-                        for (int u = 0; u < 8; ++u) meta->grp_pairs[g][u] = cur_p[u];
+                            for (int u = 0; u < 8; ++u) meta->grp_pairs[g][u] = cur_p[u];
+                        }
                         cur_c = 0;
                     }
                 }
             }
             if (cur_c > 0) {
                 const int g = atomicAdd(&s_ng, 1);
-                meta->grp_exp[g] = tid;
-                meta->grp_cnt[g] = cur_c;
-                for (int u = 0; u < cur_c; ++u) meta->grp_pairs[g][u] = cur_p[u];
+                if (g < 320) {
+                    meta->grp_exp[g] = tid;
+                    meta->grp_cnt[g] = cur_c;
+                    for (int u = 0; u < cur_c; ++u) meta->grp_pairs[g][u] = cur_p[u];
+                }
             }
         }
         __syncthreads();
         kiln_pdl_launch_dependents();
-        if (tid == 0) meta->n_groups = s_ng;
+        if (tid == 0) meta->n_groups = s_ng < 320 ? s_ng : 320;
         return;
     }
 
@@ -1345,9 +1434,9 @@ __global__ void __launch_bounds__(128) moe_down_sum_q8_grouped_kernel(
 struct __align__(16) MoeExpertBuckets {
     int32_t n_tiles;
     int32_t _pad[3];
-    int32_t tile_exp[448];
-    int32_t tile_off[448];
-    int32_t tile_cnt[448];
+    int32_t tile_exp[512];
+    int32_t tile_off[512];
+    int32_t tile_cnt[512];
     int32_t sorted_pairs[28672];
 };
 
@@ -1356,27 +1445,27 @@ __global__ void __launch_bounds__(256) moe_bucket_experts_kernel(
     int32_t total_pairs,
     MoeExpertBuckets* __restrict__ bkt
 ) {
-    __shared__ int32_t s_cnt[128];
-    __shared__ int32_t s_cur[128];
+    __shared__ int32_t s_cnt[256];
+    __shared__ int32_t s_cur[256];
     const int tid = threadIdx.x;
 
-    if (tid < 128) s_cnt[tid] = 0;
+    s_cnt[tid] = 0;
     __syncthreads();
 
     for (int i = tid; i < total_pairs; i += 256) {
         const int e = expert_ids[i];
-        if ((unsigned)e < 128u) atomicAdd(&s_cnt[e], 1);
+        if ((unsigned)e < 256u) atomicAdd(&s_cnt[e], 1);
     }
     __syncthreads();
 
     if (tid == 0) {
         int acc = 0;
         int nt = 0;
-        for (int e = 0; e < 128; ++e) {
+        for (int e = 0; e < 256; ++e) {
             s_cur[e] = acc;
             int c = s_cnt[e];
             int cur = acc;
-            while (c > 0 && nt < 448) {
+            while (c > 0 && nt < 512) {
                 const int take = c < 128 ? c : 128;
                 bkt->tile_exp[nt] = e;
                 bkt->tile_off[nt] = cur;
@@ -1393,7 +1482,7 @@ __global__ void __launch_bounds__(256) moe_bucket_experts_kernel(
 
     for (int i = tid; i < total_pairs; i += 256) {
         const int e = expert_ids[i];
-        if ((unsigned)e < 128u) {
+        if ((unsigned)e < 256u) {
             const int dst = atomicAdd(&s_cur[e], 1);
             bkt->sorted_pairs[dst] = i;
         }
@@ -2195,6 +2284,20 @@ int32_t kiln_moe_route_sigmoid(
         logits, bias, out_ids, out_weights, n_expert, k, weight_scale);
 }
 
+int32_t kiln_moe_route_softmax(
+    const float* logits,
+    int32_t* out_ids,
+    float* out_weights,
+    int32_t rows,
+    int32_t n_expert,
+    int32_t k,
+    void* stream
+) {
+    if (rows <= 0) return 0;
+    return (int32_t)kiln_launch_pdl(moe_route_softmax_kernel, dim3(rows), dim3(32), 0, stream,
+        logits, out_ids, out_weights, n_expert, k);
+}
+
 int32_t kiln_moe_forward_overlay(
     const float* x_f32,
     const int32_t* expert_ids,
@@ -2233,7 +2336,7 @@ int32_t kiln_moe_forward_overlay(
             moe_bucket_experts_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(expert_ids, total_pairs, bkt);
             const int32_t total_x = rows * n_embd;
             cast_f32_to_f16_kernel<<<(total_x + 511) / 512, 256, 0, (cudaStream_t)stream>>>(x_f32, x_f16, total_x);
-            const int32_t max_tiles = (128 + (total_pairs + 127) / 128) < 448 ? (128 + (total_pairs + 127) / 128) : 448;
+            const int32_t max_tiles = (256 + (total_pairs + 127) / 128) < 512 ? (256 + (total_pairs + 127) / 128) : 512;
 
             dim3 g1(n_ff / 64, max_tiles);
             moe_gate_up_swiglu_nvfp4_mma_kernel<<<g1, 256, 0, (cudaStream_t)stream>>>(
@@ -2251,10 +2354,11 @@ int32_t kiln_moe_forward_overlay(
             uint8_t* aux = static_cast<uint8_t*>(scratch_q8_1);
             auto* meta = reinterpret_cast<MoeGroupMeta*>(aux);
             const size_t x_h2_aligned = ((size_t)rows * (n_embd >> 1) * sizeof(__half2) + 4095u) & ~size_t(4095u);
-            auto* x_h2 = reinterpret_cast<__half2*>(aux + 12288);
-            auto* h_h2 = reinterpret_cast<__half2*>(aux + 12288 + x_h2_aligned);
+            const size_t meta_aligned = ((sizeof(MoeGroupMeta) + 4095u) & ~size_t(4095u));
+            auto* x_h2 = reinterpret_cast<__half2*>(aux + meta_aligned);
+            auto* h_h2 = reinterpret_cast<__half2*>(aux + meta_aligned + x_h2_aligned);
             const int32_t total_pairs = rows * k;
-            const int32_t max_groups = total_pairs < (128 + total_pairs / 8) ? total_pairs : (128 + total_pairs / 8);
+            const int32_t max_groups = total_pairs < (256 + total_pairs / 8) ? (total_pairs < 320 ? total_pairs : 320) : 320;
 
             cudaError_t err = kiln_launch_pdl(moe_prep_nvfp4_grouped_kernel, dim3(rows + 1), dim3(256), 0, stream,
                 x_f32, x_h2, out_f32, expert_ids, rows, n_embd, total_pairs, meta);
@@ -2291,7 +2395,7 @@ int32_t kiln_moe_forward_overlay(
             const size_t h_q8_bytes = (size_t)total_pairs * (n_ff >> 5) * sizeof(SmemQ8_1);
             const size_t q8_off = ((x_q8_bytes > h_q8_bytes ? x_q8_bytes : h_q8_bytes) + 4095u) & ~size_t(4095u);
             auto* meta = reinterpret_cast<MoeGroupMeta*>(static_cast<uint8_t*>(scratch_q8_1) + q8_off);
-            const int32_t max_groups = total_pairs < (128 + total_pairs / 8) ? total_pairs : (128 + total_pairs / 8);
+            const int32_t max_groups = total_pairs < (256 + total_pairs / 8) ? (total_pairs < 320 ? total_pairs : 320) : 320;
 
             cudaError_t err = kiln_launch_pdl(moe_prep_q8_grouped_kernel, dim3(rows + 1), dim3(256), 0, stream,
                 x_f32, (SmemQ8_1*)scratch_q8_1, out_f32, expert_ids, rows, n_embd, total_pairs, meta);
@@ -2326,7 +2430,7 @@ int32_t kiln_moe_forward_overlay(
             auto* bkt = reinterpret_cast<MoeExpertBuckets*>(aux);
             const int32_t total_pairs = rows * k;
             moe_bucket_experts_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(expert_ids, total_pairs, bkt);
-            const int32_t max_tiles = (128 + (total_pairs + 127) / 128) < 448 ? (128 + (total_pairs + 127) / 128) : 448;
+            const int32_t max_tiles = (256 + (total_pairs + 127) / 128) < 512 ? (256 + (total_pairs + 127) / 128) : 512;
 
             dim3 g1((n_ff + 63) / 64, max_tiles);
             moe_gate_up_swiglu_q8_mma_kernel<<<g1, 256, 0, (cudaStream_t)stream>>>(

@@ -134,6 +134,7 @@ pub fn build_router(engine: Arc<KilnEngine>) -> Router {
     };
     Router::new()
         // Modesty & OpenAI drop-in endpoints
+        .route("/health", get(health))
         .route("/v1/health", get(health))
         .route("/v1/status", get(status))
         .route("/v1/models", get(models))
@@ -286,6 +287,18 @@ async fn status(State(st): State<AppState>) -> Json<Value> {
             "bg_max_temp_c": bg_max_temp_c(),
             "dflash2_loaded": st.engine.dflash2_loaded(),
             "tir_worker_configured": st.engine.worker_client.is_some(),
+            "dual_motor": st.engine.qwen4_peer().map(|p| {
+                let (caps, reps) = p.graph_stats();
+                json!({
+                    "enabled": true,
+                    "peer_model": p.model_name,
+                    "peer_sha256": p.pack_sha256,
+                    "qwen4_slots": p.num_slots(),
+                    "qwen4_graph_captures": caps,
+                    "qwen4_graph_replays": reps,
+                    "platos_key_loaded": p.platos_key_loaded(),
+                })
+            }).unwrap_or_else(|| json!({"enabled": false})),
             "kv": kv,
             "overlays": overlays,
             "perf": st.engine.engine_perf_stats(),
@@ -298,15 +311,58 @@ async fn models(State(st): State<AppState>) -> Json<Value> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    Json(json!({
-        "object": "list",
-        "data": [{
-            "id": st.engine.model_name,
+    let mut data = vec![json!({
+        "id": st.engine.model_name,
+        "object": "model",
+        "created": now,
+        "owned_by": "kiln",
+        "max_model_len": st.engine.max_context_tokens,
+    })];
+    if let Some(peer) = st.engine.qwen4_peer() {
+        data.push(json!({
+            "id": "qwen4-35b-a3b",
             "object": "model",
             "created": now,
-            "owned_by": "kiln",
+            "owned_by": "kiln-qwen4",
             "max_model_len": st.engine.max_context_tokens,
-        }]
+            "pack_name": peer.model_name,
+        }));
+        data.push(json!({
+            "id": "barbatos",
+            "object": "model",
+            "created": now,
+            "owned_by": "barbatos-twin-reactor",
+            "max_model_len": st.engine.max_context_tokens,
+            "motors": [st.engine.model_name, peer.model_name],
+        }));
+        data.push(json!({
+            "id": "barbatos-barycenter",
+            "object": "model",
+            "created": now,
+            "owned_by": "barbatos-evoi-barycenter",
+            "max_model_len": st.engine.max_context_tokens,
+            "motors": [st.engine.model_name, peer.model_name],
+        }));
+        data.push(json!({
+            "id": "dual-motor",
+            "object": "model",
+            "created": now,
+            "owned_by": "barbatos-twin-reactor",
+            "max_model_len": st.engine.max_context_tokens,
+            "motors": [st.engine.model_name, peer.model_name],
+        }));
+        data.push(json!({
+            "id": "dual-barycenter",
+            "object": "model",
+            "created": now,
+            "owned_by": "barbatos-evoi-barycenter",
+            "max_model_len": st.engine.max_context_tokens,
+            "motors": [st.engine.model_name, peer.model_name],
+        }));
+    }
+    Json(json!({
+        "object": "list",
+        "data": data,
     }))
 }
 
@@ -434,10 +490,10 @@ struct ChatCompletionReq {
     model: Option<String>,
     messages: Vec<FlexibleChatMessage>,
     #[serde(default)]
-    tools: Vec<Value>,
+    tools: Option<Vec<Value>>,
     #[serde(default)]
-    stream: bool,
-    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default, alias = "max_completion_tokens")]
     max_tokens: Option<usize>,
     #[serde(default)]
     temperature: Option<f32>,
@@ -470,9 +526,10 @@ async fn chat_completions(
         AuthDecision::Denied { .. } => (false, TirMode::Off, None, "guest".to_string()),
     };
 
+    let is_stream = req.stream.unwrap_or(false);
     let basalt_session = extract_basalt_session(&headers);
     if let Some(ref sid) = basalt_session {
-        tracing::debug!(session = %sid, stream = req.stream, "handling Modesty chat turn");
+        tracing::debug!(session = %sid, stream = is_stream, "handling Modesty chat turn");
     }
 
     let overlay_tag = headers
@@ -520,7 +577,7 @@ async fn chat_completions(
 
     let turn_req = ChatTurnRequest {
         messages,
-        tools: req.tools,
+        tools: req.tools.unwrap_or_default(),
         max_tokens: req.max_tokens.unwrap_or(512).min(8192),
         temperature: req.temperature.unwrap_or(0.0),
         reasoning_effort: req.reasoning_effort.unwrap_or_else(|| "high".to_string()),
@@ -544,17 +601,129 @@ async fn chat_completions(
         .unwrap_or(0);
 
     let (tx, mut rx) = mpsc::unbounded_channel::<EngineEvent>();
-    let eng = Arc::clone(&st.engine);
-    tokio::spawn(async move {
-        if let Err(e) = eng.run_chat_turn(turn_req, tx.clone()).await {
-            let _ = tx.send(EngineEvent::ContentDelta(format!("\n[kiln error: {e}]")));
-            let _ = tx.send(EngineEvent::Done {
-                finish_reason: "error".to_string(),
+    let model_lc = model_id.to_ascii_lowercase();
+    if model_lc.contains("barycenter") && st.engine.qwen4_peer().is_some() {
+        let eng = Arc::clone(&st.engine);
+        let msgs = turn_req.messages.clone();
+        let max_tok = turn_req.max_tokens;
+        let effort = turn_req.reasoning_effort.clone();
+        tokio::spawn(async move {
+            let tx_err = tx.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                eng.run_dual_barycenter_sync(&msgs, max_tok, &effort, &tx)
+            })
+            .await;
+            match res {
+                Ok(Ok(_ledger)) => {}
+                Ok(Err(e)) => {
+                    let _ = tx_err.send(EngineEvent::ContentDelta(format!("\n[kiln dual-barycenter error: {e}]")));
+                    let _ = tx_err.send(EngineEvent::Done {
+                        finish_reason: "error".to_string(),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx_err.send(EngineEvent::ContentDelta(format!("\n[kiln join error: {e}]")));
+                    let _ = tx_err.send(EngineEvent::Done {
+                        finish_reason: "error".to_string(),
+                    });
+                }
+            }
+        });
+    } else if model_lc.contains("qwen4") {
+        if let Some(peer) = st.engine.qwen4_peer() {
+            let msgs = turn_req.messages.clone();
+            let max_tok = turn_req.max_tokens;
+            let effort = turn_req.reasoning_effort.clone();
+            tokio::spawn(async move {
+                let tx_stream = tx.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    peer.generate_chat_streaming_sync(&msgs, max_tok, &effort, None, |delta, is_reasoning| {
+                        if is_reasoning {
+                            let _ = tx_stream.send(EngineEvent::ReasoningDelta(delta.to_string()));
+                        } else {
+                            let _ = tx_stream.send(EngineEvent::ContentDelta(delta.to_string()));
+                        }
+                    })
+                })
+                .await;
+                match res {
+                    Ok(Ok((ntok, tps, passes, prompt_toks))) => {
+                        let _ = tx.send(EngineEvent::Usage {
+                            prompt_tokens: prompt_toks,
+                            completion_tokens: ntok,
+                            cached_prompt_tokens: 0,
+                            decode_tps: tps,
+                            tir_hops: 0,
+                            kv_rollbacks: 0,
+                            kv_folds: 0,
+                            loop_passes: passes,
+                            overlay_id: 0,
+                            loop_mode: "qwen4-loop-exit".to_string(),
+                        });
+                        let _ = tx.send(EngineEvent::Done {
+                            finish_reason: "stop".to_string(),
+                        });
+                    }
+                    Ok(Err(e)) => {
+                        let _ = tx.send(EngineEvent::ContentDelta(format!("\n[kiln qwen4 error: {e}]")));
+                        let _ = tx.send(EngineEvent::Done {
+                            finish_reason: "error".to_string(),
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(EngineEvent::ContentDelta(format!("\n[kiln join error: {e}]")));
+                        let _ = tx.send(EngineEvent::Done {
+                            finish_reason: "error".to_string(),
+                        });
+                    }
+                }
+            });
+        } else {
+            let eng = Arc::clone(&st.engine);
+            tokio::spawn(async move {
+                if let Err(e) = eng.run_chat_turn(turn_req, tx.clone()).await {
+                    let _ = tx.send(EngineEvent::ContentDelta(format!("\n[kiln error: {e}]")));
+                    let _ = tx.send(EngineEvent::Done {
+                        finish_reason: "error".to_string(),
+                    });
+                }
             });
         }
-    });
+    } else {
+        let mut turn_req = turn_req;
+        if (model_lc.contains("barbatos") || model_lc.contains("dual-motor")) && st.engine.qwen4_peer().is_some() {
+            const DUAL_HINT: &str = "\n[Barbatos Twin-Reactor active: you are Motor A (Inkling 2 Mini) co-resident with Motor B (Looped Qwen4-35B-A3B). For tricky math, verification, or independent second opinions, you may call native zero-HTTP TIR tools `motor_consult(prompt, max_tokens)` or `motor_delegate(task, max_tokens)`. Answer seamlessly as one unified assistant.]";
+            if let Some(sys) = turn_req.messages.iter_mut().find(|m| m.role == "system") {
+                let c = sys.content.get_or_insert_with(String::new);
+                if !c.contains("motor_consult") {
+                    c.push_str(DUAL_HINT);
+                }
+            } else {
+                turn_req.messages.insert(
+                    0,
+                    kiln_loader::ChatMessage {
+                        role: "system".to_string(),
+                        content: Some(DUAL_HINT.trim().to_string()),
+                        reasoning_content: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        name: None,
+                    },
+                );
+            }
+        }
+        let eng = Arc::clone(&st.engine);
+        tokio::spawn(async move {
+            if let Err(e) = eng.run_chat_turn(turn_req, tx.clone()).await {
+                let _ = tx.send(EngineEvent::ContentDelta(format!("\n[kiln error: {e}]")));
+                let _ = tx.send(EngineEvent::Done {
+                    finish_reason: "error".to_string(),
+                });
+            }
+        });
+    }
 
-    if req.stream {
+    if is_stream {
         let sse_stream = build_sse_stream(rx, req_id, model_id, created);
         let resp = Sse::new(sse_stream)
             .keep_alive(KeepAlive::default())
@@ -905,7 +1074,7 @@ mod tests {
         }))
         .expect("Modesty multimodal ChatCompletionReq must deserialize cleanly");
 
-        assert!(req.stream);
+        assert_eq!(req.stream, Some(true));
         assert_eq!(req.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(req.reasoning_budget_tokens, Some(2048));
         let norm = normalize_messages(req.messages);
@@ -914,6 +1083,19 @@ mod tests {
         let user_text = norm[1].content.as_deref().unwrap();
         assert!(user_text.contains("Inspect this screenshot."));
         assert!(user_text.contains("[image: image/jpeg]"));
+
+        // Verify OpenAI Python SDK 2.54 payloads with explicit `null` tools/stream and max_completion_tokens
+        let sdk_req: ChatCompletionReq = serde_json::from_value(json!({
+            "model": "inkling2-mini",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": null,
+            "stream": null,
+            "max_completion_tokens": 1024
+        }))
+        .expect("OpenAI SDK null fields must not trigger 422");
+        assert!(sdk_req.tools.is_none());
+        assert!(sdk_req.stream.is_none());
+        assert_eq!(sdk_req.max_tokens, Some(1024));
     }
 
     #[test]

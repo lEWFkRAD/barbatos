@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelArch {
     Inkling2Loop,
+    Qwen4Moe,
     GlmLoop,
     CustomLooped,
 }
@@ -181,6 +182,134 @@ pub struct ExpertLayerSpec {
     pub blob_bytes: u64,
 }
 
+/// One logical visit of a Qwen4 layer under runtime `[loop_start, loop_end) x loop_passes` scheduling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Qwen4Visit {
+    pub visit_idx: usize,
+    pub layer: usize,
+    pub pass: usize,
+    pub is_full_attn: bool,
+    /// Index in `0..num_linear_visits` if GDN linear attention.
+    pub linear_visit_idx: Option<usize>,
+    /// Index in `0..num_full_visits` if QSA full attention.
+    pub full_visit_idx: Option<usize>,
+}
+
+/// Offloaded Q4_0 Per-Layer N-Gram Embedding table metadata (stored in `.basalt` `ple` section).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PleTableSpec {
+    pub section: String,
+    pub file_offset: u64,
+    pub total_rows: u64,
+    pub dim: usize,
+    pub row_bytes: usize,
+    pub layer_idx: usize,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub conv_kernel: usize,
+    pub conv_dilation: usize,
+}
+
+/// Complete architectural and runtime-loop geometry for Qwen4-35B-A3B (`arch = "qwen4_moe"`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Qwen4ModelGeometry {
+    pub model_name: String,
+    pub n_layers: usize,
+    pub n_embd: usize,
+    pub n_vocab: usize,
+    pub context_length: usize,
+    pub hc_count: usize,
+    pub hc_lowrank: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    pub rms_eps: f32,
+    pub full_pattern: Vec<bool>,
+    pub rope_dim: usize,
+    pub rope_theta: f32,
+    pub indexer_n_heads: usize,
+    pub indexer_kv_heads: usize,
+    pub indexer_head_dim: usize,
+    pub indexer_compress_ratio: usize,
+    pub indexer_budget: usize,
+    pub ssm_key_heads: usize,
+    pub ssm_val_heads: usize,
+    pub ssm_head_dim: usize,
+    pub ssm_conv_kernel: usize,
+    pub n_expert: usize,
+    pub n_expert_used: usize,
+    pub n_ff_exp: usize,
+    pub n_ff_shared: usize,
+    pub bos_token_id: u32,
+    pub eos_token_id: u32,
+    pub image_token_id: Option<i32>,
+    // Runtime-scheduled Gen-4 loop geometry (`[16, 24) x 2, alpha=0.35, blend=exit`)
+    pub loop_start: usize,
+    pub loop_end: usize,
+    pub loop_passes: usize,
+    pub loop_alpha: f32,
+    pub loop_blend: String,
+    pub ple: Option<PleTableSpec>,
+    pub visits: Vec<Qwen4Visit>,
+    pub num_linear_visits: usize,
+    pub num_full_visits: usize,
+}
+
+impl Qwen4ModelGeometry {
+    pub fn build_visits(
+        n_layers: usize,
+        loop_start: usize,
+        loop_end: usize,
+        loop_passes: usize,
+        full_pattern: &[bool],
+    ) -> (Vec<Qwen4Visit>, usize, usize) {
+        let mut raw = Vec::new();
+        let ls = loop_start.min(n_layers);
+        let le = loop_end.min(n_layers).max(ls);
+        let passes = loop_passes.max(1);
+        for l in 0..ls {
+            raw.push((l, 0usize));
+        }
+        for p in 0..passes {
+            for l in ls..le {
+                raw.push((l, p));
+            }
+        }
+        for l in le..n_layers {
+            raw.push((l, 0usize));
+        }
+        let mut lin = 0usize;
+        let mut full = 0usize;
+        let mut visits = Vec::with_capacity(raw.len());
+        for (visit_idx, &(layer, pass)) in raw.iter().enumerate() {
+            let is_full_attn = full_pattern.get(layer).copied().unwrap_or(false);
+            let (linear_visit_idx, full_visit_idx) = if is_full_attn {
+                let idx = full;
+                full += 1;
+                (None, Some(idx))
+            } else {
+                let idx = lin;
+                lin += 1;
+                (Some(idx), None)
+            };
+            visits.push(Qwen4Visit {
+                visit_idx,
+                layer,
+                pass,
+                is_full_attn,
+                linear_visit_idx,
+                full_visit_idx,
+            });
+        }
+        (visits, lin, full)
+    }
+
+    /// Bytes per token across all QSA full-attention visits in FP8 (`K + V`).
+    pub fn qsa_kv_bytes_per_token_fp8(&self) -> usize {
+        self.num_full_visits * 2 * self.n_head_kv * self.head_dim
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TokenizerAssets {
     pub tokenizer_json: String,
@@ -188,15 +317,24 @@ pub struct TokenizerAssets {
     pub merges_txt: String,
     pub token_type_json: Option<String>,
     pub chat_template_jinja: String,
+    pub tiktoken_model: Option<String>,
+    pub tokenizer_config_json: Option<String>,
 }
 
 pub trait ModelPack: Send + Sync {
     fn arch(&self) -> ModelArch;
     fn geometry(&self) -> &LoopModelGeometry;
+    fn qwen4_geometry(&self) -> Option<&Qwen4ModelGeometry> {
+        None
+    }
     fn dflash2_geometry(&self) -> Option<&Dflash2Geometry>;
     fn tensor_meta(&self, name: &str) -> Option<&TensorSpec>;
     fn expert_layer(&self, layer: usize) -> Option<&ExpertLayerSpec>;
     fn read_tensor_into(&self, name: &str, dst: &mut [u8]) -> Result<()>;
     fn read_expert_blob_into(&self, layer: usize, expert: usize, dst: &mut [u8]) -> Result<()>;
+    /// Offloaded NVMe `pread` + Q4_0 dequantization for Qwen4 PLE n-gram rows (`dst_f32.len() == row_ids.len() * 128`).
+    fn read_ple_rows_q4_0(&self, _row_ids: &[u64], _dst_f32: &mut [f32]) -> Result<()> {
+        anyhow::bail!("PLE n-gram table not present in this pack")
+    }
     fn tokenizer_assets(&self) -> Result<TokenizerAssets>;
 }

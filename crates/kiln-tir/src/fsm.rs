@@ -43,6 +43,8 @@ pub const TIER1_KERNEL_NAMES: &[&str] = &[
     "kb_recall",
     "sys_probe",
     "fork_think",
+    "motor_consult",
+    "motor_delegate",
     "sandbox_patch",
     "sandbox_test",
     "sandbox_diff",
@@ -135,6 +137,18 @@ pub enum TirDispatchDecision {
         max_tokens: usize,
         summary: String,
     },
+    /// Dual-Motor Level 1 peer consultation (short second-opinion from Looped Qwen4 / peer motor).
+    MotorConsult {
+        query: String,
+        budget_tokens: usize,
+        summary: String,
+    },
+    /// Dual-Motor Level 1 heavy delegation (deep symbolic/math solve by Looped Qwen4 / peer motor).
+    MotorDelegate {
+        subproblem: String,
+        budget_tokens: usize,
+        summary: String,
+    },
     /// Prompt-injected / unauthorized Tier-1 kernel syscall — refused before dispatch.
     RefusedTier1 {
         tool_name: String,
@@ -218,6 +232,8 @@ pub struct TirSessionConfig {
     pub max_fork_tasks: usize,
     pub max_fork_tokens: usize,
     pub fork_depth: usize,
+    /// Inter-motor call depth (0 = external driver; >=1 = callee inside bipartite depth-1 DAG -> blocks nested peer calls!).
+    pub call_depth: u8,
     pub max_tir_calls: usize,
     /// When true (`X-Kiln-Tir-Policy: readonly`), refuse mutating / code-exec
     /// Tier-1 syscalls (`sandbox_patch`, `sandbox_test`, `sandbox_shell`) while
@@ -244,6 +260,7 @@ impl Default for TirSessionConfig {
             max_fork_tasks: 6,
             max_fork_tokens: 1536,
             fork_depth: 0,
+            call_depth: 0,
             max_tir_calls: 24,
             readonly_only: false,
         }
@@ -827,6 +844,52 @@ impl TirSessionFsm {
                         "Tier-1 mutating tool '{name}' refused under X-Kiln-Tir-Policy: readonly"
                     ),
                 };
+            }
+            if name == "motor_consult" || name == "motor_delegate" {
+                if self.config.call_depth >= 1 {
+                    return TirDispatchDecision::RefusedTier1 {
+                        tool_name: call.name.clone(),
+                        reason: "nested inter-motor calls are disabled (bipartite depth-1 DAG)".to_string(),
+                    };
+                }
+                let text = call
+                    .arguments
+                    .get("query")
+                    .or_else(|| call.arguments.get("subproblem"))
+                    .or_else(|| call.arguments.get("prompt"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                if text.is_empty() {
+                    return TirDispatchDecision::RefusedTier1 {
+                        tool_name: call.name.clone(),
+                        reason: format!("{name} requires a non-empty 'query' or 'subproblem' string"),
+                    };
+                }
+                let default_budget = if name == "motor_consult" { 256 } else { 768 };
+                let budget_tokens = call
+                    .arguments
+                    .get("budget_tokens")
+                    .or_else(|| call.arguments.get("max_tokens"))
+                    .and_then(Value::as_u64)
+                    .map(|v| (v as usize).clamp(32, 1536))
+                    .unwrap_or(default_budget);
+                let preview: String = text.chars().take(48).collect();
+                let summary = format!("{name}({budget_tokens} tok): {preview}");
+                if name == "motor_consult" {
+                    return TirDispatchDecision::MotorConsult {
+                        query: text,
+                        budget_tokens,
+                        summary,
+                    };
+                } else {
+                    return TirDispatchDecision::MotorDelegate {
+                        subproblem: text,
+                        budget_tokens,
+                        summary,
+                    };
+                }
             }
             if name == "fork_think" {
                 if !self.config.fork_allowed() {
@@ -1440,6 +1503,36 @@ mod readonly_policy_tests {
         assert!(matches!(
             fsm.decide(&fork_call),
             TirDispatchDecision::ForkThink { .. }
+        ));
+    }
+
+    #[test]
+    fn motor_consult_and_delegate_enforce_depth1_bipartite_dag() {
+        let mut cfg = TirSessionConfig::default();
+        cfg.mode = TirMode::Kernel;
+        cfg.tier1_authorized = true;
+        cfg.readonly_only = true;
+        let fsm = TirSessionFsm::new(cfg.clone());
+        let c = ToolCall {
+            name: "motor_consult".into(),
+            arguments: json!({"query": "Verify 987654 * 424701", "budget_tokens": 128}),
+            raw_payload: "{}".into(),
+        };
+        assert!(matches!(
+            fsm.decide(&c),
+            TirDispatchDecision::MotorConsult { budget_tokens: 128, .. }
+        ));
+
+        cfg.call_depth = 1;
+        let callee_fsm = TirSessionFsm::new(cfg);
+        let d = ToolCall {
+            name: "motor_delegate".into(),
+            arguments: json!({"subproblem": "recursive"}),
+            raw_payload: "{}".into(),
+        };
+        assert!(matches!(
+            callee_fsm.decide(&d),
+            TirDispatchDecision::RefusedTier1 { .. }
         ));
     }
 }

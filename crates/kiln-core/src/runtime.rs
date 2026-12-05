@@ -23,12 +23,13 @@ use kiln_tir::{
     TirDispatchDecision, TirMode, TirSecurityGate, TirSessionConfig, TirSessionFsm,
     TirWorkerClient, TirWorkerConfig, ToolCall,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 
 use crate::dflash2::{Dflash2Runtime, Dflash2Weights, SpeculationStats, DF2_MAX_DRAFTS};
+use crate::dual_motor::Qwen4PeerRuntime;
 use crate::executor::{
     sample_token, BatchDecodeItem, Inkling2Executor, LoopScheduleMode,
     MicroSlotTables, PagedKvArenaGpu, SlotMicroGpu, MAX_BATCH_DECODE,
@@ -50,6 +51,8 @@ pub struct EngineConfig {
     pub auto_residual_compact: bool,
     pub hot_window_pages: usize,
     pub load_dflash2: bool,
+    /// Optional explicit SWA ring capacity override (e.g. `Some(2048)` in Dual-Motor mode reclaims 9.37 GiB VRAM!).
+    pub dual_motor_swa_cap: Option<usize>,
 }
 
 impl EngineConfig {
@@ -68,6 +71,7 @@ impl EngineConfig {
             auto_residual_compact: true,
             hot_window_pages: 16,
             load_dflash2: false,
+            dual_motor_swa_cap: None,
         }
     }
 }
@@ -135,18 +139,29 @@ fn fnv1a_tokens(tokens: &[u32]) -> u64 {
     h
 }
 
-fn find_system_prefix_end(prompt_ids: &[u32], sys_tok: Option<u32>, end_msg_tok: Option<u32>) -> Option<usize> {
+fn find_system_prefix_end(prompt_ids: &[u32], sys_tok: Option<u32>, end_msg_tok: Option<u32>, user_tok: Option<u32>) -> Option<usize> {
     let (Some(st), Some(et)) = (sys_tok, end_msg_tok) else {
         return None;
     };
-    let s0 = prompt_ids.iter().position(|&t| t == st)?;
-    let rel_e = prompt_ids[s0 + 1..].iter().position(|&t| t == et)?;
-    let end_idx = s0 + 1 + rel_e + 1;
-    if end_idx >= 256 && end_idx + 16 < prompt_ids.len() {
-        Some(end_idx)
-    } else {
-        None
+    let search_limit = user_tok
+        .and_then(|ut| prompt_ids.iter().position(|&t| t == ut))
+        .unwrap_or(prompt_ids.len());
+    let mut best: Option<usize> = None;
+    let mut i = 0usize;
+    while i < search_limit {
+        if prompt_ids[i] == st {
+            if let Some(rel_e) = prompt_ids[i + 1..search_limit].iter().position(|&t| t == et) {
+                let end_idx = i + 1 + rel_e + 1;
+                if end_idx >= 64 && end_idx + 4 < prompt_ids.len() {
+                    best = Some(end_idx);
+                }
+                i = end_idx;
+                continue;
+            }
+        }
+        i += 1;
     }
+    best
 }
 
 /// Cached multi-turn session state (keeps both paged full KV + SWA/conv micro-state hot across Modesty turns!).
@@ -228,6 +243,8 @@ pub struct KilnEngine {
     batch_notify: Notify,
     prefill_done_notify: Notify,
     gpu: Mutex<GpuRuntime>,
+    /// Optional Dual-Motor Motor B (Looped Qwen4-35B-A3B) resident in the same Kiln process.
+    peer_qwen4: RwLock<Option<Arc<Qwen4PeerRuntime>>>,
 }
 
 impl KilnEngine {
@@ -278,13 +295,12 @@ impl KilnEngine {
         let mut arena = PagedKvArenaGpu::alloc(cfg.gpu_kv_pages, cfg.gpu_kv_pages, &stream)?;
         let mut micro_pool = Vec::with_capacity(cfg.micro_state_slots);
         for _ in 0..cfg.micro_state_slots {
-            micro_pool.push(SlotMicroGpu::alloc(
-                g.num_swa_visits,
-                g.visits.len(),
-                g.sliding_window,
-                g.n_embd,
-                &stream,
-            )?);
+            let slot = if let Some(cap) = cfg.dual_motor_swa_cap {
+                SlotMicroGpu::alloc_with_cap(g.num_swa_visits, g.visits.len(), cap, g.n_embd, &stream)?
+            } else {
+                SlotMicroGpu::alloc(g.num_swa_visits, g.visits.len(), g.sliding_window, g.n_embd, &stream)?
+            };
+            micro_pool.push(slot);
         }
         let micro_tables = MicroSlotTables::from_pool(&micro_pool, &stream)?;
 
@@ -423,7 +439,358 @@ impl KilnEngine {
                 dflash2_loaded,
                 dflash2,
             }),
+            peer_qwen4: RwLock::new(None),
         }))
+    }
+
+    /// Attach a co-resident Motor B (Looped Qwen4-35B-A3B) runtime to form Dual-Motor Kiln.
+    pub fn attach_qwen4_peer(&self, peer: Arc<Qwen4PeerRuntime>) {
+        *self.peer_qwen4.write() = Some(peer);
+    }
+
+    pub fn qwen4_peer(&self) -> Option<Arc<Qwen4PeerRuntime>> {
+        self.peer_qwen4.read().clone()
+    }
+
+    /// True live Dual-Motor EVOI Optimal Stopping + `<8 µs` Precision-Weighted UTF-8 Byte-Trie
+    /// KL-Barycenter generation across co-resident Inkling 2 Mini (Motor A) and Looped Qwen4-35B-A3B (Motor B).
+    /// Confident tokens run strictly on Motor A (`0` Motor B compute); uncertain tokens (`u_t >= theta_hi`)
+    /// fuse both motors' Top-64 distributions in shared UTF-8 byte space and record version-pinned journals!
+    pub fn run_dual_barycenter_sync(
+        &self,
+        messages: &[ChatMessage],
+        max_tokens: usize,
+        reasoning_effort: &str,
+        tx: &mpsc::UnboundedSender<EngineEvent>,
+    ) -> Result<crate::dual_motor::DualCostLedger> {
+        let peer = self
+            .qwen4_peer()
+            .ok_or_else(|| anyhow!("no co-resident Motor B (Qwen4) attached"))?;
+
+        let opts_a = ChatTemplateOptions {
+            reasoning_effort: reasoning_effort.to_string(),
+            add_generation_prompt: true,
+            preserve_thinking: false,
+        };
+        let prompt_a = self.tokenizer.render_chat(messages, &[], &opts_a)?;
+        let prompt_ids_a = self.tokenizer.encode(&prompt_a, true);
+
+        let prompt_b = peer.tokenizer.render_chat_prompt(messages, &opts_a);
+        let prompt_ids_b = peer.tokenizer.encode(&prompt_b, true);
+
+        let mut evoi_state = crate::coupling::EvoiState::default();
+        let mut arena = crate::coupling::ByteTrieArena::new();
+        let mut ledger = crate::dual_motor::DualCostLedger::default();
+        let mut motor_b_synced = false;
+        let mut last_top_b: Option<crate::qwen4_executor::TopKLogitSummary> = None;
+        let mut pending_text_for_b = String::new();
+        let mut committed_all = String::new();
+
+        // Helper: compute top-K (K=64) (token_id, prob), EXACT full-vocab Shannon entropy, and top-2 margin.
+        let topk_from_logits = |logits: &[f32], k: usize| -> (Vec<u32>, Vec<f32>, f32, f32) {
+            let mut max_v = f32::NEG_INFINITY;
+            for &v in logits {
+                if v > max_v {
+                    max_v = v;
+                }
+            }
+            let mut sum_e = 0.0f64;
+            let mut sum_xe = 0.0f64;
+            for &v in logits {
+                let dx = (v - max_v) as f64;
+                let e = dx.exp();
+                sum_e += e;
+                sum_xe += dx * e;
+            }
+            let z = sum_e.max(1e-30);
+            let inv_z = 1.0 / z;
+            let ent = (z.ln() - sum_xe * inv_z).max(0.0) as f32;
+            let mut best: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
+            for (i, &v) in logits.iter().enumerate() {
+                if best.len() < k || v > best.last().unwrap().1 {
+                    best.push((i as u32, v));
+                    best.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    if best.len() > k {
+                        best.pop();
+                    }
+                }
+            }
+            let mut ids = Vec::with_capacity(best.len());
+            let mut probs = Vec::with_capacity(best.len());
+            for (id, v) in best {
+                let p = (((v - max_v) as f64).exp() * inv_z) as f32;
+                ids.push(id);
+                probs.push(p);
+            }
+            let margin = if probs.len() >= 2 {
+                probs[0] - probs[1]
+            } else {
+                1.0
+            };
+            (ids, probs, ent, margin)
+        };
+
+        // Allocate a real paged KV slot + micro-state via `self.kv` (evicting LRU warm session if tight)
+        // and guarantee release on exit so concurrent turns' KV pages can NEVER be overwritten!
+        let (g, slot_id, micro_idx) = {
+            let mut gpu = self.gpu.lock();
+            while !gpu.warm_sessions.is_empty()
+                && self.kv.telemetry().active_slots >= self.max_active_slots.saturating_sub(1)
+            {
+                if let Some((_, old)) = gpu.warm_sessions.pop_front() {
+                    let _ = self.kv.free_slot(old.slot_id);
+                }
+            }
+            let slot = self.kv.alloc_slot(0)?;
+            let slot_id = slot.id();
+            let micro_idx = slot.micro_state_id.as_u32() as usize;
+            let g = gpu.exec.weights.geo.clone();
+            let GpuRuntime {
+                ref exec,
+                ref mut micro_pool,
+                ..
+            } = *gpu;
+            micro_pool[micro_idx].zero_all(&exec.stream)?;
+            (g, slot_id, micro_idx)
+        };
+        struct BarySlotCleanup {
+            kv: Arc<KvManager>,
+            slot_id: u64,
+        }
+        impl Drop for BarySlotCleanup {
+            fn drop(&mut self) {
+                let _ = self.kv.free_slot(self.slot_id);
+            }
+        }
+        let _bary_slot_guard = BarySlotCleanup {
+            kv: Arc::clone(&self.kv),
+            slot_id,
+        };
+
+        let forward_a = |toks: &[u32], pos0: usize| -> Result<Vec<f32>> {
+            let _ = self.kv.append_tokens(slot_id, toks)?;
+            let (page_ids, page_encs) = self.kv.page_table_for_cuda(slot_id)?;
+            let res2_ids = page_ids.clone();
+            let mut gpu = self.gpu.lock();
+            let GpuRuntime {
+                ref mut exec,
+                arena: ref mut kv_arena,
+                ref mut micro_pool,
+                ..
+            } = *gpu;
+            exec.forward_chunk(
+                toks,
+                pos0,
+                &mut micro_pool[micro_idx],
+                kv_arena,
+                &page_ids,
+                &res2_ids,
+                &page_encs,
+                None,
+                LoopScheduleMode::Exact,
+                true,
+                None,
+            )?
+            .ok_or_else(|| anyhow!("Motor A step returned no logits"))
+        };
+
+        let thought_tok = self
+            .tokenizer
+            .special_token_id("<|content_thought|>")
+            .or_else(|| self.tokenizer.special_token_id("<|content_thinking|>"));
+        let text_tok = self.tokenizer.special_token_id("<|content_text|>");
+        let end_msg_tok = self.tokenizer.special_token_id("<|end_message|>");
+        let mut in_thought = prompt_a.ends_with("<|content_thought|>")
+            || prompt_a.ends_with("<|content_thinking|>");
+
+        let t0 = Instant::now();
+        let mut logits_a = forward_a(&prompt_ids_a, 0)?;
+        let mut pos_a = prompt_ids_a.len();
+
+        let mut steps = 0usize;
+        while steps < max_tokens {
+            let (ids_a, probs_a, ent_a, mar_a) = topk_from_logits(&logits_a, 64);
+            let id0 = ids_a[0];
+
+            // Handle Inkling structural control tokens cleanly without polluting the UTF-8 byte trie.
+            if id0 == self.tokenizer.eos_token_id {
+                break;
+            }
+            if Some(id0) == end_msg_tok {
+                if !in_thought {
+                    break;
+                }
+                in_thought = false;
+                ledger.motor_a_tokens += 1;
+                ledger.motor_a_loop_passes += g.loop_passes;
+                steps += 1;
+                if steps >= max_tokens {
+                    break;
+                }
+                logits_a = forward_a(&[id0], pos_a)?;
+                pos_a += 1;
+                continue;
+            }
+            if Some(id0) == thought_tok || Some(id0) == text_tok {
+                in_thought = Some(id0) == thought_tok;
+                ledger.motor_a_tokens += 1;
+                ledger.motor_a_loop_passes += g.loop_passes;
+                steps += 1;
+                if steps >= max_tokens {
+                    break;
+                }
+                logits_a = forward_a(&[id0], pos_a)?;
+                pos_a += 1;
+                continue;
+            }
+
+            let dec = peer
+                .coordinator
+                .evaluate_evoi(&mut evoi_state, ent_a, 64, mar_a, 0.0);
+
+            let (commit_text, next_tokens_a): (String, Vec<u32>) = if matches!(
+                dec.action,
+                crate::coupling::EvoiAction::ByteBarycenter
+                    | crate::coupling::EvoiAction::MotorConsult
+                    | crate::coupling::EvoiAction::MotorDelegate
+            ) {
+                // Lazy Motor B sync: only pay Motor B prefill/catch-up when EVOI triggers!
+                let top_b = if !motor_b_synced {
+                    let mut feed = prompt_ids_b.clone();
+                    if !pending_text_for_b.is_empty() {
+                        feed.extend(peer.tokenizer.encode(&pending_text_for_b, false));
+                        pending_text_for_b.clear();
+                    }
+                    motor_b_synced = true;
+                    ledger.motor_b_tokens += feed.len();
+                    ledger.motor_b_loop_passes += 2;
+                    let tb = peer.eval_topk_sync(&feed, true, 64, false)?;
+                    last_top_b = Some(tb.clone());
+                    tb
+                } else {
+                    let catchup = peer.tokenizer.encode(&pending_text_for_b, false);
+                    pending_text_for_b.clear();
+                    if catchup.is_empty() {
+                        // Reuse the cached Motor B distribution rather than corrupting KV with BOS!
+                        last_top_b
+                            .clone()
+                            .ok_or_else(|| anyhow!("Motor B top-k cache unexpectedly empty"))?
+                    } else {
+                        ledger.motor_b_tokens += catchup.len();
+                        ledger.motor_b_loop_passes += 2;
+                        let tb = peer.eval_topk_sync(&catchup, false, 64, false)?;
+                        last_top_b = Some(tb.clone());
+                        tb
+                    }
+                };
+
+                let bytes_a_owned: Vec<(Vec<u8>, f32)> = ids_a
+                    .iter()
+                    .zip(probs_a.iter())
+                    .filter(|&(&id, _)| {
+                        id != self.tokenizer.eos_token_id
+                            && Some(id) != end_msg_tok
+                            && Some(id) != thought_tok
+                            && Some(id) != text_tok
+                    })
+                    .map(|(&id, &p)| (self.tokenizer.token_bytes(id), p))
+                    .filter(|(b, _)| !b.is_empty())
+                    .collect();
+                let slice_a: Vec<(&[u8], f32)> = bytes_a_owned
+                    .iter()
+                    .map(|(b, p)| (b.as_slice(), *p))
+                    .collect();
+                let slice_b: Vec<(&[u8], f32)> = top_b
+                    .token_ids
+                    .iter()
+                    .zip(top_b.probs.iter())
+                    .filter(|&(&id, _)| {
+                        id != peer.tokenizer.eos_token_id && id != peer.tokenizer.im_end_id
+                    })
+                    .map(|(&id, &p)| (peer.tokenizer.token_bytes(id), p))
+                    .filter(|(b, _)| !b.is_empty() && !b.starts_with(b"<think>") && !b.starts_with(b"</think>"))
+                    .collect();
+
+                let fused = peer.coordinator.fuse_byte_barycenter(
+                    &mut arena,
+                    &slice_a,
+                    ent_a,
+                    &slice_b,
+                    top_b.entropy,
+                    &mut ledger,
+                );
+                let _ = peer.coordinator.append_journal(&crate::dual_motor::RequestJournalEntry {
+                    timestamp_ms: crate::dual_motor::DualMotorCoordinator::now_ms(),
+                    request_id: format!("bary-step-{steps}"),
+                    pack_sha256_a: self.model_sha256.clone(),
+                    pack_sha256_b: peer.pack_sha256.clone(),
+                    driver: crate::dual_motor::MotorId::Inkling,
+                    action: crate::dual_motor::DualMotorCoordinator::evoi_action_label(dec.action).to_string(),
+                    prompt_hash: fnv1a_tokens(&prompt_ids_a),
+                    uncertainty: dec.uncertainty,
+                    topk_ids_a: ids_a[..ids_a.len().min(8)].to_vec(),
+                    topk_probs_a: probs_a[..probs_a.len().min(8)].to_vec(),
+                    topk_ids_b: top_b.token_ids[..top_b.token_ids.len().min(8)].to_vec(),
+                    topk_probs_b: top_b.probs[..top_b.probs.len().min(8)].to_vec(),
+                    hidden_a_2304: None,
+                    hidden_b_2048: top_b.hidden_state,
+                    committed_text: fused.text.clone(),
+                    cost: ledger.clone(),
+                });
+
+                let re_a = self.tokenizer.encode(&fused.text, false);
+                if re_a.is_empty() {
+                    (self.tokenizer.decode(&[id0], true), vec![id0])
+                } else {
+                    (fused.text, re_a)
+                }
+            } else {
+                // Confident token: ZERO Motor B compute!
+                (self.tokenizer.decode(&[id0], true), vec![id0])
+            };
+
+            if next_tokens_a.contains(&self.tokenizer.eos_token_id) {
+                break;
+            }
+            if !commit_text.is_empty() {
+                if in_thought {
+                    let _ = tx.send(EngineEvent::ReasoningDelta(commit_text.clone()));
+                } else {
+                    let _ = tx.send(EngineEvent::ContentDelta(commit_text.clone()));
+                }
+                committed_all.push_str(&commit_text);
+                pending_text_for_b.push_str(&commit_text);
+            }
+            ledger.motor_a_tokens += next_tokens_a.len();
+            ledger.motor_a_loop_passes += g.loop_passes;
+            steps += next_tokens_a.len();
+            if steps >= max_tokens {
+                break;
+            }
+            logits_a = forward_a(&next_tokens_a, pos_a)?;
+            pos_a += next_tokens_a.len();
+        }
+        let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
+        let _ = tx.send(EngineEvent::Usage {
+            prompt_tokens: prompt_ids_a.len(),
+            completion_tokens: ledger.motor_a_tokens,
+            cached_prompt_tokens: 0,
+            decode_tps: ledger.motor_a_tokens as f64 / elapsed,
+            tir_hops: ledger.byte_barycenter_steps,
+            kv_rollbacks: 0,
+            kv_folds: 0,
+            loop_passes: g.loop_passes,
+            overlay_id: 0,
+            loop_mode: format!(
+                "dual-barycenter(b_tok={},bary_steps={})",
+                ledger.motor_b_tokens, ledger.byte_barycenter_steps
+            ),
+        });
+        let _ = tx.send(EngineEvent::Done {
+            finish_reason: "stop".to_string(),
+        });
+        let _ = committed_all;
+        Ok(ledger)
     }
 
     pub fn gpu_vram_mib(&self) -> (f64, f64) {
@@ -1152,8 +1519,9 @@ impl KilnEngine {
         if want_prefix_snap {
             let sys_tok = self.tokenizer.special_token_id("<|message_system|>");
             let end_msg_t = self.tokenizer.special_token_id("<|end_message|>");
-            if let Some(sys_end) = find_system_prefix_end(&prompt_ids, sys_tok, end_msg_t) {
-                if sys_end > prefill_start && sys_end + 128 < prompt_tokens {
+            let user_tok = self.tokenizer.special_token_id("<|message_user|>");
+            if let Some(sys_end) = find_system_prefix_end(&prompt_ids, sys_tok, end_msg_t, user_tok) {
+                if sys_end >= 64 && sys_end > prefill_start && sys_end + 4 < prompt_tokens {
                     checkpoints.push((sys_end, true));
                 }
             }
@@ -1204,19 +1572,15 @@ impl KilnEngine {
             let is_final_ckpt = ckpt_end == prompt_tokens;
             let mut seg_off = 0usize;
             while seg_off < seg_slice.len() {
-                let slice_cap = if self.decoding_turns.load(Ordering::Relaxed) > 0 {
+                let busy = self.decoding_turns.load(Ordering::Relaxed) > 0
+                    || self.active_turns.load(Ordering::Relaxed) > 1;
+                let slice_cap = if busy {
                     PREFILL_SLICE_TOKENS
                 } else {
-                    PREFILL_SLICE_TOKENS_SOLO
+                    PREFILL_SLICE_TOKENS_SOLO.min(4096)
                 };
                 let rem = seg_slice.len() - seg_off;
-                let take = if slice_cap == PREFILL_SLICE_TOKENS_SOLO {
-                    // Solo prefill: pass the entire segment in one `forward_chunk` call so balanced
-                    // 3584-row chunks pipeline back-to-back on GPU with ZERO inter-chunk CPU sync bubbles!
-                    rem
-                } else {
-                    rem.min(slice_cap)
-                };
+                let take = rem.min(slice_cap);
                 let is_last_slice_of_ckpt = seg_off + take == seg_slice.len();
                 let is_final_slice = is_final_ckpt && is_last_slice_of_ckpt;
                 let slice_toks = &seg_slice[seg_off..seg_off + take];
@@ -1300,7 +1664,8 @@ impl KilnEngine {
                     if is_last_slice_of_ckpt
                         && do_snapshot
                         && self.active_turns.load(Ordering::Relaxed) <= 4
-                        && self.kv.telemetry().active_slots + 2 <= self.max_active_slots
+                        && (self.kv.telemetry().active_slots + 2 <= self.max_active_slots
+                            || !gpu.warm_sessions.is_empty())
                     {
                         let tsn = Instant::now();
                         let pfx_tokens = prompt_ids[..ckpt_end].to_vec();
@@ -1310,7 +1675,10 @@ impl KilnEngine {
                             .iter()
                             .any(|(k, c)| k == &pfx_key && c.overlay_id == overlay_id)
                         {
-                            while gpu.warm_sessions.len() >= MAX_WARM_SESSIONS {
+                            while !gpu.warm_sessions.is_empty()
+                                && (gpu.warm_sessions.len() >= MAX_WARM_SESSIONS
+                                    || self.kv.telemetry().active_slots + 2 > self.max_active_slots)
+                            {
                                 if let Some(evict_idx) = gpu
                                     .warm_sessions
                                     .iter()
@@ -1322,8 +1690,11 @@ impl KilnEngine {
                                             let _ = self.kv.free_slot(old.slot_id);
                                         }
                                     }
+                                } else {
+                                    break;
                                 }
                             }
+                            if self.kv.telemetry().active_slots + 2 <= self.max_active_slots {
                             if let Ok(snap_slot) = self.kv.fork_slot(slot_id) {
                                 let snap_id = snap_slot.id();
                                 let snap_micro = snap_slot.micro_state_id.as_u32() as usize;
@@ -1360,6 +1731,7 @@ impl KilnEngine {
                                     },
                                 ));
                             }
+                            }
                         }
                         ms_snap += tsn.elapsed().as_secs_f64() * 1000.0;
                     }
@@ -1367,9 +1739,17 @@ impl KilnEngine {
                 })?;
 
                 seg_off += take;
-                if !is_final_slice && self.decoding_turns.load(Ordering::Relaxed) > 0 {
-                    // Yield briefly between 128-token slices so active decoding streams get a GPU turn!
-                    tokio::time::sleep(Duration::from_millis(2)).await;
+                if !is_final_slice {
+                    if self.decoding_turns.load(Ordering::Relaxed) > 0
+                        || (req.priority == TurnPriority::Background
+                            && self.active_turns.load(Ordering::Relaxed) > 1)
+                    {
+                        // Yield briefly between slices so active decoders / interactive turns get a GPU turn!
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    } else if self.active_turns.load(Ordering::Relaxed) > 1 {
+                        // Fair interleaving between concurrent fleet prefillers (prevents 145K HOL starvation!)
+                        tokio::task::yield_now().await;
+                    }
                 }
             }
             cur_pf_pos = ckpt_end;
@@ -1698,6 +2078,60 @@ impl KilnEngine {
                                         latency_ms: ms,
                                         is_tier0: false,
                                         is_error: false,
+                                    });
+                                }
+                                TirDispatchDecision::MotorConsult {
+                                    query,
+                                    budget_tokens,
+                                    summary,
+                                } => {
+                                    let t0 = Instant::now();
+                                    let (out, is_err) = if let Some(peer) = self.qwen4_peer() {
+                                        match peer.handle_peer_call(&query, budget_tokens, false).await {
+                                            Ok(ans) => (ans, false),
+                                            Err(e) => (format!("ERROR: peer motor_consult failed: {e}"), true),
+                                        }
+                                    } else {
+                                        ("ERROR: no peer motor (Qwen4) attached to this Kiln instance".to_string(), true)
+                                    };
+                                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    let marker = format_hop_marker("motor_consult", &summary, &out, ms, false);
+                                    let _ = tx.send(EngineEvent::ReasoningDelta(marker));
+                                    inject_text.push_str(&format_inkling2_tool_result("motor_consult", &out));
+                                    pass_outcomes.push(PassOutcome {
+                                        tool_name: "motor_consult".to_string(),
+                                        summary,
+                                        output: out,
+                                        latency_ms: ms,
+                                        is_tier0: false,
+                                        is_error: is_err,
+                                    });
+                                }
+                                TirDispatchDecision::MotorDelegate {
+                                    subproblem,
+                                    budget_tokens,
+                                    summary,
+                                } => {
+                                    let t0 = Instant::now();
+                                    let (out, is_err) = if let Some(peer) = self.qwen4_peer() {
+                                        match peer.handle_peer_call(&subproblem, budget_tokens, true).await {
+                                            Ok(ans) => (ans, false),
+                                            Err(e) => (format!("ERROR: peer motor_delegate failed: {e}"), true),
+                                        }
+                                    } else {
+                                        ("ERROR: no peer motor (Qwen4) attached to this Kiln instance".to_string(), true)
+                                    };
+                                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    let marker = format_hop_marker("motor_delegate", &summary, &out, ms, false);
+                                    let _ = tx.send(EngineEvent::ReasoningDelta(marker));
+                                    inject_text.push_str(&format_inkling2_tool_result("motor_delegate", &out));
+                                    pass_outcomes.push(PassOutcome {
+                                        tool_name: "motor_delegate".to_string(),
+                                        summary,
+                                        output: out,
+                                        latency_ms: ms,
+                                        is_tier0: false,
+                                        is_error: is_err,
                                     });
                                 }
                                 TirDispatchDecision::InterceptTier1Calc {

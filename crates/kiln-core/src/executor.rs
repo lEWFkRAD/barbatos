@@ -42,6 +42,13 @@ impl SlotMicroGpu {
     pub fn alloc(n_swa_visits: usize, n_visits: usize, swa_window: usize, n_embd: usize, stream: &CudaStream) -> Result<Self> {
         // Power-of-2 SWA ring capacity so attention uses 1-cycle bitmask (pk & (cap-1)) instead of 30-cycle IDIV!
         let swa_cap = (swa_window + MAX_EXEC_ROWS).next_power_of_two();
+        Self::alloc_with_cap(n_swa_visits, n_visits, swa_cap, n_embd, stream)
+    }
+
+    /// Allocate micro-state with an explicit power-of-2 `swa_cap` (e.g. `2048` in Dual-Motor mode ->
+    /// `179.5 MiB/slot`, reclaiming `9.37 GiB` VRAM vs `8192`!).
+    pub fn alloc_with_cap(n_swa_visits: usize, n_visits: usize, swa_cap: usize, n_embd: usize, stream: &CudaStream) -> Result<Self> {
+        let swa_cap = swa_cap.next_power_of_two();
         let swa_bytes = swa_cap * KILN_KV_HEADS * KILN_HEAD_DIM;
         let kv_ring_bytes = CONV_RING_LEN * KILN_KV_HEADS * KILN_HEAD_DIM * 4;
         let emb_ring_bytes = CONV_RING_LEN * n_embd * 4;
