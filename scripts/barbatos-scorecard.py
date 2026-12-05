@@ -68,6 +68,140 @@ PROMPTS = [
 ]
 
 
+TOOL_PROBE = {
+    "messages": [
+        {
+            "role": "user",
+            "content": "Read the file /home/jeffrey-watts/.modesty/config.toml using the read_file tool. Do not answer from memory.",
+        }
+    ],
+    "tools": [
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file by path",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+            },
+        }
+    ],
+    "temperature": 0,
+    "max_tokens": 300,
+}
+
+LEAKED_MARKERS = (
+    "<|content_invoke_tool_json|>",
+    "<|content_tool_call|>",
+    "<|message_model|>",
+    "<|end_message|>",
+    "<tool_call>",
+)
+
+
+def _check_tool_result(tool_calls, content, finish_reason):
+    leaked = [m for m in LEAKED_MARKERS if m in (content or "")]
+    parsed_names = []
+    valid_read_file = False
+    for tc in tool_calls or []:
+        fn = tc.get("function") or {}
+        name = fn.get("name") or ""
+        parsed_names.append(name)
+        if name == "read_file":
+            raw_args = fn.get("arguments")
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                if isinstance(args, dict) and isinstance(args.get("path"), str) and "config.toml" in args["path"]:
+                    valid_read_file = True
+            except Exception:
+                pass
+    passed = valid_read_file and finish_reason == "tool_calls" and not leaked
+    return {
+        "pass": passed,
+        "finish_reason": finish_reason,
+        "tool_names": parsed_names,
+        "leaked_markers": leaked,
+        "content_preview": (content or "")[:120],
+    }
+
+
+def probe_tool_call_parity(url, model, timeout=180):
+    """Gate A tool-call parsing parity probe (both non-streaming and streaming)."""
+    out = {}
+    # 1. Non-streaming probe
+    try:
+        payload = {"model": model, "stream": False, **TOOL_PROBE}
+        req = urllib.request.Request(
+            url.rstrip("/") + "/v1/chat/completions",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            d = json.load(resp)
+        ch = d["choices"][0]
+        m = ch["message"]
+        out["non_stream"] = _check_tool_result(
+            m.get("tool_calls"), m.get("content") or "", ch.get("finish_reason")
+        )
+    except Exception as e:  # noqa: BLE001
+        out["non_stream"] = {"pass": False, "error": str(e)}
+
+    # 2. Streaming probe
+    try:
+        payload = {"model": model, "stream": True, **TOOL_PROBE}
+        req = urllib.request.Request(
+            url.rstrip("/") + "/v1/chat/completions",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        content_parts = []
+        by_idx = {}
+        finish_reason = None
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            for raw in resp:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                choices = obj.get("choices") or []
+                if not choices:
+                    continue
+                ch = choices[0]
+                if ch.get("finish_reason"):
+                    finish_reason = ch["finish_reason"]
+                delta = ch.get("delta") or {}
+                if delta.get("content"):
+                    content_parts.append(delta["content"])
+                for tc in delta.get("tool_calls") or []:
+                    idx = tc.get("index", len(by_idx))
+                    cur = by_idx.setdefault(
+                        idx, {"id": None, "type": "function", "function": {"name": "", "arguments": ""}}
+                    )
+                    if tc.get("id"):
+                        cur["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    cur["function"]["name"] += fn.get("name") or ""
+                    cur["function"]["arguments"] += fn.get("arguments") or ""
+        calls = [by_idx[i] for i in sorted(by_idx)]
+        out["stream"] = _check_tool_result(calls, "".join(content_parts), finish_reason)
+    except Exception as e:  # noqa: BLE001
+        out["stream"] = {"pass": False, "error": str(e)}
+
+    out["pass"] = bool(out["non_stream"].get("pass") and out["stream"].get("pass"))
+    return out
+
+
 def post_stream(url, payload, timeout=600):
     """Stream a chat completion; return (ttft_s, total_s, text, n_chunks)."""
     req = urllib.request.Request(
@@ -165,6 +299,7 @@ def run_engine(name, url, model, max_tokens):
         }
     except Exception as e:  # noqa: BLE001
         results["errors"].append(f"burst4: {e}")
+    results["tool_call_parity"] = probe_tool_call_parity(url, model)
     return results
 
 
@@ -254,6 +389,17 @@ def main():
         for e in res["errors"]:
             md.append(f"- {label} error: {e}")
     md.append("")
+    md.append("## Gate A: Tool-Call Parsing Parity (non-stream + stream)")
+    for label, res in (("Basalt", basalt), ("Barbatos", barbatos)):
+        tcp = res.get("tool_call_parity") or {}
+        ns = tcp.get("non_stream") or {}
+        st = tcp.get("stream") or {}
+        md.append(
+            f"- {label}: {'PASS' if tcp.get('pass') else 'FAIL'} "
+            f"(non_stream={'PASS' if ns.get('pass') else 'FAIL'} finish={ns.get('finish_reason')} leaked={ns.get('leaked_markers')}, "
+            f"stream={'PASS' if st.get('pass') else 'FAIL'} finish={st.get('finish_reason')} leaked={st.get('leaked_markers')})"
+        )
+    md.append("")
     md.append("Long-prefix attempt 1 = cold prefix cache, attempt 2 = warm. Compare TTFT across attempts per engine.")
     with open(f"{prefix}.md", "w") as f:
         f.write("\n".join(md) + "\n")
@@ -261,6 +407,9 @@ def main():
     print(f"Wrote {prefix}.md and {prefix}.json")
     for p in parity:
         print(f"parity {p['prompt']}: {'EXACT MATCH' if p['exact_match'] else 'DIVERGES at char ' + str(p['first_divergence_char'])}")
+    for label, res in (("basalt", basalt), ("barbatos", barbatos)):
+        tcp = res.get("tool_call_parity") or {}
+        print(f"tool_call_parity {label}: {'PASS' if tcp.get('pass') else 'FAIL'}")
     return 0
 
 

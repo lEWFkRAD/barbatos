@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>KILN — Looped MoE Inference Engine Architecture</title>
+<title>BARBATOS — Looped MoE Inference Engine Architecture</title>
 <style>
   :root {
     --bg: #090b10;
@@ -829,7 +829,7 @@
   <div class="nav-inner">
     <a class="brand" href="#top">
       <span class="brand-mark">K</span>
-      KILN ENGINE
+      BARBATOS ENGINE
     </a>
     <div class="nav-links">
       <a href="#unique">Why Clean-Slate</a>
@@ -855,12 +855,12 @@
         <span class="pill"><strong>Status:</strong> 77/77 Tests · 5/5 E2E · 5/5 Live Soak</span>
       </div>
       <h1>
-        <span class="grad-text">Kiln</span>: A Clean-Slate Inference Engine<br />
+        <span class="grad-text">Barbatos</span>: A Clean-Slate Inference Engine<br />
         Forged for Looped MoE &amp; Live RSI.
       </h1>
       <p class="lead">
         Standard transformer servers assume linear layers, static weights, and flat KV caches.
-        <strong>Kiln</strong> was built from scratch in Rust and SM 12.0 CUDA for
+        <strong>Barbatos</strong> was built from scratch in Rust and SM 12.0 CUDA for
         <strong>recurrent 48-visit looped reasoning</strong>, <strong>split-state Copy-on-Write KV</strong>,
         <strong>batched DFlash2 diffusion speculation</strong>, <strong>native in-loop TIR</strong>, and
         <strong>zero-restart surgical MoE expert hot-swapping</strong>.
@@ -894,10 +894,10 @@
   <!-- 6 PILLARS -->
   <section id="unique">
     <div class="container">
-      <div class="eyebrow">What Makes Kiln Unique</div>
+      <div class="eyebrow">What Makes Barbatos Unique</div>
       <h2>Six capabilities bolted-on engines can’t fake</h2>
       <p class="lead">
-        Instead of patching a generic Llama runtime, every data structure in Kiln—from memory pages to CUDA Graphs to HTTP routing—knows that Inkling 2 loops, branches, calls tools mid-thought, and mutates individual experts live.
+        Instead of patching a generic Llama runtime, every data structure in Barbatos—from memory pages to CUDA Graphs to HTTP routing—knows that Inkling 2 loops, branches, calls tools mid-thought, and mutates individual experts live.
       </p>
 
       <div class="pillars-grid">
@@ -907,7 +907,7 @@
           <p>
             Inkling 2 Mini executes 24 physical layers as <strong>48 logical visits</strong> (3 passes through layers 6–17) wired with gated loop controllers, cross-pass message banks, and 4-tap short convolutions—collapsed into <strong>one CUDA Graph launch</strong> per step.
           </p>
-          <div class="vs-line">Generic engines: <span>~1,050 serial launches</span> → Kiln: <span>1 cudaGraphLaunch</span></div>
+          <div class="vs-line">Generic engines: <span>~1,050 serial launches</span> → Barbatos: <span>1 cudaGraphLaunch</span></div>
         </div>
 
         <div class="pillar">
@@ -941,9 +941,9 @@
           <div class="pillar-icon" style="background: var(--amber-soft); color: var(--amber);">RSI</div>
           <h3>Zero-Restart Surgical MoE Overlays</h3>
           <p>
-            Every MoE kernel indexes experts through a tiny <code>[24][128]</code> GPU pointer table. Mounting a new RSI-v7/v8 expert delta uploads only the patched 4.5 MiB NVFP4 blobs—with lock-free shadow A/B routing via <code>X-Kiln-Overlay</code>.
+            Every MoE kernel indexes experts through a tiny <code>[24][128]</code> GPU pointer table. Mounting a new RSI-v7/v8 expert delta uploads only the patched 4.5 MiB NVFP4 blobs—with lock-free shadow A/B routing via <code>X-Barbatos-Overlay</code>.
           </p>
-          <div class="vs-line">Reloading 19 GiB pack: <span>~12 s downtime</span> → Kiln: <span>2.8 ms live</span></div>
+          <div class="vs-line">Reloading 19 GiB pack: <span>~12 s downtime</span> → Barbatos: <span>2.8 ms live</span></div>
         </div>
 
         <div class="pillar">
@@ -964,7 +964,7 @@
       <div class="eyebrow">Execution Architecture</div>
       <h2>Inside the 48-Visit Looped Forward Pass</h2>
       <p class="lead">
-        Click any stage below to inspect how Kiln maps Inkling 2 Mini’s 24 physical layers across 48 logical visits, captures 4 feature taps for DFlash2, and fuses attention-residual mixing, loop controllers, and grouped MoE on SM 12.0.
+        Click any stage below to inspect how Barbatos maps Inkling 2 Mini’s 24 physical layers across 48 logical visits, captures 4 feature taps for DFlash2, and fuses attention-residual mixing, loop controllers, and grouped MoE on SM 12.0.
       </p>
 
       <div class="pipeline-shell">
@@ -1025,7 +1025,7 @@
       <div class="eyebrow">Memory &amp; Prefix Caching</div>
       <h2>Split-State CoW KV &amp; Cross-Loop ResidualQuant</h2>
       <p class="lead">
-        Because 40 of Inkling 2’s 48 visits use bounded sliding-window attention (`W = 1024`) and 4-tap short convolutions, Kiln refuses to bloat paged KV with them. Only the 8 full-attention visits live in CoW pages—and looped passes compress against Pass-2 anchors.
+        Because 40 of Inkling 2’s 48 visits use bounded sliding-window attention (`W = 1024`) and 4-tap short convolutions, Barbatos refuses to bloat paged KV with them. Only the 8 full-attention visits live in CoW pages—and looped passes compress against Pass-2 anchors.
       </p>
 
       <div class="kv-grid">
@@ -1069,7 +1069,7 @@
         <div class="panel">
           <h3>Interactive Page Encoding Compactor (16 Tokens)</h3>
           <p style="font-size:13.5px; color:var(--text-muted); margin-top:6px;">
-            Switch page states below to see how Kiln shrinks cold full-attention pages while preserving attention accuracy inside the fused SM 12.0 paged attention kernel.
+            Switch page states below to see how Barbatos shrinks cold full-attention pages while preserving attention accuracy inside the fused SM 12.0 paged attention kernel.
           </p>
 
           <div class="mode-tabs" id="kvTabs">
@@ -1093,7 +1093,7 @@
       <div class="eyebrow">Continuous Batching + Speculation</div>
       <h2>Adaptive Pareto-Frontier Scheduler (c = 1 to c = 16)</h2>
       <p class="lead">
-        Most engines force a painful trade-off: speculation kills batching, or batching kills low-concurrency latency. Kiln’s decoupled Tokio dispatcher inspects live concurrency and automatically picks the fastest GPU execution regime for every step.
+        Most engines force a painful trade-off: speculation kills batching, or batching kills low-concurrency latency. Barbatos’s decoupled Tokio dispatcher inspects live concurrency and automatically picks the fastest GPU execution regime for every step.
       </p>
 
       <div class="sched-controls" id="concBtns">
@@ -1176,7 +1176,7 @@
 
         <div class="panel">
           <h3>Concurrency Scaling: Baseline vs. Final (max_tokens = 128)</h3>
-          <p style="font-size:13px; color:var(--text-muted);">Gray = initial staging baseline (exhausted pool at c=8/16). Color = final Kiln.</p>
+          <p style="font-size:13px; color:var(--text-muted);">Gray = initial staging baseline (exhausted pool at c=8/16). Color = final Barbatos.</p>
           <div class="bar-group">
             <div class="bar-item">
               <div class="bar-head"><span>c = 1 (DFlash2 Block-8)</span><span>180.2 → <strong style="color:var(--ember)">316.2 tok/s</strong></span></div>
@@ -1251,7 +1251,7 @@
       <div class="eyebrow">Self-Improvement &amp; Agentic Runtime</div>
       <h2>Zero-Restart Surgical MoE RSI &amp; Native In-Loop TIR</h2>
       <p class="lead">
-        Kiln turns recursive self-improvement and tool-integrated reasoning from fragile external wrapper scripts into sub-millisecond engine primitives.
+        Barbatos turns recursive self-improvement and tool-integrated reasoning from fragile external wrapper scripts into sub-millisecond engine primitives.
       </p>
 
       <div class="dual-grid">
@@ -1261,13 +1261,13 @@
             <button class="tab-btn active" id="rsiToggle" style="margin:0;">Simulate Live Patch</button>
           </div>
           <p style="font-size:13.5px; color:var(--text-muted); margin-top:8px;">
-            Base model weights stay immutable in VRAM. Each mounted <code>KILNRSI1</code> overlay holds its own lightweight <code>[24][128]</code> device pointer table—swapping only trained experts while sharing 99% of base VRAM.
+            Base model weights stay immutable in VRAM. Each mounted <code>BARBRSI1</code> overlay holds its own lightweight <code>[24][128]</code> device pointer table—swapping only trained experts while sharing 99% of base VRAM.
           </p>
           <div class="ptr-table" id="ptrTable"></div>
           <div id="rsiStatus" class="vs-line"></div>
           <div class="tier-stack" style="margin-top:14px;">
             <div class="tier-row">
-              <div><strong>Mount → Shadow A/B → Promote → Rollback</strong><small>Route eval traffic via <code>X-Kiln-Overlay: tag</code> without touching production default.</small></div>
+              <div><strong>Mount → Shadow A/B → Promote → Rollback</strong><small>Route eval traffic via <code>X-Barbatos-Overlay: tag</code> without touching production default.</small></div>
               <span class="tier-metric" style="background: var(--ember-soft); color: var(--ember);">2.8 / 0.7 / 0.5 ms</span>
             </div>
           </div>
@@ -1327,43 +1327,43 @@
           </thead>
           <tbody>
             <tr>
-              <td><code>cuda/</code> + <code>kiln-cuda-sys</code></td>
+              <td><code>cuda/</code> + <code>barbatos-cuda-sys</code></td>
               <td>SM 12.0 Blackwell kernels &amp; safe FFI</td>
               <td>Hardware FP4 <code>cvt.rn.f16x2.e2m1x2</code>, CNT=1..8 grouped MoE, SoA Q8_0, Split-K SWA &amp; Paged Full Attn, RHT INT2, DFlash2</td>
               <td>2/2 GPU parity (<code>MAE=0.0038</code>)</td>
             </tr>
             <tr>
-              <td><code>kiln-loader</code></td>
+              <td><code>barbatos-loader</code></td>
               <td>Native <code>BASALTMF</code> v2 pack &amp; BPE</td>
               <td>48-visit geometry parser, DFlash2 tap layout, 200,058-vocab GPT-2 BPE, Modesty <code>reasoning_effort</code> renderer</td>
               <td>2/2 live 19 GiB pack tests</td>
             </tr>
             <tr>
-              <td><code>kiln-kv</code></td>
+              <td><code>barbatos-kv</code></td>
               <td>Split-state CoW KV &amp; 3-tier storage</td>
               <td><code>MicroStatePool</code>, <code>ExternalMetaOnly</code>, Radix Prefix Tree, O(1) rollback/fork, spec verify reserve/commit, NVMe slabs</td>
               <td>16/16 (incl. 1,500-op fuzz)</td>
             </tr>
             <tr>
-              <td><code>kiln-rsi</code></td>
+              <td><code>barbatos-rsi</code></td>
               <td>Zero-restart surgical MoE overlays</td>
-              <td>Exact NVFP4/Q8_0 codecs, <code>KILNRSI1</code> bundles, 16-slot lock-free GPU overlay registry, <code>kiln_rsi_bridge.py</code></td>
+              <td>Exact NVFP4/Q8_0 codecs, <code>BARBRSI1</code> bundles, 16-slot lock-free GPU overlay registry, <code>barbatos_rsi_bridge.py</code></td>
               <td>15/15 (8-thread live stress)</td>
             </tr>
             <tr>
-              <td><code>kiln-tir</code></td>
+              <td><code>barbatos-tir</code></td>
               <td>In-loop tool reasoning &amp; security</td>
               <td>Streaming call detector, Tier-0 engines, Unix-socket RPC client, secret redaction, triple-lock HMAC gate, KV rollback FSM</td>
               <td>27/27 security &amp; FSM tests</td>
             </tr>
             <tr>
-              <td><code>kiln-core</code></td>
+              <td><code>barbatos-core</code></td>
               <td>Unified looped executor &amp; scheduler</td>
               <td>CUDA Graph cache (1-row, 8-row, B=1..16), <code>MicroSlotTables</code>, Batched DFlash2, 4-slot LRU warm cache, 128-tok chunked prefill</td>
               <td>Verified via E2E &amp; c=1..16</td>
             </tr>
             <tr>
-              <td><code>kiln-server</code></td>
+              <td><code>barbatos-server</code></td>
               <td>Drop-in Modesty HTTP/SSE server</td>
               <td>OpenAI SSE + <code>reasoning_content</code>, multimodal normalization, <code>X-Basalt-Session</code>, auto-spawned <code>tir_worker.py</code>, systemd + cutover CLI</td>
               <td>14/14 + 5/5 E2E + 5/5 Soak</td>
@@ -1378,7 +1378,7 @@
 <footer>
   <div class="container footer-inner">
     <div>
-      <strong style="color:var(--text);">KILN</strong> — Clean-slate Rust + SM 12.0 CUDA inference engine for Inkling 2 Mini &amp; Modesty.
+      <strong style="color:var(--text);">BARBATOS</strong> — Clean-slate Rust + SM 12.0 CUDA inference engine for Inkling 2 Mini &amp; Modesty.
     </div>
     <div style="font-family:var(--mono); font-size:11.5px;">
       76/76 unit tests · 5/5 live E2E · 5/5 live Modesty soak · commit 56d58e4

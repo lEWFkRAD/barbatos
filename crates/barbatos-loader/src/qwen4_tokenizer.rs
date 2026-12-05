@@ -322,6 +322,53 @@ impl Qwen4Tokenizer {
             if let Some(ref content) = msg.content {
                 s.push_str(content);
             }
+            if msg.role == "assistant" {
+                if let Some(ref tcs) = msg.tool_calls {
+                    for tc in tcs {
+                        let fn_obj = tc.get("function").unwrap_or(tc);
+                        let fn_name = fn_obj
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if fn_name.is_empty() {
+                            continue;
+                        }
+                        if !s.ends_with('\n') {
+                            s.push('\n');
+                        }
+                        s.push_str("<tool_call>\n<function=");
+                        s.push_str(fn_name);
+                        s.push_str(">\n");
+                        let args_obj = match fn_obj.get("arguments").or_else(|| fn_obj.get("args")) {
+                            Some(serde_json::Value::Object(m)) => Some(m.clone()),
+                            Some(serde_json::Value::String(raw)) => {
+                                serde_json::from_str::<serde_json::Value>(raw.trim())
+                                    .ok()
+                                    .and_then(|v| v.as_object().cloned())
+                            }
+                            _ => None,
+                        };
+                        if let Some(map) = args_obj {
+                            for (k, v) in map {
+                                s.push_str("<parameter=");
+                                s.push_str(&k);
+                                s.push_str(">\n");
+                                match v {
+                                    serde_json::Value::String(sv) => s.push_str(&sv),
+                                    other => {
+                                        if let Ok(js) = serde_json::to_string(&other) {
+                                            s.push_str(&js);
+                                        }
+                                    }
+                                }
+                                s.push_str("\n</parameter>\n");
+                            }
+                        }
+                        s.push_str("</function>\n</tool_call>");
+                    }
+                }
+            }
             s.push_str("<|im_end|>\n");
         }
         if opts.add_generation_prompt {

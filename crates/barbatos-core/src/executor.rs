@@ -229,6 +229,27 @@ impl PagedKvArenaGpu {
             max_res2_pages,
         })
     }
+
+    /// Mirror a CoW partial-tail page split (`src_slot -> dst_slot`) on the real GPU FP8 KV pool.
+    pub fn copy_fp8_page_d2d_async(
+        &mut self,
+        src_slot: u32,
+        dst_slot: u32,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let src = src_slot as usize;
+        let dst = dst_slot as usize;
+        if src == dst || src >= self.max_fp8_pages || dst >= self.max_fp8_pages {
+            return Ok(());
+        }
+        self.fp8_pool.copy_within_d2d_async(
+            dst * BARBATOS_FP8_PAGE_BYTES,
+            src * BARBATOS_FP8_PAGE_BYTES,
+            BARBATOS_FP8_PAGE_BYTES,
+            stream,
+        )?;
+        Ok(())
+    }
 }
 
 struct ExecScratch {

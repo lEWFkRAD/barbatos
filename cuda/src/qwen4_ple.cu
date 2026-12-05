@@ -107,6 +107,53 @@ __global__ void qwen4_ple_dilated_conv_add_kernel(
     for (int i = 0; i < 9; ++i) st[i] = hbuf[i];
 }
 
+// Snapshot-capturing dilated causal conv1d + add for speculative block verify (rows <= 16).
+// Writes intermediate post-step history `r < rows - 1` to `hist_snaps[r * C * 9 + c * 9 .. +9]`
+// and final post-step history `r == rows - 1` directly into `hist`.
+__global__ void qwen4_ple_dilated_conv_add_snap_kernel(
+    float* __restrict__ h_inout,               // [rows, C]
+    const float* __restrict__ gated_raw,       // [rows, C]
+    const float* __restrict__ gated_normed,    // [rows, C]
+    const uint16_t* __restrict__ conv_w_f16,   // [C, 4] F16
+    float* __restrict__ hist,                  // [C, 9] (in/out)
+    float* __restrict__ hist_snaps,            // [rows, C, 9] (out, steps 0..rows-2)
+    int32_t rows,
+    int32_t C
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+
+    const __half* hw = reinterpret_cast<const __half*>(conv_w_f16 + (size_t)c * 4);
+    const float w0 = __half2float(hw[0]);
+    const float w1 = __half2float(hw[1]);
+    const float w2 = __half2float(hw[2]);
+    const float w3 = __half2float(hw[3]);
+
+    float* st = hist + (size_t)c * 9;
+    float hbuf[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) hbuf[i] = st[i];
+
+    for (int r = 0; r < rows; ++r) {
+        const size_t idx = (size_t)r * C + c;
+        const float xn = gated_normed[idx];
+        const float conv_v = hbuf[0] * w0 + hbuf[3] * w1 + hbuf[6] * w2 + xn * w3;
+        const float conv_silu = conv_v / (1.0f + __expf(-conv_v));
+        h_inout[idx] += gated_raw[idx] + conv_silu;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) hbuf[i] = hbuf[i + 1];
+        hbuf[8] = xn;
+        if (hist_snaps != nullptr && r + 1 < rows) {
+            float* sn = hist_snaps + ((size_t)r * C + c) * 9;
+#pragma unroll
+            for (int i = 0; i < 9; ++i) sn[i] = hbuf[i];
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < 9; ++i) st[i] = hbuf[i];
+}
+
 }  // namespace
 
 extern "C" {
@@ -138,6 +185,22 @@ int32_t barbatos_qwen4_ple_dilated_conv_add_f32(
 ) {
     qwen4_ple_dilated_conv_add_kernel<<<(unsigned)((C + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
         h_inout, gated_raw, gated_normed, conv_w_f16, hist, rows, C);
+    return (int32_t)cudaGetLastError();
+}
+
+int32_t barbatos_qwen4_ple_dilated_conv_add_snap_f32(
+    float* h_inout,
+    const float* gated_raw,
+    const float* gated_normed,
+    const uint16_t* conv_w_f16,
+    float* hist,
+    float* hist_snaps,
+    int32_t rows,
+    int32_t C,
+    void* stream
+) {
+    qwen4_ple_dilated_conv_add_snap_kernel<<<(unsigned)((C + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        h_inout, gated_raw, gated_normed, conv_w_f16, hist, hist_snaps, rows, C);
     return (int32_t)cudaGetLastError();
 }
 

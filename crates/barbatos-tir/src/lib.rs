@@ -8,10 +8,11 @@ pub mod worker_client;
 
 pub use fsm::{
     format_fold_marker, format_hop_marker, format_inkling2_tool_result, format_rollback_marker,
-    HopRecord, KvAction, PassOutcome, TirDispatchDecision, TirMode, TirSessionConfig,
-    TirSessionFsm, ToolCall, ToolCallDetector, INTERCEPT_CANDIDATE_TOOLS, TAG_CONTENT_INVOKE_TOOL_JSON,
-    TAG_CONTENT_TEXT, TAG_CONTENT_TOOL_CALL, TAG_END_MESSAGE, TAG_MESSAGE_MODEL, TAG_MESSAGE_TOOL,
-    TIER0_TOOL_NAMES, TIER1_KERNEL_NAMES,
+    HopRecord, Inkling2StreamEvent, Inkling2StreamParser, KvAction, PassOutcome,
+    TirDispatchDecision, TirMode, TirSessionConfig, TirSessionFsm, ToolCall, ToolCallDetector,
+    INTERCEPT_CANDIDATE_TOOLS, TAG_CONTENT_INVOKE_TOOL_JSON, TAG_CONTENT_TEXT,
+    TAG_CONTENT_THINKING, TAG_CONTENT_TOOL_CALL, TAG_END_MESSAGE, TAG_END_SAMPLING,
+    TAG_MESSAGE_MODEL, TAG_MESSAGE_TOOL, TIER0_TOOL_NAMES, TIER1_KERNEL_NAMES,
 };
 pub use security::{
     classify_readonly_terminal, is_denied_sensitive_path, is_forwarding_header,

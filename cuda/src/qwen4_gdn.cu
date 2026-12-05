@@ -79,6 +79,49 @@ __global__ void qwen4_gdn_conv1d_silu_kernel(
     st[2] = s2;
 }
 
+// Snapshot-capturing causal depthwise conv1d + SiLU for speculative block verify (rows <= 16).
+// Writes intermediate post-step state `r < rows - 1` into `conv_snaps[r * C * 3 + c * 3 .. +3]`
+// and final state `r == rows - 1` into `conv_state` (so full acceptance requires ZERO rollback copy!).
+__global__ void qwen4_gdn_conv1d_silu_snap_kernel(
+    const float* __restrict__ qkv_in,    // [rows, C]
+    const float* __restrict__ conv_w,    // [C, 4]
+    float* __restrict__ conv_state,      // [C, 3] (in/out)
+    float* __restrict__ conv_snaps,      // [rows, C, 3] (out, steps 0..rows-2)
+    float* __restrict__ qkv_out,         // [rows, C]
+    int32_t rows,
+    int32_t C
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+
+    const float* w = conv_w + (size_t)c * 4;
+    const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    float* st = conv_state + (size_t)c * 3;
+    barbatos_pdl_wait();
+    float s0 = st[0];
+    float s1 = st[1];
+    float s2 = st[2];
+
+    for (int r = 0; r < rows; ++r) {
+        const float x = qkv_in[(size_t)r * C + c];
+        const float y = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
+        qkv_out[(size_t)r * C + c] = silu_f(y);
+        s0 = s1;
+        s1 = s2;
+        s2 = x;
+        if (conv_snaps != nullptr && r + 1 < rows) {
+            float* sn = conv_snaps + ((size_t)r * C + c) * 3;
+            sn[0] = s0;
+            sn[1] = s1;
+            sn[2] = s2;
+        }
+    }
+    st[0] = s0;
+    st[1] = s1;
+    st[2] = s2;
+    barbatos_pdl_launch_dependents();
+}
+
 // Exact Gated Delta Rule recurrence for all 32 V-heads (1 CTA per V-head, 128 threads = 1 thread per V-dim column!).
 // State layout: `ssm_state[num_v_heads, 128, 128]` indexed `[hv * 16384 + k * 128 + v]` -> 100% coalesced across v=0..127!
 // Inputs:
@@ -302,6 +345,130 @@ __global__ void __launch_bounds__(128, 4) qwen4_gdn_recurrence_128_kernel(
         if (warp == 0) {
             out[(size_t)r * num_v_heads * 128 + hv * 128 + v] =
                 s_part_ov[0][lane] + s_part_ov[1][lane] + s_part_ov[2][lane] + s_part_ov[3][lane];
+        }
+        __syncthreads();
+    }
+
+#pragma unroll 4
+    for (int kk = 0; kk < 32; ++kk) {
+        st_head[(size_t)(k_base + kk) * 128 + v] = col[kk];
+    }
+    barbatos_pdl_launch_dependents();
+}
+
+// Snapshot-capturing zero-spill Gated Delta Rule recurrence for speculative block verify (rows <= 16).
+// Writes intermediate post-step state `r < rows - 1` into `ssm_snaps[r * num_v_heads * 16384 + hv * 16384 + ...]`
+// and final post-step state `r == rows - 1` into `ssm_state` (so full acceptance needs ZERO rollback copy!).
+__global__ void __launch_bounds__(128, 4) qwen4_gdn_recurrence_128_snap_kernel(
+    const float* __restrict__ qkv_silu,
+    const float* __restrict__ alpha,
+    const float* __restrict__ beta_raw,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ ssm_state,
+    float* __restrict__ ssm_snaps,
+    float* __restrict__ out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads
+) {
+    const int hv = blockIdx.x;
+    const int v_blk = blockIdx.y;
+    if (hv >= num_v_heads || v_blk >= 4) return;
+    const int hk = hv % num_k_heads;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int v = v_blk * 32 + lane;
+    const int k_base = warp * 32;
+    const int conv_dim = (num_k_heads * 2 + num_v_heads) * 128;
+    const int q_off = hk * 128;
+    const int k_off = num_k_heads * 128 + hk * 128;
+    const int v_off = num_k_heads * 2 * 128 + hv * 128;
+    const float a_val = ssm_a[hv];
+    const float dt_b = dt_bias[hv];
+    const float q_scale = rsqrtf(128.0f);
+    const size_t state_stride = (size_t)num_v_heads * 128 * 128;
+
+    __shared__ float s_q[128];
+    __shared__ float s_k[128];
+    __shared__ float s_red_q[4];
+    __shared__ float s_red_k[4];
+    __shared__ float s_part_kv[4][32];
+    __shared__ float s_part_ov[4][32];
+    __shared__ float s_q_inv;
+    __shared__ float s_k_inv;
+
+    barbatos_pdl_wait();
+    float* st_head = ssm_state + (size_t)hv * 128 * 128;
+    float col[32];
+#pragma unroll 4
+    for (int kk = 0; kk < 32; ++kk) {
+        col[kk] = st_head[(size_t)(k_base + kk) * 128 + v];
+    }
+
+    for (int r = 0; r < rows; ++r) {
+        const float* row_qkv = qkv_silu + (size_t)r * conv_dim;
+        const float qv = row_qkv[q_off + tid];
+        const float kv = row_qkv[k_off + tid];
+
+        const float q_sq = warp_sum_gdn(qv * qv);
+        const float k_sq = warp_sum_gdn(kv * kv);
+        if (lane == 0) {
+            s_red_q[warp] = q_sq;
+            s_red_k[warp] = k_sq;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float tq = (lane < 4) ? s_red_q[lane] : 0.0f;
+            float tk = (lane < 4) ? s_red_k[lane] : 0.0f;
+            tq = warp_sum_gdn(tq);
+            tk = warp_sum_gdn(tk);
+            if (lane == 0) {
+                s_q_inv = rsqrtf(tq + 1e-6f) * q_scale;
+                s_k_inv = rsqrtf(tk + 1e-6f);
+            }
+        }
+        __syncthreads();
+        s_q[tid] = qv * s_q_inv;
+        s_k[tid] = kv * s_k_inv;
+        __syncthreads();
+
+        const float decay = __expf(a_val * softplus_f(alpha[(size_t)r * num_v_heads + hv] + dt_b));
+        const float beta = sigmoid_f(beta_raw[(size_t)r * num_v_heads + hv]);
+        const float vt = row_qkv[v_off + v];
+
+        float kv_p = 0.0f;
+#pragma unroll 4
+        for (int kk = 0; kk < 32; ++kk) {
+            const float sv = col[kk] * decay;
+            col[kk] = sv;
+            kv_p = fmaf(sv, s_k[k_base + kk], kv_p);
+        }
+        s_part_kv[warp][lane] = kv_p;
+        __syncthreads();
+        const float kv_mem = s_part_kv[0][lane] + s_part_kv[1][lane] + s_part_kv[2][lane] + s_part_kv[3][lane];
+
+        const float delta = (vt - kv_mem) * beta;
+        float ov_p = 0.0f;
+#pragma unroll 4
+        for (int kk = 0; kk < 32; ++kk) {
+            const float sv = fmaf(s_k[k_base + kk], delta, col[kk]);
+            col[kk] = sv;
+            ov_p = fmaf(sv, s_q[k_base + kk], ov_p);
+        }
+        s_part_ov[warp][lane] = ov_p;
+        __syncthreads();
+        if (warp == 0) {
+            out[(size_t)r * num_v_heads * 128 + hv * 128 + v] =
+                s_part_ov[0][lane] + s_part_ov[1][lane] + s_part_ov[2][lane] + s_part_ov[3][lane];
+        }
+        if (ssm_snaps != nullptr && r + 1 < rows) {
+            float* sn_head = ssm_snaps + (size_t)r * state_stride + (size_t)hv * 128 * 128;
+#pragma unroll 4
+            for (int kk = 0; kk < 32; ++kk) {
+                sn_head[(size_t)(k_base + kk) * 128 + v] = col[kk];
+            }
         }
         __syncthreads();
     }
@@ -817,6 +984,48 @@ int32_t barbatos_qwen4_gdn_conv1d_silu_f32(
     return (int32_t)barbatos_launch_pdl(
         qwen4_gdn_conv1d_silu_kernel, dim3((unsigned)((conv_dim + 255) / 256)), dim3(256), 0, stream,
         qkv_in, conv_w, conv_state, qkv_out, rows, conv_dim);
+}
+
+int32_t barbatos_qwen4_gdn_conv1d_silu_snap_f32(
+    const float* qkv_in,
+    const float* conv_w,
+    float* conv_state,
+    float* conv_snaps,
+    float* qkv_out,
+    int32_t rows,
+    int32_t conv_dim,
+    void* stream
+) {
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_gdn_conv1d_silu_snap_kernel, dim3((unsigned)((conv_dim + 255) / 256)), dim3(256), 0, stream,
+        qkv_in, conv_w, conv_state, conv_snaps, qkv_out, rows, conv_dim);
+}
+
+int32_t barbatos_qwen4_gdn_recurrence_snap_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* ssm_snaps,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+) {
+    if (head_dim == 128) {
+        dim3 grid((unsigned)num_v_heads, 4);
+        return (int32_t)barbatos_launch_pdl(
+            qwen4_gdn_recurrence_128_snap_kernel, grid, dim3(128), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, ssm_snaps, out,
+            rows, num_k_heads, num_v_heads);
+    }
+    return barbatos_qwen4_gdn_recurrence_f32(
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
+        rows, num_k_heads, num_v_heads, head_dim, stream);
 }
 
 int32_t barbatos_qwen4_gdn_recurrence_f32(

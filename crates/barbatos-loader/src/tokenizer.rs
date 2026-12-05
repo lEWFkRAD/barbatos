@@ -361,6 +361,8 @@ impl InklingTokenizer {
             .iter()
             .rposition(|m| m.role == "user")
             .unwrap_or(0);
+        let mut last_assistant_calls: Vec<String> = Vec::new();
+        let mut tool_pos_idx = 0usize;
 
         for (idx, msg) in messages.iter().enumerate() {
             if !effort_emitted && msg.role != "system" {
@@ -369,40 +371,127 @@ impl InklingTokenizer {
                 ));
                 effort_emitted = true;
             }
-            let role_tok = match msg.role.as_str() {
-                "system" => "<|message_system|>",
-                "user" => "<|message_user|>",
-                "assistant" => "<|message_model|>",
-                "tool" => "<|message_tool|>",
-                other => return Err(anyhow!("unknown role '{other}'")),
-            };
-            out.push_str(role_tok);
-            if msg.role == "assistant" {
-                if let Some(ref rc) = msg.reasoning_content {
-                    if !rc.is_empty() && (opts.preserve_thinking || idx > last_user_idx) {
-                        out.push_str("<|content_thought|>");
-                        out.push_str(rc);
-                    }
-                }
-                if let Some(ref text) = msg.content {
-                    if !text.is_empty() {
-                        out.push_str("<|content_text|>");
+            match msg.role.as_str() {
+                "system" => {
+                    last_assistant_calls.clear();
+                    tool_pos_idx = 0;
+                    out.push_str("<|message_system|><|content_text|>");
+                    if let Some(ref text) = msg.content {
                         out.push_str(text);
                     }
+                    out.push_str("<|end_message|>");
                 }
-                if let Some(ref tcs) = msg.tool_calls {
-                    for tc in tcs {
-                        out.push_str("<|content_tool_call|>");
-                        out.push_str(&serde_json::to_string(tc)?);
+                "user" => {
+                    last_assistant_calls.clear();
+                    tool_pos_idx = 0;
+                    out.push_str("<|message_user|><|content_text|>");
+                    if let Some(ref text) = msg.content {
+                        out.push_str(text);
                     }
+                    out.push_str("<|end_message|>");
                 }
-            } else {
-                out.push_str("<|content_text|>");
-                if let Some(ref text) = msg.content {
-                    out.push_str(text);
+                "tool" => {
+                    let resolved_name = msg
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            let tid = msg.tool_call_id.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+                            messages.iter().rev().find_map(|prev| {
+                                if prev.role != "assistant" {
+                                    return None;
+                                }
+                                prev.tool_calls.as_ref()?.iter().find_map(|tc| {
+                                    let id_match = tc.get("id").and_then(Value::as_str) == Some(tid);
+                                    if !id_match {
+                                        return None;
+                                    }
+                                    tc.get("function")
+                                        .unwrap_or(tc)
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                })
+                            })
+                        })
+                        .or_else(|| last_assistant_calls.get(tool_pos_idx).cloned())
+                        .unwrap_or_default();
+                    tool_pos_idx += 1;
+
+                    out.push_str("<|message_tool|>");
+                    out.push_str(&resolved_name);
+                    out.push_str("<|content_text|>");
+                    if let Some(ref text) = msg.content {
+                        out.push_str(text);
+                    }
+                    out.push_str("<|end_message|>");
                 }
+                "assistant" => {
+                    let rtok = match msg.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(n) => format!("<|message_model|>{n}"),
+                        None => "<|message_model|>".to_string(),
+                    };
+                    let has_reasoning = msg
+                        .reasoning_content
+                        .as_deref()
+                        .is_some_and(|rc| !rc.is_empty() && (opts.preserve_thinking || idx > last_user_idx));
+                    let has_tool_calls = msg.tool_calls.as_ref().is_some_and(|tcs| !tcs.is_empty());
+
+                    if has_reasoning {
+                        if let Some(ref rc) = msg.reasoning_content {
+                            out.push_str(&rtok);
+                            out.push_str("<|content_thinking|>");
+                            out.push_str(rc);
+                            out.push_str("<|end_message|>");
+                        }
+                    }
+
+                    if let Some(ref text) = msg.content {
+                        if !text.is_empty() || (!has_tool_calls && !has_reasoning) {
+                            out.push_str(&rtok);
+                            out.push_str("<|content_text|>");
+                            out.push_str(text);
+                            out.push_str("<|end_message|>");
+                        }
+                    } else if !has_tool_calls && !has_reasoning {
+                        out.push_str(&rtok);
+                        out.push_str("<|content_text|><|end_message|>");
+                    }
+
+                    last_assistant_calls.clear();
+                    tool_pos_idx = 0;
+                    if let Some(ref tcs) = msg.tool_calls {
+                        for tc in tcs {
+                            let fn_obj = tc.get("function").unwrap_or(tc);
+                            let fn_name = fn_obj
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim();
+                            last_assistant_calls.push(fn_name.to_string());
+                            let args_val = match fn_obj.get("arguments").or_else(|| fn_obj.get("args")) {
+                                Some(Value::Object(map)) => Value::Object(map.clone()),
+                                Some(Value::String(s)) => serde_json::from_str::<Value>(s.trim())
+                                    .ok()
+                                    .filter(|v| v.is_object())
+                                    .unwrap_or_else(|| serde_json::json!({})),
+                                _ => serde_json::json!({}),
+                            };
+                            out.push_str("<|message_model|>");
+                            out.push_str(fn_name);
+                            out.push_str("<|content_invoke_tool_json|>{\"name\":");
+                            out.push_str(&serde_json::to_string(fn_name)?);
+                            out.push_str(",\"args\":");
+                            out.push_str(&serde_json::to_string(&args_val)?);
+                            out.push_str("}<|end_message|>");
+                        }
+                    }
+                    out.push_str("<|content_model_end_sampling|>");
+                }
+                other => return Err(anyhow!("unknown role '{other}'")),
             }
-            out.push_str("<|end_message|>");
         }
 
         if !effort_emitted {
@@ -411,14 +500,10 @@ impl InklingTokenizer {
             ));
         }
 
-        if opts.add_generation_prompt {
-            out.push_str("<|message_model|>");
-            if effort_num > 0.0 {
-                out.push_str("<|content_thought|>");
-            } else {
-                out.push_str("<|content_text|>");
-            }
-        }
+        // Inkling 2's native Jinja template adds no generation prompt: the model opens its own
+        // `<|message_model|><|content_thinking|>`, `<|content_text|>`, and
+        // `NAME<|content_invoke_tool_json|>` blocks and terminates with `<|content_model_end_sampling|>`.
+        let _ = opts.add_generation_prompt;
         Ok(out)
     }
 }
@@ -462,5 +547,97 @@ mod tests {
         assert!(ids.len() > 8 && ids.len() < 64, "unexpected token count {}", ids.len());
         let decoded = tok.decode(&ids, false);
         assert_eq!(decoded, prompt);
+
+        // Verify byte-for-byte parity with Basalt's inkling2_golden.json tool-call conversation
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Weather for a city",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "unit": {"type": "string", "enum": ["c", "f"]}
+                    },
+                    "required": ["city"]
+                }
+            }
+        })];
+        let msgs = vec![
+            ChatMessage {
+                role: "user".to_string(),
+                content: Some("Weather in Paris?".to_string()),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: None,
+                reasoning_content: Some("Use the tool.".to_string()),
+                tool_calls: Some(vec![serde_json::json!({
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": "{\"city\":\"Paris\",\"unit\":\"c\"}"
+                    }
+                })]),
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                content: Some("18 C, sunny".to_string()),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: Some("call_1".to_string()),
+                name: None,
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: Some("Thanks".to_string()),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+        ];
+        let rendered_tools = tok
+            .render_chat(
+                &msgs,
+                &tools,
+                &ChatTemplateOptions {
+                    reasoning_effort: "high".to_string(),
+                    add_generation_prompt: true,
+                    preserve_thinking: true,
+                },
+            )
+            .unwrap();
+        let expected_golden = concat!(
+            "<|message_system|>tool_declare<|content_xml|>",
+            "[{\"description\":\"Weather for a city\",\"name\":\"get_weather\",",
+            "\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},",
+            "\"unit\":{\"enum\":[\"c\",\"f\"],\"type\":\"string\"}},",
+            "\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"}]",
+            "<|end_message|>",
+            "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>",
+            "<|message_user|><|content_text|>Weather in Paris?<|end_message|>",
+            "<|message_model|><|content_thinking|>Use the tool.<|end_message|>",
+            "<|message_model|>get_weather<|content_invoke_tool_json|>",
+            "{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"unit\":\"c\"}}",
+            "<|end_message|><|content_model_end_sampling|>",
+            "<|message_tool|>get_weather<|content_text|>18 C, sunny<|end_message|>",
+            "<|message_user|><|content_text|>Thanks<|end_message|>"
+        );
+        assert_eq!(rendered_tools, expected_golden);
+        // Verify all special tokens encode cleanly without falling back to BPE literal text
+        let tool_ids = tok.encode(&rendered_tools, true);
+        assert_eq!(tok.decode(&tool_ids, false), expected_golden);
+        assert!(tool_ids.contains(&tok.special_token_id("<|content_thinking|>").unwrap()));
+        assert!(tool_ids.contains(&tok.special_token_id("<|content_invoke_tool_json|>").unwrap()));
+        assert!(tool_ids.contains(&tok.special_token_id("<|content_model_end_sampling|>").unwrap()));
     }
 }

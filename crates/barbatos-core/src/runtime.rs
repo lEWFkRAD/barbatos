@@ -5,23 +5,23 @@
 //! + `TirSessionFsm` / `TirWorkerClient` (Native In-Loop TIR + Real CoW `fork_think` GPU branches)
 //! + DFlash2 Block-8 multi-token speculative verification + Session Prefix Cache.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
-use barbatos_cuda_sys::{CudaStream, DeviceBuf, GpuInfo, BarbatosKvEncoding};
+use barbatos_cuda_sys::{CudaStream, DeviceBuf, GpuInfo, BarbatosKvEncoding, BARBATOS_PAGE_TOKENS};
 use barbatos_kv::{KvConfig, KvManager, KvTelemetry, PageEncoding};
 use barbatos_loader::{
     BasaltContainer, ChatMessage, ChatTemplateOptions, InklingTokenizer, ModelPack,
 };
 use barbatos_rsi::{DeltaBundle, ExpertOverlayRegistry, OverlayId, OverlayInfo, NUM_LAYERS};
 use barbatos_tir::{
-    format_hop_marker, format_inkling2_tool_result, KvAction, PassOutcome, Tier0Engine,
-    TirDispatchDecision, TirMode, TirSecurityGate, TirSessionConfig, TirSessionFsm,
-    TirWorkerClient, TirWorkerConfig, ToolCall,
+    format_hop_marker, format_inkling2_tool_result, Inkling2StreamEvent, Inkling2StreamParser,
+    KvAction, PassOutcome, Tier0Engine, TirDispatchDecision, TirMode, TirSecurityGate,
+    TirSessionConfig, TirSessionFsm, TirWorkerClient, TirWorkerConfig, ToolCall,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -596,12 +596,13 @@ impl BarbatosEngine {
 
         let thought_tok = self
             .tokenizer
-            .special_token_id("<|content_thought|>")
-            .or_else(|| self.tokenizer.special_token_id("<|content_thinking|>"));
+            .special_token_id("<|content_thinking|>")
+            .or_else(|| self.tokenizer.special_token_id("<|content_thought|>"));
+        let msg_model_tok = self.tokenizer.special_token_id("<|message_model|>");
         let text_tok = self.tokenizer.special_token_id("<|content_text|>");
         let end_msg_tok = self.tokenizer.special_token_id("<|end_message|>");
-        let mut in_thought = prompt_a.ends_with("<|content_thought|>")
-            || prompt_a.ends_with("<|content_thinking|>");
+        let mut in_thought = prompt_a.ends_with("<|content_thinking|>")
+            || prompt_a.ends_with("<|content_thought|>");
 
         let t0 = Instant::now();
         let mut logits_a = forward_a(&prompt_ids_a, 0)?;
@@ -631,8 +632,12 @@ impl BarbatosEngine {
                 pos_a += 1;
                 continue;
             }
-            if Some(id0) == thought_tok || Some(id0) == text_tok {
-                in_thought = Some(id0) == thought_tok;
+            if Some(id0) == msg_model_tok || Some(id0) == thought_tok || Some(id0) == text_tok {
+                if Some(id0) == thought_tok {
+                    in_thought = true;
+                } else if Some(id0) == text_tok {
+                    in_thought = false;
+                }
                 ledger.motor_a_tokens += 1;
                 ledger.motor_a_loop_passes += g.loop_passes;
                 steps += 1;
@@ -1115,6 +1120,7 @@ impl BarbatosEngine {
                             ref dflash2,
                             ..
                         } = *gpu;
+                        self.sync_kv_cow_copies(arena, &exec.stream)?;
                         let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
                             .get(&key_ov)
                             .map(|v| v.iter().collect());
@@ -1159,6 +1165,7 @@ impl BarbatosEngine {
                     } = *gpu;
                     let df = dflash2.as_mut().unwrap();
                     let eos_tok = self.tokenizer.eos_token_id;
+                    let eot_tok = self.tokenizer.special_token_id("<|endoftext|>");
                     let end_msg_tok = self.tokenizer.special_token_id("<|end_message|>");
                     for (si, (p, (reserved, _, _))) in
                         batch.iter().zip(kv_prep.into_iter()).enumerate()
@@ -1169,11 +1176,16 @@ impl BarbatosEngine {
                         for (k, &d_tok) in drafts[si].iter().enumerate() {
                             if verified[r0 + k] == d_tok {
                                 accepted_drafts.push(d_tok);
-                                if d_tok == eos_tok || Some(d_tok) == end_msg_tok {
-                                    // Emit stop token to end turn cleanly, but don't commit past it into KV/warm cache!
+                                if d_tok == eos_tok || Some(d_tok) == eot_tok {
+                                    // Emit turn-ending EOS cleanly without committing past it into KV.
                                     break;
                                 }
                                 commit_drafts += 1;
+                                if Some(d_tok) == end_msg_tok {
+                                    // Commit `<|end_message|>` into KV, then pause spec window so
+                                    // TIR tool-result injection never collides with post-tag drafts.
+                                    break;
+                                }
                             } else {
                                 break;
                             }
@@ -1238,6 +1250,7 @@ impl BarbatosEngine {
                         ref mut dflash2,
                         ..
                     } = *gpu;
+                    self.sync_kv_cow_copies(arena, &exec.stream)?;
                     let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
                         .get(&key_ov)
                         .map(|v| v.iter().collect());
@@ -1374,7 +1387,7 @@ impl BarbatosEngine {
             &ChatTemplateOptions {
                 reasoning_effort: req.reasoning_effort.clone(),
                 add_generation_prompt: true,
-                preserve_thinking: false,
+                preserve_thinking: true,
             },
         )?;
         let prompt_ids = self.tokenizer.encode(&rendered, true);
@@ -1509,8 +1522,8 @@ impl BarbatosEngine {
             keep: false,
         };
 
-        // Build prefill checkpoints so prompts (>= 32 tok) snapshot an immutable CoW prefix
-        // at `prompt_tokens - 1` (and optional `sys_end` >= 256) for instant repeat / burst-prefix TTFT!
+        // Build page-aligned CoW prefix checkpoints (multiples of BARBATOS_PAGE_TOKENS = 16)
+        // so snapshots never split a partial tail page while keeping instant repeat/shared-prefix TTFT!
         let new_prompt_slice = &prompt_ids[prefill_start..];
         let want_prefix_snap = prompt_tokens >= 32
             && new_prompt_slice.len() >= 16
@@ -1521,12 +1534,16 @@ impl BarbatosEngine {
             let end_msg_t = self.tokenizer.special_token_id("<|end_message|>");
             let user_tok = self.tokenizer.special_token_id("<|message_user|>");
             if let Some(sys_end) = find_system_prefix_end(&prompt_ids, sys_tok, end_msg_t, user_tok) {
-                if sys_end >= 64 && sys_end > prefill_start && sys_end + 4 < prompt_tokens {
-                    checkpoints.push((sys_end, true));
+                let sys_aligned = (sys_end / BARBATOS_PAGE_TOKENS) * BARBATOS_PAGE_TOKENS;
+                if sys_aligned >= 64 && sys_aligned > prefill_start && sys_aligned + 4 < prompt_tokens {
+                    checkpoints.push((sys_aligned, true));
                 }
             }
-            if prompt_tokens - 1 > prefill_start {
-                checkpoints.push((prompt_tokens - 1, true));
+            let pfx_aligned = ((prompt_tokens - 1) / BARBATOS_PAGE_TOKENS) * BARBATOS_PAGE_TOKENS;
+            if pfx_aligned > prefill_start
+                && checkpoints.last().map(|&(c, _)| c).unwrap_or(0) < pfx_aligned
+            {
+                checkpoints.push((pfx_aligned, true));
             }
         }
         checkpoints.push((prompt_tokens, false));
@@ -1602,6 +1619,7 @@ impl BarbatosEngine {
                             ref mut dflash2,
                             ..
                         } = *gpu;
+                        self.sync_kv_cow_copies(arena, &exec.stream)?;
                         if reset_df2 {
                             if let Some(df) = dflash2.as_mut() {
                                 df.reset_slot(micro_idx);
@@ -1768,31 +1786,47 @@ impl BarbatosEngine {
         }
         // Defer cold-page ResidualQuant compaction until after response Done (keeps TTFT 100% unblocked!)
 
+        let client_tool_names: HashSet<String> = req
+            .tools
+            .iter()
+            .filter_map(|t| {
+                t.get("function")
+                    .unwrap_or(t)
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .collect();
+
         let mut tir_fsm = TirSessionFsm::new(TirSessionConfig {
             mode: req.tir_mode,
             tier1_authorized: req.tier1_authorized,
             cwd: req.cwd.clone(),
+            client_tool_names,
             kv_rollback_enabled: true,
             kv_fold_enabled: true,
             readonly_only: req.tir_readonly,
             ..TirSessionConfig::default()
         });
         let tier0 = Tier0Engine::new(rendered.clone());
+        let mut stream_parser = Inkling2StreamParser::new();
+        let mut utf8_buf: Vec<u8> = Vec::with_capacity(64);
 
         let thought_tok = self
             .tokenizer
-            .special_token_id("<|content_thought|>")
-            .or_else(|| self.tokenizer.special_token_id("<|content_thinking|>"));
-        let text_tok = self.tokenizer.special_token_id("<|content_text|>");
+            .special_token_id("<|content_thinking|>")
+            .or_else(|| self.tokenizer.special_token_id("<|content_thought|>"));
         let end_msg_tok = self.tokenizer.special_token_id("<|end_message|>");
         let end_sample_tok = Some(self.tokenizer.eos_token_id);
+        let eot_tok = self.tokenizer.special_token_id("<|endoftext|>");
 
-        let mut in_thought = rendered.ends_with("<|content_thought|>")
-            || rendered.ends_with("<|content_thinking|>");
         let mut reason_guard = ReasoningLoopGuard::new(req.reasoning_budget_tokens);
         let mut seq_tokens = prompt_ids.clone();
         let mut completion_tokens = 0usize;
         let mut finish_reason = "length".to_string();
+        let mut has_outer_tool_calls = false;
+        let mut outer_tool_call_seq = 0usize;
 
         // Only allocate a TIR rollback snapshot when TIR is enabled (avoids stealing micro-state slots for plain chat!)
         let mut active_snapshot = if req.tir_mode != TirMode::Off {
@@ -1832,20 +1866,56 @@ impl BarbatosEngine {
         let mut pending_verified: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
 
         while completion_tokens < max_steps {
-            let next_id = if let Some(tid) = pending_verified.pop_front() {
-                tid
+            let (next_id, from_pending) = if let Some(tid) = pending_verified.pop_front() {
+                (tid, true)
             } else if let Some(tid) = next_ready_id.take() {
-                tid
+                (tid, false)
             } else {
-                sample_token(cur_logits.as_deref().unwrap_or(&[]), req.temperature)
+                (
+                    sample_token(cur_logits.as_deref().unwrap_or(&[]), req.temperature),
+                    false,
+                )
             };
 
             completion_tokens += 1;
             tokens_since_snapshot += 1;
 
-            if Some(next_id) == end_sample_tok || Some(next_id) == end_msg_tok {
-                let is_end_msg = Some(next_id) == end_msg_tok;
-                match reason_guard.on_stop_token(in_thought, is_end_msg) {
+            // Only `<|content_model_end_sampling|>` (eos_token_id) and `<|endoftext|>` end an Inkling 2 turn.
+            // `<|end_message|>` closes a single block (thinking, text, or tool call) and MUST continue decoding!
+            if Some(next_id) == end_sample_tok || Some(next_id) == eot_tok {
+                let was_in_thought = stream_parser.in_thought();
+                let mut flushed = Vec::new();
+                if !utf8_buf.is_empty() {
+                    let rem = String::from_utf8_lossy(&utf8_buf).into_owned();
+                    utf8_buf.clear();
+                    flushed.extend(stream_parser.feed(&rem));
+                }
+                flushed.extend(stream_parser.finish());
+                for ev in flushed {
+                    match ev {
+                        Inkling2StreamEvent::Reasoning(s) => {
+                            let _ = tx.send(EngineEvent::ReasoningDelta(s));
+                        }
+                        Inkling2StreamEvent::Content(s) => {
+                            reason_guard.note_content(&s);
+                            let _ = tx.send(EngineEvent::ContentDelta(s));
+                        }
+                        Inkling2StreamEvent::ToolCall(call) => {
+                            reason_guard.note_tool_call();
+                            outer_tool_call_seq += 1;
+                            let _ = tx.send(EngineEvent::ToolCall(format_openai_tool_call(
+                                &call,
+                                outer_tool_call_seq,
+                            )));
+                            has_outer_tool_calls = true;
+                        }
+                    }
+                }
+                if has_outer_tool_calls {
+                    finish_reason = "tool_calls".to_string();
+                    break;
+                }
+                match reason_guard.on_stop_token(was_in_thought, false) {
                     ReasoningGuardAction::None => {
                         finish_reason = "stop".to_string();
                         break;
@@ -1863,7 +1933,9 @@ impl BarbatosEngine {
                             "barbatos: thinking closed before answer; opening model turn"
                         );
                         pending_verified.clear();
-                        in_thought = false;
+                        next_ready_id = None;
+                        stream_parser.reset();
+                        let _ = stream_parser.feed(inj_text);
                         let pos0 = seq_tokens.len();
                         let _ = self.kv.append_tokens(slot_id, &inj_ids)?;
                         seq_tokens.extend_from_slice(&inj_ids);
@@ -1925,7 +1997,9 @@ impl BarbatosEngine {
                             "barbatos: stop reached after thinking with no answer; opening answer block"
                         );
                         pending_verified.clear();
-                        in_thought = false;
+                        next_ready_id = None;
+                        stream_parser.reset();
+                        let _ = stream_parser.feed(inj_text);
                         let pos0 = seq_tokens.len();
                         let _ = self.kv.append_tokens(slot_id, &inj_ids)?;
                         seq_tokens.extend_from_slice(&inj_ids);
@@ -1969,324 +2043,372 @@ impl BarbatosEngine {
                     }
                 }
             }
-            if Some(next_id) == thought_tok {
-                in_thought = true;
-            } else if Some(next_id) == text_tok {
-                in_thought = false;
-                reason_guard.note_left_thought();
+
+            // Incremental UTF-8 decode + Inkling-2 zero-leak block parser (handles `<|message_model|>`,
+            // `<|content_thinking|>`, `<|content_text|>`, `NAME<|content_invoke_tool_json|>{...}<|end_message|>`,
+            // and multi-block turns without ever leaking structural tags or tool payloads into `content`).
+            let raw_bytes = self.tokenizer.token_bytes(next_id);
+            let is_special_bytes = raw_bytes.starts_with(b"<|") && raw_bytes.ends_with(b"|>");
+            let mut decoded_piece = String::new();
+            if is_special_bytes {
+                if !utf8_buf.is_empty() {
+                    decoded_piece.push_str(&String::from_utf8_lossy(&utf8_buf));
+                    utf8_buf.clear();
+                }
+                decoded_piece.push_str(&String::from_utf8_lossy(&raw_bytes));
             } else {
-                let piece = self.tokenizer.decode(&[next_id], false);
-                if !piece.is_empty() {
-                    let decisions = tir_fsm.feed_stream(&piece);
-                    if decisions.is_empty() {
-                        if in_thought {
-                            let _ = tx.send(EngineEvent::ReasoningDelta(piece));
-                        } else {
-                            reason_guard.note_content(&piece);
-                            let _ = tx.send(EngineEvent::ContentDelta(piece));
+                utf8_buf.extend_from_slice(&raw_bytes);
+                let valid_len = match std::str::from_utf8(&utf8_buf) {
+                    Ok(_) => utf8_buf.len(),
+                    Err(e) => e.valid_up_to(),
+                };
+                if valid_len > 0 {
+                    if let Ok(s) = std::str::from_utf8(&utf8_buf[..valid_len]) {
+                        decoded_piece.push_str(s);
+                    }
+                    utf8_buf.drain(..valid_len);
+                }
+            }
+
+            if !decoded_piece.is_empty() {
+                let events = stream_parser.feed(&decoded_piece);
+                let mut tir_decisions = Vec::new();
+                let mut emitted_any_delta = false;
+
+                for ev in events {
+                    match ev {
+                        Inkling2StreamEvent::Reasoning(s) => {
+                            let _ = tx.send(EngineEvent::ReasoningDelta(s));
+                            emitted_any_delta = true;
                         }
-                        if self.active_turns.load(Ordering::Relaxed) <= 1 {
-                            tokio::task::yield_now().await;
+                        Inkling2StreamEvent::Content(s) => {
+                            reason_guard.note_content(&s);
+                            let _ = tx.send(EngineEvent::ContentDelta(s));
+                            emitted_any_delta = true;
                         }
-                    } else {
+                        Inkling2StreamEvent::ToolCall(call) => {
+                            if has_outer_tool_calls {
+                                // Already emitting outer tool calls in this turn: keep parallel calls outer.
+                                tir_decisions.push(TirDispatchDecision::PassThroughToOuter {
+                                    call,
+                                    reason: "parallel outer tool call in active tool turn".to_string(),
+                                });
+                            } else {
+                                tir_decisions.push(tir_fsm.decide(&call));
+                            }
+                        }
+                    }
+                }
+
+                if tir_decisions.is_empty() {
+                    if emitted_any_delta && self.active_turns.load(Ordering::Relaxed) <= 1 {
+                        tokio::task::yield_now().await;
+                    }
+                } else {
+                    let mut pass_outcomes = Vec::new();
+                    let mut inject_text = String::new();
+
+                    for dec in tir_decisions {
+                        match dec {
+                            TirDispatchDecision::InterceptTier0 {
+                                tool_name,
+                                arguments,
+                                summary,
+                            } => {
+                                let t0 = Instant::now();
+                                let res = tier0.execute(&tool_name, &arguments).await;
+                                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                let marker = format_hop_marker(&tool_name, &summary, &res.output, ms, true);
+                                let _ = tx.send(EngineEvent::ReasoningDelta(marker));
+                                inject_text.push_str(&format_inkling2_tool_result(&tool_name, &res.output));
+                                pass_outcomes.push(PassOutcome {
+                                    tool_name,
+                                    summary,
+                                    output: res.output,
+                                    latency_ms: ms,
+                                    is_tier0: true,
+                                    is_error: !res.ok,
+                                });
+                            }
+                            TirDispatchDecision::InterceptTier1 {
+                                tool_name,
+                                worker_method,
+                                worker_params,
+                                summary,
+                            } => {
+                                let t0 = Instant::now();
+                                let (out, is_err) = if let Some(ref wc) = self.worker_client {
+                                    match wc.call(&worker_method, worker_params).await {
+                                        Ok(r) => (r.output, !r.ok),
+                                        Err(e) => (format!("ERROR: tir_worker: {e}"), true),
+                                    }
+                                } else {
+                                    ("ERROR: tir_worker socket not configured".to_string(), true)
+                                };
+                                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                let marker = format_hop_marker(&tool_name, &summary, &out, ms, false);
+                                let _ = tx.send(EngineEvent::ReasoningDelta(marker));
+                                inject_text.push_str(&format_inkling2_tool_result(&tool_name, &out));
+                                pass_outcomes.push(PassOutcome {
+                                    tool_name,
+                                    summary,
+                                    output: out,
+                                    latency_ms: ms,
+                                    is_tier0: false,
+                                    is_error: is_err,
+                                });
+                            }
+                            TirDispatchDecision::ForkThink {
+                                tasks,
+                                max_tokens: fork_max_toks,
+                                summary,
+                            } => {
+                                let t0 = Instant::now();
+                                let branch_budget = fork_max_toks.clamp(16, 128);
+                                let mut summaries = Vec::new();
+                                for (ti, task) in tasks.iter().take(4).enumerate() {
+                                    match self.run_cow_fork_branch(
+                                        slot_id,
+                                        micro_idx,
+                                        &seq_tokens,
+                                        overlay_id,
+                                        task,
+                                        branch_budget,
+                                    ) {
+                                        Ok(ans) => summaries.push(format!("[branch {ti}]: {ans}")),
+                                        Err(e) => summaries.push(format!("[branch {ti} skipped]: {e}")),
+                                    }
+                                }
+                                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                let out = summaries.join("\n");
+                                let marker = format_hop_marker("fork_think", &summary, &out, ms, false);
+                                let _ = tx.send(EngineEvent::ReasoningDelta(marker));
+                                inject_text.push_str(&format_inkling2_tool_result("fork_think", &out));
+                                pass_outcomes.push(PassOutcome {
+                                    tool_name: "fork_think".to_string(),
+                                    summary,
+                                    output: out,
+                                    latency_ms: ms,
+                                    is_tier0: false,
+                                    is_error: false,
+                                });
+                            }
+                            TirDispatchDecision::MotorConsult {
+                                query,
+                                budget_tokens,
+                                summary,
+                            } => {
+                                let t0 = Instant::now();
+                                let (out, is_err) = if let Some(peer) = self.qwen4_peer() {
+                                    match peer.handle_peer_call(&query, budget_tokens, false).await {
+                                        Ok(ans) => (ans, false),
+                                        Err(e) => (format!("ERROR: peer motor_consult failed: {e}"), true),
+                                    }
+                                } else {
+                                    ("ERROR: no peer motor (Qwen4) attached to this Barbatos instance".to_string(), true)
+                                };
+                                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                let marker = format_hop_marker("motor_consult", &summary, &out, ms, false);
+                                let _ = tx.send(EngineEvent::ReasoningDelta(marker));
+                                inject_text.push_str(&format_inkling2_tool_result("motor_consult", &out));
+                                pass_outcomes.push(PassOutcome {
+                                    tool_name: "motor_consult".to_string(),
+                                    summary,
+                                    output: out,
+                                    latency_ms: ms,
+                                    is_tier0: false,
+                                    is_error: is_err,
+                                });
+                            }
+                            TirDispatchDecision::MotorDelegate {
+                                subproblem,
+                                budget_tokens,
+                                summary,
+                            } => {
+                                let t0 = Instant::now();
+                                let (out, is_err) = if let Some(peer) = self.qwen4_peer() {
+                                    match peer.handle_peer_call(&subproblem, budget_tokens, true).await {
+                                        Ok(ans) => (ans, false),
+                                        Err(e) => (format!("ERROR: peer motor_delegate failed: {e}"), true),
+                                    }
+                                } else {
+                                    ("ERROR: no peer motor (Qwen4) attached to this Barbatos instance".to_string(), true)
+                                };
+                                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                let marker = format_hop_marker("motor_delegate", &summary, &out, ms, false);
+                                let _ = tx.send(EngineEvent::ReasoningDelta(marker));
+                                inject_text.push_str(&format_inkling2_tool_result("motor_delegate", &out));
+                                pass_outcomes.push(PassOutcome {
+                                    tool_name: "motor_delegate".to_string(),
+                                    summary,
+                                    output: out,
+                                    latency_ms: ms,
+                                    is_tier0: false,
+                                    is_error: is_err,
+                                });
+                            }
+                            TirDispatchDecision::InterceptTier1Calc {
+                                tool_name,
+                                code,
+                                summary,
+                            } => {
+                                let t0 = Instant::now();
+                                let res = tier0.execute("python_calc", &serde_json::json!({"code": code})).await;
+                                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                let marker = format_hop_marker(&tool_name, &summary, &res.output, ms, false);
+                                let _ = tx.send(EngineEvent::ReasoningDelta(marker));
+                                inject_text.push_str(&format_inkling2_tool_result(&tool_name, &res.output));
+                                pass_outcomes.push(PassOutcome {
+                                    tool_name,
+                                    summary,
+                                    output: res.output,
+                                    latency_ms: ms,
+                                    is_tier0: false,
+                                    is_error: !res.ok,
+                                });
+                            }
+                            TirDispatchDecision::RefusedTier1 { tool_name, reason } => {
+                                let out = format!("POLICY_DENIED: {reason}");
+                                let marker = format_hop_marker(&tool_name, "refused", &out, 0.1, false);
+                                let _ = tx.send(EngineEvent::ReasoningDelta(marker));
+                                inject_text.push_str(&format_inkling2_tool_result(&tool_name, &out));
+                                pass_outcomes.push(PassOutcome {
+                                    tool_name,
+                                    summary: "refused".to_string(),
+                                    output: out,
+                                    latency_ms: 0.1,
+                                    is_tier0: false,
+                                    is_error: true,
+                                });
+                            }
+                            TirDispatchDecision::PassThroughToOuter { call, .. } => {
+                                reason_guard.note_tool_call();
+                                outer_tool_call_seq += 1;
+                                let _ = tx.send(EngineEvent::ToolCall(format_openai_tool_call(
+                                    &call,
+                                    outer_tool_call_seq,
+                                )));
+                                has_outer_tool_calls = true;
+                            }
+                        }
+                    }
+
+                    if !pass_outcomes.is_empty() {
                         pending_verified.clear();
-                        let mut pass_outcomes = Vec::new();
-                        let mut inject_text = String::new();
-                        let mut passed_outer = false;
-
-                        for dec in decisions {
-                            match dec {
-                                TirDispatchDecision::InterceptTier0 {
-                                    tool_name,
-                                    arguments,
-                                    summary,
-                                } => {
-                                    let t0 = Instant::now();
-                                    let res = tier0.execute(&tool_name, &arguments).await;
-                                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                                    let marker = format_hop_marker(&tool_name, &summary, &res.output, ms, true);
-                                    let _ = tx.send(EngineEvent::ReasoningDelta(marker));
-                                    inject_text.push_str(&format_inkling2_tool_result(&tool_name, &res.output));
-                                    pass_outcomes.push(PassOutcome {
-                                        tool_name,
-                                        summary,
-                                        output: res.output,
-                                        latency_ms: ms,
-                                        is_tier0: true,
-                                        is_error: !res.ok,
-                                    });
-                                }
-                                TirDispatchDecision::InterceptTier1 {
-                                    tool_name,
-                                    worker_method,
-                                    worker_params,
-                                    summary,
-                                } => {
-                                    let t0 = Instant::now();
-                                    let (out, is_err) = if let Some(ref wc) = self.worker_client {
-                                        match wc.call(&worker_method, worker_params).await {
-                                            Ok(r) => (r.output, !r.ok),
-                                            Err(e) => (format!("ERROR: tir_worker: {e}"), true),
+                        next_ready_id = None;
+                        utf8_buf.clear();
+                        stream_parser.reset();
+                        let kv_act = tir_fsm.record_pass(&pass_outcomes, tokens_since_snapshot);
+                        let mut rolled_back = false;
+                        match kv_act {
+                            KvAction::Rollback {
+                                tombstone_block,
+                                telemetry_marker,
+                                ..
+                            } => {
+                                if let Some(ref snap) = active_snapshot {
+                                    if self.kv.rollback_slot(slot_id, snap).is_ok() {
+                                        let snap_micro = snap.micro_state_id.as_u32() as usize;
+                                        let mut gpu = self.gpu.lock();
+                                        if snap_micro < gpu.micro_pool.len() && snap_micro != micro_idx {
+                                            let stream = CudaStream::new()?;
+                                            let (src, dst) = if snap_micro < micro_idx {
+                                                let (a, b) = gpu.micro_pool.split_at_mut(micro_idx);
+                                                (&a[snap_micro], &mut b[0])
+                                            } else {
+                                                let (a, b) = gpu.micro_pool.split_at_mut(snap_micro);
+                                                (&b[0], &mut a[micro_idx])
+                                            };
+                                            src.copy_into(dst, &stream)?;
+                                            stream.sync()?;
                                         }
-                                    } else {
-                                        ("ERROR: tir_worker socket not configured".to_string(), true)
-                                    };
-                                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                                    let marker = format_hop_marker(&tool_name, &summary, &out, ms, false);
-                                    let _ = tx.send(EngineEvent::ReasoningDelta(marker));
-                                    inject_text.push_str(&format_inkling2_tool_result(&tool_name, &out));
-                                    pass_outcomes.push(PassOutcome {
-                                        tool_name,
-                                        summary,
-                                        output: out,
-                                        latency_ms: ms,
-                                        is_tier0: false,
-                                        is_error: is_err,
-                                    });
-                                }
-                                TirDispatchDecision::ForkThink {
-                                    tasks,
-                                    max_tokens: fork_max_toks,
-                                    summary,
-                                } => {
-                                    let t0 = Instant::now();
-                                    // True GPU CoW `fork_think`: fork paged KV + clone micro-state and decode each sub-branch!
-                                    let branch_budget = fork_max_toks.clamp(16, 128);
-                                    let mut summaries = Vec::new();
-                                    for (ti, task) in tasks.iter().take(4).enumerate() {
-                                        match self.run_cow_fork_branch(
-                                            slot_id,
-                                            micro_idx,
-                                            &seq_tokens,
-                                            overlay_id,
-                                            task,
-                                            branch_budget,
-                                        ) {
-                                            Ok(ans) => summaries.push(format!("[branch {ti}]: {ans}")),
-                                            Err(e) => summaries.push(format!("[branch {ti} skipped]: {e}")),
+                                        if let Some(df) = gpu.dflash2.as_mut() {
+                                            df.truncate_hi(micro_idx, snap.seq_len);
                                         }
+                                        seq_tokens.truncate(snap.seq_len);
+                                        let _ = tx.send(EngineEvent::ReasoningDelta(telemetry_marker));
+                                        inject_text = format!("{tombstone_block}\n");
+                                        rolled_back = true;
                                     }
-                                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                                    let out = summaries.join("\n");
-                                    let marker = format_hop_marker("fork_think", &summary, &out, ms, false);
-                                    let _ = tx.send(EngineEvent::ReasoningDelta(marker));
-                                    inject_text.push_str(&format_inkling2_tool_result("fork_think", &out));
-                                    pass_outcomes.push(PassOutcome {
-                                        tool_name: "fork_think".to_string(),
-                                        summary,
-                                        output: out,
-                                        latency_ms: ms,
-                                        is_tier0: false,
-                                        is_error: false,
-                                    });
-                                }
-                                TirDispatchDecision::MotorConsult {
-                                    query,
-                                    budget_tokens,
-                                    summary,
-                                } => {
-                                    let t0 = Instant::now();
-                                    let (out, is_err) = if let Some(peer) = self.qwen4_peer() {
-                                        match peer.handle_peer_call(&query, budget_tokens, false).await {
-                                            Ok(ans) => (ans, false),
-                                            Err(e) => (format!("ERROR: peer motor_consult failed: {e}"), true),
-                                        }
-                                    } else {
-                                        ("ERROR: no peer motor (Qwen4) attached to this Barbatos instance".to_string(), true)
-                                    };
-                                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                                    let marker = format_hop_marker("motor_consult", &summary, &out, ms, false);
-                                    let _ = tx.send(EngineEvent::ReasoningDelta(marker));
-                                    inject_text.push_str(&format_inkling2_tool_result("motor_consult", &out));
-                                    pass_outcomes.push(PassOutcome {
-                                        tool_name: "motor_consult".to_string(),
-                                        summary,
-                                        output: out,
-                                        latency_ms: ms,
-                                        is_tier0: false,
-                                        is_error: is_err,
-                                    });
-                                }
-                                TirDispatchDecision::MotorDelegate {
-                                    subproblem,
-                                    budget_tokens,
-                                    summary,
-                                } => {
-                                    let t0 = Instant::now();
-                                    let (out, is_err) = if let Some(peer) = self.qwen4_peer() {
-                                        match peer.handle_peer_call(&subproblem, budget_tokens, true).await {
-                                            Ok(ans) => (ans, false),
-                                            Err(e) => (format!("ERROR: peer motor_delegate failed: {e}"), true),
-                                        }
-                                    } else {
-                                        ("ERROR: no peer motor (Qwen4) attached to this Barbatos instance".to_string(), true)
-                                    };
-                                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                                    let marker = format_hop_marker("motor_delegate", &summary, &out, ms, false);
-                                    let _ = tx.send(EngineEvent::ReasoningDelta(marker));
-                                    inject_text.push_str(&format_inkling2_tool_result("motor_delegate", &out));
-                                    pass_outcomes.push(PassOutcome {
-                                        tool_name: "motor_delegate".to_string(),
-                                        summary,
-                                        output: out,
-                                        latency_ms: ms,
-                                        is_tier0: false,
-                                        is_error: is_err,
-                                    });
-                                }
-                                TirDispatchDecision::InterceptTier1Calc {
-                                    tool_name,
-                                    code,
-                                    summary,
-                                } => {
-                                    let t0 = Instant::now();
-                                    let res = tier0.execute("python_calc", &serde_json::json!({"code": code})).await;
-                                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                                    let marker = format_hop_marker(&tool_name, &summary, &res.output, ms, false);
-                                    let _ = tx.send(EngineEvent::ReasoningDelta(marker));
-                                    inject_text.push_str(&format_inkling2_tool_result(&tool_name, &res.output));
-                                    pass_outcomes.push(PassOutcome {
-                                        tool_name,
-                                        summary,
-                                        output: res.output,
-                                        latency_ms: ms,
-                                        is_tier0: false,
-                                        is_error: !res.ok,
-                                    });
-                                }
-                                TirDispatchDecision::RefusedTier1 { tool_name, reason } => {
-                                    let out = format!("POLICY_DENIED: {reason}");
-                                    let marker = format_hop_marker(&tool_name, "refused", &out, 0.1, false);
-                                    let _ = tx.send(EngineEvent::ReasoningDelta(marker));
-                                    inject_text.push_str(&format_inkling2_tool_result(&tool_name, &out));
-                                    pass_outcomes.push(PassOutcome {
-                                        tool_name,
-                                        summary: "refused".to_string(),
-                                        output: out,
-                                        latency_ms: 0.1,
-                                        is_tier0: false,
-                                        is_error: true,
-                                    });
-                                }
-                                TirDispatchDecision::PassThroughToOuter { call, .. } => {
-                                    reason_guard.note_tool_call();
-                                    let _ = tx.send(EngineEvent::ToolCall(format_openai_tool_call(&call)));
-                                    finish_reason = "tool_calls".to_string();
-                                    passed_outer = true;
                                 }
                             }
+                            KvAction::Fold {
+                                telemetry_marker,
+                                ..
+                            } => {
+                                let pages = self.kv.slot_pages(slot_id).unwrap_or_default();
+                                if pages.len() > 4 {
+                                    let _ = self.kv.fold_slot_range(
+                                        slot_id,
+                                        0..pages.len() - 2,
+                                        PageEncoding::LoopAnchorShared,
+                                    );
+                                }
+                                let _ = tx.send(EngineEvent::ReasoningDelta(telemetry_marker));
+                            }
+                            KvAction::None => {}
                         }
 
-                        if passed_outer {
-                            break;
-                        }
-
-                        if !pass_outcomes.is_empty() {
-                            let kv_act = tir_fsm.record_pass(&pass_outcomes, tokens_since_snapshot);
-                            match kv_act {
-                                KvAction::Rollback {
-                                    tombstone_block,
-                                    telemetry_marker,
-                                    ..
-                                } => {
-                                    if let Some(ref snap) = active_snapshot {
-                                        if self.kv.rollback_slot(slot_id, snap).is_ok() {
-                                            let snap_micro = snap.micro_state_id.as_u32() as usize;
-                                            let mut gpu = self.gpu.lock();
-                                            if snap_micro < gpu.micro_pool.len() && snap_micro != micro_idx {
-                                                let stream = CudaStream::new()?;
-                                                let (src, dst) = if snap_micro < micro_idx {
-                                                    let (a, b) = gpu.micro_pool.split_at_mut(micro_idx);
-                                                    (&a[snap_micro], &mut b[0])
-                                                } else {
-                                                    let (a, b) = gpu.micro_pool.split_at_mut(snap_micro);
-                                                    (&b[0], &mut a[micro_idx])
-                                                };
-                                                src.copy_into(dst, &stream)?;
-                                                stream.sync()?;
-                                            }
-                                            if let Some(df) = gpu.dflash2.as_mut() {
-                                                df.truncate_hi(micro_idx, snap.seq_len);
-                                            }
-                                            seq_tokens.truncate(snap.seq_len);
-                                            let _ = tx.send(EngineEvent::ReasoningDelta(telemetry_marker));
-                                            inject_text = format!("{tombstone_block}\n");
-                                        }
-                                    }
-                                }
-                                KvAction::Fold {
-                                    telemetry_marker,
-                                    ..
-                                } => {
-                                    let pages = self.kv.slot_pages(slot_id).unwrap_or_default();
-                                    if pages.len() > 4 {
-                                        let _ = self.kv.fold_slot_range(
-                                            slot_id,
-                                            0..pages.len() - 2,
-                                            PageEncoding::LoopAnchorShared,
-                                        );
-                                    }
-                                    let _ = tx.send(EngineEvent::ReasoningDelta(telemetry_marker));
-                                }
-                                KvAction::None => {}
+                        if !inject_text.is_empty() {
+                            let mut inj_ids = Vec::new();
+                            if !from_pending && !rolled_back {
+                                inj_ids.push(next_id);
                             }
-
-                            if !inject_text.is_empty() {
-                                let inj_ids = self.tokenizer.encode(&inject_text, true);
-                                let pos0 = seq_tokens.len();
-                                let _ = self.kv.append_tokens(slot_id, &inj_ids)?;
-                                seq_tokens.extend_from_slice(&inj_ids);
-                                let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
-                                {
-                                    let mut gpu = self.gpu.lock();
-                                    let r2 = pids.clone();
-                                    let GpuRuntime {
-                                        ref mut exec,
-                                        ref mut arena,
-                                        ref mut micro_pool,
-                                        ref overlay_dev_tables,
-                                        ref mut dflash2,
-                                        ..
-                                    } = *gpu;
-                                    let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
-                                        .get(&overlay_id)
-                                        .map(|v| v.iter().collect());
-                                    let logits = exec
-                                        .forward_chunk(
-                                            &inj_ids,
-                                            pos0,
-                                            &mut micro_pool[micro_idx],
-                                            arena,
-                                            &pids,
-                                            &r2,
-                                            &pencs,
-                                            ov_refs.as_deref(),
-                                            req.loop_mode,
-                                            true,
-                                            dflash2.as_mut().map(|df| (df, micro_idx)),
-                                        )?
-                                        .unwrap();
-                                    if greedy {
-                                        next_ready_id = Some(sample_token(&logits, 0.0));
-                                    } else {
-                                        cur_logits = Some(logits);
-                                    }
+                            inj_ids.extend_from_slice(&self.tokenizer.encode(&inject_text, true));
+                            let pos0 = seq_tokens.len();
+                            let _ = self.kv.append_tokens(slot_id, &inj_ids)?;
+                            seq_tokens.extend_from_slice(&inj_ids);
+                            let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
+                            {
+                                let mut gpu = self.gpu.lock();
+                                let r2 = pids.clone();
+                                let GpuRuntime {
+                                    ref mut exec,
+                                    ref mut arena,
+                                    ref mut micro_pool,
+                                    ref overlay_dev_tables,
+                                    ref mut dflash2,
+                                    ..
+                                } = *gpu;
+                                let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
+                                    .get(&overlay_id)
+                                    .map(|v| v.iter().collect());
+                                let logits = exec
+                                    .forward_chunk(
+                                        &inj_ids,
+                                        pos0,
+                                        &mut micro_pool[micro_idx],
+                                        arena,
+                                        &pids,
+                                        &r2,
+                                        &pencs,
+                                        ov_refs.as_deref(),
+                                        req.loop_mode,
+                                        true,
+                                        dflash2.as_mut().map(|df| (df, micro_idx)),
+                                    )?
+                                    .unwrap();
+                                if greedy {
+                                    next_ready_id = Some(sample_token(&logits, 0.0));
+                                } else {
+                                    cur_logits = Some(logits);
                                 }
-                                if let Some(old_snap) = active_snapshot.take() {
-                                    let _ = self.kv.release_snapshot(old_snap);
-                                }
-                                active_snapshot = self.kv.snapshot_slot(slot_id).ok();
-                                tokens_since_snapshot = 0;
-                                continue;
                             }
+                            if let Some(old_snap) = active_snapshot.take() {
+                                let _ = self.kv.release_snapshot(old_snap);
+                            }
+                            active_snapshot = self.kv.snapshot_slot(slot_id).ok();
+                            tokens_since_snapshot = 0;
+                            continue;
                         }
                     }
                 }
             }
 
             // Check reasoning cycle / budget guard when safely aligned at a non-speculative boundary.
-            if in_thought && Some(next_id) != thought_tok {
-                let guard_act = reason_guard.on_reasoning_token(next_id, pending_verified.is_empty());
+            if stream_parser.in_thought() && Some(next_id) != thought_tok {
+                let guard_act =
+                    reason_guard.on_reasoning_token(next_id, !from_pending && pending_verified.is_empty());
                 if !matches!(guard_act, ReasoningGuardAction::None) {
                     let (inj_text, log_label, detail) = match guard_act {
                         ReasoningGuardAction::WrapToModelHeader { reason, detail } => (
@@ -2317,8 +2439,12 @@ impl BarbatosEngine {
                         reasoning_tokens = reason_guard.reasoning_tokens,
                         "barbatos: forcing wrap out of reasoning"
                     );
-                    in_thought = false;
                     next_ready_id = None;
+                    for ev in stream_parser.feed(inj_text) {
+                        if let Inkling2StreamEvent::Reasoning(s) = ev {
+                            let _ = tx.send(EngineEvent::ReasoningDelta(s));
+                        }
+                    }
                     let pos0 = seq_tokens.len();
                     let _ = self.kv.append_tokens(slot_id, &inj_ids)?;
                     seq_tokens.extend_from_slice(&inj_ids);
@@ -2334,6 +2460,7 @@ impl BarbatosEngine {
                             ref mut dflash2,
                             ..
                         } = *gpu;
+                        self.sync_kv_cow_copies(arena, &exec.stream)?;
                         let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
                             .get(&overlay_id)
                             .map(|v| v.iter().collect());
@@ -2394,7 +2521,7 @@ impl BarbatosEngine {
                 seq_tokens.push(next_id);
                 for d_tok in rep.accepted_drafts {
                     pending_verified.push_back(d_tok);
-                    if Some(d_tok) != end_sample_tok && Some(d_tok) != end_msg_tok {
+                    if Some(d_tok) != end_sample_tok && Some(d_tok) != eot_tok {
                         seq_tokens.push(d_tok);
                     }
                 }
@@ -2448,6 +2575,7 @@ impl BarbatosEngine {
                             ref dflash2,
                             ..
                         } = *gpu;
+                        self.sync_kv_cow_copies(arena, &exec.stream)?;
                         let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
                             .get(&overlay_id)
                             .map(|v| v.iter().collect());
@@ -2466,17 +2594,22 @@ impl BarbatosEngine {
                         )
                     })?;
 
-                    // Commit anchor `next_id` + all matching non-stop draft tokens (preserves exact warm prefix cache!)
+                    // Commit anchor `next_id` + all matching draft tokens.
+                    // Commit `<|end_message|>` and pause spec window right after it so TIR injection
+                    // never collides with post-tag draft tokens; never commit past turn-ending EOS.
                     let mut accepted = 0usize;
                     let mut matched_total = 0usize;
                     for (i, &d_tok) in draft.iter().enumerate() {
                         if verified[i] == d_tok {
                             pending_verified.push_back(d_tok);
                             matched_total += 1;
-                            if Some(d_tok) == end_sample_tok || Some(d_tok) == end_msg_tok {
+                            if Some(d_tok) == end_sample_tok || Some(d_tok) == eot_tok {
                                 break;
                             }
                             accepted += 1;
+                            if Some(d_tok) == end_msg_tok {
+                                break;
+                            }
                         } else {
                             break;
                         }
@@ -2516,6 +2649,7 @@ impl BarbatosEngine {
                             ref mut dflash2,
                             ..
                         } = *gpu;
+                        self.sync_kv_cow_copies(arena, &exec.stream)?;
                         let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
                             .get(&overlay_id)
                             .map(|v| v.iter().collect());
@@ -2539,6 +2673,38 @@ impl BarbatosEngine {
 
             // Cold-page ResidualQuant compaction runs asynchronously after `EngineEvent::Done` so it
             // never stalls mid-decode streaming throughput on cold long prompts!
+        }
+
+        // Flush any buffered bytes/events if the loop terminated by `max_steps` rather than EOS.
+        {
+            let mut tail_events = Vec::new();
+            if !utf8_buf.is_empty() {
+                let rem = String::from_utf8_lossy(&utf8_buf).into_owned();
+                utf8_buf.clear();
+                tail_events.extend(stream_parser.feed(&rem));
+            }
+            tail_events.extend(stream_parser.finish());
+            for ev in tail_events {
+                match ev {
+                    Inkling2StreamEvent::Reasoning(s) => {
+                        let _ = tx.send(EngineEvent::ReasoningDelta(s));
+                    }
+                    Inkling2StreamEvent::Content(s) => {
+                        let _ = tx.send(EngineEvent::ContentDelta(s));
+                    }
+                    Inkling2StreamEvent::ToolCall(call) => {
+                        outer_tool_call_seq += 1;
+                        let _ = tx.send(EngineEvent::ToolCall(format_openai_tool_call(
+                            &call,
+                            outer_tool_call_seq,
+                        )));
+                        has_outer_tool_calls = true;
+                    }
+                }
+            }
+            if has_outer_tool_calls && finish_reason == "stop" {
+                finish_reason = "tool_calls".to_string();
+            }
         }
 
         if let Some(snap) = active_snapshot.take() {
@@ -2679,6 +2845,7 @@ impl BarbatosEngine {
                     ref overlay_dev_tables,
                     ..
                 } = *gpu;
+                self.sync_kv_cow_copies(arena, &exec.stream)?;
                 let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
                     .get(&overlay_id)
                     .map(|v| v.iter().collect());
@@ -2723,6 +2890,7 @@ impl BarbatosEngine {
                     ref overlay_dev_tables,
                     ..
                 } = *gpu;
+                self.sync_kv_cow_copies(arena, &exec.stream)?;
                 let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
                     .get(&overlay_id)
                     .map(|v| v.iter().collect());
@@ -2745,6 +2913,14 @@ impl BarbatosEngine {
 
         let _ = self.kv.free_slot(child_slot_id);
         res
+    }
+
+    fn sync_kv_cow_copies(&self, arena: &mut PagedKvArenaGpu, stream: &CudaStream) -> Result<()> {
+        let copies = self.kv.drain_pending_gpu_copies();
+        for (src_slot, dst_slot) in copies {
+            arena.copy_fp8_page_d2d_async(src_slot, dst_slot, stream)?;
+        }
+        Ok(())
     }
 
     fn compact_cold_pages_for_slot(&self, slot_id: u64) -> Result<usize> {
@@ -2790,9 +2966,12 @@ impl BarbatosEngine {
     }
 }
 
-fn format_openai_tool_call(call: &ToolCall) -> Value {
+static TOOL_CALL_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn format_openai_tool_call(call: &ToolCall, seq: usize) -> Value {
+    let uid = TOOL_CALL_ID_SEQ.fetch_add(1, Ordering::Relaxed);
     serde_json::json!({
-        "id": format!("call_{}", &call.name),
+        "id": format!("call_{uid:x}_{seq}"),
         "type": "function",
         "function": {
             "name": call.name,

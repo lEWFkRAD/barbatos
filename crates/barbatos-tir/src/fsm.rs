@@ -23,10 +23,15 @@ use crate::tier0::extract_calc_arg;
 /// Inkling-2 special tokens recognized by the streaming tool-call detector.
 pub const TAG_CONTENT_TOOL_CALL: &str = "<|content_tool_call|>";
 pub const TAG_CONTENT_INVOKE_TOOL_JSON: &str = "<|content_invoke_tool_json|>";
+pub const TAG_CONTENT_INVOKE_TOOL_TEXT: &str = "<|content_invoke_tool_text|>";
+pub const TAG_CONTENT_TOOL_ERROR: &str = "<|content_tool_error|>";
+pub const TAG_CONTENT_THINKING: &str = "<|content_thinking|>";
+pub const TAG_CONTENT_THOUGHT_LEGACY: &str = "<|content_thought|>";
 pub const TAG_MESSAGE_MODEL: &str = "<|message_model|>";
 pub const TAG_MESSAGE_TOOL: &str = "<|message_tool|>";
 pub const TAG_CONTENT_TEXT: &str = "<|content_text|>";
 pub const TAG_END_MESSAGE: &str = "<|end_message|>";
+pub const TAG_END_SAMPLING: &str = "<|content_model_end_sampling|>";
 
 /// Tier-0 stateless/public tool names.
 pub const TIER0_TOOL_NAMES: &[&str] = &[
@@ -1459,6 +1464,594 @@ fn sanitize_inline(s: &str, max_chars: usize) -> String {
 
 fn estimate_tokens(text: &str) -> usize {
     text.len().div_ceil(4)
+}
+
+// ---------------------------------------------------------------------------
+// Inkling-2 Native Block Stream Parser (Basalt-parity zero-leak streaming FSM)
+// ---------------------------------------------------------------------------
+
+/// Events emitted incrementally by `Inkling2StreamParser`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Inkling2StreamEvent {
+    Reasoning(String),
+    Content(String),
+    ToolCall(ToolCall),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Inkling2ParseState {
+    /// Outside any `<|message_model|>...<|end_message|>` block.
+    Between,
+    /// Immediately after `<|message_model|>`; classifying the block type or tool name.
+    AfterHeader,
+    /// Inside `<|content_thinking|>...<|end_message|>`.
+    Reasoning,
+    /// Inside `<|content_text|>...<|end_message|>`.
+    Content,
+    /// Reading `NAME` between `<|message_model|>` and `<|content_invoke_tool_json|>`.
+    Name,
+    /// Reading JSON payload after `<|content_invoke_tool_json|>` or `<|content_tool_call|>`.
+    Call { header_name: Option<String> },
+}
+
+/// Incremental zero-leak parser for Inkling-2's native block wire format:
+///
+/// - `<|message_model|><|content_thinking|>...<|end_message|>` -> `Reasoning`
+/// - `<|message_model|><|content_text|>...<|end_message|>` -> `Content`
+/// - `<|message_model|>NAME<|content_invoke_tool_json|>{"name":NAME,"args":{...}}<|end_message|>` -> `ToolCall`
+/// - Legacy `<|content_tool_call|>...<|end_message|>` -> `ToolCall`
+///
+/// Holds back partial markers across arbitrary byte/token chunk boundaries so structural
+/// tags, tool names, and JSON payloads never leak into `Content`.
+#[derive(Debug, Clone)]
+pub struct Inkling2StreamParser {
+    state: Inkling2ParseState,
+    buf: String,
+    call_buf: String,
+}
+
+impl Default for Inkling2StreamParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Inkling2StreamParser {
+    pub fn new() -> Self {
+        Self {
+            state: Inkling2ParseState::Between,
+            buf: String::new(),
+            call_buf: String::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.state = Inkling2ParseState::Between;
+        self.buf.clear();
+        self.call_buf.clear();
+    }
+
+    pub fn in_thought(&self) -> bool {
+        self.state == Inkling2ParseState::Reasoning
+    }
+
+    pub fn in_tool_call(&self) -> bool {
+        matches!(
+            self.state,
+            Inkling2ParseState::Name | Inkling2ParseState::Call { .. }
+        )
+    }
+
+    /// Feed a newly decoded UTF-8 piece (which may contain special tokens or partial markers).
+    pub fn feed(&mut self, delta: &str) -> Vec<Inkling2StreamEvent> {
+        let mut out = Vec::new();
+        if delta.is_empty() {
+            return out;
+        }
+        self.buf.push_str(delta);
+        while self.step(&mut out) {}
+        out
+    }
+
+    /// Flush any buffered text/tool call at end-of-turn (`<|content_model_end_sampling|>` or `max_tokens`).
+    pub fn finish(&mut self) -> Vec<Inkling2StreamEvent> {
+        let mut out = Vec::new();
+        // Run any complete transitions first
+        while self.step(&mut out) {}
+
+        let state = std::mem::replace(&mut self.state, Inkling2ParseState::Between);
+        let rem = std::mem::take(&mut self.buf);
+        let mut call_rem = std::mem::take(&mut self.call_buf);
+
+        match state {
+            Inkling2ParseState::Call { header_name } => {
+                call_rem.push_str(&rem);
+                // If complete valid JSON arrived without trailing `<|end_message|>`, emit it;
+                // if truncated mid-JSON (e.g. max_tokens), drop it cleanly without leaking raw JSON.
+                if let Some(tc) = parse_tool_call_payload(header_name.as_deref(), &call_rem) {
+                    out.push(Inkling2StreamEvent::ToolCall(tc));
+                }
+            }
+            Inkling2ParseState::Name => {
+                let clean = strip_trailing_partial_marker(&rem);
+                if !clean.trim().is_empty() {
+                    out.push(Inkling2StreamEvent::Content(clean.to_string()));
+                }
+            }
+            Inkling2ParseState::Reasoning => {
+                let clean = strip_trailing_partial_marker(&rem);
+                if !clean.is_empty() {
+                    out.push(Inkling2StreamEvent::Reasoning(clean.to_string()));
+                }
+            }
+            Inkling2ParseState::Content => {
+                let clean = strip_trailing_partial_marker(&rem);
+                if !clean.is_empty() {
+                    out.push(Inkling2StreamEvent::Content(clean.to_string()));
+                }
+            }
+            Inkling2ParseState::Between | Inkling2ParseState::AfterHeader => {
+                let trimmed = rem.strip_prefix(TAG_MESSAGE_MODEL).unwrap_or(&rem);
+                let clean = strip_trailing_partial_marker(trimmed);
+                if !clean.is_empty() {
+                    out.push(Inkling2StreamEvent::Content(clean.to_string()));
+                }
+            }
+        }
+        out
+    }
+
+    fn step(&mut self, out: &mut Vec<Inkling2StreamEvent>) -> bool {
+        match self.state.clone() {
+            Inkling2ParseState::Between => self.step_between(out),
+            Inkling2ParseState::AfterHeader => self.step_after_header(),
+            Inkling2ParseState::Reasoning => self.step_text(out, true),
+            Inkling2ParseState::Content => self.step_text(out, false),
+            Inkling2ParseState::Name => self.step_name(out),
+            Inkling2ParseState::Call { header_name } => self.step_call(header_name, out),
+        }
+    }
+
+    fn step_between(&mut self, out: &mut Vec<Inkling2StreamEvent>) -> bool {
+        if self.buf.is_empty() {
+            return false;
+        }
+        // Ignore stray end-of-turn / end-message tokens between blocks
+        for skip_tag in [TAG_END_MESSAGE, TAG_END_SAMPLING] {
+            if self.buf.starts_with(skip_tag) {
+                self.buf.drain(..skip_tag.len());
+                return !self.buf.is_empty();
+            }
+        }
+        if self.buf.starts_with(TAG_MESSAGE_MODEL) {
+            self.buf.drain(..TAG_MESSAGE_MODEL.len());
+            self.state = Inkling2ParseState::AfterHeader;
+            return !self.buf.is_empty();
+        }
+        // Check if buf is currently a strict prefix of a structural tag
+        let between_tags = [
+            TAG_MESSAGE_MODEL,
+            TAG_CONTENT_INVOKE_TOOL_JSON,
+            TAG_CONTENT_TOOL_CALL,
+            TAG_END_MESSAGE,
+            TAG_END_SAMPLING,
+        ];
+        if between_tags.iter().any(|t| t.starts_with(self.buf.as_str())) {
+            return false;
+        }
+
+        // Find earliest structural marker anywhere in `self.buf`
+        let pos_hdr = self.buf.find(TAG_MESSAGE_MODEL);
+        let pos_inv = self.buf.find(TAG_CONTENT_INVOKE_TOOL_JSON);
+        let pos_leg = self.buf.find(TAG_CONTENT_TOOL_CALL);
+        let earliest = [
+            pos_hdr.map(|p| (p, 0u8)),
+            pos_inv.map(|p| (p, 1u8)),
+            pos_leg.map(|p| (p, 2u8)),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|&(p, _)| p);
+
+        if let Some((pos, kind)) = earliest {
+            match kind {
+                0 => {
+                    if pos > 0 {
+                        let stray = self.buf[..pos].to_string();
+                        out.push(Inkling2StreamEvent::Content(stray));
+                    }
+                    self.buf.drain(..pos + TAG_MESSAGE_MODEL.len());
+                    self.state = Inkling2ParseState::AfterHeader;
+                    return true;
+                }
+                1 => {
+                    // Defensive fallback: `<|content_invoke_tool_json|>` without preceding `<|message_model|>`
+                    let (before, header_name) = split_trailing_tool_ident(&self.buf[..pos]);
+                    if !before.is_empty() {
+                        out.push(Inkling2StreamEvent::Content(before.to_string()));
+                    }
+                    self.buf.drain(..pos + TAG_CONTENT_INVOKE_TOOL_JSON.len());
+                    self.call_buf.clear();
+                    self.state = Inkling2ParseState::Call { header_name };
+                    return true;
+                }
+                _ => {
+                    if pos > 0 {
+                        let stray = self.buf[..pos].to_string();
+                        out.push(Inkling2StreamEvent::Content(stray));
+                    }
+                    self.buf.drain(..pos + TAG_CONTENT_TOOL_CALL.len());
+                    self.call_buf.clear();
+                    self.state = Inkling2ParseState::Call { header_name: None };
+                    return true;
+                }
+            }
+        }
+
+        // If the buffer looks like a short bare tool name (no whitespace, <= 64 chars) and we haven't
+        // seen a header yet, hold it briefly only if a `<|` partial suffix is present; otherwise
+        // match Basalt `_between`: emit stray non-header text while holding back partial tags.
+        let keep = hold_back_len(&self.buf, &between_tags);
+        if self.buf.len() > keep {
+            let mut emit_len = self.buf.len() - keep;
+            while emit_len > 0 && !self.buf.is_char_boundary(emit_len) {
+                emit_len -= 1;
+            }
+            if emit_len > 0 {
+                let text = self.buf[..emit_len].to_string();
+                self.buf.drain(..emit_len);
+                out.push(Inkling2StreamEvent::Content(text));
+            }
+        }
+        false
+    }
+
+    fn step_after_header(&mut self) -> bool {
+        if self.buf.is_empty() {
+            return false;
+        }
+        let open_tags: [(&str, Inkling2ParseState); 7] = [
+            (TAG_CONTENT_THINKING, Inkling2ParseState::Reasoning),
+            (TAG_CONTENT_THOUGHT_LEGACY, Inkling2ParseState::Reasoning),
+            (TAG_CONTENT_TEXT, Inkling2ParseState::Content),
+            (TAG_CONTENT_TOOL_ERROR, Inkling2ParseState::Content),
+            (TAG_CONTENT_INVOKE_TOOL_TEXT, Inkling2ParseState::Content),
+            (
+                TAG_CONTENT_INVOKE_TOOL_JSON,
+                Inkling2ParseState::Call { header_name: None },
+            ),
+            (
+                TAG_CONTENT_TOOL_CALL,
+                Inkling2ParseState::Call { header_name: None },
+            ),
+        ];
+        for (tag, next_state) in &open_tags {
+            if self.buf.starts_with(tag) {
+                self.buf.drain(..tag.len());
+                self.call_buf.clear();
+                self.state = next_state.clone();
+                return !self.buf.is_empty();
+            }
+            if tag.starts_with(self.buf.as_str()) {
+                return false;
+            }
+        }
+        if self.buf.starts_with(TAG_END_MESSAGE) {
+            self.buf.drain(..TAG_END_MESSAGE.len());
+            self.state = Inkling2ParseState::Between;
+            return !self.buf.is_empty();
+        }
+        if TAG_END_MESSAGE.starts_with(self.buf.as_str())
+            || TAG_END_SAMPLING.starts_with(self.buf.as_str())
+        {
+            return false;
+        }
+        if self.buf.starts_with("<|") {
+            // Unknown special tag after `<|message_model|>`: treat as content (matches Basalt)
+            self.state = Inkling2ParseState::Content;
+            return true;
+        }
+        // Otherwise this is `NAME<|content_invoke_tool_json|>...`
+        self.state = Inkling2ParseState::Name;
+        true
+    }
+
+    fn step_text(&mut self, out: &mut Vec<Inkling2StreamEvent>, is_reasoning: bool) -> bool {
+        if self.buf.is_empty() {
+            return false;
+        }
+        let pos_end = self.buf.find(TAG_END_MESSAGE);
+        let pos_inv = self.buf.find(TAG_CONTENT_INVOKE_TOOL_JSON);
+        let pos_leg = self.buf.find(TAG_CONTENT_TOOL_CALL);
+        let pos_hdr = self.buf.find(TAG_MESSAGE_MODEL);
+
+        let earliest = [
+            pos_end.map(|p| (p, 0u8)),
+            pos_inv.map(|p| (p, 1u8)),
+            pos_leg.map(|p| (p, 2u8)),
+            pos_hdr.map(|p| (p, 3u8)),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|&(p, _)| p);
+
+        let emit = |out: &mut Vec<Inkling2StreamEvent>, s: String| {
+            if !s.is_empty() {
+                if is_reasoning {
+                    out.push(Inkling2StreamEvent::Reasoning(s));
+                } else {
+                    out.push(Inkling2StreamEvent::Content(s));
+                }
+            }
+        };
+
+        if let Some((pos, kind)) = earliest {
+            match kind {
+                0 => {
+                    emit(out, self.buf[..pos].to_string());
+                    self.buf.drain(..pos + TAG_END_MESSAGE.len());
+                    self.state = Inkling2ParseState::Between;
+                    return !self.buf.is_empty();
+                }
+                1 => {
+                    let (before, header_name) = split_trailing_tool_ident(&self.buf[..pos]);
+                    emit(out, before.to_string());
+                    self.buf.drain(..pos + TAG_CONTENT_INVOKE_TOOL_JSON.len());
+                    self.call_buf.clear();
+                    self.state = Inkling2ParseState::Call { header_name };
+                    return true;
+                }
+                2 => {
+                    emit(out, self.buf[..pos].to_string());
+                    self.buf.drain(..pos + TAG_CONTENT_TOOL_CALL.len());
+                    self.call_buf.clear();
+                    self.state = Inkling2ParseState::Call { header_name: None };
+                    return true;
+                }
+                _ => {
+                    // Model opened a new `<|message_model|>` block without `<|end_message|>`
+                    emit(out, self.buf[..pos].to_string());
+                    self.buf.drain(..pos + TAG_MESSAGE_MODEL.len());
+                    self.state = Inkling2ParseState::AfterHeader;
+                    return !self.buf.is_empty();
+                }
+            }
+        }
+
+        let keep = hold_back_len(
+            &self.buf,
+            &[
+                TAG_END_MESSAGE,
+                TAG_CONTENT_INVOKE_TOOL_JSON,
+                TAG_CONTENT_TOOL_CALL,
+                TAG_MESSAGE_MODEL,
+            ],
+        );
+        if self.buf.len() > keep {
+            let mut emit_len = self.buf.len() - keep;
+            while emit_len > 0 && !self.buf.is_char_boundary(emit_len) {
+                emit_len -= 1;
+            }
+            if emit_len > 0 {
+                let text = self.buf[..emit_len].to_string();
+                self.buf.drain(..emit_len);
+                emit(out, text);
+            }
+        }
+        false
+    }
+
+    fn step_name(&mut self, out: &mut Vec<Inkling2StreamEvent>) -> bool {
+        if let Some(at) = self.buf.find(TAG_CONTENT_INVOKE_TOOL_JSON) {
+            let name = self.buf[..at].trim().to_string();
+            let header_name = if name.is_empty() { None } else { Some(name) };
+            self.buf.drain(..at + TAG_CONTENT_INVOKE_TOOL_JSON.len());
+            self.call_buf.clear();
+            self.state = Inkling2ParseState::Call { header_name };
+            return !self.buf.is_empty();
+        }
+        if let Some(at) = self.buf.find(TAG_CONTENT_TOOL_CALL) {
+            let name = self.buf[..at].trim().to_string();
+            let header_name = if name.is_empty() { None } else { Some(name) };
+            self.buf.drain(..at + TAG_CONTENT_TOOL_CALL.len());
+            self.call_buf.clear();
+            self.state = Inkling2ParseState::Call { header_name };
+            return !self.buf.is_empty();
+        }
+        if let Some(end) = self.buf.find(TAG_END_MESSAGE) {
+            // A name with no call marker: emit as content (matches Basalt `_name`)
+            let text = self.buf[..end].to_string();
+            self.buf.drain(..end + TAG_END_MESSAGE.len());
+            if !text.is_empty() {
+                out.push(Inkling2StreamEvent::Content(text));
+            }
+            self.state = Inkling2ParseState::Between;
+            return !self.buf.is_empty();
+        }
+        // Defensive cap: if a block after `<|message_model|>` contains newlines or > 128 bytes
+        // without `<|content_invoke_tool_json|>`, it's not a tool name — fall back to Content.
+        if self.buf.len() > 128 || self.buf.contains('\n') {
+            self.state = Inkling2ParseState::Content;
+            return true;
+        }
+        false
+    }
+
+    fn step_call(
+        &mut self,
+        header_name: Option<String>,
+        out: &mut Vec<Inkling2StreamEvent>,
+    ) -> bool {
+        if let Some(end_pos) = self.buf.find(TAG_END_MESSAGE) {
+            self.call_buf.push_str(&self.buf[..end_pos]);
+            self.buf.drain(..end_pos + TAG_END_MESSAGE.len());
+            if let Some(tc) = parse_tool_call_payload(header_name.as_deref(), &self.call_buf) {
+                out.push(Inkling2StreamEvent::ToolCall(tc));
+            }
+            self.call_buf.clear();
+            self.state = Inkling2ParseState::Between;
+            return !self.buf.is_empty();
+        }
+        if let Some(hdr_pos) = self.buf.find(TAG_MESSAGE_MODEL) {
+            // Defensive: next block opened without `<|end_message|>`
+            self.call_buf.push_str(&self.buf[..hdr_pos]);
+            self.buf.drain(..hdr_pos + TAG_MESSAGE_MODEL.len());
+            if let Some(tc) = parse_tool_call_payload(header_name.as_deref(), &self.call_buf) {
+                out.push(Inkling2StreamEvent::ToolCall(tc));
+            }
+            self.call_buf.clear();
+            self.state = Inkling2ParseState::AfterHeader;
+            return !self.buf.is_empty();
+        }
+        let keep = hold_back_len(&self.buf, &[TAG_END_MESSAGE, TAG_MESSAGE_MODEL]);
+        if self.buf.len() > keep {
+            let mut move_len = self.buf.len() - keep;
+            while move_len > 0 && !self.buf.is_char_boundary(move_len) {
+                move_len -= 1;
+            }
+            self.call_buf.push_str(&self.buf[..move_len]);
+            self.buf.drain(..move_len);
+        }
+        false
+    }
+}
+
+fn split_trailing_tool_ident(prefix: &str) -> (&str, Option<String>) {
+    let trimmed_end = prefix.trim_end();
+    let ident_start = trimmed_end
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let candidate = &trimmed_end[ident_start..];
+    if !candidate.is_empty() && candidate.len() <= 64 {
+        (&prefix[..ident_start], Some(candidate.to_string()))
+    } else {
+        (prefix, None)
+    }
+}
+
+fn strip_trailing_partial_marker(s: &str) -> &str {
+    let keep = hold_back_len(
+        s,
+        &[
+            TAG_MESSAGE_MODEL,
+            TAG_CONTENT_THINKING,
+            TAG_CONTENT_THOUGHT_LEGACY,
+            TAG_CONTENT_TEXT,
+            TAG_CONTENT_INVOKE_TOOL_JSON,
+            TAG_CONTENT_TOOL_CALL,
+            TAG_END_MESSAGE,
+            TAG_END_SAMPLING,
+        ],
+    );
+    if keep > 0 && s.is_char_boundary(s.len() - keep) {
+        &s[..s.len() - keep]
+    } else {
+        s
+    }
+}
+
+#[cfg(test)]
+mod inkling2_stream_parser_tests {
+    use super::*;
+
+    fn collect_all(raw: &str, chunk_size: usize) -> (String, String, Vec<ToolCall>) {
+        let mut p = Inkling2StreamParser::new();
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut calls = Vec::new();
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let mut j = (i + chunk_size).min(bytes.len());
+            while j < bytes.len() && !raw.is_char_boundary(j) {
+                j += 1;
+            }
+            for ev in p.feed(&raw[i..j]) {
+                match ev {
+                    Inkling2StreamEvent::Reasoning(s) => reasoning.push_str(&s),
+                    Inkling2StreamEvent::Content(s) => content.push_str(&s),
+                    Inkling2StreamEvent::ToolCall(tc) => calls.push(tc),
+                }
+            }
+            i = j;
+        }
+        for ev in p.finish() {
+            match ev {
+                Inkling2StreamEvent::Reasoning(s) => reasoning.push_str(&s),
+                Inkling2StreamEvent::Content(s) => content.push_str(&s),
+                Inkling2StreamEvent::ToolCall(tc) => calls.push(tc),
+            }
+        }
+        (reasoning, content, calls)
+    }
+
+    #[test]
+    fn parses_native_tool_call_across_all_chunk_sizes_without_leaking_content() {
+        let raw = concat!(
+            "<|message_model|><|content_thinking|>Need to inspect config.<|end_message|>",
+            "<|message_model|>read_file<|content_invoke_tool_json|>",
+            r#"{"name":"read_file","args":{"path":"/home/jeffrey-watts/.modesty/config.toml"}}"#,
+            "<|end_message|>"
+        );
+        for step in [1usize, 2, 3, 5, 7, 13, 64, raw.len()] {
+            let (r, c, calls) = collect_all(raw, step);
+            assert_eq!(r, "Need to inspect config.", "chunk={step}");
+            assert_eq!(c, "", "content leaked with chunk={step}: {c:?}");
+            assert_eq!(calls.len(), 1, "chunk={step}");
+            assert_eq!(calls[0].name, "read_file");
+            assert_eq!(
+                calls[0].arguments,
+                json!({"path": "/home/jeffrey-watts/.modesty/config.toml"})
+            );
+        }
+    }
+
+    #[test]
+    fn parses_narration_plus_parallel_tool_calls_in_single_turn() {
+        let raw = concat!(
+            "<|message_model|><|content_thinking|>Plan: read both files.<|end_message|>",
+            "<|message_model|><|content_text|>I'll inspect both files now.<|end_message|>",
+            "<|message_model|>read_file<|content_invoke_tool_json|>",
+            r#"{"name":"read_file","args":{"path":"/tmp/a.txt"}}"#,
+            "<|end_message|>",
+            "<|message_model|>read_file<|content_invoke_tool_json|>",
+            r#"{"name":"read_file","args":{"path":"/tmp/b.txt"}}"#,
+            "<|end_message|>"
+        );
+        for step in [1usize, 4, 11, raw.len()] {
+            let (r, c, calls) = collect_all(raw, step);
+            assert_eq!(r, "Plan: read both files.");
+            assert_eq!(c, "I'll inspect both files now.");
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].arguments, json!({"path": "/tmp/a.txt"}));
+            assert_eq!(calls[1].arguments, json!({"path": "/tmp/b.txt"}));
+        }
+    }
+
+    #[test]
+    fn handles_missing_header_and_truncated_call_without_leaking_markers() {
+        // Missing `<|message_model|>` before `read_file<|content_invoke_tool_json|>`
+        let raw_no_hdr = concat!(
+            "read_file<|content_invoke_tool_json|>",
+            r#"{"name":"read_file","args":{"path":"/etc/hosts"}}"#,
+            "<|end_message|>"
+        );
+        let (_, c, calls) = collect_all(raw_no_hdr, raw_no_hdr.len());
+        assert_eq!(c, "");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments, json!({"path": "/etc/hosts"}));
+
+        // Truncated JSON at max_tokens must not leak raw JSON or markers into content
+        let truncated = concat!(
+            "<|message_model|>read_file<|content_invoke_tool_json|>",
+            r#"{"name":"read_file","args":{"path":"/unterminated"#
+        );
+        let (_, c2, calls2) = collect_all(truncated, 3);
+        assert_eq!(c2, "");
+        assert!(calls2.is_empty());
+    }
 }
 
 #[cfg(test)]

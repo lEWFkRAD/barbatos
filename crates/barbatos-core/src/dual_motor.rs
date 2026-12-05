@@ -385,6 +385,25 @@ impl Qwen4PeerRuntime {
         Ok(vram)
     }
 
+    /// Load and attach `RadixArk/Qwen4-35B-A3B-Dflash2` GPU speculative drafter onto Motor B.
+    pub fn attach_dflash2_dir(&self, dir: &Path) -> Result<u64> {
+        let mut exec = self.exec.lock();
+        exec.attach_dflash2(dir)
+    }
+
+    /// Return `(total_steps, total_accepted_tokens, graph_captures, graph_replays)` if DFlash2 is attached.
+    pub fn dflash2_stats(&self) -> Option<(u64, u64, u64, u64)> {
+        let exec = self.exec.lock();
+        exec.dflash2.as_ref().map(|d| {
+            (
+                d.total_steps,
+                d.total_accepted_tokens,
+                d.graph_captures,
+                d.graph_replays,
+            )
+        })
+    }
+
     /// Load and upload a version-pinned `.pkey` Level-3 Plato's Key Bridge (`2304 <-> 2048`) to GPU.
     pub fn attach_platos_key_file(&self, pkey_path: &Path) -> Result<usize> {
         let bridge = crate::coupling::PlatosKeyBridge::load_file(
@@ -486,10 +505,39 @@ impl Qwen4PeerRuntime {
         max_tokens: usize,
         reasoning_effort: &str,
         passes_override: Option<usize>,
-        mut on_delta: F,
+        on_delta: F,
     ) -> Result<(usize, f64, usize, usize, usize, String)>
     where
         F: FnMut(&str, bool),
+    {
+        let (ntok, tps, passes, prompt_len, tir_hops, loop_mode, _has_tc) = self
+            .generate_chat_with_tools_sync(
+                messages,
+                &[],
+                max_tokens,
+                reasoning_effort,
+                passes_override,
+                on_delta,
+                |_name, _args| {},
+            )?;
+        Ok((ntok, tps, passes, prompt_len, tir_hops, loop_mode))
+    }
+
+    /// Streaming chat generation with OpenAI `tools` support + native Tier-0 TIR.
+    /// Returns `(tokens_generated, tok_per_sec, loop_passes_used, prompt_tokens, tir_hops, loop_mode, has_tool_calls)`.
+    pub fn generate_chat_with_tools_sync<F, G>(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+        max_tokens: usize,
+        reasoning_effort: &str,
+        passes_override: Option<usize>,
+        mut on_delta: F,
+        mut on_tool_call: G,
+    ) -> Result<(usize, f64, usize, usize, usize, String, bool)>
+    where
+        F: FnMut(&str, bool),
+        G: FnMut(String, serde_json::Value),
     {
         let enable_tir = std::env::var("BARBATOS_QWEN4_TIR")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"))
@@ -499,24 +547,61 @@ impl Qwen4PeerRuntime {
             .and_then(|v| v.parse().ok())
             .unwrap_or(8);
 
-        // Build prompt messages with Qwen4's native `<tools>...</tools>` TIR specification injected
-        // (unless caller already declared tools or disabled TIR).
-        let caller_has_tools = messages.iter().any(|m| {
+        let client_tool_names: std::collections::HashSet<String> = tools
+            .iter()
+            .filter_map(|t| {
+                t.get("function")
+                    .unwrap_or(t)
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .collect();
+
+        // Build prompt messages with Qwen4's native `<tools>...</tools>` specification injected.
+        let caller_has_tools_in_prompt = messages.iter().any(|m| {
             m.content
                 .as_deref()
                 .map(|c| c.contains("<tools>") || c.contains("<tool_call>"))
                 .unwrap_or(false)
         });
         let mut eff_msgs = messages.to_vec();
-        if enable_tir && !caller_has_tools {
-            let tools_block = qwen4_tir_system_tools_block();
+        let tools_block_opt: Option<String> = if !tools.is_empty() && !caller_has_tools_in_prompt {
+            let mut blk = String::from(
+                "\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n",
+            );
+            for t in tools {
+                if let Ok(line) = serde_json::to_string(t) {
+                    blk.push_str(&line);
+                    blk.push('\n');
+                }
+            }
+            blk.push_str(concat!(
+                "</tools>\n\n",
+                "If you choose to call a function ONLY reply in the following format with NO suffix:\n\n",
+                "<tool_call>\n",
+                "<function=example_function_name>\n",
+                "<parameter=example_parameter_1>\n",
+                "value_1\n",
+                "</parameter>\n",
+                "</function>\n",
+                "</tool_call>"
+            ));
+            Some(blk)
+        } else if enable_tir && !caller_has_tools_in_prompt {
+            Some(qwen4_tir_system_tools_block().to_string())
+        } else {
+            None
+        };
+        if let Some(tools_block) = tools_block_opt {
             if let Some(sys) = eff_msgs.iter_mut().find(|m| m.role == "system") {
                 let c = sys.content.get_or_insert_with(String::new);
                 if !c.contains("<tools>") {
                     if !c.is_empty() && !c.ends_with('\n') {
                         c.push('\n');
                     }
-                    c.push_str(tools_block);
+                    c.push_str(&tools_block);
                 }
             } else {
                 eff_msgs.insert(
@@ -534,6 +619,8 @@ impl Qwen4PeerRuntime {
                 );
             }
         }
+        let parse_tool_calls = !tools.is_empty() || caller_has_tools_in_prompt || enable_tir;
+        let emitted_outer_tool_calls = false;
 
         // Build Tier-0 prompt context for ctx_grep / ctx_lines / ctx_info / python_calc
         let prompt_ctx: String = messages
@@ -557,7 +644,6 @@ impl Qwen4PeerRuntime {
         let active_passes;
         let loop_mode: String;
         let t0 = std::time::Instant::now();
-        let mut out_ids = Vec::with_capacity(max_tokens);
         let mut next = {
             let mut exec = self.exec.lock();
             let orig_passes = exec.loop_cfg.passes;
@@ -600,151 +686,176 @@ impl Qwen4PeerRuntime {
             exec.loop_cfg.passes = orig_passes;
             summary.token_ids.first().copied().unwrap_or(self.tokenizer.eos_token_id)
         };
-        let mut in_think = rendered.ends_with("<think>\n") || rendered.ends_with("<think>");
-        let mut in_tool_call = false;
-        let mut tool_call_buf = String::new();
-        let mut tir_hops = 0usize;
-        let mut utf8_buf: Vec<u8> = Vec::with_capacity(64);
-        let mut tag_buf = String::with_capacity(64);
-        let mut step_toks = 0usize;
+        struct StreamParseState {
+            out_ids: Vec<u32>,
+            in_think: bool,
+            in_tool_call: bool,
+            tool_call_buf: String,
+            tir_hops: usize,
+            utf8_buf: Vec<u8>,
+            tag_buf: String,
+            step_toks: usize,
+            emitted_outer_tool_calls: bool,
+        }
+        let mut ps = StreamParseState {
+            out_ids: Vec::with_capacity(max_tokens),
+            in_think: rendered.ends_with("<think>\n") || rendered.ends_with("<think>"),
+            in_tool_call: false,
+            tool_call_buf: String::new(),
+            tir_hops: 0,
+            utf8_buf: Vec::with_capacity(64),
+            tag_buf: String::with_capacity(64),
+            step_toks: 0,
+            emitted_outer_tool_calls,
+        };
+        let spec_allowed = std::env::var("BARBATOS_QWEN4_DISABLE_SPEC").is_err();
 
-        while step_toks < max_tokens {
-            if next == self.tokenizer.eos_token_id || next == self.tokenizer.im_end_id {
-                break;
-            }
-            out_ids.push(next);
-            step_toks += 1;
+        let mut emit_and_parse = |ps: &mut StreamParseState, tok: u32| -> Option<String> {
+            ps.out_ids.push(tok);
+            ps.step_toks += 1;
 
             // O(1) amortized incremental UTF-8 decode + `<think>` / `</think>` + `<tool_call>` / `</tool_call>` parser
-            utf8_buf.extend_from_slice(self.tokenizer.token_bytes(next));
-            let valid_len = match std::str::from_utf8(&utf8_buf) {
-                Ok(_) => utf8_buf.len(),
+            ps.utf8_buf.extend_from_slice(self.tokenizer.token_bytes(tok));
+            let valid_len = match std::str::from_utf8(&ps.utf8_buf) {
+                Ok(_) => ps.utf8_buf.len(),
                 Err(e) => e.valid_up_to(),
             };
             let mut executed_tir: Option<String> = None;
             if valid_len > 0 {
-                let piece = std::str::from_utf8(&utf8_buf[..valid_len]).unwrap_or("");
-                tag_buf.push_str(piece);
-                utf8_buf.drain(..valid_len);
+                let piece = std::str::from_utf8(&ps.utf8_buf[..valid_len]).unwrap_or("");
+                ps.tag_buf.push_str(piece);
+                ps.utf8_buf.drain(..valid_len);
 
                 loop {
-                    if in_tool_call {
-                        if let Some(idx) = tag_buf.find("</tool_call>") {
-                            tool_call_buf.push_str(&tag_buf[..idx]);
-                            tag_buf.drain(..idx + "</tool_call>".len());
-                            in_tool_call = false;
-                            let raw_tc = std::mem::take(&mut tool_call_buf);
-                            if enable_tir && tir_hops < max_tir_hops {
-                                if let Some((tname, targs)) = parse_qwen4_tool_call(&raw_tc) {
-                                    if matches!(
-                                        tname.as_str(),
-                                        "python_calc" | "calc" | "ctx_grep" | "ctx_lines" | "ctx_info"
-                                    ) {
-                                        let res = tier0.execute_blocking(&tname, &targs);
-                                        tir_hops += 1;
-                                        let preview: String = res.output.chars().take(240).collect();
-                                        on_delta(&format!("\n[TIR:{tname} -> {preview}]\n"), true);
-                                        executed_tir = Some(res.output);
-                                        tag_buf.clear();
-                                        break;
-                                    }
+                    if ps.in_tool_call {
+                        if let Some(idx) = ps.tag_buf.find("</tool_call>") {
+                            ps.tool_call_buf.push_str(&ps.tag_buf[..idx]);
+                            ps.tag_buf.drain(..idx + "</tool_call>".len());
+                            ps.in_tool_call = false;
+                            let raw_tc = std::mem::take(&mut ps.tool_call_buf);
+                            if let Some((tname, targs)) = parse_qwen4_tool_call(&raw_tc) {
+                                let is_tier0 = matches!(
+                                    tname.as_str(),
+                                    "python_calc" | "calc" | "ctx_grep" | "ctx_lines" | "ctx_info"
+                                );
+                                if enable_tir
+                                    && ps.tir_hops < max_tir_hops
+                                    && is_tier0
+                                    && !client_tool_names.contains(&tname)
+                                    && !ps.emitted_outer_tool_calls
+                                {
+                                    let res = tier0.execute_blocking(&tname, &targs);
+                                    ps.tir_hops += 1;
+                                    let preview: String = res.output.chars().take(240).collect();
+                                    on_delta(&format!("\n[TIR:{tname} -> {preview}]\n"), true);
+                                    executed_tir = Some(res.output);
+                                    ps.tag_buf.clear();
+                                    break;
+                                }
+                                if !tools.is_empty() || client_tool_names.contains(&tname) {
+                                    on_tool_call(tname, targs);
+                                    ps.emitted_outer_tool_calls = true;
+                                    continue;
                                 }
                             }
-                            // Unknown/passthrough tool call: emit verbatim
                             on_delta(&format!("<tool_call>{raw_tc}</tool_call>"), false);
                             continue;
                         }
-                        // Hold back partial `</tool_call>` suffix
                         let needle = "</tool_call>";
                         let mut hold = 0usize;
-                        let max_p = (needle.len() - 1).min(tag_buf.len());
+                        let max_p = (needle.len() - 1).min(ps.tag_buf.len());
                         for k in (1..=max_p).rev() {
-                            if tag_buf.is_char_boundary(tag_buf.len() - k)
-                                && tag_buf.ends_with(&needle[..k])
+                            if ps.tag_buf.is_char_boundary(ps.tag_buf.len() - k)
+                                && ps.tag_buf.ends_with(&needle[..k])
                             {
                                 hold = k;
                                 break;
                             }
                         }
-                        let take_len = tag_buf.len() - hold;
+                        let take_len = ps.tag_buf.len() - hold;
                         if take_len > 0 {
-                            tool_call_buf.push_str(&tag_buf[..take_len]);
-                            tag_buf.drain(..take_len);
+                            ps.tool_call_buf.push_str(&ps.tag_buf[..take_len]);
+                            ps.tag_buf.drain(..take_len);
                         }
                         break;
                     }
 
-                    // Outside tool_call: check earliest of `<tool_call>` (when TIR enabled) or think tag
-                    let think_needle = if in_think { "</think>" } else { "<think>" };
+                    let think_needle = if ps.in_think { "</think>" } else { "<think>" };
                     let tc_needle = "<tool_call>";
-                    let p_think = tag_buf.find(think_needle);
-                    let p_tc = if enable_tir && tir_hops < max_tir_hops {
-                        tag_buf.find(tc_needle)
+                    let p_think = ps.tag_buf.find(think_needle);
+                    let p_tc = if parse_tool_calls {
+                        ps.tag_buf.find(tc_needle)
                     } else {
                         None
                     };
                     match (p_think, p_tc) {
                         (Some(it), Some(ic)) if ic < it => {
                             if ic > 0 {
-                                on_delta(&tag_buf[..ic], in_think);
+                                on_delta(&ps.tag_buf[..ic], ps.in_think);
                             }
-                            tag_buf.drain(..ic + tc_needle.len());
-                            in_tool_call = true;
-                            tool_call_buf.clear();
+                            ps.tag_buf.drain(..ic + tc_needle.len());
+                            ps.in_tool_call = true;
+                            ps.tool_call_buf.clear();
                             continue;
                         }
                         (None, Some(ic)) => {
                             if ic > 0 {
-                                on_delta(&tag_buf[..ic], in_think);
+                                on_delta(&ps.tag_buf[..ic], ps.in_think);
                             }
-                            tag_buf.drain(..ic + tc_needle.len());
-                            in_tool_call = true;
-                            tool_call_buf.clear();
+                            ps.tag_buf.drain(..ic + tc_needle.len());
+                            ps.in_tool_call = true;
+                            ps.tool_call_buf.clear();
                             continue;
                         }
                         (Some(idx), _) => {
-                            let before = &tag_buf[..idx];
+                            let before = &ps.tag_buf[..idx];
                             if !before.is_empty() {
-                                on_delta(before, in_think);
+                                on_delta(before, ps.in_think);
                             }
-                            in_think = !in_think;
+                            ps.in_think = !ps.in_think;
                             let mut rest_start = idx + think_needle.len();
-                            if !in_think {
-                                while tag_buf[rest_start..].starts_with('\n') {
+                            if !ps.in_think {
+                                while ps.tag_buf[rest_start..].starts_with('\n') {
                                     rest_start += 1;
                                 }
-                            } else if tag_buf[rest_start..].starts_with('\n') {
+                            } else if ps.tag_buf[rest_start..].starts_with('\n') {
                                 rest_start += 1;
                             }
-                            tag_buf.drain(..rest_start);
+                            ps.tag_buf.drain(..rest_start);
                             continue;
                         }
                         (None, None) => {
-                            // Hold back any trailing partial prefix of either tag!
                             let mut hold = 0usize;
                             for needle in [think_needle, tc_needle] {
-                                let max_p = (needle.len() - 1).min(tag_buf.len());
+                                let max_p = (needle.len() - 1).min(ps.tag_buf.len());
                                 for k in (1..=max_p).rev() {
-                                    if tag_buf.is_char_boundary(tag_buf.len() - k)
-                                        && tag_buf.ends_with(&needle[..k])
+                                    if ps.tag_buf.is_char_boundary(ps.tag_buf.len() - k)
+                                        && ps.tag_buf.ends_with(&needle[..k])
                                     {
                                         hold = hold.max(k);
                                         break;
                                     }
                                 }
                             }
-                            let emit_len = tag_buf.len() - hold;
+                            let emit_len = ps.tag_buf.len() - hold;
                             if emit_len > 0 {
-                                on_delta(&tag_buf[..emit_len], in_think);
-                                tag_buf.drain(..emit_len);
+                                on_delta(&ps.tag_buf[..emit_len], ps.in_think);
+                                ps.tag_buf.drain(..emit_len);
                             }
                             break;
                         }
                     }
                 }
             }
+            executed_tir
+        };
 
-            if step_toks >= max_tokens {
+        'gen_loop: while ps.step_toks < max_tokens {
+            if next == self.tokenizer.eos_token_id || next == self.tokenizer.im_end_id {
+                break;
+            }
+            let executed_tir = emit_and_parse(&mut ps, next);
+            if ps.step_toks >= max_tokens {
                 break;
             }
 
@@ -773,34 +884,97 @@ impl Qwen4PeerRuntime {
                     exec.loop_cfg.passes = orig_passes;
                     summary.token_ids.first().copied().unwrap_or(self.tokenizer.eos_token_id)
                 };
-                in_think = reasoning_effort != "none";
-                utf8_buf.clear();
+                ps.in_think = reasoning_effort != "none";
+                ps.utf8_buf.clear();
                 continue;
             }
 
             // Acquire `exec` per decode step so sibling Qwen4 slots interleave cleanly without head-of-line blocking!
-            next = {
+            // When Qwen4 DFlash2 is attached, draft+verify up to 7 speculative tokens in ONE batched pass!
+            let remaining = max_tokens.saturating_sub(ps.step_toks);
+            let spec_res = {
                 let mut exec = self.exec.lock();
                 let orig_passes = exec.loop_cfg.passes;
                 if let Some(p) = passes_override {
                     exec.loop_cfg.passes = p.clamp(1, 3);
                 }
-                let summary = exec.forward_tokens_topk(&mut slot, &[next], 8, false)?;
+                let out = if spec_allowed && exec.dflash2.is_some() && remaining >= 2 {
+                    let max_d = (remaining - 1).min(crate::QDF2_MAX_DRAFTS);
+                    Some(exec.speculative_step(&mut slot, next, max_d)?)
+                } else {
+                    let summary = exec.forward_tokens_topk(&mut slot, &[next], 8, false)?;
+                    next = summary.token_ids.first().copied().unwrap_or(self.tokenizer.eos_token_id);
+                    None
+                };
                 exec.loop_cfg.passes = orig_passes;
-                summary.token_ids.first().copied().unwrap_or(self.tokenizer.eos_token_id)
+                out
             };
+
+            if let Some(res) = spec_res {
+                let m = res.tokens.len();
+                // Emit verified prefix tokens `0..m-1` (already committed into `slot`) with exact EOS & mid-block TIR rollback!
+                for ti in 0..m.saturating_sub(1) {
+                    let tok = res.tokens[ti];
+                    if tok == self.tokenizer.eos_token_id || tok == self.tokenizer.im_end_id {
+                        break 'gen_loop;
+                    }
+                    let mid_tir = emit_and_parse(&mut ps, tok);
+                    if ps.step_toks >= max_tokens {
+                        break 'gen_loop;
+                    }
+                    if let Some(tool_out) = mid_tir {
+                        let continuation = if reasoning_effort != "none" {
+                            format!(
+                                "<|im_end|>\n<|im_start|>tool\n{tool_out}\n<|im_end|>\n<|im_start|>assistant\n<think>\n"
+                            )
+                        } else {
+                            format!(
+                                "<|im_end|>\n<|im_start|>tool\n{tool_out}\n<|im_end|>\n<|im_start|>assistant\n"
+                            )
+                        };
+                        let mut delta_ids = Vec::with_capacity(64);
+                        delta_ids.push(tok);
+                        delta_ids.extend(self.tokenizer.encode(&continuation, true));
+                        next = {
+                            let mut exec = self.exec.lock();
+                            let orig_passes = exec.loop_cfg.passes;
+                            if let Some(p) = passes_override {
+                                exec.loop_cfg.passes = p.clamp(1, 3);
+                            }
+                            let keep_len = ti + 1;
+                            if keep_len < res.n_committed {
+                                exec.rollback_to_verify_step(
+                                    &mut slot,
+                                    res.pos0,
+                                    res.prev_ple_ctx,
+                                    &res.verified_block[..keep_len],
+                                )?;
+                            }
+                            let summary = exec.forward_tokens_topk(&mut slot, &delta_ids, 8, false)?;
+                            exec.loop_cfg.passes = orig_passes;
+                            summary.token_ids.first().copied().unwrap_or(self.tokenizer.eos_token_id)
+                        };
+                        ps.in_think = reasoning_effort != "none";
+                        ps.utf8_buf.clear();
+                        continue 'gen_loop;
+                    }
+                }
+                next = res.tokens[m - 1];
+            }
         }
-        if !tag_buf.is_empty() {
-            on_delta(&tag_buf, in_think);
+        drop(emit_and_parse);
+        if !ps.tag_buf.is_empty() && !ps.in_tool_call {
+            on_delta(&ps.tag_buf, ps.in_think);
         }
         let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
         Ok((
-            out_ids.len(),
-            out_ids.len() as f64 / elapsed,
+            ps.out_ids.len(),
+            ps.out_ids.len() as f64 / elapsed,
             active_passes,
             prompt_len,
-            tir_hops,
+            ps.tir_hops,
             loop_mode,
+            ps.emitted_outer_tool_calls,
         ))
     }
 
