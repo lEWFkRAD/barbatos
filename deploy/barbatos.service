@@ -34,6 +34,12 @@ Environment=BARBATOS_TOKEN_FILE=%h/model-tests/basalt-inkling-20261121/.tir_kern
 Environment=BARBATOS_TIR_WORKER=%h/basalt-tir-rsi/kernel/serve/tir_worker.py
 Environment=BARBATOS_TIR_SOCKET=%t/barbatos/tir_worker.sock
 
+# --- Co-Resident Motor B (Obliterated Looped Qwen4-35B-A3B + Open-Channel v4 T=3 + Native TIR) ---
+Environment=BARBATOS_PEER_MODEL=%h/models/Qwen4-35B-A3B-Obliterated-NVFP4-q8coda.basalt
+Environment=BARBATOS_QWEN4_LOOP_ADAPTER=%h/models/qwen4-loop-v4-t3
+Environment=BARBATOS_QWEN4_SLOTS=2
+Environment=BARBATOS_QWEN4_TIR=1
+
 # --- CUDA 13.0 / Blackwell SM 12.0 Runtime ---
 Environment=LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64
 Environment=RUST_LOG=info
