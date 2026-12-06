@@ -208,6 +208,59 @@ struct __align__(16) SampleTopKpParams {
     uint32_t _pad;
 };
 
+struct __align__(16) LogitPenaltyDesc {
+    float presence_penalty;
+    float frequency_penalty;
+    float repetition_penalty;
+    int32_t n_entries;
+    int32_t entry_offset;
+    int32_t _pad0;
+    int32_t _pad1;
+    int32_t _pad2;
+};
+
+__global__ void apply_penalties_f32_kernel(
+    float* __restrict__ logits,
+    int32_t vocab,
+    const LogitPenaltyDesc* __restrict__ descs,
+    const int32_t* __restrict__ token_ids,
+    const uint16_t* __restrict__ token_counts
+) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (!descs) return;
+    const LogitPenaltyDesc d = descs[r];
+    const int n = d.n_entries;
+    if (n <= 0) return;
+    const float pp = d.presence_penalty;
+    const float fp = d.frequency_penalty;
+    const float rp = d.repetition_penalty;
+    const bool has_rp = (rp > 0.0f && fabsf(rp - 1.0f) > 1e-6f);
+    if (pp == 0.0f && fp == 0.0f && !has_rp) return;
+
+    float* row = logits + (size_t)r * vocab;
+    const int off = d.entry_offset;
+    for (int i = tid; i < n; i += blockDim.x) {
+        const int32_t tok = token_ids[off + i];
+        if ((uint32_t)tok < (uint32_t)vocab) {
+            const uint16_t cnt = token_counts[off + i];
+            if (cnt > 0) {
+                float v = row[tok];
+                if (has_rp) {
+                    v = (v > 0.0f) ? (v / rp) : (v * rp);
+                }
+                if (pp != 0.0f) {
+                    v -= pp;
+                }
+                if (fp != 0.0f) {
+                    v -= fp * (float)cnt;
+                }
+                row[tok] = v;
+            }
+        }
+    }
+}
+
 __global__ void sample_topkp_f32_kernel(
     const float* __restrict__ logits,
     int32_t* __restrict__ out_ids,
@@ -712,6 +765,25 @@ int32_t barbatos_sample_topkp_f32(
     sample_topkp_f32_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(
         logits, out_ids, vocab, (const SampleTopKpParams*)params_dev);
     return set_err(cudaGetLastError(), "sample_topkp_f32_kernel");
+}
+
+int32_t barbatos_apply_penalties_f32(
+    float* logits,
+    int32_t rows,
+    int32_t vocab,
+    const void* descs_dev,
+    const int32_t* token_ids_dev,
+    const uint16_t* token_counts_dev,
+    void* stream
+) {
+    if (rows <= 0 || vocab <= 0 || !descs_dev || !token_ids_dev || !token_counts_dev) return 0;
+    apply_penalties_f32_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(
+        logits,
+        vocab,
+        (const LogitPenaltyDesc*)descs_dev,
+        token_ids_dev,
+        token_counts_dev);
+    return set_err(cudaGetLastError(), "apply_penalties_f32_kernel");
 }
 
 int32_t barbatos_graph_begin_capture(void* stream) {

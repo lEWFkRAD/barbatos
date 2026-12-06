@@ -3102,6 +3102,7 @@ __global__ void __launch_bounds__(128) q8_0_soa_shexp_down_add_1row_kernel(
 // Stage 1: INT8 TC vec128 SwiGLU(gate, up) -> direct Q8_1 `shexp_h_q8` (1 CTA per 32 n_ff channels = 1 Q8_1 block)
 //          + extra CTA computes `shexp_sig[0..rows-1] = sigmoid(w_gate_inp_bf16 . x_f32[r])` in parallel!
 // Grid: (n_ff / 32 + 1), Block: 256 (8 warps = 2 M-tiles x 4 K-splits)
+template <int N_TILES>
 __global__ void __launch_bounds__(256) q8_0_soa_shexp_swiglu_q8_scalar_multi_kernel(
     const uint8_t* __restrict__ w_gate_soa,
     const uint8_t* __restrict__ w_up_soa,
@@ -3114,6 +3115,7 @@ __global__ void __launch_bounds__(256) q8_0_soa_shexp_swiglu_q8_scalar_multi_ker
     int32_t n_ff,
     int32_t in_dim
 ) {
+    constexpr int R_MAX = N_TILES * 8;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;  // 0..7
     const int lane = tid & 31;  // 0..31
@@ -3123,7 +3125,9 @@ __global__ void __launch_bounds__(256) q8_0_soa_shexp_swiglu_q8_scalar_multi_ker
         barbatos_pdl_wait();
         const int n8 = in_dim >> 3;
         const uint4* wv = reinterpret_cast<const uint4*>(w_gate_inp_bf16);
-        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float acc[R_MAX];
+#pragma unroll
+        for (int r = 0; r < R_MAX; ++r) acc[r] = 0.0f;
         for (int i = tid; i < n8; i += 256) {
             const uint4 u = __ldg(&wv[i]);
             __nv_bfloat162 b0, b1, b2, b3;
@@ -3136,7 +3140,7 @@ __global__ void __launch_bounds__(256) q8_0_soa_shexp_swiglu_q8_scalar_multi_ker
             const float2 f2 = __bfloat1622float2(b2);
             const float2 f3 = __bfloat1622float2(b3);
 #pragma unroll
-            for (int r = 0; r < 8; ++r) {
+            for (int r = 0; r < R_MAX; ++r) {
                 if (r < rows) {
                     const float4* xv = reinterpret_cast<const float4*>(x_f32 + (size_t)r * in_dim);
                     const float4 x0 = xv[i * 2];
@@ -3148,9 +3152,9 @@ __global__ void __launch_bounds__(256) q8_0_soa_shexp_swiglu_q8_scalar_multi_ker
                 }
             }
         }
-        __shared__ float s_sc[8][8];
+        __shared__ float s_sc[R_MAX][8];
 #pragma unroll
-        for (int r = 0; r < 8; ++r) {
+        for (int r = 0; r < R_MAX; ++r) {
             const float v = warp_sum(acc[r]);
             if (lane == 0) s_sc[r][warp] = v;
         }
@@ -3168,11 +3172,11 @@ __global__ void __launch_bounds__(256) q8_0_soa_shexp_swiglu_q8_scalar_multi_ker
     __shared__ union {
         alignas(16) int32_t sm_a[8][3][16][16];
         struct {
-            float g[2][4][16][8];
-            float u[2][4][16][8];
+            float g[2][4][16][R_MAX];
+            float u[2][4][16][R_MAX];
         } red;
     } sm;
-    __shared__ float s_y[8][33];
+    __shared__ float s_y[R_MAX][33];
 
     const int blk = blockIdx.x;
     const int m_half = warp >> 2;  // 0 or 1
@@ -3182,26 +3186,26 @@ __global__ void __launch_bounds__(256) q8_0_soa_shexp_swiglu_q8_scalar_multi_ker
     const int b_start = (n_blocks * wk) / 4;
     const int b_end = (n_blocks * (wk + 1)) / 4;
 
-    float ag[1][4], au[1][4];
+    float ag[N_TILES][4], au[N_TILES][4];
     if (((b_end - b_start) & 1) == 0 && (b_start & 1) == 0 && (n_blocks & 3) == 0 && b_end > b_start) {
-        mma_q8_0_soa_kslice_vec128<1>(
+        mma_q8_0_soa_kslice_vec128<N_TILES>(
             reinterpret_cast<const int8_t*>(w_gate_soa),
             reinterpret_cast<const uint16_t*>(w_gate_soa + (size_t)n_ff * in_dim),
             x_q8_1, sm.sm_a[warp], m0, n_ff, 0, rows, in_dim, n_blocks, b_start, b_end, lane, ag
         );
-        mma_q8_0_soa_kslice_vec128<1>(
+        mma_q8_0_soa_kslice_vec128<N_TILES>(
             reinterpret_cast<const int8_t*>(w_up_soa),
             reinterpret_cast<const uint16_t*>(w_up_soa + (size_t)n_ff * in_dim),
             x_q8_1, sm.sm_a[warp], m0, n_ff, 0, rows, in_dim, n_blocks, b_start, b_end, lane, au
         );
         __syncthreads();
     } else {
-        mma_q8_0_soa_kslice<1>(
+        mma_q8_0_soa_kslice<N_TILES>(
             reinterpret_cast<const int8_t*>(w_gate_soa),
             reinterpret_cast<const uint16_t*>(w_gate_soa + (size_t)n_ff * in_dim),
             x_q8_1, m0, n_ff, 0, rows, in_dim, n_blocks, b_start, b_end, lane, ag
         );
-        mma_q8_0_soa_kslice<1>(
+        mma_q8_0_soa_kslice<N_TILES>(
             reinterpret_cast<const int8_t*>(w_up_soa),
             reinterpret_cast<const uint16_t*>(w_up_soa + (size_t)n_ff * in_dim),
             x_q8_1, m0, n_ff, 0, rows, in_dim, n_blocks, b_start, b_end, lane, au
@@ -3213,52 +3217,66 @@ __global__ void __launch_bounds__(256) q8_0_soa_shexp_swiglu_q8_scalar_multi_ker
     const int c0 = tg * 2;
     const int c1 = c0 + 1;
     if (wk > 0) {
-        sm.red.g[m_half][wk][grp][c0]     = ag[0][0]; sm.red.g[m_half][wk][grp][c1]     = ag[0][1];
-        sm.red.g[m_half][wk][grp + 8][c0] = ag[0][2]; sm.red.g[m_half][wk][grp + 8][c1] = ag[0][3];
-        sm.red.u[m_half][wk][grp][c0]     = au[0][0]; sm.red.u[m_half][wk][grp][c1]     = au[0][1];
-        sm.red.u[m_half][wk][grp + 8][c0] = au[0][2]; sm.red.u[m_half][wk][grp + 8][c1] = au[0][3];
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            const int col0 = nt * 8 + c0;
+            const int col1 = nt * 8 + c1;
+            sm.red.g[m_half][wk][grp][col0]     = ag[nt][0]; sm.red.g[m_half][wk][grp][col1]     = ag[nt][1];
+            sm.red.g[m_half][wk][grp + 8][col0] = ag[nt][2]; sm.red.g[m_half][wk][grp + 8][col1] = ag[nt][3];
+            sm.red.u[m_half][wk][grp][col0]     = au[nt][0]; sm.red.u[m_half][wk][grp][col1]     = au[nt][1];
+            sm.red.u[m_half][wk][grp + 8][col0] = au[nt][2]; sm.red.u[m_half][wk][grp + 8][col1] = au[nt][3];
+        }
     }
     __syncthreads();
     if (wk == 0) {
-        float g0 = ag[0][0], g1 = ag[0][1], g2 = ag[0][2], g3 = ag[0][3];
-        float u0 = au[0][0], u1 = au[0][1], u2 = au[0][2], u3 = au[0][3];
-#pragma unroll
-        for (int w = 1; w < 4; ++w) {
-            g0 += sm.red.g[m_half][w][grp][c0];     g1 += sm.red.g[m_half][w][grp][c1];
-            g2 += sm.red.g[m_half][w][grp + 8][c0]; g3 += sm.red.g[m_half][w][grp + 8][c1];
-            u0 += sm.red.u[m_half][w][grp][c0];     u1 += sm.red.u[m_half][w][grp][c1];
-            u2 += sm.red.u[m_half][w][grp + 8][c0]; u3 += sm.red.u[m_half][w][grp + 8][c1];
-        }
         const int lc0 = m_half * 16 + grp;
         const int lc1 = lc0 + 8;
-        if (c0 < rows) {
-            s_y[c0][lc0] = (g0 / (1.0f + __expf(-g0))) * u0;
-            s_y[c0][lc1] = (g2 / (1.0f + __expf(-g2))) * u2;
-        }
-        if (c1 < rows) {
-            s_y[c1][lc0] = (g1 / (1.0f + __expf(-g1))) * u1;
-            s_y[c1][lc1] = (g3 / (1.0f + __expf(-g3))) * u3;
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            const int col0 = nt * 8 + c0;
+            const int col1 = nt * 8 + c1;
+            float g0 = ag[nt][0], g1 = ag[nt][1], g2 = ag[nt][2], g3 = ag[nt][3];
+            float u0 = au[nt][0], u1 = au[nt][1], u2 = au[nt][2], u3 = au[nt][3];
+#pragma unroll
+            for (int w = 1; w < 4; ++w) {
+                g0 += sm.red.g[m_half][w][grp][col0];     g1 += sm.red.g[m_half][w][grp][col1];
+                g2 += sm.red.g[m_half][w][grp + 8][col0]; g3 += sm.red.g[m_half][w][grp + 8][col1];
+                u0 += sm.red.u[m_half][w][grp][col0];     u1 += sm.red.u[m_half][w][grp][col1];
+                u2 += sm.red.u[m_half][w][grp + 8][col0]; u3 += sm.red.u[m_half][w][grp + 8][col1];
+            }
+            if (col0 < rows) {
+                s_y[col0][lc0] = (g0 / (1.0f + __expf(-g0))) * u0;
+                s_y[col0][lc1] = (g2 / (1.0f + __expf(-g2))) * u2;
+            }
+            if (col1 < rows) {
+                s_y[col1][lc0] = (g1 / (1.0f + __expf(-g1))) * u1;
+                s_y[col1][lc1] = (g3 / (1.0f + __expf(-g3))) * u3;
+            }
         }
     }
     __syncthreads();
-    if (warp < rows) {
-        const float y = s_y[warp][lane];
-        const float amax = warp_max(fabsf(y));
-        const float scale = amax / 127.0f;
-        const float inv_s = (scale > 0.0f) ? (127.0f / amax) : 0.0f;
-        const int32_t qi = max(-127, min(127, __float2int_rn(y * inv_s))) & 0xFF;
-        const int32_t q1 = __shfl_down_sync(0xffffffffu, qi, 1);
-        const int32_t q2 = __shfl_down_sync(0xffffffffu, qi, 2);
-        const int32_t q3 = __shfl_down_sync(0xffffffffu, qi, 3);
-        const int32_t w = qi | (q1 << 8) | (q2 << 16) | (q3 << 24);
-        const int32_t w1 = __shfl_down_sync(0xffffffffu, w, 4);
-        const int32_t w2 = __shfl_down_sync(0xffffffffu, w, 8);
-        const int32_t w3 = __shfl_down_sync(0xffffffffu, w, 12);
-        SmemQ8_1* dst = shexp_h_q8 + (size_t)warp * n_ff_blocks + blk;
-        if (lane == 0 || lane == 16) {
-            *reinterpret_cast<int4*>(&dst->qs[lane >> 2]) = make_int4(w, w1, w2, w3);
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+        const int r = nt * 8 + warp;
+        if (r < rows) {
+            const float y = s_y[r][lane];
+            const float amax = warp_max(fabsf(y));
+            const float scale = amax / 127.0f;
+            const float inv_s = (scale > 0.0f) ? (127.0f / amax) : 0.0f;
+            const int32_t qi = max(-127, min(127, __float2int_rn(y * inv_s))) & 0xFF;
+            const int32_t q1 = __shfl_down_sync(0xffffffffu, qi, 1);
+            const int32_t q2 = __shfl_down_sync(0xffffffffu, qi, 2);
+            const int32_t q3 = __shfl_down_sync(0xffffffffu, qi, 3);
+            const int32_t w = qi | (q1 << 8) | (q2 << 16) | (q3 << 24);
+            const int32_t w1 = __shfl_down_sync(0xffffffffu, w, 4);
+            const int32_t w2 = __shfl_down_sync(0xffffffffu, w, 8);
+            const int32_t w3 = __shfl_down_sync(0xffffffffu, w, 12);
+            SmemQ8_1* dst = shexp_h_q8 + (size_t)r * n_ff_blocks + blk;
+            if (lane == 0 || lane == 16) {
+                *reinterpret_cast<int4*>(&dst->qs[lane >> 2]) = make_int4(w, w1, w2, w3);
+            }
+            if (lane == 0) dst->d = scale;
         }
-        if (lane == 0) dst->d = scale;
     }
     __syncthreads();
     barbatos_pdl_launch_dependents();
@@ -3266,6 +3284,7 @@ __global__ void __launch_bounds__(256) q8_0_soa_shexp_swiglu_q8_scalar_multi_ker
 
 // Stage 2: INT8 TC vec128 Q8_0 SoA down-proj + fused `branch_out += sig * y` epilogue!
 // Grid: ((out_dim + 15) / 16), Block: 64 (SPLIT_K = 2 warps)
+template <int N_TILES>
 __global__ void __launch_bounds__(64) q8_0_soa_shexp_down_gate_add_multi_kernel(
     const uint8_t* __restrict__ w_down_soa,
     const SmemQ8_1* __restrict__ shexp_h_q8,
@@ -3275,9 +3294,10 @@ __global__ void __launch_bounds__(64) q8_0_soa_shexp_down_gate_add_multi_kernel(
     int32_t out_dim,
     int32_t n_ff
 ) {
+    constexpr int R_MAX = N_TILES * 8;
     __shared__ union {
         alignas(16) int32_t sm_a[2][3][16][16];
-        float sm_out[2][16][8];
+        float sm_out[2][16][R_MAX];
     } sm;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -3288,16 +3308,16 @@ __global__ void __launch_bounds__(64) q8_0_soa_shexp_down_gate_add_multi_kernel(
     const int b_start = (n_blocks * warp) / 2;
     const int b_end = (n_blocks * (warp + 1)) / 2;
 
-    float acc[1][4];
+    float acc[N_TILES][4];
     if (((b_end - b_start) & 1) == 0 && (b_start & 1) == 0 && (n_blocks & 3) == 0 && b_end > b_start) {
-        mma_q8_0_soa_kslice_vec128<1>(
+        mma_q8_0_soa_kslice_vec128<N_TILES>(
             reinterpret_cast<const int8_t*>(w_down_soa),
             reinterpret_cast<const uint16_t*>(w_down_soa + (size_t)out_dim * n_ff),
             shexp_h_q8, sm.sm_a[warp], m0, out_dim, 0, rows, n_ff, n_blocks, b_start, b_end, lane, acc
         );
         __syncthreads();
     } else {
-        mma_q8_0_soa_kslice<1>(
+        mma_q8_0_soa_kslice<N_TILES>(
             reinterpret_cast<const int8_t*>(w_down_soa),
             reinterpret_cast<const uint16_t*>(w_down_soa + (size_t)out_dim * n_ff),
             shexp_h_q8, m0, out_dim, 0, rows, n_ff, n_blocks, b_start, b_end, lane, acc
@@ -3309,25 +3329,35 @@ __global__ void __launch_bounds__(64) q8_0_soa_shexp_down_gate_add_multi_kernel(
     const int c0 = tg * 2;
     const int c1 = c0 + 1;
     if (warp == 1) {
-        sm.sm_out[1][grp][c0]     = acc[0][0];
-        sm.sm_out[1][grp][c1]     = acc[0][1];
-        sm.sm_out[1][grp + 8][c0] = acc[0][2];
-        sm.sm_out[1][grp + 8][c1] = acc[0][3];
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            const int col0 = nt * 8 + c0;
+            const int col1 = nt * 8 + c1;
+            sm.sm_out[1][grp][col0]     = acc[nt][0];
+            sm.sm_out[1][grp][col1]     = acc[nt][1];
+            sm.sm_out[1][grp + 8][col0] = acc[nt][2];
+            sm.sm_out[1][grp + 8][col1] = acc[nt][3];
+        }
     }
     __syncthreads();
     if (warp == 0) {
-        const float v0 = acc[0][0] + sm.sm_out[1][grp][c0];
-        const float v1 = acc[0][1] + sm.sm_out[1][grp][c1];
-        const float v2 = acc[0][2] + sm.sm_out[1][grp + 8][c0];
-        const float v3 = acc[0][3] + sm.sm_out[1][grp + 8][c1];
         const int row_m0 = m0 + grp;
         const int row_m1 = m0 + grp + 8;
-        const float sig0 = (c0 < rows) ? shexp_sig[c0] : 0.0f;
-        const float sig1 = (c1 < rows) ? shexp_sig[c1] : 0.0f;
-        if (row_m0 < out_dim && c0 < rows) branch_out_inout[(size_t)c0 * out_dim + row_m0] += sig0 * v0;
-        if (row_m0 < out_dim && c1 < rows) branch_out_inout[(size_t)c1 * out_dim + row_m0] += sig1 * v1;
-        if (row_m1 < out_dim && c0 < rows) branch_out_inout[(size_t)c0 * out_dim + row_m1] += sig0 * v2;
-        if (row_m1 < out_dim && c1 < rows) branch_out_inout[(size_t)c1 * out_dim + row_m1] += sig1 * v3;
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            const int col0 = nt * 8 + c0;
+            const int col1 = nt * 8 + c1;
+            const float v0 = acc[nt][0] + sm.sm_out[1][grp][col0];
+            const float v1 = acc[nt][1] + sm.sm_out[1][grp][col1];
+            const float v2 = acc[nt][2] + sm.sm_out[1][grp + 8][col0];
+            const float v3 = acc[nt][3] + sm.sm_out[1][grp + 8][col1];
+            const float sig0 = (col0 < rows) ? shexp_sig[col0] : 0.0f;
+            const float sig1 = (col1 < rows) ? shexp_sig[col1] : 0.0f;
+            if (row_m0 < out_dim && col0 < rows) branch_out_inout[(size_t)col0 * out_dim + row_m0] += sig0 * v0;
+            if (row_m0 < out_dim && col1 < rows) branch_out_inout[(size_t)col1 * out_dim + row_m0] += sig1 * v1;
+            if (row_m1 < out_dim && col0 < rows) branch_out_inout[(size_t)col0 * out_dim + row_m1] += sig0 * v2;
+            if (row_m1 < out_dim && col1 < rows) branch_out_inout[(size_t)col1 * out_dim + row_m1] += sig1 * v3;
+        }
     }
     __syncthreads();
     barbatos_pdl_launch_dependents();
@@ -3432,6 +3462,11 @@ int32_t barbatos_q8_0_soa_gemm_preq_f32(
     if (rows >= 5 && (in_dim & 127) == 0) {
         const int32_t n_tiles = (out_dim + 15) / 16;
         if (rows >= 9) {
+            if (rows <= 16 && out_dim >= 4096) {
+                dim3 grid((out_dim + 63) / 64, 1);
+                return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_nosmem_kernel<2>, grid, dim3(128), 0, stream,
+                    (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
+            }
             dim3 grid(n_tiles, (rows + 15) / 16);
             if (n_tiles < 200) {
                 return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_kernel<2, 4>, grid, dim3(128), 0, stream,
@@ -3555,6 +3590,14 @@ int32_t barbatos_q8_0_soa_gemm_q6_preq_f32(
         const int32_t t5 = (d5 + 15) / 16;
         const int32_t total_t = t0 + t1 + t2 + t3 + t4 + t5;
         if (rows >= 9) {
+            if (rows <= 16 && total_t >= 200) {
+                dim3 grid((total_t + 3) / 4, 1);
+                return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_mma_vec128_kernel<2>, grid, dim3(128), 0, stream,
+                    (const uint8_t*)w0, out0, d0, t0, (const uint8_t*)w1, out1, d1, t1,
+                    (const uint8_t*)w2, out2, d2, t2, (const uint8_t*)w3, out3, d3, t3,
+                    (const uint8_t*)w4, out4, d4, t4, (const uint8_t*)w5, out5, d5, t5,
+                    (const SmemQ8_1*)x_q8_1, rows, in_dim);
+            }
             dim3 grid(total_t, (rows + 15) / 16);
             if (total_t < 200) {
                 return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_mma_kernel<2, 4>, grid, dim3(128), 0, stream,
@@ -3710,19 +3753,31 @@ int32_t barbatos_q8_0_soa_shexp_fused_multi_f32(
     void* stream
 ) {
     if (rows <= 0) return 0;
-    if (rows > 8 || in_dim <= 0 || n_ff <= 0 || out_dim <= 0 || (in_dim & 31) != 0 || (n_ff & 31) != 0) {
+    if (rows > 16 || in_dim <= 0 || n_ff <= 0 || out_dim <= 0 || (in_dim & 31) != 0 || (n_ff & 31) != 0) {
         return (int32_t)cudaErrorInvalidValue;
     }
     const unsigned g1 = (unsigned)((n_ff >> 5) + 1);
+    const unsigned g2 = (unsigned)((out_dim + 15) / 16);
+    if (rows <= 8) {
+        cudaError_t err = barbatos_launch_pdl(
+            q8_0_soa_shexp_swiglu_q8_scalar_multi_kernel<1>, dim3(g1), dim3(256), 0, stream,
+            (const uint8_t*)w_gate_soa, (const uint8_t*)w_up_soa, w_gate_inp_bf16,
+            (const SmemQ8_1*)x_q8_1, x_f32, (SmemQ8_1*)shexp_h_q8_buf, shexp_sig_buf,
+            rows, n_ff, in_dim);
+        if (err != cudaSuccess) return (int32_t)err;
+        return (int32_t)barbatos_launch_pdl(
+            q8_0_soa_shexp_down_gate_add_multi_kernel<1>, dim3(g2), dim3(64), 0, stream,
+            (const uint8_t*)w_down_soa, (const SmemQ8_1*)shexp_h_q8_buf, shexp_sig_buf,
+            branch_out_inout, rows, out_dim, n_ff);
+    }
     cudaError_t err = barbatos_launch_pdl(
-        q8_0_soa_shexp_swiglu_q8_scalar_multi_kernel, dim3(g1), dim3(256), 0, stream,
+        q8_0_soa_shexp_swiglu_q8_scalar_multi_kernel<2>, dim3(g1), dim3(256), 0, stream,
         (const uint8_t*)w_gate_soa, (const uint8_t*)w_up_soa, w_gate_inp_bf16,
         (const SmemQ8_1*)x_q8_1, x_f32, (SmemQ8_1*)shexp_h_q8_buf, shexp_sig_buf,
         rows, n_ff, in_dim);
     if (err != cudaSuccess) return (int32_t)err;
-    const unsigned g2 = (unsigned)((out_dim + 15) / 16);
     return (int32_t)barbatos_launch_pdl(
-        q8_0_soa_shexp_down_gate_add_multi_kernel, dim3(g2), dim3(64), 0, stream,
+        q8_0_soa_shexp_down_gate_add_multi_kernel<2>, dim3(g2), dim3(64), 0, stream,
         (const uint8_t*)w_down_soa, (const SmemQ8_1*)shexp_h_q8_buf, shexp_sig_buf,
         branch_out_inout, rows, out_dim, n_ff);
 }
@@ -3743,7 +3798,7 @@ int32_t barbatos_bf16_gemm_f32(
         return (int32_t)barbatos_launch_pdl(bf16_gemm_small_out_kernel, dim3((unsigned)rows), dim3(256), 0, stream,
             w_bf16, x_f32, out_f32, out_dim, in_dim);
     }
-    if (rows >= 16 && out_dim >= 32 && (in_dim & 31) == 0
+    if (rows >= 9 && out_dim >= 32 && (in_dim & 31) == 0
         && (((uintptr_t)w_bf16) & 15) == 0 && (((uintptr_t)x_f32) & 15) == 0) {
         const int32_t tile64_ctas = ((out_dim + 63) / 64) * ((rows + 63) / 64);
         if (tile64_ctas >= 128) {

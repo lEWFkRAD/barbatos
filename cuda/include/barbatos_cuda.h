@@ -109,6 +109,30 @@ int32_t barbatos_sample_topkp_f32(
     void* stream
 );
 
+// 32-byte per-row logit penalty descriptor for barbatos_apply_penalties_f32.
+typedef struct BarbatosLogitPenaltyDesc {
+    float presence_penalty;
+    float frequency_penalty;
+    float repetition_penalty;
+    int32_t n_entries;
+    int32_t entry_offset;
+    int32_t pad0;
+    int32_t pad1;
+    int32_t pad2;
+} BarbatosLogitPenaltyDesc;
+
+// GPU-side CUDA-Graph-capturable in-place presence/frequency/repetition logit penalty pass.
+// Runs before barbatos_sample_topkp_f32; no-op in ~1us when n_entries == 0 or penalties are neutral.
+int32_t barbatos_apply_penalties_f32(
+    float* logits,
+    int32_t rows,
+    int32_t vocab,
+    const void* descs_dev,
+    const int32_t* token_ids_dev,
+    const uint16_t* token_counts_dev,
+    void* stream
+);
+
 // CUDA Graph capture/replay for zero-launch-overhead 48-visit decode!
 int32_t barbatos_graph_begin_capture(void* stream);
 int32_t barbatos_graph_end_capture(void* stream, void** out_exec);
@@ -1202,6 +1226,46 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_1row_f32(
     void* split_scratch,
     int32_t pos_start,
     const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_prep_all_batch_f32(
+    const float* q_proj,
+    const float* k_proj,
+    const float* v_proj,
+    const float* q_norm,
+    const float* k_norm,
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    float* q_out,
+    float* gate_out,
+    float* idx_q_out,
+    const void* slots_dev,
+    const int32_t* pos_dev,
+    int32_t b_len,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const void* slots_dev,
+    void* out_q8,
+    void* split_scratch,
+    const int32_t* pos_dev,
+    int32_t b_len,
     int32_t n_head,
     int32_t n_head_kv,
     int32_t budget,

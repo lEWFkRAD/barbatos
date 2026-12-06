@@ -26,6 +26,10 @@ pub const QWEN4_MAX_EXEC_ROWS: usize = 2048;
 pub const QWEN4_QSA_MAX_IDX_BLOCKS: usize = 131_072;
 /// Max cached entries in `batch_graphs` and `batch_spec_graphs` to prevent unbounded permutation growth.
 const QWEN4_MAX_BATCH_GRAPH_CACHE: usize = 64;
+const QWEN4_PENALTY_WINDOW: usize = 1024;
+const QWEN4_PENALTY_MAX_UNIQUE: usize = 1024;
+/// Max concurrent lanes supported by Qwen4 continuous batching (`1 <= B <= 16`).
+pub const QWEN4_MAX_BATCH_DECODE: usize = 16;
 /// Max concurrent lanes supported by Qwen4 Batched DFlash2 speculative verify (`B <= 6`).
 pub const QWEN4_BATCH_SPEC_MAX_B: usize = 6;
 /// Max tokens per lane in Qwen4 Batched DFlash2 (`1 anchor + 3 drafts = 4` -> `B * K <= 24` rows!).
@@ -37,14 +41,17 @@ static NEXT_QWEN4_EXEC_UID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_QWEN4_LOOP_FP: parking_lot::Mutex<Option<Qwen4LoopFingerprint>> =
     parking_lot::Mutex::new(None);
 
-/// Per-request sampling parameters for GPU `barbatos_sample_topkp_f32`.
-/// When `temperature <= 0.0`, selects exact greedy argmax.
+/// Per-request sampling parameters for GPU `barbatos_sample_topkp_f32` + `barbatos_apply_penalties_f32`.
+/// When `temperature <= 0.0`, selects exact greedy argmax (after any active logit penalties).
 #[derive(Debug, Clone, Copy)]
 pub struct Qwen4SamplingParams {
     pub temperature: f32,
     pub top_k: i32,
     pub top_p: f32,
     pub min_p: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub repetition_penalty: f32,
 }
 
 impl Qwen4SamplingParams {
@@ -54,18 +61,57 @@ impl Qwen4SamplingParams {
             top_k: 0,
             top_p: 1.0,
             min_p: 0.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
         }
     }
 
-    /// Qwen3.5/4 recommended sampling defaults (`top_k=20, top_p=0.95, min_p=0.05`) with optional overrides.
+    /// Qwen3.5/4 recommended sampling defaults (`top_k=20, top_p=0.95, min_p=0.0`) with optional overrides.
     pub fn for_qwen4(temperature: f32, top_k: Option<i32>, top_p: Option<f32>, min_p: Option<f32>) -> Self {
         Self {
             temperature,
             top_k: top_k.unwrap_or(20),
             top_p: top_p.unwrap_or(0.95),
-            min_p: min_p.unwrap_or(0.05),
+            min_p: min_p.unwrap_or(0.0),
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
         }
     }
+
+    pub fn with_penalties(
+        mut self,
+        presence_penalty: f32,
+        frequency_penalty: f32,
+        repetition_penalty: f32,
+    ) -> Self {
+        self.presence_penalty = presence_penalty.clamp(-2.0, 2.0);
+        self.frequency_penalty = frequency_penalty.clamp(-2.0, 2.0);
+        self.repetition_penalty = if repetition_penalty.is_finite() && repetition_penalty > 0.0 {
+            repetition_penalty.clamp(0.1, 4.0)
+        } else {
+            1.0
+        };
+        self
+    }
+
+    pub fn has_penalties(&self) -> bool {
+        self.presence_penalty.abs() > 1e-6
+            || self.frequency_penalty.abs() > 1e-6
+            || (self.repetition_penalty - 1.0).abs() > 1e-6
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct QsaBatchSlotGpu {
+    k_cache: u64,
+    v_cache: u64,
+    idx_k_raw_cache: u64,
+    idx_k_blk_cache: u64,
+    max_ctx: i32,
+    pad: i32,
 }
 
 #[repr(C, align(16))]
@@ -245,6 +291,9 @@ pub struct Qwen4SlotStateGpu {
     pub graph_replays: u64,
     /// Lazily allocated 5-layer FP16 sliding-window KV ring (~20 MiB) for Qwen4 DFlash2 drafter.
     pub dflash2: Option<Qwen4Dflash2SlotState>,
+    /// Rolling window of recent generated tokens in the active turn for GPU presence/frequency/repetition penalties.
+    pub gen_penalty_ring: std::collections::VecDeque<u32>,
+    pub gen_penalty_counts: std::collections::HashMap<u32, u16>,
 }
 
 impl Qwen4SlotStateGpu {
@@ -379,7 +428,31 @@ impl Qwen4SlotStateGpu {
             graph_captures: 0,
             graph_replays: 0,
             dflash2: None,
+            gen_penalty_ring: std::collections::VecDeque::with_capacity(QWEN4_PENALTY_WINDOW),
+            gen_penalty_counts: std::collections::HashMap::with_capacity(256),
         })
+    }
+
+    pub fn reset_gen_penalty_window(&mut self) {
+        self.gen_penalty_ring.clear();
+        self.gen_penalty_counts.clear();
+    }
+
+    pub fn record_gen_token(&mut self, tok: u32) {
+        if self.gen_penalty_ring.len() >= QWEN4_PENALTY_WINDOW {
+            if let Some(old) = self.gen_penalty_ring.pop_front() {
+                if let Some(c) = self.gen_penalty_counts.get_mut(&old) {
+                    if *c <= 1 {
+                        self.gen_penalty_counts.remove(&old);
+                    } else {
+                        *c -= 1;
+                    }
+                }
+            }
+        }
+        self.gen_penalty_ring.push_back(tok);
+        let entry = self.gen_penalty_counts.entry(tok).or_insert(0);
+        *entry = entry.saturating_add(1);
     }
 
     pub fn reset(&mut self, stream: &CudaStream) -> Result<()> {
@@ -387,6 +460,7 @@ impl Qwen4SlotStateGpu {
         self.ple_prev_tokens = [self.eos_token_id, self.eos_token_id];
         self.prefix_tokens.clear();
         self.prefix_passes = 0;
+        self.reset_gen_penalty_window();
         // Invalidate snapshot metadata whenever KV positions [0..) will be overwritten
         // (keep allocated DeviceBufs for zero-alloc reuse).
         if let Some(ref mut s) = self.prefix_snap {
@@ -692,12 +766,16 @@ struct Qwen4Scratch {
     topk_entropy: DeviceBuf,  // [1] f32
     topk_margin: DeviceBuf,   // [1] f32
     loop_drift: DeviceBuf,    // [R * 4] f32 per-stream pass-0->pass-1 L2 drift telemetry
-    // Continuous-batching & GPU top-k/top-p sampling scratch (~8 MiB total)
-    batch_gdn_ptrs: DeviceBuf,    // [64 * 8 * 2] u64 (conv_ptrs + ssm_ptrs for up to B=8 lanes)
-    d_pos_batch: DeviceBuf,       // [8] i32 per-lane dynamic KV positions for CUDA-Graphed batch steps!
-    batch_logits: DeviceBuf,      // [8, 248320] F32 (~7.95 MiB)
-    sample_params_dev: DeviceBuf, // [8] SampleTopKpParamsGpu (256 B)
-    sample_out_ids: DeviceBuf,    // [8] i32 (32 B)
+    // Continuous-batching & GPU top-k/top-p sampling scratch (~16 MiB total, supports up to B=16 lanes)
+    batch_gdn_ptrs: DeviceBuf,    // [64 * QWEN4_MAX_BATCH_DECODE * 2] u64 (conv_ptrs + ssm_ptrs)
+    batch_qsa_ptrs: DeviceBuf,    // [32 * QWEN4_MAX_BATCH_DECODE] QsaBatchSlotGpu
+    d_pos_batch: DeviceBuf,       // [QWEN4_MAX_BATCH_DECODE] i32 per-lane dynamic KV positions for CUDA-Graphed batch steps!
+    batch_logits: DeviceBuf,      // [QWEN4_MAX_BATCH_DECODE, 248320] F32 (~15.9 MiB)
+    sample_params_dev: DeviceBuf, // [24] SampleTopKpParamsGpu
+    sample_out_ids: DeviceBuf,    // [24] i32
+    pen_descs_dev: DeviceBuf,     // [max(24, B)] BarbatosLogitPenaltyDesc
+    pen_ids_dev: DeviceBuf,       // [B * QWEN4_PENALTY_MAX_UNIQUE] i32
+    pen_counts_dev: DeviceBuf,    // [B * QWEN4_PENALTY_MAX_UNIQUE] u16
 }
 
 impl Qwen4Scratch {
@@ -729,7 +807,7 @@ impl Qwen4Scratch {
             idx_q_in: DeviceBuf::alloc(r * 512 * 4)?,
             idx_k_in: DeviceBuf::alloc(r * 128 * 4)?,
             idx_q_out: DeviceBuf::alloc(r * 512 * 4)?,
-            qsa_split_buf: DeviceBuf::alloc(8 * 1536 * 1024)?,
+            qsa_split_buf: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * 1536 * 1024)?,
             ple_emb: DeviceBuf::alloc(r * 2048 * 4)?,
             ple_key: DeviceBuf::alloc(r * 8192 * 4)?,
             ple_val: DeviceBuf::alloc(r * 2048 * 4)?,
@@ -749,11 +827,18 @@ impl Qwen4Scratch {
             topk_entropy: DeviceBuf::alloc(4)?,
             topk_margin: DeviceBuf::alloc(4)?,
             loop_drift: DeviceBuf::alloc(r * 4 * 4)?,
-            batch_gdn_ptrs: DeviceBuf::alloc(64 * 8 * 2 * 8)?,
-            d_pos_batch: DeviceBuf::alloc(QDF2_BLOCK * 4)?,
-            batch_logits: DeviceBuf::alloc(QDF2_BLOCK * n_vocab * 4)?,
-            sample_params_dev: DeviceBuf::alloc(QWEN4_BATCH_SPEC_MAX_ROWS * std::mem::size_of::<SampleTopKpParamsGpu>())?,
-            sample_out_ids: DeviceBuf::alloc(QWEN4_BATCH_SPEC_MAX_ROWS * 4)?,
+            batch_gdn_ptrs: DeviceBuf::alloc(64 * QWEN4_MAX_BATCH_DECODE * 2 * 8)?,
+            batch_qsa_ptrs: DeviceBuf::alloc(32 * QWEN4_MAX_BATCH_DECODE * std::mem::size_of::<QsaBatchSlotGpu>())?,
+            d_pos_batch: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * 4)?,
+            batch_logits: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * n_vocab * 4)?,
+            sample_params_dev: DeviceBuf::alloc(QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE) * std::mem::size_of::<SampleTopKpParamsGpu>())?,
+            sample_out_ids: DeviceBuf::alloc(QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE) * 4)?,
+            pen_descs_dev: DeviceBuf::alloc(
+                QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE)
+                    * std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>(),
+            )?,
+            pen_ids_dev: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * QWEN4_PENALTY_MAX_UNIQUE * 4)?,
+            pen_counts_dev: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * QWEN4_PENALTY_MAX_UNIQUE * 2)?,
         })
     }
 }
@@ -1559,8 +1644,12 @@ impl Qwen4Executor {
                 slot.pos as i32
             }
             Qwen4SlotTarget::Batch(slots) => {
-                if slots.len() != rows || rows > QDF2_BLOCK {
-                    bail!("Qwen4 batch size mismatch: slots={} tokens={} (max={QDF2_BLOCK})", slots.len(), rows);
+                if slots.len() != rows || rows > QWEN4_MAX_BATCH_DECODE {
+                    bail!(
+                        "Qwen4 batch size mismatch: slots={} tokens={} (max={QWEN4_MAX_BATCH_DECODE})",
+                        slots.len(),
+                        rows
+                    );
                 }
                 for (bi, s) in slots.iter().enumerate() {
                     let end = s
@@ -1709,6 +1798,43 @@ impl Qwen4Executor {
                         &self.stream,
                     )?;
                 }
+                if is_batch {
+                    let mut qsa_h = Vec::with_capacity(n_full_visits * b_len);
+                    for f_idx in 0..n_full_visits {
+                        for s in slots.iter() {
+                            qsa_h.push(QsaBatchSlotGpu {
+                                k_cache: s.qsa_k[f_idx].as_ptr() as u64,
+                                v_cache: s.qsa_v[f_idx].as_ptr() as u64,
+                                idx_k_raw_cache: s.qsa_idx_k_raw[f_idx].as_ptr() as u64,
+                                idx_k_blk_cache: s.qsa_idx_k_blk[f_idx].as_ptr() as u64,
+                                max_ctx: s.max_ctx as i32,
+                                pad: 0,
+                            });
+                        }
+                    }
+                    let qsa_bytes = qsa_h.len() * std::mem::size_of::<QsaBatchSlotGpu>();
+                    if qsa_bytes > self.scratch.batch_qsa_ptrs.bytes() {
+                        bail!(
+                            "batch_qsa_ptrs overflow: need {qsa_bytes} B > scratch {} B",
+                            self.scratch.batch_qsa_ptrs.bytes()
+                        );
+                    }
+                    unsafe {
+                        self.scratch.batch_qsa_ptrs.copy_from_host_async(
+                            std::slice::from_raw_parts(qsa_h.as_ptr() as *const u8, qsa_bytes),
+                            &self.stream,
+                        )?;
+                    }
+                    if !use_dpos {
+                        let pos_h: Vec<i32> = slots.iter().map(|s| s.pos as i32).collect();
+                        unsafe {
+                            self.scratch.d_pos_batch.copy_from_host_async(
+                                std::slice::from_raw_parts(pos_h.as_ptr() as *const u8, pos_h.len() * 4),
+                                &self.stream,
+                            )?;
+                        }
+                    }
+                }
             }
         }
 
@@ -1793,7 +1919,7 @@ impl Qwen4Executor {
         let mut ple_handle = ple_handle;
         static PROFILE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let prof = *PROFILE_ON.get_or_init(|| std::env::var("BARBATOS_QWEN4_PROFILE").as_deref() == Ok("1"))
-            && !ple_preloaded;
+            && (!ple_preloaded || matches!(target, Qwen4SlotTarget::Batch(_)));
         let (mut t_v4, mut t_ple, mut t_hc, mut t_gdn_proj, mut t_gdn_rec, mut t_qsa_proj, mut t_qsa_attn, mut t_moe_r, mut t_moe_s, mut t_lm) =
             (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut prof_t0 = std::time::Instant::now();
@@ -2157,7 +2283,7 @@ impl Qwen4Executor {
                 }
             });
             let attn_q8_ready = rows >= 1
-                && rows <= QDF2_BLOCK
+                && rows <= QWEN4_MAX_BATCH_DECODE
                 && hc_c == 4
                 && (h_dim & 31) == 0
                 && g.hc_lowrank == 256
@@ -2585,66 +2711,54 @@ impl Qwen4Executor {
                     prof_lap(&mut t_qsa_proj, &mut prof_t0, &self.stream)?;
                     match &mut target {
                         Qwen4SlotTarget::Batch(slots) => {
-                            let q_proj_stride = (q_dim as usize) * 2;
-                            let kv_stride = g.n_head_kv * g.head_dim;
-                            let q_stride = q_dim as usize;
-                            let q8_row_bytes = (q_stride / 32) * 48;
-                            for (bi, s) in slots.iter_mut().enumerate() {
-                                let dpos_bi = if use_dpos {
-                                    unsafe { (self.scratch.d_pos_batch.as_ptr() as *const i32).add(bi) }
-                                } else {
-                                    std::ptr::null()
-                                };
-                                let pos_bi = if use_dpos { 0 } else { s.pos as i32 };
-                                check(unsafe {
-                                    ffi::barbatos_qwen4_qsa_prep_all_1row_f32(
-                                        (self.scratch.qkv_buf.as_ptr() as *const f32).add(bi * q_proj_stride),
-                                        (self.scratch.qsa_k.as_ptr() as *const f32).add(bi * kv_stride),
-                                        (self.scratch.qsa_v.as_ptr() as *const f32).add(bi * kv_stride),
-                                        qsa.attn_q_norm.as_ptr() as *const f32,
-                                        qsa.attn_k_norm.as_ptr() as *const f32,
-                                        (self.scratch.idx_q_in.as_ptr() as *const f32).add(bi * 512),
-                                        (self.scratch.idx_k_in.as_ptr() as *const f32).add(bi * 128),
-                                        qsa.idx_q_norm.as_ptr() as *const f32,
-                                        qsa.idx_k_norm.as_ptr() as *const f32,
-                                        (self.scratch.gdn_out.as_mut_ptr() as *mut f32).add(bi * q_stride),
-                                        (self.scratch.z_gate.as_mut_ptr() as *mut f32).add(bi * q_stride),
-                                        s.qsa_k[f_idx].as_mut_ptr() as *mut u8,
-                                        s.qsa_v[f_idx].as_mut_ptr() as *mut u8,
-                                        (self.scratch.idx_q_out.as_mut_ptr() as *mut f32).add(bi * 512),
-                                        s.qsa_idx_k_raw[f_idx].as_mut_ptr() as *mut f32,
-                                        s.qsa_idx_k_blk[f_idx].as_mut_ptr() as *mut u8,
-                                        pos_bi,
-                                        dpos_bi,
-                                        s.max_ctx as i32,
-                                        g.n_head as i32,
-                                        g.n_head_kv as i32,
-                                        g.head_dim as i32,
-                                        g.rope_dim as i32,
-                                        g.rope_theta,
-                                        g.rms_eps,
-                                        st,
-                                    )
-                                })?;
-                                check(unsafe {
-                                    ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_1row_f32(
-                                        (self.scratch.gdn_out.as_ptr() as *const f32).add(bi * q_stride),
-                                        (self.scratch.z_gate.as_ptr() as *const f32).add(bi * q_stride),
-                                        s.qsa_k[f_idx].as_ptr() as *const u8,
-                                        s.qsa_v[f_idx].as_ptr() as *const u8,
-                                        (self.scratch.idx_q_out.as_ptr() as *const f32).add(bi * 512),
-                                        s.qsa_idx_k_blk[f_idx].as_ptr() as *const u8,
-                                        (self.scratch.q8_act.as_mut_ptr() as *mut u8).add(bi * q8_row_bytes) as *mut std::ffi::c_void,
-                                        self.scratch.qsa_split_buf.as_mut_ptr(),
-                                        pos_bi,
-                                        dpos_bi,
-                                        g.n_head as i32,
-                                        g.n_head_kv as i32,
-                                        g.indexer_budget as i32,
-                                        st,
-                                    )
-                                })?;
-                            }
+                            let b_len = slots.len();
+                            let qsa_slots_visit = unsafe {
+                                (self.scratch.batch_qsa_ptrs.as_ptr() as *const QsaBatchSlotGpu)
+                                    .add(f_idx * b_len)
+                                    as *const std::ffi::c_void
+                            };
+                            check(unsafe {
+                                ffi::barbatos_qwen4_qsa_prep_all_batch_f32(
+                                    self.scratch.qkv_buf.as_ptr() as *const f32,
+                                    self.scratch.qsa_k.as_ptr() as *const f32,
+                                    self.scratch.qsa_v.as_ptr() as *const f32,
+                                    qsa.attn_q_norm.as_ptr() as *const f32,
+                                    qsa.attn_k_norm.as_ptr() as *const f32,
+                                    self.scratch.idx_q_in.as_ptr() as *const f32,
+                                    self.scratch.idx_k_in.as_ptr() as *const f32,
+                                    qsa.idx_q_norm.as_ptr() as *const f32,
+                                    qsa.idx_k_norm.as_ptr() as *const f32,
+                                    self.scratch.gdn_out.as_mut_ptr() as *mut f32,
+                                    self.scratch.z_gate.as_mut_ptr() as *mut f32,
+                                    self.scratch.idx_q_out.as_mut_ptr() as *mut f32,
+                                    qsa_slots_visit,
+                                    self.scratch.d_pos_batch.as_ptr() as *const i32,
+                                    b_len as i32,
+                                    g.n_head as i32,
+                                    g.n_head_kv as i32,
+                                    g.head_dim as i32,
+                                    g.rope_dim as i32,
+                                    g.rope_theta,
+                                    g.rms_eps,
+                                    st,
+                                )
+                            })?;
+                            check(unsafe {
+                                ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32(
+                                    self.scratch.gdn_out.as_ptr() as *const f32,
+                                    self.scratch.z_gate.as_ptr() as *const f32,
+                                    self.scratch.idx_q_out.as_ptr() as *const f32,
+                                    qsa_slots_visit,
+                                    self.scratch.q8_act.as_mut_ptr(),
+                                    self.scratch.qsa_split_buf.as_mut_ptr(),
+                                    self.scratch.d_pos_batch.as_ptr() as *const i32,
+                                    b_len as i32,
+                                    g.n_head as i32,
+                                    g.n_head_kv as i32,
+                                    g.indexer_budget as i32,
+                                    st,
+                                )
+                            })?;
                             prof_lap(&mut t_qsa_attn, &mut prof_t0, &self.stream)?;
                         }
                         Qwen4SlotTarget::BatchSpec { slots, k_steps } => {
@@ -2990,11 +3104,11 @@ impl Qwen4Executor {
                     prof_lap(&mut t_qsa_proj, &mut prof_t0, &self.stream)?;
                 }
             }
-            // ---- Fused post-attn HC inject-add + pre-FFN HC group RMSNorm/Q8_1 (rows = 1..=8)! ----
+            // ---- Fused post-attn HC inject-add + pre-FFN HC group RMSNorm/Q8_1 (rows = 1..=16)! ----
             let hc_ffn = &self.weights.layers[l].hc_ffn;
             let mut ffn_q8_ready = false;
             if rows >= 1
-                && rows <= QDF2_BLOCK
+                && rows <= QWEN4_MAX_BATCH_DECODE
                 && hc_c == 4
                 && (hc_dim & 31) == 0
                 && g.hc_lowrank == 256
@@ -3224,7 +3338,7 @@ impl Qwen4Executor {
                         st,
                     )
                 })?;
-            } else if rows <= 8
+            } else if rows <= QWEN4_MAX_BATCH_DECODE
                 && (h_dim & 127) == 0
                 && (g.n_ff_shared & 31) == 0
                 && g.n_ff_shared >= 64
@@ -3579,7 +3693,7 @@ impl Qwen4Executor {
         if is_batch && compute_last_logits {
             // Batched multi-slot continuous-batching head: fused output_hc -> Q8_1, ONE batched LM_HEAD into `batch_logits`!
             let out_q8_multi = rows >= 2
-                && rows <= QDF2_BLOCK
+                && rows <= QWEN4_MAX_BATCH_DECODE
                 && hc_c == 4
                 && (h_dim & 31) == 0
                 && g.hc_lowrank == 256
@@ -3635,6 +3749,7 @@ impl Qwen4Executor {
             } else {
                 Self::run_hc_pre(&g, &mut self.scratch, &self.stream, &self.weights.output_hc, rows_i, false, next_hc_normed)?;
             }
+            prof_lap(&mut t_hc, &mut prof_t0, &self.stream)?;
             if let Some(ref out_q8) = self.weights.output_q8_soa {
                 if !out_q8_multi {
                     check(unsafe {
@@ -3671,6 +3786,7 @@ impl Qwen4Executor {
                     )
                 })?;
             }
+            prof_lap(&mut t_lm, &mut prof_t0, &self.stream)?;
         } else if capture_spec_snaps && ((is_batch_spec && self.batch_spec.is_some()) || (!is_batch_spec && self.spec_snap.is_some())) {
             // Batched verification head (single-lane K<=8 OR multi-lane B*K<=24): fused multi-row output_hc -> Q8_1, ONE batched lm_head GEMM, + GPU sampling!
             let out_q8_multi = rows >= 2
@@ -3780,6 +3896,17 @@ impl Qwen4Executor {
                     )
                 })?;
             }
+            check(unsafe {
+                ffi::barbatos_apply_penalties_f32(
+                    vlogits_ptr,
+                    rows_i,
+                    g.n_vocab as i32,
+                    self.scratch.pen_descs_dev.as_ptr(),
+                    self.scratch.pen_ids_dev.as_ptr() as *const i32,
+                    self.scratch.pen_counts_dev.as_ptr() as *const u16,
+                    st,
+                )
+            })?;
             check(unsafe {
                 ffi::barbatos_sample_topkp_f32(
                     vlogits_ptr as *const f32,
@@ -4459,6 +4586,7 @@ impl Qwen4Executor {
                 &self.stream,
             )?;
         }
+        self.stage_penalties_for_single_slot(slot, sampling, rows)?;
 
         self.last_spec_slot_uid = None;
         self.last_spec_verify_rows = 0;
@@ -4606,6 +4734,112 @@ impl Qwen4Executor {
         }
     }
 
+    fn stage_penalties_for_single_slot(
+        &mut self,
+        slot: &Qwen4SlotStateGpu,
+        sampling: Qwen4SamplingParams,
+        rows: usize,
+    ) -> Result<()> {
+        let mut descs_h = vec![barbatos_cuda_sys::BarbatosLogitPenaltyDesc::default(); rows];
+        if sampling.has_penalties() && !slot.gen_penalty_counts.is_empty() {
+            let n_entries = slot.gen_penalty_counts.len().min(QWEN4_PENALTY_MAX_UNIQUE);
+            let mut ids_h = Vec::with_capacity(n_entries);
+            let mut cnts_h = Vec::with_capacity(n_entries);
+            for (&tok, &cnt) in slot.gen_penalty_counts.iter().take(n_entries) {
+                ids_h.push(tok as i32);
+                cnts_h.push(cnt);
+            }
+            unsafe {
+                self.scratch.pen_ids_dev.copy_from_host_async(
+                    std::slice::from_raw_parts(ids_h.as_ptr() as *const u8, ids_h.len() * 4),
+                    &self.stream,
+                )?;
+                self.scratch.pen_counts_dev.copy_from_host_async(
+                    std::slice::from_raw_parts(cnts_h.as_ptr() as *const u8, cnts_h.len() * 2),
+                    &self.stream,
+                )?;
+            }
+            let desc = barbatos_cuda_sys::BarbatosLogitPenaltyDesc {
+                presence_penalty: sampling.presence_penalty,
+                frequency_penalty: sampling.frequency_penalty,
+                repetition_penalty: sampling.repetition_penalty,
+                n_entries: n_entries as i32,
+                entry_offset: 0,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            };
+            for d in &mut descs_h {
+                *d = desc;
+            }
+        }
+        unsafe {
+            self.scratch.pen_descs_dev.copy_from_host_async(
+                std::slice::from_raw_parts(
+                    descs_h.as_ptr() as *const u8,
+                    rows * std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>(),
+                ),
+                &self.stream,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn stage_penalties_for_batch_slots(
+        &mut self,
+        slots: &[&mut Qwen4SlotStateGpu],
+        samplings: &[Qwen4SamplingParams],
+        rows_per_lane: usize,
+    ) -> Result<()> {
+        let total_rows = slots.len() * rows_per_lane;
+        let mut descs_h = vec![barbatos_cuda_sys::BarbatosLogitPenaltyDesc::default(); total_rows];
+        let mut ids_h: Vec<i32> = Vec::new();
+        let mut cnts_h: Vec<u16> = Vec::new();
+        for (bi, (s, &sp)) in slots.iter().zip(samplings.iter()).enumerate() {
+            if sp.has_penalties() && !s.gen_penalty_counts.is_empty() {
+                let off = ids_h.len();
+                let n_entries = s.gen_penalty_counts.len().min(QWEN4_PENALTY_MAX_UNIQUE);
+                for (&tok, &cnt) in s.gen_penalty_counts.iter().take(n_entries) {
+                    ids_h.push(tok as i32);
+                    cnts_h.push(cnt);
+                }
+                let desc = barbatos_cuda_sys::BarbatosLogitPenaltyDesc {
+                    presence_penalty: sp.presence_penalty,
+                    frequency_penalty: sp.frequency_penalty,
+                    repetition_penalty: sp.repetition_penalty,
+                    n_entries: n_entries as i32,
+                    entry_offset: off as i32,
+                    pad0: 0,
+                    pad1: 0,
+                    pad2: 0,
+                };
+                for r in 0..rows_per_lane {
+                    descs_h[bi * rows_per_lane + r] = desc;
+                }
+            }
+        }
+        unsafe {
+            if !ids_h.is_empty() {
+                self.scratch.pen_ids_dev.copy_from_host_async(
+                    std::slice::from_raw_parts(ids_h.as_ptr() as *const u8, ids_h.len() * 4),
+                    &self.stream,
+                )?;
+                self.scratch.pen_counts_dev.copy_from_host_async(
+                    std::slice::from_raw_parts(cnts_h.as_ptr() as *const u8, cnts_h.len() * 2),
+                    &self.stream,
+                )?;
+            }
+            self.scratch.pen_descs_dev.copy_from_host_async(
+                std::slice::from_raw_parts(
+                    descs_h.as_ptr() as *const u8,
+                    total_rows * std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>(),
+                ),
+                &self.stream,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Forward `tokens` on a single slot and sample the next token on GPU using exact
     /// `temperature + min_p + top_k + top_p` (`barbatos_sample_topkp_f32`).
     pub fn forward_tokens_sampled(
@@ -4615,7 +4849,7 @@ impl Qwen4Executor {
         sampling: Qwen4SamplingParams,
     ) -> Result<u32> {
         self.validate_tokens(tokens, false)?;
-        if sampling.temperature <= 0.0 && tokens.len() == 1 && self.dflash2.is_none() {
+        if sampling.temperature <= 0.0 && !sampling.has_penalties() && tokens.len() == 1 && self.dflash2.is_none() {
             let summary = self.forward_tokens_topk(slot, tokens, 1, false)?;
             return Ok(summary.token_ids.first().copied().unwrap_or(slot.eos_token_id));
         }
@@ -4634,6 +4868,18 @@ impl Qwen4Executor {
                 &self.stream,
             )?;
         }
+        self.stage_penalties_for_single_slot(slot, sampling, 1)?;
+        check(unsafe {
+            ffi::barbatos_apply_penalties_f32(
+                self.scratch.logits.as_mut_ptr() as *mut f32,
+                1,
+                self.weights.geometry.n_vocab as i32,
+                self.scratch.pen_descs_dev.as_ptr(),
+                self.scratch.pen_ids_dev.as_ptr() as *const i32,
+                self.scratch.pen_counts_dev.as_ptr() as *const u16,
+                self.stream.raw(),
+            )
+        })?;
         check(unsafe {
             ffi::barbatos_sample_topkp_f32(
                 self.scratch.logits.as_ptr() as *const f32,
@@ -4655,7 +4901,7 @@ impl Qwen4Executor {
         Ok(out_id[0].max(0) as u32)
     }
 
-    /// True multi-slot continuous-batching step for `1 <= B <= 8` concurrent Qwen4 lanes!
+    /// True multi-slot continuous-batching step for `1 <= B <= 16` concurrent Qwen4 lanes!
     /// Captures the ENTIRE 72-visit + LM_HEAD + GPU `top_k/top_p/min_p` forward pass into ONE
     /// Blackwell CUDA Graph per `(passes, slot_tuple)` -> 1 `cudaGraphLaunch` replacing ~1,080 CPU launches!
     pub fn forward_batch_1tok_sampled(
@@ -4675,9 +4921,9 @@ impl Qwen4Executor {
             }
             return Ok(Vec::new());
         }
-        if b_len != tokens.len() || b_len != sampling.len() || b_len > QDF2_BLOCK {
+        if b_len != tokens.len() || b_len != sampling.len() || b_len > QWEN4_MAX_BATCH_DECODE {
             bail!(
-                "forward_batch_1tok_sampled invalid lengths: slots={b_len} tokens={} sampling={}",
+                "forward_batch_1tok_sampled invalid lengths: slots={b_len} tokens={} sampling={} (max={QWEN4_MAX_BATCH_DECODE})",
                 tokens.len(),
                 sampling.len()
             );
@@ -4707,6 +4953,7 @@ impl Qwen4Executor {
         }
         let pos0s: Vec<i32> = slots.iter().map(|s| s.pos as i32).collect();
 
+        let t_batch_start = std::time::Instant::now();
         // Stage ALL dynamic per-step inputs async H2D BEFORE CUDA Graph launch!
         let ple_idx = self.ple_layer_idx()?;
         if let Some(ple_w) = ple_idx.and_then(|idx| self.weights.layers[idx].ple.as_ref()) {
@@ -4768,6 +5015,26 @@ impl Qwen4Executor {
                 self.scratch.batch_gdn_ptrs.bytes()
             );
         }
+        let mut qsa_h = Vec::with_capacity(n_full_visits * b_len);
+        for f_idx in 0..n_full_visits {
+            for s in slots.iter() {
+                qsa_h.push(QsaBatchSlotGpu {
+                    k_cache: s.qsa_k[f_idx].as_ptr() as u64,
+                    v_cache: s.qsa_v[f_idx].as_ptr() as u64,
+                    idx_k_raw_cache: s.qsa_idx_k_raw[f_idx].as_ptr() as u64,
+                    idx_k_blk_cache: s.qsa_idx_k_blk[f_idx].as_ptr() as u64,
+                    max_ctx: s.max_ctx as i32,
+                    pad: 0,
+                });
+            }
+        }
+        let qsa_bytes = qsa_h.len() * std::mem::size_of::<QsaBatchSlotGpu>();
+        if qsa_bytes > self.scratch.batch_qsa_ptrs.bytes() {
+            bail!(
+                "batch_qsa_ptrs overflow: need {qsa_bytes} B > scratch {} B (n_full={n_full_visits}, B={b_len})",
+                self.scratch.batch_qsa_ptrs.bytes()
+            );
+        }
         let mut params_h = Vec::with_capacity(b_len);
         for (bi, &sp) in sampling.iter().enumerate() {
             params_h.push(Self::make_sample_param_gpu(sp, (pos0s[bi] as u64) ^ ((bi as u64) << 32), true));
@@ -4785,6 +5052,10 @@ impl Qwen4Executor {
                 std::slice::from_raw_parts(ptrs_h.as_ptr() as *const u8, ptrs_bytes),
                 &self.stream,
             )?;
+            self.scratch.batch_qsa_ptrs.copy_from_host_async(
+                std::slice::from_raw_parts(qsa_h.as_ptr() as *const u8, qsa_bytes),
+                &self.stream,
+            )?;
             self.scratch.sample_params_dev.copy_from_host_async(
                 std::slice::from_raw_parts(
                     params_h.as_ptr() as *const u8,
@@ -4793,13 +5064,20 @@ impl Qwen4Executor {
                 &self.stream,
             )?;
         }
+        self.stage_penalties_for_batch_slots(slots, sampling, 1)?;
 
         let cur_fp = self.loop_fingerprint();
         *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
         for s in slots.iter_mut() {
             s.last_loop_fp = cur_fp;
         }
-        let do_df2 = self.dflash2.is_some();
+        // Only capture & commit DFlash2 taps during small batches (B <= 3) where batched speculation
+        // is active; at B >= 4 (K = 1) skipping per-lane ungraphed commit_taps eliminates up to 120
+        // ungraphed CUDA launches + 12x5-layer KV commits per step!
+        // Layer 1 PLE dilated conv1d binds each slot's `ple_conv_hist` GPU pointer directly into the
+        // captured CUDA Graph, so `graph_key` MUST include the ordered `slot_uid` tuple (matching
+        // `batch_spec_graphs`) to prevent cross-slot Layer 1 state corruption.
+        let do_df2 = self.dflash2.is_some() && b_len <= 3;
         let graph_key = (
             self.graph_config_key(do_df2),
             slots.iter().map(|s| s.slot_uid).collect::<Vec<u64>>(),
@@ -4829,6 +5107,17 @@ impl Qwen4Executor {
                     )
                     .and_then(|()| {
                         check(unsafe {
+                            ffi::barbatos_apply_penalties_f32(
+                                self.scratch.batch_logits.as_mut_ptr() as *mut f32,
+                                b_len as i32,
+                                n_vocab,
+                                self.scratch.pen_descs_dev.as_ptr(),
+                                self.scratch.pen_ids_dev.as_ptr() as *const i32,
+                                self.scratch.pen_counts_dev.as_ptr() as *const u16,
+                                st,
+                            )
+                        })?;
+                        check(unsafe {
                             ffi::barbatos_sample_topkp_f32(
                                 self.scratch.batch_logits.as_ptr() as *const f32,
                                 self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
@@ -4851,6 +5140,7 @@ impl Qwen4Executor {
             let graph = self.batch_graphs.get(&graph_key).unwrap();
             graph.launch(&self.stream)?;
         } else {
+            let t_stage_ms = t_batch_start.elapsed().as_secs_f64() * 1000.0;
             self.forward_chunk_inner(
                 Qwen4SlotTarget::Batch(slots),
                 tokens,
@@ -4861,6 +5151,18 @@ impl Qwen4Executor {
                 false,
                 do_df2,
             )?;
+            let t_samp0 = std::time::Instant::now();
+            check(unsafe {
+                ffi::barbatos_apply_penalties_f32(
+                    self.scratch.batch_logits.as_mut_ptr() as *mut f32,
+                    b_len as i32,
+                    self.weights.geometry.n_vocab as i32,
+                    self.scratch.pen_descs_dev.as_ptr(),
+                    self.scratch.pen_ids_dev.as_ptr() as *const i32,
+                    self.scratch.pen_counts_dev.as_ptr() as *const u16,
+                    self.stream.raw(),
+                )
+            })?;
             check(unsafe {
                 ffi::barbatos_sample_topkp_f32(
                     self.scratch.batch_logits.as_ptr() as *const f32,
@@ -4871,9 +5173,20 @@ impl Qwen4Executor {
                     self.stream.raw(),
                 )
             })?;
+            static BATCH_PROF_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *BATCH_PROF_ON.get_or_init(|| std::env::var("BARBATOS_QWEN4_PROFILE").as_deref() == Ok("1")) {
+                self.stream.sync()?;
+                let t_samp_ms = t_samp0.elapsed().as_secs_f64() * 1000.0;
+                let t_all_ms = t_batch_start.elapsed().as_secs_f64() * 1000.0;
+                eprintln!(
+                    "[qwen4-batch-prof] B={b_len} temp0={:.2} stage={t_stage_ms:.2}ms sample={t_samp_ms:.2}ms all={t_all_ms:.2}ms",
+                    sampling[0].temperature
+                );
+            }
         }
 
-        // Keep each lane's DFlash2 KV ring synced across 1-token batch steps so lanes stay spec-hot!
+        // Keep each lane's DFlash2 KV ring synced across small batch steps (B <= 3),
+        // or invalidate the ring at B >= 4 so lanes never draft against a stale gap if they later drop to C=1.
         if do_df2 {
             let n_df_layers = self.dflash2.as_ref().unwrap().weights.layers.len();
             for (bi, s) in slots.iter_mut().enumerate() {
@@ -4884,6 +5197,12 @@ impl Qwen4Executor {
                     (self.dflash2.as_mut(), s.dflash2.as_mut())
                 {
                     df2.commit_taps(df2_slot, bi, 1, pos0s[bi] as usize, &self.stream)?;
+                }
+            }
+        } else if self.dflash2.is_some() {
+            for s in slots.iter_mut() {
+                if let Some(ref mut df2_slot) = s.dflash2 {
+                    df2_slot.reset();
                 }
             }
         }
@@ -5114,6 +5433,7 @@ impl Qwen4Executor {
                 &self.stream,
             )?;
         }
+        self.stage_penalties_for_batch_slots(slots, samplings, k_steps)?;
 
         // 3. Launch (or capture once) the ENTIRE 40-layer Batched Speculative Verify pass into ONE CUDA Graph!
         let cur_fp = self.loop_fingerprint();

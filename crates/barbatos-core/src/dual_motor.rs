@@ -471,7 +471,160 @@ struct Qwen4BatchQueue {
     queue: std::collections::VecDeque<Qwen4BatchReq>,
 }
 
-/// Live Motor B (Looped Qwen4-35B-A3B) Peer Runtime embedded inside Barbatos Twin-Reactor.
+/// Per-request TIR configuration for Qwen4 (Tier-0 + Tier-1 kernel syscalls + read-only outer tool interception).
+#[derive(Debug, Clone)]
+pub struct Qwen4TirOptions {
+    pub mode: barbatos_tir::TirMode,
+    pub tier1_authorized: bool,
+    pub cwd: Option<String>,
+    pub readonly_only: bool,
+    pub call_depth: u8,
+    /// When false (e.g. explicit `X-Basalt-TIR: off` or `BARBATOS_QWEN4_TIR=0`), disables Tier-0 tools too.
+    pub calc_enabled: bool,
+    /// Optional thinking token budget before forcing `</think>\n` transition into final answer.
+    pub reasoning_budget_tokens: Option<usize>,
+    /// Optional OpenAI `stop` sequences that cleanly end generation when matched in emitted text.
+    pub stop_sequences: Vec<String>,
+}
+
+impl Default for Qwen4TirOptions {
+    fn default() -> Self {
+        let env_enabled = std::env::var("BARBATOS_QWEN4_TIR")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"))
+            .unwrap_or(true);
+        Self {
+            mode: barbatos_tir::TirMode::Off,
+            tier1_authorized: false,
+            cwd: None,
+            readonly_only: false,
+            call_depth: 0,
+            calc_enabled: env_enabled,
+            reasoning_budget_tokens: None,
+            stop_sequences: Vec::new(),
+        }
+    }
+}
+
+const QWEN4_LOOP_SINGLE_TOK_CAP: usize = 24;
+const QWEN4_LOOP_WINDOW: usize = 512;
+const QWEN4_LOOP_MIN_SPAN: usize = 64;
+const QWEN4_LOOP_MAX_PERIOD: usize = 128;
+const QWEN4_MAX_TOOL_CALL_BUF_BYTES: usize = 65_536;
+
+fn detect_qwen4_token_cycle(ids: &[u32], min_span: usize, max_period: usize) -> usize {
+    let n = ids.len();
+    if n < min_span {
+        return 0;
+    }
+    let upper = max_period.min(n / 4);
+    for p in 1..=upper {
+        let reps = 4.max(min_span.div_ceil(p));
+        let span = p * reps;
+        if n < span {
+            continue;
+        }
+        let unit = &ids[n - p..];
+        if (1..reps).all(|k| &ids[n - (k + 1) * p..n - k * p] == unit) {
+            return p;
+        }
+    }
+    0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Qwen4GuardAction {
+    None,
+    ForceCloseThink { reason: &'static str, detail: usize },
+    StopLoop { reason: &'static str, detail: usize },
+}
+
+#[derive(Debug)]
+struct Qwen4LoopGuard {
+    reasoning_tokens: usize,
+    budget: Option<usize>,
+    wrapped_think: bool,
+    last_in_think: bool,
+    run_id: Option<u32>,
+    run_n: usize,
+    tail: Vec<u32>,
+}
+
+impl Qwen4LoopGuard {
+    fn new(budget: Option<usize>, initial_in_think: bool) -> Self {
+        Self {
+            reasoning_tokens: 0,
+            budget: budget.filter(|&b| b > 0),
+            wrapped_think: false,
+            last_in_think: initial_in_think,
+            run_id: None,
+            run_n: 0,
+            tail: Vec::with_capacity(QWEN4_LOOP_WINDOW),
+        }
+    }
+
+    fn reset_window(&mut self) {
+        self.run_id = None;
+        self.run_n = 0;
+        self.tail.clear();
+    }
+
+    fn on_token(&mut self, tok: u32, in_think: bool, allow_wrap: bool) -> Qwen4GuardAction {
+        if in_think != self.last_in_think {
+            self.last_in_think = in_think;
+            self.reset_window();
+        }
+        if in_think {
+            self.reasoning_tokens += 1;
+        }
+        if self.run_id == Some(tok) {
+            self.run_n += 1;
+        } else {
+            self.run_id = Some(tok);
+            self.run_n = 1;
+        }
+        self.tail.push(tok);
+        if self.tail.len() > QWEN4_LOOP_WINDOW {
+            let drain = self.tail.len() - QWEN4_LOOP_WINDOW;
+            self.tail.drain(0..drain);
+        }
+
+        let single_hit = self.run_n >= QWEN4_LOOP_SINGLE_TOK_CAP;
+        let cycle_p = if !single_hit && self.tail.len() >= QWEN4_LOOP_MIN_SPAN {
+            detect_qwen4_token_cycle(&self.tail, QWEN4_LOOP_MIN_SPAN, QWEN4_LOOP_MAX_PERIOD)
+        } else {
+            0
+        };
+        let budget_hit = in_think
+            && !self.wrapped_think
+            && self.budget.map_or(false, |b| self.reasoning_tokens >= b);
+
+        if single_hit || cycle_p > 0 || budget_hit {
+            let (reason, detail) = if single_hit {
+                ("single_token_repeat", self.run_n)
+            } else if cycle_p > 0 {
+                ("token_cycle", cycle_p)
+            } else {
+                ("reasoning_budget", self.reasoning_tokens)
+            };
+            if in_think && !self.wrapped_think {
+                if !allow_wrap {
+                    return Qwen4GuardAction::None;
+                }
+                self.wrapped_think = true;
+                self.budget = None;
+                self.last_in_think = false;
+                self.reset_window();
+                return Qwen4GuardAction::ForceCloseThink { reason, detail };
+            }
+            self.reset_window();
+            return Qwen4GuardAction::StopLoop { reason, detail };
+        }
+        Qwen4GuardAction::None
+    }
+}
+
+/// Live Motor B (Looped Qwen4-35B-A3B) Peer Runtime embedded inside Barbatos Twin-Reactor
+/// or hosted standalone (`barbatos serve --model Qwen4-...basalt`).
 /// Services `motor_consult`, `motor_delegate`, standalone `qwen4-35b-a3b`, and EVOI Byte-Trie fusion!
 pub struct Qwen4PeerRuntime {
     pub model_name: String,
@@ -481,8 +634,8 @@ pub struct Qwen4PeerRuntime {
     pub tokenizer: Arc<Qwen4Tokenizer>,
     pub coordinator: Arc<DualMotorCoordinator>,
     exec: parking_lot::FairMutex<Qwen4Executor>,
-    /// Multi-slot KV/recurrent pool (`BARBATOS_QWEN4_SLOTS`, default 5): slots 0..N-2 serve concurrent
-    /// Qwen4 chat lanes with independent GDN/QSA KV + true continuous batching!
+    /// Multi-slot KV/recurrent pool (`BARBATOS_QWEN4_SLOTS`, default 5 dual / 12 standalone):
+    /// concurrent Qwen4 chat lanes with independent GDN/QSA KV + true continuous batching!
     slots: Vec<Mutex<Qwen4SlotStateGpu>>,
     slot_pick_mu: Mutex<()>,
     next_slot_rr: std::sync::atomic::AtomicUsize,
@@ -495,12 +648,17 @@ pub struct Qwen4PeerRuntime {
     batch_tokens: std::sync::atomic::AtomicU64,
     /// Optional Level-3 GPU-resident Plato's Key Bridge (`2304 <-> 2048`, ~18 MiB BF16 VRAM)
     platos_key: Mutex<Option<crate::coupling::PlatosKeyGpu>>,
+    /// Optional isolated `0600` Unix-socket Tier-1 TIR worker client (`tir_worker.py`).
+    worker_client: Mutex<Option<Arc<barbatos_tir::TirWorkerClient>>>,
     /// Lock-free / non-blocking snapshot of DFlash2 telemetry so `/v1/status` never stalls on `exec.lock()`.
     dflash2_stats_cache: Mutex<Option<(u64, u64, u64, u64)>>,
     /// Active default loop passes (`1..=3`) cached lock-free for slot picking & `/v1/status`.
     default_passes: std::sync::atomic::AtomicUsize,
     /// Maximum loop passes (`1..=3`) that GPU slot & snapshot buffers were allocated for.
     max_passes: usize,
+    /// When true (Dual-Motor mode), reserves `slots[n-1]` (capped at 65K ctx) for inter-motor calls.
+    /// When false (standalone Qwen4 mode), ALL `n` slots are full-context chat lanes!
+    reserve_peer_slot: bool,
 }
 
 impl Qwen4PeerRuntime {
@@ -520,6 +678,28 @@ impl Qwen4PeerRuntime {
         ink_sha256: String,
         journal_path: Option<PathBuf>,
     ) -> Result<Arc<Self>> {
+        Self::load_inner(pack_path, max_ctx, max_passes, ink_sha256, journal_path, true)
+    }
+
+    /// Load standalone Qwen4-35B-A3B without Motor A (Inkling): allocates ALL `BARBATOS_QWEN4_SLOTS`
+    /// (default 12 in standalone mode, up to 32) at full `max_ctx` with zero reserved peer tail slot.
+    pub fn load_standalone_with_max_passes(
+        pack_path: &Path,
+        max_ctx: usize,
+        max_passes: usize,
+        journal_path: Option<PathBuf>,
+    ) -> Result<Arc<Self>> {
+        Self::load_inner(pack_path, max_ctx, max_passes, String::new(), journal_path, false)
+    }
+
+    fn load_inner(
+        pack_path: &Path,
+        max_ctx: usize,
+        max_passes: usize,
+        ink_sha256: String,
+        journal_path: Option<PathBuf>,
+        reserve_peer_slot: bool,
+    ) -> Result<Arc<Self>> {
         let max_passes = max_passes.clamp(1, 3);
         let pack = Arc::new(BasaltContainer::open(pack_path)?);
         let qwen_sha = pack
@@ -531,17 +711,18 @@ impl Qwen4PeerRuntime {
         let stream = barbatos_cuda_sys::CudaStream::new()?;
         let weights = Arc::new(Qwen4Weights::load(Arc::clone(&pack), &stream)?);
         let model_name = weights.geometry.model_name.clone();
+        let default_slots = if reserve_peer_slot { 5 } else { 12 };
         let n_slots = std::env::var("BARBATOS_QWEN4_SLOTS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(5)
-            .clamp(1, 8);
+            .unwrap_or(default_slots)
+            .clamp(1, 32);
         let mut slots = Vec::with_capacity(n_slots);
         let mut chat_max_ctx = max_ctx;
         for idx in 0..n_slots {
-            // When n_slots >= 2, the last slot is dedicated exclusively to `eval_topk_sync`
-            // (Dual-Barycenter); capping it at 65K saves ~4.75 GiB VRAM for the full-context chat lanes!
-            let slot_ctx = if n_slots >= 2 && idx == n_slots - 1 {
+            // In Dual-Motor mode (reserve_peer_slot && n_slots >= 2), the last slot is dedicated
+            // exclusively to `eval_topk_sync` (Dual-Barycenter); capping it at 65K saves ~4.75 GiB VRAM!
+            let slot_ctx = if reserve_peer_slot && n_slots >= 2 && idx == n_slots - 1 {
                 max_ctx.min(65536)
             } else {
                 max_ctx
@@ -554,10 +735,12 @@ impl Qwen4PeerRuntime {
         }
         let exec = Qwen4Executor::new_with_max_passes(weights, max_passes)?;
         let init_passes = exec.loop_cfg.passes.clamp(1, max_passes);
-        // Match `ext_slots_b` and `callee_slots_b` to actual physical slots:
-        // when `n_slots >= 2`, slots `0..n_slots-1` serve chat lanes and the single dedicated tail
-        // slot `slots[n_slots - 1]` serves inter-motor callee calls (`callee_slots_b = 1`).
-        let ext_slots_b = if n_slots <= 1 { 1 } else { n_slots - 1 };
+        // Match `ext_slots_b` and `callee_slots_b` to actual physical slots.
+        let ext_slots_b = if !reserve_peer_slot || n_slots <= 1 {
+            n_slots.max(1)
+        } else {
+            n_slots - 1
+        };
         let callee_slots_b = 1;
         let coordinator = Arc::new(DualMotorCoordinator::new(
             10,
@@ -584,15 +767,17 @@ impl Qwen4PeerRuntime {
             decoding_turns: std::sync::atomic::AtomicUsize::new(0),
             batch_q: std::sync::Mutex::new(Qwen4BatchQueue {
                 leader_active: false,
-                queue: std::collections::VecDeque::with_capacity(8),
+                queue: std::collections::VecDeque::with_capacity(16),
             }),
             batch_cv: std::sync::Condvar::new(),
             batch_steps: std::sync::atomic::AtomicU64::new(0),
             batch_tokens: std::sync::atomic::AtomicU64::new(0),
             platos_key: Mutex::new(None),
+            worker_client: Mutex::new(None),
             dflash2_stats_cache: Mutex::new(None),
             default_passes: std::sync::atomic::AtomicUsize::new(init_passes),
             max_passes,
+            reserve_peer_slot,
         }))
     }
 
@@ -666,7 +851,7 @@ impl Qwen4PeerRuntime {
                 let target = self
                     .decoding_turns
                     .load(std::sync::atomic::Ordering::Relaxed)
-                    .clamp(1, self.num_chat_lanes().clamp(1, crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_B));
+                    .clamp(1, self.num_chat_lanes().clamp(1, crate::qwen4_executor::QWEN4_MAX_BATCH_DECODE));
                 if st.queue.len() >= target {
                     self.batch_cv.notify_all();
                 }
@@ -675,10 +860,16 @@ impl Qwen4PeerRuntime {
         };
 
         if is_leader {
-            struct LeaderGuard<'a>(&'a Qwen4PeerRuntime);
+            struct LeaderGuard<'a> {
+                rt: &'a Qwen4PeerRuntime,
+                armed: bool,
+            }
             impl Drop for LeaderGuard<'_> {
                 fn drop(&mut self) {
-                    let mut st = self.0.batch_q.lock().unwrap_or_else(|e| e.into_inner());
+                    if !self.armed {
+                        return;
+                    }
+                    let mut st = self.rt.batch_q.lock().unwrap_or_else(|e| e.into_inner());
                     st.leader_active = false;
                     while let Some(rem) = st.queue.pop_front() {
                         let mut r = rem.reply.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -689,7 +880,10 @@ impl Qwen4PeerRuntime {
                     }
                 }
             }
-            let _guard = LeaderGuard(self);
+            let mut guard = LeaderGuard {
+                rt: self,
+                armed: true,
+            };
 
             static DISABLE_BATCH_SPEC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let allow_batch_spec = !*DISABLE_BATCH_SPEC.get_or_init(|| {
@@ -697,17 +891,21 @@ impl Qwen4PeerRuntime {
             });
             let max_b = self
                 .num_chat_lanes()
-                .clamp(1, crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_B);
+                .clamp(1, crate::qwen4_executor::QWEN4_MAX_BATCH_DECODE);
             loop {
                 let batch = {
                     let mut st = self.batch_q.lock().unwrap();
                     if st.queue.is_empty() {
                         st.leader_active = false;
+                        guard.armed = false;
                         break;
                     }
-                    // Brief burst coalescing: if sibling short prompts are finishing prefill, wait up to 1ms;
-                    // otherwise coalesce active decoders within 250us (waking immediately when all lanes queued!).
-                    let wait_cap = if self.prefilling_turns.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                    // Brief burst coalescing: wake immediately once all active decoders are queued;
+                    // allow up to 1ms when sibling prompts are finishing prefill or >=4 lanes are active
+                    // so Linux CFS wake jitter never splits C=12 into B=11+B=1.
+                    let wait_cap = if self.prefilling_turns.load(std::sync::atomic::Ordering::Relaxed) > 0
+                        || self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed) >= 4
+                    {
                         std::time::Duration::from_millis(1)
                     } else {
                         std::time::Duration::from_micros(250)
@@ -733,6 +931,7 @@ impl Qwen4PeerRuntime {
                     }
                     let Some(first) = st.queue.pop_front() else {
                         st.leader_active = false;
+                        guard.armed = false;
                         break;
                     };
                     let key_passes = first.passes_override;
@@ -802,7 +1001,12 @@ impl Qwen4PeerRuntime {
                         .iter()
                         .map(|r| unsafe { std::slice::from_raw_parts(r.history_ptr, r.history_len) })
                         .collect();
-                    let r = if b_len >= 2 && allow_batch_spec && min_drafts >= 1 && exec.dflash2.is_some() {
+                    let r = if b_len >= 2
+                        && b_len <= crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_B
+                        && allow_batch_spec
+                        && min_drafts >= 1
+                        && exec.dflash2.is_some()
+                    {
                         exec.speculative_batch_step_sampled(
                             &mut slot_refs,
                             &toks,
@@ -810,7 +1014,12 @@ impl Qwen4PeerRuntime {
                             &samplings,
                             min_drafts,
                         )
-                    } else if b_len == 1 && batch_guard.0[0].max_drafts >= 1 && exec.dflash2.is_some() {
+                    } else if b_len == 1
+                        && batch_guard.0[0].max_drafts >= 1
+                        && exec.dflash2.is_some()
+                        && self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed) <= 1
+                        && self.prefilling_turns.load(std::sync::atomic::Ordering::Relaxed) == 0
+                    {
                         exec.speculative_step_sampled(
                             slot_refs[0],
                             toks[0],
@@ -872,6 +1081,7 @@ impl Qwen4PeerRuntime {
                 let mut st = self.batch_q.lock().unwrap();
                 if st.queue.is_empty() {
                     st.leader_active = false;
+                    guard.armed = false;
                     break;
                 }
             }
@@ -922,12 +1132,21 @@ impl Qwen4PeerRuntime {
         self.platos_key.lock().is_some()
     }
 
+    /// Attach an isolated `0600` Unix-socket Tier-1 TIR worker client (`tir_worker.py`) to Qwen4.
+    pub fn attach_tir_worker(&self, client: Arc<barbatos_tir::TirWorkerClient>) {
+        *self.worker_client.lock() = Some(client);
+    }
+
+    pub fn tir_worker_configured(&self) -> bool {
+        self.worker_client.lock().is_some()
+    }
+
     pub fn num_slots(&self) -> usize {
         self.slots.len()
     }
 
     pub fn num_chat_lanes(&self) -> usize {
-        if self.slots.len() <= 1 {
+        if !self.reserve_peer_slot || self.slots.len() <= 1 {
             self.slots.len()
         } else {
             self.slots.len() - 1
@@ -982,7 +1201,7 @@ impl Qwen4PeerRuntime {
         if n <= 1 {
             return (0, self.slots[0].lock());
         }
-        let pool = n - 1;
+        let pool = self.num_chat_lanes().max(1);
         // True multi-turn conversation affinity: only treat a slot as a conversation continuation
         // when the new prompt strictly extends that slot's saved `conv_snap` (the entire prior turn).
         // Two distinct chats sharing the same system prompt or opening boilerplate words will NOT
@@ -1092,7 +1311,7 @@ impl Qwen4PeerRuntime {
         Ok((ntok, tps, passes, prompt_len, tir_hops, loop_mode))
     }
 
-    /// Streaming chat generation with OpenAI `tools` support + native Tier-0 TIR (greedy default).
+    /// Streaming chat generation with OpenAI `tools` support + native TIR (greedy default).
     /// Returns `(tokens_generated, decode_tok_per_sec, loop_passes_used, prompt_tokens, cached_prompt_tokens, tir_hops, loop_mode, has_tool_calls)`.
     pub fn generate_chat_with_tools_sync<F, G>(
         &self,
@@ -1115,6 +1334,7 @@ impl Qwen4PeerRuntime {
             reasoning_effort,
             passes_override,
             Qwen4SamplingParams::greedy(),
+            Qwen4TirOptions::default(),
             None,
             on_delta,
             on_tool_call,
@@ -1122,7 +1342,7 @@ impl Qwen4PeerRuntime {
         )
     }
 
-    /// Streaming chat generation with OpenAI `tools`, native Tier-0 TIR, AND full GPU sampling (`temp/top_k/top_p/min_p`).
+    /// Streaming chat generation with OpenAI `tools`, native TIR, AND full GPU sampling (`temp/top_k/top_p/min_p`).
     #[allow(clippy::too_many_arguments)]
     pub fn generate_chat_with_tools_sampled_sync<F, G>(
         &self,
@@ -1146,6 +1366,7 @@ impl Qwen4PeerRuntime {
             reasoning_effort,
             passes_override,
             sampling,
+            Qwen4TirOptions::default(),
             None,
             on_delta,
             on_tool_call,
@@ -1180,6 +1401,43 @@ impl Qwen4PeerRuntime {
             reasoning_effort,
             passes_override,
             sampling,
+            Qwen4TirOptions::default(),
+            None,
+            on_delta,
+            on_tool_call,
+            is_cancelled,
+        )
+    }
+
+    /// Streaming chat generation with full Tier-0 + Tier-1 TIR (`TirSessionFsm` + `TirWorkerClient`),
+    /// OpenAI `tools`, GPU sampling, and cooperative client-disconnect cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_chat_with_tools_tir_sampled_cancellable_sync<F, G, C>(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+        max_tokens: usize,
+        reasoning_effort: &str,
+        passes_override: Option<usize>,
+        sampling: Qwen4SamplingParams,
+        tir_opts: Qwen4TirOptions,
+        on_delta: F,
+        on_tool_call: G,
+        is_cancelled: C,
+    ) -> Result<(usize, f64, usize, usize, usize, usize, String, bool)>
+    where
+        F: FnMut(&str, bool),
+        G: FnMut(String, serde_json::Value),
+        C: Fn() -> bool,
+    {
+        self.generate_chat_with_tools_inner(
+            messages,
+            tools,
+            max_tokens,
+            reasoning_effort,
+            passes_override,
+            sampling,
+            tir_opts,
             None,
             on_delta,
             on_tool_call,
@@ -1234,6 +1492,191 @@ impl Qwen4PeerRuntime {
         Ok(false)
     }
 
+    /// Encode an injection-safe Qwen4 TIR tool-response continuation:
+    /// fixed ChatML framing uses `allow_special = true`, while untrusted `tool_out` uses `allow_special = false`.
+    fn encode_tir_continuation_ids(
+        &self,
+        closing_tok: u32,
+        tool_out: &str,
+        thinking_disabled: bool,
+    ) -> Vec<u32> {
+        let mut delta_ids = Vec::with_capacity(64 + tool_out.len() / 3);
+        delta_ids.push(closing_tok);
+        delta_ids.extend(self.tokenizer.encode("<|im_end|>\n<|im_start|>tool\n", true));
+        delta_ids.extend(self.tokenizer.encode(tool_out, false));
+        let suffix = if !thinking_disabled {
+            "\n<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        } else {
+            "\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        };
+        delta_ids.extend(self.tokenizer.encode(suffix, true));
+        delta_ids
+    }
+
+    /// Execute one TIR dispatch decision (Tier-0 or Tier-1 worker RPC) while temporarily pausing
+    /// this lane's `decoding_turns` count so sibling C=2..12 lanes never stall waiting on tool I/O!
+    fn execute_qwen4_tir_decision(
+        &self,
+        dec: barbatos_tir::TirDispatchDecision,
+        tier0: &barbatos_tir::Tier0Engine,
+        worker_client: Option<&Arc<barbatos_tir::TirWorkerClient>>,
+        tir_fsm: &mut barbatos_tir::TirSessionFsm,
+    ) -> (String, String) {
+        let t0 = std::time::Instant::now();
+        let (tool_name, summary, output, is_tier0, is_error) = match dec {
+            barbatos_tir::TirDispatchDecision::InterceptTier0 {
+                tool_name,
+                arguments,
+                summary,
+            } => {
+                let res = tier0.execute_blocking(&tool_name, &arguments);
+                (tool_name, summary, res.output, true, !res.ok)
+            }
+            barbatos_tir::TirDispatchDecision::InterceptTier1 {
+                tool_name,
+                worker_method,
+                worker_params,
+                summary,
+            } => {
+                let (out, err) = if let Some(wc) = worker_client {
+                    match tokio::runtime::Handle::try_current() {
+                        Ok(handle) => match handle.block_on(wc.call(&worker_method, worker_params)) {
+                            Ok(r) => (r.output, !r.ok),
+                            Err(e) => (format!("ERROR: tir_worker: {e}"), true),
+                        },
+                        Err(_) => (
+                            "ERROR: tir_worker requires an active Tokio runtime".to_string(),
+                            true,
+                        ),
+                    }
+                } else {
+                    ("ERROR: tir_worker socket not configured".to_string(), true)
+                };
+                (tool_name, summary, out, false, err)
+            }
+            barbatos_tir::TirDispatchDecision::InterceptTier1Calc {
+                tool_name,
+                code,
+                summary,
+            } => {
+                let res = tier0.execute_blocking("python_calc", &serde_json::json!({ "code": code }));
+                (tool_name, summary, res.output, false, !res.ok)
+            }
+            barbatos_tir::TirDispatchDecision::RefusedTier1 { tool_name, reason } => (
+                tool_name,
+                "refused".to_string(),
+                format!("POLICY_DENIED: {reason}"),
+                false,
+                true,
+            ),
+            barbatos_tir::TirDispatchDecision::ForkThink { summary, .. } => (
+                "fork_think".to_string(),
+                summary,
+                "ERROR: fork_think is not supported on Qwen4 lanes; reason step-by-step directly.".to_string(),
+                false,
+                true,
+            ),
+            barbatos_tir::TirDispatchDecision::MotorConsult { summary, .. } => (
+                "motor_consult".to_string(),
+                summary,
+                "ERROR: motor_consult is unavailable in standalone Qwen4 mode.".to_string(),
+                false,
+                true,
+            ),
+            barbatos_tir::TirDispatchDecision::MotorDelegate { summary, .. } => (
+                "motor_delegate".to_string(),
+                summary,
+                "ERROR: motor_delegate is unavailable in standalone Qwen4 mode.".to_string(),
+                false,
+                true,
+            ),
+            barbatos_tir::TirDispatchDecision::PassThroughToOuter { call, .. } => (
+                call.name,
+                "passthrough".to_string(),
+                String::new(),
+                false,
+                false,
+            ),
+        };
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let marker = barbatos_tir::format_hop_marker(&tool_name, &summary, &output, ms, is_tier0);
+        let outcome = barbatos_tir::PassOutcome {
+            tool_name,
+            summary,
+            output: output.clone(),
+            latency_ms: ms,
+            is_tier0,
+            is_error,
+        };
+        let _ = tir_fsm.record_pass(&[outcome], 0);
+        (marker, output)
+    }
+
+    /// Feed a TIR continuation token slice (which may exceed `QWEN4_MAX_EXEC_ROWS` for large file reads)
+    /// into the hot `slot`, optionally rolling back a speculative verify block first, and sample the next token.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_tir_delta_and_sample(
+        &self,
+        slot: &mut Qwen4SlotStateGpu,
+        delta_ids: &[u32],
+        passes_override: Option<usize>,
+        sampling: Qwen4SamplingParams,
+        rollback: Option<(usize, [u32; 2], &[u32])>,
+    ) -> Result<u32> {
+        if delta_ids.is_empty() {
+            bail!("empty TIR continuation delta_ids");
+        }
+        let max_chunk = crate::qwen4_executor::QWEN4_MAX_EXEC_ROWS;
+        let busy = self.active_turns.load(std::sync::atomic::Ordering::Relaxed) > 1;
+        let chunk_cap = if busy { 512.min(max_chunk) } else { max_chunk };
+
+        // Step 1: apply optional mid-block rollback atomically before feeding any continuation tokens.
+        if let Some((pos0, prev_ple, keep_block)) = rollback {
+            let mut exec = self.exec.lock();
+            let orig_passes = exec.loop_cfg.passes;
+            if let Some(p) = passes_override {
+                exec.loop_cfg.passes = p.clamp(1, self.max_passes);
+            }
+            let r = exec.rollback_to_verify_step(slot, pos0, prev_ple, keep_block);
+            exec.loop_cfg.passes = orig_passes;
+            r?;
+        }
+
+        // Step 2: if delta_ids exceeds one chunk, prefill all leading chunks cooperatively!
+        let mut off = 0usize;
+        while delta_ids.len() - off > chunk_cap {
+            let take = chunk_cap;
+            let need_df2 = delta_ids.len() - (off + take) <= 512;
+            {
+                let mut exec = self.exec.lock();
+                let orig_passes = exec.loop_cfg.passes;
+                if let Some(p) = passes_override {
+                    exec.loop_cfg.passes = p.clamp(1, self.max_passes);
+                }
+                let r = exec.forward_chunk_with_taps(slot, &delta_ids[off..off + take], false, need_df2);
+                exec.loop_cfg.passes = orig_passes;
+                r?;
+                if busy {
+                    exec.stream.sync()?;
+                }
+            }
+            off += take;
+            if busy {
+                std::thread::yield_now();
+            }
+        }
+
+        // Step 3: forward final tail slice (<= chunk_cap <= QWEN4_MAX_EXEC_ROWS) and sample next token!
+        let mut exec = self.exec.lock();
+        let orig_passes = exec.loop_cfg.passes;
+        if let Some(p) = passes_override {
+            exec.loop_cfg.passes = p.clamp(1, self.max_passes);
+        }
+        let tok_next = exec.forward_tokens_sampled(slot, &delta_ids[off..], sampling);
+        exec.loop_cfg.passes = orig_passes;
+        tok_next
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn generate_chat_with_tools_inner<F, G, C>(
         &self,
@@ -1243,6 +1686,7 @@ impl Qwen4PeerRuntime {
         reasoning_effort: &str,
         passes_override: Option<usize>,
         sampling: Qwen4SamplingParams,
+        tir_opts: Qwen4TirOptions,
         forced_slot: Option<usize>,
         mut on_delta: F,
         mut on_tool_call: G,
@@ -1259,15 +1703,45 @@ impl Qwen4PeerRuntime {
                 self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             }
         }
+        struct DecodePauseGuard<'a> {
+            decoding_turns: &'a std::sync::atomic::AtomicUsize,
+            prefilling_turns: &'a std::sync::atomic::AtomicUsize,
+            batch_cv: &'a std::sync::Condvar,
+        }
+        impl<'a> DecodePauseGuard<'a> {
+            fn pause(
+                decoding_turns: &'a std::sync::atomic::AtomicUsize,
+                prefilling_turns: &'a std::sync::atomic::AtomicUsize,
+                batch_cv: &'a std::sync::Condvar,
+            ) -> Self {
+                decoding_turns.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                prefilling_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                batch_cv.notify_all();
+                Self {
+                    decoding_turns,
+                    prefilling_turns,
+                    batch_cv,
+                }
+            }
+        }
+        impl Drop for DecodePauseGuard<'_> {
+            fn drop(&mut self) {
+                self.prefilling_turns.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                self.decoding_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                self.batch_cv.notify_all();
+            }
+        }
+
         self.active_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let _turn_guard = TurnGuard(&self.active_turns);
-        let enable_tir = std::env::var("BARBATOS_QWEN4_TIR")
+        let env_tir_enabled = std::env::var("BARBATOS_QWEN4_TIR")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"))
             .unwrap_or(true);
+        let calc_enabled = env_tir_enabled && tir_opts.calc_enabled;
         let max_tir_hops: usize = std::env::var("BARBATOS_QWEN4_MAX_TIR_HOPS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(8);
+            .unwrap_or(12);
 
         let client_tool_names: std::collections::HashSet<String> = tools
             .iter()
@@ -1281,6 +1755,11 @@ impl Qwen4PeerRuntime {
             })
             .collect();
 
+        let kernel_enabled = tir_opts.tier1_authorized && tir_opts.mode.kernel_enabled();
+        let intercept_enabled = tir_opts.tier1_authorized && tir_opts.mode.intercept_enabled();
+        let any_tir_enabled = calc_enabled || kernel_enabled || intercept_enabled;
+        let worker_client = self.worker_client.lock().clone();
+
         // Build prompt messages with Qwen4's native `<tools>...</tools>` specification injected.
         // Restrict detection strictly to `role == "system"` so user text mentioning `<tool_call>`
         // cannot disable system tool injection.
@@ -1292,30 +1771,56 @@ impl Qwen4PeerRuntime {
                     .unwrap_or(false)
         });
         let mut eff_msgs = messages.to_vec();
-        let tools_block_opt: Option<String> = if !tools.is_empty() && !caller_has_tools_in_prompt {
-            let mut blk = String::from(
-                "\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n",
-            );
+        let tools_block_opt: Option<String> = if !caller_has_tools_in_prompt {
+            let mut tool_lines: Vec<String> = Vec::new();
             for t in tools {
                 if let Ok(line) = serde_json::to_string(t) {
+                    tool_lines.push(line);
+                }
+            }
+            // Inject Tier-0 specs when Tier-0 is active and either no outer tools were passed
+            // OR kernel TIR mode is active (so `both`/`kernel`/`kernel_merge` expose native TIR tools alongside outer tools).
+            if calc_enabled && (tools.is_empty() || kernel_enabled) {
+                for (name, schema) in qwen4_tier0_tool_schemas() {
+                    if !client_tool_names.contains(*name) {
+                        tool_lines.push((*schema).to_string());
+                    }
+                }
+            }
+            // Inject Tier-1 kernel syscall specs when caller is Tier-1 authorized with kernel TIR enabled!
+            if kernel_enabled {
+                for (name, is_mutating, schema) in qwen4_tier1_kernel_tool_schemas() {
+                    if tir_opts.readonly_only && *is_mutating {
+                        continue;
+                    }
+                    if !client_tool_names.contains(*name) {
+                        tool_lines.push((*schema).to_string());
+                    }
+                }
+            }
+            if !tool_lines.is_empty() {
+                let mut blk = String::from(
+                    "\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+                );
+                for line in tool_lines {
                     blk.push_str(&line);
                     blk.push('\n');
                 }
+                blk.push_str(concat!(
+                    "</tools>\n\n",
+                    "If you choose to call a function, use exactly this format:\n",
+                    "<tool_call>\n",
+                    "<function={function-name}>\n",
+                    "<parameter={parameter-name}>\n",
+                    "{parameter-value}\n",
+                    "</parameter>\n",
+                    "</function>\n",
+                    "</tool_call>"
+                ));
+                Some(blk)
+            } else {
+                None
             }
-            blk.push_str(concat!(
-                "</tools>\n\n",
-                "If you choose to call a function ONLY reply in the following format with NO suffix:\n\n",
-                "<tool_call>\n",
-                "<function=example_function_name>\n",
-                "<parameter=example_parameter_1>\n",
-                "value_1\n",
-                "</parameter>\n",
-                "</function>\n",
-                "</tool_call>"
-            ));
-            Some(blk)
-        } else if enable_tir && !caller_has_tools_in_prompt {
-            Some(qwen4_tir_system_tools_block().to_string())
         } else {
             None
         };
@@ -1334,7 +1839,7 @@ impl Qwen4PeerRuntime {
                     ChatMessage {
                         role: "system".to_string(),
                         content: Some(format!(
-                            "You are Barbatos Motor B (Looped Qwen4-35B-A3B).\n{tools_block}"
+                            "You are Barbatos Qwen4-35B-A3B.\n{tools_block}"
                         )),
                         reasoning_content: None,
                         tool_calls: None,
@@ -1344,16 +1849,29 @@ impl Qwen4PeerRuntime {
                 );
             }
         }
-        let parse_tool_calls = !tools.is_empty() || caller_has_tools_in_prompt || enable_tir;
+        let parse_tool_calls = !tools.is_empty() || caller_has_tools_in_prompt || any_tir_enabled;
         let emitted_outer_tool_calls = false;
 
-        // Build Tier-0 prompt context for ctx_grep / ctx_lines / ctx_info / python_calc
+        // Build Tier-0 prompt context + full TirSessionFsm (Tier-0 + Tier-1 kernel + read-only outer tool interception!)
         let prompt_ctx: String = messages
             .iter()
             .filter_map(|m| m.content.as_deref())
             .collect::<Vec<_>>()
             .join("\n\n");
         let tier0 = barbatos_tir::tier0::Tier0Engine::new(prompt_ctx);
+        let mut tir_fsm = barbatos_tir::TirSessionFsm::new(barbatos_tir::TirSessionConfig {
+            mode: tir_opts.mode,
+            tier1_authorized: tir_opts.tier1_authorized,
+            cwd: tir_opts.cwd.clone(),
+            client_tool_names: client_tool_names.clone(),
+            calc_enabled,
+            kv_rollback_enabled: false,
+            kv_fold_enabled: false,
+            call_depth: tir_opts.call_depth,
+            max_tir_calls: max_tir_hops,
+            readonly_only: tir_opts.readonly_only,
+            ..barbatos_tir::TirSessionConfig::default()
+        });
 
         let thinking_disabled = barbatos_loader::is_qwen4_thinking_disabled(reasoning_effort);
         let opts = ChatTemplateOptions {
@@ -1471,13 +1989,14 @@ impl Qwen4PeerRuntime {
         if is_cancelled() {
             return Ok((0, 0.0, active_passes, prompt_len, cached_prompt_tokens, 0, loop_mode, false));
         }
+        slot.reset_gen_penalty_window();
         let mut next = {
             let mut exec = self.exec.lock();
             let orig_passes = exec.loop_cfg.passes;
             if let Some(p) = passes_override {
                 exec.loop_cfg.passes = p.clamp(1, self.max_passes);
             }
-            let first_tok = if sampling.temperature > 0.0 {
+            let first_tok = if sampling.temperature > 0.0 || sampling.has_penalties() {
                 exec.forward_tokens_sampled(&mut slot, &prompt_ids[tail_start..], sampling)?
             } else {
                 let summary = exec.forward_tokens_topk(&mut slot, &prompt_ids[tail_start..], 8, false)?;
@@ -1504,10 +2023,14 @@ impl Qwen4PeerRuntime {
             tag_buf: String,
             step_toks: usize,
             emitted_outer_tool_calls: bool,
+            stop_tail: String,
+            hit_stop_seq: bool,
         }
         let mut history_init = Vec::with_capacity(prompt_ids.len().min(8192) + max_tokens);
         let h_start = prompt_ids.len().saturating_sub(8192);
         history_init.extend_from_slice(&prompt_ids[h_start..]);
+        let stop_sequences = tir_opts.stop_sequences;
+        let max_stop_len = stop_sequences.iter().map(|s| s.len()).max().unwrap_or(0);
         let mut ps = StreamParseState {
             out_ids: Vec::with_capacity(max_tokens),
             history_ids: history_init,
@@ -1519,17 +2042,35 @@ impl Qwen4PeerRuntime {
             tag_buf: String::with_capacity(64),
             step_toks: 0,
             emitted_outer_tool_calls,
+            stop_tail: String::new(),
+            hit_stop_seq: false,
+        };
+        let mut loop_guard = Qwen4LoopGuard::new(tir_opts.reasoning_budget_tokens, !thinking_disabled);
+        let is_qwen4_stop_tok = |tok: u32| -> bool {
+            tok == self.tokenizer.eos_token_id
+                || tok == self.tokenizer.im_end_id
+                || tok == self.tokenizer.bos_token_id
+        };
+        let build_think_close_ids = |last_tok: u32| -> Vec<u32> {
+            let mut ids = Vec::with_capacity(6);
+            ids.push(last_tok);
+            ids.extend(self.tokenizer.encode("\n</think>\n\n", true));
+            ids
         };
         let spec_allowed = std::env::var("BARBATOS_QWEN4_DISABLE_SPEC").is_err();
 
-        let mut emit_and_parse = |ps: &mut StreamParseState, tok: u32| -> Option<String> {
+        let mut emit_and_parse = |ps: &mut StreamParseState,
+                                      tok: u32,
+                                      tir_fsm: &barbatos_tir::TirSessionFsm,
+                                      on_delta: &mut F|
+         -> Option<barbatos_tir::TirDispatchDecision> {
             ps.out_ids.push(tok);
             ps.history_ids.push(tok);
             ps.step_toks += 1;
 
             // O(1) amortized incremental UTF-8 decode + `<think>` / `</think>` + `<tool_call>` / `</tool_call>` parser
             ps.utf8_buf.extend_from_slice(self.tokenizer.token_bytes(tok));
-            let mut executed_tir: Option<String> = None;
+            let mut pending_tir: Option<barbatos_tir::TirDispatchDecision> = None;
             if decode_utf8_incremental(&mut ps.utf8_buf, &mut ps.tag_buf) {
 
                 loop {
@@ -1540,23 +2081,22 @@ impl Qwen4PeerRuntime {
                             ps.in_tool_call = false;
                             let raw_tc = std::mem::take(&mut ps.tool_call_buf);
                             if let Some((tname, targs)) = parse_qwen4_tool_call(&raw_tc) {
-                                let is_tier0 = matches!(
-                                    tname.as_str(),
-                                    "python_calc" | "calc" | "ctx_grep" | "ctx_lines" | "ctx_info"
-                                );
-                                if enable_tir
-                                    && ps.tir_hops < max_tir_hops
-                                    && is_tier0
-                                    && !client_tool_names.contains(&tname)
-                                    && !ps.emitted_outer_tool_calls
-                                {
-                                    let res = tier0.execute_blocking(&tname, &targs);
-                                    ps.tir_hops += 1;
-                                    let preview: String = res.output.chars().take(240).collect();
-                                    on_delta(&format!("\n[TIR:{tname} -> {preview}]\n"), true);
-                                    executed_tir = Some(res.output);
-                                    ps.tag_buf.clear();
-                                    break;
+                                // Never intercept after an outer tool call has already been streamed in this turn.
+                                if !ps.emitted_outer_tool_calls && any_tir_enabled && ps.tir_hops < max_tir_hops {
+                                    let tc = barbatos_tir::ToolCall {
+                                        name: tname.clone(),
+                                        arguments: targs.clone(),
+                                        raw_payload: raw_tc.clone(),
+                                    };
+                                    let dec = tir_fsm.decide(&tc);
+                                    match dec {
+                                        barbatos_tir::TirDispatchDecision::PassThroughToOuter { .. } => {}
+                                        other => {
+                                            pending_tir = Some(other);
+                                            ps.tag_buf.clear();
+                                            break;
+                                        }
+                                    }
                                 }
                                 if !tools.is_empty() || client_tool_names.contains(&tname) {
                                     on_tool_call(tname, targs);
@@ -1582,6 +2122,13 @@ impl Qwen4PeerRuntime {
                         if take_len > 0 {
                             ps.tool_call_buf.push_str(&ps.tag_buf[..take_len]);
                             ps.tag_buf.drain(..take_len);
+                        }
+                        if ps.tool_call_buf.len() > QWEN4_MAX_TOOL_CALL_BUF_BYTES {
+                            let mut flushed = String::from("<tool_call>");
+                            flushed.push_str(&ps.tool_call_buf);
+                            ps.tool_call_buf.clear();
+                            ps.in_tool_call = false;
+                            on_delta(&flushed, ps.in_think);
                         }
                         break;
                     }
@@ -1645,7 +2192,22 @@ impl Qwen4PeerRuntime {
                             }
                             let emit_len = ps.tag_buf.len() - hold;
                             if emit_len > 0 {
-                                on_delta(&ps.tag_buf[..emit_len], ps.in_think);
+                                let piece = &ps.tag_buf[..emit_len];
+                                on_delta(piece, ps.in_think);
+                                if !stop_sequences.is_empty() && !ps.in_think {
+                                    ps.stop_tail.push_str(piece);
+                                    let keep = max_stop_len.saturating_add(128);
+                                    if ps.stop_tail.len() > keep * 2 {
+                                        let mut cut = ps.stop_tail.len() - keep;
+                                        while cut < ps.stop_tail.len() && !ps.stop_tail.is_char_boundary(cut) {
+                                            cut += 1;
+                                        }
+                                        ps.stop_tail.drain(..cut);
+                                    }
+                                    if stop_sequences.iter().any(|s| !s.is_empty() && ps.stop_tail.contains(s.as_str())) {
+                                        ps.hit_stop_seq = true;
+                                    }
+                                }
                                 ps.tag_buf.drain(..emit_len);
                             }
                             break;
@@ -1653,49 +2215,81 @@ impl Qwen4PeerRuntime {
                     }
                 }
             }
-            executed_tir
+            pending_tir
         };
 
         'gen_loop: while ps.step_toks < max_tokens {
             if is_cancelled() {
                 break;
             }
-            if next == self.tokenizer.eos_token_id || next == self.tokenizer.im_end_id {
+            if is_qwen4_stop_tok(next) {
                 break;
             }
-            let executed_tir = emit_and_parse(&mut ps, next);
-            if ps.step_toks >= max_tokens || is_cancelled() {
+            slot.record_gen_token(next);
+            let pending_tir = emit_and_parse(&mut ps, next, &tir_fsm, &mut on_delta);
+            if ps.step_toks >= max_tokens || is_cancelled() || ps.hit_stop_seq {
                 break;
             }
 
-            // If a Tier-0 TIR tool just ran, inject `<|im_end|>\n<|im_start|>tool\n...\n<|im_end|>\n<|im_start|>assistant\n<think>\n`
-            // directly onto the HOT Qwen4SlotStateGpu (zero re-prefill!) and continue decoding!
-            if let Some(tool_out) = executed_tir {
-                let continuation = if !thinking_disabled {
-                    format!(
-                        "<|im_end|>\n<|im_start|>tool\n{tool_out}\n<|im_end|>\n<|im_start|>assistant\n<think>\n"
-                    )
-                } else {
-                    format!(
-                        "<|im_end|>\n<|im_start|>tool\n{tool_out}\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                    )
-                };
-                let mut delta_ids = Vec::with_capacity(64);
-                delta_ids.push(next);
-                delta_ids.extend(self.tokenizer.encode(&continuation, true));
-                next = {
-                    let mut exec = self.exec.lock();
-                    let orig_passes = exec.loop_cfg.passes;
-                    if let Some(p) = passes_override {
-                        exec.loop_cfg.passes = p.clamp(1, self.max_passes);
-                    }
-                    let tok_next = exec.forward_tokens_sampled(&mut slot, &delta_ids, sampling)?;
-                    exec.loop_cfg.passes = orig_passes;
-                    tok_next
-                };
+            // If a Tier-0 or Tier-1 TIR tool triggered, pause decode participation (so sibling C=2..12 lanes
+            // don't stall on tool I/O), execute the tool, emit Modesty-compatible hop telemetry, and inject
+            // the injection-safe `<|im_end|>\n<|im_start|>tool\n...` continuation directly onto the hot slot!
+            if let Some(tir_dec) = pending_tir {
+                let _pause = DecodePauseGuard::pause(
+                    &self.decoding_turns,
+                    &self.prefilling_turns,
+                    &self.batch_cv,
+                );
+                let (marker, tool_out) = self.execute_qwen4_tir_decision(
+                    tir_dec,
+                    &tier0,
+                    worker_client.as_ref(),
+                    &mut tir_fsm,
+                );
+                ps.tir_hops += 1;
+                on_delta(&marker, true);
+                let delta_ids = self.encode_tir_continuation_ids(next, &tool_out, thinking_disabled);
+                ps.history_ids.extend_from_slice(&delta_ids[1..]);
+                next = self.prefill_tir_delta_and_sample(
+                    &mut slot,
+                    &delta_ids,
+                    passes_override,
+                    sampling,
+                    None,
+                )?;
                 ps.in_think = !thinking_disabled;
                 ps.utf8_buf.clear();
+                loop_guard.reset_window();
                 continue;
+            }
+
+            match loop_guard.on_token(next, ps.in_think, true) {
+                Qwen4GuardAction::None => {}
+                Qwen4GuardAction::ForceCloseThink { reason, detail } => {
+                    tracing::warn!(reason, detail, step_toks = ps.step_toks, "qwen4 loop guard forcing </think> wrap-up");
+                    let _pause = DecodePauseGuard::pause(
+                        &self.decoding_turns,
+                        &self.prefilling_turns,
+                        &self.batch_cv,
+                    );
+                    let close_ids = build_think_close_ids(next);
+                    ps.history_ids.extend_from_slice(&close_ids[1..]);
+                    next = self.prefill_tir_delta_and_sample(
+                        &mut slot,
+                        &close_ids,
+                        passes_override,
+                        sampling,
+                        None,
+                    )?;
+                    ps.in_think = false;
+                    ps.tag_buf.clear();
+                    ps.utf8_buf.clear();
+                    continue;
+                }
+                Qwen4GuardAction::StopLoop { reason, detail } => {
+                    tracing::warn!(reason, detail, step_toks = ps.step_toks, "qwen4 loop guard stopping degenerate repetition");
+                    break;
+                }
             }
 
             // Continuous Batching + Batched DFlash2 (`B=2..=6`, `K=2..=4`) when >= 2 Qwen4 lanes are active!
@@ -1704,6 +2298,7 @@ impl Qwen4PeerRuntime {
             let use_c_batch = self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed) >= 2
                 || self.active_turns.load(std::sync::atomic::Ordering::Relaxed) >= 2;
             let mut allow_mid_tir_rollback = true;
+            let lookup_hist = &ps.history_ids[..ps.history_ids.len().saturating_sub(1)];
             let spec_res = if use_c_batch {
                 allow_mid_tir_rollback = false;
                 // Keep multi-lane batched speculation active whenever we are NOT inside or opening
@@ -1722,7 +2317,7 @@ impl Qwen4PeerRuntime {
                 Some(self.submit_batch_step(
                     &mut slot,
                     next,
-                    &ps.history_ids,
+                    lookup_hist,
                     max_d,
                     sampling,
                     Some(active_passes),
@@ -1740,7 +2335,7 @@ impl Qwen4PeerRuntime {
                     && remaining >= 2
                 {
                     let max_d = (remaining - 1).min(crate::QDF2_MAX_DRAFTS);
-                    Some(exec.speculative_step_sampled(&mut slot, next, max_d, sampling, &ps.history_ids)?)
+                    Some(exec.speculative_step_sampled(&mut slot, next, max_d, sampling, lookup_hist)?)
                 } else {
                     next = exec.forward_tokens_sampled(&mut slot, &[next], sampling)?;
                     None
@@ -1754,49 +2349,81 @@ impl Qwen4PeerRuntime {
                 // Emit verified prefix tokens `0..m-1` (already committed into `slot`) with exact EOS & mid-block TIR rollback!
                 for ti in 0..m.saturating_sub(1) {
                     let tok = res.tokens[ti];
-                    if tok == self.tokenizer.eos_token_id || tok == self.tokenizer.im_end_id {
+                    if is_qwen4_stop_tok(tok) {
                         break 'gen_loop;
                     }
-                    let mid_tir = emit_and_parse(&mut ps, tok);
-                    if ps.step_toks >= max_tokens || is_cancelled() {
+                    slot.record_gen_token(tok);
+                    let mid_tir = emit_and_parse(&mut ps, tok, &tir_fsm, &mut on_delta);
+                    if ps.step_toks >= max_tokens || is_cancelled() || ps.hit_stop_seq {
                         break 'gen_loop;
                     }
-                    if let Some(tool_out) = mid_tir {
-                        let continuation = if !thinking_disabled {
-                            format!(
-                                "<|im_end|>\n<|im_start|>tool\n{tool_out}\n<|im_end|>\n<|im_start|>assistant\n<think>\n"
-                            )
+                    if let Some(tir_dec) = mid_tir {
+                        let _pause = DecodePauseGuard::pause(
+                            &self.decoding_turns,
+                            &self.prefilling_turns,
+                            &self.batch_cv,
+                        );
+                        let (marker, tool_out) = self.execute_qwen4_tir_decision(
+                            tir_dec,
+                            &tier0,
+                            worker_client.as_ref(),
+                            &mut tir_fsm,
+                        );
+                        ps.tir_hops += 1;
+                        on_delta(&marker, true);
+                        let delta_ids = self.encode_tir_continuation_ids(tok, &tool_out, thinking_disabled);
+                        ps.history_ids.extend_from_slice(&delta_ids[1..]);
+                        let keep_len = ti + 1;
+                        let rollback = if allow_mid_tir_rollback && keep_len < res.n_committed {
+                            Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
                         } else {
-                            format!(
-                                "<|im_end|>\n<|im_start|>tool\n{tool_out}\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                            )
+                            None
                         };
-                        let mut delta_ids = Vec::with_capacity(64);
-                        delta_ids.push(tok);
-                        delta_ids.extend(self.tokenizer.encode(&continuation, true));
-                        next = {
-                            let mut exec = self.exec.lock();
-                            let orig_passes = exec.loop_cfg.passes;
-                            if let Some(p) = passes_override {
-                                exec.loop_cfg.passes = p.clamp(1, self.max_passes);
-                            }
-                            let keep_len = ti + 1;
-                            if allow_mid_tir_rollback && keep_len < res.n_committed {
-                                exec.rollback_to_verify_step(
-                                    &mut slot,
-                                    res.pos0,
-                                    res.prev_ple_ctx,
-                                    &res.verified_block[..keep_len],
-                                )?;
-                            }
-                            let tok_next =
-                                exec.forward_tokens_sampled(&mut slot, &delta_ids, sampling)?;
-                            exec.loop_cfg.passes = orig_passes;
-                            tok_next
-                        };
+                        next = self.prefill_tir_delta_and_sample(
+                            &mut slot,
+                            &delta_ids,
+                            passes_override,
+                            sampling,
+                            rollback,
+                        )?;
                         ps.in_think = !thinking_disabled;
                         ps.utf8_buf.clear();
+                        loop_guard.reset_window();
                         continue 'gen_loop;
+                    }
+                    match loop_guard.on_token(tok, ps.in_think, allow_mid_tir_rollback) {
+                        Qwen4GuardAction::None => {}
+                        Qwen4GuardAction::ForceCloseThink { reason, detail } => {
+                            tracing::warn!(reason, detail, step_toks = ps.step_toks, "qwen4 loop guard forcing </think> wrap-up (mid-spec)");
+                            let _pause = DecodePauseGuard::pause(
+                                &self.decoding_turns,
+                                &self.prefilling_turns,
+                                &self.batch_cv,
+                            );
+                            let close_ids = build_think_close_ids(tok);
+                            ps.history_ids.extend_from_slice(&close_ids[1..]);
+                            let keep_len = ti + 1;
+                            let rollback = if keep_len < res.n_committed {
+                                Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
+                            } else {
+                                None
+                            };
+                            next = self.prefill_tir_delta_and_sample(
+                                &mut slot,
+                                &close_ids,
+                                passes_override,
+                                sampling,
+                                rollback,
+                            )?;
+                            ps.in_think = false;
+                            ps.tag_buf.clear();
+                            ps.utf8_buf.clear();
+                            continue 'gen_loop;
+                        }
+                        Qwen4GuardAction::StopLoop { reason, detail } => {
+                            tracing::warn!(reason, detail, step_toks = ps.step_toks, "qwen4 loop guard stopping degenerate repetition (mid-spec)");
+                            break 'gen_loop;
+                        }
                     }
                 }
                 next = res.tokens[m - 1];
@@ -1921,6 +2548,10 @@ impl Qwen4PeerRuntime {
                 effort,
                 passes,
                 Qwen4SamplingParams::greedy(),
+                Qwen4TirOptions {
+                    call_depth: caller_depth.saturating_add(1),
+                    ..Qwen4TirOptions::default()
+                },
                 peer_slot,
                 |delta, is_reasoning| {
                     if !is_reasoning {
@@ -2072,6 +2703,69 @@ mod tests {
     }
 }
 
+/// Tier-0 stateless TIR tool schemas (`(name, compact JSON schema)`).
+pub fn qwen4_tier0_tool_schemas() -> &'static [(&'static str, &'static str)] {
+    &[
+        (
+            "python_calc",
+            r#"{"type":"function","function":{"name":"python_calc","description":"Execute isolated Python (math, fractions, decimal, itertools, sympy if installed) for exact arithmetic, symbolic verification, or code testing. Print your result with print(...).","parameters":{"type":"object","properties":{"code":{"type":"string","description":"Python code snippet to execute."}},"required":["code"]}}}"#,
+        ),
+        (
+            "ctx_grep",
+            r#"{"type":"function","function":{"name":"ctx_grep","description":"Regex search over the current prompt context; returns matching line numbers and text.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"max_hits":{"type":"integer"},"ignore_case":{"type":"boolean"}},"required":["pattern"]}}}"#,
+        ),
+        (
+            "ctx_lines",
+            r#"{"type":"function","function":{"name":"ctx_lines","description":"Read 1-based inclusive line range [start, end] from the current prompt context.","parameters":{"type":"object","properties":{"start":{"type":"integer"},"end":{"type":"integer"}},"required":["start","end"]}}}"#,
+        ),
+        (
+            "ctx_info",
+            r#"{"type":"function","function":{"name":"ctx_info","description":"Return character and line counts of the current prompt context.","parameters":{"type":"object","properties":{}}}}"#,
+        ),
+    ]
+}
+
+/// Tier-1 host-local kernel TIR syscall schemas (`(name, is_mutating, compact JSON schema)`).
+pub fn qwen4_tier1_kernel_tool_schemas() -> &'static [(&'static str, bool, &'static str)] {
+    &[
+        (
+            "fs_inspect",
+            false,
+            r#"{"type":"function","function":{"name":"fs_inspect","description":"Fast read-only host filesystem inspection (ops: ls, stat, read_lines, find, rg, outline).","parameters":{"type":"object","properties":{"op":{"type":"string","enum":["ls","stat","read_lines","find","rg","outline"]},"path":{"type":"string"},"pattern":{"type":"string"},"glob":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"},"tail_lines":{"type":"integer"},"cwd":{"type":"string"}},"required":["op"]}}}"#,
+        ),
+        (
+            "kb_recall",
+            false,
+            r#"{"type":"function","function":{"name":"kb_recall","description":"Fast read-only search over local Hermes memory, skills, sessions, and Hindsight knowledge base.","parameters":{"type":"object","properties":{"source":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}}}"#,
+        ),
+        (
+            "sys_probe",
+            false,
+            r#"{"type":"function","function":{"name":"sys_probe","description":"Fast read-only host probe (probes: git_status, git_branch, git_show, git_log, git_diff, systemctl_status, journalctl_tail, nvidia_smi, ps, df, free, ss_listen).","parameters":{"type":"object","properties":{"probe":{"type":"string"},"unit":{"type":"string"},"lines":{"type":"integer"},"cwd":{"type":"string"}},"required":["probe"]}}}"#,
+        ),
+        (
+            "sandbox_patch",
+            true,
+            r#"{"type":"function","function":{"name":"sandbox_patch","description":"Apply a unified diff inside an isolated copy-on-write shadow workspace without mutating the real repo.","parameters":{"type":"object","properties":{"patch":{"type":"string"},"cwd":{"type":"string"}},"required":["patch"]}}}"#,
+        ),
+        (
+            "sandbox_test",
+            true,
+            r#"{"type":"function","function":{"name":"sandbox_test","description":"Run a test command inside the isolated shadow workspace.","parameters":{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"}},"required":["command"]}}}"#,
+        ),
+        (
+            "sandbox_diff",
+            false,
+            r#"{"type":"function","function":{"name":"sandbox_diff","description":"Show the unified diff of changes currently staged in the isolated shadow workspace.","parameters":{"type":"object","properties":{"cwd":{"type":"string"}}}}}"#,
+        ),
+        (
+            "sandbox_shell",
+            true,
+            r#"{"type":"function","function":{"name":"sandbox_shell","description":"Run a bounded shell command inside the isolated shadow workspace.","parameters":{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"}},"required":["command"]}}}"#,
+        ),
+    ]
+}
+
 /// Qwen4 native XML `<tools>` system specification matching `chat_template.jinja`.
 pub fn qwen4_tir_system_tools_block() -> &'static str {
     concat!(
@@ -2124,8 +2818,31 @@ pub fn parse_qwen4_tool_call(raw: &str) -> Option<(String, serde_json::Value)> {
             let val_rest = &after_peq[p_gt + 1..];
             let Some(p_close) = val_rest.find("</parameter>") else { break; };
             let raw_val = val_rest[..p_close].trim();
-            // Keep `code` / `pattern` as verbatim strings; parse JSON numbers/bools for other keys
-            let val = if key == "code" || key == "pattern" || key == "query" {
+            // Keep string-typed arguments verbatim; parse JSON numbers/bools/objects/arrays for typed keys
+            let val = if matches!(
+                key.as_str(),
+                "code"
+                    | "pattern"
+                    | "query"
+                    | "command"
+                    | "cmd"
+                    | "path"
+                    | "file_path"
+                    | "content"
+                    | "patch"
+                    | "diff"
+                    | "expression"
+                    | "symbol"
+                    | "glob"
+                    | "dir"
+                    | "cwd"
+                    | "name"
+                    | "text"
+                    | "op"
+                    | "probe"
+                    | "unit"
+                    | "source"
+            ) {
                 serde_json::Value::String(raw_val.to_string())
             } else {
                 serde_json::from_str::<serde_json::Value>(raw_val)
@@ -2167,4 +2884,64 @@ pub fn parse_qwen4_tool_call(raw: &str) -> Option<(String, serde_json::Value)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod qwen4_loop_guard_tests {
+    use super::*;
+
+    #[test]
+    fn detects_sentence_cycle_in_content_and_stops() {
+        let mut g = Qwen4LoopGuard::new(None, false);
+        // Simulate a 38-token sentence repeated 4 times (just like the live APK loop)
+        let sentence: Vec<u32> = (1000..1038).collect();
+        let mut hit = None;
+        for rep in 0..5 {
+            for &tok in &sentence {
+                let act = g.on_token(tok, false, true);
+                if act != Qwen4GuardAction::None {
+                    hit = Some((rep, act));
+                    break;
+                }
+            }
+            if hit.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            hit,
+            Some((
+                3,
+                Qwen4GuardAction::StopLoop {
+                    reason: "token_cycle",
+                    detail: 38,
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn forces_think_close_on_budget_and_stops_on_post_wrap_loop() {
+        let mut g = Qwen4LoopGuard::new(Some(10), true);
+        let mut wrapped = false;
+        for i in 0..10u32 {
+            let act = g.on_token(200 + i, true, true);
+            if matches!(act, Qwen4GuardAction::ForceCloseThink { reason: "reasoning_budget", .. }) {
+                wrapped = true;
+            }
+        }
+        assert!(wrapped);
+        // After wrapping to content, 24 identical tokens trigger StopLoop
+        let mut stopped = false;
+        for _ in 0..30 {
+            if matches!(
+                g.on_token(777, false, true),
+                Qwen4GuardAction::StopLoop { reason: "single_token_repeat", .. }
+            ) {
+                stopped = true;
+                break;
+            }
+        }
+        assert!(stopped);
+    }
 }
