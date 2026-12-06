@@ -627,6 +627,7 @@ impl BarbatosEngine {
     pub fn run_dual_barycenter_sync(
         &self,
         messages: &[ChatMessage],
+        tools: &[serde_json::Value],
         max_tokens: usize,
         reasoning_effort: &str,
         tx: &mpsc::UnboundedSender<EngineEvent>,
@@ -640,8 +641,8 @@ impl BarbatosEngine {
             add_generation_prompt: true,
             preserve_thinking: false,
         };
-        let prompt_a = self.tokenizer.render_chat(messages, &[], &opts_a)?;
-        let prompt_ids_a = self.tokenizer.render_chat_tokens(messages, &[], &opts_a)?;
+        let prompt_a = self.tokenizer.render_chat(messages, tools, &opts_a)?;
+        let prompt_ids_a = self.tokenizer.render_chat_tokens(messages, tools, &opts_a)?;
         if prompt_ids_a.is_empty() {
             return Err(anyhow!("rendered Motor A prompt produced 0 tokens"));
         }
@@ -654,8 +655,10 @@ impl BarbatosEngine {
         }
         let max_tokens = max_tokens.min(self.max_context_tokens.saturating_sub(prompt_ids_a.len()));
 
-        let prompt_b = peer.tokenizer.render_chat_prompt(messages, &opts_a);
-        let prompt_ids_b = peer.tokenizer.encode(&prompt_b, true);
+        let mut prompt_ids_b = peer.tokenizer.render_chat_tokens(messages, &opts_a)?;
+        if barbatos_loader::is_qwen4_thinking_disabled(reasoning_effort) {
+            prompt_ids_b.extend(peer.tokenizer.encode("<think>\n\n</think>\n\n", true));
+        }
 
         let mut evoi_state = crate::coupling::EvoiState::default();
         let mut arena = crate::coupling::ByteTrieArena::new();
@@ -787,15 +790,55 @@ impl BarbatosEngine {
             .or_else(|| self.tokenizer.special_token_id("<|content_thought|>"));
         let msg_model_tok = self.tokenizer.special_token_id("<|message_model|>");
         let text_tok = self.tokenizer.special_token_id("<|content_text|>");
+        let invoke_tool_tok = self.tokenizer.special_token_id("<|content_invoke_tool_json|>");
+        let legacy_tool_tok = self.tokenizer.special_token_id("<|content_tool_call|>");
         let end_msg_tok = self.tokenizer.special_token_id("<|end_message|>");
-        let mut in_thought = prompt_a.ends_with("<|content_thinking|>")
-            || prompt_a.ends_with("<|content_thought|>");
+        let eot_tok = self.tokenizer.special_token_id("<|endoftext|>");
+        let mut stream_parser = Inkling2StreamParser::new();
+        if prompt_a.ends_with("<|content_thinking|>") {
+            let _ = stream_parser.feed("<|message_model|><|content_thinking|>");
+        } else if prompt_a.ends_with("<|content_thought|>") {
+            let _ = stream_parser.feed("<|message_model|><|content_thought|>");
+        } else if prompt_a.ends_with("<|content_text|>") {
+            let _ = stream_parser.feed("<|message_model|><|content_text|>");
+        }
+        let mut has_tool_calls = false;
+        let mut tool_call_seq = 0usize;
+        let emit_parsed = |events: Vec<Inkling2StreamEvent>,
+                               has_tc: &mut bool,
+                               tc_seq: &mut usize| {
+            for ev in events {
+                match ev {
+                    Inkling2StreamEvent::Reasoning(s) => {
+                        let _ = tx.send(EngineEvent::ReasoningDelta(s));
+                    }
+                    Inkling2StreamEvent::Content(s) => {
+                        let _ = tx.send(EngineEvent::ContentDelta(s));
+                    }
+                    Inkling2StreamEvent::ToolCall(call) => {
+                        *tc_seq += 1;
+                        *has_tc = true;
+                        let args_json = serde_json::to_string(&call.arguments)
+                            .unwrap_or_else(|_| "{}".to_string());
+                        let _ = tx.send(EngineEvent::ToolCall(serde_json::json!({
+                            "id": format!("call_bary_{}", *tc_seq),
+                            "type": "function",
+                            "function": {
+                                "name": call.name,
+                                "arguments": args_json,
+                            }
+                        })));
+                    }
+                }
+            }
+        };
 
         let t0 = Instant::now();
         let mut logits_a = forward_a(&prompt_ids_a, 0)?;
         let mut pos_a = prompt_ids_a.len();
 
         let mut steps = 0usize;
+        let mut hit_eos = false;
         while steps < max_tokens {
             if tx.is_closed() {
                 break;
@@ -806,34 +849,24 @@ impl BarbatosEngine {
             };
 
             // Handle Inkling structural control tokens cleanly without polluting the UTF-8 byte trie.
-            if id0 == self.tokenizer.eos_token_id {
+            if id0 == self.tokenizer.eos_token_id || Some(id0) == eot_tok {
+                hit_eos = true;
                 break;
             }
-            if Some(id0) == end_msg_tok {
-                if !in_thought {
-                    break;
-                }
-                in_thought = false;
+            let is_structural = Some(id0) == end_msg_tok
+                || Some(id0) == msg_model_tok
+                || Some(id0) == thought_tok
+                || Some(id0) == text_tok
+                || Some(id0) == invoke_tool_tok
+                || Some(id0) == legacy_tool_tok;
+            if is_structural {
+                let raw_tag = String::from_utf8_lossy(&self.tokenizer.token_bytes(id0)).into_owned();
+                let events = stream_parser.feed(&raw_tag);
+                emit_parsed(events, &mut has_tool_calls, &mut tool_call_seq);
                 ledger.motor_a_tokens += 1;
                 ledger.motor_a_loop_passes += g.loop_passes;
                 steps += 1;
-                if steps >= max_tokens {
-                    break;
-                }
-                logits_a = forward_a(&[id0], pos_a)?;
-                pos_a += 1;
-                continue;
-            }
-            if Some(id0) == msg_model_tok || Some(id0) == thought_tok || Some(id0) == text_tok {
-                if Some(id0) == thought_tok {
-                    in_thought = true;
-                } else if Some(id0) == text_tok {
-                    in_thought = false;
-                }
-                ledger.motor_a_tokens += 1;
-                ledger.motor_a_loop_passes += g.loop_passes;
-                steps += 1;
-                if steps >= max_tokens {
+                if steps >= max_tokens || pos_a + 1 > self.max_context_tokens {
                     break;
                 }
                 logits_a = forward_a(&[id0], pos_a)?;
@@ -845,12 +878,17 @@ impl BarbatosEngine {
                 .coordinator
                 .evaluate_evoi(&mut evoi_state, ent_a, 64, mar_a, 0.0);
 
-            let (commit_text, next_tokens_a): (String, Vec<u32>) = if matches!(
-                dec.action,
-                crate::coupling::EvoiAction::ByteBarycenter
-                    | crate::coupling::EvoiAction::MotorConsult
-                    | crate::coupling::EvoiAction::MotorDelegate
-            ) {
+            // Never run cross-tokenizer Byte-Trie fusion inside a native Inkling tool-call JSON block
+            // (Motor A emits JSON while Motor B emits XML `<tool_call>`), or when tools are active
+            // and the model is immediately after `<|message_model|>` naming a tool.
+            let allow_bary = !stream_parser.in_tool_call() && (tools.is_empty() || stream_parser.in_thought());
+            let (commit_text, next_tokens_a): (String, Vec<u32>) = if allow_bary
+                && matches!(
+                    dec.action,
+                    crate::coupling::EvoiAction::ByteBarycenter
+                        | crate::coupling::EvoiAction::MotorConsult
+                        | crate::coupling::EvoiAction::MotorDelegate
+                ) {
                 // Lazy Motor B sync: only pay Motor B prefill/catch-up when EVOI triggers!
                 let top_b = if !motor_b_synced {
                     let mut feed = prompt_ids_b.clone();
@@ -947,14 +985,12 @@ impl BarbatosEngine {
             };
 
             if next_tokens_a.contains(&self.tokenizer.eos_token_id) {
+                hit_eos = true;
                 break;
             }
             if !commit_text.is_empty() {
-                if in_thought {
-                    let _ = tx.send(EngineEvent::ReasoningDelta(commit_text.clone()));
-                } else {
-                    let _ = tx.send(EngineEvent::ContentDelta(commit_text.clone()));
-                }
+                let events = stream_parser.feed(&commit_text);
+                emit_parsed(events, &mut has_tool_calls, &mut tool_call_seq);
                 committed_all.push_str(&commit_text);
                 pending_text_for_b.push_str(&commit_text);
             }
@@ -967,6 +1003,15 @@ impl BarbatosEngine {
             logits_a = forward_a(&next_tokens_a, pos_a)?;
             pos_a += next_tokens_a.len();
         }
+        let flushed = stream_parser.finish();
+        emit_parsed(flushed, &mut has_tool_calls, &mut tool_call_seq);
+        let finish_reason = if has_tool_calls {
+            "tool_calls".to_string()
+        } else if !hit_eos && steps >= max_tokens {
+            "length".to_string()
+        } else {
+            "stop".to_string()
+        };
         let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
         let _ = tx.send(EngineEvent::Usage {
             prompt_tokens: prompt_ids_a.len(),
@@ -983,9 +1028,7 @@ impl BarbatosEngine {
                 ledger.motor_b_tokens, ledger.byte_barycenter_steps
             ),
         });
-        let _ = tx.send(EngineEvent::Done {
-            finish_reason: "stop".to_string(),
-        });
+        let _ = tx.send(EngineEvent::Done { finish_reason });
         let _ = committed_all;
         Ok(ledger)
     }

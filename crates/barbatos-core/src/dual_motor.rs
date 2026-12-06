@@ -934,6 +934,10 @@ impl Qwen4PeerRuntime {
         }
     }
 
+    pub fn active_turns_count(&self) -> usize {
+        self.active_turns.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn max_ctx(&self) -> usize {
         self.max_ctx
     }
@@ -979,9 +983,20 @@ impl Qwen4PeerRuntime {
             return (0, self.slots[0].lock());
         }
         let pool = n - 1;
+        // Boundary right after message 0 (typically the shared system prompt). A slot that ONLY
+        // matches up to `first_msg_end` belongs to a *different* conversation sharing the same
+        // system prompt; never let a new conversation evict it while empty slots exist or thrash
+        // slot 0 across all chats!
+        let im_end = self.tokenizer.im_end_id;
+        let first_msg_end = prompt_ids
+            .iter()
+            .position(|&id| id == im_end)
+            .map(|i| i + 1)
+            .unwrap_or(64);
+        let conv_match_min = first_msg_end.saturating_add(4).max(64);
         let fallback_idx = {
             let _pick_guard = self.slot_pick_mu.lock();
-            let mut best_match: Option<(usize, usize)> = None;
+            let mut best_conv_match: Option<(usize, usize)> = None;
             let mut first_empty: Option<usize> = None;
             for i in 0..pool {
                 if let Some(g) = self.slots[i].try_lock() {
@@ -1000,12 +1015,14 @@ impl Qwen4PeerRuntime {
                         .zip(prompt_ids.iter())
                         .take_while(|(a, b)| a == b)
                         .count();
-                    if common >= 64 && best_match.map(|(_, c)| common > c).unwrap_or(true) {
-                        best_match = Some((i, common));
+                    if common >= conv_match_min
+                        && best_conv_match.map(|(_, c)| common > c).unwrap_or(true)
+                    {
+                        best_conv_match = Some((i, common));
                     }
                 }
             }
-            if let Some((idx, _)) = best_match {
+            if let Some((idx, _)) = best_conv_match {
                 if let Some(g) = self.slots[idx].try_lock() {
                     return (idx, g);
                 }
@@ -1109,6 +1126,7 @@ impl Qwen4PeerRuntime {
             None,
             on_delta,
             on_tool_call,
+            || false,
         )
     }
 
@@ -1139,16 +1157,55 @@ impl Qwen4PeerRuntime {
             None,
             on_delta,
             on_tool_call,
+            || false,
         )
     }
 
-    fn prefill_segment_yielding(
+    /// Streaming chat generation with OpenAI `tools`, native Tier-0 TIR, GPU sampling,
+    /// AND cooperative client-disconnect cancellation (`is_cancelled`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_chat_with_tools_sampled_cancellable_sync<F, G, C>(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+        max_tokens: usize,
+        reasoning_effort: &str,
+        passes_override: Option<usize>,
+        sampling: Qwen4SamplingParams,
+        on_delta: F,
+        on_tool_call: G,
+        is_cancelled: C,
+    ) -> Result<(usize, f64, usize, usize, usize, usize, String, bool)>
+    where
+        F: FnMut(&str, bool),
+        G: FnMut(String, serde_json::Value),
+        C: Fn() -> bool,
+    {
+        self.generate_chat_with_tools_inner(
+            messages,
+            tools,
+            max_tokens,
+            reasoning_effort,
+            passes_override,
+            sampling,
+            None,
+            on_delta,
+            on_tool_call,
+            is_cancelled,
+        )
+    }
+
+    fn prefill_segment_yielding<C>(
         &self,
         slot: &mut Qwen4SlotStateGpu,
         tokens: &[u32],
         passes_override: Option<usize>,
         capture_tail_df2: bool,
-    ) -> Result<()> {
+        is_cancelled: &C,
+    ) -> Result<bool>
+    where
+        C: Fn() -> bool,
+    {
         const QWEN4_DF2_PREFILL_TAIL: usize = 512;
         let df2_start = if capture_tail_df2 {
             tokens.len().saturating_sub(QWEN4_DF2_PREFILL_TAIL)
@@ -1157,6 +1214,9 @@ impl Qwen4PeerRuntime {
         };
         let mut off = 0usize;
         while off < tokens.len() {
+            if is_cancelled() {
+                return Ok(true);
+            }
             let busy = self.active_turns.load(std::sync::atomic::Ordering::Relaxed) > 1;
             let chunk_cap = if busy { 512 } else { crate::qwen4_executor::QWEN4_MAX_EXEC_ROWS };
             let take = (tokens.len() - off).min(chunk_cap);
@@ -1179,11 +1239,11 @@ impl Qwen4PeerRuntime {
                 std::thread::yield_now();
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn generate_chat_with_tools_inner<F, G>(
+    fn generate_chat_with_tools_inner<F, G, C>(
         &self,
         messages: &[ChatMessage],
         tools: &[serde_json::Value],
@@ -1194,10 +1254,12 @@ impl Qwen4PeerRuntime {
         forced_slot: Option<usize>,
         mut on_delta: F,
         mut on_tool_call: G,
+        is_cancelled: C,
     ) -> Result<(usize, f64, usize, usize, usize, usize, String, bool)>
     where
         F: FnMut(&str, bool),
         G: FnMut(String, serde_json::Value),
+        C: Fn() -> bool,
     {
         struct TurnGuard<'a>(&'a std::sync::atomic::AtomicUsize);
         impl Drop for TurnGuard<'_> {
@@ -1301,14 +1363,24 @@ impl Qwen4PeerRuntime {
             .join("\n\n");
         let tier0 = barbatos_tir::tier0::Tier0Engine::new(prompt_ctx);
 
+        let thinking_disabled = barbatos_loader::is_qwen4_thinking_disabled(reasoning_effort);
         let opts = ChatTemplateOptions {
             reasoning_effort: reasoning_effort.to_string(),
             add_generation_prompt: true,
             preserve_thinking: false,
         };
-        let rendered = self.tokenizer.render_chat_prompt(&eff_msgs, &opts);
-        let prompt_ids = self.tokenizer.encode(&rendered, true);
+        // Use injection-safe token renderer (encodes user/tool text with `allow_special = false`).
+        let mut prompt_ids = self.tokenizer.render_chat_tokens(&eff_msgs, &opts)?;
+        // Qwen4 is natively trained to open `<think>\n` at assistant turns; append an empty closed
+        // `<think>\n\n</think>\n\n` block when thinking is disabled so it emits content directly!
+        if thinking_disabled {
+            prompt_ids.extend(self.tokenizer.encode("<think>\n\n</think>\n\n", true));
+        }
         let prompt_len = prompt_ids.len();
+
+        if is_cancelled() {
+            return Ok((0, 0.0, 1, prompt_len, 0, 0, "cancelled".to_string(), false));
+        }
 
         let target_passes = passes_override
             .map(|p| p.clamp(1, self.max_passes))
@@ -1357,7 +1429,9 @@ impl Qwen4PeerRuntime {
         cached_prompt_tokens = restored.unwrap_or(0);
         let tail_start = if let Some(snap_pos) = restored {
             if conv_pos > snap_pos && conv_pos < prompt_ids.len() {
-                self.prefill_segment_yielding(&mut slot, &prompt_ids[snap_pos..conv_pos], passes_override, true)?;
+                if self.prefill_segment_yielding(&mut slot, &prompt_ids[snap_pos..conv_pos], passes_override, true, &is_cancelled)? {
+                    return Ok((0, 0.0, active_passes, prompt_len, cached_prompt_tokens, 0, loop_mode, false));
+                }
                 {
                     let exec = self.exec.lock();
                     slot.save_conv_snap(&prompt_ids[..conv_pos], active_passes, &exec.stream)?;
@@ -1380,7 +1454,9 @@ impl Qwen4PeerRuntime {
             let mut cur = 0usize;
             if let Some(sp) = sys_pos {
                 let is_near_end = conv_pos <= sp || (conv_pos - sp) < 512;
-                self.prefill_segment_yielding(&mut slot, &prompt_ids[cur..sp], passes_override, is_near_end)?;
+                if self.prefill_segment_yielding(&mut slot, &prompt_ids[cur..sp], passes_override, is_near_end, &is_cancelled)? {
+                    return Ok((0, 0.0, active_passes, prompt_len, cached_prompt_tokens, 0, loop_mode, false));
+                }
                 {
                     let exec = self.exec.lock();
                     slot.save_prefix_snap(&prompt_ids[..sp], active_passes, &exec.stream)?;
@@ -1389,7 +1465,9 @@ impl Qwen4PeerRuntime {
             }
             // 2) Full-conversation prefix checkpoint right before the tail tokens
             if conv_pos > cur && conv_pos < prompt_ids.len() {
-                self.prefill_segment_yielding(&mut slot, &prompt_ids[cur..conv_pos], passes_override, true)?;
+                if self.prefill_segment_yielding(&mut slot, &prompt_ids[cur..conv_pos], passes_override, true, &is_cancelled)? {
+                    return Ok((0, 0.0, active_passes, prompt_len, cached_prompt_tokens, 0, loop_mode, false));
+                }
                 {
                     let exec = self.exec.lock();
                     slot.save_conv_snap(&prompt_ids[..conv_pos], active_passes, &exec.stream)?;
@@ -1398,6 +1476,9 @@ impl Qwen4PeerRuntime {
             }
             cur
         };
+        if is_cancelled() {
+            return Ok((0, 0.0, active_passes, prompt_len, cached_prompt_tokens, 0, loop_mode, false));
+        }
         let mut next = {
             let mut exec = self.exec.lock();
             let orig_passes = exec.loop_cfg.passes;
@@ -1438,7 +1519,7 @@ impl Qwen4PeerRuntime {
         let mut ps = StreamParseState {
             out_ids: Vec::with_capacity(max_tokens),
             history_ids: history_init,
-            in_think: rendered.ends_with("<think>\n") || rendered.ends_with("<think>"),
+            in_think: !thinking_disabled,
             in_tool_call: false,
             tool_call_buf: String::new(),
             tir_hops: 0,
@@ -1584,24 +1665,27 @@ impl Qwen4PeerRuntime {
         };
 
         'gen_loop: while ps.step_toks < max_tokens {
+            if is_cancelled() {
+                break;
+            }
             if next == self.tokenizer.eos_token_id || next == self.tokenizer.im_end_id {
                 break;
             }
             let executed_tir = emit_and_parse(&mut ps, next);
-            if ps.step_toks >= max_tokens {
+            if ps.step_toks >= max_tokens || is_cancelled() {
                 break;
             }
 
             // If a Tier-0 TIR tool just ran, inject `<|im_end|>\n<|im_start|>tool\n...\n<|im_end|>\n<|im_start|>assistant\n<think>\n`
             // directly onto the HOT Qwen4SlotStateGpu (zero re-prefill!) and continue decoding!
             if let Some(tool_out) = executed_tir {
-                let continuation = if reasoning_effort != "none" {
+                let continuation = if !thinking_disabled {
                     format!(
                         "<|im_end|>\n<|im_start|>tool\n{tool_out}\n<|im_end|>\n<|im_start|>assistant\n<think>\n"
                     )
                 } else {
                     format!(
-                        "<|im_end|>\n<|im_start|>tool\n{tool_out}\n<|im_end|>\n<|im_start|>assistant\n"
+                        "<|im_end|>\n<|im_start|>tool\n{tool_out}\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
                     )
                 };
                 let mut delta_ids = Vec::with_capacity(64);
@@ -1617,7 +1701,7 @@ impl Qwen4PeerRuntime {
                     exec.loop_cfg.passes = orig_passes;
                     tok_next
                 };
-                ps.in_think = reasoning_effort != "none";
+                ps.in_think = !thinking_disabled;
                 ps.utf8_buf.clear();
                 continue;
             }
@@ -1630,11 +1714,13 @@ impl Qwen4PeerRuntime {
             let mut allow_mid_tir_rollback = true;
             let spec_res = if use_c_batch {
                 allow_mid_tir_rollback = false;
-                // Disable multi-lane speculative drafting whenever in-loop TIR is active so
-                // multi-lane batching can never commit post-`</tool_call>` tokens without rollback.
+                // Keep multi-lane batched speculation active whenever we are NOT inside or opening
+                // a `<tool_call>` block: any valid `<tool_call><function=...>...</tool_call>` spans
+                // >= 7 tokens while batched verify commits at most 3 tokens (K<=4), so `</tool_call>`
+                // can never commit mid-block before `ps.in_tool_call` drops `max_d` to 0.
                 let max_d = if spec_allowed
                     && !ps.in_tool_call
-                    && !(parse_tool_calls && enable_tir)
+                    && !ps.tag_buf.contains('<')
                     && remaining >= 2
                 {
                     (remaining - 1).min(crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_K - 1)
@@ -1680,17 +1766,17 @@ impl Qwen4PeerRuntime {
                         break 'gen_loop;
                     }
                     let mid_tir = emit_and_parse(&mut ps, tok);
-                    if ps.step_toks >= max_tokens {
+                    if ps.step_toks >= max_tokens || is_cancelled() {
                         break 'gen_loop;
                     }
                     if let Some(tool_out) = mid_tir {
-                        let continuation = if reasoning_effort != "none" {
+                        let continuation = if !thinking_disabled {
                             format!(
                                 "<|im_end|>\n<|im_start|>tool\n{tool_out}\n<|im_end|>\n<|im_start|>assistant\n<think>\n"
                             )
                         } else {
                             format!(
-                                "<|im_end|>\n<|im_start|>tool\n{tool_out}\n<|im_end|>\n<|im_start|>assistant\n"
+                                "<|im_end|>\n<|im_start|>tool\n{tool_out}\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
                             )
                         };
                         let mut delta_ids = Vec::with_capacity(64);
@@ -1716,7 +1802,7 @@ impl Qwen4PeerRuntime {
                             exec.loop_cfg.passes = orig_passes;
                             tok_next
                         };
-                        ps.in_think = reasoning_effort != "none";
+                        ps.in_think = !thinking_disabled;
                         ps.utf8_buf.clear();
                         continue 'gen_loop;
                     }
@@ -1729,14 +1815,17 @@ impl Qwen4PeerRuntime {
             ps.tag_buf.push_str(&String::from_utf8_lossy(&ps.utf8_buf));
             ps.utf8_buf.clear();
         }
-        if ps.in_tool_call {
-            // Flush unclosed `<tool_call>` buffer at EOS / max_tokens instead of silently dropping it.
-            let mut unclosed = String::from("<tool_call>");
-            unclosed.push_str(&ps.tool_call_buf);
-            unclosed.push_str(&ps.tag_buf);
-            on_delta(&unclosed, ps.in_think);
-        } else if !ps.tag_buf.is_empty() {
-            on_delta(&ps.tag_buf, ps.in_think);
+        if !is_cancelled() {
+            if ps.in_tool_call {
+                // Unclosed `<tool_call>` hit max_tokens/EOS: route truncated markup to reasoning
+                // instead of leaking broken `<tool_call><function=...` XML into user-visible `content`.
+                let mut unclosed = String::from("<tool_call>");
+                unclosed.push_str(&ps.tool_call_buf);
+                unclosed.push_str(&ps.tag_buf);
+                on_delta(&unclosed, true);
+            } else if !ps.tag_buf.is_empty() {
+                on_delta(&ps.tag_buf, ps.in_think);
+            }
         }
         let elapsed = t_dec.elapsed().as_secs_f64().max(1e-6);
         Ok((
@@ -1847,6 +1936,7 @@ impl Qwen4PeerRuntime {
                     }
                 },
                 |_name, _args| {},
+                || false,
             )?;
             Ok::<String, anyhow::Error>(full)
         })
@@ -2060,7 +2150,7 @@ pub fn parse_qwen4_tool_call(raw: &str) -> Option<(String, serde_json::Value)> {
         if name.is_empty() {
             return None;
         }
-        let args = match v.get("arguments") {
+        let args = match v.get("arguments").or_else(|| v.get("args")) {
             Some(serde_json::Value::String(s)) => {
                 serde_json::from_str(s).unwrap_or_else(|_| serde_json::Value::String(s.clone()))
             }
@@ -2068,6 +2158,21 @@ pub fn parse_qwen4_tool_call(raw: &str) -> Option<(String, serde_json::Value)> {
             None => serde_json::json!({}),
         };
         return Some((name, args));
+    }
+    // 3. Name-then-JSON fallback `tool_name\n{"arg": "val"}`
+    if let Some((first_line, rest)) = trimmed.split_once('\n') {
+        let name = first_line.trim();
+        let rest_t = rest.trim();
+        if !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            && rest_t.starts_with('{')
+        {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(rest_t) {
+                if v.is_object() {
+                    return Some((name.to_string(), v));
+                }
+            }
+        }
     }
     None
 }
