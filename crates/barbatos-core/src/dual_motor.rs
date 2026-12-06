@@ -983,17 +983,10 @@ impl Qwen4PeerRuntime {
             return (0, self.slots[0].lock());
         }
         let pool = n - 1;
-        // Boundary right after message 0 (typically the shared system prompt). A slot that ONLY
-        // matches up to `first_msg_end` belongs to a *different* conversation sharing the same
-        // system prompt; never let a new conversation evict it while empty slots exist or thrash
-        // slot 0 across all chats!
-        let im_end = self.tokenizer.im_end_id;
-        let first_msg_end = prompt_ids
-            .iter()
-            .position(|&id| id == im_end)
-            .map(|i| i + 1)
-            .unwrap_or(64);
-        let conv_match_min = first_msg_end.saturating_add(4).max(64);
+        // True multi-turn conversation affinity: only treat a slot as a conversation continuation
+        // when the new prompt strictly extends that slot's saved `conv_snap` (the entire prior turn).
+        // Two distinct chats sharing the same system prompt or opening boilerplate words will NOT
+        // falsely match and evict each other while other chat lanes are free.
         let fallback_idx = {
             let _pick_guard = self.slot_pick_mu.lock();
             let mut best_conv_match: Option<(usize, usize)> = None;
@@ -1009,16 +1002,15 @@ impl Qwen4PeerRuntime {
                     if g.prefix_passes != 0 && g.prefix_passes != target_passes {
                         continue;
                     }
-                    let common = g
-                        .prefix_tokens
-                        .iter()
-                        .zip(prompt_ids.iter())
-                        .take_while(|(a, b)| a == b)
-                        .count();
-                    if common >= conv_match_min
-                        && best_conv_match.map(|(_, c)| common > c).unwrap_or(true)
-                    {
-                        best_conv_match = Some((i, common));
+                    if let Some(ref cs) = g.conv_snap {
+                        if cs.pos > 0
+                            && cs.passes == target_passes
+                            && prompt_ids.len() > cs.pos
+                            && prompt_ids[..cs.pos] == cs.tokens[..]
+                            && best_conv_match.map(|(_, c)| cs.pos > c).unwrap_or(true)
+                        {
+                            best_conv_match = Some((i, cs.pos));
+                        }
                     }
                 }
             }
