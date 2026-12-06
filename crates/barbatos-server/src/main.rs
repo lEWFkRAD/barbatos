@@ -73,7 +73,7 @@ enum Cmd {
         model: PathBuf,
         #[arg(long, default_value = "127.0.0.1:8012")]
         bind: String,
-        #[arg(long, default_value_t = 65536)]
+        #[arg(long, default_value_t = 262144)]
         max_ctx: usize,
         #[arg(long)]
         tir_worker_socket: Option<PathBuf>,
@@ -699,22 +699,52 @@ async fn main() -> Result<()> {
 
             let mut cfg = EngineConfig::default_for_model(model);
             cfg.max_context_tokens = max_ctx;
+            // Reserve full max_ctx + 262K extra warm-tab FP8 KV tokens in VRAM (~590K total hot tokens!).
+            let extra_kv_pages: usize = std::env::var("BARBATOS_EXTRA_KV_PAGES")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(16384);
+            let min_gpu_pages = (max_ctx + BARBATOS_PAGE_TOKENS - 1) / BARBATOS_PAGE_TOKENS + extra_kv_pages;
+            cfg.gpu_kv_pages = cfg.gpu_kv_pages.max(min_gpu_pages);
             cfg.tir_worker_socket = resolved_worker_socket;
             cfg.tir_kernel_token_file = tir_kernel_token_file;
             cfg.nvme_slab_path = nvme_slab_path;
             cfg.load_dflash2 = load_dflash2;
             cfg.auto_residual_compact = auto_residual_compact;
             if peer_model.is_some() {
-                // Dual-Motor residency budget: 12 micro slots with swa_cap=2048 saves 9.37 GiB VRAM!
+                // With Qwen4 unlooped (reclaiming ~12 GiB VRAM), keep 12 micro slots at Inkling's
+                // FULL native sliding-window attention length (no 2048 truncation!).
                 cfg.micro_state_slots = 12;
-                cfg.dual_motor_swa_cap = Some(2048);
+                cfg.dual_motor_swa_cap = std::env::var("BARBATOS_DUAL_SWA_CAP")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .filter(|&c| c > 0);
             }
             let engine = BarbatosEngine::load(cfg)?;
             if let Some(peer_path) = peer_model {
-                println!("Barbatos Twin-Reactor: loading co-resident Motor B from {}...", peer_path.display());
-                let peer = Qwen4PeerRuntime::load(
+                let has_loop_adapter = qwen4_loop_adapter.is_some()
+                    || std::env::var("BARBATOS_QWEN4_LOOP_ADAPTER")
+                        .map(|v| !v.trim().is_empty())
+                        .unwrap_or(false);
+                let qwen4_max_passes = if has_loop_adapter {
+                    3
+                } else {
+                    std::env::var("BARBATOS_QWEN4_DEFAULT_PASSES")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .map(|p| p.clamp(1, 3))
+                        .unwrap_or(1)
+                };
+                println!(
+                    "Barbatos Twin-Reactor: loading co-resident Motor B from {} (max_ctx={}, max_passes={})...",
+                    peer_path.display(),
+                    max_ctx,
+                    qwen4_max_passes
+                );
+                let peer = Qwen4PeerRuntime::load_with_max_passes(
                     &peer_path,
-                    max_ctx.min(65536),
+                    max_ctx,
+                    qwen4_max_passes,
                     engine.model_sha256.clone(),
                     dual_journal,
                 )?;

@@ -898,8 +898,16 @@ __global__ void __launch_bounds__(128) ctrl_down_bf16_tile64_mma_kernel(
     int32_t rank,
     int32_t in_dim
 ) {
-    __shared__ uint32_t s_w[64][17]; // 64 x 32 bf16 (packed as 16 u32 + 1 pad = bank-conflict-free!)
-    __shared__ uint32_t s_x[64][17];
+    union CtrlDownSmem {
+        struct {
+            uint32_t s_w[64][17]; // 64 x 32 bf16 (packed as 16 u32 + 1 pad = bank-conflict-free!)
+            uint32_t s_x[64][17];
+        } k;
+        float s_epi[32][65]; // 8.32 KiB coalesced epilogue tile (fits inside k = 8.70 KiB!)
+    };
+    __shared__ CtrlDownSmem sm;
+    auto& s_w = sm.k.s_w;
+    auto& s_x = sm.k.s_x;
 
     const int m0 = blockIdx.x * 64;
     const int r0 = blockIdx.y * 64;
@@ -990,21 +998,49 @@ __global__ void __launch_bounds__(128) ctrl_down_bf16_tile64_mma_kernel(
     }
 
     float* z_slot = z_out + (size_t)s * ((size_t)rows * rank);
+    const bool full_c_tile = (m0 + 64 <= rank) && ((rank & 3) == 0);
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
-        const int om0 = m0 + wm_base + mt * 16 + grp;
-        const int om1 = om0 + 8;
-        const bool v0 = (om0 < rank);
-        const bool v1 = (om1 < rank);
+    for (int rp = 0; rp < 2; ++rp) {
+        if ((warp & 1) == rp) {
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            const int or0 = r0 + wn_base + nt * 8 + t4 * 2;
-            const int or1 = or0 + 1;
-            if (v0 && or0 < rows) z_slot[(size_t)or0 * rank + om0] = acc[mt][nt][0];
-            if (v0 && or1 < rows) z_slot[(size_t)or1 * rank + om0] = acc[mt][nt][1];
-            if (v1 && or0 < rows) z_slot[(size_t)or0 * rank + om1] = acc[mt][nt][2];
-            if (v1 && or1 < rows) z_slot[(size_t)or1 * rank + om1] = acc[mt][nt][3];
+            for (int mt = 0; mt < 2; ++mt) {
+                const int lc0 = wm_base + mt * 16 + grp;
+                const int lc1 = lc0 + 8;
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int lr0 = nt * 8 + t4 * 2;
+                    sm.s_epi[lr0    ][lc0] = acc[mt][nt][0];
+                    sm.s_epi[lr0 + 1][lc0] = acc[mt][nt][1];
+                    sm.s_epi[lr0    ][lc1] = acc[mt][nt][2];
+                    sm.s_epi[lr0 + 1][lc1] = acc[mt][nt][3];
+                }
+            }
         }
+        __syncthreads();
+        const int r_base = r0 + rp * 32;
+        if (full_c_tile) {
+            for (int i4 = tid; i4 < 32 * 16; i4 += 128) {
+                const int ri = i4 >> 4;
+                const int gr = r_base + ri;
+                if (gr < rows) {
+                    const int lc = (i4 & 15) << 2;
+                    *reinterpret_cast<float4*>(z_slot + (size_t)gr * rank + m0 + lc) = make_float4(
+                        sm.s_epi[ri][lc + 0], sm.s_epi[ri][lc + 1],
+                        sm.s_epi[ri][lc + 2], sm.s_epi[ri][lc + 3]);
+                }
+            }
+        } else {
+            for (int idx = tid; idx < 32 * 64; idx += 128) {
+                const int ri = idx >> 6;
+                const int lc = idx & 63;
+                const int gr = r_base + ri;
+                const int gc = m0 + lc;
+                if (gr < rows && gc < rank) {
+                    z_slot[(size_t)gr * rank + gc] = sm.s_epi[ri][lc];
+                }
+            }
+        }
+        if (rp == 0) __syncthreads();
     }
 }
 
@@ -1022,9 +1058,21 @@ __global__ void __launch_bounds__(128) ctrl_gfb_3x_bf16_tile64_mma_kernel(
     int32_t dim,
     int32_t rank
 ) {
-    __shared__ uint32_t s_z[64][33]; // 64 rows x up to 64 bf16 (32 u32 + 1 pad = 8.4 KiB)
-    __shared__ uint32_t s_g[64][9];  // 64 ch x 16 bf16 (8 u32 + 1 pad = 2.3 KiB)
-    __shared__ uint32_t s_f[64][9];  // 64 ch x 16 bf16 (2.3 KiB)
+    union CtrlGfbSmem {
+        struct {
+            uint32_t s_z[64][33]; // 64 rows x up to 64 bf16 (32 u32 + 1 pad = 8.4 KiB)
+            uint32_t s_g[64][9];  // 64 ch x 16 bf16 (8 u32 + 1 pad = 2.3 KiB)
+            uint32_t s_f[64][9];  // 64 ch x 16 bf16 (2.3 KiB)
+        } k;
+        struct {
+            float g[32][65]; // 8.32 KiB coalesced float4 epilogue staging (16.64 KiB total -> 6 CTAs/SM!)
+            float f[32][65]; // 8.32 KiB
+        } epi;
+    };
+    __shared__ CtrlGfbSmem sm;
+    auto& s_z = sm.k.s_z;
+    auto& s_g = sm.k.s_g;
+    auto& s_f = sm.k.s_f;
 
     const int m0 = blockIdx.x * 64;
     const int r0 = blockIdx.y * 64;
@@ -1121,37 +1169,64 @@ __global__ void __launch_bounds__(128) ctrl_gfb_3x_bf16_tile64_mma_kernel(
     const size_t slot_stride = (size_t)rows * dim;
     const size_t dst_slot_off = (size_t)s * slot_stride;
     const size_t src_slot_off = dest_is_distinct ? dst_slot_off : 0;
+    const bool full_c_tile = (m0 + 64 <= dim) && ((dim & 3) == 0);
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
-        const int c0 = m0 + wm_base + mt * 16 + grp;
-        const int c1 = c0 + 8;
-        const bool vc0 = (c0 < dim);
-        const bool vc1 = (c1 < dim);
+    for (int rp = 0; rp < 2; ++rp) {
+        if ((warp & 1) == rp) {
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            const int or0 = r0 + wn_base + nt * 8 + t4 * 2;
-            const int or1 = or0 + 1;
-            if (vc0 && or0 < rows) {
-                const size_t off = (size_t)or0 * dim + c0;
-                out_3x[dst_slot_off + off] = (1.0f - fast_tanh(fa[mt][nt][0])) * dest_base[src_slot_off + off]
-                                           + fast_tanh(ga[mt][nt][0]) * msg_base[dst_slot_off + off];
-            }
-            if (vc0 && or1 < rows) {
-                const size_t off = (size_t)or1 * dim + c0;
-                out_3x[dst_slot_off + off] = (1.0f - fast_tanh(fa[mt][nt][1])) * dest_base[src_slot_off + off]
-                                           + fast_tanh(ga[mt][nt][1]) * msg_base[dst_slot_off + off];
-            }
-            if (vc1 && or0 < rows) {
-                const size_t off = (size_t)or0 * dim + c1;
-                out_3x[dst_slot_off + off] = (1.0f - fast_tanh(fa[mt][nt][2])) * dest_base[src_slot_off + off]
-                                           + fast_tanh(ga[mt][nt][2]) * msg_base[dst_slot_off + off];
-            }
-            if (vc1 && or1 < rows) {
-                const size_t off = (size_t)or1 * dim + c1;
-                out_3x[dst_slot_off + off] = (1.0f - fast_tanh(fa[mt][nt][3])) * dest_base[src_slot_off + off]
-                                           + fast_tanh(ga[mt][nt][3]) * msg_base[dst_slot_off + off];
+            for (int mt = 0; mt < 2; ++mt) {
+                const int lc0 = wm_base + mt * 16 + grp;
+                const int lc1 = lc0 + 8;
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int lr0 = nt * 8 + t4 * 2;
+                    sm.epi.g[lr0    ][lc0] = fast_tanh(ga[mt][nt][0]);
+                    sm.epi.g[lr0 + 1][lc0] = fast_tanh(ga[mt][nt][1]);
+                    sm.epi.g[lr0    ][lc1] = fast_tanh(ga[mt][nt][2]);
+                    sm.epi.g[lr0 + 1][lc1] = fast_tanh(ga[mt][nt][3]);
+                    sm.epi.f[lr0    ][lc0] = 1.0f - fast_tanh(fa[mt][nt][0]);
+                    sm.epi.f[lr0 + 1][lc0] = 1.0f - fast_tanh(fa[mt][nt][1]);
+                    sm.epi.f[lr0    ][lc1] = 1.0f - fast_tanh(fa[mt][nt][2]);
+                    sm.epi.f[lr0 + 1][lc1] = 1.0f - fast_tanh(fa[mt][nt][3]);
+                }
             }
         }
+        __syncthreads();
+        const int r_base = r0 + rp * 32;
+        if (full_c_tile) {
+            for (int i4 = tid; i4 < 32 * 16; i4 += 128) {
+                const int ri = i4 >> 4;
+                const int gr = r_base + ri;
+                if (gr < rows) {
+                    const int lc = (i4 & 15) << 2;
+                    const size_t off = (size_t)gr * dim + m0 + lc;
+                    const float4 dv = __ldg(reinterpret_cast<const float4*>(dest_base + src_slot_off + off));
+                    const float4 mv = __ldg(reinterpret_cast<const float4*>(msg_base + dst_slot_off + off));
+                    *reinterpret_cast<float4*>(out_3x + dst_slot_off + off) = make_float4(
+                        fmaf(sm.epi.g[ri][lc + 0], mv.x, sm.epi.f[ri][lc + 0] * dv.x),
+                        fmaf(sm.epi.g[ri][lc + 1], mv.y, sm.epi.f[ri][lc + 1] * dv.y),
+                        fmaf(sm.epi.g[ri][lc + 2], mv.z, sm.epi.f[ri][lc + 2] * dv.z),
+                        fmaf(sm.epi.g[ri][lc + 3], mv.w, sm.epi.f[ri][lc + 3] * dv.w)
+                    );
+                }
+            }
+        } else {
+            for (int idx = tid; idx < 32 * 64; idx += 128) {
+                const int ri = idx >> 6;
+                const int lc = idx & 63;
+                const int gr = r_base + ri;
+                const int gc = m0 + lc;
+                if (gr < rows && gc < dim) {
+                    const size_t off = (size_t)gr * dim + gc;
+                    out_3x[dst_slot_off + off] = fmaf(
+                        sm.epi.g[ri][lc],
+                        __ldg(&msg_base[dst_slot_off + off]),
+                        sm.epi.f[ri][lc] * __ldg(&dest_base[src_slot_off + off])
+                    );
+                }
+            }
+        }
+        if (rp == 0) __syncthreads();
     }
 }
 
@@ -1338,12 +1413,12 @@ __global__ void attn_prep_and_store_kernel(
 
         uint8_t* dst_row = nullptr;
         if (!is_full) {
-            int cell = pr % swa_cap;
+            int cell = ((swa_cap & (swa_cap - 1)) == 0) ? (pr & (swa_cap - 1)) : (pr % swa_cap);
             uint8_t* base = w ? swa_v_fp8 : swa_k_fp8;
             dst_row = base + ((size_t)cell * BARBATOS_KV_HEADS + g) * BARBATOS_HEAD_DIM;
         } else {
             uint32_t phys_page = page_ids[pr / BARBATOS_PAGE_TOKENS];
-            int tok_in_page = pr % BARBATOS_PAGE_TOKENS;
+            int tok_in_page = pr & (BARBATOS_PAGE_TOKENS - 1);
             // Layout: [phys_page][8 full visits][2 (K=0,V=1)][16 tokens][8 kv_heads][128]
             size_t page_stride = (size_t)kFullVisits * 2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
             size_t visit_stride = (size_t)2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
@@ -1356,11 +1431,12 @@ __global__ void attn_prep_and_store_kernel(
         }
 
         barbatos_pdl_launch_dependents();
-#pragma unroll
-        for (int u = 0; u < 4; ++u) {
-            __nv_fp8_e4m3 qfp8(val[u] * factor);
-            dst_row[lane * 4 + u] = *reinterpret_cast<uint8_t*>(&qfp8);
-        }
+        __nv_fp8_e4m3 q0(val[0] * factor), q1(val[1] * factor), q2(val[2] * factor), q3(val[3] * factor);
+        uint32_t packed = (uint32_t)(*reinterpret_cast<uint8_t*>(&q0))
+            | ((uint32_t)(*reinterpret_cast<uint8_t*>(&q1)) << 8)
+            | ((uint32_t)(*reinterpret_cast<uint8_t*>(&q2)) << 16)
+            | ((uint32_t)(*reinterpret_cast<uint8_t*>(&q3)) << 24);
+        *reinterpret_cast<uint32_t*>(dst_row + lane * 4) = packed;
     } else {
         // Warps 2 & 3: Q heads (3*g + 0,1,2) and R heads
         const float tau = is_full ? tau_of(pr, log_floor, log_alpha) : 1.0f;
@@ -1369,22 +1445,14 @@ __global__ void attn_prep_and_store_kernel(
         const float* yq_row = yq + (size_t)r * (BARBATOS_Q_HEADS * BARBATOS_HEAD_DIM);
         for (int k = 0; k < nh; ++k) {
             const int h = h0 + k;
-            float qv[4];
-            float ss = 0.0f;
-#pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                int c = lane * 4 + u;
-                qv[u] = yq_row[h * BARBATOS_HEAD_DIM + c] * q_clip_w[h * BARBATOS_HEAD_DIM + c];
-                ss = fmaf(qv[u], qv[u], ss);
-            }
-            ss = warp_sum(ss);
+            const float4 yv = __ldg(reinterpret_cast<const float4*>(yq_row + h * BARBATOS_HEAD_DIM + lane * 4));
+            const float4 wv = __ldg(reinterpret_cast<const float4*>(q_clip_w + h * BARBATOS_HEAD_DIM + lane * 4));
+            const float q0 = yv.x * wv.x, q1 = yv.y * wv.y, q2 = yv.z * wv.z, q3 = yv.w * wv.w;
+            float ss = warp_sum(fmaf(q0, q0, fmaf(q1, q1, fmaf(q2, q2, q3 * q3))));
             float f = fminf(qk_clip / (sqrtf(ss) + 1e-6f), 1.0f) * tau;
             float* dst = q_out + ((size_t)r * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM;
             if (w == 2 && k == nh - 1) barbatos_pdl_launch_dependents();
-#pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                dst[lane * 4 + u] = qv[u] * f;
-            }
+            *reinterpret_cast<float4*>(dst + lane * 4) = make_float4(q0 * f, q1 * f, q2 * f, q3 * f);
         }
         if (w == 3) {
             const float* yr_row = yr + (size_t)r * (BARBATOS_Q_HEADS * BARBATOS_REL_LEN);

@@ -26,7 +26,7 @@ WorkingDirectory=%h/barbatos
 Environment=BARBATOS_BIN=%h/barbatos/target/release/barbatos
 Environment=BARBATOS_MODEL=%h/model-tests/basalt-inkling-20261121/models/Inkling-2-Mini-Uncensored-Onyx-RSI-v7-TIR-s5-DFlash2-NVFP4-q8coda.basalt
 Environment=BARBATOS_BIND=127.0.0.1:8012
-Environment=BARBATOS_MAX_CTX=262144
+Environment=BARBATOS_MAX_CTX=327680
 Environment=BARBATOS_NVME_SLAB=%h/.cache/barbatos/kv_slab.bin
 Environment=BARBATOS_TOKEN_FILE=%h/model-tests/basalt-inkling-20261121/.tir_kernel_token
 
@@ -34,12 +34,13 @@ Environment=BARBATOS_TOKEN_FILE=%h/model-tests/basalt-inkling-20261121/.tir_kern
 Environment=BARBATOS_TIR_WORKER=%h/basalt-tir-rsi/kernel/serve/tir_worker.py
 Environment=BARBATOS_TIR_SOCKET=%t/barbatos/tir_worker.sock
 
-# --- Co-Resident Motor B (Obliterated Looped Qwen4-35B-A3B + Open-Channel v4 T=3 + DFlash2 + Native TIR) ---
+# --- Co-Resident Motor B (Obliterated Qwen4-35B-A3B 40-layer unlooped + DFlash2 + Native TIR) ---
 Environment=BARBATOS_PEER_MODEL=%h/models/Qwen4-35B-A3B-Obliterated-NVFP4-q8coda.basalt
-Environment=BARBATOS_QWEN4_LOOP_ADAPTER=%h/models/qwen4-loop-v4-t3
+# Uncomment to re-enable Open-Channel v4 T=3 looping (+~11.8 GiB VRAM, 72 layer visits):
+# Environment=BARBATOS_QWEN4_LOOP_ADAPTER=%h/models/qwen4-loop-v4-t3
 Environment=BARBATOS_QWEN4_DFLASH2=%h/models/Qwen4-35B-A3B-Dflash2
 Environment=BARBATOS_PLATOS_KEY=%h/barbatos/platos_key_v2_obliterated.pkey
-Environment=BARBATOS_QWEN4_SLOTS=2
+Environment=BARBATOS_QWEN4_SLOTS=7
 Environment=BARBATOS_QWEN4_TIR=1
 
 # --- CUDA 13.0 / Blackwell SM 12.0 Runtime ---

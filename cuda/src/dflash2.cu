@@ -103,11 +103,15 @@ struct Df2RopeFreq {
 };
 
 Df2RopeFreq make_df2_rope(float rope_base) {
-    Df2RopeFreq r{};
-    for (int i = 0; i < kDf2HeadDim / 2; ++i) {
-        r.inv[i] = (float)std::pow((double)rope_base, -2.0 * (double)i / (double)kDf2HeadDim);
+    thread_local float s_last_base = -1.0f;
+    thread_local Df2RopeFreq s_cached{};
+    if (s_last_base != rope_base) {
+        for (int i = 0; i < kDf2HeadDim / 2; ++i) {
+            s_cached.inv[i] = (float)std::pow((double)rope_base, -2.0 * (double)i / (double)kDf2HeadDim);
+        }
+        s_last_base = rope_base;
     }
-    return r;
+    return s_cached;
 }
 
 // ---- 1. Precompute normed mask embedding vector ----
@@ -681,11 +685,12 @@ __global__ void __launch_bounds__(256) df2_top16_part_kernel(
             const float v = row[col];
             vals[j] = v;
             alive |= (1u << j);
-            tm = fmaxf(tm, softcap_val(v, cap));
+            tm = fmaxf(tm, v);
         } else {
             vals[j] = -INFINITY;
         }
     }
+    if (isfinite(tm)) tm = softcap_val(tm, cap);
 
     for (int k = 0; k < kDf2TopK; ++k) {
         float bv = -INFINITY;
@@ -823,18 +828,23 @@ __global__ void __launch_bounds__(512) df2_top16_merge_kernel(
     }
     __syncthreads();
 
-    // Bitonic sort descending by (logit, -id)
-    for (int k = 2; k <= kSlots; k <<= 1) {
+    // Dynamic bitonic sort sized to next_pow2(n_cand) (e.g. 128 for Inkling shortlist: 28 barriers vs 55!)
+    int sort_n = 32;
+    while (sort_n < n_cand && sort_n < kSlots) sort_n <<= 1;
+    const int half_n = sort_n >> 1;
+    for (int k = 2; k <= sort_n; k <<= 1) {
         for (int j = k >> 1; j > 0; j >>= 1) {
-            const int i = 2 * tid - (tid & (j - 1));
-            const int o = i + j;
-            const float vi = all_v[i], vo = all_v[o];
-            const int ii = all_id[i], io = all_id[o];
-            if (((i & k) == 0) == better_cand(vo, io, vi, ii)) {
-                all_v[i] = vo;
-                all_id[i] = io;
-                all_v[o] = vi;
-                all_id[o] = ii;
+            if (tid < half_n) {
+                const int i = 2 * tid - (tid & (j - 1));
+                const int o = i + j;
+                const float vi = all_v[i], vo = all_v[o];
+                const int ii = all_id[i], io = all_id[o];
+                if (((i & k) == 0) == better_cand(vo, io, vi, ii)) {
+                    all_v[i] = vo;
+                    all_id[i] = io;
+                    all_v[o] = vi;
+                    all_id[o] = ii;
+                }
             }
             __syncthreads();
         }
@@ -1006,9 +1016,8 @@ int32_t barbatos_dflash2_pack_taps_q8_1(
 ) {
     if (rows <= 0) return 0;
     dim3 grid(rows, 36); // 36 * 8 warps = 288 blocks
-    df2_pack_taps_q8_1_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+    return (int32_t)barbatos_launch_pdl(df2_pack_taps_q8_1_kernel, grid, dim3(256), 0, stream,
         tap, tap_stride_rows, row0, (SmemQ8_1*)out_q8_1);
-    return (int32_t)cudaGetLastError();
 }
 
 int32_t barbatos_dflash2_kv_commit(
@@ -1026,9 +1035,8 @@ int32_t barbatos_dflash2_kv_commit(
 ) {
     if (rows <= 0) return 0;
     dim3 grid(rows, kDf2KvHeads);
-    df2_kv_commit_kernel<<<grid, kDf2HeadDim, 0, (cudaStream_t)stream>>>(
+    return (int32_t)barbatos_launch_pdl(df2_kv_commit_kernel, grid, dim3(kDf2HeadDim), 0, stream,
         kb, vb, k_norm, eps, make_df2_rope(rope_base), pos_dev, k_ring, v_ring, cap - 1);
-    return (int32_t)cudaGetLastError();
 }
 
 int32_t barbatos_dflash2_block_inputs_norm_q8(

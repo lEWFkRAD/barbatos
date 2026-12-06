@@ -1375,24 +1375,31 @@ impl KvManager {
                 let block_hash = compute_block_hash(parent_hash, overlay_id, &block_tokens);
                 s.pages.get_mut(&active_page_id).unwrap().content_hash = Some(block_hash);
 
-                let active_refs = s.pages[&active_page_id].refcount;
-                let new_radix_node = match s.radix.insert_block(
-                    parent_radix,
-                    overlay_id,
-                    block_hash,
-                    active_page_id,
-                    active_refs,
-                    tick,
-                ) {
-                    RadixInsertOutcome::Inserted(nid) => {
-                        s.pages.get_mut(&active_page_id).unwrap().radix_node = Some(nid);
-                        completed_blocks_indexed += 1;
-                        Some(nid)
-                    }
-                    RadixInsertOutcome::AlreadyPresent { node_id, .. } => {
-                        // Existing prefix node already caches this block; chain future blocks off it
-                        // without clobbering the existing PageId binding.
-                        Some(node_id)
+                let new_radix_node = if s.config.external_gpu_arena {
+                    // External GPU arena (`BarbatosEngine`) owns real VRAM pages and manages prefix
+                    // sharing via CoW `warm_sessions`; skipping dead CPU radix retention allows O(1)
+                    // page reclamation on `free_slot` and avoids dummy-zero RAM/NVMe spills!
+                    None
+                } else {
+                    let active_refs = s.pages[&active_page_id].refcount;
+                    match s.radix.insert_block(
+                        parent_radix,
+                        overlay_id,
+                        block_hash,
+                        active_page_id,
+                        active_refs,
+                        tick,
+                    ) {
+                        RadixInsertOutcome::Inserted(nid) => {
+                            s.pages.get_mut(&active_page_id).unwrap().radix_node = Some(nid);
+                            completed_blocks_indexed += 1;
+                            Some(nid)
+                        }
+                        RadixInsertOutcome::AlreadyPresent { node_id, .. } => {
+                            // Existing prefix node already caches this block; chain future blocks off it
+                            // without clobbering the existing PageId binding.
+                            Some(node_id)
+                        }
                     }
                 };
 
@@ -1612,21 +1619,25 @@ impl KvManager {
                 let block_hash = compute_block_hash(parent_hash, overlay_id, &block_tokens);
                 s.pages.get_mut(&active_page_id).unwrap().content_hash = Some(block_hash);
 
-                let active_refs = s.pages[&active_page_id].refcount;
-                let new_radix_node = match s.radix.insert_block(
-                    parent_radix,
-                    overlay_id,
-                    block_hash,
-                    active_page_id,
-                    active_refs,
-                    tick,
-                ) {
-                    RadixInsertOutcome::Inserted(nid) => {
-                        s.pages.get_mut(&active_page_id).unwrap().radix_node = Some(nid);
-                        completed_blocks_indexed += 1;
-                        Some(nid)
+                let new_radix_node = if s.config.external_gpu_arena {
+                    None
+                } else {
+                    let active_refs = s.pages[&active_page_id].refcount;
+                    match s.radix.insert_block(
+                        parent_radix,
+                        overlay_id,
+                        block_hash,
+                        active_page_id,
+                        active_refs,
+                        tick,
+                    ) {
+                        RadixInsertOutcome::Inserted(nid) => {
+                            s.pages.get_mut(&active_page_id).unwrap().radix_node = Some(nid);
+                            completed_blocks_indexed += 1;
+                            Some(nid)
+                        }
+                        RadixInsertOutcome::AlreadyPresent { node_id, .. } => Some(node_id),
                     }
-                    RadixInsertOutcome::AlreadyPresent { node_id, .. } => Some(node_id),
                 };
 
                 let slot = s.slots.get_mut(&slot_id).unwrap();

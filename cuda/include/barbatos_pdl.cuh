@@ -18,6 +18,67 @@ __device__ __forceinline__ void barbatos_pdl_wait() {
 #endif
 }
 
+// Fenced PDL wait: opaque runtime-zero 1-trip loop stops ptxas from sinking preceding
+// independent weight/state loads below `griddepcontrol.wait` (verified in SM120a SASS!).
+__device__ __forceinline__ void barbatos_pdl_wait_fenced(uint32_t zero) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#pragma unroll 1
+    for (uint32_t i = 0; i <= zero; ++i) {
+        asm volatile("griddepcontrol.wait;\n" ::: "memory");
+    }
+#else
+    (void)zero;
+#endif
+}
+
+// Strip __restrict__ / read-only provenance so ptxas emits coherent loads after pdl_wait.
+template <class T>
+__device__ __forceinline__ T* barbatos_pdl_coherent(T* ptr) {
+    asm("" : "+l"(ptr));
+    return ptr;
+}
+
+// GPU-scope load ahead of pdl_wait for values written by an already-completed earlier grid
+// (bypasses stale L1 lines from a previous layer).
+__device__ __forceinline__ int32_t barbatos_pdl_load_settled_i32(const int32_t* p) {
+    int32_t v;
+    asm volatile("ld.relaxed.gpu.global.b32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t barbatos_ld_stream_u32(const void* p) {
+    uint32_t v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint16_t barbatos_ld_stream_u16(const void* p) {
+    uint16_t v;
+    asm volatile("ld.global.nc.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint4 barbatos_ld_dep_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p)
+                 : "memory");
+    return v;
+}
+
+__device__ __forceinline__ int32_t barbatos_ld_dep_i32(const int32_t* p) {
+    int32_t v;
+    asm volatile("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ float barbatos_ld_dep_f32(const float* p) {
+    float v;
+    asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
+    return v;
+}
+
 __device__ __forceinline__ void barbatos_pdl_launch_dependents() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");

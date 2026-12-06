@@ -643,7 +643,35 @@ impl BasaltContainer {
 
         let ple_mmap = sections
             .get("ple")
-            .and_then(|sec| PleMmap::map_section(&file, sec.offset, sec.bytes));
+            .and_then(|sec| {
+                let m = PleMmap::map_section(&file, sec.offset, sec.bytes)?;
+                // Non-blocking sequential page-cache pre-warmer (eliminates random NVMe page faults
+                // during Qwen4 PLE n-gram gathers with zero VRAM cost; disable via BARBATOS_PLE_PREWARM=0).
+                let prewarm = std::env::var("BARBATOS_PLE_PREWARM")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true);
+                if prewarm {
+                    let p_clone = path.clone();
+                    let off0 = sec.offset;
+                    let total = sec.bytes;
+                    let _ = std::thread::Builder::new()
+                        .name("barbatos-ple-prewarm".to_string())
+                        .spawn(move || {
+                            if let Ok(f) = File::open(&p_clone) {
+                                let mut buf = vec![0u8; 8 * 1024 * 1024];
+                                let mut done = 0u64;
+                                while done < total {
+                                    let want = ((total - done) as usize).min(buf.len());
+                                    if f.read_exact_at(&mut buf[..want], off0 + done).is_err() {
+                                        break;
+                                    }
+                                    done += want as u64;
+                                }
+                            }
+                        });
+                }
+                Some(m)
+            });
 
         Ok(Self {
             path,
@@ -833,6 +861,21 @@ impl ModelPack for BasaltContainer {
             for (i, &rid) in rids.iter().enumerate() {
                 if rid >= ple.total_rows {
                     bail!("PLE row_id {rid} >= total_rows {}", ple.total_rows);
+                }
+                #[cfg(target_arch = "x86_64")]
+                if let Some(mb) = mmap_bytes {
+                    if i + 8 < rids.len() {
+                        let next_rid = rids[i + 8];
+                        if next_rid < ple.total_rows {
+                            let next_rel = (next_rid as usize) * row_bytes;
+                            unsafe {
+                                core::arch::x86_64::_mm_prefetch(
+                                    mb.as_ptr().add(next_rel) as *const i8,
+                                    core::arch::x86_64::_MM_HINT_T0,
+                                );
+                            }
+                        }
+                    }
                 }
                 let src: &[u8] = if let Some(mb) = mmap_bytes {
                     let rel = (rid as usize) * row_bytes;

@@ -83,8 +83,12 @@ __device__ __forceinline__ void qdf_warp_quantize_q8_1(float v, int lane, QdfSme
     const int32_t q1 = __shfl_down_sync(0xffffffffu, qi, 1);
     const int32_t q2 = __shfl_down_sync(0xffffffffu, qi, 2);
     const int32_t q3 = __shfl_down_sync(0xffffffffu, qi, 3);
-    if ((lane & 3) == 0) {
-        dst->qs[lane >> 2] = qi | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    const int32_t w = qi | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    const int32_t w1 = __shfl_down_sync(0xffffffffu, w, 4);
+    const int32_t w2 = __shfl_down_sync(0xffffffffu, w, 8);
+    const int32_t w3 = __shfl_down_sync(0xffffffffu, w, 12);
+    if (lane == 0 || lane == 16) {
+        *reinterpret_cast<int4*>(&dst->qs[lane >> 2]) = make_int4(w, w1, w2, w3);
     }
     if (lane == 0) dst->d = d;
 }
@@ -115,11 +119,15 @@ struct QdfRopeFreq {
 };
 
 QdfRopeFreq make_qdf_rope(float rope_base) {
-    QdfRopeFreq r{};
-    for (int i = 0; i < kQdfHeadDim / 2; ++i) {
-        r.inv[i] = (float)std::pow((double)rope_base, -2.0 * (double)i / (double)kQdfHeadDim);
+    thread_local float s_last_base = -1.0f;
+    thread_local QdfRopeFreq s_cached{};
+    if (s_last_base != rope_base) {
+        for (int i = 0; i < kQdfHeadDim / 2; ++i) {
+            s_cached.inv[i] = (float)std::pow((double)rope_base, -2.0 * (double)i / (double)kQdfHeadDim);
+        }
+        s_last_base = rope_base;
     }
-    return r;
+    return s_cached;
 }
 
 // ---- 0. Fast GPU BF16 -> 16B-aligned SoA Q8_0 quantizer for drafter weights ----
@@ -925,9 +933,9 @@ int32_t barbatos_qdf2_pack_taps_q8_1(
     if (rows <= 0) return 0;
     constexpr int kTotalBlocks = kQdfTaps * kQdfBlocksPerRow; // 320
     dim3 grid((unsigned)rows, (unsigned)((kTotalBlocks + 7) / 8));
-    qdf2_pack_taps_q8_1_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+    return (int32_t)barbatos_launch_pdl(
+        qdf2_pack_taps_q8_1_kernel, grid, dim3(256), 0, stream,
         tap, tap_stride_rows, row0, (QdfSmemQ8_1*)out_q8_1);
-    return (int32_t)cudaGetLastError();
 }
 
 int32_t barbatos_qdf2_kv_commit(
@@ -946,9 +954,9 @@ int32_t barbatos_qdf2_kv_commit(
     if (rows <= 0) return 0;
     const QdfRopeFreq rope = make_qdf_rope(rope_base);
     dim3 grid((unsigned)rows, kQdfKvHeads);
-    qdf2_kv_commit_kernel<<<grid, kQdfHeadDim, 0, (cudaStream_t)stream>>>(
+    return (int32_t)barbatos_launch_pdl(
+        qdf2_kv_commit_kernel, grid, dim3(kQdfHeadDim), 0, stream,
         kb, vb, k_norm, eps, rope, pos0, k_ring, v_ring, cap - 1);
-    return (int32_t)cudaGetLastError();
 }
 
 int32_t barbatos_qdf2_block_inputs_norm_q8(

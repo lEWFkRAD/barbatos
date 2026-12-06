@@ -74,6 +74,17 @@ int32_t barbatos_sample_gumbel_f32(
     void* stream
 );
 
+// GPU-side CUDA-Graph-capturable exact temperature + min_p + top_k (<=64) + top_p nucleus sampler.
+// params_dev points to 32-byte struct { float inv_temp; float min_p; float top_p; int32_t top_k; uint64_t seed; uint32_t per_row; uint32_t pad; }.
+int32_t barbatos_sample_topkp_f32(
+    const float* logits,
+    int32_t* out_ids,
+    int32_t rows,
+    int32_t vocab,
+    const void* params_dev,
+    void* stream
+);
+
 // CUDA Graph capture/replay for zero-launch-overhead 48-visit decode!
 int32_t barbatos_graph_begin_capture(void* stream);
 int32_t barbatos_graph_end_capture(void* stream, void** out_exec);
@@ -547,6 +558,7 @@ int32_t barbatos_swa_attn_batch_f32(
     int32_t window,
     float* out,
     void* out_q8_1,
+    float* splitk_scratch,
     void* stream
 );
 
@@ -595,6 +607,7 @@ int32_t barbatos_paged_full_attn_batch_f32(
     int32_t res_slot_idx,
     float* out,
     void* out_q8_1,
+    float* splitk_scratch,
     void* stream
 );
 
@@ -1046,6 +1059,85 @@ int32_t barbatos_qwen4_gdn_norm_gate_q8_1row_f32(
     void* stream
 );
 
+// Batched 1-token-per-slot GDN conv1d+SiLU across `batch` independent Qwen4 lanes in ONE launch!
+int32_t barbatos_qwen4_gdn_conv1d_silu_batch_f32(
+    const float* qkv_in,          // [batch, conv_dim]
+    const float* conv_w,          // [conv_dim, 4]
+    const uint64_t* conv_ptrs,    // [batch] device pointers to each slot's [conv_dim, 3]
+    float* qkv_out,               // [batch, conv_dim]
+    int32_t batch,
+    int32_t conv_dim,
+    void* stream
+);
+
+// Batched 1-token-per-slot GDN recurrence across `batch` independent Qwen4 lanes in ONE launch!
+int32_t barbatos_qwen4_gdn_recurrence_batch_f32(
+    const float* qkv_silu,        // [batch, conv_dim]
+    const float* alpha,           // [batch, num_v_heads]
+    const float* beta_raw,        // [batch, num_v_heads]
+    const float* ssm_a,           // [num_v_heads]
+    const float* dt_bias,         // [num_v_heads]
+    const uint64_t* ssm_ptrs,     // [batch] device pointers to each slot's [num_v_heads, 128, 128]
+    float* out,                   // [batch, num_v_heads * 128]
+    int32_t batch,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_conv1d_silu_batch_snap_f32(
+    const float* qkv_in,          // [batch * k_steps, conv_dim]
+    const float* conv_w,          // [conv_dim, 4]
+    const uint64_t* conv_ptrs,    // [batch]
+    float* conv_snaps_visit,      // [batch, k_steps - 1, conv_dim, 3]
+    float* qkv_out,               // [batch * k_steps, conv_dim]
+    int32_t batch,
+    int32_t k_steps,
+    int32_t conv_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_batch_log_f32(
+    const float* qkv_silu,        // [batch * k_steps, conv_dim]
+    const float* alpha,           // [batch * k_steps, num_v_heads]
+    const float* beta_raw,        // [batch * k_steps, num_v_heads]
+    const float* ssm_a,           // [num_v_heads]
+    const float* dt_bias,         // [num_v_heads]
+    const uint64_t* ssm_ptrs,     // [batch] (read-only)
+    float* gdn_log_visit,         // [batch * k_steps, log_row_stride]
+    float* out,                   // [batch * k_steps, num_v_heads * 128]
+    int32_t batch,
+    int32_t k_steps,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_commit_batch_all_f32(
+    const uint64_t* ssm_ptrs_all, // [n_lin * batch]
+    const float* gdn_log_all,     // [n_lin, batch, k_steps, log_row_stride]
+    const int32_t* keep_lens,     // [batch]
+    int32_t n_lin,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_conv_commit_batch_all_f32(
+    const uint64_t* conv_ptrs_all, // [n_lin * batch]
+    const float* conv_snaps_all,   // [n_lin, batch, k_steps - 1, conv_elems]
+    const int32_t* keep_lens,      // [batch]
+    int32_t n_lin,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t conv_elems,
+    void* stream
+);
+
 int32_t barbatos_qwen4_qsa_prep_all_1row_f32(
     const float* q_proj,
     const float* k_proj,
@@ -1356,6 +1448,23 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_dpos_f32(
     void* stream
 );
 
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_dpos_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    void* out_q8,
+    void* split_scratch,
+    int32_t rows,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+);
+
 int32_t barbatos_q8_0_soa_shexp_fused_1row_f32(
     const void* w_gate_soa,
     const void* w_up_soa,
@@ -1365,6 +1474,26 @@ int32_t barbatos_q8_0_soa_shexp_fused_1row_f32(
     float* shexp_h_buf,
     float* shexp_sig_buf,
     float* branch_out_inout,
+    int32_t out_dim,
+    int32_t n_ff,
+    int32_t in_dim,
+    void* stream
+);
+
+// Fused 2-launch Multi-Row (2..8 rows) Qwen4 Shared Expert (replaces 5 launches/layer -> 2 launches/layer!):
+// Stage 1: INT8 TC vec128 SwiGLU(gate, up) -> direct Q8_1 `shexp_h_q8_buf` + parallel scalar gate `shexp_sig_buf`!
+// Stage 2: INT8 TC vec128 down-proj + fused `branch_out += sig * y` epilogue!
+int32_t barbatos_q8_0_soa_shexp_fused_multi_f32(
+    const void* w_gate_soa,
+    const void* w_up_soa,
+    const void* w_down_soa,
+    const uint16_t* w_gate_inp_bf16,
+    const void* x_q8_1,
+    const float* x_f32,
+    void* shexp_h_q8_buf,
+    float* shexp_sig_buf,
+    float* branch_out_inout,
+    int32_t rows,
     int32_t out_dim,
     int32_t n_ff,
     int32_t in_dim,
@@ -1429,6 +1558,45 @@ int32_t barbatos_qwen4_gdn_recurrence_snap_f32(
     int32_t num_k_heads,
     int32_t num_v_heads,
     int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_log_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const float* ssm_state,
+    float* gdn_log_visit,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_commit_all_f32(
+    const uint64_t* ssm_ptrs,
+    float* ssm_base_all,
+    const float* gdn_log_all,
+    int32_t n_lin,
+    int32_t max_rows,
+    int32_t keep_len,
+    int32_t from_base,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_conv_commit_all_f32(
+    const uint64_t* conv_ptrs,
+    const float* conv_snaps_all,
+    int32_t n_lin,
+    int32_t max_snaps,
+    int32_t snap_idx,
+    int32_t conv_elems,
     void* stream
 );
 

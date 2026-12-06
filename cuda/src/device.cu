@@ -79,6 +79,17 @@ struct __align__(16) GumbelSampleParams {
     uint64_t seed;
 };
 
+// Exact 64-bit Gumbel(0,1) from uniform 64-bit hash using __clzll (eliminates 24-bit u==1.0f -> +inf bug!).
+__device__ __forceinline__ float gumbel_from_u64(uint64_t z) {
+    // Extract leading zeros (capped at 40) + 24 significand bits -> v in (0, 1) strictly with 2^-64 tail resolution!
+    int lz = __clzll(z);
+    if (lz > 40) lz = 40;
+    const uint32_t m = (uint32_t)((z >> (40 - lz)) & 0xFFFFFFu);
+    const float v = ldexpf((float)m + 0.5f, -(24 + lz));
+    const float e = (v < 0.5f) ? -log1pf(-v) : -logf(1.0f - v);
+    return -logf(e);
+}
+
 __global__ void sample_gumbel_f32_kernel(
     const float* __restrict__ logits,
     int32_t* __restrict__ out_ids,
@@ -89,7 +100,9 @@ __global__ void sample_gumbel_f32_kernel(
     const int tid = threadIdx.x;
     const float* row = logits + (size_t)r * vocab;
 
-    const float inv_temp = params ? params->inv_temp : 0.0f;
+    // `_pad != 0` in params[0] activates per-row GumbelSampleParams[r] for mixed-temperature continuous batching!
+    const GumbelSampleParams* p_row = (params && params[0]._pad != 0) ? (params + r) : params;
+    const float inv_temp = p_row ? p_row->inv_temp : 0.0f;
 
     // Pass 1: find exact row max & greedy argmax
     float best_v = -INFINITY;
@@ -139,7 +152,7 @@ __global__ void sample_gumbel_f32_kernel(
     // Eliminates 200K-vocab tail garbage while staying 100% CUDA-Graph-capturable!
     const float row_max = sm_v[0];
     const float thresh = row_max - (3.0f / inv_temp);
-    const uint64_t base_seed = params->seed ^ ((uint64_t)(r + 1) * 0x9e3779b97f4a7c15ULL);
+    const uint64_t base_seed = p_row->seed ^ ((uint64_t)(r + 1) * 0x9e3779b97f4a7c15ULL);
 
     float s_best_v = -INFINITY;
     int32_t s_best_i = sm_i[0];
@@ -150,8 +163,7 @@ __global__ void sample_gumbel_f32_kernel(
             z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
             z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
             z ^= (z >> 31);
-            const float u = ((float)((uint32_t)(z >> 40)) + 0.5f) * (1.0f / 16777216.0f);
-            const float g = -__logf(-__logf(u));
+            const float g = gumbel_from_u64(z);
             const float v = fmaf(lv - row_max, inv_temp, g);
             if (v > s_best_v) {
                 s_best_v = v;
@@ -183,6 +195,326 @@ __global__ void sample_gumbel_f32_kernel(
             }
         }
         out_ids[r] = fi;
+    }
+}
+
+struct __align__(16) SampleTopKpParams {
+    float inv_temp;
+    float min_p;
+    float top_p;
+    int32_t top_k;
+    uint64_t seed;
+    uint32_t per_row;
+    uint32_t _pad;
+};
+
+__global__ void sample_topkp_f32_kernel(
+    const float* __restrict__ logits,
+    int32_t* __restrict__ out_ids,
+    int32_t vocab,
+    const SampleTopKpParams* __restrict__ params
+) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* row = logits + (size_t)r * vocab;
+
+    const SampleTopKpParams* p_row = (params && params[0].per_row != 0) ? (params + r) : params;
+    const float inv_temp = p_row ? p_row->inv_temp : 0.0f;
+    const float min_p = p_row ? p_row->min_p : 0.05f;
+    const float top_p = p_row ? p_row->top_p : 1.0f;
+    const int32_t top_k = p_row ? p_row->top_k : 0;
+
+    // Pass 1: exact row max & greedy argmax (128-bit float4 vectorized when 16B-aligned!)
+    float best_v = -INFINITY;
+    int32_t best_i = 0;
+    if ((((uintptr_t)row) & 15u) == 0u) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        const int vocab4 = vocab >> 2;
+        for (int i4 = tid; i4 < vocab4; i4 += 256) {
+            const float4 v4 = row4[i4];
+            const int base = i4 << 2;
+            if (v4.x > best_v) { best_v = v4.x; best_i = base; }
+            if (v4.y > best_v) { best_v = v4.y; best_i = base + 1; }
+            if (v4.z > best_v) { best_v = v4.z; best_i = base + 2; }
+            if (v4.w > best_v) { best_v = v4.w; best_i = base + 3; }
+        }
+        const int tail = vocab4 << 2;
+        for (int i = tail + tid; i < vocab; i += 256) {
+            const float v = row[i];
+            if (v > best_v) { best_v = v; best_i = i; }
+        }
+    } else {
+        for (int i = tid; i < vocab; i += 256) {
+            const float v = row[i];
+            if (v > best_v) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, m);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, m);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+    if ((tid & 31) == 0) {
+        sm_v[tid >> 5] = best_v;
+        sm_i[tid >> 5] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = sm_v[0];
+        int32_t fi = sm_i[0];
+        for (int w = 1; w < 8; ++w) {
+            if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                fv = sm_v[w];
+                fi = sm_i[w];
+            }
+        }
+        sm_v[0] = fv;
+        sm_i[0] = fi;
+        if (inv_temp <= 0.0f) {
+            out_ids[r] = fi;
+        }
+    }
+    __syncthreads();
+    if (inv_temp <= 0.0f) return;
+
+    const float row_max = sm_v[0];
+    const int32_t argmax_id = sm_i[0];
+    const float min_p_thresh = (min_p > 0.0f && min_p < 1.0f) ? (row_max + __logf(min_p) / inv_temp) : -INFINITY;
+    const uint64_t base_seed = p_row->seed ^ ((uint64_t)(r + 1) * 0x9e3779b97f4a7c15ULL);
+
+    // Fast path: pure temperature + min_p (no top_k / top_p) -> exact 1-pass Gumbel-Max!
+    const int32_t eff_k = (top_k > 0) ? min(top_k, 64) : ((top_p > 0.0f && top_p < 1.0f) ? 64 : 0);
+    if (eff_k == 0) {
+        float s_best_v = -INFINITY;
+        int32_t s_best_i = argmax_id;
+        for (int i = tid; i < vocab; i += 256) {
+            const float lv = row[i];
+            if (lv >= min_p_thresh) {
+                uint64_t z = base_seed + (uint64_t)i * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                z ^= (z >> 31);
+                const float u = ((float)((uint32_t)(z >> 40)) + 0.5f) * (1.0f / 16777216.0f);
+                const float g = -__logf(-__logf(u));
+                const float v = fmaf(lv - row_max, inv_temp, g);
+                if (v > s_best_v) {
+                    s_best_v = v;
+                    s_best_i = i;
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, s_best_v, m);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, s_best_i, m);
+            if (ov > s_best_v || (ov == s_best_v && oi < s_best_i)) {
+                s_best_v = ov;
+                s_best_i = oi;
+            }
+        }
+        if ((tid & 31) == 0) {
+            sm_v[tid >> 5] = s_best_v;
+            sm_i[tid >> 5] = s_best_i;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = sm_v[0];
+            int32_t fi = sm_i[0];
+            for (int w = 1; w < 8; ++w) {
+                if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                    fv = sm_v[w];
+                    fi = sm_i[w];
+                }
+            }
+            out_ids[r] = fi;
+        }
+        return;
+    }
+
+    // Exact top_k (<=64) + min_p + top_p nucleus filter in SMEM!
+    __shared__ float s_cv[512];
+    __shared__ int32_t s_ci[512];
+    __shared__ int32_t s_hist[64];
+    __shared__ int32_t s_cnt;
+    __shared__ float s_thresh2;
+    __shared__ float s_topk_v[64];
+    __shared__ int32_t s_topk_i[64];
+
+    if (tid == 0) s_cnt = 0;
+    if (tid < 64) s_hist[tid] = 0;
+    __syncthreads();
+
+    const float window_thresh = fmaxf(min_p_thresh, row_max - 8.0f / inv_temp);
+    auto push_cand = [&](float lv, int32_t idx) {
+        if (lv >= window_thresh) {
+            const int32_t slot = atomicAdd(&s_cnt, 1);
+            if (slot < 512) {
+                s_cv[slot] = lv;
+                s_ci[slot] = idx;
+            }
+            const float diff = fmaxf(0.0f, (row_max - lv) * inv_temp);
+            const int bin = min(63, (int)(diff * 8.0f));
+            atomicAdd(&s_hist[bin], 1);
+        }
+    };
+    if ((((uintptr_t)row) & 15u) == 0u) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        const int vocab4 = vocab >> 2;
+        for (int i4 = tid; i4 < vocab4; i4 += 256) {
+            const float4 v4 = row4[i4];
+            const int base = i4 << 2;
+            if (v4.x >= window_thresh) push_cand(v4.x, base);
+            if (v4.y >= window_thresh) push_cand(v4.y, base + 1);
+            if (v4.z >= window_thresh) push_cand(v4.z, base + 2);
+            if (v4.w >= window_thresh) push_cand(v4.w, base + 3);
+        }
+        const int tail = vocab4 << 2;
+        for (int i = tail + tid; i < vocab; i += 256) {
+            push_cand(row[i], i);
+        }
+    } else {
+        for (int i = tid; i < vocab; i += 256) {
+            push_cand(row[i], i);
+        }
+    }
+    __syncthreads();
+
+    int32_t n_cand = s_cnt;
+    if (n_cand > 512) {
+        if (tid == 0) {
+            int acc = 0;
+            int cut_bin = 63;
+            for (int b = 0; b < 64; ++b) {
+                acc += s_hist[b];
+                if (acc >= eff_k) {
+                    cut_bin = b;
+                    break;
+                }
+            }
+            // Keep everything strictly tighter than cut_bin+1 (guarantees >= eff_k candidates)
+            s_thresh2 = fmaxf(min_p_thresh, row_max - ((float)(cut_bin + 1) * 0.125f) / inv_temp);
+            s_cnt = 0;
+        }
+        __syncthreads();
+        const float th2 = s_thresh2;
+        for (int i = tid; i < vocab; i += 256) {
+            const float lv = row[i];
+            if (lv >= th2) {
+                const int32_t slot = atomicAdd(&s_cnt, 1);
+                if (slot < 512) {
+                    s_cv[slot] = lv;
+                    s_ci[slot] = i;
+                }
+            }
+        }
+        __syncthreads();
+        n_cand = min(s_cnt, 512);
+    }
+
+    if (n_cand <= 0) {
+        if (tid == 0) out_ids[r] = argmax_id;
+        return;
+    }
+
+    const int32_t k_take = min(eff_k, n_cand);
+    // Parallel block selection of top `k_take` candidates from s_cv[0..n_cand]
+    for (int step = 0; step < k_take; ++step) {
+        float lv = -INFINITY;
+        int32_t li = -1;
+        for (int idx = tid; idx < n_cand; idx += 256) {
+            const float v = s_cv[idx];
+            if (v > lv || (v == lv && (li < 0 || s_ci[idx] < s_ci[li]))) {
+                lv = v;
+                li = idx;
+            }
+        }
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, lv, m);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, li, m);
+            if (ov > lv || (ov == lv && oi >= 0 && (li < 0 || s_ci[oi] < s_ci[li]))) {
+                lv = ov;
+                li = oi;
+            }
+        }
+        if ((tid & 31) == 0) {
+            sm_v[tid >> 5] = lv;
+            sm_i[tid >> 5] = li;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = sm_v[0];
+            int32_t fi = sm_i[0];
+            for (int w = 1; w < 8; ++w) {
+                const float wv = sm_v[w];
+                const int32_t wi = sm_i[w];
+                if (wv > fv || (wv == fv && wi >= 0 && (fi < 0 || s_ci[wi] < s_ci[fi]))) {
+                    fv = wv;
+                    fi = wi;
+                }
+            }
+            if (fi >= 0) {
+                s_topk_v[step] = fv;
+                s_topk_i[step] = s_ci[fi];
+                s_cv[fi] = -INFINITY;
+            } else {
+                s_topk_v[step] = -INFINITY;
+                s_topk_i[step] = argmax_id;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        float probs[64];
+        float p_sum = 0.0f;
+        for (int j = 0; j < k_take; ++j) {
+            const float pj = (s_topk_v[j] > -1e30f) ? __expf((s_topk_v[j] - row_max) * inv_temp) : 0.0f;
+            probs[j] = pj;
+            p_sum += pj;
+        }
+        if (p_sum <= 0.0f) {
+            out_ids[r] = argmax_id;
+            return;
+        }
+        const float inv_sum = 1.0f / p_sum;
+        int32_t n_keep = k_take;
+        if (top_p > 0.0f && top_p < 1.0f) {
+            float cum = 0.0f;
+            n_keep = 1;
+            for (int j = 0; j < k_take; ++j) {
+                cum += probs[j] * inv_sum;
+                n_keep = j + 1;
+                if (cum >= top_p) break;
+            }
+        }
+        float keep_sum = 0.0f;
+        for (int j = 0; j < n_keep; ++j) keep_sum += probs[j];
+        uint64_t z = base_seed + 0x9e3779b97f4a7c15ULL;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        z ^= (z >> 31);
+        const float u = ((float)((uint32_t)(z >> 40)) + 0.5f) * (1.0f / 16777216.0f);
+        const float target = u * keep_sum;
+        float acc = 0.0f;
+        int32_t chosen = s_topk_i[0];
+        for (int j = 0; j < n_keep; ++j) {
+            acc += probs[j];
+            if (acc >= target) {
+                chosen = s_topk_i[j];
+                break;
+            }
+        }
+        out_ids[r] = chosen;
     }
 }
 
@@ -360,6 +692,20 @@ int32_t barbatos_sample_gumbel_f32(
     sample_gumbel_f32_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(
         logits, out_ids, vocab, (const GumbelSampleParams*)sample_params_dev);
     return set_err(cudaGetLastError(), "sample_gumbel_f32_kernel");
+}
+
+int32_t barbatos_sample_topkp_f32(
+    const float* logits,
+    int32_t* out_ids,
+    int32_t rows,
+    int32_t vocab,
+    const void* params_dev,
+    void* stream
+) {
+    if (rows <= 0 || vocab <= 0) return 0;
+    sample_topkp_f32_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(
+        logits, out_ids, vocab, (const SampleTopKpParams*)params_dev);
+    return set_err(cudaGetLastError(), "sample_topkp_f32_kernel");
 }
 
 int32_t barbatos_graph_begin_capture(void* stream) {

@@ -358,7 +358,7 @@ impl ExecScratch {
             logits: DeviceBuf::alloc(MAX_VERIFY_LOGIT_ROWS * unpadded_vocab * 4)?,
             early_logits: DeviceBuf::alloc(unpadded_vocab * 4)?,
             argmax_dev: DeviceBuf::alloc(max_rows * 4)?,
-            sample_params_dev: DeviceBuf::alloc(16)?,
+            sample_params_dev: DeviceBuf::alloc(MAX_BATCH_DECODE * 32)?,
             pinned_io: PinnedBuf::alloc((16 * max_rows * 8 + max_pages * 9 + 4096).max(512 * 1024))?,
             pinned_logits: PinnedBuf::alloc(unpadded_vocab * 4)?,
             tok_dev: DeviceBuf::alloc(max_rows * 4)?,
@@ -403,6 +403,9 @@ pub struct Inkling2Executor {
     last_page_enc: Vec<u8>,
     sample_rng_step: u64,
     last_inv_temp_bits: u32,
+    sample_top_k: i32,
+    sample_top_p: f32,
+    sample_min_p: f32,
 }
 
 const BUF_X0: usize = 0;
@@ -449,6 +452,9 @@ impl Inkling2Executor {
             last_page_enc: Vec::new(),
             sample_rng_step: 1,
             last_inv_temp_bits: 0,
+            sample_top_k: 40,
+            sample_top_p: 0.95,
+            sample_min_p: 0.05,
         })
     }
 
@@ -463,7 +469,23 @@ impl Inkling2Executor {
         &self.scratch.pos_dev
     }
 
+    pub fn set_sampling_filter(&mut self, top_k: Option<i32>, top_p: Option<f32>, min_p: Option<f32>) {
+        self.sample_top_k = top_k.unwrap_or(40).max(0);
+        self.sample_top_p = top_p.unwrap_or(0.95).clamp(0.0, 1.0);
+        self.sample_min_p = min_p.unwrap_or(0.05).clamp(0.0, 1.0);
+    }
+
     fn upload_sample_params(&mut self, temperature: f32) -> Result<()> {
+        self.upload_sample_params_with_filter(temperature, self.sample_top_k, self.sample_top_p, self.sample_min_p)
+    }
+
+    pub fn upload_sample_params_with_filter(
+        &mut self,
+        temperature: f32,
+        top_k: i32,
+        top_p: f32,
+        min_p: f32,
+    ) -> Result<()> {
         let inv_temp = if temperature > 0.0 { 1.0f32 / temperature } else { 0.0f32 };
         let inv_bits = inv_temp.to_bits();
         if inv_bits == 0 && self.last_inv_temp_bits == 0 {
@@ -479,17 +501,67 @@ impl Inkling2Executor {
                 .unwrap_or(0x9e37_79b9_7f4a_7c15);
             nanos ^ self.sample_rng_step.wrapping_mul(0xbf58_476d_1ce4_e5b9)
         };
-        let off = self.scratch.pinned_io.as_slice().len() - 16;
+        let off = self.scratch.pinned_io.as_slice().len() - 32;
         {
             let p = self.scratch.pinned_io.as_mut_slice();
             p[off..off + 4].copy_from_slice(&inv_temp.to_le_bytes());
-            p[off + 4..off + 8].copy_from_slice(&0u32.to_le_bytes());
-            p[off + 8..off + 16].copy_from_slice(&seed.to_le_bytes());
+            p[off + 4..off + 8].copy_from_slice(&min_p.clamp(0.0, 1.0).to_le_bytes());
+            p[off + 8..off + 12].copy_from_slice(&top_p.clamp(0.0, 1.0).to_le_bytes());
+            p[off + 12..off + 16].copy_from_slice(&top_k.max(0).to_le_bytes());
+            p[off + 16..off + 24].copy_from_slice(&seed.to_le_bytes());
+            p[off + 24..off + 28].copy_from_slice(&0u32.to_le_bytes());
+            p[off + 28..off + 32].copy_from_slice(&0u32.to_le_bytes());
         }
         self.scratch
             .sample_params_dev
-            .copy_from_host_async(&self.scratch.pinned_io.as_slice()[off..off + 16], &self.stream)?;
+            .copy_range_h2d_async(0, &self.scratch.pinned_io.as_slice()[off..off + 32], &self.stream)?;
         self.last_inv_temp_bits = inv_bits;
+        Ok(())
+    }
+
+    /// Upload per-row GPU `top_k / top_p / min_p` sampling parameters (`per_row = 1` in `sample_topkp_f32_kernel`).
+    /// Eliminates 800 KiB/row D2H logits copy + 200K CPU sort on sampled (`temp > 0`) continuous batches!
+    fn upload_sample_params_batch(&mut self, temperatures: &[f32]) -> Result<()> {
+        let rows = temperatures.len().min(MAX_BATCH_DECODE);
+        let any_temp = temperatures.iter().take(rows).any(|&t| t > 0.0);
+        if !any_temp && self.last_inv_temp_bits == 0 {
+            return Ok(());
+        }
+        let byte_len = rows * 32;
+        let off = self.scratch.pinned_io.as_slice().len() - MAX_BATCH_DECODE * 32;
+        let base_nanos = if any_temp {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9e37_79b9_7f4a_7c15)
+        } else {
+            0u64
+        };
+        {
+            let p = self.scratch.pinned_io.as_mut_slice();
+            for (r, &temp) in temperatures.iter().enumerate().take(rows) {
+                let inv_temp = if temp > 0.0 { 1.0f32 / temp } else { 0.0f32 };
+                let seed = if temp > 0.0 {
+                    self.sample_rng_step = self.sample_rng_step.wrapping_add(1);
+                    base_nanos ^ self.sample_rng_step.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                } else {
+                    0u64
+                };
+                let dst = off + r * 32;
+                p[dst..dst + 4].copy_from_slice(&inv_temp.to_le_bytes());
+                p[dst + 4..dst + 8].copy_from_slice(&self.sample_min_p.to_le_bytes());
+                p[dst + 8..dst + 12].copy_from_slice(&self.sample_top_p.to_le_bytes());
+                p[dst + 12..dst + 16].copy_from_slice(&self.sample_top_k.to_le_bytes());
+                p[dst + 16..dst + 24].copy_from_slice(&seed.to_le_bytes());
+                p[dst + 24..dst + 28].copy_from_slice(&(any_temp as u32).to_le_bytes());
+                p[dst + 28..dst + 32].copy_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        self.scratch
+            .sample_params_dev
+            .copy_range_h2d_async(0, &self.scratch.pinned_io.as_slice()[off..off + byte_len], &self.stream)?;
+        // Force next single-row call to clear `per_row = 0` when per-row mode was used
+        self.last_inv_temp_bits = if any_temp { u32::MAX } else { 0 };
         Ok(())
     }
 
@@ -765,8 +837,8 @@ impl Inkling2Executor {
                 }
             }
         }
-        // Ensure batch graph uses greedy argmax (any temp > 0 rows are sampled per-row below)
-        self.upload_sample_params(0.0)?;
+        // Upload per-row GPU Gumbel-Max params (100% GPU sampling even for mixed temp==0 / temp>0 batches!)
+        self.upload_sample_params_batch(&temperatures[..rows])?;
         {
             let p = self.scratch.batch_pinned_io.as_slice();
             let st = &self.stream;
@@ -868,24 +940,6 @@ impl Inkling2Executor {
             for r in 0..rows {
                 let id = i32::from_le_bytes(p[r * 4..(r + 1) * 4].try_into().unwrap());
                 out.push(id as u32);
-            }
-        }
-
-        // If any row requested temperature > 0.0, sample from that row's logits!
-        let vocab = self.weights.geo.unpadded_vocab;
-        let row_bytes = vocab * 4;
-        for (r, &temp) in temperatures.iter().enumerate().take(rows) {
-            if temp > 0.0 {
-                self.scratch.logits.copy_range_d2h_async(
-                    r * row_bytes,
-                    &mut self.scratch.pinned_logits.as_mut_slice()[..row_bytes],
-                    &self.stream,
-                )?;
-                self.stream.sync()?;
-                let slice_f32: &[f32] = unsafe {
-                    std::slice::from_raw_parts(self.scratch.pinned_logits.as_slice().as_ptr() as *const f32, vocab)
-                };
-                out[r] = sample_token(slice_f32, temp);
             }
         }
 
@@ -1223,15 +1277,20 @@ impl Inkling2Executor {
             let lw = &self.weights.layers[l];
 
             // DFlash2 target feature tap capture: copy visit input hidden state `role[hid]` for visits 5, 23, 41!
+            // On large prefill chunks (>512 rows), slice to only the last 512 rows that commit_taps reads (7x less copy!).
             if let Some((tap_ptr, tap_visits)) = tap_capture {
+                let tap_row0 = rows.saturating_sub(512);
+                let tap_rows = rows - tap_row0;
+                let tap_bytes = tap_rows * e * 4;
                 for (slot_k, &tv) in tap_visits.iter().enumerate() {
                     if vi == tv {
-                        let dst = unsafe { tap_ptr.add(slot_k * MAX_EXEC_ROWS * e) as *mut std::ffi::c_void };
+                        let dst = unsafe { tap_ptr.add((slot_k * MAX_EXEC_ROWS + tap_row0) * e) as *mut std::ffi::c_void };
+                        let src = unsafe { (self.scratch.role[hid].as_ptr() as *const f32).add(tap_row0 * e) as *const std::ffi::c_void };
                         check(unsafe {
                             ffi::barbatos_cuda_memcpy_d2d_async(
                                 dst,
-                                self.scratch.role[hid].as_ptr(),
-                                re_bytes,
+                                src,
+                                tap_bytes,
                                 st,
                             )
                         })?;
@@ -1714,6 +1773,7 @@ impl Inkling2Executor {
                                 res_slot,
                                 std::ptr::null_mut(),
                                 self.scratch.q8_act.as_mut_ptr(),
+                                self.scratch.attn_splitk.as_mut_ptr() as *mut f32,
                                 st,
                             )
                         })?;
@@ -1830,6 +1890,7 @@ impl Inkling2Executor {
                                 g.sliding_window as i32,
                                 std::ptr::null_mut(),
                                 self.scratch.q8_act.as_mut_ptr(),
+                                self.scratch.attn_splitk.as_mut_ptr() as *mut f32,
                                 st,
                             )
                         })?;
@@ -2137,32 +2198,35 @@ impl Inkling2Executor {
         let lm_in_ptr: *const f32;
         let logit_rows: usize;
         if let Some((tap_ptr, _)) = tap_capture {
+            let tap_row0 = if all_rows_logits { 0 } else { rows.saturating_sub(512) };
+            let tap_rows = rows - tap_row0;
+            let row_off = tap_row0 * e;
             let mut all_ptrs = [std::ptr::null::<f32>(); 6];
             for (bi, &b_idx) in blocks.iter().enumerate() {
-                all_ptrs[bi] = self.scratch.role[b_idx].as_ptr() as *const f32;
+                all_ptrs[bi] = unsafe { (self.scratch.role[b_idx].as_ptr() as *const f32).add(row_off) };
             }
-            all_ptrs[blocks.len()] = self.scratch.role[hid].as_ptr() as *const f32;
+            all_ptrs[blocks.len()] = unsafe { (self.scratch.role[hid].as_ptr() as *const f32).add(row_off) };
             check(unsafe {
                 ffi::barbatos_attnres_mix(
                     all_ptrs.as_ptr(),
                     (blocks.len() + 1) as i32,
                     self.weights.output_res_query.as_ptr() as *const f32,
                     1,
-                    rows as i32,
+                    tap_rows as i32,
                     e as i32,
                     g.rms_eps,
                     self.scratch.mix.as_mut_ptr() as *mut f32,
-                    re_floats as i64,
+                    (tap_rows * e) as i64,
                     st,
                 )
             })?;
-            let tap3_dst = unsafe { tap_ptr.add(3 * MAX_EXEC_ROWS * e) };
+            let tap3_dst = unsafe { tap_ptr.add((3 * MAX_EXEC_ROWS + tap_row0) * e) };
             check(unsafe {
                 ffi::barbatos_rmsnorm_f32(
                     self.scratch.mix.as_ptr() as *const f32,
                     self.weights.output_norm.as_ptr() as *const f32,
                     tap3_dst,
-                    rows as i32,
+                    tap_rows as i32,
                     e as i32,
                     g.rms_eps,
                     st,
@@ -2176,7 +2240,7 @@ impl Inkling2Executor {
                 lm_in_ptr = tap3_dst as *const f32;
             } else {
                 logit_rows = 1;
-                lm_in_ptr = unsafe { tap3_dst.add((rows - 1) * e) as *const f32 };
+                lm_in_ptr = unsafe { tap3_dst.add((tap_rows - 1) * e) as *const f32 };
             }
         } else {
             logit_rows = if all_rows_logits { rows } else { 1 };
@@ -2250,7 +2314,7 @@ impl Inkling2Executor {
 
         if compute_argmax {
             check(unsafe {
-                ffi::barbatos_sample_gumbel_f32(
+                ffi::barbatos_sample_topkp_f32(
                     self.scratch.logits.as_ptr() as *const f32,
                     self.scratch.argmax_dev.as_mut_ptr() as *mut i32,
                     logit_rows as i32,

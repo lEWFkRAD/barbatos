@@ -15,7 +15,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
-use barbatos_core::{ChatTurnRequest, EngineEvent, BarbatosEngine, LoopScheduleMode, TurnPriority};
+use barbatos_core::{
+    BarbatosEngine, ChatTurnRequest, EngineEvent, LoopScheduleMode, Qwen4SamplingParams,
+    TurnPriority,
+};
 use barbatos_rsi::OverlayId;
 use barbatos_tir::{AuthDecision, TirMode};
 use serde::Deserialize;
@@ -60,6 +63,56 @@ fn parse_tir_readonly(headers: &HeaderMap) -> bool {
             .as_deref(),
         Some("readonly") | Some("read_only") | Some("read-only")
     )
+}
+
+/// Resolve an optional per-request loop-pass override (`1..=3`) for Motor B (Qwen4-35B-A3B).
+///
+/// Precedence:
+/// 1. Explicit JSON body `loop_passes` / `passes` (`1..=3`)
+/// 2. Explicit HTTP header `x-barbatos-loop-passes` (`1..=3`) or `x-barbatos-loop-mode` (`pass1`/`t1`/`fast`/`base`, `pass2`/`t2`, `pass3`/`t3`)
+/// 3. Model alias suffix (`qwen4-35b-a3b-fast`, `qwen4-fast`, `qwen4-t1`, `qwen4-base` -> `1`; `*-t2` -> `2`; `*-t3` -> `3`)
+/// 4. `None` -> server default (`passes=3` looped Open-Channel v4, or `BARBATOS_QWEN4_DEFAULT_PASSES` if set).
+fn resolve_qwen4_passes_override(
+    model_lc: &str,
+    body_passes: Option<usize>,
+    headers: &HeaderMap,
+) -> Option<usize> {
+    if let Some(p) = body_passes {
+        return Some(p.clamp(1, 3));
+    }
+    if let Some(p) = headers
+        .get("x-barbatos-loop-passes")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        return Some(p.clamp(1, 3));
+    }
+    if let Some(mode) = headers
+        .get("x-barbatos-loop-mode")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+    {
+        match mode.as_str() {
+            "pass1" | "t1" | "fast" | "base" | "1" => return Some(1),
+            "pass2" | "t2" | "2" => return Some(2),
+            "pass3" | "t3" | "loop" | "3" => return Some(3),
+            _ => {}
+        }
+    }
+    if model_lc.contains("-fast")
+        || model_lc.ends_with("fast")
+        || model_lc.contains("-t1")
+        || model_lc.contains("-pass1")
+        || model_lc.contains("-base")
+    {
+        Some(1)
+    } else if model_lc.contains("-t2") || model_lc.contains("-pass2") {
+        Some(2)
+    } else if model_lc.contains("-t3") || model_lc.contains("-pass3") {
+        Some(3)
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Default)]
@@ -296,13 +349,20 @@ async fn status(State(st): State<AppState>) -> Json<Value> {
                 } else {
                     0.0
                 };
+                let (cb_steps, cb_toks) = p.continuous_batch_stats();
                 json!({
                     "enabled": true,
                     "peer_model": p.model_name,
                     "peer_sha256": p.pack_sha256,
                     "qwen4_slots": p.num_slots(),
+                    "qwen4_chat_lanes": p.num_chat_lanes(),
+                    "qwen4_max_ctx": p.max_ctx(),
+                    "qwen4_default_passes": p.default_loop_passes(),
+                    "qwen4_max_passes": p.max_loop_passes(),
                     "qwen4_graph_captures": caps,
                     "qwen4_graph_replays": reps,
+                    "qwen4_continuous_batch_steps": cb_steps,
+                    "qwen4_continuous_batch_tokens": cb_toks,
                     "qwen4_dflash2_loaded": df2.is_some(),
                     "qwen4_dflash2_steps": df_steps,
                     "qwen4_dflash2_accepted_tokens": df_acc,
@@ -332,20 +392,34 @@ async fn models(State(st): State<AppState>) -> Json<Value> {
         "max_model_len": st.engine.max_context_tokens,
     })];
     if let Some(peer) = st.engine.qwen4_peer() {
+        let peer_ctx = peer.max_ctx();
+        let dual_ctx = st.engine.max_context_tokens.min(peer_ctx);
         data.push(json!({
             "id": "qwen4-35b-a3b",
             "object": "model",
             "created": now,
             "owned_by": "barbatos-qwen4",
-            "max_model_len": st.engine.max_context_tokens,
+            "max_model_len": peer_ctx,
             "pack_name": peer.model_name,
+            "loop_passes": peer.default_loop_passes(),
         }));
+        if peer.default_loop_passes() > 1 {
+            data.push(json!({
+                "id": "qwen4-35b-a3b-fast",
+                "object": "model",
+                "created": now,
+                "owned_by": "barbatos-qwen4-fast",
+                "max_model_len": peer_ctx,
+                "pack_name": peer.model_name,
+                "loop_passes": 1,
+            }));
+        }
         data.push(json!({
             "id": "barbatos",
             "object": "model",
             "created": now,
             "owned_by": "barbatos-twin-reactor",
-            "max_model_len": st.engine.max_context_tokens,
+            "max_model_len": dual_ctx,
             "motors": [st.engine.model_name, peer.model_name],
         }));
         data.push(json!({
@@ -353,7 +427,7 @@ async fn models(State(st): State<AppState>) -> Json<Value> {
             "object": "model",
             "created": now,
             "owned_by": "barbatos-evoi-barycenter",
-            "max_model_len": st.engine.max_context_tokens,
+            "max_model_len": dual_ctx,
             "motors": [st.engine.model_name, peer.model_name],
         }));
         data.push(json!({
@@ -361,7 +435,7 @@ async fn models(State(st): State<AppState>) -> Json<Value> {
             "object": "model",
             "created": now,
             "owned_by": "barbatos-twin-reactor",
-            "max_model_len": st.engine.max_context_tokens,
+            "max_model_len": dual_ctx,
             "motors": [st.engine.model_name, peer.model_name],
         }));
         data.push(json!({
@@ -369,7 +443,7 @@ async fn models(State(st): State<AppState>) -> Json<Value> {
             "object": "model",
             "created": now,
             "owned_by": "barbatos-evoi-barycenter",
-            "max_model_len": st.engine.max_context_tokens,
+            "max_model_len": dual_ctx,
             "motors": [st.engine.model_name, peer.model_name],
         }));
     }
@@ -511,9 +585,17 @@ struct ChatCompletionReq {
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<i32>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
     reasoning_budget_tokens: Option<usize>,
+    #[serde(default, alias = "passes")]
+    loop_passes: Option<usize>,
 }
 
 async fn chat_completions(
@@ -591,8 +673,11 @@ async fn chat_completions(
     let turn_req = ChatTurnRequest {
         messages,
         tools: req.tools.unwrap_or_default(),
-        max_tokens: req.max_tokens.unwrap_or(512).min(8192),
+        max_tokens: req.max_tokens.unwrap_or(512).min(65536),
         temperature: req.temperature.unwrap_or(0.0),
+        top_p: req.top_p,
+        top_k: req.top_k,
+        min_p: req.min_p,
         reasoning_effort: req.reasoning_effort.unwrap_or_else(|| "high".to_string()),
         reasoning_budget_tokens: req.reasoning_budget_tokens,
         tir_mode,
@@ -648,17 +733,26 @@ async fn chat_completions(
             let tools = turn_req.tools.clone();
             let max_tok = turn_req.max_tokens;
             let effort = turn_req.reasoning_effort.clone();
+            let passes_override =
+                resolve_qwen4_passes_override(&model_lc, req.loop_passes, &headers);
+            let q_sampling = Qwen4SamplingParams::for_qwen4(
+                turn_req.temperature,
+                turn_req.top_k,
+                turn_req.top_p,
+                turn_req.min_p,
+            );
             tokio::spawn(async move {
                 let tx_stream = tx.clone();
                 let tx_tc = tx.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     let mut tc_seq = 0usize;
-                    peer.generate_chat_with_tools_sync(
+                    peer.generate_chat_with_tools_sampled_sync(
                         &msgs,
                         &tools,
                         max_tok,
                         &effort,
-                        None,
+                        passes_override,
+                        q_sampling,
                         |delta, is_reasoning| {
                             if is_reasoning {
                                 let _ = tx_stream.send(EngineEvent::ReasoningDelta(delta.to_string()));
@@ -684,11 +778,11 @@ async fn chat_completions(
                 })
                 .await;
                 match res {
-                    Ok(Ok((ntok, tps, passes, prompt_toks, tir_hops, loop_mode, has_tool_calls))) => {
+                    Ok(Ok((ntok, tps, passes, prompt_toks, cached_toks, tir_hops, loop_mode, has_tool_calls))) => {
                         let _ = tx.send(EngineEvent::Usage {
                             prompt_tokens: prompt_toks,
                             completion_tokens: ntok,
-                            cached_prompt_tokens: 0,
+                            cached_prompt_tokens: cached_toks,
                             decode_tps: tps,
                             tir_hops,
                             kv_rollbacks: 0,
@@ -1188,5 +1282,52 @@ mod tests {
         );
         assert_eq!(parse_turn_priority(&hdrs), TurnPriority::Background);
         assert!(parse_tir_readonly(&hdrs));
+    }
+
+    #[test]
+    fn resolves_qwen4_fast_passes_override_from_model_body_and_headers() {
+        let empty = HeaderMap::new();
+        assert_eq!(resolve_qwen4_passes_override("qwen4-35b-a3b", None, &empty), None);
+        assert_eq!(resolve_qwen4_passes_override("qwen4-35b-a3b-fast", None, &empty), Some(1));
+        assert_eq!(resolve_qwen4_passes_override("qwen4-fast", None, &empty), Some(1));
+        assert_eq!(resolve_qwen4_passes_override("qwen4-t1", None, &empty), Some(1));
+        assert_eq!(resolve_qwen4_passes_override("qwen4-base", None, &empty), Some(1));
+        assert_eq!(resolve_qwen4_passes_override("qwen4-t2", None, &empty), Some(2));
+        assert_eq!(resolve_qwen4_passes_override("qwen4-t3", None, &empty), Some(3));
+
+        // Body takes precedence over headers and model alias, clamped to 1..=3
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            HeaderName::from_static("x-barbatos-loop-passes"),
+            HeaderValue::from_static("2"),
+        );
+        assert_eq!(resolve_qwen4_passes_override("qwen4-35b-a3b-fast", None, &hdrs), Some(2));
+        assert_eq!(resolve_qwen4_passes_override("qwen4-35b-a3b-fast", Some(3), &hdrs), Some(3));
+        assert_eq!(resolve_qwen4_passes_override("qwen4-35b-a3b", Some(0), &empty), Some(1));
+        assert_eq!(resolve_qwen4_passes_override("qwen4-35b-a3b", Some(9), &empty), Some(3));
+
+        let mut mode_hdrs = HeaderMap::new();
+        mode_hdrs.insert(
+            HeaderName::from_static("x-barbatos-loop-mode"),
+            HeaderValue::from_static("pass1"),
+        );
+        assert_eq!(resolve_qwen4_passes_override("qwen4-35b-a3b", None, &mode_hdrs), Some(1));
+
+        // Verify JSON body deserialization for both `loop_passes` and `passes` alias
+        let req1: ChatCompletionReq = serde_json::from_value(json!({
+            "model": "qwen4-35b-a3b",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "loop_passes": 1
+        }))
+        .unwrap();
+        assert_eq!(req1.loop_passes, Some(1));
+
+        let req2: ChatCompletionReq = serde_json::from_value(json!({
+            "model": "qwen4-35b-a3b",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "passes": 1
+        }))
+        .unwrap();
+        assert_eq!(req2.loop_passes, Some(1));
     }
 }
