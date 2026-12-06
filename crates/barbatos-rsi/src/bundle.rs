@@ -20,6 +20,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::quant::{
     pack_f32_expert_for_layer, pack_nvfp4_expert_blob, pack_q8_0_expert_blob,
@@ -31,6 +32,9 @@ use crate::quant::{
 pub const BARBATOS_RSI_MAGIC: &[u8; 8] = b"BARBRSI1";
 /// Current `BARBRSI1` binary & manifest format version.
 pub const BARBATOS_RSI_VERSION: u32 = 1;
+/// Hard ceiling on total decoded payload bytes per bundle (2 GiB) to prevent OOM DoS.
+pub const MAX_BUNDLE_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_MANIFEST_JSON_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Encoding format of an individual expert delta payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -186,6 +190,9 @@ pub struct DeltaManifest {
     pub tag: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
+    /// Optional hex SHA-256 digest over all patches (verified on load when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     pub patches: Vec<ManifestPatchEntry>,
 }
 
@@ -211,6 +218,9 @@ pub struct ManifestPatchEntry {
     /// Optional separate FP32 `down` matrix file (`[2304, 1152]` little-endian f32).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub down_file: Option<String>,
+    /// Optional hex SHA-256 digest of this patch's payload bytes (verified on load when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// A collection of surgical MoE expert deltas ready to quantize and mount into an
@@ -291,11 +301,31 @@ impl DeltaBundle {
         Self::load_binary(path)
     }
 
+    /// Compute a deterministic lowercase hex SHA-256 digest over all patches in this bundle.
+    pub fn compute_bundle_sha256(&self) -> String {
+        compute_patches_sha256(&self.patches)
+    }
+
     /// Load a directory manifest bundle (`manifest.json` + referenced `.bin` files).
     pub fn load_manifest(manifest_path: impl AsRef<Path>) -> Result<Self> {
         let manifest_path = manifest_path.as_ref();
+        let manifest_meta = fs::metadata(manifest_path)
+            .with_context(|| format!("stat delta manifest {}", manifest_path.display()))?;
+        ensure!(
+            manifest_meta.is_file(),
+            "delta manifest {} is not a regular file",
+            manifest_path.display()
+        );
+        ensure!(
+            manifest_meta.len() <= MAX_MANIFEST_JSON_BYTES,
+            "delta manifest {} size {} exceeds {} byte limit",
+            manifest_path.display(),
+            manifest_meta.len(),
+            MAX_MANIFEST_JSON_BYTES
+        );
         let base_dir = manifest_path
             .parent()
+            .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let raw = fs::read_to_string(manifest_path)
             .with_context(|| format!("reading delta manifest {}", manifest_path.display()))?;
@@ -306,8 +336,16 @@ impl DeltaBundle {
             "unsupported delta manifest version {} (expected {BARBATOS_RSI_VERSION})",
             manifest.version
         );
+        ensure!(
+            manifest.patches.len() <= NUM_LAYERS * EXPERTS_PER_LAYER,
+            "delta manifest patch count {} exceeds total experts",
+            manifest.patches.len()
+        );
 
         let mut patches = Vec::with_capacity(manifest.patches.len());
+        let mut seen = HashSet::with_capacity(manifest.patches.len());
+        let mut total_bytes = 0u64;
+
         for entry in manifest.patches {
             let layer = entry.layer as usize;
             let expert = entry.expert as usize;
@@ -316,9 +354,45 @@ impl DeltaBundle {
                 expert < EXPERTS_PER_LAYER,
                 "expert {expert} out of range 0..{EXPERTS_PER_LAYER}"
             );
+            let target_fmt = ExpertFormat::target_for_layer(layer)?;
+            if entry.format != ExpertFormat::F32 && entry.format != target_fmt {
+                bail!(
+                    "layer {layer} expert {expert} requires {:?} (or F32), got {:?}",
+                    target_fmt,
+                    entry.format
+                );
+            }
+            if !seen.insert((entry.layer, entry.expert)) {
+                bail!(
+                    "duplicate expert patch for (layer={}, expert={}) in manifest",
+                    entry.layer,
+                    entry.expert
+                );
+            }
 
             let (format, data) = if let Some(rel) = entry.file.as_deref() {
                 let p = resolve_safe_relative(base_dir, rel)?;
+                let expected = entry.format.expected_blob_bytes() as u64;
+                let file_meta = fs::metadata(&p)
+                    .with_context(|| format!("stat expert patch file {}", p.display()))?;
+                ensure!(
+                    file_meta.is_file(),
+                    "expert patch file {} is not a regular file",
+                    p.display()
+                );
+                ensure!(
+                    file_meta.len() == expected,
+                    "expert patch file {} size {} != expected {expected}",
+                    p.display(),
+                    file_meta.len()
+                );
+                total_bytes = total_bytes
+                    .checked_add(expected)
+                    .ok_or_else(|| anyhow!("manifest total payload bytes overflow"))?;
+                ensure!(
+                    total_bytes <= MAX_BUNDLE_TOTAL_BYTES,
+                    "manifest total payload bytes {total_bytes} exceeds {MAX_BUNDLE_TOTAL_BYTES} limit"
+                );
                 let bytes = fs::read(&p)
                     .with_context(|| format!("reading expert patch file {}", p.display()))?;
                 (entry.format, bytes)
@@ -332,10 +406,17 @@ impl DeltaBundle {
                     "separate gate/up/down files are only supported for format 'f32', got {:?}",
                     entry.format
                 );
+                let out_bytes = target_fmt.expected_blob_bytes() as u64;
+                total_bytes = total_bytes
+                    .checked_add(out_bytes)
+                    .ok_or_else(|| anyhow!("manifest total payload bytes overflow"))?;
+                ensure!(
+                    total_bytes <= MAX_BUNDLE_TOTAL_BYTES,
+                    "manifest total payload bytes {total_bytes} exceeds {MAX_BUNDLE_TOTAL_BYTES} limit"
+                );
                 let gate = read_f32_matrix(&resolve_safe_relative(base_dir, gf)?)?;
                 let up = read_f32_matrix(&resolve_safe_relative(base_dir, uf)?)?;
                 let down = read_f32_matrix(&resolve_safe_relative(base_dir, df)?)?;
-                let target_fmt = ExpertFormat::target_for_layer(layer)?;
                 let packed = if layer < NVFP4_LAYER_END {
                     pack_nvfp4_expert_blob(&gate, &up, &down)
                 } else {
@@ -350,12 +431,34 @@ impl DeltaBundle {
                 );
             };
 
+            if let Some(expected_sha) = entry.sha256.as_deref() {
+                let actual_sha = sha256_hex(&data);
+                ensure!(
+                    actual_sha.eq_ignore_ascii_case(expected_sha.trim()),
+                    "SHA-256 mismatch for patch L{}E{}: expected {}, got {}",
+                    entry.layer,
+                    entry.expert,
+                    expected_sha.trim(),
+                    actual_sha
+                );
+            }
+
             patches.push(ExpertPatch {
                 layer: entry.layer,
                 expert: entry.expert,
                 format,
                 data,
             });
+        }
+
+        if let Some(expected_sha) = manifest.sha256.as_deref() {
+            let actual_sha = compute_patches_sha256(&patches);
+            ensure!(
+                actual_sha.eq_ignore_ascii_case(expected_sha.trim()),
+                "manifest SHA-256 mismatch: expected {}, got {}",
+                expected_sha.trim(),
+                actual_sha
+            );
         }
 
         let bundle = Self {
@@ -392,6 +495,7 @@ impl DeltaBundle {
                 gate_file: None,
                 up_file: None,
                 down_file: None,
+                sha256: Some(sha256_hex(&p.data)),
             });
         }
 
@@ -399,6 +503,7 @@ impl DeltaBundle {
             version: BARBATOS_RSI_VERSION,
             tag: self.tag.clone(),
             metadata: self.metadata.clone(),
+            sha256: Some(self.compute_bundle_sha256()),
             patches: entries,
         };
         let json = serde_json::to_string_pretty(&manifest)?;
@@ -456,6 +561,8 @@ impl DeltaBundle {
         let mut tag_buf = vec![0u8; tag_len];
         reader.read_exact(&mut tag_buf).context("reading BARBRSI1 tag")?;
         let tag = String::from_utf8(tag_buf).context("BARBRSI1 tag is not valid UTF-8")?;
+        ensure!(!tag.trim().is_empty(), "BARBRSI1 tag must not be empty");
+        ensure!(tag != "base", "BARBRSI1 tag 'base' is reserved for OverlayId(0)");
 
         let metadata = if meta_len > 0 {
             let mut meta_buf = vec![0u8; meta_len];
@@ -470,6 +577,9 @@ impl DeltaBundle {
         };
 
         let mut patches = Vec::with_capacity(num_patches);
+        let mut seen = HashSet::with_capacity(num_patches);
+        let mut total_bytes = 0u64;
+
         for idx in 0..num_patches {
             let layer = read_u16_le(reader)?;
             let expert = read_u16_le(reader)?;
@@ -479,6 +589,31 @@ impl DeltaBundle {
                 .with_context(|| format!("reading header for patch {idx}"))?;
             let format = ExpertFormat::from_code(fmt_and_res[0])?;
             let byte_len = read_u64_le(reader)?;
+
+            // Validate bounds, format, duplicates, and total bundle byte cap BEFORE allocating.
+            let layer_usize = layer as usize;
+            let expert_usize = expert as usize;
+            ensure!(
+                layer_usize < NUM_LAYERS,
+                "patch {idx} layer {layer} out of range 0..{NUM_LAYERS}"
+            );
+            ensure!(
+                expert_usize < EXPERTS_PER_LAYER,
+                "patch {idx} expert {expert} out of range 0..{EXPERTS_PER_LAYER}"
+            );
+            let expected_quant = ExpertFormat::target_for_layer(layer_usize)?;
+            if format != ExpertFormat::F32 && format != expected_quant {
+                bail!(
+                    "patch {idx} (L{layer} E{expert}) requires {:?} (or F32), got {:?}",
+                    expected_quant,
+                    format
+                );
+            }
+            if !seen.insert((layer, expert)) {
+                bail!(
+                    "duplicate expert patch for (layer={layer}, expert={expert}) at index {idx}"
+                );
+            }
             if check_exact_bytes {
                 let expected = format.expected_blob_bytes() as u64;
                 ensure!(
@@ -487,11 +622,22 @@ impl DeltaBundle {
                 );
             } else {
                 ensure!(
-                    byte_len <= 64 * 1024 * 1024,
-                    "patch {idx} byte_len {byte_len} exceeds 64 MiB limit"
+                    byte_len > 0 && byte_len <= 64 * 1024 * 1024,
+                    "patch {idx} byte_len {byte_len} must be in 1..={} bytes",
+                    64 * 1024 * 1024
                 );
             }
-            let mut data = vec![0u8; byte_len as usize];
+            total_bytes = total_bytes
+                .checked_add(byte_len)
+                .ok_or_else(|| anyhow!("BARBRSI1 total payload bytes overflow"))?;
+            ensure!(
+                total_bytes <= MAX_BUNDLE_TOTAL_BYTES,
+                "BARBRSI1 total payload bytes {total_bytes} exceeds {MAX_BUNDLE_TOTAL_BYTES} limit"
+            );
+
+            let alloc_len = usize::try_from(byte_len)
+                .map_err(|_| anyhow!("patch {idx} byte_len {byte_len} overflows usize"))?;
+            let mut data = vec![0u8; alloc_len];
             reader
                 .read_exact(&mut data)
                 .with_context(|| format!("reading payload for patch {idx} (L{layer} E{expert})"))?;
@@ -539,29 +685,78 @@ impl DeltaBundle {
     pub fn write_binary<W: Write>(&self, writer: &mut W, check_exact_bytes: bool) -> Result<()> {
         self.validate(check_exact_bytes)?;
         let tag_bytes = self.tag.as_bytes();
+        ensure!(
+            !tag_bytes.is_empty() && tag_bytes.len() <= 4096,
+            "BARBRSI1 tag length {} must be in 1..=4096",
+            tag_bytes.len()
+        );
         let meta_bytes = match &self.metadata {
             Some(v) => serde_json::to_vec(v)?,
             None => Vec::new(),
         };
+        ensure!(
+            meta_bytes.len() <= MAX_MANIFEST_JSON_BYTES as usize,
+            "BARBRSI1 metadata length {} exceeds {MAX_MANIFEST_JSON_BYTES} byte limit",
+            meta_bytes.len()
+        );
+        let tag_len_u32 =
+            u32::try_from(tag_bytes.len()).map_err(|_| anyhow!("BARBRSI1 tag_len overflow"))?;
+        let meta_len_u32 =
+            u32::try_from(meta_bytes.len()).map_err(|_| anyhow!("BARBRSI1 meta_len overflow"))?;
+        let num_patches_u32 = u32::try_from(self.patches.len())
+            .map_err(|_| anyhow!("BARBRSI1 num_patches overflow"))?;
 
         writer.write_all(BARBATOS_RSI_MAGIC)?;
         writer.write_all(&BARBATOS_RSI_VERSION.to_le_bytes())?;
         writer.write_all(&0u32.to_le_bytes())?; // flags
-        writer.write_all(&(tag_bytes.len() as u32).to_le_bytes())?;
-        writer.write_all(&(meta_bytes.len() as u32).to_le_bytes())?;
-        writer.write_all(&(self.patches.len() as u32).to_le_bytes())?;
+        writer.write_all(&tag_len_u32.to_le_bytes())?;
+        writer.write_all(&meta_len_u32.to_le_bytes())?;
+        writer.write_all(&num_patches_u32.to_le_bytes())?;
         writer.write_all(tag_bytes)?;
         writer.write_all(&meta_bytes)?;
 
         for p in &self.patches {
+            let data_len_u64 =
+                u64::try_from(p.data.len()).map_err(|_| anyhow!("BARBRSI1 patch len overflow"))?;
             writer.write_all(&p.layer.to_le_bytes())?;
             writer.write_all(&p.expert.to_le_bytes())?;
             writer.write_all(&[p.format.to_code(), 0, 0, 0])?;
-            writer.write_all(&(p.data.len() as u64).to_le_bytes())?;
+            writer.write_all(&data_len_u64.to_le_bytes())?;
             writer.write_all(&p.data)?;
         }
         Ok(())
     }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    let digest = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn compute_patches_sha256(patches: &[ExpertPatch]) -> String {
+    let mut h = Sha256::new();
+    h.update((patches.len() as u64).to_le_bytes());
+    for p in patches {
+        h.update(p.layer.to_le_bytes());
+        h.update(p.expert.to_le_bytes());
+        h.update([p.format.to_code()]);
+        h.update((p.data.len() as u64).to_le_bytes());
+        h.update(&p.data);
+    }
+    let digest = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 fn resolve_safe_relative(base_dir: &Path, rel: &str) -> Result<PathBuf> {
@@ -577,13 +772,43 @@ fn resolve_safe_relative(base_dir: &Path, rel: &str) -> Result<PathBuf> {
             _ => bail!("manifest path '{}' contains disallowed traversal component", rel),
         }
     }
-    Ok(base_dir.join(p))
+    let canon_base = fs::canonicalize(base_dir)
+        .with_context(|| format!("canonicalizing manifest base dir {}", base_dir.display()))?;
+    let candidate = base_dir.join(p);
+    let canon_path = fs::canonicalize(&candidate)
+        .with_context(|| format!("canonicalizing manifest patch path {}", candidate.display()))?;
+    ensure!(
+        canon_path.starts_with(&canon_base),
+        "manifest path '{}' escapes base directory via symlink",
+        rel
+    );
+    let meta = fs::metadata(&canon_path)
+        .with_context(|| format!("stat manifest patch path {}", canon_path.display()))?;
+    ensure!(
+        meta.is_file(),
+        "manifest path '{}' is not a regular file",
+        rel
+    );
+    Ok(canon_path)
 }
 
 fn read_f32_matrix(path: &Path) -> Result<Vec<f32>> {
+    let expected = EXPERT_MATRIX_ELEMS * 4;
+    let meta = fs::metadata(path)
+        .with_context(|| format!("stat FP32 matrix {}", path.display()))?;
+    ensure!(
+        meta.is_file(),
+        "FP32 matrix {} is not a regular file",
+        path.display()
+    );
+    ensure!(
+        meta.len() == expected as u64,
+        "FP32 matrix {} expected {expected} bytes ({EXPERT_MATRIX_ELEMS} f32), got {}",
+        path.display(),
+        meta.len()
+    );
     let bytes = fs::read(path)
         .with_context(|| format!("reading FP32 matrix {}", path.display()))?;
-    let expected = EXPERT_MATRIX_ELEMS * 4;
     ensure!(
         bytes.len() == expected,
         "FP32 matrix {} expected {expected} bytes ({EXPERT_MATRIX_ELEMS} f32), got {}",
@@ -591,8 +816,14 @@ fn read_f32_matrix(path: &Path) -> Result<Vec<f32>> {
         bytes.len()
     );
     let mut out = Vec::with_capacity(EXPERT_MATRIX_ELEMS);
-    for c in bytes.chunks_exact(4) {
-        out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+    for (idx, c) in bytes.chunks_exact(4).enumerate() {
+        let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        ensure!(
+            v.is_finite(),
+            "non-finite FP32 value in {} at index {idx}: {v}",
+            path.display()
+        );
+        out.push(v);
     }
     Ok(out)
 }
@@ -750,5 +981,85 @@ mod tests {
         assert_eq!(preq[0].data.len(), NVFP4_EXPERT_BLOB_BYTES);
         assert_eq!(preq[1].format, ExpertFormat::Q8_0);
         assert_eq!(preq[1].data.len(), Q8_0_EXPERT_BLOB_BYTES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_rejects_symlink_escape_outside_base_dir() {
+        use std::os::unix::fs::symlink;
+
+        let dir = unique_temp_path("symlink_esc", "");
+        let outside = unique_temp_path("outside_secret", ".bin");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&outside, vec![0u8; NVFP4_EXPERT_BLOB_BYTES]).unwrap();
+        symlink(&outside, dir.join("escape.bin")).unwrap();
+
+        let manifest = DeltaManifest {
+            version: BARBATOS_RSI_VERSION,
+            tag: "evil-symlink".into(),
+            metadata: None,
+            sha256: None,
+            patches: vec![ManifestPatchEntry {
+                layer: 0,
+                expert: 0,
+                format: ExpertFormat::Nvfp4,
+                file: Some("escape.bin".into()),
+                gate_file: None,
+                up_file: None,
+                down_file: None,
+                sha256: None,
+            }],
+        };
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let err = DeltaBundle::load(&dir).unwrap_err();
+        assert!(
+            err.to_string().contains("escapes base directory"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn manifest_sha256_detects_tampering_and_binary_rejects_bad_header_before_alloc() {
+        // 1. Tampered payload in a manifest with sha256 must be rejected.
+        let p0 = ExpertPatch::new(
+            0,
+            1,
+            ExpertFormat::Nvfp4,
+            make_pattern_blob(NVFP4_EXPERT_BLOB_BYTES, 0x22),
+        );
+        let bundle = DeltaBundle::new("sha-check", vec![p0]);
+        let dir = unique_temp_path("sha_tamper", "");
+        bundle.save_manifest_dir(&dir).unwrap();
+        let bin_path = dir.join("L00_E001_nvfp4.bin");
+        let mut raw = fs::read(&bin_path).unwrap();
+        raw[100] ^= 0xFF;
+        fs::write(&bin_path, &raw).unwrap();
+        let err = DeltaBundle::load(&dir).unwrap_err();
+        assert!(err.to_string().contains("SHA-256"), "unexpected error: {err}");
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. Binary bundle with invalid layer/format fails BEFORE allocating 64 MiB payload.
+        let mut forged = Vec::new();
+        forged.extend_from_slice(BARBATOS_RSI_MAGIC);
+        forged.extend_from_slice(&BARBATOS_RSI_VERSION.to_le_bytes());
+        forged.extend_from_slice(&0u32.to_le_bytes());
+        forged.extend_from_slice(&4u32.to_le_bytes()); // tag_len
+        forged.extend_from_slice(&0u32.to_le_bytes()); // meta_len
+        forged.extend_from_slice(&1u32.to_le_bytes()); // num_patches
+        forged.extend_from_slice(b"test");
+        forged.extend_from_slice(&99u16.to_le_bytes()); // invalid layer 99
+        forged.extend_from_slice(&0u16.to_le_bytes());
+        forged.extend_from_slice(&[1u8, 0, 0, 0]); // Nvfp4
+        forged.extend_from_slice(&(64u64 * 1024 * 1024).to_le_bytes());
+        let mut cursor = std::io::Cursor::new(&forged);
+        let err = DeltaBundle::from_binary_reader(&mut cursor, false).unwrap_err();
+        assert!(err.to_string().contains("out of range"), "unexpected error: {err}");
     }
 }

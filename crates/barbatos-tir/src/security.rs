@@ -115,6 +115,10 @@ const DENIED_FILE_GLOBS: &[&str] = &[
     ".npmrc",
     ".pypirc",
     ".pgpass",
+    ".bash_history",
+    ".zsh_history",
+    ".sh_history",
+    ".git-credentials",
     ".claude.json*",
     "*-rk.txt",
     "*-key.txt",
@@ -138,17 +142,13 @@ pub const TIER0_ALLOWED_MODULES: &[&str] = &[
     "fractions",
     "functools",
     "heapq",
-    "io",
     "itertools",
     "json",
     "math",
-    "mpmath",
-    "operator",
     "random",
     "re",
     "statistics",
     "string",
-    "sympy",
     "typing",
 ];
 
@@ -167,6 +167,7 @@ pub const TIER1_RO_EXTRA_MODULES: &[&str] = &[
 
 /// Blocked Python builtin/global names in sandboxed code.
 const BLOCKED_PYTHON_NAMES: &[&str] = &[
+    "FileIO",
     "__import__",
     "breakpoint",
     "compile",
@@ -181,6 +182,7 @@ const BLOCKED_PYTHON_NAMES: &[&str] = &[
     "locals",
     "memoryview",
     "object",
+    "open_code",
     "setattr",
     "super",
     "vars",
@@ -289,12 +291,46 @@ impl std::fmt::Debug for TirSecurityGate {
     }
 }
 
+fn process_hmac_key() -> [u8; 32] {
+    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    *KEY.get_or_init(|| {
+        let mut key = [0u8; 32];
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                if f.read_exact(&mut key).is_ok() {
+                    return key;
+                }
+            }
+        }
+        // Fallback if /dev/urandom is unavailable: mix OS-seeded RandomState + PID + timestamp via SHA-256.
+        use sha2::Digest;
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let mut hasher = Sha256::new();
+        for i in 0u64..4 {
+            let rs = RandomState::new();
+            let mut h = rs.build_hasher();
+            h.write_u64(i);
+            hasher.update(h.finish().to_le_bytes());
+        }
+        hasher.update(std::process::id().to_le_bytes());
+        if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            hasher.update(d.as_nanos().to_le_bytes());
+        }
+        let digest = hasher.finalize();
+        key.copy_from_slice(&digest);
+        key
+    })
+}
+
 impl TirSecurityGate {
     /// Create a gate with Tier 1 disabled (all Tier-1 requests will be denied).
     pub fn disabled() -> Self {
         Self {
             expected_token: None,
-            hmac_key: *b"barbatos-tir-kernel-gate-hmac-v1",
+            hmac_key: process_hmac_key(),
         }
     }
 
@@ -307,7 +343,7 @@ impl TirSecurityGate {
         } else {
             Self {
                 expected_token: Some(trimmed),
-                hmac_key: *b"barbatos-tir-kernel-gate-hmac-v1",
+                hmac_key: process_hmac_key(),
             }
         }
     }
@@ -382,6 +418,7 @@ impl TirSecurityGate {
         let mut given_token: Option<String> = None;
         let mut requested_mode: Option<TirMode> = None;
         let mut cwd: Option<String> = None;
+        let mut cwd_rejected = false;
         let mut kv_rollback = true;
         let mut scope = "default".to_string();
         let mut host_headers: Vec<String> = Vec::new();
@@ -411,11 +448,23 @@ impl TirSecurityGate {
             if norm == "host" {
                 host_headers.push(val.to_string());
             } else if norm == "x-basalt-kernel-token" {
+                // Reject duplicate X-Basalt-Kernel-Token headers to prevent header-smuggling ambiguity.
+                if given_token.is_some() {
+                    return AuthDecision::Denied {
+                        reason: AuthDenyReason::InvalidToken,
+                    };
+                }
                 given_token = Some(val.to_string());
             } else if norm == "x-basalt-tir" {
                 requested_mode = TirMode::parse_str(val);
             } else if norm == "x-basalt-cwd" && !val.is_empty() {
-                cwd = Some(val.to_string());
+                if val.contains('\0') || is_denied_sensitive_path(val) {
+                    tracing::warn!("rejected invalid or sensitive X-Basalt-Cwd header");
+                    cwd_rejected = true;
+                    cwd = None;
+                } else if !cwd_rejected {
+                    cwd = Some(val.to_string());
+                }
             } else if norm == "x-basalt-kv-rollback" {
                 if matches!(
                     val.to_ascii_lowercase().as_str(),
@@ -529,7 +578,7 @@ fn is_loopback_host(raw: &str) -> bool {
     };
 
     let host = host.trim_end_matches('.');
-    if host == "localhost" || host == "0.0.0.0" || host == "::" {
+    if host == "localhost" {
         return true;
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
@@ -547,6 +596,8 @@ fn is_loopback_host(raw: &str) -> bool {
 
 struct SecretRegexes {
     full_replace: Vec<Regex>,
+    url_creds_replace: Regex,
+    bearer_replace: Regex,
     kv_replace: Regex,
 }
 
@@ -555,15 +606,22 @@ fn secret_regexes() -> &'static SecretRegexes {
     REGEXES.get_or_init(|| SecretRegexes {
         full_replace: vec![
             Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap(),
+            Regex::new(r"(?s)-----BEGIN PGP PRIVATE KEY BLOCK-----.*?-----END PGP PRIVATE KEY BLOCK-----").unwrap(),
             Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}\b").unwrap(),
             Regex::new(r"\brk_(?:live|test)_[A-Za-z0-9]{16,}\b").unwrap(),
             Regex::new(r"\bpk_(?:live|test)_[A-Za-z0-9]{16,}\b").unwrap(),
             Regex::new(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b").unwrap(),
+            Regex::new(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b").unwrap(),
+            Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
+            Regex::new(r"\bhf_[A-Za-z0-9]{20,}\b").unwrap(),
             Regex::new(r"\bAIza[0-9A-Za-z_-]{30,}\b").unwrap(),
             Regex::new(r"\bxox[baprs]-[0-9A-Za-z-]{16,}\b").unwrap(),
+            Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b").unwrap(),
         ],
+        url_creds_replace: Regex::new(r"(https?://)[^:\s/@]+:[^@\s/]+@").unwrap(),
+        bearer_replace: Regex::new(r"(?i)\b(Bearer)\s+([A-Za-z0-9_\-./+=]{12,})").unwrap(),
         kv_replace: Regex::new(
-            r"(?i)\b(api[_-]?key|secret|token|password|bearer)\s*([:=])\s*['\x22]?([A-Za-z0-9_\-./+=]{20,})['\x22]?",
+            r#"(?i)(['"]?)([A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?key|auth[_-]?key|private[_-]?key|access[_-]?key|secret|token|password|passwd))\b(['"]?)\s*([:=])\s*['"]?([A-Za-z0-9_\-./+=]{12,})['"]?"#,
         )
         .unwrap(),
     })
@@ -579,7 +637,17 @@ pub fn redact_secrets(text: &str) -> String {
     for pat in &rx.full_replace {
         out = pat.replace_all(&out, "[REDACTED_SECRET]").into_owned();
     }
-    rx.kv_replace.replace_all(&out, "$1=[REDACTED]").into_owned()
+    out = rx
+        .url_creds_replace
+        .replace_all(&out, "$1[REDACTED_SECRET]@")
+        .into_owned();
+    out = rx
+        .bearer_replace
+        .replace_all(&out, "$1 [REDACTED]")
+        .into_owned();
+    rx.kv_replace
+        .replace_all(&out, "$1$2$3=[REDACTED]")
+        .into_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -613,13 +681,7 @@ fn glob_match_ci(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-/// Returns true if a path references a sensitive directory or secret filename pattern.
-pub fn is_denied_sensitive_path(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
-        return true;
-    }
-    let p = Path::new(trimmed);
+fn check_path_components(p: &Path) -> bool {
     let comps: Vec<String> = p
         .components()
         .filter_map(|c| match c {
@@ -632,10 +694,99 @@ pub fn is_denied_sensitive_path(raw: &str) -> bool {
             return true;
         }
     }
+    // Block specific sensitive multi-segment system/tool paths:
+    // /etc/shadow, /etc/gshadow, /etc/master.passwd, /proc/*/environ, .docker/config.json
+    for pair in comps.windows(2) {
+        if (pair[0] == "etc"
+            && matches!(pair[1].as_str(), "shadow" | "gshadow" | "master.passwd"))
+            || (pair[0] == ".docker" && pair[1] == "config.json")
+        {
+            return true;
+        }
+    }
+    if comps.first().map(String::as_str) == Some("proc")
+        && comps.last().map(String::as_str) == Some("environ")
+    {
+        return true;
+    }
     if let Some(leaf) = comps.last() {
         for pat in DENIED_FILE_GLOBS {
             if glob_match_ci(pat, leaf) {
                 return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if a path references a sensitive directory or secret filename pattern.
+/// Performs best-effort canonicalization on existing paths (and existing parents) to block symlink escapes.
+pub fn is_denied_sensitive_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return true;
+    }
+    let raw_path = Path::new(trimmed);
+    if check_path_components(raw_path) {
+        return true;
+    }
+
+    // Best-effort tilde expansion for canonicalization checks
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            std::path::PathBuf::from(home).join(rest)
+        } else {
+            raw_path.to_path_buf()
+        }
+    } else if trimmed == "~" {
+        if let Some(home) = std::env::var_os("HOME") {
+            std::path::PathBuf::from(home)
+        } else {
+            raw_path.to_path_buf()
+        }
+    } else {
+        raw_path.to_path_buf()
+    };
+
+    if check_path_components(&expanded) {
+        return true;
+    }
+
+    // Best-effort symlink resolution when path exists (or when parent dir exists)
+    if let Ok(canon) = std::fs::canonicalize(&expanded) {
+        if check_path_components(&canon) {
+            return true;
+        }
+    } else if let (Some(parent), Some(leaf)) = (expanded.parent(), expanded.file_name()) {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                if check_path_components(&canon_parent.join(leaf)) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Returns true if `raw` (or `cwd.join(raw)` for relative paths) references a sensitive path.
+pub fn is_denied_sensitive_path_in_cwd(raw: &str, cwd: Option<&str>) -> bool {
+    if is_denied_sensitive_path(raw) {
+        return true;
+    }
+    if let Some(base) = cwd {
+        let base_trimmed = base.trim();
+        if !base_trimmed.is_empty() {
+            if is_denied_sensitive_path(base_trimmed) {
+                return true;
+            }
+            let p = Path::new(raw.trim());
+            if !p.is_absolute() {
+                let joined = Path::new(base_trimmed).join(p);
+                if is_denied_sensitive_path(&joined.to_string_lossy()) {
+                    return true;
+                }
             }
         }
     }
@@ -660,12 +811,12 @@ fn shell_meta_re() -> &'static Regex {
 
 fn unit_name_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9@._:-]{1,128}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9@._:][A-Za-z0-9@._:-]{0,127}$").unwrap())
 }
 
 fn git_rev_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._~^/@-]{1,80}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._~^/@][A-Za-z0-9._~^/@-]{0,79}$").unwrap())
 }
 
 fn split_pipe_outside_quotes(cmd: &str) -> Option<Vec<String>> {
@@ -934,21 +1085,45 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
 
     match bin {
         "ls" => {
-            let paths: Vec<&str> = args
-                .iter()
-                .filter(|a| !a.starts_with('-'))
-                .map(String::as_str)
-                .collect();
+            let mut paths: Vec<&str> = Vec::new();
+            let mut show_hidden = false;
+            for a in args {
+                if a.starts_with("--") {
+                    match a.as_str() {
+                        "--all" | "--almost-all" => show_hidden = true,
+                        "--human-readable"
+                        | "--reverse"
+                        | "--classify"
+                        | "--directory"
+                        | "--color=never"
+                        | "--color=auto" => {}
+                        _ => return None,
+                    }
+                } else if let Some(short) = a.strip_prefix('-') {
+                    if short.is_empty()
+                        || !short.chars().all(|c| {
+                            matches!(
+                                c,
+                                'a' | 'A' | 'l' | 'h' | 't' | 'r' | 'S' | 'F' | '1' | 'd' | 's'
+                            )
+                        })
+                    {
+                        return None;
+                    }
+                    if short.contains('a') || short.contains('A') {
+                        show_hidden = true;
+                    }
+                } else {
+                    paths.push(a.as_str());
+                }
+            }
             if paths.len() > 1 {
                 return None;
             }
             let target = paths.first().copied().unwrap_or(default_target);
-            if is_denied_sensitive_path(target) {
+            if is_denied_sensitive_path_in_cwd(target, cwd) {
                 return None;
             }
-            let show_hidden = args
-                .iter()
-                .any(|a| a.starts_with('-') && (a == "--all" || a[1..].contains('a')));
             wrap(
                 "fs_inspect",
                 json!({ "op": "ls", "path": target, "show_hidden": show_hidden }),
@@ -989,7 +1164,7 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                 return None;
             }
             let target = paths[0];
-            if is_denied_sensitive_path(target) {
+            if is_denied_sensitive_path_in_cwd(target, cwd) {
                 return None;
             }
             let max_read = 160usize;
@@ -1053,7 +1228,7 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
             }
             let pattern = positional[0];
             let target = positional.get(1).copied().unwrap_or(default_target);
-            if is_denied_sensitive_path(target) {
+            if is_denied_sensitive_path_in_cwd(target, cwd) {
                 return None;
             }
             wrap(
@@ -1108,7 +1283,7 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                 }
             }
             let target = target_arg.unwrap_or(default_target);
-            if is_denied_sensitive_path(target) {
+            if is_denied_sensitive_path_in_cwd(target, cwd) {
                 return None;
             }
             let mut params = json!({
@@ -1125,10 +1300,17 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
         "git" => {
             if args.is_empty()
                 || args.iter().any(|a| {
-                    matches!(
-                        a.as_str(),
-                        "-c" | "--config-env" | "--exec-path" | "--git-dir" | "--work-tree"
-                    )
+                    let s = a.as_str();
+                    s == "-c"
+                        || (s.starts_with("-c") && s.contains('='))
+                        || s == "--config-env"
+                        || s.starts_with("--config-env=")
+                        || s == "--exec-path"
+                        || s.starts_with("--exec-path=")
+                        || s == "--git-dir"
+                        || s.starts_with("--git-dir=")
+                        || s == "--work-tree"
+                        || s.starts_with("--work-tree=")
                 })
             {
                 return None;
@@ -1137,10 +1319,12 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
             let mut idx = 0;
             if args[0] == "-C" && args.len() >= 3 {
                 repo_dir = args[1].as_str();
-                if is_denied_sensitive_path(repo_dir) {
+                if is_denied_sensitive_path_in_cwd(repo_dir, cwd) {
                     return None;
                 }
                 idx = 2;
+            } else if is_denied_sensitive_path(repo_dir) {
+                return None;
             }
             if idx >= args.len() {
                 return None;
@@ -1148,10 +1332,36 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
             let sub = args[idx].as_str();
             let rest = &args[idx + 1..];
             match sub {
-                "status" => wrap(
-                    "sys_probe",
-                    json!({ "probe": "git_status", "target": repo_dir }),
-                ),
+                "status" => {
+                    if !rest.iter().all(|r| {
+                        matches!(
+                            r.as_str(),
+                            "-s" | "--short"
+                                | "-b"
+                                | "--branch"
+                                | "--porcelain"
+                                | "--porcelain=v1"
+                                | "--porcelain=v2"
+                                | "-sb"
+                                | "-bs"
+                                | "-u"
+                                | "-uno"
+                                | "-unormal"
+                                | "-uall"
+                                | "--untracked-files=no"
+                                | "--untracked-files=normal"
+                                | "--untracked-files=all"
+                                | "--ignored"
+                                | "--no-ahead-behind"
+                        )
+                    }) {
+                        return None;
+                    }
+                    wrap(
+                        "sys_probe",
+                        json!({ "probe": "git_status", "target": repo_dir }),
+                    )
+                }
                 "branch" => {
                     if rest.iter().all(|r| {
                         matches!(
@@ -1186,17 +1396,25 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                     }
                 }
                 "show" => {
-                    if rest
-                        .iter()
-                        .any(|r| r.starts_with("--output") || r.starts_with("--ext-diff"))
-                    {
-                        return None;
+                    let mut revs: Vec<&str> = Vec::new();
+                    let mut stat_only = false;
+                    for r in rest {
+                        let s = r.as_str();
+                        match s {
+                            "--stat" => stat_only = true,
+                            "--shortstat"
+                            | "--name-only"
+                            | "--name-status"
+                            | "--no-patch"
+                            | "-s"
+                            | "--oneline"
+                            | "--no-color"
+                            | "--color=never"
+                            | "--no-ext-diff" => {}
+                            _ if s.starts_with('-') => return None,
+                            _ => revs.push(s),
+                        }
                     }
-                    let revs: Vec<&str> = rest
-                        .iter()
-                        .filter(|r| !r.starts_with('-'))
-                        .map(String::as_str)
-                        .collect();
                     if revs.len() > 1 {
                         return None;
                     }
@@ -1210,7 +1428,7 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                             "probe": "git_show",
                             "target": repo_dir,
                             "rev": rev,
-                            "stat_only": rest.iter().any(|r| r == "--stat"),
+                            "stat_only": stat_only,
                         }),
                     )
                 }
@@ -1221,17 +1439,52 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                         let tok = rest[j].as_str();
                         if tok == "-n"
                             && j + 1 < rest.len()
+                            && !rest[j + 1].is_empty()
                             && rest[j + 1].bytes().all(|b| b.is_ascii_digit())
                         {
                             n = rest[j + 1].parse::<usize>().ok()?.min(30);
                             j += 2;
                             continue;
+                        } else if let Some(d) = tok.strip_prefix("-n") {
+                            if !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) {
+                                n = d.parse::<usize>().ok()?.min(30);
+                                j += 1;
+                                continue;
+                            }
+                            return None;
+                        } else if let Some(d) = tok.strip_prefix("--max-count=") {
+                            if !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) {
+                                n = d.parse::<usize>().ok()?.min(30);
+                                j += 1;
+                                continue;
+                            }
+                            return None;
                         } else if let Some(d) = tok.strip_prefix('-') {
                             if !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) {
                                 n = d.parse::<usize>().ok()?.min(30);
+                                j += 1;
+                                continue;
                             }
                         }
-                        j += 1;
+                        if matches!(
+                            tok,
+                            "--oneline"
+                                | "--stat"
+                                | "--shortstat"
+                                | "--name-only"
+                                | "--name-status"
+                                | "--graph"
+                                | "--decorate"
+                                | "--no-decorate"
+                                | "--abbrev-commit"
+                                | "--no-merges"
+                                | "--all"
+                                | "--first-parent"
+                        ) {
+                            j += 1;
+                            continue;
+                        }
+                        return None;
                     }
                     wrap(
                         "sys_probe",
@@ -1239,18 +1492,33 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                     )
                 }
                 "diff" => {
-                    if rest
-                        .iter()
-                        .any(|r| r.starts_with("--output") || r.starts_with("--ext-diff"))
-                    {
-                        return None;
+                    let mut stat_only = false;
+                    for r in rest {
+                        match r.as_str() {
+                            "--stat" => stat_only = true,
+                            "--shortstat"
+                            | "--numstat"
+                            | "--name-only"
+                            | "--name-status"
+                            | "--cached"
+                            | "--staged"
+                            | "--no-color"
+                            | "--color=never"
+                            | "--unified=0"
+                            | "-w"
+                            | "--ignore-all-space"
+                            | "-b"
+                            | "--ignore-space-change"
+                            | "--no-ext-diff" => {}
+                            _ => return None,
+                        }
                     }
                     wrap(
                         "sys_probe",
                         json!({
                             "probe": "git_diff",
                             "target": repo_dir,
-                            "stat_only": rest.iter().any(|r| r == "--stat"),
+                            "stat_only": stat_only,
                         }),
                     )
                 }
@@ -1346,23 +1614,23 @@ fn strip_code_fences(code: &str) -> &str {
 struct PythonGuardRegexes {
     import_re: Regex,
     from_import_re: Regex,
-    semi_import_re: Regex,
     dunder_re: Regex,
     attr_re: Regex,
     ident_re: Regex,
     open_re: Regex,
+    open_ident_re: Regex,
 }
 
 fn python_guard_regexes() -> &'static PythonGuardRegexes {
     static RE: OnceLock<PythonGuardRegexes> = OnceLock::new();
     RE.get_or_init(|| PythonGuardRegexes {
-        import_re: Regex::new(r"(?m)^\s*import\s+([^\n;#]+)").unwrap(),
-        from_import_re: Regex::new(r"(?m)^\s*from\s+(\.*)(\S*)\s+import\b").unwrap(),
-        semi_import_re: Regex::new(r";\s*(?:import|from)\s+([A-Za-z0-9_.]+)").unwrap(),
+        import_re: Regex::new(r"(?m)(?:^|[;:])\s*import\s+([^\n;#]+)").unwrap(),
+        from_import_re: Regex::new(r"(?m)(?:^|[;:])\s*from\s+(\.*)(\S*)\s+import\b").unwrap(),
         dunder_re: Regex::new(r"\b__[A-Za-z0-9_]+__\b").unwrap(),
-        attr_re: Regex::new(r"\.([A-Za-z_][A-Za-z0-9_]*)").unwrap(),
+        attr_re: Regex::new(r"\.\s*([A-Za-z_][A-Za-z0-9_]*)").unwrap(),
         ident_re: Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\b").unwrap(),
-        open_re: Regex::new(r"(?:\.|^|[^A-Za-z0-9_])open\s*\(").unwrap(),
+        open_re: Regex::new(r"(?:\.\s*|^|[^A-Za-z0-9_])open\s*\(").unwrap(),
+        open_ident_re: Regex::new(r"\bopen\b").unwrap(),
     })
 }
 
@@ -1401,18 +1669,29 @@ pub fn validate_python_code(code: &str, allow_tier1_ro: bool) -> std::result::Re
     // Strip comments (outside strings) for cleaner token/regex scanning
     let code_no_comments = strip_python_comments(src);
 
-    // 1. Validate all `import ...` and `from ... import ...` statements
-    for cap in rx.import_re.captures_iter(&code_no_comments) {
+    // Mask non-f-string literal contents while keeping f-string `{...}` expressions intact!
+    let stripped_strings = mask_python_strings(&code_no_comments);
+
+    // Reject non-ASCII identifiers / code tokens outside string literals (blocks PEP 3131 NFKC bypasses).
+    if stripped_strings.chars().any(|c| !c.is_ascii()) {
+        return Err("non-ASCII identifiers are not allowed".to_string());
+    }
+
+    // 1. Validate all `import ...` and `from ... import ...` statements (line-start, `;`, and `:` suites)
+    for cap in rx.import_re.captures_iter(&stripped_strings) {
         for item in cap[1].split(',') {
             let mod_name = item.split_whitespace().next().unwrap_or("").trim();
             let root = mod_name.split('.').next().unwrap_or("");
             if !root.is_empty() && !allowed_mods.contains(root) {
                 return Err(format!("import of '{mod_name}' is not allowed"));
             }
+            if mod_name.split('.').any(|seg| seg.starts_with('_')) {
+                return Err(format!("private module import '{mod_name}' is not allowed"));
+            }
         }
     }
 
-    for cap in rx.from_import_re.captures_iter(&code_no_comments) {
+    for cap in rx.from_import_re.captures_iter(&stripped_strings) {
         if !cap[1].is_empty() {
             return Err("relative imports are not allowed".to_string());
         }
@@ -1421,20 +1700,12 @@ pub fn validate_python_code(code: &str, allow_tier1_ro: bool) -> std::result::Re
         if !allowed_mods.contains(root) {
             return Err(format!("import from '{mod_name}' is not allowed"));
         }
-    }
-
-    // Also catch semicolon-separated inline imports like `x = 1; import os`
-    for cap in rx.semi_import_re.captures_iter(&code_no_comments) {
-        let mod_name = &cap[1];
-        let root = mod_name.split('.').next().unwrap_or("");
-        if !allowed_mods.contains(root) {
-            return Err(format!("import of '{mod_name}' is not allowed"));
+        if mod_name.split('.').any(|seg| seg.starts_with('_')) {
+            return Err(format!("private module import '{mod_name}' is not allowed"));
         }
     }
 
-    // 2. Check blocked builtins / identifiers outside string literals
-    let stripped_strings = mask_python_strings(&code_no_comments);
-
+    // 2. Check blocked builtins / identifiers outside string literals (including inside f-string `{...}`)
     // Block dunder identifiers like `__builtins__`, `__subclasses__`
     if let Some(m) = rx.dunder_re.find(&stripped_strings) {
         return Err(format!("dunder identifier '{}' is not allowed", m.as_str()));
@@ -1442,7 +1713,11 @@ pub fn validate_python_code(code: &str, allow_tier1_ro: bool) -> std::result::Re
 
     for cap in rx.attr_re.captures_iter(&stripped_strings) {
         let attr = &cap[1];
-        if attr.starts_with("__") || attr == "format_map" {
+        if attr.starts_with("__")
+            || attr == "format_map"
+            || attr == "FileIO"
+            || attr == "open_code"
+        {
             return Err(format!("attribute access '{attr}' is not allowed"));
         }
         if allow_tier1_ro && MUTATING_PYTHON_ATTRS.contains(&attr) {
@@ -1462,8 +1737,16 @@ pub fn validate_python_code(code: &str, allow_tier1_ro: bool) -> std::result::Re
         }
     }
 
-    // 3. In Tier-1 read-only mode, verify every `open(...)` / `.open(...)` call uses ONLY read-only modes
+    // 3. In Tier-1 read-only mode, disallow aliasing/passing `open` and verify every `open(...)` / `.open(...)` call
     if allow_tier1_ro {
+        for m in rx.open_ident_re.find_iter(&stripped_strings) {
+            if !stripped_strings[m.end()..].trim_start().starts_with('(') {
+                return Err(
+                    "aliasing or indirect reference to open is not allowed in read-only sandbox"
+                        .to_string(),
+                );
+            }
+        }
         check_readonly_open_calls(&code_no_comments)?;
     }
 
@@ -1531,64 +1814,205 @@ fn strip_python_comments(src: &str) -> String {
     out
 }
 
+#[derive(Clone, Copy)]
+enum MaskFrame {
+    Str {
+        quote: char,
+        triple: bool,
+        is_fstring: bool,
+    },
+    FExpr {
+        brace_depth: usize,
+    },
+}
+
+fn is_fstring_prefix(chars: &[char], quote_idx: usize) -> bool {
+    let mut start = quote_idx;
+    while start > 0 && quote_idx - start < 2 {
+        let prev = chars[start - 1];
+        if matches!(prev, 'f' | 'F' | 'r' | 'R' | 'u' | 'U' | 'b' | 'B') {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    if start == quote_idx {
+        return false;
+    }
+    // Prefix letters must not be part of a preceding identifier.
+    if start > 0 {
+        let before = chars[start - 1];
+        if before.is_alphanumeric() || before == '_' {
+            return false;
+        }
+    }
+    chars[start..quote_idx]
+        .iter()
+        .any(|&ch| ch == 'f' || ch == 'F')
+}
+
 /// Replace contents of Python string literals with spaces so identifier regexes do not false-positive
-/// on words inside strings (while keeping newlines and quotes intact).
+/// on words inside strings (while keeping newlines, quotes, AND f-string `{...}` interpolation
+/// expressions intact so security checks still inspect code executed inside f-strings).
 fn mask_python_strings(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let chars: Vec<char> = src.chars().collect();
+    let mut stack: Vec<MaskFrame> = Vec::new();
     let mut i = 0;
-    let mut quote: Option<char> = None;
-    let mut triple = false;
+
     while i < chars.len() {
         let c = chars[i];
-        if let Some(q) = quote {
-            if c == '\\' && i + 1 < chars.len() {
-                out.push(' ');
-                out.push(' ');
-                i += 2;
-                continue;
-            }
-            if triple {
-                if c == q && i + 2 < chars.len() && chars[i + 1] == q && chars[i + 2] == q {
-                    out.push(q);
-                    out.push(q);
-                    out.push(q);
-                    i += 3;
-                    quote = None;
-                    triple = false;
+        match stack.last().copied() {
+            Some(MaskFrame::Str {
+                quote: q,
+                triple: is_triple,
+                is_fstring: fstr,
+            }) => {
+                if c == '\\' && i + 1 < chars.len() {
+                    out.push(' ');
+                    out.push(' ');
+                    i += 2;
                     continue;
                 }
-            } else if c == q {
-                out.push(q);
+                if is_triple {
+                    if c == q && i + 2 < chars.len() && chars[i + 1] == q && chars[i + 2] == q {
+                        out.push(q);
+                        out.push(q);
+                        out.push(q);
+                        i += 3;
+                        stack.pop();
+                        continue;
+                    }
+                } else if c == q {
+                    out.push(q);
+                    i += 1;
+                    stack.pop();
+                    continue;
+                }
+                if fstr {
+                    if c == '{' {
+                        if i + 1 < chars.len() && chars[i + 1] == '{' {
+                            out.push(' ');
+                            out.push(' ');
+                            i += 2;
+                            continue;
+                        }
+                        out.push(' ');
+                        stack.push(MaskFrame::FExpr { brace_depth: 0 });
+                        i += 1;
+                        continue;
+                    }
+                    if c == '}' && i + 1 < chars.len() && chars[i + 1] == '}' {
+                        out.push(' ');
+                        out.push(' ');
+                        i += 2;
+                        continue;
+                    }
+                }
+                out.push(if c == '\n' { '\n' } else { ' ' });
                 i += 1;
-                quote = None;
                 continue;
             }
-            out.push(if c == '\n' { '\n' } else { ' ' });
-            i += 1;
-            continue;
-        }
-        if c == '\'' || c == '"' {
-            if i + 2 < chars.len() && chars[i + 1] == c && chars[i + 2] == c {
-                quote = Some(c);
-                triple = true;
-                out.push(c);
-                out.push(c);
-                out.push(c);
-                i += 3;
-                continue;
-            } else {
-                quote = Some(c);
-                triple = false;
+            Some(MaskFrame::FExpr { brace_depth }) => {
+                if c == '\'' || c == '"' {
+                    let fstr = is_fstring_prefix(&chars, i);
+                    if i + 2 < chars.len() && chars[i + 1] == c && chars[i + 2] == c {
+                        stack.push(MaskFrame::Str {
+                            quote: c,
+                            triple: true,
+                            is_fstring: fstr,
+                        });
+                        out.push(c);
+                        out.push(c);
+                        out.push(c);
+                        i += 3;
+                    } else {
+                        stack.push(MaskFrame::Str {
+                            quote: c,
+                            triple: false,
+                            is_fstring: fstr,
+                        });
+                        out.push(c);
+                        i += 1;
+                    }
+                    continue;
+                }
+                if c == '{' {
+                    if let Some(MaskFrame::FExpr { brace_depth: bd }) = stack.last_mut() {
+                        *bd += 1;
+                    }
+                    out.push('{');
+                    i += 1;
+                    continue;
+                }
+                if c == '}' {
+                    if brace_depth == 0 {
+                        stack.pop();
+                        out.push(' ');
+                    } else {
+                        if let Some(MaskFrame::FExpr { brace_depth: bd }) = stack.last_mut() {
+                            *bd -= 1;
+                        }
+                        out.push('}');
+                    }
+                    i += 1;
+                    continue;
+                }
                 out.push(c);
                 i += 1;
                 continue;
             }
+            None => {
+                if c == '\'' || c == '"' {
+                    let fstr = is_fstring_prefix(&chars, i);
+                    if i + 2 < chars.len() && chars[i + 1] == c && chars[i + 2] == c {
+                        stack.push(MaskFrame::Str {
+                            quote: c,
+                            triple: true,
+                            is_fstring: fstr,
+                        });
+                        out.push(c);
+                        out.push(c);
+                        out.push(c);
+                        i += 3;
+                    } else {
+                        stack.push(MaskFrame::Str {
+                            quote: c,
+                            triple: false,
+                            is_fstring: fstr,
+                        });
+                        out.push(c);
+                        i += 1;
+                    }
+                    continue;
+                }
+                out.push(c);
+                i += 1;
+            }
         }
-        out.push(c);
-        i += 1;
     }
     out
+}
+
+fn extract_receiver_ident_before_dot(src: &str, dot_idx: usize) -> Option<&str> {
+    let before = src[..dot_idx].trim_end();
+    let start = before
+        .char_indices()
+        .rfind(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    let ident = &before[start..];
+    if ident.is_empty() {
+        None
+    } else {
+        Some(ident)
+    }
+}
+
+fn is_simple_int_literal(expr: &str) -> bool {
+    let e = expr.trim();
+    let digits = e.strip_prefix('-').or_else(|| e.strip_prefix('+')).unwrap_or(e);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn check_readonly_open_calls(src: &str) -> std::result::Result<(), String> {
@@ -1601,20 +2025,71 @@ fn check_readonly_open_calls(src: &str) -> std::result::Result<(), String> {
             return Err("unclosed open() call".to_string());
         };
         let args = split_top_level_args(args_slice);
-        // Check if this is `Path.open(...)` (dot prefix) vs builtin `open(path, mode=...)`
+        // Check if this is `.open(...)` (dot prefix) vs builtin `open(path, mode=...)`.
+        // Also distinguish unbound class method `Path.open(self, mode)` from bound `p.open(mode)`.
         let is_method = bytes[m.start()] == b'.';
+        let is_unbound_path_open = is_method
+            && matches!(
+                extract_receiver_ident_before_dot(src, m.start()),
+                Some(
+                    "Path"
+                        | "PosixPath"
+                        | "WindowsPath"
+                        | "PurePath"
+                        | "PurePosixPath"
+                        | "PureWindowsPath"
+                )
+            );
         let mut mode_expr: Option<&str> = None;
+        let mut positional_count = 0usize;
 
         for (idx, raw_arg) in args.iter().enumerate() {
             let arg = raw_arg.trim();
-            if let Some((k, v)) = arg.split_once('=') {
-                if k.trim() == "mode" && !v.starts_with('=') {
-                    mode_expr = Some(v.trim());
-                }
-            } else if (!is_method && idx == 1) || (is_method && idx == 0) {
-                // For `open(path, mode)` -> idx 1; for `Path(p).open(mode)` -> idx 0
-                mode_expr = Some(arg);
+            if arg.starts_with('*') {
+                return Err(
+                    "argument unpacking (*args/**kwargs) in open() is not allowed in read-only sandbox"
+                        .to_string(),
+                );
             }
+            if let Some((k, v)) = arg.split_once('=') {
+                if !v.starts_with('=') {
+                    let key = k.trim();
+                    if key == "opener" {
+                        return Err(
+                            "custom opener in open() is not allowed in read-only sandbox"
+                                .to_string(),
+                        );
+                    }
+                    if key == "mode" {
+                        if mode_expr.is_some() {
+                            return Err("duplicate mode argument in open()".to_string());
+                        }
+                        mode_expr = Some(v.trim());
+                    }
+                    continue;
+                }
+            }
+
+            positional_count += 1;
+            if (!is_method || is_unbound_path_open) && idx == 1 {
+                // `open(path, mode)` or unbound `Path.open(self, mode)` -> mode is at idx 1
+                mode_expr = Some(arg);
+            } else if is_method && !is_unbound_path_open {
+                if idx == 0 {
+                    // Bound `Path(p).open(mode, buffering, ...)` -> mode is at idx 0
+                    mode_expr = Some(arg);
+                } else if idx == 1 && !is_simple_int_literal(arg) {
+                    // Prevent unbound class aliases like `P = Path; P.open('r', 'w')` from passing mode at idx 1
+                    return Err(
+                        "non-integer buffering argument in .open() is not allowed in read-only sandbox"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+
+        if positional_count > 6 {
+            return Err("too many positional arguments in open()".to_string());
         }
 
         if let Some(expr) = mode_expr {

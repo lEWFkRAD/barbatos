@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -13,10 +13,39 @@ use tracing::warn;
 
 use crate::{KvError, PageEncoding, PageId, Result, NVME_ALIGNMENT};
 
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const O_NOFOLLOW_FLAG: i32 = 0o100000;
+#[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
+const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW_FLAG: i32 = 0x0100;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const O_NOFOLLOW_FLAG: i32 = 0;
+
 /// Aligns `n` upward to the next multiple of `align` (which must be a power of two).
+///
+/// Saturates at the largest multiple of `align` representable in `usize` on overflow.
 #[inline]
 pub const fn align_up(n: usize, align: usize) -> usize {
-    (n + align - 1) & !(align - 1)
+    assert!(align.is_power_of_two(), "align must be a power of two");
+    let mask = align - 1;
+    match n.checked_add(mask) {
+        Some(sum) => sum & !mask,
+        None => usize::MAX & !mask,
+    }
+}
+
+#[inline]
+fn checked_align_up(n: usize, align: usize) -> Result<usize> {
+    if !align.is_power_of_two() {
+        return Err(KvError::InvalidConfig(format!(
+            "alignment ({align}) must be a power of two"
+        )));
+    }
+    let mask = align - 1;
+    n.checked_add(mask)
+        .map(|sum| sum & !mask)
+        .ok_or_else(|| KvError::InvalidConfig(format!("align_up overflow for {n} (align={align})")))
 }
 
 /// Computes a fast 64-bit integrity checksum combining IEEE CRC32 (upper 32 bits)
@@ -218,8 +247,9 @@ impl CompactionLayout {
             out.extend_from_slice(&src[start..start + self.visit_bytes]);
         }
 
-        // 2. Encode each looped residual visit as Hadamard-rotated INT2 + per-head f32 scales.
+        // 2. Encode each looped residual visit as Rademacher-Hadamard INT2 + per-head f32 scales.
         let mut group_buf = vec![0.0f32; self.hadamard_group];
+        let mut q_buf = vec![0u8; self.hadamard_group];
         let num_groups = self.visit_bytes / self.hadamard_group;
         let mut scales = Vec::with_capacity(num_groups);
         let mut packed = Vec::with_capacity(self.residual_packed_bytes_per_visit());
@@ -235,10 +265,9 @@ impl CompactionLayout {
             for g in 0..num_groups {
                 let base = g * self.hadamard_group;
                 for i in 0..self.hadamard_group {
-                    // Treat signed FP8 bytes in [-128, 127] centered residual domain.
-                    let rv = (res_slice[base + i] as i8) as f32;
-                    let av = (anc_slice[base + i] as i8) as f32;
-                    group_buf[i] = rv - av;
+                    let rv = fp8_e4m3_to_f32_finite(res_slice[base + i]);
+                    let av = fp8_e4m3_to_f32_finite(anc_slice[base + i]);
+                    group_buf[i] = (rv - av) * rht_sign(g, i);
                 }
 
                 // Orthogonal Walsh-Hadamard rotation spreads outlier spikes across the head.
@@ -247,15 +276,42 @@ impl CompactionLayout {
                 let max_abs = group_buf
                     .iter()
                     .fold(0.0f32, |acc, &x| acc.max(x.abs()));
-                let scale = if max_abs > 1e-8 { max_abs / 1.5 } else { 1.0 };
+                if max_abs <= 1e-8 || !max_abs.is_finite() {
+                    // Exact zero residual: emit scale = 0.0 and zero codes to avoid +0.5*scale bias.
+                    scales.push(0.0f32);
+                    packed.resize(packed.len() + self.hadamard_group / 4, 0u8);
+                    continue;
+                }
+
+                // Initial uniform scale, followed by least-squares optimal alpha refinement.
+                let mut scale = max_abs / 1.5;
+                for _ in 0..2 {
+                    let inv_scale = 1.0 / scale;
+                    let mut num = 0.0f64;
+                    let mut den = 0.0f64;
+                    for (idx, &val) in group_buf.iter().enumerate() {
+                        let q = ((val * inv_scale) + 1.5).round().clamp(0.0, 3.0) as u8;
+                        q_buf[idx] = q;
+                        let c = (q as f64) - 1.5;
+                        num += (val as f64) * c;
+                        den += c * c;
+                    }
+                    if den > 1e-12 && num > 1e-12 {
+                        let alpha = (num / den) as f32;
+                        if alpha.is_finite() && alpha > 1e-8 {
+                            scale = alpha;
+                        }
+                    }
+                }
+                let inv_scale = 1.0 / scale;
+                for (idx, &val) in group_buf.iter().enumerate() {
+                    q_buf[idx] = ((val * inv_scale) + 1.5).round().clamp(0.0, 3.0) as u8;
+                }
                 scales.push(scale);
 
-                let inv_scale = 1.0 / scale;
-                for chunk in group_buf.as_chunks::<4>().0 {
+                for chunk in q_buf.as_chunks::<4>().0 {
                     let mut byte = 0u8;
-                    for (bit_idx, &val) in chunk.iter().enumerate() {
-                        // Symmetric 2-bit centroids: {-1.5, -0.5, +0.5, +1.5} -> codes {0, 1, 2, 3}.
-                        let q = ((val * inv_scale) + 1.5).round().clamp(0.0, 3.0) as u8;
+                    for (bit_idx, &q) in chunk.iter().enumerate() {
                         byte |= (q & 0x03) << (bit_idx * 2);
                     }
                     packed.push(byte);
@@ -272,8 +328,13 @@ impl CompactionLayout {
         out
     }
 
-    /// Reconstructs a residual visit from a `LoopResidualInt2` page payload (for testing/CPU verification).
-    pub fn dequantize_res2_visit(&self, res2_payload: &[u8], pair_index: usize) -> Result<Vec<i8>> {
+    /// Reconstructs a residual visit as `f32` values from a `LoopResidualInt2` page payload
+    /// using OCP FP8 E4M3FN anchors and Rademacher-Hadamard INT2 residuals.
+    pub fn dequantize_res2_visit_f32(
+        &self,
+        res2_payload: &[u8],
+        pair_index: usize,
+    ) -> Result<Vec<f32>> {
         if res2_payload.len() != self.residual_int2_page_bytes() {
             return Err(KvError::PayloadSizeMismatch {
                 expected: self.residual_int2_page_bytes(),
@@ -300,7 +361,7 @@ impl CompactionLayout {
         let scale_bytes = &res2_payload[pair_offset + packed_len..pair_offset + pair_stride];
 
         let num_groups = self.visit_bytes / self.hadamard_group;
-        let mut out = vec![0i8; self.visit_bytes];
+        let mut out = vec![0.0f32; self.visit_bytes];
         let mut group_buf = vec![0.0f32; self.hadamard_group];
 
         for g in 0..num_groups {
@@ -311,6 +372,14 @@ impl CompactionLayout {
                 scale_bytes[s_off + 2],
                 scale_bytes[s_off + 3],
             ]);
+            let base = g * self.hadamard_group;
+            if scale == 0.0 || !scale.is_finite() {
+                for i in 0..self.hadamard_group {
+                    out[base + i] = fp8_e4m3_to_f32_finite(anchor_bytes[base + i]);
+                }
+                continue;
+            }
+
             let p_base = (g * self.hadamard_group) / 4;
             for (c_idx, &b) in packed[p_base..p_base + self.hadamard_group / 4]
                 .iter()
@@ -325,14 +394,116 @@ impl CompactionLayout {
             // Normalized FWHT is involutory (H * H = I).
             fwht_inplace(&mut group_buf);
 
-            let base = g * self.hadamard_group;
             for i in 0..self.hadamard_group {
-                let anc = (anchor_bytes[base + i] as i8) as f32;
-                out[base + i] = (anc + group_buf[i]).round().clamp(-128.0, 127.0) as i8;
+                let anc = fp8_e4m3_to_f32_finite(anchor_bytes[base + i]);
+                out[base + i] = anc + group_buf[i] * rht_sign(g, i);
             }
         }
         Ok(out)
     }
+
+    /// Reconstructs a residual visit from a `LoopResidualInt2` page payload (re-encoded as FP8 E4M3FN bits in `i8`).
+    pub fn dequantize_res2_visit(&self, res2_payload: &[u8], pair_index: usize) -> Result<Vec<i8>> {
+        let vals = self.dequantize_res2_visit_f32(res2_payload, pair_index)?;
+        Ok(vals.into_iter().map(|v| f32_to_fp8_e4m3(v) as i8).collect())
+    }
+}
+
+/// Deterministic Rademacher sign (`±1.0`) for randomized Hadamard transform (RHT).
+#[inline]
+pub fn rht_sign(group: usize, idx: usize) -> f32 {
+    let mut x = ((group as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ^ ((idx as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+        ^ 0x517c_c1b7_2722_0a95;
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    if (x & 1) == 0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// Decodes an OCP FP8 E4M3FN byte (`s=1, e=4 bias 7, m=3; 0x7F/0xFF = NaN`) to `f32`.
+#[inline]
+pub fn fp8_e4m3_to_f32(bits: u8) -> f32 {
+    let sign = if (bits & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (bits >> 3) & 0x0f;
+    let mant = bits & 0x07;
+    if exp == 0x0f && mant == 0x07 {
+        return f32::NAN;
+    }
+    if exp == 0 {
+        // Subnormal: (-1)^s * 2^-6 * (mant / 8) = (-1)^s * mant * 2^-9
+        sign * (mant as f32) * (1.0f32 / 512.0f32)
+    } else {
+        let exp_val = (exp as i32) - 7;
+        let scale = if exp_val >= 0 {
+            (1u32 << (exp_val as u32)) as f32
+        } else {
+            1.0f32 / ((1u32 << ((-exp_val) as u32)) as f32)
+        };
+        sign * scale * (1.0f32 + (mant as f32) * 0.125f32)
+    }
+}
+
+#[inline]
+fn fp8_e4m3_to_f32_finite(bits: u8) -> f32 {
+    let v = fp8_e4m3_to_f32(bits);
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// Encodes an `f32` to OCP FP8 E4M3FN with exact round-to-nearest-ties-to-even (saturating finite).
+pub fn f32_to_fp8_e4m3(val: f32) -> u8 {
+    static MAG_LUT: OnceLock<[f32; 127]> = OnceLock::new();
+    let lut = MAG_LUT.get_or_init(|| {
+        let mut t = [0.0f32; 127];
+        for (i, slot) in t.iter_mut().enumerate() {
+            *slot = fp8_e4m3_to_f32(i as u8);
+        }
+        t
+    });
+
+    if val.is_nan() {
+        return 0x7f;
+    }
+    let sign = if val.is_sign_negative() { 0x80u8 } else { 0u8 };
+    let a = val.abs();
+    if a == 0.0 {
+        return sign;
+    }
+    if a >= 448.0 {
+        return sign | 0x7e;
+    }
+
+    // Binary search for largest idx in 0..126 with lut[idx] <= a < lut[idx + 1].
+    let mut lo = 0usize;
+    let mut hi = 126usize;
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if lut[mid] <= a {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let d_lo = a - lut[lo];
+    let d_hi = lut[hi] - a;
+    let code = if d_lo < d_hi {
+        lo as u8
+    } else if d_hi < d_lo {
+        hi as u8
+    } else if (lo & 1) == 0 {
+        lo as u8
+    } else {
+        hi as u8
+    };
+    sign | code
 }
 
 /// Normalized in-place Fast Walsh-Hadamard Transform (`H * H = I`).
@@ -426,7 +597,12 @@ impl RamTierPool {
     /// Allocates a RAM tier pool. When `prefer_pinned` is true, attempts `PinnedBuf::alloc`
     /// and transparently falls back to a heap `Vec<u8>` if CUDA pinned memory is unavailable.
     pub fn new(max_pages: usize, max_page_bytes: usize, prefer_pinned: bool) -> Result<Self> {
-        let slot_stride = align_up(max_page_bytes.max(1), NVME_ALIGNMENT);
+        if max_pages > u32::MAX as usize {
+            return Err(KvError::InvalidConfig(format!(
+                "RamTierPool max_pages ({max_pages}) exceeds u32::MAX"
+            )));
+        }
+        let slot_stride = checked_align_up(max_page_bytes.max(1), NVME_ALIGNMENT)?;
         let total_bytes = max_pages
             .checked_mul(slot_stride)
             .ok_or_else(|| KvError::InvalidConfig("RamTierPool total bytes overflow".into()))?;
@@ -465,7 +641,12 @@ impl RamTierPool {
 
     /// Strict constructor requiring real CUDA page-locked host memory (`PinnedBuf`).
     pub fn new_pinned(max_pages: usize, max_page_bytes: usize) -> Result<Self> {
-        let slot_stride = align_up(max_page_bytes.max(1), NVME_ALIGNMENT);
+        if max_pages > u32::MAX as usize {
+            return Err(KvError::InvalidConfig(format!(
+                "RamTierPool max_pages ({max_pages}) exceeds u32::MAX"
+            )));
+        }
+        let slot_stride = checked_align_up(max_page_bytes.max(1), NVME_ALIGNMENT)?;
         let total_bytes = max_pages
             .checked_mul(slot_stride)
             .ok_or_else(|| KvError::InvalidConfig("RamTierPool total bytes overflow".into()))?;
@@ -677,6 +858,22 @@ impl NvmeSlabStore {
         max_page_bytes: usize,
         remove_on_drop: bool,
     ) -> Result<Self> {
+        if max_slabs > u32::MAX as usize {
+            return Err(KvError::InvalidConfig(format!(
+                "NvmeSlabStore max_slabs ({max_slabs}) exceeds u32::MAX"
+            )));
+        }
+        if max_page_bytes > u32::MAX as usize {
+            return Err(KvError::InvalidConfig(format!(
+                "NvmeSlabStore max_page_bytes ({max_page_bytes}) exceeds u32::MAX"
+            )));
+        }
+        let header_plus_payload = SLAB_HEADER_BYTES
+            .checked_add(max_page_bytes.max(1))
+            .ok_or_else(|| KvError::InvalidConfig("NvmeSlabStore slab size overflow".into()))?;
+        let slab_stride = checked_align_up(header_plus_payload, NVME_ALIGNMENT)?;
+        debug_assert_eq!(slab_stride % NVME_ALIGNMENT, 0);
+
         let path = path.into();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -688,10 +885,9 @@ impl NvmeSlabStore {
             .read(true)
             .write(true)
             .truncate(true)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW_FLAG)
             .open(&path)?;
-
-        let slab_stride = align_up(SLAB_HEADER_BYTES + max_page_bytes.max(1), NVME_ALIGNMENT);
-        debug_assert_eq!(slab_stride % NVME_ALIGNMENT, 0);
 
         Ok(Self {
             path,
@@ -752,25 +948,35 @@ impl NvmeSlabStore {
         encoding: PageEncoding,
         data: &[u8],
     ) -> Result<(NvmeSlabId, u64)> {
-        if data.len() > self.max_payload_bytes {
+        if data.len() > self.max_payload_bytes || data.len() > u32::MAX as usize {
             return Err(KvError::PayloadSizeMismatch {
-                expected: self.max_payload_bytes,
+                expected: self.max_payload_bytes.min(u32::MAX as usize),
                 actual: data.len(),
             });
         }
 
-        let raw_slab = if let Some(recycled) = self.free_slabs.pop() {
-            recycled
+        let (raw_slab, was_fresh) = if let Some(recycled) = self.free_slabs.pop() {
+            (recycled, false)
         } else if (self.next_fresh_slab as usize) < self.capacity {
             let id = self.next_fresh_slab;
             self.next_fresh_slab += 1;
-            id
+            (id, true)
         } else {
             return Err(KvError::OutOfNvmeSlabs);
         };
 
         let slab = NvmeSlabId(raw_slab);
-        let payload_checksum = self.write_slab_raw(slab, page_id, encoding, data)?;
+        let payload_checksum = match self.write_slab_raw(slab, page_id, encoding, data) {
+            Ok(crc) => crc,
+            Err(err) => {
+                if was_fresh && self.next_fresh_slab == raw_slab + 1 {
+                    self.next_fresh_slab -= 1;
+                } else {
+                    self.free_slabs.push(raw_slab);
+                }
+                return Err(err);
+            }
+        };
 
         self.occupied.insert(
             slab,
@@ -792,9 +998,9 @@ impl NvmeSlabStore {
         encoding: PageEncoding,
         data: &[u8],
     ) -> Result<u64> {
-        if data.len() > self.max_payload_bytes {
+        if data.len() > self.max_payload_bytes || data.len() > u32::MAX as usize {
             return Err(KvError::PayloadSizeMismatch {
-                expected: self.max_payload_bytes,
+                expected: self.max_payload_bytes.min(u32::MAX as usize),
                 actual: data.len(),
             });
         }
@@ -820,8 +1026,15 @@ impl NvmeSlabStore {
         encoding: PageEncoding,
         data: &[u8],
     ) -> Result<u64> {
+        let payload_len_u32 = u32::try_from(data.len()).map_err(|_| KvError::PayloadSizeMismatch {
+            expected: u32::MAX as usize,
+            actual: data.len(),
+        })?;
         let payload_checksum = page_checksum(data);
-        let aligned_len = align_up(SLAB_HEADER_BYTES + data.len(), NVME_ALIGNMENT);
+        let total_len = SLAB_HEADER_BYTES
+            .checked_add(data.len())
+            .ok_or_else(|| KvError::Internal("NVMe slab length overflow".into()))?;
+        let aligned_len = checked_align_up(total_len, NVME_ALIGNMENT)?;
         let mut buf = vec![0u8; aligned_len];
 
         // Header layout (64 bytes, little-endian):
@@ -838,7 +1051,7 @@ impl NvmeSlabStore {
         buf[8..12].copy_from_slice(&SLAB_VERSION.to_le_bytes());
         buf[12] = encoding.as_u8();
         buf[16..20].copy_from_slice(&page_id.as_u32().to_le_bytes());
-        buf[20..24].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        buf[20..24].copy_from_slice(&payload_len_u32.to_le_bytes());
         buf[24..32].copy_from_slice(&payload_checksum.to_le_bytes());
         let header_checksum = page_checksum(&buf[0..32]);
         buf[32..40].copy_from_slice(&header_checksum.to_le_bytes());
@@ -1133,16 +1346,26 @@ impl GpuTierBackend {
                     available: 0,
                 })?;
                 let offset = (slot as usize) * c.page_stride;
-                unsafe {
-                    let dst = (c.device_buf.as_mut_ptr() as *mut u8).add(offset) as *mut std::ffi::c_void;
-                    barbatos_cuda_sys::check(barbatos_cuda_sys::ffi::barbatos_cuda_memset_async(
-                        dst,
-                        0,
-                        byte_len,
-                        c.stream.raw(),
-                    ))?;
+                let res: std::result::Result<(), barbatos_cuda_sys::CudaError> = (|| {
+                    unsafe {
+                        let dst = (c.device_buf.as_mut_ptr() as *mut u8).add(offset)
+                            as *mut std::ffi::c_void;
+                        barbatos_cuda_sys::check(
+                            barbatos_cuda_sys::ffi::barbatos_cuda_memset_async(
+                                dst,
+                                0,
+                                byte_len,
+                                c.stream.raw(),
+                            ),
+                        )?;
+                    }
+                    c.stream.sync()?;
+                    Ok(())
+                })();
+                if let Err(err) = res {
+                    c.free_slots.push(slot);
+                    return Err(err.into());
                 }
-                c.stream.sync()?;
                 c.occupied_lens[slot as usize] = Some(byte_len);
                 Ok(slot)
             }
@@ -1151,7 +1374,10 @@ impl GpuTierBackend {
 
     pub fn alloc_with_payload(&mut self, data: &[u8]) -> Result<u32> {
         let slot = self.alloc_zeroed(data.len())?;
-        self.write_slot(slot, data)?;
+        if let Err(err) = self.write_slot(slot, data) {
+            let _ = self.free_slot(slot);
+            return Err(err);
+        }
         Ok(slot)
     }
 
@@ -1301,19 +1527,28 @@ impl GpuTierBackend {
                 })?;
                 let src_off = (src_slot as usize) * c.page_stride;
                 let dst_off = (dst_slot as usize) * c.page_stride;
-                unsafe {
-                    let src = (c.device_buf.as_ptr() as *const u8).add(src_off)
-                        as *const std::ffi::c_void;
-                    let dst = (c.device_buf.as_mut_ptr() as *mut u8).add(dst_off)
-                        as *mut std::ffi::c_void;
-                    barbatos_cuda_sys::check(barbatos_cuda_sys::ffi::barbatos_cuda_memcpy_d2d_async(
-                        dst,
-                        src,
-                        len,
-                        c.stream.raw(),
-                    ))?;
+                let res: std::result::Result<(), barbatos_cuda_sys::CudaError> = (|| {
+                    unsafe {
+                        let src = (c.device_buf.as_ptr() as *const u8).add(src_off)
+                            as *const std::ffi::c_void;
+                        let dst = (c.device_buf.as_mut_ptr() as *mut u8).add(dst_off)
+                            as *mut std::ffi::c_void;
+                        barbatos_cuda_sys::check(
+                            barbatos_cuda_sys::ffi::barbatos_cuda_memcpy_d2d_async(
+                                dst,
+                                src,
+                                len,
+                                c.stream.raw(),
+                            ),
+                        )?;
+                    }
+                    c.stream.sync()?;
+                    Ok(())
+                })();
+                if let Err(err) = res {
+                    c.free_slots.push(dst_slot);
+                    return Err(err.into());
                 }
-                c.stream.sync()?;
                 c.occupied_lens[dst_slot as usize] = Some(len);
                 Ok(dst_slot)
             }
@@ -1421,22 +1656,23 @@ mod tests {
         assert_eq!(layout.residual_int2_page_bytes(), 164 * 1024);
         assert_eq!(layout.anchor_shared_page_bytes(), 128 * 1024);
 
-        // Build a synthetic FP8 page where pass 0/1 are close to pass 2 anchors (small residuals).
+        // Build a synthetic OCP FP8 E4M3FN page where pass 0/1 are close to pass 2 anchors (small residuals).
         let mut fp8 = vec![0u8; layout.fp8_page_bytes()];
         for v in [0usize, 5, 6, 7] {
             let base = v * layout.visit_bytes;
             for i in 0..layout.visit_bytes {
-                fp8[base + i] = (((i * 7 + v * 13) % 80) as i8 - 40) as u8;
+                let val = (((i * 7 + v * 13) % 80) as f32 - 40.0) * 0.25;
+                fp8[base + i] = f32_to_fp8_e4m3(val);
             }
         }
-        // Residual visits = anchor + small delta in [-4, 4]
+        // Residual visits = anchor + small delta in [-0.5, 0.5]
         for &(res_v, anc_v) in &layout.residual_pairs {
             let r_base = res_v * layout.visit_bytes;
             let a_base = anc_v * layout.visit_bytes;
             for i in 0..layout.visit_bytes {
-                let anc = fp8[a_base + i] as i8;
-                let delta = ((i % 5) as i8) - 2;
-                fp8[r_base + i] = anc.saturating_add(delta) as u8;
+                let anc = fp8_e4m3_to_f32(fp8[a_base + i]);
+                let delta = (((i % 5) as f32) - 2.0) * 0.25;
+                fp8[r_base + i] = f32_to_fp8_e4m3(anc + delta);
             }
         }
 
@@ -1445,16 +1681,16 @@ mod tests {
             .unwrap();
         assert_eq!(res2.len(), 164 * 1024);
 
-        // Verify Hadamard-rotated INT2 reconstruction stays tightly accurate.
-        let recon = layout.dequantize_res2_visit(&res2, 0).unwrap();
+        // Verify Rademacher-Hadamard INT2 reconstruction stays tightly accurate in real FP8 E4M3FN domain.
+        let recon_f32 = layout.dequantize_res2_visit_f32(&res2, 0).unwrap();
         let orig_base = layout.residual_pairs[0].0 * layout.visit_bytes;
-        let mut abs_err_sum: u64 = 0;
+        let mut abs_err_sum = 0.0f64;
         for i in 0..layout.visit_bytes {
-            let orig = fp8[orig_base + i] as i8;
-            abs_err_sum += (orig as i32 - recon[i] as i32).unsigned_abs() as u64;
+            let orig = fp8_e4m3_to_f32(fp8[orig_base + i]);
+            abs_err_sum += (orig - recon_f32[i]).abs() as f64;
         }
-        let mae = abs_err_sum as f64 / layout.visit_bytes as f64;
-        assert!(mae < 2.0, "expected low Hadamard INT2 MAE, got {mae}");
+        let mae = abs_err_sum / layout.visit_bytes as f64;
+        assert!(mae < 0.35, "expected low Hadamard INT2 MAE, got {mae}");
 
         // Compact further to LoopAnchorShared (128 KiB) and verify anchors are bit-exact.
         let shared = layout
@@ -1476,6 +1712,60 @@ mod tests {
             layout.compact_payload(&shared, PageEncoding::LoopAnchorShared, PageEncoding::Fp8Exact),
             Err(KvError::InvalidCompaction { .. })
         ));
+    }
+
+    #[test]
+    fn zero_residual_compaction_reconstructs_exact_without_bias() {
+        let layout = CompactionLayout::custom_inkling_scaled(256, 64).unwrap();
+        let mut fp8 = vec![0u8; layout.fp8_page_bytes()];
+        for v in [0usize, 5, 6, 7] {
+            let base = v * layout.visit_bytes;
+            for i in 0..layout.visit_bytes {
+                fp8[base + i] = f32_to_fp8_e4m3(((i % 17) as f32 - 8.0) * 0.5);
+            }
+        }
+        // Make residual visits identical to their anchors (exact zero residual).
+        for &(res_v, anc_v) in &layout.residual_pairs {
+            let r_base = res_v * layout.visit_bytes;
+            let a_base = anc_v * layout.visit_bytes;
+            let anc_copy = fp8[a_base..a_base + layout.visit_bytes].to_vec();
+            fp8[r_base..r_base + layout.visit_bytes].copy_from_slice(&anc_copy);
+        }
+
+        let res2 = layout
+            .compact_payload(&fp8, PageEncoding::Fp8Exact, PageEncoding::LoopResidualInt2)
+            .unwrap();
+        for pair_idx in 0..layout.residual_pairs.len() {
+            let recon = layout.dequantize_res2_visit_f32(&res2, pair_idx).unwrap();
+            let anc_v = layout.residual_pairs[pair_idx].1;
+            let a_base = anc_v * layout.visit_bytes;
+            for i in 0..layout.visit_bytes {
+                let expected = fp8_e4m3_to_f32(fp8[a_base + i]);
+                assert_eq!(
+                    recon[i], expected,
+                    "zero residual corrupted element {i} in pair {pair_idx}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fp8_e4m3_roundtrip_special_and_normal_values() {
+        assert_eq!(fp8_e4m3_to_f32(0x00), 0.0);
+        assert_eq!(fp8_e4m3_to_f32(0x38), 1.0);
+        assert_eq!(fp8_e4m3_to_f32(0xb8), -1.0);
+        assert_eq!(fp8_e4m3_to_f32(0x7e), 448.0);
+        assert_eq!(fp8_e4m3_to_f32(0xfe), -448.0);
+        assert!(fp8_e4m3_to_f32(0x7f).is_nan());
+        assert!(fp8_e4m3_to_f32(0xff).is_nan());
+        for bits in 0u8..=255 {
+            if (bits & 0x7f) == 0x7f {
+                continue;
+            }
+            let f = fp8_e4m3_to_f32(bits);
+            let rt = f32_to_fp8_e4m3(f);
+            assert_eq!(rt, bits, "FP8 E4M3FN roundtrip failed for {bits:#04x} ({f})");
+        }
     }
 
     #[test]

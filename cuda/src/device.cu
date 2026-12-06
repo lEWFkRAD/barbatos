@@ -81,11 +81,11 @@ struct __align__(16) GumbelSampleParams {
 
 // Exact 64-bit Gumbel(0,1) from uniform 64-bit hash using __clzll (eliminates 24-bit u==1.0f -> +inf bug!).
 __device__ __forceinline__ float gumbel_from_u64(uint64_t z) {
-    // Extract leading zeros (capped at 40) + 24 significand bits -> v in (0, 1) strictly with 2^-64 tail resolution!
+    // Extract leading zeros (capped at 41) + 23 significand bits -> v in (0, 1) strictly with 2^-64 tail resolution!
     int lz = __clzll(z);
-    if (lz > 40) lz = 40;
-    const uint32_t m = (uint32_t)((z >> (40 - lz)) & 0xFFFFFFu);
-    const float v = ldexpf((float)m + 0.5f, -(24 + lz));
+    if (lz > 41) lz = 41;
+    const uint32_t m = (uint32_t)((z >> (41 - lz)) & 0x7FFFFFu);
+    const float v = ldexpf((float)m + 0.5f, -(23 + lz));
     const float e = (v < 0.5f) ? -log1pf(-v) : -logf(1.0f - v);
     return -logf(e);
 }
@@ -288,7 +288,7 @@ __global__ void sample_topkp_f32_kernel(
 
     const float row_max = sm_v[0];
     const int32_t argmax_id = sm_i[0];
-    const float min_p_thresh = (min_p > 0.0f && min_p < 1.0f) ? (row_max + __logf(min_p) / inv_temp) : -INFINITY;
+    const float min_p_thresh = (min_p >= 1.0f) ? row_max : ((min_p > 0.0f) ? (row_max + __logf(min_p) / inv_temp) : -INFINITY);
     const uint64_t base_seed = p_row->seed ^ ((uint64_t)(r + 1) * 0x9e3779b97f4a7c15ULL);
 
     // Fast path: pure temperature + min_p (no top_k / top_p) -> exact 1-pass Gumbel-Max!
@@ -303,8 +303,7 @@ __global__ void sample_topkp_f32_kernel(
                 z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
                 z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
                 z ^= (z >> 31);
-                const float u = ((float)((uint32_t)(z >> 40)) + 0.5f) * (1.0f / 16777216.0f);
-                const float g = -__logf(-__logf(u));
+                const float g = gumbel_from_u64(z);
                 const float v = fmaf(lv - row_max, inv_temp, g);
                 if (v > s_best_v) {
                     s_best_v = v;
@@ -349,13 +348,17 @@ __global__ void sample_topkp_f32_kernel(
     __shared__ float s_topk_v[64];
     __shared__ int32_t s_topk_i[64];
 
-    if (tid == 0) s_cnt = 0;
-    if (tid < 64) s_hist[tid] = 0;
+    if (tid == 0) {
+        s_cv[0] = row_max;
+        s_ci[0] = argmax_id;
+        s_cnt = 1;
+    }
+    if (tid < 64) s_hist[tid] = (tid == 0) ? 1 : 0;
     __syncthreads();
 
     const float window_thresh = fmaxf(min_p_thresh, row_max - 8.0f / inv_temp);
     auto push_cand = [&](float lv, int32_t idx) {
-        if (lv >= window_thresh) {
+        if (idx != argmax_id && lv >= window_thresh) {
             const int32_t slot = atomicAdd(&s_cnt, 1);
             if (slot < 512) {
                 s_cv[slot] = lv;
@@ -402,13 +405,15 @@ __global__ void sample_topkp_f32_kernel(
             }
             // Keep everything strictly tighter than cut_bin+1 (guarantees >= eff_k candidates)
             s_thresh2 = fmaxf(min_p_thresh, row_max - ((float)(cut_bin + 1) * 0.125f) / inv_temp);
-            s_cnt = 0;
+            s_cv[0] = row_max;
+            s_ci[0] = argmax_id;
+            s_cnt = 1;
         }
         __syncthreads();
         const float th2 = s_thresh2;
         for (int i = tid; i < vocab; i += 256) {
             const float lv = row[i];
-            if (lv >= th2) {
+            if (i != argmax_id && lv >= th2) {
                 const int32_t slot = atomicAdd(&s_cnt, 1);
                 if (slot < 512) {
                     s_cv[slot] = lv;
@@ -503,7 +508,7 @@ __global__ void sample_topkp_f32_kernel(
         z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
         z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
         z ^= (z >> 31);
-        const float u = ((float)((uint32_t)(z >> 40)) + 0.5f) * (1.0f / 16777216.0f);
+        const float u = ((float)((uint32_t)(z >> 41)) + 0.5f) * (1.0f / 8388608.0f);
         const float target = u * keep_sum;
         float acc = 0.0f;
         int32_t chosen = s_topk_i[0];
@@ -547,7 +552,8 @@ __global__ void contrastive_blend_f32_kernel(float* __restrict__ dst,
     for (int32_t i = tid; i < n; i += blockDim.x) {
         float v = dst[i];
         if (v >= thresh) {
-            dst[i] = (1.0f + alpha) * v - alpha * early[i];
+            const float e = early[i];
+            dst[i] = isfinite(e) ? ((1.0f + alpha) * v - alpha * e) : v;
         } else {
             dst[i] = -1.0e9f;
         }
@@ -669,7 +675,7 @@ const char* barbatos_cuda_last_error(void) {
 int32_t barbatos_cuda_vec_add_f32(const float* a, const float* b, float* out, int32_t n, void* stream) {
     if (n <= 0) return 0;
     int32_t threads = 256;
-    int32_t blocks = (n + threads - 1) / threads;
+    int32_t blocks = (int32_t)(((int64_t)n + threads - 1) / threads);
     vec_add_f32_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(a, b, out, n);
     return set_err(cudaGetLastError(), "vec_add_f32_kernel");
 }

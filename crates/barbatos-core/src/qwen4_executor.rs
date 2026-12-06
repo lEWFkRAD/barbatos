@@ -7,6 +7,7 @@
 //! - GPU Top-K ($K=64$) + Shannon entropy + top-2 margin extraction (`<2 µs`) for Dual-Motor EVOI
 //!   and Precision-Weighted UTF-8 Byte-Trie KL-Barycenter coupling!
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
@@ -15,17 +16,26 @@ use barbatos_loader::ModelPack;
 
 use crate::qwen4_dflash2::{
     Qwen4Dflash2Runtime, Qwen4Dflash2SlotState, Qwen4Dflash2Weights, Qwen4TapMode, QDF2_BLOCK,
-    QDF2_MAX_DRAFTS, QDF2_WIDTH,
+    QDF2_MAX_DRAFTS, QDF2_RING_CAP, QDF2_WIDTH,
 };
 use crate::qwen4_loop_v4::Qwen4LoopAdapterV4;
 use crate::qwen4_weights::{Qwen4HcWeights, Qwen4MixerWeights, Qwen4PleLayerWeights, Qwen4Weights};
 
 pub const QWEN4_MAX_EXEC_ROWS: usize = 2048;
+/// Max QSA compressed indexer blocks supported by `qwen4_qsa.cu` (`QSA_MAX_IDX_BLOCKS = 131072` -> 524,288 tokens).
+pub const QWEN4_QSA_MAX_IDX_BLOCKS: usize = 131_072;
+/// Max cached entries in `batch_graphs` and `batch_spec_graphs` to prevent unbounded permutation growth.
+const QWEN4_MAX_BATCH_GRAPH_CACHE: usize = 64;
 /// Max concurrent lanes supported by Qwen4 Batched DFlash2 speculative verify (`B <= 6`).
 pub const QWEN4_BATCH_SPEC_MAX_B: usize = 6;
 /// Max tokens per lane in Qwen4 Batched DFlash2 (`1 anchor + 3 drafts = 4` -> `B * K <= 24` rows!).
 pub const QWEN4_BATCH_SPEC_MAX_K: usize = 4;
 pub const QWEN4_BATCH_SPEC_MAX_ROWS: usize = QWEN4_BATCH_SPEC_MAX_B * QWEN4_BATCH_SPEC_MAX_K;
+
+static NEXT_QWEN4_SLOT_UID: AtomicU64 = AtomicU64::new(1);
+static NEXT_QWEN4_EXEC_UID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_QWEN4_LOOP_FP: parking_lot::Mutex<Option<Qwen4LoopFingerprint>> =
+    parking_lot::Mutex::new(None);
 
 /// Per-request sampling parameters for GPU `barbatos_sample_topkp_f32`.
 /// When `temperature <= 0.0`, selects exact greedy argmax.
@@ -137,6 +147,47 @@ pub struct TopKLogitSummary {
     pub hidden_state: Option<Vec<f32>>,
 }
 
+/// Full loop-configuration fingerprint used to validate recurrent prefix/conv snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Qwen4LoopFingerprint {
+    pub loop_start: usize,
+    pub loop_end: usize,
+    pub passes: usize,
+    pub alpha_bits: u32,
+    pub adaptive_blend: bool,
+    pub v4_uid: u64,
+}
+
+impl Qwen4LoopFingerprint {
+    pub fn from_cfg(cfg: &Qwen4LoopConfig, passes: usize, v4_uid: u64) -> Self {
+        Self {
+            loop_start: cfg.loop_start,
+            loop_end: cfg.loop_end,
+            passes,
+            alpha_bits: cfg.alpha.to_bits(),
+            adaptive_blend: cfg.adaptive_blend,
+            v4_uid,
+        }
+    }
+}
+
+/// Complete Blackwell CUDA Graph cache key for Qwen4 decode / verify / batch kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Qwen4GraphConfigKey {
+    pub executor_uid: u64,
+    pub loop_start: usize,
+    pub loop_end: usize,
+    pub eff_passes: usize,
+    pub alpha_bits: u32,
+    pub adaptive_blend: bool,
+    pub adapter_uid: u64,
+    pub v4_cd_omega_bits: u32,
+    pub dflash2_uid: u64,
+    pub do_df2: bool,
+    pub tap_mode: u8,
+    pub tap_first_pass: bool,
+}
+
 /// Lightweight GPU recurrent snapshot (`gdn_ssm` + `gdn_conv` + `ple_conv_hist`, ~88 MiB)
 /// at a 4-token-aligned prefix boundary (e.g. end of system prompt). QSA KV caches (`qsa_k/v/idx_k_blk`)
 /// are append-only in place inside the same slot, so restoring this snapshot + rewinding `slot.pos`
@@ -145,6 +196,7 @@ pub struct Qwen4RecurrentSnap {
     pub tokens: Vec<u32>,
     pub pos: usize,
     pub passes: usize,
+    pub loop_fp: Qwen4LoopFingerprint,
     pub ple_prev_tokens: [u32; 2],
     pub gdn_ssm: Vec<DeviceBuf>,
     pub gdn_conv: Vec<DeviceBuf>,
@@ -153,10 +205,13 @@ pub struct Qwen4RecurrentSnap {
 
 /// Per-slot persistent recurrent + QSA KV state for Qwen4-35B-A3B.
 pub struct Qwen4SlotStateGpu {
+    pub slot_uid: u64,
     pub max_ctx: usize,
     pub pos: usize,
     /// Maximum loop passes (`1..=3`) this slot's GDN & QSA buffers were allocated for.
     pub max_passes: usize,
+    /// Last loop-config fingerprint executed on this slot (for exact recurrent snapshot validation).
+    pub last_loop_fp: Qwen4LoopFingerprint,
     /// 54 linear visits (30 base + 24 looped): `ssm_state[32 * 128 * 128]` F32 (2 MiB/visit)
     pub gdn_ssm: Vec<DeviceBuf>,
     /// 54 linear visits: `conv_state[8192 * 3]` F32 (96 KiB/visit)
@@ -182,12 +237,10 @@ pub struct Qwen4SlotStateGpu {
     pub prefix_snap: Option<Qwen4RecurrentSnap>,
     /// Lazily allocated rolling full-conversation prefix snapshot (4-aligned end of last prompt)
     pub conv_snap: Option<Qwen4RecurrentSnap>,
-    /// Cached Blackwell CUDA Graphs for single-token decode: keyed by
-    /// `(loop_start, loop_end, passes, alpha_bits, adaptive_blend, has_v4, v4_cd_omega_bits, topk_k)`
-    pub decode_graphs: std::collections::HashMap<(usize, usize, usize, u32, bool, bool, u32, usize), CudaGraphExec>,
-    /// Cached Blackwell CUDA Graphs for multi-row speculative verify (`rows = 2..=8`): keyed by
-    /// `(loop_start, loop_end, passes, alpha_bits, adaptive_blend, has_v4, v4_cd_omega_bits, rows)`
-    pub verify_graphs: std::collections::HashMap<(usize, usize, usize, u32, bool, bool, u32, usize), CudaGraphExec>,
+    /// Cached Blackwell CUDA Graphs for single-token decode: keyed by `(cfg_key, slot_uid, topk_k)`
+    pub decode_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, u64, usize), CudaGraphExec>,
+    /// Cached Blackwell CUDA Graphs for multi-row speculative verify (`rows = 2..=8`): keyed by `(cfg_key, slot_uid, rows)`
+    pub verify_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, u64, usize), CudaGraphExec>,
     pub graph_captures: u64,
     pub graph_replays: u64,
     /// Lazily allocated 5-layer FP16 sliding-window KV ring (~20 MiB) for Qwen4 DFlash2 drafter.
@@ -210,7 +263,20 @@ impl Qwen4SlotStateGpu {
     ) -> Result<Self> {
         let g = &w.geometry;
         let max_passes = max_passes.clamp(1, 3);
-        let max_ctx_aligned = ((max_ctx + 3) / 4) * 4;
+        if max_ctx == 0 {
+            bail!("Qwen4SlotStateGpu max_ctx must be > 0");
+        }
+        let max_ctx_aligned = max_ctx
+            .checked_add(3)
+            .ok_or_else(|| anyhow::anyhow!("Qwen4SlotStateGpu max_ctx={max_ctx} overflow"))?
+            / 4
+            * 4;
+        let max_supported_ctx = QWEN4_QSA_MAX_IDX_BLOCKS * 4;
+        if max_ctx_aligned > max_supported_ctx {
+            bail!(
+                "Qwen4SlotStateGpu max_ctx={max_ctx} (aligned {max_ctx_aligned}) exceeds QSA_MAX_IDX_BLOCKS limit ({max_supported_ctx})"
+            );
+        }
         let (_, base_lin, base_full) = barbatos_loader::Qwen4ModelGeometry::build_visits(
             g.n_layers,
             g.loop_start,
@@ -281,10 +347,18 @@ impl Qwen4SlotStateGpu {
         ple_conv_hist.zero_async(stream)?;
         stream.sync()?;
 
+        let default_loop_cfg = Qwen4LoopConfig::from_weights(w);
+        let init_fp = Qwen4LoopFingerprint::from_cfg(
+            &default_loop_cfg,
+            default_loop_cfg.passes.clamp(1, max_passes),
+            0,
+        );
         Ok(Self {
+            slot_uid: NEXT_QWEN4_SLOT_UID.fetch_add(1, Ordering::Relaxed),
             max_ctx: max_ctx_aligned,
             pos: 0,
             max_passes,
+            last_loop_fp: init_fp,
             gdn_ssm,
             gdn_conv,
             gdn_ssm_ptrs,
@@ -325,6 +399,7 @@ impl Qwen4SlotStateGpu {
         }
         if let Some(ref mut df2) = self.dflash2 {
             df2.reset();
+            df2.invalidate_snaps();
         }
         for b in &mut self.gdn_ssm {
             b.zero_async(stream)?;
@@ -337,6 +412,7 @@ impl Qwen4SlotStateGpu {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn save_snap_into(
         target: &mut Option<Qwen4RecurrentSnap>,
         pos: usize,
@@ -346,7 +422,8 @@ impl Qwen4SlotStateGpu {
         ple_conv_hist: &DeviceBuf,
         dflash2: &mut Option<Qwen4Dflash2SlotState>,
         tokens: &[u32],
-        passes: usize,
+        loop_fp: Qwen4LoopFingerprint,
+        is_conv: bool,
         stream: &CudaStream,
     ) -> Result<()> {
         if pos == 0 || (pos & 3) != 0 || tokens.len() != pos {
@@ -365,7 +442,8 @@ impl Qwen4SlotStateGpu {
             *target = Some(Qwen4RecurrentSnap {
                 tokens: Vec::new(),
                 pos: 0,
-                passes,
+                passes: loop_fp.passes,
+                loop_fp,
                 ple_prev_tokens,
                 gdn_ssm: dst_ssm,
                 gdn_conv: dst_conv,
@@ -390,17 +468,40 @@ impl Qwen4SlotStateGpu {
         })?;
         snap.tokens = tokens.to_vec();
         snap.pos = pos;
-        snap.passes = passes;
+        snap.passes = loop_fp.passes;
+        snap.loop_fp = loop_fp;
         snap.ple_prev_tokens = ple_prev_tokens;
         if let Some(ref mut df2) = dflash2 {
-            df2.save_prefix_snap(pos, stream)?;
+            if is_conv {
+                df2.save_conv_snap(pos, stream)?;
+            } else {
+                df2.save_prefix_snap(pos, stream)?;
+            }
         }
         Ok(())
+    }
+
+    fn resolved_restore_loop_fp(&self, passes: usize) -> Qwen4LoopFingerprint {
+        let mut fp = ACTIVE_QWEN4_LOOP_FP.lock().unwrap_or(self.last_loop_fp);
+        fp.passes = passes;
+        fp
     }
 
     /// Snapshot current GDN + PLE recurrent state at `self.pos` into the system-prompt anchor
     /// (must be a multiple of 4 so QSA 4-token compressed indexer blocks `[0..pos/4)` are complete).
     pub fn save_prefix_snap(&mut self, tokens: &[u32], passes: usize, stream: &CudaStream) -> Result<()> {
+        let mut fp = self.last_loop_fp;
+        fp.passes = passes;
+        self.save_prefix_snap_with_fp(tokens, fp, stream)
+    }
+
+    /// Snapshot current GDN + PLE recurrent state into the system-prompt anchor with an explicit loop fingerprint.
+    pub fn save_prefix_snap_with_fp(
+        &mut self,
+        tokens: &[u32],
+        loop_fp: Qwen4LoopFingerprint,
+        stream: &CudaStream,
+    ) -> Result<()> {
         Self::save_snap_into(
             &mut self.prefix_snap,
             self.pos,
@@ -410,7 +511,8 @@ impl Qwen4SlotStateGpu {
             &self.ple_conv_hist,
             &mut self.dflash2,
             tokens,
-            passes,
+            loop_fp,
+            false,
             stream,
         )
     }
@@ -418,6 +520,18 @@ impl Qwen4SlotStateGpu {
     /// Snapshot current GDN + PLE recurrent state at `self.pos` into the rolling multi-turn
     /// conversation prefix checkpoint (must be a multiple of 4).
     pub fn save_conv_snap(&mut self, tokens: &[u32], passes: usize, stream: &CudaStream) -> Result<()> {
+        let mut fp = self.last_loop_fp;
+        fp.passes = passes;
+        self.save_conv_snap_with_fp(tokens, fp, stream)
+    }
+
+    /// Snapshot current GDN + PLE recurrent state into the rolling conversation checkpoint with an explicit loop fingerprint.
+    pub fn save_conv_snap_with_fp(
+        &mut self,
+        tokens: &[u32],
+        loop_fp: Qwen4LoopFingerprint,
+        stream: &CudaStream,
+    ) -> Result<()> {
         Self::save_snap_into(
             &mut self.conv_snap,
             self.pos,
@@ -427,7 +541,8 @@ impl Qwen4SlotStateGpu {
             &self.ple_conv_hist,
             &mut self.dflash2,
             tokens,
-            passes,
+            loop_fp,
+            true,
             stream,
         )
     }
@@ -441,11 +556,23 @@ impl Qwen4SlotStateGpu {
         passes: usize,
         stream: &CudaStream,
     ) -> Result<Option<usize>> {
+        let fp = self.resolved_restore_loop_fp(passes);
+        self.try_restore_prefix_snap_with_fp(prompt_ids, fp, stream)
+    }
+
+    /// Restore recurrent state using an explicit full loop-configuration fingerprint.
+    pub fn try_restore_prefix_snap_with_fp(
+        &mut self,
+        prompt_ids: &[u32],
+        loop_fp: Qwen4LoopFingerprint,
+        stream: &CudaStream,
+    ) -> Result<Option<usize>> {
         let matches = |opt: &Option<Qwen4RecurrentSnap>| -> usize {
             match opt {
                 Some(snap)
                     if snap.pos > 0
-                        && snap.passes == passes
+                        && snap.passes == loop_fp.passes
+                        && snap.loop_fp == loop_fp
                         && prompt_ids.len() > snap.pos
                         && prompt_ids[..snap.pos] == snap.tokens[..] =>
                 {
@@ -468,6 +595,9 @@ impl Qwen4SlotStateGpu {
                 cs.pos = 0;
                 cs.tokens.clear();
             }
+            if let Some(ref mut df2) = self.dflash2 {
+                df2.invalidate_conv_snap();
+            }
         }
         let snap = if use_conv {
             self.conv_snap.as_ref().unwrap()
@@ -489,10 +619,22 @@ impl Qwen4SlotStateGpu {
                 st,
             )
         })?;
+        let restored_ple_prev = snap.ple_prev_tokens;
+        let restored_tokens = snap.tokens.clone();
+        let restored_passes = snap.passes;
+        let restored_fp = snap.loop_fp;
         self.pos = chosen_pos;
-        self.ple_prev_tokens = snap.ple_prev_tokens;
+        self.ple_prev_tokens = restored_ple_prev;
+        self.prefix_tokens = restored_tokens;
+        self.prefix_passes = restored_passes;
+        self.last_loop_fp = restored_fp;
         if let Some(ref mut df2) = self.dflash2 {
-            if !df2.restore_prefix_snap(chosen_pos, stream)? {
+            let ok = if use_conv {
+                df2.restore_conv_snap(chosen_pos, stream)?
+            } else {
+                df2.restore_prefix_snap(chosen_pos, stream)?
+            };
+            if !ok {
                 df2.reset();
             }
         }
@@ -800,6 +942,7 @@ impl Qwen4SpecSnapBuf {
 }
 
 pub struct Qwen4Executor {
+    executor_uid: u64,
     pub weights: Arc<Qwen4Weights>,
     pub stream: CudaStream,
     scratch: Qwen4Scratch,
@@ -814,17 +957,97 @@ pub struct Qwen4Executor {
     spec_snap: Option<Qwen4SpecSnapBuf>,
     /// Multi-lane Batched DFlash2 verify/commit scratch (~95.5 MiB).
     batch_spec: Option<Qwen4BatchSpecBuf>,
+    /// Ownership & bounds tracking for `rollback_to_verify_step` safety.
+    last_spec_slot_uid: Option<u64>,
+    last_spec_verify_rows: usize,
+    last_spec_was_batch: bool,
     /// Reusable host buffer for block-verify PLE gather (zero heap alloc per verify step).
     ple_verify_host: Vec<f32>,
-    /// Cached Blackwell CUDA Graphs for continuous-batching `B=2..=6` 1-tok decode steps keyed by `(passes, slot_ptrs)`!
-    batch_graphs: std::collections::HashMap<(usize, Vec<u64>), CudaGraphExec>,
-    /// Cached Blackwell CUDA Graphs for Batched DFlash2 verify (`B=2..=6, K=2..=4`) keyed by `(passes, k_steps, slot_ptrs)`!
-    batch_spec_graphs: std::collections::HashMap<(usize, usize, Vec<u64>), CudaGraphExec>,
+    /// Cached Blackwell CUDA Graphs for continuous-batching `B=2..=6` 1-tok decode steps keyed by `(cfg_key, slot_uids)`!
+    batch_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, Vec<u64>), CudaGraphExec>,
+    /// Cached Blackwell CUDA Graphs for Batched DFlash2 verify (`B=2..=6, K=2..=4`) keyed by `(cfg_key, k_steps, slot_uids)`!
+    batch_spec_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, usize, Vec<u64>), CudaGraphExec>,
 }
 
 impl Qwen4Executor {
     pub fn new(weights: Arc<Qwen4Weights>) -> Result<Self> {
         Self::new_with_max_passes(weights, 3)
+    }
+
+    #[inline]
+    fn effective_passes(&self) -> usize {
+        self.loop_cfg.passes.clamp(1, self.max_passes.max(1))
+    }
+
+    pub fn loop_fingerprint(&self) -> Qwen4LoopFingerprint {
+        let v4_uid = self.loop_v4.as_ref().map(|a| a.adapter_uid).unwrap_or(0);
+        Qwen4LoopFingerprint::from_cfg(&self.loop_cfg, self.effective_passes(), v4_uid)
+    }
+
+    fn graph_config_key(&self, do_df2: bool) -> Qwen4GraphConfigKey {
+        let eff_passes = self.effective_passes();
+        let (adapter_uid, v4_cd_omega_bits) = self
+            .loop_v4
+            .as_ref()
+            .map(|a| (a.adapter_uid, a.loop_cd_omega.to_bits()))
+            .unwrap_or((0, 0));
+        let (dflash2_uid, tap_mode, tap_first_pass) = self
+            .dflash2
+            .as_ref()
+            .map(|df| {
+                let tm = match df.tap_mode {
+                    Qwen4TapMode::NextAttnHc => 1u8,
+                    Qwen4TapMode::OutputHc => 2u8,
+                    Qwen4TapMode::HcMean => 3u8,
+                };
+                (df.dflash2_uid, tm, df.tap_first_pass)
+            })
+            .unwrap_or((0, 0, false));
+        Qwen4GraphConfigKey {
+            executor_uid: self.executor_uid,
+            loop_start: self.loop_cfg.loop_start,
+            loop_end: self.loop_cfg.loop_end,
+            eff_passes,
+            alpha_bits: self.loop_cfg.alpha.to_bits(),
+            adaptive_blend: self.loop_cfg.adaptive_blend,
+            adapter_uid,
+            v4_cd_omega_bits,
+            dflash2_uid,
+            do_df2,
+            tap_mode,
+            tap_first_pass,
+        }
+    }
+
+    fn validate_tokens(&self, tokens: &[u32], allow_empty: bool) -> Result<()> {
+        if !allow_empty && tokens.is_empty() {
+            bail!("Qwen4Executor: empty token slice");
+        }
+        let n_vocab = self.weights.geometry.n_vocab;
+        for (i, &t) in tokens.iter().enumerate() {
+            if (t as usize) >= n_vocab {
+                bail!(
+                    "Qwen4Executor: token[{i}]={t} out of bounds (n_vocab={n_vocab})"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn ple_layer_idx(&self) -> Result<Option<usize>> {
+        match self.weights.geometry.ple {
+            Some(ref ple_spec) => {
+                if ple_spec.layer_idx >= self.weights.layers.len() {
+                    bail!(
+                        "Qwen4 PLE layer_idx={} >= layers.len()={}",
+                        ple_spec.layer_idx,
+                        self.weights.layers.len()
+                    );
+                }
+                Ok(Some(ple_spec.layer_idx))
+            }
+            None => Ok(None),
+        }
     }
 
     pub fn new_with_max_passes(weights: Arc<Qwen4Weights>, max_passes: usize) -> Result<Self> {
@@ -845,9 +1068,27 @@ impl Qwen4Executor {
                             adp.max_mixer_rank
                         );
                     }
+                    if adp.hc_count != weights.geometry.hc_count
+                        || adp.hidden_size != weights.geometry.n_embd
+                    {
+                        bail!(
+                            "v4 loop adapter geometry ({}x{}) != model geometry ({}x{})",
+                            adp.hc_count,
+                            adp.hidden_size,
+                            weights.geometry.hc_count,
+                            weights.geometry.n_embd
+                        );
+                    }
+                    if adp.core_end > weights.geometry.n_layers {
+                        bail!(
+                            "v4 loop adapter core_end={} > model n_layers={}",
+                            adp.core_end,
+                            weights.geometry.n_layers
+                        );
+                    }
                     loop_cfg.loop_start = adp.core_start;
                     loop_cfg.loop_end = adp.core_end;
-                    loop_cfg.passes = adp.num_passes.min(max_passes);
+                    loop_cfg.passes = adp.num_passes.clamp(1, max_passes);
                     loop_cfg.alpha = 1.0;
                     loop_v4 = Some(adp);
                 }
@@ -862,6 +1103,7 @@ impl Qwen4Executor {
             loop_cfg.passes = loop_cfg.passes.clamp(1, max_passes);
         }
         let mut exec = Self {
+            executor_uid: NEXT_QWEN4_EXEC_UID.fetch_add(1, Ordering::Relaxed),
             weights,
             stream,
             scratch,
@@ -871,10 +1113,14 @@ impl Qwen4Executor {
             dflash2: None,
             spec_snap: None,
             batch_spec: None,
+            last_spec_slot_uid: None,
+            last_spec_verify_rows: 0,
+            last_spec_was_batch: false,
             ple_verify_host: Vec::new(),
             batch_graphs: std::collections::HashMap::new(),
             batch_spec_graphs: std::collections::HashMap::new(),
         };
+        *ACTIVE_QWEN4_LOOP_FP.lock() = Some(exec.loop_fingerprint());
         if let Ok(df_path) = std::env::var("BARBATOS_QWEN4_DFLASH2") {
             let trimmed = df_path.trim();
             if !trimmed.is_empty() {
@@ -896,11 +1142,16 @@ impl Qwen4Executor {
             self.batch_spec = Some(Qwen4BatchSpecBuf::alloc(&self.weights, self.max_passes)?);
         }
         self.dflash2 = Some(rt);
+        self.batch_graphs.clear();
+        self.batch_spec_graphs.clear();
         Ok(vram)
     }
 
     /// Attach a loaded Open-Channel `v4` pure-recurrence loop adapter and update `loop_cfg` to match.
     pub fn set_loop_v4_adapter(&mut self, adapter: Arc<Qwen4LoopAdapterV4>) -> Result<()> {
+        if self.max_passes < 1 {
+            bail!("executor max_passes={} must be >= 1", self.max_passes);
+        }
         if adapter.entry_rank > 256 || adapter.max_mixer_rank > 256 {
             bail!(
                 "v4 loop adapter rank ({} / {}) exceeds hc_z scratch capacity 256",
@@ -919,15 +1170,25 @@ impl Qwen4Executor {
                 self.weights.geometry.n_embd
             );
         }
+        if adapter.core_end > self.weights.geometry.n_layers {
+            bail!(
+                "v4 loop adapter core_end={} > model n_layers={}",
+                adapter.core_end,
+                self.weights.geometry.n_layers
+            );
+        }
         self.loop_cfg.loop_start = adapter.core_start;
         self.loop_cfg.loop_end = adapter.core_end;
         self.loop_cfg.passes = std::env::var("BARBATOS_QWEN4_DEFAULT_PASSES")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|p| p.clamp(1, 3))
-            .unwrap_or(adapter.num_passes);
+            .unwrap_or(adapter.num_passes)
+            .clamp(1, self.max_passes);
         self.loop_cfg.alpha = 1.0;
         self.loop_v4 = Some(adapter);
+        self.batch_graphs.clear();
+        self.batch_spec_graphs.clear();
+        *ACTIVE_QWEN4_LOOP_FP.lock() = Some(self.loop_fingerprint());
         Ok(())
     }
 
@@ -1227,6 +1488,11 @@ impl Qwen4Executor {
         compute_last_logits: bool,
         capture_dflash_taps: bool,
     ) -> Result<()> {
+        self.validate_tokens(tokens, true)?;
+        if !tokens.is_empty() && self.last_spec_slot_uid == Some(slot.slot_uid) {
+            self.last_spec_slot_uid = None;
+            self.last_spec_verify_rows = 0;
+        }
         let pos0 = slot.pos;
         let do_df2 = capture_dflash_taps && self.dflash2.is_some();
         self.forward_chunk_inner(
@@ -1272,13 +1538,19 @@ impl Qwen4Executor {
         if rows > QWEN4_MAX_EXEC_ROWS {
             bail!("chunk rows {rows} > QWEN4_MAX_EXEC_ROWS {QWEN4_MAX_EXEC_ROWS}");
         }
+        self.validate_tokens(tokens, false)?;
+        let max_supported_ctx = QWEN4_QSA_MAX_IDX_BLOCKS * 4;
         let is_batch = matches!(target, Qwen4SlotTarget::Batch(_));
         let is_batch_spec = matches!(target, Qwen4SlotTarget::BatchSpec { .. });
         let pos_start: i32 = match &target {
             Qwen4SlotTarget::Single(slot) => {
-                if slot.pos + rows > slot.max_ctx {
+                let end = slot
+                    .pos
+                    .checked_add(rows)
+                    .ok_or_else(|| anyhow::anyhow!("Qwen4SlotStateGpu pos overflow"))?;
+                if end > slot.max_ctx || end > max_supported_ctx {
                     bail!(
-                        "Qwen4SlotStateGpu context overflow in prefill: pos={} + rows={} > max_ctx={}",
+                        "Qwen4SlotStateGpu context overflow in prefill: pos={} + rows={} > max_ctx={} (limit={max_supported_ctx})",
                         slot.pos,
                         rows,
                         slot.max_ctx
@@ -1291,9 +1563,13 @@ impl Qwen4Executor {
                     bail!("Qwen4 batch size mismatch: slots={} tokens={} (max={QDF2_BLOCK})", slots.len(), rows);
                 }
                 for (bi, s) in slots.iter().enumerate() {
-                    if s.pos + 1 > s.max_ctx {
+                    let end = s
+                        .pos
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("Qwen4SlotStateGpu[batch {bi}] pos overflow"))?;
+                    if end > s.max_ctx || end > max_supported_ctx {
                         bail!(
-                            "Qwen4SlotStateGpu[batch {bi}] context overflow: pos={} + 1 > max_ctx={}",
+                            "Qwen4SlotStateGpu[batch {bi}] context overflow: pos={} + 1 > max_ctx={} (limit={max_supported_ctx})",
                             s.pos,
                             s.max_ctx
                         );
@@ -1315,9 +1591,13 @@ impl Qwen4Executor {
                     );
                 }
                 for (bi, s) in slots.iter().enumerate() {
-                    if s.pos + k > s.max_ctx {
+                    let end = s
+                        .pos
+                        .checked_add(k)
+                        .ok_or_else(|| anyhow::anyhow!("Qwen4SlotStateGpu[batch-spec {bi}] pos overflow"))?;
+                    if end > s.max_ctx || end > max_supported_ctx {
                         bail!(
-                            "Qwen4SlotStateGpu[batch-spec {bi}] context overflow: pos={} + k={k} > max_ctx={}",
+                            "Qwen4SlotStateGpu[batch-spec {bi}] context overflow: pos={} + k={k} > max_ctx={} (limit={max_supported_ctx})",
                             s.pos,
                             s.max_ctx
                         );
@@ -1326,8 +1606,27 @@ impl Qwen4Executor {
                 0
             }
         };
-        if self.loop_cfg.passes > 1 && self.loop_cfg.loop_start <= 1 {
-            bail!("Invalid Qwen4 loop_start={} (must be > 1 so PLE layer 1 is outside loop)", self.loop_cfg.loop_start);
+        let eff_passes = self.effective_passes();
+        let ple_layer_idx = self.ple_layer_idx()?;
+        if eff_passes > 1 {
+            if let Some(ple_idx) = ple_layer_idx {
+                if self.loop_cfg.loop_start <= ple_idx {
+                    bail!(
+                        "Invalid Qwen4 loop_start={} (must be > PLE layer_idx={ple_idx} so PLE layer is outside loop)",
+                        self.loop_cfg.loop_start
+                    );
+                }
+            }
+        }
+        let cur_fp = self.loop_fingerprint();
+        *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
+        match &mut target {
+            Qwen4SlotTarget::Single(slot) => slot.last_loop_fp = cur_fp,
+            Qwen4SlotTarget::Batch(slots) | Qwen4SlotTarget::BatchSpec { slots, .. } => {
+                for s in slots.iter_mut() {
+                    s.last_loop_fp = cur_fp;
+                }
+            }
         }
         let g = self.weights.geometry.clone();
         let st = self.stream.raw();
@@ -1337,7 +1636,6 @@ impl Qwen4Executor {
         let rows_i = rows as i32;
 
         // Build active visit schedule from runtime `loop_cfg` (clamped to executor/slot capacity)
-        let eff_passes = self.loop_cfg.passes.clamp(1, self.max_passes);
         let (visits, n_lin_visits, n_full_visits) = barbatos_loader::Qwen4ModelGeometry::build_visits(
             g.n_layers,
             self.loop_cfg.loop_start,
@@ -1347,7 +1645,10 @@ impl Qwen4Executor {
         );
         match &target {
             Qwen4SlotTarget::Single(slot) => {
-                if n_lin_visits > slot.gdn_ssm.len() || n_full_visits > slot.qsa_k.len() {
+                if n_lin_visits > slot.gdn_ssm.len()
+                    || n_lin_visits > slot.gdn_conv.len()
+                    || n_full_visits > slot.qsa_k.len()
+                {
                     bail!(
                         "Qwen4SlotStateGpu capacity exceeded (passes={eff_passes}: need {n_lin_visits} lin / {n_full_visits} full, allocated {} / {})",
                         slot.gdn_ssm.len(),
@@ -1357,7 +1658,10 @@ impl Qwen4Executor {
             }
             Qwen4SlotTarget::Batch(slots) | Qwen4SlotTarget::BatchSpec { slots, .. } => {
                 for (bi, s) in slots.iter().enumerate() {
-                    if n_lin_visits > s.gdn_ssm.len() || n_full_visits > s.qsa_k.len() {
+                    if n_lin_visits > s.gdn_ssm.len()
+                        || n_lin_visits > s.gdn_conv.len()
+                        || n_full_visits > s.qsa_k.len()
+                    {
                         bail!(
                             "Qwen4SlotStateGpu[batch {bi}] capacity exceeded (passes={eff_passes}: need {n_lin_visits} lin / {n_full_visits} full, allocated {} / {})",
                             s.gdn_ssm.len(),
@@ -1389,9 +1693,19 @@ impl Qwen4Executor {
                         ptrs_h.push(s.gdn_ssm[lin_idx].as_ptr() as u64);
                     }
                 }
+                let ptrs_bytes = ptrs_h
+                    .len()
+                    .checked_mul(8)
+                    .ok_or_else(|| anyhow::anyhow!("batch_gdn_ptrs size overflow"))?;
+                if ptrs_bytes > self.scratch.batch_gdn_ptrs.bytes() {
+                    bail!(
+                        "batch_gdn_ptrs overflow: need {ptrs_bytes} B > scratch {} B (n_lin={n_lin_visits}, B={b_len})",
+                        self.scratch.batch_gdn_ptrs.bytes()
+                    );
+                }
                 unsafe {
                     self.scratch.batch_gdn_ptrs.copy_from_host_async(
-                        std::slice::from_raw_parts(ptrs_h.as_ptr() as *const u8, ptrs_h.len() * 8),
+                        std::slice::from_raw_parts(ptrs_h.as_ptr() as *const u8, ptrs_bytes),
                         &self.stream,
                     )?;
                 }
@@ -1402,7 +1716,7 @@ impl Qwen4Executor {
         let mut ple_inline: Option<Vec<f32>> = None;
         let ple_handle = if ple_preloaded {
             None
-        } else if let Some(ref ple_w) = self.weights.layers[1].ple {
+        } else if let Some(ple_w) = ple_layer_idx.and_then(|idx| self.weights.layers[idx].ple.as_ref()) {
             let row_ids = match &mut target {
                 Qwen4SlotTarget::Single(slot) => {
                     compute_ple_row_ids(tokens, &mut slot.ple_prev_tokens, slot.eos_token_id, ple_w)
@@ -1484,15 +1798,16 @@ impl Qwen4Executor {
             (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut prof_t0 = std::time::Instant::now();
         if prof {
-            let _ = self.stream.sync();
+            self.stream.sync()?;
             prof_t0 = std::time::Instant::now();
         }
-        let prof_lap = |acc: &mut f64, t0: &mut std::time::Instant, stream: &CudaStream| {
+        let prof_lap = |acc: &mut f64, t0: &mut std::time::Instant, stream: &CudaStream| -> Result<()> {
             if prof {
-                let _ = stream.sync();
+                stream.sync()?;
                 *acc += t0.elapsed().as_secs_f64() * 1000.0;
                 *t0 = std::time::Instant::now();
             }
+            Ok(())
         };
 
         let df2_tap_info: Option<([usize; 5], Qwen4TapMode, bool)> = if capture_dflash_taps {
@@ -1503,7 +1818,7 @@ impl Qwen4Executor {
             None
         };
         let should_tap_visit = |layer: usize, pass: usize, tap_first: bool| -> bool {
-            let in_loop = self.loop_cfg.passes > 1
+            let in_loop = eff_passes > 1
                 && layer >= self.loop_cfg.loop_start
                 && layer < self.loop_cfg.loop_end;
             if !in_loop {
@@ -1511,7 +1826,7 @@ impl Qwen4Executor {
             } else if tap_first {
                 pass == 0
             } else {
-                pass + 1 == self.loop_cfg.passes
+                pass + 1 == eff_passes
             }
         };
 
@@ -1520,7 +1835,7 @@ impl Qwen4Executor {
             let l = v.layer;
 
             // Open-Channel v4 pure-recurrence pre-layer hooks (HCWorkspaceEntry at core_start & HCCrossPassMixer)
-            if self.loop_cfg.passes > 1 {
+            if eff_passes > 1 {
                 if let Some(ref v4) = self.loop_v4 {
                     let n_bytes = rows * (hc_dim as usize) * 4;
                     if v.pass == 0 && l == v4.core_start {
@@ -1644,7 +1959,7 @@ impl Qwen4Executor {
                     }
                 }
             }
-            prof_lap(&mut t_v4, &mut prof_t0, &self.stream);
+            prof_lap(&mut t_v4, &mut prof_t0, &self.stream)?;
 
             let lw = &self.weights.layers[l];
 
@@ -1830,7 +2145,7 @@ impl Qwen4Executor {
                         }
                     }
                 }
-                prof_lap(&mut t_ple, &mut prof_t0, &self.stream);
+                prof_lap(&mut t_ple, &mut prof_t0, &self.stream)?;
             }
 
             // ---- Attention / GDN Branch ----
@@ -1970,7 +2285,7 @@ impl Qwen4Executor {
                     })?;
                 }
             }
-            prof_lap(&mut t_hc, &mut prof_t0, &self.stream);
+            prof_lap(&mut t_hc, &mut prof_t0, &self.stream)?;
             let lw = &self.weights.layers[l];
             match &lw.mixer {
                 Qwen4MixerWeights::Gdn(gdn) => {
@@ -2014,7 +2329,7 @@ impl Qwen4Executor {
                             st,
                         )
                     })?;
-                    prof_lap(&mut t_gdn_proj, &mut prof_t0, &self.stream);
+                    prof_lap(&mut t_gdn_proj, &mut prof_t0, &self.stream)?;
                     match &mut target {
                         Qwen4SlotTarget::Single(slot) => {
                             if capture_spec_snaps && rows > 1 && self.spec_snap.is_some() {
@@ -2187,7 +2502,7 @@ impl Qwen4Executor {
                                 st,
                             )
                         })?;
-                        prof_lap(&mut t_gdn_rec, &mut prof_t0, &self.stream);
+                        prof_lap(&mut t_gdn_rec, &mut prof_t0, &self.stream)?;
                     } else {
                         check(unsafe {
                             ffi::barbatos_qwen4_gdn_norm_gate_f32(
@@ -2201,7 +2516,7 @@ impl Qwen4Executor {
                                 st,
                             )
                         })?;
-                        prof_lap(&mut t_gdn_rec, &mut prof_t0, &self.stream);
+                        prof_lap(&mut t_gdn_rec, &mut prof_t0, &self.stream)?;
                         check(unsafe {
                             ffi::barbatos_quantize_q8_1_f32(
                                 self.scratch.gdn_out.as_ptr() as *const f32,
@@ -2223,7 +2538,7 @@ impl Qwen4Executor {
                             st,
                         )
                     })?;
-                    prof_lap(&mut t_gdn_proj, &mut prof_t0, &self.stream);
+                    prof_lap(&mut t_gdn_proj, &mut prof_t0, &self.stream)?;
                 }
                 Qwen4MixerWeights::Qsa(qsa) => {
                     let f_idx = v.full_visit_idx.unwrap();
@@ -2267,7 +2582,7 @@ impl Qwen4Executor {
                             st,
                         )
                     })?;
-                    prof_lap(&mut t_qsa_proj, &mut prof_t0, &self.stream);
+                    prof_lap(&mut t_qsa_proj, &mut prof_t0, &self.stream)?;
                     match &mut target {
                         Qwen4SlotTarget::Batch(slots) => {
                             let q_proj_stride = (q_dim as usize) * 2;
@@ -2330,7 +2645,7 @@ impl Qwen4Executor {
                                     )
                                 })?;
                             }
-                            prof_lap(&mut t_qsa_attn, &mut prof_t0, &self.stream);
+                            prof_lap(&mut t_qsa_attn, &mut prof_t0, &self.stream)?;
                         }
                         Qwen4SlotTarget::BatchSpec { slots, k_steps } => {
                             let k = *k_steps;
@@ -2413,7 +2728,7 @@ impl Qwen4Executor {
                                     )
                                 })?;
                             }
-                            prof_lap(&mut t_qsa_attn, &mut prof_t0, &self.stream);
+                            prof_lap(&mut t_qsa_attn, &mut prof_t0, &self.stream)?;
                         }
                         Qwen4SlotTarget::Single(slot) => if rows == 1 && g.head_dim == 256 && g.n_head == 16 && g.n_head_kv == 2 {
                         let dpos_ptr = if use_dpos {
@@ -2469,7 +2784,7 @@ impl Qwen4Executor {
                                 st,
                             )
                         })?;
-                        prof_lap(&mut t_qsa_attn, &mut prof_t0, &self.stream);
+                        prof_lap(&mut t_qsa_attn, &mut prof_t0, &self.stream)?;
                     } else {
                         if use_dpos {
                             let dpos_ptr = self.scratch.d_pos.as_ptr() as *const i32;
@@ -2575,7 +2890,7 @@ impl Qwen4Executor {
                                     )
                                 })?;
                             }
-                            prof_lap(&mut t_qsa_attn, &mut prof_t0, &self.stream);
+                            prof_lap(&mut t_qsa_attn, &mut prof_t0, &self.stream)?;
                         } else {
                             check(unsafe {
                                 ffi::barbatos_qwen4_qsa_q_prep_f32(
@@ -2648,7 +2963,7 @@ impl Qwen4Executor {
                                     st,
                                 )
                             })?;
-                            prof_lap(&mut t_qsa_attn, &mut prof_t0, &self.stream);
+                            prof_lap(&mut t_qsa_attn, &mut prof_t0, &self.stream)?;
                             check(unsafe {
                                 ffi::barbatos_quantize_q8_1_f32(
                                     self.scratch.qkv_silu.as_ptr() as *const f32,
@@ -2672,7 +2987,7 @@ impl Qwen4Executor {
                             st,
                         )
                     })?;
-                    prof_lap(&mut t_qsa_proj, &mut prof_t0, &self.stream);
+                    prof_lap(&mut t_qsa_proj, &mut prof_t0, &self.stream)?;
                 }
             }
             // ---- Fused post-attn HC inject-add + pre-FFN HC group RMSNorm/Q8_1 (rows = 1..=8)! ----
@@ -2814,7 +3129,7 @@ impl Qwen4Executor {
                 })?;
                 Self::run_hc_pre(&g, &mut self.scratch, &self.stream, &self.weights.layers[l].hc_ffn, rows_i, true, false)?;
             }
-            prof_lap(&mut t_hc, &mut prof_t0, &self.stream);
+            prof_lap(&mut t_hc, &mut prof_t0, &self.stream)?;
             let lw = &self.weights.layers[l];
             // Router consumes FP32 activations directly (Pitfall #6!)
             check(unsafe {
@@ -2889,7 +3204,7 @@ impl Qwen4Executor {
                     )
                 })?;
             }
-            prof_lap(&mut t_moe_r, &mut prof_t0, &self.stream);
+            prof_lap(&mut t_moe_r, &mut prof_t0, &self.stream)?;
             // Shared expert: fused 2-launch 1-row SMEM path, fused 2-launch multi-row (2..=8) INT8 TC path,
             // or general multi-row INT8 TC path for large prefill batches!
             if rows == 1 && h_dim <= 2048 && g.n_ff_shared <= 1024 {
@@ -3009,7 +3324,7 @@ impl Qwen4Executor {
                     )
                 })?;
             }
-            prof_lap(&mut t_moe_s, &mut prof_t0, &self.stream);
+            prof_lap(&mut t_moe_s, &mut prof_t0, &self.stream)?;
             let post_layer_tap: Option<(usize, Qwen4TapMode)> = df2_tap_info.and_then(|(tids, mode, tfirst)| {
                 if mode != Qwen4TapMode::NextAttnHc && should_tap_visit(l, v.pass, tfirst) {
                     tids.iter().position(|&tid| tid == l).map(|ti| (ti, mode))
@@ -3017,7 +3332,7 @@ impl Qwen4Executor {
                     None
                 }
             });
-            let has_post_exit = (self.loop_cfg.passes > 1 && l + 1 == self.loop_cfg.loop_end)
+            let has_post_exit = (eff_passes > 1 && l + 1 == self.loop_cfg.loop_end)
                 || post_layer_tap.is_some();
             let next_norm_ptr: Option<*const f32> = if rows >= 1
                 && hc_c == 4
@@ -3028,7 +3343,7 @@ impl Qwen4Executor {
                 if vi + 1 < visits.len() {
                     let nv = &visits[vi + 1];
                     let nl = nv.layer;
-                    let has_v4_pre = self.loop_cfg.passes > 1
+                    let has_v4_pre = eff_passes > 1
                         && self.loop_v4.as_ref().map_or(false, |v4| {
                             nl == v4.core_start
                                 || (nv.pass >= 1 && v4.mixers.get(nl).and_then(|m| m.as_ref()).is_some())
@@ -3101,10 +3416,10 @@ impl Qwen4Executor {
                     )
                 })?;
             }
-            prof_lap(&mut t_hc, &mut prof_t0, &self.stream);
+            prof_lap(&mut t_hc, &mut prof_t0, &self.stream)?;
 
             // Post-core loop exit hook: Open-Channel v4 state handoff / LoopCD-Hidden OR legacy Gen-4/Gen-5 blend
-            if self.loop_cfg.passes > 1 && l + 1 == self.loop_cfg.loop_end {
+            if eff_passes > 1 && l + 1 == self.loop_cfg.loop_end {
                 let n_bytes = rows * (hc_dim as usize) * 4;
                 if let Some(ref v4) = self.loop_v4 {
                     if v.pass == 0 {
@@ -3126,7 +3441,7 @@ impl Qwen4Executor {
                                 st,
                             )
                         })?;
-                    } else if v.pass + 1 < self.loop_cfg.passes {
+                    } else if v.pass + 1 < eff_passes {
                         check(unsafe {
                             ffi::barbatos_cuda_memcpy_d2d_async(
                                 self.scratch.loop_s_prev.as_mut_ptr(),
@@ -3164,7 +3479,7 @@ impl Qwen4Executor {
                             st,
                         )
                     })?;
-                } else if v.pass + 1 == self.loop_cfg.passes && self.loop_cfg.alpha < 1.0 {
+                } else if v.pass + 1 == eff_passes && self.loop_cfg.alpha < 1.0 {
                     if self.loop_cfg.adaptive_blend {
                         check(unsafe {
                             ffi::barbatos_qwen4_loop_adaptive_blend_f32(
@@ -3191,7 +3506,7 @@ impl Qwen4Executor {
                     }
                 }
             }
-            prof_lap(&mut t_v4, &mut prof_t0, &self.stream);
+            prof_lap(&mut t_v4, &mut prof_t0, &self.stream)?;
 
             // Capture post-layer DFlash2 target hidden-state tap (`OutputHc` or `HcMean` modes)
             if let Some((ti, mode)) = post_layer_tap {
@@ -3415,7 +3730,7 @@ impl Qwen4Executor {
             } else {
                 Self::run_hc_pre(&g, &mut self.scratch, &self.stream, &self.weights.output_hc, rows_i, false, next_hc_normed)?;
             }
-            prof_lap(&mut t_hc, &mut prof_t0, &self.stream);
+            prof_lap(&mut t_hc, &mut prof_t0, &self.stream)?;
             let (vlogits_ptr, vargmax_ptr) = if is_batch_spec {
                 let bsnap = self.batch_spec.as_mut().unwrap();
                 (
@@ -3475,7 +3790,7 @@ impl Qwen4Executor {
                     st,
                 )
             })?;
-            prof_lap(&mut t_lm, &mut prof_t0, &self.stream);
+            prof_lap(&mut t_lm, &mut prof_t0, &self.stream)?;
         } else if compute_last_logits {
             // Collapse 4 HC streams via `output_hc` for ONLY the final token row (`rows - 1`) -> direct Q8_1!
             let out_q8_ready = hc_c == 4
@@ -3518,24 +3833,27 @@ impl Qwen4Executor {
                         st,
                     )
                 })?;
+                let last_branch_dst = unsafe {
+                    (self.scratch.branch_in.as_mut_ptr() as *mut f32).add((rows - 1) * g.n_embd)
+                };
                 check(unsafe {
                     ffi::barbatos_qwen4_hc_up_q8_mix_q8_1row_f32(
                         hc.up_q8_soa.as_ref().unwrap().as_ptr(),
                         self.scratch.hc_z.as_ptr() as *const f32,
                         self.scratch.h_norm.as_ptr() as *const f32,
-                        self.scratch.branch_in.as_mut_ptr() as *mut f32,
+                        last_branch_dst,
                         self.scratch.q8_act.as_mut_ptr(),
                         h_dim,
                         lr,
                         st,
                     )
                 })?;
-                self.scratch.branch_in.as_ptr() as *const f32
+                last_branch_dst as *const f32
             } else {
                 Self::run_hc_pre(&g, &mut self.scratch, &self.stream, &self.weights.output_hc, rows_i, false, false)?;
                 unsafe { (self.scratch.branch_in.as_ptr() as *const f32).add((rows - 1) * g.n_embd) }
             };
-            prof_lap(&mut t_hc, &mut prof_t0, &self.stream);
+            prof_lap(&mut t_hc, &mut prof_t0, &self.stream)?;
             // Compute logits for the final token row only (`rows - 1`)
             if let Some(ref out_q8) = self.weights.output_q8_soa {
                 if !out_q8_ready {
@@ -3573,7 +3891,7 @@ impl Qwen4Executor {
                     )
                 })?;
             }
-            prof_lap(&mut t_lm, &mut prof_t0, &self.stream);
+            prof_lap(&mut t_lm, &mut prof_t0, &self.stream)?;
             if let Some(k) = topk_in_stream {
                 check(unsafe {
                     ffi::barbatos_topk_logits_f32(
@@ -3610,11 +3928,26 @@ impl Qwen4Executor {
         k: usize,
     ) -> Result<TopKLogitSummary> {
         let k = k.clamp(1, 64);
-        if slot.pos + 1 > slot.max_ctx {
-            bail!("Qwen4SlotStateGpu context overflow: pos={} >= max_ctx={}", slot.pos, slot.max_ctx);
+        self.validate_tokens(&[token_id], false)?;
+        let max_supported_ctx = QWEN4_QSA_MAX_IDX_BLOCKS * 4;
+        let end = slot
+            .pos
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("Qwen4SlotStateGpu pos overflow"))?;
+        if end > slot.max_ctx || end > max_supported_ctx {
+            bail!(
+                "Qwen4SlotStateGpu context overflow: pos={} >= max_ctx={} (limit={max_supported_ctx})",
+                slot.pos,
+                slot.max_ctx
+            );
+        }
+        if self.last_spec_slot_uid == Some(slot.slot_uid) {
+            self.last_spec_slot_uid = None;
+            self.last_spec_verify_rows = 0;
         }
         // 1. Stage host-gathered PLE embedding (8 KiB) + token ID (4 B) + position (4 B) using zero-alloc stack buffers!
-        if let Some(ref ple_w) = self.weights.layers[1].ple {
+        let ple_idx = self.ple_layer_idx()?;
+        if let Some(ple_w) = ple_idx.and_then(|idx| self.weights.layers[idx].ple.as_ref()) {
             let row_ids = compute_ple_row_ids(&[token_id], &mut slot.ple_prev_tokens, slot.eos_token_id, ple_w);
             let mut ple_stack = [0.0f32; 16 * 128];
             let n_floats = row_ids.len() * 128;
@@ -3631,30 +3964,20 @@ impl Qwen4Executor {
         self.scratch.d_pos.copy_from_host_async(&pos_i32.to_le_bytes(), &self.stream)?;
 
         // 2. Capture once per full loop-config key per slot, then replay in 1 CUDA Graph launch!
-        let has_v4 = self.loop_v4.is_some();
-        let v4_cd_bits = self
-            .loop_v4
-            .as_ref()
-            .map(|a| a.loop_cd_omega.to_bits())
-            .unwrap_or(0);
-        let gkey = (
-            self.loop_cfg.loop_start,
-            self.loop_cfg.loop_end,
-            self.loop_cfg.passes,
-            self.loop_cfg.alpha.to_bits(),
-            self.loop_cfg.adaptive_blend,
-            has_v4,
-            v4_cd_bits,
-            k,
-        );
+        let eff_passes = self.effective_passes();
+        let cur_fp = self.loop_fingerprint();
+        *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
+        slot.last_loop_fp = cur_fp;
+        let gkey = (self.graph_config_key(false), slot.slot_uid, k);
         if let Some(graph) = slot.decode_graphs.get(&gkey) {
             graph.launch(&self.stream)?;
             slot.graph_replays += 1;
         } else {
             CudaGraphExec::begin_capture(&self.stream)?;
             let cap_res = self.forward_chunk_inner(Qwen4SlotTarget::Single(slot), &[token_id], true, true, true, Some(k), false, false);
-            let graph = CudaGraphExec::end_capture(&self.stream)?;
+            let graph = CudaGraphExec::end_capture(&self.stream);
             cap_res?;
+            let graph = graph?;
             graph.launch(&self.stream)?;
             slot.decode_graphs.insert(gkey, graph);
             slot.graph_captures += 1;
@@ -3667,6 +3990,10 @@ impl Qwen4Executor {
         let mut ent = [0.0f32; 1];
         let mut mar = [0.0f32; 1];
         let mut drift4 = [0.0f32; 4];
+        let has_drift = self.loop_v4.is_none()
+            && eff_passes > 1
+            && self.loop_cfg.adaptive_blend
+            && self.loop_cfg.alpha < 1.0;
         unsafe {
             self.scratch.topk_ids.copy_to_host_async(
                 std::slice::from_raw_parts_mut(ids_i32.as_mut_ptr() as *mut u8, k * 4),
@@ -3684,10 +4011,6 @@ impl Qwen4Executor {
                 std::slice::from_raw_parts_mut(mar.as_mut_ptr() as *mut u8, 4),
                 &self.stream,
             )?;
-            let has_drift = self.loop_v4.is_none()
-                && self.loop_cfg.passes > 1
-                && self.loop_cfg.adaptive_blend
-                && self.loop_cfg.alpha < 1.0;
             if has_drift {
                 self.scratch.loop_drift.copy_to_host_async(
                     std::slice::from_raw_parts_mut(drift4.as_mut_ptr() as *mut u8, 16),
@@ -3696,11 +4019,7 @@ impl Qwen4Executor {
             }
         }
         self.stream.sync()?;
-        let mean_drift = if self.loop_v4.is_none()
-            && self.loop_cfg.passes > 1
-            && self.loop_cfg.adaptive_blend
-            && self.loop_cfg.alpha < 1.0
-        {
+        let mean_drift = if has_drift {
             (drift4[0] + drift4[1] + drift4[2] + drift4[3]) * 0.25
         } else {
             0.0
@@ -3721,11 +4040,13 @@ impl Qwen4Executor {
         slot: &mut Qwen4SlotStateGpu,
         tokens: &[u32],
     ) -> Result<Vec<f32>> {
+        self.validate_tokens(tokens, false)?;
         let mut off = 0usize;
         while off < tokens.len() {
             let take = (tokens.len() - off).min(QWEN4_MAX_EXEC_ROWS);
             let is_last = off + take == tokens.len();
-            self.forward_chunk(slot, &tokens[off..off + take], is_last)?;
+            let capture_taps = (tokens.len() - (off + take)) < QDF2_RING_CAP;
+            self.forward_chunk_with_taps(slot, &tokens[off..off + take], is_last, capture_taps)?;
             off += take;
         }
         let n_vocab = self.weights.geometry.n_vocab;
@@ -3747,6 +4068,7 @@ impl Qwen4Executor {
         k: usize,
         capture_hidden: bool,
     ) -> Result<TopKLogitSummary> {
+        self.validate_tokens(tokens, false)?;
         let k = k.clamp(1, 64);
         static DISABLE_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static PREFILL_CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -3770,7 +4092,8 @@ impl Qwen4Executor {
         while off < tokens.len() {
             let take = (tokens.len() - off).min(chunk_cap);
             let is_last = off + take == tokens.len();
-            self.forward_chunk(slot, &tokens[off..off + take], is_last)?;
+            let capture_taps = (tokens.len() - (off + take)) < QDF2_RING_CAP;
+            self.forward_chunk_with_taps(slot, &tokens[off..off + take], is_last, capture_taps)?;
             last_rows = take;
             off += take;
         }
@@ -3827,8 +4150,9 @@ impl Qwen4Executor {
         } else {
             None
         };
+        let eff_passes = self.effective_passes();
         let mean_drift = if self.loop_v4.is_none()
-            && self.loop_cfg.passes > 1
+            && eff_passes > 1
             && self.loop_cfg.adaptive_blend
             && self.loop_cfg.alpha < 1.0
         {
@@ -3874,6 +4198,30 @@ impl Qwen4Executor {
         if keep_len == 0 || keep_len > QDF2_BLOCK {
             bail!("invalid commit/rollback keep_len={keep_len} (must be in 1..={QDF2_BLOCK})");
         }
+        if from_base {
+            if self.last_spec_was_batch {
+                bail!("rollback_to_verify_step rejected: last speculative step was BatchSpec");
+            }
+            if self.last_spec_slot_uid != Some(slot.slot_uid) {
+                bail!(
+                    "rollback_to_verify_step rejected: slot_uid={} != last_spec_slot_uid={:?}",
+                    slot.slot_uid,
+                    self.last_spec_slot_uid
+                );
+            }
+            if keep_len >= self.last_spec_verify_rows {
+                bail!(
+                    "rollback_to_verify_step invalid keep_len={keep_len} >= last_spec_verify_rows={}",
+                    self.last_spec_verify_rows
+                );
+            }
+        }
+        if rollback_conv_ple && keep_len >= QDF2_BLOCK {
+            bail!(
+                "commit_verify_step rollback_conv_ple requires keep_len={keep_len} < QDF2_BLOCK ({QDF2_BLOCK})"
+            );
+        }
+        let eff_passes = self.effective_passes();
         let Some(ref mut snap) = self.spec_snap else {
             bail!("commit_verify_step called without allocated spec_snap");
         };
@@ -3883,15 +4231,11 @@ impl Qwen4Executor {
             g.n_layers,
             self.loop_cfg.loop_start,
             self.loop_cfg.loop_end,
-            self.loop_cfg.passes,
+            eff_passes,
             &g.full_pattern,
         );
         let n_lin_active = n_lin.min(snap.n_lin_alloc);
-        let save_base_ptr = if from_base || keep_len > 1 {
-            snap.gdn_ssm_base.as_mut_ptr() as *mut f32
-        } else {
-            std::ptr::null_mut()
-        };
+        let save_base_ptr = snap.gdn_ssm_base.as_mut_ptr() as *mut f32;
         // 1. Single GPU launch replays 0..keep_len across ALL 54 linear visits in parallel!
         check(unsafe {
             ffi::barbatos_qwen4_gdn_commit_all_f32(
@@ -3989,7 +4333,8 @@ impl Qwen4Executor {
                 if history[i + pre_len] == anchor_token && &history[i..i + pre_len] == pre {
                     let cont_start = i + gram;
                     let avail = tail_len.saturating_sub(cont_start).min(n_drafts);
-                    if avail >= 3 {
+                    let min_avail = n_drafts.min(3).max(1);
+                    if avail >= min_avail {
                         return Some(history[cont_start..cont_start + avail].to_vec());
                     }
                 }
@@ -4019,12 +4364,15 @@ impl Qwen4Executor {
         sampling: Qwen4SamplingParams,
         history: &[u32],
     ) -> Result<Qwen4SpecStepResult> {
+        self.validate_tokens(&[anchor_token], false)?;
         let pos0 = slot.pos;
         let prev_ple_ctx = slot.ple_prev_tokens;
+        let max_supported_ctx = QWEN4_QSA_MAX_IDX_BLOCKS * 4;
+        let eff_max_ctx = slot.max_ctx.min(max_supported_ctx);
         let can_spec = self.dflash2.is_some()
             && self.spec_snap.is_some()
             && max_drafts > 0
-            && pos0 + 2 <= slot.max_ctx
+            && pos0.checked_add(2).map_or(false, |end| end <= eff_max_ctx)
             && slot
                 .dflash2
                 .as_ref()
@@ -4032,6 +4380,9 @@ impl Qwen4Executor {
                 .unwrap_or(false);
 
         if !can_spec {
+            self.last_spec_slot_uid = None;
+            self.last_spec_verify_rows = 0;
+            self.last_spec_was_batch = false;
             let next_tok = self.forward_tokens_sampled(slot, &[anchor_token], sampling)?;
             return Ok(Qwen4SpecStepResult {
                 tokens: vec![next_tok],
@@ -4044,7 +4395,7 @@ impl Qwen4Executor {
 
         let n_drafts = max_drafts
             .clamp(1, QDF2_MAX_DRAFTS)
-            .min(slot.max_ctx.saturating_sub(pos0 + 1));
+            .min(eff_max_ctx.saturating_sub(pos0 + 1));
 
         // 1. Prompt-Lookup fast path (<3us CPU, skips entire GPU draft pass on repeating/copy/RAG/code spans!)
         //    Fallback: CUDA-Graphed 5-layer Qwen4 DFlash2 with 32K L2-resident draft head!
@@ -4071,6 +4422,15 @@ impl Qwen4Executor {
         block.push(anchor_token);
         block.extend_from_slice(&draft_ids);
         let rows = block.len();
+        self.validate_tokens(&block, false)?;
+        let end = pos0
+            .checked_add(rows)
+            .ok_or_else(|| anyhow::anyhow!("speculative_step_sampled pos overflow"))?;
+        if end > eff_max_ctx {
+            bail!(
+                "Qwen4SlotStateGpu context overflow in speculative verify: pos={pos0} + rows={rows} > max_ctx={eff_max_ctx}"
+            );
+        }
 
         // Stage per-row sampling params BEFORE verify graph launch (inv_temp==0 -> exact greedy;
         // inv_temp>0 -> independent 64-bit Gumbel/top_k/top_p/min_p target draw per row!).
@@ -4100,6 +4460,10 @@ impl Qwen4Executor {
             )?;
         }
 
+        self.last_spec_slot_uid = None;
+        self.last_spec_verify_rows = 0;
+        self.last_spec_was_batch = false;
+
         // 2. Batched target verification pass with per-step GDN/PLE snapshots + 5-layer tap capture!
         //    Capture the ENTIRE 72-visit verify pass into a Blackwell CUDA Graph per `(loop_cfg, rows)`!
         static USE_VERIFY_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4109,7 +4473,8 @@ impl Qwen4Executor {
         });
         if use_verify_graph {
             // Stage host-gathered PLE embeddings (<= 64 KiB) + token IDs (<= 32 B) + d_pos (4 B) async H2D
-            if let Some(ref ple_w) = self.weights.layers[1].ple {
+            let ple_idx = self.ple_layer_idx()?;
+            if let Some(ple_w) = ple_idx.and_then(|idx| self.weights.layers[idx].ple.as_ref()) {
                 let row_ids = compute_ple_row_ids(&block, &mut slot.ple_prev_tokens, slot.eos_token_id, ple_w);
                 let n_floats = row_ids.len() * 128;
                 if self.ple_verify_host.len() < n_floats {
@@ -4133,30 +4498,19 @@ impl Qwen4Executor {
             self.scratch.tok_ids.copy_from_host_async(tok_bytes, &self.stream)?;
             self.scratch.d_pos.copy_from_host_async(&pos_i32.to_le_bytes(), &self.stream)?;
 
-            let has_v4 = self.loop_v4.is_some();
-            let v4_cd_bits = self
-                .loop_v4
-                .as_ref()
-                .map(|a| a.loop_cd_omega.to_bits())
-                .unwrap_or(0);
-            let gkey = (
-                self.loop_cfg.loop_start,
-                self.loop_cfg.loop_end,
-                self.loop_cfg.passes,
-                self.loop_cfg.alpha.to_bits(),
-                self.loop_cfg.adaptive_blend,
-                has_v4,
-                v4_cd_bits,
-                rows,
-            );
+            let cur_fp = self.loop_fingerprint();
+            *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
+            slot.last_loop_fp = cur_fp;
+            let gkey = (self.graph_config_key(true), slot.slot_uid, rows);
             if let Some(graph) = slot.verify_graphs.get(&gkey) {
                 graph.launch(&self.stream)?;
                 slot.graph_replays += 1;
             } else {
                 CudaGraphExec::begin_capture(&self.stream)?;
                 let cap_res = self.forward_chunk_inner(Qwen4SlotTarget::Single(slot), &block, false, true, true, None, true, true);
-                let graph = CudaGraphExec::end_capture(&self.stream)?;
+                let graph = CudaGraphExec::end_capture(&self.stream);
                 cap_res?;
+                let graph = graph?;
                 graph.launch(&self.stream)?;
                 slot.verify_graphs.insert(gkey, graph);
                 slot.graph_captures += 1;
@@ -4202,6 +4556,9 @@ impl Qwen4Executor {
             n_committed < rows,
             false,
         )?;
+        self.last_spec_slot_uid = Some(slot.slot_uid);
+        self.last_spec_verify_rows = rows;
+        self.last_spec_was_batch = false;
 
         // 6. Commit the `n_committed` verified target taps into DFlash2's 5-layer KV rings
         {
@@ -4257,6 +4614,7 @@ impl Qwen4Executor {
         tokens: &[u32],
         sampling: Qwen4SamplingParams,
     ) -> Result<u32> {
+        self.validate_tokens(tokens, false)?;
         if sampling.temperature <= 0.0 && tokens.len() == 1 && self.dflash2.is_none() {
             let summary = self.forward_tokens_topk(slot, tokens, 1, false)?;
             return Ok(summary.token_ids.first().copied().unwrap_or(slot.eos_token_id));
@@ -4265,7 +4623,8 @@ impl Qwen4Executor {
         while off < tokens.len() {
             let take = (tokens.len() - off).min(QWEN4_MAX_EXEC_ROWS);
             let is_last = off + take == tokens.len();
-            self.forward_chunk(slot, &tokens[off..off + take], is_last)?;
+            let capture_taps = (tokens.len() - (off + take)) < QDF2_RING_CAP;
+            self.forward_chunk_with_taps(slot, &tokens[off..off + take], is_last, capture_taps)?;
             off += take;
         }
         let p = Self::make_sample_param_gpu(sampling, slot.pos as u64, false);
@@ -4307,6 +4666,13 @@ impl Qwen4Executor {
     ) -> Result<Vec<u32>> {
         let b_len = slots.len();
         if b_len == 0 {
+            if !tokens.is_empty() || !sampling.is_empty() {
+                bail!(
+                    "forward_batch_1tok_sampled invalid lengths: slots=0 tokens={} sampling={}",
+                    tokens.len(),
+                    sampling.len()
+                );
+            }
             return Ok(Vec::new());
         }
         if b_len != tokens.len() || b_len != sampling.len() || b_len > QDF2_BLOCK {
@@ -4316,19 +4682,34 @@ impl Qwen4Executor {
                 sampling.len()
             );
         }
+        self.validate_tokens(tokens, false)?;
         if b_len == 1 {
             let tok = self.forward_tokens_sampled(slots[0], &[tokens[0]], sampling[0])?;
             return Ok(vec![tok]);
         }
+        let max_supported_ctx = QWEN4_QSA_MAX_IDX_BLOCKS * 4;
         for (bi, s) in slots.iter().enumerate() {
-            if s.pos + 1 > s.max_ctx {
-                bail!("Qwen4SlotStateGpu[batch {bi}] context overflow: pos={} >= max_ctx={}", s.pos, s.max_ctx);
+            let end = s
+                .pos
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("Qwen4SlotStateGpu[batch {bi}] pos overflow"))?;
+            if end > s.max_ctx || end > max_supported_ctx {
+                bail!(
+                    "Qwen4SlotStateGpu[batch {bi}] context overflow: pos={} >= max_ctx={} (limit={max_supported_ctx})",
+                    s.pos,
+                    s.max_ctx
+                );
+            }
+            if self.last_spec_slot_uid == Some(s.slot_uid) {
+                self.last_spec_slot_uid = None;
+                self.last_spec_verify_rows = 0;
             }
         }
         let pos0s: Vec<i32> = slots.iter().map(|s| s.pos as i32).collect();
 
         // Stage ALL dynamic per-step inputs async H2D BEFORE CUDA Graph launch!
-        if let Some(ref ple_w) = self.weights.layers[1].ple {
+        let ple_idx = self.ple_layer_idx()?;
+        if let Some(ple_w) = ple_idx.and_then(|idx| self.weights.layers[idx].ple.as_ref()) {
             let mut all_ids = Vec::with_capacity(b_len * 16);
             for (bi, s) in slots.iter_mut().enumerate() {
                 let r_ids = compute_ple_row_ids(&[tokens[bi]], &mut s.ple_prev_tokens, s.eos_token_id, ple_w);
@@ -4346,13 +4727,26 @@ impl Qwen4Executor {
             self.scratch.ple_emb.copy_from_host_async(ple_bytes, &self.stream)?;
         }
         let tok_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-        let (_, n_lin_visits, _) = barbatos_loader::Qwen4ModelGeometry::build_visits(
+        let eff_passes = self.effective_passes();
+        let (_, n_lin_visits, n_full_visits) = barbatos_loader::Qwen4ModelGeometry::build_visits(
             self.weights.geometry.n_layers,
             self.loop_cfg.loop_start,
             self.loop_cfg.loop_end,
-            self.loop_cfg.passes,
+            eff_passes,
             &self.weights.geometry.full_pattern,
         );
+        for (bi, s) in slots.iter().enumerate() {
+            if n_lin_visits > s.gdn_conv.len()
+                || n_lin_visits > s.gdn_ssm.len()
+                || n_full_visits > s.qsa_k.len()
+            {
+                bail!(
+                    "Qwen4SlotStateGpu[batch {bi}] capacity exceeded (passes={eff_passes}: need {n_lin_visits} lin / {n_full_visits} full, allocated {} / {})",
+                    s.gdn_ssm.len(),
+                    s.qsa_k.len()
+                );
+            }
+        }
         let mut ptrs_h = Vec::with_capacity(n_lin_visits * b_len * 2);
         for lin_idx in 0..n_lin_visits {
             for s in slots.iter() {
@@ -4363,6 +4757,16 @@ impl Qwen4Executor {
             for s in slots.iter() {
                 ptrs_h.push(s.gdn_ssm[lin_idx].as_ptr() as u64);
             }
+        }
+        let ptrs_bytes = ptrs_h
+            .len()
+            .checked_mul(8)
+            .ok_or_else(|| anyhow::anyhow!("batch_gdn_ptrs size overflow"))?;
+        if ptrs_bytes > self.scratch.batch_gdn_ptrs.bytes() {
+            bail!(
+                "batch_gdn_ptrs overflow: need {ptrs_bytes} B > scratch {} B (n_lin={n_lin_visits}, B={b_len})",
+                self.scratch.batch_gdn_ptrs.bytes()
+            );
         }
         let mut params_h = Vec::with_capacity(b_len);
         for (bi, &sp) in sampling.iter().enumerate() {
@@ -4378,7 +4782,7 @@ impl Qwen4Executor {
                 &self.stream,
             )?;
             self.scratch.batch_gdn_ptrs.copy_from_host_async(
-                std::slice::from_raw_parts(ptrs_h.as_ptr() as *const u8, ptrs_h.len() * 8),
+                std::slice::from_raw_parts(ptrs_h.as_ptr() as *const u8, ptrs_bytes),
                 &self.stream,
             )?;
             self.scratch.sample_params_dev.copy_from_host_async(
@@ -4390,9 +4794,15 @@ impl Qwen4Executor {
             )?;
         }
 
-        let graph_key: (usize, Vec<u64>) = (
-            self.loop_cfg.passes,
-            slots.iter().map(|s| s.qsa_k[0].as_ptr() as u64).collect(),
+        let cur_fp = self.loop_fingerprint();
+        *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
+        for s in slots.iter_mut() {
+            s.last_loop_fp = cur_fp;
+        }
+        let do_df2 = self.dflash2.is_some();
+        let graph_key = (
+            self.graph_config_key(do_df2),
+            slots.iter().map(|s| s.slot_uid).collect::<Vec<u64>>(),
         );
         static DISABLE_BATCH_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let use_graph = !*DISABLE_BATCH_GRAPH.get_or_init(|| {
@@ -4400,13 +4810,12 @@ impl Qwen4Executor {
                 || std::env::var("BARBATOS_QWEN4_PROFILE").as_deref() == Ok("1")
         });
 
-        let do_df2 = self.dflash2.is_some() && b_len <= 3;
         if use_graph {
             if !self.batch_graphs.contains_key(&graph_key) {
                 self.stream.sync()?;
                 let n_vocab = self.weights.geometry.n_vocab as i32;
                 let st = self.stream.raw();
-                check(unsafe { ffi::barbatos_graph_begin_capture(st) })?;
+                CudaGraphExec::begin_capture(&self.stream)?;
                 let cap_res = self
                     .forward_chunk_inner(
                         Qwen4SlotTarget::Batch(slots),
@@ -4434,6 +4843,9 @@ impl Qwen4Executor {
                 let exec = CudaGraphExec::end_capture(&self.stream);
                 cap_res?;
                 let exec = exec?;
+                if self.batch_graphs.len() >= QWEN4_MAX_BATCH_GRAPH_CACHE {
+                    self.batch_graphs.clear();
+                }
                 self.batch_graphs.insert(graph_key.clone(), exec);
             }
             let graph = self.batch_graphs.get(&graph_key).unwrap();
@@ -4505,6 +4917,24 @@ impl Qwen4Executor {
         n_drafts: usize,
     ) -> Result<Vec<Qwen4SpecStepResult>> {
         let b_len = slots.len();
+        if anchors.len() != b_len || histories.len() != b_len || samplings.len() != b_len {
+            bail!(
+                "speculative_batch_step_sampled length mismatch: slots={b_len} anchors={} histories={} samplings={}",
+                anchors.len(),
+                histories.len(),
+                samplings.len()
+            );
+        }
+        if b_len == 0 {
+            return Ok(Vec::new());
+        }
+        self.validate_tokens(anchors, false)?;
+        let pos0s: Vec<usize> = slots.iter().map(|s| s.pos).collect();
+        let prev_ple_ctxs: Vec<[u32; 2]> = slots.iter().map(|s| s.ple_prev_tokens).collect();
+        self.last_spec_slot_uid = None;
+        self.last_spec_verify_rows = 0;
+        self.last_spec_was_batch = true;
+
         let n_drafts = n_drafts.clamp(1, QWEN4_BATCH_SPEC_MAX_K - 1);
         let k_steps = 1 + n_drafts;
         if b_len < 2 || b_len > QWEN4_BATCH_SPEC_MAX_B || self.dflash2.is_none() || self.batch_spec.is_none() {
@@ -4513,8 +4943,8 @@ impl Qwen4Executor {
             for bi in 0..b_len {
                 out.push(Qwen4SpecStepResult {
                     tokens: vec![toks[bi]],
-                    pos0: slots[bi].pos.saturating_sub(1),
-                    prev_ple_ctx: slots[bi].ple_prev_tokens,
+                    pos0: pos0s[bi],
+                    prev_ple_ctx: prev_ple_ctxs[bi],
                     verified_block: vec![anchors[bi]],
                     n_committed: 1,
                 });
@@ -4523,8 +4953,11 @@ impl Qwen4Executor {
         }
 
         // Check every lane is DFlash2-ready and has context headroom for k_steps
+        let max_supported_ctx = QWEN4_QSA_MAX_IDX_BLOCKS * 4;
         let all_ready = slots.iter().all(|s| {
-            s.pos + k_steps <= s.max_ctx
+            s.pos
+                .checked_add(k_steps)
+                .map_or(false, |end| end <= s.max_ctx && end <= max_supported_ctx)
                 && s.dflash2.as_ref().map(|d| d.can_draft(s.pos)).unwrap_or(false)
         });
         if !all_ready {
@@ -4533,8 +4966,8 @@ impl Qwen4Executor {
             for bi in 0..b_len {
                 out.push(Qwen4SpecStepResult {
                     tokens: vec![toks[bi]],
-                    pos0: slots[bi].pos.saturating_sub(1),
-                    prev_ple_ctx: slots[bi].ple_prev_tokens,
+                    pos0: pos0s[bi],
+                    prev_ple_ctx: prev_ple_ctxs[bi],
                     verified_block: vec![anchors[bi]],
                     n_committed: 1,
                 });
@@ -4542,9 +4975,7 @@ impl Qwen4Executor {
             return Ok(out);
         }
 
-        let pos0s: Vec<usize> = slots.iter().map(|s| s.pos).collect();
         let pos0s_i32: Vec<i32> = pos0s.iter().map(|&p| p as i32).collect();
-        let prev_ple_ctxs: Vec<[u32; 2]> = slots.iter().map(|s| s.ple_prev_tokens).collect();
 
         // 1. Draft exactly `n_drafts` tokens per lane (Prompt-Lookup fast path -> CUDA-Graphed DFlash2!)
         let t_s0 = std::time::Instant::now();
@@ -4580,12 +5011,14 @@ impl Qwen4Executor {
             flat_tokens.extend_from_slice(&d_ids);
             drafts_per_lane.push(d_ids);
         }
+        self.validate_tokens(&flat_tokens, false)?;
         let t_draft_ms = t_s0.elapsed().as_secs_f64() * 1000.0;
         let t_s1 = std::time::Instant::now();
         let total_rows = b_len * k_steps;
 
         // 2. Stage ALL dynamic per-step inputs async H2D BEFORE CUDA Graph launch!
-        if let Some(ref ple_w) = self.weights.layers[1].ple {
+        let ple_idx = self.ple_layer_idx()?;
+        if let Some(ple_w) = ple_idx.and_then(|idx| self.weights.layers[idx].ple.as_ref()) {
             let mut all_ids = Vec::with_capacity(total_rows * 16);
             for (bi, s) in slots.iter_mut().enumerate() {
                 let r_ids = compute_ple_row_ids(
@@ -4608,14 +5041,26 @@ impl Qwen4Executor {
             self.scratch.ple_emb.copy_from_host_async(ple_bytes, &self.stream)?;
         }
 
-        let eff_passes = self.loop_cfg.passes.clamp(1, self.max_passes);
-        let (_, n_lin_visits, _) = barbatos_loader::Qwen4ModelGeometry::build_visits(
+        let eff_passes = self.effective_passes();
+        let (_, n_lin_visits, n_full_visits) = barbatos_loader::Qwen4ModelGeometry::build_visits(
             self.weights.geometry.n_layers,
             self.loop_cfg.loop_start,
             self.loop_cfg.loop_end,
             eff_passes,
             &self.weights.geometry.full_pattern,
         );
+        for (bi, s) in slots.iter().enumerate() {
+            if n_lin_visits > s.gdn_conv.len()
+                || n_lin_visits > s.gdn_ssm.len()
+                || n_full_visits > s.qsa_k.len()
+            {
+                bail!(
+                    "Qwen4SlotStateGpu[batch-spec {bi}] capacity exceeded (passes={eff_passes}: need {n_lin_visits} lin / {n_full_visits} full, allocated {} / {})",
+                    s.gdn_ssm.len(),
+                    s.qsa_k.len()
+                );
+            }
+        }
         let mut ptrs_h = Vec::with_capacity(n_lin_visits * b_len * 2);
         for lin_idx in 0..n_lin_visits {
             for s in slots.iter() {
@@ -4626,6 +5071,16 @@ impl Qwen4Executor {
             for s in slots.iter() {
                 ptrs_h.push(s.gdn_ssm[lin_idx].as_ptr() as u64);
             }
+        }
+        let ptrs_bytes = ptrs_h
+            .len()
+            .checked_mul(8)
+            .ok_or_else(|| anyhow::anyhow!("batch_gdn_ptrs size overflow"))?;
+        if ptrs_bytes > self.scratch.batch_gdn_ptrs.bytes() {
+            bail!(
+                "batch_gdn_ptrs overflow: need {ptrs_bytes} B > scratch {} B (n_lin={n_lin_visits}, B={b_len})",
+                self.scratch.batch_gdn_ptrs.bytes()
+            );
         }
         let tok_i32: Vec<i32> = flat_tokens.iter().map(|&t| t as i32).collect();
         let mut params_h = Vec::with_capacity(total_rows);
@@ -4648,7 +5103,7 @@ impl Qwen4Executor {
                 &self.stream,
             )?;
             self.scratch.batch_gdn_ptrs.copy_from_host_async(
-                std::slice::from_raw_parts(ptrs_h.as_ptr() as *const u8, ptrs_h.len() * 8),
+                std::slice::from_raw_parts(ptrs_h.as_ptr() as *const u8, ptrs_bytes),
                 &self.stream,
             )?;
             self.scratch.sample_params_dev.copy_from_host_async(
@@ -4661,10 +5116,15 @@ impl Qwen4Executor {
         }
 
         // 3. Launch (or capture once) the ENTIRE 40-layer Batched Speculative Verify pass into ONE CUDA Graph!
-        let graph_key: (usize, usize, Vec<u64>) = (
-            eff_passes,
+        let cur_fp = self.loop_fingerprint();
+        *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
+        for s in slots.iter_mut() {
+            s.last_loop_fp = cur_fp;
+        }
+        let graph_key = (
+            self.graph_config_key(true),
             k_steps,
-            slots.iter().map(|s| s.qsa_k[0].as_ptr() as u64).collect(),
+            slots.iter().map(|s| s.slot_uid).collect::<Vec<u64>>(),
         );
         static DISABLE_BATCH_SPEC_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let use_graph = !*DISABLE_BATCH_SPEC_GRAPH.get_or_init(|| {
@@ -4687,7 +5147,11 @@ impl Qwen4Executor {
                 );
                 let exec = CudaGraphExec::end_capture(&self.stream);
                 cap_res?;
-                self.batch_spec_graphs.insert(graph_key.clone(), exec?);
+                let exec = exec?;
+                if self.batch_spec_graphs.len() >= QWEN4_MAX_BATCH_GRAPH_CACHE {
+                    self.batch_spec_graphs.clear();
+                }
+                self.batch_spec_graphs.insert(graph_key.clone(), exec);
             }
             self.batch_spec_graphs.get(&graph_key).unwrap().launch(&self.stream)?;
         } else {

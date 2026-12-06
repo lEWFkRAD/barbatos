@@ -168,7 +168,8 @@ int32_t barbatos_qwen4_ple_gate_f32(
     int32_t hc_count,
     void* stream
 ) {
-    qwen4_ple_gate_kernel<<<(unsigned)(rows * hc_count), 256, 0, (cudaStream_t)stream>>>(
+    if (rows <= 0 || h_dim <= 0 || hc_count <= 0) return 0;
+    qwen4_ple_gate_kernel<<<(unsigned)((int64_t)rows * hc_count), 256, 0, (cudaStream_t)stream>>>(
         key_normed, query_normed, value, gated_out, h_dim, hc_count);
     return (int32_t)cudaGetLastError();
 }
@@ -183,7 +184,8 @@ int32_t barbatos_qwen4_ple_dilated_conv_add_f32(
     int32_t C,
     void* stream
 ) {
-    qwen4_ple_dilated_conv_add_kernel<<<(unsigned)((C + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+    if (rows <= 0 || C <= 0) return 0;
+    qwen4_ple_dilated_conv_add_kernel<<<(unsigned)(((int64_t)C + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
         h_inout, gated_raw, gated_normed, conv_w_f16, hist, rows, C);
     return (int32_t)cudaGetLastError();
 }
@@ -199,7 +201,8 @@ int32_t barbatos_qwen4_ple_dilated_conv_add_snap_f32(
     int32_t C,
     void* stream
 ) {
-    qwen4_ple_dilated_conv_add_snap_kernel<<<(unsigned)((C + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+    if (rows <= 0 || C <= 0) return 0;
+    qwen4_ple_dilated_conv_add_snap_kernel<<<(unsigned)(((int64_t)C + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
         h_inout, gated_raw, gated_normed, conv_w_f16, hist, hist_snaps, rows, C);
     return (int32_t)cudaGetLastError();
 }

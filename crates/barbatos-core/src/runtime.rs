@@ -7,17 +7,20 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use barbatos_cuda_sys::{CudaStream, DeviceBuf, GpuInfo, BarbatosKvEncoding, BARBATOS_PAGE_TOKENS};
-use barbatos_kv::{KvConfig, KvManager, KvTelemetry, PageEncoding};
+use barbatos_kv::{KvConfig, KvManager, KvSnapshot, KvTelemetry, PageEncoding, PageId, PageTier};
 use barbatos_loader::{
     BasaltContainer, ChatMessage, ChatTemplateOptions, InklingTokenizer, ModelPack,
 };
-use barbatos_rsi::{DeltaBundle, ExpertOverlayRegistry, OverlayId, OverlayInfo, NUM_LAYERS};
+use barbatos_rsi::{
+    DeltaBundle, ExpertOverlayRegistry, OverlayHandle, OverlayId, OverlayInfo, BASE_OVERLAY_ID,
+    NUM_LAYERS,
+};
 use barbatos_tir::{
     format_hop_marker, format_inkling2_tool_result, Inkling2StreamEvent, Inkling2StreamParser,
     KvAction, PassOutcome, Tier0Engine, TirDispatchDecision, TirMode, TirSecurityGate,
@@ -31,7 +34,7 @@ use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 use crate::dflash2::{Dflash2Runtime, Dflash2Weights, SpeculationStats, DF2_MAX_DRAFTS};
 use crate::dual_motor::Qwen4PeerRuntime;
 use crate::executor::{
-    sample_token, BatchDecodeItem, Inkling2Executor, LoopScheduleMode,
+    sample_token_filtered, BatchDecodeItem, Inkling2Executor, LoopScheduleMode,
     MicroSlotTables, PagedKvArenaGpu, SlotMicroGpu, MAX_BATCH_DECODE,
 };
 use crate::weights::Inkling2Weights;
@@ -167,11 +170,136 @@ fn find_system_prefix_end(prompt_ids: &[u32], sys_tok: Option<u32>, end_msg_tok:
     best
 }
 
+/// Shared slot lease: frees `slot_id` only after both the owning turn AND every in-flight
+/// `PendingDecode` batch entry referencing this slot have dropped (after GPU stream sync).
+struct SlotLease {
+    kv: Arc<KvManager>,
+    slot_id: u64,
+    keep: AtomicBool,
+}
+
+impl SlotLease {
+    fn new(kv: Arc<KvManager>, slot_id: u64) -> Arc<Self> {
+        Arc::new(Self {
+            kv,
+            slot_id,
+            keep: AtomicBool::new(false),
+        })
+    }
+
+    fn mark_kept(&self) {
+        self.keep.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        if !self.keep.load(Ordering::Acquire) {
+            let _ = self.kv.free_slot(self.slot_id);
+        }
+    }
+}
+
+/// RAII guard for a CoW-forked slot during GPU micro-state / DFlash2 copy setup.
+struct ForkSlotGuard<'a> {
+    kv: &'a KvManager,
+    slot_id: u64,
+    armed: bool,
+}
+
+impl<'a> ForkSlotGuard<'a> {
+    fn new(kv: &'a KvManager, slot_id: u64) -> Self {
+        Self {
+            kv,
+            slot_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ForkSlotGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.kv.free_slot(self.slot_id);
+        }
+    }
+}
+
+/// RAII guard for a TIR `KvSnapshot` so errors or async cancellation never leak snapshot micro-states or KV refs.
+struct SnapshotGuard {
+    kv: Arc<KvManager>,
+    snap: Option<KvSnapshot>,
+}
+
+impl SnapshotGuard {
+    fn new(kv: Arc<KvManager>, snap: Option<KvSnapshot>) -> Self {
+        Self { kv, snap }
+    }
+
+    fn as_ref(&self) -> Option<&KvSnapshot> {
+        self.snap.as_ref()
+    }
+
+    fn replace(&mut self, new_snap: Option<KvSnapshot>) {
+        if let Some(old) = self.snap.take() {
+            let _ = self.kv.release_snapshot(old);
+        }
+        self.snap = new_snap;
+    }
+
+    fn take(&mut self) -> Option<KvSnapshot> {
+        self.snap.take()
+    }
+
+    fn clear(&mut self) {
+        self.replace(None);
+    }
+}
+
+impl Drop for SnapshotGuard {
+    fn drop(&mut self) {
+        if let Some(s) = self.snap.take() {
+            let _ = self.kv.release_snapshot(s);
+        }
+    }
+}
+
+/// RAII guard for pages reserved by `KvManager::begin_spec_verify`.
+/// Calls `KvManager::abort_spec_verify` on drop unless taken by `commit_spec_verify`.
+struct SpecReserveGuard {
+    kv: Arc<KvManager>,
+    pages: Vec<PageId>,
+}
+
+impl SpecReserveGuard {
+    fn new(kv: Arc<KvManager>, pages: Vec<PageId>) -> Self {
+        Self { kv, pages }
+    }
+
+    fn take(&mut self) -> Vec<PageId> {
+        std::mem::take(&mut self.pages)
+    }
+}
+
+impl Drop for SpecReserveGuard {
+    fn drop(&mut self) {
+        if !self.pages.is_empty() {
+            self.kv.abort_spec_verify(&self.pages);
+        }
+    }
+}
+
 /// Cached multi-turn session state (keeps both paged full KV + SWA/conv micro-state hot across Modesty turns!).
 struct CachedSession {
     slot_id: u64,
     micro_idx: usize,
     overlay_id: OverlayId,
+    _overlay_handle: Arc<OverlayHandle>,
+    _overlay_table: Option<Arc<Vec<DeviceBuf>>>,
     tokens: Vec<u32>,
     is_background: bool,
 }
@@ -183,12 +311,18 @@ struct BatchDecodeReply {
 
 struct PendingDecode {
     slot_id: u64,
+    _slot_lease: Arc<SlotLease>,
     token: u32,
     pos: usize,
     micro_idx: usize,
     rem_tokens: usize,
     temperature: f32,
+    top_k: i32,
+    top_p: f32,
+    min_p: f32,
     overlay_id: OverlayId,
+    _overlay_handle: Arc<OverlayHandle>,
+    overlay_table: Option<Arc<Vec<DeviceBuf>>>,
     loop_mode: LoopScheduleMode,
     reply: oneshot::Sender<std::result::Result<BatchDecodeReply, String>>,
 }
@@ -212,7 +346,7 @@ struct GpuRuntime {
     arena: PagedKvArenaGpu,
     micro_pool: Vec<SlotMicroGpu>,
     micro_tables: MicroSlotTables,
-    overlay_dev_tables: HashMap<OverlayId, Vec<DeviceBuf>>,
+    overlay_dev_tables: HashMap<OverlayId, Arc<Vec<DeviceBuf>>>,
     /// 4-slot LRU warm multi-turn session cache keyed by `X-Basalt-Session` (instant TTFT across multi-tab Modesty!)
     warm_sessions: VecDeque<(String, CachedSession)>,
     spec_stats: SpeculationStats,
@@ -229,6 +363,8 @@ pub struct BarbatosEngine {
     pub base_loop_passes: usize,
     pub max_context_tokens: usize,
     pub max_active_slots: usize,
+    micro_swa_cap: usize,
+    sliding_window: usize,
     pub tokenizer: Arc<InklingTokenizer>,
     pub kv: Arc<KvManager>,
     pub rsi: Arc<ExpertOverlayRegistry>,
@@ -282,7 +418,12 @@ impl BarbatosEngine {
         let base_loop_passes = g.loop_passes.max(1);
 
         let mut dflash2 = if cfg.load_dflash2 {
-            match Dflash2Weights::load_if_present(&pack, &weights, &stream)? {
+            match Dflash2Weights::load_if_present_with_dir(
+                &pack,
+                cfg.model_path.parent(),
+                &weights,
+                &stream,
+            )? {
                 Some(w) => Some(Dflash2Runtime::new(w, &stream)?),
                 None => None,
             }
@@ -301,12 +442,24 @@ impl BarbatosEngine {
         let mut micro_pool = Vec::with_capacity(cfg.micro_state_slots);
         for _ in 0..cfg.micro_state_slots {
             let slot = if let Some(cap) = cfg.dual_motor_swa_cap {
-                SlotMicroGpu::alloc_with_cap(g.num_swa_visits, g.visits.len(), cap, g.n_embd, &stream)?
+                SlotMicroGpu::alloc_with_window_cap(
+                    g.num_swa_visits,
+                    g.visits.len(),
+                    cap,
+                    g.sliding_window,
+                    g.n_embd,
+                    &stream,
+                )?
             } else {
                 SlotMicroGpu::alloc(g.num_swa_visits, g.visits.len(), g.sliding_window, g.n_embd, &stream)?
             };
             micro_pool.push(slot);
         }
+        let micro_swa_cap = micro_pool
+            .first()
+            .map(|m| m.swa_cap)
+            .unwrap_or_else(|| g.sliding_window.saturating_add(1).next_power_of_two());
+        let sliding_window = g.sliding_window;
         let micro_tables = MicroSlotTables::from_pool(&micro_pool, &stream)?;
 
         let reserve_slots = if cfg.micro_state_slots >= 8 {
@@ -405,6 +558,10 @@ impl BarbatosEngine {
                     dflash2.as_ref(),
                 );
             }
+            // Zero warmed micro-state slots so dummy warmup data never leaks into real turns.
+            for m_idx in 0..warm_slots {
+                let _ = micro_pool[m_idx].zero_all(&exec.stream);
+            }
             let _ = exec.stream.sync();
         }
 
@@ -417,6 +574,8 @@ impl BarbatosEngine {
             base_loop_passes,
             max_context_tokens: cfg.max_context_tokens,
             max_active_slots,
+            micro_swa_cap,
+            sliding_window,
             tokenizer,
             kv,
             rsi,
@@ -482,7 +641,18 @@ impl BarbatosEngine {
             preserve_thinking: false,
         };
         let prompt_a = self.tokenizer.render_chat(messages, &[], &opts_a)?;
-        let prompt_ids_a = self.tokenizer.encode(&prompt_a, true);
+        let prompt_ids_a = self.tokenizer.render_chat_tokens(messages, &[], &opts_a)?;
+        if prompt_ids_a.is_empty() {
+            return Err(anyhow!("rendered Motor A prompt produced 0 tokens"));
+        }
+        if prompt_ids_a.len() >= self.max_context_tokens {
+            return Err(anyhow!(
+                "Motor A prompt length ({}) meets or exceeds max_context_tokens ({})",
+                prompt_ids_a.len(),
+                self.max_context_tokens
+            ));
+        }
+        let max_tokens = max_tokens.min(self.max_context_tokens.saturating_sub(prompt_ids_a.len()));
 
         let prompt_b = peer.tokenizer.render_chat_prompt(messages, &opts_a);
         let prompt_ids_b = peer.tokenizer.encode(&prompt_b, true);
@@ -499,13 +669,19 @@ impl BarbatosEngine {
         let topk_from_logits = |logits: &[f32], k: usize| -> (Vec<u32>, Vec<f32>, f32, f32) {
             let mut max_v = f32::NEG_INFINITY;
             for &v in logits {
-                if v > max_v {
+                if v.is_finite() && v > max_v {
                     max_v = v;
                 }
+            }
+            if !max_v.is_finite() {
+                return (Vec::new(), Vec::new(), 0.0, 1.0);
             }
             let mut sum_e = 0.0f64;
             let mut sum_xe = 0.0f64;
             for &v in logits {
+                if !v.is_finite() {
+                    continue;
+                }
                 let dx = (v - max_v) as f64;
                 let e = dx.exp();
                 sum_e += e;
@@ -516,6 +692,9 @@ impl BarbatosEngine {
             let ent = (z.ln() - sum_xe * inv_z).max(0.0) as f32;
             let mut best: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
             for (i, &v) in logits.iter().enumerate() {
+                if !v.is_finite() {
+                    continue;
+                }
                 if best.len() < k || v > best.last().unwrap().1 {
                     best.push((i as u32, v));
                     best.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -550,6 +729,8 @@ impl BarbatosEngine {
                     let _ = self.kv.free_slot(old.slot_id);
                 }
             }
+            let needed_pages = prompt_ids_a.len().div_ceil(BARBATOS_PAGE_TOKENS) + 2;
+            self.evict_warm_sessions_for_pages(&mut gpu, needed_pages, None);
             let slot = self.kv.alloc_slot(0)?;
             let slot_id = slot.id();
             let micro_idx = slot.micro_state_id.as_u32() as usize;
@@ -577,28 +758,25 @@ impl BarbatosEngine {
         };
 
         let forward_a = |toks: &[u32], pos0: usize| -> Result<Vec<f32>> {
+            let needed_pages = toks.len().div_ceil(BARBATOS_PAGE_TOKENS) + 1;
+            if self.kv.telemetry().free_gpu_pages < needed_pages {
+                let mut gpu = self.gpu.lock();
+                self.evict_warm_sessions_for_pages(&mut gpu, needed_pages, Some(slot_id));
+            }
             let _ = self.kv.append_tokens(slot_id, toks)?;
             let (page_ids, page_encs) = self.kv.page_table_for_cuda(slot_id)?;
-            let res2_ids = page_ids.clone();
             let mut gpu = self.gpu.lock();
-            let GpuRuntime {
-                ref mut exec,
-                arena: ref mut kv_arena,
-                ref mut micro_pool,
-                ..
-            } = *gpu;
-            exec.forward_chunk(
+            self.forward_chunk_synced(
+                &mut gpu,
                 toks,
                 pos0,
-                &mut micro_pool[micro_idx],
-                kv_arena,
+                micro_idx,
                 &page_ids,
-                &res2_ids,
                 &page_encs,
                 None,
                 LoopScheduleMode::Exact,
                 true,
-                None,
+                false,
             )?
             .ok_or_else(|| anyhow!("Motor A step returned no logits"))
         };
@@ -619,8 +797,13 @@ impl BarbatosEngine {
 
         let mut steps = 0usize;
         while steps < max_tokens {
+            if tx.is_closed() {
+                break;
+            }
             let (ids_a, probs_a, ent_a, mar_a) = topk_from_logits(&logits_a, 64);
-            let id0 = ids_a[0];
+            let Some(&id0) = ids_a.first() else {
+                break;
+            };
 
             // Handle Inkling structural control tokens cleanly without polluting the UTF-8 byte trie.
             if id0 == self.tokenizer.eos_token_id {
@@ -776,9 +959,9 @@ impl BarbatosEngine {
                 pending_text_for_b.push_str(&commit_text);
             }
             ledger.motor_a_tokens += next_tokens_a.len();
-            ledger.motor_a_loop_passes += g.loop_passes;
+            ledger.motor_a_loop_passes += g.loop_passes.saturating_mul(next_tokens_a.len());
             steps += next_tokens_a.len();
-            if steps >= max_tokens {
+            if steps >= max_tokens || pos_a + next_tokens_a.len() > self.max_context_tokens {
                 break;
             }
             logits_a = forward_a(&next_tokens_a, pos_a)?;
@@ -871,21 +1054,35 @@ impl BarbatosEngine {
 
     pub fn load_rsi_overlay(&self, bundle_path: &std::path::Path) -> Result<OverlayInfo> {
         let bundle = DeltaBundle::load(bundle_path)?;
-        let gpu_guard = self.gpu.lock();
+        let mut gpu_guard = self.gpu.lock();
         let id = self.rsi.mount_bundle_gpu(bundle, &gpu_guard.exec.stream)?;
-        let table_bytes = self.rsi.device_ptr_table_bytes(id)?;
 
-        let mut layer_bufs = Vec::with_capacity(NUM_LAYERS);
-        for l in 0..NUM_LAYERS {
-            let slice = &table_bytes[l * 1024..(l + 1) * 1024];
-            let mut db = DeviceBuf::alloc(1024)?;
-            db.copy_from_host_async(slice, &gpu_guard.exec.stream)?;
-            layer_bufs.push(db);
-        }
-        gpu_guard.exec.stream.sync()?;
+        let build_res: Result<Vec<DeviceBuf>> = (|| {
+            let table_bytes = self.rsi.device_ptr_table_bytes(id)?;
+            let mut layer_bufs = Vec::with_capacity(NUM_LAYERS);
+            for l in 0..NUM_LAYERS {
+                let slice = &table_bytes[l * 1024..(l + 1) * 1024];
+                let mut db = DeviceBuf::alloc(1024)?;
+                db.copy_from_host_async(slice, &gpu_guard.exec.stream)?;
+                layer_bufs.push(db);
+            }
+            gpu_guard.exec.stream.sync()?;
+            Ok(layer_bufs)
+        })();
+
+        let layer_bufs = match build_res {
+            Ok(bufs) => bufs,
+            Err(e) => {
+                let _ = self.rsi.unload(id);
+                return Err(e);
+            }
+        };
+
+        gpu_guard
+            .overlay_dev_tables
+            .insert(id, Arc::new(layer_bufs));
         drop(gpu_guard);
 
-        self.gpu.lock().overlay_dev_tables.insert(id, layer_bufs);
         self.rsi
             .list_overlays()
             .into_iter()
@@ -906,6 +1103,16 @@ impl BarbatosEngine {
         self.rsi.unload(id)?;
         let mut gpu = self.gpu.lock();
         gpu.overlay_dev_tables.remove(&id);
+        let mut i = 0usize;
+        while i < gpu.warm_sessions.len() {
+            if gpu.warm_sessions[i].1.overlay_id == id {
+                if let Some((_, old)) = gpu.warm_sessions.remove(i) {
+                    let _ = self.kv.free_slot(old.slot_id);
+                }
+            } else {
+                i += 1;
+            }
+        }
         gpu.exec.invalidate_graphs();
         Ok(())
     }
@@ -927,23 +1134,35 @@ impl BarbatosEngine {
     async fn submit_batch_decode(
         self: &Arc<Self>,
         slot_id: u64,
+        slot_lease: Arc<SlotLease>,
         token: u32,
         pos: usize,
         micro_idx: usize,
         rem_tokens: usize,
         temperature: f32,
+        top_k: i32,
+        top_p: f32,
+        min_p: f32,
         overlay_id: OverlayId,
+        overlay_handle: Arc<OverlayHandle>,
+        overlay_table: Option<Arc<Vec<DeviceBuf>>>,
         loop_mode: LoopScheduleMode,
     ) -> Result<BatchDecodeReply> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let item = PendingDecode {
             slot_id,
+            _slot_lease: slot_lease,
             token,
             pos,
             micro_idx,
             rem_tokens,
             temperature,
+            top_k,
+            top_p,
+            min_p,
             overlay_id,
+            _overlay_handle: overlay_handle,
+            overlay_table,
             loop_mode,
             reply: reply_tx,
         };
@@ -968,7 +1187,7 @@ impl BarbatosEngine {
         } else {
             let target = self
                 .decoding_turns
-                .load(Ordering::Relaxed)
+                .load(Ordering::Acquire)
                 .clamp(1, MAX_BATCH_DECODE);
             if qlen >= target {
                 self.batch_notify.notify_one();
@@ -996,11 +1215,17 @@ impl BarbatosEngine {
 
         loop {
             // 1. If sibling short-prompt requests are actively prefilling on a burst arrival,
-            //    let prefills finish cleanly (up to 120ms wait, waking immediately when prefilling_turns == 0)
-            //    so burst arrivals drain TTFT fast AND lock-step into full B=16 decode!
-            if self.prefilling_turns.load(Ordering::Relaxed) > 0 {
+            //    let prefills finish cleanly (up to 20ms wait, waking immediately when prefilling_turns == 0)
+            //    Register `notified()` BEFORE checking `prefilling_turns` to prevent lost wakeups!
+            if self.prefilling_turns.load(Ordering::Acquire) > 0 {
                 let pf_deadline = tokio::time::Instant::now() + Duration::from_millis(20);
-                while self.prefilling_turns.load(Ordering::Relaxed) > 0 {
+                loop {
+                    let notified = self.prefill_done_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.prefilling_turns.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
                     let cur_len = self.batch_state.lock().queue.len();
                     if cur_len >= MAX_BATCH_DECODE {
                         break;
@@ -1009,11 +1234,7 @@ impl BarbatosEngine {
                     if now >= pf_deadline {
                         break;
                     }
-                    let _ = tokio::time::timeout(
-                        pf_deadline - now,
-                        self.prefill_done_notify.notified(),
-                    )
-                    .await;
+                    let _ = tokio::time::timeout(pf_deadline - now, notified).await;
                 }
             }
 
@@ -1022,9 +1243,12 @@ impl BarbatosEngine {
             //    Wakes IMMEDIATELY (<50 us) when `cur_len >= target`; 250us cap handles EOS exits cleanly.
             let deadline = tokio::time::Instant::now() + Duration::from_micros(250);
             loop {
+                let notified = self.batch_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 let target = self
                     .decoding_turns
-                    .load(Ordering::Relaxed)
+                    .load(Ordering::Acquire)
                     .clamp(1, MAX_BATCH_DECODE);
                 let cur_len = self.batch_state.lock().queue.len();
                 if cur_len >= target {
@@ -1034,23 +1258,45 @@ impl BarbatosEngine {
                 if now >= deadline {
                     break;
                 }
-                let _ = tokio::time::timeout(deadline - now, self.batch_notify.notified()).await;
+                let _ = tokio::time::timeout(deadline - now, notified).await;
             }
             let coal_us = t_coal.elapsed().as_micros();
 
             let batch = {
                 let mut st = self.batch_state.lock();
-                let Some(first) = st.queue.pop_front() else {
-                    st.leader_active = false;
+                let first = loop {
+                    match st.queue.pop_front() {
+                        Some(item) if item.reply.is_closed() => {
+                            // Cancelled caller: drop without touching KV or GPU (releases SlotLease).
+                            drop(item);
+                            continue;
+                        }
+                        Some(item) => break Some(item),
+                        None => {
+                            st.leader_active = false;
+                            break None;
+                        }
+                    }
+                };
+                let Some(first) = first else {
                     break;
                 };
                 let key_ov = first.overlay_id;
                 let key_mode = first.loop_mode;
+                let key_ov_tbl_ptr = first.overlay_table.as_ref().map(Arc::as_ptr);
                 let mut b = Vec::with_capacity(MAX_BATCH_DECODE);
                 b.push(first);
                 let mut i = 0usize;
                 while b.len() < MAX_BATCH_DECODE && i < st.queue.len() {
-                    if st.queue[i].overlay_id == key_ov && st.queue[i].loop_mode == key_mode {
+                    if st.queue[i].reply.is_closed() {
+                        let _ = st.queue.remove(i);
+                        continue;
+                    }
+                    let same_tbl = st.queue[i].overlay_table.as_ref().map(Arc::as_ptr) == key_ov_tbl_ptr;
+                    if st.queue[i].overlay_id == key_ov
+                        && st.queue[i].loop_mode == key_mode
+                        && same_tbl
+                    {
                         b.push(st.queue.remove(i).unwrap());
                     } else {
                         i += 1;
@@ -1059,8 +1305,8 @@ impl BarbatosEngine {
                 b
             };
 
-            let key_ov = batch[0].overlay_id;
             let key_mode = batch[0].loop_mode;
+            let batch_ov_table: Option<Arc<Vec<DeviceBuf>>> = batch[0].overlay_table.clone();
             let b_len = batch.len();
 
             static TRACE_BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1075,274 +1321,381 @@ impl BarbatosEngine {
                 );
             }
 
-            let res: Result<Vec<BatchDecodeReply>> = tokio::task::block_in_place(|| {
-                let mut gpu = self.gpu.lock();
-                let max_d = match b_len {
-                    2 => DF2_MAX_DRAFTS, // 7 -> exact 2x8=16 rows (1 CUDA Graph!)
-                    3 => 4,              // 4 -> exact 3x5=15 rows (1 CUDA Graph!)
-                    4 => 3,              // 3 -> exact 4x4=16 rows (1 CUDA Graph!)
-                    _ => 0,
-                };
-                // Exact Greedy-Draft + Independent Target-Sample Matching (ingine-batch):
-                // Works at ALL temperatures (greedy AND temp > 0) with 100% exact target distribution parity!
-                let can_batched_df2 = max_d > 0
-                    && key_mode == LoopScheduleMode::Exact
-                    && batch.iter().all(|p| p.rem_tokens >= max_d)
-                    && gpu.dflash2.as_ref().is_some_and(|df| {
-                        batch.iter().all(|p| df.can_draft(p.micro_idx, p.pos))
-                    });
-
-                if can_batched_df2 {
-                    let td0 = Instant::now();
-                    // Batched DFlash2 Speculative Verify for c = 2..3 (exact fixed 16 / 15 row CUDA Graph!)
-                    let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(b_len);
-                    let mut windows: Vec<Vec<u32>> = Vec::with_capacity(b_len);
-                    let mut kv_prep: Vec<(Vec<barbatos_kv::PageId>, Vec<u32>, Vec<u8>)> =
-                        Vec::with_capacity(b_len);
-                    let mut row_offsets: Vec<usize> = Vec::with_capacity(b_len);
-                    let mut total_rows = 0usize;
-
-                    {
-                        let GpuRuntime {
-                            ref exec,
-                            ref mut dflash2,
-                            ..
-                        } = *gpu;
-                        let df = dflash2.as_mut().unwrap();
-                        let draft_reqs: Vec<(usize, u32, usize, usize)> = batch
-                            .iter()
-                            .map(|p| (p.micro_idx, p.token, p.pos, max_d.min(p.rem_tokens)))
+            // Execute GPU batch while holding `batch` (and therefore every item's `SlotLease`,
+            // `OverlayHandle`, and `overlay_table`) alive until AFTER `exec.stream.sync()` finishes!
+            let per_item_results: Vec<std::result::Result<BatchDecodeReply, String>> =
+                tokio::task::block_in_place(|| {
+                    let mut results: Vec<Option<std::result::Result<BatchDecodeReply, String>>> =
+                        (0..b_len).map(|_| None).collect();
+                    let live_indices: Vec<usize> = batch
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, p)| {
+                            if p.reply.is_closed() {
+                                results[i] = Some(Err("client disconnected".to_string()));
+                                None
+                            } else {
+                                Some(i)
+                            }
+                        })
+                        .collect();
+                    if live_indices.is_empty() {
+                        return results
+                            .into_iter()
+                            .map(|r| r.unwrap_or_else(|| Err("cancelled".to_string())))
                             .collect();
-                        let batch_drafts =
-                            df.draft_block_many(&draft_reqs, &exec.weights, &exec.stream)?;
-                        for (p, d) in batch.iter().zip(batch_drafts) {
+                    }
+
+                    let mut gpu = self.gpu.lock();
+                    let live_len = live_indices.len();
+                    let max_d = match live_len {
+                        2 => DF2_MAX_DRAFTS, // 7 -> exact 2x8=16 rows (1 CUDA Graph!)
+                        3 => 4,              // 4 -> exact 3x5=15 rows (1 CUDA Graph!)
+                        4 => 3,              // 3 -> exact 4x4=16 rows (1 CUDA Graph!)
+                        _ => 0,
+                    };
+                    let can_batched_df2 = max_d > 0
+                        && key_mode == LoopScheduleMode::Exact
+                        && live_indices.iter().all(|&i| batch[i].rem_tokens >= max_d)
+                        && gpu.dflash2.as_ref().is_some_and(|df| {
+                            live_indices
+                                .iter()
+                                .all(|&i| df.can_draft(batch[i].micro_idx, batch[i].pos))
+                        });
+
+                    if can_batched_df2 {
+                        let td0 = Instant::now();
+                        self.evict_warm_sessions_for_pages(&mut gpu, live_len * 2, None);
+
+                        let draft_res: Result<Vec<Vec<u32>>> = {
+                            let GpuRuntime {
+                                ref exec,
+                                ref mut dflash2,
+                                ..
+                            } = *gpu;
+                            let df = dflash2.as_mut().unwrap();
+                            let draft_reqs: Vec<(usize, u32, usize, usize)> = live_indices
+                                .iter()
+                                .map(|&i| {
+                                    let p = &batch[i];
+                                    (p.micro_idx, p.token, p.pos, max_d.min(p.rem_tokens))
+                                })
+                                .collect();
+                            df.draft_block_many(&draft_reqs, &exec.weights, &exec.stream)
+                        };
+
+                        let batch_drafts = match draft_res {
+                            Ok(d) => d,
+                            Err(e) => {
+                                let msg = e.to_string();
+                                for &i in &live_indices {
+                                    results[i] = Some(Err(msg.clone()));
+                                }
+                                return results
+                                    .into_iter()
+                                    .map(|r| r.unwrap_or_else(|| Err(msg.clone())))
+                                    .collect();
+                            }
+                        };
+
+                        struct SpecPrep {
+                            batch_idx: usize,
+                            draft: Vec<u32>,
+                            window: Vec<u32>,
+                            reserve: SpecReserveGuard,
+                            pids: Vec<u32>,
+                            pencs: Vec<u8>,
+                            row_offset: usize,
+                        }
+                        let mut prepared: Vec<SpecPrep> = Vec::with_capacity(live_len);
+                        let mut total_rows = 0usize;
+                        for (&batch_idx, d) in live_indices.iter().zip(batch_drafts) {
+                            let p = &batch[batch_idx];
                             let mut w = Vec::with_capacity(1 + d.len());
                             w.push(p.token);
                             w.extend_from_slice(&d);
-                            let (reserved, pids, pencs) =
-                                self.kv.begin_spec_verify(p.slot_id, w.len())?;
-                            row_offsets.push(total_rows);
-                            total_rows += w.len();
-                            drafts.push(d);
-                            windows.push(w);
-                            kv_prep.push((reserved, pids, pencs));
-                        }
-                    }
-
-                    let draft_ms = td0.elapsed().as_secs_f64() * 1000.0;
-                    let tv0 = Instant::now();
-                    // Flatten all sequences' verify windows into ONE <= 16-row batch pass!
-                    let verified = {
-                        let GpuRuntime {
-                            ref mut exec,
-                            ref mut arena,
-                            ref micro_tables,
-                            ref overlay_dev_tables,
-                            ref dflash2,
-                            ..
-                        } = *gpu;
-                        self.sync_kv_cow_copies(arena, &exec.stream)?;
-                        let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
-                            .get(&key_ov)
-                            .map(|v| v.iter().collect());
-                        let mut flat_items: Vec<BatchDecodeItem<'_>> =
-                            Vec::with_capacity(total_rows);
-                        for (si, p) in batch.iter().enumerate() {
-                            let (_, ref pids, ref pencs) = kv_prep[si];
-                            for (k, &tok) in windows[si].iter().enumerate() {
-                                flat_items.push(BatchDecodeItem {
-                                    token: tok,
-                                    pos: p.pos + k,
-                                    micro_idx: p.micro_idx,
-                                    page_ids: pids,
-                                    res2_page_ids: pids,
-                                    page_encodings: pencs,
-                                });
-                            }
-                        }
-                        let mut flat_temps = Vec::with_capacity(total_rows);
-                        for (si, p) in batch.iter().enumerate() {
-                            for _ in 0..windows[si].len() {
-                                flat_temps.push(p.temperature);
-                            }
-                        }
-                        exec.decode_batch_step(
-                            &flat_items,
-                            &flat_temps,
-                            micro_tables,
-                            arena,
-                            ov_refs.as_deref(),
-                            key_mode,
-                            dflash2.as_ref(),
-                        )?
-                    };
-
-                    let verify_ms = tv0.elapsed().as_secs_f64() * 1000.0;
-                    let tc0 = Instant::now();
-                    // Verify & commit each sequence's accepted drafts + DFlash2 taps independently!
-                    let mut replies = Vec::with_capacity(b_len);
-                    let mut total_accepted_all = 0u64;
-                    let GpuRuntime {
-                        ref exec,
-                        ref mut dflash2,
-                        ref mut spec_stats,
-                        ref mut batch_stats,
-                        ..
-                    } = *gpu;
-                    let df = dflash2.as_mut().unwrap();
-                    let eos_tok = self.tokenizer.eos_token_id;
-                    let eot_tok = self.tokenizer.special_token_id("<|endoftext|>");
-                    let end_msg_tok = self.tokenizer.special_token_id("<|end_message|>");
-                    for (si, (p, (reserved, _, _))) in
-                        batch.iter().zip(kv_prep.into_iter()).enumerate()
-                    {
-                        let r0 = row_offsets[si];
-                        let mut accepted_drafts = Vec::new();
-                        let mut commit_drafts = 0usize;
-                        for (k, &d_tok) in drafts[si].iter().enumerate() {
-                            if verified[r0 + k] == d_tok {
-                                accepted_drafts.push(d_tok);
-                                if d_tok == eos_tok || Some(d_tok) == eot_tok {
-                                    // Emit turn-ending EOS cleanly without committing past it into KV.
-                                    break;
+                            match self.kv.begin_spec_verify(p.slot_id, w.len()) {
+                                Ok((reserved, pids, pencs)) => {
+                                    let row_offset = total_rows;
+                                    total_rows += w.len();
+                                    prepared.push(SpecPrep {
+                                        batch_idx,
+                                        draft: d,
+                                        window: w,
+                                        reserve: SpecReserveGuard::new(Arc::clone(&self.kv), reserved),
+                                        pids,
+                                        pencs,
+                                        row_offset,
+                                    });
                                 }
-                                commit_drafts += 1;
-                                if Some(d_tok) == end_msg_tok {
-                                    // Commit `<|end_message|>` into KV, then pause spec window so
-                                    // TIR tool-result injection never collides with post-tag drafts.
-                                    break;
+                                Err(e) => {
+                                    results[batch_idx] = Some(Err(e.to_string()));
                                 }
-                            } else {
-                                break;
                             }
                         }
-                        let acc = commit_drafts;
-                        let bonus = verified[r0 + accepted_drafts.len()];
-                        let _ = self.kv.commit_spec_verify(
-                            p.slot_id,
-                            &windows[si][..1 + acc],
-                            reserved,
-                        )?;
-                        df.commit_taps(
-                            p.micro_idx,
-                            exec.pos_dev(),
-                            r0,
-                            1 + acc,
-                            p.pos,
-                            &exec.stream,
-                        )?;
-                        spec_stats.dflash2_blocks += 1;
-                        spec_stats.dflash2_proposed_tokens += drafts[si].len() as u64;
-                        spec_stats.dflash2_accepted_tokens += accepted_drafts.len() as u64;
-                        total_accepted_all += (1 + accepted_drafts.len()) as u64;
-                        replies.push(BatchDecodeReply {
-                            accepted_drafts,
-                            next_token: bonus,
-                        });
-                    }
-                    let commit_ms = tc0.elapsed().as_secs_f64() * 1000.0;
-                    if *TRACE_BATCH.get_or_init(|| std::env::var_os("BARBATOS_TRACE_BATCH").is_some()) {
-                        eprintln!(
-                            "[DF2_BATCH] b_seq={} rows={} acc_tot={} draft={:.2}ms verify={:.2}ms commit={:.2}ms",
-                            b_len, total_rows, total_accepted_all, draft_ms, verify_ms, commit_ms
-                        );
-                    }
-                    batch_stats.steps += 1;
-                    batch_stats.batched_spec_steps += 1;
-                    batch_stats.tokens += total_accepted_all;
-                    if total_rows > batch_stats.max_batch {
-                        batch_stats.max_batch = total_rows;
-                    }
-                    Ok(replies)
-                } else {
-                    // Pure Continuous Batching (K=1 per sequence, B up to 16!)
-                    // When active_turns <= 4 and DFlash2 is loaded, still capture & commit 1-row taps (~20 us)
-                    // so early-starting turns keep contiguous DFlash2 KV rings for Batched DFlash2!
-                    let keep_df2_taps = b_len <= 4
-                        && self.active_turns.load(Ordering::Relaxed) <= 4
-                        && key_mode == LoopScheduleMode::Exact
-                        && gpu.dflash2.is_some();
-                    let mut kv_tables: Vec<(Vec<u32>, Vec<u8>)> = Vec::with_capacity(b_len);
-                    for p in &batch {
-                        let _ = self.kv.append_tokens(p.slot_id, &[p.token])?;
-                        kv_tables.push(self.kv.page_table_for_cuda(p.slot_id)?);
-                    }
-                    let GpuRuntime {
-                        ref mut exec,
-                        ref mut arena,
-                        ref micro_tables,
-                        ref overlay_dev_tables,
-                        ref mut batch_stats,
-                        ref mut dflash2,
-                        ..
-                    } = *gpu;
-                    self.sync_kv_cow_copies(arena, &exec.stream)?;
-                    let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
-                        .get(&key_ov)
-                        .map(|v| v.iter().collect());
-                    let items: Vec<BatchDecodeItem<'_>> = batch
-                        .iter()
-                        .zip(kv_tables.iter())
-                        .map(|(p, (pids, pencs))| BatchDecodeItem {
-                            token: p.token,
-                            pos: p.pos,
-                            micro_idx: p.micro_idx,
-                            page_ids: pids,
-                            res2_page_ids: pids,
-                            page_encodings: pencs,
-                        })
-                        .collect();
-                    let temps: Vec<f32> = batch.iter().map(|p| p.temperature).collect();
-                    let preds = exec.decode_batch_step(
-                        &items,
-                        &temps,
-                        micro_tables,
-                        arena,
-                        ov_refs.as_deref(),
-                        key_mode,
-                        if keep_df2_taps { dflash2.as_ref() } else { None },
-                    )?;
-                    if keep_df2_taps {
-                        if let Some(df) = dflash2.as_mut() {
-                            for (si, p) in batch.iter().enumerate() {
-                                df.commit_taps(
-                                    p.micro_idx,
-                                    exec.pos_dev(),
-                                    si,
-                                    1,
-                                    p.pos,
-                                    &exec.stream,
+
+                        if !prepared.is_empty() {
+                            let draft_ms = td0.elapsed().as_secs_f64() * 1000.0;
+                            let tv0 = Instant::now();
+                            let ov_refs: Option<Vec<&DeviceBuf>> = batch_ov_table
+                                .as_ref()
+                                .map(|v| v.iter().collect());
+                            let verified_res: Result<Vec<u32>> = (|| {
+                                let GpuRuntime {
+                                    ref mut exec,
+                                    ref mut arena,
+                                    ref micro_tables,
+                                    ref dflash2,
+                                    ..
+                                } = *gpu;
+                                self.sync_kv_cow_copies(arena, &exec.stream)?;
+                                let mut flat_items: Vec<BatchDecodeItem<'_>> =
+                                    Vec::with_capacity(total_rows);
+                                let mut flat_sampling: Vec<(f32, i32, f32, f32)> =
+                                    Vec::with_capacity(total_rows);
+                                for prep in &prepared {
+                                    let p = &batch[prep.batch_idx];
+                                    for (k, &tok) in prep.window.iter().enumerate() {
+                                        flat_items.push(BatchDecodeItem {
+                                            token: tok,
+                                            pos: p.pos + k,
+                                            micro_idx: p.micro_idx,
+                                            page_ids: &prep.pids,
+                                            res2_page_ids: &prep.pids,
+                                            page_encodings: &prep.pencs,
+                                        });
+                                        flat_sampling.push((p.temperature, p.top_k, p.top_p, p.min_p));
+                                    }
+                                }
+                                exec.decode_batch_step_with_sampling(
+                                    &flat_items,
+                                    &flat_sampling,
+                                    micro_tables,
+                                    arena,
+                                    ov_refs.as_deref(),
+                                    key_mode,
+                                    dflash2.as_ref(),
+                                )
+                            })();
+
+                            match verified_res {
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    for prep in &prepared {
+                                        results[prep.batch_idx] = Some(Err(msg.clone()));
+                                    }
+                                    // `prepared` drops here -> every `SpecReserveGuard::drop` aborts reserved pages!
+                                }
+                                Ok(verified) => {
+                                    let verify_ms = tv0.elapsed().as_secs_f64() * 1000.0;
+                                    let tc0 = Instant::now();
+                                    let mut total_accepted_all = 0u64;
+                                    let mut committed_any_taps = false;
+                                    let GpuRuntime {
+                                        ref exec,
+                                        ref mut dflash2,
+                                        ref mut spec_stats,
+                                        ref mut batch_stats,
+                                        ..
+                                    } = *gpu;
+                                    let df = dflash2.as_mut().unwrap();
+                                    let eos_tok = self.tokenizer.eos_token_id;
+                                    let eot_tok = self.tokenizer.special_token_id("<|endoftext|>");
+                                    let end_msg_tok = self.tokenizer.special_token_id("<|end_message|>");
+
+                                    for mut prep in prepared {
+                                        let p = &batch[prep.batch_idx];
+                                        let r0 = prep.row_offset;
+                                        let mut accepted_drafts = Vec::new();
+                                        let mut commit_drafts = 0usize;
+                                        for (k, &d_tok) in prep.draft.iter().enumerate() {
+                                            if verified[r0 + k] == d_tok {
+                                                accepted_drafts.push(d_tok);
+                                                if d_tok == eos_tok || Some(d_tok) == eot_tok {
+                                                    break;
+                                                }
+                                                commit_drafts += 1;
+                                                if Some(d_tok) == end_msg_tok {
+                                                    break;
+                                                }
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        let acc = commit_drafts;
+                                        let bonus = verified[r0 + accepted_drafts.len()];
+                                        let reserved_pages = prep.reserve.take();
+                                        if let Err(e) = self.kv.commit_spec_verify(
+                                            p.slot_id,
+                                            &prep.window[..1 + acc],
+                                            reserved_pages,
+                                        ) {
+                                            results[prep.batch_idx] = Some(Err(e.to_string()));
+                                            continue;
+                                        }
+                                        if let Err(e) = df.commit_taps(
+                                            p.micro_idx,
+                                            exec.pos_dev(),
+                                            r0,
+                                            1 + acc,
+                                            p.pos,
+                                            &exec.stream,
+                                        ) {
+                                            results[prep.batch_idx] = Some(Err(e.to_string()));
+                                            continue;
+                                        }
+                                        committed_any_taps = true;
+                                        spec_stats.dflash2_blocks += 1;
+                                        spec_stats.dflash2_proposed_tokens += prep.draft.len() as u64;
+                                        spec_stats.dflash2_accepted_tokens += accepted_drafts.len() as u64;
+                                        total_accepted_all += (1 + accepted_drafts.len()) as u64;
+                                        results[prep.batch_idx] = Some(Ok(BatchDecodeReply {
+                                            accepted_drafts,
+                                            next_token: bonus,
+                                        }));
+                                    }
+                                    if committed_any_taps {
+                                        let _ = exec.stream.sync();
+                                    }
+                                    let commit_ms = tc0.elapsed().as_secs_f64() * 1000.0;
+                                    if *TRACE_BATCH
+                                        .get_or_init(|| std::env::var_os("BARBATOS_TRACE_BATCH").is_some())
+                                    {
+                                        eprintln!(
+                                            "[DF2_BATCH] b_seq={} rows={} acc_tot={} draft={:.2}ms verify={:.2}ms commit={:.2}ms",
+                                            live_len, total_rows, total_accepted_all, draft_ms, verify_ms, commit_ms
+                                        );
+                                    }
+                                    batch_stats.steps += 1;
+                                    batch_stats.batched_spec_steps += 1;
+                                    batch_stats.tokens += total_accepted_all;
+                                    if total_rows > batch_stats.max_batch {
+                                        batch_stats.max_batch = total_rows;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // Pure Continuous Batching (K=1 per sequence, B up to 16!)
+                        self.evict_warm_sessions_for_pages(&mut gpu, live_len, None);
+                        let mut prepared: Vec<(usize, Vec<u32>, Vec<u8>)> =
+                            Vec::with_capacity(live_len);
+                        for &batch_idx in &live_indices {
+                            let p = &batch[batch_idx];
+                            if let Err(e) = self.kv.append_tokens(p.slot_id, &[p.token]) {
+                                results[batch_idx] = Some(Err(e.to_string()));
+                                continue;
+                            }
+                            match self.kv.page_table_for_cuda(p.slot_id) {
+                                Ok((pids, pencs)) => prepared.push((batch_idx, pids, pencs)),
+                                Err(e) => {
+                                    results[batch_idx] = Some(Err(e.to_string()));
+                                }
+                            }
+                        }
+
+                        if !prepared.is_empty() {
+                            let prep_len = prepared.len();
+                            let keep_df2_taps = prep_len <= 4
+                                && self.active_turns.load(Ordering::Relaxed) <= 4
+                                && key_mode == LoopScheduleMode::Exact
+                                && gpu.dflash2.is_some();
+                            let ov_refs: Option<Vec<&DeviceBuf>> = batch_ov_table
+                                .as_ref()
+                                .map(|v| v.iter().collect());
+                            let step_res: Result<Vec<u32>> = (|| {
+                                let GpuRuntime {
+                                    ref mut exec,
+                                    ref mut arena,
+                                    ref micro_tables,
+                                    ref mut batch_stats,
+                                    ref mut dflash2,
+                                    ..
+                                } = *gpu;
+                                self.sync_kv_cow_copies(arena, &exec.stream)?;
+                                let items: Vec<BatchDecodeItem<'_>> = prepared
+                                    .iter()
+                                    .map(|(batch_idx, pids, pencs)| {
+                                        let p = &batch[*batch_idx];
+                                        BatchDecodeItem {
+                                            token: p.token,
+                                            pos: p.pos,
+                                            micro_idx: p.micro_idx,
+                                            page_ids: pids,
+                                            res2_page_ids: pids,
+                                            page_encodings: pencs,
+                                        }
+                                    })
+                                    .collect();
+                                let sampling: Vec<(f32, i32, f32, f32)> = prepared
+                                    .iter()
+                                    .map(|(batch_idx, _, _)| {
+                                        let p = &batch[*batch_idx];
+                                        (p.temperature, p.top_k, p.top_p, p.min_p)
+                                    })
+                                    .collect();
+                                let preds = exec.decode_batch_step_with_sampling(
+                                    &items,
+                                    &sampling,
+                                    micro_tables,
+                                    arena,
+                                    ov_refs.as_deref(),
+                                    key_mode,
+                                    if keep_df2_taps { dflash2.as_ref() } else { None },
                                 )?;
+                                if keep_df2_taps {
+                                    if let Some(df) = dflash2.as_mut() {
+                                        for (si, &(batch_idx, _, _)) in prepared.iter().enumerate() {
+                                            let p = &batch[batch_idx];
+                                            df.commit_taps(
+                                                p.micro_idx,
+                                                exec.pos_dev(),
+                                                si,
+                                                1,
+                                                p.pos,
+                                                &exec.stream,
+                                            )?;
+                                        }
+                                        exec.stream.sync()?;
+                                    }
+                                }
+                                batch_stats.steps += 1;
+                                batch_stats.tokens += prep_len as u64;
+                                if prep_len > batch_stats.max_batch {
+                                    batch_stats.max_batch = prep_len;
+                                }
+                                Ok(preds)
+                            })();
+
+                            match step_res {
+                                Ok(preds) => {
+                                    for ((batch_idx, _, _), pred) in
+                                        prepared.into_iter().zip(preds.into_iter())
+                                    {
+                                        results[batch_idx] = Some(Ok(BatchDecodeReply {
+                                            accepted_drafts: Vec::new(),
+                                            next_token: pred,
+                                        }));
+                                    }
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    for (batch_idx, _, _) in prepared {
+                                        results[batch_idx] = Some(Err(msg.clone()));
+                                    }
+                                }
                             }
                         }
                     }
-                    batch_stats.steps += 1;
-                    batch_stats.tokens += b_len as u64;
-                    if b_len > batch_stats.max_batch {
-                        batch_stats.max_batch = b_len;
-                    }
-                    Ok(preds
-                        .into_iter()
-                        .map(|pred| BatchDecodeReply {
-                            accepted_drafts: Vec::new(),
-                            next_token: pred,
-                        })
-                        .collect())
-                }
-            });
 
-            match res {
-                Ok(replies) => {
-                    for (item, rep) in batch.into_iter().zip(replies.into_iter()) {
-                        let _ = item.reply.send(Ok(rep));
-                    }
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    for item in batch {
-                        let _ = item.reply.send(Err(msg.clone()));
-                    }
-                }
+                    results
+                        .into_iter()
+                        .map(|r| r.unwrap_or_else(|| Err("batch slot produced no result".to_string())))
+                        .collect()
+                });
+
+            for (item, rep) in batch.into_iter().zip(per_item_results.into_iter()) {
+                let _ = item.reply.send(rep);
             }
 
             // Yield once so all just-replied request tasks can enqueue their next token before we check empty!
@@ -1404,20 +1757,42 @@ impl BarbatosEngine {
         let overlay_handle = self.rsi.resolve_overlay(req.overlay_tag.as_deref())?;
         let overlay_id = overlay_handle.id();
 
+        let eff_top_k = req.top_k.unwrap_or(40).max(0);
+        let eff_top_p = req
+            .top_p
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.95)
+            .clamp(0.0, 1.0);
+        let eff_min_p = req
+            .min_p
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.05)
+            .clamp(0.0, 1.0);
+
         static PROF_TTFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let prof_ttft = *PROF_TTFT.get_or_init(|| std::env::var_os("BARBATOS_PROFILE_TTFT").is_some());
         let t_req0 = Instant::now();
-        let rendered = self.tokenizer.render_chat(
-            &req.messages,
-            &req.tools,
-            &ChatTemplateOptions {
-                reasoning_effort: req.reasoning_effort.clone(),
-                add_generation_prompt: true,
-                preserve_thinking: true,
-            },
-        )?;
-        let prompt_ids = self.tokenizer.encode(&rendered, true);
+        let chat_opts = ChatTemplateOptions {
+            reasoning_effort: req.reasoning_effort.clone(),
+            add_generation_prompt: true,
+            preserve_thinking: true,
+        };
+        let rendered = self
+            .tokenizer
+            .render_chat(&req.messages, &req.tools, &chat_opts)?;
+        let prompt_ids = self
+            .tokenizer
+            .render_chat_tokens(&req.messages, &req.tools, &chat_opts)?;
         let prompt_tokens = prompt_ids.len();
+        if prompt_tokens == 0 {
+            return Err(anyhow!("rendered prompt produced 0 tokens"));
+        }
+        if prompt_tokens >= self.max_context_tokens {
+            return Err(anyhow!(
+                "prompt length ({prompt_tokens} tokens) meets or exceeds max_context_tokens ({})",
+                self.max_context_tokens
+            ));
+        }
         let ms_tok = t_req0.elapsed().as_secs_f64() * 1000.0;
 
         // Check 4-slot LRU warm session + CoW prompt/system prefix cache:
@@ -1425,128 +1800,141 @@ impl BarbatosEngine {
         // 2. Longest prefix match across ALL warm sessions & `__pfx__:` snapshots -> O(1) CoW fork + D2D micro copy!
         let effective_sid = req.session_id.clone().unwrap_or_else(|| "__auto__".to_string());
         let mut cached_prompt_tokens = 0usize;
-        let (slot_id, micro_idx, prefill_start) = {
-            let mut gpu = self.gpu.lock();
-            let mut reused = None;
-            if effective_sid != "__auto__" {
-                if let Some(pos_idx) = gpu.warm_sessions.iter().rposition(|(cached_sid, cached)| {
-                    cached_sid == &effective_sid
-                        && cached.overlay_id == overlay_id
-                        && prompt_ids.len() > cached.tokens.len()
-                        && prompt_ids.starts_with(&cached.tokens)
-                }) {
-                    let (_, cached) = gpu.warm_sessions.remove(pos_idx).unwrap();
-                    cached_prompt_tokens = cached.tokens.len();
-                    reused = Some((cached.slot_id, cached.micro_idx, cached.tokens.len()));
+        let (slot_id, micro_idx, prefill_start, overlay_table) =
+            tokio::task::block_in_place(|| -> Result<(u64, usize, usize, Option<Arc<Vec<DeviceBuf>>>)> {
+                let mut gpu = self.gpu.lock();
+                let overlay_table = gpu.overlay_dev_tables.get(&overlay_id).cloned();
+                if overlay_id != BASE_OVERLAY_ID && overlay_table.is_none() {
+                    return Err(anyhow!(
+                        "RSI overlay {overlay_id:?} was unloaded before turn start"
+                    ));
                 }
-            }
-            if reused.is_none() {
-                // Find longest matching cached prefix (handles exact repeat, shared system prompt, & anonymous follow-up!)
-                let best_idx = gpu
-                    .warm_sessions
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (_, cached))| {
-                        cached.overlay_id == overlay_id
+
+                let mut reused = None;
+                if effective_sid != "__auto__" {
+                    if let Some(pos_idx) = gpu.warm_sessions.iter().rposition(|(cached_sid, cached)| {
+                        cached_sid == &effective_sid
+                            && cached.overlay_id == overlay_id
                             && prompt_ids.len() > cached.tokens.len()
-                            && cached.tokens.len() >= 16
                             && prompt_ids.starts_with(&cached.tokens)
-                    })
-                    .max_by_key(|(_, (_, cached))| cached.tokens.len())
-                    .map(|(idx, _)| idx);
-                if let Some(idx) = best_idx {
-                    let is_pfx = gpu.warm_sessions[idx].0.starts_with("__pfx__:");
-                    let same_auto = gpu.warm_sessions[idx].0 == "__auto__" && effective_sid == "__auto__";
-                    if same_auto && !is_pfx {
-                        // Move anonymous follow-up slot in-place (zero copy)
-                        let (_, cached) = gpu.warm_sessions.remove(idx).unwrap();
+                    }) {
+                        let (_, cached) = gpu.warm_sessions.remove(pos_idx).unwrap();
                         cached_prompt_tokens = cached.tokens.len();
                         reused = Some((cached.slot_id, cached.micro_idx, cached.tokens.len()));
-                    } else {
-                        // Immutable CoW fork from prefix snapshot (or cross-session prefix): keeps snapshot reusable!
-                        let src_slot = gpu.warm_sessions[idx].1.slot_id;
-                        let src_micro = gpu.warm_sessions[idx].1.micro_idx;
-                        let src_len = gpu.warm_sessions[idx].1.tokens.len();
-                        // Touch LRU position
-                        if let Some(entry) = gpu.warm_sessions.remove(idx) {
-                            gpu.warm_sessions.push_back(entry);
-                        }
-                        if let Ok(child) = self.kv.fork_slot(src_slot) {
-                            let child_slot = child.id();
-                            let child_micro = child.micro_state_id.as_u32() as usize;
-                            let GpuRuntime {
-                                ref exec,
-                                ref mut micro_pool,
-                                ref mut dflash2,
-                                ..
-                            } = *gpu;
-                            if child_micro < micro_pool.len() && src_micro < micro_pool.len() && child_micro != src_micro {
-                                let (src_m, dst_m) = if src_micro < child_micro {
-                                    let (a, b) = micro_pool.split_at_mut(child_micro);
-                                    (&a[src_micro], &mut b[0])
-                                } else {
-                                    let (a, b) = micro_pool.split_at_mut(src_micro);
-                                    (&b[0], &mut a[child_micro])
-                                };
-                                src_m.copy_into(dst_m, &exec.stream)?;
-                            }
-                            if let Some(df) = dflash2.as_mut() {
-                                df.copy_slot(src_micro, child_micro, &exec.stream)?;
-                            }
-                            cached_prompt_tokens = src_len;
-                            reused = Some((child_slot, child_micro, src_len));
-                        }
                     }
                 }
-            }
-            if let Some(r) = reused {
-                r
-            } else {
-                // Evict stale entry with the same explicit session_id if conversation diverged
-                if effective_sid != "__auto__" {
-                    if let Some(stale_idx) = gpu
+                if reused.is_none() {
+                    // Find longest matching cached prefix (handles exact repeat, shared system prompt, & anonymous follow-up!)
+                    let best_idx = gpu
                         .warm_sessions
                         .iter()
-                        .position(|(sid, _)| sid == &effective_sid)
+                        .enumerate()
+                        .filter(|(_, (_, cached))| {
+                            cached.overlay_id == overlay_id
+                                && prompt_ids.len() > cached.tokens.len()
+                                && cached.tokens.len() >= 16
+                                && prompt_ids.starts_with(&cached.tokens)
+                        })
+                        .max_by_key(|(_, (_, cached))| cached.tokens.len())
+                        .map(|(idx, _)| idx);
+                    if let Some(idx) = best_idx {
+                        let is_pfx = gpu.warm_sessions[idx].0.starts_with("__pfx__:");
+                        let same_auto = gpu.warm_sessions[idx].0 == "__auto__" && effective_sid == "__auto__";
+                        if same_auto && !is_pfx {
+                            // Move anonymous follow-up slot in-place (zero copy)
+                            let (_, cached) = gpu.warm_sessions.remove(idx).unwrap();
+                            cached_prompt_tokens = cached.tokens.len();
+                            reused = Some((cached.slot_id, cached.micro_idx, cached.tokens.len()));
+                        } else {
+                            // Immutable CoW fork from prefix snapshot (or cross-session prefix): keeps snapshot reusable!
+                            let src_slot = gpu.warm_sessions[idx].1.slot_id;
+                            let src_micro = gpu.warm_sessions[idx].1.micro_idx;
+                            let src_len = gpu.warm_sessions[idx].1.tokens.len();
+                            // Touch LRU position
+                            if let Some(entry) = gpu.warm_sessions.remove(idx) {
+                                gpu.warm_sessions.push_back(entry);
+                            }
+                            if let Ok(child) = self.kv.fork_slot(src_slot) {
+                                let child_slot = child.id();
+                                let mut fork_guard = ForkSlotGuard::new(&self.kv, child_slot);
+                                let child_micro = child.micro_state_id.as_u32() as usize;
+                                let GpuRuntime {
+                                    ref exec,
+                                    ref mut micro_pool,
+                                    ref mut dflash2,
+                                    ..
+                                } = *gpu;
+                                if child_micro < micro_pool.len()
+                                    && src_micro < micro_pool.len()
+                                    && child_micro != src_micro
+                                {
+                                    let (src_m, dst_m) = if src_micro < child_micro {
+                                        let (a, b) = micro_pool.split_at_mut(child_micro);
+                                        (&a[src_micro], &mut b[0])
+                                    } else {
+                                        let (a, b) = micro_pool.split_at_mut(src_micro);
+                                        (&b[0], &mut a[child_micro])
+                                    };
+                                    src_m.copy_into(dst_m, &exec.stream)?;
+                                }
+                                if let Some(df) = dflash2.as_mut() {
+                                    df.copy_slot(src_micro, child_micro, &exec.stream)?;
+                                }
+                                fork_guard.disarm();
+                                cached_prompt_tokens = src_len;
+                                reused = Some((child_slot, child_micro, src_len));
+                            }
+                        }
+                    }
+                }
+                if let Some((sid, midx, pf_start)) = reused {
+                    let needed_pages =
+                        prompt_ids[pf_start..].len().div_ceil(BARBATOS_PAGE_TOKENS) + 2;
+                    self.evict_warm_sessions_for_pages(&mut gpu, needed_pages, Some(sid));
+                    Ok((sid, midx, pf_start, overlay_table))
+                } else {
+                    // Evict stale entry with the same explicit session_id if conversation diverged
+                    if effective_sid != "__auto__" {
+                        if let Some(stale_idx) = gpu
+                            .warm_sessions
+                            .iter()
+                            .position(|(sid, _)| sid == &effective_sid)
+                        {
+                            let (_, old) = gpu.warm_sessions.remove(stale_idx).unwrap();
+                            let _ = self.kv.free_slot(old.slot_id);
+                        }
+                    }
+                    // Evict LRU warm sessions whenever micro-state pool or GPU KV pages are tight
+                    let needed_pages = prompt_tokens.div_ceil(BARBATOS_PAGE_TOKENS) + 2;
+                    while !gpu.warm_sessions.is_empty()
+                        && (self.kv.telemetry().active_slots >= self.max_active_slots.saturating_sub(1)
+                            || self.kv.telemetry().free_gpu_pages < needed_pages
+                            || (self.active_turns.load(Ordering::Relaxed) >= 4
+                                && self.kv.telemetry().active_slots + 2 > self.max_active_slots))
                     {
-                        let (_, old) = gpu.warm_sessions.remove(stale_idx).unwrap();
-                        let _ = self.kv.free_slot(old.slot_id);
+                        if let Some((_, old)) = gpu.warm_sessions.pop_front() {
+                            let _ = self.kv.free_slot(old.slot_id);
+                        }
                     }
-                }
-                // Evict LRU warm sessions whenever micro-state pool is tight or concurrency needs slots
-                while !gpu.warm_sessions.is_empty()
-                    && (self.kv.telemetry().active_slots >= self.max_active_slots.saturating_sub(1)
-                        || (self.active_turns.load(Ordering::Relaxed) >= 4
-                            && self.kv.telemetry().active_slots + 2 > self.max_active_slots))
-                {
-                    if let Some((_, old)) = gpu.warm_sessions.pop_front() {
-                        let _ = self.kv.free_slot(old.slot_id);
+                    let slot = self.kv.alloc_slot(overlay_id.0 as u64)?;
+                    let new_slot_id = slot.id();
+                    let new_micro = slot.micro_state_id.as_u32() as usize;
+                    let mut init_guard = ForkSlotGuard::new(&self.kv, new_slot_id);
+                    let GpuRuntime {
+                        ref exec,
+                        ref mut micro_pool,
+                        ..
+                    } = *gpu;
+                    if new_micro < micro_pool.len() {
+                        micro_pool[new_micro].zero_all(&exec.stream)?;
                     }
+                    init_guard.disarm();
+                    Ok((new_slot_id, new_micro, 0usize, overlay_table))
                 }
-                let slot = self.kv.alloc_slot(overlay_id.0 as u64)?;
-                (slot.id(), slot.micro_state_id.as_u32() as usize, 0usize)
-            }
-        };
+            })?;
 
-        // Keep track of whether we hand this slot back to `warm_session` or free it on exit
-        let kv_cleanup = Arc::clone(&self.kv);
-        struct SlotCleanup {
-            kv: Arc<KvManager>,
-            slot_id: u64,
-            keep: bool,
-        }
-        impl Drop for SlotCleanup {
-            fn drop(&mut self) {
-                if !self.keep {
-                    let _ = self.kv.free_slot(self.slot_id);
-                }
-            }
-        }
-        let mut cleanup = SlotCleanup {
-            kv: kv_cleanup,
-            slot_id,
-            keep: false,
-        };
+        // Shared slot lease keeps `slot_id` alive until both this turn AND any in-flight batch entry finish.
+        let slot_lease = SlotLease::new(Arc::clone(&self.kv), slot_id);
 
         // Build page-aligned CoW prefix checkpoints (multiples of BARBATOS_PAGE_TOKENS = 16)
         // so snapshots never split a partial tail page while keeping instant repeat/shared-prefix TTFT!
@@ -1605,22 +1993,36 @@ impl BarbatosEngine {
         let mut ms_pf_gpu = 0.0f64;
         let mut ms_snap = 0.0f64;
         let mut ms_step1 = 0.0f64;
+        let max_swa_slice = self.micro_swa_cap.saturating_sub(self.sliding_window).max(1);
         for (ckpt_end, do_snapshot) in checkpoints {
+            if tx.is_closed() {
+                return Ok(());
+            }
             if ckpt_end <= cur_pf_pos {
                 continue;
             }
             let seg_slice = &prompt_ids[cur_pf_pos..ckpt_end];
+            let seg_pages = seg_slice.len().div_ceil(BARBATOS_PAGE_TOKENS) + 1;
+            if self.kv.telemetry().free_gpu_pages < seg_pages {
+                tokio::task::block_in_place(|| {
+                    let mut gpu = self.gpu.lock();
+                    self.evict_warm_sessions_for_pages(&mut gpu, seg_pages, Some(slot_id));
+                });
+            }
             let _ = self.kv.append_tokens(slot_id, seg_slice)?;
             let (page_ids, page_encs) = self.kv.page_table_for_cuda(slot_id)?;
             let is_final_ckpt = ckpt_end == prompt_tokens;
             let mut seg_off = 0usize;
             while seg_off < seg_slice.len() {
+                if tx.is_closed() {
+                    return Ok(());
+                }
                 let busy = self.decoding_turns.load(Ordering::Relaxed) > 0
                     || self.active_turns.load(Ordering::Relaxed) > 1;
                 let slice_cap = if busy {
-                    PREFILL_SLICE_TOKENS
+                    PREFILL_SLICE_TOKENS.min(max_swa_slice)
                 } else {
-                    PREFILL_SLICE_TOKENS_SOLO.min(4096)
+                    PREFILL_SLICE_TOKENS_SOLO.min(max_swa_slice)
                 };
                 let rem = seg_slice.len() - seg_off;
                 let take = rem.min(slice_cap);
@@ -1641,7 +2043,6 @@ impl BarbatosEngine {
                             ref mut exec,
                             ref mut arena,
                             ref mut micro_pool,
-                            ref overlay_dev_tables,
                             ref mut dflash2,
                             ..
                         } = *gpu;
@@ -1651,8 +2052,8 @@ impl BarbatosEngine {
                                 df.reset_slot(micro_idx);
                             }
                         }
-                        let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
-                            .get(&overlay_id)
+                        let ov_refs: Option<Vec<&DeviceBuf>> = overlay_table
+                            .as_ref()
                             .map(|v| v.iter().collect());
                         let df_arg = if need_df2_this_slice {
                             dflash2.as_mut().map(|df| (df, micro_idx))
@@ -1662,6 +2063,7 @@ impl BarbatosEngine {
                         if is_final_slice && slice_toks.len() == 1 {
                             // Fast 1-token CUDA-Graph final prefill step (6ms + 4B D2H instead of 25ms ungraphed + 800 KiB D2H!)
                             let ts1 = Instant::now();
+                            exec.set_sampling_filter(req.top_k, req.top_p, req.min_p);
                             let tok_out = exec.decode_step_sampled_graph(
                                 slice_toks[0],
                                 slice_pos0,
@@ -1695,7 +2097,13 @@ impl BarbatosEngine {
                             ms_pf_gpu += tpf.elapsed().as_secs_f64() * 1000.0;
                             if let Some(logits) = maybe_logits {
                                 if greedy || self.active_turns.load(Ordering::Relaxed) >= 2 {
-                                    next_ready_id = Some(sample_token(&logits, req.temperature));
+                                    next_ready_id = Some(sample_token_filtered(
+                                        &logits,
+                                        req.temperature,
+                                        eff_top_k,
+                                        eff_top_p,
+                                        eff_min_p,
+                                    ));
                                 } else {
                                     cur_logits = Some(logits);
                                 }
@@ -1739,42 +2147,46 @@ impl BarbatosEngine {
                                 }
                             }
                             if self.kv.telemetry().active_slots + 2 <= self.max_active_slots {
-                            if let Ok(snap_slot) = self.kv.fork_slot(slot_id) {
-                                let snap_id = snap_slot.id();
-                                let snap_micro = snap_slot.micro_state_id.as_u32() as usize;
-                                let GpuRuntime {
-                                    ref exec,
-                                    ref mut micro_pool,
-                                    ref mut dflash2,
-                                    ..
-                                } = *gpu;
-                                if snap_micro < micro_pool.len()
-                                    && micro_idx < micro_pool.len()
-                                    && snap_micro != micro_idx
-                                {
-                                    let (src_m, dst_m) = if micro_idx < snap_micro {
-                                        let (a, b) = micro_pool.split_at_mut(snap_micro);
-                                        (&a[micro_idx], &mut b[0])
-                                    } else {
-                                        let (a, b) = micro_pool.split_at_mut(micro_idx);
-                                        (&b[0], &mut a[snap_micro])
-                                    };
-                                    src_m.copy_into(dst_m, &exec.stream)?;
+                                if let Ok(snap_slot) = self.kv.fork_slot(slot_id) {
+                                    let snap_id = snap_slot.id();
+                                    let mut snap_fork_guard = ForkSlotGuard::new(&self.kv, snap_id);
+                                    let snap_micro = snap_slot.micro_state_id.as_u32() as usize;
+                                    let GpuRuntime {
+                                        ref exec,
+                                        ref mut micro_pool,
+                                        ref mut dflash2,
+                                        ..
+                                    } = *gpu;
+                                    if snap_micro < micro_pool.len()
+                                        && micro_idx < micro_pool.len()
+                                        && snap_micro != micro_idx
+                                    {
+                                        let (src_m, dst_m) = if micro_idx < snap_micro {
+                                            let (a, b) = micro_pool.split_at_mut(snap_micro);
+                                            (&a[micro_idx], &mut b[0])
+                                        } else {
+                                            let (a, b) = micro_pool.split_at_mut(micro_idx);
+                                            (&b[0], &mut a[snap_micro])
+                                        };
+                                        src_m.copy_into(dst_m, &exec.stream)?;
+                                    }
+                                    if let Some(df) = dflash2.as_mut() {
+                                        df.copy_slot(micro_idx, snap_micro, &exec.stream)?;
+                                    }
+                                    snap_fork_guard.disarm();
+                                    gpu.warm_sessions.push_back((
+                                        pfx_key,
+                                        CachedSession {
+                                            slot_id: snap_id,
+                                            micro_idx: snap_micro,
+                                            overlay_id,
+                                            _overlay_handle: Arc::clone(&overlay_handle),
+                                            _overlay_table: overlay_table.clone(),
+                                            tokens: pfx_tokens,
+                                            is_background: req.priority == TurnPriority::Background,
+                                        },
+                                    ));
                                 }
-                                if let Some(df) = dflash2.as_mut() {
-                                    df.copy_slot(micro_idx, snap_micro, &exec.stream)?;
-                                }
-                                gpu.warm_sessions.push_back((
-                                    pfx_key,
-                                    CachedSession {
-                                        slot_id: snap_id,
-                                        micro_idx: snap_micro,
-                                        overlay_id,
-                                        tokens: pfx_tokens,
-                                        is_background: req.priority == TurnPriority::Background,
-                                    },
-                                ));
-                            }
                             }
                         }
                         ms_snap += tsn.elapsed().as_secs_f64() * 1000.0;
@@ -1855,34 +2267,18 @@ impl BarbatosEngine {
         let mut outer_tool_call_seq = 0usize;
 
         // Only allocate a TIR rollback snapshot when TIR is enabled (avoids stealing micro-state slots for plain chat!)
-        let mut active_snapshot = if req.tir_mode != TirMode::Off {
-            self.kv.snapshot_slot(slot_id).ok()
-        } else {
-            None
-        };
-        if let Some(ref snap) = active_snapshot {
-            let snap_micro = snap.micro_state_id.as_u32() as usize;
-            let mut gpu = self.gpu.lock();
-            let GpuRuntime {
-                ref exec,
-                ref mut micro_pool,
-                ..
-            } = *gpu;
-            if snap_micro < micro_pool.len() && snap_micro != micro_idx {
-                let (src, dst) = if micro_idx < snap_micro {
-                    let (a, b) = micro_pool.split_at_mut(snap_micro);
-                    (&a[micro_idx], &mut b[0])
-                } else {
-                    let (a, b) = micro_pool.split_at_mut(micro_idx);
-                    (&b[0], &mut a[snap_micro])
-                };
-                src.copy_into(dst, &exec.stream)?;
-                exec.stream.sync()?;
-            }
-        }
+        let mut active_snapshot = SnapshotGuard::new(
+            Arc::clone(&self.kv),
+            if req.tir_mode != TirMode::Off {
+                self.capture_tir_snapshot(slot_id, micro_idx)?
+            } else {
+                None
+            },
+        );
         let mut tokens_since_snapshot = 0usize;
         let t_decode = Instant::now();
-        let max_steps = req.max_tokens.max(1);
+        let remaining_ctx = self.max_context_tokens.saturating_sub(prompt_tokens);
+        let max_steps = req.max_tokens.max(1).min(remaining_ctx);
 
         // Register this turn as actively decoding so the continuous-batch leader coalesces all active decoders!
         self.decoding_turns.fetch_add(1, Ordering::AcqRel);
@@ -1892,13 +2288,23 @@ impl BarbatosEngine {
         let mut pending_verified: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
 
         while completion_tokens < max_steps {
+            if tx.is_closed() {
+                return Ok(());
+            }
             let (next_id, from_pending) = if let Some(tid) = pending_verified.pop_front() {
                 (tid, true)
             } else if let Some(tid) = next_ready_id.take() {
                 (tid, false)
             } else {
+                let logits = cur_logits.take();
                 (
-                    sample_token(cur_logits.as_deref().unwrap_or(&[]), req.temperature),
+                    sample_token_filtered(
+                        logits.as_deref().unwrap_or(&[]),
+                        req.temperature,
+                        eff_top_k,
+                        eff_top_p,
+                        eff_min_p,
+                    ),
                     false,
                 )
             };
@@ -1949,7 +2355,10 @@ impl BarbatosEngine {
                     ReasoningGuardAction::WrapToModelHeader { reason, .. } => {
                         let inj_text = "<|end_message|><|message_model|>";
                         let inj_ids = self.tokenizer.encode(inj_text, true);
-                        if inj_ids.is_empty() || completion_tokens >= max_steps {
+                        if inj_ids.is_empty()
+                            || completion_tokens >= max_steps
+                            || seq_tokens.len() + inj_ids.len() > self.max_context_tokens
+                        {
                             finish_reason = "stop".to_string();
                             break;
                         }
@@ -1963,43 +2372,38 @@ impl BarbatosEngine {
                         stream_parser.reset();
                         let _ = stream_parser.feed(inj_text);
                         let pos0 = seq_tokens.len();
+                        let needed_pages = inj_ids.len().div_ceil(BARBATOS_PAGE_TOKENS) + 1;
+                        if self.kv.telemetry().free_gpu_pages < needed_pages {
+                            tokio::task::block_in_place(|| {
+                                let mut gpu = self.gpu.lock();
+                                self.evict_warm_sessions_for_pages(&mut gpu, needed_pages, Some(slot_id));
+                            });
+                        }
                         let _ = self.kv.append_tokens(slot_id, &inj_ids)?;
                         seq_tokens.extend_from_slice(&inj_ids);
                         let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
-                        {
+                        let logits = tokio::task::block_in_place(|| -> Result<Vec<f32>> {
                             let mut gpu = self.gpu.lock();
-                            let r2 = pids.clone();
-                            let GpuRuntime {
-                                ref mut exec,
-                                ref mut arena,
-                                ref mut micro_pool,
-                                ref overlay_dev_tables,
-                                ref mut dflash2,
-                                ..
-                            } = *gpu;
-                            let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
-                                .get(&overlay_id)
-                                .map(|v| v.iter().collect());
-                            let logits = exec
-                                .forward_chunk(
-                                    &inj_ids,
-                                    pos0,
-                                    &mut micro_pool[micro_idx],
-                                    arena,
-                                    &pids,
-                                    &r2,
-                                    &pencs,
-                                    ov_refs.as_deref(),
-                                    req.loop_mode,
-                                    true,
-                                    dflash2.as_mut().map(|df| (df, micro_idx)),
-                                )?
-                                .unwrap();
-                            if greedy {
-                                next_ready_id = Some(sample_token(&logits, 0.0));
-                            } else {
-                                cur_logits = Some(logits);
-                            }
+                            self.forward_chunk_synced(
+                                &mut gpu,
+                                &inj_ids,
+                                pos0,
+                                micro_idx,
+                                &pids,
+                                &pencs,
+                                overlay_table.as_ref(),
+                                req.loop_mode,
+                                true,
+                                true,
+                            )?
+                            .ok_or_else(|| anyhow!("WrapToModelHeader forward_chunk returned no logits"))
+                        })?;
+                        if greedy {
+                            next_ready_id = Some(sample_token_filtered(
+                                &logits, 0.0, eff_top_k, eff_top_p, eff_min_p,
+                            ));
+                        } else {
+                            cur_logits = Some(logits);
                         }
                         continue;
                     }
@@ -2013,7 +2417,10 @@ impl BarbatosEngine {
                             "<|message_model|><|content_text|>"
                         };
                         let inj_ids = self.tokenizer.encode(inj_text, true);
-                        if inj_ids.is_empty() || completion_tokens >= max_steps {
+                        if inj_ids.is_empty()
+                            || completion_tokens >= max_steps
+                            || seq_tokens.len() + inj_ids.len() > self.max_context_tokens
+                        {
                             finish_reason = "stop".to_string();
                             break;
                         }
@@ -2027,43 +2434,38 @@ impl BarbatosEngine {
                         stream_parser.reset();
                         let _ = stream_parser.feed(inj_text);
                         let pos0 = seq_tokens.len();
+                        let needed_pages = inj_ids.len().div_ceil(BARBATOS_PAGE_TOKENS) + 1;
+                        if self.kv.telemetry().free_gpu_pages < needed_pages {
+                            tokio::task::block_in_place(|| {
+                                let mut gpu = self.gpu.lock();
+                                self.evict_warm_sessions_for_pages(&mut gpu, needed_pages, Some(slot_id));
+                            });
+                        }
                         let _ = self.kv.append_tokens(slot_id, &inj_ids)?;
                         seq_tokens.extend_from_slice(&inj_ids);
                         let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
-                        {
+                        let logits = tokio::task::block_in_place(|| -> Result<Vec<f32>> {
                             let mut gpu = self.gpu.lock();
-                            let r2 = pids.clone();
-                            let GpuRuntime {
-                                ref mut exec,
-                                ref mut arena,
-                                ref mut micro_pool,
-                                ref overlay_dev_tables,
-                                ref mut dflash2,
-                                ..
-                            } = *gpu;
-                            let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
-                                .get(&overlay_id)
-                                .map(|v| v.iter().collect());
-                            let logits = exec
-                                .forward_chunk(
-                                    &inj_ids,
-                                    pos0,
-                                    &mut micro_pool[micro_idx],
-                                    arena,
-                                    &pids,
-                                    &r2,
-                                    &pencs,
-                                    ov_refs.as_deref(),
-                                    req.loop_mode,
-                                    true,
-                                    dflash2.as_mut().map(|df| (df, micro_idx)),
-                                )?
-                                .unwrap();
-                            if greedy {
-                                next_ready_id = Some(sample_token(&logits, 0.0));
-                            } else {
-                                cur_logits = Some(logits);
-                            }
+                            self.forward_chunk_synced(
+                                &mut gpu,
+                                &inj_ids,
+                                pos0,
+                                micro_idx,
+                                &pids,
+                                &pencs,
+                                overlay_table.as_ref(),
+                                req.loop_mode,
+                                true,
+                                true,
+                            )?
+                            .ok_or_else(|| anyhow!("ForceOpenAnswer forward_chunk returned no logits"))
+                        })?;
+                        if greedy {
+                            next_ready_id = Some(sample_token_filtered(
+                                &logits, 0.0, eff_top_k, eff_top_p, eff_min_p,
+                            ));
+                        } else {
+                            cur_logits = Some(logits);
                         }
                         continue;
                     }
@@ -2193,14 +2595,16 @@ impl BarbatosEngine {
                                 let branch_budget = fork_max_toks.clamp(16, 128);
                                 let mut summaries = Vec::new();
                                 for (ti, task) in tasks.iter().take(4).enumerate() {
-                                    match self.run_cow_fork_branch(
-                                        slot_id,
-                                        micro_idx,
-                                        &seq_tokens,
-                                        overlay_id,
-                                        task,
-                                        branch_budget,
-                                    ) {
+                                    match tokio::task::block_in_place(|| {
+                                        self.run_cow_fork_branch(
+                                            slot_id,
+                                            micro_idx,
+                                            &seq_tokens,
+                                            overlay_table.as_ref(),
+                                            task,
+                                            branch_budget,
+                                        )
+                                    }) {
                                         Ok(ans) => summaries.push(format!("[branch {ti}]: {ans}")),
                                         Err(e) => summaries.push(format!("[branch {ti} skipped]: {e}")),
                                     }
@@ -2332,29 +2736,34 @@ impl BarbatosEngine {
                                 telemetry_marker,
                                 ..
                             } => {
-                                if let Some(ref snap) = active_snapshot {
+                                if let Some(snap) = active_snapshot.as_ref() {
                                     if self.kv.rollback_slot(slot_id, snap).is_ok() {
                                         let snap_micro = snap.micro_state_id.as_u32() as usize;
-                                        let mut gpu = self.gpu.lock();
-                                        if snap_micro < gpu.micro_pool.len() && snap_micro != micro_idx {
-                                            let GpuRuntime {
-                                                ref exec,
-                                                ref mut micro_pool,
-                                                ..
-                                            } = *gpu;
-                                            let (src, dst) = if snap_micro < micro_idx {
-                                                let (a, b) = micro_pool.split_at_mut(micro_idx);
-                                                (&a[snap_micro], &mut b[0])
-                                            } else {
-                                                let (a, b) = micro_pool.split_at_mut(snap_micro);
-                                                (&b[0], &mut a[micro_idx])
-                                            };
-                                            src.copy_into(dst, &exec.stream)?;
-                                        }
-                                        if let Some(df) = gpu.dflash2.as_mut() {
-                                            df.truncate_hi(micro_idx, snap.seq_len);
-                                        }
-                                        seq_tokens.truncate(snap.seq_len);
+                                        let snap_seq_len = snap.seq_len;
+                                        tokio::task::block_in_place(|| -> Result<()> {
+                                            let mut gpu = self.gpu.lock();
+                                            if snap_micro < gpu.micro_pool.len() && snap_micro != micro_idx {
+                                                let GpuRuntime {
+                                                    ref exec,
+                                                    ref mut micro_pool,
+                                                    ..
+                                                } = *gpu;
+                                                let (src, dst) = if snap_micro < micro_idx {
+                                                    let (a, b) = micro_pool.split_at_mut(micro_idx);
+                                                    (&a[snap_micro], &mut b[0])
+                                                } else {
+                                                    let (a, b) = micro_pool.split_at_mut(snap_micro);
+                                                    (&b[0], &mut a[micro_idx])
+                                                };
+                                                src.copy_into(dst, &exec.stream)?;
+                                                exec.stream.sync()?;
+                                            }
+                                            if let Some(df) = gpu.dflash2.as_mut() {
+                                                df.truncate_hi(micro_idx, snap_seq_len);
+                                            }
+                                            Ok(())
+                                        })?;
+                                        seq_tokens.truncate(snap_seq_len);
                                         let _ = tx.send(EngineEvent::ReasoningDelta(telemetry_marker));
                                         inject_text = format!("{tombstone_block}\n");
                                         rolled_back = true;
@@ -2384,51 +2793,58 @@ impl BarbatosEngine {
                                 inj_ids.push(next_id);
                             }
                             inj_ids.extend_from_slice(&self.tokenizer.encode(&inject_text, true));
-                            let pos0 = seq_tokens.len();
-                            let _ = self.kv.append_tokens(slot_id, &inj_ids)?;
-                            seq_tokens.extend_from_slice(&inj_ids);
-                            let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
+                            if !inj_ids.is_empty()
+                                && seq_tokens.len() + inj_ids.len() <= self.max_context_tokens
                             {
-                                let mut gpu = self.gpu.lock();
-                                let r2 = pids.clone();
-                                let GpuRuntime {
-                                    ref mut exec,
-                                    ref mut arena,
-                                    ref mut micro_pool,
-                                    ref overlay_dev_tables,
-                                    ref mut dflash2,
-                                    ..
-                                } = *gpu;
-                                let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
-                                    .get(&overlay_id)
-                                    .map(|v| v.iter().collect());
-                                let logits = exec
-                                    .forward_chunk(
+                                let pos0 = seq_tokens.len();
+                                let needed_pages = inj_ids.len().div_ceil(BARBATOS_PAGE_TOKENS) + 1;
+                                if self.kv.telemetry().free_gpu_pages < needed_pages {
+                                    tokio::task::block_in_place(|| {
+                                        let mut gpu = self.gpu.lock();
+                                        self.evict_warm_sessions_for_pages(
+                                            &mut gpu,
+                                            needed_pages,
+                                            Some(slot_id),
+                                        );
+                                    });
+                                }
+                                let _ = self.kv.append_tokens(slot_id, &inj_ids)?;
+                                seq_tokens.extend_from_slice(&inj_ids);
+                                let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
+                                let logits = tokio::task::block_in_place(|| -> Result<Vec<f32>> {
+                                    let mut gpu = self.gpu.lock();
+                                    self.forward_chunk_synced(
+                                        &mut gpu,
                                         &inj_ids,
                                         pos0,
-                                        &mut micro_pool[micro_idx],
-                                        arena,
+                                        micro_idx,
                                         &pids,
-                                        &r2,
                                         &pencs,
-                                        ov_refs.as_deref(),
+                                        overlay_table.as_ref(),
                                         req.loop_mode,
                                         true,
-                                        dflash2.as_mut().map(|df| (df, micro_idx)),
+                                        true,
                                     )?
-                                    .unwrap();
+                                    .ok_or_else(|| {
+                                        anyhow!("TIR injection forward_chunk returned no logits")
+                                    })
+                                })?;
                                 if greedy {
-                                    next_ready_id = Some(sample_token(&logits, 0.0));
+                                    next_ready_id = Some(sample_token_filtered(
+                                        &logits, 0.0, eff_top_k, eff_top_p, eff_min_p,
+                                    ));
                                 } else {
                                     cur_logits = Some(logits);
                                 }
+                                active_snapshot.clear();
+                                active_snapshot
+                                    .replace(self.capture_tir_snapshot(slot_id, micro_idx)?);
+                                tokens_since_snapshot = 0;
+                                continue;
+                            } else if seq_tokens.len() + inj_ids.len() > self.max_context_tokens {
+                                finish_reason = "length".to_string();
+                                break;
                             }
-                            if let Some(old_snap) = active_snapshot.take() {
-                                let _ = self.kv.release_snapshot(old_snap);
-                            }
-                            active_snapshot = self.kv.snapshot_slot(slot_id).ok();
-                            tokens_since_snapshot = 0;
-                            continue;
                         }
                     }
                 }
@@ -2462,6 +2878,10 @@ impl BarbatosEngine {
                     let mut inj_ids = Vec::with_capacity(8);
                     inj_ids.push(next_id);
                     inj_ids.extend_from_slice(&self.tokenizer.encode(inj_text, true));
+                    if seq_tokens.len() + inj_ids.len() > self.max_context_tokens {
+                        finish_reason = "length".to_string();
+                        break;
+                    }
                     tracing::warn!(
                         reason = log_label,
                         detail,
@@ -2469,50 +2889,53 @@ impl BarbatosEngine {
                         "barbatos: forcing wrap out of reasoning"
                     );
                     next_ready_id = None;
+                    if !utf8_buf.is_empty() {
+                        let rem = String::from_utf8_lossy(&utf8_buf).into_owned();
+                        utf8_buf.clear();
+                        for ev in stream_parser.feed(&rem) {
+                            if let Inkling2StreamEvent::Reasoning(s) = ev {
+                                let _ = tx.send(EngineEvent::ReasoningDelta(s));
+                            }
+                        }
+                    }
                     for ev in stream_parser.feed(inj_text) {
                         if let Inkling2StreamEvent::Reasoning(s) = ev {
                             let _ = tx.send(EngineEvent::ReasoningDelta(s));
                         }
                     }
                     let pos0 = seq_tokens.len();
+                    let needed_pages = inj_ids.len().div_ceil(BARBATOS_PAGE_TOKENS) + 1;
+                    if self.kv.telemetry().free_gpu_pages < needed_pages {
+                        tokio::task::block_in_place(|| {
+                            let mut gpu = self.gpu.lock();
+                            self.evict_warm_sessions_for_pages(&mut gpu, needed_pages, Some(slot_id));
+                        });
+                    }
                     let _ = self.kv.append_tokens(slot_id, &inj_ids)?;
                     seq_tokens.extend_from_slice(&inj_ids);
                     let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
-                    {
+                    let logits = tokio::task::block_in_place(|| -> Result<Vec<f32>> {
                         let mut gpu = self.gpu.lock();
-                        let r2 = pids.clone();
-                        let GpuRuntime {
-                            ref mut exec,
-                            ref mut arena,
-                            ref mut micro_pool,
-                            ref overlay_dev_tables,
-                            ref mut dflash2,
-                            ..
-                        } = *gpu;
-                        self.sync_kv_cow_copies(arena, &exec.stream)?;
-                        let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
-                            .get(&overlay_id)
-                            .map(|v| v.iter().collect());
-                        let logits = exec
-                            .forward_chunk(
-                                &inj_ids,
-                                pos0,
-                                &mut micro_pool[micro_idx],
-                                arena,
-                                &pids,
-                                &r2,
-                                &pencs,
-                                ov_refs.as_deref(),
-                                req.loop_mode,
-                                true,
-                                dflash2.as_mut().map(|df| (df, micro_idx)),
-                            )?
-                            .unwrap();
-                        if greedy {
-                            next_ready_id = Some(sample_token(&logits, 0.0));
-                        } else {
-                            cur_logits = Some(logits);
-                        }
+                        self.forward_chunk_synced(
+                            &mut gpu,
+                            &inj_ids,
+                            pos0,
+                            micro_idx,
+                            &pids,
+                            &pencs,
+                            overlay_table.as_ref(),
+                            req.loop_mode,
+                            true,
+                            true,
+                        )?
+                        .ok_or_else(|| anyhow!("ReasoningGuard forward_chunk returned no logits"))
+                    })?;
+                    if greedy {
+                        next_ready_id = Some(sample_token_filtered(
+                            &logits, 0.0, eff_top_k, eff_top_p, eff_min_p,
+                        ));
+                    } else {
+                        cur_logits = Some(logits);
                     }
                     continue;
                 }
@@ -2529,21 +2952,33 @@ impl BarbatosEngine {
 
             // Advance GPU state!
             let pos = seq_tokens.len();
-            let use_continuous_batch = self.active_turns.load(Ordering::Relaxed) >= 2
+            if pos >= self.max_context_tokens {
+                finish_reason = "length".to_string();
+                break;
+            }
+            let use_continuous_batch = self.decoding_turns.load(Ordering::Relaxed) >= 2
                 && !matches!(req.loop_mode, LoopScheduleMode::Contrastive { .. });
 
             if use_continuous_batch {
                 // Multi-user Continuous Batching (c=2..4 auto-upgrades to Batched DFlash2; c=5..16 pure B-row!)
-                let rem = max_steps.saturating_sub(completion_tokens + 1);
+                let rem = max_steps
+                    .saturating_sub(completion_tokens + 1)
+                    .min(self.max_context_tokens.saturating_sub(pos + 1));
                 let rep = self
                     .submit_batch_decode(
                         slot_id,
+                        Arc::clone(&slot_lease),
                         next_id,
                         pos,
                         micro_idx,
                         rem,
                         req.temperature,
+                        eff_top_k,
+                        eff_top_p,
+                        eff_min_p,
                         overlay_id,
+                        Arc::clone(&overlay_handle),
+                        overlay_table.clone(),
                         req.loop_mode,
                     )
                     .await?;
@@ -2557,8 +2992,10 @@ impl BarbatosEngine {
                 next_ready_id = Some(rep.next_token);
             } else {
                 // Single-stream CUDA-Graph decode + DFlash2 Block-8 (exact greedy when temp<=0,
-                // exact GPU Gumbel-Max when temp>0 -> zero 800 KiB D2H logits, 5x faster sampled decode!)
-                let rem = max_steps.saturating_sub(completion_tokens + 1);
+                // exact GPU top-k/top-p/min-p when temp>0 -> zero 800 KiB D2H logits!)
+                let rem = max_steps
+                    .saturating_sub(completion_tokens + 1)
+                    .min(self.max_context_tokens.saturating_sub(pos + 1));
                 let allow_spec = req.loop_mode == LoopScheduleMode::Exact && rem >= 2;
                 // 1. Real 5-layer GPU DFlash2 Block-8 drafter when single-stream, loaded & eligible!
                 let draft = if allow_spec {
@@ -2587,82 +3024,104 @@ impl BarbatosEngine {
                     let mut window = Vec::with_capacity(1 + draft.len());
                     window.push(next_id);
                     window.extend_from_slice(&draft);
-                    let (reserved, pids, pencs) = self.kv.begin_spec_verify(slot_id, window.len())?;
 
-                    let verified = tokio::task::block_in_place(|| -> Result<Vec<u32>> {
-                        let mut gpu = self.gpu.lock();
-                        gpu.spec_stats.dflash2_blocks += 1;
-                        gpu.spec_stats.dflash2_proposed_tokens += draft.len() as u64;
-                        let r2 = pids.clone();
-                        let GpuRuntime {
-                            ref mut exec,
-                            ref mut arena,
-                            ref mut micro_pool,
-                            ref overlay_dev_tables,
-                            ref dflash2,
-                            ..
-                        } = *gpu;
-                        self.sync_kv_cow_copies(arena, &exec.stream)?;
-                        let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
-                            .get(&overlay_id)
-                            .map(|v| v.iter().collect());
-                        exec.set_sampling_filter(req.top_k, req.top_p, req.min_p);
-                        exec.verify_window_sampled(
-                            &window,
-                            pos,
-                            &mut micro_pool[micro_idx],
-                            arena,
-                            &pids,
-                            &r2,
-                            &pencs,
-                            ov_refs.as_deref(),
-                            req.loop_mode,
-                            req.temperature,
-                            dflash2.as_ref(),
-                        )
-                    })?;
+                    // Hold `self.gpu.lock()` continuously across `verify_window_sampled` ->
+                    // `commit_spec_verify` -> `commit_taps` so sibling requests cannot clobber
+                    // `dflash2.tap_buf` or `exec.scratch.pos_dev` between verify and tap commit!
+                    let (accepted, matched_total, bonus) =
+                        tokio::task::block_in_place(|| -> Result<(usize, usize, u32)> {
+                            let mut gpu = self.gpu.lock();
+                            let needed_pages = window.len().div_ceil(BARBATOS_PAGE_TOKENS) + 1;
+                            self.evict_warm_sessions_for_pages(&mut gpu, needed_pages, Some(slot_id));
 
-                    // Commit anchor `next_id` + all matching draft tokens.
-                    // Commit `<|end_message|>` and pause spec window right after it so TIR injection
-                    // never collides with post-tag draft tokens; never commit past turn-ending EOS.
-                    let mut accepted = 0usize;
-                    let mut matched_total = 0usize;
-                    for (i, &d_tok) in draft.iter().enumerate() {
-                        if verified[i] == d_tok {
-                            pending_verified.push_back(d_tok);
-                            matched_total += 1;
-                            if Some(d_tok) == end_sample_tok || Some(d_tok) == eot_tok {
-                                break;
+                            let (reserved, pids, pencs) =
+                                self.kv.begin_spec_verify(slot_id, window.len())?;
+                            let mut reserve_guard = SpecReserveGuard::new(Arc::clone(&self.kv), reserved);
+
+                            gpu.spec_stats.dflash2_blocks += 1;
+                            gpu.spec_stats.dflash2_proposed_tokens += draft.len() as u64;
+                            let r2 = pids.clone();
+                            let ov_refs: Option<Vec<&DeviceBuf>> = overlay_table
+                                .as_ref()
+                                .map(|v| v.iter().collect());
+
+                            let verified = {
+                                let GpuRuntime {
+                                    ref mut exec,
+                                    ref mut arena,
+                                    ref mut micro_pool,
+                                    ref dflash2,
+                                    ..
+                                } = *gpu;
+                                self.sync_kv_cow_copies(arena, &exec.stream)?;
+                                exec.set_sampling_filter(req.top_k, req.top_p, req.min_p);
+                                exec.verify_window_sampled(
+                                    &window,
+                                    pos,
+                                    &mut micro_pool[micro_idx],
+                                    arena,
+                                    &pids,
+                                    &r2,
+                                    &pencs,
+                                    ov_refs.as_deref(),
+                                    req.loop_mode,
+                                    req.temperature,
+                                    dflash2.as_ref(),
+                                )?
+                            };
+
+                            // Commit anchor `next_id` + all matching draft tokens.
+                            // Commit `<|end_message|>` and pause spec window right after it so TIR injection
+                            // never collides with post-tag draft tokens; never commit past turn-ending EOS.
+                            let mut accepted = 0usize;
+                            let mut matched_total = 0usize;
+                            for (i, &d_tok) in draft.iter().enumerate() {
+                                if verified[i] == d_tok {
+                                    matched_total += 1;
+                                    if Some(d_tok) == end_sample_tok || Some(d_tok) == eot_tok {
+                                        break;
+                                    }
+                                    accepted += 1;
+                                    if Some(d_tok) == end_msg_tok {
+                                        break;
+                                    }
+                                } else {
+                                    break;
+                                }
                             }
-                            accepted += 1;
-                            if Some(d_tok) == end_msg_tok {
-                                break;
+                            let accepted_slice = &window[..1 + accepted];
+                            let _ = self.kv.commit_spec_verify(
+                                slot_id,
+                                accepted_slice,
+                                reserve_guard.take(),
+                            )?;
+
+                            gpu.spec_stats.dflash2_accepted_tokens += matched_total as u64;
+                            let GpuRuntime {
+                                ref exec,
+                                ref mut dflash2,
+                                ..
+                            } = *gpu;
+                            if let Some(df) = dflash2.as_mut() {
+                                df.commit_taps(micro_idx, exec.pos_dev(), 0, 1 + accepted, pos, &exec.stream)?;
+                                exec.stream.sync()?;
                             }
-                        } else {
-                            break;
-                        }
+                            Ok((accepted, matched_total, verified[matched_total]))
+                        })?;
+
+                    for &d_tok in &draft[..matched_total] {
+                        pending_verified.push_back(d_tok);
                     }
-                    let accepted_slice = &window[..1 + accepted];
-                    let _ = self.kv.commit_spec_verify(slot_id, accepted_slice, reserved)?;
-                    seq_tokens.extend_from_slice(accepted_slice);
-
-                    let bonus = verified[matched_total];
+                    seq_tokens.extend_from_slice(&window[..1 + accepted]);
                     next_ready_id = Some(bonus);
-                    tokio::task::block_in_place(|| -> Result<()> {
-                        let mut gpu = self.gpu.lock();
-                        gpu.spec_stats.dflash2_accepted_tokens += matched_total as u64;
-                        let GpuRuntime {
-                            ref exec,
-                            ref mut dflash2,
-                            ..
-                        } = *gpu;
-                        if let Some(df) = dflash2.as_mut() {
-                            df.commit_taps(micro_idx, exec.pos_dev(), 0, 1 + accepted, pos, &exec.stream)?;
-                        }
-                        Ok(())
-                    })?;
                 } else {
                     // Ultra-fast CUDA-Graph single-token decode (1 cudaGraphLaunch + 4B D2H for ALL temperatures!)
+                    if self.kv.telemetry().free_gpu_pages < 2 {
+                        tokio::task::block_in_place(|| {
+                            let mut gpu = self.gpu.lock();
+                            self.evict_warm_sessions_for_pages(&mut gpu, 2, Some(slot_id));
+                        });
+                    }
                     let _ = self.kv.append_tokens(slot_id, &[next_id])?;
                     seq_tokens.push(next_id);
                     let (pids, pencs) = self.kv.page_table_for_cuda(slot_id)?;
@@ -2673,13 +3132,12 @@ impl BarbatosEngine {
                             ref mut exec,
                             ref mut arena,
                             ref mut micro_pool,
-                            ref overlay_dev_tables,
                             ref mut dflash2,
                             ..
                         } = *gpu;
                         self.sync_kv_cow_copies(arena, &exec.stream)?;
-                        let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
-                            .get(&overlay_id)
+                        let ov_refs: Option<Vec<&DeviceBuf>> = overlay_table
+                            .as_ref()
                             .map(|v| v.iter().collect());
                         exec.set_sampling_filter(req.top_k, req.top_p, req.min_p);
                         exec.decode_step_sampled_graph(
@@ -2736,65 +3194,72 @@ impl BarbatosEngine {
             }
         }
 
-        if let Some(snap) = active_snapshot.take() {
-            let _ = self.kv.release_snapshot(snap);
-        }
+        active_snapshot.clear();
 
-        // Preserve up to 4 LRU warm multi-turn sessions (keeps multi-tab Modesty instant without starving c=16!).
+        // Preserve up to MAX_WARM_SESSIONS LRU warm multi-turn sessions (keeps multi-tab Modesty instant without starving c=16!).
         // Background turns never evict interactive sessions; interactive turns evict background sessions first.
-        if (req.session_id.is_some() || seq_tokens.len() >= 128)
+        let mut kept_warm = false;
+        if !tx.is_closed()
+            && (req.session_id.is_some() || seq_tokens.len() >= 128)
             && self.active_turns.load(Ordering::Relaxed) <= MAX_WARM_SESSIONS
             && self.kv.telemetry().active_slots <= self.max_active_slots.saturating_sub(1)
         {
             let sid = effective_sid;
             let is_bg = req.priority == TurnPriority::Background;
-            let mut gpu = self.gpu.lock();
-            if let Some(dup_idx) = gpu.warm_sessions.iter().position(|(k, _)| k == &sid) {
-                let (_, old) = gpu.warm_sessions.remove(dup_idx).unwrap();
-                if old.slot_id != slot_id {
-                    let _ = self.kv.free_slot(old.slot_id);
-                }
-            }
-            let can_insert = if gpu.warm_sessions.len() < MAX_WARM_SESSIONS {
-                true
-            } else if is_bg {
-                // Background turn may only evict another background warm session.
-                if let Some(bg_idx) = gpu.warm_sessions.iter().position(|(_, s)| s.is_background) {
-                    let (_, old) = gpu.warm_sessions.remove(bg_idx).unwrap();
+            kept_warm = tokio::task::block_in_place(|| {
+                let mut gpu = self.gpu.lock();
+                if let Some(dup_idx) = gpu.warm_sessions.iter().position(|(k, _)| k == &sid) {
+                    let (_, old) = gpu.warm_sessions.remove(dup_idx).unwrap();
                     if old.slot_id != slot_id {
                         let _ = self.kv.free_slot(old.slot_id);
                     }
+                }
+                let can_insert = if gpu.warm_sessions.len() < MAX_WARM_SESSIONS {
+                    true
+                } else if is_bg {
+                    // Background turn may only evict another background warm session.
+                    if let Some(bg_idx) = gpu.warm_sessions.iter().position(|(_, s)| s.is_background) {
+                        let (_, old) = gpu.warm_sessions.remove(bg_idx).unwrap();
+                        if old.slot_id != slot_id {
+                            let _ = self.kv.free_slot(old.slot_id);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    // Interactive turn prefers evicting background sessions first, then LRU.
+                    let evict_idx = gpu
+                        .warm_sessions
+                        .iter()
+                        .position(|(_, s)| s.is_background)
+                        .unwrap_or(0);
+                    if let Some((_, old)) = gpu.warm_sessions.remove(evict_idx) {
+                        if old.slot_id != slot_id {
+                            let _ = self.kv.free_slot(old.slot_id);
+                        }
+                    }
+                    true
+                };
+                if can_insert {
+                    gpu.warm_sessions.push_back((
+                        sid,
+                        CachedSession {
+                            slot_id,
+                            micro_idx,
+                            overlay_id,
+                            _overlay_handle: Arc::clone(&overlay_handle),
+                            _overlay_table: overlay_table.clone(),
+                            tokens: seq_tokens,
+                            is_background: is_bg,
+                        },
+                    ));
+                    slot_lease.mark_kept();
                     true
                 } else {
                     false
                 }
-            } else {
-                // Interactive turn prefers evicting background sessions first, then LRU.
-                let evict_idx = gpu
-                    .warm_sessions
-                    .iter()
-                    .position(|(_, s)| s.is_background)
-                    .unwrap_or(0);
-                if let Some((_, old)) = gpu.warm_sessions.remove(evict_idx) {
-                    if old.slot_id != slot_id {
-                        let _ = self.kv.free_slot(old.slot_id);
-                    }
-                }
-                true
-            };
-            if can_insert {
-                gpu.warm_sessions.push_back((
-                    sid,
-                    CachedSession {
-                        slot_id,
-                        micro_idx,
-                        overlay_id,
-                        tokens: seq_tokens,
-                        is_background: is_bg,
-                    },
-                ));
-                cleanup.keep = true;
-            }
+            });
         }
 
         let elapsed_s = t_decode.elapsed().as_secs_f64().max(1e-6);
@@ -2824,8 +3289,8 @@ impl BarbatosEngine {
             loop_mode: loop_mode_str.to_string(),
         });
         let _ = tx.send(EngineEvent::Done { finish_reason });
-        if self.auto_residual_compact && cleanup.keep {
-            let _ = self.compact_cold_pages_for_slot(slot_id);
+        if self.auto_residual_compact && kept_warm {
+            let _ = tokio::task::block_in_place(|| self.compact_cold_pages_for_slot(slot_id));
         }
         Ok(())
     }
@@ -2836,115 +3301,207 @@ impl BarbatosEngine {
         parent_slot_id: u64,
         parent_micro_idx: usize,
         parent_tokens: &[u32],
-        overlay_id: OverlayId,
+        overlay_table: Option<&Arc<Vec<DeviceBuf>>>,
         sub_task: &str,
         max_tokens: usize,
     ) -> Result<String> {
         let child = self.kv.fork_slot(parent_slot_id)?;
         let child_slot_id = child.id();
         let child_micro_idx = child.micro_state_id.as_u32() as usize;
+        let _child_guard = ForkSlotGuard::new(&self.kv, child_slot_id);
 
-        let res = (|| -> Result<String> {
-            let prompt_suffix = format!(
-                "\n<|message_user|><|content_text|>[fork_think sub-task]: {sub_task}<|end_message|><|message_model|><|content_text|>"
-            );
-            let suffix_ids = self.tokenizer.encode(&prompt_suffix, true);
-            let _ = self.kv.append_tokens(child_slot_id, &suffix_ids)?;
-            let (mut pids, mut pencs) = self.kv.page_table_for_cuda(child_slot_id)?;
+        let prompt_suffix = format!(
+            "\n<|message_user|><|content_text|>[fork_think sub-task]: {sub_task}<|end_message|><|message_model|><|content_text|>"
+        );
+        let suffix_ids = self.tokenizer.encode(&prompt_suffix, true);
+        if suffix_ids.is_empty() {
+            return Err(anyhow!("fork_think suffix encoded to 0 tokens"));
+        }
+        if parent_tokens.len() + suffix_ids.len() >= self.max_context_tokens {
+            return Err(anyhow!("fork_think branch exceeds max_context_tokens"));
+        }
+        let needed_pages = suffix_ids.len().div_ceil(BARBATOS_PAGE_TOKENS) + 2;
+        if self.kv.telemetry().free_gpu_pages < needed_pages {
+            let mut gpu = self.gpu.lock();
+            self.evict_warm_sessions_for_pages(&mut gpu, needed_pages, Some(parent_slot_id));
+        }
+        let _ = self.kv.append_tokens(child_slot_id, &suffix_ids)?;
+        let (mut pids, mut pencs) = self.kv.page_table_for_cuda(child_slot_id)?;
 
-            let mut cur_tok = {
-                let mut gpu = self.gpu.lock();
-                if child_micro_idx < gpu.micro_pool.len() && child_micro_idx != parent_micro_idx {
-                    let GpuRuntime {
-                        ref exec,
-                        ref mut micro_pool,
-                        ..
-                    } = *gpu;
-                    let (src, dst) = if parent_micro_idx < child_micro_idx {
-                        let (a, b) = micro_pool.split_at_mut(child_micro_idx);
-                        (&a[parent_micro_idx], &mut b[0])
-                    } else {
-                        let (a, b) = micro_pool.split_at_mut(parent_micro_idx);
-                        (&b[0], &mut a[child_micro_idx])
-                    };
-                    src.copy_into(dst, &exec.stream)?;
-                }
-                let r2 = pids.clone();
+        let mut cur_tok = {
+            let mut gpu = self.gpu.lock();
+            if child_micro_idx < gpu.micro_pool.len() && child_micro_idx != parent_micro_idx {
                 let GpuRuntime {
-                    ref mut exec,
-                    ref mut arena,
+                    ref exec,
                     ref mut micro_pool,
-                    ref overlay_dev_tables,
                     ..
                 } = *gpu;
-                self.sync_kv_cow_copies(arena, &exec.stream)?;
-                let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
-                    .get(&overlay_id)
-                    .map(|v| v.iter().collect());
-                let logits = exec
-                    .forward_chunk(
-                        &suffix_ids,
-                        parent_tokens.len(),
-                        &mut micro_pool[child_micro_idx],
-                        arena,
-                        &pids,
-                        &r2,
-                        &pencs,
-                        ov_refs.as_deref(),
-                        LoopScheduleMode::Exact,
-                        true,
-                        None,
-                    )?
-                    .unwrap();
-                sample_token(&logits, 0.0)
-            };
-
-            let end_msg = self.tokenizer.special_token_id("<|end_message|>");
-            let eos = self.tokenizer.eos_token_id;
-            let mut pos = parent_tokens.len() + suffix_ids.len();
-            let mut out_ids = Vec::with_capacity(max_tokens);
-
-            for _ in 0..max_tokens {
-                if cur_tok == eos || Some(cur_tok) == end_msg {
-                    break;
-                }
-                out_ids.push(cur_tok);
-                let _ = self.kv.append_tokens(child_slot_id, &[cur_tok])?;
-                let (np, ne) = self.kv.page_table_for_cuda(child_slot_id)?;
-                pids = np;
-                pencs = ne;
-                let mut gpu = self.gpu.lock();
-                let r2 = pids.clone();
-                let GpuRuntime {
-                    ref mut exec,
-                    ref mut arena,
-                    ref mut micro_pool,
-                    ref overlay_dev_tables,
-                    ..
-                } = *gpu;
-                self.sync_kv_cow_copies(arena, &exec.stream)?;
-                let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
-                    .get(&overlay_id)
-                    .map(|v| v.iter().collect());
-                cur_tok = exec.decode_step_greedy_graph(
-                    cur_tok,
-                    pos,
-                    &mut micro_pool[child_micro_idx],
-                    arena,
-                    &pids,
-                    &r2,
-                    &pencs,
-                    ov_refs.as_deref(),
-                    LoopScheduleMode::Exact,
-                    None,
-                )?;
-                pos += 1;
+                let (src, dst) = if parent_micro_idx < child_micro_idx {
+                    let (a, b) = micro_pool.split_at_mut(child_micro_idx);
+                    (&a[parent_micro_idx], &mut b[0])
+                } else {
+                    let (a, b) = micro_pool.split_at_mut(parent_micro_idx);
+                    (&b[0], &mut a[child_micro_idx])
+                };
+                src.copy_into(dst, &exec.stream)?;
             }
-            Ok(self.tokenizer.decode(&out_ids, true).trim().to_string())
-        })();
+            let logits = self
+                .forward_chunk_synced(
+                    &mut gpu,
+                    &suffix_ids,
+                    parent_tokens.len(),
+                    child_micro_idx,
+                    &pids,
+                    &pencs,
+                    overlay_table,
+                    LoopScheduleMode::Exact,
+                    true,
+                    false,
+                )?
+                .ok_or_else(|| anyhow!("fork_think forward_chunk returned no logits"))?;
+            sample_token_filtered(&logits, 0.0, 40, 1.0, 0.0)
+        };
 
-        let _ = self.kv.free_slot(child_slot_id);
-        res
+        let end_msg = self.tokenizer.special_token_id("<|end_message|>");
+        let eos = self.tokenizer.eos_token_id;
+        let mut pos = parent_tokens.len() + suffix_ids.len();
+        let branch_steps = max_tokens.min(self.max_context_tokens.saturating_sub(pos));
+        let mut out_ids = Vec::with_capacity(branch_steps);
+
+        for _ in 0..branch_steps {
+            if cur_tok == eos || Some(cur_tok) == end_msg {
+                break;
+            }
+            out_ids.push(cur_tok);
+            let _ = self.kv.append_tokens(child_slot_id, &[cur_tok])?;
+            let (np, ne) = self.kv.page_table_for_cuda(child_slot_id)?;
+            pids = np;
+            pencs = ne;
+            let mut gpu = self.gpu.lock();
+            let r2 = pids.clone();
+            let GpuRuntime {
+                ref mut exec,
+                ref mut arena,
+                ref mut micro_pool,
+                ..
+            } = *gpu;
+            self.sync_kv_cow_copies(arena, &exec.stream)?;
+            let ov_refs: Option<Vec<&DeviceBuf>> = overlay_table.map(|v| v.iter().collect());
+            cur_tok = exec.decode_step_greedy_graph(
+                cur_tok,
+                pos,
+                &mut micro_pool[child_micro_idx],
+                arena,
+                &pids,
+                &r2,
+                &pencs,
+                ov_refs.as_deref(),
+                LoopScheduleMode::Exact,
+                None,
+            )?;
+            pos += 1;
+        }
+        Ok(self.tokenizer.decode(&out_ids, true).trim().to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_chunk_synced(
+        &self,
+        gpu: &mut GpuRuntime,
+        tokens: &[u32],
+        pos0: usize,
+        micro_idx: usize,
+        page_ids: &[u32],
+        page_encs: &[u8],
+        overlay_table: Option<&Arc<Vec<DeviceBuf>>>,
+        loop_mode: LoopScheduleMode,
+        compute_logits: bool,
+        use_dflash2: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        let r2 = page_ids.to_vec();
+        let GpuRuntime {
+            ref mut exec,
+            ref mut arena,
+            ref mut micro_pool,
+            ref mut dflash2,
+            ..
+        } = *gpu;
+        self.sync_kv_cow_copies(arena, &exec.stream)?;
+        let ov_refs: Option<Vec<&DeviceBuf>> = overlay_table.map(|v| v.iter().collect());
+        let df_arg = if use_dflash2 {
+            dflash2.as_mut().map(|df| (df, micro_idx))
+        } else {
+            None
+        };
+        exec.forward_chunk(
+            tokens,
+            pos0,
+            &mut micro_pool[micro_idx],
+            arena,
+            page_ids,
+            &r2,
+            page_encs,
+            ov_refs.as_deref(),
+            loop_mode,
+            compute_logits,
+            df_arg,
+        )
+    }
+
+    /// Allocates a TIR `KvSnapshot` AND copies GPU micro-state (`micro_idx -> snap_micro`) + syncs stream.
+    fn capture_tir_snapshot(&self, slot_id: u64, micro_idx: usize) -> Result<Option<KvSnapshot>> {
+        let Ok(snap) = self.kv.snapshot_slot(slot_id) else {
+            return Ok(None);
+        };
+        let snap_micro = snap.micro_state_id.as_u32() as usize;
+        let mut guard = SnapshotGuard::new(Arc::clone(&self.kv), Some(snap));
+        tokio::task::block_in_place(|| -> Result<()> {
+            let mut gpu = self.gpu.lock();
+            let GpuRuntime {
+                ref exec,
+                ref mut micro_pool,
+                ..
+            } = *gpu;
+            if snap_micro < micro_pool.len() && micro_idx < micro_pool.len() && snap_micro != micro_idx {
+                let (src, dst) = if micro_idx < snap_micro {
+                    let (a, b) = micro_pool.split_at_mut(snap_micro);
+                    (&a[micro_idx], &mut b[0])
+                } else {
+                    let (a, b) = micro_pool.split_at_mut(micro_idx);
+                    (&b[0], &mut a[snap_micro])
+                };
+                src.copy_into(dst, &exec.stream)?;
+                exec.stream.sync()?;
+            }
+            Ok(())
+        })?;
+        Ok(guard.take())
+    }
+
+    /// Evicts LRU warm sessions (preferring background sessions first) while GPU KV pages are below `needed_pages`.
+    fn evict_warm_sessions_for_pages(
+        &self,
+        gpu: &mut GpuRuntime,
+        needed_pages: usize,
+        keep_slot_id: Option<u64>,
+    ) {
+        while !gpu.warm_sessions.is_empty() && self.kv.telemetry().free_gpu_pages < needed_pages {
+            let evict_idx = gpu
+                .warm_sessions
+                .iter()
+                .position(|(_, s)| keep_slot_id != Some(s.slot_id) && s.is_background)
+                .or_else(|| {
+                    gpu.warm_sessions
+                        .iter()
+                        .position(|(_, s)| keep_slot_id != Some(s.slot_id))
+                });
+            let Some(idx) = evict_idx else {
+                break;
+            };
+            if let Some((_, old)) = gpu.warm_sessions.remove(idx) {
+                let _ = self.kv.free_slot(old.slot_id);
+            }
+        }
     }
 
     fn sync_kv_cow_copies(&self, arena: &mut PagedKvArenaGpu, stream: &CudaStream) -> Result<()> {
@@ -2956,14 +3513,24 @@ impl BarbatosEngine {
     }
 
     fn compact_cold_pages_for_slot(&self, slot_id: u64) -> Result<usize> {
-        // Skip compaction when another turn is waiting/active or GPU KV pressure is low (<50% used),
-        // so back-to-back warm prefix repeats NEVER stall waiting on background compaction!
-        if self.active_turns.load(Ordering::Relaxed) > 0 {
+        // Skip compaction when another turn is active (> 1, since the current finishing turn's
+        // `_active_guard` is still held!) or GPU KV pressure is low (<50% used), so back-to-back
+        // warm prefix repeats NEVER stall waiting on background compaction!
+        if self.active_turns.load(Ordering::Relaxed) > 1 {
             return Ok(0);
         }
         let tel = self.kv.telemetry();
         let gpu_used = tel.gpu_fp8_pages + tel.gpu_res2_pages;
         if gpu_used < tel.free_gpu_pages {
+            return Ok(0);
+        }
+        let mut gpu = self.gpu.lock();
+        if self.active_turns.load(Ordering::Relaxed) > 1 {
+            return Ok(0);
+        }
+        // Verify `slot_id` is still retained in `warm_sessions` under `gpu.lock()` so no concurrent
+        // eviction can free or recycle its pages while we compact them.
+        if !gpu.warm_sessions.iter().any(|(_, s)| s.slot_id == slot_id) {
             return Ok(0);
         }
         let pages = self.kv.slot_pages(slot_id)?;
@@ -2972,19 +3539,25 @@ impl BarbatosEngine {
         }
         let compact_end = pages.len() - self.hot_window_pages;
         let mut compacted = 0usize;
-        let mut gpu = self.gpu.lock();
         for &pid in &pages[..compact_end] {
-            if self.active_turns.load(Ordering::Relaxed) > 0 {
+            if self.active_turns.load(Ordering::Relaxed) > 1 {
                 break;
             }
             if let Some(meta) = self.kv.page_meta(pid) {
-                if meta.encoding == PageEncoding::Fp8Exact {
-                    let phys = pid.as_u32();
+                if meta.encoding == PageEncoding::Fp8Exact && meta.tier == PageTier::GpuVram {
+                    let Some(phys) = meta.gpu_slot else {
+                        continue;
+                    };
                     let GpuRuntime {
                         ref exec,
                         ref mut arena,
                         ..
                     } = *gpu;
+                    if (phys as usize) >= arena.max_fp8_pages
+                        || (phys as usize) >= arena.max_res2_pages
+                    {
+                        continue;
+                    }
                     exec.compact_page_to_residual_async(arena, phys, phys)?;
                     let _ = self.kv.compact_page(pid, PageEncoding::LoopResidualInt2);
                     compacted += 1;

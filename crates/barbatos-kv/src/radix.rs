@@ -172,6 +172,12 @@ impl RadixPrefixTree {
                 existing_page_id,
             };
         }
+        if let Some(&existing_node_id) = self.by_page.get(&page_id) {
+            return RadixInsertOutcome::AlreadyPresent {
+                node_id: existing_node_id,
+                existing_page_id: page_id,
+            };
+        }
 
         // Validate parent if specified; if parent was previously evicted, attach at root cleanly.
         let valid_parent = parent.filter(|p| self.nodes.contains_key(p));
@@ -515,6 +521,28 @@ mod tests {
             vec![(n2_alt, PageId(13)), (n1, PageId(11)), (n0, PageId(10))]
         );
         assert!(tree.is_empty());
+        tree.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn duplicate_page_id_rejected_preserving_invariants() {
+        let mut tree = RadixPrefixTree::new();
+        let b0 = compute_block_hash(0, 1, &[1; 16]);
+        let b1 = compute_block_hash(0, 1, &[2; 16]);
+
+        let RadixInsertOutcome::Inserted(n0) = tree.insert_block(None, 1, b0, PageId(42), 1, 1)
+        else {
+            panic!("expected insert n0");
+        };
+        let dup = tree.insert_block(None, 1, b1, PageId(42), 1, 2);
+        assert_eq!(
+            dup,
+            RadixInsertOutcome::AlreadyPresent {
+                node_id: n0,
+                existing_page_id: PageId(42),
+            }
+        );
+        assert_eq!(tree.len(), 1);
         tree.verify_invariants().unwrap();
     }
 }

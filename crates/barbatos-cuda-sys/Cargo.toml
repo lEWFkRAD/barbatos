@@ -2,6 +2,7 @@
 name = "barbatos-cuda-sys"
 version.workspace = true
 edition.workspace = true
+links = "barbatos_cuda"
 
 [dependencies]
 thiserror.workspace = true

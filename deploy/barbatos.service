@@ -47,7 +47,16 @@ Environment=BARBATOS_QWEN4_TIR=1
 Environment=LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64
 Environment=RUST_LOG=info
 
-ExecStartPre=/bin/mkdir -p %h/.cache/barbatos %t/barbatos
+# --- Security & Private Runtime/Cache Directories ---
+UMask=0077
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RuntimeDirectory=barbatos
+RuntimeDirectoryMode=0700
+CacheDirectory=barbatos
+CacheDirectoryMode=0700
+
 ExecStart=%h/barbatos/deploy/barbatos-start.sh
 
 KillMode=control-group

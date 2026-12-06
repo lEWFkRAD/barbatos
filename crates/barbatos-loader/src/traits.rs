@@ -86,16 +86,19 @@ impl LoopModelGeometry {
         loop_passes: usize,
         swa_pattern: &[bool],
     ) -> (Vec<Visit>, usize, usize) {
+        let ls = loop_start.min(n_layers);
+        let le = loop_end.min(n_layers).max(ls);
+        let passes = loop_passes.max(1);
         let mut raw = Vec::new();
-        for l in 0..loop_start {
+        for l in 0..ls {
             raw.push((l, 0usize));
         }
-        for p in 0..loop_passes {
-            for l in loop_start..loop_end {
+        for p in 0..passes {
+            for l in ls..le {
                 raw.push((l, p));
             }
         }
-        for l in loop_end..n_layers {
+        for l in le..n_layers {
             raw.push((l, 0usize));
         }
 
@@ -112,7 +115,7 @@ impl LoopModelGeometry {
             } else {
                 let idx = full_count;
                 full_count += 1;
-                if layer >= loop_start && layer < loop_end && pass == loop_passes - 1 {
+                if layer >= ls && layer < le && pass == passes - 1 {
                     last_pass_full_idx.insert(layer, idx);
                 }
                 Some(idx)
@@ -128,7 +131,7 @@ impl LoopModelGeometry {
         }
 
         for v in &mut visits {
-            if !v.is_swa && v.layer >= loop_start && v.layer < loop_end && v.pass < loop_passes - 1 {
+            if !v.is_swa && v.layer >= ls && v.layer < le && v.pass < passes - 1 {
                 v.anchor_full_visit_idx = last_pass_full_idx.get(&v.layer).copied();
             }
         }

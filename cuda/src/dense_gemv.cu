@@ -84,12 +84,28 @@ __global__ void rmsnorm_f32_kernel(
     float* dst = out + (size_t)r * dim;
 
     const int n4 = dim >> 2;
-    const float4* s4 = reinterpret_cast<const float4*>(src);
+    const bool vec4 = ((((uintptr_t)src) & 15u) == 0u)
+        && ((((uintptr_t)dst) & 15u) == 0u)
+        && (!w || (((uintptr_t)w) & 15u) == 0u);
     barbatos_pdl_wait();
+    const float* src_c = barbatos_pdl_coherent(src);
     float ss = 0.0f;
-    for (int i = tid; i < n4; i += blockDim.x) {
-        float4 v = s4[i];
-        ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+    if (vec4) {
+        const float4* s4 = reinterpret_cast<const float4*>(src_c);
+        for (int i = tid; i < n4; i += blockDim.x) {
+            float4 v = s4[i];
+            ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+        }
+        const int tail = n4 << 2;
+        for (int c = tail + tid; c < dim; c += blockDim.x) {
+            float v = src_c[c];
+            ss = fmaf(v, v, ss);
+        }
+    } else {
+        for (int c = tid; c < dim; c += blockDim.x) {
+            float v = src_c[c];
+            ss = fmaf(v, v, ss);
+        }
     }
     ss = warp_sum(ss);
     __shared__ float red[8];
@@ -102,19 +118,35 @@ __global__ void rmsnorm_f32_kernel(
     }
     __syncthreads();
     const float inv = red[0];
-    float4* d4 = reinterpret_cast<float4*>(dst);
     barbatos_pdl_launch_dependents();
-    if (w) {
-        const float4* w4 = reinterpret_cast<const float4*>(w);
-        for (int i = tid; i < n4; i += blockDim.x) {
-            float4 v = s4[i];
-            float4 wv = w4[i];
-            d4[i] = make_float4(v.x * inv * wv.x, v.y * inv * wv.y, v.z * inv * wv.z, v.w * inv * wv.w);
+    if (vec4) {
+        const float4* s4 = reinterpret_cast<const float4*>(src_c);
+        float4* d4 = reinterpret_cast<float4*>(dst);
+        const int tail = n4 << 2;
+        if (w) {
+            const float4* w4 = reinterpret_cast<const float4*>(w);
+            for (int i = tid; i < n4; i += blockDim.x) {
+                float4 v = s4[i];
+                float4 wv = w4[i];
+                d4[i] = make_float4(v.x * inv * wv.x, v.y * inv * wv.y, v.z * inv * wv.z, v.w * inv * wv.w);
+            }
+            for (int c = tail + tid; c < dim; c += blockDim.x) {
+                dst[c] = src_c[c] * inv * w[c];
+            }
+        } else {
+            for (int i = tid; i < n4; i += blockDim.x) {
+                float4 v = s4[i];
+                d4[i] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+            }
+            for (int c = tail + tid; c < dim; c += blockDim.x) {
+                dst[c] = src_c[c] * inv;
+            }
         }
     } else {
-        for (int i = tid; i < n4; i += blockDim.x) {
-            float4 v = s4[i];
-            d4[i] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+        if (w) {
+            for (int c = tid; c < dim; c += blockDim.x) dst[c] = src_c[c] * inv * w[c];
+        } else {
+            for (int c = tid; c < dim; c += blockDim.x) dst[c] = src_c[c] * inv;
         }
     }
 }
@@ -1935,9 +1967,9 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_vec_kernel(
     const uint16_t* w_row = w_bf16 + (size_t)o * in_dim;
     float acc = 0.0f;
 
-    if ((in_dim & 7) == 0 && (((uintptr_t)w_row) & 15) == 0) {
+    if ((in_dim & 7) == 0 && (((uintptr_t)w_row) & 15u) == 0u && (((uintptr_t)xp) & 15u) == 0u) {
         const uint4* wv = reinterpret_cast<const uint4*>(w_row);
-        const float4* xv = reinterpret_cast<const float4*>(xp);
+        const float4* xv = nullptr;
         const int n8 = in_dim >> 3;
         for (int i = lane; i < n8; i += 32) {
             const uint4 u = wv[i];
@@ -1950,9 +1982,12 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_vec_kernel(
             float2 f1 = __bfloat1622float2(b1);
             float2 f2 = __bfloat1622float2(b2);
             float2 f3 = __bfloat1622float2(b3);
-            if (i == lane) barbatos_pdl_wait();
-            const float4 x0 = __ldg(&xv[i * 2]);
-            const float4 x1 = __ldg(&xv[i * 2 + 1]);
+            if (i == lane) {
+                barbatos_pdl_wait();
+                xv = reinterpret_cast<const float4*>(barbatos_pdl_coherent(xp));
+            }
+            const float4 x0 = xv[i * 2];
+            const float4 x1 = xv[i * 2 + 1];
             acc = fmaf(f0.x, x0.x, acc);
             acc = fmaf(f0.y, x0.y, acc);
             acc = fmaf(f1.x, x0.z, acc);
@@ -1962,12 +1997,14 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_vec_kernel(
             acc = fmaf(f3.x, x1.z, acc);
             acc = fmaf(f3.y, x1.w, acc);
         }
+        if (lane >= n8) barbatos_pdl_wait();
     } else {
         barbatos_pdl_wait();
+        const float* xc = barbatos_pdl_coherent(xp);
         for (int c = lane; c < in_dim; c += 32) {
             __nv_bfloat16 b;
             *reinterpret_cast<uint16_t*>(&b) = w_row[c];
-            acc = fmaf(__bfloat162float(b), __ldg(&xp[c]), acc);
+            acc = fmaf(__bfloat162float(b), xc[c], acc);
         }
     }
 
@@ -1990,10 +2027,10 @@ __global__ void __launch_bounds__(128) bf16_gemm_vec_splitk_kernel(
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const uint4* wv = reinterpret_cast<const uint4*>(w_bf16 + (size_t)o * in_dim);
-    const float4* xv = reinterpret_cast<const float4*>(x);
     const int n8 = in_dim >> 3;
 
     barbatos_pdl_wait();
+    const float4* xv = reinterpret_cast<const float4*>(barbatos_pdl_coherent(x));
     float acc = 0.0f;
     for (int i = tid; i < n8; i += 128) {
         const uint4 u = __ldg(&wv[i]);
@@ -2006,8 +2043,8 @@ __global__ void __launch_bounds__(128) bf16_gemm_vec_splitk_kernel(
         const float2 f1 = __bfloat1622float2(b1);
         const float2 f2 = __bfloat1622float2(b2);
         const float2 f3 = __bfloat1622float2(b3);
-        const float4 x0 = __ldg(&xv[i * 2]);
-        const float4 x1 = __ldg(&xv[i * 2 + 1]);
+        const float4 x0 = xv[i * 2];
+        const float4 x1 = xv[i * 2 + 1];
         acc = fmaf(f0.x, x0.x, acc);
         acc = fmaf(f0.y, x0.y, acc);
         acc = fmaf(f1.x, x0.z, acc);
@@ -2052,6 +2089,7 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_tilek_kernel(
 #pragma unroll
     for (int ri = 0; ri < K_ROWS; ++ri) acc[ri] = 0.0f;
 
+    const float* x_coh = nullptr;
     for (int i = lane; i < n8; i += 32) {
         const uint4 u = __ldg(&wv[i]);
         __nv_bfloat162 b0, b1, b2, b3;
@@ -2063,13 +2101,16 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_tilek_kernel(
         const float2 f1 = __bfloat1622float2(b1);
         const float2 f2 = __bfloat1622float2(b2);
         const float2 f3 = __bfloat1622float2(b3);
-        if (i == lane) barbatos_pdl_wait();
+        if (i == lane) {
+            barbatos_pdl_wait();
+            x_coh = barbatos_pdl_coherent(x);
+        }
 #pragma unroll
         for (int ri = 0; ri < K_ROWS; ++ri) {
             if (ri < r_cnt) {
-                const float4* xv = reinterpret_cast<const float4*>(x + (size_t)(r0 + ri) * in_dim);
-                const float4 x0 = __ldg(&xv[i * 2]);
-                const float4 x1 = __ldg(&xv[i * 2 + 1]);
+                const float4* xv = reinterpret_cast<const float4*>(x_coh + (size_t)(r0 + ri) * in_dim);
+                const float4 x0 = xv[i * 2];
+                const float4 x1 = xv[i * 2 + 1];
                 float a = acc[ri];
                 a = fmaf(f0.x, x0.x, a);
                 a = fmaf(f0.y, x0.y, a);
@@ -2083,6 +2124,7 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_tilek_kernel(
             }
         }
     }
+    if (lane >= n8) barbatos_pdl_wait();
 
 #pragma unroll
     for (int ri = 0; ri < K_ROWS; ++ri) {
@@ -2122,6 +2164,7 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_tile8_kernel(
 #pragma unroll
     for (int ri = 0; ri < 8; ++ri) acc[ri] = 0.0f;
 
+    const float* x_coh = nullptr;
     for (int i = lane; i < n8; i += 32) {
         const uint4 u = wv[i];
         __nv_bfloat162 b0, b1, b2, b3;
@@ -2133,13 +2176,16 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_tile8_kernel(
         const float2 f1 = __bfloat1622float2(b1);
         const float2 f2 = __bfloat1622float2(b2);
         const float2 f3 = __bfloat1622float2(b3);
-        if (i == lane) barbatos_pdl_wait();
+        if (i == lane) {
+            barbatos_pdl_wait();
+            x_coh = barbatos_pdl_coherent(x);
+        }
 #pragma unroll
         for (int ri = 0; ri < 8; ++ri) {
             if (ri < r_cnt) {
-                const float4* xv = reinterpret_cast<const float4*>(x + (size_t)(r0 + ri) * in_dim);
-                const float4 x0 = __ldg(&xv[i * 2]);
-                const float4 x1 = __ldg(&xv[i * 2 + 1]);
+                const float4* xv = reinterpret_cast<const float4*>(x_coh + (size_t)(r0 + ri) * in_dim);
+                const float4 x0 = xv[i * 2];
+                const float4 x1 = xv[i * 2 + 1];
                 float a = acc[ri];
                 a = fmaf(f0.x, x0.x, a);
                 a = fmaf(f0.y, x0.y, a);
@@ -2153,6 +2199,7 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_tile8_kernel(
             }
         }
     }
+    if (lane >= n8) barbatos_pdl_wait();
 
 #pragma unroll
     for (int ri = 0; ri < 8; ++ri) {
@@ -2184,22 +2231,27 @@ __global__ void __launch_bounds__(128) f32_gemm_vec_kernel(
     const float* xp = x + (size_t)r * in_dim;
     const float* w_row = w_f32 + (size_t)o * in_dim;
     float acc = 0.0f;
-    if ((in_dim & 3) == 0) {
+    if ((in_dim & 3) == 0 && (((uintptr_t)w_row) & 15u) == 0u && (((uintptr_t)xp) & 15u) == 0u) {
         const float4* w4 = reinterpret_cast<const float4*>(w_row);
-        const float4* x4 = reinterpret_cast<const float4*>(xp);
+        const float4* x4 = nullptr;
         const int n4 = in_dim >> 2;
         for (int i = tid; i < n4; i += 128) {
             float4 wv = w4[i];
-            if (i == tid) barbatos_pdl_wait();
-            float4 xv = __ldg(&x4[i]);
+            if (i == tid) {
+                barbatos_pdl_wait();
+                x4 = reinterpret_cast<const float4*>(barbatos_pdl_coherent(xp));
+            }
+            float4 xv = x4[i];
             acc = fmaf(wv.x, xv.x, acc);
             acc = fmaf(wv.y, xv.y, acc);
             acc = fmaf(wv.z, xv.z, acc);
             acc = fmaf(wv.w, xv.w, acc);
         }
+        if (tid >= n4) barbatos_pdl_wait();
     } else {
         barbatos_pdl_wait();
-        for (int c = tid; c < in_dim; c += 128) acc = fmaf(w_row[c], __ldg(&xp[c]), acc);
+        const float* xc = barbatos_pdl_coherent(xp);
+        for (int c = tid; c < in_dim; c += 128) acc = fmaf(w_row[c], xc[c], acc);
     }
     acc = warp_sum(acc);
     __shared__ float sm[4];
@@ -2232,18 +2284,23 @@ __global__ void __launch_bounds__(128) f32_gemm_tile4_kernel(
     const int n4 = in_dim >> 2;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
+    const float* x_coh = nullptr;
     for (int i = tid; i < n4; i += 128) {
         const float4 wv = w4[i];
-        if (i == tid) barbatos_pdl_wait();
+        if (i == tid) {
+            barbatos_pdl_wait();
+            x_coh = barbatos_pdl_coherent(x);
+        }
 #pragma unroll
         for (int ri = 0; ri < 4; ++ri) {
             if (ri < r_cnt) {
-                const float4* x4 = reinterpret_cast<const float4*>(x + (size_t)(r0 + ri) * in_dim);
-                const float4 xv = __ldg(&x4[i]);
+                const float4* x4 = reinterpret_cast<const float4*>(x_coh + (size_t)(r0 + ri) * in_dim);
+                const float4 xv = x4[i];
                 acc[ri] = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[ri]))));
             }
         }
     }
+    if (tid >= n4) barbatos_pdl_wait();
     __shared__ float sm[4][4];
 #pragma unroll
     for (int ri = 0; ri < 4; ++ri) {
@@ -2523,6 +2580,7 @@ __global__ void __launch_bounds__(128) bf16_gemm_tile64_mma_kernel(
     }
 
     barbatos_pdl_wait();
+    const float* x_coh = barbatos_pdl_coherent(x_f32);
     for (int k0 = 0; k0 < in_dim; k0 += 32) {
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
@@ -2540,9 +2598,9 @@ __global__ void __launch_bounds__(128) bf16_gemm_tile64_mma_kernel(
                 s_w[idx][ld_u4 + 2] = 0u; s_w[idx][ld_u4 + 3] = 0u;
             }
             if (gr < rows) {
-                const float* xp = x_f32 + (size_t)gr * in_dim + k0 + ld_k8;
-                const float4 x0 = __ldg(reinterpret_cast<const float4*>(xp));
-                const float4 x1 = __ldg(reinterpret_cast<const float4*>(xp + 4));
+                const float* xp = x_coh + (size_t)gr * in_dim + k0 + ld_k8;
+                const float4 x0 = *reinterpret_cast<const float4*>(xp);
+                const float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
                 s_x[idx][ld_u4 + 0] = u32_from_bf162_dg(__floats2bfloat162_rn(x0.x, x0.y));
                 s_x[idx][ld_u4 + 1] = u32_from_bf162_dg(__floats2bfloat162_rn(x0.z, x0.w));
                 s_x[idx][ld_u4 + 2] = u32_from_bf162_dg(__floats2bfloat162_rn(x1.x, x1.y));
@@ -2639,6 +2697,7 @@ __global__ void __launch_bounds__(128) bf16_gemm_tile32_mma_kernel(
     acc[1][0] = acc[1][1] = acc[1][2] = acc[1][3] = 0.0f;
 
     barbatos_pdl_wait();
+    const float* x_coh = barbatos_pdl_coherent(x_f32);
     for (int k0 = 0; k0 < in_dim; k0 += 32) {
         if (gm < out_dim) {
             const uint4 wu = __ldg(reinterpret_cast<const uint4*>(w_bf16 + (size_t)gm * in_dim + k0 + ld_k8));
@@ -2651,9 +2710,9 @@ __global__ void __launch_bounds__(128) bf16_gemm_tile32_mma_kernel(
             s_w[ld_row][ld_u4 + 2] = 0u; s_w[ld_row][ld_u4 + 3] = 0u;
         }
         if (gr < rows) {
-            const float* xp = x_f32 + (size_t)gr * in_dim + k0 + ld_k8;
-            const float4 x0 = __ldg(reinterpret_cast<const float4*>(xp));
-            const float4 x1 = __ldg(reinterpret_cast<const float4*>(xp + 4));
+            const float* xp = x_coh + (size_t)gr * in_dim + k0 + ld_k8;
+            const float4 x0 = *reinterpret_cast<const float4*>(xp);
+            const float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
             s_x[ld_row][ld_u4 + 0] = u32_from_bf162_dg(__floats2bfloat162_rn(x0.x, x0.y));
             s_x[ld_row][ld_u4 + 1] = u32_from_bf162_dg(__floats2bfloat162_rn(x0.z, x0.w));
             s_x[ld_row][ld_u4 + 2] = u32_from_bf162_dg(__floats2bfloat162_rn(x1.x, x1.y));
@@ -2785,65 +2844,6 @@ __global__ void __launch_bounds__(SPLIT_K * 32) bf16_gemm_rows8_mma_splitk_kerne
     }
 }
 
-__global__ void __launch_bounds__(128) bf16_gemm_rows8_mma_nosmem_kernel(
-    const uint16_t* __restrict__ w_bf16,
-    const float* __restrict__ x_f32,
-    float* __restrict__ out,
-    int32_t rows,
-    int32_t out_dim,
-    int32_t in_dim
-) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int grp = lane >> 2;
-    const int t4 = lane & 3;
-    const int m0 = blockIdx.x * 64 + warp * 16;
-    if (m0 >= out_dim) return;
-
-    const int row_m0 = m0 + grp;
-    const int row_m1 = m0 + grp + 8;
-    const bool v_m0 = (row_m0 < out_dim);
-    const bool v_m1 = (row_m1 < out_dim);
-    const bool v_nr = (grp < rows);
-
-    const uint32_t* w0 = reinterpret_cast<const uint32_t*>(w_bf16 + (size_t)(v_m0 ? row_m0 : 0) * in_dim);
-    const uint32_t* w1 = reinterpret_cast<const uint32_t*>(w_bf16 + (size_t)(v_m1 ? row_m1 : 0) * in_dim);
-    const float* xr = x_f32 + (size_t)(v_nr ? grp : 0) * in_dim;
-
-    const int n16 = in_dim >> 4;
-    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
-    barbatos_pdl_wait();
-    for (int kb = 0; kb < n16; ++kb) {
-        const int w_off = (kb << 3) + t4;
-        const uint32_t a0 = v_m0 ? __ldg(&w0[w_off])     : 0u;
-        const uint32_t a1 = v_m1 ? __ldg(&w1[w_off])     : 0u;
-        const uint32_t a2 = v_m0 ? __ldg(&w0[w_off + 4]) : 0u;
-        const uint32_t a3 = v_m1 ? __ldg(&w1[w_off + 4]) : 0u;
-
-        uint32_t b0 = 0u, b1 = 0u;
-        if (v_nr) {
-            const int x_off = (kb << 4) + (t4 << 1);
-            const float2 xf0 = *reinterpret_cast<const float2*>(xr + x_off);
-            const float2 xf1 = *reinterpret_cast<const float2*>(xr + x_off + 8);
-            b0 = u32_from_bf162_dg(__floats2bfloat162_rn(xf0.x, xf0.y));
-            b1 = u32_from_bf162_dg(__floats2bfloat162_rn(xf1.x, xf1.y));
-        }
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-            : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
-        );
-    }
-    barbatos_pdl_launch_dependents();
-    const int r0 = t4 * 2;
-    const int r1 = r0 + 1;
-    if (v_m0 && r0 < rows) out[(size_t)r0 * out_dim + row_m0] = c0;
-    if (v_m0 && r1 < rows) out[(size_t)r1 * out_dim + row_m0] = c1;
-    if (v_m1 && r0 < rows) out[(size_t)r0 * out_dim + row_m1] = c2;
-    if (v_m1 && r1 < rows) out[(size_t)r1 * out_dim + row_m1] = c3;
-}
-
 // Single-pass small-output BF16 GEMM (out_dim <= 8, e.g. hc_inject [4, 8192] & shexp_scalar [1, 2048]):
 // Grid: (rows), Block: 256 -> reads x[r] ONCE from HBM and dots against all `out_dim` weight rows in registers!
 __global__ void __launch_bounds__(256) bf16_gemm_small_out_kernel(
@@ -2923,32 +2923,41 @@ __global__ void __launch_bounds__(64) q8_0_soa_shexp_swiglu_scalar_1row_kernel(
     const int n_ff_blocks = (n_ff + 1) >> 1;
 
     barbatos_pdl_wait();
+    const float* x_coh = barbatos_pdl_coherent(x_f32);
     if (blockIdx.x == (unsigned)n_ff_blocks) {
         const int n8 = in_dim >> 3;
-        const uint4* wv = reinterpret_cast<const uint4*>(w_gate_inp_bf16);
-        const float4* xv = reinterpret_cast<const float4*>(x_f32);
         float acc = 0.0f;
-        for (int i = tid; i < n8; i += 64) {
-            const uint4 u = __ldg(&wv[i]);
-            __nv_bfloat162 b0, b1, b2, b3;
-            *reinterpret_cast<uint32_t*>(&b0) = u.x;
-            *reinterpret_cast<uint32_t*>(&b1) = u.y;
-            *reinterpret_cast<uint32_t*>(&b2) = u.z;
-            *reinterpret_cast<uint32_t*>(&b3) = u.w;
-            const float2 f0 = __bfloat1622float2(b0);
-            const float2 f1 = __bfloat1622float2(b1);
-            const float2 f2 = __bfloat1622float2(b2);
-            const float2 f3 = __bfloat1622float2(b3);
-            const float4 x0 = __ldg(&xv[i * 2]);
-            const float4 x1 = __ldg(&xv[i * 2 + 1]);
-            acc = fmaf(f0.x, x0.x, acc);
-            acc = fmaf(f0.y, x0.y, acc);
-            acc = fmaf(f1.x, x0.z, acc);
-            acc = fmaf(f1.y, x0.w, acc);
-            acc = fmaf(f2.x, x1.x, acc);
-            acc = fmaf(f2.y, x1.y, acc);
-            acc = fmaf(f3.x, x1.z, acc);
-            acc = fmaf(f3.y, x1.w, acc);
+        if ((((uintptr_t)w_gate_inp_bf16) & 15u) == 0u && (((uintptr_t)x_coh) & 15u) == 0u) {
+            const uint4* wv = reinterpret_cast<const uint4*>(w_gate_inp_bf16);
+            const float4* xv = reinterpret_cast<const float4*>(x_coh);
+            for (int i = tid; i < n8; i += 64) {
+                const uint4 u = __ldg(&wv[i]);
+                __nv_bfloat162 b0, b1, b2, b3;
+                *reinterpret_cast<uint32_t*>(&b0) = u.x;
+                *reinterpret_cast<uint32_t*>(&b1) = u.y;
+                *reinterpret_cast<uint32_t*>(&b2) = u.z;
+                *reinterpret_cast<uint32_t*>(&b3) = u.w;
+                const float2 f0 = __bfloat1622float2(b0);
+                const float2 f1 = __bfloat1622float2(b1);
+                const float2 f2 = __bfloat1622float2(b2);
+                const float2 f3 = __bfloat1622float2(b3);
+                const float4 x0 = xv[i * 2];
+                const float4 x1 = xv[i * 2 + 1];
+                acc = fmaf(f0.x, x0.x, acc);
+                acc = fmaf(f0.y, x0.y, acc);
+                acc = fmaf(f1.x, x0.z, acc);
+                acc = fmaf(f1.y, x0.w, acc);
+                acc = fmaf(f2.x, x1.x, acc);
+                acc = fmaf(f2.y, x1.y, acc);
+                acc = fmaf(f3.x, x1.z, acc);
+                acc = fmaf(f3.y, x1.w, acc);
+            }
+        } else {
+            for (int c = tid; c < in_dim; c += 64) {
+                __nv_bfloat16 b;
+                *reinterpret_cast<uint16_t*>(&b) = w_gate_inp_bf16[c];
+                acc = fmaf(__bfloat162float(b), x_coh[c], acc);
+            }
         }
         acc = warp_sum(acc);
         __shared__ float s_sc[2];
@@ -2965,7 +2974,7 @@ __global__ void __launch_bounds__(64) q8_0_soa_shexp_swiglu_scalar_1row_kernel(
     const int n_blocks = in_dim >> 5;
     __shared__ SmemQ8_1 s_x[64];
     for (int b = warp; b < n_blocks; b += 2) {
-        const float v = __ldg(&x_f32[(b << 5) + lane]);
+        const float v = x_coh[(b << 5) + lane];
         const float amax = warp_max(fabsf(v));
         const float d = amax / 127.0f;
         const float inv_d = (d > 0.0f) ? (127.0f / amax) : 0.0f;
@@ -3039,9 +3048,10 @@ __global__ void __launch_bounds__(128) q8_0_soa_shexp_down_add_1row_kernel(
     const int n_blocks = n_ff >> 5;
 
     barbatos_pdl_wait();
+    const float* sh_coh = barbatos_pdl_coherent(shexp_h);
     __shared__ SmemQ8_1 s_h[32];
     for (int b = warp; b < n_blocks; b += 4) {
-        const float v = __ldg(&shexp_h[(b << 5) + lane]);
+        const float v = sh_coh[(b << 5) + lane];
         const float amax = warp_max(fabsf(v));
         const float d = amax / 127.0f;
         const float inv_d = (d > 0.0f) ? (127.0f / amax) : 0.0f;
@@ -3338,6 +3348,7 @@ int32_t barbatos_embed_rmsnorm_bf16(
     void* stream
 ) {
     if (rows <= 0) return 0;
+    if (n_embd <= 0) return (int32_t)cudaErrorInvalidValue;
     embed_rmsnorm_bf16_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(
         embed_bf16, norm_w, token_ids, out_f32, n_embd, eps);
     return (int32_t)cudaGetLastError();
@@ -3353,6 +3364,7 @@ int32_t barbatos_rmsnorm_f32(
     void* stream
 ) {
     if (rows <= 0) return 0;
+    if (dim <= 0) return (int32_t)cudaErrorInvalidValue;
     return (int32_t)barbatos_launch_pdl(rmsnorm_f32_kernel, dim3(rows), dim3(256), 0, stream, x, w, out, dim, eps);
 }
 
@@ -3366,6 +3378,7 @@ int32_t barbatos_q8_0_gemm_f32(
     void* stream
 ) {
     if (rows <= 0 || out_dim <= 0) return 0;
+    if (in_dim <= 0 || in_dim > 4096 || (in_dim & 31) != 0) return (int32_t)cudaErrorInvalidValue;
     dim3 grid((out_dim + 1) / 2, rows);
     q8_0_gemm_dp4a_kernel<<<grid, 64, 0, (cudaStream_t)stream>>>(
         (const uint8_t*)w_q8_0, x_f32, out_f32, out_dim, in_dim);
@@ -3379,7 +3392,8 @@ int32_t barbatos_quantize_q8_1_f32(
     int32_t in_dim,
     void* stream
 ) {
-    if (rows <= 0 || in_dim <= 0) return 0;
+    if (rows <= 0) return 0;
+    if (in_dim <= 0 || (in_dim & 31) != 0) return (int32_t)cudaErrorInvalidValue;
     const int32_t n_blocks = in_dim >> 5;
     if (rows <= 32 && n_blocks > 8) {
         dim3 grid((unsigned)((n_blocks + 7) / 8), (unsigned)rows);
@@ -3400,6 +3414,7 @@ int32_t barbatos_q8_0_soa_gemm_preq_f32(
     void* stream
 ) {
     if (rows <= 0 || out_dim <= 0) return 0;
+    if (in_dim <= 0 || (in_dim & 31) != 0) return (int32_t)cudaErrorInvalidValue;
     const int32_t tile64_ctas = ((out_dim + 63) / 64) * ((rows + 127) / 128);
     if (rows >= 64 && tile64_ctas >= 64 && (in_dim & 127) == 0) {
         dim3 grid((out_dim + 63) / 64, (rows + 127) / 128);
@@ -3467,6 +3482,7 @@ int32_t barbatos_q8_0_soa_swiglu_preq_f32(
     void* stream
 ) {
     if (rows <= 0 || n_ff <= 0) return 0;
+    if (in_dim <= 0 || (in_dim & 31) != 0) return (int32_t)cudaErrorInvalidValue;
     if (rows >= 64 && (in_dim & 127) == 0) {
         dim3 grid((n_ff + 31) / 32, (rows + 31) / 32);
         q8_0_soa_swiglu_preq_tile32_mma_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
@@ -3513,6 +3529,7 @@ int32_t barbatos_q8_0_soa_gemm_q6_preq_f32(
 ) {
     int32_t total = d0 + d1 + d2 + d3 + d4 + d5;
     if (rows <= 0 || total <= 0) return 0;
+    if (in_dim <= 0 || (in_dim & 31) != 0) return (int32_t)cudaErrorInvalidValue;
     if (rows >= 64 && (in_dim & 127) == 0) {
         const int32_t t0 = (d0 + 63) / 64;
         const int32_t t1 = (d1 + 63) / 64;
@@ -3603,6 +3620,7 @@ int32_t barbatos_q8_0_gemm_preq_f32(
     void* stream
 ) {
     if (rows <= 0 || out_dim <= 0) return 0;
+    if (in_dim <= 0 || (in_dim & 31) != 0) return (int32_t)cudaErrorInvalidValue;
     if (rows >= 4 && (in_dim & 31) == 0) {
         if (rows >= 32 && out_dim >= 1024) {
             dim3 grid((out_dim + 63) / 64, (rows + 63) / 64);
@@ -3636,6 +3654,7 @@ int32_t barbatos_q8_0_gemm_q4_preq_f32(
 ) {
     int32_t total = d0 + d1 + d2 + d3;
     if (rows <= 0 || total <= 0) return 0;
+    if (in_dim <= 0 || (in_dim & 31) != 0) return (int32_t)cudaErrorInvalidValue;
     dim3 grid((total + 3) / 4, rows);
     q8_0_gemm_q4_preq_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
         (const uint8_t*)w0, out0, d0,
@@ -3660,7 +3679,8 @@ int32_t barbatos_q8_0_soa_shexp_fused_1row_f32(
     int32_t in_dim,
     void* stream
 ) {
-    if (in_dim <= 0 || n_ff <= 0 || out_dim <= 0) return 0;
+    if (in_dim <= 0 || n_ff <= 0 || out_dim <= 0) return (int32_t)cudaErrorInvalidValue;
+    if (in_dim > 2048 || n_ff > 1024 || (in_dim & 31) != 0 || (n_ff & 31) != 0) return (int32_t)cudaErrorInvalidValue;
     const unsigned g1 = (unsigned)((n_ff + 1) / 2 + 1);
     cudaError_t err = barbatos_launch_pdl(
         q8_0_soa_shexp_swiglu_scalar_1row_kernel, dim3(g1), dim3(64), 0, stream,
@@ -3689,7 +3709,10 @@ int32_t barbatos_q8_0_soa_shexp_fused_multi_f32(
     int32_t in_dim,
     void* stream
 ) {
-    if (rows <= 0 || in_dim <= 0 || n_ff <= 0 || out_dim <= 0) return 0;
+    if (rows <= 0) return 0;
+    if (rows > 8 || in_dim <= 0 || n_ff <= 0 || out_dim <= 0 || (in_dim & 31) != 0 || (n_ff & 31) != 0) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
     const unsigned g1 = (unsigned)((n_ff >> 5) + 1);
     cudaError_t err = barbatos_launch_pdl(
         q8_0_soa_shexp_swiglu_q8_scalar_multi_kernel, dim3(g1), dim3(256), 0, stream,
@@ -3714,6 +3737,7 @@ int32_t barbatos_bf16_gemm_f32(
     void* stream
 ) {
     if (rows <= 0 || out_dim <= 0) return 0;
+    if (in_dim <= 0) return (int32_t)cudaErrorInvalidValue;
     if (rows >= 1 && out_dim <= 8 && (in_dim & 7) == 0
         && (((uintptr_t)w_bf16) & 15) == 0 && (((uintptr_t)x_f32) & 15) == 0) {
         return (int32_t)barbatos_launch_pdl(bf16_gemm_small_out_kernel, dim3((unsigned)rows), dim3(256), 0, stream,
@@ -3737,7 +3761,7 @@ int32_t barbatos_bf16_gemm_f32(
         return (int32_t)barbatos_launch_pdl(bf16_gemm_rows8_mma_splitk_kernel<4>, grid, dim3(128), 0, stream,
             w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
     }
-    if (rows >= 2 && (in_dim & 7) == 0 && (((uintptr_t)w_bf16) & 15) == 0) {
+    if (rows >= 2 && (in_dim & 7) == 0 && (((uintptr_t)w_bf16) & 15) == 0 && (((uintptr_t)x_f32) & 15) == 0) {
         if (out_dim <= 256) {
             dim3 grid(out_dim, (rows + 7) / 8);
             return (int32_t)barbatos_launch_pdl(bf16_gemm_tile8_kernel<1>, grid, dim3(32), 0, stream,
@@ -3796,13 +3820,14 @@ int32_t barbatos_f32_gemm_f32(
     void* stream
 ) {
     if (rows <= 0 || out_dim <= 0) return 0;
-    if (rows >= 32 && (in_dim & 15) == 0) {
+    if (in_dim <= 0) return (int32_t)cudaErrorInvalidValue;
+    if (rows >= 32 && (in_dim & 15) == 0 && (((uintptr_t)w_f32) & 15u) == 0u && (((uintptr_t)x_f32) & 15u) == 0u) {
         dim3 grid((out_dim + 63) / 64, (rows + 63) / 64);
         f32_gemm_tile64_mma_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
             w_f32, x_f32, out_f32, rows, out_dim, in_dim);
         return (int32_t)cudaGetLastError();
     }
-    if (rows >= 2 && (in_dim & 3) == 0) {
+    if (rows >= 2 && (in_dim & 3) == 0 && (((uintptr_t)w_f32) & 15u) == 0u && (((uintptr_t)x_f32) & 15u) == 0u) {
         dim3 grid(out_dim, (rows + 3) / 4);
         return (int32_t)barbatos_launch_pdl(f32_gemm_tile4_kernel, grid, dim3(128), 0, stream,
             w_f32, x_f32, out_f32, rows, out_dim, in_dim);

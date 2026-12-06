@@ -17,7 +17,11 @@ typedef struct {
 } BarbatosGpuInfo;
 
 // Page encodings for the 8 full-attention visits (page_size = 16 tokens)
+#ifdef __cplusplus
+enum BarbatosKvEncoding : uint8_t {
+#else
 enum BarbatosKvEncoding {
+#endif
     BARBATOS_KV_FP8_EXACT = 0,          // Full FP8 E4M3 per visit
     BARBATOS_KV_LOOP_RESIDUAL_INT2 = 1, // Pass-2 FP8 anchor + rotated INT2 residuals for Pass 0/1
     BARBATOS_KV_LOOP_ANCHOR_SHARED = 2, // Pass 0/1 reuse Pass-2 FP8 anchor directly
@@ -63,8 +67,16 @@ int32_t barbatos_argmax_f32(
     void* stream
 );
 
+// 16-byte device parameter struct for barbatos_sample_gumbel_f32.
+// When per_row != 0, sample_params_dev points to an array of `rows` structs (one per row).
+typedef struct BarbatosGumbelParams {
+    float inv_temp;
+    uint32_t per_row;
+    uint64_t seed;
+} BarbatosGumbelParams;
+
 // GPU-side CUDA-Graph-capturable exact Gumbel-Max sampler (when params->inv_temp <= 0, exact greedy argmax).
-// sample_params_dev points to 16-byte device struct { float inv_temp; uint32_t pad; uint64_t seed; }.
+// sample_params_dev points to 16-byte device struct BarbatosGumbelParams { float inv_temp; uint32_t per_row; uint64_t seed; }.
 int32_t barbatos_sample_gumbel_f32(
     const float* logits,
     int32_t* out_ids,
@@ -74,8 +86,20 @@ int32_t barbatos_sample_gumbel_f32(
     void* stream
 );
 
+// 32-byte device parameter struct for barbatos_sample_topkp_f32.
+// When per_row != 0, params_dev points to an array of `rows` structs (one per row).
+typedef struct BarbatosTopKpParams {
+    float inv_temp;
+    float min_p;
+    float top_p;
+    int32_t top_k;
+    uint64_t seed;
+    uint32_t per_row;
+    uint32_t pad;
+} BarbatosTopKpParams;
+
 // GPU-side CUDA-Graph-capturable exact temperature + min_p + top_k (<=64) + top_p nucleus sampler.
-// params_dev points to 32-byte struct { float inv_temp; float min_p; float top_p; int32_t top_k; uint64_t seed; uint32_t per_row; uint32_t pad; }.
+// params_dev points to 32-byte struct BarbatosTopKpParams { float inv_temp; float min_p; float top_p; int32_t top_k; uint64_t seed; uint32_t per_row; uint32_t pad; }.
 int32_t barbatos_sample_topkp_f32(
     const float* logits,
     int32_t* out_ids,
@@ -539,7 +563,7 @@ int32_t barbatos_swa_attn_f32(
     int32_t window,
     float* out,              // [rows, 3072] (may be NULL if out_q8_1 is provided)
     void* out_q8_1,          // optional [rows, 96] SmemQ8_1 output
-    float* splitk_scratch,   // optional [4 * 24 * 130] scratch for multi-block Split-K when rows==1
+    float* splitk_scratch,   // optional Split-K scratch: up to 1.22 MiB (rows*24*8*132*4 B for rows=2..32; 4*24*130*4 B for rows==1)
     void* stream
 );
 
@@ -584,7 +608,7 @@ int32_t barbatos_paged_full_attn_f32(
     int32_t res_slot_idx,          // 0..3 for looped non-anchor visits, or -1
     float* out,                    // [rows, 3072] (may be NULL if out_q8_1 is provided)
     void* out_q8_1,                // optional [rows, 96] SmemQ8_1 output
-    float* splitk_scratch,         // optional [4 * 24 * 130] scratch for multi-block Split-K when rows==1
+    float* splitk_scratch,         // optional Split-K scratch: up to 1.22 MiB (rows*24*8*132*4 B for rows=2..32; 4*24*130*4 B for rows==1)
     void* stream
 );
 
@@ -661,7 +685,7 @@ int32_t barbatos_moe_forward_overlay(
     const uint64_t* expert_ptrs,   // [n_expert] device array of device pointers (from active RSI overlay!)
     float* scratch_gu,             // [rows * k * n_ff] FP32 scratch for hidden h
     float* out_f32,                // [rows, n_embd]
-    void* scratch_q8_1,            // pre-quantized Q8_1 scratch for Q8_0 coda experts (L20..23)
+    void* scratch_q8_1,            // pre-quantized Q8_1 / MMA scratch (up to ~86 MiB for NVFP4 large-batch prefill; also used by Q8_0 coda experts L20..23)
     int32_t rows,
     int32_t n_embd,
     int32_t n_ff,

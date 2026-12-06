@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::security::{
-    classify_readonly_terminal, is_denied_sensitive_path, is_readonly_execute_code,
+    classify_readonly_terminal, is_denied_sensitive_path, is_denied_sensitive_path_in_cwd,
+    is_readonly_execute_code,
 };
 use crate::tier0::extract_calc_arg;
 
@@ -201,7 +202,7 @@ pub struct PassOutcome {
 
 impl PassOutcome {
     pub fn failed(&self) -> bool {
-        self.is_error || self.output.trim_start().starts_with("ERROR:")
+        self.is_error
     }
 }
 
@@ -290,11 +291,17 @@ impl TirSessionConfig {
 // Streaming Tool-Call Detector
 // ---------------------------------------------------------------------------
 
+/// Maximum buffered bytes allowed for a single streaming tool call payload (64 KiB).
+const MAX_CALL_BUF_BYTES: usize = 65_536;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DetectorState {
     Idle,
     /// Inside `<|content_tool_call|>...<|end_message|>` or `<|content_invoke_tool_json|>...<|end_message|>`.
-    InTaggedCall { header_name: Option<String> },
+    InTaggedCall {
+        header_name: Option<String>,
+        overflowed: bool,
+    },
     /// Accumulating a standalone JSON object `{ ... }` that looks like a tool call.
     InBareJson {
         depth: usize,
@@ -349,8 +356,11 @@ impl ToolCallDetector {
                         break;
                     }
                 }
-                DetectorState::InTaggedCall { header_name } => {
-                    if !self.step_tagged_call(header_name, &mut out) {
+                DetectorState::InTaggedCall {
+                    header_name,
+                    overflowed,
+                } => {
+                    if !self.step_tagged_call(header_name, overflowed, &mut out) {
                         break;
                     }
                 }
@@ -372,12 +382,19 @@ impl ToolCallDetector {
     pub fn flush(&mut self) -> Vec<ToolCall> {
         let mut out = Vec::new();
         match self.state.clone() {
-            DetectorState::InTaggedCall { header_name } => {
-                self.call_buf.push_str(&self.buf);
-                self.buf.clear();
-                if let Some(tc) = parse_tool_call_payload(header_name.as_deref(), &self.call_buf) {
-                    out.push(tc);
+            DetectorState::InTaggedCall {
+                header_name,
+                overflowed,
+            } => {
+                if !overflowed && self.call_buf.len() + self.buf.len() <= MAX_CALL_BUF_BYTES {
+                    self.call_buf.push_str(&self.buf);
+                    if let Some(tc) =
+                        parse_tool_call_payload(header_name.as_deref(), &self.call_buf)
+                    {
+                        out.push(tc);
+                    }
                 }
+                self.buf.clear();
                 self.call_buf.clear();
                 self.state = DetectorState::Idle;
             }
@@ -407,7 +424,11 @@ impl ToolCallDetector {
         // 3. Bare `{` starting a JSON tool call object
         let pos_tool_call = self.buf.find(TAG_CONTENT_TOOL_CALL);
         let pos_invoke_json = self.buf.find(TAG_CONTENT_INVOKE_TOOL_JSON);
-        let pos_brace = find_potential_json_tool_start(&self.buf);
+        let json_scan = scan_potential_json_tool_start(&self.buf);
+        let pos_brace = match json_scan {
+            JsonStartScan::Found(p) => Some(p),
+            JsonStartScan::Pending(_) | JsonStartScan::None => None,
+        };
 
         let earliest_tag = match (pos_tool_call, pos_invoke_json) {
             (Some(a), Some(b)) => Some((a.min(b), a <= b)),
@@ -429,7 +450,10 @@ impl ToolCallDetector {
                 let after = tag_pos + tag.len();
                 self.buf.drain(..after);
                 self.call_buf.clear();
-                self.state = DetectorState::InTaggedCall { header_name };
+                self.state = DetectorState::InTaggedCall {
+                    header_name,
+                    overflowed: false,
+                };
                 return true;
             }
         }
@@ -446,7 +470,8 @@ impl ToolCallDetector {
             return true;
         }
 
-        // Keep only a suffix that could be a prefix of one of our tags or `<|message_model|>name`
+        // Keep only a suffix that could be a prefix of one of our tags, `<|message_model|>name`,
+        // or a partial bare-JSON tool-call prefix like `{"na`.
         let keep = hold_back_len(
             &self.buf,
             &[
@@ -466,9 +491,14 @@ impl ToolCallDetector {
         } else {
             keep
         };
+        let keep_json = match json_scan {
+            JsonStartScan::Pending(pending_pos) => self.buf.len().saturating_sub(pending_pos),
+            _ => 0,
+        };
+        let keep_total = keep_with_header.max(keep_json);
 
-        if self.buf.len() > keep_with_header {
-            let mut drop_len = self.buf.len() - keep_with_header;
+        if self.buf.len() > keep_total {
+            let mut drop_len = self.buf.len() - keep_total;
             while drop_len > 0 && !self.buf.is_char_boundary(drop_len) {
                 drop_len -= 1;
             }
@@ -480,14 +510,17 @@ impl ToolCallDetector {
     fn step_tagged_call(
         &mut self,
         header_name: Option<String>,
+        overflowed: bool,
         out: &mut Vec<ToolCall>,
     ) -> bool {
         if let Some(end_pos) = self.buf.find(TAG_END_MESSAGE) {
-            self.call_buf.push_str(&self.buf[..end_pos]);
-            self.buf.drain(..end_pos + TAG_END_MESSAGE.len());
-            if let Some(tc) = parse_tool_call_payload(header_name.as_deref(), &self.call_buf) {
-                out.push(tc);
+            if !overflowed && self.call_buf.len() + end_pos <= MAX_CALL_BUF_BYTES {
+                self.call_buf.push_str(&self.buf[..end_pos]);
+                if let Some(tc) = parse_tool_call_payload(header_name.as_deref(), &self.call_buf) {
+                    out.push(tc);
+                }
             }
+            self.buf.drain(..end_pos + TAG_END_MESSAGE.len());
             self.call_buf.clear();
             self.state = DetectorState::Idle;
             return !self.buf.is_empty();
@@ -500,8 +533,17 @@ impl ToolCallDetector {
             while move_len > 0 && !self.buf.is_char_boundary(move_len) {
                 move_len -= 1;
             }
-            self.call_buf.push_str(&self.buf[..move_len]);
-            self.buf.drain(..move_len);
+            if overflowed || self.call_buf.len() + move_len > MAX_CALL_BUF_BYTES {
+                self.call_buf.clear();
+                self.buf.drain(..move_len);
+                self.state = DetectorState::InTaggedCall {
+                    header_name,
+                    overflowed: true,
+                };
+            } else {
+                self.call_buf.push_str(&self.buf[..move_len]);
+                self.buf.drain(..move_len);
+            }
         }
         false
     }
@@ -540,7 +582,7 @@ impl ToolCallDetector {
                 }
                 _ => {}
             }
-            if self.call_buf.len() > 65_536 {
+            if self.call_buf.len() > MAX_CALL_BUF_BYTES {
                 // Guard against unbounded malformed JSON
                 self.buf.drain(..consumed);
                 self.call_buf.clear();
@@ -602,32 +644,38 @@ fn extract_header_tool_name(prefix: &str) -> Option<String> {
     }
 }
 
-fn find_potential_json_tool_start(buf: &str) -> Option<usize> {
+enum JsonStartScan {
+    Found(usize),
+    Pending(usize),
+    None,
+}
+
+fn scan_potential_json_tool_start(buf: &str) -> JsonStartScan {
     let mut search_from = 0usize;
     while let Some(rel) = buf[search_from..].find('{') {
         let pos = search_from + rel;
         let tail = &buf[pos..];
         // Heuristic: only capture bare JSON when it looks like a tool-call envelope (`"name"` or `"tool"`).
-        // Wait if buffer is still very short and could still become `{"name":...}`.
+        // Hold back if the buffer ends inside a partial key prefix like `{`, `{"`, or `{"na`.
         let prefix_after_brace = tail[1..].trim_start();
         if prefix_after_brace.starts_with("\"name\"")
             || prefix_after_brace.starts_with("\"tool\"")
             || prefix_after_brace.starts_with("\"args\"")
             || prefix_after_brace.starts_with("\"arguments\"")
         {
-            return Some(pos);
+            return JsonStartScan::Found(pos);
         }
-        // If the buffer ends inside one of those keys, don't advance past it yet.
-        if "\"name\"".starts_with(prefix_after_brace)
-            || "\"tool\"".starts_with(prefix_after_brace)
-            || "\"args\"".starts_with(prefix_after_brace)
-            || "\"arguments\"".starts_with(prefix_after_brace)
+        if tail.len() <= 64
+            && ("\"name\"".starts_with(prefix_after_brace)
+                || "\"tool\"".starts_with(prefix_after_brace)
+                || "\"args\"".starts_with(prefix_after_brace)
+                || "\"arguments\"".starts_with(prefix_after_brace))
         {
-            return None;
+            return JsonStartScan::Pending(pos);
         }
         search_from = pos + 1;
     }
-    None
+    JsonStartScan::None
 }
 
 fn parse_tool_call_payload(header_name: Option<&str>, raw: &str) -> Option<ToolCall> {
@@ -813,9 +861,19 @@ impl TirSessionFsm {
     pub fn decide(&self, call: &ToolCall) -> TirDispatchDecision {
         let name = call.name.as_str();
         let client_owned = self.config.client_tool_names.contains(name);
+        let budget_exhausted = self.total_calls >= self.config.max_tir_calls;
 
         // 1. Tier-0 stateless/public calculators & context helpers (safe for remote callers)
         if self.config.calc_enabled && TIER0_TOOL_NAMES.contains(&name) && !client_owned {
+            if budget_exhausted {
+                return TirDispatchDecision::RefusedTier1 {
+                    tool_name: call.name.clone(),
+                    reason: format!(
+                        "TIR call budget exhausted ({}/{})",
+                        self.total_calls, self.config.max_tir_calls
+                    ),
+                };
+            }
             let arg_preview = extract_calc_arg(&call.arguments)
                 .replace('\n', "; ")
                 .chars()
@@ -842,6 +900,15 @@ impl TirSessionFsm {
                         .to_string(),
                 };
             }
+            if budget_exhausted {
+                return TirDispatchDecision::RefusedTier1 {
+                    tool_name: call.name.clone(),
+                    reason: format!(
+                        "TIR call budget exhausted ({}/{})",
+                        self.total_calls, self.config.max_tir_calls
+                    ),
+                };
+            }
             if self.config.readonly_only && TIER1_MUTATING_NAMES.contains(&name) {
                 return TirDispatchDecision::RefusedTier1 {
                     tool_name: call.name.clone(),
@@ -861,6 +928,7 @@ impl TirSessionFsm {
                     .arguments
                     .get("query")
                     .or_else(|| call.arguments.get("subproblem"))
+                    .or_else(|| call.arguments.get("task"))
                     .or_else(|| call.arguments.get("prompt"))
                     .and_then(Value::as_str)
                     .map(str::trim)
@@ -869,7 +937,9 @@ impl TirSessionFsm {
                 if text.is_empty() {
                     return TirDispatchDecision::RefusedTier1 {
                         tool_name: call.name.clone(),
-                        reason: format!("{name} requires a non-empty 'query' or 'subproblem' string"),
+                        reason: format!(
+                            "{name} requires a non-empty 'query', 'subproblem', or 'task' string"
+                        ),
                     };
                 }
                 let default_budget = if name == "motor_consult" { 256 } else { 768 };
@@ -946,6 +1016,33 @@ impl TirSessionFsm {
                 obj.entry("cwd".to_string())
                     .or_insert_with(|| Value::String(cwd.to_string()));
             }
+            if name == "fs_inspect" {
+                let effective_cwd = params
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .or(self.config.cwd.as_deref());
+                if let Some(c) = effective_cwd {
+                    if is_denied_sensitive_path(c) {
+                        return TirDispatchDecision::RefusedTier1 {
+                            tool_name: call.name.clone(),
+                            reason: "fs_inspect refused: sensitive cwd is denied".to_string(),
+                        };
+                    }
+                }
+                if let Some(p) = params
+                    .get("path")
+                    .or_else(|| params.get("file_path"))
+                    .or_else(|| params.get("target"))
+                    .and_then(Value::as_str)
+                {
+                    if is_denied_sensitive_path_in_cwd(p, effective_cwd) {
+                        return TirDispatchDecision::RefusedTier1 {
+                            tool_name: call.name.clone(),
+                            reason: format!("fs_inspect refused: sensitive path '{p}' is denied"),
+                        };
+                    }
+                }
+            }
             let op = params
                 .get("op")
                 .or_else(|| params.get("source"))
@@ -976,8 +1073,17 @@ impl TirSessionFsm {
         }
 
         // 3. Tier-1 transparent read-only interception of outer harness tools
-        //    ONLY when authorized & intercept enabled; mutating calls ALWAYS pass through!
+        //    ONLY when authorized, within budget, & intercept enabled; mutating calls ALWAYS pass through!
         if self.config.intercept_enabled() && INTERCEPT_CANDIDATE_TOOLS.contains(&name) {
+            if budget_exhausted {
+                return TirDispatchDecision::PassThroughToOuter {
+                    call: call.clone(),
+                    reason: format!(
+                        "TIR call budget exhausted ({}/{})",
+                        self.total_calls, self.config.max_tir_calls
+                    ),
+                };
+            }
             if let Some(decision) =
                 plan_readonly_intercept(call, self.config.cwd.as_deref())
             {
@@ -1104,7 +1210,6 @@ impl TirSessionFsm {
         // Deep-turn In-KV Context Folding:
         // >= 4 hops AND older hops (excluding most recent 2) total >= 1200 tokens.
         if self.config.kv_fold_enabled
-            && self.config.kv_rollback_enabled
             && self.fold_count < self.config.max_folds
             && self.hops.len() >= self.config.fold_min_hops
             && self.hops.len() > self.config.fold_keep_recent_hops
@@ -1139,7 +1244,8 @@ impl TirSessionFsm {
                         tokens_saved,
                     );
 
-                    // Replace older hops with a single compact folded hop + recent verbatim hops
+                    // Replace older hops with a single compact folded hop + recent verbatim hops,
+                    // re-indexing `hop_index` sequentially (1, 2, 3, ...).
                     let recent = self.hops[split_at..].to_vec();
                     let mut new_hops = Vec::with_capacity(1 + recent.len());
                     new_hops.push(HopRecord {
@@ -1152,7 +1258,10 @@ impl TirSessionFsm {
                         latency_ms: 0.0,
                         was_rollback: false,
                     });
-                    new_hops.extend(recent);
+                    for (idx, mut hop) in recent.into_iter().enumerate() {
+                        hop.hop_index = idx + 2;
+                        new_hops.push(hop);
+                    }
                     self.hops = new_hops;
                     self.fold_count += 1;
 
@@ -1183,7 +1292,7 @@ fn plan_readonly_intercept(call: &ToolCall, cwd: Option<&str>) -> Option<TirDisp
                 .or_else(|| args.get("file_path"))
                 .or_else(|| args.get("target"))
                 .and_then(Value::as_str)?;
-            if is_denied_sensitive_path(path) {
+            if is_denied_sensitive_path_in_cwd(path, cwd) {
                 return None;
             }
             let offset = args
@@ -1196,7 +1305,7 @@ fn plan_readonly_intercept(call: &ToolCall, cwd: Option<&str>) -> Option<TirDisp
             let end_line = args
                 .get("end_line")
                 .and_then(Value::as_u64)
-                .or_else(|| limit.map(|l| offset + l.saturating_sub(1)));
+                .or_else(|| limit.map(|l| offset.saturating_add(l.saturating_sub(1))));
             let mut params = json!({
                 "op": "read_lines",
                 "path": path,
@@ -1226,7 +1335,7 @@ fn plan_readonly_intercept(call: &ToolCall, cwd: Option<&str>) -> Option<TirDisp
                 .and_then(Value::as_str)
                 .or(cwd)
                 .unwrap_or(".");
-            if is_denied_sensitive_path(path) {
+            if is_denied_sensitive_path_in_cwd(path, cwd) {
                 return None;
             }
             let target_kind = args
@@ -1491,7 +1600,10 @@ enum Inkling2ParseState {
     /// Reading `NAME` between `<|message_model|>` and `<|content_invoke_tool_json|>`.
     Name,
     /// Reading JSON payload after `<|content_invoke_tool_json|>` or `<|content_tool_call|>`.
-    Call { header_name: Option<String> },
+    Call {
+        header_name: Option<String>,
+        overflowed: bool,
+    },
 }
 
 /// Incremental zero-leak parser for Inkling-2's native block wire format:
@@ -1564,34 +1676,44 @@ impl Inkling2StreamParser {
         let mut call_rem = std::mem::take(&mut self.call_buf);
 
         match state {
-            Inkling2ParseState::Call { header_name } => {
-                call_rem.push_str(&rem);
-                // If complete valid JSON arrived without trailing `<|end_message|>`, emit it;
-                // if truncated mid-JSON (e.g. max_tokens), drop it cleanly without leaking raw JSON.
-                if let Some(tc) = parse_tool_call_payload(header_name.as_deref(), &call_rem) {
-                    out.push(Inkling2StreamEvent::ToolCall(tc));
+            Inkling2ParseState::Call {
+                header_name,
+                overflowed,
+            } => {
+                let rem_clean = rem.replace(TAG_END_SAMPLING, "").replace(TAG_END_MESSAGE, "");
+                if !overflowed && call_rem.len() + rem_clean.len() <= MAX_CALL_BUF_BYTES {
+                    call_rem.push_str(&rem_clean);
+                    // If complete valid JSON arrived without trailing `<|end_message|>`, emit it;
+                    // if truncated mid-JSON (e.g. max_tokens), drop it cleanly without leaking raw JSON.
+                    if let Some(tc) = parse_tool_call_payload(header_name.as_deref(), &call_rem) {
+                        out.push(Inkling2StreamEvent::ToolCall(tc));
+                    }
                 }
             }
             Inkling2ParseState::Name => {
-                let clean = strip_trailing_partial_marker(&rem);
+                let cleaned = rem.replace(TAG_END_SAMPLING, "").replace(TAG_END_MESSAGE, "");
+                let clean = strip_trailing_partial_marker(&cleaned);
                 if !clean.trim().is_empty() {
                     out.push(Inkling2StreamEvent::Content(clean.to_string()));
                 }
             }
             Inkling2ParseState::Reasoning => {
-                let clean = strip_trailing_partial_marker(&rem);
+                let cleaned = rem.replace(TAG_END_SAMPLING, "").replace(TAG_END_MESSAGE, "");
+                let clean = strip_trailing_partial_marker(&cleaned);
                 if !clean.is_empty() {
                     out.push(Inkling2StreamEvent::Reasoning(clean.to_string()));
                 }
             }
             Inkling2ParseState::Content => {
-                let clean = strip_trailing_partial_marker(&rem);
+                let cleaned = rem.replace(TAG_END_SAMPLING, "").replace(TAG_END_MESSAGE, "");
+                let clean = strip_trailing_partial_marker(&cleaned);
                 if !clean.is_empty() {
                     out.push(Inkling2StreamEvent::Content(clean.to_string()));
                 }
             }
             Inkling2ParseState::Between | Inkling2ParseState::AfterHeader => {
-                let trimmed = rem.strip_prefix(TAG_MESSAGE_MODEL).unwrap_or(&rem);
+                let cleaned = rem.replace(TAG_END_SAMPLING, "").replace(TAG_END_MESSAGE, "");
+                let trimmed = cleaned.strip_prefix(TAG_MESSAGE_MODEL).unwrap_or(&cleaned);
                 let clean = strip_trailing_partial_marker(trimmed);
                 if !clean.is_empty() {
                     out.push(Inkling2StreamEvent::Content(clean.to_string()));
@@ -1608,7 +1730,10 @@ impl Inkling2StreamParser {
             Inkling2ParseState::Reasoning => self.step_text(out, true),
             Inkling2ParseState::Content => self.step_text(out, false),
             Inkling2ParseState::Name => self.step_name(out),
-            Inkling2ParseState::Call { header_name } => self.step_call(header_name, out),
+            Inkling2ParseState::Call {
+                header_name,
+                overflowed,
+            } => self.step_call(header_name, overflowed, out),
         }
     }
 
@@ -1644,10 +1769,14 @@ impl Inkling2StreamParser {
         let pos_hdr = self.buf.find(TAG_MESSAGE_MODEL);
         let pos_inv = self.buf.find(TAG_CONTENT_INVOKE_TOOL_JSON);
         let pos_leg = self.buf.find(TAG_CONTENT_TOOL_CALL);
+        let pos_end_msg = self.buf.find(TAG_END_MESSAGE);
+        let pos_end_samp = self.buf.find(TAG_END_SAMPLING);
         let earliest = [
             pos_hdr.map(|p| (p, 0u8)),
             pos_inv.map(|p| (p, 1u8)),
             pos_leg.map(|p| (p, 2u8)),
+            pos_end_msg.map(|p| (p, 3u8)),
+            pos_end_samp.map(|p| (p, 4u8)),
         ]
         .into_iter()
         .flatten()
@@ -1672,18 +1801,40 @@ impl Inkling2StreamParser {
                     }
                     self.buf.drain(..pos + TAG_CONTENT_INVOKE_TOOL_JSON.len());
                     self.call_buf.clear();
-                    self.state = Inkling2ParseState::Call { header_name };
+                    self.state = Inkling2ParseState::Call {
+                        header_name,
+                        overflowed: false,
+                    };
                     return true;
                 }
-                _ => {
+                2 => {
                     if pos > 0 {
                         let stray = self.buf[..pos].to_string();
                         out.push(Inkling2StreamEvent::Content(stray));
                     }
                     self.buf.drain(..pos + TAG_CONTENT_TOOL_CALL.len());
                     self.call_buf.clear();
-                    self.state = Inkling2ParseState::Call { header_name: None };
+                    self.state = Inkling2ParseState::Call {
+                        header_name: None,
+                        overflowed: false,
+                    };
                     return true;
+                }
+                3 => {
+                    if pos > 0 {
+                        let stray = self.buf[..pos].to_string();
+                        out.push(Inkling2StreamEvent::Content(stray));
+                    }
+                    self.buf.drain(..pos + TAG_END_MESSAGE.len());
+                    return !self.buf.is_empty();
+                }
+                _ => {
+                    if pos > 0 {
+                        let stray = self.buf[..pos].to_string();
+                        out.push(Inkling2StreamEvent::Content(stray));
+                    }
+                    self.buf.drain(..pos + TAG_END_SAMPLING.len());
+                    return !self.buf.is_empty();
                 }
             }
         }
@@ -1718,11 +1869,17 @@ impl Inkling2StreamParser {
             (TAG_CONTENT_INVOKE_TOOL_TEXT, Inkling2ParseState::Content),
             (
                 TAG_CONTENT_INVOKE_TOOL_JSON,
-                Inkling2ParseState::Call { header_name: None },
+                Inkling2ParseState::Call {
+                    header_name: None,
+                    overflowed: false,
+                },
             ),
             (
                 TAG_CONTENT_TOOL_CALL,
-                Inkling2ParseState::Call { header_name: None },
+                Inkling2ParseState::Call {
+                    header_name: None,
+                    overflowed: false,
+                },
             ),
         ];
         for (tag, next_state) in &open_tags {
@@ -1738,6 +1895,11 @@ impl Inkling2StreamParser {
         }
         if self.buf.starts_with(TAG_END_MESSAGE) {
             self.buf.drain(..TAG_END_MESSAGE.len());
+            self.state = Inkling2ParseState::Between;
+            return !self.buf.is_empty();
+        }
+        if self.buf.starts_with(TAG_END_SAMPLING) {
+            self.buf.drain(..TAG_END_SAMPLING.len());
             self.state = Inkling2ParseState::Between;
             return !self.buf.is_empty();
         }
@@ -1764,12 +1926,14 @@ impl Inkling2StreamParser {
         let pos_inv = self.buf.find(TAG_CONTENT_INVOKE_TOOL_JSON);
         let pos_leg = self.buf.find(TAG_CONTENT_TOOL_CALL);
         let pos_hdr = self.buf.find(TAG_MESSAGE_MODEL);
+        let pos_samp = self.buf.find(TAG_END_SAMPLING);
 
         let earliest = [
             pos_end.map(|p| (p, 0u8)),
             pos_inv.map(|p| (p, 1u8)),
             pos_leg.map(|p| (p, 2u8)),
             pos_hdr.map(|p| (p, 3u8)),
+            pos_samp.map(|p| (p, 4u8)),
         ]
         .into_iter()
         .flatten()
@@ -1798,21 +1962,34 @@ impl Inkling2StreamParser {
                     emit(out, before.to_string());
                     self.buf.drain(..pos + TAG_CONTENT_INVOKE_TOOL_JSON.len());
                     self.call_buf.clear();
-                    self.state = Inkling2ParseState::Call { header_name };
+                    self.state = Inkling2ParseState::Call {
+                        header_name,
+                        overflowed: false,
+                    };
                     return true;
                 }
                 2 => {
                     emit(out, self.buf[..pos].to_string());
                     self.buf.drain(..pos + TAG_CONTENT_TOOL_CALL.len());
                     self.call_buf.clear();
-                    self.state = Inkling2ParseState::Call { header_name: None };
+                    self.state = Inkling2ParseState::Call {
+                        header_name: None,
+                        overflowed: false,
+                    };
                     return true;
                 }
-                _ => {
+                3 => {
                     // Model opened a new `<|message_model|>` block without `<|end_message|>`
                     emit(out, self.buf[..pos].to_string());
                     self.buf.drain(..pos + TAG_MESSAGE_MODEL.len());
                     self.state = Inkling2ParseState::AfterHeader;
+                    return !self.buf.is_empty();
+                }
+                _ => {
+                    // Drain `<|content_model_end_sampling|>` cleanly without leaking it
+                    emit(out, self.buf[..pos].to_string());
+                    self.buf.drain(..pos + TAG_END_SAMPLING.len());
+                    self.state = Inkling2ParseState::Between;
                     return !self.buf.is_empty();
                 }
             }
@@ -1825,6 +2002,7 @@ impl Inkling2StreamParser {
                 TAG_CONTENT_INVOKE_TOOL_JSON,
                 TAG_CONTENT_TOOL_CALL,
                 TAG_MESSAGE_MODEL,
+                TAG_END_SAMPLING,
             ],
         );
         if self.buf.len() > keep {
@@ -1847,7 +2025,10 @@ impl Inkling2StreamParser {
             let header_name = if name.is_empty() { None } else { Some(name) };
             self.buf.drain(..at + TAG_CONTENT_INVOKE_TOOL_JSON.len());
             self.call_buf.clear();
-            self.state = Inkling2ParseState::Call { header_name };
+            self.state = Inkling2ParseState::Call {
+                header_name,
+                overflowed: false,
+            };
             return !self.buf.is_empty();
         }
         if let Some(at) = self.buf.find(TAG_CONTENT_TOOL_CALL) {
@@ -1855,13 +2036,25 @@ impl Inkling2StreamParser {
             let header_name = if name.is_empty() { None } else { Some(name) };
             self.buf.drain(..at + TAG_CONTENT_TOOL_CALL.len());
             self.call_buf.clear();
-            self.state = Inkling2ParseState::Call { header_name };
+            self.state = Inkling2ParseState::Call {
+                header_name,
+                overflowed: false,
+            };
             return !self.buf.is_empty();
         }
         if let Some(end) = self.buf.find(TAG_END_MESSAGE) {
             // A name with no call marker: emit as content (matches Basalt `_name`)
             let text = self.buf[..end].to_string();
             self.buf.drain(..end + TAG_END_MESSAGE.len());
+            if !text.is_empty() {
+                out.push(Inkling2StreamEvent::Content(text));
+            }
+            self.state = Inkling2ParseState::Between;
+            return !self.buf.is_empty();
+        }
+        if let Some(end) = self.buf.find(TAG_END_SAMPLING) {
+            let text = self.buf[..end].to_string();
+            self.buf.drain(..end + TAG_END_SAMPLING.len());
             if !text.is_empty() {
                 out.push(Inkling2StreamEvent::Content(text));
             }
@@ -1880,47 +2073,70 @@ impl Inkling2StreamParser {
     fn step_call(
         &mut self,
         header_name: Option<String>,
+        overflowed: bool,
         out: &mut Vec<Inkling2StreamEvent>,
     ) -> bool {
-        if let Some(end_pos) = self.buf.find(TAG_END_MESSAGE) {
-            self.call_buf.push_str(&self.buf[..end_pos]);
-            self.buf.drain(..end_pos + TAG_END_MESSAGE.len());
-            if let Some(tc) = parse_tool_call_payload(header_name.as_deref(), &self.call_buf) {
-                out.push(Inkling2StreamEvent::ToolCall(tc));
+        let pos_end = self.buf.find(TAG_END_MESSAGE);
+        let pos_hdr = self.buf.find(TAG_MESSAGE_MODEL);
+        let pos_samp = self.buf.find(TAG_END_SAMPLING);
+        let earliest = [
+            pos_end.map(|p| (p, 0u8)),
+            pos_hdr.map(|p| (p, 1u8)),
+            pos_samp.map(|p| (p, 2u8)),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|&(p, _)| p);
+
+        if let Some((pos, kind)) = earliest {
+            if !overflowed && self.call_buf.len() + pos <= MAX_CALL_BUF_BYTES {
+                self.call_buf.push_str(&self.buf[..pos]);
+                if let Some(tc) = parse_tool_call_payload(header_name.as_deref(), &self.call_buf) {
+                    out.push(Inkling2StreamEvent::ToolCall(tc));
+                }
             }
+            let (tag_len, next_state) = match kind {
+                0 => (TAG_END_MESSAGE.len(), Inkling2ParseState::Between),
+                1 => (TAG_MESSAGE_MODEL.len(), Inkling2ParseState::AfterHeader),
+                _ => (TAG_END_SAMPLING.len(), Inkling2ParseState::Between),
+            };
+            self.buf.drain(..pos + tag_len);
             self.call_buf.clear();
-            self.state = Inkling2ParseState::Between;
+            self.state = next_state;
             return !self.buf.is_empty();
         }
-        if let Some(hdr_pos) = self.buf.find(TAG_MESSAGE_MODEL) {
-            // Defensive: next block opened without `<|end_message|>`
-            self.call_buf.push_str(&self.buf[..hdr_pos]);
-            self.buf.drain(..hdr_pos + TAG_MESSAGE_MODEL.len());
-            if let Some(tc) = parse_tool_call_payload(header_name.as_deref(), &self.call_buf) {
-                out.push(Inkling2StreamEvent::ToolCall(tc));
-            }
-            self.call_buf.clear();
-            self.state = Inkling2ParseState::AfterHeader;
-            return !self.buf.is_empty();
-        }
-        let keep = hold_back_len(&self.buf, &[TAG_END_MESSAGE, TAG_MESSAGE_MODEL]);
+
+        let keep = hold_back_len(
+            &self.buf,
+            &[TAG_END_MESSAGE, TAG_MESSAGE_MODEL, TAG_END_SAMPLING],
+        );
         if self.buf.len() > keep {
             let mut move_len = self.buf.len() - keep;
             while move_len > 0 && !self.buf.is_char_boundary(move_len) {
                 move_len -= 1;
             }
-            self.call_buf.push_str(&self.buf[..move_len]);
-            self.buf.drain(..move_len);
+            if overflowed || self.call_buf.len() + move_len > MAX_CALL_BUF_BYTES {
+                self.call_buf.clear();
+                self.buf.drain(..move_len);
+                self.state = Inkling2ParseState::Call {
+                    header_name,
+                    overflowed: true,
+                };
+            } else {
+                self.call_buf.push_str(&self.buf[..move_len]);
+                self.buf.drain(..move_len);
+            }
         }
         false
     }
 }
 
-fn split_trailing_tool_ident(prefix: &str) -> (&str, Option<String>) {
+pub(crate) fn split_trailing_tool_ident(prefix: &str) -> (&str, Option<String>) {
     let trimmed_end = prefix.trim_end();
     let ident_start = trimmed_end
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
-        .map(|i| i + 1)
+        .char_indices()
+        .rfind(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
+        .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     let candidate = &trimmed_end[ident_start..];
     if !candidate.is_empty() && candidate.len() <= 64 {

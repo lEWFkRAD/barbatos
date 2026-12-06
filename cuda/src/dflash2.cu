@@ -74,8 +74,8 @@ __device__ __forceinline__ float block_sum256(float v, float* red) {
 
 __device__ __forceinline__ void warp_quantize_q8_1(float v, int lane, SmemQ8_1* dst) {
     const float amax = warp_max(fabsf(v));
-    const float d = amax / 127.0f;
-    const float inv_d = d > 0.0f ? (127.0f / amax) : 0.0f;
+    const float d = (amax > 1e-30f) ? (amax / 127.0f) : 0.0f;
+    const float inv_d = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
     const int32_t qi = max(-127, min(127, __float2int_rn(v * inv_d))) & 0xFF;
     const int32_t q1 = __shfl_down_sync(0xffffffffu, qi, 1);
     const int32_t q2 = __shfl_down_sync(0xffffffffu, qi, 2);
@@ -99,7 +99,7 @@ __device__ __forceinline__ bool is_token_id(int32_t id) {
 }
 
 struct Df2RopeFreq {
-    float inv[kDf2HeadDim / 2];
+    double inv[kDf2HeadDim / 2];
 };
 
 Df2RopeFreq make_df2_rope(float rope_base) {
@@ -107,7 +107,7 @@ Df2RopeFreq make_df2_rope(float rope_base) {
     thread_local Df2RopeFreq s_cached{};
     if (s_last_base != rope_base) {
         for (int i = 0; i < kDf2HeadDim / 2; ++i) {
-            s_cached.inv[i] = (float)std::pow((double)rope_base, -2.0 * (double)i / (double)kDf2HeadDim);
+            s_cached.inv[i] = std::pow((double)rope_base, -2.0 * (double)i / (double)kDf2HeadDim);
         }
         s_last_base = rope_base;
     }
@@ -122,6 +122,7 @@ __global__ void __launch_bounds__(256) df2_make_mask_kernel(
     float eps,
     float* __restrict__ mask_out
 ) {
+    if (mask_id < 0) return;
     __shared__ float red[8];
     const uint16_t* e = emb + (int64_t)mask_id * kDf2Width;
     float v[9];
@@ -153,15 +154,22 @@ __global__ void __launch_bounds__(256) df2_gather_q8_soa_rows_kernel(
     const int lane = threadIdx.x & 31;
     const int n_blocks = dim >> 5;
     const int32_t id = ids[r];
-    const uint16_t* srow = src_bf16 + (int64_t)id * dim;
     int8_t* qs_dst = reinterpret_cast<int8_t*>(dst_q8_soa) + (int64_t)r * dim;
     uint16_t* ds_dst = reinterpret_cast<uint16_t*>(dst_q8_soa + (int64_t)n_short * dim) + (int64_t)r * n_blocks;
+    if (id < 0) {
+        for (int b = warp; b < n_blocks; b += 8) {
+            qs_dst[b * 32 + lane] = 0;
+            if (lane == 0) ds_dst[b] = 0;
+        }
+        return;
+    }
+    const uint16_t* srow = src_bf16 + (int64_t)id * dim;
 
     for (int b = warp; b < n_blocks; b += 8) {
         const float v = bf16f(srow[b * 32 + lane]);
         const float amax = warp_max(fabsf(v));
-        const float d = amax / 127.0f;
-        const float inv_d = d > 0.0f ? (127.0f / amax) : 0.0f;
+        const float d = (amax > 1e-30f) ? (amax / 127.0f) : 0.0f;
+        const float inv_d = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
         const int8_t q = (int8_t)max(-127, min(127, __float2int_rn(v * inv_d)));
         qs_dst[b * 32 + lane] = q;
         if (lane == 0) ds_dst[b] = __half_as_ushort(__float2half_rn(d));
@@ -179,9 +187,15 @@ __global__ void __launch_bounds__(256) df2_gather_bf16_rows_kernel(
     const int r = blockIdx.x;
     if (r >= n_short) return;
     const int32_t id = ids[r];
-    const uint4* s4 = reinterpret_cast<const uint4*>(src_bf16 + (int64_t)id * dim);
     uint4* d4 = reinterpret_cast<uint4*>(dst_bf16 + (int64_t)r * dim);
     const int n8 = dim >> 3;
+    if (id < 0) {
+        for (int i = threadIdx.x; i < n8; i += blockDim.x) {
+            d4[i] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        return;
+    }
+    const uint4* s4 = reinterpret_cast<const uint4*>(src_bf16 + (int64_t)id * dim);
     for (int i = threadIdx.x; i < n8; i += blockDim.x) {
         d4[i] = s4[i];
     }
@@ -202,6 +216,7 @@ __global__ void __launch_bounds__(256) df2_pack_taps_q8_1_kernel(
     const int slot = b / kDf2BlocksPerRow;
     const int sb = b - slot * kDf2BlocksPerRow;
     const int64_t tap_stride_floats = (int64_t)tap_stride_rows * kDf2Width;
+    barbatos_pdl_wait();
     const float xi = tap[(int64_t)slot * tap_stride_floats + (int64_t)(row0 + r) * kDf2Width + sb * 32 + lane];
     warp_quantize_q8_1(xi, lane, &out_q8[(int64_t)r * kTotalBlocks + b]);
 }
@@ -225,6 +240,7 @@ __global__ void __launch_bounds__(kDf2HeadDim) df2_kv_commit_kernel(
     const int d = threadIdx.x;
     const int lane = d & 31;
     const int warp = d >> 5;
+    barbatos_pdl_wait();
 
     const float x = kb[((int64_t)r * kDf2KvHeads + head) * kDf2HeadDim + d];
     const float ws = warp_sum(x * x);
@@ -237,8 +253,10 @@ __global__ void __launch_bounds__(kDf2HeadDim) df2_kv_commit_kernel(
 
     const int pair = d & 63;
     const int32_t p = pos_dev[r];
+    double ang = (double)p * rope.inv[pair];
+    ang -= 6.28318530717958647692 * rint(ang * 0.15915494309189533577);
     float sn = 0.0f, cs = 1.0f;
-    __sincosf((float)p * rope.inv[pair], &sn, &cs);
+    sincosf((float)ang, &sn, &cs);
     const float rot = (d < 64) ? (y_sh[pair] * cs - y_sh[pair + 64] * sn)
                                : (y_sh[pair] * sn + y_sh[pair + 64] * cs);
 
@@ -269,23 +287,33 @@ __global__ void __launch_bounds__(256) df2_block_inputs_norm_q8_kernel(
     const int tid = threadIdx.x;
     float* xr = x_out + (int64_t)row * kDf2Width;
     float* xnr = xn_out + (int64_t)row * kDf2Width;
+    barbatos_pdl_wait();
 
     float xv[9];
     if (t == 0) {
         const int32_t anchor = meta[b * 3];
-        const uint16_t* e = emb + (int64_t)anchor * kDf2Width;
-        float ss = 0.0f;
+        if (anchor >= 0) {
+            const uint16_t* e = emb + (int64_t)anchor * kDf2Width;
+            float ss = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 9; ++i) {
-            xv[i] = bf16f(e[tid + i * 256]);
-            ss = fmaf(xv[i], xv[i], ss);
-        }
-        const float inv = rsqrtf(block_sum256(ss, red) / (float)kDf2Width + target_eps);
+            for (int i = 0; i < 9; ++i) {
+                xv[i] = bf16f(e[tid + i * 256]);
+                ss = fmaf(xv[i], xv[i], ss);
+            }
+            const float inv = rsqrtf(block_sum256(ss, red) / (float)kDf2Width + target_eps);
 #pragma unroll
-        for (int i = 0; i < 9; ++i) {
-            const int c = tid + i * 256;
-            xv[i] = xv[i] * inv * embed_norm[c];
-            xr[c] = xv[i];
+            for (int i = 0; i < 9; ++i) {
+                const int c = tid + i * 256;
+                xv[i] = xv[i] * inv * embed_norm[c];
+                xr[c] = xv[i];
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 9; ++i) {
+                const int c = tid + i * 256;
+                xv[i] = 0.0f;
+                xr[c] = 0.0f;
+            }
         }
     } else {
 #pragma unroll
@@ -334,7 +362,7 @@ __global__ void __launch_bounds__(256) df2_conv2_pre_q8_kernel(
     const int tid = threadIdx.x;
     const float* dr = dyn + (int64_t)row * kDf2Dyn;
     const float* zr = z + (int64_t)row * kDf2Width;
-    const float* zp = zr - kDf2Width;
+    const float* zp = (t > 0) ? (zr - kDf2Width) : zr;
     barbatos_pdl_wait();
 
 #pragma unroll
@@ -375,7 +403,7 @@ __global__ void __launch_bounds__(256) df2_conv2_post_add_norm_q8_kernel(
     const float* dr = dyn + (int64_t)row * kDf2Dyn + 2 * kDf2ConvGroups;
     const float* b2 = base + 2 * kDf2Width;
     const float* zr = z + (int64_t)row * kDf2Width;
-    const float* zp = zr - kDf2Width;
+    const float* zp = (t > 0) ? (zr - kDf2Width) : zr;
     float* xr = x + (int64_t)row * kDf2Width;
     barbatos_pdl_wait();
 
@@ -458,8 +486,10 @@ __global__ void __launch_bounds__(kDf2HeadDim) df2_block_qk_prep_kernel(
 
     const int pair = d & 63;
     const int32_t p = meta[b * 3 + 1] + t;
+    double ang = (double)p * rope.inv[pair];
+    ang -= 6.28318530717958647692 * rint(ang * 0.15915494309189533577);
     float sn = 0.0f, cs = 1.0f;
-    __sincosf((float)p * rope.inv[pair], &sn, &cs);
+    sincosf((float)ang, &sn, &cs);
     const float rot = (d < 64) ? (y_sh[pair] * cs - y_sh[pair + 64] * sn)
                                : (y_sh[pair] * sn + y_sh[pair + 64] * cs);
     barbatos_pdl_launch_dependents();
@@ -478,7 +508,7 @@ __global__ void __launch_bounds__(kDf2HeadDim) df2_block_qk_prep_kernel(
 constexpr int kDf2AttnWarps = 16;
 
 __device__ __forceinline__ float4 load_fp16x4_f32(const uint16_t* ptr) {
-    const uint2 u = __ldg(reinterpret_cast<const uint2*>(ptr));
+    const uint2 u = *reinterpret_cast<const uint2*>(ptr);
     const __half2 h0 = *reinterpret_cast<const __half2*>(&u.x);
     const __half2 h1 = *reinterpret_cast<const __half2*>(&u.y);
     const float2 f0 = __half22float2(h0);
@@ -509,8 +539,9 @@ __global__ void __launch_bounds__(512) df2_block_attn_q8_kernel(
     const int lane = threadIdx.x & 31;
     const int kv_head = head >> 2; // 32 Q / 8 KV = 4
 
-    const uint16_t* k_ring = reinterpret_cast<const uint16_t*>(__ldg(k_rings_dev + b));
-    const uint16_t* v_ring = reinterpret_cast<const uint16_t*>(__ldg(v_rings_dev + b));
+    barbatos_pdl_wait();
+    const uint16_t* k_ring = reinterpret_cast<const uint16_t*>(k_rings_dev[b]);
+    const uint16_t* v_ring = reinterpret_cast<const uint16_t*>(v_rings_dev[b]);
     const int64_t pos0 = (int64_t)meta[b * 3 + 1];
     const int64_t lo = (int64_t)meta[b * 3 + 2];
     const bool block_win = (lo > 0 && (pos0 - lo) < (int64_t)window - 1);
@@ -519,7 +550,6 @@ __global__ void __launch_bounds__(512) df2_block_attn_q8_kernel(
     const int64_t k_hi = pos0 + kDf2Block; // exclusive: attends to ALL past + ALL 8 block rows!
 
     const float scale = 0.08838834764831845f; // 1 / sqrt(128)
-    barbatos_pdl_wait();
     const float4 qv_raw = *reinterpret_cast<const float4*>(
         q_rot + ((int64_t)row * kDf2Heads + head) * kDf2HeadDim + lane * 4);
     const float4 qv = make_float4(qv_raw.x * scale, qv_raw.y * scale, qv_raw.z * scale, qv_raw.w * scale);
@@ -593,8 +623,8 @@ __global__ void __launch_bounds__(512) df2_block_attn_q8_kernel(
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-        const float d = amax / 127.0f;
-        const float inv_d = d > 0.0f ? (127.0f / amax) : 0.0f;
+        const float d = (amax > 1e-30f) ? (amax / 127.0f) : 0.0f;
+        const float inv_d = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
         const int32_t q0 = max(-127, min(127, __float2int_rn(y0 * inv_d))) & 0xFF;
         const int32_t q1 = max(-127, min(127, __float2int_rn(y1 * inv_d))) & 0xFF;
         const int32_t q2 = max(-127, min(127, __float2int_rn(y2 * inv_d))) & 0xFF;
@@ -889,13 +919,13 @@ __global__ void __launch_bounds__(512) df2_select_kernel(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int32_t anchor = meta[b * 3];
     const int32_t* cand_b = cand + (int64_t)(b * n_drafts) * 2 * kDf2TopK;
     const float* tail_b = tail_lse ? (tail_lse + (int64_t)(b * n_drafts) * 2) : nullptr;
     const float* g_b = g + (int64_t)(b * n_drafts) * kDf2Rank;
     int32_t* ids_b = ids_out + (int64_t)(b * n_drafts);
     float* conf_b = conf_out + (int64_t)(b * n_drafts);
     barbatos_pdl_wait();
+    const int32_t anchor = meta[b * 3];
 
     for (int d = 0; d < n_drafts; ++d) {
         const int32_t prev = (d == 0) ? anchor : prev_s;
@@ -975,6 +1005,7 @@ int32_t barbatos_dflash2_make_mask(
     float* mask_out,
     void* stream
 ) {
+    if (mask_id < 0) return (int32_t)cudaErrorInvalidValue;
     df2_make_mask_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(emb_bf16, mask_id, embed_norm, eps, mask_out);
     return (int32_t)cudaGetLastError();
 }
@@ -1034,6 +1065,7 @@ int32_t barbatos_dflash2_kv_commit(
     void* stream
 ) {
     if (rows <= 0) return 0;
+    if (cap <= 0 || (cap & (cap - 1)) != 0 || cap < kDf2Block) return (int32_t)cudaErrorInvalidValue;
     dim3 grid(rows, kDf2KvHeads);
     return (int32_t)barbatos_launch_pdl(df2_kv_commit_kernel, grid, dim3(kDf2HeadDim), 0, stream,
         kb, vb, k_norm, eps, make_df2_rope(rope_base), pos_dev, k_ring, v_ring, cap - 1);
@@ -1106,6 +1138,7 @@ int32_t barbatos_dflash2_block_qk_prep(
     void* stream
 ) {
     if (batch <= 0 || batch > kDf2MaxBatch) return (int32_t)cudaErrorInvalidValue;
+    if (cap <= 0 || (cap & (cap - 1)) != 0 || cap < kDf2Block) return (int32_t)cudaErrorInvalidValue;
     dim3 grid(batch * kDf2Block, kDf2Heads + kDf2KvHeads);
     return (int32_t)barbatos_launch_pdl(df2_block_qk_prep_kernel, grid, dim3(kDf2HeadDim), 0, stream,
         q, kb, vb, q_norm, k_norm, eps, make_df2_rope(rope_base), meta_dev,
@@ -1124,6 +1157,7 @@ int32_t barbatos_dflash2_block_attn_q8(
     void* stream
 ) {
     if (batch <= 0 || batch > kDf2MaxBatch) return (int32_t)cudaErrorInvalidValue;
+    if (window <= 0 || cap <= 0 || (cap & (cap - 1)) != 0 || cap < window + kDf2Block) return (int32_t)cudaErrorInvalidValue;
     dim3 grid(kDf2Heads, batch * kDf2Block);
     return (int32_t)barbatos_launch_pdl(df2_block_attn_q8_kernel, grid, dim3(kDf2AttnWarps * 32), 0, stream,
         q_rot, k_rings_dev, v_rings_dev, meta_dev, cap - 1, window, (SmemQ8_1*)out_q8);
@@ -1158,6 +1192,7 @@ int32_t barbatos_dflash2_top16(
 ) {
     if (n_drafts <= 0 || n_cols <= 0) return 0;
     const int chunks = (n_cols + kDf2TopChunk - 1) / kDf2TopChunk;
+    if (chunks > 64) return (int32_t)cudaErrorInvalidValue;
     float2* part = (float2*)scratch;
     float2* part_lse = part + (size_t)n_drafts * chunks * kDf2TopK;
     dim3 grid_p(n_drafts, chunks);

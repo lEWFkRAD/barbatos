@@ -6,16 +6,29 @@
 //!   allowlist, timeout-bounded, output-capped, secret-redacted).
 
 use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 
 use crate::security::{redact_secrets, validate_python_code};
+
+/// Maximum concurrent `python_calc` subprocesses per process.
+const MAX_CONCURRENT_PYTHON_CALC: usize = 4;
+
+/// Hard upper bound on bytes captured from `python_calc` stdout/stderr pipes.
+const MAX_SUBPROCESS_CAPTURE_BYTES: u64 = 65_536;
+
+fn python_calc_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PYTHON_CALC)))
+}
 
 /// Default wall-clock timeout for a Tier-0 `python_calc` invocation.
 pub const DEFAULT_PYTHON_CALC_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -166,6 +179,32 @@ impl Tier0Engine {
             }
         };
 
+        let _permit = match tokio::time::timeout(
+            self.python_timeout,
+            python_calc_semaphore().acquire(),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(_)) => {
+                return Tier0Result {
+                    ok: false,
+                    output: "ERROR: sandbox concurrency semaphore closed".to_string(),
+                    latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
+            Err(_) => {
+                return Tier0Result {
+                    ok: false,
+                    output: format!(
+                        "ERROR: timeout waiting for sandbox slot after {:.1}s",
+                        self.python_timeout.as_secs_f64()
+                    ),
+                    latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
+        };
+
         let mut cmd = Command::new(&self.python_bin);
         cmd.args(["-I", "-S", "-c", PYTHON_CALC_SANDBOX_SCRIPT])
             .env_clear()
@@ -186,43 +225,84 @@ impl Tier0Engine {
             }
         };
 
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Err(e) = stdin.write_all(&payload).await {
-                let _ = child.kill().await;
-                return Tier0Result {
-                    ok: false,
-                    output: format!("ERROR: sandbox stdin write failed: {e}"),
-                    latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                };
-            }
-            drop(stdin);
-        }
+        let mut stdin_opt = child.stdin.take();
+        let stdout_opt = child.stdout.take();
+        let stderr_opt = child.stderr.take();
 
-        let wait_fut = child.wait_with_output();
-        let output = match tokio::time::timeout(self.python_timeout, wait_fut).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(e)) => {
-                return Tier0Result {
-                    ok: false,
-                    output: format!("ERROR: sandbox wait failed: {e}"),
-                    latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                };
+        let io_fut = async {
+            let write_fut = async {
+                if let Some(mut stdin) = stdin_opt.take() {
+                    stdin.write_all(&payload).await?;
+                    stdin.shutdown().await?;
+                }
+                Ok::<(), std::io::Error>(())
+            };
+            let read_stdout_fut = async {
+                let mut buf = Vec::new();
+                if let Some(stdout) = stdout_opt {
+                    let mut limited = stdout.take(MAX_SUBPROCESS_CAPTURE_BYTES);
+                    limited.read_to_end(&mut buf).await?;
+                }
+                Ok::<Vec<u8>, std::io::Error>(buf)
+            };
+            let read_stderr_fut = async {
+                let mut buf = Vec::new();
+                if let Some(stderr) = stderr_opt {
+                    let mut limited = stderr.take(MAX_SUBPROCESS_CAPTURE_BYTES);
+                    limited.read_to_end(&mut buf).await?;
+                }
+                Ok::<Vec<u8>, std::io::Error>(buf)
+            };
+
+            let (write_res, out_res, err_res) =
+                tokio::join!(write_fut, read_stdout_fut, read_stderr_fut);
+            let status = child.wait().await?;
+            let stdout_bytes = out_res?;
+            let stderr_bytes = err_res?;
+            if let Err(e) = write_res {
+                if e.kind() != std::io::ErrorKind::BrokenPipe
+                    && stdout_bytes.is_empty()
+                    && stderr_bytes.is_empty()
+                {
+                    return Err(e);
+                }
             }
-            Err(_) => {
-                return Tier0Result {
-                    ok: false,
-                    output: format!(
-                        "ERROR: timeout after {:.1}s",
-                        self.python_timeout.as_secs_f64()
-                    ),
-                    latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                };
-            }
+            Ok::<(std::process::ExitStatus, Vec<u8>, Vec<u8>), std::io::Error>((
+                status,
+                stdout_bytes,
+                stderr_bytes,
+            ))
         };
 
+        let io_res = tokio::time::timeout(self.python_timeout, io_fut).await;
+        let (status, stdout_bytes, stderr_bytes) = match io_res {
+                Ok(Ok(res)) => res,
+                Ok(Err(e)) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Tier0Result {
+                        ok: false,
+                        output: format!("ERROR: sandbox I/O failed: {e}"),
+                        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    };
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Tier0Result {
+                        ok: false,
+                        output: format!(
+                            "ERROR: timeout after {:.1}s",
+                            self.python_timeout.as_secs_f64()
+                        ),
+                        latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    };
+                }
+            };
+
         let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let stdout_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let stderr_str = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout_str = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+        let stderr_str = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
 
         if let Ok(parsed) = serde_json::from_str::<Value>(&stdout_str) {
             if let Some(out) = parsed.get("out").and_then(Value::as_str) {
@@ -236,11 +316,11 @@ impl Tier0Engine {
             }
         }
 
-        if !output.status.success() {
+        if !status.success() {
             let msg = if !stderr_str.is_empty() {
                 format!("ERROR: {stderr_str}")
             } else {
-                format!("ERROR: sandbox exited with status {}", output.status)
+                format!("ERROR: sandbox exited with status {status}")
             };
             return Tier0Result {
                 ok: false,
@@ -315,7 +395,7 @@ impl Tier0Engine {
                     .or_else(|| args.get("end_line"))
                     .and_then(Value::as_u64)
                     .map(|n| n as usize)
-                    .unwrap_or(start + 79);
+                    .unwrap_or_else(|| start.saturating_add(79));
                 let out = self.ctx_lines(start, end);
                 Tier0Result {
                     ok: true,
@@ -342,7 +422,32 @@ impl Tier0Engine {
     /// Synchronous wrapper around `execute` for in-loop blocking decode paths (e.g. Qwen4 Motor B TIR).
     pub fn execute_blocking(&self, tool_name: &str, args: &Value) -> Tier0Result {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.block_on(self.execute(tool_name, args))
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| handle.block_on(self.execute(tool_name, args)))
+            } else {
+                let engine = self.clone();
+                let tool = tool_name.to_string();
+                let args_owned = args.clone();
+                std::thread::spawn(move || {
+                    match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt.block_on(engine.execute(&tool, &args_owned)),
+                        Err(e) => Tier0Result {
+                            ok: false,
+                            output: format!("ERROR: failed to init Tier-0 runtime: {e}"),
+                            latency_ms: 0.0,
+                        },
+                    }
+                })
+                .join()
+                .unwrap_or_else(|_| Tier0Result {
+                    ok: false,
+                    output: "ERROR: Tier-0 blocking thread panicked".to_string(),
+                    latency_ms: 0.0,
+                })
+            }
         } else {
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => rt.block_on(self.execute(tool_name, args)),
@@ -419,38 +524,149 @@ fn clip_and_redact(raw: &str, max_chars: usize) -> String {
 
 const PYTHON_CALC_SANDBOX_SCRIPT: &str = r#"
 import ast, bisect, calendar, cmath, collections, contextlib, copy, csv, dataclasses, datetime
-import decimal, enum, fractions, functools, heapq, io, itertools, json, math, operator
+import decimal, enum, fractions, functools, heapq, io, itertools, json, math
 import random, re, resource, sqlite3, statistics, string, sys, typing
 
-try:
-    resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
-except Exception:
-    pass
-try:
-    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
-except Exception:
-    pass
-try:
-    resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
-except Exception:
-    pass
+def _enforce_rlimit(res, limit):
+    soft, hard = resource.getrlimit(res)
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    resource.setrlimit(res, (limit, limit))
+
+# Fail closed if CPU or file-size limits cannot be enforced.
+_enforce_rlimit(resource.RLIMIT_CPU, 5)
+_enforce_rlimit(resource.RLIMIT_FSIZE, 0)
+for _res_name, _lim in (
+    ("RLIMIT_AS", 512 * 1024 * 1024),
+    ("RLIMIT_NOFILE", 32),
+    ("RLIMIT_CORE", 0),
+):
+    _res = getattr(resource, _res_name, None)
+    if _res is not None:
+        try:
+            _enforce_rlimit(_res, _lim)
+        except Exception:
+            pass
 
 _ALLOWED_STD = {
     "bisect": bisect, "calendar": calendar, "cmath": cmath, "collections": collections,
     "copy": copy, "csv": csv, "dataclasses": dataclasses, "datetime": datetime,
     "decimal": decimal, "enum": enum, "fractions": fractions, "functools": functools,
-    "heapq": heapq, "io": io, "itertools": itertools, "json": json, "math": math,
-    "operator": operator, "random": random, "re": re, "statistics": statistics,
+    "heapq": heapq, "itertools": itertools, "json": json, "math": math,
+    "random": random, "re": re, "statistics": statistics,
     "string": string, "typing": typing,
 }
+
+_BLOCKED_NAMES = frozenset({
+    "open", "eval", "exec", "compile", "getattr", "setattr", "delattr",
+    "globals", "locals", "vars", "dir", "breakpoint", "input", "memoryview",
+    "type", "object", "super", "help", "__import__", "FileIO", "open_code",
+})
+
+class _SafeAstValidator(ast.NodeVisitor):
+    def _check_ident(self, name, kind):
+        if not isinstance(name, str) or not name.isascii():
+            raise ValueError(f"non-ASCII {kind} {name!r} is not allowed in Tier-0 calc sandbox")
+        if name.startswith("_"):
+            raise ValueError(f"private/dunder {kind} {name!r} is not allowed in Tier-0 calc sandbox")
+        if name in _BLOCKED_NAMES:
+            raise ValueError(f"{kind} {name!r} is not allowed in Tier-0 calc sandbox")
+
+    def visit_Name(self, node):
+        self._check_ident(node.id, "name")
+        self.generic_visit(node)
+
+    def visit_Attribute(self, node):
+        if not isinstance(node.attr, str) or not node.attr.isascii():
+            raise ValueError(f"non-ASCII attribute {node.attr!r} is not allowed in Tier-0 calc sandbox")
+        if node.attr.startswith("_") or node.attr in ("format_map", "FileIO", "open_code"):
+            raise ValueError(f"attribute {node.attr!r} is not allowed in Tier-0 calc sandbox")
+        self.generic_visit(node)
+
+    def visit_Import(self, node):
+        for alias in node.names:
+            if not alias.name.isascii() or any(p.startswith("_") for p in alias.name.split(".")):
+                raise ImportError(f"module {alias.name!r} is not allowed in Tier-0 calc sandbox")
+            root = alias.name.split(".")[0]
+            if root not in _ALLOWED_STD:
+                raise ImportError(f"module {alias.name!r} is not allowed in Tier-0 calc sandbox")
+            if alias.asname is not None:
+                self._check_ident(alias.asname, "import alias")
+        self.generic_visit(node)
+
+    def visit_ImportFrom(self, node):
+        if node.level != 0:
+            raise ImportError("relative imports are not allowed in Tier-0 calc sandbox")
+        mod = node.module or ""
+        if not mod or not mod.isascii() or any(p.startswith("_") for p in mod.split(".")):
+            raise ImportError(f"module {mod!r} is not allowed in Tier-0 calc sandbox")
+        root = mod.split(".")[0]
+        if root not in _ALLOWED_STD:
+            raise ImportError(f"module {mod!r} is not allowed in Tier-0 calc sandbox")
+        for alias in node.names:
+            if alias.name == "*":
+                raise ImportError("wildcard imports are not allowed in Tier-0 calc sandbox")
+            self._check_ident(alias.name, "imported name")
+            if alias.asname is not None:
+                self._check_ident(alias.asname, "import alias")
+        self.generic_visit(node)
+
+    def visit_Global(self, node):
+        for n in node.names:
+            self._check_ident(n, "global name")
+        self.generic_visit(node)
+
+    def visit_Nonlocal(self, node):
+        for n in node.names:
+            self._check_ident(n, "nonlocal name")
+        self.generic_visit(node)
+
+    def visit_FunctionDef(self, node):
+        self._check_ident(node.name, "function name")
+        self.generic_visit(node)
+
+    def visit_AsyncFunctionDef(self, node):
+        self._check_ident(node.name, "function name")
+        self.generic_visit(node)
+
+    def visit_ClassDef(self, node):
+        self._check_ident(node.name, "class name")
+        self.generic_visit(node)
+
+    def visit_arg(self, node):
+        self._check_ident(node.arg, "argument name")
+        self.generic_visit(node)
+
+    def visit_keyword(self, node):
+        if node.arg is not None:
+            self._check_ident(node.arg, "keyword argument")
+        self.generic_visit(node)
+
+    def visit_ExceptHandler(self, node):
+        if node.name is not None:
+            self._check_ident(node.name, "exception variable")
+        self.generic_visit(node)
 
 def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     if level != 0:
         raise ImportError("relative imports are not allowed")
-    root = name.split(".")[0]
+    if not isinstance(name, str) or not name.isascii():
+        raise ImportError(f"module {name!r} is not allowed in Tier-0 calc sandbox")
+    parts = name.split(".")
+    if any(p.startswith("_") for p in parts):
+        raise ImportError(f"module {name!r} is not allowed in Tier-0 calc sandbox")
+    for item in (fromlist or ()):
+        if not isinstance(item, str) or not item.isascii() or item.startswith("_") or item == "*":
+            raise ImportError(f"import of {item!r} is not allowed in Tier-0 calc sandbox")
+    root = parts[0]
     if root in _ALLOWED_STD:
         return _ALLOWED_STD[root]
     raise ImportError(f"module {name!r} is not allowed in Tier-0 calc sandbox")
+
+def _safe_hasattr(obj, name):
+    if not isinstance(name, str) or not name.isascii() or name.startswith("_"):
+        return False
+    return hasattr(obj, name)
 
 raw = sys.stdin.read()
 req = json.loads(raw)
@@ -482,14 +698,90 @@ def _ctx_grep(pattern, max_hits=40, ignore_case=False):
                 break
     return hits
 
+_SQLITE_ALLOWED_ACTIONS = frozenset(
+    _c for _c in (
+        getattr(sqlite3, _name, None) for _name in (
+            "SQLITE_SELECT", "SQLITE_INSERT", "SQLITE_UPDATE", "SQLITE_DELETE",
+            "SQLITE_READ", "SQLITE_CREATE_TABLE", "SQLITE_CREATE_TEMP_TABLE",
+            "SQLITE_DROP_TABLE", "SQLITE_DROP_TEMP_TABLE",
+            "SQLITE_CREATE_INDEX", "SQLITE_CREATE_TEMP_INDEX",
+            "SQLITE_DROP_INDEX", "SQLITE_DROP_TEMP_INDEX",
+            "SQLITE_CREATE_VIEW", "SQLITE_CREATE_TEMP_VIEW",
+            "SQLITE_DROP_VIEW", "SQLITE_DROP_TEMP_VIEW",
+            "SQLITE_TRANSACTION", "SQLITE_SAVEPOINT", "SQLITE_ANALYZE",
+            "SQLITE_RECURSIVE",
+        )
+    )
+    if _c is not None
+)
+
+def _sqlite_authorizer(action_code, arg1, arg2, dbname, source):
+    if action_code in _SQLITE_ALLOWED_ACTIONS:
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+class _MemCursor:
+    __slots__ = ("_cur",)
+    def __init__(self, cur):
+        self._cur = cur
+    def execute(self, sql, params=()):
+        self._cur.execute(sql, params)
+        return self
+    def executemany(self, sql, seq):
+        self._cur.executemany(sql, seq)
+        return self
+    def fetchone(self):
+        return self._cur.fetchone()
+    def fetchmany(self, size=1):
+        return self._cur.fetchmany(size)
+    def fetchall(self):
+        return self._cur.fetchall()
+    def close(self):
+        return self._cur.close()
+    @property
+    def description(self):
+        return self._cur.description
+    @property
+    def rowcount(self):
+        return self._cur.rowcount
+    def __iter__(self):
+        return iter(self._cur)
+
+class _MemDB:
+    __slots__ = ("_con",)
+    def __init__(self, con):
+        self._con = con
+    def cursor(self):
+        return _MemCursor(self._con.cursor())
+    def execute(self, sql, params=()):
+        return _MemCursor(self._con.execute(sql, params))
+    def executemany(self, sql, seq):
+        return _MemCursor(self._con.executemany(sql, seq))
+    def commit(self):
+        return self._con.commit()
+    def rollback(self):
+        return self._con.rollback()
+    def close(self):
+        return self._con.close()
+    def __enter__(self):
+        return self
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None:
+            self._con.commit()
+        else:
+            self._con.rollback()
+        return False
+
 def _mem_db():
-    return sqlite3.connect(":memory:")
+    con = sqlite3.connect(":memory:")
+    con.set_authorizer(_sqlite_authorizer)
+    return _MemDB(con)
 
 _SAFE_BUILTINS = {
     "abs": abs, "all": all, "any": any, "bin": bin, "bool": bool, "bytes": bytes,
     "callable": callable, "chr": chr, "classmethod": classmethod, "complex": complex,
     "dict": dict, "divmod": divmod, "enumerate": enumerate, "filter": filter, "float": float,
-    "format": format, "frozenset": frozenset, "hasattr": hasattr, "hash": hash, "hex": hex,
+    "format": format, "frozenset": frozenset, "hasattr": _safe_hasattr, "hash": hash, "hex": hex,
     "id": id, "int": int, "isinstance": isinstance, "issubclass": issubclass, "iter": iter,
     "len": len, "list": list, "map": map, "max": max, "min": min, "next": next, "oct": oct,
     "ord": ord, "pow": pow, "print": print, "property": property, "range": range,
@@ -506,6 +798,7 @@ _SAFE_BUILTINS = {
 _NS = {
     "__builtins__": _SAFE_BUILTINS, "__name__": "__calc__",
     "ctx_info": _ctx_info, "ctx_lines": _ctx_lines, "ctx_grep": _ctx_grep, "mem_db": _mem_db,
+    "StringIO": io.StringIO,
     "Decimal": decimal.Decimal, "Fraction": fractions.Fraction,
     "date": datetime.date, "datetime": datetime.datetime, "timedelta": datetime.timedelta,
     "dataclass": dataclasses.dataclass, "field": dataclasses.field,
@@ -519,6 +812,7 @@ _NS = {
 buf = io.StringIO()
 try:
     tree = ast.parse(code, filename="<calc>", mode="exec")
+    _SafeAstValidator().visit(tree)
     if tree.body and isinstance(tree.body[-1], ast.Expr):
         last = tree.body[-1].value
         is_print = isinstance(last, ast.Call) and isinstance(last.func, ast.Name) and last.func.id == "print"
@@ -541,6 +835,8 @@ except BaseException as exc:
         out += "\n"
     out += f"ERROR: {type(exc).__name__}: {exc}"
 
+if len(out) > 32768:
+    out = out[:32768] + "\n... [truncated]"
 sys.stdout.write(json.dumps({"out": out}) + "\n")
 sys.stdout.flush()
 "#;

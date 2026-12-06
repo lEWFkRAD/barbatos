@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -16,6 +17,9 @@ use serde::Deserialize;
 
 use crate::qwen4_executor::QWEN4_MAX_EXEC_ROWS;
 use crate::qwen4_weights::Qwen4Weights;
+
+static NEXT_QDF2_RUNTIME_UID: AtomicU64 = AtomicU64::new(1);
+static NEXT_QDF2_SLOT_UID: AtomicU64 = AtomicU64::new(1);
 
 pub const QDF2_WIDTH: usize = 2048;
 pub const QDF2_TAPS: usize = 5;
@@ -114,11 +118,16 @@ impl SafetensorsView {
         if raw.len() < 8 {
             bail!("safetensors {} too small", path.display());
         }
-        let header_len = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
-        if 8 + header_len > raw.len() {
+        let header_len_u64 = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let header_len = usize::try_from(header_len_u64)
+            .map_err(|_| anyhow!("safetensors {} header len overflow", path.display()))?;
+        let data_base = 8usize
+            .checked_add(header_len)
+            .ok_or_else(|| anyhow!("safetensors {} header len overflow", path.display()))?;
+        if data_base > raw.len() {
             bail!("safetensors {} truncated header", path.display());
         }
-        let header_json: serde_json::Value = serde_json::from_slice(&raw[8..8 + header_len])
+        let header_json: serde_json::Value = serde_json::from_slice(&raw[8..data_base])
             .with_context(|| format!("parsing safetensors header {}", path.display()))?;
         let obj = header_json
             .as_object()
@@ -134,7 +143,7 @@ impl SafetensorsView {
         }
         Ok(Self {
             raw,
-            data_base: 8 + header_len,
+            data_base,
             tensors,
         })
     }
@@ -144,9 +153,18 @@ impl SafetensorsView {
             .tensors
             .get(name)
             .ok_or_else(|| anyhow!("missing Qwen4 DFlash2 tensor '{name}'"))?;
-        let s = self.data_base + e.data_offsets[0];
-        let end = self.data_base + e.data_offsets[1];
-        if end > self.raw.len() || s > end {
+        if e.data_offsets[0] > e.data_offsets[1] {
+            bail!("out-of-bounds offsets for '{name}'");
+        }
+        let s = self
+            .data_base
+            .checked_add(e.data_offsets[0])
+            .ok_or_else(|| anyhow!("offset overflow for '{name}'"))?;
+        let end = self
+            .data_base
+            .checked_add(e.data_offsets[1])
+            .ok_or_else(|| anyhow!("offset overflow for '{name}'"))?;
+        if end > self.raw.len() {
             bail!("out-of-bounds offsets for '{name}'");
         }
         Ok((e, &self.raw[s..end]))
@@ -243,6 +261,9 @@ fn upload_bf16_as_q8_soa(
     stream: &CudaStream,
     total_vram: &mut u64,
 ) -> Result<DeviceBuf> {
+    if dim == 0 || dim % 32 != 0 {
+        bail!("tensor '{name}' dim={dim} must be a positive multiple of 32 for Q8_0 SoA");
+    }
     let (e, raw) = st.tensor_bytes(name)?;
     if e.dtype != "BF16" {
         bail!("tensor '{name}' expected BF16, got {}", e.dtype);
@@ -250,7 +271,13 @@ fn upload_bf16_as_q8_soa(
     if e.shape != [n_rows, dim] {
         bail!("tensor '{name}' shape {:?} != [{n_rows}, {dim}]", e.shape);
     }
-    let bf16_bytes = n_rows * dim * 2;
+    let bf16_bytes = n_rows
+        .checked_mul(dim)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| anyhow!("tensor '{name}' BF16 byte size overflow"))?;
+    if raw.len() != bf16_bytes {
+        bail!("tensor '{name}' has {} bytes, expected {bf16_bytes}", raw.len());
+    }
     if bf16_bytes > tmp_bf16.bytes() {
         bail!("tmp_bf16 buffer {} < {bf16_bytes} for '{name}'", tmp_bf16.bytes());
     }
@@ -444,15 +471,26 @@ impl Qwen4Dflash2Weights {
     }
 }
 
+struct Qdf2RingSnap {
+    k_ring: Vec<DeviceBuf>,
+    v_ring: Vec<DeviceBuf>,
+    lo: i64,
+    hi: i64,
+    pos: usize,
+}
+
 /// Per-slot 5-layer FP16 sliding-window KV ring (~20 MiB VRAM total!).
 pub struct Qwen4Dflash2SlotState {
+    pub slot_uid: u64,
     pub cap: usize,
     pub k_ring: Vec<DeviceBuf>,
     pub v_ring: Vec<DeviceBuf>,
     pub lo: i64,
     pub hi: i64,
-    /// Optional prefix-cache snapshot of this slot's KV ring (~20 MiB) so warm prefix hits stay spec-hot!
-    prefix_snap: Option<(Vec<DeviceBuf>, Vec<DeviceBuf>, i64, i64, usize)>,
+    /// Optional system-prompt prefix snapshot of this slot's KV ring (~20 MiB) so warm prefix hits stay spec-hot!
+    prefix_snap: Option<Qdf2RingSnap>,
+    /// Separate rolling conversation prefix snapshot so `save_conv_snap` never clobbers `prefix_snap`!
+    conv_snap: Option<Qdf2RingSnap>,
 }
 
 impl Qwen4Dflash2SlotState {
@@ -471,12 +509,14 @@ impl Qwen4Dflash2SlotState {
         }
         stream.sync()?;
         Ok(Self {
+            slot_uid: NEXT_QDF2_SLOT_UID.fetch_add(1, Ordering::Relaxed),
             cap,
             k_ring,
             v_ring,
             lo: 0,
             hi: 0,
             prefix_snap: None,
+            conv_snap: None,
         })
     }
 
@@ -487,6 +527,21 @@ impl Qwen4Dflash2SlotState {
     pub fn reset(&mut self) {
         self.lo = 0;
         self.hi = 0;
+    }
+
+    pub fn invalidate_snaps(&mut self) {
+        if let Some(ref mut s) = self.prefix_snap {
+            s.pos = 0;
+        }
+        if let Some(ref mut s) = self.conv_snap {
+            s.pos = 0;
+        }
+    }
+
+    pub fn invalidate_conv_snap(&mut self) {
+        if let Some(ref mut s) = self.conv_snap {
+            s.pos = 0;
+        }
     }
 
     pub fn note(&mut self, pos0: usize, rows: usize) {
@@ -521,50 +576,124 @@ impl Qwen4Dflash2SlotState {
         has_ctx && p >= 1 && p - 1 < self.hi && p - 1 >= self.lo
     }
 
-    pub fn save_prefix_snap(&mut self, snap_pos: usize, stream: &CudaStream) -> Result<()> {
-        if self.prefix_snap.is_none() {
-            let mut ks = Vec::with_capacity(self.k_ring.len());
-            let mut vs = Vec::with_capacity(self.v_ring.len());
-            for (k, v) in self.k_ring.iter().zip(self.v_ring.iter()) {
+    fn save_ring_snap(
+        target: &mut Option<Qdf2RingSnap>,
+        k_ring: &[DeviceBuf],
+        v_ring: &[DeviceBuf],
+        lo: i64,
+        hi: i64,
+        snap_pos: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        if snap_pos == 0 {
+            return Ok(());
+        }
+        if target.is_none() {
+            let mut ks = Vec::with_capacity(k_ring.len());
+            let mut vs = Vec::with_capacity(v_ring.len());
+            for (k, v) in k_ring.iter().zip(v_ring.iter()) {
                 ks.push(DeviceBuf::alloc(k.bytes())?);
                 vs.push(DeviceBuf::alloc(v.bytes())?);
             }
-            self.prefix_snap = Some((ks, vs, self.lo, self.hi, snap_pos));
+            *target = Some(Qdf2RingSnap {
+                k_ring: ks,
+                v_ring: vs,
+                lo,
+                hi,
+                pos: snap_pos,
+            });
         }
-        let (ks, vs, slo, shi, spos) = self.prefix_snap.as_mut().unwrap();
-        for (dst, src) in ks.iter_mut().zip(self.k_ring.iter()) {
+        let snap = target.as_mut().unwrap();
+        for (dst, src) in snap.k_ring.iter_mut().zip(k_ring.iter()) {
             dst.copy_from_device_async(src, stream)?;
         }
-        for (dst, src) in vs.iter_mut().zip(self.v_ring.iter()) {
+        for (dst, src) in snap.v_ring.iter_mut().zip(v_ring.iter()) {
             dst.copy_from_device_async(src, stream)?;
         }
-        *slo = self.lo;
-        *shi = self.hi;
-        *spos = snap_pos;
+        snap.lo = lo;
+        snap.hi = hi;
+        snap.pos = snap_pos;
         Ok(())
     }
 
-    pub fn restore_prefix_snap(&mut self, expected_pos: usize, stream: &CudaStream) -> Result<bool> {
-        let Some((ref ks, ref vs, slo, shi, spos)) = self.prefix_snap else {
+    fn restore_ring_snap(
+        src_snap: &Option<Qdf2RingSnap>,
+        k_ring: &mut [DeviceBuf],
+        v_ring: &mut [DeviceBuf],
+        lo: &mut i64,
+        hi: &mut i64,
+        expected_pos: usize,
+        stream: &CudaStream,
+    ) -> Result<bool> {
+        let Some(ref snap) = src_snap else {
             return Ok(false);
         };
-        if spos != expected_pos {
+        if snap.pos == 0 || snap.pos != expected_pos {
             return Ok(false);
         }
-        for (dst, src) in self.k_ring.iter_mut().zip(ks.iter()) {
+        for (dst, src) in k_ring.iter_mut().zip(snap.k_ring.iter()) {
             dst.copy_from_device_async(src, stream)?;
         }
-        for (dst, src) in self.v_ring.iter_mut().zip(vs.iter()) {
+        for (dst, src) in v_ring.iter_mut().zip(snap.v_ring.iter()) {
             dst.copy_from_device_async(src, stream)?;
         }
-        self.lo = slo;
-        self.hi = shi;
+        *lo = snap.lo;
+        *hi = snap.hi;
         Ok(true)
+    }
+
+    pub fn save_prefix_snap(&mut self, snap_pos: usize, stream: &CudaStream) -> Result<()> {
+        Self::save_ring_snap(
+            &mut self.prefix_snap,
+            &self.k_ring,
+            &self.v_ring,
+            self.lo,
+            self.hi,
+            snap_pos,
+            stream,
+        )
+    }
+
+    pub fn restore_prefix_snap(&mut self, expected_pos: usize, stream: &CudaStream) -> Result<bool> {
+        Self::restore_ring_snap(
+            &self.prefix_snap,
+            &mut self.k_ring,
+            &mut self.v_ring,
+            &mut self.lo,
+            &mut self.hi,
+            expected_pos,
+            stream,
+        )
+    }
+
+    pub fn save_conv_snap(&mut self, snap_pos: usize, stream: &CudaStream) -> Result<()> {
+        Self::save_ring_snap(
+            &mut self.conv_snap,
+            &self.k_ring,
+            &self.v_ring,
+            self.lo,
+            self.hi,
+            snap_pos,
+            stream,
+        )
+    }
+
+    pub fn restore_conv_snap(&mut self, expected_pos: usize, stream: &CudaStream) -> Result<bool> {
+        Self::restore_ring_snap(
+            &self.conv_snap,
+            &mut self.k_ring,
+            &mut self.v_ring,
+            &mut self.lo,
+            &mut self.hi,
+            expected_pos,
+            stream,
+        )
     }
 }
 
 /// GPU-resident Qwen4 DFlash2 speculative engine with CUDA Graph capture.
 pub struct Qwen4Dflash2Runtime {
+    pub dflash2_uid: u64,
     pub weights: Qwen4Dflash2Weights,
     pub tap_mode: Qwen4TapMode,
     pub tap_first_pass: bool,
@@ -602,8 +731,8 @@ pub struct Qwen4Dflash2Runtime {
     draft_head_q8_soa: Option<(DeviceBuf, usize)>,
     draft_head_init_done: bool,
 
-    // Full-block draft CUDA Graphs keyed by `(slot_identity_key, n_drafts)`
-    draft_graphs: HashMap<(u64, usize), CudaGraphExec>,
+    // Full-block draft CUDA Graphs keyed by `(slot_uid, slot_identity_key, n_drafts)`
+    draft_graphs: HashMap<(u64, u64, usize), CudaGraphExec>,
     pub graph_captures: u64,
     pub graph_replays: u64,
     pub total_steps: u64,
@@ -646,6 +775,7 @@ impl Qwen4Dflash2Runtime {
             .unwrap_or(false);
 
         Ok(Self {
+            dflash2_uid: NEXT_QDF2_RUNTIME_UID.fetch_add(1, Ordering::Relaxed),
             weights,
             tap_mode: Qwen4TapMode::from_env(),
             tap_first_pass,
@@ -682,6 +812,10 @@ impl Qwen4Dflash2Runtime {
     }
 
     pub fn tap_slot_ptr(&mut self, tap_idx: usize) -> *mut f32 {
+        assert!(
+            tap_idx < QDF2_TAPS,
+            "DFlash2 tap_idx {tap_idx} out of bounds (QDF2_TAPS={QDF2_TAPS})"
+        );
         unsafe {
             (self.tap_buf.as_mut_ptr() as *mut f32)
                 .add(tap_idx * QWEN4_MAX_EXEC_ROWS * QDF2_WIDTH)
@@ -700,6 +834,14 @@ impl Qwen4Dflash2Runtime {
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
+        }
+        let row_end = row0
+            .checked_add(rows)
+            .ok_or_else(|| anyhow!("DFlash2 commit_taps overflow: row0={row0} + rows={rows}"))?;
+        if row_end > QWEN4_MAX_EXEC_ROWS {
+            bail!(
+                "DFlash2 commit_taps out of bounds: row0={row0} + rows={rows} > QWEN4_MAX_EXEC_ROWS ({QWEN4_MAX_EXEC_ROWS})"
+            );
         }
         let st = stream.raw();
         let eps = self.weights.cfg.rms_norm_eps;
@@ -1113,11 +1255,11 @@ impl Qwen4Dflash2Runtime {
         if self.draft_head_init_done {
             return Ok(());
         }
-        self.draft_head_init_done = true;
         if std::env::var("BARBATOS_QWEN4_DFLASH2_FULL_HEAD")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
         {
+            self.draft_head_init_done = true;
             return Ok(());
         }
         let n_vocab = self.weights.cfg.vocab_size;
@@ -1126,9 +1268,11 @@ impl Qwen4Dflash2Runtime {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(32_768);
         if dv == 0 || dv >= n_vocab || (dv & 63) != 0 {
+            self.draft_head_init_done = true;
             return Ok(());
         }
         let Some(ref out_q8) = target_weights.output_q8_soa else {
+            self.draft_head_init_done = true;
             return Ok(());
         };
         let blocks_per_row = QDF2_WIDTH / 32; // 64
@@ -1157,6 +1301,7 @@ impl Qwen4Dflash2Runtime {
         })?;
         stream.sync()?;
         self.draft_head_q8_soa = Some((buf, dv));
+        self.draft_head_init_done = true;
         Ok(())
     }
 
@@ -1170,13 +1315,19 @@ impl Qwen4Dflash2Runtime {
         target_weights: &Qwen4Weights,
         stream: &CudaStream,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
+        if (anchor_id as usize) >= self.weights.cfg.vocab_size {
+            bail!(
+                "DFlash2 draft_block anchor_id={anchor_id} >= vocab_size={}",
+                self.weights.cfg.vocab_size
+            );
+        }
         self.ensure_draft_head(target_weights, stream)?;
         let n_drafts = n_drafts.clamp(1, QDF2_MAX_DRAFTS);
         let meta = [anchor_id as i32, pos0 as i32, df2_slot.lo as i32];
         let meta_bytes = unsafe { std::slice::from_raw_parts(meta.as_ptr() as *const u8, 12) };
         self.meta_dev.copy_from_host_async(meta_bytes, stream)?;
 
-        let gkey = (df2_slot.identity_key(), n_drafts);
+        let gkey = (df2_slot.slot_uid, df2_slot.identity_key(), n_drafts);
         static DISABLE_QDF2_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let disable_graph = *DISABLE_QDF2_GRAPH
             .get_or_init(|| std::env::var("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH").is_ok());
@@ -1188,8 +1339,9 @@ impl Qwen4Dflash2Runtime {
         } else {
             CudaGraphExec::begin_capture(stream)?;
             let res = self.launch_draft_kernels(df2_slot, n_drafts, target_weights, stream);
-            let graph = CudaGraphExec::end_capture(stream)?;
+            let graph = CudaGraphExec::end_capture(stream);
             res?;
+            let graph = graph?;
             graph.launch(stream)?;
             self.draft_graphs.insert(gkey, graph);
             self.graph_captures += 1;
