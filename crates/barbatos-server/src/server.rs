@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
 use axum::http::header::{HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -34,6 +34,15 @@ const GPU_TEMP_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 const HEADER_BASALT_SESSION: &str = "x-basalt-session";
 const DEFAULT_BG_MAX_TEMP_C: f64 = 82.0;
 const MAX_COMPLETION_TOKENS_LIMIT: usize = 131_072;
+const DEFAULT_MAX_COMPLETION_TOKENS: usize = 16_384;
+/// Maximum JSON request body accepted by `/v1/chat/completions` (32 MiB, for full-size Modesty multimodal photos).
+const MAX_CHAT_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+fn resolve_max_tokens(requested: Option<usize>) -> usize {
+    requested
+        .unwrap_or(DEFAULT_MAX_COMPLETION_TOKENS)
+        .min(MAX_COMPLETION_TOKENS_LIMIT)
+}
 
 fn bg_max_temp_c() -> f64 {
     std::env::var("BARBATOS_BG_MAX_TEMP_C")
@@ -278,7 +287,10 @@ pub fn build_router(engine: Arc<BarbatosEngine>) -> Router {
         .route("/health", get(health))
         .route("/v1/health", get(health))
         .route("/v1/models", get(models))
-        .route("/v1/chat/completions", post(chat_completions));
+        .route(
+            "/v1/chat/completions",
+            post(chat_completions).layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES)),
+        );
     if let Some(cors) = configured_cors_layer() {
         inference_routes = inference_routes.layer(cors);
     }
@@ -1262,7 +1274,7 @@ async fn chat_completions(
     let turn_req = ChatTurnRequest {
         messages,
         tools: req.tools.unwrap_or_default(),
-        max_tokens: req.max_tokens.unwrap_or(512).min(MAX_COMPLETION_TOKENS_LIMIT),
+        max_tokens: resolve_max_tokens(req.max_tokens),
         temperature: req.temperature.unwrap_or(0.0),
         top_p: req.top_p,
         top_k: req.top_k,
@@ -2125,5 +2137,14 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(req2.loop_passes, Some(1));
+    }
+
+    #[test]
+    fn resolves_default_and_explicit_max_tokens_and_body_limit() {
+        assert_eq!(resolve_max_tokens(None), 16_384);
+        assert_eq!(resolve_max_tokens(Some(64)), 64);
+        assert_eq!(resolve_max_tokens(Some(8192)), 8192);
+        assert_eq!(resolve_max_tokens(Some(999_999)), MAX_COMPLETION_TOKENS_LIMIT);
+        assert_eq!(MAX_CHAT_BODY_BYTES, 32 * 1024 * 1024);
     }
 }
