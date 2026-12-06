@@ -12,3 +12,12 @@ dual_motor_journal.jsonl
 .DS_Store
 __pycache__/
 *.pyc
+
+# Local internal working briefs & superseded drafts
+CLIMB-PREFILL-BRIEF.md
+DUAL-MOTOR-BRIEF.md
+DUAL-MOTOR-EVAL-REPORT.md
+NOTES-looped-qwen4-titus-*.md
+QWEN4-PORT-BRIEF.md
+dual-motor-animation.html
+dual-motor-explainer.html
