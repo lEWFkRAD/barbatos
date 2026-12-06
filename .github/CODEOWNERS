@@ -1,0 +1,5 @@
+# CODEOWNERS — Jeff owns everything in this repo by default and is the
+# required reviewer on every pull request.
+# (Required-review enforcement turns on with branch protection; see
+# docs/GOVERNANCE.md for current enforcement status.)
+* @lEWFkRAD
