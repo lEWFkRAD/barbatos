@@ -630,6 +630,7 @@ async fn status(
                 "peer_sha256": p.pack_sha256,
                 "qwen4_slots": p.num_slots(),
                 "qwen4_chat_lanes": p.num_chat_lanes(),
+                "qwen4_active_turns": p.active_turns_count(),
                 "qwen4_max_ctx": p.max_ctx(),
                 "qwen4_default_passes": p.default_loop_passes(),
                 "qwen4_max_passes": p.max_loop_passes(),
@@ -1291,12 +1292,13 @@ async fn chat_completions(
     if model_lc.contains("barycenter") && st.engine.qwen4_peer().is_some() {
         let eng = Arc::clone(&st.engine);
         let msgs = turn_req.messages.clone();
+        let tools = turn_req.tools.clone();
         let max_tok = turn_req.max_tokens;
         let effort = turn_req.reasoning_effort.clone();
         tokio::spawn(async move {
             let tx_err = tx.clone();
             let res = tokio::task::spawn_blocking(move || {
-                eng.run_dual_barycenter_sync(&msgs, max_tok, &effort, &tx)
+                eng.run_dual_barycenter_sync(&msgs, &tools, max_tok, &effort, &tx)
             })
             .await;
             match res {
@@ -1335,11 +1337,12 @@ async fn chat_completions(
                 }
                 let tx_stream = tx.clone();
                 let tx_tc = tx.clone();
+                let tx_cancel = tx.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    if tx_stream.is_closed() {
+                    if tx_cancel.is_closed() {
                         return Ok((0usize, 0.0f64, 0usize, 0usize, 0usize, 0usize, String::new(), false));
                     }
-                    peer.generate_chat_with_tools_sampled_sync(
+                    peer.generate_chat_with_tools_sampled_cancellable_sync(
                         &msgs,
                         &tools,
                         max_tok,
@@ -1372,6 +1375,7 @@ async fn chat_completions(
                                 }
                             })));
                         },
+                        || tx_cancel.is_closed(),
                     )
                 })
                 .await;
@@ -1464,7 +1468,7 @@ async fn chat_completions(
     if is_stream {
         let sse_stream = build_sse_stream(rx, req_id, model_id, created, include_usage);
         let resp = Sse::new(sse_stream)
-            .keep_alive(KeepAlive::default())
+            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(2)))
             .into_response();
         attach_basalt_session_header(resp, basalt_session.as_deref())
     } else {

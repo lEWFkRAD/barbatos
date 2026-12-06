@@ -485,7 +485,34 @@ impl Qwen4Tokenizer {
 
             if let Some(ref content) = msg.content {
                 if !content.is_empty() {
-                    self.encode_ordinary(content, &mut out);
+                    if role == "system" && (tool_call_start.is_some() || tool_call_end.is_some()) {
+                        // In trusted system prompts, emit Qwen4's native `<tool_call>` / `</tool_call>`
+                        // special token IDs so `# Tools` examples match training distribution while
+                        // still keeping `<|im_start|>` / `<|im_end|>` injection-proof via encode_ordinary.
+                        let mut rest = content.as_str();
+                        while !rest.is_empty() {
+                            let p_open = tool_call_start.and_then(|tid| rest.find("<tool_call>").map(|p| (p, "<tool_call>".len(), tid)));
+                            let p_close = tool_call_end.and_then(|tid| rest.find("</tool_call>").map(|p| (p, "</tool_call>".len(), tid)));
+                            let next = match (p_open, p_close) {
+                                (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            };
+                            if let Some((pos, len, tid)) = next {
+                                if pos > 0 {
+                                    self.encode_ordinary(&rest[..pos], &mut out);
+                                }
+                                out.push(tid);
+                                rest = &rest[pos + len..];
+                            } else {
+                                self.encode_ordinary(rest, &mut out);
+                                break;
+                            }
+                        }
+                    } else {
+                        self.encode_ordinary(content, &mut out);
+                    }
                     ended_with_newline = content.ends_with('\n');
                 }
             }
@@ -581,7 +608,7 @@ fn allowlist_qwen4_role(role: &str) -> Option<&'static str> {
     }
 }
 
-fn is_qwen4_thinking_disabled(effort: &str) -> bool {
+pub fn is_qwen4_thinking_disabled(effort: &str) -> bool {
     matches!(
         effort.trim().to_ascii_lowercase().as_str(),
         "none" | "off" | "disabled" | "false" | "0"
@@ -698,6 +725,32 @@ mod tests {
                 .count(),
             0
         );
+
+        // 2b. Trusted system `# Tools` prompt emits native `<tool_call>` / `</tool_call>` token IDs
+        // while still blocking `<|im_end|>` injection; user messages never get special `<tool_call>` IDs.
+        let sys_tool_msgs = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: Some("Use <tool_call>\n<function=f>\n</function>\n</tool_call>".to_string()),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: Some("literal <tool_call> tag".to_string()),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+        ];
+        let st_ids = tok.render_chat_tokens(&sys_tool_msgs, &opts).unwrap();
+        let tc_open = tok.special_token_id("<tool_call>").unwrap();
+        let tc_close = tok.special_token_id("</tool_call>").unwrap();
+        assert_eq!(st_ids.iter().filter(|&&id| id == tc_open).count(), 1);
+        assert_eq!(st_ids.iter().filter(|&&id| id == tc_close).count(), 1);
 
         // 3. Disallowed role rejected in render_chat_tokens and sanitized in render_chat_prompt.
         let evil_role = vec![ChatMessage {
