@@ -16,11 +16,12 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use barbatos_core::{
-    BarbatosEngine, ChatTurnRequest, EngineEvent, LoopScheduleMode, Qwen4SamplingParams,
-    TurnPriority,
+    BarbatosEngine, ChatTurnRequest, EngineEvent, LoopScheduleMode, Qwen4PeerRuntime,
+    Qwen4SamplingParams, Qwen4TirOptions, TurnPriority,
 };
+use barbatos_cuda_sys::GpuInfo;
 use barbatos_rsi::OverlayId;
-use barbatos_tir::{AuthDecision, TirMode};
+use barbatos_tir::{AuthDecision, TirMode, TirSecurityGate};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex};
@@ -270,15 +271,81 @@ fn configured_cors_layer() -> Option<CorsLayer> {
     )
 }
 
+pub struct StandaloneQwen4State {
+    pub qwen4: Arc<Qwen4PeerRuntime>,
+    pub gpu_info: GpuInfo,
+    pub security_gate: Arc<TirSecurityGate>,
+}
+
+impl StandaloneQwen4State {
+    pub fn gpu_vram_mib(&self) -> (f64, f64) {
+        if let Ok((free, total)) = barbatos_cuda_sys::mem_info(self.gpu_info.device_id) {
+            let used = total.saturating_sub(free);
+            return (used as f64 / (1024.0 * 1024.0), total as f64 / (1024.0 * 1024.0));
+        }
+        (0.0, self.gpu_info.total_vram_bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+#[derive(Clone)]
+pub enum ServerBackend {
+    Engine(Arc<BarbatosEngine>),
+    Qwen4Standalone(Arc<StandaloneQwen4State>),
+}
+
+impl ServerBackend {
+    fn security_gate(&self) -> &TirSecurityGate {
+        match self {
+            ServerBackend::Engine(e) => &e.security_gate,
+            ServerBackend::Qwen4Standalone(q) => &q.security_gate,
+        }
+    }
+
+    fn device_id(&self) -> i32 {
+        match self {
+            ServerBackend::Engine(e) => e.gpu_info.device_id,
+            ServerBackend::Qwen4Standalone(q) => q.gpu_info.device_id,
+        }
+    }
+
+    fn primary_model_name(&self) -> &str {
+        match self {
+            ServerBackend::Engine(e) => &e.model_name,
+            ServerBackend::Qwen4Standalone(_) => "qwen4-35b-a3b",
+        }
+    }
+
+    fn qwen4_peer(&self) -> Option<Arc<Qwen4PeerRuntime>> {
+        match self {
+            ServerBackend::Engine(e) => e.qwen4_peer(),
+            ServerBackend::Qwen4Standalone(q) => Some(Arc::clone(&q.qwen4)),
+        }
+    }
+
+    fn engine(&self) -> Option<&Arc<BarbatosEngine>> {
+        match self {
+            ServerBackend::Engine(e) => Some(e),
+            ServerBackend::Qwen4Standalone(_) => None,
+        }
+    }
+
+    fn exposed_model_count(&self) -> usize {
+        match self {
+            ServerBackend::Engine(e) => exposed_model_count(e),
+            ServerBackend::Qwen4Standalone(q) => 1 + usize::from(q.qwen4.default_loop_passes() > 1),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
-    pub engine: Arc<BarbatosEngine>,
+    pub backend: ServerBackend,
     pub gpu_temp: GpuTempCache,
 }
 
-pub fn build_router(engine: Arc<BarbatosEngine>) -> Router {
+fn build_router_with_backend(backend: ServerBackend) -> Router {
     let state = AppState {
-        engine,
+        backend,
         gpu_temp: GpuTempCache::new(),
     };
 
@@ -309,11 +376,33 @@ pub fn build_router(engine: Arc<BarbatosEngine>) -> Router {
     inference_routes.merge(control_routes).with_state(state)
 }
 
+pub fn build_router(engine: Arc<BarbatosEngine>) -> Router {
+    build_router_with_backend(ServerBackend::Engine(engine))
+}
+
+pub fn build_router_qwen4_standalone(state: Arc<StandaloneQwen4State>) -> Router {
+    build_router_with_backend(ServerBackend::Qwen4Standalone(state))
+}
+
 pub async fn serve(engine: Arc<BarbatosEngine>, bind: &str) -> Result<()> {
     let addr: SocketAddr = bind.parse()?;
     let app = build_router(engine);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("barbatos serving OpenAI/Modesty SSE + TIR + Live RSI on http://{addr}");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
+    Ok(())
+}
+
+pub async fn serve_qwen4_standalone(state: Arc<StandaloneQwen4State>, bind: &str) -> Result<()> {
+    let addr: SocketAddr = bind.parse()?;
+    let app = build_router_qwen4_standalone(state);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    println!("barbatos serving Standalone Qwen4-35B-A3B OpenAI/SSE + TIR on http://{addr}");
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -508,7 +597,7 @@ fn attach_basalt_session_header(mut resp: Response, session: Option<&str>) -> Re
 }
 
 fn require_control_auth(
-    engine: &BarbatosEngine,
+    security_gate: &TirSecurityGate,
     peer: Option<SocketAddr>,
     headers: &HeaderMap,
 ) -> std::result::Result<(), (StatusCode, Json<Value>)> {
@@ -525,7 +614,7 @@ fn require_control_auth(
         }
     };
 
-    if !engine.security_gate.is_configured() {
+    if !security_gate.is_configured() {
         if !allow_unauth_loopback_control() {
             tracing::warn!(
                 peer = ?peer,
@@ -554,7 +643,7 @@ fn require_control_auth(
         return Ok(());
     }
 
-    match engine.security_gate.authorize(peer.map(|p| p.ip()), pairs) {
+    match security_gate.authorize(peer.map(|p| p.ip()), pairs) {
         AuthDecision::Authorized { .. } => Ok(()),
         AuthDecision::Denied { reason } => {
             tracing::warn!(peer = ?peer, reason = reason.as_str(), "control auth denied");
@@ -566,6 +655,53 @@ fn require_control_auth(
             ))
         }
     }
+}
+
+fn require_engine(
+    st: &AppState,
+) -> std::result::Result<Arc<BarbatosEngine>, (StatusCode, Json<Value>)> {
+    st.backend.engine().cloned().ok_or_else(|| {
+        openai_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "invalid_request_error",
+            "standalone_qwen4_unsupported",
+            "endpoint is unavailable in standalone Qwen4 mode",
+        )
+    })
+}
+
+fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
+    let (caps, reps) = p.graph_stats();
+    let df2 = p.dflash2_stats();
+    let (df_steps, df_acc, df_caps, df_reps) = df2.unwrap_or((0, 0, 0, 0));
+    let df_al = if df_steps > 0 {
+        ((df_acc as f64 / df_steps as f64) * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+    let (cb_steps, cb_toks) = p.continuous_batch_stats();
+    json!({
+        "enabled": true,
+        "peer_model": p.model_name,
+        "peer_sha256": p.pack_sha256,
+        "qwen4_slots": p.num_slots(),
+        "qwen4_chat_lanes": p.num_chat_lanes(),
+        "qwen4_active_turns": p.active_turns_count(),
+        "qwen4_max_ctx": p.max_ctx(),
+        "qwen4_default_passes": p.default_loop_passes(),
+        "qwen4_max_passes": p.max_loop_passes(),
+        "qwen4_graph_captures": caps,
+        "qwen4_graph_replays": reps,
+        "qwen4_continuous_batch_steps": cb_steps,
+        "qwen4_continuous_batch_tokens": cb_toks,
+        "qwen4_dflash2_loaded": df2.is_some(),
+        "qwen4_dflash2_steps": df_steps,
+        "qwen4_dflash2_accepted_tokens": df_acc,
+        "qwen4_dflash2_mean_accept_len": df_al,
+        "qwen4_dflash2_graph_captures": df_caps,
+        "qwen4_dflash2_graph_replays": df_reps,
+        "platos_key_loaded": p.platos_key_loaded(),
+    })
 }
 
 fn exposed_model_count(engine: &BarbatosEngine) -> usize {
@@ -581,7 +717,8 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "engine": "barbatos",
-        "model": st.engine.model_name,
+        "model": st.backend.primary_model_name(),
+        "standalone_qwen4": matches!(st.backend, ServerBackend::Qwen4Standalone(_)),
     }))
 }
 
@@ -590,113 +727,140 @@ async fn status(
     headers: HeaderMap,
     State(st): State<AppState>,
 ) -> Json<Value> {
-    if require_control_auth(&st.engine, Some(peer), &headers).is_err() {
+    if require_control_auth(st.backend.security_gate(), Some(peer), &headers).is_err() {
         return Json(json!({
             "status": "ok",
             "ok": true,
             "loaded": true,
             "engine": "barbatos",
-            "model": st.engine.model_name,
-            "models": exposed_model_count(&st.engine),
+            "model": st.backend.primary_model_name(),
+            "models": st.backend.exposed_model_count(),
         }));
     }
 
-    let eng = Arc::clone(&st.engine);
-    let snap = tokio::task::spawn_blocking(move || {
-        let (used_mib, total_mib) = eng.gpu_vram_mib();
-        let kv = eng.kv_telemetry();
-        let overlays = eng.overlays();
-        let perf = eng.engine_perf_stats();
-        (used_mib, total_mib, kv, overlays, perf)
-    })
-    .await;
-
-    let temp_c = st.gpu_temp.get_temp_c(st.engine.gpu_info.device_id).await;
-    let Ok((used_mib, total_mib, kv, overlays, perf)) = snap else {
-        return Json(json!({
-            "status": "degraded",
-            "ok": false,
-            "loaded": true,
-            "engine": "barbatos",
-            "model": st.engine.model_name,
-            "models": exposed_model_count(&st.engine),
-        }));
-    };
-
-    let dual_motor_json = st
-        .engine
-        .qwen4_peer()
-        .map(|p| {
-            let (caps, reps) = p.graph_stats();
-            let df2 = p.dflash2_stats();
-            let (df_steps, df_acc, df_caps, df_reps) = df2.unwrap_or((0, 0, 0, 0));
-            let df_al = if df_steps > 0 {
-                ((df_acc as f64 / df_steps as f64) * 100.0).round() / 100.0
-            } else {
-                0.0
+    match &st.backend {
+        ServerBackend::Qwen4Standalone(q) => {
+            let q_clone = Arc::clone(q);
+            let snap = tokio::task::spawn_blocking(move || q_clone.gpu_vram_mib()).await;
+            let temp_c = st.gpu_temp.get_temp_c(q.gpu_info.device_id).await;
+            let Ok((used_mib, total_mib)) = snap else {
+                return Json(json!({
+                    "status": "degraded",
+                    "ok": false,
+                    "loaded": true,
+                    "engine": "barbatos",
+                    "model": st.backend.primary_model_name(),
+                    "models": st.backend.exposed_model_count(),
+                }));
             };
-            let (cb_steps, cb_toks) = p.continuous_batch_stats();
-            json!({
-                "enabled": true,
-                "peer_model": p.model_name,
-                "peer_sha256": p.pack_sha256,
-                "qwen4_slots": p.num_slots(),
-                "qwen4_chat_lanes": p.num_chat_lanes(),
-                "qwen4_active_turns": p.active_turns_count(),
-                "qwen4_max_ctx": p.max_ctx(),
-                "qwen4_default_passes": p.default_loop_passes(),
-                "qwen4_max_passes": p.max_loop_passes(),
-                "qwen4_graph_captures": caps,
-                "qwen4_graph_replays": reps,
-                "qwen4_continuous_batch_steps": cb_steps,
-                "qwen4_continuous_batch_tokens": cb_toks,
-                "qwen4_dflash2_loaded": df2.is_some(),
-                "qwen4_dflash2_steps": df_steps,
-                "qwen4_dflash2_accepted_tokens": df_acc,
-                "qwen4_dflash2_mean_accept_len": df_al,
-                "qwen4_dflash2_graph_captures": df_caps,
-                "qwen4_dflash2_graph_replays": df_reps,
-                "platos_key_loaded": p.platos_key_loaded(),
-            })
-        })
-        .unwrap_or_else(|| json!({"enabled": false}));
-
-    Json(json!({
-        "status": "ok",
-        "ok": true,
-        "loaded": true,
-        "engine": "barbatos",
-        "model": st.engine.model_name,
-        "models": exposed_model_count(&st.engine),
-        "cache_max_tokens": st.engine.max_context_tokens,
-        "ctx": st.engine.max_context_tokens,
-        "vram_used_mib": used_mib,
-        "vram_total_mib": total_mib,
-        "temp_c": temp_c,
-        "machine": {
-            "gpu": {
-                "name": st.engine.gpu_info.name,
-                "sm": format!("{}.{}", st.engine.gpu_info.compute_major, st.engine.gpu_info.compute_minor),
-                "used_mib": used_mib,
-                "total_mib": total_mib,
+            let q_json = qwen4_runtime_status_json(&q.qwen4);
+            let (cb_steps, cb_toks) = q.qwen4.continuous_batch_stats();
+            let (df_steps, df_acc, _, _) = q.qwen4.dflash2_stats().unwrap_or((0, 0, 0, 0));
+            return Json(json!({
+                "status": "ok",
+                "ok": true,
+                "loaded": true,
+                "engine": "barbatos",
+                "standalone_qwen4": true,
+                "model": "qwen4-35b-a3b",
+                "pack_name": q.qwen4.model_name,
+                "models": st.backend.exposed_model_count(),
+                "cache_max_tokens": q.qwen4.max_ctx(),
+                "ctx": q.qwen4.max_ctx(),
+                "vram_used_mib": used_mib,
+                "vram_total_mib": total_mib,
                 "temp_c": temp_c,
-            }
-        },
-        "barbatos": {
-            "model_sha256": st.engine.model_sha256,
-            "loop_config": st.engine.loop_config_desc,
-            "quantization": st.engine.quantization_desc,
-            "default_loop_mode": "exact",
-            "kv_compaction": if st.engine.auto_residual_compact { "res2" } else { "fp8" },
-            "bg_max_temp_c": bg_max_temp_c(),
-            "dflash2_loaded": st.engine.dflash2_loaded(),
-            "tir_worker_configured": st.engine.worker_client.is_some(),
-            "dual_motor": dual_motor_json,
-            "kv": kv,
-            "overlays": overlays,
-            "perf": perf,
+                "machine": {
+                    "gpu": {
+                        "name": q.gpu_info.name,
+                        "sm": format!("{}.{}", q.gpu_info.compute_major, q.gpu_info.compute_minor),
+                        "used_mib": used_mib,
+                        "total_mib": total_mib,
+                        "temp_c": temp_c,
+                    }
+                },
+                "barbatos": {
+                    "standalone_qwen4": true,
+                    "model_sha256": q.qwen4.pack_sha256,
+                    "bg_max_temp_c": bg_max_temp_c(),
+                    "dflash2_loaded": q.qwen4.dflash2_stats().is_some(),
+                    "tir_worker_configured": q.qwen4.tir_worker_configured(),
+                    "dual_motor": q_json,
+                    "perf": {
+                        "dflash2_blocks": df_steps,
+                        "dflash2_accepted_tokens": df_acc,
+                        "continuous_batch_steps": cb_steps,
+                        "continuous_batch_tokens": cb_toks,
+                    }
+                }
+            }));
         }
-    }))
+        ServerBackend::Engine(engine) => {
+            let eng = Arc::clone(engine);
+            let snap = tokio::task::spawn_blocking(move || {
+                let (used_mib, total_mib) = eng.gpu_vram_mib();
+                let kv = eng.kv_telemetry();
+                let overlays = eng.overlays();
+                let perf = eng.engine_perf_stats();
+                (used_mib, total_mib, kv, overlays, perf)
+            })
+            .await;
+
+            let temp_c = st.gpu_temp.get_temp_c(engine.gpu_info.device_id).await;
+            let Ok((used_mib, total_mib, kv, overlays, perf)) = snap else {
+                return Json(json!({
+                    "status": "degraded",
+                    "ok": false,
+                    "loaded": true,
+                    "engine": "barbatos",
+                    "model": engine.model_name,
+                    "models": exposed_model_count(engine),
+                }));
+            };
+
+            let dual_motor_json = engine
+                .qwen4_peer()
+                .map(|p| qwen4_runtime_status_json(&p))
+                .unwrap_or_else(|| json!({"enabled": false}));
+
+            Json(json!({
+                "status": "ok",
+                "ok": true,
+                "loaded": true,
+                "engine": "barbatos",
+                "model": engine.model_name,
+                "models": exposed_model_count(engine),
+                "cache_max_tokens": engine.max_context_tokens,
+                "ctx": engine.max_context_tokens,
+                "vram_used_mib": used_mib,
+                "vram_total_mib": total_mib,
+                "temp_c": temp_c,
+                "machine": {
+                    "gpu": {
+                        "name": engine.gpu_info.name,
+                        "sm": format!("{}.{}", engine.gpu_info.compute_major, engine.gpu_info.compute_minor),
+                        "used_mib": used_mib,
+                        "total_mib": total_mib,
+                        "temp_c": temp_c,
+                    }
+                },
+                "barbatos": {
+                    "model_sha256": engine.model_sha256,
+                    "loop_config": engine.loop_config_desc,
+                    "quantization": engine.quantization_desc,
+                    "default_loop_mode": "exact",
+                    "kv_compaction": if engine.auto_residual_compact { "res2" } else { "fp8" },
+                    "bg_max_temp_c": bg_max_temp_c(),
+                    "dflash2_loaded": engine.dflash2_loaded(),
+                    "tir_worker_configured": engine.worker_client.is_some(),
+                    "dual_motor": dual_motor_json,
+                    "kv": kv,
+                    "overlays": overlays,
+                    "perf": perf,
+                }
+            }))
+        }
+    }
 }
 
 async fn models(State(st): State<AppState>) -> Json<Value> {
@@ -704,68 +868,99 @@ async fn models(State(st): State<AppState>) -> Json<Value> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut data = vec![json!({
-        "id": st.engine.model_name,
-        "object": "model",
-        "created": now,
-        "owned_by": "barbatos",
-        "max_model_len": st.engine.max_context_tokens,
-    })];
-    if let Some(peer) = st.engine.qwen4_peer() {
-        let peer_ctx = peer.max_ctx();
-        let dual_ctx = st.engine.max_context_tokens.min(peer_ctx);
-        data.push(json!({
-            "id": "qwen4-35b-a3b",
-            "object": "model",
-            "created": now,
-            "owned_by": "barbatos-qwen4",
-            "max_model_len": peer_ctx,
-            "pack_name": peer.model_name,
-            "loop_passes": peer.default_loop_passes(),
-        }));
-        if peer.default_loop_passes() > 1 {
+    let mut data = Vec::new();
+    match &st.backend {
+        ServerBackend::Qwen4Standalone(q) => {
+            let peer = &q.qwen4;
+            let peer_ctx = peer.max_ctx();
             data.push(json!({
-                "id": "qwen4-35b-a3b-fast",
+                "id": "qwen4-35b-a3b",
                 "object": "model",
                 "created": now,
-                "owned_by": "barbatos-qwen4-fast",
+                "owned_by": "barbatos-qwen4",
                 "max_model_len": peer_ctx,
                 "pack_name": peer.model_name,
-                "loop_passes": 1,
+                "loop_passes": peer.default_loop_passes(),
+                "chat_lanes": peer.num_chat_lanes(),
             }));
+            if peer.default_loop_passes() > 1 {
+                data.push(json!({
+                    "id": "qwen4-35b-a3b-fast",
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "barbatos-qwen4-fast",
+                    "max_model_len": peer_ctx,
+                    "pack_name": peer.model_name,
+                    "loop_passes": 1,
+                    "chat_lanes": peer.num_chat_lanes(),
+                }));
+            }
         }
-        data.push(json!({
-            "id": "barbatos",
-            "object": "model",
-            "created": now,
-            "owned_by": "barbatos-twin-reactor",
-            "max_model_len": dual_ctx,
-            "motors": [st.engine.model_name, peer.model_name],
-        }));
-        data.push(json!({
-            "id": "barbatos-barycenter",
-            "object": "model",
-            "created": now,
-            "owned_by": "barbatos-evoi-barycenter",
-            "max_model_len": dual_ctx,
-            "motors": [st.engine.model_name, peer.model_name],
-        }));
-        data.push(json!({
-            "id": "dual-motor",
-            "object": "model",
-            "created": now,
-            "owned_by": "barbatos-twin-reactor",
-            "max_model_len": dual_ctx,
-            "motors": [st.engine.model_name, peer.model_name],
-        }));
-        data.push(json!({
-            "id": "dual-barycenter",
-            "object": "model",
-            "created": now,
-            "owned_by": "barbatos-evoi-barycenter",
-            "max_model_len": dual_ctx,
-            "motors": [st.engine.model_name, peer.model_name],
-        }));
+        ServerBackend::Engine(engine) => {
+            data.push(json!({
+                "id": engine.model_name,
+                "object": "model",
+                "created": now,
+                "owned_by": "barbatos",
+                "max_model_len": engine.max_context_tokens,
+            }));
+            if let Some(peer) = engine.qwen4_peer() {
+                let peer_ctx = peer.max_ctx();
+                let dual_ctx = engine.max_context_tokens.min(peer_ctx);
+                data.push(json!({
+                    "id": "qwen4-35b-a3b",
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "barbatos-qwen4",
+                    "max_model_len": peer_ctx,
+                    "pack_name": peer.model_name,
+                    "loop_passes": peer.default_loop_passes(),
+                }));
+                if peer.default_loop_passes() > 1 {
+                    data.push(json!({
+                        "id": "qwen4-35b-a3b-fast",
+                        "object": "model",
+                        "created": now,
+                        "owned_by": "barbatos-qwen4-fast",
+                        "max_model_len": peer_ctx,
+                        "pack_name": peer.model_name,
+                        "loop_passes": 1,
+                    }));
+                }
+                data.push(json!({
+                    "id": "barbatos",
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "barbatos-twin-reactor",
+                    "max_model_len": dual_ctx,
+                    "motors": [engine.model_name, peer.model_name],
+                }));
+                data.push(json!({
+                    "id": "barbatos-barycenter",
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "barbatos-evoi-barycenter",
+                    "max_model_len": dual_ctx,
+                    "motors": [engine.model_name, peer.model_name],
+                }));
+                data.push(json!({
+                    "id": "dual-motor",
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "barbatos-twin-reactor",
+                    "max_model_len": dual_ctx,
+                    "motors": [engine.model_name, peer.model_name],
+                }));
+                data.push(json!({
+                    "id": "dual-barycenter",
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "barbatos-evoi-barycenter",
+                    "max_model_len": dual_ctx,
+                    "motors": [engine.model_name, peer.model_name],
+                }));
+            }
+        }
     }
     Json(json!({
         "object": "list",
@@ -839,23 +1034,46 @@ async fn kv_telemetry(
     headers: HeaderMap,
     State(st): State<AppState>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
-    require_control_auth(&st.engine, Some(peer), &headers)?;
-    let eng = Arc::clone(&st.engine);
-    let (kv, vram) = tokio::task::spawn_blocking(move || (eng.kv_telemetry(), eng.gpu_vram_mib()))
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "kv_telemetry blocking task failed");
-            openai_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "internal_error",
-                "failed to query KV telemetry",
-            )
-        })?;
-    Ok(Json(json!({
-        "kv": kv,
-        "gpu_vram_mib": vram,
-    })))
+    require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
+    match &st.backend {
+        ServerBackend::Qwen4Standalone(q) => {
+            let q_clone = Arc::clone(q);
+            let vram = tokio::task::spawn_blocking(move || q_clone.gpu_vram_mib())
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "kv_telemetry blocking task failed");
+                    openai_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "internal_error",
+                        "failed to query KV telemetry",
+                    )
+                })?;
+            Ok(Json(json!({
+                "standalone_qwen4": true,
+                "qwen4": qwen4_runtime_status_json(&q.qwen4),
+                "gpu_vram_mib": vram,
+            })))
+        }
+        ServerBackend::Engine(engine) => {
+            let eng = Arc::clone(engine);
+            let (kv, vram) = tokio::task::spawn_blocking(move || (eng.kv_telemetry(), eng.gpu_vram_mib()))
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "kv_telemetry blocking task failed");
+                    openai_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "internal_error",
+                        "failed to query KV telemetry",
+                    )
+                })?;
+            Ok(Json(json!({
+                "kv": kv,
+                "gpu_vram_mib": vram,
+            })))
+        }
+    }
 }
 
 async fn list_overlays(
@@ -863,8 +1081,8 @@ async fn list_overlays(
     headers: HeaderMap,
     State(st): State<AppState>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
-    require_control_auth(&st.engine, Some(peer), &headers)?;
-    let eng = Arc::clone(&st.engine);
+    require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
+    let eng = require_engine(&st)?;
     let overlays = tokio::task::spawn_blocking(move || eng.overlays())
         .await
         .map_err(|e| {
@@ -890,8 +1108,8 @@ async fn load_overlay(
     State(st): State<AppState>,
     Json(body): Json<LoadOverlayReq>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
-    require_control_auth(&st.engine, Some(peer), &headers)?;
-    let eng = Arc::clone(&st.engine);
+    require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
+    let eng = require_engine(&st)?;
     let raw_path = body.path;
     let res = tokio::task::spawn_blocking(move || {
         let canon = validate_overlay_path(&raw_path)
@@ -928,8 +1146,8 @@ async fn promote_overlay(
     Path(id): Path<u32>,
     State(st): State<AppState>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
-    require_control_auth(&st.engine, Some(peer), &headers)?;
-    let eng = Arc::clone(&st.engine);
+    require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
+    let eng = require_engine(&st)?;
     let res = tokio::task::spawn_blocking(move || eng.promote_rsi_overlay(OverlayId(id)))
         .await
         .map_err(|e| {
@@ -960,8 +1178,8 @@ async fn rollback_overlay(
     headers: HeaderMap,
     State(st): State<AppState>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
-    require_control_auth(&st.engine, Some(peer), &headers)?;
-    let eng = Arc::clone(&st.engine);
+    require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
+    let eng = require_engine(&st)?;
     tokio::task::spawn_blocking(move || eng.rollback_rsi_to_base())
         .await
         .map_err(|e| {
@@ -988,8 +1206,8 @@ async fn pin_overlay(
     State(st): State<AppState>,
     Json(body): Json<OverlayPinReq>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
-    require_control_auth(&st.engine, Some(peer), &headers)?;
-    let eng = Arc::clone(&st.engine);
+    require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
+    let eng = require_engine(&st)?;
     let holder = body.holder.clone();
     let res = tokio::task::spawn_blocking(move || eng.pin_rsi_overlay(OverlayId(id), &holder))
         .await
@@ -1023,8 +1241,8 @@ async fn unpin_overlay(
     State(st): State<AppState>,
     Json(body): Json<OverlayPinReq>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
-    require_control_auth(&st.engine, Some(peer), &headers)?;
-    let eng = Arc::clone(&st.engine);
+    require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
+    let eng = require_engine(&st)?;
     let holder = body.holder.clone();
     let removed = tokio::task::spawn_blocking(move || eng.unpin_rsi_overlay(OverlayId(id), &holder))
         .await
@@ -1046,8 +1264,8 @@ async fn unload_overlay(
     Path(id): Path<u32>,
     State(st): State<AppState>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
-    require_control_auth(&st.engine, Some(peer), &headers)?;
-    let eng = Arc::clone(&st.engine);
+    require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
+    let eng = require_engine(&st)?;
     let res = tokio::task::spawn_blocking(move || eng.unload_rsi_overlay(OverlayId(id)))
         .await
         .map_err(|e| {
@@ -1080,6 +1298,45 @@ struct StreamOptions {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StopParam {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl StopParam {
+    fn into_vec(self) -> Vec<String> {
+        let v = match self {
+            StopParam::Single(s) => vec![s],
+            StopParam::Multiple(v) => v,
+        };
+        v.into_iter().filter(|s| !s.is_empty()).take(16).collect()
+    }
+}
+
+fn qwen4_default_temperature() -> f32 {
+    static DEF_TEMP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *DEF_TEMP.get_or_init(|| {
+        std::env::var("BARBATOS_QWEN4_DEFAULT_TEMP")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .unwrap_or(0.7)
+    })
+}
+
+fn qwen4_default_presence_penalty() -> f32 {
+    static DEF_PP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *DEF_PP.get_or_init(|| {
+        std::env::var("BARBATOS_QWEN4_DEFAULT_PRESENCE_PENALTY")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|p| p.is_finite() && *p >= -2.0 && *p <= 2.0)
+            .unwrap_or(1.0)
+    })
+}
+
+#[derive(Debug, Deserialize)]
 struct ChatCompletionReq {
     #[serde(default)]
     model: Option<String>,
@@ -1100,6 +1357,14 @@ struct ChatCompletionReq {
     top_k: Option<i32>,
     #[serde(default)]
     min_p: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default, alias = "repeat_penalty")]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
+    stop: Option<StopParam>,
     #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
@@ -1141,6 +1406,30 @@ fn validate_chat_request(req: &ChatCompletionReq) -> std::result::Result<(), (&'
             return Err(("invalid_top_k", "top_k must be >= 0".to_string()));
         }
     }
+    if let Some(pp) = req.presence_penalty {
+        if !pp.is_finite() || pp < -2.0 || pp > 2.0 {
+            return Err((
+                "invalid_presence_penalty",
+                "presence_penalty must be a finite number in [-2.0, 2.0]".to_string(),
+            ));
+        }
+    }
+    if let Some(fp) = req.frequency_penalty {
+        if !fp.is_finite() || fp < -2.0 || fp > 2.0 {
+            return Err((
+                "invalid_frequency_penalty",
+                "frequency_penalty must be a finite number in [-2.0, 2.0]".to_string(),
+            ));
+        }
+    }
+    if let Some(rp) = req.repetition_penalty {
+        if !rp.is_finite() || rp <= 0.0 || rp > 4.0 {
+            return Err((
+                "invalid_repetition_penalty",
+                "repetition_penalty must be a finite number in (0.0, 4.0]".to_string(),
+            ));
+        }
+    }
     if let Some(max_tokens) = req.max_tokens {
         if max_tokens == 0 || max_tokens > MAX_COMPLETION_TOKENS_LIMIT {
             return Err((
@@ -1164,7 +1453,7 @@ async fn chat_completions(
     }
 
     let (tier1_authorized, tir_mode, cwd, scope) = match extract_auth_header_pairs(&headers) {
-        Ok(pairs) => match st.engine.security_gate.authorize(Some(peer.ip()), pairs) {
+        Ok(pairs) => match st.backend.security_gate().authorize(Some(peer.ip()), pairs) {
             AuthDecision::Authorized {
                 requested_mode,
                 cwd,
@@ -1218,7 +1507,8 @@ async fn chat_completions(
     if priority == TurnPriority::Background {
         let max_temp = bg_max_temp_c();
         if max_temp > 0.0 {
-            match st.gpu_temp.get_temp_c(st.engine.gpu_info.device_id).await {
+            let dev_id = st.backend.device_id();
+            match st.gpu_temp.get_temp_c(dev_id).await {
                 Some(temp_c) if temp_c >= max_temp => {
                     let mut resp = (
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -1241,7 +1531,7 @@ async fn chat_completions(
                 }
                 None => {
                     tracing::warn!(
-                        device_id = st.engine.gpu_info.device_id,
+                        device_id = dev_id,
                         max_temp_c = max_temp,
                         "GPU temperature unavailable; deferring background turn under thermal guard"
                     );
@@ -1292,7 +1582,9 @@ async fn chat_completions(
         tir_readonly,
     };
 
-    let model_id = req.model.unwrap_or_else(|| st.engine.model_name.clone());
+    let model_id = req
+        .model
+        .unwrap_or_else(|| st.backend.primary_model_name().to_string());
     let req_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1301,8 +1593,9 @@ async fn chat_completions(
 
     let (tx, mut rx) = mpsc::unbounded_channel::<EngineEvent>();
     let model_lc = model_id.to_ascii_lowercase();
-    if model_lc.contains("barycenter") && st.engine.qwen4_peer().is_some() {
-        let eng = Arc::clone(&st.engine);
+    let is_standalone_qwen4 = matches!(st.backend, ServerBackend::Qwen4Standalone(_));
+    if !is_standalone_qwen4 && model_lc.contains("barycenter") && st.backend.qwen4_peer().is_some() {
+        let eng = Arc::clone(st.backend.engine().unwrap());
         let msgs = turn_req.messages.clone();
         let tools = turn_req.tools.clone();
         let max_tok = turn_req.max_tokens;
@@ -1329,20 +1622,51 @@ async fn chat_completions(
                 }
             }
         });
-    } else if model_lc.contains("qwen4") {
-        if let Some(peer) = st.engine.qwen4_peer() {
+    } else if is_standalone_qwen4 || model_lc.contains("qwen4") {
+        if let Some(peer) = st.backend.qwen4_peer() {
             let msgs = turn_req.messages.clone();
             let tools = turn_req.tools.clone();
             let max_tok = turn_req.max_tokens;
             let effort = turn_req.reasoning_effort.clone();
             let passes_override =
                 resolve_qwen4_passes_override(&model_lc, req.loop_passes, &headers);
+            let q_temp = req.temperature.unwrap_or_else(qwen4_default_temperature);
+            let q_presence = req.presence_penalty.unwrap_or_else(|| {
+                if q_temp > 0.0 {
+                    qwen4_default_presence_penalty()
+                } else {
+                    0.0
+                }
+            });
+            let q_freq = req.frequency_penalty.unwrap_or(0.0);
+            let q_rep = req.repetition_penalty.unwrap_or(1.0);
             let q_sampling = Qwen4SamplingParams::for_qwen4(
-                turn_req.temperature,
+                q_temp,
                 turn_req.top_k,
                 turn_req.top_p,
                 turn_req.min_p,
-            );
+            )
+            .with_penalties(q_presence, q_freq, q_rep);
+            let stop_sequences = req.stop.map(StopParam::into_vec).unwrap_or_default();
+            let explicit_tir_off = headers
+                .get("x-basalt-tir")
+                .and_then(|v| v.to_str().ok())
+                .and_then(TirMode::parse_str)
+                .map(|m| m == TirMode::Off)
+                .unwrap_or(false);
+            let env_tir_enabled = std::env::var("BARBATOS_QWEN4_TIR")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"))
+                .unwrap_or(true);
+            let q_tir_opts = Qwen4TirOptions {
+                mode: turn_req.tir_mode,
+                tier1_authorized: turn_req.tier1_authorized,
+                cwd: turn_req.cwd.clone(),
+                readonly_only: turn_req.tir_readonly,
+                call_depth: 0,
+                calc_enabled: env_tir_enabled && !explicit_tir_off,
+                reasoning_budget_tokens: turn_req.reasoning_budget_tokens,
+                stop_sequences,
+            };
             tokio::spawn(async move {
                 if tx.is_closed() {
                     return;
@@ -1354,13 +1678,14 @@ async fn chat_completions(
                     if tx_cancel.is_closed() {
                         return Ok((0usize, 0.0f64, 0usize, 0usize, 0usize, 0usize, String::new(), false));
                     }
-                    peer.generate_chat_with_tools_sampled_cancellable_sync(
+                    peer.generate_chat_with_tools_tir_sampled_cancellable_sync(
                         &msgs,
                         &tools,
                         max_tok,
                         &effort,
                         passes_override,
                         q_sampling,
+                        q_tir_opts,
                         |delta, is_reasoning| {
                             if tx_stream.is_closed() {
                                 return;
@@ -1433,7 +1758,7 @@ async fn chat_completions(
                 }
             });
         } else {
-            let eng = Arc::clone(&st.engine);
+            let eng = Arc::clone(st.backend.engine().unwrap());
             tokio::spawn(async move {
                 if let Err(e) = eng.run_chat_turn(turn_req, tx.clone()).await {
                     let _ = tx.send(EngineEvent::ContentDelta(format!("\n[barbatos error: {e}]")));
@@ -1445,7 +1770,7 @@ async fn chat_completions(
         }
     } else {
         let mut turn_req = turn_req;
-        if (model_lc.contains("barbatos") || model_lc.contains("dual-motor")) && st.engine.qwen4_peer().is_some() {
+        if (model_lc.contains("barbatos") || model_lc.contains("dual-motor")) && st.backend.qwen4_peer().is_some() {
             const DUAL_HINT: &str = "\n[Barbatos Twin-Reactor active: you are Motor A (Inkling 2 Mini) co-resident with Motor B (Looped Qwen4-35B-A3B). For tricky math, verification, or independent second opinions, you may call native zero-HTTP TIR tools `motor_consult(query, budget_tokens)` or `motor_delegate(subproblem, budget_tokens)`. Answer seamlessly as one unified assistant.]";
             if let Some(sys) = turn_req.messages.iter_mut().find(|m| m.role == "system") {
                 let c = sys.content.get_or_insert_with(String::new);
@@ -1466,7 +1791,7 @@ async fn chat_completions(
                 );
             }
         }
-        let eng = Arc::clone(&st.engine);
+        let eng = Arc::clone(st.backend.engine().unwrap());
         tokio::spawn(async move {
             if let Err(e) = eng.run_chat_turn(turn_req, tx.clone()).await {
                 let _ = tx.send(EngineEvent::ContentDelta(format!("\n[barbatos error: {e}]")));

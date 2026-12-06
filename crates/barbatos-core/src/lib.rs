@@ -18,7 +18,7 @@ pub use coupling::{
 pub use dflash2::{Dflash2Runtime, Dflash2Weights, SpeculationStats, DF2_MAX_DRAFTS};
 pub use dual_motor::{
     DecodePauseGuard, DualCostLedger, DualMotorCoordinator, MotorId, Qwen4PeerRuntime,
-    RequestJournalEntry, ThreePoolTokenBudget,
+    Qwen4TirOptions, RequestJournalEntry, ThreePoolTokenBudget,
 };
 pub use executor::{
     sample_token, BatchDecodeItem, Inkling2Executor, LoopScheduleMode,
@@ -30,7 +30,7 @@ pub use qwen4_dflash2::{
 };
 pub use qwen4_executor::{
     compute_ple_row_ids, Qwen4Executor, Qwen4LoopConfig, Qwen4SamplingParams, Qwen4SlotStateGpu,
-    Qwen4SpecStepResult, TopKLogitSummary, QWEN4_MAX_EXEC_ROWS,
+    Qwen4SpecStepResult, TopKLogitSummary, QWEN4_MAX_BATCH_DECODE, QWEN4_MAX_EXEC_ROWS,
 };
 pub use qwen4_loop_v4::{Qwen4LoopAdapterV4, Qwen4LoopV4Meta};
 pub use qwen4_weights::{

@@ -860,6 +860,88 @@ async fn main() -> Result<()> {
                 .map(|sup| sup.socket_path().to_path_buf())
                 .or(tir_worker_socket);
 
+            let primary_arch = BasaltContainer::open(&model)?.arch();
+            if primary_arch == ModelArch::Qwen4Moe {
+                let gpu_info = barbatos_cuda_sys::init_device(0)?;
+                let security_gate = if let Some(ref tf) = tir_kernel_token_file {
+                    std::sync::Arc::new(barbatos_tir::TirSecurityGate::from_token_file(tf)?)
+                } else {
+                    std::sync::Arc::new(barbatos_tir::TirSecurityGate::disabled())
+                };
+                let has_loop_adapter = qwen4_loop_adapter.is_some()
+                    || std::env::var("BARBATOS_QWEN4_LOOP_ADAPTER")
+                        .map(|v| !v.trim().is_empty())
+                        .unwrap_or(false);
+                let qwen4_max_passes = if has_loop_adapter {
+                    3
+                } else {
+                    std::env::var("BARBATOS_QWEN4_DEFAULT_PASSES")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .map(|p| p.clamp(1, 3))
+                        .unwrap_or(1)
+                };
+                println!(
+                    "Barbatos Standalone Qwen4: loading {} (max_ctx={}, max_passes={})...",
+                    model.display(),
+                    max_ctx,
+                    qwen4_max_passes
+                );
+                let qwen4 = Qwen4PeerRuntime::load_standalone_with_max_passes(
+                    &model,
+                    max_ctx,
+                    qwen4_max_passes,
+                    dual_journal,
+                )?;
+                if let Some(ref sock) = resolved_worker_socket {
+                    let wc = std::sync::Arc::new(barbatos_tir::TirWorkerClient::new(
+                        barbatos_tir::TirWorkerConfig::new(sock.clone()),
+                    ));
+                    qwen4.attach_tir_worker(wc);
+                    println!(
+                        "Qwen4 Tier-1 TIR worker attached at {}",
+                        sock.display()
+                    );
+                }
+                if let Some(adp_dir) = qwen4_loop_adapter {
+                    let vram = qwen4.attach_loop_v4_file(&adp_dir)?;
+                    println!(
+                        "Open-Channel v4 Qwen4 Loop Adapter loaded from {} ({:.2} MiB VRAM)",
+                        adp_dir.display(),
+                        vram as f64 / (1024.0 * 1024.0)
+                    );
+                }
+                if let Some(df_dir) = qwen4_dflash2 {
+                    let vram = qwen4.attach_dflash2_dir(&df_dir)?;
+                    println!(
+                        "Qwen4 DFlash2 Block-8 Speculative Drafter loaded from {} ({:.2} MiB VRAM)",
+                        df_dir.display(),
+                        vram as f64 / (1024.0 * 1024.0)
+                    );
+                }
+                let state = std::sync::Arc::new(server::StandaloneQwen4State {
+                    qwen4,
+                    gpu_info,
+                    security_gate,
+                });
+                let (used_mib, total_mib) = state.gpu_vram_mib();
+                println!(
+                    "Barbatos Standalone Qwen4 ready: {} ({} chat lanes x {} ctx, passes={}, VRAM {:.1}/{:.1} MiB)",
+                    state.qwen4.model_name,
+                    state.qwen4.num_chat_lanes(),
+                    state.qwen4.max_ctx(),
+                    state.qwen4.default_loop_passes(),
+                    used_mib,
+                    total_mib,
+                );
+                let serve_res = server::serve_qwen4_standalone(state, &bind).await;
+                if let Some(mut sup) = worker_supervisor.take() {
+                    sup.shutdown_async().await;
+                }
+                serve_res?;
+                return Ok(());
+            }
+
             let mut cfg = EngineConfig::default_for_model(model);
             cfg.max_context_tokens = max_ctx;
             // Reserve full max_ctx + 262K extra warm-tab FP8 KV tokens in VRAM (~590K total hot tokens!).
@@ -911,6 +993,9 @@ async fn main() -> Result<()> {
                     engine.model_sha256.clone(),
                     dual_journal,
                 )?;
+                if let Some(ref wc) = engine.worker_client {
+                    peer.attach_tir_worker(std::sync::Arc::clone(wc));
+                }
                 if let Some(adp_dir) = qwen4_loop_adapter {
                     let vram = peer.attach_loop_v4_file(&adp_dir)?;
                     println!(
