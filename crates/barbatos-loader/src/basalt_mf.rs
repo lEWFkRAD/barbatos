@@ -5,6 +5,8 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
@@ -20,6 +22,9 @@ pub const BASALTMF_VERSION: u32 = 2;
 pub const HEADER_SIZE: usize = 64;
 pub const SECTION_ENTRY_SIZE: usize = 128;
 pub const SECTION_ALIGN: u64 = 2 << 20;
+const MAX_SECTIONS: usize = 4096;
+const MAX_METADATA_SECTION_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_PLE_ROW_BYTES: usize = 72;
 
 #[derive(Debug, Clone)]
 pub struct SectionEntry {
@@ -66,10 +71,17 @@ impl PleMmap {
             const PROT_READ: i32 = 1;
             const MAP_PRIVATE: i32 = 2;
             const MADV_RANDOM: i32 = 1;
-            if (offset & 4095) != 0 || bytes == 0 {
+            if (offset & 4095) != 0
+                || bytes == 0
+                || bytes > isize::MAX as u64
+                || offset > i64::MAX as u64
+                || offset.checked_add(bytes).is_none()
+            {
                 return None;
             }
-            let len = bytes as usize;
+            let Ok(len) = usize::try_from(bytes) else {
+                return None;
+            };
             let ptr = unsafe {
                 mmap(
                     std::ptr::null_mut(),
@@ -118,6 +130,35 @@ impl Drop for PleMmap {
     }
 }
 
+fn read_section_verified_file(
+    file: &File,
+    sec: &SectionEntry,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    if sec.bytes > max_bytes {
+        bail!(
+            "section '{}' size {} exceeds limit {} bytes",
+            sec.name,
+            sec.bytes,
+            max_bytes
+        );
+    }
+    let len = usize::try_from(sec.bytes)
+        .map_err(|_| anyhow!("section '{}' size {} overflows usize", sec.name, sec.bytes))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact_at(&mut buf, sec.offset)
+        .with_context(|| format!("reading section '{}' ({len} bytes at {})", sec.name, sec.offset))?;
+    let digest: [u8; 32] = Sha256::digest(&buf).into();
+    if digest != sec.sha256 {
+        bail!(
+            "SHA-256 verification failed for BASALTMF section '{}' (expected {})",
+            sec.name,
+            sec.sha256_hex()
+        );
+    }
+    Ok(buf)
+}
+
 pub struct BasaltContainer {
     path: PathBuf,
     file: File,
@@ -131,6 +172,13 @@ pub struct BasaltContainer {
     mtp_experts: Vec<ExpertLayerSpec>,
     rsi_patch_tag: Option<String>,
     ple_mmap: Option<PleMmap>,
+    ple_prewarm_stop: Arc<AtomicBool>,
+}
+
+impl Drop for BasaltContainer {
+    fn drop(&mut self) {
+        self.ple_prewarm_stop.store(true, Ordering::Relaxed);
+    }
 }
 
 impl BasaltContainer {
@@ -138,6 +186,12 @@ impl BasaltContainer {
         let path = path.as_ref().to_path_buf();
         let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
         let actual_len = file.metadata()?.len();
+        if actual_len < HEADER_SIZE as u64 {
+            bail!(
+                "BASALTMF file {} is too small ({actual_len} B < {HEADER_SIZE} B header)",
+                path.display()
+            );
+        }
 
         let mut hdr = [0u8; HEADER_SIZE];
         file.read_exact_at(&mut hdr, 0)
@@ -151,6 +205,9 @@ impl BasaltContainer {
             bail!("unsupported BASALTMF version {version} (expected {BASALTMF_VERSION})");
         }
         let n_sections = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+        if n_sections > MAX_SECTIONS {
+            bail!("BASALTMF n_sections {n_sections} exceeds limit {MAX_SECTIONS}");
+        }
         let file_bytes = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
         if file_bytes != actual_len {
             bail!(
@@ -158,22 +215,53 @@ impl BasaltContainer {
                 path.display()
             );
         }
+        let toc_bytes = (n_sections as u64)
+            .checked_mul(SECTION_ENTRY_SIZE as u64)
+            .ok_or_else(|| anyhow!("BASALTMF TOC byte length overflow"))?;
+        let toc_end = (HEADER_SIZE as u64)
+            .checked_add(toc_bytes)
+            .ok_or_else(|| anyhow!("BASALTMF TOC end offset overflow"))?;
+        if toc_end > actual_len {
+            bail!(
+                "BASALTMF TOC end ({toc_end} B) exceeds file size ({actual_len} B)"
+            );
+        }
 
         let mut sections = BTreeMap::new();
+        let mut occupied_ranges: Vec<(u64, u64, String)> = Vec::with_capacity(n_sections);
         for i in 0..n_sections {
             let mut ent = [0u8; SECTION_ENTRY_SIZE];
-            let pos = (HEADER_SIZE + i * SECTION_ENTRY_SIZE) as u64;
+            let pos = (HEADER_SIZE as u64)
+                .checked_add((i as u64) * (SECTION_ENTRY_SIZE as u64))
+                .ok_or_else(|| anyhow!("BASALTMF TOC entry offset overflow"))?;
             file.read_exact_at(&mut ent, pos)?;
             let nul = ent[..64].iter().position(|&b| b == 0).unwrap_or(64);
             let name = String::from_utf8(ent[..nul].to_vec())
                 .with_context(|| format!("invalid UTF-8 in section {i} name"))?;
+            if name.is_empty() {
+                bail!("BASALTMF section {i} has empty name");
+            }
+            if sections.contains_key(&name) {
+                bail!("duplicate BASALTMF section '{name}'");
+            }
             let offset = u64::from_le_bytes(ent[64..72].try_into().unwrap());
             let bytes = u64::from_le_bytes(ent[72..80].try_into().unwrap());
             if offset % SECTION_ALIGN != 0 {
                 bail!("section '{name}' offset {offset} is not 2 MiB aligned");
             }
-            if offset.saturating_add(bytes) > actual_len {
-                bail!("section '{name}' exceeds file size");
+            if offset < toc_end {
+                bail!(
+                    "section '{name}' offset {offset} overlaps header/TOC (ends at {toc_end})"
+                );
+            }
+            let end = offset
+                .checked_add(bytes)
+                .ok_or_else(|| anyhow!("section '{name}' offset+bytes overflow"))?;
+            if end > actual_len {
+                bail!("section '{name}' exceeds file size ({end} > {actual_len})");
+            }
+            if bytes > 0 {
+                occupied_ranges.push((offset, end, name.clone()));
             }
             let mut sha256 = [0u8; 32];
             sha256.copy_from_slice(&ent[80..112]);
@@ -187,12 +275,21 @@ impl BasaltContainer {
                 },
             );
         }
+        occupied_ranges.sort_by_key(|(start, _, _)| *start);
+        for pair in occupied_ranges.windows(2) {
+            let (s0, e0, n0) = &pair[0];
+            let (s1, _e1, n1) = &pair[1];
+            if *e0 > *s1 {
+                bail!(
+                    "overlapping BASALTMF sections '{n0}' ({s0}..{e0}) and '{n1}' (starts at {s1})"
+                );
+            }
+        }
 
         let meta_sec = sections
             .get("meta")
             .ok_or_else(|| anyhow!("missing 'meta' section"))?;
-        let mut meta_buf = vec![0u8; meta_sec.bytes as usize];
-        file.read_exact_at(&mut meta_buf, meta_sec.offset)?;
+        let meta_buf = read_section_verified_file(&file, meta_sec, MAX_METADATA_SECTION_BYTES)?;
         let meta: Value = serde_json::from_slice(&meta_buf).context("parsing meta JSON")?;
 
         let arch_str = meta
@@ -264,28 +361,63 @@ impl BasaltContainer {
                 loop_passes,
                 &full_pattern,
             );
-            let ple = sections.get("ple").map(|sec| PleTableSpec {
-                section: "ple".to_string(),
-                file_offset: sec.offset,
-                total_rows: kv
-                    .get("qwen4_moe.ple.total_rows")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(sec.bytes / 72),
-                dim: kv
+            let ple = if let Some(sec) = sections.get("ple") {
+                let dim = kv
                     .get("qwen4_moe.ple.embed_dim")
                     .and_then(|v| v.as_u64())
                     .map(|v| (v as usize) / 16)
-                    .unwrap_or(128),
-                row_bytes: kv
+                    .unwrap_or(128);
+                let row_bytes = kv
                     .get("qwen4_moe.ple.row_bytes")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(72) as usize,
-                layer_idx: get_qu("ple.layer_idx").unwrap_or(1),
-                ngram_size: get_qu("ple.ngram_size").unwrap_or(3),
-                heads_per_ngram: get_qu("ple.heads_per_ngram").unwrap_or(8),
-                conv_kernel: get_qu("ple.conv_kernel").unwrap_or(4),
-                conv_dilation: get_qu("ple.conv_dilation").unwrap_or(3),
-            });
+                    .map(usize::try_from)
+                    .transpose()
+                    .map_err(|_| anyhow!("qwen4_moe.ple.row_bytes overflows usize"))?
+                    .unwrap_or(72);
+                if row_bytes == 0 || row_bytes > MAX_PLE_ROW_BYTES {
+                    bail!(
+                        "invalid PLE row_bytes {row_bytes} (must be in 1..={MAX_PLE_ROW_BYTES})"
+                    );
+                }
+                if dim == 0 || dim % 32 != 0 {
+                    bail!("invalid PLE dim {dim} (must be positive multiple of 32)");
+                }
+                let required_row_bytes = (dim / 32)
+                    .checked_mul(18)
+                    .ok_or_else(|| anyhow!("PLE Q4_0 row byte calculation overflow"))?;
+                if required_row_bytes > row_bytes {
+                    bail!(
+                        "invalid PLE geometry: (dim/32)*18 = {required_row_bytes} > row_bytes {row_bytes}"
+                    );
+                }
+                let total_rows = kv
+                    .get("qwen4_moe.ple.total_rows")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(sec.bytes / (row_bytes as u64));
+                let ple_bytes_needed = total_rows
+                    .checked_mul(row_bytes as u64)
+                    .ok_or_else(|| anyhow!("PLE total_rows * row_bytes overflow"))?;
+                if ple_bytes_needed > sec.bytes {
+                    bail!(
+                        "PLE table size ({total_rows} * {row_bytes} = {ple_bytes_needed} B) exceeds 'ple' section bytes ({})",
+                        sec.bytes
+                    );
+                }
+                Some(PleTableSpec {
+                    section: "ple".to_string(),
+                    file_offset: sec.offset,
+                    total_rows,
+                    dim,
+                    row_bytes,
+                    layer_idx: get_qu("ple.layer_idx").unwrap_or(1),
+                    ngram_size: get_qu("ple.ngram_size").unwrap_or(3),
+                    heads_per_ngram: get_qu("ple.heads_per_ngram").unwrap_or(8),
+                    conv_kernel: get_qu("ple.conv_kernel").unwrap_or(4),
+                    conv_dilation: get_qu("ple.conv_dilation").unwrap_or(3),
+                })
+            } else {
+                None
+            };
 
             let model_name = meta
                 .get("name")
@@ -522,7 +654,7 @@ impl BasaltContainer {
         (geometry, None, dflash2, n_layers)
         };
 
-        // Parse meta.tensors
+        // Parse meta.tensors with strict section bounds & checked arithmetic
         let mut tensors = BTreeMap::new();
         if let Some(tmap) = meta.get("tensors").and_then(|v| v.as_object()) {
             for (name, val) in tmap {
@@ -535,6 +667,19 @@ impl BasaltContainer {
                 })?;
                 let rel_off = val.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
                 let bytes = val.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                let rel_end = rel_off
+                    .checked_add(bytes)
+                    .ok_or_else(|| anyhow!("tensor '{name}' offset+bytes overflow"))?;
+                if rel_end > sec.bytes {
+                    bail!(
+                        "tensor '{name}' range {rel_off}..{rel_end} exceeds section '{sec_name}' size {}",
+                        sec.bytes
+                    );
+                }
+                let file_offset = sec
+                    .offset
+                    .checked_add(rel_off)
+                    .ok_or_else(|| anyhow!("tensor '{name}' file_offset overflow"))?;
                 let type_id = val.get("type_id").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                 let dtype_name = val
                     .get("type")
@@ -554,23 +699,24 @@ impl BasaltContainer {
                         type_id,
                         shape,
                         section: sec_name.to_string(),
-                        file_offset: sec.offset + rel_off,
+                        file_offset,
                         bytes,
                     },
                 );
             }
         }
 
-        // Parse experts.layout
+        // Parse experts.layout (SHA-256 verified + checked section bounds)
         let exp_sec = sections
             .get("experts")
             .ok_or_else(|| anyhow!("missing 'experts' section"))?;
         let layout_sec = sections
             .get("experts.layout")
             .ok_or_else(|| anyhow!("missing 'experts.layout' section"))?;
-        let mut layout_buf = vec![0u8; layout_sec.bytes as usize];
-        file.read_exact_at(&mut layout_buf, layout_sec.offset)?;
+        let layout_buf =
+            read_section_verified_file(&file, layout_sec, MAX_METADATA_SECTION_BYTES)?;
         let layout_str = String::from_utf8(layout_buf).context("decoding experts.layout")?;
+        let n_expert_u64 = geometry.n_expert as u64;
         let mut experts = vec![None; n_layers];
         for line in layout_str.lines() {
             let t = line.trim();
@@ -589,12 +735,31 @@ impl BasaltContainer {
             if layer >= n_layers {
                 bail!("experts.layout layer {layer} out of range");
             }
+            if experts[layer].is_some() {
+                bail!("duplicate layer {layer} in experts.layout");
+            }
+            let layer_bytes = n_expert_u64
+                .checked_mul(blob_bytes)
+                .ok_or_else(|| anyhow!("experts.layout layer {layer} byte span overflow"))?;
+            let sec_end = section_offset
+                .checked_add(layer_bytes)
+                .ok_or_else(|| anyhow!("experts.layout layer {layer} section end overflow"))?;
+            if sec_end > exp_sec.bytes {
+                bail!(
+                    "experts.layout layer {layer} range {section_offset}..{sec_end} exceeds 'experts' section size {}",
+                    exp_sec.bytes
+                );
+            }
+            let file_offset = exp_sec
+                .offset
+                .checked_add(section_offset)
+                .ok_or_else(|| anyhow!("experts.layout layer {layer} file_offset overflow"))?;
             experts[layer] = Some(ExpertLayerSpec {
                 layer,
                 gu_type,
                 d_type,
                 section_offset,
-                file_offset: exp_sec.offset + section_offset,
+                file_offset,
                 blob_bytes,
             });
         }
@@ -609,8 +774,8 @@ impl BasaltContainer {
             sections.get("mtp/experts"),
             sections.get("mtp/experts.layout"),
         ) {
-            let mut mbuf = vec![0u8; mtp_lay_sec.bytes as usize];
-            file.read_exact_at(&mut mbuf, mtp_lay_sec.offset)?;
+            let mbuf =
+                read_section_verified_file(&file, mtp_lay_sec, MAX_METADATA_SECTION_BYTES)?;
             let mstr = String::from_utf8(mbuf).context("decoding mtp/experts.layout")?;
             for line in mstr.lines() {
                 let t = line.trim();
@@ -618,20 +783,43 @@ impl BasaltContainer {
                     continue;
                 }
                 let parts: Vec<&str> = t.split_whitespace().collect();
-                if parts.len() >= 5 {
-                    let layer: usize = parts[0].parse()?;
-                    let gu_type: i32 = parts[1].parse()?;
-                    let d_type: i32 = parts[2].parse()?;
-                    let section_offset: u64 = parts[3].parse()?;
-                    let blob_bytes: u64 = parts[4].parse()?;
-                    mtp_experts.push(ExpertLayerSpec {
-                        layer,
-                        gu_type,
-                        d_type,
-                        section_offset,
-                        file_offset: mtp_exp_sec.offset + section_offset,
-                        blob_bytes,
-                    });
+                if parts.len() < 5 {
+                    bail!("malformed mtp/experts.layout line: '{t}'");
+                }
+                let layer: usize = parts[0].parse()?;
+                let gu_type: i32 = parts[1].parse()?;
+                let d_type: i32 = parts[2].parse()?;
+                let section_offset: u64 = parts[3].parse()?;
+                let blob_bytes: u64 = parts[4].parse()?;
+                let layer_bytes = n_expert_u64
+                    .checked_mul(blob_bytes)
+                    .ok_or_else(|| anyhow!("mtp/experts.layout layer {layer} span overflow"))?;
+                let sec_end = section_offset
+                    .checked_add(layer_bytes)
+                    .ok_or_else(|| anyhow!("mtp/experts.layout layer {layer} end overflow"))?;
+                if sec_end > mtp_exp_sec.bytes {
+                    bail!(
+                        "mtp/experts.layout layer {layer} range {section_offset}..{sec_end} exceeds 'mtp/experts' size {}",
+                        mtp_exp_sec.bytes
+                    );
+                }
+                let file_offset = mtp_exp_sec
+                    .offset
+                    .checked_add(section_offset)
+                    .ok_or_else(|| anyhow!("mtp/experts.layout layer {layer} file_offset overflow"))?;
+                mtp_experts.push(ExpertLayerSpec {
+                    layer,
+                    gu_type,
+                    d_type,
+                    section_offset,
+                    file_offset,
+                    blob_bytes,
+                });
+            }
+            mtp_experts.sort_by_key(|e| e.layer);
+            for pair in mtp_experts.windows(2) {
+                if pair[0].layer == pair[1].layer {
+                    bail!("duplicate layer {} in mtp/experts.layout", pair[0].layer);
                 }
             }
         }
@@ -641,37 +829,39 @@ impl BasaltContainer {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
-        let ple_mmap = sections
-            .get("ple")
-            .and_then(|sec| {
-                let m = PleMmap::map_section(&file, sec.offset, sec.bytes)?;
-                // Non-blocking sequential page-cache pre-warmer (eliminates random NVMe page faults
-                // during Qwen4 PLE n-gram gathers with zero VRAM cost; disable via BARBATOS_PLE_PREWARM=0).
-                let prewarm = std::env::var("BARBATOS_PLE_PREWARM")
-                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                    .unwrap_or(true);
-                if prewarm {
-                    let p_clone = path.clone();
+        let ple_prewarm_stop = Arc::new(AtomicBool::new(false));
+        let ple_mmap = sections.get("ple").and_then(|sec| {
+            let m = PleMmap::map_section(&file, sec.offset, sec.bytes)?;
+            // Non-blocking sequential page-cache pre-warmer (eliminates random NVMe page faults
+            // during Qwen4 PLE n-gram gathers with zero VRAM cost; disable via BARBATOS_PLE_PREWARM=0).
+            let prewarm = std::env::var("BARBATOS_PLE_PREWARM")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+            if prewarm {
+                if let Ok(f_clone) = file.try_clone() {
+                    let stop = Arc::clone(&ple_prewarm_stop);
                     let off0 = sec.offset;
                     let total = sec.bytes;
                     let _ = std::thread::Builder::new()
                         .name("barbatos-ple-prewarm".to_string())
                         .spawn(move || {
-                            if let Ok(f) = File::open(&p_clone) {
-                                let mut buf = vec![0u8; 8 * 1024 * 1024];
-                                let mut done = 0u64;
-                                while done < total {
-                                    let want = ((total - done) as usize).min(buf.len());
-                                    if f.read_exact_at(&mut buf[..want], off0 + done).is_err() {
-                                        break;
-                                    }
-                                    done += want as u64;
+                            let mut buf = vec![0u8; 8 * 1024 * 1024];
+                            let mut done = 0u64;
+                            while done < total && !stop.load(Ordering::Relaxed) {
+                                let want = ((total - done) as usize).min(buf.len());
+                                let Some(read_off) = off0.checked_add(done) else {
+                                    break;
+                                };
+                                if f_clone.read_exact_at(&mut buf[..want], read_off).is_err() {
+                                    break;
                                 }
+                                done += want as u64;
                             }
                         });
                 }
-                Some(m)
-            });
+            }
+            Some(m)
+        });
 
         Ok(Self {
             path,
@@ -686,6 +876,7 @@ impl BasaltContainer {
             mtp_experts,
             rsi_patch_tag,
             ple_mmap,
+            ple_prewarm_stop,
         })
     }
 
@@ -714,9 +905,19 @@ impl BasaltContainer {
             .sections
             .get(name)
             .ok_or_else(|| anyhow!("missing section '{name}'"))?;
-        let mut buf = vec![0u8; sec.bytes as usize];
+        let len = usize::try_from(sec.bytes)
+            .map_err(|_| anyhow!("section '{name}' size {} overflows usize", sec.bytes))?;
+        let mut buf = vec![0u8; len];
         self.file.read_exact_at(&mut buf, sec.offset)?;
         Ok(buf)
+    }
+
+    fn read_section_verified(&self, name: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        let sec = self
+            .sections
+            .get(name)
+            .ok_or_else(|| anyhow!("missing section '{name}'"))?;
+        read_section_verified_file(&self.file, sec, max_bytes)
     }
 
     /// Streams a section in 8 MiB chunks and checks its SHA-256 against the container TOC.
@@ -741,7 +942,10 @@ impl BasaltContainer {
     }
 
     pub fn mtp_expert_layer(&self, layer: usize) -> Option<&ExpertLayerSpec> {
-        self.mtp_experts.get(layer)
+        self.mtp_experts
+            .binary_search_by_key(&layer, |e| e.layer)
+            .ok()
+            .map(|idx| &self.mtp_experts[idx])
     }
 
     pub fn read_exact_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<()> {
@@ -832,7 +1036,22 @@ impl ModelPack for BasaltContainer {
                 spec.blob_bytes
             );
         }
-        let off = spec.file_offset + (expert as u64) * spec.blob_bytes;
+        let delta = (expert as u64)
+            .checked_mul(spec.blob_bytes)
+            .ok_or_else(|| anyhow!("expert ({layer},{expert}) offset overflow"))?;
+        let off = spec
+            .file_offset
+            .checked_add(delta)
+            .ok_or_else(|| anyhow!("expert ({layer},{expert}) file_offset overflow"))?;
+        let end = off
+            .checked_add(spec.blob_bytes)
+            .ok_or_else(|| anyhow!("expert ({layer},{expert}) end offset overflow"))?;
+        if end > self.file_bytes {
+            bail!(
+                "expert ({layer},{expert}) range {off}..{end} exceeds container size {}",
+                self.file_bytes
+            );
+        }
         self.read_exact_at(off, dst)
     }
 
@@ -847,7 +1066,23 @@ impl ModelPack for BasaltContainer {
             .ok_or_else(|| anyhow!("pack has no offloaded 'ple' section"))?;
         let dim = ple.dim; // 128
         let row_bytes = ple.row_bytes; // 72
-        if dst_f32.len() != row_ids.len() * dim {
+        if dim == 0 || dim % 32 != 0 {
+            bail!("invalid PLE dim {dim} (must be positive multiple of 32)");
+        }
+        if row_bytes == 0 || row_bytes > MAX_PLE_ROW_BYTES {
+            bail!("invalid PLE row_bytes {row_bytes} (must be in 1..={MAX_PLE_ROW_BYTES})");
+        }
+        let required_row_bytes = (dim / 32)
+            .checked_mul(18)
+            .ok_or_else(|| anyhow!("PLE row bytes overflow"))?;
+        if required_row_bytes > row_bytes {
+            bail!("PLE Q4_0 row needs {required_row_bytes} bytes > row_bytes {row_bytes}");
+        }
+        let expected_dst = row_ids
+            .len()
+            .checked_mul(dim)
+            .ok_or_else(|| anyhow!("PLE dst_f32 length overflow"))?;
+        if dst_f32.len() != expected_dst {
             bail!(
                 "PLE dst_f32 len {} != {} * {}",
                 dst_f32.len(),
@@ -857,7 +1092,7 @@ impl ModelPack for BasaltContainer {
         }
         let mmap_bytes = self.ple_mmap.as_ref().map(|m| m.as_slice());
         let decode_slice = |rids: &[u64], out_slice: &mut [f32]| -> Result<()> {
-            let mut raw = [0u8; 72];
+            let mut raw = [0u8; MAX_PLE_ROW_BYTES];
             for (i, &rid) in rids.iter().enumerate() {
                 if rid >= ple.total_rows {
                     bail!("PLE row_id {rid} >= total_rows {}", ple.total_rows);
@@ -867,21 +1102,57 @@ impl ModelPack for BasaltContainer {
                     if i + 8 < rids.len() {
                         let next_rid = rids[i + 8];
                         if next_rid < ple.total_rows {
-                            let next_rel = (next_rid as usize) * row_bytes;
-                            unsafe {
-                                core::arch::x86_64::_mm_prefetch(
-                                    mb.as_ptr().add(next_rel) as *const i8,
-                                    core::arch::x86_64::_MM_HINT_T0,
-                                );
+                            if let Some(next_rel) = usize::try_from(next_rid)
+                                .ok()
+                                .and_then(|r| r.checked_mul(row_bytes))
+                            {
+                                if next_rel
+                                    .checked_add(row_bytes)
+                                    .is_some_and(|end| end <= mb.len())
+                                {
+                                    unsafe {
+                                        core::arch::x86_64::_mm_prefetch(
+                                            mb.as_ptr().add(next_rel) as *const i8,
+                                            core::arch::x86_64::_MM_HINT_T0,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
                 }
                 let src: &[u8] = if let Some(mb) = mmap_bytes {
-                    let rel = (rid as usize) * row_bytes;
-                    &mb[rel..rel + row_bytes]
+                    let rel = usize::try_from(rid)
+                        .ok()
+                        .and_then(|r| r.checked_mul(row_bytes))
+                        .ok_or_else(|| anyhow!("PLE row_id {rid} offset overflow"))?;
+                    let rel_end = rel
+                        .checked_add(row_bytes)
+                        .ok_or_else(|| anyhow!("PLE row_id {rid} end offset overflow"))?;
+                    if rel_end > mb.len() {
+                        bail!(
+                            "PLE row_id {rid} slice {rel}..{rel_end} out of bounds for mmap len {}",
+                            mb.len()
+                        );
+                    }
+                    &mb[rel..rel_end]
                 } else {
-                    let off = ple.file_offset + rid * (row_bytes as u64);
+                    let row_off = rid
+                        .checked_mul(row_bytes as u64)
+                        .ok_or_else(|| anyhow!("PLE row_id {rid} byte offset overflow"))?;
+                    let off = ple
+                        .file_offset
+                        .checked_add(row_off)
+                        .ok_or_else(|| anyhow!("PLE file_offset overflow for row_id {rid}"))?;
+                    let off_end = off
+                        .checked_add(row_bytes as u64)
+                        .ok_or_else(|| anyhow!("PLE read end overflow for row_id {rid}"))?;
+                    if off_end > self.file_bytes {
+                        bail!(
+                            "PLE row_id {rid} range {off}..{off_end} exceeds container size {}",
+                            self.file_bytes
+                        );
+                    }
                     self.file.read_exact_at(&mut raw[..row_bytes], off)?;
                     &raw[..row_bytes]
                 };
@@ -937,23 +1208,24 @@ impl ModelPack for BasaltContainer {
     }
 
     fn tokenizer_assets(&self) -> Result<TokenizerAssets> {
-        let tokenizer_json = String::from_utf8(self.read_section("tokenizer/tokenizer.json")?)?;
-        let vocab_json = String::from_utf8(self.read_section("tokenizer/vocab.json")?)?;
-        let merges_txt = String::from_utf8(self.read_section("tokenizer/merges.txt")?)?;
-        let token_type_json = self
-            .read_section("tokenizer/token_type.json")
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok());
-        let chat_template_jinja =
-            String::from_utf8(self.read_section("tokenizer/chat_template.jinja")?)?;
-        let tiktoken_model = self
-            .read_section("tokenizer/tiktoken.model")
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok());
-        let tokenizer_config_json = self
-            .read_section("tokenizer/tokenizer_config.json")
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok());
+        let read_req = |name: &str| -> Result<String> {
+            let bytes = self.read_section_verified(name, MAX_METADATA_SECTION_BYTES)?;
+            String::from_utf8(bytes).with_context(|| format!("invalid UTF-8 in '{name}'"))
+        };
+        let read_opt = |name: &str| -> Result<Option<String>> {
+            if !self.sections.contains_key(name) {
+                return Ok(None);
+            }
+            Ok(Some(read_req(name)?))
+        };
+
+        let tokenizer_json = read_req("tokenizer/tokenizer.json")?;
+        let vocab_json = read_req("tokenizer/vocab.json")?;
+        let merges_txt = read_req("tokenizer/merges.txt")?;
+        let token_type_json = read_opt("tokenizer/token_type.json")?;
+        let chat_template_jinja = read_req("tokenizer/chat_template.jinja")?;
+        let tiktoken_model = read_opt("tokenizer/tiktoken.model")?;
+        let tokenizer_config_json = read_opt("tokenizer/tokenizer_config.json")?;
         Ok(TokenizerAssets {
             tokenizer_json,
             vocab_json,
@@ -969,15 +1241,145 @@ impl ModelPack for BasaltContainer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::sync::atomic::AtomicU64;
 
-    const LIVE_PACK: &str = "/home/jeffrey-watts/model-tests/basalt-inkling-20261121/models/Inkling-2-Mini-Uncensored-Onyx-RSI-v7-TIR-s5-DFlash2-NVFP4-q8coda.basalt";
+    fn unique_tmp_basalt(tag: &str) -> PathBuf {
+        static CTR: AtomicU64 = AtomicU64::new(0);
+        let id = CTR.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "barbatos_loader_{}_{}_{}.basalt",
+            std::process::id(),
+            tag,
+            id
+        ))
+    }
+
+    fn write_synthetic_basalt(path: &Path, sections: &[(&str, Vec<u8>)], tamper_section: Option<&str>) {
+        let mut file_bytes = Vec::new();
+        // Reserve header + TOC rounded up to 2 MiB alignment
+        let mut cursor = SECTION_ALIGN as usize;
+        let mut entries = Vec::new();
+        for (name, data) in sections {
+            let off = cursor as u64;
+            let mut sha: [u8; 32] = Sha256::digest(data).into();
+            if tamper_section == Some(*name) {
+                sha[0] ^= 0xff;
+            }
+            entries.push((*name, off, data.len() as u64, sha));
+            let padded = (data.len() + (SECTION_ALIGN as usize) - 1) & !((SECTION_ALIGN as usize) - 1);
+            cursor += padded.max(SECTION_ALIGN as usize);
+        }
+        file_bytes.resize(cursor, 0u8);
+        file_bytes[0..8].copy_from_slice(BASALTMF_MAGIC);
+        file_bytes[8..12].copy_from_slice(&BASALTMF_VERSION.to_le_bytes());
+        file_bytes[12..16].copy_from_slice(&(sections.len() as u32).to_le_bytes());
+        let total_len = file_bytes.len() as u64;
+        file_bytes[16..24].copy_from_slice(&total_len.to_le_bytes());
+        for (i, (name, off, len, sha)) in entries.iter().enumerate() {
+            let base = HEADER_SIZE + i * SECTION_ENTRY_SIZE;
+            let nb = name.as_bytes();
+            file_bytes[base..base + nb.len()].copy_from_slice(nb);
+            file_bytes[base + 64..base + 72].copy_from_slice(&off.to_le_bytes());
+            file_bytes[base + 72..base + 80].copy_from_slice(&len.to_le_bytes());
+            file_bytes[base + 80..base + 112].copy_from_slice(sha);
+            let data = &sections[i].1;
+            file_bytes[*off as usize..(*off as usize) + data.len()].copy_from_slice(data);
+        }
+        let mut f = File::create(path).unwrap();
+        f.write_all(&file_bytes).unwrap();
+    }
+
+    #[test]
+    fn open_verifies_meta_sha256_and_ple_bounds() {
+        let meta_good_ple = serde_json::json!({
+            "arch": "qwen4_moe",
+            "name": "test-qwen4",
+            "gguf_kv": {
+                "qwen4_moe.block_count": 1,
+                "qwen4_moe.embedding_length": 64,
+                "qwen4_moe.attention.head_count": 4,
+                "qwen4_moe.attention.head_count_kv": 2,
+                "qwen4_moe.attention.key_length": 16,
+                "qwen4_moe.attention.full_pattern": [true],
+                "qwen4_moe.expert_count": 2,
+                "qwen4_moe.ple.total_rows": 100,
+                "qwen4_moe.ple.row_bytes": 72,
+                "qwen4_moe.ple.embed_dim": 2048
+            }
+        });
+        let layout = b"0 40 40 0 64\n".to_vec();
+        let experts = vec![0u8; 128];
+
+        // 1. Tampered `meta` SHA-256 must fail automatically inside open().
+        let p_tamper = unique_tmp_basalt("tamper_meta");
+        write_synthetic_basalt(
+            &p_tamper,
+            &[
+                ("meta", serde_json::to_vec(&meta_good_ple).unwrap()),
+                ("experts.layout", layout.clone()),
+                ("experts", experts.clone()),
+                ("ple", vec![0u8; 100 * 72]),
+            ],
+            Some("meta"),
+        );
+        let err = BasaltContainer::open(&p_tamper).err().expect("tampered meta must fail");
+        assert!(err.to_string().contains("SHA-256"), "unexpected error: {err}");
+        let _ = std::fs::remove_file(&p_tamper);
+
+        // 2. Out-of-bounds PLE total_rows * row_bytes > ple section bytes must fail at open().
+        let p_ple_oob = unique_tmp_basalt("ple_oob");
+        write_synthetic_basalt(
+            &p_ple_oob,
+            &[
+                ("meta", serde_json::to_vec(&meta_good_ple).unwrap()),
+                ("experts.layout", layout.clone()),
+                ("experts", experts.clone()),
+                ("ple", vec![0u8; 10 * 72]), // only 10 rows, meta claims 100!
+            ],
+            None,
+        );
+        let err = BasaltContainer::open(&p_ple_oob).err().expect("OOB PLE must fail");
+        assert!(err.to_string().contains("PLE table size"), "unexpected error: {err}");
+        let _ = std::fs::remove_file(&p_ple_oob);
+
+        // 3. PLE row_bytes > 72 must fail at open() (preventing stack buffer OOB).
+        let mut meta_bad_rb = meta_good_ple.clone();
+        meta_bad_rb["gguf_kv"]["qwen4_moe.ple.row_bytes"] = serde_json::json!(128);
+        let p_ple_rb = unique_tmp_basalt("ple_rb");
+        write_synthetic_basalt(
+            &p_ple_rb,
+            &[
+                ("meta", serde_json::to_vec(&meta_bad_rb).unwrap()),
+                ("experts.layout", layout),
+                ("experts", experts),
+                ("ple", vec![0u8; 100 * 128]),
+            ],
+            None,
+        );
+        let err = BasaltContainer::open(&p_ple_rb).err().expect("row_bytes > 72 must fail");
+        assert!(err.to_string().contains("row_bytes"), "unexpected error: {err}");
+        let _ = std::fs::remove_file(&p_ple_rb);
+    }
+
+    #[test]
+    fn loop_build_visits_handles_zero_passes_and_clamps_bounds() {
+        let swa = vec![false; 4];
+        let (visits, full, swa_cnt) = LoopModelGeometry::build_visits(4, 10, 20, 0, &swa);
+        assert_eq!(visits.len(), 4);
+        assert_eq!(full, 4);
+        assert_eq!(swa_cnt, 0);
+    }
 
     #[test]
     fn open_live_inkling2_pack_and_verify_geometry() {
-        if !Path::new(LIVE_PACK).exists() {
+        let Ok(live_pack) = std::env::var("BARBATOS_TEST_PACK") else {
+            return;
+        };
+        if !Path::new(&live_pack).exists() {
             return;
         }
-        let pack = BasaltContainer::open(LIVE_PACK).expect("open live BASALTMF v2 pack");
+        let pack = BasaltContainer::open(&live_pack).expect("open live BASALTMF v2 pack");
         let g = pack.geometry();
         assert_eq!(g.n_layers, 24);
         assert_eq!(g.n_embd, 2304);
@@ -1024,11 +1426,13 @@ mod tests {
 
     #[test]
     fn open_qwen4_looped_pack_and_verify_ple_and_sha256() {
-        let qwen_pack = "/home/jeffrey-watts/models/Qwen4-35B-A3B-Looped-Gen4-NVFP4-q8coda.basalt";
-        if !Path::new(qwen_pack).exists() {
+        let Ok(qwen_pack) = std::env::var("BARBATOS_TEST_QWEN4_PACK") else {
+            return;
+        };
+        if !Path::new(&qwen_pack).exists() {
             return;
         }
-        let pack = BasaltContainer::open(qwen_pack).expect("open Qwen4 BASALTMF v2 pack");
+        let pack = BasaltContainer::open(&qwen_pack).expect("open Qwen4 BASALTMF v2 pack");
         assert_eq!(pack.arch(), ModelArch::Qwen4Moe);
         let qg = pack.qwen4_geometry().expect("qwen4_geometry");
         assert_eq!(qg.n_layers, 40);

@@ -13,6 +13,15 @@
 #   ./deploy/switch_modesty.sh --mode barbatos-prod --apply            # cutover :8010 to Barbatos + restart Modesty
 #   ./deploy/switch_modesty.sh --mode basalt-rollback --apply      # restore Basalt :8010 + restart Modesty
 set -euo pipefail
+umask 077
+
+TMP_CFG=""
+TMP_INPLACE=""
+cleanup() {
+  [[ -n "$TMP_CFG" ]] && rm -f "$TMP_CFG"
+  [[ -n "$TMP_INPLACE" ]] && rm -f "$TMP_INPLACE"
+}
+trap cleanup EXIT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UNIT_TEMPLATE="${SCRIPT_DIR}/barbatos.service"
@@ -189,15 +198,60 @@ sys.exit(1)
 PY
 }
 
+validate_http_url() {
+  python3 - "$1" <<'PY'
+import sys
+from urllib.parse import urlparse
+
+raw = sys.argv[1]
+u = urlparse(raw)
+if u.scheme not in ("http", "https") or not u.hostname:
+    print(f"ERROR: URL must use http:// or https:// with a valid host: {raw!r}", file=sys.stderr)
+    sys.exit(2)
+if any(ord(c) < 0x20 or ord(c) == 0x7f for c in raw):
+    print(f"ERROR: URL must not contain control characters: {raw!r}", file=sys.stderr)
+    sys.exit(2)
+PY
+}
+
+extract_bind_addr() {
+  python3 - "$1" <<'PY'
+import sys
+from urllib.parse import urlparse
+
+raw = sys.argv[1]
+u = urlparse(raw)
+if u.scheme not in ("http", "https") or not u.hostname:
+    print(f"ERROR: invalid URL for bind extraction: {raw!r}", file=sys.stderr)
+    sys.exit(2)
+host = u.hostname
+port = u.port or (443 if u.scheme == "https" else 80)
+if ":" in host:
+    print(f"[{host}]:{port}")
+else:
+    print(f"{host}:{port}")
+PY
+}
+
 render_updated_config() {
   local src="$1"
   local dst="$2"
   local new_url="$3"
   python3 - "$src" "$dst" "$new_url" <<'PY'
-import re, sys
+import json, re, sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 src, dst, new_url = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+parsed = urlparse(new_url)
+if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    print(f"ERROR: URL must use http:// or https:// with a valid host: {new_url!r}", file=sys.stderr)
+    sys.exit(2)
+if any(ord(c) < 0x20 or ord(c) == 0x7f for c in new_url):
+    print(f"ERROR: URL must not contain control characters: {new_url!r}", file=sys.stderr)
+    sys.exit(2)
+
+escaped_url = json.dumps(new_url)
 lines = src.read_text(encoding="utf-8").splitlines(keepends=True)
 out = []
 replaced = False
@@ -212,13 +266,13 @@ for line in lines:
         m = pat.match(line.rstrip("\r\n"))
         if m:
             nl = "\n" if line.endswith("\n") else ""
-            out.append(f'{m.group(1)}"{new_url}"{m.group(3)}{nl}')
+            out.append(f'{m.group(1)}{escaped_url}{m.group(3)}{nl}')
             replaced = True
             continue
     out.append(line)
 
 if not replaced:
-    out.insert(0, f'base_url = "{new_url}"\n')
+    out.insert(0, f'base_url = {escaped_url}\n')
 
 dst.write_text("".join(out), encoding="utf-8")
 PY
@@ -243,7 +297,8 @@ if [[ "$DO_STATUS" -eq 1 ]]; then
   echo "Barbatos drop-in    : $( [[ -f "$BARBATOS_DROPIN_FILE" ]] && echo "PRESENT ($BARBATOS_DROPIN_FILE)" || echo "none (default :8012)" )"
   if command -v systemctl >/dev/null 2>&1; then
     for unit in barbatos.service inkling-basalt-pinned.service basalt-door-8010.service modesty.service; do
-      st="$(systemctl --user is-active "$unit" 2>/dev/null || echo "inactive/unavailable")"
+      st="$(systemctl --user is-active "$unit" 2>/dev/null || true)"
+      st="${st:-inactive/unavailable}"
       printf 'Unit %-30s: %s\n' "$unit" "$st"
     done
   fi
@@ -270,14 +325,16 @@ case "$MODE" in
     ;;
 esac
 
+validate_http_url "$TARGET_URL"
+
 if [[ ! -f "$MODESTY_CONFIG" ]]; then
   echo "ERROR: Modesty config not found at ${MODESTY_CONFIG}" >&2
   exit 1
 fi
 
 CURRENT_URL="$(read_current_base_url "$MODESTY_CONFIG")"
-TMP_CFG="$(mktemp "${TMPDIR:-/tmp}/modesty-config.XXXXXX")"
-trap 'rm -f "$TMP_CFG"' EXIT
+TARGET_DIR="$(dirname "$MODESTY_CONFIG")"
+TMP_CFG="$(umask 077 && mktemp "${TMPDIR:-/tmp}/modesty-config.XXXXXX")"
 render_updated_config "$MODESTY_CONFIG" "$TMP_CFG" "$TARGET_URL"
 
 echo "================================================================"
@@ -310,24 +367,32 @@ if [[ "$NO_RESTART" -eq 0 ]]; then
       fi
     fi
   elif [[ "$MODE" == "barbatos-prod" ]]; then
+    PROD_BIND="$(extract_bind_addr "$PROD_URL")"
     if [[ ! -f "$BARBATOS_UNIT_DEST" ]]; then
       run_or_plan mkdir -p "$SYSTEMD_USER_DIR"
       run_or_plan cp "$UNIT_TEMPLATE" "$BARBATOS_UNIT_DEST"
     fi
     run_or_plan mkdir -p "$BARBATOS_DROPIN_DIR"
     if [[ "$DRY_RUN" -eq 1 ]]; then
-      printf '  [DRY-RUN] write %s -> [Service]\\nEnvironment=BARBATOS_BIND=127.0.0.1:8010\\n\n' "$BARBATOS_DROPIN_FILE"
+      printf '  [DRY-RUN] write %s -> [Service]\\nEnvironment=BARBATOS_BIND=%s\\n\n' "$BARBATOS_DROPIN_FILE" "$PROD_BIND"
     else
-      printf '[Service]\nEnvironment=BARBATOS_BIND=127.0.0.1:8010\n' > "$BARBATOS_DROPIN_FILE"
-      echo "  [EXEC] wrote $BARBATOS_DROPIN_FILE (BARBATOS_BIND=127.0.0.1:8010)"
+      printf '[Service]\nEnvironment=BARBATOS_BIND=%s\n' "$PROD_BIND" > "$BARBATOS_DROPIN_FILE"
+      echo "  [EXEC] wrote $BARBATOS_DROPIN_FILE (BARBATOS_BIND=${PROD_BIND})"
     fi
     run_or_plan systemctl --user stop basalt-door-8010.service inkling-basalt-pinned.service
     run_or_plan systemctl --user daemon-reload
     run_or_plan systemctl --user restart barbatos.service
     if [[ "$DRY_RUN" -eq 0 && "$SKIP_HEALTH" -eq 0 ]]; then
-      wait_for_engine "$TARGET_URL" "barbatos" 60
+      if ! wait_for_engine "$TARGET_URL" "barbatos" 60; then
+        echo "ERROR: Barbatos failed health check on ${TARGET_URL}; rolling back to Basalt!" >&2
+        systemctl --user stop barbatos.service || true
+        rm -f "$BARBATOS_DROPIN_FILE"
+        systemctl --user daemon-reload || true
+        systemctl --user start inkling-basalt-pinned.service basalt-door-8010.service || true
+        exit 1
+      fi
     else
-      echo "  [DRY-RUN] wait for ${TARGET_URL%/v1}/v1/health (engine=barbatos)"
+      echo "  [DRY-RUN] wait for ${TARGET_URL%/v1}/v1/health (engine=barbatos; rollback to Basalt on failure)"
     fi
   elif [[ "$MODE" == "basalt-rollback" ]]; then
     run_or_plan systemctl --user stop barbatos.service
@@ -355,10 +420,11 @@ else
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "  [DRY-RUN] atomically install updated ${MODESTY_CONFIG}"
   else
-    TMP_INPLACE="${MODESTY_CONFIG}.new.$$"
+    TMP_INPLACE="$(umask 077 && mktemp "${TARGET_DIR}/.modesty-config.new.XXXXXX")"
     cp "$TMP_CFG" "$TMP_INPLACE"
     chmod --reference="$MODESTY_CONFIG" "$TMP_INPLACE" 2>/dev/null || true
     mv -f "$TMP_INPLACE" "$MODESTY_CONFIG"
+    TMP_INPLACE=""
     echo "  [EXEC] updated ${MODESTY_CONFIG} (backup: ${BACKUP_PATH})"
   fi
 fi

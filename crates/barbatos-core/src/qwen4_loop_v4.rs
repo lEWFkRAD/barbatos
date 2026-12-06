@@ -8,10 +8,13 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{anyhow, bail, Context, Result};
 use barbatos_cuda_sys::{CudaStream, DeviceBuf};
 use serde::Deserialize;
+
+static NEXT_LOOP_V4_UID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Qwen4LoopV4Meta {
@@ -65,6 +68,7 @@ pub struct Qwen4LoopV4MixerLayer {
 }
 
 pub struct Qwen4LoopAdapterV4 {
+    pub adapter_uid: u64,
     pub meta: Qwen4LoopV4Meta,
     pub num_passes: usize,
     pub core_start: usize,
@@ -108,11 +112,16 @@ impl SafetensorsFile {
         if raw.len() < 8 {
             bail!("safetensors file too short: {}", path.display());
         }
-        let hlen = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
-        if 8 + hlen > raw.len() {
+        let hlen_u64 = u64::from_le_bytes(raw[..8].try_into().unwrap());
+        let hlen = usize::try_from(hlen_u64)
+            .map_err(|_| anyhow!("corrupt safetensors header len {hlen_u64} in {}", path.display()))?;
+        let data_start = 8usize
+            .checked_add(hlen)
+            .ok_or_else(|| anyhow!("corrupt safetensors header len {hlen} overflow in {}", path.display()))?;
+        if data_start > raw.len() {
             bail!("corrupt safetensors header len {hlen} in {}", path.display());
         }
-        let val: serde_json::Value = serde_json::from_slice(&raw[8..8 + hlen])
+        let val: serde_json::Value = serde_json::from_slice(&raw[8..data_start])
             .with_context(|| format!("parsing safetensors JSON header in {}", path.display()))?;
         let obj = val.as_object().ok_or_else(|| anyhow!("safetensors header not a JSON object"))?;
         let mut tensors = HashMap::with_capacity(obj.len());
@@ -126,7 +135,7 @@ impl SafetensorsFile {
         }
         Ok(Self {
             raw,
-            data_start: 8 + hlen,
+            data_start,
             tensors,
         })
     }
@@ -135,12 +144,37 @@ impl SafetensorsFile {
         self.tensors.contains_key(name)
     }
 
-    fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
+    fn tensor_slice(&self, name: &str) -> Result<(&StTensorHeader, &[u8])> {
         let h = self
             .tensors
             .get(name)
             .ok_or_else(|| anyhow!("missing safetensors tensor '{name}'"))?;
-        let slice = &self.raw[self.data_start + h.data_offsets[0]..self.data_start + h.data_offsets[1]];
+        if h.data_offsets[0] > h.data_offsets[1] {
+            bail!(
+                "corrupt safetensors tensor '{name}': data_offsets[0] ({}) > data_offsets[1] ({})",
+                h.data_offsets[0],
+                h.data_offsets[1]
+            );
+        }
+        let start = self
+            .data_start
+            .checked_add(h.data_offsets[0])
+            .ok_or_else(|| anyhow!("corrupt safetensors tensor '{name}': start offset overflow"))?;
+        let end = self
+            .data_start
+            .checked_add(h.data_offsets[1])
+            .ok_or_else(|| anyhow!("corrupt safetensors tensor '{name}': end offset overflow"))?;
+        if end > self.raw.len() {
+            bail!(
+                "corrupt safetensors tensor '{name}': end offset {end} exceeds file len {}",
+                self.raw.len()
+            );
+        }
+        Ok((h, &self.raw[start..end]))
+    }
+
+    fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
+        let (h, slice) = self.tensor_slice(name)?;
         match h.dtype.as_str() {
             "F32" => {
                 if slice.len() % 4 != 0 {
@@ -169,37 +203,49 @@ impl SafetensorsFile {
 
     /// Read a 2D `[K, N]` BF16 matrix (`*_t`) and transpose it to row-major `[N, K]` BF16 (`Vec<u16>`).
     fn read_bf16_transposed_2d(&self, name: &str) -> Result<(Vec<u16>, usize, usize)> {
-        let h = self
-            .tensors
-            .get(name)
-            .ok_or_else(|| anyhow!("missing safetensors tensor '{name}'"))?;
+        let (h, slice) = self.tensor_slice(name)?;
         if h.shape.len() != 2 {
             bail!("expected 2D tensor '{name}', got shape {:?}", h.shape);
         }
         let k = h.shape[0];
         let n = h.shape[1];
-        let slice = &self.raw[self.data_start + h.data_offsets[0]..self.data_start + h.data_offsets[1]];
+        let expected_elems = k
+            .checked_mul(n)
+            .ok_or_else(|| anyhow!("tensor '{name}' shape [{k}, {n}] element count overflow"))?;
         let src_u16: Vec<u16> = match h.dtype.as_str() {
-            "BF16" => slice
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
-                .collect(),
-            "F32" => slice
-                .chunks_exact(4)
-                .map(|c| {
-                    let f = f32::from_le_bytes(c.try_into().unwrap());
-                    let bits = f.to_bits();
-                    // round-to-nearest-even f32 -> bf16
-                    let r = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
-                    (r >> 16) as u16
-                })
-                .collect(),
+            "BF16" => {
+                if slice.len() % 2 != 0 {
+                    bail!("BF16 tensor '{name}' byte len {} not divisible by 2", slice.len());
+                }
+                slice
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+                    .collect()
+            }
+            "F32" => {
+                if slice.len() % 4 != 0 {
+                    bail!("F32 tensor '{name}' byte len {} not divisible by 4", slice.len());
+                }
+                slice
+                    .chunks_exact(4)
+                    .map(|c| {
+                        let v = f32::from_le_bytes(c.try_into().unwrap());
+                        if v.is_nan() {
+                            return 0x7FC0;
+                        }
+                        let bits = v.to_bits();
+                        // round-to-nearest-even f32 -> bf16
+                        let r = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+                        (r >> 16) as u16
+                    })
+                    .collect()
+            }
             other => bail!("unsupported dtype '{other}' for BF16 matrix '{name}'"),
         };
-        if src_u16.len() != k * n {
+        if src_u16.len() != expected_elems {
             bail!("tensor '{name}' elem count {} != {k}*{n}", src_u16.len());
         }
-        let mut dst = vec![0u16; n * k];
+        let mut dst = vec![0u16; expected_elems];
         for r in 0..k {
             let row = &src_u16[r * n..(r + 1) * n];
             for c in 0..n {
@@ -445,6 +491,7 @@ impl Qwen4LoopAdapterV4 {
         );
 
         Ok(Self {
+            adapter_uid: NEXT_LOOP_V4_UID.fetch_add(1, Ordering::Relaxed),
             meta,
             num_passes,
             core_start,
@@ -695,18 +742,21 @@ mod tests {
         }
         assert!(max_cd_err < 1e-5, "loop_cd err={max_cd_err}");
 
-        // 4. Verify real adapter bundle load if present on disk
-        let real_dir = Path::new("/home/jeffrey-watts/models/qwen4-loop-v4-t3");
-        if real_dir.join("loop_adapter_mlx.safetensors").is_file() {
-            let adp = Qwen4LoopAdapterV4::load(real_dir, &stream)?;
-            assert_eq!(adp.num_passes, 3);
-            assert_eq!(adp.core_start, 12);
-            assert_eq!(adp.core_end, 28);
-            assert_eq!(adp.entry_rank, 128);
-            assert!(adp.delta_rms_match);
-            assert!(adp.s_hat_rms_match);
-            for lid in [15, 19, 23, 27] {
-                assert!(adp.mixers[lid].is_some(), "missing mixer at L{lid}");
+        // 4. Verify real adapter bundle load if BARBATOS_TEST_QWEN4_LOOP_V4 is set and present on disk
+        if let Ok(real_dir_str) = std::env::var("BARBATOS_TEST_QWEN4_LOOP_V4") {
+            let trimmed = real_dir_str.trim();
+            let real_dir = Path::new(trimmed);
+            if !trimmed.is_empty() && real_dir.join("loop_adapter_mlx.safetensors").is_file() {
+                let adp = Qwen4LoopAdapterV4::load(real_dir, &stream)?;
+                assert_eq!(adp.num_passes, 3);
+                assert_eq!(adp.core_start, 12);
+                assert_eq!(adp.core_end, 28);
+                assert_eq!(adp.entry_rank, 128);
+                assert!(adp.delta_rms_match);
+                assert!(adp.s_hat_rms_match);
+                for lid in [15, 19, 23, 27] {
+                    assert!(adp.mixers[lid].is_some(), "missing mixer at L{lid}");
+                }
             }
         }
         Ok(())

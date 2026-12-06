@@ -3,35 +3,86 @@
 //! When `--auto-spawn-tir-worker` is enabled and no live worker is already listening at
 //! `--tir-worker-socket`, spawns:
 //!   `python3 <script> --socket <path>`
-//! with `PYTHONPATH` configured, enforces `0600` Unix socket permissions, waits up to 3s for
-//! socket readiness, and cleanly terminates the child process on `Drop` / graceful shutdown.
+//! with a sanitized environment (`env_clear()` + allowlist + `PYTHONPATH`), sets `umask(0o077)`
+//! in `pre_exec` so the Unix socket is created atomically with `0600` permissions, waits up to
+//! 3s for socket readiness, supervises the child asynchronously with bounded exponential backoff
+//! (1s -> 30s), and cleanly terminates the child process on `Drop` / graceful shutdown.
 
-use std::fs;
+use std::fs::{self, DirBuilder};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
+use tokio::process::{Child as TokioChild, Command as TokioCommand};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 
-pub const DEFAULT_TIR_WORKER_SCRIPT: &str =
-    "/home/jeffrey-watts/basalt-tir-rsi/kernel/serve/tir_worker.py";
-pub const DEFAULT_TIR_PYTHONPATH: &str = "/home/jeffrey-watts/basalt-tir-rsi/kernel";
 pub const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(3);
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const WORKER_STOP_GRACE: Duration = Duration::from_millis(1500);
+const RESTART_BACKOFF_MIN: Duration = Duration::from_secs(1);
+const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(30);
+const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(30);
+
+const CHILD_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "XDG_RUNTIME_DIR",
+    "TMPDIR",
+];
 
 #[cfg(unix)]
 extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
+    fn umask(mask: u32) -> u32;
+    fn geteuid() -> u32;
 }
 
 #[cfg(unix)]
 const SIGTERM: i32 = 15;
+
+/// Resolve the default `tir_worker.py` path from `BARBATOS_TIR_WORKER`, `$HOME`, or a relative fallback.
+pub fn default_tir_worker_script() -> PathBuf {
+    if let Ok(p) = std::env::var("BARBATOS_TIR_WORKER") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        return PathBuf::from(home).join("basalt-tir-rsi/kernel/serve/tir_worker.py");
+    }
+    PathBuf::from("basalt-tir-rsi/kernel/serve/tir_worker.py")
+}
+
+/// Resolve the default `PYTHONPATH` for the TIR worker from `BARBATOS_TIR_PYTHONPATH`, `$HOME`, or a relative fallback.
+pub fn default_tir_pythonpath() -> String {
+    if let Ok(p) = std::env::var("BARBATOS_TIR_PYTHONPATH") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        return PathBuf::from(home)
+            .join("basalt-tir-rsi/kernel")
+            .to_string_lossy()
+            .into_owned();
+    }
+    "basalt-tir-rsi/kernel".to_string()
+}
 
 /// Configuration for `TirWorkerSupervisor`.
 #[derive(Debug, Clone)]
@@ -45,59 +96,53 @@ impl Default for WorkerSupervisorConfig {
     fn default() -> Self {
         Self {
             socket_path: None,
-            script_path: PathBuf::from(DEFAULT_TIR_WORKER_SCRIPT),
+            script_path: default_tir_worker_script(),
             ready_timeout: WORKER_READY_TIMEOUT,
         }
     }
 }
 
-/// Manages an optional spawned `tir_worker.py` child process and its Unix socket.
+/// Manages an optional spawned `tir_worker.py` child process, its background restart supervisor,
+/// and its private Unix socket.
 pub struct TirWorkerSupervisor {
     socket_path: PathBuf,
-    child: Option<Child>,
+    spawned: bool,
+    sync_child: Option<Child>,
+    stop_tx: Option<watch::Sender<bool>>,
+    current_pid: Arc<AtomicI32>,
+    supervisor_task: Option<JoinHandle<()>>,
     owns_socket: bool,
     owns_dir: Option<PathBuf>,
 }
 
 impl TirWorkerSupervisor {
-    /// Ensure a Tier-1 TIR worker is reachable at `cfg.socket_path` (or a private temp socket).
-    ///
-    /// If a live worker is already accepting connections on `cfg.socket_path`, reuses it without
-    /// spawning a duplicate process. Otherwise spawns `python3 <script> --socket <path>`, enforces
-    /// `0600` permissions on the socket, and waits up to `cfg.ready_timeout` (default 3s).
-    pub fn ensure_or_spawn(cfg: WorkerSupervisorConfig) -> Result<Self> {
-        let (socket_path, owns_socket, owns_dir) = match cfg.socket_path {
-            Some(path) => (path, false, None),
-            None => {
-                let dir = std::env::temp_dir().join(format!("barbatos-tir-{}", std::process::id()));
-                fs::create_dir_all(&dir).with_context(|| {
-                    format!("failed to create private TIR socket dir {}", dir.display())
-                })?;
-                #[cfg(unix)]
-                {
-                    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-                }
-                let sock = dir.join("worker.sock");
-                (sock, true, Some(dir))
-            }
-        };
+    /// Async entry point for Tokio contexts: ensures a Tier-1 TIR worker is reachable at
+    /// `cfg.socket_path` (or a private `0700` runtime socket), spawns it without blocking Tokio
+    /// threads, and starts a background supervision task that restarts the worker with bounded
+    /// exponential backoff (`1s -> 30s`) if it crashes.
+    pub async fn ensure_or_spawn_async(cfg: WorkerSupervisorConfig) -> Result<Self> {
+        let (socket_path, owns_socket, owns_dir) = resolve_socket_location(cfg.socket_path)?;
 
-        // If a worker is already listening at this socket, reuse it cleanly.
         if probe_unix_socket(&socket_path) {
             let _ = enforce_socket_0600(&socket_path);
-            println!(
-                "barbatos TIR worker already running at {} (reusing existing socket)",
-                socket_path.display()
+            tracing::info!(
+                socket = %socket_path.display(),
+                "TIR worker already running (reusing existing socket)"
             );
             return Ok(Self {
                 socket_path,
-                child: None,
+                spawned: false,
+                sync_child: None,
+                stop_tx: None,
+                current_pid: Arc::new(AtomicI32::new(0)),
+                supervisor_task: None,
                 owns_socket: false,
                 owns_dir: None,
             });
         }
 
         if !cfg.script_path.exists() {
+            cleanup_owned_paths(&socket_path, owns_socket, owns_dir.as_deref());
             return Err(anyhow!(
                 "TIR worker script not found: {}",
                 cfg.script_path.display()
@@ -105,46 +150,111 @@ impl TirWorkerSupervisor {
         }
 
         if let Some(parent) = socket_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).with_context(|| {
-                    format!("failed to create socket parent dir {}", parent.display())
-                })?;
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                ensure_private_dir(parent)?;
             }
         }
 
-        // Remove stale socket file if present (connect probe already failed above).
         if socket_path.exists() {
             let _ = fs::remove_file(&socket_path);
         }
 
         let pythonpath = build_pythonpath(&cfg.script_path);
-        let mut child = Command::new("python3")
-            .arg(&cfg.script_path)
-            .arg("--socket")
-            .arg(&socket_path)
-            .env("PYTHONPATH", &pythonpath)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "failed to spawn TIR worker: python3 {} --socket {}",
-                    cfg.script_path.display(),
-                    socket_path.display()
-                )
-            })?;
+        let mut child = spawn_tokio_worker(&cfg.script_path, &socket_path, &pythonpath)?;
+
+        let ready_res = wait_for_tokio_worker_ready(
+            &mut child,
+            &socket_path,
+            cfg.ready_timeout,
+            None,
+        )
+        .await;
+        if let Err(err) = ready_res {
+            terminate_tokio_child(&mut child).await;
+            cleanup_owned_paths(&socket_path, true, owns_dir.as_deref());
+            return Err(err);
+        }
+
+        let initial_pid = child.id().unwrap_or(0);
+        tracing::info!(
+            pid = initial_pid,
+            socket = %socket_path.display(),
+            "auto-spawned TIR worker (mode 0600)"
+        );
+
+        let current_pid = Arc::new(AtomicI32::new(initial_pid as i32));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let supervisor_task = tokio::spawn(supervise_worker_loop(
+            child,
+            cfg.script_path,
+            socket_path.clone(),
+            pythonpath,
+            cfg.ready_timeout,
+            Arc::clone(&current_pid),
+            stop_rx,
+        ));
+
+        Ok(Self {
+            socket_path,
+            spawned: true,
+            sync_child: None,
+            stop_tx: Some(stop_tx),
+            current_pid,
+            supervisor_task: Some(supervisor_task),
+            owns_socket: true,
+            owns_dir,
+        })
+    }
+
+    /// Synchronous entry point for non-async callers / unit tests.
+    #[allow(dead_code)]
+    pub fn ensure_or_spawn(cfg: WorkerSupervisorConfig) -> Result<Self> {
+        let (socket_path, owns_socket, owns_dir) = resolve_socket_location(cfg.socket_path)?;
+
+        if probe_unix_socket(&socket_path) {
+            let _ = enforce_socket_0600(&socket_path);
+            tracing::info!(
+                socket = %socket_path.display(),
+                "TIR worker already running (reusing existing socket)"
+            );
+            return Ok(Self {
+                socket_path,
+                spawned: false,
+                sync_child: None,
+                stop_tx: None,
+                current_pid: Arc::new(AtomicI32::new(0)),
+                supervisor_task: None,
+                owns_socket: false,
+                owns_dir: None,
+            });
+        }
+
+        if !cfg.script_path.exists() {
+            cleanup_owned_paths(&socket_path, owns_socket, owns_dir.as_deref());
+            return Err(anyhow!(
+                "TIR worker script not found: {}",
+                cfg.script_path.display()
+            ));
+        }
+
+        if let Some(parent) = socket_path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                ensure_private_dir(parent)?;
+            }
+        }
+
+        if socket_path.exists() {
+            let _ = fs::remove_file(&socket_path);
+        }
+
+        let pythonpath = build_pythonpath(&cfg.script_path);
+        let mut child = spawn_sync_worker(&cfg.script_path, &socket_path, &pythonpath)?;
 
         let deadline = Instant::now() + cfg.ready_timeout;
         let mut ready = false;
         while Instant::now() < deadline {
             if let Some(status) = child.try_wait()? {
-                if owns_socket {
-                    let _ = fs::remove_file(&socket_path);
-                }
-                if let Some(ref dir) = owns_dir {
-                    let _ = fs::remove_dir(dir);
-                }
+                cleanup_owned_paths(&socket_path, owns_socket, owns_dir.as_deref());
                 return Err(anyhow!(
                     "tir_worker.py exited prematurely before binding {} (status: {status})",
                     socket_path.display()
@@ -153,7 +263,6 @@ impl TirWorkerSupervisor {
             if socket_path.exists() {
                 enforce_socket_0600(&socket_path)?;
                 if probe_unix_socket(&socket_path) {
-                    // Re-verify 0600 right after bind/listen completes.
                     enforce_socket_0600(&socket_path)?;
                     ready = true;
                     break;
@@ -163,11 +272,8 @@ impl TirWorkerSupervisor {
         }
 
         if !ready {
-            terminate_child(&mut child);
-            let _ = fs::remove_file(&socket_path);
-            if let Some(ref dir) = owns_dir {
-                let _ = fs::remove_dir(dir);
-            }
+            terminate_sync_child(&mut child);
+            cleanup_owned_paths(&socket_path, true, owns_dir.as_deref());
             return Err(anyhow!(
                 "tir_worker.py did not become ready at {} within {:.1}s",
                 socket_path.display(),
@@ -175,15 +281,20 @@ impl TirWorkerSupervisor {
             ));
         }
 
-        println!(
-            "barbatos auto-spawned TIR worker (pid {}) on {} (mode 0600)",
-            child.id(),
-            socket_path.display()
+        let pid = child.id();
+        tracing::info!(
+            pid,
+            socket = %socket_path.display(),
+            "auto-spawned TIR worker (mode 0600)"
         );
 
         Ok(Self {
             socket_path,
-            child: Some(child),
+            spawned: true,
+            sync_child: Some(child),
+            stop_tx: None,
+            current_pid: Arc::new(AtomicI32::new(pid as i32)),
+            supervisor_task: None,
             owns_socket: true,
             owns_dir,
         })
@@ -196,22 +307,50 @@ impl TirWorkerSupervisor {
     /// Returns `true` if this supervisor spawned and owns a child process.
     #[allow(dead_code)]
     pub fn spawned_child(&self) -> bool {
-        self.child.is_some()
+        self.spawned
     }
 
-    /// Cleanly terminate the supervised child process (SIGTERM, then SIGKILL fallback) and remove
-    /// any owned socket file. Safe to call multiple times.
+    /// Gracefully stop the background supervision task and child process asynchronously without
+    /// blocking Tokio worker threads, then remove owned socket/dir artifacts.
+    pub async fn shutdown_async(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(handle) = self.supervisor_task.take() {
+            let _ = handle.await;
+        }
+        if let Some(mut child) = self.sync_child.take() {
+            terminate_sync_child(&mut child);
+        }
+        self.current_pid.store(0, Ordering::SeqCst);
+        cleanup_owned_paths(&self.socket_path, self.owns_socket, self.owns_dir.as_deref());
+        self.owns_socket = false;
+        self.owns_dir = None;
+    }
+
+    /// Synchronous shutdown used by `Drop`. Safe to call multiple times.
     pub fn shutdown(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            terminate_child(&mut child);
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(true);
         }
-        if self.owns_socket {
-            let _ = fs::remove_file(&self.socket_path);
-            self.owns_socket = false;
+        if let Some(handle) = self.supervisor_task.take() {
+            handle.abort();
         }
-        if let Some(dir) = self.owns_dir.take() {
-            let _ = fs::remove_dir(&dir);
+        if let Some(mut child) = self.sync_child.take() {
+            terminate_sync_child(&mut child);
+        } else {
+            let pid = self.current_pid.swap(0, Ordering::SeqCst);
+            #[cfg(unix)]
+            if pid > 0 {
+                // SAFETY: standard POSIX kill(pid, SIGTERM) on our own direct child PID.
+                unsafe {
+                    let _ = kill(pid, SIGTERM);
+                }
+            }
         }
+        cleanup_owned_paths(&self.socket_path, self.owns_socket, self.owns_dir.as_deref());
+        self.owns_socket = false;
+        self.owns_dir = None;
     }
 }
 
@@ -219,6 +358,331 @@ impl Drop for TirWorkerSupervisor {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+async fn supervise_worker_loop(
+    mut child: TokioChild,
+    script_path: PathBuf,
+    socket_path: PathBuf,
+    pythonpath: String,
+    ready_timeout: Duration,
+    current_pid: Arc<AtomicI32>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let mut backoff = RESTART_BACKOFF_MIN;
+    let mut started_at = Instant::now();
+
+    loop {
+        tokio::select! {
+            _ = wait_for_stop(&mut stop_rx) => {
+                terminate_tokio_child(&mut child).await;
+                current_pid.store(0, Ordering::SeqCst);
+                return;
+            }
+            exit_res = child.wait() => {
+                current_pid.store(0, Ordering::SeqCst);
+                if *stop_rx.borrow() {
+                    return;
+                }
+                if started_at.elapsed() >= HEALTHY_UPTIME_RESET {
+                    backoff = RESTART_BACKOFF_MIN;
+                }
+                tracing::warn!(
+                    status = ?exit_res,
+                    socket = %socket_path.display(),
+                    backoff_secs = backoff.as_secs(),
+                    "TIR worker exited unexpectedly; restarting with backoff"
+                );
+            }
+        }
+
+        // Wait backoff duration, aborting immediately if shutdown is requested.
+        loop {
+            tokio::select! {
+                _ = wait_for_stop(&mut stop_rx) => {
+                    return;
+                }
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            if *stop_rx.borrow() {
+                return;
+            }
+            if socket_path.exists() {
+                let _ = fs::remove_file(&socket_path);
+            }
+            match spawn_tokio_worker(&script_path, &socket_path, &pythonpath) {
+                Ok(mut next_child) => {
+                    match wait_for_tokio_worker_ready(
+                        &mut next_child,
+                        &socket_path,
+                        ready_timeout,
+                        Some(&mut stop_rx),
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            let pid = next_child.id().unwrap_or(0);
+                            current_pid.store(pid as i32, Ordering::SeqCst);
+                            tracing::info!(
+                                pid,
+                                socket = %socket_path.display(),
+                                "restarted TIR worker successfully (mode 0600)"
+                            );
+                            child = next_child;
+                            started_at = Instant::now();
+                            break;
+                        }
+                        Err(err) => {
+                            terminate_tokio_child(&mut next_child).await;
+                            if *stop_rx.borrow() {
+                                return;
+                            }
+                            backoff = (backoff * 2).min(RESTART_BACKOFF_MAX);
+                            tracing::error!(
+                                error = %err,
+                                next_backoff_secs = backoff.as_secs(),
+                                "restarted TIR worker failed readiness; backing off"
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    backoff = (backoff * 2).min(RESTART_BACKOFF_MAX);
+                    tracing::error!(
+                        error = %err,
+                        next_backoff_secs = backoff.as_secs(),
+                        "failed to respawn TIR worker; backing off"
+                    );
+                }
+            }
+        }
+    }
+}
+
+async fn wait_for_stop(stop_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *stop_rx.borrow() {
+            return;
+        }
+        if stop_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn wait_for_tokio_worker_ready(
+    child: &mut TokioChild,
+    socket_path: &Path,
+    ready_timeout: Duration,
+    mut stop_rx: Option<&mut watch::Receiver<bool>>,
+) -> Result<()> {
+    let deadline = Instant::now() + ready_timeout;
+    while Instant::now() < deadline {
+        if let Some(rx) = stop_rx.as_ref() {
+            if *rx.borrow() {
+                return Err(anyhow!("TIR worker startup cancelled"));
+            }
+        }
+        if let Some(status) = child.try_wait()? {
+            return Err(anyhow!(
+                "tir_worker.py exited prematurely before binding {} (status: {status})",
+                socket_path.display()
+            ));
+        }
+        if socket_path.exists() {
+            enforce_socket_0600(socket_path)?;
+            if probe_unix_socket(socket_path) {
+                enforce_socket_0600(socket_path)?;
+                return Ok(());
+            }
+        }
+        if let Some(rx) = stop_rx.as_deref_mut() {
+            tokio::select! {
+                _ = wait_for_stop(rx) => {
+                    return Err(anyhow!("TIR worker startup cancelled"));
+                }
+                _ = tokio::time::sleep(WORKER_POLL_INTERVAL) => {}
+            }
+        } else {
+            tokio::time::sleep(WORKER_POLL_INTERVAL).await;
+        }
+    }
+    Err(anyhow!(
+        "tir_worker.py did not become ready at {} within {:.1}s",
+        socket_path.display(),
+        ready_timeout.as_secs_f64()
+    ))
+}
+
+fn resolve_socket_location(socket_opt: Option<PathBuf>) -> Result<(PathBuf, bool, Option<PathBuf>)> {
+    if let Some(path) = socket_opt {
+        return Ok((path, false, None));
+    }
+
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        let barbatos_dir = PathBuf::from(runtime_dir).join("barbatos");
+        ensure_private_dir(&barbatos_dir)?;
+        let sock = barbatos_dir.join(format!("tir-worker-{}.sock", std::process::id()));
+        return Ok((sock, true, None));
+    }
+
+    let dir = std::env::temp_dir().join(format!("barbatos-tir-{}", std::process::id()));
+    ensure_private_dir(&dir)?;
+    let sock = dir.join("worker.sock");
+    Ok((sock, true, Some(dir)))
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(anyhow!(
+                        "refusing to use non-directory or symlink as private TIR socket dir: {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(dir).with_context(|| {
+                    format!("failed to create private TIR socket dir {}", dir.display())
+                })?;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to stat private TIR socket dir {}", dir.display())
+                });
+            }
+        }
+
+        let meta = fs::symlink_metadata(dir).with_context(|| {
+            format!("failed to stat private TIR socket dir {}", dir.display())
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(anyhow!(
+                "refusing to use non-directory or symlink as private TIR socket dir: {}",
+                dir.display()
+            ));
+        }
+        // SAFETY: POSIX geteuid() has no failure modes or preconditions.
+        let my_uid = unsafe { geteuid() };
+        if meta.uid() != my_uid {
+            return Err(anyhow!(
+                "private TIR socket dir {} is owned by uid {} (expected {})",
+                dir.display(),
+                meta.uid(),
+                my_uid
+            ));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).with_context(|| {
+                format!(
+                    "failed to tighten permissions on private TIR socket dir {} (was {:04o})",
+                    dir.display(),
+                    mode
+                )
+            })?;
+            let recheck = fs::symlink_metadata(dir)?.permissions().mode() & 0o777;
+            if recheck & 0o077 != 0 {
+                return Err(anyhow!(
+                    "private TIR socket dir {} still has unsafe mode {:04o}",
+                    dir.display(),
+                    recheck
+                ));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir).with_context(|| {
+            format!("failed to create private TIR socket dir {}", dir.display())
+        })?;
+        Ok(())
+    }
+}
+
+fn cleanup_owned_paths(socket_path: &Path, owns_socket: bool, owns_dir: Option<&Path>) {
+    if owns_socket {
+        let _ = fs::remove_file(socket_path);
+    }
+    if let Some(dir) = owns_dir {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+fn spawn_tokio_worker(script_path: &Path, socket_path: &Path, pythonpath: &str) -> Result<TokioChild> {
+    let mut cmd = TokioCommand::new("python3");
+    cmd.arg(script_path)
+        .arg("--socket")
+        .arg(socket_path)
+        .env_clear();
+    for key in CHILD_ENV_ALLOWLIST {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("PYTHONPATH", pythonpath)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        // SAFETY: `umask(0o077)` is async-signal-safe per POSIX.1-2008 and restricts the
+        // worker's file creation mask before exec so the Unix socket is created atomically as 0600.
+        unsafe {
+            cmd.pre_exec(|| {
+                umask(0o077);
+                Ok(())
+            });
+        }
+    }
+    cmd.spawn().with_context(|| {
+        format!(
+            "failed to spawn TIR worker: python3 {} --socket {}",
+            script_path.display(),
+            socket_path.display()
+        )
+    })
+}
+
+fn spawn_sync_worker(script_path: &Path, socket_path: &Path, pythonpath: &str) -> Result<Child> {
+    let mut cmd = Command::new("python3");
+    cmd.arg(script_path)
+        .arg("--socket")
+        .arg(socket_path)
+        .env_clear();
+    for key in CHILD_ENV_ALLOWLIST {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.env("PYTHONPATH", pythonpath)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    #[cfg(unix)]
+    {
+        // SAFETY: `umask(0o077)` is async-signal-safe per POSIX.1-2008.
+        unsafe {
+            cmd.pre_exec(|| {
+                umask(0o077);
+                Ok(())
+            });
+        }
+    }
+    cmd.spawn().with_context(|| {
+        format!(
+            "failed to spawn TIR worker: python3 {} --socket {}",
+            script_path.display(),
+            socket_path.display()
+        )
+    })
 }
 
 pub fn build_pythonpath(script_path: &Path) -> String {
@@ -233,10 +697,15 @@ pub fn build_pythonpath(script_path: &Path) -> String {
         })
         .map(|p| p.to_string_lossy().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_TIR_PYTHONPATH.to_string());
+        .unwrap_or_else(default_tir_pythonpath);
 
-    match std::env::var("PYTHONPATH") {
-        Ok(existing) if !existing.trim().is_empty() => format!("{kernel_root}:{existing}"),
+    let extra = std::env::var("BARBATOS_TIR_PYTHONPATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("PYTHONPATH").ok().filter(|s| !s.trim().is_empty()));
+
+    match extra {
+        Some(existing) if existing != kernel_root => format!("{kernel_root}:{existing}"),
         _ => kernel_root,
     }
 }
@@ -269,7 +738,32 @@ fn enforce_socket_0600(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn terminate_child(child: &mut Child) {
+async fn terminate_tokio_child(child: &mut TokioChild) {
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        if let Some(pid) = child.id() {
+            if pid > 0 && pid <= i32::MAX as u32 {
+                // SAFETY: standard POSIX kill(pid, SIGTERM) on our own direct child PID.
+                unsafe {
+                    let _ = kill(pid as i32, SIGTERM);
+                }
+            }
+        }
+        if tokio::time::timeout(WORKER_STOP_GRACE, child.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+fn terminate_sync_child(child: &mut Child) {
     if let Ok(Some(_)) = child.try_wait() {
         return;
     }
@@ -297,7 +791,7 @@ fn terminate_child(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_temp_dir(label: &str) -> PathBuf {
@@ -311,15 +805,16 @@ mod tests {
             "barbatos-srv-sup-{label}-{}-{nanos}-{n}",
             std::process::id()
         ));
-        fs::create_dir_all(&dir).unwrap();
+        ensure_private_dir(&dir).unwrap();
         dir
     }
 
     #[test]
     fn derives_kernel_pythonpath_from_serve_script() {
-        let p = build_pythonpath(Path::new(DEFAULT_TIR_WORKER_SCRIPT));
+        let p = build_pythonpath(Path::new("/opt/basalt-tir-rsi/kernel/serve/tir_worker.py"));
         assert!(
-            p == DEFAULT_TIR_PYTHONPATH || p.starts_with(&format!("{DEFAULT_TIR_PYTHONPATH}:")),
+            p == "/opt/basalt-tir-rsi/kernel"
+                || p.starts_with("/opt/basalt-tir-rsi/kernel:"),
             "unexpected PYTHONPATH: {p}"
         );
     }
@@ -363,7 +858,6 @@ ap.add_argument("--socket", required=True)
 args = ap.parse_args()
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.bind(args.socket)
-os.chmod(args.socket, 0o666)
 sock.listen(4)
 running = True
 def handle_term(signum, frame):
@@ -393,13 +887,96 @@ sock.close()
         assert!(probe_unix_socket(&sock));
 
         let mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "socket permissions must be enforced to 0600");
+        assert_eq!(mode, 0o600, "socket permissions must be atomically 0600");
 
         drop(sup);
         assert!(
             !sock.exists(),
             "owned socket should be removed after supervisor drop"
         );
+        let _ = fs::remove_file(&script);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn async_supervisor_sanitizes_env_and_restarts_on_crash() {
+        let dir = unique_temp_dir("async-restart");
+        let sock = dir.join("worker.sock");
+        let script = dir.join("mock_async_worker.py");
+        let starts_file = dir.join("starts.log");
+        let leaked_file = dir.join("leaked.log");
+        fs::write(
+            &script,
+            format!(
+                r#"import argparse, os, signal, socket
+ap = argparse.ArgumentParser()
+ap.add_argument("--socket", required=True)
+args = ap.parse_args()
+with open({starts_path:?}, "a") as f:
+    f.write(f"{{os.getpid()}}\n")
+with open({leaked_path:?}, "w") as f:
+    f.write(os.environ.get("BARBATOS_SECRET_SHOULD_NOT_LEAK", ""))
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.bind(args.socket)
+sock.listen(4)
+running = True
+def handle_term(signum, frame):
+    global running
+    running = False
+signal.signal(signal.SIGTERM, handle_term)
+sock.settimeout(0.1)
+while running:
+    try:
+        conn, _ = sock.accept()
+        conn.close()
+    except socket.timeout:
+        pass
+sock.close()
+"#,
+                starts_path = starts_file.to_string_lossy(),
+                leaked_path = leaked_file.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+
+        std::env::set_var("BARBATOS_SECRET_SHOULD_NOT_LEAK", "top-secret-value");
+        let mut sup = TirWorkerSupervisor::ensure_or_spawn_async(WorkerSupervisorConfig {
+            socket_path: Some(sock.clone()),
+            script_path: script.clone(),
+            ready_timeout: Duration::from_secs(3),
+        })
+        .await
+        .expect("async supervisor should spawn mock worker");
+
+        assert!(sup.spawned_child());
+        assert_eq!(fs::read_to_string(&leaked_file).unwrap(), "");
+        let mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "socket must be 0600 via pre_exec umask");
+
+        // Kill worker once to verify background supervisor restarts it after 1s backoff.
+        let pid1 = sup.current_pid.load(Ordering::SeqCst);
+        assert!(pid1 > 0);
+        unsafe {
+            let _ = kill(pid1, SIGTERM);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut restarted = false;
+        while Instant::now() < deadline {
+            let pid2 = sup.current_pid.load(Ordering::SeqCst);
+            if pid2 > 0 && pid2 != pid1 && probe_unix_socket(&sock) {
+                restarted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(restarted, "background supervisor must restart crashed worker");
+
+        sup.shutdown_async().await;
+        assert!(!sock.exists());
+        let _ = fs::remove_file(&starts_file);
+        let _ = fs::remove_file(&leaked_file);
         let _ = fs::remove_file(&script);
         let _ = fs::remove_dir(&dir);
     }

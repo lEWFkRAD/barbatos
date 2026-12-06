@@ -1,11 +1,14 @@
-//! Level 3 (Gated Research Track): Isometric Plato's Key Bridge (`2304 <-> 2048`) with
-//! Diversity-Preserving Zero-Init Injection Gate + Version-Pinned `.pkey` Binary Format + Blackwell GPU Runtime.
+//! Level 3 (Gated Research Track): Semi-Orthogonal Partial-Isometry Plato's Key Bridge
+//! (`2304 <-> 2048`) with Diversity-Preserving Zero-Init Injection Gate + Version-Pinned `.pkey`
+//! Binary Format + Blackwell GPU Runtime.
 //!
 //! Trained strictly offline via closed-form Orthogonal Procrustes on shared-vocabulary subspaces
 //! and version-pinned paired journals (`RequestJournalEntry`), never via online weight mutation:
-//!   W_{A->B} W_{A->B}^T = I_{2048},   W_{B->A} = W_{A->B}^T
-//!   g(h, h_tilde) = g_max * sigmoid(gate_logit + b_g) * max(0, 1 - lambda_div * max(0, cos(h, h_tilde))^2)
-//!   h_out = h + g(h, h_tilde) * h_tilde
+//!   `W_{A->B} in R^{d_B x d_A}` is a semi-orthogonal partial isometry:
+//!     `W_{A->B} W_{A->B}^T = I_{min(d_A, d_B)}` (for `d_B <= d_A`, else `W^T W = I`),
+//!     `W_{B->A} = W_{A->B}^T`
+//!   `g(h, h_tilde) = g_max * sigmoid(gate_logit + b_g) * max(0, 1 - lambda_div * max(0, cos(h, h_tilde))^2)`
+//!   `h_out = h + g(h, h_tilde) * h_tilde`
 //!
 //! Binary `.pkey` layout (little-endian):
 //!   [0..8]     magic = b"PKEY0001"
@@ -25,7 +28,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Result};
-use barbatos_cuda_sys::{check, ffi, CudaStream, DeviceBuf};
+use barbatos_cuda_sys::{check, ffi, CudaStream, DeviceBuf, PinnedBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -34,6 +37,9 @@ pub const PKEY_FLAG_BF16: u32 = 1;
 
 #[inline]
 fn f32_to_bf16_bits(v: f32) -> u16 {
+    if v.is_nan() {
+        return 0x7FC0;
+    }
     let bits = v.to_bits();
     let round_bias = 0x7FFF + ((bits >> 16) & 1);
     ((bits.wrapping_add(round_bias)) >> 16) as u16
@@ -48,9 +54,9 @@ fn bf16_bits_to_f32(b: u16) -> f32 {
 pub struct PlatosKeyBridge {
     pub dim_a: usize, // 2304 (Inkling 2 Mini)
     pub dim_b: usize, // 2048 (Qwen4-35B-A3B)
-    /// Row-major isometric projection `W_{A->B}` (`[dim_b, dim_a]`)
+    /// Row-major semi-orthogonal partial isometry `W_{A->B}` (`[dim_b, dim_a]`, `W W^T = I_{min(d_A, d_B)}`)
     pub w_a_to_b: Vec<f32>,
-    /// Row-major isometric projection `W_{B->A}` (`[dim_a, dim_b]`)
+    /// Row-major semi-orthogonal partial isometry `W_{B->A} = W_{A->B}^T` (`[dim_a, dim_b]`)
     pub w_b_to_a: Vec<f32>,
     pub g_max: f32,
     pub bias_g: f32,
@@ -60,7 +66,8 @@ pub struct PlatosKeyBridge {
 }
 
 impl PlatosKeyBridge {
-    /// Construct a zero-init identity-safe isometric bridge (truncated identity `I_{2048 x 2304}`).
+    /// Construct a zero-init identity-safe semi-orthogonal partial-isometry bridge
+    /// (truncated identity `I_{min(d_A, d_B)}`, satisfying `W W^T = I_{min(d_A, d_B)}`).
     pub fn identity_init(dim_a: usize, dim_b: usize, sha_a: String, sha_b: String) -> Self {
         let mut w_a_to_b = vec![0.0f32; dim_b * dim_a];
         let mut w_b_to_a = vec![0.0f32; dim_a * dim_b];
@@ -110,18 +117,42 @@ impl PlatosKeyBridge {
 
     /// Compute diversity-preserving injection gate scalar `g` and inject `h_inout += g * peer_proj`.
     pub fn inject_cpu(&self, h_inout: &mut [f32], peer_proj: &[f32], gate_logit: f32) -> f32 {
+        self.inject_cpu_with_rms_match(h_inout, peer_proj, gate_logit, false)
+    }
+
+    /// Diversity-preserving gated residual injection on CPU with optional RMS norm matching
+    /// (`rms_match = true` rescales `peer_proj` to match `h_inout`'s RMS norm before adding `g * peer`).
+    pub fn inject_cpu_with_rms_match(
+        &self,
+        h_inout: &mut [f32],
+        peer_proj: &[f32],
+        gate_logit: f32,
+        rms_match: bool,
+    ) -> f32 {
+        if !gate_logit.is_finite() {
+            return 0.0;
+        }
         let n = h_inout.len().min(peer_proj.len());
+        if n == 0 {
+            return 0.0;
+        }
         let mut dot = 0.0f64;
         let mut nh = 0.0f64;
         let mut np = 0.0f64;
         for i in 0..n {
             let hv = h_inout[i] as f64;
             let pv = peer_proj[i] as f64;
+            if !hv.is_finite() || !pv.is_finite() {
+                return 0.0;
+            }
             dot += hv * pv;
             nh += hv * hv;
             np += pv * pv;
         }
         let cos_sim = (dot / (nh * np).max(1e-12).sqrt()) as f32;
+        if !cos_sim.is_finite() {
+            return 0.0;
+        }
         // Anti-aligned / contradictory peer vectors (cos < 0) must NOT be injected,
         // while orthogonal complementary vectors (cos == 0) retain full injection weight!
         if cos_sim < -1e-4 {
@@ -131,15 +162,70 @@ impl PlatosKeyBridge {
         let div_damp = (1.0 - self.lambda_div * pos_cos * pos_cos).max(0.0);
         let sig = 1.0 / (1.0 + (-(gate_logit + self.bias_g)).exp());
         let g = self.g_max * sig * div_damp;
+        let scale = if rms_match {
+            if np > 1e-12 {
+                (nh / np).sqrt() as f32
+            } else {
+                0.0
+            }
+        } else {
+            1.0
+        };
+        let eff_g = g * scale;
         for i in 0..n {
-            h_inout[i] += g * peer_proj[i];
+            h_inout[i] += eff_g * peer_proj[i];
         }
         g
     }
 
+    /// Project Motor A state `h_a[dim_a]` into Motor B's space and inject into `h_b_inout[dim_b]`
+    /// with optional RMS norm matching (`rms_match`).
+    pub fn inject_a_into_b(
+        &self,
+        h_b_inout: &mut [f32],
+        h_a: &[f32],
+        gate_logit: f32,
+        rms_match: bool,
+    ) -> f32 {
+        let proj = self.project_a_to_b(h_a);
+        self.inject_cpu_with_rms_match(h_b_inout, &proj, gate_logit, rms_match)
+    }
+
+    /// Project Motor B state `h_b[dim_b]` into Motor A's space and inject into `h_a_inout[dim_a]`
+    /// with optional RMS norm matching (`rms_match`).
+    pub fn inject_b_into_a(
+        &self,
+        h_a_inout: &mut [f32],
+        h_b: &[f32],
+        gate_logit: f32,
+        rms_match: bool,
+    ) -> f32 {
+        let proj = self.project_b_to_a(h_b);
+        self.inject_cpu_with_rms_match(h_a_inout, &proj, gate_logit, rms_match)
+    }
+
     /// Save bridge to version-pinned `.pkey` binary format with SHA-256 integrity trailer.
     pub fn save_file(&self, path: &Path, use_bf16: bool) -> Result<()> {
-        if self.w_a_to_b.len() != self.dim_b * self.dim_a || self.w_b_to_a.len() != self.dim_a * self.dim_b {
+        if self.dim_a == 0 || self.dim_b == 0 {
+            bail!("PlatosKeyBridge dimensions must be > 0");
+        }
+        if !self.g_max.is_finite() || self.g_max < 0.0 {
+            bail!("PlatosKeyBridge g_max must be finite and >= 0, got {}", self.g_max);
+        }
+        if !self.bias_g.is_finite() {
+            bail!("PlatosKeyBridge bias_g must be finite, got {}", self.bias_g);
+        }
+        if !self.lambda_div.is_finite() || self.lambda_div < 0.0 {
+            bail!(
+                "PlatosKeyBridge lambda_div must be finite and >= 0, got {}",
+                self.lambda_div
+            );
+        }
+        let n_elems = self
+            .dim_a
+            .checked_mul(self.dim_b)
+            .ok_or_else(|| anyhow!("PlatosKeyBridge dim overflow"))?;
+        if self.w_a_to_b.len() != n_elems || self.w_b_to_a.len() != n_elems {
             bail!("PlatosKeyBridge weight dimensions mismatch");
         }
         let mut buf = Vec::with_capacity(
@@ -191,7 +277,7 @@ impl PlatosKeyBridge {
         Ok(())
     }
 
-    /// Load a `.pkey` file, verifying SHA-256 integrity and optional pack SHA-256 pinning.
+    /// Load a `.pkey` file, verifying SHA-256 integrity, header invariants, and optional pack SHA-256 pinning.
     pub fn load_file(
         path: &Path,
         expected_sha_a: Option<&str>,
@@ -219,6 +305,26 @@ impl PlatosKeyBridge {
         let bias_g = rd_f32(20);
         let lambda_div = rd_f32(24);
         let flags = rd_u32(28);
+
+        if dim_a == 0 || dim_b == 0 {
+            bail!(
+                "{} has invalid zero dimensions: dim_a={dim_a}, dim_b={dim_b}",
+                path.display()
+            );
+        }
+        if !g_max.is_finite() || g_max < 0.0 {
+            bail!("{} has invalid g_max={g_max} (must be finite and >= 0)", path.display());
+        }
+        if !bias_g.is_finite() {
+            bail!("{} has non-finite bias_g={bias_g}", path.display());
+        }
+        if !lambda_div.is_finite() || lambda_div < 0.0 {
+            bail!(
+                "{} has invalid lambda_div={lambda_div} (must be finite and >= 0)",
+                path.display()
+            );
+        }
+
         let parse_sha = |slice: &[u8]| -> String {
             let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
             String::from_utf8_lossy(&slice[..end]).to_string()
@@ -226,21 +332,26 @@ impl PlatosKeyBridge {
         let pack_sha256_a = parse_sha(&payload[32..96]);
         let pack_sha256_b = parse_sha(&payload[96..160]);
 
+        // Strict pack SHA pinning: when a non-empty expected SHA is provided, the file's SHA must
+        // match it exactly (an empty SHA in the `.pkey` header is rejected, never bypassed!).
         if let Some(exp_a) = expected_sha_a {
-            if !exp_a.is_empty() && !pack_sha256_a.is_empty() && pack_sha256_a != exp_a {
-                bail!("Plato's Key pack_sha256_a mismatch: file has {pack_sha256_a}, live pack has {exp_a}");
+            if !exp_a.is_empty() && pack_sha256_a != exp_a {
+                bail!("Plato's Key pack_sha256_a mismatch: file has '{pack_sha256_a}', live pack has '{exp_a}'");
             }
         }
         if let Some(exp_b) = expected_sha_b {
-            if !exp_b.is_empty() && !pack_sha256_b.is_empty() && pack_sha256_b != exp_b {
-                bail!("Plato's Key pack_sha256_b mismatch: file has {pack_sha256_b}, live pack has {exp_b}");
+            if !exp_b.is_empty() && pack_sha256_b != exp_b {
+                bail!("Plato's Key pack_sha256_b mismatch: file has '{pack_sha256_b}', live pack has '{exp_b}'");
             }
         }
 
         let n_elems = dim_a.checked_mul(dim_b).ok_or_else(|| anyhow!("dim overflow"))?;
         let use_bf16 = (flags & PKEY_FLAG_BF16) != 0;
-        let elem_bytes = if use_bf16 { 2 } else { 4 };
-        let expected_data_bytes = n_elems * 2 * elem_bytes;
+        let elem_bytes: usize = if use_bf16 { 2 } else { 4 };
+        let expected_data_bytes = n_elems
+            .checked_mul(2)
+            .and_then(|x| x.checked_mul(elem_bytes))
+            .ok_or_else(|| anyhow!("weight payload byte-size overflow"))?;
         let data = &payload[160..];
         if data.len() != expected_data_bytes {
             bail!(
@@ -253,8 +364,10 @@ impl PlatosKeyBridge {
 
         let mut w_a_to_b = Vec::with_capacity(n_elems);
         let mut w_b_to_a = Vec::with_capacity(n_elems);
+        let split = n_elems
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| anyhow!("weight split overflow"))?;
         if use_bf16 {
-            let split = n_elems * 2;
             for ch in data[..split].chunks_exact(2) {
                 w_a_to_b.push(bf16_bits_to_f32(u16::from_le_bytes([ch[0], ch[1]])));
             }
@@ -262,7 +375,6 @@ impl PlatosKeyBridge {
                 w_b_to_a.push(bf16_bits_to_f32(u16::from_le_bytes([ch[0], ch[1]])));
             }
         } else {
-            let split = n_elems * 4;
             for ch in data[..split].chunks_exact(4) {
                 w_a_to_b.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
             }
@@ -298,10 +410,14 @@ pub struct PlatosKeyGpu {
     w_b_to_a_bf16: DeviceBuf,
     scratch_proj: DeviceBuf,
     scratch_gate: DeviceBuf,
+    pinned_gate: PinnedBuf,
 }
 
 impl PlatosKeyGpu {
     pub fn upload(bridge: &PlatosKeyBridge, stream: &CudaStream) -> Result<Self> {
+        if bridge.dim_a == 0 || bridge.dim_b == 0 {
+            bail!("PlatosKeyGpu requires non-zero dimensions");
+        }
         let a2b_u16: Vec<u16> = bridge.w_a_to_b.iter().map(|&v| f32_to_bf16_bits(v)).collect();
         let b2a_u16: Vec<u16> = bridge.w_b_to_a.iter().map(|&v| f32_to_bf16_bits(v)).collect();
         let mut w_a_to_b_bf16 = DeviceBuf::alloc(a2b_u16.len() * 2)?;
@@ -313,6 +429,7 @@ impl PlatosKeyGpu {
         let max_dim = bridge.dim_a.max(bridge.dim_b);
         let scratch_proj = DeviceBuf::alloc(max_dim * 4)?;
         let scratch_gate = DeviceBuf::alloc(4)?;
+        let pinned_gate = PinnedBuf::alloc(4)?;
         stream.sync()?;
         Ok(Self {
             dim_a: bridge.dim_a,
@@ -326,6 +443,7 @@ impl PlatosKeyGpu {
             w_b_to_a_bf16,
             scratch_proj,
             scratch_gate,
+            pinned_gate,
         })
     }
 
@@ -345,9 +463,38 @@ impl PlatosKeyGpu {
         gate_logit: f32,
         stream: &CudaStream,
     ) -> Result<()> {
+        if !gate_logit.is_finite() {
+            bail!("inject_a_into_b_gpu: gate_logit must be finite, got {gate_logit}");
+        }
+        let req_a = self
+            .dim_a
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("dim_a byte size overflow"))?;
+        let req_b = self
+            .dim_b
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("dim_b byte size overflow"))?;
+        if h_a_in.bytes() < req_a {
+            bail!(
+                "inject_a_into_b_gpu: h_a_in too small ({} bytes < required {})",
+                h_a_in.bytes(),
+                req_a
+            );
+        }
+        if h_b_inout.bytes() < req_b {
+            bail!(
+                "inject_a_into_b_gpu: h_b_inout too small ({} bytes < required {})",
+                h_b_inout.bytes(),
+                req_b
+            );
+        }
         let st = stream.raw();
+        self.pinned_gate.as_mut_slice()[..4].copy_from_slice(&gate_logit.to_le_bytes());
         self.scratch_gate
-            .copy_from_host_async(&gate_logit.to_le_bytes(), stream)?;
+            .copy_from_host_async(self.pinned_gate.as_slice(), stream)?;
+        // Complete the 4-byte pinned H2D transfer before launching kernels so `pinned_gate` can
+        // never be overwritten or dropped while DMA is still in flight.
+        stream.sync()?;
         check(unsafe {
             ffi::barbatos_bf16_gemm_f32(
                 self.w_a_to_b_bf16.as_ptr() as *const u16,
@@ -384,9 +531,36 @@ impl PlatosKeyGpu {
         gate_logit: f32,
         stream: &CudaStream,
     ) -> Result<()> {
+        if !gate_logit.is_finite() {
+            bail!("inject_b_into_a_gpu: gate_logit must be finite, got {gate_logit}");
+        }
+        let req_a = self
+            .dim_a
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("dim_a byte size overflow"))?;
+        let req_b = self
+            .dim_b
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("dim_b byte size overflow"))?;
+        if h_b_in.bytes() < req_b {
+            bail!(
+                "inject_b_into_a_gpu: h_b_in too small ({} bytes < required {})",
+                h_b_in.bytes(),
+                req_b
+            );
+        }
+        if h_a_inout.bytes() < req_a {
+            bail!(
+                "inject_b_into_a_gpu: h_a_inout too small ({} bytes < required {})",
+                h_a_inout.bytes(),
+                req_a
+            );
+        }
         let st = stream.raw();
+        self.pinned_gate.as_mut_slice()[..4].copy_from_slice(&gate_logit.to_le_bytes());
         self.scratch_gate
-            .copy_from_host_async(&gate_logit.to_le_bytes(), stream)?;
+            .copy_from_host_async(self.pinned_gate.as_slice(), stream)?;
+        stream.sync()?;
         check(unsafe {
             ffi::barbatos_bf16_gemm_f32(
                 self.w_b_to_a_bf16.as_ptr() as *const u16,
@@ -531,5 +705,105 @@ mod tests {
             let gpu = PlatosKeyGpu::upload(&br, &stream).expect("upload 18 MiB PlatosKeyGpu");
             assert!(gpu.vram_bytes() < 20 * 1024 * 1024);
         }
+    }
+
+    fn write_crafted_pkey(
+        path: &Path,
+        dim_a: u32,
+        dim_b: u32,
+        g_max: f32,
+        bias_g: f32,
+        lambda_div: f32,
+        flags: u32,
+        sha_a: &str,
+        sha_b: &str,
+        body: &[u8],
+    ) {
+        let mut buf = Vec::with_capacity(160 + body.len() + 32);
+        buf.extend_from_slice(PKEY_MAGIC);
+        buf.extend_from_slice(&dim_a.to_le_bytes());
+        buf.extend_from_slice(&dim_b.to_le_bytes());
+        buf.extend_from_slice(&g_max.to_le_bytes());
+        buf.extend_from_slice(&bias_g.to_le_bytes());
+        buf.extend_from_slice(&lambda_div.to_le_bytes());
+        buf.extend_from_slice(&flags.to_le_bytes());
+        let mut sa = [0u8; 64];
+        let ab = sha_a.as_bytes();
+        sa[..ab.len().min(64)].copy_from_slice(&ab[..ab.len().min(64)]);
+        buf.extend_from_slice(&sa);
+        let mut sb = [0u8; 64];
+        let bb = sha_b.as_bytes();
+        sb[..bb.len().min(64)].copy_from_slice(&bb[..bb.len().min(64)]);
+        buf.extend_from_slice(&sb);
+        buf.extend_from_slice(body);
+        let digest = Sha256::digest(&buf);
+        buf.extend_from_slice(&digest);
+        std::fs::write(path, &buf).unwrap();
+    }
+
+    #[test]
+    fn pkey_rejects_overflow_and_invalid_header_params() {
+        let tmp = std::env::temp_dir().join("barbatos_test_platos_key_overflow.pkey");
+        // dim_a * dim_b fits in u64, but * 2 * 4 overflows usize on 64-bit!
+        write_crafted_pkey(&tmp, u32::MAX, u32::MAX, 0.25, -6.0, 0.75, 0, "a", "b", &[]);
+        assert!(PlatosKeyBridge::load_file(&tmp, None, None).is_err());
+
+        // Zero dimensions rejected
+        write_crafted_pkey(&tmp, 0, 16, 0.25, -6.0, 0.75, 0, "a", "b", &[]);
+        assert!(PlatosKeyBridge::load_file(&tmp, None, None).is_err());
+
+        // Non-finite or negative g_max / bias_g / lambda_div rejected
+        let valid_body = vec![0u8; 4 * 4 * 2 * 4];
+        write_crafted_pkey(&tmp, 4, 4, f32::NAN, -6.0, 0.75, 0, "a", "b", &valid_body);
+        assert!(PlatosKeyBridge::load_file(&tmp, None, None).is_err());
+        write_crafted_pkey(&tmp, 4, 4, -0.1, -6.0, 0.75, 0, "a", "b", &valid_body);
+        assert!(PlatosKeyBridge::load_file(&tmp, None, None).is_err());
+        write_crafted_pkey(&tmp, 4, 4, 0.25, f32::INFINITY, 0.75, 0, "a", "b", &valid_body);
+        assert!(PlatosKeyBridge::load_file(&tmp, None, None).is_err());
+        write_crafted_pkey(&tmp, 4, 4, 0.25, -6.0, -0.5, 0, "a", "b", &valid_body);
+        assert!(PlatosKeyBridge::load_file(&tmp, None, None).is_err());
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn pkey_rejects_empty_sha_when_pinning_requested() {
+        let tmp = std::env::temp_dir().join("barbatos_test_platos_key_empty_sha.pkey");
+        let br = PlatosKeyBridge::identity_init(8, 4, String::new(), String::new());
+        br.save_file(&tmp, false).unwrap();
+
+        // Unpinned load succeeds
+        assert!(PlatosKeyBridge::load_file(&tmp, None, None).is_ok());
+        // Pinning against non-empty expected SHA MUST reject an empty SHA in the `.pkey` header!
+        assert!(PlatosKeyBridge::load_file(&tmp, Some("live_sha_a"), None).is_err());
+        assert!(PlatosKeyBridge::load_file(&tmp, None, Some("live_sha_b")).is_err());
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn snan_and_qnan_convert_to_quiet_bf16_nan() {
+        let pos_snan = f32::from_bits(0x7F80_0001);
+        let neg_snan = f32::from_bits(0xFF80_0001);
+        let qnan = f32::NAN;
+        for v in [pos_snan, neg_snan, qnan] {
+            let bits = f32_to_bf16_bits(v);
+            assert_eq!(bits, 0x7FC0, "NaN must map to quiet BF16 NaN 0x7FC0, got 0x{bits:04X}");
+            assert!(bf16_bits_to_f32(bits).is_nan());
+        }
+        // Infinities must remain infinities
+        assert!(bf16_bits_to_f32(f32_to_bf16_bits(f32::INFINITY)).is_infinite());
+        assert!(bf16_bits_to_f32(f32_to_bf16_bits(f32::NEG_INFINITY)).is_infinite());
+    }
+
+    #[test]
+    fn cpu_inject_a_into_b_supports_rms_matching() {
+        let br = PlatosKeyBridge::identity_init(4, 4, "a".into(), "b".into());
+        let h_a = vec![0.0f32, 100.0, 0.0, 0.0]; // orthogonal to h_b, 100x larger norm
+        let mut h_b_raw = vec![1.0f32, 0.0, 0.0, 0.0];
+        let mut h_b_rms = vec![1.0f32, 0.0, 0.0, 0.0];
+        let g_raw = br.inject_a_into_b(&mut h_b_raw, &h_a, 8.0, false);
+        let g_rms = br.inject_a_into_b(&mut h_b_rms, &h_a, 8.0, true);
+        assert!((g_raw - g_rms).abs() < 1e-6);
+        assert!((h_b_raw[1] - 100.0 * g_raw).abs() < 1e-4);
+        assert!((h_b_rms[1] - 1.0 * g_rms).abs() < 1e-4);
     }
 }

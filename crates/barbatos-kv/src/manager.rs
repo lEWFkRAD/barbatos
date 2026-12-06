@@ -107,16 +107,38 @@ impl KvConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.page_tokens == 0 {
-            return Err(KvError::InvalidConfig("page_tokens must be > 0".into()));
+        if self.page_tokens == 0 || self.page_tokens > u16::MAX as usize {
+            return Err(KvError::InvalidConfig(format!(
+                "page_tokens ({}) must be in 1..={}",
+                self.page_tokens,
+                u16::MAX
+            )));
         }
-        if self.max_gpu_pages == 0 {
-            return Err(KvError::InvalidConfig("max_gpu_pages must be > 0".into()));
+        if self.max_gpu_pages == 0 || self.max_gpu_pages > u32::MAX as usize {
+            return Err(KvError::InvalidConfig(format!(
+                "max_gpu_pages ({}) must be in 1..={}",
+                self.max_gpu_pages,
+                u32::MAX
+            )));
         }
-        if self.micro_state_capacity == 0 {
-            return Err(KvError::InvalidConfig(
-                "micro_state_capacity must be > 0".into(),
-            ));
+        if self.max_ram_pages > u32::MAX as usize {
+            return Err(KvError::InvalidConfig(format!(
+                "max_ram_pages ({}) exceeds u32::MAX",
+                self.max_ram_pages
+            )));
+        }
+        if self.max_nvme_pages > u32::MAX as usize {
+            return Err(KvError::InvalidConfig(format!(
+                "max_nvme_pages ({}) exceeds u32::MAX",
+                self.max_nvme_pages
+            )));
+        }
+        if self.micro_state_capacity == 0 || self.micro_state_capacity > u32::MAX as usize {
+            return Err(KvError::InvalidConfig(format!(
+                "micro_state_capacity ({}) must be in 1..={}",
+                self.micro_state_capacity,
+                u32::MAX
+            )));
         }
         if self.reserve_slots >= self.micro_state_capacity {
             return Err(KvError::InvalidConfig(format!(
@@ -147,13 +169,25 @@ pub struct PageMeta {
     pub content_hash: Option<u128>,
     pub overlay_id: u64,
     pub last_access: u64,
-    pub pinned_hot: bool,
+    /// Number of hot-pinned active slots currently referencing this page.
+    pub slot_pin_count: u32,
+    /// Explicit per-page hot pin set via [`KvManager::set_page_pinned_hot`].
+    pub explicit_pin: bool,
     pub byte_len: usize,
     pub checksum: u64,
     pub gpu_slot: Option<u32>,
     pub ram_slot: Option<RamSlotId>,
     pub nvme_slab: Option<NvmeSlabId>,
     pub radix_node: Option<RadixNodeId>,
+}
+
+impl PageMeta {
+    /// Returns `true` if this page is pinned hot on GPU by either an active pinned slot
+    /// or an explicit per-page pin.
+    #[inline]
+    pub const fn is_pinned_hot(&self) -> bool {
+        self.slot_pin_count > 0 || self.explicit_pin
+    }
 }
 
 /// Public handle representing an allocated inference slot.
@@ -394,7 +428,6 @@ struct KvState {
     ram: RamTierPool,
     nvme: Option<NvmeSlabStore>,
     telemetry: KvTelemetry,
-    pending_gpu_copies: Vec<(u32, u32)>,
 }
 
 impl KvState {
@@ -482,18 +515,32 @@ impl KvState {
         Ok(())
     }
 
+    fn inc_slot_pin(&mut self, page_id: PageId) {
+        if let Some(meta) = self.pages.get_mut(&page_id) {
+            meta.slot_pin_count = meta.slot_pin_count.saturating_add(1);
+        }
+    }
+
+    fn dec_slot_pin(&mut self, page_id: PageId) {
+        if let Some(meta) = self.pages.get_mut(&page_id) {
+            debug_assert!(
+                meta.slot_pin_count > 0,
+                "dec_slot_pin underflow on {:?}",
+                page_id
+            );
+            meta.slot_pin_count = meta.slot_pin_count.saturating_sub(1);
+        }
+    }
+
     fn dec_page_ref(&mut self, page_id: PageId, tick: u64) -> Result<()> {
         let (should_free, radix_node) = {
             let meta = self
                 .pages
                 .get_mut(&page_id)
                 .ok_or(KvError::PageNotFound(page_id))?;
-            debug_assert!(
-                meta.refcount > 0,
-                "dec_page_ref underflow on {:?}",
-                page_id
-            );
-            meta.refcount -= 1;
+            meta.refcount = meta.refcount.checked_sub(1).ok_or_else(|| {
+                KvError::Internal(format!("dec_page_ref underflow on {:?}", page_id))
+            })?;
             meta.last_access = tick;
             (meta.refcount == 0 && meta.radix_node.is_none(), meta.radix_node)
         };
@@ -568,24 +615,21 @@ impl KvState {
         Ok(data)
     }
 
-    fn evict_radix_lru_internal(
+    fn evict_radix_lru_on_tier(
         &mut self,
         max_count: usize,
-        gpu_only: bool,
+        tier_filter: Option<PageTier>,
         exclude: &HashSet<PageId>,
+        respect_pins: bool,
     ) -> Result<usize> {
-        let evicted = if gpu_only {
-            let pages_ref = &self.pages;
-            self.radix.evict_lru_matching(max_count, |pid| {
-                !exclude.contains(&pid)
-                    && pages_ref
-                        .get(&pid)
-                        .is_some_and(|m| m.tier == PageTier::GpuVram)
-            })
-        } else {
-            self.radix
-                .evict_lru_matching(max_count, |pid| !exclude.contains(&pid))
-        };
+        let pages_ref = &self.pages;
+        let evicted = self.radix.evict_lru_matching(max_count, |pid| {
+            !exclude.contains(&pid)
+                && pages_ref.get(&pid).is_some_and(|m| {
+                    (!respect_pins || !m.is_pinned_hot())
+                        && tier_filter.is_none_or(|t| m.tier == t)
+                })
+        });
 
         let count = evicted.len();
         for (_nid, pid) in evicted {
@@ -600,6 +644,16 @@ impl KvState {
         Ok(count)
     }
 
+    fn evict_radix_lru_internal(
+        &mut self,
+        max_count: usize,
+        gpu_only: bool,
+        exclude: &HashSet<PageId>,
+    ) -> Result<usize> {
+        let filter = gpu_only.then_some(PageTier::GpuVram);
+        self.evict_radix_lru_on_tier(max_count, filter, exclude, true)
+    }
+
     fn coldest_page_on_tier(
         &self,
         tier: PageTier,
@@ -607,7 +661,7 @@ impl KvState {
     ) -> Option<PageId> {
         self.pages
             .values()
-            .filter(|m| m.tier == tier && !m.pinned_hot && !exclude.contains(&m.page_id))
+            .filter(|m| m.tier == tier && !m.is_pinned_hot() && !exclude.contains(&m.page_id))
             .min_by_key(|m| (m.last_access, m.page_id))
             .map(|m| m.page_id)
     }
@@ -628,7 +682,7 @@ impl KvState {
                 meta.encoding,
                 meta.byte_len,
                 meta.ram_slot.expect("HostRam page missing ram_slot"),
-                meta.pinned_hot,
+                meta.is_pinned_hot(),
             )
         };
         if pinned_hot {
@@ -660,6 +714,13 @@ impl KvState {
         page_id: PageId,
         exclude_ram_evict: &HashSet<PageId>,
     ) -> Result<()> {
+        if self.gpu.is_external_meta() {
+            return Err(KvError::OutOfGpuPages {
+                requested: 1,
+                available: self.gpu.free_slots(),
+            });
+        }
+
         let (encoding, byte_len, gpu_slot, pinned_hot) = {
             let meta = self
                 .pages
@@ -675,16 +736,37 @@ impl KvState {
                 meta.encoding,
                 meta.byte_len,
                 meta.gpu_slot.expect("GpuVram page missing gpu_slot"),
-                meta.pinned_hot,
+                meta.is_pinned_hot(),
             )
         };
         if pinned_hot {
             return Err(KvError::PagePinned(page_id));
         }
 
-        // Ensure RAM tier has a free slot; cascade coldest RAM page to NVMe if full.
-        if self.ram.free_slots() == 0 {
-            let Some(cold_ram_page) = self.coldest_page_on_tier(PageTier::HostRam, exclude_ram_evict) else {
+        // Ensure RAM tier has a free slot: first reclaim unreferenced radix leaves on RAM/NVMe
+        // (zero I/O), then cascade coldest non-pinned RAM page to NVMe if still full.
+        while self.ram.free_slots() == 0 {
+            if self.evict_radix_lru_on_tier(
+                1,
+                Some(PageTier::HostRam),
+                exclude_ram_evict,
+                true,
+            )? > 0
+            {
+                continue;
+            }
+            if self.evict_radix_lru_on_tier(
+                1,
+                Some(PageTier::NvmeSlab),
+                exclude_ram_evict,
+                true,
+            )? > 0
+            {
+                continue;
+            }
+            let Some(cold_ram_page) =
+                self.coldest_page_on_tier(PageTier::HostRam, exclude_ram_evict)
+            else {
                 return Err(KvError::OutOfRamPages);
             };
             self.spill_ram_to_nvme_internal(cold_ram_page)?;
@@ -711,12 +793,33 @@ impl KvState {
 
     fn ensure_gpu_slots(&mut self, needed: usize, exclude: &HashSet<PageId>) -> Result<()> {
         while self.gpu.free_slots() < needed {
-            // 1. Prefer reclaiming an unreferenced radix-cached GPU page (zero I/O).
+            // 1. Prefer reclaiming an unreferenced radix-cached GPU leaf (zero I/O).
             let reclaimed = self.evict_radix_lru_internal(1, true, exclude)?;
             if reclaimed > 0 {
                 continue;
             }
-            // 2. Spill the coldest non-pinned GPU page to RAM (cascading RAM -> NVMe if needed).
+            // 2. If unreferenced GPU radix pages are blocked behind non-GPU radix leaves,
+            // evict an unreferenced non-GPU leaf to expose the GPU parent.
+            let has_unreferenced_gpu_radix = self.pages.values().any(|m| {
+                m.tier == PageTier::GpuVram
+                    && m.refcount == 0
+                    && m.radix_node.is_some()
+                    && !m.is_pinned_hot()
+                    && !exclude.contains(&m.page_id)
+            });
+            if has_unreferenced_gpu_radix
+                && self.evict_radix_lru_on_tier(1, None, exclude, true)? > 0
+            {
+                continue;
+            }
+            // 3. ExternalMetaOnly arenas cannot spill fake zeros to RAM/NVMe.
+            if self.gpu.is_external_meta() {
+                return Err(KvError::OutOfGpuPages {
+                    requested: needed,
+                    available: self.gpu.free_slots(),
+                });
+            }
+            // 4. Spill the coldest non-pinned GPU page to RAM (reclaiming RAM leaves or cascading RAM -> NVMe).
             let Some(cold_gpu_page) = self.coldest_page_on_tier(PageTier::GpuVram, exclude) else {
                 return Err(KvError::OutOfGpuPages {
                     requested: needed,
@@ -772,7 +875,8 @@ impl KvState {
             content_hash: None,
             overlay_id,
             last_access: tick,
-            pinned_hot,
+            slot_pin_count: u32::from(pinned_hot),
+            explicit_pin: false,
             byte_len,
             checksum,
             gpu_slot: Some(gpu_slot),
@@ -833,24 +937,78 @@ impl KvState {
                 });
             }
 
-            // Free the NVMe slab right after verified read so a RAM->NVMe cascade always has space.
-            self.nvme.as_mut().unwrap().free_slab(nvme_slab)?;
+            if payload.len() > self.ram.slot_stride() {
+                return Err(KvError::PayloadSizeMismatch {
+                    expected: self.ram.slot_stride(),
+                    actual: payload.len(),
+                });
+            }
 
+            // Reclaim unreferenced radix leaves on RAM/NVMe before spilling live RAM pages.
+            while self.ram.free_slots() == 0 {
+                if self.evict_radix_lru_on_tier(1, Some(PageTier::HostRam), &exclude, true)? > 0 {
+                    continue;
+                }
+                if self.evict_radix_lru_on_tier(1, Some(PageTier::NvmeSlab), &exclude, true)? > 0 {
+                    continue;
+                }
+                break;
+            }
+
+            let mut nvme_slab_freed = false;
             if self.ram.free_slots() == 0 {
+                let nvme_has_free = self.nvme.as_ref().is_some_and(|n| n.free_slabs() > 0);
                 let Some(cold_ram) = self.coldest_page_on_tier(PageTier::HostRam, &exclude) else {
-                    // Put back on NVMe so state stays consistent on error.
-                    let (re_slab, _) =
-                        self.nvme
-                            .as_mut()
-                            .unwrap()
-                            .write_page(page_id, encoding, &payload)?;
-                    self.pages.get_mut(&page_id).unwrap().nvme_slab = Some(re_slab);
                     return Err(KvError::OutOfRamPages);
                 };
-                self.spill_ram_to_nvme_internal(cold_ram)?;
+                if nvme_has_free {
+                    // Normal path: keep `nvme_slab` allocated until spill + RAM write both succeed.
+                    self.spill_ram_to_nvme_internal(cold_ram)?;
+                } else {
+                    // Full-NVMe swap path: read cold RAM page first, then swap into `nvme_slab`
+                    // without ever leaving two pages aliasing the same slab on error.
+                    let (cold_enc, cold_len, cold_ram_slot) = {
+                        let m = &self.pages[&cold_ram];
+                        (
+                            m.encoding,
+                            m.byte_len,
+                            m.ram_slot.expect("HostRam page missing ram_slot"),
+                        )
+                    };
+                    let cold_payload = self.ram.read_page(cold_ram_slot)?;
+                    let nvme = self.nvme.as_mut().ok_or(KvError::OutOfNvmeSlabs)?;
+                    nvme.free_slab(nvme_slab)?;
+                    let (new_cold_slab, cold_crc) =
+                        match nvme.write_page(cold_ram, cold_enc, &cold_payload) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                if let Ok((re_slab, _)) =
+                                    nvme.write_page(page_id, encoding, &payload)
+                                {
+                                    if let Some(m) = self.pages.get_mut(&page_id) {
+                                        m.nvme_slab = Some(re_slab);
+                                    }
+                                }
+                                return Err(err);
+                            }
+                        };
+                    nvme_slab_freed = true;
+                    self.ram.free_slot(cold_ram_slot)?;
+                    self.sub_tier_metrics(PageTier::HostRam, cold_enc, cold_len);
+                    self.add_tier_metrics(PageTier::NvmeSlab, cold_enc, cold_len);
+                    let cm = self.pages.get_mut(&cold_ram).expect("validated cold page");
+                    cm.tier = PageTier::NvmeSlab;
+                    cm.ram_slot = None;
+                    cm.nvme_slab = Some(new_cold_slab);
+                    cm.checksum = cold_crc;
+                    self.telemetry.spills_ram_to_nvme += 1;
+                }
             }
 
             let (ram_slot, ram_crc) = self.ram.write_page(page_id, encoding, &payload)?;
+            if !nvme_slab_freed {
+                self.nvme.as_mut().unwrap().free_slab(nvme_slab)?;
+            }
             self.sub_tier_metrics(PageTier::NvmeSlab, encoding, byte_len);
             self.add_tier_metrics(PageTier::HostRam, encoding, byte_len);
 
@@ -902,7 +1060,7 @@ impl KvState {
         page_id: PageId,
         target_encoding: PageEncoding,
     ) -> Result<usize> {
-        let (cur_encoding, tier, old_len, gpu_slot, ram_slot, nvme_slab) = {
+        let (cur_encoding, tier, old_len, token_count, gpu_slot, ram_slot, nvme_slab) = {
             let meta = self
                 .pages
                 .get(&page_id)
@@ -911,11 +1069,19 @@ impl KvState {
                 meta.encoding,
                 meta.tier,
                 meta.byte_len,
+                meta.token_count,
                 meta.gpu_slot,
                 meta.ram_slot,
                 meta.nvme_slab,
             )
         };
+
+        if (token_count as usize) < self.config.page_tokens {
+            return Err(KvError::InvalidOperation(format!(
+                "cannot compact partial page {:?} ({}/{} tokens)",
+                page_id, token_count, self.config.page_tokens
+            )));
+        }
 
         if cur_encoding == target_encoding {
             return Ok(0);
@@ -1040,7 +1206,6 @@ impl KvManager {
             ram,
             nvme,
             telemetry: KvTelemetry::default(),
-            pending_gpu_copies: Vec::new(),
         };
         state.sync_gauge_telemetry();
         Ok(Self {
@@ -1056,11 +1221,20 @@ impl KvManager {
         self.inner.read().telemetry.clone()
     }
 
+    /// Returns true if Tier 1 is a metadata-only external GPU arena (`ExternalMetaOnly`).
+    pub fn is_external_meta(&self) -> bool {
+        self.inner.read().gpu.is_external_meta()
+    }
+
     /// Drains any pending `(src_gpu_slot, dst_gpu_slot)` page copies created by CoW splits on
     /// `ExternalMetaOnly` GPU arenas so the caller can mirror them onto the real CUDA KV pool.
     pub fn drain_pending_gpu_copies(&self) -> Vec<(u32, u32)> {
         let mut s = self.inner.write();
-        std::mem::take(&mut s.pending_gpu_copies)
+        s.gpu
+            .drain_pending_d2d_clones()
+            .into_iter()
+            .map(|(src, dst, _len)| (src, dst))
+            .collect()
     }
 
     /// Returns the base CUDA VRAM address of the GPU KV page pool (or `None` in simulated mode).
@@ -1123,6 +1297,9 @@ impl KvManager {
 
         let tick = s.next_tick();
         for pid in slot.pages {
+            if slot.pinned_hot {
+                s.dec_slot_pin(pid);
+            }
             s.dec_page_ref(pid, tick)?;
         }
         s.micro_states.free(slot.micro_state_id)?;
@@ -1138,9 +1315,9 @@ impl KvManager {
     pub fn match_prefix(&self, slot_id: SlotId, tokens: &[u32]) -> Result<usize> {
         let mut s = self.inner.write();
         let page_tokens = s.config.page_tokens;
-        let (overlay_id, seq_len) = {
+        let (overlay_id, seq_len, pinned_hot) = {
             let slot = s.slots.get(&slot_id).ok_or(KvError::SlotNotFound(slot_id))?;
-            (slot.overlay_id, slot.seq_len)
+            (slot.overlay_id, slot.seq_len, slot.pinned_hot)
         };
         if seq_len != 0 {
             return Err(KvError::InvalidOperation(format!(
@@ -1173,6 +1350,9 @@ impl KvManager {
 
         for &(_node_id, pid) in &matched {
             s.inc_page_ref(pid, tick)?;
+            if pinned_hot {
+                s.inc_slot_pin(pid);
+            }
         }
 
         let matched_tokens = matched_blocks * page_tokens;
@@ -1283,9 +1463,6 @@ impl KvManager {
                         s.ensure_gpu_slots(1, &ex)?;
                         let src_gpu_slot = tail_gpu_slot.expect("GpuVram tail missing gpu_slot");
                         let dst_gpu_slot = s.gpu.clone_slot_d2d(src_gpu_slot)?;
-                        if s.config.external_gpu_arena {
-                            s.pending_gpu_copies.push((src_gpu_slot, dst_gpu_slot));
-                        }
                         let tail_meta = s.pages[&tail_pid].clone();
                         let pid = s.alloc_logical_page_id();
                         let tick = s.next_tick();
@@ -1300,7 +1477,8 @@ impl KvManager {
                                 content_hash: None,
                                 overlay_id,
                                 last_access: tick,
-                                pinned_hot,
+                                slot_pin_count: u32::from(pinned_hot),
+                                explicit_pin: false,
                                 byte_len: tail_meta.byte_len,
                                 checksum: tail_meta.checksum,
                                 gpu_slot: Some(dst_gpu_slot),
@@ -1325,6 +1503,9 @@ impl KvManager {
                     };
 
                     let tick = s.next_tick();
+                    if pinned_hot {
+                        s.dec_slot_pin(tail_pid);
+                    }
                     s.dec_page_ref(tail_pid, tick)?;
                     *s.slots.get_mut(&slot_id).unwrap().pages.last_mut().unwrap() = new_tail_pid;
                     s.telemetry.cow_splits += 1;
@@ -1425,7 +1606,8 @@ impl KvManager {
     /// CoW-splits any shared partial tail page, allocates any extra GPU pages needed so the CUDA
     /// verify pass can write KV directly to physical GPU slots, and returns
     /// `(reserved_pages, gpu_page_ids, page_encodings)`.
-    /// Always pair with [`KvManager::commit_spec_verify`] to adopt used pages and release leftovers.
+    /// Always pair with [`KvManager::commit_spec_verify`] or [`KvManager::abort_spec_verify`]
+    /// to adopt used pages and release leftovers.
     pub fn begin_spec_verify(
         &self,
         slot_id: SlotId,
@@ -1434,34 +1616,33 @@ impl KvManager {
         let mut s = self.inner.write();
         let page_tokens = s.config.page_tokens;
 
-        let (seq_len, overlay_id, pinned_hot, tail_page_opt) = {
+        let (seq_len, overlay_id, pinned_hot, slot_pages_snapshot) = {
             let slot = s.slots.get(&slot_id).ok_or(KvError::SlotNotFound(slot_id))?;
             (
                 slot.seq_len,
                 slot.overlay_id,
                 slot.pinned_hot,
-                slot.pages.last().copied(),
+                slot.pages.clone(),
             )
         };
+        let mut exclude: HashSet<PageId> = slot_pages_snapshot.iter().copied().collect();
+        let tail_page_opt = slot_pages_snapshot.last().copied();
 
         // Ensure any partial tail page is private (refcount == 1) and resident on GPU before speculative writes!
         let tail_offset = seq_len % page_tokens;
         if tail_offset != 0 {
             if let Some(tail_pid) = tail_page_opt {
                 let (tail_refcount, tail_tier, tail_encoding, tail_token_count, tail_gpu_slot) = {
-                    let m = &s.pages[&tail_pid];
+                    let m = s.pages.get(&tail_pid).ok_or(KvError::PageNotFound(tail_pid))?;
                     (m.refcount, m.tier, m.encoding, m.token_count, m.gpu_slot)
                 };
                 if tail_refcount > 1 {
-                    let mut ex = HashSet::new();
-                    ex.insert(tail_pid);
                     let new_tail_pid = if tail_tier == PageTier::GpuVram {
-                        s.ensure_gpu_slots(1, &ex)?;
-                        let src_gpu_slot = tail_gpu_slot.expect("GpuVram tail missing gpu_slot");
+                        s.ensure_gpu_slots(1, &exclude)?;
+                        let src_gpu_slot = tail_gpu_slot.ok_or_else(|| {
+                            KvError::Internal(format!("GpuVram tail {:?} missing gpu_slot", tail_pid))
+                        })?;
                         let dst_gpu_slot = s.gpu.clone_slot_d2d(src_gpu_slot)?;
-                        if s.config.external_gpu_arena {
-                            s.pending_gpu_copies.push((src_gpu_slot, dst_gpu_slot));
-                        }
                         let tail_meta = s.pages[&tail_pid].clone();
                         let pid = s.alloc_logical_page_id();
                         let tick = s.next_tick();
@@ -1476,7 +1657,8 @@ impl KvManager {
                                 content_hash: None,
                                 overlay_id,
                                 last_access: tick,
-                                pinned_hot,
+                                slot_pin_count: u32::from(pinned_hot),
+                                explicit_pin: false,
                                 byte_len: tail_meta.byte_len,
                                 checksum: tail_meta.checksum,
                                 gpu_slot: Some(dst_gpu_slot),
@@ -1494,17 +1676,22 @@ impl KvManager {
                             pinned_hot,
                             tail_encoding,
                             Some(&tail_bytes),
-                            &ex,
+                            &exclude,
                         )?;
                         s.pages.get_mut(&pid).unwrap().token_count = tail_token_count;
                         pid
                     };
                     let tick = s.next_tick();
+                    if pinned_hot {
+                        s.dec_slot_pin(tail_pid);
+                    }
                     s.dec_page_ref(tail_pid, tick)?;
                     *s.slots.get_mut(&slot_id).unwrap().pages.last_mut().unwrap() = new_tail_pid;
+                    exclude.remove(&tail_pid);
+                    exclude.insert(new_tail_pid);
                     s.telemetry.cow_splits += 1;
                 } else if tail_tier != PageTier::GpuVram {
-                    s.restore_page_to_gpu_internal(tail_pid, &HashSet::new())?;
+                    s.restore_page_to_gpu_internal(tail_pid, &exclude)?;
                 }
             }
         }
@@ -1514,32 +1701,74 @@ impl KvManager {
         let extra_needed = needed_pages.saturating_sub(current_pages);
         let mut reserved = Vec::with_capacity(extra_needed);
         for _ in 0..extra_needed {
-            let pid = s.alloc_gpu_page(
+            match s.alloc_gpu_page(
                 overlay_id,
-                pinned_hot,
+                false,
                 PageEncoding::Fp8Exact,
                 None,
-                &HashSet::new(),
-            )?;
-            reserved.push(pid);
+                &exclude,
+            ) {
+                Ok(pid) => {
+                    exclude.insert(pid);
+                    reserved.push(pid);
+                }
+                Err(err) => {
+                    for rpid in reserved {
+                        let tick = s.next_tick();
+                        let _ = s.dec_page_ref(rpid, tick);
+                    }
+                    s.sync_gauge_telemetry();
+                    return Err(err);
+                }
+            }
         }
 
-        let slot = &s.slots[&slot_id];
-        let mut gpu_page_ids = Vec::with_capacity(slot.pages.len() + reserved.len());
-        let mut encodings = Vec::with_capacity(slot.pages.len() + reserved.len());
-        for &pid in slot.pages.iter().chain(reserved.iter()) {
-            let meta = s.pages.get(&pid).ok_or(KvError::PageNotFound(pid))?;
-            if meta.tier != PageTier::GpuVram {
-                return Err(KvError::PageNotResidentOnGpu {
-                    page_id: pid,
-                    tier: meta.tier,
-                });
+        let build_table = (|| -> Result<(Vec<u32>, Vec<u8>)> {
+            let slot = s.slots.get(&slot_id).ok_or(KvError::SlotNotFound(slot_id))?;
+            let mut gpu_page_ids = Vec::with_capacity(slot.pages.len() + reserved.len());
+            let mut encodings = Vec::with_capacity(slot.pages.len() + reserved.len());
+            for &pid in slot.pages.iter().chain(reserved.iter()) {
+                let meta = s.pages.get(&pid).ok_or(KvError::PageNotFound(pid))?;
+                if meta.tier != PageTier::GpuVram {
+                    return Err(KvError::PageNotResidentOnGpu {
+                        page_id: pid,
+                        tier: meta.tier,
+                    });
+                }
+                let gslot = meta.gpu_slot.ok_or_else(|| {
+                    KvError::Internal(format!("GpuVram page {:?} missing gpu_slot", pid))
+                })?;
+                gpu_page_ids.push(gslot);
+                encodings.push(meta.encoding.to_cuda() as u8);
             }
-            gpu_page_ids.push(meta.gpu_slot.expect("GpuVram page missing gpu_slot"));
-            encodings.push(meta.encoding.to_cuda() as u8);
+            Ok((gpu_page_ids, encodings))
+        })();
+
+        match build_table {
+            Ok((gpu_page_ids, encodings)) => {
+                s.sync_gauge_telemetry();
+                Ok((reserved, gpu_page_ids, encodings))
+            }
+            Err(err) => {
+                for rpid in reserved {
+                    let tick = s.next_tick();
+                    let _ = s.dec_page_ref(rpid, tick);
+                }
+                s.sync_gauge_telemetry();
+                Err(err)
+            }
+        }
+    }
+
+    /// Releases all pages previously reserved by [`KvManager::begin_spec_verify`] when
+    /// GPU speculative verification fails or is aborted before commit.
+    pub fn abort_spec_verify(&self, reserved_pages: &[PageId]) {
+        let mut s = self.inner.write();
+        for &pid in reserved_pages {
+            let tick = s.next_tick();
+            let _ = s.dec_page_ref(pid, tick);
         }
         s.sync_gauge_telemetry();
-        Ok((reserved, gpu_page_ids, encodings))
     }
 
     /// Commits `accepted_tokens` after speculative verification, adopting the physical GPU pages
@@ -1551,115 +1780,188 @@ impl KvManager {
         reserved_pages: Vec<PageId>,
     ) -> Result<AppendResult> {
         let mut s = self.inner.write();
-        let page_tokens = s.config.page_tokens;
-        let (overlay_id, pinned_hot, micro_id) = {
-            let slot = s.slots.get(&slot_id).ok_or(KvError::SlotNotFound(slot_id))?;
-            (slot.overlay_id, slot.pinned_hot, slot.micro_state_id)
-        };
+        let mut res_iter = reserved_pages.into_iter().peekable();
 
-        let mut res_iter = reserved_pages.into_iter();
-        let mut allocated_pages = 0usize;
-        let mut completed_blocks_indexed = 0usize;
-
-        for &tok in accepted_tokens {
-            let cur_seq_len = s.slots[&slot_id].seq_len;
-            let pos_in_page = cur_seq_len % page_tokens;
-
-            let active_page_id = if pos_in_page == 0 {
-                let new_pid = if let Some(rpid) = res_iter.next() {
-                    rpid
-                } else {
-                    s.alloc_gpu_page(
-                        overlay_id,
-                        pinned_hot,
-                        PageEncoding::Fp8Exact,
-                        None,
-                        &HashSet::new(),
-                    )?
-                };
-                s.slots.get_mut(&slot_id).unwrap().pages.push(new_pid);
-                allocated_pages += 1;
-                new_pid
-            } else {
-                *s.slots[&slot_id].pages.last().unwrap()
+        let outcome: Result<AppendResult> = (|| {
+            let page_tokens = s.config.page_tokens;
+            let (overlay_id, pinned_hot, micro_id) = {
+                let slot = s.slots.get(&slot_id).ok_or(KvError::SlotNotFound(slot_id))?;
+                (slot.overlay_id, slot.pinned_hot, slot.micro_state_id)
             };
 
-            let tick = s.next_tick();
-            let gpu_slot = s.pages[&active_page_id]
-                .gpu_slot
-                .expect("active tail page must be on GPU");
-            let new_crc_opt =
-                s.gpu
-                    .stamp_simulated_token(gpu_slot, pos_in_page, page_tokens, tok, overlay_id)?;
+            let mut allocated_pages = 0usize;
+            let mut completed_blocks_indexed = 0usize;
 
-            {
-                let meta = s.pages.get_mut(&active_page_id).unwrap();
-                meta.token_count += 1;
-                meta.last_access = tick;
-                if let Some(crc) = new_crc_opt {
-                    meta.checksum = crc;
+            for &tok in accepted_tokens {
+                let cur_seq_len = s.slots[&slot_id].seq_len;
+                let pos_in_page = cur_seq_len % page_tokens;
+
+                let active_page_id = if pos_in_page == 0 {
+                    let new_pid = if let Some(&rpid) = res_iter.peek() {
+                        let meta = s.pages.get(&rpid).ok_or(KvError::PageNotFound(rpid))?;
+                        if meta.tier != PageTier::GpuVram {
+                            return Err(KvError::PageNotResidentOnGpu {
+                                page_id: rpid,
+                                tier: meta.tier,
+                            });
+                        }
+                        if meta.refcount != 1 || meta.radix_node.is_some() || meta.token_count != 0 {
+                            return Err(KvError::InvalidOperation(format!(
+                                "reserved page {:?} is not an exclusive empty page (refcount={}, radix={}, tokens={})",
+                                rpid,
+                                meta.refcount,
+                                meta.radix_node.is_some(),
+                                meta.token_count
+                            )));
+                        }
+                        let adopted = res_iter.next().unwrap();
+                        if pinned_hot {
+                            s.inc_slot_pin(adopted);
+                        }
+                        adopted
+                    } else {
+                        let exclude: HashSet<PageId> =
+                            s.slots[&slot_id].pages.iter().copied().collect();
+                        s.alloc_gpu_page(
+                            overlay_id,
+                            pinned_hot,
+                            PageEncoding::Fp8Exact,
+                            None,
+                            &exclude,
+                        )?
+                    };
+                    s.slots.get_mut(&slot_id).unwrap().pages.push(new_pid);
+                    allocated_pages += 1;
+                    new_pid
+                } else {
+                    let tail_pid = *s.slots[&slot_id].pages.last().ok_or_else(|| {
+                        KvError::Internal(format!(
+                            "slot {slot_id} missing tail page at seq_len={cur_seq_len}"
+                        ))
+                    })?;
+                    let meta = s.pages.get(&tail_pid).ok_or(KvError::PageNotFound(tail_pid))?;
+                    if meta.refcount > 1 || meta.radix_node.is_some() {
+                        return Err(KvError::InvalidOperation(format!(
+                            "cannot commit speculative tokens into shared/indexed tail page {:?} (refcount={})",
+                            tail_pid, meta.refcount
+                        )));
+                    }
+                    if meta.tier != PageTier::GpuVram {
+                        return Err(KvError::PageNotResidentOnGpu {
+                            page_id: tail_pid,
+                            tier: meta.tier,
+                        });
+                    }
+                    tail_pid
+                };
+
+                let tick = s.next_tick();
+                let gpu_slot = {
+                    let meta = s
+                        .pages
+                        .get(&active_page_id)
+                        .ok_or(KvError::PageNotFound(active_page_id))?;
+                    if meta.tier != PageTier::GpuVram {
+                        return Err(KvError::PageNotResidentOnGpu {
+                            page_id: active_page_id,
+                            tier: meta.tier,
+                        });
+                    }
+                    meta.gpu_slot.ok_or_else(|| {
+                        KvError::Internal(format!(
+                            "active tail page {:?} missing gpu_slot",
+                            active_page_id
+                        ))
+                    })?
+                };
+                let new_crc_opt =
+                    s.gpu
+                        .stamp_simulated_token(gpu_slot, pos_in_page, page_tokens, tok, overlay_id)?;
+
+                {
+                    let meta = s.pages.get_mut(&active_page_id).unwrap();
+                    meta.token_count += 1;
+                    meta.last_access = tick;
+                    if let Some(crc) = new_crc_opt {
+                        meta.checksum = crc;
+                    }
+                }
+
+                s.micro_states.advance_token(micro_id, cur_seq_len, tok)?;
+
+                let block_completed = {
+                    let slot = s.slots.get_mut(&slot_id).unwrap();
+                    slot.seq_len += 1;
+                    slot.tail_tokens.push(tok);
+                    slot.tail_tokens.len() == page_tokens
+                };
+
+                if block_completed {
+                    let (parent_hash, parent_radix, block_tokens) = {
+                        let slot = s.slots.get_mut(&slot_id).unwrap();
+                        let toks = std::mem::take(&mut slot.tail_tokens);
+                        (slot.last_full_block_hash, slot.last_full_radix_node, toks)
+                    };
+                    let block_hash = compute_block_hash(parent_hash, overlay_id, &block_tokens);
+                    s.pages.get_mut(&active_page_id).unwrap().content_hash = Some(block_hash);
+
+                    let new_radix_node = if s.config.external_gpu_arena {
+                        None
+                    } else {
+                        let active_refs = s.pages[&active_page_id].refcount;
+                        match s.radix.insert_block(
+                            parent_radix,
+                            overlay_id,
+                            block_hash,
+                            active_page_id,
+                            active_refs,
+                            tick,
+                        ) {
+                            RadixInsertOutcome::Inserted(nid) => {
+                                s.pages.get_mut(&active_page_id).unwrap().radix_node = Some(nid);
+                                completed_blocks_indexed += 1;
+                                Some(nid)
+                            }
+                            RadixInsertOutcome::AlreadyPresent { node_id, .. } => Some(node_id),
+                        }
+                    };
+
+                    let slot = s.slots.get_mut(&slot_id).unwrap();
+                    slot.last_full_block_hash = block_hash;
+                    slot.last_full_radix_node = new_radix_node;
                 }
             }
 
-            s.micro_states.advance_token(micro_id, cur_seq_len, tok)?;
+            let new_seq_len = s.slots[&slot_id].seq_len;
+            Ok(AppendResult {
+                new_seq_len,
+                allocated_pages,
+                cow_splits: 0,
+                completed_blocks_indexed,
+            })
+        })();
 
-            let block_completed = {
-                let slot = s.slots.get_mut(&slot_id).unwrap();
-                slot.seq_len += 1;
-                slot.tail_tokens.push(tok);
-                slot.tail_tokens.len() == page_tokens
-            };
-
-            if block_completed {
-                let (parent_hash, parent_radix, block_tokens) = {
-                    let slot = s.slots.get_mut(&slot_id).unwrap();
-                    let toks = std::mem::take(&mut slot.tail_tokens);
-                    (slot.last_full_block_hash, slot.last_full_radix_node, toks)
-                };
-                let block_hash = compute_block_hash(parent_hash, overlay_id, &block_tokens);
-                s.pages.get_mut(&active_page_id).unwrap().content_hash = Some(block_hash);
-
-                let new_radix_node = if s.config.external_gpu_arena {
-                    None
-                } else {
-                    let active_refs = s.pages[&active_page_id].refcount;
-                    match s.radix.insert_block(
-                        parent_radix,
-                        overlay_id,
-                        block_hash,
-                        active_page_id,
-                        active_refs,
-                        tick,
-                    ) {
-                        RadixInsertOutcome::Inserted(nid) => {
-                            s.pages.get_mut(&active_page_id).unwrap().radix_node = Some(nid);
-                            completed_blocks_indexed += 1;
-                            Some(nid)
-                        }
-                        RadixInsertOutcome::AlreadyPresent { node_id, .. } => Some(node_id),
-                    }
-                };
-
-                let slot = s.slots.get_mut(&slot_id).unwrap();
-                slot.last_full_block_hash = block_hash;
-                slot.last_full_radix_node = new_radix_node;
-            }
-        }
-
-        // Release any leftover reserved pages that were not consumed by accepted tokens!
+        // Always release any leftover reserved pages (whether commit succeeded or errored).
+        let mut cleanup_err = None;
         for unused_pid in res_iter {
             let tick = s.next_tick();
-            s.dec_page_ref(unused_pid, tick)?;
+            if let Err(err) = s.dec_page_ref(unused_pid, tick) {
+                if cleanup_err.is_none() {
+                    cleanup_err = Some(err);
+                }
+            }
         }
-
         s.sync_gauge_telemetry();
-        let new_seq_len = s.slots[&slot_id].seq_len;
-        Ok(AppendResult {
-            new_seq_len,
-            allocated_pages,
-            cow_splits: 0,
-            completed_blocks_indexed,
-        })
+
+        match outcome {
+            Ok(res) => {
+                if let Some(err) = cleanup_err {
+                    return Err(err);
+                }
+                Ok(res)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Captures an O(1) CoW snapshot of `slot_id` (refcount bump + micro-state clone).
@@ -1727,9 +2029,14 @@ impl KvManager {
             .ok_or(KvError::SnapshotNotFound(snapshot.snapshot_id))?
             .clone();
 
-        let (old_pages, old_seq_len, slot_micro_id) = {
+        let (old_pages, old_seq_len, slot_micro_id, pinned_hot) = {
             let slot = s.slots.get(&slot_id).ok_or(KvError::SlotNotFound(slot_id))?;
-            (slot.pages.clone(), slot.seq_len, slot.micro_state_id)
+            (
+                slot.pages.clone(),
+                slot.seq_len,
+                slot.micro_state_id,
+                slot.pinned_hot,
+            )
         };
 
         let tick = s.next_tick();
@@ -1738,8 +2045,14 @@ impl KvManager {
         // prefix pages never momentarily drop to refcount 0.
         for &pid in &rec.pages {
             s.inc_page_ref(pid, tick)?;
+            if pinned_hot {
+                s.inc_slot_pin(pid);
+            }
         }
         for pid in old_pages {
+            if pinned_hot {
+                s.dec_slot_pin(pid);
+            }
             s.dec_page_ref(pid, tick)?;
         }
 
@@ -1788,6 +2101,9 @@ impl KvManager {
         let tick = s.next_tick();
         for &pid in &parent.pages {
             s.inc_page_ref(pid, tick)?;
+            if parent.pinned_hot {
+                s.inc_slot_pin(pid);
+            }
         }
 
         s.next_slot_id += 1;
@@ -1904,7 +2220,7 @@ impl KvManager {
     pub fn clear_unreferenced_radix(&self) -> Result<usize> {
         let mut s = self.inner.write();
         let count = s.radix.unreferenced_len();
-        s.evict_radix_lru_internal(count, false, &HashSet::new())
+        s.evict_radix_lru_on_tier(count, None, &HashSet::new(), false)
     }
 
     /// Promotes `page_id` back to `PageTier::GpuVram` (`NVMe -> RAM -> GPU` or `RAM -> GPU`).
@@ -1987,23 +2303,28 @@ impl KvManager {
             .pages
             .get_mut(&page_id)
             .ok_or(KvError::PageNotFound(page_id))?;
-        meta.pinned_hot = pinned;
+        meta.explicit_pin = pinned;
         Ok(())
     }
 
     pub fn set_slot_pinned_hot(&self, slot_id: SlotId, pinned: bool) -> Result<()> {
         let mut s = self.inner.write();
-        let pages = {
+        let (changed, pages) = {
             let slot = s
                 .slots
                 .get_mut(&slot_id)
                 .ok_or(KvError::SlotNotFound(slot_id))?;
+            let changed = slot.pinned_hot != pinned;
             slot.pinned_hot = pinned;
-            slot.pages.clone()
+            (changed, slot.pages.clone())
         };
-        for pid in pages {
-            if let Some(meta) = s.pages.get_mut(&pid) {
-                meta.pinned_hot = pinned;
+        if changed {
+            for pid in pages {
+                if pinned {
+                    s.inc_slot_pin(pid);
+                } else {
+                    s.dec_slot_pin(pid);
+                }
             }
         }
         Ok(())
@@ -2014,7 +2335,8 @@ impl KvManager {
         self.inner.read().read_page_bytes(page_id)
     }
 
-    /// Writes a byte payload directly into `page_id` (must match current encoding byte length).
+    /// Writes a byte payload directly into `page_id` (must match current encoding byte length
+    /// and belong exclusively to a single unindexed page).
     pub fn write_page_payload(&self, page_id: PageId, data: &[u8]) -> Result<()> {
         let mut s = self.inner.write();
         let (expected_len, tier, encoding, gpu_slot, ram_slot, nvme_slab) = {
@@ -2022,6 +2344,14 @@ impl KvManager {
                 .pages
                 .get(&page_id)
                 .ok_or(KvError::PageNotFound(page_id))?;
+            if meta.refcount > 1 || meta.radix_node.is_some() {
+                return Err(KvError::InvalidOperation(format!(
+                    "cannot mutate shared or radix-indexed page {:?} in place (refcount={}, radix={})",
+                    page_id,
+                    meta.refcount,
+                    meta.radix_node.is_some()
+                )));
+            }
             (
                 meta.byte_len,
                 meta.tier,
@@ -2089,8 +2419,9 @@ impl KvManager {
         let s = self.inner.read();
         s.radix.verify_invariants()?;
 
-        // 1. Recompute exact page refcounts across all slots and snapshots.
+        // 1. Recompute exact page refcounts and slot pin counts across all slots and snapshots.
         let mut expected_refs: HashMap<PageId, u32> = HashMap::new();
+        let mut expected_slot_pins: HashMap<PageId, u32> = HashMap::new();
         for (&sid, slot) in &s.slots {
             if slot.slot_id != sid {
                 return Err(format!("slot id mismatch: {sid} vs {}", slot.slot_id));
@@ -2113,6 +2444,9 @@ impl KvManager {
             }
             for &pid in &slot.pages {
                 *expected_refs.entry(pid).or_insert(0) += 1;
+                if slot.pinned_hot {
+                    *expected_slot_pins.entry(pid).or_insert(0) += 1;
+                }
             }
         }
         for (&snap_id, rec) in &s.snapshots {
@@ -2141,6 +2475,13 @@ impl KvManager {
                 return Err(format!(
                     "refcount drift on {:?}: stored={}, expected={}",
                     pid, meta.refcount, exp_ref
+                ));
+            }
+            let exp_pins = expected_slot_pins.get(&pid).copied().unwrap_or(0);
+            if meta.slot_pin_count != exp_pins {
+                return Err(format!(
+                    "slot_pin_count drift on {:?}: stored={}, expected={}",
+                    pid, meta.slot_pin_count, exp_pins
                 ));
             }
             if meta.refcount == 0 && meta.radix_node.is_none() {
@@ -2935,7 +3276,7 @@ mod tests {
         assert!(kv.ram_is_pinned());
 
         let s = kv.alloc_slot(0).unwrap();
-        kv.append_tokens(s.slot_id, &(0..16).collect::<Vec<_>>()).unwrap();
+        kv.append_tokens(s.slot_id, &(0..15).collect::<Vec<_>>()).unwrap();
         let pid = kv.slot_pages(s.slot_id).unwrap()[0];
 
         let payload: Vec<u8> = (0..2048).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
@@ -3015,6 +3356,130 @@ mod tests {
         kv.clear_unreferenced_radix().unwrap();
         kv.verify_invariants().unwrap();
         assert_eq!(kv.telemetry().active_slots, 0);
+        assert_eq!(kv.telemetry().total_allocated_pages, 0);
+    }
+
+    #[test]
+    fn ram_radix_leaf_eviction_avoids_deadlock_without_nvme() {
+        // 2 GPU pages, 2 RAM pages, NO NVMe tier.
+        let cfg = compact_test_config(2, 2, 0, 6, 1, "ram_leaf_no_nvme");
+        let kv = KvManager::new(cfg).unwrap();
+
+        // Fill 2 full pages on GPU, spill both to RAM, then free slot -> 2 unreferenced radix pages on RAM.
+        let s1 = kv.alloc_slot(0).unwrap();
+        kv.append_tokens(s1.slot_id, &(1..=32).collect::<Vec<_>>()).unwrap();
+        assert_eq!(kv.evict_cold_pages(2).unwrap(), 2);
+        assert_eq!(kv.telemetry().ram_pages, 2);
+        kv.free_slot(s1.slot_id).unwrap();
+
+        // Allocate a new active slot needing 3 pages (exceeds GPU=2, must spill to RAM).
+        // Previously deadlocked with OutOfNvmeSlabs because RAM was full of unreferenced radix leaves!
+        let s2 = kv.alloc_slot(1).unwrap();
+        kv.append_tokens(s2.slot_id, &(100..148).collect::<Vec<_>>()).unwrap();
+        assert_eq!(kv.slot_seq_len(s2.slot_id).unwrap(), 48);
+        kv.verify_invariants().unwrap();
+
+        kv.free_slot(s2.slot_id).unwrap();
+        kv.clear_unreferenced_radix().unwrap();
+        kv.verify_invariants().unwrap();
+        assert_eq!(kv.telemetry().total_allocated_pages, 0);
+    }
+
+    #[test]
+    fn external_meta_rejects_spilling_and_drains_cow_copies_once() {
+        let mut cfg = compact_test_config(3, 4, 0, 6, 1, "ext_no_spill");
+        cfg.external_gpu_arena = true;
+        let kv = KvManager::new(cfg).unwrap();
+        assert!(kv.is_external_meta());
+
+        let s1 = kv.alloc_slot(0).unwrap();
+        kv.append_tokens(s1.slot_id, &(0..20).collect::<Vec<_>>()).unwrap(); // 2 pages
+        let s2 = kv.fork_slot(s1.slot_id).unwrap();
+
+        // CoW split consumes the 3rd GPU page and queues exactly one D2D copy.
+        kv.append_tokens(s2.slot_id, &[999]).unwrap();
+        let copies = kv.drain_pending_gpu_copies();
+        assert_eq!(copies.len(), 1);
+        assert!(kv.drain_pending_gpu_copies().is_empty());
+
+        // Attempting to spill or allocate a 4th page must fail with OutOfGpuPages, NOT spill zeros to RAM.
+        assert!(matches!(
+            kv.evict_cold_pages(1),
+            Err(KvError::OutOfGpuPages { .. })
+        ));
+        assert_eq!(kv.telemetry().ram_pages, 0);
+
+        kv.free_slot(s2.slot_id).unwrap();
+        kv.free_slot(s1.slot_id).unwrap();
+        kv.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn shared_page_slot_pin_refcounting_and_partial_compact_rejected() {
+        let cfg = compact_test_config(4, 4, 0, 6, 1, "pin_refcount");
+        let kv = KvManager::new(cfg).unwrap();
+
+        let s1 = kv.alloc_slot(0).unwrap();
+        kv.append_tokens(s1.slot_id, &(0..20).collect::<Vec<_>>()).unwrap();
+        let pages = kv.slot_pages(s1.slot_id).unwrap();
+
+        // Compacting partial tail page (4/16 tokens) must be rejected.
+        assert!(matches!(
+            kv.compact_page(pages[1], PageEncoding::LoopResidualInt2),
+            Err(KvError::InvalidOperation(_))
+        ));
+        // Overwriting radix-indexed full page must be rejected.
+        let zeros = vec![0u8; 2048];
+        assert!(matches!(
+            kv.write_page_payload(pages[0], &zeros),
+            Err(KvError::InvalidOperation(_))
+        ));
+
+        // Pin s1, fork s2 (both pinned -> slot_pin_count == 2), then unpin s1 -> still pinned by s2!
+        kv.set_slot_pinned_hot(s1.slot_id, true).unwrap();
+        let s2 = kv.fork_slot(s1.slot_id).unwrap();
+        assert_eq!(kv.page_meta(pages[0]).unwrap().slot_pin_count, 2);
+
+        kv.set_slot_pinned_hot(s1.slot_id, false).unwrap();
+        assert_eq!(kv.page_meta(pages[0]).unwrap().slot_pin_count, 1);
+        assert!(kv.page_meta(pages[0]).unwrap().is_pinned_hot());
+        assert_eq!(kv.evict_cold_pages(4).unwrap(), 0);
+
+        // Unpin s2 -> now slot_pin_count == 0 and pages can spill!
+        kv.set_slot_pinned_hot(s2.slot_id, false).unwrap();
+        assert_eq!(kv.page_meta(pages[0]).unwrap().slot_pin_count, 0);
+        assert!(kv.evict_cold_pages(1).unwrap() == 1);
+
+        kv.free_slot(s2.slot_id).unwrap();
+        kv.free_slot(s1.slot_id).unwrap();
+        kv.clear_unreferenced_radix().unwrap();
+        kv.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn spec_verify_abort_and_error_paths_release_reserved_pages() {
+        let cfg = compact_test_config(4, 2, 0, 6, 1, "spec_abort");
+        let kv = KvManager::new(cfg).unwrap();
+
+        let s = kv.alloc_slot(0).unwrap();
+        kv.append_tokens(s.slot_id, &(0..14).collect::<Vec<_>>()).unwrap();
+
+        // Reserve 1 extra page and abort -> zero leaked pages.
+        let (reserved, _, _) = kv.begin_spec_verify(s.slot_id, 8).unwrap();
+        assert_eq!(reserved.len(), 1);
+        kv.abort_spec_verify(&reserved);
+        kv.verify_invariants().unwrap();
+        assert_eq!(kv.telemetry().total_allocated_pages, 1);
+
+        // Commit against a bad slot ID must still release reserved pages!
+        let (reserved2, _, _) = kv.begin_spec_verify(s.slot_id, 8).unwrap();
+        assert!(kv.commit_spec_verify(999999, &[1, 2], reserved2).is_err());
+        kv.verify_invariants().unwrap();
+        assert_eq!(kv.telemetry().total_allocated_pages, 1);
+
+        kv.free_slot(s.slot_id).unwrap();
+        kv.clear_unreferenced_radix().unwrap();
+        kv.verify_invariants().unwrap();
         assert_eq!(kv.telemetry().total_allocated_pages, 0);
     }
 }

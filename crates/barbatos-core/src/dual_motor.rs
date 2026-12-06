@@ -53,6 +53,8 @@ pub struct ThreePoolTokenBudget {
     pub max_inter_motor_tokens: usize,
     pub caller_reasoning_used: usize,
     pub inter_motor_used: usize,
+    #[serde(default)]
+    pub reserved_inter_motor: usize,
     pub answer_tokens_used: usize,
 }
 
@@ -66,6 +68,7 @@ impl ThreePoolTokenBudget {
             max_inter_motor_tokens: inter_cap,
             caller_reasoning_used: 0,
             inter_motor_used: 0,
+            reserved_inter_motor: 0,
             answer_tokens_used: 0,
         }
     }
@@ -73,31 +76,59 @@ impl ThreePoolTokenBudget {
     /// Maximum tokens still grantable to an inter-motor call without touching `guaranteed_answer_floor`.
     pub fn remaining_inter_motor_budget(&self) -> usize {
         let non_answer_cap = self.total_max_tokens.saturating_sub(self.guaranteed_answer_floor);
-        let non_answer_used = self.caller_reasoning_used + self.inter_motor_used;
+        let non_answer_used = self
+            .caller_reasoning_used
+            .saturating_add(self.inter_motor_used)
+            .saturating_add(self.reserved_inter_motor);
         let room_total = non_answer_cap.saturating_sub(non_answer_used);
-        let room_pool = self.max_inter_motor_tokens.saturating_sub(self.inter_motor_used);
+        let room_pool = self
+            .max_inter_motor_tokens
+            .saturating_sub(self.inter_motor_used.saturating_add(self.reserved_inter_motor));
         room_total.min(room_pool)
     }
 
     /// Reserve up to `requested` tokens for an inter-motor call; returns granted cap (0 if exhausted).
+    /// Accounts for the reservation immediately in `reserved_inter_motor` so overlapping grants
+    /// cannot over-commit past `max_inter_motor_tokens` or `guaranteed_answer_floor`.
     pub fn grant_inter_motor(&mut self, requested: usize) -> usize {
-        requested.min(self.remaining_inter_motor_budget())
+        let granted = requested.min(self.remaining_inter_motor_budget());
+        self.reserved_inter_motor = self.reserved_inter_motor.saturating_add(granted);
+        granted
     }
 
     pub fn record_inter_motor(&mut self, tokens: usize) {
-        self.inter_motor_used += tokens;
+        self.reserved_inter_motor = self.reserved_inter_motor.saturating_sub(tokens);
+        self.inter_motor_used = self.inter_motor_used.saturating_add(tokens);
+    }
+
+    /// Settle a previously granted inter-motor call by releasing `granted` from `reserved_inter_motor`
+    /// and recording actual `used` tokens.
+    pub fn settle_inter_motor(&mut self, granted: usize, used: usize) {
+        self.reserved_inter_motor = self.reserved_inter_motor.saturating_sub(granted);
+        self.inter_motor_used = self.inter_motor_used.saturating_add(used);
     }
 
     pub fn record_caller_reasoning(&mut self, tokens: usize) {
-        self.caller_reasoning_used += tokens;
+        let non_answer_cap = self.total_max_tokens.saturating_sub(self.guaranteed_answer_floor);
+        let max_reasoning = non_answer_cap
+            .saturating_sub(self.inter_motor_used)
+            .saturating_sub(self.reserved_inter_motor);
+        self.caller_reasoning_used = self
+            .caller_reasoning_used
+            .saturating_add(tokens)
+            .min(max_reasoning.max(self.caller_reasoning_used));
     }
 
     pub fn record_answer(&mut self, tokens: usize) {
-        self.answer_tokens_used += tokens;
+        self.answer_tokens_used = self.answer_tokens_used.saturating_add(tokens);
     }
 
     pub fn remaining_answer_budget(&self) -> usize {
-        let used = self.caller_reasoning_used + self.inter_motor_used + self.answer_tokens_used;
+        let used = self
+            .caller_reasoning_used
+            .saturating_add(self.inter_motor_used)
+            .saturating_add(self.reserved_inter_motor)
+            .saturating_add(self.answer_tokens_used);
         self.total_max_tokens
             .saturating_sub(used)
             .max(self.guaranteed_answer_floor.saturating_sub(self.answer_tokens_used))
@@ -222,6 +253,64 @@ impl DualMotorCoordinator {
         })
     }
 
+    /// Synchronously acquire a deadlock-free depth-1 callee permit on `caller.peer()` for blocking
+    /// inter-motor call sites (such as `eval_topk_sync`).
+    pub fn acquire_callee_blocking(
+        &self,
+        caller: MotorId,
+        caller_depth: u8,
+    ) -> Result<DecodePauseGuard> {
+        if caller_depth >= 1 {
+            bail!("inter-motor call rejected: depth {caller_depth} violates bipartite depth-1 DAG");
+        }
+        let callee = caller.peer();
+        let sem = match callee {
+            MotorId::Inkling => Arc::clone(&self.callee_sem_a),
+            MotorId::Qwen4 => Arc::clone(&self.callee_sem_b),
+        };
+        let permit = match sem.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(tokio::sync::TryAcquireError::Closed) => bail!("callee semaphore closed"),
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                        tokio::task::block_in_place(|| handle.block_on(sem.acquire_owned()))?
+                    } else {
+                        loop {
+                            match sem.clone().try_acquire_owned() {
+                                Ok(p) => break p,
+                                Err(tokio::sync::TryAcquireError::NoPermits) => {
+                                    std::thread::sleep(std::time::Duration::from_millis(1));
+                                }
+                                Err(tokio::sync::TryAcquireError::Closed) => {
+                                    bail!("callee semaphore closed");
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    loop {
+                        match sem.clone().try_acquire_owned() {
+                            Ok(p) => break p,
+                            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            Err(tokio::sync::TryAcquireError::Closed) => {
+                                bail!("callee semaphore closed");
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        Ok(DecodePauseGuard {
+            caller,
+            callee,
+            call_depth: caller_depth,
+            _callee_permit: permit,
+        })
+    }
+
     /// Run one EVOI step for the driver motor.
     pub fn evaluate_evoi(
         &self,
@@ -325,6 +414,58 @@ struct Qwen4BatchReq {
 
 unsafe impl Send for Qwen4BatchReq {}
 
+/// RAII guard for a popped batch of `Qwen4BatchReq`: if the leader unwinds/panics before
+/// delivering replies, every remaining follower is immediately woken with an error instead
+/// of deadlocking indefinitely on its condvar.
+struct BatchReplyGuard(Vec<Qwen4BatchReq>);
+
+impl Drop for BatchReplyGuard {
+    fn drop(&mut self) {
+        for req in self.0.drain(..) {
+            let mut r = req.reply.0.lock().unwrap_or_else(|e| e.into_inner());
+            if r.is_none() {
+                *r = Some(Err("qwen4 batch leader panicked".to_string()));
+            }
+            req.reply.1.notify_one();
+        }
+    }
+}
+
+/// Incrementally decode UTF-8 bytes from `buf` into `out`.
+/// Valid prefixes are emitted immediately; invalid byte sequences (`error_len().is_some()`)
+/// emit `'\u{FFFD}'` and drain the invalid bytes so the stream never permanently stalls;
+/// incomplete trailing multi-byte sequences (`error_len().is_none()`) remain buffered for
+/// subsequent tokens. Returns `true` if any bytes were appended to `out`.
+fn decode_utf8_incremental(buf: &mut Vec<u8>, out: &mut String) -> bool {
+    let before = out.len();
+    while !buf.is_empty() {
+        match std::str::from_utf8(buf) {
+            Ok(s) => {
+                out.push_str(s);
+                buf.clear();
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    let s = std::str::from_utf8(&buf[..valid]).unwrap();
+                    out.push_str(s);
+                }
+                if let Some(bad_len) = e.error_len() {
+                    out.push('\u{FFFD}');
+                    buf.drain(..valid + bad_len);
+                } else {
+                    if valid > 0 {
+                        buf.drain(..valid);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    out.len() > before
+}
+
 struct Qwen4BatchQueue {
     leader_active: bool,
     queue: std::collections::VecDeque<Qwen4BatchReq>,
@@ -413,11 +554,16 @@ impl Qwen4PeerRuntime {
         }
         let exec = Qwen4Executor::new_with_max_passes(weights, max_passes)?;
         let init_passes = exec.loop_cfg.passes.clamp(1, max_passes);
+        // Match `ext_slots_b` and `callee_slots_b` to actual physical slots:
+        // when `n_slots >= 2`, slots `0..n_slots-1` serve chat lanes and the single dedicated tail
+        // slot `slots[n_slots - 1]` serves inter-motor callee calls (`callee_slots_b = 1`).
+        let ext_slots_b = if n_slots <= 1 { 1 } else { n_slots - 1 };
+        let callee_slots_b = 1;
         let coordinator = Arc::new(DualMotorCoordinator::new(
             10,
             2,
-            4,
-            2,
+            ext_slots_b,
+            callee_slots_b,
             ink_sha256.clone(),
             qwen_sha.clone(),
             journal_path,
@@ -532,11 +678,13 @@ impl Qwen4PeerRuntime {
             struct LeaderGuard<'a>(&'a Qwen4PeerRuntime);
             impl Drop for LeaderGuard<'_> {
                 fn drop(&mut self) {
-                    let mut st = self.0.batch_q.lock().unwrap();
+                    let mut st = self.0.batch_q.lock().unwrap_or_else(|e| e.into_inner());
                     st.leader_active = false;
                     while let Some(rem) = st.queue.pop_front() {
-                        let mut r = rem.reply.0.lock().unwrap();
-                        *r = Some(Err("qwen4 batch leader aborted".to_string()));
+                        let mut r = rem.reply.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if r.is_none() {
+                            *r = Some(Err("qwen4 batch leader aborted".to_string()));
+                        }
                         rem.reply.1.notify_one();
                     }
                 }
@@ -603,10 +751,15 @@ impl Qwen4PeerRuntime {
                     b
                 };
 
-                let key_passes = batch[0].passes_override;
-                let b_len = batch.len();
-                let toks: Vec<u32> = batch.iter().map(|r| r.token).collect();
-                let samplings: Vec<Qwen4SamplingParams> = batch.iter().map(|r| r.sampling).collect();
+                // RAII guard ensures that if the leader panics while executing the popped `batch`,
+                // every unfulfilled follower is immediately woken with an error instead of deadlocking.
+                let mut batch_guard = BatchReplyGuard(batch);
+
+                let key_passes = batch_guard.0[0].passes_override;
+                let b_len = batch_guard.0.len();
+                let toks: Vec<u32> = batch_guard.0.iter().map(|r| r.token).collect();
+                let samplings: Vec<Qwen4SamplingParams> =
+                    batch_guard.0.iter().map(|r| r.sampling).collect();
                 // Adaptive B -> K policy keeping total verify rows inside the `rows <= 8` Blackwell sweet spot:
                 //   B=1 -> K=8 (7 drafts), B=2 -> K=4 (3 drafts -> 8 rows), B=3 -> K=2 (1 draft -> 6 rows),
                 //   B>=4 -> K=1 (4..6 rows, zero draft/tap-commit overhead -> peak C=4..6 throughput!).
@@ -624,7 +777,8 @@ impl Qwen4PeerRuntime {
                     3 => env_d_override.unwrap_or(1),
                     _ => env_d_override.unwrap_or(0),
                 };
-                let min_drafts = batch
+                let min_drafts = batch_guard
+                    .0
                     .iter()
                     .map(|r| r.max_drafts)
                     .min()
@@ -638,11 +792,13 @@ impl Qwen4PeerRuntime {
                     }
                     // Safety: each request exclusively owns its distinct `slots[slot_idx]` mutex
                     // and history slice, and blocks synchronously on `reply` until we notify below.
-                    let mut slot_refs: Vec<&mut Qwen4SlotStateGpu> = batch
+                    let mut slot_refs: Vec<&mut Qwen4SlotStateGpu> = batch_guard
+                        .0
                         .iter()
                         .map(|r| unsafe { &mut *r.slot_ptr })
                         .collect();
-                    let histories: Vec<&[u32]> = batch
+                    let histories: Vec<&[u32]> = batch_guard
+                        .0
                         .iter()
                         .map(|r| unsafe { std::slice::from_raw_parts(r.history_ptr, r.history_len) })
                         .collect();
@@ -654,11 +810,11 @@ impl Qwen4PeerRuntime {
                             &samplings,
                             min_drafts,
                         )
-                    } else if b_len == 1 && batch[0].max_drafts >= 1 && exec.dflash2.is_some() {
+                    } else if b_len == 1 && batch_guard.0[0].max_drafts >= 1 && exec.dflash2.is_some() {
                         exec.speculative_step_sampled(
                             slot_refs[0],
                             toks[0],
-                            batch[0].max_drafts.min(crate::QDF2_MAX_DRAFTS),
+                            batch_guard.0[0].max_drafts.min(crate::QDF2_MAX_DRAFTS),
                             samplings[0],
                             histories[0],
                         )
@@ -693,21 +849,26 @@ impl Qwen4PeerRuntime {
                 }
                 match step_res {
                     Ok(out_res) => {
-                        for (req, res) in batch.into_iter().zip(out_res.into_iter()) {
-                            let mut r = req.reply.0.lock().unwrap();
-                            *r = Some(Ok(res));
+                        let mut out_iter = out_res.into_iter();
+                        for req in batch_guard.0.drain(..) {
+                            let mut r = req.reply.0.lock().unwrap_or_else(|e| e.into_inner());
+                            *r = Some(match out_iter.next() {
+                                Some(res) => Ok(res),
+                                None => Err("qwen4 batch executor returned fewer results than requests".to_string()),
+                            });
                             req.reply.1.notify_one();
                         }
                     }
                     Err(e) => {
                         let msg = format!("{e:#}");
-                        for req in batch {
-                            let mut r = req.reply.0.lock().unwrap();
+                        for req in batch_guard.0.drain(..) {
+                            let mut r = req.reply.0.lock().unwrap_or_else(|e| e.into_inner());
                             *r = Some(Err(msg.clone()));
                             req.reply.1.notify_one();
                         }
                     }
                 }
+                drop(batch_guard);
                 let mut st = self.batch_q.lock().unwrap();
                 if st.queue.is_empty() {
                     st.leader_active = false;
@@ -717,9 +878,9 @@ impl Qwen4PeerRuntime {
         }
 
         let (lk, cv) = &*reply;
-        let mut r = lk.lock().unwrap();
+        let mut r = lk.lock().unwrap_or_else(|e| e.into_inner());
         while r.is_none() {
-            r = cv.wait(r).unwrap();
+            r = cv.wait(r).unwrap_or_else(|e| e.into_inner());
         }
         r.take().unwrap().map_err(|e| anyhow::anyhow!(e))
     }
@@ -1067,11 +1228,14 @@ impl Qwen4PeerRuntime {
             .collect();
 
         // Build prompt messages with Qwen4's native `<tools>...</tools>` specification injected.
+        // Restrict detection strictly to `role == "system"` so user text mentioning `<tool_call>`
+        // cannot disable system tool injection.
         let caller_has_tools_in_prompt = messages.iter().any(|m| {
-            m.content
-                .as_deref()
-                .map(|c| c.contains("<tools>") || c.contains("<tool_call>"))
-                .unwrap_or(false)
+            m.role == "system"
+                && m.content
+                    .as_deref()
+                    .map(|c| c.contains("<tools>") || c.contains("<tool_call>"))
+                    .unwrap_or(false)
         });
         let mut eff_msgs = messages.to_vec();
         let tools_block_opt: Option<String> = if !tools.is_empty() && !caller_has_tools_in_prompt {
@@ -1292,15 +1456,8 @@ impl Qwen4PeerRuntime {
 
             // O(1) amortized incremental UTF-8 decode + `<think>` / `</think>` + `<tool_call>` / `</tool_call>` parser
             ps.utf8_buf.extend_from_slice(self.tokenizer.token_bytes(tok));
-            let valid_len = match std::str::from_utf8(&ps.utf8_buf) {
-                Ok(_) => ps.utf8_buf.len(),
-                Err(e) => e.valid_up_to(),
-            };
             let mut executed_tir: Option<String> = None;
-            if valid_len > 0 {
-                let piece = std::str::from_utf8(&ps.utf8_buf[..valid_len]).unwrap_or("");
-                ps.tag_buf.push_str(piece);
-                ps.utf8_buf.drain(..valid_len);
+            if decode_utf8_incremental(&mut ps.utf8_buf, &mut ps.tag_buf) {
 
                 loop {
                     if ps.in_tool_call {
@@ -1456,9 +1613,9 @@ impl Qwen4PeerRuntime {
                     if let Some(p) = passes_override {
                         exec.loop_cfg.passes = p.clamp(1, self.max_passes);
                     }
-                    let summary = exec.forward_tokens_topk(&mut slot, &delta_ids, 8, false)?;
+                    let tok_next = exec.forward_tokens_sampled(&mut slot, &delta_ids, sampling)?;
                     exec.loop_cfg.passes = orig_passes;
-                    summary.token_ids.first().copied().unwrap_or(self.tokenizer.eos_token_id)
+                    tok_next
                 };
                 ps.in_think = reasoning_effort != "none";
                 ps.utf8_buf.clear();
@@ -1473,7 +1630,13 @@ impl Qwen4PeerRuntime {
             let mut allow_mid_tir_rollback = true;
             let spec_res = if use_c_batch {
                 allow_mid_tir_rollback = false;
-                let max_d = if spec_allowed && !ps.in_tool_call && remaining >= 2 {
+                // Disable multi-lane speculative drafting whenever in-loop TIR is active so
+                // multi-lane batching can never commit post-`</tool_call>` tokens without rollback.
+                let max_d = if spec_allowed
+                    && !ps.in_tool_call
+                    && !(parse_tool_calls && enable_tir)
+                    && remaining >= 2
+                {
                     (remaining - 1).min(crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_K - 1)
                 } else {
                     0
@@ -1548,9 +1711,10 @@ impl Qwen4PeerRuntime {
                                     &res.verified_block[..keep_len],
                                 )?;
                             }
-                            let summary = exec.forward_tokens_topk(&mut slot, &delta_ids, 8, false)?;
+                            let tok_next =
+                                exec.forward_tokens_sampled(&mut slot, &delta_ids, sampling)?;
                             exec.loop_cfg.passes = orig_passes;
-                            summary.token_ids.first().copied().unwrap_or(self.tokenizer.eos_token_id)
+                            tok_next
                         };
                         ps.in_think = reasoning_effort != "none";
                         ps.utf8_buf.clear();
@@ -1561,7 +1725,17 @@ impl Qwen4PeerRuntime {
             }
         }
         drop(emit_and_parse);
-        if !ps.tag_buf.is_empty() && !ps.in_tool_call {
+        if !ps.utf8_buf.is_empty() {
+            ps.tag_buf.push_str(&String::from_utf8_lossy(&ps.utf8_buf));
+            ps.utf8_buf.clear();
+        }
+        if ps.in_tool_call {
+            // Flush unclosed `<tool_call>` buffer at EOS / max_tokens instead of silently dropping it.
+            let mut unclosed = String::from("<tool_call>");
+            unclosed.push_str(&ps.tool_call_buf);
+            unclosed.push_str(&ps.tag_buf);
+            on_delta(&unclosed, ps.in_think);
+        } else if !ps.tag_buf.is_empty() {
             on_delta(&ps.tag_buf, ps.in_think);
         }
         let elapsed = t_dec.elapsed().as_secs_f64().max(1e-6);
@@ -1578,7 +1752,8 @@ impl Qwen4PeerRuntime {
     }
 
     /// Evaluate next-token GPU Top-K ($K \le 64$) + entropy + optional hidden state on Motor B
-    /// for EVOI Byte-Trie KL-Barycenter fusion! Uses dedicated tail slot `slots.len() - 1`.
+    /// for EVOI Byte-Trie KL-Barycenter fusion! Acquires the bipartite callee permit and uses
+    /// dedicated tail slot `slots[slots.len() - 1]` (or slot `0` when `slots.len() == 1`).
     pub fn eval_topk_sync(
         &self,
         tokens: &[u32],
@@ -1586,6 +1761,10 @@ impl Qwen4PeerRuntime {
         k: usize,
         capture_hidden: bool,
     ) -> Result<TopKLogitSummary> {
+        if self.slots.is_empty() {
+            bail!("Qwen4PeerRuntime has no allocated slots");
+        }
+        let _callee_guard = self.coordinator.acquire_callee_blocking(MotorId::Inkling, 0)?;
         let bary_idx = self.slots.len() - 1;
         let mut slot = self.slots[bary_idx].lock();
         let mut exec = self.exec.lock();
@@ -1602,7 +1781,31 @@ impl Qwen4PeerRuntime {
         budget_tokens: usize,
         is_delegate: bool,
     ) -> Result<String> {
-        let _guard = self.coordinator.pause_for_peer_call(MotorId::Inkling, 0).await?;
+        self.handle_peer_call_with_depth(query, budget_tokens, is_delegate, 0)
+            .await
+    }
+
+    /// Service a depth-checked `motor_consult` or `motor_delegate` call from Motor A.
+    /// Rejects any nested call (`caller_depth >= 1`) to guarantee bipartite depth-1 DAG acyclicity.
+    pub async fn handle_peer_call_with_depth(
+        self: &Arc<Self>,
+        query: &str,
+        budget_tokens: usize,
+        is_delegate: bool,
+        caller_depth: u8,
+    ) -> Result<String> {
+        if caller_depth >= 1 {
+            bail!(
+                "inter-motor peer call rejected: caller_depth={caller_depth} violates bipartite depth-1 DAG"
+            );
+        }
+        if self.slots.is_empty() {
+            bail!("Qwen4PeerRuntime has no allocated slots");
+        }
+        let _guard = self
+            .coordinator
+            .pause_for_peer_call(MotorId::Inkling, caller_depth)
+            .await?;
         let peer = Arc::clone(self);
         let q = query.to_string();
         let passes = None; // Use active executor loop depth (T=3 when v4 adapter attached, else T=2)
@@ -1627,8 +1830,8 @@ impl Qwen4PeerRuntime {
                 },
             ];
             // Route inter-motor `motor_consult`/`motor_delegate` onto the dedicated tail slot
-            // (`slots[n - 1]`) so `barbatos` peer calls NEVER evict any of the 4 warm Qwen4 chat lanes!
-            let peer_slot = Some(peer.slots.len() - 1);
+            // (`slots[n - 1]`, or slot `0` when `n == 1`) so peer calls NEVER evict warm Qwen4 chat lanes!
+            let peer_slot = Some(peer.slots.len().saturating_sub(1));
             let mut full = String::new();
             peer.generate_chat_with_tools_inner(
                 &msgs,
@@ -1708,6 +1911,82 @@ mod tests {
         assert_eq!(n2, "ctx_grep");
         let r2 = engine.execute_blocking(&n2, &a2);
         assert!(r2.ok && r2.output.contains("target=42"));
+    }
+
+    #[test]
+    fn incremental_utf8_decoder_recovers_after_invalid_byte_0xff_and_handles_split_multibyte() {
+        let mut buf = Vec::new();
+        let mut out = String::new();
+
+        // Invalid byte 0xFF followed by valid ASCII "hello" must emit U+FFFD + "hello" without stalling!
+        buf.extend_from_slice(&[0xFF, b'h', b'e', b'l', b'l', b'o']);
+        assert!(decode_utf8_incremental(&mut buf, &mut out));
+        assert_eq!(out, "\u{FFFD}hello");
+        assert!(buf.is_empty());
+
+        // Split 4-byte emoji across two chunks must buffer the incomplete prefix and decode cleanly on completion.
+        let emoji = "😀".as_bytes();
+        out.clear();
+        buf.extend_from_slice(&emoji[..2]);
+        assert!(!decode_utf8_incremental(&mut buf, &mut out));
+        assert!(out.is_empty());
+        assert_eq!(buf.len(), 2);
+
+        buf.extend_from_slice(&emoji[2..]);
+        assert!(decode_utf8_incremental(&mut buf, &mut out));
+        assert_eq!(out, "😀");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn three_pool_budget_reserves_inter_motor_grants_and_caps_caller_reasoning() {
+        let mut b = ThreePoolTokenBudget::new(1024, 256, 512);
+        // Overlapping grants must reserve budget immediately so they cannot double-allocate!
+        assert_eq!(b.grant_inter_motor(300), 300);
+        assert_eq!(b.reserved_inter_motor, 300);
+        assert_eq!(b.grant_inter_motor(300), 212); // max_inter_motor_tokens = 512 -> only 212 left
+        assert_eq!(b.reserved_inter_motor, 512);
+        assert_eq!(b.grant_inter_motor(50), 0);
+
+        // Settle first grant with lower actual usage -> unused tokens return to pool
+        b.settle_inter_motor(300, 100);
+        assert_eq!(b.reserved_inter_motor, 212);
+        assert_eq!(b.inter_motor_used, 100);
+        assert_eq!(b.remaining_inter_motor_budget(), 200);
+
+        // Caller reasoning must respect total_max_tokens & guaranteed_answer_floor
+        b.record_caller_reasoning(10_000);
+        assert!(
+            b.caller_reasoning_used + b.inter_motor_used + b.reserved_inter_motor + b.guaranteed_answer_floor
+                <= b.total_max_tokens
+        );
+        assert_eq!(b.remaining_answer_budget(), 256);
+    }
+
+    #[test]
+    fn batch_reply_guard_wakes_follower_with_error_on_leader_panic() {
+        let reply = Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+        let req = Qwen4BatchReq {
+            slot_ptr: std::ptr::null_mut(),
+            history_ptr: std::ptr::null(),
+            history_len: 0,
+            token: 0,
+            max_drafts: 0,
+            sampling: Qwen4SamplingParams::greedy(),
+            passes_override: None,
+            reply: Arc::clone(&reply),
+        };
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = BatchReplyGuard(vec![req]);
+            panic!("simulated leader panic");
+        }));
+        assert!(panic_res.is_err());
+
+        let (lk, _cv) = &*reply;
+        let guard = lk.lock().unwrap();
+        let res = guard.as_ref().expect("guard Drop must populate reply");
+        assert!(res.is_err());
+        assert!(res.as_ref().unwrap_err().contains("panicked"));
     }
 }
 

@@ -3,7 +3,18 @@
 //! Decides at each driver decode step whether to stay on Motor A (zero Motor B cost, ~85-92% of
 //! tokens), invoke `<8 µs` Byte-Trie KL-Barycenter, or pause for `motor_consult` / `motor_delegate`.
 
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
+
+fn default_lift_byte() -> f32 {
+    0.18
+}
+fn default_lift_consult() -> f32 {
+    0.45
+}
+fn default_lift_delegate() -> f32 {
+    0.90
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -16,7 +27,7 @@ pub enum EvoiAction {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvoiConfig {
-    /// Epistemic uncertainty weights (`w_entropy + w_margin + w_loop_div == 1.0`).
+    /// Epistemic uncertainty weights (`w_entropy + w_margin + w_loop_div > 0`, normalized in `step`).
     pub w_entropy: f32,
     pub w_margin: f32,
     pub w_loop_div: f32,
@@ -32,6 +43,16 @@ pub struct EvoiConfig {
     pub tau_byte_ms: f32,
     pub tau_consult_ms: f32,
     pub tau_delegate_ms: f32,
+    /// Calibrated accuracy-lift priors modeling `Delta P(correct | a, u)` as convex polynomials
+    /// in uncertainty `u` (`lift_byte * u^2`, `lift_consult * u^3`, `lift_delegate * u^4`).
+    /// Under default `v_task`/`lambda_lat`, pure EVOI argmax naturally separates
+    /// `ByteBarycenter` (mid-`u`), `MotorConsult` (high-`u`), and `MotorDelegate` (extreme-`u`).
+    #[serde(default = "default_lift_byte")]
+    pub lift_byte: f32,
+    #[serde(default = "default_lift_consult")]
+    pub lift_consult: f32,
+    #[serde(default = "default_lift_delegate")]
+    pub lift_delegate: f32,
 }
 
 impl Default for EvoiConfig {
@@ -48,7 +69,59 @@ impl Default for EvoiConfig {
             tau_byte_ms: 4.0,
             tau_consult_ms: 180.0,
             tau_delegate_ms: 900.0,
+            lift_byte: default_lift_byte(),
+            lift_consult: default_lift_consult(),
+            lift_delegate: default_lift_delegate(),
         }
+    }
+}
+
+impl EvoiConfig {
+    /// Validate configuration invariants: `0 <= theta_lo < theta_hi <= 1`, finite non-negative
+    /// weights with positive sum, positive finite `v_task`, and finite non-negative latency/lift priors.
+    pub fn validate(&self) -> Result<()> {
+        if !self.theta_lo.is_finite()
+            || !self.theta_hi.is_finite()
+            || self.theta_lo < 0.0
+            || self.theta_hi > 1.0
+            || self.theta_lo >= self.theta_hi
+        {
+            bail!(
+                "invalid Schmitt-trigger thresholds: theta_lo={}, theta_hi={} (require 0 <= theta_lo < theta_hi <= 1)",
+                self.theta_lo,
+                self.theta_hi
+            );
+        }
+        for (name, w) in [
+            ("w_entropy", self.w_entropy),
+            ("w_margin", self.w_margin),
+            ("w_loop_div", self.w_loop_div),
+        ] {
+            if !w.is_finite() || w < 0.0 {
+                bail!("invalid uncertainty weight {name}={w} (must be finite and >= 0)");
+            }
+        }
+        let weight_sum = self.w_entropy + self.w_margin + self.w_loop_div;
+        if !weight_sum.is_finite() || weight_sum <= 0.0 {
+            bail!("uncertainty weights must have a finite positive sum, got {weight_sum}");
+        }
+        if !self.v_task.is_finite() || self.v_task <= 0.0 {
+            bail!("invalid v_task={} (must be finite and > 0)", self.v_task);
+        }
+        for (name, val) in [
+            ("lambda_lat", self.lambda_lat),
+            ("tau_byte_ms", self.tau_byte_ms),
+            ("tau_consult_ms", self.tau_consult_ms),
+            ("tau_delegate_ms", self.tau_delegate_ms),
+            ("lift_byte", self.lift_byte),
+            ("lift_consult", self.lift_consult),
+            ("lift_delegate", self.lift_delegate),
+        ] {
+            if !val.is_finite() || val < 0.0 {
+                bail!("invalid EVOI parameter {name}={val} (must be finite and >= 0)");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -79,17 +152,46 @@ impl EvoiState {
         top2_margin: f32,
         loop_js_div: f32,
     ) -> EvoiDecision {
+        let any_non_finite =
+            !entropy.is_finite() || !top2_margin.is_finite() || !loop_js_div.is_finite();
         let log_k = (top_k.max(2) as f32).ln();
-        let entropy_norm = (entropy / log_k).clamp(0.0, 1.0);
-        let margin_inv = (1.0 - top2_margin).clamp(0.0, 1.0);
-        let loop_div_norm = (loop_js_div / std::f32::consts::LN_2).clamp(0.0, 1.0);
+        let entropy_norm = if entropy.is_finite() {
+            (entropy / log_k).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let margin_inv = if top2_margin.is_finite() {
+            (1.0 - top2_margin).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let loop_div_norm = if loop_js_div.is_finite() {
+            (loop_js_div / std::f32::consts::LN_2).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
 
-        let base_w = (cfg.w_entropy + cfg.w_margin).max(1e-6);
-        let u_base = ((cfg.w_entropy * entropy_norm + cfg.w_margin * margin_inv) / base_w)
-            .clamp(0.0, 1.0);
-        // Continuous, monotone boost from loop divergence (zero discontinuity at loop_js_div == 0.0)
-        let u = (u_base + cfg.w_loop_div * (1.0 - u_base) * loop_div_norm).clamp(0.0, 1.0);
+        // Fail-safe to u = 1.0 on any non-finite signal so NaN/Inf never silently disables coupling.
+        // Otherwise use the normalized linear weighted sum per DUAL-MOTOR-SPEC.md.
+        let u = if any_non_finite {
+            1.0
+        } else {
+            let weight_sum = cfg.w_entropy + cfg.w_margin + cfg.w_loop_div;
+            if !weight_sum.is_finite() {
+                1.0
+            } else if weight_sum <= 0.0 {
+                ((entropy_norm + margin_inv + loop_div_norm) / 3.0).clamp(0.0, 1.0)
+            } else {
+                ((cfg.w_entropy * entropy_norm
+                    + cfg.w_margin * margin_inv
+                    + cfg.w_loop_div * loop_div_norm)
+                    / weight_sum)
+                    .clamp(0.0, 1.0)
+            }
+        };
 
+        // Check cooldown BEFORE decrementing so `cooldown_tokens = N` blocks exactly `N` steps.
+        let can_heavyweight = self.cooldown_remaining == 0;
         if self.cooldown_remaining > 0 {
             self.cooldown_remaining -= 1;
         }
@@ -101,12 +203,13 @@ impl EvoiState {
             self.active_barycenter = false;
         }
 
-        // Expected accuracy gain Delta P(correct | a, u) modeled as convex lift in u.
-        // Calibrated so ByteBarycenter (mid-u), MotorConsult (high-u), and MotorDelegate (extreme-u)
-        // are all strictly reachable under default latency penalties.
-        let ev_byte = (0.18 * u * u) * cfg.v_task - cfg.lambda_lat * cfg.tau_byte_ms;
-        let ev_consult = (0.45 * u * u * u) * cfg.v_task - cfg.lambda_lat * cfg.tau_consult_ms;
-        let ev_delegate = (0.90 * u * u * u * u) * cfg.v_task - cfg.lambda_lat * cfg.tau_delegate_ms;
+        // Expected accuracy gain Delta P(correct | a, u) governed by calibrated lift priors in `EvoiConfig`.
+        let u2 = u * u;
+        let u3 = u2 * u;
+        let u4 = u2 * u2;
+        let ev_byte = (cfg.lift_byte * u2) * cfg.v_task - cfg.lambda_lat * cfg.tau_byte_ms;
+        let ev_consult = (cfg.lift_consult * u3) * cfg.v_task - cfg.lambda_lat * cfg.tau_consult_ms;
+        let ev_delegate = (cfg.lift_delegate * u4) * cfg.v_task - cfg.lambda_lat * cfg.tau_delegate_ms;
 
         let mut best_action = EvoiAction::None;
         let mut best_ev = 0.0f32;
@@ -115,12 +218,12 @@ impl EvoiState {
             best_action = EvoiAction::ByteBarycenter;
             best_ev = ev_byte;
         }
-        if self.cooldown_remaining == 0 && u >= cfg.theta_hi {
-            if ev_consult > best_ev && u >= 0.72 {
+        if can_heavyweight && u >= cfg.theta_hi {
+            if ev_consult > best_ev {
                 best_action = EvoiAction::MotorConsult;
                 best_ev = ev_consult;
             }
-            if ev_delegate > best_ev && u >= 0.86 {
+            if ev_delegate > best_ev {
                 best_action = EvoiAction::MotorDelegate;
                 best_ev = ev_delegate;
             }
@@ -128,6 +231,9 @@ impl EvoiState {
 
         if matches!(best_action, EvoiAction::MotorConsult | EvoiAction::MotorDelegate) {
             self.cooldown_remaining = cfg.cooldown_tokens;
+            // Heavyweight intervention resolves the step; clear barycenter latch so subsequent
+            // deadband tokens (theta_lo < u < theta_hi) are not trapped in ByteBarycenter.
+            self.active_barycenter = false;
         }
 
         EvoiDecision {
@@ -158,9 +264,9 @@ mod tests {
     fn hysteresis_and_cooldown_prevent_thrashing() {
         let cfg = EvoiConfig::default();
         let mut st = EvoiState::default();
-        // Enter active zone above theta_hi
+        // Enter active zone above theta_hi (u ~= 0.70 -> ByteBarycenter)
         let d1 = st.step(&cfg, 2.8, 64, 0.15, 0.35);
-        assert_ne!(d1.action, EvoiAction::None);
+        assert_eq!(d1.action, EvoiAction::ByteBarycenter);
         assert!(st.active_barycenter);
         // Stay active in deadband (theta_lo < u < theta_hi)
         let d2 = st.step(&cfg, 0.9, 64, 0.55, 0.15);
@@ -179,6 +285,7 @@ mod tests {
         let d1 = st.step(&cfg, 3.6, 64, 0.04, 0.55);
         assert!(matches!(d1.action, EvoiAction::MotorConsult | EvoiAction::MotorDelegate));
         assert_eq!(st.cooldown_remaining, cfg.cooldown_tokens);
+        assert!(!st.active_barycenter);
         // Next step cannot re-trigger consult/delegate while cooling down
         let d2 = st.step(&cfg, 3.6, 64, 0.04, 0.55);
         assert_eq!(d2.action, EvoiAction::ByteBarycenter);
@@ -200,10 +307,104 @@ mod tests {
 
         // Verify all 3 escalation actions are strictly reachable under default config
         let mut sb = EvoiState::default();
-        assert_eq!(sb.step(&cfg, 2.0, 64, 0.45, 0.0).action, EvoiAction::ByteBarycenter);
+        assert_eq!(sb.step(&cfg, 2.4, 64, 0.35, 0.0).action, EvoiAction::ByteBarycenter);
         let mut sc = EvoiState::default();
-        assert_eq!(sc.step(&cfg, 3.2, 64, 0.15, 0.0).action, EvoiAction::MotorConsult);
+        assert_eq!(sc.step(&cfg, 3.8, 64, 0.05, 0.0).action, EvoiAction::MotorConsult);
         let mut sd = EvoiState::default();
         assert_eq!(sd.step(&cfg, 4.1, 64, 0.01, 0.65).action, EvoiAction::MotorDelegate);
+    }
+
+    #[test]
+    fn nan_and_non_finite_inputs_fail_safe_to_max_uncertainty() {
+        let cfg = EvoiConfig::default();
+        for (ent, mar, div) in [
+            (f32::NAN, 0.99, 0.0),
+            (0.01, f32::NAN, 0.0),
+            (0.01, 0.99, f32::NAN),
+            (f32::INFINITY, 0.99, 0.0),
+            (0.01, f32::NEG_INFINITY, 0.0),
+        ] {
+            let mut st = EvoiState::default();
+            let d = st.step(&cfg, ent, 64, mar, div);
+            assert_eq!(d.uncertainty, 1.0, "expected fail-safe u=1.0 for ({ent}, {mar}, {div})");
+            assert_eq!(
+                d.action,
+                EvoiAction::MotorDelegate,
+                "non-finite inputs must never silently degrade to None"
+            );
+        }
+    }
+
+    #[test]
+    fn cooldown_enforces_exact_n_steps_and_resets_barycenter_for_deadband() {
+        let cfg = EvoiConfig {
+            cooldown_tokens: 3,
+            ..EvoiConfig::default()
+        };
+        let mut st = EvoiState::default();
+
+        // Trigger heavyweight action on step 0 -> resets active_barycenter and sets cooldown = 3
+        let d0 = st.step(&cfg, 3.6, 64, 0.04, 0.55);
+        assert_eq!(d0.action, EvoiAction::MotorConsult);
+        assert_eq!(st.cooldown_remaining, 3);
+        assert!(!st.active_barycenter);
+
+        // Cooldown step 1: deadband token (theta_lo < u < theta_hi) must NOT be trapped in ByteBarycenter
+        let d1 = st.step(&cfg, 0.9, 64, 0.55, 0.15);
+        assert!(d1.uncertainty > cfg.theta_lo && d1.uncertainty < cfg.theta_hi);
+        assert_eq!(d1.action, EvoiAction::None);
+        assert_eq!(st.cooldown_remaining, 2);
+
+        // Cooldown steps 2 and 3: even high uncertainty must still be blocked from heavyweight
+        let d2 = st.step(&cfg, 3.6, 64, 0.04, 0.55);
+        assert_eq!(d2.action, EvoiAction::ByteBarycenter);
+        assert_eq!(st.cooldown_remaining, 1);
+
+        let d3 = st.step(&cfg, 3.6, 64, 0.04, 0.55);
+        assert_eq!(d3.action, EvoiAction::ByteBarycenter);
+        assert_eq!(st.cooldown_remaining, 0);
+
+        // Step 4 (after exactly 3 cooldown steps): heavyweight is allowed again
+        let d4 = st.step(&cfg, 3.6, 64, 0.04, 0.55);
+        assert_eq!(d4.action, EvoiAction::MotorConsult);
+        assert_eq!(st.cooldown_remaining, 3);
+    }
+
+    #[test]
+    fn evoi_config_validate_checks_invariants() {
+        assert!(EvoiConfig::default().validate().is_ok());
+
+        let bad_thresh = EvoiConfig {
+            theta_lo: 0.5,
+            theta_hi: 0.5,
+            ..EvoiConfig::default()
+        };
+        assert!(bad_thresh.validate().is_err());
+
+        let bad_weight_neg = EvoiConfig {
+            w_entropy: -0.1,
+            ..EvoiConfig::default()
+        };
+        assert!(bad_weight_neg.validate().is_err());
+
+        let bad_weight_zero = EvoiConfig {
+            w_entropy: 0.0,
+            w_margin: 0.0,
+            w_loop_div: 0.0,
+            ..EvoiConfig::default()
+        };
+        assert!(bad_weight_zero.validate().is_err());
+
+        let bad_vtask = EvoiConfig {
+            v_task: 0.0,
+            ..EvoiConfig::default()
+        };
+        assert!(bad_vtask.validate().is_err());
+
+        let nan_vtask = EvoiConfig {
+            v_task: f32::NAN,
+            ..EvoiConfig::default()
+        };
+        assert!(nan_vtask.validate().is_err());
     }
 }

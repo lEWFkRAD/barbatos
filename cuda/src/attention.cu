@@ -47,7 +47,7 @@ __device__ __forceinline__ void store_attn_head_out(
         const int32_t q1 = max(-127, min(127, __float2int_rn(y1 * inv_d))) & 0xFF;
         const int32_t q2 = max(-127, min(127, __float2int_rn(y2 * inv_d))) & 0xFF;
         const int32_t q3 = max(-127, min(127, __float2int_rn(y3 * inv_d))) & 0xFF;
-        const int blk = (row * BARBATOS_Q_HEADS + h) * 4 + (lane >> 3);
+        const int64_t blk = ((int64_t)row * BARBATOS_Q_HEADS + h) * 4 + (lane >> 3);
         const int sub = lane & 7;
         out_q8_1[blk].qs[sub] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
         if (sub == 0) out_q8_1[blk].d = d;
@@ -285,7 +285,7 @@ __global__ void __launch_bounds__(512) swa_attn_f32_kernel(
     const int pr = pos[row];
     const int lo = max(0, pr - window + 1);
     const int cap_mask = swa_cap - 1;
-    const bool pow2_cap = (swa_cap & cap_mask) == 0;
+    const bool pow2_cap = (swa_cap > 0) && ((swa_cap & cap_mask) == 0);
     const float scale = rsqrtf((float)BARBATOS_HEAD_DIM);
     barbatos_pdl_wait();
 
@@ -319,7 +319,7 @@ __global__ void __launch_bounds__(512) swa_attn_f32_kernel(
             acc2 = fmaf(acc2, exp_old, vv.z);
             acc3 = fmaf(acc3, exp_old, vv.w);
             m = dot;
-        } else {
+        } else if (dot > -INFINITY) {
             const float e = __expf(dot - m);
             l += e;
             acc0 = fmaf(e, vv.x, acc0);
@@ -337,9 +337,11 @@ __global__ void __launch_bounds__(512) swa_attn_f32_kernel(
     __syncthreads();
 
     if (warp == 0) {
-        float mg = sm_m[0];
+        float mg = -INFINITY;
 #pragma unroll
-        for (int w = 1; w < kAttnWarps; ++w) mg = fmaxf(mg, sm_m[w]);
+        for (int w = 0; w < kAttnWarps; ++w) {
+            if (sm_l[w] > 0.0f) mg = fmaxf(mg, sm_m[w]);
+        }
 
         float lg = 0.0f;
         float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
@@ -355,7 +357,7 @@ __global__ void __launch_bounds__(512) swa_attn_f32_kernel(
                 o3 = fmaf(coeff, av.w, o3);
             }
         }
-        const float inv_l = 1.0f / lg;
+        const float inv_l = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
         const size_t goff = ((size_t)row * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM + lane * 4;
         const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
         barbatos_pdl_launch_dependents();
@@ -478,7 +480,7 @@ __global__ void __launch_bounds__(512) paged_full_attn_f32_kernel(
             acc2 = fmaf(acc2, exp_old, vf.z);
             acc3 = fmaf(acc3, exp_old, vf.w);
             m = dot;
-        } else {
+        } else if (dot > -INFINITY) {
             const float e = __expf(dot - m);
             l += e;
             acc0 = fmaf(e, vf.x, acc0);
@@ -496,9 +498,11 @@ __global__ void __launch_bounds__(512) paged_full_attn_f32_kernel(
     __syncthreads();
 
     if (warp == 0) {
-        float mg = sm_m[0];
+        float mg = -INFINITY;
 #pragma unroll
-        for (int w = 1; w < kAttnWarps; ++w) mg = fmaxf(mg, sm_m[w]);
+        for (int w = 0; w < kAttnWarps; ++w) {
+            if (sm_l[w] > 0.0f) mg = fmaxf(mg, sm_m[w]);
+        }
 
         float lg = 0.0f;
         float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
@@ -514,7 +518,7 @@ __global__ void __launch_bounds__(512) paged_full_attn_f32_kernel(
                 o3 = fmaf(coeff, av.w, o3);
             }
         }
-        const float inv_l = 1.0f / lg;
+        const float inv_l = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
         const size_t goff = ((size_t)row * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM + lane * 4;
         const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
         barbatos_pdl_launch_dependents();
@@ -561,7 +565,7 @@ __global__ void __launch_bounds__(64) swa_attn_splitk_part_kernel(
     const int pr = pos[0];
     const int lo = max(0, pr - window + 1);
     const int cap_mask = swa_cap - 1;
-    const bool pow2_cap = (swa_cap & cap_mask) == 0;
+    const bool pow2_cap = (swa_cap > 0) && ((swa_cap & cap_mask) == 0);
     const float scale = rsqrtf((float)BARBATOS_HEAD_DIM);
     barbatos_pdl_wait();
 
@@ -598,7 +602,7 @@ __global__ void __launch_bounds__(64) swa_attn_splitk_part_kernel(
             acc2 = fmaf(acc2, exp_old, vv.z);
             acc3 = fmaf(acc3, exp_old, vv.w);
             m = dot;
-        } else {
+        } else if (dot > -INFINITY) {
             const float e = __expf(dot - m);
             l += e;
             acc0 = fmaf(e, vv.x, acc0);
@@ -613,7 +617,11 @@ __global__ void __launch_bounds__(64) swa_attn_splitk_part_kernel(
     __syncthreads();
 
     if (warp == 0) {
-        float mg = fmaxf(sm_m[0], sm_m[1]);
+        float mg = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < kSplitKWarps; ++w) {
+            if (sm_l[w] > 0.0f) mg = fmaxf(mg, sm_m[w]);
+        }
         float lg = 0.0f;
         float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 #pragma unroll
@@ -735,7 +743,7 @@ __global__ void __launch_bounds__(64) paged_full_attn_splitk_part_kernel(
             acc2 = fmaf(acc2, exp_old, vf.z);
             acc3 = fmaf(acc3, exp_old, vf.w);
             m = dot;
-        } else {
+        } else if (dot > -INFINITY) {
             const float e = __expf(dot - m);
             l += e;
             acc0 = fmaf(e, vf.x, acc0);
@@ -750,7 +758,11 @@ __global__ void __launch_bounds__(64) paged_full_attn_splitk_part_kernel(
     __syncthreads();
 
     if (warp == 0) {
-        float mg = fmaxf(sm_m[0], sm_m[1]);
+        float mg = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < kSplitKWarps; ++w) {
+            if (sm_l[w] > 0.0f) mg = fmaxf(mg, sm_m[w]);
+        }
         float lg = 0.0f;
         float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 #pragma unroll
@@ -780,8 +792,8 @@ __global__ void __launch_bounds__(32) attn_splitk_merge_kernel(
     const int h = blockIdx.x;
     const int lane = threadIdx.x;
     const float* base = splitk_buf + (size_t)(h * kSplitKBlocks) * kSplitKStride;
-    const float4 gv = *reinterpret_cast<const float4*>(gate + (size_t)h * BARBATOS_HEAD_DIM + lane * 4);
     barbatos_pdl_wait();
+    const float4 gv = *reinterpret_cast<const float4*>(gate + (size_t)h * BARBATOS_HEAD_DIM + lane * 4);
 
     float ms[kSplitKBlocks], ls[kSplitKBlocks];
     float mg = -INFINITY;
@@ -804,7 +816,7 @@ __global__ void __launch_bounds__(32) attn_splitk_merge_kernel(
             o2 = fmaf(c, av.z, o2); o3 = fmaf(c, av.w, o3);
         }
     }
-    const float inv_l = 1.0f / lg;
+    const float inv_l = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
     barbatos_pdl_launch_dependents();
     store_attn_head_out(
         0, h, lane,
@@ -858,7 +870,7 @@ __global__ void __launch_bounds__(512, 2) swa_attn_gqa3_f32_kernel(
     const int pr = pos[row];
     const int lo = max(0, pr - window + 1);
     const int cap_mask = swa_cap - 1;
-    const bool pow2_cap = (swa_cap & cap_mask) == 0;
+    const bool pow2_cap = (swa_cap > 0) && ((swa_cap & cap_mask) == 0);
     const float scale = rsqrtf((float)BARBATOS_HEAD_DIM);
     barbatos_pdl_wait();
 
@@ -909,7 +921,7 @@ __global__ void __launch_bounds__(512, 2) swa_attn_gqa3_f32_kernel(
             const float eo = (l0 > 0.0f) ? __expf(m0 - d0) : 0.0f;
             l0 = l0 * eo + 1.0f; m0 = d0;
             a00 = fmaf(a00, eo, vv.x); a01 = fmaf(a01, eo, vv.y); a02 = fmaf(a02, eo, vv.z); a03 = fmaf(a03, eo, vv.w);
-        } else {
+        } else if (d0 > -INFINITY) {
             const float e = __expf(d0 - m0);
             l0 += e;
             a00 = fmaf(e, vv.x, a00); a01 = fmaf(e, vv.y, a01); a02 = fmaf(e, vv.z, a02); a03 = fmaf(e, vv.w, a03);
@@ -918,7 +930,7 @@ __global__ void __launch_bounds__(512, 2) swa_attn_gqa3_f32_kernel(
             const float eo = (l1 > 0.0f) ? __expf(m1 - d1) : 0.0f;
             l1 = l1 * eo + 1.0f; m1 = d1;
             a10 = fmaf(a10, eo, vv.x); a11 = fmaf(a11, eo, vv.y); a12 = fmaf(a12, eo, vv.z); a13 = fmaf(a13, eo, vv.w);
-        } else {
+        } else if (d1 > -INFINITY) {
             const float e = __expf(d1 - m1);
             l1 += e;
             a10 = fmaf(e, vv.x, a10); a11 = fmaf(e, vv.y, a11); a12 = fmaf(e, vv.z, a12); a13 = fmaf(e, vv.w, a13);
@@ -927,7 +939,7 @@ __global__ void __launch_bounds__(512, 2) swa_attn_gqa3_f32_kernel(
             const float eo = (l2 > 0.0f) ? __expf(m2 - d2) : 0.0f;
             l2 = l2 * eo + 1.0f; m2 = d2;
             a20 = fmaf(a20, eo, vv.x); a21 = fmaf(a21, eo, vv.y); a22 = fmaf(a22, eo, vv.z); a23 = fmaf(a23, eo, vv.w);
-        } else {
+        } else if (d2 > -INFINITY) {
             const float e = __expf(d2 - m2);
             l2 += e;
             a20 = fmaf(e, vv.x, a20); a21 = fmaf(e, vv.y, a21); a22 = fmaf(e, vv.z, a22); a23 = fmaf(e, vv.w, a23);
@@ -968,7 +980,7 @@ __global__ void __launch_bounds__(512, 2) swa_attn_gqa3_f32_kernel(
                 *reinterpret_cast<float4*>(dst + lane * 4) = make_float4(o0, o1, o2, o3);
                 if (lane == 0) { dst[BARBATOS_HEAD_DIM] = mg; dst[BARBATOS_HEAD_DIM + 1] = lg; }
             } else {
-                const float inv_l = 1.0f / lg;
+                const float inv_l = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
                 const size_t goff = ((size_t)row * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM + lane * 4;
                 const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
                 if (qi == 2) barbatos_pdl_launch_dependents();
@@ -1107,7 +1119,7 @@ __global__ void __launch_bounds__(512, 2) paged_full_attn_gqa3_f32_kernel(
             const float eo = (l0 > 0.0f) ? __expf(m0 - d0) : 0.0f;
             l0 = l0 * eo + 1.0f; m0 = d0;
             a00 = fmaf(a00, eo, vf.x); a01 = fmaf(a01, eo, vf.y); a02 = fmaf(a02, eo, vf.z); a03 = fmaf(a03, eo, vf.w);
-        } else {
+        } else if (d0 > -INFINITY) {
             const float e = __expf(d0 - m0);
             l0 += e;
             a00 = fmaf(e, vf.x, a00); a01 = fmaf(e, vf.y, a01); a02 = fmaf(e, vf.z, a02); a03 = fmaf(e, vf.w, a03);
@@ -1116,7 +1128,7 @@ __global__ void __launch_bounds__(512, 2) paged_full_attn_gqa3_f32_kernel(
             const float eo = (l1 > 0.0f) ? __expf(m1 - d1) : 0.0f;
             l1 = l1 * eo + 1.0f; m1 = d1;
             a10 = fmaf(a10, eo, vf.x); a11 = fmaf(a11, eo, vf.y); a12 = fmaf(a12, eo, vf.z); a13 = fmaf(a13, eo, vf.w);
-        } else {
+        } else if (d1 > -INFINITY) {
             const float e = __expf(d1 - m1);
             l1 += e;
             a10 = fmaf(e, vf.x, a10); a11 = fmaf(e, vf.y, a11); a12 = fmaf(e, vf.z, a12); a13 = fmaf(e, vf.w, a13);
@@ -1125,7 +1137,7 @@ __global__ void __launch_bounds__(512, 2) paged_full_attn_gqa3_f32_kernel(
             const float eo = (l2 > 0.0f) ? __expf(m2 - d2) : 0.0f;
             l2 = l2 * eo + 1.0f; m2 = d2;
             a20 = fmaf(a20, eo, vf.x); a21 = fmaf(a21, eo, vf.y); a22 = fmaf(a22, eo, vf.z); a23 = fmaf(a23, eo, vf.w);
-        } else {
+        } else if (d2 > -INFINITY) {
             const float e = __expf(d2 - m2);
             l2 += e;
             a20 = fmaf(e, vf.x, a20); a21 = fmaf(e, vf.y, a21); a22 = fmaf(e, vf.z, a22); a23 = fmaf(e, vf.w, a23);
@@ -1165,7 +1177,7 @@ __global__ void __launch_bounds__(512, 2) paged_full_attn_gqa3_f32_kernel(
                 *reinterpret_cast<float4*>(dst + lane * 4) = make_float4(o0, o1, o2, o3);
                 if (lane == 0) { dst[BARBATOS_HEAD_DIM] = mg; dst[BARBATOS_HEAD_DIM + 1] = lg; }
             } else {
-                const float inv_l = 1.0f / lg;
+                const float inv_l = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
                 const size_t goff = ((size_t)row * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM + lane * 4;
                 const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
                 if (qi == 2) barbatos_pdl_launch_dependents();
@@ -1193,8 +1205,8 @@ __global__ void __launch_bounds__(32) attn_gqa_splitk_merge_kernel(
     const int lane = threadIdx.x;
     const float* base = splitk_buf + (size_t)((size_t)row * BARBATOS_Q_HEADS + h) * SPLIT_K * kSplitKStride;
     const size_t goff = ((size_t)row * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM + lane * 4;
-    const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
     barbatos_pdl_wait();
+    const float4 gv = *reinterpret_cast<const float4*>(gate + goff);
 
     float ms[SPLIT_K], ls[SPLIT_K];
     float mg = -INFINITY;
@@ -1217,7 +1229,7 @@ __global__ void __launch_bounds__(32) attn_gqa_splitk_merge_kernel(
             o2 = fmaf(c, av.z, o2); o3 = fmaf(c, av.w, o3);
         }
     }
-    const float inv_l = 1.0f / lg;
+    const float inv_l = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
     barbatos_pdl_launch_dependents();
     store_attn_head_out(
         row, h, lane,
@@ -1252,24 +1264,6 @@ __device__ __forceinline__ void load_fp8x4_h2(const uint8_t* ptr, __half2& h0, _
     const __half2_raw r1 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(u >> 16), __NV_E4M3);
     h0 = *reinterpret_cast<const __half2*>(&r0);
     h1 = *reinterpret_cast<const __half2*>(&r1);
-}
-
-__device__ __forceinline__ float dot16_h2(const __half* a, const __half* b) {
-    const uint4 a0 = *reinterpret_cast<const uint4*>(a + 0);
-    const uint4 b0 = *reinterpret_cast<const uint4*>(b + 0);
-    const uint4 a1 = *reinterpret_cast<const uint4*>(a + 8);
-    const uint4 b1 = *reinterpret_cast<const uint4*>(b + 8);
-    auto h2 = [](uint32_t u) -> __half2 { return *reinterpret_cast<const __half2*>(&u); };
-    __half2 acc = __hmul2(h2(a0.x), h2(b0.x));
-    acc = __hfma2(h2(a0.y), h2(b0.y), acc);
-    acc = __hfma2(h2(a0.z), h2(b0.z), acc);
-    acc = __hfma2(h2(a0.w), h2(b0.w), acc);
-    acc = __hfma2(h2(a1.x), h2(b1.x), acc);
-    acc = __hfma2(h2(a1.y), h2(b1.y), acc);
-    acc = __hfma2(h2(a1.z), h2(b1.z), acc);
-    acc = __hfma2(h2(a1.w), h2(b1.w), acc);
-    const float2 f = __half22float2(acc);
-    return f.x + f.y;
 }
 
 __device__ __forceinline__ float dot16_h2_reg(uint4 a0, uint4 a1, const __half* b) {
@@ -1430,7 +1424,7 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
     const int pr0 = s_pos[rm0];
     const int pr1 = s_pos[rm1];
     const int cap_mask = swa_cap - 1;
-    const bool pow2_cap = IS_SWA ? ((swa_cap & cap_mask) == 0) : false;
+    const bool pow2_cap = IS_SWA ? ((swa_cap > 0) && ((swa_cap & cap_mask) == 0)) : false;
 
     const size_t page_stride = (size_t)kFullVisits * 2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
     const size_t visit_stride = (size_t)2 * BARBATOS_PAGE_TOKENS * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
@@ -1605,24 +1599,24 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
 
         const float mn0 = fmaxf(m0, mt0);
         const float mn1 = fmaxf(m1, mt1);
-        const float a0 = __expf(m0 - mn0);
-        const float a1 = __expf(m1 - mn1);
+        const float a0 = (mn0 > -INFINITY) ? __expf(m0 - mn0) : 1.0f;
+        const float a1 = (mn1 > -INFINITY) ? __expf(m1 - mn1) : 1.0f;
         m0 = mn0;
         m1 = mn1;
 
-        const float p00 = __expf(s00 - mn0);
-        const float p01 = __expf(s01 - mn0);
-        const float p10 = __expf(s10 - mn0);
-        const float p11 = __expf(s11 - mn0);
+        const float p00 = (mn0 > -INFINITY) ? __expf(s00 - mn0) : 0.0f;
+        const float p01 = (mn0 > -INFINITY) ? __expf(s01 - mn0) : 0.0f;
+        const float p10 = (mn0 > -INFINITY) ? __expf(s10 - mn0) : 0.0f;
+        const float p11 = (mn0 > -INFINITY) ? __expf(s11 - mn0) : 0.0f;
         float ls0 = (p00 + p01) + (p10 + p11);
         ls0 += __shfl_xor_sync(0xffffffffu, ls0, 2);
         ls0 += __shfl_xor_sync(0xffffffffu, ls0, 1);
         l0 = fmaf(l0, a0, ls0);
 
-        const float p02 = __expf(s02 - mn1);
-        const float p03 = __expf(s03 - mn1);
-        const float p12 = __expf(s12 - mn1);
-        const float p13 = __expf(s13 - mn1);
+        const float p02 = (mn1 > -INFINITY) ? __expf(s02 - mn1) : 0.0f;
+        const float p03 = (mn1 > -INFINITY) ? __expf(s03 - mn1) : 0.0f;
+        const float p12 = (mn1 > -INFINITY) ? __expf(s12 - mn1) : 0.0f;
+        const float p13 = (mn1 > -INFINITY) ? __expf(s13 - mn1) : 0.0f;
         float ls1 = (p02 + p03) + (p12 + p13);
         ls1 += __shfl_xor_sync(0xffffffffu, ls1, 2);
         ls1 += __shfl_xor_sync(0xffffffffu, ls1, 1);
@@ -1743,6 +1737,7 @@ int32_t barbatos_swa_attn_f32(
     void* stream
 ) {
     if (rows <= 0) return 0;
+    if (swa_cap <= 0) return (int32_t)cudaErrorInvalidValue;
     if (rows == 1 && splitk_scratch != nullptr) {
         dim3 g1(kSplitKBlocks, BARBATOS_Q_HEADS);
         cudaError_t err = barbatos_launch_pdl(swa_attn_splitk_part_kernel, g1, dim3(64), 0, stream,
@@ -1804,6 +1799,7 @@ int32_t barbatos_swa_attn_batch_f32(
     void* stream
 ) {
     if (rows <= 0) return 0;
+    if (swa_cap <= 0) return (int32_t)cudaErrorInvalidValue;
     if (rows >= 2 && rows <= 32 && splitk_scratch != nullptr) {
         dim3 g1(rows, BARBATOS_KV_HEADS, kGqaSplitK);
         cudaError_t err = barbatos_launch_pdl(swa_attn_gqa3_f32_kernel<kGqaSplitK>, g1, dim3(kAttnWarps * 32), 0, stream,

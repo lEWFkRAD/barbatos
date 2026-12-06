@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import math
 import os
 import subprocess
 import sys
@@ -103,6 +104,7 @@ def call_endpoint(
     prompt: str,
     max_tokens: int,
     effort: str,
+    temperature: float = 0.0,
     extra: Dict[str, Any] | None = None,
     headers: Dict[str, str] | None = None,
     retries: int = 2,
@@ -111,14 +113,13 @@ def call_endpoint(
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
-        "temperature": 0.0,
+        "temperature": temperature,
         "seed": 42,
+        "reasoning_effort": effort,
         "stream": False,
     }
     if extra:
         body.update(extra)
-    if "reasoning_effort" not in body and model != "qwen4-35b-a3b":
-        body["reasoning_effort"] = effort
     req_headers = {"Content-Type": "application/json"}
     if headers:
         req_headers.update(headers)
@@ -176,6 +177,41 @@ def wait_for_gpu_thermal(max_temp_c: int, resume_temp_c: int) -> None:
             return
 
 
+def wilson_ci95(ok: int, total: int) -> Tuple[float, float]:
+    if total <= 0:
+        return (0.0, 0.0)
+    z = 1.959963984540054
+    p = ok / total
+    denom = 1.0 + (z * z) / total
+    center = (p + (z * z) / (2.0 * total)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * total)) / total)) / denom
+    return (max(0.0, center - half), min(1.0, center + half))
+
+
+def mcnemar_exact(rows_a: List[Dict[str, Any]], rows_b: List[Dict[str, Any]]) -> Dict[str, Any]:
+    map_a = {r["id"]: bool(r["ok"]) for r in rows_a}
+    map_b = {r["id"]: bool(r["ok"]) for r in rows_b}
+    common = sorted(map_a.keys() & map_b.keys())
+    n01 = sum(1 for k in common if (not map_a[k]) and map_b[k])
+    n10 = sum(1 for k in common if map_a[k] and (not map_b[k]))
+    n_disc = n01 + n10
+    if n_disc == 0:
+        p_val = 1.0
+    elif n_disc <= 400:
+        k = min(n01, n10)
+        tail = sum(math.comb(n_disc, i) for i in range(k + 1)) * (0.5 ** n_disc)
+        p_val = min(1.0, 2.0 * tail)
+    else:
+        chi2 = ((abs(n01 - n10) - 1.0) ** 2) / n_disc
+        p_val = math.erfc(math.sqrt(chi2 / 2.0))
+    return {
+        "n_paired": len(common),
+        "a_only": n10,
+        "b_only": n01,
+        "p_value": round(p_val, 6),
+    }
+
+
 def summarize_results(
     split: str,
     items: List[Dict[str, Any]],
@@ -185,35 +221,60 @@ def summarize_results(
     print(f"\n=== SUMMARY [{split}] ===", flush=True)
     benches_present = list(dict.fromkeys(it["benchmark"] for it in items))
     summary: Dict[str, Any] = {}
+    present_models: List[str] = []
     for mname in models_order:
         rows = results.get(mname) or []
         if not rows:
             continue
+        present_models.append(mname)
         ok_n = sum(1 for r in rows if r["ok"])
         tot_w = sum(r["wall_s"] for r in rows)
         b_calls = sum(1 for r in rows if r["motor_b_tok"] > 0)
+        ci_lo, ci_hi = wilson_ci95(ok_n, len(rows))
         by_b = {}
         parts_b = []
         for b in benches_present:
             br = [r for r in rows if r["benchmark"] == b]
             bok = sum(1 for r in br if r["ok"])
-            by_b[b] = {"ok": bok, "total": len(br), "pct": round(100.0 * bok / max(1, len(br)), 1)}
+            b_lo, b_hi = wilson_ci95(bok, len(br))
+            by_b[b] = {
+                "ok": bok,
+                "total": len(br),
+                "pct": round(100.0 * bok / max(1, len(br)), 1),
+                "wilson95_pct": [round(100.0 * b_lo, 1), round(100.0 * b_hi, 1)],
+            }
             parts_b.append(f"{b[:5]}={bok}/{len(br)}")
         summary[mname] = {
             "ok": ok_n,
             "total": len(rows),
             "pct": round(100.0 * ok_n / max(1, len(rows)), 1),
+            "wilson95_pct": [round(100.0 * ci_lo, 1), round(100.0 * ci_hi, 1)],
             "wall_s": round(tot_w, 1),
             "avg_s": round(tot_w / max(1, len(rows)), 2),
             "b_calls": b_calls,
             "by_benchmark": by_b,
         }
         print(
-            f"{mname:15s}: {ok_n:2d}/{len(rows)} ({100*ok_n/max(1,len(rows)):5.1f}%) | "
+            f"{mname:15s}: {ok_n:2d}/{len(rows)} ({100*ok_n/max(1,len(rows)):5.1f}% "
+            f"95%CI [{100*ci_lo:4.1f}%, {100*ci_hi:4.1f}%]) | "
             + " ".join(parts_b)
             + f" | avg={tot_w/max(1,len(rows)):5.2f}s | B_calls={b_calls}/{len(rows)}",
             flush=True,
         )
+    if len(present_models) >= 2:
+        paired: Dict[str, Any] = {}
+        print("--- Paired McNemar's Test (exact two-sided) ---", flush=True)
+        for i in range(len(present_models)):
+            for j in range(i + 1, len(present_models)):
+                ma, mb = present_models[i], present_models[j]
+                mc = mcnemar_exact(results[ma], results[mb])
+                paired[f"{ma}_vs_{mb}"] = mc
+                print(
+                    f"  {ma} vs {mb} (N={mc['n_paired']}): {ma}_only={mc['a_only']}, "
+                    f"{mb}_only={mc['b_only']}, p={mc['p_value']:.4f}",
+                    flush=True,
+                )
+        summary["_paired_mcnemar"] = paired
     return summary
 
 
@@ -225,6 +286,7 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--fresh", action="store_true", help="Ignore existing checkpoint file and start fresh")
     ap.add_argument("--baseline-json", default=None, help="Optional baseline JSON to display alongside current models")
+    ap.add_argument("--temperature", type=float, default=0.0, help="Uniform sampling temperature across all arms")
     ap.add_argument("--concurrency", type=int, default=1, help="Parallel items to evaluate (1-4)")
     ap.add_argument("--sleep-between", type=float, default=0.5, help="Seconds to pause between items for GPU stability")
     ap.add_argument("--max-gpu-temp", type=int, default=80, help="Pause if GPU temp >= this C (0 disables)")
@@ -236,8 +298,8 @@ def main() -> None:
     model_specs = {
         "inkling2-mini": ("http://127.0.0.1:8011/v1/chat/completions", {}, basalt_hdr),
         "qwen4-35b-a3b": ("http://127.0.0.1:8013/v1/chat/completions", {}, {}),
-        "dual-motor":    ("http://127.0.0.1:8014/v1/chat/completions", {}, {}),
-        "barbatos":      ("http://127.0.0.1:8014/v1/chat/completions", {}, {}),
+        "dual-motor":    ("http://127.0.0.1:8014/v1/chat/completions", {}, basalt_hdr),
+        "barbatos":      ("http://127.0.0.1:8014/v1/chat/completions", {}, basalt_hdr),
     }
 
     out_p = Path(args.out)
@@ -246,7 +308,8 @@ def main() -> None:
     if args.fresh and ckpt_p.exists():
         ckpt_p.unlink()
 
-    cached: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    temp_key = round(float(args.temperature), 6)
+    cached: Dict[Tuple[str, str, int, str, float], Dict[str, Any]] = {}
     if ckpt_p.exists():
         with open(ckpt_p, encoding="utf-8") as cf:
             for ln in cf:
@@ -255,16 +318,28 @@ def main() -> None:
                     continue
                 try:
                     obj = json.loads(ln)
-                    cached[(obj["model"], obj["record"]["id"])] = obj["record"]
+                    ckey = (
+                        str(obj["model"]),
+                        str(obj["record"]["id"]),
+                        int(obj["max_tokens"]),
+                        str(obj["split"]),
+                        round(float(obj["temp"]), 6),
+                    )
+                    cached[ckey] = obj["record"]
                 except Exception:
                     continue
 
     results_map: Dict[str, Dict[str, Dict[str, Any]]] = {m: {} for m in args.models}
-    resumed_n = sum(1 for it in items for m in args.models if (m, it["id"]) in cached)
+    resumed_n = sum(
+        1
+        for it in items
+        for m in args.models
+        if (m, str(it["id"]), int(it["_max_tokens"]), args.split, temp_key) in cached
+    )
     conc = max(1, min(int(args.concurrency), 4))
     print(
         f"=== Standard Frontier Bench [{args.split}] n={len(items)} models={args.models} "
-        f"(resumed={resumed_n}, conc={conc}, sleep={args.sleep_between}s, max_temp={args.max_gpu_temp}C) ===",
+        f"(temp={temp_key}, resumed={resumed_n}, conc={conc}, sleep={args.sleep_between}s, max_temp={args.max_gpu_temp}C) ===",
         flush=True,
     )
 
@@ -280,7 +355,7 @@ def main() -> None:
         parts = [f"[{idx:04d}/{len(items)}] {bench[:6]}:{it['id'][:18]}:"]
         ran_any_live = False
         for mname in args.models:
-            key = (mname, it["id"])
+            key = (mname, str(it["id"]), max_tok, args.split, temp_key)
             with ckpt_lock:
                 hit = cached.get(key)
             if hit is not None:
@@ -294,10 +369,21 @@ def main() -> None:
                 from_cache = False
                 try:
                     dt, content, reasoning, finish, usage = call_endpoint(
-                        url, mname, it["prompt"], max_tok, effort, extra=extra, headers=hdrs
+                        url, mname, it["prompt"], max_tok, effort,
+                        temperature=args.temperature, extra=extra, headers=hdrs,
                     )
                     g = grade_public_item(it, content, reasoning)
                     dm = usage.get("dual_motor") or {}
+                    comp_tok = int(usage.get("completion_tokens") or 0)
+                    if dm:
+                        motor_a_tok = int(dm.get("motor_a_tokens", 0))
+                        motor_b_tok = int(dm.get("motor_b_tokens", 0))
+                    elif mname == "qwen4-35b-a3b":
+                        motor_a_tok = 0
+                        motor_b_tok = comp_tok
+                    else:
+                        motor_a_tok = comp_tok
+                        motor_b_tok = 0
                     rec = {
                         "id": it["id"],
                         "benchmark": bench,
@@ -306,9 +392,9 @@ def main() -> None:
                         "error": str(g.get("error", ""))[:60],
                         "finish": finish,
                         "wall_s": round(dt, 2),
-                        "comp_tok": int(usage.get("completion_tokens") or 0),
-                        "motor_a_tok": int(dm.get("motor_a_tokens", usage.get("completion_tokens") or 0)),
-                        "motor_b_tok": int(dm.get("motor_b_tokens", 0)),
+                        "comp_tok": comp_tok,
+                        "motor_a_tok": motor_a_tok,
+                        "motor_b_tok": motor_b_tok,
                         "action": dm.get("action", "standalone"),
                         "trigger": dm.get("trigger_reason", ""),
                         "p90_u": dm.get("motor_a_p90_u", 0.0),
@@ -329,7 +415,13 @@ def main() -> None:
                 if rec["finish"] != "error":
                     with ckpt_lock:
                         with open(ckpt_p, "a", encoding="utf-8") as cf:
-                            cf.write(json.dumps({"model": mname, "record": rec}, ensure_ascii=False) + "\n")
+                            cf.write(json.dumps({
+                                "model": mname,
+                                "split": args.split,
+                                "max_tokens": max_tok,
+                                "temp": temp_key,
+                                "record": rec,
+                            }, ensure_ascii=False) + "\n")
                             cf.flush()
                         cached[key] = rec
             with ckpt_lock:

@@ -54,6 +54,15 @@ __device__ __forceinline__ __half2 fp8x2_e4m3_to_half2(uint16_t raw2) {
     return *reinterpret_cast<const __half2*>(&out);
 }
 
+__device__ __forceinline__ void qsa_rope_sincos(
+    int32_t pos, int i, int32_t n_rot, float rope_theta, float& sv, float& cv
+) {
+    const double inv_freq = pow((double)rope_theta, -(double)(2 * i) / (double)n_rot);
+    double ang = (double)pos * inv_freq;
+    ang -= 6.28318530717958647692 * rint(ang * 0.15915494309189533577);
+    sincosf((float)ang, &sv, &cv);
+}
+
 // Prepare Q + Gate (split [q(256) | gate(256)] per head), RMSNorm Q, apply NEOX partial RoPE (n_rot=64).
 // Grid: (rows * n_head), Block: 256
 __global__ void __launch_bounds__(256) qwen4_qsa_q_prep_kernel(
@@ -101,11 +110,8 @@ __global__ void __launch_bounds__(256) qwen4_qsa_q_prep_kernel(
     const int half = n_rot >> 1;
     if (d < n_rot) {
         const int i = (d < half) ? d : (d - half);
-        const float pos = (float)(pos_base + r);
-        const float inv_freq = powf(rope_theta, -(float)(2 * i) / (float)n_rot);
-        const float ang = pos * inv_freq;
         float sv, cv;
-        __sincosf(ang, &sv, &cv);
+        qsa_rope_sincos(pos_base + r, i, n_rot, rope_theta, sv, cv);
         const float x0 = s_q[i];
         const float x1 = s_q[i + half];
         out_v = (d < half) ? (x0 * cv - x1 * sv) : (x1 * cv + x0 * sv);
@@ -136,7 +142,7 @@ __global__ void __launch_bounds__(256) qwen4_qsa_kv_commit_kernel(
     const int hk = rh % n_head_kv;
     const int d = threadIdx.x;  // 0..255
     const int pos = pos_base + r;
-    if (pos >= max_ctx) return;
+    if (pos < 0 || pos >= max_ctx) return;
 
     const size_t src_base = ((size_t)r * n_head_kv + hk) * head_dim;
     const size_t dst_base = ((size_t)pos * n_head_kv + hk) * head_dim;
@@ -164,10 +170,8 @@ __global__ void __launch_bounds__(256) qwen4_qsa_kv_commit_kernel(
     const int half = n_rot >> 1;
     if (d < n_rot) {
         const int i = (d < half) ? d : (d - half);
-        const float inv_freq = powf(rope_theta, -(float)(2 * i) / (float)n_rot);
-        const float ang = (float)pos * inv_freq;
         float sv, cv;
-        __sincosf(ang, &sv, &cv);
+        qsa_rope_sincos(pos, i, n_rot, rope_theta, sv, cv);
         const float x0 = s_k[i];
         const float x1 = s_k[i + half];
         out_v = (d < half) ? (x0 * cv - x1 * sv) : (x1 * cv + x0 * sv);
@@ -224,9 +228,8 @@ __global__ void __launch_bounds__(128) qwen4_qsa_indexer_prep_kernel(
         float out_v = s_v[d];
         if (d < n_rot) {
             const int i = (d < half) ? d : (d - half);
-            const float ang = (float)(pos_base + r) * powf(rope_theta, -(float)(2 * i) / (float)n_rot);
             float sv, cv;
-            __sincosf(ang, &sv, &cv);
+            qsa_rope_sincos(pos_base + r, i, n_rot, rope_theta, sv, cv);
             out_v = (d < half) ? (s_v[i] * cv - s_v[i + half] * sv)
                                : (s_v[i + half] * cv + s_v[i] * sv);
         }
@@ -237,11 +240,11 @@ __global__ void __launch_bounds__(128) qwen4_qsa_indexer_prep_kernel(
     // Last block: append raw keys into 32-token ring and compress any newly completed 4-token blocks
     for (int r = 0; r < rows; ++r) {
         const int pos = pos_base + r;
-        if (pos < max_ctx) {
+        if (pos >= 0 && pos < max_ctx) {
             idx_k_raw_cache[(size_t)(pos & (QSA_IDX_RAW_RING - 1)) * 128 + d] = idx_k_in[(size_t)r * 128 + d];
         }
         __syncthreads();
-        if ((pos & 3) == 3 && pos < max_ctx) {
+        if (pos >= 0 && (pos & 3) == 3 && pos < max_ctx) {
             const int b = pos >> 2;
             const int p0 = b << 2;
             const int rb = p0 & (QSA_IDX_RAW_RING - 1);
@@ -264,9 +267,8 @@ __global__ void __launch_bounds__(128) qwen4_qsa_indexer_prep_kernel(
             float out_v = s_v[d];
             if (d < n_rot) {
                 const int i = (d < half) ? d : (d - half);
-                const float ang = (float)p0 * powf(rope_theta, -(float)(2 * i) / (float)n_rot);
                 float sv, cv;
-                __sincosf(ang, &sv, &cv);
+                qsa_rope_sincos(p0, i, n_rot, rope_theta, sv, cv);
                 out_v = (d < half) ? (s_v[i] * cv - s_v[i + half] * sv)
                                    : (s_v[i + half] * cv + s_v[i] * sv);
             }
@@ -306,6 +308,10 @@ __global__ void __launch_bounds__(256) qwen4_qsa_attn_gate_kernel(
     const float scale = rsqrtf((float)head_dim);
 
     const size_t q_base = ((size_t)r * n_head + h) * head_dim;
+    if (pos < 0) {
+        out[q_base + d] = 0.0f;
+        return;
+    }
     const float qd = q[q_base + d] * scale;
 
     __shared__ float s_red[8];
@@ -415,22 +421,27 @@ __global__ void __launch_bounds__(256) qwen4_qsa_attn_gate_kernel(
             }
         }
         __syncthreads();
+        __shared__ int s_cut_bin;
+        __shared__ int s_tie_budget;
         if (d == 0) {
             int acc = 0;
             int cut_bin = 0;
             for (int bin = 63; bin >= 0; --bin) {
-                acc += s_hist[bin];
-                if (acc >= keep_blocks) {
+                if (acc + s_hist[bin] >= keep_blocks) {
                     cut_bin = bin;
                     break;
                 }
+                acc += s_hist[bin];
             }
-            s_red[0] = (inv_span > 0.0f) ? (b_min + ((float)cut_bin / inv_span)) : b_min;
+            s_cut_bin = cut_bin;
+            s_tie_budget = max(0, keep_blocks - acc);
         }
         __syncthreads();
-        const float thresh = s_red[0];
+        const int cut_bin = s_cut_bin;
+        const int tie_budget = s_tie_budget;
 
         int kept = 0;
+        int ties_taken = 0;
         for (int b = 0; b < n_blocks && kept < keep_blocks; ++b) {
             const float kb = (d < 128) ? fp8_e4m3_to_f32(idx_k_blk[(size_t)b * 128 + d]) : 0.0f;
             float sc_block = 0.0f;
@@ -447,7 +458,16 @@ __global__ void __launch_bounds__(256) qwen4_qsa_attn_gate_kernel(
                 __syncthreads();
                 sc_block += s_score;
             }
-            if (sc_block >= thresh) {
+            int bin = (int)((sc_block - b_min) * inv_span);
+            bin = max(0, min(63, bin));
+            bool take = false;
+            if (bin > cut_bin) {
+                take = true;
+            } else if (bin == cut_bin && ties_taken < tie_budget) {
+                take = true;
+                ++ties_taken;
+            }
+            if (take) {
                 ++kept;
                 for (int u = 0; u < 4; ++u) {
                     const int t = (b << 2) + u;
@@ -594,9 +614,11 @@ __global__ void __launch_bounds__(256) qwen4_qsa_attn_gate_gqa8_kernel(
         __shared__ int s_sel[512];
         __shared__ float s_bscores[2048]; // 8 KiB SMEM cache: eliminates 3x redundant indexer scoring for ctx <= 9K!
         __shared__ int s_sel_cnt;
+        __shared__ int s_tie_cnt;
+        __shared__ int s_cut_bin;
+        __shared__ int s_tie_budget;
         __shared__ float s_bmin;
         __shared__ float s_inv_span;
-        __shared__ float s_thresh;
 
         if (tid < 128) {
             for (int ih = 0; ih < 4; ++ih) {
@@ -604,7 +626,7 @@ __global__ void __launch_bounds__(256) qwen4_qsa_attn_gate_gqa8_kernel(
             }
         }
         if (tid < 64) s_hist[tid] = 0;
-        if (tid == 0) s_sel_cnt = 0;
+        if (tid == 0) { s_sel_cnt = 0; s_tie_cnt = 0; }
         __syncthreads();
 
         auto score_block = [&](int b) -> float {
@@ -677,34 +699,58 @@ __global__ void __launch_bounds__(256) qwen4_qsa_attn_gate_gqa8_kernel(
             int acc = 0;
             int cut_bin = 0;
             for (int bin = 63; bin >= 0; --bin) {
-                acc += s_hist[bin];
-                if (acc >= keep_blocks) {
+                if (acc + s_hist[bin] >= keep_blocks) {
                     cut_bin = bin;
                     break;
                 }
+                acc += s_hist[bin];
             }
-            s_thresh = (inv_span > 0.0f) ? (b_min + ((float)cut_bin / inv_span)) : b_min;
+            s_cut_bin = cut_bin;
+            s_tie_budget = max(0, keep_blocks - acc);
         }
         __syncthreads();
-        const float thresh = s_thresh;
+        const int cut_bin = s_cut_bin;
+        const int tie_budget = s_tie_budget;
 
-        // Pass C: collect up to keep_blocks winning block indices (reads cached s_bscores across 256 threads when cached!)
+        // Pass C: needle-preserving 2-tier selection (all bin > cut_bin guaranteed; cut_bin capped at tie_budget!)
         if (cached) {
             for (int b = tid; b < n_blocks; b += 256) {
-                if (s_bscores[b] >= thresh) {
+                int bin = (int)((s_bscores[b] - b_min) * inv_span);
+                bin = max(0, min(63, bin));
+                if (bin > cut_bin) {
                     const int idx = atomicAdd(&s_sel_cnt, 1);
                     if (idx < keep_blocks) {
                         s_sel[idx] = b;
+                    }
+                } else if (bin == cut_bin && tie_budget > 0) {
+                    const int ti = atomicAdd(&s_tie_cnt, 1);
+                    if (ti < tie_budget) {
+                        const int idx = atomicAdd(&s_sel_cnt, 1);
+                        if (idx < keep_blocks) {
+                            s_sel[idx] = b;
+                        }
                     }
                 }
             }
         } else {
             for (int b = warp; b < n_blocks; b += 8) {
                 const float sc = score_block(b);
-                if (lane == 0 && sc >= thresh) {
-                    const int idx = atomicAdd(&s_sel_cnt, 1);
-                    if (idx < keep_blocks) {
-                        s_sel[idx] = b;
+                if (lane == 0) {
+                    int bin = (int)((sc - b_min) * inv_span);
+                    bin = max(0, min(63, bin));
+                    if (bin > cut_bin) {
+                        const int idx = atomicAdd(&s_sel_cnt, 1);
+                        if (idx < keep_blocks) {
+                            s_sel[idx] = b;
+                        }
+                    } else if (bin == cut_bin && tie_budget > 0) {
+                        const int ti = atomicAdd(&s_tie_cnt, 1);
+                        if (ti < tie_budget) {
+                            const int idx = atomicAdd(&s_sel_cnt, 1);
+                            if (idx < keep_blocks) {
+                                s_sel[idx] = b;
+                            }
+                        }
                     }
                 }
             }
@@ -803,7 +849,7 @@ __global__ void __launch_bounds__(256) qwen4_qsa_sparse_score_1row_kernel(
     __syncthreads();
 
     for (int b = g_warp; b < n_blocks; b += n_warps) {
-        const uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(idx_k_blk + (size_t)b * 128) + lane);
+        const uint32_t k4 = *(reinterpret_cast<const uint32_t*>(idx_k_blk + (size_t)b * 128) + lane);
         const float2 kf0 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(k4 & 0xffffu)));
         const float2 kf1 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(k4 >> 16)));
         const int c4 = lane << 2;
@@ -997,7 +1043,7 @@ __global__ void __launch_bounds__(256) qwen4_qsa_decode_splitk_gqa8_kernel(
     float od[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        qd[i] = __ldg(&q[q_base + lane + i * 32]) * scale;
+        qd[i] = q[q_base + lane + i * 32] * scale;
         od[i] = 0.0f;
     }
     float m_run = -INFINITY;
@@ -1019,8 +1065,8 @@ __global__ void __launch_bounds__(256) qwen4_qsa_decode_splitk_gqa8_kernel(
         const int ld_c = (tid & 63) << 2; // 0..252 step 4 (4 FP8 bytes = uint32_t)
         if (ld_u < n_t) {
             const size_t kv_base = ((size_t)(t0 + ld_u) * n_head_kv + hk) * 256 + ld_c;
-            const uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(k_cache + kv_base));
-            const uint32_t v4 = __ldg(reinterpret_cast<const uint32_t*>(v_cache + kv_base));
+            const uint32_t k4 = *reinterpret_cast<const uint32_t*>(k_cache + kv_base);
+            const uint32_t v4 = *reinterpret_cast<const uint32_t*>(v_cache + kv_base);
             const float2 kf0 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(k4 & 0xffffu)));
             const float2 kf1 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(k4 >> 16)));
             const float2 vf0 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(v4 & 0xffffu)));
@@ -1121,9 +1167,8 @@ __global__ void __launch_bounds__(256) qwen4_qsa_prep_all_1row_kernel(
         float out_v = s_v[d];
         if (d < n_rot) {
             const int i = (d < half) ? d : (d - half);
-            const float ang = (float)pos * powf(rope_theta, -(float)(2 * i) / (float)n_rot);
             float sv, cv;
-            __sincosf(ang, &sv, &cv);
+            qsa_rope_sincos(pos, i, n_rot, rope_theta, sv, cv);
             out_v = (d < half) ? (s_v[i] * cv - s_v[i + half] * sv)
                                : (s_v[i + half] * cv + s_v[i] * sv);
         }
@@ -1133,7 +1178,7 @@ __global__ void __launch_bounds__(256) qwen4_qsa_prep_all_1row_kernel(
     }
 
     if (bid < n_head + n_head_kv) {
-        if (pos >= max_ctx) {
+        if (pos < 0 || pos >= max_ctx) {
             barbatos_pdl_launch_dependents();
             return;
         }
@@ -1156,9 +1201,8 @@ __global__ void __launch_bounds__(256) qwen4_qsa_prep_all_1row_kernel(
         float out_v = s_v[d];
         if (d < n_rot) {
             const int i = (d < half) ? d : (d - half);
-            const float ang = (float)pos * powf(rope_theta, -(float)(2 * i) / (float)n_rot);
             float sv, cv;
-            __sincosf(ang, &sv, &cv);
+            qsa_rope_sincos(pos, i, n_rot, rope_theta, sv, cv);
             out_v = (d < half) ? (s_v[i] * cv - s_v[i + half] * sv)
                                : (s_v[i + half] * cv + s_v[i] * sv);
         }
@@ -1186,9 +1230,8 @@ __global__ void __launch_bounds__(256) qwen4_qsa_prep_all_1row_kernel(
             float out_v = s_v[d];
             if (d < n_rot) {
                 const int i = (d < half) ? d : (d - half);
-                const float ang = (float)pos * powf(rope_theta, -(float)(2 * i) / (float)n_rot);
                 float sv, cv;
-                __sincosf(ang, &sv, &cv);
+                qsa_rope_sincos(pos, i, n_rot, rope_theta, sv, cv);
                 out_v = (d < half) ? (s_v[i] * cv - s_v[i + half] * sv)
                                    : (s_v[i + half] * cv + s_v[i] * sv);
             }
@@ -1199,11 +1242,11 @@ __global__ void __launch_bounds__(256) qwen4_qsa_prep_all_1row_kernel(
     }
 
     // ibid == 4: raw key append into 32-token ring + 4-token block compression when (pos & 3) == 3
-    if (pos < max_ctx && d < 128) {
+    if (pos >= 0 && pos < max_ctx && d < 128) {
         idx_k_raw_cache[(size_t)(pos & (QSA_IDX_RAW_RING - 1)) * 128 + d] = idx_k_in[d];
     }
     __syncthreads();
-    if ((pos & 3) == 3 && pos < max_ctx) {
+    if (pos >= 0 && (pos & 3) == 3 && pos < max_ctx) {
         const int b = pos >> 2;
         const int p0 = b << 2;
         const int rb = p0 & (QSA_IDX_RAW_RING - 1);
@@ -1227,9 +1270,8 @@ __global__ void __launch_bounds__(256) qwen4_qsa_prep_all_1row_kernel(
             float out_v = s_v[d];
             if (d < n_rot) {
                 const int i = (d < half) ? d : (d - half);
-                const float ang = (float)p0 * powf(rope_theta, -(float)(2 * i) / (float)n_rot);
                 float sv, cv;
-                __sincosf(ang, &sv, &cv);
+                qsa_rope_sincos(p0, i, n_rot, rope_theta, sv, cv);
                 out_v = (d < half) ? (s_v[i] * cv - s_v[i + half] * sv)
                                    : (s_v[i + half] * cv + s_v[i] * sv);
             }
@@ -1281,8 +1323,8 @@ __global__ void __launch_bounds__(256) qwen4_qsa_decode_splitk_reduce_kernel(
     const float y = acc * sigmoid_qsa(gate[q_base]);
     if (out_q8 != nullptr) {
         const float amax = warp_max_qsa(fabsf(y));
-        const float scale = amax / 127.0f;
-        const float inv_s = (scale > 0.0f) ? (127.0f / amax) : 0.0f;
+        const float scale = (amax > 1e-30f) ? (amax / 127.0f) : 0.0f;
+        const float inv_s = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
         const int32_t qi = max(-127, min(127, __float2int_rn(y * inv_s))) & 0xFF;
         const int32_t q1 = __shfl_down_sync(0xffffffffu, qi, 1);
         const int32_t q2 = __shfl_down_sync(0xffffffffu, qi, 2);
@@ -1524,234 +1566,38 @@ __global__ void __launch_bounds__(128, 3) qwen4_qsa_prefill_indexer_mma_kernel(
     int32_t pos_start,
     int32_t budget
 ) {
+    (void)idx_q;
+    (void)idx_k_blk;
     const int r0 = blockIdx.x * 16;
     if (r0 >= rows) return;
     const int n_q = min(16, rows - r0);
     const int keep_blocks = min((budget / 2) >> 2, 512);
-
     const int tid = threadIdx.x; // 0..127
-    const int warp = tid >> 5;   // 0..3 -> owns indexer head ih = warp
-    const int lane = tid & 31;   // 0..31
-    const int grp = lane >> 2;   // 0..7
-    const int t4 = lane & 3;     // 0..3
 
-    __shared__ __half s_idx_q[4][16][136]; // 17,408 B
-    __shared__ __half s_idx_k[16][136];    //  4,352 B
-    __shared__ float s_head_sc[4][16][16]; //  4,096 B
-    __shared__ int s_hist[16][64];         //  4,096 B
     __shared__ int s_nblk[16];
-    __shared__ float s_min[16];
-    __shared__ float s_max[16];
-    __shared__ float s_inv_span[16];
-    __shared__ float s_thresh[16];
-    __shared__ float s_thresh_strict[16];
-    __shared__ int s_tie_budget[16];
-    __shared__ int s_tie_cnt[16];
-    __shared__ int s_cnt[16];
 
-    int max_n_blocks = 0;
     if (tid < 16) {
         int nb = 0;
         if (tid < n_q) {
             const int seq_len = pos_start + r0 + tid + 1;
             if (seq_len > budget) {
                 const int local_start = ((seq_len - (budget / 2)) & ~3);
-                nb = local_start >> 2;
+                nb = min(max(0, local_start >> 2), keep_blocks);
             }
         }
         s_nblk[tid] = nb;
-        s_min[tid] = INFINITY;
-        s_max[tid] = -INFINITY;
-        s_cnt[tid] = 0;
-        s_tie_cnt[tid] = 0;
-    }
-    for (int i = tid; i < 16 * 64; i += 128) {
-        s_hist[i >> 6][i & 63] = 0;
-    }
-    __syncthreads();
-    for (int q = 0; q < 16; ++q) {
-        max_n_blocks = max(max_n_blocks, s_nblk[q]);
-    }
-
-    // Fast path: all rows in this 16-row tile are exact (<= budget) or have <= keep_blocks blocks!
-    if (max_n_blocks == 0) {
-        if (tid < n_q) sel_cnt_out[r0 + tid] = 0;
-        return;
-    }
-    if (max_n_blocks <= keep_blocks) {
-        for (int qi = 0; qi < n_q; ++qi) {
-            const int nb = s_nblk[qi];
-            int32_t* dst = sel_blocks_out + (size_t)(r0 + qi) * 512;
-            for (int b = tid; b < nb; b += 128) {
-                dst[b] = b;
-            }
-        }
-        if (tid < n_q) sel_cnt_out[r0 + tid] = s_nblk[tid];
-        return;
-    }
-
-    // Load 4 heads x 16 query rows x 128 dims into FP16 SMEM ONCE!
-    for (int idx = tid; idx < 4 * 16 * 128; idx += 128) {
-        const int ih = idx >> 11;
-        const int rem = idx & 2047;
-        const int qi = rem >> 7;
-        const int d = rem & 127;
-        float v = 0.0f;
-        if (qi < n_q) {
-            v = idx_q[((size_t)(r0 + qi) * 4 + ih) * 128 + d];
-        }
-        s_idx_q[ih][qi][d] = __float2half(v);
     }
     __syncthreads();
 
-    auto score_tile_16 = [&](int b0) {
-        const int n_b = min(16, max_n_blocks - b0);
-        for (int idx = tid; idx < 16 * 32; idx += 128) {
-            const int bi = idx >> 5;
-            const int d4 = (idx & 31) << 2;
-            if (bi < n_b) {
-                const uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(&idx_k_blk[(size_t)(b0 + bi) * 128 + d4]));
-                *reinterpret_cast<__half2*>(&s_idx_k[bi][d4    ]) = fp8x2_e4m3_to_half2((uint16_t)(k4 & 0xffffu));
-                *reinterpret_cast<__half2*>(&s_idx_k[bi][d4 + 2]) = fp8x2_e4m3_to_half2((uint16_t)(k4 >> 16));
-            } else {
-                *reinterpret_cast<uint32_t*>(&s_idx_k[bi][d4    ]) = 0u;
-                *reinterpret_cast<uint32_t*>(&s_idx_k[bi][d4 + 2]) = 0u;
-            }
+    // Only dispatched when max_n_blocks <= keep_blocks: emit identity indices [0..nb) per row.
+    for (int qi = 0; qi < n_q; ++qi) {
+        const int nb = s_nblk[qi];
+        int32_t* dst = sel_blocks_out + (size_t)(r0 + qi) * 512;
+        for (int b = tid; b < nb; b += 128) {
+            dst[b] = b;
         }
-        __syncthreads();
-
-        float sc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float sc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-        for (int ks = 0; ks < 128; ks += 16) {
-            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_idx_q[warp][grp    ][ks + t4 * 2    ]);
-            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_idx_q[warp][grp + 8][ks + t4 * 2    ]);
-            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_idx_q[warp][grp    ][ks + t4 * 2 + 8]);
-            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_idx_q[warp][grp + 8][ks + t4 * 2 + 8]);
-            const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&s_idx_k[grp    ][ks + t4 * 2    ]);
-            const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&s_idx_k[grp    ][ks + t4 * 2 + 8]);
-            qsa_mma_m16n8k16_f16(sc0[0], sc0[1], sc0[2], sc0[3], a0, a1, a2, a3, b00, b01);
-            const uint32_t b10 = *reinterpret_cast<const uint32_t*>(&s_idx_k[grp + 8][ks + t4 * 2    ]);
-            const uint32_t b11 = *reinterpret_cast<const uint32_t*>(&s_idx_k[grp + 8][ks + t4 * 2 + 8]);
-            qsa_mma_m16n8k16_f16(sc1[0], sc1[1], sc1[2], sc1[3], a0, a1, a2, a3, b10, b11);
-        }
-        s_head_sc[warp][grp    ][t4 * 2    ] = fmaxf(sc0[0], 0.0f);
-        s_head_sc[warp][grp    ][t4 * 2 + 1] = fmaxf(sc0[1], 0.0f);
-        s_head_sc[warp][grp + 8][t4 * 2    ] = fmaxf(sc0[2], 0.0f);
-        s_head_sc[warp][grp + 8][t4 * 2 + 1] = fmaxf(sc0[3], 0.0f);
-        s_head_sc[warp][grp    ][8 + t4 * 2    ] = fmaxf(sc1[0], 0.0f);
-        s_head_sc[warp][grp    ][8 + t4 * 2 + 1] = fmaxf(sc1[1], 0.0f);
-        s_head_sc[warp][grp + 8][8 + t4 * 2    ] = fmaxf(sc1[2], 0.0f);
-        s_head_sc[warp][grp + 8][8 + t4 * 2 + 1] = fmaxf(sc1[3], 0.0f);
-        __syncthreads();
-    };
-
-    // 8 threads per query row (`qi = tid >> 3`, `t8 = tid & 7`), each handles `bi = t8` and `bi = t8 + 8`!
-    const int qi_own = tid >> 3; // 0..15
-    const int t8 = tid & 7;      // 0..7
-    const int my_nb = s_nblk[qi_own];
-
-    // Pass A: min/max across all blocks (zero atomics — 3-step 8-lane butterfly reduction!)
-    float lmin = INFINITY;
-    float lmax = -INFINITY;
-    for (int b0 = 0; b0 < max_n_blocks; b0 += 16) {
-        score_tile_16(b0);
-        for (int step = 0; step < 2; ++step) {
-            const int bi = t8 + step * 8;
-            if (b0 + bi < my_nb) {
-                const float sc = s_head_sc[0][qi_own][bi] + s_head_sc[1][qi_own][bi]
-                               + s_head_sc[2][qi_own][bi] + s_head_sc[3][qi_own][bi];
-                lmin = fminf(lmin, sc);
-                lmax = fmaxf(lmax, sc);
-            }
-        }
-        __syncthreads();
     }
-    lmin = fminf(lmin, __shfl_xor_sync(0xffffffff, lmin, 4));
-    lmin = fminf(lmin, __shfl_xor_sync(0xffffffff, lmin, 2));
-    lmin = fminf(lmin, __shfl_xor_sync(0xffffffff, lmin, 1));
-    lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffff, lmax, 4));
-    lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffff, lmax, 2));
-    lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffff, lmax, 1));
-    if (t8 == 0) {
-        s_min[qi_own] = (my_nb > 0) ? lmin : 0.0f;
-        s_max[qi_own] = (my_nb > 0) ? lmax : 0.0f;
-        s_inv_span[qi_own] = (my_nb > 0 && lmax > lmin + 1e-6f) ? (63.0f / (lmax - lmin)) : 0.0f;
-    }
-    __syncthreads();
-    const float my_min = s_min[qi_own];
-    const float my_inv = s_inv_span[qi_own];
-
-    // Pass B: 64-bin quantile histogram per query row
-    for (int b0 = 0; b0 < max_n_blocks; b0 += 16) {
-        score_tile_16(b0);
-        for (int step = 0; step < 2; ++step) {
-            const int bi = t8 + step * 8;
-            if (b0 + bi < my_nb) {
-                const float sc = s_head_sc[0][qi_own][bi] + s_head_sc[1][qi_own][bi]
-                               + s_head_sc[2][qi_own][bi] + s_head_sc[3][qi_own][bi];
-                int bin = (int)((sc - my_min) * my_inv);
-                bin = max(0, min(63, bin));
-                atomicAdd(&s_hist[qi_own][bin], 1);
-            }
-        }
-        __syncthreads();
-    }
-    if (tid < 16) {
-        int acc = 0;
-        int above_cnt = 0;
-        int cut_bin = 0;
-        for (int bin = 63; bin >= 0; --bin) {
-            if (acc + s_hist[tid][bin] >= keep_blocks) {
-                above_cnt = acc;
-                cut_bin = bin;
-                break;
-            }
-            acc += s_hist[tid][bin];
-        }
-        if (s_inv_span[tid] > 0.0f) {
-            s_thresh[tid] = s_min[tid] + ((float)cut_bin / s_inv_span[tid]);
-            s_thresh_strict[tid] = s_min[tid] + ((float)(cut_bin + 1) / s_inv_span[tid]);
-        } else {
-            s_thresh[tid] = s_min[tid];
-            s_thresh_strict[tid] = INFINITY;
-        }
-        s_tie_budget[tid] = max(0, keep_blocks - above_cnt);
-    }
-    __syncthreads();
-    const float my_thresh = s_thresh[qi_own];
-    const float my_strict = s_thresh_strict[qi_own];
-    const int my_tie_budget = s_tie_budget[qi_own];
-    int32_t* my_sel_out = sel_blocks_out + (size_t)(r0 + qi_own) * 512;
-
-    // Pass C: strictly keep ALL blocks above `cut_bin` (never dropping late-context needles!),
-    // then fill only the exact `tie_budget` remaining slots from `cut_bin`.
-    for (int b0 = 0; b0 < max_n_blocks; b0 += 16) {
-        score_tile_16(b0);
-        for (int step = 0; step < 2; ++step) {
-            const int bi = t8 + step * 8;
-            if (b0 + bi < my_nb) {
-                const float sc = s_head_sc[0][qi_own][bi] + s_head_sc[1][qi_own][bi]
-                               + s_head_sc[2][qi_own][bi] + s_head_sc[3][qi_own][bi];
-                bool take = false;
-                if (sc >= my_strict) {
-                    take = true;
-                } else if (sc >= my_thresh) {
-                    take = (atomicAdd(&s_tie_cnt[qi_own], 1) < my_tie_budget);
-                }
-                if (take) {
-                    const int idx = atomicAdd(&s_cnt[qi_own], 1);
-                    if (idx < keep_blocks) {
-                        my_sel_out[idx] = b0 + bi;
-                    }
-                }
-            }
-        }
-        __syncthreads();
-    }
-    if (tid < n_q) {
-        sel_cnt_out[r0 + tid] = min(s_cnt[tid], keep_blocks);
-    }
+    if (tid < n_q) sel_cnt_out[r0 + tid] = s_nblk[tid];
 }
 
 // Kernel 1a (1-Pass Split-B Exact FP16-Radix Prefill Indexer):
@@ -1787,8 +1633,8 @@ __global__ void __launch_bounds__(128, 2) qwen4_qsa_prefill_score_hist_mma_kerne
     const int t_hi = (total_tiles * (sp + 1)) / n_sp;
     if (t_lo >= t_hi) return;
 
-    __shared__ __half s_idx_q[4][16][128];
-    __shared__ __half s_idx_k[16][128];
+    __shared__ __half s_idx_q[4][16][136];
+    __shared__ __half s_idx_k[16][136];
     __shared__ float s_head_sc[4][16][16];
     __shared__ int32_t s_hist[16][256];
     __shared__ int32_t s_nblk[16];
@@ -1868,7 +1714,8 @@ __global__ void __launch_bounds__(128, 2) qwen4_qsa_prefill_score_hist_mma_kerne
             if (b_abs < my_nb) {
                 const float sc = s_head_sc[0][qi_own][bi] + s_head_sc[1][qi_own][bi]
                                + s_head_sc[2][qi_own][bi] + s_head_sc[3][qi_own][bi];
-                const uint16_t hb = __half_as_ushort(__float2half(sc));
+                const float sc_safe = isfinite(sc) ? fminf(sc, 65504.0f) : 0.0f;
+                const uint16_t hb = __half_as_ushort(__float2half(sc_safe));
                 my_scores[b_abs] = hb;
                 const int bin = min(255, (int)(hb >> 7));
                 atomicAdd(&s_hist[qi_own][bin], 1);
@@ -1902,7 +1749,7 @@ __global__ void __launch_bounds__(256) qwen4_qsa_prefill_select_bins_kernel(
     const int r_abs = wave_r0 + r_loc;
     const int tid = threadIdx.x;
     const int32_t sl = pos_start + r_abs + 1;
-    const int32_t keep_blocks = (budget / 2) >> 2;
+    const int32_t keep_blocks = min((budget / 2) >> 2, 512);
     const int32_t nb = (sl > budget) ? max(0, ((sl - (budget / 2)) & ~3) >> 2) : 0;
     int32_t* dst = sel_blocks_out + (size_t)r_abs * 512;
 
@@ -2084,8 +1931,8 @@ __global__ void __launch_bounds__(128, 4) qwen4_qsa_prefill_sparse_attn_kernel(
             m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffff, m_tile, 1));
             const float m_old = s_m[qh];
             const float m_new = fmaxf(m_old, m_tile);
-            const float alpha = (m_old > -1e30f) ? __expf(m_old - m_new) : 0.0f;
-            const float pv = (lane < n_k && m_new > -1e30f) ? __expf(sv - m_new) : 0.0f;
+            const float alpha = (m_old > -INFINITY) ? __expf(m_old - m_new) : 0.0f;
+            const float pv = (lane < n_k && m_new > -INFINITY) ? __expf(sv - m_new) : 0.0f;
             float l_tile = pv;
             l_tile += __shfl_xor_sync(0xffffffff, l_tile, 8);
             l_tile += __shfl_xor_sync(0xffffffff, l_tile, 4);
@@ -2120,13 +1967,6 @@ __global__ void __launch_bounds__(128, 4) qwen4_qsa_prefill_sparse_attn_kernel(
         }
         __syncthreads();
     };
-
-    auto load_kv_token4 = [&](int ki, int tok_pos, bool valid) {
-        // Each thread in a 64-thread group loads 4 consecutive FP8 bytes -> 2 half2 writes
-        // Call via vectorized loop below.
-        (void)ki; (void)tok_pos; (void)valid;
-    };
-    (void)load_kv_token4;
 
     if (seq_len <= budget) {
         for (int t0 = 0; t0 <= pos; t0 += 16) {
@@ -2238,7 +2078,9 @@ int32_t barbatos_qwen4_qsa_q_prep_f32(
     float eps,
     void* stream
 ) {
-    qwen4_qsa_q_prep_kernel<<<(unsigned)(rows * n_head), 256, 0, (cudaStream_t)stream>>>(
+    if (rows <= 0 || n_head <= 0) return 0;
+    if (head_dim != 256 || pos_start < 0) return (int32_t)cudaErrorInvalidValue;
+    qwen4_qsa_q_prep_kernel<<<(unsigned)((int64_t)rows * n_head), 256, 0, (cudaStream_t)stream>>>(
         q_proj, q_norm, q_out, gate_out, pos_start, nullptr, n_head, head_dim, n_rot, rope_theta, eps);
     return (int32_t)cudaGetLastError();
 }
@@ -2257,7 +2099,9 @@ int32_t barbatos_qwen4_qsa_q_prep_dpos_f32(
     float eps,
     void* stream
 ) {
-    qwen4_qsa_q_prep_kernel<<<(unsigned)(rows * n_head), 256, 0, (cudaStream_t)stream>>>(
+    if (rows <= 0 || n_head <= 0) return 0;
+    if (head_dim != 256) return (int32_t)cudaErrorInvalidValue;
+    qwen4_qsa_q_prep_kernel<<<(unsigned)((int64_t)rows * n_head), 256, 0, (cudaStream_t)stream>>>(
         q_proj, q_norm, q_out, gate_out, 0, pos_dev, n_head, head_dim, n_rot, rope_theta, eps);
     return (int32_t)cudaGetLastError();
 }
@@ -2278,7 +2122,9 @@ int32_t barbatos_qwen4_qsa_kv_commit_f32(
     float eps,
     void* stream
 ) {
-    qwen4_qsa_kv_commit_kernel<<<(unsigned)(rows * n_head_kv), 256, 0, (cudaStream_t)stream>>>(
+    if (rows <= 0 || n_head_kv <= 0) return 0;
+    if (head_dim != 256 || pos_start < 0) return (int32_t)cudaErrorInvalidValue;
+    qwen4_qsa_kv_commit_kernel<<<(unsigned)((int64_t)rows * n_head_kv), 256, 0, (cudaStream_t)stream>>>(
         k_proj, v_proj, k_norm, k_cache, v_cache, pos_start, nullptr, max_ctx, n_head_kv, head_dim, n_rot, rope_theta, eps);
     return (int32_t)cudaGetLastError();
 }
@@ -2299,7 +2145,9 @@ int32_t barbatos_qwen4_qsa_kv_commit_dpos_f32(
     float eps,
     void* stream
 ) {
-    qwen4_qsa_kv_commit_kernel<<<(unsigned)(rows * n_head_kv), 256, 0, (cudaStream_t)stream>>>(
+    if (rows <= 0 || n_head_kv <= 0) return 0;
+    if (head_dim != 256) return (int32_t)cudaErrorInvalidValue;
+    qwen4_qsa_kv_commit_kernel<<<(unsigned)((int64_t)rows * n_head_kv), 256, 0, (cudaStream_t)stream>>>(
         k_proj, v_proj, k_norm, k_cache, v_cache, 0, pos_dev, max_ctx, n_head_kv, head_dim, n_rot, rope_theta, eps);
     return (int32_t)cudaGetLastError();
 }
@@ -2320,7 +2168,9 @@ int32_t barbatos_qwen4_qsa_indexer_prep_f32(
     float eps,
     void* stream
 ) {
-    qwen4_qsa_indexer_prep_kernel<<<(unsigned)(rows * 4 + 1), 128, 0, (cudaStream_t)stream>>>(
+    if (rows <= 0) return 0;
+    if (pos_start < 0) return (int32_t)cudaErrorInvalidValue;
+    qwen4_qsa_indexer_prep_kernel<<<(unsigned)((int64_t)rows * 4 + 1), 128, 0, (cudaStream_t)stream>>>(
         idx_q_in, idx_k_in, idx_q_norm, idx_k_norm, idx_q_out, idx_k_raw_cache, idx_k_blk_cache,
         pos_start, nullptr, rows, max_ctx, n_rot, rope_theta, eps);
     return (int32_t)cudaGetLastError();
@@ -2342,7 +2192,8 @@ int32_t barbatos_qwen4_qsa_indexer_prep_dpos_f32(
     float eps,
     void* stream
 ) {
-    qwen4_qsa_indexer_prep_kernel<<<(unsigned)(rows * 4 + 1), 128, 0, (cudaStream_t)stream>>>(
+    if (rows <= 0) return 0;
+    qwen4_qsa_indexer_prep_kernel<<<(unsigned)((int64_t)rows * 4 + 1), 128, 0, (cudaStream_t)stream>>>(
         idx_q_in, idx_k_in, idx_q_norm, idx_k_norm, idx_q_out, idx_k_raw_cache, idx_k_blk_cache,
         0, pos_dev, rows, max_ctx, n_rot, rope_theta, eps);
     return (int32_t)cudaGetLastError();
@@ -2364,19 +2215,21 @@ int32_t barbatos_qwen4_qsa_attn_gate_f32(
     int32_t budget,
     void* stream
 ) {
-    if (head_dim == 256 && n_head_kv > 0 && n_head == n_head_kv * 8) {
+    if (rows <= 0 || n_head <= 0 || n_head_kv <= 0) return 0;
+    if (head_dim != 256 || pos_start < 0) return (int32_t)cudaErrorInvalidValue;
+    if (n_head == n_head_kv * 8) {
         if (rows >= 16 && (pos_start + rows) <= budget) {
             dim3 grid((unsigned)n_head, (unsigned)((rows + 15) / 16));
             qwen4_qsa_prefill_exact_mma_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
                 q, gate, k_cache, v_cache, out, rows, pos_start, n_head, n_head_kv);
             return (int32_t)cudaGetLastError();
         }
-        qwen4_qsa_attn_gate_gqa8_kernel<<<(unsigned)(rows * n_head_kv), 256, 0, (cudaStream_t)stream>>>(
+        qwen4_qsa_attn_gate_gqa8_kernel<<<(unsigned)((int64_t)rows * n_head_kv), 256, 0, (cudaStream_t)stream>>>(
             q, gate, k_cache, v_cache, idx_q, idx_k_blk, out,
             pos_start, nullptr, n_head, n_head_kv, budget);
         return (int32_t)cudaGetLastError();
     }
-    qwen4_qsa_attn_gate_kernel<<<(unsigned)(rows * n_head), 256, 0, (cudaStream_t)stream>>>(
+    qwen4_qsa_attn_gate_kernel<<<(unsigned)((int64_t)rows * n_head), 256, 0, (cudaStream_t)stream>>>(
         q, gate, k_cache, v_cache, idx_q, idx_k_blk, out,
         pos_start, nullptr, n_head, n_head_kv, head_dim, budget);
     return (int32_t)cudaGetLastError();
@@ -2398,13 +2251,15 @@ int32_t barbatos_qwen4_qsa_attn_gate_dpos_f32(
     int32_t budget,
     void* stream
 ) {
-    if (head_dim == 256 && n_head_kv > 0 && n_head == n_head_kv * 8) {
-        qwen4_qsa_attn_gate_gqa8_kernel<<<(unsigned)(rows * n_head_kv), 256, 0, (cudaStream_t)stream>>>(
+    if (rows <= 0 || n_head <= 0 || n_head_kv <= 0) return 0;
+    if (head_dim != 256) return (int32_t)cudaErrorInvalidValue;
+    if (n_head == n_head_kv * 8) {
+        qwen4_qsa_attn_gate_gqa8_kernel<<<(unsigned)((int64_t)rows * n_head_kv), 256, 0, (cudaStream_t)stream>>>(
             q, gate, k_cache, v_cache, idx_q, idx_k_blk, out,
             0, pos_dev, n_head, n_head_kv, budget);
         return (int32_t)cudaGetLastError();
     }
-    qwen4_qsa_attn_gate_kernel<<<(unsigned)(rows * n_head), 256, 0, (cudaStream_t)stream>>>(
+    qwen4_qsa_attn_gate_kernel<<<(unsigned)((int64_t)rows * n_head), 256, 0, (cudaStream_t)stream>>>(
         q, gate, k_cache, v_cache, idx_q, idx_k_blk, out,
         0, pos_dev, n_head, n_head_kv, head_dim, budget);
     return (int32_t)cudaGetLastError();
@@ -2480,6 +2335,9 @@ int32_t barbatos_qwen4_qsa_prep_all_1row_f32(
     float eps,
     void* stream
 ) {
+    if (head_dim != 256 || n_head <= 0 || n_head_kv <= 0 || (pos_dev == nullptr && pos_start < 0)) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
     const unsigned grid = (unsigned)(n_head + n_head_kv + 5);
     return (int32_t)barbatos_launch_pdl(
         qwen4_qsa_prep_all_1row_kernel, dim3(grid), dim3(256), 0, stream,
@@ -2505,28 +2363,30 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_f32(
     int32_t budget,
     void* stream
 ) {
-    if (rows >= 1 && rows <= 8 && head_dim == 256 && n_head == 16 && n_head_kv == 2 && split_scratch != nullptr) {
+    if (rows <= 0) return 0;
+    if (head_dim != 256 || pos_start < 0) return (int32_t)cudaErrorInvalidValue;
+    if (rows >= 1 && rows <= 8 && n_head == 16 && n_head_kv == 2 && split_scratch != nullptr) {
         return launch_qsa_splitk_rows(
             q, gate, k_cache, v_cache, idx_q, idx_k_blk, out, nullptr, split_scratch,
             rows, pos_start, nullptr, n_head, n_head_kv, budget, stream);
     }
     if (rows > 8 && rows <= 2048 && (pos_start + rows) > budget
-        && head_dim == 256 && n_head == 16 && n_head_kv == 2 && split_scratch != nullptr) {
+        && n_head == 16 && n_head_kv == 2 && split_scratch != nullptr) {
         uint8_t* base = static_cast<uint8_t*>(split_scratch);
         int32_t* sel_blocks = reinterpret_cast<int32_t*>(base);
         int32_t* sel_cnt = reinterpret_cast<int32_t*>(base + QSA_PREFILL_OFF_SEL_CNT);
         const int32_t max_seq = pos_start + rows;
         const int32_t max_n_blocks = max(0, ((max_seq - (budget / 2)) & ~3) >> 2);
-        const int32_t keep_blocks = (budget / 2) >> 2;
+        const int32_t keep_blocks = min((budget / 2) >> 2, 512);
         if (max_n_blocks > keep_blocks) {
             // 1-Pass Split-B Exact 15-bit FP16-Radix Indexer inside existing 12 MiB split_scratch!
             // Layout after sel_cnt (4 MiB + 16 KiB): g_hist[wave_rows, 256] + score_u16[wave_rows, max_n_blocks] <= 7.8 MiB
             const size_t off_work = (QSA_PREFILL_OFF_SEL_CNT + 2048u * sizeof(int32_t) + 4095u) & ~size_t(4095u);
             const size_t avail_bytes = (12u * 1024u * 1024u) - off_work;
             const size_t per_row_bytes = 256u * sizeof(int32_t) + (size_t)max_n_blocks * sizeof(uint16_t);
-            int32_t wave_rows = (int32_t)(avail_bytes / per_row_bytes);
-            wave_rows = (wave_rows & ~15);
-            if (wave_rows < 16) wave_rows = 16;
+            if (avail_bytes < 4095u + per_row_bytes) return (int32_t)cudaErrorInvalidValue;
+            const int32_t max_wave = (int32_t)((avail_bytes - 4095u) / per_row_bytes);
+            int32_t wave_rows = (max_wave >= 16) ? (max_wave & ~15) : max(1, max_wave);
             if (wave_rows > rows) wave_rows = rows;
             for (int32_t wr0 = 0; wr0 < rows; wr0 += wave_rows) {
                 const int32_t wr = min(wave_rows, rows - wr0);
@@ -2584,7 +2444,9 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_dpos_f32(
     int32_t budget,
     void* stream
 ) {
-    if (rows >= 1 && rows <= 8 && head_dim == 256 && n_head == 16 && n_head_kv == 2 && split_scratch != nullptr) {
+    if (rows <= 0) return 0;
+    if (head_dim != 256) return (int32_t)cudaErrorInvalidValue;
+    if (rows >= 1 && rows <= 8 && n_head == 16 && n_head_kv == 2 && split_scratch != nullptr) {
         return launch_qsa_splitk_rows(
             q, gate, k_cache, v_cache, idx_q, idx_k_blk, out, nullptr, split_scratch,
             rows, 0, pos_dev, n_head, n_head_kv, budget, stream);
@@ -2610,6 +2472,9 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_dpos_f32(
     int32_t budget,
     void* stream
 ) {
+    if (rows <= 0 || rows > 8 || n_head != 16 || n_head_kv != 2 || split_scratch == nullptr) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
     return launch_qsa_splitk_rows(
         q, gate, k_cache, v_cache, idx_q, idx_k_blk, nullptr, out_q8, split_scratch,
         rows, 0, pos_dev, n_head, n_head_kv, budget, stream);
@@ -2631,6 +2496,9 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_1row_f32(
     int32_t budget,
     void* stream
 ) {
+    if (n_head != 16 || n_head_kv != 2 || split_scratch == nullptr || (pos_dev == nullptr && pos_start < 0)) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
     return launch_qsa_splitk_rows(
         q, gate, k_cache, v_cache, idx_q, idx_k_blk, nullptr, out_q8, split_scratch,
         1, pos_start, pos_dev, n_head, n_head_kv, budget, stream);

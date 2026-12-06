@@ -64,17 +64,18 @@ def load_inkling_vocab(pack_path: str, mf: ModelFile) -> dict[bytes, int]:
     raw = json.loads(read_section_bytes(pack_path, mf, "tokenizer/vocab.json"))
     inv = _bytes_to_unicode_inv()
     out: dict[bytes, int] = {}
+    skipped_non_bytelevel = 0
     for tok_str, tid in raw.items():
         if tok_str.startswith("<|") and tok_str.endswith("|>"):
             continue
-        try:
-            b = bytes(inv[ch] for ch in tok_str)
-            if b:
-                out[b] = int(tid)
-        except KeyError:
-            b = tok_str.encode("utf-8", "ignore")
-            if b:
-                out[b] = int(tid)
+        if not tok_str or any(ch not in inv for ch in tok_str):
+            skipped_non_bytelevel += 1
+            continue
+        b = bytes(inv[ch] for ch in tok_str)
+        if b:
+            out[b] = int(tid)
+    if skipped_non_bytelevel:
+        print(f"  [vocab] skipped {skipped_non_bytelevel} non-ByteLevel tokens from Inkling vocab.json")
     return out
 
 
@@ -96,29 +97,31 @@ def load_qwen4_vocab(pack_path: str, mf: ModelFile) -> dict[bytes, int]:
 def read_bf16_rows(pack_path: str, mf: ModelFile, meta: dict, tensor_name: str, row_ids: np.ndarray) -> np.ndarray:
     """Read selected rows from a BF16 [dim, vocab] (row-major [vocab, dim]) tensor in `gguf`."""
     tinfo = meta["tensors"][tensor_name]
+    if tinfo.get("type") != "BF16":
+        raise ValueError(f"{pack_path}:{tensor_name} expected type BF16, got {tinfo.get('type')!r}")
     dim, vocab = int(tinfo["shape"][0]), int(tinfo["shape"][1])
-    gguf_off, _gguf_sz, _gguf_sha = mf.sections["gguf"]
-    t_base = gguf_off + int(tinfo["offset"])
-    # Check if gguf section starts with GGUF header or raw tensor offsets!
-    # Wait: in BASALTMF, Inkling's `tensors[name].offset` is relative to the `gguf` data section!
-    # Verify offset base from `gguf` magic if needed.
-    with open(pack_path, "rb") as f:
-        f.seek(gguf_off)
-        magic = f.read(4)
-        if magic == b"GGUF":
-            # Inkling's meta stores offset relative to GGUF section start (includes header) OR data start?
-            # Verify via exact tensor bytes: output.weight offset + bytes <= gguf_sz
-            pass
-        mm = np.memmap(pack_path, dtype=np.uint16, mode="r", offset=t_base, shape=(vocab, dim))
-        u16 = np.array(mm[row_ids], dtype=np.uint16)
+    gguf_off, gguf_sz, _gguf_sha = mf.sections["gguf"]
+    rel_off = int(tinfo["offset"])
+    expected_bytes = vocab * dim * 2
+    if rel_off < 0 or rel_off + expected_bytes > gguf_sz:
+        raise ValueError(
+            f"{pack_path}:{tensor_name} range [{rel_off}, {rel_off + expected_bytes}) exceeds gguf section ({gguf_sz} B)"
+        )
+    t_base = gguf_off + rel_off
+    mm = np.memmap(pack_path, dtype=np.uint16, mode="r", offset=t_base, shape=(vocab, dim))
+    u16 = np.array(mm[row_ids], dtype=np.uint16)
     u32 = u16.astype(np.uint32) << 16
     return u32.view(np.float32)
 
 
 def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
-    u32 = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+    f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    u32 = f32.view(np.uint32)
     round_bias = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
-    return ((u32 + round_bias) >> np.uint32(16)).astype(np.uint16)
+    out = ((u32 + round_bias) >> np.uint32(16)).astype(np.uint16)
+    if np.isnan(f32).any():
+        out = np.where(np.isnan(f32), np.uint16(0x7FC0), out).astype(np.uint16)
+    return out
 
 
 def save_pkey(
@@ -236,6 +239,14 @@ def main() -> None:
             ea_tr = np.vstack([ea_tr, ja * 2.0])
             eb_tr = np.vstack([eb_tr, jb * 2.0])
 
+    if n_journal_pairs == 0:
+        print(
+            f"WARNING: n_journal_pairs == 0 — Plato's Key is trained ONLY on `{args.tensor}` "
+            "(unembedding/embedding space) and does NOT align mid-network L6/L16 hidden-state spaces! "
+            "Collect paired hidden states in dual_motor_journal.jsonl before enabling mid-network latent steering.",
+            file=sys.stderr,
+        )
+
     print(f"Solving exact Orthogonal Procrustes SVD on {len(ea_tr)} train anchors (+{n_journal_pairs} journal pairs)...")
     t_svd = time.perf_counter()
     # M = E_B^T E_A  [2048, 2304]
@@ -277,9 +288,38 @@ def main() -> None:
     bf16_cos = float(np.mean(np.sum(bf16_proj * eb_val, axis=1)))
 
     file_sha = save_pkey(args.out, W_a2b, W_b2a, sha_a, sha_b)
+    meta_out_path = args.out + ".meta.json"
+    meta_payload = {
+        "pkey_path": os.path.abspath(args.out),
+        "pkey_sha256": file_sha,
+        "tensor": args.tensor,
+        "sha_a": sha_a,
+        "sha_b": sha_b,
+        "dim_a": int(W_a2b.shape[1]),
+        "dim_b": int(W_a2b.shape[0]),
+        "n_train_anchors": int(len(valid_tr)),
+        "n_val_anchors": int(len(valid_val)),
+        "n_journal_pairs": int(n_journal_pairs),
+        "mid_network_aligned": bool(n_journal_pairs > 0),
+        "centering_applied_in_training": True,
+        "mu_a": mu_a.reshape(-1).astype(np.float32).tolist(),
+        "mu_b": mu_b.reshape(-1).astype(np.float32).tolist(),
+        "metrics": {
+            "gram_err": gram_err,
+            "baseline_cos": base_cos,
+            "procrustes_fp32_cos": proc_cos,
+            "procrustes_bf16_cos": bf16_cos,
+            "recall_at_1": r1,
+            "recall_at_5": r5,
+            "recall_at_10": r10,
+        },
+    }
+    with open(meta_out_path, "w", encoding="utf-8") as mf_out:
+        json.dump(meta_payload, mf_out)
     dt = time.perf_counter() - t0
     print(f"\n=== Plato's Key v1 Trained & Exported ({dt:.2f}s, SVD {svd_s:.2f}s) ===")
     print(f"  Output:             {args.out} ({os.path.getsize(args.out) / (1024*1024):.2f} MiB, sha256={file_sha[:16]}...)")
+    print(f"  Centering metadata: {meta_out_path} (mu_a[{len(meta_payload['mu_a'])}], mu_b[{len(meta_payload['mu_b'])}])")
     print(f"  Pinned pack A SHA:  {sha_a}")
     print(f"  Pinned pack B SHA:  {sha_b}")
     print(f"  Isometry ||WW^T-I||: {gram_err:.6f}")

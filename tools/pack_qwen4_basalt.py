@@ -22,6 +22,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -36,7 +37,7 @@ BASALT_TOOLS = pathlib.Path("/home/jeffrey-watts/model-tests/basalt-inkling-2026
 sys.path.insert(0, str(BASALT_TOOLS))
 from model_file import ModelFile, ModelWriter, TENSOR_ALIGN  # noqa: E402
 
-TYPE_ID = {"F32": 0, "F16": 1, "Q4_0": 2, "Q8_0": 8, "BF16": 30, "NVFP4": 40}
+TYPE_ID = {"F32": 0, "F16": 1, "Q4_0": 2, "Q8_0": 8, "I64": 27, "BF16": 30, "NVFP4": 40}
 
 GDN_K_HEADS = 16
 GDN_V_HEADS = 32
@@ -144,9 +145,17 @@ class CudaQuantizer:
     def nvfp4_matrix(self, bf16_u16: np.ndarray) -> tuple[np.ndarray, float]:
         """Quantize [rows, cols] BF16 uint16 -> (packed NVFP4 bytes, outer FP32 scale)."""
         arr = np.ascontiguousarray(bf16_u16, dtype="<u2")
+        if arr.ndim != 2:
+            raise ValueError(f"nvfp4_matrix expects 2D array, got shape {arr.shape}")
         rows, cols = arr.shape
-        f32 = (arr.astype(np.uint32) << 16).view(np.float32)
-        amax = float(np.max(np.abs(f32)))
+        if cols == 0 or cols % 64 != 0:
+            raise ValueError(f"nvfp4_matrix requires cols % 64 == 0 and cols > 0, got {cols}")
+        f32 = bf16_u16_to_f32(arr)
+        if not np.isfinite(f32).all():
+            raise ValueError(f"nvfp4_matrix received non-finite values (NaN/Inf) in shape {arr.shape}")
+        amax = float(np.max(np.abs(f32))) if f32.size else 0.0
+        if not math.isfinite(amax):
+            raise ValueError(f"nvfp4_matrix non-finite amax: {amax}")
         gs = max(amax / (6.0 * 448.0), 1e-12)
         out = np.empty((rows, (cols // 64) * 36), dtype=np.uint8)
         rc = self.lib.fp4q_rows_packed(arr.ctypes.data, rows, cols, float(gs), out.ctypes.data)
@@ -156,7 +165,14 @@ class CudaQuantizer:
 
     def q8_0_matrix(self, bf16_u16: np.ndarray) -> np.ndarray:
         arr = np.ascontiguousarray(bf16_u16, dtype="<u2")
+        if arr.ndim != 2:
+            raise ValueError(f"q8_0_matrix expects 2D array, got shape {arr.shape}")
         rows, cols = arr.shape
+        if cols == 0 or cols % 32 != 0:
+            raise ValueError(f"q8_0_matrix requires cols % 32 == 0 and cols > 0, got {cols}")
+        f32 = bf16_u16_to_f32(arr)
+        if not np.isfinite(f32).all():
+            raise ValueError(f"q8_0_matrix received non-finite values (NaN/Inf) in shape {arr.shape}")
         out = np.empty((rows, (cols // 32) * 34), dtype=np.uint8)
         rc = self.lib.q8_0_rows(arr.ctypes.data, rows, cols, out.ctypes.data)
         if rc != 0:
@@ -165,7 +181,14 @@ class CudaQuantizer:
 
     def q4_0_matrix(self, bf16_u16: np.ndarray) -> np.ndarray:
         arr = np.ascontiguousarray(bf16_u16, dtype="<u2")
+        if arr.ndim != 2:
+            raise ValueError(f"q4_0_matrix expects 2D array, got shape {arr.shape}")
         rows, cols = arr.shape
+        if cols == 0 or cols % 32 != 0:
+            raise ValueError(f"q4_0_matrix requires cols % 32 == 0 and cols > 0, got {cols}")
+        f32 = bf16_u16_to_f32(arr)
+        if not np.isfinite(f32).all():
+            raise ValueError(f"q4_0_matrix received non-finite values (NaN/Inf) in shape {arr.shape}")
         out = np.empty((rows, (cols // 32) * 18), dtype=np.uint8)
         rc = self.lib.q4_0_rows(arr.ctypes.data, rows, cols, out.ctypes.data)
         if rc != 0:
@@ -177,15 +200,28 @@ def bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
     return (np.ascontiguousarray(u16, dtype="<u2").astype(np.uint32) << 16).view(np.float32)
 
 
+def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
+    f32 = np.ascontiguousarray(arr, dtype="<f4")
+    u32 = f32.view("<u4")
+    round_bias = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+    out = ((u32 + round_bias) >> np.uint32(16)).astype("<u2")
+    if np.isnan(f32).any():
+        out = np.where(np.isnan(f32), np.uint16(0x7FC0), out).astype("<u2")
+    return out
+
+
 def gdn_block_source(v_heads: int = GDN_V_HEADS) -> np.ndarray:
+    assert v_heads % GDN_K_HEADS == 0, f"v_heads={v_heads} must be divisible by GDN_K_HEADS={GDN_K_HEADS}"
     j = np.arange(v_heads)
     return (j % GDN_K_HEADS) * (v_heads // GDN_K_HEADS) + j // GDN_K_HEADS
 
 
 def gdn_index(n: int, first: int, v_heads: int = GDN_V_HEADS) -> np.ndarray:
+    assert first >= 0 and (n - first) == v_heads * GDN_HEAD_DIM, (
+        f"gdn_index mismatch: n={n}, first={first}, expected (n - first) == {v_heads * GDN_HEAD_DIM}"
+    )
     idx = np.arange(n)
-    blocks = (n - first) // GDN_HEAD_DIM
-    idx[first:] = first + (gdn_block_source(v_heads)[:blocks, None] * GDN_HEAD_DIM + np.arange(GDN_HEAD_DIM)).reshape(-1)
+    idx[first:] = first + (gdn_block_source(v_heads)[:, None] * GDN_HEAD_DIM + np.arange(GDN_HEAD_DIM)).reshape(-1)
     return idx
 
 
@@ -230,17 +266,34 @@ class SafetensorsIndex:
         raw = np.fromfile(path, dtype=np.uint8, count=n, offset=off)
         if dt == "BF16":
             return raw.view("<u2").reshape(shape)
-        raise ValueError(f"{name} expected BF16, got {dt}")
+        if dt == "F32":
+            return f32_to_bf16_u16(raw.view("<f4").reshape(shape))
+        if dt == "F16":
+            return f32_to_bf16_u16(raw.view("<f2").reshape(shape).astype(np.float32))
+        raise ValueError(f"{name} expected BF16/F16/F32, got {dt}")
+
+    def read_f32(self, name: str, overlay: dict[str, np.ndarray] | None = None) -> np.ndarray:
+        if overlay is not None and name in overlay:
+            return bf16_u16_to_f32(overlay[name])
+        path, off, dt, shape, n = self.t[name]
+        raw = np.fromfile(path, dtype=np.uint8, count=n, offset=off)
+        if dt == "F32":
+            return np.ascontiguousarray(raw.view("<f4").reshape(shape), dtype="<f4")
+        if dt == "F16":
+            return np.ascontiguousarray(raw.view("<f2").reshape(shape).astype("<f4"), dtype="<f4")
+        if dt == "BF16":
+            return bf16_u16_to_f32(raw.view("<u2").reshape(shape))
+        raise ValueError(f"{name} expected BF16/F16/F32, got {dt}")
 
 
-def load_gen4_overlay(pt_path: pathlib.Path) -> tuple[dict[str, np.ndarray], str]:
+def load_gen4_overlay(pt_path: pathlib.Path, lm_prefix: str = "model.language_model") -> tuple[dict[str, np.ndarray], str]:
     import torch
     raw_bytes = pt_path.read_bytes()
     sha = hashlib.sha256(raw_bytes).hexdigest()
-    state = torch.load(pt_path, map_location="cpu", weights_only=False)
+    state = torch.load(pt_path, map_location="cpu", weights_only=True)
     overlay: dict[str, np.ndarray] = {}
     for k, v in state.items():
-        hf_key = f"model.language_model.{k}.weight"
+        hf_key = f"{lm_prefix}.{k}.weight"
         u16 = v.detach().to(torch.bfloat16).contiguous().view(torch.uint16).numpy().astype("<u2", copy=True)
         overlay[hf_key] = u16
     return overlay, sha
@@ -334,6 +387,8 @@ def pack_experts_chunks(
             dn_key = f"{prefix}.{l}.mlp.experts.down_proj"
             gu = idx.read_bf16_u16(gu_key)  # [256, 1024, 2048]
             dn = idx.read_bf16_u16(dn_key)  # [256, 2048, 512]
+            assert gu.shape == (n_exp, 2 * ff, h), f"{gu_key} shape {gu.shape} != {(n_exp, 2 * ff, h)}"
+            assert dn.shape == (n_exp, h, ff), f"{dn_key} shape {dn.shape} != {(n_exp, h, ff)}"
             is_q8 = l >= q8_coda_start
             if is_q8:
                 # Vectorized: quantize all 256 experts' gate, up, down in 3 GPU calls!
@@ -383,37 +438,67 @@ def transform_tensor_bytes(
         assert dt == "I64", f"{src_key} expected I64 got {dt}"
         return raw.tobytes(), list(reversed(shape))
 
-    u16 = idx.read_bf16_u16(src_key, overlay)
-    if row_slice is not None:
-        u16 = np.ascontiguousarray(u16[row_slice[0]:row_slice[1]])
-
     if how == "norm":
-        f32 = bf16_u16_to_f32(u16) + 1.0
+        f32 = idx.read_f32(src_key, overlay)
+        if row_slice is not None:
+            f32 = np.ascontiguousarray(f32[row_slice[0]:row_slice[1]])
+        f32 = f32 + 1.0
         assert target_ty == "F32"
         return f32.astype("<f4").tobytes(), list(reversed(f32.shape))
 
     if how == "negexp":
-        f64 = bf16_u16_to_f32(u16).astype(np.float64)
+        f32 = idx.read_f32(src_key, overlay)
+        if row_slice is not None:
+            f32 = np.ascontiguousarray(f32[row_slice[0]:row_slice[1]])
+        f64 = f32.astype(np.float64)
         vals = (-np.exp(f64)).astype("<f4")[gdn_block_source(GDN_V_HEADS)]
         return vals.tobytes(), [len(vals)]
 
     if how == "heads":
         perm = gdn_block_source(GDN_V_HEADS)
-        u16 = np.ascontiguousarray(u16[perm])
         if target_ty == "F32":
-            return bf16_u16_to_f32(u16).astype("<f4").tobytes(), list(reversed(u16.shape))
+            f32 = idx.read_f32(src_key, overlay)
+            if row_slice is not None:
+                f32 = np.ascontiguousarray(f32[row_slice[0]:row_slice[1]])
+            f32 = np.ascontiguousarray(f32[perm])
+            return f32.astype("<f4").tobytes(), list(reversed(f32.shape))
+        u16 = idx.read_bf16_u16(src_key, overlay)
+        if row_slice is not None:
+            u16 = np.ascontiguousarray(u16[row_slice[0]:row_slice[1]])
+        u16 = np.ascontiguousarray(u16[perm])
         return u16.tobytes(), list(reversed(u16.shape))
 
     if how in ("conv", "gconv"):
-        assert u16.ndim == 3 and u16.shape[1] == 1, f"bad conv shape {u16.shape}"
-        u16 = u16[:, 0, :]  # [C, K]
+        f32 = idx.read_f32(src_key, overlay)
+        if row_slice is not None:
+            f32 = np.ascontiguousarray(f32[row_slice[0]:row_slice[1]])
+        assert f32.ndim == 3 and f32.shape[1] == 1, f"bad conv shape {f32.shape}"
+        f32 = f32[:, 0, :]  # [C, K]
         if how == "gconv":
             # q_dim + k_dim = 16*128 + 16*128 = 4096
-            u16 = np.ascontiguousarray(u16[gdn_index(u16.shape[0], 4096, GDN_V_HEADS)])
-        ne = [u16.shape[1], u16.shape[0]]
+            f32 = np.ascontiguousarray(f32[gdn_index(f32.shape[0], 4096, GDN_V_HEADS)])
+        ne = [f32.shape[1], f32.shape[0]]
         if target_ty == "F16":
-            return bf16_u16_to_f32(u16).astype("<f2").tobytes(), ne
-        return bf16_u16_to_f32(u16).astype("<f4").tobytes(), ne
+            return f32.astype("<f2").tobytes(), ne
+        return f32.astype("<f4").tobytes(), ne
+
+    if target_ty == "F32":
+        f32 = idx.read_f32(src_key, overlay)
+        if row_slice is not None:
+            f32 = np.ascontiguousarray(f32[row_slice[0]:row_slice[1]])
+        if how == "vrows":
+            f32 = np.ascontiguousarray(f32[gdn_index(f32.shape[0], 4096, GDN_V_HEADS)])
+        elif how == "zrows":
+            f32 = np.ascontiguousarray(f32[gdn_index(f32.shape[0], 0, GDN_V_HEADS)])
+        elif how == "vcols":
+            f32 = np.ascontiguousarray(f32[:, gdn_index(f32.shape[1], 0, GDN_V_HEADS)])
+        elif how != "id":
+            raise ValueError(f"unknown transform {how}")
+        return f32.astype("<f4").tobytes(), list(reversed(f32.shape))
+
+    u16 = idx.read_bf16_u16(src_key, overlay)
+    if row_slice is not None:
+        u16 = np.ascontiguousarray(u16[row_slice[0]:row_slice[1]])
 
     if how == "vrows":
         u16 = np.ascontiguousarray(u16[gdn_index(u16.shape[0], 4096, GDN_V_HEADS)])
@@ -427,8 +512,6 @@ def transform_tensor_bytes(
     ne = list(reversed(u16.shape))
     if target_ty == "BF16":
         return np.ascontiguousarray(u16, dtype="<u2").tobytes(), ne
-    if target_ty == "F32":
-        return bf16_u16_to_f32(u16).astype("<f4").tobytes(), ne
     if target_ty == "Q8_0":
         return q.q8_0_matrix(u16).tobytes(), ne
     raise ValueError(f"unsupported target_ty {target_ty}")
@@ -458,7 +541,7 @@ def build_pack(
     overlay: dict[str, np.ndarray] = {}
     gen4_sha: str | None = None
     if gen4_pt is not None:
-        overlay, gen4_sha = load_gen4_overlay(gen4_pt)
+        overlay, gen4_sha = load_gen4_overlay(gen4_pt, lm_prefix=idx.lm_prefix)
         missing = [k for k in overlay if k not in idx.t]
         if missing:
             raise RuntimeError(f"Gen-4 overlay keys missing from checkpoint: {missing[:5]}")
@@ -556,7 +639,7 @@ def build_pack(
                 "section": "gguf",
                 "offset": pos,
                 "bytes": len(data),
-                "type_id": TYPE_ID.get(ty, 27 if ty == "I64" else 0),
+                "type_id": TYPE_ID[ty],
                 "type": ty,
                 "shape": ne,
             }
@@ -611,7 +694,7 @@ def build_pack(
                 "section": "vision/mmproj",
                 "offset": vpos,
                 "bytes": len(raw),
-                "type_id": TYPE_ID.get(dt, 30),
+                "type_id": TYPE_ID[dt],
                 "type": dt,
                 "shape": list(reversed(shape)),
             }
@@ -718,7 +801,13 @@ def build_pack(
                 "source": str(gen4_pt) if gen4_pt else None,
                 "sha256": gen4_sha,
                 "n_tensors": len(overlay),
-                "schedule": {"start": 16, "end": 24, "passes": 2, "alpha": 0.35, "blend": "exit"},
+                "schedule": {
+                    "start": 16,
+                    "end": 24,
+                    "passes": 2 if gen4_pt is not None else 1,
+                    "alpha": 0.35 if gen4_pt is not None else 0.0,
+                    "blend": "exit",
+                },
             },
             "tensors": tensors_meta,
         }

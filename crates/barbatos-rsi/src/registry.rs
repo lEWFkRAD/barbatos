@@ -136,10 +136,16 @@ impl OverlayHandle {
         &self.ptrs
     }
 
-    /// Look up the GPU device address for `(layer, expert)`.
+    /// Look up the GPU device address for `(layer, expert)`, returning `None` if out of bounds.
+    #[inline]
+    pub fn try_expert_ptr(&self, layer: usize, expert: usize) -> Option<u64> {
+        self.ptrs.get(layer)?.get(expert).copied()
+    }
+
+    /// Look up the GPU device address for `(layer, expert)` (returns `0` if out of bounds).
     #[inline]
     pub fn expert_ptr(&self, layer: usize, expert: usize) -> u64 {
-        self.ptrs[layer][expert]
+        self.try_expert_ptr(layer, expert).unwrap_or(0)
     }
 
     /// List of `(layer, expert)` pairs overridden relative to the base model.
@@ -308,18 +314,46 @@ impl ExpertOverlayRegistry {
         &self,
         tag: impl Into<String>,
         blobs: Vec<ExpertPatch>,
+        upload_fn: F,
+    ) -> Result<OverlayId>
+    where
+        F: FnMut(&ExpertPatch) -> Result<UploadedExpert>,
+    {
+        self.mount_prequantized_overlay_with_stream(tag.into(), &blobs, None, upload_fn)
+    }
+
+    fn mount_prequantized_overlay_with_stream<F>(
+        &self,
+        tag: String,
+        blobs: &[ExpertPatch],
+        sync_stream: Option<&CudaStream>,
         mut upload_fn: F,
     ) -> Result<OverlayId>
     where
         F: FnMut(&ExpertPatch) -> Result<UploadedExpert>,
     {
-        let tag = tag.into();
+        struct StreamSyncOnDrop<'a> {
+            stream: &'a CudaStream,
+            armed: bool,
+        }
+        impl Drop for StreamSyncOnDrop<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = self.stream.sync();
+                }
+            }
+        }
+
         ensure!(!tag.trim().is_empty(), "overlay tag must not be empty");
         ensure!(tag != "base", "overlay tag 'base' is reserved for OverlayId(0)");
+        ensure!(
+            !blobs.is_empty(),
+            "overlay '{tag}' must contain at least one expert patch"
+        );
 
         // Validate patches before acquiring the control-plane mutex or allocating VRAM.
         let mut seen = HashSet::with_capacity(blobs.len());
-        for p in &blobs {
+        for p in blobs {
             p.validate(false)?;
             ensure!(
                 p.format != crate::bundle::ExpertFormat::F32,
@@ -353,7 +387,18 @@ impl ExpertOverlayRegistry {
         let mut allocations: Vec<Box<dyn ExpertAllocation>> = Vec::with_capacity(blobs.len());
         let mut vram_bytes = 0usize;
 
-        for patch in &blobs {
+        // Declared AFTER `allocations` so on any early error/panic it drops FIRST and
+        // synchronizes in-flight async H2D DMAs BEFORE `allocations` (DeviceBufs) or
+        // the caller's `blobs` (host buffers) are freed!
+        let mut sync_guard = sync_stream.map(|stream| StreamSyncOnDrop {
+            stream,
+            armed: false,
+        });
+
+        for patch in blobs {
+            if let Some(g) = sync_guard.as_mut() {
+                g.armed = true;
+            }
             let uploaded = upload_fn(patch)?;
             ensure!(
                 uploaded.device_addr != 0,
@@ -367,7 +412,25 @@ impl ExpertOverlayRegistry {
             allocations.push(uploaded.backing);
         }
 
-        let id = OverlayId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        // Synchronize stream once all H2D copies are enqueued and disarm the error guard.
+        if let Some(mut g) = sync_guard.take() {
+            let sync_res = g.stream.sync();
+            g.armed = false;
+            sync_res?;
+        }
+
+        // Atomic copy-on-write publish with wraparound/collision-safe non-zero ID allocation.
+        let mut w = self.table.write();
+        let id = loop {
+            let raw = self.next_id.fetch_add(1, Ordering::Relaxed);
+            if raw == BASE_OVERLAY_ID.0 {
+                continue;
+            }
+            let candidate = OverlayId(raw);
+            if w.get_by_id(candidate).is_none() {
+                break candidate;
+            }
+        };
         let handle = Arc::new(OverlayHandle {
             id,
             tag: tag.clone(),
@@ -377,8 +440,6 @@ impl ExpertOverlayRegistry {
             _allocations: allocations,
         });
 
-        // Atomic copy-on-write publish.
-        let mut w = self.table.write();
         let mut next_table = (**w).clone();
         next_table.overlays.push(handle);
         *w = Arc::new(next_table);
@@ -409,24 +470,19 @@ impl ExpertOverlayRegistry {
     }
 
     /// Internal GPU mount helper that validates non-empty blobs, uploads each via `DeviceBuf`
-    /// H2D copy, and calls `stream.sync()` before publishing.
+    /// H2D copy, and guarantees `stream.sync()` runs before dropping host/device buffers on error
+    /// and before publishing on success.
     fn mount_prequantized_overlay_gpu_inner(
         &self,
         tag: impl Into<String>,
         blobs: Vec<ExpertPatch>,
         stream: &CudaStream,
     ) -> Result<OverlayId> {
-        let total = blobs.len();
-        let mut uploaded_count = 0usize;
-        self.mount_prequantized_overlay(tag, blobs, |patch| {
+        // Keep `blobs` alive in this outer frame until `mount_prequantized_overlay_with_stream`
+        // (and its `StreamSyncOnDrop` guard) has completed.
+        self.mount_prequantized_overlay_with_stream(tag.into(), &blobs, Some(stream), |patch| {
             let mut dev = DeviceBuf::alloc(patch.data.len())?;
             dev.copy_from_host_async(&patch.data, stream)?;
-            uploaded_count += 1;
-            // Sync after the final H2D copy before returning so the overlay is only published
-            // once all device memory writes are visible to compute streams.
-            if uploaded_count == total {
-                stream.sync()?;
-            }
             Ok(UploadedExpert::from_device_buf(dev))
         })
     }
@@ -500,6 +556,10 @@ impl ExpertOverlayRegistry {
     /// Pin an overlay so `unload` refuses to remove it while `holder` (e.g. an
     /// in-flight Modesty durable job) relies on `X-Barbatos-Overlay` routing to it.
     pub fn pin_overlay(&self, id: OverlayId, holder: &str) -> Result<()> {
+        ensure!(
+            id != BASE_OVERLAY_ID,
+            "cannot pin immutable base overlay (OverlayId(0))"
+        );
         let holder = holder.trim();
         ensure!(!holder.is_empty(), "pin holder id must not be empty");
         let _guard = self.write_mu.lock();
@@ -1006,5 +1066,54 @@ mod tests {
         // Unpinning allows unload.
         assert!(reg.unpin_overlay(id, "job:abc-123"));
         reg.unload(id).unwrap();
+    }
+
+    #[test]
+    fn registry_guards_empty_blobs_base_pin_oob_ptr_and_id_wraparound() {
+        let reg = ExpertOverlayRegistry::new(make_base_ptrs());
+
+        // Empty blobs rejected.
+        assert!(reg
+            .mount_prequantized_overlay("empty", vec![], |_| unreachable!())
+            .is_err());
+
+        // Pinning BASE_OVERLAY_ID(0) rejected.
+        assert!(reg.pin_overlay(BASE_OVERLAY_ID, "job:1").is_err());
+
+        // OOB expert_ptr returns 0 safely without panicking.
+        let base = reg.resolve_default();
+        assert_eq!(base.try_expert_ptr(999, 0), None);
+        assert_eq!(base.expert_ptr(999, 0), 0);
+        assert_eq!(base.expert_ptr(0, 999), 0);
+
+        // next_id wraparound skips 0 (BASE_OVERLAY_ID) and avoids colliding with active IDs.
+        let first_id = reg
+            .mount_prequantized_overlay(
+                "ov-1",
+                vec![ExpertPatch::new(0, 0, ExpertFormat::Nvfp4, vec![1; 16])],
+                |p| Ok(UploadedExpert::from_mock(0xabc0_0000, p.data.len(), ())),
+            )
+            .unwrap();
+        assert_eq!(first_id, OverlayId(1));
+
+        reg.next_id.store(u32::MAX, Ordering::Relaxed);
+        let wrap1 = reg
+            .mount_prequantized_overlay(
+                "ov-max",
+                vec![ExpertPatch::new(0, 1, ExpertFormat::Nvfp4, vec![1; 16])],
+                |p| Ok(UploadedExpert::from_mock(0xabc1_0000, p.data.len(), ())),
+            )
+            .unwrap();
+        assert_eq!(wrap1, OverlayId(u32::MAX));
+
+        // Next fetch_add wraps to 0 (skipped!) then 1 (occupied by ov-1, skipped!) -> yields 2!
+        let wrap2 = reg
+            .mount_prequantized_overlay(
+                "ov-after-wrap",
+                vec![ExpertPatch::new(0, 2, ExpertFormat::Nvfp4, vec![1; 16])],
+                |p| Ok(UploadedExpert::from_mock(0xabc2_0000, p.data.len(), ())),
+            )
+            .unwrap();
+        assert_eq!(wrap2, OverlayId(2));
     }
 }

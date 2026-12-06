@@ -4,6 +4,7 @@
 //! routed experts (`L0..35` NVFP4 + `L36..39` Q8_0 coda), Q8_0 dense projections, BF16
 //! embed/head/HC/router, and F32 norms (~22.0 GiB VRAM total).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
@@ -156,10 +157,18 @@ fn upload_bf16_as_q8_0_soa(
     cols: usize,
     stream: &CudaStream,
 ) -> Result<(DeviceBuf, usize)> {
+    if cols == 0 || cols % 32 != 0 {
+        anyhow::bail!(
+            "tensor '{name}' cols={cols} must be a positive multiple of 32 for Q8_0 SoA"
+        );
+    }
     let spec = pack
         .tensor_meta(name)
         .ok_or_else(|| anyhow!("missing BF16 tensor '{name}'"))?;
-    let expected_bf16 = rows * cols * 2;
+    let expected_bf16 = rows
+        .checked_mul(cols)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| anyhow!("tensor '{name}' BF16 byte size overflow ({rows}x{cols})"))?;
     if spec.bytes as usize != expected_bf16 {
         anyhow::bail!("tensor '{name}' bytes {} != expected BF16 {}", spec.bytes, expected_bf16);
     }
@@ -178,6 +187,8 @@ fn upload_bf16_as_q8_0_soa(
         .unwrap_or(8);
     let rows_per_chunk = (rows + n_threads - 1) / n_threads;
     let raw_ref = &raw;
+    let has_non_finite = AtomicBool::new(false);
+    let has_non_finite_ref = &has_non_finite;
 
     std::thread::scope(|s| {
         let mut qs_rem = qs_all;
@@ -195,6 +206,9 @@ fn upload_bf16_as_q8_0_soa(
             ds_rem = ds_next;
             s.spawn(move || {
                 for lr in 0..nr {
+                    if has_non_finite_ref.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let gr = r0 + lr;
                     let src_row = &raw_ref[gr * cols * 2..(gr + 1) * cols * 2];
                     for b in 0..blocks_per_row {
@@ -205,6 +219,10 @@ fn upload_bf16_as_q8_0_soa(
                             let idx = (c0 + j) * 2;
                             let u = u16::from_le_bytes([src_row[idx], src_row[idx + 1]]);
                             let f = f32::from_bits((u as u32) << 16);
+                            if !f.is_finite() {
+                                has_non_finite_ref.store(true, Ordering::Relaxed);
+                                return;
+                            }
                             vals[j] = f;
                             let af = f.abs();
                             if af > amax {
@@ -227,6 +245,10 @@ fn upload_bf16_as_q8_0_soa(
             });
         }
     });
+
+    if has_non_finite.load(Ordering::Relaxed) {
+        anyhow::bail!("BF16 tensor '{name}' contains NaN/Inf weight values");
+    }
 
     let mut dev = DeviceBuf::alloc(soa_bytes)?;
     dev.copy_from_host_async(&soa, stream)?;
@@ -270,6 +292,22 @@ impl Qwen4Weights {
             .qwen4_geometry()
             .ok_or_else(|| anyhow!("pack is not qwen4_moe"))?
             .clone();
+        if g.full_pattern.len() < g.n_layers {
+            anyhow::bail!(
+                "Qwen4 full_pattern len {} < n_layers {}",
+                g.full_pattern.len(),
+                g.n_layers
+            );
+        }
+        if let Some(ref ple_spec) = g.ple {
+            if ple_spec.layer_idx >= g.n_layers {
+                anyhow::bail!(
+                    "Qwen4 PLE layer_idx={} >= n_layers={}",
+                    ple_spec.layer_idx,
+                    g.n_layers
+                );
+            }
+        }
         let mut vram = 0usize;
 
         let (token_embd, b) = upload_tensor(&pack, "token_embd.weight", stream)?;
@@ -430,6 +468,31 @@ impl Qwen4Weights {
                 let mult = read_i64_vec(&pack, &format!("{pfx}.ple_multipliers"), 3)?;
                 let offs = read_i64_vec(&pack, &format!("{pfx}.ple_offsets"), 16)?;
                 let vszs = read_i64_vec(&pack, &format!("{pfx}.ple_vocab_sizes"), 16)?;
+                let ple_total_rows = g
+                    .ple
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("layer {l} has PLE weights but geometry.ple metadata is missing"))?
+                    .total_rows;
+                let ple_total_rows_i64 = i64::try_from(ple_total_rows)
+                    .map_err(|_| anyhow!("PLE total_rows={ple_total_rows} exceeds i64::MAX"))?;
+                for h in 0..16 {
+                    let vsz = vszs[h];
+                    let off = offs[h];
+                    if vsz <= 0 {
+                        anyhow::bail!("layer {l} PLE head {h} vocab_size={vsz} must be > 0");
+                    }
+                    if off < 0 {
+                        anyhow::bail!("layer {l} PLE head {h} offset={off} must be >= 0");
+                    }
+                    let end = off
+                        .checked_add(vsz)
+                        .ok_or_else(|| anyhow!("layer {l} PLE head {h} offset+vocab_size overflow"))?;
+                    if end > ple_total_rows_i64 {
+                        anyhow::bail!(
+                            "layer {l} PLE head {h} range [{off}..{end}) exceeds PLE total_rows={ple_total_rows}"
+                        );
+                    }
+                }
                 Some(Qwen4PleLayerWeights {
                     key_proj,
                     value_proj,
@@ -456,6 +519,13 @@ impl Qwen4Weights {
             let espec = pack
                 .expert_layer(l)
                 .ok_or_else(|| anyhow!("missing expert_layer {l}"))?;
+            if espec.gu_type != espec.d_type {
+                anyhow::bail!(
+                    "layer {l} routed expert quant mismatch: gu_type={} != d_type={}",
+                    espec.gu_type,
+                    espec.d_type
+                );
+            }
             let blob_bytes = espec.blob_bytes as usize;
             let layer_exp_bytes = g.n_expert * blob_bytes;
             let mut host_exp = vec![0u8; layer_exp_bytes];

@@ -3,11 +3,13 @@
 //! batched speculative verification, and Live RSI Overlay Pointer Tables.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Result};
 use barbatos_cuda_sys::{
-    check, ffi, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf, BARBATOS_FP8_PAGE_BYTES, BARBATOS_HEAD_DIM,
-    BARBATOS_KV_HEADS, BARBATOS_PAGE_TOKENS, BARBATOS_RES2_PAGE_BYTES,
+    check, ffi, CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf, StreamCaptureGuard,
+    BARBATOS_FP8_PAGE_BYTES, BARBATOS_HEAD_DIM, BARBATOS_KV_HEADS, BARBATOS_PAGE_TOKENS,
+    BARBATOS_RES2_PAGE_BYTES,
 };
 
 use crate::dflash2::Dflash2Runtime;
@@ -16,6 +18,23 @@ use crate::weights::Inkling2Weights;
 pub const MAX_EXEC_ROWS: usize = 3584;
 pub const MAX_BATCH_DECODE: usize = 16;
 const CONV_RING_LEN: usize = 16;
+const BARBATOS_CONV_LEN: usize = 4;
+const MAX_VERIFY_CONV_ROWS: usize = CONV_RING_LEN - BARBATOS_CONV_LEN + 1;
+const MAX_DECODE_GRAPHS: usize = 128;
+
+fn validate_loop_mode(mode: LoopScheduleMode, all_rows_logits: bool) -> Result<()> {
+    if let LoopScheduleMode::Contrastive { alpha } = mode {
+        if !alpha.is_finite() || !(0.0..=2.0).contains(&alpha) {
+            bail!(
+                "invalid LoopCD contrastive alpha {alpha}: must be finite and in 0.0..=2.0"
+            );
+        }
+        if all_rows_logits {
+            bail!("LoopCD Contrastive mode is not supported when all_rows_logits is enabled");
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LoopScheduleMode {
@@ -42,13 +61,28 @@ impl SlotMicroGpu {
     pub fn alloc(n_swa_visits: usize, n_visits: usize, swa_window: usize, n_embd: usize, stream: &CudaStream) -> Result<Self> {
         // Power-of-2 SWA ring capacity so attention uses 1-cycle bitmask (pk & (cap-1)) instead of 30-cycle IDIV!
         let swa_cap = (swa_window + MAX_EXEC_ROWS).next_power_of_two();
-        Self::alloc_with_cap(n_swa_visits, n_visits, swa_cap, n_embd, stream)
+        Self::alloc_with_window_cap(n_swa_visits, n_visits, swa_cap, swa_window, n_embd, stream)
     }
 
     /// Allocate micro-state with an explicit power-of-2 `swa_cap` (e.g. `2048` in Dual-Motor mode ->
     /// `179.5 MiB/slot`, reclaiming `9.37 GiB` VRAM vs `8192`!).
+    /// Enforces `swa_cap > 1024` (at least `(1024 + 1).next_power_of_two() == 2048`).
     pub fn alloc_with_cap(n_swa_visits: usize, n_visits: usize, swa_cap: usize, n_embd: usize, stream: &CudaStream) -> Result<Self> {
-        let swa_cap = swa_cap.next_power_of_two();
+        Self::alloc_with_window_cap(n_swa_visits, n_visits, swa_cap, 1024, n_embd, stream)
+    }
+
+    /// Allocate micro-state with an explicit power-of-2 `swa_cap`, enforcing
+    /// `swa_cap >= (sliding_window + 1).next_power_of_two()` so SWA attention can never wrap into active entries.
+    pub fn alloc_with_window_cap(
+        n_swa_visits: usize,
+        n_visits: usize,
+        swa_cap: usize,
+        sliding_window: usize,
+        n_embd: usize,
+        stream: &CudaStream,
+    ) -> Result<Self> {
+        let min_cap = sliding_window.saturating_add(1).next_power_of_two();
+        let swa_cap = swa_cap.max(min_cap).next_power_of_two();
         let swa_bytes = swa_cap * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM;
         let kv_ring_bytes = CONV_RING_LEN * BARBATOS_KV_HEADS * BARBATOS_HEAD_DIM * 4;
         let emb_ring_bytes = CONV_RING_LEN * n_embd * 4;
@@ -471,8 +505,14 @@ impl Inkling2Executor {
 
     pub fn set_sampling_filter(&mut self, top_k: Option<i32>, top_p: Option<f32>, min_p: Option<f32>) {
         self.sample_top_k = top_k.unwrap_or(40).max(0);
-        self.sample_top_p = top_p.unwrap_or(0.95).clamp(0.0, 1.0);
-        self.sample_min_p = min_p.unwrap_or(0.05).clamp(0.0, 1.0);
+        self.sample_top_p = top_p
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.95)
+            .clamp(0.0, 1.0);
+        self.sample_min_p = min_p
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.05)
+            .clamp(0.0, 1.0);
     }
 
     fn upload_sample_params(&mut self, temperature: f32) -> Result<()> {
@@ -486,7 +526,13 @@ impl Inkling2Executor {
         top_p: f32,
         min_p: f32,
     ) -> Result<()> {
-        let inv_temp = if temperature > 0.0 { 1.0f32 / temperature } else { 0.0f32 };
+        let inv_temp = if temperature.is_finite() && temperature > 0.0 {
+            1.0f32 / temperature
+        } else {
+            0.0f32
+        };
+        let top_p = if top_p.is_finite() { top_p.clamp(0.0, 1.0) } else { 1.0 };
+        let min_p = if min_p.is_finite() { min_p.clamp(0.0, 1.0) } else { 0.0 };
         let inv_bits = inv_temp.to_bits();
         if inv_bits == 0 && self.last_inv_temp_bits == 0 {
             return Ok(());
@@ -505,8 +551,8 @@ impl Inkling2Executor {
         {
             let p = self.scratch.pinned_io.as_mut_slice();
             p[off..off + 4].copy_from_slice(&inv_temp.to_le_bytes());
-            p[off + 4..off + 8].copy_from_slice(&min_p.clamp(0.0, 1.0).to_le_bytes());
-            p[off + 8..off + 12].copy_from_slice(&top_p.clamp(0.0, 1.0).to_le_bytes());
+            p[off + 4..off + 8].copy_from_slice(&min_p.to_le_bytes());
+            p[off + 8..off + 12].copy_from_slice(&top_p.to_le_bytes());
             p[off + 12..off + 16].copy_from_slice(&top_k.max(0).to_le_bytes());
             p[off + 16..off + 24].copy_from_slice(&seed.to_le_bytes());
             p[off + 24..off + 28].copy_from_slice(&0u32.to_le_bytes());
@@ -521,9 +567,12 @@ impl Inkling2Executor {
 
     /// Upload per-row GPU `top_k / top_p / min_p` sampling parameters (`per_row = 1` in `sample_topkp_f32_kernel`).
     /// Eliminates 800 KiB/row D2H logits copy + 200K CPU sort on sampled (`temp > 0`) continuous batches!
-    fn upload_sample_params_batch(&mut self, temperatures: &[f32]) -> Result<()> {
-        let rows = temperatures.len().min(MAX_BATCH_DECODE);
-        let any_temp = temperatures.iter().take(rows).any(|&t| t > 0.0);
+    fn upload_sample_params_batch(&mut self, sampling: &[(f32, i32, f32, f32)]) -> Result<()> {
+        let rows = sampling.len().min(MAX_BATCH_DECODE);
+        let any_temp = sampling
+            .iter()
+            .take(rows)
+            .any(|&(t, _, _, _)| t.is_finite() && t > 0.0);
         if !any_temp && self.last_inv_temp_bits == 0 {
             return Ok(());
         }
@@ -539,9 +588,13 @@ impl Inkling2Executor {
         };
         {
             let p = self.scratch.pinned_io.as_mut_slice();
-            for (r, &temp) in temperatures.iter().enumerate().take(rows) {
-                let inv_temp = if temp > 0.0 { 1.0f32 / temp } else { 0.0f32 };
-                let seed = if temp > 0.0 {
+            for (r, &(temp, top_k, top_p, min_p)) in sampling.iter().enumerate().take(rows) {
+                let is_sampled = temp.is_finite() && temp > 0.0;
+                let inv_temp = if is_sampled { 1.0f32 / temp } else { 0.0f32 };
+                let eff_top_p = if top_p.is_finite() { top_p.clamp(0.0, 1.0) } else { 1.0 };
+                let eff_min_p = if min_p.is_finite() { min_p.clamp(0.0, 1.0) } else { 0.0 };
+                let eff_top_k = top_k.max(0);
+                let seed = if is_sampled {
                     self.sample_rng_step = self.sample_rng_step.wrapping_add(1);
                     base_nanos ^ self.sample_rng_step.wrapping_mul(0xbf58_476d_1ce4_e5b9)
                 } else {
@@ -549,9 +602,9 @@ impl Inkling2Executor {
                 };
                 let dst = off + r * 32;
                 p[dst..dst + 4].copy_from_slice(&inv_temp.to_le_bytes());
-                p[dst + 4..dst + 8].copy_from_slice(&self.sample_min_p.to_le_bytes());
-                p[dst + 8..dst + 12].copy_from_slice(&self.sample_top_p.to_le_bytes());
-                p[dst + 12..dst + 16].copy_from_slice(&self.sample_top_k.to_le_bytes());
+                p[dst + 4..dst + 8].copy_from_slice(&eff_min_p.to_le_bytes());
+                p[dst + 8..dst + 12].copy_from_slice(&eff_top_p.to_le_bytes());
+                p[dst + 12..dst + 16].copy_from_slice(&eff_top_k.to_le_bytes());
                 p[dst + 16..dst + 24].copy_from_slice(&seed.to_le_bytes());
                 p[dst + 24..dst + 28].copy_from_slice(&(any_temp as u32).to_le_bytes());
                 p[dst + 28..dst + 32].copy_from_slice(&0u32.to_le_bytes());
@@ -683,6 +736,7 @@ impl Inkling2Executor {
         temperature: f32,
         dflash2: Option<(&mut Dflash2Runtime, usize)>,
     ) -> Result<u32> {
+        validate_loop_mode(mode, false)?;
         self.upload_step_meta(&[token], pos, page_ids, res2_page_ids, page_encodings)?;
         self.upload_sample_params(temperature)?;
 
@@ -723,8 +777,17 @@ impl Inkling2Executor {
         } else {
             // Capture the entire 48-visit forward + LM head + GPU argmax into a CUDA Graph!
             self.stream.sync()?;
-            CudaGraphExec::begin_capture(&self.stream)?;
-            let cap_res = self.launch_forward_kernels(
+            if self.decode_graphs.len() >= MAX_DECODE_GRAPHS {
+                self.decode_graphs.clear();
+            }
+            let capture = StreamCaptureGuard::begin(&self.stream)?;
+            KernelCtx {
+                weights: &self.weights,
+                stream: &self.stream,
+                scratch: &mut self.scratch,
+                swa_idx_of_visit: &self.swa_idx_of_visit,
+            }
+            .launch_forward_kernels(
                 1,
                 ForwardTarget::Single(micro),
                 arena,
@@ -734,12 +797,8 @@ impl Inkling2Executor {
                 false,
                 true,
                 tap_capture,
-            );
-            if let Err(e) = cap_res {
-                let _ = CudaGraphExec::end_capture(&self.stream);
-                return Err(e);
-            }
-            let graph = CudaGraphExec::end_capture(&self.stream)?;
+            )?;
+            let graph = capture.finish()?;
             graph.launch(&self.stream)?;
             self.decode_graphs.insert(key, graph);
             self.graph_captures += 1;
@@ -754,6 +813,12 @@ impl Inkling2Executor {
             .copy_range_d2h_async(0, &mut self.scratch.pinned_io.as_mut_slice()[..4], &self.stream)?;
         self.stream.sync()?;
         let id = i32::from_le_bytes(self.scratch.pinned_io.as_slice()[..4].try_into().unwrap());
+        if id < 0 || (id as usize) >= self.weights.geo.unpadded_vocab {
+            bail!(
+                "GPU sampler returned out-of-range token id {id} (vocab={})",
+                self.weights.geo.unpadded_vocab
+            );
+        }
         Ok(id as u32)
     }
 
@@ -771,9 +836,44 @@ impl Inkling2Executor {
         mode: LoopScheduleMode,
         dflash2: Option<&Dflash2Runtime>,
     ) -> Result<Vec<u32>> {
+        let sampling: Vec<(f32, i32, f32, f32)> = temperatures
+            .iter()
+            .map(|&t| (t, self.sample_top_k, self.sample_top_p, self.sample_min_p))
+            .collect();
+        self.decode_batch_step_with_sampling(
+            items,
+            &sampling,
+            tables,
+            arena,
+            overlay_layer_ptrs,
+            mode,
+            dflash2,
+        )
+    }
+
+    /// Same as [`Inkling2Executor::decode_batch_step`], accepting per-row `(temperature, top_k, top_p, min_p)`
+    /// sampling parameters for heterogeneous continuous batches!
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_batch_step_with_sampling(
+        &mut self,
+        items: &[BatchDecodeItem<'_>],
+        sampling: &[(f32, i32, f32, f32)],
+        tables: &MicroSlotTables,
+        arena: &mut PagedKvArenaGpu,
+        overlay_layer_ptrs: Option<&[&DeviceBuf]>,
+        mode: LoopScheduleMode,
+        dflash2: Option<&Dflash2Runtime>,
+    ) -> Result<Vec<u32>> {
+        validate_loop_mode(mode, true)?;
         let rows = items.len();
         if rows == 0 || rows > MAX_BATCH_DECODE {
             bail!("decode_batch_step rows {rows} must be in 1..={MAX_BATCH_DECODE}");
+        }
+        if sampling.len() < rows {
+            bail!(
+                "decode_batch_step sampling params len {} < rows {rows}",
+                sampling.len()
+            );
         }
         let max_pages_needed = items
             .iter()
@@ -837,8 +937,8 @@ impl Inkling2Executor {
                 }
             }
         }
-        // Upload per-row GPU Gumbel-Max params (100% GPU sampling even for mixed temp==0 / temp>0 batches!)
-        self.upload_sample_params_batch(&temperatures[..rows])?;
+        // Upload per-row GPU top-k/top-p/min-p sampling params (100% GPU sampling for heterogeneous batches!)
+        self.upload_sample_params_batch(&sampling[..rows])?;
         {
             let p = self.scratch.batch_pinned_io.as_slice();
             let st = &self.stream;
@@ -901,8 +1001,17 @@ impl Inkling2Executor {
                 self.graph_replays += 1;
             } else {
                 self.stream.sync()?;
-                CudaGraphExec::begin_capture(&self.stream)?;
-                let cap_res = self.launch_forward_kernels(
+                if self.decode_graphs.len() >= MAX_DECODE_GRAPHS {
+                    self.decode_graphs.clear();
+                }
+                let capture = StreamCaptureGuard::begin(&self.stream)?;
+                KernelCtx {
+                    weights: &self.weights,
+                    stream: &self.stream,
+                    scratch: &mut self.scratch,
+                    swa_idx_of_visit: &self.swa_idx_of_visit,
+                }
+                .launch_forward_kernels(
                     rows,
                     ForwardTarget::Batch {
                         tables,
@@ -915,30 +1024,32 @@ impl Inkling2Executor {
                     true,
                     true,
                     tap_capture,
-                );
-                if let Err(e) = cap_res {
-                    let _ = CudaGraphExec::end_capture(&self.stream);
-                    return Err(e);
-                }
-                let graph = CudaGraphExec::end_capture(&self.stream)?;
+                )?;
+                let graph = capture.finish()?;
                 graph.launch(&self.stream)?;
                 self.decode_graphs.insert(key, graph);
                 self.graph_captures += 1;
             }
         }
 
-        // Read back greedy argmax IDs for ALL rows (only 4*B bytes D2H!)
+        // Read back sampled/argmax IDs for ALL rows (only 4*B bytes D2H!)
         let byte_len = rows * 4;
         self.scratch
             .argmax_dev
             .copy_range_d2h_async(0, &mut self.scratch.pinned_io.as_mut_slice()[..byte_len], &self.stream)?;
         self.stream.sync()?;
 
+        let vocab = self.weights.geo.unpadded_vocab;
         let mut out = Vec::with_capacity(rows);
         {
             let p = self.scratch.pinned_io.as_slice();
             for r in 0..rows {
                 let id = i32::from_le_bytes(p[r * 4..(r + 1) * 4].try_into().unwrap());
+                if id < 0 || (id as usize) >= vocab {
+                    bail!(
+                        "GPU batch sampler returned out-of-range token id {id} at row {r} (vocab={vocab})"
+                    );
+                }
                 out.push(id as u32);
             }
         }
@@ -987,9 +1098,11 @@ impl Inkling2Executor {
         temperature: f32,
         dflash2: Option<&Dflash2Runtime>,
     ) -> Result<Vec<u32>> {
+        validate_loop_mode(mode, true)?;
         let rows = tokens.len();
-        if rows == 0 || rows > MAX_VERIFY_LOGIT_ROWS {
-            bail!("verify_window_sampled rows {rows} must be in 1..={MAX_VERIFY_LOGIT_ROWS}");
+        let max_verify_rows = MAX_VERIFY_LOGIT_ROWS.min(MAX_VERIFY_CONV_ROWS);
+        if rows == 0 || rows > max_verify_rows {
+            bail!("verify_window_sampled rows {rows} must be in 1..={max_verify_rows}");
         }
         self.upload_step_meta(tokens, pos0, page_ids, res2_page_ids, page_encodings)?;
         self.upload_sample_params(temperature)?;
@@ -1046,8 +1159,17 @@ impl Inkling2Executor {
                 self.graph_replays += 1;
             } else {
                 self.stream.sync()?;
-                CudaGraphExec::begin_capture(&self.stream)?;
-                let cap_res = self.launch_forward_kernels(
+                if self.decode_graphs.len() >= MAX_DECODE_GRAPHS {
+                    self.decode_graphs.clear();
+                }
+                let capture = StreamCaptureGuard::begin(&self.stream)?;
+                KernelCtx {
+                    weights: &self.weights,
+                    stream: &self.stream,
+                    scratch: &mut self.scratch,
+                    swa_idx_of_visit: &self.swa_idx_of_visit,
+                }
+                .launch_forward_kernels(
                     rows,
                     ForwardTarget::Single(micro),
                     arena,
@@ -1057,12 +1179,8 @@ impl Inkling2Executor {
                     true,
                     true,
                     tap_capture,
-                );
-                if let Err(e) = cap_res {
-                    let _ = CudaGraphExec::end_capture(&self.stream);
-                    return Err(e);
-                }
-                let graph = CudaGraphExec::end_capture(&self.stream)?;
+                )?;
+                let graph = capture.finish()?;
                 graph.launch(&self.stream)?;
                 self.decode_graphs.insert(key, graph);
                 self.graph_captures += 1;
@@ -1075,10 +1193,16 @@ impl Inkling2Executor {
             .copy_range_d2h_async(0, &mut self.scratch.pinned_io.as_mut_slice()[..byte_len], &self.stream)?;
         self.stream.sync()?;
 
+        let vocab = self.weights.geo.unpadded_vocab;
         let p = self.scratch.pinned_io.as_slice();
         let mut out = Vec::with_capacity(rows);
         for i in 0..rows {
             let id = i32::from_le_bytes(p[i * 4..(i + 1) * 4].try_into().unwrap());
+            if id < 0 || (id as usize) >= vocab {
+                bail!(
+                    "GPU verify sampler returned out-of-range token id {id} at row {i} (vocab={vocab})"
+                );
+            }
             out.push(id as u32);
         }
         Ok(out)
@@ -1105,13 +1229,22 @@ impl Inkling2Executor {
         if tokens.is_empty() {
             return Ok(None);
         }
+        validate_loop_mode(mode, false)?;
+        let swa_window = self.weights.geo.sliding_window;
+        if micro.swa_cap <= swa_window {
+            bail!(
+                "SlotMicroGpu swa_cap ({}) must be strictly greater than sliding_window ({swa_window})",
+                micro.swa_cap
+            );
+        }
+        let chunk_cap = MAX_EXEC_ROWS.min(micro.swa_cap.saturating_sub(swa_window).max(1));
         let mut off = 0usize;
         let mut chunk_idx = 0usize;
         let mut last_logits = None;
         let mut synced_at_end = false;
         while off < tokens.len() {
             let rem = tokens.len() - off;
-            let n_chunks = rem.div_ceil(MAX_EXEC_ROWS);
+            let n_chunks = rem.div_ceil(chunk_cap);
             let take = rem.div_ceil(n_chunks);
             let is_last_chunk = off + take == tokens.len();
             let want_logits = compute_logits && is_last_chunk;
@@ -1139,9 +1272,8 @@ impl Inkling2Executor {
                 None
             };
 
-            // Prefill chunks (up to MAX_EXEC_ROWS) run asynchronously on stream without CUDA Graph capture:
+            // Prefill chunks (up to chunk_cap <= MAX_EXEC_ROWS) run asynchronously on stream without CUDA Graph capture:
             // ~2ms CPU launch is completely hidden behind GPU work and avoids ~1000ms cudaGraphInstantiate!
-            let _ = (mode, overlay_layer_ptrs);
             self.launch_forward_kernels(
                 take,
                 ForwardTarget::Single(micro),
@@ -1188,6 +1320,58 @@ impl Inkling2Executor {
     fn launch_forward_kernels(
         &mut self,
         rows: usize,
+        target: ForwardTarget<'_>,
+        arena: &mut PagedKvArenaGpu,
+        overlay_layer_ptrs: Option<&[&DeviceBuf]>,
+        mode: LoopScheduleMode,
+        compute_logits: bool,
+        all_rows_logits: bool,
+        compute_argmax: bool,
+        tap_capture: Option<(*mut f32, [usize; 3])>,
+    ) -> Result<()> {
+        KernelCtx {
+            weights: &self.weights,
+            stream: &self.stream,
+            scratch: &mut self.scratch,
+            swa_idx_of_visit: &self.swa_idx_of_visit,
+        }
+        .launch_forward_kernels(
+            rows,
+            target,
+            arena,
+            overlay_layer_ptrs,
+            mode,
+            compute_logits,
+            all_rows_logits,
+            compute_argmax,
+            tap_capture,
+        )
+    }
+
+    pub fn compact_page_to_residual_async(&self, arena: &mut PagedKvArenaGpu, fp8_page_id: u32, res2_page_id: u32) -> Result<()> {
+        barbatos_cuda_sys::residual_compact_page(&arena.fp8_pool, fp8_page_id, &mut arena.res2_pool, res2_page_id, &self.stream)?;
+        Ok(())
+    }
+
+    pub fn compact_page_to_residual(&self, arena: &mut PagedKvArenaGpu, fp8_page_id: u32, res2_page_id: u32) -> Result<()> {
+        self.compact_page_to_residual_async(arena, fp8_page_id, res2_page_id)?;
+        self.stream.sync()?;
+        Ok(())
+    }
+}
+
+struct KernelCtx<'a> {
+    weights: &'a Inkling2Weights,
+    stream: &'a CudaStream,
+    scratch: &'a mut ExecScratch,
+    swa_idx_of_visit: &'a [usize],
+}
+
+impl KernelCtx<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn launch_forward_kernels(
+        &mut self,
+        rows: usize,
         mut target: ForwardTarget<'_>,
         arena: &mut PagedKvArenaGpu,
         overlay_layer_ptrs: Option<&[&DeviceBuf]>,
@@ -1197,10 +1381,10 @@ impl Inkling2Executor {
         compute_argmax: bool,
         tap_capture: Option<(*mut f32, [usize; 3])>,
     ) -> Result<()> {
+        validate_loop_mode(mode, all_rows_logits)?;
         let g = &self.weights.geo;
         let e = g.n_embd;
         let re_floats = rows * e;
-        let re_bytes = re_floats * 4;
         let st = self.stream.raw();
 
         static PROFILE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1221,15 +1405,15 @@ impl Inkling2Executor {
                 && *PROFILE_PREFILL.get_or_init(|| std::env::var_os("BARBATOS_PROFILE_PREFILL").is_some()))
             || (is_batch_target
                 && *PROFILE_BATCH.get_or_init(|| std::env::var_os("BARBATOS_PROFILE_BATCH").is_some()));
-        let mut prof_events: Vec<(usize, *mut std::ffi::c_void)> = Vec::new();
+        let stream = self.stream;
+        let mut prof_events: Vec<(usize, CudaEvent)> = Vec::new();
         let mut rec_ev = |bucket: usize| {
             if do_profile {
-                let mut ev = std::ptr::null_mut();
-                unsafe {
-                    ffi::barbatos_cuda_event_create(&mut ev);
-                    ffi::barbatos_cuda_event_record(ev, st);
+                if let Ok(ev) = CudaEvent::new() {
+                    if ev.record(stream).is_ok() {
+                        prof_events.push((bucket, ev));
+                    }
                 }
-                prof_events.push((bucket, ev));
             }
         };
         rec_ev(99); // start timestamp
@@ -1429,153 +1613,22 @@ impl Inkling2Executor {
                     )
                 })?;
             } else {
-                if has_msgs {
-                    let bank0 = self.scratch.role[mid_buf(v.pass - 1)].as_ptr() as *const f32;
-                    let bank1 = self.scratch.role[BUF_BANKOUT].as_ptr() as *const f32;
-                    let ptrs = [bank0, bank1];
-                    let ctrl = lw.loop_ctrl.as_ref().expect("looped layer has ctrl");
-                    check(unsafe {
-                        ffi::barbatos_attnres_mix(
-                            ptrs.as_ptr(),
-                            2,
-                            ctrl.msg_query.as_ptr() as *const f32,
-                            4,
-                            rows as i32,
-                            e as i32,
-                            g.rms_eps,
-                            self.scratch.msgs.as_mut_ptr() as *mut f32,
-                            re_floats as i64,
-                            st,
-                        )
-                    })?;
-                }
-                if l == 0 {
-                    if !has_msgs {
-                        // Layer 0 has no attnres_mix: normalize role[hid] directly into q8_act (skipping D2D copy!)
-                        check(unsafe {
-                            ffi::barbatos_rmsnorm_multi_f32(
-                                self.scratch.role[hid].as_ptr() as *const f32,
-                                q_norm_w.as_ptr() as *const f32,
-                                k_norm_w.as_ptr() as *const f32,
-                                v_norm_w.as_ptr() as *const f32,
-                                std::ptr::null_mut(),
-                                self.scratch.q8_act.as_mut_ptr(),
-                                n_in as i32,
-                                rows as i32,
-                                e as i32,
-                                g.rms_eps,
-                                st,
-                            )
-                        })?;
-                    } else {
-                        check(unsafe {
-                            ffi::barbatos_cuda_memcpy_d2d_async(
-                                self.scratch.mix.as_mut_ptr(),
-                                self.scratch.role[hid].as_ptr(),
-                                re_bytes,
-                                st,
-                            )
-                        })?;
-                    }
-                } else {
-                    check(unsafe {
-                        ffi::barbatos_attnres_mix(
-                            mix_ptrs.as_ptr(),
-                            n_states as i32,
-                            lw.attn_res_query.as_ref().unwrap().as_ptr() as *const f32,
-                            n_in as i32,
-                            rows as i32,
-                            e as i32,
-                            g.rms_eps,
-                            self.scratch.mix.as_mut_ptr() as *mut f32,
-                            re_floats as i64,
-                            st,
-                        )
-                    })?;
-                }
-
-                if !has_msgs {
-                    if l > 0 {
-                        check(unsafe {
-                            ffi::barbatos_rmsnorm_multi_f32(
-                                self.scratch.mix.as_ptr() as *const f32,
-                                q_norm_w.as_ptr() as *const f32,
-                                k_norm_w.as_ptr() as *const f32,
-                                v_norm_w.as_ptr() as *const f32,
-                                std::ptr::null_mut(),
-                                self.scratch.q8_act.as_mut_ptr(),
-                                n_in as i32,
-                                rows as i32,
-                                e as i32,
-                                g.rms_eps,
-                                st,
-                            )
-                        })?;
-                    }
-                } else {
-                    let ctrl = lw.loop_ctrl.as_ref().unwrap();
-                    let dest_distinct = if lw.is_full { 1 } else { 0 };
-                    check(unsafe {
-                        ffi::barbatos_ctrl_pair_norm_3x(
-                            self.scratch.mix.as_ptr() as *const f32,
-                            dest_distinct,
-                            self.scratch.msgs.as_ptr() as *const f32,
-                            self.scratch.ctrl_pair.as_mut_ptr() as *mut f32,
-                            rows as i32,
-                            e as i32,
-                            g.rms_eps,
-                            st,
-                        )
-                    })?;
-                    check(unsafe {
-                        ffi::barbatos_ctrl_down_bf16(
-                            ctrl.down[0].as_ptr() as *const u16,
-                            ctrl.down[1].as_ptr() as *const u16,
-                            ctrl.down[2].as_ptr() as *const u16,
-                            self.scratch.ctrl_pair.as_ptr() as *const f32,
-                            self.scratch.ctrl_z.as_mut_ptr() as *mut f32,
-                            3,
-                            rows as i32,
-                            g.gate_rank as i32,
-                            (2 * e) as i32,
-                            st,
-                        )
-                    })?;
-                    check(unsafe {
-                        ffi::barbatos_ctrl_gfb_3x_bf16(
-                            self.scratch.mix.as_ptr() as *const f32,
-                            dest_distinct,
-                            self.scratch.msgs.as_ptr() as *const f32,
-                            self.scratch.ctrl_z.as_ptr() as *const f32,
-                            ctrl.gain[0].as_ptr() as *const u16,
-                            ctrl.forget[0].as_ptr() as *const u16,
-                            ctrl.gain[1].as_ptr() as *const u16,
-                            ctrl.forget[1].as_ptr() as *const u16,
-                            ctrl.gain[2].as_ptr() as *const u16,
-                            ctrl.forget[2].as_ptr() as *const u16,
-                            self.scratch.ctrl_g.as_mut_ptr() as *mut f32,
-                            rows as i32,
-                            e as i32,
-                            g.gate_rank as i32,
-                            st,
-                        )
-                    })?;
-                    check(unsafe {
-                        ffi::barbatos_rmsnorm_multi_f32(
-                            self.scratch.ctrl_g.as_ptr() as *const f32,
-                            q_norm_w.as_ptr() as *const f32,
-                            k_norm_w.as_ptr() as *const f32,
-                            v_norm_w.as_ptr() as *const f32,
-                            std::ptr::null_mut(),
-                            self.scratch.q8_act.as_mut_ptr(),
-                            3,
-                            rows as i32,
-                            e as i32,
-                            g.rms_eps,
-                            st,
-                        )
-                    })?;
-                }
+                // Layer 0 (!has_msgs): no attnres_mix; normalize role[hid] directly into q8_act!
+                check(unsafe {
+                    ffi::barbatos_rmsnorm_multi_f32(
+                        self.scratch.role[hid].as_ptr() as *const f32,
+                        q_norm_w.as_ptr() as *const f32,
+                        k_norm_w.as_ptr() as *const f32,
+                        v_norm_w.as_ptr() as *const f32,
+                        std::ptr::null_mut(),
+                        self.scratch.q8_act.as_mut_ptr(),
+                        n_in as i32,
+                        rows as i32,
+                        e as i32,
+                        g.rms_eps,
+                        st,
+                    )
+                })?;
             }
 
             rec_ev(0); // ctrl+mix
@@ -2329,17 +2382,12 @@ impl Inkling2Executor {
             let _ = self.stream.sync();
             let mut b = [0.0f64; 8];
             for w in prof_events.windows(2) {
-                let mut ms = 0.0f32;
-                unsafe {
-                    ffi::barbatos_cuda_event_elapsed_ms(&mut ms, w[0].1, w[1].1);
+                if let Ok(ms) = w[0].1.elapsed_ms(&w[1].1) {
+                    let bucket = w[1].0;
+                    if bucket < 8 {
+                        b[bucket] += ms as f64;
+                    }
                 }
-                let bucket = w[1].0;
-                if bucket < 8 {
-                    b[bucket] += ms as f64;
-                }
-            }
-            for (_, ev) in prof_events {
-                unsafe { ffi::barbatos_cuda_event_destroy(ev); }
             }
             let tot: f64 = b.iter().sum();
             eprintln!(
@@ -2349,54 +2397,111 @@ impl Inkling2Executor {
         }
         Ok(())
     }
-
-    pub fn compact_page_to_residual_async(&self, arena: &mut PagedKvArenaGpu, fp8_page_id: u32, res2_page_id: u32) -> Result<()> {
-        barbatos_cuda_sys::residual_compact_page(&arena.fp8_pool, fp8_page_id, &mut arena.res2_pool, res2_page_id, &self.stream)?;
-        Ok(())
-    }
-
-    pub fn compact_page_to_residual(&self, arena: &mut PagedKvArenaGpu, fp8_page_id: u32, res2_page_id: u32) -> Result<()> {
-        self.compact_page_to_residual_async(arena, fp8_page_id, res2_page_id)?;
-        self.stream.sync()?;
-        Ok(())
-    }
 }
 
-pub fn sample_token(logits: &[f32], temperature: f32) -> u32 {
-    if temperature <= 0.0 || logits.is_empty() {
+static SAMPLE_RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+pub fn sample_token_filtered(
+    logits: &[f32],
+    temperature: f32,
+    top_k: i32,
+    top_p: f32,
+    min_p: f32,
+) -> u32 {
+    if logits.is_empty() {
+        return 0;
+    }
+    if !temperature.is_finite() || temperature <= 0.0 {
         let mut best_i = 0usize;
         let mut best_v = f32::NEG_INFINITY;
         for (i, &v) in logits.iter().enumerate() {
-            if v > best_v {
+            if v.is_finite() && v > best_v {
                 best_v = v;
                 best_i = i;
             }
         }
         return best_i as u32;
     }
-    let mut top: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
-    top.sort_by(|a, b| b.1.total_cmp(&a.1));
-    top.truncate(40);
-    let max_l = top[0].1;
-    let inv_t = 1.0 / temperature;
-    let mut probs = Vec::with_capacity(top.len());
-    let mut sum = 0.0f32;
-    for &(idx, l) in &top {
-        let p = ((l - max_l) * inv_t).exp();
-        sum += p;
-        probs.push((idx, p));
+
+    let mut cands: Vec<(usize, f32)> = logits
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, v)| v.is_finite())
+        .collect();
+    if cands.is_empty() {
+        return 0;
     }
+    cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+    if top_k > 0 && (top_k as usize) < cands.len() {
+        cands.truncate(top_k as usize);
+    }
+
+    let max_l = cands[0].1;
+    let inv_t = 1.0f32 / temperature;
+    let eff_min_p = if min_p.is_finite() { min_p.clamp(0.0, 1.0) } else { 0.0 };
+    let eff_top_p = if top_p.is_finite() { top_p.clamp(0.0, 1.0) } else { 1.0 };
+
+    let mut weighted: Vec<(usize, f32)> = Vec::with_capacity(cands.len());
+    let mut sum_w = 0.0f32;
+    for (rank, &(idx, l)) in cands.iter().enumerate() {
+        let w = ((l - max_l) * inv_t).exp();
+        if !w.is_finite() {
+            continue;
+        }
+        if rank > 0 && eff_min_p > 0.0 && w < eff_min_p {
+            break;
+        }
+        weighted.push((idx, w));
+        sum_w += w;
+    }
+    if weighted.is_empty() || sum_w <= 0.0 || !sum_w.is_finite() {
+        return cands[0].0 as u32;
+    }
+
+    if eff_top_p <= 0.0 {
+        return weighted[0].0 as u32;
+    }
+    if eff_top_p < 1.0 {
+        let inv_sum = 1.0f32 / sum_w;
+        let mut cum = 0.0f32;
+        let mut keep = 0usize;
+        for &(_, w) in &weighted {
+            cum += w * inv_sum;
+            keep += 1;
+            if cum >= eff_top_p {
+                break;
+            }
+        }
+        weighted.truncate(keep.max(1));
+        sum_w = weighted.iter().map(|&(_, w)| w).sum();
+    }
+    if sum_w <= 0.0 || !sum_w.is_finite() {
+        return weighted[0].0 as u32;
+    }
+
+    let step = SAMPLE_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(42);
-    let r = ((nanos as u64).wrapping_mul(6364136223846793005).wrapping_add(1) >> 33) as f32 / (u32::MAX as f32 / 2.0) * sum;
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let mut z = nanos.wrapping_add(step.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let u = ((z >> 40) as f32) / ((1u32 << 24) as f32);
+    let r = u * sum_w;
+
     let mut acc = 0.0f32;
-    for (idx, p) in probs {
-        acc += p;
+    for &(idx, w) in &weighted {
+        acc += w;
         if acc >= r {
             return idx as u32;
         }
     }
-    top[0].0 as u32
+    weighted.last().map(|&(idx, _)| idx as u32).unwrap_or(0)
+}
+
+pub fn sample_token(logits: &[f32], temperature: f32) -> u32 {
+    sample_token_filtered(logits, temperature, 40, 1.0, 0.0)
 }

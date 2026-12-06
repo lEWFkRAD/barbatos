@@ -15,9 +15,9 @@ pub use fsm::{
     TAG_MESSAGE_MODEL, TAG_MESSAGE_TOOL, TIER0_TOOL_NAMES, TIER1_KERNEL_NAMES,
 };
 pub use security::{
-    classify_readonly_terminal, is_denied_sensitive_path, is_forwarding_header,
-    is_readonly_execute_code, is_strict_loopback, redact_secrets, validate_python_code,
-    AuthDecision, AuthDenyReason, ReadOnlyRpc, TirSecurityGate,
+    classify_readonly_terminal, is_denied_sensitive_path, is_denied_sensitive_path_in_cwd,
+    is_forwarding_header, is_readonly_execute_code, is_strict_loopback, redact_secrets,
+    validate_python_code, AuthDecision, AuthDenyReason, ReadOnlyRpc, TirSecurityGate,
 };
 pub use tier0::{
     extract_calc_arg, CtxInfo, Tier0Engine, Tier0Result, DEFAULT_PYTHON_CALC_TIMEOUT,
@@ -1228,6 +1228,491 @@ normal_line=hello_world
         assert!(client.call("slow", json!({})).await.is_err());
         let ms = client.ping().await.unwrap();
         assert!(ms >= 0.0);
+
+        server.abort();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    // =========================================================================
+    // 8. Security, Parser, FSM & Worker-Client Hardening Regression Tests
+    // =========================================================================
+
+    #[tokio::test]
+    async fn tier0_python_calc_blocks_sandbox_escapes_and_allows_safe_mem_db() {
+        let eng = Tier0Engine::new("alpha 1\nbeta 2").with_timeout(Duration::from_millis(2000));
+
+        // Blocked modules & attributes: io.FileIO, operator.attrgetter
+        let escape_cases = [
+            "import io\nio.FileIO('/etc/passwd').read()",
+            "from io import FileIO\nFileIO('/etc/passwd')",
+            "import operator\noperator.attrgetter('__class__')(1)",
+            "from operator import attrgetter\nattrgetter('__class__')(1)",
+            // PEP 3131 NFKC / non-ASCII identifier bypasses (Cyrillic 'с' and fullwidth)
+            "().__\u{0441}lass__",
+            "\u{ff4f}\u{ff50}\u{ff45}\u{ff4e}('/etc/passwd')",
+            // f-string dunder & eval bypasses
+            "f'{().__class__.__base__}'",
+            "f\"{eval('1+1')}\"",
+            // Single-line suite import bypass
+            "if True: import os\nos.listdir('.')",
+            // mem_db() SQLite ATTACH DATABASE / PRAGMA / set_authorizer escape
+            "con = mem_db()\ncon.execute(\"ATTACH DATABASE '/tmp/barbatos_pwn.db' AS pwn\")",
+            "con = mem_db()\ncon.execute('PRAGMA database_list')",
+            "con = mem_db()\ncon.set_authorizer(None)",
+        ];
+        for code in escape_cases {
+            let res = eng.python_calc(code).await;
+            assert!(
+                !res.ok,
+                "Tier-0 python_calc MUST reject sandbox escape: {code} (got: {})",
+                res.output
+            );
+            assert!(
+                res.output.starts_with("ERROR:"),
+                "expected ERROR prefix for {code}, got: {}",
+                res.output
+            );
+        }
+
+        // Safe in-memory SQLite operations and StringIO still work cleanly
+        let ok_db = eng
+            .python_calc(
+                "con = mem_db()\ncon.execute('CREATE TABLE t (x INT)')\ncon.execute('INSERT INTO t VALUES (41), (1)')\ncon.execute('SELECT x FROM t ORDER BY x').fetchall()",
+            )
+            .await;
+        assert!(ok_db.ok, "safe mem_db query failed: {}", ok_db.output);
+        assert_eq!(ok_db.output, "[(1,), (41,)]");
+
+        let ok_sio = eng
+            .python_calc("s = StringIO()\ns.write('hello')\ns.getvalue()")
+            .await;
+        assert!(ok_sio.ok, "safe StringIO failed: {}", ok_sio.output);
+        assert_eq!(ok_sio.output, "hello");
+    }
+
+    #[test]
+    fn python_validator_blocks_suite_imports_open_bypass_and_fstring_eval() {
+        let bad_tier1 = [
+            "if True: import os",
+            "def f(): from os import system",
+            "open('out.txt', *args)",
+            "open('out.txt', **kwargs)",
+            "open('out.txt', 'r', opener=fn)",
+            "f = open\nf('out.txt', 'w')",
+            "from pathlib import Path\nPath.open(Path('out.txt'), 'w')",
+            "import io\nio.FileIO('out.txt', 'w')",
+            "io.open_code('x.py')",
+            "f\"{eval('1+1')}\"",
+            "f'{().__class__}'",
+            "().__\u{0441}lass__",
+        ];
+        for code in bad_tier1 {
+            assert!(
+                !is_readonly_execute_code(code),
+                "unsafe execute_code must be rejected: {code}"
+            );
+        }
+
+        // Valid read-only code with `f = open(...)`, `Path.open(..., 'r')`, and normal f-strings passes
+        let good_tier1 = [
+            "f = open('Cargo.toml', 'r')\nprint(len(f.read()))",
+            "from pathlib import Path\nPath.open(Path('Cargo.toml'), 'r').read()",
+            "x = 42\nprint(f'answer = {x + 1}')",
+        ];
+        for code in good_tier1 {
+            assert!(
+                is_readonly_execute_code(code),
+                "valid read-only execute_code should pass: {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn security_gate_rejects_unspecified_hosts_duplicate_tokens_and_bad_cwd() {
+        let gate = TirSecurityGate::from_token("tok-secret-123");
+        let loopback = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        // 0.0.0.0 and :: are NOT loopback hosts
+        for bad_host in ["0.0.0.0", "0.0.0.0:8012", "::", "[::]:8012"] {
+            assert_eq!(
+                gate.authorize(
+                    loopback,
+                    [("X-Basalt-Kernel-Token", "tok-secret-123"), ("Host", bad_host)],
+                ),
+                AuthDecision::Denied {
+                    reason: AuthDenyReason::InvalidHostHeader
+                },
+                "unspecified host {bad_host} must be rejected"
+            );
+        }
+
+        // Duplicate X-Basalt-Kernel-Token headers rejected
+        assert_eq!(
+            gate.authorize(
+                loopback,
+                [
+                    ("X-Basalt-Kernel-Token", "wrong-token"),
+                    ("X-Basalt-Kernel-Token", "tok-secret-123"),
+                ],
+            ),
+            AuthDecision::Denied {
+                reason: AuthDenyReason::InvalidToken
+            }
+        );
+
+        // Null byte or sensitive X-Basalt-Cwd is stripped (never accepted)
+        for bad_cwd in ["/tmp/safe\0evil", "/home/user/.ssh", "/etc/shadow"] {
+            let dec = gate.authorize(
+                loopback,
+                [
+                    ("X-Basalt-Kernel-Token", "tok-secret-123"),
+                    ("X-Basalt-Cwd", bad_cwd),
+                ],
+            );
+            match dec {
+                AuthDecision::Authorized { cwd, .. } => {
+                    assert!(
+                        cwd.is_none(),
+                        "invalid/sensitive cwd {bad_cwd:?} must not be accepted"
+                    );
+                }
+                other => panic!("unexpected auth decision: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn sensitive_path_blocks_system_secrets_and_symlinks() {
+        for p in [
+            "/etc/shadow",
+            "/proc/self/environ",
+            "/home/user/.bash_history",
+            "/home/user/.zsh_history",
+            "/home/user/.git-credentials",
+            "/home/user/.docker/config.json",
+        ] {
+            assert!(
+                is_denied_sensitive_path(p),
+                "sensitive path must be denied: {p}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let dir = unique_temp_path("symlink-test");
+            std::fs::create_dir_all(&dir).unwrap();
+            let secret_file = dir.join(".env");
+            std::fs::write(&secret_file, "SECRET=1\n").unwrap();
+            let link_path = dir.join("harmless.txt");
+            std::os::unix::fs::symlink(&secret_file, &link_path).unwrap();
+
+            assert!(
+                is_denied_sensitive_path(&link_path.to_string_lossy()),
+                "symlink pointing to .env must be denied via canonicalization"
+            );
+            assert!(
+                is_denied_sensitive_path_in_cwd("harmless.txt", Some(&dir.to_string_lossy())),
+                "relative symlink inside cwd pointing to .env must be denied"
+            );
+
+            let _ = std::fs::remove_file(&link_path);
+            let _ = std::fs::remove_file(&secret_file);
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+
+    #[test]
+    fn terminal_classifier_enforces_strict_flag_allowlists_and_rejects_leading_dash_targets() {
+        let cwd = Some("/home/jeffrey-watts/barbatos");
+        let rejected = [
+            "systemctl status -evil",
+            "journalctl -u -evil",
+            "git show -evil",
+            "git log --output=/tmp/pwn",
+            "git log --ext-diff",
+            "git diff --output=/tmp/pwn",
+            "git diff --ext-diff",
+            "git diff --unknown-flag",
+            "git status --unknown-flag",
+            "ls --unknown-flag crates",
+            "ls -Z crates",
+        ];
+        for cmd in rejected {
+            assert!(
+                classify_readonly_terminal(cmd, cwd).is_none(),
+                "command with unknown flag or leading-dash target must return None: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_secrets_handles_env_vars_json_bearer_aws_hf_pat_jwt_pgp_and_urls() {
+        let sample = "\
+OPENAI_API_KEY=my_openai_secret_123456
+TIR_KERNEL_TOKEN=kernel_tok_987654
+DB_PASSWORD=superpass1234
+{\"api_key\": \"json_secret_value_1234\"}
+Authorization: Bearer bearer_token_abcdef123456
+aws=AKIAIOSFODNN7EXAMPLE
+hf=hf_abcdefghijklmnopqrstuvwxyz1234
+gh=github_pat_11ABCDEFGH0123456789_abcdefghijklmnop
+jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U
+url=https://alice:s3cr3tp4ss@git.example.com/repo.git
+-----BEGIN PGP PRIVATE KEY BLOCK-----
+lQOYBGPtestpgpsecretmaterial
+-----END PGP PRIVATE KEY BLOCK-----
+safe_text=hello_world
+";
+        let scrubbed = redact_secrets(sample);
+        for leaked in [
+            "my_openai_secret_123456",
+            "kernel_tok_987654",
+            "superpass1234",
+            "json_secret_value_1234",
+            "bearer_token_abcdef123456",
+            "AKIAIOSFODNN7EXAMPLE",
+            "hf_abcdefghijklmnopqrstuvwxyz1234",
+            "github_pat_11ABCDEFGH0123456789",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "alice:s3cr3tp4ss",
+            "lQOYBGPtestpgpsecretmaterial",
+        ] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "secret must be redacted ({leaked}):\n{scrubbed}"
+            );
+        }
+        assert!(scrubbed.contains("OPENAI_API_KEY=[REDACTED]"));
+        assert!(scrubbed.contains("TIR_KERNEL_TOKEN=[REDACTED]"));
+        assert!(scrubbed.contains("DB_PASSWORD=[REDACTED]"));
+        assert!(scrubbed.contains("Authorization: Bearer [REDACTED]"));
+        assert!(scrubbed.contains("safe_text=hello_world"));
+    }
+
+    #[test]
+    fn fsm_motor_delegate_accepts_task_and_enforces_budget_and_sensitive_fs_inspect() {
+        let mut fsm = TirSessionFsm::new(TirSessionConfig {
+            mode: TirMode::KernelMerge,
+            tier1_authorized: true,
+            max_tir_calls: 2,
+            ..Default::default()
+        });
+
+        // motor_delegate({"task": "...", "max_tokens": 512}) succeeds
+        let dec = fsm.decide(&ToolCall {
+            name: "motor_delegate".into(),
+            arguments: json!({"task": "Prove sum of first n odds is n^2", "max_tokens": 512}),
+            raw_payload: String::new(),
+        });
+        assert!(matches!(
+            dec,
+            TirDispatchDecision::MotorDelegate {
+                ref subproblem,
+                budget_tokens: 512,
+                ..
+            } if subproblem == "Prove sum of first n odds is n^2"
+        ));
+
+        // Direct fs_inspect on sensitive paths is refused
+        let sens = fsm.decide(&ToolCall {
+            name: "fs_inspect".into(),
+            arguments: json!({"op": "read_lines", "path": "/etc/shadow"}),
+            raw_payload: String::new(),
+        });
+        assert!(matches!(sens, TirDispatchDecision::RefusedTier1 { .. }));
+
+        // Exhaust max_tir_calls budget -> decide() refuses further TIR calls
+        fsm.record_pass(
+            &[
+                PassOutcome {
+                    tool_name: "python_calc".into(),
+                    summary: "1+1".into(),
+                    output: "2".into(),
+                    latency_ms: 1.0,
+                    is_tier0: true,
+                    is_error: false,
+                },
+                PassOutcome {
+                    tool_name: "python_calc".into(),
+                    summary: "2+2".into(),
+                    output: "4".into(),
+                    latency_ms: 1.0,
+                    is_tier0: true,
+                    is_error: false,
+                },
+            ],
+            20,
+        );
+        let over_budget = fsm.decide(&ToolCall {
+            name: "python_calc".into(),
+            arguments: json!({"code": "3+3"}),
+            raw_payload: String::new(),
+        });
+        assert!(matches!(
+            over_budget,
+            TirDispatchDecision::RefusedTier1 { .. }
+        ));
+    }
+
+    #[test]
+    fn fsm_pass_outcome_and_kv_fold_decoupling_and_reindexing() {
+        // Output starting with "ERROR:" is NOT treated as failure when is_error == false
+        let non_err = PassOutcome {
+            tool_name: "fs_inspect".into(),
+            summary: "read log".into(),
+            output: "ERROR: sample line inside app.log".into(),
+            latency_ms: 1.0,
+            is_tier0: false,
+            is_error: false,
+        };
+        assert!(!non_err.failed());
+
+        // KV fold works even when kv_rollback_enabled == false, and re-indexes hop_index sequentially
+        let mut fsm = TirSessionFsm::new(TirSessionConfig {
+            mode: TirMode::KernelMerge,
+            tier1_authorized: true,
+            kv_rollback_enabled: false,
+            kv_fold_enabled: true,
+            ..Default::default()
+        });
+        let mk = |i: usize| {
+            vec![PassOutcome {
+                tool_name: "fs_inspect".into(),
+                summary: format!("read_{i}"),
+                output: format!("ok_{i}"),
+                latency_ms: 1.0,
+                is_tier0: false,
+                is_error: false,
+            }]
+        };
+        assert_eq!(fsm.record_pass(&mk(1), 700), KvAction::None);
+        assert_eq!(fsm.record_pass(&mk(2), 700), KvAction::None);
+        assert_eq!(fsm.record_pass(&mk(3), 250), KvAction::None);
+        let fold = fsm.record_pass(&mk(4), 250);
+        assert!(matches!(fold, KvAction::Fold { .. }));
+        let indices: Vec<usize> = fsm.hops().iter().map(|h| h.hop_index).collect();
+        assert_eq!(indices, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn fsm_split_trailing_tool_ident_handles_multibyte_utf8_without_panic() {
+        for (input, exp_before, exp_ident) in [
+            ("done — python_calc", "done — ", Some("python_calc")),
+            ("🚀fs_inspect", "🚀", Some("fs_inspect")),
+            ("中文read_file", "中文", Some("read_file")),
+            ("emoji only 🎉", "emoji only 🎉", None),
+        ] {
+            let (before, ident) = fsm::split_trailing_tool_ident(input);
+            assert_eq!(before, exp_before);
+            assert_eq!(ident.as_deref(), exp_ident);
+        }
+
+        // End-to-end through Inkling2StreamParser with multi-byte UTF-8 before invoke tag
+        let raw = "结果—python_calc<|content_invoke_tool_json|>{\"code\":\"1+1\"}<|end_message|>";
+        let mut p = Inkling2StreamParser::new();
+        let mut events = p.feed(raw);
+        events.extend(p.finish());
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Inkling2StreamEvent::ToolCall(tc) if tc.name == "python_calc"
+        )));
+    }
+
+    #[test]
+    fn tool_call_detector_handles_split_bare_json_prefix_across_chunks() {
+        let mut det = ToolCallDetector::new();
+        let mut calls = Vec::new();
+        for chunk in [
+            "prefix text {\"na",
+            "me\": \"python_calc\", \"argu",
+            "ments\": {\"code\": \"6*7\"}}",
+        ] {
+            calls.extend(det.feed(chunk));
+        }
+        calls.extend(det.flush());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "python_calc");
+        assert_eq!(calls[0].arguments["code"], "6*7");
+    }
+
+    #[test]
+    fn inkling2_stream_parser_strips_end_sampling_across_all_states_and_chunk_sizes() {
+        let samples = [
+            "<|message_model|><|content_text|>Hello world<|content_model_end_sampling|>",
+            "<|message_model|><|content_thinking|>Thinking...<|content_model_end_sampling|>",
+            "<|message_model|><|content_model_end_sampling|>",
+            "Stray text<|content_model_end_sampling|>",
+            "<|message_model|><|content_text|>Done<|end_message|><|content_model_end_sampling|>",
+        ];
+        for raw in samples {
+            for step in [1usize, 3, 7, raw.len()] {
+                let mut p = Inkling2StreamParser::new();
+                let mut content = String::new();
+                let mut reasoning = String::new();
+                let bytes = raw.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    let mut j = (i + step).min(bytes.len());
+                    while j < bytes.len() && !raw.is_char_boundary(j) {
+                        j += 1;
+                    }
+                    for ev in p.feed(&raw[i..j]) {
+                        match ev {
+                            Inkling2StreamEvent::Content(s) => content.push_str(&s),
+                            Inkling2StreamEvent::Reasoning(s) => reasoning.push_str(&s),
+                            Inkling2StreamEvent::ToolCall(_) => {}
+                        }
+                    }
+                    i = j;
+                }
+                for ev in p.finish() {
+                    match ev {
+                        Inkling2StreamEvent::Content(s) => content.push_str(&s),
+                        Inkling2StreamEvent::Reasoning(s) => reasoning.push_str(&s),
+                        Inkling2StreamEvent::ToolCall(_) => {}
+                    }
+                }
+                assert!(
+                    !content.contains(TAG_END_SAMPLING) && !content.contains("<|content_model"),
+                    "TAG_END_SAMPLING leaked into content (step={step}): {content:?}"
+                );
+                assert!(
+                    !reasoning.contains(TAG_END_SAMPLING) && !reasoning.contains("<|content_model"),
+                    "TAG_END_SAMPLING leaked into reasoning (step={step}): {reasoning:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_client_never_retries_mutating_methods_and_preserves_other_callers_conn() {
+        let sock_path = unique_temp_path("worker-mutating-noretry.sock");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let rc = Arc::clone(&req_count_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        rc.fetch_add(1, Ordering::SeqCst);
+                        // Drop connection immediately without replying (simulates crash mid-mutation)
+                    }
+                });
+            }
+        });
+
+        let client = TirWorkerClient::from_socket(&sock_path);
+        assert!(client.call("sandbox_patch", json!({"patch": "x"})).await.is_err());
+        assert_eq!(
+            req_count.load(Ordering::SeqCst),
+            1,
+            "mutating sandbox_patch must NEVER be auto-retried"
+        );
 
         server.abort();
         let _ = std::fs::remove_file(&sock_path);

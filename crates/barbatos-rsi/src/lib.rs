@@ -11,17 +11,17 @@ pub mod registry;
 
 pub use bundle::{
     DeltaBundle, DeltaManifest, ExpertFormat, ExpertPatch, ManifestPatchEntry, BARBATOS_RSI_MAGIC,
-    BARBATOS_RSI_VERSION,
+    BARBATOS_RSI_VERSION, MAX_BUNDLE_TOTAL_BYTES,
 };
 pub use quant::{
     dequantize_nvfp4_matrix, dequantize_q8_0, f16_bits_to_f32, f32_to_f16_bits, f32_to_ue4m3,
     pack_f32_expert_for_layer, pack_nvfp4_expert_blob, pack_q8_0_expert_blob, quantize_e2m1,
-    quantize_nvfp4_matrix, quantize_q8_0, ue4m3_to_f32, unpack_nvfp4_expert_blob,
-    unpack_q8_0_expert_blob, E2M1_LUT, EXPERTS_PER_LAYER, EXPERT_MATRIX_ELEMS,
-    EXPERT_TOTAL_ELEMS, F32_EXPERT_BLOB_BYTES, NUM_LAYERS, NVFP4_BLOCK_BYTES,
-    NVFP4_EXPERT_BLOB_BYTES, NVFP4_LAYER_END, NVFP4_MATRIX_BYTES, NVFP4_TAIL_BYTES, N_EMBD,
-    N_FF_EXP, Q8_0_BLOCK_BYTES, Q8_0_EXPERT_BLOB_BYTES, Q8_0_MATRIX_BYTES, QK8_0, QK_NVFP4,
-    QK_NVFP4_SUB, UE4M3_LUT,
+    quantize_nvfp4_matrix, quantize_q8_0, try_quantize_nvfp4_matrix, try_quantize_q8_0,
+    ue4m3_to_f32, unpack_nvfp4_expert_blob, unpack_q8_0_expert_blob, validate_nvfp4_scales,
+    validate_q8_0_scales, E2M1_LUT, EXPERTS_PER_LAYER, EXPERT_MATRIX_ELEMS, EXPERT_TOTAL_ELEMS,
+    F32_EXPERT_BLOB_BYTES, NUM_LAYERS, NVFP4_BLOCK_BYTES, NVFP4_EXPERT_BLOB_BYTES,
+    NVFP4_LAYER_END, NVFP4_MATRIX_BYTES, NVFP4_TAIL_BYTES, N_EMBD, N_FF_EXP, Q8_0_BLOCK_BYTES,
+    Q8_0_EXPERT_BLOB_BYTES, Q8_0_MATRIX_BYTES, QK8_0, QK_NVFP4, QK_NVFP4_SUB, UE4M3_LUT,
 };
 pub use registry::{
     verify_model_pack_compatibility, ExpertAllocation, ExpertOverlayRegistry, OverlayHandle,

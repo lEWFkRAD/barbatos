@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use barbatos_cuda_sys::{CudaStream, DeviceBuf, PinnedBuf};
 use barbatos_loader::{LoopModelGeometry, ModelPack};
 
@@ -94,24 +94,49 @@ fn upload_q8_0_soa_tensor(
         .tensor_meta(name)
         .ok_or_else(|| anyhow!("missing tensor '{name}'"))?;
     let bytes = spec.bytes as usize;
+    ensure!(
+        bytes % 34 == 0,
+        "Q8_0 tensor '{name}' has invalid byte length {bytes} (must be a multiple of 34)"
+    );
     let mut raw = vec![0u8; bytes];
     pack.read_tensor_into(name, &mut raw)?;
 
     let n_blocks = bytes / 34;
     let qs_total = n_blocks * 32;
-    let dst = &mut staging.as_mut_slice()[..bytes];
-    let (qs_dst, ds_dst) = dst.split_at_mut(qs_total);
-    for b in 0..n_blocks {
-        let s = &raw[b * 34..(b + 1) * 34];
-        ds_dst[b * 2] = s[0];
-        ds_dst[b * 2 + 1] = s[1];
-        qs_dst[b * 32..(b + 1) * 32].copy_from_slice(&s[2..34]);
-    }
-
-    let mut dev = DeviceBuf::alloc(bytes).with_context(|| format!("allocating VRAM for SoA {name} ({bytes} B)"))?;
+    let mut dev = DeviceBuf::alloc(bytes)
+        .with_context(|| format!("allocating VRAM for SoA {name} ({bytes} B)"))?;
     *total_vram += bytes as u64;
-    dev.copy_from_host_async(&staging.as_slice()[..bytes], stream)?;
-    stream.sync()?;
+
+    if bytes <= staging.bytes() {
+        let dst = &mut staging.as_mut_slice()[..bytes];
+        let (qs_dst, ds_dst) = dst.split_at_mut(qs_total);
+        for b in 0..n_blocks {
+            let s = &raw[b * 34..(b + 1) * 34];
+            ds_dst[b * 2] = s[0];
+            ds_dst[b * 2 + 1] = s[1];
+            qs_dst[b * 32..(b + 1) * 32].copy_from_slice(&s[2..34]);
+        }
+        dev.copy_from_host_async(&staging.as_slice()[..bytes], stream)?;
+        stream.sync()?;
+    } else {
+        let mut soa = vec![0u8; bytes];
+        let (qs_dst, ds_dst) = soa.split_at_mut(qs_total);
+        for b in 0..n_blocks {
+            let s = &raw[b * 34..(b + 1) * 34];
+            ds_dst[b * 2] = s[0];
+            ds_dst[b * 2 + 1] = s[1];
+            qs_dst[b * 32..(b + 1) * 32].copy_from_slice(&s[2..34]);
+        }
+        let chunk_sz = staging.bytes();
+        let mut off = 0usize;
+        while off < bytes {
+            let take = (bytes - off).min(chunk_sz);
+            staging.as_mut_slice()[..take].copy_from_slice(&soa[off..off + take]);
+            dev.copy_range_h2d_async(off, &staging.as_slice()[..take], stream)?;
+            stream.sync()?;
+            off += take;
+        }
+    }
     Ok(dev)
 }
 
@@ -128,7 +153,15 @@ fn upload_rel_bias_transposed(
         .tensor_meta(name)
         .ok_or_else(|| anyhow!("missing tensor '{name}'"))?;
     let bytes = spec.bytes as usize;
-    assert_eq!(bytes, 16 * 1024 * 4, "expected [16, 1024] f32 rel_bias");
+    ensure!(
+        bytes == 16 * 1024 * 4,
+        "expected [16, 1024] f32 rel_bias for '{name}' (65536 B), got {bytes} B"
+    );
+    ensure!(
+        bytes <= staging.bytes(),
+        "staging buffer ({} B) smaller than rel_bias tensor '{name}' ({bytes} B)",
+        staging.bytes()
+    );
     let mut raw = vec![0u8; bytes];
     pack.read_tensor_into(name, &mut raw)?;
     let dst = &mut staging.as_mut_slice()[..bytes];
@@ -185,6 +218,17 @@ impl Inkling2Weights {
     pub fn load_from_pack(pack: &dyn ModelPack, stream: &CudaStream) -> Result<Self> {
         let t0 = Instant::now();
         let geo = pack.geometry().clone();
+        ensure!(
+            geo.n_expert == 128,
+            "Inkling 2 executor requires exactly 128 routed experts, got {}",
+            geo.n_expert
+        );
+        ensure!(
+            geo.swa_pattern.len() >= geo.n_layers,
+            "model geometry swa_pattern length ({}) < n_layers ({})",
+            geo.swa_pattern.len(),
+            geo.n_layers
+        );
         let mut staging = PinnedBuf::alloc(64 * 1024 * 1024)?; // 64 MiB pinned staging
         let mut total_vram = 0u64;
 
@@ -279,7 +323,14 @@ impl Inkling2Weights {
                 .expert_layer(l)
                 .ok_or_else(|| anyhow!("missing expert layer spec {l}"))?;
             let blob_bytes = exp_spec.blob_bytes as usize;
-            let slab_bytes = blob_bytes * geo.n_expert;
+            ensure!(
+                blob_bytes <= staging.bytes(),
+                "expert blob size ({blob_bytes} B) exceeds staging buffer ({} B) at layer {l}",
+                staging.bytes()
+            );
+            let slab_bytes = blob_bytes
+                .checked_mul(geo.n_expert)
+                .ok_or_else(|| anyhow!("expert slab byte size overflow at layer {l}"))?;
             let mut experts_slab = DeviceBuf::alloc(slab_bytes)
                 .with_context(|| format!("allocating expert slab L{l} ({slab_bytes} B)"))?;
             total_vram += slab_bytes as u64;

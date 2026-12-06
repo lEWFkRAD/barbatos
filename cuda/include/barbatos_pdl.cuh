@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <cstdint>
 #include <cstdlib>
 
 // Blackwell SM 12.0 (Hopper/Blackwell SM >= 90) Programmatic Dependent Launch (PDL) helpers.
@@ -22,8 +23,9 @@ __device__ __forceinline__ void barbatos_pdl_wait() {
 // independent weight/state loads below `griddepcontrol.wait` (verified in SM120a SASS!).
 __device__ __forceinline__ void barbatos_pdl_wait_fenced(uint32_t zero) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    const uint32_t count = (zero == 0xffffffffu) ? 1u : (zero + 1u);
 #pragma unroll 1
-    for (uint32_t i = 0; i <= zero; ++i) {
+    for (uint32_t i = 0; i < count; ++i) {
         asm volatile("griddepcontrol.wait;\n" ::: "memory");
     }
 #else
@@ -41,21 +43,33 @@ __device__ __forceinline__ T* barbatos_pdl_coherent(T* ptr) {
 // GPU-scope load ahead of pdl_wait for values written by an already-completed earlier grid
 // (bypasses stale L1 lines from a previous layer).
 __device__ __forceinline__ int32_t barbatos_pdl_load_settled_i32(const int32_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     int32_t v;
     asm volatile("ld.relaxed.gpu.global.b32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
+#else
+    return *p;
+#endif
 }
 
 __device__ __forceinline__ uint32_t barbatos_ld_stream_u32(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t v;
     asm volatile("ld.global.nc.L1::no_allocate.L2::256B.u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
+#else
+    return *reinterpret_cast<const uint32_t*>(p);
+#endif
 }
 
 __device__ __forceinline__ uint16_t barbatos_ld_stream_u16(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     uint16_t v;
     asm volatile("ld.global.nc.u16 %0, [%1];" : "=h"(v) : "l"(p));
     return v;
+#else
+    return *reinterpret_cast<const uint16_t*>(p);
+#endif
 }
 
 __device__ __forceinline__ uint4 barbatos_ld_dep_u4(const void* p) {
@@ -86,7 +100,16 @@ __device__ __forceinline__ void barbatos_pdl_launch_dependents() {
 }
 
 static inline bool barbatos_pdl_enabled() {
-    static const bool enabled = (std::getenv("BARBATOS_DISABLE_PDL") == nullptr);
+    static const bool enabled = []() {
+        const char* v = std::getenv("BARBATOS_DISABLE_PDL");
+        const bool env_disabled = (v && v[0] != '\0' && v[0] != '0');
+        if (env_disabled) return false;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+        return major >= 9;
+    }();
     return enabled;
 }
 

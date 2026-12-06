@@ -23,8 +23,8 @@ pub use radix::{
     compute_block_hash, RadixBlockKey, RadixInsertOutcome, RadixNodeId, RadixPrefixTree,
 };
 pub use tier_store::{
-    align_up, fwht_inplace, page_checksum, CompactionLayout, GpuTierBackend, NvmeSlabId,
-    NvmeSlabStore, RamSlotId, RamTierPool,
+    align_up, f32_to_fp8_e4m3, fp8_e4m3_to_f32, fwht_inplace, page_checksum, rht_sign,
+    CompactionLayout, GpuTierBackend, NvmeSlabId, NvmeSlabStore, RamSlotId, RamTierPool,
 };
 
 /// Default tokens per full-attention KV page.

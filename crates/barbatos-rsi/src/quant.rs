@@ -180,16 +180,71 @@ pub fn f32_to_f16_bits(v: f32) -> u16 {
     sign | ((he as u16) << 10) | (q as u16)
 }
 
-/// Decode a UE4M3 scale byte to `f32`.
-/// Bit 7 is ignored and `0x7F` (NaN) decodes to `0.0`, matching Inkling 2's CUDA/ggml decoder.
+/// Decode an OCP FP8 E4M3FN scale byte to `f32`, matching CUDA `cvt.rn.f16x2.e4m3x2`:
+/// bit 7 is sign, `0x7F`/`0xFF` (NaN) decode to `0.0`.
 #[inline]
 pub fn ue4m3_to_f32(byte: u8) -> f32 {
-    let x = (byte & 0x7F) as usize;
-    if x >= 127 {
+    let mag = (byte & 0x7F) as usize;
+    if mag >= 127 {
         0.0
+    } else if (byte & 0x80) != 0 {
+        -UE4M3_LUT[mag]
     } else {
-        UE4M3_LUT[x]
+        UE4M3_LUT[mag]
     }
+}
+
+/// Validate that all scale bytes in an NVFP4 matrix or full Inkling 2 expert blob are
+/// valid non-negative finite UE4M3 codes (`0x00..=0x7E`, matching CUDA `cvt.rn.f16x2.e4m3x2`
+/// without NaN or negative sign bit) and that any trailing FP32 outer scales are finite and >= 0.
+pub fn validate_nvfp4_scales(blob: &[u8]) -> Result<()> {
+    let blocks = if blob.len() == NVFP4_EXPERT_BLOB_BYTES {
+        let tail = &blob[3 * NVFP4_MATRIX_BYTES..];
+        for (idx, name) in [(0, "s_gate"), (4, "s_up"), (8, "s_down")] {
+            let s = f32::from_le_bytes(tail[idx..idx + 4].try_into().unwrap());
+            ensure!(
+                s.is_finite() && s >= 0.0,
+                "invalid NVFP4 outer scale {name}={s} (must be finite and >= 0)"
+            );
+        }
+        &blob[..3 * NVFP4_MATRIX_BYTES]
+    } else if blob.len() % NVFP4_BLOCK_BYTES == 0 {
+        blob
+    } else {
+        bail!(
+            "invalid NVFP4 buffer length {}: expected {NVFP4_EXPERT_BLOB_BYTES} or multiple of {NVFP4_BLOCK_BYTES}",
+            blob.len()
+        );
+    };
+
+    for (blk_idx, blk) in blocks.chunks_exact(NVFP4_BLOCK_BYTES).enumerate() {
+        for s in 0..4 {
+            let code = blk[s];
+            ensure!(
+                code < 0x7F,
+                "invalid NVFP4 UE4M3 scale byte 0x{code:02X} at block {blk_idx} sub-block {s} (must be < 0x7F)"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Validate that every 34-byte `block_q8_0` block in `blob` has a finite FP16 scale.
+pub fn validate_q8_0_scales(blob: &[u8]) -> Result<()> {
+    ensure!(
+        blob.len() % Q8_0_BLOCK_BYTES == 0,
+        "invalid Q8_0 buffer length {}: must be a multiple of {Q8_0_BLOCK_BYTES}",
+        blob.len()
+    );
+    for (blk_idx, blk) in blob.chunks_exact(Q8_0_BLOCK_BYTES).enumerate() {
+        let d_bits = u16::from_le_bytes([blk[0], blk[1]]);
+        let d = f16_bits_to_f32(d_bits);
+        ensure!(
+            d.is_finite(),
+            "non-finite Q8_0 FP16 scale 0x{d_bits:04X} at block {blk_idx}"
+        );
+    }
+    Ok(())
 }
 
 /// Encode a non-negative `f32` to the nearest finite UE4M3 byte (`0x00..=0x7E`),
@@ -260,17 +315,19 @@ pub fn quantize_e2m1(v: f32) -> u8 {
     }
 }
 
-/// Quantize `src` (length must be a multiple of 32) into exact 34-byte `block_q8_0` blocks.
-///
-/// Each 32-element block stores little-endian IEEE FP16 scale `d = amax / 127.0`
-/// followed by 32 signed `i8` quants.
-pub fn quantize_q8_0(src: &[f32]) -> Vec<u8> {
-    assert_eq!(
-        src.len() % QK8_0,
-        0,
+/// Fallible variant of [`quantize_q8_0`] that rejects non-finite inputs and bad lengths.
+pub fn try_quantize_q8_0(src: &[f32]) -> Result<Vec<u8>> {
+    ensure!(
+        src.len() % QK8_0 == 0,
         "quantize_q8_0 requires input length divisible by {QK8_0}, got {}",
         src.len()
     );
+    for (idx, &v) in src.iter().enumerate() {
+        ensure!(
+            v.is_finite(),
+            "quantize_q8_0 received non-finite input at index {idx}: {v}"
+        );
+    }
     let nb = src.len() / QK8_0;
     let mut out = vec![0u8; nb * Q8_0_BLOCK_BYTES];
 
@@ -286,16 +343,31 @@ pub fn quantize_q8_0(src: &[f32]) -> Vec<u8> {
         // Clamp scale to max finite f16 so finite weights never produce Inf scale.
         let d = (amax / 127.0).min(65504.0);
         let d_bits = f32_to_f16_bits(d);
-        let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+        // Compute inverse scale from the exact stored FP16 value (handling underflow to 0 cleanly).
+        let d_stored = f16_bits_to_f32(d_bits);
+        let id = if d_stored > 0.0 && d_stored.is_finite() {
+            1.0 / d_stored
+        } else {
+            0.0
+        };
 
         let dst = &mut out[b * Q8_0_BLOCK_BYTES..(b + 1) * Q8_0_BLOCK_BYTES];
         dst[0..2].copy_from_slice(&d_bits.to_le_bytes());
         for j in 0..QK8_0 {
-            let q = (xb[j] * id).round().clamp(-127.0, 127.0) as i8;
+            // Round ties to even to match CUDA `__float2int_rn`.
+            let q = (xb[j] * id).round_ties_even().clamp(-127.0, 127.0) as i8;
             dst[2 + j] = q as u8;
         }
     }
-    out
+    Ok(out)
+}
+
+/// Quantize `src` (length must be a multiple of 32) into exact 34-byte `block_q8_0` blocks.
+///
+/// Each 32-element block stores little-endian IEEE FP16 scale `d = amax / 127.0`
+/// followed by 32 signed `i8` quants. Panics on non-finite inputs or invalid length.
+pub fn quantize_q8_0(src: &[f32]) -> Vec<u8> {
+    try_quantize_q8_0(src).expect("quantize_q8_0 invalid input")
 }
 
 /// Dequantize exact 34-byte `block_q8_0` blocks into `n` `f32` values (`n` divisible by 32).
@@ -327,34 +399,32 @@ pub fn dequantize_q8_0(src: &[u8], n: usize) -> Vec<f32> {
     out
 }
 
-/// Quantize a weight matrix (`src.len() % 64 == 0`) into Inkling 2's exact 36-byte `block_nvfp4`
-/// blocks plus its outer FP32 matrix scale (`s_matrix = matrix_amax / (6.0 * 448.0)`).
-///
-/// Layout per 64-element block (`36` bytes):
-/// - `blk[0..4]`: four UE4M3 sub-block scales `d[0..4]`
-/// - `blk[4..36]`: four 8-byte nibble slices; sub-block `s` stores element `16*s + j`
-///   in the low nibble and `16*s + j + 8` in the high nibble of `blk[4 + 8*s + j]`.
-pub fn quantize_nvfp4_matrix(src: &[f32]) -> (Vec<u8>, f32) {
-    assert_eq!(
-        src.len() % QK_NVFP4,
-        0,
+/// Fallible variant of [`quantize_nvfp4_matrix`] that rejects non-finite inputs and bad lengths.
+pub fn try_quantize_nvfp4_matrix(src: &[f32]) -> Result<(Vec<u8>, f32)> {
+    ensure!(
+        src.len() % QK_NVFP4 == 0,
         "quantize_nvfp4_matrix requires input length divisible by {QK_NVFP4}, got {}",
         src.len()
     );
     let nb = src.len() / QK_NVFP4;
     let mut matrix_amax = 0.0f32;
-    for &v in src {
+    for (idx, &v) in src.iter().enumerate() {
+        ensure!(
+            v.is_finite(),
+            "quantize_nvfp4_matrix received non-finite input at index {idx}: {v}"
+        );
         let av = v.abs();
         if av > matrix_amax {
             matrix_amax = av;
         }
     }
 
-    let outer_scale = if matrix_amax > 0.0 {
-        matrix_amax / (E2M1_MAX * UE4M3_MAX)
-    } else {
-        1.0
-    };
+    // Guard against zero / subnormal matrix_amax causing `inv_outer_six` overflow to Inf.
+    if matrix_amax <= 1e-30f32 {
+        return Ok((vec![0u8; nb * NVFP4_BLOCK_BYTES], 1.0));
+    }
+
+    let outer_scale = matrix_amax / (E2M1_MAX * UE4M3_MAX);
     let inv_outer_six = 1.0 / (E2M1_MAX * outer_scale);
 
     let mut out = vec![0u8; nb * NVFP4_BLOCK_BYTES];
@@ -378,7 +448,11 @@ pub fn quantize_nvfp4_matrix(src: &[f32]) -> (Vec<u8>, f32) {
             blk[s] = d_code;
 
             let eff_scale = ue4m3_to_f32(d_code) * outer_scale;
-            let inv = if eff_scale > 0.0 { 1.0 / eff_scale } else { 0.0 };
+            let inv = if eff_scale > 1e-35 && eff_scale.is_finite() {
+                1.0 / eff_scale
+            } else {
+                0.0
+            };
             let qs = &mut blk[4 + s * 8..4 + (s + 1) * 8];
             for j in 0..8 {
                 let lo = quantize_e2m1(xb[j] * inv);
@@ -387,7 +461,18 @@ pub fn quantize_nvfp4_matrix(src: &[f32]) -> (Vec<u8>, f32) {
             }
         }
     }
-    (out, outer_scale)
+    Ok((out, outer_scale))
+}
+
+/// Quantize a weight matrix (`src.len() % 64 == 0`) into Inkling 2's exact 36-byte `block_nvfp4`
+/// blocks plus its outer FP32 matrix scale (`s_matrix = matrix_amax / (6.0 * 448.0)`).
+///
+/// Layout per 64-element block (`36` bytes):
+/// - `blk[0..4]`: four UE4M3 sub-block scales `d[0..4]`
+/// - `blk[4..36]`: four 8-byte nibble slices; sub-block `s` stores element `16*s + j`
+///   in the low nibble and `16*s + j + 8` in the high nibble of `blk[4 + 8*s + j]`.
+pub fn quantize_nvfp4_matrix(src: &[f32]) -> (Vec<u8>, f32) {
+    try_quantize_nvfp4_matrix(src).expect("quantize_nvfp4_matrix invalid input")
 }
 
 /// Dequantize Inkling 2 `block_nvfp4` blocks with their outer FP32 matrix scale (`outer_scale`).
@@ -542,8 +627,13 @@ pub fn pack_f32_expert_for_layer(layer: usize, f32_bytes: &[u8]) -> Result<Vec<u
         f32_bytes.len()
     );
     let mut vals = Vec::with_capacity(EXPERT_TOTAL_ELEMS);
-    for chunk in f32_bytes.chunks_exact(4) {
-        vals.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for (idx, chunk) in f32_bytes.chunks_exact(4).enumerate() {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        ensure!(
+            v.is_finite(),
+            "non-finite FP32 weight at index {idx} for layer {layer}: {v}"
+        );
+        vals.push(v);
     }
     let m = EXPERT_MATRIX_ELEMS;
     let gate = &vals[0..m];
@@ -714,11 +804,13 @@ mod tests {
         use barbatos_loader::{BasaltContainer, ModelPack};
         use std::path::Path;
 
-        const LIVE_PACK: &str = "/home/jeffrey-watts/model-tests/basalt-inkling-20261121/models/Inkling-2-Mini-Uncensored-Onyx-RSI-v7-TIR-s5-DFlash2-NVFP4-q8coda.basalt";
-        if !Path::new(LIVE_PACK).exists() {
+        let Ok(live_pack) = std::env::var("BARBATOS_TEST_PACK") else {
+            return;
+        };
+        if !Path::new(&live_pack).exists() {
             return;
         }
-        let pack = BasaltContainer::open(LIVE_PACK).expect("open live BASALTMF pack");
+        let pack = BasaltContainer::open(&live_pack).expect("open live BASALTMF pack");
         crate::registry::verify_model_pack_compatibility(&pack).expect("live pack compatibility");
 
         // Layer 0, Expert 0: NVFP4 (4,478,992 bytes)
@@ -748,5 +840,33 @@ mod tests {
         assert!(d20.iter().all(|v| v.is_finite()));
         let g20_rms = (g20.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / g20.len() as f64).sqrt();
         assert!(g20_rms > 1e-4 && g20_rms < 1.0, "unexpected L20E0 gate RMS: {g20_rms}");
+    }
+
+    #[test]
+    fn quant_rejects_non_finite_handles_subnormal_and_validates_scales() {
+        let mut bad = vec![0.0f32; 64];
+        bad[7] = f32::NAN;
+        assert!(try_quantize_q8_0(&bad).is_err());
+        assert!(try_quantize_nvfp4_matrix(&bad).is_err());
+
+        // Subnormal matrix_amax must not produce Inf/NaN scales or codes.
+        let sub = vec![1e-40f32; 64];
+        let (blks, outer) = try_quantize_nvfp4_matrix(&sub).unwrap();
+        assert!(outer.is_finite() && outer > 0.0);
+        assert!(validate_nvfp4_scales(&blks).is_ok());
+        assert!(dequantize_nvfp4_matrix(&blks, outer, 64).iter().all(|&v| v == 0.0));
+
+        // OCP E4M3FN sign bit parity + scale validation rejecting >= 0x7F.
+        assert_eq!(ue4m3_to_f32(0xB8), -1.0);
+        let mut bad_blk = vec![0u8; NVFP4_BLOCK_BYTES];
+        bad_blk[0] = 0x7F;
+        assert!(validate_nvfp4_scales(&bad_blk).is_err());
+        bad_blk[0] = 0x80;
+        assert!(validate_nvfp4_scales(&bad_blk).is_err());
+
+        // Q8_0 scale validation rejects NaN/Inf f16 scales.
+        let mut bad_q8 = vec![0u8; Q8_0_BLOCK_BYTES];
+        bad_q8[0..2].copy_from_slice(&0x7C00u16.to_le_bytes()); // +Inf
+        assert!(validate_q8_0_scales(&bad_q8).is_err());
     }
 }

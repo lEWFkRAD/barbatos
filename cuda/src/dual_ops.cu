@@ -37,6 +37,10 @@ __global__ void embed_bf16_f32_kernel(
     const int32_t r = (int32_t)(idx / n_embd);
     const int32_t c = (int32_t)(idx % n_embd);
     const int32_t tid = token_ids[r];
+    if (tid < 0) {
+        out_f32[idx] = 0.0f;
+        return;
+    }
     const uint32_t bits = (uint32_t)embed_bf16[(size_t)tid * n_embd + c] << 16;
     out_f32[idx] = __uint_as_float(bits);
 }
@@ -48,12 +52,18 @@ __global__ void shared_expert_gate_add_kernel(
     int32_t rows,
     int32_t dim
 ) {
-    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t total = (int64_t)rows * dim;
-    if (idx >= total) return;
-    const int32_t r = (int32_t)(idx / dim);
-    const float g = 1.0f / (1.0f + __expf(-gate_scalar[r]));
-    out_inout[idx] += g * shexp_out[idx];
+    __shared__ float s_g;
+    const int32_t r = (int32_t)blockIdx.x;
+    if (r >= rows) return;
+    if (threadIdx.x == 0) {
+        s_g = 1.0f / (1.0f + expf(-gate_scalar[r]));
+    }
+    __syncthreads();
+    const int32_t c = (int32_t)blockIdx.y * blockDim.x + threadIdx.x;
+    if (c < dim) {
+        const size_t idx = (size_t)r * dim + c;
+        out_inout[idx] += s_g * shexp_out[idx];
+    }
 }
 
 __global__ void silu_mul_f32_kernel(
@@ -108,14 +118,17 @@ __global__ void __launch_bounds__(256) topk_logits_f32_kernel(
     }
     __syncthreads();
     const float gmax = s_red[0];
+    const bool valid_max = isfinite(gmax);
 
     float lsum = 0.0f;
     float lwsum = 0.0f;  // sum_j (x_j - gmax) * exp(x_j - gmax) for EXACT full-vocab Shannon entropy!
-    for (int j = tid; j < vocab; j += 256) {
-        const float dx = row[j] - gmax;
-        const float e = __expf(dx);
-        lsum += e;
-        lwsum += dx * e;
+    if (valid_max) {
+        for (int j = tid; j < vocab; j += 256) {
+            const float dx = row[j] - gmax;
+            const float e = expf(dx);
+            lsum += e;
+            if (e > 0.0f) lwsum = fmaf(dx, e, lwsum);
+        }
     }
     lsum = warp_sum_d(lsum);
     lwsum = warp_sum_d(lwsum);
@@ -136,18 +149,18 @@ __global__ void __launch_bounds__(256) topk_logits_f32_kernel(
         }
     }
     __syncthreads();
-    const float z_sum = fmaxf(s_red[0], 1e-30f);
-    const float inv_z = 1.0f / z_sum;
-    const float exact_entropy = fmaxf(0.0f, logf(z_sum) - s_red2[0] * inv_z);
+    const float z_sum = valid_max ? fmaxf(s_red[0], 1e-30f) : 1.0f;
+    const float inv_z = valid_max ? (1.0f / z_sum) : 0.0f;
+    const float exact_entropy = valid_max ? fmaxf(0.0f, logf(z_sum) - s_red2[0] * inv_z) : 0.0f;
 
     // Pass 2: iterative exact top-K extraction (K <= 64)
     // Maintain per-thread best excluded set by comparing against already-picked IDs.
     for (int step = 0; step < k; ++step) {
         float best_v = -INFINITY;
-        int32_t best_i = -1;
+        int32_t best_i = 0x7fffffff;
         for (int j = tid; j < vocab; j += 256) {
             const float v = row[j];
-            if (v > best_v) {
+            if (v > best_v || (v == best_v && j < best_i)) {
                 bool taken = false;
                 for (int p = 0; p < step; ++p) {
                     if (s_top_ids[p] == j) {
@@ -183,8 +196,10 @@ __global__ void __launch_bounds__(256) topk_logits_f32_kernel(
     }
 
     if (tid < k) {
-        const float p = __expf(s_top_vals[tid] - gmax) * inv_z;
-        out_ids[(size_t)r * k + tid] = s_top_ids[tid];
+        const int32_t oi = s_top_ids[tid];
+        const float ov = s_top_vals[tid];
+        const float p = (valid_max && isfinite(ov)) ? (expf(ov - gmax) * inv_z) : 0.0f;
+        out_ids[(size_t)r * k + tid] = (oi >= 0 && oi < vocab) ? oi : 0;
         out_probs[(size_t)r * k + tid] = p;
     }
     __syncthreads();
@@ -211,7 +226,7 @@ __global__ void __launch_bounds__(256) argmax_rows_f32_kernel(
     const float* row = logits + (size_t)r * vocab;
 
     float best_v = -INFINITY;
-    int32_t best_i = 0;
+    int32_t best_i = 0x7fffffff;
     for (int j = tid; j < vocab; j += 256) {
         const float v = row[j];
         if (v > best_v || (v == best_v && j < best_i)) {
@@ -247,7 +262,7 @@ __global__ void __launch_bounds__(256) argmax_rows_f32_kernel(
                 id = oi;
             }
         }
-        if (lane == 0) out_ids[r] = id;
+        if (lane == 0) out_ids[r] = (id >= 0 && id < vocab) ? id : 0;
     }
 }
 
@@ -297,7 +312,9 @@ __global__ void __launch_bounds__(256) platos_key_inject_kernel(
         th = warp_sum_d(th);
         tp = warp_sum_d(tp);
         if (lane == 0) {
-            const float cos_sim = td * rsqrtf(fmaxf(th * tp, 1e-12f));
+            const float cos_sim = (th > 0.0f && tp > 0.0f)
+                ? fminf(1.0f, fmaxf(-1.0f, td * rsqrtf(th) * rsqrtf(tp)))
+                : 0.0f;
             // Anti-aligned / contradictory peer vectors (cos < 0) must NOT be injected,
             // while orthogonal complementary vectors (cos == 0) retain full injection weight!
             if (cos_sim < -1e-4f) {
@@ -305,7 +322,7 @@ __global__ void __launch_bounds__(256) platos_key_inject_kernel(
             } else {
                 const float pos_cos = fmaxf(0.0f, cos_sim);
                 const float div_damp = fmaxf(0.0f, 1.0f - lambda_div * pos_cos * pos_cos);
-                const float sig = 1.0f / (1.0f + __expf(-(gate_logit[r] + bias_g)));
+                const float sig = 1.0f / (1.0f + expf(-(gate_logit[r] + bias_g)));
                 s_g = g_max * sig * div_damp;
             }
         }
@@ -329,6 +346,7 @@ int32_t barbatos_embed_bf16_f32(
     int32_t n_embd,
     void* stream
 ) {
+    if (rows <= 0 || n_embd <= 0) return 0;
     const int64_t total = (int64_t)rows * n_embd;
     embed_bf16_f32_kernel<<<(unsigned)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
         embed_bf16, token_ids, out_f32, rows, n_embd);
@@ -343,8 +361,9 @@ int32_t barbatos_shared_expert_gate_add_f32(
     int32_t dim,
     void* stream
 ) {
-    const int64_t total = (int64_t)rows * dim;
-    shared_expert_gate_add_kernel<<<(unsigned)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+    if (rows <= 0 || dim <= 0) return 0;
+    dim3 grid((unsigned)rows, (unsigned)(((int64_t)dim + 255) / 256));
+    shared_expert_gate_add_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
         out_inout, shexp_out, gate_scalar, rows, dim);
     return (int32_t)cudaGetLastError();
 }
@@ -356,8 +375,9 @@ int32_t barbatos_silu_mul_f32(
     int32_t n,
     void* stream
 ) {
-    silu_mul_f32_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
-        gate, up, out, n);
+    if (n <= 0) return 0;
+    silu_mul_f32_kernel<<<(unsigned)(((int64_t)n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        gate, up, out, (int64_t)n);
     return (int32_t)cudaGetLastError();
 }
 
@@ -372,7 +392,8 @@ int32_t barbatos_topk_logits_f32(
     int32_t k,
     void* stream
 ) {
-    if (k <= 0 || k > 64) return 2;
+    if (rows <= 0) return 0;
+    if (vocab <= 0 || k <= 0 || k > 64 || k > vocab) return (int32_t)cudaErrorInvalidValue;
     topk_logits_f32_kernel<<<(unsigned)rows, 256, 0, (cudaStream_t)stream>>>(
         logits, out_ids, out_probs, out_entropy, out_margin, vocab, k);
     return (int32_t)cudaGetLastError();
@@ -385,6 +406,8 @@ int32_t barbatos_argmax_rows_f32(
     int32_t vocab,
     void* stream
 ) {
+    if (rows <= 0) return 0;
+    if (vocab <= 0) return (int32_t)cudaErrorInvalidValue;
     argmax_rows_f32_kernel<<<(unsigned)rows, 256, 0, (cudaStream_t)stream>>>(
         logits, out_ids, vocab);
     return (int32_t)cudaGetLastError();
@@ -401,6 +424,7 @@ int32_t barbatos_platos_key_inject_f32(
     float lambda_div,
     void* stream
 ) {
+    if (rows <= 0 || dim <= 0) return 0;
     platos_key_inject_kernel<<<(unsigned)rows, 256, 0, (cudaStream_t)stream>>>(
         h_inout, peer_proj, gate_logit, dim, g_max, bias_g, lambda_div);
     return (int32_t)cudaGetLastError();

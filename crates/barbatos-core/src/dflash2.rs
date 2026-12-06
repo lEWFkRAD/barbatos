@@ -14,8 +14,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{anyhow, Context, Result};
-use barbatos_cuda_sys::{check, ffi, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf};
+use anyhow::{anyhow, ensure, Context, Result};
+use barbatos_cuda_sys::{
+    check, ffi, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf, StreamCaptureGuard,
+};
 use barbatos_loader::{Dflash2Geometry, ModelPack};
 
 use crate::executor::MAX_EXEC_ROWS;
@@ -118,6 +120,10 @@ fn upload_q8_soa(
         .tensor_meta(name)
         .ok_or_else(|| anyhow!("missing dflash2 Q8_0 tensor '{name}'"))?;
     let bytes = spec.bytes as usize;
+    ensure!(
+        bytes % 34 == 0,
+        "dflash2 Q8_0 tensor '{name}' byte length {bytes} is not a multiple of 34"
+    );
     let mut raw = vec![0u8; bytes];
     pack.read_tensor_into(name, &mut raw)?;
     let n_blocks = bytes / 34;
@@ -145,21 +151,36 @@ fn upload_q8_soa(
     Ok(dev)
 }
 
-fn find_draft_vocab_path() -> Option<PathBuf> {
-    if let Ok(env_p) = std::env::var("BARBATOS_DRAFT_VOCAB") {
-        if env_p == "none" {
-            return None;
-        }
-        let p = PathBuf::from(env_p);
-        if p.exists() {
-            return Some(p);
+fn find_draft_vocab_path(pack_dir: Option<&Path>) -> Option<PathBuf> {
+    for env_key in ["BARBATOS_DFLASH2_VOCAB", "BARBATOS_DRAFT_VOCAB"] {
+        if let Ok(env_p) = std::env::var(env_key) {
+            if env_p == "none" {
+                return None;
+            }
+            let p = PathBuf::from(env_p);
+            if p.exists() {
+                return Some(p);
+            }
         }
     }
-    let candidates = [
-        PathBuf::from("data/draft-vocab/inkling2-dflash2.txt"),
-        PathBuf::from("/home/jeffrey-watts/barbatos/data/draft-vocab/inkling2-dflash2.txt"),
-        PathBuf::from("/home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.6-main/data/draft-vocab/inkling2-dflash2.txt"),
-    ];
+    let mut candidates = Vec::new();
+    if let Some(dir) = pack_dir {
+        candidates.push(dir.join("inkling2-dflash2.txt"));
+        candidates.push(dir.join("draft-vocab/inkling2-dflash2.txt"));
+        candidates.push(dir.join("data/draft-vocab/inkling2-dflash2.txt"));
+        if let Some(parent) = dir.parent() {
+            candidates.push(parent.join("data/draft-vocab/inkling2-dflash2.txt"));
+        }
+    }
+    candidates.push(PathBuf::from("data/draft-vocab/inkling2-dflash2.txt"));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join("data/draft-vocab/inkling2-dflash2.txt"));
+            if let Some(root) = exe_dir.parent().and_then(|p| p.parent()) {
+                candidates.push(root.join("data/draft-vocab/inkling2-dflash2.txt"));
+            }
+        }
+    }
     candidates.into_iter().find(|p| p.exists())
 }
 
@@ -194,6 +215,17 @@ impl Dflash2Weights {
         target_weights: &Inkling2Weights,
         stream: &CudaStream,
     ) -> Result<Option<Self>> {
+        Self::load_if_present_with_dir(pack, None, target_weights, stream)
+    }
+
+    /// Same as [`Dflash2Weights::load_if_present`], also searching relative to `pack_dir` for the
+    /// optional draft shortlist vocabulary file.
+    pub fn load_if_present_with_dir(
+        pack: &dyn ModelPack,
+        pack_dir: Option<&Path>,
+        target_weights: &Inkling2Weights,
+        stream: &CudaStream,
+    ) -> Result<Option<Self>> {
         let Some(geo) = pack.dflash2_geometry().cloned() else {
             return Ok(None);
         };
@@ -202,6 +234,52 @@ impl Dflash2Weights {
         {
             return Ok(None);
         }
+
+        ensure!(
+            target_weights.geo.n_embd == DF2_WIDTH,
+            "DFlash2 requires target n_embd == {DF2_WIDTH}, got {}",
+            target_weights.geo.n_embd
+        );
+        ensure!(
+            DF2_RING_CAP.is_power_of_two() && geo.sliding_window + DF2_BLOCK < DF2_RING_CAP,
+            "DFlash2 sliding_window ({}) + block ({DF2_BLOCK}) must be < DF2_RING_CAP ({DF2_RING_CAP})",
+            geo.sliding_window
+        );
+        ensure!(
+            geo.target_layers.len() >= 3,
+            "DFlash2 requires at least 3 target_layers, got {}",
+            geo.target_layers.len()
+        );
+        ensure!(
+            (1..=8).contains(&geo.block_count),
+            "DFlash2 block_count ({}) must be in 1..=8",
+            geo.block_count
+        );
+        ensure!(
+            geo.block_size == DF2_BLOCK,
+            "DFlash2 requires block_size == {DF2_BLOCK}, got {}",
+            geo.block_size
+        );
+        ensure!(
+            geo.head_count == DF2_HEADS
+                && geo.head_count_kv == DF2_KV_HEADS
+                && geo.head_dim == DF2_HEAD_DIM,
+            "DFlash2 head geometry mismatch: expected {DF2_HEADS}/{DF2_KV_HEADS}/{DF2_HEAD_DIM}, got {}/{}/{}",
+            geo.head_count,
+            geo.head_count_kv,
+            geo.head_dim
+        );
+        ensure!(
+            geo.feed_forward_length > 0 && geo.feed_forward_length % 32 == 0,
+            "DFlash2 feed_forward_length ({}) must be a positive multiple of 32",
+            geo.feed_forward_length
+        );
+        ensure!(
+            (geo.mask_token_id as usize) < target_weights.geo.unpadded_vocab,
+            "DFlash2 mask_token_id ({}) out of range for vocab ({})",
+            geo.mask_token_id,
+            target_weights.geo.unpadded_vocab
+        );
 
         let t0 = Instant::now();
         let n_vocab = target_weights.geo.unpadded_vocab;
@@ -254,7 +332,7 @@ impl Dflash2Weights {
 
         // Build optional 32,768-token SoA Q8_0 shortlist head (~79 MiB, 11.7x smaller than full BF16 head!)
         let (shortlist_head_q8_soa, shortlist_ids_dev, head_cols) =
-            if let Some(vp) = find_draft_vocab_path() {
+            if let Some(vp) = find_draft_vocab_path(pack_dir) {
                 let ids = parse_draft_vocab(&vp, n_vocab)?;
                 if ids.len() >= 1024 && ids.len() < n_vocab {
                     let n_short = ids.len();
@@ -584,6 +662,11 @@ impl Dflash2Runtime {
         if rows == 0 {
             return Ok(());
         }
+        ensure!(
+            row0.checked_add(rows).is_some_and(|end| end <= MAX_EXEC_ROWS),
+            "DFlash2 commit_taps row range {row0}..{} exceeds MAX_EXEC_ROWS ({MAX_EXEC_ROWS})",
+            row0.saturating_add(rows)
+        );
         self.ensure_slot(slot_idx, stream)?;
         let st = stream.raw();
         let d = &self.weights.geo;
@@ -691,7 +774,14 @@ impl Dflash2Runtime {
         target_weights: &Inkling2Weights,
         stream: &CudaStream,
     ) -> Result<()> {
-        assert!((1..=DF2_MAX_BATCH).contains(&batch));
+        ensure!(
+            (1..=DF2_MAX_BATCH).contains(&batch),
+            "DFlash2 launch_draft_kernels batch {batch} must be in 1..={DF2_MAX_BATCH}"
+        );
+        ensure!(
+            (1..=DF2_MAX_DRAFTS).contains(&n_drafts),
+            "DFlash2 launch_draft_kernels n_drafts {n_drafts} must be in 1..={DF2_MAX_DRAFTS}"
+        );
         let st = stream.raw();
         let d = &self.weights.geo;
         let n_ff = d.feed_forward_length as i32;
@@ -1069,13 +1159,9 @@ impl Dflash2Runtime {
             self.graph_replays += 1;
         } else {
             stream.sync()?;
-            CudaGraphExec::begin_capture(stream)?;
-            let res = self.launch_draft_kernels(1, n, target_weights, stream);
-            if let Err(e) = res {
-                let _ = CudaGraphExec::end_capture(stream);
-                return Err(e);
-            }
-            let graph = CudaGraphExec::end_capture(stream)?;
+            let capture = StreamCaptureGuard::begin(stream)?;
+            self.launch_draft_kernels(1, n, target_weights, stream)?;
+            let graph = capture.finish()?;
             graph.launch(stream)?;
             self.draft_graphs.insert(key, graph);
             self.graph_captures += 1;
@@ -1168,7 +1254,11 @@ impl Dflash2Runtime {
             )?]);
         }
         // Up to 16 sequences fit cleanly in pinned_io (meta: [0..256], out: [512..1024])
-        assert!(count <= 16, "draft_block_many supports up to 16 sequences");
+        let n_layers = self.weights.geo.block_count;
+        ensure!(
+            count <= 16 && n_layers <= 8,
+            "draft_block_many requires count <= 16 (got {count}) and n_layers <= 8 (got {n_layers})"
+        );
 
         // Collect draft-eligible requests: (req_idx, slot_idx, anchor, pos, orig_n, slot_lo)
         let mut valid: Vec<(usize, usize, u32, usize, usize, i64)> = Vec::with_capacity(count);
@@ -1188,7 +1278,6 @@ impl Dflash2Runtime {
         }
 
         // Pack per-chunk metadata [ci * 64 ..] and per-layer K/V ring pointers [1024 + ci * 512 ..]
-        let n_layers = self.weights.geo.block_count;
         let rp_bytes = n_layers * 2 * DF2_MAX_BATCH * 8;
         let n_chunks = valid.len().div_ceil(DF2_MAX_BATCH);
         let mut chunk_max_n = Vec::with_capacity(n_chunks);
@@ -1241,13 +1330,9 @@ impl Dflash2Runtime {
                 self.graph_replays += 1;
             } else {
                 stream.sync()?;
-                CudaGraphExec::begin_capture(stream)?;
-                let res = self.launch_draft_kernels(b, max_n, target_weights, stream);
-                if let Err(e) = res {
-                    let _ = CudaGraphExec::end_capture(stream);
-                    return Err(e);
-                }
-                let graph = CudaGraphExec::end_capture(stream)?;
+                let capture = StreamCaptureGuard::begin(stream)?;
+                self.launch_draft_kernels(b, max_n, target_weights, stream)?;
+                let graph = capture.finish()?;
                 graph.launch(stream)?;
                 self.draft_graphs.insert(key, graph);
                 self.graph_captures += 1;

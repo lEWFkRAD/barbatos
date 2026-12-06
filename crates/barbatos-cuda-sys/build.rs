@@ -10,8 +10,20 @@ fn main() {
     let src_dir = cuda_dir.join("src");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
-    println!("cargo:rerun-if-changed={}", include_dir.join("barbatos_cuda.h").display());
-    println!("cargo:rerun-if-changed={}", include_dir.join("barbatos_pdl.cuh").display());
+    println!("cargo:rerun-if-env-changed=BARBATOS_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=NVCC");
+    println!("cargo:rerun-if-changed={}", src_dir.display());
+    println!("cargo:rerun-if-changed={}", include_dir.display());
+
+    let mut header_files: Vec<PathBuf> = std::fs::read_dir(&include_dir)
+        .expect("read cuda/include")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| matches!(p.extension().and_then(|s| s.to_str()), Some("h" | "cuh")))
+        .collect();
+    header_files.sort();
+    for hdr in &header_files {
+        println!("cargo:rerun-if-changed={}", hdr.display());
+    }
 
     let mut cu_files: Vec<PathBuf> = std::fs::read_dir(&src_dir)
         .expect("read cuda/src")
@@ -31,16 +43,10 @@ fn main() {
     let arch_marker = out_dir.join(".cuda_arch");
     let prev_arch = std::fs::read_to_string(&arch_marker).unwrap_or_default();
     let arch_changed = prev_arch.trim() != cuda_arch;
-    if arch_changed {
-        let _ = std::fs::write(&arch_marker, &cuda_arch);
-    }
-    let header_mtime = [
-        include_dir.join("barbatos_cuda.h"),
-        include_dir.join("barbatos_pdl.cuh"),
-    ]
-    .iter()
-    .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
-    .max();
+    let header_mtime = header_files
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        .max();
 
     let mut objs = Vec::new();
     let mut any_rebuilt = arch_changed;
@@ -64,8 +70,20 @@ fn main() {
                 "-std=c++20".to_string(),
                 "-O3".to_string(),
             ];
-            // Pitfall #7: Qwen4 hyper-connection, GDN recurrent decay, and QSA long-ctx RoPE MUST NOT use --use_fast_math
-            if stem != "qwen4_hc" && stem != "qwen4_gdn" && stem != "qwen4_qsa" {
+            // Pitfall #7: Strict IEEE FP32 required for hyper-connection, GDN decay, QSA/DFlash2 RoPE,
+            // attention softmax, sampling, and Shannon entropy (must NOT use --use_fast_math).
+            let strict_fp32 = matches!(
+                stem.as_ref(),
+                "qwen4_hc"
+                    | "qwen4_gdn"
+                    | "qwen4_qsa"
+                    | "device"
+                    | "attention"
+                    | "dual_ops"
+                    | "dflash2"
+                    | "qwen4_dflash2"
+            );
+            if !strict_fp32 {
                 args.push("--use_fast_math".to_string());
             }
             args.extend([
@@ -85,6 +103,10 @@ fn main() {
             assert!(status.success(), "nvcc failed compiling {}", cu.display());
         }
         objs.push(obj);
+    }
+
+    if arch_changed {
+        let _ = std::fs::write(&arch_marker, &cuda_arch);
     }
 
     let lib_path = out_dir.join("libbarbatos_cuda.a");

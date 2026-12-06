@@ -2,9 +2,11 @@ mod multimodal;
 mod server;
 mod worker_supervisor;
 
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use barbatos_core::{
     sample_token, Dflash2Runtime, Dflash2Weights, EngineConfig, Inkling2Executor, Inkling2Weights,
@@ -16,10 +18,159 @@ use barbatos_loader::{
     BasaltContainer, ChatMessage, ChatTemplateOptions, InklingTokenizer, ModelArch, ModelPack,
     Qwen4Tokenizer,
 };
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Record};
+use tracing::{Event, Id, Level, Metadata, Subscriber};
 
 use crate::worker_supervisor::{
-    TirWorkerSupervisor, WorkerSupervisorConfig, DEFAULT_TIR_WORKER_SCRIPT,
+    default_tir_worker_script, TirWorkerSupervisor, WorkerSupervisorConfig,
 };
+
+struct StderrSubscriber {
+    default_level: Option<Level>,
+    targets: Vec<(String, Option<Level>)>,
+    next_id: AtomicU64,
+}
+
+impl StderrSubscriber {
+    fn from_env() -> Self {
+        let spec = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
+        Self::from_filter(&spec)
+    }
+
+    fn from_filter(spec: &str) -> Self {
+        let mut default_level = Some(Level::INFO);
+        let mut targets = Vec::new();
+        for raw_part in spec.split(',') {
+            let part = raw_part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some((target, lvl_str)) = part.split_once('=') {
+                if let Some(parsed) = parse_level_directive(lvl_str.trim()) {
+                    let t = target.trim();
+                    if !t.is_empty() {
+                        targets.push((t.to_string(), parsed));
+                    }
+                }
+            } else if let Some(parsed) = parse_level_directive(part) {
+                default_level = parsed;
+            }
+        }
+        targets.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        Self {
+            default_level,
+            targets,
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    fn max_level_for(&self, target: &str) -> Option<Level> {
+        for (prefix, lvl) in &self.targets {
+            if target == prefix
+                || target
+                    .strip_prefix(prefix.as_str())
+                    .map(|rest| rest.starts_with("::"))
+                    .unwrap_or(false)
+            {
+                return *lvl;
+            }
+        }
+        self.default_level
+    }
+}
+
+fn parse_level_directive(raw: &str) -> Option<Option<Level>> {
+    match raw.to_ascii_lowercase().as_str() {
+        "off" => Some(None),
+        "error" => Some(Some(Level::ERROR)),
+        "warn" | "warning" => Some(Some(Level::WARN)),
+        "info" => Some(Some(Level::INFO)),
+        "debug" => Some(Some(Level::DEBUG)),
+        "trace" => Some(Some(Level::TRACE)),
+        _ => None,
+    }
+}
+
+fn level_rank(level: &Level) -> u8 {
+    match *level {
+        Level::ERROR => 1,
+        Level::WARN => 2,
+        Level::INFO => 3,
+        Level::DEBUG => 4,
+        Level::TRACE => 5,
+    }
+}
+
+struct LineVisitor {
+    message: Option<String>,
+    fields: Vec<(String, String)>,
+}
+
+impl Visit for LineVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        let rendered = format!("{value:?}");
+        if field.name() == "message" {
+            self.message = Some(rendered);
+        } else {
+            self.fields.push((field.name().to_string(), rendered));
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.message = Some(value.to_string());
+        } else {
+            self.fields.push((field.name().to_string(), value.to_string()));
+        }
+    }
+}
+
+impl Subscriber for StderrSubscriber {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        match self.max_level_for(metadata.target()) {
+            Some(max) => level_rank(metadata.level()) <= level_rank(&max),
+            None => false,
+        }
+    }
+
+    fn new_span(&self, _span: &Attributes<'_>) -> Id {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        Id::from_u64(if id == 0 { 1 } else { id })
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let meta = event.metadata();
+        if !self.enabled(meta) {
+            return;
+        }
+        let mut visitor = LineVisitor {
+            message: None,
+            fields: Vec::new(),
+        };
+        event.record(&mut visitor);
+
+        let mut body = visitor.message.unwrap_or_default();
+        for (k, v) in visitor.fields {
+            if !body.is_empty() {
+                body.push(' ');
+            }
+            body.push_str(&k);
+            body.push('=');
+            body.push_str(&v);
+        }
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr, "[{}] {}: {}", meta.level(), meta.target(), body);
+    }
+
+    fn enter(&self, _span: &Id) {}
+
+    fn exit(&self, _span: &Id) {}
+}
 
 #[derive(Parser)]
 #[command(name = "barbatos", about = "Clean-slate Looped MoE + TIR + RSI Inference Engine")]
@@ -111,6 +262,7 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let _ = tracing::subscriber::set_global_default(StderrSubscriber::from_env());
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Inspect {
@@ -164,7 +316,9 @@ async fn main() -> Result<()> {
 
             let assets = pack.tokenizer_assets()?;
             if pack.arch() == ModelArch::Qwen4Moe {
-                let qg = pack.qwen4_geometry().unwrap();
+                let qg = pack
+                    .qwen4_geometry()
+                    .ok_or_else(|| anyhow!("Qwen4 pack missing qwen4_geometry metadata"))?;
                 println!(
                     "Qwen4-35B-A3B: {}L (30 GDN + 10 QSA), H={}, HC={}, experts={} top-{}, loop=[{}, {})x{} alpha={}",
                     qg.n_layers, qg.n_embd, qg.hc_count, qg.n_expert, qg.n_expert_used,
@@ -269,7 +423,10 @@ async fn main() -> Result<()> {
                 }
                 if let Some(ref df_dir) = qwen4_dflash2 {
                     let vram = exec.attach_dflash2(df_dir)?;
-                    let df = exec.dflash2.as_ref().unwrap();
+                    let df = exec
+                        .dflash2
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("DFlash2 drafter missing after attach_dflash2"))?;
                     println!(
                         "Attached Qwen4 DFlash2 drafter {} ({:.2} MiB VRAM, tap_mode={:?}, tap_first_pass={}, layers={:?})",
                         df_dir.display(),
@@ -437,7 +594,7 @@ async fn main() -> Result<()> {
                     true,
                     dflash2.as_mut().map(|df| (df, 0usize)),
                 )?
-                .unwrap();
+                .ok_or_else(|| anyhow!("prefill forward_chunk returned no logits"))?;
             let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
             if residual_compact {
@@ -482,7 +639,10 @@ async fn main() -> Result<()> {
 
                     if n_draft >= 1 {
                         let td0 = std::time::Instant::now();
-                        let draft = dflash2.as_mut().unwrap().draft_block(
+                        let draft = dflash2
+                            .as_mut()
+                            .ok_or_else(|| anyhow!("DFlash2 runtime missing during draft_block"))?
+                            .draft_block(
                             0,
                             next_id,
                             pos,
@@ -526,7 +686,10 @@ async fn main() -> Result<()> {
                             }
                         }
                         let tc0 = std::time::Instant::now();
-                        dflash2.as_mut().unwrap().commit_taps(
+                        dflash2
+                            .as_mut()
+                            .ok_or_else(|| anyhow!("DFlash2 runtime missing during commit_taps"))?
+                            .commit_taps(
                             0,
                             exec.pos_dev(),
                             0,
@@ -635,7 +798,7 @@ async fn main() -> Result<()> {
                                 true,
                                 None,
                             )?
-                            .unwrap();
+                            .ok_or_else(|| anyhow!("decode forward_chunk returned no logits"))?;
                         next_id = sample_token(&logits, temperature);
                     }
                     pos += 1;
@@ -680,13 +843,13 @@ async fn main() -> Result<()> {
             qwen4_dflash2,
         } => {
             let mut worker_supervisor = if auto_spawn_tir_worker {
-                let script_path = tir_worker_script
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_TIR_WORKER_SCRIPT));
-                let sup = TirWorkerSupervisor::ensure_or_spawn(WorkerSupervisorConfig {
+                let script_path = tir_worker_script.unwrap_or_else(default_tir_worker_script);
+                let sup = TirWorkerSupervisor::ensure_or_spawn_async(WorkerSupervisorConfig {
                     socket_path: tir_worker_socket.clone(),
                     script_path,
                     ..WorkerSupervisorConfig::default()
-                })?;
+                })
+                .await?;
                 Some(sup)
             } else {
                 None
@@ -780,7 +943,7 @@ async fn main() -> Result<()> {
             }
             let serve_res = server::serve(engine, &bind).await;
             if let Some(mut sup) = worker_supervisor.take() {
-                sup.shutdown();
+                sup.shutdown_async().await;
             }
             serve_res?;
             Ok(())

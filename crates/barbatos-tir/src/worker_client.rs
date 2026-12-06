@@ -5,6 +5,7 @@
 //! - Response line: `{"ok": true, "output": "...", "ms": 1.23}\n` or `{"ok": false, "error": "...", "ms": 0.45}\n`
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -33,6 +34,10 @@ pub struct TirWorkerConfig {
     pub max_output_bytes: usize,
     pub max_rpc_line_bytes: usize,
     pub redact_output: bool,
+    /// When true on Unix, refuse to connect if socket permissions are wider than `0600`.
+    /// When false (default), wider permissions emit a warning log while `SO_PEERCRED` UID
+    /// verification is still strictly enforced.
+    pub require_strict_socket_permissions: bool,
 }
 
 impl TirWorkerConfig {
@@ -43,6 +48,7 @@ impl TirWorkerConfig {
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             max_rpc_line_bytes: DEFAULT_MAX_RPC_LINE_BYTES,
             redact_output: true,
+            require_strict_socket_permissions: false,
         }
     }
 
@@ -58,6 +64,11 @@ impl TirWorkerConfig {
 
     pub fn with_redact_output(mut self, redact_output: bool) -> Self {
         self.redact_output = redact_output;
+        self
+    }
+
+    pub fn with_strict_socket_permissions(mut self, require: bool) -> Self {
+        self.require_strict_socket_permissions = require;
         self
     }
 }
@@ -83,16 +94,25 @@ struct WireResponse {
     ms: Option<f64>,
 }
 
+#[derive(Default)]
+struct ConnState {
+    reader: Option<BufReader<UnixStream>>,
+    generation: u64,
+}
+
 /// Async Unix-domain-socket client for talking to the `0600` Tier-1 `tir_worker` daemon.
 ///
 /// Features:
-/// - Persistent connection with automatic single-attempt reconnect on broken pipe / EOF.
+/// - Persistent connection with automatic single-attempt reconnect on broken pipe / EOF for
+///   idempotent methods (never auto-retrying mutating `sandbox_*` RPCs or oversized responses).
+/// - Connection generation tracking so a mutex-wait timeout never drops another caller's healthy stream.
+/// - Unix socket permission verification and `SO_PEERCRED` same-UID enforcement on connect.
 /// - Per-call timeout enforcement (`tokio::time::timeout`).
 /// - Bounded response line reading & UTF-8-safe output byte capping.
 /// - Defense-in-depth secret redaction via `redact_secrets`.
 pub struct TirWorkerClient {
     config: TirWorkerConfig,
-    conn: Mutex<Option<BufReader<UnixStream>>>,
+    conn: Mutex<ConnState>,
 }
 
 impl std::fmt::Debug for TirWorkerClient {
@@ -109,7 +129,7 @@ impl TirWorkerClient {
     pub fn new(config: TirWorkerConfig) -> Self {
         Self {
             config,
-            conn: Mutex::new(None),
+            conn: Mutex::new(ConnState::default()),
         }
     }
 
@@ -172,7 +192,62 @@ impl TirWorkerClient {
     /// Drop any cached Unix socket connection.
     pub async fn disconnect(&self) {
         let mut guard = self.conn.lock().await;
-        *guard = None;
+        guard.reader = None;
+    }
+
+    async fn disconnect_if_generation(&self, generation: u64) {
+        let mut guard = self.conn.lock().await;
+        if guard.generation == generation {
+            guard.reader = None;
+        }
+    }
+
+    async fn connect(&self) -> Result<UnixStream> {
+        #[cfg(unix)]
+        {
+            match self.check_socket_permissions() {
+                Ok(true) => {}
+                Ok(false) => {
+                    if self.config.require_strict_socket_permissions {
+                        bail!(
+                            "TIR worker socket {} has permissions wider than 0600",
+                            self.config.socket_path.display()
+                        );
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        let stream = UnixStream::connect(&self.config.socket_path)
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "failed to connect to TIR worker socket {}: {e}",
+                    self.config.socket_path.display()
+                )
+            })?;
+
+        #[cfg(unix)]
+        {
+            let cred = stream.peer_cred().with_context(|| {
+                format!(
+                    "failed to query SO_PEERCRED for TIR worker socket {}",
+                    self.config.socket_path.display()
+                )
+            })?;
+            let expected_uid = current_euid();
+            if cred.uid() != expected_uid {
+                bail!(
+                    "TIR worker peer UID {} does not match current EUID {} on {}",
+                    cred.uid(),
+                    expected_uid,
+                    self.config.socket_path.display()
+                );
+            }
+        }
+
+        Ok(stream)
     }
 
     /// Execute an RPC call using the configured default timeout.
@@ -201,12 +276,18 @@ impl TirWorkerClient {
         .context("failed to serialize TIR worker RPC request")?;
         payload.push(b'\n');
 
-        let fut = self.exchange_with_reconnect(&payload);
+        let allow_retry = !is_mutating_worker_method(method);
+        let active_gen = AtomicU64::new(0);
+        let fut = self.exchange_with_reconnect(&payload, allow_retry, &active_gen);
         let raw_line = match tokio::time::timeout(timeout, fut).await {
             Ok(res) => res?,
             Err(_) => {
-                // Drop potentially half-read stream so subsequent RPC calls never see stale bytes.
-                self.disconnect().await;
+                // Only drop the cached stream if THIS call actually touched that generation,
+                // preventing a waiter that timed out on the mutex from breaking another caller's live stream.
+                let touched_gen = active_gen.load(Ordering::SeqCst);
+                if touched_gen != 0 {
+                    self.disconnect_if_generation(touched_gen).await;
+                }
                 return Err(anyhow!(
                     "TIR worker call '{method}' timed out after {:.2}s",
                     timeout.as_secs_f64()
@@ -245,36 +326,43 @@ impl TirWorkerClient {
         }
     }
 
-    async fn exchange_with_reconnect(&self, payload: &[u8]) -> Result<String> {
+    async fn exchange_with_reconnect(
+        &self,
+        payload: &[u8],
+        allow_retry: bool,
+        active_gen: &AtomicU64,
+    ) -> Result<String> {
         let mut guard = self.conn.lock().await;
+        let max_attempts = if allow_retry { 2 } else { 1 };
         let mut last_err: Option<anyhow::Error> = None;
 
-        for attempt in 0..2 {
-            if guard.is_none() {
-                match UnixStream::connect(&self.config.socket_path).await {
-                    Ok(stream) => {
-                        *guard = Some(BufReader::new(stream));
-                    }
-                    Err(e) => {
-                        return Err(anyhow!(
-                            "failed to connect to TIR worker socket {}: {e}",
-                            self.config.socket_path.display()
-                        ));
-                    }
-                }
+        for attempt in 0..max_attempts {
+            if guard.reader.is_none() {
+                let stream = self.connect().await?;
+                let next_gen = guard.generation.wrapping_add(1).max(1);
+                guard.generation = next_gen;
+                guard.reader = Some(BufReader::new(stream));
             }
 
-            let reader = guard.as_mut().expect("connection initialized");
+            let cur_gen = guard.generation;
+            active_gen.store(cur_gen, Ordering::SeqCst);
+            let reader = guard.reader.as_mut().expect("connection initialized");
             match send_and_read_line(reader, payload, self.config.max_rpc_line_bytes).await {
                 Ok(line) => return Ok(line),
-                Err(e) => {
+                Err(WireIoError::OversizedLine(limit)) => {
+                    guard.reader = None;
+                    return Err(anyhow!(
+                        "TIR worker response exceeded max line limit ({limit} bytes)"
+                    ));
+                }
+                Err(WireIoError::Io(e)) => {
                     tracing::debug!(
                         attempt,
                         error = %e,
                         socket = %self.config.socket_path.display(),
                         "TIR worker socket I/O error; resetting connection"
                     );
-                    *guard = None;
+                    guard.reader = None;
                     last_err = Some(e);
                 }
             }
@@ -297,38 +385,61 @@ impl TirWorkerClient {
     }
 }
 
+fn is_mutating_worker_method(method: &str) -> bool {
+    matches!(method, "sandbox_patch" | "sandbox_shell" | "sandbox_test")
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: POSIX `geteuid()` has no preconditions and never fails.
+    unsafe { geteuid() }
+}
+
+enum WireIoError {
+    OversizedLine(usize),
+    Io(anyhow::Error),
+}
+
 async fn send_and_read_line(
     reader: &mut BufReader<UnixStream>,
     payload: &[u8],
     max_line_bytes: usize,
-) -> Result<String> {
+) -> std::result::Result<String, WireIoError> {
     reader
         .get_mut()
         .write_all(payload)
         .await
-        .context("failed to write RPC request to TIR worker")?;
+        .context("failed to write RPC request to TIR worker")
+        .map_err(WireIoError::Io)?;
     reader
         .get_mut()
         .flush()
         .await
-        .context("failed to flush RPC request to TIR worker")?;
+        .context("failed to flush RPC request to TIR worker")
+        .map_err(WireIoError::Io)?;
 
     let mut buf = Vec::with_capacity(1024);
     loop {
         let available = reader
             .fill_buf()
             .await
-            .context("failed to read RPC response from TIR worker")?;
+            .context("failed to read RPC response from TIR worker")
+            .map_err(WireIoError::Io)?;
         if available.is_empty() {
             if buf.is_empty() {
-                bail!("TIR worker closed connection before responding");
+                return Err(WireIoError::Io(anyhow!(
+                    "TIR worker closed connection before responding"
+                )));
             }
             break;
         }
         if let Some(pos) = available.iter().position(|&b| b == b'\n') {
             let take = pos + 1;
             if buf.len() + take > max_line_bytes {
-                bail!("TIR worker response exceeded max line limit ({max_line_bytes} bytes)");
+                return Err(WireIoError::OversizedLine(max_line_bytes));
             }
             buf.extend_from_slice(&available[..pos]);
             reader.consume(take);
@@ -336,7 +447,7 @@ async fn send_and_read_line(
         } else {
             let avail_len = available.len();
             if buf.len() + avail_len > max_line_bytes {
-                bail!("TIR worker response exceeded max line limit ({max_line_bytes} bytes)");
+                return Err(WireIoError::OversizedLine(max_line_bytes));
             }
             buf.extend_from_slice(available);
             reader.consume(avail_len);

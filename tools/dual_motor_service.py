@@ -22,6 +22,7 @@ Exposes two mathematical dual-motor models strictly on loopback for Jeff's Modes
 from __future__ import annotations
 
 import argparse
+import hmac
 import http.client
 import http.server
 import json
@@ -52,6 +53,16 @@ JOURNAL_PATH = os.environ.get(
 )
 _JOURNAL_LOCK = threading.Lock()
 _GPU_SEM = threading.Semaphore(2)
+MAX_REQUEST_BYTES = 32 * 1024 * 1024  # 32 MiB hard request body cap
+ALLOW_UNAUTH_PROXY = os.environ.get("BARBATOS_ALLOW_UNAUTH_PROXY") == "1"
+ENABLE_HEURISTIC_PREROUTER = os.environ.get("BARBATOS_ENABLE_HEURISTIC_PREROUTER") == "1"
+_ALLOWED_BASALT_HEADERS = frozenset({
+    "x-basalt-session",
+    "x-basalt-request-id",
+    "x-basalt-priority",
+    "x-basalt-overlay",
+    "x-basalt-trace-id",
+})
 
 # Calibrated EVOI constants matching barbatos-core/src/coupling/evoi.rs & byte_barycenter.rs
 THETA_HI = 0.42
@@ -125,10 +136,19 @@ def compute_evoi_from_logprobs(lp_items: list[dict[str, Any]] | None) -> EvoiMet
             s = sum(probs)
             if s > 1.0:
                 probs = [p / s for p in probs]
+                r = 0.0
+            else:
+                r = max(0.0, 1.0 - s)
             k = max(len(probs), 2)
             ent = -sum(p * math.log(max(p, 1e-12)) for p in probs if p > 1e-12)
+            if r > 1e-12:
+                # Exact lower bound on missing tail entropy: every excluded token has p_j <= probs[-1],
+                # and the aggregate tail mass is r, so H_tail >= -r * log(min(r, p_min_topk)).
+                tail_cap = min(r, probs[-1]) if probs else r
+                ent += -r * math.log(max(tail_cap, 1e-12))
             margin = (probs[0] - probs[1]) if len(probs) >= 2 else probs[0]
-        h_norm = min(1.0, ent / math.log(k))
+            denom_k = k + (1 if r > 1e-12 else 0)
+        h_norm = min(1.0, ent / math.log(max(denom_k if tops else k, 2)))
         u = 0.50 * h_norm + 0.50 * (1.0 - max(0.0, min(1.0, margin)))
         entropies.append(ent)
         h_norms.append(h_norm)
@@ -176,9 +196,18 @@ def _top_logprobs_to_dist(tops: list[dict[str, Any]]) -> tuple[list[tuple[bytes,
     if not raw:
         return [], 0.0
     total = sum(p for _, p in raw)
+    if total > 1.0:
+        raw_probs = [p / total for _, p in raw]
+        r = 0.0
+    else:
+        raw_probs = [p for _, p in raw]
+        r = max(0.0, 1.0 - total)
+    ent = -sum(p * math.log(max(p, 1e-12)) for p in raw_probs if p > 1e-12)
+    if r > 1e-12:
+        p_min = min(raw_probs) if raw_probs else r
+        ent += -r * math.log(max(min(r, p_min), 1e-12))
     if total > 0:
         raw = [(b, p / total) for b, p in raw]
-    ent = -sum(p * math.log(max(p, 1e-12)) for _, p in raw if p > 1e-12)
     return raw, ent
 
 
@@ -306,15 +335,49 @@ def fuse_utf8_byte_trie_barycenter(
     return text, wa, wb, conf
 
 
+def _extract_boxed_answers(text: str) -> list[str]:
+    """Extract all \\boxed{...} spans with arbitrary nested brace depth."""
+    results: list[str] = []
+    marker = "\\boxed{"
+    i = 0
+    n = len(text)
+    while True:
+        pos = text.find(marker, i)
+        if pos < 0:
+            break
+        start = pos + len(marker)
+        depth = 1
+        j = start
+        while j < n and depth > 0:
+            ch = text[j]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            j += 1
+        if depth == 0:
+            results.append(text[start : j - 1])
+            i = j
+        else:
+            break
+    return results
+
+
 def extract_normalized_answer(text: str) -> str:
-    if not text:
+    if not text or not text.strip():
         return ""
-    boxes = _BOXED_RE.findall(text)
+    boxes = _extract_boxed_answers(text)
     if boxes:
         ans = boxes[-1]
     else:
         m = _FINAL_ANS_RE.search(text)
-        ans = m.group(1) if m else text.strip().splitlines()[-1]
+        if m:
+            ans = m.group(1)
+        else:
+            non_empty = [ln for ln in text.splitlines() if ln.strip()]
+            if not non_empty:
+                return ""
+            ans = non_empty[-1]
     ans = ans.strip().strip("$").strip(".")
     ans = re.sub(r"\\text\{([^}]*)\}", r"\1", ans)
     ans = re.sub(r"\s+", "", ans).lower()
@@ -372,8 +435,9 @@ def _copy_safe_params(req: dict[str, Any]) -> dict[str, Any]:
 def _forward_basalt_headers(in_headers: dict[str, str]) -> dict[str, str]:
     hd = {"Authorization": "Bearer " + BASALT_KEY} if BASALT_KEY else {}
     for k, v in in_headers.items():
-        if k.lower().startswith("x-basalt-"):
-            hd[k] = v
+        kl = k.lower()
+        if kl in _ALLOWED_BASALT_HEADERS and "\r" not in v and "\n" not in v:
+            hd[kl] = v
     return hd
 
 
@@ -393,11 +457,9 @@ def _inspect_turn_context(messages: list[dict[str, Any]], has_tools: bool) -> tu
     )
     is_short_casual = len(last_user_text.strip()) < 24 and not any(ch.isdigit() for ch in last_user_text)
 
-    # Token-0 Domain Pre-Router: route PhD-level 4-choice science MCQs directly to Motor B
-    # (Looped Qwen4-35B-A3B + python_calc) from Token 0, catching confident Motor A misses
-    # while spending ZERO Motor A tokens!
+    # Optional Token-0 Domain Pre-Router (disabled by default; opt-in via BARBATOS_ENABLE_HEURISTIC_PREROUTER=1).
     preroute_reason = ""
-    if not has_tools and not has_recent_tool_results and not is_short_casual:
+    if ENABLE_HEURISTIC_PREROUTER and not has_tools and not has_recent_tool_results and not is_short_casual:
         mcq_hits = len(_MCQ_OPTION_RE.findall(last_user_text))
         sci_hits = len({m.group(0).lower() for m in _SCIENCE_TERMS_RE.finditer(last_user_text)})
         if mcq_hits >= 3 and sci_hits >= 2:
@@ -431,35 +493,32 @@ def _stream_upstream_sse(
     created: int,
     route_label: str,
 ) -> bool:
-    """True Token-1 live SSE passthrough for fast-path turns (casual, tool summary, Token-0 pre-route)."""
+    """SSE passthrough for fast-path turns that releases `_GPU_SEM` BEFORE writing bytes to the client."""
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     hdrs = {"Content-Type": "application/json", "Content-Length": str(len(body))}
     hdrs.update(headers)
-    conn = http.client.HTTPConnection(addr[0], addr[1], timeout=180.0)
-    try:
-        conn.request("POST", "/v1/chat/completions", body=body, headers=hdrs)
-        resp = conn.getresponse()
-        if resp.status >= 300:
-            return False
-        handler.send_response(200)
-        handler.send_header("Content-Type", "text/event-stream")
-        handler.send_header("Cache-Control", "no-cache")
-        handler.send_header("Connection", "close")
-        handler.end_headers()
-        saw_done = False
-        while True:
-            raw_line = resp.readline()
-            if not raw_line:
-                break
-            line = raw_line.decode("utf-8", "replace").rstrip("\r\n")
-            if not line:
-                continue
-            if line.startswith("data:"):
+    frames: list[bytes] = []
+    saw_done = False
+
+    # Hold _GPU_SEM strictly during localhost upstream GPU generation, never while flushing to a slow client.
+    with _GPU_SEM:
+        conn = http.client.HTTPConnection(addr[0], addr[1], timeout=180.0)
+        try:
+            conn.request("POST", "/v1/chat/completions", body=body, headers=hdrs)
+            resp = conn.getresponse()
+            if resp.status >= 300:
+                return False
+            while True:
+                raw_line = resp.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", "replace").rstrip("\r\n")
+                if not line or not line.startswith("data:"):
+                    continue
                 data = line[5:].strip()
                 if data == "[DONE]":
                     saw_done = True
-                    handler.wfile.write(b"data: [DONE]\n\n")
-                    handler.wfile.flush()
+                    frames.append(b"data: [DONE]\n\n")
                     break
                 try:
                     obj = json.loads(data)
@@ -470,19 +529,26 @@ def _stream_upstream_sse(
                         obj["usage"]["dual_motor"] = {
                             "mode": canonical_model,
                             "action": f"live_stream_{route_label}",
-                            "streamed_token1": True,
+                            "streamed_token1": False,
                         }
-                    handler.wfile.write(f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8"))
-                    handler.wfile.flush()
+                    frames.append(f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8"))
                 except Exception:
-                    handler.wfile.write((line + "\n\n").encode("utf-8"))
-                    handler.wfile.flush()
-        if not saw_done:
-            handler.wfile.write(b"data: [DONE]\n\n")
-            handler.wfile.flush()
-        return True
-    finally:
-        conn.close()
+                    frames.append((line + "\n\n").encode("utf-8"))
+        finally:
+            conn.close()
+
+    if not saw_done:
+        frames.append(b"data: [DONE]\n\n")
+
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream")
+    handler.send_header("Cache-Control", "no-cache")
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+    for frame in frames:
+        handler.wfile.write(frame)
+        handler.wfile.flush()
+    return True
 
 
 _CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -491,7 +557,7 @@ _CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IG
 def _recover_content_from_reasoning(content: str, reasoning: str) -> str:
     if content or not reasoning:
         return content
-    m_box = _BOXED_RE.findall(reasoning)
+    m_box = _extract_boxed_answers(reasoning)
     if m_box:
         return f"\\boxed{{{m_box[-1]}}}"
     m_code = _CODE_BLOCK_RE.findall(reasoning)
@@ -501,11 +567,11 @@ def _recover_content_from_reasoning(content: str, reasoning: str) -> str:
 
 
 def _build_motor_b_messages(messages: list[dict[str, Any]], use_unified_sys: bool = True) -> list[dict[str, Any]]:
-    """Build strictly template-compliant messages (single leading system message, zero draft anchoring)."""
+    """Build strictly template-compliant messages (single leading system message, full conversation history)."""
     if not use_unified_sys:
         return list(messages)
     caller_sys = _extract_caller_system(messages)
-    ctx_msgs = [m for m in messages[-8:] if m.get("role") in ("user", "assistant", "tool")]
+    ctx_msgs = [m for m in messages if m.get("role") in ("user", "assistant", "tool")]
     unified_sys = (
         "You are Barbatos, a unified AI assistant. Solve the user's latest request directly, accurately, "
         "and from first principles (verify arithmetic with `python_calc` if available). "
@@ -529,16 +595,17 @@ def run_dual_motor(req: dict[str, Any], in_headers: dict[str, str], canonical_mo
         messages, has_tools
     )
 
-    # Token-0 Pre-Route fast-path: Motor B (Looped Qwen4-35B-A3B + TIR) leads directly with 0 Motor A tokens!
+    # Token-0 Pre-Route fast-path (only active if BARBATOS_ENABLE_HEURISTIC_PREROUTER=1):
     if preroute_reason:
-        b_budget = max(1024, min(max(max_tok, 2048), 16384))
+        b_budget = max(1, min(max_tok, 16384))
         payload_b0: dict[str, Any] = {
             "model": "qwen4-35b-a3b",
             "messages": list(messages),
             "stream": False,
-            "temperature": 0.3 if req.get("temperature") is None else req["temperature"],
             "max_tokens": b_budget,
         }
+        if req.get("temperature") is not None:
+            payload_b0["temperature"] = req["temperature"]
         if req.get("top_p") is not None:
             payload_b0["top_p"] = req["top_p"]
         _attach_passthrough_fields(payload_b0, req)
@@ -636,14 +703,15 @@ def run_dual_motor(req: dict[str, Any], in_headers: dict[str, str], canonical_mo
 
     if motor_a_err is not None:
         # Seamless Motor A -> Motor B failover so transient/prompt-specific Motor A errors never return 502!
-        b_failover_budget = max(512, min(max(max_tok, 2560), 16384))
+        b_failover_budget = max(1, min(max_tok, 16384))
         payload_bf: dict[str, Any] = {
             "model": "qwen4-35b-a3b",
             "messages": list(messages),
             "stream": False,
-            "temperature": 0.3 if req.get("temperature") is None else req["temperature"],
             "max_tokens": b_failover_budget,
         }
+        if req.get("temperature") is not None:
+            payload_bf["temperature"] = req["temperature"]
         if req.get("top_p") is not None:
             payload_bf["top_p"] = req["top_p"]
         _attach_passthrough_fields(payload_bf, req)
@@ -766,22 +834,16 @@ def run_dual_motor(req: dict[str, Any], in_headers: dict[str, str], canonical_mo
 
     if need_motor_b:
         # Bounded depth-1 Motor B independent verify/rescue pass (Looped Qwen4-35B-A3B via :8013 TIR, X-Peer-Depth=1)
-        # Honor caller's full frontier thinking budget up to 16,384 tokens!
+        # Honor caller's exact max_tokens budget (capped at 16,384) and sampling parameters!
         is_empty_rescue = evoi_trigger_reason in ("empty_content_after_think", "motor_a_truncated")
-        if max_tok >= 512:
-            b_budget = min(max(max_tok, 2048), 16384)
-        else:
-            b_budget = max(256, max_tok)
+        b_budget = max(1, min(max_tok, 16384))
 
-        # Zero non-leading system messages and zero draft-anchoring bias:
-        # When caller gives a frontier budget (>= 6144), let Motor B solve naturally with caller's raw prompt
-        # and exact decoding params; under tight caps (< 6144), add concise-budget + mild anti-loop nudge.
         tight_cap_rescue = is_empty_rescue and b_budget < 6144
         if is_empty_rescue and not tight_cap_rescue:
             consult_msgs = list(messages)
         elif tight_cap_rescue:
             caller_sys = _extract_caller_system(messages)
-            ctx_msgs = [m for m in messages[-8:] if m.get("role") in ("user", "assistant", "tool")]
+            ctx_msgs = [m for m in messages if m.get("role") in ("user", "assistant", "tool")]
             rescue_sys = (
                 "Solve the user's request directly and accurately. Keep internal reasoning concise and "
                 "ALWAYS output the complete final answer (runnable ```python``` code block or \\boxed{}) "
@@ -793,24 +855,19 @@ def run_dual_motor(req: dict[str, Any], in_headers: dict[str, str], canonical_mo
         else:
             consult_msgs = _build_motor_b_messages(messages, use_unified_sys=True)
 
-        req_temp = req.get("temperature")
-        b_temp = max(float(req_temp), 0.3) if (tight_cap_rescue and req_temp is not None) else (
-            0.3 if req_temp is None else req_temp
-        )
         payload_b: dict[str, Any] = {
             "model": "qwen4-35b-a3b",
             "messages": consult_msgs,
             "stream": False,
-            "temperature": b_temp,
             "max_tokens": b_budget,
         }
+        if req.get("temperature") is not None:
+            payload_b["temperature"] = req["temperature"]
         if req.get("top_p") is not None:
             payload_b["top_p"] = req["top_p"]
-        elif tight_cap_rescue:
-            payload_b["top_p"] = 0.95
-        if tight_cap_rescue:
-            payload_b["presence_penalty"] = 0.25
-        elif not is_empty_rescue:
+        if req.get("presence_penalty") is not None:
+            payload_b["presence_penalty"] = req["presence_penalty"]
+        if not is_empty_rescue:
             payload_b["logprobs"] = True
             payload_b["top_logprobs"] = 8
         _attach_passthrough_fields(payload_b, req)
@@ -841,6 +898,7 @@ def run_dual_motor(req: dict[str, Any], in_headers: dict[str, str], canonical_mo
                 action = "evoi_consult_agreed"
                 if evoi_b.token_count > 0 and evoi_b.mean_h_norm < evoi.mean_h_norm:
                     final_content = content_b
+                    final_reasoning = reasoning_b
                     final_finish = ch_b.get("finish_reason") or "stop"
             else:
                 # Calibrated normalized-entropy arbitration: prefer Motor B unless Motor B itself
@@ -855,9 +913,8 @@ def run_dual_motor(req: dict[str, Any], in_headers: dict[str, str], canonical_mo
                 else:
                     action = "evoi_consult_refined_by_b"
                     final_content = content_b
+                    final_reasoning = reasoning_b
                     final_finish = ch_b.get("finish_reason") or "stop"
-                    if reasoning_b:
-                        final_reasoning = reasoning_b
         except Exception as exc:
             action = f"motor_b_fallback_a:{str(exc)[:60]}"
 
@@ -978,6 +1035,8 @@ def run_dual_barycenter(req: dict[str, Any], in_headers: dict[str, str]) -> dict
     wb = 0.0
     bary_committed = ""
     final_content = content_a
+    final_reasoning = reasoning_a
+    final_finish = ch_a.get("finish_reason") or "stop"
     action = "barycenter_keep_a"
     idx = max(0, evoi.first_high_u_idx)
     prefix_text = ""
@@ -1042,23 +1101,27 @@ def run_dual_barycenter(req: dict[str, Any], in_headers: dict[str, str]) -> dict
                 })
                 if bary_committed and bary_committed != orig_tok:
                     cont_prefix = prefix_text + bary_committed
-                    rem_tok = max(32, max_tok - div_idx - 1)
+                    rem_tok = max(1, max_tok - div_idx - 1)
                     if wb > wa:
                         cont_b: dict[str, Any] = {
                             "model": "qwen4-35b-a3b",
                             "messages": list(messages) + [{"role": "assistant", "content": cont_prefix}],
                             "stream": False,
                             "temperature": 0.0,
-                            "max_tokens": min(rem_tok, 256),
+                            "max_tokens": rem_tok,
                             "continue_final_message": True,
                             "add_generation_prompt": False,
                             "chat_template_kwargs": {"enable_thinking": False},
                         }
                         with _GPU_SEM:
                             resp_cb = _post_json(QWEN4_ADDR, "/v1/chat/completions", cont_b, timeout=120.0)
-                        cont_txt = ((resp_cb.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                        ch_cb = (resp_cb.get("choices") or [{}])[0]
+                        msg_cb = ch_cb.get("message") or {}
+                        cont_txt = msg_cb.get("content") or ""
                         motor_b_tokens += int((resp_cb.get("usage") or {}).get("completion_tokens") or 0)
                         final_content = cont_prefix + cont_txt
+                        final_reasoning = (msg_cb.get("reasoning_content") or "").strip()
+                        final_finish = ch_cb.get("finish_reason") or "stop"
                         action = "barycenter_steered_b_cont"
                     else:
                         cont_msgs = list(messages) + [{"role": "assistant", "content": cont_prefix}]
@@ -1069,12 +1132,18 @@ def run_dual_barycenter(req: dict[str, Any], in_headers: dict[str, str]) -> dict
                             "temperature": 0.0,
                             "max_tokens": rem_tok,
                             "reasoning_effort": "none",
+                            "continue_final_message": True,
+                            "add_generation_prompt": False,
                         }
                         with _GPU_SEM:
                             resp_cont = _post_json(INKLING_ADDR, "/v1/chat/completions", cont_payload, _forward_basalt_headers(in_headers))
-                        cont_txt = ((resp_cont.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                        ch_ca = (resp_cont.get("choices") or [{}])[0]
+                        msg_ca = ch_ca.get("message") or {}
+                        cont_txt = msg_ca.get("content") or ""
                         tok_a += int((resp_cont.get("usage") or {}).get("completion_tokens") or 0)
                         final_content = cont_prefix + cont_txt
+                        final_reasoning = (msg_ca.get("reasoning_content") or "").strip()
+                        final_finish = ch_ca.get("finish_reason") or "stop"
                         action = "barycenter_steered_a_cont"
                     idx = div_idx
                     steered = True
@@ -1114,8 +1183,8 @@ def run_dual_barycenter(req: dict[str, Any], in_headers: dict[str, str]) -> dict
     })
 
     out_msg = {"role": "assistant", "content": final_content}
-    if reasoning_a:
-        out_msg["reasoning_content"] = reasoning_a
+    if final_reasoning:
+        out_msg["reasoning_content"] = final_reasoning
     return {
         "id": f"chatcmpl-bary-{uuid.uuid4().hex[:16]}",
         "object": "chat.completion",
@@ -1124,7 +1193,7 @@ def run_dual_barycenter(req: dict[str, Any], in_headers: dict[str, str]) -> dict
         "choices": [{
             "index": 0,
             "message": out_msg,
-            "finish_reason": ch_a.get("finish_reason") or "stop",
+            "finish_reason": final_finish,
         }],
         "usage": {
             "prompt_tokens": prompt_a,
@@ -1197,7 +1266,22 @@ class DualMotorHandler(http.server.BaseHTTPRequestHandler):
         for h in ("X-Forwarded-For", "Forwarded", "X-Real-IP"):
             if self.headers.get(h):
                 return False
+        # Strict Host header validation to prevent DNS rebinding attacks
+        host = (self.headers.get("Host") or "").strip().lower()
+        port = getattr(self.server, "server_port", 8014)
+        allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+        if host not in allowed_hosts:
+            return False
         return True
+
+    def _check_auth(self) -> bool:
+        if BASALT_KEY:
+            auth = (self.headers.get("Authorization") or "").strip()
+            if not auth.startswith("Bearer "):
+                return False
+            token = auth[7:].strip()
+            return hmac.compare_digest(token, BASALT_KEY)
+        return ALLOW_UNAUTH_PROXY
 
     def _send_json(self, code: int, obj: Any) -> None:
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -1211,6 +1295,8 @@ class DualMotorHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._is_strict_loopback():
             return self._send_json(403, {"error": {"message": "barbatos is restricted to local owner", "type": "permission_error"}})
+        if not self._check_auth():
+            return self._send_json(401, {"error": {"message": "missing or invalid Bearer token", "type": "authentication_error"}})
         path = self.path.split("?")[0]
         if path in ("/health", "/v1/health"):
             return self._send_json(200, {
@@ -1234,15 +1320,38 @@ class DualMotorHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._is_strict_loopback():
             return self._send_json(403, {"error": {"message": "barbatos is restricted to local owner", "type": "permission_error"}})
+        if not self._check_auth():
+            return self._send_json(401, {"error": {"message": "missing or invalid Bearer token", "type": "authentication_error"}})
+        peer_depth_raw = self.headers.get("X-Peer-Depth")
+        if peer_depth_raw is not None:
+            try:
+                peer_depth = int(peer_depth_raw.strip())
+            except ValueError:
+                return self._send_json(400, {"error": {"message": "invalid X-Peer-Depth header", "type": "invalid_request_error"}})
+            if peer_depth >= 1:
+                return self._send_json(400, {"error": {"message": "recursive peer calls (X-Peer-Depth >= 1) are rejected", "type": "invalid_request_error"}})
         path = self.path.split("?")[0]
         if path != "/v1/chat/completions":
             return self._send_json(404, {"error": "not found"})
-        n = int(self.headers.get("Content-Length") or 0)
+        cl_raw = self.headers.get("Content-Length")
+        if cl_raw is None:
+            n = 0
+        else:
+            try:
+                n = int(cl_raw.strip())
+            except ValueError:
+                return self._send_json(400, {"error": {"message": "invalid Content-Length header", "type": "invalid_request_error"}})
+            if n < 0:
+                return self._send_json(400, {"error": {"message": "negative Content-Length", "type": "invalid_request_error"}})
+            if n > MAX_REQUEST_BYTES:
+                return self._send_json(413, {"error": {"message": f"request body exceeds {MAX_REQUEST_BYTES} bytes", "type": "invalid_request_error"}})
         raw = self.rfile.read(n) if n > 0 else b"{}"
         try:
             req = json.loads(raw.decode("utf-8"))
         except Exception as exc:
             return self._send_json(400, {"error": f"invalid json: {exc}"})
+        if not isinstance(req, dict):
+            return self._send_json(400, {"error": "request body must be a JSON object"})
 
         model = str(req.get("model") or "barbatos").strip().lower()
         is_bary = "barycenter" in model
@@ -1253,29 +1362,30 @@ class DualMotorHandler(http.server.BaseHTTPRequestHandler):
         if is_stream:
             cid = f"chatcmpl-barb-{uuid.uuid4().hex[:16]}"
             created = int(time.time())
-            # True Token-1 live SSE streaming for fast-path turns (casual pings, fresh tool summaries,
-            # and Token-0 PhD science pre-routes) so Modesty/Hermes get instant TTFT!
+            # Fast-path turns (casual pings, fresh tool summaries, optional opt-in pre-routes).
+            # _stream_upstream_sse releases _GPU_SEM BEFORE flushing SSE bytes to clients!
             if not is_bary:
                 msgs_in = req.get("messages") or []
                 has_tools_in = bool(req.get("tools"))
                 _utxt, has_recent_tools, is_casual, preroute = _inspect_turn_context(msgs_in, has_tools_in)
                 if preroute:
                     max_t = int(req.get("max_tokens") or req.get("max_completion_tokens") or 2048)
-                    stream_b = {
+                    stream_b: dict[str, Any] = {
                         "model": "qwen4-35b-a3b",
                         "messages": msgs_in,
                         "stream": True,
-                        "temperature": 0.3 if req.get("temperature") is None else req["temperature"],
-                        "top_p": 0.95 if req.get("top_p") is None else req["top_p"],
-                        "max_tokens": max(1024, min(max(max_t, 2560), 16384)),
+                        "max_tokens": max(1, min(max_t, 16384)),
                     }
+                    if req.get("temperature") is not None:
+                        stream_b["temperature"] = req["temperature"]
+                    if req.get("top_p") is not None:
+                        stream_b["top_p"] = req["top_p"]
                     _attach_passthrough_fields(stream_b, req)
-                    with _GPU_SEM:
-                        if _stream_upstream_sse(
-                            self, QWEN4_TIR_ADDR, stream_b, {"X-Peer-Depth": "1"},
-                            canonical_model, cid, created, preroute,
-                        ):
-                            return
+                    if _stream_upstream_sse(
+                        self, QWEN4_TIR_ADDR, stream_b, {"X-Peer-Depth": "1"},
+                        canonical_model, cid, created, preroute,
+                    ):
+                        return
                 elif has_recent_tools or is_casual:
                     max_t = int(req.get("max_tokens") or req.get("max_completion_tokens") or 1024)
                     eff_a = req.get("reasoning_effort") or ("none" if (is_casual or max_t <= 128) else "low")
@@ -1294,12 +1404,11 @@ class DualMotorHandler(http.server.BaseHTTPRequestHandler):
                         if req.get("tool_choice") is not None:
                             stream_a["tool_choice"] = req["tool_choice"]
                     route_lbl = "tool_summary" if has_recent_tools else "casual_fast"
-                    with _GPU_SEM:
-                        if _stream_upstream_sse(
-                            self, INKLING_ADDR, stream_a, _forward_basalt_headers(in_headers),
-                            canonical_model, cid, created, route_lbl,
-                        ):
-                            return
+                    if _stream_upstream_sse(
+                        self, INKLING_ADDR, stream_a, _forward_basalt_headers(in_headers),
+                        canonical_model, cid, created, route_lbl,
+                    ):
+                        return
 
             # General EVOI-gated turns: open SSE stream immediately and emit one clean unified voice
             self.send_response(200)
