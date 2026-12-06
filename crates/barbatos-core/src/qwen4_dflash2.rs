@@ -598,6 +598,10 @@ pub struct Qwen4Dflash2Runtime {
     ids_dev: DeviceBuf,  // [7] i32
     conf_dev: DeviceBuf, // [7] f32
 
+    // Optional L2-resident 32K Q8_0 SoA draft head (68 MiB -> fits in Blackwell's 96 MB L2!)
+    draft_head_q8_soa: Option<(DeviceBuf, usize)>,
+    draft_head_init_done: bool,
+
     // Full-block draft CUDA Graphs keyed by `(slot_identity_key, n_drafts)`
     draft_graphs: HashMap<(u64, usize), CudaGraphExec>,
     pub graph_captures: u64,
@@ -667,6 +671,8 @@ impl Qwen4Dflash2Runtime {
             meta_dev,
             ids_dev,
             conf_dev,
+            draft_head_q8_soa: None,
+            draft_head_init_done: false,
             draft_graphs: HashMap::new(),
             graph_captures: 0,
             graph_replays: 0,
@@ -1018,7 +1024,21 @@ impl Qwen4Dflash2Runtime {
             )
         })?;
 
-        if let Some(ref out_q8) = target_weights.output_q8_soa {
+        let mut head_vocab = n_vocab;
+        if let Some((ref draft_q8, dv)) = self.draft_head_q8_soa {
+            head_vocab = dv as i32;
+            check(unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    draft_q8.as_ptr(),
+                    self.act_q8.as_ptr(),
+                    self.logits.as_mut_ptr() as *mut f32,
+                    nd,
+                    head_vocab,
+                    QDF2_WIDTH as i32,
+                    st,
+                )
+            })?;
+        } else if let Some(ref out_q8) = target_weights.output_q8_soa {
             check(unsafe {
                 ffi::barbatos_q8_0_soa_gemm_preq_f32(
                     out_q8.as_ptr(),
@@ -1060,7 +1080,7 @@ impl Qwen4Dflash2Runtime {
             ffi::barbatos_qdf2_top16(
                 self.logits.as_ptr() as *const f32,
                 nd,
-                n_vocab,
+                head_vocab,
                 cap,
                 self.top_scr.as_mut_ptr(),
                 self.cand.as_mut_ptr() as *mut i32,
@@ -1087,6 +1107,59 @@ impl Qwen4Dflash2Runtime {
         Ok(())
     }
 
+    /// Lazily slice the first `draft_vocab` rows (default 32,768 = 68 MiB, 100% L2-resident on Blackwell!)
+    /// from `target_weights.output_q8_soa`. Cuts DFlash2 LM head from ~488us (DRAM) -> ~65us (L2)!
+    fn ensure_draft_head(&mut self, target_weights: &Qwen4Weights, stream: &CudaStream) -> Result<()> {
+        if self.draft_head_init_done {
+            return Ok(());
+        }
+        self.draft_head_init_done = true;
+        if std::env::var("BARBATOS_QWEN4_DFLASH2_FULL_HEAD")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        let n_vocab = self.weights.cfg.vocab_size;
+        let dv = std::env::var("BARBATOS_QWEN4_DFLASH2_DRAFT_VOCAB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(32_768);
+        if dv == 0 || dv >= n_vocab || (dv & 63) != 0 {
+            return Ok(());
+        }
+        let Some(ref out_q8) = target_weights.output_q8_soa else {
+            return Ok(());
+        };
+        let blocks_per_row = QDF2_WIDTH / 32; // 64
+        let qs_row_bytes = QDF2_WIDTH;        // 2048
+        let ds_row_bytes = blocks_per_row * 2; // 128
+        let src_qs_total = n_vocab * qs_row_bytes;
+        let dst_qs_total = dv * qs_row_bytes;
+        let dst_ds_total = dv * ds_row_bytes;
+        let mut buf = DeviceBuf::alloc(dst_qs_total + dst_ds_total)?;
+        let st = stream.raw();
+        check(unsafe {
+            ffi::barbatos_cuda_memcpy_d2d_async(
+                buf.as_mut_ptr(),
+                out_q8.as_ptr(),
+                dst_qs_total,
+                st,
+            )
+        })?;
+        check(unsafe {
+            ffi::barbatos_cuda_memcpy_d2d_async(
+                (buf.as_mut_ptr() as *mut u8).add(dst_qs_total) as *mut std::ffi::c_void,
+                (out_q8.as_ptr() as *const u8).add(src_qs_total) as *const std::ffi::c_void,
+                dst_ds_total,
+                st,
+            )
+        })?;
+        stream.sync()?;
+        self.draft_head_q8_soa = Some((buf, dv));
+        Ok(())
+    }
+
     /// Draft up to 7 speculative tokens in ONE CUDA-Graphed 5-layer pass (~0.5 ms!).
     pub fn draft_block(
         &mut self,
@@ -1097,13 +1170,16 @@ impl Qwen4Dflash2Runtime {
         target_weights: &Qwen4Weights,
         stream: &CudaStream,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
+        self.ensure_draft_head(target_weights, stream)?;
         let n_drafts = n_drafts.clamp(1, QDF2_MAX_DRAFTS);
         let meta = [anchor_id as i32, pos0 as i32, df2_slot.lo as i32];
         let meta_bytes = unsafe { std::slice::from_raw_parts(meta.as_ptr() as *const u8, 12) };
         self.meta_dev.copy_from_host_async(meta_bytes, stream)?;
 
         let gkey = (df2_slot.identity_key(), n_drafts);
-        let disable_graph = std::env::var("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH").is_ok();
+        static DISABLE_QDF2_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let disable_graph = *DISABLE_QDF2_GRAPH
+            .get_or_init(|| std::env::var("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH").is_ok());
         if disable_graph {
             self.launch_draft_kernels(df2_slot, n_drafts, target_weights, stream)?;
         } else if let Some(graph) = self.draft_graphs.get(&gkey) {

@@ -25,7 +25,7 @@ use crate::coupling::{
     BarycenterCommit, ByteTrieArena, EvoiAction, EvoiConfig, EvoiDecision, EvoiState,
     HandoffPacket, HandoffResponse, PlatosKeyBridge,
 };
-use crate::qwen4_executor::{Qwen4Executor, Qwen4SlotStateGpu, TopKLogitSummary};
+use crate::qwen4_executor::{Qwen4Executor, Qwen4SamplingParams, Qwen4SlotStateGpu, TopKLogitSummary};
 use crate::qwen4_weights::Qwen4Weights;
 use barbatos_loader::{BasaltContainer, ChatMessage, ChatTemplateOptions, ModelPack, Qwen4Tokenizer};
 
@@ -307,21 +307,59 @@ impl DualMotorCoordinator {
     }
 }
 
+struct Qwen4BatchReq {
+    // Safety: Submitting thread holds exclusive lock on `self.slots[slot_idx]` and blocks
+    // synchronously on `reply` until the leader releases `&mut Qwen4SlotStateGpu` and signals.
+    slot_ptr: *mut Qwen4SlotStateGpu,
+    history_ptr: *const u32,
+    history_len: usize,
+    token: u32,
+    max_drafts: usize,
+    sampling: Qwen4SamplingParams,
+    passes_override: Option<usize>,
+    reply: Arc<(
+        std::sync::Mutex<Option<Result<crate::qwen4_executor::Qwen4SpecStepResult, String>>>,
+        std::sync::Condvar,
+    )>,
+}
+
+unsafe impl Send for Qwen4BatchReq {}
+
+struct Qwen4BatchQueue {
+    leader_active: bool,
+    queue: std::collections::VecDeque<Qwen4BatchReq>,
+}
+
 /// Live Motor B (Looped Qwen4-35B-A3B) Peer Runtime embedded inside Barbatos Twin-Reactor.
 /// Services `motor_consult`, `motor_delegate`, standalone `qwen4-35b-a3b`, and EVOI Byte-Trie fusion!
 pub struct Qwen4PeerRuntime {
     pub model_name: String,
+    pub max_ctx: usize,
     pub pack_sha256: String,
     pub ink_sha256: String,
     pub tokenizer: Arc<Qwen4Tokenizer>,
     pub coordinator: Arc<DualMotorCoordinator>,
-    exec: Mutex<Qwen4Executor>,
-    /// Multi-slot KV/recurrent pool (`BARBATOS_QWEN4_SLOTS`, default 2): slot 0..N-1 serve concurrent
-    /// Qwen4 turns & peer calls with independent GDN/QSA KV + cached Blackwell CUDA Graphs!
+    exec: parking_lot::FairMutex<Qwen4Executor>,
+    /// Multi-slot KV/recurrent pool (`BARBATOS_QWEN4_SLOTS`, default 5): slots 0..N-2 serve concurrent
+    /// Qwen4 chat lanes with independent GDN/QSA KV + true continuous batching!
     slots: Vec<Mutex<Qwen4SlotStateGpu>>,
+    slot_pick_mu: Mutex<()>,
     next_slot_rr: std::sync::atomic::AtomicUsize,
+    active_turns: std::sync::atomic::AtomicUsize,
+    prefilling_turns: std::sync::atomic::AtomicUsize,
+    decoding_turns: std::sync::atomic::AtomicUsize,
+    batch_q: std::sync::Mutex<Qwen4BatchQueue>,
+    batch_cv: std::sync::Condvar,
+    batch_steps: std::sync::atomic::AtomicU64,
+    batch_tokens: std::sync::atomic::AtomicU64,
     /// Optional Level-3 GPU-resident Plato's Key Bridge (`2304 <-> 2048`, ~18 MiB BF16 VRAM)
     platos_key: Mutex<Option<crate::coupling::PlatosKeyGpu>>,
+    /// Lock-free / non-blocking snapshot of DFlash2 telemetry so `/v1/status` never stalls on `exec.lock()`.
+    dflash2_stats_cache: Mutex<Option<(u64, u64, u64, u64)>>,
+    /// Active default loop passes (`1..=3`) cached lock-free for slot picking & `/v1/status`.
+    default_passes: std::sync::atomic::AtomicUsize,
+    /// Maximum loop passes (`1..=3`) that GPU slot & snapshot buffers were allocated for.
+    max_passes: usize,
 }
 
 impl Qwen4PeerRuntime {
@@ -331,6 +369,17 @@ impl Qwen4PeerRuntime {
         ink_sha256: String,
         journal_path: Option<PathBuf>,
     ) -> Result<Arc<Self>> {
+        Self::load_with_max_passes(pack_path, max_ctx, 3, ink_sha256, journal_path)
+    }
+
+    pub fn load_with_max_passes(
+        pack_path: &Path,
+        max_ctx: usize,
+        max_passes: usize,
+        ink_sha256: String,
+        journal_path: Option<PathBuf>,
+    ) -> Result<Arc<Self>> {
+        let max_passes = max_passes.clamp(1, 3);
         let pack = Arc::new(BasaltContainer::open(pack_path)?);
         let qwen_sha = pack
             .sections()
@@ -344,13 +393,26 @@ impl Qwen4PeerRuntime {
         let n_slots = std::env::var("BARBATOS_QWEN4_SLOTS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(2)
-            .clamp(1, 4);
+            .unwrap_or(5)
+            .clamp(1, 8);
         let mut slots = Vec::with_capacity(n_slots);
-        for _ in 0..n_slots {
-            slots.push(Mutex::new(Qwen4SlotStateGpu::alloc(&weights, max_ctx, &stream)?));
+        let mut chat_max_ctx = max_ctx;
+        for idx in 0..n_slots {
+            // When n_slots >= 2, the last slot is dedicated exclusively to `eval_topk_sync`
+            // (Dual-Barycenter); capping it at 65K saves ~4.75 GiB VRAM for the full-context chat lanes!
+            let slot_ctx = if n_slots >= 2 && idx == n_slots - 1 {
+                max_ctx.min(65536)
+            } else {
+                max_ctx
+            };
+            let s = Qwen4SlotStateGpu::alloc_for_passes(&weights, slot_ctx, max_passes, &stream)?;
+            if idx == 0 {
+                chat_max_ctx = s.max_ctx;
+            }
+            slots.push(Mutex::new(s));
         }
-        let exec = Qwen4Executor::new(weights)?;
+        let exec = Qwen4Executor::new_with_max_passes(weights, max_passes)?;
+        let init_passes = exec.loop_cfg.passes.clamp(1, max_passes);
         let coordinator = Arc::new(DualMotorCoordinator::new(
             10,
             2,
@@ -362,19 +424,39 @@ impl Qwen4PeerRuntime {
         ));
         Ok(Arc::new(Self {
             model_name,
+            max_ctx: chat_max_ctx,
             pack_sha256: qwen_sha,
             ink_sha256,
             tokenizer,
             coordinator,
-            exec: Mutex::new(exec),
+            exec: parking_lot::FairMutex::new(exec),
             slots,
+            slot_pick_mu: Mutex::new(()),
             next_slot_rr: std::sync::atomic::AtomicUsize::new(0),
+            active_turns: std::sync::atomic::AtomicUsize::new(0),
+            prefilling_turns: std::sync::atomic::AtomicUsize::new(0),
+            decoding_turns: std::sync::atomic::AtomicUsize::new(0),
+            batch_q: std::sync::Mutex::new(Qwen4BatchQueue {
+                leader_active: false,
+                queue: std::collections::VecDeque::with_capacity(8),
+            }),
+            batch_cv: std::sync::Condvar::new(),
+            batch_steps: std::sync::atomic::AtomicU64::new(0),
+            batch_tokens: std::sync::atomic::AtomicU64::new(0),
             platos_key: Mutex::new(None),
+            dflash2_stats_cache: Mutex::new(None),
+            default_passes: std::sync::atomic::AtomicUsize::new(init_passes),
+            max_passes,
         }))
     }
 
     /// Load and upload an Open-Channel `v4` pure-recurrence loop adapter (`Looped-Qwen4-35B-A3B`).
     pub fn attach_loop_v4_file(&self, adapter_dir: &Path) -> Result<usize> {
+        if self.max_passes <= 1 {
+            anyhow::bail!(
+                "cannot attach v4 loop adapter when Qwen4PeerRuntime was allocated with max_passes=1"
+            );
+        }
         let mut exec = self.exec.lock();
         let adp = Arc::new(crate::qwen4_loop_v4::Qwen4LoopAdapterV4::load(
             adapter_dir,
@@ -382,26 +464,283 @@ impl Qwen4PeerRuntime {
         )?);
         let vram = adp.total_vram_bytes;
         exec.set_loop_v4_adapter(adp)?;
+        self.default_passes.store(
+            exec.loop_cfg.passes.clamp(1, 3),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         Ok(vram)
     }
 
     /// Load and attach `RadixArk/Qwen4-35B-A3B-Dflash2` GPU speculative drafter onto Motor B.
     pub fn attach_dflash2_dir(&self, dir: &Path) -> Result<u64> {
         let mut exec = self.exec.lock();
-        exec.attach_dflash2(dir)
+        let vram = exec.attach_dflash2(dir)?;
+        *self.dflash2_stats_cache.lock() = Some((0, 0, 0, 0));
+        Ok(vram)
+    }
+
+    /// Return `(continuous_batch_steps, continuous_batch_tokens)` executed across multi-lane Qwen4 batches (`B >= 2`).
+    pub fn continuous_batch_stats(&self) -> (u64, u64) {
+        (
+            self.batch_steps.load(std::sync::atomic::Ordering::Relaxed),
+            self.batch_tokens.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Submit one decode step from a concurrently decoding Qwen4 lane into the
+    /// leader-follower continuous batching coordinator (`B = 2..=6` lanes share 1 weight pass,
+    /// with Batched DFlash2 speculative decoding `K = 2..=4` when all lanes are spec-ready!).
+    fn submit_batch_step(
+        &self,
+        slot: &mut Qwen4SlotStateGpu,
+        token: u32,
+        history: &[u32],
+        max_drafts: usize,
+        sampling: Qwen4SamplingParams,
+        passes_override: Option<usize>,
+    ) -> Result<crate::qwen4_executor::Qwen4SpecStepResult> {
+        let reply = Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+        let req = Qwen4BatchReq {
+            slot_ptr: slot as *mut Qwen4SlotStateGpu,
+            history_ptr: history.as_ptr(),
+            history_len: history.len(),
+            token,
+            max_drafts,
+            sampling,
+            passes_override,
+            reply: Arc::clone(&reply),
+        };
+        let is_leader = {
+            let mut st = self.batch_q.lock().unwrap();
+            st.queue.push_back(req);
+            if !st.leader_active {
+                st.leader_active = true;
+                true
+            } else {
+                let target = self
+                    .decoding_turns
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .clamp(1, self.num_chat_lanes().clamp(1, crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_B));
+                if st.queue.len() >= target {
+                    self.batch_cv.notify_all();
+                }
+                false
+            }
+        };
+
+        if is_leader {
+            struct LeaderGuard<'a>(&'a Qwen4PeerRuntime);
+            impl Drop for LeaderGuard<'_> {
+                fn drop(&mut self) {
+                    let mut st = self.0.batch_q.lock().unwrap();
+                    st.leader_active = false;
+                    while let Some(rem) = st.queue.pop_front() {
+                        let mut r = rem.reply.0.lock().unwrap();
+                        *r = Some(Err("qwen4 batch leader aborted".to_string()));
+                        rem.reply.1.notify_one();
+                    }
+                }
+            }
+            let _guard = LeaderGuard(self);
+
+            static DISABLE_BATCH_SPEC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let allow_batch_spec = !*DISABLE_BATCH_SPEC.get_or_init(|| {
+                std::env::var("BARBATOS_QWEN4_DISABLE_BATCH_SPEC").is_ok()
+            });
+            let max_b = self
+                .num_chat_lanes()
+                .clamp(1, crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_B);
+            loop {
+                let batch = {
+                    let mut st = self.batch_q.lock().unwrap();
+                    if st.queue.is_empty() {
+                        st.leader_active = false;
+                        break;
+                    }
+                    // Brief burst coalescing: if sibling short prompts are finishing prefill, wait up to 1ms;
+                    // otherwise coalesce active decoders within 250us (waking immediately when all lanes queued!).
+                    let wait_cap = if self.prefilling_turns.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                        std::time::Duration::from_millis(1)
+                    } else {
+                        std::time::Duration::from_micros(250)
+                    };
+                    let deadline = std::time::Instant::now() + wait_cap;
+                    loop {
+                        let target = self
+                            .decoding_turns
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            .clamp(1, max_b);
+                        if st.queue.len() >= target {
+                            break;
+                        }
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let (new_st, res) = self.batch_cv.wait_timeout(st, deadline - now).unwrap();
+                        st = new_st;
+                        if res.timed_out() {
+                            break;
+                        }
+                    }
+                    let Some(first) = st.queue.pop_front() else {
+                        st.leader_active = false;
+                        break;
+                    };
+                    let key_passes = first.passes_override;
+                    let mut b = Vec::with_capacity(max_b);
+                    b.push(first);
+                    let mut i = 0usize;
+                    while b.len() < max_b && i < st.queue.len() {
+                        if st.queue[i].passes_override == key_passes {
+                            b.push(st.queue.remove(i).unwrap());
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    // Canonical slot ordering collapses all B! arrival permutations into 1 cached CUDA Graph!
+                    b.sort_by_key(|r| r.slot_ptr as usize);
+                    b
+                };
+
+                let key_passes = batch[0].passes_override;
+                let b_len = batch.len();
+                let toks: Vec<u32> = batch.iter().map(|r| r.token).collect();
+                let samplings: Vec<Qwen4SamplingParams> = batch.iter().map(|r| r.sampling).collect();
+                // Adaptive B -> K policy keeping total verify rows inside the `rows <= 8` Blackwell sweet spot:
+                //   B=1 -> K=8 (7 drafts), B=2 -> K=4 (3 drafts -> 8 rows), B=3 -> K=2 (1 draft -> 6 rows),
+                //   B>=4 -> K=1 (4..6 rows, zero draft/tap-commit overhead -> peak C=4..6 throughput!).
+                // Override with `BARBATOS_QWEN4_BATCH_DRAFTS=0..3` to force fixed drafts at B>=2.
+                static BATCH_DRAFTS_OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+                let env_d_override = *BATCH_DRAFTS_OVERRIDE.get_or_init(|| {
+                    std::env::var("BARBATOS_QWEN4_BATCH_DRAFTS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .map(|d| d.min(crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_K - 1))
+                });
+                let policy_cap = match b_len {
+                    1 => crate::QDF2_MAX_DRAFTS,
+                    2 => env_d_override.unwrap_or(3),
+                    3 => env_d_override.unwrap_or(1),
+                    _ => env_d_override.unwrap_or(0),
+                };
+                let min_drafts = batch
+                    .iter()
+                    .map(|r| r.max_drafts)
+                    .min()
+                    .unwrap_or(0)
+                    .min(policy_cap);
+                let step_res: Result<Vec<crate::qwen4_executor::Qwen4SpecStepResult>> = {
+                    let mut exec = self.exec.lock();
+                    let orig_passes = exec.loop_cfg.passes;
+                    if let Some(p) = key_passes {
+                        exec.loop_cfg.passes = p.clamp(1, self.max_passes);
+                    }
+                    // Safety: each request exclusively owns its distinct `slots[slot_idx]` mutex
+                    // and history slice, and blocks synchronously on `reply` until we notify below.
+                    let mut slot_refs: Vec<&mut Qwen4SlotStateGpu> = batch
+                        .iter()
+                        .map(|r| unsafe { &mut *r.slot_ptr })
+                        .collect();
+                    let histories: Vec<&[u32]> = batch
+                        .iter()
+                        .map(|r| unsafe { std::slice::from_raw_parts(r.history_ptr, r.history_len) })
+                        .collect();
+                    let r = if b_len >= 2 && allow_batch_spec && min_drafts >= 1 && exec.dflash2.is_some() {
+                        exec.speculative_batch_step_sampled(
+                            &mut slot_refs,
+                            &toks,
+                            &histories,
+                            &samplings,
+                            min_drafts,
+                        )
+                    } else if b_len == 1 && batch[0].max_drafts >= 1 && exec.dflash2.is_some() {
+                        exec.speculative_step_sampled(
+                            slot_refs[0],
+                            toks[0],
+                            batch[0].max_drafts.min(crate::QDF2_MAX_DRAFTS),
+                            samplings[0],
+                            histories[0],
+                        )
+                        .map(|res| vec![res])
+                    } else {
+                        exec.forward_batch_1tok_sampled(&mut slot_refs, &toks, &samplings)
+                            .map(|out_toks| {
+                                out_toks
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(bi, tok)| crate::qwen4_executor::Qwen4SpecStepResult {
+                                        tokens: vec![tok],
+                                        pos0: slot_refs[bi].pos.saturating_sub(1),
+                                        prev_ple_ctx: slot_refs[bi].ple_prev_tokens,
+                                        verified_block: vec![toks[bi]],
+                                        n_committed: 1,
+                                    })
+                                    .collect()
+                            })
+                    };
+                    drop(slot_refs);
+                    exec.loop_cfg.passes = orig_passes;
+                    r
+                };
+                if let Ok(ref res_vec) = step_res {
+                    if b_len >= 2 {
+                        let tot_toks: u64 = res_vec.iter().map(|r| r.tokens.len() as u64).sum();
+                        self.batch_steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.batch_tokens
+                            .fetch_add(tot_toks, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                match step_res {
+                    Ok(out_res) => {
+                        for (req, res) in batch.into_iter().zip(out_res.into_iter()) {
+                            let mut r = req.reply.0.lock().unwrap();
+                            *r = Some(Ok(res));
+                            req.reply.1.notify_one();
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        for req in batch {
+                            let mut r = req.reply.0.lock().unwrap();
+                            *r = Some(Err(msg.clone()));
+                            req.reply.1.notify_one();
+                        }
+                    }
+                }
+                let mut st = self.batch_q.lock().unwrap();
+                if st.queue.is_empty() {
+                    st.leader_active = false;
+                    break;
+                }
+            }
+        }
+
+        let (lk, cv) = &*reply;
+        let mut r = lk.lock().unwrap();
+        while r.is_none() {
+            r = cv.wait(r).unwrap();
+        }
+        r.take().unwrap().map_err(|e| anyhow::anyhow!(e))
     }
 
     /// Return `(total_steps, total_accepted_tokens, graph_captures, graph_replays)` if DFlash2 is attached.
+    /// Uses `try_lock()` so `/v1/status` polls never block Tokio worker threads during Qwen4 prefill/decode.
     pub fn dflash2_stats(&self) -> Option<(u64, u64, u64, u64)> {
-        let exec = self.exec.lock();
-        exec.dflash2.as_ref().map(|d| {
-            (
-                d.total_steps,
-                d.total_accepted_tokens,
-                d.graph_captures,
-                d.graph_replays,
-            )
-        })
+        if let Some(exec) = self.exec.try_lock() {
+            let fresh = exec.dflash2.as_ref().map(|d| {
+                (
+                    d.total_steps,
+                    d.total_accepted_tokens,
+                    d.graph_captures,
+                    d.graph_replays,
+                )
+            });
+            *self.dflash2_stats_cache.lock() = fresh;
+            fresh
+        } else {
+            *self.dflash2_stats_cache.lock()
+        }
     }
 
     /// Load and upload a version-pinned `.pkey` Level-3 Plato's Key Bridge (`2304 <-> 2048`) to GPU.
@@ -426,6 +765,30 @@ impl Qwen4PeerRuntime {
         self.slots.len()
     }
 
+    pub fn num_chat_lanes(&self) -> usize {
+        if self.slots.len() <= 1 {
+            self.slots.len()
+        } else {
+            self.slots.len() - 1
+        }
+    }
+
+    pub fn max_ctx(&self) -> usize {
+        self.max_ctx
+    }
+
+    /// Return the default loop passes (`1..=max_passes`) active on Motor B when a request does not specify an override.
+    pub fn default_loop_passes(&self) -> usize {
+        self.default_passes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .clamp(1, self.max_passes)
+    }
+
+    /// Return the maximum loop passes (`1..=3`) supported by Motor B's allocated slot KV/GDN buffers.
+    pub fn max_loop_passes(&self) -> usize {
+        self.max_passes
+    }
+
     pub fn graph_stats(&self) -> (u64, u64) {
         let mut caps = 0u64;
         let mut reps = 0u64;
@@ -438,36 +801,72 @@ impl Qwen4PeerRuntime {
         (caps, reps)
     }
 
-    /// Pick a free chat/peer slot index (preferring an unlocked slot with matching prompt prefix,
-    /// else round-robin). When `n >= 2`, strictly reserves `slots[n - 1]` for `eval_topk_sync`
-    /// so standalone Qwen4 chats can never clobber a live Dual-Barycenter KV state!
-    fn pick_slot_idx(&self, prompt_ids: &[u32]) -> usize {
+    /// Atomically select AND lock a chat/peer slot (zero TOCTOU collision on burst C=4 arrivals!).
+    /// Prefers an unlocked slot with matching prompt prefix AND loop passes, then an empty unlocked slot, then round-robin unlocked.
+    fn pick_and_lock_slot(
+        &self,
+        prompt_ids: &[u32],
+        target_passes: usize,
+        forced_slot: Option<usize>,
+    ) -> (usize, parking_lot::MutexGuard<'_, Qwen4SlotStateGpu>) {
+        if let Some(f) = forced_slot {
+            let idx = f.min(self.slots.len() - 1);
+            return (idx, self.slots[idx].lock());
+        }
         let n = self.slots.len();
         if n <= 1 {
-            return 0;
+            return (0, self.slots[0].lock());
         }
         let pool = n - 1;
-        // Prefer an unlocked slot in 0..pool that already holds a long shared prefix!
-        let mut best_free: Option<(usize, usize)> = None;
-        for i in 0..pool {
-            if let Some(g) = self.slots[i].try_lock() {
-                let common = g
-                    .prefix_tokens
-                    .iter()
-                    .zip(prompt_ids.iter())
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                if best_free.map(|(_, c)| common > c).unwrap_or(true) {
-                    best_free = Some((i, common));
+        let fallback_idx = {
+            let _pick_guard = self.slot_pick_mu.lock();
+            let mut best_match: Option<(usize, usize)> = None;
+            let mut first_empty: Option<usize> = None;
+            for i in 0..pool {
+                if let Some(g) = self.slots[i].try_lock() {
+                    if g.prefix_tokens.is_empty() {
+                        if first_empty.is_none() {
+                            first_empty = Some(i);
+                        }
+                        continue;
+                    }
+                    if g.prefix_passes != 0 && g.prefix_passes != target_passes {
+                        continue;
+                    }
+                    let common = g
+                        .prefix_tokens
+                        .iter()
+                        .zip(prompt_ids.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    if common >= 64 && best_match.map(|(_, c)| common > c).unwrap_or(true) {
+                        best_match = Some((i, common));
+                    }
                 }
             }
-        }
-        if let Some((idx, _)) = best_free {
-            return idx;
-        }
-        self.next_slot_rr
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % pool
+            if let Some((idx, _)) = best_match {
+                if let Some(g) = self.slots[idx].try_lock() {
+                    return (idx, g);
+                }
+            }
+            if let Some(idx) = first_empty {
+                if let Some(g) = self.slots[idx].try_lock() {
+                    return (idx, g);
+                }
+            }
+            let start = self
+                .next_slot_rr
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                % pool;
+            for step in 0..pool {
+                let idx = (start + step) % pool;
+                if let Some(g) = self.slots[idx].try_lock() {
+                    return (idx, g);
+                }
+            }
+            start
+        };
+        (fallback_idx, self.slots[fallback_idx].lock())
     }
 
     /// Run a complete greedy/low-temp generation turn on Motor B (Looped Qwen4-35B-A3B) with native in-loop TIR.
@@ -510,7 +909,7 @@ impl Qwen4PeerRuntime {
     where
         F: FnMut(&str, bool),
     {
-        let (ntok, tps, passes, prompt_len, tir_hops, loop_mode, _has_tc) = self
+        let (ntok, tps, passes, prompt_len, _cached_toks, tir_hops, loop_mode, _has_tc) = self
             .generate_chat_with_tools_sync(
                 messages,
                 &[],
@@ -523,8 +922,8 @@ impl Qwen4PeerRuntime {
         Ok((ntok, tps, passes, prompt_len, tir_hops, loop_mode))
     }
 
-    /// Streaming chat generation with OpenAI `tools` support + native Tier-0 TIR.
-    /// Returns `(tokens_generated, tok_per_sec, loop_passes_used, prompt_tokens, tir_hops, loop_mode, has_tool_calls)`.
+    /// Streaming chat generation with OpenAI `tools` support + native Tier-0 TIR (greedy default).
+    /// Returns `(tokens_generated, decode_tok_per_sec, loop_passes_used, prompt_tokens, cached_prompt_tokens, tir_hops, loop_mode, has_tool_calls)`.
     pub fn generate_chat_with_tools_sync<F, G>(
         &self,
         messages: &[ChatMessage],
@@ -532,13 +931,121 @@ impl Qwen4PeerRuntime {
         max_tokens: usize,
         reasoning_effort: &str,
         passes_override: Option<usize>,
-        mut on_delta: F,
-        mut on_tool_call: G,
-    ) -> Result<(usize, f64, usize, usize, usize, String, bool)>
+        on_delta: F,
+        on_tool_call: G,
+    ) -> Result<(usize, f64, usize, usize, usize, usize, String, bool)>
     where
         F: FnMut(&str, bool),
         G: FnMut(String, serde_json::Value),
     {
+        self.generate_chat_with_tools_inner(
+            messages,
+            tools,
+            max_tokens,
+            reasoning_effort,
+            passes_override,
+            Qwen4SamplingParams::greedy(),
+            None,
+            on_delta,
+            on_tool_call,
+        )
+    }
+
+    /// Streaming chat generation with OpenAI `tools`, native Tier-0 TIR, AND full GPU sampling (`temp/top_k/top_p/min_p`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_chat_with_tools_sampled_sync<F, G>(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+        max_tokens: usize,
+        reasoning_effort: &str,
+        passes_override: Option<usize>,
+        sampling: Qwen4SamplingParams,
+        on_delta: F,
+        on_tool_call: G,
+    ) -> Result<(usize, f64, usize, usize, usize, usize, String, bool)>
+    where
+        F: FnMut(&str, bool),
+        G: FnMut(String, serde_json::Value),
+    {
+        self.generate_chat_with_tools_inner(
+            messages,
+            tools,
+            max_tokens,
+            reasoning_effort,
+            passes_override,
+            sampling,
+            None,
+            on_delta,
+            on_tool_call,
+        )
+    }
+
+    fn prefill_segment_yielding(
+        &self,
+        slot: &mut Qwen4SlotStateGpu,
+        tokens: &[u32],
+        passes_override: Option<usize>,
+        capture_tail_df2: bool,
+    ) -> Result<()> {
+        const QWEN4_DF2_PREFILL_TAIL: usize = 512;
+        let df2_start = if capture_tail_df2 {
+            tokens.len().saturating_sub(QWEN4_DF2_PREFILL_TAIL)
+        } else {
+            usize::MAX
+        };
+        let mut off = 0usize;
+        while off < tokens.len() {
+            let busy = self.active_turns.load(std::sync::atomic::Ordering::Relaxed) > 1;
+            let chunk_cap = if busy { 512 } else { crate::qwen4_executor::QWEN4_MAX_EXEC_ROWS };
+            let take = (tokens.len() - off).min(chunk_cap);
+            let need_df2 = off + take > df2_start;
+            {
+                let mut exec = self.exec.lock();
+                let orig_passes = exec.loop_cfg.passes;
+                if let Some(p) = passes_override {
+                    exec.loop_cfg.passes = p.clamp(1, self.max_passes);
+                }
+                let res = exec.forward_chunk_with_taps(slot, &tokens[off..off + take], false, need_df2);
+                exec.loop_cfg.passes = orig_passes;
+                res?;
+                if busy && off + take < tokens.len() {
+                    exec.stream.sync()?;
+                }
+            }
+            off += take;
+            if busy && off < tokens.len() {
+                std::thread::yield_now();
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_chat_with_tools_inner<F, G>(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+        max_tokens: usize,
+        reasoning_effort: &str,
+        passes_override: Option<usize>,
+        sampling: Qwen4SamplingParams,
+        forced_slot: Option<usize>,
+        mut on_delta: F,
+        mut on_tool_call: G,
+    ) -> Result<(usize, f64, usize, usize, usize, usize, String, bool)>
+    where
+        F: FnMut(&str, bool),
+        G: FnMut(String, serde_json::Value),
+    {
+        struct TurnGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for TurnGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+        self.active_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let _turn_guard = TurnGuard(&self.active_turns);
         let enable_tir = std::env::var("BARBATOS_QWEN4_TIR")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"))
             .unwrap_or(true);
@@ -639,16 +1146,34 @@ impl Qwen4PeerRuntime {
         let prompt_ids = self.tokenizer.encode(&rendered, true);
         let prompt_len = prompt_ids.len();
 
-        let slot_idx = self.pick_slot_idx(&prompt_ids);
-        let mut slot = self.slots[slot_idx].lock();
+        let target_passes = passes_override
+            .map(|p| p.clamp(1, self.max_passes))
+            .unwrap_or_else(|| self.default_loop_passes());
+        let (_slot_idx, mut slot) = self.pick_and_lock_slot(&prompt_ids, target_passes, forced_slot);
+        self.prefilling_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let prefill_guard = TurnGuard(&self.prefilling_turns);
         let active_passes;
         let loop_mode: String;
-        let t0 = std::time::Instant::now();
-        let mut next = {
+        let cached_prompt_tokens: usize;
+        // Rolling 4-token-aligned conversation checkpoint anchored at the last `<|im_end|>`
+        // (strictly BEFORE the ephemeral `<|im_start|>assistant\n<think>\n` suffix that gets
+        // replaced once the assistant reply is added on the next turn) -> guaranteed hit every turn!
+        let im_end = self.tokenizer.im_end_id;
+        let conv_pos = if prompt_ids.len() >= 68 {
+            let anchor = prompt_ids
+                .iter()
+                .rposition(|&id| id == im_end)
+                .map(|i| i + 1)
+                .unwrap_or_else(|| prompt_ids.len().saturating_sub(8));
+            ((anchor.min(prompt_ids.len() - 1)) / 4) * 4
+        } else {
+            0
+        };
+        let restored = {
             let mut exec = self.exec.lock();
             let orig_passes = exec.loop_cfg.passes;
             if let Some(p) = passes_override {
-                exec.loop_cfg.passes = p.clamp(1, 3);
+                exec.loop_cfg.passes = p.clamp(1, self.max_passes);
             }
             active_passes = exec.loop_cfg.passes;
             loop_mode = if exec.loop_v4.is_some() && active_passes > 1 {
@@ -658,36 +1183,82 @@ impl Qwen4PeerRuntime {
             } else {
                 "qwen4-base-t1".to_string()
             };
-            let restored = slot.try_restore_prefix_snap(&prompt_ids, active_passes, &exec.stream)?;
-            let summary = if let Some(snap_pos) = restored {
-                exec.forward_tokens_topk(&mut slot, &prompt_ids[snap_pos..], 8, false)?
-            } else {
+            let r = slot.try_restore_prefix_snap(&prompt_ids, active_passes, &exec.stream)?;
+            if r.is_none() {
                 slot.reset(&exec.stream)?;
-                // Snapshot at 4-token-aligned end of first message (system prompt) for instant warm prefix reuse!
-                let snap_pos = if prompt_ids.len() >= 128 {
-                    let im_end = self.tokenizer.im_end_id;
-                    prompt_ids
-                        .iter()
-                        .position(|&id| id == im_end)
-                        .map(|i| ((i + 1) / 4) * 4)
-                        .filter(|&p| p >= 64 && p + 4 < prompt_ids.len())
-                } else {
-                    None
-                };
-                if let Some(sp) = snap_pos {
-                    let _ = exec.forward_tokens_topk(&mut slot, &prompt_ids[..sp], 1, false)?;
-                    slot.save_prefix_snap(&prompt_ids[..sp], active_passes, &exec.stream)?;
-                    exec.forward_tokens_topk(&mut slot, &prompt_ids[sp..], 8, false)?
-                } else {
-                    exec.forward_tokens_topk(&mut slot, &prompt_ids, 8, false)?
+            }
+            exec.loop_cfg.passes = orig_passes;
+            r
+        };
+        cached_prompt_tokens = restored.unwrap_or(0);
+        let tail_start = if let Some(snap_pos) = restored {
+            if conv_pos > snap_pos && conv_pos < prompt_ids.len() {
+                self.prefill_segment_yielding(&mut slot, &prompt_ids[snap_pos..conv_pos], passes_override, true)?;
+                {
+                    let exec = self.exec.lock();
+                    slot.save_conv_snap(&prompt_ids[..conv_pos], active_passes, &exec.stream)?;
                 }
+                conv_pos
+            } else {
+                snap_pos
+            }
+        } else {
+            // 1) System-prompt anchor at 4-token-aligned end of message 0 (for new-chat reuse)
+            let sys_pos = if prompt_ids.len() >= 128 {
+                prompt_ids
+                    .iter()
+                    .position(|&id| id == im_end)
+                    .map(|i| ((i + 1) / 4) * 4)
+                    .filter(|&p| p >= 64 && p + 4 < prompt_ids.len())
+            } else {
+                None
+            };
+            let mut cur = 0usize;
+            if let Some(sp) = sys_pos {
+                let is_near_end = conv_pos <= sp || (conv_pos - sp) < 512;
+                self.prefill_segment_yielding(&mut slot, &prompt_ids[cur..sp], passes_override, is_near_end)?;
+                {
+                    let exec = self.exec.lock();
+                    slot.save_prefix_snap(&prompt_ids[..sp], active_passes, &exec.stream)?;
+                }
+                cur = sp;
+            }
+            // 2) Full-conversation prefix checkpoint right before the tail tokens
+            if conv_pos > cur && conv_pos < prompt_ids.len() {
+                self.prefill_segment_yielding(&mut slot, &prompt_ids[cur..conv_pos], passes_override, true)?;
+                {
+                    let exec = self.exec.lock();
+                    slot.save_conv_snap(&prompt_ids[..conv_pos], active_passes, &exec.stream)?;
+                }
+                cur = conv_pos;
+            }
+            cur
+        };
+        let mut next = {
+            let mut exec = self.exec.lock();
+            let orig_passes = exec.loop_cfg.passes;
+            if let Some(p) = passes_override {
+                exec.loop_cfg.passes = p.clamp(1, self.max_passes);
+            }
+            let first_tok = if sampling.temperature > 0.0 {
+                exec.forward_tokens_sampled(&mut slot, &prompt_ids[tail_start..], sampling)?
+            } else {
+                let summary = exec.forward_tokens_topk(&mut slot, &prompt_ids[tail_start..], 8, false)?;
+                summary.token_ids.first().copied().unwrap_or(self.tokenizer.eos_token_id)
             };
             slot.prefix_tokens = prompt_ids.clone();
+            slot.prefix_passes = active_passes;
             exec.loop_cfg.passes = orig_passes;
-            summary.token_ids.first().copied().unwrap_or(self.tokenizer.eos_token_id)
+            first_tok
         };
+        drop(prefill_guard);
+        self.decoding_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let _decode_guard = TurnGuard(&self.decoding_turns);
+        self.batch_cv.notify_all();
+        let t_dec = std::time::Instant::now();
         struct StreamParseState {
             out_ids: Vec<u32>,
+            history_ids: Vec<u32>,
             in_think: bool,
             in_tool_call: bool,
             tool_call_buf: String,
@@ -697,8 +1268,12 @@ impl Qwen4PeerRuntime {
             step_toks: usize,
             emitted_outer_tool_calls: bool,
         }
+        let mut history_init = Vec::with_capacity(prompt_ids.len().min(8192) + max_tokens);
+        let h_start = prompt_ids.len().saturating_sub(8192);
+        history_init.extend_from_slice(&prompt_ids[h_start..]);
         let mut ps = StreamParseState {
             out_ids: Vec::with_capacity(max_tokens),
+            history_ids: history_init,
             in_think: rendered.ends_with("<think>\n") || rendered.ends_with("<think>"),
             in_tool_call: false,
             tool_call_buf: String::new(),
@@ -712,6 +1287,7 @@ impl Qwen4PeerRuntime {
 
         let mut emit_and_parse = |ps: &mut StreamParseState, tok: u32| -> Option<String> {
             ps.out_ids.push(tok);
+            ps.history_ids.push(tok);
             ps.step_toks += 1;
 
             // O(1) amortized incremental UTF-8 decode + `<think>` / `</think>` + `<tool_call>` / `</tool_call>` parser
@@ -878,7 +1454,7 @@ impl Qwen4PeerRuntime {
                     let mut exec = self.exec.lock();
                     let orig_passes = exec.loop_cfg.passes;
                     if let Some(p) = passes_override {
-                        exec.loop_cfg.passes = p.clamp(1, 3);
+                        exec.loop_cfg.passes = p.clamp(1, self.max_passes);
                     }
                     let summary = exec.forward_tokens_topk(&mut slot, &delta_ids, 8, false)?;
                     exec.loop_cfg.passes = orig_passes;
@@ -889,21 +1465,43 @@ impl Qwen4PeerRuntime {
                 continue;
             }
 
-            // Acquire `exec` per decode step so sibling Qwen4 slots interleave cleanly without head-of-line blocking!
-            // When Qwen4 DFlash2 is attached, draft+verify up to 7 speculative tokens in ONE batched pass!
+            // Continuous Batching + Batched DFlash2 (`B=2..=6`, `K=2..=4`) when >= 2 Qwen4 lanes are active!
+            // Single-lane (`C=1`): full DFlash2 Block-8 + Prompt-Lookup for BOTH greedy AND temp>0!
             let remaining = max_tokens.saturating_sub(ps.step_toks);
-            let spec_res = {
+            let use_c_batch = self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed) >= 2
+                || self.active_turns.load(std::sync::atomic::Ordering::Relaxed) >= 2;
+            let mut allow_mid_tir_rollback = true;
+            let spec_res = if use_c_batch {
+                allow_mid_tir_rollback = false;
+                let max_d = if spec_allowed && !ps.in_tool_call && remaining >= 2 {
+                    (remaining - 1).min(crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_K - 1)
+                } else {
+                    0
+                };
+                Some(self.submit_batch_step(
+                    &mut slot,
+                    next,
+                    &ps.history_ids,
+                    max_d,
+                    sampling,
+                    Some(active_passes),
+                )?)
+            } else {
                 let mut exec = self.exec.lock();
                 let orig_passes = exec.loop_cfg.passes;
                 if let Some(p) = passes_override {
-                    exec.loop_cfg.passes = p.clamp(1, 3);
+                    exec.loop_cfg.passes = p.clamp(1, self.max_passes);
                 }
-                let out = if spec_allowed && exec.dflash2.is_some() && remaining >= 2 {
+                // Single-lane (`C=1`): DFlash2 Block-8 + Prompt-Lookup works for BOTH greedy AND temp>0
+                // via exact Greedy-Draft + Independent Target-Sample Matching (0 extra CUDA Graphs)!
+                let out = if spec_allowed
+                    && exec.dflash2.is_some()
+                    && remaining >= 2
+                {
                     let max_d = (remaining - 1).min(crate::QDF2_MAX_DRAFTS);
-                    Some(exec.speculative_step(&mut slot, next, max_d)?)
+                    Some(exec.speculative_step_sampled(&mut slot, next, max_d, sampling, &ps.history_ids)?)
                 } else {
-                    let summary = exec.forward_tokens_topk(&mut slot, &[next], 8, false)?;
-                    next = summary.token_ids.first().copied().unwrap_or(self.tokenizer.eos_token_id);
+                    next = exec.forward_tokens_sampled(&mut slot, &[next], sampling)?;
                     None
                 };
                 exec.loop_cfg.passes = orig_passes;
@@ -939,10 +1537,10 @@ impl Qwen4PeerRuntime {
                             let mut exec = self.exec.lock();
                             let orig_passes = exec.loop_cfg.passes;
                             if let Some(p) = passes_override {
-                                exec.loop_cfg.passes = p.clamp(1, 3);
+                                exec.loop_cfg.passes = p.clamp(1, self.max_passes);
                             }
                             let keep_len = ti + 1;
-                            if keep_len < res.n_committed {
+                            if allow_mid_tir_rollback && keep_len < res.n_committed {
                                 exec.rollback_to_verify_step(
                                     &mut slot,
                                     res.pos0,
@@ -966,12 +1564,13 @@ impl Qwen4PeerRuntime {
         if !ps.tag_buf.is_empty() && !ps.in_tool_call {
             on_delta(&ps.tag_buf, ps.in_think);
         }
-        let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
+        let elapsed = t_dec.elapsed().as_secs_f64().max(1e-6);
         Ok((
             ps.out_ids.len(),
             ps.out_ids.len() as f64 / elapsed,
             active_passes,
             prompt_len,
+            cached_prompt_tokens,
             ps.tir_hops,
             loop_mode,
             ps.emitted_outer_tool_calls,
@@ -1027,10 +1626,29 @@ impl Qwen4PeerRuntime {
                     name: None,
                 },
             ];
-            peer.generate_chat_sync(&msgs, budget_tokens, effort, passes)
+            // Route inter-motor `motor_consult`/`motor_delegate` onto the dedicated tail slot
+            // (`slots[n - 1]`) so `barbatos` peer calls NEVER evict any of the 4 warm Qwen4 chat lanes!
+            let peer_slot = Some(peer.slots.len() - 1);
+            let mut full = String::new();
+            peer.generate_chat_with_tools_inner(
+                &msgs,
+                &[],
+                budget_tokens,
+                effort,
+                passes,
+                Qwen4SamplingParams::greedy(),
+                peer_slot,
+                |delta, is_reasoning| {
+                    if !is_reasoning {
+                        full.push_str(delta);
+                    }
+                },
+                |_name, _args| {},
+            )?;
+            Ok::<String, anyhow::Error>(full)
         })
         .await??;
-        Ok(res.0)
+        Ok(res)
     }
 }
 

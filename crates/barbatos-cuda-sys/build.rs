@@ -27,48 +27,77 @@ fn main() {
             "nvcc".to_string()
         }
     });
-    let cuda_arch = env::var("BARBATOS_CUDA_ARCH").unwrap_or_else(|_| "sm_120".to_string());
+    let cuda_arch = env::var("BARBATOS_CUDA_ARCH").unwrap_or_else(|_| "sm_120a".to_string());
+    let arch_marker = out_dir.join(".cuda_arch");
+    let prev_arch = std::fs::read_to_string(&arch_marker).unwrap_or_default();
+    let arch_changed = prev_arch.trim() != cuda_arch;
+    if arch_changed {
+        let _ = std::fs::write(&arch_marker, &cuda_arch);
+    }
+    let header_mtime = [
+        include_dir.join("barbatos_cuda.h"),
+        include_dir.join("barbatos_pdl.cuh"),
+    ]
+    .iter()
+    .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+    .max();
 
     let mut objs = Vec::new();
+    let mut any_rebuilt = arch_changed;
     for cu in &cu_files {
         println!("cargo:rerun-if-changed={}", cu.display());
         let stem = cu.file_stem().unwrap().to_string_lossy();
         let obj = out_dir.join(format!("{stem}.o"));
-        let mut args = vec![
-            "-c".to_string(),
-            "-std=c++20".to_string(),
-            "-O3".to_string(),
-        ];
-        // Pitfall #7: Qwen4 hyper-connection, GDN recurrent decay, and QSA long-ctx RoPE MUST NOT use --use_fast_math
-        if stem != "qwen4_hc" && stem != "qwen4_gdn" && stem != "qwen4_qsa" {
-            args.push("--use_fast_math".to_string());
+        let needs_rebuild = arch_changed || match (
+            std::fs::metadata(&obj).and_then(|m| m.modified()).ok(),
+            std::fs::metadata(cu).and_then(|m| m.modified()).ok(),
+        ) {
+            (Some(o_mt), Some(c_mt)) => {
+                c_mt > o_mt || header_mtime.map_or(false, |h_mt| h_mt > o_mt)
+            }
+            _ => true,
+        };
+        if needs_rebuild {
+            any_rebuilt = true;
+            let mut args = vec![
+                "-c".to_string(),
+                "-std=c++20".to_string(),
+                "-O3".to_string(),
+            ];
+            // Pitfall #7: Qwen4 hyper-connection, GDN recurrent decay, and QSA long-ctx RoPE MUST NOT use --use_fast_math
+            if stem != "qwen4_hc" && stem != "qwen4_gdn" && stem != "qwen4_qsa" {
+                args.push("--use_fast_math".to_string());
+            }
+            args.extend([
+                format!("-arch={cuda_arch}"),
+                "-Xcompiler".to_string(),
+                "-fPIC".to_string(),
+                "-I".to_string(),
+                include_dir.to_str().unwrap().to_string(),
+                cu.to_str().unwrap().to_string(),
+                "-o".to_string(),
+                obj.to_str().unwrap().to_string(),
+            ]);
+            let status = Command::new(&nvcc)
+                .args(&args)
+                .status()
+                .expect("failed to invoke nvcc");
+            assert!(status.success(), "nvcc failed compiling {}", cu.display());
         }
-        args.extend([
-            format!("-arch={cuda_arch}"),
-            "-Xcompiler".to_string(),
-            "-fPIC".to_string(),
-            "-I".to_string(),
-            include_dir.to_str().unwrap().to_string(),
-            cu.to_str().unwrap().to_string(),
-            "-o".to_string(),
-            obj.to_str().unwrap().to_string(),
-        ]);
-        let status = Command::new(&nvcc)
-            .args(&args)
-            .status()
-            .expect("failed to invoke nvcc");
-        assert!(status.success(), "nvcc failed compiling {}", cu.display());
         objs.push(obj);
     }
 
     let lib_path = out_dir.join("libbarbatos_cuda.a");
-    let mut ar = Command::new("ar");
-    ar.arg("crs").arg(&lib_path);
-    for obj in &objs {
-        ar.arg(obj);
+    if any_rebuilt || !lib_path.exists() {
+        let _ = std::fs::remove_file(&lib_path);
+        let mut ar = Command::new("ar");
+        ar.arg("crs").arg(&lib_path);
+        for obj in &objs {
+            ar.arg(obj);
+        }
+        let status = ar.status().expect("failed to invoke ar");
+        assert!(status.success(), "ar failed creating libbarbatos_cuda.a");
     }
-    let status = ar.status().expect("failed to invoke ar");
-    assert!(status.success(), "ar failed creating libbarbatos_cuda.a");
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=barbatos_cuda");

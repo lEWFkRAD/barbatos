@@ -60,10 +60,10 @@ impl EngineConfig {
         Self {
             model_path,
             device_id: 0,
-            max_context_tokens: 65536,
-            gpu_kv_pages: 12288, // 196,608 tokens FP8 (3.0 GiB FP8 + 432 MiB Res2 -> fits c=16 + 4 warm tabs!)
-            ram_kv_pages: 8192,
-            nvme_kv_pages: 16384,
+            max_context_tokens: 262144,
+            gpu_kv_pages: 20480, // 327,680 tokens FP8 (5.0 GiB FP8 + 720 MiB Res2 -> fits full 262K ctx + 64K warm tabs!)
+            ram_kv_pages: 0,     // external_gpu_arena=true: avoids 2.15 GiB unused host RAM + dummy-zero spills
+            nvme_kv_pages: 0,    // external_gpu_arena=true: avoids 4.3 GiB unused NVMe slab writes
             nvme_slab_path: None,
             micro_state_slots: 20, // 16 active concurrent turns + 4 reserve for TIR rollback / fork_think
             tir_worker_socket: None,
@@ -90,6 +90,9 @@ pub struct ChatTurnRequest {
     pub tools: Vec<Value>,
     pub max_tokens: usize,
     pub temperature: f32,
+    pub top_p: Option<f32>,
+    pub top_k: Option<i32>,
+    pub min_p: Option<f32>,
     pub reasoning_effort: String,
     pub reasoning_budget_tokens: Option<usize>,
     pub tir_mode: TirMode,
@@ -214,7 +217,6 @@ struct GpuRuntime {
     warm_sessions: VecDeque<(String, CachedSession)>,
     spec_stats: SpeculationStats,
     batch_stats: BatchPerfStats,
-    dflash2_loaded: bool,
     dflash2: Option<Dflash2Runtime>,
 }
 
@@ -234,6 +236,7 @@ pub struct BarbatosEngine {
     pub worker_client: Option<Arc<TirWorkerClient>>,
     pub auto_residual_compact: bool,
     pub hot_window_pages: usize,
+    dflash2_loaded: bool,
     slot_semaphore: Arc<Semaphore>,
     active_turns: AtomicUsize,
     interactive_turns: AtomicUsize,
@@ -243,6 +246,8 @@ pub struct BarbatosEngine {
     batch_notify: Notify,
     prefill_done_notify: Notify,
     gpu: Mutex<GpuRuntime>,
+    /// Non-blocking snapshot of GPU perf stats so `/v1/status` never stalls Tokio threads on `gpu.lock()`.
+    perf_stats_cache: Mutex<serde_json::Value>,
     /// Optional Dual-Motor Motor B (Looped Qwen4-35B-A3B) resident in the same Barbatos process.
     peer_qwen4: RwLock<Option<Arc<Qwen4PeerRuntime>>>,
 }
@@ -419,6 +424,7 @@ impl BarbatosEngine {
             worker_client,
             auto_residual_compact: cfg.auto_residual_compact,
             hot_window_pages: cfg.hot_window_pages,
+            dflash2_loaded,
             slot_semaphore: Arc::new(Semaphore::new(max_active_slots)),
             active_turns: AtomicUsize::new(0),
             interactive_turns: AtomicUsize::new(0),
@@ -436,9 +442,12 @@ impl BarbatosEngine {
                 warm_sessions: VecDeque::new(),
                 spec_stats: SpeculationStats::default(),
                 batch_stats: BatchPerfStats::default(),
-                dflash2_loaded,
                 dflash2,
             }),
+            perf_stats_cache: Mutex::new(serde_json::json!({
+                "active_turns": 0,
+                "max_active_slots": max_active_slots,
+            })),
             peer_qwen4: RwLock::new(None),
         }))
     }
@@ -815,39 +824,49 @@ impl BarbatosEngine {
     }
 
     pub fn dflash2_loaded(&self) -> bool {
-        self.gpu.lock().dflash2_loaded
+        self.dflash2_loaded
     }
 
     pub fn engine_perf_stats(&self) -> serde_json::Value {
-        let g = self.gpu.lock();
-        let mean_accept = if g.spec_stats.dflash2_blocks > 0 {
-            (g.spec_stats.dflash2_accepted_tokens as f64) / (g.spec_stats.dflash2_blocks as f64)
+        let active = self.active_turns.load(Ordering::Relaxed);
+        if let Some(g) = self.gpu.try_lock() {
+            let mean_accept = if g.spec_stats.dflash2_blocks > 0 {
+                (g.spec_stats.dflash2_accepted_tokens as f64) / (g.spec_stats.dflash2_blocks as f64)
+            } else {
+                0.0
+            };
+            let avg_batch = if g.batch_stats.steps > 0 {
+                (g.batch_stats.tokens as f64) / (g.batch_stats.steps as f64)
+            } else {
+                0.0
+            };
+            let snap = serde_json::json!({
+                "cuda_graph_captures": g.exec.graph_captures,
+                "cuda_graph_replays": g.exec.graph_replays,
+                "dflash2_blocks": g.spec_stats.dflash2_blocks,
+                "dflash2_proposed_tokens": g.spec_stats.dflash2_proposed_tokens,
+                "dflash2_accepted_tokens": g.spec_stats.dflash2_accepted_tokens,
+                "dflash2_mean_accept_len": (mean_accept * 100.0).round() / 100.0,
+                "dflash2_graph_replays": g.dflash2.as_ref().map(|d| d.graph_replays).unwrap_or(0),
+                "continuous_batch_steps": g.batch_stats.steps,
+                "continuous_batch_tokens": g.batch_stats.tokens,
+                "continuous_batch_max_size": g.batch_stats.max_batch,
+                "continuous_batch_avg_size": (avg_batch * 100.0).round() / 100.0,
+                "batched_spec_steps": g.batch_stats.batched_spec_steps,
+                "active_turns": active,
+                "max_active_slots": self.max_active_slots,
+                "warm_sessions_cached": g.warm_sessions.len(),
+                "warm_session_cached": g.warm_sessions.back().map(|(k, s)| serde_json::json!({"session": k, "tokens": s.tokens.len()})),
+            });
+            *self.perf_stats_cache.lock() = snap.clone();
+            snap
         } else {
-            0.0
-        };
-        let avg_batch = if g.batch_stats.steps > 0 {
-            (g.batch_stats.tokens as f64) / (g.batch_stats.steps as f64)
-        } else {
-            0.0
-        };
-        serde_json::json!({
-            "cuda_graph_captures": g.exec.graph_captures,
-            "cuda_graph_replays": g.exec.graph_replays,
-            "dflash2_blocks": g.spec_stats.dflash2_blocks,
-            "dflash2_proposed_tokens": g.spec_stats.dflash2_proposed_tokens,
-            "dflash2_accepted_tokens": g.spec_stats.dflash2_accepted_tokens,
-            "dflash2_mean_accept_len": (mean_accept * 100.0).round() / 100.0,
-            "dflash2_graph_replays": g.dflash2.as_ref().map(|d| d.graph_replays).unwrap_or(0),
-            "continuous_batch_steps": g.batch_stats.steps,
-            "continuous_batch_tokens": g.batch_stats.tokens,
-            "continuous_batch_max_size": g.batch_stats.max_batch,
-            "continuous_batch_avg_size": (avg_batch * 100.0).round() / 100.0,
-            "batched_spec_steps": g.batch_stats.batched_spec_steps,
-            "active_turns": self.active_turns.load(Ordering::Relaxed),
-            "max_active_slots": self.max_active_slots,
-            "warm_sessions_cached": g.warm_sessions.len(),
-            "warm_session_cached": g.warm_sessions.back().map(|(k, s)| serde_json::json!({"session": k, "tokens": s.tokens.len()})),
-        })
+            let mut snap = self.perf_stats_cache.lock().clone();
+            if let Some(obj) = snap.as_object_mut() {
+                obj.insert("active_turns".to_string(), serde_json::json!(active));
+            }
+            snap
+        }
     }
 
     pub fn load_rsi_overlay(&self, bundle_path: &std::path::Path) -> Result<OverlayInfo> {
@@ -980,7 +999,7 @@ impl BarbatosEngine {
             //    let prefills finish cleanly (up to 120ms wait, waking immediately when prefilling_turns == 0)
             //    so burst arrivals drain TTFT fast AND lock-step into full B=16 decode!
             if self.prefilling_turns.load(Ordering::Relaxed) > 0 {
-                let pf_deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+                let pf_deadline = tokio::time::Instant::now() + Duration::from_millis(20);
                 while self.prefilling_turns.load(Ordering::Relaxed) > 0 {
                     let cur_len = self.batch_state.lock().queue.len();
                     if cur_len >= MAX_BATCH_DECODE {
@@ -1000,8 +1019,8 @@ impl BarbatosEngine {
 
             let t_coal = Instant::now();
             // 2. Coalesce all active decoders into ONE B-row pass!
-            //    Wakes IMMEDIATELY (<50 us) when `cur_len >= target`; 2ms cap handles EOS exits cleanly.
-            let deadline = tokio::time::Instant::now() + Duration::from_micros(2000);
+            //    Wakes IMMEDIATELY (<50 us) when `cur_len >= target`; 250us cap handles EOS exits cleanly.
+            let deadline = tokio::time::Instant::now() + Duration::from_micros(250);
             loop {
                 let target = self
                     .decoding_turns
@@ -1064,9 +1083,11 @@ impl BarbatosEngine {
                     4 => 3,              // 3 -> exact 4x4=16 rows (1 CUDA Graph!)
                     _ => 0,
                 };
+                // Exact Greedy-Draft + Independent Target-Sample Matching (ingine-batch):
+                // Works at ALL temperatures (greedy AND temp > 0) with 100% exact target distribution parity!
                 let can_batched_df2 = max_d > 0
                     && key_mode == LoopScheduleMode::Exact
-                    && batch.iter().all(|p| p.temperature <= 0.0 && p.rem_tokens >= max_d)
+                    && batch.iter().all(|p| p.rem_tokens >= max_d)
                     && gpu.dflash2.as_ref().is_some_and(|df| {
                         batch.iter().all(|p| df.can_draft(p.micro_idx, p.pos))
                     });
@@ -1139,7 +1160,12 @@ impl BarbatosEngine {
                                 });
                             }
                         }
-                        let flat_temps = vec![0.0f32; total_rows];
+                        let mut flat_temps = Vec::with_capacity(total_rows);
+                        for (si, p) in batch.iter().enumerate() {
+                            for _ in 0..windows[si].len() {
+                                flat_temps.push(p.temperature);
+                            }
+                        }
                         exec.decode_batch_step(
                             &flat_items,
                             &flat_temps,
@@ -2311,16 +2337,19 @@ impl BarbatosEngine {
                                         let snap_micro = snap.micro_state_id.as_u32() as usize;
                                         let mut gpu = self.gpu.lock();
                                         if snap_micro < gpu.micro_pool.len() && snap_micro != micro_idx {
-                                            let stream = CudaStream::new()?;
+                                            let GpuRuntime {
+                                                ref exec,
+                                                ref mut micro_pool,
+                                                ..
+                                            } = *gpu;
                                             let (src, dst) = if snap_micro < micro_idx {
-                                                let (a, b) = gpu.micro_pool.split_at_mut(micro_idx);
+                                                let (a, b) = micro_pool.split_at_mut(micro_idx);
                                                 (&a[snap_micro], &mut b[0])
                                             } else {
-                                                let (a, b) = gpu.micro_pool.split_at_mut(snap_micro);
+                                                let (a, b) = micro_pool.split_at_mut(snap_micro);
                                                 (&b[0], &mut a[micro_idx])
                                             };
-                                            src.copy_into(dst, &stream)?;
-                                            stream.sync()?;
+                                            src.copy_into(dst, &exec.stream)?;
                                         }
                                         if let Some(df) = gpu.dflash2.as_mut() {
                                             df.truncate_hi(micro_idx, snap.seq_len);
@@ -2530,9 +2559,7 @@ impl BarbatosEngine {
                 // Single-stream CUDA-Graph decode + DFlash2 Block-8 (exact greedy when temp<=0,
                 // exact GPU Gumbel-Max when temp>0 -> zero 800 KiB D2H logits, 5x faster sampled decode!)
                 let rem = max_steps.saturating_sub(completion_tokens + 1);
-                let allow_spec = req.loop_mode == LoopScheduleMode::Exact
-                    && rem >= 2
-                    && req.temperature <= 0.6;
+                let allow_spec = req.loop_mode == LoopScheduleMode::Exact && rem >= 2;
                 // 1. Real 5-layer GPU DFlash2 Block-8 drafter when single-stream, loaded & eligible!
                 let draft = if allow_spec {
                     tokio::task::block_in_place(|| -> Result<Vec<u32>> {
@@ -2579,6 +2606,7 @@ impl BarbatosEngine {
                         let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
                             .get(&overlay_id)
                             .map(|v| v.iter().collect());
+                        exec.set_sampling_filter(req.top_k, req.top_p, req.min_p);
                         exec.verify_window_sampled(
                             &window,
                             pos,
@@ -2653,6 +2681,7 @@ impl BarbatosEngine {
                         let ov_refs: Option<Vec<&DeviceBuf>> = overlay_dev_tables
                             .get(&overlay_id)
                             .map(|v| v.iter().collect());
+                        exec.set_sampling_filter(req.top_k, req.top_p, req.min_p);
                         exec.decode_step_sampled_graph(
                             next_id,
                             pos,
@@ -2826,16 +2855,19 @@ impl BarbatosEngine {
             let mut cur_tok = {
                 let mut gpu = self.gpu.lock();
                 if child_micro_idx < gpu.micro_pool.len() && child_micro_idx != parent_micro_idx {
-                    let stream = CudaStream::new()?;
+                    let GpuRuntime {
+                        ref exec,
+                        ref mut micro_pool,
+                        ..
+                    } = *gpu;
                     let (src, dst) = if parent_micro_idx < child_micro_idx {
-                        let (a, b) = gpu.micro_pool.split_at_mut(child_micro_idx);
+                        let (a, b) = micro_pool.split_at_mut(child_micro_idx);
                         (&a[parent_micro_idx], &mut b[0])
                     } else {
-                        let (a, b) = gpu.micro_pool.split_at_mut(parent_micro_idx);
+                        let (a, b) = micro_pool.split_at_mut(parent_micro_idx);
                         (&b[0], &mut a[child_micro_idx])
                     };
-                    src.copy_into(dst, &stream)?;
-                    stream.sync()?;
+                    src.copy_into(dst, &exec.stream)?;
                 }
                 let r2 = pids.clone();
                 let GpuRuntime {

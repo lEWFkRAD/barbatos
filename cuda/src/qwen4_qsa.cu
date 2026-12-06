@@ -48,6 +48,12 @@ __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
     return (float)v;
 }
 
+__device__ __forceinline__ __half2 fp8x2_e4m3_to_half2(uint16_t raw2) {
+    uint32_t out;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(raw2));
+    return *reinterpret_cast<const __half2*>(&out);
+}
+
 // Prepare Q + Gate (split [q(256) | gate(256)] per head), RMSNorm Q, apply NEOX partial RoPE (n_rot=64).
 // Grid: (rows * n_head), Block: 256
 __global__ void __launch_bounds__(256) qwen4_qsa_q_prep_kernel(
@@ -170,15 +176,17 @@ __global__ void __launch_bounds__(256) qwen4_qsa_kv_commit_kernel(
 }
 
 // QSA Indexer key compression + query prep:
-// Stores raw indexer keys `idx_k_raw[max_ctx, 128]`, and for every completed 4-token block `b`
-// computes mean(raw_k[4b..4b+3]) -> RMSNorm(idx_k_norm) -> NEOX RoPE at position `4*b` -> `idx_k_blocks[b, 128]`.
+// Stores raw indexer keys in a 32-token ring `idx_k_raw[32, 128]` (safe across 8-token DFlash2
+// rollbacks while saving >2.25 GiB/slot vs `[max_ctx, 128]`), and for every completed 4-token
+// block `b` computes mean(raw_k[rb..rb+3]) -> RMSNorm(idx_k_norm) -> NEOX RoPE at `4*b` -> `idx_k_blocks[b, 128]`.
+static constexpr int QSA_IDX_RAW_RING = 32;
 __global__ void __launch_bounds__(128) qwen4_qsa_indexer_prep_kernel(
     const float* __restrict__ idx_q_in,     // [rows, 4 * 128]
     const float* __restrict__ idx_k_in,     // [rows, 128]
     const float* __restrict__ idx_q_norm,   // [128] (+1 folded)
     const float* __restrict__ idx_k_norm,   // [128] (+1 folded)
     float* __restrict__ idx_q_out,          // [rows, 4 * 128]
-    float* __restrict__ idx_k_raw_cache,    // [max_ctx, 128]
+    float* __restrict__ idx_k_raw_cache,    // [32, 128] ring
     uint8_t* __restrict__ idx_k_blk_cache,  // [max_ctx/4, 128] FP8 E4M3
     int32_t pos_start,
     const int32_t* __restrict__ pos_dev,
@@ -226,21 +234,22 @@ __global__ void __launch_bounds__(128) qwen4_qsa_indexer_prep_kernel(
         return;
     }
 
-    // Last block: append raw keys and compress any newly completed 4-token blocks
+    // Last block: append raw keys into 32-token ring and compress any newly completed 4-token blocks
     for (int r = 0; r < rows; ++r) {
         const int pos = pos_base + r;
         if (pos < max_ctx) {
-            idx_k_raw_cache[(size_t)pos * 128 + d] = idx_k_in[(size_t)r * 128 + d];
+            idx_k_raw_cache[(size_t)(pos & (QSA_IDX_RAW_RING - 1)) * 128 + d] = idx_k_in[(size_t)r * 128 + d];
         }
         __syncthreads();
         if ((pos & 3) == 3 && pos < max_ctx) {
             const int b = pos >> 2;
             const int p0 = b << 2;
+            const int rb = p0 & (QSA_IDX_RAW_RING - 1);
             const float mean_k = 0.25f * (
-                idx_k_raw_cache[(size_t)(p0 + 0) * 128 + d] +
-                idx_k_raw_cache[(size_t)(p0 + 1) * 128 + d] +
-                idx_k_raw_cache[(size_t)(p0 + 2) * 128 + d] +
-                idx_k_raw_cache[(size_t)(p0 + 3) * 128 + d]);
+                idx_k_raw_cache[(size_t)(rb + 0) * 128 + d] +
+                idx_k_raw_cache[(size_t)(rb + 1) * 128 + d] +
+                idx_k_raw_cache[(size_t)(rb + 2) * 128 + d] +
+                idx_k_raw_cache[(size_t)(rb + 3) * 128 + d]);
             float sq = warp_sum_qsa(mean_k * mean_k);
             if (lane == 0) s_red[warp] = sq;
             __syncthreads();
@@ -741,14 +750,15 @@ __global__ void __launch_bounds__(256) qwen4_qsa_attn_gate_gqa8_kernel(
 // ============================================================================
 // Blackwell FlashDecoding Split-KV GQA-8 + Parallel 1-Pass Sparse QSA Indexer
 // Launches 64 CTAs (2 KV heads x 32 KV splits) instead of 2 CTAs on rows=1!
-// Scratch layout (caller provides >= 1 MiB device buffer):
-//   [0 .. 512 KiB)   : float   part_o[32 * 16 * 256]
-//   [512 .. 516 KiB) : float   part_m[32 * 16] + float part_l[32 * 16]
-//   [516 .. 520 KiB) : int32_t sel_blocks[512] + int32_t sel_cnt[1]
-//   [520 .. 776 KiB) : float   idx_scores[65536] (supports up to 262K ctx!)
+// Scratch layout (caller provides >= 1.5 MiB per row device buffer):
+//   [0 .. 512 KiB)    : float   part_o[32 * 16 * 256]
+//   [512 .. 516 KiB)  : float   part_m[32 * 16] + float part_l[32 * 16]
+//   [516 .. 520 KiB)  : int32_t sel_blocks[512] + int32_t sel_cnt[1]
+//   [520 .. 1032 KiB) : float   idx_scores[131072] (supports up to 524K ctx!)
 // ============================================================================
 static constexpr int QSA_SPLIT_K = 32;
-static constexpr size_t QSA_ROW_SCRATCH  = 1024u * 1024u; // 1 MiB per row (supports rows <= 8 with 8 MiB buffer)
+static constexpr int QSA_MAX_IDX_BLOCKS = 131072; // 524,288 tokens (512K ctx)
+static constexpr size_t QSA_ROW_SCRATCH  = 1536u * 1024u; // 1.5 MiB per row (supports rows <= 8 with 12 MiB buffer)
 static constexpr size_t QSA_OFF_PART_M   = (size_t)QSA_SPLIT_K * 16 * 256 * sizeof(float); // 524288
 static constexpr size_t QSA_OFF_PART_L   = QSA_OFF_PART_M + (size_t)QSA_SPLIT_K * 16 * sizeof(float);
 static constexpr size_t QSA_OFF_SEL_BLK  = QSA_OFF_PART_L + (size_t)QSA_SPLIT_K * 16 * sizeof(float);
@@ -773,7 +783,7 @@ __global__ void __launch_bounds__(256) qwen4_qsa_sparse_score_1row_kernel(
         return;
     }
     const int local_start = ((seq_len - (budget / 2)) & ~3);
-    const int n_blocks = min(local_start >> 2, 65536);
+    const int n_blocks = min(local_start >> 2, QSA_MAX_IDX_BLOCKS);
     float* idx_scores = reinterpret_cast<float*>(scratch_base + (size_t)r * QSA_ROW_SCRATCH + QSA_OFF_IDX_SCR);
     const float* idx_q_r = idx_q + (size_t)r * 512;
 
@@ -793,18 +803,15 @@ __global__ void __launch_bounds__(256) qwen4_qsa_sparse_score_1row_kernel(
     __syncthreads();
 
     for (int b = g_warp; b < n_blocks; b += n_warps) {
-        const uint8_t* bk = idx_k_blk + (size_t)b * 128;
-        const float k0 = fp8_e4m3_to_f32(bk[lane]);
-        const float k1 = fp8_e4m3_to_f32(bk[lane + 32]);
-        const float k2 = fp8_e4m3_to_f32(bk[lane + 64]);
-        const float k3 = fp8_e4m3_to_f32(bk[lane + 96]);
+        const uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(idx_k_blk + (size_t)b * 128) + lane);
+        const float2 kf0 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(k4 & 0xffffu)));
+        const float2 kf1 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(k4 >> 16)));
+        const int c4 = lane << 2;
         float sc = 0.0f;
 #pragma unroll
         for (int ih = 0; ih < 4; ++ih) {
-            const float d0 = s_idx_q[ih][lane] * k0
-                           + s_idx_q[ih][lane + 32] * k1
-                           + s_idx_q[ih][lane + 64] * k2
-                           + s_idx_q[ih][lane + 96] * k3;
+            const float4 qv = *reinterpret_cast<const float4*>(&s_idx_q[ih][c4]);
+            const float d0 = fmaf(qv.x, kf0.x, fmaf(qv.y, kf0.y, fmaf(qv.z, kf1.x, qv.w * kf1.y)));
             sc += fmaxf(warp_sum_qsa(d0), 0.0f);
         }
         if (lane == 0) {
@@ -835,7 +842,7 @@ __global__ void __launch_bounds__(256) qwen4_qsa_sparse_select_1row_kernel(
     int32_t* sel_blocks = reinterpret_cast<int32_t*>(rbase + QSA_OFF_SEL_BLK);
     int32_t* sel_cnt_out = reinterpret_cast<int32_t*>(rbase + QSA_OFF_SEL_CNT);
     const int local_start = ((seq_len - (budget / 2)) & ~3);
-    const int n_blocks = min(local_start >> 2, 65536);
+    const int n_blocks = min(local_start >> 2, QSA_MAX_IDX_BLOCKS);
     const int keep_blocks = min((budget / 2) >> 2, 512);
 
     const int tid = threadIdx.x;
@@ -846,12 +853,14 @@ __global__ void __launch_bounds__(256) qwen4_qsa_sparse_select_1row_kernel(
     __shared__ float s_wmax[8];
     __shared__ int s_hist[64];
     __shared__ int s_sel_cnt;
+    __shared__ int s_tie_cnt;
+    __shared__ int s_cut_bin;
+    __shared__ int s_tie_budget;
     __shared__ float s_bmin;
     __shared__ float s_inv_span;
-    __shared__ float s_thresh;
 
     if (tid < 64) s_hist[tid] = 0;
-    if (tid == 0) s_sel_cnt = 0;
+    if (tid == 0) { s_sel_cnt = 0; s_tie_cnt = 0; }
 
     float tmin = INFINITY, tmax = -INFINITY;
     for (int b = tid; b < n_blocks; b += 256) {
@@ -892,22 +901,35 @@ __global__ void __launch_bounds__(256) qwen4_qsa_sparse_select_1row_kernel(
         int acc = 0;
         int cut_bin = 0;
         for (int bin = 63; bin >= 0; --bin) {
-            acc += s_hist[bin];
-            if (acc >= keep_blocks) {
+            if (acc + s_hist[bin] >= keep_blocks) {
                 cut_bin = bin;
                 break;
             }
+            acc += s_hist[bin];
         }
-        s_thresh = (inv_span > 0.0f) ? (b_min + ((float)cut_bin / inv_span)) : b_min;
+        s_cut_bin = cut_bin;
+        s_tie_budget = max(0, keep_blocks - acc);
     }
     __syncthreads();
-    const float thresh = s_thresh;
+    const int cut_bin = s_cut_bin;
+    const int tie_budget = s_tie_budget;
 
+    // Needle-preserving 2-tier selection: ALL strictly > cut_bin blocks guaranteed; ties capped at tie_budget!
     for (int b = tid; b < n_blocks; b += 256) {
-        if (idx_scores[b] >= thresh) {
+        int bin = (int)((idx_scores[b] - b_min) * inv_span);
+        bin = max(0, min(63, bin));
+        if (bin > cut_bin) {
             const int idx = atomicAdd(&s_sel_cnt, 1);
             if (idx < keep_blocks) {
                 sel_blocks[idx] = b;
+            }
+        } else if (bin == cut_bin && tie_budget > 0) {
+            const int ti = atomicAdd(&s_tie_cnt, 1);
+            if (ti < tie_budget) {
+                const int idx = atomicAdd(&s_sel_cnt, 1);
+                if (idx < keep_blocks) {
+                    sel_blocks[idx] = b;
+                }
             }
         }
     }
@@ -993,10 +1015,18 @@ __global__ void __launch_bounds__(256) qwen4_qsa_decode_splitk_gqa8_kernel(
             t0 = local_start + ((ti - n_sel) << 2);
             n_t = min(4, pos - t0 + 1);
         }
-        for (int u = 0; u < n_t; ++u) {
-            const size_t kv_base = ((size_t)(t0 + u) * n_head_kv + hk) * 256;
-            s_k[u][tid] = fp8_e4m3_to_f32(__ldg(&k_cache[kv_base + tid]));
-            s_v[u][tid] = fp8_e4m3_to_f32(__ldg(&v_cache[kv_base + tid]));
+        const int ld_u = tid >> 6;        // 0..3 (4 tokens loaded in parallel!)
+        const int ld_c = (tid & 63) << 2; // 0..252 step 4 (4 FP8 bytes = uint32_t)
+        if (ld_u < n_t) {
+            const size_t kv_base = ((size_t)(t0 + ld_u) * n_head_kv + hk) * 256 + ld_c;
+            const uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(k_cache + kv_base));
+            const uint32_t v4 = __ldg(reinterpret_cast<const uint32_t*>(v_cache + kv_base));
+            const float2 kf0 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(k4 & 0xffffu)));
+            const float2 kf1 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(k4 >> 16)));
+            const float2 vf0 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(v4 & 0xffffu)));
+            const float2 vf1 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(v4 >> 16)));
+            *reinterpret_cast<float4*>(&s_k[ld_u][ld_c]) = make_float4(kf0.x, kf0.y, kf1.x, kf1.y);
+            *reinterpret_cast<float4*>(&s_v[ld_u][ld_c]) = make_float4(vf0.x, vf0.y, vf1.x, vf1.y);
         }
         __syncthreads();
         for (int u = 0; u < n_t; ++u) {
@@ -1168,19 +1198,20 @@ __global__ void __launch_bounds__(256) qwen4_qsa_prep_all_1row_kernel(
         return;
     }
 
-    // ibid == 4: raw key append + 4-token block compression when (pos & 3) == 3
+    // ibid == 4: raw key append into 32-token ring + 4-token block compression when (pos & 3) == 3
     if (pos < max_ctx && d < 128) {
-        idx_k_raw_cache[(size_t)pos * 128 + d] = idx_k_in[d];
+        idx_k_raw_cache[(size_t)(pos & (QSA_IDX_RAW_RING - 1)) * 128 + d] = idx_k_in[d];
     }
     __syncthreads();
     if ((pos & 3) == 3 && pos < max_ctx) {
         const int b = pos >> 2;
         const int p0 = b << 2;
+        const int rb = p0 & (QSA_IDX_RAW_RING - 1);
         const float mean_k = (d < 128) ? (0.25f * (
-            idx_k_raw_cache[(size_t)(p0 + 0) * 128 + d] +
-            idx_k_raw_cache[(size_t)(p0 + 1) * 128 + d] +
-            idx_k_raw_cache[(size_t)(p0 + 2) * 128 + d] +
-            idx_k_raw_cache[(size_t)(p0 + 3) * 128 + d])) : 0.0f;
+            idx_k_raw_cache[(size_t)(rb + 0) * 128 + d] +
+            idx_k_raw_cache[(size_t)(rb + 1) * 128 + d] +
+            idx_k_raw_cache[(size_t)(rb + 2) * 128 + d] +
+            idx_k_raw_cache[(size_t)(rb + 3) * 128 + d])) : 0.0f;
         float sq = warp_sum_qsa(mean_k * mean_k);
         if (lane == 0) s_red[warp] = sq;
         __syncthreads();
@@ -1351,17 +1382,23 @@ __global__ void __launch_bounds__(128, 3) qwen4_qsa_prefill_exact_mma_kernel(
 
     for (int t0 = 0; t0 <= max_pos; t0 += 16) {
         const int n_k = min(16, max_pos - t0 + 1);
-        // Load 16 KV rows x 256 FP8 -> FP16 in SMEM!
-        for (int idx = tid; idx < 16 * 256; idx += 128) {
-            const int ki = idx >> 8;
-            const int d = idx & 255;
+        // Load 16 KV rows x 256 FP8 -> FP16 in SMEM via hardware cvt.rn.f16x2.e4m3x2 (4 bytes/load)!
+        for (int idx = tid; idx < 16 * 64; idx += 128) {
+            const int ki = idx >> 6;
+            const int d4 = (idx & 63) << 2;
             if (ki < n_k) {
-                const size_t kv_base = ((size_t)(t0 + ki) * n_head_kv + hk) * 256;
-                s_k[ki][d] = __float2half(fp8_e4m3_to_f32(__ldg(&k_cache[kv_base + d])));
-                s_v[ki][d] = __float2half(fp8_e4m3_to_f32(__ldg(&v_cache[kv_base + d])));
+                const size_t kv_base = ((size_t)(t0 + ki) * n_head_kv + hk) * 256 + d4;
+                const uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(&k_cache[kv_base]));
+                const uint32_t v4 = __ldg(reinterpret_cast<const uint32_t*>(&v_cache[kv_base]));
+                *reinterpret_cast<__half2*>(&s_k[ki][d4    ]) = fp8x2_e4m3_to_half2((uint16_t)(k4 & 0xffffu));
+                *reinterpret_cast<__half2*>(&s_k[ki][d4 + 2]) = fp8x2_e4m3_to_half2((uint16_t)(k4 >> 16));
+                *reinterpret_cast<__half2*>(&s_v[ki][d4    ]) = fp8x2_e4m3_to_half2((uint16_t)(v4 & 0xffffu));
+                *reinterpret_cast<__half2*>(&s_v[ki][d4 + 2]) = fp8x2_e4m3_to_half2((uint16_t)(v4 >> 16));
             } else {
-                s_k[ki][d] = __float2half(0.0f);
-                s_v[ki][d] = __float2half(0.0f);
+                *reinterpret_cast<uint32_t*>(&s_k[ki][d4    ]) = 0u;
+                *reinterpret_cast<uint32_t*>(&s_k[ki][d4 + 2]) = 0u;
+                *reinterpret_cast<uint32_t*>(&s_v[ki][d4    ]) = 0u;
+                *reinterpret_cast<uint32_t*>(&s_v[ki][d4 + 2]) = 0u;
             }
         }
         __syncthreads();
@@ -1468,6 +1505,722 @@ __global__ void __launch_bounds__(128, 3) qwen4_qsa_prefill_exact_mma_kernel(
 }
 
 }  // namespace
+
+// ============================================================================
+// Blackwell FP16 Tensor Core Sparse QSA Prefill Indexer (BQ=16, BK=16, 32x less idx_k_blk HBM!)
+// + Dedicated 8 KiB-SMEM Max-Occupancy Sparse GQA-8 Attention Kernel (for rows > 8, seq_len > budget).
+// Uses `split_scratch` (`>= 4.1 MiB`, caller already provides 12 MiB):
+//   [0 .. 4 MiB)           : int32_t sel_blocks[2048][512]
+//   [4 MiB .. 4 MiB + 8KB) : int32_t sel_cnt[2048]
+// ============================================================================
+static constexpr size_t QSA_PREFILL_OFF_SEL_CNT = 2048u * 512u * sizeof(int32_t); // 4 MiB
+
+__global__ void __launch_bounds__(128, 3) qwen4_qsa_prefill_indexer_mma_kernel(
+    const float* __restrict__ idx_q,        // [rows, 4 * 128]
+    const uint8_t* __restrict__ idx_k_blk,  // [max_ctx/4, 128] FP8 E4M3
+    int32_t* __restrict__ sel_blocks_out,   // [rows, 512]
+    int32_t* __restrict__ sel_cnt_out,      // [rows]
+    int32_t rows,
+    int32_t pos_start,
+    int32_t budget
+) {
+    const int r0 = blockIdx.x * 16;
+    if (r0 >= rows) return;
+    const int n_q = min(16, rows - r0);
+    const int keep_blocks = min((budget / 2) >> 2, 512);
+
+    const int tid = threadIdx.x; // 0..127
+    const int warp = tid >> 5;   // 0..3 -> owns indexer head ih = warp
+    const int lane = tid & 31;   // 0..31
+    const int grp = lane >> 2;   // 0..7
+    const int t4 = lane & 3;     // 0..3
+
+    __shared__ __half s_idx_q[4][16][136]; // 17,408 B
+    __shared__ __half s_idx_k[16][136];    //  4,352 B
+    __shared__ float s_head_sc[4][16][16]; //  4,096 B
+    __shared__ int s_hist[16][64];         //  4,096 B
+    __shared__ int s_nblk[16];
+    __shared__ float s_min[16];
+    __shared__ float s_max[16];
+    __shared__ float s_inv_span[16];
+    __shared__ float s_thresh[16];
+    __shared__ float s_thresh_strict[16];
+    __shared__ int s_tie_budget[16];
+    __shared__ int s_tie_cnt[16];
+    __shared__ int s_cnt[16];
+
+    int max_n_blocks = 0;
+    if (tid < 16) {
+        int nb = 0;
+        if (tid < n_q) {
+            const int seq_len = pos_start + r0 + tid + 1;
+            if (seq_len > budget) {
+                const int local_start = ((seq_len - (budget / 2)) & ~3);
+                nb = local_start >> 2;
+            }
+        }
+        s_nblk[tid] = nb;
+        s_min[tid] = INFINITY;
+        s_max[tid] = -INFINITY;
+        s_cnt[tid] = 0;
+        s_tie_cnt[tid] = 0;
+    }
+    for (int i = tid; i < 16 * 64; i += 128) {
+        s_hist[i >> 6][i & 63] = 0;
+    }
+    __syncthreads();
+    for (int q = 0; q < 16; ++q) {
+        max_n_blocks = max(max_n_blocks, s_nblk[q]);
+    }
+
+    // Fast path: all rows in this 16-row tile are exact (<= budget) or have <= keep_blocks blocks!
+    if (max_n_blocks == 0) {
+        if (tid < n_q) sel_cnt_out[r0 + tid] = 0;
+        return;
+    }
+    if (max_n_blocks <= keep_blocks) {
+        for (int qi = 0; qi < n_q; ++qi) {
+            const int nb = s_nblk[qi];
+            int32_t* dst = sel_blocks_out + (size_t)(r0 + qi) * 512;
+            for (int b = tid; b < nb; b += 128) {
+                dst[b] = b;
+            }
+        }
+        if (tid < n_q) sel_cnt_out[r0 + tid] = s_nblk[tid];
+        return;
+    }
+
+    // Load 4 heads x 16 query rows x 128 dims into FP16 SMEM ONCE!
+    for (int idx = tid; idx < 4 * 16 * 128; idx += 128) {
+        const int ih = idx >> 11;
+        const int rem = idx & 2047;
+        const int qi = rem >> 7;
+        const int d = rem & 127;
+        float v = 0.0f;
+        if (qi < n_q) {
+            v = idx_q[((size_t)(r0 + qi) * 4 + ih) * 128 + d];
+        }
+        s_idx_q[ih][qi][d] = __float2half(v);
+    }
+    __syncthreads();
+
+    auto score_tile_16 = [&](int b0) {
+        const int n_b = min(16, max_n_blocks - b0);
+        for (int idx = tid; idx < 16 * 32; idx += 128) {
+            const int bi = idx >> 5;
+            const int d4 = (idx & 31) << 2;
+            if (bi < n_b) {
+                const uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(&idx_k_blk[(size_t)(b0 + bi) * 128 + d4]));
+                *reinterpret_cast<__half2*>(&s_idx_k[bi][d4    ]) = fp8x2_e4m3_to_half2((uint16_t)(k4 & 0xffffu));
+                *reinterpret_cast<__half2*>(&s_idx_k[bi][d4 + 2]) = fp8x2_e4m3_to_half2((uint16_t)(k4 >> 16));
+            } else {
+                *reinterpret_cast<uint32_t*>(&s_idx_k[bi][d4    ]) = 0u;
+                *reinterpret_cast<uint32_t*>(&s_idx_k[bi][d4 + 2]) = 0u;
+            }
+        }
+        __syncthreads();
+
+        float sc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float sc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int ks = 0; ks < 128; ks += 16) {
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_idx_q[warp][grp    ][ks + t4 * 2    ]);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_idx_q[warp][grp + 8][ks + t4 * 2    ]);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_idx_q[warp][grp    ][ks + t4 * 2 + 8]);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_idx_q[warp][grp + 8][ks + t4 * 2 + 8]);
+            const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&s_idx_k[grp    ][ks + t4 * 2    ]);
+            const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&s_idx_k[grp    ][ks + t4 * 2 + 8]);
+            qsa_mma_m16n8k16_f16(sc0[0], sc0[1], sc0[2], sc0[3], a0, a1, a2, a3, b00, b01);
+            const uint32_t b10 = *reinterpret_cast<const uint32_t*>(&s_idx_k[grp + 8][ks + t4 * 2    ]);
+            const uint32_t b11 = *reinterpret_cast<const uint32_t*>(&s_idx_k[grp + 8][ks + t4 * 2 + 8]);
+            qsa_mma_m16n8k16_f16(sc1[0], sc1[1], sc1[2], sc1[3], a0, a1, a2, a3, b10, b11);
+        }
+        s_head_sc[warp][grp    ][t4 * 2    ] = fmaxf(sc0[0], 0.0f);
+        s_head_sc[warp][grp    ][t4 * 2 + 1] = fmaxf(sc0[1], 0.0f);
+        s_head_sc[warp][grp + 8][t4 * 2    ] = fmaxf(sc0[2], 0.0f);
+        s_head_sc[warp][grp + 8][t4 * 2 + 1] = fmaxf(sc0[3], 0.0f);
+        s_head_sc[warp][grp    ][8 + t4 * 2    ] = fmaxf(sc1[0], 0.0f);
+        s_head_sc[warp][grp    ][8 + t4 * 2 + 1] = fmaxf(sc1[1], 0.0f);
+        s_head_sc[warp][grp + 8][8 + t4 * 2    ] = fmaxf(sc1[2], 0.0f);
+        s_head_sc[warp][grp + 8][8 + t4 * 2 + 1] = fmaxf(sc1[3], 0.0f);
+        __syncthreads();
+    };
+
+    // 8 threads per query row (`qi = tid >> 3`, `t8 = tid & 7`), each handles `bi = t8` and `bi = t8 + 8`!
+    const int qi_own = tid >> 3; // 0..15
+    const int t8 = tid & 7;      // 0..7
+    const int my_nb = s_nblk[qi_own];
+
+    // Pass A: min/max across all blocks (zero atomics — 3-step 8-lane butterfly reduction!)
+    float lmin = INFINITY;
+    float lmax = -INFINITY;
+    for (int b0 = 0; b0 < max_n_blocks; b0 += 16) {
+        score_tile_16(b0);
+        for (int step = 0; step < 2; ++step) {
+            const int bi = t8 + step * 8;
+            if (b0 + bi < my_nb) {
+                const float sc = s_head_sc[0][qi_own][bi] + s_head_sc[1][qi_own][bi]
+                               + s_head_sc[2][qi_own][bi] + s_head_sc[3][qi_own][bi];
+                lmin = fminf(lmin, sc);
+                lmax = fmaxf(lmax, sc);
+            }
+        }
+        __syncthreads();
+    }
+    lmin = fminf(lmin, __shfl_xor_sync(0xffffffff, lmin, 4));
+    lmin = fminf(lmin, __shfl_xor_sync(0xffffffff, lmin, 2));
+    lmin = fminf(lmin, __shfl_xor_sync(0xffffffff, lmin, 1));
+    lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffff, lmax, 4));
+    lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffff, lmax, 2));
+    lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffff, lmax, 1));
+    if (t8 == 0) {
+        s_min[qi_own] = (my_nb > 0) ? lmin : 0.0f;
+        s_max[qi_own] = (my_nb > 0) ? lmax : 0.0f;
+        s_inv_span[qi_own] = (my_nb > 0 && lmax > lmin + 1e-6f) ? (63.0f / (lmax - lmin)) : 0.0f;
+    }
+    __syncthreads();
+    const float my_min = s_min[qi_own];
+    const float my_inv = s_inv_span[qi_own];
+
+    // Pass B: 64-bin quantile histogram per query row
+    for (int b0 = 0; b0 < max_n_blocks; b0 += 16) {
+        score_tile_16(b0);
+        for (int step = 0; step < 2; ++step) {
+            const int bi = t8 + step * 8;
+            if (b0 + bi < my_nb) {
+                const float sc = s_head_sc[0][qi_own][bi] + s_head_sc[1][qi_own][bi]
+                               + s_head_sc[2][qi_own][bi] + s_head_sc[3][qi_own][bi];
+                int bin = (int)((sc - my_min) * my_inv);
+                bin = max(0, min(63, bin));
+                atomicAdd(&s_hist[qi_own][bin], 1);
+            }
+        }
+        __syncthreads();
+    }
+    if (tid < 16) {
+        int acc = 0;
+        int above_cnt = 0;
+        int cut_bin = 0;
+        for (int bin = 63; bin >= 0; --bin) {
+            if (acc + s_hist[tid][bin] >= keep_blocks) {
+                above_cnt = acc;
+                cut_bin = bin;
+                break;
+            }
+            acc += s_hist[tid][bin];
+        }
+        if (s_inv_span[tid] > 0.0f) {
+            s_thresh[tid] = s_min[tid] + ((float)cut_bin / s_inv_span[tid]);
+            s_thresh_strict[tid] = s_min[tid] + ((float)(cut_bin + 1) / s_inv_span[tid]);
+        } else {
+            s_thresh[tid] = s_min[tid];
+            s_thresh_strict[tid] = INFINITY;
+        }
+        s_tie_budget[tid] = max(0, keep_blocks - above_cnt);
+    }
+    __syncthreads();
+    const float my_thresh = s_thresh[qi_own];
+    const float my_strict = s_thresh_strict[qi_own];
+    const int my_tie_budget = s_tie_budget[qi_own];
+    int32_t* my_sel_out = sel_blocks_out + (size_t)(r0 + qi_own) * 512;
+
+    // Pass C: strictly keep ALL blocks above `cut_bin` (never dropping late-context needles!),
+    // then fill only the exact `tie_budget` remaining slots from `cut_bin`.
+    for (int b0 = 0; b0 < max_n_blocks; b0 += 16) {
+        score_tile_16(b0);
+        for (int step = 0; step < 2; ++step) {
+            const int bi = t8 + step * 8;
+            if (b0 + bi < my_nb) {
+                const float sc = s_head_sc[0][qi_own][bi] + s_head_sc[1][qi_own][bi]
+                               + s_head_sc[2][qi_own][bi] + s_head_sc[3][qi_own][bi];
+                bool take = false;
+                if (sc >= my_strict) {
+                    take = true;
+                } else if (sc >= my_thresh) {
+                    take = (atomicAdd(&s_tie_cnt[qi_own], 1) < my_tie_budget);
+                }
+                if (take) {
+                    const int idx = atomicAdd(&s_cnt[qi_own], 1);
+                    if (idx < keep_blocks) {
+                        my_sel_out[idx] = b0 + bi;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (tid < n_q) {
+        sel_cnt_out[r0 + tid] = min(s_cnt[tid], keep_blocks);
+    }
+}
+
+// Kernel 1a (1-Pass Split-B Exact FP16-Radix Prefill Indexer):
+// Computes the 4-head FP16 Tensor Core indexer matmul ONCE (3x less compute & HBM than 3-pass!) across
+// `dim3(wave_q_tiles, split_b)` (~192 CTAs -> 100% SM saturation!), writes exact 16-bit FP16 scores (`uint16_t`),
+// and accumulates coarse 256-bin histograms (`hb >> 7`) into `g_hist[wave_rows, 256]`.
+__global__ void __launch_bounds__(128, 2) qwen4_qsa_prefill_score_hist_mma_kernel(
+    const float* __restrict__ idx_q,        // [rows, 4 * 128]
+    const uint8_t* __restrict__ idx_k_blk,  // [max_ctx/4, 128] FP8
+    uint16_t* __restrict__ score_u16_buf,   // [wave_rows, max_n_blocks]
+    int32_t* __restrict__ g_hist,           // [wave_rows, 256] (pre-zeroed)
+    int32_t wave_r0,
+    int32_t wave_rows,
+    int32_t pos_start,
+    int32_t budget,
+    int32_t max_n_blocks
+) {
+    const int r_loc0 = blockIdx.x * 16;
+    const int r0 = wave_r0 + r_loc0;
+    const int n_q = min(16, wave_rows - r_loc0);
+    if (n_q <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = lane >> 2;
+    const int t4 = lane & 3;
+
+    const int total_tiles = (max_n_blocks + 15) >> 4;
+    const int sp = blockIdx.y;
+    const int n_sp = gridDim.y;
+    const int t_lo = (total_tiles * sp) / n_sp;
+    const int t_hi = (total_tiles * (sp + 1)) / n_sp;
+    if (t_lo >= t_hi) return;
+
+    __shared__ __half s_idx_q[4][16][128];
+    __shared__ __half s_idx_k[16][128];
+    __shared__ float s_head_sc[4][16][16];
+    __shared__ int32_t s_hist[16][256];
+    __shared__ int32_t s_nblk[16];
+
+    for (int idx = tid; idx < 16 * 256; idx += 128) {
+        s_hist[idx >> 8][idx & 255] = 0;
+    }
+    if (tid < 16) {
+        if (tid < n_q) {
+            const int32_t sl = pos_start + r0 + tid + 1;
+            const int32_t local_start = ((sl - (budget / 2)) & ~3);
+            s_nblk[tid] = (sl > budget) ? max(0, local_start >> 2) : 0;
+        } else {
+            s_nblk[tid] = 0;
+        }
+    }
+    for (int idx = tid; idx < 4 * 16 * 128; idx += 128) {
+        const int ih = idx >> 11;
+        const int rem = idx & 2047;
+        const int qi = rem >> 7;
+        const int d = rem & 127;
+        float v = (qi < n_q) ? idx_q[((size_t)(r0 + qi) * 4 + ih) * 128 + d] : 0.0f;
+        s_idx_q[ih][qi][d] = __float2half(v);
+    }
+    __syncthreads();
+
+    const int qi_own = tid >> 3;
+    const int t8 = tid & 7;
+    const int my_nb = s_nblk[qi_own];
+    uint16_t* my_scores = score_u16_buf + (size_t)(r_loc0 + qi_own) * max_n_blocks;
+
+    for (int tb = t_lo; tb < t_hi; ++tb) {
+        const int b0 = tb * 16;
+        const int n_b = min(16, max_n_blocks - b0);
+        for (int idx = tid; idx < 16 * 32; idx += 128) {
+            const int bi = idx >> 5;
+            const int d4 = (idx & 31) << 2;
+            if (bi < n_b) {
+                const uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(&idx_k_blk[(size_t)(b0 + bi) * 128 + d4]));
+                *reinterpret_cast<__half2*>(&s_idx_k[bi][d4    ]) = fp8x2_e4m3_to_half2((uint16_t)(k4 & 0xffffu));
+                *reinterpret_cast<__half2*>(&s_idx_k[bi][d4 + 2]) = fp8x2_e4m3_to_half2((uint16_t)(k4 >> 16));
+            } else {
+                *reinterpret_cast<uint32_t*>(&s_idx_k[bi][d4    ]) = 0u;
+                *reinterpret_cast<uint32_t*>(&s_idx_k[bi][d4 + 2]) = 0u;
+            }
+        }
+        __syncthreads();
+
+        float sc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float sc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int ks = 0; ks < 128; ks += 16) {
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_idx_q[warp][grp    ][ks + t4 * 2    ]);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_idx_q[warp][grp + 8][ks + t4 * 2    ]);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_idx_q[warp][grp    ][ks + t4 * 2 + 8]);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_idx_q[warp][grp + 8][ks + t4 * 2 + 8]);
+            const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&s_idx_k[grp    ][ks + t4 * 2    ]);
+            const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&s_idx_k[grp    ][ks + t4 * 2 + 8]);
+            qsa_mma_m16n8k16_f16(sc0[0], sc0[1], sc0[2], sc0[3], a0, a1, a2, a3, b00, b01);
+            const uint32_t b10 = *reinterpret_cast<const uint32_t*>(&s_idx_k[grp + 8][ks + t4 * 2    ]);
+            const uint32_t b11 = *reinterpret_cast<const uint32_t*>(&s_idx_k[grp + 8][ks + t4 * 2 + 8]);
+            qsa_mma_m16n8k16_f16(sc1[0], sc1[1], sc1[2], sc1[3], a0, a1, a2, a3, b10, b11);
+        }
+        s_head_sc[warp][grp    ][t4 * 2    ] = fmaxf(sc0[0], 0.0f);
+        s_head_sc[warp][grp    ][t4 * 2 + 1] = fmaxf(sc0[1], 0.0f);
+        s_head_sc[warp][grp + 8][t4 * 2    ] = fmaxf(sc0[2], 0.0f);
+        s_head_sc[warp][grp + 8][t4 * 2 + 1] = fmaxf(sc0[3], 0.0f);
+        s_head_sc[warp][grp    ][8 + t4 * 2    ] = fmaxf(sc1[0], 0.0f);
+        s_head_sc[warp][grp    ][8 + t4 * 2 + 1] = fmaxf(sc1[1], 0.0f);
+        s_head_sc[warp][grp + 8][8 + t4 * 2    ] = fmaxf(sc1[2], 0.0f);
+        s_head_sc[warp][grp + 8][8 + t4 * 2 + 1] = fmaxf(sc1[3], 0.0f);
+        __syncthreads();
+
+        for (int step = 0; step < 2; ++step) {
+            const int bi = t8 + step * 8;
+            const int b_abs = b0 + bi;
+            if (b_abs < my_nb) {
+                const float sc = s_head_sc[0][qi_own][bi] + s_head_sc[1][qi_own][bi]
+                               + s_head_sc[2][qi_own][bi] + s_head_sc[3][qi_own][bi];
+                const uint16_t hb = __half_as_ushort(__float2half(sc));
+                my_scores[b_abs] = hb;
+                const int bin = min(255, (int)(hb >> 7));
+                atomicAdd(&s_hist[qi_own][bin], 1);
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int idx = tid; idx < n_q * 256; idx += 128) {
+        const int qi = idx >> 8;
+        const int b = idx & 255;
+        const int c = s_hist[qi][b];
+        if (c > 0) {
+            atomicAdd(&g_hist[(size_t)(r_loc0 + qi) * 256 + b], c);
+        }
+    }
+}
+
+// Kernel 1b: 1 CTA per query row performs EXACT 15-bit FP16 radix top-K selection (coarse 8-bit + fine 7-bit)!
+__global__ void __launch_bounds__(256) qwen4_qsa_prefill_select_bins_kernel(
+    const uint16_t* __restrict__ score_u16_buf, // [wave_rows, max_n_blocks]
+    const int32_t* __restrict__ g_hist,         // [wave_rows, 256]
+    int32_t* __restrict__ sel_blocks_out,       // [rows, 512]
+    int32_t* __restrict__ sel_cnt_out,          // [rows]
+    int32_t wave_r0,
+    int32_t pos_start,
+    int32_t budget,
+    int32_t max_n_blocks
+) {
+    const int r_loc = blockIdx.x;
+    const int r_abs = wave_r0 + r_loc;
+    const int tid = threadIdx.x;
+    const int32_t sl = pos_start + r_abs + 1;
+    const int32_t keep_blocks = (budget / 2) >> 2;
+    const int32_t nb = (sl > budget) ? max(0, ((sl - (budget / 2)) & ~3) >> 2) : 0;
+    int32_t* dst = sel_blocks_out + (size_t)r_abs * 512;
+
+    if (nb <= keep_blocks) {
+        for (int b = tid; b < nb; b += 256) dst[b] = b;
+        if (tid == 0) sel_cnt_out[r_abs] = nb;
+        return;
+    }
+
+    __shared__ int32_t s_h[256];
+    __shared__ int32_t s_sub[128];
+    __shared__ int32_t s_cut_hi;
+    __shared__ int32_t s_above_hi;
+    __shared__ uint16_t s_cut_u16;
+    __shared__ int32_t s_tie_budget;
+    __shared__ int32_t s_cnt;
+    __shared__ int32_t s_tie_cnt;
+
+    s_h[tid] = g_hist[(size_t)r_loc * 256 + tid];
+    if (tid < 128) s_sub[tid] = 0;
+    if (tid == 0) { s_cnt = 0; s_tie_cnt = 0; }
+    __syncthreads();
+
+    if (tid == 0) {
+        int acc = 0;
+        int cut = 0;
+        int above = 0;
+        for (int bin = 255; bin >= 0; --bin) {
+            if (acc + s_h[bin] >= keep_blocks) {
+                above = acc;
+                cut = bin;
+                break;
+            }
+            acc += s_h[bin];
+        }
+        s_cut_hi = cut;
+        s_above_hi = above;
+    }
+    __syncthreads();
+
+    const int cut_hi = s_cut_hi;
+    const uint16_t* my_scores = score_u16_buf + (size_t)r_loc * max_n_blocks;
+    // Fine 7-bit radix pass over ONLY elements in cut_hi -> exact 15-bit FP16 threshold!
+    for (int b = tid; b < nb; b += 256) {
+        const uint16_t hb = my_scores[b];
+        if (min(255, (int)(hb >> 7)) == cut_hi) {
+            atomicAdd(&s_sub[hb & 127], 1);
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int acc = s_above_hi;
+        int cut_lo = 0;
+        int above = acc;
+        for (int sub = 127; sub >= 0; --sub) {
+            if (acc + s_sub[sub] >= keep_blocks) {
+                above = acc;
+                cut_lo = sub;
+                break;
+            }
+            acc += s_sub[sub];
+        }
+        s_cut_u16 = (uint16_t)((cut_hi << 7) | cut_lo);
+        s_tie_budget = max(0, keep_blocks - above);
+    }
+    __syncthreads();
+
+    const uint16_t cut_u16 = s_cut_u16;
+    const int tie_budget = s_tie_budget;
+    for (int b = tid; b < nb; b += 256) {
+        const uint16_t hb = my_scores[b];
+        bool take = false;
+        if (hb > cut_u16) {
+            take = true;
+        } else if (hb == cut_u16) {
+            take = (atomicAdd(&s_tie_cnt, 1) < tie_budget);
+        }
+        if (take) {
+            const int idx = atomicAdd(&s_cnt, 1);
+            if (idx < keep_blocks) dst[idx] = b;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) sel_cnt_out[r_abs] = min(s_cnt, keep_blocks);
+}
+
+// Kernel 2: Blackwell FP16 Tensor Core GQA-8 Sparse Attention (BK=16 = 4 sparse blocks/tile, 128 threads = 4 warps)
+// Reads pre-selected block indices from L2 scratch and runs BOTH QK^T and PV on FP16 Tensor Cores (`mma.m16n8k16`)
+// with 32-bit vectorized FP8 KV loads (`__ldg` 4 bytes/load -> 2x half2 STS)!
+__global__ void __launch_bounds__(128, 4) qwen4_qsa_prefill_sparse_attn_kernel(
+    const float* __restrict__ q,            // [rows, n_head * 256]
+    const float* __restrict__ gate,         // [rows, n_head * 256]
+    const uint8_t* __restrict__ k_cache,    // [max_ctx, n_head_kv * 256] FP8
+    const uint8_t* __restrict__ v_cache,    // [max_ctx, n_head_kv * 256] FP8
+    const int32_t* __restrict__ sel_blocks, // [rows, 512]
+    const int32_t* __restrict__ sel_cnt,    // [rows]
+    float* __restrict__ out,                // [rows, n_head * 256]
+    int32_t pos_start,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget
+) {
+    const int r = blockIdx.x / n_head_kv;
+    const int hk = blockIdx.x % n_head_kv;
+    const int tid = threadIdx.x;    // 0..127
+    const int warp = tid >> 5;      // 0..3 -> owns d_warp = warp*64 .. +63
+    const int lane = tid & 31;      // 0..31
+    const int grp = lane >> 2;      // 0..7 -> GQA Q-head offset within hk group!
+    const int t4 = lane & 3;        // 0..3
+    const int pos = pos_start + r;
+    const int seq_len = pos + 1;
+    const float scale = rsqrtf(256.0f);
+
+    __shared__ __half s_q[8][264];     // 4,224 B (all 8 GQA Q-heads for this row & KV head)
+    __shared__ __half s_k[16][264];    // 8,448 B (16 KV tokens = 4 sparse blocks)
+    __shared__ __half s_v[16][264];    // 8,448 B
+    __shared__ float s_part[4][8][16]; // 2,048 B (4 warps split-D partial QK^T)
+    __shared__ __half s_p[8][24];      //   384 B (softmax weights P[8, 16] FP16)
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    __shared__ float s_alpha[8];
+
+    // Load 8 GQA Q-heads x 256 dims -> FP16 SMEM ONCE!
+    for (int idx = tid; idx < 8 * 256; idx += 128) {
+        const int qh = idx >> 8;
+        const int d = idx & 255;
+        const size_t qb = ((size_t)r * n_head + (hk * 8 + qh)) * 256 + d;
+        s_q[qh][d] = __float2half(q[qb] * scale);
+    }
+    if (tid < 8) {
+        s_m[tid] = -INFINITY;
+        s_l[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    float o_acc[8][2];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        o_acc[nt][0] = 0.0f;
+        o_acc[nt][1] = 0.0f;
+    }
+    const int d_warp = warp * 64;
+
+    auto attend_mma_tile = [&](int n_k) {
+        // 1. Q[8, 64] @ K[16, 64]^T per warp via FP16 MMA (rows 8..15 zeroed)
+        float sc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float sc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int ks = 0; ks < 64; ks += 16) {
+            const int kd = d_warp + ks;
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_q[grp][kd + t4 * 2    ]);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_q[grp][kd + t4 * 2 + 8]);
+            const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&s_k[grp    ][kd + t4 * 2    ]);
+            const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&s_k[grp    ][kd + t4 * 2 + 8]);
+            qsa_mma_m16n8k16_f16(sc0[0], sc0[1], sc0[2], sc0[3], a0, 0u, a2, 0u, b00, b01);
+            const uint32_t b10 = *reinterpret_cast<const uint32_t*>(&s_k[grp + 8][kd + t4 * 2    ]);
+            const uint32_t b11 = *reinterpret_cast<const uint32_t*>(&s_k[grp + 8][kd + t4 * 2 + 8]);
+            qsa_mma_m16n8k16_f16(sc1[0], sc1[1], sc1[2], sc1[3], a0, 0u, a2, 0u, b10, b11);
+        }
+        s_part[warp][grp][t4 * 2        ] = sc0[0];
+        s_part[warp][grp][t4 * 2 + 1    ] = sc0[1];
+        s_part[warp][grp][8 + t4 * 2    ] = sc1[0];
+        s_part[warp][grp][8 + t4 * 2 + 1] = sc1[1];
+        __syncthreads();
+
+        // 2. Online softmax across 8 GQA Q-heads (4 warps x 2 heads each, 16 active lanes/head!)
+        for (int hi = 0; hi < 2; ++hi) {
+            const int qh = warp * 2 + hi;
+            float sv = -INFINITY;
+            if (lane < n_k) {
+                sv = s_part[0][qh][lane] + s_part[1][qh][lane]
+                   + s_part[2][qh][lane] + s_part[3][qh][lane];
+            }
+            float m_tile = sv;
+            m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffff, m_tile, 8));
+            m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffff, m_tile, 4));
+            m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffff, m_tile, 2));
+            m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffff, m_tile, 1));
+            const float m_old = s_m[qh];
+            const float m_new = fmaxf(m_old, m_tile);
+            const float alpha = (m_old > -1e30f) ? __expf(m_old - m_new) : 0.0f;
+            const float pv = (lane < n_k && m_new > -1e30f) ? __expf(sv - m_new) : 0.0f;
+            float l_tile = pv;
+            l_tile += __shfl_xor_sync(0xffffffff, l_tile, 8);
+            l_tile += __shfl_xor_sync(0xffffffff, l_tile, 4);
+            l_tile += __shfl_xor_sync(0xffffffff, l_tile, 2);
+            l_tile += __shfl_xor_sync(0xffffffff, l_tile, 1);
+            if (lane < 16) {
+                s_p[qh][lane] = __float2half(pv);
+            }
+            if (lane == 0) {
+                s_alpha[qh] = alpha;
+                s_m[qh] = m_new;
+                s_l[qh] = s_l[qh] * alpha + l_tile;
+            }
+        }
+        __syncthreads();
+
+        // 3. P[8, 16] @ V[16, 64] per warp via FP16 MMA!
+        const float al0 = s_alpha[grp];
+        const uint32_t pa0 = *reinterpret_cast<const uint32_t*>(&s_p[grp][t4 * 2    ]);
+        const uint32_t pa2 = *reinterpret_cast<const uint32_t*>(&s_p[grp][t4 * 2 + 8]);
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            o_acc[nt][0] *= al0;
+            o_acc[nt][1] *= al0;
+            float d2 = 0.0f, d3 = 0.0f;
+            const int vn = d_warp + nt * 8 + grp;
+            const uint32_t vb0 = qsa_h2_u32(__halves2half2(s_v[t4 * 2    ][vn], s_v[t4 * 2 + 1][vn]));
+            const uint32_t vb1 = qsa_h2_u32(__halves2half2(s_v[t4 * 2 + 8][vn], s_v[t4 * 2 + 9][vn]));
+            qsa_mma_m16n8k16_f16(
+                o_acc[nt][0], o_acc[nt][1], d2, d3,
+                pa0, 0u, pa2, 0u, vb0, vb1);
+        }
+        __syncthreads();
+    };
+
+    auto load_kv_token4 = [&](int ki, int tok_pos, bool valid) {
+        // Each thread in a 64-thread group loads 4 consecutive FP8 bytes -> 2 half2 writes
+        // Call via vectorized loop below.
+        (void)ki; (void)tok_pos; (void)valid;
+    };
+    (void)load_kv_token4;
+
+    if (seq_len <= budget) {
+        for (int t0 = 0; t0 <= pos; t0 += 16) {
+            const int n_k = min(16, pos - t0 + 1);
+            for (int idx = tid; idx < 16 * 64; idx += 128) {
+                const int ki = idx >> 6;
+                const int d4 = (idx & 63) << 2;
+                if (ki < n_k) {
+                    const size_t kv_base = ((size_t)(t0 + ki) * n_head_kv + hk) * 256 + d4;
+                    const uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(&k_cache[kv_base]));
+                    const uint32_t v4 = __ldg(reinterpret_cast<const uint32_t*>(&v_cache[kv_base]));
+                    *reinterpret_cast<__half2*>(&s_k[ki][d4    ]) = fp8x2_e4m3_to_half2((uint16_t)(k4 & 0xffffu));
+                    *reinterpret_cast<__half2*>(&s_k[ki][d4 + 2]) = fp8x2_e4m3_to_half2((uint16_t)(k4 >> 16));
+                    *reinterpret_cast<__half2*>(&s_v[ki][d4    ]) = fp8x2_e4m3_to_half2((uint16_t)(v4 & 0xffffu));
+                    *reinterpret_cast<__half2*>(&s_v[ki][d4 + 2]) = fp8x2_e4m3_to_half2((uint16_t)(v4 >> 16));
+                } else {
+                    *reinterpret_cast<uint32_t*>(&s_k[ki][d4    ]) = 0u;
+                    *reinterpret_cast<uint32_t*>(&s_k[ki][d4 + 2]) = 0u;
+                    *reinterpret_cast<uint32_t*>(&s_v[ki][d4    ]) = 0u;
+                    *reinterpret_cast<uint32_t*>(&s_v[ki][d4 + 2]) = 0u;
+                }
+            }
+            __syncthreads();
+            attend_mma_tile(n_k);
+        }
+    } else {
+        const int local_start = ((seq_len - (budget / 2)) & ~3);
+        const int n_sel = sel_cnt[r];
+        const int32_t* sel_row = sel_blocks + (size_t)r * 512;
+
+        // 1. Sparse selected blocks in batches of 4 blocks = 16 KV tokens per MMA tile!
+        for (int si0 = 0; si0 < n_sel; si0 += 4) {
+            const int nb = min(4, n_sel - si0);
+            const int n_k = nb * 4;
+            for (int idx = tid; idx < 16 * 64; idx += 128) {
+                const int ki = idx >> 6;
+                const int d4 = (idx & 63) << 2;
+                const int bi = ki >> 2;
+                if (bi < nb) {
+                    const int tok_pos = (sel_row[si0 + bi] << 2) + (ki & 3);
+                    const size_t kv_base = ((size_t)tok_pos * n_head_kv + hk) * 256 + d4;
+                    const uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(&k_cache[kv_base]));
+                    const uint32_t v4 = __ldg(reinterpret_cast<const uint32_t*>(&v_cache[kv_base]));
+                    *reinterpret_cast<__half2*>(&s_k[ki][d4    ]) = fp8x2_e4m3_to_half2((uint16_t)(k4 & 0xffffu));
+                    *reinterpret_cast<__half2*>(&s_k[ki][d4 + 2]) = fp8x2_e4m3_to_half2((uint16_t)(k4 >> 16));
+                    *reinterpret_cast<__half2*>(&s_v[ki][d4    ]) = fp8x2_e4m3_to_half2((uint16_t)(v4 & 0xffffu));
+                    *reinterpret_cast<__half2*>(&s_v[ki][d4 + 2]) = fp8x2_e4m3_to_half2((uint16_t)(v4 >> 16));
+                } else {
+                    *reinterpret_cast<uint32_t*>(&s_k[ki][d4    ]) = 0u;
+                    *reinterpret_cast<uint32_t*>(&s_k[ki][d4 + 2]) = 0u;
+                    *reinterpret_cast<uint32_t*>(&s_v[ki][d4    ]) = 0u;
+                    *reinterpret_cast<uint32_t*>(&s_v[ki][d4 + 2]) = 0u;
+                }
+            }
+            __syncthreads();
+            attend_mma_tile(n_k);
+        }
+
+        // 2. Local window [local_start .. pos] in 16-token MMA tiles!
+        for (int t0 = local_start; t0 <= pos; t0 += 16) {
+            const int n_k = min(16, pos - t0 + 1);
+            for (int idx = tid; idx < 16 * 64; idx += 128) {
+                const int ki = idx >> 6;
+                const int d4 = (idx & 63) << 2;
+                if (ki < n_k) {
+                    const size_t kv_base = ((size_t)(t0 + ki) * n_head_kv + hk) * 256 + d4;
+                    const uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(&k_cache[kv_base]));
+                    const uint32_t v4 = __ldg(reinterpret_cast<const uint32_t*>(&v_cache[kv_base]));
+                    *reinterpret_cast<__half2*>(&s_k[ki][d4    ]) = fp8x2_e4m3_to_half2((uint16_t)(k4 & 0xffffu));
+                    *reinterpret_cast<__half2*>(&s_k[ki][d4 + 2]) = fp8x2_e4m3_to_half2((uint16_t)(k4 >> 16));
+                    *reinterpret_cast<__half2*>(&s_v[ki][d4    ]) = fp8x2_e4m3_to_half2((uint16_t)(v4 & 0xffffu));
+                    *reinterpret_cast<__half2*>(&s_v[ki][d4 + 2]) = fp8x2_e4m3_to_half2((uint16_t)(v4 >> 16));
+                } else {
+                    *reinterpret_cast<uint32_t*>(&s_k[ki][d4    ]) = 0u;
+                    *reinterpret_cast<uint32_t*>(&s_k[ki][d4 + 2]) = 0u;
+                    *reinterpret_cast<uint32_t*>(&s_v[ki][d4    ]) = 0u;
+                    *reinterpret_cast<uint32_t*>(&s_v[ki][d4 + 2]) = 0u;
+                }
+            }
+            __syncthreads();
+            attend_mma_tile(n_k);
+        }
+    }
+
+    const float inv_l0 = (s_l[grp] > 0.0f) ? (1.0f / s_l[grp]) : 0.0f;
+    const size_t ob = ((size_t)r * n_head + (hk * 8 + grp)) * 256;
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        const int dc0 = d_warp + nt * 8 + t4 * 2;
+        const int dc1 = dc0 + 1;
+        out[ob + dc0] = (o_acc[nt][0] * inv_l0) * sigmoid_qsa(gate[ob + dc0]);
+        out[ob + dc1] = (o_acc[nt][1] * inv_l0) * sigmoid_qsa(gate[ob + dc1]);
+    }
+}
 
 extern "C" {
 
@@ -1757,6 +2510,58 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_f32(
             q, gate, k_cache, v_cache, idx_q, idx_k_blk, out, nullptr, split_scratch,
             rows, pos_start, nullptr, n_head, n_head_kv, budget, stream);
     }
+    if (rows > 8 && rows <= 2048 && (pos_start + rows) > budget
+        && head_dim == 256 && n_head == 16 && n_head_kv == 2 && split_scratch != nullptr) {
+        uint8_t* base = static_cast<uint8_t*>(split_scratch);
+        int32_t* sel_blocks = reinterpret_cast<int32_t*>(base);
+        int32_t* sel_cnt = reinterpret_cast<int32_t*>(base + QSA_PREFILL_OFF_SEL_CNT);
+        const int32_t max_seq = pos_start + rows;
+        const int32_t max_n_blocks = max(0, ((max_seq - (budget / 2)) & ~3) >> 2);
+        const int32_t keep_blocks = (budget / 2) >> 2;
+        if (max_n_blocks > keep_blocks) {
+            // 1-Pass Split-B Exact 15-bit FP16-Radix Indexer inside existing 12 MiB split_scratch!
+            // Layout after sel_cnt (4 MiB + 16 KiB): g_hist[wave_rows, 256] + score_u16[wave_rows, max_n_blocks] <= 7.8 MiB
+            const size_t off_work = (QSA_PREFILL_OFF_SEL_CNT + 2048u * sizeof(int32_t) + 4095u) & ~size_t(4095u);
+            const size_t avail_bytes = (12u * 1024u * 1024u) - off_work;
+            const size_t per_row_bytes = 256u * sizeof(int32_t) + (size_t)max_n_blocks * sizeof(uint16_t);
+            int32_t wave_rows = (int32_t)(avail_bytes / per_row_bytes);
+            wave_rows = (wave_rows & ~15);
+            if (wave_rows < 16) wave_rows = 16;
+            if (wave_rows > rows) wave_rows = rows;
+            for (int32_t wr0 = 0; wr0 < rows; wr0 += wave_rows) {
+                const int32_t wr = min(wave_rows, rows - wr0);
+                const size_t hist_bytes = (size_t)wr * 256u * sizeof(int32_t);
+                const size_t hist_aligned = (hist_bytes + 4095u) & ~size_t(4095u);
+                int32_t* g_hist = reinterpret_cast<int32_t*>(base + off_work);
+                uint16_t* score_u16_buf = reinterpret_cast<uint16_t*>(base + off_work + hist_aligned);
+                cudaError_t err = cudaMemsetAsync(g_hist, 0, hist_bytes, (cudaStream_t)stream);
+                if (err != cudaSuccess) return (int32_t)err;
+                const int32_t n_qt = (wr + 15) / 16;
+                const int32_t total_bt = (max_n_blocks + 15) / 16;
+                int32_t split_b = max(1, (192 + n_qt - 1) / n_qt);
+                if (split_b > 16) split_b = 16;
+                if (split_b > total_bt) split_b = total_bt;
+                dim3 g1((unsigned)n_qt, (unsigned)split_b);
+                qwen4_qsa_prefill_score_hist_mma_kernel<<<g1, 128, 0, (cudaStream_t)stream>>>(
+                    idx_q, idx_k_blk, score_u16_buf, g_hist, wr0, wr, pos_start, budget, max_n_blocks);
+                err = cudaGetLastError();
+                if (err != cudaSuccess) return (int32_t)err;
+                qwen4_qsa_prefill_select_bins_kernel<<<(unsigned)wr, 256, 0, (cudaStream_t)stream>>>(
+                    score_u16_buf, g_hist, sel_blocks, sel_cnt, wr0, pos_start, budget, max_n_blocks);
+                err = cudaGetLastError();
+                if (err != cudaSuccess) return (int32_t)err;
+            }
+        } else {
+            const unsigned idx_grid = (unsigned)((rows + 15) / 16);
+            qwen4_qsa_prefill_indexer_mma_kernel<<<idx_grid, 128, 0, (cudaStream_t)stream>>>(
+                idx_q, idx_k_blk, sel_blocks, sel_cnt, rows, pos_start, budget);
+            cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) return (int32_t)err;
+        }
+        qwen4_qsa_prefill_sparse_attn_kernel<<<(unsigned)(rows * n_head_kv), 128, 0, (cudaStream_t)stream>>>(
+            q, gate, k_cache, v_cache, sel_blocks, sel_cnt, out, pos_start, n_head, n_head_kv, budget);
+        return (int32_t)cudaGetLastError();
+    }
     return barbatos_qwen4_qsa_attn_gate_f32(
         q, gate, k_cache, v_cache, idx_q, idx_k_blk, out,
         rows, pos_start, n_head, n_head_kv, head_dim, budget, stream);
@@ -1787,6 +2592,27 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_dpos_f32(
     return barbatos_qwen4_qsa_attn_gate_dpos_f32(
         q, gate, k_cache, v_cache, idx_q, idx_k_blk, out,
         rows, pos_dev, n_head, n_head_kv, head_dim, budget, stream);
+}
+
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_dpos_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    void* out_q8,
+    void* split_scratch,
+    int32_t rows,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+) {
+    return launch_qsa_splitk_rows(
+        q, gate, k_cache, v_cache, idx_q, idx_k_blk, nullptr, out_q8, split_scratch,
+        rows, 0, pos_dev, n_head, n_head_kv, budget, stream);
 }
 
 int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_1row_f32(

@@ -55,11 +55,12 @@ __device__ __forceinline__ void store_attn_head_out(
 }
 
 __device__ __forceinline__ float4 load_fp8x4_f32(const uint8_t* ptr) {
-    uint32_t u = *reinterpret_cast<const uint32_t*>(ptr);
-    __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(u & 0xFFFFu), __NV_E4M3);
-    __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(u >> 16), __NV_E4M3);
-    float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
-    float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+    const uint32_t u = *reinterpret_cast<const uint32_t*>(ptr);
+    uint32_t r0, r1;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r0) : "h"((uint16_t)(u & 0xFFFFu)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r1) : "h"((uint16_t)(u >> 16)));
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&r0));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&r1));
     return make_float4(f0.x, f0.y, f1.x, f1.y);
 }
 
@@ -142,13 +143,10 @@ __device__ __forceinline__ void load_res2_vec4(
     int lane,
     float (&out)[4]
 ) {
-    uint16_t a_bits = (uint16_t)res2_36[0] | ((uint16_t)res2_36[1] << 8);
-    uint16_t s_bits = (uint16_t)res2_36[2] | ((uint16_t)res2_36[3] << 8);
-    __half ah, sh;
-    *reinterpret_cast<uint16_t*>(&ah) = a_bits;
-    *reinterpret_cast<uint16_t*>(&sh) = s_bits;
-    const float alpha = __half2float(ah);
-    const float scale = __half2float(sh);
+    const uint32_t hdr = *reinterpret_cast<const uint32_t*>(res2_36);
+    const float2 asf = __half22float2(*reinterpret_cast<const __half2*>(&hdr));
+    const float alpha = asf.x;
+    const float scale = asf.y;
 
     const uint8_t packed = res2_36[4 + lane];
     static constexpr float kLevels[4] = {-1.5f, -0.5f, 0.5f, 1.5f};
@@ -160,11 +158,11 @@ __device__ __forceinline__ void load_res2_vec4(
     }
     warp_rht128_inv(rhat, lane);
 
-#pragma unroll
-    for (int u = 0; u < 4; ++u) {
-        float anc = fp8_e4m3_to_f32(anchor_fp8_128[lane * 4 + u]);
-        out[u] = fmaf(alpha, anc, rhat[u]);
-    }
+    const float4 anc = load_fp8x4_f32(anchor_fp8_128 + lane * 4);
+    out[0] = fmaf(alpha, anc.x, rhat[0]);
+    out[1] = fmaf(alpha, anc.y, rhat[1]);
+    out[2] = fmaf(alpha, anc.z, rhat[2]);
+    out[3] = fmaf(alpha, anc.w, rhat[3]);
 }
 
 __global__ void residual_compact_page_kernel(
@@ -987,7 +985,7 @@ __global__ void __launch_bounds__(512, 2) swa_attn_gqa3_f32_kernel(
 }
 
 template <int SPLIT_K>
-__global__ void __launch_bounds__(512) paged_full_attn_gqa3_f32_kernel(
+__global__ void __launch_bounds__(512, 2) paged_full_attn_gqa3_f32_kernel(
     const float* __restrict__ q,
     const float* __restrict__ r,
     const float* __restrict__ sink,
@@ -1274,6 +1272,22 @@ __device__ __forceinline__ float dot16_h2(const __half* a, const __half* b) {
     return f.x + f.y;
 }
 
+__device__ __forceinline__ float dot16_h2_reg(uint4 a0, uint4 a1, const __half* b) {
+    const uint4 b0 = *reinterpret_cast<const uint4*>(b + 0);
+    const uint4 b1 = *reinterpret_cast<const uint4*>(b + 8);
+    auto h2 = [](uint32_t u) -> __half2 { return *reinterpret_cast<const __half2*>(&u); };
+    __half2 acc = __hmul2(h2(a0.x), h2(b0.x));
+    acc = __hfma2(h2(a0.y), h2(b0.y), acc);
+    acc = __hfma2(h2(a0.z), h2(b0.z), acc);
+    acc = __hfma2(h2(a0.w), h2(b0.w), acc);
+    acc = __hfma2(h2(a1.x), h2(b1.x), acc);
+    acc = __hfma2(h2(a1.y), h2(b1.y), acc);
+    acc = __hfma2(h2(a1.z), h2(b1.z), acc);
+    acc = __hfma2(h2(a1.w), h2(b1.w), acc);
+    const float2 f = __half22float2(acc);
+    return f.x + f.y;
+}
+
 __device__ __forceinline__ float dot16_hf(const __half* a, const float* b) {
     float s = 0.0f;
 #pragma unroll
@@ -1321,7 +1335,8 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
     __shared__ int32_t s_pos[32];
     __shared__ float s_inv_l[3][32];
 
-    const int r0 = blockIdx.x * 32;
+    // Longest-first causal scheduling eliminates final-wave SM tail imbalance!
+    const int r0 = (gridDim.x - 1 - blockIdx.x) * 32;
     const int g = blockIdx.y; // 0..7
     if (r0 >= rows) return;
     const int chunk = min(32, rows - r0);
@@ -1368,6 +1383,11 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
     uint32_t q_reg[8][4];
     const int rm0 = wm * 16 + group;
     const int rm1 = rm0 + 8;
+    // Hoist relative-position query vectors into registers once (eliminates 64x redundant SMEM reloads per SWA window!)
+    const uint4 r0_a0 = *reinterpret_cast<const uint4*>(&sm.main.r[qi][rm0][0]);
+    const uint4 r0_a1 = *reinterpret_cast<const uint4*>(&sm.main.r[qi][rm0][8]);
+    const uint4 r1_a0 = *reinterpret_cast<const uint4*>(&sm.main.r[qi][rm1][0]);
+    const uint4 r1_a1 = *reinterpret_cast<const uint4*>(&sm.main.r[qi][rm1][8]);
     const float* qp0 = (rm0 < chunk) ? (q + ((size_t)(r0 + rm0) * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM) : nullptr;
     const float* qp1 = (rm1 < chunk) ? (q + ((size_t)(r0 + rm1) * BARBATOS_Q_HEADS + h) * BARBATOS_HEAD_DIM) : nullptr;
 #pragma unroll
@@ -1547,7 +1567,7 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
         const int pk1 = pk0 + 1;
         const int pk2 = pk0 + 8;
         const int pk3 = pk0 + 9;
-        const auto apply_bias_mask = [&](float& val, int pr, int pk, int rm) {
+        const auto apply_bias_mask = [&](float& val, int pr, int pk, int rm, uint4 ra0, uint4 ra1) {
             const bool valid = IS_SWA
                 ? (pk <= pr && pk >= pr - window + 1)
                 : (pk <= pr);
@@ -1559,21 +1579,21 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
                 const int dist = pr - pk;
                 if (dist >= 0 && dist < BARBATOS_REL_EXTENT) {
                     if (use_sm_rel) {
-                        val += dot16_h2(&sm.main.r[qi][rm][0], &sm.main.rel[dist - d_base][0]);
+                        val += dot16_h2_reg(ra0, ra1, &sm.main.rel[dist - d_base][0]);
                     } else {
                         val += dot16_hf(&sm.main.r[qi][rm][0], rel_table + (size_t)dist * BARBATOS_REL_LEN);
                     }
                 }
             }
         };
-        apply_bias_mask(s00, pr0, pk0, rm0);
-        apply_bias_mask(s01, pr0, pk1, rm0);
-        apply_bias_mask(s10, pr0, pk2, rm0);
-        apply_bias_mask(s11, pr0, pk3, rm0);
-        apply_bias_mask(s02, pr1, pk0, rm1);
-        apply_bias_mask(s03, pr1, pk1, rm1);
-        apply_bias_mask(s12, pr1, pk2, rm1);
-        apply_bias_mask(s13, pr1, pk3, rm1);
+        apply_bias_mask(s00, pr0, pk0, rm0, r0_a0, r0_a1);
+        apply_bias_mask(s01, pr0, pk1, rm0, r0_a0, r0_a1);
+        apply_bias_mask(s10, pr0, pk2, rm0, r0_a0, r0_a1);
+        apply_bias_mask(s11, pr0, pk3, rm0, r0_a0, r0_a1);
+        apply_bias_mask(s02, pr1, pk0, rm1, r1_a0, r1_a1);
+        apply_bias_mask(s03, pr1, pk1, rm1, r1_a0, r1_a1);
+        apply_bias_mask(s12, pr1, pk2, rm1, r1_a0, r1_a1);
+        apply_bias_mask(s13, pr1, pk3, rm1, r1_a0, r1_a1);
 
         // 4. Online Softmax across the 4 lanes (t4=0..3) owning each row
         float mt0 = fmaxf(fmaxf(s00, s01), fmaxf(s10, s11));
@@ -1608,12 +1628,19 @@ __global__ void __launch_bounds__(192) flash_prefill_gqa3_mma_kernel(
         ls1 += __shfl_xor_sync(0xffffffffu, ls1, 1);
         l1 = fmaf(l1, a1, ls1);
 
+        if (a0 != 1.0f) {
 #pragma unroll
-        for (int dt = 0; dt < 16; ++dt) {
-            o_reg[dt][0] *= a0;
-            o_reg[dt][1] *= a0;
-            o_reg[dt][2] *= a1;
-            o_reg[dt][3] *= a1;
+            for (int dt = 0; dt < 16; ++dt) {
+                o_reg[dt][0] *= a0;
+                o_reg[dt][1] *= a0;
+            }
+        }
+        if (a1 != 1.0f) {
+#pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                o_reg[dt][2] *= a1;
+                o_reg[dt][3] *= a1;
+            }
         }
 
         // 5. Tensor Core P @ V: [16 x 16] x [16 x 128] -> O[16][4] (zero shuffles!)
@@ -1773,9 +1800,21 @@ int32_t barbatos_swa_attn_batch_f32(
     int32_t window,
     float* out,
     void* out_q8_1,
+    float* splitk_scratch,
     void* stream
 ) {
     if (rows <= 0) return 0;
+    if (rows >= 2 && rows <= 32 && splitk_scratch != nullptr) {
+        dim3 g1(rows, BARBATOS_KV_HEADS, kGqaSplitK);
+        cudaError_t err = barbatos_launch_pdl(swa_attn_gqa3_f32_kernel<kGqaSplitK>, g1, dim3(kAttnWarps * 32), 0, stream,
+            q, r, sink, gate, rel_table, (const uint8_t*)nullptr, (const uint8_t*)nullptr,
+            k_ring_tbl, v_ring_tbl, batch_slots,
+            pos, swa_cap, window, (float*)nullptr, (SmemQ8_1*)nullptr, splitk_scratch);
+        if (err != cudaSuccess) return (int32_t)err;
+        dim3 g2(rows, BARBATOS_Q_HEADS);
+        return (int32_t)barbatos_launch_pdl(attn_gqa_splitk_merge_kernel<kGqaSplitK>, g2, dim3(32), 0, stream,
+            splitk_scratch, gate, out, (SmemQ8_1*)out_q8_1);
+    }
     if (rows >= 8) {
         dim3 grid(rows, BARBATOS_KV_HEADS);
         return (int32_t)barbatos_launch_pdl(swa_attn_gqa3_f32_kernel<1>, grid, dim3(kAttnWarps * 32), 0, stream,
@@ -1876,9 +1915,21 @@ int32_t barbatos_paged_full_attn_batch_f32(
     int32_t res_slot_idx,
     float* out,
     void* out_q8_1,
+    float* splitk_scratch,
     void* stream
 ) {
     if (rows <= 0) return 0;
+    if (rows >= 2 && rows <= 32 && splitk_scratch != nullptr) {
+        dim3 g1(rows, BARBATOS_KV_HEADS, kGqaSplitK);
+        cudaError_t err = barbatos_launch_pdl(paged_full_attn_gqa3_f32_kernel<kGqaSplitK>, g1, dim3(kAttnWarps * 32), 0, stream,
+            q, r, sink, gate, rel_table, fp8_page_pool, res2_page_pool,
+            batch_page_ids, batch_res2_page_ids, batch_page_encodings, batch_page_stride, pos,
+            full_visit_idx, anchor_visit_idx, res_slot_idx, (float*)nullptr, (SmemQ8_1*)nullptr, splitk_scratch);
+        if (err != cudaSuccess) return (int32_t)err;
+        dim3 g2(rows, BARBATOS_Q_HEADS);
+        return (int32_t)barbatos_launch_pdl(attn_gqa_splitk_merge_kernel<kGqaSplitK>, g2, dim3(32), 0, stream,
+            splitk_scratch, gate, out, (SmemQ8_1*)out_q8_1);
+    }
     if (rows >= 8) {
         dim3 grid(rows, BARBATOS_KV_HEADS);
         return (int32_t)barbatos_launch_pdl(paged_full_attn_gqa3_f32_kernel<1>, grid, dim3(kAttnWarps * 32), 0, stream,
