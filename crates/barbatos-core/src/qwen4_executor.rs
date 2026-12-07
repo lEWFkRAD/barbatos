@@ -254,6 +254,78 @@ pub struct Qwen4RecurrentSnap {
     pub ple_conv_hist: DeviceBuf,
 }
 
+/// Byte sizes for one QSA visit's worth of MTP slot buffers, computed
+/// exactly as `alloc_for_passes` sizes a main-model QSA visit:
+/// `(kv_bytes, idx_raw_bytes, idx_blk_bytes, hidden_bytes)` where
+/// `kv_bytes = max_ctx_aligned * n_head_kv * head_dim` (FP8 K and V each),
+/// `idx_raw_bytes = 32 * indexer_head_dim * 4` (F32 ring),
+/// `idx_blk_bytes = (max_ctx_aligned / 4) * indexer_head_dim` (FP8), and
+/// `hidden_bytes = hc_count * n_embd * 4` (F32 4-stream hidden, [8192]).
+/// Pure / GPU-free so unit tests can pin the math.
+pub fn mtp_slot_sizes(
+    g: &barbatos_loader::Qwen4ModelGeometry,
+    max_ctx: usize,
+) -> (usize, usize, usize, usize) {
+    let max_ctx_aligned = (max_ctx + 3) / 4 * 4;
+    let kv_bytes = max_ctx_aligned * g.n_head_kv * g.head_dim;
+    let idx_raw_bytes = 32 * g.indexer_head_dim * 4;
+    let idx_blk_bytes = (max_ctx_aligned / 4) * g.indexer_head_dim;
+    let hidden_bytes = g.hc_count * g.n_embd * 4;
+    (kv_bytes, idx_raw_bytes, idx_blk_bytes, hidden_bytes)
+}
+
+/// Per-slot state for the MTP (NextN) head: exactly ONE QSA visit's worth
+/// of KV buffers plus the captured 4-stream hidden. Allocated LAZILY via
+/// `Qwen4SlotStateGpu::ensure_mtp_state` — `alloc_for_passes` never
+/// allocates it, so DFlash2/None modes pay nothing. QSA KV is positional /
+/// append-only, so rollback is just rewinding `mtp_pos`; entries past the
+/// committed length are overwritten by the next draft block.
+pub struct Qwen4MtpSlotState {
+    pub qsa_k: DeviceBuf,
+    pub qsa_v: DeviceBuf,
+    pub qsa_idx_k_raw: DeviceBuf,
+    pub qsa_idx_k_blk: DeviceBuf,
+    /// Append cursor into the MTP KV buffers (one entry per drafted token).
+    pub mtp_pos: usize,
+    /// Captured 4-stream hidden `[hc_count * n_embd]` F32 ([8192]).
+    pub hidden: DeviceBuf,
+    pub has_hidden: bool,
+}
+
+impl Qwen4MtpSlotState {
+    pub fn alloc(w: &Qwen4Weights, max_ctx: usize, stream: &CudaStream) -> Result<Self> {
+        let (kv_bytes, idx_raw_bytes, idx_blk_bytes, hidden_bytes) =
+            mtp_slot_sizes(&w.geometry, max_ctx);
+        let mut qsa_k = DeviceBuf::alloc(kv_bytes)?;
+        let mut qsa_v = DeviceBuf::alloc(kv_bytes)?;
+        let mut qsa_idx_k_raw = DeviceBuf::alloc(idx_raw_bytes)?;
+        let mut qsa_idx_k_blk = DeviceBuf::alloc(idx_blk_bytes)?;
+        let mut hidden = DeviceBuf::alloc(hidden_bytes)?;
+        qsa_k.zero_async(stream)?;
+        qsa_v.zero_async(stream)?;
+        qsa_idx_k_raw.zero_async(stream)?;
+        qsa_idx_k_blk.zero_async(stream)?;
+        hidden.zero_async(stream)?;
+        stream.sync()?;
+        Ok(Self {
+            qsa_k,
+            qsa_v,
+            qsa_idx_k_raw,
+            qsa_idx_k_blk,
+            mtp_pos: 0,
+            hidden,
+            has_hidden: false,
+        })
+    }
+
+    /// Rewind the draft cursor and drop the captured hidden (buffers stay
+    /// allocated for reuse).
+    pub fn reset(&mut self) {
+        self.mtp_pos = 0;
+        self.has_hidden = false;
+    }
+}
+
 /// Per-slot persistent recurrent + QSA KV state for Qwen4-35B-A3B.
 pub struct Qwen4SlotStateGpu {
     pub slot_uid: u64,
@@ -296,6 +368,10 @@ pub struct Qwen4SlotStateGpu {
     pub graph_replays: u64,
     /// Lazily allocated 5-layer FP16 sliding-window KV ring (~20 MiB) for Qwen4 DFlash2 drafter.
     pub dflash2: Option<Qwen4Dflash2SlotState>,
+    /// Lazily allocated MTP (NextN) head state (one QSA visit of KV +
+    /// captured hidden). Allocated ONLY by `ensure_mtp_state` on first
+    /// MTP use — never by `alloc_for_passes`.
+    pub mtp: Option<Qwen4MtpSlotState>,
     /// Rolling window of recent generated tokens in the active turn for GPU presence/frequency/repetition penalties.
     pub gen_penalty_ring: std::collections::VecDeque<u32>,
     pub gen_penalty_counts: std::collections::HashMap<u32, u16>,
@@ -436,9 +512,20 @@ impl Qwen4SlotStateGpu {
             graph_captures: 0,
             graph_replays: 0,
             dflash2: None,
+            mtp: None,
             gen_penalty_ring: std::collections::VecDeque::with_capacity(QWEN4_PENALTY_WINDOW),
             gen_penalty_counts: std::collections::HashMap::with_capacity(256),
         })
+    }
+
+    /// Lazily allocate this slot's MTP state on first use ONLY. Called by
+    /// the MTP draft path and by hidden capture; never from
+    /// `alloc_for_passes`, so non-MTP modes allocate nothing.
+    pub fn ensure_mtp_state(&mut self, w: &Qwen4Weights, stream: &CudaStream) -> Result<()> {
+        if self.mtp.is_none() {
+            self.mtp = Some(Qwen4MtpSlotState::alloc(w, self.max_ctx, stream)?);
+        }
+        Ok(())
     }
 
     pub fn reset_gen_penalty_window(&mut self) {
@@ -482,6 +569,9 @@ impl Qwen4SlotStateGpu {
         if let Some(ref mut df2) = self.dflash2 {
             df2.reset();
             df2.invalidate_snaps();
+        }
+        if let Some(ref mut m) = self.mtp {
+            m.reset();
         }
         for b in &mut self.gdn_ssm {
             b.zero_async(stream)?;
@@ -1115,6 +1205,10 @@ pub struct Qwen4Executor {
     pub loop_v4: Option<Arc<Qwen4LoopAdapterV4>>,
     /// Optional native Blackwell GPU Qwen4 DFlash2 Block-8 speculative drafter.
     pub dflash2: Option<Qwen4Dflash2Runtime>,
+    /// Optional MTP (NextN) head runtime, attached via `attach_mtp`.
+    /// Per-slot MTP state is lazy (see `Qwen4SlotStateGpu::mtp`); nothing
+    /// per-slot is allocated here.
+    pub mtp: Option<crate::qwen4_mtp::Qwen4MtpRuntime>,
     /// Selected speculative decoding method (see `SpecMethod`). Derived on
     /// drafter attach; an explicit startup selection overrides it via
     /// `set_spec_method`. All speculative entry points gate on this, so
@@ -1398,6 +1492,7 @@ impl Qwen4Executor {
             max_passes,
             loop_v4,
             dflash2: None,
+            mtp: None,
             spec_method: SpecMethod::None,
             spec_snap: None,
             batch_spec: None,
@@ -1442,16 +1537,77 @@ impl Qwen4Executor {
         Ok(vram)
     }
 
+    /// Load the pack's MTP (NextN) head and attach its runtime. Bails
+    /// clearly when the pack carries no MTP head. Allocates NOTHING
+    /// per-slot (slot MTP state is lazy via `ensure_mtp_state`), selects
+    /// `SpecMethod::Mtp`, and returns the MTP weights' VRAM bytes.
+    pub fn attach_mtp(&mut self) -> Result<u64> {
+        let mw = crate::qwen4_weights::Qwen4MtpWeights::load(
+            &self.weights.pack,
+            &self.weights.geometry,
+            &self.stream,
+        )?;
+        let vram = mw.total_vram_bytes as u64;
+        let rt = crate::qwen4_mtp::Qwen4MtpRuntime::new(mw, self.weights.geometry.n_vocab)?;
+        if self.spec_snap.is_none() {
+            self.spec_snap = Some(Qwen4SpecSnapBuf::alloc(&self.weights, self.max_passes)?);
+        }
+        self.mtp = Some(rt);
+        self.spec_method = SpecMethod::Mtp;
+        self.batch_graphs.clear();
+        self.batch_spec_graphs.clear();
+        Ok(vram)
+    }
+
+    /// Whether the MTP head runtime is attached.
+    pub fn mtp_loaded(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// Produce up to `n_drafts` chained MTP draft tokens for `slot`,
+    /// starting from `anchor_token` and the slot's captured MTP hidden.
+    /// Ensures the slot's lazy MTP state; bails when no hidden has been
+    /// captured yet (a target forward must run first).
+    pub fn mtp_draft_block(
+        &mut self,
+        slot: &mut Qwen4SlotStateGpu,
+        anchor_token: u32,
+        n_drafts: usize,
+    ) -> Result<Vec<u32>> {
+        slot.ensure_mtp_state(&self.weights, &self.stream)?;
+        let has_hidden = slot
+            .mtp
+            .as_ref()
+            .map(|m| m.has_hidden)
+            .unwrap_or(false);
+        if !has_hidden {
+            bail!(
+                "mtp_draft_block: slot has no captured MTP hidden yet \
+                 (run a target forward with SpecMethod::Mtp first)"
+            );
+        }
+        let rt = self
+            .mtp
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("mtp_draft_block: MTP runtime not attached"))?;
+        rt.draft_block(&self.weights, slot, anchor_token, n_drafts, &self.stream)
+    }
+
     /// Apply an explicit speculative-method selection (from `--spec` or the
     /// hardware profile). Hard-fails rather than silently degrading:
-    /// `Mtp` has no runtime until Phase 2, and `Dflash2` requires an
-    /// already-attached drafter.
+    /// `Mtp` succeeds iff the MTP head is attached, and `Dflash2` requires
+    /// an already-attached drafter.
     pub fn set_spec_method(&mut self, method: SpecMethod) -> Result<()> {
         match method {
-            SpecMethod::Mtp => bail!(
-                "--spec mtp: the MTP speculative runtime is not implemented yet (Phase 2); \
-                 refusing to start instead of silently falling back to another method"
-            ),
+            SpecMethod::Mtp => {
+                if self.mtp.is_none() {
+                    bail!(
+                        "--spec mtp requires an attached MTP head \
+                         (pack must carry mtp.* tensors; attach via attach_mtp)"
+                    );
+                }
+                self.spec_method = SpecMethod::Mtp;
+            }
             SpecMethod::Dflash2 => {
                 if self.dflash2.is_none() {
                     bail!(
@@ -4013,6 +4169,37 @@ impl Qwen4Executor {
                     for s in slots.iter_mut() {
                         s.pos += *k_steps;
                     }
+                }
+            }
+        }
+
+        // MTP hidden capture (Phase 2): when the MTP method is active, copy
+        // the final row's 4-stream hidden (`scratch.h_cur` row `rows - 1`,
+        // [8192] F32) into the slot's MTP hidden buffer — this is the
+        // recurrence input the MTP layer consumes on the next draft block.
+        // Same D2D-memcpy pattern as the DFlash2 tap capture above. Gated
+        // on `SpecMethod::Mtp`, so DFlash2/None modes do zero extra work.
+        // Single-target only in v1 (batch lanes stay non-MTP). This also
+        // covers the plain single-token decode path: `forward_tokens_sampled`
+        // and the graphed decode both route through `forward_chunk_inner`.
+        if self.spec_method == SpecMethod::Mtp {
+            if let Qwen4SlotTarget::Single(slot) = &mut target {
+                slot.ensure_mtp_state(&self.weights, &self.stream)?;
+                if let Some(ref mut m) = slot.mtp {
+                    let hc_dim_usize = hc_dim as usize;
+                    let src = unsafe {
+                        (self.scratch.h_cur.as_ptr() as *const f32)
+                            .add((rows - 1) * hc_dim_usize)
+                    };
+                    check(unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            m.hidden.as_mut_ptr(),
+                            src as *const std::ffi::c_void,
+                            hc_dim_usize * 4,
+                            st,
+                        )
+                    })?;
+                    m.has_hidden = true;
                 }
             }
         }

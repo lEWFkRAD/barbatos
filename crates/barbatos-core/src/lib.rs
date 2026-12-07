@@ -6,6 +6,7 @@ pub mod dual_motor;
 pub mod executor;
 pub mod qwen4_dflash2;
 pub mod qwen4_executor;
+pub mod qwen4_mtp;
 pub mod qwen4_loop_v4;
 pub mod qwen4_weights;
 pub mod runtime;
@@ -29,14 +30,15 @@ pub use qwen4_dflash2::{
     Qwen4TapMode, QDF2_BLOCK, QDF2_MAX_DRAFTS,
 };
 pub use qwen4_executor::{
-    compute_ple_row_ids, Qwen4Executor, Qwen4LoopConfig, Qwen4SamplingParams, Qwen4SlotStateGpu,
-    Qwen4SpecStepResult, SpecMethod, TopKLogitSummary, QWEN4_MAX_BATCH_DECODE,
-    QWEN4_MAX_EXEC_ROWS,
+    compute_ple_row_ids, mtp_slot_sizes, Qwen4Executor, Qwen4LoopConfig, Qwen4MtpSlotState,
+    Qwen4SamplingParams, Qwen4SlotStateGpu, Qwen4SpecStepResult, SpecMethod, TopKLogitSummary,
+    QWEN4_MAX_BATCH_DECODE, QWEN4_MAX_EXEC_ROWS,
 };
+pub use qwen4_mtp::{Qwen4MtpRuntime, Qwen4MtpScratch};
 pub use qwen4_loop_v4::{Qwen4LoopAdapterV4, Qwen4LoopV4Meta};
 pub use qwen4_weights::{
-    Qwen4GdnWeights, Qwen4HcWeights, Qwen4LayerWeights, Qwen4MixerWeights, Qwen4PleLayerWeights,
-    Qwen4QsaWeights, Qwen4Weights,
+    mtp_tensor_names, Qwen4GdnWeights, Qwen4HcWeights, Qwen4LayerWeights, Qwen4MixerWeights,
+    Qwen4MtpWeights, Qwen4PleLayerWeights, Qwen4QsaWeights, Qwen4Weights,
 };
 pub use runtime::{ChatTurnRequest, EngineConfig, EngineEvent, BarbatosEngine, TurnPriority};
 pub use weights::{Inkling2Weights, LayerWeights, LoopCtrlWeights};
