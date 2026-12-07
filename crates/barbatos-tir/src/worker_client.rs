@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -13,12 +14,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::security::redact_secrets;
 
 /// Default RPC call timeout (2.5 seconds).
 pub const DEFAULT_WORKER_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// Default maximum pooled concurrent Unix-socket connections to `tir_worker.py`.
+pub const DEFAULT_WORKER_POOL_SIZE: usize = 8;
 
 /// Default maximum response output bytes returned to the model after redaction.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32_768;
@@ -38,6 +42,8 @@ pub struct TirWorkerConfig {
     /// When false (default), wider permissions emit a warning log while `SO_PEERCRED` UID
     /// verification is still strictly enforced.
     pub require_strict_socket_permissions: bool,
+    /// Maximum concurrent Unix-socket connections in the worker pool (for parallel TIR batches).
+    pub max_pool_size: usize,
 }
 
 impl TirWorkerConfig {
@@ -49,6 +55,7 @@ impl TirWorkerConfig {
             max_rpc_line_bytes: DEFAULT_MAX_RPC_LINE_BYTES,
             redact_output: true,
             require_strict_socket_permissions: false,
+            max_pool_size: DEFAULT_WORKER_POOL_SIZE,
         }
     }
 
@@ -69,6 +76,11 @@ impl TirWorkerConfig {
 
     pub fn with_strict_socket_permissions(mut self, require: bool) -> Self {
         self.require_strict_socket_permissions = require;
+        self
+    }
+
+    pub fn with_max_pool_size(mut self, max_pool_size: usize) -> Self {
+        self.max_pool_size = max_pool_size.max(1);
         self
     }
 }
@@ -94,25 +106,30 @@ struct WireResponse {
     ms: Option<f64>,
 }
 
-#[derive(Default)]
-struct ConnState {
-    reader: Option<BufReader<UnixStream>>,
+struct PooledConn {
+    reader: BufReader<UnixStream>,
+    #[allow(dead_code)]
     generation: u64,
 }
 
-/// Async Unix-domain-socket client for talking to the `0600` Tier-1 `tir_worker` daemon.
+/// Async pooled Unix-domain-socket client for talking to the `0600` Tier-1 `tir_worker` daemon.
 ///
 /// Features:
-/// - Persistent connection with automatic single-attempt reconnect on broken pipe / EOF for
-///   idempotent methods (never auto-retrying mutating `sandbox_*` RPCs or oversized responses).
-/// - Connection generation tracking so a mutex-wait timeout never drops another caller's healthy stream.
+/// - Bounded connection pool (`max_pool_size`, default 8) so parallel TIR read batches execute
+///   truly concurrently against `tir_worker.py`'s multi-threaded `TirUnixServer`.
+/// - Automatic single-attempt reconnect on broken pipe / EOF for idempotent methods (never
+///   auto-retrying mutating `sandbox_*` RPCs or oversized responses).
+/// - Per-call isolation: a timed-out or failed call drops only its own connection without
+///   affecting healthy sibling connections in flight.
 /// - Unix socket permission verification and `SO_PEERCRED` same-UID enforcement on connect.
 /// - Per-call timeout enforcement (`tokio::time::timeout`).
 /// - Bounded response line reading & UTF-8-safe output byte capping.
 /// - Defense-in-depth secret redaction via `redact_secrets`.
 pub struct TirWorkerClient {
     config: TirWorkerConfig,
-    conn: Mutex<ConnState>,
+    pool_sem: Arc<Semaphore>,
+    idle: Mutex<Vec<PooledConn>>,
+    next_gen: AtomicU64,
 }
 
 impl std::fmt::Debug for TirWorkerClient {
@@ -121,15 +138,19 @@ impl std::fmt::Debug for TirWorkerClient {
             .field("socket_path", &self.config.socket_path)
             .field("timeout", &self.config.timeout)
             .field("max_output_bytes", &self.config.max_output_bytes)
+            .field("max_pool_size", &self.config.max_pool_size)
             .finish()
     }
 }
 
 impl TirWorkerClient {
     pub fn new(config: TirWorkerConfig) -> Self {
+        let cap = config.max_pool_size.max(1);
         Self {
             config,
-            conn: Mutex::new(ConnState::default()),
+            pool_sem: Arc::new(Semaphore::new(cap)),
+            idle: Mutex::new(Vec::with_capacity(cap)),
+            next_gen: AtomicU64::new(1),
         }
     }
 
@@ -189,17 +210,10 @@ impl TirWorkerClient {
         Ok(resp.latency_ms)
     }
 
-    /// Drop any cached Unix socket connection.
+    /// Drop all cached idle Unix socket connections.
     pub async fn disconnect(&self) {
-        let mut guard = self.conn.lock().await;
-        guard.reader = None;
-    }
-
-    async fn disconnect_if_generation(&self, generation: u64) {
-        let mut guard = self.conn.lock().await;
-        if guard.generation == generation {
-            guard.reader = None;
-        }
+        let mut guard = self.idle.lock().await;
+        guard.clear();
     }
 
     async fn connect(&self) -> Result<UnixStream> {
@@ -277,17 +291,12 @@ impl TirWorkerClient {
         payload.push(b'\n');
 
         let allow_retry = !is_mutating_worker_method(method);
-        let active_gen = AtomicU64::new(0);
-        let fut = self.exchange_with_reconnect(&payload, allow_retry, &active_gen);
+        let fut = self.exchange_with_reconnect(&payload, allow_retry);
         let raw_line = match tokio::time::timeout(timeout, fut).await {
             Ok(res) => res?,
             Err(_) => {
-                // Only drop the cached stream if THIS call actually touched that generation,
-                // preventing a waiter that timed out on the mutex from breaking another caller's live stream.
-                let touched_gen = active_gen.load(Ordering::SeqCst);
-                if touched_gen != 0 {
-                    self.disconnect_if_generation(touched_gen).await;
-                }
+                // Dropping `fut` drops only this call's checked-out stream and releases its
+                // semaphore permit cleanly without disturbing any healthy sibling streams.
                 return Err(anyhow!(
                     "TIR worker call '{method}' timed out after {:.2}s",
                     timeout.as_secs_f64()
@@ -326,31 +335,45 @@ impl TirWorkerClient {
         }
     }
 
-    async fn exchange_with_reconnect(
-        &self,
-        payload: &[u8],
-        allow_retry: bool,
-        active_gen: &AtomicU64,
-    ) -> Result<String> {
-        let mut guard = self.conn.lock().await;
+    async fn exchange_with_reconnect(&self, payload: &[u8], allow_retry: bool) -> Result<String> {
+        let _permit = self
+            .pool_sem
+            .acquire()
+            .await
+            .map_err(|_| anyhow!("TIR worker connection pool closed"))?;
         let max_attempts = if allow_retry { 2 } else { 1 };
         let mut last_err: Option<anyhow::Error> = None;
 
         for attempt in 0..max_attempts {
-            if guard.reader.is_none() {
+            let mut conn = {
+                let mut idle = self.idle.lock().await;
+                idle.pop()
+            };
+            if conn.is_none() {
                 let stream = self.connect().await?;
-                let next_gen = guard.generation.wrapping_add(1).max(1);
-                guard.generation = next_gen;
-                guard.reader = Some(BufReader::new(stream));
+                let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
+                conn = Some(PooledConn {
+                    reader: BufReader::new(stream),
+                    generation: gen,
+                });
             }
 
-            let cur_gen = guard.generation;
-            active_gen.store(cur_gen, Ordering::SeqCst);
-            let reader = guard.reader.as_mut().expect("connection initialized");
-            match send_and_read_line(reader, payload, self.config.max_rpc_line_bytes).await {
-                Ok(line) => return Ok(line),
+            let mut active = conn.expect("connection initialized");
+            match send_and_read_line(
+                &mut active.reader,
+                payload,
+                self.config.max_rpc_line_bytes,
+            )
+            .await
+            {
+                Ok(line) => {
+                    let mut idle = self.idle.lock().await;
+                    if idle.len() < self.config.max_pool_size.max(1) {
+                        idle.push(active);
+                    }
+                    return Ok(line);
+                }
                 Err(WireIoError::OversizedLine(limit)) => {
-                    guard.reader = None;
                     return Err(anyhow!(
                         "TIR worker response exceeded max line limit ({limit} bytes)"
                     ));
@@ -362,7 +385,6 @@ impl TirWorkerClient {
                         socket = %self.config.socket_path.display(),
                         "TIR worker socket I/O error; resetting connection"
                     );
-                    guard.reader = None;
                     last_err = Some(e);
                 }
             }
