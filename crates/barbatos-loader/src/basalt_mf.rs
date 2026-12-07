@@ -55,7 +55,7 @@ unsafe impl Sync for PleMmap {}
 
 impl PleMmap {
     fn map_section(file: &File, offset: u64, bytes: u64) -> Option<Self> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             extern "C" {
                 fn mmap(
@@ -103,7 +103,7 @@ impl PleMmap {
                 len,
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (file, offset, bytes);
             None
@@ -118,7 +118,7 @@ impl PleMmap {
 
 impl Drop for PleMmap {
     fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             extern "C" {
                 fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
@@ -834,9 +834,10 @@ impl BasaltContainer {
             let m = PleMmap::map_section(&file, sec.offset, sec.bytes)?;
             // Non-blocking sequential page-cache pre-warmer (eliminates random NVMe page faults
             // during Qwen4 PLE n-gram gathers with zero VRAM cost; disable via BARBATOS_PLE_PREWARM=0).
+            let default_prewarm = !cfg!(target_os = "macos");
             let prewarm = std::env::var("BARBATOS_PLE_PREWARM")
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(true);
+                .unwrap_or(default_prewarm);
             if prewarm {
                 if let Ok(f_clone) = file.try_clone() {
                     let stop = Arc::clone(&ple_prewarm_stop);

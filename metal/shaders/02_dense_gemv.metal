@@ -860,10 +860,17 @@ kernel void platos_key_inject_kernel(
             nh_tot += s_nh[w];
             np_tot += s_np[w];
         }
-        float denom = sqrt(fmax(nh_tot * np_tot, 1e-12f));
-        float cos_sim = fmax(0.0f, d_tot / denom);
-        float sig = 1.0f / (1.0f + exp(-(gate_logit[r] + bias_g)));
-        s_g = g_max * sig * fmax(0.0f, 1.0f - lambda_div * cos_sim * cos_sim);
+        float cos_sim = (nh_tot > 0.0f && np_tot > 0.0f)
+            ? fmin(1.0f, fmax(-1.0f, d_tot * rsqrt(nh_tot) * rsqrt(np_tot)))
+            : 0.0f;
+        if (cos_sim < -1e-4f) {
+            s_g = 0.0f;
+        } else {
+            float pos_cos = fmax(0.0f, cos_sim);
+            float div_damp = fmax(0.0f, 1.0f - lambda_div * pos_cos * pos_cos);
+            float sig = 1.0f / (1.0f + exp(-(gate_logit[r] + bias_g)));
+            s_g = g_max * sig * div_damp;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float g = s_g;
