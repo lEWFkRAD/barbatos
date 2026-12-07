@@ -75,6 +75,19 @@ if [[ -n "${BARBATOS_PLATOS_KEY:-}" ]]; then
   fi
 fi
 
+if [[ -n "${BARBATOS_PROFILE:-}" ]]; then
+  # Supports plain paths and `path.json#profile_id` fragments (parsed by barbatos serve).
+  profile_path="${BARBATOS_PROFILE%#*}"
+  if [[ -f "$profile_path" ]]; then
+    args+=(--profile "$BARBATOS_PROFILE")
+    if [[ -n "${BARBATOS_PROFILE_ID:-}" ]]; then
+      args+=(--profile-id "$BARBATOS_PROFILE_ID")
+    fi
+  else
+    echo "WARN: BARBATOS_PROFILE='$BARBATOS_PROFILE' does not exist; skipping hardware profile" >&2
+  fi
+fi
+
 exec "$BARBATOS_BIN" serve \
   --model "$BARBATOS_MODEL" \
   --bind "$BARBATOS_BIND" \
