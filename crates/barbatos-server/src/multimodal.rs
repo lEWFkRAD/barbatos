@@ -70,19 +70,133 @@ pub enum FlexibleContent {
     Other(Value),
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct FlexibleChatMessage {
     pub role: String,
-    #[serde(default)]
     pub content: Option<FlexibleContent>,
-    #[serde(default, alias = "reasoning")]
     pub reasoning_content: Option<String>,
-    #[serde(default)]
     pub tool_calls: Option<Vec<Value>>,
-    #[serde(default)]
     pub tool_call_id: Option<String>,
-    #[serde(default)]
     pub name: Option<String>,
+}
+
+// Manual Deserialize for FlexibleChatMessage: serde's derive rejects a
+// repeated `reasoning_content` key with "duplicate field" (HTTP 422), but
+// some clients (e.g. Hermes replaying Qwen history) emit that field twice
+// on one assistant message. Tolerate duplicates for `reasoning_content`
+// (and its `reasoning` alias) only -- last value wins. Every other field
+// keeps the derive's strict duplicate-field behaviour.
+impl<'de> Deserialize<'de> for FlexibleChatMessage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Role,
+            Content,
+            #[serde(alias = "reasoning")]
+            ReasoningContent,
+            ToolCalls,
+            ToolCallId,
+            Name,
+            #[serde(other)]
+            Unknown,
+        }
+
+        struct FlexibleChatMessageVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for FlexibleChatMessageVisitor {
+            type Value = FlexibleChatMessage;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("struct FlexibleChatMessage")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<FlexibleChatMessage, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut role: Option<String> = None;
+                let mut content: Option<FlexibleContent> = None;
+                let mut content_seen = false;
+                let mut reasoning_content: Option<String> = None;
+                let mut tool_calls: Option<Vec<Value>> = None;
+                let mut tool_calls_seen = false;
+                let mut tool_call_id: Option<String> = None;
+                let mut tool_call_id_seen = false;
+                let mut name: Option<String> = None;
+                let mut name_seen = false;
+
+                while let Some(key) = map.next_key::<Field>()? {
+                    match key {
+                        Field::Role => {
+                            if role.is_some() {
+                                return Err(serde::de::Error::duplicate_field("role"));
+                            }
+                            role = Some(map.next_value()?);
+                        }
+                        Field::Content => {
+                            if content_seen {
+                                return Err(serde::de::Error::duplicate_field("content"));
+                            }
+                            content_seen = true;
+                            content = map.next_value()?;
+                        }
+                        Field::ReasoningContent => {
+                            // Duplicate-tolerant: last value wins.
+                            reasoning_content = map.next_value()?;
+                        }
+                        Field::ToolCalls => {
+                            if tool_calls_seen {
+                                return Err(serde::de::Error::duplicate_field("tool_calls"));
+                            }
+                            tool_calls_seen = true;
+                            tool_calls = map.next_value()?;
+                        }
+                        Field::ToolCallId => {
+                            if tool_call_id_seen {
+                                return Err(serde::de::Error::duplicate_field("tool_call_id"));
+                            }
+                            tool_call_id_seen = true;
+                            tool_call_id = map.next_value()?;
+                        }
+                        Field::Name => {
+                            if name_seen {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name_seen = true;
+                            name = map.next_value()?;
+                        }
+                        Field::Unknown => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let role = role.ok_or_else(|| serde::de::Error::missing_field("role"))?;
+                Ok(FlexibleChatMessage {
+                    role,
+                    content,
+                    reasoning_content,
+                    tool_calls,
+                    tool_call_id,
+                    name,
+                })
+            }
+        }
+
+        const FIELDS: &[&str] = &[
+            "role",
+            "content",
+            "reasoning_content",
+            "tool_calls",
+            "tool_call_id",
+            "name",
+        ];
+        deserializer.deserialize_struct("FlexibleChatMessage", FIELDS, FlexibleChatMessageVisitor)
+    }
 }
 
 impl FlexibleChatMessage {
@@ -574,6 +688,27 @@ mod tests {
             tool_msg.content.as_deref(),
             Some("[workspace]\nmembers = [\"crates/barbatos-server\"]")
         );
+    }
+
+    #[test]
+    fn deserializes_duplicate_reasoning_content_last_wins() {
+        // Raw JSON (from_str, not from_value/json! which would dedupe keys):
+        // Hermes replaying Qwen history can emit reasoning_content twice on
+        // one assistant message; this must not fail deserialization.
+        let msg: FlexibleChatMessage = serde_json::from_str(
+            r#"{"role":"assistant","content":"hi","reasoning_content":"first","reasoning_content":"second"}"#,
+        )
+        .expect("duplicate reasoning_content must deserialize");
+        let norm = msg.into_chat_message();
+        assert_eq!(norm.reasoning_content.as_deref(), Some("second"));
+
+        // Mixed name + alias is also a duplicate and must be tolerated.
+        let msg: FlexibleChatMessage = serde_json::from_str(
+            r#"{"role":"assistant","content":"hi","reasoning":"alias","reasoning_content":"main"}"#,
+        )
+        .expect("reasoning alias + reasoning_content must deserialize");
+        let norm = msg.into_chat_message();
+        assert_eq!(norm.reasoning_content.as_deref(), Some("main"));
     }
 
     #[test]
