@@ -13,8 +13,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::traits::{
-    Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry, ModelArch, ModelPack, PleTableSpec,
-    Qwen4ModelGeometry, TensorSpec, TokenizerAssets,
+    detect_mtp_geometry, Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry, ModelArch, ModelPack,
+    MtpGeometry, PleTableSpec, Qwen4ModelGeometry, TensorSpec, TokenizerAssets,
 };
 
 pub const BASALTMF_MAGIC: &[u8; 8] = b"BASALTMF";
@@ -170,6 +170,7 @@ pub struct BasaltContainer {
     tensors: BTreeMap<String, TensorSpec>,
     experts: Vec<ExpertLayerSpec>,
     mtp_experts: Vec<ExpertLayerSpec>,
+    mtp_geometry: Option<MtpGeometry>,
     rsi_patch_tag: Option<String>,
     ple_mmap: Option<PleMmap>,
     ple_prewarm_stop: Arc<AtomicBool>,
@@ -863,6 +864,13 @@ impl BasaltContainer {
             Some(m)
         });
 
+        // MTP/NextN head presence is derived from the tensor manifest +
+        // the parsed mtp/experts section count (pure detection, no I/O).
+        let mtp_geometry = detect_mtp_geometry(
+            tensors.keys().map(|s| s.as_str()),
+            mtp_experts.len(),
+        );
+
         Ok(Self {
             path,
             file,
@@ -874,6 +882,7 @@ impl BasaltContainer {
             tensors,
             experts,
             mtp_experts,
+            mtp_geometry,
             rsi_patch_tag,
             ple_mmap,
             ple_prewarm_stop,
@@ -941,6 +950,12 @@ impl BasaltContainer {
         Ok(digest == sec.sha256)
     }
 
+    /// MTP/NextN head geometry derived at open time from the tensor
+    /// manifest (see `detect_mtp_geometry`). `None` = pack has no MTP head.
+    pub fn mtp_geometry(&self) -> Option<MtpGeometry> {
+        self.mtp_geometry
+    }
+
     pub fn mtp_expert_layer(&self, layer: usize) -> Option<&ExpertLayerSpec> {
         self.mtp_experts
             .binary_search_by_key(&layer, |e| e.layer)
@@ -996,6 +1011,10 @@ impl ModelPack for BasaltContainer {
 
     fn dflash2_geometry(&self) -> Option<&Dflash2Geometry> {
         self.dflash2.as_ref()
+    }
+
+    fn mtp_geometry(&self) -> Option<MtpGeometry> {
+        self.mtp_geometry
     }
 
     fn tensor_meta(&self, name: &str) -> Option<&TensorSpec> {
