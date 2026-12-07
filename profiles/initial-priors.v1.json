@@ -1,0 +1,796 @@
+{
+  "schema_version": "1.0.0",
+  "generated_at": "2026-12-06T19:45:00-05:00",
+  "lookup_rules": {
+    "exact_match_keys": [
+      "vendor",
+      "arch_tag",
+      "gpu_model",
+      "gpu_count",
+      "mem_class"
+    ],
+    "nearest_neighbor_order": [
+      "1. Filter to same vendor and mem_class (dedicated vs unified vs cpu).",
+      "2. Filter to profiles where safety_envelope.estimated_vram_gib + safety_envelope.min_free_vram_gib <= detected_vram_gib.",
+      "3. Prefer exact arch_tag match (e.g. sm_120 -> sm_120); otherwise fall back to nearest lower SM tier with compatible native_dtypes.",
+      "4. Rank remaining candidates by abs(bandwidth_gbps - detected_bandwidth_gbps) ascending, preferring verified_physical over verified_community over estimated_prior.",
+      "5. Scale slots and max_ctx down proportionally if detected_vram_gib < profile.hardware_fingerprint.vram_gib."
+    ]
+  },
+  "profiles": [
+    {
+      "schema_version": "1.0.0",
+      "profile_id": "sm120-rtxpro6000-96g-twin-reactor-v1",
+      "provenance": {
+        "status": "verified_physical",
+        "source": "onyx-linux:barbatos-eval-2026-12-05 (commit 26e6a4c)",
+        "engine_commit": "26e6a4c",
+        "recorded_at": "2026-12-05T21:40:00-05:00",
+        "profile_sha256": "32421b0b21c823b90b8c6beba0bea6efb0c22d416b6cacf4f6ebfef067000ece"
+      },
+      "hardware_fingerprint": {
+        "vendor": "nvidia",
+        "backend": "barbatos-cuda",
+        "arch_tag": "sm_120",
+        "gpu_model": "RTX PRO 6000 Blackwell Workstation Edition",
+        "gpu_count": 1,
+        "mem_class": "dedicated",
+        "vram_gib": 96,
+        "bandwidth_gbps": 1792,
+        "interconnect": "pcie5",
+        "host_ram_gib": 128,
+        "driver_min": "580.0",
+        "cuda_min": "13.0",
+        "native_dtypes": [
+          "fp16",
+          "bf16",
+          "tf32",
+          "int8",
+          "fp8",
+          "nvfp4",
+          "mxfp4"
+        ]
+      },
+      "model_target": {
+        "mode": "twin_reactor",
+        "primary_model": "Inkling-2-Mini-Uncensored-Onyx-RSI-v7-TIR-s5-DFlash2",
+        "primary_quant": "NVFP4-q8coda",
+        "primary_pack_sha256": null,
+        "peer_model": "Qwen4-35B-A3B-Obliterated",
+        "peer_quant": "NVFP4-q8coda",
+        "dflash2_drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+        "loop_adapter": "qwen4-loop-v4-t3 (optional +11.8 GiB)",
+        "platos_key": "platos_key_v2_obliterated.pkey"
+      },
+      "runtime_config": {
+        "max_ctx": 327680,
+        "slots": 7,
+        "kv_quant": "fp8",
+        "auto_residual_compact": true,
+        "dflash2_enabled": true,
+        "dflash2_draft_conf": 0.55,
+        "dflash2_batch_conf": 0.7,
+        "dflash2_verify_block": 8,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": true,
+        "prefill_chunk_rows": 2048,
+        "qsa_split_k": 32,
+        "moe_m_tile": 128,
+        "tir_enabled": true,
+        "nvme_kv_slab": true,
+        "extra_env": {
+          "BARBATOS_QWEN4_SLOTS": "7",
+          "BARBATOS_QWEN4_TIR": "1"
+        }
+      },
+      "safety_envelope": {
+        "estimated_vram_gib": 62.4,
+        "min_free_vram_gib": 8.0,
+        "host_ram_reserve_pct": 5.0,
+        "max_temp_c": 83,
+        "turbofit_ceiling_tier": "96gb-dedicated",
+        "stepdown_ladder": [
+          "sm120-rtxpro6000-96g-qwen4-c12-v1",
+          "sm120-rtx5090-32g-inkling-v1",
+          "turbofit:auto"
+        ]
+      },
+      "scorecard": {
+        "workload_preset": "interactive",
+        "short_ttft_ms": 49.0,
+        "cold_6k_prefill_tok_s": 11400.0,
+        "warm_prefix_reuse_tok_s": 110600.0,
+        "c1_decode_tok_s": 256.0,
+        "c1_code_tir_decode_tok_s": 264.0,
+        "c4_aggregate_tok_s": null,
+        "c8_aggregate_tok_s": 579.0,
+        "parity_canary_passed": true,
+        "composite_score": null
+      }
+    },
+    {
+      "schema_version": "1.0.0",
+      "profile_id": "sm120-rtxpro6000-96g-qwen4-c12-v1",
+      "provenance": {
+        "status": "verified_physical",
+        "source": "onyx-linux:20-qwen4-c12.conf (2026-12-06)",
+        "engine_commit": "26e6a4c",
+        "recorded_at": "2026-12-06T12:00:00-05:00",
+        "profile_sha256": "1285bea9c1748a0e19b836c52db912b55a375c93ecf858047fac64fd1c13ab74"
+      },
+      "hardware_fingerprint": {
+        "vendor": "nvidia",
+        "backend": "barbatos-cuda",
+        "arch_tag": "sm_120",
+        "gpu_model": "RTX PRO 6000 Blackwell Workstation Edition",
+        "gpu_count": 1,
+        "mem_class": "dedicated",
+        "vram_gib": 96,
+        "bandwidth_gbps": 1792,
+        "interconnect": "pcie5",
+        "host_ram_gib": 128,
+        "driver_min": "580.0",
+        "cuda_min": "13.0",
+        "native_dtypes": [
+          "fp16",
+          "bf16",
+          "tf32",
+          "int8",
+          "fp8",
+          "nvfp4",
+          "mxfp4"
+        ]
+      },
+      "model_target": {
+        "mode": "single_qwen4",
+        "primary_model": "Qwen4-35B-A3B-Obliterated",
+        "primary_quant": "NVFP4-q8coda",
+        "primary_pack_sha256": null,
+        "peer_model": null,
+        "peer_quant": null,
+        "dflash2_drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+        "loop_adapter": null,
+        "platos_key": null
+      },
+      "runtime_config": {
+        "max_ctx": 327680,
+        "slots": 12,
+        "kv_quant": "fp8",
+        "auto_residual_compact": true,
+        "dflash2_enabled": true,
+        "dflash2_draft_conf": 0.55,
+        "dflash2_batch_conf": 0.7,
+        "dflash2_verify_block": 8,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": true,
+        "prefill_chunk_rows": 2048,
+        "qsa_split_k": 32,
+        "moe_m_tile": 128,
+        "tir_enabled": true,
+        "nvme_kv_slab": true,
+        "extra_env": {
+          "BARBATOS_QWEN4_SLOTS": "12",
+          "BARBATOS_QWEN4_DEFAULT_PASSES": "1",
+          "BARBATOS_QWEN4_TIR": "1"
+        }
+      },
+      "safety_envelope": {
+        "estimated_vram_gib": 75.8,
+        "min_free_vram_gib": 8.0,
+        "host_ram_reserve_pct": 5.0,
+        "max_temp_c": 83,
+        "turbofit_ceiling_tier": "96gb-dedicated",
+        "stepdown_ladder": [
+          "sm120-rtx5090-32g-inkling-v1",
+          "turbofit:auto"
+        ]
+      },
+      "scorecard": {
+        "workload_preset": "office_multiuser",
+        "short_ttft_ms": 60.0,
+        "cold_6k_prefill_tok_s": 3875.0,
+        "warm_prefix_reuse_tok_s": 84821.0,
+        "c1_decode_tok_s": 461.5,
+        "c1_code_tir_decode_tok_s": 264.0,
+        "c4_aggregate_tok_s": null,
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": true,
+        "composite_score": null
+      }
+    },
+    {
+      "schema_version": "1.0.0",
+      "profile_id": "sm120-rtx5090-32g-inkling-v1",
+      "provenance": {
+        "status": "estimated_prior",
+        "source": "derived-from-gb202-1792gbps + inkling-19g-pack (awaiting physical receipt)",
+        "engine_commit": null,
+        "recorded_at": "2026-12-06T19:45:00-05:00",
+        "profile_sha256": "51ba321704675c9869e4547ae965c15fcf5345274678bb2f97184a77c2bf481a"
+      },
+      "hardware_fingerprint": {
+        "vendor": "nvidia",
+        "backend": "barbatos-cuda",
+        "arch_tag": "sm_120",
+        "gpu_model": "RTX 5090",
+        "gpu_count": 1,
+        "mem_class": "dedicated",
+        "vram_gib": 32,
+        "bandwidth_gbps": 1792,
+        "interconnect": "pcie5",
+        "host_ram_gib": 64,
+        "driver_min": "580.0",
+        "cuda_min": "13.0",
+        "native_dtypes": [
+          "fp16",
+          "bf16",
+          "tf32",
+          "int8",
+          "fp8",
+          "nvfp4",
+          "mxfp4"
+        ]
+      },
+      "model_target": {
+        "mode": "single_inkling",
+        "primary_model": "Inkling-2-Mini-Uncensored-Onyx-RSI-v7-TIR-s5-DFlash2",
+        "primary_quant": "NVFP4-q8coda",
+        "primary_pack_sha256": null,
+        "peer_model": null,
+        "peer_quant": null,
+        "dflash2_drafter": "bundled-in-pack",
+        "loop_adapter": null,
+        "platos_key": null
+      },
+      "runtime_config": {
+        "max_ctx": 131072,
+        "slots": 4,
+        "kv_quant": "fp8",
+        "auto_residual_compact": true,
+        "dflash2_enabled": true,
+        "dflash2_draft_conf": 0.55,
+        "dflash2_batch_conf": 0.7,
+        "dflash2_verify_block": 8,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": true,
+        "prefill_chunk_rows": 1024,
+        "qsa_split_k": 32,
+        "moe_m_tile": 128,
+        "tir_enabled": true,
+        "nvme_kv_slab": true,
+        "extra_env": {}
+      },
+      "safety_envelope": {
+        "estimated_vram_gib": 25.5,
+        "min_free_vram_gib": 3.5,
+        "host_ram_reserve_pct": 5.0,
+        "max_temp_c": 83,
+        "turbofit_ceiling_tier": "32gb-dedicated",
+        "stepdown_ladder": [
+          "max_ctx:65536",
+          "slots:2",
+          "turbofit:32gb-qwen3.8-27b-iq3s"
+        ]
+      },
+      "scorecard": {
+        "workload_preset": "interactive",
+        "short_ttft_ms": null,
+        "cold_6k_prefill_tok_s": null,
+        "warm_prefix_reuse_tok_s": null,
+        "c1_decode_tok_s": null,
+        "c1_code_tir_decode_tok_s": null,
+        "c4_aggregate_tok_s": null,
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": null,
+        "composite_score": null
+      }
+    },
+    {
+      "schema_version": "1.0.0",
+      "profile_id": "sm89-rtx4090-24g-inkling-v1",
+      "provenance": {
+        "status": "estimated_prior",
+        "source": "derived-from-sm89-1008gbps + club-3090-dtype-matrix (awaiting physical receipt)",
+        "engine_commit": null,
+        "recorded_at": "2026-12-06T19:45:00-05:00",
+        "profile_sha256": "11f18dc0cebb9f43757cc3bf0ec7399622ce6ce60d32ac705236471896af9d17"
+      },
+      "hardware_fingerprint": {
+        "vendor": "nvidia",
+        "backend": "barbatos-cuda",
+        "arch_tag": "sm_89",
+        "gpu_model": "RTX 4090",
+        "gpu_count": 1,
+        "mem_class": "dedicated",
+        "vram_gib": 24,
+        "bandwidth_gbps": 1008,
+        "interconnect": "pcie4",
+        "host_ram_gib": 64,
+        "driver_min": "560.0",
+        "cuda_min": "12.6",
+        "native_dtypes": [
+          "fp16",
+          "bf16",
+          "tf32",
+          "int8",
+          "fp8"
+        ]
+      },
+      "model_target": {
+        "mode": "single_inkling",
+        "primary_model": "Inkling-2-Mini-Uncensored-Onyx-RSI-v7-TIR-s5-DFlash2",
+        "primary_quant": "NVFP4-q8coda (fp16-dequant-tc)",
+        "primary_pack_sha256": null,
+        "peer_model": null,
+        "peer_quant": null,
+        "dflash2_drafter": "bundled-in-pack",
+        "loop_adapter": null,
+        "platos_key": null
+      },
+      "runtime_config": {
+        "max_ctx": 65536,
+        "slots": 2,
+        "kv_quant": "int8",
+        "auto_residual_compact": true,
+        "dflash2_enabled": true,
+        "dflash2_draft_conf": 0.6,
+        "dflash2_batch_conf": 0.7,
+        "dflash2_verify_block": 8,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": true,
+        "prefill_chunk_rows": 512,
+        "qsa_split_k": 16,
+        "moe_m_tile": 64,
+        "tir_enabled": true,
+        "nvme_kv_slab": true,
+        "extra_env": {}
+      },
+      "safety_envelope": {
+        "estimated_vram_gib": 21.2,
+        "min_free_vram_gib": 2.0,
+        "host_ram_reserve_pct": 5.0,
+        "max_temp_c": 83,
+        "turbofit_ceiling_tier": "24gb-dedicated",
+        "stepdown_ladder": [
+          "max_ctx:32768",
+          "slots:1",
+          "turbofit:24gb-qwen3.8-27b-iq3s"
+        ]
+      },
+      "scorecard": {
+        "workload_preset": "interactive",
+        "short_ttft_ms": null,
+        "cold_6k_prefill_tok_s": null,
+        "warm_prefix_reuse_tok_s": null,
+        "c1_decode_tok_s": null,
+        "c1_code_tir_decode_tok_s": null,
+        "c4_aggregate_tok_s": null,
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": null,
+        "composite_score": null
+      }
+    },
+    {
+      "schema_version": "1.0.0",
+      "profile_id": "sm86-rtx3090-24g-inkling-v1",
+      "provenance": {
+        "status": "estimated_prior",
+        "source": "pending-fenrir-MOD-5-physical-proof (Ampere sm_86, no native fp8/nvfp4)",
+        "engine_commit": null,
+        "recorded_at": "2026-12-06T19:45:00-05:00",
+        "profile_sha256": "96ceb6a68df081c1031aad2ec889d80248087c0b72ade6d4d812bbca21f2e073"
+      },
+      "hardware_fingerprint": {
+        "vendor": "nvidia",
+        "backend": "barbatos-cuda",
+        "arch_tag": "sm_86",
+        "gpu_model": "RTX 3090",
+        "gpu_count": 1,
+        "mem_class": "dedicated",
+        "vram_gib": 24,
+        "bandwidth_gbps": 936,
+        "interconnect": "pcie4",
+        "host_ram_gib": 64,
+        "driver_min": "550.0",
+        "cuda_min": "12.4",
+        "native_dtypes": [
+          "fp16",
+          "bf16",
+          "tf32",
+          "int8"
+        ]
+      },
+      "model_target": {
+        "mode": "single_inkling",
+        "primary_model": "Inkling-2-Mini-Uncensored-Onyx-RSI-v7-TIR-s5-DFlash2",
+        "primary_quant": "NVFP4-q8coda (fp16/int8-dequant-tc)",
+        "primary_pack_sha256": null,
+        "peer_model": null,
+        "peer_quant": null,
+        "dflash2_drafter": "bundled-in-pack",
+        "loop_adapter": null,
+        "platos_key": null
+      },
+      "runtime_config": {
+        "max_ctx": 65536,
+        "slots": 2,
+        "kv_quant": "int8",
+        "auto_residual_compact": true,
+        "dflash2_enabled": true,
+        "dflash2_draft_conf": 0.6,
+        "dflash2_batch_conf": 0.7,
+        "dflash2_verify_block": 8,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": true,
+        "prefill_chunk_rows": 512,
+        "qsa_split_k": 16,
+        "moe_m_tile": 64,
+        "tir_enabled": true,
+        "nvme_kv_slab": true,
+        "extra_env": {}
+      },
+      "safety_envelope": {
+        "estimated_vram_gib": 21.2,
+        "min_free_vram_gib": 2.0,
+        "host_ram_reserve_pct": 5.0,
+        "max_temp_c": 83,
+        "turbofit_ceiling_tier": "24gb-dedicated",
+        "stepdown_ladder": [
+          "max_ctx:32768",
+          "slots:1",
+          "turbofit:24gb-qwen3.8-27b-iq3s"
+        ]
+      },
+      "scorecard": {
+        "workload_preset": "interactive",
+        "short_ttft_ms": null,
+        "cold_6k_prefill_tok_s": null,
+        "warm_prefix_reuse_tok_s": null,
+        "c1_decode_tok_s": null,
+        "c1_code_tir_decode_tok_s": null,
+        "c4_aggregate_tok_s": null,
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": null,
+        "composite_score": null
+      }
+    },
+    {
+      "schema_version": "1.0.0",
+      "profile_id": "sm86-dual-rtx3090-48g-qwen4-v1",
+      "provenance": {
+        "status": "verified_community",
+        "source": "r/LocalLLM 2026-12-03 dual-3090 Qwen4-35B-A3B + RadixArk DFlash2 + 128K KV (llama.cpp ref ~300 tok/s/card)",
+        "engine_commit": null,
+        "recorded_at": "2026-12-06T19:45:00-05:00",
+        "profile_sha256": "950de557d947cca094eb51871890aeb870e1a76ff3c733e01536105043b9ea6d"
+      },
+      "hardware_fingerprint": {
+        "vendor": "nvidia",
+        "backend": "barbatos-cuda",
+        "arch_tag": "sm_86",
+        "gpu_model": "RTX 3090",
+        "gpu_count": 2,
+        "mem_class": "dedicated",
+        "vram_gib": 48,
+        "bandwidth_gbps": 1872,
+        "interconnect": "pcie4",
+        "host_ram_gib": 64,
+        "driver_min": "550.0",
+        "cuda_min": "12.4",
+        "native_dtypes": [
+          "fp16",
+          "bf16",
+          "tf32",
+          "int8"
+        ]
+      },
+      "model_target": {
+        "mode": "single_qwen4",
+        "primary_model": "Qwen4-35B-A3B-Obliterated",
+        "primary_quant": "NVFP4-q8coda",
+        "primary_pack_sha256": null,
+        "peer_model": null,
+        "peer_quant": null,
+        "dflash2_drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+        "loop_adapter": null,
+        "platos_key": null
+      },
+      "runtime_config": {
+        "max_ctx": 131072,
+        "slots": 4,
+        "kv_quant": "int8",
+        "auto_residual_compact": true,
+        "dflash2_enabled": true,
+        "dflash2_draft_conf": 0.55,
+        "dflash2_batch_conf": 0.7,
+        "dflash2_verify_block": 8,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": true,
+        "prefill_chunk_rows": 1024,
+        "qsa_split_k": 16,
+        "moe_m_tile": 64,
+        "tir_enabled": true,
+        "nvme_kv_slab": true,
+        "extra_env": {}
+      },
+      "safety_envelope": {
+        "estimated_vram_gib": 41.5,
+        "min_free_vram_gib": 4.0,
+        "host_ram_reserve_pct": 5.0,
+        "max_temp_c": 83,
+        "turbofit_ceiling_tier": "48gb-dedicated",
+        "stepdown_ladder": [
+          "max_ctx:65536",
+          "slots:2",
+          "sm86-rtx3090-24g-inkling-v1"
+        ]
+      },
+      "scorecard": {
+        "workload_preset": "interactive",
+        "short_ttft_ms": null,
+        "cold_6k_prefill_tok_s": null,
+        "warm_prefix_reuse_tok_s": null,
+        "c1_decode_tok_s": 300.0,
+        "c1_code_tir_decode_tok_s": null,
+        "c4_aggregate_tok_s": 596.0,
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": null,
+        "composite_score": null
+      }
+    },
+    {
+      "schema_version": "1.0.0",
+      "profile_id": "sm121-dgx-spark-128g-unified-qwen4-v1",
+      "provenance": {
+        "status": "estimated_prior",
+        "source": "gb10-sm121-unified-273gbps-moe-profile (awaiting physical receipt)",
+        "engine_commit": null,
+        "recorded_at": "2026-12-06T19:45:00-05:00",
+        "profile_sha256": "475ae917a73b7f9356ccca872c3ba5aa52e35bc1504e1b38d210422c41d9954c"
+      },
+      "hardware_fingerprint": {
+        "vendor": "nvidia",
+        "backend": "barbatos-cuda",
+        "arch_tag": "sm_121",
+        "gpu_model": "DGX Spark GB10",
+        "gpu_count": 1,
+        "mem_class": "unified",
+        "vram_gib": 128,
+        "bandwidth_gbps": 273,
+        "interconnect": "unified_fabric",
+        "host_ram_gib": 128,
+        "driver_min": "580.0",
+        "cuda_min": "13.0",
+        "native_dtypes": [
+          "fp16",
+          "bf16",
+          "tf32",
+          "int8",
+          "fp8",
+          "nvfp4",
+          "mxfp4"
+        ]
+      },
+      "model_target": {
+        "mode": "single_qwen4",
+        "primary_model": "Qwen4-35B-A3B-Obliterated",
+        "primary_quant": "NVFP4-q8coda",
+        "primary_pack_sha256": null,
+        "peer_model": null,
+        "peer_quant": null,
+        "dflash2_drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+        "loop_adapter": null,
+        "platos_key": null
+      },
+      "runtime_config": {
+        "max_ctx": 262144,
+        "slots": 4,
+        "kv_quant": "fp8",
+        "auto_residual_compact": true,
+        "dflash2_enabled": true,
+        "dflash2_draft_conf": 0.5,
+        "dflash2_batch_conf": 0.65,
+        "dflash2_verify_block": 8,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": true,
+        "prefill_chunk_rows": 1024,
+        "qsa_split_k": 16,
+        "moe_m_tile": 64,
+        "tir_enabled": true,
+        "nvme_kv_slab": false,
+        "extra_env": {}
+      },
+      "safety_envelope": {
+        "estimated_vram_gib": 44.0,
+        "min_free_vram_gib": 16.0,
+        "host_ram_reserve_pct": 10.0,
+        "max_temp_c": 85,
+        "turbofit_ceiling_tier": "128gb-unified",
+        "stepdown_ladder": [
+          "max_ctx:131072",
+          "turbofit:128gb-unified"
+        ]
+      },
+      "scorecard": {
+        "workload_preset": "interactive",
+        "short_ttft_ms": null,
+        "cold_6k_prefill_tok_s": null,
+        "warm_prefix_reuse_tok_s": null,
+        "c1_decode_tok_s": null,
+        "c1_code_tir_decode_tok_s": null,
+        "c4_aggregate_tok_s": null,
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": null,
+        "composite_score": null
+      }
+    },
+    {
+      "schema_version": "1.0.0",
+      "profile_id": "apple-m4max-64g-unified-fallback-v1",
+      "provenance": {
+        "status": "estimated_prior",
+        "source": "turbofit-unified-moe-ladder + m4max-546gbps (llama.cpp Metal until Barbatos Metal backend lands)",
+        "engine_commit": null,
+        "recorded_at": "2026-12-06T19:45:00-05:00",
+        "profile_sha256": "fcdf1333571b68a235e39c3cc5362e1c53e3bda01df2c5437146a3f45dd1f55f"
+      },
+      "hardware_fingerprint": {
+        "vendor": "apple",
+        "backend": "llama-cpp-metal",
+        "arch_tag": "apple_m4",
+        "gpu_model": "Apple M4 Max",
+        "gpu_count": 1,
+        "mem_class": "unified",
+        "vram_gib": 64,
+        "bandwidth_gbps": 546,
+        "interconnect": "unified_fabric",
+        "host_ram_gib": 64,
+        "driver_min": null,
+        "cuda_min": null,
+        "native_dtypes": [
+          "fp16",
+          "bf16",
+          "int8"
+        ]
+      },
+      "model_target": {
+        "mode": "turbofit_fallback",
+        "primary_model": "Qwen4-35B-A3B / Cyber-Tiel-35B-A3B (MoE)",
+        "primary_quant": "UD-Q4_K_XL / IQ3_S",
+        "primary_pack_sha256": null,
+        "peer_model": null,
+        "peer_quant": null,
+        "dflash2_drafter": null,
+        "loop_adapter": null,
+        "platos_key": null
+      },
+      "runtime_config": {
+        "max_ctx": 131072,
+        "slots": 2,
+        "kv_quant": "q8_0",
+        "auto_residual_compact": false,
+        "dflash2_enabled": false,
+        "dflash2_draft_conf": null,
+        "dflash2_batch_conf": null,
+        "dflash2_verify_block": null,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": false,
+        "prefill_chunk_rows": 512,
+        "qsa_split_k": null,
+        "moe_m_tile": null,
+        "tir_enabled": false,
+        "nvme_kv_slab": false,
+        "extra_env": {}
+      },
+      "safety_envelope": {
+        "estimated_vram_gib": 28.0,
+        "min_free_vram_gib": 12.0,
+        "host_ram_reserve_pct": 15.0,
+        "max_temp_c": 95,
+        "turbofit_ceiling_tier": "64gb-unified",
+        "stepdown_ladder": [
+          "max_ctx:65536",
+          "turbofit:64gb-unified"
+        ]
+      },
+      "scorecard": {
+        "workload_preset": "interactive",
+        "short_ttft_ms": null,
+        "cold_6k_prefill_tok_s": null,
+        "warm_prefix_reuse_tok_s": null,
+        "c1_decode_tok_s": null,
+        "c1_code_tir_decode_tok_s": null,
+        "c4_aggregate_tok_s": null,
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": null,
+        "composite_score": null
+      }
+    },
+    {
+      "schema_version": "1.0.0",
+      "profile_id": "sm120-rtx5080-16g-turbofit-ladder-v1",
+      "provenance": {
+        "status": "estimated_prior",
+        "source": "turbofit-16gb-dedicated-ladder + rtx5080-960gbps (Inkling 19G pack exceeds 16GB VRAM)",
+        "engine_commit": null,
+        "recorded_at": "2026-12-06T19:45:00-05:00",
+        "profile_sha256": "f94008ad7b4c48b300f6134720b9c69c928def363d4e9f0c43a15f63d07b4a0b"
+      },
+      "hardware_fingerprint": {
+        "vendor": "nvidia",
+        "backend": "llama-cpp-cuda",
+        "arch_tag": "sm_120",
+        "gpu_model": "RTX 5080 / RTX 5070 Ti (16GB class)",
+        "gpu_count": 1,
+        "mem_class": "dedicated",
+        "vram_gib": 16,
+        "bandwidth_gbps": 960,
+        "interconnect": "pcie5",
+        "host_ram_gib": 32,
+        "driver_min": "580.0",
+        "cuda_min": "13.0",
+        "native_dtypes": [
+          "fp16",
+          "bf16",
+          "tf32",
+          "int8",
+          "fp8",
+          "nvfp4",
+          "mxfp4"
+        ]
+      },
+      "model_target": {
+        "mode": "turbofit_fallback",
+        "primary_model": "Qwen3.8-27B-GSQ-RCO (or future 12G Inkling pack)",
+        "primary_quant": "IQ3_S",
+        "primary_pack_sha256": null,
+        "peer_model": null,
+        "peer_quant": null,
+        "dflash2_drafter": null,
+        "loop_adapter": null,
+        "platos_key": null
+      },
+      "runtime_config": {
+        "max_ctx": 65536,
+        "slots": 1,
+        "kv_quant": "q8_0",
+        "auto_residual_compact": false,
+        "dflash2_enabled": false,
+        "dflash2_draft_conf": null,
+        "dflash2_batch_conf": null,
+        "dflash2_verify_block": null,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": true,
+        "prefill_chunk_rows": 512,
+        "qsa_split_k": null,
+        "moe_m_tile": null,
+        "tir_enabled": false,
+        "nvme_kv_slab": false,
+        "extra_env": {}
+      },
+      "safety_envelope": {
+        "estimated_vram_gib": 13.5,
+        "min_free_vram_gib": 1.5,
+        "host_ram_reserve_pct": 5.0,
+        "max_temp_c": 83,
+        "turbofit_ceiling_tier": "16gb-dedicated",
+        "stepdown_ladder": [
+          "max_ctx:32768",
+          "turbofit:16gb-dedicated"
+        ]
+      },
+      "scorecard": {
+        "workload_preset": "interactive",
+        "short_ttft_ms": null,
+        "cold_6k_prefill_tok_s": null,
+        "warm_prefix_reuse_tok_s": null,
+        "c1_decode_tok_s": null,
+        "c1_code_tir_decode_tok_s": null,
+        "c4_aggregate_tok_s": null,
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": null,
+        "composite_score": null
+      }
+    }
+  ]
+}

@@ -1,4 +1,5 @@
 mod multimodal;
+mod profile;
 mod server;
 mod worker_supervisor;
 
@@ -217,6 +218,12 @@ enum Cmd {
         /// Optional Qwen4 DFlash2 speculative drafter directory (`RadixArk/Qwen4-35B-A3B-Dflash2`)
         #[arg(long)]
         qwen4_dflash2: Option<PathBuf>,
+        /// Optional hardware profile JSON path (standalone or registry; supports `path.json#profile_id`)
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional profile_id selector when `--profile` points to a profile registry
+        #[arg(long)]
+        profile_id: Option<String>,
     },
     /// Start the Modesty-compatible HTTP/SSE + TIR + Live RSI + Dual-Motor inference server
     Serve {
@@ -257,7 +264,42 @@ enum Cmd {
         /// Optional Qwen4 DFlash2 speculative drafter directory (`RadixArk/Qwen4-35B-A3B-Dflash2`) for Motor B
         #[arg(long)]
         qwen4_dflash2: Option<PathBuf>,
+        /// Optional hardware profile JSON path (standalone or registry; supports `path.json#profile_id`)
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional profile_id selector when `--profile` points to a profile registry
+        #[arg(long)]
+        profile_id: Option<String>,
     },
+}
+
+fn cli_arg_was_passed(flag: &str) -> bool {
+    let prefix = format!("{flag}=");
+    std::env::args().skip(1).any(|a| a == flag || a.starts_with(&prefix))
+}
+
+fn load_and_activate_profile(
+    profile_path: Option<&str>,
+    profile_id: Option<&str>,
+) -> Option<profile::HardwareProfile> {
+    let spec = profile_path?;
+    let loaded = match profile::HardwareProfile::load(spec, profile_id) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: failed to load hardware profile '{}': {e:#}", spec);
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = loaded.validate() {
+        eprintln!(
+            "error: invalid hardware profile '{}' (id={}): {e:#}",
+            spec, loaded.profile_id
+        );
+        std::process::exit(2);
+    }
+    loaded.apply_env_defaults();
+    println!("{}", loaded.startup_log_line());
+    Some(loaded)
 }
 
 #[tokio::main]
@@ -370,7 +412,27 @@ async fn main() -> Result<()> {
             loop_alpha,
             qwen4_loop_adapter,
             qwen4_dflash2,
+            profile,
+            profile_id,
         } => {
+            let active_profile =
+                load_and_activate_profile(profile.as_deref(), profile_id.as_deref());
+            let spec = if cli_arg_was_passed("--spec") {
+                spec
+            } else if let Some(ref p) = active_profile {
+                p.runtime_config.dflash2_enabled
+            } else {
+                spec
+            };
+            let residual_compact = if cli_arg_was_passed("--residual-compact") {
+                residual_compact
+            } else if let Some(ref p) = active_profile {
+                p.runtime_config
+                    .auto_residual_compact
+                    .unwrap_or(residual_compact)
+            } else {
+                residual_compact
+            };
             let gpu = barbatos_cuda_sys::init_device(0)?;
             let stream = CudaStream::new()?;
             let pack = BasaltContainer::open(&model)?;
@@ -841,7 +903,34 @@ async fn main() -> Result<()> {
             platos_key,
             qwen4_loop_adapter,
             qwen4_dflash2,
+            profile,
+            profile_id,
         } => {
+            let active_profile =
+                load_and_activate_profile(profile.as_deref(), profile_id.as_deref());
+            let max_ctx = if cli_arg_was_passed("--max-ctx") {
+                max_ctx
+            } else if let Some(ref p) = active_profile {
+                p.runtime_config.max_ctx
+            } else {
+                max_ctx
+            };
+            let load_dflash2 = if cli_arg_was_passed("--load-dflash2") {
+                load_dflash2
+            } else if let Some(ref p) = active_profile {
+                p.runtime_config.dflash2_enabled
+            } else {
+                load_dflash2
+            };
+            let auto_residual_compact = if cli_arg_was_passed("--auto-residual-compact") {
+                auto_residual_compact
+            } else if let Some(ref p) = active_profile {
+                p.runtime_config
+                    .auto_residual_compact
+                    .unwrap_or(auto_residual_compact)
+            } else {
+                auto_residual_compact
+            };
             let mut worker_supervisor = if auto_spawn_tir_worker {
                 let script_path = tir_worker_script.unwrap_or_else(default_tir_worker_script);
                 let sup = TirWorkerSupervisor::ensure_or_spawn_async(WorkerSupervisorConfig {
@@ -1077,7 +1166,11 @@ mod tests {
                 platos_key,
                 qwen4_loop_adapter,
                 qwen4_dflash2,
+                profile,
+                profile_id,
             } => {
+                assert_eq!(profile, None);
+                assert_eq!(profile_id, None);
                 assert_eq!(peer_model, None);
                 assert_eq!(dual_journal, None);
                 assert_eq!(platos_key, None);

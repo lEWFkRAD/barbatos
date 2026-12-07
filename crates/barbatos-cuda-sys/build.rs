@@ -11,6 +11,7 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
     println!("cargo:rerun-if-env-changed=BARBATOS_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=BARBATOS_CUDA_ARCH_LIST");
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-changed={}", src_dir.display());
     println!("cargo:rerun-if-changed={}", include_dir.display());
@@ -40,9 +41,20 @@ fn main() {
         }
     });
     let cuda_arch = env::var("BARBATOS_CUDA_ARCH").unwrap_or_else(|_| "sm_120a".to_string());
+    let arch_list: Vec<String> = env::var("BARBATOS_CUDA_ARCH_LIST")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let arch_key = if arch_list.is_empty() {
+        cuda_arch.clone()
+    } else {
+        format!("list:{}", arch_list.join(","))
+    };
     let arch_marker = out_dir.join(".cuda_arch");
     let prev_arch = std::fs::read_to_string(&arch_marker).unwrap_or_default();
-    let arch_changed = prev_arch.trim() != cuda_arch;
+    let arch_changed = prev_arch.trim() != arch_key;
     let header_mtime = header_files
         .iter()
         .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
@@ -86,8 +98,20 @@ fn main() {
             if !strict_fp32 {
                 args.push("--use_fast_math".to_string());
             }
+            if arch_list.is_empty() {
+                args.push(format!("-arch={cuda_arch}"));
+            } else {
+                for a in &arch_list {
+                    let compute_arch = if let Some(rest) = a.strip_prefix("sm_") {
+                        format!("compute_{rest}")
+                    } else {
+                        a.clone()
+                    };
+                    args.push("-gencode".to_string());
+                    args.push(format!("arch={compute_arch},code={a}"));
+                }
+            }
             args.extend([
-                format!("-arch={cuda_arch}"),
                 "-Xcompiler".to_string(),
                 "-fPIC".to_string(),
                 "-I".to_string(),
@@ -106,7 +130,7 @@ fn main() {
     }
 
     if arch_changed {
-        let _ = std::fs::write(&arch_marker, &cuda_arch);
+        let _ = std::fs::write(&arch_marker, &arch_key);
     }
 
     let lib_path = out_dir.join("libbarbatos_cuda.a");

@@ -720,6 +720,9 @@ int32_t barbatos_moe_forward_overlay(
     void* stream
 );
 
+// Runtime M_TILE override for large-batch NVFP4 MoE MMA (0 = auto heuristic, 32/64/128 = forced).
+void barbatos_set_moe_m_tile(int32_t m_tile);
+
 // ---- DFlash2 Block-8 Speculative Drafter Kernels (dflash2.cu) ----
 
 int32_t barbatos_dflash2_make_mask(
@@ -1271,6 +1274,9 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32(
     int32_t budget,
     void* stream
 );
+
+// Runtime QSA decode split-K selector (clamped to 8, 16, or 32; default 32).
+void barbatos_set_qsa_split_k(int32_t split_k);
 
 int32_t barbatos_moe_route_softmax_zero_1row(
     const float* logits,

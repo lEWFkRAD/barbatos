@@ -1052,6 +1052,12 @@ pub struct Qwen4Executor {
     batch_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, Vec<u64>), CudaGraphExec>,
     /// Cached Blackwell CUDA Graphs for Batched DFlash2 verify (`B=2..=6, K=2..=4`) keyed by `(cfg_key, k_steps, slot_uids)`!
     batch_spec_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, usize, Vec<u64>), CudaGraphExec>,
+    /// Runtime-tunable DFlash2 max batch size (`BARBATOS_DF2_MAX_BATCH`, default 3, clamped `1..=12`).
+    pub df2_max_batch: usize,
+    /// Runtime-tunable DFlash2 single-lane draft confidence threshold (`BARBATOS_DF2_DRAFT_CONF`, default 0.55).
+    pub df2_draft_conf: f32,
+    /// Runtime-tunable DFlash2 batched confidence threshold (`BARBATOS_DF2_BATCH_CONF`, default 0.70).
+    pub df2_batch_conf: f32,
 }
 
 impl Qwen4Executor {
@@ -1187,6 +1193,39 @@ impl Qwen4Executor {
         } else {
             loop_cfg.passes = loop_cfg.passes.clamp(1, max_passes);
         }
+        let qsa_split_k = std::env::var("BARBATOS_QSA_SPLIT_K")
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok());
+        if let Some(sk) = qsa_split_k {
+            barbatos_cuda_sys::set_qsa_split_k(sk);
+        }
+        let moe_m_tile = std::env::var("BARBATOS_MOE_M_TILE")
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok());
+        if let Some(mt) = moe_m_tile {
+            barbatos_cuda_sys::set_moe_m_tile(mt);
+        }
+        let df2_max_batch = std::env::var("BARBATOS_DF2_MAX_BATCH")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(3)
+            .clamp(1, 12);
+        let df2_draft_conf = std::env::var("BARBATOS_DF2_DRAFT_CONF")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(0.55);
+        let df2_batch_conf = std::env::var("BARBATOS_DF2_BATCH_CONF")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(0.70);
+        tracing::info!(
+            qsa_split_k = ?qsa_split_k,
+            moe_m_tile = ?moe_m_tile,
+            df2_max_batch,
+            df2_draft_conf,
+            df2_batch_conf,
+            "Qwen4Executor runtime knobs initialized"
+        );
         let mut exec = Self {
             executor_uid: NEXT_QWEN4_EXEC_UID.fetch_add(1, Ordering::Relaxed),
             weights,
@@ -1204,6 +1243,9 @@ impl Qwen4Executor {
             ple_verify_host: Vec::new(),
             batch_graphs: std::collections::HashMap::new(),
             batch_spec_graphs: std::collections::HashMap::new(),
+            df2_max_batch,
+            df2_draft_conf,
+            df2_batch_conf,
         };
         *ACTIVE_QWEN4_LOOP_FP.lock() = Some(exec.loop_fingerprint());
         if let Ok(df_path) = std::env::var("BARBATOS_QWEN4_DFLASH2") {
@@ -5077,7 +5119,7 @@ impl Qwen4Executor {
         // Layer 1 PLE dilated conv1d binds each slot's `ple_conv_hist` GPU pointer directly into the
         // captured CUDA Graph, so `graph_key` MUST include the ordered `slot_uid` tuple (matching
         // `batch_spec_graphs`) to prevent cross-slot Layer 1 state corruption.
-        let do_df2 = self.dflash2.is_some() && b_len <= 3;
+        let do_df2 = self.dflash2.is_some() && b_len <= self.df2_max_batch;
         let graph_key = (
             self.graph_config_key(do_df2),
             slots.iter().map(|s| s.slot_uid).collect::<Vec<u64>>(),

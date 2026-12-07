@@ -21,6 +21,7 @@ barbatos-rsi = { path = "../barbatos-rsi" }
 barbatos-tir = { path = "../barbatos-tir" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 tower-http.workspace = true
 tracing.workspace = true

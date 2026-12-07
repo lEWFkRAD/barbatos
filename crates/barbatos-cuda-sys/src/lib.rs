@@ -1711,7 +1711,19 @@ pub mod ffi {
             conf_out: *mut f32,
             stream: *mut c_void,
         ) -> i32;
+        pub fn barbatos_set_moe_m_tile(m_tile: i32);
+        pub fn barbatos_set_qsa_split_k(split_k: i32);
     }
+}
+
+/// Set runtime `M_TILE` override for large-batch NVFP4 MoE MMA (`0` = auto heuristic, `32`/`64`/`128` = forced).
+pub fn set_moe_m_tile(m_tile: i32) {
+    unsafe { ffi::barbatos_set_moe_m_tile(m_tile) };
+}
+
+/// Set runtime QSA decode split-K count (clamped to `8`, `16`, or `32`; default `32`).
+pub fn set_qsa_split_k(split_k: i32) {
+    unsafe { ffi::barbatos_set_qsa_split_k(split_k) };
 }
 
 pub fn check(code: i32) -> Result<()> {
