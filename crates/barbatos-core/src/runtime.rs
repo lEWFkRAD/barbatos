@@ -2290,7 +2290,7 @@ impl BarbatosEngine {
             readonly_only: req.tir_readonly,
             ..TirSessionConfig::default()
         });
-        let tier0 = Tier0Engine::new(rendered.clone());
+        let tier0 = Arc::new(Tier0Engine::new(rendered.clone()));
         let mut stream_parser = Inkling2StreamParser::new();
         let mut utf8_buf: Vec<u8> = Vec::with_capacity(64);
 
@@ -2578,182 +2578,11 @@ impl BarbatosEngine {
                 } else {
                     let mut pass_outcomes = Vec::new();
                     let mut inject_text = String::new();
+                    let mut kernel_batch = Vec::new();
+                    let mut has_gpu_peer_call = false;
 
                     for dec in tir_decisions {
                         match dec {
-                            TirDispatchDecision::InterceptTier0 {
-                                tool_name,
-                                arguments,
-                                summary,
-                            } => {
-                                let t0 = Instant::now();
-                                let res = tier0.execute(&tool_name, &arguments).await;
-                                let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                                let marker = format_hop_marker(&tool_name, &summary, &res.output, ms, true);
-                                let _ = tx.send(EngineEvent::ReasoningDelta(marker));
-                                inject_text.push_str(&format_inkling2_tool_result(&tool_name, &res.output));
-                                pass_outcomes.push(PassOutcome {
-                                    tool_name,
-                                    summary,
-                                    output: res.output,
-                                    latency_ms: ms,
-                                    is_tier0: true,
-                                    is_error: !res.ok,
-                                });
-                            }
-                            TirDispatchDecision::InterceptTier1 {
-                                tool_name,
-                                worker_method,
-                                worker_params,
-                                summary,
-                            } => {
-                                let t0 = Instant::now();
-                                let (out, is_err) = if let Some(ref wc) = self.worker_client {
-                                    match wc.call(&worker_method, worker_params).await {
-                                        Ok(r) => (r.output, !r.ok),
-                                        Err(e) => (format!("ERROR: tir_worker: {e}"), true),
-                                    }
-                                } else {
-                                    ("ERROR: tir_worker socket not configured".to_string(), true)
-                                };
-                                let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                                let marker = format_hop_marker(&tool_name, &summary, &out, ms, false);
-                                let _ = tx.send(EngineEvent::ReasoningDelta(marker));
-                                inject_text.push_str(&format_inkling2_tool_result(&tool_name, &out));
-                                pass_outcomes.push(PassOutcome {
-                                    tool_name,
-                                    summary,
-                                    output: out,
-                                    latency_ms: ms,
-                                    is_tier0: false,
-                                    is_error: is_err,
-                                });
-                            }
-                            TirDispatchDecision::ForkThink {
-                                tasks,
-                                max_tokens: fork_max_toks,
-                                summary,
-                            } => {
-                                let t0 = Instant::now();
-                                let branch_budget = fork_max_toks.clamp(16, 128);
-                                let mut summaries = Vec::new();
-                                for (ti, task) in tasks.iter().take(4).enumerate() {
-                                    match tokio::task::block_in_place(|| {
-                                        self.run_cow_fork_branch(
-                                            slot_id,
-                                            micro_idx,
-                                            &seq_tokens,
-                                            overlay_table.as_ref(),
-                                            task,
-                                            branch_budget,
-                                        )
-                                    }) {
-                                        Ok(ans) => summaries.push(format!("[branch {ti}]: {ans}")),
-                                        Err(e) => summaries.push(format!("[branch {ti} skipped]: {e}")),
-                                    }
-                                }
-                                let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                                let out = summaries.join("\n");
-                                let marker = format_hop_marker("fork_think", &summary, &out, ms, false);
-                                let _ = tx.send(EngineEvent::ReasoningDelta(marker));
-                                inject_text.push_str(&format_inkling2_tool_result("fork_think", &out));
-                                pass_outcomes.push(PassOutcome {
-                                    tool_name: "fork_think".to_string(),
-                                    summary,
-                                    output: out,
-                                    latency_ms: ms,
-                                    is_tier0: false,
-                                    is_error: false,
-                                });
-                            }
-                            TirDispatchDecision::MotorConsult {
-                                query,
-                                budget_tokens,
-                                summary,
-                            } => {
-                                let t0 = Instant::now();
-                                let (out, is_err) = if let Some(peer) = self.qwen4_peer() {
-                                    match peer.handle_peer_call(&query, budget_tokens, false).await {
-                                        Ok(ans) => (ans, false),
-                                        Err(e) => (format!("ERROR: peer motor_consult failed: {e}"), true),
-                                    }
-                                } else {
-                                    ("ERROR: no peer motor (Qwen4) attached to this Barbatos instance".to_string(), true)
-                                };
-                                let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                                let marker = format_hop_marker("motor_consult", &summary, &out, ms, false);
-                                let _ = tx.send(EngineEvent::ReasoningDelta(marker));
-                                inject_text.push_str(&format_inkling2_tool_result("motor_consult", &out));
-                                pass_outcomes.push(PassOutcome {
-                                    tool_name: "motor_consult".to_string(),
-                                    summary,
-                                    output: out,
-                                    latency_ms: ms,
-                                    is_tier0: false,
-                                    is_error: is_err,
-                                });
-                            }
-                            TirDispatchDecision::MotorDelegate {
-                                subproblem,
-                                budget_tokens,
-                                summary,
-                            } => {
-                                let t0 = Instant::now();
-                                let (out, is_err) = if let Some(peer) = self.qwen4_peer() {
-                                    match peer.handle_peer_call(&subproblem, budget_tokens, true).await {
-                                        Ok(ans) => (ans, false),
-                                        Err(e) => (format!("ERROR: peer motor_delegate failed: {e}"), true),
-                                    }
-                                } else {
-                                    ("ERROR: no peer motor (Qwen4) attached to this Barbatos instance".to_string(), true)
-                                };
-                                let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                                let marker = format_hop_marker("motor_delegate", &summary, &out, ms, false);
-                                let _ = tx.send(EngineEvent::ReasoningDelta(marker));
-                                inject_text.push_str(&format_inkling2_tool_result("motor_delegate", &out));
-                                pass_outcomes.push(PassOutcome {
-                                    tool_name: "motor_delegate".to_string(),
-                                    summary,
-                                    output: out,
-                                    latency_ms: ms,
-                                    is_tier0: false,
-                                    is_error: is_err,
-                                });
-                            }
-                            TirDispatchDecision::InterceptTier1Calc {
-                                tool_name,
-                                code,
-                                summary,
-                            } => {
-                                let t0 = Instant::now();
-                                let res = tier0.execute("python_calc", &serde_json::json!({"code": code})).await;
-                                let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                                let marker = format_hop_marker(&tool_name, &summary, &res.output, ms, false);
-                                let _ = tx.send(EngineEvent::ReasoningDelta(marker));
-                                inject_text.push_str(&format_inkling2_tool_result(&tool_name, &res.output));
-                                pass_outcomes.push(PassOutcome {
-                                    tool_name,
-                                    summary,
-                                    output: res.output,
-                                    latency_ms: ms,
-                                    is_tier0: false,
-                                    is_error: !res.ok,
-                                });
-                            }
-                            TirDispatchDecision::RefusedTier1 { tool_name, reason } => {
-                                let out = format!("POLICY_DENIED: {reason}");
-                                let marker = format_hop_marker(&tool_name, "refused", &out, 0.1, false);
-                                let _ = tx.send(EngineEvent::ReasoningDelta(marker));
-                                inject_text.push_str(&format_inkling2_tool_result(&tool_name, &out));
-                                pass_outcomes.push(PassOutcome {
-                                    tool_name,
-                                    summary: "refused".to_string(),
-                                    output: out,
-                                    latency_ms: 0.1,
-                                    is_tier0: false,
-                                    is_error: true,
-                                });
-                            }
                             TirDispatchDecision::PassThroughToOuter { call, .. } => {
                                 reason_guard.note_tool_call();
                                 outer_tool_call_seq += 1;
@@ -2762,6 +2591,275 @@ impl BarbatosEngine {
                                     outer_tool_call_seq,
                                 )));
                                 has_outer_tool_calls = true;
+                            }
+                            other => {
+                                if matches!(
+                                    other,
+                                    TirDispatchDecision::ForkThink { .. }
+                                        | TirDispatchDecision::MotorConsult { .. }
+                                        | TirDispatchDecision::MotorDelegate { .. }
+                                ) {
+                                    has_gpu_peer_call = true;
+                                }
+                                kernel_batch.push(other);
+                            }
+                        }
+                    }
+
+                    if !kernel_batch.is_empty() && !has_gpu_peer_call {
+                        let batch_id = tir_fsm.next_batch_id();
+                        let per_call_timeout = tir_fsm.per_call_timeout();
+                        let exec = barbatos_tir::execute_tir_batch(
+                            kernel_batch,
+                            Arc::clone(&tier0),
+                            self.worker_client.clone(),
+                            batch_id,
+                            per_call_timeout,
+                        )
+                        .await;
+                        let _ = tx.send(EngineEvent::ReasoningDelta(exec.telemetry_block.clone()));
+                        inject_text.push_str(&exec.format_inkling2_injection());
+                        pass_outcomes.extend(exec.pass_outcomes());
+                        tir_fsm.record_batch_journal(exec.journal_entry);
+                    } else {
+                        for dec in kernel_batch {
+                            match dec {
+                                TirDispatchDecision::InterceptTier0 {
+                                    tool_name,
+                                    arguments,
+                                    summary,
+                                } => {
+                                    let t0 = Instant::now();
+                                    let res = tier0.execute(&tool_name, &arguments).await;
+                                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    let marker =
+                                        format_hop_marker(&tool_name, &summary, &res.output, ms, true);
+                                    let _ = tx.send(EngineEvent::ReasoningDelta(marker));
+                                    inject_text.push_str(&format_inkling2_tool_result(
+                                        &tool_name,
+                                        &res.output,
+                                    ));
+                                    pass_outcomes.push(PassOutcome {
+                                        tool_name,
+                                        summary,
+                                        output: res.output,
+                                        latency_ms: ms,
+                                        is_tier0: true,
+                                        is_error: !res.ok,
+                                    });
+                                }
+                                TirDispatchDecision::InterceptTier1 {
+                                    tool_name,
+                                    worker_method,
+                                    worker_params,
+                                    summary,
+                                } => {
+                                    let t0 = Instant::now();
+                                    let (out, is_err) = if let Some(ref wc) = self.worker_client {
+                                        match wc.call(&worker_method, worker_params).await {
+                                            Ok(r) => (r.output, !r.ok),
+                                            Err(e) => (format!("ERROR: tir_worker: {e}"), true),
+                                        }
+                                    } else {
+                                        ("ERROR: tir_worker socket not configured".to_string(), true)
+                                    };
+                                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    let marker =
+                                        format_hop_marker(&tool_name, &summary, &out, ms, false);
+                                    let _ = tx.send(EngineEvent::ReasoningDelta(marker));
+                                    inject_text
+                                        .push_str(&format_inkling2_tool_result(&tool_name, &out));
+                                    pass_outcomes.push(PassOutcome {
+                                        tool_name,
+                                        summary,
+                                        output: out,
+                                        latency_ms: ms,
+                                        is_tier0: false,
+                                        is_error: is_err,
+                                    });
+                                }
+                                TirDispatchDecision::ForkThink {
+                                    tasks,
+                                    max_tokens: fork_max_toks,
+                                    summary,
+                                } => {
+                                    let t0 = Instant::now();
+                                    let branch_budget = fork_max_toks.clamp(16, 128);
+                                    let mut summaries = Vec::new();
+                                    for (ti, task) in tasks.iter().take(4).enumerate() {
+                                        match tokio::task::block_in_place(|| {
+                                            self.run_cow_fork_branch(
+                                                slot_id,
+                                                micro_idx,
+                                                &seq_tokens,
+                                                overlay_table.as_ref(),
+                                                task,
+                                                branch_budget,
+                                            )
+                                        }) {
+                                            Ok(ans) => {
+                                                summaries.push(format!("[branch {ti}]: {ans}"))
+                                            }
+                                            Err(e) => summaries
+                                                .push(format!("[branch {ti} skipped]: {e}")),
+                                        }
+                                    }
+                                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    let out = summaries.join("\n");
+                                    let marker =
+                                        format_hop_marker("fork_think", &summary, &out, ms, false);
+                                    let _ = tx.send(EngineEvent::ReasoningDelta(marker));
+                                    inject_text
+                                        .push_str(&format_inkling2_tool_result("fork_think", &out));
+                                    pass_outcomes.push(PassOutcome {
+                                        tool_name: "fork_think".to_string(),
+                                        summary,
+                                        output: out,
+                                        latency_ms: ms,
+                                        is_tier0: false,
+                                        is_error: false,
+                                    });
+                                }
+                                TirDispatchDecision::MotorConsult {
+                                    query,
+                                    budget_tokens,
+                                    summary,
+                                } => {
+                                    let t0 = Instant::now();
+                                    let (out, is_err) = if let Some(peer) = self.qwen4_peer() {
+                                        match peer
+                                            .handle_peer_call(&query, budget_tokens, false)
+                                            .await
+                                        {
+                                            Ok(ans) => (ans, false),
+                                            Err(e) => (
+                                                format!("ERROR: peer motor_consult failed: {e}"),
+                                                true,
+                                            ),
+                                        }
+                                    } else {
+                                        (
+                                            "ERROR: no peer motor (Qwen4) attached to this Barbatos instance"
+                                                .to_string(),
+                                            true,
+                                        )
+                                    };
+                                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    let marker = format_hop_marker(
+                                        "motor_consult",
+                                        &summary,
+                                        &out,
+                                        ms,
+                                        false,
+                                    );
+                                    let _ = tx.send(EngineEvent::ReasoningDelta(marker));
+                                    inject_text.push_str(&format_inkling2_tool_result(
+                                        "motor_consult",
+                                        &out,
+                                    ));
+                                    pass_outcomes.push(PassOutcome {
+                                        tool_name: "motor_consult".to_string(),
+                                        summary,
+                                        output: out,
+                                        latency_ms: ms,
+                                        is_tier0: false,
+                                        is_error: is_err,
+                                    });
+                                }
+                                TirDispatchDecision::MotorDelegate {
+                                    subproblem,
+                                    budget_tokens,
+                                    summary,
+                                } => {
+                                    let t0 = Instant::now();
+                                    let (out, is_err) = if let Some(peer) = self.qwen4_peer() {
+                                        match peer
+                                            .handle_peer_call(&subproblem, budget_tokens, true)
+                                            .await
+                                        {
+                                            Ok(ans) => (ans, false),
+                                            Err(e) => (
+                                                format!("ERROR: peer motor_delegate failed: {e}"),
+                                                true,
+                                            ),
+                                        }
+                                    } else {
+                                        (
+                                            "ERROR: no peer motor (Qwen4) attached to this Barbatos instance"
+                                                .to_string(),
+                                            true,
+                                        )
+                                    };
+                                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    let marker = format_hop_marker(
+                                        "motor_delegate",
+                                        &summary,
+                                        &out,
+                                        ms,
+                                        false,
+                                    );
+                                    let _ = tx.send(EngineEvent::ReasoningDelta(marker));
+                                    inject_text.push_str(&format_inkling2_tool_result(
+                                        "motor_delegate",
+                                        &out,
+                                    ));
+                                    pass_outcomes.push(PassOutcome {
+                                        tool_name: "motor_delegate".to_string(),
+                                        summary,
+                                        output: out,
+                                        latency_ms: ms,
+                                        is_tier0: false,
+                                        is_error: is_err,
+                                    });
+                                }
+                                TirDispatchDecision::InterceptTier1Calc {
+                                    tool_name,
+                                    code,
+                                    summary,
+                                } => {
+                                    let t0 = Instant::now();
+                                    let res = tier0
+                                        .execute("python_calc", &serde_json::json!({"code": code}))
+                                        .await;
+                                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    let marker = format_hop_marker(
+                                        &tool_name,
+                                        &summary,
+                                        &res.output,
+                                        ms,
+                                        false,
+                                    );
+                                    let _ = tx.send(EngineEvent::ReasoningDelta(marker));
+                                    inject_text.push_str(&format_inkling2_tool_result(
+                                        &tool_name,
+                                        &res.output,
+                                    ));
+                                    pass_outcomes.push(PassOutcome {
+                                        tool_name,
+                                        summary,
+                                        output: res.output,
+                                        latency_ms: ms,
+                                        is_tier0: false,
+                                        is_error: !res.ok,
+                                    });
+                                }
+                                TirDispatchDecision::RefusedTier1 { tool_name, reason } => {
+                                    let out = format!("POLICY_DENIED: {reason}");
+                                    let marker =
+                                        format_hop_marker(&tool_name, "refused", &out, 0.1, false);
+                                    let _ = tx.send(EngineEvent::ReasoningDelta(marker));
+                                    inject_text
+                                        .push_str(&format_inkling2_tool_result(&tool_name, &out));
+                                    pass_outcomes.push(PassOutcome {
+                                        tool_name,
+                                        summary: "refused".to_string(),
+                                        output: out,
+                                        latency_ms: 0.1,
+                                        is_tier0: false,
+                                        is_error: true,
+                                    });
+                                }
+                                TirDispatchDecision::PassThroughToOuter { .. } => {}
                             }
                         }
                     }

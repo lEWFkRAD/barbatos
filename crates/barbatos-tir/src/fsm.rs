@@ -11,18 +11,22 @@
 //! - Modesty-compatible inline SSE telemetry formatting matching `TirEventParser` in `modesty-core`.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::batch::{default_max_batch_size, parse_tool_batch_json, TirBatchJournalEntry};
 use crate::security::{
     classify_readonly_terminal, is_denied_sensitive_path, is_denied_sensitive_path_in_cwd,
     is_readonly_execute_code,
 };
 use crate::tier0::extract_calc_arg;
+use crate::worker_client::DEFAULT_WORKER_TIMEOUT;
 
 /// Inkling-2 special tokens recognized by the streaming tool-call detector.
 pub const TAG_CONTENT_TOOL_CALL: &str = "<|content_tool_call|>";
+pub const TAG_CONTENT_TOOL_BATCH: &str = "<|content_tool_batch|>";
 pub const TAG_CONTENT_INVOKE_TOOL_JSON: &str = "<|content_invoke_tool_json|>";
 pub const TAG_CONTENT_INVOKE_TOOL_TEXT: &str = "<|content_invoke_tool_text|>";
 pub const TAG_CONTENT_TOOL_ERROR: &str = "<|content_tool_error|>";
@@ -245,6 +249,10 @@ pub struct TirSessionConfig {
     /// Tier-1 syscalls (`sandbox_patch`, `sandbox_test`, `sandbox_shell`) while
     /// still permitting read-only Tier-0 and Tier-1 introspection tools.
     pub readonly_only: bool,
+    /// Hard maximum number of tool calls accepted in a single parallel TIR batch (default 8).
+    pub max_batch_size: usize,
+    /// Individual per-call timeout applied inside a parallel TIR batch (default 2.5s).
+    pub per_call_timeout: Duration,
 }
 
 impl Default for TirSessionConfig {
@@ -269,6 +277,8 @@ impl Default for TirSessionConfig {
             call_depth: 0,
             max_tir_calls: 24,
             readonly_only: false,
+            max_batch_size: default_max_batch_size(),
+            per_call_timeout: DEFAULT_WORKER_TIMEOUT,
         }
     }
 }
@@ -791,6 +801,8 @@ pub struct TirSessionFsm {
     failure_streak: usize,
     rollback_count: usize,
     fold_count: usize,
+    batch_seq: usize,
+    batch_journal: Vec<TirBatchJournalEntry>,
 }
 
 impl TirSessionFsm {
@@ -803,6 +815,35 @@ impl TirSessionFsm {
             failure_streak: 0,
             rollback_count: 0,
             fold_count: 0,
+            batch_seq: 0,
+            batch_journal: Vec::new(),
+        }
+    }
+
+    pub fn next_batch_id(&mut self) -> String {
+        self.batch_seq += 1;
+        format!("b{}", self.batch_seq)
+    }
+
+    pub fn record_batch_journal(&mut self, entry: TirBatchJournalEntry) {
+        self.batch_journal.push(entry);
+    }
+
+    pub fn batch_journal(&self) -> &[TirBatchJournalEntry] {
+        &self.batch_journal
+    }
+
+    pub fn max_batch_size(&self) -> usize {
+        self.config
+            .max_batch_size
+            .clamp(1, crate::batch::HARD_MAX_BATCH_SIZE)
+    }
+
+    pub fn per_call_timeout(&self) -> Duration {
+        if self.config.per_call_timeout.is_zero() {
+            DEFAULT_WORKER_TIMEOUT
+        } else {
+            self.config.per_call_timeout
         }
     }
 
@@ -1538,6 +1579,57 @@ pub fn format_hop_marker(
     format!("\n{tag} {clean_summary} => {clean_out} ({latency_ms:.1}ms)\n")
 }
 
+/// Format an inline SSE batch header line matching Modesty's `TirEventParser` (MOD-76 wire contract):
+/// `\n[tir:batch:<batch_id> count=<N> parallel=<P> serialized=<S> wall=<W>ms]\n`
+pub fn format_batch_header_marker(
+    batch_id: &str,
+    count: usize,
+    parallel: usize,
+    serialized: usize,
+    wall_ms: f64,
+) -> String {
+    format!(
+        "\n[tir:batch:{batch_id} count={count} parallel={parallel} serialized={serialized} wall={wall_ms:.1}ms]\n"
+    )
+}
+
+/// Format an inline SSE per-call batch hop marker matching Modesty's `TirEventParser` (MOD-76):
+/// - Tier 0: `[<tool> batch=<id> idx=<I> call=<cid> mode=<m>] <summary> => <preview> (<ms>ms)\n`
+/// - Tier 1: `[tir:<tool> batch=<id> idx=<I> call=<cid> mode=<m>] <summary> => <preview> (<ms>ms)\n`
+#[allow(clippy::too_many_arguments)]
+pub fn format_batch_hop_marker(
+    tool: &str,
+    batch_id: &str,
+    batch_index: usize,
+    call_id: &str,
+    execution_mode: &str,
+    summary: &str,
+    output: &str,
+    latency_ms: f64,
+    is_tier0: bool,
+) -> String {
+    let clean_summary = sanitize_inline(summary, 120).replace("=>", "->");
+    let clean_summary = if clean_summary.is_empty() {
+        "call".to_string()
+    } else {
+        clean_summary
+    };
+    let clean_out = sanitize_inline(output, 240);
+    let clean_out = if clean_out.is_empty() {
+        "(no output)".to_string()
+    } else {
+        clean_out
+    };
+    let prefix = if is_tier0 {
+        tool.to_string()
+    } else {
+        format!("tir:{tool}")
+    };
+    format!(
+        "[{prefix} batch={batch_id} idx={batch_index} call={call_id} mode={execution_mode}] {clean_summary} => {clean_out} ({latency_ms:.1}ms)\n"
+    )
+}
+
 /// Format an inline SSE KV rollback marker matching Modesty's `TirEventParser`:
 /// `\n[tir:kv-rollback] reclaimed <N> failed tokens after <tool> error (rollback #<K>)\n`
 pub fn format_rollback_marker(
@@ -1604,6 +1696,8 @@ enum Inkling2ParseState {
         header_name: Option<String>,
         overflowed: bool,
     },
+    /// Reading JSON array payload after `<|content_tool_batch|>`.
+    BatchCall { overflowed: bool },
 }
 
 /// Incremental zero-leak parser for Inkling-2's native block wire format:
@@ -1650,7 +1744,9 @@ impl Inkling2StreamParser {
     pub fn in_tool_call(&self) -> bool {
         matches!(
             self.state,
-            Inkling2ParseState::Name | Inkling2ParseState::Call { .. }
+            Inkling2ParseState::Name
+                | Inkling2ParseState::Call { .. }
+                | Inkling2ParseState::BatchCall { .. }
         )
     }
 
@@ -1687,6 +1783,19 @@ impl Inkling2StreamParser {
                     // if truncated mid-JSON (e.g. max_tokens), drop it cleanly without leaking raw JSON.
                     if let Some(tc) = parse_tool_call_payload(header_name.as_deref(), &call_rem) {
                         out.push(Inkling2StreamEvent::ToolCall(tc));
+                    }
+                }
+            }
+            Inkling2ParseState::BatchCall { overflowed } => {
+                let rem_clean = rem.replace(TAG_END_SAMPLING, "").replace(TAG_END_MESSAGE, "");
+                if !overflowed && call_rem.len() + rem_clean.len() <= MAX_CALL_BUF_BYTES {
+                    call_rem.push_str(&rem_clean);
+                    if let Some(calls) =
+                        parse_tool_batch_json(&call_rem, crate::batch::HARD_MAX_BATCH_SIZE)
+                    {
+                        for tc in calls {
+                            out.push(Inkling2StreamEvent::ToolCall(tc));
+                        }
                     }
                 }
             }
@@ -1734,6 +1843,7 @@ impl Inkling2StreamParser {
                 header_name,
                 overflowed,
             } => self.step_call(header_name, overflowed, out),
+            Inkling2ParseState::BatchCall { overflowed } => self.step_batch_call(overflowed, out),
         }
     }
 
@@ -1758,6 +1868,7 @@ impl Inkling2StreamParser {
             TAG_MESSAGE_MODEL,
             TAG_CONTENT_INVOKE_TOOL_JSON,
             TAG_CONTENT_TOOL_CALL,
+            TAG_CONTENT_TOOL_BATCH,
             TAG_END_MESSAGE,
             TAG_END_SAMPLING,
         ];
@@ -1769,6 +1880,7 @@ impl Inkling2StreamParser {
         let pos_hdr = self.buf.find(TAG_MESSAGE_MODEL);
         let pos_inv = self.buf.find(TAG_CONTENT_INVOKE_TOOL_JSON);
         let pos_leg = self.buf.find(TAG_CONTENT_TOOL_CALL);
+        let pos_bat = self.buf.find(TAG_CONTENT_TOOL_BATCH);
         let pos_end_msg = self.buf.find(TAG_END_MESSAGE);
         let pos_end_samp = self.buf.find(TAG_END_SAMPLING);
         let earliest = [
@@ -1777,6 +1889,7 @@ impl Inkling2StreamParser {
             pos_leg.map(|p| (p, 2u8)),
             pos_end_msg.map(|p| (p, 3u8)),
             pos_end_samp.map(|p| (p, 4u8)),
+            pos_bat.map(|p| (p, 5u8)),
         ]
         .into_iter()
         .flatten()
@@ -1820,6 +1933,16 @@ impl Inkling2StreamParser {
                     };
                     return true;
                 }
+                5 => {
+                    if pos > 0 {
+                        let stray = self.buf[..pos].to_string();
+                        out.push(Inkling2StreamEvent::Content(stray));
+                    }
+                    self.buf.drain(..pos + TAG_CONTENT_TOOL_BATCH.len());
+                    self.call_buf.clear();
+                    self.state = Inkling2ParseState::BatchCall { overflowed: false };
+                    return true;
+                }
                 3 => {
                     if pos > 0 {
                         let stray = self.buf[..pos].to_string();
@@ -1861,7 +1984,7 @@ impl Inkling2StreamParser {
         if self.buf.is_empty() {
             return false;
         }
-        let open_tags: [(&str, Inkling2ParseState); 7] = [
+        let open_tags: [(&str, Inkling2ParseState); 8] = [
             (TAG_CONTENT_THINKING, Inkling2ParseState::Reasoning),
             (TAG_CONTENT_THOUGHT_LEGACY, Inkling2ParseState::Reasoning),
             (TAG_CONTENT_TEXT, Inkling2ParseState::Content),
@@ -1880,6 +2003,10 @@ impl Inkling2StreamParser {
                     header_name: None,
                     overflowed: false,
                 },
+            ),
+            (
+                TAG_CONTENT_TOOL_BATCH,
+                Inkling2ParseState::BatchCall { overflowed: false },
             ),
         ];
         for (tag, next_state) in &open_tags {
@@ -2122,6 +2249,62 @@ impl Inkling2StreamParser {
                     header_name,
                     overflowed: true,
                 };
+            } else {
+                self.call_buf.push_str(&self.buf[..move_len]);
+                self.buf.drain(..move_len);
+            }
+        }
+        false
+    }
+
+    fn step_batch_call(&mut self, overflowed: bool, out: &mut Vec<Inkling2StreamEvent>) -> bool {
+        let pos_end = self.buf.find(TAG_END_MESSAGE);
+        let pos_hdr = self.buf.find(TAG_MESSAGE_MODEL);
+        let pos_samp = self.buf.find(TAG_END_SAMPLING);
+        let earliest = [
+            pos_end.map(|p| (p, 0u8)),
+            pos_hdr.map(|p| (p, 1u8)),
+            pos_samp.map(|p| (p, 2u8)),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|&(p, _)| p);
+
+        if let Some((pos, kind)) = earliest {
+            if !overflowed && self.call_buf.len() + pos <= MAX_CALL_BUF_BYTES {
+                self.call_buf.push_str(&self.buf[..pos]);
+                if let Some(calls) =
+                    parse_tool_batch_json(&self.call_buf, crate::batch::HARD_MAX_BATCH_SIZE)
+                {
+                    for tc in calls {
+                        out.push(Inkling2StreamEvent::ToolCall(tc));
+                    }
+                }
+            }
+            let (tag_len, next_state) = match kind {
+                0 => (TAG_END_MESSAGE.len(), Inkling2ParseState::Between),
+                1 => (TAG_MESSAGE_MODEL.len(), Inkling2ParseState::AfterHeader),
+                _ => (TAG_END_SAMPLING.len(), Inkling2ParseState::Between),
+            };
+            self.buf.drain(..pos + tag_len);
+            self.call_buf.clear();
+            self.state = next_state;
+            return !self.buf.is_empty();
+        }
+
+        let keep = hold_back_len(
+            &self.buf,
+            &[TAG_END_MESSAGE, TAG_MESSAGE_MODEL, TAG_END_SAMPLING],
+        );
+        if self.buf.len() > keep {
+            let mut move_len = self.buf.len() - keep;
+            while move_len > 0 && !self.buf.is_char_boundary(move_len) {
+                move_len -= 1;
+            }
+            if overflowed || self.call_buf.len() + move_len > MAX_CALL_BUF_BYTES {
+                self.call_buf.clear();
+                self.buf.drain(..move_len);
+                self.state = Inkling2ParseState::BatchCall { overflowed: true };
             } else {
                 self.call_buf.push_str(&self.buf[..move_len]);
                 self.buf.drain(..move_len);
