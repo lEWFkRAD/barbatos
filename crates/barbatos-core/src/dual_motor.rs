@@ -711,7 +711,13 @@ impl Qwen4PeerRuntime {
         let stream = barbatos_cuda_sys::CudaStream::new()?;
         let weights = Arc::new(Qwen4Weights::load(Arc::clone(&pack), &stream)?);
         let model_name = weights.geometry.model_name.clone();
-        let default_slots = if reserve_peer_slot { 5 } else { 12 };
+        let default_slots = if cfg!(target_os = "macos") {
+            1
+        } else if reserve_peer_slot {
+            5
+        } else {
+            12
+        };
         let n_slots = std::env::var("BARBATOS_QWEN4_SLOTS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())

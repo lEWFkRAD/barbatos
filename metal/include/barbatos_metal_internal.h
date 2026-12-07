@@ -82,6 +82,7 @@ public:
     id<MTLComputePipelineState> pipeline(const char* kernel_name);
 
     int32_t alloc_shared(size_t bytes, void** out_ptr);
+    int32_t alloc_mmap_file(int fd, uint64_t file_offset, size_t bytes, void** out_ptr);
     int32_t free_shared(void* ptr);
 
     // Resolve any pointer (or interior pointer) returned by alloc_shared.

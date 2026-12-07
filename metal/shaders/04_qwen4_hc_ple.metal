@@ -179,42 +179,74 @@ kernel void qwen4_hc_up_bf16_mix_kernel(
     }
 }
 
-// Fused HC up_q8_soa + sigmoid mix (4 streams) -> mixed_out[rows, h_dim]
-kernel void qwen4_hc_up_q8_mix_kernel(
+// Fused HC up_q8_soa + sigmoid mix (4 streams) -> optional mixed_out[rows, h_dim] and/or optional q8_out[rows, h_dim/32]
+// Grid: (h_dim / 32, rows, 1), TG: 256 (8 simdgroups, each handles 4 columns of the 32-col block)
+kernel void qwen4_hc_up_q8_mix_q8_kernel(
     device const uint8_t* up_q8_soa [[buffer(0)]],
     device const float* hc_z [[buffer(1)]],
     device const float* h_norm [[buffer(2)]],
     device float* mixed_out [[buffer(3)]],
-    constant int32_t& rows [[buffer(4)]],
-    constant int32_t& h_dim [[buffer(5)]],
-    constant int32_t& lowrank [[buffer(6)]],
+    device SmemQ8_1* q8_out [[buffer(4)]],
+    constant int32_t& rows [[buffer(5)]],
+    constant int32_t& h_dim [[buffer(6)]],
+    constant int32_t& lowrank [[buffer(7)]],
+    constant uint32_t& has_mixed [[buffer(8)]],
+    constant uint32_t& has_q8 [[buffer(9)]],
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
     uint warp = tid >> 5;
     uint lane = tid & 31u;
-    int32_t c = int32_t(tgp.x * 4u + warp);
-    if (c >= h_dim) return;
+    int32_t blk = int32_t(tgp.x);
     int32_t r = int32_t(tgp.y);
     if (r >= rows) return;
 
-    int32_t n_blocks = lowrank >> 5;
+    int32_t n_blocks_lr = lowrank >> 5;
+    int32_t n_blocks_h = h_dim >> 5;
     ulong qs_total = ulong(4 * h_dim) * ulong(lowrank);
     device const float* z_row = hc_z + ulong(r) * ulong(lowrank);
     device const float* hn_row = h_norm + ulong(r) * 4ul * ulong(h_dim);
 
-    float acc = 0.0f;
-    for (int32_t s = 0; s < 4; ++s) {
-        int32_t o = s * h_dim + c;
-        device const int8_t* w_qs = reinterpret_cast<device const int8_t*>(up_q8_soa) + ulong(o) * ulong(lowrank);
-        device const uint16_t* w_ds = reinterpret_cast<device const uint16_t*>(up_q8_soa + qs_total) + ulong(o) * ulong(n_blocks);
-        float dot = simd_dot_q8_0_soa_f32(w_qs, w_ds, z_row, n_blocks, lane);
-        if (lane == 0u) {
-            acc += sigmoid_exact(dot) * hn_row[ulong(s) * ulong(h_dim) + ulong(c)];
+    threadgroup float s_blk[32];
+
+    for (int32_t j = 0; j < 4; ++j) {
+        int32_t local_c = int32_t(warp) * 4 + j;
+        int32_t c = (blk << 5) + local_c;
+        if (c < h_dim) {
+            float acc = 0.0f;
+            for (int32_t s = 0; s < 4; ++s) {
+                int32_t o = s * h_dim + c;
+                device const int8_t* w_qs = reinterpret_cast<device const int8_t*>(up_q8_soa) + ulong(o) * ulong(lowrank);
+                device const uint16_t* w_ds = reinterpret_cast<device const uint16_t*>(up_q8_soa + qs_total) + ulong(o) * ulong(n_blocks_lr);
+                float dot = simd_dot_q8_0_soa_f32(w_qs, w_ds, z_row, n_blocks_lr, lane);
+                if (lane == 0u) {
+                    acc += sigmoid_exact(dot) * hn_row[ulong(s) * ulong(h_dim) + ulong(c)];
+                }
+            }
+            if (lane == 0u) {
+                s_blk[local_c] = acc * 0.25f;
+            }
         }
     }
-    if (lane == 0u) {
-        mixed_out[ulong(r) * ulong(h_dim) + ulong(c)] = acc * 0.25f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (warp == 0u) {
+        int32_t c = (blk << 5) + int32_t(lane);
+        float v = (c < h_dim) ? s_blk[lane] : 0.0f;
+        if (has_mixed != 0u && c < h_dim) {
+            mixed_out[ulong(r) * ulong(h_dim) + ulong(c)] = v;
+        }
+        if (has_q8 != 0u && blk < n_blocks_h) {
+            float amax = simd_max(fabs(v));
+            float d = amax / 127.0f;
+            float inv_d = (d > 0.0f) ? (127.0f / amax) : 0.0f;
+            int32_t qi = clamp(int32_t(rint(v * inv_d)), -127, 127);
+            device SmemQ8_1* dst = q8_out + ulong(r) * ulong(n_blocks_h) + ulong(blk);
+            dst->qs[lane] = int8_t(qi);
+            if (lane == 0u) {
+                dst->d = d;
+            }
+        }
     }
 }
 

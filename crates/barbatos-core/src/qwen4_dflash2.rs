@@ -444,14 +444,25 @@ impl Qwen4Dflash2Weights {
 
         let mut mask_vec = DeviceBuf::alloc(QDF2_WIDTH * 4)?;
         total_vram += (QDF2_WIDTH * 4) as u64;
-        check(unsafe {
-            ffi::barbatos_qdf2_make_mask(
-                target_weights.token_embd.as_ptr() as *const u16,
-                cfg.dflash_config.mask_token_id as i32,
-                mask_vec.as_mut_ptr() as *mut f32,
-                stream.raw(),
-            )
-        })?;
+        if let Some(ref te_dev) = target_weights.token_embd {
+            check(unsafe {
+                ffi::barbatos_qdf2_make_mask(
+                    te_dev.as_ptr() as *const u16,
+                    cfg.dflash_config.mask_token_id as i32,
+                    mask_vec.as_mut_ptr() as *mut f32,
+                    stream.raw(),
+                )
+            })?;
+        } else {
+            let mut host_mask = vec![0.0f32; QDF2_WIDTH];
+            target_weights
+                .pack
+                .read_token_embd_rows_f32(&[cfg.dflash_config.mask_token_id], &mut host_mask)?;
+            let bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(host_mask.as_ptr() as *const u8, QDF2_WIDTH * 4)
+            };
+            mask_vec.copy_from_host_async(bytes, stream)?;
+        }
         stream.sync()?;
 
         Ok(Self {
@@ -955,9 +966,13 @@ impl Qwen4Dflash2Runtime {
         let blk = QDF2_BLOCK as i32;
         let ring_cap = df2_slot.cap as i32;
 
+        let te_dev = target_weights
+            .token_embd
+            .as_ref()
+            .ok_or_else(|| anyhow!("Qwen4 DFlash2 requires GPU-resident BF16 token_embd"))?;
         check(unsafe {
             ffi::barbatos_qdf2_block_inputs_norm_q8(
-                target_weights.token_embd.as_ptr() as *const u16,
+                te_dev.as_ptr() as *const u16,
                 self.meta_dev.as_ptr() as *const i32,
                 self.weights.mask_vec.as_ptr() as *const f32,
                 self.weights.layers[0].attn_norm.as_ptr() as *const f32,

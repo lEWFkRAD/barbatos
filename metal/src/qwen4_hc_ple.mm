@@ -396,33 +396,35 @@ int32_t barbatos_qwen4_hc_up_q8_mix_q8_multi_f32(
     void* stream
 ) {
     if (rows <= 0 || h_dim <= 0 || lowrank <= 0) return 0;
+    if (!mixed_out && !q8_out) return 0;
     auto& rt = MetalRuntime::instance();
-    BufferSlice su, sz, sh, so;
+    BufferSlice su, sz, sh, so, sq;
     if (!rt.resolve(up_q8_soa, &su) || !rt.resolve(hc_z, &sz) ||
-        !rt.resolve(h_norm, &sh) || !rt.resolve(mixed_out, &so)) {
+        !rt.resolve(h_norm, &sh) || !rt.resolve_or_dummy(mixed_out, &so) ||
+        !rt.resolve_or_dummy(q8_out, &sq)) {
         return set_error(-1, "qwen4_hc_up_q8_mix_q8_multi_f32: untracked pointer");
     }
-    NSUInteger gx = static_cast<NSUInteger>((h_dim + 3) / 4);
-    int32_t rc = dispatch_kernel(
+    uint32_t has_mixed = mixed_out ? 1u : 0u;
+    uint32_t has_q8 = q8_out ? 1u : 0u;
+    NSUInteger gx = static_cast<NSUInteger>((h_dim + 31) / 32);
+    return dispatch_kernel(
         stream,
-        "qwen4_hc_up_q8_mix_kernel",
+        "qwen4_hc_up_q8_mix_q8_kernel",
         MTLSizeMake(gx, static_cast<NSUInteger>(rows), 1),
-        MTLSizeMake(128, 1, 1),
+        MTLSizeMake(256, 1, 1),
         {
             MetalArg::buffer(0, su),
             MetalArg::buffer(1, sz),
             MetalArg::buffer(2, sh),
             MetalArg::buffer(3, so),
-            MetalArg::value(4, rows),
-            MetalArg::value(5, h_dim),
-            MetalArg::value(6, lowrank),
+            MetalArg::buffer(4, sq),
+            MetalArg::value(5, rows),
+            MetalArg::value(6, h_dim),
+            MetalArg::value(7, lowrank),
+            MetalArg::value(8, has_mixed),
+            MetalArg::value(9, has_q8),
         }
     );
-    if (rc != 0) return rc;
-    if (q8_out) {
-        return barbatos_quantize_q8_1_f32(mixed_out, q8_out, rows, h_dim, stream);
-    }
-    return 0;
 }
 
 int32_t barbatos_qwen4_loop_exit_blend_f32(

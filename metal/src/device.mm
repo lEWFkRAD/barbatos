@@ -3,7 +3,9 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <mach/mach_time.h>
+#import <sys/mman.h>
 #import <sys/sysctl.h>
+#import <unistd.h>
 
 #include <algorithm>
 #include <cstdarg>
@@ -26,6 +28,7 @@ thread_local char g_last_err[512] = {0};
 struct AllocEntry {
     uintptr_t base = 0;
     uintptr_t end = 0;
+    uintptr_t user_ptr = 0;
     id<MTLBuffer> buf = nil;
     uint64_t gpu_addr = 0;
 };
@@ -360,6 +363,7 @@ int32_t MetalRuntime::alloc_shared(size_t bytes, void** out_ptr) {
         AllocEntry entry;
         entry.base = base;
         entry.end = base + actual;
+        entry.user_ptr = base;
         entry.buf = buf;
         entry.gpu_addr = [buf gpuAddress];
 
@@ -377,20 +381,79 @@ int32_t MetalRuntime::alloc_shared(size_t bytes, void** out_ptr) {
     }
 }
 
+int32_t MetalRuntime::alloc_mmap_file(int fd, uint64_t file_offset, size_t bytes, void** out_ptr) {
+    if (!out_ptr || fd < 0 || bytes == 0) {
+        return set_error(-1, "alloc_mmap_file: invalid args");
+    }
+    if (!ensure_init()) return -1;
+
+    long page_sz_l = sysconf(_SC_PAGESIZE);
+    size_t page_sz = page_sz_l > 0 ? static_cast<size_t>(page_sz_l) : 16384;
+    uint64_t map_off = file_offset & ~(static_cast<uint64_t>(page_sz) - 1);
+    size_t delta = static_cast<size_t>(file_offset - map_off);
+    size_t map_len = ((delta + bytes + page_sz - 1) / page_sz) * page_sz;
+    id<MTLDevice> dev = state().dev;
+    if (map_len > [dev maxBufferLength]) {
+        return set_error(-1, "alloc_mmap_file: map_len %zu exceeds maxBufferLength %llu",
+                         map_len, static_cast<unsigned long long>([dev maxBufferLength]));
+    }
+    void* addr = mmap(nullptr, map_len, PROT_READ, MAP_SHARED, fd, static_cast<off_t>(map_off));
+    if (addr == MAP_FAILED) {
+        return set_error(-1, "alloc_mmap_file: mmap failed");
+    }
+    madvise(addr, map_len, MADV_RANDOM);
+
+    @autoreleasepool {
+        id<MTLBuffer> buf = [dev newBufferWithBytesNoCopy:addr
+                                                   length:map_len
+                                                  options:MTLResourceStorageModeShared
+                                              deallocator:^(void* pointer, NSUInteger length) {
+                                                  munmap(pointer, length);
+                                              }];
+        if (buf == nil) {
+            munmap(addr, map_len);
+            return set_error(-1, "alloc_mmap_file: newBufferWithBytesNoCopy returned nil");
+        }
+        uintptr_t base = reinterpret_cast<uintptr_t>(addr);
+        uintptr_t uptr = base + delta;
+        AllocEntry entry;
+        entry.base = base;
+        entry.end = base + map_len;
+        entry.user_ptr = uptr;
+        entry.buf = buf;
+        entry.gpu_addr = [buf gpuAddress];
+
+        auto& st = state();
+        std::unique_lock<std::shared_mutex> lk(st.alloc_mu);
+        auto it = std::lower_bound(
+            st.allocs.begin(),
+            st.allocs.end(),
+            base,
+            [](const AllocEntry& e, uintptr_t b) { return e.base < b; }
+        );
+        st.allocs.insert(it, std::move(entry));
+        *out_ptr = reinterpret_cast<void*>(uptr);
+        return 0;
+    }
+}
+
 int32_t MetalRuntime::free_shared(void* ptr) {
     if (!ptr) return 0;
-    uintptr_t base = reinterpret_cast<uintptr_t>(ptr);
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
     auto& st = state();
     std::unique_lock<std::shared_mutex> lk(st.alloc_mu);
-    auto it = std::lower_bound(
+    auto it = std::upper_bound(
         st.allocs.begin(),
         st.allocs.end(),
-        base,
-        [](const AllocEntry& e, uintptr_t b) { return e.base < b; }
+        addr,
+        [](uintptr_t a, const AllocEntry& e) { return a < e.base; }
     );
-    if (it != st.allocs.end() && it->base == base) {
-        st.allocs.erase(it);
-        return 0;
+    if (it != st.allocs.begin()) {
+        --it;
+        if (it->user_ptr == addr) {
+            st.allocs.erase(it);
+            return 0;
+        }
     }
     return set_error(-1, "free_shared: unknown pointer %p", ptr);
 }
@@ -628,6 +691,10 @@ int32_t barbatos_cuda_stream_sync(void* stream) {
 
 int32_t barbatos_cuda_malloc(void** out_ptr, size_t bytes) {
     return MetalRuntime::instance().alloc_shared(bytes, out_ptr);
+}
+
+int32_t barbatos_metal_mmap_file_buf(int32_t fd, uint64_t file_offset, size_t bytes, void** out_ptr) {
+    return MetalRuntime::instance().alloc_mmap_file(fd, file_offset, bytes, out_ptr);
 }
 
 int32_t barbatos_cuda_free(void* ptr) {

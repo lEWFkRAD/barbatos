@@ -1068,6 +1068,7 @@ pub struct Qwen4Executor {
     pub weights: Arc<Qwen4Weights>,
     pub stream: CudaStream,
     scratch: Qwen4Scratch,
+    max_exec_rows: usize,
     pub loop_cfg: Qwen4LoopConfig,
     /// Maximum loop passes (`1..=3`) supported by this executor & its allocated slots/spec buffers.
     pub max_passes: usize,
@@ -1180,7 +1181,17 @@ impl Qwen4Executor {
     pub fn new_with_max_passes(weights: Arc<Qwen4Weights>, max_passes: usize) -> Result<Self> {
         let max_passes = max_passes.clamp(1, 3);
         let stream = CudaStream::new()?;
-        let scratch = Qwen4Scratch::alloc(QWEN4_MAX_EXEC_ROWS, weights.geometry.n_vocab)?;
+        let default_rows = if cfg!(target_os = "macos") {
+            256
+        } else {
+            QWEN4_MAX_EXEC_ROWS
+        };
+        let max_exec_rows = std::env::var("BARBATOS_QWEN4_PREFILL_CHUNK")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|v| v.clamp(QWEN4_BATCH_SPEC_MAX_ROWS, QWEN4_MAX_EXEC_ROWS))
+            .unwrap_or(default_rows);
+        let scratch = Qwen4Scratch::alloc(max_exec_rows, weights.geometry.n_vocab)?;
         let mut loop_cfg = Qwen4LoopConfig::from_weights(&weights);
         let mut loop_v4 = None;
         if max_passes > 1 {
@@ -1349,6 +1360,7 @@ impl Qwen4Executor {
             weights,
             stream,
             scratch,
+            max_exec_rows,
             loop_cfg,
             max_passes,
             loop_v4,
@@ -1780,8 +1792,11 @@ impl Qwen4Executor {
         if rows == 0 {
             return Ok(());
         }
-        if rows > QWEN4_MAX_EXEC_ROWS {
-            bail!("chunk rows {rows} > QWEN4_MAX_EXEC_ROWS {QWEN4_MAX_EXEC_ROWS}");
+        if rows > self.max_exec_rows {
+            bail!(
+                "chunk rows {rows} > max_exec_rows {}",
+                self.max_exec_rows
+            );
         }
         self.validate_tokens(tokens, false)?;
         let max_supported_ctx = QWEN4_QSA_MAX_IDX_BLOCKS * 4;
@@ -2056,26 +2071,39 @@ impl Qwen4Executor {
             None
         };
 
-        // 1. Upload token IDs (skipped during CUDA Graph capture when host already staged `scratch.tok_ids`!) -> BF16 embed -> 4-stream HC expand
-        if !ple_preloaded {
-            let tok_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-            let tok_bytes: &[u8] = unsafe {
-                std::slice::from_raw_parts(tok_i32.as_ptr() as *const u8, tok_i32.len() * 4)
+        // 1. Upload token IDs -> embed (GPU BF16 or host-mmap Q8_0/BF16) -> 4-stream HC expand
+        if let Some(ref te_dev) = self.weights.token_embd {
+            if !ple_preloaded {
+                let tok_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+                let tok_bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(tok_i32.as_ptr() as *const u8, tok_i32.len() * 4)
+                };
+                self.scratch
+                    .tok_ids
+                    .copy_from_host_async(tok_bytes, &self.stream)?;
+            }
+            check(unsafe {
+                ffi::barbatos_embed_bf16_f32(
+                    te_dev.as_ptr() as *const u16,
+                    self.scratch.tok_ids.as_ptr() as *const i32,
+                    self.scratch.x_emb.as_mut_ptr() as *mut f32,
+                    rows_i,
+                    h_dim,
+                    st,
+                )
+            })?;
+        } else if !ple_preloaded {
+            let mut host_x = vec![0.0f32; rows * (h_dim as usize)];
+            self.weights
+                .pack
+                .read_token_embd_rows_f32(tokens, &mut host_x)?;
+            let x_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(host_x.as_ptr() as *const u8, host_x.len() * 4)
             };
             self.scratch
-                .tok_ids
-                .copy_from_host_async(tok_bytes, &self.stream)?;
+                .x_emb
+                .copy_from_host_async(x_bytes, &self.stream)?;
         }
-        check(unsafe {
-            ffi::barbatos_embed_bf16_f32(
-                self.weights.token_embd.as_ptr() as *const u16,
-                self.scratch.tok_ids.as_ptr() as *const i32,
-                self.scratch.x_emb.as_mut_ptr() as *mut f32,
-                rows_i,
-                h_dim,
-                st,
-            )
-        })?;
         check(unsafe {
             ffi::barbatos_qwen4_hc_expand_f32(
                 self.scratch.x_emb.as_ptr() as *const f32,
@@ -4377,6 +4405,30 @@ impl Qwen4Executor {
                 .ple_emb
                 .copy_from_host_async(ple_bytes, &self.stream)?;
         }
+        if self.weights.token_embd.is_none() {
+            let mut x_stack = [0.0f32; 2048];
+            let h = self.weights.geometry.n_embd;
+            if h <= x_stack.len() {
+                self.weights
+                    .pack
+                    .read_token_embd_rows_f32(&[token_id], &mut x_stack[..h])?;
+                let x_bytes: &[u8] =
+                    unsafe { std::slice::from_raw_parts(x_stack.as_ptr() as *const u8, h * 4) };
+                self.scratch
+                    .x_emb
+                    .copy_from_host_async(x_bytes, &self.stream)?;
+            } else {
+                let mut x_vec = vec![0.0f32; h];
+                self.weights
+                    .pack
+                    .read_token_embd_rows_f32(&[token_id], &mut x_vec)?;
+                let x_bytes: &[u8] =
+                    unsafe { std::slice::from_raw_parts(x_vec.as_ptr() as *const u8, h * 4) };
+                self.scratch
+                    .x_emb
+                    .copy_from_host_async(x_bytes, &self.stream)?;
+            }
+        }
         let tok_i32 = token_id as i32;
         let pos_i32 = slot.pos as i32;
         self.scratch
@@ -4475,7 +4527,7 @@ impl Qwen4Executor {
         self.validate_tokens(tokens, false)?;
         let mut off = 0usize;
         while off < tokens.len() {
-            let take = (tokens.len() - off).min(QWEN4_MAX_EXEC_ROWS);
+            let take = (tokens.len() - off).min(self.max_exec_rows);
             let is_last = off + take == tokens.len();
             let capture_taps = (tokens.len() - (off + take)) < QDF2_RING_CAP;
             self.forward_chunk_with_taps(slot, &tokens[off..off + take], is_last, capture_taps)?;
@@ -4510,13 +4562,14 @@ impl Qwen4Executor {
         if tokens.len() == 1 && !capture_hidden && self.dflash2.is_none() && !disable_graph {
             return self.forward_one_token_topk_graph(slot, tokens[0], k);
         }
-        let chunk_cap = *PREFILL_CHUNK.get_or_init(|| {
+        let chunk_cap = (*PREFILL_CHUNK.get_or_init(|| {
             std::env::var("BARBATOS_QWEN4_PREFILL_CHUNK")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
                 .filter(|&v| v >= 1 && v <= QWEN4_MAX_EXEC_ROWS)
                 .unwrap_or(QWEN4_MAX_EXEC_ROWS)
-        });
+        }))
+        .min(self.max_exec_rows);
         let mut off = 0usize;
         let mut last_rows = 1usize;
         while off < tokens.len() {
@@ -4952,6 +5005,19 @@ impl Qwen4Executor {
                     .ple_emb
                     .copy_from_host_async(ple_bytes, &self.stream)?;
             }
+            if self.weights.token_embd.is_none() {
+                let h = self.weights.geometry.n_embd;
+                let mut x_vec = vec![0.0f32; rows * h];
+                self.weights
+                    .pack
+                    .read_token_embd_rows_f32(&block[..rows], &mut x_vec)?;
+                let x_bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(x_vec.as_ptr() as *const u8, x_vec.len() * 4)
+                };
+                self.scratch
+                    .x_emb
+                    .copy_from_host_async(x_bytes, &self.stream)?;
+            }
             let mut tok_i32 = [0i32; QDF2_BLOCK];
             for (i, &t) in block.iter().enumerate() {
                 tok_i32[i] = t as i32;
@@ -5228,7 +5294,7 @@ impl Qwen4Executor {
         }
         let mut off = 0usize;
         while off < tokens.len() {
-            let take = (tokens.len() - off).min(QWEN4_MAX_EXEC_ROWS);
+            let take = (tokens.len() - off).min(self.max_exec_rows);
             let is_last = off + take == tokens.len();
             let capture_taps = (tokens.len() - (off + take)) < QDF2_RING_CAP;
             self.forward_chunk_with_taps(slot, &tokens[off..off + take], is_last, capture_taps)?;
@@ -5355,6 +5421,18 @@ impl Qwen4Executor {
             self.scratch
                 .ple_emb
                 .copy_from_host_async(ple_bytes, &self.stream)?;
+        }
+        if self.weights.token_embd.is_none() {
+            let h = self.weights.geometry.n_embd;
+            let mut x_vec = vec![0.0f32; b_len * h];
+            self.weights
+                .pack
+                .read_token_embd_rows_f32(tokens, &mut x_vec)?;
+            let x_bytes: &[u8] =
+                unsafe { std::slice::from_raw_parts(x_vec.as_ptr() as *const u8, x_vec.len() * 4) };
+            self.scratch
+                .x_emb
+                .copy_from_host_async(x_bytes, &self.stream)?;
         }
         let tok_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         let eff_passes = self.effective_passes();
@@ -5780,6 +5858,18 @@ impl Qwen4Executor {
             self.scratch
                 .ple_emb
                 .copy_from_host_async(ple_bytes, &self.stream)?;
+        }
+        if self.weights.token_embd.is_none() {
+            let h = self.weights.geometry.n_embd;
+            let mut x_vec = vec![0.0f32; total_rows * h];
+            self.weights
+                .pack
+                .read_token_embd_rows_f32(&flat_tokens, &mut x_vec)?;
+            let x_bytes: &[u8] =
+                unsafe { std::slice::from_raw_parts(x_vec.as_ptr() as *const u8, x_vec.len() * 4) };
+            self.scratch
+                .x_emb
+                .copy_from_host_async(x_bytes, &self.stream)?;
         }
 
         let eff_passes = self.effective_passes();

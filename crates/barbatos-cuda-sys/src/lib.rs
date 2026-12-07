@@ -113,6 +113,13 @@ pub mod ffi {
         pub fn barbatos_cuda_stream_sync(stream: *mut c_void) -> i32;
 
         pub fn barbatos_cuda_malloc(out_ptr: *mut *mut c_void, bytes: usize) -> i32;
+        #[cfg(target_os = "macos")]
+        pub fn barbatos_metal_mmap_file_buf(
+            fd: i32,
+            file_offset: u64,
+            bytes: usize,
+            out_ptr: *mut *mut c_void,
+        ) -> i32;
         pub fn barbatos_cuda_free(ptr: *mut c_void) -> i32;
         pub fn barbatos_cuda_malloc_pinned(out_ptr: *mut *mut c_void, bytes: usize) -> i32;
         pub fn barbatos_cuda_free_pinned(ptr: *mut c_void) -> i32;
@@ -2033,6 +2040,41 @@ impl DeviceBuf {
             })?,
             bytes,
         })
+    }
+
+    /// Zero-copy read-only `mmap` + Metal `newBufferWithBytesNoCopy` on macOS Apple Silicon.
+    /// Returns `Ok(None)` on non-macOS targets or when the range is not page-aligned / mappable,
+    /// allowing callers to fall back transparently to `DeviceBuf::alloc` + copy.
+    #[cfg(target_os = "macos")]
+    pub fn map_file_readonly(
+        file: &std::fs::File,
+        file_offset: u64,
+        bytes: usize,
+    ) -> Result<Option<Self>> {
+        use std::os::unix::io::AsRawFd;
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            ffi::barbatos_metal_mmap_file_buf(file.as_raw_fd(), file_offset, bytes, &mut raw)
+        };
+        if rc != 0 || raw.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            ptr: NonNull::new(raw).unwrap(),
+            bytes,
+        }))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn map_file_readonly(
+        _file: &std::fs::File,
+        _file_offset: u64,
+        _bytes: usize,
+    ) -> Result<Option<Self>> {
+        Ok(None)
     }
 
     pub fn bytes(&self) -> usize {

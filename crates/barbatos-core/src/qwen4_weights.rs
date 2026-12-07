@@ -82,7 +82,9 @@ pub struct Qwen4LayerWeights {
 pub struct Qwen4Weights {
     pub pack: Arc<BasaltContainer>,
     pub geometry: Qwen4ModelGeometry,
-    pub token_embd: DeviceBuf,             // BF16 [248320, 2048]
+    /// GPU BF16 embedding table (`[248320, 2048]`), or `None` when CPU/mmap-offloaded
+    /// (e.g., Q8_0 `token_embd.weight` or `BARBATOS_QWEN4_CPU_EMBED=1`, saving 515..1017 MiB VRAM).
+    pub token_embd: Option<DeviceBuf>,
     pub output: Option<DeviceBuf>,         // BF16 [248320, 2048] (when BARBATOS_QWEN4_BF16_HEAD=1)
     pub output_q8_soa: Option<DeviceBuf>,  // Q8_0 SoA [248320, 2048] (540 MB vs 1017 MB BF16, 2x faster lm_head!)
     pub output_hc: Qwen4HcWeights,
@@ -117,39 +119,45 @@ fn f32_to_f16_bits(v: f32) -> u16 {
     sign | ((e as u16) << 10) | (m as u16)
 }
 
-/// Upload an AoS Q8_0 tensor repacked into SoA `[qs_all | ds_all]` for 128-bit `int4` coalesced loads,
-/// Blackwell PDL, and 256-thread SMEM-tiled `tile64` INT8 Tensor Core MMA (0 extra VRAM!).
+/// Upload an AoS Q8_0 (or per-row scaled `dense_i8`) tensor repacked into SoA `[qs_all | ds_all]`
+/// for 128-bit `int4` coalesced loads, Blackwell PDL, and 256-thread SMEM-tiled `tile64` INT8 Tensor Core MMA.
 fn upload_q8_0_soa_tensor(pack: &BasaltContainer, name: &str, stream: &CudaStream) -> Result<(DeviceBuf, usize)> {
-    let spec = pack
-        .tensor_meta(name)
-        .ok_or_else(|| anyhow!("missing Qwen4 Q8_0 tensor '{name}'"))?;
-    let bytes = spec.bytes as usize;
-    if bytes % 34 != 0 {
-        anyhow::bail!("Q8_0 tensor '{name}' byte len {bytes} not divisible by 34");
-    }
-    let mut raw = vec![0u8; bytes];
-    pack.read_tensor_into(name, &mut raw)
-        .with_context(|| format!("reading tensor '{name}'"))?;
+    let soa = if let Some(spec) = pack.tensor_meta(name) {
+        let bytes = spec.bytes as usize;
+        if bytes % 34 != 0 {
+            anyhow::bail!("Q8_0 tensor '{name}' byte len {bytes} not divisible by 34");
+        }
+        let mut raw = vec![0u8; bytes];
+        pack.read_tensor_into(name, &mut raw)
+            .with_context(|| format!("reading tensor '{name}'"))?;
 
-    let n_blocks = bytes / 34;
-    let qs_total = n_blocks * 32;
-    let mut soa = vec![0u8; bytes];
-    let (qs_dst, ds_dst) = soa.split_at_mut(qs_total);
-    for b in 0..n_blocks {
-        let s = &raw[b * 34..(b + 1) * 34];
-        ds_dst[b * 2] = s[0];
-        ds_dst[b * 2 + 1] = s[1];
-        qs_dst[b * 32..(b + 1) * 32].copy_from_slice(&s[2..34]);
-    }
+        let n_blocks = bytes / 34;
+        let qs_total = n_blocks * 32;
+        let mut soa = vec![0u8; bytes];
+        let (qs_dst, ds_dst) = soa.split_at_mut(qs_total);
+        for b in 0..n_blocks {
+            let s = &raw[b * 34..(b + 1) * 34];
+            ds_dst[b * 2] = s[0];
+            ds_dst[b * 2 + 1] = s[1];
+            qs_dst[b * 32..(b + 1) * 32].copy_from_slice(&s[2..34]);
+        }
+        soa
+    } else if pack.dense_i8_tensor(name).is_some() {
+        pack.read_dense_i8_as_q8_0_soa(name)
+            .with_context(|| format!("reading dense_i8 tensor '{name}'"))?
+    } else {
+        anyhow::bail!("missing Qwen4 Q8_0 / dense_i8 tensor '{name}'");
+    };
 
+    let bytes = soa.len();
     let mut dev = DeviceBuf::alloc(bytes)?;
     dev.copy_from_host_async(&soa, stream)?;
     stream.sync()?;
     Ok((dev, bytes))
 }
 
-/// Parallel CPU quantization of BF16 `output.weight` (`[V, H]`) -> Q8_0 SoA `[qs_all | ds_all]`
-/// (~0.3s on 24 cores; cuts lm_head HBM reads from 1,017 MB -> 540 MB and saves 477 MB VRAM!).
+/// Parallel CPU quantization of BF16 tensor (`[rows, cols]`) -> Q8_0 SoA `[qs_all | ds_all]`
+/// (falls back directly to `upload_q8_0_soa_tensor` if the pack already stores the tensor as Q8_0 or `dense_i8`).
 fn upload_bf16_as_q8_0_soa(
     pack: &BasaltContainer,
     name: &str,
@@ -162,9 +170,15 @@ fn upload_bf16_as_q8_0_soa(
             "tensor '{name}' cols={cols} must be a positive multiple of 32 for Q8_0 SoA"
         );
     }
-    let spec = pack
-        .tensor_meta(name)
-        .ok_or_else(|| anyhow!("missing BF16 tensor '{name}'"))?;
+    let Some(spec) = pack.tensor_meta(name) else {
+        if pack.dense_i8_tensor(name).is_some() {
+            return upload_q8_0_soa_tensor(pack, name, stream);
+        }
+        anyhow::bail!("missing BF16 tensor '{name}'");
+    };
+    if spec.type_id == 8 {
+        return upload_q8_0_soa_tensor(pack, name, stream);
+    }
     let expected_bf16 = rows
         .checked_mul(cols)
         .and_then(|n| n.checked_mul(2))
@@ -310,11 +324,28 @@ impl Qwen4Weights {
         }
         let mut vram = 0usize;
 
-        let (token_embd, b) = upload_tensor(&pack, "token_embd.weight", stream)?;
-        vram += b;
-        let force_bf16_head = std::env::var("BARBATOS_QWEN4_BF16_HEAD")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        let te_spec = pack
+            .tensor_meta("token_embd.weight")
+            .ok_or_else(|| anyhow!("missing Qwen4 tensor 'token_embd.weight'"))?;
+        let cpu_embed = te_spec.type_id != 30
+            || std::env::var("BARBATOS_QWEN4_CPU_EMBED")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+        let token_embd = if cpu_embed {
+            None
+        } else {
+            let (te, b) = upload_tensor(&pack, "token_embd.weight", stream)?;
+            vram += b;
+            Some(te)
+        };
+        let out_is_q8 = pack
+            .tensor_meta("output.weight")
+            .map(|s| s.type_id == 8)
             .unwrap_or(false);
+        let force_bf16_head = !out_is_q8
+            && std::env::var("BARBATOS_QWEN4_BF16_HEAD")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
         let (output, output_q8_soa) = if force_bf16_head {
             let (out_bf, bo) = upload_tensor(&pack, "output.weight", stream)?;
             vram += bo;
@@ -465,14 +496,37 @@ impl Qwen4Weights {
                 let (norm_query, b5) = upload_tensor(&pack, &format!("{pfx}.ple_norm_query.weight"), stream)?;
                 let (norm_conv, b6) = upload_tensor(&pack, &format!("{pfx}.ple_norm_conv.weight"), stream)?;
                 vram += b1 + b2 + b3 + b4 + b5 + b6;
-                let mult = read_i64_vec(&pack, &format!("{pfx}.ple_multipliers"), 3)?;
-                let offs = read_i64_vec(&pack, &format!("{pfx}.ple_offsets"), 16)?;
-                let vszs = read_i64_vec(&pack, &format!("{pfx}.ple_vocab_sizes"), 16)?;
-                let ple_total_rows = g
+                let ple_spec = g
                     .ple
                     .as_ref()
-                    .ok_or_else(|| anyhow!("layer {l} has PLE weights but geometry.ple metadata is missing"))?
-                    .total_rows;
+                    .ok_or_else(|| anyhow!("layer {l} has PLE weights but geometry.ple metadata is missing"))?;
+                let mult = if pack.tensor_meta(&format!("{pfx}.ple_multipliers")).is_some() {
+                    let v = read_i64_vec(&pack, &format!("{pfx}.ple_multipliers"), 3)?;
+                    [v[0], v[1], v[2]]
+                } else {
+                    ple_spec
+                        .multipliers
+                        .ok_or_else(|| anyhow!("missing PLE multipliers in tensors and gguf_kv"))?
+                };
+                let offs: [i64; 16] = if pack.tensor_meta(&format!("{pfx}.ple_offsets")).is_some() {
+                    read_i64_vec(&pack, &format!("{pfx}.ple_offsets"), 16)?
+                        .try_into()
+                        .unwrap()
+                } else {
+                    ple_spec
+                        .offsets
+                        .ok_or_else(|| anyhow!("missing PLE offsets in tensors and gguf_kv"))?
+                };
+                let vszs: [i64; 16] = if pack.tensor_meta(&format!("{pfx}.ple_vocab_sizes")).is_some() {
+                    read_i64_vec(&pack, &format!("{pfx}.ple_vocab_sizes"), 16)?
+                        .try_into()
+                        .unwrap()
+                } else {
+                    ple_spec
+                        .vocab_sizes
+                        .ok_or_else(|| anyhow!("missing PLE vocab_sizes in tensors and gguf_kv"))?
+                };
+                let ple_total_rows = ple_spec.total_rows;
                 let ple_total_rows_i64 = i64::try_from(ple_total_rows)
                     .map_err(|_| anyhow!("PLE total_rows={ple_total_rows} exceeds i64::MAX"))?;
                 for h in 0..16 {
@@ -500,9 +554,9 @@ impl Qwen4Weights {
                     norm_key,
                     norm_query,
                     norm_conv,
-                    multipliers: [mult[0], mult[1], mult[2]],
-                    offsets: offs.try_into().unwrap(),
-                    vocab_sizes: vszs.try_into().unwrap(),
+                    multipliers: mult,
+                    offsets: offs,
+                    vocab_sizes: vszs,
                 })
             } else {
                 None
@@ -528,10 +582,28 @@ impl Qwen4Weights {
             }
             let blob_bytes = espec.blob_bytes as usize;
             let layer_exp_bytes = g.n_expert * blob_bytes;
-            let mut host_exp = vec![0u8; layer_exp_bytes];
-            pack.read_exact_at(espec.file_offset, &mut host_exp)?;
-            let mut experts_blob = DeviceBuf::alloc(layer_exp_bytes)?;
-            experts_blob.copy_from_host_async(&host_exp, stream)?;
+            let disable_mmap = std::env::var("BARBATOS_DISABLE_MMAP_EXPERTS")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let experts_blob = if !disable_mmap {
+                if let Some(mapped) =
+                    DeviceBuf::map_file_readonly(pack.file(), espec.file_offset, layer_exp_bytes)?
+                {
+                    mapped
+                } else {
+                    let mut host_exp = vec![0u8; layer_exp_bytes];
+                    pack.read_exact_at(espec.file_offset, &mut host_exp)?;
+                    let mut buf = DeviceBuf::alloc(layer_exp_bytes)?;
+                    buf.copy_from_host_async(&host_exp, stream)?;
+                    buf
+                }
+            } else {
+                let mut host_exp = vec![0u8; layer_exp_bytes];
+                pack.read_exact_at(espec.file_offset, &mut host_exp)?;
+                let mut buf = DeviceBuf::alloc(layer_exp_bytes)?;
+                buf.copy_from_host_async(&host_exp, stream)?;
+                buf
+            };
 
             let base_ptr = experts_blob.as_ptr() as u64;
             let mut ptrs_host = Vec::with_capacity(g.n_expert);
