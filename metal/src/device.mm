@@ -42,6 +42,7 @@ struct RecordedOp {
     MTLSize tg_threads = MTLSizeMake(1, 1, 1);
     std::vector<MetalArg> args;
     std::vector<id<MTLBuffer>> extra_ro;
+    std::vector<id<MTLBuffer>> extra_rw;
     NSUInteger tg_mem_bytes = 0;
 
     // Blit fields
@@ -174,6 +175,7 @@ struct MetalStream {
         MTLSize tg_threads,
         const std::vector<MetalArg>& args,
         const std::vector<id<MTLBuffer>>& extra_ro,
+        const std::vector<id<MTLBuffer>>& extra_rw,
         NSUInteger tg_mem_bytes
     ) {
         id<MTLComputeCommandEncoder> enc = ensure_compute_locked();
@@ -187,6 +189,9 @@ struct MetalStream {
         }
         for (id<MTLBuffer> res : extra_ro) {
             [enc useResource:res usage:MTLResourceUsageRead];
+        }
+        for (id<MTLBuffer> res : extra_rw) {
+            [enc useResource:res usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
         }
         if (tg_mem_bytes > 0) {
             [enc setThreadgroupMemoryLength:tg_mem_bytes atIndex:0];
@@ -468,7 +473,8 @@ int32_t dispatch_kernel(
     MTLSize tg_threads,
     const std::vector<MetalArg>& args,
     const std::vector<id<MTLBuffer>>& extra_read_resources,
-    NSUInteger threadgroup_mem_bytes
+    NSUInteger threadgroup_mem_bytes,
+    const std::vector<id<MTLBuffer>>& extra_rw_resources
 ) {
     if (grid_groups.width == 0 || grid_groups.height == 0 || grid_groups.depth == 0) return 0;
     id<MTLComputePipelineState> pso = MetalRuntime::instance().pipeline(kernel_name);
@@ -484,12 +490,13 @@ int32_t dispatch_kernel(
         op.tg_threads = tg_threads;
         op.args = args;
         op.extra_ro = extra_read_resources;
+        op.extra_rw = extra_rw_resources;
         op.tg_mem_bytes = threadgroup_mem_bytes;
         s->captured_ops.push_back(std::move(op));
         return 0;
     }
     @autoreleasepool {
-        s->encode_compute_locked(pso, grid_groups, tg_threads, args, extra_read_resources, threadgroup_mem_bytes);
+        s->encode_compute_locked(pso, grid_groups, tg_threads, args, extra_read_resources, extra_rw_resources, threadgroup_mem_bytes);
     }
     return 0;
 }
@@ -871,7 +878,7 @@ int32_t barbatos_graph_launch(void* exec, void* stream) {
     @autoreleasepool {
         for (const auto& op : g->ops) {
             if (op.kind == RecordedOp::Kind::Compute) {
-                s->encode_compute_locked(op.pso, op.grid_groups, op.tg_threads, op.args, op.extra_ro, op.tg_mem_bytes);
+                s->encode_compute_locked(op.pso, op.grid_groups, op.tg_threads, op.args, op.extra_ro, op.extra_rw, op.tg_mem_bytes);
             } else if (op.kind == RecordedOp::Kind::BlitCopy) {
                 s->encode_blit_copy_locked(op.dst_buf, op.dst_off, op.src_buf, op.src_off, op.bytes);
             } else if (op.kind == RecordedOp::Kind::BlitFill) {

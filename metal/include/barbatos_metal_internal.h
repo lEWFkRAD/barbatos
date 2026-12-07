@@ -108,7 +108,8 @@ int32_t dispatch_kernel(
     MTLSize tg_threads,
     const std::vector<MetalArg>& args,
     const std::vector<id<MTLBuffer>>& extra_read_resources = {},
-    NSUInteger threadgroup_mem_bytes = 0
+    NSUInteger threadgroup_mem_bytes = 0,
+    const std::vector<id<MTLBuffer>>& extra_rw_resources = {}
 );
 
 int32_t stream_blit_copy(void* stream, const BufferSlice& dst, const BufferSlice& src, size_t bytes);
