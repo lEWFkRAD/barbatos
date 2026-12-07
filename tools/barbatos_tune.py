@@ -657,6 +657,10 @@ def make_staging_evaluator(
         tmp_path: Optional[pathlib.Path] = None
         proc: Optional[subprocess.Popen] = None
         try:
+            # Re-sign candidate's canonical SHA-256 after mutating runtime_config
+            # so `barbatos serve --profile` validates the mutated candidate cleanly.
+            candidate_copy = copy.deepcopy(candidate)
+            candidate_copy.setdefault("provenance", {})["profile_sha256"] = canonical_profile_sha256(candidate_copy)
             with tempfile.NamedTemporaryFile(
                 mode="w",
                 suffix=".json",
@@ -664,7 +668,7 @@ def make_staging_evaluator(
                 delete=False,
                 encoding="utf-8",
             ) as tf:
-                json.dump(candidate, tf, indent=2)
+                json.dump(candidate_copy, tf, indent=2)
                 tmp_path = pathlib.Path(tf.name)
 
             cmd = [
@@ -854,7 +858,7 @@ def main() -> int:
     ap.add_argument("--base-url", default="http://127.0.0.1:8012", help="Live Barbatos endpoint for verify-live")
     ap.add_argument("--model", default="inkling2-mini", help="Model ID for verify-live / prior affinity")
     ap.add_argument("--max-trials", type=int, default=12, help="Max hillclimb trials for run/plan")
-    ap.add_argument("--min-gain-pct", type=float, default=1.0, help="Minimum % composite score gain to accept a trial")
+    ap.add_argument("--min-gain-pct", type=float, default=1.0, help="Minimum %% composite score gain to accept a trial")
     ap.add_argument("--out", type=pathlib.Path, default=None, help="Optional output JSON path (verify-live / turbofit-ceiling / receipt fallback)")
 
     # `run` subcommand staging options
