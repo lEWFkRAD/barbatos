@@ -2048,8 +2048,16 @@ impl Qwen4PeerRuntime {
                                     match dec {
                                         barbatos_tir::TirDispatchDecision::PassThroughToOuter { .. } => {
                                             // If we already queued TIR calls in a batch before hitting an outer call,
-                                            // flush the TIR calls first so we never mix outer + TIR in one step.
+                                            // append an explicit deferral response for the outer slot and flush the
+                                            // TIR batch so we never mix outer + TIR in one step and never silently drop
+                                            // the outer tool call.
                                             if !ps.pending_tir_batch.is_empty() {
+                                                ps.pending_tir_batch.push(
+                                                    barbatos_tir::TirDispatchDecision::RefusedTier1 {
+                                                        tool_name: tname.clone(),
+                                                        reason: "outer tool call deferred: cannot be batched in the same step as internal TIR calls; re-emit in the next step after reviewing these results".to_string(),
+                                                    },
+                                                );
                                                 ready_batch = Some(std::mem::take(&mut ps.pending_tir_batch));
                                                 ps.in_tool_batch = false;
                                                 ps.awaiting_batch_cont = false;
@@ -2311,13 +2319,14 @@ impl Qwen4PeerRuntime {
                     );
                     ps.tir_hops += call_cnt;
                     on_delta(&marker, true);
+                    let boundary_tok = self.tokenizer.im_end_id;
                     let delta_ids = self.encode_tir_continuation_ids(
-                        next,
-                        next == self.tokenizer.im_end_id,
+                        boundary_tok,
+                        true,
                         &tool_out,
                         thinking_disabled,
                     );
-                    ps.history_ids.extend_from_slice(&delta_ids[1..]);
+                    ps.history_ids.extend_from_slice(&delta_ids);
                     next = self.prefill_tir_delta_and_sample(
                         &mut slot,
                         &delta_ids,
@@ -2415,6 +2424,9 @@ impl Qwen4PeerRuntime {
                 // can never commit mid-block before `ps.in_tool_call` drops `max_d` to 0.
                 let max_d = if spec_allowed
                     && !ps.in_tool_call
+                    && !ps.in_tool_batch
+                    && !ps.awaiting_batch_cont
+                    && ps.pending_tir_batch.is_empty()
                     && !ps.tag_buf.contains('<')
                     && remaining >= 2
                 {
@@ -2476,13 +2488,14 @@ impl Qwen4PeerRuntime {
                             );
                             ps.tir_hops += call_cnt;
                             on_delta(&marker, true);
+                            let boundary_tok = self.tokenizer.im_end_id;
                             let delta_ids = self.encode_tir_continuation_ids(
-                                tok,
-                                tok == self.tokenizer.im_end_id,
+                                boundary_tok,
+                                true,
                                 &tool_out,
                                 thinking_disabled,
                             );
-                            ps.history_ids.extend_from_slice(&delta_ids[1..]);
+                            ps.history_ids.extend_from_slice(&delta_ids);
                             let keep_len = ti + 1;
                             let rollback = if allow_mid_tir_rollback && keep_len < res.n_committed {
                                 Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))

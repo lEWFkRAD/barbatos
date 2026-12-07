@@ -2543,8 +2543,14 @@ impl BarbatosEngine {
 
             if !decoded_piece.is_empty() {
                 let events = stream_parser.feed(&decoded_piece);
-                let mut tir_decisions = Vec::new();
                 let mut emitted_any_delta = false;
+                let mut pass_outcomes = Vec::new();
+                let mut inject_text = String::new();
+                let mut kernel_batch = Vec::new();
+                let mut has_gpu_peer_call = false;
+                let max_batch = tir_fsm.max_batch_size();
+                let remaining_budget = tir_fsm.remaining_tir_budget();
+                let mut tir_accepted = 0usize;
 
                 for ev in events {
                     match ev {
@@ -2558,55 +2564,77 @@ impl BarbatosEngine {
                             emitted_any_delta = true;
                         }
                         Inkling2StreamEvent::ToolCall(call) => {
-                            if has_outer_tool_calls {
+                            let dec = if has_outer_tool_calls {
                                 // Already emitting outer tool calls in this turn: keep parallel calls outer.
-                                tir_decisions.push(TirDispatchDecision::PassThroughToOuter {
+                                TirDispatchDecision::PassThroughToOuter {
                                     call,
                                     reason: "parallel outer tool call in active tool turn".to_string(),
-                                });
+                                }
                             } else {
-                                tir_decisions.push(tir_fsm.decide(&call));
+                                tir_fsm.decide(&call)
+                            };
+                            match dec {
+                                TirDispatchDecision::PassThroughToOuter { call, .. } => {
+                                    if !kernel_batch.is_empty() {
+                                        // Never mix outer tool calls and TIR injection in the same turn,
+                                        // and never silently drop the outer call.
+                                        kernel_batch.push(TirDispatchDecision::RefusedTier1 {
+                                            tool_name: call.name,
+                                            reason: "outer tool call deferred: cannot be batched in the same step as internal TIR calls; re-emit in the next step after reviewing these results".to_string(),
+                                        });
+                                    } else {
+                                        reason_guard.note_tool_call();
+                                        outer_tool_call_seq += 1;
+                                        let _ = tx.send(EngineEvent::ToolCall(format_openai_tool_call(
+                                            &call,
+                                            outer_tool_call_seq,
+                                        )));
+                                        has_outer_tool_calls = true;
+                                    }
+                                }
+                                other => {
+                                    if tir_accepted >= max_batch {
+                                        let (tool_name, _) = barbatos_tir::batch::decision_name_and_summary(&other);
+                                        kernel_batch.push(TirDispatchDecision::RefusedTier1 {
+                                            tool_name,
+                                            reason: format!(
+                                                "TIR batch size cap exceeded (max {max_batch}); re-emit in the next step"
+                                            ),
+                                        });
+                                    } else if tir_accepted >= remaining_budget {
+                                        let (tool_name, _) = barbatos_tir::batch::decision_name_and_summary(&other);
+                                        kernel_batch.push(TirDispatchDecision::RefusedTier1 {
+                                            tool_name,
+                                            reason: format!(
+                                                "TIR call budget exhausted ({}/{})",
+                                                tir_fsm.total_calls() + tir_accepted,
+                                                tir_fsm.config().max_tir_calls
+                                            ),
+                                        });
+                                    } else {
+                                        if matches!(
+                                            other,
+                                            TirDispatchDecision::ForkThink { .. }
+                                                | TirDispatchDecision::MotorConsult { .. }
+                                                | TirDispatchDecision::MotorDelegate { .. }
+                                        ) {
+                                            has_gpu_peer_call = true;
+                                        }
+                                        tir_accepted += 1;
+                                        kernel_batch.push(other);
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
-                if tir_decisions.is_empty() {
+                if kernel_batch.is_empty() {
                     if emitted_any_delta && self.active_turns.load(Ordering::Relaxed) <= 1 {
                         tokio::task::yield_now().await;
                     }
                 } else {
-                    let mut pass_outcomes = Vec::new();
-                    let mut inject_text = String::new();
-                    let mut kernel_batch = Vec::new();
-                    let mut has_gpu_peer_call = false;
-
-                    for dec in tir_decisions {
-                        match dec {
-                            TirDispatchDecision::PassThroughToOuter { call, .. } => {
-                                reason_guard.note_tool_call();
-                                outer_tool_call_seq += 1;
-                                let _ = tx.send(EngineEvent::ToolCall(format_openai_tool_call(
-                                    &call,
-                                    outer_tool_call_seq,
-                                )));
-                                has_outer_tool_calls = true;
-                            }
-                            other => {
-                                if matches!(
-                                    other,
-                                    TirDispatchDecision::ForkThink { .. }
-                                        | TirDispatchDecision::MotorConsult { .. }
-                                        | TirDispatchDecision::MotorDelegate { .. }
-                                ) {
-                                    has_gpu_peer_call = true;
-                                }
-                                kernel_batch.push(other);
-                            }
-                        }
-                    }
-
-                    if !kernel_batch.is_empty() && !has_gpu_peer_call {
+                    if !has_gpu_peer_call {
                         let batch_id = tir_fsm.next_batch_id();
                         let per_call_timeout = tir_fsm.per_call_timeout();
                         let exec = barbatos_tir::execute_tir_batch(

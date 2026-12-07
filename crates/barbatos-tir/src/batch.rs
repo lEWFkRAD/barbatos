@@ -43,7 +43,6 @@ pub const READONLY_WORKER_METHODS: &[&str] = &[
     "sandbox_diff",
     "ws_read",
     "ws_stat",
-    "ws_sqlite",
 ];
 
 /// Read configurable max batch size from `BARBATOS_TIR_MAX_BATCH_SIZE` (default 8, clamped 1..=32).
@@ -534,6 +533,18 @@ pub async fn execute_tir_batch(
                 }
 
                 // Execute all unique leaders concurrently via JoinSet (per-call timeout isolated).
+                let leader_meta: Vec<(usize, String, String, bool)> = leaders
+                    .iter()
+                    .map(|(idx, dec)| {
+                        let (tool, summary) = decision_name_and_summary(dec);
+                        let is_t0 = matches!(
+                            dec,
+                            TirDispatchDecision::InterceptTier0 { .. }
+                                | TirDispatchDecision::InterceptTier1Calc { .. }
+                        );
+                        (*idx, tool, summary, is_t0)
+                    })
+                    .collect();
                 let mut leader_outcomes: HashMap<usize, PassOutcome> =
                     HashMap::with_capacity(leaders.len());
                 if leaders.len() == 1 {
@@ -559,10 +570,26 @@ pub async fn execute_tir_batch(
                         });
                     }
                     while let Some(joined) = set.join_next().await {
-                        if let Ok((idx, out)) = joined {
-                            leader_outcomes.insert(idx, out);
+                        match joined {
+                            Ok((idx, out)) => {
+                                leader_outcomes.insert(idx, out);
+                            }
+                            Err(e) => {
+                                tracing::error!(error = %e, batch_id = %batch_id, "TIR batch worker task failed");
+                            }
                         }
                     }
+                }
+                // Guarantee 1:1 call-slot alignment even if a spawned JoinSet task panicked or aborted.
+                for (leader_idx, tool_name, summary, is_tier0) in leader_meta {
+                    leader_outcomes.entry(leader_idx).or_insert_with(|| PassOutcome {
+                        tool_name,
+                        summary,
+                        output: "ERROR: internal TIR batch task aborted".to_string(),
+                        latency_ms: 0.0,
+                        is_tier0,
+                        is_error: true,
+                    });
                 }
 
                 // Populate leader slots and fan out to duplicate slots.
@@ -718,7 +745,7 @@ pub fn build_batch_telemetry_block(
     out
 }
 
-fn decision_name_and_summary(dec: &TirDispatchDecision) -> (String, String) {
+pub fn decision_name_and_summary(dec: &TirDispatchDecision) -> (String, String) {
     match dec {
         TirDispatchDecision::InterceptTier0 {
             tool_name, summary, ..

@@ -859,6 +859,10 @@ impl TirSessionFsm {
         self.total_calls
     }
 
+    pub fn remaining_tir_budget(&self) -> usize {
+        self.config.max_tir_calls.saturating_sub(self.total_calls)
+    }
+
     pub fn failure_streak(&self) -> usize {
         self.failure_streak
     }
