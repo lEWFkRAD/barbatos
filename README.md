@@ -179,3 +179,7 @@ Exposes `barbatos`, `barbatos-barycenter`, `inkling2-mini`, and `qwen4-35b-a3b` 
 - **[`barbatos-explainer.html`](barbatos-explainer.html)** — Interactive ASW-G-08 technical architecture explainer.
 - **[`barbatos-animation.html`](barbatos-animation.html)** — Animated Twin-Reactor visual walkthrough.
 - **[`docs/architecture.html`](docs/architecture.html)** — Deep-dive engine & KV subsystem schematic.
+
+## Credits
+
+Barbatos is built by Jeffrey A. Watts of Onyx Intelligence Systems LLC. TurboFit, the model fit and authentication tooling used with this engine, was built by Christopher Hardwick. Jeffrey A. Watts is a contributor to TurboFit. Modesty, the personal agent that runs on this engine, is built by Jeffrey A. Watts with Nicho and Glizzy.
