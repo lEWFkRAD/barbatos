@@ -107,24 +107,44 @@ def probe_hardware() -> Dict[str, Any]:
     except Exception:
         pass
 
-    # macOS Apple Silicon fallback probe
+    # macOS Apple Silicon probe (sysctl + vm_stat)
     if hw["os"] == "darwin" and hw["arch"] == "arm64":
+        chip_model = _probe_macos_chip_model()
+        arch_tag = _infer_apple_arch_tag(chip_model)
+        bw = _estimate_apple_bw(chip_model)
+        total_ram = hw["host_ram_gib"]
+        wired_limit = _probe_macos_wired_limit_gib()
+        gpu_vram = round(min(total_ram, wired_limit), 1) if wired_limit else total_ram
+        free_ram = _probe_macos_free_ram_gib()
+        free_vram = round(min(free_ram, gpu_vram), 1) if free_ram > 0 else round(gpu_vram * 0.75, 1)
         hw.update({
             "vendor": "apple",
-            "backend": "llama-cpp-metal",
-            "arch_tag": "apple_m4",
-            "gpu_model": "Apple Silicon Unified",
+            "backend": "barbatos-metal",
+            "arch_tag": arch_tag,
+            "gpu_model": chip_model,
             "gpu_count": 1,
             "mem_class": "unified",
-            "vram_gib": hw["host_ram_gib"],
-            "free_vram_gib": round(hw["host_ram_gib"] * 0.75, 1),
-            "bandwidth_gbps": 546.0,
+            "vram_gib": total_ram,
+            "free_vram_gib": free_vram,
+            "bandwidth_gbps": bw,
             "interconnect": "unified_fabric",
         })
     return hw
 
 
 def _probe_host_ram_gib() -> float:
+    if platform.system().lower() == "darwin":
+        try:
+            out = subprocess.check_output(
+                ["sysctl", "-n", "hw.memsize"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=3,
+            ).strip()
+            if out.isdigit():
+                return round(int(out) / (1024.0 ** 3), 1)
+        except Exception:
+            pass
     try:
         with open("/proc/meminfo", "r", encoding="utf-8") as f:
             for line in f:
@@ -134,6 +154,107 @@ def _probe_host_ram_gib() -> float:
     except Exception:
         pass
     return 32.0
+
+
+def _probe_macos_chip_model() -> str:
+    try:
+        out = subprocess.check_output(
+            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        ).strip()
+        if out:
+            return out
+    except Exception:
+        pass
+    return "Apple Silicon Unified"
+
+
+def _infer_apple_arch_tag(chip_model: str) -> str:
+    n = chip_model.upper()
+    for gen in ("M5", "M4", "M3", "M2", "M1"):
+        if gen in n:
+            return f"apple_{gen.lower()}"
+    return "apple_m4"
+
+
+def _estimate_apple_bw(chip_model: str) -> float:
+    n = chip_model.upper()
+    if "M4 ULTRA" in n:
+        return 819.0
+    if "M4 MAX" in n:
+        return 546.0
+    if "M4 PRO" in n:
+        return 273.0
+    if "M4" in n:
+        return 120.0
+    if "M3 ULTRA" in n:
+        return 800.0
+    if "M3 MAX" in n:
+        return 400.0
+    if "M3 PRO" in n:
+        return 150.0
+    if "M3" in n:
+        return 100.0
+    if "M2 ULTRA" in n or "M1 ULTRA" in n:
+        return 800.0
+    if "M2 MAX" in n or "M1 MAX" in n:
+        return 400.0
+    if "M2 PRO" in n or "M1 PRO" in n:
+        return 200.0
+    if "M2" in n:
+        return 100.0
+    if "M1" in n:
+        return 68.0
+    return 273.0
+
+
+def _probe_macos_wired_limit_gib() -> Optional[float]:
+    try:
+        out = subprocess.check_output(
+            ["sysctl", "-n", "iogpu.wired_limit_mb"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        ).strip()
+        if out.isdigit() and int(out) > 0:
+            return round(int(out) / 1024.0, 2)
+    except Exception:
+        pass
+    return None
+
+
+def _probe_macos_free_ram_gib() -> float:
+    """Return available (free + inactive + speculative + purgeable) unified RAM on macOS."""
+    try:
+        out = subprocess.check_output(
+            ["vm_stat"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        )
+        page_size = 16384
+        pages = 0
+        for line in out.splitlines():
+            if "page size of" in line:
+                parts = line.split("page size of", 1)[1].split()
+                if parts and parts[0].isdigit():
+                    page_size = int(parts[0])
+            elif line.startswith((
+                "Pages free:",
+                "Pages inactive:",
+                "Pages speculative:",
+                "Pages purgeable:",
+            )):
+                val = line.split(":", 1)[1].strip().rstrip(".")
+                if val.isdigit():
+                    pages += int(val)
+        if pages > 0:
+            return round((pages * page_size) / (1024.0 ** 3), 2)
+    except Exception:
+        pass
+    return 0.0
 
 
 def _estimate_nvidia_bw(name: str, sm_tag: str) -> float:
@@ -158,7 +279,7 @@ def _estimate_nvidia_bw(name: str, sm_tag: str) -> float:
 
 
 def read_gpu_telemetry() -> Tuple[float, float]:
-    """Return (free_vram_gib, max_temp_c) from nvidia-smi."""
+    """Return (free_vram_gib, max_temp_c) from nvidia-smi or macOS unified memory."""
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=memory.free,temperature.gpu", "--format=csv,noheader,nounits"],
@@ -173,6 +294,8 @@ def read_gpu_telemetry() -> Tuple[float, float]:
             temps.append(float(b))
         return (sum(frees), max(temps))
     except Exception:
+        if platform.system().lower() == "darwin" and platform.machine().lower() == "arm64":
+            return (_probe_macos_free_ram_gib(), 0.0)
         return (0.0, 0.0)
 
 
@@ -735,11 +858,11 @@ def make_dry_run_evaluator(preset: str) -> Callable[[Dict[str, Any]], Tuple[bool
 
     def _evaluate(candidate: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
         rc = candidate.get("runtime_config") or {}
-        qsa = int(rc.get("qsa_split_k", 16))
-        moe = int(rc.get("moe_m_tile", 64))
-        chunk = int(rc.get("prefill_chunk_rows", 1024))
+        qsa = int(rc.get("qsa_split_k") or 16)
+        moe = int(rc.get("moe_m_tile") or 64)
+        chunk = int(rc.get("prefill_chunk_rows") or 1024)
         dflash_on = bool(rc.get("dflash2_enabled", True))
-        vblock = int(rc.get("dflash2_verify_block", 8))
+        vblock = int(rc.get("dflash2_verify_block") or 8)
         dconf = float(rc.get("dflash2_draft_conf") or 0.55)
         bconf = float(rc.get("dflash2_batch_conf") or 0.70)
 
@@ -850,7 +973,7 @@ def main() -> int:
     ap.add_argument(
         "--registry",
         type=pathlib.Path,
-        default=pathlib.Path(__file__).with_name("initial-priors.v1.json"),
+        default=pathlib.Path(__file__).resolve().parent.parent / "profiles" / "initial-priors.v1.json",
         help="Path to initial-priors.v1.json",
     )
     ap.add_argument("--profile-id", default=None, help="Explicit profile_id override from registry")
