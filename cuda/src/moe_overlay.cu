@@ -6,9 +6,12 @@
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cmath>
 
 namespace {
+
+static std::atomic<int32_t> g_moe_m_tile_override{0};
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -3386,6 +3389,14 @@ moe_down_nvfp4_f16_mma_grouped_kernel(
 
 extern "C" {
 
+void barbatos_set_moe_m_tile(int32_t m_tile) {
+    if (m_tile == 32 || m_tile == 64 || m_tile == 128) {
+        g_moe_m_tile_override.store(m_tile, std::memory_order_relaxed);
+    } else {
+        g_moe_m_tile_override.store(0, std::memory_order_relaxed);
+    }
+}
+
 int32_t barbatos_moe_route_sigmoid(
     const float* logits,
     const float* bias,
@@ -3510,7 +3521,10 @@ int32_t barbatos_moe_forward_overlay(
             const size_t x_aligned = (nv_x_bytes + 4095u) & ~size_t(4095u);
             auto* h_f16 = reinterpret_cast<__half*>(aux + 131072 + x_aligned);
             const int32_t total_pairs = rows * k;
-            const int32_t m_tile = (total_pairs <= 4096) ? 32 : (total_pairs <= 8192 ? 64 : 128);
+            const int32_t m_tile_ov = g_moe_m_tile_override.load(std::memory_order_relaxed);
+            const int32_t m_tile = (m_tile_ov == 32 || m_tile_ov == 64 || m_tile_ov == 128)
+                ? m_tile_ov
+                : ((total_pairs <= 4096) ? 32 : (total_pairs <= 8192 ? 64 : 128));
             moe_bucket_experts_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(expert_ids, total_pairs, m_tile, bkt);
             err = cudaGetLastError();
             if (err != cudaSuccess) return (int32_t)err;
