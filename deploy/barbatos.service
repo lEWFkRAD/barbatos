@@ -29,6 +29,9 @@ Environment=BARBATOS_BIND=127.0.0.1:8012
 Environment=BARBATOS_MAX_CTX=327680
 Environment=BARBATOS_NVME_SLAB=%h/.cache/barbatos/kv_slab.bin
 Environment=BARBATOS_TOKEN_FILE=%h/model-tests/basalt-inkling-20261121/.tir_kernel_token
+# Optional hardware profile selection (generated/managed by `tools/barbatos_install.py bootstrap`; supports path.json#profile_id):
+# Environment=BARBATOS_PROFILE=%h/.config/barbatos/active-profile.json
+# Environment=BARBATOS_PROFILE_ID=
 
 # --- Auto-Spawned Tier-1 TIR Worker (supervised natively by barbatos serve via 0600 Unix socket) ---
 Environment=BARBATOS_TIR_WORKER=%h/basalt-tir-rsi/kernel/serve/tir_worker.py
