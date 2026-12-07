@@ -127,7 +127,7 @@ kernel void qwen4_hc_inject_add_kernel(
     constant int32_t& hc_count [[buffer(5)]],
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint2 tg_size [[threads_per_threadgroup]]
 ) {
     int32_t r = int32_t(tgp.x);
     int32_t s = int32_t(tgp.y);
@@ -135,7 +135,7 @@ kernel void qwen4_hc_inject_add_kernel(
     float w = 2.0f * sigmoid_exact(inj_logits[ulong(r) * ulong(hc_count) + ulong(s)] / float(hc_count));
     device float* h_s = h_inout + (ulong(r) * ulong(hc_count) + ulong(s)) * ulong(h_dim);
     device const float* b_r = branch_out + ulong(r) * ulong(h_dim);
-    for (int32_t c = int32_t(tid); c < h_dim; c += int32_t(tg_size)) {
+    for (int32_t c = int32_t(tid); c < h_dim; c += int32_t(tg_size.x)) {
         h_s[c] = fma(b_r[c], w, h_s[c]);
     }
 }

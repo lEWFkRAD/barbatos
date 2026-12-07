@@ -113,10 +113,7 @@ struct MetalStream {
 
     id<MTLCommandBuffer> ensure_cmd_locked() {
         if (active_cmd == nil) {
-            active_cmd = [queue commandBufferWithUnretainedReferences];
-            if (active_cmd == nil) {
-                active_cmd = [queue commandBuffer];
-            }
+            active_cmd = [queue commandBuffer];
         }
         return active_cmd;
     }
@@ -258,6 +255,7 @@ bool MetalRuntime::ensure_init() {
     @autoreleasepool {
         st.dev = MTLCreateSystemDefaultDevice();
         if (st.dev == nil) {
+            std::fprintf(stderr, "[barbatos-metal] MTLCreateSystemDefaultDevice returned nil\n");
             set_error(-1, "MTLCreateSystemDefaultDevice returned nil");
             st.initialized = true;
             return false;
@@ -285,6 +283,7 @@ bool MetalRuntime::ensure_init() {
         st.lib = [st.dev newLibraryWithSource:src options:opts error:&err];
         if (st.lib == nil) {
             const char* msg = err ? err.localizedDescription.UTF8String : "unknown shader compile error";
+            std::fprintf(stderr, "[barbatos-metal] shader compile failed:\n%s\n", msg);
             set_error(-1, "Metal shader library compile failed: %s", msg);
             st.initialized = true;
             return false;

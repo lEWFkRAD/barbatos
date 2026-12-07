@@ -413,12 +413,23 @@ kernel void bf16_gemm_f32_kernel(
     device const float* x3 = x2 + ulong(in_dim);
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    bool round_x_bf16 = (rows >= 16 && out_dim >= 16);
     for (int32_t c = int32_t(lane); c < in_dim; c += 32) {
         float w = bf16_to_f32(w_row[c]);
-        acc0 = fma(w, x0[c], acc0);
-        if (r_cnt > 1) acc1 = fma(w, x1[c], acc1);
-        if (r_cnt > 2) acc2 = fma(w, x2[c], acc2);
-        if (r_cnt > 3) acc3 = fma(w, x3[c], acc3);
+        float v0 = round_x_bf16 ? bf16_to_f32(f32_to_bf16_rn(x0[c])) : x0[c];
+        acc0 = fma(w, v0, acc0);
+        if (r_cnt > 1) {
+            float v1 = round_x_bf16 ? bf16_to_f32(f32_to_bf16_rn(x1[c])) : x1[c];
+            acc1 = fma(w, v1, acc1);
+        }
+        if (r_cnt > 2) {
+            float v2 = round_x_bf16 ? bf16_to_f32(f32_to_bf16_rn(x2[c])) : x2[c];
+            acc2 = fma(w, v2, acc2);
+        }
+        if (r_cnt > 3) {
+            float v3 = round_x_bf16 ? bf16_to_f32(f32_to_bf16_rn(x3[c])) : x3[c];
+            acc3 = fma(w, v3, acc3);
+        }
     }
     acc0 = simd_sum(acc0);
     if (r_cnt > 1) acc1 = simd_sum(acc1);
@@ -657,12 +668,12 @@ kernel void shared_expert_gate_add_kernel(
     constant int32_t& dim [[buffer(4)]],
     uint2 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint2 tg_size [[threads_per_threadgroup]]
 ) {
     int32_t r = int32_t(tgp.x);
     if (r >= rows) return;
     float g = 1.0f / (1.0f + exp(-gate_scalar[r]));
-    int32_t c = int32_t(tgp.y * tg_size + tid);
+    int32_t c = int32_t(tgp.y * tg_size.x + tid);
     if (c < dim) {
         ulong idx = ulong(r) * ulong(dim) + ulong(c);
         out_inout[idx] += g * shexp_out[idx];

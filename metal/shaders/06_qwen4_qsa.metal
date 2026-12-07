@@ -513,13 +513,15 @@ kernel void qwen4_qsa_attn_gate_kernel(
                     max_sc = fmax(max_sc, sc_block);
                 }
             }
+            threadgroup float s_bmin;
+            threadgroup float s_bmax;
             if (d == 0u) {
-                s_red[0] = (n_blocks > 0) ? min_sc : 0.0f;
-                s_red[1] = (n_blocks > 0) ? max_sc : 0.0f;
+                s_bmin = (n_blocks > 0) ? min_sc : 0.0f;
+                s_bmax = (n_blocks > 0) ? max_sc : 0.0f;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float b_min = s_red[0];
-            float b_max = s_red[1];
+            float b_min = s_bmin;
+            float b_max = s_bmax;
             float inv_span = (b_max > b_min + 1e-6f) ? (63.0f / (b_max - b_min)) : 0.0f;
 
             for (int32_t b = 0; b < n_blocks; ++b) {
@@ -682,7 +684,6 @@ kernel void qwen4_qsa_attn_gate_q8_batch_kernel(
     device const uint8_t* v_cache = reinterpret_cast<device const uint8_t*>(slot.v_cache);
     device const uint8_t* idx_k_blk = reinterpret_cast<device const uint8_t*>(slot.idx_k_blk_cache);
 
-    constexpr int32_t head_dim = 256;
     float scale = rsqrt(256.0f);
     ulong q_base = (ulong(b) * ulong(n_head) + ulong(h)) * 256ul;
     uint lane = d & 31u;
@@ -756,12 +757,14 @@ kernel void qwen4_qsa_attn_gate_q8_batch_kernel(
                     max_sc = fmax(max_sc, sc_block);
                 }
             }
+            threadgroup float s_bmin;
+            threadgroup float s_bmax;
             if (d == 0u) {
-                s_red[0] = (n_blocks > 0) ? min_sc : 0.0f;
-                s_red[1] = (n_blocks > 0) ? max_sc : 0.0f;
+                s_bmin = (n_blocks > 0) ? min_sc : 0.0f;
+                s_bmax = (n_blocks > 0) ? max_sc : 0.0f;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            float b_min = s_red[0], b_max = s_red[1];
+            float b_min = s_bmin, b_max = s_bmax;
             float inv_span = (b_max > b_min + 1e-6f) ? (63.0f / (b_max - b_min)) : 0.0f;
 
             for (int32_t blk = 0; blk < n_blocks; ++blk) {
