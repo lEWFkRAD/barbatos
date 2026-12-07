@@ -586,7 +586,14 @@ impl Qwen4Weights {
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
             let experts_blob = if !disable_mmap {
-                if let Some(mapped) =
+                if let Some(mapped) = DeviceBuf::map_expert_slab_readonly(
+                    pack.file(),
+                    espec.file_offset,
+                    g.n_expert,
+                    blob_bytes,
+                )? {
+                    mapped
+                } else if let Some(mapped) =
                     DeviceBuf::map_file_readonly(pack.file(), espec.file_offset, layer_exp_bytes)?
                 {
                     mapped

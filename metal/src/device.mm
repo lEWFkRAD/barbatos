@@ -31,6 +31,14 @@ struct AllocEntry {
     uintptr_t user_ptr = 0;
     id<MTLBuffer> buf = nil;
     uint64_t gpu_addr = 0;
+    // Optional per-expert sub-view mmap slab (for sparse active-expert-only residency).
+    void* mmap_addr = nullptr;
+    size_t mmap_len = 0;
+    size_t slab_n_expert = 0;
+    size_t slab_blob_bytes = 0;
+    std::vector<id<MTLBuffer>> slab_bufs;
+    std::vector<size_t> slab_deltas;
+    std::vector<uint64_t> slab_gpu_addrs;
 };
 
 struct RecordedOp {
@@ -437,6 +445,80 @@ int32_t MetalRuntime::alloc_mmap_file(int fd, uint64_t file_offset, size_t bytes
     }
 }
 
+int32_t MetalRuntime::alloc_mmap_expert_slab(
+    int fd,
+    uint64_t file_offset,
+    size_t n_expert,
+    size_t blob_bytes,
+    void** out_ptr
+) {
+    if (!out_ptr || fd < 0 || n_expert == 0 || blob_bytes == 0) {
+        return set_error(-1, "alloc_mmap_expert_slab: invalid args");
+    }
+    if (!ensure_init()) return -1;
+
+    long page_sz_l = sysconf(_SC_PAGESIZE);
+    size_t page_sz = page_sz_l > 0 ? static_cast<size_t>(page_sz_l) : 16384;
+    size_t total_bytes = n_expert * blob_bytes;
+    uint64_t map_off = file_offset & ~(static_cast<uint64_t>(page_sz) - 1);
+    size_t delta = static_cast<size_t>(file_offset - map_off);
+    size_t map_len = ((delta + total_bytes + page_sz - 1) / page_sz) * page_sz;
+    void* addr = mmap(nullptr, map_len, PROT_READ, MAP_SHARED, fd, static_cast<off_t>(map_off));
+    if (addr == MAP_FAILED) {
+        return set_error(-1, "alloc_mmap_expert_slab: mmap failed");
+    }
+    madvise(addr, map_len, MADV_RANDOM);
+
+    id<MTLDevice> dev = state().dev;
+    uintptr_t base = reinterpret_cast<uintptr_t>(addr);
+    uintptr_t uptr = base + delta;
+
+    AllocEntry entry;
+    entry.base = base;
+    entry.end = base + map_len;
+    entry.user_ptr = uptr;
+    entry.mmap_addr = addr;
+    entry.mmap_len = map_len;
+    entry.slab_n_expert = n_expert;
+    entry.slab_blob_bytes = blob_bytes;
+    entry.slab_bufs.reserve(n_expert);
+    entry.slab_deltas.reserve(n_expert);
+    entry.slab_gpu_addrs.reserve(n_expert);
+
+    @autoreleasepool {
+        for (size_t e = 0; e < n_expert; ++e) {
+            uintptr_t ep = uptr + e * blob_bytes;
+            uintptr_t ap = ep & ~(static_cast<uintptr_t>(page_sz) - 1);
+            size_t edelta = static_cast<size_t>(ep - ap);
+            size_t elen = ((edelta + blob_bytes + page_sz - 1) / page_sz) * page_sz;
+            id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:reinterpret_cast<void*>(ap)
+                                                     length:elen
+                                                    options:MTLResourceStorageModeShared
+                                                deallocator:nil];
+            if (b == nil) {
+                entry.slab_bufs.clear();
+                munmap(addr, map_len);
+                return set_error(-1, "alloc_mmap_expert_slab: sub-view %zu nil", e);
+            }
+            entry.slab_bufs.push_back(b);
+            entry.slab_deltas.push_back(edelta);
+            entry.slab_gpu_addrs.push_back([b gpuAddress] + edelta);
+        }
+    }
+
+    auto& st = state();
+    std::unique_lock<std::shared_mutex> lk(st.alloc_mu);
+    auto it = std::lower_bound(
+        st.allocs.begin(),
+        st.allocs.end(),
+        base,
+        [](const AllocEntry& e, uintptr_t b) { return e.base < b; }
+    );
+    st.allocs.insert(it, std::move(entry));
+    *out_ptr = reinterpret_cast<void*>(uptr);
+    return 0;
+}
+
 int32_t MetalRuntime::free_shared(void* ptr) {
     if (!ptr) return 0;
     uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
@@ -451,7 +533,13 @@ int32_t MetalRuntime::free_shared(void* ptr) {
     if (it != st.allocs.begin()) {
         --it;
         if (it->user_ptr == addr) {
+            void* m_addr = it->mmap_addr;
+            size_t m_len = it->mmap_len;
+            it->slab_bufs.clear();
             st.allocs.erase(it);
+            if (m_addr && m_len > 0) {
+                munmap(m_addr, m_len);
+            }
             return 0;
         }
     }
@@ -472,6 +560,19 @@ bool MetalRuntime::resolve(const void* ptr, BufferSlice* out) {
     if (it == st.allocs.begin()) return false;
     --it;
     if (addr >= it->base && addr < it->end) {
+        if (it->slab_blob_bytes > 0 && addr >= it->user_ptr) {
+            size_t rel = static_cast<size_t>(addr - it->user_ptr);
+            size_t e = rel / it->slab_blob_bytes;
+            size_t in_e = rel % it->slab_blob_bytes;
+            if (e < it->slab_n_expert) {
+                out->buf = it->slab_bufs[e];
+                out->offset = static_cast<NSUInteger>(it->slab_deltas[e] + in_e);
+                out->gpu_addr = it->slab_gpu_addrs[e] + in_e;
+                out->remaining = it->slab_blob_bytes - in_e;
+                return true;
+            }
+            return false;
+        }
         NSUInteger off = static_cast<NSUInteger>(addr - it->base);
         out->buf = it->buf;
         out->offset = off;
@@ -480,6 +581,22 @@ bool MetalRuntime::resolve(const void* ptr, BufferSlice* out) {
         return true;
     }
     return false;
+}
+
+bool MetalRuntime::is_expert_slab_ptr(const void* ptr) {
+    if (!ptr) return false;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    auto& st = state();
+    std::shared_lock<std::shared_mutex> lk(st.alloc_mu);
+    auto it = std::upper_bound(
+        st.allocs.begin(),
+        st.allocs.end(),
+        addr,
+        [](uintptr_t a, const AllocEntry& e) { return a < e.base; }
+    );
+    if (it == st.allocs.begin()) return false;
+    --it;
+    return (addr >= it->base && addr < it->end && it->slab_blob_bytes > 0);
 }
 
 bool MetalRuntime::resolve_or_dummy(const void* ptr, BufferSlice* out) {
@@ -498,11 +615,24 @@ bool MetalRuntime::resolve_ptr_array(
     const uint64_t* host_readable_ptrs,
     int32_t count,
     std::vector<uint64_t>& out_gpu_addrs,
-    std::vector<id<MTLBuffer>>& out_unique_bufs
+    std::vector<id<MTLBuffer>>& out_unique_bufs,
+    const int32_t* active_ids,
+    int32_t n_active
 ) {
     out_gpu_addrs.resize(count);
     out_unique_bufs.clear();
     std::unordered_set<uintptr_t> seen;
+    bool filter_active = (active_ids != nullptr && n_active > 0);
+    std::vector<uint8_t> is_active;
+    if (filter_active) {
+        is_active.assign(static_cast<size_t>(count), 0);
+        for (int32_t a = 0; a < n_active; ++a) {
+            int32_t id = active_ids[a];
+            if (id >= 0 && id < count) {
+                is_active[static_cast<size_t>(id)] = 1;
+            }
+        }
+    }
     for (int32_t i = 0; i < count; ++i) {
         const void* p = reinterpret_cast<const void*>(static_cast<uintptr_t>(host_readable_ptrs[i]));
         if (!p) {
@@ -515,9 +645,11 @@ bool MetalRuntime::resolve_ptr_array(
             return false;
         }
         out_gpu_addrs[i] = s.gpu_addr;
-        uintptr_t key = reinterpret_cast<uintptr_t>((__bridge void*)s.buf);
-        if (seen.insert(key).second) {
-            out_unique_bufs.push_back(s.buf);
+        if (!filter_active || is_active[static_cast<size_t>(i)]) {
+            uintptr_t key = reinterpret_cast<uintptr_t>((__bridge void*)s.buf);
+            if (seen.insert(key).second) {
+                out_unique_bufs.push_back(s.buf);
+            }
         }
     }
     return true;
@@ -612,6 +744,12 @@ int32_t stream_sync_internal(void* stream) {
     }
 }
 
+bool is_stream_capturing(void* stream) {
+    MetalStream* s = unwrap_stream(stream);
+    std::lock_guard<std::mutex> lk(s->mu);
+    return s->capturing;
+}
+
 } // namespace barbatos_metal
 
 using namespace barbatos_metal;
@@ -695,6 +833,16 @@ int32_t barbatos_cuda_malloc(void** out_ptr, size_t bytes) {
 
 int32_t barbatos_metal_mmap_file_buf(int32_t fd, uint64_t file_offset, size_t bytes, void** out_ptr) {
     return MetalRuntime::instance().alloc_mmap_file(fd, file_offset, bytes, out_ptr);
+}
+
+int32_t barbatos_metal_mmap_expert_slab(
+    int32_t fd,
+    uint64_t file_offset,
+    size_t n_expert,
+    size_t blob_bytes,
+    void** out_ptr
+) {
+    return MetalRuntime::instance().alloc_mmap_expert_slab(fd, file_offset, n_expert, blob_bytes, out_ptr);
 }
 
 int32_t barbatos_cuda_free(void* ptr) {

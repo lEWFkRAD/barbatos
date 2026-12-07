@@ -120,6 +120,14 @@ pub mod ffi {
             bytes: usize,
             out_ptr: *mut *mut c_void,
         ) -> i32;
+        #[cfg(target_os = "macos")]
+        pub fn barbatos_metal_mmap_expert_slab(
+            fd: i32,
+            file_offset: u64,
+            n_expert: usize,
+            blob_bytes: usize,
+            out_ptr: *mut *mut c_void,
+        ) -> i32;
         pub fn barbatos_cuda_free(ptr: *mut c_void) -> i32;
         pub fn barbatos_cuda_malloc_pinned(out_ptr: *mut *mut c_void, bytes: usize) -> i32;
         pub fn barbatos_cuda_free_pinned(ptr: *mut c_void) -> i32;
@@ -2066,6 +2074,49 @@ impl DeviceBuf {
             ptr: NonNull::new(raw).unwrap(),
             bytes,
         }))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn map_expert_slab_readonly(
+        file: &std::fs::File,
+        file_offset: u64,
+        n_expert: usize,
+        blob_bytes: usize,
+    ) -> Result<Option<Self>> {
+        use std::os::unix::io::AsRawFd;
+        let Some(total_bytes) = n_expert.checked_mul(blob_bytes) else {
+            return Ok(None);
+        };
+        if total_bytes == 0 {
+            return Ok(None);
+        }
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            ffi::barbatos_metal_mmap_expert_slab(
+                file.as_raw_fd(),
+                file_offset,
+                n_expert,
+                blob_bytes,
+                &mut raw,
+            )
+        };
+        if rc != 0 || raw.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            ptr: NonNull::new(raw).unwrap(),
+            bytes: total_bytes,
+        }))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn map_expert_slab_readonly(
+        _file: &std::fs::File,
+        _file_offset: u64,
+        _n_expert: usize,
+        _blob_bytes: usize,
+    ) -> Result<Option<Self>> {
+        Ok(None)
     }
 
     #[cfg(not(target_os = "macos"))]

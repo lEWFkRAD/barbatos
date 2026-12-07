@@ -8,6 +8,9 @@ namespace {
 
 int32_t build_expert_gpu_addrs(
     const uint64_t* expert_ptrs,
+    const int32_t* expert_ids,
+    int32_t n_active_ids,
+    void* stream,
     std::vector<uint64_t>& out_addrs,
     std::vector<id<MTLBuffer>>& out_res
 ) {
@@ -20,7 +23,18 @@ int32_t build_expert_gpu_addrs(
     if (max_entries <= 0) {
         return set_error(-1, "moe_forward: empty expert_ptrs buffer");
     }
-    if (!rt.resolve_ptr_array(expert_ptrs, max_entries, out_addrs, out_res)) {
+    const int32_t* active_ptr = nullptr;
+    int32_t active_cnt = 0;
+    if (expert_ids != nullptr && n_active_ids > 0 && !is_stream_capturing(stream)) {
+        const void* first_exp = reinterpret_cast<const void*>(static_cast<uintptr_t>(expert_ptrs[0]));
+        if (rt.is_expert_slab_ptr(first_exp)) {
+            int32_t rc = stream_sync_internal(stream);
+            if (rc != 0) return rc;
+            active_ptr = expert_ids;
+            active_cnt = n_active_ids;
+        }
+    }
+    if (!rt.resolve_ptr_array(expert_ptrs, max_entries, out_addrs, out_res, active_ptr, active_cnt)) {
         return -1;
     }
     return 0;
@@ -182,7 +196,7 @@ int32_t barbatos_moe_forward_overlay(
 
     std::vector<uint64_t> gpu_addrs;
     std::vector<id<MTLBuffer>> res;
-    int32_t rc = build_expert_gpu_addrs(expert_ptrs, gpu_addrs, res);
+    int32_t rc = build_expert_gpu_addrs(expert_ptrs, expert_ids, rows * k, stream, gpu_addrs, res);
     if (rc != 0) return rc;
 
     const char* k1 = (quant_type == 40) ? "moe_gate_up_swiglu_nvfp4_kernel" : "moe_gate_up_swiglu_q8_0_kernel";

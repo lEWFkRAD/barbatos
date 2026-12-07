@@ -83,24 +83,30 @@ public:
 
     int32_t alloc_shared(size_t bytes, void** out_ptr);
     int32_t alloc_mmap_file(int fd, uint64_t file_offset, size_t bytes, void** out_ptr);
+    int32_t alloc_mmap_expert_slab(int fd, uint64_t file_offset, size_t n_expert, size_t blob_bytes, void** out_ptr);
     int32_t free_shared(void* ptr);
 
     // Resolve any pointer (or interior pointer) returned by alloc_shared.
     bool resolve(const void* ptr, BufferSlice* out);
     // Resolve pointer, or bind dummy 64-byte zero buffer when ptr == nullptr.
     bool resolve_or_dummy(const void* ptr, BufferSlice* out);
+    // Check if ptr points into a per-expert mmap slab (supports active-expert-only residency).
+    bool is_expert_slab_ptr(const void* ptr);
 
     // Look up Metal gpuAddress + unique MTLBuffers for an array of device pointers (e.g. expert_ptrs).
     bool resolve_ptr_array(
         const uint64_t* host_readable_ptrs,
         int32_t count,
         std::vector<uint64_t>& out_gpu_addrs,
-        std::vector<id<MTLBuffer>>& out_unique_bufs
+        std::vector<id<MTLBuffer>>& out_unique_bufs,
+        const int32_t* active_ids = nullptr,
+        int32_t n_active = 0
     );
 };
 
 // Stream helpers used by all kernel dispatchers.
 MetalStream* unwrap_stream(void* stream);
+bool is_stream_capturing(void* stream);
 
 int32_t dispatch_kernel(
     void* stream,

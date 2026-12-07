@@ -484,7 +484,7 @@ def run_parity_canary(base_url: str, model: str, max_tokens: int = 256) -> Tuple
                 model,
                 prompt,
                 max_tokens=max_tokens,
-                timeout=60,
+                timeout=120,
                 disable_thinking=True,
             )
             if not res.content and res.finish_reason == "length":
@@ -521,7 +521,7 @@ def run_micro_scorecard(base_url: str, model: str, preset: str) -> Dict[str, Any
         model,
         "Write a concise 120-word technical explanation of paged KV caching in GPU inference.",
         max_tokens=160,
-        timeout=90,
+        timeout=180,
         disable_thinking=True,
     )
     c1_decode_wall_tok_s = round(res_dec.completion_tokens / res_dec.elapsed_sec, 1)
@@ -539,7 +539,7 @@ def run_micro_scorecard(base_url: str, model: str, preset: str) -> Dict[str, Any
         model,
         prefill_prompt,
         max_tokens=16,
-        timeout=90,
+        timeout=420,
         disable_thinking=True,
     )
     prompt_toks = float(res_pf.prompt_tokens) if res_pf.prompt_tokens > 0 else 3000.0
@@ -551,7 +551,7 @@ def run_micro_scorecard(base_url: str, model: str, preset: str) -> Dict[str, Any
         model,
         prefill_prompt,
         max_tokens=16,
-        timeout=60,
+        timeout=120,
         disable_thinking=True,
     )
     warm_prompt_toks = float(res_warm.prompt_tokens) if res_warm.prompt_tokens > 0 else prompt_toks

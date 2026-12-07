@@ -1104,6 +1104,10 @@ impl Qwen4Executor {
         Self::new_with_max_passes(weights, 3)
     }
 
+    pub fn max_exec_rows(&self) -> usize {
+        self.max_exec_rows
+    }
+
     #[inline]
     fn effective_passes(&self) -> usize {
         self.loop_cfg.passes.clamp(1, self.max_passes.max(1))
@@ -4557,8 +4561,12 @@ impl Qwen4Executor {
         let k = k.clamp(1, 64);
         static DISABLE_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static PREFILL_CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let disable_graph =
-            *DISABLE_GRAPH.get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_GRAPH").is_ok());
+        let disable_graph = *DISABLE_GRAPH.get_or_init(|| {
+            match std::env::var("BARBATOS_QWEN4_DISABLE_GRAPH") {
+                Ok(v) => v != "0" && !v.eq_ignore_ascii_case("false"),
+                Err(_) => cfg!(target_os = "macos"),
+            }
+        });
         if tokens.len() == 1 && !capture_hidden && self.dflash2.is_none() && !disable_graph {
             return self.forward_one_token_topk_graph(slot, tokens[0], k);
         }
