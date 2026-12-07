@@ -63,6 +63,19 @@ if [[ -n "${BARBATOS_QWEN4_DFLASH2:-}" ]]; then
   fi
 fi
 
+# Speculative decoding selector (dflash2 | mtp | none). Default UNSET:
+# barbatos derives the method from the legacy flags exactly as before
+# (DFlash2 when the drafter above is supplied), so existing units are
+# unchanged. Setting BARBATOS_SPEC=none disables speculation even with
+# a drafter configured; =mtp hard-fails until the Phase 2 MTP runtime
+# lands and the pack carries an MTP head (never a silent fallback).
+if [[ -n "${BARBATOS_SPEC:-}" ]]; then
+  case "$BARBATOS_SPEC" in
+    dflash2|mtp|none) args+=(--spec "$BARBATOS_SPEC") ;;
+    *) echo "ERROR: BARBATOS_SPEC='$BARBATOS_SPEC' is invalid (expected dflash2|mtp|none)" >&2; exit 1 ;;
+  esac
+fi
+
 if [[ -n "${BARBATOS_DUAL_JOURNAL:-}" ]]; then
   args+=(--dual-journal "$BARBATOS_DUAL_JOURNAL")
 fi
