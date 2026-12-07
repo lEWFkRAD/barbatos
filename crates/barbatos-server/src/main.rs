@@ -8,17 +8,17 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{anyhow, Result};
-use clap::{Parser, Subcommand};
 use barbatos_core::{
-    sample_token, Dflash2Runtime, Dflash2Weights, EngineConfig, Inkling2Executor, Inkling2Weights,
-    BarbatosEngine, LoopScheduleMode, PagedKvArenaGpu, Qwen4Executor, Qwen4PeerRuntime,
+    sample_token, BarbatosEngine, Dflash2Runtime, Dflash2Weights, EngineConfig, Inkling2Executor,
+    Inkling2Weights, LoopScheduleMode, PagedKvArenaGpu, Qwen4Executor, Qwen4PeerRuntime,
     Qwen4SlotStateGpu, Qwen4Weights, SlotMicroGpu, DF2_MAX_DRAFTS,
 };
-use barbatos_cuda_sys::{CudaStream, BarbatosKvEncoding, BARBATOS_PAGE_TOKENS};
+use barbatos_cuda_sys::{BarbatosKvEncoding, CudaStream, BARBATOS_PAGE_TOKENS};
 use barbatos_loader::{
     BasaltContainer, ChatMessage, ChatTemplateOptions, InklingTokenizer, ModelArch, ModelPack,
     Qwen4Tokenizer,
 };
+use clap::{Parser, Subcommand};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Record};
 use tracing::{Event, Id, Level, Metadata, Subscriber};
@@ -122,7 +122,8 @@ impl Visit for LineVisitor {
         if field.name() == "message" {
             self.message = Some(value.to_string());
         } else {
-            self.fields.push((field.name().to_string(), value.to_string()));
+            self.fields
+                .push((field.name().to_string(), value.to_string()));
         }
     }
 }
@@ -174,7 +175,10 @@ impl Subscriber for StderrSubscriber {
 }
 
 #[derive(Parser)]
-#[command(name = "barbatos", about = "Clean-slate Looped MoE + TIR + RSI Inference Engine")]
+#[command(
+    name = "barbatos",
+    about = "Clean-slate Looped MoE + TIR + RSI Inference Engine"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -275,7 +279,9 @@ enum Cmd {
 
 fn cli_arg_was_passed(flag: &str) -> bool {
     let prefix = format!("{flag}=");
-    std::env::args().skip(1).any(|a| a == flag || a.starts_with(&prefix))
+    std::env::args()
+        .skip(1)
+        .any(|a| a == flag || a.starts_with(&prefix))
 }
 
 fn load_and_activate_profile(
@@ -352,7 +358,11 @@ async fn main() -> Result<()> {
             if let Some(df) = pack.dflash2_geometry() {
                 println!(
                     "DFlash2 Drafter: {} blocks x block_size {}, {} heads/{} KV, mask_id={}",
-                    df.block_count, df.block_size, df.head_count, df.head_count_kv, df.mask_token_id
+                    df.block_count,
+                    df.block_size,
+                    df.head_count,
+                    df.head_count_kv,
+                    df.mask_token_id
                 );
             }
 
@@ -464,13 +474,20 @@ async fn main() -> Result<()> {
                     },
                 );
                 let prompt_ids = tok.encode(&rendered, true);
-                println!("Prompt ({} tok): {}", prompt_ids.len(), rendered.replace('\n', "\\n"));
+                println!(
+                    "Prompt ({} tok): {}",
+                    prompt_ids.len(),
+                    rendered.replace('\n', "\\n")
+                );
                 println!("Prompt IDs: {:?}", prompt_ids);
                 let max_ctx = (prompt_ids.len() + max_tokens + 64).max(512);
                 let mut slot = Qwen4SlotStateGpu::alloc(&weights, max_ctx, &stream)?;
                 let mut exec = Qwen4Executor::new(weights)?;
                 if let Some(ref adp_dir) = qwen4_loop_adapter {
-                    let adp = std::sync::Arc::new(barbatos_core::Qwen4LoopAdapterV4::load(adp_dir, &exec.stream)?);
+                    let adp = std::sync::Arc::new(barbatos_core::Qwen4LoopAdapterV4::load(
+                        adp_dir,
+                        &exec.stream,
+                    )?);
                     println!(
                         "Attached v4 loop adapter {} (core=[{}, {}), T={}, delta_rms_match={}, cd_omega={:.2}, {:.2} MiB VRAM)",
                         adp_dir.display(),
@@ -628,12 +645,22 @@ async fn main() -> Result<()> {
                 },
             )?;
             let prompt_ids = tok.encode(&rendered, true);
-            println!("Prompt ({} tok): {}", prompt_ids.len(), rendered.replace('\n', "\\n"));
+            println!(
+                "Prompt ({} tok): {}",
+                prompt_ids.len(),
+                rendered.replace('\n', "\\n")
+            );
 
             let g = weights.geo.clone();
             let max_ctx = (prompt_ids.len() + max_tokens + 64).max(512);
             let max_pages = (max_ctx + BARBATOS_PAGE_TOKENS - 1) / BARBATOS_PAGE_TOKENS + 2;
-            let mut micro = SlotMicroGpu::alloc(g.num_swa_visits, g.visits.len(), g.sliding_window, g.n_embd, &stream)?;
+            let mut micro = SlotMicroGpu::alloc(
+                g.num_swa_visits,
+                g.visits.len(),
+                g.sliding_window,
+                g.n_embd,
+                &stream,
+            )?;
             let mut arena = PagedKvArenaGpu::alloc(max_pages, max_pages, &stream)?;
             let mut exec = Inkling2Executor::new(weights, stream, max_ctx)?;
 
@@ -665,7 +692,9 @@ async fn main() -> Result<()> {
                     exec.compact_page_to_residual(&mut arena, page_ids[pg], res2_ids[pg])?;
                     page_encs[pg] = BarbatosKvEncoding::LoopResidualInt2 as u8;
                 }
-                println!("Compacted {full_pages} full prompt page(s) to Cross-Loop ResidualQuant INT2");
+                println!(
+                    "Compacted {full_pages} full prompt page(s) to Cross-Loop ResidualQuant INT2"
+                );
             }
 
             let mut pos = prompt_ids.len();
@@ -704,14 +733,7 @@ async fn main() -> Result<()> {
                         let draft = dflash2
                             .as_mut()
                             .ok_or_else(|| anyhow!("DFlash2 runtime missing during draft_block"))?
-                            .draft_block(
-                            0,
-                            next_id,
-                            pos,
-                            n_draft,
-                            &exec.weights,
-                            &exec.stream,
-                        )?;
+                            .draft_block(0, next_id, pos, n_draft, &exec.weights, &exec.stream)?;
                         let td_ms = td0.elapsed().as_secs_f64() * 1000.0;
 
                         let mut window = Vec::with_capacity(1 + draft.len());
@@ -751,14 +773,7 @@ async fn main() -> Result<()> {
                         dflash2
                             .as_mut()
                             .ok_or_else(|| anyhow!("DFlash2 runtime missing during commit_taps"))?
-                            .commit_taps(
-                            0,
-                            exec.pos_dev(),
-                            0,
-                            1 + accepted,
-                            pos,
-                            &exec.stream,
-                        )?;
+                            .commit_taps(0, exec.pos_dev(), 0, 1 + accepted, pos, &exec.stream)?;
                         let tc_ms = tc0.elapsed().as_secs_f64() * 1000.0;
 
                         if df2_blocks >= 1 {
@@ -987,10 +1002,7 @@ async fn main() -> Result<()> {
                         barbatos_tir::TirWorkerConfig::new(sock.clone()),
                     ));
                     qwen4.attach_tir_worker(wc);
-                    println!(
-                        "Qwen4 Tier-1 TIR worker attached at {}",
-                        sock.display()
-                    );
+                    println!("Qwen4 Tier-1 TIR worker attached at {}", sock.display());
                 }
                 if let Some(adp_dir) = qwen4_loop_adapter {
                     let vram = qwen4.attach_loop_v4_file(&adp_dir)?;
@@ -1038,7 +1050,8 @@ async fn main() -> Result<()> {
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(16384);
-            let min_gpu_pages = (max_ctx + BARBATOS_PAGE_TOKENS - 1) / BARBATOS_PAGE_TOKENS + extra_kv_pages;
+            let min_gpu_pages =
+                (max_ctx + BARBATOS_PAGE_TOKENS - 1) / BARBATOS_PAGE_TOKENS + extra_kv_pages;
             cfg.gpu_kv_pages = cfg.gpu_kv_pages.max(min_gpu_pages);
             cfg.tir_worker_socket = resolved_worker_socket;
             cfg.tir_kernel_token_file = tir_kernel_token_file;

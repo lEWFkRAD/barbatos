@@ -594,7 +594,10 @@ mod tests {
         assert_eq!(std::env::var("BARBATOS_QWEN4_SLOTS").unwrap(), "3");
         // Unset vars are populated from the profile.
         assert_eq!(std::env::var("BARBATOS_MOE_M_TILE").unwrap(), "128");
-        assert_eq!(std::env::var("BARBATOS_QWEN4_PREFILL_CHUNK").unwrap(), "2048");
+        assert_eq!(
+            std::env::var("BARBATOS_QWEN4_PREFILL_CHUNK").unwrap(),
+            "2048"
+        );
         assert_eq!(std::env::var("BARBATOS_DF2_VERIFY_BLOCK").unwrap(), "8");
         assert_eq!(std::env::var("BARBATOS_QWEN4_TIR").unwrap(), "1");
         assert!(std::env::var("BARBATOS_QWEN4_DISABLE_GRAPH").is_err());

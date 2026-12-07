@@ -66,15 +66,16 @@ fn main() {
         println!("cargo:rerun-if-changed={}", cu.display());
         let stem = cu.file_stem().unwrap().to_string_lossy();
         let obj = out_dir.join(format!("{stem}.o"));
-        let needs_rebuild = arch_changed || match (
-            std::fs::metadata(&obj).and_then(|m| m.modified()).ok(),
-            std::fs::metadata(cu).and_then(|m| m.modified()).ok(),
-        ) {
-            (Some(o_mt), Some(c_mt)) => {
-                c_mt > o_mt || header_mtime.map_or(false, |h_mt| h_mt > o_mt)
-            }
-            _ => true,
-        };
+        let needs_rebuild = arch_changed
+            || match (
+                std::fs::metadata(&obj).and_then(|m| m.modified()).ok(),
+                std::fs::metadata(cu).and_then(|m| m.modified()).ok(),
+            ) {
+                (Some(o_mt), Some(c_mt)) => {
+                    c_mt > o_mt || header_mtime.map_or(false, |h_mt| h_mt > o_mt)
+                }
+                _ => true,
+            };
         if needs_rebuild {
             any_rebuilt = true;
             let mut args = vec![
@@ -148,7 +149,11 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=barbatos_cuda");
 
-    for lib_dir in ["/usr/local/cuda/lib64", "/usr/local/cuda-13.0/lib64", "/usr/lib/x86_64-linux-gnu"] {
+    for lib_dir in [
+        "/usr/local/cuda/lib64",
+        "/usr/local/cuda-13.0/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+    ] {
         if PathBuf::from(lib_dir).exists() {
             println!("cargo:rustc-link-search=native={lib_dir}");
         }
