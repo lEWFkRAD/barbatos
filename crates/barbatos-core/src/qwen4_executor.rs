@@ -1232,37 +1232,116 @@ impl Qwen4Executor {
         } else {
             loop_cfg.passes = loop_cfg.passes.clamp(1, max_passes);
         }
-        let qsa_split_k = std::env::var("BARBATOS_QSA_SPLIT_K")
-            .ok()
-            .and_then(|s| s.trim().parse::<i32>().ok());
-        if let Some(sk) = qsa_split_k {
-            barbatos_cuda_sys::set_qsa_split_k(sk);
-        }
-        let moe_m_tile = std::env::var("BARBATOS_MOE_M_TILE")
-            .ok()
-            .and_then(|s| s.trim().parse::<i32>().ok());
-        if let Some(mt) = moe_m_tile {
-            barbatos_cuda_sys::set_moe_m_tile(mt);
-        }
-        let df2_max_batch = std::env::var("BARBATOS_DF2_MAX_BATCH")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(3)
-            .clamp(1, 12);
-        let df2_draft_conf = std::env::var("BARBATOS_DF2_DRAFT_CONF")
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .unwrap_or(0.55);
-        let df2_batch_conf = std::env::var("BARBATOS_DF2_BATCH_CONF")
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .unwrap_or(0.70);
+        let qsa_split_k = match std::env::var("BARBATOS_QSA_SPLIT_K") {
+            Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<i32>() {
+                Ok(sk) if matches!(sk, 8 | 16 | 32) => {
+                    barbatos_cuda_sys::set_qsa_split_k(sk);
+                    Some(sk)
+                }
+                _ => {
+                    tracing::warn!(
+                        raw = %raw,
+                        "Ignoring invalid BARBATOS_QSA_SPLIT_K (expected 8, 16, or 32)"
+                    );
+                    None
+                }
+            },
+            _ => None,
+        };
+        let moe_m_tile = match std::env::var("BARBATOS_MOE_M_TILE") {
+            Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<i32>() {
+                Ok(mt) if matches!(mt, 0 | 32 | 64 | 128) => {
+                    barbatos_cuda_sys::set_moe_m_tile(mt);
+                    Some(mt)
+                }
+                _ => {
+                    tracing::warn!(
+                        raw = %raw,
+                        "Ignoring invalid BARBATOS_MOE_M_TILE (expected 0, 32, 64, or 128)"
+                    );
+                    None
+                }
+            },
+            _ => None,
+        };
+        let (df2_max_batch, df2_max_batch_from_env) = match std::env::var("BARBATOS_DF2_MAX_BATCH")
+        {
+            Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
+                Ok(v) if (1..=12).contains(&v) => (v, true),
+                Ok(v) => {
+                    let clamped = v.clamp(1, 12);
+                    tracing::warn!(
+                        raw = %raw,
+                        clamped,
+                        "Clamped BARBATOS_DF2_MAX_BATCH to 1..=12"
+                    );
+                    (clamped, true)
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        raw = %raw,
+                        "Ignoring invalid BARBATOS_DF2_MAX_BATCH (using default 3)"
+                    );
+                    (3, false)
+                }
+            },
+            _ => (3, false),
+        };
+        let (df2_draft_conf, df2_draft_conf_from_env) =
+            match std::env::var("BARBATOS_DF2_DRAFT_CONF") {
+                Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<f32>() {
+                    Ok(v) if v.is_finite() && (0.0..=1.0).contains(&v) => (v, true),
+                    Ok(v) if v.is_finite() => {
+                        let clamped = v.clamp(0.0, 1.0);
+                        tracing::warn!(
+                            raw = %raw,
+                            clamped,
+                            "Clamped BARBATOS_DF2_DRAFT_CONF to 0.0..=1.0"
+                        );
+                        (clamped, true)
+                    }
+                    _ => {
+                        tracing::warn!(
+                            raw = %raw,
+                            "Ignoring invalid BARBATOS_DF2_DRAFT_CONF (using default 0.55)"
+                        );
+                        (0.55, false)
+                    }
+                },
+                _ => (0.55, false),
+            };
+        let (df2_batch_conf, df2_batch_conf_from_env) =
+            match std::env::var("BARBATOS_DF2_BATCH_CONF") {
+                Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<f32>() {
+                    Ok(v) if v.is_finite() && (0.0..=1.0).contains(&v) => (v, true),
+                    Ok(v) if v.is_finite() => {
+                        let clamped = v.clamp(0.0, 1.0);
+                        tracing::warn!(
+                            raw = %raw,
+                            clamped,
+                            "Clamped BARBATOS_DF2_BATCH_CONF to 0.0..=1.0"
+                        );
+                        (clamped, true)
+                    }
+                    _ => {
+                        tracing::warn!(
+                            raw = %raw,
+                            "Ignoring invalid BARBATOS_DF2_BATCH_CONF (using default 0.70)"
+                        );
+                        (0.70, false)
+                    }
+                },
+                _ => (0.70, false),
+            };
         tracing::info!(
             qsa_split_k = ?qsa_split_k,
             moe_m_tile = ?moe_m_tile,
             df2_max_batch,
+            df2_max_batch_from_env,
             df2_draft_conf,
+            df2_draft_conf_from_env,
             df2_batch_conf,
+            df2_batch_conf_from_env,
             "Qwen4Executor runtime knobs initialized"
         );
         let mut exec = Self {
