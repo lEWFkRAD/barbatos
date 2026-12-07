@@ -1,0 +1,977 @@
+#include "barbatos_metal_internal.h"
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <mach/mach_time.h>
+#import <sys/sysctl.h>
+
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace barbatos_metal {
+
+std::atomic<int32_t> g_moe_m_tile{0};
+std::atomic<int32_t> g_qsa_split_k{32};
+
+namespace {
+
+thread_local char g_last_err[512] = {0};
+
+struct AllocEntry {
+    uintptr_t base = 0;
+    uintptr_t end = 0;
+    id<MTLBuffer> buf = nil;
+    uint64_t gpu_addr = 0;
+};
+
+struct RecordedOp {
+    enum class Kind : uint8_t {
+        Compute,
+        BlitCopy,
+        BlitFill,
+    };
+    Kind kind = Kind::Compute;
+    id<MTLComputePipelineState> pso = nil;
+    MTLSize grid_groups = MTLSizeMake(1, 1, 1);
+    MTLSize tg_threads = MTLSizeMake(1, 1, 1);
+    std::vector<MetalArg> args;
+    std::vector<id<MTLBuffer>> extra_ro;
+    NSUInteger tg_mem_bytes = 0;
+
+    // Blit fields
+    id<MTLBuffer> dst_buf = nil;
+    NSUInteger dst_off = 0;
+    id<MTLBuffer> src_buf = nil;
+    NSUInteger src_off = 0;
+    size_t bytes = 0;
+    uint8_t fill_val = 0;
+};
+
+struct MetalGraphExec {
+    std::vector<RecordedOp> ops;
+};
+
+struct MetalEvent {
+    std::mutex mu;
+    id<MTLCommandBuffer> cmd = nil;
+    double fallback_sec = 0.0;
+};
+
+double monotonic_seconds() {
+    static mach_timebase_info_data_t tb = []() {
+        mach_timebase_info_data_t info{};
+        mach_timebase_info(&info);
+        return info;
+    }();
+    uint64_t t = mach_absolute_time();
+    return double(t) * double(tb.numer) / double(tb.denom) * 1e-9;
+}
+
+void query_macos_mem(id<MTLDevice> dev, uint64_t* out_free, uint64_t* out_total) {
+    uint64_t total = 0;
+    size_t sz = sizeof(total);
+    if (sysctlbyname("hw.memsize", &total, &sz, nullptr, 0) != 0 || total == 0) {
+        total = (uint64_t)[dev recommendedMaxWorkingSetSize];
+    }
+    uint64_t working = (uint64_t)[dev recommendedMaxWorkingSetSize];
+    uint64_t current = (uint64_t)[dev currentAllocatedSize];
+    uint64_t budget = working > 0 ? working : total;
+    uint64_t free_b = (budget > current) ? (budget - current) : 0;
+    if (out_total) *out_total = budget;
+    if (out_free) *out_free = free_b;
+}
+
+} // namespace
+
+struct MetalStream {
+    std::mutex mu;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLCommandBuffer> active_cmd = nil;
+    id<MTLComputeCommandEncoder> active_compute = nil;
+    id<MTLBlitCommandEncoder> active_blit = nil;
+    id<MTLCommandBuffer> last_committed = nil;
+    bool capturing = false;
+    std::vector<RecordedOp> captured_ops;
+
+    void end_encoders_locked() {
+        if (active_compute != nil) {
+            [active_compute endEncoding];
+            active_compute = nil;
+        }
+        if (active_blit != nil) {
+            [active_blit endEncoding];
+            active_blit = nil;
+        }
+    }
+
+    id<MTLCommandBuffer> ensure_cmd_locked() {
+        if (active_cmd == nil) {
+            active_cmd = [queue commandBufferWithUnretainedReferences];
+            if (active_cmd == nil) {
+                active_cmd = [queue commandBuffer];
+            }
+        }
+        return active_cmd;
+    }
+
+    id<MTLComputeCommandEncoder> ensure_compute_locked() {
+        if (active_blit != nil) {
+            [active_blit endEncoding];
+            active_blit = nil;
+        }
+        if (active_compute == nil) {
+            id<MTLCommandBuffer> cmd = ensure_cmd_locked();
+            active_compute = [cmd computeCommandEncoder];
+        }
+        return active_compute;
+    }
+
+    id<MTLBlitCommandEncoder> ensure_blit_locked() {
+        if (active_compute != nil) {
+            [active_compute endEncoding];
+            active_compute = nil;
+        }
+        if (active_blit == nil) {
+            id<MTLCommandBuffer> cmd = ensure_cmd_locked();
+            active_blit = [cmd blitCommandEncoder];
+        }
+        return active_blit;
+    }
+
+    id<MTLCommandBuffer> flush_locked() {
+        end_encoders_locked();
+        if (active_cmd != nil) {
+            id<MTLCommandBuffer> cmd = active_cmd;
+            active_cmd = nil;
+            [cmd commit];
+            last_committed = cmd;
+            return cmd;
+        }
+        return last_committed;
+    }
+
+    int32_t sync_locked() {
+        id<MTLCommandBuffer> cmd = flush_locked();
+        if (cmd != nil) {
+            [cmd waitUntilCompleted];
+            if (cmd.status == MTLCommandBufferStatusError) {
+                NSString* desc = cmd.error ? cmd.error.localizedDescription : @"unknown Metal error";
+                return set_error(-1, "Metal command buffer failed: %s", desc.UTF8String);
+            }
+        }
+        return 0;
+    }
+
+    void encode_compute_locked(
+        id<MTLComputePipelineState> pso,
+        MTLSize grid_groups,
+        MTLSize tg_threads,
+        const std::vector<MetalArg>& args,
+        const std::vector<id<MTLBuffer>>& extra_ro,
+        NSUInteger tg_mem_bytes
+    ) {
+        id<MTLComputeCommandEncoder> enc = ensure_compute_locked();
+        [enc setComputePipelineState:pso];
+        for (const auto& a : args) {
+            if (a.kind == MetalArg::Kind::Buffer) {
+                [enc setBuffer:a.buf offset:a.offset atIndex:a.index];
+            } else {
+                [enc setBytes:a.bytes.data() length:a.bytes.size() atIndex:a.index];
+            }
+        }
+        for (id<MTLBuffer> res : extra_ro) {
+            [enc useResource:res usage:MTLResourceUsageRead];
+        }
+        if (tg_mem_bytes > 0) {
+            [enc setThreadgroupMemoryLength:tg_mem_bytes atIndex:0];
+        }
+        [enc dispatchThreadgroups:grid_groups threadsPerThreadgroup:tg_threads];
+    }
+
+    void encode_blit_copy_locked(id<MTLBuffer> dst_buf, NSUInteger dst_off, id<MTLBuffer> src_buf, NSUInteger src_off, size_t bytes) {
+        if (bytes == 0) return;
+        id<MTLBlitCommandEncoder> blit = ensure_blit_locked();
+        [blit copyFromBuffer:src_buf sourceOffset:src_off toBuffer:dst_buf destinationOffset:dst_off size:bytes];
+    }
+
+    void encode_blit_fill_locked(id<MTLBuffer> dst_buf, NSUInteger dst_off, uint8_t val, size_t bytes) {
+        if (bytes == 0) return;
+        id<MTLBlitCommandEncoder> blit = ensure_blit_locked();
+        [blit fillBuffer:dst_buf range:NSMakeRange(dst_off, bytes) value:val];
+    }
+};
+
+struct RuntimeState {
+    std::mutex init_mu;
+    bool initialized = false;
+    id<MTLDevice> dev = nil;
+    id<MTLLibrary> lib = nil;
+    id<MTLBuffer> dummy = nil;
+    MetalStream* default_s = nullptr;
+
+    std::mutex pipe_mu;
+    std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;
+
+    std::shared_mutex alloc_mu;
+    std::vector<AllocEntry> allocs;
+};
+
+static RuntimeState& state() {
+    static RuntimeState* s = new RuntimeState();
+    return *s;
+}
+
+int32_t set_error(int32_t code, const char* fmt, ...) {
+    if (code == 0) return 0;
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(g_last_err, sizeof(g_last_err), fmt, ap);
+    va_end(ap);
+    return code;
+}
+
+const char* last_error() {
+    return g_last_err;
+}
+
+MetalRuntime& MetalRuntime::instance() {
+    static MetalRuntime* inst = new MetalRuntime();
+    return *inst;
+}
+
+bool MetalRuntime::ensure_init() {
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.init_mu);
+    if (st.initialized) return st.dev != nil && st.lib != nil;
+
+    @autoreleasepool {
+        st.dev = MTLCreateSystemDefaultDevice();
+        if (st.dev == nil) {
+            set_error(-1, "MTLCreateSystemDefaultDevice returned nil");
+            st.initialized = true;
+            return false;
+        }
+        st.dummy = [st.dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        if (st.dummy != nil) {
+            std::memset([st.dummy contents], 0, 256);
+        }
+
+        NSString* src = [[NSString alloc] initWithBytesNoCopy:(void*)barbatos_metal_shader_source
+                                                       length:barbatos_metal_shader_source_len
+                                                     encoding:NSUTF8StringEncoding
+                                                 freeWhenDone:NO];
+        MTLCompileOptions* opts = [MTLCompileOptions new];
+        opts.languageVersion = MTLLanguageVersion3_1;
+        if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeSafe;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+        }
+        NSError* err = nil;
+        st.lib = [st.dev newLibraryWithSource:src options:opts error:&err];
+        if (st.lib == nil) {
+            const char* msg = err ? err.localizedDescription.UTF8String : "unknown shader compile error";
+            set_error(-1, "Metal shader library compile failed: %s", msg);
+            st.initialized = true;
+            return false;
+        }
+
+        st.default_s = new MetalStream();
+        st.default_s->queue = [st.dev newCommandQueue];
+        st.initialized = true;
+        return true;
+    }
+}
+
+id<MTLDevice> MetalRuntime::device() {
+    ensure_init();
+    return state().dev;
+}
+
+id<MTLLibrary> MetalRuntime::library() {
+    ensure_init();
+    return state().lib;
+}
+
+id<MTLBuffer> MetalRuntime::dummy_buffer() {
+    ensure_init();
+    return state().dummy;
+}
+
+MetalStream* MetalRuntime::default_stream() {
+    ensure_init();
+    return state().default_s;
+}
+
+id<MTLComputePipelineState> MetalRuntime::pipeline(const char* kernel_name) {
+    if (!ensure_init()) return nil;
+    auto& st = state();
+    {
+        std::lock_guard<std::mutex> lk(st.pipe_mu);
+        auto it = st.pipelines.find(kernel_name);
+        if (it != st.pipelines.end()) return it->second;
+    }
+
+    @autoreleasepool {
+        NSString* name = [NSString stringWithUTF8String:kernel_name];
+        id<MTLFunction> fn = [st.lib newFunctionWithName:name];
+        if (fn == nil) {
+            set_error(-1, "Metal kernel function not found: %s", kernel_name);
+            return nil;
+        }
+        NSError* err = nil;
+        id<MTLComputePipelineState> pso = [st.dev newComputePipelineStateWithFunction:fn error:&err];
+        if (pso == nil) {
+            const char* msg = err ? err.localizedDescription.UTF8String : "unknown PSO error";
+            set_error(-1, "Metal pipeline creation failed for %s: %s", kernel_name, msg);
+            return nil;
+        }
+        std::lock_guard<std::mutex> lk(st.pipe_mu);
+        st.pipelines.emplace(kernel_name, pso);
+        return pso;
+    }
+}
+
+int32_t MetalRuntime::alloc_shared(size_t bytes, void** out_ptr) {
+    if (!out_ptr) return set_error(-1, "alloc_shared: null out_ptr");
+    if (!ensure_init()) return -1;
+
+    size_t actual = bytes == 0 ? 16 : bytes;
+    @autoreleasepool {
+        id<MTLBuffer> buf = [state().dev newBufferWithLength:actual options:MTLResourceStorageModeShared];
+        if (buf == nil) {
+            return set_error(-1, "Metal newBufferWithLength(%zu) failed (OOM)", actual);
+        }
+        void* p = [buf contents];
+        uintptr_t base = reinterpret_cast<uintptr_t>(p);
+        AllocEntry entry;
+        entry.base = base;
+        entry.end = base + actual;
+        entry.buf = buf;
+        entry.gpu_addr = [buf gpuAddress];
+
+        auto& st = state();
+        std::unique_lock<std::shared_mutex> lk(st.alloc_mu);
+        auto it = std::lower_bound(
+            st.allocs.begin(),
+            st.allocs.end(),
+            base,
+            [](const AllocEntry& e, uintptr_t b) { return e.base < b; }
+        );
+        st.allocs.insert(it, std::move(entry));
+        *out_ptr = p;
+        return 0;
+    }
+}
+
+int32_t MetalRuntime::free_shared(void* ptr) {
+    if (!ptr) return 0;
+    uintptr_t base = reinterpret_cast<uintptr_t>(ptr);
+    auto& st = state();
+    std::unique_lock<std::shared_mutex> lk(st.alloc_mu);
+    auto it = std::lower_bound(
+        st.allocs.begin(),
+        st.allocs.end(),
+        base,
+        [](const AllocEntry& e, uintptr_t b) { return e.base < b; }
+    );
+    if (it != st.allocs.end() && it->base == base) {
+        st.allocs.erase(it);
+        return 0;
+    }
+    return set_error(-1, "free_shared: unknown pointer %p", ptr);
+}
+
+bool MetalRuntime::resolve(const void* ptr, BufferSlice* out) {
+    if (!ptr || !out) return false;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    auto& st = state();
+    std::shared_lock<std::shared_mutex> lk(st.alloc_mu);
+    auto it = std::upper_bound(
+        st.allocs.begin(),
+        st.allocs.end(),
+        addr,
+        [](uintptr_t a, const AllocEntry& e) { return a < e.base; }
+    );
+    if (it == st.allocs.begin()) return false;
+    --it;
+    if (addr >= it->base && addr < it->end) {
+        NSUInteger off = static_cast<NSUInteger>(addr - it->base);
+        out->buf = it->buf;
+        out->offset = off;
+        out->gpu_addr = it->gpu_addr + off;
+        out->remaining = static_cast<size_t>(it->end - addr);
+        return true;
+    }
+    return false;
+}
+
+bool MetalRuntime::resolve_or_dummy(const void* ptr, BufferSlice* out) {
+    if (!ptr) {
+        id<MTLBuffer> d = dummy_buffer();
+        out->buf = d;
+        out->offset = 0;
+        out->gpu_addr = [d gpuAddress];
+        out->remaining = 256;
+        return true;
+    }
+    return resolve(ptr, out);
+}
+
+bool MetalRuntime::resolve_ptr_array(
+    const uint64_t* host_readable_ptrs,
+    int32_t count,
+    std::vector<uint64_t>& out_gpu_addrs,
+    std::vector<id<MTLBuffer>>& out_unique_bufs
+) {
+    out_gpu_addrs.resize(count);
+    out_unique_bufs.clear();
+    std::unordered_set<uintptr_t> seen;
+    for (int32_t i = 0; i < count; ++i) {
+        const void* p = reinterpret_cast<const void*>(static_cast<uintptr_t>(host_readable_ptrs[i]));
+        if (!p) {
+            out_gpu_addrs[i] = 0;
+            continue;
+        }
+        BufferSlice s;
+        if (!resolve(p, &s)) {
+            set_error(-1, "resolve_ptr_array: pointer %d (%p) not in Metal allocation table", i, p);
+            return false;
+        }
+        out_gpu_addrs[i] = s.gpu_addr;
+        uintptr_t key = reinterpret_cast<uintptr_t>((__bridge void*)s.buf);
+        if (seen.insert(key).second) {
+            out_unique_bufs.push_back(s.buf);
+        }
+    }
+    return true;
+}
+
+MetalStream* unwrap_stream(void* stream) {
+    if (stream) return reinterpret_cast<MetalStream*>(stream);
+    return MetalRuntime::instance().default_stream();
+}
+
+int32_t dispatch_kernel(
+    void* stream,
+    const char* kernel_name,
+    MTLSize grid_groups,
+    MTLSize tg_threads,
+    const std::vector<MetalArg>& args,
+    const std::vector<id<MTLBuffer>>& extra_read_resources,
+    NSUInteger threadgroup_mem_bytes
+) {
+    if (grid_groups.width == 0 || grid_groups.height == 0 || grid_groups.depth == 0) return 0;
+    id<MTLComputePipelineState> pso = MetalRuntime::instance().pipeline(kernel_name);
+    if (pso == nil) return -1;
+
+    MetalStream* s = unwrap_stream(stream);
+    std::lock_guard<std::mutex> lk(s->mu);
+    if (s->capturing) {
+        RecordedOp op;
+        op.kind = RecordedOp::Kind::Compute;
+        op.pso = pso;
+        op.grid_groups = grid_groups;
+        op.tg_threads = tg_threads;
+        op.args = args;
+        op.extra_ro = extra_read_resources;
+        op.tg_mem_bytes = threadgroup_mem_bytes;
+        s->captured_ops.push_back(std::move(op));
+        return 0;
+    }
+    @autoreleasepool {
+        s->encode_compute_locked(pso, grid_groups, tg_threads, args, extra_read_resources, threadgroup_mem_bytes);
+    }
+    return 0;
+}
+
+int32_t stream_blit_copy(void* stream, const BufferSlice& dst, const BufferSlice& src, size_t bytes) {
+    if (bytes == 0) return 0;
+    MetalStream* s = unwrap_stream(stream);
+    std::lock_guard<std::mutex> lk(s->mu);
+    if (s->capturing) {
+        RecordedOp op;
+        op.kind = RecordedOp::Kind::BlitCopy;
+        op.dst_buf = dst.buf;
+        op.dst_off = dst.offset;
+        op.src_buf = src.buf;
+        op.src_off = src.offset;
+        op.bytes = bytes;
+        s->captured_ops.push_back(std::move(op));
+        return 0;
+    }
+    @autoreleasepool {
+        s->encode_blit_copy_locked(dst.buf, dst.offset, src.buf, src.offset, bytes);
+    }
+    return 0;
+}
+
+int32_t stream_blit_fill(void* stream, const BufferSlice& dst, uint8_t value, size_t bytes) {
+    if (bytes == 0) return 0;
+    MetalStream* s = unwrap_stream(stream);
+    std::lock_guard<std::mutex> lk(s->mu);
+    if (s->capturing) {
+        RecordedOp op;
+        op.kind = RecordedOp::Kind::BlitFill;
+        op.dst_buf = dst.buf;
+        op.dst_off = dst.offset;
+        op.fill_val = value;
+        op.bytes = bytes;
+        s->captured_ops.push_back(std::move(op));
+        return 0;
+    }
+    @autoreleasepool {
+        s->encode_blit_fill_locked(dst.buf, dst.offset, value, bytes);
+    }
+    return 0;
+}
+
+int32_t stream_sync_internal(void* stream) {
+    MetalStream* s = unwrap_stream(stream);
+    std::lock_guard<std::mutex> lk(s->mu);
+    @autoreleasepool {
+        return s->sync_locked();
+    }
+}
+
+} // namespace barbatos_metal
+
+using namespace barbatos_metal;
+
+extern "C" {
+
+int32_t barbatos_cuda_device_count(void) {
+    return MetalRuntime::instance().ensure_init() ? 1 : 0;
+}
+
+int32_t barbatos_cuda_init(int32_t device_id, BarbatosGpuInfo* out_info) {
+    if (device_id != 0) {
+        return set_error(-1, "Metal backend only supports device_id=0 (got %d)", device_id);
+    }
+    if (!MetalRuntime::instance().ensure_init()) return -1;
+    id<MTLDevice> dev = MetalRuntime::instance().device();
+    uint64_t free_b = 0, total_b = 0;
+    query_macos_mem(dev, &free_b, &total_b);
+
+    if (out_info) {
+        std::memset(out_info, 0, sizeof(*out_info));
+        out_info->device_id = 0;
+        int32_t fam = 8;
+        if (@available(macOS 14.0, *)) {
+            if ([dev supportsFamily:MTLGPUFamilyApple9]) fam = 9;
+        }
+        out_info->compute_major = fam;
+        out_info->compute_minor = 0;
+        out_info->total_vram_bytes = total_b;
+        out_info->free_vram_bytes = free_b;
+        const char* name = dev.name ? dev.name.UTF8String : "Apple Silicon Metal";
+        std::strncpy(out_info->name, name, sizeof(out_info->name) - 1);
+    }
+    return 0;
+}
+
+int32_t barbatos_cuda_mem_info(int32_t device_id, uint64_t* out_free, uint64_t* out_total) {
+    if (device_id != 0) {
+        return set_error(-1, "Metal backend only supports device_id=0 (got %d)", device_id);
+    }
+    if (!MetalRuntime::instance().ensure_init()) return -1;
+    query_macos_mem(MetalRuntime::instance().device(), out_free, out_total);
+    return 0;
+}
+
+int32_t barbatos_cuda_stream_create(void** out_stream) {
+    if (!out_stream) return set_error(-1, "stream_create: null out_stream");
+    if (!MetalRuntime::instance().ensure_init()) return -1;
+    @autoreleasepool {
+        auto* s = new MetalStream();
+        s->queue = [MetalRuntime::instance().device() newCommandQueue];
+        if (s->queue == nil) {
+            delete s;
+            return set_error(-1, "newCommandQueue returned nil");
+        }
+        *out_stream = reinterpret_cast<void*>(s);
+        return 0;
+    }
+}
+
+int32_t barbatos_cuda_stream_destroy(void* stream) {
+    if (!stream) return 0;
+    auto* s = reinterpret_cast<MetalStream*>(stream);
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        @autoreleasepool {
+            s->sync_locked();
+        }
+    }
+    delete s;
+    return 0;
+}
+
+int32_t barbatos_cuda_stream_sync(void* stream) {
+    return stream_sync_internal(stream);
+}
+
+int32_t barbatos_cuda_malloc(void** out_ptr, size_t bytes) {
+    return MetalRuntime::instance().alloc_shared(bytes, out_ptr);
+}
+
+int32_t barbatos_cuda_free(void* ptr) {
+    return MetalRuntime::instance().free_shared(ptr);
+}
+
+int32_t barbatos_cuda_malloc_pinned(void** out_ptr, size_t bytes) {
+    return MetalRuntime::instance().alloc_shared(bytes, out_ptr);
+}
+
+int32_t barbatos_cuda_free_pinned(void* ptr) {
+    return MetalRuntime::instance().free_shared(ptr);
+}
+
+int32_t barbatos_cuda_memset_async(void* ptr, int32_t value, size_t bytes, void* stream) {
+    if (bytes == 0) return 0;
+    BufferSlice dst;
+    if (!MetalRuntime::instance().resolve(ptr, &dst)) {
+        return set_error(-1, "memset_async: pointer %p not tracked", ptr);
+    }
+    return stream_blit_fill(stream, dst, static_cast<uint8_t>(value & 0xFF), bytes);
+}
+
+int32_t barbatos_cuda_memcpy_h2d_async(void* dst, const void* src, size_t bytes, void* stream) {
+    if (bytes == 0) return 0;
+    auto& rt = MetalRuntime::instance();
+    BufferSlice dst_s, src_s;
+    if (!rt.resolve(dst, &dst_s)) {
+        return set_error(-1, "memcpy_h2d_async: dst %p not tracked", dst);
+    }
+    if (rt.resolve(src, &src_s)) {
+        return stream_blit_copy(stream, dst_s, src_s, bytes);
+    }
+    // Untracked host source -> sync stream so prior GPU reads complete, then memcpy into unified memory.
+    int32_t rc = stream_sync_internal(stream);
+    if (rc != 0) return rc;
+    std::memcpy(dst, src, bytes);
+    return 0;
+}
+
+int32_t barbatos_cuda_memcpy_d2h_async(void* dst, const void* src, size_t bytes, void* stream) {
+    if (bytes == 0) return 0;
+    auto& rt = MetalRuntime::instance();
+    BufferSlice dst_s, src_s;
+    if (!rt.resolve(src, &src_s)) {
+        return set_error(-1, "memcpy_d2h_async: src %p not tracked", src);
+    }
+    if (rt.resolve(dst, &dst_s)) {
+        return stream_blit_copy(stream, dst_s, src_s, bytes);
+    }
+    int32_t rc = stream_sync_internal(stream);
+    if (rc != 0) return rc;
+    std::memcpy(dst, src, bytes);
+    return 0;
+}
+
+int32_t barbatos_cuda_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream) {
+    if (bytes == 0) return 0;
+    auto& rt = MetalRuntime::instance();
+    BufferSlice dst_s, src_s;
+    if (!rt.resolve(dst, &dst_s) || !rt.resolve(src, &src_s)) {
+        return set_error(-1, "memcpy_d2d_async: untracked pointer dst=%p src=%p", dst, src);
+    }
+    // Handle overlapping copy within the same buffer safely.
+    if (dst_s.buf == src_s.buf) {
+        NSUInteger d0 = dst_s.offset, d1 = dst_s.offset + bytes;
+        NSUInteger s0 = src_s.offset, s1 = src_s.offset + bytes;
+        if (d0 < s1 && s0 < d1) {
+            int32_t rc = stream_sync_internal(stream);
+            if (rc != 0) return rc;
+            std::memmove(dst, src, bytes);
+            return 0;
+        }
+    }
+    return stream_blit_copy(stream, dst_s, src_s, bytes);
+}
+
+const char* barbatos_cuda_last_error(void) {
+    return last_error();
+}
+
+int32_t barbatos_cuda_vec_add_f32(const float* a, const float* b, float* out, int32_t n, void* stream) {
+    if (n <= 0) return 0;
+    auto& rt = MetalRuntime::instance();
+    BufferSlice sa, sb, so;
+    if (!rt.resolve(a, &sa) || !rt.resolve(b, &sb) || !rt.resolve(out, &so)) {
+        return set_error(-1, "vec_add_f32: untracked pointer");
+    }
+    uint32_t threads = 256;
+    uint32_t groups = (static_cast<uint32_t>(n) + threads - 1) / threads;
+    return dispatch_kernel(
+        stream,
+        "vec_add_f32_kernel",
+        MTLSizeMake(groups, 1, 1),
+        MTLSizeMake(threads, 1, 1),
+        {
+            MetalArg::buffer(0, sa),
+            MetalArg::buffer(1, sb),
+            MetalArg::buffer(2, so),
+            MetalArg::value(3, n),
+        }
+    );
+}
+
+int32_t barbatos_argmax_f32(const float* logits, int32_t* out_ids, int32_t rows, int32_t vocab, void* stream) {
+    if (rows <= 0 || vocab <= 0) return 0;
+    auto& rt = MetalRuntime::instance();
+    BufferSlice sl, so;
+    if (!rt.resolve(logits, &sl) || !rt.resolve(out_ids, &so)) {
+        return set_error(-1, "argmax_f32: untracked pointer");
+    }
+    return dispatch_kernel(
+        stream,
+        "argmax_f32_kernel",
+        MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
+        MTLSizeMake(256, 1, 1),
+        {
+            MetalArg::buffer(0, sl),
+            MetalArg::buffer(1, so),
+            MetalArg::value(2, vocab),
+        }
+    );
+}
+
+int32_t barbatos_sample_gumbel_f32(
+    const float* logits,
+    int32_t* out_ids,
+    int32_t rows,
+    int32_t vocab,
+    const void* sample_params_dev,
+    void* stream
+) {
+    if (rows <= 0 || vocab <= 0) return 0;
+    auto& rt = MetalRuntime::instance();
+    BufferSlice sl, so, sp;
+    if (!rt.resolve(logits, &sl) || !rt.resolve(out_ids, &so) || !rt.resolve_or_dummy(sample_params_dev, &sp)) {
+        return set_error(-1, "sample_gumbel_f32: untracked pointer");
+    }
+    uint32_t has_params = sample_params_dev ? 1u : 0u;
+    return dispatch_kernel(
+        stream,
+        "sample_gumbel_f32_kernel",
+        MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
+        MTLSizeMake(256, 1, 1),
+        {
+            MetalArg::buffer(0, sl),
+            MetalArg::buffer(1, so),
+            MetalArg::buffer(2, sp),
+            MetalArg::value(3, vocab),
+            MetalArg::value(4, has_params),
+        }
+    );
+}
+
+int32_t barbatos_sample_topkp_f32(
+    const float* logits,
+    int32_t* out_ids,
+    int32_t rows,
+    int32_t vocab,
+    const void* params_dev,
+    void* stream
+) {
+    if (rows <= 0 || vocab <= 0) return 0;
+    auto& rt = MetalRuntime::instance();
+    BufferSlice sl, so, sp;
+    if (!rt.resolve(logits, &sl) || !rt.resolve(out_ids, &so) || !rt.resolve_or_dummy(params_dev, &sp)) {
+        return set_error(-1, "sample_topkp_f32: untracked pointer");
+    }
+    uint32_t has_params = params_dev ? 1u : 0u;
+    return dispatch_kernel(
+        stream,
+        "sample_topkp_f32_kernel",
+        MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
+        MTLSizeMake(256, 1, 1),
+        {
+            MetalArg::buffer(0, sl),
+            MetalArg::buffer(1, so),
+            MetalArg::buffer(2, sp),
+            MetalArg::value(3, vocab),
+            MetalArg::value(4, has_params),
+        }
+    );
+}
+
+int32_t barbatos_apply_penalties_f32(
+    float* logits,
+    int32_t rows,
+    int32_t vocab,
+    const void* descs_dev,
+    const int32_t* token_ids_dev,
+    const uint16_t* token_counts_dev,
+    void* stream
+) {
+    if (rows <= 0 || vocab <= 0 || !descs_dev || !token_ids_dev || !token_counts_dev) return 0;
+    auto& rt = MetalRuntime::instance();
+    BufferSlice sl, sd, si, sc;
+    if (!rt.resolve(logits, &sl) || !rt.resolve(descs_dev, &sd) ||
+        !rt.resolve(token_ids_dev, &si) || !rt.resolve(token_counts_dev, &sc)) {
+        return set_error(-1, "apply_penalties_f32: untracked pointer");
+    }
+    return dispatch_kernel(
+        stream,
+        "apply_penalties_f32_kernel",
+        MTLSizeMake(static_cast<NSUInteger>(rows), 1, 1),
+        MTLSizeMake(256, 1, 1),
+        {
+            MetalArg::buffer(0, sl),
+            MetalArg::buffer(1, sd),
+            MetalArg::buffer(2, si),
+            MetalArg::buffer(3, sc),
+            MetalArg::value(4, vocab),
+        }
+    );
+}
+
+int32_t barbatos_graph_begin_capture(void* stream) {
+    MetalStream* s = unwrap_stream(stream);
+    std::lock_guard<std::mutex> lk(s->mu);
+    if (s->capturing) return set_error(-1, "graph_begin_capture: already capturing");
+    s->capturing = true;
+    s->captured_ops.clear();
+    return 0;
+}
+
+int32_t barbatos_graph_end_capture(void* stream, void** out_exec) {
+    if (!out_exec) return set_error(-1, "graph_end_capture: null out_exec");
+    MetalStream* s = unwrap_stream(stream);
+    std::lock_guard<std::mutex> lk(s->mu);
+    if (!s->capturing) return set_error(-1, "graph_end_capture: not capturing");
+    s->capturing = false;
+    auto* exec = new MetalGraphExec();
+    exec->ops = std::move(s->captured_ops);
+    s->captured_ops.clear();
+    *out_exec = reinterpret_cast<void*>(exec);
+    return 0;
+}
+
+int32_t barbatos_graph_launch(void* exec, void* stream) {
+    if (!exec) return set_error(-1, "graph_launch: null exec");
+    auto* g = reinterpret_cast<MetalGraphExec*>(exec);
+    MetalStream* s = unwrap_stream(stream);
+    std::lock_guard<std::mutex> lk(s->mu);
+    if (s->capturing) {
+        s->captured_ops.insert(s->captured_ops.end(), g->ops.begin(), g->ops.end());
+        return 0;
+    }
+    @autoreleasepool {
+        for (const auto& op : g->ops) {
+            if (op.kind == RecordedOp::Kind::Compute) {
+                s->encode_compute_locked(op.pso, op.grid_groups, op.tg_threads, op.args, op.extra_ro, op.tg_mem_bytes);
+            } else if (op.kind == RecordedOp::Kind::BlitCopy) {
+                s->encode_blit_copy_locked(op.dst_buf, op.dst_off, op.src_buf, op.src_off, op.bytes);
+            } else if (op.kind == RecordedOp::Kind::BlitFill) {
+                s->encode_blit_fill_locked(op.dst_buf, op.dst_off, op.fill_val, op.bytes);
+            }
+        }
+    }
+    return 0;
+}
+
+int32_t barbatos_graph_destroy(void* exec) {
+    if (!exec) return 0;
+    delete reinterpret_cast<MetalGraphExec*>(exec);
+    return 0;
+}
+
+int32_t barbatos_cuda_event_create(void** out_event) {
+    if (!out_event) return set_error(-1, "event_create: null out_event");
+    *out_event = reinterpret_cast<void*>(new MetalEvent());
+    return 0;
+}
+
+int32_t barbatos_cuda_event_destroy(void* event) {
+    if (!event) return 0;
+    delete reinterpret_cast<MetalEvent*>(event);
+    return 0;
+}
+
+int32_t barbatos_cuda_event_record(void* event, void* stream) {
+    if (!event) return set_error(-1, "event_record: null event");
+    auto* ev = reinterpret_cast<MetalEvent*>(event);
+    MetalStream* s = unwrap_stream(stream);
+    id<MTLCommandBuffer> cmd = nil;
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        @autoreleasepool {
+            cmd = s->flush_locked();
+        }
+    }
+    std::lock_guard<std::mutex> elk(ev->mu);
+    ev->cmd = cmd;
+    ev->fallback_sec = monotonic_seconds();
+    return 0;
+}
+
+int32_t barbatos_cuda_event_elapsed_ms(float* out_ms, void* start_event, void* end_event) {
+    if (!out_ms || !start_event || !end_event) {
+        return set_error(-1, "event_elapsed_ms: null argument");
+    }
+    auto* s_ev = reinterpret_cast<MetalEvent*>(start_event);
+    auto* e_ev = reinterpret_cast<MetalEvent*>(end_event);
+    auto get_ts = [](MetalEvent* ev) -> double {
+        id<MTLCommandBuffer> cmd = nil;
+        double fb = 0.0;
+        {
+            std::lock_guard<std::mutex> lk(ev->mu);
+            cmd = ev->cmd;
+            fb = ev->fallback_sec;
+        }
+        if (cmd != nil) {
+            [cmd waitUntilCompleted];
+            double gpu_end = cmd.GPUEndTime;
+            if (gpu_end > 0.0) return gpu_end;
+        }
+        return fb;
+    };
+    double t0 = get_ts(s_ev);
+    double t1 = get_ts(e_ev);
+    *out_ms = static_cast<float>((t1 - t0) * 1000.0);
+    return 0;
+}
+
+int32_t barbatos_contrastive_blend_f32(float* dst_logits, const float* early_logits, int32_t n, float alpha, void* stream) {
+    if (n <= 0) return 0;
+    auto& rt = MetalRuntime::instance();
+    BufferSlice sd, se;
+    if (!rt.resolve(dst_logits, &sd) || !rt.resolve(early_logits, &se)) {
+        return set_error(-1, "contrastive_blend_f32: untracked pointer");
+    }
+    return dispatch_kernel(
+        stream,
+        "contrastive_blend_f32_kernel",
+        MTLSizeMake(1, 1, 1),
+        MTLSizeMake(256, 1, 1),
+        {
+            MetalArg::buffer(0, sd),
+            MetalArg::buffer(1, se),
+            MetalArg::value(2, n),
+            MetalArg::value(3, alpha),
+        }
+    );
+}
+
+void barbatos_set_moe_m_tile(int32_t m_tile) {
+    g_moe_m_tile.store(m_tile, std::memory_order_relaxed);
+}
+
+void barbatos_set_qsa_split_k(int32_t split_k) {
+    int32_t clamped = split_k <= 8 ? 8 : (split_k <= 16 ? 16 : 32);
+    g_qsa_split_k.store(clamped, std::memory_order_relaxed);
+}
+
+} // extern "C"
