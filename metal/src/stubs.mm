@@ -1,54 +1,6 @@
 #include "barbatos_metal_internal.h"
 
-// Auto-generated stubs for C ABI functions not yet implemented on Metal.
-// As each module (dense_gemv, moe, qwen4_hc, qwen4_gdn, qwen4_qsa, qwen4_ple)
-// lands, its functions are removed from this file.
-
 extern "C" {
-
-int32_t barbatos_embed_rmsnorm_bf16( const uint16_t* embed_bf16, const float* norm_w, const int32_t* token_ids, float* out_f32, int32_t rows, int32_t n_embd, float eps, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_embed_rmsnorm_bf16: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_rmsnorm_f32( const float* x, const float* w, float* out, int32_t rows, int32_t dim, float eps, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_rmsnorm_f32: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_q8_0_gemm_f32( const void* w_q8_0, const float* x_f32, float* out_f32, int32_t rows, int32_t out_dim, int32_t in_dim, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_q8_0_gemm_f32: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_quantize_q8_1_f32( const float* x_f32, void* x_q8_1, int32_t rows, int32_t in_dim, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_quantize_q8_1_f32: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_q8_0_soa_gemm_preq_f32( const void* w_q8_soa, const void* x_q8_1, float* out_f32, int32_t rows, int32_t out_dim, int32_t in_dim, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_q8_0_soa_gemm_preq_f32: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_q8_0_soa_swiglu_preq_f32( const void* w_gate_soa, const void* w_up_soa, const void* x_q8_1, float* out_f32, int32_t rows, int32_t n_ff, int32_t in_dim, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_q8_0_soa_swiglu_preq_f32: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_q8_0_soa_gemm_q6_preq_f32( const void* w0, float* out0, int32_t d0, const void* w1, float* out1, int32_t d1, const void* w2, float* out2, int32_t d2, const void* w3, float* out3, int32_t d3, const void* w4, float* out4, int32_t d4, const void* w5, float* out5, int32_t d5, const void* x_q8_1, int32_t rows, int32_t in_dim, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_q8_0_soa_gemm_q6_preq_f32: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_q8_0_gemm_preq_f32( const void* w_q8_0, const void* x_q8_1, float* out_f32, int32_t rows, int32_t out_dim, int32_t in_dim, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_q8_0_gemm_preq_f32: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_q8_0_gemm_q4_preq_f32( const void* w0, float* out0, int32_t d0, const void* w1, float* out1, int32_t d1, const void* w2, float* out2, int32_t d2, const void* w3, float* out3, int32_t d3, const void* x_q8_1, int32_t rows, int32_t in_dim, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_q8_0_gemm_q4_preq_f32: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_bf16_gemm_f32( const uint16_t* w_bf16, const float* x_f32, float* out_f32, int32_t rows, int32_t out_dim, int32_t in_dim, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_bf16_gemm_f32: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_f32_gemm_f32( const float* w_f32, const float* x_f32, float* out_f32, int32_t rows, int32_t out_dim, int32_t in_dim, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_f32_gemm_f32: not yet implemented on Metal backend");
-}
 
 int32_t barbatos_attnres_mix( const float* const* state_ptrs_host, int32_t n_states, const float* queries, int32_t n_queries, int32_t rows, int32_t dim, float eps, float* out, int64_t out_stride, void* stream ) {
     return barbatos_metal::set_error(-1, "barbatos_attnres_mix: not yet implemented on Metal backend");
@@ -76,10 +28,6 @@ int32_t barbatos_ctrl_down_bf16( const uint16_t* down0, const uint16_t* down1, c
 
 int32_t barbatos_ctrl_gfb_3x_bf16( const float* dest_base, int32_t dest_is_distinct, const float* msg_base, const float* z_3x, const uint16_t* g0, const uint16_t* f0, const uint16_t* g1, const uint16_t* f1, const uint16_t* g2, const uint16_t* f2, float* out_3x, int32_t rows, int32_t dim, int32_t rank, void* stream ) {
     return barbatos_metal::set_error(-1, "barbatos_ctrl_gfb_3x_bf16: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_rmsnorm_multi_f32( const float* x_base, const float* w0, const float* w1, const float* w2, float* out_base, void* q8_1_out_base, int32_t n_slots, int32_t rows, int32_t dim, float eps, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_rmsnorm_multi_f32: not yet implemented on Metal backend");
 }
 
 int32_t barbatos_attn_prep_and_store( const float* yq, const float* yr, const float* yk, const float* yv, const float* yk_taps, const float* yv_taps, const float* k_conv_w, const float* v_conv_w, const float* q_clip_w, const float* r_clip_w, float* k_ring, float* v_ring, const int32_t* pos, int32_t rows, int32_t is_full, float qk_clip, float rel_clip, float log_floor, float log_alpha, float eps, uint8_t* swa_k_fp8, uint8_t* swa_v_fp8, int32_t swa_cap, uint8_t* fp8_page_pool, const uint32_t* page_ids, int32_t full_visit_idx, float* q_out, float* r_out, void* stream ) {
@@ -138,18 +86,6 @@ int32_t barbatos_residual_compact_page( const uint8_t* fp8_page_pool, uint32_t s
     return barbatos_metal::set_error(-1, "barbatos_residual_compact_page: not yet implemented on Metal backend");
 }
 
-int32_t barbatos_moe_route_sigmoid( const float* logits, const float* bias, int32_t* out_ids, float* out_weights, int32_t rows, int32_t n_expert, int32_t k, float weight_scale, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_moe_route_sigmoid: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_moe_route_softmax( const float* logits, int32_t* out_ids, float* out_weights, int32_t rows, int32_t n_expert, int32_t k, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_moe_route_softmax: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_moe_forward_overlay( const float* x_f32, const int32_t* expert_ids, const float* expert_weights, const uint64_t* expert_ptrs, float* scratch_gu, float* out_f32, void* scratch_q8_1, int32_t rows, int32_t n_embd, int32_t n_ff, int32_t k, int32_t quant_type, float gate_softcap, float up_softcap, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_moe_forward_overlay: not yet implemented on Metal backend");
-}
-
 int32_t barbatos_dflash2_make_mask( const uint16_t* emb_bf16, int32_t mask_id, const float* embed_norm, float eps, float* mask_out, void* stream ) {
     return barbatos_metal::set_error(-1, "barbatos_dflash2_make_mask: not yet implemented on Metal backend");
 }
@@ -200,26 +136,6 @@ int32_t barbatos_dflash2_top16( const float* logits, int32_t n_drafts, int32_t n
 
 int32_t barbatos_dflash2_select( const int32_t* meta_dev, const int32_t* cand, const float* tail_lse, const float* g, const uint16_t* pred, const uint16_t* succ, int32_t batch, int32_t n_drafts, float cap, int32_t* ids_out, float* conf_out, void* stream ) {
     return barbatos_metal::set_error(-1, "barbatos_dflash2_select: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_embed_bf16_f32( const uint16_t* embed_bf16, const int32_t* token_ids, float* out_f32, int32_t rows, int32_t n_embd, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_embed_bf16_f32: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_shared_expert_gate_add_f32( float* out_inout, const float* shexp_out, const float* gate_scalar, int32_t rows, int32_t dim, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_shared_expert_gate_add_f32: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_silu_mul_f32( const float* gate, const float* up, float* out, int32_t n, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_silu_mul_f32: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_topk_logits_f32( const float* logits, int32_t* out_ids, float* out_probs, float* out_entropy, float* out_margin, int32_t rows, int32_t vocab, int32_t k, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_topk_logits_f32: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_platos_key_inject_f32( float* h_inout, const float* peer_proj, const float* gate_logit, int32_t rows, int32_t dim, float g_max, float bias_g, float lambda_div, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_platos_key_inject_f32: not yet implemented on Metal backend");
 }
 
 int32_t barbatos_qwen4_hc_expand_f32( const float* x, float* h_out, int32_t rows, int32_t h_dim, int32_t hc_count, void* stream ) {
@@ -326,14 +242,6 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32( const float* q, const 
     return barbatos_metal::set_error(-1, "barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32: not yet implemented on Metal backend");
 }
 
-int32_t barbatos_moe_route_softmax_zero_1row( const float* logits, int32_t* out_ids, float* out_weights, float* out_zero, int32_t zero_elems, int32_t n_expert, int32_t k, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_moe_route_softmax_zero_1row: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_moe_forward_nvfp4_1row_prezeroed( const float* x_f32, const int32_t* expert_ids, const float* expert_weights, const uint64_t* expert_ptrs, float* scratch_gu, float* out_f32, int32_t n_embd, int32_t n_ff, int32_t k, float gate_softcap, float up_softcap, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_moe_forward_nvfp4_1row_prezeroed: not yet implemented on Metal backend");
-}
-
 int32_t barbatos_qwen4_hc_down_q8_silu_inject_1row_f32( const void* down_q8_soa, const uint16_t* inject_bf16, const void* h_q8, const float* h_norm, float* z_out, float* inj_out, int32_t lowrank, int32_t hc_dim, int32_t hc_count, void* stream ) {
     return barbatos_metal::set_error(-1, "barbatos_qwen4_hc_down_q8_silu_inject_1row_f32: not yet implemented on Metal backend");
 }
@@ -400,14 +308,6 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_dpos_f32( const float* q, const floa
 
 int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_dpos_f32( const float* q, const float* gate, const uint8_t* k_cache, const uint8_t* v_cache, const float* idx_q, const uint8_t* idx_k_blk, void* out_q8, void* split_scratch, int32_t rows, const int32_t* pos_dev, int32_t n_head, int32_t n_head_kv, int32_t budget, void* stream ) {
     return barbatos_metal::set_error(-1, "barbatos_qwen4_qsa_attn_gate_splitk_q8_dpos_f32: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_q8_0_soa_shexp_fused_1row_f32( const void* w_gate_soa, const void* w_up_soa, const void* w_down_soa, const uint16_t* w_gate_inp_bf16, const float* x_f32, float* shexp_h_buf, float* shexp_sig_buf, float* branch_out_inout, int32_t out_dim, int32_t n_ff, int32_t in_dim, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_q8_0_soa_shexp_fused_1row_f32: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_q8_0_soa_shexp_fused_multi_f32( const void* w_gate_soa, const void* w_up_soa, const void* w_down_soa, const uint16_t* w_gate_inp_bf16, const void* x_q8_1, const float* x_f32, void* shexp_h_q8_buf, float* shexp_sig_buf, float* branch_out_inout, int32_t rows, int32_t out_dim, int32_t n_ff, int32_t in_dim, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_q8_0_soa_shexp_fused_multi_f32: not yet implemented on Metal backend");
 }
 
 int32_t barbatos_qwen4_ple_gate_f32( const float* key_normed, const float* query_normed, const float* value, float* gated_out, int32_t rows, int32_t h_dim, int32_t hc_count, void* stream ) {
