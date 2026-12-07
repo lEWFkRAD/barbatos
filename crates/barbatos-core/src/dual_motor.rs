@@ -25,7 +25,9 @@ use crate::coupling::{
     BarycenterCommit, ByteTrieArena, EvoiAction, EvoiConfig, EvoiDecision, EvoiState,
     HandoffPacket, HandoffResponse, PlatosKeyBridge,
 };
-use crate::qwen4_executor::{Qwen4Executor, Qwen4SamplingParams, Qwen4SlotStateGpu, TopKLogitSummary};
+use crate::qwen4_executor::{
+    Qwen4Executor, Qwen4SamplingParams, Qwen4SlotStateGpu, SpecMethod, TopKLogitSummary,
+};
 use crate::qwen4_weights::Qwen4Weights;
 use barbatos_loader::{BasaltContainer, ChatMessage, ChatTemplateOptions, ModelPack, Qwen4Tokenizer};
 
@@ -810,6 +812,19 @@ impl Qwen4PeerRuntime {
         Ok(vram)
     }
 
+    /// The speculative decoding method currently selected on the executor
+    /// (`dflash2` after a drafter attach, unless explicitly overridden).
+    pub fn spec_method(&self) -> SpecMethod {
+        self.exec.lock().spec_method
+    }
+
+    /// Apply an explicit speculative-method selection (see
+    /// `Qwen4Executor::set_spec_method` — hard-fails on MTP until Phase 2
+    /// and on DFlash2 without an attached drafter).
+    pub fn set_spec_method(&self, method: SpecMethod) -> Result<()> {
+        self.exec.lock().set_spec_method(method)
+    }
+
     /// Return `(continuous_batch_steps, continuous_batch_tokens)` executed across multi-lane Qwen4 batches (`B >= 2`).
     pub fn continuous_batch_stats(&self) -> (u64, u64) {
         (
@@ -1005,6 +1020,7 @@ impl Qwen4PeerRuntime {
                         && b_len <= crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_B
                         && allow_batch_spec
                         && min_drafts >= 1
+                        && exec.spec_method == SpecMethod::Dflash2
                         && exec.dflash2.is_some()
                     {
                         exec.speculative_batch_step_sampled(
@@ -1016,6 +1032,7 @@ impl Qwen4PeerRuntime {
                         )
                     } else if b_len == 1
                         && batch_guard.0[0].max_drafts >= 1
+                        && exec.spec_method == SpecMethod::Dflash2
                         && exec.dflash2.is_some()
                         && self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed) <= 1
                         && self.prefilling_turns.load(std::sync::atomic::Ordering::Relaxed) == 0
@@ -2331,6 +2348,7 @@ impl Qwen4PeerRuntime {
                 // Single-lane (`C=1`): DFlash2 Block-8 + Prompt-Lookup works for BOTH greedy AND temp>0
                 // via exact Greedy-Draft + Independent Target-Sample Matching (0 extra CUDA Graphs)!
                 let out = if spec_allowed
+                    && exec.spec_method == SpecMethod::Dflash2
                     && exec.dflash2.is_some()
                     && remaining >= 2
                 {

@@ -30,7 +30,8 @@ pub use qwen4_dflash2::{
 };
 pub use qwen4_executor::{
     compute_ple_row_ids, Qwen4Executor, Qwen4LoopConfig, Qwen4SamplingParams, Qwen4SlotStateGpu,
-    Qwen4SpecStepResult, TopKLogitSummary, QWEN4_MAX_BATCH_DECODE, QWEN4_MAX_EXEC_ROWS,
+    Qwen4SpecStepResult, SpecMethod, TopKLogitSummary, QWEN4_MAX_BATCH_DECODE,
+    QWEN4_MAX_EXEC_ROWS,
 };
 pub use qwen4_loop_v4::{Qwen4LoopAdapterV4, Qwen4LoopV4Meta};
 pub use qwen4_weights::{

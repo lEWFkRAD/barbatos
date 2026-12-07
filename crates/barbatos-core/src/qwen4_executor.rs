@@ -1063,6 +1063,46 @@ impl Qwen4SpecSnapBuf {
     }
 }
 
+/// Speculative decoding method selected for a Qwen4 executor.
+///
+/// Exactly one method may be active at a time (mutual exclusion is the
+/// point of the selector): `Dflash2` is the external 5-layer draft model,
+/// `Mtp` is the model's own NextN/MTP head (runtime lands in Phase 2 —
+/// selecting it currently hard-fails at startup, never silently falls
+/// back), and `None` disables speculative decoding entirely.
+///
+/// When no explicit selection is made, the method is *derived* from the
+/// legacy flags exactly as before this enum existed: attaching a DFlash2
+/// drafter (via `--qwen4-dflash2`, `--load-dflash2`, the profile, or the
+/// `BARBATOS_QWEN4_DFLASH2` env var) selects `Dflash2`; otherwise `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpecMethod {
+    Dflash2,
+    Mtp,
+    #[default]
+    None,
+}
+
+impl SpecMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpecMethod::Dflash2 => "dflash2",
+            SpecMethod::Mtp => "mtp",
+            SpecMethod::None => "none",
+        }
+    }
+
+    /// Parse the canonical CLI/profile spelling (`dflash2` | `mtp` | `none`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "dflash2" => Some(SpecMethod::Dflash2),
+            "mtp" => Some(SpecMethod::Mtp),
+            "none" => Some(SpecMethod::None),
+            _ => None,
+        }
+    }
+}
+
 pub struct Qwen4Executor {
     executor_uid: u64,
     pub weights: Arc<Qwen4Weights>,
@@ -1075,6 +1115,11 @@ pub struct Qwen4Executor {
     pub loop_v4: Option<Arc<Qwen4LoopAdapterV4>>,
     /// Optional native Blackwell GPU Qwen4 DFlash2 Block-8 speculative drafter.
     pub dflash2: Option<Qwen4Dflash2Runtime>,
+    /// Selected speculative decoding method (see `SpecMethod`). Derived on
+    /// drafter attach; an explicit startup selection overrides it via
+    /// `set_spec_method`. All speculative entry points gate on this, so
+    /// `SpecMethod::None` disables speculation even if a drafter is loaded.
+    pub spec_method: SpecMethod,
     /// Lazily allocated per-step GDN/PLE snapshot + batched verify logits scratch.
     spec_snap: Option<Qwen4SpecSnapBuf>,
     /// Multi-lane Batched DFlash2 verify/commit scratch (~95.5 MiB).
@@ -1353,6 +1398,7 @@ impl Qwen4Executor {
             max_passes,
             loop_v4,
             dflash2: None,
+            spec_method: SpecMethod::None,
             spec_snap: None,
             batch_spec: None,
             last_spec_slot_uid: None,
@@ -1387,9 +1433,39 @@ impl Qwen4Executor {
             self.batch_spec = Some(Qwen4BatchSpecBuf::alloc(&self.weights, self.max_passes)?);
         }
         self.dflash2 = Some(rt);
+        // Derived selection: attaching a drafter selects DFlash2, exactly
+        // the pre-selector behavior. An explicit `--spec` selection applied
+        // afterwards via `set_spec_method` wins over this.
+        self.spec_method = SpecMethod::Dflash2;
         self.batch_graphs.clear();
         self.batch_spec_graphs.clear();
         Ok(vram)
+    }
+
+    /// Apply an explicit speculative-method selection (from `--spec` or the
+    /// hardware profile). Hard-fails rather than silently degrading:
+    /// `Mtp` has no runtime until Phase 2, and `Dflash2` requires an
+    /// already-attached drafter.
+    pub fn set_spec_method(&mut self, method: SpecMethod) -> Result<()> {
+        match method {
+            SpecMethod::Mtp => bail!(
+                "--spec mtp: the MTP speculative runtime is not implemented yet (Phase 2); \
+                 refusing to start instead of silently falling back to another method"
+            ),
+            SpecMethod::Dflash2 => {
+                if self.dflash2.is_none() {
+                    bail!(
+                        "--spec dflash2 requires an attached DFlash2 drafter \
+                         (--qwen4-dflash2 <dir> or BARBATOS_QWEN4_DFLASH2)"
+                    );
+                }
+                self.spec_method = SpecMethod::Dflash2;
+            }
+            SpecMethod::None => {
+                self.spec_method = SpecMethod::None;
+            }
+        }
+        Ok(())
     }
 
     /// Attach a loaded Open-Channel `v4` pure-recurrence loop adapter and update `loop_cfg` to match.
@@ -1739,7 +1815,9 @@ impl Qwen4Executor {
             self.last_spec_verify_rows = 0;
         }
         let pos0 = slot.pos;
-        let do_df2 = capture_dflash_taps && self.dflash2.is_some();
+        let do_df2 = capture_dflash_taps
+            && self.spec_method == SpecMethod::Dflash2
+            && self.dflash2.is_some();
         self.forward_chunk_inner(
             Qwen4SlotTarget::Single(slot),
             tokens,
@@ -2121,7 +2199,9 @@ impl Qwen4Executor {
                 Ok(())
             };
 
-        let df2_tap_info: Option<([usize; 5], Qwen4TapMode, bool)> = if capture_dflash_taps {
+        let df2_tap_info: Option<([usize; 5], Qwen4TapMode, bool)> = if capture_dflash_taps
+            && self.spec_method == SpecMethod::Dflash2
+        {
             self.dflash2
                 .as_ref()
                 .map(|df| (df.weights.target_layers, df.tap_mode, df.tap_first_pass))
@@ -4811,7 +4891,8 @@ impl Qwen4Executor {
         let prev_ple_ctx = slot.ple_prev_tokens;
         let max_supported_ctx = QWEN4_QSA_MAX_IDX_BLOCKS * 4;
         let eff_max_ctx = slot.max_ctx.min(max_supported_ctx);
-        let can_spec = self.dflash2.is_some()
+        let can_spec = self.spec_method == SpecMethod::Dflash2
+            && self.dflash2.is_some()
             && self.spec_snap.is_some()
             && max_drafts > 0
             && pos0.checked_add(2).map_or(false, |end| end <= eff_max_ctx)
@@ -5464,7 +5545,9 @@ impl Qwen4Executor {
         // Layer 1 PLE dilated conv1d binds each slot's `ple_conv_hist` GPU pointer directly into the
         // captured CUDA Graph, so `graph_key` MUST include the ordered `slot_uid` tuple (matching
         // `batch_spec_graphs`) to prevent cross-slot Layer 1 state corruption.
-        let do_df2 = self.dflash2.is_some() && b_len <= self.df2_max_batch;
+        let do_df2 = self.spec_method == SpecMethod::Dflash2
+            && self.dflash2.is_some()
+            && b_len <= self.df2_max_batch;
         let graph_key = (
             self.graph_config_key(do_df2),
             slots.iter().map(|s| s.slot_uid).collect::<Vec<u64>>(),
@@ -5647,6 +5730,7 @@ impl Qwen4Executor {
         let k_steps = 1 + n_drafts;
         if b_len < 2
             || b_len > QWEN4_BATCH_SPEC_MAX_B
+            || self.spec_method != SpecMethod::Dflash2
             || self.dflash2.is_none()
             || self.batch_spec.is_none()
         {
@@ -6055,5 +6139,21 @@ impl Qwen4Executor {
         }
 
         Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod spec_method_tests {
+    use super::SpecMethod;
+
+    #[test]
+    fn spec_method_names_round_trip() {
+        for m in [SpecMethod::Dflash2, SpecMethod::Mtp, SpecMethod::None] {
+            assert_eq!(SpecMethod::from_name(m.as_str()), Some(m));
+        }
+        assert_eq!(SpecMethod::from_name("DFLASH2"), Some(SpecMethod::Dflash2));
+        assert_eq!(SpecMethod::from_name(" mtp "), Some(SpecMethod::Mtp));
+        assert_eq!(SpecMethod::from_name("bogus"), None);
+        assert_eq!(SpecMethod::default(), SpecMethod::None);
     }
 }
