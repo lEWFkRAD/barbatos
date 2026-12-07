@@ -812,6 +812,18 @@ impl Qwen4PeerRuntime {
         Ok(vram)
     }
 
+    /// Load and attach the pack's own NextN/MTP head as the speculative
+    /// drafter (Phase 2). Bails if the peer pack carries no complete MTP
+    /// head. Sets the executor's spec method to `Mtp` on success.
+    pub fn attach_mtp(&self) -> Result<u64> {
+        self.exec.lock().attach_mtp()
+    }
+
+    /// Whether the MTP runtime is attached on the executor.
+    pub fn mtp_loaded(&self) -> bool {
+        self.exec.lock().mtp_loaded()
+    }
+
     /// The speculative decoding method currently selected on the executor
     /// (`dflash2` after a drafter attach, unless explicitly overridden).
     pub fn spec_method(&self) -> SpecMethod {

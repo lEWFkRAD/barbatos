@@ -343,19 +343,11 @@ fn resolve_spec_method(
     })
 }
 
-/// Does this pack carry an MTP (NextN) head? Phase 1 probe: presence of
-/// the packed MTP dense tensors in the manifest, or the dedicated
-/// `mtp/experts` section. (The full `MtpGeometry` lands in Phase 2.)
-fn pack_has_mtp_head(pack: &BasaltContainer) -> bool {
-    pack.tensor_meta("mtp.blk.0.attn_q.weight").is_some()
-        || pack.tensor_meta("mtp.fc_embedding.weight").is_some()
-        || pack.tensor_meta("mtp.pre_fc_norm_embedding.weight").is_some()
-        || pack.mtp_expert_layer(0).is_some()
-}
-
 /// Hard startup validation for an explicit/derived MTP selection on a
 /// Qwen4 pack. Never falls back silently: no head → "pack has no MTP
-/// head"; head present → the Phase 2 runtime is still missing.
+/// head"; partial head → "incomplete MTP head" naming the missing
+/// pieces; complete head → Ok (the runtime attach happens after the
+/// main weights load, via `Qwen4Executor::attach_mtp`).
 fn validate_spec_qwen4(
     method: SpecMethod,
     pack: &BasaltContainer,
@@ -371,17 +363,32 @@ fn validate_spec_qwen4(
                      BARBATOS_QWEN4_DFLASH2, or pick --spec dflash2)"
                 );
             }
-            if !pack_has_mtp_head(pack) {
+            let Some(mtp) = pack.mtp_geometry() else {
                 anyhow::bail!(
                     "--spec mtp: pack has no MTP head: {model_label} carries no mtp.* \
                      tensors in its manifest"
                 );
+            };
+            if !mtp.is_complete() {
+                let mut missing = Vec::new();
+                if !mtp.has_fusion {
+                    missing.push("fusion block (mtp.fc_*/mtp.pre_fc_norm_*)");
+                }
+                if !mtp.has_output_hc {
+                    missing.push("output HC block (mtp.output_hc_*)");
+                }
+                if mtp.experts_layers < mtp.n_layers {
+                    missing.push("mtp/experts section for every MTP layer");
+                }
+                anyhow::bail!(
+                    "--spec mtp: {model_label} carries an incomplete MTP head \
+                     ({} layer(s) detected; missing: {}); refusing to start instead \
+                     of silently falling back",
+                    mtp.n_layers,
+                    missing.join(", ")
+                );
             }
-            anyhow::bail!(
-                "--spec mtp: {model_label} carries an MTP head, but the MTP speculative \
-                 runtime is not implemented yet (Phase 2); refusing to start instead of \
-                 silently falling back"
-            );
+            Ok(())
         }
         SpecMethod::Dflash2 => {
             if !dflash2_dir_supplied {
@@ -641,6 +648,13 @@ async fn main() -> Result<()> {
                     );
                     exec.set_loop_v4_adapter(adp)?;
                 }
+                if spec_qwen4 == SpecMethod::Mtp {
+                    let vram = exec.attach_mtp()?;
+                    println!(
+                        "Attached Qwen4 MTP (NextN) head from pack ({:.2} MiB VRAM)",
+                        vram as f64 / (1024.0 * 1024.0)
+                    );
+                }
                 if spec_qwen4 == SpecMethod::Dflash2 {
                     if let Some(ref df_dir) = qwen4_dflash2 {
                         let vram = exec.attach_dflash2(df_dir)?;
@@ -660,8 +674,8 @@ async fn main() -> Result<()> {
                 }
                 // Pin the resolved selection on the executor (also overrides
                 // a BARBATOS_QWEN4_DFLASH2 env auto-attach when `--spec none`
-                // was explicitly selected). MTP was already rejected by
-                // `validate_spec_qwen4` before weights loaded.
+                // was explicitly selected). For MTP, `attach_mtp` above
+                // already pinned it; this re-asserts the same value.
                 exec.set_spec_method(spec_qwen4)?;
                 println!("Speculative method: {}", spec_qwen4.as_str());
                 if let Some(p) = loop_passes {
@@ -1190,6 +1204,13 @@ async fn main() -> Result<()> {
                         vram as f64 / (1024.0 * 1024.0)
                     );
                 }
+                if spec_qwen4 == SpecMethod::Mtp {
+                    let vram = qwen4.attach_mtp()?;
+                    println!(
+                        "Qwen4 MTP (NextN) head loaded from pack ({:.2} MiB VRAM)",
+                        vram as f64 / (1024.0 * 1024.0)
+                    );
+                }
                 if spec_qwen4 == SpecMethod::Dflash2 {
                     if let Some(df_dir) = qwen4_dflash2 {
                         let vram = qwen4.attach_dflash2_dir(&df_dir)?;
@@ -1201,8 +1222,7 @@ async fn main() -> Result<()> {
                     }
                 }
                 // Pin the resolved selection (overrides an env auto-attach
-                // when `--spec none` was explicitly selected). MTP was
-                // already rejected by `validate_spec_qwen4`.
+                // when `--spec none` was explicitly selected).
                 qwen4.set_spec_method(spec_qwen4)?;
                 println!(
                     "Speculative method: {} (standalone Qwen4)",
@@ -1310,6 +1330,13 @@ async fn main() -> Result<()> {
                     println!(
                         "Open-Channel v4 Qwen4 Loop Adapter loaded from {} ({:.2} MiB VRAM)",
                         adp_dir.display(),
+                        vram as f64 / (1024.0 * 1024.0)
+                    );
+                }
+                if spec_qwen4 == SpecMethod::Mtp {
+                    let vram = peer.attach_mtp()?;
+                    println!(
+                        "Qwen4 MTP (NextN) head loaded from pack ({:.2} MiB VRAM)",
                         vram as f64 / (1024.0 * 1024.0)
                     );
                 }
