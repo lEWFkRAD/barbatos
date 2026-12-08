@@ -1349,7 +1349,7 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
             if is_denied_sensitive_path_in_cwd(target, cwd) {
                 return None;
             }
-            let max_read = 160usize;
+            let max_read = 320usize;
             match bin {
                 "wc" => wrap("fs_inspect", json!({ "op": "stat", "path": target })),
                 "head" => {
@@ -1407,7 +1407,7 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
             if target.starts_with('-') || is_denied_sensitive_path_in_cwd(target, cwd) {
                 return None;
             }
-            let clamped_end = end_line.min(start_line.saturating_add(159));
+            let clamped_end = end_line.min(start_line.saturating_add(319));
             wrap(
                 "fs_inspect",
                 json!({

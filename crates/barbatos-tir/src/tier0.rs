@@ -34,7 +34,7 @@ fn python_calc_semaphore() -> &'static Arc<Semaphore> {
 pub const DEFAULT_PYTHON_CALC_TIMEOUT: Duration = Duration::from_millis(2500);
 
 /// Default maximum characters returned from a Tier-0 tool call.
-pub const DEFAULT_TIER0_MAX_OUTPUT_CHARS: usize = 2048;
+pub const DEFAULT_TIER0_MAX_OUTPUT_CHARS: usize = 8192;
 
 /// Prompt context metadata returned by `ctx_info()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

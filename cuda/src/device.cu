@@ -236,7 +236,8 @@ __global__ void apply_penalties_f32_kernel(
     const float fp = d.frequency_penalty;
     const float rp = d.repetition_penalty;
     const bool has_rp = (rp > 0.0f && fabsf(rp - 1.0f) > 1e-6f);
-    if (pp == 0.0f && fp == 0.0f && !has_rp) return;
+    const bool has_bans = (d._pad0 != 0);
+    if (pp == 0.0f && fp == 0.0f && !has_rp && !has_bans) return;
 
     float* row = logits + (size_t)r * vocab;
     const int off = d.entry_offset;
@@ -244,7 +245,9 @@ __global__ void apply_penalties_f32_kernel(
         const int32_t tok = token_ids[off + i];
         if ((uint32_t)tok < (uint32_t)vocab) {
             const uint16_t cnt = token_counts[off + i];
-            if (cnt > 0) {
+            if (cnt == 0xFFFFu) {
+                row[tok] = -1e30f;
+            } else if (cnt > 0) {
                 float v = row[tok];
                 if (has_rp) {
                     v = (v > 0.0f) ? (v / rp) : (v * rp);
