@@ -160,6 +160,73 @@ pub struct Dflash2Geometry {
     pub target_layers: Vec<usize>,
 }
 
+/// Presence/geometry of a model's NextN/MTP head, derived purely from the
+/// pack's tensor manifest (no file I/O, no GPU). A pack "has an MTP head"
+/// iff at least one `mtp.blk.{l}.*` layer is present; the fusion block
+/// (`mtp.fc_*` + `mtp.pre_fc_norm_*`) and the output HC block
+/// (`mtp.output_hc_*`) are reported separately so callers can distinguish a
+/// complete head from a partial/corrupt one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MtpGeometry {
+    /// Number of consecutive MTP layers starting at `mtp.blk.0` (1 for Qwen4).
+    pub n_layers: usize,
+    /// Both fusion projections and both pre-FC norms are present.
+    pub has_fusion: bool,
+    /// The full `mtp.output_hc_{norm,down,up}` trio is present.
+    pub has_output_hc: bool,
+    /// Number of layers present in the pack's `mtp/experts` section.
+    pub experts_layers: usize,
+}
+
+impl MtpGeometry {
+    /// A head is complete (loadable) only when every piece the runtime
+    /// needs is present: layer(s), fusion block, output HC, and routed
+    /// experts for every layer.
+    pub fn is_complete(&self) -> bool {
+        self.n_layers > 0
+            && self.has_fusion
+            && self.has_output_hc
+            && self.experts_layers >= self.n_layers
+    }
+}
+
+/// Detect MTP geometry from a set of tensor names plus the number of
+/// `mtp/experts` layers. Pure function — unit-testable without a pack file.
+pub fn detect_mtp_geometry<'a>(
+    tensor_names: impl Iterator<Item = &'a str>,
+    mtp_expert_layers: usize,
+) -> Option<MtpGeometry> {
+    let names: std::collections::BTreeSet<&str> = tensor_names.collect();
+    let mut n_layers = 0usize;
+    while names.contains(format!("mtp.blk.{n_layers}.attn_q.weight").as_str()) {
+        n_layers += 1;
+    }
+    if n_layers == 0 {
+        return None;
+    }
+    let has_fusion = [
+        "mtp.fc_embedding.weight",
+        "mtp.fc_hidden.weight",
+        "mtp.pre_fc_norm_embedding.weight",
+        "mtp.pre_fc_norm_hidden.weight",
+    ]
+    .iter()
+    .all(|n| names.contains(n));
+    let has_output_hc = [
+        "mtp.output_hc_norm.weight",
+        "mtp.output_hc_down.weight",
+        "mtp.output_hc_up.weight",
+    ]
+    .iter()
+    .all(|n| names.contains(n));
+    Some(MtpGeometry {
+        n_layers,
+        has_fusion,
+        has_output_hc,
+        experts_layers: mtp_expert_layers,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TensorSpec {
     pub name: String,
@@ -347,6 +414,10 @@ pub trait ModelPack: Send + Sync {
         None
     }
     fn dflash2_geometry(&self) -> Option<&Dflash2Geometry>;
+    /// MTP/NextN head geometry, when the pack carries one (default: none).
+    fn mtp_geometry(&self) -> Option<MtpGeometry> {
+        None
+    }
     fn tensor_meta(&self, name: &str) -> Option<&TensorSpec>;
     fn expert_layer(&self, layer: usize) -> Option<&ExpertLayerSpec>;
     fn read_tensor_into(&self, name: &str, dst: &mut [u8]) -> Result<()>;
@@ -356,4 +427,71 @@ pub trait ModelPack: Send + Sync {
         anyhow::bail!("PLE n-gram table not present in this pack")
     }
     fn tokenizer_assets(&self) -> Result<TokenizerAssets>;
+}
+
+#[cfg(test)]
+mod mtp_geometry_tests {
+    use super::detect_mtp_geometry;
+
+    fn full_head_names() -> Vec<String> {
+        vec![
+            "mtp.fc_embedding.weight".to_string(),
+            "mtp.fc_hidden.weight".to_string(),
+            "mtp.pre_fc_norm_embedding.weight".to_string(),
+            "mtp.pre_fc_norm_hidden.weight".to_string(),
+            "mtp.output_hc_norm.weight".to_string(),
+            "mtp.output_hc_down.weight".to_string(),
+            "mtp.output_hc_up.weight".to_string(),
+            "mtp.blk.0.attn_q.weight".to_string(),
+            "blk.0.attn_q.weight".to_string(),
+            "token_embd.weight".to_string(),
+        ]
+    }
+
+    #[test]
+    fn detects_complete_single_layer_head() {
+        let names = full_head_names();
+        let g = detect_mtp_geometry(names.iter().map(|s| s.as_str()), 1)
+            .expect("head must be detected");
+        assert_eq!(g.n_layers, 1);
+        assert!(g.has_fusion);
+        assert!(g.has_output_hc);
+        assert_eq!(g.experts_layers, 1);
+        assert!(g.is_complete());
+    }
+
+    #[test]
+    fn no_mtp_tensors_means_no_head() {
+        let names = ["blk.0.attn_q.weight", "token_embd.weight"];
+        assert!(detect_mtp_geometry(names.iter().copied(), 0).is_none());
+    }
+
+    #[test]
+    fn partial_head_is_detected_but_incomplete() {
+        // Layer present, fusion/output_hc/experts missing.
+        let names = ["mtp.blk.0.attn_q.weight"];
+        let g = detect_mtp_geometry(names.iter().copied(), 0).expect("detected");
+        assert_eq!(g.n_layers, 1);
+        assert!(!g.has_fusion);
+        assert!(!g.has_output_hc);
+        assert!(!g.is_complete());
+    }
+
+    #[test]
+    fn missing_experts_marks_head_incomplete() {
+        let names = full_head_names();
+        let g = detect_mtp_geometry(names.iter().map(|s| s.as_str()), 0)
+            .expect("head must be detected");
+        assert!(g.has_fusion);
+        assert!(g.has_output_hc);
+        assert_eq!(g.experts_layers, 0);
+        assert!(!g.is_complete());
+    }
+
+    #[test]
+    fn non_consecutive_layers_do_not_count() {
+        // mtp.blk.1 without mtp.blk.0 is not a usable head.
+        let names = ["mtp.blk.1.attn_q.weight"];
+        assert!(detect_mtp_geometry(names.iter().copied(), 1).is_none());
+    }
 }
