@@ -1,0 +1,133 @@
+{
+  "captured_from": "http://127.0.0.1:8012",
+  "config": "live production :8012, standalone Qwen4, DFlash2 ON (--load-dflash2 + --qwen4-dflash2), greedy temperature=0",
+  "status_before": {
+    "engine": "barbatos",
+    "loaded": true,
+    "model": "qwen4-35b-a3b",
+    "models": 1,
+    "ok": true,
+    "status": "ok"
+  },
+  "models": {
+    "data": [
+      {
+        "chat_lanes": 12,
+        "created": 1796667088,
+        "id": "qwen4-35b-a3b",
+        "loop_passes": 1,
+        "max_model_len": 327680,
+        "object": "model",
+        "owned_by": "barbatos-qwen4",
+        "pack_name": "Qwen4-35B-A3B-Obliterated-NVFP4-q8coda"
+      }
+    ],
+    "object": "list"
+  },
+  "results": [
+    {
+      "id": "01-short-factual",
+      "prompt": "What is the capital of Australia, and what is it known for? Answer in two sentences.",
+      "max_tokens": 128,
+      "elapsed_s": 1.364,
+      "finish_reason": "stop",
+      "content": "\n\nThe capital of Australia is Canberra. It is known for being a planned city that serves as the nation's political and cultural hub, housing landmarks such as Parliament House, the Australian War Memorial, and the National Gallery of Australia.",
+      "reasoning_content": "The user is asking for the capital of Australia and what it is known for, in two sentences.\n\nThe capital of Australia is Canberra. It is known for being a planned city, having Parliament House, and being a cultural hub with institutions like the Australian War Memorial and the National Gallery.\n\nLet me craft two sentences.\n",
+      "usage": {
+        "barbatos_decode_tps": 91.13158041464204,
+        "barbatos_kv_folds": 0,
+        "barbatos_kv_rollbacks": 0,
+        "barbatos_loop_mode": "qwen4-base-t1",
+        "barbatos_loop_passes": 1,
+        "barbatos_overlay_id": 0,
+        "barbatos_tir_hops": 0,
+        "completion_tokens": 113,
+        "prompt_tokens": 380,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "total_tokens": 493
+      }
+    },
+    {
+      "id": "02-code",
+      "prompt": "Write a Python function that returns the n-th Fibonacci number using memoization, with a brief docstring. Output only the code.",
+      "max_tokens": 384,
+      "elapsed_s": 4.699,
+      "finish_reason": "length",
+      "content": "",
+      "reasoning_content": "Thinking Process:\nThe user wants a Python function that returns the n-th Fibonacci number using memoization, with a concise docstring. Output only the code.\n\nLet me try writing it:\n\n```python\ndef fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    memo = {}\n\n    def fib(k):\n        if k in memo:\n            return memo[k]\n        if k < 2:\n            return k\n        memo[k] = fib(k - 1) + fib(k - 2)\n        return memo[k]\n\n    return fib(n)\n```\n\nThe user said \"output only the code.\" So I should output only the code block, with no extra commentary. Let me keep it concise.\n\nShould I use functools.lru_cache? That's also memoization. But a manual memo dict is fine too. Either works. The instruction is: \"Write a Python function that returns the n-th Fibonacci number using memoization, with a concise docstring. Output only the code.\"\n\nI'll output only the code. Maybe I should include a docstring inside the function. Let me output just the code block.\n\nLet me make it clean:\n\n```python\ndef fibonacci(n: int) -> int:\n    \"\"\"Return the n-th Fibonacci number using memoization.\"\"\"\n    memo = {0: 0, 1: 1}\n\n    def fib(k: int) -> int:\n        if k not in memo:\n            memo[k] = fib(k - 1) + fib(k - 2)\n        return memo[k]\n\n    return fib(n)\n```\n\nThis is good. Output only the code. No extra text. The system says \"output only the code.\" So I'll provide just the code block.\n\nShould I verify with a tool",
+      "usage": {
+        "barbatos_decode_tps": 91.99540843154406,
+        "barbatos_kv_folds": 0,
+        "barbatos_kv_rollbacks": 0,
+        "barbatos_loop_mode": "qwen4-base-t1",
+        "barbatos_loop_passes": 1,
+        "barbatos_overlay_id": 0,
+        "barbatos_tir_hops": 0,
+        "completion_tokens": 384,
+        "prompt_tokens": 387,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "total_tokens": 771
+      }
+    },
+    {
+      "id": "03-reasoning",
+      "prompt": "A train leaves station A at 60 km/h. Another train leaves station B, 300 km away, at 90 km/h heading toward A, 30 minutes later. At what distance from A do they meet? Show your reasoning step by step, then give the final answer.",
+      "max_tokens": 768,
+      "elapsed_s": 7.158,
+      "finish_reason": "length",
+      "content": "",
+      "reasoning_content": "Here's a thinking process that leads to the solution:\n\n1.  **Understand the Goal:** The objective is to find the distance from station A where two trains meet.\n\n2.  **Identify the Given Information:**\n    *   Distance between station A and station B ($D$) = 300 km.\n    *   Train 1 (from A) speed ($v_1$) = 60 km/h.\n    *   Train 2 (from B) speed ($v_2$) = 90 km/h.\n    *   Train 1 leaves A at time $t = 0$.\n    *   Train 2 leaves B at $t = 30$ minutes = 0.5 hours later.\n    *   They are heading toward each other.\n\n3.  **Step-by-Step Reasoning:**\n\n    *   *Step 1: Analyze the head start.*\n        Train 1 travels alone for 30 minutes (0.5 hours) before Train 2 starts.\n        Distance covered by Train 1 during this head start = $v_1 \\times 0.5$ hours.\n        Distance = $60 \\times 0.5 = 30$ km.\n\n    *   *Step 2: Determine the remaining distance.*\n        Total distance = 300 km.\n        Remaining distance when Train 2 starts = $300 - 30 = 270$ km.\n\n    *   *Step 3: Calculate the relative speed.*\n        Since both trains are now moving toward each other, their speeds add up.\n        Relative speed = $v_1 + v_2 = 60 + 90 = 150$ km/h.\n\n    *   *Step 4: Calculate the time taken to meet after Train 2 starts.*\n        Time = Distance / Relative speed.\n        Time = $270 / 150$.\n        Let's simplify: $270 / 150 = 27 / 15 = 9 / 5 = 1.8$ hours.\n\n    *   *Step 5: Calculate the total distance traveled by Train 1.*\n        The question asks for the distance from station A. Since Train 1 started at A, this is simply the total distance Train 1 has traveled when they meet.\n        Total time Train 1 has traveled = Head start time + Time after Train 2 starts.\n        Total time = $0.5 + 1.8 = 2.3$ hours.\n        Distance from A = $v_1 \\times \\text{Total time} = 60 \\times 2.3$.\n        $60 \\times 2 = 120$.\n        $60 \\times 0.3 = 18$.\n        $120 + 18 = 138$ km.\n\n    *   *Alternative Step 5: Calculate using Train 2's distance.*\n        Distance traveled by Train 2 = $v_2 \\times \\text{Time after Train 2 starts} = 90 \\times 1.8$.\n        $90 \\times 1 = 90$.\n        $90 \\times 0.8 = 72$.\n        $90 + 72 = 162$ km.\n        Distance from A = Total distance - Distance traveled by Train 2.\n        Distance from A = $300 - 1",
+      "usage": {
+        "barbatos_decode_tps": 109.49053195808149,
+        "barbatos_kv_folds": 0,
+        "barbatos_kv_rollbacks": 0,
+        "barbatos_loop_mode": "qwen4-base-t1",
+        "barbatos_loop_passes": 1,
+        "barbatos_overlay_id": 0,
+        "barbatos_tir_hops": 0,
+        "completion_tokens": 768,
+        "prompt_tokens": 424,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "total_tokens": 1192
+      }
+    },
+    {
+      "id": "04-long-form",
+      "prompt": "Write a short essay (about 400 words) on why speculative decoding speeds up large language model inference without changing its output distribution.",
+      "max_tokens": 1024,
+      "elapsed_s": 8.15,
+      "finish_reason": "stop",
+      "content": "\n\n## Why Speculative Decoding Accelerates LLM Inference Without Altering Its Output\n\nStandard autoregressive decoding in large language models is painfully sequential: generating *N* tokens requires *N* separate forward passes through the model. Each pass is bottlenecked not by computation but by memory bandwidth \u2014 the model must load its billions of parameters from VRAM just to produce a single token. This leaves most of the GPU's compute capacity idle. Speculative decoding exploits this idle capacity to achieve a genuine speedup, and remarkably, it does so without altering the model's output distribution in any way.\n\nThe technique pairs a large \"target\" model with a small, fast \"draft\" model. The draft model autoregressively generates a short sequence of candidate tokens \u2014 say, *k* tokens \u2014 at minimal cost. The target model then evaluates all *k* candidates in a single parallel forward pass, producing a probability distribution at each position. This parallel verification is the source of the speedup: because the target model's weights are loaded into memory once regardless, evaluating multiple positions simultaneously is nearly as cheap as evaluating one.\n\nThe critical question is how the method preserves the exact output distribution. Na\u00efvely accepting or rejecting draft tokens would introduce bias. Instead, speculative decoding employs a **rejection sampling** scheme rooted in a classic result from statistics. At each position, the draft token is accepted with probability min(1, *p*(*x*) / *q*(*x*)), where *p* is the target model's probability and *q* is the draft model's probability for that token. If the token is rejected, a correction token is sampled from the residual distribution max(0, *p*(*x*) \u2212 *q*(*x*)), normalized. This procedure is mathematically equivalent to sampling directly from *p*, a fact provable by showing that the acceptance-and-correction process reproduces the target distribution exactly at every step.\n\nThe result is elegant: the expected number of tokens accepted per verification pass depends on how well the draft model approximates the target, but the *distribution* of the final output is identical to pure autoregressive decoding from the target model alone. In practice, speedups of 2\u20133\u00d7 are common when the draft model is a reasonable approximation.\n\nSpeculative decoding thus transforms a fundamentally sequential, memory-bound problem into a partially parallel one, all while preserving the model's behavior with mathematical precision. It is a rare instance where an inference optimization is not merely an approximation but a provably exact acceleration.",
+      "reasoning_content": "The user wants a short essay (~400 words) on why speculative decoding speeds up LLM inference without changing the output distribution. Let me think about the key points:\n\n1. Standard autoregressive decoding: one token at a time, each requiring a full forward pass through the large model. This is memory-bandwidth bound, not compute bound.\n\n2. Speculative decoding: use a small draft model to propose multiple tokens, then the large model verifies them in parallel in a single forward pass.\n\n3. The key insight for distribution preservation: the verification step uses a rejection sampling scheme that exactly matches the target distribution. If a proposed token is accepted, it's kept; if rejected, a correction is applied by sampling from the residual distribution (target distribution minus draft distribution, normalized). This is the \"speculative sampling\" algorithm from the original paper (Leviathan et al., 2023; Chen et al., 2023).\n\n4. Why it speeds things up: the large model processes multiple tokens in parallel (verification is parallelizable), and since inference is memory-bandwidth bound, the extra compute of verification is \"free\" \u2014 you're loading the model weights once regardless.\n\nLet me write this up clearly in about 400 words.\n",
+      "usage": {
+        "barbatos_decode_tps": 97.68271960086939,
+        "barbatos_kv_folds": 0,
+        "barbatos_kv_rollbacks": 0,
+        "barbatos_loop_mode": "qwen4-base-t1",
+        "barbatos_loop_passes": 1,
+        "barbatos_overlay_id": 0,
+        "barbatos_tir_hops": 0,
+        "completion_tokens": 783,
+        "prompt_tokens": 389,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "total_tokens": 1172
+      }
+    }
+  ],
+  "status_after": {
+    "engine": "barbatos",
+    "loaded": true,
+    "model": "qwen4-35b-a3b",
+    "models": 1,
+    "ok": true,
+    "status": "ok"
+  }
+}

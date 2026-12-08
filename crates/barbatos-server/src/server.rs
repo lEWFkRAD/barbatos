@@ -681,6 +681,13 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
     } else {
         0.0
     };
+    let mtp = p.mtp_stats();
+    let (mtp_steps, mtp_acc) = mtp.unwrap_or((0, 0));
+    let mtp_al = if mtp_steps > 0 {
+        ((mtp_acc as f64 / mtp_steps as f64) * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
     let (cb_steps, cb_toks) = p.continuous_batch_stats();
     json!({
         "enabled": true,
@@ -698,12 +705,17 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
         "qwen4_graph_replays": reps,
         "qwen4_continuous_batch_steps": cb_steps,
         "qwen4_continuous_batch_tokens": cb_toks,
+        "spec_method": p.spec_method().as_str(),
         "qwen4_dflash2_loaded": df2.is_some(),
         "qwen4_dflash2_steps": df_steps,
         "qwen4_dflash2_accepted_tokens": df_acc,
         "qwen4_dflash2_mean_accept_len": df_al,
         "qwen4_dflash2_graph_captures": df_caps,
         "qwen4_dflash2_graph_replays": df_reps,
+        "qwen4_mtp_loaded": mtp.is_some(),
+        "qwen4_mtp_steps": mtp_steps,
+        "qwen4_mtp_accepted_tokens": mtp_acc,
+        "qwen4_mtp_mean_accept_len": mtp_al,
         "platos_key_loaded": p.platos_key_loaded(),
     })
 }
@@ -787,7 +799,9 @@ async fn status(
                     "standalone_qwen4": true,
                     "model_sha256": q.qwen4.pack_sha256,
                     "bg_max_temp_c": bg_max_temp_c(),
+                    "spec_method": q.qwen4.spec_method().as_str(),
                     "dflash2_loaded": q.qwen4.dflash2_stats().is_some(),
+                    "mtp_loaded": q.qwen4.mtp_loaded(),
                     "tir_worker_configured": q.qwen4.tir_worker_configured(),
                     "dual_motor": q_json,
                     "perf": {
@@ -855,6 +869,7 @@ async fn status(
                     "default_loop_mode": "exact",
                     "kv_compaction": if engine.auto_residual_compact { "res2" } else { "fp8" },
                     "bg_max_temp_c": bg_max_temp_c(),
+                    "spec_method": if engine.dflash2_loaded() { "dflash2" } else { "none" },
                     "dflash2_loaded": engine.dflash2_loaded(),
                     "tir_worker_configured": engine.worker_client.is_some(),
                     "dual_motor": dual_motor_json,
