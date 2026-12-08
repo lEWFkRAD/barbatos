@@ -103,12 +103,11 @@ pub struct RuntimeConfig {
     #[serde(default)]
     pub moe_m_tile: Option<u32>,
     #[serde(default)]
+    pub moe_expert_budget_gib: Option<f64>,
+    #[serde(default)]
     pub tir_enabled: Option<bool>,
     #[serde(default)]
     pub nvme_kv_slab: Option<bool>,
-    /// Expert residency budget in GiB (how much of the expert slab stays in VRAM vs streams from host/NVMe).
-    #[serde(default)]
-    pub expert_budget_gib: Option<f64>,
     #[serde(default)]
     pub extra_env: BTreeMap<String, String>,
 }
@@ -357,6 +356,23 @@ impl HardwareProfile {
             }
         }
 
+        if let Some(b) = rc.moe_expert_budget_gib {
+            if !b.is_finite() || b <= 0.0 {
+                bail!(
+                    "invalid runtime_config.moe_expert_budget_gib={} (must be finite and > 0)",
+                    b
+                );
+            }
+            if b > self.safety_envelope.estimated_vram_gib {
+                bail!(
+                    "invalid runtime_config.moe_expert_budget_gib={} exceeds \
+                     security_envelope.estimated_vram_gib={}",
+                    b,
+                    self.safety_envelope.estimated_vram_gib
+                );
+            }
+        }
+
         if !(32..=4096).contains(&rc.prefill_chunk_rows) {
             bail!(
                 "invalid runtime_config.prefill_chunk_rows={} (allowed: 32..=4096)",
@@ -391,15 +407,6 @@ impl HardwareProfile {
             }
         }
 
-        if let Some(budget) = rc.expert_budget_gib {
-            if !(0.0..=512.0).contains(&budget) {
-                bail!(
-                    "invalid runtime_config.expert_budget_gib={} (allowed: 0.0..=512.0)",
-                    budget
-                );
-            }
-        }
-
         Ok(())
     }
 
@@ -422,6 +429,9 @@ impl HardwareProfile {
         if let Some(m_tile) = rc.moe_m_tile {
             entries.push(("BARBATOS_MOE_M_TILE".into(), m_tile.to_string()));
         }
+        if let Some(b) = rc.moe_expert_budget_gib {
+            entries.push(("BARBATOS_MOE_EXPERT_BUDGET_GIB".into(), b.to_string()));
+        }
         if let Some(conf) = rc.dflash2_draft_conf {
             entries.push(("BARBATOS_DF2_DRAFT_CONF".into(), conf.to_string()));
         }
@@ -435,12 +445,6 @@ impl HardwareProfile {
             entries.push((
                 "BARBATOS_QWEN4_TIR".into(),
                 if tir { "1" } else { "0" }.into(),
-            ));
-        }
-        if let Some(budget) = rc.expert_budget_gib {
-            entries.push((
-                "BARBATOS_QWEN4_EXPERT_BUDGET_GIB".into(),
-                budget.to_string(),
             ));
         }
         if !rc.cuda_graphs {
@@ -628,5 +632,104 @@ mod tests {
                 None => std::env::remove_var(k),
             }
         }
+    }
+
+    #[test]
+    fn expert_budget_env_emission() {
+        let path = priors_path();
+        let base = HardwareProfile::load(
+            path.to_str().unwrap(),
+            Some("sm120-rtxpro6000-96g-twin-reactor-v1"),
+        )
+        .unwrap();
+
+        let mut with_budget = base.clone();
+        with_budget.provenance.profile_sha256 = None;
+        with_budget.runtime_config.moe_expert_budget_gib = Some(6.5);
+        let entries = with_budget.env_defaults();
+        assert!(
+            entries.contains(&(
+                "BARBATOS_MOE_EXPERT_BUDGET_GIB".to_string(),
+                "6.5".to_string()
+            )),
+            "expected BARBATOS_MOE_EXPERT_BUDGET_GIB=6.5 in env defaults: {entries:?}"
+        );
+
+        let mut without_budget = base;
+        without_budget.provenance.profile_sha256 = None;
+        assert!(
+            !without_budget
+                .env_defaults()
+                .iter()
+                .any(|(k, _)| k == "BARBATOS_MOE_EXPERT_BUDGET_GIB"),
+            "None budget must not emit BARBATOS_MOE_EXPERT_BUDGET_GIB"
+        );
+    }
+
+    #[test]
+    fn expert_budget_validation() {
+        let path = priors_path();
+        let base = HardwareProfile::load(
+            path.to_str().unwrap(),
+            Some("sm120-rtxpro6000-96g-twin-reactor-v1"),
+        )
+        .unwrap();
+
+        for bad in [Some(0.0), Some(-1.0), Some(f64::INFINITY)] {
+            let mut p = base.clone();
+            p.provenance.profile_sha256 = None;
+            p.runtime_config.moe_expert_budget_gib = bad;
+            let err = p.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("moe_expert_budget_gib"),
+                "expected budget validation failure for {bad:?}: {err}"
+            );
+        }
+
+        let vram = base.safety_envelope.estimated_vram_gib;
+        let mut over = base.clone();
+        over.provenance.profile_sha256 = None;
+        over.runtime_config.moe_expert_budget_gib = Some(vram + 1.0);
+        let err = over.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds"),
+            "expected VRAM-envelope overflow rejection: {err}"
+        );
+
+        let mut ok = base;
+        ok.provenance.profile_sha256 = None;
+        ok.runtime_config.moe_expert_budget_gib = Some(6.5);
+        ok.validate()
+            .expect("budget within envelope and pin cleared must validate");
+    }
+
+    #[test]
+    fn expert_budget_pin_coverage() {
+        let path = priors_path();
+        let text = std::fs::read_to_string(&path).expect("initial-priors.v1.json must exist");
+        let root: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let entry = root["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["profile_id"].as_str() == Some("sm86-rtx3050-6g-bonsai-v1"))
+            .cloned()
+            .expect("sm86-rtx3050-6g-bonsai-v1 must exist in initial-priors.v1.json");
+
+        let mut tampered = entry;
+        tampered["runtime_config"]["moe_expert_budget_gib"] = serde_json::json!(1.5);
+        let tampered_text = serde_json::to_string(&tampered).unwrap();
+
+        let loaded = HardwareProfile::from_json_str(&tampered_text, None)
+            .expect("standalone profile with expert-budget field must parse");
+        assert_eq!(loaded.runtime_config.moe_expert_budget_gib, Some(1.5));
+
+        // The recorded pin was computed without the new field; because runtime_config is inside
+        // the canonical SHA core, adding the field must invalidate the pin.
+        let err = loaded.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("SHA-256 mismatch"),
+            "expected SHA-256 mismatch proving pin coverage of the new field: {err}"
+        );
     }
 }
