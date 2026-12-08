@@ -54,13 +54,26 @@ __device__ __forceinline__ void store_attn_head_out(
     }
 }
 
+// cvt.rn.f16x2.e4m3x2 requires sm_89+ (Ada). Below that, fall back to NVIDIA's arch-gated
+// <cuda_fp8.h> intrinsic, which performs a bit-exact software conversion (e4m3->f16 is an
+// exact widening; the header handles the NaN encoding). Same pattern as barbatos_pdl.cuh.
+__device__ __forceinline__ __half2 fp8x2_e4m3_to_half2_arch(uint16_t raw2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t out;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(raw2));
+    return *reinterpret_cast<const __half2*>(&out);
+#else
+    const __half2_raw r = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)raw2, __NV_E4M3);
+    return *reinterpret_cast<const __half2*>(&r);
+#endif
+}
+
 __device__ __forceinline__ float4 load_fp8x4_f32(const uint8_t* ptr) {
     const uint32_t u = *reinterpret_cast<const uint32_t*>(ptr);
-    uint32_t r0, r1;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r0) : "h"((uint16_t)(u & 0xFFFFu)));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r1) : "h"((uint16_t)(u >> 16)));
-    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&r0));
-    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&r1));
+    const __half2 h0 = fp8x2_e4m3_to_half2_arch((uint16_t)(u & 0xFFFFu));
+    const __half2 h1 = fp8x2_e4m3_to_half2_arch((uint16_t)(u >> 16));
+    const float2 f0 = __half22float2(h0);
+    const float2 f1 = __half22float2(h1);
     return make_float4(f0.x, f0.y, f1.x, f1.y);
 }
 

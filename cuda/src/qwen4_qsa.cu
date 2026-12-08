@@ -51,10 +51,22 @@ __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
     return (float)v;
 }
 
+// Software fallback for targets below sm_89 (e.g. sm_86 Ampere): the hardware
+// instruction cvt.rn.f16x2.e4m3x2 requires sm_89+. NVIDIA's __nv_cvt_fp8x2_to_halfraw2
+// (cuda_fp8.h) decomposes into scalar software conversion below sm_89.
+__device__ __forceinline__ __half2 fp8x2_e4m3_to_half2_sw(uint16_t raw2) {
+    const __half2_raw r = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)raw2, __NV_E4M3);
+    return *reinterpret_cast<const __half2*>(&r);
+}
+
 __device__ __forceinline__ __half2 fp8x2_e4m3_to_half2(uint16_t raw2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     uint32_t out;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(raw2));
     return *reinterpret_cast<const __half2*>(&out);
+#else
+    return fp8x2_e4m3_to_half2_sw(raw2);
+#endif
 }
 
 __device__ __forceinline__ void qsa_rope_sincos(
