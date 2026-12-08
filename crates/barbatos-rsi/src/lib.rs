@@ -7,11 +7,17 @@
 
 pub mod bundle;
 pub mod quant;
+pub mod qwen4;
 pub mod registry;
 
 pub use bundle::{
     DeltaBundle, DeltaManifest, ExpertFormat, ExpertPatch, ManifestPatchEntry, BARBATOS_RSI_MAGIC,
     BARBATOS_RSI_VERSION, MAX_BUNDLE_TOTAL_BYTES,
+};
+pub use qwen4::{
+    is_barbrsi2_file, pack_f32_expert_for_geometry, unpack_expert_for_geometry,
+    validate_blob_for_geometry, DynamicDeltaBundle, DynamicOverlayHandle, DynamicOverlayRegistry,
+    RsiGeometry, BARBATOS_RSI2_MAGIC, BARBATOS_RSI2_VERSION,
 };
 pub use quant::{
     dequantize_nvfp4_matrix, dequantize_q8_0, f16_bits_to_f32, f32_to_f16_bits, f32_to_ue4m3,

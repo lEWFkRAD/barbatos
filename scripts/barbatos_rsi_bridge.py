@@ -487,8 +487,9 @@ def encode_expert_blob(gate, up, down, fmt: int) -> bytes:
 class BasaltExpertReader:
     """Lightweight read-only accessor for expert blobs inside a `.basalt` (`BASALTMF` v2) pack."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, max_experts: int = 256) -> None:
         self.path = Path(path)
+        self.max_experts = max_experts
         self.sections: dict[str, tuple[int, int]] = {}
         self.layout: dict[int, tuple[int, int, int, int]] = {}
         self._parse_header()
@@ -525,8 +526,8 @@ class BasaltExpertReader:
         """Return `(barbatos_fmt_code, raw_bytes)` for `(layer, expert)`."""
         if layer not in self.layout:
             raise KeyError(f"layer {layer} not present in {self.path} experts.layout")
-        if not (0 <= expert < EXPERTS_PER_LAYER):
-            raise ValueError(f"expert {expert} out of range 0..{EXPERTS_PER_LAYER}")
+        if not (0 <= expert < self.max_experts):
+            raise ValueError(f"expert {expert} out of range 0..{self.max_experts}")
         gu_ty, d_ty, layer_off, blob_bytes = self.layout[layer]
         if gu_ty != d_ty:
             raise ValueError(f"layer {layer}: mixed gu_type={gu_ty} vs d_type={d_ty} unsupported")
@@ -1399,6 +1400,188 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         if tmp_dir_ctx is not None:
             tmp_dir_ctx.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# BARBRSI2 Geometry-Parameterized Codec (Qwen4-35B-A3B & Arbitrary MoE)
+# ---------------------------------------------------------------------------
+
+BARBATOS_RSI2_MAGIC = b"BARBRSI2"
+BARBATOS_RSI2_VERSION = 2
+HEADER2_STRUCT = struct.Struct("<8sIIHHIIHHIII")
+
+
+@dataclass(frozen=True)
+class RsiGeometry:
+    num_layers: int
+    experts_per_layer: int
+    n_embd: int
+    n_ff_exp: int
+    nvfp4_layer_end: int
+
+    @property
+    def matrix_elems(self) -> int:
+        return self.n_embd * self.n_ff_exp
+
+    @property
+    def nvfp4_matrix_bytes(self) -> int:
+        return (self.matrix_elems // 64) * NVFP4_BLOCK_BYTES
+
+    @property
+    def nvfp4_blob_bytes(self) -> int:
+        return 3 * self.nvfp4_matrix_bytes + NVFP4_TAIL_BYTES
+
+    @property
+    def q8_0_matrix_bytes(self) -> int:
+        return (self.matrix_elems // 32) * Q8_0_BLOCK_BYTES
+
+    @property
+    def q8_0_blob_bytes(self) -> int:
+        return 3 * self.q8_0_matrix_bytes
+
+    @property
+    def f32_blob_bytes(self) -> int:
+        return 3 * self.matrix_elems * 4
+
+    def target_format_for_layer(self, layer: int) -> int:
+        if not (0 <= layer < self.num_layers):
+            raise ValueError(f"layer {layer} out of range 0..{self.num_layers}")
+        return FMT_NVFP4 if layer < self.nvfp4_layer_end else FMT_Q8_0
+
+    def expected_blob_bytes(self, fmt: int) -> int:
+        if fmt == FMT_NVFP4:
+            return self.nvfp4_blob_bytes
+        if fmt == FMT_Q8_0:
+            return self.q8_0_blob_bytes
+        if fmt == FMT_F32:
+            return self.f32_blob_bytes
+        raise ValueError(f"unknown format code {fmt}")
+
+
+GEOM_INKLING2 = RsiGeometry(24, 128, 2304, 1152, 20)
+GEOM_QWEN4_35B = RsiGeometry(40, 256, 2048, 512, 36)
+
+
+@dataclass
+class DynamicDeltaBundle:
+    """Geometry-tagged BARBRSI2 delta bundle (byte-for-byte compatible with barbatos-rsi::qwen4)."""
+
+    geometry: RsiGeometry
+    tag: str
+    patches: list[ExpertPatch] = field(default_factory=list)
+    metadata: dict[str, Any] | None = None
+
+    def validate(self, *, check_exact_bytes: bool = True) -> None:
+        if not self.tag or not self.tag.strip() or self.tag == "base":
+            raise ValueError(f"invalid BARBRSI2 tag: {self.tag!r}")
+        seen: set[tuple[int, int]] = set()
+        g = self.geometry
+        for p in self.patches:
+            if not (0 <= p.layer < g.num_layers):
+                raise ValueError(f"layer {p.layer} out of range 0..{g.num_layers}")
+            if not (0 <= p.expert < g.experts_per_layer):
+                raise ValueError(f"expert {p.expert} out of range 0..{g.experts_per_layer}")
+            expected_q = g.target_format_for_layer(p.layer)
+            if p.fmt != FMT_F32 and p.fmt != expected_q:
+                raise ValueError(f"L{p.layer}E{p.expert} expects fmt={expected_q} or F32, got {p.fmt}")
+            if (p.layer, p.expert) in seen:
+                raise ValueError(f"duplicate patch (L{p.layer}, E{p.expert})")
+            seen.add((p.layer, p.expert))
+            if check_exact_bytes:
+                exp = g.expected_blob_bytes(p.fmt)
+                if len(p.payload) != exp:
+                    raise ValueError(f"L{p.layer}E{p.expert} expected {exp} bytes, got {len(p.payload)}")
+
+    def to_bytes(self, *, check_exact_bytes: bool = True) -> bytes:
+        self.validate(check_exact_bytes=check_exact_bytes)
+        g = self.geometry
+        tag_b = self.tag.encode("utf-8")
+        meta_b = json.dumps(self.metadata, separators=(",", ":")).encode("utf-8") if self.metadata is not None else b""
+        buf = io.BytesIO()
+        buf.write(
+            HEADER2_STRUCT.pack(
+                BARBATOS_RSI2_MAGIC,
+                BARBATOS_RSI2_VERSION,
+                0,
+                g.num_layers,
+                g.experts_per_layer,
+                g.n_embd,
+                g.n_ff_exp,
+                g.nvfp4_layer_end,
+                0,
+                len(tag_b),
+                len(meta_b),
+                len(self.patches),
+            )
+        )
+        buf.write(tag_b)
+        buf.write(meta_b)
+        for p in self.patches:
+            buf.write(RECORD_STRUCT.pack(p.layer, p.expert, p.fmt, len(p.payload)))
+            buf.write(p.payload)
+        return buf.getvalue()
+
+    def save(self, path: str | Path, *, check_exact_bytes: bool = True) -> int:
+        raw = self.to_bytes(check_exact_bytes=check_exact_bytes)
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + f".{os.getpid()}.tmp")
+        tmp.write_bytes(raw)
+        os.replace(tmp, p)
+        return len(raw)
+
+    @classmethod
+    def from_bytes(cls, data: bytes, *, check_exact_bytes: bool = True) -> "DynamicDeltaBundle":
+        if len(data) < HEADER2_STRUCT.size:
+            raise ValueError("truncated BARBRSI2 header")
+        (
+            magic,
+            ver,
+            flags,
+            n_layers,
+            n_exp,
+            n_embd,
+            n_ff,
+            nvfp4_end,
+            _res,
+            tag_len,
+            meta_len,
+            n_patches,
+        ) = HEADER2_STRUCT.unpack_from(data, 0)
+        if magic != BARBATOS_RSI2_MAGIC or ver != BARBATOS_RSI2_VERSION or flags != 0:
+            raise ValueError(f"invalid BARBRSI2 header: magic={magic!r} ver={ver} flags={flags}")
+        g = RsiGeometry(n_layers, n_exp, n_embd, n_ff, nvfp4_end)
+        off = HEADER2_STRUCT.size
+        tag = data[off : off + tag_len].decode("utf-8")
+        off += tag_len
+        meta = json.loads(data[off : off + meta_len].decode("utf-8")) if meta_len > 0 else None
+        off += meta_len
+        patches: list[ExpertPatch] = []
+        for _ in range(n_patches):
+            layer, expert, fmt, blen = RECORD_STRUCT.unpack_from(data, off)
+            off += RECORD_STRUCT.size
+            payload = data[off : off + blen]
+            off += blen
+            patches.append(ExpertPatch(layer, expert, fmt, payload))
+        bundle = cls(geometry=g, tag=tag, patches=patches, metadata=meta)
+        bundle.validate(check_exact_bytes=check_exact_bytes)
+        return bundle
+
+
+def extract_qwen4_basalt_bundle(
+    basalt_path: str | Path,
+    experts: Sequence[tuple[int, int]],
+    *,
+    tag: str,
+    metadata: dict[str, Any] | None = None,
+) -> DynamicDeltaBundle:
+    """Extract exact quantized Qwen4-35B-A3B experts straight from a `.basalt` pack into a BARBRSI2 bundle."""
+    reader = BasaltExpertReader(basalt_path, max_experts=GEOM_QWEN4_35B.experts_per_layer)
+    patches = []
+    for layer, expert in experts:
+        fmt, blob = reader.read_expert(int(layer), int(expert))
+        patches.append(ExpertPatch(int(layer), int(expert), fmt, blob))
+    return DynamicDeltaBundle(geometry=GEOM_QWEN4_35B, tag=tag, patches=patches, metadata=metadata)
 
 
 if __name__ == "__main__":

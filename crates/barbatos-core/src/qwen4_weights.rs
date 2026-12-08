@@ -87,6 +87,8 @@ pub struct Qwen4Weights {
     pub output_q8_soa: Option<DeviceBuf>,  // Q8_0 SoA [248320, 2048] (540 MB vs 1017 MB BF16, 2x faster lm_head!)
     pub output_hc: Qwen4HcWeights,
     pub layers: Vec<Qwen4LayerWeights>,
+    /// Host copy of immutable base GPU pointers `[n_layers][n_expert]` for live `BARBRSI2` overlays.
+    pub base_expert_ptrs: Vec<Vec<u64>>,
     pub total_vram_bytes: usize,
 }
 
@@ -369,6 +371,7 @@ impl Qwen4Weights {
         vram += b_ohc;
 
         let mut layers = Vec::with_capacity(g.n_layers);
+        let mut base_expert_ptrs = Vec::with_capacity(g.n_layers);
         for l in 0..g.n_layers {
             let pfx = format!("blk.{l}");
             let (hc_attn, b_ha) = load_hc(
@@ -548,6 +551,7 @@ impl Qwen4Weights {
             expert_ptrs.copy_from_host_async(ptrs_bytes, stream)?;
             stream.sync()?;
             vram += layer_exp_bytes + ptrs_bytes.len();
+            base_expert_ptrs.push(ptrs_host);
 
             layers.push(Qwen4LayerWeights {
                 layer: l,
@@ -574,6 +578,7 @@ impl Qwen4Weights {
             output_q8_soa,
             output_hc,
             layers,
+            base_expert_ptrs,
             total_vram_bytes: vram,
         })
     }
