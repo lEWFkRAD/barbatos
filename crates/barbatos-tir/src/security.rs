@@ -1028,21 +1028,185 @@ fn parse_pipe_filter(stage2_cmd: &str) -> Option<Value> {
     }
 }
 
+/// Peel a single strictly read-only leading `cd <dir> && <rest>` prefix.
+///
+/// Only succeeds when:
+/// - the command begins with `cd` + whitespace and contains a top-level `&&` outside quotes,
+/// - the `cd` segment parses to exactly `["cd", dir]` with no flags or shell metacharacters,
+/// - neither `dir` nor the resolved cwd is a denied sensitive path.
+fn peel_leading_cd<'a>(cmd: &'a str, base_cwd: Option<&str>) -> Option<(Option<String>, &'a str)> {
+    let trimmed = cmd.trim();
+    if !trimmed.starts_with("cd")
+        || !trimmed
+            .as_bytes()
+            .get(2)
+            .is_some_and(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+
+    // Locate the first `&&` outside single/double quotes.
+    let mut in_squote = false;
+    let mut in_dquote = false;
+    let mut escaped = false;
+    let bytes = trimmed.as_bytes();
+    let mut split_idx: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_squote {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_dquote {
+            in_squote = !in_squote;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_squote {
+            in_dquote = !in_dquote;
+            i += 1;
+            continue;
+        }
+        if !in_squote && !in_dquote && ch == '&' && bytes.get(i + 1) == Some(&b'&') {
+            split_idx = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let idx = split_idx?;
+    let cd_part = trimmed[..idx].trim();
+    let rest = trimmed[idx + 2..].trim();
+    if rest.is_empty() || shell_meta_re().is_match(cd_part) {
+        return None;
+    }
+    let cd_toks = shlex_split(cd_part)?;
+    if cd_toks.len() != 2 || cd_toks[0] != "cd" {
+        return None;
+    }
+    let dir = cd_toks[1].as_str();
+    if dir.is_empty()
+        || dir.starts_with('-')
+        || dir.contains('*')
+        || dir.contains('?')
+        || dir.contains('$')
+        || is_denied_sensitive_path_in_cwd(dir, base_cwd)
+    {
+        return None;
+    }
+    let effective = if dir.starts_with('/') || dir == "~" || dir.starts_with("~/") {
+        dir.to_string()
+    } else if let Some(base) = base_cwd {
+        Path::new(base).join(dir).to_string_lossy().into_owned()
+    } else {
+        dir.to_string()
+    };
+    if is_denied_sensitive_path(&effective) {
+        return None;
+    }
+    Some((Some(effective), rest))
+}
+
+/// Remove strictly harmless standalone stderr-only redirections (`2>/dev/null`, `2>&1`)
+/// outside single/double quotes so read-only commands with stderr suppression can still
+/// be intercepted safely. Any other `<` or `>` redirection is left untouched so
+/// `shell_meta_re()` rejects it.
+fn strip_safe_stderr_redirects(cmd: &str) -> Option<String> {
+    let mut out = String::with_capacity(cmd.len());
+    let mut in_squote = false;
+    let mut in_dquote = false;
+    let mut escaped = false;
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_squote {
+            out.push(ch);
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_dquote {
+            in_squote = !in_squote;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_squote {
+            in_dquote = !in_dquote;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_squote && !in_dquote {
+            let preceded_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            if preceded_ok {
+                let rem = &cmd[i..];
+                let matched_len = if rem.starts_with("2>/dev/null") {
+                    Some("2>/dev/null".len())
+                } else if rem.starts_with("2>&1") {
+                    Some("2>&1".len())
+                } else {
+                    None
+                };
+                if let Some(mlen) = matched_len {
+                    let next_b = bytes.get(i + mlen).copied();
+                    let followed_ok = matches!(next_b, None | Some(b' ') | Some(b'\t') | Some(b'|'));
+                    if followed_ok {
+                        i += mlen;
+                        continue;
+                    }
+                }
+            }
+        }
+        // Preserve multi-byte UTF-8 characters safely.
+        let c = cmd[i..].chars().next()?;
+        out.push(c);
+        i += c.len_utf8();
+    }
+    if in_squote || in_dquote || escaped {
+        return None;
+    }
+    Some(out)
+}
+
 /// Classify a `terminal` shell command into a structured Tier-1 worker RPC if and ONLY if it is
-/// strictly read-only. Returns `None` for any mutation, redirect (`>`, `<`), chain (`;`, `&&`, `||`),
-/// subshell (`$(...)`, backticks), unknown binary, or sensitive path — ensuring it ALWAYS passes
-/// cleanly through to the outer harness (Modesty).
+/// strictly read-only. Returns `None` for any mutation, non-stderr redirect (`>`, `<`), chain
+/// (`;`, `&&`, `||`, except a single safe leading `cd <dir> &&`), subshell (`$(...)`, backticks),
+/// unknown binary, or sensitive path — ensuring it ALWAYS passes cleanly through to the outer
+/// harness (Modesty).
 pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<ReadOnlyRpc> {
     let cmd_trimmed = command.trim();
     if cmd_trimmed.is_empty() || cmd_trimmed.len() > 1000 {
         return None;
     }
-    if shell_meta_re().is_match(cmd_trimmed) {
+
+    let (peeled_cwd, after_cd) = match peel_leading_cd(cmd_trimmed, cwd) {
+        Some((eff, rest)) => (eff, rest),
+        None => (None, cmd_trimmed),
+    };
+    let effective_cwd: Option<&str> = peeled_cwd.as_deref().or(cwd);
+
+    let cleaned = strip_safe_stderr_redirects(after_cd)?;
+    let cmd_clean = cleaned.trim();
+    if cmd_clean.is_empty() || shell_meta_re().is_match(cmd_clean) {
         return None;
     }
 
-    let parts = split_pipe_outside_quotes(cmd_trimmed)?;
-    if parts.len() > 2 {
+    let parts = split_pipe_outside_quotes(cmd_clean)?;
+    if parts.len() > 3 {
         return None;
     }
     let (stage1, pipe_filter) = if parts.len() == 2 {
@@ -1052,8 +1216,16 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
             return None;
         }
         (s1, Some(pf))
+    } else if parts.len() == 3 {
+        let pf1 = parse_pipe_filter(&parts[1])?;
+        let pf2 = parse_pipe_filter(&parts[2])?;
+        let s1 = parts[0].trim();
+        if s1.is_empty() {
+            return None;
+        }
+        (s1, Some(json!([pf1, pf2])))
     } else {
-        (cmd_trimmed, None)
+        (cmd_clean, None)
     };
 
     let tokens = shlex_split(stage1)?;
@@ -1062,7 +1234,7 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
     }
 
     let wrap = |method: &str, mut params: Value| -> Option<ReadOnlyRpc> {
-        if let Some(c) = cwd {
+        if let Some(c) = effective_cwd {
             if let Some(obj) = params.as_object_mut() {
                 obj.entry("cwd".to_string())
                     .or_insert_with(|| Value::String(c.to_string()));
@@ -1081,7 +1253,8 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
 
     let bin = basename(&tokens[0]);
     let args = &tokens[1..];
-    let default_target = cwd.unwrap_or(".");
+    let default_target = effective_cwd.unwrap_or(".");
+    let cwd = effective_cwd;
 
     match bin {
         "ls" => {
@@ -1150,6 +1323,15 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                         continue;
                     }
                 }
+                if matches!(bin, "head" | "tail") {
+                    if let Some(rest) = a.strip_prefix('-') {
+                        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                            n_lines = rest.parse::<usize>().ok();
+                            i += 1;
+                            continue;
+                        }
+                    }
+                }
                 if bin == "wc" && matches!(a, "-l" | "-w" | "-c" | "-m") {
                     i += 1;
                     continue;
@@ -1190,6 +1372,52 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                 ),
             }
         }
+        "sed" => {
+            // Strictly allow only read-only line-slice form: `sed -n '<start>,<end>p' <path>` or `sed -n '<line>p' <path>`.
+            if args.len() != 3 || args[0] != "-n" {
+                return None;
+            }
+            let expr = args[1].trim();
+            let body = expr.strip_suffix('p')?;
+            let (start_line, end_line) = if let Some((s, e)) = body.split_once(',') {
+                if s.is_empty()
+                    || e.is_empty()
+                    || !s.bytes().all(|b| b.is_ascii_digit())
+                    || !e.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let start = s.parse::<usize>().ok()?;
+                let end = e.parse::<usize>().ok()?;
+                if start == 0 || end < start {
+                    return None;
+                }
+                (start, end)
+            } else {
+                if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let line = body.parse::<usize>().ok()?;
+                if line == 0 {
+                    return None;
+                }
+                (line, line)
+            };
+            let target = args[2].as_str();
+            if target.starts_with('-') || is_denied_sensitive_path_in_cwd(target, cwd) {
+                return None;
+            }
+            let clamped_end = end_line.min(start_line.saturating_add(159));
+            wrap(
+                "fs_inspect",
+                json!({
+                    "op": "read_lines",
+                    "path": target,
+                    "start_line": start_line,
+                    "end_line": clamped_end,
+                }),
+            )
+        }
         "rg" | "grep" => {
             if args
                 .iter()
@@ -1207,16 +1435,26 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                 match a {
                     "-i" | "--ignore-case" => ignore_case = true,
                     "-F" | "--fixed-strings" => fixed = true,
-                    "-n" | "-r" | "-R" | "-rn" | "-nr" | "-in" | "-ni" | "-rni" | "-rin"
-                    | "-nri" | "-H" | "--line-number" | "--no-heading" => {
-                        if a[1..].contains('i') {
-                            ignore_case = true;
-                        }
-                    }
+                    "-E" | "--extended-regexp" | "--line-number" | "--no-heading" => {}
                     "-g" | "--glob" | "--include" if i + 1 < args.len() => {
                         glob = Some(args[i + 1].as_str());
                         i += 2;
                         continue;
+                    }
+                    s if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 => {
+                        let short = &s[1..];
+                        if !short
+                            .chars()
+                            .all(|c| matches!(c, 'r' | 'R' | 'n' | 'i' | 'H' | 'E' | 'F'))
+                        {
+                            return None;
+                        }
+                        if short.contains('i') {
+                            ignore_case = true;
+                        }
+                        if short.contains('F') {
+                            fixed = true;
+                        }
                     }
                     s if s.starts_with('-') => return None,
                     _ => positional.push(a),
@@ -1589,6 +1827,20 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
             .all(|a| matches!(a.as_str(), "-h" | "-m" | "-g")) =>
         {
             wrap("sys_probe", json!({ "probe": "free" }))
+        }
+        "ps" if args.is_empty()
+            || args
+                .iter()
+                .all(|a| matches!(a.as_str(), "aux" | "-aux" | "-ef" | "-e" | "-f")) =>
+        {
+            wrap("sys_probe", json!({ "probe": "ps" }))
+        }
+        "ss" if args
+            .iter()
+            .all(|a| matches!(a.as_str(), "-tlnp" | "-tln" | "-tulnp" | "-tuln" | "-ltnp" | "-ltn"))
+            && !args.is_empty() =>
+        {
+            wrap("sys_probe", json!({ "probe": "ss_listen" }))
         }
         _ => None,
     }

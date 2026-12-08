@@ -364,8 +364,58 @@ normal_line=hello_world
         assert_eq!(rpc.params["pipe_filter"]["op"], "head");
         assert_eq!(rpc.params["pipe_filter"]["n"], 5);
 
-        // 3-stage pipe must pass through
-        assert!(classify_readonly_terminal("ls crates | sort | head -n 5", cwd).is_none());
+        // Safe 3-stage read-only pipe -> sequential pure-worker pipe_filter array
+        let rpc = classify_readonly_terminal("ls crates | sort | head -n 5", cwd).unwrap();
+        assert_eq!(rpc.method, "fs_inspect");
+        let pf = rpc.params["pipe_filter"].as_array().unwrap();
+        assert_eq!(pf.len(), 2);
+        assert_eq!(pf[0]["op"], "sort");
+        assert_eq!(pf[1]["op"], "head");
+        assert_eq!(pf[1]["n"], 5);
+
+        // 4-stage pipe must pass through
+        assert!(classify_readonly_terminal("ls crates | sort | uniq | head -n 5", cwd).is_none());
+
+        // Safe leading `cd <dir> && <readonly>` + `2>/dev/null` + `sed -n` + `grep -riE` + `head -20` + `ps`/`ss`
+        let rpc = classify_readonly_terminal(
+            "cd crates && grep -riE 'TirMode' barbatos-tir 2>/dev/null | head -20",
+            cwd,
+        )
+        .unwrap();
+        assert_eq!(rpc.method, "fs_inspect");
+        assert_eq!(rpc.params["op"], "rg");
+        assert_eq!(rpc.params["ignore_case"], true);
+        assert_eq!(rpc.params["cwd"], "/home/jeffrey-watts/barbatos/crates");
+        assert_eq!(rpc.params["pipe_filter"]["op"], "head");
+        assert_eq!(rpc.params["pipe_filter"]["n"], 20);
+
+        let rpc = classify_readonly_terminal("sed -n '10,45p' Cargo.toml 2>&1", cwd).unwrap();
+        assert_eq!(rpc.method, "fs_inspect");
+        assert_eq!(rpc.params["op"], "read_lines");
+        assert_eq!(rpc.params["start_line"], 10);
+        assert_eq!(rpc.params["end_line"], 45);
+
+        let rpc = classify_readonly_terminal("head -30 Cargo.toml", cwd).unwrap();
+        assert_eq!(rpc.method, "fs_inspect");
+        assert_eq!(rpc.params["op"], "read_lines");
+        assert_eq!(rpc.params["end_line"], 30);
+
+        let rpc = classify_readonly_terminal("ss -tlnp 2>/dev/null | grep 8010", cwd).unwrap();
+        assert_eq!(rpc.method, "sys_probe");
+        assert_eq!(rpc.params["probe"], "ss_listen");
+        assert_eq!(rpc.params["pipe_filter"]["op"], "grep");
+
+        let rpc = classify_readonly_terminal("ps aux | grep barbatos", cwd).unwrap();
+        assert_eq!(rpc.method, "sys_probe");
+        assert_eq!(rpc.params["probe"], "ps");
+
+        // Unsafe `cd` / redirects / mutating `sed -i` / multi-chain must STILL pass through
+        assert!(classify_readonly_terminal("cd ~/.ssh && ls", cwd).is_none());
+        assert!(classify_readonly_terminal("cd crates && ls && rm foo", cwd).is_none());
+        assert!(classify_readonly_terminal("sed -i 's/a/b/' Cargo.toml", cwd).is_none());
+        assert!(classify_readonly_terminal("cat Cargo.toml >/dev/null", cwd).is_none());
+        assert!(classify_readonly_terminal("cat Cargo.toml 2>/tmp/err.log", cwd).is_none());
+        assert!(classify_readonly_terminal("cd - && ls", cwd).is_none());
     }
 
     #[test]
