@@ -198,7 +198,7 @@ pub struct Qwen4Visit {
     pub full_visit_idx: Option<usize>,
 }
 
-/// Offloaded Q4_0 Per-Layer N-Gram Embedding table metadata (stored in `.basalt` `ple` section).
+/// Offloaded Q4_0 or Q8_0 Per-Layer N-Gram Embedding table metadata (stored in `.basalt` `ple` or `gguf` section).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PleTableSpec {
     pub section: String,
@@ -211,6 +211,22 @@ pub struct PleTableSpec {
     pub heads_per_ngram: usize,
     pub conv_kernel: usize,
     pub conv_dilation: usize,
+    #[serde(default)]
+    pub multipliers: Option<[i64; 3]>,
+    #[serde(default)]
+    pub offsets: Option<[i64; 16]>,
+    #[serde(default)]
+    pub vocab_sizes: Option<[i64; 16]>,
+}
+
+/// Per-row scaled int8 dense projection stored in a BASALTMF v2 `dense_i8` section.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DenseI8TensorSpec {
+    pub name: String,
+    pub in_dim: usize,
+    pub out_dim: usize,
+    pub codes_file_offset: u64,
+    pub scales_file_offset: u64,
 }
 
 /// Complete architectural and runtime-loop geometry for Qwen4-35B-A3B (`arch = "qwen4_moe"`).

@@ -3,6 +3,184 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    {
+        build_metal();
+        return;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    build_cuda();
+}
+
+#[cfg(target_os = "macos")]
+fn build_metal() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let cuda_include = workspace_root.join("cuda").join("include");
+    let metal_dir = workspace_root.join("metal");
+    let metal_include = metal_dir.join("include");
+    let metal_src = metal_dir.join("src");
+    let metal_shaders = metal_dir.join("shaders");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+
+    println!("cargo:rerun-if-changed={}", cuda_include.display());
+    println!("cargo:rerun-if-changed={}", metal_include.display());
+    println!("cargo:rerun-if-changed={}", metal_src.display());
+    println!("cargo:rerun-if-changed={}", metal_shaders.display());
+
+    // 1. Concatenate metal/shaders/*.metal (sorted) into an embedded C++ string constant.
+    let mut shader_files: Vec<PathBuf> = std::fs::read_dir(&metal_shaders)
+        .expect("read metal/shaders")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("metal"))
+        .collect();
+    shader_files.sort();
+
+    let mut combined_msl = String::new();
+    for sf in &shader_files {
+        println!("cargo:rerun-if-changed={}", sf.display());
+        combined_msl.push_str("\n// ---- ");
+        combined_msl.push_str(&sf.file_name().unwrap().to_string_lossy());
+        combined_msl.push_str(" ----\n");
+        combined_msl.push_str(&std::fs::read_to_string(sf).expect("read .metal shader"));
+        combined_msl.push('\n');
+    }
+
+    let shaders_cpp = out_dir.join("barbatos_metal_shaders.cpp");
+    let mut cpp = String::with_capacity(combined_msl.len() * 5 + 256);
+    cpp.push_str("#include <cstddef>\nnamespace barbatos_metal {\n");
+    cpp.push_str("static const unsigned char kShaderBytes[] = {\n");
+    for (i, b) in combined_msl.as_bytes().iter().enumerate() {
+        if i % 24 == 0 {
+            cpp.push_str("  ");
+        }
+        cpp.push_str(&format!("{b},"));
+        if i % 24 == 23 {
+            cpp.push('\n');
+        }
+    }
+    cpp.push_str("  0\n};\n");
+    cpp.push_str("extern \"C\" const char* barbatos_metal_shader_source = reinterpret_cast<const char*>(kShaderBytes);\n");
+    cpp.push_str(&format!(
+        "extern \"C\" const size_t barbatos_metal_shader_source_len = {};\n",
+        combined_msl.len()
+    ));
+    cpp.push_str("} // namespace barbatos_metal\n");
+
+    let should_write_shaders = std::fs::read_to_string(&shaders_cpp)
+        .map(|existing| existing != cpp)
+        .unwrap_or(true);
+    if should_write_shaders {
+        std::fs::write(&shaders_cpp, &cpp).expect("write barbatos_metal_shaders.cpp");
+    }
+
+    let mut header_files: Vec<PathBuf> = Vec::new();
+    for dir in [&cuda_include, &metal_include] {
+        for e in std::fs::read_dir(dir).expect("read include dir").flatten() {
+            let p = e.path();
+            if matches!(p.extension().and_then(|s| s.to_str()), Some("h" | "hpp")) {
+                println!("cargo:rerun-if-changed={}", p.display());
+                header_files.push(p);
+            }
+        }
+    }
+    let header_mtime = header_files
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        .max();
+
+    let mut mm_files: Vec<PathBuf> = std::fs::read_dir(&metal_src)
+        .expect("read metal/src")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("mm"))
+        .collect();
+    mm_files.sort();
+
+    let mut objs = Vec::new();
+    let mut any_rebuilt = false;
+
+    // Compile generated shader blob C++ file.
+    let shaders_obj = out_dir.join("barbatos_metal_shaders.o");
+    if should_write_shaders || !shaders_obj.exists() {
+        any_rebuilt = true;
+        let status = Command::new("clang++")
+            .args([
+                "-c",
+                "-std=c++20",
+                "-O2",
+                "-fPIC",
+                shaders_cpp.to_str().unwrap(),
+                "-o",
+                shaders_obj.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke clang++ for shader blob");
+        assert!(status.success(), "clang++ failed compiling shader blob");
+    }
+    objs.push(shaders_obj);
+
+    for mm in &mm_files {
+        println!("cargo:rerun-if-changed={}", mm.display());
+        let stem = mm.file_stem().unwrap().to_string_lossy();
+        let obj = out_dir.join(format!("metal_{stem}.o"));
+        let needs_rebuild = match (
+            std::fs::metadata(&obj).and_then(|m| m.modified()).ok(),
+            std::fs::metadata(mm).and_then(|m| m.modified()).ok(),
+        ) {
+            (Some(o_mt), Some(s_mt)) => {
+                s_mt > o_mt || header_mtime.map_or(false, |h_mt| h_mt > o_mt)
+            }
+            _ => true,
+        };
+        if needs_rebuild {
+            any_rebuilt = true;
+            let status = Command::new("clang++")
+                .args([
+                    "-c",
+                    "-std=c++20",
+                    "-fobjc-arc",
+                    "-O3",
+                    "-fPIC",
+                    "-Wall",
+                    "-Wextra",
+                    "-Wno-unused-parameter",
+                    "-I",
+                    cuda_include.to_str().unwrap(),
+                    "-I",
+                    metal_include.to_str().unwrap(),
+                    mm.to_str().unwrap(),
+                    "-o",
+                    obj.to_str().unwrap(),
+                ])
+                .status()
+                .expect("invoke clang++ for Metal .mm");
+            assert!(status.success(), "clang++ failed compiling {}", mm.display());
+        }
+        objs.push(obj);
+    }
+
+    let lib_path = out_dir.join("libbarbatos_cuda.a");
+    if any_rebuilt || !lib_path.exists() {
+        let _ = std::fs::remove_file(&lib_path);
+        let mut ar = Command::new("ar");
+        ar.arg("crs").arg(&lib_path);
+        for obj in &objs {
+            ar.arg(obj);
+        }
+        let status = ar.status().expect("invoke ar");
+        assert!(status.success(), "ar failed creating libbarbatos_cuda.a");
+    }
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=barbatos_cuda");
+    println!("cargo:rustc-link-lib=framework=Metal");
+    println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=c++");
+}
+
+#[cfg(not(target_os = "macos"))]
+fn build_cuda() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
     let cuda_dir = workspace_root.join("cuda");

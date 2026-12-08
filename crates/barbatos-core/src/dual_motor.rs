@@ -759,7 +759,13 @@ impl Qwen4PeerRuntime {
             weights.base_expert_ptrs.clone(),
         )?);
         let model_name = weights.geometry.model_name.clone();
-        let default_slots = if reserve_peer_slot { 5 } else { 12 };
+        let default_slots = if cfg!(target_os = "macos") {
+            1
+        } else if reserve_peer_slot {
+            5
+        } else {
+            12
+        };
         let n_slots = std::env::var("BARBATOS_QWEN4_SLOTS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -1548,13 +1554,14 @@ impl Qwen4PeerRuntime {
         } else {
             usize::MAX
         };
+        let exec_max_rows = self.exec.lock().max_exec_rows();
         let mut off = 0usize;
         while off < tokens.len() {
             if is_cancelled() {
                 return Ok(true);
             }
             let busy = self.active_turns.load(std::sync::atomic::Ordering::Relaxed) > 1;
-            let chunk_cap = if busy { 512 } else { crate::qwen4_executor::QWEN4_MAX_EXEC_ROWS };
+            let chunk_cap = if busy { 512.min(exec_max_rows) } else { exec_max_rows };
             let take = (tokens.len() - off).min(chunk_cap);
             let need_df2 = off + take > df2_start;
             {
@@ -2034,7 +2041,7 @@ impl Qwen4PeerRuntime {
         if delta_ids.is_empty() {
             bail!("empty TIR continuation delta_ids");
         }
-        let max_chunk = crate::qwen4_executor::QWEN4_MAX_EXEC_ROWS;
+        let max_chunk = self.exec.lock().max_exec_rows();
         let busy = self.active_turns.load(std::sync::atomic::Ordering::Relaxed) > 1;
         let chunk_cap = if busy { 512.min(max_chunk) } else { max_chunk };
 

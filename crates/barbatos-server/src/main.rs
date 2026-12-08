@@ -481,8 +481,16 @@ async fn main() -> Result<()> {
                 );
                 println!("Prompt IDs: {:?}", prompt_ids);
                 let max_ctx = (prompt_ids.len() + max_tokens + 64).max(512);
-                let mut slot = Qwen4SlotStateGpu::alloc(&weights, max_ctx, &stream)?;
-                let mut exec = Qwen4Executor::new(weights)?;
+                let alloc_passes = loop_passes
+                    .unwrap_or(weights.geometry.loop_passes)
+                    .clamp(1, 3);
+                let mut slot = Qwen4SlotStateGpu::alloc_for_passes(
+                    &weights,
+                    max_ctx,
+                    alloc_passes,
+                    &stream,
+                )?;
+                let mut exec = Qwen4Executor::new_with_max_passes(weights, alloc_passes)?;
                 if let Some(ref adp_dir) = qwen4_loop_adapter {
                     let adp = std::sync::Arc::new(barbatos_core::Qwen4LoopAdapterV4::load(
                         adp_dir,
