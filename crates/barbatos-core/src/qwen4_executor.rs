@@ -494,6 +494,121 @@ impl Qwen4SlotStateGpu {
         Ok(())
     }
 
+    /// Deep-clone the live GPU KV + GDN SSM + PLE recurrent state from `src` into `self`
+    /// using zero-alloc async D2D memcpys (`[0..src.pos)` for QSA KV and compressed indexer blocks).
+    /// Used by `fork_think` to launch simultaneous parallel thought branches across sibling GPU slots.
+    pub fn clone_state_from(&mut self, src: &Qwen4SlotStateGpu, stream: &CudaStream) -> Result<()> {
+        if src.pos > self.max_ctx {
+            bail!(
+                "cannot clone slot state: src.pos={} exceeds dst.max_ctx={}",
+                src.pos,
+                self.max_ctx
+            );
+        }
+        if src.gdn_ssm.len() > self.gdn_ssm.len() || src.qsa_k.len() > self.qsa_k.len() {
+            bail!(
+                "cannot clone slot state: layer visit count mismatch (src lin={} full={}, dst lin={} full={})",
+                src.gdn_ssm.len(),
+                src.qsa_k.len(),
+                self.gdn_ssm.len(),
+                self.qsa_k.len()
+            );
+        }
+        // Invalidate child's prefix/conv cache affinity so temporary forked branches never falsely
+        // match a future unrelated chat turn, while keeping allocated snapshot buffers reusable.
+        self.prefix_tokens.clear();
+        self.prefix_passes = 0;
+        self.reset_gen_penalty_window();
+        if let Some(ref mut s) = self.prefix_snap {
+            s.pos = 0;
+            s.tokens.clear();
+        }
+        if let Some(ref mut s) = self.conv_snap {
+            s.pos = 0;
+            s.tokens.clear();
+        }
+        if let Some(ref mut df2) = self.dflash2 {
+            df2.reset();
+            df2.invalidate_snaps();
+        }
+
+        let st = stream.raw();
+        for (dst, s) in self.gdn_ssm.iter_mut().zip(src.gdn_ssm.iter()) {
+            let n = s.bytes().min(dst.bytes());
+            check(unsafe {
+                ffi::barbatos_cuda_memcpy_d2d_async(dst.as_mut_ptr(), s.as_ptr(), n, st)
+            })?;
+        }
+        for (dst, s) in self.gdn_conv.iter_mut().zip(src.gdn_conv.iter()) {
+            let n = s.bytes().min(dst.bytes());
+            check(unsafe {
+                ffi::barbatos_cuda_memcpy_d2d_async(dst.as_mut_ptr(), s.as_ptr(), n, st)
+            })?;
+        }
+        let ple_n = src.ple_conv_hist.bytes().min(self.ple_conv_hist.bytes());
+        check(unsafe {
+            ffi::barbatos_cuda_memcpy_d2d_async(
+                self.ple_conv_hist.as_mut_ptr(),
+                src.ple_conv_hist.as_ptr(),
+                ple_n,
+                st,
+            )
+        })?;
+
+        if src.pos > 0 {
+            let kv_row_bytes = src.qsa_k[0].bytes() / src.max_ctx;
+            let kv_copy_bytes = src.pos * kv_row_bytes;
+            let blk_count = src.pos.div_ceil(4);
+            let idx_blk_row_bytes = src.qsa_idx_k_blk[0].bytes() / (src.max_ctx / 4);
+            let idx_blk_copy_bytes = blk_count * idx_blk_row_bytes;
+
+            for i in 0..src.qsa_k.len() {
+                check(unsafe {
+                    ffi::barbatos_cuda_memcpy_d2d_async(
+                        self.qsa_k[i].as_mut_ptr(),
+                        src.qsa_k[i].as_ptr(),
+                        kv_copy_bytes.min(self.qsa_k[i].bytes()),
+                        st,
+                    )
+                })?;
+                check(unsafe {
+                    ffi::barbatos_cuda_memcpy_d2d_async(
+                        self.qsa_v[i].as_mut_ptr(),
+                        src.qsa_v[i].as_ptr(),
+                        kv_copy_bytes.min(self.qsa_v[i].bytes()),
+                        st,
+                    )
+                })?;
+                check(unsafe {
+                    ffi::barbatos_cuda_memcpy_d2d_async(
+                        self.qsa_idx_k_raw[i].as_mut_ptr(),
+                        src.qsa_idx_k_raw[i].as_ptr(),
+                        src.qsa_idx_k_raw[i]
+                            .bytes()
+                            .min(self.qsa_idx_k_raw[i].bytes()),
+                        st,
+                    )
+                })?;
+                if idx_blk_copy_bytes > 0 {
+                    check(unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            self.qsa_idx_k_blk[i].as_mut_ptr(),
+                            src.qsa_idx_k_blk[i].as_ptr(),
+                            idx_blk_copy_bytes.min(self.qsa_idx_k_blk[i].bytes()),
+                            st,
+                        )
+                    })?;
+                }
+            }
+        }
+
+        self.pos = src.pos;
+        self.ple_prev_tokens = src.ple_prev_tokens;
+        self.last_loop_fp = src.last_loop_fp;
+        self.eos_token_id = src.eos_token_id;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn save_snap_into(
         target: &mut Option<Qwen4RecurrentSnap>,
