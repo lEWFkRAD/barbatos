@@ -13,8 +13,9 @@ use sha2::{Digest, Sha256};
 use crate::platform_io::{read_exact_at as file_read_exact_at, MmapRegion};
 
 use crate::traits::{
-    DenseI8TensorSpec, Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry, ModelArch, ModelPack,
-    PleTableSpec, Qwen4ModelGeometry, TensorSpec, TokenizerAssets,
+    detect_mtp_geometry, DenseI8TensorSpec, Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry,
+    ModelArch, ModelPack, MtpGeometry, PleTableSpec, Qwen4ModelGeometry, TensorSpec,
+    TokenizerAssets,
 };
 
 pub const BASALTMF_MAGIC: &[u8; 8] = b"BASALTMF";
@@ -86,6 +87,7 @@ pub struct BasaltContainer {
     dense_i8_tensors: BTreeMap<String, DenseI8TensorSpec>,
     experts: Vec<ExpertLayerSpec>,
     mtp_experts: Vec<ExpertLayerSpec>,
+    mtp_geometry: Option<MtpGeometry>,
     rsi_patch_tag: Option<String>,
     ple_mmap: Option<MmapRegion>,
     token_embd_mmap: Option<MmapRegion>,
@@ -1037,6 +1039,16 @@ impl BasaltContainer {
             .get("token_embd.weight")
             .and_then(|spec| MmapRegion::map_section(&file, spec.file_offset, spec.bytes));
 
+        // MTP/NextN head presence is derived from the tensor manifest +
+        // the parsed mtp/experts section count (pure detection, no I/O).
+        let mtp_geometry = detect_mtp_geometry(
+            tensors
+                .keys()
+                .chain(dense_i8_tensors.keys())
+                .map(|s| s.as_str()),
+            mtp_experts.len(),
+        );
+
         Ok(Self {
             path,
             file,
@@ -1049,6 +1061,7 @@ impl BasaltContainer {
             dense_i8_tensors,
             experts,
             mtp_experts,
+            mtp_geometry,
             rsi_patch_tag,
             ple_mmap,
             token_embd_mmap,
@@ -1119,6 +1132,12 @@ impl BasaltContainer {
         }
         let digest: [u8; 32] = hasher.finalize().into();
         Ok(digest == sec.sha256)
+    }
+
+    /// MTP/NextN head geometry derived at open time from the tensor
+    /// manifest (see `detect_mtp_geometry`). `None` = pack has no MTP head.
+    pub fn mtp_geometry(&self) -> Option<MtpGeometry> {
+        self.mtp_geometry
     }
 
     pub fn mtp_expert_layer(&self, layer: usize) -> Option<&ExpertLayerSpec> {
@@ -1304,6 +1323,10 @@ impl ModelPack for BasaltContainer {
 
     fn dflash2_geometry(&self) -> Option<&Dflash2Geometry> {
         self.dflash2.as_ref()
+    }
+
+    fn mtp_geometry(&self) -> Option<MtpGeometry> {
+        self.mtp_geometry
     }
 
     fn tensor_meta(&self, name: &str) -> Option<&TensorSpec> {
