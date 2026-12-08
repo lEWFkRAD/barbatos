@@ -8,12 +8,30 @@
 //! - `reasoning_content` (and `"reasoning"` alias)
 //! - `tool_calls` (both OpenAI `{id, type, function}` and compact `{name, arguments}` shapes)
 //! - `tool` role messages (`tool_call_id`, `name`, string/multimodal/JSON content).
+//!
+//! Phase 6 (native vision wiring): an image part whose bytes can be
+//! extracted inline (a base64 `data:` URI, or a bare base64 payload) is
+//! carried on `ChatMessage::images` as a `ChatImage`, and its flattened
+//! content segment is a private-use vision sentinel marking the
+//! image's position, instead of the legacy `[image: ...]` placeholder
+//! text. Remote `http(s)` URLs are never fetched; image parts whose
+//! bytes cannot be extracted (remote URLs, unsupported formats,
+//! oversize payloads) keep the exact legacy placeholder behavior. The
+//! server downgrades sentinel-carrying messages back to the legacy
+//! placeholders (`downgrade_vision_messages`) whenever the selected
+//! backend cannot run the vision path, so non-vision backends observe
+//! byte-for-byte the pre-vision flattened content.
 
-use barbatos_loader::ChatMessage;
+use barbatos_loader::{vision_image_sentinel, ChatImage, ChatMessage};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 const MAX_INLINE_IMAGE_URL_LEN: usize = 160;
+/// Phase 6: caps for inline image payloads carried into the vision
+/// path. The base64 character cap also bounds request memory; the
+/// chat body limit (32 MiB) sits just above it.
+const MAX_IMAGE_PAYLOAD_CHARS: usize = 28 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_MIME_LEN: usize = 64;
 const MAX_UNKNOWN_VALUE_CHARS: usize = 4096;
 const MAX_UNKNOWN_KIND_LEN: usize = 32;
@@ -203,7 +221,13 @@ impl FlexibleChatMessage {
     /// Normalize this wire message into `barbatos_loader::ChatMessage`.
     pub fn into_chat_message(self) -> ChatMessage {
         let role = normalize_role(&self.role);
-        let content = self.content.and_then(flatten_content);
+        let (content, images) = match self.content {
+            Some(c) => {
+                let (content, images) = flatten_content(c);
+                (content, images)
+            }
+            None => (None, Vec::new()),
+        };
         let reasoning_content = self.reasoning_content.filter(|s| !s.is_empty());
         let tool_calls = self.tool_calls.and_then(normalize_tool_calls);
         let tool_call_id = self
@@ -222,6 +246,7 @@ impl FlexibleChatMessage {
             tool_calls,
             tool_call_id,
             name,
+            images,
         }
     }
 }
@@ -417,7 +442,7 @@ fn serialize_value_bounded(val: &Value, max_chars: usize) -> String {
     }
 }
 
-fn flatten_part(part: ContentPart) -> Option<String> {
+fn flatten_part(part: ContentPart, images: &mut Vec<ChatImage>) -> Option<String> {
     match part {
         ContentPart::PlainText(text) => (!text.is_empty()).then_some(text),
         ContentPart::Structured {
@@ -435,7 +460,7 @@ fn flatten_part(part: ContentPart) -> Option<String> {
                         .map(ImageUrlField::url)
                         .or(url.as_deref());
                     let detail = image_url.as_ref().and_then(ImageUrlField::detail);
-                    Some(format_image_placeholder(resolved_url, detail))
+                    Some(image_segment(resolved_url, detail, images))
                 }
                 "input_audio" | "audio" => Some("[audio]".to_string()),
                 "file" | "document" => Some("[file]".to_string()),
@@ -453,11 +478,11 @@ fn flatten_part(part: ContentPart) -> Option<String> {
                 }
             }
         }
-        ContentPart::Other(val) => flatten_unknown_value(val),
+        ContentPart::Other(val) => flatten_unknown_value(val, images),
     }
 }
 
-fn flatten_unknown_value(val: Value) -> Option<String> {
+fn flatten_unknown_value(val: Value, images: &mut Vec<ChatImage>) -> Option<String> {
     match val {
         Value::Null => None,
         Value::String(s) => (!s.is_empty()).then(|| cap_chars(&s, MAX_UNKNOWN_VALUE_CHARS)),
@@ -474,7 +499,7 @@ fn flatten_unknown_value(val: Value) -> Option<String> {
                 let detail = map
                     .get("image_url")
                     .and_then(|v| v.get("detail").and_then(Value::as_str));
-                return Some(format_image_placeholder(url, detail));
+                return Some(image_segment(url, detail, images));
             }
             Some(serialize_value_bounded(&val, MAX_UNKNOWN_VALUE_CHARS))
         }
@@ -482,13 +507,14 @@ fn flatten_unknown_value(val: Value) -> Option<String> {
     }
 }
 
-fn flatten_content(content: FlexibleContent) -> Option<String> {
-    match content {
+fn flatten_content(content: FlexibleContent) -> (Option<String>, Vec<ChatImage>) {
+    let mut images = Vec::new();
+    let content = match content {
         FlexibleContent::Text(s) => Some(s),
         FlexibleContent::Parts(parts) => {
             let mut segments = Vec::with_capacity(parts.len());
             for part in parts {
-                if let Some(seg) = flatten_part(part) {
+                if let Some(seg) = flatten_part(part, &mut images) {
                     segments.push(seg);
                 }
             }
@@ -498,7 +524,122 @@ fn flatten_content(content: FlexibleContent) -> Option<String> {
                 Some(segments.join("\n"))
             }
         }
-        FlexibleContent::Other(val) => flatten_unknown_value(val),
+        FlexibleContent::Other(val) => flatten_unknown_value(val, &mut images),
+    };
+    (content, images)
+}
+
+/// Build the flattened segment for one image part (Phase 6). The
+/// legacy placeholder is always computed first: when the image bytes
+/// can be extracted inline (PNG/JPEG), the image is carried on
+/// `images` and the segment is its vision sentinel; otherwise the
+/// segment is the legacy placeholder text, exactly as before.
+fn image_segment(url: Option<&str>, detail: Option<&str>, images: &mut Vec<ChatImage>) -> String {
+    let placeholder = format_image_placeholder(url, detail);
+    if let Some(u) = url {
+        if let Some(data) = extract_image_bytes(u) {
+            let idx = images.len();
+            images.push(ChatImage {
+                data,
+                placeholder,
+                token_count: 0,
+            });
+            return vision_image_sentinel(idx);
+        }
+    }
+    placeholder
+}
+
+/// Extract inline image bytes from an image URL field (Phase 6).
+/// Accepts base64 `data:` URIs and bare base64 payloads; remote
+/// `http(s)` URLs are never fetched and yield `None`, as do non-image
+/// payloads. Only PNG and JPEG are accepted — the formats the engine's
+/// preprocessor decodes — gated on magic bytes so a mislabeled
+/// payload cannot reach the decoder.
+fn extract_image_bytes(url: &str) -> Option<Vec<u8>> {
+    let payload: &str = if let Some(rest) = url.strip_prefix("data:") {
+        let (meta, data) = rest.split_once(',')?;
+        if !meta.contains("base64") {
+            return None;
+        }
+        data
+    } else if url.contains("://") {
+        return None;
+    } else {
+        url
+    };
+    if payload.len() > MAX_IMAGE_PAYLOAD_CHARS {
+        return None;
+    }
+    let bytes = decode_base64(payload)?;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    let is_png = bytes.starts_with(&PNG_MAGIC);
+    let is_jpeg = bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
+    if is_png || is_jpeg {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+/// Minimal standard-alphabet base64 decoder (whitespace-tolerant,
+/// padding optional). The workspace carries no base64 dependency and
+/// this normalizer only needs the one direction.
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a') as u32 + 26),
+            b'0'..=b'9' => Some((b - b'0') as u32 + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len() / 4 * 3 + 3);
+    let mut acc: u32 = 0;
+    let mut nbits: u32 = 0;
+    for &b in input.as_bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let v = val(b)?;
+        acc = (acc << 6) | v;
+        nbits += 6;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push((acc >> nbits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Downgrade vision-carrying messages to the legacy flattened form
+/// (Phase 6): each vision sentinel in the content is replaced by the
+/// image's stored placeholder and the image bytes are dropped. Used
+/// when the selected backend cannot run the vision path, so it
+/// observes byte-for-byte the pre-vision content. Messages without
+/// images are untouched.
+pub fn downgrade_vision_messages(messages: &mut [ChatMessage]) {
+    for msg in messages.iter_mut() {
+        if msg.images.is_empty() {
+            continue;
+        }
+        if let Some(content) = msg.content.as_mut() {
+            for (idx, img) in msg.images.iter().enumerate() {
+                let sentinel = vision_image_sentinel(idx);
+                if content.contains(&sentinel) {
+                    *content = content.replace(&sentinel, &img.placeholder);
+                }
+            }
+        }
+        msg.images.clear();
     }
 }
 
@@ -616,14 +757,29 @@ mod tests {
 
         let msg: FlexibleChatMessage =
             serde_json::from_value(payload).expect("multimodal array must never fail");
-        let norm = msg.into_chat_message();
+        let mut norm = msg.into_chat_message();
         assert_eq!(norm.role, "user");
-        let text = norm.content.expect("normalized multimodal text");
+        // Phase 6: the remote-URL image keeps its legacy placeholder
+        // (never fetched); the inline PNG is carried as bytes with a
+        // vision sentinel at its position.
+        assert_eq!(norm.images.len(), 1);
+        assert_eq!(norm.images[0].placeholder, "[image: image/png]");
+        assert!(norm.images[0].data.starts_with(&[0x89, 0x50, 0x4E, 0x47]));
+        let text = norm.content.as_ref().expect("normalized multimodal text");
         assert!(text.contains("What is shown in these two images?"));
         assert!(text.contains("[image: https://example.com/diagram.png, detail=high]"));
-        assert!(text.contains("[image: image/png]"));
-        assert!(!text.contains("iVBORw0KGgo"), "base64 bytes should not bloat prompt");
+        assert!(text.contains(&vision_image_sentinel(0)));
+        assert!(!text.contains("[image: image/png]"));
+        assert!(
+            !text.contains("iVBORw0KGgo"),
+            "base64 bytes should not bloat prompt"
+        );
         assert!(text.contains("Focus on the legend."));
+        // Downgrade restores the exact legacy flattened content.
+        downgrade_vision_messages(std::slice::from_mut(&mut norm));
+        assert!(norm.images.is_empty());
+        let text = norm.content.expect("downgraded multimodal text");
+        assert!(text.contains("[image: image/png]"));
     }
 
     #[test]
@@ -748,8 +904,74 @@ mod tests {
 
         // Unknown value length cap prevents prompt amplification
         let huge = json!({ "blob": "x".repeat(20_000) });
-        let flat = flatten_unknown_value(huge).expect("capped output");
+        let flat = flatten_unknown_value(huge, &mut Vec::new()).expect("capped output");
         assert!(flat.ends_with("...[truncated]"));
         assert!(flat.chars().count() <= MAX_UNKNOWN_VALUE_CHARS + 20);
+    }
+
+    #[test]
+    fn vision_extraction_variants() {
+        // Bare base64 payload (no data: prefix, no scheme) with JPEG
+        // magic is extracted.
+        let msg: FlexibleChatMessage = serde_json::from_value(json!({
+            "role": "user",
+            "content": [
+                { "type": "image_url", "image_url": { "url": "/9j/4AAQSkZJRg==" } }
+            ]
+        }))
+        .unwrap();
+        let norm = msg.into_chat_message();
+        assert_eq!(norm.images.len(), 1);
+        assert!(norm.content.unwrap().contains(&vision_image_sentinel(0)));
+
+        // A GIF data URI is not a format the preprocessor decodes:
+        // legacy placeholder only, no carried image.
+        let msg: FlexibleChatMessage = serde_json::from_value(json!({
+            "role": "user",
+            "content": [
+                { "type": "image_url", "image_url": { "url": "data:image/gif;base64,R0lGODdhAQABAIAAAP///////ywAAAAAAQABAAACAkQBADs=" } }
+            ]
+        }))
+        .unwrap();
+        let norm = msg.into_chat_message();
+        assert!(norm.images.is_empty());
+        assert!(norm.content.unwrap().contains("[image: image/gif]"));
+
+        // Base64 that decodes to non-image bytes is not carried.
+        let msg: FlexibleChatMessage = serde_json::from_value(json!({
+            "role": "user",
+            "content": [
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,aGVsbG8gd29ybGQ=" } }
+            ]
+        }))
+        .unwrap();
+        let norm = msg.into_chat_message();
+        assert!(norm.images.is_empty());
+    }
+
+    #[test]
+    fn decode_base64_roundtrip() {
+        assert_eq!(decode_base64("TWFu").unwrap(), b"Man");
+        assert_eq!(decode_base64("TWE=").unwrap(), b"Ma");
+        assert_eq!(decode_base64("TQ==").unwrap(), b"M");
+        assert_eq!(decode_base64(" TW\nFu ").unwrap(), b"Man");
+        assert!(decode_base64("T*Fu").is_none());
+        assert_eq!(decode_base64("").unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn downgrade_is_noop_for_text_only_messages() {
+        let msgs: Vec<FlexibleChatMessage> = serde_json::from_value(json!([
+            { "role": "user", "content": "plain text" },
+            { "role": "user", "content": [
+                { "type": "image_url", "image_url": { "url": "https://example.com/x.png" } }
+            ] }
+        ]))
+        .unwrap();
+        let mut norm = normalize_messages(msgs);
+        let before: Vec<Option<String>> = norm.iter().map(|m| m.content.clone()).collect();
+        downgrade_vision_messages(&mut norm);
+        let after: Vec<Option<String>> = norm.iter().map(|m| m.content.clone()).collect();
+        assert_eq!(before, after);
     }
 }

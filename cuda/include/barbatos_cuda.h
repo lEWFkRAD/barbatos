@@ -1897,6 +1897,87 @@ int32_t barbatos_qdf2_select(
     void* stream
 );
 
+
+// ---- Qwen3-VL Vision Tower (qwen4_vision.cu) ----
+// F32 activations, BF16 weights as stored in the pack's vision/mmproj section.
+
+// Per-row LayerNorm with BF16 weight/bias (either may be NULL): out = norm(x) * w + b
+int32_t barbatos_vit_layernorm_f32(
+    const float* x,
+    const uint16_t* w_bf16,
+    const uint16_t* b_bf16,
+    float* out,
+    int32_t rows,
+    int32_t dim,
+    float eps,
+    void* stream
+);
+
+// x[row, c] += bias_bf16[c]
+int32_t barbatos_vit_add_bias_bf16_f32(
+    float* x_inout,
+    const uint16_t* bias_bf16,
+    int32_t rows,
+    int32_t dim,
+    void* stream
+);
+
+// Elementwise GELU, tanh approximation (ggml_gelu flavor, pinned to the llama.cpp reference)
+int32_t barbatos_vit_gelu_tanh_f32(const float* x, float* out, int32_t n, void* stream);
+
+// dst[p] = src[perm[p]] row-wise (spatial-merge token permutation)
+int32_t barbatos_vit_permute_rows_f32(
+    const float* src,
+    float* dst,
+    const int32_t* perm,
+    int32_t rows,
+    int32_t dim,
+    void* stream
+);
+
+// x[row] += bilinear interpolation (align-corners) of the learned position table
+// (pos_side x pos_side grid, BF16) at the row's (pos_x, pos_y) grid coordinate
+int32_t barbatos_vit_pos_embed_add_bf16(
+    float* x_inout,
+    const uint16_t* pos_bf16,
+    const int32_t* pos_x,
+    const int32_t* pos_y,
+    int32_t rows,
+    int32_t dim,
+    int32_t pos_side,
+    int32_t grid_w,
+    int32_t grid_h,
+    void* stream
+);
+
+// Vision M-RoPE (ggml rope_vision) in place on one Q or K slice of a fused
+// [rows, row_stride] buffer; slice starts at slice_offset within each row
+int32_t barbatos_vit_rope_f32(
+    float* qk,
+    int32_t slice_offset,
+    int32_t row_stride,
+    int32_t rows,
+    int32_t n_heads,
+    int32_t head_dim,
+    const int32_t* pos_x,
+    const int32_t* pos_y,
+    float theta_base,
+    void* stream
+);
+
+// Full bidirectional SDPA over a fused QKV buffer ([rows, 3 * hidden] rows:
+// Q | K | V), writing [rows, hidden]
+int32_t barbatos_vit_sdpa_f32(
+    const float* qkv,
+    float* out,
+    int32_t rows,
+    int32_t hidden,
+    int32_t n_heads,
+    float scale,
+    void* stream
+);
+
+
 #ifdef __cplusplus
 }
 #endif

@@ -7,6 +7,7 @@ pub mod dflash2;
 pub mod inkling;
 pub mod moe;
 pub mod qwen4;
+pub mod vision;
 
 pub use dense::*;
 pub use device::*;
@@ -15,3 +16,4 @@ pub use dflash2::*;
 pub use inkling::*;
 pub use moe::*;
 pub use qwen4::*;
+pub use vision::*;
