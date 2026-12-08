@@ -1,0 +1,51 @@
+{
+  "receipt_version": "1.0.0",
+  "recorded_at": "2026-12-08T01:33:55Z",
+  "engine_commit": "dae456c",
+  "hardware_fingerprint": {
+    "vendor": "nvidia",
+    "backend": "barbatos-cuda",
+    "arch_tag": "sm_120",
+    "gpu_model": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+    "gpu_count": 1,
+    "mem_class": "dedicated",
+    "vram_gib": 95.6,
+    "bandwidth_gbps": 1792.0,
+    "interconnect": "pcie5",
+    "driver_major": 615
+  },
+  "model_target": {
+    "mode": "single_qwen4",
+    "primary_model": "Qwen4-35B-A3B-Obliterated",
+    "primary_quant": "NVFP4-q8coda",
+    "primary_pack_sha256": null
+  },
+  "runtime_config": {
+    "max_ctx": 327680,
+    "slots": 12,
+    "kv_quant": "fp8",
+    "auto_residual_compact": true,
+    "dflash2_enabled": true,
+    "dflash2_draft_conf": 0.55,
+    "dflash2_batch_conf": 0.7,
+    "dflash2_verify_block": 8,
+    "qwen4_default_passes": 1,
+    "cuda_graphs": true,
+    "prefill_chunk_rows": 2048,
+    "qsa_split_k": 32,
+    "moe_m_tile": 128,
+    "tir_enabled": true,
+    "nvme_kv_slab": true
+  },
+  "profile_sha256": "1285bea9c1748a0e19b836c52db912b55a375c93ecf858047fac64fd1c13ab74",
+  "scorecard": {
+    "workload_preset": "coding",
+    "short_ttft_ms": 147.4,
+    "cold_6k_prefill_tok_s": 6843.8,
+    "warm_prefix_reuse_tok_s": 218891.9,
+    "c1_decode_tok_s": 128.5,
+    "barbatos_decode_tps": 128.5,
+    "parity_canary_passed": true,
+    "composite_score": 1.267
+  }
+}
