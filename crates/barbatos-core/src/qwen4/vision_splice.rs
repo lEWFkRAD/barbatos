@@ -231,6 +231,77 @@ pub fn splice_vision_rows_device(
     Ok(n)
 }
 
+/// Stateful cursor that hands a `Qwen4VisionEmbeddings` bundle out in
+/// per-chunk sub-bundles, in token-stream order (Phase 6). Each
+/// `take_for` call counts the `image_pad` positions in one forward
+/// chunk and returns exactly that many rows from the front of the
+/// remaining bundle (an owned copy, mirroring the chunk splitting in
+/// `forward_tokens_logits_with_vision`). `finish` proves every row was
+/// consumed, so a stream/embeddings mismatch can never pass silently.
+pub struct VisionChunkCursor<'a> {
+    emb: &'a Qwen4VisionEmbeddings,
+    image_token_id: Option<u32>,
+    off: usize,
+}
+
+impl<'a> VisionChunkCursor<'a> {
+    pub fn new(emb: &'a Qwen4VisionEmbeddings, image_token_id: Option<u32>) -> Self {
+        Self {
+            emb,
+            image_token_id,
+            off: 0,
+        }
+    }
+
+    /// Rows consumed so far.
+    pub fn consumed(&self) -> usize {
+        self.off
+    }
+
+    /// The sub-bundle for `tokens` (one forward chunk), or `None` when
+    /// the chunk carries no `image_pad` positions.
+    pub fn take_for(&mut self, tokens: &[u32]) -> Result<Option<Qwen4VisionEmbeddings>> {
+        let Some(id) = self.image_token_id else {
+            if self.emb.row_count() > 0 {
+                bail!(
+                    "vision cursor: {} rows supplied but the pack declares no image_token_id",
+                    self.emb.row_count()
+                );
+            }
+            return Ok(None);
+        };
+        let n = tokens.iter().filter(|&&t| t == id).count();
+        if n == 0 {
+            return Ok(None);
+        }
+        let end = self.off + n;
+        if end > self.emb.row_count() {
+            bail!(
+                "vision cursor: chunk needs {n} rows at offset {} but only {} remain",
+                self.off,
+                self.emb.row_count() - self.off
+            );
+        }
+        let h = self.emb.hidden();
+        let sub =
+            Qwen4VisionEmbeddings::new(self.emb.as_slice()[self.off * h..end * h].to_vec(), h)?;
+        self.off = end;
+        Ok(Some(sub))
+    }
+
+    /// Prove the whole bundle was consumed by the token stream.
+    pub fn finish(self) -> Result<()> {
+        if self.off != self.emb.row_count() {
+            bail!(
+                "vision cursor: {} of {} rows consumed (token stream / embeddings mismatch)",
+                self.off,
+                self.emb.row_count()
+            );
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,5 +507,36 @@ mod tests {
             logits.iter().any(|v| *v != 0.0),
             "degenerate all-zero logits"
         );
+    }
+
+    #[test]
+    fn cursor_hands_out_rows_in_stream_order() {
+        let vision = vision_rows(&[0.0, 0.0, 0.0]);
+        let mut cur = VisionChunkCursor::new(&vision, Some(IMG));
+        // A chunk without image tokens yields no sub-bundle.
+        assert!(cur.take_for(&[10, 20]).unwrap().is_none());
+        let sub = cur.take_for(&[IMG, 30, IMG]).unwrap().unwrap();
+        assert_eq!(sub.row_count(), 2);
+        assert_eq!(sub.row(0), &[-1.0f32; HIDDEN]);
+        assert_eq!(sub.row(1), &[-2.0f32; HIDDEN]);
+        let sub = cur.take_for(&[IMG]).unwrap().unwrap();
+        assert_eq!(sub.row(0), &[-3.0f32; HIDDEN]);
+        assert_eq!(cur.consumed(), 3);
+        cur.finish().unwrap();
+    }
+
+    #[test]
+    fn cursor_mismatch_is_a_hard_error() {
+        // More image tokens than rows: hard error, never a silent pass.
+        let vision = vision_rows(&[0.0]);
+        let mut cur = VisionChunkCursor::new(&vision, Some(IMG));
+        assert!(cur.take_for(&[IMG, IMG]).is_err());
+        // Unconsumed rows at finish: hard error.
+        let vision2 = vision_rows(&[0.0, 0.0]);
+        let cur2 = VisionChunkCursor::new(&vision2, Some(IMG));
+        assert!(cur2.finish().is_err());
+        // Rows supplied but the pack declares no image token id: error.
+        let mut cur3 = VisionChunkCursor::new(&vision2, None);
+        assert!(cur3.take_for(&[IMG]).is_err());
     }
 }
