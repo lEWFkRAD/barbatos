@@ -52,6 +52,9 @@ pub struct Qwen4SamplingParams {
     pub presence_penalty: f32,
     pub frequency_penalty: f32,
     pub repetition_penalty: f32,
+    /// Optional hard-banned token IDs (masked to `-1e30f` inside `barbatos_apply_penalties_f32`).
+    pub banned_tokens: [u32; 4],
+    pub banned_len: u8,
 }
 
 impl Qwen4SamplingParams {
@@ -64,6 +67,8 @@ impl Qwen4SamplingParams {
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
             repetition_penalty: 1.0,
+            banned_tokens: [0; 4],
+            banned_len: 0,
         }
     }
 
@@ -82,6 +87,8 @@ impl Qwen4SamplingParams {
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
             repetition_penalty: 1.0,
+            banned_tokens: [0; 4],
+            banned_len: 0,
         }
     }
 
@@ -101,10 +108,35 @@ impl Qwen4SamplingParams {
         self
     }
 
+    /// Attach up to 4 hard-banned token IDs (e.g. `<tool_call>` inside `fork_think` branches).
+    pub fn with_banned_tokens(mut self, tokens: &[u32]) -> Self {
+        self.banned_tokens = [0; 4];
+        self.banned_len = 0;
+        for &tok in tokens {
+            let n = self.banned_len as usize;
+            if n >= self.banned_tokens.len() {
+                break;
+            }
+            if !self.banned_tokens[..n].contains(&tok) {
+                self.banned_tokens[n] = tok;
+                self.banned_len += 1;
+            }
+        }
+        self
+    }
+
     pub fn has_penalties(&self) -> bool {
         self.presence_penalty.abs() > 1e-6
             || self.frequency_penalty.abs() > 1e-6
             || (self.repetition_penalty - 1.0).abs() > 1e-6
+    }
+
+    pub fn has_bans(&self) -> bool {
+        self.banned_len > 0
+    }
+
+    pub fn has_logit_modifiers(&self) -> bool {
+        self.has_penalties() || self.has_bans()
     }
 }
 
@@ -237,6 +269,8 @@ pub struct Qwen4GraphConfigKey {
     pub do_df2: bool,
     pub tap_mode: u8,
     pub tap_first_pass: bool,
+    /// Active `BARBRSI2` surgical expert overlay UID (`0` for base), isolating CUDA graphs per overlay.
+    pub overlay_uid: u64,
 }
 
 /// Lightweight GPU recurrent snapshot (`gdn_ssm` + `gdn_conv` + `ple_conv_hist`, ~88 MiB)
@@ -1211,6 +1245,8 @@ pub struct Qwen4Executor {
     pub df2_draft_conf: f32,
     /// Runtime-tunable DFlash2 batched confidence threshold (`BARBATOS_DF2_BATCH_CONF`, default 0.70).
     pub df2_batch_conf: f32,
+    /// Optional active `BARBRSI2` live surgical MoE expert overlay handle (zero-copy per-layer pointers).
+    pub active_overlay: Option<Arc<barbatos_rsi::DynamicOverlayHandle>>,
 }
 
 impl Qwen4Executor {
@@ -1226,6 +1262,10 @@ impl Qwen4Executor {
     pub fn loop_fingerprint(&self) -> Qwen4LoopFingerprint {
         let v4_uid = self.loop_v4.as_ref().map(|a| a.adapter_uid).unwrap_or(0);
         Qwen4LoopFingerprint::from_cfg(&self.loop_cfg, self.effective_passes(), v4_uid)
+    }
+
+    pub fn set_active_overlay(&mut self, overlay: Option<Arc<barbatos_rsi::DynamicOverlayHandle>>) {
+        self.active_overlay = overlay.filter(|ov| ov.uid() != 0);
     }
 
     fn graph_config_key(&self, do_df2: bool) -> Qwen4GraphConfigKey {
@@ -1260,6 +1300,7 @@ impl Qwen4Executor {
             do_df2,
             tap_mode,
             tap_first_pass,
+            overlay_uid: self.active_overlay.as_ref().map(|ov| ov.uid()).unwrap_or(0),
         }
     }
 
@@ -1479,6 +1520,7 @@ impl Qwen4Executor {
             df2_max_batch,
             df2_draft_conf,
             df2_batch_conf,
+            active_overlay: None,
         };
         *ACTIVE_QWEN4_LOOP_FP.lock() = Some(exec.loop_fingerprint());
         if let Ok(df_path) = std::env::var("BARBATOS_QWEN4_DFLASH2") {
@@ -3617,6 +3659,11 @@ impl Qwen4Executor {
                     st,
                 )
             })?;
+            let layer_expert_ptrs = self
+                .active_overlay
+                .as_ref()
+                .and_then(|ov| ov.layer_ptr_buf(lw.layer))
+                .unwrap_or(&lw.expert_ptrs);
             if rows == 1 && lw.experts_quant_type == 40 {
                 check(unsafe {
                     ffi::barbatos_moe_route_softmax_zero_1row(
@@ -3635,7 +3682,7 @@ impl Qwen4Executor {
                         self.scratch.branch_in.as_ptr() as *const f32,
                         self.scratch.exp_ids.as_ptr() as *const i32,
                         self.scratch.exp_weights.as_ptr() as *const f32,
-                        lw.expert_ptrs.as_ptr() as *const u64,
+                        layer_expert_ptrs.as_ptr() as *const u64,
                         self.scratch.moe_scratch_gu.as_mut_ptr() as *mut f32,
                         self.scratch.branch_out.as_mut_ptr() as *mut f32,
                         h_dim,
@@ -3663,7 +3710,7 @@ impl Qwen4Executor {
                         self.scratch.branch_in.as_ptr() as *const f32,
                         self.scratch.exp_ids.as_ptr() as *const i32,
                         self.scratch.exp_weights.as_ptr() as *const f32,
-                        lw.expert_ptrs.as_ptr() as *const u64,
+                        layer_expert_ptrs.as_ptr() as *const u64,
                         self.scratch.moe_scratch_gu.as_mut_ptr() as *mut f32,
                         self.scratch.branch_out.as_mut_ptr() as *mut f32,
                         self.scratch.moe_scratch_aux.as_mut_ptr(),
@@ -5221,13 +5268,27 @@ impl Qwen4Executor {
         rows: usize,
     ) -> Result<()> {
         let mut descs_h = vec![barbatos_cuda_sys::BarbatosLogitPenaltyDesc::default(); rows];
-        if sampling.has_penalties() && !slot.gen_penalty_counts.is_empty() {
-            let n_entries = slot.gen_penalty_counts.len().min(QWEN4_PENALTY_MAX_UNIQUE);
-            let mut ids_h = Vec::with_capacity(n_entries);
-            let mut cnts_h = Vec::with_capacity(n_entries);
-            for (&tok, &cnt) in slot.gen_penalty_counts.iter().take(n_entries) {
-                ids_h.push(tok as i32);
-                cnts_h.push(cnt);
+        let ban_n = (sampling.banned_len as usize).min(sampling.banned_tokens.len());
+        let has_pen = sampling.has_penalties() && !slot.gen_penalty_counts.is_empty();
+        if has_pen || ban_n > 0 {
+            let max_pen = QWEN4_PENALTY_MAX_UNIQUE.saturating_sub(ban_n);
+            let pen_n = if has_pen {
+                slot.gen_penalty_counts.len().min(max_pen)
+            } else {
+                0
+            };
+            let mut ids_h = Vec::with_capacity(pen_n + ban_n);
+            let mut cnts_h = Vec::with_capacity(pen_n + ban_n);
+            if has_pen {
+                for (&tok, &cnt) in slot.gen_penalty_counts.iter().take(pen_n) {
+                    ids_h.push(tok as i32);
+                    // Reserve 0xFFFF for hard logit bans inside apply_penalties_f32_kernel.
+                    cnts_h.push(cnt.min(0xFFFE));
+                }
+            }
+            for &btok in &sampling.banned_tokens[..ban_n] {
+                ids_h.push(btok as i32);
+                cnts_h.push(0xFFFFu16);
             }
             unsafe {
                 self.scratch.pen_ids_dev.copy_from_host_async(
@@ -5243,9 +5304,9 @@ impl Qwen4Executor {
                 presence_penalty: sampling.presence_penalty,
                 frequency_penalty: sampling.frequency_penalty,
                 repetition_penalty: sampling.repetition_penalty,
-                n_entries: n_entries as i32,
+                n_entries: ids_h.len() as i32,
                 entry_offset: 0,
-                pad0: 0,
+                pad0: if ban_n > 0 { 1 } else { 0 },
                 pad1: 0,
                 pad2: 0,
             };
@@ -5276,20 +5337,30 @@ impl Qwen4Executor {
         let mut ids_h: Vec<i32> = Vec::new();
         let mut cnts_h: Vec<u16> = Vec::new();
         for (bi, (s, &sp)) in slots.iter().zip(samplings.iter()).enumerate() {
-            if sp.has_penalties() && !s.gen_penalty_counts.is_empty() {
+            let ban_n = (sp.banned_len as usize).min(sp.banned_tokens.len());
+            let has_pen = sp.has_penalties() && !s.gen_penalty_counts.is_empty();
+            if has_pen || ban_n > 0 {
                 let off = ids_h.len();
-                let n_entries = s.gen_penalty_counts.len().min(QWEN4_PENALTY_MAX_UNIQUE);
-                for (&tok, &cnt) in s.gen_penalty_counts.iter().take(n_entries) {
-                    ids_h.push(tok as i32);
-                    cnts_h.push(cnt);
+                let max_pen = QWEN4_PENALTY_MAX_UNIQUE.saturating_sub(ban_n);
+                if has_pen {
+                    let n_entries = s.gen_penalty_counts.len().min(max_pen);
+                    for (&tok, &cnt) in s.gen_penalty_counts.iter().take(n_entries) {
+                        ids_h.push(tok as i32);
+                        cnts_h.push(cnt.min(0xFFFE));
+                    }
                 }
+                for &btok in &sp.banned_tokens[..ban_n] {
+                    ids_h.push(btok as i32);
+                    cnts_h.push(0xFFFFu16);
+                }
+                let n_total = ids_h.len() - off;
                 let desc = barbatos_cuda_sys::BarbatosLogitPenaltyDesc {
                     presence_penalty: sp.presence_penalty,
                     frequency_penalty: sp.frequency_penalty,
                     repetition_penalty: sp.repetition_penalty,
-                    n_entries: n_entries as i32,
+                    n_entries: n_total as i32,
                     entry_offset: off as i32,
-                    pad0: 0,
+                    pad0: if ban_n > 0 { 1 } else { 0 },
                     pad1: 0,
                     pad2: 0,
                 };
@@ -5330,7 +5401,7 @@ impl Qwen4Executor {
     ) -> Result<u32> {
         self.validate_tokens(tokens, false)?;
         if sampling.temperature <= 0.0
-            && !sampling.has_penalties()
+            && !sampling.has_logit_modifiers()
             && tokens.len() == 1
             && self.dflash2.is_none()
         {

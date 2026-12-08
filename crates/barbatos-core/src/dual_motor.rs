@@ -541,7 +541,10 @@ enum Qwen4GuardAction {
 #[derive(Debug)]
 struct Qwen4LoopGuard {
     reasoning_tokens: usize,
+    total_reasoning_tokens: usize,
     budget: Option<usize>,
+    per_hop_budget: Option<usize>,
+    cumulative_budget: Option<usize>,
     wrapped_think: bool,
     last_in_think: bool,
     run_id: Option<u32>,
@@ -551,9 +554,13 @@ struct Qwen4LoopGuard {
 
 impl Qwen4LoopGuard {
     fn new(budget: Option<usize>, initial_in_think: bool) -> Self {
+        let clean = budget.filter(|&b| b > 0);
         Self {
             reasoning_tokens: 0,
-            budget: budget.filter(|&b| b > 0),
+            total_reasoning_tokens: 0,
+            budget: clean,
+            per_hop_budget: clean,
+            cumulative_budget: clean.map(|b| b.saturating_mul(4)),
             wrapped_think: false,
             last_in_think: initial_in_think,
             run_id: None,
@@ -568,6 +575,17 @@ impl Qwen4LoopGuard {
         self.tail.clear();
     }
 
+    /// Reset per-hop reasoning counter and repetition window after an in-loop TIR hop returns
+    /// fresh tool results so post-hop synthesis (e.g. after `fork_think` or `read_file`) does
+    /// not get prematurely forced out of `<think>` by tokens spent on earlier hops, while still
+    /// enforcing a cumulative turn ceiling (`4 * per_hop_budget`).
+    fn reset_for_tir_hop(&mut self) {
+        self.reset_window();
+        self.reasoning_tokens = 0;
+        self.wrapped_think = false;
+        self.budget = self.per_hop_budget;
+    }
+
     fn on_token(&mut self, tok: u32, in_think: bool, allow_wrap: bool) -> Qwen4GuardAction {
         if in_think != self.last_in_think {
             self.last_in_think = in_think;
@@ -575,6 +593,7 @@ impl Qwen4LoopGuard {
         }
         if in_think {
             self.reasoning_tokens += 1;
+            self.total_reasoning_tokens += 1;
         }
         if self.run_id == Some(tok) {
             self.run_n += 1;
@@ -594,15 +613,23 @@ impl Qwen4LoopGuard {
         } else {
             0
         };
-        let budget_hit = in_think
+        let hop_budget_hit = in_think
             && !self.wrapped_think
             && self.budget.map_or(false, |b| self.reasoning_tokens >= b);
+        let cum_budget_hit = in_think
+            && !self.wrapped_think
+            && self
+                .cumulative_budget
+                .map_or(false, |cb| self.total_reasoning_tokens >= cb);
+        let budget_hit = hop_budget_hit || cum_budget_hit;
 
         if single_hit || cycle_p > 0 || budget_hit {
             let (reason, detail) = if single_hit {
                 ("single_token_repeat", self.run_n)
             } else if cycle_p > 0 {
                 ("token_cycle", cycle_p)
+            } else if cum_budget_hit && !hop_budget_hit {
+                ("cumulative_reasoning_budget", self.total_reasoning_tokens)
             } else {
                 ("reasoning_budget", self.reasoning_tokens)
             };
@@ -1606,6 +1633,18 @@ impl Qwen4PeerRuntime {
         let max_fork_cap = tir_fsm.config().max_fork_tokens.max(2048);
         let branch_budget = max_tokens.clamp(64, max_fork_cap);
 
+        // Hard-ban `<tool_call>` / `</tool_call>` special tokens inside child branches so
+        // branches inheriting the parent's tool-calling KV cache cannot emit a tool call and
+        // immediately halt on `<|im_end|>` with zero analysis.
+        let mut banned_toks: Vec<u32> = Vec::with_capacity(2);
+        if let Some(id) = self.tokenizer.special_token_id("<tool_call>") {
+            banned_toks.push(id);
+        }
+        if let Some(id) = self.tokenizer.special_token_id("</tool_call>") {
+            banned_toks.push(id);
+        }
+        let branch_sampling = sampling.with_banned_tokens(&banned_toks);
+
         // Acquire up to `tasks.len()` free sibling slots strictly via `try_lock()` in canonical
         // slot index order so concurrent chats calling `fork_think` can NEVER deadlock or stall
         // active user lanes.
@@ -1708,7 +1747,7 @@ impl Qwen4PeerRuntime {
                     let res = child_slot
                         .clone_state_from(parent_slot, &exec.stream)
                         .and_then(|()| {
-                            exec.forward_tokens_sampled(child_slot, &suffix_ids, sampling)
+                            exec.forward_tokens_sampled(child_slot, &suffix_ids, branch_sampling)
                         });
                     first_toks.push(res);
                 }
@@ -1743,7 +1782,9 @@ impl Qwen4PeerRuntime {
 
                                 let mut utf8_buf = Vec::with_capacity(64);
                                 let mut text = String::new();
-                                for _ in 0..branch_budget {
+                                let mut gen_toks = 0usize;
+                                let mut hit_budget = false;
+                                for step in 0..branch_budget {
                                     if cancel_ref.load(std::sync::atomic::Ordering::Relaxed)
                                         || is_stop(tok)
                                     {
@@ -1752,13 +1793,18 @@ impl Qwen4PeerRuntime {
                                     child_slot.record_gen_token(tok);
                                     utf8_buf.extend_from_slice(self.tokenizer.token_bytes(tok));
                                     let _ = decode_utf8_incremental(&mut utf8_buf, &mut text);
+                                    gen_toks += 1;
+                                    if step + 1 == branch_budget {
+                                        hit_budget = true;
+                                        break;
+                                    }
 
                                     let step_res = self.submit_batch_step(
                                         child_slot,
                                         tok,
                                         &[],
                                         0,
-                                        sampling,
+                                        branch_sampling,
                                         Some(active_passes),
                                     );
                                     match step_res {
@@ -1776,7 +1822,13 @@ impl Qwen4PeerRuntime {
                                 }
                                 child_slot.prefix_tokens.clear();
                                 child_slot.prefix_passes = 0;
-                                extract_fork_branch_answer(&text)
+                                let mut ans = extract_fork_branch_answer(&text);
+                                if hit_budget && !is_stop(tok) && gen_toks >= branch_budget {
+                                    ans.push_str(&format!(
+                                        "\n[branch reached {branch_budget}-token cap]"
+                                    ));
+                                }
+                                ans
                             }
                         };
                         done_ref.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -2683,7 +2735,7 @@ impl Qwen4PeerRuntime {
                     )?;
                     ps.in_think = !thinking_disabled;
                     ps.utf8_buf.clear();
-                    loop_guard.reset_window();
+                    loop_guard.reset_for_tir_hop();
                     continue;
                 }
                 break;
@@ -2732,7 +2784,7 @@ impl Qwen4PeerRuntime {
                 )?;
                 ps.in_think = !thinking_disabled;
                 ps.utf8_buf.clear();
-                loop_guard.reset_window();
+                loop_guard.reset_for_tir_hop();
                 continue;
             }
 
@@ -2877,7 +2929,7 @@ impl Qwen4PeerRuntime {
                             )?;
                             ps.in_think = !thinking_disabled;
                             ps.utf8_buf.clear();
-                            loop_guard.reset_window();
+                            loop_guard.reset_for_tir_hop();
                             continue 'gen_loop;
                         }
                         break 'gen_loop;
@@ -3428,11 +3480,11 @@ pub fn parse_qwen4_tool_batch(raw: &str) -> Vec<(String, serde_json::Value)> {
 }
 
 /// Extract concise conclusion text from a `fork_think` branch output (stripping any
-/// `<think>...</think>` wrapper, falling back to thought text if content is empty, and capping
-/// length so injected branch conclusions keep parent context crisp).
+/// `<think>...</think>` wrapper and any stray `<tool_call>` markup, falling back to thought
+/// text if content is empty, and capping length so injected branch conclusions stay crisp).
 pub fn extract_fork_branch_answer(raw: &str) -> String {
     let trimmed = raw.trim();
-    let cleaned = if let Some(idx) = trimmed.rfind("</think>") {
+    let base = if let Some(idx) = trimmed.rfind("</think>") {
         let after = trimmed[idx + "</think>".len()..].trim();
         if !after.is_empty() {
             after
@@ -3442,6 +3494,21 @@ pub fn extract_fork_branch_answer(raw: &str) -> String {
     } else {
         trimmed.trim_start_matches("<think>").trim()
     };
+    // Strip any stray plain-text `<tool_call>...</tool_call>` blocks (or trailing unclosed `<tool_call>`).
+    let mut stripped = String::with_capacity(base.len());
+    let mut cursor = base;
+    while let Some(start) = cursor.find("<tool_call>") {
+        stripped.push_str(&cursor[..start]);
+        let after_open = &cursor[start + "<tool_call>".len()..];
+        if let Some(end) = after_open.find("</tool_call>") {
+            cursor = &after_open[end + "</tool_call>".len()..];
+        } else {
+            cursor = "";
+            break;
+        }
+    }
+    stripped.push_str(cursor);
+    let cleaned = stripped.trim();
     if cleaned.is_empty() {
         return "[empty branch output]".to_string();
     }
@@ -3698,5 +3765,56 @@ mod qwen4_loop_guard_tests {
             }
         }
         assert!(stopped);
+    }
+
+    #[test]
+    fn loop_guard_resets_per_hop_reasoning_on_tir_hop_while_enforcing_cumulative_cap() {
+        let mut g = Qwen4LoopGuard::new(Some(10), true);
+        // Spend 9 reasoning tokens on hop 1 (just under budget)
+        for i in 0..9u32 {
+            assert_eq!(g.on_token(100 + i, true, true), Qwen4GuardAction::None);
+        }
+        // TIR hop returns fresh evidence -> per-hop reasoning counter resets
+        g.reset_for_tir_hop();
+        // Hop 2 can think for another 9 tokens without hitting the 10-token per-hop cap
+        for i in 0..9u32 {
+            assert_eq!(g.on_token(200 + i, true, true), Qwen4GuardAction::None);
+        }
+        // Keep doing TIR hops until cumulative cap (4 * 10 = 40) fires
+        let mut cum_hit = false;
+        for hop in 0..4u32 {
+            g.reset_for_tir_hop();
+            for i in 0..9u32 {
+                if matches!(
+                    g.on_token(300 + hop * 20 + i, true, true),
+                    Qwen4GuardAction::ForceCloseThink {
+                        reason: "cumulative_reasoning_budget",
+                        ..
+                    }
+                ) {
+                    cum_hit = true;
+                    break;
+                }
+            }
+            if cum_hit {
+                break;
+            }
+        }
+        assert!(cum_hit, "cumulative reasoning ceiling must still trigger");
+    }
+
+    #[test]
+    fn fork_branch_sampling_bans_and_answer_strips_stray_tool_calls() {
+        let sp = crate::qwen4_executor::Qwen4SamplingParams::greedy()
+            .with_banned_tokens(&[151657, 151658, 151657]);
+        assert!(sp.has_bans());
+        assert!(sp.has_logit_modifiers());
+        assert_eq!(sp.banned_len, 2);
+        assert_eq!(&sp.banned_tokens[..2], &[151657, 151658]);
+
+        let raw = "Key finding: X is faster.\n<tool_call>\n<function=read_file>\n<parameter=path>a</parameter>\n</function>\n</tool_call>\n";
+        assert_eq!(extract_fork_branch_answer(raw), "Key finding: X is faster.");
+        let only_tc = "<tool_call><function=read_file></function></tool_call>";
+        assert_eq!(extract_fork_branch_answer(only_tc), "[empty branch output]");
     }
 }
