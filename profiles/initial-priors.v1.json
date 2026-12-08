@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "generated_at": "2026-12-07T09:35:00-05:00",
+  "generated_at": "2026-12-08T01:33:55Z",
   "lookup_rules": {
     "exact_match_keys": [
       "vendor",
@@ -113,9 +113,9 @@
       "profile_id": "sm120-rtxpro6000-96g-qwen4-c12-v1",
       "provenance": {
         "status": "verified_physical",
-        "source": "onyx-linux:20-qwen4-c12.conf (2026-12-06)",
-        "engine_commit": "26e6a4c",
-        "recorded_at": "2026-12-06T12:00:00-05:00",
+        "source": "receipt:physical",
+        "engine_commit": "dae456c",
+        "recorded_at": "2026-12-08T01:33:55Z",
         "profile_sha256": "1285bea9c1748a0e19b836c52db912b55a375c93ecf858047fac64fd1c13ab74"
       },
       "hardware_fingerprint": {
@@ -186,16 +186,17 @@
         ]
       },
       "scorecard": {
-        "workload_preset": "office_multiuser",
-        "short_ttft_ms": 60.0,
-        "cold_6k_prefill_tok_s": 3875.0,
-        "warm_prefix_reuse_tok_s": 84821.0,
-        "c1_decode_tok_s": 461.5,
+        "workload_preset": "coding",
+        "short_ttft_ms": 147.4,
+        "cold_6k_prefill_tok_s": 6843.8,
+        "warm_prefix_reuse_tok_s": 218891.9,
+        "c1_decode_tok_s": 128.5,
         "c1_code_tir_decode_tok_s": 264.0,
         "c4_aggregate_tok_s": null,
         "c8_aggregate_tok_s": null,
         "parity_canary_passed": true,
-        "composite_score": null
+        "composite_score": 1.267,
+        "barbatos_decode_tps": 128.5
       }
     },
     {
@@ -704,6 +705,95 @@
         "c8_aggregate_tok_s": null,
         "parity_canary_passed": null,
         "composite_score": null
+      }
+    },
+    {
+      "schema_version": "1.0.0",
+      "profile_id": "apple-m4pro-24g-barbatos-metal-v1",
+      "provenance": {
+        "status": "verified_physical",
+        "source": "mac-m4pro:MOD-75 (barbatos-metal, Qwen4-35B-A3B-Uncensored-NVFP4.basalt)",
+        "engine_commit": "a7f8feb",
+        "recorded_at": "2026-12-07T17:32:54-05:00",
+        "profile_sha256": "e4545e7ccca9a107e59302fb018c79cd81551545c6cb76848c5e4ae9b06f4c8b"
+      },
+      "hardware_fingerprint": {
+        "vendor": "apple",
+        "backend": "barbatos-metal",
+        "arch_tag": "apple_m4",
+        "gpu_model": "Apple M4 Pro",
+        "gpu_count": 1,
+        "mem_class": "unified",
+        "vram_gib": 24,
+        "bandwidth_gbps": 273,
+        "interconnect": "unified_fabric",
+        "host_ram_gib": 24,
+        "driver_min": null,
+        "cuda_min": null,
+        "native_dtypes": [
+          "fp16",
+          "bf16",
+          "int8",
+          "nvfp4"
+        ]
+      },
+      "model_target": {
+        "mode": "single_qwen4",
+        "primary_model": "Qwen4-35B-A3B-Uncensored-NVFP4",
+        "primary_quant": "NVFP4-sparse-mmap",
+        "primary_pack_sha256": null,
+        "peer_model": null,
+        "peer_quant": null,
+        "dflash2_drafter": null,
+        "loop_adapter": null,
+        "platos_key": null
+      },
+      "runtime_config": {
+        "max_ctx": 16384,
+        "slots": 1,
+        "kv_quant": "fp8",
+        "auto_residual_compact": false,
+        "dflash2_enabled": false,
+        "dflash2_draft_conf": null,
+        "dflash2_batch_conf": null,
+        "dflash2_verify_block": null,
+        "qwen4_default_passes": 1,
+        "cuda_graphs": false,
+        "prefill_chunk_rows": 256,
+        "qsa_split_k": 32,
+        "moe_m_tile": null,
+        "tir_enabled": false,
+        "nvme_kv_slab": false,
+        "extra_env": {
+          "BARBATOS_QWEN4_SLOTS": "1",
+          "BARBATOS_QWEN4_DEFAULT_PASSES": "1",
+          "BARBATOS_QWEN4_PREFILL_CHUNK": "256",
+          "BARBATOS_QWEN4_DISABLE_GRAPH": "1",
+          "BARBATOS_PLE_PREWARM": "0"
+        }
+      },
+      "safety_envelope": {
+        "estimated_vram_gib": 19.8,
+        "min_free_vram_gib": 2.0,
+        "host_ram_reserve_pct": 15.0,
+        "max_temp_c": 95,
+        "turbofit_ceiling_tier": "24gb-unified",
+        "stepdown_ladder": [
+          "max_ctx:8192",
+          "turbofit:24gb-unified"
+        ]
+      },
+      "scorecard": {
+        "workload_preset": "interactive",
+        "short_ttft_ms": 2225.2,
+        "cold_6k_prefill_tok_s": 26.2,
+        "warm_prefix_reuse_tok_s": 10928.4,
+        "c1_decode_tok_s": 4.6,
+        "c1_code_tir_decode_tok_s": null,
+        "c4_aggregate_tok_s": null,
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": true,
+        "composite_score": 0.0404
       }
     },
     {
