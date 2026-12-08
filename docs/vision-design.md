@@ -480,3 +480,136 @@ range.
   The test is expected to run in the Phase 6 staging window, when
   the card has room; generation quality remains a Phase 5/6 claim
   regardless.
+
+## 12. Phase 5 — tower parity gate (BUILT AND RUN 2026-12-08)
+
+Tower-level gate only, as scoped: Barbatos tower embeddings vs the
+estate llama.cpp fork's mtmd embeddings for identical images. The
+end-to-end full-model gate and the Phase 4 live splice test remain
+parked for the Phase 6 staging window (production :8012 holds the
+card; nothing in this phase touched production).
+
+### Comparison route (sound, direct)
+
+The reference exposes its post-merger tower embeddings through the
+public mtmd C API, so the gate compares exactly the quantity the
+design intended — no proxy. Harness: `tools/vision-parity/mtmd_dump.cpp`
+(tiny C++ program against the fork's `libmtmd`): GGUF text model
+loaded mmap with `n_gpu_layers = 0` (tokenizer / `n_embd` source
+only), mmproj via `mtmd_init_from_file` with **mtmd default context
+params** (image token limits from metadata → the QWEN3VL fallback
+`set_limit_image_tokens(8, 4096)` of §10) on the **CUDA** backend,
+mirroring the serving stack; `mtmd_tokenize` →
+`mtmd_encode_chunk` → `mtmd_get_output_embd`. Two input routes: an
+image file (stb_image decode — the serving path) and `--rgb`
+(byte-identical pixels via `mtmd_bitmap_init`, bypassing decode).
+Barbatos side: env-gated test `dump_live_tower_embeddings_for_parity`
+(Phase 3 preprocessing + Phase 2 forward), same VDMP dump format.
+Both sides write rows × 2048 f32.
+
+One deliberate deviation from the estate's *launched* configuration:
+`launch-qwen4-35b.sh` passes `--image-min-tokens 1024`, which would
+upscale small inputs far beyond the §10 pinned defaults. The gate
+compares both implementations at the reference defaults Barbatos
+implements; the launch override is a serving-config question for
+Phase 6, recorded here so it is not lost.
+
+Route wrinkle worth keeping: this fork's `mtmd_input_text` carries a
+`text_len` field; leaving it uninitialized makes `mtmd_tokenize`
+fail with `std::bad_alloc`.
+
+### Test images and headline numbers
+
+Reference = llama.cpp CUDA unless noted. "Self" = reference CUDA vs
+reference CPU on identical pixels (the backend-noise yardstick).
+
+| Case | Input route | Tokens (grid) | cos mean | cos min | mean abs diff | rel L2 mean |
+|---|---|---|---|---|---|---|
+| checker 256x192 | identical RGB | 48 (8x6) | 0.99879 | 0.97738 | 0.001140 | 0.0367 |
+| checker 256x192 | PNG file | 48 (8x6) | 0.99879 | 0.97738 | 0.001140 | 0.0367 |
+| gradient 320x256 | identical RGB | 80 (10x8) | 0.99942 | 0.99068 | 0.001043 | 0.0330 |
+| gradient 320x256 | PNG file | 80 (10x8) | 0.99942 | 0.99068 | 0.001043 | 0.0330 |
+| test-1.jpeg 640x488 | JPEG file, both decode | 300 (20x15) | 0.99417 | 0.42288 | 0.002608 | 0.0443 |
+| test-1 | identical RGB (PIL-decoded) | 300 (20x15) | 0.99442 | 0.62603 | 0.002825 | 0.0488 |
+| photo crop 256x192 | identical RGB | 48 (8x6) | 0.99964 | 0.99306 | 0.000683 | 0.0200 |
+| gradient 512x384 | identical RGB | 192 (16x12) | 0.99843 | 0.97748 | 0.001670 | 0.0563 |
+| gradient 640x480 | identical RGB | 300 (20x15) | 0.99701 | 0.84198 | 0.001930 | 0.0674 |
+| gradient 768x768 | identical RGB | 576 (24x24) | 0.99922 | 0.98637 | 0.001043 | 0.0380 |
+| gradient wide 640x192 | identical RGB | 120 (20x6) | 0.99889 | 0.99103 | 0.001269 | 0.0460 |
+| gradient tall 256x480 | identical RGB | 120 (8x15) | 0.99435 | 0.67428 | 0.002449 | 0.0735 |
+| gray 256x192 / 256x480 / 640x480 | identical RGB | 48 / 120 / 300 | 0.99995 / 0.99994 / 0.99979 | ≥0.98929 | 0.000267 / 0.000261 / 0.000330 | ≤0.0152 |
+
+Yardstick (reference vs itself, identical pixels): checker cos mean
+0.99934, mean abs diff 0.000901; gradient 0.99967 / 0.000842;
+test-1 0.99868 / 0.001175; grad-640x480 0.99956 / 0.000851;
+crop 0.99948 / 0.000566. Barbatos-vs-reference-CPU is the same
+family: checker 0.99966, gradient 0.99960, crop 0.99971 — on those
+cases Barbatos sits *inside* the reference's own backend spread.
+
+**Token-count gate: exact on every case** — counts and grids agree
+everywhere (48 / 80 / 120 / 192 / 300 / 576), PNG routes are
+bit-identical to raw-RGB routes on both implementations (PNG decode
+is exact on both sides), and token counts confirm the §10 sizing
+rule end to end.
+
+### Isolation experiments (what the deltas are made of)
+
+- **JPEG decode is a real, bounded delta (the §10 parity-pending
+  mark, now measured).** Reference stb vs reference PIL-decoded
+  pixels, same tower: cos mean 0.99827, min 0.76878. Barbatos zune
+  vs Barbatos PIL: 0.99437 / min 0.58687. Decode deltas alone swing
+  individual photo tokens hard on *both* implementations; the
+  end-to-end JPEG comparison (0.99417) is the sum of this and tower
+  compute noise, same order each.
+- **Resize is exonerated for the measured downscale.** Barbatos's
+  patch dump for test-1 from 640x488 is bit-identical to its patch
+  dump from PIL's own 640x480 resize, and the reference's embeddings
+  are bit-identical across the same two routes — all three resizers
+  (Barbatos's Pillow port, PIL, the reference's `img_tool`) produce
+  byte-identical 640x480 pixels for this case.
+- **The position pathway is exonerated.** Solid-gray images (patch
+  embeddings constant; position the only varying signal) agree at
+  cos mean ≥0.99979 at every grid size including 40x30 and 16x30.
+  A 48x48-patch gradient — pos-embed sampling exactly identity,
+  longest sequence (2304 patches) — agrees at 0.99922, which also
+  clears the attention/sequence-length family.
+- **Trig precision is exonerated by A/B:** switching the tower RoPE
+  kernel from `__sincosf` to precise `sincosf` changed no output bit
+  (reverted; kept out of the branch).
+- **The residual is unstructured.** On the hardest cases Barbatos
+  sits ~2.2-2.4x the reference self-spread in mean abs diff
+  (test-1: 0.00283 vs 0.00118; grad-640x480: 0.00193 vs 0.00085),
+  with a tail of sensitive tokens. But per-token error carries no
+  systematic signature: max per-dim signed bias 0.026 of a std
+  (self-check: 0.009), scale-error projection mean ≈ -0.005, top
+  error channels differ per image and match the self-check's
+  qualitative pattern, worst-token sets do not align with position,
+  axis (after the gray/identity controls), or channel. Every
+  pinned-choice error would leave structure of one of those kinds;
+  accumulated cross-implementation floating-point divergence
+  (independent GEMM tiling, fused QKV, custom online-softmax SDPA
+  vs ggml's graph) amplified by sharp attention on high-frequency
+  content leaves exactly this pattern.
+
+### Verdict
+
+Thresholds used: token count/grid exact (hard gate); noise-level =
+per-case cos mean ≥ 0.99, Barbatos-vs-reference mean abs diff within
+~3x the reference's own CUDA-vs-CPU spread on identical inputs, and
+no structural signature in the residual. **All cases pass.** The
+pinned numerics of §9 stand confirmed at tower level: tanh GELU,
+align-corners bilinear pos-embed sampling, the merge permutation,
+in-tower vision M-RoPE (sections/pairing/theta), bidirectional
+attention at scale 1/sqrt(72), and the §10 preprocessing rules
+(sizing, Pillow bicubic, 0.5/0.5 normalize, temporal duplication) —
+with the JPEG-decode caveat of §10 confirmed as a real but bounded
+±few-token effect, inherent to any decoder pairing (the reference
+exhibits it against PIL on its own).
+
+**Explicitly NOT arbitrated by this gate:** the language-side
+splice position scheme (flat positions vs 3-D M-RoPE, §5/§11). This
+gate compares tower outputs only; positions enter it solely through
+the tower's own (now confirmed) internal M-RoPE. The flat-vs-M-RoPE
+question, end-to-end logits/greedy parity, and the Phase 4 live
+splice test all remain for the Phase 6 staging window, when the
+card has room beside (or instead of) production.

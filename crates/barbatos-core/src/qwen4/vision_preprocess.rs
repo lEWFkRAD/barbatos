@@ -778,4 +778,106 @@ mod tests {
             "degenerate all-zero embeddings"
         );
     }
+
+    // ---- Phase 5 tower-parity dump (env-gated) --------------------------
+    //
+    // Writes the tower embeddings for one image to a VDMP binary dump
+    // (magic "VDMP", u32 rows, u32 width, u32 grid_nx, u32 grid_ny,
+    // then f32 rows) for comparison against the llama.cpp mtmd
+    // reference (tools/vision-parity/mtmd_dump.cpp). Also writes the
+    // preprocessed patch tensor next to it as `<out>.patches` in the
+    // same format (rows = patch count, width = patch_dim).
+    //
+    // Env: BARBATOS_TEST_VISION_PACK + BARBATOS_TEST_VISION_DUMP=<out>
+    // and exactly one input route:
+    //   BARBATOS_TEST_VISION_IMAGE=<file>          (decode from bytes)
+    //   BARBATOS_TEST_VISION_RGB=<file> + _RGB_W + _RGB_H (raw RGB24)
+    #[test]
+    fn dump_live_tower_embeddings_for_parity() {
+        use barbatos_cuda_sys::CudaStream;
+        use barbatos_loader::BasaltContainer;
+
+        use super::super::vision::{Qwen4VisionConfig, Qwen4VisionTower, Qwen4VisionWeights};
+
+        let Ok(pack_path) = std::env::var("BARBATOS_TEST_VISION_PACK") else {
+            return;
+        };
+        let Ok(dump_path) = std::env::var("BARBATOS_TEST_VISION_DUMP") else {
+            return;
+        };
+        if !std::path::Path::new(&pack_path).exists() {
+            return;
+        }
+        let Ok(stream) = CudaStream::new() else {
+            return;
+        };
+        let pack = BasaltContainer::open(&pack_path).expect("open live pack");
+        let spec = pack.vision_tower().expect("vision tower spec").clone();
+        let cfg = Qwen4VisionConfig::from_spec(&spec).expect("config");
+        let pp = Qwen4ImagePreprocessor::from_vision_config(&cfg);
+
+        let pre = if let Ok(image_path) = std::env::var("BARBATOS_TEST_VISION_IMAGE") {
+            let bytes = std::fs::read(&image_path).expect("read test image");
+            pp.preprocess_image_bytes(&bytes).expect("preprocess bytes")
+        } else if let Ok(rgb_path) = std::env::var("BARBATOS_TEST_VISION_RGB") {
+            let w: usize = std::env::var("BARBATOS_TEST_VISION_RGB_W")
+                .expect("RGB_W")
+                .parse()
+                .expect("RGB_W parse");
+            let h: usize = std::env::var("BARBATOS_TEST_VISION_RGB_H")
+                .expect("RGB_H")
+                .parse()
+                .expect("RGB_H parse");
+            let rgb = std::fs::read(&rgb_path).expect("read raw rgb");
+            assert_eq!(rgb.len(), w * h * 3, "raw rgb size");
+            pp.preprocess_rgb8(&rgb, w, h).expect("preprocess rgb")
+        } else {
+            return;
+        };
+
+        fn write_vdmp(path: &str, rows: &[f32], n_rows: usize, width: usize, nx: usize, ny: usize) {
+            let mut buf = Vec::with_capacity(20 + rows.len() * 4);
+            buf.extend_from_slice(b"VDMP");
+            for v in [n_rows as u32, width as u32, nx as u32, ny as u32] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in rows {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(path, buf).expect("write dump");
+        }
+
+        let tokens = pre.num_image_tokens(cfg.spatial_merge);
+        write_vdmp(
+            &format!("{dump_path}.patches"),
+            &pre.patches,
+            pre.grid_w * pre.grid_h,
+            cfg.patch_dim,
+            pre.grid_w,
+            pre.grid_h,
+        );
+
+        let weights = Qwen4VisionWeights::load(&pack, &cfg, &stream).expect("tower weights");
+        let tower = Qwen4VisionTower::new(cfg, weights).expect("tower");
+        let out = tower
+            .forward_host(&pre.patches, pre.grid_w, pre.grid_h, &stream)
+            .expect("tower forward");
+        assert_eq!(out.len(), tokens * cfg.out_dim);
+        write_vdmp(
+            &dump_path,
+            &out,
+            tokens,
+            cfg.out_dim,
+            pre.resized_width / 32,
+            pre.resized_height / 32,
+        );
+        eprintln!(
+            "vision parity dump: {} tokens (grid {}x{}), resized {}x{} -> {dump_path}",
+            tokens,
+            pre.resized_width / 32,
+            pre.resized_height / 32,
+            pre.resized_width,
+            pre.resized_height
+        );
+    }
 }
