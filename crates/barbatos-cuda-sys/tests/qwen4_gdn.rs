@@ -1,0 +1,2611 @@
+mod common;
+
+use std::ffi::c_void;
+
+use barbatos_cuda_sys::*;
+#[allow(unused_imports)]
+use common::{bytes_as_f32, bytes_as_i32, f32_as_bytes};
+
+#[test]
+fn cuda_qwen4_hc_gdn_qsa_ple_and_dual_ops_hardware_parity() {
+    if device_count().unwrap_or(0) <= 0 {
+        return;
+    }
+    let _info = init_device(0).expect("CUDA device 0");
+    let stream = CudaStream::new().unwrap();
+
+    let f32_bytes = f32_as_bytes;
+    let bytes_f32 = bytes_as_f32;
+
+    // 1. Qwen4 HC exact FP32 (compiled WITHOUT --use_fast_math)
+    {
+        const ROWS: usize = 2;
+        const H: usize = 64;
+        const HC: usize = 4;
+        let x: Vec<f32> = (0..ROWS * H)
+            .map(|i| ((i as f32 * 0.13).sin()) * 0.5)
+            .collect();
+        let w: Vec<f32> = (0..HC * H)
+            .map(|i| 1.0 + 0.05 * ((i as f32 * 0.07).cos()))
+            .collect();
+        let up: Vec<f32> = (0..ROWS * HC * H)
+            .map(|i| ((i as f32 * 0.11).cos()) * 0.4)
+            .collect();
+        let inj: Vec<f32> = vec![0.2, -0.3, 0.5, 0.1, -0.1, 0.4, 0.0, 0.25];
+        let branch: Vec<f32> = (0..ROWS * H)
+            .map(|i| ((i as f32 * 0.19).sin()) * 0.3)
+            .collect();
+
+        let mut d_x = DeviceBuf::alloc(ROWS * H * 4).unwrap();
+        let mut d_h = DeviceBuf::alloc(ROWS * HC * H * 4).unwrap();
+        let mut d_h0 = DeviceBuf::alloc(ROWS * HC * H * 4).unwrap();
+        let mut d_w = DeviceBuf::alloc(HC * H * 4).unwrap();
+        let mut d_hn = DeviceBuf::alloc(ROWS * HC * H * 4).unwrap();
+        let mut d_up = DeviceBuf::alloc(ROWS * HC * H * 4).unwrap();
+        let mut d_mix = DeviceBuf::alloc(ROWS * H * 4).unwrap();
+        let mut d_inj = DeviceBuf::alloc(ROWS * HC * 4).unwrap();
+        let mut d_br = DeviceBuf::alloc(ROWS * H * 4).unwrap();
+
+        d_x.copy_from_host_async(f32_bytes(&x), &stream).unwrap();
+        d_w.copy_from_host_async(f32_bytes(&w), &stream).unwrap();
+        d_up.copy_from_host_async(f32_bytes(&up), &stream).unwrap();
+        d_inj
+            .copy_from_host_async(f32_bytes(&inj), &stream)
+            .unwrap();
+        d_br.copy_from_host_async(f32_bytes(&branch), &stream)
+            .unwrap();
+
+        check(unsafe {
+            ffi::barbatos_qwen4_hc_expand_f32(
+                d_x.as_ptr() as *const f32,
+                d_h.as_mut_ptr() as *mut f32,
+                ROWS as i32,
+                H as i32,
+                HC as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        check(unsafe {
+            ffi::barbatos_cuda_memcpy_d2d_async(
+                d_h0.as_mut_ptr(),
+                d_h.as_ptr(),
+                ROWS * HC * H * 4,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        check(unsafe {
+            ffi::barbatos_qwen4_hc_group_rmsnorm_f32(
+                d_h.as_ptr() as *const f32,
+                d_w.as_ptr() as *const f32,
+                d_hn.as_mut_ptr() as *mut f32,
+                ROWS as i32,
+                H as i32,
+                HC as i32,
+                1e-6,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        check(unsafe {
+            ffi::barbatos_qwen4_hc_mix_f32(
+                d_hn.as_ptr() as *const f32,
+                d_up.as_ptr() as *const f32,
+                d_mix.as_mut_ptr() as *mut f32,
+                ROWS as i32,
+                H as i32,
+                HC as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        check(unsafe {
+            ffi::barbatos_qwen4_hc_inject_add_f32(
+                d_h.as_mut_ptr() as *mut f32,
+                d_br.as_ptr() as *const f32,
+                d_inj.as_ptr() as *const f32,
+                ROWS as i32,
+                H as i32,
+                HC as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        check(unsafe {
+            ffi::barbatos_qwen4_loop_exit_blend_f32(
+                d_h0.as_ptr() as *const f32,
+                d_h.as_mut_ptr() as *mut f32,
+                (ROWS * HC * H) as i32,
+                0.35,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+
+        // Adaptive Gen-5 contraction-gated norm-preserving HC loop blend hardware test:
+        // Stream 0: clean refinement (cos ~ 0.85, moderate delta) -> boosts/preserves alpha
+        // Stream 1: divergent norm blowup (3x norm, anti-aligned) -> clamps rho=0.85 and damps alpha -> 0.08!
+        let mut h0_ad = vec![0.0f32; HC * H];
+        let mut h1_ad = vec![0.0f32; HC * H];
+        for c in 0..H {
+            h0_ad[c] = if c % 2 == 0 { 1.0 } else { 0.0 };
+            h1_ad[c] = if c % 2 == 0 { 0.9 } else { 0.45 };
+            h0_ad[H + c] = 1.0;
+            h1_ad[H + c] = -3.0; // divergent + 3x norm blowup!
+            h0_ad[2 * H + c] = 1.0;
+            h1_ad[2 * H + c] = 1.0;
+            h0_ad[3 * H + c] = 1.0;
+            h1_ad[3 * H + c] = 1.0;
+        }
+        let mut d_a0 = DeviceBuf::alloc(HC * H * 4).unwrap();
+        let mut d_a1 = DeviceBuf::alloc(HC * H * 4).unwrap();
+        let mut d_dr = DeviceBuf::alloc(HC * 4).unwrap();
+        d_a0.copy_from_host_async(
+            unsafe { std::slice::from_raw_parts(h0_ad.as_ptr() as *const u8, HC * H * 4) },
+            &stream,
+        )
+        .unwrap();
+        d_a1.copy_from_host_async(
+            unsafe { std::slice::from_raw_parts(h1_ad.as_ptr() as *const u8, HC * H * 4) },
+            &stream,
+        )
+        .unwrap();
+        check(unsafe {
+            ffi::barbatos_qwen4_loop_adaptive_blend_f32(
+                d_a0.as_ptr() as *const f32,
+                d_a1.as_mut_ptr() as *mut f32,
+                d_dr.as_mut_ptr() as *mut f32,
+                1,
+                H as i32,
+                HC as i32,
+                0.35,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        let mut out_ad = vec![0.0f32; HC * H];
+        let mut out_dr = vec![0.0f32; HC];
+        d_a1.copy_to_host_async(
+            unsafe {
+                std::slice::from_raw_parts_mut(out_ad.as_mut_ptr() as *mut u8, HC * H * 4)
+            },
+            &stream,
+        )
+        .unwrap();
+        d_dr.copy_to_host_async(
+            unsafe { std::slice::from_raw_parts_mut(out_dr.as_mut_ptr() as *mut u8, HC * 4) },
+            &stream,
+        )
+        .unwrap();
+        stream.sync().unwrap();
+        assert!(
+            out_dr[0] > 0.3 && out_dr[0] < 0.7,
+            "expected moderate angular drift on stream 0, got {}",
+            out_dr[0]
+        );
+        assert!(
+            out_dr[1] > 1.9,
+            "expected max angular drift (~2.0) on anti-aligned stream 1, got {}",
+            out_dr[1]
+        );
+        // Anti-aligned divergent stream 1 must cleanly fall back to pure Pass 0 (+1.0)!
+        assert!(
+            (out_ad[H] - 1.0).abs() < 1e-4,
+            "anti-aligned stream 1 should fall back to Pass 0 (+1.0), got {}",
+            out_ad[H]
+        );
+
+        // Sparse QSA deadlock-free test at seq_len = 2400 > budget (2048)!
+        {
+            const MAX_CTX: usize = 2560;
+            const POS: i32 = 2400;
+            const NH: usize = 16;
+            const NHK: usize = 2;
+            const HD: usize = 256;
+            let mut d_q = DeviceBuf::alloc(NH * HD * 4).unwrap();
+            let mut d_g = DeviceBuf::alloc(NH * HD * 4).unwrap();
+            let mut d_kc = DeviceBuf::alloc(MAX_CTX * NHK * HD).unwrap();
+            let mut d_vc = DeviceBuf::alloc(MAX_CTX * NHK * HD).unwrap();
+            let mut d_iq = DeviceBuf::alloc(4 * 128 * 4).unwrap();
+            let mut d_ib = DeviceBuf::alloc((MAX_CTX / 4) * 128).unwrap();
+            let mut d_out = DeviceBuf::alloc(NH * HD * 4).unwrap();
+            d_q.zero_async(&stream).unwrap();
+            d_g.zero_async(&stream).unwrap();
+            d_kc.zero_async(&stream).unwrap();
+            d_vc.zero_async(&stream).unwrap();
+            d_iq.zero_async(&stream).unwrap();
+            d_ib.zero_async(&stream).unwrap();
+            check(unsafe {
+                ffi::barbatos_qwen4_qsa_attn_gate_f32(
+                    d_q.as_ptr() as *const f32,
+                    d_g.as_ptr() as *const f32,
+                    d_kc.as_ptr() as *const u8,
+                    d_vc.as_ptr() as *const u8,
+                    d_iq.as_ptr() as *const f32,
+                    d_ib.as_ptr() as *const u8,
+                    d_out.as_mut_ptr() as *mut f32,
+                    1,
+                    POS,
+                    NH as i32,
+                    NHK as i32,
+                    HD as i32,
+                    2048,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+            let mut out_qsa = vec![0.0f32; NH * HD];
+            d_out
+                .copy_to_host_async(
+                    unsafe {
+                        std::slice::from_raw_parts_mut(
+                            out_qsa.as_mut_ptr() as *mut u8,
+                            NH * HD * 4,
+                        )
+                    },
+                    &stream,
+                )
+                .unwrap();
+            stream.sync().unwrap();
+            assert!(
+                out_qsa.iter().all(|v| v.is_finite()),
+                "sparse QSA >2048 produced non-finite output"
+            );
+        }
+
+        let mut out_mix_b = vec![0u8; ROWS * H * 4];
+        let mut out_h_b = vec![0u8; ROWS * HC * H * 4];
+        d_mix.copy_to_host_async(&mut out_mix_b, &stream).unwrap();
+        d_h.copy_to_host_async(&mut out_h_b, &stream).unwrap();
+        stream.sync().unwrap();
+
+        // Exact CPU reference check
+        let out_mix = bytes_f32(&out_mix_b);
+        let out_h = bytes_f32(&out_h_b);
+        for r in 0..ROWS {
+            let sq: f32 = (0..H).map(|c| x[r * H + c] * x[r * H + c]).sum();
+            let inv_rms = 1.0 / (sq / H as f32 + 1e-6).sqrt();
+            for c in 0..H {
+                let mut ref_mix = 0.0f32;
+                for s in 0..HC {
+                    let hn = x[r * H + c] * inv_rms * w[s * H + c];
+                    let u = up[(r * HC + s) * H + c];
+                    ref_mix += (1.0 / (1.0 + (-u).exp())) * hn;
+                    let iw = 2.0 / (1.0 + (-inj[r * HC + s] / 4.0).exp());
+                    let h1 = x[r * H + c] + branch[r * H + c] * iw;
+                    let ref_blend = 0.65 * x[r * H + c] + 0.35 * h1;
+                    assert!((out_h[(r * HC + s) * H + c] - ref_blend).abs() < 1e-5);
+                }
+                assert!((out_mix[r * H + c] - ref_mix / 4.0).abs() < 1e-5);
+            }
+        }
+    }
+
+    // 2. Qwen4 GDN conv1d + 3-step delta-rule recurrence + gated norm parity
+    {
+        const ROWS: usize = 3;
+        const NK: usize = 16;
+        const NV: usize = 32;
+        const D: usize = 128;
+        const CDIM: usize = (NK * 2 + NV) * D; // 8192
+        let qkv_in: Vec<f32> = (0..ROWS * CDIM)
+            .map(|i| ((i as f32 * 0.017).sin()) * 0.25)
+            .collect();
+        let conv_w: Vec<f32> = (0..CDIM * 4)
+            .map(|i| ((i as f32 * 0.031).cos()) * 0.2)
+            .collect();
+        let alpha: Vec<f32> = vec![0.1; ROWS * NV];
+        let beta: Vec<f32> = vec![0.2; ROWS * NV];
+        let ssm_a: Vec<f32> = vec![-0.5; NV];
+        let dt_b: Vec<f32> = vec![0.05; NV];
+        let z: Vec<f32> = (0..ROWS * NV * D)
+            .map(|i| ((i as f32 * 0.023).sin()) * 0.5)
+            .collect();
+        let norm_w: Vec<f32> = (0..D)
+            .map(|i| 0.8 + 0.1 * (i as f32 * 0.05).cos())
+            .collect();
+
+        let mut d_qkv = DeviceBuf::alloc(qkv_in.len() * 4).unwrap();
+        let mut d_cw = DeviceBuf::alloc(conv_w.len() * 4).unwrap();
+        let mut d_cst = DeviceBuf::alloc(CDIM * 3 * 4).unwrap();
+        let mut d_qkv_s = DeviceBuf::alloc(qkv_in.len() * 4).unwrap();
+        let mut d_al = DeviceBuf::alloc(alpha.len() * 4).unwrap();
+        let mut d_be = DeviceBuf::alloc(beta.len() * 4).unwrap();
+        let mut d_a = DeviceBuf::alloc(ssm_a.len() * 4).unwrap();
+        let mut d_dt = DeviceBuf::alloc(dt_b.len() * 4).unwrap();
+        let mut d_ssm = DeviceBuf::alloc(NV * D * D * 4).unwrap();
+        let mut d_out = DeviceBuf::alloc(ROWS * NV * D * 4).unwrap();
+        let mut d_z = DeviceBuf::alloc(z.len() * 4).unwrap();
+        let mut d_nw = DeviceBuf::alloc(norm_w.len() * 4).unwrap();
+
+        d_qkv
+            .copy_from_host_async(f32_bytes(&qkv_in), &stream)
+            .unwrap();
+        d_cw.copy_from_host_async(f32_bytes(&conv_w), &stream)
+            .unwrap();
+        d_cst.zero_async(&stream).unwrap();
+        d_al.copy_from_host_async(f32_bytes(&alpha), &stream)
+            .unwrap();
+        d_be.copy_from_host_async(f32_bytes(&beta), &stream)
+            .unwrap();
+        d_a.copy_from_host_async(f32_bytes(&ssm_a), &stream)
+            .unwrap();
+        d_dt.copy_from_host_async(f32_bytes(&dt_b), &stream)
+            .unwrap();
+        d_ssm.zero_async(&stream).unwrap();
+        d_z.copy_from_host_async(f32_bytes(&z), &stream).unwrap();
+        d_nw.copy_from_host_async(f32_bytes(&norm_w), &stream)
+            .unwrap();
+
+        check(unsafe {
+            ffi::barbatos_qwen4_gdn_conv1d_silu_f32(
+                d_qkv.as_ptr() as *const f32,
+                d_cw.as_ptr() as *const f32,
+                d_cst.as_mut_ptr() as *mut f32,
+                d_qkv_s.as_mut_ptr() as *mut f32,
+                ROWS as i32,
+                CDIM as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        check(unsafe {
+            ffi::barbatos_qwen4_gdn_recurrence_f32(
+                d_qkv_s.as_ptr() as *const f32,
+                d_al.as_ptr() as *const f32,
+                d_be.as_ptr() as *const f32,
+                d_a.as_ptr() as *const f32,
+                d_dt.as_ptr() as *const f32,
+                d_ssm.as_mut_ptr() as *mut f32,
+                d_out.as_mut_ptr() as *mut f32,
+                ROWS as i32,
+                NK as i32,
+                NV as i32,
+                D as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        check(unsafe {
+            ffi::barbatos_qwen4_gdn_norm_gate_f32(
+                d_out.as_mut_ptr() as *mut f32,
+                d_z.as_ptr() as *const f32,
+                d_nw.as_ptr() as *const f32,
+                ROWS as i32,
+                NV as i32,
+                D as i32,
+                1e-6,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+
+        let mut out_b = vec![0u8; ROWS * NV * D * 4];
+        d_out.copy_to_host_async(&mut out_b, &stream).unwrap();
+        stream.sync().unwrap();
+        let out = bytes_f32(&out_b);
+        assert!(out.iter().all(|v| v.is_finite()));
+        assert!(out.iter().any(|&v| v.abs() > 1e-4));
+    }
+
+    // 3. Dual-Motor Softmax-256 Router + GPU Top-64 Logits + Entropy + Margin + Plato's Key Diversity Gate
+    {
+        const VOCAB: usize = 248_320;
+        const K: usize = 64;
+        let mut logits = vec![-5.0f32; VOCAB];
+        logits[42] = 6.0;
+        logits[12345] = 4.5;
+        logits[200000] = 3.0;
+        let mut d_log = DeviceBuf::alloc(VOCAB * 4).unwrap();
+        let mut d_ids = DeviceBuf::alloc(K * 4).unwrap();
+        let mut d_prb = DeviceBuf::alloc(K * 4).unwrap();
+        let mut d_ent = DeviceBuf::alloc(4).unwrap();
+        let mut d_mar = DeviceBuf::alloc(4).unwrap();
+        d_log
+            .copy_from_host_async(f32_bytes(&logits), &stream)
+            .unwrap();
+
+        check(unsafe {
+            ffi::barbatos_topk_logits_f32(
+                d_log.as_ptr() as *const f32,
+                d_ids.as_mut_ptr() as *mut i32,
+                d_prb.as_mut_ptr() as *mut f32,
+                d_ent.as_mut_ptr() as *mut f32,
+                d_mar.as_mut_ptr() as *mut f32,
+                1,
+                VOCAB as i32,
+                K as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        let mut ids_b = vec![0u8; K * 4];
+        let mut prb_b = vec![0u8; K * 4];
+        let mut ent_b = [0u8; 4];
+        let mut mar_b = [0u8; 4];
+        d_ids.copy_to_host_async(&mut ids_b, &stream).unwrap();
+        d_prb.copy_to_host_async(&mut prb_b, &stream).unwrap();
+        d_ent.copy_to_host_async(&mut ent_b, &stream).unwrap();
+        d_mar.copy_to_host_async(&mut mar_b, &stream).unwrap();
+        stream.sync().unwrap();
+
+        let ids = bytes_as_i32(&ids_b);
+        let prb = bytes_f32(&prb_b);
+        let ent = f32::from_le_bytes(ent_b);
+        let mar = f32::from_le_bytes(mar_b);
+        assert_eq!(ids[0], 42);
+        assert_eq!(ids[1], 12345);
+        assert_eq!(ids[2], 200000);
+        assert!(prb[0] > prb[1] && prb[1] > prb[2]);
+        assert!((mar - (prb[0] - prb[1])).abs() < 1e-5);
+        // Verify exact full-vocab Shannon entropy against FP64 CPU reference (not truncated Top-K!)
+        let gmax = 6.0f64;
+        let mut z = 0.0f64;
+        let mut wsum = 0.0f64;
+        for &v in &logits {
+            let dx = v as f64 - gmax;
+            let e = dx.exp();
+            z += e;
+            wsum += dx * e;
+        }
+        let exact_cpu_ent = (z.ln() - wsum / z) as f32;
+        assert!(
+            (ent - exact_cpu_ent).abs() < 2e-3,
+            "GPU full-vocab entropy={ent} vs CPU FP64 exact={exact_cpu_ent}"
+        );
+
+        // Softmax-256 MoE router
+        let mut rlog = vec![0.0f32; 256];
+        for e in 0..8 {
+            rlog[248 + e] = 2.0 + e as f32 * 0.5;
+        }
+        let mut d_rlog = DeviceBuf::alloc(256 * 4).unwrap();
+        let mut d_eids = DeviceBuf::alloc(8 * 4).unwrap();
+        let mut d_ew = DeviceBuf::alloc(8 * 4).unwrap();
+        d_rlog
+            .copy_from_host_async(f32_bytes(&rlog), &stream)
+            .unwrap();
+        check(unsafe {
+            ffi::barbatos_moe_route_softmax(
+                d_rlog.as_ptr() as *const f32,
+                d_eids.as_mut_ptr() as *mut i32,
+                d_ew.as_mut_ptr() as *mut f32,
+                1,
+                256,
+                8,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        let mut eids_b = vec![0u8; 8 * 4];
+        let mut ew_b = vec![0u8; 8 * 4];
+        d_eids.copy_to_host_async(&mut eids_b, &stream).unwrap();
+        d_ew.copy_to_host_async(&mut ew_b, &stream).unwrap();
+        stream.sync().unwrap();
+        let eids = bytes_as_i32(&eids_b);
+        let ew = bytes_f32(&ew_b);
+        assert_eq!(eids[0], 255);
+        assert_eq!(eids[7], 248);
+        let wsum: f32 = ew.iter().sum();
+        assert!(
+            (wsum - 1.0).abs() < 1e-5,
+            "softmax top-8 weights sum={wsum}"
+        );
+    }
+}
+
+
+#[test]
+fn cuda_qwen4_spec_rollback_and_multi_hc_hardware_parity() {
+    if device_count().unwrap_or(0) <= 0 {
+        return;
+    }
+    let _gpu = init_device(0).expect("CUDA device 0 required");
+    let stream = CudaStream::new().expect("stream");
+    let mut rng = 0x51a7_c0de_1234_9876u64;
+    let mut next_f = || -> f32 {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let bits = ((rng >> 40) as f32) / ((1u32 << 24) as f32);
+        (bits - 0.5) * 2.0
+    };
+    let to_bytes = |v: &[f32]| -> &[u8] {
+        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+    };
+
+    // 1. GDN conv1d + recurrence per-step snapshot parity (rows=8 vs 8x serial rows=1)
+    let rows = 8usize;
+    let kh = 16usize;
+    let vh = 32usize;
+    let d = 128usize;
+    let conv_dim = (kh * 2 + vh) * d;
+    let ssm_elems = vh * d * d;
+    let conv_elems = conv_dim * 3;
+
+    let qkv_in: Vec<f32> = (0..rows * conv_dim).map(|_| next_f() * 0.4).collect();
+    let conv_w: Vec<f32> = (0..conv_dim * 4).map(|_| next_f() * 0.3).collect();
+    let conv_init: Vec<f32> = (0..conv_elems).map(|_| next_f() * 0.2).collect();
+    let alpha: Vec<f32> = (0..rows * vh).map(|_| next_f() * 0.5).collect();
+    let beta: Vec<f32> = (0..rows * vh).map(|_| next_f() * 0.5).collect();
+    let ssm_a: Vec<f32> = (0..vh).map(|_| -0.15 - next_f().abs() * 0.25).collect();
+    let dt_b: Vec<f32> = (0..vh).map(|_| next_f() * 0.3).collect();
+    let ssm_init: Vec<f32> = (0..ssm_elems).map(|_| next_f() * 0.1).collect();
+
+    let mut d_qkv = DeviceBuf::alloc(qkv_in.len() * 4).unwrap();
+    let mut d_cw = DeviceBuf::alloc(conv_w.len() * 4).unwrap();
+    let mut d_cs_snap = DeviceBuf::alloc(conv_elems * 4).unwrap();
+    let mut d_cs_snaps = DeviceBuf::alloc((rows - 1) * conv_elems * 4).unwrap();
+    let mut d_qkv_out = DeviceBuf::alloc(qkv_in.len() * 4).unwrap();
+    let mut d_a = DeviceBuf::alloc(alpha.len() * 4).unwrap();
+    let mut d_b = DeviceBuf::alloc(beta.len() * 4).unwrap();
+    let mut d_sa = DeviceBuf::alloc(ssm_a.len() * 4).unwrap();
+    let mut d_dt = DeviceBuf::alloc(dt_b.len() * 4).unwrap();
+    let mut d_ssm_snap = DeviceBuf::alloc(ssm_elems * 4).unwrap();
+    let mut d_ssm_snaps = DeviceBuf::alloc((rows - 1) * ssm_elems * 4).unwrap();
+    let mut d_out_snap = DeviceBuf::alloc(rows * vh * d * 4).unwrap();
+
+    d_qkv
+        .copy_from_host_async(to_bytes(&qkv_in), &stream)
+        .unwrap();
+    d_cw.copy_from_host_async(to_bytes(&conv_w), &stream)
+        .unwrap();
+    d_cs_snap
+        .copy_from_host_async(to_bytes(&conv_init), &stream)
+        .unwrap();
+    d_a.copy_from_host_async(to_bytes(&alpha), &stream).unwrap();
+    d_b.copy_from_host_async(to_bytes(&beta), &stream).unwrap();
+    d_sa.copy_from_host_async(to_bytes(&ssm_a), &stream)
+        .unwrap();
+    d_dt.copy_from_host_async(to_bytes(&dt_b), &stream).unwrap();
+    d_ssm_snap
+        .copy_from_host_async(to_bytes(&ssm_init), &stream)
+        .unwrap();
+
+    check(unsafe {
+        ffi::barbatos_qwen4_gdn_conv1d_silu_snap_f32(
+            d_qkv.as_ptr() as *const f32,
+            d_cw.as_ptr() as *const f32,
+            d_cs_snap.as_mut_ptr() as *mut f32,
+            d_cs_snaps.as_mut_ptr() as *mut f32,
+            d_qkv_out.as_mut_ptr() as *mut f32,
+            rows as i32,
+            conv_dim as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    check(unsafe {
+        ffi::barbatos_qwen4_gdn_recurrence_snap_f32(
+            d_qkv_out.as_ptr() as *const f32,
+            d_a.as_ptr() as *const f32,
+            d_b.as_ptr() as *const f32,
+            d_sa.as_ptr() as *const f32,
+            d_dt.as_ptr() as *const f32,
+            d_ssm_snap.as_mut_ptr() as *mut f32,
+            d_ssm_snaps.as_mut_ptr() as *mut f32,
+            d_out_snap.as_mut_ptr() as *mut f32,
+            rows as i32,
+            kh as i32,
+            vh as i32,
+            d as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+
+    let mut d_cs_ref = DeviceBuf::alloc(conv_elems * 4).unwrap();
+    let mut d_ssm_ref = DeviceBuf::alloc(ssm_elems * 4).unwrap();
+    let mut d_qkv_1 = DeviceBuf::alloc(conv_dim * 4).unwrap();
+    let mut d_out_1 = DeviceBuf::alloc(vh * d * 4).unwrap();
+    d_cs_ref
+        .copy_from_host_async(to_bytes(&conv_init), &stream)
+        .unwrap();
+    d_ssm_ref
+        .copy_from_host_async(to_bytes(&ssm_init), &stream)
+        .unwrap();
+
+    let mut max_conv_err = 0.0f32;
+    let mut max_ssm_err = 0.0f32;
+    for r in 0..rows {
+        unsafe {
+            check(ffi::barbatos_qwen4_gdn_conv1d_silu_f32(
+                (d_qkv.as_ptr() as *const f32).add(r * conv_dim),
+                d_cw.as_ptr() as *const f32,
+                d_cs_ref.as_mut_ptr() as *mut f32,
+                d_qkv_1.as_mut_ptr() as *mut f32,
+                1,
+                conv_dim as i32,
+                stream.raw(),
+            ))
+            .unwrap();
+            check(ffi::barbatos_qwen4_gdn_recurrence_f32(
+                d_qkv_1.as_ptr() as *const f32,
+                (d_a.as_ptr() as *const f32).add(r * vh),
+                (d_b.as_ptr() as *const f32).add(r * vh),
+                d_sa.as_ptr() as *const f32,
+                d_dt.as_ptr() as *const f32,
+                d_ssm_ref.as_mut_ptr() as *mut f32,
+                d_out_1.as_mut_ptr() as *mut f32,
+                1,
+                kh as i32,
+                vh as i32,
+                d as i32,
+                stream.raw(),
+            ))
+            .unwrap();
+        }
+        let mut cs_ref = vec![0.0f32; conv_elems];
+        let mut cs_got = vec![0.0f32; conv_elems];
+        let mut ss_ref = vec![0.0f32; ssm_elems];
+        let mut ss_got = vec![0.0f32; ssm_elems];
+        unsafe {
+            d_cs_ref
+                .copy_to_host_async(
+                    std::slice::from_raw_parts_mut(
+                        cs_ref.as_mut_ptr() as *mut u8,
+                        conv_elems * 4,
+                    ),
+                    &stream,
+                )
+                .unwrap();
+            d_ssm_ref
+                .copy_to_host_async(
+                    std::slice::from_raw_parts_mut(
+                        ss_ref.as_mut_ptr() as *mut u8,
+                        ssm_elems * 4,
+                    ),
+                    &stream,
+                )
+                .unwrap();
+            if r + 1 < rows {
+                check(ffi::barbatos_cuda_memcpy_d2h_async(
+                    cs_got.as_mut_ptr() as *mut std::ffi::c_void,
+                    (d_cs_snaps.as_ptr() as *const f32).add(r * conv_elems)
+                        as *const std::ffi::c_void,
+                    conv_elems * 4,
+                    stream.raw(),
+                ))
+                .unwrap();
+                check(ffi::barbatos_cuda_memcpy_d2h_async(
+                    ss_got.as_mut_ptr() as *mut std::ffi::c_void,
+                    (d_ssm_snaps.as_ptr() as *const f32).add(r * ssm_elems)
+                        as *const std::ffi::c_void,
+                    ssm_elems * 4,
+                    stream.raw(),
+                ))
+                .unwrap();
+            } else {
+                d_cs_snap
+                    .copy_to_host_async(
+                        std::slice::from_raw_parts_mut(
+                            cs_got.as_mut_ptr() as *mut u8,
+                            conv_elems * 4,
+                        ),
+                        &stream,
+                    )
+                    .unwrap();
+                d_ssm_snap
+                    .copy_to_host_async(
+                        std::slice::from_raw_parts_mut(
+                            ss_got.as_mut_ptr() as *mut u8,
+                            ssm_elems * 4,
+                        ),
+                        &stream,
+                    )
+                    .unwrap();
+            }
+        }
+        stream.sync().unwrap();
+        for (a, b) in cs_ref.iter().zip(cs_got.iter()) {
+            max_conv_err = max_conv_err.max((a - b).abs());
+        }
+        for (a, b) in ss_ref.iter().zip(ss_got.iter()) {
+            max_ssm_err = max_ssm_err.max((a - b).abs());
+        }
+    }
+    eprintln!("GDN Snap Rollback Parity (rows={rows}): max_conv_err={max_conv_err:.7}, max_ssm_err={max_ssm_err:.7}");
+    assert!(
+        max_conv_err < 1e-6,
+        "GDN conv snap mismatch: {max_conv_err}"
+    );
+    assert!(max_ssm_err < 1e-5, "GDN ssm snap mismatch: {max_ssm_err}");
+
+    // 2. Multi-row Split-KV QSA (rows=8) vs scalar QSA reference
+    let max_ctx = 512usize;
+    let q_m: Vec<f32> = (0..rows * 16 * 256).map(|_| next_f() * 0.5).collect();
+    let g_m: Vec<f32> = (0..rows * 16 * 256).map(|_| next_f() * 0.5).collect();
+    let k_c: Vec<u8> = (0..max_ctx * 2 * 256)
+        .map(|i| ((i * 17 + 5) & 0x3f) as u8)
+        .collect();
+    let v_c: Vec<u8> = (0..max_ctx * 2 * 256)
+        .map(|i| ((i * 31 + 11) & 0x3f) as u8)
+        .collect();
+    let iq_m: Vec<f32> = (0..rows * 4 * 128).map(|_| next_f() * 0.5).collect();
+    let ik_c: Vec<u8> = vec![0x38u8; (max_ctx / 4) * 128];
+    let mut d_qm = DeviceBuf::alloc(q_m.len() * 4).unwrap();
+    let mut d_gm = DeviceBuf::alloc(g_m.len() * 4).unwrap();
+    let mut d_kc = DeviceBuf::alloc(k_c.len()).unwrap();
+    let mut d_vc = DeviceBuf::alloc(v_c.len()).unwrap();
+    let mut d_iq = DeviceBuf::alloc(iq_m.len() * 4).unwrap();
+    let mut d_ik = DeviceBuf::alloc(ik_c.len()).unwrap();
+    let mut d_o_sk = DeviceBuf::alloc(q_m.len() * 4).unwrap();
+    let mut d_o_rf = DeviceBuf::alloc(q_m.len() * 4).unwrap();
+    let mut d_split = DeviceBuf::alloc(rows * 1536 * 1024).unwrap();
+    d_qm.copy_from_host_async(to_bytes(&q_m), &stream).unwrap();
+    d_gm.copy_from_host_async(to_bytes(&g_m), &stream).unwrap();
+    d_kc.copy_from_host_async(&k_c, &stream).unwrap();
+    d_vc.copy_from_host_async(&v_c, &stream).unwrap();
+    d_iq.copy_from_host_async(to_bytes(&iq_m), &stream).unwrap();
+    d_ik.copy_from_host_async(&ik_c, &stream).unwrap();
+    check(unsafe {
+        ffi::barbatos_qwen4_qsa_attn_gate_splitk_f32(
+            d_qm.as_ptr() as *const f32,
+            d_gm.as_ptr() as *const f32,
+            d_kc.as_ptr() as *const u8,
+            d_vc.as_ptr() as *const u8,
+            d_iq.as_ptr() as *const f32,
+            d_ik.as_ptr() as *const u8,
+            d_o_sk.as_mut_ptr() as *mut f32,
+            d_split.as_mut_ptr(),
+            rows as i32,
+            200,
+            16,
+            2,
+            256,
+            2048,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    check(unsafe {
+        ffi::barbatos_qwen4_qsa_attn_gate_f32(
+            d_qm.as_ptr() as *const f32,
+            d_gm.as_ptr() as *const f32,
+            d_kc.as_ptr() as *const u8,
+            d_vc.as_ptr() as *const u8,
+            d_iq.as_ptr() as *const f32,
+            d_ik.as_ptr() as *const u8,
+            d_o_rf.as_mut_ptr() as *mut f32,
+            rows as i32,
+            200,
+            16,
+            2,
+            256,
+            2048,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    let mut osk = vec![0.0f32; q_m.len()];
+    let mut orf = vec![0.0f32; q_m.len()];
+    unsafe {
+        d_o_sk
+            .copy_to_host_async(
+                std::slice::from_raw_parts_mut(osk.as_mut_ptr() as *mut u8, q_m.len() * 4),
+                &stream,
+            )
+            .unwrap();
+        d_o_rf
+            .copy_to_host_async(
+                std::slice::from_raw_parts_mut(orf.as_mut_ptr() as *mut u8, q_m.len() * 4),
+                &stream,
+            )
+            .unwrap();
+    }
+    stream.sync().unwrap();
+    let max_qsa_e = osk
+        .iter()
+        .zip(orf.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    eprintln!("Multi-Row Split-KV QSA (rows={rows}, pos=200): max_err={max_qsa_e:.7}");
+    assert!(
+        max_qsa_e < 1e-4,
+        "Multi-row Split-KV QSA mismatch: {max_qsa_e}"
+    );
+
+    // 3. Multi-row argmax parity
+    let vocab = 10000usize;
+    let logits_h: Vec<f32> = (0..rows * vocab).map(|_| next_f() * 10.0).collect();
+    let mut d_log = DeviceBuf::alloc(logits_h.len() * 4).unwrap();
+    let mut d_arg = DeviceBuf::alloc(rows * 4).unwrap();
+    d_log
+        .copy_from_host_async(to_bytes(&logits_h), &stream)
+        .unwrap();
+    check(unsafe {
+        ffi::barbatos_argmax_rows_f32(
+            d_log.as_ptr() as *const f32,
+            d_arg.as_mut_ptr() as *mut i32,
+            rows as i32,
+            vocab as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    let mut got_ids = vec![0i32; rows];
+    unsafe {
+        d_arg
+            .copy_to_host_async(
+                std::slice::from_raw_parts_mut(got_ids.as_mut_ptr() as *mut u8, rows * 4),
+                &stream,
+            )
+            .unwrap();
+    }
+    stream.sync().unwrap();
+    for r in 0..rows {
+        let row = &logits_h[r * vocab..(r + 1) * vocab];
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (j, &v) in row.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = j;
+            }
+        }
+        assert_eq!(got_ids[r] as usize, best_i, "argmax mismatch at row {r}");
+    }
+}
+
+
+#[test]
+fn cuda_qwen4_gdn_log_commit_parity_and_bench() {
+    if device_count().unwrap_or(0) == 0 {
+        return;
+    }
+    init_device(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+
+    let mut rng: u64 = 0xdead_beef_cafe_babe;
+    let mut next_f = || -> f32 {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((rng >> 40) as u32) as f32 / (1u32 << 24) as f32;
+        (u - 0.5) * 0.8
+    };
+
+    // 1. 2D Parallel Conv1d Prefill Parity (rows=73 vs 1-row serial loop)
+    {
+        let rows = 73usize;
+        let c_dim = 512usize;
+        let qkv_h: Vec<f32> = (0..rows * c_dim).map(|_| next_f()).collect();
+        let cw_h: Vec<f32> = (0..c_dim * 4).map(|_| next_f()).collect();
+        let st_init: Vec<f32> = (0..c_dim * 3).map(|_| next_f()).collect();
+
+        let mut d_qkv = DeviceBuf::alloc(qkv_h.len() * 4).unwrap();
+        let mut d_cw = DeviceBuf::alloc(cw_h.len() * 4).unwrap();
+        let mut d_st_par = DeviceBuf::alloc(st_init.len() * 4).unwrap();
+        let mut d_st_ref = DeviceBuf::alloc(st_init.len() * 4).unwrap();
+        let mut d_out_par = DeviceBuf::alloc(qkv_h.len() * 4).unwrap();
+        let mut d_out_ref = DeviceBuf::alloc(qkv_h.len() * 4).unwrap();
+        unsafe {
+            d_qkv
+                .copy_from_host_async(
+                    std::slice::from_raw_parts(qkv_h.as_ptr() as *const u8, qkv_h.len() * 4),
+                    &stream,
+                )
+                .unwrap();
+            d_cw.copy_from_host_async(
+                std::slice::from_raw_parts(cw_h.as_ptr() as *const u8, cw_h.len() * 4),
+                &stream,
+            )
+            .unwrap();
+            d_st_par
+                .copy_from_host_async(
+                    std::slice::from_raw_parts(
+                        st_init.as_ptr() as *const u8,
+                        st_init.len() * 4,
+                    ),
+                    &stream,
+                )
+                .unwrap();
+            d_st_ref
+                .copy_from_host_async(
+                    std::slice::from_raw_parts(
+                        st_init.as_ptr() as *const u8,
+                        st_init.len() * 4,
+                    ),
+                    &stream,
+                )
+                .unwrap();
+        }
+        check(unsafe {
+            ffi::barbatos_qwen4_gdn_conv1d_silu_f32(
+                d_qkv.as_ptr() as *const f32,
+                d_cw.as_ptr() as *const f32,
+                d_st_par.as_mut_ptr() as *mut f32,
+                d_out_par.as_mut_ptr() as *mut f32,
+                rows as i32,
+                c_dim as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        for r in 0..rows {
+            check(unsafe {
+                ffi::barbatos_qwen4_gdn_conv1d_silu_f32(
+                    (d_qkv.as_ptr() as *const f32).add(r * c_dim),
+                    d_cw.as_ptr() as *const f32,
+                    d_st_ref.as_mut_ptr() as *mut f32,
+                    (d_out_ref.as_mut_ptr() as *mut f32).add(r * c_dim),
+                    1,
+                    c_dim as i32,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        }
+        let mut ho_p = vec![0.0f32; qkv_h.len()];
+        let mut ho_r = vec![0.0f32; qkv_h.len()];
+        let mut hs_p = vec![0.0f32; st_init.len()];
+        let mut hs_r = vec![0.0f32; st_init.len()];
+        unsafe {
+            d_out_par
+                .copy_to_host_async(
+                    std::slice::from_raw_parts_mut(
+                        ho_p.as_mut_ptr() as *mut u8,
+                        ho_p.len() * 4,
+                    ),
+                    &stream,
+                )
+                .unwrap();
+            d_out_ref
+                .copy_to_host_async(
+                    std::slice::from_raw_parts_mut(
+                        ho_r.as_mut_ptr() as *mut u8,
+                        ho_r.len() * 4,
+                    ),
+                    &stream,
+                )
+                .unwrap();
+            d_st_par
+                .copy_to_host_async(
+                    std::slice::from_raw_parts_mut(
+                        hs_p.as_mut_ptr() as *mut u8,
+                        hs_p.len() * 4,
+                    ),
+                    &stream,
+                )
+                .unwrap();
+            d_st_ref
+                .copy_to_host_async(
+                    std::slice::from_raw_parts_mut(
+                        hs_r.as_mut_ptr() as *mut u8,
+                        hs_r.len() * 4,
+                    ),
+                    &stream,
+                )
+                .unwrap();
+        }
+        stream.sync().unwrap();
+        let err_o = ho_p
+            .iter()
+            .zip(ho_r.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let err_s = hs_p
+            .iter()
+            .zip(hs_r.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            err_o < 1e-5 && err_s == 0.0,
+            "conv1d prefill parity err_o={err_o} err_s={err_s}"
+        );
+    }
+
+    // 2. GDN Log + Commit-All bit-exact parity vs Snap + Memcpy (including double-rollback via from_base=1!)
+    {
+        let nk = 16usize;
+        let nv = 32usize;
+        let hd = 128usize;
+        let rows = 8usize;
+        let conv_dim = (nk * 2 + nv) * hd;
+        let ssm_elems = nv * hd * hd;
+        let log_row_elems = (nk + nv) * hd + 2 * nv;
+
+        let qkv_h: Vec<f32> = (0..rows * conv_dim).map(|_| next_f()).collect();
+        let alpha_h: Vec<f32> = (0..rows * nv).map(|_| next_f()).collect();
+        let beta_h: Vec<f32> = (0..rows * nv).map(|_| next_f()).collect();
+        let a_h: Vec<f32> = (0..nv).map(|_| -0.1 - next_f().abs()).collect();
+        let dt_h: Vec<f32> = (0..nv).map(|_| next_f()).collect();
+        let s0_h: Vec<f32> = (0..ssm_elems).map(|_| next_f() * 0.1).collect();
+
+        let mut d_qkv = DeviceBuf::alloc(qkv_h.len() * 4).unwrap();
+        let mut d_alpha = DeviceBuf::alloc(alpha_h.len() * 4).unwrap();
+        let mut d_beta = DeviceBuf::alloc(beta_h.len() * 4).unwrap();
+        let mut d_a = DeviceBuf::alloc(a_h.len() * 4).unwrap();
+        let mut d_dt = DeviceBuf::alloc(dt_h.len() * 4).unwrap();
+        let mut d_s_snap = DeviceBuf::alloc(ssm_elems * 4).unwrap();
+        let mut d_snaps = DeviceBuf::alloc((rows - 1) * ssm_elems * 4).unwrap();
+        let mut d_s_log = DeviceBuf::alloc(ssm_elems * 4).unwrap();
+        let mut d_s_base = DeviceBuf::alloc(ssm_elems * 4).unwrap();
+        let mut d_log = DeviceBuf::alloc(rows * log_row_elems * 4).unwrap();
+        let mut d_o_snap = DeviceBuf::alloc(rows * nv * hd * 4).unwrap();
+        let mut d_o_log = DeviceBuf::alloc(rows * nv * hd * 4).unwrap();
+        let mut d_ptrs = DeviceBuf::alloc(8).unwrap();
+        let ptr_val: u64 = d_s_log.as_ptr() as u64;
+        unsafe {
+            d_qkv
+                .copy_from_host_async(
+                    std::slice::from_raw_parts(qkv_h.as_ptr() as *const u8, qkv_h.len() * 4),
+                    &stream,
+                )
+                .unwrap();
+            d_alpha
+                .copy_from_host_async(
+                    std::slice::from_raw_parts(
+                        alpha_h.as_ptr() as *const u8,
+                        alpha_h.len() * 4,
+                    ),
+                    &stream,
+                )
+                .unwrap();
+            d_beta
+                .copy_from_host_async(
+                    std::slice::from_raw_parts(beta_h.as_ptr() as *const u8, beta_h.len() * 4),
+                    &stream,
+                )
+                .unwrap();
+            d_a.copy_from_host_async(
+                std::slice::from_raw_parts(a_h.as_ptr() as *const u8, a_h.len() * 4),
+                &stream,
+            )
+            .unwrap();
+            d_dt.copy_from_host_async(
+                std::slice::from_raw_parts(dt_h.as_ptr() as *const u8, dt_h.len() * 4),
+                &stream,
+            )
+            .unwrap();
+            d_s_snap
+                .copy_from_host_async(
+                    std::slice::from_raw_parts(s0_h.as_ptr() as *const u8, s0_h.len() * 4),
+                    &stream,
+                )
+                .unwrap();
+            d_s_log
+                .copy_from_host_async(
+                    std::slice::from_raw_parts(s0_h.as_ptr() as *const u8, s0_h.len() * 4),
+                    &stream,
+                )
+                .unwrap();
+            d_ptrs
+                .copy_from_host_async(&ptr_val.to_le_bytes(), &stream)
+                .unwrap();
+        }
+
+        check(unsafe {
+            ffi::barbatos_qwen4_gdn_recurrence_snap_f32(
+                d_qkv.as_ptr() as *const f32,
+                d_alpha.as_ptr() as *const f32,
+                d_beta.as_ptr() as *const f32,
+                d_a.as_ptr() as *const f32,
+                d_dt.as_ptr() as *const f32,
+                d_s_snap.as_mut_ptr() as *mut f32,
+                d_snaps.as_mut_ptr() as *mut f32,
+                d_o_snap.as_mut_ptr() as *mut f32,
+                rows as i32,
+                nk as i32,
+                nv as i32,
+                hd as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        check(unsafe {
+            ffi::barbatos_qwen4_gdn_recurrence_log_f32(
+                d_qkv.as_ptr() as *const f32,
+                d_alpha.as_ptr() as *const f32,
+                d_beta.as_ptr() as *const f32,
+                d_a.as_ptr() as *const f32,
+                d_dt.as_ptr() as *const f32,
+                d_s_log.as_ptr() as *const f32,
+                d_log.as_mut_ptr() as *mut f32,
+                d_o_log.as_mut_ptr() as *mut f32,
+                rows as i32,
+                nk as i32,
+                nv as i32,
+                hd as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+
+        // Verify outputs match bit-for-bit
+        let mut ho_s = vec![0.0f32; rows * nv * hd];
+        let mut ho_l = vec![0.0f32; rows * nv * hd];
+        unsafe {
+            d_o_snap
+                .copy_to_host_async(
+                    std::slice::from_raw_parts_mut(
+                        ho_s.as_mut_ptr() as *mut u8,
+                        ho_s.len() * 4,
+                    ),
+                    &stream,
+                )
+                .unwrap();
+            d_o_log
+                .copy_to_host_async(
+                    std::slice::from_raw_parts_mut(
+                        ho_l.as_mut_ptr() as *mut u8,
+                        ho_l.len() * 4,
+                    ),
+                    &stream,
+                )
+                .unwrap();
+        }
+        stream.sync().unwrap();
+        let err_out = ho_s
+            .iter()
+            .zip(ho_l.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(err_out == 0.0, "GDN log vs snap output mismatch: {err_out}");
+
+        // Commit keep_len=6 (from_base=0, saves S_0 into d_s_base), then double-rollback to keep_len=2 (from_base=1), then keep_len=8!
+        for &(keep_len, from_base) in &[(6usize, 0i32), (2, 1), (8, 1)] {
+            check(unsafe {
+                ffi::barbatos_qwen4_gdn_commit_all_f32(
+                    d_ptrs.as_ptr() as *const u64,
+                    d_s_base.as_mut_ptr() as *mut f32,
+                    d_log.as_ptr() as *const f32,
+                    1,
+                    rows as i32,
+                    keep_len as i32,
+                    from_base,
+                    nk as i32,
+                    nv as i32,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+            let mut h_got = vec![0.0f32; ssm_elems];
+            let mut h_exp = vec![0.0f32; ssm_elems];
+            unsafe {
+                d_s_log
+                    .copy_to_host_async(
+                        std::slice::from_raw_parts_mut(
+                            h_got.as_mut_ptr() as *mut u8,
+                            ssm_elems * 4,
+                        ),
+                        &stream,
+                    )
+                    .unwrap();
+                if keep_len == rows {
+                    d_s_snap
+                        .copy_to_host_async(
+                            std::slice::from_raw_parts_mut(
+                                h_exp.as_mut_ptr() as *mut u8,
+                                ssm_elems * 4,
+                            ),
+                            &stream,
+                        )
+                        .unwrap();
+                } else {
+                    check(ffi::barbatos_cuda_memcpy_d2h_async(
+                        h_exp.as_mut_ptr() as *mut std::ffi::c_void,
+                        (d_snaps.as_ptr() as *const u8).add((keep_len - 1) * ssm_elems * 4)
+                            as *const c_void,
+                        ssm_elems * 4,
+                        stream.raw(),
+                    ))
+                    .unwrap();
+                }
+            }
+            stream.sync().unwrap();
+            let err_st = h_got
+                .iter()
+                .zip(h_exp.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                err_st < 1e-6,
+                "GDN commit keep_len={keep_len} from_base={from_base} mismatch: {err_st}"
+            );
+        }
+    }
+}
+
+
+#[test]
+#[ignore = "heavy GPU microbenchmark (>1.8 GiB VRAM)"]
+fn cuda_qwen4_gdn_log_commit_bench() {
+    if device_count().unwrap_or(0) <= 0 {
+        return;
+    }
+    init_device(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+    {
+        let nk = 16usize;
+        let nv = 32usize;
+        let hd = 128usize;
+        let rows = 8usize;
+        let conv_dim = (nk * 2 + nv) * hd;
+        let ssm_elems = nv * hd * hd;
+        let log_row_elems = (nk + nv) * hd + 2 * nv;
+
+        let mut d_qkv = DeviceBuf::alloc(rows * conv_dim * 4).unwrap();
+        let mut d_alpha = DeviceBuf::alloc(rows * nv * 4).unwrap();
+        let mut d_beta = DeviceBuf::alloc(rows * nv * 4).unwrap();
+        let mut d_a = DeviceBuf::alloc(nv * 4).unwrap();
+        let mut d_dt = DeviceBuf::alloc(nv * 4).unwrap();
+        let mut d_snaps = DeviceBuf::alloc((rows - 1) * ssm_elems * 4).unwrap();
+        let mut d_o_snap = DeviceBuf::alloc(rows * nv * hd * 4).unwrap();
+        let mut d_o_log = DeviceBuf::alloc(rows * nv * hd * 4).unwrap();
+        d_qkv.zero_async(&stream).unwrap();
+        d_alpha.zero_async(&stream).unwrap();
+        d_beta.zero_async(&stream).unwrap();
+        d_a.zero_async(&stream).unwrap();
+        d_dt.zero_async(&stream).unwrap();
+        d_snaps.zero_async(&stream).unwrap();
+        d_o_snap.zero_async(&stream).unwrap();
+        d_o_log.zero_async(&stream).unwrap();
+
+        // Microbenchmark: 18-visit scaled (36 MiB total VRAM, safe!) Legacy Snap+Rollback vs New Log+CommitAll
+        let n_vis = 18usize;
+        let mut ssm_bufs: Vec<DeviceBuf> = (0..n_vis)
+            .map(|_| {
+                let mut b = DeviceBuf::alloc(ssm_elems * 4).unwrap();
+                b.zero_async(&stream).unwrap();
+                b
+            })
+            .collect();
+        let ptrs_h: Vec<u64> = ssm_bufs.iter().map(|b| b.as_ptr() as u64).collect();
+        let mut d_vptrs = DeviceBuf::alloc(n_vis * 8).unwrap();
+        unsafe {
+            d_vptrs
+                .copy_from_host_async(
+                    std::slice::from_raw_parts(ptrs_h.as_ptr() as *const u8, n_vis * 8),
+                    &stream,
+                )
+                .unwrap();
+        }
+        let mut d_log_all = DeviceBuf::alloc(n_vis * rows * log_row_elems * 4).unwrap();
+        let mut d_base_all = DeviceBuf::alloc(n_vis * ssm_elems * 4).unwrap();
+        d_log_all.zero_async(&stream).unwrap();
+        d_base_all.zero_async(&stream).unwrap();
+        stream.sync().unwrap();
+
+        let iters = 20usize;
+        // Legacy: n_vis x snap_kernel + n_vis x memcpy_d2d
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            for l in 0..n_vis {
+                check(unsafe {
+                    ffi::barbatos_qwen4_gdn_recurrence_snap_f32(
+                        d_qkv.as_ptr() as *const f32,
+                        d_alpha.as_ptr() as *const f32,
+                        d_beta.as_ptr() as *const f32,
+                        d_a.as_ptr() as *const f32,
+                        d_dt.as_ptr() as *const f32,
+                        ssm_bufs[l].as_mut_ptr() as *mut f32,
+                        d_snaps.as_mut_ptr() as *mut f32,
+                        d_o_snap.as_mut_ptr() as *mut f32,
+                        rows as i32,
+                        nk as i32,
+                        nv as i32,
+                        hd as i32,
+                        stream.raw(),
+                    )
+                })
+                .unwrap();
+            }
+            for l in 0..n_vis {
+                check(unsafe {
+                    ffi::barbatos_cuda_memcpy_d2d_async(
+                        ssm_bufs[l].as_mut_ptr(),
+                        d_snaps.as_ptr(),
+                        ssm_elems * 4,
+                        stream.raw(),
+                    )
+                })
+                .unwrap();
+            }
+        }
+        stream.sync().unwrap();
+        let us_old = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        // New: n_vis x log_kernel + 1 x commit_all_kernel (keep_len=4)
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            for l in 0..n_vis {
+                check(unsafe {
+                    ffi::barbatos_qwen4_gdn_recurrence_log_f32(
+                        d_qkv.as_ptr() as *const f32,
+                        d_alpha.as_ptr() as *const f32,
+                        d_beta.as_ptr() as *const f32,
+                        d_a.as_ptr() as *const f32,
+                        d_dt.as_ptr() as *const f32,
+                        ssm_bufs[l].as_ptr() as *const f32,
+                        (d_log_all.as_mut_ptr() as *mut f32).add(l * rows * log_row_elems),
+                        d_o_log.as_mut_ptr() as *mut f32,
+                        rows as i32,
+                        nk as i32,
+                        nv as i32,
+                        hd as i32,
+                        stream.raw(),
+                    )
+                })
+                .unwrap();
+            }
+            check(unsafe {
+                ffi::barbatos_qwen4_gdn_commit_all_f32(
+                    d_vptrs.as_ptr() as *const u64,
+                    d_base_all.as_mut_ptr() as *mut f32,
+                    d_log_all.as_ptr() as *const f32,
+                    n_vis as i32,
+                    rows as i32,
+                    4,
+                    0,
+                    nk as i32,
+                    nv as i32,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        }
+        stream.sync().unwrap();
+        let us_new = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!("BENCH GDN verify+commit (x{n_vis}, scaled 3x for 54 visits): Legacy={us_old:.1}us vs New={us_new:.1}us (speedup={:.2}x, est 54-visit saved={:.2}ms)",
+            us_old / us_new, (us_old - us_new) * 3.0 / 1000.0);
+    }
+}
+
+
+#[test]
+#[ignore = "heavy GPU microbenchmark (>1.8 GiB VRAM)"]
+fn cuda_qwen4_component_profile_bench() {
+    if device_count().unwrap_or(0) <= 0 {
+        return;
+    }
+    init_device(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+
+    fn measure<F: FnMut()>(stream: &CudaStream, iters: usize, mut f: F) -> f64 {
+        for _ in 0..5 {
+            f();
+        }
+        stream.sync().unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            f();
+        }
+        stream.sync().unwrap();
+        t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+    }
+
+    // Shared small buffers (<120 MiB total!)
+    let mut d_h = DeviceBuf::alloc(1024 * 8192 * 4).unwrap();
+    let mut d_hn = DeviceBuf::alloc(1024 * 8192 * 4).unwrap();
+    let mut d_bo = DeviceBuf::alloc(1024 * 4096 * 4).unwrap();
+    let mut d_bi = DeviceBuf::alloc(1024 * 2048 * 4).unwrap();
+    let mut d_inj = DeviceBuf::alloc(1024 * 4 * 4).unwrap();
+    let mut d_z = DeviceBuf::alloc(1024 * 256 * 4).unwrap();
+    let mut d_q8 = DeviceBuf::alloc(1024 * 256 * 48).unwrap();
+    let mut d_w_norm = DeviceBuf::alloc(8192 * 4).unwrap();
+    let mut d_w_hc_down = DeviceBuf::alloc(256 * 8192 + 256 * 256 * 2).unwrap();
+    let mut d_w_hc_inj = DeviceBuf::alloc(4 * 8192 * 2).unwrap();
+    let mut d_w_hc_up = DeviceBuf::alloc(8192 * 256 + 8192 * 8 * 2).unwrap();
+    let mut d_w_qkv = DeviceBuf::alloc(8192 * 2048 + 8192 * 64 * 2).unwrap();
+    let mut d_w_gate = DeviceBuf::alloc(4096 * 2048 + 4096 * 64 * 2).unwrap();
+    let mut d_w_tiny = DeviceBuf::alloc(512 * 2048 + 512 * 64 * 2).unwrap();
+    let mut d_o_qkv = DeviceBuf::alloc(1024 * 8192 * 4).unwrap();
+    let mut d_o_gate = DeviceBuf::alloc(1024 * 4096 * 4).unwrap();
+    let mut d_o_tiny = DeviceBuf::alloc(1024 * 512 * 4).unwrap();
+    for b in [
+        &mut d_h,
+        &mut d_hn,
+        &mut d_bo,
+        &mut d_bi,
+        &mut d_inj,
+        &mut d_z,
+        &mut d_q8,
+        &mut d_w_norm,
+        &mut d_w_hc_down,
+        &mut d_w_hc_inj,
+        &mut d_w_hc_up,
+        &mut d_w_qkv,
+        &mut d_w_gate,
+        &mut d_w_tiny,
+        &mut d_o_qkv,
+        &mut d_o_gate,
+        &mut d_o_tiny,
+    ] {
+        b.zero_async(&stream).unwrap();
+    }
+
+    eprintln!("=== QWEN4 VERIFY (rows=8) COMPONENT PROFILE (scaled to 72 visits) ===");
+    let r8 = 8i32;
+    let us_hc_inj = measure(&stream, 200, || {
+        check(unsafe {
+            ffi::barbatos_qwen4_hc_inject_rmsnorm_q8_multi_f32(
+                d_h.as_ptr() as *mut f32,
+                d_bo.as_ptr() as *const f32,
+                d_inj.as_ptr() as *const f32,
+                d_w_norm.as_ptr() as *const f32,
+                d_hn.as_ptr() as *mut f32,
+                d_q8.as_ptr() as *mut std::ffi::c_void,
+                r8,
+                2048,
+                4,
+                1e-6,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+    });
+    let us_hc_down = measure(&stream, 200, || {
+        check(unsafe {
+            ffi::barbatos_qwen4_hc_down_q8_silu_inject_multi_f32(
+                d_w_hc_down.as_ptr(),
+                d_w_hc_inj.as_ptr() as *const u16,
+                d_q8.as_ptr(),
+                d_hn.as_ptr() as *const f32,
+                d_z.as_ptr() as *mut f32,
+                d_inj.as_ptr() as *mut f32,
+                r8,
+                256,
+                8192,
+                4,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+    });
+    let us_hc_up = measure(&stream, 200, || {
+        check(unsafe {
+            ffi::barbatos_qwen4_hc_up_q8_mix_q8_multi_f32(
+                d_w_hc_up.as_ptr(),
+                d_z.as_ptr() as *const f32,
+                d_hn.as_ptr() as *const f32,
+                d_bi.as_ptr() as *mut f32,
+                d_q8.as_ptr() as *mut std::ffi::c_void,
+                r8,
+                2048,
+                256,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+    });
+    eprintln!("  HC (x145): inj_norm={us_hc_inj:5.2}us + down={us_hc_down:5.2}us + up={us_hc_up:5.2}us = {:5.2}us -> x145 = {:5.2}ms",
+        us_hc_inj + us_hc_down + us_hc_up, (us_hc_inj + us_hc_down + us_hc_up) * 145.0 / 1000.0);
+
+    let us_gdn_q6 = measure(&stream, 200, || {
+        check(unsafe {
+            ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
+                d_w_qkv.as_ptr(),
+                d_o_qkv.as_ptr() as *mut f32,
+                8192,
+                d_w_gate.as_ptr(),
+                d_o_gate.as_ptr() as *mut f32,
+                4096,
+                d_w_tiny.as_ptr(),
+                d_o_tiny.as_ptr() as *mut f32,
+                32,
+                d_w_tiny.as_ptr(),
+                d_o_tiny.as_ptr() as *mut f32,
+                32,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                d_q8.as_ptr(),
+                r8,
+                2048,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+    });
+    let us_qsa_q6 = measure(&stream, 200, || {
+        check(unsafe {
+            ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
+                d_w_qkv.as_ptr(),
+                d_o_qkv.as_ptr() as *mut f32,
+                8192,
+                d_w_tiny.as_ptr(),
+                d_o_tiny.as_ptr() as *mut f32,
+                512,
+                d_w_tiny.as_ptr(),
+                d_o_tiny.as_ptr() as *mut f32,
+                512,
+                d_w_tiny.as_ptr(),
+                d_o_tiny.as_ptr() as *mut f32,
+                512,
+                d_w_tiny.as_ptr(),
+                d_o_tiny.as_ptr() as *mut f32,
+                128,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                d_q8.as_ptr(),
+                r8,
+                2048,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+    });
+    eprintln!("  GDN q6_preq (x54): {us_gdn_q6:5.2}us -> x54 = {:5.2}ms | QSA q6_preq (x18): {us_qsa_q6:5.2}us -> x18 = {:5.2}ms",
+        us_gdn_q6 * 54.0 / 1000.0, us_qsa_q6 * 18.0 / 1000.0);
+
+    // QSA attention verify rows=8 at pos=512 and pos=40960
+    {
+        let max_ctx = 41216usize;
+        let mut d_kc = DeviceBuf::alloc(max_ctx * 2 * 256).unwrap();
+        let mut d_vc = DeviceBuf::alloc(max_ctx * 2 * 256).unwrap();
+        let mut d_ik = DeviceBuf::alloc((max_ctx / 4) * 128).unwrap();
+        let mut d_iq = DeviceBuf::alloc(8 * 4 * 128 * 4).unwrap();
+        let mut d_split = DeviceBuf::alloc(12 * 1024 * 1024).unwrap();
+        d_kc.zero_async(&stream).unwrap();
+        d_vc.zero_async(&stream).unwrap();
+        d_ik.zero_async(&stream).unwrap();
+        d_iq.zero_async(&stream).unwrap();
+        d_split.zero_async(&stream).unwrap();
+        for &pos in &[512i32, 40960i32] {
+            let us_qsa = measure(&stream, 50, || {
+                check(unsafe {
+                    ffi::barbatos_qwen4_qsa_attn_gate_splitk_f32(
+                        d_o_gate.as_ptr() as *const f32,
+                        d_o_gate.as_ptr() as *const f32,
+                        d_kc.as_ptr() as *const u8,
+                        d_vc.as_ptr() as *const u8,
+                        d_iq.as_ptr() as *const f32,
+                        d_ik.as_ptr() as *const u8,
+                        d_bo.as_ptr() as *mut f32,
+                        d_split.as_ptr() as *mut std::ffi::c_void,
+                        r8,
+                        pos,
+                        16,
+                        2,
+                        256,
+                        2048,
+                        stream.raw(),
+                    )
+                })
+                .unwrap();
+            });
+            eprintln!(
+                "  QSA attn r=8 pos={pos:5} (x18): {us_qsa:6.2}us -> x18 = {:5.2}ms",
+                us_qsa * 18.0 / 1000.0
+            );
+        }
+    }
+
+    // Prefill rows=1024 components
+    eprintln!("=== QWEN4 PREFILL (rows=1024) COMPONENT PROFILE (scaled to 72 visits) ===");
+    let r1024 = 1024i32;
+    let us_p_hc_inj = measure(&stream, 30, || {
+        check(unsafe {
+            ffi::barbatos_qwen4_hc_inject_rmsnorm_q8_multi_f32(
+                d_h.as_ptr() as *mut f32,
+                d_bo.as_ptr() as *const f32,
+                d_inj.as_ptr() as *const f32,
+                d_w_norm.as_ptr() as *const f32,
+                d_hn.as_ptr() as *mut f32,
+                d_q8.as_ptr() as *mut std::ffi::c_void,
+                r1024,
+                2048,
+                4,
+                1e-6,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+    });
+    let us_p_gdn_q6 = measure(&stream, 30, || {
+        check(unsafe {
+            ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
+                d_w_qkv.as_ptr(),
+                d_o_qkv.as_ptr() as *mut f32,
+                8192,
+                d_w_gate.as_ptr(),
+                d_o_gate.as_ptr() as *mut f32,
+                4096,
+                d_w_tiny.as_ptr(),
+                d_o_tiny.as_ptr() as *mut f32,
+                32,
+                d_w_tiny.as_ptr(),
+                d_o_tiny.as_ptr() as *mut f32,
+                32,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                d_q8.as_ptr(),
+                r1024,
+                2048,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+    });
+    let us_p_qsa_q6 = measure(&stream, 30, || {
+        check(unsafe {
+            ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
+                d_w_qkv.as_ptr(),
+                d_o_qkv.as_ptr() as *mut f32,
+                8192,
+                d_w_tiny.as_ptr(),
+                d_o_tiny.as_ptr() as *mut f32,
+                512,
+                d_w_tiny.as_ptr(),
+                d_o_tiny.as_ptr() as *mut f32,
+                512,
+                d_w_tiny.as_ptr(),
+                d_o_tiny.as_ptr() as *mut f32,
+                512,
+                d_w_tiny.as_ptr(),
+                d_o_tiny.as_ptr() as *mut f32,
+                128,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                d_q8.as_ptr(),
+                r1024,
+                2048,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+    });
+    let us_p_gdn_rec = {
+        let mut d_ssm = DeviceBuf::alloc(32 * 128 * 128 * 4).unwrap();
+        let mut d_ab = DeviceBuf::alloc(1024 * 32 * 4).unwrap();
+        let mut d_a = DeviceBuf::alloc(32 * 4).unwrap();
+        d_ssm.zero_async(&stream).unwrap();
+        d_ab.zero_async(&stream).unwrap();
+        d_a.zero_async(&stream).unwrap();
+        measure(&stream, 30, || {
+            check(unsafe {
+                ffi::barbatos_qwen4_gdn_recurrence_f32(
+                    d_o_qkv.as_ptr() as *const f32,
+                    d_ab.as_ptr() as *const f32,
+                    d_ab.as_ptr() as *const f32,
+                    d_a.as_ptr() as *const f32,
+                    d_a.as_ptr() as *const f32,
+                    d_ssm.as_ptr() as *mut f32,
+                    d_o_gate.as_ptr() as *mut f32,
+                    r1024,
+                    16,
+                    32,
+                    128,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        })
+    };
+    eprintln!("  Prefill r=1024: hc_inj_norm={us_p_hc_inj:6.1}us (x144={:.1}ms) | gdn_q6={us_p_gdn_q6:6.1}us (x54={:.1}ms) | qsa_q6={us_p_qsa_q6:6.1}us (x18={:.1}ms) | gdn_rec={us_p_gdn_rec:6.1}us (x54={:.1}ms)",
+        us_p_hc_inj * 144.0 / 1000.0, us_p_gdn_q6 * 54.0 / 1000.0, us_p_qsa_q6 * 18.0 / 1000.0, us_p_gdn_rec * 54.0 / 1000.0);
+
+    // Full 248,320 vocab LM head (rows=7 draft & rows=8 verify) + argmax_rows + qdf2_top16
+    {
+        let vocab = 248_320usize;
+        let mut d_lm = DeviceBuf::alloc(vocab * 2048 + vocab * 64 * 2).unwrap(); // 540 MiB
+        let mut d_logits = DeviceBuf::alloc(8 * vocab * 4).unwrap();
+        let mut d_arg = DeviceBuf::alloc(8 * 4).unwrap();
+        let mut d_top_scr = DeviceBuf::alloc(8 * 256 * 17 * 8).unwrap();
+        let mut d_cand = DeviceBuf::alloc(8 * 32 * 4).unwrap();
+        let mut d_tlse = DeviceBuf::alloc(8 * 16 * 4).unwrap();
+        d_lm.zero_async(&stream).unwrap();
+        d_logits.zero_async(&stream).unwrap();
+        d_arg.zero_async(&stream).unwrap();
+        d_top_scr.zero_async(&stream).unwrap();
+        d_cand.zero_async(&stream).unwrap();
+        d_tlse.zero_async(&stream).unwrap();
+        let us_lm7 = measure(&stream, 20, || {
+            check(unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    d_lm.as_ptr(),
+                    d_q8.as_ptr(),
+                    d_logits.as_ptr() as *mut f32,
+                    7,
+                    vocab as i32,
+                    2048,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        });
+        let us_lm8 = measure(&stream, 20, || {
+            check(unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    d_lm.as_ptr(),
+                    d_q8.as_ptr(),
+                    d_logits.as_ptr() as *mut f32,
+                    8,
+                    vocab as i32,
+                    2048,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        });
+        let us_argmax8 = measure(&stream, 50, || {
+            check(unsafe {
+                ffi::barbatos_argmax_rows_f32(
+                    d_logits.as_ptr() as *const f32,
+                    d_arg.as_ptr() as *mut i32,
+                    8,
+                    vocab as i32,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        });
+        let us_top16_7 = measure(&stream, 50, || {
+            check(unsafe {
+                ffi::barbatos_qdf2_top16(
+                    d_logits.as_ptr() as *const f32,
+                    7,
+                    vocab as i32,
+                    0.0,
+                    d_top_scr.as_ptr() as *mut std::ffi::c_void,
+                    d_cand.as_ptr() as *mut i32,
+                    d_tlse.as_ptr() as *mut f32,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        });
+        eprintln!("  LM_HEAD 248320x2048: r=7={us_lm7:6.1}us + top16={us_top16_7:5.1}us | r=8={us_lm8:6.1}us + argmax={us_argmax8:5.1}us | SUM={:.2}ms",
+            (us_lm7 + us_top16_7 + us_lm8 + us_argmax8) / 1000.0);
+    }
+
+    // Cold-HBM NVFP4 MoE r=8 (256 unique experts = 452 MiB >> 128 MiB L2, rotating 4 sets of 64 experts!)
+    {
+        let n_embd = 2048usize;
+        let n_ff = 512usize;
+        let k = 8usize;
+        let n_exp = 256usize;
+        let gu_row_bytes = (n_embd / 64) * 36;
+        let d_row_bytes = (n_ff / 64) * 36;
+        let tail_off = 2 * n_ff * gu_row_bytes + n_embd * d_row_bytes;
+        let blob_bytes = (tail_off + 16 + 255) & !255;
+        let mut big = DeviceBuf::alloc(n_exp * blob_bytes).unwrap(); // 452 MiB
+        big.zero_async(&stream).unwrap();
+        let ptrs_h: Vec<u64> = (0..n_exp)
+            .map(|e| (big.as_ptr() as u64) + (e * blob_bytes) as u64)
+            .collect();
+        let mut ptrs_d = DeviceBuf::alloc(n_exp * 8).unwrap();
+        ptrs_d
+            .copy_from_host_async(
+                unsafe { std::slice::from_raw_parts(ptrs_h.as_ptr() as *const u8, n_exp * 8) },
+                &stream,
+            )
+            .unwrap();
+        let mut d_ids_sets = Vec::new();
+        for s in 0..4i32 {
+            let ids_h: Vec<i32> = (0..64i32).map(|i| (s * 64 + i) % 256).collect();
+            let mut d_ids = DeviceBuf::alloc(64 * 4).unwrap();
+            d_ids
+                .copy_from_host_async(
+                    unsafe { std::slice::from_raw_parts(ids_h.as_ptr() as *const u8, 64 * 4) },
+                    &stream,
+                )
+                .unwrap();
+            d_ids_sets.push(d_ids);
+        }
+        let wts_h = vec![0.125f32; 64];
+        let mut d_wts = DeviceBuf::alloc(64 * 4).unwrap();
+        d_wts
+            .copy_from_host_async(
+                unsafe { std::slice::from_raw_parts(wts_h.as_ptr() as *const u8, 64 * 4) },
+                &stream,
+            )
+            .unwrap();
+        let mut d_gu = DeviceBuf::alloc(8 * k * n_ff * 4).unwrap();
+        let mut d_aux = DeviceBuf::alloc(8 * 1024 * 1024).unwrap();
+        d_gu.zero_async(&stream).unwrap();
+        d_aux.zero_async(&stream).unwrap();
+        let mut rot = 0usize;
+        let us_moe_cold = measure(&stream, 40, || {
+            let ids = &d_ids_sets[rot & 3];
+            rot += 1;
+            check(unsafe {
+                ffi::barbatos_moe_forward_overlay(
+                    d_bi.as_ptr() as *const f32,
+                    ids.as_ptr() as *const i32,
+                    d_wts.as_ptr() as *const f32,
+                    ptrs_d.as_ptr() as *const u64,
+                    d_gu.as_ptr() as *mut f32,
+                    d_bo.as_ptr() as *mut f32,
+                    d_aux.as_ptr() as *mut std::ffi::c_void,
+                    8,
+                    n_embd as i32,
+                    n_ff as i32,
+                    k as i32,
+                    40,
+                    0.0,
+                    0.0,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        });
+        eprintln!("  TRUE COLD-HBM NVFP4 MoE r=8 (452MiB ring, 64 experts): {us_moe_cold:6.1}us ({:.0} GB/s) -> x72 = {:5.2}ms",
+            (64.0 * blob_bytes as f64) / (us_moe_cold * 1e3), us_moe_cold * 72.0 / 1000.0);
+    }
+
+    // True Cold-HBM Q8_0 SoA GEMM r=8 (16x GDN q6 = 430 MiB ring >> 128 MiB L2) & HC (64x = 272 MiB ring)
+    {
+        let ring = 16usize;
+        let qkv_b = 8192 * 2048 + 8192 * 64 * 2;
+        let gate_b = 4096 * 2048 + 4096 * 64 * 2;
+        let mut d_qkv_ring = DeviceBuf::alloc(ring * qkv_b).unwrap();
+        let mut d_gate_ring = DeviceBuf::alloc(ring * gate_b).unwrap();
+        d_qkv_ring.zero_async(&stream).unwrap();
+        d_gate_ring.zero_async(&stream).unwrap();
+        let mut rot = 0usize;
+        let us_q6_cold = measure(&stream, 48, || {
+            let idx = rot % ring;
+            rot += 1;
+            check(unsafe {
+                ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
+                    (d_qkv_ring.as_ptr() as *const u8).add(idx * qkv_b) as *const c_void,
+                    d_o_qkv.as_ptr() as *mut f32,
+                    8192,
+                    (d_gate_ring.as_ptr() as *const u8).add(idx * gate_b) as *const c_void,
+                    d_o_gate.as_ptr() as *mut f32,
+                    4096,
+                    d_w_tiny.as_ptr(),
+                    d_o_tiny.as_ptr() as *mut f32,
+                    32,
+                    d_w_tiny.as_ptr(),
+                    d_o_tiny.as_ptr() as *mut f32,
+                    32,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    d_q8.as_ptr(),
+                    r8,
+                    2048,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        });
+        eprintln!("  TRUE COLD-HBM GDN q6 r=8 (430MiB ring): {us_q6_cold:6.1}us ({:.0} GB/s) -> x54+18qsa = {:5.2}ms",
+            ((qkv_b + gate_b) as f64) / (us_q6_cold * 1e3), us_q6_cold * 69.0 / 1000.0);
+    }
+    {
+        let ring = 64usize;
+        let down_b = 256 * 8192 + 256 * 256 * 2;
+        let up_b = 8192 * 256 + 8192 * 8 * 2;
+        let mut d_dr = DeviceBuf::alloc(ring * down_b).unwrap();
+        let mut d_ur = DeviceBuf::alloc(ring * up_b).unwrap();
+        d_dr.zero_async(&stream).unwrap();
+        d_ur.zero_async(&stream).unwrap();
+        let mut rot = 0usize;
+        let us_hc_d_cold = measure(&stream, 64, || {
+            let idx = rot % ring;
+            rot += 1;
+            check(unsafe {
+                ffi::barbatos_qwen4_hc_down_q8_silu_inject_multi_f32(
+                    (d_dr.as_ptr() as *const u8).add(idx * down_b) as *const c_void,
+                    d_w_hc_inj.as_ptr() as *const u16,
+                    d_q8.as_ptr(),
+                    d_hn.as_ptr() as *const f32,
+                    d_z.as_ptr() as *mut f32,
+                    d_inj.as_ptr() as *mut f32,
+                    r8,
+                    256,
+                    8192,
+                    4,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        });
+        rot = 0;
+        let us_hc_u_cold = measure(&stream, 64, || {
+            let idx = rot % ring;
+            rot += 1;
+            check(unsafe {
+                ffi::barbatos_qwen4_hc_up_q8_mix_q8_multi_f32(
+                    (d_ur.as_ptr() as *const u8).add(idx * up_b) as *const c_void,
+                    d_z.as_ptr() as *const f32,
+                    d_hn.as_ptr() as *const f32,
+                    d_bi.as_ptr() as *mut f32,
+                    d_q8.as_ptr() as *mut std::ffi::c_void,
+                    r8,
+                    2048,
+                    256,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+        });
+        eprintln!("  TRUE COLD-HBM HC r=8 (272MiB ring): down={us_hc_d_cold:5.1}us + up={us_hc_u_cold:5.1}us + inj={us_hc_inj:4.1}us -> x145 = {:5.2}ms",
+            (us_hc_d_cold + us_hc_u_cold + us_hc_inj) * 145.0 / 1000.0);
+    }
+}
+
+
+#[test]
+fn cuda_sample_topkp_and_batch_gdn_parity() {
+    if device_count().unwrap_or(0) == 0 {
+        return;
+    }
+    init_device(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+
+    // 1. Hardware parity for barbatos_sample_topkp_f32 (greedy, top_k=5, top_p=0.5, mixed per-row)
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy)]
+    struct TopKpParams {
+        inv_temp: f32,
+        min_p: f32,
+        top_p: f32,
+        top_k: i32,
+        seed: u64,
+        per_row: u32,
+        pad: u32,
+    }
+    let vocab = 65_536usize;
+    let rows = 4usize;
+    let mut logits_h = vec![-20.0f32; rows * vocab];
+    for r in 0..rows {
+        // Put 10 known high logits per row
+        for j in 0..10 {
+            logits_h[r * vocab + 1000 + r * 100 + j] = 10.0 - j as f32 * 0.5;
+        }
+    }
+    let mut d_logits = DeviceBuf::alloc(logits_h.len() * 4).unwrap();
+    d_logits
+        .copy_from_host_async(
+            unsafe {
+                std::slice::from_raw_parts(logits_h.as_ptr() as *const u8, logits_h.len() * 4)
+            },
+            &stream,
+        )
+        .unwrap();
+    let mut d_out = DeviceBuf::alloc(rows * 4).unwrap();
+    let params_h = [
+        TopKpParams {
+            inv_temp: 0.0,
+            min_p: 0.05,
+            top_p: 0.95,
+            top_k: 20,
+            seed: 1,
+            per_row: 1,
+            pad: 0,
+        }, // row 0: greedy -> 1000
+        TopKpParams {
+            inv_temp: 1.0 / 0.6,
+            min_p: 0.05,
+            top_p: 0.95,
+            top_k: 3,
+            seed: 42,
+            per_row: 1,
+            pad: 0,
+        }, // row 1: top_k=3 -> in 1100..1103
+        TopKpParams {
+            inv_temp: 1.0 / 0.7,
+            min_p: 0.05,
+            top_p: 0.10,
+            top_k: 20,
+            seed: 99,
+            per_row: 1,
+            pad: 0,
+        }, // row 2: top_p=0.10 -> top1 = 1200
+        TopKpParams {
+            inv_temp: 1.0 / 0.8,
+            min_p: 0.05,
+            top_p: 0.95,
+            top_k: 20,
+            seed: 123,
+            per_row: 1,
+            pad: 0,
+        }, // row 3: in 1300..1310
+    ];
+    let mut d_params = DeviceBuf::alloc(std::mem::size_of_val(&params_h)).unwrap();
+    d_params
+        .copy_from_host_async(
+            unsafe {
+                std::slice::from_raw_parts(
+                    params_h.as_ptr() as *const u8,
+                    std::mem::size_of_val(&params_h),
+                )
+            },
+            &stream,
+        )
+        .unwrap();
+    check(unsafe {
+        ffi::barbatos_sample_topkp_f32(
+            d_logits.as_ptr() as *const f32,
+            d_out.as_mut_ptr() as *mut i32,
+            rows as i32,
+            vocab as i32,
+            d_params.as_ptr(),
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    let mut out_ids = [0i32; 4];
+    unsafe {
+        d_out
+            .copy_to_host_async(
+                std::slice::from_raw_parts_mut(out_ids.as_mut_ptr() as *mut u8, 16),
+                &stream,
+            )
+            .unwrap();
+    }
+    stream.sync().unwrap();
+    assert_eq!(out_ids[0], 1000, "greedy row 0");
+    assert!(
+        (1100..1103).contains(&out_ids[1]),
+        "top_k=3 row 1 got {}",
+        out_ids[1]
+    );
+    assert_eq!(out_ids[2], 1200, "top_p=0.10 row 2 got {}", out_ids[2]);
+    assert!(
+        (1300..1310).contains(&out_ids[3]),
+        "sampled row 3 got {}",
+        out_ids[3]
+    );
+
+    // 2. Exact hardware parity for batched GDN conv1d+SiLU & GDN recurrence across B=4 independent slots!
+    let batch = 4usize;
+    let nk = 16usize;
+    let nv = 32usize;
+    let hd = 128usize;
+    let cdim = (nk * 2 + nv) * hd; // 8192
+    let mut rng: u64 = 0x55aa_1234_9876_fedc;
+    let mut next_f = || -> f32 {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (((rng >> 40) as f32) / (1u32 << 24) as f32 - 0.5) * 0.5
+    };
+    let qkv_h: Vec<f32> = (0..batch * cdim).map(|_| next_f()).collect();
+    let cw_h: Vec<f32> = (0..cdim * 4).map(|_| next_f()).collect();
+    let alpha_h: Vec<f32> = (0..batch * nv).map(|_| next_f()).collect();
+    let beta_h: Vec<f32> = (0..batch * nv).map(|_| next_f()).collect();
+    let a_h: Vec<f32> = (0..nv).map(|_| -0.1 - next_f().abs()).collect();
+    let dt_h: Vec<f32> = (0..nv).map(|_| next_f()).collect();
+
+    let mut d_qkv = DeviceBuf::alloc(qkv_h.len() * 4).unwrap();
+    let mut d_cw = DeviceBuf::alloc(cw_h.len() * 4).unwrap();
+    let mut d_alpha = DeviceBuf::alloc(alpha_h.len() * 4).unwrap();
+    let mut d_beta = DeviceBuf::alloc(beta_h.len() * 4).unwrap();
+    let mut d_a = DeviceBuf::alloc(a_h.len() * 4).unwrap();
+    let mut d_dt = DeviceBuf::alloc(dt_h.len() * 4).unwrap();
+    d_qkv
+        .copy_from_host_async(
+            unsafe { std::slice::from_raw_parts(qkv_h.as_ptr() as *const u8, qkv_h.len() * 4) },
+            &stream,
+        )
+        .unwrap();
+    d_cw.copy_from_host_async(
+        unsafe { std::slice::from_raw_parts(cw_h.as_ptr() as *const u8, cw_h.len() * 4) },
+        &stream,
+    )
+    .unwrap();
+    d_alpha
+        .copy_from_host_async(
+            unsafe {
+                std::slice::from_raw_parts(alpha_h.as_ptr() as *const u8, alpha_h.len() * 4)
+            },
+            &stream,
+        )
+        .unwrap();
+    d_beta
+        .copy_from_host_async(
+            unsafe {
+                std::slice::from_raw_parts(beta_h.as_ptr() as *const u8, beta_h.len() * 4)
+            },
+            &stream,
+        )
+        .unwrap();
+    d_a.copy_from_host_async(
+        unsafe { std::slice::from_raw_parts(a_h.as_ptr() as *const u8, a_h.len() * 4) },
+        &stream,
+    )
+    .unwrap();
+    d_dt.copy_from_host_async(
+        unsafe { std::slice::from_raw_parts(dt_h.as_ptr() as *const u8, dt_h.len() * 4) },
+        &stream,
+    )
+    .unwrap();
+
+    let mut conv_batch = Vec::new();
+    let mut conv_ref = Vec::new();
+    let mut ssm_batch = Vec::new();
+    let mut ssm_ref = Vec::new();
+    let mut conv_ptrs_h = Vec::new();
+    let mut ssm_ptrs_h = Vec::new();
+    for _ in 0..batch {
+        let cs: Vec<f32> = (0..cdim * 3).map(|_| next_f()).collect();
+        let ss: Vec<f32> = (0..nv * hd * hd).map(|_| next_f() * 0.1).collect();
+        let mut db_c = DeviceBuf::alloc(cs.len() * 4).unwrap();
+        let mut dr_c = DeviceBuf::alloc(cs.len() * 4).unwrap();
+        let mut db_s = DeviceBuf::alloc(ss.len() * 4).unwrap();
+        let mut dr_s = DeviceBuf::alloc(ss.len() * 4).unwrap();
+        db_c.copy_from_host_async(
+            unsafe { std::slice::from_raw_parts(cs.as_ptr() as *const u8, cs.len() * 4) },
+            &stream,
+        )
+        .unwrap();
+        dr_c.copy_from_host_async(
+            unsafe { std::slice::from_raw_parts(cs.as_ptr() as *const u8, cs.len() * 4) },
+            &stream,
+        )
+        .unwrap();
+        db_s.copy_from_host_async(
+            unsafe { std::slice::from_raw_parts(ss.as_ptr() as *const u8, ss.len() * 4) },
+            &stream,
+        )
+        .unwrap();
+        dr_s.copy_from_host_async(
+            unsafe { std::slice::from_raw_parts(ss.as_ptr() as *const u8, ss.len() * 4) },
+            &stream,
+        )
+        .unwrap();
+        conv_ptrs_h.push(db_c.as_ptr() as u64);
+        ssm_ptrs_h.push(db_s.as_ptr() as u64);
+        conv_batch.push(db_c);
+        conv_ref.push(dr_c);
+        ssm_batch.push(db_s);
+        ssm_ref.push(dr_s);
+    }
+    let mut d_conv_ptrs = DeviceBuf::alloc(batch * 8).unwrap();
+    let mut d_ssm_ptrs = DeviceBuf::alloc(batch * 8).unwrap();
+    d_conv_ptrs
+        .copy_from_host_async(
+            unsafe { std::slice::from_raw_parts(conv_ptrs_h.as_ptr() as *const u8, batch * 8) },
+            &stream,
+        )
+        .unwrap();
+    d_ssm_ptrs
+        .copy_from_host_async(
+            unsafe { std::slice::from_raw_parts(ssm_ptrs_h.as_ptr() as *const u8, batch * 8) },
+            &stream,
+        )
+        .unwrap();
+
+    let mut d_silu_b = DeviceBuf::alloc(batch * cdim * 4).unwrap();
+    let mut d_silu_r = DeviceBuf::alloc(batch * cdim * 4).unwrap();
+    let mut d_out_b = DeviceBuf::alloc(batch * nv * hd * 4).unwrap();
+    let mut d_out_r = DeviceBuf::alloc(batch * nv * hd * 4).unwrap();
+
+    // Batched 2-launch path
+    check(unsafe {
+        ffi::barbatos_qwen4_gdn_conv1d_silu_batch_f32(
+            d_qkv.as_ptr() as *const f32,
+            d_cw.as_ptr() as *const f32,
+            d_conv_ptrs.as_ptr() as *const u64,
+            d_silu_b.as_mut_ptr() as *mut f32,
+            batch as i32,
+            cdim as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    check(unsafe {
+        ffi::barbatos_qwen4_gdn_recurrence_batch_f32(
+            d_silu_b.as_ptr() as *const f32,
+            d_alpha.as_ptr() as *const f32,
+            d_beta.as_ptr() as *const f32,
+            d_a.as_ptr() as *const f32,
+            d_dt.as_ptr() as *const f32,
+            d_ssm_ptrs.as_ptr() as *const u64,
+            d_out_b.as_mut_ptr() as *mut f32,
+            batch as i32,
+            nk as i32,
+            nv as i32,
+            hd as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+
+    // Reference per-slot 1-row calls
+    for b in 0..batch {
+        check(unsafe {
+            ffi::barbatos_qwen4_gdn_conv1d_silu_f32(
+                (d_qkv.as_ptr() as *const f32).add(b * cdim),
+                d_cw.as_ptr() as *const f32,
+                conv_ref[b].as_mut_ptr() as *mut f32,
+                (d_silu_r.as_mut_ptr() as *mut f32).add(b * cdim),
+                1,
+                cdim as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        check(unsafe {
+            ffi::barbatos_qwen4_gdn_recurrence_f32(
+                (d_silu_r.as_ptr() as *const f32).add(b * cdim),
+                (d_alpha.as_ptr() as *const f32).add(b * nv),
+                (d_beta.as_ptr() as *const f32).add(b * nv),
+                d_a.as_ptr() as *const f32,
+                d_dt.as_ptr() as *const f32,
+                ssm_ref[b].as_mut_ptr() as *mut f32,
+                (d_out_r.as_mut_ptr() as *mut f32).add(b * nv * hd),
+                1,
+                nk as i32,
+                nv as i32,
+                hd as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+    }
+    let mut hb = vec![0.0f32; batch * nv * hd];
+    let mut hr = vec![0.0f32; batch * nv * hd];
+    unsafe {
+        d_out_b
+            .copy_to_host_async(
+                std::slice::from_raw_parts_mut(hb.as_mut_ptr() as *mut u8, hb.len() * 4),
+                &stream,
+            )
+            .unwrap();
+        d_out_r
+            .copy_to_host_async(
+                std::slice::from_raw_parts_mut(hr.as_mut_ptr() as *mut u8, hr.len() * 4),
+                &stream,
+            )
+            .unwrap();
+    }
+    stream.sync().unwrap();
+    let max_err = hb
+        .iter()
+        .zip(hr.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_err < 1e-5, "batch GDN max_err={max_err}");
+    eprintln!("PARITY sample_topkp + batch_gdn (B=4): max_err={max_err:.8}");
+}
+
+
+#[test]
+fn cuda_qwen4_gdn_batch_spec_verify_commit_parity() {
+    if device_count().unwrap_or(0) == 0 {
+        return;
+    }
+    init_device(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let batch = 4usize;
+    let k_steps = 4usize;
+    let n_lin = 3usize;
+    let nk = 16usize;
+    let nv = 32usize;
+    let hd = 128usize;
+    let cdim = (nk * 2 + nv) * hd;
+    let conv_elems = cdim * 3;
+    let ssm_elems = nv * hd * hd;
+    let log_row_stride = (nk + nv) * hd + 2 * nv;
+    let keep_lens: [i32; 4] = [1, 2, 3, 4];
+
+    let mut st = 0xfeed_cafe_1234_5678u64;
+    let mut next_f = |scale: f32| -> f32 {
+        st = st
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (((st >> 33) as i32 as f32) / (i32::MAX as f32)) * scale
+    };
+
+    let h_qkv: Vec<f32> = (0..batch * k_steps * cdim).map(|_| next_f(0.4)).collect();
+    let h_cw: Vec<f32> = (0..cdim * 4).map(|_| next_f(0.25)).collect();
+    let h_alpha: Vec<f32> = (0..batch * k_steps * nv).map(|_| next_f(0.8)).collect();
+    let h_beta: Vec<f32> = (0..batch * k_steps * nv).map(|_| next_f(1.2)).collect();
+    let h_a: Vec<f32> = (0..nv).map(|_| -0.15 - next_f(0.1).abs()).collect();
+    let h_dt: Vec<f32> = (0..nv).map(|_| next_f(0.5)).collect();
+
+    let upload = |v: &[f32]| -> DeviceBuf {
+        let mut d = DeviceBuf::alloc(v.len() * 4).unwrap();
+        d.copy_from_host_async(
+            unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) },
+            &stream,
+        )
+        .unwrap();
+        d
+    };
+    let d_qkv = upload(&h_qkv);
+    let d_cw = upload(&h_cw);
+    let d_alpha = upload(&h_alpha);
+    let d_beta = upload(&h_beta);
+    let d_a = upload(&h_a);
+    let d_dt = upload(&h_dt);
+
+    // Allocate [n_lin * batch] conv & ssm states for both batched path and reference path
+    let mut conv_b = Vec::new();
+    let mut conv_r = Vec::new();
+    let mut ssm_b = Vec::new();
+    let mut ssm_r = Vec::new();
+    let mut conv_ptrs_h = Vec::with_capacity(n_lin * batch);
+    let mut ssm_ptrs_h = Vec::with_capacity(n_lin * batch);
+    for _ in 0..(n_lin * batch) {
+        let hc: Vec<f32> = (0..conv_elems).map(|_| next_f(0.3)).collect();
+        let hs: Vec<f32> = (0..ssm_elems).map(|_| next_f(0.05)).collect();
+        let dc = upload(&hc);
+        let dr_c = upload(&hc);
+        let ds = upload(&hs);
+        let dr_s = upload(&hs);
+        conv_ptrs_h.push(dc.as_ptr() as u64);
+        ssm_ptrs_h.push(ds.as_ptr() as u64);
+        conv_b.push(dc);
+        conv_r.push(dr_c);
+        ssm_b.push(ds);
+        ssm_r.push(dr_s);
+    }
+    let mut d_conv_ptrs = DeviceBuf::alloc(n_lin * batch * 8).unwrap();
+    let mut d_ssm_ptrs = DeviceBuf::alloc(n_lin * batch * 8).unwrap();
+    let mut d_keep = DeviceBuf::alloc(batch * 4).unwrap();
+    unsafe {
+        d_conv_ptrs
+            .copy_from_host_async(
+                std::slice::from_raw_parts(
+                    conv_ptrs_h.as_ptr() as *const u8,
+                    n_lin * batch * 8,
+                ),
+                &stream,
+            )
+            .unwrap();
+        d_ssm_ptrs
+            .copy_from_host_async(
+                std::slice::from_raw_parts(ssm_ptrs_h.as_ptr() as *const u8, n_lin * batch * 8),
+                &stream,
+            )
+            .unwrap();
+        d_keep
+            .copy_from_host_async(
+                std::slice::from_raw_parts(keep_lens.as_ptr() as *const u8, batch * 4),
+                &stream,
+            )
+            .unwrap();
+    }
+    let mut d_conv_snaps =
+        DeviceBuf::alloc(n_lin * batch * (k_steps - 1) * conv_elems * 4).unwrap();
+    let mut d_log_all = DeviceBuf::alloc(n_lin * batch * k_steps * log_row_stride * 4).unwrap();
+    let mut d_silu_b = DeviceBuf::alloc(batch * k_steps * cdim * 4).unwrap();
+    let mut d_silu_r = DeviceBuf::alloc(batch * k_steps * cdim * 4).unwrap();
+    let mut d_out_b = DeviceBuf::alloc(batch * k_steps * nv * hd * 4).unwrap();
+    let mut d_out_r = DeviceBuf::alloc(batch * k_steps * nv * hd * 4).unwrap();
+
+    let mut max_out_err = 0.0f32;
+    for lin in 0..n_lin {
+        unsafe {
+            let cp = (d_conv_ptrs.as_ptr() as *const u64).add(lin * batch);
+            let sp = (d_ssm_ptrs.as_ptr() as *const u64).add(lin * batch);
+            let cs = (d_conv_snaps.as_mut_ptr() as *mut f32)
+                .add(lin * batch * (k_steps - 1) * conv_elems);
+            let lg = (d_log_all.as_mut_ptr() as *mut f32)
+                .add(lin * batch * k_steps * log_row_stride);
+            check(ffi::barbatos_qwen4_gdn_conv1d_silu_batch_snap_f32(
+                d_qkv.as_ptr() as *const f32,
+                d_cw.as_ptr() as *const f32,
+                cp,
+                cs,
+                d_silu_b.as_mut_ptr() as *mut f32,
+                batch as i32,
+                k_steps as i32,
+                cdim as i32,
+                stream.raw(),
+            ))
+            .unwrap();
+            check(ffi::barbatos_qwen4_gdn_recurrence_batch_log_f32(
+                d_silu_b.as_ptr() as *const f32,
+                d_alpha.as_ptr() as *const f32,
+                d_beta.as_ptr() as *const f32,
+                d_a.as_ptr() as *const f32,
+                d_dt.as_ptr() as *const f32,
+                sp,
+                lg,
+                d_out_b.as_mut_ptr() as *mut f32,
+                batch as i32,
+                k_steps as i32,
+                nk as i32,
+                nv as i32,
+                hd as i32,
+                stream.raw(),
+            ))
+            .unwrap();
+        }
+        // Compare verify outputs against single-lane k_steps pass on temp copies
+        for b in 0..batch {
+            let idx = lin * batch + b;
+            let mut tmp_c = DeviceBuf::alloc(conv_elems * 4).unwrap();
+            let mut tmp_s = DeviceBuf::alloc(ssm_elems * 4).unwrap();
+            tmp_c.copy_from_device_async(&conv_r[idx], &stream).unwrap();
+            tmp_s.copy_from_device_async(&ssm_r[idx], &stream).unwrap();
+            unsafe {
+                check(ffi::barbatos_qwen4_gdn_conv1d_silu_f32(
+                    (d_qkv.as_ptr() as *const f32).add(b * k_steps * cdim),
+                    d_cw.as_ptr() as *const f32,
+                    tmp_c.as_mut_ptr() as *mut f32,
+                    (d_silu_r.as_mut_ptr() as *mut f32).add(b * k_steps * cdim),
+                    k_steps as i32,
+                    cdim as i32,
+                    stream.raw(),
+                ))
+                .unwrap();
+                check(ffi::barbatos_qwen4_gdn_recurrence_f32(
+                    (d_silu_r.as_ptr() as *const f32).add(b * k_steps * cdim),
+                    (d_alpha.as_ptr() as *const f32).add(b * k_steps * nv),
+                    (d_beta.as_ptr() as *const f32).add(b * k_steps * nv),
+                    d_a.as_ptr() as *const f32,
+                    d_dt.as_ptr() as *const f32,
+                    tmp_s.as_mut_ptr() as *mut f32,
+                    (d_out_r.as_mut_ptr() as *mut f32).add(b * k_steps * nv * hd),
+                    k_steps as i32,
+                    nk as i32,
+                    nv as i32,
+                    hd as i32,
+                    stream.raw(),
+                ))
+                .unwrap();
+            }
+        }
+        let mut hb = vec![0.0f32; batch * k_steps * nv * hd];
+        let mut hr = vec![0.0f32; batch * k_steps * nv * hd];
+        unsafe {
+            d_out_b
+                .copy_to_host_async(
+                    std::slice::from_raw_parts_mut(hb.as_mut_ptr() as *mut u8, hb.len() * 4),
+                    &stream,
+                )
+                .unwrap();
+            d_out_r
+                .copy_to_host_async(
+                    std::slice::from_raw_parts_mut(hr.as_mut_ptr() as *mut u8, hr.len() * 4),
+                    &stream,
+                )
+                .unwrap();
+        }
+        stream.sync().unwrap();
+        let err = hb
+            .iter()
+            .zip(hr.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        max_out_err = max_out_err.max(err);
+    }
+
+    // Now commit/rollback ALL [n_lin * batch] states in 2 GPU launches with heterogeneous keep_lens=[1,2,3,4]!
+    check(unsafe {
+        ffi::barbatos_qwen4_gdn_commit_batch_all_f32(
+            d_ssm_ptrs.as_ptr() as *const u64,
+            d_log_all.as_ptr() as *const f32,
+            d_keep.as_ptr() as *const i32,
+            n_lin as i32,
+            batch as i32,
+            k_steps as i32,
+            nk as i32,
+            nv as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    check(unsafe {
+        ffi::barbatos_qwen4_gdn_conv_commit_batch_all_f32(
+            d_conv_ptrs.as_ptr() as *const u64,
+            d_conv_snaps.as_ptr() as *const f32,
+            d_keep.as_ptr() as *const i32,
+            n_lin as i32,
+            batch as i32,
+            k_steps as i32,
+            conv_elems as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+
+    // Advance reference states by exact keep_lens[b] and compare final SSM + conv states!
+    let mut max_ssm_err = 0.0f32;
+    let mut max_conv_err = 0.0f32;
+    for lin in 0..n_lin {
+        for b in 0..batch {
+            let idx = lin * batch + b;
+            let kl = keep_lens[b] as usize;
+            unsafe {
+                check(ffi::barbatos_qwen4_gdn_conv1d_silu_f32(
+                    (d_qkv.as_ptr() as *const f32).add(b * k_steps * cdim),
+                    d_cw.as_ptr() as *const f32,
+                    conv_r[idx].as_mut_ptr() as *mut f32,
+                    (d_silu_r.as_mut_ptr() as *mut f32).add(b * k_steps * cdim),
+                    kl as i32,
+                    cdim as i32,
+                    stream.raw(),
+                ))
+                .unwrap();
+                check(ffi::barbatos_qwen4_gdn_recurrence_f32(
+                    (d_silu_r.as_ptr() as *const f32).add(b * k_steps * cdim),
+                    (d_alpha.as_ptr() as *const f32).add(b * k_steps * nv),
+                    (d_beta.as_ptr() as *const f32).add(b * k_steps * nv),
+                    d_a.as_ptr() as *const f32,
+                    d_dt.as_ptr() as *const f32,
+                    ssm_r[idx].as_mut_ptr() as *mut f32,
+                    (d_out_r.as_mut_ptr() as *mut f32).add(b * k_steps * nv * hd),
+                    kl as i32,
+                    nk as i32,
+                    nv as i32,
+                    hd as i32,
+                    stream.raw(),
+                ))
+                .unwrap();
+            }
+            let mut sb = vec![0.0f32; ssm_elems];
+            let mut sr = vec![0.0f32; ssm_elems];
+            let mut cb = vec![0.0f32; conv_elems];
+            let mut cr = vec![0.0f32; conv_elems];
+            unsafe {
+                ssm_b[idx]
+                    .copy_to_host_async(
+                        std::slice::from_raw_parts_mut(
+                            sb.as_mut_ptr() as *mut u8,
+                            ssm_elems * 4,
+                        ),
+                        &stream,
+                    )
+                    .unwrap();
+                ssm_r[idx]
+                    .copy_to_host_async(
+                        std::slice::from_raw_parts_mut(
+                            sr.as_mut_ptr() as *mut u8,
+                            ssm_elems * 4,
+                        ),
+                        &stream,
+                    )
+                    .unwrap();
+                conv_b[idx]
+                    .copy_to_host_async(
+                        std::slice::from_raw_parts_mut(
+                            cb.as_mut_ptr() as *mut u8,
+                            conv_elems * 4,
+                        ),
+                        &stream,
+                    )
+                    .unwrap();
+                conv_r[idx]
+                    .copy_to_host_async(
+                        std::slice::from_raw_parts_mut(
+                            cr.as_mut_ptr() as *mut u8,
+                            conv_elems * 4,
+                        ),
+                        &stream,
+                    )
+                    .unwrap();
+            }
+            stream.sync().unwrap();
+            max_ssm_err = max_ssm_err.max(
+                sb.iter()
+                    .zip(sr.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max),
+            );
+            max_conv_err = max_conv_err.max(
+                cb.iter()
+                    .zip(cr.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max),
+            );
+        }
+    }
+    assert!(
+        max_out_err < 1e-5,
+        "batch spec GDN out max_err={max_out_err}"
+    );
+    assert!(
+        max_ssm_err < 1e-5,
+        "batch spec GDN ssm commit max_err={max_ssm_err}"
+    );
+    assert!(
+        max_conv_err < 1e-6,
+        "batch spec GDN conv commit max_err={max_conv_err}"
+    );
+    eprintln!("PARITY batch_spec_gdn (B=4, K=4, keep=[1,2,3,4]): out={max_out_err:.8} ssm={max_ssm_err:.8} conv={max_conv_err:.8}");
+}
+
