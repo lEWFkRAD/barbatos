@@ -205,7 +205,14 @@ impl MmapRegion {
             let max_high = ((file_len >> 32) & 0xffff_ffff) as u32;
             let max_low = (file_len & 0xffff_ffff) as u32;
             let mapping = unsafe {
-                CreateFileMappingW(handle, std::ptr::null(), PAGE_READONLY, max_high, max_low, std::ptr::null())
+                CreateFileMappingW(
+                    handle,
+                    std::ptr::null(),
+                    PAGE_READONLY,
+                    max_high,
+                    max_low,
+                    std::ptr::null(),
+                )
             };
             if mapping.is_null() {
                 return None;
@@ -214,7 +221,8 @@ impl MmapRegion {
             // Offset the view by the (granularity-aligned) start; split into high/low DWORDs.
             let off_high = ((aligned_offset >> 32) & 0xffff_ffff) as u32;
             let off_low = (aligned_offset & 0xffff_ffff) as u32;
-            let view_base = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, off_high, off_low, map_len_usize) };
+            let view_base =
+                unsafe { MapViewOfFile(mapping, FILE_MAP_READ, off_high, off_low, map_len_usize) };
             if view_base.is_null() {
                 unsafe { CloseHandle(mapping) };
                 return None;
