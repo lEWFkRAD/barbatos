@@ -822,28 +822,56 @@ impl Qwen4PeerRuntime {
             add_generation_prompt: true,
             preserve_thinking: false,
         };
-        // Phase 6: preprocess any carried images BEFORE rendering so
-        // the token renderer knows each image's merged token count.
-        // CPU-only work; the tower runs after rendering (below).
-        let mut vision_jobs: Vec<(usize, usize)> = Vec::new(); // (grid_w, grid_h)
+        // Phase 6 (optimized): check content-hash LRU cache first and preprocess
+        // any cache-miss images ONCE on CPU BEFORE acquiring `self.exec.lock()`.
+        // Cache hits skip both CPU JPEG/PNG decode and GPU ViT forward completely.
+        enum VisionWorkItem {
+            Cached(Arc<Vec<f32>>),
+            Encode {
+                cache_key: ([u8; 32], i64),
+                token_count: usize,
+                pimg: super::vision_preprocess::PreprocessedImage,
+            },
+        }
+        let mut vision_work: Vec<VisionWorkItem> = Vec::new();
+        let mut needs_gpu_vision = false;
         if eff_msgs.iter().any(|m| !m.images.is_empty()) {
             if use_overlay {
                 bail!("vision turns do not support RSI overlays in Phase 6");
             }
-            let vcfg = {
-                let exec = self.exec.lock();
-                exec.weights.vision.as_ref().map(|t| t.cfg).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "request carries images but the loaded pack has no vision tower"
-                    )
-                })?
-            };
-            let pre = Qwen4ImagePreprocessor::from_vision_config(&vcfg);
+            let vcfg = self.vision_cfg.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "request carries images but the loaded pack has no vision tower"
+                )
+            })?;
+            let mut pre = Qwen4ImagePreprocessor::from_vision_config(&vcfg);
+            if let Ok(raw_max) = std::env::var("BARBATOS_VISION_MAX_PIXELS") {
+                if let Ok(v) = raw_max.trim().parse::<i64>() {
+                    if v > 0 {
+                        pre.max_pixels = v;
+                    }
+                }
+            }
+            use sha2::{Digest, Sha256};
             for msg in eff_msgs.iter_mut() {
                 for img in msg.images.iter_mut() {
-                    let pimg = pre.preprocess_image_bytes(&img.data)?;
-                    img.token_count = pimg.num_image_tokens(vcfg.spatial_merge);
-                    vision_jobs.push((pimg.grid_w, pimg.grid_h));
+                    let digest: [u8; 32] = Sha256::digest(&img.data).into();
+                    let cache_key = (digest, pre.max_pixels);
+                    let hit = self.vision_cache.lock().get(cache_key);
+                    if let Some((tok_cnt, cached_emb)) = hit {
+                        img.token_count = tok_cnt;
+                        vision_work.push(VisionWorkItem::Cached(cached_emb));
+                    } else {
+                        let pimg = pre.preprocess_image_bytes(&img.data)?;
+                        let tok_cnt = pimg.num_image_tokens(vcfg.spatial_merge);
+                        img.token_count = tok_cnt;
+                        needs_gpu_vision = true;
+                        vision_work.push(VisionWorkItem::Encode {
+                            cache_key,
+                            token_count: tok_cnt,
+                            pimg,
+                        });
+                    }
                 }
             }
         }
@@ -855,38 +883,53 @@ impl Qwen4PeerRuntime {
             prompt_ids.extend(self.tokenizer.encode("<think>\n\n</think>\n\n", true));
         }
         let prompt_len = prompt_ids.len();
-        // Phase 6: run the vision tower for this turn's images (in
-        // message/image order, matching the rendered image_pad spans)
-        // and prove the embeddings line up with the rendered stream
-        // before any prefill happens.
-        let vision_embeddings = if vision_jobs.is_empty() {
+        // Phase 6: run the vision tower ONLY for cache-miss images (never doing
+        // CPU image decoding while holding `self.exec.lock()`) and validate the
+        // splice contract against the rendered stream before prefill.
+        let vision_embeddings = if vision_work.is_empty() {
             None
         } else {
-            let exec = self.exec.lock();
-            let tower = exec
-                .weights
-                .vision
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("vision tower missing at forward time"))?;
-            let pre = Qwen4ImagePreprocessor::from_vision_config(&tower.cfg);
-            let n_embd = exec.weights.geometry.n_embd;
+            let n_embd = self.n_embd;
             let mut rows: Vec<f32> = Vec::new();
-            let mut job_idx = 0usize;
-            for msg in eff_msgs.iter() {
-                for img in msg.images.iter() {
-                    let pimg = pre.preprocess_image_bytes(&img.data)?;
-                    let (gw, gh) = vision_jobs[job_idx];
-                    job_idx += 1;
-                    if (pimg.grid_w, pimg.grid_h) != (gw, gh) {
-                        bail!("vision preprocess grid changed between passes");
+            if needs_gpu_vision {
+                let exec = self.exec.lock();
+                let tower = exec
+                    .weights
+                    .vision
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("vision tower missing at forward time"))?;
+                for item in vision_work {
+                    match item {
+                        VisionWorkItem::Cached(emb) => rows.extend_from_slice(&emb),
+                        VisionWorkItem::Encode {
+                            cache_key,
+                            token_count,
+                            pimg,
+                        } => {
+                            let emb = tower.forward_host(
+                                &pimg.patches,
+                                pimg.grid_w,
+                                pimg.grid_h,
+                                &exec.stream,
+                            )?;
+                            rows.extend_from_slice(&emb);
+                            self.vision_cache.lock().insert(
+                                cache_key,
+                                token_count,
+                                Arc::new(emb),
+                            );
+                        }
                     }
-                    let emb = tower.forward_host(&pimg.patches, gw, gh, &exec.stream)?;
-                    rows.extend_from_slice(&emb);
+                }
+            } else {
+                for item in vision_work {
+                    if let VisionWorkItem::Cached(emb) = item {
+                        rows.extend_from_slice(&emb);
+                    }
                 }
             }
             let emb = Qwen4VisionEmbeddings::new(rows, n_embd)?;
-            let image_token_id = exec.weights.geometry.image_token_id.map(|i| i as u32);
-            validate_vision_splice(&prompt_ids, image_token_id, n_embd, Some(&emb))?;
+            validate_vision_splice(&prompt_ids, self.image_token_id, n_embd, Some(&emb))?;
             Some(emb)
         };
 

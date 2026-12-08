@@ -23,6 +23,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <cstring>
 #include <cmath>
 #include <cstdint>
 
@@ -212,68 +213,255 @@ __global__ void __launch_bounds__(64) vit_rope_kernel(
     v[j + half] = x0 * sn + x1 * cs;
 }
 
-// Full bidirectional scaled-dot-product attention over the fused QKV buffer.
-// qkv row layout: [Q (hidden) | K (hidden) | V (hidden)], hidden = n_heads * head_dim.
-// One block per (row, head); online softmax; head_dim <= 128.
-__global__ void __launch_bounds__(128) vit_sdpa_kernel(
+__device__ __forceinline__ uint32_t vit_pack_bf162(float a, float b) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    uint32_t u;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+__device__ __forceinline__ uint16_t vit_f32_to_bf16_bits(float a) {
+    const __nv_bfloat16 v = __float2bfloat16_rn(a);
+    uint16_t u;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+// FlashAttention-2 BF16 Tensor Core bidirectional SDPA over fused QKV [rows, 3*hidden].
+// 4 warps (128 threads) compute BR=64 query rows per CTA against BC key/value rows per tile,
+// using mma.sync.m16n8k16 (BF16 inputs, FP32 accumulation) and register-direct P @ V with
+// warp-local FP32 online softmax (zero __syncthreads() during softmax).
+template <int D_PAD, int BC>
+__global__ void __launch_bounds__(128) vit_sdpa_fa2_kernel(
     const float* __restrict__ qkv,
     float* __restrict__ out,
     int32_t rows,
     int32_t hidden,
-    int32_t n_heads,
     int32_t head_dim,
     float scale
 ) {
-    const int row = blockIdx.x / n_heads;
-    const int head = blockIdx.x % n_heads;
-    const int tid = threadIdx.x;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int BR = 64;
+    constexpr int D_U32 = D_PAD / 2;
+    constexpr int QK_STRIDE = D_U32 + 2;
+    constexpr int V_STRIDE = BC + 4;
+    constexpr int N_NT = BC / 8;
+    constexpr int N_KT = BC / 16;
+    constexpr int N_DT = D_PAD / 8;
 
-    const float* q = qkv + (size_t)row * (3 * hidden) + (size_t)head * head_dim;
+    __shared__ uint32_t s_q[BR][QK_STRIDE];
+    __shared__ uint32_t s_k[BC][QK_STRIDE];
+    __shared__ uint16_t s_v[D_PAD][V_STRIDE];
 
-    __shared__ float sdata[128];
-    __shared__ float s_score;
-    __shared__ float s_alpha;
-    __shared__ float s_p;
+    const int q_base = (int)blockIdx.x * BR;
+    const int head = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = lane >> 2;
+    const int t4 = lane & 3;
+    const int qw = warp * 16;
 
-    float acc[128];
-    for (int d = 0; d < head_dim; ++d) acc[d] = 0.0f;
-    float m = -INFINITY;
-    float l = 0.0f;
+    const size_t stride3 = (size_t)3 * (size_t)hidden;
+    const size_t h_off = (size_t)head * (size_t)head_dim;
 
-    for (int s = 0; s < rows; ++s) {
-        const float* k = qkv + (size_t)s * (3 * hidden) + hidden + (size_t)head * head_dim;
-        float part = 0.0f;
-        for (int d = tid; d < head_dim; d += blockDim.x) part += q[d] * k[d];
-        // block reduce
-        sdata[tid] = part;
-        __syncthreads();
-        for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-            if (tid < stride) sdata[tid] += sdata[tid + stride];
-            __syncthreads();
+    // Cooperative load Q tile [BR, head_dim] -> BF162 in s_q.
+    for (int idx = tid; idx < BR * D_U32; idx += 128) {
+        const int r = idx / D_U32;
+        const int c = idx % D_U32;
+        const int d0 = c * 2;
+        const int gr = q_base + r;
+        if (gr < rows && d0 < head_dim) {
+            const float* qp = qkv + (size_t)gr * stride3 + h_off + d0;
+            const float v0 = qp[0];
+            const float v1 = (d0 + 1 < head_dim) ? qp[1] : 0.0f;
+            s_q[r][c] = vit_pack_bf162(v0, v1);
+        } else {
+            s_q[r][c] = 0u;
         }
-        if (tid == 0) {
-            const float score = sdata[0] * scale;
-            const float m_new = fmaxf(m, score);
-            s_alpha = __expf(m - m_new);
-            s_p = __expf(score - m_new);
-            s_score = m_new;
+    }
+    __syncthreads();
+
+    float o_acc[N_DT][4];
+#pragma unroll
+    for (int dt = 0; dt < N_DT; ++dt) {
+        o_acc[dt][0] = 0.0f;
+        o_acc[dt][1] = 0.0f;
+        o_acc[dt][2] = 0.0f;
+        o_acc[dt][3] = 0.0f;
+    }
+    float m0 = -INFINITY;
+    float m1 = -INFINITY;
+    float l0 = 0.0f;
+    float l1 = 0.0f;
+
+    for (int k_start = 0; k_start < rows; k_start += BC) {
+        // Cooperative load K tile [BC, head_dim] -> BF162 in s_k.
+        for (int idx = tid; idx < BC * D_U32; idx += 128) {
+            const int r = idx / D_U32;
+            const int c = idx % D_U32;
+            const int d0 = c * 2;
+            const int gk = k_start + r;
+            if (gk < rows && d0 < head_dim) {
+                const float* kp = qkv + (size_t)gk * stride3 + (size_t)hidden + h_off + d0;
+                const float v0 = kp[0];
+                const float v1 = (d0 + 1 < head_dim) ? kp[1] : 0.0f;
+                s_k[r][c] = vit_pack_bf162(v0, v1);
+            } else {
+                s_k[r][c] = 0u;
+            }
+        }
+        // Cooperative load V tile [BC, head_dim] -> transposed BF16 in s_v[d][r].
+        for (int idx = tid; idx < BC * D_PAD; idx += 128) {
+            const int r = idx / D_PAD;
+            const int d = idx % D_PAD;
+            const int gk = k_start + r;
+            if (gk < rows && d < head_dim) {
+                const float val = qkv[(size_t)gk * stride3 + (size_t)(2 * hidden) + h_off + d];
+                s_v[d][r] = vit_f32_to_bf16_bits(val);
+            } else {
+                s_v[d][r] = 0u;
+            }
         }
         __syncthreads();
-        const float alpha = s_alpha;
-        const float p = s_p;
-        m = s_score;
-        l = l * alpha + p;
 
-        const float* v = qkv + (size_t)s * (3 * hidden) + 2 * hidden + (size_t)head * head_dim;
-        for (int d = tid; d < head_dim; d += blockDim.x) {
-            acc[d] = acc[d] * alpha + p * v[d];
+        // Phase A: S = Q_warp @ K^T [16, BC] in FP32.
+        float s_acc[N_NT][4];
+#pragma unroll
+        for (int nt = 0; nt < N_NT; ++nt) {
+            s_acc[nt][0] = 0.0f;
+            s_acc[nt][1] = 0.0f;
+            s_acc[nt][2] = 0.0f;
+            s_acc[nt][3] = 0.0f;
+        }
+#pragma unroll
+        for (int dk = 0; dk < D_U32; dk += 8) {
+            const uint32_t a0 = s_q[qw + grp    ][dk + t4    ];
+            const uint32_t a1 = s_q[qw + grp + 8][dk + t4    ];
+            const uint32_t a2 = s_q[qw + grp    ][dk + t4 + 4];
+            const uint32_t a3 = s_q[qw + grp + 8][dk + t4 + 4];
+#pragma unroll
+            for (int nt = 0; nt < N_NT; ++nt) {
+                const uint32_t b0 = s_k[nt * 8 + grp][dk + t4    ];
+                const uint32_t b1 = s_k[nt * 8 + grp][dk + t4 + 4];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(s_acc[nt][0]), "+f"(s_acc[nt][1]), "+f"(s_acc[nt][2]), "+f"(s_acc[nt][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+                );
+            }
+        }
+
+        // Phase B: Warp-local online softmax across the 4 lanes sharing `grp`.
+        float m_tile0 = -INFINITY;
+        float m_tile1 = -INFINITY;
+#pragma unroll
+        for (int nt = 0; nt < N_NT; ++nt) {
+            const int c0 = k_start + nt * 8 + 2 * t4;
+            const int c1 = c0 + 1;
+            const float v0 = (c0 < rows) ? (s_acc[nt][0] * scale) : -INFINITY;
+            const float v1 = (c1 < rows) ? (s_acc[nt][1] * scale) : -INFINITY;
+            const float v2 = (c0 < rows) ? (s_acc[nt][2] * scale) : -INFINITY;
+            const float v3 = (c1 < rows) ? (s_acc[nt][3] * scale) : -INFINITY;
+            s_acc[nt][0] = v0;
+            s_acc[nt][1] = v1;
+            s_acc[nt][2] = v2;
+            s_acc[nt][3] = v3;
+            m_tile0 = fmaxf(m_tile0, fmaxf(v0, v1));
+            m_tile1 = fmaxf(m_tile1, fmaxf(v2, v3));
+        }
+        m_tile0 = fmaxf(m_tile0, __shfl_xor_sync(0xffffffffu, m_tile0, 1));
+        m_tile0 = fmaxf(m_tile0, __shfl_xor_sync(0xffffffffu, m_tile0, 2));
+        m_tile1 = fmaxf(m_tile1, __shfl_xor_sync(0xffffffffu, m_tile1, 1));
+        m_tile1 = fmaxf(m_tile1, __shfl_xor_sync(0xffffffffu, m_tile1, 2));
+
+        const float m_new0 = fmaxf(m0, m_tile0);
+        const float m_new1 = fmaxf(m1, m_tile1);
+        const float alpha0 = (m0 == -INFINITY) ? 0.0f : __expf(m0 - m_new0);
+        const float alpha1 = (m1 == -INFINITY) ? 0.0f : __expf(m1 - m_new1);
+        l0 *= alpha0;
+        l1 *= alpha1;
+        m0 = m_new0;
+        m1 = m_new1;
+#pragma unroll
+        for (int dt = 0; dt < N_DT; ++dt) {
+            o_acc[dt][0] *= alpha0;
+            o_acc[dt][1] *= alpha0;
+            o_acc[dt][2] *= alpha1;
+            o_acc[dt][3] *= alpha1;
+        }
+
+        float sum0 = 0.0f;
+        float sum1 = 0.0f;
+#pragma unroll
+        for (int nt = 0; nt < N_NT; ++nt) {
+            const float p0 = __expf(s_acc[nt][0] - m0);
+            const float p1 = __expf(s_acc[nt][1] - m0);
+            const float p2 = __expf(s_acc[nt][2] - m1);
+            const float p3 = __expf(s_acc[nt][3] - m1);
+            s_acc[nt][0] = p0;
+            s_acc[nt][1] = p1;
+            s_acc[nt][2] = p2;
+            s_acc[nt][3] = p3;
+            sum0 += p0 + p1;
+            sum1 += p2 + p3;
+        }
+        sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1);
+        sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
+        sum1 += __shfl_xor_sync(0xffffffffu, sum1, 1);
+        sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
+        l0 += sum0;
+        l1 += sum1;
+
+        // Phase C: Register-direct O += P @ V [16, D_PAD] via BF16 MMA.
+#pragma unroll
+        for (int kt = 0; kt < N_KT; ++kt) {
+            const uint32_t a0 = vit_pack_bf162(s_acc[2 * kt    ][0], s_acc[2 * kt    ][1]);
+            const uint32_t a1 = vit_pack_bf162(s_acc[2 * kt    ][2], s_acc[2 * kt    ][3]);
+            const uint32_t a2 = vit_pack_bf162(s_acc[2 * kt + 1][0], s_acc[2 * kt + 1][1]);
+            const uint32_t a3 = vit_pack_bf162(s_acc[2 * kt + 1][2], s_acc[2 * kt + 1][3]);
+            const int k_off = kt * 16 + 2 * t4;
+#pragma unroll
+            for (int dt = 0; dt < N_DT; ++dt) {
+                const int d_row = dt * 8 + grp;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_v[d_row][k_off    ]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_v[d_row][k_off + 8]);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(o_acc[dt][0]), "+f"(o_acc[dt][1]), "+f"(o_acc[dt][2]), "+f"(o_acc[dt][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+                );
+            }
         }
         __syncthreads();
     }
 
-    float* orow = out + (size_t)row * hidden + (size_t)head * head_dim;
-    const float inv_l = 1.0f / l;
-    for (int d = tid; d < head_dim; d += blockDim.x) orow[d] = acc[d] * inv_l;
+    // Epilogue: normalize and write O[r, head, d].
+    const int r_lo = q_base + qw + grp;
+    const int r_hi = r_lo + 8;
+    const float inv_l0 = 1.0f / l0;
+    const float inv_l1 = 1.0f / l1;
+    if (r_lo < rows) {
+        float* orow = out + (size_t)r_lo * (size_t)hidden + h_off;
+#pragma unroll
+        for (int dt = 0; dt < N_DT; ++dt) {
+            const int d0 = dt * 8 + 2 * t4;
+            if (d0 < head_dim) orow[d0] = o_acc[dt][0] * inv_l0;
+            if (d0 + 1 < head_dim) orow[d0 + 1] = o_acc[dt][1] * inv_l0;
+        }
+    }
+    if (r_hi < rows) {
+        float* orow = out + (size_t)r_hi * (size_t)hidden + h_off;
+#pragma unroll
+        for (int dt = 0; dt < N_DT; ++dt) {
+            const int d0 = dt * 8 + 2 * t4;
+            if (d0 < head_dim) orow[d0] = o_acc[dt][2] * inv_l1;
+            if (d0 + 1 < head_dim) orow[d0 + 1] = o_acc[dt][3] * inv_l1;
+        }
+    }
+#endif
 }
 
 cudaStream_t to_stream(void* stream) {
@@ -348,7 +536,13 @@ extern "C" int32_t barbatos_vit_sdpa_f32(
     }
     const int32_t head_dim = hidden / n_heads;
     if (head_dim > 128) return (int32_t)cudaErrorInvalidValue;
-    vit_sdpa_kernel<<<(unsigned)(rows * n_heads), 128, 0, to_stream(stream)>>>(
-        qkv, out, rows, hidden, n_heads, head_dim, scale);
+    const dim3 grid((unsigned)((rows + 63) / 64), (unsigned)n_heads);
+    if (head_dim <= 80) {
+        vit_sdpa_fa2_kernel<80, 64><<<grid, 128, 0, to_stream(stream)>>>(
+            qkv, out, rows, hidden, head_dim, scale);
+    } else {
+        vit_sdpa_fa2_kernel<128, 32><<<grid, 128, 0, to_stream(stream)>>>(
+            qkv, out, rows, hidden, head_dim, scale);
+    }
     return (int32_t)cudaGetLastError();
 }
