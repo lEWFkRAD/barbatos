@@ -7,6 +7,7 @@
 
 #include "barbatos_cuda.h"
 #include "barbatos_pdl.cuh"
+#include "barbatos_ptx_compat.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -52,9 +53,7 @@ __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
 }
 
 __device__ __forceinline__ __half2 fp8x2_e4m3_to_half2(uint16_t raw2) {
-    uint32_t out;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(raw2));
-    return *reinterpret_cast<const __half2*>(&out);
+    return barbatos_ptx::fp8x2_e4m3_to_half2(raw2);
 }
 
 __device__ __forceinline__ void qsa_rope_sincos(

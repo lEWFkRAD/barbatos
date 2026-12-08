@@ -3,9 +3,94 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+#[cfg(unix)]
+fn open_slab_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW_FLAG)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_slab_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+}
+
+#[cfg(unix)]
+#[inline]
+fn file_read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn file_read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill buffer via seek_read",
+                ));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset = offset.checked_add(n as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "offset overflow")
+                })?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[inline]
+fn file_write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn file_write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_write(buf, offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer via seek_write",
+                ));
+            }
+            Ok(n) => {
+                buf = &buf[n..];
+                offset = offset.checked_add(n as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "offset overflow")
+                })?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
 
 use barbatos_cuda_sys::{CudaStream, DeviceBuf, PinnedBuf};
 use serde::{Deserialize, Serialize};
@@ -880,14 +965,7 @@ impl NvmeSlabStore {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(O_NOFOLLOW_FLAG)
-            .open(&path)?;
+        let file = open_slab_file(&path)?;
 
         Ok(Self {
             path,
@@ -1061,7 +1139,7 @@ impl NvmeSlabStore {
         let offset = self.slab_offset(slab);
         debug_assert_eq!(offset % NVME_ALIGNMENT as u64, 0);
         debug_assert_eq!(buf.len() % NVME_ALIGNMENT, 0);
-        self.file.write_all_at(&buf, offset)?;
+        file_write_all_at(&self.file, &buf, offset)?;
         Ok(payload_checksum)
     }
 
@@ -1076,7 +1154,7 @@ impl NvmeSlabStore {
         let mut buf = vec![0u8; aligned_len];
         let offset = self.slab_offset(slab);
         debug_assert_eq!(offset % NVME_ALIGNMENT as u64, 0);
-        self.file.read_exact_at(&mut buf, offset)?;
+        file_read_exact_at(&self.file, &mut buf, offset)?;
 
         // Validate header magic, version, header checksum, metadata, and payload checksum.
         if buf[0..8] != SLAB_MAGIC {
@@ -1822,9 +1900,9 @@ mod tests {
         // Corrupt a single payload byte on disk and assert ChecksumMismatch is caught.
         let corrupt_offset = store.slab_offset(slab1) + SLAB_HEADER_BYTES as u64 + 123;
         let mut byte = [0u8; 1];
-        store.file.read_exact_at(&mut byte, corrupt_offset).unwrap();
+        file_read_exact_at(&store.file, &mut byte, corrupt_offset).unwrap();
         byte[0] ^= 0x80;
-        store.file.write_all_at(&byte, corrupt_offset).unwrap();
+        file_write_all_at(&store.file, &byte, corrupt_offset).unwrap();
 
         assert!(matches!(
             store.read_page(slab1),

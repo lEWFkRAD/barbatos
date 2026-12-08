@@ -33,7 +33,7 @@ pub use tier0::{
     DEFAULT_TIER0_MAX_OUTPUT_CHARS,
 };
 pub use worker_client::{
-    TirWorkerClient, TirWorkerConfig, WorkerResponse, DEFAULT_MAX_OUTPUT_BYTES,
+    TirWorkerClient, TirWorkerConfig, WorkerResponse, WorkerTransport, DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_MAX_RPC_LINE_BYTES, DEFAULT_WORKER_TIMEOUT,
 };
 

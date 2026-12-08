@@ -1,0 +1,195 @@
+//! Dense GEMV/GEMM (Q8_0, BF16, F32), embeddings, RMSNorm, SwiGLU, Top-K, and Plato's Key FFI.
+
+use std::ffi::c_void;
+
+extern "C" {
+    pub fn barbatos_rmsnorm_f32(
+        x: *const f32,
+        w: *const f32,
+        out: *mut f32,
+        rows: i32,
+        dim: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_q8_0_gemm_f32(
+        w_q8_0: *const c_void,
+        x_f32: *const f32,
+        out_f32: *mut f32,
+        rows: i32,
+        out_dim: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_quantize_q8_1_f32(
+        x_f32: *const f32,
+        x_q8_1: *mut c_void,
+        rows: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_q8_0_soa_gemm_preq_f32(
+        w_q8_soa: *const c_void,
+        x_q8_1: *const c_void,
+        out_f32: *mut f32,
+        rows: i32,
+        out_dim: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_q8_0_soa_swiglu_preq_f32(
+        w_gate_soa: *const c_void,
+        w_up_soa: *const c_void,
+        x_q8_1: *const c_void,
+        out_f32: *mut f32,
+        rows: i32,
+        n_ff: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_q8_0_soa_gemm_q6_preq_f32(
+        w0: *const c_void,
+        out0: *mut f32,
+        d0: i32,
+        w1: *const c_void,
+        out1: *mut f32,
+        d1: i32,
+        w2: *const c_void,
+        out2: *mut f32,
+        d2: i32,
+        w3: *const c_void,
+        out3: *mut f32,
+        d3: i32,
+        w4: *const c_void,
+        out4: *mut f32,
+        d4: i32,
+        w5: *const c_void,
+        out5: *mut f32,
+        d5: i32,
+        x_q8_1: *const c_void,
+        rows: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_q8_0_gemm_preq_f32(
+        w_q8_0: *const c_void,
+        x_q8_1: *const c_void,
+        out_f32: *mut f32,
+        rows: i32,
+        out_dim: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_q8_0_gemm_q4_preq_f32(
+        w0: *const c_void,
+        out0: *mut f32,
+        d0: i32,
+        w1: *const c_void,
+        out1: *mut f32,
+        d1: i32,
+        w2: *const c_void,
+        out2: *mut f32,
+        d2: i32,
+        w3: *const c_void,
+        out3: *mut f32,
+        d3: i32,
+        x_q8_1: *const c_void,
+        rows: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_bf16_gemm_f32(
+        w_bf16: *const u16,
+        x_f32: *const f32,
+        out_f32: *mut f32,
+        rows: i32,
+        out_dim: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_f32_gemm_f32(
+        w_f32: *const f32,
+        x_f32: *const f32,
+        out_f32: *mut f32,
+        rows: i32,
+        out_dim: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    // Qwen4-35B-A3B & Dual-Motor kernels
+    pub fn barbatos_embed_bf16_f32(
+        embed_bf16: *const u16,
+        token_ids: *const i32,
+        out_f32: *mut f32,
+        rows: i32,
+        n_embd: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_shared_expert_gate_add_f32(
+        out_inout: *mut f32,
+        shexp_out: *const f32,
+        gate_scalar: *const f32,
+        rows: i32,
+        dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_silu_mul_f32(
+        gate: *const f32,
+        up: *const f32,
+        out: *mut f32,
+        n: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_topk_logits_f32(
+        logits: *const f32,
+        out_ids: *mut i32,
+        out_probs: *mut f32,
+        out_entropy: *mut f32,
+        out_margin: *mut f32,
+        rows: i32,
+        vocab: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_platos_key_inject_f32(
+        h_inout: *mut f32,
+        peer_proj: *const f32,
+        gate_logit: *const f32,
+        rows: i32,
+        dim: i32,
+        g_max: f32,
+        bias_g: f32,
+        lambda_div: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_q8_0_soa_shexp_fused_1row_f32(
+        w_gate_soa: *const c_void,
+        w_up_soa: *const c_void,
+        w_down_soa: *const c_void,
+        w_gate_inp_bf16: *const u16,
+        x_f32: *const f32,
+        shexp_h_buf: *mut f32,
+        shexp_sig_buf: *mut f32,
+        branch_out_inout: *mut f32,
+        out_dim: i32,
+        n_ff: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_q8_0_soa_shexp_fused_multi_f32(
+        w_gate_soa: *const c_void,
+        w_up_soa: *const c_void,
+        w_down_soa: *const c_void,
+        w_gate_inp_bf16: *const u16,
+        x_q8_1: *const c_void,
+        x_f32: *const f32,
+        shexp_h_q8_buf: *mut c_void,
+        shexp_sig_buf: *mut f32,
+        branch_out_inout: *mut f32,
+        rows: i32,
+        out_dim: i32,
+        n_ff: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+}

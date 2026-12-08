@@ -3318,7 +3318,7 @@ impl Qwen4Executor {
         let disable_graph = *DISABLE_GRAPH.get_or_init(|| {
             match std::env::var("BARBATOS_QWEN4_DISABLE_GRAPH") {
                 Ok(v) => v != "0" && !v.eq_ignore_ascii_case("false"),
-                Err(_) => cfg!(target_os = "macos"),
+                Err(_) => !barbatos_cuda_sys::backend_caps().supports_graphs,
             }
         });
         if tokens.len() == 1 && !capture_hidden && self.dflash2.is_none() && !disable_graph {

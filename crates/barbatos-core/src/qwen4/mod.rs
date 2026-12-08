@@ -146,11 +146,9 @@ impl Qwen4Executor {
     pub fn new_with_max_passes(weights: Arc<Qwen4Weights>, max_passes: usize) -> Result<Self> {
         let max_passes = max_passes.clamp(1, 3);
         let stream = CudaStream::new()?;
-        let default_rows = if cfg!(target_os = "macos") {
-            256
-        } else {
-            QWEN4_MAX_EXEC_ROWS
-        };
+        let default_rows = barbatos_cuda_sys::backend_caps()
+            .default_max_exec_rows
+            .min(QWEN4_MAX_EXEC_ROWS);
         let max_exec_rows = std::env::var("BARBATOS_QWEN4_PREFILL_CHUNK")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())

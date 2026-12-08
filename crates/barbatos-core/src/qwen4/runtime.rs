@@ -122,12 +122,13 @@ impl Qwen4PeerRuntime {
             weights.base_expert_ptrs.clone(),
         )?);
         let model_name = weights.geometry.model_name.clone();
-        let default_slots = if cfg!(target_os = "macos") {
+        let caps = barbatos_cuda_sys::backend_caps();
+        let default_slots = if caps.default_qwen4_slots <= 1 {
             1
         } else if reserve_peer_slot {
             5
         } else {
-            12
+            caps.default_qwen4_slots
         };
         let n_slots = std::env::var("BARBATOS_QWEN4_SLOTS")
             .ok()

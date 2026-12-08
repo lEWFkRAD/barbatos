@@ -34,6 +34,7 @@ const RESTART_BACKOFF_MIN: Duration = Duration::from_secs(1);
 const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(30);
 const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(30);
 
+#[cfg(unix)]
 const CHILD_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
@@ -41,6 +42,17 @@ const CHILD_ENV_ALLOWLIST: &[&str] = &[
     "LC_ALL",
     "XDG_RUNTIME_DIR",
     "TMPDIR",
+];
+
+#[cfg(not(unix))]
+const CHILD_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
 ];
 
 #[cfg(unix)]
@@ -704,8 +716,9 @@ pub fn build_pythonpath(script_path: &Path) -> String {
         .filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var("PYTHONPATH").ok().filter(|s| !s.trim().is_empty()));
 
+    let sep = if cfg!(windows) { ";" } else { ":" };
     match extra {
-        Some(existing) if existing != kernel_root => format!("{kernel_root}:{existing}"),
+        Some(existing) if existing != kernel_root => format!("{kernel_root}{sep}{existing}"),
         _ => kernel_root,
     }
 }
@@ -719,8 +732,21 @@ fn probe_unix_socket(path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn probe_unix_socket(_path: &Path) -> bool {
-    false
+fn probe_unix_socket(path: &Path) -> bool {
+    let addr_opt = path
+        .to_str()
+        .and_then(|s| s.trim().parse::<std::net::SocketAddr>().ok())
+        .or_else(|| {
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|txt| txt.trim().parse::<std::net::SocketAddr>().ok())
+        });
+    match addr_opt {
+        Some(addr) if addr.ip().is_loopback() => {
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok()
+        }
+        _ => false,
+    }
 }
 
 #[cfg(unix)]

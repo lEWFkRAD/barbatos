@@ -1,0 +1,867 @@
+//! Safe RAII wrappers (`DeviceBuf`, `PinnedBuf`, `CudaStream`, `CudaGraphExec`, `CudaEvent`)
+//! and runtime GPU backend capability discovery (`GpuBackendCaps`).
+
+use std::ffi::{c_char, c_void, CStr};
+use std::ptr::NonNull;
+use thiserror::Error;
+
+use crate::ffi;
+#[cfg(feature = "inkling2")]
+use crate::{BARBATOS_FP8_PAGE_BYTES, BARBATOS_RES2_PAGE_BYTES};
+
+#[derive(Debug, Error)]
+pub enum CudaError {
+    #[error("CUDA error ({code}): {message}")]
+    Runtime { code: i32, message: String },
+    #[error("buffer size mismatch: expected {expected} bytes, got {actual}")]
+    SizeMismatch { expected: usize, actual: usize },
+}
+
+pub type Result<T> = std::result::Result<T, CudaError>;
+
+#[repr(C)]
+#[derive(Debug, Clone)]
+pub struct RawGpuInfo {
+    pub device_id: i32,
+    pub compute_major: i32,
+    pub compute_minor: i32,
+    pub total_vram_bytes: u64,
+    pub free_vram_bytes: u64,
+    pub name: [c_char; 128],
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuInfo {
+    pub device_id: i32,
+    pub compute_major: i32,
+    pub compute_minor: i32,
+    pub total_vram_bytes: u64,
+    pub free_vram_bytes: u64,
+    pub name: String,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarbatosKvEncoding {
+    Fp8Exact = 0,
+    LoopResidualInt2 = 1,
+    LoopAnchorShared = 2,
+}
+
+/// 16-byte device parameter struct for [`ffi::barbatos_sample_gumbel_f32`].
+/// When `per_row != 0`, `sample_params_dev` points to an array of `rows` structs.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BarbatosGumbelParams {
+    pub inv_temp: f32,
+    pub per_row: u32,
+    pub seed: u64,
+}
+
+/// 32-byte device parameter struct for [`ffi::barbatos_sample_topkp_f32`].
+/// When `per_row != 0`, `params_dev` points to an array of `rows` structs.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BarbatosTopKpParams {
+    pub inv_temp: f32,
+    pub min_p: f32,
+    pub top_p: f32,
+    pub top_k: i32,
+    pub seed: u64,
+    pub per_row: u32,
+    pub pad: u32,
+}
+
+/// 32-byte per-row logit penalty descriptor for [`ffi::barbatos_apply_penalties_f32`].
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BarbatosLogitPenaltyDesc {
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub repetition_penalty: f32,
+    pub n_entries: i32,
+    pub entry_offset: i32,
+    pub pad0: i32,
+    pub pad1: i32,
+    pub pad2: i32,
+}
+
+
+/// Active GPU execution backend kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GpuBackendKind {
+    Cuda,
+    Metal,
+}
+
+/// Runtime-discovered hardware & backend capabilities for HAL dispatch (replaces `cfg!(target_os = "macos")`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuBackendCaps {
+    pub backend_kind: GpuBackendKind,
+    pub supports_graphs: bool,
+    pub supports_pdl: bool,
+    pub supports_unified_mmap: bool,
+    pub supports_nvfp4_hw: bool,
+    pub supports_fp8_hw: bool,
+    pub supports_dflash2_kernels: bool,
+    pub default_max_exec_rows: usize,
+    pub default_qwen4_slots: usize,
+}
+
+impl GpuBackendCaps {
+    /// Default capabilities derived from compile-time target before `init_device()` runs.
+    pub const fn compile_time_default() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                backend_kind: GpuBackendKind::Metal,
+                supports_graphs: false,
+                supports_pdl: false,
+                supports_unified_mmap: true,
+                supports_nvfp4_hw: false,
+                supports_fp8_hw: false,
+                supports_dflash2_kernels: false,
+                default_max_exec_rows: 256,
+                default_qwen4_slots: 1,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self {
+                backend_kind: GpuBackendKind::Cuda,
+                supports_graphs: true,
+                supports_pdl: true,
+                supports_unified_mmap: false,
+                supports_nvfp4_hw: true,
+                supports_fp8_hw: true,
+                supports_dflash2_kernels: true,
+                default_max_exec_rows: 2048,
+                default_qwen4_slots: 12,
+            }
+        }
+    }
+
+    /// Derive exact hardware capabilities from a live [`GpuInfo`] returned by [`init_device`].
+    pub fn from_gpu_info(info: &GpuInfo) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = info;
+            Self::compile_time_default()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let sm = info.compute_major * 10 + info.compute_minor;
+            Self {
+                backend_kind: GpuBackendKind::Cuda,
+                supports_graphs: true,
+                supports_pdl: sm >= 90,
+                supports_unified_mmap: false,
+                supports_nvfp4_hw: sm >= 120,
+                supports_fp8_hw: sm >= 89,
+                supports_dflash2_kernels: true,
+                default_max_exec_rows: 2048,
+                default_qwen4_slots: 12,
+            }
+        }
+    }
+}
+
+static CACHED_BACKEND_CAPS: std::sync::RwLock<Option<GpuBackendCaps>> =
+    std::sync::RwLock::new(None);
+
+/// Return the active GPU backend capabilities (populated by [`init_device`], falling back to
+/// [`GpuBackendCaps::compile_time_default`] if queried prior to device initialization).
+pub fn backend_caps() -> GpuBackendCaps {
+    if let Ok(guard) = CACHED_BACKEND_CAPS.read() {
+        if let Some(caps) = *guard {
+            return caps;
+        }
+    }
+    GpuBackendCaps::compile_time_default()
+}
+
+impl GpuInfo {
+    /// Hardware & backend capabilities corresponding to this initialized GPU device.
+    pub fn caps(&self) -> GpuBackendCaps {
+        GpuBackendCaps::from_gpu_info(self)
+    }
+}
+
+/// Set runtime `M_TILE` override for large-batch NVFP4 MoE MMA (`0` = auto heuristic, `32`/`64`/`128` = forced).
+pub fn set_moe_m_tile(m_tile: i32) {
+    unsafe { ffi::barbatos_set_moe_m_tile(m_tile) };
+}
+
+/// Set runtime QSA decode split-K count (clamped to `8`, `16`, or `32`; default `32`).
+pub fn set_qsa_split_k(split_k: i32) {
+    unsafe { ffi::barbatos_set_qsa_split_k(split_k) };
+}
+
+pub fn check(code: i32) -> Result<()> {
+    if code == 0 {
+        return Ok(());
+    }
+    let msg = unsafe {
+        let ptr = ffi::barbatos_cuda_last_error();
+        if ptr.is_null() {
+            format!("CUDA error code {code}")
+        } else {
+            let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            if s.is_empty() {
+                format!("CUDA error code {code}")
+            } else {
+                s
+            }
+        }
+    };
+    Err(CudaError::Runtime { code, message: msg })
+}
+
+pub fn device_count() -> Result<i32> {
+    let n = unsafe { ffi::barbatos_cuda_device_count() };
+    if n < 0 {
+        let code = n.checked_neg().unwrap_or(1);
+        check(code)?;
+        return Err(CudaError::Runtime {
+            code,
+            message: format!("barbatos_cuda_device_count returned {n}"),
+        });
+    }
+    Ok(n)
+}
+
+pub fn init_device(device_id: i32) -> Result<GpuInfo> {
+    let mut raw = RawGpuInfo {
+        device_id: 0,
+        compute_major: 0,
+        compute_minor: 0,
+        total_vram_bytes: 0,
+        free_vram_bytes: 0,
+        name: [0; 128],
+    };
+    check(unsafe { ffi::barbatos_cuda_init(device_id, &mut raw) })?;
+    let name_bytes: [u8; 128] = raw.name.map(|c| c as u8);
+    let name = match CStr::from_bytes_until_nul(&name_bytes) {
+        Ok(cstr) => cstr.to_string_lossy().into_owned(),
+        Err(_) => String::from_utf8_lossy(&name_bytes).into_owned(),
+    };
+    let info = GpuInfo {
+        device_id: raw.device_id,
+        compute_major: raw.compute_major,
+        compute_minor: raw.compute_minor,
+        total_vram_bytes: raw.total_vram_bytes,
+        free_vram_bytes: raw.free_vram_bytes,
+        name,
+    };
+    if let Ok(mut guard) = CACHED_BACKEND_CAPS.write() {
+        *guard = Some(info.caps());
+    }
+    Ok(info)
+}
+
+pub fn mem_info(device_id: i32) -> Result<(u64, u64)> {
+    let mut free = 0u64;
+    let mut total = 0u64;
+    check(unsafe { ffi::barbatos_cuda_mem_info(device_id, &mut free, &mut total) })?;
+    Ok((free, total))
+}
+
+pub struct CudaStream {
+    raw: NonNull<c_void>,
+}
+
+unsafe impl Send for CudaStream {}
+unsafe impl Sync for CudaStream {}
+
+impl CudaStream {
+    pub fn new() -> Result<Self> {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        check(unsafe { ffi::barbatos_cuda_stream_create(&mut raw) })?;
+        Ok(Self {
+            raw: NonNull::new(raw).expect("non-null cudaStream_t"),
+        })
+    }
+
+    pub fn raw(&self) -> *mut c_void {
+        self.raw.as_ptr()
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        check(unsafe { ffi::barbatos_cuda_stream_sync(self.raw.as_ptr()) })
+    }
+}
+
+impl Drop for CudaStream {
+    fn drop(&mut self) {
+        let _ = unsafe { ffi::barbatos_cuda_stream_destroy(self.raw.as_ptr()) };
+    }
+}
+
+pub struct CudaGraphExec {
+    raw: NonNull<c_void>,
+}
+
+unsafe impl Send for CudaGraphExec {}
+unsafe impl Sync for CudaGraphExec {}
+
+impl CudaGraphExec {
+    pub fn begin_capture(stream: &CudaStream) -> Result<()> {
+        check(unsafe { ffi::barbatos_graph_begin_capture(stream.raw()) })
+    }
+
+    pub fn end_capture(stream: &CudaStream) -> Result<Self> {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        check(unsafe { ffi::barbatos_graph_end_capture(stream.raw(), &mut raw) })?;
+        Ok(Self {
+            raw: NonNull::new(raw).expect("non-null cudaGraphExec_t"),
+        })
+    }
+
+    pub fn launch(&self, stream: &CudaStream) -> Result<()> {
+        check(unsafe { ffi::barbatos_graph_launch(self.raw.as_ptr(), stream.raw()) })
+    }
+}
+
+impl Drop for CudaGraphExec {
+    fn drop(&mut self) {
+        let _ = unsafe { ffi::barbatos_graph_destroy(self.raw.as_ptr()) };
+    }
+}
+
+/// RAII wrapper around `cudaEvent_t` for zero-sync GPU hardware profiling.
+pub struct CudaEvent {
+    raw: NonNull<c_void>,
+}
+
+unsafe impl Send for CudaEvent {}
+unsafe impl Sync for CudaEvent {}
+
+impl CudaEvent {
+    pub fn new() -> Result<Self> {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        check(unsafe { ffi::barbatos_cuda_event_create(&mut raw) })?;
+        Ok(Self {
+            raw: NonNull::new(raw).ok_or_else(|| CudaError::Runtime {
+                code: -1,
+                message: "barbatos_cuda_event_create returned null".into(),
+            })?,
+        })
+    }
+
+    pub fn raw(&self) -> *mut c_void {
+        self.raw.as_ptr()
+    }
+
+    pub fn record(&self, stream: &CudaStream) -> Result<()> {
+        check(unsafe { ffi::barbatos_cuda_event_record(self.raw.as_ptr(), stream.raw()) })
+    }
+
+    pub fn elapsed_ms(&self, end: &CudaEvent) -> Result<f32> {
+        let mut ms = 0.0f32;
+        check(unsafe {
+            ffi::barbatos_cuda_event_elapsed_ms(&mut ms, self.raw.as_ptr(), end.raw.as_ptr())
+        })?;
+        Ok(ms)
+    }
+}
+
+impl Drop for CudaEvent {
+    fn drop(&mut self) {
+        let _ = unsafe { ffi::barbatos_cuda_event_destroy(self.raw.as_ptr()) };
+    }
+}
+
+/// RAII guard for CUDA Graph stream capture.
+///
+/// If dropped without calling [`StreamCaptureGuard::finish`], calls `barbatos_graph_end_capture`
+/// (and destroys any resulting executable graph) so panics or early returns never leave the stream
+/// permanently poisoned in capture mode.
+pub struct StreamCaptureGuard<'a> {
+    stream: &'a CudaStream,
+    active: bool,
+}
+
+impl<'a> StreamCaptureGuard<'a> {
+    pub fn begin(stream: &'a CudaStream) -> Result<Self> {
+        CudaGraphExec::begin_capture(stream)?;
+        Ok(Self {
+            stream,
+            active: true,
+        })
+    }
+
+    pub fn finish(mut self) -> Result<CudaGraphExec> {
+        self.active = false;
+        CudaGraphExec::end_capture(self.stream)
+    }
+}
+
+impl Drop for StreamCaptureGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            let rc = unsafe { ffi::barbatos_graph_end_capture(self.stream.raw(), &mut raw) };
+            if rc == 0 && !raw.is_null() {
+                let _ = unsafe { ffi::barbatos_graph_destroy(raw) };
+            }
+        }
+    }
+}
+
+pub struct DeviceBuf {
+    ptr: NonNull<c_void>,
+    bytes: usize,
+}
+
+unsafe impl Send for DeviceBuf {}
+unsafe impl Sync for DeviceBuf {}
+
+impl DeviceBuf {
+    pub fn alloc(bytes: usize) -> Result<Self> {
+        if bytes == 0 {
+            return Ok(Self {
+                ptr: NonNull::dangling(),
+                bytes: 0,
+            });
+        }
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        check(unsafe { ffi::barbatos_cuda_malloc(&mut raw, bytes) })?;
+        Ok(Self {
+            ptr: NonNull::new(raw).ok_or_else(|| CudaError::Runtime {
+                code: -1,
+                message: "barbatos_cuda_malloc returned null".into(),
+            })?,
+            bytes,
+        })
+    }
+
+    /// Zero-copy read-only `mmap` + Metal `newBufferWithBytesNoCopy` on macOS Apple Silicon.
+    /// Returns `Ok(None)` on non-macOS targets or when the range is not page-aligned / mappable,
+    /// allowing callers to fall back transparently to `DeviceBuf::alloc` + copy.
+    #[cfg(target_os = "macos")]
+    pub fn map_file_readonly(
+        file: &std::fs::File,
+        file_offset: u64,
+        bytes: usize,
+    ) -> Result<Option<Self>> {
+        use std::os::unix::io::AsRawFd;
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            ffi::barbatos_metal_mmap_file_buf(file.as_raw_fd(), file_offset, bytes, &mut raw)
+        };
+        if rc != 0 || raw.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            ptr: NonNull::new(raw).unwrap(),
+            bytes,
+        }))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn map_expert_slab_readonly(
+        file: &std::fs::File,
+        file_offset: u64,
+        n_expert: usize,
+        blob_bytes: usize,
+    ) -> Result<Option<Self>> {
+        use std::os::unix::io::AsRawFd;
+        let Some(total_bytes) = n_expert.checked_mul(blob_bytes) else {
+            return Ok(None);
+        };
+        if total_bytes == 0 {
+            return Ok(None);
+        }
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            ffi::barbatos_metal_mmap_expert_slab(
+                file.as_raw_fd(),
+                file_offset,
+                n_expert,
+                blob_bytes,
+                &mut raw,
+            )
+        };
+        if rc != 0 || raw.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            ptr: NonNull::new(raw).unwrap(),
+            bytes: total_bytes,
+        }))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn map_expert_slab_readonly(
+        _file: &std::fs::File,
+        _file_offset: u64,
+        _n_expert: usize,
+        _blob_bytes: usize,
+    ) -> Result<Option<Self>> {
+        Ok(None)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn map_file_readonly(
+        _file: &std::fs::File,
+        _file_offset: u64,
+        _bytes: usize,
+    ) -> Result<Option<Self>> {
+        Ok(None)
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn as_ptr(&self) -> *const c_void {
+        self.ptr.as_ptr() as *const c_void
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut c_void {
+        self.ptr.as_ptr()
+    }
+
+    pub fn device_addr(&self) -> u64 {
+        self.ptr.as_ptr() as u64
+    }
+
+    pub fn zero_async(&mut self, stream: &CudaStream) -> Result<()> {
+        if self.bytes == 0 {
+            return Ok(());
+        }
+        check(unsafe {
+            ffi::barbatos_cuda_memset_async(self.ptr.as_ptr(), 0, self.bytes, stream.raw())
+        })
+    }
+
+    /// Asynchronously copies `src` into the start of this device buffer on `stream`.
+    ///
+    /// Note: `src` must remain valid until `stream` completes the transfer (e.g., via `stream.sync()`),
+    /// or be backed by pinned memory whose lifetime outlives the asynchronous copy.
+    pub fn copy_from_host_async(&mut self, src: &[u8], stream: &CudaStream) -> Result<()> {
+        if src.len() > self.bytes {
+            return Err(CudaError::SizeMismatch {
+                expected: self.bytes,
+                actual: src.len(),
+            });
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        check(unsafe {
+            ffi::barbatos_cuda_memcpy_h2d_async(
+                self.ptr.as_ptr(),
+                src.as_ptr() as *const c_void,
+                src.len(),
+                stream.raw(),
+            )
+        })
+    }
+
+    /// Asynchronously copies `dst.len()` bytes from the start of this device buffer into `dst` on `stream`.
+    ///
+    /// Note: `dst` must remain valid and not be read until `stream` completes the transfer.
+    pub fn copy_to_host_async(&self, dst: &mut [u8], stream: &CudaStream) -> Result<()> {
+        if dst.len() > self.bytes {
+            return Err(CudaError::SizeMismatch {
+                expected: self.bytes,
+                actual: dst.len(),
+            });
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        check(unsafe {
+            ffi::barbatos_cuda_memcpy_d2h_async(
+                dst.as_mut_ptr() as *mut c_void,
+                self.ptr.as_ptr() as *const c_void,
+                dst.len(),
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn copy_from_device_async(&mut self, src: &DeviceBuf, stream: &CudaStream) -> Result<()> {
+        if src.bytes > self.bytes {
+            return Err(CudaError::SizeMismatch {
+                expected: self.bytes,
+                actual: src.bytes,
+            });
+        }
+        if src.bytes == 0 {
+            return Ok(());
+        }
+        check(unsafe {
+            ffi::barbatos_cuda_memcpy_d2d_async(
+                self.ptr.as_ptr(),
+                src.ptr.as_ptr() as *const c_void,
+                src.bytes,
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn copy_range_h2d_async(
+        &mut self,
+        dst_off: usize,
+        src: &[u8],
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let end = dst_off
+            .checked_add(src.len())
+            .ok_or(CudaError::SizeMismatch {
+                expected: self.bytes,
+                actual: usize::MAX,
+            })?;
+        if end > self.bytes || dst_off > isize::MAX as usize {
+            return Err(CudaError::SizeMismatch {
+                expected: self.bytes,
+                actual: end,
+            });
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        check(unsafe {
+            ffi::barbatos_cuda_memcpy_h2d_async(
+                (self.ptr.as_ptr() as *mut u8).add(dst_off) as *mut c_void,
+                src.as_ptr() as *const c_void,
+                src.len(),
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn copy_range_d2h_async(
+        &self,
+        src_off: usize,
+        dst: &mut [u8],
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let end = src_off
+            .checked_add(dst.len())
+            .ok_or(CudaError::SizeMismatch {
+                expected: self.bytes,
+                actual: usize::MAX,
+            })?;
+        if end > self.bytes || src_off > isize::MAX as usize {
+            return Err(CudaError::SizeMismatch {
+                expected: self.bytes,
+                actual: end,
+            });
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        check(unsafe {
+            ffi::barbatos_cuda_memcpy_d2h_async(
+                dst.as_mut_ptr() as *mut c_void,
+                (self.ptr.as_ptr() as *const u8).add(src_off) as *const c_void,
+                dst.len(),
+                stream.raw(),
+            )
+        })
+    }
+
+    pub fn copy_within_d2d_async(
+        &mut self,
+        dst_off: usize,
+        src_off: usize,
+        bytes: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let dst_end = dst_off.checked_add(bytes).ok_or(CudaError::SizeMismatch {
+            expected: self.bytes,
+            actual: usize::MAX,
+        })?;
+        let src_end = src_off.checked_add(bytes).ok_or(CudaError::SizeMismatch {
+            expected: self.bytes,
+            actual: usize::MAX,
+        })?;
+        if dst_end > self.bytes
+            || src_end > self.bytes
+            || dst_off > isize::MAX as usize
+            || src_off > isize::MAX as usize
+        {
+            return Err(CudaError::SizeMismatch {
+                expected: self.bytes,
+                actual: dst_end.max(src_end),
+            });
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        if dst_off < src_end && src_off < dst_end {
+            return Err(CudaError::Runtime {
+                code: -1,
+                message: format!(
+                    "copy_within_d2d_async ranges overlap: dst=[{dst_off}..{dst_end}), src=[{src_off}..{src_end})"
+                ),
+            });
+        }
+        check(unsafe {
+            ffi::barbatos_cuda_memcpy_d2d_async(
+                (self.ptr.as_ptr() as *mut u8).add(dst_off) as *mut c_void,
+                (self.ptr.as_ptr() as *const u8).add(src_off) as *const c_void,
+                bytes,
+                stream.raw(),
+            )
+        })
+    }
+}
+
+impl Drop for DeviceBuf {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let _ = unsafe { ffi::barbatos_cuda_free(self.ptr.as_ptr()) };
+        }
+    }
+}
+
+pub struct PinnedBuf {
+    ptr: NonNull<u8>,
+    bytes: usize,
+}
+
+unsafe impl Send for PinnedBuf {}
+unsafe impl Sync for PinnedBuf {}
+
+impl PinnedBuf {
+    pub fn alloc(bytes: usize) -> Result<Self> {
+        if bytes == 0 {
+            return Ok(Self {
+                ptr: NonNull::dangling(),
+                bytes: 0,
+            });
+        }
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        check(unsafe { ffi::barbatos_cuda_malloc_pinned(&mut raw, bytes) })?;
+        Ok(Self {
+            ptr: NonNull::new(raw as *mut u8).ok_or_else(|| CudaError::Runtime {
+                code: -1,
+                message: "barbatos_cuda_malloc_pinned returned null".into(),
+            })?,
+            bytes,
+        })
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.bytes) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.bytes) }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for PinnedBuf {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let _ = unsafe { ffi::barbatos_cuda_free_pinned(self.ptr.as_ptr() as *mut c_void) };
+        }
+    }
+}
+
+pub fn vec_add_f32(
+    a: &DeviceBuf,
+    b: &DeviceBuf,
+    out: &mut DeviceBuf,
+    n: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let n_i32 = i32::try_from(n).map_err(|_| CudaError::Runtime {
+        code: -1,
+        message: format!("vec_add_f32 element count {n} exceeds i32::MAX"),
+    })?;
+    let req_bytes = n
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or(CudaError::SizeMismatch {
+            expected: usize::MAX,
+            actual: a.bytes().min(b.bytes()).min(out.bytes()),
+        })?;
+    if a.bytes() < req_bytes {
+        return Err(CudaError::SizeMismatch {
+            expected: req_bytes,
+            actual: a.bytes(),
+        });
+    }
+    if b.bytes() < req_bytes {
+        return Err(CudaError::SizeMismatch {
+            expected: req_bytes,
+            actual: b.bytes(),
+        });
+    }
+    if out.bytes() < req_bytes {
+        return Err(CudaError::SizeMismatch {
+            expected: req_bytes,
+            actual: out.bytes(),
+        });
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    check(unsafe {
+        ffi::barbatos_cuda_vec_add_f32(
+            a.as_ptr() as *const f32,
+            b.as_ptr() as *const f32,
+            out.as_mut_ptr() as *mut f32,
+            n_i32,
+            stream.raw(),
+        )
+    })
+}
+
+#[cfg(feature = "inkling2")]
+pub fn residual_compact_page(
+    fp8_page_pool: &DeviceBuf,
+    src_fp8_page_id: u32,
+    res2_page_pool: &mut DeviceBuf,
+    dst_res2_page_id: u32,
+    stream: &CudaStream,
+) -> Result<()> {
+    let fp8_req = (src_fp8_page_id as usize)
+        .checked_add(1)
+        .and_then(|p| p.checked_mul(BARBATOS_FP8_PAGE_BYTES))
+        .ok_or(CudaError::SizeMismatch {
+            expected: usize::MAX,
+            actual: fp8_page_pool.bytes(),
+        })?;
+    if fp8_page_pool.bytes() < fp8_req {
+        return Err(CudaError::SizeMismatch {
+            expected: fp8_req,
+            actual: fp8_page_pool.bytes(),
+        });
+    }
+    let res2_req = (dst_res2_page_id as usize)
+        .checked_add(1)
+        .and_then(|p| p.checked_mul(BARBATOS_RES2_PAGE_BYTES))
+        .ok_or(CudaError::SizeMismatch {
+            expected: usize::MAX,
+            actual: res2_page_pool.bytes(),
+        })?;
+    if res2_page_pool.bytes() < res2_req {
+        return Err(CudaError::SizeMismatch {
+            expected: res2_req,
+            actual: res2_page_pool.bytes(),
+        });
+    }
+    check(unsafe {
+        ffi::barbatos_residual_compact_page(
+            fp8_page_pool.as_ptr() as *const u8,
+            src_fp8_page_id,
+            res2_page_pool.as_mut_ptr() as *mut u8,
+            dst_res2_page_id,
+            stream.raw(),
+        )
+    })
+}
+

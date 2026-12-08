@@ -4,15 +4,22 @@
 //! - Request line:  `{"method": "...", "params": {...}}\n`
 //! - Response line: `{"ok": true, "output": "...", "ms": 1.23}\n` or `{"ok": false, "error": "...", "ms": 0.45}\n`
 
+#[cfg(not(unix))]
+use std::net::{IpAddr, Ipv4Addr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::net::TcpStream;
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, Semaphore};
 
@@ -34,10 +41,97 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32_768;
 /// Hard upper bound on a single JSON-RPC line read from the Unix socket.
 pub const DEFAULT_MAX_RPC_LINE_BYTES: usize = 262_144;
 
+/// Transport endpoint for connecting to the Tier-1 TIR worker daemon.
+///
+/// - On Unix (`#[cfg(unix)]`): defaults to a `0600` Unix domain socket with `SO_PEERCRED` UID check.
+/// - Cross-platform / Windows: supports strict loopback TCP (`127.0.0.1:<port>` / `[::1]:<port>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerTransport {
+    #[cfg(unix)]
+    UnixSocket(PathBuf),
+    LoopbackTcp(SocketAddr),
+}
+
+impl WorkerTransport {
+    /// Build a transport from a socket path or `"127.0.0.1:<port>"` address string.
+    pub fn from_path_or_addr(path: PathBuf) -> Self {
+        if let Some(s) = path.to_str() {
+            if let Ok(addr) = s.trim().parse::<SocketAddr>() {
+                return WorkerTransport::LoopbackTcp(addr);
+            }
+        }
+        #[cfg(unix)]
+        {
+            WorkerTransport::UnixSocket(path)
+        }
+        #[cfg(not(unix))]
+        {
+            // On Windows, a path file may contain a `127.0.0.1:<port>` descriptor written by the worker;
+            // default to loopback port 0 (resolved lazily or overridden via `from_loopback_tcp`).
+            let addr = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|txt| txt.trim().parse::<SocketAddr>().ok())
+                .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+            WorkerTransport::LoopbackTcp(addr)
+        }
+    }
+}
+
+enum WorkerStream {
+    #[cfg(unix)]
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl AsyncRead for WorkerStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            WorkerStream::Unix(s) => Pin::new(s).poll_read(cx, buf),
+            WorkerStream::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for WorkerStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            WorkerStream::Unix(s) => Pin::new(s).poll_write(cx, buf),
+            WorkerStream::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            WorkerStream::Unix(s) => Pin::new(s).poll_flush(cx),
+            WorkerStream::Tcp(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            WorkerStream::Unix(s) => Pin::new(s).poll_shutdown(cx),
+            WorkerStream::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
 /// Configuration for `TirWorkerClient`.
 #[derive(Debug, Clone)]
 pub struct TirWorkerConfig {
     pub socket_path: PathBuf,
+    pub transport: WorkerTransport,
     pub timeout: Duration,
     pub max_output_bytes: usize,
     pub max_rpc_line_bytes: usize,
@@ -46,7 +140,7 @@ pub struct TirWorkerConfig {
     /// When false (default), wider permissions emit a warning log while `SO_PEERCRED` UID
     /// verification is still strictly enforced.
     pub require_strict_socket_permissions: bool,
-    /// Maximum concurrent Unix-socket connections in the worker pool (for parallel TIR batches).
+    /// Maximum concurrent connections in the worker pool (for parallel TIR batches).
     pub max_pool_size: usize,
     /// Maximum idle time a pooled socket is reused before proactively dialing a fresh connection.
     pub idle_ttl: Duration,
@@ -54,8 +148,25 @@ pub struct TirWorkerConfig {
 
 impl TirWorkerConfig {
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        let path = socket_path.into();
+        let transport = WorkerTransport::from_path_or_addr(path.clone());
         Self {
-            socket_path: socket_path.into(),
+            socket_path: path,
+            transport,
+            timeout: DEFAULT_WORKER_TIMEOUT,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            max_rpc_line_bytes: DEFAULT_MAX_RPC_LINE_BYTES,
+            redact_output: true,
+            require_strict_socket_permissions: false,
+            max_pool_size: DEFAULT_WORKER_POOL_SIZE,
+            idle_ttl: DEFAULT_WORKER_IDLE_TTL,
+        }
+    }
+
+    pub fn from_loopback_tcp(addr: SocketAddr) -> Self {
+        Self {
+            socket_path: PathBuf::from(addr.to_string()),
+            transport: WorkerTransport::LoopbackTcp(addr),
             timeout: DEFAULT_WORKER_TIMEOUT,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             max_rpc_line_bytes: DEFAULT_MAX_RPC_LINE_BYTES,
@@ -119,7 +230,7 @@ struct WireResponse {
 }
 
 struct PooledConn {
-    reader: BufReader<UnixStream>,
+    reader: BufReader<WorkerStream>,
     generation: u64,
     last_used: Instant,
 }
@@ -168,6 +279,14 @@ impl TirWorkerClient {
 
     pub fn from_socket(socket_path: impl Into<PathBuf>) -> Self {
         Self::new(TirWorkerConfig::new(socket_path))
+    }
+
+    pub fn from_loopback_tcp(addr: SocketAddr) -> Self {
+        Self::new(TirWorkerConfig::from_loopback_tcp(addr))
+    }
+
+    pub fn transport(&self) -> &WorkerTransport {
+        &self.config.transport
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -228,52 +347,55 @@ impl TirWorkerClient {
         guard.clear();
     }
 
-    async fn connect(&self) -> Result<UnixStream> {
-        #[cfg(unix)]
-        {
-            match self.check_socket_permissions() {
-                Ok(true) => {}
-                Ok(false) => {
-                    if self.config.require_strict_socket_permissions {
-                        bail!(
-                            "TIR worker socket {} has permissions wider than 0600",
-                            self.config.socket_path.display()
-                        );
+    async fn connect(&self) -> Result<WorkerStream> {
+        match &self.config.transport {
+            #[cfg(unix)]
+            WorkerTransport::UnixSocket(path) => {
+                match self.check_socket_permissions() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if self.config.require_strict_socket_permissions {
+                            bail!(
+                                "TIR worker socket {} has permissions wider than 0600",
+                                path.display()
+                            );
+                        }
                     }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
+                let stream = UnixStream::connect(path).await.map_err(|e| {
+                    anyhow!("failed to connect to TIR worker socket {}: {e}", path.display())
+                })?;
+                let cred = stream.peer_cred().with_context(|| {
+                    format!(
+                        "failed to query SO_PEERCRED for TIR worker socket {}",
+                        path.display()
+                    )
+                })?;
+                let expected_uid = current_euid();
+                if cred.uid() != expected_uid {
+                    bail!(
+                        "TIR worker peer UID {} does not match current EUID {} on {}",
+                        cred.uid(),
+                        expected_uid,
+                        path.display()
+                    );
+                }
+                Ok(WorkerStream::Unix(stream))
+            }
+            WorkerTransport::LoopbackTcp(addr) => {
+                if !addr.ip().is_loopback() {
+                    bail!(
+                        "refusing non-loopback TIR worker TCP endpoint {addr} (strict loopback required)"
+                    );
+                }
+                let stream = TcpStream::connect(addr).await.map_err(|e| {
+                    anyhow!("failed to connect to TIR worker loopback TCP {addr}: {e}")
+                })?;
+                let _ = stream.set_nodelay(true);
+                Ok(WorkerStream::Tcp(stream))
             }
         }
-
-        let stream = UnixStream::connect(&self.config.socket_path)
-            .await
-            .map_err(|e| {
-                anyhow!(
-                    "failed to connect to TIR worker socket {}: {e}",
-                    self.config.socket_path.display()
-                )
-            })?;
-
-        #[cfg(unix)]
-        {
-            let cred = stream.peer_cred().with_context(|| {
-                format!(
-                    "failed to query SO_PEERCRED for TIR worker socket {}",
-                    self.config.socket_path.display()
-                )
-            })?;
-            let expected_uid = current_euid();
-            if cred.uid() != expected_uid {
-                bail!(
-                    "TIR worker peer UID {} does not match current EUID {} on {}",
-                    cred.uid(),
-                    expected_uid,
-                    self.config.socket_path.display()
-                );
-            }
-        }
-
-        Ok(stream)
     }
 
     /// Execute an RPC call using the configured default timeout.
@@ -471,7 +593,7 @@ enum WireIoError {
 }
 
 async fn send_and_read_line(
-    reader: &mut BufReader<UnixStream>,
+    reader: &mut BufReader<WorkerStream>,
     payload: &[u8],
     max_line_bytes: usize,
 ) -> std::result::Result<String, WireIoError> {
@@ -538,8 +660,43 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 #[cfg(test)]
 mod pool_tests {
     use super::*;
+    use tokio::net::TcpListener;
+    #[cfg(unix)]
     use tokio::net::UnixListener;
 
+    #[tokio::test]
+    async fn loopback_tcp_transport_roundtrip_and_rejects_non_loopback() {
+        // Non-loopback TCP endpoint must be rejected unconditionally
+        let bad_addr: SocketAddr = "10.0.0.1:9999".parse().unwrap();
+        let bad_client = TirWorkerClient::from_loopback_tcp(bad_addr);
+        let err = bad_client.ping().await.unwrap_err();
+        assert!(
+            err.to_string().contains("non-loopback"),
+            "unexpected error: {err}"
+        );
+
+        // Strict loopback TCP round-trip (Windows/cross-platform transport path)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let resp = r#"{"ok":true,"output":"pong","ms":0.2}"#.to_string() + "\n";
+                    let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+                    let _ = reader.get_mut().flush().await;
+                }
+            }
+        });
+        let client = TirWorkerClient::from_loopback_tcp(addr);
+        assert_eq!(client.transport(), &WorkerTransport::LoopbackTcp(addr));
+        let ms = client.ping().await.expect("loopback TCP ping must succeed");
+        assert!(ms >= 0.0);
+        srv.abort();
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn stale_pooled_sockets_retry_with_fresh_dial_and_respect_idle_ttl() {
         let sock = std::env::temp_dir().join(format!(

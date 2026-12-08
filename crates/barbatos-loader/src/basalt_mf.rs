@@ -2,8 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::os::unix::fs::FileExt;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -11,6 +9,8 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+use crate::platform_io::{read_exact_at as file_read_exact_at, MmapRegion};
 
 use crate::traits::{
     DenseI8TensorSpec, Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry, ModelArch, ModelPack,
@@ -45,91 +45,6 @@ impl SectionEntry {
     }
 }
 
-struct PleMmap {
-    ptr: *const u8,
-    len: usize,
-}
-
-unsafe impl Send for PleMmap {}
-unsafe impl Sync for PleMmap {}
-
-impl PleMmap {
-    fn map_section(file: &File, offset: u64, bytes: u64) -> Option<Self> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            extern "C" {
-                fn mmap(
-                    addr: *mut std::ffi::c_void,
-                    length: usize,
-                    prot: i32,
-                    flags: i32,
-                    fd: i32,
-                    offset: i64,
-                ) -> *mut std::ffi::c_void;
-                fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
-            }
-            const PROT_READ: i32 = 1;
-            const MAP_PRIVATE: i32 = 2;
-            const MADV_RANDOM: i32 = 1;
-            if (offset & 4095) != 0
-                || bytes == 0
-                || bytes > isize::MAX as u64
-                || offset > i64::MAX as u64
-                || offset.checked_add(bytes).is_none()
-            {
-                return None;
-            }
-            let Ok(len) = usize::try_from(bytes) else {
-                return None;
-            };
-            let ptr = unsafe {
-                mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    PROT_READ,
-                    MAP_PRIVATE,
-                    file.as_raw_fd(),
-                    offset as i64,
-                )
-            };
-            if ptr as isize == -1 {
-                return None;
-            }
-            unsafe {
-                madvise(ptr, len, MADV_RANDOM);
-            }
-            Some(Self {
-                ptr: ptr as *const u8,
-                len,
-            })
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            let _ = (file, offset, bytes);
-            None
-        }
-    }
-
-    #[inline]
-    fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-impl Drop for PleMmap {
-    fn drop(&mut self) {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            extern "C" {
-                fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
-            }
-            unsafe {
-                munmap(self.ptr as *mut std::ffi::c_void, self.len);
-            }
-        }
-    }
-}
-
 fn read_section_verified_file(
     file: &File,
     sec: &SectionEntry,
@@ -146,7 +61,7 @@ fn read_section_verified_file(
     let len = usize::try_from(sec.bytes)
         .map_err(|_| anyhow!("section '{}' size {} overflows usize", sec.name, sec.bytes))?;
     let mut buf = vec![0u8; len];
-    file.read_exact_at(&mut buf, sec.offset)
+    file_read_exact_at(file, &mut buf, sec.offset)
         .with_context(|| format!("reading section '{}' ({len} bytes at {})", sec.name, sec.offset))?;
     let digest: [u8; 32] = Sha256::digest(&buf).into();
     if digest != sec.sha256 {
@@ -172,8 +87,8 @@ pub struct BasaltContainer {
     experts: Vec<ExpertLayerSpec>,
     mtp_experts: Vec<ExpertLayerSpec>,
     rsi_patch_tag: Option<String>,
-    ple_mmap: Option<PleMmap>,
-    token_embd_mmap: Option<PleMmap>,
+    ple_mmap: Option<MmapRegion>,
+    token_embd_mmap: Option<MmapRegion>,
     ple_prewarm_stop: Arc<AtomicBool>,
 }
 
@@ -196,7 +111,7 @@ impl BasaltContainer {
         }
 
         let mut hdr = [0u8; HEADER_SIZE];
-        file.read_exact_at(&mut hdr, 0)
+        file_read_exact_at(&file, &mut hdr, 0)
             .context("reading BASALTMF 64-byte header")?;
 
         if &hdr[0..8] != BASALTMF_MAGIC {
@@ -236,7 +151,7 @@ impl BasaltContainer {
             let pos = (HEADER_SIZE as u64)
                 .checked_add((i as u64) * (SECTION_ENTRY_SIZE as u64))
                 .ok_or_else(|| anyhow!("BASALTMF TOC entry offset overflow"))?;
-            file.read_exact_at(&mut ent, pos)?;
+            file_read_exact_at(&file, &mut ent, pos)?;
             let nul = ent[..64].iter().position(|&b| b == 0).unwrap_or(64);
             let name = String::from_utf8(ent[..nul].to_vec())
                 .with_context(|| format!("invalid UTF-8 in section {i} name"))?;
@@ -1085,7 +1000,7 @@ impl BasaltContainer {
             .and_then(|qg| qg.ple.as_ref())
             .and_then(|ple_spec| {
                 let ple_bytes = ple_spec.total_rows.checked_mul(ple_spec.row_bytes as u64)?;
-                let m = PleMmap::map_section(&file, ple_spec.file_offset, ple_bytes)?;
+                let m = MmapRegion::map_section(&file, ple_spec.file_offset, ple_bytes)?;
                 // Non-blocking sequential page-cache pre-warmer (eliminates random NVMe page faults
                 // during Qwen4 PLE n-gram gathers with zero VRAM cost; disable via BARBATOS_PLE_PREWARM=0).
                 let default_prewarm = !cfg!(target_os = "macos");
@@ -1107,7 +1022,7 @@ impl BasaltContainer {
                                     let Some(read_off) = off0.checked_add(done) else {
                                         break;
                                     };
-                                    if f_clone.read_exact_at(&mut buf[..want], read_off).is_err() {
+                                    if file_read_exact_at(&f_clone, &mut buf[..want], read_off).is_err() {
                                         break;
                                     }
                                     done += want as u64;
@@ -1120,7 +1035,7 @@ impl BasaltContainer {
 
         let token_embd_mmap = tensors
             .get("token_embd.weight")
-            .and_then(|spec| PleMmap::map_section(&file, spec.file_offset, spec.bytes));
+            .and_then(|spec| MmapRegion::map_section(&file, spec.file_offset, spec.bytes));
 
         Ok(Self {
             path,
@@ -1173,7 +1088,7 @@ impl BasaltContainer {
         let len = usize::try_from(sec.bytes)
             .map_err(|_| anyhow!("section '{name}' size {} overflows usize", sec.bytes))?;
         let mut buf = vec![0u8; len];
-        self.file.read_exact_at(&mut buf, sec.offset)?;
+        file_read_exact_at(&self.file, &mut buf, sec.offset)?;
         Ok(buf)
     }
 
@@ -1197,7 +1112,7 @@ impl BasaltContainer {
         let mut off = sec.offset;
         while remaining > 0 {
             let take = remaining.min(chunk.len() as u64) as usize;
-            self.file.read_exact_at(&mut chunk[..take], off)?;
+            file_read_exact_at(&self.file, &mut chunk[..take], off)?;
             hasher.update(&chunk[..take]);
             off += take as u64;
             remaining -= take as u64;
@@ -1214,8 +1129,7 @@ impl BasaltContainer {
     }
 
     pub fn read_exact_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<()> {
-        self.file
-            .read_exact_at(dst, file_offset)
+        file_read_exact_at(&self.file, dst, file_offset)
             .with_context(|| format!("reading {} bytes at offset {file_offset}", dst.len()))
     }
 
@@ -1553,7 +1467,7 @@ impl ModelPack for BasaltContainer {
                             self.file_bytes
                         );
                     }
-                    self.file.read_exact_at(&mut raw[..row_bytes], off)?;
+                    file_read_exact_at(&self.file, &mut raw[..row_bytes], off)?;
                     &raw[..row_bytes]
                 };
                 let out = &mut out_slice[i * dim..(i + 1) * dim];

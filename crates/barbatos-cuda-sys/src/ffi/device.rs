@@ -1,0 +1,119 @@
+//! Device management, streams, memory, CUDA graphs, events, sampling, and penalties FFI.
+
+use std::ffi::{c_char, c_void};
+use crate::wrappers::RawGpuInfo;
+
+extern "C" {
+    pub fn barbatos_cuda_device_count() -> i32;
+    pub fn barbatos_cuda_init(device_id: i32, out_info: *mut RawGpuInfo) -> i32;
+    pub fn barbatos_cuda_mem_info(
+        device_id: i32,
+        out_free: *mut u64,
+        out_total: *mut u64,
+    ) -> i32;
+    pub fn barbatos_cuda_stream_create(out_stream: *mut *mut c_void) -> i32;
+    pub fn barbatos_cuda_stream_destroy(stream: *mut c_void) -> i32;
+    pub fn barbatos_cuda_stream_sync(stream: *mut c_void) -> i32;
+    pub fn barbatos_cuda_malloc(out_ptr: *mut *mut c_void, bytes: usize) -> i32;
+    #[cfg(target_os = "macos")]
+    pub fn barbatos_metal_mmap_file_buf(
+        fd: i32,
+        file_offset: u64,
+        bytes: usize,
+        out_ptr: *mut *mut c_void,
+    ) -> i32;
+    #[cfg(target_os = "macos")]
+    pub fn barbatos_metal_mmap_expert_slab(
+        fd: i32,
+        file_offset: u64,
+        n_expert: usize,
+        blob_bytes: usize,
+        out_ptr: *mut *mut c_void,
+    ) -> i32;
+    pub fn barbatos_cuda_free(ptr: *mut c_void) -> i32;
+    pub fn barbatos_cuda_malloc_pinned(out_ptr: *mut *mut c_void, bytes: usize) -> i32;
+    pub fn barbatos_cuda_free_pinned(ptr: *mut c_void) -> i32;
+    pub fn barbatos_cuda_memset_async(
+        ptr: *mut c_void,
+        value: i32,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_cuda_memcpy_h2d_async(
+        dst: *mut c_void,
+        src: *const c_void,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_cuda_memcpy_d2h_async(
+        dst: *mut c_void,
+        src: *const c_void,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_cuda_memcpy_d2d_async(
+        dst: *mut c_void,
+        src: *const c_void,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_cuda_last_error() -> *const c_char;
+    pub fn barbatos_cuda_vec_add_f32(
+        a: *const f32,
+        b: *const f32,
+        out: *mut f32,
+        n: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_argmax_f32(
+        logits: *const f32,
+        out_ids: *mut i32,
+        rows: i32,
+        vocab: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_sample_gumbel_f32(
+        logits: *const f32,
+        out_ids: *mut i32,
+        rows: i32,
+        vocab: i32,
+        sample_params_dev: *const c_void,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_sample_topkp_f32(
+        logits: *const f32,
+        out_ids: *mut i32,
+        rows: i32,
+        vocab: i32,
+        params_dev: *const c_void,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_apply_penalties_f32(
+        logits: *mut f32,
+        rows: i32,
+        vocab: i32,
+        descs_dev: *const c_void,
+        token_ids_dev: *const i32,
+        token_counts_dev: *const u16,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_graph_begin_capture(stream: *mut c_void) -> i32;
+    pub fn barbatos_graph_end_capture(stream: *mut c_void, out_exec: *mut *mut c_void) -> i32;
+    pub fn barbatos_graph_launch(exec: *mut c_void, stream: *mut c_void) -> i32;
+    pub fn barbatos_graph_destroy(exec: *mut c_void) -> i32;
+    pub fn barbatos_cuda_event_create(out_event: *mut *mut c_void) -> i32;
+    pub fn barbatos_cuda_event_destroy(event: *mut c_void) -> i32;
+    pub fn barbatos_cuda_event_record(event: *mut c_void, stream: *mut c_void) -> i32;
+    pub fn barbatos_cuda_event_elapsed_ms(
+        out_ms: *mut f32,
+        start_event: *mut c_void,
+        end_event: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_argmax_rows_f32(
+        logits: *const f32,
+        out_ids: *mut i32,
+        rows: i32,
+        vocab: i32,
+        stream: *mut c_void,
+    ) -> i32;
+}
