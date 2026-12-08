@@ -303,3 +303,74 @@ Barbatos half of the tower-parity gate. The llama.cpp half (dumping the
 reference tower's embeddings for identical patch inputs) is NOT built
 here; the gate also still depends on Phase 3 preprocessing parity if it
 is run end-to-end from pixels rather than from shared patch tensors.
+
+## 10. Phase 3 — what this branch implements (image preprocessing)
+
+Implemented in this branch on top of Phase 2. Production (:8012)
+untouched; all work in the worktree/branch. Note on numbering: §6–§7
+were written in Phase 0, where preprocessing shared a line with the
+splice phase. As built, the order is Phase 2 = tower forward,
+**Phase 3 = preprocessing (this section)**, Phase 4 = embedding
+splice, Phase 5 = parity gates, Phase 6 = server/template wiring +
+staging.
+
+- `crates/barbatos-core/src/qwen4/vision_preprocess.rs` —
+  `Qwen4ImagePreprocessor::from_vision_config` (parameters taken from
+  the Phase 2 `Qwen4VisionConfig`: patch 16, temporal 2, merge 2,
+  3 channels), `preprocess_image_bytes` (decode + pipeline),
+  `preprocess_rgb8` (pipeline from an interleaved RGB8 buffer),
+  `smart_resize` (the sizing rule, also public for testing), and
+  `resize_bicubic_pillow` (the resampler). Output is
+  `PreprocessedImage { patches, grid_w, grid_h, resized_width,
+  resized_height }` — exactly the Phase 2 input boundary (§9):
+  F32 patch vectors in natural raster order, each
+  `[channel][temporal][dy][dx]`, pre-normalized.
+- Decode: new dependency `image` 0.25 (`default-features = false`,
+  features `png` + `jpeg` only) in `barbatos-core`. Decoded output is
+  converted to interleaved RGB8 (`to_rgb8()`; alpha dropped, never
+  composited — the reference's stb_image 3-channel load behaves the
+  same way).
+- Tests: 17 host tests in the module (exact patch-tensor values for
+  solid color / gradient / checkerboard synthetics, token-grid sizes
+  for several aspect ratios, sizing-rule cases including the
+  half-to-even edge, resampler identity/solid/single-pixel cases,
+  PNG round-trip exactness, JPEG shape/range, malformed-input
+  errors) plus an env-gated live test
+  (`BARBATOS_TEST_VISION_PACK` + `BARBATOS_TEST_VISION_IMAGE`)
+  running a real image through preprocessing and the real Phase 2
+  tower. Live result 2026-12-08: the reference's own
+  `tools/mtmd/test-1.jpeg` (640×488) → resized 640×480, grid 40×30,
+  **300 image tokens**, finite (300, 2048) embeddings.
+  `cargo test -p barbatos-core`: 77/77 green; `cargo build
+  --workspace` green; no clippy warnings or fmt debt in touched
+  files (the workspace carries pre-existing fmt debt in unrelated
+  files; it was deliberately left alone).
+
+### Pinned preprocessing rules (each from estate evidence)
+
+| Choice | Pinned value | Evidence |
+|---|---|---|
+| Sizing algorithm | `calc_size_preserved_ratio`: round each edge to the nearest multiple of 32 (half-to-even), floor of one factor; if over max_pixels, scale by `beta = sqrt(w*h/max)` and floor to the factor; if under min_pixels, scale by `beta = sqrt(min/(w*h))` and ceil to the factor; f32 arithmetic | Qwen3-VL images use the dyn-size preprocessor (`mtmd_image_preprocessor_qwen3vl` inherits `dyn_size` — "same as dyn_size for images", mtmd-image.h); `dyn_size::get_target_size` calls `img_tool::calc_size_preserved_ratio` with align = patch × merge and `image_round_half_even = true` (set in the QWEN3VL case of mtmd-model.cpp). The class's own HF-style `smart_resize` static is the video/LFM path, not the image path. |
+| Pixel budget | min 8,192; max 4,194,304 | The mmproj GGUF carries **no** `clip.vision.image_min_pixels` / `image_max_pixels` keys (verified by dumping its metadata), so the reference falls back to `set_limit_image_tokens(8, 4096)` in the QWEN3VL case: bounds = tokens × (16×2)². |
+| Resize filter | Pillow-compatible **bicubic**, separable, horizontal pass then vertical; Catmull-Rom-style kernel a = −0.5, support 2, filter widened by the scale on downscale (antialiasing); weights normalized, quantized to 22-bit fixed point; per-pass +0.5 rounding bias, output clipped to [0, 255]; a dimension already at target size is copied, not resampled | QWEN3VL case sets `image_resize_algo = RESIZE_ALGO_BICUBIC`, `image_resize_pad = PAD_NONE`; algorithm ported line-for-line from `img_tool::resize_pillow` in mtmd-image.cpp. |
+| Normalize | `(px/255 − mean) / std` per channel, f32; mean = std = [0.5, 0.5, 0.5] | `mtmd_image_f32::from_u8` + `normalize` (mtmd-impl.h); values from GGUF `clip.vision.image_mean` / `image_std`. |
+| Temporal handling | still image duplicated over both temporal slots of the patch vector | `build_inp_temporal_merge` (mtmd-graph.cpp): for a still (n_batch == 1) both temporal Conv2D slices run over the same frame and sum — identical to the Phase 2 GEMM boundary (§9). |
+| Token count | `(H/32) × (W/32)` merged tokens for the resized H×W | factor 32 = patch 16 × merge 2 (§3). |
+
+### Parity-gate-pending marks (Phase 5 arbitrates; nothing silently guessed)
+
+- **JPEG/PNG decode deltas:** the reference decodes with stb_image;
+  this branch decodes with the `image` crate (png + zune-jpeg).
+  IDCT and PNG-filter implementations can differ by ±1 per pixel, and
+  16-bit PNG down-conversion differs in method (stb takes the high
+  byte; the `image` crate scales). The Phase 5 tower gate run
+  end-to-end from pixels will measure whether any of this matters.
+- **CMYK / exotic color spaces:** conversion formulas differ between
+  stb_image and the `image` crate; untested either way. sRGB inputs
+  (the overwhelmingly common case) are unaffected.
+- **EXIF orientation:** neither the reference nor this implementation
+  applies it — consistent, recorded so it is a decision, not an
+  oversight.
+- **Custom pixel budgets:** the reference CLI can override the budget
+  (`--image-min-tokens` / custom tokens in hparams). Barbatos exposes
+  no such knob yet; the pinned defaults above are the only behavior.
