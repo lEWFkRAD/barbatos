@@ -4,13 +4,14 @@ use anyhow::{bail, Result};
 use barbatos_cuda_sys::{check, ffi, CudaGraphExec};
 use barbatos_loader::ModelPack;
 
-use crate::qwen4_dflash2::{Qwen4Dflash2SlotState, Qwen4TapMode};
+use crate::qwen4_dflash2::Qwen4TapMode;
 
 use super::sampling::{Qwen4SamplingParams, SampleTopKpParamsGpu};
 use super::scratch::compute_ple_row_ids;
 use super::slot::{
     QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, TopKLogitSummary, ACTIVE_QWEN4_LOOP_FP,
 };
+use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter};
 use super::{Qwen4Executor, QWEN4_MAX_BATCH_DECODE, QWEN4_QSA_MAX_IDX_BLOCKS};
 
 pub(super) const QWEN4_MAX_BATCH_GRAPH_CACHE: usize = 64;
@@ -568,20 +569,15 @@ impl Qwen4Executor {
         // Keep each lane's DFlash2 KV ring synced across small batch steps (B <= 3),
         // or invalidate the ring at B >= 4 so lanes never draft against a stale gap if they later drop to C=1.
         if do_df2 {
-            let n_df_layers = self.dflash2.as_ref().unwrap().weights.layers.len();
-            for (bi, s) in slots.iter_mut().enumerate() {
-                if s.dflash2.is_none() {
-                    s.dflash2 = Some(Qwen4Dflash2SlotState::alloc(n_df_layers, &self.stream)?);
-                }
-                if let (Some(ref mut df2), Some(ref mut df2_slot)) =
-                    (self.dflash2.as_mut(), s.dflash2.as_mut())
-                {
-                    df2.commit_taps(df2_slot, bi, 1, pos0s[bi] as usize, &self.stream)?;
+            let backend = Qwen4DraftBackend::stream_only(&self.stream);
+            if let Some(ref mut df2) = self.dflash2 {
+                for (bi, s) in slots.iter_mut().enumerate() {
+                    df2.on_commit(&mut s.spec, bi, 1, pos0s[bi] as usize, &backend)?;
                 }
             }
         } else if self.dflash2.is_some() {
             for s in slots.iter_mut() {
-                if let Some(ref mut df2_slot) = s.dflash2 {
+                if let Some(ref mut df2_slot) = s.spec.dflash2 {
                     df2_slot.reset();
                 }
             }

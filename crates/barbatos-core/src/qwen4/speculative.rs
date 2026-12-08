@@ -10,6 +10,7 @@ use super::graphs::QWEN4_MAX_BATCH_GRAPH_CACHE;
 use super::sampling::{Qwen4SamplingParams, SampleTopKpParamsGpu};
 use super::scratch::compute_ple_row_ids;
 use super::slot::{Qwen4SlotStateGpu, Qwen4SlotTarget, ACTIVE_QWEN4_LOOP_FP};
+use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter};
 use super::{Qwen4Executor, QWEN4_BATCH_SPEC_MAX_B, QWEN4_BATCH_SPEC_MAX_K, QWEN4_QSA_MAX_IDX_BLOCKS};
 
 /// Result of one speculative block-8 draft+verify step on Qwen4Executor.
@@ -129,7 +130,9 @@ impl Qwen4Executor {
             } else {
                 [prev_ple_ctx[1], keep_block[0]]
             };
-            if let Some(ref mut df2_slot) = slot.dflash2 {
+            if let Some(ref mut df2) = self.dflash2 {
+                df2.on_rollback(&mut slot.spec, pos0 + keep_len);
+            } else if let Some(ref mut df2_slot) = slot.spec.dflash2 {
                 df2_slot.truncate_hi(pos0 + keep_len);
             }
         }
@@ -244,14 +247,13 @@ impl Qwen4Executor {
         let prev_ple_ctx = slot.ple_prev_tokens;
         let max_supported_ctx = QWEN4_QSA_MAX_IDX_BLOCKS * 4;
         let eff_max_ctx = slot.max_ctx.min(max_supported_ctx);
-        let can_spec = self.dflash2.is_some()
-            && self.spec_snap.is_some()
+        let can_spec = self.spec_snap.is_some()
             && max_drafts > 0
             && pos0.checked_add(2).map_or(false, |end| end <= eff_max_ctx)
-            && slot
+            && self
                 .dflash2
                 .as_ref()
-                .map(|s| s.can_draft(pos0))
+                .map(|df| df.can_draft(&slot.spec, pos0))
                 .unwrap_or(false);
 
         if !can_spec {
@@ -286,30 +288,16 @@ impl Qwen4Executor {
             if let Some(lkp) = Self::prompt_lookup_draft(history, anchor_token, n_drafts) {
                 lkp
             } else {
+                let backend = Qwen4DraftBackend::gpu(&self.weights, &self.stream);
                 let df2 = self.dflash2.as_mut().unwrap();
-                let df2_slot = slot.dflash2.as_mut().unwrap();
-                df2.draft_block(
-                    df2_slot,
-                    anchor_token,
-                    pos0,
-                    n_drafts,
-                    &self.weights,
-                    &self.stream,
-                )?
-                .0
+                df2.draft_single(&mut slot.spec, anchor_token, pos0, n_drafts, &backend)?
+                    .0
             }
         } else {
+            let backend = Qwen4DraftBackend::gpu(&self.weights, &self.stream);
             let df2 = self.dflash2.as_mut().unwrap();
-            let df2_slot = slot.dflash2.as_mut().unwrap();
-            df2.draft_block(
-                df2_slot,
-                anchor_token,
-                pos0,
-                n_drafts,
-                &self.weights,
-                &self.stream,
-            )?
-            .0
+            df2.draft_single(&mut slot.spec, anchor_token, pos0, n_drafts, &backend)?
+                .0
         };
         let n_drafts = draft_ids.len();
 
@@ -505,10 +493,10 @@ impl Qwen4Executor {
 
         // 6. Commit the `n_committed` verified target taps into DFlash2's 5-layer KV rings
         {
+            let backend = Qwen4DraftBackend::stream_only(&self.stream);
             let df2 = self.dflash2.as_mut().unwrap();
-            let df2_slot = slot.dflash2.as_mut().unwrap();
-            df2.commit_taps(df2_slot, 0, n_committed, pos0, &self.stream)?;
-            df2_slot.truncate_hi(pos0 + n_committed);
+            df2.on_commit(&mut slot.spec, 0, n_committed, pos0, &backend)?;
+            df2.on_rollback(&mut slot.spec, pos0 + n_committed);
             df2.total_steps += 1;
             df2.total_accepted_tokens += n_committed as u64;
         }
@@ -589,14 +577,12 @@ impl Qwen4Executor {
 
         // Check every lane is DFlash2-ready and has context headroom for k_steps
         let max_supported_ctx = QWEN4_QSA_MAX_IDX_BLOCKS * 4;
+        let df2_ref = self.dflash2.as_ref().unwrap();
         let all_ready = slots.iter().all(|s| {
             s.pos
                 .checked_add(k_steps)
                 .map_or(false, |end| end <= s.max_ctx && end <= max_supported_ctx)
-                && s.dflash2
-                    .as_ref()
-                    .map(|d| d.can_draft(s.pos))
-                    .unwrap_or(false)
+                && df2_ref.can_draft(&s.spec, s.pos)
         });
         if !all_ready {
             let toks = self.forward_batch_1tok_sampled_with_overlay(
@@ -633,41 +619,38 @@ impl Qwen4Executor {
                     if lkp.len() == n_drafts {
                         lkp
                     } else {
+                        let backend = Qwen4DraftBackend::gpu(&self.weights, &self.stream);
                         let df2 = self.dflash2.as_mut().unwrap();
-                        let df2_slot = slots[bi].dflash2.as_mut().unwrap();
-                        df2.draft_block(
-                            df2_slot,
+                        df2.draft_single(
+                            &mut slots[bi].spec,
                             anchors[bi],
                             pos0s[bi],
                             n_drafts,
-                            &self.weights,
-                            &self.stream,
+                            &backend,
                         )?
                         .0
                     }
                 } else {
+                    let backend = Qwen4DraftBackend::gpu(&self.weights, &self.stream);
                     let df2 = self.dflash2.as_mut().unwrap();
-                    let df2_slot = slots[bi].dflash2.as_mut().unwrap();
-                    df2.draft_block(
-                        df2_slot,
+                    df2.draft_single(
+                        &mut slots[bi].spec,
                         anchors[bi],
                         pos0s[bi],
                         n_drafts,
-                        &self.weights,
-                        &self.stream,
+                        &backend,
                     )?
                     .0
                 }
             } else {
+                let backend = Qwen4DraftBackend::gpu(&self.weights, &self.stream);
                 let df2 = self.dflash2.as_mut().unwrap();
-                let df2_slot = slots[bi].dflash2.as_mut().unwrap();
-                df2.draft_block(
-                    df2_slot,
+                df2.draft_single(
+                    &mut slots[bi].spec,
                     anchors[bi],
                     pos0s[bi],
                     n_drafts,
-                    &self.weights,
-                    &self.stream,
+                    &backend,
                 )?
                 .0
             };
@@ -973,12 +956,12 @@ impl Qwen4Executor {
 
         // 7. Commit each lane's `keep_len` verified target taps into its DFlash2 5-layer KV ring!
         {
+            let backend = Qwen4DraftBackend::stream_only(&self.stream);
             let df2 = self.dflash2.as_mut().unwrap();
             for (bi, s) in slots.iter_mut().enumerate() {
                 let keep_len = keep_lens_h[bi] as usize;
-                let df2_slot = s.dflash2.as_mut().unwrap();
-                df2.commit_taps(df2_slot, bi * k_steps, keep_len, pos0s[bi], &self.stream)?;
-                df2_slot.truncate_hi(pos0s[bi] + keep_len);
+                df2.on_commit(&mut s.spec, bi * k_steps, keep_len, pos0s[bi], &backend)?;
+                df2.on_rollback(&mut s.spec, pos0s[bi] + keep_len);
                 df2.total_steps += 1;
                 df2.total_accepted_tokens += keep_len as u64;
             }

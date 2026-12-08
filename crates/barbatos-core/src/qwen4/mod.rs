@@ -13,6 +13,7 @@ pub mod sampling;
 pub mod scheduler;
 pub mod scratch;
 pub mod slot;
+pub mod spec_trait;
 pub mod speculative;
 pub mod tir_runner;
 
@@ -30,8 +31,10 @@ pub use graphs::Qwen4GraphConfigKey;
 pub use sampling::Qwen4SamplingParams;
 pub use scratch::compute_ple_row_ids;
 pub use slot::{
-    Qwen4LoopConfig, Qwen4LoopFingerprint, Qwen4RecurrentSnap, Qwen4SlotStateGpu, TopKLogitSummary,
+    Qwen4LoopConfig, Qwen4LoopFingerprint, Qwen4RecurrentSnap, Qwen4SlotStateGpu,
+    Qwen4SpecSlotState, TopKLogitSummary,
 };
+pub use spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod, SpecTapRequest};
 pub use speculative::Qwen4SpecStepResult;
 
 use scratch::{Qwen4BatchSpecBuf, Qwen4Scratch, Qwen4SpecSnapBuf};
