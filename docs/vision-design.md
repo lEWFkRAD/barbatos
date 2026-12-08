@@ -374,3 +374,109 @@ staging.
 - **Custom pixel budgets:** the reference CLI can override the budget
   (`--image-min-tokens` / custom tokens in hparams). Barbatos exposes
   no such knob yet; the pinned defaults above are the only behavior.
+
+## 11. Phase 4 — what this branch implements (embedding splice)
+
+Implemented in this branch on top of Phase 3. Production (:8012)
+untouched; all work in the worktree/branch. The tower and preprocessor
+are NOT wired to the server in this phase (that is Phase 6); the splice
+is exercised at the core level only.
+
+- `crates/barbatos-core/src/qwen4/vision_splice.rs` — the splice
+  contract and its implementations:
+  - `Qwen4VisionEmbeddings`: host bundle of tower output rows
+    (`row_count * hidden` F32, validated as a non-zero multiple of the
+    LM embedding width at construction).
+  - `validate_vision_splice`: the exact-match check, run before any
+    embedding work so a mismatch aborts the forward cleanly.
+  - `splice_vision_rows_host` / `splice_vision_rows_device`: overwrite
+    the `x_emb` rows at `<|image_pad|>` positions with vision rows, in
+    token-stream order — host path splices the host embedding buffer
+    before upload; device path copies each vision row into its row
+    offset in the device `x_emb` on the forward stream, after the
+    embedding kernel and before HC expansion.
+  - `vision_row_position` / `image_row_positions`: the position
+    scheme for image rows, stated in exactly one place (see below).
+- `crates/barbatos-core/src/qwen4/forward.rs` —
+  `run_embed_and_ple` gained a `vision: Option<&Qwen4VisionEmbeddings>`
+  parameter, threaded from `forward_chunk_inner` (all seven existing
+  call sites in `graphs.rs` / `speculative.rs` pass `None`). New
+  public entries: `forward_chunk_with_vision` (single chunk; DFlash2
+  tap capture disabled — the drafter's taps are a text-path mechanism)
+  and `forward_tokens_logits_with_vision` (validates the whole stream
+  up front, then chunks like the text path and hands each chunk
+  exactly its own vision rows). The splice runs inside
+  `run_embed_and_ple` after token embedding fills `scratch.x_emb` and
+  before `barbatos_qwen4_hc_expand_f32`, so everything downstream —
+  HC expansion, per-layer PLE injection, attention, KV writes —
+  treats spliced rows exactly like text rows.
+- KV treatment: spliced rows occupy ordinary sequence positions and
+  ordinary KV rows (count = merged token count), like any other
+  token. No KV-structure change.
+
+### Contract decisions (recorded, not silent)
+
+- **Count mismatch is a hard error** — more or fewer vision rows than
+  `image_pad` positions aborts the forward in validation, before any
+  embedding work; there is no partial splice.
+- **Stray `image_pad` is a hard error.** A token stream carrying
+  `image_pad` positions with no vision embeddings supplied aborts on
+  the fresh-embed path. The alternative — embedding `<|image_pad|>`
+  as an ordinary text token — would feed the model a meaningless
+  learned row and produce confident garbage; erroring is the honest
+  behavior. Scope note: the check lives in `run_embed_and_ple`'s
+  fresh-embed path; the CUDA-graph capture/replay paths stage
+  embeddings ahead of time, never re-embed, and are unchanged (vision
+  embeddings supplied on that path are themselves a hard error, since
+  they could not be spliced).
+- **Vision rows supplied to a pack with no `image_token_id`** are a
+  hard error (nowhere to splice).
+- **No-vision turns are byte-for-byte the old path**: with no image
+  tokens and no embeddings, validation returns 0 and neither splice
+  function runs.
+
+### Position scheme (implementation note)
+
+Flat positions, as designed in §5/§6: the image row at sequence index
+`i` of a chunk starting at `pos_start` gets position `pos_start + i`,
+identical to a text row. The forward kernels derive every row's
+position as `pos_start + row_index`, so the scheme the kernels
+implement for image rows is stated canonically in
+`vision_splice::vision_row_position` — the single function a Phase 5
+verdict in favor of 3-D M-RoPE would change, together with the kernel
+position plumbing it names. `run_embed_and_ple` asserts (debug) that
+every assigned image position lands inside the chunk's position
+range.
+
+### Tests
+
+- Host unit tests (`vision_splice`): known constant vision rows
+  spliced at known positions — image rows equal the vision rows in
+  order, text rows byte-identical to their token embeddings, flat
+  position assignment as designed; count mismatch errors in both
+  directions, plus width mismatch and no-`image_token_id` errors;
+  stray `image_pad` errors; no-vision/no-pad is a no-op.
+- GPU test: the device splice on a real `DeviceBuf` produces exactly
+  the host splice's output.
+- Regression: the full existing `barbatos-core` suite passes unchanged
+  (83/83, including all pre-existing Qwen4 forward-path tests);
+  `cargo build --workspace` green; clippy warning count for
+  `barbatos-core` identical to the pre-Phase-4 baseline (112 = 112)
+  and rustfmt clean in all Phase 4 hunks (the crate carries
+  pre-existing fmt debt in unrelated regions; left alone).
+- Env-gated live test (`BARBATOS_TEST_VISION_SPLICE=1` +
+  `BARBATOS_TEST_VISION_PACK` + `BARBATOS_TEST_VISION_IMAGE`):
+  preprocesses the reference `test-1.jpeg`, runs the real tower, and
+  prefills `[text, <|vision_start|>, <|image_pad|>×300,
+  <|vision_end|>, text]` through `forward_tokens_logits_with_vision`,
+  asserting finite, non-degenerate logits. **Status: written and
+  gated, but not yet run to completion** — both attempts on
+  2026-12-08 failed at `Qwen4Weights::load` with CUDA OOM:
+  production :8012 holds ~78 GB of the 98 GB card, and the full LM
+  weight set (18.38 GiB experts + dense weights + tower + scratch)
+  does not fit in the remaining ~19.7 GB. The capped-expert-budget
+  path cannot shrink it usefully (the residency planner fills layers
+  in order and errors once a later layer cannot hold one expert).
+  The test is expected to run in the Phase 6 staging window, when
+  the card has room; generation quality remains a Phase 5/6 claim
+  regardless.

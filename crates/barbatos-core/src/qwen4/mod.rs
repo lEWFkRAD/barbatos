@@ -18,6 +18,7 @@ pub mod speculative;
 pub mod tir_runner;
 pub mod vision;
 pub mod vision_preprocess;
+pub mod vision_splice;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
