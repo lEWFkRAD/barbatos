@@ -1568,6 +1568,346 @@ impl Qwen4PeerRuntime {
         (exec.telemetry_block, injection, call_count)
     }
 
+    /// Execute a `TirDispatchDecision::ForkThink` call by deep-cloning the parent slot's live
+    /// GPU KV + GDN SSM state into up to 4 free sibling slots (non-blocking `try_lock`, zero
+    /// extra VRAM) and decoding all branches **simultaneously in lockstep** via `submit_batch_step`.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_qwen4_fork_think<C: Fn() -> bool>(
+        &self,
+        parent_slot: &Qwen4SlotStateGpu,
+        parent_slot_idx: usize,
+        boundary_tok: u32,
+        boundary_already_im_end: bool,
+        tasks: &[String],
+        max_tokens: usize,
+        summary: &str,
+        passes_override: Option<usize>,
+        active_passes: usize,
+        sampling: Qwen4SamplingParams,
+        tir_fsm: &mut barbatos_tir::TirSessionFsm,
+        is_cancelled: &C,
+    ) -> (String, String, usize) {
+        let t0 = std::time::Instant::now();
+        let tasks: Vec<String> = tasks
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(4)
+            .collect();
+        if tasks.is_empty() {
+            let out = "ERROR: fork_think requires at least 1 non-empty task string".to_string();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let marker = barbatos_tir::format_hop_marker("fork_think", summary, &out, ms, false);
+            return (marker, out, 1);
+        }
+
+        // Keep each parallel branch crisp & fast (default 256 if caller left 768 default, max 384).
+        let branch_budget = if max_tokens > 384 {
+            256
+        } else {
+            max_tokens.clamp(32, 384)
+        };
+
+        // Acquire up to `tasks.len()` free sibling slots strictly via `try_lock()` in canonical
+        // slot index order so concurrent chats calling `fork_think` can NEVER deadlock or stall
+        // active user lanes.
+        let mut free_slots: Vec<(usize, parking_lot::MutexGuard<'_, Qwen4SlotStateGpu>)> =
+            Vec::with_capacity(tasks.len());
+        for idx in 0..self.slots.len() {
+            if idx == parent_slot_idx {
+                continue;
+            }
+            if let Some(g) = self.slots[idx].try_lock() {
+                free_slots.push((idx, g));
+                if free_slots.len() >= tasks.len() {
+                    break;
+                }
+            }
+        }
+
+        if free_slots.is_empty() {
+            let out = "fork_think deferred: all sibling GPU lanes are currently serving active chats; reason through the branches directly.".to_string();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let marker = barbatos_tir::format_hop_marker("fork_think", summary, &out, ms, false);
+            let outcome = barbatos_tir::PassOutcome {
+                tool_name: "fork_think".to_string(),
+                summary: summary.to_string(),
+                output: out.clone(),
+                latency_ms: ms,
+                is_tier0: false,
+                is_error: true,
+            };
+            let _ = tir_fsm.record_pass(&[outcome], 0);
+            return (marker, out, 1);
+        }
+
+        struct ChildDecodeGuard<'a> {
+            decoding_turns: &'a std::sync::atomic::AtomicUsize,
+            batch_cv: &'a std::sync::Condvar,
+        }
+        impl Drop for ChildDecodeGuard<'_> {
+            fn drop(&mut self) {
+                self.decoding_turns
+                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                self.batch_cv.notify_all();
+            }
+        }
+
+        let is_stop = |tok: u32| -> bool {
+            tok == self.tokenizer.eos_token_id
+                || tok == self.tokenizer.im_end_id
+                || tok == self.tokenizer.bos_token_id
+        };
+        let mut branch_outputs: Vec<(usize, String, String)> = Vec::with_capacity(tasks.len());
+        let width = free_slots.len();
+        let mut parallel_waves = 0usize;
+
+        for (wave_idx, chunk) in tasks.chunks(width).enumerate() {
+            if is_cancelled() {
+                break;
+            }
+            parallel_waves += 1;
+            let wave_k = chunk.len();
+            let base_idx = wave_idx * width;
+
+            // Phase 1: Clone parent's hot GPU KV + GDN SSM state into all `wave_k` child slots
+            // (~0.06ms D2D memcpy each, zero extra VRAM) and prefill each branch's short task suffix.
+            let mut first_toks: Vec<Result<u32>> = Vec::with_capacity(wave_k);
+            {
+                let mut exec = self.exec.lock();
+                let orig_passes = exec.loop_cfg.passes;
+                if let Some(p) = passes_override {
+                    exec.loop_cfg.passes = p.clamp(1, self.max_passes);
+                }
+                for (local_i, task) in chunk.iter().enumerate() {
+                    let child_slot = &mut *free_slots[local_i].1;
+                    let branch_id = base_idx + local_i;
+                    let mut suffix_ids = Vec::with_capacity(96);
+                    if !boundary_already_im_end {
+                        suffix_ids.push(boundary_tok);
+                        suffix_ids.extend(self.tokenizer.encode("<|im_end|>\n", true));
+                    } else {
+                        suffix_ids.push(self.tokenizer.im_end_id);
+                        suffix_ids.extend(self.tokenizer.encode("\n", true));
+                    }
+                    suffix_ids.extend(self.tokenizer.encode(
+                        &format!(
+                            "<|im_start|>user\n[Parallel Thought Branch {branch_id} — analyze ONLY this sub-task and write a concise, direct conclusion without calling tools]:\n"
+                        ),
+                        true,
+                    ));
+                    suffix_ids.extend(self.tokenizer.encode(task, false));
+                    suffix_ids.extend(self.tokenizer.encode(
+                        "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                        true,
+                    ));
+                    if parent_slot.pos + suffix_ids.len() + branch_budget > child_slot.max_ctx {
+                        first_toks.push(Err(anyhow::anyhow!(
+                            "fork_think branch {branch_id} exceeds max_ctx"
+                        )));
+                        continue;
+                    }
+                    let res = child_slot
+                        .clone_state_from(parent_slot, &exec.stream)
+                        .and_then(|()| {
+                            exec.forward_tokens_sampled(child_slot, &suffix_ids, sampling)
+                        });
+                    first_toks.push(res);
+                }
+                exec.loop_cfg.passes = orig_passes;
+            }
+
+            // Phase 2: Decode all `wave_k` branches SIMULTANEOUSLY in lockstep on the GPU using
+            // the existing continuous-batching leader-follower coordinator (`submit_batch_step`)!
+            let cancel_flag = std::sync::atomic::AtomicBool::new(false);
+            let done_count = std::sync::atomic::AtomicUsize::new(0);
+            let mut wave_results: Vec<String> = vec![String::new(); wave_k];
+
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(wave_k);
+                let mut slot_iter = free_slots.iter_mut();
+                for (local_i, first_res) in first_toks.into_iter().enumerate() {
+                    let (_, child_guard) = slot_iter.next().unwrap();
+                    let child_slot: &mut Qwen4SlotStateGpu = &mut **child_guard;
+                    let cancel_ref = &cancel_flag;
+                    let done_ref = &done_count;
+                    let handle = scope.spawn(move || {
+                        let out = match first_res {
+                            Err(e) => format!("[branch error: {e}]"),
+                            Ok(mut tok) => {
+                                self.decoding_turns
+                                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                let _dg = ChildDecodeGuard {
+                                    decoding_turns: &self.decoding_turns,
+                                    batch_cv: &self.batch_cv,
+                                };
+                                self.batch_cv.notify_all();
+
+                                let mut utf8_buf = Vec::with_capacity(64);
+                                let mut text = String::new();
+                                for _ in 0..branch_budget {
+                                    if cancel_ref.load(std::sync::atomic::Ordering::Relaxed)
+                                        || is_stop(tok)
+                                    {
+                                        break;
+                                    }
+                                    child_slot.record_gen_token(tok);
+                                    utf8_buf.extend_from_slice(self.tokenizer.token_bytes(tok));
+                                    let _ = decode_utf8_incremental(&mut utf8_buf, &mut text);
+
+                                    let step_res = self.submit_batch_step(
+                                        child_slot,
+                                        tok,
+                                        &[],
+                                        0,
+                                        sampling,
+                                        Some(active_passes),
+                                    );
+                                    match step_res {
+                                        Ok(sr) => {
+                                            tok = *sr
+                                                .tokens
+                                                .last()
+                                                .unwrap_or(&self.tokenizer.eos_token_id);
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(error = %e, "qwen4 fork_think branch decode error");
+                                            break;
+                                        }
+                                    }
+                                }
+                                child_slot.prefix_tokens.clear();
+                                child_slot.prefix_passes = 0;
+                                extract_fork_branch_answer(&text)
+                            }
+                        };
+                        done_ref.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        out
+                    });
+                    handles.push((local_i, handle));
+                }
+
+                // Propagate parent cancellation cleanly without requiring `C: Sync`.
+                while done_count.load(std::sync::atomic::Ordering::Acquire) < wave_k {
+                    if is_cancelled() {
+                        cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+
+                for (local_i, h) in handles {
+                    wave_results[local_i] = h
+                        .join()
+                        .unwrap_or_else(|_| "[branch panicked]".to_string());
+                }
+            });
+
+            for (local_i, ans) in wave_results.into_iter().enumerate() {
+                branch_outputs.push((base_idx + local_i, chunk[local_i].clone(), ans));
+            }
+        }
+
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut out = format!(
+            "[fork_think: {} parallel GPU branches ({} wave{}, up to {} lanes wide) completed in {:.1}ms]\n",
+            branch_outputs.len(),
+            parallel_waves,
+            if parallel_waves == 1 { "" } else { "s" },
+            width.min(tasks.len()),
+            ms
+        );
+        for (bi, task, ans) in &branch_outputs {
+            let task_preview: String = task.chars().take(100).collect();
+            out.push_str(&format!("\n[branch {bi} | {task_preview}]:\n{ans}\n"));
+        }
+
+        tracing::info!(
+            branches = branch_outputs.len(),
+            lanes_used = width.min(tasks.len()),
+            waves = parallel_waves,
+            wall_ms = ms,
+            "qwen4 fork_think parallel GPU batch completed"
+        );
+
+        let marker = barbatos_tir::format_hop_marker("fork_think", summary, &out, ms, false);
+        let outcome = barbatos_tir::PassOutcome {
+            tool_name: "fork_think".to_string(),
+            summary: summary.to_string(),
+            output: out.clone(),
+            latency_ms: ms,
+            is_tier0: false,
+            is_error: false,
+        };
+        let _ = tir_fsm.record_pass(&[outcome], 0);
+        (marker, out, 1)
+    }
+
+    /// Unified Qwen4 TIR step executor: dispatches `ForkThink` onto true batched sibling GPU
+    /// lanes (applying any pending speculative verify rollback BEFORE cloning parent state) and
+    /// routes all other Tier-0 / Tier-1 decisions through `execute_qwen4_tir_batch`.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_qwen4_tir_step<C: Fn() -> bool>(
+        &self,
+        decisions: Vec<barbatos_tir::TirDispatchDecision>,
+        slot: &mut Qwen4SlotStateGpu,
+        parent_slot_idx: usize,
+        boundary_tok: u32,
+        boundary_already_im_end: bool,
+        rollback: Option<(usize, [u32; 2], &[u32])>,
+        passes_override: Option<usize>,
+        active_passes: usize,
+        sampling: Qwen4SamplingParams,
+        tier0: &Arc<barbatos_tir::Tier0Engine>,
+        worker_client: Option<&Arc<barbatos_tir::TirWorkerClient>>,
+        tir_fsm: &mut barbatos_tir::TirSessionFsm,
+        is_cancelled: &C,
+    ) -> Result<(String, String, usize, bool)> {
+        if decisions.len() == 1
+            && matches!(decisions[0], barbatos_tir::TirDispatchDecision::ForkThink { .. })
+        {
+            let mut rollback_consumed = false;
+            if let Some((pos0, prev_ple, keep_block)) = rollback {
+                let mut exec = self.exec.lock();
+                let orig_passes = exec.loop_cfg.passes;
+                if let Some(p) = passes_override {
+                    exec.loop_cfg.passes = p.clamp(1, self.max_passes);
+                }
+                let r = exec.rollback_to_verify_step(slot, pos0, prev_ple, keep_block);
+                exec.loop_cfg.passes = orig_passes;
+                r?;
+                rollback_consumed = true;
+            }
+            let barbatos_tir::TirDispatchDecision::ForkThink {
+                tasks,
+                max_tokens,
+                summary,
+            } = decisions.into_iter().next().unwrap()
+            else {
+                unreachable!()
+            };
+            let (marker, out, cnt) = self.execute_qwen4_fork_think(
+                slot,
+                parent_slot_idx,
+                boundary_tok,
+                boundary_already_im_end,
+                &tasks,
+                max_tokens,
+                &summary,
+                passes_override,
+                active_passes,
+                sampling,
+                tir_fsm,
+                is_cancelled,
+            );
+            return Ok((marker, out, cnt, rollback_consumed));
+        }
+
+        let (marker, out, cnt) =
+            self.execute_qwen4_tir_batch(decisions, tier0, worker_client, tir_fsm);
+        Ok((marker, out, cnt, false))
+    }
+
     /// Feed a TIR continuation token slice (which may exceed `QWEN4_MAX_EXEC_ROWS` for large file reads)
     /// into the hot `slot`, optionally rolling back a speculative verify block first, and sample the next token.
     #[allow(clippy::too_many_arguments)]
@@ -1842,7 +2182,7 @@ impl Qwen4PeerRuntime {
         let target_passes = passes_override
             .map(|p| p.clamp(1, self.max_passes))
             .unwrap_or_else(|| self.default_loop_passes());
-        let (_slot_idx, mut slot) = self.pick_and_lock_slot(&prompt_ids, target_passes, forced_slot);
+        let (parent_slot_idx, mut slot) = self.pick_and_lock_slot(&prompt_ids, target_passes, forced_slot);
         self.prefilling_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let prefill_guard = TurnGuard(&self.prefilling_turns);
         let active_passes;
@@ -2311,15 +2651,24 @@ impl Qwen4PeerRuntime {
                         &self.prefilling_turns,
                         &self.batch_cv,
                     );
-                    let (marker, tool_out, call_cnt) = self.execute_qwen4_tir_batch(
+                    let boundary_tok = self.tokenizer.im_end_id;
+                    let (marker, tool_out, call_cnt, _) = self.execute_qwen4_tir_step(
                         tir_batch,
+                        &mut slot,
+                        parent_slot_idx,
+                        boundary_tok,
+                        true,
+                        None,
+                        passes_override,
+                        active_passes,
+                        sampling,
                         &tier0,
                         worker_client.as_ref(),
                         &mut tir_fsm,
-                    );
+                        &is_cancelled,
+                    )?;
                     ps.tir_hops += call_cnt;
                     on_delta(&marker, true);
-                    let boundary_tok = self.tokenizer.im_end_id;
                     let delta_ids = self.encode_tir_continuation_ids(
                         boundary_tok,
                         true,
@@ -2356,12 +2705,21 @@ impl Qwen4PeerRuntime {
                     &self.prefilling_turns,
                     &self.batch_cv,
                 );
-                let (marker, tool_out, call_cnt) = self.execute_qwen4_tir_batch(
+                let (marker, tool_out, call_cnt, _) = self.execute_qwen4_tir_step(
                     tir_batch,
+                    &mut slot,
+                    parent_slot_idx,
+                    next,
+                    false,
+                    None,
+                    passes_override,
+                    active_passes,
+                    sampling,
                     &tier0,
                     worker_client.as_ref(),
                     &mut tir_fsm,
-                );
+                    &is_cancelled,
+                )?;
                 ps.tir_hops += call_cnt;
                 on_delta(&marker, true);
                 let delta_ids =
@@ -2480,15 +2838,31 @@ impl Qwen4PeerRuntime {
                                 &self.prefilling_turns,
                                 &self.batch_cv,
                             );
-                            let (marker, tool_out, call_cnt) = self.execute_qwen4_tir_batch(
-                                tir_batch,
-                                &tier0,
-                                worker_client.as_ref(),
-                                &mut tir_fsm,
-                            );
+                            let boundary_tok = self.tokenizer.im_end_id;
+                            let keep_len = ti + 1;
+                            let rollback = if allow_mid_tir_rollback && keep_len < res.n_committed {
+                                Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
+                            } else {
+                                None
+                            };
+                            let (marker, tool_out, call_cnt, rb_consumed) = self
+                                .execute_qwen4_tir_step(
+                                    tir_batch,
+                                    &mut slot,
+                                    parent_slot_idx,
+                                    boundary_tok,
+                                    true,
+                                    rollback,
+                                    passes_override,
+                                    active_passes,
+                                    sampling,
+                                    &tier0,
+                                    worker_client.as_ref(),
+                                    &mut tir_fsm,
+                                    &is_cancelled,
+                                )?;
                             ps.tir_hops += call_cnt;
                             on_delta(&marker, true);
-                            let boundary_tok = self.tokenizer.im_end_id;
                             let delta_ids = self.encode_tir_continuation_ids(
                                 boundary_tok,
                                 true,
@@ -2496,18 +2870,12 @@ impl Qwen4PeerRuntime {
                                 thinking_disabled,
                             );
                             ps.history_ids.extend_from_slice(&delta_ids);
-                            let keep_len = ti + 1;
-                            let rollback = if allow_mid_tir_rollback && keep_len < res.n_committed {
-                                Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
-                            } else {
-                                None
-                            };
                             next = self.prefill_tir_delta_and_sample(
                                 &mut slot,
                                 &delta_ids,
                                 passes_override,
                                 sampling,
-                                rollback,
+                                if rb_consumed { None } else { rollback },
                             )?;
                             ps.in_think = !thinking_disabled;
                             ps.utf8_buf.clear();
@@ -2527,12 +2895,28 @@ impl Qwen4PeerRuntime {
                             &self.prefilling_turns,
                             &self.batch_cv,
                         );
-                        let (marker, tool_out, call_cnt) = self.execute_qwen4_tir_batch(
-                            tir_batch,
-                            &tier0,
-                            worker_client.as_ref(),
-                            &mut tir_fsm,
-                        );
+                        let keep_len = ti + 1;
+                        let rollback = if allow_mid_tir_rollback && keep_len < res.n_committed {
+                            Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
+                        } else {
+                            None
+                        };
+                        let (marker, tool_out, call_cnt, rb_consumed) = self
+                            .execute_qwen4_tir_step(
+                                tir_batch,
+                                &mut slot,
+                                parent_slot_idx,
+                                tok,
+                                false,
+                                rollback,
+                                passes_override,
+                                active_passes,
+                                sampling,
+                                &tier0,
+                                worker_client.as_ref(),
+                                &mut tir_fsm,
+                                &is_cancelled,
+                            )?;
                         ps.tir_hops += call_cnt;
                         on_delta(&marker, true);
                         let delta_ids = self.encode_tir_continuation_ids(
@@ -2542,18 +2926,12 @@ impl Qwen4PeerRuntime {
                             thinking_disabled,
                         );
                         ps.history_ids.extend_from_slice(&delta_ids[1..]);
-                        let keep_len = ti + 1;
-                        let rollback = if allow_mid_tir_rollback && keep_len < res.n_committed {
-                            Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
-                        } else {
-                            None
-                        };
                         next = self.prefill_tir_delta_and_sample(
                             &mut slot,
                             &delta_ids,
                             passes_override,
                             sampling,
-                            rollback,
+                            if rb_consumed { None } else { rollback },
                         )?;
                         ps.in_think = !thinking_disabled;
                         ps.utf8_buf.clear();
@@ -2934,6 +3312,55 @@ mod tests {
         assert!(injection.contains("<tool_response call_id=\"b1-1\" tool=\"ctx_grep\">"));
         assert_eq!(injection.matches("</tool_response>").count(), 2);
     }
+
+    #[test]
+    fn qwen4_fork_think_schema_parsing_and_answer_extraction() {
+        assert!(qwen4_tier1_kernel_tool_schemas()
+            .iter()
+            .any(|(name, is_mut, _)| *name == "fork_think" && !*is_mut));
+
+        let xml = concat!(
+            "<function=fork_think>\n",
+            "<parameter=tasks>\n",
+            r#"["Hypothesis A: lock inversion", "Hypothesis B: stale socket"]"#,
+            "\n</parameter>\n",
+            "<parameter=max_tokens>\n192\n</parameter>\n",
+            "</function>"
+        );
+        let (name, args) = parse_qwen4_tool_call(xml).expect("parse fork_think xml");
+        assert_eq!(name, "fork_think");
+        assert_eq!(args["max_tokens"], 192);
+
+        let fsm = barbatos_tir::TirSessionFsm::new(barbatos_tir::TirSessionConfig {
+            mode: barbatos_tir::TirMode::Kernel,
+            tier1_authorized: true,
+            ..Default::default()
+        });
+        let dec = fsm.decide(&barbatos_tir::ToolCall {
+            name,
+            arguments: args,
+            raw_payload: xml.to_string(),
+        });
+        match dec {
+            barbatos_tir::TirDispatchDecision::ForkThink {
+                tasks, max_tokens, ..
+            } => {
+                assert_eq!(tasks.len(), 2);
+                assert_eq!(max_tokens, 192);
+            }
+            other => panic!("expected ForkThink decision, got {other:?}"),
+        }
+
+        assert_eq!(
+            extract_fork_branch_answer("<think>scratch</think>\nFinal conclusion"),
+            "Final conclusion"
+        );
+        assert_eq!(
+            extract_fork_branch_answer("<think>only thought</think>"),
+            "only thought"
+        );
+        assert_eq!(extract_fork_branch_answer("   "), "[empty branch output]");
+    }
 }
 
 /// Format the Qwen4 `# Tools` closing suffix, including `<tool_batch>` parallel batching guidance
@@ -2986,6 +3413,32 @@ pub fn parse_qwen4_tool_batch(raw: &str) -> Vec<(String, serde_json::Value)> {
     out
 }
 
+/// Extract concise conclusion text from a `fork_think` branch output (stripping any
+/// `<think>...</think>` wrapper, falling back to thought text if content is empty, and capping
+/// length so injected branch conclusions keep parent context crisp).
+pub fn extract_fork_branch_answer(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let cleaned = if let Some(idx) = trimmed.rfind("</think>") {
+        let after = trimmed[idx + "</think>".len()..].trim();
+        if !after.is_empty() {
+            after
+        } else {
+            trimmed[..idx].trim_start_matches("<think>").trim()
+        }
+    } else {
+        trimmed.trim_start_matches("<think>").trim()
+    };
+    if cleaned.is_empty() {
+        return "[empty branch output]".to_string();
+    }
+    let capped: String = cleaned.chars().take(1200).collect();
+    if cleaned.chars().count() > 1200 {
+        format!("{capped}...")
+    } else {
+        capped
+    }
+}
+
 /// Tier-0 stateless TIR tool schemas (`(name, compact JSON schema)`).
 pub fn qwen4_tier0_tool_schemas() -> &'static [(&'static str, &'static str)] {
     &[
@@ -3015,6 +3468,11 @@ pub fn qwen4_tier1_kernel_tool_schemas() -> &'static [(&'static str, bool, &'sta
             "fs_inspect",
             false,
             r#"{"type":"function","function":{"name":"fs_inspect","description":"Fast read-only host filesystem inspection (ops: ls, stat, read_lines, find, rg, outline).","parameters":{"type":"object","properties":{"op":{"type":"string","enum":["ls","stat","read_lines","find","rg","outline"]},"path":{"type":"string"},"pattern":{"type":"string"},"glob":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"},"tail_lines":{"type":"integer"},"cwd":{"type":"string"}},"required":["op"]}}}"#,
+        ),
+        (
+            "fork_think",
+            false,
+            r#"{"type":"function","function":{"name":"fork_think","description":"Fork 2 to 4 independent parallel thought branches on sibling GPU lanes (sharing your live conversation KV cache) to analyze competing hypotheses, complex design tradeoffs, or multi-angle code reviews simultaneously, returning all branch conclusions.","parameters":{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"string"},"description":"2 to 4 concise independent hypotheses or sub-tasks to analyze in parallel."},"max_tokens":{"type":"integer","description":"Max tokens per branch (default 256, range 32..=384)."}},"required":["tasks"]}}}"#,
         ),
         (
             "kb_recall",
