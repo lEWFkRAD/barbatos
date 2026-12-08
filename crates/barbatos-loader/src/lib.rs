@@ -9,6 +9,6 @@ pub use basalt_mf::{BasaltContainer, SectionEntry};
 pub use qwen4_tokenizer::{is_qwen4_thinking_disabled, Qwen4Tokenizer};
 pub use tokenizer::{ChatMessage, ChatTemplateOptions, InklingTokenizer};
 pub use traits::{
-    Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry, ModelArch, ModelPack, PleTableSpec,
-    Qwen4ModelGeometry, Qwen4Visit, TensorSpec, TokenizerAssets, Visit,
+    DenseI8TensorSpec, Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry, ModelArch, ModelPack,
+    PleTableSpec, Qwen4ModelGeometry, Qwen4Visit, TensorSpec, TokenizerAssets, Visit,
 };

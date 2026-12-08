@@ -57,9 +57,16 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!(
-            "barbatos-tir-test-{label}-{}-{nanos}-{n}",
-            std::process::id()
+        let base = if cfg!(target_os = "macos") {
+            std::path::PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let short_label: String = label.chars().take(12).collect();
+        base.join(format!(
+            "btir-{short_label}-{}-{}-{n}",
+            std::process::id(),
+            nanos % 1_000_000_000
         ))
     }
 

@@ -41,6 +41,7 @@ if str(_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(_TOOLS_DIR))
 
 from barbatos_tune import (  # noqa: E402
+    _probe_macos_free_ram_gib,
     build_turbofit_ceiling,
     canonical_profile_sha256,
     probe_hardware,
@@ -274,7 +275,22 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
 
 
 def _on_ac_power() -> Tuple[bool, str]:
-    """AC power state on Linux via /sys/class/power_supply; desktop default True."""
+    """AC power state on Linux (/sys/class/power_supply) and macOS (pmset)."""
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(
+                ["pmset", "-g", "batt"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=3,
+            )
+            if "'Battery Power'" in out:
+                return False, "battery"
+            if "'AC Power'" in out:
+                return True, "ac"
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return True, "macos host: assumed on AC power"
     if sys.platform != "linux":
         return True, "non-linux host: assumed on AC power"
     batteries: List[pathlib.Path] = []
@@ -329,7 +345,12 @@ def cmd_idle_check(_args: argparse.Namespace) -> int:
             out = ""
 
     if not out:
-        reasons.append("nvidia_smi_unavailable: GPU telemetry could not be read")
+        if sys.platform == "darwin" and os.uname().machine.lower() == "arm64":
+            free_vram_gib = _probe_macos_free_ram_gib()
+            if free_vram_gib <= 0.0:
+                reasons.append("macos_memory_unavailable: unified memory telemetry could not be read")
+        else:
+            reasons.append("nvidia_smi_unavailable: GPU telemetry could not be read")
 
     on_ac, power_note = _on_ac_power()
 
