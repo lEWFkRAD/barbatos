@@ -80,6 +80,39 @@ pub fn expert_residency_plan(
     })
 }
 
+/// MOD-83 Wave 3: pure residency lookup against an [`ExpertResidencyPlan`]. Returns
+/// `true` iff `expert` lies in the resident prefix of `layer` (experts `0..resident`
+/// are resident, in order). An out-of-range `layer` returns `false` rather than panicking.
+pub fn expert_is_resident(plan: &ExpertResidencyPlan, layer: usize, expert: usize) -> bool {
+    plan.resident_experts_per_layer
+        .get(layer)
+        .is_some_and(|&resident| expert < resident)
+}
+
+/// MOD-83 Wave 3: pure pointer-table construction for the executor residency layout.
+/// The device blob holds ONLY the resident prefix of a layer's experts (in order), and
+/// the host staging buffer holds ONLY the non-resident suffix (in order), so expert
+/// `e < resident` maps to `device_base + e * blob_bytes` and expert `e >= resident`
+/// maps to `host_base + (e - resident) * blob_bytes`. Full residency (`resident ==
+/// n_expert`) degenerates to the legacy table `(0..n_expert).map(|e| device_base + e * blob_bytes)`.
+pub fn build_expert_pointer_table(
+    resident: usize,
+    n_expert: usize,
+    blob_bytes: usize,
+    device_base: u64,
+    host_base: u64,
+) -> Vec<u64> {
+    (0..n_expert)
+        .map(|e| {
+            if e < resident {
+                device_base + (e as u64) * (blob_bytes as u64)
+            } else {
+                host_base + ((e - resident) as u64) * (blob_bytes as u64)
+            }
+        })
+        .collect()
+}
+
 /// Parse `BARBATOS_MOE_EXPERT_BUDGET_GIB` (GiB, f64) into a byte budget.
 /// Mirrors the warn-and-ignore discipline of `BARBATOS_MOE_M_TILE` in qwen4_executor.rs:
 /// unset -> `None`; invalid or non-positive -> warn on stderr and `None` (unbounded).
@@ -783,7 +816,10 @@ impl Qwen4Weights {
 
 #[cfg(test)]
 mod tests {
-    use super::{expert_residency_plan, ExpertResidencyPlan};
+    use super::{
+        build_expert_pointer_table, expert_is_resident, expert_residency_plan,
+        ExpertResidencyPlan,
+    };
 
     #[test]
     fn no_budget_means_full_residency() {
@@ -865,5 +901,54 @@ mod tests {
         let cloned = plan.clone();
         assert_eq!(format!("{cloned:?}"), format!("{plan:?}"));
         assert_eq!(cloned.budget_bytes, Some(1));
+    }
+
+    #[test]
+    fn pointer_table_maps_resident_prefix_to_device_and_suffix_to_host() {
+        // MOD-83 Wave 3: small numbers -- resident=2, n=4, blob=100, device_base=1000, host_base=5000.
+        let table = build_expert_pointer_table(2, 4, 100, 1000, 5000);
+        assert_eq!(table, vec![1000, 1100, 5000, 5100]);
+    }
+
+    #[test]
+    fn full_residency_pointer_table_equals_legacy_layout() {
+        // Production-safety property: with no budget cut (resident == n_expert) the new
+        // table must equal the legacy single-blob table (0..n).map(|e| base + e*blob).
+        let n = 7usize;
+        let blob = 4_478_992usize;
+        let base = 0x7f00_0000_0000u64;
+        let table = build_expert_pointer_table(n, n, blob, base, 12345);
+        let legacy: Vec<u64> = (0..n).map(|e| base + (e as u64) * (blob as u64)).collect();
+        assert_eq!(table, legacy);
+    }
+
+    #[test]
+    fn zero_resident_experts_puts_every_entry_on_host() {
+        let table = build_expert_pointer_table(0, 3, 256, 1000, 5000);
+        assert_eq!(table, vec![5000, 5256, 5512]);
+    }
+
+    #[test]
+    fn expert_is_resident_boundary_and_per_layer_difference() {
+        // Budget 300 B over two 2-expert/100-B layers: layer0 gets 2 resident, layer1 gets 1.
+        let layers = [(2usize, 100usize), (2, 100)];
+        let plan = expert_residency_plan(Some(300), &layers).expect("budget must succeed");
+        assert_eq!(plan.resident_experts_per_layer, vec![2, 1]);
+        // Boundary at the resident count: expert < resident is true, expert == resident is false.
+        assert!(expert_is_resident(&plan, 0, 0));
+        assert!(expert_is_resident(&plan, 0, 1));
+        assert!(!expert_is_resident(&plan, 0, 2));
+        // Per-layer difference: layer1 has only one resident expert.
+        assert!(expert_is_resident(&plan, 1, 0));
+        assert!(!expert_is_resident(&plan, 1, 1));
+        // Out-of-range layer index returns false rather than panicking.
+        assert!(!expert_is_resident(&plan, 2, 0));
+        assert!(!expert_is_resident(&plan, usize::MAX, 0));
+    }
+
+    #[test]
+    fn degenerate_inputs_do_not_panic() {
+        assert!(build_expert_pointer_table(0, 0, 100, 1000, 5000).is_empty());
+        assert!(build_expert_pointer_table(2, 0, 100, 1000, 5000).is_empty());
     }
 }
