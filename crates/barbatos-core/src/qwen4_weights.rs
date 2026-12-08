@@ -51,11 +51,10 @@ pub fn expert_residency_plan(
             for (layer_idx, &(n_expert, blob_bytes)) in layers.iter().enumerate() {
                 let blob_bytes = blob_bytes as u64;
                 // Integer division: only whole experts fit in the remaining budget.
-                let affordable = if blob_bytes == 0 {
-                    n_expert
-                } else {
-                    (remaining / blob_bytes) as usize
-                };
+                let affordable = remaining
+                    .checked_div(blob_bytes)
+                    .map(|n| n as usize)
+                    .unwrap_or(n_expert);
                 let resident = n_expert.min(affordable);
                 if resident == 0 {
                     anyhow::bail!(
@@ -791,10 +790,7 @@ mod tests {
         let layers = [(128usize, 4_478_992usize); 3];
         let plan = expert_residency_plan(None, &layers).expect("no-budget plan must succeed");
         assert_eq!(plan.budget_bytes, None);
-        assert_eq!(
-            plan.total_expert_bytes,
-            3 * 128 * 4_478_992
-        );
+        assert_eq!(plan.total_expert_bytes, 3 * 128 * 4_478_992);
         assert_eq!(plan.resident_experts_per_layer, vec![128, 128, 128]);
         assert!(plan.full_residency);
     }
@@ -814,7 +810,8 @@ mod tests {
     fn partial_budget_truncates_last_layer() {
         let layers = [(128usize, 100usize), (128, 100)];
         let budget = 150u64 * 100;
-        let plan = expert_residency_plan(Some(budget), &layers).expect("budget covers >=1 expert/layer");
+        let plan =
+            expert_residency_plan(Some(budget), &layers).expect("budget covers >=1 expert/layer");
         assert_eq!(plan.total_expert_bytes, 2 * 128 * 100);
         // layer0: min(128, 150) = 128 -> remaining 2200; layer1: 2200/100 = 22.
         assert_eq!(plan.resident_experts_per_layer, vec![128, 22]);
@@ -826,7 +823,10 @@ mod tests {
         let layers = [(128usize, 4_478_992usize), (128, 8_460_288)];
         let budget = 128u64 * 4_478_992 + 10u64 * 8_460_288;
         let plan = expert_residency_plan(Some(budget), &layers).expect("mixed budget must succeed");
-        assert_eq!(plan.total_expert_bytes, 128u64 * 4_478_992 + 128u64 * 8_460_288);
+        assert_eq!(
+            plan.total_expert_bytes,
+            128u64 * 4_478_992 + 128u64 * 8_460_288
+        );
         assert_eq!(plan.resident_experts_per_layer, vec![128, 10]);
         assert!(!plan.full_residency);
     }
@@ -834,10 +834,14 @@ mod tests {
     #[test]
     fn degenerate_budget_below_one_blob_errors() {
         let layers = [(128usize, 100usize)];
-        let err = expert_residency_plan(Some(50), &layers).expect_err("budget < one blob must fail");
+        let err =
+            expert_residency_plan(Some(50), &layers).expect_err("budget < one blob must fail");
         let msg = format!("{err:#}");
         assert!(msg.contains("layer 0"), "error must name the layer: {msg}");
-        assert!(msg.contains("100"), "error must name per-expert blob bytes: {msg}");
+        assert!(
+            msg.contains("100"),
+            "error must name per-expert blob bytes: {msg}"
+        );
     }
 
     #[test]
