@@ -56,6 +56,7 @@ fn bg_max_temp_c() -> f64 {
 fn parse_turn_priority(headers: &HeaderMap) -> TurnPriority {
     match headers
         .get("x-barbatos-priority")
+        .or_else(|| headers.get("x-kiln-priority"))
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_ascii_lowercase())
         .as_deref()
@@ -69,6 +70,7 @@ fn parse_tir_readonly(headers: &HeaderMap) -> bool {
     matches!(
         headers
             .get("x-barbatos-tir-policy")
+            .or_else(|| headers.get("x-kiln-tir-policy"))
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim().to_ascii_lowercase())
             .as_deref(),
@@ -687,6 +689,8 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
         "qwen4_slots": p.num_slots(),
         "qwen4_chat_lanes": p.num_chat_lanes(),
         "qwen4_active_turns": p.active_turns_count(),
+        "qwen4_interactive_turns": p.interactive_turns_count(),
+        "qwen4_df2_max_batch": p.df2_max_batch(),
         "qwen4_max_ctx": p.max_ctx(),
         "qwen4_default_passes": p.default_loop_passes(),
         "qwen4_max_passes": p.max_loop_passes(),
@@ -1852,6 +1856,7 @@ async fn chat_completions(
                 reasoning_budget_tokens: turn_req.reasoning_budget_tokens,
                 stop_sequences,
                 overlay_tag: turn_req.overlay_tag.clone(),
+                priority: turn_req.priority,
             };
             tokio::spawn(async move {
                 if tx.is_closed() {

@@ -333,6 +333,9 @@ pub struct Qwen4SlotStateGpu {
     /// Rolling window of recent generated tokens in the active turn for GPU presence/frequency/repetition penalties.
     pub gen_penalty_ring: std::collections::VecDeque<u32>,
     pub gen_penalty_counts: std::collections::HashMap<u32, u16>,
+    /// True when this slot's cached conversation belongs to a `TurnPriority::Background` turn
+    /// (preferred eviction victim over warm interactive chats).
+    pub is_background: bool,
 }
 
 impl Qwen4SlotStateGpu {
@@ -472,6 +475,7 @@ impl Qwen4SlotStateGpu {
             dflash2: None,
             gen_penalty_ring: std::collections::VecDeque::with_capacity(QWEN4_PENALTY_WINDOW),
             gen_penalty_counts: std::collections::HashMap::with_capacity(256),
+            is_background: false,
         })
     }
 
@@ -1436,12 +1440,12 @@ impl Qwen4Executor {
                 Err(_) => {
                     tracing::warn!(
                         raw = %raw,
-                        "Ignoring invalid BARBATOS_DF2_MAX_BATCH (using default 3)"
+                        "Ignoring invalid BARBATOS_DF2_MAX_BATCH (using default 4)"
                     );
-                    (3, false)
+                    (4, false)
                 }
             },
-            _ => (3, false),
+            _ => (4, false),
         };
         let (df2_draft_conf, df2_draft_conf_from_env) =
             match std::env::var("BARBATOS_DF2_DRAFT_CONF") {
