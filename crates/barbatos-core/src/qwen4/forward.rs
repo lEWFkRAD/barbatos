@@ -12,7 +12,7 @@ use crate::qwen4_weights::{Qwen4HcWeights, Qwen4MixerWeights};
 use super::sampling::{Qwen4SamplingParams, SampleTopKpParamsGpu};
 use super::vision_splice::{
     image_row_positions, splice_vision_rows_device, splice_vision_rows_host,
-    validate_vision_splice, Qwen4VisionEmbeddings,
+    validate_vision_splice, Qwen4VisionEmbeddings, VisionChunkCursor,
 };
 use super::scratch::{compute_ple_row_ids, Qwen4Scratch};
 use super::slot::{
@@ -3723,6 +3723,156 @@ impl Qwen4Executor {
                 loop_drift: 0.0,
                 hidden_state: None,
             })
+        } else {
+            self.stream.sync()?;
+            None
+        };
+        Ok((out_id[0].max(0) as u32, summary_opt))
+    }
+
+    /// Run the GPU top-k kernel over the CURRENT `scratch.logits` last
+    /// row and copy the summary to host. Tail helper for the vision
+    /// sampled entry below; the text paths keep their own inlined
+    /// versions. `hidden_state` / `loop_drift` are not produced here.
+    fn topk_summary_from_logits(&mut self, k: usize) -> Result<TopKLogitSummary> {
+        let k = k.clamp(1, 64);
+        let st = self.stream.raw();
+        check(unsafe {
+            ffi::barbatos_topk_logits_f32(
+                self.scratch.logits.as_ptr() as *const f32,
+                self.scratch.topk_ids.as_mut_ptr() as *mut i32,
+                self.scratch.topk_probs.as_mut_ptr() as *mut f32,
+                self.scratch.topk_entropy.as_mut_ptr() as *mut f32,
+                self.scratch.topk_margin.as_mut_ptr() as *mut f32,
+                1,
+                self.weights.geometry.n_vocab as i32,
+                k as i32,
+                st,
+            )
+        })?;
+        let mut ids_i32 = vec![0i32; k];
+        let mut probs = vec![0.0f32; k];
+        let mut ent = [0.0f32; 1];
+        let mut mar = [0.0f32; 1];
+        unsafe {
+            self.scratch.topk_ids.copy_to_host_async(
+                std::slice::from_raw_parts_mut(ids_i32.as_mut_ptr() as *mut u8, k * 4),
+                &self.stream,
+            )?;
+            self.scratch.topk_probs.copy_to_host_async(
+                std::slice::from_raw_parts_mut(probs.as_mut_ptr() as *mut u8, k * 4),
+                &self.stream,
+            )?;
+            self.scratch.topk_entropy.copy_to_host_async(
+                std::slice::from_raw_parts_mut(ent.as_mut_ptr() as *mut u8, 4),
+                &self.stream,
+            )?;
+            self.scratch.topk_margin.copy_to_host_async(
+                std::slice::from_raw_parts_mut(mar.as_mut_ptr() as *mut u8, 4),
+                &self.stream,
+            )?;
+        }
+        self.stream.sync()?;
+        Ok(TopKLogitSummary {
+            token_ids: ids_i32.into_iter().map(|x| x.max(0) as u32).collect(),
+            probs,
+            entropy: ent[0],
+            margin: mar[0],
+            loop_drift: 0.0,
+            hidden_state: None,
+        })
+    }
+
+    /// Vision counterpart of `forward_tokens_sampled_with_overlay_and_topk`
+    /// (Phase 6): chunks `tokens` through `forward_chunk_with_vision`
+    /// (per-chunk vision sub-bundles via `VisionChunkCursor`), then
+    /// produces the first generated token from the final logits — GPU
+    /// top-k when greedy (temperature <= 0 and no logit modifiers), the
+    /// exact penalty + top-k/p sampler otherwise. RSI overlays and
+    /// DFlash2 tap capture are not combined with vision prefill in
+    /// Phase 6 (taps are a text-path mechanism; see
+    /// `forward_chunk_with_vision`).
+    pub fn forward_tokens_sampled_with_vision_and_topk(
+        &mut self,
+        slot: &mut Qwen4SlotStateGpu,
+        tokens: &[u32],
+        sampling: Qwen4SamplingParams,
+        vision: Option<&Qwen4VisionEmbeddings>,
+        top_k_logprobs: Option<usize>,
+    ) -> Result<(u32, Option<TopKLogitSummary>)> {
+        self.validate_tokens(tokens, false)?;
+        let image_token_id = self.weights.geometry.image_token_id.map(|id| id as u32);
+        validate_vision_splice(tokens, image_token_id, self.weights.geometry.n_embd, vision)?;
+        let clamped_k = top_k_logprobs.map(|k| k.clamp(1, 64));
+        let mut cursor = vision.map(|v| VisionChunkCursor::new(v, image_token_id));
+        let mut off = 0usize;
+        while off < tokens.len() {
+            let take = (tokens.len() - off).min(self.max_exec_rows);
+            let is_last = off + take == tokens.len();
+            let chunk = &tokens[off..off + take];
+            let sub = match cursor.as_mut() {
+                Some(c) => c.take_for(chunk)?,
+                None => None,
+            };
+            self.forward_chunk_with_vision(slot, chunk, is_last, sub.as_ref())?;
+            off += take;
+        }
+        if let Some(c) = cursor {
+            c.finish()?;
+        }
+
+        if sampling.temperature <= 0.0 && !sampling.has_logit_modifiers() {
+            let k = clamped_k.unwrap_or(8);
+            let summary = self.topk_summary_from_logits(k)?;
+            let tok = summary
+                .token_ids
+                .first()
+                .copied()
+                .unwrap_or(slot.eos_token_id);
+            return Ok((tok, clamped_k.map(|_| summary)));
+        }
+
+        let p = Self::make_sample_param_gpu(sampling, slot.pos as u64, false);
+        unsafe {
+            self.scratch.sample_params_dev.copy_from_host_async(
+                std::slice::from_raw_parts(
+                    &p as *const SampleTopKpParamsGpu as *const u8,
+                    std::mem::size_of::<SampleTopKpParamsGpu>(),
+                ),
+                &self.stream,
+            )?;
+        }
+        self.stage_penalties_for_single_slot(slot, sampling, 1)?;
+        check(unsafe {
+            ffi::barbatos_apply_penalties_f32(
+                self.scratch.logits.as_mut_ptr() as *mut f32,
+                1,
+                self.weights.geometry.n_vocab as i32,
+                self.scratch.pen_descs_dev.as_ptr(),
+                self.scratch.pen_ids_dev.as_ptr() as *const i32,
+                self.scratch.pen_counts_dev.as_ptr() as *const u16,
+                self.stream.raw(),
+            )
+        })?;
+        check(unsafe {
+            ffi::barbatos_sample_topkp_f32(
+                self.scratch.logits.as_ptr() as *const f32,
+                self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
+                1,
+                self.weights.geometry.n_vocab as i32,
+                self.scratch.sample_params_dev.as_ptr(),
+                self.stream.raw(),
+            )
+        })?;
+        let mut out_id = [0i32; 1];
+        unsafe {
+            self.scratch.sample_out_ids.copy_to_host_async(
+                std::slice::from_raw_parts_mut(out_id.as_mut_ptr() as *mut u8, 4),
+                &self.stream,
+            )?;
+        }
+        let summary_opt = if let Some(k) = clamped_k {
+            Some(self.topk_summary_from_logits(k)?)
         } else {
             self.stream.sync()?;
             None

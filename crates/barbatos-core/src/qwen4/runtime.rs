@@ -57,6 +57,14 @@ pub struct Qwen4PeerRuntime {
 }
 
 impl Qwen4PeerRuntime {
+    /// Whether the loaded pack's vision tower was uploaded at load
+    /// time (Phase 6). The server uses this to decide whether image
+    /// content parts route into the vision path or fall back to the
+    /// legacy `[image: ...]` placeholder text.
+    pub fn has_vision_tower(&self) -> bool {
+        self.exec.lock().weights.vision.is_some()
+    }
+
     pub fn load(
         pack_path: &Path,
         max_ctx: usize,

@@ -613,3 +613,133 @@ the tower's own (now confirmed) internal M-RoPE. The flat-vs-M-RoPE
 question, end-to-end logits/greedy parity, and the Phase 4 live
 splice test all remain for the Phase 6 staging window, when the
 card has room beside (or instead of) production.
+## 13. Phase 6 — server and template wiring (code half, BUILT 2026-12-08)
+
+Implemented in this branch on top of Phase 5. Production (:8012)
+untouched; build and unit tests only — nothing in this section has
+loaded the full model beside production. The live half of Phase 6
+(staging-window end-to-end tests) remains open; see the end of this
+section.
+
+### Serving-config decision (the §12 open question)
+
+`launch-qwen4-35b.sh` passes `--image-min-tokens 1024` to the
+reference server; §10 pinned the reference *defaults* (min 8,192 px /
+max 4,194,304 px, i.e. `set_limit_image_tokens(8, 4096)`) as the only
+implemented behavior, and the §12 parity gate validated the tower at
+those defaults. **Decision: Phase 6 implements the reference
+defaults and adds no budget knob.** Basis: the gate's numbers are
+only known-good at the defaults; shipping the launch override would
+change every image's token count away from the validated
+configuration for a serving preference, not a correctness reason. If
+staging shows small-image quality wants the override, it lands as an
+explicit serving option with its own gate run, not as a silent
+default change.
+
+### What was wired
+
+- **Message channel (barbatos-loader).** `ChatMessage` grows
+  `images: Vec<ChatImage>` (serde-defaulted, so old payloads and
+  text-only messages are untouched). `ChatImage` carries the raw
+  encoded bytes, the exact legacy `[image: ...]` placeholder text for
+  its segment, and a `token_count` the generation layer fills in.
+  Image positions inside the flattened content string are marked with
+  private-use sentinels (`vision_image_sentinel(k)`, U+E000/U+E001) —
+  content-addressable, order-preserving, and never emitted by the
+  flattening of text parts.
+- **Server normalizer (barbatos-server `multimodal.rs`).** Image
+  parts stop flattening unconditionally: when the part's bytes can be
+  extracted inline (base64 `data:` URI or bare base64 payload,
+  PNG/JPEG by magic bytes, 20 MiB decoded cap) the image is carried
+  on the message and its segment is the sentinel. Remote `http(s)`
+  URLs are never fetched, and unextractable parts (remote URLs,
+  unsupported formats, oversize) keep the exact legacy placeholder.
+  `downgrade_vision_messages` substitutes the stored placeholders
+  back and drops the bytes, reproducing the pre-vision content
+  byte-for-byte.
+- **Server gating (`chat_completions`).** The vision path is taken
+  only when the selected model routes to the Qwen4 runtime AND the
+  loaded pack has a tower (`Qwen4PeerRuntime::has_vision_tower`).
+  Every other backend (Inkling, tower-less packs, non-Qwen4 models)
+  receives the downgrade before the turn is built.
+- **Renderer (barbatos-loader `qwen4_tokenizer.rs`).**
+  `render_chat_tokens` emits, at each sentinel, the vision span by
+  token ID (`<|vision_start|>`, `<|image_pad|>` x token_count,
+  `<|vision_end|>`); surrounding text goes through the same
+  injection-safe ordinary encoding as text-only turns. Hard errors:
+  a carried image whose sentinel is missing, whose token count was
+  never computed, or a tokenizer lacking the vision specials. The
+  string renderer substitutes the literal bracket text (or the
+  stored placeholder when no count exists yet). Messages without
+  images take the exact pre-existing code path; sentinel-looking
+  text in an image-less message encodes as ordinary bytes (pinned
+  by a regression test).
+- **Weights (barbatos-core).** `Qwen4Weights::vision`:
+  `Qwen4VisionTower` uploaded at load when the pack enumerates a
+  tower spec (Phase 1), its bytes added to `total_vram_bytes`. A
+  pack with a spec whose tensors fail to upload fails the whole load
+  loudly — a tower is never silently dropped. Tower-less packs load
+  exactly as before.
+- **Generation (barbatos-core `generate.rs`).** A turn carrying
+  images: preprocesses every image (CPU) in message order, fills
+  token counts, renders, runs the tower on the executor stream, and
+  validates the full splice contract against the rendered stream
+  before prefill. Prefill threads a `VisionChunkCursor`
+  (vision_splice.rs) through the segment chunker and the tail,
+  dispatching chunks to `forward_chunk_with_vision`; the tail's
+  first token comes from the new
+  `forward_tokens_sampled_with_vision_and_topk` (executor: chunks
+  via the vision forward, greedy top-k or the exact penalty +
+  top-k/p sampler — the vision forward has no DFlash2 taps or RSI
+  overlay, so the overlay sampled entry could not be reused).
+  Tier-0 context text sees the legacy placeholders, never sentinels.
+
+### Contract decisions (recorded, not silent)
+
+- **Vision turns skip the prefix-snapshot machinery entirely** (no
+  restore, no saves, no `prefix_tokens` assignment). Snapshots are
+  keyed by token ids, and two different images produce the identical
+  token stream (vision_start + image_pad x N + vision_end): a
+  restored snapshot could silently serve another image's KV. Vision
+  turns always reset and prefill in full.
+- **Vision + RSI overlay is rejected** at turn preparation ("vision
+  turns do not support RSI overlays in Phase 6"). Combining them is
+  future work, not a silent degradation.
+- **The Phase 4 hard-error rule is preserved end to end:** an
+  image_pad token with no vision embeddings behind it aborts the
+  forward (renderer, splice validation, and cursor `finish` all
+  enforce their piece); nothing degrades silently to text.
+- **Preprocessing runs twice per image turn** (once for token
+  counts before rendering, once for patches before the tower
+  forward), with a grid-equality check between the passes. The
+  pipeline is deterministic, so the second pass is pure CPU waste
+  (~ms) in exchange for not carrying patch buffers through the
+  prepared-turn state; revisit only if profiling ever shows it.
+
+### Tests
+
+Workspace suite green (262 tests). New/updated coverage: renderer
+span emission at the sentinel + both hard errors + the
+sentinel-without-images regression guard (loader); cursor ordering,
+finish, and mismatch errors (core); normalizer extraction variants
+(data URI, bare base64, GIF/remote/non-image fallbacks), base64
+decoder roundtrip, downgrade restoration and text-only no-op
+(server); the updated Modesty multimodal parse test (server); and a
+full-chain test — request JSON -> normalize -> preprocess at the
+production tower geometry -> rendered-stream shape ->
+`validate_vision_splice` accepts exactly the computed row count and
+rejects count+1 (server). Text-only regression evidence: every
+pre-existing suite passes unchanged, plus the two guards above.
+
+### What still waits on the staging window (Jeff's call)
+
+- Live end-to-end: branch build on a staging port against the
+  production pack; real image prompts through the real server path
+  (the Phase 4 live splice test included).
+- The language-side position question (flat positions vs 3-D
+  M-RoPE, §5/§11/§12) — arbitrated only by live logits.
+- End-to-end logits/greedy parity vs the reference server.
+- DFlash2 interaction with vision prefill (taps are off on the
+  vision path by construction; live behavior unverified).
+- The MTP staging items share the same window (production holds
+  ~78 of 98 GB; the full weight set does not fit beside it).
