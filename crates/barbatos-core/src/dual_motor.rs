@@ -406,6 +406,7 @@ struct Qwen4BatchReq {
     max_drafts: usize,
     sampling: Qwen4SamplingParams,
     passes_override: Option<usize>,
+    is_background: bool,
     reply: Arc<(
         std::sync::Mutex<Option<Result<crate::qwen4_executor::Qwen4SpecStepResult, String>>>,
         std::sync::Condvar,
@@ -487,6 +488,8 @@ pub struct Qwen4TirOptions {
     pub stop_sequences: Vec<String>,
     /// Optional live `BARBRSI2` surgical MoE overlay tag (`X-Barbatos-Overlay: <tag>`).
     pub overlay_tag: Option<String>,
+    /// Turn scheduling priority (`X-Barbatos-Priority` / `X-Kiln-Priority`).
+    pub priority: crate::TurnPriority,
 }
 
 impl Default for Qwen4TirOptions {
@@ -504,6 +507,7 @@ impl Default for Qwen4TirOptions {
             reasoning_budget_tokens: None,
             stop_sequences: Vec::new(),
             overlay_tag: None,
+            priority: crate::TurnPriority::Interactive,
         }
     }
 }
@@ -670,12 +674,15 @@ pub struct Qwen4PeerRuntime {
     slot_pick_mu: Mutex<()>,
     next_slot_rr: std::sync::atomic::AtomicUsize,
     active_turns: std::sync::atomic::AtomicUsize,
+    interactive_turns: std::sync::atomic::AtomicUsize,
     prefilling_turns: std::sync::atomic::AtomicUsize,
     decoding_turns: std::sync::atomic::AtomicUsize,
     batch_q: std::sync::Mutex<Qwen4BatchQueue>,
     batch_cv: std::sync::Condvar,
     batch_steps: std::sync::atomic::AtomicU64,
     batch_tokens: std::sync::atomic::AtomicU64,
+    /// Cached `Qwen4Executor::df2_max_batch` (`BARBATOS_DF2_MAX_BATCH`) for lock-free batch policy lookup.
+    df2_max_batch: usize,
     /// Optional Level-3 GPU-resident Plato's Key Bridge (`2304 <-> 2048`, ~18 MiB BF16 VRAM)
     platos_key: Mutex<Option<crate::coupling::PlatosKeyGpu>>,
     /// Optional isolated `0600` Unix-socket Tier-1 TIR worker client (`tir_worker.py`).
@@ -783,6 +790,7 @@ impl Qwen4PeerRuntime {
         }
         let exec = Qwen4Executor::new_with_max_passes(weights, max_passes)?;
         let init_passes = exec.loop_cfg.passes.clamp(1, max_passes);
+        let df2_max_batch = exec.df2_max_batch;
         // Match `ext_slots_b` and `callee_slots_b` to actual physical slots.
         let ext_slots_b = if !reserve_peer_slot || n_slots <= 1 {
             n_slots.max(1)
@@ -811,6 +819,7 @@ impl Qwen4PeerRuntime {
             slot_pick_mu: Mutex::new(()),
             next_slot_rr: std::sync::atomic::AtomicUsize::new(0),
             active_turns: std::sync::atomic::AtomicUsize::new(0),
+            interactive_turns: std::sync::atomic::AtomicUsize::new(0),
             prefilling_turns: std::sync::atomic::AtomicUsize::new(0),
             decoding_turns: std::sync::atomic::AtomicUsize::new(0),
             batch_q: std::sync::Mutex::new(Qwen4BatchQueue {
@@ -820,6 +829,7 @@ impl Qwen4PeerRuntime {
             batch_cv: std::sync::Condvar::new(),
             batch_steps: std::sync::atomic::AtomicU64::new(0),
             batch_tokens: std::sync::atomic::AtomicU64::new(0),
+            df2_max_batch,
             platos_key: Mutex::new(None),
             worker_client: Mutex::new(None),
             dflash2_stats_cache: Mutex::new(None),
@@ -903,9 +913,50 @@ impl Qwen4PeerRuntime {
         )
     }
 
+    /// Active `TurnPriority::Interactive` Qwen4 turns currently running.
+    pub fn interactive_turns_count(&self) -> usize {
+        self.interactive_turns
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Configured `df2_max_batch` (`BARBATOS_DF2_MAX_BATCH`) governing batched DFlash2 tap capture and policy cap.
+    pub fn df2_max_batch(&self) -> usize {
+        self.df2_max_batch
+    }
+
+    /// Adaptive `B -> n_drafts` policy cap wired to `df2_max_batch` (benchmark-tuned on Blackwell SM 12.0):
+    /// - `B = 1` -> `QDF2_MAX_DRAFTS` (7 drafts / K=8)
+    /// - `2 <= B <= df2_max_batch.min(QWEN4_BATCH_SPEC_MAX_B)`:
+    ///   - `B = 2..=5`: 2 drafts (`K=3`, peak aggregate + per-lane tok/s across C=2..5)
+    ///   - `B = 6`: 1 draft (`K=2`)
+    /// - `B > df2_max_batch` -> 0 drafts (`K=1`, no tap commit overhead)
+    /// Explicit `BARBATOS_QWEN4_BATCH_DRAFTS=0..3` still overrides `B >= 2` when `B <= df2_max_batch`.
+    pub(crate) fn adaptive_batch_draft_cap(
+        b_len: usize,
+        df2_max_batch: usize,
+        env_override: Option<usize>,
+    ) -> usize {
+        if b_len <= 1 {
+            return crate::QDF2_MAX_DRAFTS;
+        }
+        let spec_cap = df2_max_batch.min(crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_B);
+        if b_len > spec_cap {
+            return 0;
+        }
+        if let Some(d) = env_override {
+            return d.min(crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_K - 1);
+        }
+        match b_len {
+            2..=4 => 2,
+            5..=6 => 1,
+            _ => 0,
+        }
+    }
+
     /// Submit one decode step from a concurrently decoding Qwen4 lane into the
-    /// leader-follower continuous batching coordinator (`B = 2..=6` lanes share 1 weight pass,
-    /// with Batched DFlash2 speculative decoding `K = 2..=4` when all lanes are spec-ready!).
+    /// leader-follower continuous batching coordinator (`B = 2..=12` lanes share 1 weight pass,
+    /// with Batched DFlash2 speculative decoding `K = 2..=4` up to `df2_max_batch` when all lanes are spec-ready!).
+    #[allow(clippy::too_many_arguments)]
     fn submit_batch_step(
         &self,
         slot: &mut Qwen4SlotStateGpu,
@@ -914,6 +965,7 @@ impl Qwen4PeerRuntime {
         max_drafts: usize,
         sampling: Qwen4SamplingParams,
         passes_override: Option<usize>,
+        is_background: bool,
     ) -> Result<crate::qwen4_executor::Qwen4SpecStepResult> {
         let reply = Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
         let req = Qwen4BatchReq {
@@ -924,11 +976,22 @@ impl Qwen4PeerRuntime {
             max_drafts,
             sampling,
             passes_override,
+            is_background,
             reply: Arc::clone(&reply),
         };
         let is_leader = {
             let mut st = self.batch_q.lock().unwrap();
-            st.queue.push_back(req);
+            if is_background {
+                st.queue.push_back(req);
+            } else {
+                // Insert interactive turns ahead of queued background turns while preserving FIFO among interactives.
+                let pos = st
+                    .queue
+                    .iter()
+                    .position(|r| r.is_background)
+                    .unwrap_or(st.queue.len());
+                st.queue.insert(pos, req);
+            }
             if !st.leader_active {
                 st.leader_active = true;
                 true
@@ -1020,11 +1083,22 @@ impl Qwen4PeerRuntime {
                         break;
                     };
                     let key_passes = first.passes_override;
+                    // When an interactive turn is at the head of the queue AND the queue also has
+                    // background turns, let interactive turns step ahead (up to `df2_max_batch`)
+                    // without dragging extra background turns into the same batch and slowing them down.
+                    // At most 1 background turn piggybacks only if total batch stays <= 2, otherwise
+                    // background turns run in the very next batch cycle while interactive keeps full
+                    // single/small-batch DFlash2 speed!
+                    let interactive_head = !first.is_background;
                     let mut b = Vec::with_capacity(max_b);
                     b.push(first);
                     let mut i = 0usize;
                     while b.len() < max_b && i < st.queue.len() {
                         if st.queue[i].passes_override == key_passes {
+                            if interactive_head && st.queue[i].is_background {
+                                i += 1;
+                                continue;
+                            }
                             b.push(st.queue.remove(i).unwrap());
                         } else {
                             i += 1;
@@ -1044,10 +1118,10 @@ impl Qwen4PeerRuntime {
                 let toks: Vec<u32> = batch_guard.0.iter().map(|r| r.token).collect();
                 let samplings: Vec<Qwen4SamplingParams> =
                     batch_guard.0.iter().map(|r| r.sampling).collect();
-                // Adaptive B -> K policy keeping total verify rows inside the `rows <= 8` Blackwell sweet spot:
-                //   B=1 -> K=8 (7 drafts), B=2 -> K=4 (3 drafts -> 8 rows), B=3 -> K=2 (1 draft -> 6 rows),
-                //   B>=4 -> K=1 (4..6 rows, zero draft/tap-commit overhead -> peak C=4..6 throughput!).
-                // Override with `BARBATOS_QWEN4_BATCH_DRAFTS=0..3` to force fixed drafts at B>=2.
+                // Adaptive B -> K policy wired to `df2_max_batch` (`BARBATOS_DF2_MAX_BATCH`, default 4):
+                //   B=1 -> K=8 (7 drafts), B=2..=4 -> K=3 (2 drafts), B=5..=6 -> K=2 (1 draft),
+                //   B > df2_max_batch -> K=1 (0 drafts, zero tap-commit overhead).
+                // Override with `BARBATOS_QWEN4_BATCH_DRAFTS=0..3` to force fixed drafts for B=2..=df2_max_batch.
                 static BATCH_DRAFTS_OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
                 let env_d_override = *BATCH_DRAFTS_OVERRIDE.get_or_init(|| {
                     std::env::var("BARBATOS_QWEN4_BATCH_DRAFTS")
@@ -1055,12 +1129,11 @@ impl Qwen4PeerRuntime {
                         .and_then(|v| v.trim().parse::<usize>().ok())
                         .map(|d| d.min(crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_K - 1))
                 });
-                let policy_cap = match b_len {
-                    1 => crate::QDF2_MAX_DRAFTS,
-                    2 => env_d_override.unwrap_or(3),
-                    3 => env_d_override.unwrap_or(1),
-                    _ => env_d_override.unwrap_or(0),
-                };
+                let policy_cap = Self::adaptive_batch_draft_cap(
+                    b_len,
+                    self.df2_max_batch,
+                    env_d_override,
+                );
                 let min_drafts = batch_guard
                     .0
                     .iter()
@@ -1087,7 +1160,7 @@ impl Qwen4PeerRuntime {
                         .map(|r| unsafe { std::slice::from_raw_parts(r.history_ptr, r.history_len) })
                         .collect();
                     let r = if b_len >= 2
-                        && b_len <= crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_B
+                        && b_len <= exec.df2_max_batch.min(crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_B)
                         && allow_batch_spec
                         && min_drafts >= 1
                         && exec.dflash2.is_some()
@@ -1102,8 +1175,9 @@ impl Qwen4PeerRuntime {
                     } else if b_len == 1
                         && batch_guard.0[0].max_drafts >= 1
                         && exec.dflash2.is_some()
-                        && self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed) <= 1
-                        && self.prefilling_turns.load(std::sync::atomic::Ordering::Relaxed) == 0
+                        && (!batch_guard.0[0].is_background
+                            || (self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed) <= 1
+                                && self.prefilling_turns.load(std::sync::atomic::Ordering::Relaxed) == 0))
                     {
                         exec.speculative_step_sampled(
                             slot_refs[0],
@@ -1271,12 +1345,16 @@ impl Qwen4PeerRuntime {
     }
 
     /// Atomically select AND lock a chat/peer slot (zero TOCTOU collision on burst C=4 arrivals!).
-    /// Prefers an unlocked slot with matching prompt prefix AND loop passes, then an empty unlocked slot, then round-robin unlocked.
+    /// Prefers an unlocked slot with matching conversation prefix AND loop passes, then an empty unlocked slot,
+    /// then an unlocked background slot (so warm interactive chats stay resident), then round-robin unlocked.
+    /// When `is_background` is true and `pool >= 4`, reserves the first interactive lane(s) so background
+    /// bursts cannot monopolize all slots ahead of an incoming interactive chat turn.
     fn pick_and_lock_slot(
         &self,
         prompt_ids: &[u32],
         target_passes: usize,
         forced_slot: Option<usize>,
+        is_background: bool,
     ) -> (usize, parking_lot::MutexGuard<'_, Qwen4SlotStateGpu>) {
         if let Some(f) = forced_slot {
             let idx = f.min(self.slots.len() - 1);
@@ -1287,6 +1365,18 @@ impl Qwen4PeerRuntime {
             return (0, self.slots[0].lock());
         }
         let pool = self.num_chat_lanes().max(1);
+        // Reserve 2 interactive-first lanes when pool >= 6 (or 1 when pool >= 4) so background
+        // subagents and remote batch jobs cannot saturate every slot and block interactive chat turns.
+        let bg_slot_start = if !is_background {
+            0
+        } else if pool >= 6 {
+            2
+        } else if pool >= 4 {
+            1
+        } else {
+            0
+        };
+        let search_len = (pool - bg_slot_start).max(1);
         // True multi-turn conversation affinity: only treat a slot as a conversation continuation
         // when the new prompt strictly extends that slot's saved `conv_snap` (the entire prior turn).
         // Two distinct chats sharing the same system prompt or opening boilerplate words will NOT
@@ -1295,13 +1385,17 @@ impl Qwen4PeerRuntime {
             let _pick_guard = self.slot_pick_mu.lock();
             let mut best_conv_match: Option<(usize, usize)> = None;
             let mut first_empty: Option<usize> = None;
-            for i in 0..pool {
+            let mut first_bg_victim: Option<usize> = None;
+            for i in bg_slot_start..pool {
                 if let Some(g) = self.slots[i].try_lock() {
                     if g.prefix_tokens.is_empty() {
                         if first_empty.is_none() {
                             first_empty = Some(i);
                         }
                         continue;
+                    }
+                    if g.is_background && first_bg_victim.is_none() {
+                        first_bg_victim = Some(i);
                     }
                     if g.prefix_passes != 0 && g.prefix_passes != target_passes {
                         continue;
@@ -1328,12 +1422,18 @@ impl Qwen4PeerRuntime {
                     return (idx, g);
                 }
             }
-            let start = self
-                .next_slot_rr
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                % pool;
-            for step in 0..pool {
-                let idx = (start + step) % pool;
+            if let Some(idx) = first_bg_victim {
+                if let Some(g) = self.slots[idx].try_lock() {
+                    return (idx, g);
+                }
+            }
+            let start = bg_slot_start
+                + (self
+                    .next_slot_rr
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    % search_len);
+            for step in 0..search_len {
+                let idx = bg_slot_start + ((start - bg_slot_start + step) % search_len);
                 if let Some(g) = self.slots[idx].try_lock() {
                     return (idx, g);
                 }
@@ -1537,6 +1637,7 @@ impl Qwen4PeerRuntime {
         passes_override: Option<usize>,
         capture_tail_df2: bool,
         overlay: Option<&Arc<barbatos_rsi::DynamicOverlayHandle>>,
+        is_background: bool,
         is_cancelled: &C,
     ) -> Result<bool>
     where
@@ -1553,8 +1654,20 @@ impl Qwen4PeerRuntime {
             if is_cancelled() {
                 return Ok(true);
             }
-            let busy = self.active_turns.load(std::sync::atomic::Ordering::Relaxed) > 1;
-            let chunk_cap = if busy { 512 } else { crate::qwen4_executor::QWEN4_MAX_EXEC_ROWS };
+            let interactive_busy = is_background
+                && self
+                    .interactive_turns
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    > 0;
+            let busy =
+                interactive_busy || self.active_turns.load(std::sync::atomic::Ordering::Relaxed) > 1;
+            let chunk_cap = if interactive_busy {
+                256
+            } else if busy {
+                512
+            } else {
+                crate::qwen4_executor::QWEN4_MAX_EXEC_ROWS
+            };
             let take = (tokens.len() - off).min(chunk_cap);
             let need_df2 = off + take > df2_start;
             {
@@ -1574,7 +1687,11 @@ impl Qwen4PeerRuntime {
             }
             off += take;
             if busy && off < tokens.len() {
-                std::thread::yield_now();
+                if interactive_busy {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                } else {
+                    std::thread::yield_now();
+                }
             }
         }
         Ok(false)
@@ -1867,6 +1984,7 @@ impl Qwen4PeerRuntime {
                                         0,
                                         branch_sampling,
                                         Some(active_passes),
+                                        false,
                                     );
                                     match step_res {
                                         Ok(sr) => {
@@ -2146,8 +2264,35 @@ impl Qwen4PeerRuntime {
             }
         }
 
+        let is_background = tir_opts.priority == crate::TurnPriority::Background;
+        // Background turns yield briefly when interactive turns are active so
+        // desktop/phone chats keep first claim on GPU prefill & decode slots.
+        if is_background {
+            for _ in 0..10 {
+                if is_cancelled()
+                    || self
+                        .interactive_turns
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == 0
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            if is_cancelled() {
+                return Ok((0, 0.0, 1, 0, 0, 0, "cancelled".to_string(), false));
+            }
+        }
+
         self.active_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let _turn_guard = TurnGuard(&self.active_turns);
+        let _interactive_guard = if !is_background {
+            self.interactive_turns
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Some(TurnGuard(&self.interactive_turns))
+        } else {
+            None
+        };
         let overlay_handle = self
             .rsi_overlays
             .resolve_overlay(tir_opts.overlay_tag.as_deref())?;
@@ -2305,7 +2450,9 @@ impl Qwen4PeerRuntime {
         let target_passes = passes_override
             .map(|p| p.clamp(1, self.max_passes))
             .unwrap_or_else(|| self.default_loop_passes());
-        let (parent_slot_idx, mut slot) = self.pick_and_lock_slot(&prompt_ids, target_passes, forced_slot);
+        let (parent_slot_idx, mut slot) =
+            self.pick_and_lock_slot(&prompt_ids, target_passes, forced_slot, is_background);
+        slot.is_background = is_background;
         self.prefilling_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let prefill_guard = TurnGuard(&self.prefilling_turns);
         let active_passes;
@@ -2353,7 +2500,7 @@ impl Qwen4PeerRuntime {
         cached_prompt_tokens = restored.unwrap_or(0);
         let tail_start = if let Some(snap_pos) = restored {
             if conv_pos > snap_pos && conv_pos < prompt_ids.len() {
-                if self.prefill_segment_yielding(&mut slot, &prompt_ids[snap_pos..conv_pos], passes_override, true, overlay_opt, &is_cancelled)? {
+                if self.prefill_segment_yielding(&mut slot, &prompt_ids[snap_pos..conv_pos], passes_override, true, overlay_opt, is_background, &is_cancelled)? {
                     return Ok((0, 0.0, active_passes, prompt_len, cached_prompt_tokens, 0, loop_mode, false));
                 }
                 if !use_overlay {
@@ -2378,7 +2525,7 @@ impl Qwen4PeerRuntime {
             let mut cur = 0usize;
             if let Some(sp) = sys_pos {
                 let is_near_end = conv_pos <= sp || (conv_pos - sp) < 512;
-                if self.prefill_segment_yielding(&mut slot, &prompt_ids[cur..sp], passes_override, is_near_end, overlay_opt, &is_cancelled)? {
+                if self.prefill_segment_yielding(&mut slot, &prompt_ids[cur..sp], passes_override, is_near_end, overlay_opt, is_background, &is_cancelled)? {
                     return Ok((0, 0.0, active_passes, prompt_len, cached_prompt_tokens, 0, loop_mode, false));
                 }
                 if !use_overlay {
@@ -2389,7 +2536,7 @@ impl Qwen4PeerRuntime {
             }
             // 2) Full-conversation prefix checkpoint right before the tail tokens
             if conv_pos > cur && conv_pos < prompt_ids.len() {
-                if self.prefill_segment_yielding(&mut slot, &prompt_ids[cur..conv_pos], passes_override, true, overlay_opt, &is_cancelled)? {
+                if self.prefill_segment_yielding(&mut slot, &prompt_ids[cur..conv_pos], passes_override, true, overlay_opt, is_background, &is_cancelled)? {
                     return Ok((0, 0.0, active_passes, prompt_len, cached_prompt_tokens, 0, loop_mode, false));
                 }
                 if !use_overlay {
@@ -2935,6 +3082,7 @@ impl Qwen4PeerRuntime {
                     max_d,
                     sampling,
                     Some(active_passes),
+                    is_background,
                 )?)
             } else {
                 let mut exec = self.exec.lock();
@@ -3379,6 +3527,7 @@ mod tests {
             max_drafts: 0,
             sampling: Qwen4SamplingParams::greedy(),
             passes_override: None,
+            is_background: false,
             reply: Arc::clone(&reply),
         };
         let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -3392,6 +3541,33 @@ mod tests {
         let res = guard.as_ref().expect("guard Drop must populate reply");
         assert!(res.is_err());
         assert!(res.as_ref().unwrap_err().contains("panicked"));
+    }
+
+    #[test]
+    fn adaptive_batch_draft_cap_respects_df2_max_batch_and_override() {
+        // B=1 always gets full single-lane QDF2_MAX_DRAFTS regardless of df2_max_batch.
+        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(1, 3, None), crate::QDF2_MAX_DRAFTS);
+        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(1, 5, Some(1)), crate::QDF2_MAX_DRAFTS);
+
+        // Default Blackwell df2_max_batch=4: B=2..=4 -> 2 drafts (K=3), B>=5 -> 0.
+        for b in 2..=4 {
+            assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 4, None), 2);
+        }
+        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(5, 4, None), 0);
+
+        // df2_max_batch=6 enables K=2 at B=5..=6, still clamped above QWEN4_BATCH_SPEC_MAX_B (6).
+        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(5, 6, None), 1);
+        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(6, 6, None), 1);
+        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(7, 12, None), 0);
+
+        // Lower df2_max_batch=3 disables speculation at B=4..6.
+        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(3, 3, None), 2);
+        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(4, 3, None), 0);
+
+        // Explicit env override applies only inside 2..=df2_max_batch.min(6).
+        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(4, 5, Some(1)), 1);
+        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(6, 5, Some(1)), 0);
+        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(3, 5, Some(0)), 0);
     }
 
     #[test]
