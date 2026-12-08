@@ -4,6 +4,7 @@ pub mod coupling;
 pub mod dflash2;
 pub mod dual_motor;
 pub mod executor;
+pub mod qwen4;
 pub mod qwen4_dflash2;
 pub mod qwen4_executor;
 pub mod qwen4_loop_v4;

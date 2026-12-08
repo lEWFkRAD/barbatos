@@ -1,0 +1,332 @@
+//! Device scratch buffers, speculative verification snapshot buffers, and PLE row ID hashing.
+
+use anyhow::Result;
+use barbatos_cuda_sys::DeviceBuf;
+
+use crate::qwen4_dflash2::{QDF2_BLOCK, QDF2_MAX_DRAFTS};
+use crate::qwen4_weights::{Qwen4PleLayerWeights, Qwen4Weights};
+
+use super::sampling::{SampleTopKpParamsGpu, QWEN4_PENALTY_MAX_UNIQUE};
+use super::slot::QsaBatchSlotGpu;
+use super::{QWEN4_BATCH_SPEC_MAX_B, QWEN4_BATCH_SPEC_MAX_K, QWEN4_BATCH_SPEC_MAX_ROWS, QWEN4_MAX_BATCH_DECODE};
+
+pub(super) struct Qwen4Scratch {
+    pub(super) tok_ids: DeviceBuf,
+    pub(super) d_pos: DeviceBuf,   // [1] i32 device position for CUDA Graph single-token decode
+    pub(super) x_emb: DeviceBuf,   // [R, 2048]
+    pub(super) h_cur: DeviceBuf,   // [R, 8192]
+    pub(super) h_norm: DeviceBuf,  // [R, 8192]
+    pub(super) h_pass0: DeviceBuf, // [R, 8192] (saved at pass-0 exit of core)
+    pub(super) loop_anchor: DeviceBuf, // [R, 8192] (v4 prelude exit saved right before core_start)
+    pub(super) loop_s_prev: DeviceBuf, // [R, 8192] (v4 previous pass exit saved at core_end)
+    pub(super) loop_cat: DeviceBuf, // [R, 16384] (v4 WorkspaceEntry [ns, na] concat buffer)
+    pub(super) hc_z: DeviceBuf,    // [R, 256]
+    pub(super) hc_up: DeviceBuf,   // [R, 8192]
+    pub(super) hc_inj: DeviceBuf,  // [R, 4]
+    pub(super) branch_in: DeviceBuf, // [R, 2048]
+    pub(super) branch_out: DeviceBuf, // [R, 2048]
+    // GDN / QSA workspaces
+    pub(super) qkv_buf: DeviceBuf,       // [R, 8192] (also holds QSA q_proj [R, 8192])
+    pub(super) qkv_silu: DeviceBuf,      // [R, 8192]
+    pub(super) z_gate: DeviceBuf,        // [R, 4096] (also holds QSA gate [R, 4096])
+    pub(super) gdn_out: DeviceBuf,       // [R, 4096] (also holds QSA Q [R, 4096] / attn_out [R, 4096])
+    pub(super) gdn_alpha: DeviceBuf,     // [R, 32]
+    pub(super) gdn_beta: DeviceBuf,      // [R, 32]
+    pub(super) qsa_k: DeviceBuf,         // [R, 512]
+    pub(super) qsa_v: DeviceBuf,         // [R, 512]
+    pub(super) idx_q_in: DeviceBuf,      // [R, 512]
+    pub(super) idx_k_in: DeviceBuf,      // [R, 128]
+    pub(super) idx_q_out: DeviceBuf,     // [R, 512]
+    pub(super) qsa_split_buf: DeviceBuf, // 1 MiB FlashDecoding Split-KV + parallel sparse QSA indexer scratch
+    // PLE workspaces
+    pub(super) ple_emb: DeviceBuf,   // [R, 2048]
+    pub(super) ple_key: DeviceBuf,   // [R, 8192]
+    pub(super) ple_val: DeviceBuf,   // [R, 2048]
+    pub(super) ple_gated: DeviceBuf, // [R, 8192]
+    // MoE workspaces
+    pub(super) q8_act: DeviceBuf, // [R * (4096/32) * 48] pre-quantized Q8_1 activations for fast Q8_0 preq GEMV!
+    pub(super) router_logits: DeviceBuf, // [R, 256]
+    pub(super) exp_ids: DeviceBuf, // [R, 8]
+    pub(super) exp_weights: DeviceBuf, // [R, 8]
+    pub(super) moe_scratch_gu: DeviceBuf, // [R * 8 * 512]
+    pub(super) moe_scratch_aux: DeviceBuf, // 32 MiB aux for grouped/TC MoE
+    pub(super) shexp_h: DeviceBuf, // [R, 512]
+    pub(super) shexp_out: DeviceBuf, // [R, 2048]
+    pub(super) shexp_scalar: DeviceBuf, // [R, 1]
+    // Logits & Top-K
+    pub(super) logits: DeviceBuf,       // [1, 248320] F32
+    pub(super) topk_ids: DeviceBuf,     // [64] i32
+    pub(super) topk_probs: DeviceBuf,   // [64] f32
+    pub(super) topk_entropy: DeviceBuf, // [1] f32
+    pub(super) topk_margin: DeviceBuf,  // [1] f32
+    pub(super) loop_drift: DeviceBuf,   // [R * 4] f32 per-stream pass-0->pass-1 L2 drift telemetry
+    // Continuous-batching & GPU top-k/top-p sampling scratch (~16 MiB total, supports up to B=16 lanes)
+    pub(super) batch_gdn_ptrs: DeviceBuf, // [64 * QWEN4_MAX_BATCH_DECODE * 2] u64 (conv_ptrs + ssm_ptrs)
+    pub(super) batch_qsa_ptrs: DeviceBuf, // [32 * QWEN4_MAX_BATCH_DECODE] QsaBatchSlotGpu
+    pub(super) d_pos_batch: DeviceBuf, // [QWEN4_MAX_BATCH_DECODE] i32 per-lane dynamic KV positions for CUDA-Graphed batch steps!
+    pub(super) batch_logits: DeviceBuf, // [QWEN4_MAX_BATCH_DECODE, 248320] F32 (~15.9 MiB)
+    pub(super) sample_params_dev: DeviceBuf, // [24] SampleTopKpParamsGpu
+    pub(super) sample_out_ids: DeviceBuf, // [24] i32
+    pub(super) pen_descs_dev: DeviceBuf, // [max(24, B)] BarbatosLogitPenaltyDesc
+    pub(super) pen_ids_dev: DeviceBuf, // [B * QWEN4_PENALTY_MAX_UNIQUE] i32
+    pub(super) pen_counts_dev: DeviceBuf, // [B * QWEN4_PENALTY_MAX_UNIQUE] u16
+}
+
+impl Qwen4Scratch {
+    pub(super) fn alloc(max_rows: usize, n_vocab: usize) -> Result<Self> {
+        let r = max_rows;
+        Ok(Self {
+            tok_ids: DeviceBuf::alloc(r * 4)?,
+            d_pos: DeviceBuf::alloc(4)?,
+            x_emb: DeviceBuf::alloc(r * 2048 * 4)?,
+            h_cur: DeviceBuf::alloc(r * 8192 * 4)?,
+            h_norm: DeviceBuf::alloc(r * 8192 * 4)?,
+            h_pass0: DeviceBuf::alloc(r * 8192 * 4)?,
+            loop_anchor: DeviceBuf::alloc(r * 8192 * 4)?,
+            loop_s_prev: DeviceBuf::alloc(r * 8192 * 4)?,
+            loop_cat: DeviceBuf::alloc(r * 16384 * 4)?,
+            hc_z: DeviceBuf::alloc(r * 256 * 4)?,
+            hc_up: DeviceBuf::alloc(r * 8192 * 4)?,
+            hc_inj: DeviceBuf::alloc(r * 4 * 4)?,
+            branch_in: DeviceBuf::alloc(r * 2048 * 4)?,
+            branch_out: DeviceBuf::alloc(r * 2048 * 4)?,
+            qkv_buf: DeviceBuf::alloc(r * 8192 * 4)?,
+            qkv_silu: DeviceBuf::alloc(r * 8192 * 4)?,
+            z_gate: DeviceBuf::alloc(r * 4096 * 4)?,
+            gdn_out: DeviceBuf::alloc(r * 4096 * 4)?,
+            gdn_alpha: DeviceBuf::alloc(r * 32 * 4)?,
+            gdn_beta: DeviceBuf::alloc(r * 32 * 4)?,
+            qsa_k: DeviceBuf::alloc(r * 512 * 4)?,
+            qsa_v: DeviceBuf::alloc(r * 512 * 4)?,
+            idx_q_in: DeviceBuf::alloc(r * 512 * 4)?,
+            idx_k_in: DeviceBuf::alloc(r * 128 * 4)?,
+            idx_q_out: DeviceBuf::alloc(r * 512 * 4)?,
+            qsa_split_buf: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * 1536 * 1024)?,
+            ple_emb: DeviceBuf::alloc(r * 2048 * 4)?,
+            ple_key: DeviceBuf::alloc(r * 8192 * 4)?,
+            ple_val: DeviceBuf::alloc(r * 2048 * 4)?,
+            ple_gated: DeviceBuf::alloc(r * 8192 * 4)?,
+            q8_act: DeviceBuf::alloc(r * (8192 / 32) * 48)?,
+            router_logits: DeviceBuf::alloc(r * 256 * 4)?,
+            exp_ids: DeviceBuf::alloc(r * 8 * 4)?,
+            exp_weights: DeviceBuf::alloc(r * 8 * 4)?,
+            moe_scratch_gu: DeviceBuf::alloc(r * 8 * 512 * 4)?,
+            moe_scratch_aux: DeviceBuf::alloc(36 * 1024 * 1024)?,
+            shexp_h: DeviceBuf::alloc(r * 512 * 4)?,
+            shexp_out: DeviceBuf::alloc(r * 2048 * 4)?,
+            shexp_scalar: DeviceBuf::alloc(r * 4)?,
+            logits: DeviceBuf::alloc(n_vocab * 4)?,
+            topk_ids: DeviceBuf::alloc(64 * 4)?,
+            topk_probs: DeviceBuf::alloc(64 * 4)?,
+            topk_entropy: DeviceBuf::alloc(4)?,
+            topk_margin: DeviceBuf::alloc(4)?,
+            loop_drift: DeviceBuf::alloc(r * 4 * 4)?,
+            batch_gdn_ptrs: DeviceBuf::alloc(64 * QWEN4_MAX_BATCH_DECODE * 2 * 8)?,
+            batch_qsa_ptrs: DeviceBuf::alloc(
+                32 * QWEN4_MAX_BATCH_DECODE * std::mem::size_of::<QsaBatchSlotGpu>(),
+            )?,
+            d_pos_batch: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * 4)?,
+            batch_logits: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * n_vocab * 4)?,
+            sample_params_dev: DeviceBuf::alloc(
+                QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE)
+                    * std::mem::size_of::<SampleTopKpParamsGpu>(),
+            )?,
+            sample_out_ids: DeviceBuf::alloc(
+                QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE) * 4,
+            )?,
+            pen_descs_dev: DeviceBuf::alloc(
+                QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE)
+                    * std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>(),
+            )?,
+            pen_ids_dev: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * QWEN4_PENALTY_MAX_UNIQUE * 4)?,
+            pen_counts_dev: DeviceBuf::alloc(
+                QWEN4_MAX_BATCH_DECODE * QWEN4_PENALTY_MAX_UNIQUE * 2,
+            )?,
+        })
+    }
+}
+
+/// Compute exact Qwen4 PLE 16-head n-gram row indices matching `Qwen4MoeTextNGramEmbedding.forward`.
+pub fn compute_ple_row_ids(
+    tokens: &[u32],
+    prev_ctx: &mut [u32; 2],
+    eos_id: u32,
+    ple: &Qwen4PleLayerWeights,
+) -> Vec<u64> {
+    let n = tokens.len();
+    let mut hist = Vec::with_capacity(n + 2);
+    hist.push(prev_ctx[0]);
+    hist.push(prev_ctx[1]);
+    hist.extend_from_slice(tokens);
+
+    // Update prev_ctx for next call
+    if n >= 2 {
+        *prev_ctx = [tokens[n - 2], tokens[n - 1]];
+    } else if n == 1 {
+        *prev_ctx = [prev_ctx[1], tokens[0]];
+    }
+
+    // Track segment_start (inclusive) after every `eos_id`
+    let total = hist.len();
+    let mut seg_start = vec![0usize; total];
+    let mut last_eos: isize = -1;
+    for i in 0..total {
+        seg_start[i] = (last_eos + 1) as usize;
+        if hist[i] == eos_id {
+            last_eos = i as isize;
+        }
+    }
+
+    let m0 = ple.multipliers[0];
+    let m1 = ple.multipliers[1];
+    let m2 = ple.multipliers[2];
+
+    let mut row_ids = Vec::with_capacity(n * 16);
+    for i in 2..total {
+        let pos_in_seg = i.saturating_sub(seg_start[i]);
+        let s0 = hist[i] as i64;
+        let s1 = if pos_in_seg >= 1 { hist[i - 1] } else { eos_id } as i64;
+        let s2 = if pos_in_seg >= 2 { hist[i - 2] } else { eos_id } as i64;
+
+        let h2 = s0.wrapping_mul(m0) ^ s1.wrapping_mul(m1);
+        let h3 = h2 ^ s2.wrapping_mul(m2);
+
+        for head in 0..8 {
+            let v = ple.vocab_sizes[head];
+            let r = h2.rem_euclid(v) + ple.offsets[head];
+            row_ids.push(r as u64);
+        }
+        for head in 8..16 {
+            let v = ple.vocab_sizes[head];
+            let r = h3.rem_euclid(v) + ple.offsets[head];
+            row_ids.push(r as u64);
+        }
+    }
+    row_ids
+}
+
+/// Lazily allocated compact zero-snapshot log & batched-verify scratch for Qwen4 DFlash2 (~164 MiB vs ~800 MiB!).
+pub(super) struct Qwen4SpecSnapBuf {
+    /// Pre-step S_0 backup `[n_lin, 32, 128, 128]` F32 (108 MiB) for exact mid-block TIR double-rollback safety
+    pub(super) gdn_ssm_base: DeviceBuf,
+    /// Compact pre-normalized verify log `[n_lin, QDF2_BLOCK, log_row_elems]` F32 (~10.2 MiB vs 756 MiB ssm_snaps!)
+    pub(super) gdn_log_all: DeviceBuf,
+    /// Contiguous per-visit conv snapshots `[n_lin, QDF2_MAX_DRAFTS, 8192, 3]` F32 (~36 MiB) for 1-launch GPU rollback!
+    pub(super) gdn_conv_snaps_all: DeviceBuf,
+    /// Number of linear visits allocated
+    pub(super) n_lin_alloc: usize,
+    /// Elements per row in `gdn_log_all`: `(num_k_heads + num_v_heads) * 128 + 2 * num_v_heads`
+    pub(super) log_row_elems: usize,
+    /// Elements per step in `gdn_conv_snaps_all`: `conv_dim * 3`
+    pub(super) conv_step_elems: usize,
+    /// `[QDF2_MAX_DRAFTS, 8192, 9]` F32 (~2 MiB)
+    pub(super) ple_conv_snaps: DeviceBuf,
+    /// `[QDF2_BLOCK, n_vocab]` F32 (~7.95 MiB)
+    pub(super) verify_logits: DeviceBuf,
+    /// `[QDF2_BLOCK]` i32 (32 B)
+    pub(super) verify_argmax: DeviceBuf,
+}
+
+/// Compact multi-lane Batched DFlash2 scratch (`B <= 6, K <= 4 -> 24 rows`, ~95.5 MiB total VRAM!).
+pub(super) struct Qwen4BatchSpecBuf {
+    /// `[n_lin, MAX_B * MAX_K, log_row_elems]` F32 (~17.1 MiB at n_lin=30)
+    pub(super) gdn_log_all: DeviceBuf,
+    /// `[n_lin, MAX_B, MAX_K - 1, conv_step_elems]` F32 (~50.6 MiB at n_lin=30)
+    pub(super) gdn_conv_snaps_all: DeviceBuf,
+    /// `[MAX_B, MAX_K - 1, 8192, 9]` F32 (~5.1 MiB)
+    pub(super) ple_conv_snaps: DeviceBuf,
+    /// `[MAX_B * MAX_K, n_vocab]` F32 (~22.7 MiB)
+    pub(super) verify_logits: DeviceBuf,
+    /// `[MAX_B * MAX_K]` i32 (96 B)
+    pub(super) verify_argmax: DeviceBuf,
+    /// `[MAX_B]` i32 per-lane accepted token counts for 2-launch GPU commit/rollback
+    pub(super) keep_lens_dev: DeviceBuf,
+    pub(super) n_lin_alloc: usize,
+    pub(super) log_row_elems: usize,
+    pub(super) conv_step_elems: usize,
+}
+
+impl Qwen4BatchSpecBuf {
+    pub(super) fn alloc(w: &Qwen4Weights, max_passes: usize) -> Result<Self> {
+        let g = &w.geometry;
+        let max_passes = max_passes.clamp(1, 3);
+        let (_, base_lin, _) = barbatos_loader::Qwen4ModelGeometry::build_visits(
+            g.n_layers,
+            g.loop_start,
+            g.loop_end,
+            max_passes,
+            &g.full_pattern,
+        );
+        let n_lin = if max_passes <= 1 {
+            base_lin
+        } else {
+            base_lin.max(g.num_linear_visits).max(54)
+        };
+        let log_row_elems =
+            (g.ssm_key_heads + g.ssm_val_heads) * g.ssm_head_dim + 2 * g.ssm_val_heads;
+        let conv_dim = (g.ssm_key_heads * 2 + g.ssm_val_heads) * g.ssm_head_dim;
+        let conv_step_elems = conv_dim * (g.ssm_conv_kernel - 1);
+        let gdn_log_all = DeviceBuf::alloc(n_lin * QWEN4_BATCH_SPEC_MAX_ROWS * log_row_elems * 4)?;
+        let gdn_conv_snaps_all = DeviceBuf::alloc(
+            n_lin * QWEN4_BATCH_SPEC_MAX_B * (QWEN4_BATCH_SPEC_MAX_K - 1) * conv_step_elems * 4,
+        )?;
+        let ple_conv_snaps = DeviceBuf::alloc(
+            QWEN4_BATCH_SPEC_MAX_B * (QWEN4_BATCH_SPEC_MAX_K - 1) * g.hc_count * g.n_embd * 9 * 4,
+        )?;
+        let verify_logits = DeviceBuf::alloc(QWEN4_BATCH_SPEC_MAX_ROWS * g.n_vocab * 4)?;
+        let verify_argmax = DeviceBuf::alloc(QWEN4_BATCH_SPEC_MAX_ROWS * 4)?;
+        let keep_lens_dev = DeviceBuf::alloc(QWEN4_BATCH_SPEC_MAX_B * 4)?;
+        Ok(Self {
+            gdn_log_all,
+            gdn_conv_snaps_all,
+            ple_conv_snaps,
+            verify_logits,
+            verify_argmax,
+            keep_lens_dev,
+            n_lin_alloc: n_lin,
+            log_row_elems,
+            conv_step_elems,
+        })
+    }
+}
+
+impl Qwen4SpecSnapBuf {
+    pub(super) fn alloc(w: &Qwen4Weights, max_passes: usize) -> Result<Self> {
+        let g = &w.geometry;
+        let max_passes = max_passes.clamp(1, 3);
+        let (_, base_lin, _) = barbatos_loader::Qwen4ModelGeometry::build_visits(
+            g.n_layers,
+            g.loop_start,
+            g.loop_end,
+            max_passes,
+            &g.full_pattern,
+        );
+        let n_lin = if max_passes <= 1 {
+            base_lin
+        } else {
+            base_lin.max(g.num_linear_visits).max(54)
+        };
+        let ssm_step_bytes = g.ssm_val_heads * g.ssm_head_dim * g.ssm_head_dim * 4;
+        let log_row_elems =
+            (g.ssm_key_heads + g.ssm_val_heads) * g.ssm_head_dim + 2 * g.ssm_val_heads;
+        let conv_dim = (g.ssm_key_heads * 2 + g.ssm_val_heads) * g.ssm_head_dim;
+        let conv_step_elems = conv_dim * (g.ssm_conv_kernel - 1);
+        let gdn_ssm_base = DeviceBuf::alloc(n_lin * ssm_step_bytes)?;
+        let gdn_log_all = DeviceBuf::alloc(n_lin * QDF2_BLOCK * log_row_elems * 4)?;
+        let gdn_conv_snaps_all = DeviceBuf::alloc(n_lin * QDF2_MAX_DRAFTS * conv_step_elems * 4)?;
+        let ple_conv_snaps = DeviceBuf::alloc(QDF2_MAX_DRAFTS * g.hc_count * g.n_embd * 9 * 4)?;
+        let verify_logits = DeviceBuf::alloc(QDF2_BLOCK * g.n_vocab * 4)?;
+        let verify_argmax = DeviceBuf::alloc(QDF2_BLOCK * 4)?;
+        Ok(Self {
+            gdn_ssm_base,
+            gdn_log_all,
+            gdn_conv_snaps_all,
+            n_lin_alloc: n_lin,
+            log_row_elems,
+            conv_step_elems,
+            ple_conv_snaps,
+            verify_logits,
+            verify_argmax,
+        })
+    }
+}
