@@ -24,6 +24,10 @@ pub const DEFAULT_WORKER_TIMEOUT: Duration = Duration::from_millis(2500);
 /// Default maximum pooled concurrent Unix-socket connections to `tir_worker.py`.
 pub const DEFAULT_WORKER_POOL_SIZE: usize = 8;
 
+/// Default maximum idle lifetime for a pooled Unix socket before proactively re-dialing.
+/// Kept safely below `tir_worker.py`'s 5.0s per-connection socket timeout (`conn.settimeout(5.0)`).
+pub const DEFAULT_WORKER_IDLE_TTL: Duration = Duration::from_secs(3);
+
 /// Default maximum response output bytes returned to the model after redaction.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32_768;
 
@@ -44,6 +48,8 @@ pub struct TirWorkerConfig {
     pub require_strict_socket_permissions: bool,
     /// Maximum concurrent Unix-socket connections in the worker pool (for parallel TIR batches).
     pub max_pool_size: usize,
+    /// Maximum idle time a pooled socket is reused before proactively dialing a fresh connection.
+    pub idle_ttl: Duration,
 }
 
 impl TirWorkerConfig {
@@ -56,6 +62,7 @@ impl TirWorkerConfig {
             redact_output: true,
             require_strict_socket_permissions: false,
             max_pool_size: DEFAULT_WORKER_POOL_SIZE,
+            idle_ttl: DEFAULT_WORKER_IDLE_TTL,
         }
     }
 
@@ -83,6 +90,11 @@ impl TirWorkerConfig {
         self.max_pool_size = max_pool_size.max(1);
         self
     }
+
+    pub fn with_idle_ttl(mut self, idle_ttl: Duration) -> Self {
+        self.idle_ttl = idle_ttl;
+        self
+    }
 }
 
 /// Structured response from a `TirWorkerClient` RPC call.
@@ -108,8 +120,8 @@ struct WireResponse {
 
 struct PooledConn {
     reader: BufReader<UnixStream>,
-    #[allow(dead_code)]
     generation: u64,
+    last_used: Instant,
 }
 
 /// Async pooled Unix-domain-socket client for talking to the `0600` Tier-1 `tir_worker` daemon.
@@ -345,20 +357,45 @@ impl TirWorkerClient {
         let mut last_err: Option<anyhow::Error> = None;
 
         for attempt in 0..max_attempts {
-            let mut conn = {
-                let mut idle = self.idle.lock().await;
-                idle.pop()
-            };
-            if conn.is_none() {
+            // Only reuse a warm pooled socket on the initial attempt and only if it is younger
+            // than `idle_ttl` (preventing broken-pipe errors against `tir_worker.py`'s 5s timeout).
+            // Retries (`attempt > 0`) ALWAYS dial a fresh socket rather than popping another
+            // potentially dead socket from `idle`.
+            let (mut active, was_reused) = if attempt == 0 && !self.config.idle_ttl.is_zero() {
+                let reused = {
+                    let mut idle = self.idle.lock().await;
+                    let ttl = self.config.idle_ttl;
+                    idle.retain(|c| c.last_used.elapsed() < ttl);
+                    idle.pop()
+                };
+                if let Some(conn) = reused {
+                    (conn, true)
+                } else {
+                    let stream = self.connect().await?;
+                    let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
+                    (
+                        PooledConn {
+                            reader: BufReader::new(stream),
+                            generation: gen,
+                            last_used: Instant::now(),
+                        },
+                        false,
+                    )
+                }
+            } else {
                 let stream = self.connect().await?;
                 let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
-                conn = Some(PooledConn {
-                    reader: BufReader::new(stream),
-                    generation: gen,
-                });
-            }
+                (
+                    PooledConn {
+                        reader: BufReader::new(stream),
+                        generation: gen,
+                        last_used: Instant::now(),
+                    },
+                    false,
+                )
+            };
 
-            let mut active = conn.expect("connection initialized");
+            let active_gen = active.generation;
             match send_and_read_line(
                 &mut active.reader,
                 payload,
@@ -367,6 +404,7 @@ impl TirWorkerClient {
             .await
             {
                 Ok(line) => {
+                    active.last_used = Instant::now();
                     let mut idle = self.idle.lock().await;
                     if idle.len() < self.config.max_pool_size.max(1) {
                         idle.push(active);
@@ -379,8 +417,15 @@ impl TirWorkerClient {
                     ));
                 }
                 Err(WireIoError::Io(e)) => {
+                    if was_reused {
+                        // A reused pooled socket died; purge any equal-or-older idle sockets so
+                        // concurrent siblings don't hit the same closed batch.
+                        let mut idle = self.idle.lock().await;
+                        idle.retain(|c| c.generation > active_gen);
+                    }
                     tracing::debug!(
                         attempt,
+                        was_reused,
                         error = %e,
                         socket = %self.config.socket_path.display(),
                         "TIR worker socket I/O error; resetting connection"
@@ -488,4 +533,88 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn stale_pooled_sockets_retry_with_fresh_dial_and_respect_idle_ttl() {
+        let sock = std::env::temp_dir().join(format!(
+            "barbatos-tir-pool-stale-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // Mock server that closes every connection immediately after answering ONE request
+        // (simulating `tir_worker.py`'s idle socket timeout leaving dead sockets in the pool).
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let resp = r#"{"ok":true,"output":"fresh-ok","ms":0.1}"#.to_string() + "\n";
+                        let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+                        let _ = reader.get_mut().flush().await;
+                    }
+                    // Drop stream immediately so the client's pooled socket becomes dead!
+                });
+            }
+        });
+
+        let client = Arc::new(TirWorkerClient::new(
+            TirWorkerConfig::new(&sock)
+                .with_max_pool_size(4)
+                .with_idle_ttl(Duration::from_millis(60)),
+        ));
+
+        // Wave 1: fill pool with 4 sockets that the mock server immediately closes after 1 reply.
+        let mut set1 = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let c = Arc::clone(&client);
+            set1.spawn(async move { c.call("fs_inspect", json!({"op": "stat"})).await });
+        }
+        while let Some(res) = set1.join_next().await {
+            let r = res.unwrap().unwrap();
+            assert!(r.ok && r.output == "fresh-ok");
+        }
+        // Small pause so server closes all 4 connections while still within idle_ttl.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Wave 2 (within idle_ttl): all 4 popped pooled sockets are dead, yet retry MUST dial
+        // fresh sockets rather than popping another dead socket from `idle` -> 4/4 succeed!
+        let mut set2 = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let c = Arc::clone(&client);
+            set2.spawn(async move { c.call("fs_inspect", json!({"op": "stat"})).await });
+        }
+        while let Some(res) = set2.join_next().await {
+            let r = res.unwrap().expect("stale pool retry must succeed with fresh dial");
+            assert!(r.ok && r.output == "fresh-ok");
+        }
+
+        // Wave 3 (past idle_ttl): even a non-retrying mutating method (`sandbox_patch`) must
+        // proactively skip expired idle sockets and dial a fresh connection without EPIPE!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut_res = client
+            .call("sandbox_patch", json!({"patch": ""}))
+            .await
+            .expect("mutating call past idle_ttl must proactively dial fresh socket");
+        assert!(mut_res.ok && mut_res.output == "fresh-ok");
+
+        srv.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
 }
