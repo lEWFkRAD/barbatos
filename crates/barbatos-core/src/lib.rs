@@ -29,6 +29,7 @@ pub use qwen4_dflash2::{
     Qwen4Dflash2Config, Qwen4Dflash2Runtime, Qwen4Dflash2SlotState, Qwen4Dflash2Weights,
     Qwen4TapMode, QDF2_BLOCK, QDF2_MAX_DRAFTS,
 };
+pub use qwen4::{Qwen4TokenLogprob, Qwen4TopLogprob};
 pub use qwen4_executor::{
     compute_ple_row_ids, Qwen4DraftBackend, Qwen4Drafter, Qwen4Executor, Qwen4LoopConfig,
     Qwen4SamplingParams, Qwen4SlotStateGpu, Qwen4SpecSlotState, Qwen4SpecStepResult, SpecMethod,

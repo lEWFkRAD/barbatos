@@ -1560,6 +1560,10 @@ struct ChatCompletionReq {
     reasoning_budget_tokens: Option<usize>,
     #[serde(default, alias = "passes")]
     loop_passes: Option<usize>,
+    #[serde(default)]
+    logprobs: Option<bool>,
+    #[serde(default)]
+    top_logprobs: Option<usize>,
 }
 
 fn validate_chat_request(req: &ChatCompletionReq) -> std::result::Result<(), (&'static str, String)> {
@@ -1627,6 +1631,14 @@ fn validate_chat_request(req: &ChatCompletionReq) -> std::result::Result<(), (&'
             ));
         }
     }
+    if let Some(k) = req.top_logprobs {
+        if k > 64 {
+            return Err((
+                "invalid_top_logprobs",
+                "top_logprobs must be between 0 and 64".to_string(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1663,6 +1675,9 @@ async fn chat_completions(
     };
 
     let is_stream = req.stream.unwrap_or(false);
+    let want_logprobs = req.logprobs.unwrap_or(false)
+        || (req.top_logprobs.is_some() && req.logprobs != Some(false));
+    let top_logprobs_n = req.top_logprobs.unwrap_or(0).min(64);
     let include_usage = req
         .stream_options
         .as_ref()
@@ -1857,6 +1872,8 @@ async fn chat_completions(
                 stop_sequences,
                 overlay_tag: turn_req.overlay_tag.clone(),
                 priority: turn_req.priority,
+                logprobs: want_logprobs,
+                top_logprobs: top_logprobs_n,
             };
             tokio::spawn(async move {
                 if tx.is_closed() {
@@ -1864,12 +1881,13 @@ async fn chat_completions(
                 }
                 let tx_stream = tx.clone();
                 let tx_tc = tx.clone();
+                let tx_lp = tx.clone();
                 let tx_cancel = tx.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     if tx_cancel.is_closed() {
                         return Ok((0usize, 0.0f64, 0usize, 0usize, 0usize, 0usize, String::new(), false));
                     }
-                    peer.generate_chat_with_tools_tir_sampled_cancellable_sync(
+                    peer.generate_chat_with_tools_tir_sampled_logprobs_cancellable_sync(
                         &msgs,
                         &tools,
                         max_tok,
@@ -1902,6 +1920,14 @@ async fn chat_completions(
                                     "arguments": args_json,
                                 }
                             })));
+                        },
+                        |lp| {
+                            if tx_lp.is_closed() {
+                                return;
+                            }
+                            if let Ok(v) = serde_json::to_value(lp) {
+                                let _ = tx_lp.send(EngineEvent::TokenLogprob(v));
+                            }
                         },
                         || tx_cancel.is_closed(),
                     )
@@ -2003,6 +2029,7 @@ async fn chat_completions(
         let mut reasoning = String::new();
         let mut content = String::new();
         let mut tool_calls: Vec<Value> = Vec::new();
+        let mut token_logprobs: Vec<Value> = Vec::new();
         let mut finish_reason = "stop".to_string();
         let mut usage = json!({});
         while let Some(ev) = rx.recv().await {
@@ -2010,6 +2037,7 @@ async fn chat_completions(
                 EngineEvent::ReasoningDelta(s) => reasoning.push_str(&s),
                 EngineEvent::ContentDelta(s) => content.push_str(&s),
                 EngineEvent::ToolCall(tc) => tool_calls.push(tc),
+                EngineEvent::TokenLogprob(lp) => token_logprobs.push(lp),
                 EngineEvent::Usage {
                     prompt_tokens,
                     completion_tokens,
@@ -2057,16 +2085,20 @@ async fn chat_completions(
         if !tool_calls.is_empty() {
             msg["tool_calls"] = json!(tool_calls);
         }
+        let mut choice0 = json!({
+            "index": 0,
+            "message": msg,
+            "finish_reason": finish_reason,
+        });
+        if want_logprobs {
+            choice0["logprobs"] = json!({ "content": token_logprobs });
+        }
         let resp = Json(json!({
             "id": req_id,
             "object": "chat.completion",
             "created": created,
             "model": model_id,
-            "choices": [{
-                "index": 0,
-                "message": msg,
-                "finish_reason": finish_reason,
-            }],
+            "choices": [choice0],
             "usage": usage,
         }))
         .into_response();
@@ -2196,6 +2228,21 @@ fn build_sse_stream(
                                     "choices": [{
                                         "index": 0,
                                         "delta": delta,
+                                        "finish_reason": Value::Null
+                                    }]
+                                });
+                                return Some((Ok(Event::default().data(payload.to_string())), st));
+                            }
+                            EngineEvent::TokenLogprob(lp) => {
+                                let payload = json!({
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_id,
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {},
+                                        "logprobs": { "content": [lp] },
                                         "finish_reason": Value::Null
                                     }]
                                 });
@@ -2662,5 +2709,53 @@ mod tests {
         assert_eq!(resolve_max_tokens(Some(8192)), 8192);
         assert_eq!(resolve_max_tokens(Some(999_999)), MAX_COMPLETION_TOKENS_LIMIT);
         assert_eq!(MAX_CHAT_BODY_BYTES, 32 * 1024 * 1024);
+    }
+
+    #[test]
+    fn validates_logprobs_and_top_logprobs_bounds() {
+        let ok_req: ChatCompletionReq = serde_json::from_value(json!({
+            "model": "qwen4-35b-a3b",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "logprobs": true,
+            "top_logprobs": 20
+        }))
+        .unwrap();
+        assert!(validate_chat_request(&ok_req).is_ok());
+
+        let bad_req: ChatCompletionReq = serde_json::from_value(json!({
+            "model": "qwen4-35b-a3b",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "logprobs": true,
+            "top_logprobs": 65
+        }))
+        .unwrap();
+        let err = validate_chat_request(&bad_req).unwrap_err();
+        assert_eq!(err.0, "invalid_top_logprobs");
+    }
+
+    #[tokio::test]
+    async fn sse_emits_token_logprob_chunks() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(EngineEvent::ContentDelta("B".to_string())).unwrap();
+        tx.send(EngineEvent::TokenLogprob(json!({
+            "token": "B",
+            "logprob": -0.1,
+            "bytes": [66],
+            "top_logprobs": [{ "token": "B", "logprob": -0.1, "bytes": [66] }],
+            "entropy": 0.25,
+            "margin": 0.8
+        })))
+        .unwrap();
+        tx.send(EngineEvent::Done {
+            finish_reason: "stop".to_string(),
+        })
+        .unwrap();
+        drop(tx);
+
+        let frames = collect_sse_data_frames_opts(rx, false).await;
+        assert_eq!(frames.len(), 4);
+        let lp_frame: Value = serde_json::from_str(&frames[1]).unwrap();
+        assert_eq!(lp_frame["choices"][0]["logprobs"]["content"][0]["token"], "B");
+        assert_eq!(lp_frame["choices"][0]["logprobs"]["content"][0]["bytes"], json!([66]));
     }
 }
