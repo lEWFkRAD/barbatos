@@ -940,8 +940,14 @@ impl Qwen4PeerRuntime {
         let target_passes = passes_override
             .map(|p| p.clamp(1, self.max_passes))
             .unwrap_or_else(|| self.default_loop_passes());
+        let pick_prefix_ids: &[u32] = if vision_embeddings.is_some() {
+            let lim = self.vision_text_prefix_limit(&prompt_ids);
+            &prompt_ids[..lim]
+        } else {
+            &prompt_ids
+        };
         let (parent_slot_idx, mut slot) =
-            self.pick_and_lock_slot(&prompt_ids, target_passes, forced_slot, is_background);
+            self.pick_and_lock_slot(pick_prefix_ids, target_passes, forced_slot, is_background);
         slot.is_background = is_background;
         Ok(Ok(PreparedTurn {
             parent_slot_idx,
@@ -967,6 +973,19 @@ impl Qwen4PeerRuntime {
         }))
     }
 
+    /// Exclusive end index of the text-only prefix strictly before the first
+    /// `<|vision_start|>` or `<|image_pad|>` token. Safe upper bound for
+    /// restoring/saving KV prefix snapshots on vision turns without ever
+    /// caching or leaking image-dependent KV states.
+    fn vision_text_prefix_limit(&self, prompt_ids: &[u32]) -> usize {
+        let vs_id = self.tokenizer.special_token_id("<|vision_start|>");
+        let img_id = self.image_token_id;
+        prompt_ids
+            .iter()
+            .position(|&id| vs_id == Some(id) || img_id == Some(id))
+            .unwrap_or(0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prefill_turn<C: Fn() -> bool>(
         &self,
@@ -984,18 +1003,18 @@ impl Qwen4PeerRuntime {
         self.prefilling_turns
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let prefill_guard = TurnGuard(&self.prefilling_turns);
-        // Phase 6: vision turns prefill through the splice path and
-        // never touch the prefix-snapshot machinery. Snapshots are
-        // keyed by token ids, and two different images produce the
-        // SAME token stream (vision_start + image_pad x N + vision_end),
-        // so a restored snapshot could silently serve another image's
-        // KV. Vision turns always reset and prefill in full.
+        // Vision turns safely share text-only prefix KV snapshots (e.g. the
+        // 13K-token system prompt) strictly BEFORE the first `<|vision_start|>`
+        // or `<|image_pad|>` token. No image token ever enters a snapshot, so
+        // cross-image KV leakage is impossible and VisionChunkCursor still
+        // starts at row 0 for every image in `prompt_ids[text_prefix_limit..]`.
+        let text_prefix_limit = if vision.is_some() {
+            self.vision_text_prefix_limit(prompt_ids)
+        } else {
+            prompt_ids.len()
+        };
         let mut vision_cursor = match vision {
-            Some(v) => {
-                let exec = self.exec.lock();
-                let id = exec.weights.geometry.image_token_id.map(|i| i as u32);
-                Some(VisionChunkCursor::new(v, id))
-            }
+            Some(v) => Some(VisionChunkCursor::new(v, self.image_token_id)),
             None => None,
         };
         // Rolling 4-token-aligned conversation checkpoint anchored at the last `<|im_end|>`
@@ -1026,10 +1045,14 @@ impl Qwen4PeerRuntime {
             } else {
                 "qwen4-base-t1".to_string()
             };
-            let r = if use_overlay || vision.is_some() {
+            let r = if use_overlay || text_prefix_limit == 0 {
                 None
             } else {
-                slot.try_restore_prefix_snap(prompt_ids, active_passes, &exec.stream)?
+                slot.try_restore_prefix_snap(
+                    &prompt_ids[..text_prefix_limit],
+                    active_passes,
+                    &exec.stream,
+                )?
             };
             if r.is_none() {
                 slot.reset(&exec.stream)?;
@@ -1056,7 +1079,7 @@ impl Qwen4PeerRuntime {
                         loop_mode,
                     });
                 }
-                if !use_overlay && vision.is_none() {
+                if !use_overlay && conv_pos <= text_prefix_limit {
                     let exec = self.exec.lock();
                     slot.save_conv_snap(&prompt_ids[..conv_pos], active_passes, &exec.stream)?;
                 }
@@ -1094,7 +1117,7 @@ impl Qwen4PeerRuntime {
                         loop_mode,
                     });
                 }
-                if !use_overlay && vision.is_none() {
+                if !use_overlay && sp <= text_prefix_limit {
                     let exec = self.exec.lock();
                     slot.save_prefix_snap(&prompt_ids[..sp], active_passes, &exec.stream)?;
                 }
@@ -1118,7 +1141,7 @@ impl Qwen4PeerRuntime {
                         loop_mode,
                     });
                 }
-                if !use_overlay && vision.is_none() {
+                if !use_overlay && conv_pos <= text_prefix_limit {
                     let exec = self.exec.lock();
                     slot.save_conv_snap(&prompt_ids[..conv_pos], active_passes, &exec.stream)?;
                 }
@@ -1176,8 +1199,8 @@ impl Qwen4PeerRuntime {
                     })
             };
             let (first_tok, first_topk) = first_tok_res?;
-            if !use_overlay && vision.is_none() {
-                slot.prefix_tokens = prompt_ids.to_vec();
+            if !use_overlay && text_prefix_limit > 0 {
+                slot.prefix_tokens = prompt_ids[..text_prefix_limit].to_vec();
                 slot.prefix_passes = active_passes;
             }
             exec.loop_cfg.passes = orig_passes;
