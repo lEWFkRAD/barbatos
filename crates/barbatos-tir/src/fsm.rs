@@ -251,6 +251,7 @@ pub struct TirSessionConfig {
     pub max_folds: usize,
     pub max_fork_tasks: usize,
     pub max_fork_tokens: usize,
+    pub fork_enabled: bool,
     pub fork_depth: usize,
     /// Inter-motor call depth (0 = external driver; >=1 = callee inside bipartite depth-1 DAG -> blocks nested peer calls!).
     pub call_depth: u8,
@@ -283,6 +284,7 @@ impl Default for TirSessionConfig {
             max_folds: 2,
             max_fork_tasks: 6,
             max_fork_tokens: default_max_fork_tokens(),
+            fork_enabled: true,
             fork_depth: 0,
             call_depth: 0,
             max_tir_calls: 24,
@@ -303,7 +305,7 @@ impl TirSessionConfig {
     }
 
     pub fn fork_allowed(&self) -> bool {
-        self.kernel_enabled() && self.fork_depth < 1
+        self.kernel_enabled() && self.fork_enabled && self.fork_depth < 1
     }
 }
 
@@ -1022,6 +1024,12 @@ impl TirSessionFsm {
                 }
             }
             if name == "fork_think" {
+                if !self.config.fork_enabled {
+                    return TirDispatchDecision::RefusedTier1 {
+                        tool_name: call.name.clone(),
+                        reason: "fork_think is currently disabled on this model; reason directly or use parallel read-only tools (fs_inspect, read_file, sys_probe)".to_string(),
+                    };
+                }
                 if !self.config.fork_allowed() {
                     return TirDispatchDecision::RefusedTier1 {
                         tool_name: call.name.clone(),
