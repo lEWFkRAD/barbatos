@@ -25,20 +25,41 @@
     },
     "provenance": {
       "type": "object",
-      "required": ["status", "source", "recorded_at"],
+      "required": [
+        "status",
+        "source",
+        "recorded_at"
+      ],
       "properties": {
         "status": {
           "type": "string",
-          "enum": ["verified_physical", "verified_community", "estimated_prior"],
+          "enum": [
+            "verified_physical",
+            "verified_community",
+            "estimated_prior"
+          ],
           "description": "Never mix estimated priors with physically verified receipts."
         },
         "source": {
           "type": "string",
           "description": "Origin machine/campaign/issue ref (e.g. onyx-linux:barbatos-2026-12-05, fenrir:MOD-5, turbofit-ladder)"
         },
-        "engine_commit": { "type": ["string", "null"] },
-        "recorded_at": { "type": "string", "format": "date-time" },
-        "profile_sha256": { "type": ["string", "null"] }
+        "engine_commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recorded_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "profile_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     },
     "hardware_fingerprint": {
@@ -54,95 +75,387 @@
         "bandwidth_gbps"
       ],
       "properties": {
-        "vendor": { "type": "string", "enum": ["nvidia", "apple", "amd", "intel", "cpu"] },
-        "backend": { "type": "string", "enum": ["barbatos-cuda", "barbatos-metal", "llama-cpp-cuda", "llama-cpp-metal", "llama-cpp-rocm", "llama-cpp-vulkan", "cpu"] },
+        "vendor": {
+          "type": "string",
+          "enum": [
+            "nvidia",
+            "apple",
+            "amd",
+            "intel",
+            "cpu"
+          ]
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "barbatos-cuda",
+            "barbatos-metal",
+            "llama-cpp-cuda",
+            "llama-cpp-metal",
+            "llama-cpp-rocm",
+            "llama-cpp-vulkan",
+            "cpu"
+          ]
+        },
         "arch_tag": {
           "type": "string",
           "description": "Normalized compute arch: sm_80, sm_86, sm_89, sm_90, sm_120, sm_121, apple_m3, apple_m4, apple_m5, rdna4, cpu"
         },
-        "gpu_model": { "type": "string" },
-        "gpu_count": { "type": "integer", "minimum": 1 },
-        "mem_class": { "type": "string", "enum": ["dedicated", "unified", "cpu"] },
-        "vram_gib": { "type": "number", "minimum": 0 },
-        "bandwidth_gbps": { "type": "number", "minimum": 1 },
-        "interconnect": { "type": "string", "enum": ["single", "pcie3", "pcie4", "pcie5", "nvlink", "unified_fabric"] },
-        "host_ram_gib": { "type": ["number", "null"] },
-        "driver_min": { "type": ["string", "null"] },
-        "cuda_min": { "type": ["string", "null"] },
+        "gpu_model": {
+          "type": "string"
+        },
+        "gpu_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "mem_class": {
+          "type": "string",
+          "enum": [
+            "dedicated",
+            "unified",
+            "cpu"
+          ]
+        },
+        "vram_gib": {
+          "type": "number",
+          "minimum": 0
+        },
+        "bandwidth_gbps": {
+          "type": "number",
+          "minimum": 1
+        },
+        "interconnect": {
+          "type": "string",
+          "enum": [
+            "single",
+            "pcie3",
+            "pcie4",
+            "pcie5",
+            "nvlink",
+            "unified_fabric"
+          ]
+        },
+        "host_ram_gib": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "driver_min": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cuda_min": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "native_dtypes": {
           "type": "array",
-          "items": { "type": "string", "enum": ["fp16", "bf16", "tf32", "int8", "fp8", "nvfp4", "mxfp4"] }
+          "items": {
+            "type": "string",
+            "enum": [
+              "fp16",
+              "bf16",
+              "tf32",
+              "int8",
+              "fp8",
+              "nvfp4",
+              "mxfp4"
+            ]
+          }
         }
       }
     },
     "model_target": {
       "type": "object",
-      "required": ["mode", "primary_model", "primary_quant"],
+      "required": [
+        "mode",
+        "primary_model",
+        "primary_quant"
+      ],
       "properties": {
-        "mode": { "type": "string", "enum": ["twin_reactor", "single_qwen4", "single_inkling", "turbofit_fallback"] },
-        "primary_model": { "type": "string" },
-        "primary_quant": { "type": "string" },
-        "primary_pack_sha256": { "type": ["string", "null"] },
-        "peer_model": { "type": ["string", "null"] },
-        "peer_quant": { "type": ["string", "null"] },
-        "dflash2_drafter": { "type": ["string", "null"] },
-        "loop_adapter": { "type": ["string", "null"] },
-        "platos_key": { "type": ["string", "null"] }
+        "mode": {
+          "type": "string",
+          "enum": [
+            "twin_reactor",
+            "single_qwen4",
+            "single_inkling",
+            "turbofit_fallback"
+          ]
+        },
+        "primary_model": {
+          "type": "string"
+        },
+        "primary_quant": {
+          "type": "string"
+        },
+        "primary_pack_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "peer_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "peer_quant": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dflash2_drafter": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "loop_adapter": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "platos_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     },
     "runtime_config": {
       "type": "object",
-      "required": ["max_ctx", "slots", "dflash2_enabled", "cuda_graphs", "prefill_chunk_rows"],
+      "required": [
+        "max_ctx",
+        "slots",
+        "dflash2_enabled",
+        "cuda_graphs",
+        "prefill_chunk_rows"
+      ],
       "properties": {
-        "max_ctx": { "type": "integer", "minimum": 4096 },
-        "slots": { "type": "integer", "minimum": 1 },
-        "kv_quant": { "type": "string", "enum": ["fp16", "bf16", "fp8", "int8", "q8_0", "q4_0", "int2_res"] },
-        "auto_residual_compact": { "type": "boolean" },
-        "dflash2_enabled": { "type": "boolean" },
-        "dflash2_draft_conf": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
-        "dflash2_batch_conf": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
-        "dflash2_verify_block": { "type": ["integer", "null"], "enum": [null, 4, 6, 8, 12, 16] },
-        "qwen4_default_passes": { "type": "integer", "minimum": 1, "maximum": 3 },
-        "cuda_graphs": { "type": "boolean" },
-        "prefill_chunk_rows": { "type": "integer", "minimum": 32, "maximum": 4096 },
-        "qsa_split_k": { "type": ["integer", "null"], "enum": [null, 4, 8, 16, 32] },
-        "moe_m_tile": { "type": ["integer", "null"], "enum": [null, 32, 64, 128] },
-        "tir_enabled": { "type": "boolean" },
-        "nvme_kv_slab": { "type": "boolean" },
+        "max_ctx": {
+          "type": "integer",
+          "minimum": 4096
+        },
+        "slots": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "kv_quant": {
+          "type": "string",
+          "enum": [
+            "fp16",
+            "bf16",
+            "fp8",
+            "int8",
+            "q8_0",
+            "q4_0",
+            "int2_res"
+          ]
+        },
+        "auto_residual_compact": {
+          "type": "boolean"
+        },
+        "dflash2_enabled": {
+          "type": "boolean"
+        },
+        "dflash2_draft_conf": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "dflash2_batch_conf": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "dflash2_verify_block": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "enum": [
+            null,
+            4,
+            6,
+            8,
+            12,
+            16
+          ]
+        },
+        "qwen4_default_passes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
+        },
+        "cuda_graphs": {
+          "type": "boolean"
+        },
+        "prefill_chunk_rows": {
+          "type": "integer",
+          "minimum": 32,
+          "maximum": 4096
+        },
+        "qsa_split_k": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "enum": [
+            null,
+            4,
+            8,
+            16,
+            32
+          ]
+        },
+        "moe_m_tile": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "enum": [
+            null,
+            32,
+            64,
+            128
+          ]
+        },
+        "tir_enabled": {
+          "type": "boolean"
+        },
+        "nvme_kv_slab": {
+          "type": "boolean"
+        },
         "extra_env": {
           "type": "object",
-          "additionalProperties": { "type": "string" }
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "expert_budget_gib": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0.0,
+          "maximum": 512.0
         }
       }
     },
     "safety_envelope": {
       "type": "object",
-      "required": ["estimated_vram_gib", "min_free_vram_gib", "max_temp_c", "turbofit_ceiling_tier"],
+      "required": [
+        "estimated_vram_gib",
+        "min_free_vram_gib",
+        "max_temp_c",
+        "turbofit_ceiling_tier"
+      ],
       "properties": {
-        "estimated_vram_gib": { "type": "number" },
-        "min_free_vram_gib": { "type": "number" },
-        "host_ram_reserve_pct": { "type": "number", "default": 5.0 },
-        "max_temp_c": { "type": "integer", "default": 83 },
-        "turbofit_ceiling_tier": { "type": "string" },
+        "estimated_vram_gib": {
+          "type": "number"
+        },
+        "min_free_vram_gib": {
+          "type": "number"
+        },
+        "host_ram_reserve_pct": {
+          "type": "number",
+          "default": 5.0
+        },
+        "max_temp_c": {
+          "type": "integer",
+          "default": 83
+        },
+        "turbofit_ceiling_tier": {
+          "type": "string"
+        },
         "stepdown_ladder": {
           "type": "array",
-          "items": { "type": "string" }
+          "items": {
+            "type": "string"
+          }
         }
       }
     },
     "scorecard": {
       "type": "object",
       "properties": {
-        "workload_preset": { "type": "string", "enum": ["interactive", "coding", "office_multiuser"] },
-        "short_ttft_ms": { "type": ["number", "null"] },
-        "cold_6k_prefill_tok_s": { "type": ["number", "null"] },
-        "warm_prefix_reuse_tok_s": { "type": ["number", "null"] },
-        "c1_decode_tok_s": { "type": ["number", "null"] },
-        "c1_code_tir_decode_tok_s": { "type": ["number", "null"] },
-        "c4_aggregate_tok_s": { "type": ["number", "null"] },
-        "c8_aggregate_tok_s": { "type": ["number", "null"] },
-        "parity_canary_passed": { "type": ["boolean", "null"] },
-        "composite_score": { "type": ["number", "null"] }
+        "workload_preset": {
+          "type": "string",
+          "enum": [
+            "interactive",
+            "coding",
+            "office_multiuser"
+          ]
+        },
+        "short_ttft_ms": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cold_6k_prefill_tok_s": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "warm_prefix_reuse_tok_s": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "c1_decode_tok_s": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "c1_code_tir_decode_tok_s": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "c4_aggregate_tok_s": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "c8_aggregate_tok_s": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "parity_canary_passed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "composite_score": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
       }
     }
   }
