@@ -5,6 +5,7 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use super::runtime::Qwen4PeerRuntime;
+use super::spec_trait::SpecMethod;
 use super::{Qwen4SamplingParams, Qwen4SlotStateGpu};
 
 
@@ -314,6 +315,7 @@ impl Qwen4PeerRuntime {
                         && b_len <= exec.df2_max_batch.min(crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_B)
                         && allow_batch_spec
                         && min_drafts >= 1
+                        && exec.spec_method == SpecMethod::Dflash2
                         && exec.dflash2.is_some()
                     {
                         exec.speculative_batch_step_sampled(
@@ -325,15 +327,19 @@ impl Qwen4PeerRuntime {
                         )
                     } else if b_len == 1
                         && batch_guard.0[0].max_drafts >= 1
-                        && exec.dflash2.is_some()
+                        && exec.has_active_drafter()
                         && (!batch_guard.0[0].is_background
                             || (self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed) <= 1
                                 && self.prefilling_turns.load(std::sync::atomic::Ordering::Relaxed) == 0))
                     {
+                        let max_d = batch_guard.0[0]
+                            .max_drafts
+                            .min(exec.active_max_drafts())
+                            .min(crate::QDF2_MAX_DRAFTS);
                         exec.speculative_step_sampled(
                             slot_refs[0],
                             toks[0],
-                            batch_guard.0[0].max_drafts.min(crate::QDF2_MAX_DRAFTS),
+                            max_d,
                             samplings[0],
                             histories[0],
                         )

@@ -11,6 +11,7 @@ use crate::dual_motor::DualMotorCoordinator;
 use crate::qwen4_weights::Qwen4Weights;
 
 use super::scheduler::Qwen4BatchQueue;
+use super::spec_trait::SpecMethod;
 use super::{Qwen4Executor, Qwen4SlotStateGpu};
 
 /// Live Motor B (Looped Qwen4-35B-A3B) Peer Runtime embedded inside Barbatos Twin-Reactor
@@ -45,6 +46,10 @@ pub struct Qwen4PeerRuntime {
     pub(super) worker_client: Mutex<Option<Arc<barbatos_tir::TirWorkerClient>>>,
     /// Lock-free / non-blocking snapshot of DFlash2 telemetry so `/v1/status` never stalls on `exec.lock()`.
     pub(super) dflash2_stats_cache: Mutex<Option<(u64, u64, u64, u64)>>,
+    /// Lock-free / non-blocking snapshot of MTP telemetry `(steps, accepted_tokens)` for `/v1/status`.
+    pub(super) mtp_stats_cache: Mutex<Option<(u64, u64)>>,
+    /// Cached active `SpecMethod` (`SpecMethod::to_u8`) so `/v1/status` reads lock-free.
+    pub(super) spec_method_cache: std::sync::atomic::AtomicU8,
     /// Active default loop passes (`1..=3`) cached lock-free for slot picking & `/v1/status`.
     pub(super) default_passes: std::sync::atomic::AtomicUsize,
     /// Maximum loop passes (`1..=3`) that GPU slot & snapshot buffers were allocated for.
@@ -153,6 +158,7 @@ impl Qwen4PeerRuntime {
         }
         let exec = Qwen4Executor::new_with_max_passes(weights, max_passes)?;
         let init_passes = exec.loop_cfg.passes.clamp(1, max_passes);
+        let init_spec_method = exec.spec_method.to_u8();
         let df2_max_batch = exec.df2_max_batch;
         // Match `ext_slots_b` and `callee_slots_b` to actual physical slots.
         let ext_slots_b = if !reserve_peer_slot || n_slots <= 1 {
@@ -196,6 +202,8 @@ impl Qwen4PeerRuntime {
             platos_key: Mutex::new(None),
             worker_client: Mutex::new(None),
             dflash2_stats_cache: Mutex::new(None),
+            mtp_stats_cache: Mutex::new(None),
+            spec_method_cache: std::sync::atomic::AtomicU8::new(init_spec_method),
             default_passes: std::sync::atomic::AtomicUsize::new(init_passes),
             max_passes,
             reserve_peer_slot,
@@ -265,7 +273,66 @@ impl Qwen4PeerRuntime {
         let mut exec = self.exec.lock();
         let vram = exec.attach_dflash2(dir)?;
         *self.dflash2_stats_cache.lock() = Some((0, 0, 0, 0));
+        self.spec_method_cache.store(
+            exec.spec_method.to_u8(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         Ok(vram)
+    }
+
+    /// Load and attach the pack's own NextN/MTP head as the speculative
+    /// drafter (Phase 2). Bails if the pack carries no complete MTP head.
+    /// Sets the executor's spec method to `SpecMethod::Mtp` on success.
+    pub fn attach_mtp(&self) -> Result<u64> {
+        let mut exec = self.exec.lock();
+        let vram = exec.attach_mtp()?;
+        *self.mtp_stats_cache.lock() = Some((0, 0));
+        self.spec_method_cache.store(
+            exec.spec_method.to_u8(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Ok(vram)
+    }
+
+    /// Whether the MTP runtime is attached on the executor.
+    pub fn mtp_loaded(&self) -> bool {
+        self.mtp_stats().is_some()
+    }
+
+    /// Non-blocking snapshot of MTP telemetry `(total_steps, total_accepted_tokens)`.
+    pub fn mtp_stats(&self) -> Option<(u64, u64)> {
+        if let Some(exec) = self.exec.try_lock() {
+            let fresh = exec
+                .mtp
+                .as_ref()
+                .map(|m| (m.total_steps, m.total_accepted_tokens));
+            *self.mtp_stats_cache.lock() = fresh;
+            fresh
+        } else {
+            *self.mtp_stats_cache.lock()
+        }
+    }
+
+    /// The speculative decoding method currently selected on the executor
+    /// (`dflash2` or `mtp` after a drafter attach, unless explicitly overridden).
+    pub fn spec_method(&self) -> SpecMethod {
+        SpecMethod::from_u8(
+            self.spec_method_cache
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Apply an explicit speculative-method selection (see
+    /// `Qwen4Executor::set_spec_method` — hard-fails if the requested
+    /// drafter is not attached).
+    pub fn set_spec_method(&self, method: SpecMethod) -> Result<()> {
+        let mut exec = self.exec.lock();
+        exec.set_spec_method(method)?;
+        self.spec_method_cache.store(
+            exec.spec_method.to_u8(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Ok(())
     }
 
 

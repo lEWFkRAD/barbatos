@@ -14,7 +14,7 @@ use super::scratch::{compute_ple_row_ids, Qwen4Scratch};
 use super::slot::{
     QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, TopKLogitSummary, ACTIVE_QWEN4_LOOP_FP,
 };
-use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecTapRequest};
+use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod, SpecTapRequest};
 use super::{
     Qwen4Executor, QWEN4_BATCH_SPEC_MAX_B, QWEN4_BATCH_SPEC_MAX_K, QWEN4_BATCH_SPEC_MAX_ROWS,
     QWEN4_MAX_BATCH_DECODE, QWEN4_MAX_EXEC_ROWS, QWEN4_QSA_MAX_IDX_BLOCKS,
@@ -463,7 +463,9 @@ impl Qwen4Executor {
             self.last_spec_verify_rows = 0;
         }
         let pos0 = slot.pos;
-        let do_df2 = capture_dflash_taps && self.dflash2.is_some();
+        let do_df2 = capture_dflash_taps
+            && self.spec_method == SpecMethod::Dflash2
+            && self.dflash2.is_some();
         self.forward_chunk_inner(
             Qwen4SlotTarget::Single(slot),
             tokens,
@@ -745,13 +747,18 @@ impl Qwen4Executor {
 
         let mut prof = ForwardProf::new(&target, ple_preloaded, &self.stream)?;
 
-        let tap_req: SpecTapRequest = if capture_dflash_taps {
-            self.dflash2
+        let tap_req: SpecTapRequest = match self.spec_method {
+            SpecMethod::Dflash2 if capture_dflash_taps => self
+                .dflash2
                 .as_ref()
                 .map(Qwen4Drafter::tap_request)
-                .unwrap_or(SpecTapRequest::None)
-        } else {
-            SpecTapRequest::None
+                .unwrap_or(SpecTapRequest::None),
+            SpecMethod::Mtp if matches!(target, Qwen4SlotTarget::Single(_)) => self
+                .mtp
+                .as_ref()
+                .map(Qwen4Drafter::tap_request)
+                .unwrap_or(SpecTapRequest::None),
+            _ => SpecTapRequest::None,
         };
         let loop_start = self.loop_cfg.loop_start;
         let loop_end = self.loop_cfg.loop_end;
@@ -842,6 +849,38 @@ impl Qwen4Executor {
                 if !use_dpos {
                     for s in slots.iter_mut() {
                         s.pos += *k_steps;
+                    }
+                }
+            }
+        }
+
+        // MTP hidden capture via `SpecTapRequest::MtpLastHidden`: copy the final
+        // row's 4-stream hidden (`scratch.h_cur` row `rows - 1`, `[hc_dim]` F32)
+        // into `slot.spec.mtp.hidden` on non-verify Single forwards. Speculative
+        // verify commits the exact accepted row `n_committed - 1` after acceptance.
+        // Zero overhead for `SpecTapRequest::None` and `SpecTapRequest::Dflash2`.
+        if !capture_spec_snaps && tap_req.wants_mtp_last_hidden() {
+            if let Qwen4SlotTarget::Single(slot) = &mut target {
+                if !use_dpos {
+                    slot.ensure_mtp_state(&self.weights, &self.stream)?;
+                }
+                if let Some(ref mut m) = slot.spec.mtp {
+                    let hc_dim_usize = hc_dim as usize;
+                    let src = unsafe {
+                        (self.scratch.h_cur.as_ptr() as *const f32)
+                            .add((rows - 1) * hc_dim_usize)
+                    };
+                    check(unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            m.hidden.as_mut_ptr(),
+                            src as *const std::ffi::c_void,
+                            hc_dim_usize * 4,
+                            self.stream.raw(),
+                        )
+                    })?;
+                    m.has_hidden = true;
+                    if !use_dpos {
+                        slot.spec.mtp_hidden_pos = Some(slot.pos);
                     }
                 }
             }
@@ -3321,7 +3360,11 @@ impl Qwen4Executor {
                 Err(_) => !barbatos_cuda_sys::backend_caps().supports_graphs,
             }
         });
-        if tokens.len() == 1 && !capture_hidden && self.dflash2.is_none() && !disable_graph {
+        if tokens.len() == 1
+            && !capture_hidden
+            && self.spec_method != SpecMethod::Dflash2
+            && !disable_graph
+        {
             return self.forward_one_token_topk_graph(slot, tokens[0], k);
         }
         let chunk_cap = (*PREFILL_CHUNK.get_or_init(|| {
@@ -3457,7 +3500,7 @@ impl Qwen4Executor {
         if sampling.temperature <= 0.0
             && !sampling.has_logit_modifiers()
             && tokens.len() == 1
-            && self.dflash2.is_none()
+            && self.spec_method != SpecMethod::Dflash2
             && overlay.is_none()
             && self.active_overlay.is_none()
         {
