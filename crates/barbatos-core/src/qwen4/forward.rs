@@ -6,9 +6,7 @@ use anyhow::{bail, Result};
 use barbatos_cuda_sys::{check, ffi, CudaStream};
 use barbatos_loader::ModelPack;
 
-use crate::qwen4_dflash2::{
-    Qwen4Dflash2SlotState, Qwen4TapMode, QDF2_BLOCK, QDF2_MAX_DRAFTS, QDF2_RING_CAP, QDF2_WIDTH,
-};
+use crate::qwen4_dflash2::{Qwen4TapMode, QDF2_BLOCK, QDF2_MAX_DRAFTS, QDF2_RING_CAP, QDF2_WIDTH};
 use crate::qwen4_weights::{Qwen4HcWeights, Qwen4MixerWeights};
 
 use super::sampling::{Qwen4SamplingParams, SampleTopKpParamsGpu};
@@ -16,6 +14,7 @@ use super::scratch::{compute_ple_row_ids, Qwen4Scratch};
 use super::slot::{
     QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, TopKLogitSummary, ACTIVE_QWEN4_LOOP_FP,
 };
+use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecTapRequest};
 use super::{
     Qwen4Executor, QWEN4_BATCH_SPEC_MAX_B, QWEN4_BATCH_SPEC_MAX_K, QWEN4_BATCH_SPEC_MAX_ROWS,
     QWEN4_MAX_BATCH_DECODE, QWEN4_MAX_EXEC_ROWS, QWEN4_QSA_MAX_IDX_BLOCKS,
@@ -477,14 +476,9 @@ impl Qwen4Executor {
             overlay,
         )?;
         if do_df2 {
-            let n_layers = self.dflash2.as_ref().unwrap().weights.layers.len();
-            if slot.dflash2.is_none() {
-                slot.dflash2 = Some(Qwen4Dflash2SlotState::alloc(n_layers, &self.stream)?);
-            }
-            if let (Some(ref mut df2), Some(ref mut df2_slot)) =
-                (self.dflash2.as_mut(), slot.dflash2.as_mut())
-            {
-                df2.commit_taps(df2_slot, 0, tokens.len(), pos0, &self.stream)?;
+            let backend = Qwen4DraftBackend::stream_only(&self.stream);
+            if let Some(ref mut df2) = self.dflash2 {
+                df2.on_commit(&mut slot.spec, 0, tokens.len(), pos0, &backend)?;
             }
         }
         Ok(())
@@ -751,25 +745,16 @@ impl Qwen4Executor {
 
         let mut prof = ForwardProf::new(&target, ple_preloaded, &self.stream)?;
 
-        let df2_tap_info: Option<([usize; 5], Qwen4TapMode, bool)> = if capture_dflash_taps {
+        let tap_req: SpecTapRequest = if capture_dflash_taps {
             self.dflash2
                 .as_ref()
-                .map(|df| (df.weights.target_layers, df.tap_mode, df.tap_first_pass))
+                .map(Qwen4Drafter::tap_request)
+                .unwrap_or(SpecTapRequest::None)
         } else {
-            None
+            SpecTapRequest::None
         };
         let loop_start = self.loop_cfg.loop_start;
         let loop_end = self.loop_cfg.loop_end;
-        let should_tap_visit = |layer: usize, pass: usize, tap_first: bool| -> bool {
-            let in_loop = eff_passes > 1 && layer >= loop_start && layer < loop_end;
-            if !in_loop {
-                true
-            } else if tap_first {
-                pass == 0
-            } else {
-                pass + 1 == eff_passes
-            }
-        };
 
         let mut next_hc_normed = false;
         for (vi, v) in visits.iter().enumerate() {
@@ -786,13 +771,7 @@ impl Qwen4Executor {
             )?;
 
             let next_attn_tap_slot: Option<usize> =
-                df2_tap_info.and_then(|(tids, mode, tfirst)| {
-                    if mode == Qwen4TapMode::NextAttnHc && should_tap_visit(l, v.pass, tfirst) {
-                        tids.iter().position(|&tid| tid + 1 == l)
-                    } else {
-                        None
-                    }
-                });
+                tap_req.next_attn_tap_slot(l, v.pass, eff_passes, loop_start, loop_end);
             let attn_q8_ready = self.run_attn_hc_pre(
                 l,
                 &g,
@@ -830,13 +809,7 @@ impl Qwen4Executor {
             let ffn_q8_ready = self.run_hc_post(l, &g, &ctx, &mut prof)?;
 
             let post_layer_tap: Option<(usize, Qwen4TapMode)> =
-                df2_tap_info.and_then(|(tids, mode, tfirst)| {
-                    if mode != Qwen4TapMode::NextAttnHc && should_tap_visit(l, v.pass, tfirst) {
-                        tids.iter().position(|&tid| tid == l).map(|ti| (ti, mode))
-                    } else {
-                        None
-                    }
-                });
+                tap_req.post_layer_tap(l, v.pass, eff_passes, loop_start, loop_end);
             self.run_moe_layer(
                 l,
                 vi,

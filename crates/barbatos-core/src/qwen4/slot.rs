@@ -116,6 +116,50 @@ pub struct Qwen4RecurrentSnap {
     pub ple_conv_hist: DeviceBuf,
 }
 
+/// Grouped per-slot speculative decoding state (DFlash2 KV ring + future MTP hidden state).
+#[derive(Default)]
+pub struct Qwen4SpecSlotState {
+    /// Lazily allocated 5-layer FP16 sliding-window KV ring (~20 MiB) for Qwen4 DFlash2 drafter.
+    pub dflash2: Option<Qwen4Dflash2SlotState>,
+    /// Last target sequence position whose final hidden state is valid for an MTP drafter.
+    pub mtp_hidden_pos: Option<usize>,
+}
+
+impl Qwen4SpecSlotState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset_and_invalidate(&mut self) {
+        if let Some(ref mut df2) = self.dflash2 {
+            df2.reset();
+            df2.invalidate_snaps();
+        }
+        self.mtp_hidden_pos = None;
+    }
+
+    pub fn invalidate_conv_snap(&mut self) {
+        if let Some(ref mut df2) = self.dflash2 {
+            df2.invalidate_conv_snap();
+        }
+    }
+
+    pub fn restore_snap(&mut self, use_conv: bool, chosen_pos: usize, stream: &CudaStream) -> Result<()> {
+        if let Some(ref mut df2) = self.dflash2 {
+            let ok = if use_conv {
+                df2.restore_conv_snap(chosen_pos, stream)?
+            } else {
+                df2.restore_prefix_snap(chosen_pos, stream)?
+            };
+            if !ok {
+                df2.reset();
+            }
+        }
+        self.mtp_hidden_pos = None;
+        Ok(())
+    }
+}
+
 /// Per-slot persistent recurrent + QSA KV state for Qwen4-35B-A3B.
 pub struct Qwen4SlotStateGpu {
     pub slot_uid: u64,
@@ -156,8 +200,8 @@ pub struct Qwen4SlotStateGpu {
     pub verify_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, u64, usize), CudaGraphExec>,
     pub graph_captures: u64,
     pub graph_replays: u64,
-    /// Lazily allocated 5-layer FP16 sliding-window KV ring (~20 MiB) for Qwen4 DFlash2 drafter.
-    pub dflash2: Option<Qwen4Dflash2SlotState>,
+    /// Grouped per-slot speculative drafter state (DFlash2 KV ring, MTP state).
+    pub spec: Qwen4SpecSlotState,
     /// Rolling window of recent generated tokens in the active turn for GPU presence/frequency/repetition penalties.
     pub gen_penalty_ring: std::collections::VecDeque<u32>,
     pub gen_penalty_counts: std::collections::HashMap<u32, u16>,
@@ -300,7 +344,7 @@ impl Qwen4SlotStateGpu {
             verify_graphs: std::collections::HashMap::new(),
             graph_captures: 0,
             graph_replays: 0,
-            dflash2: None,
+            spec: Qwen4SpecSlotState::new(),
             gen_penalty_ring: std::collections::VecDeque::with_capacity(QWEN4_PENALTY_WINDOW),
             gen_penalty_counts: std::collections::HashMap::with_capacity(256),
             is_background: false,
@@ -345,10 +389,7 @@ impl Qwen4SlotStateGpu {
             s.pos = 0;
             s.tokens.clear();
         }
-        if let Some(ref mut df2) = self.dflash2 {
-            df2.reset();
-            df2.invalidate_snaps();
-        }
+        self.spec.reset_and_invalidate();
         for b in &mut self.gdn_ssm {
             b.zero_async(stream)?;
         }
@@ -393,10 +434,7 @@ impl Qwen4SlotStateGpu {
             s.pos = 0;
             s.tokens.clear();
         }
-        if let Some(ref mut df2) = self.dflash2 {
-            df2.reset();
-            df2.invalidate_snaps();
-        }
+        self.spec.reset_and_invalidate();
 
         let st = stream.raw();
         for (dst, s) in self.gdn_ssm.iter_mut().zip(src.gdn_ssm.iter()) {
@@ -581,7 +619,7 @@ impl Qwen4SlotStateGpu {
             &self.gdn_ssm,
             &self.gdn_conv,
             &self.ple_conv_hist,
-            &mut self.dflash2,
+            &mut self.spec.dflash2,
             tokens,
             loop_fp,
             false,
@@ -616,7 +654,7 @@ impl Qwen4SlotStateGpu {
             &self.gdn_ssm,
             &self.gdn_conv,
             &self.ple_conv_hist,
-            &mut self.dflash2,
+            &mut self.spec.dflash2,
             tokens,
             loop_fp,
             true,
@@ -672,9 +710,7 @@ impl Qwen4SlotStateGpu {
                 cs.pos = 0;
                 cs.tokens.clear();
             }
-            if let Some(ref mut df2) = self.dflash2 {
-                df2.invalidate_conv_snap();
-            }
+            self.spec.invalidate_conv_snap();
         }
         let snap = if use_conv {
             self.conv_snap.as_ref().unwrap()
@@ -709,16 +745,7 @@ impl Qwen4SlotStateGpu {
         self.prefix_tokens = restored_tokens;
         self.prefix_passes = restored_passes;
         self.last_loop_fp = restored_fp;
-        if let Some(ref mut df2) = self.dflash2 {
-            let ok = if use_conv {
-                df2.restore_conv_snap(chosen_pos, stream)?
-            } else {
-                df2.restore_prefix_snap(chosen_pos, stream)?
-            };
-            if !ok {
-                df2.reset();
-            }
-        }
+        self.spec.restore_snap(use_conv, chosen_pos, stream)?;
         Ok(Some(chosen_pos))
     }
 }
