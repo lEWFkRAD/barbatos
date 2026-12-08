@@ -88,6 +88,14 @@ pub struct RuntimeConfig {
     #[serde(default)]
     pub auto_residual_compact: Option<bool>,
     pub dflash2_enabled: bool,
+    /// Explicit speculative decoding method (`dflash2` | `mtp` | `none`).
+    /// When set it wins over the derived behavior (and over
+    /// `dflash2_enabled`); when absent, selection is derived from the
+    /// legacy flags exactly as before. `skip_serializing_if` keeps the
+    /// canonical serialization of profiles that predate this field
+    /// byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_method: Option<String>,
     #[serde(default)]
     pub dflash2_draft_conf: Option<f64>,
     #[serde(default)]
@@ -448,6 +456,9 @@ impl HardwareProfile {
         }
         if !rc.dflash2_enabled {
             entries.push(("BARBATOS_QWEN4_DISABLE_SPEC".into(), "1".into()));
+        }
+        if let Some(ref spec) = rc.spec_method {
+            entries.push(("BARBATOS_SPEC".into(), spec.clone()));
         }
 
         for (k, v) in &rc.extra_env {

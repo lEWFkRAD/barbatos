@@ -42,6 +42,9 @@ Environment=BARBATOS_PEER_MODEL=%h/models/Qwen4-35B-A3B-Obliterated-NVFP4-q8coda
 # Uncomment to re-enable Open-Channel v4 T=3 looping (+~11.8 GiB VRAM, 72 layer visits):
 # Environment=BARBATOS_QWEN4_LOOP_ADAPTER=%h/models/qwen4-loop-v4-t3
 Environment=BARBATOS_QWEN4_DFLASH2=%h/models/Qwen4-35B-A3B-Dflash2
+# Speculative decoding selector (dflash2 | mtp | none). Leave UNSET to
+# derive from the legacy flags (DFlash2, as today). See barbatos-start.sh.
+# Environment=BARBATOS_SPEC=dflash2
 Environment=BARBATOS_PLATOS_KEY=%h/barbatos/platos_key_v2_obliterated.pkey
 Environment=BARBATOS_QWEN4_SLOTS=7
 Environment=BARBATOS_QWEN4_TIR=1
