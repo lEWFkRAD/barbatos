@@ -485,6 +485,8 @@ pub struct Qwen4TirOptions {
     pub reasoning_budget_tokens: Option<usize>,
     /// Optional OpenAI `stop` sequences that cleanly end generation when matched in emitted text.
     pub stop_sequences: Vec<String>,
+    /// Optional live `BARBRSI2` surgical MoE overlay tag (`X-Barbatos-Overlay: <tag>`).
+    pub overlay_tag: Option<String>,
 }
 
 impl Default for Qwen4TirOptions {
@@ -501,6 +503,7 @@ impl Default for Qwen4TirOptions {
             calc_enabled: env_enabled,
             reasoning_budget_tokens: None,
             stop_sequences: Vec::new(),
+            overlay_tag: None,
         }
     }
 }
@@ -686,6 +689,8 @@ pub struct Qwen4PeerRuntime {
     /// When true (Dual-Motor mode), reserves `slots[n-1]` (capped at 65K ctx) for inter-motor calls.
     /// When false (standalone Qwen4 mode), ALL `n` slots are full-context chat lanes!
     reserve_peer_slot: bool,
+    /// Live zero-restart `BARBRSI2` surgical MoE expert overlay registry for Qwen4-35B-A3B.
+    rsi_overlays: Arc<barbatos_rsi::DynamicOverlayRegistry>,
 }
 
 impl Qwen4PeerRuntime {
@@ -737,6 +742,22 @@ impl Qwen4PeerRuntime {
         let tokenizer = Arc::new(Qwen4Tokenizer::from_assets(&pack.tokenizer_assets()?)?);
         let stream = barbatos_cuda_sys::CudaStream::new()?;
         let weights = Arc::new(Qwen4Weights::load(Arc::clone(&pack), &stream)?);
+        let nvfp4_end = weights
+            .layers
+            .iter()
+            .take_while(|l| l.experts_quant_type == 40)
+            .count() as u16;
+        let rsi_geom = barbatos_rsi::RsiGeometry {
+            num_layers: weights.geometry.n_layers as u16,
+            experts_per_layer: weights.geometry.n_expert as u16,
+            n_embd: weights.geometry.n_embd as u32,
+            n_ff_exp: weights.geometry.n_ff_exp as u32,
+            nvfp4_layer_end: nvfp4_end,
+        };
+        let rsi_overlays = Arc::new(barbatos_rsi::DynamicOverlayRegistry::new(
+            rsi_geom,
+            weights.base_expert_ptrs.clone(),
+        )?);
         let model_name = weights.geometry.model_name.clone();
         let default_slots = if reserve_peer_slot { 5 } else { 12 };
         let n_slots = std::env::var("BARBATOS_QWEN4_SLOTS")
@@ -805,7 +826,44 @@ impl Qwen4PeerRuntime {
             default_passes: std::sync::atomic::AtomicUsize::new(init_passes),
             max_passes,
             reserve_peer_slot,
+            rsi_overlays,
         }))
+    }
+
+    /// List all mounted Qwen4 `BARBRSI2` surgical MoE expert overlays.
+    pub fn list_rsi_overlays(&self) -> Vec<barbatos_rsi::OverlayInfo> {
+        self.rsi_overlays.list_overlays()
+    }
+
+    /// Load and mount a live Qwen4 `BARBRSI2` bundle onto GPU without restarting Barbatos.
+    pub fn load_rsi_overlay(&self, bundle_path: &Path) -> Result<barbatos_rsi::OverlayInfo> {
+        let bundle = barbatos_rsi::DynamicDeltaBundle::load_binary(bundle_path)?;
+        let stream = barbatos_cuda_sys::CudaStream::new()?;
+        self.rsi_overlays.mount_bundle_gpu(bundle, &stream)
+    }
+
+    pub fn promote_rsi_overlay(&self, id: barbatos_rsi::OverlayId) -> Result<()> {
+        self.rsi_overlays.promote(id)
+    }
+
+    pub fn rollback_rsi_to_base(&self) {
+        self.rsi_overlays.rollback_to_base();
+    }
+
+    pub fn pin_rsi_overlay(&self, id: barbatos_rsi::OverlayId, holder: &str) -> Result<()> {
+        self.rsi_overlays.pin(id, holder)
+    }
+
+    pub fn unpin_rsi_overlay(&self, id: barbatos_rsi::OverlayId, holder: &str) -> bool {
+        self.rsi_overlays.unpin(id, holder)
+    }
+
+    pub fn unload_rsi_overlay(&self, id: barbatos_rsi::OverlayId) -> Result<()> {
+        let removed = self.rsi_overlays.unload(id)?;
+        if !removed {
+            anyhow::bail!("unknown Qwen4 overlay id {}", id.0);
+        }
+        Ok(())
     }
 
     /// Load and upload an Open-Channel `v4` pure-recurrence loop adapter (`Looped-Qwen4-35B-A3B`).
@@ -1478,6 +1536,7 @@ impl Qwen4PeerRuntime {
         tokens: &[u32],
         passes_override: Option<usize>,
         capture_tail_df2: bool,
+        overlay: Option<&Arc<barbatos_rsi::DynamicOverlayHandle>>,
         is_cancelled: &C,
     ) -> Result<bool>
     where
@@ -1504,7 +1563,9 @@ impl Qwen4PeerRuntime {
                 if let Some(p) = passes_override {
                     exec.loop_cfg.passes = p.clamp(1, self.max_passes);
                 }
+                exec.set_active_overlay(overlay.cloned());
                 let res = exec.forward_chunk_with_taps(slot, &tokens[off..off + take], false, need_df2);
+                exec.set_active_overlay(None);
                 exec.loop_cfg.passes = orig_passes;
                 res?;
                 if busy && off + take < tokens.len() {
@@ -1968,6 +2029,7 @@ impl Qwen4PeerRuntime {
         passes_override: Option<usize>,
         sampling: Qwen4SamplingParams,
         rollback: Option<(usize, [u32; 2], &[u32])>,
+        overlay: Option<&Arc<barbatos_rsi::DynamicOverlayHandle>>,
     ) -> Result<u32> {
         if delta_ids.is_empty() {
             bail!("empty TIR continuation delta_ids");
@@ -1983,7 +2045,9 @@ impl Qwen4PeerRuntime {
             if let Some(p) = passes_override {
                 exec.loop_cfg.passes = p.clamp(1, self.max_passes);
             }
+            exec.set_active_overlay(overlay.cloned());
             let r = exec.rollback_to_verify_step(slot, pos0, prev_ple, keep_block);
+            exec.set_active_overlay(None);
             exec.loop_cfg.passes = orig_passes;
             r?;
         }
@@ -1999,7 +2063,9 @@ impl Qwen4PeerRuntime {
                 if let Some(p) = passes_override {
                     exec.loop_cfg.passes = p.clamp(1, self.max_passes);
                 }
+                exec.set_active_overlay(overlay.cloned());
                 let r = exec.forward_chunk_with_taps(slot, &delta_ids[off..off + take], false, need_df2);
+                exec.set_active_overlay(None);
                 exec.loop_cfg.passes = orig_passes;
                 r?;
                 if busy {
@@ -2018,7 +2084,9 @@ impl Qwen4PeerRuntime {
         if let Some(p) = passes_override {
             exec.loop_cfg.passes = p.clamp(1, self.max_passes);
         }
+        exec.set_active_overlay(overlay.cloned());
         let tok_next = exec.forward_tokens_sampled(slot, &delta_ids[off..], sampling);
+        exec.set_active_overlay(None);
         exec.loop_cfg.passes = orig_passes;
         tok_next
     }
@@ -2080,6 +2148,11 @@ impl Qwen4PeerRuntime {
 
         self.active_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let _turn_guard = TurnGuard(&self.active_turns);
+        let overlay_handle = self
+            .rsi_overlays
+            .resolve_overlay(tir_opts.overlay_tag.as_deref())?;
+        let use_overlay = overlay_handle.uid() != 0;
+        let overlay_opt = use_overlay.then_some(&overlay_handle);
         let env_tir_enabled = std::env::var("BARBATOS_QWEN4_TIR")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"))
             .unwrap_or(true);
@@ -2266,7 +2339,11 @@ impl Qwen4PeerRuntime {
             } else {
                 "qwen4-base-t1".to_string()
             };
-            let r = slot.try_restore_prefix_snap(&prompt_ids, active_passes, &exec.stream)?;
+            let r = if use_overlay {
+                None
+            } else {
+                slot.try_restore_prefix_snap(&prompt_ids, active_passes, &exec.stream)?
+            };
             if r.is_none() {
                 slot.reset(&exec.stream)?;
             }
@@ -2276,10 +2353,10 @@ impl Qwen4PeerRuntime {
         cached_prompt_tokens = restored.unwrap_or(0);
         let tail_start = if let Some(snap_pos) = restored {
             if conv_pos > snap_pos && conv_pos < prompt_ids.len() {
-                if self.prefill_segment_yielding(&mut slot, &prompt_ids[snap_pos..conv_pos], passes_override, true, &is_cancelled)? {
+                if self.prefill_segment_yielding(&mut slot, &prompt_ids[snap_pos..conv_pos], passes_override, true, overlay_opt, &is_cancelled)? {
                     return Ok((0, 0.0, active_passes, prompt_len, cached_prompt_tokens, 0, loop_mode, false));
                 }
-                {
+                if !use_overlay {
                     let exec = self.exec.lock();
                     slot.save_conv_snap(&prompt_ids[..conv_pos], active_passes, &exec.stream)?;
                 }
@@ -2301,10 +2378,10 @@ impl Qwen4PeerRuntime {
             let mut cur = 0usize;
             if let Some(sp) = sys_pos {
                 let is_near_end = conv_pos <= sp || (conv_pos - sp) < 512;
-                if self.prefill_segment_yielding(&mut slot, &prompt_ids[cur..sp], passes_override, is_near_end, &is_cancelled)? {
+                if self.prefill_segment_yielding(&mut slot, &prompt_ids[cur..sp], passes_override, is_near_end, overlay_opt, &is_cancelled)? {
                     return Ok((0, 0.0, active_passes, prompt_len, cached_prompt_tokens, 0, loop_mode, false));
                 }
-                {
+                if !use_overlay {
                     let exec = self.exec.lock();
                     slot.save_prefix_snap(&prompt_ids[..sp], active_passes, &exec.stream)?;
                 }
@@ -2312,10 +2389,10 @@ impl Qwen4PeerRuntime {
             }
             // 2) Full-conversation prefix checkpoint right before the tail tokens
             if conv_pos > cur && conv_pos < prompt_ids.len() {
-                if self.prefill_segment_yielding(&mut slot, &prompt_ids[cur..conv_pos], passes_override, true, &is_cancelled)? {
+                if self.prefill_segment_yielding(&mut slot, &prompt_ids[cur..conv_pos], passes_override, true, overlay_opt, &is_cancelled)? {
                     return Ok((0, 0.0, active_passes, prompt_len, cached_prompt_tokens, 0, loop_mode, false));
                 }
-                {
+                if !use_overlay {
                     let exec = self.exec.lock();
                     slot.save_conv_snap(&prompt_ids[..conv_pos], active_passes, &exec.stream)?;
                 }
@@ -2333,14 +2410,19 @@ impl Qwen4PeerRuntime {
             if let Some(p) = passes_override {
                 exec.loop_cfg.passes = p.clamp(1, self.max_passes);
             }
-            let first_tok = if sampling.temperature > 0.0 || sampling.has_penalties() {
-                exec.forward_tokens_sampled(&mut slot, &prompt_ids[tail_start..], sampling)?
+            exec.set_active_overlay(overlay_opt.cloned());
+            let first_tok_res = if sampling.temperature > 0.0 || sampling.has_penalties() {
+                exec.forward_tokens_sampled(&mut slot, &prompt_ids[tail_start..], sampling)
             } else {
-                let summary = exec.forward_tokens_topk(&mut slot, &prompt_ids[tail_start..], 8, false)?;
-                summary.token_ids.first().copied().unwrap_or(self.tokenizer.eos_token_id)
+                exec.forward_tokens_topk(&mut slot, &prompt_ids[tail_start..], 8, false)
+                    .map(|summary| summary.token_ids.first().copied().unwrap_or(self.tokenizer.eos_token_id))
             };
-            slot.prefix_tokens = prompt_ids.clone();
-            slot.prefix_passes = active_passes;
+            exec.set_active_overlay(None);
+            let first_tok = first_tok_res?;
+            if !use_overlay {
+                slot.prefix_tokens = prompt_ids.clone();
+                slot.prefix_passes = active_passes;
+            }
             exec.loop_cfg.passes = orig_passes;
             first_tok
         };
@@ -2732,6 +2814,7 @@ impl Qwen4PeerRuntime {
                         passes_override,
                         sampling,
                         None,
+                        overlay_opt,
                     )?;
                     ps.in_think = !thinking_disabled;
                     ps.utf8_buf.clear();
@@ -2781,6 +2864,7 @@ impl Qwen4PeerRuntime {
                     passes_override,
                     sampling,
                     None,
+                    overlay_opt,
                 )?;
                 ps.in_think = !thinking_disabled;
                 ps.utf8_buf.clear();
@@ -2805,6 +2889,7 @@ impl Qwen4PeerRuntime {
                         passes_override,
                         sampling,
                         None,
+                        overlay_opt,
                     )?;
                     ps.in_think = false;
                     ps.tag_buf.clear();
@@ -2820,8 +2905,9 @@ impl Qwen4PeerRuntime {
             // Continuous Batching + Batched DFlash2 (`B=2..=6`, `K=2..=4`) when >= 2 Qwen4 lanes are active!
             // Single-lane (`C=1`): full DFlash2 Block-8 + Prompt-Lookup for BOTH greedy AND temp>0!
             let remaining = max_tokens.saturating_sub(ps.step_toks);
-            let use_c_batch = self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed) >= 2
-                || self.active_turns.load(std::sync::atomic::Ordering::Relaxed) >= 2;
+            let use_c_batch = !use_overlay
+                && (self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed) >= 2
+                    || self.active_turns.load(std::sync::atomic::Ordering::Relaxed) >= 2);
             let mut allow_mid_tir_rollback = true;
             let lookup_hist = &ps.history_ids[..ps.history_ids.len().saturating_sub(1)];
             let spec_res = if use_c_batch {
@@ -2856,20 +2942,26 @@ impl Qwen4PeerRuntime {
                 if let Some(p) = passes_override {
                     exec.loop_cfg.passes = p.clamp(1, self.max_passes);
                 }
+                exec.set_active_overlay(overlay_opt.cloned());
                 // Single-lane (`C=1`): DFlash2 Block-8 + Prompt-Lookup works for BOTH greedy AND temp>0
                 // via exact Greedy-Draft + Independent Target-Sample Matching (0 extra CUDA Graphs)!
-                let out = if spec_allowed
+                let step_res = if spec_allowed
                     && exec.dflash2.is_some()
                     && remaining >= 2
                 {
                     let max_d = (remaining - 1).min(crate::QDF2_MAX_DRAFTS);
-                    Some(exec.speculative_step_sampled(&mut slot, next, max_d, sampling, lookup_hist)?)
+                    exec.speculative_step_sampled(&mut slot, next, max_d, sampling, lookup_hist)
+                        .map(Some)
                 } else {
-                    next = exec.forward_tokens_sampled(&mut slot, &[next], sampling)?;
-                    None
+                    exec.forward_tokens_sampled(&mut slot, &[next], sampling)
+                        .map(|tok| {
+                            next = tok;
+                            None
+                        })
                 };
+                exec.set_active_overlay(None);
                 exec.loop_cfg.passes = orig_passes;
-                out
+                step_res?
             };
 
             if let Some(res) = spec_res {
@@ -2926,6 +3018,7 @@ impl Qwen4PeerRuntime {
                                 passes_override,
                                 sampling,
                                 if rb_consumed { None } else { rollback },
+                                overlay_opt,
                             )?;
                             ps.in_think = !thinking_disabled;
                             ps.utf8_buf.clear();
@@ -2982,6 +3075,7 @@ impl Qwen4PeerRuntime {
                             passes_override,
                             sampling,
                             if rb_consumed { None } else { rollback },
+                            overlay_opt,
                         )?;
                         ps.in_think = !thinking_disabled;
                         ps.utf8_buf.clear();
@@ -3011,6 +3105,7 @@ impl Qwen4PeerRuntime {
                                 passes_override,
                                 sampling,
                                 rollback,
+                                overlay_opt,
                             )?;
                             ps.in_think = false;
                             ps.tag_buf.clear();
