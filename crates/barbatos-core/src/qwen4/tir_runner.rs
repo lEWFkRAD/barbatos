@@ -26,6 +26,10 @@ pub struct Qwen4TirOptions {
     pub overlay_tag: Option<String>,
     /// Turn scheduling priority (`X-Barbatos-Priority` / `X-Kiln-Priority`).
     pub priority: crate::TurnPriority,
+    /// Emit OpenAI-compatible per-token logprobs (`choices[0].logprobs.content`).
+    pub logprobs: bool,
+    /// Number of top alternative token logprobs per generated token (`0..=64`).
+    pub top_logprobs: usize,
 }
 
 impl Default for Qwen4TirOptions {
@@ -44,6 +48,8 @@ impl Default for Qwen4TirOptions {
             stop_sequences: Vec::new(),
             overlay_tag: None,
             priority: crate::TurnPriority::Interactive,
+            logprobs: false,
+            top_logprobs: 0,
         }
     }
 }

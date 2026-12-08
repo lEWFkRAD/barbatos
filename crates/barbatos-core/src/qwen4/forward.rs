@@ -3453,7 +3453,25 @@ impl Qwen4Executor {
         sampling: Qwen4SamplingParams,
         overlay: Option<&barbatos_rsi::DynamicOverlayHandle>,
     ) -> Result<u32> {
+        let (tok, _) = self.forward_tokens_sampled_with_overlay_and_topk(
+            slot, tokens, sampling, overlay, None,
+        )?;
+        Ok(tok)
+    }
+
+    /// Forward `tokens` on a single slot, sample the next token on GPU, and optionally extract
+    /// exact full-vocab GPU Top-K (`K <= 64`) softmax probabilities + Shannon entropy + top-2 margin
+    /// from the same hot `scratch.logits` buffer (`<2 us` extra GPU work).
+    pub fn forward_tokens_sampled_with_overlay_and_topk(
+        &mut self,
+        slot: &mut Qwen4SlotStateGpu,
+        tokens: &[u32],
+        sampling: Qwen4SamplingParams,
+        overlay: Option<&barbatos_rsi::DynamicOverlayHandle>,
+        top_k_logprobs: Option<usize>,
+    ) -> Result<(u32, Option<TopKLogitSummary>)> {
         self.validate_tokens(tokens, false)?;
+        let clamped_k = top_k_logprobs.map(|k| k.clamp(1, 64));
         if sampling.temperature <= 0.0
             && !sampling.has_logit_modifiers()
             && tokens.len() == 1
@@ -3461,12 +3479,14 @@ impl Qwen4Executor {
             && overlay.is_none()
             && self.active_overlay.is_none()
         {
-            let summary = self.forward_tokens_topk(slot, tokens, 1, false)?;
-            return Ok(summary
+            let k = clamped_k.unwrap_or(1);
+            let summary = self.forward_tokens_topk(slot, tokens, k, false)?;
+            let tok = summary
                 .token_ids
                 .first()
                 .copied()
-                .unwrap_or(slot.eos_token_id));
+                .unwrap_or(slot.eos_token_id);
+            return Ok((tok, clamped_k.map(|_| summary)));
         }
         let mut off = 0usize;
         while off < tokens.len() {
@@ -3521,7 +3541,55 @@ impl Qwen4Executor {
                 &self.stream,
             )?;
         }
-        self.stream.sync()?;
-        Ok(out_id[0].max(0) as u32)
+        let summary_opt = if let Some(k) = clamped_k {
+            check(unsafe {
+                ffi::barbatos_topk_logits_f32(
+                    self.scratch.logits.as_ptr() as *const f32,
+                    self.scratch.topk_ids.as_mut_ptr() as *mut i32,
+                    self.scratch.topk_probs.as_mut_ptr() as *mut f32,
+                    self.scratch.topk_entropy.as_mut_ptr() as *mut f32,
+                    self.scratch.topk_margin.as_mut_ptr() as *mut f32,
+                    1,
+                    self.weights.geometry.n_vocab as i32,
+                    k as i32,
+                    self.stream.raw(),
+                )
+            })?;
+            let mut ids_i32 = vec![0i32; k];
+            let mut probs = vec![0.0f32; k];
+            let mut ent = [0.0f32; 1];
+            let mut mar = [0.0f32; 1];
+            unsafe {
+                self.scratch.topk_ids.copy_to_host_async(
+                    std::slice::from_raw_parts_mut(ids_i32.as_mut_ptr() as *mut u8, k * 4),
+                    &self.stream,
+                )?;
+                self.scratch.topk_probs.copy_to_host_async(
+                    std::slice::from_raw_parts_mut(probs.as_mut_ptr() as *mut u8, k * 4),
+                    &self.stream,
+                )?;
+                self.scratch.topk_entropy.copy_to_host_async(
+                    std::slice::from_raw_parts_mut(ent.as_mut_ptr() as *mut u8, 4),
+                    &self.stream,
+                )?;
+                self.scratch.topk_margin.copy_to_host_async(
+                    std::slice::from_raw_parts_mut(mar.as_mut_ptr() as *mut u8, 4),
+                    &self.stream,
+                )?;
+            }
+            self.stream.sync()?;
+            Some(TopKLogitSummary {
+                token_ids: ids_i32.into_iter().map(|x| x.max(0) as u32).collect(),
+                probs,
+                entropy: ent[0],
+                margin: mar[0],
+                loop_drift: 0.0,
+                hidden_state: None,
+            })
+        } else {
+            self.stream.sync()?;
+            None
+        };
+        Ok((out_id[0].max(0) as u32, summary_opt))
     }
 }

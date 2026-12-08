@@ -15,6 +15,104 @@ use super::tir_runner::{
 };
 use super::{Qwen4SamplingParams, Qwen4SlotStateGpu, TopKLogitSummary};
 
+/// Single alternative token entry inside OpenAI-compatible `logprobs.content[i].top_logprobs`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Qwen4TopLogprob {
+    pub token: String,
+    pub logprob: f64,
+    pub bytes: Vec<u8>,
+}
+
+/// OpenAI-compatible per-token logprob entry (`choices[0].logprobs.content[i]`),
+/// enriched with Barbatos full-vocab Shannon entropy and top-2 probability margin.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Qwen4TokenLogprob {
+    pub token: String,
+    pub logprob: f64,
+    pub bytes: Vec<u8>,
+    pub top_logprobs: Vec<Qwen4TopLogprob>,
+    pub entropy: f32,
+    pub margin: f32,
+}
+
+fn prob_to_logprob(prob: f32) -> f64 {
+    let p = if prob.is_finite() {
+        (prob as f64).clamp(1e-30, 1.0)
+    } else {
+        1e-30
+    };
+    p.ln()
+}
+
+pub(crate) fn build_qwen4_token_logprob<F>(
+    token_bytes_fn: F,
+    chosen_id: u32,
+    summary: &TopKLogitSummary,
+    top_logprobs_limit: usize,
+) -> Qwen4TokenLogprob
+where
+    F: Fn(u32) -> Vec<u8>,
+{
+    let chosen_bytes = token_bytes_fn(chosen_id);
+    let chosen_token = String::from_utf8_lossy(&chosen_bytes).into_owned();
+    let mut chosen_prob: Option<f32> = None;
+    let mut sum_topk: f64 = 0.0;
+    let mut min_topk: f64 = 1.0;
+    let mut top_logprobs = Vec::with_capacity(top_logprobs_limit.min(summary.token_ids.len()));
+
+    for (idx, (&tid, &prob)) in summary
+        .token_ids
+        .iter()
+        .zip(summary.probs.iter())
+        .enumerate()
+    {
+        if tid == chosen_id && chosen_prob.is_none() {
+            chosen_prob = Some(prob);
+        }
+        if prob.is_finite() && prob >= 0.0 {
+            let pf = prob as f64;
+            sum_topk += pf;
+            if pf < min_topk {
+                min_topk = pf;
+            }
+        }
+        if idx < top_logprobs_limit {
+            let b = token_bytes_fn(tid);
+            let t = String::from_utf8_lossy(&b).into_owned();
+            top_logprobs.push(Qwen4TopLogprob {
+                token: t,
+                logprob: prob_to_logprob(prob),
+                bytes: b,
+            });
+        }
+    }
+
+    let chosen_logprob = match chosen_prob {
+        Some(p) => prob_to_logprob(p),
+        None => {
+            let tail_mass = (1.0 - sum_topk).clamp(1e-30, min_topk.max(1e-30));
+            tail_mass.ln()
+        }
+    };
+
+    Qwen4TokenLogprob {
+        token: chosen_token,
+        logprob: chosen_logprob,
+        bytes: chosen_bytes,
+        top_logprobs,
+        entropy: if summary.entropy.is_finite() {
+            summary.entropy
+        } else {
+            0.0
+        },
+        margin: if summary.margin.is_finite() {
+            summary.margin
+        } else {
+            0.0
+        },
+    }
+}
+
 const QWEN4_MAX_TOOL_CALL_BUF_BYTES: usize = 65_536;
 
 struct TurnGuard<'a>(&'a std::sync::atomic::AtomicUsize);
@@ -75,6 +173,8 @@ struct PreparedTurn<'a> {
     reasoning_budget_tokens: Option<usize>,
     stop_sequences: Vec<String>,
     is_background: bool,
+    logprobs: bool,
+    top_logprobs: usize,
 }
 
 enum PrefillOutcome {
@@ -85,6 +185,7 @@ enum PrefillOutcome {
     },
     Ready {
         next_tok: u32,
+        first_topk: Option<TopKLogitSummary>,
         active_passes: usize,
         cached_prompt_tokens: usize,
         loop_mode: String,
@@ -171,6 +272,7 @@ impl Qwen4PeerRuntime {
             None,
             on_delta,
             on_tool_call,
+            |_| {},
             || false,
         )
     }
@@ -203,6 +305,7 @@ impl Qwen4PeerRuntime {
             None,
             on_delta,
             on_tool_call,
+            |_| {},
             || false,
         )
     }
@@ -238,6 +341,7 @@ impl Qwen4PeerRuntime {
             None,
             on_delta,
             on_tool_call,
+            |_| {},
             is_cancelled,
         )
     }
@@ -274,6 +378,46 @@ impl Qwen4PeerRuntime {
             None,
             on_delta,
             on_tool_call,
+            |_| {},
+            is_cancelled,
+        )
+    }
+
+    /// Streaming chat generation with full TIR, GPU sampling, OpenAI-compatible per-token logprobs,
+    /// and cooperative client-disconnect cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_chat_with_tools_tir_sampled_logprobs_cancellable_sync<F, G, L, C>(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+        max_tokens: usize,
+        reasoning_effort: &str,
+        passes_override: Option<usize>,
+        sampling: Qwen4SamplingParams,
+        tir_opts: Qwen4TirOptions,
+        on_delta: F,
+        on_tool_call: G,
+        on_logprob: L,
+        is_cancelled: C,
+    ) -> Result<(usize, f64, usize, usize, usize, usize, String, bool)>
+    where
+        F: FnMut(&str, bool),
+        G: FnMut(String, serde_json::Value),
+        L: FnMut(Qwen4TokenLogprob),
+        C: Fn() -> bool,
+    {
+        self.generate_chat_with_tools_inner(
+            messages,
+            tools,
+            max_tokens,
+            reasoning_effort,
+            passes_override,
+            sampling,
+            tir_opts,
+            None,
+            on_delta,
+            on_tool_call,
+            on_logprob,
             is_cancelled,
         )
     }
@@ -355,7 +499,7 @@ impl Qwen4PeerRuntime {
 
 
     #[allow(clippy::too_many_arguments)]
-    fn generate_chat_with_tools_inner<F, G, C>(
+    fn generate_chat_with_tools_inner<F, G, L, C>(
         &self,
         messages: &[ChatMessage],
         tools: &[serde_json::Value],
@@ -367,11 +511,13 @@ impl Qwen4PeerRuntime {
         forced_slot: Option<usize>,
         on_delta: F,
         on_tool_call: G,
+        on_logprob: L,
         is_cancelled: C,
     ) -> Result<(usize, f64, usize, usize, usize, usize, String, bool)>
     where
         F: FnMut(&str, bool),
         G: FnMut(String, serde_json::Value),
+        L: FnMut(Qwen4TokenLogprob),
         C: Fn() -> bool,
     {
         let is_background = tir_opts.priority == crate::TurnPriority::Background;
@@ -423,7 +569,8 @@ impl Qwen4PeerRuntime {
 
         let prompt_len = prepared.prompt_ids.len();
         let overlay_opt = prepared.use_overlay.then_some(&prepared.overlay_handle);
-        let (next_tok, active_passes, cached_prompt_tokens, loop_mode) = match self.prefill_turn(
+        let prefill_topk_k = prepared.logprobs.then_some(prepared.top_logprobs.clamp(1, 64));
+        let (next_tok, first_topk, active_passes, cached_prompt_tokens, loop_mode) = match self.prefill_turn(
             &mut prepared.slot,
             &prepared.prompt_ids,
             passes_override,
@@ -431,6 +578,7 @@ impl Qwen4PeerRuntime {
             overlay_opt,
             prepared.use_overlay,
             prepared.is_background,
+            prefill_topk_k,
             &is_cancelled,
         )? {
             PrefillOutcome::Cancelled {
@@ -451,15 +599,23 @@ impl Qwen4PeerRuntime {
             }
             PrefillOutcome::Ready {
                 next_tok,
+                first_topk,
                 active_passes,
                 cached_prompt_tokens,
                 loop_mode,
-            } => (next_tok, active_passes, cached_prompt_tokens, loop_mode),
+            } => (
+                next_tok,
+                first_topk,
+                active_passes,
+                cached_prompt_tokens,
+                loop_mode,
+            ),
         };
 
         self.run_decode_loop(
             prepared,
             next_tok,
+            first_topk,
             active_passes,
             cached_prompt_tokens,
             loop_mode,
@@ -468,6 +624,7 @@ impl Qwen4PeerRuntime {
             sampling,
             on_delta,
             on_tool_call,
+            on_logprob,
             &is_cancelled,
         )
     }
@@ -660,6 +817,8 @@ impl Qwen4PeerRuntime {
             reasoning_budget_tokens: tir_opts.reasoning_budget_tokens,
             stop_sequences: tir_opts.stop_sequences,
             is_background,
+            logprobs: tir_opts.logprobs,
+            top_logprobs: tir_opts.top_logprobs.min(64),
         }))
     }
 
@@ -673,6 +832,7 @@ impl Qwen4PeerRuntime {
         overlay_opt: Option<&Arc<barbatos_rsi::DynamicOverlayHandle>>,
         use_overlay: bool,
         is_background: bool,
+        top_logprobs_k: Option<usize>,
         is_cancelled: &C,
     ) -> Result<PrefillOutcome> {
         self.prefilling_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -773,30 +933,46 @@ impl Qwen4PeerRuntime {
             return Ok(PrefillOutcome::Cancelled { active_passes, cached_prompt_tokens, loop_mode });
         }
         slot.reset_gen_penalty_window();
-        let next_tok = {
+        let (next_tok, first_topk) = {
             let mut exec = self.exec.lock();
             let orig_passes = exec.loop_cfg.passes;
             if let Some(p) = passes_override {
                 exec.loop_cfg.passes = p.clamp(1, self.max_passes);
             }
             let ov_ref = overlay_opt.map(|o| o.as_ref());
-            let first_tok_res = if sampling.temperature > 0.0 || sampling.has_penalties() || ov_ref.is_some() {
-                exec.forward_tokens_sampled_with_overlay(slot, &prompt_ids[tail_start..], sampling, ov_ref)
-            } else {
-                exec.forward_tokens_topk(slot, &prompt_ids[tail_start..], 8, false)
-                    .map(|summary| summary.token_ids.first().copied().unwrap_or(self.tokenizer.eos_token_id))
-            };
-            let first_tok = first_tok_res?;
+            let first_tok_res: Result<(u32, Option<TopKLogitSummary>)> =
+                if sampling.temperature > 0.0 || sampling.has_penalties() || ov_ref.is_some() {
+                    exec.forward_tokens_sampled_with_overlay_and_topk(
+                        slot,
+                        &prompt_ids[tail_start..],
+                        sampling,
+                        ov_ref,
+                        top_logprobs_k,
+                    )
+                } else {
+                    let k = top_logprobs_k.map(|v| v.clamp(1, 64)).unwrap_or(8);
+                    exec.forward_tokens_topk(slot, &prompt_ids[tail_start..], k, false)
+                        .map(|summary| {
+                            let tok = summary
+                                .token_ids
+                                .first()
+                                .copied()
+                                .unwrap_or(self.tokenizer.eos_token_id);
+                            (tok, top_logprobs_k.map(|_| summary))
+                        })
+                };
+            let (first_tok, first_topk) = first_tok_res?;
             if !use_overlay {
                 slot.prefix_tokens = prompt_ids.to_vec();
                 slot.prefix_passes = active_passes;
             }
             exec.loop_cfg.passes = orig_passes;
-            first_tok
+            (first_tok, first_topk)
         };
         drop(prefill_guard);
         Ok(PrefillOutcome::Ready {
             next_tok,
+            first_topk,
             active_passes,
             cached_prompt_tokens,
             loop_mode,
@@ -804,10 +980,11 @@ impl Qwen4PeerRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_decode_loop<F, G, C>(
+    fn run_decode_loop<F, G, L, C>(
         &self,
         mut prepared: PreparedTurn<'_>,
         mut next: u32,
+        mut next_topk: Option<TopKLogitSummary>,
         active_passes: usize,
         cached_prompt_tokens: usize,
         loop_mode: String,
@@ -816,11 +993,13 @@ impl Qwen4PeerRuntime {
         sampling: Qwen4SamplingParams,
         mut on_delta: F,
         mut on_tool_call: G,
+        mut on_logprob: L,
         is_cancelled: &C,
     ) -> Result<(usize, f64, usize, usize, usize, usize, String, bool)>
     where
         F: FnMut(&str, bool),
         G: FnMut(String, serde_json::Value),
+        L: FnMut(Qwen4TokenLogprob),
         C: Fn() -> bool,
     {
         let parent_slot_idx = prepared.parent_slot_idx;
@@ -839,6 +1018,9 @@ impl Qwen4PeerRuntime {
         let use_overlay = prepared.use_overlay;
         let overlay_opt = use_overlay.then_some(&prepared.overlay_handle);
         let is_background = prepared.is_background;
+        let want_logprobs = prepared.logprobs;
+        let top_logprobs_limit = prepared.top_logprobs.min(64);
+        let logprobs_fetch_k = want_logprobs.then_some(top_logprobs_limit.clamp(1, 64));
         self.decoding_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let _decode_guard = TurnGuard(&self.decoding_turns);
         self.batch_cv.notify_all();
@@ -1236,7 +1418,25 @@ impl Qwen4PeerRuntime {
                 break;
             }
             slot.record_gen_token(next);
+            let was_content_tok = !ps.in_think
+                && !ps.in_tool_call
+                && !ps.in_tool_batch
+                && Some(next) != self.tokenizer.think_start_id
+                && Some(next) != self.tokenizer.think_end_id;
             let pending_tir = emit_and_parse(&mut ps, next, &*tir_fsm, &mut on_delta);
+            if want_logprobs {
+                if let Some(summary) = next_topk.take() {
+                    if was_content_tok && !ps.in_think && !ps.in_tool_call && !ps.in_tool_batch {
+                        let lp = build_qwen4_token_logprob(
+                            |tid| self.tokenizer.token_bytes(tid).to_vec(),
+                            next,
+                            &summary,
+                            top_logprobs_limit,
+                        );
+                        on_logprob(lp);
+                    }
+                }
+            }
             if ps.step_toks >= max_tokens || is_cancelled() || ps.hit_stop_seq {
                 break;
             }
@@ -1318,6 +1518,7 @@ impl Qwen4PeerRuntime {
             // Single-lane (`C=1`): full DFlash2 Block-8 + Prompt-Lookup for BOTH greedy AND temp>0!
             let remaining = max_tokens.saturating_sub(ps.step_toks);
             let use_c_batch = !use_overlay
+                && !want_logprobs
                 && (self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed) >= 2
                     || self.active_turns.load(std::sync::atomic::Ordering::Relaxed) >= 2);
             let mut allow_mid_tir_rollback = true;
@@ -1359,6 +1560,7 @@ impl Qwen4PeerRuntime {
                 // Single-lane (`C=1`): DFlash2 Block-8 + Prompt-Lookup works for BOTH greedy AND temp>0
                 // via exact Greedy-Draft + Independent Target-Sample Matching (0 extra CUDA Graphs)!
                 let step_res = if spec_allowed
+                    && !want_logprobs
                     && exec.dflash2.is_some()
                     && remaining >= 2
                 {
@@ -1373,11 +1575,18 @@ impl Qwen4PeerRuntime {
                     )
                     .map(Some)
                 } else {
-                    exec.forward_tokens_sampled_with_overlay(slot, &[next], sampling, ov_ref)
-                        .map(|tok| {
-                            next = tok;
-                            None
-                        })
+                    exec.forward_tokens_sampled_with_overlay_and_topk(
+                        slot,
+                        &[next],
+                        sampling,
+                        ov_ref,
+                        logprobs_fetch_k,
+                    )
+                    .map(|(tok, topk)| {
+                        next = tok;
+                        next_topk = topk;
+                        None
+                    })
                 };
                 exec.loop_cfg.passes = orig_passes;
                 step_res?
@@ -1670,11 +1879,61 @@ impl Qwen4PeerRuntime {
                     }
                 },
                 |_name, _args| {},
+                |_| {},
                 || false,
             )?;
             Ok::<String, anyhow::Error>(full)
         })
         .await??;
         Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod logprob_tests {
+    use super::*;
+
+    #[test]
+    fn builds_exact_openai_token_logprob_from_topk_summary() {
+        let summary = TopKLogitSummary {
+            token_ids: vec![33, 32, 34],
+            probs: vec![0.80, 0.15, 0.04],
+            entropy: 0.62,
+            margin: 0.65,
+            loop_drift: 0.0,
+            hidden_state: None,
+        };
+        let bytes_for = |tid: u32| match tid {
+            32 => b"A".to_vec(),
+            33 => b"B".to_vec(),
+            34 => b"C".to_vec(),
+            _ => b"?".to_vec(),
+        };
+        let lp = build_qwen4_token_logprob(bytes_for, 33, &summary, 2);
+        assert_eq!(lp.token, "B");
+        assert_eq!(lp.bytes, vec![b'B']);
+        assert!((lp.logprob - (0.80f64).ln()).abs() < 1e-6);
+        assert_eq!(lp.top_logprobs.len(), 2);
+        assert_eq!(lp.top_logprobs[0].token, "B");
+        assert_eq!(lp.top_logprobs[1].token, "A");
+        assert!((lp.top_logprobs[1].logprob - (0.15f64).ln()).abs() < 1e-6);
+        assert!((lp.entropy - 0.62).abs() < 1e-6);
+        assert!((lp.margin - 0.65).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tail_sample_outside_topk_stays_finite_and_bounded() {
+        let summary = TopKLogitSummary {
+            token_ids: vec![1, 2],
+            probs: vec![0.70, 0.25],
+            entropy: 0.8,
+            margin: 0.45,
+            loop_drift: 0.0,
+            hidden_state: None,
+        };
+        let lp = build_qwen4_token_logprob(|_| b"D".to_vec(), 99, &summary, 0);
+        assert!(lp.logprob.is_finite());
+        assert!(lp.logprob <= (0.05f64 + 1e-6).ln());
+        assert!(lp.top_logprobs.is_empty());
     }
 }

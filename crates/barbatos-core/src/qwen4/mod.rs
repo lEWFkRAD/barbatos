@@ -27,6 +27,7 @@ use crate::qwen4_dflash2::{Qwen4Dflash2Runtime, Qwen4Dflash2Weights};
 use crate::qwen4_loop_v4::Qwen4LoopAdapterV4;
 use crate::qwen4_weights::Qwen4Weights;
 
+pub use generate::{Qwen4TokenLogprob, Qwen4TopLogprob};
 pub use graphs::Qwen4GraphConfigKey;
 pub use sampling::Qwen4SamplingParams;
 pub use scratch::compute_ple_row_ids;
