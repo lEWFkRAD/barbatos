@@ -182,6 +182,7 @@ impl Qwen4Executor {
                 false,
                 false,
                 None,
+                None,
             );
             let graph = CudaGraphExec::end_capture(&self.stream);
             cap_res?;
@@ -482,6 +483,7 @@ impl Qwen4Executor {
                         false,
                         do_df2,
                         overlay,
+                        None,
                     )
                     .and_then(|()| {
                         check(unsafe {
@@ -529,6 +531,7 @@ impl Qwen4Executor {
                 false,
                 do_df2,
                 overlay,
+                None,
             )?;
             let t_samp0 = std::time::Instant::now();
             check(unsafe {

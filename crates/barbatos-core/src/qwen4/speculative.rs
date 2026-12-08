@@ -424,6 +424,7 @@ impl Qwen4Executor {
                     true,
                     true,
                     overlay,
+                    None,
                 );
                 let graph = CudaGraphExec::end_capture(&self.stream);
                 cap_res?;
@@ -444,6 +445,7 @@ impl Qwen4Executor {
                 true,
                 true,
                 overlay,
+                None,
             )?;
         }
 
@@ -807,6 +809,7 @@ impl Qwen4Executor {
                     true,
                     true,
                     overlay,
+                    None,
                 );
                 let exec = CudaGraphExec::end_capture(&self.stream);
                 cap_res?;
@@ -831,6 +834,7 @@ impl Qwen4Executor {
                 true,
                 true,
                 overlay,
+                None,
             )?;
         }
 
