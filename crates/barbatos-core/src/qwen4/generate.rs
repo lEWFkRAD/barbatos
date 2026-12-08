@@ -652,7 +652,7 @@ impl Qwen4PeerRuntime {
         let max_tir_hops: usize = std::env::var("BARBATOS_QWEN4_MAX_TIR_HOPS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(12);
+            .unwrap_or(48);
 
         let client_tool_names: std::collections::HashSet<String> = tools
             .iter()
@@ -1104,13 +1104,27 @@ impl Qwen4PeerRuntime {
                                 // Never intercept after an outer tool call has already been streamed in this turn.
                                 let budget_left =
                                     max_tir_hops.saturating_sub(ps.tir_hops + ps.pending_tir_batch.len());
-                                if !ps.emitted_outer_tool_calls && any_tir_enabled && budget_left > 0 {
+                                let is_client_tool = client_tool_names.contains(&tname);
+                                let is_internal_tir_only = !is_client_tool
+                                    && (barbatos_tir::TIER0_TOOL_NAMES.contains(&tname.as_str())
+                                        || barbatos_tir::TIER1_KERNEL_NAMES.contains(&tname.as_str()));
+                                if !ps.emitted_outer_tool_calls && any_tir_enabled && (budget_left > 0 || is_internal_tir_only) {
                                     let tc = barbatos_tir::ToolCall {
                                         name: tname.clone(),
                                         arguments: targs.clone(),
                                         raw_payload: raw_tc.clone(),
                                     };
-                                    let dec = tir_fsm.decide(&tc);
+                                    let dec = if budget_left == 0 {
+                                        barbatos_tir::TirDispatchDecision::RefusedTier1 {
+                                            tool_name: tname.clone(),
+                                            reason: format!(
+                                                "per-round native TIR hop cap reached ({}/{max_tir_hops}); use declared outer tools or finish your current pass so the harness can continue with a fresh TIR budget",
+                                                ps.tir_hops
+                                            ),
+                                        }
+                                    } else {
+                                        tir_fsm.decide(&tc)
+                                    };
                                     match dec {
                                         barbatos_tir::TirDispatchDecision::PassThroughToOuter { .. } => {
                                             // If we already queued TIR calls in a batch before hitting an outer call,
@@ -1150,7 +1164,9 @@ impl Qwen4PeerRuntime {
                                         }
                                     }
                                 }
-                                if has_outer_tools || client_tool_names.contains(&tname) {
+                                if !is_internal_tir_only
+                                    && (is_client_tool || (has_outer_tools && client_tool_names.is_empty()))
+                                {
                                     on_tool_call(tname, targs);
                                     ps.emitted_outer_tool_calls = true;
                                     continue;

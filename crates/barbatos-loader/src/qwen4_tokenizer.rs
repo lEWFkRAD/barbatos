@@ -454,7 +454,26 @@ impl Qwen4Tokenizer {
                 }
             }
             if let Some(ref content) = msg.content {
-                s.push_str(content);
+                if role == "tool" && !content.is_empty() && !content.trim_start().starts_with("<tool_response") {
+                    if let Some(ref tname) = msg.name {
+                        if !tname.trim().is_empty() {
+                            s.push_str("<tool_response tool=\"");
+                            s.push_str(tname.trim());
+                            s.push_str("\">\n");
+                        } else {
+                            s.push_str("<tool_response>\n");
+                        }
+                    } else {
+                        s.push_str("<tool_response>\n");
+                    }
+                    s.push_str(content);
+                    if !content.ends_with('\n') {
+                        s.push('\n');
+                    }
+                    s.push_str("</tool_response>");
+                } else {
+                    s.push_str(content);
+                }
             }
             if role == "assistant" {
                 if let Some(ref tcs) = msg.tool_calls {
@@ -558,7 +577,31 @@ impl Qwen4Tokenizer {
 
             if let Some(ref content) = msg.content {
                 if !content.is_empty() {
-                    if role == "system" && (tool_call_start.is_some() || tool_call_end.is_some()) {
+                    if role == "tool" {
+                        let already_wrapped = content.trim_start().starts_with("<tool_response");
+                        if !already_wrapped {
+                            if let Some(ref tname) = msg.name {
+                                if !tname.trim().is_empty() {
+                                    self.encode_ordinary("<tool_response tool=\"", &mut out);
+                                    self.encode_ordinary(tname.trim(), &mut out);
+                                    self.encode_ordinary("\">\n", &mut out);
+                                } else {
+                                    self.encode_ordinary("<tool_response>\n", &mut out);
+                                }
+                            } else {
+                                self.encode_ordinary("<tool_response>\n", &mut out);
+                            }
+                            self.encode_ordinary(content, &mut out);
+                            if !content.ends_with('\n') {
+                                self.encode_ordinary("\n", &mut out);
+                            }
+                            self.encode_ordinary("</tool_response>", &mut out);
+                            ended_with_newline = false;
+                        } else {
+                            self.encode_ordinary(content, &mut out);
+                            ended_with_newline = content.ends_with('\n');
+                        }
+                    } else if role == "system" && (tool_call_start.is_some() || tool_call_end.is_some()) {
                         // In trusted system prompts, emit Qwen4's native `<tool_call>` / `</tool_call>`
                         // special token IDs so `# Tools` examples match training distribution while
                         // still keeping `<|im_start|>` / `<|im_end|>` injection-proof via encode_ordinary.
@@ -583,10 +626,11 @@ impl Qwen4Tokenizer {
                                 break;
                             }
                         }
+                        ended_with_newline = content.ends_with('\n');
                     } else {
                         self.encode_ordinary(content, &mut out);
+                        ended_with_newline = content.ends_with('\n');
                     }
-                    ended_with_newline = content.ends_with('\n');
                 }
             }
 
@@ -824,6 +868,34 @@ mod tests {
         let tc_close = tok.special_token_id("</tool_call>").unwrap();
         assert_eq!(st_ids.iter().filter(|&&id| id == tc_open).count(), 1);
         assert_eq!(st_ids.iter().filter(|&&id| id == tc_close).count(), 1);
+
+        // 2c. Outer `role="tool"` messages are wrapped in `<tool_response ...>...</tool_response>`
+        // (matching Barbatos TIR continuation format) while avoiding double wrapping.
+        let tool_msgs = vec![
+            ChatMessage {
+                role: "tool".to_string(),
+                content: Some("line 1\nline 2".to_string()),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: Some("call_1".to_string()),
+                name: Some("read_file".to_string()),
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                content: Some("<tool_response tool=\"x\">\nok\n</tool_response>".to_string()),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: Some("call_2".to_string()),
+                name: Some("x".to_string()),
+            },
+        ];
+        let tool_prompt = tok.render_chat_prompt(&tool_msgs, &opts);
+        assert!(tool_prompt.contains("<tool_response tool=\"read_file\">\nline 1\nline 2\n</tool_response>"));
+        assert_eq!(tool_prompt.matches("<tool_response").count(), 2);
+        let tool_ids = tok.render_chat_tokens(&tool_msgs, &opts).unwrap();
+        let decoded_tool = tok.decode(&tool_ids);
+        assert!(decoded_tool.contains("<tool_response tool=\"read_file\">\nline 1\nline 2\n</tool_response>"));
+        assert_eq!(decoded_tool.matches("<tool_response").count(), 2);
 
         // 3. Disallowed role rejected in render_chat_tokens and sanitized in render_chat_prompt.
         let evil_role = vec![ChatMessage {
