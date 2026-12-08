@@ -335,6 +335,14 @@
             128
           ]
         },
+        "moe_expert_budget_gib": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0.0,
+          "description": "GiB budget for device-resident routed MoE experts; null = unbounded (all experts resident)"
+        },
         "tir_enabled": {
           "type": "boolean"
         },
@@ -346,14 +354,6 @@
           "additionalProperties": {
             "type": "string"
           }
-        },
-        "expert_budget_gib": {
-          "type": [
-            "number",
-            "null"
-          ],
-          "minimum": 0.0,
-          "maximum": 512.0
         }
       }
     },

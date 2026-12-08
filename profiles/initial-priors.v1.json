@@ -890,7 +890,7 @@
         "source": "onyx-linux:yoris-3050-candidate-bench-2026-12-07 (MOD-38); Bonsai-27B-Q1_0 measured on RTX PRO 6000 sm_120, VRAM footprint arch-independent, decode extrapolated to sm_86 bandwidth",
         "engine_commit": null,
         "recorded_at": "2026-12-07T09:30:00-05:00",
-        "profile_sha256": "77fec89f0c4dafad52fae5596be6c9783305a6b687303fb88a3b399b686067ce"
+        "profile_sha256": "f561d1d6de702314e4120ea9fc195d09abfe39c907360629ecdcfa92140cc794"
       },
       "hardware_fingerprint": {
         "vendor": "nvidia",
@@ -937,6 +937,7 @@
         "prefill_chunk_rows": 512,
         "qsa_split_k": null,
         "moe_m_tile": null,
+        "moe_expert_budget_gib": null,
         "tir_enabled": true,
         "nvme_kv_slab": false,
         "extra_env": {}
@@ -971,10 +972,10 @@
       "profile_id": "sm86-rtx3080-10g-qwen4-v1",
       "provenance": {
         "status": "estimated_prior",
-        "source": "onyx-linux:mod-83-ampere-phase1-profile-2026-12-08; RTX 3080 10 GB sm_86 Ampere residency envelope for SUSAN-WORK proof lane; Qwen4-35B-A3B-Obliterated NVFP4-q8coda pack (34.0 GiB, experts section 18.375 GiB) with partial expert residency under a named budget",
+        "source": "MOD-83 wave 2 (2026-12-08); SUSAN-WORK RTX 3080 10GB sm_86 proof lane; expert budget derivation: 8.0 GiB usable VRAM (Phase 0 survey measured ~8043 MiB free on SUSAN-WORK) - 1.0 GiB min-free reserve - 0.5 GiB runtime reserve = 6.5 GiB; full Qwen4 expert footprint 23.3 GiB (36 layers x 128 x 4,478,992 B NVFP4 + 4 layers x 128 x 8,460,288 B Q8_0) so the budget declares partial residency by design",
         "engine_commit": null,
-        "recorded_at": "2026-12-08T06:30:00-05:00",
-        "profile_sha256": "c08231d870c3e8025389c5c3dae29655d96f1fc221149a615bd4b166e957eea6"
+        "recorded_at": "2026-12-08T06:00:00-05:00",
+        "profile_sha256": "6ba0a6db6be51051546e00b5f42b6ffec43ab70bda0241d6f0098cce82efa7aa"
       },
       "hardware_fingerprint": {
         "vendor": "nvidia",
@@ -1021,21 +1022,21 @@
         "prefill_chunk_rows": 512,
         "qsa_split_k": null,
         "moe_m_tile": null,
+        "moe_expert_budget_gib": 6.5,
         "tir_enabled": true,
         "nvme_kv_slab": false,
-        "expert_budget_gib": 3.5,
         "extra_env": {}
       },
       "safety_envelope": {
-        "estimated_vram_gib": 9.2,
-        "min_free_vram_gib": 0.8,
+        "estimated_vram_gib": 8.0,
+        "min_free_vram_gib": 1.0,
         "host_ram_reserve_pct": 5.0,
         "max_temp_c": 83,
         "turbofit_ceiling_tier": "10gb-dedicated",
         "stepdown_ladder": [
           "max_ctx:4096",
           "kv_quant:q4_0",
-          "expert_budget:2.0"
+          "turbofit:10gb-dense-4b"
         ]
       },
       "scorecard": {
@@ -1046,7 +1047,9 @@
         "c1_decode_tok_s": null,
         "c1_code_tir_decode_tok_s": null,
         "c4_aggregate_tok_s": null,
-        "c8_aggregate_tok_s": null
+        "c8_aggregate_tok_s": null,
+        "parity_canary_passed": null,
+        "composite_score": null
       }
     }
   ]
