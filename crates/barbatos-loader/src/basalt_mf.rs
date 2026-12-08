@@ -252,7 +252,7 @@ fn derive_vision_tower(
         );
     }
     let merger_inner = fc1.shape[0] as usize;
-    if merger_inner % hidden_size != 0 {
+    if !merger_inner.is_multiple_of(hidden_size) {
         bail!(
             "vision merger inner dim {merger_inner} is not a multiple of hidden size {hidden_size}"
         );
