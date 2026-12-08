@@ -525,6 +525,7 @@ impl Qwen4Executor {
     /// whole stream is validated up front (vision row count must match
     /// the image_pad count exactly), then chunked like the text path,
     /// with each chunk handed exactly its own vision rows in order.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_tokens_logits_with_vision(
         &mut self,
         slot: &mut Qwen4SlotStateGpu,
@@ -570,6 +571,7 @@ impl Qwen4Executor {
         self.stream.sync()?;
         Ok(host)
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_chunk_inner(
         &mut self,
         mut target: Qwen4SlotTarget<'_, '_>,

@@ -955,9 +955,6 @@ impl Qwen4PeerRuntime {
             }
             None => None,
         };
-        let active_passes;
-        let loop_mode: String;
-        let cached_prompt_tokens: usize;
         // Rolling 4-token-aligned conversation checkpoint anchored at the last `<|im_end|>`
         // (strictly BEFORE the ephemeral `<|im_start|>assistant\n<think>\n` suffix that gets
         // replaced once the assistant reply is added on the next turn) -> guaranteed hit every turn!
@@ -972,14 +969,14 @@ impl Qwen4PeerRuntime {
         } else {
             0
         };
-        let restored = {
+        let (restored, active_passes, loop_mode) = {
             let mut exec = self.exec.lock();
             let orig_passes = exec.loop_cfg.passes;
             if let Some(p) = passes_override {
                 exec.loop_cfg.passes = p.clamp(1, self.max_passes);
             }
-            active_passes = exec.loop_cfg.passes;
-            loop_mode = if exec.loop_v4.is_some() && active_passes > 1 {
+            let active_passes = exec.loop_cfg.passes;
+            let loop_mode = if exec.loop_v4.is_some() && active_passes > 1 {
                 format!("qwen4-loop-v4-t{active_passes}")
             } else if active_passes > 1 {
                 format!("qwen4-loop-exit-t{active_passes}")
@@ -989,15 +986,15 @@ impl Qwen4PeerRuntime {
             let r = if use_overlay || vision.is_some() {
                 None
             } else {
-                slot.try_restore_prefix_snap(&prompt_ids, active_passes, &exec.stream)?
+                slot.try_restore_prefix_snap(prompt_ids, active_passes, &exec.stream)?
             };
             if r.is_none() {
                 slot.reset(&exec.stream)?;
             }
             exec.loop_cfg.passes = orig_passes;
-            r
+            (r, active_passes, loop_mode)
         };
-        cached_prompt_tokens = restored.unwrap_or(0);
+        let cached_prompt_tokens = restored.unwrap_or(0);
         let tail_start = if let Some(snap_pos) = restored {
             if conv_pos > snap_pos && conv_pos < prompt_ids.len() {
                 if self.prefill_segment_yielding(
