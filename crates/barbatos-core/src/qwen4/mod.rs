@@ -16,6 +16,7 @@ pub mod slot;
 pub mod spec_trait;
 pub mod speculative;
 pub mod tir_runner;
+pub mod vision;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
