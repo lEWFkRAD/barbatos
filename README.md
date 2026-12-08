@@ -1,25 +1,34 @@
 <p align="center">
-  <img src="assets/barbatos-hero.jpg" alt="BARBATOS // ASW-G-08 Twin-Reactor Looped-MoE Engine" width="100%" />
+  <img src="assets/barbatos-hero.jpg" alt="BARBATOS // ASW-G-08 Looped-MoE Inference Engine" width="100%" />
 </p>
 
 <h1 align="center">BARBATOS (<code>ASW-G-08</code>)</h1>
 
 <p align="center">
-  <strong>Native Rust + NVIDIA Blackwell (<code>sm_120a</code>) Twin-Reactor MoE Inference Engine</strong><br/>
-  Co-Resident <code>Inkling 2 Mini</code> (Motor A · 320K Ctx · 590K Hot KV) + <code>Qwen4-35B-A3B</code> (Motor B · 6 &times; 320K Lanes + 1 &times; 65K Peer) · Adaptive Batched DFlash2 · EVOI Optimal Stopping · UTF-8 Byte-Trie KL-Barycenter · Native In-Loop TIR · Zero-Restart Surgical RSI Overlays
+  <strong>Native Rust + NVIDIA MoE Inference Engine</strong><br/>
+  Production configuration: <code>Qwen4-35B-A3B</code> standalone on <code>:8012</code> &#183; Adaptive Batched DFlash2 &#183; Native In-Loop TIR &#183; Parallel Tool-Call Batches &#183; Hardware Profiles from Blackwell <code>sm_120a</code> to Ampere <code>sm_86</code>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-7_Crates-DEA584?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" />
   <img src="https://img.shields.io/badge/CUDA-sm__120a_Blackwell-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA sm_120a" />
-  <img src="https://img.shields.io/badge/Peak_Decode-535_tok%2Fs_(C%3D6)-2B4C59?style=for-the-badge" alt="535 tok/s Peak Decode" />
-  <img src="https://img.shields.io/badge/AIME_2025_(16K_TIR)-90.0%25_(27%2F30)-E63946?style=for-the-badge" alt="AIME 2025 90%" />
-  <img src="https://img.shields.io/badge/MATH--500_(8K_TIR)-91.0%25_(455%2F500)-3A86FF?style=for-the-badge" alt="MATH-500 91%" />
+  <img src="https://img.shields.io/badge/Production-Qwen4--35B--A3B_Standalone-2B4C59?style=for-the-badge" alt="Production: Qwen4-35B-A3B standalone" />
 </p>
 
 ---
 
-**Barbatos (`ASW-G-08`)** is a ground-up **Rust + CUDA 13.0 (`sm_120a`)** single-process, single-GPU **Twin-Reactor** inference engine that co-hosts two full-context Mixture-of-Experts models simultaneously on one **RTX PRO 6000 Blackwell (`96 GiB`)** — zero model swapping, full CUDA Graphs, exact GPU `top_k/top_p/min_p` sampling, and native in-loop Tool-Integrated Reasoning (TIR):
+**Barbatos (`ASW-G-08`)** is a ground-up **Rust + CUDA** single-process, single-GPU Mixture-of-Experts inference engine with full CUDA Graphs, exact GPU `top_k/top_p/min_p` sampling, and native in-loop Tool-Integrated Reasoning (TIR). Barbatos is the successor to the Basalt engine; Basalt ran on `:8011` and is now off.
+
+## Current Production Configuration
+
+Since 2026-12-06, Barbatos on `:8012` runs the **Qwen4-35B-A3B pack alone**. Inkling is not loaded, and there is no dual or peer arrangement in the running engine. The `:8010` door routes by what the engine advertises: `qwen4-35b-a3b` serves under its own name, and a request for `inkling2-mini` returns an honest error instead of being silently served by Qwen.
+
+- **Qwen4-35B-A3B (standalone):** 40-layer hybrid **Gated DeltaNet (GDN)** (`30`) + **Query-Sparse Attention (QSA)** (`10`) + 4-stream **Hyper-Connections (HC)** (`NVFP4 + Q8_0`), isolated chat lanes with pass-aware prefix and conversation checkpoints, mmap + background-prewarmed `Q4_0` Per-Layer Embeddings (`0 GiB` VRAM), CUDA-Graphed **Adaptive Batched DFlash2** (`B=1->K=8`, `B=2->K=4`, `B=3->K=2`, `B=4..6->K=1`) with L2-resident 32K draft head & Prompt-Lookup, native in-loop **TIR** (`python_calc`, `ctx_grep`, `ctx_lines`, `ctx_info`), **parallel tool-call batches** in the TIR FSM, worker pool, and generation loops (MOD-76, merged to main 2026-12-07), plus optional reversible **Open-Channel `v4` (`T=3`, `L12..27`)** loop adapter & per-request `loop_passes` (`1..=3`) / `qwen4-35b-a3b-fast` routing.
+- Standalone mode is automatic: when the `--model` pack is a Qwen4 pack and `--peer-model` is omitted, the server loads Qwen4 through the standalone path and serves `qwen4-35b-a3b` (plus the `qwen4-35b-a3b-fast` alias). `serve --max-ctx` defaults to `262144`. The 320K context and 590K hot KV figures in the historical sections below are pack and lane capabilities of the co-resident configuration, not the shipped default.
+
+## Historical / Optional: Co-Resident Twin-Reactor (Dual-Motor) Mode
+
+The engine code still supports the co-resident Twin-Reactor configuration: pass an Inkling pack as `--model` and a Qwen4 pack as `--peer-model` and both motors load in one process on one **RTX PRO 6000 Blackwell (`96 GiB`)**, with zero model swapping. This was the production configuration until 2026-12-06. It is **not** the current deployment, and the Motor A, Motor B, and Barycenter descriptions below describe that mode only.
 
 - **Motor A (Cobalt Reactor) — `Inkling 2 Mini`:** 48-visit looped MoE (`NVFP4 + Q8_0`) with **full native SWA**, Split-State Paged CoW KV (**`589,824` hot FP8 KV tokens** across `36,864` GPU pages + Cross-Loop `ResidualQuant` INT2 compaction + RAM/NVMe spill), `12` micro-state slots (`8` active + `4` TIR rollback/`fork_think` reserve), exact sampled & batched 5-layer GPU **DFlash2**, native in-loop **TIR**, and zero-restart **Surgical RSI** expert overlays.
 - **Motor B (Crimson Reactor) — `Qwen4-35B-A3B`:** 40-layer hybrid **Gated DeltaNet (GDN)** (`30`) + **Query-Sparse Attention (QSA)** (`10`) + 4-stream **Hyper-Connections (HC)** (`NVFP4 + Q8_0`), **`6 × 320K` isolated chat lanes + `1 × 65K` dedicated peer/barycenter tail lane** (`7` slots), mmap + background-prewarmed `Q4_0` Per-Layer Embeddings (`0 GiB` VRAM), CUDA-Graphed **Adaptive Batched DFlash2** (`B=1→K=8`, `B=2→K=4`, `B=3→K=2`, `B=4..6→K=1`) with L2-resident 32K draft head & Prompt-Lookup, native in-loop **TIR** (`python_calc`, `ctx_grep`, `ctx_lines`, `ctx_info`), plus optional reversible **Open-Channel `v4` (`T=3`, `L12..27`)** loop adapter & per-request `loop_passes` (`1..=3`) / `qwen4-35b-a3b-fast` routing.
@@ -31,7 +40,9 @@
 
 ---
 
-## Twin-Reactor Architecture
+## Twin-Reactor Architecture (Historical / Optional Mode)
+
+This diagram shows the co-resident dual-motor mode. The current production deployment is the Qwen4 standalone configuration described above.
 
 ```mermaid
 flowchart LR
@@ -54,7 +65,9 @@ flowchart LR
 
 ---
 
-## Verified Benchmark Receipts
+## Historical Benchmark Receipts: Co-Resident Dual-Motor Configuration (Measured 2026-12-05)
+
+> These receipts were measured on 2026-12-05 in the co-resident Twin-Reactor configuration (Inkling Motor A + Qwen4 Motor B on `:8012`). That configuration was retired on 2026-12-06. The numbers below, including the combined `barbatos` (Twin-Reactor) columns, the 535 tok/s class throughput figures, and the throughput table, do not describe the current Qwen4-only production deployment. No Qwen4-only benchmark set has been published yet.
 
 All scores below are evaluated on the official cached datasets with deterministic graders (`python_calc` TIR enabled uniformly across all three arms; `0` errors across completed suites). Full details live in [`BARBATOS-EVAL-REPORT.md`](BARBATOS-EVAL-REPORT.md).
 
@@ -122,6 +135,24 @@ All scores below are evaluated on the official cached datasets with deterministi
 
 ---
 
+## Hardware Profiles
+
+Barbatos ships a hardware profile system (`profiles/`, loaded with `--profile` / `--profile-id`) that carries per-GPU runtime priors and configuration, including the TurboFit ceiling handoff. Profiles on main today:
+
+- `profiles/initial-priors.v1.json` (initial priors registry)
+- `profiles/sm86-rtx3050-6g-bonsai.v1.json` (Ampere `sm_86`, RTX 3050 6 GB, MOD-38)
+
+The production target remains Blackwell `sm_120a` on the RTX PRO 6000 (96 GiB). The `sm_86` profile proves the profile path on a 6 GB Ampere card; it does not by itself prove larger card tiers.
+
+---
+
+## In Development (Not on Main)
+
+- **macOS Metal port** (branch `jeff/barbatos-metal-port`): a real Metal GPU backend, built and verified on the Mac mini (Apple Silicon) with 18/18 Metal parity tests at zero max error and an untuned first-build decode baseline of 4.6 tok/s on the Qwen4 standalone path. Not merged to main. The dual-motor and Inkling Metal paths are still stubs.
+- **MTP speculative decoding** (branch `feat/spec-selector-mtp`): a `--spec dflash2|mtp|none` selector with hard pre-load validation, an MTP loader, and an MTP forward. DFlash2 and MTP are alternatives per run, never both. No MTP forward has executed yet, and the production Qwen4 pack has no MTP head (the Looped pack is the test target). Not merged to main.
+
+---
+
 ## Quickstart
 
 ### 1. Build & Run Blackwell Hardware Parity Tests
@@ -152,7 +183,16 @@ python3 tools/pack_qwen4_basalt.py \
   --max-tokens 512 --reasoning-effort high
 ```
 
-### 4. Launch Co-Resident Barbatos Twin-Reactor Server (`:8012`)
+### 4. Launch the Production Server: Qwen4 Standalone (`:8012`)
+
+```bash
+./target/release/barbatos serve \
+  --model /path/to/Qwen4-35B-A3B.basalt
+```
+
+Standalone mode is selected automatically when the `--model` pack is a Qwen4 pack and `--peer-model` is not passed. Defaults: `--bind 127.0.0.1:8012` and `--max-ctx 262144`. Exposes `qwen4-35b-a3b` (plus the `qwen4-35b-a3b-fast` alias) over OpenAI-compatible `/v1/chat/completions`.
+
+### 5. Optional: Launch the Co-Resident Twin-Reactor Server (Historical Mode)
 
 ```bash
 ./target/release/barbatos serve \
@@ -165,13 +205,13 @@ python3 tools/pack_qwen4_basalt.py \
   --auto-residual-compact
 ```
 
-Exposes `barbatos`, `barbatos-barycenter`, `inkling2-mini`, and `qwen4-35b-a3b` (plus `dual-motor` / `dual-barycenter` aliases) over OpenAI-compatible `/v1/chat/completions`.
+Exposes `barbatos`, `barbatos-barycenter`, `inkling2-mini`, and `qwen4-35b-a3b` (plus `dual-motor` / `dual-barycenter` aliases) over OpenAI-compatible `/v1/chat/completions`. This is the configuration that ran in production until 2026-12-06; the code still supports it, but it is not the current deployment.
 
 ---
 
 ## Interactive Visuals & Deep Dives
 
-- **[`barbatos_dual_motor_spec.pdf`](barbatos_dual_motor_spec.pdf)** — One-page architecture & live benchmark spec sheet (lanes, 320K context / 590K hot KV, `C=1..C=6` speeds, and TIR coupling).
+- **[`barbatos_dual_motor_spec.pdf`](barbatos_dual_motor_spec.pdf)** — One-page architecture & benchmark spec sheet (co-resident era, measured 2026-12-05) (lanes, 320K context / 590K hot KV, `C=1..C=6` speeds, and TIR coupling).
 - **[`BARBATOS-EVAL-REPORT.md`](BARBATOS-EVAL-REPORT.md)** — Full benchmark receipts, EVOI trigger telemetry, and Blackwell speed climb numbers.
 - **[`DUAL-MOTOR-SPEC.md`](DUAL-MOTOR-SPEC.md)** — Mathematical & engineering specification for EVOI v3 optimal stopping, UTF-8 Byte-Trie KL-Barycenter, and Plato's Key.
 - **[`barbatos-rack-explainer.html`](barbatos-rack-explainer.html)** — Interactive Twin-Reactor Blackwell rack & kernel architecture diagram.
