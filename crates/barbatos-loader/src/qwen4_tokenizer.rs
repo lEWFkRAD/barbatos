@@ -57,69 +57,142 @@ fn decode_base64(input: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn gpt2_byte_decoder() -> HashMap<char, u8> {
+    let mut bs: Vec<u32> = Vec::with_capacity(256);
+    for b in 33u32..=126 {
+        bs.push(b);
+    }
+    for b in 161u32..=172 {
+        bs.push(b);
+    }
+    for b in 174u32..=255 {
+        bs.push(b);
+    }
+    let mut cs = bs.clone();
+    let mut n = 0u32;
+    for b in 0u32..=255 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + n);
+            n += 1;
+        }
+    }
+    let mut dec = HashMap::with_capacity(256);
+    for (b, c) in bs.into_iter().zip(cs.into_iter()) {
+        dec.insert(char::from_u32(c).unwrap(), b as u8);
+    }
+    dec
+}
+
 impl Qwen4Tokenizer {
     pub fn from_assets(assets: &TokenizerAssets) -> Result<Self> {
-        let tiktoken_src = assets
-            .tiktoken_model
-            .as_deref()
-            .ok_or_else(|| anyhow!("missing tokenizer/tiktoken.model in Qwen4 pack"))?;
         let mut encoder = HashMap::with_capacity(250_000);
         let mut id_to_bytes: Vec<Vec<u8>> = Vec::with_capacity(248_320);
+        let mut special_tokens: Vec<(String, u32)> = Vec::with_capacity(276);
+        let mut special_by_name: HashMap<String, u32> = HashMap::with_capacity(276);
 
-        for line in tiktoken_src.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
+        if let Some(tiktoken_src) = assets.tiktoken_model.as_deref() {
+            for line in tiktoken_src.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let (b64, rank_str) = line
+                    .split_once(' ')
+                    .ok_or_else(|| anyhow!("malformed tiktoken.model line: {line}"))?;
+                let rank: u32 = rank_str.parse()?;
+                if rank > MAX_VOCAB_ID {
+                    bail!("tiktoken.model rank {rank} exceeds max allowed {MAX_VOCAB_ID}");
+                }
+                let raw = decode_base64(b64)?;
+                let idx = rank as usize;
+                if id_to_bytes.len() <= idx {
+                    id_to_bytes.resize(idx + 1, Vec::new());
+                }
+                id_to_bytes[idx] = raw.clone();
+                encoder.insert(raw, rank);
             }
-            let (b64, rank_str) = line
-                .split_once(' ')
-                .ok_or_else(|| anyhow!("malformed tiktoken.model line: {line}"))?;
-            let rank: u32 = rank_str.parse()?;
-            if rank > MAX_VOCAB_ID {
-                bail!("tiktoken.model rank {rank} exceeds max allowed {MAX_VOCAB_ID}");
+            let num_base = id_to_bytes.len();
+            let final_vocab = num_base
+                .checked_add(276)
+                .ok_or_else(|| anyhow!("vocab size overflow"))?;
+            if final_vocab > (MAX_VOCAB_ID as usize) + 1 {
+                bail!("total Qwen4 vocab size {final_vocab} exceeds max allowed");
             }
-            let raw = decode_base64(b64)?;
-            let idx = rank as usize;
-            if id_to_bytes.len() <= idx {
-                id_to_bytes.resize(idx + 1, Vec::new());
-            }
-            id_to_bytes[idx] = raw.clone();
-            encoder.insert(raw, rank);
-        }
-        let num_base = id_to_bytes.len();
-        let final_vocab = num_base
-            .checked_add(276)
-            .ok_or_else(|| anyhow!("vocab size overflow"))?;
-        if final_vocab > (MAX_VOCAB_ID as usize) + 1 {
-            bail!("total Qwen4 vocab size {final_vocab} exceeds max allowed");
-        }
-        id_to_bytes.resize(final_vocab, Vec::new());
+            id_to_bytes.resize(final_vocab, Vec::new());
 
-        // Parse known special tokens from tokenizer_config.json (`added_tokens_decoder`)
-        let mut known_specials: HashMap<u32, String> = HashMap::new();
-        if let Some(ref cfg_str) = assets.tokenizer_config_json {
-            if let Ok(cfg) = serde_json::from_str::<Value>(cfg_str) {
-                if let Some(map) = cfg.get("added_tokens_decoder").and_then(|v| v.as_object()) {
-                    for (id_s, val) in map {
-                        if let Ok(id) = id_s.parse::<u32>() {
-                            if let Some(content) = val.get("content").and_then(|v| v.as_str()) {
-                                known_specials.insert(id, content.to_string());
+            // Parse known special tokens from tokenizer_config.json (`added_tokens_decoder`)
+            let mut known_specials: HashMap<u32, String> = HashMap::new();
+            if let Some(ref cfg_str) = assets.tokenizer_config_json {
+                if let Ok(cfg) = serde_json::from_str::<Value>(cfg_str) {
+                    if let Some(map) = cfg.get("added_tokens_decoder").and_then(|v| v.as_object()) {
+                        for (id_s, val) in map {
+                            if let Ok(id) = id_s.parse::<u32>() {
+                                if let Some(content) = val.get("content").and_then(|v| v.as_str()) {
+                                    known_specials.insert(id, content.to_string());
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        let mut special_tokens = Vec::with_capacity(276);
-        let mut special_by_name = HashMap::with_capacity(276);
-        for tid in (num_base as u32)..(final_vocab as u32) {
-            let name = known_specials
-                .remove(&tid)
-                .unwrap_or_else(|| format!("<|reserved_token_{tid}|>"));
-            id_to_bytes[tid as usize] = name.as_bytes().to_vec();
-            special_by_name.insert(name.clone(), tid);
-            special_tokens.push((name, tid));
+            for tid in (num_base as u32)..(final_vocab as u32) {
+                let name = known_specials
+                    .remove(&tid)
+                    .unwrap_or_else(|| format!("<|reserved_token_{tid}|>"));
+                id_to_bytes[tid as usize] = name.as_bytes().to_vec();
+                special_by_name.insert(name.clone(), tid);
+                special_tokens.push((name, tid));
+            }
+        } else if !assets.vocab_json.trim().is_empty() {
+            // Fallback for GGUF-derived GPT-2 byte-level BPE Qwen4 packs (`vocab.json` + `token_type.json`).
+            let vocab_map: HashMap<String, u32> = serde_json::from_str(&assets.vocab_json)?;
+            let mut max_id = 0usize;
+            for &id in vocab_map.values() {
+                if id > MAX_VOCAB_ID {
+                    bail!("vocab.json token ID {id} exceeds max allowed {MAX_VOCAB_ID}");
+                }
+                max_id = max_id.max(id as usize);
+            }
+            id_to_bytes.resize(max_id + 1, Vec::new());
+            let token_types: Vec<i32> = assets
+                .token_type_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<i32>>(s).ok())
+                .unwrap_or_default();
+            let byte_dec = gpt2_byte_decoder();
+            for (piece, tid) in vocab_map {
+                let idx = tid as usize;
+                let ttype = token_types.get(idx).copied().unwrap_or(1);
+                let is_special = ttype == 3 || ttype == 4 || ttype == 5 || idx >= 248_044;
+                if is_special {
+                    id_to_bytes[idx] = piece.as_bytes().to_vec();
+                    if ttype == 3 {
+                        special_by_name.insert(piece.clone(), tid);
+                        special_tokens.push((piece, tid));
+                    }
+                } else {
+                    let mut raw = Vec::with_capacity(piece.len());
+                    let mut ok = true;
+                    for ch in piece.chars() {
+                        if let Some(&b) = byte_dec.get(&ch) {
+                            raw.push(b);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        id_to_bytes[idx] = raw.clone();
+                        encoder.insert(raw, tid);
+                    } else {
+                        id_to_bytes[idx] = piece.as_bytes().to_vec();
+                    }
+                }
+            }
+        } else {
+            bail!("missing tokenizer/tiktoken.model and tokenizer/vocab.json in Qwen4 pack");
         }
         special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 

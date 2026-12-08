@@ -801,9 +801,16 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "barbatos-srv-sup-{label}-{}-{nanos}-{n}",
-            std::process::id()
+        let base = if cfg!(target_os = "macos") {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let short_label: String = label.chars().take(8).collect();
+        let dir = base.join(format!(
+            "bsup-{short_label}-{}-{}-{n}",
+            std::process::id(),
+            nanos % 1_000_000_000
         ));
         ensure_private_dir(&dir).unwrap();
         dir

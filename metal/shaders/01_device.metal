@@ -1,0 +1,529 @@
+// ============================================================================
+// Device, Sampling, Penalties, & Contrastive Blend Kernels (device.cu parity)
+// ============================================================================
+
+struct GumbelSampleParams {
+    float inv_temp;
+    uint32_t per_row;
+    uint64_t seed;
+};
+
+struct SampleTopKpParams {
+    float inv_temp;
+    float min_p;
+    float top_p;
+    int32_t top_k;
+    uint64_t seed;
+    uint32_t per_row;
+    uint32_t _pad;
+};
+
+struct LogitPenaltyDesc {
+    float presence_penalty;
+    float frequency_penalty;
+    float repetition_penalty;
+    int32_t n_entries;
+    int32_t entry_offset;
+    int32_t _pad0;
+    int32_t _pad1;
+    int32_t _pad2;
+};
+
+kernel void vec_add_f32_kernel(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int32_t& n [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    int32_t idx = int32_t(gid);
+    if (idx < n) {
+        out[idx] = a[idx] + b[idx];
+    }
+}
+
+kernel void argmax_f32_kernel(
+    device const float* logits [[buffer(0)]],
+    device int32_t* out_ids [[buffer(1)]],
+    constant int32_t& vocab [[buffer(2)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    device const float* row = logits + ulong(r) * ulong(vocab);
+    float best_v = -INFINITY;
+    int32_t best_i = 0;
+    for (int32_t i = int32_t(tid); i < vocab; i += int32_t(tg_size)) {
+        float v = row[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    simd_argmax_reduce(best_v, best_i);
+
+    threadgroup float sm_v[8];
+    threadgroup int32_t sm_i[8];
+    if ((tid & 31u) == 0u) {
+        sm_v[tid >> 5] = best_v;
+        sm_i[tid >> 5] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float fv = sm_v[0];
+        int32_t fi = sm_i[0];
+        uint n_warps = tg_size >> 5;
+        for (uint w = 1u; w < n_warps; ++w) {
+            if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                fv = sm_v[w];
+                fi = sm_i[w];
+            }
+        }
+        out_ids[r] = fi;
+    }
+}
+
+kernel void sample_gumbel_f32_kernel(
+    device const float* logits [[buffer(0)]],
+    device int32_t* out_ids [[buffer(1)]],
+    device const GumbelSampleParams* params [[buffer(2)]],
+    constant int32_t& vocab [[buffer(3)]],
+    constant uint32_t& has_params [[buffer(4)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    device const float* row = logits + ulong(r) * ulong(vocab);
+
+    float inv_temp = 0.0f;
+    uint64_t seed_val = 0ull;
+    if (has_params != 0u) {
+        uint idx = (params[0].per_row != 0u) ? r : 0u;
+        inv_temp = params[idx].inv_temp;
+        seed_val = params[idx].seed;
+    }
+
+    float best_v = -INFINITY;
+    int32_t best_i = 0;
+    for (int32_t i = int32_t(tid); i < vocab; i += int32_t(tg_size)) {
+        float v = row[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    simd_argmax_reduce(best_v, best_i);
+
+    threadgroup float sm_v[8];
+    threadgroup int32_t sm_i[8];
+    if ((tid & 31u) == 0u) {
+        sm_v[tid >> 5] = best_v;
+        sm_i[tid >> 5] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float fv = sm_v[0];
+        int32_t fi = sm_i[0];
+        uint n_warps = tg_size >> 5;
+        for (uint w = 1u; w < n_warps; ++w) {
+            if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                fv = sm_v[w];
+                fi = sm_i[w];
+            }
+        }
+        sm_v[0] = fv;
+        sm_i[0] = fi;
+        if (inv_temp <= 0.0f) {
+            out_ids[r] = fi;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (inv_temp <= 0.0f) return;
+
+    float row_max = sm_v[0];
+    float thresh = row_max - (3.0f / inv_temp);
+    uint64_t base_seed = seed_val ^ (uint64_t(r + 1u) * 0x9e3779b97f4a7c15ull);
+
+    float s_best_v = -INFINITY;
+    int32_t s_best_i = sm_i[0];
+    for (int32_t i = int32_t(tid); i < vocab; i += int32_t(tg_size)) {
+        float lv = row[i];
+        if (lv >= thresh) {
+            uint64_t z = base_seed + uint64_t(i) * 0xbf58476d1ce4e5b9ull;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+            z ^= (z >> 31);
+            float g = gumbel_from_u64(z);
+            float v = fma(lv - row_max, inv_temp, g);
+            if (v > s_best_v) {
+                s_best_v = v;
+                s_best_i = i;
+            }
+        }
+    }
+    simd_argmax_reduce(s_best_v, s_best_i);
+    if ((tid & 31u) == 0u) {
+        sm_v[tid >> 5] = s_best_v;
+        sm_i[tid >> 5] = s_best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float fv = sm_v[0];
+        int32_t fi = sm_i[0];
+        uint n_warps = tg_size >> 5;
+        for (uint w = 1u; w < n_warps; ++w) {
+            if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                fv = sm_v[w];
+                fi = sm_i[w];
+            }
+        }
+        out_ids[r] = fi;
+    }
+}
+
+kernel void apply_penalties_f32_kernel(
+    device float* logits [[buffer(0)]],
+    device const LogitPenaltyDesc* descs [[buffer(1)]],
+    device const int32_t* token_ids [[buffer(2)]],
+    device const uint16_t* token_counts [[buffer(3)]],
+    constant int32_t& vocab [[buffer(4)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    LogitPenaltyDesc d = descs[r];
+    int32_t n = d.n_entries;
+    if (n <= 0) return;
+    float pp = d.presence_penalty;
+    float fp = d.frequency_penalty;
+    float rp = d.repetition_penalty;
+    bool has_rp = (rp > 0.0f && fabs(rp - 1.0f) > 1e-6f);
+    if (pp == 0.0f && fp == 0.0f && !has_rp) return;
+
+    device float* row = logits + ulong(r) * ulong(vocab);
+    int32_t off = d.entry_offset;
+    for (int32_t i = int32_t(tid); i < n; i += int32_t(tg_size)) {
+        int32_t tok = token_ids[off + i];
+        if (uint32_t(tok) < uint32_t(vocab)) {
+            uint16_t cnt = token_counts[off + i];
+            if (cnt > 0u) {
+                float v = row[tok];
+                if (has_rp) {
+                    v = (v > 0.0f) ? (v / rp) : (v * rp);
+                }
+                if (pp != 0.0f) {
+                    v -= pp;
+                }
+                if (fp != 0.0f) {
+                    v -= fp * float(cnt);
+                }
+                row[tok] = v;
+            }
+        }
+    }
+}
+
+kernel void sample_topkp_f32_kernel(
+    device const float* logits [[buffer(0)]],
+    device int32_t* out_ids [[buffer(1)]],
+    device const SampleTopKpParams* params [[buffer(2)]],
+    constant int32_t& vocab [[buffer(3)]],
+    constant uint32_t& has_params [[buffer(4)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    device const float* row = logits + ulong(r) * ulong(vocab);
+
+    float inv_temp = 0.0f;
+    float min_p = 0.05f;
+    float top_p = 1.0f;
+    int32_t top_k = 0;
+    uint64_t seed_val = 0ull;
+    if (has_params != 0u) {
+        uint idx = (params[0].per_row != 0u) ? r : 0u;
+        inv_temp = params[idx].inv_temp;
+        min_p = params[idx].min_p;
+        top_p = params[idx].top_p;
+        top_k = params[idx].top_k;
+        seed_val = params[idx].seed;
+    }
+
+    // Pass 1: exact row max & greedy argmax
+    float best_v = -INFINITY;
+    int32_t best_i = 0;
+    for (int32_t i = int32_t(tid); i < vocab; i += 256) {
+        float v = row[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    simd_argmax_reduce(best_v, best_i);
+
+    threadgroup float sm_v[8];
+    threadgroup int32_t sm_i[8];
+    if ((tid & 31u) == 0u) {
+        sm_v[tid >> 5] = best_v;
+        sm_i[tid >> 5] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float fv = sm_v[0];
+        int32_t fi = sm_i[0];
+        for (int w = 1; w < 8; ++w) {
+            if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                fv = sm_v[w];
+                fi = sm_i[w];
+            }
+        }
+        sm_v[0] = fv;
+        sm_i[0] = fi;
+        if (inv_temp <= 0.0f) {
+            out_ids[r] = fi;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (inv_temp <= 0.0f) return;
+
+    float row_max = sm_v[0];
+    int32_t argmax_id = sm_i[0];
+    float min_p_thresh = (min_p >= 1.0f) ? row_max : ((min_p > 0.0f) ? (row_max + log(min_p) / inv_temp) : -INFINITY);
+    uint64_t base_seed = seed_val ^ (uint64_t(r + 1u) * 0x9e3779b97f4a7c15ull);
+
+    int32_t eff_k = (top_k > 0) ? min(top_k, 64) : ((top_p > 0.0f && top_p < 1.0f) ? 64 : 0);
+    if (eff_k == 0) {
+        float s_best_v = -INFINITY;
+        int32_t s_best_i = argmax_id;
+        for (int32_t i = int32_t(tid); i < vocab; i += 256) {
+            float lv = row[i];
+            if (lv >= min_p_thresh) {
+                uint64_t z = base_seed + uint64_t(i) * 0xbf58476d1ce4e5b9ull;
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+                z ^= (z >> 31);
+                float g = gumbel_from_u64(z);
+                float v = fma(lv - row_max, inv_temp, g);
+                if (v > s_best_v) {
+                    s_best_v = v;
+                    s_best_i = i;
+                }
+            }
+        }
+        simd_argmax_reduce(s_best_v, s_best_i);
+        if ((tid & 31u) == 0u) {
+            sm_v[tid >> 5] = s_best_v;
+            sm_i[tid >> 5] = s_best_i;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float fv = sm_v[0];
+            int32_t fi = sm_i[0];
+            for (int w = 1; w < 8; ++w) {
+                if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                    fv = sm_v[w];
+                    fi = sm_i[w];
+                }
+            }
+            out_ids[r] = fi;
+        }
+        return;
+    }
+
+    // Exact top_k (<=64) + min_p + top_p nucleus filter in threadgroup memory
+    threadgroup float s_cv[512];
+    threadgroup int32_t s_ci[512];
+    threadgroup atomic_int s_hist[64];
+    threadgroup atomic_int s_cnt;
+    threadgroup float s_thresh2;
+    threadgroup float s_topk_v[64];
+    threadgroup int32_t s_topk_i[64];
+
+    if (tid == 0u) {
+        s_cv[0] = row_max;
+        s_ci[0] = argmax_id;
+        atomic_store_explicit(&s_cnt, 1, memory_order_relaxed);
+    }
+    if (tid < 64u) {
+        atomic_store_explicit(&s_hist[tid], (tid == 0u) ? 1 : 0, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float window_thresh = fmax(min_p_thresh, row_max - 8.0f / inv_temp);
+    for (int32_t i = int32_t(tid); i < vocab; i += 256) {
+        float lv = row[i];
+        if (i != argmax_id && lv >= window_thresh) {
+            int32_t slot = atomic_fetch_add_explicit(&s_cnt, 1, memory_order_relaxed);
+            if (slot < 512) {
+                s_cv[slot] = lv;
+                s_ci[slot] = i;
+            }
+            float diff = fmax(0.0f, (row_max - lv) * inv_temp);
+            int bin = min(63, int(diff * 8.0f));
+            atomic_fetch_add_explicit(&s_hist[bin], 1, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int32_t n_cand = atomic_load_explicit(&s_cnt, memory_order_relaxed);
+    if (n_cand > 512) {
+        if (tid == 0u) {
+            int acc = 0;
+            int cut_bin = 63;
+            for (int b = 0; b < 64; ++b) {
+                acc += atomic_load_explicit(&s_hist[b], memory_order_relaxed);
+                if (acc >= eff_k) {
+                    cut_bin = b;
+                    break;
+                }
+            }
+            s_thresh2 = fmax(min_p_thresh, row_max - (float(cut_bin + 1) * 0.125f) / inv_temp);
+            s_cv[0] = row_max;
+            s_ci[0] = argmax_id;
+            atomic_store_explicit(&s_cnt, 1, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float th2 = s_thresh2;
+        for (int32_t i = int32_t(tid); i < vocab; i += 256) {
+            float lv = row[i];
+            if (i != argmax_id && lv >= th2) {
+                int32_t slot = atomic_fetch_add_explicit(&s_cnt, 1, memory_order_relaxed);
+                if (slot < 512) {
+                    s_cv[slot] = lv;
+                    s_ci[slot] = i;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        n_cand = min(atomic_load_explicit(&s_cnt, memory_order_relaxed), 512);
+    }
+
+    if (n_cand <= 0) {
+        if (tid == 0u) out_ids[r] = argmax_id;
+        return;
+    }
+
+    int32_t k_take = min(eff_k, n_cand);
+    for (int step = 0; step < k_take; ++step) {
+        float lv = -INFINITY;
+        int32_t li = -1;
+        for (int idx = int(tid); idx < n_cand; idx += 256) {
+            float v = s_cv[idx];
+            if (v > lv || (v == lv && (li < 0 || s_ci[idx] < s_ci[li]))) {
+                lv = v;
+                li = idx;
+            }
+        }
+        for (ushort m = 16; m > 0; m >>= 1) {
+            float ov = simd_shuffle_xor(lv, m);
+            int32_t oi = simd_shuffle_xor(li, m);
+            if (ov > lv || (ov == lv && oi >= 0 && (li < 0 || s_ci[oi] < s_ci[li]))) {
+                lv = ov;
+                li = oi;
+            }
+        }
+        if ((tid & 31u) == 0u) {
+            sm_v[tid >> 5] = lv;
+            sm_i[tid >> 5] = li;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float fv = sm_v[0];
+            int32_t fi = sm_i[0];
+            for (int w = 1; w < 8; ++w) {
+                float wv = sm_v[w];
+                int32_t wi = sm_i[w];
+                if (wv > fv || (wv == fv && wi >= 0 && (fi < 0 || s_ci[wi] < s_ci[fi]))) {
+                    fv = wv;
+                    fi = wi;
+                }
+            }
+            if (fi >= 0) {
+                s_topk_v[step] = fv;
+                s_topk_i[step] = s_ci[fi];
+                s_cv[fi] = -INFINITY;
+            } else {
+                s_topk_v[step] = -INFINITY;
+                s_topk_i[step] = argmax_id;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        float probs[64];
+        float p_sum = 0.0f;
+        for (int j = 0; j < k_take; ++j) {
+            float pj = (s_topk_v[j] > -1e30f) ? exp((s_topk_v[j] - row_max) * inv_temp) : 0.0f;
+            probs[j] = pj;
+            p_sum += pj;
+        }
+        if (p_sum <= 0.0f) {
+            out_ids[r] = argmax_id;
+            return;
+        }
+        float inv_sum = 1.0f / p_sum;
+        int32_t n_keep = k_take;
+        if (top_p > 0.0f && top_p < 1.0f) {
+            float cum = 0.0f;
+            n_keep = 1;
+            for (int j = 0; j < k_take; ++j) {
+                cum += probs[j] * inv_sum;
+                n_keep = j + 1;
+                if (cum >= top_p) break;
+            }
+        }
+        float keep_sum = 0.0f;
+        for (int j = 0; j < n_keep; ++j) keep_sum += probs[j];
+        uint64_t z = base_seed + 0x9e3779b97f4a7c15ull;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+        z ^= (z >> 31);
+        float u = (float(uint32_t(z >> 41)) + 0.5f) * (1.0f / 8388608.0f);
+        float target = u * keep_sum;
+        float acc = 0.0f;
+        int32_t chosen = s_topk_i[0];
+        for (int j = 0; j < n_keep; ++j) {
+            acc += probs[j];
+            if (acc >= target) {
+                chosen = s_topk_i[j];
+                break;
+            }
+        }
+        out_ids[r] = chosen;
+    }
+}
+
+kernel void contrastive_blend_f32_kernel(
+    device float* dst [[buffer(0)]],
+    device const float* early [[buffer(1)]],
+    constant int32_t& n [[buffer(2)]],
+    constant float& alpha [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    float local_max = -INFINITY;
+    for (int32_t i = int32_t(tid); i < n; i += int32_t(tg_size)) {
+        local_max = fmax(local_max, dst[i]);
+    }
+    local_max = simd_max_f32(local_max);
+    threadgroup float sm[8];
+    if ((tid & 31u) == 0u) sm[tid >> 5] = local_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float m = sm[0];
+        uint n_warps = tg_size >> 5;
+        for (uint w = 1u; w < n_warps; ++w) m = fmax(m, sm[w]);
+        sm[0] = m - 2.30258509f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float thresh = sm[0];
+    for (int32_t i = int32_t(tid); i < n; i += int32_t(tg_size)) {
+        float v = dst[i];
+        if (v >= thresh) {
+            float e = early[i];
+            dst[i] = isfinite(e) ? ((1.0f + alpha) * v - alpha * e) : v;
+        } else {
+            dst[i] = -1.0e9f;
+        }
+    }
+}

@@ -13,8 +13,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::traits::{
-    Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry, ModelArch, ModelPack, PleTableSpec,
-    Qwen4ModelGeometry, TensorSpec, TokenizerAssets,
+    DenseI8TensorSpec, Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry, ModelArch, ModelPack,
+    PleTableSpec, Qwen4ModelGeometry, TensorSpec, TokenizerAssets,
 };
 
 pub const BASALTMF_MAGIC: &[u8; 8] = b"BASALTMF";
@@ -24,7 +24,7 @@ pub const SECTION_ENTRY_SIZE: usize = 128;
 pub const SECTION_ALIGN: u64 = 2 << 20;
 const MAX_SECTIONS: usize = 4096;
 const MAX_METADATA_SECTION_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_PLE_ROW_BYTES: usize = 72;
+const MAX_PLE_ROW_BYTES: usize = 136;
 
 #[derive(Debug, Clone)]
 pub struct SectionEntry {
@@ -55,7 +55,7 @@ unsafe impl Sync for PleMmap {}
 
 impl PleMmap {
     fn map_section(file: &File, offset: u64, bytes: u64) -> Option<Self> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             extern "C" {
                 fn mmap(
@@ -103,7 +103,7 @@ impl PleMmap {
                 len,
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (file, offset, bytes);
             None
@@ -118,7 +118,7 @@ impl PleMmap {
 
 impl Drop for PleMmap {
     fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             extern "C" {
                 fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
@@ -168,10 +168,12 @@ pub struct BasaltContainer {
     qwen4_geometry: Option<Qwen4ModelGeometry>,
     dflash2: Option<Dflash2Geometry>,
     tensors: BTreeMap<String, TensorSpec>,
+    dense_i8_tensors: BTreeMap<String, DenseI8TensorSpec>,
     experts: Vec<ExpertLayerSpec>,
     mtp_experts: Vec<ExpertLayerSpec>,
     rsi_patch_tag: Option<String>,
     ple_mmap: Option<PleMmap>,
+    token_embd_mmap: Option<PleMmap>,
     ple_prewarm_stop: Arc<AtomicBool>,
 }
 
@@ -295,9 +297,16 @@ impl BasaltContainer {
         let arch_str = meta
             .get("arch")
             .and_then(|v| v.as_str())
+            .or_else(|| {
+                meta.get("gguf_kv")
+                    .and_then(|kv| kv.get("general.architecture"))
+                    .and_then(|v| v.as_str())
+            })
             .unwrap_or("unknown");
-        if arch_str != "inkling2" && arch_str != "qwen4_moe" {
-            bail!("unsupported pack architecture '{arch_str}' (expected 'inkling2' or 'qwen4_moe')");
+        if arch_str != "inkling2" && arch_str != "qwen4_moe" && arch_str != "qwen4exp" {
+            bail!(
+                "unsupported pack architecture '{arch_str}' (expected 'inkling2', 'qwen4_moe', or 'qwen4exp')"
+            );
         }
 
         let kv = meta
@@ -305,16 +314,20 @@ impl BasaltContainer {
             .and_then(|v| v.as_object())
             .ok_or_else(|| anyhow!("meta missing gguf_kv"))?;
 
-        let (geometry, qwen4_geometry, dflash2, n_layers) = if arch_str == "qwen4_moe" {
+        let (geometry, qwen4_geometry, dflash2, n_layers) = if arch_str == "qwen4_moe"
+            || arch_str == "qwen4exp"
+        {
+            let is_exp = arch_str == "qwen4exp";
+            let pfx = if is_exp { "qwen4exp" } else { "qwen4_moe" };
             let get_qu = |suffix: &str| -> Result<usize> {
-                let key = format!("qwen4_moe.{suffix}");
+                let key = format!("{pfx}.{suffix}");
                 kv.get(&key)
                     .and_then(|v| v.as_u64())
                     .map(|x| x as usize)
                     .ok_or_else(|| anyhow!("missing gguf_kv '{key}'"))
             };
             let get_qf = |suffix: &str, default: f32| -> f32 {
-                let key = format!("qwen4_moe.{suffix}");
+                let key = format!("{pfx}.{suffix}");
                 kv.get(&key)
                     .and_then(|v| v.as_f64())
                     .map(|x| x as f32)
@@ -322,37 +335,84 @@ impl BasaltContainer {
             };
             let n_layers = get_qu("block_count")?;
             let n_embd = get_qu("embedding_length")?;
-            let n_vocab = get_qu("vocab_size").unwrap_or(248320);
+            let n_vocab = get_qu("vocab_size")
+                .ok()
+                .or_else(|| {
+                    kv.get("tokenizer.ggml.tokens")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                })
+                .unwrap_or(248320);
             let context_length = get_qu("context_length").unwrap_or(1048576);
-            let hc_count = get_qu("hc_count").unwrap_or(4);
-            let hc_lowrank = get_qu("hc_lowrank").unwrap_or(256);
+            let hc_count = if is_exp {
+                get_qu("hyper_connection.count").unwrap_or(4)
+            } else {
+                get_qu("hc_count").unwrap_or(4)
+            };
+            let hc_lowrank = if is_exp {
+                get_qu("hyper_connection.low_rank").unwrap_or(256)
+            } else {
+                get_qu("hc_lowrank").unwrap_or(256)
+            };
             let n_head = get_qu("attention.head_count")?;
             let n_head_kv = get_qu("attention.head_count_kv")?;
             let head_dim = get_qu("attention.key_length")?;
             let rms_eps = get_qf("attention.layer_norm_rms_epsilon", 1e-6);
-            let full_pattern: Vec<bool> = kv
+            let full_pattern: Vec<bool> = if let Some(arr) = kv
                 .get("qwen4_moe.attention.full_pattern")
                 .and_then(|v| v.as_array())
-                .ok_or_else(|| anyhow!("missing qwen4_moe.attention.full_pattern"))?
-                .iter()
-                .map(|x| x.as_bool().unwrap_or_else(|| x.as_u64().unwrap_or(0) != 0))
-                .collect();
+            {
+                arr.iter()
+                    .map(|x| x.as_bool().unwrap_or_else(|| x.as_u64().unwrap_or(0) != 0))
+                    .collect()
+            } else if let Some(arr) = kv
+                .get("qwen4exp.attention.recurrent_layers")
+                .and_then(|v| v.as_array())
+            {
+                arr.iter()
+                    .map(|x| !x.as_bool().unwrap_or_else(|| x.as_u64().unwrap_or(0) != 0))
+                    .collect()
+            } else {
+                bail!("missing qwen4_moe.attention.full_pattern / qwen4exp.attention.recurrent_layers");
+            };
             if full_pattern.len() != n_layers {
-                bail!("full_pattern length {} != n_layers {}", full_pattern.len(), n_layers);
+                bail!(
+                    "full_pattern length {} != n_layers {}",
+                    full_pattern.len(),
+                    n_layers
+                );
             }
-            let loop_start = get_qu("loop.start").unwrap_or(16);
-            let loop_end = get_qu("loop.end").unwrap_or(24);
-            let loop_passes = get_qu("loop.count").unwrap_or(2);
-            let loop_alpha = get_qf("loop.alpha", 0.35);
-            let loop_blend = kv
-                .get("qwen4_moe.loop.blend")
-                .and_then(|v| v.as_str())
-                .unwrap_or("exit")
-                .to_string();
+            let (loop_start, loop_end, loop_passes, loop_alpha, loop_blend) = if is_exp {
+                (
+                    get_qu("loop.start").unwrap_or(0),
+                    get_qu("loop.end").unwrap_or(0),
+                    get_qu("loop.count").unwrap_or(1),
+                    get_qf("loop.alpha", 0.0),
+                    kv.get("qwen4exp.loop.blend")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("none")
+                        .to_string(),
+                )
+            } else {
+                (
+                    get_qu("loop.start").unwrap_or(16),
+                    get_qu("loop.end").unwrap_or(24),
+                    get_qu("loop.count").unwrap_or(2),
+                    get_qf("loop.alpha", 0.35),
+                    kv.get("qwen4_moe.loop.blend")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("exit")
+                        .to_string(),
+                )
+            };
             let n_expert = get_qu("expert_count").unwrap_or(256);
             let n_expert_used = get_qu("expert_used_count").unwrap_or(8);
             let n_ff_exp = get_qu("expert_feed_forward_length").unwrap_or(512);
-            let n_ff_shared = get_qu("shared_expert_feed_forward_length").unwrap_or(512);
+            let n_ff_shared = if is_exp {
+                get_qu("expert_shared_feed_forward_length").unwrap_or(512)
+            } else {
+                get_qu("shared_expert_feed_forward_length").unwrap_or(512)
+            };
 
             let (qvisits, num_linear_visits, num_full_visits) = Qwen4ModelGeometry::build_visits(
                 n_layers,
@@ -361,6 +421,21 @@ impl BasaltContainer {
                 loop_passes,
                 &full_pattern,
             );
+            let parse_i64_arr = |key: &str| -> Option<Vec<i64>> {
+                kv.get(key)
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+            };
+            let ple_multipliers = parse_i64_arr("qwen4exp.ple.layer_multipliers")
+                .filter(|v| v.len() == 3)
+                .map(|v| [v[0], v[1], v[2]]);
+            let ple_offsets = parse_i64_arr("qwen4exp.ple.head_offsets")
+                .filter(|v| v.len() == 16)
+                .map(|v| v.try_into().unwrap());
+            let ple_vocab_sizes = parse_i64_arr("qwen4exp.ple.head_vocab_sizes")
+                .filter(|v| v.len() == 16)
+                .map(|v| v.try_into().unwrap());
+
             let ple = if let Some(sec) = sections.get("ple") {
                 let dim = kv
                     .get("qwen4_moe.ple.embed_dim")
@@ -374,20 +449,21 @@ impl BasaltContainer {
                     .transpose()
                     .map_err(|_| anyhow!("qwen4_moe.ple.row_bytes overflows usize"))?
                     .unwrap_or(72);
-                if row_bytes == 0 || row_bytes > MAX_PLE_ROW_BYTES {
-                    bail!(
-                        "invalid PLE row_bytes {row_bytes} (must be in 1..={MAX_PLE_ROW_BYTES})"
-                    );
-                }
                 if dim == 0 || dim % 32 != 0 {
                     bail!("invalid PLE dim {dim} (must be positive multiple of 32)");
                 }
-                let required_row_bytes = (dim / 32)
+                let q4_row_bytes = (dim / 32)
                     .checked_mul(18)
                     .ok_or_else(|| anyhow!("PLE Q4_0 row byte calculation overflow"))?;
-                if required_row_bytes > row_bytes {
+                let q8_row_bytes = (dim / 32)
+                    .checked_mul(34)
+                    .ok_or_else(|| anyhow!("PLE Q8_0 row byte calculation overflow"))?;
+                if row_bytes == 0
+                    || row_bytes > MAX_PLE_ROW_BYTES
+                    || (row_bytes != q4_row_bytes && row_bytes != q8_row_bytes)
+                {
                     bail!(
-                        "invalid PLE geometry: (dim/32)*18 = {required_row_bytes} > row_bytes {row_bytes}"
+                        "invalid PLE row_bytes {row_bytes} (expected {q4_row_bytes} for Q4_0 or {q8_row_bytes} for Q8_0, max {MAX_PLE_ROW_BYTES})"
                     );
                 }
                 let total_rows = kv
@@ -414,6 +490,72 @@ impl BasaltContainer {
                     heads_per_ngram: get_qu("ple.heads_per_ngram").unwrap_or(8),
                     conv_kernel: get_qu("ple.conv_kernel").unwrap_or(4),
                     conv_dilation: get_qu("ple.conv_dilation").unwrap_or(3),
+                    multipliers: ple_multipliers,
+                    offsets: ple_offsets,
+                    vocab_sizes: ple_vocab_sizes,
+                })
+            } else if let (Some(gguf_sec), Some(ple_t)) = (
+                sections.get("gguf"),
+                meta.get("tensors")
+                    .and_then(|t| t.get("per_layer_token_embd.weight")),
+            ) {
+                let rel_off = ple_t.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+                let t_bytes = ple_t.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                let shape: Vec<u64> = ple_t
+                    .get("shape")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
+                    .unwrap_or_default();
+                let dim = shape.first().copied().unwrap_or(128) as usize;
+                let total_rows = shape.get(1).copied().unwrap_or(0);
+                let type_id = ple_t.get("type_id").and_then(|v| v.as_i64()).unwrap_or(8) as i32;
+                if dim == 0 || dim % 32 != 0 {
+                    bail!("invalid gguf PLE dim {dim} (must be positive multiple of 32)");
+                }
+                let row_bytes = match type_id {
+                    2 => (dim / 32) * 18,  // Q4_0
+                    8 => (dim / 32) * 34,  // Q8_0
+                    other => bail!("unsupported per_layer_token_embd.weight type_id {other}"),
+                };
+                if row_bytes > MAX_PLE_ROW_BYTES {
+                    bail!("gguf PLE row_bytes {row_bytes} exceeds MAX_PLE_ROW_BYTES {MAX_PLE_ROW_BYTES}");
+                }
+                let need = total_rows
+                    .checked_mul(row_bytes as u64)
+                    .ok_or_else(|| anyhow!("gguf PLE byte span overflow"))?;
+                let rel_end = rel_off
+                    .checked_add(t_bytes)
+                    .ok_or_else(|| anyhow!("gguf PLE offset+bytes overflow"))?;
+                if need > t_bytes || rel_end > gguf_sec.bytes {
+                    bail!(
+                        "gguf PLE table ({total_rows}x{row_bytes}={need} B) out of bounds for tensor/gguf"
+                    );
+                }
+                let file_offset = gguf_sec
+                    .offset
+                    .checked_add(rel_off)
+                    .ok_or_else(|| anyhow!("gguf PLE file_offset overflow"))?;
+                let layer_idx = kv
+                    .get("qwen4exp.ple.layers")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|x| x.as_u64())
+                    .map(|x| x as usize)
+                    .unwrap_or(1);
+                Some(PleTableSpec {
+                    section: "gguf".to_string(),
+                    file_offset,
+                    total_rows,
+                    dim,
+                    row_bytes,
+                    layer_idx,
+                    ngram_size: get_qu("ple.ngram_size").unwrap_or(3),
+                    heads_per_ngram: get_qu("ple.heads_per_ngram").unwrap_or(8),
+                    conv_kernel: get_qu("ple.conv_kernel").unwrap_or(4),
+                    conv_dilation: get_qu("ple.conv_dilation").unwrap_or(3),
+                    multipliers: ple_multipliers,
+                    offsets: ple_offsets,
+                    vocab_sizes: ple_vocab_sizes,
                 })
             } else {
                 None
@@ -424,6 +566,34 @@ impl BasaltContainer {
                 .and_then(|v| v.as_str())
                 .unwrap_or("Qwen4-35B-A3B-Looped")
                 .to_string();
+
+            let indexer_compress_ratio = if is_exp {
+                kv.get("qwen4exp.attention.compress_ratios")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.iter().filter_map(|x| x.as_u64()).find(|&c| c > 0))
+                    .map(|c| c as usize)
+                    .unwrap_or(4)
+            } else {
+                get_qu("indexer.compress_ratio").unwrap_or(4)
+            };
+
+            let bos_token_id = get_qu("bos_token_id")
+                .ok()
+                .or_else(|| {
+                    kv.get("tokenizer.ggml.bos_token_id")
+                        .and_then(|v| v.as_u64())
+                        .map(|x| x as usize)
+                })
+                .unwrap_or(248044) as u32;
+            let eos_token_id = get_qu("ple.eos_token_id")
+                .ok()
+                .or_else(|| get_qu("eos_token_id").ok())
+                .or_else(|| {
+                    kv.get("tokenizer.ggml.eos_token_id")
+                        .and_then(|v| v.as_u64())
+                        .map(|x| x as usize)
+                })
+                .unwrap_or(248044) as u32;
 
             let qg = Qwen4ModelGeometry {
                 model_name: model_name.clone(),
@@ -440,23 +610,48 @@ impl BasaltContainer {
                 full_pattern: full_pattern.clone(),
                 rope_dim: get_qu("rope.dimension_count").unwrap_or(64),
                 rope_theta: get_qf("rope.freq_base", 10_000_000.0),
-                indexer_n_heads: get_qu("indexer.head_count").unwrap_or(4),
+                indexer_n_heads: if is_exp {
+                    get_qu("attention.indexer.head_count").unwrap_or(4)
+                } else {
+                    get_qu("indexer.head_count").unwrap_or(4)
+                },
                 indexer_kv_heads: get_qu("indexer.head_count_kv").unwrap_or(1),
-                indexer_head_dim: get_qu("indexer.head_dim").unwrap_or(128),
-                indexer_compress_ratio: get_qu("indexer.compress_ratio").unwrap_or(4),
-                indexer_budget: get_qu("indexer.budget").unwrap_or(2048),
-                ssm_key_heads: get_qu("ssm.key_head_count").unwrap_or(16),
-                ssm_val_heads: get_qu("ssm.value_head_count").unwrap_or(32),
-                ssm_head_dim: get_qu("ssm.head_dim").unwrap_or(128),
+                indexer_head_dim: if is_exp {
+                    get_qu("attention.indexer.key_length").unwrap_or(128)
+                } else {
+                    get_qu("indexer.head_dim").unwrap_or(128)
+                },
+                indexer_compress_ratio,
+                indexer_budget: if is_exp {
+                    get_qu("attention.indexer.top_k").unwrap_or(2048)
+                } else {
+                    get_qu("indexer.budget").unwrap_or(2048)
+                },
+                ssm_key_heads: if is_exp {
+                    get_qu("ssm.group_count").unwrap_or(16)
+                } else {
+                    get_qu("ssm.key_head_count").unwrap_or(16)
+                },
+                ssm_val_heads: if is_exp {
+                    get_qu("ssm.time_step_rank").unwrap_or(32)
+                } else {
+                    get_qu("ssm.value_head_count").unwrap_or(32)
+                },
+                ssm_head_dim: if is_exp {
+                    get_qu("ssm.state_size").unwrap_or(128)
+                } else {
+                    get_qu("ssm.head_dim").unwrap_or(128)
+                },
                 ssm_conv_kernel: get_qu("ssm.conv_kernel").unwrap_or(4),
                 n_expert,
                 n_expert_used,
                 n_ff_exp,
                 n_ff_shared,
-                bos_token_id: get_qu("bos_token_id").unwrap_or(248044) as u32,
-                eos_token_id: get_qu("eos_token_id").unwrap_or(248044) as u32,
+                bos_token_id,
+                eos_token_id,
                 image_token_id: kv
                     .get("qwen4_moe.image_token_id")
+                    .or_else(|| kv.get("qwen4exp.ple.image_token_id"))
                     .and_then(|v| v.as_i64())
                     .map(|x| x as i32),
                 loop_start,
@@ -706,6 +901,61 @@ impl BasaltContainer {
             }
         }
 
+        // Parse optional `meta.dense_i8.tensors` (per-row scaled int8 projections)
+        let mut dense_i8_tensors = BTreeMap::new();
+        if let Some(d8_obj) = meta.get("dense_i8").and_then(|v| v.as_object()) {
+            let sec_name = d8_obj
+                .get("section")
+                .and_then(|v| v.as_str())
+                .unwrap_or("dense_i8");
+            if let (Some(sec), Some(tmap)) = (
+                sections.get(sec_name),
+                d8_obj.get("tensors").and_then(|v| v.as_object()),
+            ) {
+                for (name, val) in tmap {
+                    let in_dim = val.get("in").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let out_dim = val.get("out").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let codes_rel = val.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let scales_rel = val
+                        .get("scales_offset")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let codes_bytes = (in_dim as u64)
+                        .checked_mul(out_dim as u64)
+                        .ok_or_else(|| anyhow!("dense_i8 '{name}' codes byte length overflow"))?;
+                    let scales_bytes = (out_dim as u64)
+                        .checked_mul(4)
+                        .ok_or_else(|| anyhow!("dense_i8 '{name}' scales byte length overflow"))?;
+                    let codes_end = codes_rel
+                        .checked_add(codes_bytes)
+                        .ok_or_else(|| anyhow!("dense_i8 '{name}' codes end overflow"))?;
+                    let scales_end = scales_rel
+                        .checked_add(scales_bytes)
+                        .ok_or_else(|| anyhow!("dense_i8 '{name}' scales end overflow"))?;
+                    if codes_end > sec.bytes || scales_end > sec.bytes {
+                        bail!(
+                            "dense_i8 '{name}' exceeds section '{sec_name}' size {}",
+                            sec.bytes
+                        );
+                    }
+                    dense_i8_tensors.insert(
+                        name.clone(),
+                        DenseI8TensorSpec {
+                            name: name.clone(),
+                            in_dim,
+                            out_dim,
+                            codes_file_offset: sec.offset.checked_add(codes_rel).ok_or_else(
+                                || anyhow!("dense_i8 '{name}' codes file_offset overflow"),
+                            )?,
+                            scales_file_offset: sec.offset.checked_add(scales_rel).ok_or_else(
+                                || anyhow!("dense_i8 '{name}' scales file_offset overflow"),
+                            )?,
+                        },
+                    );
+                }
+            }
+        }
+
         // Parse experts.layout (SHA-256 verified + checked section bounds)
         let exp_sec = sections
             .get("experts")
@@ -830,38 +1080,47 @@ impl BasaltContainer {
             .map(|s| s.to_string());
 
         let ple_prewarm_stop = Arc::new(AtomicBool::new(false));
-        let ple_mmap = sections.get("ple").and_then(|sec| {
-            let m = PleMmap::map_section(&file, sec.offset, sec.bytes)?;
-            // Non-blocking sequential page-cache pre-warmer (eliminates random NVMe page faults
-            // during Qwen4 PLE n-gram gathers with zero VRAM cost; disable via BARBATOS_PLE_PREWARM=0).
-            let prewarm = std::env::var("BARBATOS_PLE_PREWARM")
-                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(true);
-            if prewarm {
-                if let Ok(f_clone) = file.try_clone() {
-                    let stop = Arc::clone(&ple_prewarm_stop);
-                    let off0 = sec.offset;
-                    let total = sec.bytes;
-                    let _ = std::thread::Builder::new()
-                        .name("barbatos-ple-prewarm".to_string())
-                        .spawn(move || {
-                            let mut buf = vec![0u8; 8 * 1024 * 1024];
-                            let mut done = 0u64;
-                            while done < total && !stop.load(Ordering::Relaxed) {
-                                let want = ((total - done) as usize).min(buf.len());
-                                let Some(read_off) = off0.checked_add(done) else {
-                                    break;
-                                };
-                                if f_clone.read_exact_at(&mut buf[..want], read_off).is_err() {
-                                    break;
+        let ple_mmap = qwen4_geometry
+            .as_ref()
+            .and_then(|qg| qg.ple.as_ref())
+            .and_then(|ple_spec| {
+                let ple_bytes = ple_spec.total_rows.checked_mul(ple_spec.row_bytes as u64)?;
+                let m = PleMmap::map_section(&file, ple_spec.file_offset, ple_bytes)?;
+                // Non-blocking sequential page-cache pre-warmer (eliminates random NVMe page faults
+                // during Qwen4 PLE n-gram gathers with zero VRAM cost; disable via BARBATOS_PLE_PREWARM=0).
+                let default_prewarm = !cfg!(target_os = "macos");
+                let prewarm = std::env::var("BARBATOS_PLE_PREWARM")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(default_prewarm);
+                if prewarm {
+                    if let Ok(f_clone) = file.try_clone() {
+                        let stop = Arc::clone(&ple_prewarm_stop);
+                        let off0 = ple_spec.file_offset;
+                        let total = ple_bytes;
+                        let _ = std::thread::Builder::new()
+                            .name("barbatos-ple-prewarm".to_string())
+                            .spawn(move || {
+                                let mut buf = vec![0u8; 8 * 1024 * 1024];
+                                let mut done = 0u64;
+                                while done < total && !stop.load(Ordering::Relaxed) {
+                                    let want = ((total - done) as usize).min(buf.len());
+                                    let Some(read_off) = off0.checked_add(done) else {
+                                        break;
+                                    };
+                                    if f_clone.read_exact_at(&mut buf[..want], read_off).is_err() {
+                                        break;
+                                    }
+                                    done += want as u64;
                                 }
-                                done += want as u64;
-                            }
-                        });
+                            });
+                    }
                 }
-            }
-            Some(m)
-        });
+                Some(m)
+            });
+
+        let token_embd_mmap = tensors
+            .get("token_embd.weight")
+            .and_then(|spec| PleMmap::map_section(&file, spec.file_offset, spec.bytes));
 
         Ok(Self {
             path,
@@ -872,16 +1131,22 @@ impl BasaltContainer {
             qwen4_geometry,
             dflash2,
             tensors,
+            dense_i8_tensors,
             experts,
             mtp_experts,
             rsi_patch_tag,
             ple_mmap,
+            token_embd_mmap,
             ple_prewarm_stop,
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
     }
 
     pub fn file_bytes(&self) -> u64 {
@@ -953,6 +1218,135 @@ impl BasaltContainer {
             .read_exact_at(dst, file_offset)
             .with_context(|| format!("reading {} bytes at offset {file_offset}", dst.len()))
     }
+
+    pub fn dense_i8_tensor(&self, name: &str) -> Option<&DenseI8TensorSpec> {
+        self.dense_i8_tensors.get(name)
+    }
+
+    /// Read a per-row scaled `dense_i8` tensor directly into Q8_0 SoA `[qs_all | ds_all]`.
+    pub fn read_dense_i8_as_q8_0_soa(&self, name: &str) -> Result<Vec<u8>> {
+        let spec = self
+            .dense_i8_tensors
+            .get(name)
+            .ok_or_else(|| anyhow!("dense_i8 tensor '{name}' not found"))?;
+        if spec.in_dim == 0 || spec.in_dim % 32 != 0 {
+            bail!(
+                "dense_i8 tensor '{name}' in_dim={} must be a positive multiple of 32",
+                spec.in_dim
+            );
+        }
+        let blocks_per_row = spec.in_dim / 32;
+        let qs_total = spec
+            .out_dim
+            .checked_mul(spec.in_dim)
+            .ok_or_else(|| anyhow!("dense_i8 '{name}' qs_total overflow"))?;
+        let ds_total = spec
+            .out_dim
+            .checked_mul(blocks_per_row)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| anyhow!("dense_i8 '{name}' ds_total overflow"))?;
+        let mut soa = vec![0u8; qs_total + ds_total];
+        let (qs_dst, ds_dst) = soa.split_at_mut(qs_total);
+        self.read_exact_at(spec.codes_file_offset, qs_dst)?;
+        let mut scales_raw = vec![0u8; spec.out_dim * 4];
+        self.read_exact_at(spec.scales_file_offset, &mut scales_raw)?;
+        for r in 0..spec.out_dim {
+            let s = f32::from_le_bytes(scales_raw[r * 4..(r + 1) * 4].try_into().unwrap());
+            let d16 = f32_to_f16_bits(s).to_le_bytes();
+            let row_ds = &mut ds_dst[r * blocks_per_row * 2..(r + 1) * blocks_per_row * 2];
+            for b in 0..blocks_per_row {
+                row_ds[b * 2] = d16[0];
+                row_ds[b * 2 + 1] = d16[1];
+            }
+        }
+        Ok(soa)
+    }
+
+    /// Host-side gather & dequantize for `token_embd.weight` (supports Q8_0 and BF16 with 0 VRAM!).
+    pub fn read_token_embd_rows_f32(&self, token_ids: &[u32], dst_f32: &mut [f32]) -> Result<()> {
+        let spec = self
+            .tensors
+            .get("token_embd.weight")
+            .ok_or_else(|| anyhow!("tensor 'token_embd.weight' not found"))?;
+        let h_dim = self.geometry.n_embd;
+        let n_vocab = self.geometry.n_vocab;
+        if dst_f32.len() != token_ids.len() * h_dim {
+            bail!(
+                "token_embd dst_f32 len {} != {} * {}",
+                dst_f32.len(),
+                token_ids.len(),
+                h_dim
+            );
+        }
+        let (row_bytes, is_q8) = match spec.type_id {
+            8 => ((h_dim / 32) * 34, true),
+            30 => (h_dim * 2, false),
+            other => bail!("unsupported token_embd.weight type_id {other}"),
+        };
+        let mmap_bytes = self.token_embd_mmap.as_ref().map(|m| m.as_slice());
+        let mut scratch = if mmap_bytes.is_none() {
+            vec![0u8; row_bytes]
+        } else {
+            Vec::new()
+        };
+        for (i, &tid) in token_ids.iter().enumerate() {
+            let t = (tid as usize).min(n_vocab.saturating_sub(1));
+            let rel = t * row_bytes;
+            let src: &[u8] = if let Some(mb) = mmap_bytes {
+                if rel + row_bytes > mb.len() {
+                    bail!("token_embd row {t} out of mmap bounds");
+                }
+                &mb[rel..rel + row_bytes]
+            } else {
+                self.read_exact_at(spec.file_offset + rel as u64, &mut scratch)?;
+                &scratch
+            };
+            let out = &mut dst_f32[i * h_dim..(i + 1) * h_dim];
+            if is_q8 {
+                for b in 0..(h_dim / 32) {
+                    let blk = &src[b * 34..(b + 1) * 34];
+                    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    let base = b * 32;
+                    for j in 0..32 {
+                        out[base + j] = (blk[2 + j] as i8) as f32 * d;
+                    }
+                }
+            } else {
+                for j in 0..h_dim {
+                    let u = u16::from_le_bytes([src[j * 2], src[j * 2 + 1]]);
+                    out[j] = f32::from_bits((u as u32) << 16);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (14 - e);
+        return sign | ((m + 1) >> 1) as u16;
+    }
+    let m = (mant + 0x0000_1000) >> 13;
+    if m >= 0x0400 {
+        return sign | (((e + 1) as u16) << 10);
+    }
+    sign | ((e as u16) << 10) | (m as u16)
 }
 
 #[inline]
@@ -1065,19 +1459,25 @@ impl ModelPack for BasaltContainer {
             .as_ref()
             .ok_or_else(|| anyhow!("pack has no offloaded 'ple' section"))?;
         let dim = ple.dim; // 128
-        let row_bytes = ple.row_bytes; // 72
+        let row_bytes = ple.row_bytes; // 72 (Q4_0) or 136 (Q8_0)
         if dim == 0 || dim % 32 != 0 {
             bail!("invalid PLE dim {dim} (must be positive multiple of 32)");
         }
-        if row_bytes == 0 || row_bytes > MAX_PLE_ROW_BYTES {
-            bail!("invalid PLE row_bytes {row_bytes} (must be in 1..={MAX_PLE_ROW_BYTES})");
-        }
-        let required_row_bytes = (dim / 32)
+        let q4_row_bytes = (dim / 32)
             .checked_mul(18)
-            .ok_or_else(|| anyhow!("PLE row bytes overflow"))?;
-        if required_row_bytes > row_bytes {
-            bail!("PLE Q4_0 row needs {required_row_bytes} bytes > row_bytes {row_bytes}");
+            .ok_or_else(|| anyhow!("PLE Q4_0 row bytes overflow"))?;
+        let q8_row_bytes = (dim / 32)
+            .checked_mul(34)
+            .ok_or_else(|| anyhow!("PLE Q8_0 row bytes overflow"))?;
+        if row_bytes == 0
+            || row_bytes > MAX_PLE_ROW_BYTES
+            || (row_bytes != q4_row_bytes && row_bytes != q8_row_bytes)
+        {
+            bail!(
+                "invalid PLE row_bytes {row_bytes} (expected {q4_row_bytes} for Q4_0 or {q8_row_bytes} for Q8_0)"
+            );
         }
+        let is_q8 = row_bytes == q8_row_bytes;
         let expected_dst = row_ids
             .len()
             .checked_mul(dim)
@@ -1157,16 +1557,27 @@ impl ModelPack for BasaltContainer {
                     &raw[..row_bytes]
                 };
                 let out = &mut out_slice[i * dim..(i + 1) * dim];
-                for b in 0..(dim / 32) {
-                    let blk = &src[b * 18..(b + 1) * 18];
-                    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                    let base = b * 32;
-                    for j in 0..16 {
-                        let byte = blk[2 + j];
-                        let lo = ((byte & 0x0f) as i32) - 8;
-                        let hi = ((byte >> 4) as i32) - 8;
-                        out[base + j] = (lo as f32) * d;
-                        out[base + j + 16] = (hi as f32) * d;
+                if is_q8 {
+                    for b in 0..(dim / 32) {
+                        let blk = &src[b * 34..(b + 1) * 34];
+                        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                        let base = b * 32;
+                        for j in 0..32 {
+                            out[base + j] = (blk[2 + j] as i8) as f32 * d;
+                        }
+                    }
+                } else {
+                    for b in 0..(dim / 32) {
+                        let blk = &src[b * 18..(b + 1) * 18];
+                        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                        let base = b * 32;
+                        for j in 0..16 {
+                            let byte = blk[2 + j];
+                            let lo = ((byte & 0x0f) as i32) - 8;
+                            let hi = ((byte >> 4) as i32) - 8;
+                            out[base + j] = (lo as f32) * d;
+                            out[base + j + 16] = (hi as f32) * d;
+                        }
                     }
                 }
             }
@@ -1223,7 +1634,7 @@ impl ModelPack for BasaltContainer {
         let vocab_json = read_req("tokenizer/vocab.json")?;
         let merges_txt = read_req("tokenizer/merges.txt")?;
         let token_type_json = read_opt("tokenizer/token_type.json")?;
-        let chat_template_jinja = read_req("tokenizer/chat_template.jinja")?;
+        let chat_template_jinja = read_opt("tokenizer/chat_template.jinja")?.unwrap_or_default();
         let tiktoken_model = read_opt("tokenizer/tiktoken.model")?;
         let tokenizer_config_json = read_opt("tokenizer/tokenizer_config.json")?;
         Ok(TokenizerAssets {
