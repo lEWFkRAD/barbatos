@@ -78,21 +78,37 @@ __device__ __forceinline__ float fp4_subblock_dot_f32(
     return s;
 }
 
+// MOD-83 D2: cvt.rn.f16x2.e4m3x2 requires sm_89+. Below that, route through the
+// arch-gated <cuda_fp8.h> intrinsic (integer-only software path on pre-sm_89, so
+// --use_fast_math has nothing to transform). On sm_89+ the header selects the same PTX.
 __device__ __forceinline__ __half2 fp8x2_e4m3_to_half2(uint16_t raw2) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
     uint32_t out;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(raw2));
     return *reinterpret_cast<const __half2*>(&out);
+#else
+    __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)raw2, __NV_E4M3);
+    return *reinterpret_cast<const __half2*>(&hr);
+#endif
 }
 
 __device__ __forceinline__ float ue4m3_to_f32(uint8_t b) {
     return __low2float(fp8x2_e4m3_to_half2((uint16_t)b));
 }
 
+// MOD-83 D2: vector red (red.*.v2.f32) requires sm_90+. The two addresses are
+// independent floats and each receives exactly one addend either way, so the scalar
+// fallback is numerically equivalent.
 __device__ __forceinline__ void atomic_add_f32x2(float* addr, float v0, float v1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     asm volatile(
         "red.relaxed.gpu.global.add.v2.f32 [%0], {%1, %2};\n"
         :: "l"(addr), "f"(v0), "f"(v1)
     );
+#else
+    atomicAdd(addr, v0);
+    atomicAdd(addr + 1, v1);
+#endif
 }
 
 struct __align__(16) SmemQ8_1 {
@@ -2724,9 +2740,9 @@ __device__ __forceinline__ void f16x2_from_e2m1x4_sm120(uint32_t w, uint32_t (&b
 __device__ __forceinline__ void decode_barbatos_nvfp4_f16(
     const BarbatosChunkNvfp4& ch, uint32_t (&o)[16]
 ) {
-    uint32_t s2;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(s2) : "h"(ch.s));
-    const __half2 sh = *reinterpret_cast<const __half2*>(&s2);
+    // MOD-83 D2: was raw cvt.rn.f16x2.e4m3x2 asm (sm_89+ only); route through the
+    // arch-guarded helper above so this NVFP4 stage-2 site compiles for sm_86 too.
+    const __half2 sh = fp8x2_e4m3_to_half2(ch.s);
     const __half2 slo = __low2half2(sh);
     const __half2 shi = __high2half2(sh);
     const uint32_t words[4] = {ch.q.x, ch.q.y, ch.q.z, ch.q.w};
