@@ -899,4 +899,177 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn vit_sdpa_fa2_matches_cpu_fp64_reference() {
+        let Ok(stream) = CudaStream::new() else {
+            return;
+        };
+        // Cover both D_PAD=80 (head_dim <= 80, including Qwen3-VL head_dim=72)
+        // and D_PAD=128 (head_dim=96, 128), plus partial/multi-tile row counts.
+        let cases: &[(usize, usize, usize)] = &[
+            (1, 2, 72),
+            (17, 4, 72),
+            (64, 4, 72),
+            (131, 4, 72),
+            (70, 2, 96),
+            (67, 2, 128),
+        ];
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_f32 = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((seed >> 33) as u32) as f32 / (u32::MAX as f32 * 0.5);
+            (u - 1.0) * 1.5
+        };
+
+        for &(rows, n_heads, head_dim) in cases {
+            let hidden = n_heads * head_dim;
+            let scale = 1.0f32 / (head_dim as f32).sqrt();
+            let qkv: Vec<f32> = (0..rows * 3 * hidden).map(|_| next_f32()).collect();
+
+            // CPU FP64 exact reference.
+            let mut ref_out = vec![0.0f32; rows * hidden];
+            for h in 0..n_heads {
+                let hoff = h * head_dim;
+                for r in 0..rows {
+                    let mut scores = vec![0.0f64; rows];
+                    let mut mmax = f64::NEG_INFINITY;
+                    for s in 0..rows {
+                        let mut dot = 0.0f64;
+                        for d in 0..head_dim {
+                            let qv = qkv[r * 3 * hidden + hoff + d] as f64;
+                            let kv = qkv[s * 3 * hidden + hidden + hoff + d] as f64;
+                            dot += qv * kv;
+                        }
+                        let sc = dot * (scale as f64);
+                        scores[s] = sc;
+                        if sc > mmax {
+                            mmax = sc;
+                        }
+                    }
+                    let mut denom = 0.0f64;
+                    for sc in &mut scores {
+                        *sc = (*sc - mmax).exp();
+                        denom += *sc;
+                    }
+                    for d in 0..head_dim {
+                        let mut acc = 0.0f64;
+                        for s in 0..rows {
+                            let vv = qkv[s * 3 * hidden + 2 * hidden + hoff + d] as f64;
+                            acc += (scores[s] / denom) * vv;
+                        }
+                        ref_out[r * hidden + hoff + d] = acc as f32;
+                    }
+                }
+            }
+
+            // GPU FlashAttention-2 BF16 kernel.
+            let mut qkv_dev = DeviceBuf::alloc(qkv.len() * 4).unwrap();
+            let qkv_bytes = unsafe {
+                std::slice::from_raw_parts(qkv.as_ptr() as *const u8, qkv.len() * 4)
+            };
+            qkv_dev.copy_from_host_async(qkv_bytes, &stream).unwrap();
+            let mut out_dev = DeviceBuf::alloc(rows * hidden * 4).unwrap();
+            check(unsafe {
+                ffi::barbatos_vit_sdpa_f32(
+                    qkv_dev.as_ptr() as *const f32,
+                    out_dev.as_mut_ptr() as *mut f32,
+                    rows as i32,
+                    hidden as i32,
+                    n_heads as i32,
+                    scale,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+            let mut gpu_out = vec![0.0f32; rows * hidden];
+            let out_bytes = unsafe {
+                std::slice::from_raw_parts_mut(gpu_out.as_mut_ptr() as *mut u8, gpu_out.len() * 4)
+            };
+            out_dev.copy_to_host_async(out_bytes, &stream).unwrap();
+            stream.sync().unwrap();
+
+            let mut max_abs = 0.0f32;
+            let mut dot = 0.0f64;
+            let mut nr = 0.0f64;
+            let mut ng = 0.0f64;
+            for (&a, &b) in ref_out.iter().zip(gpu_out.iter()) {
+                assert!(b.is_finite(), "non-finite output for case ({rows},{n_heads},{head_dim})");
+                max_abs = max_abs.max((a - b).abs());
+                dot += (a as f64) * (b as f64);
+                nr += (a as f64) * (a as f64);
+                ng += (b as f64) * (b as f64);
+            }
+            let cos = dot / (nr.sqrt() * ng.sqrt() + 1e-30);
+            eprintln!("SDPA case ({rows}x{n_heads}x{head_dim}): cos={cos:.6} max_abs={max_abs:.6}");
+            assert!(cos > 0.9999, "cosine too low ({cos}) for ({rows},{n_heads},{head_dim})");
+            assert!(max_abs < 0.02, "max_abs too high ({max_abs}) for ({rows},{n_heads},{head_dim})");
+        }
+    }
+
+    #[test]
+    fn bf16_mma_gemm_mod16_k_matches_cpu_reference() {
+        // Regression test for Qwen3-VL ViT fc2 (in_dim=4304, which is 16 mod 32).
+        let Ok(stream) = CudaStream::new() else {
+            return;
+        };
+        let rows = 70usize;
+        let out_dim = 128usize;
+        let in_dim = 4304usize;
+        let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut next_bf16 = || -> u16 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let f = (((seed >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 0.1;
+            ((f.to_bits() + 0x7fff) >> 16) as u16
+        };
+        let w_bf16: Vec<u16> = (0..out_dim * in_dim).map(|_| next_bf16()).collect();
+        let x_bf16: Vec<u16> = (0..rows * in_dim).map(|_| next_bf16()).collect();
+        let x_f32: Vec<f32> = x_bf16.iter().map(|&u| f32::from_bits((u as u32) << 16)).collect();
+
+        let mut w_dev = DeviceBuf::alloc(w_bf16.len() * 2).unwrap();
+        let mut x_dev = DeviceBuf::alloc(x_f32.len() * 4).unwrap();
+        let mut o_dev = DeviceBuf::alloc(rows * out_dim * 4).unwrap();
+        w_dev.copy_from_host_async(
+            unsafe { std::slice::from_raw_parts(w_bf16.as_ptr() as *const u8, w_bf16.len() * 2) },
+            &stream,
+        ).unwrap();
+        x_dev.copy_from_host_async(
+            unsafe { std::slice::from_raw_parts(x_f32.as_ptr() as *const u8, x_f32.len() * 4) },
+            &stream,
+        ).unwrap();
+        check(unsafe {
+            ffi::barbatos_bf16_gemm_f32(
+                w_dev.as_ptr() as *const u16,
+                x_dev.as_ptr() as *const f32,
+                o_dev.as_mut_ptr() as *mut f32,
+                rows as i32,
+                out_dim as i32,
+                in_dim as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        let mut gpu = vec![0.0f32; rows * out_dim];
+        o_dev.copy_to_host_async(
+            unsafe { std::slice::from_raw_parts_mut(gpu.as_mut_ptr() as *mut u8, gpu.len() * 4) },
+            &stream,
+        ).unwrap();
+        stream.sync().unwrap();
+
+        let mut max_abs = 0.0f32;
+        for r in [0, 31, 32, 63, 69] {
+            for m in [0, 31, 63, 64, 127] {
+                let mut acc = 0.0f64;
+                for k in 0..in_dim {
+                    let wf = f32::from_bits((w_bf16[m * in_dim + k] as u32) << 16) as f64;
+                    let xf = x_f32[r * in_dim + k] as f64;
+                    acc += wf * xf;
+                }
+                let diff = (acc as f32 - gpu[r * out_dim + m]).abs();
+                max_abs = max_abs.max(diff);
+            }
+        }
+        eprintln!("BF16 MMA GEMM (70x128x4304): max_abs={max_abs:.6}");
+        assert!(max_abs < 1e-3, "max_abs too high: {max_abs}");
+    }
 }

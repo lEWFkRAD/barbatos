@@ -2587,7 +2587,8 @@ __global__ void __launch_bounds__(128) bf16_gemm_tile64_mma_kernel(
             const int idx = p * 32 + ld_row;
             const int gm = m0 + idx;
             const int gr = r0 + idx;
-            if (gm < out_dim) {
+            const bool k_valid = (k0 + ld_k8) < in_dim;
+            if (gm < out_dim && k_valid) {
                 const uint4 wu = __ldg(reinterpret_cast<const uint4*>(w_bf16 + (size_t)gm * in_dim + k0 + ld_k8));
                 s_w[idx][ld_u4 + 0] = wu.x;
                 s_w[idx][ld_u4 + 1] = wu.y;
@@ -2597,7 +2598,7 @@ __global__ void __launch_bounds__(128) bf16_gemm_tile64_mma_kernel(
                 s_w[idx][ld_u4 + 0] = 0u; s_w[idx][ld_u4 + 1] = 0u;
                 s_w[idx][ld_u4 + 2] = 0u; s_w[idx][ld_u4 + 3] = 0u;
             }
-            if (gr < rows) {
+            if (gr < rows && k_valid) {
                 const float* xp = x_coh + (size_t)gr * in_dim + k0 + ld_k8;
                 const float4 x0 = *reinterpret_cast<const float4*>(xp);
                 const float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
@@ -2699,7 +2700,8 @@ __global__ void __launch_bounds__(128) bf16_gemm_tile32_mma_kernel(
     barbatos_pdl_wait();
     const float* x_coh = barbatos_pdl_coherent(x_f32);
     for (int k0 = 0; k0 < in_dim; k0 += 32) {
-        if (gm < out_dim) {
+        const bool k_valid = (k0 + ld_k8) < in_dim;
+        if (gm < out_dim && k_valid) {
             const uint4 wu = __ldg(reinterpret_cast<const uint4*>(w_bf16 + (size_t)gm * in_dim + k0 + ld_k8));
             s_w[ld_row][ld_u4 + 0] = wu.x;
             s_w[ld_row][ld_u4 + 1] = wu.y;
@@ -2709,7 +2711,7 @@ __global__ void __launch_bounds__(128) bf16_gemm_tile32_mma_kernel(
             s_w[ld_row][ld_u4 + 0] = 0u; s_w[ld_row][ld_u4 + 1] = 0u;
             s_w[ld_row][ld_u4 + 2] = 0u; s_w[ld_row][ld_u4 + 3] = 0u;
         }
-        if (gr < rows) {
+        if (gr < rows && k_valid) {
             const float* xp = x_coh + (size_t)gr * in_dim + k0 + ld_k8;
             const float4 x0 = *reinterpret_cast<const float4*>(xp);
             const float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
@@ -3798,7 +3800,7 @@ int32_t barbatos_bf16_gemm_f32(
         return (int32_t)barbatos_launch_pdl(bf16_gemm_small_out_kernel, dim3((unsigned)rows), dim3(256), 0, stream,
             w_bf16, x_f32, out_f32, out_dim, in_dim);
     }
-    if (rows >= 9 && out_dim >= 32 && (in_dim & 31) == 0
+    if (rows >= 9 && out_dim >= 32 && (in_dim & 15) == 0
         && (((uintptr_t)w_bf16) & 15) == 0 && (((uintptr_t)x_f32) & 15) == 0) {
         const int32_t tile64_ctas = ((out_dim + 63) / 64) * ((rows + 63) / 64);
         if (tile64_ctas >= 128) {
