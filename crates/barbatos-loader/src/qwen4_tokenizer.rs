@@ -10,7 +10,7 @@ use anyhow::{anyhow, bail, Result};
 use regex::Regex;
 use serde_json::Value;
 
-use crate::tokenizer::{ChatMessage, ChatTemplateOptions};
+use crate::tokenizer::{vision_image_sentinel, ChatImage, ChatMessage, ChatTemplateOptions};
 use crate::traits::TokenizerAssets;
 
 const MAX_VOCAB_ID: u32 = 1_000_000;
@@ -454,7 +454,10 @@ impl Qwen4Tokenizer {
                 }
             }
             if let Some(ref content) = msg.content {
-                if role == "tool" && !content.is_empty() && !content.trim_start().starts_with("<tool_response") {
+                if role == "tool"
+                    && !content.is_empty()
+                    && !content.trim_start().starts_with("<tool_response")
+                {
                     if let Some(ref tname) = msg.name {
                         if !tname.trim().is_empty() {
                             s.push_str("<tool_response tool=\"");
@@ -466,13 +469,19 @@ impl Qwen4Tokenizer {
                     } else {
                         s.push_str("<tool_response>\n");
                     }
-                    s.push_str(content);
+                    if msg.images.is_empty() {
+                        s.push_str(content);
+                    } else {
+                        s.push_str(&render_vision_content_string(content, &msg.images));
+                    }
                     if !content.ends_with('\n') {
                         s.push('\n');
                     }
                     s.push_str("</tool_response>");
-                } else {
+                } else if msg.images.is_empty() {
                     s.push_str(content);
+                } else {
+                    s.push_str(&render_vision_content_string(content, &msg.images));
                 }
             }
             if role == "assistant" {
@@ -533,6 +542,56 @@ impl Qwen4Tokenizer {
         s
     }
 
+    /// Encode a message content string that carries images: text pieces
+    /// go through `encode_ordinary` (injection-safe, exactly like the
+    /// text-only path), and each vision sentinel is replaced by the
+    /// vision token span (`<|vision_start|>`, `<|image_pad|>` x
+    /// `token_count`, `<|vision_end|>`) emitted by token ID. Hard-errors
+    /// when a sentinel is missing from the content, when an image's
+    /// token count was not computed by the generation layer, or when
+    /// the tokenizer lacks the vision special tokens: an image on a
+    /// vision-capable path must never silently degrade to text.
+    fn encode_content_with_vision(&self, msg: &ChatMessage, out: &mut Vec<u32>) -> Result<()> {
+        let vision_start = self
+            .special_token_id("<|vision_start|>")
+            .ok_or_else(|| anyhow!("tokenizer lacks <|vision_start|>"))?;
+        let vision_end = self
+            .special_token_id("<|vision_end|>")
+            .ok_or_else(|| anyhow!("tokenizer lacks <|vision_end|>"))?;
+        let image_pad = self
+            .special_token_id("<|image_pad|>")
+            .ok_or_else(|| anyhow!("tokenizer lacks <|image_pad|>"))?;
+        let content = msg.content.as_deref().unwrap_or("");
+        let mut rest = content;
+        for (idx, img) in msg.images.iter().enumerate() {
+            let sentinel = vision_image_sentinel(idx);
+            let pos = rest.find(&sentinel).ok_or_else(|| {
+                anyhow!(
+                    "chat message carries {} image(s) but its content has no vision sentinel for image {idx}",
+                    msg.images.len()
+                )
+            })?;
+            if pos > 0 {
+                self.encode_ordinary(&rest[..pos], out);
+            }
+            if img.token_count == 0 {
+                bail!(
+                    "vision image {idx} has no computed token count (generation layer did not preprocess it)"
+                );
+            }
+            out.push(vision_start);
+            for _ in 0..img.token_count {
+                out.push(image_pad);
+            }
+            out.push(vision_end);
+            rest = &rest[pos + sentinel.len()..];
+        }
+        if !rest.is_empty() {
+            self.encode_ordinary(rest, out);
+        }
+        Ok(())
+    }
+
     /// Injection-safe Qwen4 ChatML token renderer: emits structural special tokens
     /// (`<|im_start|>`, `<|im_end|>`, `<think>`, `</think>`, `<tool_call>`, `</tool_call>`)
     /// directly by token ID while encoding all message/tool text payloads with `allow_special = false`.
@@ -591,17 +650,29 @@ impl Qwen4Tokenizer {
                             } else {
                                 self.encode_ordinary("<tool_response>\n", &mut out);
                             }
-                            self.encode_ordinary(content, &mut out);
+                            if msg.images.is_empty() {
+                                self.encode_ordinary(content, &mut out);
+                            } else {
+                                self.encode_content_with_vision(msg, &mut out)?;
+                            }
                             if !content.ends_with('\n') {
                                 self.encode_ordinary("\n", &mut out);
                             }
                             self.encode_ordinary("</tool_response>", &mut out);
                             ended_with_newline = false;
-                        } else {
+                        } else if msg.images.is_empty() {
                             self.encode_ordinary(content, &mut out);
                             ended_with_newline = content.ends_with('\n');
+                        } else {
+                            self.encode_content_with_vision(msg, &mut out)?;
+                            ended_with_newline = content.ends_with('\n');
                         }
-                    } else if role == "system" && (tool_call_start.is_some() || tool_call_end.is_some()) {
+                    } else if !msg.images.is_empty() {
+                        self.encode_content_with_vision(msg, &mut out)?;
+                        ended_with_newline = content.ends_with('\n');
+                    } else if role == "system"
+                        && (tool_call_start.is_some() || tool_call_end.is_some())
+                    {
                         // In trusted system prompts, emit Qwen4's native `<tool_call>` / `</tool_call>`
                         // special token IDs so `# Tools` examples match training distribution while
                         // still keeping `<|im_start|>` / `<|im_end|>` injection-proof via encode_ordinary.
@@ -715,6 +786,38 @@ impl Qwen4Tokenizer {
     }
 }
 
+/// String-renderer counterpart of the token renderer's vision spans:
+/// substitute each sentinel with the literal `<|vision_start|>` +
+/// `<|image_pad|>` x token_count + `<|vision_end|>` text. Images whose
+/// token count has not been computed yet (string rendering can happen
+/// outside the generation layer) fall back to their stored placeholder,
+/// and a sentinel with no matching image is left as-is.
+fn render_vision_content_string(content: &str, images: &[ChatImage]) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    for (idx, img) in images.iter().enumerate() {
+        let sentinel = vision_image_sentinel(idx);
+        match rest.find(&sentinel) {
+            Some(pos) => {
+                out.push_str(&rest[..pos]);
+                if img.token_count > 0 {
+                    out.push_str("<|vision_start|>");
+                    for _ in 0..img.token_count {
+                        out.push_str("<|image_pad|>");
+                    }
+                    out.push_str("<|vision_end|>");
+                } else {
+                    out.push_str(&img.placeholder);
+                }
+                rest = &rest[pos + sentinel.len()..];
+            }
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn allowlist_qwen4_role(role: &str) -> Option<&'static str> {
     match role.trim() {
         "system" => Some("system"),
@@ -825,6 +928,7 @@ mod tests {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            images: Vec::new(),
         }];
         let opts = ChatTemplateOptions {
             reasoning_effort: "OFF".to_string(),
@@ -853,6 +957,7 @@ mod tests {
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                images: Vec::new(),
             },
             ChatMessage {
                 role: "user".to_string(),
@@ -861,6 +966,7 @@ mod tests {
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                images: Vec::new(),
             },
         ];
         let st_ids = tok.render_chat_tokens(&sys_tool_msgs, &opts).unwrap();
@@ -879,6 +985,7 @@ mod tests {
                 tool_calls: None,
                 tool_call_id: Some("call_1".to_string()),
                 name: Some("read_file".to_string()),
+                images: Vec::new(),
             },
             ChatMessage {
                 role: "tool".to_string(),
@@ -887,6 +994,7 @@ mod tests {
                 tool_calls: None,
                 tool_call_id: Some("call_2".to_string()),
                 name: Some("x".to_string()),
+                images: Vec::new(),
             },
         ];
         let tool_prompt = tok.render_chat_prompt(&tool_msgs, &opts);
@@ -905,6 +1013,7 @@ mod tests {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            images: Vec::new(),
         }];
         assert!(tok.render_chat_tokens(&evil_role, &opts).is_err());
         let prompt = tok.render_chat_prompt(&evil_role, &opts);
@@ -952,5 +1061,140 @@ mod tests {
         assert_eq!(ids[0], tok.im_start_id);
         let decoded = tok.decode(&ids);
         assert_eq!(decoded, prompt);
+    }
+
+    fn make_synthetic_qwen4_tokenizer_with_vision() -> Qwen4Tokenizer {
+        // Same synthetic tokenizer as make_synthetic_qwen4_tokenizer,
+        // plus the Qwen3-VL vision special tokens.
+        let mut lines = String::new();
+        for b in 0u8..=255 {
+            lines.push_str(&format!("{} {}\n", encode_b64(&[b]), b));
+        }
+        let extras: &[(&[u8], u32)] = &[
+            (b"  ", 256),
+            (b"   ", 257),
+            (b" h", 258),
+            (b"el", 259),
+            (b"lo", 260),
+            (b" hel", 261),
+            (b" hello", 262),
+        ];
+        for &(tok, rank) in extras {
+            lines.push_str(&format!("{} {}\n", encode_b64(tok), rank));
+        }
+        let cfg = serde_json::json!({
+            "added_tokens_decoder": {
+                "263": { "content": "<|endoftext|>" },
+                "264": { "content": "<|im_start|>" },
+                "265": { "content": "<|im_end|>" },
+                "266": { "content": "<think>" },
+                "267": { "content": "</think>" },
+                "268": { "content": "<tool_call>" },
+                "269": { "content": "</tool_call>" },
+                "270": { "content": "<|vision_start|>" },
+                "271": { "content": "<|image_pad|>" },
+                "272": { "content": "<|vision_end|>" }
+            }
+        })
+        .to_string();
+        let assets = TokenizerAssets {
+            tokenizer_json: String::new(),
+            vocab_json: String::new(),
+            merges_txt: String::new(),
+            token_type_json: None,
+            chat_template_jinja: String::new(),
+            tiktoken_model: Some(lines),
+            tokenizer_config_json: Some(cfg),
+        };
+        Qwen4Tokenizer::from_assets(&assets).unwrap()
+    }
+
+    fn vision_test_message(token_count: usize) -> ChatMessage {
+        ChatMessage {
+            role: "user".to_string(),
+            content: Some(format!("look {} now", vision_image_sentinel(0))),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            images: vec![ChatImage {
+                data: vec![0x89, b'P', b'N', b'G'],
+                placeholder: "[image: image/png]".to_string(),
+                token_count,
+            }],
+        }
+    }
+
+    #[test]
+    fn qwen4_vision_span_rendered_at_sentinel() {
+        let tok = make_synthetic_qwen4_tokenizer_with_vision();
+        let vs = tok.special_token_id("<|vision_start|>").unwrap();
+        let pad = tok.special_token_id("<|image_pad|>").unwrap();
+        let ve = tok.special_token_id("<|vision_end|>").unwrap();
+        let msg = vision_test_message(3);
+        let opts = ChatTemplateOptions {
+            reasoning_effort: "OFF".to_string(),
+            add_generation_prompt: false,
+            preserve_thinking: false,
+        };
+        let ids = tok.render_chat_tokens(std::slice::from_ref(&msg), &opts).unwrap();
+        // The span sits contiguously, exactly at the sentinel position:
+        // [im_start, "user\n", "look ", VS, PAD, PAD, PAD, VE, " now", im_end, "\n"]
+        let span_at = ids
+            .windows(5)
+            .position(|w| w == [vs, pad, pad, pad, ve])
+            .expect("vision span");
+        assert!(span_at > 2, "span follows the role + leading text");
+        assert_eq!(ids.iter().filter(|&&i| i == pad).count(), 3);
+        // String renderer agrees schematically.
+        let s = tok.render_chat_prompt(std::slice::from_ref(&msg), &opts);
+        assert!(
+            s.contains("<|vision_start|><|image_pad|><|image_pad|><|image_pad|><|vision_end|>"),
+            "string render: {s}"
+        );
+    }
+
+    #[test]
+    fn qwen4_vision_render_hard_errors() {
+        let tok = make_synthetic_qwen4_tokenizer_with_vision();
+        let opts = ChatTemplateOptions {
+            reasoning_effort: "OFF".to_string(),
+            add_generation_prompt: false,
+            preserve_thinking: false,
+        };
+        // token_count not computed by the generation layer -> hard error.
+        let msg = vision_test_message(0);
+        assert!(tok.render_chat_tokens(&[msg], &opts).is_err());
+        // Image carried but its sentinel missing from the content -> hard error.
+        let mut msg = vision_test_message(2);
+        msg.content = Some("no sentinel here".to_string());
+        assert!(tok.render_chat_tokens(&[msg], &opts).is_err());
+    }
+
+    #[test]
+    fn qwen4_sentinel_text_without_images_is_ordinary() {
+        // Regression guard: a sentinel-looking string in a message that
+        // carries NO images is encoded as ordinary text (no vision span,
+        // no special ids) — text-only behavior is unchanged.
+        let tok = make_synthetic_qwen4_tokenizer_with_vision();
+        let vs = tok.special_token_id("<|vision_start|>").unwrap();
+        let pad = tok.special_token_id("<|image_pad|>").unwrap();
+        let msg = ChatMessage {
+            role: "user".to_string(),
+            content: Some(format!("look {} now", vision_image_sentinel(0))),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            images: Vec::new(),
+        };
+        let opts = ChatTemplateOptions {
+            reasoning_effort: "OFF".to_string(),
+            add_generation_prompt: false,
+            preserve_thinking: false,
+        };
+        let ids = tok.render_chat_tokens(&[msg], &opts).unwrap();
+        assert!(!ids.contains(&vs));
+        assert!(!ids.contains(&pad));
     }
 }

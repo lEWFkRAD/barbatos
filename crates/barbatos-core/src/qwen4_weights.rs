@@ -222,6 +222,11 @@ pub struct Qwen4Weights {
     /// host memory ([`Qwen4LayerWeights::experts_host_staging`]), reached by the
     /// executor exclusively through the per-layer expert_ptrs table.
     pub expert_residency: ExpertResidencyPlan,
+    /// Vision tower (Qwen3-VL ViT + merger, Phase 2), uploaded when the
+    /// pack enumerates a `vision/mmproj` section (Phase 1 loader
+    /// support). `None` for text-only packs, whose load behavior is
+    /// unchanged.
+    pub vision: Option<crate::qwen4::vision::Qwen4VisionTower>,
 }
 
 #[inline]
@@ -860,6 +865,22 @@ impl Qwen4Weights {
             });
         }
 
+        // Phase 6: upload the vision tower when the pack enumerates
+        // one. A pack whose loader derived a tower spec but whose
+        // tensors fail to upload fails the whole load loudly: silently
+        // dropping the tower would degrade image turns later.
+        let vision = match pack.vision_tower() {
+            Some(spec) => {
+                let vcfg = crate::qwen4::vision::Qwen4VisionConfig::from_spec(spec)
+                    .context("deriving Qwen4 vision config")?;
+                let vw = crate::qwen4::vision::Qwen4VisionWeights::load(&pack, &vcfg, stream)
+                    .context("uploading Qwen4 vision tower")?;
+                vram += vw.total_bytes;
+                Some(crate::qwen4::vision::Qwen4VisionTower::new(vcfg, vw)?)
+            }
+            None => None,
+        };
+
         Ok(Self {
             pack,
             geometry: g,
@@ -871,6 +892,7 @@ impl Qwen4Weights {
             base_expert_ptrs,
             total_vram_bytes: vram,
             expert_residency,
+            vision,
         })
     }
 }

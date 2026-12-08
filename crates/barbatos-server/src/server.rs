@@ -28,7 +28,7 @@ use tokio::sync::{mpsc, Mutex};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use uuid::Uuid;
 
-use crate::multimodal::{normalize_messages, FlexibleChatMessage};
+use crate::multimodal::{downgrade_vision_messages, normalize_messages, FlexibleChatMessage};
 
 const GPU_TEMP_CACHE_TTL: Duration = Duration::from_secs(5);
 const GPU_TEMP_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -1763,7 +1763,27 @@ async fn chat_completions(
         }
     }
 
-    let messages = normalize_messages(req.messages);
+    let model_id = req
+        .model
+        .clone()
+        .unwrap_or_else(|| st.backend.primary_model_name().to_string());
+    let model_lc = model_id.to_ascii_lowercase();
+    let is_standalone_qwen4 = matches!(st.backend, ServerBackend::Qwen4Standalone(_));
+    let mut messages = normalize_messages(req.messages);
+    // Phase 6: image parts route into the vision path only when the
+    // selected backend is the Qwen4 runtime AND the loaded pack has a
+    // vision tower. Every other backend receives the legacy placeholder
+    // downgrade, byte-for-byte the pre-vision flattened content.
+    let vision_capable =
+        (is_standalone_qwen4 || model_lc.contains("qwen4") || model_lc.contains("barycenter"))
+            && st
+                .backend
+                .qwen4_peer()
+                .map(|peer| peer.has_vision_tower())
+                .unwrap_or(false);
+    if !vision_capable {
+        downgrade_vision_messages(&mut messages);
+    }
 
     let turn_req = ChatTurnRequest {
         messages,
@@ -1786,9 +1806,6 @@ async fn chat_completions(
         tir_readonly,
     };
 
-    let model_id = req
-        .model
-        .unwrap_or_else(|| st.backend.primary_model_name().to_string());
     let req_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1796,9 +1813,8 @@ async fn chat_completions(
         .unwrap_or(0);
 
     let (tx, mut rx) = mpsc::unbounded_channel::<EngineEvent>();
-    let model_lc = model_id.to_ascii_lowercase();
-    let is_standalone_qwen4 = matches!(st.backend, ServerBackend::Qwen4Standalone(_));
-    if !is_standalone_qwen4 && model_lc.contains("barycenter") && st.backend.qwen4_peer().is_some() {
+    if !is_standalone_qwen4 && model_lc.contains("barycenter") && st.backend.qwen4_peer().is_some()
+    {
         let eng = Arc::clone(st.backend.engine().unwrap());
         let msgs = turn_req.messages.clone();
         let tools = turn_req.tools.clone();
@@ -2004,6 +2020,7 @@ async fn chat_completions(
                         tool_calls: None,
                         tool_call_id: None,
                         name: None,
+                        images: Vec::new(),
                     },
                 );
             }
@@ -2502,11 +2519,22 @@ mod tests {
         assert_eq!(req.stream, Some(true));
         assert_eq!(req.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(req.reasoning_budget_tokens, Some(2048));
-        let norm = normalize_messages(req.messages);
+        let mut norm = normalize_messages(req.messages);
         assert_eq!(norm.len(), 2);
         assert_eq!(norm[0].content.as_deref(), Some("You are Modesty."));
+        // Phase 6: the inline JPEG (real JPEG magic bytes) is carried
+        // as image bytes with a vision sentinel in the content, not
+        // flattened to placeholder text.
+        assert_eq!(norm[1].images.len(), 1);
         let user_text = norm[1].content.as_deref().unwrap();
         assert!(user_text.contains("Inspect this screenshot."));
+        assert!(user_text.contains(&barbatos_loader::vision_image_sentinel(0)));
+        assert!(!user_text.contains("[image: image/jpeg]"));
+        // The downgrade every non-vision backend receives restores the
+        // exact legacy placeholder form.
+        downgrade_vision_messages(&mut norm);
+        assert!(norm[1].images.is_empty());
+        let user_text = norm[1].content.as_deref().unwrap();
         assert!(user_text.contains("[image: image/jpeg]"));
 
         // Verify OpenAI Python SDK 2.54 payloads with explicit `null` tools/stream and max_completion_tokens
@@ -2755,7 +2783,84 @@ mod tests {
         let frames = collect_sse_data_frames_opts(rx, false).await;
         assert_eq!(frames.len(), 4);
         let lp_frame: Value = serde_json::from_str(&frames[1]).unwrap();
-        assert_eq!(lp_frame["choices"][0]["logprobs"]["content"][0]["token"], "B");
-        assert_eq!(lp_frame["choices"][0]["logprobs"]["content"][0]["bytes"], json!([66]));
+        assert_eq!(
+            lp_frame["choices"][0]["logprobs"]["content"][0]["token"],
+            "B"
+        );
+        assert_eq!(
+            lp_frame["choices"][0]["logprobs"]["content"][0]["bytes"],
+            json!([66])
+        );
+    }
+
+    #[test]
+    fn image_request_reaches_the_splice_contract() {
+        use barbatos_core::qwen4::vision::Qwen4VisionConfig;
+        use barbatos_core::qwen4::vision_preprocess::Qwen4ImagePreprocessor;
+        use barbatos_core::qwen4::vision_splice::{validate_vision_splice, Qwen4VisionEmbeddings};
+        use barbatos_loader::VisionTowerSpec;
+
+        // A real 1x1 PNG as an OpenAI-style image content part.
+        let req: ChatCompletionReq = serde_json::from_value(json!({
+            "model": "qwen4-35b-a3b",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "What is in this image?" },
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=" } }
+                ]
+            }]
+        }))
+        .expect("image chat request must deserialize");
+        let norm = normalize_messages(req.messages);
+        assert_eq!(norm.len(), 1);
+        let msg = &norm[0];
+        assert_eq!(msg.images.len(), 1, "image bytes carried, not flattened");
+
+        // Preprocess with the production tower geometry: the computed
+        // merged token count is what the renderer will emit as
+        // image_pad tokens.
+        let spec = VisionTowerSpec {
+            section: "vision/mmproj".to_string(),
+            file_offset: 0,
+            section_bytes: 893_575_168,
+            tensor_count: 333,
+            n_blocks: 27,
+            hidden_size: 1152,
+            mlp_size: 4304,
+            patch_size: 16,
+            temporal_patch: 2,
+            in_channels: 3,
+            pos_embed_len: 2304,
+            spatial_merge: 2,
+            merger_inner: 4608,
+            out_dim: 2048,
+            dtype_name: "BF16".to_string(),
+        };
+        let cfg = Qwen4VisionConfig::from_spec(&spec).expect("vision config from spec");
+        let pre = Qwen4ImagePreprocessor::from_vision_config(&cfg);
+        let pimg = pre
+            .preprocess_image_bytes(&msg.images[0].data)
+            .expect("1x1 PNG preprocesses");
+        let count = pimg.num_image_tokens(cfg.spatial_merge);
+        assert!(count > 0);
+
+        // The exact stream shape the renderer emits for this message,
+        // with dummy post-merger rows of the tower's output width:
+        // the splice contract accepts exactly `count` rows...
+        const IMG: u32 = 999;
+        let mut tokens = vec![1u32, 2, 3];
+        tokens.extend(std::iter::repeat_n(IMG, count));
+        tokens.push(4);
+        let rows = vec![0.0f32; count * cfg.out_dim];
+        let emb = Qwen4VisionEmbeddings::new(rows, cfg.out_dim).unwrap();
+        let n = validate_vision_splice(&tokens, Some(IMG), cfg.out_dim, Some(&emb))
+            .expect("splice contract accepts the rendered stream");
+        assert_eq!(n, count);
+        // ...and rejects a stream whose embeddings do not line up
+        // (the Phase 4 hard-error rule).
+        let rows = vec![0.0f32; (count + 1) * cfg.out_dim];
+        let emb = Qwen4VisionEmbeddings::new(rows, cfg.out_dim).unwrap();
+        assert!(validate_vision_splice(&tokens, Some(IMG), cfg.out_dim, Some(&emb)).is_err());
     }
 }

@@ -11,7 +11,62 @@ use crate::dual_motor::DualMotorCoordinator;
 use crate::qwen4_weights::Qwen4Weights;
 
 use super::scheduler::Qwen4BatchQueue;
+use super::vision::Qwen4VisionConfig;
 use super::{Qwen4Executor, Qwen4SlotStateGpu};
+
+const VISION_CACHE_MAX_ENTRIES: usize = 32;
+const VISION_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Clone)]
+pub(super) struct CachedVisionEntry {
+    pub(super) key: ([u8; 32], i64),
+    pub(super) token_count: usize,
+    pub(super) embeddings: Arc<Vec<f32>>,
+    pub(super) bytes: usize,
+}
+
+#[derive(Default)]
+pub(super) struct VisionEmbeddingCache {
+    entries: std::collections::VecDeque<CachedVisionEntry>,
+    total_bytes: usize,
+}
+
+impl VisionEmbeddingCache {
+    pub(super) fn get(&mut self, key: ([u8; 32], i64)) -> Option<(usize, Arc<Vec<f32>>)> {
+        let pos = self.entries.iter().position(|e| e.key == key)?;
+        let entry = self.entries.remove(pos)?;
+        let res = (entry.token_count, Arc::clone(&entry.embeddings));
+        self.entries.push_back(entry);
+        Some(res)
+    }
+
+    pub(super) fn insert(&mut self, key: ([u8; 32], i64), token_count: usize, embeddings: Arc<Vec<f32>>) {
+        let bytes = embeddings.len().saturating_mul(std::mem::size_of::<f32>());
+        if bytes > VISION_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
+            if let Some(old) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            }
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= VISION_CACHE_MAX_ENTRIES
+                || self.total_bytes + bytes > VISION_CACHE_MAX_BYTES)
+        {
+            if let Some(old) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            }
+        }
+        self.total_bytes += bytes;
+        self.entries.push_back(CachedVisionEntry {
+            key,
+            token_count,
+            embeddings,
+            bytes,
+        });
+    }
+}
 
 /// Live Motor B (Looped Qwen4-35B-A3B) Peer Runtime embedded inside Barbatos Twin-Reactor
 /// or hosted standalone (`barbatos serve --model Qwen4-...basalt`).
@@ -54,9 +109,24 @@ pub struct Qwen4PeerRuntime {
     pub(super) reserve_peer_slot: bool,
     /// Live zero-restart `BARBRSI2` surgical MoE expert overlay registry for Qwen4-35B-A3B.
     pub(super) rsi_overlays: Arc<barbatos_rsi::DynamicOverlayRegistry>,
+    /// Immutable vision tower geometry cached lock-free at load time.
+    pub(super) vision_cfg: Option<Qwen4VisionConfig>,
+    /// Immutable LM embedding dim & image pad token ID cached lock-free at load time.
+    pub(super) n_embd: usize,
+    pub(super) image_token_id: Option<u32>,
+    /// Bounded content-hash LRU cache of post-merger vision embeddings (avoids re-decoding &
+    /// re-running the 27-layer ViT tower across multi-turn chat history with images).
+    pub(super) vision_cache: Mutex<VisionEmbeddingCache>,
 }
 
 impl Qwen4PeerRuntime {
+    /// Whether the loaded pack's vision tower was uploaded at load
+    /// time (Phase 6). Lock-free: immutable after load so HTTP request
+    /// routing never stalls behind an active prefill/vision pass.
+    pub fn has_vision_tower(&self) -> bool {
+        self.vision_cfg.is_some()
+    }
+
     pub fn load(
         pack_path: &Path,
         max_ctx: usize,
@@ -154,6 +224,9 @@ impl Qwen4PeerRuntime {
         let exec = Qwen4Executor::new_with_max_passes(weights, max_passes)?;
         let init_passes = exec.loop_cfg.passes.clamp(1, max_passes);
         let df2_max_batch = exec.df2_max_batch;
+        let vision_cfg = exec.weights.vision.as_ref().map(|t| t.cfg);
+        let n_embd = exec.weights.geometry.n_embd;
+        let image_token_id = exec.weights.geometry.image_token_id.map(|i| i as u32);
         // Match `ext_slots_b` and `callee_slots_b` to actual physical slots.
         let ext_slots_b = if !reserve_peer_slot || n_slots <= 1 {
             n_slots.max(1)
@@ -200,6 +273,10 @@ impl Qwen4PeerRuntime {
             max_passes,
             reserve_peer_slot,
             rsi_overlays,
+            vision_cfg,
+            n_embd,
+            image_token_id,
+            vision_cache: Mutex::new(VisionEmbeddingCache::default()),
         }))
     }
 
