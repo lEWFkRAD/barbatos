@@ -48,6 +48,58 @@ impl Default for Qwen4TirOptions {
     }
 }
 
+/// Build a compact, verified snapshot of the session workspace layout for `fork_think` branches.
+///
+/// Fork branches inherit the parent's hot KV state but are instructed not to call tools, so any
+/// structural claim they make about the repo (crate names, directory layout, symbol locations)
+/// is otherwise pure inference from the parent context and drifts into plausible hallucinations.
+/// This snapshot is read live from disk once per fork call and injected into every branch prompt
+/// so branches can ground or explicitly disclaim structural claims. Returns `None` when no cwd
+/// is configured or the directory is unreadable, in which case branch prompts stay unchanged.
+fn fork_branch_workspace_facts(cwd: Option<&str>) -> Option<String> {
+    const FACTS_CHAR_BUDGET: usize = 2_500;
+    let dir = cwd?.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    let mut top_level: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| !name.starts_with('.') && name != "target" && name != "node_modules")
+        .collect();
+    if top_level.is_empty() {
+        return None;
+    }
+    top_level.sort();
+    let mut lines = vec![format!(
+        "Verified workspace root ({dir}) top-level entries: {}",
+        top_level.join(", ")
+    )];
+    // Expand one level into `crates/` when present so Rust workspaces expose their real crate
+    // names verbatim; that is exactly the fact fork branches kept getting wrong.
+    if let Ok(crate_entries) = std::fs::read_dir(std::path::Path::new(dir).join("crates")) {
+        let mut crate_names: Vec<String> = crate_entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        if !crate_names.is_empty() {
+            crate_names.sort();
+            lines.push(format!(
+                "Verified crates under {dir}/crates: {}",
+                crate_names.join(", ")
+            ));
+        }
+    }
+    let facts = lines.join("\n");
+    if facts.chars().count() > FACTS_CHAR_BUDGET {
+        let truncated: String = facts.chars().take(FACTS_CHAR_BUDGET).collect();
+        return Some(format!("{truncated}…[truncated]"));
+    }
+    Some(facts)
+}
+
 impl Qwen4PeerRuntime {
     /// When `closing_is_im_end` is true, `closing_tok` is already `<|im_end|>` so we avoid emitting a duplicate `<|im_end|>`.
     pub(super) fn encode_tir_continuation_ids(
@@ -161,6 +213,12 @@ impl Qwen4PeerRuntime {
         let max_fork_cap = tir_fsm.config().max_fork_tokens.max(2048);
         let branch_budget = max_tokens.clamp(64, max_fork_cap);
 
+        // Ground every branch with a live, verified snapshot of the workspace layout. Branches
+        // inherit the parent's hot KV but get no tool access, so structural claims (crate names,
+        // directory layout) would otherwise be inferred from parent context alone and drift into
+        // plausible hallucinations. Computed once per fork call; `None` when cwd is unset.
+        let workspace_facts = fork_branch_workspace_facts(tir_fsm.config().cwd.as_deref());
+
         // Hard-ban `<tool_call>` / `</tool_call>` special tokens inside child branches so
         // branches inheriting the parent's tool-calling KV cache cannot emit a tool call and
         // immediately halt on `<|im_end|>` with zero analysis.
@@ -247,7 +305,7 @@ impl Qwen4PeerRuntime {
                 for (local_i, task) in chunk.iter().enumerate() {
                     let child_slot = &mut *free_slots[local_i].1;
                     let branch_id = base_idx + local_i;
-                    let mut suffix_ids = Vec::with_capacity(96);
+                    let mut suffix_ids = Vec::with_capacity(1024);
                     if !boundary_already_im_end {
                         suffix_ids.push(boundary_tok);
                         suffix_ids.extend(self.tokenizer.encode("<|im_end|>\n", true));
@@ -255,9 +313,17 @@ impl Qwen4PeerRuntime {
                         suffix_ids.push(self.tokenizer.im_end_id);
                         suffix_ids.extend(self.tokenizer.encode("\n", true));
                     }
+                    // Inject the verified workspace snapshot so structural claims are grounded
+                    // or explicitly disclaimed; branches get no tool access of their own.
+                    let grounding = match &workspace_facts {
+                        Some(facts) => format!(
+                            " Verified workspace facts (read from disk at fork time): {facts}. Ground any structural claims in these facts; if a claim about file or directory layout is not covered above, label it UNVERIFIED rather than asserting it."
+                        ),
+                        None => String::new(),
+                    };
                     suffix_ids.extend(self.tokenizer.encode(
                         &format!(
-                            "<|im_start|>user\n[Parallel Thought Branch {branch_id} — analyze ONLY this sub-task and write a concise, direct conclusion without calling tools]:\n"
+                            "<|im_start|>user\n[Parallel Thought Branch {branch_id} — analyze ONLY this sub-task and write a concise, direct conclusion without calling tools.]{grounding}\n"
                         ),
                         true,
                     ));
@@ -1012,5 +1078,39 @@ mod tests {
         assert_eq!(extract_fork_branch_answer(raw), "Key finding: X is faster.");
         let only_tc = "<tool_call><function=read_file></function></tool_call>";
         assert_eq!(extract_fork_branch_answer(only_tc), "[empty branch output]");
+    }
+
+    #[test]
+    fn fork_branch_workspace_facts_grounds_crate_names_and_handles_missing_cwd() {
+        // No cwd, blank cwd, and unreadable cwd all stay prompt-neutral.
+        assert!(fork_branch_workspace_facts(None).is_none());
+        assert!(fork_branch_workspace_facts(Some("")).is_none());
+        assert!(fork_branch_workspace_facts(Some("   ")).is_none());
+        assert!(fork_branch_workspace_facts(Some("/definitely/not/a/real/dir-xyz")).is_none());
+
+        // Build a minimal workspace on disk: top-level file, a crates/ dir with
+        // two real crate names, plus entries the snapshot must exclude.
+        let dir = std::env::temp_dir().join(format!(
+            "barbatos-fork-facts-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("crates").join("alpha-core")).unwrap();
+        std::fs::create_dir_all(dir.join("crates").join("beta")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(dir.join(".hidden"), "x").unwrap();
+
+        let facts = fork_branch_workspace_facts(Some(dir.to_str().unwrap()))
+            .expect("facts for a real workspace dir");
+        assert!(facts.contains(&format!("Verified workspace root ({})", dir.display())));
+        assert!(facts.contains("Cargo.toml"));
+        assert!(facts.contains("crates"));
+        assert!(facts.contains("alpha-core"));
+        assert!(facts.contains("beta"));
+        assert!(!facts.contains("target"), "target/ must be excluded: {facts}");
+        assert!(!facts.contains(".hidden"), "dotfiles must be excluded: {facts}");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
