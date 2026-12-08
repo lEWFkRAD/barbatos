@@ -241,3 +241,65 @@ existing pack.
   enumerated vision tensors (real Inkling RSI-v3 pack) opens with its
   text path unchanged and `vision_tower() == None`; a synthetic
   partial tower fails `open` loudly.
+
+## 9. Phase 2 — what this branch implements (ViT + merger forward)
+
+Implemented in this branch on top of Phase 1 (head after Phase 2: see git
+log). Production (:8012) untouched; all work in the worktree/branch.
+
+- `cuda/src/qwen4_vision.cu` — new kernels (F32 activations, BF16 weights):
+  per-row LayerNorm with BF16 weight/bias, broadcast bias add, GELU,
+  row permutation, fused position-embedding sampling (bilinear table
+  lookup + add), vision M-RoPE, and a full bidirectional SDPA over the
+  fused QKV buffer. All tower GEMMs reuse the existing
+  `barbatos_bf16_gemm_f32`: GGUF storage of a linear weight with meta
+  shape `[in, out]` is row-major `[out][in]` in memory, which is exactly
+  that kernel's layout, so no transposes are needed anywhere.
+- `crates/barbatos-cuda-sys/src/ffi/vision.rs` + header declarations —
+  the seven `barbatos_vit_*` entry points.
+- `crates/barbatos-core/src/qwen4/vision.rs` —
+  `Qwen4VisionConfig::from_spec` (config from the Phase 1
+  `VisionTowerSpec`), `Qwen4VisionWeights::load` (uploads all 333 BF16
+  tensors through the loader map, byte-count-validated per tensor), and
+  `Qwen4VisionTower::forward` / `forward_host`.
+- Input boundary for Phase 3 preprocessing: F32 patch vectors in natural
+  raster order, each of length `in_channels * temporal_patch *
+  patch_size^2` ordered `[channel][temporal][dy][dx]`, values already
+  normalized. The patch embedding is a GEMM with the fused
+  `[16,16,2,3,1152]` weight plus bias — equivalent to the reference's
+  two temporal Conv2D slices summed over a duplicated still frame
+  (`build_inp_temporal_merge`).
+- The merger needs no gather kernel: tokens are permuted into
+  spatial-merge order immediately after patch embedding, so the merger's
+  4608-wide input is a plain reinterpretation of consecutive rows.
+
+Tests: host tests for the config derivation and the merge permutation;
+a tiny synthetic tower (2 blocks, hidden 64) run end to end on GPU
+through the same code path (shape, finiteness, determinism); a live-pack
+test (env-gated on `BARBATOS_TEST_VISION_PACK`, the Phase 1 variable)
+uploading the real tower — 333 tensors, 893,142,496 bytes, 27 blocks —
+plus an optional (`BARBATOS_TEST_VISION_FWD=1`) real-tower forward on a
+2x2 patch grid producing a finite 2048-wide embedding. All green;
+`cargo build --workspace` green; no new clippy warnings or fmt debt in
+touched files.
+
+### Pinned numerics (each from estate evidence, not assumption)
+
+| Choice | Pinned value | Evidence |
+|---|---|---|
+| GELU flavor | **tanh approximation** `0.5x(1+tanh(sqrt(2/pi) x (1+0.044715 x^2)))` | Reference graph's `FFN_GELU` maps to `ggml_gelu` (mtmd-graph.cpp `build_ffn`); `ggml_gelu_f32` in ggml-cpu `vec.h` and `ggml_cuda_op_gelu_single` in ggml-cuda `unary.cuh` are both the tanh form. NOTE: HF transformers' Qwen3-VL uses erf-exact GELU — a real divergence from the llama.cpp reference. The Phase 5 gate is llama.cpp, so tanh is pinned; if an HF-side gate is ever adopted, this one kernel is the knob. |
+| Pos-embed interpolation | bilinear, **align-corners**: `src = dst * (side-1)/(grid-1)` per axis, indices clamped, weights from the unclamped fraction | `resize_position_embeddings(GGML_SCALE_MODE_BILINEAR \| GGML_SCALE_FLAG_ALIGN_CORNERS)` in models/qwen3vl.cpp; coordinate math from the ggml upscale bilinear branch (ggml-cpu ops.cpp). |
+| Pos table layout | row-major over (y, x): row `y*48 + x` | Verified by simulating the exact ggml reshape/permute chain of qwen3vl `build()` on an index-encoded table (the chain assigns row `y*48+x` to the token at (x, y)). |
+| Token permutation | merge blocks row-major; inside a block (dx, dy) = (0,0), (1,0), (0,1), (1,1) | Same ggml chain simulation (permute -> cont_4d -> reshape -> permute -> cont_3d in qwen3vl `build()`); encoded as a host unit test. Position rows and RoPE coordinates follow the same permuted order, as in the reference. |
+| Vision RoPE | split-half pairing (j, j+36); pairs j<18 rotated by **y**, j>=18 by **x**; angle = pos * 10000^(-(j mod 18)/18); theta 10000 | ggml-cuda `rope_vision` kernel + `rope_vision_cuda` (`theta_scale = freq_base^(-2/n_dims)`, n_dims = 36) and the `ggml_rope_multi(..., GGML_ROPE_TYPE_VISION, 32768, 10000, ...)` call in qwen3vl.cpp with sections [18,18,18,18] (only the first two sections are used by the vision kernel). Position planes [y, x, y, x] per the QWEN3VL case in mtmd-subcontext.cpp. This **corrects the Phase 0 picture**, which listed only the learned pos-embed: the tower applies BOTH the learned embedding AND vision M-RoPE. |
+| Attention | bidirectional, no mask, scale `1/sqrt(head_dim)` = 1/sqrt(72) | mtmd_graph constructor: `kq_scale = 1.0f / sqrtf(d_head)`; qwen3vl `build_attn` called with a null mask. |
+| Head count | 16 (head_dim 72) | GGUF twin `clip.vision.attention.head_count` (design doc section 3); stated as a named constant in code, not derived — the pack carries no such key (section 5 caveat 1). |
+| Pre-LN | none | No pre-norm tensor exists in the pack inventory (section 2); the reference applies `pre_ln` only when the artifact carries one. |
+| Deepstack | none | Unchanged from section 3 (no tensors; GGUF flags all false); the reference's deepstack branches are inert for this artifact. |
+
+Phase 5 scaffolding note: `Qwen4VisionTower` is a standalone,
+deterministic entry point (pack in -> embeddings out), which is the
+Barbatos half of the tower-parity gate. The llama.cpp half (dumping the
+reference tower's embeddings for identical patch inputs) is NOT built
+here; the gate also still depends on Phase 3 preprocessing parity if it
+is run end-to-end from pixels rather than from shared patch tensors.
