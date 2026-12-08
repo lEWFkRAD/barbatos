@@ -1,5 +1,6 @@
 #include "barbatos_cuda.h"
 #include "barbatos_pdl.cuh"
+#include "barbatos_ptx_compat.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -56,11 +57,10 @@ __device__ __forceinline__ void store_attn_head_out(
 
 __device__ __forceinline__ float4 load_fp8x4_f32(const uint8_t* ptr) {
     const uint32_t u = *reinterpret_cast<const uint32_t*>(ptr);
-    uint32_t r0, r1;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r0) : "h"((uint16_t)(u & 0xFFFFu)));
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r1) : "h"((uint16_t)(u >> 16)));
-    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&r0));
-    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&r1));
+    const __half2 h0 = barbatos_ptx::fp8x2_e4m3_to_half2((uint16_t)(u & 0xFFFFu));
+    const __half2 h1 = barbatos_ptx::fp8x2_e4m3_to_half2((uint16_t)(u >> 16));
+    const float2 f0 = __half22float2(h0);
+    const float2 f1 = __half22float2(h1);
     return make_float4(f0.x, f0.y, f1.x, f1.y);
 }
 

@@ -4,5 +4,9 @@ version.workspace = true
 edition.workspace = true
 links = "barbatos_cuda"
 
+[features]
+default = ["inkling2"]
+inkling2 = []
+
 [dependencies]
 thiserror.workspace = true

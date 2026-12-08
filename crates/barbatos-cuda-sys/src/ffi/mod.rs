@@ -1,0 +1,17 @@
+//! Raw `extern "C"` FFI declarations grouped by kernel domain and re-exported flatly as `ffi::*`.
+
+pub mod dense;
+pub mod device;
+pub mod dflash2;
+#[cfg(feature = "inkling2")]
+pub mod inkling;
+pub mod moe;
+pub mod qwen4;
+
+pub use dense::*;
+pub use device::*;
+pub use dflash2::*;
+#[cfg(feature = "inkling2")]
+pub use inkling::*;
+pub use moe::*;
+pub use qwen4::*;

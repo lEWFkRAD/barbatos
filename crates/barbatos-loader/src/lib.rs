@@ -1,6 +1,7 @@
 //! Pluggable model-pack loader for Barbatos (BASALTMF v2 first, extensible to safetensors/future looped architectures).
 
 pub mod basalt_mf;
+pub mod platform_io;
 pub mod qwen4_tokenizer;
 pub mod tokenizer;
 pub mod traits;

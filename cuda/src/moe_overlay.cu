@@ -1,9 +1,9 @@
 #include "barbatos_cuda.h"
 #include "barbatos_pdl.cuh"
+#include "barbatos_ptx_compat.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <atomic>
@@ -35,11 +35,9 @@ __device__ __forceinline__ float fast_tanh(float x) {
     return y;
 }
 
-// SM 12.0 Blackwell native hardware FP4 E2M1x2 -> __half2 (cvt.rn.f16x2.e2m1x2)!
-// Stays in __half2 for native __hfma2 (2x ALU throughput, 0 h2f conversions, half the registers!)
+// SM-portable FP4 E2M1x2 -> __half2 (native hardware on SM 12.0+, exact bit-unpack LUT on SM < 12.0).
 __device__ __forceinline__ __half2 fp4x2_to_half2(uint8_t byte) {
-    __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)byte, __NV_E2M1);
-    return *reinterpret_cast<const __half2*>(&hr);
+    return barbatos_ptx::fp4x2_to_half2(byte);
 }
 
 __device__ __forceinline__ float half2_sum(__half2 v) {
@@ -79,9 +77,7 @@ __device__ __forceinline__ float fp4_subblock_dot_f32(
 }
 
 __device__ __forceinline__ __half2 fp8x2_e4m3_to_half2(uint16_t raw2) {
-    uint32_t out;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(raw2));
-    return *reinterpret_cast<const __half2*>(&out);
+    return barbatos_ptx::fp8x2_e4m3_to_half2(raw2);
 }
 
 __device__ __forceinline__ float ue4m3_to_f32(uint8_t b) {
@@ -89,10 +85,7 @@ __device__ __forceinline__ float ue4m3_to_f32(uint8_t b) {
 }
 
 __device__ __forceinline__ void atomic_add_f32x2(float* addr, float v0, float v1) {
-    asm volatile(
-        "red.relaxed.gpu.global.add.v2.f32 [%0], {%1, %2};\n"
-        :: "l"(addr), "f"(v0), "f"(v1)
-    );
+    barbatos_ptx::atomic_add_f32x2(addr, v0, v1);
 }
 
 struct __align__(16) SmemQ8_1 {
@@ -2714,19 +2707,13 @@ __device__ __forceinline__ BarbatosChunkNvfp4 load_chunk_barbatos_nvfp4(
 }
 
 __device__ __forceinline__ void f16x2_from_e2m1x4_sm120(uint32_t w, uint32_t (&b)[4]) {
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)(w >> (i * 8)), __NV_E2M1);
-        b[i] = *reinterpret_cast<const uint32_t*>(&hr);
-    }
+    barbatos_ptx::f16x2_from_e2m1x4_sm120(w, b);
 }
 
 __device__ __forceinline__ void decode_barbatos_nvfp4_f16(
     const BarbatosChunkNvfp4& ch, uint32_t (&o)[16]
 ) {
-    uint32_t s2;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(s2) : "h"(ch.s));
-    const __half2 sh = *reinterpret_cast<const __half2*>(&s2);
+    const __half2 sh = barbatos_ptx::fp8x2_e4m3_to_half2(ch.s);
     const __half2 slo = __low2half2(sh);
     const __half2 shi = __high2half2(sh);
     const uint32_t words[4] = {ch.q.x, ch.q.y, ch.q.z, ch.q.w};
