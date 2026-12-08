@@ -1588,11 +1588,12 @@ impl Qwen4PeerRuntime {
         is_cancelled: &C,
     ) -> (String, String, usize) {
         let t0 = std::time::Instant::now();
+        let max_tasks = tir_fsm.config().max_fork_tasks.clamp(1, 6);
         let tasks: Vec<String> = tasks
             .iter()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .take(4)
+            .take(max_tasks)
             .collect();
         if tasks.is_empty() {
             let out = "ERROR: fork_think requires at least 1 non-empty task string".to_string();
@@ -1601,12 +1602,9 @@ impl Qwen4PeerRuntime {
             return (marker, out, 1);
         }
 
-        // Keep each parallel branch crisp & fast (default 256 if caller left 768 default, max 384).
-        let branch_budget = if max_tokens > 384 {
-            256
-        } else {
-            max_tokens.clamp(32, 384)
-        };
+        // Honor configured per-branch ceiling (`BARBATOS_FORK_MAX_TOKENS`, default 2048; default call budget 1024).
+        let max_fork_cap = tir_fsm.config().max_fork_tokens.max(2048);
+        let branch_budget = max_tokens.clamp(64, max_fork_cap);
 
         // Acquire up to `tasks.len()` free sibling slots strictly via `try_lock()` in canonical
         // slot index order so concurrent chats calling `fork_think` can NEVER deadlock or stall
@@ -3324,12 +3322,12 @@ mod tests {
             "<parameter=tasks>\n",
             r#"["Hypothesis A: lock inversion", "Hypothesis B: stale socket"]"#,
             "\n</parameter>\n",
-            "<parameter=max_tokens>\n192\n</parameter>\n",
+            "<parameter=max_tokens>\n2048\n</parameter>\n",
             "</function>"
         );
         let (name, args) = parse_qwen4_tool_call(xml).expect("parse fork_think xml");
         assert_eq!(name, "fork_think");
-        assert_eq!(args["max_tokens"], 192);
+        assert_eq!(args["max_tokens"], 2048);
 
         let fsm = barbatos_tir::TirSessionFsm::new(barbatos_tir::TirSessionConfig {
             mode: barbatos_tir::TirMode::Kernel,
@@ -3346,9 +3344,25 @@ mod tests {
                 tasks, max_tokens, ..
             } => {
                 assert_eq!(tasks.len(), 2);
-                assert_eq!(max_tokens, 192);
+                assert_eq!(max_tokens, 2048);
             }
             other => panic!("expected ForkThink decision, got {other:?}"),
+        }
+
+        // Omitting `max_tokens` defaults to 1024.
+        let dec_default = fsm.decide(&barbatos_tir::ToolCall {
+            name: "fork_think".to_string(),
+            arguments: serde_json::json!({"tasks": ["a", "b", "c", "d", "e", "f"]}),
+            raw_payload: String::new(),
+        });
+        match dec_default {
+            barbatos_tir::TirDispatchDecision::ForkThink {
+                tasks, max_tokens, ..
+            } => {
+                assert_eq!(tasks.len(), 6);
+                assert_eq!(max_tokens, 1024);
+            }
+            other => panic!("expected default ForkThink decision, got {other:?}"),
         }
 
         assert_eq!(
@@ -3431,8 +3445,8 @@ pub fn extract_fork_branch_answer(raw: &str) -> String {
     if cleaned.is_empty() {
         return "[empty branch output]".to_string();
     }
-    let capped: String = cleaned.chars().take(1200).collect();
-    if cleaned.chars().count() > 1200 {
+    let capped: String = cleaned.chars().take(8000).collect();
+    if cleaned.chars().count() > 8000 {
         format!("{capped}...")
     } else {
         capped
@@ -3472,7 +3486,7 @@ pub fn qwen4_tier1_kernel_tool_schemas() -> &'static [(&'static str, bool, &'sta
         (
             "fork_think",
             false,
-            r#"{"type":"function","function":{"name":"fork_think","description":"Fork 2 to 4 independent parallel thought branches on sibling GPU lanes (sharing your live conversation KV cache) to analyze competing hypotheses, complex design tradeoffs, or multi-angle code reviews simultaneously, returning all branch conclusions.","parameters":{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"string"},"description":"2 to 4 concise independent hypotheses or sub-tasks to analyze in parallel."},"max_tokens":{"type":"integer","description":"Max tokens per branch (default 256, range 32..=384)."}},"required":["tasks"]}}}"#,
+            r#"{"type":"function","function":{"name":"fork_think","description":"Fork 2 to 6 independent parallel thought branches on sibling GPU lanes (sharing your live conversation KV cache) to analyze competing hypotheses, complex design tradeoffs, or multi-angle code reviews simultaneously, returning all branch conclusions.","parameters":{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"string"},"description":"2 to 6 concise independent hypotheses or sub-tasks to analyze in parallel."},"max_tokens":{"type":"integer","description":"Max tokens per branch (default 1024, max 2048; configurable via BARBATOS_FORK_MAX_TOKENS)."}},"required":["tasks"]}}}"#,
         ),
         (
             "kb_recall",

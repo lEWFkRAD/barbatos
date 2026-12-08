@@ -224,6 +224,16 @@ pub struct HopRecord {
 }
 
 /// Configuration for `TirSessionFsm`.
+/// Read configurable per-branch `fork_think` token ceiling from `BARBATOS_FORK_MAX_TOKENS`
+/// (default 2048, clamped 128..=16384).
+pub fn default_max_fork_tokens() -> usize {
+    std::env::var("BARBATOS_FORK_MAX_TOKENS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(128, 16_384))
+        .unwrap_or(2048)
+}
+
 #[derive(Debug, Clone)]
 pub struct TirSessionConfig {
     pub mode: TirMode,
@@ -272,7 +282,7 @@ impl Default for TirSessionConfig {
             fold_keep_recent_hops: 2,
             max_folds: 2,
             max_fork_tasks: 6,
-            max_fork_tokens: 1536,
+            max_fork_tokens: default_max_fork_tokens(),
             fork_depth: 0,
             call_depth: 0,
             max_tir_calls: 24,
@@ -1039,12 +1049,13 @@ impl TirSessionFsm {
                             .to_string(),
                     };
                 }
+                let default_toks = 1024usize.min(self.config.max_fork_tokens.max(64));
                 let max_tokens = call
                     .arguments
                     .get("max_tokens")
                     .and_then(Value::as_u64)
-                    .map(|v| (v as usize).clamp(128, self.config.max_fork_tokens))
-                    .unwrap_or(768);
+                    .map(|v| (v as usize).clamp(64, self.config.max_fork_tokens.max(64)))
+                    .unwrap_or(default_toks);
                 let summary = format!("fork_think({} parallel lanes)", tasks.len());
                 return TirDispatchDecision::ForkThink {
                     tasks,
