@@ -28,13 +28,47 @@ pub enum SpecMethod {
     Mtp,
 }
 
+impl SpecMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpecMethod::None => "none",
+            SpecMethod::Dflash2 => "dflash2",
+            SpecMethod::Mtp => "mtp",
+        }
+    }
+
+    /// Parse the canonical CLI/profile spelling (`dflash2` | `mtp` | `none`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "dflash2" => Some(SpecMethod::Dflash2),
+            "mtp" => Some(SpecMethod::Mtp),
+            "none" => Some(SpecMethod::None),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn to_u8(self) -> u8 {
+        match self {
+            SpecMethod::None => 0,
+            SpecMethod::Dflash2 => 1,
+            SpecMethod::Mtp => 2,
+        }
+    }
+
+    #[inline]
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => SpecMethod::Dflash2,
+            2 => SpecMethod::Mtp,
+            _ => SpecMethod::None,
+        }
+    }
+}
+
 impl fmt::Display for SpecMethod {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SpecMethod::None => f.write_str("none"),
-            SpecMethod::Dflash2 => f.write_str("dflash2"),
-            SpecMethod::Mtp => f.write_str("mtp"),
-        }
+        f.write_str(self.as_str())
     }
 }
 
@@ -429,6 +463,14 @@ mod tests {
         assert_eq!(SpecMethod::from_str("OFF").unwrap(), SpecMethod::None);
         assert_eq!(SpecMethod::from_str("DF2").unwrap(), SpecMethod::Dflash2);
         assert!(SpecMethod::from_str("bogus").is_err());
+        for m in [SpecMethod::Dflash2, SpecMethod::Mtp, SpecMethod::None] {
+            assert_eq!(SpecMethod::from_name(m.as_str()), Some(m));
+            assert_eq!(SpecMethod::from_u8(m.to_u8()), m);
+        }
+        assert_eq!(SpecMethod::from_name("DFLASH2"), Some(SpecMethod::Dflash2));
+        assert_eq!(SpecMethod::from_name(" mtp "), Some(SpecMethod::Mtp));
+        assert_eq!(SpecMethod::from_name("bogus"), None);
+        assert_eq!(SpecMethod::default(), SpecMethod::None);
     }
 
     #[test]

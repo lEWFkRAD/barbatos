@@ -1356,13 +1356,15 @@ impl Qwen4PeerRuntime {
                     exec.loop_cfg.passes = p.clamp(1, self.max_passes);
                 }
                 let ov_ref = overlay_opt.map(|o| o.as_ref());
-                // Single-lane (`C=1`): DFlash2 Block-8 + Prompt-Lookup works for BOTH greedy AND temp>0
-                // via exact Greedy-Draft + Independent Target-Sample Matching (0 extra CUDA Graphs)!
+                // Single-lane (`C=1`): active drafter (DFlash2 Block-8 or NextN/MTP) + Prompt-Lookup
+                // works for BOTH greedy AND temp>0 via exact Draft + Target-Sample Matching!
                 let step_res = if spec_allowed
-                    && exec.dflash2.is_some()
+                    && exec.has_active_drafter()
                     && remaining >= 2
                 {
-                    let max_d = (remaining - 1).min(crate::QDF2_MAX_DRAFTS);
+                    let max_d = (remaining - 1)
+                        .min(exec.active_max_drafts())
+                        .min(crate::QDF2_MAX_DRAFTS);
                     exec.speculative_step_sampled_with_overlay(
                         slot,
                         next,

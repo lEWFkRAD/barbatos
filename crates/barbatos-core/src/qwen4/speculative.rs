@@ -10,7 +10,7 @@ use super::graphs::QWEN4_MAX_BATCH_GRAPH_CACHE;
 use super::sampling::{Qwen4SamplingParams, SampleTopKpParamsGpu};
 use super::scratch::compute_ple_row_ids;
 use super::slot::{Qwen4SlotStateGpu, Qwen4SlotTarget, ACTIVE_QWEN4_LOOP_FP};
-use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter};
+use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod};
 use super::{Qwen4Executor, QWEN4_BATCH_SPEC_MAX_B, QWEN4_BATCH_SPEC_MAX_K, QWEN4_QSA_MAX_IDX_BLOCKS};
 
 /// Result of one speculative block-8 draft+verify step on Qwen4Executor.
@@ -130,10 +130,26 @@ impl Qwen4Executor {
             } else {
                 [prev_ple_ctx[1], keep_block[0]]
             };
-            if let Some(ref mut df2) = self.dflash2 {
-                df2.on_rollback(&mut slot.spec, pos0 + keep_len);
-            } else if let Some(ref mut df2_slot) = slot.spec.dflash2 {
-                df2_slot.truncate_hi(pos0 + keep_len);
+            match self.spec_method {
+                SpecMethod::Dflash2 => {
+                    if let Some(ref mut df2) = self.dflash2 {
+                        df2.on_rollback(&mut slot.spec, pos0 + keep_len);
+                    } else if let Some(ref mut df2_slot) = slot.spec.dflash2 {
+                        df2_slot.truncate_hi(pos0 + keep_len);
+                    }
+                }
+                SpecMethod::Mtp => {
+                    if let Some(ref mut mtp) = self.mtp {
+                        mtp.on_rollback(&mut slot.spec, pos0 + keep_len);
+                    }
+                    if from_base {
+                        if let Some(ref mut mtp_slot) = slot.spec.mtp {
+                            mtp_slot.has_hidden = false;
+                        }
+                        slot.spec.mtp_hidden_pos = None;
+                    }
+                }
+                SpecMethod::None => {}
             }
         }
         Ok(())
@@ -247,14 +263,41 @@ impl Qwen4Executor {
         let prev_ple_ctx = slot.ple_prev_tokens;
         let max_supported_ctx = QWEN4_QSA_MAX_IDX_BLOCKS * 4;
         let eff_max_ctx = slot.max_ctx.min(max_supported_ctx);
-        let can_spec = self.spec_snap.is_some()
-            && max_drafts > 0
-            && pos0.checked_add(2).map_or(false, |end| end <= eff_max_ctx)
-            && self
-                .dflash2
-                .as_ref()
-                .map(|df| df.can_draft(&slot.spec, pos0))
-                .unwrap_or(false);
+        let (can_spec, drafter_max_k) = match self.spec_method {
+            SpecMethod::Dflash2 => {
+                let ready = self.spec_snap.is_some()
+                    && max_drafts > 0
+                    && pos0.checked_add(2).map_or(false, |end| end <= eff_max_ctx)
+                    && self
+                        .dflash2
+                        .as_ref()
+                        .map(|df| df.can_draft(&slot.spec, pos0))
+                        .unwrap_or(false);
+                let cap = self
+                    .dflash2
+                    .as_ref()
+                    .map(Qwen4Drafter::max_drafts)
+                    .unwrap_or(0);
+                (ready, cap)
+            }
+            SpecMethod::Mtp => {
+                let ready = self.spec_snap.is_some()
+                    && max_drafts > 0
+                    && pos0.checked_add(2).map_or(false, |end| end <= eff_max_ctx)
+                    && self
+                        .mtp
+                        .as_ref()
+                        .map(|m| m.can_draft(&slot.spec, pos0))
+                        .unwrap_or(false);
+                let cap = self
+                    .mtp
+                    .as_ref()
+                    .map(Qwen4Drafter::max_drafts)
+                    .unwrap_or(0);
+                (ready, cap)
+            }
+            SpecMethod::None => (false, 0),
+        };
 
         if !can_spec {
             self.last_spec_slot_uid = None;
@@ -276,28 +319,54 @@ impl Qwen4Executor {
         }
 
         let n_drafts = max_drafts
-            .clamp(1, QDF2_MAX_DRAFTS)
+            .clamp(1, drafter_max_k.clamp(1, QDF2_MAX_DRAFTS))
             .min(eff_max_ctx.saturating_sub(pos0 + 1));
 
         // 1. Prompt-Lookup fast path (<3us CPU, skips entire GPU draft pass on repeating/copy/RAG/code spans!)
-        //    Fallback: CUDA-Graphed 5-layer Qwen4 DFlash2 with 32K L2-resident draft head!
+        //    Fallback: active `Qwen4Drafter` (CUDA-Graphed DFlash2 or chained NextN/MTP head).
         static DISABLE_LOOKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let allow_lookup =
             !*DISABLE_LOOKUP.get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_LOOKUP").is_ok());
-        let draft_ids: Vec<u32> = if allow_lookup {
+        let (draft_ids, used_gpu_drafter): (Vec<u32>, bool) = if allow_lookup {
             if let Some(lkp) = Self::prompt_lookup_draft(history, anchor_token, n_drafts) {
-                lkp
+                (lkp, false)
             } else {
                 let backend = Qwen4DraftBackend::gpu(&self.weights, &self.stream);
-                let df2 = self.dflash2.as_mut().unwrap();
-                df2.draft_single(&mut slot.spec, anchor_token, pos0, n_drafts, &backend)?
-                    .0
+                let ids = match self.spec_method {
+                    SpecMethod::Dflash2 => self
+                        .dflash2
+                        .as_mut()
+                        .unwrap()
+                        .draft_single(&mut slot.spec, anchor_token, pos0, n_drafts, &backend)?
+                        .0,
+                    SpecMethod::Mtp => self
+                        .mtp
+                        .as_mut()
+                        .unwrap()
+                        .draft_single(&mut slot.spec, anchor_token, pos0, n_drafts, &backend)?
+                        .0,
+                    SpecMethod::None => unreachable!("can_spec is false for SpecMethod::None"),
+                };
+                (ids, true)
             }
         } else {
             let backend = Qwen4DraftBackend::gpu(&self.weights, &self.stream);
-            let df2 = self.dflash2.as_mut().unwrap();
-            df2.draft_single(&mut slot.spec, anchor_token, pos0, n_drafts, &backend)?
-                .0
+            let ids = match self.spec_method {
+                SpecMethod::Dflash2 => self
+                    .dflash2
+                    .as_mut()
+                    .unwrap()
+                    .draft_single(&mut slot.spec, anchor_token, pos0, n_drafts, &backend)?
+                    .0,
+                SpecMethod::Mtp => self
+                    .mtp
+                    .as_mut()
+                    .unwrap()
+                    .draft_single(&mut slot.spec, anchor_token, pos0, n_drafts, &backend)?
+                    .0,
+                SpecMethod::None => unreachable!("can_spec is false for SpecMethod::None"),
+            };
+            (ids, true)
         };
         let n_drafts = draft_ids.len();
 
@@ -408,7 +477,12 @@ impl Qwen4Executor {
             let cur_fp = self.loop_fingerprint();
             *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
             slot.last_loop_fp = cur_fp;
-            let gkey = (self.graph_config_key_with_overlay(true, overlay), slot.slot_uid, rows);
+            let capture_df2_taps = self.spec_method == SpecMethod::Dflash2;
+            let gkey = (
+                self.graph_config_key_with_overlay(capture_df2_taps, overlay),
+                slot.slot_uid,
+                rows,
+            );
             if let Some(graph) = slot.verify_graphs.get(&gkey) {
                 graph.launch(&self.stream)?;
                 slot.graph_replays += 1;
@@ -422,7 +496,7 @@ impl Qwen4Executor {
                     true,
                     None,
                     true,
-                    true,
+                    capture_df2_taps,
                     overlay,
                 );
                 let graph = CudaGraphExec::end_capture(&self.stream);
@@ -434,6 +508,7 @@ impl Qwen4Executor {
             }
             slot.pos += rows;
         } else {
+            let capture_df2_taps = self.spec_method == SpecMethod::Dflash2;
             self.forward_chunk_inner(
                 Qwen4SlotTarget::Single(slot),
                 &block,
@@ -442,7 +517,7 @@ impl Qwen4Executor {
                 false,
                 None,
                 true,
-                true,
+                capture_df2_taps,
                 overlay,
             )?;
         }
@@ -491,14 +566,44 @@ impl Qwen4Executor {
         self.last_spec_verify_rows = rows;
         self.last_spec_was_batch = false;
 
-        // 6. Commit the `n_committed` verified target taps into DFlash2's 5-layer KV rings
-        {
-            let backend = Qwen4DraftBackend::stream_only(&self.stream);
-            let df2 = self.dflash2.as_mut().unwrap();
-            df2.on_commit(&mut slot.spec, 0, n_committed, pos0, &backend)?;
-            df2.on_rollback(&mut slot.spec, pos0 + n_committed);
-            df2.total_steps += 1;
-            df2.total_accepted_tokens += n_committed as u64;
+        // 6. Commit the `n_committed` verified target state into the active drafter
+        match self.spec_method {
+            SpecMethod::Dflash2 => {
+                let backend = Qwen4DraftBackend::stream_only(&self.stream);
+                let df2 = self.dflash2.as_mut().unwrap();
+                df2.on_commit(&mut slot.spec, 0, n_committed, pos0, &backend)?;
+                df2.on_rollback(&mut slot.spec, pos0 + n_committed);
+                df2.total_steps += 1;
+                df2.total_accepted_tokens += n_committed as u64;
+            }
+            SpecMethod::Mtp => {
+                // Copy the EXACT last accepted row's 4-stream hidden (`h_cur[n_committed - 1]`)
+                // into `slot.spec.mtp.hidden` so the next draft starts from the verified target state.
+                if let Some(ref mut m) = slot.spec.mtp {
+                    let hc_dim = self.weights.geometry.hc_count * self.weights.geometry.n_embd;
+                    let src = unsafe {
+                        (self.scratch.h_cur.as_ptr() as *const f32)
+                            .add((n_committed - 1) * hc_dim)
+                    };
+                    check(unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            m.hidden.as_mut_ptr(),
+                            src as *const std::ffi::c_void,
+                            hc_dim * 4,
+                            self.stream.raw(),
+                        )
+                    })?;
+                }
+                let backend = Qwen4DraftBackend::stream_only(&self.stream);
+                let mtp = self.mtp.as_mut().unwrap();
+                if used_gpu_drafter {
+                    mtp.on_rollback(&mut slot.spec, pos0 + n_committed);
+                }
+                mtp.on_commit(&mut slot.spec, 0, n_committed, pos0, &backend)?;
+                mtp.total_steps += 1;
+                mtp.total_accepted_tokens += n_committed as u64;
+            }
+            SpecMethod::None => {}
         }
 
         Ok(Qwen4SpecStepResult {
@@ -556,6 +661,7 @@ impl Qwen4Executor {
         let k_steps = 1 + n_drafts;
         if b_len < 2
             || b_len > QWEN4_BATCH_SPEC_MAX_B
+            || self.spec_method != SpecMethod::Dflash2
             || self.dflash2.is_none()
             || self.batch_spec.is_none()
         {

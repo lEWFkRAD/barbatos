@@ -11,7 +11,7 @@ use super::scratch::compute_ple_row_ids;
 use super::slot::{
     QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, TopKLogitSummary, ACTIVE_QWEN4_LOOP_FP,
 };
-use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter};
+use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod};
 use super::{Qwen4Executor, QWEN4_MAX_BATCH_DECODE, QWEN4_QSA_MAX_IDX_BLOCKS};
 
 pub(super) const QWEN4_MAX_BATCH_GRAPH_CACHE: usize = 64;
@@ -28,6 +28,8 @@ pub struct Qwen4GraphConfigKey {
     pub adapter_uid: u64,
     pub v4_cd_omega_bits: u32,
     pub dflash2_uid: u64,
+    pub mtp_uid: u64,
+    pub spec_method: SpecMethod,
     pub do_df2: bool,
     pub tap_mode: u8,
     pub tap_first_pass: bool,
@@ -63,6 +65,7 @@ impl Qwen4Executor {
                 (df.dflash2_uid, tm, df.tap_first_pass)
             })
             .unwrap_or((0, 0, false));
+        let mtp_uid = self.mtp.as_ref().map(|m| m.mtp_uid).unwrap_or(0);
         let effective_overlay = overlay.or(self.active_overlay.as_deref());
         Qwen4GraphConfigKey {
             executor_uid: self.executor_uid,
@@ -74,6 +77,8 @@ impl Qwen4Executor {
             adapter_uid,
             v4_cd_omega_bits,
             dflash2_uid,
+            mtp_uid,
+            spec_method: self.spec_method,
             do_df2,
             tap_mode,
             tap_first_pass,
@@ -162,6 +167,10 @@ impl Qwen4Executor {
             .copy_from_host_async(&pos_i32.to_le_bytes(), &self.stream)?;
 
         // 2. Capture once per full loop-config key per slot, then replay in 1 CUDA Graph launch!
+        if self.spec_method == SpecMethod::Mtp && self.mtp.is_some() {
+            // Allocate lazy MTP slot buffers BEFORE graph capture/replay (cudaMalloc/sync is illegal inside capture).
+            slot.ensure_mtp_state(&self.weights, &self.stream)?;
+        }
         let eff_passes = self.effective_passes();
         let cur_fp = self.loop_fingerprint();
         *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
@@ -191,6 +200,12 @@ impl Qwen4Executor {
             slot.graph_captures += 1;
         }
         slot.pos += 1;
+        if self.spec_method == SpecMethod::Mtp && self.mtp.is_some() {
+            if let Some(ref mut m) = slot.spec.mtp {
+                m.has_hidden = true;
+                slot.spec.mtp_hidden_pos = Some(slot.pos);
+            }
+        }
 
         // 3. Read back compact GPU Top-K summary (<520 bytes)
         let mut ids_i32 = vec![0i32; k];
@@ -454,7 +469,9 @@ impl Qwen4Executor {
         // Layer 1 PLE dilated conv1d binds each slot's `ple_conv_hist` GPU pointer directly into the
         // captured CUDA Graph, so `graph_key` MUST include the ordered `slot_uid` tuple (matching
         // `batch_spec_graphs`) to prevent cross-slot Layer 1 state corruption.
-        let do_df2 = self.dflash2.is_some() && b_len <= self.df2_max_batch;
+        let do_df2 = self.spec_method == SpecMethod::Dflash2
+            && self.dflash2.is_some()
+            && b_len <= self.df2_max_batch;
         let graph_key = (
             self.graph_config_key_with_overlay(do_df2, overlay),
             slots.iter().map(|s| s.slot_uid).collect::<Vec<u64>>(),
@@ -575,11 +592,20 @@ impl Qwen4Executor {
                     df2.on_commit(&mut s.spec, bi, 1, pos0s[bi] as usize, &backend)?;
                 }
             }
-        } else if self.dflash2.is_some() {
+        } else if self.spec_method == SpecMethod::Dflash2 && self.dflash2.is_some() {
             for s in slots.iter_mut() {
                 if let Some(ref mut df2_slot) = s.spec.dflash2 {
                     df2_slot.reset();
                 }
+            }
+        } else if self.spec_method == SpecMethod::Mtp {
+            // Multi-lane batch decode does not capture per-slot MTP hiddens in v1;
+            // invalidate so a lane returning to C=1 never drafts against a stale hidden.
+            for s in slots.iter_mut() {
+                if let Some(ref mut mtp_slot) = s.spec.mtp {
+                    mtp_slot.has_hidden = false;
+                }
+                s.spec.mtp_hidden_pos = None;
             }
         }
 
