@@ -1,0 +1,83 @@
+{
+  "schema_version": "1.0.0",
+  "profile_id": "sm86-rtx3080-10g-qwen4-v1",
+  "provenance": {
+    "status": "estimated_prior",
+    "source": "onyx-linux:mod-83-ampere-phase1-profile-2026-12-08; RTX 3080 10 GB sm_86 Ampere residency envelope for SUSAN-WORK proof lane; Qwen4-35B-A3B-Obliterated NVFP4-q8coda pack (34.0 GiB, experts section 18.375 GiB) with partial expert residency under a named budget",
+    "engine_commit": null,
+    "recorded_at": "2026-12-08T06:30:00-05:00",
+    "profile_sha256": "c08231d870c3e8025389c5c3dae29655d96f1fc221149a615bd4b166e957eea6"
+  },
+  "hardware_fingerprint": {
+    "vendor": "nvidia",
+    "backend": "barbatos-cuda",
+    "arch_tag": "sm_86",
+    "gpu_model": "RTX 3080",
+    "gpu_count": 1,
+    "mem_class": "dedicated",
+    "vram_gib": 10,
+    "bandwidth_gbps": 760,
+    "interconnect": "pcie4",
+    "host_ram_gib": 32,
+    "driver_min": "550.0",
+    "cuda_min": "12.4",
+    "native_dtypes": [
+      "fp16",
+      "bf16",
+      "tf32",
+      "int8"
+    ]
+  },
+  "model_target": {
+    "mode": "single_qwen4",
+    "primary_model": "Qwen4-35B-A3B-Obliterated",
+    "primary_quant": "NVFP4-q8coda",
+    "primary_pack_sha256": "484cd32c0044bf3d29d03a73125300afd6dccf80711b360bbc19e42c0384ec5b",
+    "peer_model": null,
+    "peer_quant": null,
+    "dflash2_drafter": null,
+    "loop_adapter": null,
+    "platos_key": null
+  },
+  "runtime_config": {
+    "max_ctx": 8192,
+    "slots": 1,
+    "kv_quant": "q8_0",
+    "auto_residual_compact": false,
+    "dflash2_enabled": false,
+    "dflash2_draft_conf": null,
+    "dflash2_batch_conf": null,
+    "dflash2_verify_block": null,
+    "qwen4_default_passes": 1,
+    "cuda_graphs": true,
+    "prefill_chunk_rows": 512,
+    "qsa_split_k": null,
+    "moe_m_tile": null,
+    "tir_enabled": true,
+    "nvme_kv_slab": false,
+    "expert_budget_gib": 3.5,
+    "extra_env": {}
+  },
+  "safety_envelope": {
+    "estimated_vram_gib": 9.2,
+    "min_free_vram_gib": 0.8,
+    "host_ram_reserve_pct": 5.0,
+    "max_temp_c": 83,
+    "turbofit_ceiling_tier": "10gb-dedicated",
+    "stepdown_ladder": [
+      "max_ctx:4096",
+      "kv_quant:q4_0",
+      "expert_budget:2.0"
+    ]
+  },
+  "scorecard": {
+    "workload_preset": "interactive",
+    "short_ttft_ms": null,
+    "cold_6k_prefill_tok_s": null,
+    "warm_prefix_reuse_tok_s": null,
+    "c1_decode_tok_s": null,
+    "c1_code_tir_decode_tok_s": null,
+    "c4_aggregate_tok_s": null,
+    "c8_aggregate_tok_s": null
+  }
+}

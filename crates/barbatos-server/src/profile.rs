@@ -106,6 +106,9 @@ pub struct RuntimeConfig {
     pub tir_enabled: Option<bool>,
     #[serde(default)]
     pub nvme_kv_slab: Option<bool>,
+    /// Expert residency budget in GiB (how much of the expert slab stays in VRAM vs streams from host/NVMe).
+    #[serde(default)]
+    pub expert_budget_gib: Option<f64>,
     #[serde(default)]
     pub extra_env: BTreeMap<String, String>,
 }
@@ -388,6 +391,15 @@ impl HardwareProfile {
             }
         }
 
+        if let Some(budget) = rc.expert_budget_gib {
+            if !(0.0..=512.0).contains(&budget) {
+                bail!(
+                    "invalid runtime_config.expert_budget_gib={} (allowed: 0.0..=512.0)",
+                    budget
+                );
+            }
+        }
+
         Ok(())
     }
 
@@ -423,6 +435,12 @@ impl HardwareProfile {
             entries.push((
                 "BARBATOS_QWEN4_TIR".into(),
                 if tir { "1" } else { "0" }.into(),
+            ));
+        }
+        if let Some(budget) = rc.expert_budget_gib {
+            entries.push((
+                "BARBATOS_QWEN4_EXPERT_BUDGET_GIB".into(),
+                budget.to_string(),
             ));
         }
         if !rc.cuda_graphs {
