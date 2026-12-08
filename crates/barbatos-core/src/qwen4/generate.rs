@@ -10,8 +10,8 @@ use crate::dual_motor::MotorId;
 use super::loop_guard::{decode_utf8_incremental, Qwen4GuardAction, Qwen4LoopGuard};
 use super::runtime::Qwen4PeerRuntime;
 use super::tir_runner::{
-    parse_qwen4_tool_call, qwen4_tier0_tool_schemas, qwen4_tier1_kernel_tool_schemas,
-    qwen4_tool_batch_prompt_suffix, Qwen4TirOptions,
+    parse_qwen4_tool_call, qwen4_fork_think_enabled, qwen4_tier0_tool_schemas,
+    qwen4_tier1_kernel_tool_schemas, qwen4_tool_batch_prompt_suffix, Qwen4TirOptions,
 };
 use super::{Qwen4SamplingParams, Qwen4SlotStateGpu, TopKLogitSummary};
 
@@ -699,8 +699,12 @@ impl Qwen4PeerRuntime {
                 }
             }
             // Inject Tier-1 kernel syscall specs when caller is Tier-1 authorized with kernel TIR enabled!
+            let fork_think_enabled = qwen4_fork_think_enabled();
             if kernel_enabled {
                 for (name, is_mutating, schema) in qwen4_tier1_kernel_tool_schemas() {
+                    if *name == "fork_think" && !fork_think_enabled {
+                        continue;
+                    }
                     if tir_opts.readonly_only && *is_mutating {
                         continue;
                     }
@@ -768,6 +772,7 @@ impl Qwen4PeerRuntime {
             calc_enabled,
             kv_rollback_enabled: false,
             kv_fold_enabled: false,
+            fork_enabled: qwen4_fork_think_enabled(),
             call_depth: tir_opts.call_depth,
             max_tir_calls: max_tir_hops,
             readonly_only: tir_opts.readonly_only,
