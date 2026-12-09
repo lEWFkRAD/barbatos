@@ -723,6 +723,8 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         "engine": "barbatos",
         "model": st.backend.primary_model_name(),
         "standalone_qwen4": matches!(st.backend, ServerBackend::Qwen4Standalone(_)),
+        "build_git_sha": env!("BARBATOS_BUILD_GIT_SHA"),
+        "build_commit_at": env!("BARBATOS_BUILD_COMMIT_AT"),
     }))
 }
 
