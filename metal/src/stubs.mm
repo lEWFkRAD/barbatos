@@ -138,4 +138,34 @@ int32_t barbatos_dflash2_select( const int32_t* meta_dev, const int32_t* cand, c
     return barbatos_metal::set_error(-1, "barbatos_dflash2_select: not yet implemented on Metal backend");
 }
 
+// ---- Qwen3-VL Vision Tower (not yet implemented on Metal) ----
+
+int32_t barbatos_vit_layernorm_f32(const float* x, const uint16_t* w_bf16, const uint16_t* b_bf16, float* out, int32_t rows, int32_t dim, float eps, void* stream) {
+    return barbatos_metal::set_error(-1, "barbatos_vit_layernorm_f32: not yet implemented on Metal backend");
+}
+
+int32_t barbatos_vit_add_bias_bf16_f32(float* x_inout, const uint16_t* bias_bf16, int32_t rows, int32_t dim, void* stream) {
+    return barbatos_metal::set_error(-1, "barbatos_vit_add_bias_bf16_f32: not yet implemented on Metal backend");
+}
+
+int32_t barbatos_vit_gelu_tanh_f32(const float* x, float* out, int32_t n, void* stream) {
+    return barbatos_metal::set_error(-1, "barbatos_vit_gelu_tanh_f32: not yet implemented on Metal backend");
+}
+
+int32_t barbatos_vit_permute_rows_f32(const float* src, float* dst, const int32_t* perm, int32_t rows, int32_t dim, void* stream) {
+    return barbatos_metal::set_error(-1, "barbatos_vit_permute_rows_f32: not yet implemented on Metal backend");
+}
+
+int32_t barbatos_vit_pos_embed_add_bf16(float* x_inout, const uint16_t* pos_bf16, const int32_t* pos_x, const int32_t* pos_y, int32_t rows, int32_t dim, int32_t pos_side, int32_t grid_w, int32_t grid_h, void* stream) {
+    return barbatos_metal::set_error(-1, "barbatos_vit_pos_embed_add_bf16: not yet implemented on Metal backend");
+}
+
+int32_t barbatos_vit_rope_f32(float* qk, int32_t slice_offset, int32_t row_stride, int32_t rows, int32_t n_heads, int32_t head_dim, const int32_t* pos_x, const int32_t* pos_y, float theta_base, void* stream) {
+    return barbatos_metal::set_error(-1, "barbatos_vit_rope_f32: not yet implemented on Metal backend");
+}
+
+int32_t barbatos_vit_sdpa_f32(const float* qkv, float* out, int32_t rows, int32_t hidden, int32_t n_heads, float scale, void* stream) {
+    return barbatos_metal::set_error(-1, "barbatos_vit_sdpa_f32: not yet implemented on Metal backend");
+}
+
 } // extern "C"
