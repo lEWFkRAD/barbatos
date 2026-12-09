@@ -654,6 +654,281 @@ kernel void topk_logits_f32_kernel(
     }
 }
 
+// Fast 2-stage parallel Top-K + exact Shannon entropy (64 TGs/row -> 1 TG/row merge).
+// Requires vocab <= 64 * 256 * 16 = 262144 and 1 <= k <= 64.
+// Grid: (64, rows, 1), TG: 256
+kernel void topk_logits_part_kernel(
+    device const float* logits [[buffer(0)]],
+    device float* part_stats [[buffer(1)]],
+    device float* part_vals [[buffer(2)]],
+    device int32_t* part_ids [[buffer(3)]],
+    constant int32_t& vocab [[buffer(4)]],
+    constant int32_t& k [[buffer(5)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint p = tgp.x;
+    uint r = tgp.y;
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+
+    int32_t chunk = (vocab + 63) >> 6;
+    int32_t start = int32_t(p) * chunk;
+    int32_t end = min(start + chunk, vocab);
+    device const float* row = logits + ulong(r) * ulong(vocab);
+
+    float lv[16];
+    int32_t li[16];
+    int n_loc = 0;
+    float my_v = -INFINITY;
+    int32_t my_i = 0x7fffffff;
+    int my_slot = -1;
+
+    for (int32_t j = start + int32_t(tid); j < end && n_loc < 16; j += 256) {
+        float v = row[j];
+        lv[n_loc] = v;
+        li[n_loc] = j;
+        if (v > my_v || (v == my_v && j < my_i)) {
+            my_v = v;
+            my_i = j;
+            my_slot = n_loc;
+        }
+        ++n_loc;
+    }
+
+    threadgroup float s_red[8];
+    threadgroup float s_red2[8];
+    threadgroup int32_t s_widx[8];
+
+    float lmax = simd_max(my_v);
+    if (lane == 0u) s_red[warp] = lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == 0u) {
+        float m = simd_max((lane < 8u) ? s_red[lane] : -INFINITY);
+        if (lane == 0u) s_red[0] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tg_max = s_red[0];
+    bool valid_max = isfinite(tg_max);
+
+    float lsum = 0.0f;
+    float lwsum = 0.0f;
+    if (valid_max) {
+        for (int i = 0; i < n_loc; ++i) {
+            float dx = lv[i] - tg_max;
+            float e = exp(dx);
+            lsum += e;
+            if (e > 0.0f) lwsum = fma(dx, e, lwsum);
+        }
+    }
+    lsum = simd_sum(lsum);
+    lwsum = simd_sum(lwsum);
+    if (lane == 0u) {
+        s_red[warp] = lsum;
+        s_red2[warp] = lwsum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == 0u) {
+        float s = simd_sum((lane < 8u) ? s_red[lane] : 0.0f);
+        float ws = simd_sum((lane < 8u) ? s_red2[lane] : 0.0f);
+        if (lane == 0u) {
+            ulong soff = (ulong(r) * 64ul + ulong(p)) * 3ul;
+            part_stats[soff + 0] = tg_max;
+            part_stats[soff + 1] = s;
+            part_stats[soff + 2] = ws;
+        }
+    }
+
+    ulong out_base = (ulong(r) * 64ul + ulong(p)) * ulong(k);
+    for (int32_t step = 0; step < k; ++step) {
+        float wv = my_v;
+        int32_t wi = my_i;
+        simd_argmax_reduce(wv, wi);
+        if (lane == 0u) {
+            s_red[warp] = wv;
+            s_widx[warp] = wi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (warp == 0u) {
+            float bv = (lane < 8u) ? s_red[lane] : -INFINITY;
+            int32_t bi = (lane < 8u) ? s_widx[lane] : 0x7fffffff;
+            simd_argmax_reduce(bv, bi);
+            if (lane == 0u) {
+                s_red[0] = bv;
+                s_widx[0] = bi;
+                part_vals[out_base + ulong(step)] = bv;
+                part_ids[out_base + ulong(step)] = bi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int32_t win_i = s_widx[0];
+        if (my_slot >= 0 && my_i == win_i) {
+            lv[my_slot] = -INFINITY;
+            my_v = -INFINITY;
+            my_i = 0x7fffffff;
+            my_slot = -1;
+            for (int i = 0; i < n_loc; ++i) {
+                float v = lv[i];
+                int32_t idx = li[i];
+                if (v > my_v || (v == my_v && idx < my_i)) {
+                    my_v = v;
+                    my_i = idx;
+                    my_slot = i;
+                }
+            }
+        }
+    }
+}
+
+// Stage 2: Merge 64 partial stats & 64*k candidates per row -> exact top-k, probs, entropy, margin.
+// Grid: (rows, 1, 1), TG: 256
+kernel void topk_logits_merge_kernel(
+    device const float* part_stats [[buffer(0)]],
+    device const float* part_vals [[buffer(1)]],
+    device const int32_t* part_ids [[buffer(2)]],
+    device int32_t* out_ids [[buffer(3)]],
+    device float* out_probs [[buffer(4)]],
+    device float* out_entropy [[buffer(5)]],
+    device float* out_margin [[buffer(6)]],
+    constant int32_t& vocab [[buffer(7)]],
+    constant int32_t& k [[buffer(8)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+
+    threadgroup float s_red[8];
+    threadgroup float s_red2[8];
+    threadgroup int32_t s_widx[8];
+    threadgroup float s_top_vals[64];
+    threadgroup int32_t s_top_ids[64];
+
+    // 1. Exact log-sum-exp & entropy merge across 64 parts (first 64 threads)
+    float pm = -INFINITY;
+    float ps = 0.0f;
+    float pws = 0.0f;
+    if (tid < 64u) {
+        ulong soff = (ulong(r) * 64ul + ulong(tid)) * 3ul;
+        pm = part_stats[soff + 0];
+        ps = part_stats[soff + 1];
+        pws = part_stats[soff + 2];
+    }
+    float lm = simd_max(pm);
+    if (lane == 0u) s_red[warp] = lm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == 0u) {
+        float m = simd_max((lane < 2u) ? s_red[lane] : -INFINITY);
+        if (lane == 0u) s_red[0] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gmax = s_red[0];
+    bool valid_max = isfinite(gmax);
+
+    float cs = 0.0f;
+    float cws = 0.0f;
+    if (tid < 64u && valid_max && isfinite(pm)) {
+        float dm = pm - gmax;
+        float sc = exp(dm);
+        cs = ps * sc;
+        cws = (pws + dm * ps) * sc;
+    }
+    cs = simd_sum(cs);
+    cws = simd_sum(cws);
+    if (lane == 0u) {
+        s_red[warp] = cs;
+        s_red2[warp] = cws;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == 0u) {
+        float z = simd_sum((lane < 2u) ? s_red[lane] : 0.0f);
+        float wz = simd_sum((lane < 2u) ? s_red2[lane] : 0.0f);
+        if (lane == 0u) {
+            s_red[0] = z;
+            s_red2[0] = wz;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float z_sum = valid_max ? fmax(s_red[0], 1e-30f) : 1.0f;
+    float inv_z = valid_max ? (1.0f / z_sum) : 0.0f;
+    float exact_entropy = valid_max ? fmax(0.0f, log(z_sum) - s_red2[0] * inv_z) : 0.0f;
+
+    // 2. Load 64 * k <= 4096 candidates (<= 16 per thread) into registers and merge top-k!
+    int32_t n_cand = 64 * k;
+    ulong cbase = ulong(r) * ulong(n_cand);
+    float lv[16];
+    int32_t li[16];
+    int n_loc = 0;
+    float my_v = -INFINITY;
+    int32_t my_i = 0x7fffffff;
+    int my_slot = -1;
+    for (int32_t j = int32_t(tid); j < n_cand && n_loc < 16; j += 256) {
+        float v = part_vals[cbase + ulong(j)];
+        int32_t idx = part_ids[cbase + ulong(j)];
+        lv[n_loc] = v;
+        li[n_loc] = idx;
+        if (v > my_v || (v == my_v && idx < my_i)) {
+            my_v = v;
+            my_i = idx;
+            my_slot = n_loc;
+        }
+        ++n_loc;
+    }
+
+    for (int32_t step = 0; step < k; ++step) {
+        float wv = my_v;
+        int32_t wi = my_i;
+        simd_argmax_reduce(wv, wi);
+        if (lane == 0u) {
+            s_red[warp] = wv;
+            s_widx[warp] = wi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (warp == 0u) {
+            float bv = (lane < 8u) ? s_red[lane] : -INFINITY;
+            int32_t bi = (lane < 8u) ? s_widx[lane] : 0x7fffffff;
+            simd_argmax_reduce(bv, bi);
+            if (lane == 0u) {
+                s_top_vals[step] = bv;
+                s_top_ids[step] = bi;
+                s_widx[0] = bi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int32_t win_i = s_widx[0];
+        if (my_slot >= 0 && my_i == win_i) {
+            lv[my_slot] = -INFINITY;
+            my_v = -INFINITY;
+            my_i = 0x7fffffff;
+            my_slot = -1;
+            for (int i = 0; i < n_loc; ++i) {
+                float v = lv[i];
+                int32_t idx = li[i];
+                if (v > my_v || (v == my_v && idx < my_i)) {
+                    my_v = v;
+                    my_i = idx;
+                    my_slot = i;
+                }
+            }
+        }
+    }
+
+    if (int32_t(tid) < k) {
+        int32_t oi = s_top_ids[tid];
+        float ov = s_top_vals[tid];
+        float p = (valid_max && isfinite(ov)) ? (exp(ov - gmax) * inv_z) : 0.0f;
+        out_ids[ulong(r) * ulong(k) + ulong(tid)] = (oi >= 0 && oi < vocab) ? oi : 0;
+        out_probs[ulong(r) * ulong(k) + ulong(tid)] = p;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        out_entropy[r] = exact_entropy;
+        float p0 = (k >= 1) ? out_probs[ulong(r) * ulong(k) + 0] : 0.0f;
+        float p1 = (k >= 2) ? out_probs[ulong(r) * ulong(k) + 1] : 0.0f;
+        out_margin[r] = p0 - p1;
+    }
+}
+
 kernel void platos_key_inject_kernel(
     device float* h_inout [[buffer(0)]],
     device const float* peer_proj [[buffer(1)]],

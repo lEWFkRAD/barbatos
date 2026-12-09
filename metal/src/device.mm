@@ -31,6 +31,7 @@ struct AllocEntry {
     uintptr_t user_ptr = 0;
     id<MTLBuffer> buf = nil;
     uint64_t gpu_addr = 0;
+    bool in_residency_set = false;
     // Optional per-expert sub-view mmap slab (for sparse active-expert-only residency).
     void* mmap_addr = nullptr;
     size_t mmap_len = 0;
@@ -88,6 +89,76 @@ double monotonic_seconds() {
     return double(t) * double(tb.numer) / double(tb.denom) * 1e-9;
 }
 
+struct MetalStats {
+    bool enabled = false;
+    bool per_kernel = false;
+    std::atomic<uint64_t> commits{0};
+    std::atomic<uint64_t> syncs{0};
+    std::atomic<uint64_t> dispatches{0};
+    std::atomic<uint64_t> use_res{0};
+    std::atomic<uint64_t> gpu_ns{0};
+    std::atomic<uint64_t> kern_ns{0};
+    std::atomic<uint64_t> sched_gap_ns{0};
+    std::atomic<uint64_t> wait_wall_ns{0};
+    std::atomic<uint64_t> encode_wall_ns{0};
+
+    std::mutex kmu;
+    struct KStat { uint64_t calls = 0; uint64_t gpu_ns = 0; };
+    std::unordered_map<std::string, KStat> kstats;
+
+    MetalStats() {
+        const char* v = std::getenv("BARBATOS_METAL_STATS");
+        enabled = (v != nullptr && (v[0] == '1' || v[0] == '2'));
+        per_kernel = (v != nullptr && v[0] == '2');
+        if (enabled) {
+            std::atexit([]() {
+                auto& s = instance();
+                id<MTLDevice> dev = MetalRuntime::instance().device();
+                double rec_gib = dev ? (double)[dev recommendedMaxWorkingSetSize] / (1024.0 * 1024.0 * 1024.0) : 0.0;
+                double cur_gib = dev ? (double)[dev currentAllocatedSize] / (1024.0 * 1024.0 * 1024.0) : 0.0;
+                std::fprintf(
+                    stderr,
+                    "[metal-stats] commits=%llu syncs=%llu dispatches=%llu useRes=%llu recMaxWS=%.2fGiB curAlloc=%.2fGiB | "
+                    "gpu=%.2fms kern=%.2fms sched_gap=%.2fms wait_wall=%.2fms encode_wall=%.2fms\n",
+                    (unsigned long long)s.commits.load(),
+                    (unsigned long long)s.syncs.load(),
+                    (unsigned long long)s.dispatches.load(),
+                    (unsigned long long)s.use_res.load(),
+                    rec_gib, cur_gib,
+                    s.gpu_ns.load() * 1e-6,
+                    s.kern_ns.load() * 1e-6,
+                    s.sched_gap_ns.load() * 1e-6,
+                    s.wait_wall_ns.load() * 1e-6,
+                    s.encode_wall_ns.load() * 1e-6
+                );
+                if (s.per_kernel) {
+                    std::lock_guard<std::mutex> lk(s.kmu);
+                    std::vector<std::pair<std::string, KStat>> rows(s.kstats.begin(), s.kstats.end());
+                    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+                        return a.second.gpu_ns > b.second.gpu_ns;
+                    });
+                    double tot = 0.0;
+                    for (const auto& r : rows) tot += r.second.gpu_ns * 1e-6;
+                    std::fprintf(stderr, "[metal-kernel-prof] total_gpu=%.2fms (top 25 kernels):\n", tot);
+                    for (size_t i = 0; i < rows.size() && i < 25; ++i) {
+                        double ms = rows[i].second.gpu_ns * 1e-6;
+                        double us = rows[i].second.calls ? (ms * 1000.0 / rows[i].second.calls) : 0.0;
+                        std::fprintf(stderr, "  %-46s calls=%5llu  total=%7.2fms (%5.1f%%)  avg=%7.1fus\n",
+                                     rows[i].first.c_str(),
+                                     (unsigned long long)rows[i].second.calls,
+                                     ms, tot > 0.0 ? (100.0 * ms / tot) : 0.0, us);
+                    }
+                }
+            });
+        }
+    }
+
+    static MetalStats& instance() {
+        static MetalStats* p = new MetalStats();
+        return *p;
+    }
+};
+
 void query_macos_mem(id<MTLDevice> dev, uint64_t* out_free, uint64_t* out_total) {
     uint64_t total = 0;
     size_t sz = sizeof(total);
@@ -103,6 +174,8 @@ void query_macos_mem(id<MTLDevice> dev, uint64_t* out_free, uint64_t* out_total)
 }
 
 } // namespace
+
+static void commit_residency_if_dirty();
 
 struct MetalStream {
     std::mutex mu;
@@ -159,8 +232,23 @@ struct MetalStream {
     id<MTLCommandBuffer> flush_locked() {
         end_encoders_locked();
         if (active_cmd != nil) {
+            commit_residency_if_dirty();
             id<MTLCommandBuffer> cmd = active_cmd;
             active_cmd = nil;
+            auto& st = MetalStats::instance();
+            if (st.enabled) {
+                st.commits.fetch_add(1, std::memory_order_relaxed);
+                [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                    auto& ms = MetalStats::instance();
+                    double gs = cb.GPUStartTime;
+                    double ge = cb.GPUEndTime;
+                    double ks = cb.kernelStartTime;
+                    double ke = cb.kernelEndTime;
+                    if (ge > gs) ms.gpu_ns.fetch_add(static_cast<uint64_t>((ge - gs) * 1e9), std::memory_order_relaxed);
+                    if (ke > ks) ms.kern_ns.fetch_add(static_cast<uint64_t>((ke - ks) * 1e9), std::memory_order_relaxed);
+                    if (gs > ks) ms.sched_gap_ns.fetch_add(static_cast<uint64_t>((gs - ks) * 1e9), std::memory_order_relaxed);
+                }];
+            }
             [cmd commit];
             last_committed = cmd;
             return cmd;
@@ -169,9 +257,15 @@ struct MetalStream {
     }
 
     int32_t sync_locked() {
+        auto& st = MetalStats::instance();
+        double t0 = st.enabled ? monotonic_seconds() : 0.0;
         id<MTLCommandBuffer> cmd = flush_locked();
         if (cmd != nil) {
             [cmd waitUntilCompleted];
+            if (st.enabled) {
+                st.syncs.fetch_add(1, std::memory_order_relaxed);
+                st.wait_wall_ns.fetch_add(static_cast<uint64_t>((monotonic_seconds() - t0) * 1e9), std::memory_order_relaxed);
+            }
             if (cmd.status == MTLCommandBufferStatusError) {
                 NSString* desc = cmd.error ? cmd.error.localizedDescription : @"unknown Metal error";
                 return set_error(-1, "Metal command buffer failed: %s", desc.UTF8String);
@@ -189,6 +283,8 @@ struct MetalStream {
         const std::vector<id<MTLBuffer>>& extra_rw,
         NSUInteger tg_mem_bytes
     ) {
+        auto& st = MetalStats::instance();
+        double t0 = st.enabled ? monotonic_seconds() : 0.0;
         id<MTLComputeCommandEncoder> enc = ensure_compute_locked();
         [enc setComputePipelineState:pso];
         for (const auto& a : args) {
@@ -198,16 +294,21 @@ struct MetalStream {
                 [enc setBytes:a.bytes.data() length:a.bytes.size() atIndex:a.index];
             }
         }
-        for (id<MTLBuffer> res : extra_ro) {
-            [enc useResource:res usage:MTLResourceUsageRead];
+        if (!extra_ro.empty()) {
+            [enc useResources:extra_ro.data() count:extra_ro.size() usage:MTLResourceUsageRead];
         }
-        for (id<MTLBuffer> res : extra_rw) {
-            [enc useResource:res usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+        if (!extra_rw.empty()) {
+            [enc useResources:extra_rw.data() count:extra_rw.size() usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
         }
         if (tg_mem_bytes > 0) {
             [enc setThreadgroupMemoryLength:tg_mem_bytes atIndex:0];
         }
         [enc dispatchThreadgroups:grid_groups threadsPerThreadgroup:tg_threads];
+        if (st.enabled) {
+            st.dispatches.fetch_add(1, std::memory_order_relaxed);
+            st.use_res.fetch_add(extra_ro.size() + extra_rw.size(), std::memory_order_relaxed);
+            st.encode_wall_ns.fetch_add(static_cast<uint64_t>((monotonic_seconds() - t0) * 1e9), std::memory_order_relaxed);
+        }
     }
 
     void encode_compute_indirect_locked(
@@ -229,11 +330,11 @@ struct MetalStream {
                 [enc setBytes:a.bytes.data() length:a.bytes.size() atIndex:a.index];
             }
         }
-        for (id<MTLBuffer> res : extra_ro) {
-            [enc useResource:res usage:MTLResourceUsageRead];
+        if (!extra_ro.empty()) {
+            [enc useResources:extra_ro.data() count:extra_ro.size() usage:MTLResourceUsageRead];
         }
-        for (id<MTLBuffer> res : extra_rw) {
-            [enc useResource:res usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+        if (!extra_rw.empty()) {
+            [enc useResources:extra_rw.data() count:extra_rw.size() usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
         }
         if (tg_mem_bytes > 0) {
             [enc setThreadgroupMemoryLength:tg_mem_bytes atIndex:0];
@@ -276,11 +377,29 @@ struct RuntimeState {
     std::mutex moe_ws_mu;
     id<MTLBuffer> moe_ws_buf = nil;
     size_t moe_ws_bytes = 0;
+
+    std::mutex res_mu;
+    id res_set = nil; // id<MTLResidencySet> on macOS 15+
+    std::atomic<bool> res_dirty{false};
 };
 
 static RuntimeState& state() {
     static RuntimeState* s = new RuntimeState();
     return *s;
+}
+
+static void commit_residency_if_dirty() {
+    auto& st = state();
+    if (!st.res_dirty.load(std::memory_order_acquire)) return;
+    if (@available(macOS 15.0, *)) {
+        std::lock_guard<std::mutex> lk(st.res_mu);
+        if (st.res_set != nil && st.res_dirty.load(std::memory_order_relaxed)) {
+            id<MTLResidencySet> rs = (id<MTLResidencySet>)st.res_set;
+            [rs commit];
+            [rs requestResidency];
+            st.res_dirty.store(false, std::memory_order_release);
+        }
+    }
 }
 
 int32_t set_error(int32_t code, const char* fmt, ...) {
@@ -368,6 +487,16 @@ bool MetalRuntime::ensure_init() {
 
         st.default_s = new MetalStream();
         st.default_s->queue = [st.dev newCommandQueue];
+        if (@available(macOS 15.0, *)) {
+            MTLResidencySetDescriptor* rdesc = [MTLResidencySetDescriptor new];
+            rdesc.initialCapacity = 64;
+            NSError* rerr = nil;
+            id<MTLResidencySet> rs = [st.dev newResidencySetWithDescriptor:rdesc error:&rerr];
+            if (rs != nil) {
+                [st.default_s->queue addResidencySet:rs];
+                st.res_set = rs;
+            }
+        }
         st.initialized = true;
         return true;
     }
@@ -504,6 +633,15 @@ int32_t MetalRuntime::alloc_mmap_file(int fd, uint64_t file_offset, size_t bytes
         entry.gpu_addr = [buf gpuAddress];
 
         auto& st = state();
+        if (@available(macOS 15.0, *)) {
+            if (st.res_set != nil) {
+                std::lock_guard<std::mutex> rlk(st.res_mu);
+                id<MTLResidencySet> rs = (id<MTLResidencySet>)st.res_set;
+                [rs addAllocation:buf];
+                st.res_dirty.store(true, std::memory_order_release);
+                entry.in_residency_set = true;
+            }
+        }
         std::unique_lock<std::shared_mutex> lk(st.alloc_mu);
         auto it = std::lower_bound(
             st.allocs.begin(),
@@ -607,8 +745,20 @@ int32_t MetalRuntime::free_shared(void* ptr) {
         if (it->user_ptr == addr) {
             void* m_addr = it->mmap_addr;
             size_t m_len = it->mmap_len;
+            id<MTLBuffer> res_rm = it->in_residency_set ? it->buf : nil;
             it->slab_bufs.clear();
             st.allocs.erase(it);
+            lk.unlock();
+            if (res_rm != nil) {
+                if (@available(macOS 15.0, *)) {
+                    if (st.res_set != nil) {
+                        std::lock_guard<std::mutex> rlk(st.res_mu);
+                        id<MTLResidencySet> rs = (id<MTLResidencySet>)st.res_set;
+                        [rs removeAllocation:res_rm];
+                        [rs commit];
+                    }
+                }
+            }
             if (m_addr && m_len > 0) {
                 munmap(m_addr, m_len);
             }
@@ -808,7 +958,7 @@ bool MetalRuntime::resolve_ptr_array(
             gpu_addr = entry->gpu_addr + off;
         }
         out_gpu_addrs[i] = gpu_addr;
-        if (!filter_active || is_active[i]) {
+        if (!entry->in_residency_set && (!filter_active || is_active[i])) {
             record_unique(buf);
         }
     }
@@ -850,7 +1000,30 @@ int32_t dispatch_kernel(
         return 0;
     }
     @autoreleasepool {
-        s->encode_compute_locked(pso, grid_groups, tg_threads, args, extra_read_resources, extra_rw_resources, threadgroup_mem_bytes);
+        auto& ms = MetalStats::instance();
+        if (ms.per_kernel) {
+            s->flush_locked();
+            s->encode_compute_locked(pso, grid_groups, tg_threads, args, extra_read_resources, extra_rw_resources, threadgroup_mem_bytes);
+            std::string kname(kernel_name);
+            s->end_encoders_locked();
+            id<MTLCommandBuffer> cb = s->active_cmd;
+            s->active_cmd = nil;
+            if (cb != nil) {
+                [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+                    double gs = c.GPUStartTime, ge = c.GPUEndTime;
+                    uint64_t ns = (ge > gs) ? static_cast<uint64_t>((ge - gs) * 1e9) : 0;
+                    auto& st = MetalStats::instance();
+                    std::lock_guard<std::mutex> klk(st.kmu);
+                    auto& ks = st.kstats[kname];
+                    ks.calls += 1;
+                    ks.gpu_ns += ns;
+                }];
+                [cb commit];
+                s->last_committed = cb;
+            }
+        } else {
+            s->encode_compute_locked(pso, grid_groups, tg_threads, args, extra_read_resources, extra_rw_resources, threadgroup_mem_bytes);
+        }
     }
     return 0;
 }
@@ -1001,6 +1174,12 @@ int32_t barbatos_cuda_stream_create(void** out_stream) {
         if (s->queue == nil) {
             delete s;
             return set_error(-1, "newCommandQueue returned nil");
+        }
+        if (@available(macOS 15.0, *)) {
+            auto& st = state();
+            if (st.res_set != nil) {
+                [s->queue addResidencySet:(id<MTLResidencySet>)st.res_set];
+            }
         }
         *out_stream = reinterpret_cast<void*>(s);
         return 0;
