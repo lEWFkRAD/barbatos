@@ -146,6 +146,26 @@ int32_t barbatos_qwen4_gdn_recurrence_f32(
         !rt.resolve_or_dummy(nullptr, &saux) || !rt.resolve(out, &so)) {
         return set_error(-1, "qwen4_gdn_recurrence_f32: untracked pointer");
     }
+    if (rows >= 32) {
+        return dispatch_kernel(
+            stream,
+            "qwen4_gdn_recurrence_128_wy16_kernel",
+            MTLSizeMake(static_cast<NSUInteger>(num_v_heads), 4, 1),
+            MTLSizeMake(128, 1, 1),
+            {
+                MetalArg::buffer(0, sqkv),
+                MetalArg::buffer(1, sa),
+                MetalArg::buffer(2, sb),
+                MetalArg::buffer(3, ssma),
+                MetalArg::buffer(4, sdt),
+                MetalArg::buffer(5, sst),
+                MetalArg::buffer(6, so),
+                MetalArg::value(7, rows),
+                MetalArg::value(8, num_k_heads),
+                MetalArg::value(9, num_v_heads),
+            }
+        );
+    }
     int32_t mode = 0;
     return dispatch_kernel(
         stream,

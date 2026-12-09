@@ -449,6 +449,9 @@ async fn main() -> Result<()> {
             if pack.arch() == ModelArch::Qwen4Moe {
                 let pack = std::sync::Arc::new(pack);
                 let tok = Qwen4Tokenizer::from_assets(&pack.tokenizer_assets()?)?;
+                if qwen4_dflash2.is_some() && std::env::var_os("BARBATOS_QWEN4_DFLASH2_RESERVE").is_none() {
+                    std::env::set_var("BARBATOS_QWEN4_DFLASH2_RESERVE", "1");
+                }
                 let t_load = std::time::Instant::now();
                 let weights = std::sync::Arc::new(Qwen4Weights::load(pack, &stream)?);
                 println!(

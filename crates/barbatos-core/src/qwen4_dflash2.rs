@@ -734,9 +734,11 @@ pub struct Qwen4Dflash2Runtime {
     tail_lse: DeviceBuf,// [7, 2] f32
 
     // Device I/O
-    meta_dev: DeviceBuf, // [3] i32: {anchor_id, pos0, lo}
-    ids_dev: DeviceBuf,  // [7] i32
-    conf_dev: DeviceBuf, // [7] f32
+    meta_dev: DeviceBuf,         // [3] i32: {anchor_id, pos0, lo}
+    anchor_embd_bf16: DeviceBuf, // [2048] u16: 1-row fallback when target token_embd is Q8_0/CPU
+    anchor_zero_meta: DeviceBuf, // [1] i32 = 0 for indexing anchor_embd_bf16[0]
+    ids_dev: DeviceBuf,          // [7] i32
+    conf_dev: DeviceBuf,         // [7] f32
 
     // Optional L2-resident 32K Q8_0 SoA draft head (68 MiB -> fits in Blackwell's 96 MB L2!)
     draft_head_q8_soa: Option<(DeviceBuf, usize)>,
@@ -778,6 +780,8 @@ impl Qwen4Dflash2Runtime {
         let cand = DeviceBuf::alloc(QDF2_MAX_DRAFTS * 2 * QDF2_TOPK * 4)?;
         let tail_lse = DeviceBuf::alloc(QDF2_MAX_DRAFTS * 2 * 4)?;
         let meta_dev = DeviceBuf::alloc(3 * 4)?;
+        let anchor_embd_bf16 = DeviceBuf::alloc(QDF2_WIDTH * 2)?;
+        let anchor_zero_meta = DeviceBuf::alloc(4)?;
         let ids_dev = DeviceBuf::alloc(QDF2_MAX_DRAFTS * 4)?;
         let conf_dev = DeviceBuf::alloc(QDF2_MAX_DRAFTS * 4)?;
 
@@ -810,6 +814,8 @@ impl Qwen4Dflash2Runtime {
             cand,
             tail_lse,
             meta_dev,
+            anchor_embd_bf16,
+            anchor_zero_meta,
             ids_dev,
             conf_dev,
             draft_head_q8_soa: None,
@@ -966,14 +972,21 @@ impl Qwen4Dflash2Runtime {
         let blk = QDF2_BLOCK as i32;
         let ring_cap = df2_slot.cap as i32;
 
-        let te_dev = target_weights
-            .token_embd
-            .as_ref()
-            .ok_or_else(|| anyhow!("Qwen4 DFlash2 requires GPU-resident BF16 token_embd"))?;
-        check(unsafe {
-            ffi::barbatos_qdf2_block_inputs_norm_q8(
+        let (te_ptr, te_meta_ptr) = if let Some(ref te_dev) = target_weights.token_embd {
+            (
                 te_dev.as_ptr() as *const u16,
                 self.meta_dev.as_ptr() as *const i32,
+            )
+        } else {
+            (
+                self.anchor_embd_bf16.as_ptr() as *const u16,
+                self.anchor_zero_meta.as_ptr() as *const i32,
+            )
+        };
+        check(unsafe {
+            ffi::barbatos_qdf2_block_inputs_norm_q8(
+                te_ptr,
+                te_meta_ptr,
                 self.weights.mask_vec.as_ptr() as *const f32,
                 self.weights.layers[0].attn_norm.as_ptr() as *const f32,
                 eps,
@@ -1341,6 +1354,29 @@ impl Qwen4Dflash2Runtime {
         let meta = [anchor_id as i32, pos0 as i32, df2_slot.lo as i32];
         let meta_bytes = unsafe { std::slice::from_raw_parts(meta.as_ptr() as *const u8, 12) };
         self.meta_dev.copy_from_host_async(meta_bytes, stream)?;
+        if target_weights.token_embd.is_none() {
+            let mut row_f32 = [0.0f32; QDF2_WIDTH];
+            target_weights
+                .pack
+                .read_token_embd_rows_f32(&[anchor_id], &mut row_f32)?;
+            let mut row_bf16 = [0u16; QDF2_WIDTH];
+            for (dst, &v) in row_bf16.iter_mut().zip(row_f32.iter()) {
+                let u = v.to_bits();
+                *dst = if (u & 0x7fff_ffff) > 0x7f80_0000 {
+                    ((u >> 16) | 0x0040) as u16
+                } else {
+                    let rb = 0x0000_7fffu32 + ((u >> 16) & 1);
+                    (u.wrapping_add(rb) >> 16) as u16
+                };
+            }
+            let bf16_bytes = unsafe {
+                std::slice::from_raw_parts(row_bf16.as_ptr() as *const u8, QDF2_WIDTH * 2)
+            };
+            self.anchor_embd_bf16
+                .copy_from_host_async(bf16_bytes, stream)?;
+            self.anchor_zero_meta
+                .copy_from_host_async(&0i32.to_le_bytes(), stream)?;
+        }
 
         let gkey = (df2_slot.slot_uid, df2_slot.identity_key(), n_drafts);
         static DISABLE_QDF2_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
