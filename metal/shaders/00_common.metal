@@ -45,10 +45,14 @@ inline float gumbel_from_u64(uint64_t z) {
     return -log(e);
 }
 
-// FP4 E2M1 nibble [0..15] -> exact float32 value.
+// FP4 E2M1 nibble [0..15] -> exact float32 / half value.
 constant float kFp4E2M1[16] = {
     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+constant half kFp4E2M1Half[16] = {
+    0.0h,  0.5h,  1.0h,  1.5h,  2.0h,  3.0h,  4.0h,  6.0h,
+   -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h
 };
 
 // FP8 E4M3 (unsigned / signed) -> exact float32 value (branchless bit-pack, no ldexp).

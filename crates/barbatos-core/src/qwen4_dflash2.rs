@@ -769,15 +769,17 @@ pub struct Qwen4Dflash2Runtime {
     tail_lse: DeviceBuf, // [MAX_BATCH_DRAFTS, 2] f32
 
     // Device & pinned I/O (zero pageable H2D/D2H on hot path!)
-    meta_dev: DeviceBuf,     // [B * 3] i32: {anchor_id, pos0, lo}
-    ids_dev: DeviceBuf,      // [MAX_BATCH_DRAFTS] i32
-    conf_dev: DeviceBuf,     // [MAX_BATCH_DRAFTS] f32
-    k_rings_dev: DeviceBuf,  // [n_layers * B] u64 (draft path)
-    v_rings_dev: DeviceBuf,  // [n_layers * B] u64 (draft path)
-    meta_pinned: PinnedBuf,  // [B * 3] i32
-    ids_pinned: PinnedBuf,   // [MAX_BATCH_DRAFTS] i32
-    conf_pinned: PinnedBuf,  // [MAX_BATCH_DRAFTS] f32
-    rings_pinned: PinnedBuf, // [n_layers * B * 2] u64 (draft path)
+    meta_dev: DeviceBuf,         // [B * 3] i32: {anchor_id, pos0, lo}
+    anchor_embd_bf16: DeviceBuf, // [B, 2048] u16: fallback when target token_embd is Q8_0/CPU
+    anchor_zero_meta: DeviceBuf, // [1] i32 = 0 for single-row fallback path
+    ids_dev: DeviceBuf,          // [MAX_BATCH_DRAFTS] i32
+    conf_dev: DeviceBuf,         // [MAX_BATCH_DRAFTS] f32
+    k_rings_dev: DeviceBuf,      // [n_layers * B] u64 (draft path)
+    v_rings_dev: DeviceBuf,      // [n_layers * B] u64 (draft path)
+    meta_pinned: PinnedBuf,      // [B * 3] i32
+    ids_pinned: PinnedBuf,       // [MAX_BATCH_DRAFTS] i32
+    conf_pinned: PinnedBuf,      // [MAX_BATCH_DRAFTS] f32
+    rings_pinned: PinnedBuf,     // [n_layers * B * 2] u64 (draft path)
 
     // Dedicated commit-taps staging buffers (disjoint from draft_block_many pinned/device staging
     // so async post-sync commit_taps_batch can overlap safely with the next draft_block_many H2D!)
@@ -846,6 +848,8 @@ impl Qwen4Dflash2Runtime {
         let cand = DeviceBuf::alloc(max_draft_rows * 2 * QDF2_TOPK * 4)?;
         let tail_lse = DeviceBuf::alloc(max_draft_rows * 2 * 4)?;
         let meta_dev = DeviceBuf::alloc(QDF2_MAX_BATCH * 3 * 4)?;
+        let anchor_embd_bf16 = DeviceBuf::alloc(QDF2_MAX_BATCH * QDF2_WIDTH * 2)?;
+        let anchor_zero_meta = DeviceBuf::alloc(4)?;
         let ids_dev = DeviceBuf::alloc(max_draft_rows * 4)?;
         let conf_dev = DeviceBuf::alloc(max_draft_rows * 4)?;
         let k_rings_dev = DeviceBuf::alloc(n_layers * QDF2_MAX_BATCH * 8)?;
@@ -909,6 +913,8 @@ impl Qwen4Dflash2Runtime {
             cand,
             tail_lse,
             meta_dev,
+            anchor_embd_bf16,
+            anchor_zero_meta,
             ids_dev,
             conf_dev,
             k_rings_dev,
@@ -1340,14 +1346,21 @@ impl Qwen4Dflash2Runtime {
         let blk = QDF2_BLOCK as i32;
         let ring_cap = df2_slot.cap as i32;
 
-        let te_dev = target_weights
-            .token_embd
-            .as_ref()
-            .ok_or_else(|| anyhow!("Qwen4 DFlash2 requires GPU-resident BF16 token_embd"))?;
-        check(unsafe {
-            ffi::barbatos_qdf2_block_inputs_norm_q8(
+        let (te_ptr, te_meta_ptr) = if let Some(ref te_dev) = target_weights.token_embd {
+            (
                 te_dev.as_ptr() as *const u16,
                 self.meta_dev.as_ptr() as *const i32,
+            )
+        } else {
+            (
+                self.anchor_embd_bf16.as_ptr() as *const u16,
+                self.anchor_zero_meta.as_ptr() as *const i32,
+            )
+        };
+        check(unsafe {
+            ffi::barbatos_qdf2_block_inputs_norm_q8(
+                te_ptr,
+                te_meta_ptr,
                 self.weights.mask_vec.as_ptr() as *const f32,
                 self.weights.layers[0].attn_norm.as_ptr() as *const f32,
                 eps,
@@ -1654,8 +1667,10 @@ impl Qwen4Dflash2Runtime {
         target_weights: &Qwen4Weights,
         stream: &CudaStream,
     ) -> Result<()> {
-        let Some(ref te_dev) = target_weights.token_embd else {
-            bail!("Qwen4Dflash2Runtime requires GPU-resident target token_embd");
+        let te_ptr = if let Some(ref te_dev) = target_weights.token_embd {
+            te_dev.as_ptr() as *const u16
+        } else {
+            self.anchor_embd_bf16.as_ptr() as *const u16
         };
         let st = stream.raw();
         let eps = self.weights.cfg.rms_norm_eps;
@@ -1677,7 +1692,7 @@ impl Qwen4Dflash2Runtime {
 
         check(unsafe {
             ffi::barbatos_qdf2_block_inputs_norm_q8_batch(
-                te_dev.as_ptr() as *const u16,
+                te_ptr,
                 self.meta_dev.as_ptr() as *const i32,
                 self.weights.mask_vec.as_ptr() as *const f32,
                 self.weights.layers[0].attn_norm.as_ptr() as *const f32,
@@ -2185,13 +2200,38 @@ impl Qwen4Dflash2Runtime {
         }
         self.ensure_draft_head(target_weights, stream)?;
 
+        let cpu_embd = target_weights.token_embd.is_none();
+        if cpu_embd {
+            let mut rows_f32 = vec![0.0f32; batch * QDF2_WIDTH];
+            target_weights
+                .pack
+                .read_token_embd_rows_f32(anchors, &mut rows_f32)?;
+            let mut rows_bf16 = vec![0u16; batch * QDF2_WIDTH];
+            for (dst, &v) in rows_bf16.iter_mut().zip(rows_f32.iter()) {
+                let u = v.to_bits();
+                *dst = if (u & 0x7fff_ffff) > 0x7f80_0000 {
+                    ((u >> 16) | 0x0040) as u16
+                } else {
+                    let rb = 0x0000_7fffu32 + ((u >> 16) & 1);
+                    (u.wrapping_add(rb) >> 16) as u16
+                };
+            }
+            let bf16_bytes = unsafe {
+                std::slice::from_raw_parts(rows_bf16.as_ptr() as *const u8, batch * QDF2_WIDTH * 2)
+            };
+            self.anchor_embd_bf16
+                .copy_from_host_async(bf16_bytes, stream)?;
+            self.anchor_zero_meta
+                .copy_from_host_async(&0i32.to_le_bytes(), stream)?;
+        }
+
         // Stage per-lane metadata + per-layer KV ring pointer tables via pinned memory (1 async H2D each)
         let n_layers = self.weights.layers.len();
         let meta_i32 = unsafe {
             std::slice::from_raw_parts_mut(self.meta_pinned.as_mut_ptr() as *mut i32, batch * 3)
         };
         for bi in 0..batch {
-            meta_i32[bi * 3] = anchors[bi] as i32;
+            meta_i32[bi * 3] = if cpu_embd { bi as i32 } else { anchors[bi] as i32 };
             meta_i32[bi * 3 + 1] = pos0s[bi] as i32;
             meta_i32[bi * 3 + 2] = df2_slots[bi].lo as i32;
         }
