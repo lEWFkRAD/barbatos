@@ -176,6 +176,58 @@ int32_t barbatos_q8_0_soa_gemm_preq_f32(
     if (!rt.resolve(w_q8_soa, &sw) || !rt.resolve(x_q8_1, &sx) || !rt.resolve(out_f32, &so)) {
         return set_error(-1, "q8_0_soa_gemm_preq_f32: untracked pointer");
     }
+    if (rows == 1) {
+        NSUInteger gx = static_cast<NSUInteger>((out_dim + 7) / 8);
+        return dispatch_kernel(
+            stream,
+            "q8_0_soa_gemv_1row_kernel",
+            MTLSizeMake(gx, 1, 1),
+            MTLSizeMake(128, 1, 1),
+            {
+                MetalArg::buffer(0, sw),
+                MetalArg::buffer(1, sx),
+                MetalArg::buffer(2, so),
+                MetalArg::value(3, out_dim),
+                MetalArg::value(4, in_dim),
+            }
+        );
+    }
+    if (rows >= 16) {
+        NSUInteger gx = static_cast<NSUInteger>((out_dim + 63) / 64);
+        NSUInteger gy = static_cast<NSUInteger>((rows + 63) / 64);
+        return dispatch_kernel(
+            stream,
+            "q8_0_soa_gemm_preq_mma64_kernel",
+            MTLSizeMake(gx, gy, 1),
+            MTLSizeMake(128, 1, 1),
+            {
+                MetalArg::buffer(0, sw),
+                MetalArg::buffer(1, sx),
+                MetalArg::buffer(2, so),
+                MetalArg::value(3, rows),
+                MetalArg::value(4, out_dim),
+                MetalArg::value(5, in_dim),
+            }
+        );
+    }
+    if (rows >= 5 && rows < 16) {
+        NSUInteger gx = static_cast<NSUInteger>((out_dim + 63) / 64);
+        NSUInteger gy = static_cast<NSUInteger>((rows + 7) / 8);
+        return dispatch_kernel(
+            stream,
+            "q8_0_soa_gemm_preq_8row_kernel",
+            MTLSizeMake(gx, gy, 1),
+            MTLSizeMake(128, 1, 1),
+            {
+                MetalArg::buffer(0, sw),
+                MetalArg::buffer(1, sx),
+                MetalArg::buffer(2, so),
+                MetalArg::value(3, rows),
+                MetalArg::value(4, out_dim),
+                MetalArg::value(5, in_dim),
+            }
+        );
+    }
     NSUInteger gx = static_cast<NSUInteger>((out_dim + 3) / 4);
     NSUInteger gy = static_cast<NSUInteger>((rows + 3) / 4);
     return dispatch_kernel(
@@ -359,6 +411,42 @@ int32_t barbatos_bf16_gemm_f32(
     if (!rt.resolve(w_bf16, &sw) || !rt.resolve(x_f32, &sx) || !rt.resolve(out_f32, &so)) {
         return set_error(-1, "bf16_gemm_f32: untracked pointer");
     }
+    if (rows >= 16) {
+        NSUInteger gx = static_cast<NSUInteger>((out_dim + 63) / 64);
+        NSUInteger gy = static_cast<NSUInteger>((rows + 63) / 64);
+        return dispatch_kernel(
+            stream,
+            "bf16_gemm_f32_mma64_kernel",
+            MTLSizeMake(gx, gy, 1),
+            MTLSizeMake(128, 1, 1),
+            {
+                MetalArg::buffer(0, sw),
+                MetalArg::buffer(1, sx),
+                MetalArg::buffer(2, so),
+                MetalArg::value(3, rows),
+                MetalArg::value(4, out_dim),
+                MetalArg::value(5, in_dim),
+            }
+        );
+    }
+    if (rows >= 5 && rows < 16 && out_dim >= 1024) {
+        NSUInteger gx = static_cast<NSUInteger>((out_dim + 63) / 64);
+        NSUInteger gy = static_cast<NSUInteger>((rows + 7) / 8);
+        return dispatch_kernel(
+            stream,
+            "bf16_gemm_f32_8row_kernel",
+            MTLSizeMake(gx, gy, 1),
+            MTLSizeMake(128, 1, 1),
+            {
+                MetalArg::buffer(0, sw),
+                MetalArg::buffer(1, sx),
+                MetalArg::buffer(2, so),
+                MetalArg::value(3, rows),
+                MetalArg::value(4, out_dim),
+                MetalArg::value(5, in_dim),
+            }
+        );
+    }
     NSUInteger gx = static_cast<NSUInteger>((out_dim + 3) / 4);
     NSUInteger gy = static_cast<NSUInteger>((rows + 3) / 4);
     return dispatch_kernel(
@@ -391,6 +479,24 @@ int32_t barbatos_f32_gemm_f32(
     BufferSlice sw, sx, so;
     if (!rt.resolve(w_f32, &sw) || !rt.resolve(x_f32, &sx) || !rt.resolve(out_f32, &so)) {
         return set_error(-1, "f32_gemm_f32: untracked pointer");
+    }
+    if (rows >= 16) {
+        NSUInteger gx = static_cast<NSUInteger>((out_dim + 63) / 64);
+        NSUInteger gy = static_cast<NSUInteger>((rows + 63) / 64);
+        return dispatch_kernel(
+            stream,
+            "f32_gemm_f32_mma64_kernel",
+            MTLSizeMake(gx, gy, 1),
+            MTLSizeMake(128, 1, 1),
+            {
+                MetalArg::buffer(0, sw),
+                MetalArg::buffer(1, sx),
+                MetalArg::buffer(2, so),
+                MetalArg::value(3, rows),
+                MetalArg::value(4, out_dim),
+                MetalArg::value(5, in_dim),
+            }
+        );
     }
     NSUInteger gx = static_cast<NSUInteger>((out_dim + 3) / 4);
     NSUInteger gy = static_cast<NSUInteger>((rows + 3) / 4);

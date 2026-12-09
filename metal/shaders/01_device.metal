@@ -527,3 +527,189 @@ kernel void contrastive_blend_f32_kernel(
         }
     }
 }
+
+kernel void topk_logits_f32_kernel(
+    device const float* logits [[buffer(0)]],
+    device int32_t* out_ids [[buffer(1)]],
+    device float* out_probs [[buffer(2)]],
+    device float* out_entropy [[buffer(3)]],
+    device float* out_margin [[buffer(4)]],
+    constant int32_t& vocab [[buffer(5)]],
+    constant int32_t& k [[buffer(6)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    device const float* row = logits + ulong(r) * ulong(vocab);
+
+    threadgroup float s_val[256];
+    threadgroup int32_t s_idx[256];
+    threadgroup float s_red[8];
+    threadgroup float s_red2[8];
+    threadgroup int32_t s_top_ids[64];
+    threadgroup float s_top_vals[64];
+
+    float lmax = -INFINITY;
+    for (int32_t j = int32_t(tid); j < vocab; j += 256) {
+        lmax = fmax(lmax, row[j]);
+    }
+    lmax = simd_max(lmax);
+    if (lane == 0u) s_red[warp] = lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == 0u) {
+        float m = (lane < 8u) ? s_red[lane] : -INFINITY;
+        m = simd_max(m);
+        if (lane == 0u) s_red[0] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gmax = s_red[0];
+    bool valid_max = isfinite(gmax);
+
+    float lsum = 0.0f;
+    float lwsum = 0.0f;
+    if (valid_max) {
+        for (int32_t j = int32_t(tid); j < vocab; j += 256) {
+            float dx = row[j] - gmax;
+            float e = exp(dx);
+            lsum += e;
+            if (e > 0.0f) lwsum = fma(dx, e, lwsum);
+        }
+    }
+    lsum = simd_sum(lsum);
+    lwsum = simd_sum(lwsum);
+    if (lane == 0u) {
+        s_red[warp] = lsum;
+        s_red2[warp] = lwsum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == 0u) {
+        float s = (lane < 8u) ? s_red[lane] : 0.0f;
+        float ws = (lane < 8u) ? s_red2[lane] : 0.0f;
+        s = simd_sum(s);
+        ws = simd_sum(ws);
+        if (lane == 0u) {
+            s_red[0] = s;
+            s_red2[0] = ws;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float z_sum = valid_max ? fmax(s_red[0], 1e-30f) : 1.0f;
+    float inv_z = valid_max ? (1.0f / z_sum) : 0.0f;
+    float exact_entropy = valid_max ? fmax(0.0f, log(z_sum) - s_red2[0] * inv_z) : 0.0f;
+
+    for (int32_t step = 0; step < k; ++step) {
+        float best_v = -INFINITY;
+        int32_t best_i = 0x7fffffff;
+        for (int32_t j = int32_t(tid); j < vocab; j += 256) {
+            float v = row[j];
+            if (v > best_v || (v == best_v && j < best_i)) {
+                bool taken = false;
+                for (int32_t p = 0; p < step; ++p) {
+                    if (s_top_ids[p] == j) {
+                        taken = true;
+                        break;
+                    }
+                }
+                if (!taken) {
+                    best_v = v;
+                    best_i = j;
+                }
+            }
+        }
+        s_val[tid] = best_v;
+        s_idx[tid] = best_i;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint stride = 128u; stride > 0u; stride >>= 1) {
+            if (tid < stride) {
+                float ov = s_val[tid + stride];
+                int32_t oi = s_idx[tid + stride];
+                if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                    s_val[tid] = ov;
+                    s_idx[tid] = oi;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) {
+            s_top_ids[step] = s_idx[0];
+            s_top_vals[step] = s_val[0];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (int32_t(tid) < k) {
+        int32_t oi = s_top_ids[tid];
+        float ov = s_top_vals[tid];
+        float p = (valid_max && isfinite(ov)) ? (exp(ov - gmax) * inv_z) : 0.0f;
+        out_ids[ulong(r) * ulong(k) + ulong(tid)] = (oi >= 0 && oi < vocab) ? oi : 0;
+        out_probs[ulong(r) * ulong(k) + ulong(tid)] = p;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        out_entropy[r] = exact_entropy;
+        float p0 = (k >= 1) ? out_probs[ulong(r) * ulong(k) + 0] : 0.0f;
+        float p1 = (k >= 2) ? out_probs[ulong(r) * ulong(k) + 1] : 0.0f;
+        out_margin[r] = p0 - p1;
+    }
+}
+
+kernel void platos_key_inject_kernel(
+    device float* h_inout [[buffer(0)]],
+    device const float* peer_proj [[buffer(1)]],
+    device const float* gate_logit [[buffer(2)]],
+    constant int32_t& dim [[buffer(3)]],
+    constant float& g_max [[buffer(4)]],
+    constant float& bias_g [[buffer(5)]],
+    constant float& lambda_div [[buffer(6)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    device float* h = h_inout + ulong(r) * ulong(dim);
+    device const float* p = peer_proj + ulong(r) * ulong(dim);
+
+    float dot = 0.0f, nh = 0.0f, np = 0.0f;
+    for (int32_t c = int32_t(tid); c < dim; c += 256) {
+        float hv = h[c];
+        float pv = p[c];
+        dot = fma(hv, pv, dot);
+        nh = fma(hv, hv, nh);
+        np = fma(pv, pv, np);
+    }
+    dot = simd_sum(dot);
+    nh = simd_sum(nh);
+    np = simd_sum(np);
+    threadgroup float s_dot[8], s_nh[8], s_np[8], s_g;
+    if (lane == 0u) {
+        s_dot[warp] = dot;
+        s_nh[warp] = nh;
+        s_np[warp] = np;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float d_tot = 0.0f, nh_tot = 0.0f, np_tot = 0.0f;
+        for (int w = 0; w < 8; ++w) {
+            d_tot += s_dot[w];
+            nh_tot += s_nh[w];
+            np_tot += s_np[w];
+        }
+        float cos_sim = (nh_tot > 0.0f && np_tot > 0.0f)
+            ? fmin(1.0f, fmax(-1.0f, d_tot * rsqrt(nh_tot) * rsqrt(np_tot)))
+            : 0.0f;
+        if (cos_sim < -1e-4f) {
+            s_g = 0.0f;
+        } else {
+            float pos_cos = fmax(0.0f, cos_sim);
+            float div_damp = fmax(0.0f, 1.0f - lambda_div * pos_cos * pos_cos);
+            float sig = 1.0f / (1.0f + exp(-(gate_logit[r] + bias_g)));
+            s_g = g_max * sig * div_damp;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float g = s_g;
+    for (int32_t c = int32_t(tid); c < dim; c += 256) {
+        h[c] = fma(g, p[c], h[c]);
+    }
+}
