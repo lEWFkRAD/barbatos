@@ -436,9 +436,6 @@ kernel void q8_0_soa_gemm_preq_8row64_kernel(
     device const char4* w_qs4 = reinterpret_cast<device const char4*>(w_soa);
     device const uint16_t* w_ds = reinterpret_cast<device const uint16_t*>(w_soa + qs_total);
 
-    threadgroup half sA[8][36];
-    threadgroup half sB[64][36];
-
     uint warp = tid >> 5;
     uint sg_n = warp * 16u;
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -447,12 +444,11 @@ kernel void q8_0_soa_gemm_preq_8row64_kernel(
     int32_t b_row = int32_t(tid >> 1);
     int32_t half_b = int32_t(tid & 1u);
     int32_t col0 = half_b * 16;
-    ulong xoff4 = ulong(half_b) * 4ul;
 
     int32_t o_idx = o_base + b_row;
     bool o_valid = o_idx < out_dim;
-    device const char4* wq_row = o_valid ? (w_qs4 + ulong(o_idx) * ulong(in_dim >> 2)) : nullptr;
-    device const uint16_t* wd_row = o_valid ? (w_ds + ulong(o_idx) * ulong(n_blocks)) : nullptr;
+    device const int4* wq_row16 = o_valid ? reinterpret_cast<device const int4*>(w_qs4 + ulong(o_idx) * ulong(in_dim >> 2)) : nullptr;
+    device const half* wd_row = o_valid ? reinterpret_cast<device const half*>(w_ds + ulong(o_idx) * ulong(n_blocks)) : nullptr;
 
     int32_t a_row = int32_t(tid >> 3);
     int32_t a_q = int32_t(tid & 7u);
@@ -460,6 +456,9 @@ kernel void q8_0_soa_gemm_preq_8row64_kernel(
     bool a_active = (tid < 64u);
     bool r_valid = a_active && (r_idx < rows);
     device const SmemQ8_1* x_row = r_valid ? (x_q8_1 + ulong(r_idx) * ulong(n_blocks)) : nullptr;
+
+    threadgroup half sA[8][36];
+    threadgroup half sB[64][36];
 
     for (int32_t b = 0; b < n_blocks; ++b) {
         if (a_active) {
@@ -472,11 +471,12 @@ kernel void q8_0_soa_gemm_preq_8row64_kernel(
             }
         }
         if (o_valid) {
-            half hdw = as_type<half>(wd_row[b]);
-            device const char4* w = wq_row + ulong(b) * 8ul + xoff4;
-            for (int k = 0; k < 4; ++k) {
-                *reinterpret_cast<threadgroup half4*>(&sB[b_row][col0 + k * 4]) = half4(w[k]) * hdw;
-            }
+            half hdw = wd_row[b];
+            int4 wv = wq_row16[(ulong(b) << 1) | ulong(half_b)];
+            *reinterpret_cast<threadgroup half4*>(&sB[b_row][col0 + 0]) = half4(as_type<char4>(wv.x)) * hdw;
+            *reinterpret_cast<threadgroup half4*>(&sB[b_row][col0 + 4]) = half4(as_type<char4>(wv.y)) * hdw;
+            *reinterpret_cast<threadgroup half4*>(&sB[b_row][col0 + 8]) = half4(as_type<char4>(wv.z)) * hdw;
+            *reinterpret_cast<threadgroup half4*>(&sB[b_row][col0 + 12]) = half4(as_type<char4>(wv.w)) * hdw;
         } else {
             for (int k = 0; k < 4; ++k) {
                 *reinterpret_cast<threadgroup half4*>(&sB[b_row][col0 + k * 4]) = half4(0.0h);
@@ -772,9 +772,6 @@ kernel void q8_0_soa_gemm_q6_preq_8row_kernel(
     device const char4* w_qs4 = reinterpret_cast<device const char4*>(w_soa);
     device const uint16_t* w_ds = reinterpret_cast<device const uint16_t*>(w_soa + qs_total);
 
-    threadgroup half sA[8][36];
-    threadgroup half sB[64][36];
-
     uint warp = tid >> 5;
     uint sg_n = warp * 16u;
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -783,12 +780,11 @@ kernel void q8_0_soa_gemm_q6_preq_8row_kernel(
     int32_t b_row = int32_t(tid >> 1);
     int32_t half_b = int32_t(tid & 1u);
     int32_t col0 = half_b * 16;
-    ulong xoff4 = ulong(half_b) * 4ul;
 
     int32_t o_idx = o_base + b_row;
     bool o_valid = o_idx < out_dim;
-    device const char4* wq_row = o_valid ? (w_qs4 + ulong(o_idx) * ulong(in_dim >> 2)) : nullptr;
-    device const uint16_t* wd_row = o_valid ? (w_ds + ulong(o_idx) * ulong(n_blocks)) : nullptr;
+    device const int4* wq_row16 = o_valid ? reinterpret_cast<device const int4*>(w_qs4 + ulong(o_idx) * ulong(in_dim >> 2)) : nullptr;
+    device const half* wd_row = o_valid ? reinterpret_cast<device const half*>(w_ds + ulong(o_idx) * ulong(n_blocks)) : nullptr;
 
     int32_t a_row = int32_t(tid >> 3);
     int32_t a_q = int32_t(tid & 7u);
@@ -796,6 +792,9 @@ kernel void q8_0_soa_gemm_q6_preq_8row_kernel(
     bool a_active = (tid < 64u);
     bool r_valid = a_active && (r_idx < rows);
     device const SmemQ8_1* x_row = r_valid ? (x_q8_1 + ulong(r_idx) * ulong(n_blocks)) : nullptr;
+
+    threadgroup half sA[8][36];
+    threadgroup half sB[64][36];
 
     for (int32_t b = 0; b < n_blocks; ++b) {
         if (a_active) {
@@ -808,11 +807,12 @@ kernel void q8_0_soa_gemm_q6_preq_8row_kernel(
             }
         }
         if (o_valid) {
-            half hdw = as_type<half>(wd_row[b]);
-            device const char4* w = wq_row + ulong(b) * 8ul + xoff4;
-            for (int k = 0; k < 4; ++k) {
-                *reinterpret_cast<threadgroup half4*>(&sB[b_row][col0 + k * 4]) = half4(w[k]) * hdw;
-            }
+            half hdw = wd_row[b];
+            int4 wv = wq_row16[(ulong(b) << 1) | ulong(half_b)];
+            *reinterpret_cast<threadgroup half4*>(&sB[b_row][col0 + 0]) = half4(as_type<char4>(wv.x)) * hdw;
+            *reinterpret_cast<threadgroup half4*>(&sB[b_row][col0 + 4]) = half4(as_type<char4>(wv.y)) * hdw;
+            *reinterpret_cast<threadgroup half4*>(&sB[b_row][col0 + 8]) = half4(as_type<char4>(wv.z)) * hdw;
+            *reinterpret_cast<threadgroup half4*>(&sB[b_row][col0 + 12]) = half4(as_type<char4>(wv.w)) * hdw;
         } else {
             for (int k = 0; k < 4; ++k) {
                 *reinterpret_cast<threadgroup half4*>(&sB[b_row][col0 + k * 4]) = half4(0.0h);
@@ -1104,7 +1104,8 @@ kernel void q8_0_soa_gemm_preq_f32_kernel(
     }
 }
 
-// Fused SoA Q8_0 Gate + Up + SiLU SwiGLU: out[r, o] = silu(gate) * up
+// Fused SoA Q8_0 Gate + Up + SiLU SwiGLU with 8-row weight reuse (zero-barrier, 128-bit int4 + half4 ALU!)
+// Grid: ((n_ff + 3)/4, (rows + 7)/8, 1), TG: 128
 kernel void q8_0_soa_swiglu_preq_f32_kernel(
     device const uint8_t* w_gate_soa [[buffer(0)]],
     device const uint8_t* w_up_soa [[buffer(1)]],
@@ -1120,21 +1121,60 @@ kernel void q8_0_soa_swiglu_preq_f32_kernel(
     uint lane = tid & 31u;
     int32_t o = int32_t(tgp.x * 4u + warp);
     if (o >= n_ff) return;
-    int32_t r = int32_t(tgp.y);
-    if (r >= rows) return;
+    int32_t r0 = int32_t(tgp.y * 8u);
+    int32_t r_cnt = min(8, rows - r0);
+    if (r_cnt <= 0) return;
 
     int32_t n_blocks = in_dim >> 5;
     ulong qs_total = ulong(n_ff) * ulong(in_dim);
-    device const int8_t* wg_qs = reinterpret_cast<device const int8_t*>(w_gate_soa) + ulong(o) * ulong(in_dim);
-    device const uint16_t* wg_ds = reinterpret_cast<device const uint16_t*>(w_gate_soa + qs_total) + ulong(o) * ulong(n_blocks);
-    device const int8_t* wu_qs = reinterpret_cast<device const int8_t*>(w_up_soa) + ulong(o) * ulong(in_dim);
-    device const uint16_t* wu_ds = reinterpret_cast<device const uint16_t*>(w_up_soa + qs_total) + ulong(o) * ulong(n_blocks);
-    device const SmemQ8_1* xq = x_q8_1 + ulong(r) * ulong(n_blocks);
+    device const int4* wg_q = reinterpret_cast<device const int4*>(w_gate_soa + ulong(o) * ulong(in_dim));
+    device const half* wg_d = reinterpret_cast<device const half*>(w_gate_soa + qs_total) + ulong(o) * ulong(n_blocks);
+    device const int4* wu_q = reinterpret_cast<device const int4*>(w_up_soa + ulong(o) * ulong(in_dim));
+    device const half* wu_d = reinterpret_cast<device const half*>(w_up_soa + qs_total) + ulong(o) * ulong(n_blocks);
 
-    float g = simd_dot_q8_0_soa(wg_qs, wg_ds, xq, n_blocks, lane);
-    float u = simd_dot_q8_0_soa(wu_qs, wu_ds, xq, n_blocks, lane);
-    if (lane == 0u) {
-        out_f32[ulong(r) * ulong(n_ff) + ulong(o)] = silu_f32(g) * u;
+    uint sub_blk = lane >> 1;
+    uint half_b = lane & 1u;
+
+    float ag[8];
+    float au[8];
+    for (int32_t r = 0; r < r_cnt; ++r) {
+        ag[r] = 0.0f;
+        au[r] = 0.0f;
+    }
+
+    for (int32_t b0 = 0; b0 < n_blocks; b0 += 16) {
+        int32_t b = b0 + int32_t(sub_blk);
+        if (b < n_blocks) {
+            ulong idx16 = (ulong(b) << 1) | ulong(half_b);
+            int4 gq = wg_q[idx16];
+            float dg = float(wg_d[b]);
+            int4 uq = wu_q[idx16];
+            float du = float(wu_d[b]);
+
+            for (int32_t r = 0; r < r_cnt; ++r) {
+                device const SmemQ8_1& xb = x_q8_1[ulong(r0 + r) * ulong(n_blocks) + ulong(b)];
+                int4 xv = reinterpret_cast<device const int4*>(xb.qs)[half_b];
+                float4 x0 = float4(as_type<char4>(xv.x));
+                float4 x1 = float4(as_type<char4>(xv.y));
+                float4 x2 = float4(as_type<char4>(xv.z));
+                float4 x3 = float4(as_type<char4>(xv.w));
+                float dx = xb.d;
+                float dot_g = (dot(float4(as_type<char4>(gq.x)), x0) + dot(float4(as_type<char4>(gq.y)), x1))
+                            + (dot(float4(as_type<char4>(gq.z)), x2) + dot(float4(as_type<char4>(gq.w)), x3));
+                float dot_u = (dot(float4(as_type<char4>(uq.x)), x0) + dot(float4(as_type<char4>(uq.y)), x1))
+                            + (dot(float4(as_type<char4>(uq.z)), x2) + dot(float4(as_type<char4>(uq.w)), x3));
+                ag[r] = fma(dg * dx, dot_g, ag[r]);
+                au[r] = fma(du * dx, dot_u, au[r]);
+            }
+        }
+    }
+
+    for (int32_t r = 0; r < r_cnt; ++r) {
+        float g = simd_sum(ag[r]);
+        float u = simd_sum(au[r]);
+        if (lane == 0u) {
+            out_f32[ulong(r0 + r) * ulong(n_ff) + ulong(o)] = silu_f32(g) * u;
+        }
     }
 }
 
@@ -1862,8 +1902,8 @@ kernel void q8_0_soa_shexp_stage1_8row_kernel(
     if (b_out == n_ff_blocks) {
         int32_t in4 = in_dim >> 2;
         device const ushort4* w4p = reinterpret_cast<device const ushort4*>(w_gate_inp_bf16);
-        for (int32_t lr = int32_t(warp); lr < r_cnt; lr += 4) {
-            device const float4* xp4 = reinterpret_cast<device const float4*>(x_f32 + ulong(r_base + lr) * ulong(in_dim));
+        if (int32_t(warp) < r_cnt) {
+            device const float4* xp4 = reinterpret_cast<device const float4*>(x_f32 + ulong(r_base + int32_t(warp)) * ulong(in_dim));
             float acc = 0.0f;
             for (int32_t c = int32_t(lane); c < in4; c += 32) {
                 ushort4 wh = w4p[c];
@@ -1872,92 +1912,76 @@ kernel void q8_0_soa_shexp_stage1_8row_kernel(
             }
             acc = simd_sum(acc);
             if (lane == 0u) {
-                shexp_sig_buf[r_base + lr] = 1.0f / (1.0f + exp(-acc));
+                shexp_sig_buf[r_base + int32_t(warp)] = 1.0f / (1.0f + exp(-acc));
             }
         }
         return;
     }
 
+    // 8 warps (256 threads) x 4 outputs/warp = 32 outputs/TG; ZERO K-loop barriers, exact FP32!
     int32_t o_base = b_out << 5;
     int32_t n_blocks = in_dim >> 5;
+    ulong row16 = ulong(in_dim >> 4);
     ulong qs_total = ulong(n_ff) * ulong(in_dim);
-    device const char4* wg_qs4 = reinterpret_cast<device const char4*>(w_gate_soa);
-    device const uint16_t* wg_ds = reinterpret_cast<device const uint16_t*>(w_gate_soa + qs_total);
-    device const char4* wu_qs4 = reinterpret_cast<device const char4*>(w_up_soa);
-    device const uint16_t* wu_ds = reinterpret_cast<device const uint16_t*>(w_up_soa + qs_total);
+    device const int4* wg_qs16 = reinterpret_cast<device const int4*>(w_gate_soa);
+    device const half* wg_ds = reinterpret_cast<device const half*>(w_gate_soa + qs_total);
+    device const int4* wu_qs16 = reinterpret_cast<device const int4*>(w_up_soa);
+    device const half* wu_ds = reinterpret_cast<device const half*>(w_up_soa + qs_total);
 
-    union ShexpS1Smem {
-        struct {
-            float sA[8][36];
-            float sBg[32][36];
-            float sBu[32][36];
-        } k;
-        struct {
-            float sOutG[8][36];
-            float sOutU[8][36];
-        } e;
-    };
-    threadgroup ShexpS1Smem smem;
+    threadgroup float sOut[8][32];
 
-    uint sg_n = warp * 8u;
-    simdgroup_float8x8 acc_g = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 acc_u = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    uint sub_blk = lane >> 1;
+    uint half_b = lane & 1u;
 
-    int32_t a_row = int32_t(tid >> 3);    // 0..7 (tid < 64)
-    int32_t a_q = int32_t(tid & 7u);      // 0..7
-    int32_t a_col = a_q * 4;
-    bool a_active = (tid < 64u);
-    bool r_valid = a_active && (a_row < r_cnt);
-    device const SmemQ8_1* x_row = r_valid ? (x_q8_1 + ulong(r_base + a_row) * ulong(n_blocks)) : nullptr;
+    for (int32_t j = 0; j < 4; ++j) {
+        int32_t local_o = int32_t(warp) * 4 + j;
+        int32_t o_idx = o_base + local_o;
+        device const int4* wg = wg_qs16 + ulong(o_idx) * row16;
+        device const half* wgd = wg_ds + ulong(o_idx) * ulong(n_blocks);
+        device const int4* wu = wu_qs16 + ulong(o_idx) * row16;
+        device const half* wud = wu_ds + ulong(o_idx) * ulong(n_blocks);
 
-    int32_t b_row = int32_t(tid >> 2);    // 0..31
-    int32_t b_q = int32_t(tid & 3u) * 2;  // 0, 2, 4, 6
-    int32_t b_col = b_q * 4;              // 0, 8, 16, 24
-    int32_t o_idx = o_base + b_row;
-    device const char4* wgq_row = wg_qs4 + ulong(o_idx) * ulong(in_dim >> 2);
-    device const half* wgd_row = reinterpret_cast<device const half*>(wg_ds) + ulong(o_idx) * ulong(n_blocks);
-    device const char4* wuq_row = wu_qs4 + ulong(o_idx) * ulong(in_dim >> 2);
-    device const half* wud_row = reinterpret_cast<device const half*>(wu_ds) + ulong(o_idx) * ulong(n_blocks);
+        float ag[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float au[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int32_t b0 = 0; b0 < n_blocks; b0 += 16) {
+            int32_t b = b0 + int32_t(sub_blk);
+            if (b < n_blocks) {
+                ulong idx16 = (ulong(b) << 1) | ulong(half_b);
+                int4 vg = wg[idx16];
+                int4 vu = wu[idx16];
+                float4 g0 = float4(as_type<char4>(vg.x)), g1 = float4(as_type<char4>(vg.y));
+                float4 g2 = float4(as_type<char4>(vg.z)), g3 = float4(as_type<char4>(vg.w));
+                float4 u0 = float4(as_type<char4>(vu.x)), u1 = float4(as_type<char4>(vu.y));
+                float4 u2 = float4(as_type<char4>(vu.z)), u3 = float4(as_type<char4>(vu.w));
+                float dwg = float(wgd[b]);
+                float dwu = float(wud[b]);
 
-    for (int32_t b = 0; b < n_blocks; ++b) {
-        if (a_active) {
-            if (r_valid) {
-                float dx = x_row[b].d;
-                char4 c4 = reinterpret_cast<device const char4*>(x_row[b].qs)[a_q];
-                *reinterpret_cast<threadgroup float4*>(&smem.k.sA[a_row][a_col]) = float4(c4) * dx;
-            } else {
-                *reinterpret_cast<threadgroup float4*>(&smem.k.sA[a_row][a_col]) = float4(0.0f);
+                for (int32_t lr = 0; lr < r_cnt; ++lr) {
+                    device const SmemQ8_1* x_blk = x_q8_1 + ulong(r_base + lr) * ulong(n_blocks) + ulong(b);
+                    int4 xv = reinterpret_cast<device const int4*>(x_blk->qs)[half_b];
+                    float4 x0 = float4(as_type<char4>(xv.x)), x1 = float4(as_type<char4>(xv.y));
+                    float4 x2 = float4(as_type<char4>(xv.z)), x3 = float4(as_type<char4>(xv.w));
+                    float dx = x_blk->d;
+                    float dg = dot(g0, x0) + dot(g1, x1) + dot(g2, x2) + dot(g3, x3);
+                    float du = dot(u0, x0) + dot(u1, x1) + dot(u2, x2) + dot(u3, x3);
+                    ag[lr] = fma(dwg * dx, dg, ag[lr]);
+                    au[lr] = fma(dwu * dx, du, au[lr]);
+                }
             }
         }
-
-        float dwg = float(wgd_row[b]);
-        float dwu = float(wud_row[b]);
-        device const char4* wg = wgq_row + ulong(b) * 8ul + ulong(b_q);
-        device const char4* wu = wuq_row + ulong(b) * 8ul + ulong(b_q);
-        *reinterpret_cast<threadgroup float4*>(&smem.k.sBg[b_row][b_col + 0]) = float4(wg[0]) * dwg;
-        *reinterpret_cast<threadgroup float4*>(&smem.k.sBg[b_row][b_col + 4]) = float4(wg[1]) * dwg;
-        *reinterpret_cast<threadgroup float4*>(&smem.k.sBu[b_row][b_col + 0]) = float4(wu[0]) * dwu;
-        *reinterpret_cast<threadgroup float4*>(&smem.k.sBu[b_row][b_col + 4]) = float4(wu[1]) * dwu;
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (int ks = 0; ks < 32; ks += 8) {
-            simdgroup_float8x8 ma, mbg, mbu;
-            simdgroup_load(ma, &smem.k.sA[0][ks], 36);
-            simdgroup_load(mbg, &smem.k.sBg[sg_n][ks], 36, ulong2(0, 0), true);
-            simdgroup_load(mbu, &smem.k.sBu[sg_n][ks], 36, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(acc_g, ma, mbg, acc_g);
-            simdgroup_multiply_accumulate(acc_u, ma, mbu, acc_u);
+        for (int32_t lr = 0; lr < r_cnt; ++lr) {
+            float gv = simd_sum(ag[lr]);
+            float uv = simd_sum(au[lr]);
+            if (lane == 0u) {
+                sOut[lr][local_o] = silu_f32(gv) * uv;
+            }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-
-    simdgroup_store(acc_g, &smem.e.sOutG[0][sg_n], 36);
-    simdgroup_store(acc_u, &smem.e.sOutU[0][sg_n], 36);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (int32_t lr = int32_t(warp); lr < r_cnt; lr += 4) {
-        float v = silu_f32(smem.e.sOutG[lr][lane]) * smem.e.sOutU[lr][lane];
+    if (int32_t(warp) < r_cnt) {
+        int32_t lr = int32_t(warp);
+        float v = sOut[lr][lane];
         float amax = simd_max(fabs(v));
         float d = amax / 127.0f;
         float inv_d = (d > 0.0f) ? (127.0f / amax) : 0.0f;

@@ -813,6 +813,17 @@ impl Qwen4Executor {
             Qwen4SlotTarget::Mixed { prefill_rows, .. } => *prefill_rows,
             _ => 0,
         };
+        let needed_lanes = match &target {
+            Qwen4SlotTarget::Single(_) => 1,
+            Qwen4SlotTarget::Batch(slots) | Qwen4SlotTarget::BatchSpec { slots, .. } => slots.len(),
+            Qwen4SlotTarget::Mixed { decode_slots, .. } => decode_slots.len(),
+        };
+        if needed_lanes > self.scratch.batch_lanes {
+            self.scratch
+                .ensure_batch_lanes(needed_lanes, self.weights.geometry.n_vocab)?;
+            self.batch_graphs.clear();
+            self.batch_spec_graphs.clear();
+        }
         let pos_start: i32 = match &target {
             Qwen4SlotTarget::Single(slot) => {
                 let end = slot

@@ -7,6 +7,8 @@
 //! candidate selector into a single Blackwell CUDA Graph (~0.5 ms / 7-token draft!).
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -112,28 +114,39 @@ struct StHeaderEntry {
 }
 
 struct SafetensorsView {
-    raw: Vec<u8>,
-    data_base: usize,
+    file: File,
+    file_len: u64,
+    data_base: u64,
     tensors: HashMap<String, StHeaderEntry>,
 }
 
 impl SafetensorsView {
     fn open(path: &Path) -> Result<Self> {
-        let raw = std::fs::read(path)
-            .with_context(|| format!("reading safetensors {}", path.display()))?;
-        if raw.len() < 8 {
+        let mut file = File::open(path)
+            .with_context(|| format!("opening safetensors {}", path.display()))?;
+        let file_len = file
+            .metadata()
+            .with_context(|| format!("stat safetensors {}", path.display()))?
+            .len();
+        if file_len < 8 {
             bail!("safetensors {} too small", path.display());
         }
-        let header_len_u64 = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let mut hdr_len_buf = [0u8; 8];
+        file.read_exact(&mut hdr_len_buf)
+            .with_context(|| format!("reading safetensors header len {}", path.display()))?;
+        let header_len_u64 = u64::from_le_bytes(hdr_len_buf);
         let header_len = usize::try_from(header_len_u64)
             .map_err(|_| anyhow!("safetensors {} header len overflow", path.display()))?;
-        let data_base = 8usize
-            .checked_add(header_len)
+        let data_base = 8u64
+            .checked_add(header_len_u64)
             .ok_or_else(|| anyhow!("safetensors {} header len overflow", path.display()))?;
-        if data_base > raw.len() {
+        if data_base > file_len {
             bail!("safetensors {} truncated header", path.display());
         }
-        let header_json: serde_json::Value = serde_json::from_slice(&raw[8..data_base])
+        let mut hdr_bytes = vec![0u8; header_len];
+        file.read_exact(&mut hdr_bytes)
+            .with_context(|| format!("reading safetensors header {}", path.display()))?;
+        let header_json: serde_json::Value = serde_json::from_slice(&hdr_bytes)
             .with_context(|| format!("parsing safetensors header {}", path.display()))?;
         let obj = header_json
             .as_object()
@@ -148,13 +161,14 @@ impl SafetensorsView {
             tensors.insert(k.clone(), entry);
         }
         Ok(Self {
-            raw,
+            file,
+            file_len,
             data_base,
             tensors,
         })
     }
 
-    fn tensor_bytes(&self, name: &str) -> Result<(&StHeaderEntry, &[u8])> {
+    fn tensor_file_range(&self, name: &str) -> Result<(&StHeaderEntry, u64, usize)> {
         let e = self
             .tensors
             .get(name)
@@ -164,17 +178,296 @@ impl SafetensorsView {
         }
         let s = self
             .data_base
-            .checked_add(e.data_offsets[0])
+            .checked_add(e.data_offsets[0] as u64)
             .ok_or_else(|| anyhow!("offset overflow for '{name}'"))?;
         let end = self
             .data_base
-            .checked_add(e.data_offsets[1])
+            .checked_add(e.data_offsets[1] as u64)
             .ok_or_else(|| anyhow!("offset overflow for '{name}'"))?;
-        if end > self.raw.len() {
+        if end > self.file_len {
             bail!("out-of-bounds offsets for '{name}'");
         }
-        Ok((e, &self.raw[s..end]))
+        let len = (end - s) as usize;
+        Ok((e, s, len))
     }
+
+    fn read_tensor(&mut self, name: &str) -> Result<(String, Vec<usize>, Vec<u8>)> {
+        let (dtype, shape, off, len) = {
+            let (e, off, len) = self.tensor_file_range(name)?;
+            (e.dtype.clone(), e.shape.clone(), off, len)
+        };
+        let mut buf = vec![0u8; len];
+        self.file.seek(SeekFrom::Start(off))?;
+        self.file.read_exact(&mut buf)?;
+        Ok((dtype, shape, buf))
+    }
+}
+
+/// Zero-VRAM CPU mmap backing for DFlash2's rank-256 bilinear candidate selector codebooks
+/// (`selector_pred` + `selector_succ`, 242.5 MiB BF16). Only ~60 KB of rows are touched per
+/// draft step, so keeping them outside Metal's working set frees 242.5 MiB of unified VRAM!
+pub struct CpuSelectorTables {
+    #[cfg(unix)]
+    mmap_ptr: *const u8,
+    #[cfg(unix)]
+    mmap_len: usize,
+    #[cfg(not(unix))]
+    pred_bytes: Vec<u8>,
+    #[cfg(not(unix))]
+    succ_bytes: Vec<u8>,
+    pred_off: usize,
+    succ_off: usize,
+    vocab_size: usize,
+}
+
+#[cfg(unix)]
+unsafe impl Send for CpuSelectorTables {}
+#[cfg(unix)]
+unsafe impl Sync for CpuSelectorTables {}
+
+#[cfg(unix)]
+impl Drop for CpuSelectorTables {
+    fn drop(&mut self) {
+        extern "C" {
+            fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+        }
+        if !self.mmap_ptr.is_null() && self.mmap_len > 0 {
+            unsafe {
+                munmap(self.mmap_ptr as *mut std::ffi::c_void, self.mmap_len);
+            }
+        }
+    }
+}
+
+impl CpuSelectorTables {
+    fn open(st: &mut SafetensorsView, vocab_size: usize) -> Result<Self> {
+        let expected_bytes = vocab_size * QDF2_RANK * 2;
+        let (pred_off, pred_len) = {
+            let (e, off, len) = st.tensor_file_range("candidate_selector.predecessor_codebook")?;
+            if e.dtype != "BF16" {
+                bail!("selector_pred expected BF16, got {}", e.dtype);
+            }
+            if len != expected_bytes {
+                bail!("selector_pred has {len} bytes, expected {expected_bytes}");
+            }
+            (off as usize, len)
+        };
+        let (succ_off, succ_len) = {
+            let (e, off, len) = st.tensor_file_range("candidate_selector.successor_codebook")?;
+            if e.dtype != "BF16" {
+                bail!("selector_succ expected BF16, got {}", e.dtype);
+            }
+            if len != expected_bytes {
+                bail!("selector_succ has {len} bytes, expected {expected_bytes}");
+            }
+            (off as usize, len)
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn mmap(
+                    addr: *mut std::ffi::c_void,
+                    len: usize,
+                    prot: i32,
+                    flags: i32,
+                    fd: i32,
+                    offset: i64,
+                ) -> *mut std::ffi::c_void;
+            }
+            const PROT_READ: i32 = 1;
+            const MAP_PRIVATE: i32 = 2;
+            let mmap_len = usize::try_from(st.file_len)
+                .map_err(|_| anyhow!("safetensors file too large to mmap"))?;
+            let ptr = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    mmap_len,
+                    PROT_READ,
+                    MAP_PRIVATE,
+                    st.file.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == (!0usize as *mut std::ffi::c_void) || ptr.is_null() {
+                bail!("mmap failed for DFlash2 CPU selector codebooks");
+            }
+            debug_assert!(pred_off + pred_len <= mmap_len && succ_off + succ_len <= mmap_len);
+            Ok(Self {
+                mmap_ptr: ptr as *const u8,
+                mmap_len,
+                pred_off,
+                succ_off,
+                vocab_size,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (pred_off, pred_len, succ_off, succ_len);
+            let (_, _, pred_bytes) = st.read_tensor("candidate_selector.predecessor_codebook")?;
+            let (_, _, succ_bytes) = st.read_tensor("candidate_selector.successor_codebook")?;
+            Ok(Self {
+                pred_bytes,
+                succ_bytes,
+                pred_off: 0,
+                succ_off: 0,
+                vocab_size,
+            })
+        }
+    }
+
+    #[inline]
+    fn pred_row(&self, token_id: usize) -> &[u8] {
+        let row_bytes = QDF2_RANK * 2;
+        #[cfg(unix)]
+        unsafe {
+            let start = self.pred_off + token_id * row_bytes;
+            std::slice::from_raw_parts(self.mmap_ptr.add(start), row_bytes)
+        }
+        #[cfg(not(unix))]
+        {
+            let start = token_id * row_bytes;
+            &self.pred_bytes[start..start + row_bytes]
+        }
+    }
+
+    #[inline]
+    fn succ_row(&self, token_id: usize) -> &[u8] {
+        let row_bytes = QDF2_RANK * 2;
+        #[cfg(unix)]
+        unsafe {
+            let start = self.succ_off + token_id * row_bytes;
+            std::slice::from_raw_parts(self.mmap_ptr.add(start), row_bytes)
+        }
+        #[cfg(not(unix))]
+        {
+            let start = token_id * row_bytes;
+            &self.succ_bytes[start..start + row_bytes]
+        }
+    }
+
+    /// Exact 1:1 CPU equivalent of `qdf2_select_kernel` (~10 us on Apple M4 Pro).
+    fn select(
+        &self,
+        anchor_id: i32,
+        cand: &[i32],
+        tail_lse: &[f32],
+        g: &[f32],
+        n_drafts: usize,
+        cap: f32,
+    ) -> (Vec<u32>, Vec<f32>) {
+        #[inline]
+        fn softcap(v: f32, cap: f32) -> f32 {
+            if cap > 0.0 {
+                cap * (v / cap).tanh()
+            } else {
+                v
+            }
+        }
+        #[inline]
+        fn better(a: f32, ia: i32, b: f32, ib: i32) -> bool {
+            a > b || (a == b && ia < ib)
+        }
+        #[inline]
+        fn bf16_to_f32(lo: u8, hi: u8) -> f32 {
+            f32::from_bits((u16::from_le_bytes([lo, hi]) as u32) << 16)
+        }
+
+        let vocab = self.vocab_size;
+        let is_tok = |id: i32| id >= 0 && id != 0x7fff_ffff && (id as usize) < vocab;
+
+        let mut ids_out = Vec::with_capacity(n_drafts);
+        let mut conf_out = Vec::with_capacity(n_drafts);
+        let mut pg = [0.0f32; QDF2_RANK];
+        let mut sc = [f32::NEG_INFINITY; QDF2_TOPK];
+        let mut prev_s = anchor_id;
+
+        for d in 0..n_drafts {
+            let prev = if d == 0 { anchor_id } else { prev_s };
+            let g_row = &g[d * QDF2_RANK..(d + 1) * QDF2_RANK];
+            if is_tok(prev) {
+                let prow = self.pred_row(prev as usize);
+                for k in 0..QDF2_RANK {
+                    pg[k] = bf16_to_f32(prow[2 * k], prow[2 * k + 1]) * g_row[k];
+                }
+            } else {
+                pg.fill(0.0);
+            }
+
+            let cand_row = &cand[d * 2 * QDF2_TOPK..(d + 1) * 2 * QDF2_TOPK];
+            let mut bv = f32::NEG_INFINITY;
+            let mut bi = 0x7fff_ffffi32;
+            for w in 0..QDF2_TOPK {
+                let id = cand_row[w];
+                let base_logit = f32::from_bits(cand_row[QDF2_TOPK + w] as u32);
+                let mut dot = 0.0f32;
+                if is_tok(id) {
+                    let srow = self.succ_row(id as usize);
+                    for k in 0..QDF2_RANK {
+                        dot = pg[k].mul_add(bf16_to_f32(srow[2 * k], srow[2 * k + 1]), dot);
+                    }
+                }
+                let s = base_logit + dot;
+                sc[w] = s;
+                if better(s, id, bv, bi) {
+                    bv = s;
+                    bi = id;
+                }
+            }
+
+            let top = softcap(bv, cap);
+            let m_t = tail_lse[2 * d];
+            let l_t = tail_lse[2 * d + 1];
+            let (m_ref, tail_term) = if m_t.is_finite() && l_t > 0.0 {
+                let mr = top.max(m_t);
+                (mr, l_t * (m_t - mr).exp())
+            } else {
+                (top, 0.0)
+            };
+            let mut z16 = 0.0f32;
+            for w in 0..QDF2_TOPK {
+                if is_tok(cand_row[w]) {
+                    z16 += (softcap(sc[w], cap) - m_ref).exp();
+                }
+            }
+            let conf = if is_tok(bi) {
+                (top - m_ref).exp() / (z16 + tail_term)
+            } else {
+                0.0
+            };
+            ids_out.push(bi.max(0) as u32);
+            conf_out.push(conf);
+            prev_s = bi;
+        }
+        (ids_out, conf_out)
+    }
+}
+
+#[inline]
+fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 255 {
+        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (14 - e);
+        return sign | ((m + 1) >> 1) as u16;
+    }
+    let m = (mant + 0x0000_1000) >> 13;
+    if m >= 0x0400 {
+        return sign | (((e + 1) as u16) << 10);
+    }
+    sign | ((e as u16) << 10) | (m as u16)
 }
 
 fn bf16_bytes_to_f32_vec(bytes: &[u8], dtype: &str) -> Result<Vec<f32>> {
@@ -207,14 +500,14 @@ fn bf16_bytes_to_f32_vec(bytes: &[u8], dtype: &str) -> Result<Vec<f32>> {
 }
 
 fn upload_f32(
-    st: &SafetensorsView,
+    st: &mut SafetensorsView,
     name: &str,
     expected_elems: usize,
     stream: &CudaStream,
     total_vram: &mut u64,
 ) -> Result<DeviceBuf> {
-    let (e, raw) = st.tensor_bytes(name)?;
-    let v = bf16_bytes_to_f32_vec(raw, &e.dtype)?;
+    let (dtype, _shape, raw) = st.read_tensor(name)?;
+    let v = bf16_bytes_to_f32_vec(&raw, &dtype)?;
     if v.len() != expected_elems {
         bail!("tensor '{name}' has {} elems, expected {expected_elems}", v.len());
     }
@@ -228,16 +521,16 @@ fn upload_f32(
 }
 
 fn upload_bf16_raw(
-    st: &SafetensorsView,
+    st: &mut SafetensorsView,
     name: &str,
     expected_elems: usize,
-    staging: &mut PinnedBuf,
+    staging: &mut Option<PinnedBuf>,
     stream: &CudaStream,
     total_vram: &mut u64,
 ) -> Result<DeviceBuf> {
-    let (e, raw) = st.tensor_bytes(name)?;
-    if e.dtype != "BF16" {
-        bail!("tensor '{name}' expected BF16, got {}", e.dtype);
+    let (dtype, _shape, raw) = st.read_tensor(name)?;
+    if dtype != "BF16" {
+        bail!("tensor '{name}' expected BF16, got {dtype}");
     }
     let bytes = expected_elems * 2;
     if raw.len() != bytes {
@@ -245,37 +538,42 @@ fn upload_bf16_raw(
     }
     let mut dev = DeviceBuf::alloc(bytes)?;
     *total_vram += bytes as u64;
-    let chunk = staging.bytes();
-    let mut off = 0usize;
-    while off < bytes {
-        let take = (bytes - off).min(chunk);
-        staging.as_mut_slice()[..take].copy_from_slice(&raw[off..off + take]);
-        dev.copy_range_h2d_async(off, &staging.as_slice()[..take], stream)?;
+    if let Some(ref mut stg) = staging {
+        let chunk = stg.bytes();
+        let mut off = 0usize;
+        while off < bytes {
+            let take = (bytes - off).min(chunk);
+            stg.as_mut_slice()[..take].copy_from_slice(&raw[off..off + take]);
+            dev.copy_range_h2d_async(off, &stg.as_slice()[..take], stream)?;
+            stream.sync()?;
+            off += take;
+        }
+    } else {
+        dev.copy_from_host_async(&raw, stream)?;
         stream.sync()?;
-        off += take;
     }
     Ok(dev)
 }
 
 fn upload_bf16_as_q8_soa(
-    st: &SafetensorsView,
+    st: &mut SafetensorsView,
     name: &str,
     n_rows: usize,
     dim: usize,
-    staging: &mut PinnedBuf,
-    tmp_bf16: &mut DeviceBuf,
+    staging: &mut Option<PinnedBuf>,
+    tmp_bf16: &mut Option<DeviceBuf>,
     stream: &CudaStream,
     total_vram: &mut u64,
 ) -> Result<DeviceBuf> {
     if dim == 0 || dim % 32 != 0 {
         bail!("tensor '{name}' dim={dim} must be a positive multiple of 32 for Q8_0 SoA");
     }
-    let (e, raw) = st.tensor_bytes(name)?;
-    if e.dtype != "BF16" {
-        bail!("tensor '{name}' expected BF16, got {}", e.dtype);
+    let (dtype, shape, raw) = st.read_tensor(name)?;
+    if dtype != "BF16" {
+        bail!("tensor '{name}' expected BF16, got {dtype}");
     }
-    if e.shape != [n_rows, dim] {
-        bail!("tensor '{name}' shape {:?} != [{n_rows}, {dim}]", e.shape);
+    if shape != [n_rows, dim] {
+        bail!("tensor '{name}' shape {shape:?} != [{n_rows}, {dim}]");
     }
     let bf16_bytes = n_rows
         .checked_mul(dim)
@@ -284,30 +582,101 @@ fn upload_bf16_as_q8_soa(
     if raw.len() != bf16_bytes {
         bail!("tensor '{name}' has {} bytes, expected {bf16_bytes}", raw.len());
     }
-    if bf16_bytes > tmp_bf16.bytes() {
-        bail!("tmp_bf16 buffer {} < {bf16_bytes} for '{name}'", tmp_bf16.bytes());
-    }
-    let chunk = staging.bytes();
-    let mut off = 0usize;
-    while off < bf16_bytes {
-        let take = (bf16_bytes - off).min(chunk);
-        staging.as_mut_slice()[..take].copy_from_slice(&raw[off..off + take]);
-        tmp_bf16.copy_range_h2d_async(off, &staging.as_slice()[..take], stream)?;
-        stream.sync()?;
-        off += take;
-    }
     let q8_bytes = n_rows * (dim / 32) * 34;
+
+    if let (Some(ref mut stg), Some(ref mut tmp)) = (staging.as_mut(), tmp_bf16.as_mut()) {
+        if bf16_bytes > tmp.bytes() {
+            bail!("tmp_bf16 buffer {} < {bf16_bytes} for '{name}'", tmp.bytes());
+        }
+        let chunk = stg.bytes();
+        let mut off = 0usize;
+        while off < bf16_bytes {
+            let take = (bf16_bytes - off).min(chunk);
+            stg.as_mut_slice()[..take].copy_from_slice(&raw[off..off + take]);
+            tmp.copy_range_h2d_async(off, &stg.as_slice()[..take], stream)?;
+            stream.sync()?;
+            off += take;
+        }
+        let mut dev = DeviceBuf::alloc(q8_bytes)?;
+        *total_vram += q8_bytes as u64;
+        check(unsafe {
+            ffi::barbatos_qdf2_quantize_bf16_to_q8_soa(
+                tmp.as_ptr() as *const u16,
+                dev.as_mut_ptr(),
+                n_rows as i32,
+                dim as i32,
+                stream.raw(),
+            )
+        })?;
+        stream.sync()?;
+        return Ok(dev);
+    }
+
+    // Parallel CPU BF16 -> Q8_0 SoA quantization (avoids 72 MiB temporary GPU staging/tmp_bf16 spike on unified memory).
+    let blocks_per_row = dim / 32;
+    let qs_total = n_rows * dim;
+    let mut soa = vec![0u8; q8_bytes];
+    let (qs_all, ds_all) = soa.split_at_mut(qs_total);
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(n_rows.max(1));
+    let rows_per_thread = n_rows.div_ceil(n_threads);
+    std::thread::scope(|scope| {
+        let mut qs_rest = qs_all;
+        let mut ds_rest = ds_all;
+        for t in 0..n_threads {
+            let r0 = t * rows_per_thread;
+            if r0 >= n_rows {
+                break;
+            }
+            let r1 = (r0 + rows_per_thread).min(n_rows);
+            let cnt = r1 - r0;
+            let (qs_chunk, qs_tail) = qs_rest.split_at_mut(cnt * dim);
+            let (ds_chunk, ds_tail) = ds_rest.split_at_mut(cnt * blocks_per_row * 2);
+            qs_rest = qs_tail;
+            ds_rest = ds_tail;
+            let raw_ref = &raw[r0 * dim * 2..r1 * dim * 2];
+            scope.spawn(move || {
+                for lr in 0..cnt {
+                    let src_row = &raw_ref[lr * dim * 2..(lr + 1) * dim * 2];
+                    for b in 0..blocks_per_row {
+                        let c0 = b * 32;
+                        let mut vals = [0.0f32; 32];
+                        let mut amax = 0.0f32;
+                        for j in 0..32 {
+                            let idx = (c0 + j) * 2;
+                            let u = u16::from_le_bytes([src_row[idx], src_row[idx + 1]]);
+                            let f = f32::from_bits((u as u32) << 16);
+                            vals[j] = f;
+                            let af = f.abs();
+                            if af > amax {
+                                amax = af;
+                            }
+                        }
+                        let (d, inv_d) = if amax > 1e-30 {
+                            (amax / 127.0, 127.0 / amax)
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let d16 = f32_to_f16_bits(d).to_le_bytes();
+                        let bi = lr * blocks_per_row + b;
+                        ds_chunk[bi * 2] = d16[0];
+                        ds_chunk[bi * 2 + 1] = d16[1];
+                        let qout = &mut qs_chunk[bi * 32..(bi + 1) * 32];
+                        for j in 0..32 {
+                            let q = (vals[j] * inv_d).round_ties_even().clamp(-127.0, 127.0) as i8;
+                            qout[j] = q as u8;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
     let mut dev = DeviceBuf::alloc(q8_bytes)?;
     *total_vram += q8_bytes as u64;
-    check(unsafe {
-        ffi::barbatos_qdf2_quantize_bf16_to_q8_soa(
-            tmp_bf16.as_ptr() as *const u16,
-            dev.as_mut_ptr(),
-            n_rows as i32,
-            dim as i32,
-            stream.raw(),
-        )
-    })?;
+    dev.copy_from_host_async(&soa, stream)?;
     stream.sync()?;
     Ok(dev)
 }
@@ -340,9 +709,10 @@ pub struct Qwen4Dflash2Weights {
     pub hidden_norm: DeviceBuf,     // F32 [2048]
     pub norm: DeviceBuf,            // F32 [2048]
     pub mask_vec: DeviceBuf,        // F32 [2048]
-    pub selector_hidden: DeviceBuf, // BF16 [256, 2048]
-    pub selector_pred: DeviceBuf,   // BF16 [248320, 256]
-    pub selector_succ: DeviceBuf,   // BF16 [248320, 256]
+    pub selector_hidden: DeviceBuf,        // BF16 [256, 2048]
+    pub selector_pred: Option<DeviceBuf>,  // GPU BF16 [248320, 256] (None when CPU-mmap selector enabled)
+    pub selector_succ: Option<DeviceBuf>,  // GPU BF16 [248320, 256] (None when CPU-mmap selector enabled)
+    pub cpu_selector: Option<CpuSelectorTables>,
     pub layers: Vec<Qwen4Dflash2LayerWeights>,
 }
 
@@ -380,14 +750,22 @@ impl Qwen4Dflash2Weights {
             target_layers[i] = lid;
         }
 
-        let st = SafetensorsView::open(&dir.join("model.safetensors"))?;
-        let mut staging = PinnedBuf::alloc(32 * 1024 * 1024)?;
-        let max_bf16_elems = (QDF2_WIDTH * (QDF2_TAPS * QDF2_WIDTH)).max(cfg.intermediate_size * QDF2_WIDTH);
-        let mut tmp_bf16 = DeviceBuf::alloc(max_bf16_elems * 2)?;
+        let mut st = SafetensorsView::open(&dir.join("model.safetensors"))?;
+        let use_cpu_quant = cfg!(target_os = "macos");
+        let (mut staging, mut tmp_bf16) = if use_cpu_quant {
+            (None, None)
+        } else {
+            let max_bf16_elems =
+                (QDF2_WIDTH * (QDF2_TAPS * QDF2_WIDTH)).max(cfg.intermediate_size * QDF2_WIDTH);
+            (
+                Some(PinnedBuf::alloc(32 * 1024 * 1024)?),
+                Some(DeviceBuf::alloc(max_bf16_elems * 2)?),
+            )
+        };
         let mut total_vram = 0u64;
 
         let fc = upload_bf16_as_q8_soa(
-            &st,
+            &mut st,
             "fc.weight",
             QDF2_WIDTH,
             QDF2_TAPS * QDF2_WIDTH,
@@ -396,32 +774,42 @@ impl Qwen4Dflash2Weights {
             stream,
             &mut total_vram,
         )?;
-        let hidden_norm = upload_f32(&st, "hidden_norm.weight", QDF2_WIDTH, stream, &mut total_vram)?;
-        let norm = upload_f32(&st, "norm.weight", QDF2_WIDTH, stream, &mut total_vram)?;
+        let hidden_norm =
+            upload_f32(&mut st, "hidden_norm.weight", QDF2_WIDTH, stream, &mut total_vram)?;
+        let norm = upload_f32(&mut st, "norm.weight", QDF2_WIDTH, stream, &mut total_vram)?;
         let selector_hidden = upload_bf16_raw(
-            &st,
+            &mut st,
             "candidate_selector.hidden_projection.weight",
             QDF2_RANK * QDF2_WIDTH,
             &mut staging,
             stream,
             &mut total_vram,
         )?;
-        let selector_pred = upload_bf16_raw(
-            &st,
-            "candidate_selector.predecessor_codebook",
-            cfg.vocab_size * QDF2_RANK,
-            &mut staging,
-            stream,
-            &mut total_vram,
-        )?;
-        let selector_succ = upload_bf16_raw(
-            &st,
-            "candidate_selector.successor_codebook",
-            cfg.vocab_size * QDF2_RANK,
-            &mut staging,
-            stream,
-            &mut total_vram,
-        )?;
+        let use_cpu_select = std::env::var("BARBATOS_QWEN4_DFLASH2_CPU_SELECT")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(cfg!(target_os = "macos"));
+        let (selector_pred, selector_succ, cpu_selector) = if use_cpu_select {
+            let cpu = CpuSelectorTables::open(&mut st, cfg.vocab_size)?;
+            (None, None, Some(cpu))
+        } else {
+            let pred = upload_bf16_raw(
+                &mut st,
+                "candidate_selector.predecessor_codebook",
+                cfg.vocab_size * QDF2_RANK,
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
+            let succ = upload_bf16_raw(
+                &mut st,
+                "candidate_selector.successor_codebook",
+                cfg.vocab_size * QDF2_RANK,
+                &mut staging,
+                stream,
+                &mut total_vram,
+            )?;
+            (Some(pred), Some(succ), None)
+        };
 
         let n_ff = cfg.intermediate_size;
         let q_dim = QDF2_HEADS * QDF2_HEAD_DIM;
@@ -430,21 +818,21 @@ impl Qwen4Dflash2Weights {
         for l in 0..cfg.num_hidden_layers {
             let p = format!("layers.{l}");
             layers.push(Qwen4Dflash2LayerWeights {
-                wq: upload_bf16_as_q8_soa(&st, &format!("{p}.self_attn.q_proj.weight"), q_dim, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                wk: upload_bf16_as_q8_soa(&st, &format!("{p}.self_attn.k_proj.weight"), kv_dim, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                wv: upload_bf16_as_q8_soa(&st, &format!("{p}.self_attn.v_proj.weight"), kv_dim, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                wo: upload_bf16_as_q8_soa(&st, &format!("{p}.self_attn.o_proj.weight"), QDF2_WIDTH, q_dim, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                gate: upload_bf16_as_q8_soa(&st, &format!("{p}.mlp.gate_proj.weight"), n_ff, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                up: upload_bf16_as_q8_soa(&st, &format!("{p}.mlp.up_proj.weight"), n_ff, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                down: upload_bf16_as_q8_soa(&st, &format!("{p}.mlp.down_proj.weight"), QDF2_WIDTH, n_ff, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                conv_a: upload_bf16_as_q8_soa(&st, &format!("{p}.attention_conv.kernel_projection.weight"), QDF2_DYN, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                conv_f: upload_bf16_as_q8_soa(&st, &format!("{p}.mlp_conv.kernel_projection.weight"), QDF2_DYN, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                base_a: upload_f32(&st, &format!("{p}.attention_conv.base_kernel"), 4 * QDF2_WIDTH, stream, &mut total_vram)?,
-                base_f: upload_f32(&st, &format!("{p}.mlp_conv.base_kernel"), 4 * QDF2_WIDTH, stream, &mut total_vram)?,
-                attn_norm: upload_f32(&st, &format!("{p}.input_layernorm.weight"), QDF2_WIDTH, stream, &mut total_vram)?,
-                post_norm: upload_f32(&st, &format!("{p}.post_attention_layernorm.weight"), QDF2_WIDTH, stream, &mut total_vram)?,
-                q_norm: upload_f32(&st, &format!("{p}.self_attn.q_norm.weight"), QDF2_HEAD_DIM, stream, &mut total_vram)?,
-                k_norm: upload_f32(&st, &format!("{p}.self_attn.k_norm.weight"), QDF2_HEAD_DIM, stream, &mut total_vram)?,
+                wq: upload_bf16_as_q8_soa(&mut st, &format!("{p}.self_attn.q_proj.weight"), q_dim, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
+                wk: upload_bf16_as_q8_soa(&mut st, &format!("{p}.self_attn.k_proj.weight"), kv_dim, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
+                wv: upload_bf16_as_q8_soa(&mut st, &format!("{p}.self_attn.v_proj.weight"), kv_dim, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
+                wo: upload_bf16_as_q8_soa(&mut st, &format!("{p}.self_attn.o_proj.weight"), QDF2_WIDTH, q_dim, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
+                gate: upload_bf16_as_q8_soa(&mut st, &format!("{p}.mlp.gate_proj.weight"), n_ff, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
+                up: upload_bf16_as_q8_soa(&mut st, &format!("{p}.mlp.up_proj.weight"), n_ff, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
+                down: upload_bf16_as_q8_soa(&mut st, &format!("{p}.mlp.down_proj.weight"), QDF2_WIDTH, n_ff, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
+                conv_a: upload_bf16_as_q8_soa(&mut st, &format!("{p}.attention_conv.kernel_projection.weight"), QDF2_DYN, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
+                conv_f: upload_bf16_as_q8_soa(&mut st, &format!("{p}.mlp_conv.kernel_projection.weight"), QDF2_DYN, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
+                base_a: upload_f32(&mut st, &format!("{p}.attention_conv.base_kernel"), 4 * QDF2_WIDTH, stream, &mut total_vram)?,
+                base_f: upload_f32(&mut st, &format!("{p}.mlp_conv.base_kernel"), 4 * QDF2_WIDTH, stream, &mut total_vram)?,
+                attn_norm: upload_f32(&mut st, &format!("{p}.input_layernorm.weight"), QDF2_WIDTH, stream, &mut total_vram)?,
+                post_norm: upload_f32(&mut st, &format!("{p}.post_attention_layernorm.weight"), QDF2_WIDTH, stream, &mut total_vram)?,
+                q_norm: upload_f32(&mut st, &format!("{p}.self_attn.q_norm.weight"), QDF2_HEAD_DIM, stream, &mut total_vram)?,
+                k_norm: upload_f32(&mut st, &format!("{p}.self_attn.k_norm.weight"), QDF2_HEAD_DIM, stream, &mut total_vram)?,
             });
         }
 
@@ -483,6 +871,7 @@ impl Qwen4Dflash2Weights {
             selector_hidden,
             selector_pred,
             selector_succ,
+            cpu_selector,
             layers,
         })
     }
@@ -743,7 +1132,8 @@ pub struct Qwen4Dflash2Runtime {
     pub weights: Qwen4Dflash2Weights,
     pub tap_mode: Qwen4TapMode,
     pub tap_first_pass: bool,
-    /// Target tap capture buffer `[5, QWEN4_MAX_EXEC_ROWS, 2048]` FP32 (80 MiB).
+    max_exec_rows: usize,
+    /// Target tap capture buffer `[5, max_exec_rows, 2048]` FP32.
     pub tap_buf: DeviceBuf,
 
     // Context commit scratch
@@ -819,6 +1209,11 @@ impl Qwen4Dflash2Runtime {
         n
     }
     pub fn new(weights: Qwen4Dflash2Weights) -> Result<Self> {
+        Self::new_with_max_rows(weights, QWEN4_MAX_EXEC_ROWS)
+    }
+
+    pub fn new_with_max_rows(weights: Qwen4Dflash2Weights, max_exec_rows: usize) -> Result<Self> {
+        let max_rows = max_exec_rows.clamp(QDF2_BLOCK, QWEN4_MAX_EXEC_ROWS);
         let n_ff = weights.cfg.intermediate_size;
         let n_vocab = weights.cfg.vocab_size;
         let n_layers = weights.layers.len().max(1);
@@ -827,9 +1222,9 @@ impl Qwen4Dflash2Runtime {
         let max_blk_rows = QDF2_MAX_BATCH * QDF2_BLOCK;
         let max_draft_rows = QDF2_MAX_BATCH_DRAFTS.max(QDF2_MAX_DRAFTS);
 
-        let tap_buf = DeviceBuf::alloc(QDF2_TAPS * QWEN4_MAX_EXEC_ROWS * QDF2_WIDTH * 4)?;
-        let tap_q8 = DeviceBuf::alloc(QWEN4_MAX_EXEC_ROWS * (QDF2_TAPS * QDF2_WIDTH / 32) * 48)?;
-        let c_raw = DeviceBuf::alloc(QWEN4_MAX_EXEC_ROWS * QDF2_WIDTH * 4)?;
+        let tap_buf = DeviceBuf::alloc(QDF2_TAPS * max_rows * QDF2_WIDTH * 4)?;
+        let tap_q8 = DeviceBuf::alloc(max_rows * (QDF2_TAPS * QDF2_WIDTH / 32) * 48)?;
+        let c_raw = DeviceBuf::alloc(max_rows * QDF2_WIDTH * 4)?;
 
         let x = DeviceBuf::alloc(max_blk_rows * QDF2_WIDTH * 4)?;
         let xn = DeviceBuf::alloc(max_blk_rows * QDF2_WIDTH * 4)?;
@@ -837,10 +1232,10 @@ impl Qwen4Dflash2Runtime {
         let dyn_buf = DeviceBuf::alloc(max_blk_rows * QDF2_DYN * 4)?;
         let q = DeviceBuf::alloc(max_blk_rows * (QDF2_HEADS * QDF2_HEAD_DIM) * 4)?;
         let q_rot = DeviceBuf::alloc(max_blk_rows * (QDF2_HEADS * QDF2_HEAD_DIM) * 4)?;
-        let kb = DeviceBuf::alloc(QWEN4_MAX_EXEC_ROWS * (QDF2_KV_HEADS * QDF2_HEAD_DIM) * 4)?;
-        let vb = DeviceBuf::alloc(QWEN4_MAX_EXEC_ROWS * (QDF2_KV_HEADS * QDF2_HEAD_DIM) * 4)?;
+        let kb = DeviceBuf::alloc(max_rows * (QDF2_KV_HEADS * QDF2_HEAD_DIM) * 4)?;
+        let vb = DeviceBuf::alloc(max_rows * (QDF2_KV_HEADS * QDF2_HEAD_DIM) * 4)?;
         let mlp_h = DeviceBuf::alloc(max_blk_rows * n_ff * 4)?;
-        let act_q8 = DeviceBuf::alloc(QWEN4_MAX_EXEC_ROWS * max_q8_blocks * 48)?;
+        let act_q8 = DeviceBuf::alloc(max_rows * max_q8_blocks * 48)?;
         let hd = DeviceBuf::alloc(max_draft_rows * QDF2_WIDTH * 4)?;
         let g = DeviceBuf::alloc(max_draft_rows * QDF2_RANK * 4)?;
         let logits = DeviceBuf::alloc(max_draft_rows * n_vocab * 4)?;
@@ -893,6 +1288,7 @@ impl Qwen4Dflash2Runtime {
             weights,
             tap_mode: Qwen4TapMode::from_env(),
             tap_first_pass,
+            max_exec_rows: max_rows,
             tap_buf,
             tap_q8,
             c_raw,
@@ -950,7 +1346,7 @@ impl Qwen4Dflash2Runtime {
         );
         unsafe {
             (self.tap_buf.as_mut_ptr() as *mut f32)
-                .add(tap_idx * QWEN4_MAX_EXEC_ROWS * QDF2_WIDTH)
+                .add(tap_idx * self.max_exec_rows * QDF2_WIDTH)
         }
     }
 
@@ -976,9 +1372,10 @@ impl Qwen4Dflash2Runtime {
         let row_end = row0
             .checked_add(rows)
             .ok_or_else(|| anyhow!("DFlash2 commit_taps overflow: row0={row0} + rows={rows}"))?;
-        if row_end > QWEN4_MAX_EXEC_ROWS {
+        if row_end > self.max_exec_rows {
             bail!(
-                "DFlash2 commit_taps out of bounds: row0={row0} + rows={rows} > QWEN4_MAX_EXEC_ROWS ({QWEN4_MAX_EXEC_ROWS})"
+                "DFlash2 commit_taps out of bounds: row0={row0} + rows={rows} > max_exec_rows ({})",
+                self.max_exec_rows
             );
         }
         let st = stream.raw();
@@ -989,7 +1386,7 @@ impl Qwen4Dflash2Runtime {
         check(unsafe {
             ffi::barbatos_qdf2_pack_taps_q8_1(
                 self.tap_buf.as_ptr() as *const f32,
-                QWEN4_MAX_EXEC_ROWS as i32,
+                self.max_exec_rows as i32,
                 row0 as i32,
                 rows as i32,
                 self.tap_q8.as_mut_ptr(),
@@ -1640,21 +2037,25 @@ impl Qwen4Dflash2Runtime {
 
         stream.wait_event(&self.ev_join)?;
 
-        check(unsafe {
-            ffi::barbatos_qdf2_select(
-                self.meta_dev.as_ptr() as *const i32,
-                self.cand.as_ptr() as *const i32,
-                self.tail_lse.as_ptr() as *const f32,
-                self.g.as_ptr() as *const f32,
-                self.weights.selector_pred.as_ptr() as *const u16,
-                self.weights.selector_succ.as_ptr() as *const u16,
-                nd,
-                cap,
-                self.ids_dev.as_mut_ptr() as *mut i32,
-                self.conf_dev.as_mut_ptr() as *mut f32,
-                st,
-            )
-        })?;
+        if let (Some(ref pred), Some(ref succ)) =
+            (&self.weights.selector_pred, &self.weights.selector_succ)
+        {
+            check(unsafe {
+                ffi::barbatos_qdf2_select(
+                    self.meta_dev.as_ptr() as *const i32,
+                    self.cand.as_ptr() as *const i32,
+                    self.tail_lse.as_ptr() as *const f32,
+                    self.g.as_ptr() as *const f32,
+                    pred.as_ptr() as *const u16,
+                    succ.as_ptr() as *const u16,
+                    nd,
+                    cap,
+                    self.ids_dev.as_mut_ptr() as *mut i32,
+                    self.conf_dev.as_mut_ptr() as *mut f32,
+                    st,
+                )
+            })?;
+        }
         Ok(())
     }
 
@@ -1991,22 +2392,26 @@ impl Qwen4Dflash2Runtime {
 
         stream.wait_event(&self.ev_join)?;
 
-        check(unsafe {
-            ffi::barbatos_qdf2_select_batch(
-                self.meta_dev.as_ptr() as *const i32,
-                self.cand.as_ptr() as *const i32,
-                self.tail_lse.as_ptr() as *const f32,
-                self.g.as_ptr() as *const f32,
-                self.weights.selector_pred.as_ptr() as *const u16,
-                self.weights.selector_succ.as_ptr() as *const u16,
-                b_i,
-                nd,
-                cap,
-                self.ids_dev.as_mut_ptr() as *mut i32,
-                self.conf_dev.as_mut_ptr() as *mut f32,
-                st,
-            )
-        })?;
+        if let (Some(ref pred), Some(ref succ)) =
+            (&self.weights.selector_pred, &self.weights.selector_succ)
+        {
+            check(unsafe {
+                ffi::barbatos_qdf2_select_batch(
+                    self.meta_dev.as_ptr() as *const i32,
+                    self.cand.as_ptr() as *const i32,
+                    self.tail_lse.as_ptr() as *const f32,
+                    self.g.as_ptr() as *const f32,
+                    pred.as_ptr() as *const u16,
+                    succ.as_ptr() as *const u16,
+                    b_i,
+                    nd,
+                    cap,
+                    self.ids_dev.as_mut_ptr() as *mut i32,
+                    self.conf_dev.as_mut_ptr() as *mut f32,
+                    st,
+                )
+            })?;
+        }
         Ok(())
     }
 
@@ -2016,9 +2421,10 @@ impl Qwen4Dflash2Runtime {
         if self.draft_head_init_done {
             return Ok(());
         }
+        let default_full_head = cfg!(target_os = "macos");
         if std::env::var("BARBATOS_QWEN4_DFLASH2_FULL_HEAD")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
+            .unwrap_or(default_full_head)
         {
             self.draft_head_init_done = true;
             return Ok(());
@@ -2325,6 +2731,54 @@ impl Qwen4Dflash2Runtime {
         }
 
         let total_nd = batch * n_drafts;
+        if let Some(ref cpu_sel) = self.weights.cpu_selector {
+            let mut cand_h = vec![0i32; total_nd * 2 * QDF2_TOPK];
+            let mut tail_h = vec![0.0f32; total_nd * 2];
+            let mut g_h = vec![0.0f32; total_nd * QDF2_RANK];
+            unsafe {
+                self.cand.copy_to_host_async(
+                    std::slice::from_raw_parts_mut(
+                        cand_h.as_mut_ptr() as *mut u8,
+                        cand_h.len() * 4,
+                    ),
+                    stream,
+                )?;
+                self.tail_lse.copy_to_host_async(
+                    std::slice::from_raw_parts_mut(
+                        tail_h.as_mut_ptr() as *mut u8,
+                        tail_h.len() * 4,
+                    ),
+                    stream,
+                )?;
+                self.g.copy_to_host_async(
+                    std::slice::from_raw_parts_mut(g_h.as_mut_ptr() as *mut u8, g_h.len() * 4),
+                    stream,
+                )?;
+            }
+            stream.sync()?;
+            let cap = self
+                .weights
+                .cfg
+                .dflash_config
+                .final_logit_softcapping
+                .unwrap_or(0.0);
+            let mut out = Vec::with_capacity(batch);
+            for bi in 0..batch {
+                let c_stride = n_drafts * 2 * QDF2_TOPK;
+                let t_stride = n_drafts * 2;
+                let g_stride = n_drafts * QDF2_RANK;
+                out.push(cpu_sel.select(
+                    anchors[bi] as i32,
+                    &cand_h[bi * c_stride..(bi + 1) * c_stride],
+                    &tail_h[bi * t_stride..(bi + 1) * t_stride],
+                    &g_h[bi * g_stride..(bi + 1) * g_stride],
+                    n_drafts,
+                    cap,
+                ));
+            }
+            return Ok(out);
+        }
+
         let nbytes = total_nd * 4;
         self.ids_dev
             .copy_to_host_async(&mut self.ids_pinned.as_mut_slice()[..nbytes], stream)?;
