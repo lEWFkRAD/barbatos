@@ -561,7 +561,7 @@ impl Qwen4Weights {
                 .map(|(_free, total)| total as usize)
                 .unwrap_or(0);
             let reserve_gib = if std::env::var("BARBATOS_QWEN4_DFLASH2_RESERVE").as_deref() == Ok("1") {
-                2.3
+                2.15
             } else {
                 0.75
             };

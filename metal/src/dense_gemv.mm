@@ -381,10 +381,11 @@ int32_t barbatos_q8_0_soa_swiglu_preq_f32(
         return set_error(-1, "q8_0_soa_swiglu_preq_f32: untracked pointer");
     }
     NSUInteger gx = static_cast<NSUInteger>((n_ff + 3) / 4);
+    NSUInteger gy = static_cast<NSUInteger>((rows + 7) / 8);
     return dispatch_kernel(
         stream,
         "q8_0_soa_swiglu_preq_f32_kernel",
-        MTLSizeMake(gx, static_cast<NSUInteger>(rows), 1),
+        MTLSizeMake(gx, gy, 1),
         MTLSizeMake(128, 1, 1),
         {
             MetalArg::buffer(0, sg),
@@ -629,7 +630,7 @@ int32_t barbatos_q8_0_soa_shexp_fused_multi_f32(
             stream,
             "q8_0_soa_shexp_stage1_8row_kernel",
             MTLSizeMake(g1, gy, 1),
-            MTLSizeMake(128, 1, 1),
+            MTLSizeMake(256, 1, 1),
             {
                 MetalArg::buffer(0, sg),
                 MetalArg::buffer(1, su),

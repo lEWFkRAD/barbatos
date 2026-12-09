@@ -538,40 +538,67 @@ kernel void moe_down_sum_nvfp4_kernel(
         device const float* h_row = h_in + ulong(pair) * ulong(n_ff);
         device const uint8_t* d0 = reinterpret_cast<device const uint8_t*>(dbase) + ulong(c0) * d_row_bytes;
 
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        for (int32_t b0 = 0; b0 < n_blocks; b0 += 8) {
-            int32_t b = b0 + blk_off;
-            if (b < n_blocks) {
-                device const float4* hp4 = reinterpret_cast<device const float4*>(h_row + (b << 6) + (sb << 4));
-                half4 hx0 = half4(hp4[0]), hx1 = half4(hp4[1]), hx2 = half4(hp4[2]), hx3 = half4(hp4[3]);
-                ulong boff = ulong(b) * 36ul;
+        if (n_blocks == 8) {
+            device const float4* hp4 = reinterpret_cast<device const float4*>(h_row + (blk_off << 6) + (sb << 4));
+            half4 hx0 = half4(hp4[0]), hx1 = half4(hp4[1]), hx2 = half4(hp4[2]), hx3 = half4(hp4[3]);
+            device const uint8_t* p0 = d0 + ulong(blk_off) * 36ul;
+            device const uint32_t* q0 = reinterpret_cast<device const uint32_t*>(p0 + 4 + sb * 8);
+            tot0 = fma(wt * ue4m3_to_f32(p0[sb]), fp4_subblock_dot_half4(q0[0], q0[1], hx0, hx1, hx2, hx3), tot0);
+            if (c_cnt > 1) {
+                device const uint8_t* p1 = p0 + d_row_bytes;
+                device const uint32_t* q1 = reinterpret_cast<device const uint32_t*>(p1 + 4 + sb * 8);
+                tot1 = fma(wt * ue4m3_to_f32(p1[sb]), fp4_subblock_dot_half4(q1[0], q1[1], hx0, hx1, hx2, hx3), tot1);
+            }
+            if (c_cnt > 2) {
+                device const uint8_t* p2 = p0 + 2ul * d_row_bytes;
+                device const uint32_t* q2 = reinterpret_cast<device const uint32_t*>(p2 + 4 + sb * 8);
+                tot2 = fma(wt * ue4m3_to_f32(p2[sb]), fp4_subblock_dot_half4(q2[0], q2[1], hx0, hx1, hx2, hx3), tot2);
+            }
+            if (c_cnt > 3) {
+                device const uint8_t* p3 = p0 + 3ul * d_row_bytes;
+                device const uint32_t* q3 = reinterpret_cast<device const uint32_t*>(p3 + 4 + sb * 8);
+                tot3 = fma(wt * ue4m3_to_f32(p3[sb]), fp4_subblock_dot_half4(q3[0], q3[1], hx0, hx1, hx2, hx3), tot3);
+            }
+        } else {
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            for (int32_t b0 = 0; b0 < n_blocks; b0 += 8) {
+                int32_t b = b0 + blk_off;
+                if (b < n_blocks) {
+                    device const float4* hp4 = reinterpret_cast<device const float4*>(h_row + (b << 6) + (sb << 4));
+                    half4 hx0 = half4(hp4[0]), hx1 = half4(hp4[1]), hx2 = half4(hp4[2]), hx3 = half4(hp4[3]);
+                    ulong boff = ulong(b) * 36ul;
 
-                device const uint8_t* p0 = d0 + boff;
-                device const uint32_t* q0 = reinterpret_cast<device const uint32_t*>(p0 + 4 + sb * 8);
-                a0 = fma(ue4m3_to_f32(p0[sb]), fp4_subblock_dot_half4(q0[0], q0[1], hx0, hx1, hx2, hx3), a0);
+                    device const uint8_t* p0 = d0 + boff;
+                    device const uint32_t* q0 = reinterpret_cast<device const uint32_t*>(p0 + 4 + sb * 8);
+                    a0 = fma(ue4m3_to_f32(p0[sb]), fp4_subblock_dot_half4(q0[0], q0[1], hx0, hx1, hx2, hx3), a0);
 
-                if (c_cnt > 1) {
-                    device const uint8_t* p1 = p0 + d_row_bytes;
-                    device const uint32_t* q1 = reinterpret_cast<device const uint32_t*>(p1 + 4 + sb * 8);
-                    a1 = fma(ue4m3_to_f32(p1[sb]), fp4_subblock_dot_half4(q1[0], q1[1], hx0, hx1, hx2, hx3), a1);
-                }
-                if (c_cnt > 2) {
-                    device const uint8_t* p2 = p0 + 2ul * d_row_bytes;
-                    device const uint32_t* q2 = reinterpret_cast<device const uint32_t*>(p2 + 4 + sb * 8);
-                    a2 = fma(ue4m3_to_f32(p2[sb]), fp4_subblock_dot_half4(q2[0], q2[1], hx0, hx1, hx2, hx3), a2);
-                }
-                if (c_cnt > 3) {
-                    device const uint8_t* p3 = p0 + 3ul * d_row_bytes;
-                    device const uint32_t* q3 = reinterpret_cast<device const uint32_t*>(p3 + 4 + sb * 8);
-                    a3 = fma(ue4m3_to_f32(p3[sb]), fp4_subblock_dot_half4(q3[0], q3[1], hx0, hx1, hx2, hx3), a3);
+                    if (c_cnt > 1) {
+                        device const uint8_t* p1 = p0 + d_row_bytes;
+                        device const uint32_t* q1 = reinterpret_cast<device const uint32_t*>(p1 + 4 + sb * 8);
+                        a1 = fma(ue4m3_to_f32(p1[sb]), fp4_subblock_dot_half4(q1[0], q1[1], hx0, hx1, hx2, hx3), a1);
+                    }
+                    if (c_cnt > 2) {
+                        device const uint8_t* p2 = p0 + 2ul * d_row_bytes;
+                        device const uint32_t* q2 = reinterpret_cast<device const uint32_t*>(p2 + 4 + sb * 8);
+                        a2 = fma(ue4m3_to_f32(p2[sb]), fp4_subblock_dot_half4(q2[0], q2[1], hx0, hx1, hx2, hx3), a2);
+                    }
+                    if (c_cnt > 3) {
+                        device const uint8_t* p3 = p0 + 3ul * d_row_bytes;
+                        device const uint32_t* q3 = reinterpret_cast<device const uint32_t*>(p3 + 4 + sb * 8);
+                        a3 = fma(ue4m3_to_f32(p3[sb]), fp4_subblock_dot_half4(q3[0], q3[1], hx0, hx1, hx2, hx3), a3);
+                    }
                 }
             }
+            tot0 = fma(wt, a0, tot0);
+            if (c_cnt > 1) tot1 = fma(wt, a1, tot1);
+            if (c_cnt > 2) tot2 = fma(wt, a2, tot2);
+            if (c_cnt > 3) tot3 = fma(wt, a3, tot3);
         }
-        tot0 = fma(wt, simd_sum(a0), tot0);
-        if (c_cnt > 1) tot1 = fma(wt, simd_sum(a1), tot1);
-        if (c_cnt > 2) tot2 = fma(wt, simd_sum(a2), tot2);
-        if (c_cnt > 3) tot3 = fma(wt, simd_sum(a3), tot3);
     }
+    tot0 = simd_sum(tot0);
+    if (c_cnt > 1) tot1 = simd_sum(tot1);
+    if (c_cnt > 2) tot2 = simd_sum(tot2);
+    if (c_cnt > 3) tot3 = simd_sum(tot3);
     if (lane == 0u) {
         device float* out_row = out_f32 + ulong(row) * ulong(n_embd) + ulong(c0);
         out_row[0] = tot0;

@@ -101,6 +101,14 @@ struct MetalStats {
     std::atomic<uint64_t> sched_gap_ns{0};
     std::atomic<uint64_t> wait_wall_ns{0};
     std::atomic<uint64_t> encode_wall_ns{0};
+    std::atomic<uint64_t> peak_alloc_bytes{0};
+
+    void record_alloc(id<MTLDevice> dev) {
+        if (!enabled || dev == nil) return;
+        uint64_t cur = static_cast<uint64_t>([dev currentAllocatedSize]);
+        uint64_t prev = peak_alloc_bytes.load(std::memory_order_relaxed);
+        while (cur > prev && !peak_alloc_bytes.compare_exchange_weak(prev, cur, std::memory_order_relaxed)) {}
+    }
 
     std::mutex kmu;
     struct KStat { uint64_t calls = 0; uint64_t gpu_ns = 0; };
@@ -115,16 +123,17 @@ struct MetalStats {
                 auto& s = instance();
                 id<MTLDevice> dev = MetalRuntime::instance().device();
                 double rec_gib = dev ? (double)[dev recommendedMaxWorkingSetSize] / (1024.0 * 1024.0 * 1024.0) : 0.0;
+                double peak_gib = (double)s.peak_alloc_bytes.load() / (1024.0 * 1024.0 * 1024.0);
                 double cur_gib = dev ? (double)[dev currentAllocatedSize] / (1024.0 * 1024.0 * 1024.0) : 0.0;
                 std::fprintf(
                     stderr,
-                    "[metal-stats] commits=%llu syncs=%llu dispatches=%llu useRes=%llu recMaxWS=%.2fGiB curAlloc=%.2fGiB | "
+                    "[metal-stats] commits=%llu syncs=%llu dispatches=%llu useRes=%llu recMaxWS=%.2fGiB peakAlloc=%.2fGiB curAlloc=%.2fGiB | "
                     "gpu=%.2fms kern=%.2fms sched_gap=%.2fms wait_wall=%.2fms encode_wall=%.2fms\n",
                     (unsigned long long)s.commits.load(),
                     (unsigned long long)s.syncs.load(),
                     (unsigned long long)s.dispatches.load(),
                     (unsigned long long)s.use_res.load(),
-                    rec_gib, cur_gib,
+                    rec_gib, peak_gib, cur_gib,
                     s.gpu_ns.load() * 1e-6,
                     s.kern_ns.load() * 1e-6,
                     s.sched_gap_ns.load() * 1e-6,
@@ -184,8 +193,13 @@ struct MetalStream {
     id<MTLComputeCommandEncoder> active_compute = nil;
     id<MTLBlitCommandEncoder> active_blit = nil;
     id<MTLCommandBuffer> last_committed = nil;
+    id<MTLBuffer> h2d_ring = nil;
+    uint8_t* h2d_ring_ptr = nullptr;
+    size_t h2d_ring_off = 0;
+    static constexpr size_t kH2DRingBytes = 2 * 1024 * 1024;
     bool capturing = false;
     std::vector<RecordedOp> captured_ops;
+    std::unordered_set<const void*> h2d_pending_dsts;
 
     void end_encoders_locked() {
         if (active_compute != nil) {
@@ -262,6 +276,9 @@ struct MetalStream {
         id<MTLCommandBuffer> cmd = flush_locked();
         if (cmd != nil) {
             [cmd waitUntilCompleted];
+            last_committed = nil;
+            h2d_ring_off = 0;
+            h2d_pending_dsts.clear();
             if (st.enabled) {
                 st.syncs.fetch_add(1, std::memory_order_relaxed);
                 st.wait_wall_ns.fetch_add(static_cast<uint64_t>((monotonic_seconds() - t0) * 1e9), std::memory_order_relaxed);
@@ -585,6 +602,7 @@ int32_t MetalRuntime::alloc_shared(size_t bytes, void** out_ptr) {
             [](const AllocEntry& e, uintptr_t b) { return e.base < b; }
         );
         st.allocs.insert(it, std::move(entry));
+        MetalStats::instance().record_alloc(st.dev);
         *out_ptr = p;
         return 0;
     }
@@ -650,6 +668,7 @@ int32_t MetalRuntime::alloc_mmap_file(int fd, uint64_t file_offset, size_t bytes
             [](const AllocEntry& e, uintptr_t b) { return e.base < b; }
         );
         st.allocs.insert(it, std::move(entry));
+        MetalStats::instance().record_alloc(dev);
         *out_ptr = reinterpret_cast<void*>(uptr);
         return 0;
     }
@@ -725,6 +744,7 @@ int32_t MetalRuntime::alloc_mmap_expert_slab(
         [](const AllocEntry& e, uintptr_t b) { return e.base < b; }
     );
     st.allocs.insert(it, std::move(entry));
+    MetalStats::instance().record_alloc(dev);
     *out_ptr = reinterpret_cast<void*>(uptr);
     return 0;
 }
@@ -818,7 +838,7 @@ bool MetalRuntime::is_expert_slab_ptr(const void* ptr) {
     );
     if (it == st.allocs.begin()) return false;
     --it;
-    return (addr >= it->base && addr < it->end && it->slab_blob_bytes > 0);
+    return (addr >= it->base && addr < it->end && it->slab_n_expert > 1 && it->slab_blob_bytes > 0);
 }
 
 bool MetalRuntime::resolve_or_dummy(const void* ptr, BufferSlice* out) {
@@ -1114,6 +1134,18 @@ int32_t stream_sync_internal(void* stream) {
     }
 }
 
+int32_t stream_sync_if_h2d_pending(void* stream, const void* ptr) {
+    if (!ptr) return 0;
+    MetalStream* s = unwrap_stream(stream);
+    std::lock_guard<std::mutex> lk(s->mu);
+    if (s->h2d_pending_dsts.find(ptr) == s->h2d_pending_dsts.end()) {
+        return 0;
+    }
+    @autoreleasepool {
+        return s->sync_locked();
+    }
+}
+
 bool is_stream_capturing(void* stream) {
     MetalStream* s = unwrap_stream(stream);
     std::lock_guard<std::mutex> lk(s->mu);
@@ -1252,9 +1284,39 @@ int32_t barbatos_cuda_memcpy_h2d_async(void* dst, const void* src, size_t bytes,
     if (rt.resolve(src, &src_s)) {
         return stream_blit_copy(stream, dst_s, src_s, bytes);
     }
-    // Untracked host source -> sync stream so prior GPU reads complete, then memcpy into unified memory.
-    int32_t rc = stream_sync_internal(stream);
-    if (rc != 0) return rc;
+    // Untracked host source: if GPU is already idle just memcpy; otherwise stage small H2D
+    // inline via the per-stream ring buffer + blit encoder (ZERO GPU sync / pipeline bubble!).
+    MetalStream* s = unwrap_stream(stream);
+    std::lock_guard<std::mutex> lk(s->mu);
+    if (!s->capturing) {
+        if (s->active_cmd == nil && s->last_committed == nil) {
+            std::memcpy(dst, src, bytes);
+            return 0;
+        }
+        if (bytes <= 256 * 1024) {
+            @autoreleasepool {
+                if (s->h2d_ring == nil) {
+                    s->h2d_ring = [rt.device() newBufferWithLength:MetalStream::kH2DRingBytes
+                                                           options:MTLResourceStorageModeShared];
+                    s->h2d_ring_ptr = s->h2d_ring ? static_cast<uint8_t*>([s->h2d_ring contents]) : nullptr;
+                    s->h2d_ring_off = 0;
+                }
+                size_t aligned = (bytes + 15) & ~size_t(15);
+                if (s->h2d_ring != nil && s->h2d_ring_off + aligned <= MetalStream::kH2DRingBytes) {
+                    size_t off = s->h2d_ring_off;
+                    s->h2d_ring_off += aligned;
+                    std::memcpy(s->h2d_ring_ptr + off, src, bytes);
+                    s->h2d_pending_dsts.insert(dst);
+                    s->encode_blit_copy_locked(dst_s.buf, dst_s.offset, s->h2d_ring, off, bytes);
+                    return 0;
+                }
+            }
+        }
+    }
+    @autoreleasepool {
+        int32_t rc = s->sync_locked();
+        if (rc != 0) return rc;
+    }
     std::memcpy(dst, src, bytes);
     return 0;
 }

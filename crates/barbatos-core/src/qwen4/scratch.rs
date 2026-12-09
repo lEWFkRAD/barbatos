@@ -82,18 +82,28 @@ pub(super) struct Qwen4Scratch {
     pub(super) batch_ple_ptrs_pinned: PinnedBuf,
     pub(super) batch_gdn_ptrs_pinned: PinnedBuf,
     pub(super) batch_qsa_ptrs_pinned: PinnedBuf,
+    pub(super) batch_lanes: usize,
 }
 
 impl Qwen4Scratch {
-    pub(super) fn alloc(max_rows: usize, n_vocab: usize) -> Result<Self> {
+    pub(super) fn alloc(
+        max_rows: usize,
+        n_vocab: usize,
+        max_passes: usize,
+        batch_lanes: usize,
+    ) -> Result<Self> {
         let r = max_rows;
+        let lanes = batch_lanes.clamp(1, QWEN4_MAX_BATCH_DECODE);
+        let loop_r = if max_passes > 1 { r } else { 0 };
+        let is_metal = barbatos_cuda_sys::backend_caps().backend_kind
+            == barbatos_cuda_sys::GpuBackendKind::Metal;
         Ok(Self {
             tok_ids: DeviceBuf::alloc(r * 4)?,
             d_pos: DeviceBuf::alloc(4)?,
             x_emb: DeviceBuf::alloc(r * 2048 * 4)?,
             h_cur: DeviceBuf::alloc(r * 8192 * 4)?,
             h_norm: DeviceBuf::alloc(r * 8192 * 4)?,
-            h_pass0: DeviceBuf::alloc(r * 8192 * 4)?,
+            h_pass0: DeviceBuf::alloc((loop_r * 8192 * 4).max(16))?,
             hc_z: DeviceBuf::alloc(r * 256 * 4)?,
             hc_up: DeviceBuf::alloc(r * 8192 * 4)?,
             hc_inj: DeviceBuf::alloc(r * 4 * 4)?,
@@ -110,7 +120,7 @@ impl Qwen4Scratch {
             idx_q_in: DeviceBuf::alloc(r * 512 * 4)?,
             idx_k_in: DeviceBuf::alloc(r * 128 * 4)?,
             idx_q_out: DeviceBuf::alloc(r * 512 * 4)?,
-            qsa_split_buf: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * 1536 * 1024)?,
+            qsa_split_buf: DeviceBuf::alloc(lanes * 1536 * 1024)?,
             ple_row_ids: DeviceBuf::alloc(r * 16 * 8)?,
             ple_emb: DeviceBuf::alloc(r * 2048 * 4)?,
             ple_key: DeviceBuf::alloc(r * 8192 * 4)?,
@@ -121,7 +131,7 @@ impl Qwen4Scratch {
             exp_ids: DeviceBuf::alloc(r * 8 * 4)?,
             exp_weights: DeviceBuf::alloc(r * 8 * 4)?,
             moe_scratch_gu: DeviceBuf::alloc(r * 8 * 512 * 4)?,
-            moe_scratch_aux: DeviceBuf::alloc(36 * 1024 * 1024)?,
+            moe_scratch_aux: DeviceBuf::alloc(if is_metal { 16 } else { 36 * 1024 * 1024 })?,
             shexp_h: DeviceBuf::alloc(r * 512 * 4)?,
             shexp_out: DeviceBuf::alloc(r * 2048 * 4)?,
             shexp_scalar: DeviceBuf::alloc(r * 4)?,
@@ -139,7 +149,7 @@ impl Qwen4Scratch {
                 32 * QWEN4_MAX_BATCH_DECODE * std::mem::size_of::<QsaBatchSlotGpu>(),
             )?,
             d_pos_batch: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * 4)?,
-            batch_logits: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * n_vocab * 4)?,
+            batch_logits: DeviceBuf::alloc(lanes * n_vocab * 4)?,
             sample_params_dev: DeviceBuf::alloc(
                 QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE)
                     * std::mem::size_of::<SampleTopKpParamsGpu>(),
@@ -183,7 +193,18 @@ impl Qwen4Scratch {
             batch_qsa_ptrs_pinned: PinnedBuf::alloc(
                 32 * QWEN4_MAX_BATCH_DECODE * std::mem::size_of::<QsaBatchSlotGpu>(),
             )?,
+            batch_lanes: lanes,
         })
+    }
+
+    pub(super) fn ensure_batch_lanes(&mut self, needed: usize, n_vocab: usize) -> Result<()> {
+        let target = needed.clamp(1, QWEN4_MAX_BATCH_DECODE);
+        if target > self.batch_lanes {
+            self.qsa_split_buf = DeviceBuf::alloc(target * 1536 * 1024)?;
+            self.batch_logits = DeviceBuf::alloc(target * n_vocab * 4)?;
+            self.batch_lanes = target;
+        }
+        Ok(())
     }
 }
 
@@ -248,14 +269,17 @@ pub fn compute_ple_row_ids(
 
 /// Lazily allocated compact zero-snapshot log & batched-verify scratch for Qwen4 DFlash2 (~164 MiB vs ~800 MiB!).
 pub(super) struct Qwen4SpecSnapBuf {
-    /// Pre-step S_0 backup `[n_lin, 32, 128, 128]` F32 (108 MiB) for exact mid-block TIR double-rollback safety
-    pub(super) gdn_ssm_base: DeviceBuf,
+    /// Optional pre-step S_0 backup `[n_lin, 32, 128, 128]` F32 (60-108 MiB) for exact mid-block TIR double-rollback safety.
+    /// Lazily allocated on macOS/unified-memory only when mid-block TIR rollback is enabled.
+    pub(super) gdn_ssm_base: Option<DeviceBuf>,
     /// Compact pre-normalized verify log `[n_lin, QDF2_BLOCK, log_row_elems]` F32 (~10.2 MiB vs 756 MiB ssm_snaps!)
     pub(super) gdn_log_all: DeviceBuf,
     /// Contiguous per-visit conv snapshots `[n_lin, QDF2_MAX_DRAFTS, 8192, 3]` F32 (~36 MiB) for 1-launch GPU rollback!
     pub(super) gdn_conv_snaps_all: DeviceBuf,
     /// Number of linear visits allocated
     pub(super) n_lin_alloc: usize,
+    /// Per-visit SSM state size in bytes (`ssm_val_heads * 128 * 128 * 4`)
+    pub(super) ssm_step_bytes: usize,
     /// Elements per row in `gdn_log_all`: `(num_k_heads + num_v_heads) * 128 + 2 * num_v_heads`
     pub(super) log_row_elems: usize,
     /// Elements per step in `gdn_conv_snaps_all`: `conv_dim * 3`
@@ -356,7 +380,14 @@ impl Qwen4SpecSnapBuf {
             (g.ssm_key_heads + g.ssm_val_heads) * g.ssm_head_dim + 2 * g.ssm_val_heads;
         let conv_dim = (g.ssm_key_heads * 2 + g.ssm_val_heads) * g.ssm_head_dim;
         let conv_step_elems = conv_dim * (g.ssm_conv_kernel - 1);
-        let gdn_ssm_base = DeviceBuf::alloc(n_lin * ssm_step_bytes)?;
+        let lazy_ssm_base = std::env::var("BARBATOS_QWEN4_LAZY_SSM_BASE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(cfg!(target_os = "macos"));
+        let gdn_ssm_base = if lazy_ssm_base {
+            None
+        } else {
+            Some(DeviceBuf::alloc(n_lin * ssm_step_bytes)?)
+        };
         let gdn_log_all = DeviceBuf::alloc(n_lin * QDF2_BLOCK * log_row_elems * 4)?;
         let gdn_conv_snaps_all = DeviceBuf::alloc(n_lin * QDF2_MAX_DRAFTS * conv_step_elems * 4)?;
         let ple_conv_snaps = DeviceBuf::alloc(QDF2_MAX_DRAFTS * g.hc_count * g.n_embd * 9 * 4)?;
@@ -367,11 +398,19 @@ impl Qwen4SpecSnapBuf {
             gdn_log_all,
             gdn_conv_snaps_all,
             n_lin_alloc: n_lin,
+            ssm_step_bytes,
             log_row_elems,
             conv_step_elems,
             ple_conv_snaps,
             verify_logits,
             verify_argmax,
         })
+    }
+
+    pub(super) fn ensure_ssm_base(&mut self) -> Result<()> {
+        if self.gdn_ssm_base.is_none() {
+            self.gdn_ssm_base = Some(DeviceBuf::alloc(self.n_lin_alloc * self.ssm_step_bytes)?);
+        }
+        Ok(())
     }
 }
