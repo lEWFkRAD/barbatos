@@ -738,6 +738,7 @@ kernel void topk_logits_part_kernel(
             part_stats[soff + 2] = ws;
         }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     ulong out_base = (ulong(r) * 64ul + ulong(p)) * ulong(k);
     for (int32_t step = 0; step < k; ++step) {

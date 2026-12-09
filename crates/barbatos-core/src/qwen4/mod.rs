@@ -150,15 +150,24 @@ impl Qwen4Executor {
     pub fn new_with_max_passes(weights: Arc<Qwen4Weights>, max_passes: usize) -> Result<Self> {
         let max_passes = max_passes.clamp(1, 3);
         let stream = CudaStream::new()?;
-        let default_rows = barbatos_cuda_sys::backend_caps()
-            .default_max_exec_rows
-            .min(QWEN4_MAX_EXEC_ROWS);
+        let caps = barbatos_cuda_sys::backend_caps();
+        let default_rows = caps.default_max_exec_rows.min(QWEN4_MAX_EXEC_ROWS);
         let max_exec_rows = std::env::var("BARBATOS_QWEN4_PREFILL_CHUNK")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .map(|v| v.clamp(QWEN4_BATCH_SPEC_MAX_ROWS, QWEN4_MAX_EXEC_ROWS))
             .unwrap_or(default_rows);
-        let scratch = Qwen4Scratch::alloc(max_exec_rows, weights.geometry.n_vocab)?;
+        let init_batch_lanes = std::env::var("BARBATOS_QWEN4_SLOTS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(caps.default_qwen4_slots)
+            .clamp(1, QWEN4_MAX_BATCH_DECODE);
+        let scratch = Qwen4Scratch::alloc(
+            max_exec_rows,
+            weights.geometry.n_vocab,
+            max_passes,
+            init_batch_lanes,
+        )?;
         let mut loop_cfg = Qwen4LoopConfig::from_weights(&weights);
         let mut loop_v4 = None;
         if max_passes > 1 {
@@ -359,13 +368,12 @@ impl Qwen4Executor {
     pub fn attach_dflash2(&mut self, dir: &std::path::Path) -> Result<u64> {
         let df_w = Qwen4Dflash2Weights::load(dir, &self.weights, &self.stream)?;
         let vram = df_w.total_vram_bytes;
-        let rt = Qwen4Dflash2Runtime::new(df_w)?;
+        let rt = Qwen4Dflash2Runtime::new_with_max_rows(df_w, self.max_exec_rows)?;
         if self.spec_snap.is_none() {
             self.spec_snap = Some(Qwen4SpecSnapBuf::alloc(&self.weights, self.max_passes)?);
         }
-        if self.batch_spec.is_none() {
-            self.batch_spec = Some(Qwen4BatchSpecBuf::alloc(&self.weights, self.max_passes)?);
-        }
+        // `batch_spec` (~95-150 MiB) is lazily allocated in `speculative_batch_step_sampled`
+        // only when multi-slot batched speculative decoding (`B >= 2`) actually executes.
         self.dflash2 = Some(rt);
         self.batch_graphs.clear();
         self.batch_spec_graphs.clear();

@@ -99,6 +99,7 @@ int32_t barbatos_qwen4_gdn_conv1d_silu_batch_snap_f32(
     }
     std::vector<uint64_t> addrs;
     std::vector<id<MTLBuffer>> rw_res;
+    if (stream_sync_if_h2d_pending(stream, conv_ptrs) != 0) return -1;
     if (!rt.resolve_ptr_array(conv_ptrs, batch, addrs, rw_res)) return -1;
     uint32_t has_snaps = (conv_snaps_visit && k_steps > 1) ? 1u : 0u;
     return dispatch_kernel(
@@ -308,6 +309,7 @@ int32_t barbatos_qwen4_gdn_recurrence_batch_f32(
     }
     std::vector<uint64_t> addrs;
     std::vector<id<MTLBuffer>> rw_res;
+    if (stream_sync_if_h2d_pending(stream, ssm_ptrs) != 0) return -1;
     if (!rt.resolve_ptr_array(ssm_ptrs, batch, addrs, rw_res)) return -1;
     int32_t k_steps = 1;
     int32_t write_log = 0;
@@ -364,6 +366,7 @@ int32_t barbatos_qwen4_gdn_recurrence_batch_log_f32(
     }
     std::vector<uint64_t> addrs;
     std::vector<id<MTLBuffer>> ro_res;
+    if (stream_sync_if_h2d_pending(stream, ssm_ptrs) != 0) return -1;
     if (!rt.resolve_ptr_array(ssm_ptrs, batch, addrs, ro_res)) return -1;
     int32_t write_log = 1;
     return dispatch_kernel(
@@ -454,6 +457,7 @@ int32_t barbatos_qwen4_gdn_commit_batch_all_f32(
     }
     std::vector<uint64_t> addrs;
     std::vector<id<MTLBuffer>> rw_res;
+    if (stream_sync_if_h2d_pending(stream, ssm_ptrs_all) != 0) return -1;
     if (!rt.resolve_ptr_array(ssm_ptrs_all, n_lin * batch, addrs, rw_res)) return -1;
     return dispatch_kernel(
         stream,
@@ -531,6 +535,7 @@ int32_t barbatos_qwen4_gdn_conv_commit_batch_all_f32(
     }
     std::vector<uint64_t> addrs;
     std::vector<id<MTLBuffer>> rw_res;
+    if (stream_sync_if_h2d_pending(stream, conv_ptrs_all) != 0) return -1;
     if (!rt.resolve_ptr_array(conv_ptrs_all, n_lin * batch, addrs, rw_res)) return -1;
     return dispatch_kernel(
         stream,

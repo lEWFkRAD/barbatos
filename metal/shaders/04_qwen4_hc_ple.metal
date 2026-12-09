@@ -300,12 +300,9 @@ kernel void qwen4_hc_inject_rmsnorm_q8_fused_kernel(
     threadgroup float s_warp[8];
     if (lane == 0u) s_warp[warp] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (warp == 0u) {
-        float acc = simd_sum((lane < 8u) ? s_warp[lane] : 0.0f);
-        if (lane == 0u) s_warp[0] = rsqrt(acc / float(h_dim) + eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv_rms = s_warp[0];
+    float acc = ((s_warp[0] + s_warp[1]) + (s_warp[2] + s_warp[3]))
+              + ((s_warp[4] + s_warp[5]) + (s_warp[6] + s_warp[7]));
+    float inv_rms = rsqrt(acc / float(h_dim) + eps);
 
     int32_t n_blocks_s = h_dim >> 5;
     device SmemQ8_1* q_dst = out_q8 + ulong(rs) * ulong(n_blocks_s);
@@ -526,64 +523,65 @@ kernel void qwen4_hc_down_q8_silu_inject_fused_kernel(
     int32_t n_down_groups = lowrank >> 3;
 
     if (int32_t(tgp) < n_down_groups) {
-        int32_t o_base = int32_t(tgp) * 8;
+        int32_t o0 = int32_t(tgp * 8u + warp * 2u);
+        if (o0 >= lowrank) return;
+        bool has_o1 = (o0 + 1) < lowrank;
+
         int32_t n_blocks = hc_dim >> 5;
+        ulong row16 = ulong(hc_dim >> 4);
         ulong qs_total = ulong(lowrank) * ulong(hc_dim);
-        device const char4* w_qs4 = reinterpret_cast<device const char4*>(down_q8_soa);
-        device const uint16_t* w_ds = reinterpret_cast<device const uint16_t*>(down_q8_soa + qs_total);
+        device const int4* wq0 = reinterpret_cast<device const int4*>(down_q8_soa + ulong(o0) * ulong(hc_dim));
+        device const half* wd0 = reinterpret_cast<device const half*>(down_q8_soa + qs_total) + ulong(o0) * ulong(n_blocks);
+        device const int4* wq1 = has_o1 ? (wq0 + row16) : wq0;
+        device const half* wd1 = has_o1 ? (wd0 + ulong(n_blocks)) : wd0;
 
-        // Warp-private [8][36] half tiles -> ZERO threadgroup_barrier inside K loop!
-        threadgroup half sA[4][8][36];
-        threadgroup half sB[4][8][36];
-        simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        uint sub_blk = lane >> 1;
+        uint half_b = lane & 1u;
 
-        int32_t l_row = int32_t(lane >> 2);    // 0..7
-        int32_t l_q = int32_t(lane & 3u) * 2;  // 0, 2, 4, 6 (two char4s = 8 elems)
-        int32_t col0 = l_q * 4;                // 0, 8, 16, 24
+        float acc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float acc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int32_t b0 = 0; b0 < n_blocks; b0 += 16) {
+            int32_t b = b0 + int32_t(sub_blk);
+            if (b < n_blocks) {
+                ulong idx16 = (ulong(b) << 1) | ulong(half_b);
+                int4 v0 = wq0[idx16];
+                half4 w00 = half4(as_type<char4>(v0.x)) * half(0.0078125h);
+                half4 w01 = half4(as_type<char4>(v0.y)) * half(0.0078125h);
+                half4 w02 = half4(as_type<char4>(v0.z)) * half(0.0078125h);
+                half4 w03 = half4(as_type<char4>(v0.w)) * half(0.0078125h);
+                float sw0 = float(wd0[b]) * 128.0f;
 
-        bool r_valid = l_row < rows;
-        device const SmemQ8_1* x_row = r_valid ? (h_q8 + ulong(l_row) * ulong(n_blocks)) : nullptr;
-        device const char4* wq_row = w_qs4 + ulong(o_base + l_row) * ulong(hc_dim >> 2);
-        device const uint16_t* wd_row = w_ds + ulong(o_base + l_row) * ulong(n_blocks);
+                int4 v1 = has_o1 ? wq1[idx16] : int4(0);
+                half4 w10 = half4(as_type<char4>(v1.x)) * half(0.0078125h);
+                half4 w11 = half4(as_type<char4>(v1.y)) * half(0.0078125h);
+                half4 w12 = half4(as_type<char4>(v1.z)) * half(0.0078125h);
+                half4 w13 = half4(as_type<char4>(v1.w)) * half(0.0078125h);
+                float sw1 = has_o1 ? (float(wd1[b]) * 128.0f) : 0.0f;
 
-        for (int32_t b = int32_t(warp); b < n_blocks; b += 4) {
-            if (r_valid) {
-                half hdx = half(x_row[b].d);
-                device const char4* qp = reinterpret_cast<device const char4*>(x_row[b].qs) + l_q;
-                *reinterpret_cast<threadgroup half4*>(&sA[warp][l_row][col0 + 0]) = half4(qp[0]) * hdx;
-                *reinterpret_cast<threadgroup half4*>(&sA[warp][l_row][col0 + 4]) = half4(qp[1]) * hdx;
-            } else {
-                *reinterpret_cast<threadgroup half4*>(&sA[warp][l_row][col0 + 0]) = half4(0.0h);
-                *reinterpret_cast<threadgroup half4*>(&sA[warp][l_row][col0 + 4]) = half4(0.0h);
+                for (int32_t r = 0; r < rows; ++r) {
+                    device const SmemQ8_1* x_blk = h_q8 + ulong(r) * ulong(n_blocks) + ulong(b);
+                    int4 xv = reinterpret_cast<device const int4*>(x_blk->qs)[half_b];
+                    half4 x0 = half4(as_type<char4>(xv.x));
+                    half4 x1 = half4(as_type<char4>(xv.y));
+                    half4 x2 = half4(as_type<char4>(xv.z));
+                    half4 x3 = half4(as_type<char4>(xv.w));
+                    float dx = x_blk->d;
+                    half d0 = (dot(w00, x0) + dot(w01, x1)) + (dot(w02, x2) + dot(w03, x3));
+                    acc0[r] = fma(sw0 * dx, float(d0), acc0[r]);
+                    if (has_o1) {
+                        half d1 = (dot(w10, x0) + dot(w11, x1)) + (dot(w12, x2) + dot(w13, x3));
+                        acc1[r] = fma(sw1 * dx, float(d1), acc1[r]);
+                    }
+                }
             }
-
-            half hdw = as_type<half>(wd_row[b]);
-            device const char4* wp = wq_row + ulong(b) * 8ul + ulong(l_q);
-            *reinterpret_cast<threadgroup half4*>(&sB[warp][l_row][col0 + 0]) = half4(wp[0]) * hdw;
-            *reinterpret_cast<threadgroup half4*>(&sB[warp][l_row][col0 + 4]) = half4(wp[1]) * hdw;
-
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-
-            for (int ks = 0; ks < 32; ks += 8) {
-                simdgroup_half8x8 ma, mb;
-                simdgroup_load(ma, &sA[warp][0][ks], 36);
-                simdgroup_load(mb, &sB[warp][0][ks], 36, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(acc, ma, mb, acc);
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
-
-        threadgroup float sOut[4][8][8];
-        simdgroup_store(acc, &sOut[warp][0][0], 8);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (tid < 64u) {
-            int32_t r = int32_t(tid >> 3);
-            int32_t j = int32_t(tid & 7u);
-            if (r < rows) {
-                float sum = sOut[0][r][j] + sOut[1][r][j] + sOut[2][r][j] + sOut[3][r][j];
-                float inv_hc = 1.0f / float(hc_count);
-                z_out[ulong(r) * ulong(lowrank) + ulong(o_base + j)] = silu_f32(sum * inv_hc);
+        float inv_hc = 1.0f / float(hc_count);
+        for (int32_t r = 0; r < rows; ++r) {
+            float s0 = simd_sum(acc0[r]);
+            float s1 = has_o1 ? simd_sum(acc1[r]) : 0.0f;
+            if (lane == 0u) {
+                z_out[ulong(r) * ulong(lowrank) + ulong(o0)] = silu_f32(s0 * inv_hc);
+                if (has_o1) z_out[ulong(r) * ulong(lowrank) + ulong(o0 + 1)] = silu_f32(s1 * inv_hc);
             }
         }
     } else if (has_inject != 0u) {

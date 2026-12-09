@@ -599,6 +599,16 @@ impl Qwen4Executor {
         let max_supported_ctx = QWEN4_QSA_MAX_IDX_BLOCKS * 4;
         let is_batch = matches!(target, Qwen4SlotTarget::Batch(_));
         let is_batch_spec = matches!(target, Qwen4SlotTarget::BatchSpec { .. });
+        let needed_lanes = match &target {
+            Qwen4SlotTarget::Single(_) => 1,
+            Qwen4SlotTarget::Batch(slots) | Qwen4SlotTarget::BatchSpec { slots, .. } => slots.len(),
+        };
+        if needed_lanes > self.scratch.batch_lanes {
+            self.scratch
+                .ensure_batch_lanes(needed_lanes, self.weights.geometry.n_vocab)?;
+            self.batch_graphs.clear();
+            self.batch_spec_graphs.clear();
+        }
         let pos_start: i32 = match &target {
             Qwen4SlotTarget::Single(slot) => {
                 let end = slot

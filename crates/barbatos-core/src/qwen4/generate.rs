@@ -1826,6 +1826,9 @@ impl Qwen4PeerRuntime {
                     && remaining >= 2
                 {
                     let max_d = (remaining - 1).min(crate::QDF2_MAX_DRAFTS);
+                    if allow_mid_tir_rollback {
+                        exec.ensure_spec_ssm_base()?;
+                    }
                     exec.speculative_step_sampled_with_overlay(
                         slot,
                         next,

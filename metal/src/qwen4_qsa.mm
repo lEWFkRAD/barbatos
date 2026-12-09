@@ -777,6 +777,7 @@ int32_t barbatos_qwen4_qsa_prep_all_batch_f32(
         !rt.resolve(idx_q_out, &siqo) || !rt.resolve(pos_dev, &spd)) {
         return set_error(-1, "qwen4_qsa_prep_all_batch_f32: untracked pointer");
     }
+    if (stream_sync_if_h2d_pending(stream, slots_dev) != 0) return -1;
     std::vector<QsaBatchSlotHost> slots;
     std::vector<id<MTLBuffer>> rw_res;
     if (!translate_qsa_slots(slots_dev, b_len, slots, rw_res)) return -1;
@@ -962,6 +963,7 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32(
         !rt.resolve(out_q8, &soq) || !rt.resolve(pos_dev, &spd)) {
         return set_error(-1, "qwen4_qsa_attn_gate_splitk_q8_batch_f32: untracked pointer");
     }
+    if (stream_sync_if_h2d_pending(stream, slots_dev) != 0) return -1;
     std::vector<QsaBatchSlotHost> slots;
     std::vector<id<MTLBuffer>> ro_res;
     if (!translate_qsa_slots(slots_dev, b_len, slots, ro_res)) return -1;
