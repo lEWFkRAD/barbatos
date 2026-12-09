@@ -1,5 +1,7 @@
 use std::env;
-use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "macos"))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
@@ -35,7 +37,9 @@ fn build_metal() {
     println!("cargo:rerun-if-changed={}", metal_src.display());
     println!("cargo:rerun-if-changed={}", metal_shaders.display());
 
-    // 1. Concatenate metal/shaders/*.metal (sorted) into an embedded C++ string constant.
+    // 1. Split metal/shaders/*.metal into two embedded MSL sources matching CUDA Pitfall #7:
+    //    - strict IEEE FP32 (MTLMathModeSafe): 00_common + device/HC/GDN/QSA/DFlash2
+    //    - fast-math (MTLMathModeFast):        00_common + 02_dense_gemv + 03_moe
     let mut shader_files: Vec<PathBuf> = std::fs::read_dir(&metal_shaders)
         .expect("read metal/shaders")
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -43,35 +47,68 @@ fn build_metal() {
         .collect();
     shader_files.sort();
 
-    let mut combined_msl = String::new();
+    let mut strict_msl = String::new();
+    let mut fast_msl = String::new();
     for sf in &shader_files {
         println!("cargo:rerun-if-changed={}", sf.display());
-        combined_msl.push_str("\n// ---- ");
-        combined_msl.push_str(&sf.file_name().unwrap().to_string_lossy());
-        combined_msl.push_str(" ----\n");
-        combined_msl.push_str(&std::fs::read_to_string(sf).expect("read .metal shader"));
-        combined_msl.push('\n');
+        let name = sf.file_name().unwrap().to_string_lossy();
+        let src = std::fs::read_to_string(sf).expect("read .metal shader");
+        let is_common = name.starts_with("00_");
+        let is_fast = matches!(name.as_ref(), "02_dense_gemv.metal" | "03_moe.metal");
+        if is_common || !is_fast {
+            strict_msl.push_str("\n// ---- ");
+            strict_msl.push_str(&name);
+            strict_msl.push_str(" ----\n");
+            strict_msl.push_str(&src);
+            strict_msl.push('\n');
+        }
+        if is_common || is_fast {
+            fast_msl.push_str("\n// ---- ");
+            fast_msl.push_str(&name);
+            fast_msl.push_str(" ----\n");
+            fast_msl.push_str(&src);
+            fast_msl.push('\n');
+        }
     }
 
+    let emit_byte_array = |cpp: &mut String, arr_name: &str, sym_ptr: &str, sym_len: &str, data: &str| {
+        cpp.push_str(&format!("static const unsigned char {arr_name}[] = {{\n"));
+        for (i, b) in data.as_bytes().iter().enumerate() {
+            if i % 24 == 0 {
+                cpp.push_str("  ");
+            }
+            cpp.push_str(&format!("{b},"));
+            if i % 24 == 23 {
+                cpp.push('\n');
+            }
+        }
+        cpp.push_str("  0\n};\n");
+        cpp.push_str(&format!(
+            "extern \"C\" const char* {sym_ptr} = reinterpret_cast<const char*>({arr_name});\n"
+        ));
+        cpp.push_str(&format!(
+            "extern \"C\" const size_t {sym_len} = {};\n",
+            data.len()
+        ));
+    };
+
     let shaders_cpp = out_dir.join("barbatos_metal_shaders.cpp");
-    let mut cpp = String::with_capacity(combined_msl.len() * 5 + 256);
+    let mut cpp = String::with_capacity((strict_msl.len() + fast_msl.len()) * 5 + 512);
     cpp.push_str("#include <cstddef>\nnamespace barbatos_metal {\n");
-    cpp.push_str("static const unsigned char kShaderBytes[] = {\n");
-    for (i, b) in combined_msl.as_bytes().iter().enumerate() {
-        if i % 24 == 0 {
-            cpp.push_str("  ");
-        }
-        cpp.push_str(&format!("{b},"));
-        if i % 24 == 23 {
-            cpp.push('\n');
-        }
-    }
-    cpp.push_str("  0\n};\n");
-    cpp.push_str("extern \"C\" const char* barbatos_metal_shader_source = reinterpret_cast<const char*>(kShaderBytes);\n");
-    cpp.push_str(&format!(
-        "extern \"C\" const size_t barbatos_metal_shader_source_len = {};\n",
-        combined_msl.len()
-    ));
+    emit_byte_array(
+        &mut cpp,
+        "kShaderStrictBytes",
+        "barbatos_metal_shader_strict_source",
+        "barbatos_metal_shader_strict_source_len",
+        &strict_msl,
+    );
+    emit_byte_array(
+        &mut cpp,
+        "kShaderFastBytes",
+        "barbatos_metal_shader_fast_source",
+        "barbatos_metal_shader_fast_source_len",
+        &fast_msl,
+    );
     cpp.push_str("} // namespace barbatos_metal\n");
 
     let should_write_shaders = std::fs::read_to_string(&shaders_cpp)
