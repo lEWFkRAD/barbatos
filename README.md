@@ -146,9 +146,12 @@ The production target remains Blackwell `sm_120a` on the RTX PRO 6000 (96 GiB). 
 
 ---
 
+## Apple Silicon Metal Backend (On Main)
+
+- **macOS Metal backend (`metal/`, profile `apple-m4pro-24g-barbatos-metal-v1`):** Native Metal 3.1 GPU backend for standalone `Qwen4-35B-A3B` (`NVFP4` + `Q8_0` coda + sparse mmap expert slabs), with dual strict-FP32 (`MTLMathModeSafe`) and fast-math (`MTLMathModeFast`) shader libraries, expert-grouped `simdgroup_float8x8` MoE prefill, `64×64` / `8×64` `simdgroup_float8x8` dense GEMM, 8-warp-parallel QSA sparse indexing, and full 12-kernel **Qwen4 DFlash2** speculative drafting support (`19/19` Metal GPU parity tests passing on Apple M4 Pro). The Inkling (Motor A) and legacy dual-motor Metal paths remain stubs in `metal/src/stubs.mm`.
+
 ## In Development (Not on Main)
 
-- **macOS Metal port** (branch `jeff/barbatos-metal-port`): a real Metal GPU backend, built and verified on the Mac mini (Apple Silicon) with 18/18 Metal parity tests at zero max error and an untuned first-build decode baseline of 4.6 tok/s on the Qwen4 standalone path. Not merged to main. The dual-motor and Inkling Metal paths are still stubs.
 - **MTP speculative decoding** (branch `feat/spec-selector-mtp`): a `--spec dflash2|mtp|none` selector with hard pre-load validation, an MTP loader, and an MTP forward. DFlash2 and MTP are alternatives per run, never both. No MTP forward has executed yet, and the production Qwen4 pack has no MTP head (the Looped pack is the test target). Not merged to main.
 
 ---

@@ -199,10 +199,137 @@ int32_t barbatos_moe_forward_overlay(
     int32_t rc = build_expert_gpu_addrs(expert_ptrs, expert_ids, rows * k, stream, gpu_addrs, res);
     if (rc != 0) return rc;
 
+    int32_t n_exp = static_cast<int32_t>(gpu_addrs.size());
+    bool use_grouped_mma = (scratch_q8_1 != nullptr)
+                        && (rows >= 32)
+                        && (n_exp <= 512)
+                        && ((n_ff & 31) == 0)
+                        && ((n_embd & 31) == 0);
+
+    size_t req_h_bytes = static_cast<size_t>(rows) * static_cast<size_t>(k) * static_cast<size_t>(n_ff) * sizeof(float);
+    BufferSlice sh_use = sh;
+    if (sh_use.remaining < req_h_bytes) {
+        BufferSlice saux;
+        if (scratch_q8_1 != nullptr && rt.resolve(scratch_q8_1, &saux) && saux.remaining >= req_h_bytes) {
+            sh_use = saux;
+        } else {
+            return set_error(-1, "moe_forward_overlay: scratch_gu (%zu B) too small for %zu B",
+                             sh_use.remaining, req_h_bytes);
+        }
+    }
+
+    if (use_grouped_mma) {
+        int32_t total_pairs = rows * k;
+        int32_t m_tile = 32;
+        size_t ind1_off = 0;
+        size_t ind2_off = 16;
+        size_t pairs_off = 32;
+        size_t pairs_bytes = ((static_cast<size_t>(total_pairs) * sizeof(int32_t) + 15) & ~size_t(15));
+        size_t tiles_off = pairs_off + pairs_bytes;
+        size_t max_tiles = static_cast<size_t>(total_pairs + n_exp);
+        size_t ws_bytes = tiles_off + max_tiles * 16;
+
+        id<MTLBuffer> ws_buf = rt.ensure_moe_workspace(ws_bytes);
+        if (ws_buf == nil) return -1;
+
+        BufferSlice s_ind1{ws_buf, static_cast<NSUInteger>(ind1_off), 0, 16};
+        BufferSlice s_ind2{ws_buf, static_cast<NSUInteger>(ind2_off), 0, 16};
+        BufferSlice s_pairs{ws_buf, static_cast<NSUInteger>(pairs_off), 0, pairs_bytes};
+        BufferSlice s_tiles{ws_buf, static_cast<NSUInteger>(tiles_off), 0, max_tiles * 16};
+
+        uint32_t gx1 = static_cast<uint32_t>((n_ff + 31) / 32);
+        uint32_t gx2 = static_cast<uint32_t>((n_embd + 31) / 32);
+
+        rc = dispatch_kernel(
+            stream,
+            "moe_group_experts_kernel",
+            MTLSizeMake(1, 1, 1),
+            MTLSizeMake(256, 1, 1),
+            {
+                MetalArg::buffer(0, si),
+                MetalArg::buffer(1, s_ind1),
+                MetalArg::buffer(2, s_ind2),
+                MetalArg::buffer(3, s_pairs),
+                MetalArg::buffer(4, s_tiles),
+                MetalArg::value(5, total_pairs),
+                MetalArg::value(6, n_exp),
+                MetalArg::value(7, m_tile),
+                MetalArg::value(8, gx1),
+                MetalArg::value(9, gx2),
+            }
+        );
+        if (rc != 0) return rc;
+
+        uint32_t out_elems = static_cast<uint32_t>(rows) * static_cast<uint32_t>(n_embd);
+        uint32_t zero_groups = (out_elems + 1023u) / 1024u;
+        rc = dispatch_kernel(
+            stream,
+            "moe_zero_f32_kernel",
+            MTLSizeMake(zero_groups, 1, 1),
+            MTLSizeMake(256, 1, 1),
+            {
+                MetalArg::buffer(0, so),
+                MetalArg::value(1, out_elems),
+            }
+        );
+        if (rc != 0) return rc;
+
+        const char* k1 = (quant_type == 40)
+            ? "moe_gate_up_swiglu_nvfp4_grouped_mma_kernel"
+            : "moe_gate_up_swiglu_q8_0_grouped_mma_kernel";
+        const char* k2 = (quant_type == 40)
+            ? "moe_down_sum_nvfp4_grouped_mma_kernel"
+            : "moe_down_sum_q8_0_grouped_mma_kernel";
+
+        rc = dispatch_kernel_indirect(
+            stream,
+            k1,
+            ws_buf,
+            static_cast<NSUInteger>(ind1_off),
+            MTLSizeMake(128, 1, 1),
+            {
+                MetalArg::buffer(0, sx),
+                MetalArg::buffer(1, s_pairs),
+                MetalArg::buffer(2, s_tiles),
+                bytes_vec_arg(3, gpu_addrs),
+                MetalArg::buffer(4, sh_use),
+                MetalArg::value(5, n_embd),
+                MetalArg::value(6, n_ff),
+                MetalArg::value(7, k),
+                MetalArg::value(8, gate_softcap),
+                MetalArg::value(9, up_softcap),
+            },
+            res
+        );
+        if (rc != 0) return rc;
+
+        return dispatch_kernel_indirect(
+            stream,
+            k2,
+            ws_buf,
+            static_cast<NSUInteger>(ind2_off),
+            MTLSizeMake(128, 1, 1),
+            {
+                MetalArg::buffer(0, sh_use),
+                MetalArg::buffer(1, sw),
+                MetalArg::buffer(2, s_pairs),
+                MetalArg::buffer(3, s_tiles),
+                bytes_vec_arg(4, gpu_addrs),
+                MetalArg::buffer(5, so),
+                MetalArg::value(6, n_embd),
+                MetalArg::value(7, n_ff),
+                MetalArg::value(8, k),
+            },
+            res
+        );
+    }
+
     const char* k1 = (quant_type == 40) ? "moe_gate_up_swiglu_nvfp4_kernel" : "moe_gate_up_swiglu_q8_0_kernel";
     const char* k2 = (quant_type == 40) ? "moe_down_sum_nvfp4_kernel" : "moe_down_sum_q8_0_kernel";
 
-    NSUInteger gx1 = static_cast<NSUInteger>((n_ff + 3) / 4);
+    NSUInteger gx1 = (quant_type == 40)
+        ? static_cast<NSUInteger>((n_ff + 7) / 8)
+        : static_cast<NSUInteger>((n_ff + 3) / 4);
     NSUInteger gy1 = static_cast<NSUInteger>(rows) * static_cast<NSUInteger>(k);
     rc = dispatch_kernel(
         stream,
@@ -213,7 +340,7 @@ int32_t barbatos_moe_forward_overlay(
             MetalArg::buffer(0, sx),
             MetalArg::buffer(1, si),
             bytes_vec_arg(2, gpu_addrs),
-            MetalArg::buffer(3, sh),
+            MetalArg::buffer(3, sh_use),
             MetalArg::value(4, n_embd),
             MetalArg::value(5, n_ff),
             MetalArg::value(6, k),
@@ -224,14 +351,16 @@ int32_t barbatos_moe_forward_overlay(
     );
     if (rc != 0) return rc;
 
-    NSUInteger gx2 = static_cast<NSUInteger>((n_embd + 3) / 4);
+    NSUInteger gx2 = (quant_type == 40)
+        ? static_cast<NSUInteger>((n_embd + 15) / 16)
+        : static_cast<NSUInteger>((n_embd + 3) / 4);
     return dispatch_kernel(
         stream,
         k2,
         MTLSizeMake(gx2, static_cast<NSUInteger>(rows), 1),
         MTLSizeMake(128, 1, 1),
         {
-            MetalArg::buffer(0, sh),
+            MetalArg::buffer(0, sh_use),
             MetalArg::buffer(1, si),
             MetalArg::buffer(2, sw),
             bytes_vec_arg(3, gpu_addrs),
