@@ -11,6 +11,125 @@ use anyhow::{anyhow, Context, Result};
 use barbatos_cuda_sys::{CudaStream, DeviceBuf};
 use barbatos_loader::{BasaltContainer, ModelPack, Qwen4ModelGeometry};
 
+/// MOD-83 Wave 2: loader-side consumption of the hardware-profile expert budget
+/// (`runtime_config.moe_expert_budget_gib` -> `BARBATOS_MOE_EXPERT_BUDGET_GIB`).
+#[derive(Debug, Clone)]
+pub struct ExpertResidencyPlan {
+    /// Byte budget from the env var (`None` = unbounded).
+    pub budget_bytes: Option<u64>,
+    /// Total routed-expert bytes if every layer were fully resident.
+    pub total_expert_bytes: u64,
+    /// Resident expert count per layer, in layer order.
+    pub resident_experts_per_layer: Vec<usize>,
+    /// True iff every layer is fully resident.
+    pub full_residency: bool,
+}
+
+const GIB: f64 = 1_073_741_824.0;
+
+/// Pure, unit-testable residency plan. `layers` is `[(n_expert, blob_bytes), ...]`
+/// in layer order. With `budget_bytes = None` every layer is fully resident; with
+/// `Some(b)` each layer gets `min(n_expert, remaining / blob_bytes)` experts in order.
+/// A budget too small to hold even one expert of a layer is an impossible
+/// configuration and returns `Err` (not a partial plan).
+pub fn expert_residency_plan(
+    budget_bytes: Option<u64>,
+    layers: &[(usize, usize)],
+) -> Result<ExpertResidencyPlan> {
+    let total_expert_bytes: u64 = layers
+        .iter()
+        .map(|&(n_expert, blob_bytes)| (n_expert as u64) * (blob_bytes as u64))
+        .sum();
+    let mut resident_experts_per_layer = Vec::with_capacity(layers.len());
+    let mut full_residency = true;
+    match budget_bytes {
+        None => {
+            resident_experts_per_layer.extend(layers.iter().map(|&(n, _)| n));
+        }
+        Some(budget) => {
+            let mut remaining = budget;
+            for (layer_idx, &(n_expert, blob_bytes)) in layers.iter().enumerate() {
+                let blob_bytes = blob_bytes as u64;
+                // Integer division: only whole experts fit in the remaining budget.
+                let affordable = remaining
+                    .checked_div(blob_bytes)
+                    .map(|n| n as usize)
+                    .unwrap_or(n_expert);
+                let resident = n_expert.min(affordable);
+                if resident == 0 {
+                    anyhow::bail!(
+                        "expert budget {budget} B ({:.2} GiB) is too small for layer {layer_idx}: \
+                         one expert needs {blob_bytes} B but only {remaining} B remain \
+                         (a budget that can't hold even one expert of a layer is an impossible configuration)",
+                        budget as f64 / GIB
+                    );
+                }
+                remaining -= (resident as u64) * blob_bytes;
+                if resident < n_expert {
+                    full_residency = false;
+                }
+                resident_experts_per_layer.push(resident);
+            }
+        }
+    }
+    Ok(ExpertResidencyPlan {
+        budget_bytes,
+        total_expert_bytes,
+        resident_experts_per_layer,
+        full_residency,
+    })
+}
+
+/// MOD-83 Wave 3: pure residency lookup against an [`ExpertResidencyPlan`]. Returns
+/// `true` iff `expert` lies in the resident prefix of `layer` (experts `0..resident`
+/// are resident, in order). An out-of-range `layer` returns `false` rather than panicking.
+pub fn expert_is_resident(plan: &ExpertResidencyPlan, layer: usize, expert: usize) -> bool {
+    plan.resident_experts_per_layer
+        .get(layer)
+        .is_some_and(|&resident| expert < resident)
+}
+
+/// MOD-83 Wave 3: pure pointer-table construction for the executor residency layout.
+/// The device blob holds ONLY the resident prefix of a layer's experts (in order), and
+/// the host staging buffer holds ONLY the non-resident suffix (in order), so expert
+/// `e < resident` maps to `device_base + e * blob_bytes` and expert `e >= resident`
+/// maps to `host_base + (e - resident) * blob_bytes`. Full residency (`resident ==
+/// n_expert`) degenerates to the legacy table `(0..n_expert).map(|e| device_base + e * blob_bytes)`.
+pub fn build_expert_pointer_table(
+    resident: usize,
+    n_expert: usize,
+    blob_bytes: usize,
+    device_base: u64,
+    host_base: u64,
+) -> Vec<u64> {
+    (0..n_expert)
+        .map(|e| {
+            if e < resident {
+                device_base + (e as u64) * (blob_bytes as u64)
+            } else {
+                host_base + ((e - resident) as u64) * (blob_bytes as u64)
+            }
+        })
+        .collect()
+}
+
+/// Parse `BARBATOS_MOE_EXPERT_BUDGET_GIB` (GiB, f64) into a byte budget.
+/// Mirrors the warn-and-ignore discipline of `BARBATOS_MOE_M_TILE` in qwen4_executor.rs:
+/// unset -> `None`; invalid or non-positive -> warn on stderr and `None` (unbounded).
+fn expert_budget_bytes_from_env() -> Option<u64> {
+    let raw = std::env::var("BARBATOS_MOE_EXPERT_BUDGET_GIB").ok()?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    match raw.trim().parse::<f64>() {
+        Ok(gib) if gib.is_finite() && gib > 0.0 => Some((gib * GIB) as u64),
+        _ => {
+            eprintln!("[qwen4] ignoring invalid BARBATOS_MOE_EXPERT_BUDGET_GIB={raw}");
+            None
+        }
+    }
+}
+
 pub struct Qwen4HcWeights {
     pub norm: DeviceBuf,                // F32 [4 * H] (+1 folded)
     pub down: Option<DeviceBuf>,        // BF16 [hc_lowrank, 4 * H] (when BARBATOS_QWEN4_BF16_HC=1)
@@ -77,6 +196,10 @@ pub struct Qwen4LayerWeights {
     pub experts_quant_type: i32,       // 40 = NVFP4, 8 = Q8_0
     pub experts_blob: DeviceBuf,       // contiguous [n_expert * blob_bytes]
     pub expert_ptrs: DeviceBuf,        // [n_expert] u64 device pointers
+    /// Wave 3: pinned host copy of the NON-resident expert suffix when a budget makes
+    /// this layer partially resident; None = fully device-resident (legacy). Device
+    /// kernels reach it via the expert_ptrs table (UVA zero-copy pinned memory).
+    pub experts_host_staging: Option<barbatos_cuda_sys::PinnedBuf>,
 }
 
 pub struct Qwen4Weights {
@@ -92,6 +215,18 @@ pub struct Qwen4Weights {
     /// Host copy of immutable base GPU pointers `[n_layers][n_expert]` for live `BARBRSI2` overlays.
     pub base_expert_ptrs: Vec<Vec<u64>>,
     pub total_vram_bytes: usize,
+    /// MOD-83 Wave 2: loader-computed expert residency plan consumed from
+    /// `BARBATOS_MOE_EXPERT_BUDGET_GIB` (hardware profile `moe_expert_budget_gib`).
+    /// Wave 3: the loader now honors the plan -- partial layers keep only their
+    /// resident expert prefix on device and stage the non-resident suffix in pinned
+    /// host memory ([`Qwen4LayerWeights::experts_host_staging`]), reached by the
+    /// executor exclusively through the per-layer expert_ptrs table.
+    pub expert_residency: ExpertResidencyPlan,
+    /// Vision tower (Qwen3-VL ViT + merger, Phase 2), uploaded when the
+    /// pack enumerates a `vision/mmproj` section (Phase 1 loader
+    /// support). `None` for text-only packs, whose load behavior is
+    /// unchanged.
+    pub vision: Option<crate::qwen4::vision::Qwen4VisionTower>,
 }
 
 #[inline]
@@ -374,6 +509,34 @@ impl Qwen4Weights {
         )?;
         vram += b_ohc;
 
+        // MOD-83 Wave 2: expert-budget residency plan, computed BEFORE any big allocation.
+        // Cheap metadata pre-pass over the pack spec (`expert_layer` reads the pre-parsed
+        // experts vector only -- no tensor data is loaded twice here).
+        let layer_specs: Vec<(usize, usize)> = (0..g.n_layers)
+            .map(|l| {
+                let espec = pack
+                    .expert_layer(l)
+                    .ok_or_else(|| anyhow!("missing expert_layer {l}"))?;
+                Ok((g.n_expert, espec.blob_bytes as usize))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let expert_residency = expert_residency_plan(expert_budget_bytes_from_env(), &layer_specs)?;
+        eprintln!(
+            "[qwen4] moe expert budget={} total_expert_gib={:.2} residency={} first_layer_resident={} last_layer_resident={}",
+            match expert_residency.budget_bytes {
+                Some(b) => format!("{:.2} GiB", b as f64 / GIB),
+                None => "unbounded".to_string(),
+            },
+            expert_residency.total_expert_bytes as f64 / GIB,
+            if expert_residency.full_residency {
+                "full"
+            } else {
+                "partial"
+            },
+            expert_residency.resident_experts_per_layer.first().copied().unwrap_or(0),
+            expert_residency.resident_experts_per_layer.last().copied().unwrap_or(0),
+        );
+
         let mut layers = Vec::with_capacity(g.n_layers);
         let mut base_expert_ptrs = Vec::with_capacity(g.n_layers);
         for l in 0..g.n_layers {
@@ -558,41 +721,87 @@ impl Qwen4Weights {
             }
             let blob_bytes = espec.blob_bytes as usize;
             let layer_exp_bytes = g.n_expert * blob_bytes;
-            let disable_mmap = std::env::var("BARBATOS_DISABLE_MMAP_EXPERTS")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
-            let experts_blob = if !disable_mmap {
-                if let Some(mapped) = DeviceBuf::map_expert_slab_readonly(
-                    pack.file(),
-                    espec.file_offset,
+            // MOD-83 Wave 3: honor the expert residency plan. Partially resident layers
+            // keep ONLY the resident expert prefix on device; the non-resident suffix is
+            // staged in pinned host memory (reached via the expert_ptrs table, UVA zero-copy).
+            let resident = expert_residency.resident_experts_per_layer[l];
+            let partial = expert_residency.budget_bytes.is_some() && resident < g.n_expert;
+            let (experts_blob, experts_host_staging) = if partial {
+                // (a) Device blob: read the resident prefix bytes from the pack. The plan
+                // guarantees resident >= 1 when a budget is set, so this is never zero-sized.
+                let resident_bytes = resident * blob_bytes;
+                let mut host_vec = vec![0u8; resident_bytes];
+                pack.read_exact_at(espec.file_offset, &mut host_vec)?;
+                let mut buf = DeviceBuf::alloc(resident_bytes)?;
+                buf.copy_from_host_async(&host_vec, stream)?;
+                // (b) Host staging: pinned copy of the non-resident suffix.
+                let staging_bytes = (g.n_expert - resident) * blob_bytes;
+                let mut staging = barbatos_cuda_sys::PinnedBuf::alloc(staging_bytes)?;
+                pack.read_exact_at(
+                    espec.file_offset + (resident_bytes as u64),
+                    staging.as_mut_slice(),
+                )?;
+                eprintln!(
+                    "[qwen4] layer {l} partial residency: {resident}/{} experts device-resident ({:.2} GiB), {} on pinned host staging",
                     g.n_expert,
-                    blob_bytes,
-                )? {
-                    mapped
-                } else if let Some(mapped) =
-                    DeviceBuf::map_file_readonly(pack.file(), espec.file_offset, layer_exp_bytes)?
-                {
-                    mapped
+                    resident_bytes as f64 / GIB,
+                    g.n_expert - resident,
+                );
+                (buf, Some(staging))
+            } else {
+                // Legacy fully-resident path: behavior preserved byte-for-byte.
+                let disable_mmap = std::env::var("BARBATOS_DISABLE_MMAP_EXPERTS")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                let experts_blob = if !disable_mmap {
+                    if let Some(mapped) = DeviceBuf::map_expert_slab_readonly(
+                        pack.file(),
+                        espec.file_offset,
+                        g.n_expert,
+                        blob_bytes,
+                    )? {
+                        mapped
+                    } else if let Some(mapped) =
+                        DeviceBuf::map_file_readonly(pack.file(), espec.file_offset, layer_exp_bytes)?
+                    {
+                        mapped
+                    } else {
+                        let mut host_exp = vec![0u8; layer_exp_bytes];
+                        pack.read_exact_at(espec.file_offset, &mut host_exp)?;
+                        let mut buf = DeviceBuf::alloc(layer_exp_bytes)?;
+                        buf.copy_from_host_async(&host_exp, stream)?;
+                        buf
+                    }
                 } else {
                     let mut host_exp = vec![0u8; layer_exp_bytes];
                     pack.read_exact_at(espec.file_offset, &mut host_exp)?;
                     let mut buf = DeviceBuf::alloc(layer_exp_bytes)?;
                     buf.copy_from_host_async(&host_exp, stream)?;
                     buf
-                }
-            } else {
-                let mut host_exp = vec![0u8; layer_exp_bytes];
-                pack.read_exact_at(espec.file_offset, &mut host_exp)?;
-                let mut buf = DeviceBuf::alloc(layer_exp_bytes)?;
-                buf.copy_from_host_async(&host_exp, stream)?;
-                buf
+                };
+                (experts_blob, None)
             };
 
-            let base_ptr = experts_blob.as_ptr() as u64;
-            let mut ptrs_host = Vec::with_capacity(g.n_expert);
-            for e in 0..g.n_expert {
-                ptrs_host.push(base_ptr + (e * blob_bytes) as u64);
-            }
+            // (c/d) Pointer table: resident prefix -> device blob offsets, non-resident
+            // suffix -> pinned host staging offsets. Full residency degenerates to the
+            // legacy base+e*blob table.
+            let ptrs_host = match experts_host_staging.as_ref() {
+                Some(staging) => build_expert_pointer_table(
+                    resident,
+                    g.n_expert,
+                    blob_bytes,
+                    experts_blob.as_ptr() as u64,
+                    staging.as_slice().as_ptr() as u64,
+                ),
+                None => {
+                    let base_ptr = experts_blob.as_ptr() as u64;
+                    let mut ptrs_host = Vec::with_capacity(g.n_expert);
+                    for e in 0..g.n_expert {
+                        ptrs_host.push(base_ptr + (e * blob_bytes) as u64);
+                    }
+                    ptrs_host
+                }
+            };
             let ptrs_bytes: &[u8] = unsafe {
                 std::slice::from_raw_parts(
                     ptrs_host.as_ptr() as *const u8,
@@ -602,7 +811,13 @@ impl Qwen4Weights {
             let mut expert_ptrs = DeviceBuf::alloc(ptrs_bytes.len())?;
             expert_ptrs.copy_from_host_async(ptrs_bytes, stream)?;
             stream.sync()?;
-            vram += layer_exp_bytes + ptrs_bytes.len();
+            if partial {
+                // (e) Only the device-resident prefix counts against VRAM; the pinned
+                // host staging suffix does not.
+                vram += resident * blob_bytes + ptrs_bytes.len();
+            } else {
+                vram += layer_exp_bytes + ptrs_bytes.len();
+            }
             base_expert_ptrs.push(ptrs_host);
 
             layers.push(Qwen4LayerWeights {
@@ -619,8 +834,25 @@ impl Qwen4Weights {
                 experts_quant_type: espec.gu_type,
                 experts_blob,
                 expert_ptrs,
+                experts_host_staging,
             });
         }
+
+        // Phase 6: upload the vision tower when the pack enumerates
+        // one. A pack whose loader derived a tower spec but whose
+        // tensors fail to upload fails the whole load loudly: silently
+        // dropping the tower would degrade image turns later.
+        let vision = match pack.vision_tower() {
+            Some(spec) => {
+                let vcfg = crate::qwen4::vision::Qwen4VisionConfig::from_spec(spec)
+                    .context("deriving Qwen4 vision config")?;
+                let vw = crate::qwen4::vision::Qwen4VisionWeights::load(&pack, &vcfg, stream)
+                    .context("uploading Qwen4 vision tower")?;
+                vram += vw.total_bytes;
+                Some(crate::qwen4::vision::Qwen4VisionTower::new(vcfg, vw)?)
+            }
+            None => None,
+        };
 
         Ok(Self {
             pack,
@@ -632,6 +864,8 @@ impl Qwen4Weights {
             layers,
             base_expert_ptrs,
             total_vram_bytes: vram,
+            expert_residency,
+            vision,
         })
     }
 }
@@ -677,4 +911,143 @@ pub(crate) fn load_hc_weights(
         },
         b1 + b23 + b4,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_expert_pointer_table, expert_is_resident, expert_residency_plan,
+        ExpertResidencyPlan,
+    };
+
+    #[test]
+    fn no_budget_means_full_residency() {
+        let layers = [(128usize, 4_478_992usize); 3];
+        let plan = expert_residency_plan(None, &layers).expect("no-budget plan must succeed");
+        assert_eq!(plan.budget_bytes, None);
+        assert_eq!(plan.total_expert_bytes, 3 * 128 * 4_478_992);
+        assert_eq!(plan.resident_experts_per_layer, vec![128, 128, 128]);
+        assert!(plan.full_residency);
+    }
+
+    #[test]
+    fn exact_total_budget_is_full_residency() {
+        let layers = [(128usize, 4_478_992usize), (128, 8_460_288)];
+        let total: u64 = 128u64 * 4_478_992 + 128u64 * 8_460_288;
+        let plan = expert_residency_plan(Some(total), &layers).expect("exact budget must succeed");
+        assert_eq!(plan.budget_bytes, Some(total));
+        assert_eq!(plan.total_expert_bytes, total);
+        assert_eq!(plan.resident_experts_per_layer, vec![128, 128]);
+        assert!(plan.full_residency);
+    }
+
+    #[test]
+    fn partial_budget_truncates_last_layer() {
+        let layers = [(128usize, 100usize), (128, 100)];
+        let budget = 150u64 * 100;
+        let plan =
+            expert_residency_plan(Some(budget), &layers).expect("budget covers >=1 expert/layer");
+        assert_eq!(plan.total_expert_bytes, 2 * 128 * 100);
+        // layer0: min(128, 150) = 128 -> remaining 2200; layer1: 2200/100 = 22.
+        assert_eq!(plan.resident_experts_per_layer, vec![128, 22]);
+        assert!(!plan.full_residency);
+    }
+
+    #[test]
+    fn mixed_blob_sizes_partial_budget() {
+        let layers = [(128usize, 4_478_992usize), (128, 8_460_288)];
+        let budget = 128u64 * 4_478_992 + 10u64 * 8_460_288;
+        let plan = expert_residency_plan(Some(budget), &layers).expect("mixed budget must succeed");
+        assert_eq!(
+            plan.total_expert_bytes,
+            128u64 * 4_478_992 + 128u64 * 8_460_288
+        );
+        assert_eq!(plan.resident_experts_per_layer, vec![128, 10]);
+        assert!(!plan.full_residency);
+    }
+
+    #[test]
+    fn degenerate_budget_below_one_blob_errors() {
+        let layers = [(128usize, 100usize)];
+        let err =
+            expert_residency_plan(Some(50), &layers).expect_err("budget < one blob must fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("layer 0"), "error must name the layer: {msg}");
+        assert!(
+            msg.contains("100"),
+            "error must name per-expert blob bytes: {msg}"
+        );
+    }
+
+    #[test]
+    fn budget_covering_first_layer_but_not_a_second_errors() {
+        let layers = [(128usize, 100usize), (128, 100)];
+        // Covers all of layer 0 (12800 B) plus 50 B -- not enough for one expert of layer 1.
+        let err = expert_residency_plan(Some(128u64 * 100 + 50), &layers)
+            .expect_err("impartial second layer must fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("layer 1"), "error must name layer 1: {msg}");
+    }
+
+    #[test]
+    fn plan_struct_is_debug_and_clone() {
+        let plan = ExpertResidencyPlan {
+            budget_bytes: Some(1),
+            total_expert_bytes: 2,
+            resident_experts_per_layer: vec![1],
+            full_residency: false,
+        };
+        let cloned = plan.clone();
+        assert_eq!(format!("{cloned:?}"), format!("{plan:?}"));
+        assert_eq!(cloned.budget_bytes, Some(1));
+    }
+
+    #[test]
+    fn pointer_table_maps_resident_prefix_to_device_and_suffix_to_host() {
+        // MOD-83 Wave 3: small numbers -- resident=2, n=4, blob=100, device_base=1000, host_base=5000.
+        let table = build_expert_pointer_table(2, 4, 100, 1000, 5000);
+        assert_eq!(table, vec![1000, 1100, 5000, 5100]);
+    }
+
+    #[test]
+    fn full_residency_pointer_table_equals_legacy_layout() {
+        // Production-safety property: with no budget cut (resident == n_expert) the new
+        // table must equal the legacy single-blob table (0..n).map(|e| base + e*blob).
+        let n = 7usize;
+        let blob = 4_478_992usize;
+        let base = 0x7f00_0000_0000u64;
+        let table = build_expert_pointer_table(n, n, blob, base, 12345);
+        let legacy: Vec<u64> = (0..n).map(|e| base + (e as u64) * (blob as u64)).collect();
+        assert_eq!(table, legacy);
+    }
+
+    #[test]
+    fn zero_resident_experts_puts_every_entry_on_host() {
+        let table = build_expert_pointer_table(0, 3, 256, 1000, 5000);
+        assert_eq!(table, vec![5000, 5256, 5512]);
+    }
+
+    #[test]
+    fn expert_is_resident_boundary_and_per_layer_difference() {
+        // Budget 300 B over two 2-expert/100-B layers: layer0 gets 2 resident, layer1 gets 1.
+        let layers = [(2usize, 100usize), (2, 100)];
+        let plan = expert_residency_plan(Some(300), &layers).expect("budget must succeed");
+        assert_eq!(plan.resident_experts_per_layer, vec![2, 1]);
+        // Boundary at the resident count: expert < resident is true, expert == resident is false.
+        assert!(expert_is_resident(&plan, 0, 0));
+        assert!(expert_is_resident(&plan, 0, 1));
+        assert!(!expert_is_resident(&plan, 0, 2));
+        // Per-layer difference: layer1 has only one resident expert.
+        assert!(expert_is_resident(&plan, 1, 0));
+        assert!(!expert_is_resident(&plan, 1, 1));
+        // Out-of-range layer index returns false rather than panicking.
+        assert!(!expert_is_resident(&plan, 2, 0));
+        assert!(!expert_is_resident(&plan, usize::MAX, 0));
+    }
+
+    #[test]
+    fn degenerate_inputs_do_not_panic() {
+        assert!(build_expert_pointer_table(0, 0, 100, 1000, 5000).is_empty());
+        assert!(build_expert_pointer_table(2, 0, 100, 1000, 5000).is_empty());
+    }
 }

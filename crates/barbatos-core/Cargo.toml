@@ -10,6 +10,7 @@ barbatos-kv = { path = "../barbatos-kv" }
 barbatos-loader = { path = "../barbatos-loader" }
 barbatos-rsi = { path = "../barbatos-rsi" }
 barbatos-tir = { path = "../barbatos-tir" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

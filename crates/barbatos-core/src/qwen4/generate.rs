@@ -10,10 +10,110 @@ use crate::dual_motor::MotorId;
 use super::loop_guard::{decode_utf8_incremental, Qwen4GuardAction, Qwen4LoopGuard};
 use super::runtime::Qwen4PeerRuntime;
 use super::tir_runner::{
-    parse_qwen4_tool_call, qwen4_tier0_tool_schemas, qwen4_tier1_kernel_tool_schemas,
-    qwen4_tool_batch_prompt_suffix, Qwen4TirOptions,
+    parse_qwen4_tool_call, qwen4_fork_think_enabled, qwen4_tier0_tool_schemas,
+    qwen4_tier1_kernel_tool_schemas, qwen4_tool_batch_prompt_suffix, Qwen4TirOptions,
 };
+use super::vision_preprocess::Qwen4ImagePreprocessor;
+use super::vision_splice::{validate_vision_splice, Qwen4VisionEmbeddings, VisionChunkCursor};
 use super::{Qwen4SamplingParams, Qwen4SlotStateGpu, TopKLogitSummary};
+
+/// Single alternative token entry inside OpenAI-compatible `logprobs.content[i].top_logprobs`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Qwen4TopLogprob {
+    pub token: String,
+    pub logprob: f64,
+    pub bytes: Vec<u8>,
+}
+
+/// OpenAI-compatible per-token logprob entry (`choices[0].logprobs.content[i]`),
+/// enriched with Barbatos full-vocab Shannon entropy and top-2 probability margin.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Qwen4TokenLogprob {
+    pub token: String,
+    pub logprob: f64,
+    pub bytes: Vec<u8>,
+    pub top_logprobs: Vec<Qwen4TopLogprob>,
+    pub entropy: f32,
+    pub margin: f32,
+}
+
+fn prob_to_logprob(prob: f32) -> f64 {
+    let p = if prob.is_finite() {
+        (prob as f64).clamp(1e-30, 1.0)
+    } else {
+        1e-30
+    };
+    p.ln()
+}
+
+pub(crate) fn build_qwen4_token_logprob<F>(
+    token_bytes_fn: F,
+    chosen_id: u32,
+    summary: &TopKLogitSummary,
+    top_logprobs_limit: usize,
+) -> Qwen4TokenLogprob
+where
+    F: Fn(u32) -> Vec<u8>,
+{
+    let chosen_bytes = token_bytes_fn(chosen_id);
+    let chosen_token = String::from_utf8_lossy(&chosen_bytes).into_owned();
+    let mut chosen_prob: Option<f32> = None;
+    let mut sum_topk: f64 = 0.0;
+    let mut min_topk: f64 = 1.0;
+    let mut top_logprobs = Vec::with_capacity(top_logprobs_limit.min(summary.token_ids.len()));
+
+    for (idx, (&tid, &prob)) in summary
+        .token_ids
+        .iter()
+        .zip(summary.probs.iter())
+        .enumerate()
+    {
+        if tid == chosen_id && chosen_prob.is_none() {
+            chosen_prob = Some(prob);
+        }
+        if prob.is_finite() && prob >= 0.0 {
+            let pf = prob as f64;
+            sum_topk += pf;
+            if pf < min_topk {
+                min_topk = pf;
+            }
+        }
+        if idx < top_logprobs_limit {
+            let b = token_bytes_fn(tid);
+            let t = String::from_utf8_lossy(&b).into_owned();
+            top_logprobs.push(Qwen4TopLogprob {
+                token: t,
+                logprob: prob_to_logprob(prob),
+                bytes: b,
+            });
+        }
+    }
+
+    let chosen_logprob = match chosen_prob {
+        Some(p) => prob_to_logprob(p),
+        None => {
+            let tail_mass = (1.0 - sum_topk).clamp(1e-30, min_topk.max(1e-30));
+            tail_mass.ln()
+        }
+    };
+
+    Qwen4TokenLogprob {
+        token: chosen_token,
+        logprob: chosen_logprob,
+        bytes: chosen_bytes,
+        top_logprobs,
+        entropy: if summary.entropy.is_finite() {
+            summary.entropy
+        } else {
+            0.0
+        },
+        margin: if summary.margin.is_finite() {
+            summary.margin
+        } else {
+            0.0
+        },
+    }
+}
 
 const QWEN4_MAX_TOOL_CALL_BUF_BYTES: usize = 65_536;
 
@@ -61,6 +161,10 @@ struct PreparedTurn<'a> {
     parent_slot_idx: usize,
     slot: parking_lot::MutexGuard<'a, Qwen4SlotStateGpu>,
     prompt_ids: Vec<u32>,
+    /// Post-merger vision embeddings for this turn's images, spliced
+    /// into the prefill at the `image_pad` positions (Phase 6). `None`
+    /// for text-only turns, whose prefill path is unchanged.
+    vision: Option<Qwen4VisionEmbeddings>,
     thinking_disabled: bool,
     parse_tool_calls: bool,
     any_tir_enabled: bool,
@@ -75,6 +179,8 @@ struct PreparedTurn<'a> {
     reasoning_budget_tokens: Option<usize>,
     stop_sequences: Vec<String>,
     is_background: bool,
+    logprobs: bool,
+    top_logprobs: usize,
 }
 
 enum PrefillOutcome {
@@ -85,6 +191,7 @@ enum PrefillOutcome {
     },
     Ready {
         next_tok: u32,
+        first_topk: Option<TopKLogitSummary>,
         active_passes: usize,
         cached_prompt_tokens: usize,
         loop_mode: String,
@@ -171,6 +278,7 @@ impl Qwen4PeerRuntime {
             None,
             on_delta,
             on_tool_call,
+            |_| {},
             || false,
         )
     }
@@ -203,6 +311,7 @@ impl Qwen4PeerRuntime {
             None,
             on_delta,
             on_tool_call,
+            |_| {},
             || false,
         )
     }
@@ -238,6 +347,7 @@ impl Qwen4PeerRuntime {
             None,
             on_delta,
             on_tool_call,
+            |_| {},
             is_cancelled,
         )
     }
@@ -274,10 +384,51 @@ impl Qwen4PeerRuntime {
             None,
             on_delta,
             on_tool_call,
+            |_| {},
             is_cancelled,
         )
     }
 
+    /// Streaming chat generation with full TIR, GPU sampling, OpenAI-compatible per-token logprobs,
+    /// and cooperative client-disconnect cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_chat_with_tools_tir_sampled_logprobs_cancellable_sync<F, G, L, C>(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+        max_tokens: usize,
+        reasoning_effort: &str,
+        passes_override: Option<usize>,
+        sampling: Qwen4SamplingParams,
+        tir_opts: Qwen4TirOptions,
+        on_delta: F,
+        on_tool_call: G,
+        on_logprob: L,
+        is_cancelled: C,
+    ) -> Result<(usize, f64, usize, usize, usize, usize, String, bool)>
+    where
+        F: FnMut(&str, bool),
+        G: FnMut(String, serde_json::Value),
+        L: FnMut(Qwen4TokenLogprob),
+        C: Fn() -> bool,
+    {
+        self.generate_chat_with_tools_inner(
+            messages,
+            tools,
+            max_tokens,
+            reasoning_effort,
+            passes_override,
+            sampling,
+            tir_opts,
+            None,
+            on_delta,
+            on_tool_call,
+            on_logprob,
+            is_cancelled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn prefill_segment_yielding<C>(
         &self,
         slot: &mut Qwen4SlotStateGpu,
@@ -286,6 +437,7 @@ impl Qwen4PeerRuntime {
         capture_tail_df2: bool,
         overlay: Option<&Arc<barbatos_rsi::DynamicOverlayHandle>>,
         is_background: bool,
+        mut vision_cursor: Option<&mut VisionChunkCursor>,
         is_cancelled: &C,
     ) -> Result<bool>
     where
@@ -325,13 +477,24 @@ impl Qwen4PeerRuntime {
                 if let Some(p) = passes_override {
                     exec.loop_cfg.passes = p.clamp(1, self.max_passes);
                 }
-                let res = exec.forward_chunk_with_taps_and_overlay(
-                    slot,
-                    &tokens[off..off + take],
-                    false,
-                    need_df2,
-                    overlay.map(|o| o.as_ref()),
-                );
+                let res = match vision_cursor.as_deref_mut() {
+                    Some(cursor) => match cursor.take_for(&tokens[off..off + take]) {
+                        Ok(sub) => exec.forward_chunk_with_vision(
+                            slot,
+                            &tokens[off..off + take],
+                            false,
+                            sub.as_ref(),
+                        ),
+                        Err(e) => Err(e),
+                    },
+                    None => exec.forward_chunk_with_taps_and_overlay(
+                        slot,
+                        &tokens[off..off + take],
+                        false,
+                        need_df2,
+                        overlay.map(|o| o.as_ref()),
+                    ),
+                };
                 exec.loop_cfg.passes = orig_passes;
                 res?;
                 if busy && off + take < tokens.len() {
@@ -355,7 +518,7 @@ impl Qwen4PeerRuntime {
 
 
     #[allow(clippy::too_many_arguments)]
-    fn generate_chat_with_tools_inner<F, G, C>(
+    fn generate_chat_with_tools_inner<F, G, L, C>(
         &self,
         messages: &[ChatMessage],
         tools: &[serde_json::Value],
@@ -367,11 +530,13 @@ impl Qwen4PeerRuntime {
         forced_slot: Option<usize>,
         on_delta: F,
         on_tool_call: G,
+        on_logprob: L,
         is_cancelled: C,
     ) -> Result<(usize, f64, usize, usize, usize, usize, String, bool)>
     where
         F: FnMut(&str, bool),
         G: FnMut(String, serde_json::Value),
+        L: FnMut(Qwen4TokenLogprob),
         C: Fn() -> bool,
     {
         let is_background = tir_opts.priority == crate::TurnPriority::Background;
@@ -423,16 +588,22 @@ impl Qwen4PeerRuntime {
 
         let prompt_len = prepared.prompt_ids.len();
         let overlay_opt = prepared.use_overlay.then_some(&prepared.overlay_handle);
-        let (next_tok, active_passes, cached_prompt_tokens, loop_mode) = match self.prefill_turn(
-            &mut prepared.slot,
-            &prepared.prompt_ids,
-            passes_override,
-            sampling,
-            overlay_opt,
-            prepared.use_overlay,
-            prepared.is_background,
-            &is_cancelled,
-        )? {
+        let prefill_topk_k = prepared
+            .logprobs
+            .then_some(prepared.top_logprobs.clamp(1, 64));
+        let (next_tok, first_topk, active_passes, cached_prompt_tokens, loop_mode) = match self
+            .prefill_turn(
+                &mut prepared.slot,
+                &prepared.prompt_ids,
+                passes_override,
+                sampling,
+                overlay_opt,
+                prepared.use_overlay,
+                prepared.is_background,
+                prefill_topk_k,
+                prepared.vision.as_ref(),
+                &is_cancelled,
+            )? {
             PrefillOutcome::Cancelled {
                 active_passes,
                 cached_prompt_tokens,
@@ -451,15 +622,23 @@ impl Qwen4PeerRuntime {
             }
             PrefillOutcome::Ready {
                 next_tok,
+                first_topk,
                 active_passes,
                 cached_prompt_tokens,
                 loop_mode,
-            } => (next_tok, active_passes, cached_prompt_tokens, loop_mode),
+            } => (
+                next_tok,
+                first_topk,
+                active_passes,
+                cached_prompt_tokens,
+                loop_mode,
+            ),
         };
 
         self.run_decode_loop(
             prepared,
             next_tok,
+            first_topk,
             active_passes,
             cached_prompt_tokens,
             loop_mode,
@@ -468,6 +647,7 @@ impl Qwen4PeerRuntime {
             sampling,
             on_delta,
             on_tool_call,
+            on_logprob,
             &is_cancelled,
         )
     }
@@ -495,7 +675,7 @@ impl Qwen4PeerRuntime {
         let max_tir_hops: usize = std::env::var("BARBATOS_QWEN4_MAX_TIR_HOPS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(12);
+            .unwrap_or(48);
 
         let client_tool_names: std::collections::HashSet<String> = tools
             .iter()
@@ -542,8 +722,12 @@ impl Qwen4PeerRuntime {
                 }
             }
             // Inject Tier-1 kernel syscall specs when caller is Tier-1 authorized with kernel TIR enabled!
+            let fork_think_enabled = qwen4_fork_think_enabled();
             if kernel_enabled {
                 for (name, is_mutating, schema) in qwen4_tier1_kernel_tool_schemas() {
+                    if *name == "fork_think" && !fork_think_enabled {
+                        continue;
+                    }
                     if tir_opts.readonly_only && *is_mutating {
                         continue;
                     }
@@ -590,6 +774,7 @@ impl Qwen4PeerRuntime {
                         tool_calls: None,
                         tool_call_id: None,
                         name: None,
+                        images: Vec::new(),
                     },
                 );
             }
@@ -599,7 +784,25 @@ impl Qwen4PeerRuntime {
         // Build Tier-0 prompt context + full TirSessionFsm (Tier-0 + Tier-1 kernel + read-only outer tool interception!)
         let prompt_ctx: String = messages
             .iter()
-            .filter_map(|m| m.content.as_deref())
+            .filter_map(|m| {
+                m.content.as_ref().map(|c| {
+                    if m.images.is_empty() {
+                        c.clone()
+                    } else {
+                        // Tier-0 context matching is text-level: vision
+                        // sentinels are meaningless there, so present
+                        // the legacy placeholder text instead.
+                        let mut s = c.clone();
+                        for (idx, img) in m.images.iter().enumerate() {
+                            s = s.replace(
+                                &barbatos_loader::vision_image_sentinel(idx),
+                                &img.placeholder,
+                            );
+                        }
+                        s
+                    }
+                })
+            })
             .collect::<Vec<_>>()
             .join("\n\n");
         let tier0 = Arc::new(barbatos_tir::tier0::Tier0Engine::new(prompt_ctx));
@@ -611,6 +814,7 @@ impl Qwen4PeerRuntime {
             calc_enabled,
             kv_rollback_enabled: false,
             kv_fold_enabled: false,
+            fork_enabled: qwen4_fork_think_enabled(),
             call_depth: tir_opts.call_depth,
             max_tir_calls: max_tir_hops,
             readonly_only: tir_opts.readonly_only,
@@ -623,6 +827,59 @@ impl Qwen4PeerRuntime {
             add_generation_prompt: true,
             preserve_thinking: false,
         };
+        // Phase 6 (optimized): check content-hash LRU cache first and preprocess
+        // any cache-miss images ONCE on CPU BEFORE acquiring `self.exec.lock()`.
+        // Cache hits skip both CPU JPEG/PNG decode and GPU ViT forward completely.
+        enum VisionWorkItem {
+            Cached(Arc<Vec<f32>>),
+            Encode {
+                cache_key: ([u8; 32], i64),
+                token_count: usize,
+                pimg: super::vision_preprocess::PreprocessedImage,
+            },
+        }
+        let mut vision_work: Vec<VisionWorkItem> = Vec::new();
+        let mut needs_gpu_vision = false;
+        if eff_msgs.iter().any(|m| !m.images.is_empty()) {
+            if use_overlay {
+                bail!("vision turns do not support RSI overlays in Phase 6");
+            }
+            let vcfg = self.vision_cfg.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "request carries images but the loaded pack has no vision tower"
+                )
+            })?;
+            let mut pre = Qwen4ImagePreprocessor::from_vision_config(&vcfg);
+            if let Ok(raw_max) = std::env::var("BARBATOS_VISION_MAX_PIXELS") {
+                if let Ok(v) = raw_max.trim().parse::<i64>() {
+                    if v > 0 {
+                        pre.max_pixels = v;
+                    }
+                }
+            }
+            use sha2::{Digest, Sha256};
+            for msg in eff_msgs.iter_mut() {
+                for img in msg.images.iter_mut() {
+                    let digest: [u8; 32] = Sha256::digest(&img.data).into();
+                    let cache_key = (digest, pre.max_pixels);
+                    let hit = self.vision_cache.lock().get(cache_key);
+                    if let Some((tok_cnt, cached_emb)) = hit {
+                        img.token_count = tok_cnt;
+                        vision_work.push(VisionWorkItem::Cached(cached_emb));
+                    } else {
+                        let pimg = pre.preprocess_image_bytes(&img.data)?;
+                        let tok_cnt = pimg.num_image_tokens(vcfg.spatial_merge);
+                        img.token_count = tok_cnt;
+                        needs_gpu_vision = true;
+                        vision_work.push(VisionWorkItem::Encode {
+                            cache_key,
+                            token_count: tok_cnt,
+                            pimg,
+                        });
+                    }
+                }
+            }
+        }
         // Use injection-safe token renderer (encodes user/tool text with `allow_special = false`).
         let mut prompt_ids = self.tokenizer.render_chat_tokens(&eff_msgs, &opts)?;
         // Qwen4 is natively trained to open `<think>\n` at assistant turns; append an empty closed
@@ -631,6 +888,55 @@ impl Qwen4PeerRuntime {
             prompt_ids.extend(self.tokenizer.encode("<think>\n\n</think>\n\n", true));
         }
         let prompt_len = prompt_ids.len();
+        // Phase 6: run the vision tower ONLY for cache-miss images (never doing
+        // CPU image decoding while holding `self.exec.lock()`) and validate the
+        // splice contract against the rendered stream before prefill.
+        let vision_embeddings = if vision_work.is_empty() {
+            None
+        } else {
+            let n_embd = self.n_embd;
+            let mut rows: Vec<f32> = Vec::new();
+            if needs_gpu_vision {
+                let exec = self.exec.lock();
+                let tower = exec
+                    .weights
+                    .vision
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("vision tower missing at forward time"))?;
+                for item in vision_work {
+                    match item {
+                        VisionWorkItem::Cached(emb) => rows.extend_from_slice(&emb),
+                        VisionWorkItem::Encode {
+                            cache_key,
+                            token_count,
+                            pimg,
+                        } => {
+                            let emb = tower.forward_host(
+                                &pimg.patches,
+                                pimg.grid_w,
+                                pimg.grid_h,
+                                &exec.stream,
+                            )?;
+                            rows.extend_from_slice(&emb);
+                            self.vision_cache.lock().insert(
+                                cache_key,
+                                token_count,
+                                Arc::new(emb),
+                            );
+                        }
+                    }
+                }
+            } else {
+                for item in vision_work {
+                    if let VisionWorkItem::Cached(emb) = item {
+                        rows.extend_from_slice(&emb);
+                    }
+                }
+            }
+            let emb = Qwen4VisionEmbeddings::new(rows, n_embd)?;
+            validate_vision_splice(&prompt_ids, self.image_token_id, n_embd, Some(&emb))?;
+            Some(emb)
+        };
 
         if is_cancelled() {
             return Ok(Err(prompt_len));
@@ -639,13 +945,20 @@ impl Qwen4PeerRuntime {
         let target_passes = passes_override
             .map(|p| p.clamp(1, self.max_passes))
             .unwrap_or_else(|| self.default_loop_passes());
+        let pick_prefix_ids: &[u32] = if vision_embeddings.is_some() {
+            let lim = self.vision_text_prefix_limit(&prompt_ids);
+            &prompt_ids[..lim]
+        } else {
+            &prompt_ids
+        };
         let (parent_slot_idx, mut slot) =
-            self.pick_and_lock_slot(&prompt_ids, target_passes, forced_slot, is_background);
+            self.pick_and_lock_slot(pick_prefix_ids, target_passes, forced_slot, is_background);
         slot.is_background = is_background;
         Ok(Ok(PreparedTurn {
             parent_slot_idx,
             slot,
             prompt_ids,
+            vision: vision_embeddings,
             thinking_disabled,
             parse_tool_calls,
             any_tir_enabled,
@@ -660,7 +973,22 @@ impl Qwen4PeerRuntime {
             reasoning_budget_tokens: tir_opts.reasoning_budget_tokens,
             stop_sequences: tir_opts.stop_sequences,
             is_background,
+            logprobs: tir_opts.logprobs,
+            top_logprobs: tir_opts.top_logprobs.min(64),
         }))
+    }
+
+    /// Exclusive end index of the text-only prefix strictly before the first
+    /// `<|vision_start|>` or `<|image_pad|>` token. Safe upper bound for
+    /// restoring/saving KV prefix snapshots on vision turns without ever
+    /// caching or leaking image-dependent KV states.
+    fn vision_text_prefix_limit(&self, prompt_ids: &[u32]) -> usize {
+        let vs_id = self.tokenizer.special_token_id("<|vision_start|>");
+        let img_id = self.image_token_id;
+        prompt_ids
+            .iter()
+            .position(|&id| vs_id == Some(id) || img_id == Some(id))
+            .unwrap_or(0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -673,13 +1001,27 @@ impl Qwen4PeerRuntime {
         overlay_opt: Option<&Arc<barbatos_rsi::DynamicOverlayHandle>>,
         use_overlay: bool,
         is_background: bool,
+        top_logprobs_k: Option<usize>,
+        vision: Option<&Qwen4VisionEmbeddings>,
         is_cancelled: &C,
     ) -> Result<PrefillOutcome> {
-        self.prefilling_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.prefilling_turns
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let prefill_guard = TurnGuard(&self.prefilling_turns);
-        let active_passes;
-        let loop_mode: String;
-        let cached_prompt_tokens: usize;
+        // Vision turns safely share text-only prefix KV snapshots (e.g. the
+        // 13K-token system prompt) strictly BEFORE the first `<|vision_start|>`
+        // or `<|image_pad|>` token. No image token ever enters a snapshot, so
+        // cross-image KV leakage is impossible and VisionChunkCursor still
+        // starts at row 0 for every image in `prompt_ids[text_prefix_limit..]`.
+        let text_prefix_limit = if vision.is_some() {
+            self.vision_text_prefix_limit(prompt_ids)
+        } else {
+            prompt_ids.len()
+        };
+        let mut vision_cursor = match vision {
+            Some(v) => Some(VisionChunkCursor::new(v, self.image_token_id)),
+            None => None,
+        };
         // Rolling 4-token-aligned conversation checkpoint anchored at the last `<|im_end|>`
         // (strictly BEFORE the ephemeral `<|im_start|>assistant\n<think>\n` suffix that gets
         // replaced once the assistant reply is added on the next turn) -> guaranteed hit every turn!
@@ -694,38 +1036,55 @@ impl Qwen4PeerRuntime {
         } else {
             0
         };
-        let restored = {
+        let (restored, active_passes, loop_mode) = {
             let mut exec = self.exec.lock();
             let orig_passes = exec.loop_cfg.passes;
             if let Some(p) = passes_override {
                 exec.loop_cfg.passes = p.clamp(1, self.max_passes);
             }
-            active_passes = exec.loop_cfg.passes;
-            loop_mode = if exec.loop_v4.is_some() && active_passes > 1 {
+            let active_passes = exec.loop_cfg.passes;
+            let loop_mode = if exec.loop_v4.is_some() && active_passes > 1 {
                 format!("qwen4-loop-v4-t{active_passes}")
             } else if active_passes > 1 {
                 format!("qwen4-loop-exit-t{active_passes}")
             } else {
                 "qwen4-base-t1".to_string()
             };
-            let r = if use_overlay {
+            let r = if use_overlay || text_prefix_limit == 0 {
                 None
             } else {
-                slot.try_restore_prefix_snap(&prompt_ids, active_passes, &exec.stream)?
+                slot.try_restore_prefix_snap(
+                    &prompt_ids[..text_prefix_limit],
+                    active_passes,
+                    &exec.stream,
+                )?
             };
             if r.is_none() {
                 slot.reset(&exec.stream)?;
             }
             exec.loop_cfg.passes = orig_passes;
-            r
+            (r, active_passes, loop_mode)
         };
-        cached_prompt_tokens = restored.unwrap_or(0);
+        let cached_prompt_tokens = restored.unwrap_or(0);
         let tail_start = if let Some(snap_pos) = restored {
             if conv_pos > snap_pos && conv_pos < prompt_ids.len() {
-                if self.prefill_segment_yielding(slot, &prompt_ids[snap_pos..conv_pos], passes_override, true, overlay_opt, is_background, &is_cancelled)? {
-                    return Ok(PrefillOutcome::Cancelled { active_passes, cached_prompt_tokens, loop_mode });
+                if self.prefill_segment_yielding(
+                    slot,
+                    &prompt_ids[snap_pos..conv_pos],
+                    passes_override,
+                    true,
+                    overlay_opt,
+                    is_background,
+                    vision_cursor.as_mut(),
+                    &is_cancelled,
+                )? {
+                    return Ok(PrefillOutcome::Cancelled {
+                        active_passes,
+                        cached_prompt_tokens,
+                        loop_mode,
+                    });
                 }
-                if !use_overlay {
+                if !use_overlay && conv_pos <= text_prefix_limit {
                     let exec = self.exec.lock();
                     slot.save_conv_snap(&prompt_ids[..conv_pos], active_passes, &exec.stream)?;
                 }
@@ -747,10 +1106,23 @@ impl Qwen4PeerRuntime {
             let mut cur = 0usize;
             if let Some(sp) = sys_pos {
                 let is_near_end = conv_pos <= sp || (conv_pos - sp) < 512;
-                if self.prefill_segment_yielding(slot, &prompt_ids[cur..sp], passes_override, is_near_end, overlay_opt, is_background, &is_cancelled)? {
-                    return Ok(PrefillOutcome::Cancelled { active_passes, cached_prompt_tokens, loop_mode });
+                if self.prefill_segment_yielding(
+                    slot,
+                    &prompt_ids[cur..sp],
+                    passes_override,
+                    is_near_end,
+                    overlay_opt,
+                    is_background,
+                    vision_cursor.as_mut(),
+                    &is_cancelled,
+                )? {
+                    return Ok(PrefillOutcome::Cancelled {
+                        active_passes,
+                        cached_prompt_tokens,
+                        loop_mode,
+                    });
                 }
-                if !use_overlay {
+                if !use_overlay && sp <= text_prefix_limit {
                     let exec = self.exec.lock();
                     slot.save_prefix_snap(&prompt_ids[..sp], active_passes, &exec.stream)?;
                 }
@@ -758,10 +1130,23 @@ impl Qwen4PeerRuntime {
             }
             // 2) Full-conversation prefix checkpoint right before the tail tokens
             if conv_pos > cur && conv_pos < prompt_ids.len() {
-                if self.prefill_segment_yielding(slot, &prompt_ids[cur..conv_pos], passes_override, true, overlay_opt, is_background, &is_cancelled)? {
-                    return Ok(PrefillOutcome::Cancelled { active_passes, cached_prompt_tokens, loop_mode });
+                if self.prefill_segment_yielding(
+                    slot,
+                    &prompt_ids[cur..conv_pos],
+                    passes_override,
+                    true,
+                    overlay_opt,
+                    is_background,
+                    vision_cursor.as_mut(),
+                    &is_cancelled,
+                )? {
+                    return Ok(PrefillOutcome::Cancelled {
+                        active_passes,
+                        cached_prompt_tokens,
+                        loop_mode,
+                    });
                 }
-                if !use_overlay {
+                if !use_overlay && conv_pos <= text_prefix_limit {
                     let exec = self.exec.lock();
                     slot.save_conv_snap(&prompt_ids[..conv_pos], active_passes, &exec.stream)?;
                 }
@@ -770,33 +1155,69 @@ impl Qwen4PeerRuntime {
             cur
         };
         if is_cancelled() {
-            return Ok(PrefillOutcome::Cancelled { active_passes, cached_prompt_tokens, loop_mode });
+            return Ok(PrefillOutcome::Cancelled {
+                active_passes,
+                cached_prompt_tokens,
+                loop_mode,
+            });
         }
         slot.reset_gen_penalty_window();
-        let next_tok = {
+        let tail_vision = match vision_cursor.as_mut() {
+            Some(cursor) if tail_start < prompt_ids.len() => {
+                cursor.take_for(&prompt_ids[tail_start..])?
+            }
+            _ => None,
+        };
+        let (next_tok, first_topk) = {
             let mut exec = self.exec.lock();
             let orig_passes = exec.loop_cfg.passes;
             if let Some(p) = passes_override {
                 exec.loop_cfg.passes = p.clamp(1, self.max_passes);
             }
             let ov_ref = overlay_opt.map(|o| o.as_ref());
-            let first_tok_res = if sampling.temperature > 0.0 || sampling.has_penalties() || ov_ref.is_some() {
-                exec.forward_tokens_sampled_with_overlay(slot, &prompt_ids[tail_start..], sampling, ov_ref)
+            let first_tok_res: Result<(u32, Option<TopKLogitSummary>)> = if vision.is_some() {
+                exec.forward_tokens_sampled_with_vision_and_topk(
+                    slot,
+                    &prompt_ids[tail_start..],
+                    sampling,
+                    tail_vision.as_ref(),
+                    top_logprobs_k,
+                )
+            } else if sampling.temperature > 0.0 || sampling.has_penalties() || ov_ref.is_some() {
+                exec.forward_tokens_sampled_with_overlay_and_topk(
+                    slot,
+                    &prompt_ids[tail_start..],
+                    sampling,
+                    ov_ref,
+                    top_logprobs_k,
+                )
             } else {
-                exec.forward_tokens_topk(slot, &prompt_ids[tail_start..], 8, false)
-                    .map(|summary| summary.token_ids.first().copied().unwrap_or(self.tokenizer.eos_token_id))
+                let k = top_logprobs_k.map(|v| v.clamp(1, 64)).unwrap_or(8);
+                exec.forward_tokens_topk(slot, &prompt_ids[tail_start..], k, false)
+                    .map(|summary| {
+                        let tok = summary
+                            .token_ids
+                            .first()
+                            .copied()
+                            .unwrap_or(self.tokenizer.eos_token_id);
+                        (tok, top_logprobs_k.map(|_| summary))
+                    })
             };
-            let first_tok = first_tok_res?;
-            if !use_overlay {
-                slot.prefix_tokens = prompt_ids.to_vec();
+            let (first_tok, first_topk) = first_tok_res?;
+            if !use_overlay && text_prefix_limit > 0 {
+                slot.prefix_tokens = prompt_ids[..text_prefix_limit].to_vec();
                 slot.prefix_passes = active_passes;
             }
             exec.loop_cfg.passes = orig_passes;
-            first_tok
+            (first_tok, first_topk)
         };
+        if let Some(cursor) = vision_cursor {
+            cursor.finish()?;
+        }
         drop(prefill_guard);
         Ok(PrefillOutcome::Ready {
             next_tok,
+            first_topk,
             active_passes,
             cached_prompt_tokens,
             loop_mode,
@@ -804,10 +1225,11 @@ impl Qwen4PeerRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_decode_loop<F, G, C>(
+    fn run_decode_loop<F, G, L, C>(
         &self,
         mut prepared: PreparedTurn<'_>,
         mut next: u32,
+        mut next_topk: Option<TopKLogitSummary>,
         active_passes: usize,
         cached_prompt_tokens: usize,
         loop_mode: String,
@@ -816,11 +1238,13 @@ impl Qwen4PeerRuntime {
         sampling: Qwen4SamplingParams,
         mut on_delta: F,
         mut on_tool_call: G,
+        mut on_logprob: L,
         is_cancelled: &C,
     ) -> Result<(usize, f64, usize, usize, usize, usize, String, bool)>
     where
         F: FnMut(&str, bool),
         G: FnMut(String, serde_json::Value),
+        L: FnMut(Qwen4TokenLogprob),
         C: Fn() -> bool,
     {
         let parent_slot_idx = prepared.parent_slot_idx;
@@ -839,6 +1263,9 @@ impl Qwen4PeerRuntime {
         let use_overlay = prepared.use_overlay;
         let overlay_opt = use_overlay.then_some(&prepared.overlay_handle);
         let is_background = prepared.is_background;
+        let want_logprobs = prepared.logprobs;
+        let top_logprobs_limit = prepared.top_logprobs.min(64);
+        let logprobs_fetch_k = want_logprobs.then_some(top_logprobs_limit.clamp(1, 64));
         self.decoding_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let _decode_guard = TurnGuard(&self.decoding_turns);
         self.batch_cv.notify_all();
@@ -922,13 +1349,27 @@ impl Qwen4PeerRuntime {
                                 // Never intercept after an outer tool call has already been streamed in this turn.
                                 let budget_left =
                                     max_tir_hops.saturating_sub(ps.tir_hops + ps.pending_tir_batch.len());
-                                if !ps.emitted_outer_tool_calls && any_tir_enabled && budget_left > 0 {
+                                let is_client_tool = client_tool_names.contains(&tname);
+                                let is_internal_tir_only = !is_client_tool
+                                    && (barbatos_tir::TIER0_TOOL_NAMES.contains(&tname.as_str())
+                                        || barbatos_tir::TIER1_KERNEL_NAMES.contains(&tname.as_str()));
+                                if !ps.emitted_outer_tool_calls && any_tir_enabled && (budget_left > 0 || is_internal_tir_only) {
                                     let tc = barbatos_tir::ToolCall {
                                         name: tname.clone(),
                                         arguments: targs.clone(),
                                         raw_payload: raw_tc.clone(),
                                     };
-                                    let dec = tir_fsm.decide(&tc);
+                                    let dec = if budget_left == 0 {
+                                        barbatos_tir::TirDispatchDecision::RefusedTier1 {
+                                            tool_name: tname.clone(),
+                                            reason: format!(
+                                                "per-round native TIR hop cap reached ({}/{max_tir_hops}); use declared outer tools or finish your current pass so the harness can continue with a fresh TIR budget",
+                                                ps.tir_hops
+                                            ),
+                                        }
+                                    } else {
+                                        tir_fsm.decide(&tc)
+                                    };
                                     match dec {
                                         barbatos_tir::TirDispatchDecision::PassThroughToOuter { .. } => {
                                             // If we already queued TIR calls in a batch before hitting an outer call,
@@ -968,7 +1409,9 @@ impl Qwen4PeerRuntime {
                                         }
                                     }
                                 }
-                                if has_outer_tools || client_tool_names.contains(&tname) {
+                                if !is_internal_tir_only
+                                    && (is_client_tool || (has_outer_tools && client_tool_names.is_empty()))
+                                {
                                     on_tool_call(tname, targs);
                                     ps.emitted_outer_tool_calls = true;
                                     continue;
@@ -1236,7 +1679,25 @@ impl Qwen4PeerRuntime {
                 break;
             }
             slot.record_gen_token(next);
+            let was_content_tok = !ps.in_think
+                && !ps.in_tool_call
+                && !ps.in_tool_batch
+                && Some(next) != self.tokenizer.think_start_id
+                && Some(next) != self.tokenizer.think_end_id;
             let pending_tir = emit_and_parse(&mut ps, next, &*tir_fsm, &mut on_delta);
+            if want_logprobs {
+                if let Some(summary) = next_topk.take() {
+                    if was_content_tok && !ps.in_think && !ps.in_tool_call && !ps.in_tool_batch {
+                        let lp = build_qwen4_token_logprob(
+                            |tid| self.tokenizer.token_bytes(tid).to_vec(),
+                            next,
+                            &summary,
+                            top_logprobs_limit,
+                        );
+                        on_logprob(lp);
+                    }
+                }
+            }
             if ps.step_toks >= max_tokens || is_cancelled() || ps.hit_stop_seq {
                 break;
             }
@@ -1318,6 +1779,7 @@ impl Qwen4PeerRuntime {
             // Single-lane (`C=1`): full DFlash2 Block-8 + Prompt-Lookup for BOTH greedy AND temp>0!
             let remaining = max_tokens.saturating_sub(ps.step_toks);
             let use_c_batch = !use_overlay
+                && !want_logprobs
                 && (self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed) >= 2
                     || self.active_turns.load(std::sync::atomic::Ordering::Relaxed) >= 2);
             let mut allow_mid_tir_rollback = true;
@@ -1359,6 +1821,7 @@ impl Qwen4PeerRuntime {
                 // Single-lane (`C=1`): active drafter (DFlash2 Block-8 or NextN/MTP) + Prompt-Lookup
                 // works for BOTH greedy AND temp>0 via exact Draft + Target-Sample Matching!
                 let step_res = if spec_allowed
+                    && !want_logprobs
                     && exec.has_active_drafter()
                     && remaining >= 2
                 {
@@ -1375,11 +1838,18 @@ impl Qwen4PeerRuntime {
                     )
                     .map(Some)
                 } else {
-                    exec.forward_tokens_sampled_with_overlay(slot, &[next], sampling, ov_ref)
-                        .map(|tok| {
-                            next = tok;
-                            None
-                        })
+                    exec.forward_tokens_sampled_with_overlay_and_topk(
+                        slot,
+                        &[next],
+                        sampling,
+                        ov_ref,
+                        logprobs_fetch_k,
+                    )
+                    .map(|(tok, topk)| {
+                        next = tok;
+                        next_topk = topk;
+                        None
+                    })
                 };
                 exec.loop_cfg.passes = orig_passes;
                 step_res?
@@ -1640,6 +2110,7 @@ impl Qwen4PeerRuntime {
                     tool_calls: None,
                     tool_call_id: None,
                     name: None,
+                    images: Vec::new(),
                 },
                 ChatMessage {
                     role: "user".into(),
@@ -1648,6 +2119,7 @@ impl Qwen4PeerRuntime {
                     tool_calls: None,
                     tool_call_id: None,
                     name: None,
+                    images: Vec::new(),
                 },
             ];
             // Route inter-motor `motor_consult`/`motor_delegate` onto the dedicated tail slot
@@ -1672,11 +2144,61 @@ impl Qwen4PeerRuntime {
                     }
                 },
                 |_name, _args| {},
+                |_| {},
                 || false,
             )?;
             Ok::<String, anyhow::Error>(full)
         })
         .await??;
         Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod logprob_tests {
+    use super::*;
+
+    #[test]
+    fn builds_exact_openai_token_logprob_from_topk_summary() {
+        let summary = TopKLogitSummary {
+            token_ids: vec![33, 32, 34],
+            probs: vec![0.80, 0.15, 0.04],
+            entropy: 0.62,
+            margin: 0.65,
+            loop_drift: 0.0,
+            hidden_state: None,
+        };
+        let bytes_for = |tid: u32| match tid {
+            32 => b"A".to_vec(),
+            33 => b"B".to_vec(),
+            34 => b"C".to_vec(),
+            _ => b"?".to_vec(),
+        };
+        let lp = build_qwen4_token_logprob(bytes_for, 33, &summary, 2);
+        assert_eq!(lp.token, "B");
+        assert_eq!(lp.bytes, vec![b'B']);
+        assert!((lp.logprob - (0.80f64).ln()).abs() < 1e-6);
+        assert_eq!(lp.top_logprobs.len(), 2);
+        assert_eq!(lp.top_logprobs[0].token, "B");
+        assert_eq!(lp.top_logprobs[1].token, "A");
+        assert!((lp.top_logprobs[1].logprob - (0.15f64).ln()).abs() < 1e-6);
+        assert!((lp.entropy - 0.62).abs() < 1e-6);
+        assert!((lp.margin - 0.65).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tail_sample_outside_topk_stays_finite_and_bounded() {
+        let summary = TopKLogitSummary {
+            token_ids: vec![1, 2],
+            probs: vec![0.70, 0.25],
+            entropy: 0.8,
+            margin: 0.45,
+            loop_drift: 0.0,
+            hidden_state: None,
+        };
+        let lp = build_qwen4_token_logprob(|_| b"D".to_vec(), 99, &summary, 0);
+        assert!(lp.logprob.is_finite());
+        assert!(lp.logprob <= (0.05f64 + 1e-6).ln());
+        assert!(lp.top_logprobs.is_empty());
     }
 }

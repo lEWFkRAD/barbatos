@@ -396,6 +396,49 @@ impl Qwen4ModelGeometry {
     }
 }
 
+/// Vision tower (Qwen3-VL-style ViT + `qwen3vl_merger` projector) enumerated from a
+/// BASALTMF `vision/mmproj` section.
+///
+/// Every field is derived from the `meta.tensors` shapes of the `model.visual.*`
+/// tensors: the pack's `gguf_kv` carries no vision config keys besides
+/// `image_token_id` (see `docs/vision-design.md` sections 3 and 5). Shapes in
+/// `meta.tensors` use GGUF dimension order (fastest axis first), so a linear
+/// weight stored as `[in, out]` reads `shape[0] = in_features`,
+/// `shape[1] = out_features`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisionTowerSpec {
+    /// BASALTMF section holding the tower weights (`vision/mmproj`).
+    pub section: String,
+    /// Absolute byte offset of the section within the container file.
+    pub file_offset: u64,
+    /// Section size in bytes.
+    pub section_bytes: u64,
+    /// Number of enumerated `model.visual.*` tensors in the section.
+    pub tensor_count: usize,
+    /// ViT block count (`model.visual.blocks.{0..n_blocks}`).
+    pub n_blocks: usize,
+    /// ViT hidden size (1152 for Qwen4-35B-A3B).
+    pub hidden_size: usize,
+    /// ViT MLP intermediate size (4304).
+    pub mlp_size: usize,
+    /// Patch width/height in pixels (16).
+    pub patch_size: usize,
+    /// Temporal patch depth in frames (2); still images duplicate the frame.
+    pub temporal_patch: usize,
+    /// Patch input channels (3 = RGB).
+    pub in_channels: usize,
+    /// Learned position-embedding rows (2304 = 48x48 grid).
+    pub pos_embed_len: usize,
+    /// Spatial merge factor: `spatial_merge x spatial_merge` patches merge into one LLM token (2).
+    pub spatial_merge: usize,
+    /// Merger fc1 in-features = `hidden_size * spatial_merge^2` (4608).
+    pub merger_inner: usize,
+    /// Merger output width; equals the LLM embedding width on a well-formed pack (2048).
+    pub out_dim: usize,
+    /// dtype shared by all tower tensors (`BF16`).
+    pub dtype_name: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct TokenizerAssets {
     pub tokenizer_json: String,
@@ -411,6 +454,10 @@ pub trait ModelPack: Send + Sync {
     fn arch(&self) -> ModelArch;
     fn geometry(&self) -> &LoopModelGeometry;
     fn qwen4_geometry(&self) -> Option<&Qwen4ModelGeometry> {
+        None
+    }
+    /// Vision tower spec when the pack enumerates a `vision/mmproj` tower; `None` otherwise.
+    fn vision_tower(&self) -> Option<&VisionTowerSpec> {
         None
     }
     fn dflash2_geometry(&self) -> Option<&Dflash2Geometry>;

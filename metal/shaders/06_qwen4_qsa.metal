@@ -412,6 +412,89 @@ kernel void qwen4_qsa_prep_all_batch_kernel(
 // Unified QSA Sparse / Exact Causal GQA Attention + Sigmoid Output Gate
 // Supports both FP32 output (write_q8 == 0) and direct Q8_1 output (write_q8 == 1)
 // Grid: (rows * n_head), TG: 256
+inline float qsa_score_block_warp(
+    device const uint8_t* idx_k_blk,
+    int32_t blk,
+    threadgroup const float (&s_idx_q)[4][128],
+    uint lane
+) {
+    device const uint8_t* kp = idx_k_blk + ulong(blk) * 128ul;
+    float k0 = fp8_e4m3_to_f32(kp[lane + 0u]);
+    float k1 = fp8_e4m3_to_f32(kp[lane + 32u]);
+    float k2 = fp8_e4m3_to_f32(kp[lane + 64u]);
+    float k3 = fp8_e4m3_to_f32(kp[lane + 96u]);
+    float sc = 0.0f;
+    for (int ih = 0; ih < 4; ++ih) {
+        float p = fma(s_idx_q[ih][lane + 0u], k0,
+                  fma(s_idx_q[ih][lane + 32u], k1,
+                  fma(s_idx_q[ih][lane + 64u], k2,
+                      s_idx_q[ih][lane + 96u] * k3)));
+        sc += fmax(simd_sum(p), 0.0f);
+    }
+    return sc;
+}
+
+inline void qsa_attend_4tokens(
+    float qd,
+    device const uint8_t* k_cache,
+    device const uint8_t* v_cache,
+    int32_t t0,
+    int32_t n_head_kv,
+    int32_t hk,
+    int32_t head_dim,
+    uint d,
+    uint lane,
+    uint warp,
+    threadgroup float (&s_red4)[4][8],
+    threadgroup float (&s_sc4)[4],
+    thread float& m_run,
+    thread float& l_run,
+    thread float& o_run
+) {
+    ulong stride = ulong(n_head_kv) * ulong(head_dim);
+    ulong base0 = (ulong(t0) * ulong(n_head_kv) + ulong(hk)) * ulong(head_dim) + d;
+    float d0 = simd_sum(qd * fp8_e4m3_to_f32(k_cache[base0 + 0ul * stride]));
+    float d1 = simd_sum(qd * fp8_e4m3_to_f32(k_cache[base0 + 1ul * stride]));
+    float d2 = simd_sum(qd * fp8_e4m3_to_f32(k_cache[base0 + 2ul * stride]));
+    float d3 = simd_sum(qd * fp8_e4m3_to_f32(k_cache[base0 + 3ul * stride]));
+    if (lane == 0u) {
+        s_red4[0][warp] = d0;
+        s_red4[1][warp] = d1;
+        s_red4[2][warp] = d2;
+        s_red4[3][warp] = d3;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == 0u) {
+        float t0s = simd_sum((lane < 8u) ? s_red4[0][lane] : 0.0f);
+        float t1s = simd_sum((lane < 8u) ? s_red4[1][lane] : 0.0f);
+        float t2s = simd_sum((lane < 8u) ? s_red4[2][lane] : 0.0f);
+        float t3s = simd_sum((lane < 8u) ? s_red4[3][lane] : 0.0f);
+        if (lane == 0u) {
+            s_sc4[0] = t0s;
+            s_sc4[1] = t1s;
+            s_sc4[2] = t2s;
+            s_sc4[3] = t3s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sc0 = s_sc4[0], sc1 = s_sc4[1], sc2 = s_sc4[2], sc3 = s_sc4[3];
+    float m_blk = fmax(fmax(sc0, sc1), fmax(sc2, sc3));
+    float m_new = fmax(m_run, m_blk);
+    float alpha = exp(m_run - m_new);
+    float p0 = exp(sc0 - m_new);
+    float p1 = exp(sc1 - m_new);
+    float p2 = exp(sc2 - m_new);
+    float p3 = exp(sc3 - m_new);
+    float v0 = fp8_e4m3_to_f32(v_cache[base0 + 0ul * stride]);
+    float v1 = fp8_e4m3_to_f32(v_cache[base0 + 1ul * stride]);
+    float v2 = fp8_e4m3_to_f32(v_cache[base0 + 2ul * stride]);
+    float v3 = fp8_e4m3_to_f32(v_cache[base0 + 3ul * stride]);
+    o_run = o_run * alpha + fma(p0, v0, fma(p1, v1, fma(p2, v2, p3 * v3)));
+    l_run = l_run * alpha + (p0 + p1 + p2 + p3);
+    m_run = m_new;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 kernel void qwen4_qsa_attn_gate_kernel(
     device const float* q [[buffer(0)]],
     device const float* gate [[buffer(1)]],
@@ -447,26 +530,30 @@ kernel void qwen4_qsa_attn_gate_kernel(
 
     if (pos >= 0) {
         float qd = q[q_base + d] * scale;
-        threadgroup float s_red[8];
-        threadgroup float s_score;
+        threadgroup float s_red4[4][8];
+        threadgroup float s_sc4[4];
         float m_run = -INFINITY;
         float l_run = 0.0f;
         float o_run = 0.0f;
 
         if (seq_len <= budget) {
-            for (int32_t t = 0; t <= pos; ++t) {
+            int32_t t = 0;
+            for (; t + 3 <= pos; t += 4) {
+                qsa_attend_4tokens(qd, k_cache, v_cache, t, n_head_kv, hk, head_dim, d, lane, warp,
+                                   s_red4, s_sc4, m_run, l_run, o_run);
+            }
+            for (; t <= pos; ++t) {
                 ulong kv_base = (ulong(t) * ulong(n_head_kv) + ulong(hk)) * ulong(head_dim);
                 float kd = fp8_e4m3_to_f32(k_cache[kv_base + d]);
                 float dot = simd_sum(qd * kd);
-                if (lane == 0u) s_red[warp] = dot;
+                if (lane == 0u) s_red4[0][warp] = dot;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (warp == 0u) {
-                    float tot = (lane < 8u) ? s_red[lane] : 0.0f;
-                    tot = simd_sum(tot);
-                    if (lane == 0u) s_score = tot;
+                    float tot = simd_sum((lane < 8u) ? s_red4[0][lane] : 0.0f);
+                    if (lane == 0u) s_sc4[0] = tot;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                float score = s_score;
+                float score = s_sc4[0];
                 float m_new = fmax(m_run, score);
                 float alpha = exp(m_run - m_new);
                 float p = exp(score - m_new);
@@ -481,82 +568,72 @@ kernel void qwen4_qsa_attn_gate_kernel(
             int32_t n_blocks = local_start >> 2;
             int32_t keep_blocks = (budget / 2) >> 2;
             threadgroup float s_idx_q[4][128];
-            threadgroup int32_t s_hist[64];
+            threadgroup atomic_int s_hist[64];
+            threadgroup float s_wmin[8];
+            threadgroup float s_wmax[8];
+            threadgroup float s_blk_sc[8];
+
             if (d < 128u) {
                 for (int ih = 0; ih < 4; ++ih) {
                     s_idx_q[ih][d] = idx_q[(ulong(r) * 4ul + ulong(ih)) * 128ul + d];
                 }
             }
-            if (d < 64u) s_hist[d] = 0;
+            if (d < 64u) atomic_store_explicit(&s_hist[d], 0, memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            float min_sc = INFINITY;
-            float max_sc = -INFINITY;
-            for (int32_t b = 0; b < n_blocks; ++b) {
-                float kb = (d < 128u) ? fp8_e4m3_to_f32(idx_k_blk[ulong(b) * 128ul + d]) : 0.0f;
-                float sc_block = 0.0f;
-                for (int ih = 0; ih < 4; ++ih) {
-                    float prod = (d < 128u) ? (s_idx_q[ih][d] * kb) : 0.0f;
-                    float dot = simd_sum(prod);
-                    if (lane == 0u) s_red[warp] = dot;
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (warp == 0u) {
-                        float tot = (lane < 4u) ? s_red[lane] : 0.0f;
-                        tot = simd_sum(tot);
-                        if (lane == 0u) s_score = fmax(tot, 0.0f);
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    sc_block += s_score;
-                }
-                if (d == 0u) {
-                    min_sc = fmin(min_sc, sc_block);
-                    max_sc = fmax(max_sc, sc_block);
+            // Pass 1: 8 warps score 8 blocks in parallel, zero barriers inside loop
+            float w_min = INFINITY;
+            float w_max = -INFINITY;
+            for (int32_t b = int32_t(warp); b < n_blocks; b += 8) {
+                float sc = qsa_score_block_warp(idx_k_blk, b, s_idx_q, lane);
+                if (lane == 0u) {
+                    w_min = fmin(w_min, sc);
+                    w_max = fmax(w_max, sc);
                 }
             }
+            if (lane == 0u) {
+                s_wmin[warp] = w_min;
+                s_wmax[warp] = w_max;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             threadgroup float s_bmin;
             threadgroup float s_bmax;
             if (d == 0u) {
-                s_bmin = (n_blocks > 0) ? min_sc : 0.0f;
-                s_bmax = (n_blocks > 0) ? max_sc : 0.0f;
+                float mn = INFINITY, mx = -INFINITY;
+                for (int w = 0; w < 8; ++w) {
+                    mn = fmin(mn, s_wmin[w]);
+                    mx = fmax(mx, s_wmax[w]);
+                }
+                s_bmin = (n_blocks > 0) ? mn : 0.0f;
+                s_bmax = (n_blocks > 0) ? mx : 0.0f;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float b_min = s_bmin;
             float b_max = s_bmax;
             float inv_span = (b_max > b_min + 1e-6f) ? (63.0f / (b_max - b_min)) : 0.0f;
 
-            for (int32_t b = 0; b < n_blocks; ++b) {
-                float kb = (d < 128u) ? fp8_e4m3_to_f32(idx_k_blk[ulong(b) * 128ul + d]) : 0.0f;
-                float sc_block = 0.0f;
-                for (int ih = 0; ih < 4; ++ih) {
-                    float prod = (d < 128u) ? (s_idx_q[ih][d] * kb) : 0.0f;
-                    float dot = simd_sum(prod);
-                    if (lane == 0u) s_red[warp] = dot;
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (warp == 0u) {
-                        float tot = (lane < 4u) ? s_red[lane] : 0.0f;
-                        tot = simd_sum(tot);
-                        if (lane == 0u) s_score = fmax(tot, 0.0f);
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    sc_block += s_score;
-                }
-                if (d == 0u) {
-                    int32_t bin = clamp(int32_t((sc_block - b_min) * inv_span), 0, 63);
-                    s_hist[bin] += 1;
+            // Pass 2: 8 warps histogram 8 blocks in parallel, zero barriers inside loop
+            for (int32_t b = int32_t(warp); b < n_blocks; b += 8) {
+                float sc = qsa_score_block_warp(idx_k_blk, b, s_idx_q, lane);
+                if (lane == 0u) {
+                    int32_t bin = clamp(int32_t((sc - b_min) * inv_span), 0, 63);
+                    atomic_fetch_add_explicit(&s_hist[bin], 1, memory_order_relaxed);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+
             threadgroup int32_t s_cut_bin;
             threadgroup int32_t s_tie_budget;
             if (d == 0u) {
                 int32_t acc = 0;
                 int32_t cut_bin = 0;
                 for (int32_t bin = 63; bin >= 0; --bin) {
-                    if (acc + s_hist[bin] >= keep_blocks) {
+                    int32_t hc = atomic_load_explicit(&s_hist[bin], memory_order_relaxed);
+                    if (acc + hc >= keep_blocks) {
                         cut_bin = bin;
                         break;
                     }
-                    acc += s_hist[bin];
+                    acc += hc;
                 }
                 s_cut_bin = cut_bin;
                 s_tie_budget = max(0, keep_blocks - acc);
@@ -565,72 +642,50 @@ kernel void qwen4_qsa_attn_gate_kernel(
             int32_t cut_bin = s_cut_bin;
             int32_t tie_budget = s_tie_budget;
 
+            // Pass 3: score 8 blocks at a time in parallel, attend in exact ascending order
             int32_t kept = 0;
             int32_t ties_taken = 0;
-            for (int32_t b = 0; b < n_blocks && kept < keep_blocks; ++b) {
-                float kb = (d < 128u) ? fp8_e4m3_to_f32(idx_k_blk[ulong(b) * 128ul + d]) : 0.0f;
-                float sc_block = 0.0f;
-                for (int ih = 0; ih < 4; ++ih) {
-                    float prod = (d < 128u) ? (s_idx_q[ih][d] * kb) : 0.0f;
-                    float dot = simd_sum(prod);
-                    if (lane == 0u) s_red[warp] = dot;
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (warp == 0u) {
-                        float tot = (lane < 4u) ? s_red[lane] : 0.0f;
-                        tot = simd_sum(tot);
-                        if (lane == 0u) s_score = fmax(tot, 0.0f);
+            for (int32_t b0 = 0; b0 < n_blocks && kept < keep_blocks; b0 += 8) {
+                int32_t b_mine = b0 + int32_t(warp);
+                float sc_mine = (b_mine < n_blocks) ? qsa_score_block_warp(idx_k_blk, b_mine, s_idx_q, lane) : -INFINITY;
+                if (lane == 0u) s_blk_sc[warp] = sc_mine;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                int32_t cnt = min(8, n_blocks - b0);
+                for (int32_t w = 0; w < cnt && kept < keep_blocks; ++w) {
+                    int32_t bin = clamp(int32_t((s_blk_sc[w] - b_min) * inv_span), 0, 63);
+                    bool take = false;
+                    if (bin > cut_bin) {
+                        take = true;
+                    } else if (bin == cut_bin && ties_taken < tie_budget) {
+                        take = true;
+                        ++ties_taken;
                     }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    sc_block += s_score;
-                }
-                int32_t bin = clamp(int32_t((sc_block - b_min) * inv_span), 0, 63);
-                bool take = false;
-                if (bin > cut_bin) {
-                    take = true;
-                } else if (bin == cut_bin && ties_taken < tie_budget) {
-                    take = true;
-                    ++ties_taken;
-                }
-                if (take) {
-                    ++kept;
-                    for (int32_t u = 0; u < 4; ++u) {
-                        int32_t t = (b << 2) + u;
-                        ulong kv_base = (ulong(t) * ulong(n_head_kv) + ulong(hk)) * ulong(head_dim);
-                        float kd = fp8_e4m3_to_f32(k_cache[kv_base + d]);
-                        float dot = simd_sum(qd * kd);
-                        if (lane == 0u) s_red[warp] = dot;
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        if (warp == 0u) {
-                            float tot = (lane < 8u) ? s_red[lane] : 0.0f;
-                            tot = simd_sum(tot);
-                            if (lane == 0u) s_score = tot;
-                        }
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        float score = s_score;
-                        float m_new = fmax(m_run, score);
-                        float alpha = exp(m_run - m_new);
-                        float p = exp(score - m_new);
-                        float vd = fp8_e4m3_to_f32(v_cache[kv_base + d]);
-                        o_run = o_run * alpha + p * vd;
-                        l_run = l_run * alpha + p;
-                        m_run = m_new;
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (take) {
+                        ++kept;
+                        int32_t t0 = (b0 + w) << 2;
+                        qsa_attend_4tokens(qd, k_cache, v_cache, t0, n_head_kv, hk, head_dim, d, lane, warp,
+                                           s_red4, s_sc4, m_run, l_run, o_run);
                     }
                 }
             }
-            for (int32_t t = local_start; t <= pos; ++t) {
+            int32_t t = local_start;
+            for (; t + 3 <= pos; t += 4) {
+                qsa_attend_4tokens(qd, k_cache, v_cache, t, n_head_kv, hk, head_dim, d, lane, warp,
+                                   s_red4, s_sc4, m_run, l_run, o_run);
+            }
+            for (; t <= pos; ++t) {
                 ulong kv_base = (ulong(t) * ulong(n_head_kv) + ulong(hk)) * ulong(head_dim);
                 float kd = fp8_e4m3_to_f32(k_cache[kv_base + d]);
                 float dot = simd_sum(qd * kd);
-                if (lane == 0u) s_red[warp] = dot;
+                if (lane == 0u) s_red4[0][warp] = dot;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (warp == 0u) {
-                    float tot = (lane < 8u) ? s_red[lane] : 0.0f;
-                    tot = simd_sum(tot);
-                    if (lane == 0u) s_score = tot;
+                    float tot = simd_sum((lane < 8u) ? s_red4[0][lane] : 0.0f);
+                    if (lane == 0u) s_sc4[0] = tot;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                float score = s_score;
+                float score = s_sc4[0];
                 float m_new = fmax(m_run, score);
                 float alpha = exp(m_run - m_new);
                 float p = exp(score - m_new);
@@ -692,26 +747,30 @@ kernel void qwen4_qsa_attn_gate_q8_batch_kernel(
 
     if (pos >= 0) {
         float qd = q[q_base + d] * scale;
-        threadgroup float s_red[8];
-        threadgroup float s_score;
+        threadgroup float s_red4[4][8];
+        threadgroup float s_sc4[4];
         float m_run = -INFINITY;
         float l_run = 0.0f;
         float o_run = 0.0f;
 
         if (seq_len <= budget) {
-            for (int32_t t = 0; t <= pos; ++t) {
+            int32_t t = 0;
+            for (; t + 3 <= pos; t += 4) {
+                qsa_attend_4tokens(qd, k_cache, v_cache, t, n_head_kv, hk, 256, d, lane, warp,
+                                   s_red4, s_sc4, m_run, l_run, o_run);
+            }
+            for (; t <= pos; ++t) {
                 ulong kv_base = (ulong(t) * ulong(n_head_kv) + ulong(hk)) * 256ul;
                 float kd = fp8_e4m3_to_f32(k_cache[kv_base + d]);
                 float dot = simd_sum(qd * kd);
-                if (lane == 0u) s_red[warp] = dot;
+                if (lane == 0u) s_red4[0][warp] = dot;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (warp == 0u) {
-                    float tot = (lane < 8u) ? s_red[lane] : 0.0f;
-                    tot = simd_sum(tot);
-                    if (lane == 0u) s_score = tot;
+                    float tot = simd_sum((lane < 8u) ? s_red4[0][lane] : 0.0f);
+                    if (lane == 0u) s_sc4[0] = tot;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                float score = s_score;
+                float score = s_sc4[0];
                 float m_new = fmax(m_run, score);
                 float alpha = exp(m_run - m_new);
                 float p = exp(score - m_new);
@@ -726,66 +785,52 @@ kernel void qwen4_qsa_attn_gate_q8_batch_kernel(
             int32_t n_blocks = local_start >> 2;
             int32_t keep_blocks = (budget / 2) >> 2;
             threadgroup float s_idx_q[4][128];
-            threadgroup int32_t s_hist[64];
+            threadgroup atomic_int s_hist[64];
+            threadgroup float s_wmin[8];
+            threadgroup float s_wmax[8];
+            threadgroup float s_blk_sc[8];
+
             if (d < 128u) {
                 for (int ih = 0; ih < 4; ++ih) {
                     s_idx_q[ih][d] = idx_q[(ulong(b) * 4ul + ulong(ih)) * 128ul + d];
                 }
             }
-            if (d < 64u) s_hist[d] = 0;
+            if (d < 64u) atomic_store_explicit(&s_hist[d], 0, memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            float min_sc = INFINITY, max_sc = -INFINITY;
-            for (int32_t blk = 0; blk < n_blocks; ++blk) {
-                float kb = (d < 128u) ? fp8_e4m3_to_f32(idx_k_blk[ulong(blk) * 128ul + d]) : 0.0f;
-                float sc_block = 0.0f;
-                for (int ih = 0; ih < 4; ++ih) {
-                    float prod = (d < 128u) ? (s_idx_q[ih][d] * kb) : 0.0f;
-                    float dot = simd_sum(prod);
-                    if (lane == 0u) s_red[warp] = dot;
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (warp == 0u) {
-                        float tot = (lane < 4u) ? s_red[lane] : 0.0f;
-                        tot = simd_sum(tot);
-                        if (lane == 0u) s_score = fmax(tot, 0.0f);
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    sc_block += s_score;
-                }
-                if (d == 0u) {
-                    min_sc = fmin(min_sc, sc_block);
-                    max_sc = fmax(max_sc, sc_block);
+            float w_min = INFINITY, w_max = -INFINITY;
+            for (int32_t blk = int32_t(warp); blk < n_blocks; blk += 8) {
+                float sc = qsa_score_block_warp(idx_k_blk, blk, s_idx_q, lane);
+                if (lane == 0u) {
+                    w_min = fmin(w_min, sc);
+                    w_max = fmax(w_max, sc);
                 }
             }
+            if (lane == 0u) {
+                s_wmin[warp] = w_min;
+                s_wmax[warp] = w_max;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             threadgroup float s_bmin;
             threadgroup float s_bmax;
             if (d == 0u) {
-                s_bmin = (n_blocks > 0) ? min_sc : 0.0f;
-                s_bmax = (n_blocks > 0) ? max_sc : 0.0f;
+                float mn = INFINITY, mx = -INFINITY;
+                for (int w = 0; w < 8; ++w) {
+                    mn = fmin(mn, s_wmin[w]);
+                    mx = fmax(mx, s_wmax[w]);
+                }
+                s_bmin = (n_blocks > 0) ? mn : 0.0f;
+                s_bmax = (n_blocks > 0) ? mx : 0.0f;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float b_min = s_bmin, b_max = s_bmax;
             float inv_span = (b_max > b_min + 1e-6f) ? (63.0f / (b_max - b_min)) : 0.0f;
 
-            for (int32_t blk = 0; blk < n_blocks; ++blk) {
-                float kb = (d < 128u) ? fp8_e4m3_to_f32(idx_k_blk[ulong(blk) * 128ul + d]) : 0.0f;
-                float sc_block = 0.0f;
-                for (int ih = 0; ih < 4; ++ih) {
-                    float prod = (d < 128u) ? (s_idx_q[ih][d] * kb) : 0.0f;
-                    float dot = simd_sum(prod);
-                    if (lane == 0u) s_red[warp] = dot;
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (warp == 0u) {
-                        float tot = (lane < 4u) ? s_red[lane] : 0.0f;
-                        tot = simd_sum(tot);
-                        if (lane == 0u) s_score = fmax(tot, 0.0f);
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    sc_block += s_score;
-                }
-                if (d == 0u) {
-                    int32_t bin = clamp(int32_t((sc_block - b_min) * inv_span), 0, 63);
-                    s_hist[bin] += 1;
+            for (int32_t blk = int32_t(warp); blk < n_blocks; blk += 8) {
+                float sc = qsa_score_block_warp(idx_k_blk, blk, s_idx_q, lane);
+                if (lane == 0u) {
+                    int32_t bin = clamp(int32_t((sc - b_min) * inv_span), 0, 63);
+                    atomic_fetch_add_explicit(&s_hist[bin], 1, memory_order_relaxed);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -793,8 +838,9 @@ kernel void qwen4_qsa_attn_gate_q8_batch_kernel(
             if (d == 0u) {
                 int32_t acc = 0, cut_bin = 0;
                 for (int32_t bin = 63; bin >= 0; --bin) {
-                    if (acc + s_hist[bin] >= keep_blocks) { cut_bin = bin; break; }
-                    acc += s_hist[bin];
+                    int32_t hc = atomic_load_explicit(&s_hist[bin], memory_order_relaxed);
+                    if (acc + hc >= keep_blocks) { cut_bin = bin; break; }
+                    acc += hc;
                 }
                 s_cut_bin = cut_bin;
                 s_tie_budget = max(0, keep_blocks - acc);
@@ -802,65 +848,42 @@ kernel void qwen4_qsa_attn_gate_q8_batch_kernel(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             int32_t cut_bin = s_cut_bin, tie_budget = s_tie_budget;
             int32_t kept = 0, ties_taken = 0;
-            for (int32_t blk = 0; blk < n_blocks && kept < keep_blocks; ++blk) {
-                float kb = (d < 128u) ? fp8_e4m3_to_f32(idx_k_blk[ulong(blk) * 128ul + d]) : 0.0f;
-                float sc_block = 0.0f;
-                for (int ih = 0; ih < 4; ++ih) {
-                    float prod = (d < 128u) ? (s_idx_q[ih][d] * kb) : 0.0f;
-                    float dot = simd_sum(prod);
-                    if (lane == 0u) s_red[warp] = dot;
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (warp == 0u) {
-                        float tot = (lane < 4u) ? s_red[lane] : 0.0f;
-                        tot = simd_sum(tot);
-                        if (lane == 0u) s_score = fmax(tot, 0.0f);
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    sc_block += s_score;
-                }
-                int32_t bin = clamp(int32_t((sc_block - b_min) * inv_span), 0, 63);
-                bool take = (bin > cut_bin) || (bin == cut_bin && ties_taken < tie_budget);
-                if (bin == cut_bin && take) ++ties_taken;
-                if (take) {
-                    ++kept;
-                    for (int32_t u = 0; u < 4; ++u) {
-                        int32_t t = (blk << 2) + u;
-                        ulong kv_base = (ulong(t) * ulong(n_head_kv) + ulong(hk)) * 256ul;
-                        float kd = fp8_e4m3_to_f32(k_cache[kv_base + d]);
-                        float dot = simd_sum(qd * kd);
-                        if (lane == 0u) s_red[warp] = dot;
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        if (warp == 0u) {
-                            float tot = (lane < 8u) ? s_red[lane] : 0.0f;
-                            tot = simd_sum(tot);
-                            if (lane == 0u) s_score = tot;
-                        }
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        float score = s_score;
-                        float m_new = fmax(m_run, score);
-                        float alpha = exp(m_run - m_new);
-                        float p = exp(score - m_new);
-                        float vd = fp8_e4m3_to_f32(v_cache[kv_base + d]);
-                        o_run = o_run * alpha + p * vd;
-                        l_run = l_run * alpha + p;
-                        m_run = m_new;
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int32_t b0 = 0; b0 < n_blocks && kept < keep_blocks; b0 += 8) {
+                int32_t blk = b0 + int32_t(warp);
+                float sc_mine = (blk < n_blocks) ? qsa_score_block_warp(idx_k_blk, blk, s_idx_q, lane) : -INFINITY;
+                if (lane == 0u) s_blk_sc[warp] = sc_mine;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                int32_t cnt = min(8, n_blocks - b0);
+                for (int32_t w = 0; w < cnt && kept < keep_blocks; ++w) {
+                    int32_t bin = clamp(int32_t((s_blk_sc[w] - b_min) * inv_span), 0, 63);
+                    bool take = (bin > cut_bin) || (bin == cut_bin && ties_taken < tie_budget);
+                    if (bin == cut_bin && take) ++ties_taken;
+                    if (take) {
+                        ++kept;
+                        int32_t t0 = (b0 + w) << 2;
+                        qsa_attend_4tokens(qd, k_cache, v_cache, t0, n_head_kv, hk, 256, d, lane, warp,
+                                           s_red4, s_sc4, m_run, l_run, o_run);
                     }
                 }
             }
-            for (int32_t t = local_start; t <= pos; ++t) {
+            int32_t t = local_start;
+            for (; t + 3 <= pos; t += 4) {
+                qsa_attend_4tokens(qd, k_cache, v_cache, t, n_head_kv, hk, 256, d, lane, warp,
+                                   s_red4, s_sc4, m_run, l_run, o_run);
+            }
+            for (; t <= pos; ++t) {
                 ulong kv_base = (ulong(t) * ulong(n_head_kv) + ulong(hk)) * 256ul;
                 float kd = fp8_e4m3_to_f32(k_cache[kv_base + d]);
                 float dot = simd_sum(qd * kd);
-                if (lane == 0u) s_red[warp] = dot;
+                if (lane == 0u) s_red4[0][warp] = dot;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (warp == 0u) {
-                    float tot = (lane < 8u) ? s_red[lane] : 0.0f;
-                    tot = simd_sum(tot);
-                    if (lane == 0u) s_score = tot;
+                    float tot = simd_sum((lane < 8u) ? s_red4[0][lane] : 0.0f);
+                    if (lane == 0u) s_sc4[0] = tot;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                float score = s_score;
+                float score = s_sc4[0];
                 float m_new = fmax(m_run, score);
                 float alpha = exp(m_run - m_new);
                 float p = exp(score - m_new);

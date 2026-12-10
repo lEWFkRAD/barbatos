@@ -637,6 +637,102 @@ impl Qwen4SlotStateGpu {
         Ok(())
     }
 
+    /// Seed this slot's system-prompt `prefix_snap` and QSA KV prefix `[0..snap.pos)` from a
+    /// sibling slot via async D2D memcpys (~0.2 ms for a 21K system prompt vs ~3.5 s cold prefill).
+    /// Synchronizes `stream` before returning so `src` may be unlocked safely immediately after.
+    pub fn clone_prefix_snap_from(
+        &mut self,
+        src: &Qwen4SlotStateGpu,
+        stream: &CudaStream,
+    ) -> Result<bool> {
+        let Some(ref ps) = src.prefix_snap else {
+            return Ok(false);
+        };
+        let sp = ps.pos;
+        if sp == 0
+            || (sp & 3) != 0
+            || ps.tokens.len() != sp
+            || sp > self.max_ctx
+            || src.gdn_ssm.len() > self.gdn_ssm.len()
+            || src.qsa_k.len() > self.qsa_k.len()
+        {
+            return Ok(false);
+        }
+
+        self.pos = 0;
+        self.prefix_tokens.clear();
+        self.prefix_passes = 0;
+        self.reset_gen_penalty_window();
+        if let Some(ref mut cs) = self.conv_snap {
+            cs.pos = 0;
+            cs.tokens.clear();
+        }
+        self.spec.reset_and_invalidate();
+
+        let st = stream.raw();
+        let kv_row_bytes = src.qsa_k[0].bytes() / src.max_ctx;
+        let kv_copy_bytes = sp * kv_row_bytes;
+        let idx_blk_row_bytes = src.qsa_idx_k_blk[0].bytes() / (src.max_ctx / 4);
+        let idx_blk_copy_bytes = (sp / 4) * idx_blk_row_bytes;
+
+        for i in 0..src.qsa_k.len() {
+            check(unsafe {
+                ffi::barbatos_cuda_memcpy_d2d_async(
+                    self.qsa_k[i].as_mut_ptr(),
+                    src.qsa_k[i].as_ptr(),
+                    kv_copy_bytes.min(self.qsa_k[i].bytes()),
+                    st,
+                )
+            })?;
+            check(unsafe {
+                ffi::barbatos_cuda_memcpy_d2d_async(
+                    self.qsa_v[i].as_mut_ptr(),
+                    src.qsa_v[i].as_ptr(),
+                    kv_copy_bytes.min(self.qsa_v[i].bytes()),
+                    st,
+                )
+            })?;
+            check(unsafe {
+                ffi::barbatos_cuda_memcpy_d2d_async(
+                    self.qsa_idx_k_raw[i].as_mut_ptr(),
+                    src.qsa_idx_k_raw[i].as_ptr(),
+                    src.qsa_idx_k_raw[i]
+                        .bytes()
+                        .min(self.qsa_idx_k_raw[i].bytes()),
+                    st,
+                )
+            })?;
+            if idx_blk_copy_bytes > 0 {
+                check(unsafe {
+                    ffi::barbatos_cuda_memcpy_d2d_async(
+                        self.qsa_idx_k_blk[i].as_mut_ptr(),
+                        src.qsa_idx_k_blk[i].as_ptr(),
+                        idx_blk_copy_bytes.min(self.qsa_idx_k_blk[i].bytes()),
+                        st,
+                    )
+                })?;
+            }
+        }
+
+        Self::save_snap_into(
+            &mut self.prefix_snap,
+            sp,
+            ps.ple_prev_tokens,
+            &ps.gdn_ssm,
+            &ps.gdn_conv,
+            &ps.ple_conv_hist,
+            &mut self.spec.dflash2,
+            &ps.tokens,
+            ps.loop_fp,
+            false,
+            stream,
+        )?;
+        self.last_loop_fp = ps.loop_fp;
+        self.eos_token_id = src.eos_token_id;
+        stream.sync()?;
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn save_snap_into(
         target: &mut Option<Qwen4RecurrentSnap>,

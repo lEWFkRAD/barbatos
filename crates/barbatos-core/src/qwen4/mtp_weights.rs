@@ -272,6 +272,8 @@ impl Qwen4MtpWeights {
             experts_quant_type: espec.gu_type,
             experts_blob,
             expert_ptrs,
+            // MTP layer experts are fully device-resident; no pinned host staging.
+            experts_host_staging: None,
         };
         Ok(Self {
             layer,

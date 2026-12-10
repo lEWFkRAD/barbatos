@@ -120,7 +120,7 @@ impl GpuBackendCaps {
                 supports_unified_mmap: true,
                 supports_nvfp4_hw: false,
                 supports_fp8_hw: false,
-                supports_dflash2_kernels: false,
+                supports_dflash2_kernels: true,
                 default_max_exec_rows: 256,
                 default_qwen4_slots: 1,
             }

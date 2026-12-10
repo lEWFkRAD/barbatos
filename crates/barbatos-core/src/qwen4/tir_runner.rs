@@ -8,6 +8,17 @@ use super::loop_guard::decode_utf8_incremental;
 use super::runtime::Qwen4PeerRuntime;
 use super::{Qwen4SamplingParams, Qwen4SlotStateGpu};
 
+/// Whether `fork_think` is enabled for Qwen4 turns (`BARBATOS_QWEN4_FORK_THINK=1|true|on`).
+/// Defaults to `false` to prevent ungrounded child-branch hallucinations.
+pub fn qwen4_fork_think_enabled() -> bool {
+    std::env::var("BARBATOS_QWEN4_FORK_THINK")
+        .map(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+        })
+        .unwrap_or(false)
+}
+
 /// Per-request TIR configuration for Qwen4 (Tier-0 + Tier-1 kernel syscalls + read-only outer tool interception).
 #[derive(Debug, Clone)]
 pub struct Qwen4TirOptions {
@@ -26,6 +37,10 @@ pub struct Qwen4TirOptions {
     pub overlay_tag: Option<String>,
     /// Turn scheduling priority (`X-Barbatos-Priority` / `X-Kiln-Priority`).
     pub priority: crate::TurnPriority,
+    /// Emit OpenAI-compatible per-token logprobs (`choices[0].logprobs.content`).
+    pub logprobs: bool,
+    /// Number of top alternative token logprobs per generated token (`0..=64`).
+    pub top_logprobs: usize,
 }
 
 impl Default for Qwen4TirOptions {
@@ -44,6 +59,8 @@ impl Default for Qwen4TirOptions {
             stop_sequences: Vec::new(),
             overlay_tag: None,
             priority: crate::TurnPriority::Interactive,
+            logprobs: false,
+            top_logprobs: 0,
         }
     }
 }
@@ -1112,5 +1129,28 @@ mod tests {
         assert!(!facts.contains(".hidden"), "dotfiles must be excluded: {facts}");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn qwen4_fork_think_disabled_refuses_in_fsm() {
+        let fsm = barbatos_tir::TirSessionFsm::new(barbatos_tir::TirSessionConfig {
+            mode: barbatos_tir::TirMode::Kernel,
+            tier1_authorized: true,
+            fork_enabled: false,
+            ..Default::default()
+        });
+        assert!(!fsm.config().fork_allowed());
+        let dec = fsm.decide(&barbatos_tir::ToolCall {
+            name: "fork_think".to_string(),
+            arguments: serde_json::json!({"tasks": ["a", "b"]}),
+            raw_payload: String::new(),
+        });
+        match dec {
+            barbatos_tir::TirDispatchDecision::RefusedTier1 { tool_name, reason } => {
+                assert_eq!(tool_name, "fork_think");
+                assert!(reason.contains("currently disabled"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected RefusedTier1 when fork_enabled=false, got {other:?}"),
+        }
     }
 }

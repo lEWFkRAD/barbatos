@@ -6,7 +6,7 @@
     "source": "onyx-linux:yoris-3050-candidate-bench-2026-12-07 (MOD-38); Bonsai-27B-Q1_0 measured on RTX PRO 6000 sm_120, VRAM footprint arch-independent, decode extrapolated to sm_86 bandwidth",
     "engine_commit": null,
     "recorded_at": "2026-12-07T09:30:00-05:00",
-    "profile_sha256": "77fec89f0c4dafad52fae5596be6c9783305a6b687303fb88a3b399b686067ce"
+    "profile_sha256": "f561d1d6de702314e4120ea9fc195d09abfe39c907360629ecdcfa92140cc794"
   },
   "hardware_fingerprint": {
     "vendor": "nvidia",
@@ -53,6 +53,7 @@
     "prefill_chunk_rows": 512,
     "qsa_split_k": null,
     "moe_m_tile": null,
+    "moe_expert_budget_gib": null,
     "tir_enabled": true,
     "nvme_kv_slab": false,
     "extra_env": {}

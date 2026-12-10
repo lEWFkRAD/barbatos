@@ -115,6 +115,7 @@ pub enum EngineEvent {
     ReasoningDelta(String),
     ContentDelta(String),
     ToolCall(Value),
+    TokenLogprob(Value),
     Usage {
         prompt_tokens: usize,
         completion_tokens: usize,
