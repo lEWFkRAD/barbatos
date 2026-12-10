@@ -116,11 +116,119 @@ pub struct Qwen4RecurrentSnap {
     pub ple_conv_hist: DeviceBuf,
 }
 
-/// Grouped per-slot speculative decoding state (DFlash2 KV ring + future MTP hidden state).
+/// Byte sizes for one QSA visit's worth of MTP slot buffers, computed
+/// exactly as `alloc_for_passes` sizes a main-model QSA visit:
+/// `(kv_bytes, idx_raw_bytes, idx_blk_bytes, hidden_bytes)` where
+/// `kv_bytes = max_ctx_aligned * n_head_kv * head_dim` (FP8 K and V each),
+/// `idx_raw_bytes = 32 * indexer_head_dim * 4` (F32 ring),
+/// `idx_blk_bytes = (max_ctx_aligned / 4) * indexer_head_dim` (FP8), and
+/// `hidden_bytes = hc_count * n_embd * 4` (F32 4-stream hidden, `[8192]`).
+/// Pure / GPU-free so unit tests can pin the math.
+pub fn mtp_slot_sizes(
+    g: &barbatos_loader::Qwen4ModelGeometry,
+    max_ctx: usize,
+) -> (usize, usize, usize, usize) {
+    let max_ctx_aligned = max_ctx.div_ceil(4) * 4;
+    let kv_bytes = max_ctx_aligned * g.n_head_kv * g.head_dim;
+    let idx_raw_bytes = 32 * g.indexer_head_dim * 4;
+    let idx_blk_bytes = (max_ctx_aligned / 4) * g.indexer_head_dim;
+    let hidden_bytes = g.hc_count * g.n_embd * 4;
+    (kv_bytes, idx_raw_bytes, idx_blk_bytes, hidden_bytes)
+}
+
+/// Per-slot state for the MTP (NextN) head: exactly ONE QSA visit's worth
+/// of KV buffers plus the captured 4-stream hidden. Allocated LAZILY via
+/// `Qwen4SlotStateGpu::ensure_mtp_state` — `alloc_for_passes` never
+/// allocates it, so DFlash2/None modes pay nothing. QSA KV is positional /
+/// append-only, so rollback is just rewinding `mtp_pos`; entries past the
+/// committed length are overwritten by the next draft block.
+pub struct Qwen4MtpSlotState {
+    pub qsa_k: DeviceBuf,
+    pub qsa_v: DeviceBuf,
+    pub qsa_idx_k_raw: DeviceBuf,
+    pub qsa_idx_k_blk: DeviceBuf,
+    /// Aligned KV capacity matching the owning slot's `max_ctx`.
+    pub max_ctx: usize,
+    /// Append cursor into the MTP KV buffers (one entry per drafted token).
+    pub mtp_pos: usize,
+    /// Base `mtp_pos` before the most recent speculative draft block (for exact rollback).
+    pub last_draft_base_mtp_pos: usize,
+    /// Target `pos0` at which the most recent speculative draft block started.
+    pub last_draft_target_pos0: usize,
+    /// Captured 4-stream hidden `[hc_count * n_embd]` F32 (`[8192]`).
+    pub hidden: DeviceBuf,
+    pub has_hidden: bool,
+}
+
+impl Qwen4MtpSlotState {
+    pub fn alloc(w: &Qwen4Weights, max_ctx: usize, stream: &CudaStream) -> Result<Self> {
+        let max_ctx_aligned = max_ctx.div_ceil(4) * 4;
+        let (kv_bytes, idx_raw_bytes, idx_blk_bytes, hidden_bytes) =
+            mtp_slot_sizes(&w.geometry, max_ctx);
+        let mut qsa_k = DeviceBuf::alloc(kv_bytes)?;
+        let mut qsa_v = DeviceBuf::alloc(kv_bytes)?;
+        let mut qsa_idx_k_raw = DeviceBuf::alloc(idx_raw_bytes)?;
+        let mut qsa_idx_k_blk = DeviceBuf::alloc(idx_blk_bytes)?;
+        let mut hidden = DeviceBuf::alloc(hidden_bytes)?;
+        qsa_k.zero_async(stream)?;
+        qsa_v.zero_async(stream)?;
+        qsa_idx_k_raw.zero_async(stream)?;
+        qsa_idx_k_blk.zero_async(stream)?;
+        hidden.zero_async(stream)?;
+        stream.sync()?;
+        Ok(Self {
+            qsa_k,
+            qsa_v,
+            qsa_idx_k_raw,
+            qsa_idx_k_blk,
+            max_ctx: max_ctx_aligned,
+            mtp_pos: 0,
+            last_draft_base_mtp_pos: 0,
+            last_draft_target_pos0: 0,
+            hidden,
+            has_hidden: false,
+        })
+    }
+
+    /// Rewind the draft cursor and drop the captured hidden (buffers stay
+    /// allocated for reuse).
+    pub fn reset(&mut self) {
+        self.mtp_pos = 0;
+        self.last_draft_base_mtp_pos = 0;
+        self.last_draft_target_pos0 = 0;
+        self.has_hidden = false;
+    }
+
+    /// Rewind speculative MTP KV entries past `keep_pos` (target sequence position).
+    pub fn rollback_to_target_pos(&mut self, keep_pos: usize) {
+        self.mtp_pos = compute_mtp_rollback_pos(
+            self.mtp_pos,
+            self.last_draft_base_mtp_pos,
+            self.last_draft_target_pos0,
+            keep_pos,
+        );
+    }
+}
+
+/// Pure arithmetic for MTP KV cursor rollback after target verification or mid-block TIR rollback.
+pub(crate) fn compute_mtp_rollback_pos(
+    cur_mtp_pos: usize,
+    base_mtp_pos: usize,
+    draft_target_pos0: usize,
+    keep_pos: usize,
+) -> usize {
+    let kept = keep_pos.saturating_sub(draft_target_pos0);
+    base_mtp_pos.saturating_add(kept).min(cur_mtp_pos)
+}
+
+/// Grouped per-slot speculative decoding state (DFlash2 KV ring + lazy MTP state).
 #[derive(Default)]
 pub struct Qwen4SpecSlotState {
     /// Lazily allocated 5-layer FP16 sliding-window KV ring (~20 MiB) for Qwen4 DFlash2 drafter.
     pub dflash2: Option<Qwen4Dflash2SlotState>,
+    /// Lazily allocated MTP (NextN) head state (one QSA visit of KV + captured 4-stream hidden).
+    /// Allocated ONLY by `ensure_mtp_state` on first MTP use — never by `alloc_for_passes`.
+    pub mtp: Option<Qwen4MtpSlotState>,
     /// Last target sequence position whose final hidden state is valid for an MTP drafter.
     pub mtp_hidden_pos: Option<usize>,
 }
@@ -134,6 +242,9 @@ impl Qwen4SpecSlotState {
         if let Some(ref mut df2) = self.dflash2 {
             df2.reset();
             df2.invalidate_snaps();
+        }
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.reset();
         }
         self.mtp_hidden_pos = None;
     }
@@ -154,6 +265,9 @@ impl Qwen4SpecSlotState {
             if !ok {
                 df2.reset();
             }
+        }
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.reset();
         }
         self.mtp_hidden_pos = None;
         Ok(())
@@ -355,6 +469,16 @@ impl Qwen4SlotStateGpu {
             session_id: None,
             last_used_unix: 0,
         })
+    }
+
+    /// Lazily allocate this slot's MTP state on first use ONLY. Called by
+    /// the MTP draft path and by hidden capture; never from
+    /// `alloc_for_passes`, so non-MTP modes allocate nothing.
+    pub fn ensure_mtp_state(&mut self, w: &Qwen4Weights, stream: &CudaStream) -> Result<()> {
+        if self.spec.mtp.is_none() {
+            self.spec.mtp = Some(Qwen4MtpSlotState::alloc(w, self.max_ctx, stream)?);
+        }
+        Ok(())
     }
 
     pub fn reset_gen_penalty_window(&mut self) {

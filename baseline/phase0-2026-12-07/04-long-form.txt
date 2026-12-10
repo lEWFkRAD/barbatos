@@ -1,0 +1,13 @@
+
+
+## Why Speculative Decoding Accelerates LLM Inference Without Altering Its Output
+
+Standard autoregressive decoding in large language models is painfully sequential: generating *N* tokens requires *N* separate forward passes through the model. Each pass is bottlenecked not by computation but by memory bandwidth — the model must load its billions of parameters from VRAM just to produce a single token. This leaves most of the GPU's compute capacity idle. Speculative decoding exploits this idle capacity to achieve a genuine speedup, and remarkably, it does so without altering the model's output distribution in any way.
+
+The technique pairs a large "target" model with a small, fast "draft" model. The draft model autoregressively generates a short sequence of candidate tokens — say, *k* tokens — at minimal cost. The target model then evaluates all *k* candidates in a single parallel forward pass, producing a probability distribution at each position. This parallel verification is the source of the speedup: because the target model's weights are loaded into memory once regardless, evaluating multiple positions simultaneously is nearly as cheap as evaluating one.
+
+The critical question is how the method preserves the exact output distribution. Naïvely accepting or rejecting draft tokens would introduce bias. Instead, speculative decoding employs a **rejection sampling** scheme rooted in a classic result from statistics. At each position, the draft token is accepted with probability min(1, *p*(*x*) / *q*(*x*)), where *p* is the target model's probability and *q* is the draft model's probability for that token. If the token is rejected, a correction token is sampled from the residual distribution max(0, *p*(*x*) − *q*(*x*)), normalized. This procedure is mathematically equivalent to sampling directly from *p*, a fact provable by showing that the acceptance-and-correction process reproduces the target distribution exactly at every step.
+
+The result is elegant: the expected number of tokens accepted per verification pass depends on how well the draft model approximates the target, but the *distribution* of the final output is identical to pure autoregressive decoding from the target model alone. In practice, speedups of 2–3× are common when the draft model is a reasonable approximation.
+
+Speculative decoding thus transforms a fundamentally sequential, memory-bound problem into a partially parallel one, all while preserving the model's behavior with mathematical precision. It is a rare instance where an inference optimization is not merely an approximation but a provably exact acceleration.
