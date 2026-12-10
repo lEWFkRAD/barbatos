@@ -258,7 +258,7 @@ fn f32_to_f16_bits(v: f32) -> u16 {
 
 /// Upload an AoS Q8_0 (or per-row scaled `dense_i8`) tensor repacked into SoA `[qs_all | ds_all]`
 /// for 128-bit `int4` coalesced loads, Blackwell PDL, and 256-thread SMEM-tiled `tile64` INT8 Tensor Core MMA.
-fn upload_q8_0_soa_tensor(pack: &BasaltContainer, name: &str, stream: &CudaStream) -> Result<(DeviceBuf, usize)> {
+pub(crate) fn upload_q8_0_soa_tensor(pack: &BasaltContainer, name: &str, stream: &CudaStream) -> Result<(DeviceBuf, usize)> {
     let soa = if let Some(spec) = pack.tensor_meta(name) {
         let bytes = spec.bytes as usize;
         if bytes % 34 != 0 {
@@ -295,7 +295,7 @@ fn upload_q8_0_soa_tensor(pack: &BasaltContainer, name: &str, stream: &CudaStrea
 
 /// Parallel CPU quantization of BF16 tensor (`[rows, cols]`) -> Q8_0 SoA `[qs_all | ds_all]`
 /// (falls back directly to `upload_q8_0_soa_tensor` if the pack already stores the tensor as Q8_0 or `dense_i8`).
-fn upload_bf16_as_q8_0_soa(
+pub(crate) fn upload_bf16_as_q8_0_soa(
     pack: &BasaltContainer,
     name: &str,
     rows: usize,
@@ -407,7 +407,7 @@ fn upload_bf16_as_q8_0_soa(
     Ok((dev, soa_bytes))
 }
 
-fn upload_tensor(pack: &BasaltContainer, name: &str, stream: &CudaStream) -> Result<(DeviceBuf, usize)> {
+pub(crate) fn upload_tensor(pack: &BasaltContainer, name: &str, stream: &CudaStream) -> Result<(DeviceBuf, usize)> {
     let spec = pack
         .tensor_meta(name)
         .ok_or_else(|| anyhow!("missing Qwen4 tensor '{name}'"))?;
@@ -496,36 +496,9 @@ impl Qwen4Weights {
         let force_bf16_hc = std::env::var("BARBATOS_QWEN4_BF16_HC")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let hc_dim = g.hc_count * g.n_embd;
         let load_hc = |norm_name: &str, down_name: &str, up_name: &str, inj_name: Option<&str>|
          -> Result<(Qwen4HcWeights, usize)> {
-            let (norm, b1) = upload_tensor(&pack, norm_name, stream)?;
-            let (down, up, down_q8_soa, up_q8_soa, b23) = if force_bf16_hc {
-                let (d, b2) = upload_tensor(&pack, down_name, stream)?;
-                let (u, b3) = upload_tensor(&pack, up_name, stream)?;
-                (Some(d), Some(u), None, None, b2 + b3)
-            } else {
-                let (dq, b2) = upload_bf16_as_q8_0_soa(&pack, down_name, g.hc_lowrank, hc_dim, stream)?;
-                let (uq, b3) = upload_bf16_as_q8_0_soa(&pack, up_name, hc_dim, g.hc_lowrank, stream)?;
-                (None, None, Some(dq), Some(uq), b2 + b3)
-            };
-            let (inject, b4) = if let Some(iname) = inj_name {
-                let (ib, bi) = upload_tensor(&pack, iname, stream)?;
-                (Some(ib), bi)
-            } else {
-                (None, 0)
-            };
-            Ok((
-                Qwen4HcWeights {
-                    norm,
-                    down,
-                    up,
-                    down_q8_soa,
-                    up_q8_soa,
-                    inject,
-                },
-                b1 + b23 + b4,
-            ))
+            load_hc_weights(&pack, stream, force_bf16_hc, &g, norm_name, down_name, up_name, inj_name)
         };
 
         let (output_hc, b_ohc) = load_hc(
@@ -895,6 +868,49 @@ impl Qwen4Weights {
             vision,
         })
     }
+}
+
+/// Shared HC-block loader used by both `Qwen4Weights::load` and `Qwen4MtpWeights::load`:
+/// uploads BF16 when `BARBATOS_QWEN4_BF16_HC=1`, otherwise requantizes `down`/`up` to Q8_0 SoA.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_hc_weights(
+    pack: &BasaltContainer,
+    stream: &CudaStream,
+    force_bf16_hc: bool,
+    g: &Qwen4ModelGeometry,
+    norm_name: &str,
+    down_name: &str,
+    up_name: &str,
+    inj_name: Option<&str>,
+) -> Result<(Qwen4HcWeights, usize)> {
+    let hc_dim = g.hc_count * g.n_embd;
+    let (norm, b1) = upload_tensor(pack, norm_name, stream)?;
+    let (down, up, down_q8_soa, up_q8_soa, b23) = if force_bf16_hc {
+        let (d, b2) = upload_tensor(pack, down_name, stream)?;
+        let (u, b3) = upload_tensor(pack, up_name, stream)?;
+        (Some(d), Some(u), None, None, b2 + b3)
+    } else {
+        let (dq, b2) = upload_bf16_as_q8_0_soa(pack, down_name, g.hc_lowrank, hc_dim, stream)?;
+        let (uq, b3) = upload_bf16_as_q8_0_soa(pack, up_name, hc_dim, g.hc_lowrank, stream)?;
+        (None, None, Some(dq), Some(uq), b2 + b3)
+    };
+    let (inject, b4) = if let Some(iname) = inj_name {
+        let (ib, bi) = upload_tensor(pack, iname, stream)?;
+        (Some(ib), bi)
+    } else {
+        (None, 0)
+    };
+    Ok((
+        Qwen4HcWeights {
+            norm,
+            down,
+            up,
+            down_q8_soa,
+            up_q8_soa,
+            inject,
+        },
+        b1 + b23 + b4,
+    ))
 }
 
 #[cfg(test)]

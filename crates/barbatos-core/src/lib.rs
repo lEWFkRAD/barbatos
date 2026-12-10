@@ -31,9 +31,11 @@ pub use qwen4_dflash2::{
 };
 pub use qwen4::{Qwen4TokenLogprob, Qwen4TopLogprob};
 pub use qwen4_executor::{
-    compute_ple_row_ids, Qwen4DraftBackend, Qwen4Drafter, Qwen4Executor, Qwen4LoopConfig,
-    Qwen4SamplingParams, Qwen4SlotStateGpu, Qwen4SpecSlotState, Qwen4SpecStepResult, SpecMethod,
-    SpecTapRequest, TopKLogitSummary, QWEN4_MAX_BATCH_DECODE, QWEN4_MAX_EXEC_ROWS,
+    compute_ple_row_ids, mtp_slot_sizes, mtp_tensor_names, Qwen4DraftBackend, Qwen4Drafter,
+    Qwen4Executor, Qwen4LoopConfig, Qwen4MtpRuntime, Qwen4MtpScratch, Qwen4MtpSlotState,
+    Qwen4MtpWeights, Qwen4SamplingParams, Qwen4SlotStateGpu, Qwen4SpecSlotState,
+    Qwen4SpecStepResult, SpecMethod, SpecTapRequest, TopKLogitSummary, QMTP_DEFAULT_MAX_DRAFTS,
+    QWEN4_MAX_BATCH_DECODE, QWEN4_MAX_EXEC_ROWS,
 };
 pub use qwen4_loop_v4::{Qwen4LoopAdapterV4, Qwen4LoopV4Meta};
 pub use qwen4_weights::{

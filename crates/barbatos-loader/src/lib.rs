@@ -12,7 +12,7 @@ pub use tokenizer::{
     vision_image_sentinel, ChatImage, ChatMessage, ChatTemplateOptions, InklingTokenizer,
 };
 pub use traits::{
-    DenseI8TensorSpec, Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry, ModelArch, ModelPack,
-    PleTableSpec, Qwen4ModelGeometry, Qwen4Visit, TensorSpec, TokenizerAssets, VisionTowerSpec,
-    Visit,
+    detect_mtp_geometry, DenseI8TensorSpec, Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry,
+    ModelArch, ModelPack, MtpGeometry, PleTableSpec, Qwen4ModelGeometry, Qwen4Visit, TensorSpec,
+    TokenizerAssets, VisionTowerSpec, Visit,
 };
