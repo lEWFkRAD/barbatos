@@ -15,7 +15,7 @@ use crate::platform_io::{read_exact_at as file_read_exact_at, MmapRegion};
 use crate::traits::{
     detect_mtp_geometry, DenseI8TensorSpec, Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry,
     ModelArch, ModelPack, MtpGeometry, PleTableSpec, Qwen4ModelGeometry, TensorSpec,
-    TokenizerAssets,
+    TokenizerAssets, VisionTowerSpec,
 };
 
 pub const BASALTMF_MAGIC: &[u8; 8] = b"BASALTMF";
@@ -23,6 +23,8 @@ pub const BASALTMF_VERSION: u32 = 2;
 pub const HEADER_SIZE: usize = 64;
 pub const SECTION_ENTRY_SIZE: usize = 128;
 pub const SECTION_ALIGN: u64 = 2 << 20;
+/// BASALTMF section holding the Qwen3-VL vision tower + merger projector weights.
+pub const VISION_SECTION: &str = "vision/mmproj";
 const MAX_SECTIONS: usize = 4096;
 const MAX_METADATA_SECTION_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_PLE_ROW_BYTES: usize = 136;
@@ -75,6 +77,243 @@ fn read_section_verified_file(
     Ok(buf)
 }
 
+/// Per-block tensor suffixes every ViT block must enumerate (12 tensors per block).
+const VISION_BLOCK_SUFFIXES: [&str; 12] = [
+    "attn.qkv.weight",
+    "attn.qkv.bias",
+    "attn.proj.weight",
+    "attn.proj.bias",
+    "mlp.linear_fc1.weight",
+    "mlp.linear_fc1.bias",
+    "mlp.linear_fc2.weight",
+    "mlp.linear_fc2.bias",
+    "norm1.weight",
+    "norm1.bias",
+    "norm2.weight",
+    "norm2.bias",
+];
+
+/// Derive the vision-tower configuration from the tensors enumerated in the
+/// `vision/mmproj` section (see `docs/vision-design.md` sections 2-3).
+///
+/// Returns `Ok(None)` when the pack enumerates no vision tensors at all —
+/// vision support is additive and keyed off the tensor enumeration, never
+/// off section presence alone (the archived Inkling RSI-v3 pack carries a
+/// `vision/mmproj` section with zero enumerated vision tensors). A pack
+/// that enumerates *some* vision tensors but fails validation is a corrupt
+/// or mismatched pack: fail loudly instead of silently dropping its tower.
+fn derive_vision_tower(
+    sections: &BTreeMap<String, SectionEntry>,
+    vision_tensors: &BTreeMap<String, TensorSpec>,
+) -> Result<Option<VisionTowerSpec>> {
+    if vision_tensors.is_empty() {
+        return Ok(None);
+    }
+    let sec = sections.get(VISION_SECTION).ok_or_else(|| {
+        anyhow!("vision tensors are enumerated but section '{VISION_SECTION}' is missing")
+    })?;
+    let get = |name: &str| -> Result<&TensorSpec> {
+        vision_tensors
+            .get(name)
+            .ok_or_else(|| anyhow!("vision tower is missing required tensor '{name}'"))
+    };
+    let expect_shape = |name: &str, shape: &[u64], want: &[u64]| -> Result<()> {
+        if shape != want {
+            bail!("vision tensor '{name}' has shape {shape:?}, expected {want:?}");
+        }
+        Ok(())
+    };
+
+    // Patch embed: stored shape is GGUF dim order [kw, kh, temporal, in_ch, out_ch].
+    let patch_w = get("model.visual.patch_embed.proj.weight")?;
+    if patch_w.shape.len() != 5 {
+        bail!(
+            "vision tensor 'model.visual.patch_embed.proj.weight' has shape {:?}, expected 5 dims [kw, kh, temporal, in_ch, out_ch]",
+            patch_w.shape
+        );
+    }
+    let (kw, kh) = (patch_w.shape[0], patch_w.shape[1]);
+    if kw != kh || kw == 0 {
+        bail!("vision patch_embed kernel {kw}x{kh} is not a non-zero square");
+    }
+    let patch_size = kw as usize;
+    let temporal_patch = patch_w.shape[2] as usize;
+    let in_channels = patch_w.shape[3] as usize;
+    let hidden_size = patch_w.shape[4] as usize;
+    if temporal_patch == 0 || in_channels == 0 || hidden_size == 0 {
+        bail!(
+            "vision patch_embed shape {:?} has a zero temporal/channel/hidden dim",
+            patch_w.shape
+        );
+    }
+    let dtype_name = patch_w.dtype_name.clone();
+    expect_shape(
+        "model.visual.patch_embed.proj.bias",
+        &get("model.visual.patch_embed.proj.bias")?.shape,
+        &[hidden_size as u64],
+    )?;
+
+    // Position embedding: [hidden, rows] in stored order.
+    let pos_w = get("model.visual.pos_embed.weight")?;
+    if pos_w.shape.len() != 2 || pos_w.shape[0] != hidden_size as u64 || pos_w.shape[1] == 0 {
+        bail!(
+            "vision tensor 'model.visual.pos_embed.weight' has shape {:?}, expected [{hidden_size}, rows]",
+            pos_w.shape
+        );
+    }
+    let pos_embed_len = pos_w.shape[1] as usize;
+
+    // Blocks: indices must be contiguous 0..n_blocks, each with the full tensor set.
+    let mut block_idx: Vec<usize> = Vec::new();
+    for name in vision_tensors.keys() {
+        if let Some(rest) = name.strip_prefix("model.visual.blocks.") {
+            if let Some((idx, _)) = rest.split_once('.') {
+                if let Ok(i) = idx.parse::<usize>() {
+                    block_idx.push(i);
+                }
+            }
+        }
+    }
+    block_idx.sort_unstable();
+    block_idx.dedup();
+    if block_idx.is_empty() {
+        bail!("vision tower enumerates no 'model.visual.blocks.*' tensors");
+    }
+    let n_blocks = block_idx.len();
+    if block_idx != (0..n_blocks).collect::<Vec<_>>() {
+        bail!("vision block indices {block_idx:?} are not contiguous 0..{n_blocks}");
+    }
+    let mut mlp_size = 0usize;
+    for i in 0..n_blocks {
+        for suffix in VISION_BLOCK_SUFFIXES {
+            let name = format!("model.visual.blocks.{i}.{suffix}");
+            let t = get(&name)?;
+            match suffix {
+                "mlp.linear_fc1.weight" => {
+                    if t.shape.len() != 2 || t.shape[0] != hidden_size as u64 || t.shape[1] == 0 {
+                        bail!(
+                            "vision tensor '{name}' has shape {:?}, expected [{hidden_size}, mlp]",
+                            t.shape
+                        );
+                    }
+                    if i == 0 {
+                        mlp_size = t.shape[1] as usize;
+                    } else if t.shape[1] as usize != mlp_size {
+                        bail!(
+                            "vision tensor '{name}' MLP size {} differs from block 0 ({mlp_size})",
+                            t.shape[1]
+                        );
+                    }
+                }
+                "mlp.linear_fc1.bias" => {
+                    expect_shape(&name, &t.shape, &[mlp_size as u64])?;
+                }
+                "mlp.linear_fc2.weight" => {
+                    expect_shape(&name, &t.shape, &[mlp_size as u64, hidden_size as u64])?;
+                }
+                "attn.qkv.weight" => {
+                    expect_shape(
+                        &name,
+                        &t.shape,
+                        &[hidden_size as u64, (hidden_size * 3) as u64],
+                    )?;
+                }
+                "attn.qkv.bias" => {
+                    expect_shape(&name, &t.shape, &[(hidden_size * 3) as u64])?;
+                }
+                "attn.proj.weight" => {
+                    expect_shape(&name, &t.shape, &[hidden_size as u64, hidden_size as u64])?;
+                }
+                _ => {
+                    expect_shape(&name, &t.shape, &[hidden_size as u64])?;
+                }
+            }
+        }
+    }
+    if mlp_size == 0 {
+        bail!("vision tower MLP size could not be derived from block 0 linear_fc1");
+    }
+
+    // Merger: norm on hidden, fc1 from hidden*merge^2, fc2 to the output width.
+    expect_shape(
+        "model.visual.merger.norm.weight",
+        &get("model.visual.merger.norm.weight")?.shape,
+        &[hidden_size as u64],
+    )?;
+    expect_shape(
+        "model.visual.merger.norm.bias",
+        &get("model.visual.merger.norm.bias")?.shape,
+        &[hidden_size as u64],
+    )?;
+    let fc1 = get("model.visual.merger.linear_fc1.weight")?;
+    if fc1.shape.len() != 2 || fc1.shape[1] != fc1.shape[0] {
+        bail!(
+            "vision tensor 'model.visual.merger.linear_fc1.weight' has shape {:?}, expected a square [inner, inner]",
+            fc1.shape
+        );
+    }
+    let merger_inner = fc1.shape[0] as usize;
+    if !merger_inner.is_multiple_of(hidden_size) {
+        bail!(
+            "vision merger inner dim {merger_inner} is not a multiple of hidden size {hidden_size}"
+        );
+    }
+    let merge_area = merger_inner / hidden_size;
+    let spatial_merge = (merge_area as f64).sqrt() as usize;
+    if spatial_merge == 0 || spatial_merge * spatial_merge != merge_area {
+        bail!(
+            "vision merger inner/hidden ratio {merge_area} is not a perfect square (spatial merge area)"
+        );
+    }
+    expect_shape(
+        "model.visual.merger.linear_fc1.bias",
+        &get("model.visual.merger.linear_fc1.bias")?.shape,
+        &[merger_inner as u64],
+    )?;
+    let fc2 = get("model.visual.merger.linear_fc2.weight")?;
+    if fc2.shape.len() != 2 || fc2.shape[0] != merger_inner as u64 || fc2.shape[1] == 0 {
+        bail!(
+            "vision tensor 'model.visual.merger.linear_fc2.weight' has shape {:?}, expected [{merger_inner}, out]",
+            fc2.shape
+        );
+    }
+    let out_dim = fc2.shape[1] as usize;
+    expect_shape(
+        "model.visual.merger.linear_fc2.bias",
+        &get("model.visual.merger.linear_fc2.bias")?.shape,
+        &[out_dim as u64],
+    )?;
+
+    // One dtype across the whole tower (the reference conversion is uniform BF16).
+    for t in vision_tensors.values() {
+        if t.dtype_name != dtype_name {
+            bail!(
+                "vision tensor '{}' has dtype {}, expected uniform {dtype_name}",
+                t.name,
+                t.dtype_name
+            );
+        }
+    }
+
+    Ok(Some(VisionTowerSpec {
+        section: VISION_SECTION.to_string(),
+        file_offset: sec.offset,
+        section_bytes: sec.bytes,
+        tensor_count: vision_tensors.len(),
+        n_blocks,
+        hidden_size,
+        mlp_size,
+        patch_size,
+        temporal_patch,
+        in_channels,
+        pos_embed_len,
+        spatial_merge,
+        merger_inner,
+        out_dim,
+        dtype_name,
+    }))
+}
+
 pub struct BasaltContainer {
     path: PathBuf,
     file: File,
@@ -91,6 +330,9 @@ pub struct BasaltContainer {
     rsi_patch_tag: Option<String>,
     ple_mmap: Option<MmapRegion>,
     token_embd_mmap: Option<MmapRegion>,
+    vision: Option<VisionTowerSpec>,
+    vision_tensors: BTreeMap<String, TensorSpec>,
+    vision_mmap: Option<MmapRegion>,
     ple_prewarm_stop: Arc<AtomicBool>,
 }
 
@@ -818,6 +1060,29 @@ impl BasaltContainer {
             }
         }
 
+        // Enumerate the optional vision tower from the `vision/mmproj` tensor
+        // table (additive: packs without enumerated vision tensors load exactly
+        // as before). Cross-check the merger output width against the Qwen4
+        // embedding width when both are known.
+        let vision_tensors: BTreeMap<String, TensorSpec> = tensors
+            .iter()
+            .filter(|(_, t)| t.section == VISION_SECTION)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let vision = derive_vision_tower(&sections, &vision_tensors)?;
+        if let (Some(vs), Some(qg)) = (&vision, &qwen4_geometry) {
+            if vs.out_dim != qg.n_embd {
+                bail!(
+                    "vision merger output dim {} != Qwen4 embedding length {}",
+                    vs.out_dim,
+                    qg.n_embd
+                );
+            }
+        }
+        let vision_mmap = vision
+            .as_ref()
+            .and_then(|vs| MmapRegion::map_section(&file, vs.file_offset, vs.section_bytes));
+
         // Parse optional `meta.dense_i8.tensors` (per-row scaled int8 projections)
         let mut dense_i8_tensors = BTreeMap::new();
         if let Some(d8_obj) = meta.get("dense_i8").and_then(|v| v.as_object()) {
@@ -1065,6 +1330,9 @@ impl BasaltContainer {
             rsi_patch_tag,
             ple_mmap,
             token_embd_mmap,
+            vision,
+            vision_tensors,
+            vision_mmap,
             ple_prewarm_stop,
         })
     }
@@ -1087,6 +1355,25 @@ impl BasaltContainer {
 
     pub fn tensor_count(&self) -> usize {
         self.tensors.len()
+    }
+
+    /// Vision tower spec when the pack enumerates a `vision/mmproj` tower.
+    pub fn vision_tower(&self) -> Option<&VisionTowerSpec> {
+        self.vision.as_ref()
+    }
+
+    /// Tensor table restricted to the `vision/mmproj` section (empty without a tower).
+    pub fn vision_tensors(&self) -> &BTreeMap<String, TensorSpec> {
+        &self.vision_tensors
+    }
+
+    pub fn vision_tensor(&self, name: &str) -> Option<&TensorSpec> {
+        self.vision_tensors.get(name)
+    }
+
+    /// Read-only mmap over the whole `vision/mmproj` section, when mapped.
+    pub fn vision_mmap(&self) -> Option<&MmapRegion> {
+        self.vision_mmap.as_ref()
     }
 
     pub fn rsi_patch_tag(&self) -> Option<&str> {
@@ -1319,6 +1606,10 @@ impl ModelPack for BasaltContainer {
 
     fn qwen4_geometry(&self) -> Option<&Qwen4ModelGeometry> {
         self.qwen4_geometry.as_ref()
+    }
+
+    fn vision_tower(&self) -> Option<&VisionTowerSpec> {
+        self.vision.as_ref()
     }
 
     fn dflash2_geometry(&self) -> Option<&Dflash2Geometry> {
@@ -1822,5 +2113,239 @@ mod tests {
         let assets = pack.tokenizer_assets().unwrap();
         let tok = crate::Qwen4Tokenizer::from_assets(&assets).unwrap();
         assert_eq!(tok.vocab_size(), 248_320);
+    }
+
+    /// (name, stored shape) pairs for a synthetic Qwen3-VL tower with `n_blocks` blocks.
+    fn vision_tensor_shapes(n_blocks: usize) -> Vec<(String, Vec<u64>)> {
+        let mut v: Vec<(String, Vec<u64>)> = Vec::new();
+        v.push((
+            "model.visual.patch_embed.proj.weight".to_string(),
+            vec![16, 16, 2, 3, 1152],
+        ));
+        v.push(("model.visual.patch_embed.proj.bias".to_string(), vec![1152]));
+        v.push((
+            "model.visual.pos_embed.weight".to_string(),
+            vec![1152, 2304],
+        ));
+        for i in 0..n_blocks {
+            let p = format!("model.visual.blocks.{i}");
+            v.push((format!("{p}.attn.qkv.weight"), vec![1152, 3456]));
+            v.push((format!("{p}.attn.qkv.bias"), vec![3456]));
+            v.push((format!("{p}.attn.proj.weight"), vec![1152, 1152]));
+            v.push((format!("{p}.attn.proj.bias"), vec![1152]));
+            v.push((format!("{p}.mlp.linear_fc1.weight"), vec![1152, 4304]));
+            v.push((format!("{p}.mlp.linear_fc1.bias"), vec![4304]));
+            v.push((format!("{p}.mlp.linear_fc2.weight"), vec![4304, 1152]));
+            v.push((format!("{p}.mlp.linear_fc2.bias"), vec![1152]));
+            v.push((format!("{p}.norm1.weight"), vec![1152]));
+            v.push((format!("{p}.norm1.bias"), vec![1152]));
+            v.push((format!("{p}.norm2.weight"), vec![1152]));
+            v.push((format!("{p}.norm2.bias"), vec![1152]));
+        }
+        v.push(("model.visual.merger.norm.weight".to_string(), vec![1152]));
+        v.push(("model.visual.merger.norm.bias".to_string(), vec![1152]));
+        v.push((
+            "model.visual.merger.linear_fc1.weight".to_string(),
+            vec![4608, 4608],
+        ));
+        v.push((
+            "model.visual.merger.linear_fc1.bias".to_string(),
+            vec![4608],
+        ));
+        v.push((
+            "model.visual.merger.linear_fc2.weight".to_string(),
+            vec![4608, 2048],
+        ));
+        v.push((
+            "model.visual.merger.linear_fc2.bias".to_string(),
+            vec![2048],
+        ));
+        v
+    }
+
+    fn synthetic_qwen4_meta(with_vision: bool, drop_tensor: Option<&str>) -> serde_json::Value {
+        let mut meta = serde_json::json!({
+            "arch": "qwen4_moe",
+            "name": "test-qwen4-vision",
+            "gguf_kv": {
+                "qwen4_moe.block_count": 1,
+                "qwen4_moe.embedding_length": 2048,
+                "qwen4_moe.attention.head_count": 4,
+                "qwen4_moe.attention.head_count_kv": 2,
+                "qwen4_moe.attention.key_length": 16,
+                "qwen4_moe.attention.full_pattern": [true],
+                "qwen4_moe.expert_count": 2,
+                "qwen4_moe.ple.total_rows": 100,
+                "qwen4_moe.ple.row_bytes": 72,
+                "qwen4_moe.ple.embed_dim": 2048
+            }
+        });
+        if with_vision {
+            let mut tmap = serde_json::Map::new();
+            let mut off = 0u64;
+            for (name, shape) in vision_tensor_shapes(2) {
+                if Some(name.as_str()) == drop_tensor {
+                    continue;
+                }
+                tmap.insert(
+                    name,
+                    serde_json::json!({
+                        "section": "vision/mmproj",
+                        "offset": off,
+                        "bytes": 16,
+                        "type_id": 30,
+                        "type": "BF16",
+                        "shape": shape,
+                    }),
+                );
+                off += 16;
+            }
+            meta["tensors"] = serde_json::Value::Object(tmap);
+        }
+        meta
+    }
+
+    fn write_synthetic_vision_pack(path: &Path, meta: &serde_json::Value, with_vision: bool) {
+        let mut sections: Vec<(&str, Vec<u8>)> = vec![
+            ("meta", serde_json::to_vec(meta).unwrap()),
+            ("experts.layout", b"0 40 40 0 64\n".to_vec()),
+            ("experts", vec![0u8; 128]),
+            ("ple", vec![0u8; 100 * 72]),
+        ];
+        if with_vision {
+            sections.push(("vision/mmproj", vec![0u8; 4096]));
+        }
+        write_synthetic_basalt(path, &sections, None);
+    }
+
+    #[test]
+    fn open_synthetic_qwen4_pack_with_vision_tower() {
+        let meta = synthetic_qwen4_meta(true, None);
+        let path = unique_tmp_basalt("vision_ok");
+        write_synthetic_vision_pack(&path, &meta, true);
+        let pack = BasaltContainer::open(&path).expect("open synthetic vision pack");
+        // Text path is unaffected by the tower's presence.
+        assert_eq!(pack.arch(), ModelArch::Qwen4Moe);
+        assert!(pack.qwen4_geometry().is_some());
+
+        let vs = pack.vision_tower().expect("vision tower spec");
+        assert_eq!(vs.section, "vision/mmproj");
+        assert_eq!(vs.section_bytes, 4096);
+        assert_eq!(vs.tensor_count, 33);
+        assert_eq!(vs.n_blocks, 2);
+        assert_eq!(vs.hidden_size, 1152);
+        assert_eq!(vs.mlp_size, 4304);
+        assert_eq!(vs.patch_size, 16);
+        assert_eq!(vs.temporal_patch, 2);
+        assert_eq!(vs.in_channels, 3);
+        assert_eq!(vs.pos_embed_len, 2304);
+        assert_eq!(vs.spatial_merge, 2);
+        assert_eq!(vs.merger_inner, 4608);
+        assert_eq!(vs.out_dim, 2048);
+        assert_eq!(vs.dtype_name, "BF16");
+
+        // The ModelPack trait surface agrees with the inherent accessors.
+        let via_trait: &dyn ModelPack = &pack;
+        assert_eq!(via_trait.vision_tower().unwrap().n_blocks, 2);
+
+        // Tensor table: dedicated map, correct section + absolute file offsets.
+        assert_eq!(pack.vision_tensors().len(), 33);
+        let sec_off = pack.sections().get("vision/mmproj").unwrap().offset;
+        let qkv = pack
+            .vision_tensor("model.visual.blocks.1.attn.qkv.weight")
+            .expect("block 1 qkv tensor");
+        assert_eq!(qkv.section, "vision/mmproj");
+        assert_eq!(qkv.shape, vec![1152, 3456]);
+        assert!(qkv.file_offset >= sec_off && qkv.file_offset < sec_off + 4096);
+
+        // The generic tensor read path resolves vision tensors too.
+        let mut buf = vec![0u8; 16];
+        pack.read_tensor_into("model.visual.merger.linear_fc2.bias", &mut buf)
+            .unwrap();
+
+        // The section is mmap'd read-only where the platform supports it.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mm = pack.vision_mmap().expect("vision section mmap");
+            assert_eq!(mm.len(), 4096);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_synthetic_qwen4_pack_without_vision_is_text_only() {
+        let meta = synthetic_qwen4_meta(false, None);
+        let path = unique_tmp_basalt("vision_absent");
+        write_synthetic_vision_pack(&path, &meta, false);
+        let pack = BasaltContainer::open(&path).expect("open synthetic text-only pack");
+        assert_eq!(pack.arch(), ModelArch::Qwen4Moe);
+        assert!(pack.qwen4_geometry().is_some());
+        assert!(pack.vision_tower().is_none());
+        assert!(pack.vision_tensors().is_empty());
+        assert!(pack.vision_mmap().is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_synthetic_pack_with_partial_vision_tower_fails() {
+        let meta = synthetic_qwen4_meta(true, Some("model.visual.blocks.1.mlp.linear_fc2.bias"));
+        let path = unique_tmp_basalt("vision_partial");
+        write_synthetic_vision_pack(&path, &meta, true);
+        let err = BasaltContainer::open(&path)
+            .err()
+            .expect("partial vision tower must fail");
+        assert!(
+            err.to_string().contains("vision"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_live_qwen4_pack_vision_tower_matches_inventory() {
+        let Ok(live_pack) = std::env::var("BARBATOS_TEST_VISION_PACK") else {
+            return;
+        };
+        if !Path::new(&live_pack).exists() {
+            return;
+        }
+        let pack = BasaltContainer::open(&live_pack).expect("open live Qwen4 pack");
+        let vs = pack.vision_tower().expect("vision tower on live pack");
+        assert_eq!(vs.tensor_count, 333);
+        assert_eq!(vs.n_blocks, 27);
+        assert_eq!(vs.hidden_size, 1152);
+        assert_eq!(vs.mlp_size, 4304);
+        assert_eq!(vs.patch_size, 16);
+        assert_eq!(vs.temporal_patch, 2);
+        assert_eq!(vs.in_channels, 3);
+        assert_eq!(vs.pos_embed_len, 2304);
+        assert_eq!(vs.spatial_merge, 2);
+        assert_eq!(vs.merger_inner, 4608);
+        assert_eq!(vs.out_dim, 2048);
+        assert_eq!(vs.dtype_name, "BF16");
+        assert_eq!(vs.section_bytes, 893_575_168);
+        let fc2 = pack
+            .vision_tensor("model.visual.merger.linear_fc2.weight")
+            .expect("merger fc2");
+        assert_eq!(fc2.shape, vec![4608, 2048]);
+        assert_eq!(fc2.bytes, 18_874_368);
+        assert!(pack.verify_section_sha256("vision/mmproj").unwrap());
+    }
+
+    #[test]
+    fn open_live_pack_without_vision_tensors_has_no_tower() {
+        let Ok(live_pack) = std::env::var("BARBATOS_TEST_NOVISION_PACK") else {
+            return;
+        };
+        if !Path::new(&live_pack).exists() {
+            return;
+        }
+        // The archived Inkling RSI-v3 pack carries a `vision/mmproj` section
+        // but enumerates zero vision tensors: it must open with its text path
+        // unchanged and report no tower.
+        let pack = BasaltContainer::open(&live_pack)
+            .expect("open live pack without enumerated vision tensors");
+        assert!(pack.vision_tower().is_none());
+        assert!(pack.vision_tensors().is_empty());
     }
 }

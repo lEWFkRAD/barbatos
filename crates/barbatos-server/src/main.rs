@@ -621,6 +621,7 @@ async fn main() -> Result<()> {
                         tool_calls: None,
                         tool_call_id: None,
                         name: None,
+                        images: Vec::new(),
                     }],
                     &ChatTemplateOptions {
                         reasoning_effort,
@@ -833,6 +834,7 @@ async fn main() -> Result<()> {
                     tool_calls: None,
                     tool_call_id: None,
                     name: None,
+                    images: Vec::new(),
                 }],
                 &[],
                 &ChatTemplateOptions {

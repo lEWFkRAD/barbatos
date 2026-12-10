@@ -10,6 +10,10 @@ use crate::qwen4_dflash2::{Qwen4TapMode, QDF2_BLOCK, QDF2_MAX_DRAFTS, QDF2_RING_
 use crate::qwen4_weights::{Qwen4HcWeights, Qwen4MixerWeights};
 
 use super::sampling::{Qwen4SamplingParams, SampleTopKpParamsGpu};
+use super::vision_splice::{
+    image_row_positions, splice_vision_rows_device, splice_vision_rows_host,
+    validate_vision_splice, Qwen4VisionEmbeddings, VisionChunkCursor,
+};
 use super::scratch::{compute_ple_row_ids, Qwen4Scratch};
 use super::slot::{
     QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, TopKLogitSummary, ACTIVE_QWEN4_LOOP_FP,
@@ -476,6 +480,7 @@ impl Qwen4Executor {
             false,
             do_df2,
             overlay,
+            None,
         )?;
         if do_df2 {
             let backend = Qwen4DraftBackend::stream_only(&self.stream);
@@ -485,6 +490,90 @@ impl Qwen4Executor {
         }
         Ok(())
     }
+
+    /// Execute one chunk with optional vision-tower embeddings spliced
+    /// into the prefill at `<|image_pad|>` positions (Phase 4; see the
+    /// `vision_splice` module docs for the exact-match contract).
+    /// DFlash2 tap capture is disabled for vision chunks: the drafter's
+    /// taps are a text-path mechanism and vision prefill does not feed
+    /// them.
+    pub fn forward_chunk_with_vision(
+        &mut self,
+        slot: &mut Qwen4SlotStateGpu,
+        tokens: &[u32],
+        compute_last_logits: bool,
+        vision: Option<&Qwen4VisionEmbeddings>,
+    ) -> Result<()> {
+        self.validate_tokens(tokens, true)?;
+        if !tokens.is_empty() && self.last_spec_slot_uid == Some(slot.slot_uid) {
+            self.last_spec_slot_uid = None;
+            self.last_spec_verify_rows = 0;
+        }
+        self.forward_chunk_inner(
+            Qwen4SlotTarget::Single(slot),
+            tokens,
+            compute_last_logits,
+            false,
+            false,
+            None,
+            false,
+            false,
+            None,
+            vision,
+        )
+    }
+
+    /// `forward_tokens_logits` with optional vision embeddings. The
+    /// whole stream is validated up front (vision row count must match
+    /// the image_pad count exactly), then chunked like the text path,
+    /// with each chunk handed exactly its own vision rows in order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tokens_logits_with_vision(
+        &mut self,
+        slot: &mut Qwen4SlotStateGpu,
+        tokens: &[u32],
+        vision: Option<&Qwen4VisionEmbeddings>,
+    ) -> Result<Vec<f32>> {
+        self.validate_tokens(tokens, false)?;
+        let image_token_id = self.weights.geometry.image_token_id.map(|id| id as u32);
+        validate_vision_splice(tokens, image_token_id, self.weights.geometry.n_embd, vision)?;
+        let mut vision_off = 0usize;
+        let mut off = 0usize;
+        while off < tokens.len() {
+            let take = (tokens.len() - off).min(self.max_exec_rows);
+            let chunk = &tokens[off..off + take];
+            let chunk_vision = match (vision, image_token_id) {
+                (Some(v), Some(id)) => {
+                    let n_here = chunk.iter().filter(|&&t| t == id).count();
+                    if n_here == 0 {
+                        None
+                    } else {
+                        let h = v.hidden();
+                        let sub = Qwen4VisionEmbeddings::new(
+                            v.as_slice()[vision_off * h..(vision_off + n_here) * h].to_vec(),
+                            h,
+                        )?;
+                        vision_off += n_here;
+                        Some(sub)
+                    }
+                }
+                _ => None,
+            };
+            let is_last = off + take == tokens.len();
+            self.forward_chunk_with_vision(slot, chunk, is_last, chunk_vision.as_ref())?;
+            off += take;
+        }
+        let n_vocab = self.weights.geometry.n_vocab;
+        let mut host = vec![0.0f32; n_vocab];
+        let bytes: &mut [u8] =
+            unsafe { std::slice::from_raw_parts_mut(host.as_mut_ptr() as *mut u8, n_vocab * 4) };
+        self.scratch
+            .logits
+            .copy_to_host_async(bytes, &self.stream)?;
+        self.stream.sync()?;
+        Ok(host)
+    }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_chunk_inner(
         &mut self,
         mut target: Qwen4SlotTarget<'_, '_>,
@@ -496,6 +585,7 @@ impl Qwen4Executor {
         capture_spec_snaps: bool,
         capture_dflash_taps: bool,
         overlay: Option<&barbatos_rsi::DynamicOverlayHandle>,
+        vision: Option<&Qwen4VisionEmbeddings>,
     ) -> Result<()> {
         let rows = tokens.len();
         if rows == 0 {
@@ -743,7 +833,7 @@ impl Qwen4Executor {
         };
 
         let (mut ple_inline, mut ple_handle) =
-            self.run_embed_and_ple(&mut target, tokens, ple_layer_idx, &ctx)?;
+            self.run_embed_and_ple(&mut target, tokens, ple_layer_idx, &ctx, vision)?;
 
         let mut prof = ForwardProf::new(&target, ple_preloaded, &self.stream)?;
 
@@ -898,6 +988,7 @@ impl Qwen4Executor {
         tokens: &[u32],
         ple_layer_idx: Option<usize>,
         ctx: &ForwardCtx,
+        vision: Option<&Qwen4VisionEmbeddings>,
     ) -> Result<(
         Option<Vec<f32>>,
         Option<std::thread::JoinHandle<Result<Vec<f32>>>>,
@@ -908,6 +999,35 @@ impl Qwen4Executor {
         let hc_c = ctx.hc_c;
         let ple_preloaded = ctx.ple_preloaded;
         let st = self.stream.raw();
+        // 0a. Vision splice validation (Phase 4): runs before any
+        // embedding work so a count/width mismatch aborts the forward
+        // cleanly, with no partial splice. Skipped on the preloaded
+        // (CUDA-graph capture) path, which stages embeddings ahead of
+        // time and never re-embeds; vision embeddings there are an
+        // error, since they could not be spliced.
+        let image_token_id = self.weights.geometry.image_token_id.map(|id| id as u32);
+        let splice_rows = if ple_preloaded {
+            if vision.is_some() {
+                bail!(
+                    "vision splice: embeddings supplied on the preloaded/graph-capture \
+                     path, which cannot splice"
+                );
+            }
+            0
+        } else {
+            let n = validate_vision_splice(tokens, image_token_id, h_dim as usize, vision)?;
+            if n > 0 {
+                // Flat positions for image rows: `vision_row_position`
+                // in vision_splice is the canonical statement of the
+                // scheme; assert the assigned positions land inside
+                // this chunk's position range.
+                let id = image_token_id.expect("validated: image_token_id present");
+                for p in image_row_positions(tokens, id, ctx.pos_start) {
+                    debug_assert!(p >= ctx.pos_start && p < ctx.pos_start + rows_i);
+                }
+            }
+            n
+        };
         // 0. Offloaded PLE gather (skipped during CUDA Graph capture when host already staged `scratch.ple_emb`!)
         let mut ple_inline: Option<Vec<f32>> = None;
         let ple_handle = if ple_preloaded {
@@ -985,11 +1105,30 @@ impl Qwen4Executor {
                     st,
                 )
             })?;
+            if splice_rows > 0 {
+                splice_vision_rows_device(
+                    tokens,
+                    image_token_id,
+                    &mut self.scratch.x_emb,
+                    h_dim as usize,
+                    vision,
+                    &self.stream,
+                )?;
+            }
         } else if !ple_preloaded {
             let mut host_x = vec![0.0f32; rows * (h_dim as usize)];
             self.weights
                 .pack
                 .read_token_embd_rows_f32(tokens, &mut host_x)?;
+            if splice_rows > 0 {
+                splice_vision_rows_host(
+                    tokens,
+                    image_token_id,
+                    &mut host_x,
+                    h_dim as usize,
+                    vision,
+                )?;
+            }
             let x_bytes: &[u8] = unsafe {
                 std::slice::from_raw_parts(host_x.as_ptr() as *const u8, host_x.len() * 4)
             };
@@ -3496,7 +3635,25 @@ impl Qwen4Executor {
         sampling: Qwen4SamplingParams,
         overlay: Option<&barbatos_rsi::DynamicOverlayHandle>,
     ) -> Result<u32> {
+        let (tok, _) = self.forward_tokens_sampled_with_overlay_and_topk(
+            slot, tokens, sampling, overlay, None,
+        )?;
+        Ok(tok)
+    }
+
+    /// Forward `tokens` on a single slot, sample the next token on GPU, and optionally extract
+    /// exact full-vocab GPU Top-K (`K <= 64`) softmax probabilities + Shannon entropy + top-2 margin
+    /// from the same hot `scratch.logits` buffer (`<2 us` extra GPU work).
+    pub fn forward_tokens_sampled_with_overlay_and_topk(
+        &mut self,
+        slot: &mut Qwen4SlotStateGpu,
+        tokens: &[u32],
+        sampling: Qwen4SamplingParams,
+        overlay: Option<&barbatos_rsi::DynamicOverlayHandle>,
+        top_k_logprobs: Option<usize>,
+    ) -> Result<(u32, Option<TopKLogitSummary>)> {
         self.validate_tokens(tokens, false)?;
+        let clamped_k = top_k_logprobs.map(|k| k.clamp(1, 64));
         if sampling.temperature <= 0.0
             && !sampling.has_logit_modifiers()
             && tokens.len() == 1
@@ -3504,12 +3661,14 @@ impl Qwen4Executor {
             && overlay.is_none()
             && self.active_overlay.is_none()
         {
-            let summary = self.forward_tokens_topk(slot, tokens, 1, false)?;
-            return Ok(summary
+            let k = clamped_k.unwrap_or(1);
+            let summary = self.forward_tokens_topk(slot, tokens, k, false)?;
+            let tok = summary
                 .token_ids
                 .first()
                 .copied()
-                .unwrap_or(slot.eos_token_id));
+                .unwrap_or(slot.eos_token_id);
+            return Ok((tok, clamped_k.map(|_| summary)));
         }
         let mut off = 0usize;
         while off < tokens.len() {
@@ -3564,7 +3723,205 @@ impl Qwen4Executor {
                 &self.stream,
             )?;
         }
+        let summary_opt = if let Some(k) = clamped_k {
+            check(unsafe {
+                ffi::barbatos_topk_logits_f32(
+                    self.scratch.logits.as_ptr() as *const f32,
+                    self.scratch.topk_ids.as_mut_ptr() as *mut i32,
+                    self.scratch.topk_probs.as_mut_ptr() as *mut f32,
+                    self.scratch.topk_entropy.as_mut_ptr() as *mut f32,
+                    self.scratch.topk_margin.as_mut_ptr() as *mut f32,
+                    1,
+                    self.weights.geometry.n_vocab as i32,
+                    k as i32,
+                    self.stream.raw(),
+                )
+            })?;
+            let mut ids_i32 = vec![0i32; k];
+            let mut probs = vec![0.0f32; k];
+            let mut ent = [0.0f32; 1];
+            let mut mar = [0.0f32; 1];
+            unsafe {
+                self.scratch.topk_ids.copy_to_host_async(
+                    std::slice::from_raw_parts_mut(ids_i32.as_mut_ptr() as *mut u8, k * 4),
+                    &self.stream,
+                )?;
+                self.scratch.topk_probs.copy_to_host_async(
+                    std::slice::from_raw_parts_mut(probs.as_mut_ptr() as *mut u8, k * 4),
+                    &self.stream,
+                )?;
+                self.scratch.topk_entropy.copy_to_host_async(
+                    std::slice::from_raw_parts_mut(ent.as_mut_ptr() as *mut u8, 4),
+                    &self.stream,
+                )?;
+                self.scratch.topk_margin.copy_to_host_async(
+                    std::slice::from_raw_parts_mut(mar.as_mut_ptr() as *mut u8, 4),
+                    &self.stream,
+                )?;
+            }
+            self.stream.sync()?;
+            Some(TopKLogitSummary {
+                token_ids: ids_i32.into_iter().map(|x| x.max(0) as u32).collect(),
+                probs,
+                entropy: ent[0],
+                margin: mar[0],
+                loop_drift: 0.0,
+                hidden_state: None,
+            })
+        } else {
+            self.stream.sync()?;
+            None
+        };
+        Ok((out_id[0].max(0) as u32, summary_opt))
+    }
+
+    /// Run the GPU top-k kernel over the CURRENT `scratch.logits` last
+    /// row and copy the summary to host. Tail helper for the vision
+    /// sampled entry below; the text paths keep their own inlined
+    /// versions. `hidden_state` / `loop_drift` are not produced here.
+    fn topk_summary_from_logits(&mut self, k: usize) -> Result<TopKLogitSummary> {
+        let k = k.clamp(1, 64);
+        let st = self.stream.raw();
+        check(unsafe {
+            ffi::barbatos_topk_logits_f32(
+                self.scratch.logits.as_ptr() as *const f32,
+                self.scratch.topk_ids.as_mut_ptr() as *mut i32,
+                self.scratch.topk_probs.as_mut_ptr() as *mut f32,
+                self.scratch.topk_entropy.as_mut_ptr() as *mut f32,
+                self.scratch.topk_margin.as_mut_ptr() as *mut f32,
+                1,
+                self.weights.geometry.n_vocab as i32,
+                k as i32,
+                st,
+            )
+        })?;
+        let mut ids_i32 = vec![0i32; k];
+        let mut probs = vec![0.0f32; k];
+        let mut ent = [0.0f32; 1];
+        let mut mar = [0.0f32; 1];
+        unsafe {
+            self.scratch.topk_ids.copy_to_host_async(
+                std::slice::from_raw_parts_mut(ids_i32.as_mut_ptr() as *mut u8, k * 4),
+                &self.stream,
+            )?;
+            self.scratch.topk_probs.copy_to_host_async(
+                std::slice::from_raw_parts_mut(probs.as_mut_ptr() as *mut u8, k * 4),
+                &self.stream,
+            )?;
+            self.scratch.topk_entropy.copy_to_host_async(
+                std::slice::from_raw_parts_mut(ent.as_mut_ptr() as *mut u8, 4),
+                &self.stream,
+            )?;
+            self.scratch.topk_margin.copy_to_host_async(
+                std::slice::from_raw_parts_mut(mar.as_mut_ptr() as *mut u8, 4),
+                &self.stream,
+            )?;
+        }
         self.stream.sync()?;
-        Ok(out_id[0].max(0) as u32)
+        Ok(TopKLogitSummary {
+            token_ids: ids_i32.into_iter().map(|x| x.max(0) as u32).collect(),
+            probs,
+            entropy: ent[0],
+            margin: mar[0],
+            loop_drift: 0.0,
+            hidden_state: None,
+        })
+    }
+
+    /// Vision counterpart of `forward_tokens_sampled_with_overlay_and_topk`
+    /// (Phase 6): chunks `tokens` through `forward_chunk_with_vision`
+    /// (per-chunk vision sub-bundles via `VisionChunkCursor`), then
+    /// produces the first generated token from the final logits — GPU
+    /// top-k when greedy (temperature <= 0 and no logit modifiers), the
+    /// exact penalty + top-k/p sampler otherwise. RSI overlays and
+    /// DFlash2 tap capture are not combined with vision prefill in
+    /// Phase 6 (taps are a text-path mechanism; see
+    /// `forward_chunk_with_vision`).
+    pub fn forward_tokens_sampled_with_vision_and_topk(
+        &mut self,
+        slot: &mut Qwen4SlotStateGpu,
+        tokens: &[u32],
+        sampling: Qwen4SamplingParams,
+        vision: Option<&Qwen4VisionEmbeddings>,
+        top_k_logprobs: Option<usize>,
+    ) -> Result<(u32, Option<TopKLogitSummary>)> {
+        self.validate_tokens(tokens, false)?;
+        let image_token_id = self.weights.geometry.image_token_id.map(|id| id as u32);
+        validate_vision_splice(tokens, image_token_id, self.weights.geometry.n_embd, vision)?;
+        let clamped_k = top_k_logprobs.map(|k| k.clamp(1, 64));
+        let mut cursor = vision.map(|v| VisionChunkCursor::new(v, image_token_id));
+        let mut off = 0usize;
+        while off < tokens.len() {
+            let take = (tokens.len() - off).min(self.max_exec_rows);
+            let is_last = off + take == tokens.len();
+            let chunk = &tokens[off..off + take];
+            let sub = match cursor.as_mut() {
+                Some(c) => c.take_for(chunk)?,
+                None => None,
+            };
+            self.forward_chunk_with_vision(slot, chunk, is_last, sub.as_ref())?;
+            off += take;
+        }
+        if let Some(c) = cursor {
+            c.finish()?;
+        }
+
+        if sampling.temperature <= 0.0 && !sampling.has_logit_modifiers() {
+            let k = clamped_k.unwrap_or(8);
+            let summary = self.topk_summary_from_logits(k)?;
+            let tok = summary
+                .token_ids
+                .first()
+                .copied()
+                .unwrap_or(slot.eos_token_id);
+            return Ok((tok, clamped_k.map(|_| summary)));
+        }
+
+        let p = Self::make_sample_param_gpu(sampling, slot.pos as u64, false);
+        unsafe {
+            self.scratch.sample_params_dev.copy_from_host_async(
+                std::slice::from_raw_parts(
+                    &p as *const SampleTopKpParamsGpu as *const u8,
+                    std::mem::size_of::<SampleTopKpParamsGpu>(),
+                ),
+                &self.stream,
+            )?;
+        }
+        self.stage_penalties_for_single_slot(slot, sampling, 1)?;
+        check(unsafe {
+            ffi::barbatos_apply_penalties_f32(
+                self.scratch.logits.as_mut_ptr() as *mut f32,
+                1,
+                self.weights.geometry.n_vocab as i32,
+                self.scratch.pen_descs_dev.as_ptr(),
+                self.scratch.pen_ids_dev.as_ptr() as *const i32,
+                self.scratch.pen_counts_dev.as_ptr() as *const u16,
+                self.stream.raw(),
+            )
+        })?;
+        check(unsafe {
+            ffi::barbatos_sample_topkp_f32(
+                self.scratch.logits.as_ptr() as *const f32,
+                self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
+                1,
+                self.weights.geometry.n_vocab as i32,
+                self.scratch.sample_params_dev.as_ptr(),
+                self.stream.raw(),
+            )
+        })?;
+        let mut out_id = [0i32; 1];
+        unsafe {
+            self.scratch.sample_out_ids.copy_to_host_async(
+                std::slice::from_raw_parts_mut(out_id.as_mut_ptr() as *mut u8, 4),
+                &self.stream,
+            )?;
+        }
+        let summary_opt = if let Some(k) = clamped_k {
+            Some(self.topk_summary_from_logits(k)?)
+        } else {
+            self.stream.sync()?;
+            None
+        };
+        Ok((out_id[0].max(0) as u32, summary_opt))
     }
 }

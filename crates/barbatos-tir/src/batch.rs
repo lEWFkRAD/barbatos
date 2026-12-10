@@ -795,7 +795,13 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("barbatos-tir-batch-{tag}-{nanos}-{n}.sock"))
+        let base = if cfg!(target_os = "macos") {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let short_tag: String = tag.chars().take(10).collect();
+        base.join(format!("btir-{short_tag}-{}-{n}.sock", nanos % 1_000_000))
     }
 
     /// Spawn a concurrent mock Unix-socket `tir_worker` that handles each accepted connection

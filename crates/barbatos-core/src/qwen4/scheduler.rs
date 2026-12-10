@@ -459,37 +459,106 @@ impl Qwen4PeerRuntime {
             0
         };
         let search_len = (pool - bg_slot_start).max(1);
-        // True multi-turn conversation affinity: only treat a slot as a conversation continuation
-        // when the new prompt strictly extends that slot's saved `conv_snap` (the entire prior turn).
-        // Two distinct chats sharing the same system prompt or opening boilerplate words will NOT
-        // falsely match and evict each other while other chat lanes are free.
+        // True multi-turn conversation affinity with prefix-cache preservation:
+        // 1) Exact `conv_snap` continuation (longest match) -> ~99% cache hit.
+        // 2) Same-conversation fallback when a chat's history was edited/compacted (matches
+        //    `prefix_snap` AND shares >=64 tokens beyond `prefix_snap` with `conv_snap`) ->
+        //    reuses the chat's own slot so it hits `prefix_snap` without leaking slots.
+        // 3) Empty slot (never evicting unrelated active chats), seeded from any warm sibling's
+        //    matching `prefix_snap` via ~0.2 ms D2D memcpy so new chats skip cold system-prompt prefill.
+        // 4) Background victim (preferring one with a matching `prefix_snap`).
+        // 5) Smallest-context warm slot with a matching `prefix_snap`, else round-robin.
+        const SAME_CONV_MIN_EXTRA_TOKENS: usize = 64;
+        let mut seed_pair: Option<(
+            usize,
+            parking_lot::MutexGuard<'_, Qwen4SlotStateGpu>,
+            parking_lot::MutexGuard<'_, Qwen4SlotStateGpu>,
+        )> = None;
         let fallback_idx = {
             let _pick_guard = self.slot_pick_mu.lock();
             let mut best_conv_match: Option<(usize, usize)> = None;
+            let mut best_same_conv_fallback: Option<(usize, usize)> = None;
+            let mut best_prefix_seed: Option<(usize, usize)> = None;
             let mut first_empty: Option<usize> = None;
             let mut first_bg_victim: Option<usize> = None;
-            for i in bg_slot_start..pool {
+            let mut best_bg_prefix_victim: Option<(usize, usize)> = None;
+            let mut best_idle_prefix_victim: Option<(usize, usize)> = None;
+            for i in 0..pool {
+                let eligible = i >= bg_slot_start;
                 if let Some(g) = self.slots[i].try_lock() {
                     if g.prefix_tokens.is_empty() {
-                        if first_empty.is_none() {
+                        if eligible && first_empty.is_none() {
                             first_empty = Some(i);
                         }
                         continue;
                     }
-                    if g.is_background && first_bg_victim.is_none() {
+                    if eligible && g.is_background && first_bg_victim.is_none() {
                         first_bg_victim = Some(i);
                     }
                     if g.prefix_passes != 0 && g.prefix_passes != target_passes {
                         continue;
                     }
+                    let prefix_hit_pos = g
+                        .prefix_snap
+                        .as_ref()
+                        .filter(|ps| {
+                            ps.pos > 0
+                                && ps.passes == target_passes
+                                && prompt_ids.len() > ps.pos
+                                && prompt_ids[..ps.pos] == ps.tokens[..]
+                        })
+                        .map(|ps| ps.pos)
+                        .unwrap_or(0);
+                    if prefix_hit_pos > 0
+                        && best_prefix_seed.map(|(_, p)| prefix_hit_pos > p).unwrap_or(true)
+                    {
+                        best_prefix_seed = Some((i, prefix_hit_pos));
+                    }
+                    if !eligible {
+                        continue;
+                    }
                     if let Some(ref cs) = g.conv_snap {
-                        if cs.pos > 0
-                            && cs.passes == target_passes
-                            && prompt_ids.len() > cs.pos
-                            && prompt_ids[..cs.pos] == cs.tokens[..]
-                            && best_conv_match.map(|(_, c)| cs.pos > c).unwrap_or(true)
+                        if cs.pos > 0 && cs.passes == target_passes {
+                            if prompt_ids.len() > cs.pos && prompt_ids[..cs.pos] == cs.tokens[..] {
+                                if best_conv_match.map(|(_, c)| cs.pos > c).unwrap_or(true) {
+                                    best_conv_match = Some((i, cs.pos));
+                                }
+                            } else if prefix_hit_pos > 0
+                                && cs.pos >= prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS
+                                && prompt_ids.len() >= prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS
+                                && prompt_ids[prefix_hit_pos..prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS]
+                                    == cs.tokens[prefix_hit_pos..prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS]
+                            {
+                                let common = prefix_hit_pos
+                                    + SAME_CONV_MIN_EXTRA_TOKENS
+                                    + prompt_ids[prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS..]
+                                        .iter()
+                                        .zip(&cs.tokens[prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS..])
+                                        .take_while(|(a, b)| a == b)
+                                        .count();
+                                if best_same_conv_fallback
+                                    .map(|(_, c)| common > c)
+                                    .unwrap_or(true)
+                                {
+                                    best_same_conv_fallback = Some((i, common));
+                                }
+                            }
+                        }
+                    }
+                    if prefix_hit_pos > 0 {
+                        let conv_size = g.conv_snap.as_ref().map(|cs| cs.pos).unwrap_or(0);
+                        if g.is_background {
+                            if best_bg_prefix_victim
+                                .map(|(_, sz)| conv_size < sz)
+                                .unwrap_or(true)
+                            {
+                                best_bg_prefix_victim = Some((i, conv_size));
+                            }
+                        } else if best_idle_prefix_victim
+                            .map(|(_, sz)| conv_size < sz)
+                            .unwrap_or(true)
                         {
-                            best_conv_match = Some((i, cs.pos));
+                            best_idle_prefix_victim = Some((i, conv_size));
                         }
                     }
                 }
@@ -499,29 +568,77 @@ impl Qwen4PeerRuntime {
                     return (idx, g);
                 }
             }
+            if let Some((idx, _)) = best_same_conv_fallback {
+                if let Some(g) = self.slots[idx].try_lock() {
+                    return (idx, g);
+                }
+            }
             if let Some(idx) = first_empty {
-                if let Some(g) = self.slots[idx].try_lock() {
-                    return (idx, g);
+                if let Some(dst) = self.slots[idx].try_lock() {
+                    if let Some((seed_idx, _)) = best_prefix_seed.filter(|&(si, _)| si != idx) {
+                        if let Some(src) = self.slots[seed_idx].try_lock() {
+                            seed_pair = Some((idx, dst, src));
+                        } else {
+                            return (idx, dst);
+                        }
+                    } else {
+                        return (idx, dst);
+                    }
                 }
             }
-            if let Some(idx) = first_bg_victim {
-                if let Some(g) = self.slots[idx].try_lock() {
-                    return (idx, g);
+            if seed_pair.is_some() {
+                0
+            } else {
+                if let Some((idx, _)) = best_bg_prefix_victim {
+                    if let Some(g) = self.slots[idx].try_lock() {
+                        return (idx, g);
+                    }
+                }
+                if let Some(idx) = first_bg_victim {
+                    if let Some(dst) = self.slots[idx].try_lock() {
+                        if let Some((seed_idx, _)) = best_prefix_seed.filter(|&(si, _)| si != idx) {
+                            if let Some(src) = self.slots[seed_idx].try_lock() {
+                                seed_pair = Some((idx, dst, src));
+                            } else {
+                                return (idx, dst);
+                            }
+                        } else {
+                            return (idx, dst);
+                        }
+                    }
+                }
+                if seed_pair.is_some() {
+                    0
+                } else {
+                    if let Some((idx, _)) = best_idle_prefix_victim {
+                        if let Some(g) = self.slots[idx].try_lock() {
+                            return (idx, g);
+                        }
+                    }
+                    let start = bg_slot_start
+                        + (self
+                            .next_slot_rr
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            % search_len);
+                    for step in 0..search_len {
+                        let idx = bg_slot_start + ((start - bg_slot_start + step) % search_len);
+                        if let Some(g) = self.slots[idx].try_lock() {
+                            return (idx, g);
+                        }
+                    }
+                    start
                 }
             }
-            let start = bg_slot_start
-                + (self
-                    .next_slot_rr
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    % search_len);
-            for step in 0..search_len {
-                let idx = bg_slot_start + ((start - bg_slot_start + step) % search_len);
-                if let Some(g) = self.slots[idx].try_lock() {
-                    return (idx, g);
-                }
-            }
-            start
         };
+        if let Some((idx, mut dst, src)) = seed_pair {
+            let exec = self.exec.lock();
+            if let Err(e) = dst.clone_prefix_snap_from(&src, &exec.stream) {
+                tracing::warn!(slot = idx, "failed to seed prefix_snap from sibling slot: {e:#}");
+            }
+            drop(exec);
+            drop(src);
+            return (idx, dst);
+        }
         (fallback_idx, self.slots[fallback_idx].lock())
     }
 }

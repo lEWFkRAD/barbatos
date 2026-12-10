@@ -18,6 +18,9 @@ pub mod slot;
 pub mod spec_trait;
 pub mod speculative;
 pub mod tir_runner;
+pub mod vision;
+pub mod vision_preprocess;
+pub mod vision_splice;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -29,6 +32,7 @@ use crate::qwen4_dflash2::{Qwen4Dflash2Runtime, Qwen4Dflash2Weights};
 use crate::qwen4_loop_v4::Qwen4LoopAdapterV4;
 use crate::qwen4_weights::Qwen4Weights;
 
+pub use generate::{Qwen4TokenLogprob, Qwen4TopLogprob};
 pub use graphs::Qwen4GraphConfigKey;
 pub use mtp::{Qwen4MtpRuntime, Qwen4MtpScratch, QMTP_DEFAULT_MAX_DRAFTS};
 pub use mtp_weights::{mtp_tensor_names, Qwen4MtpWeights};
