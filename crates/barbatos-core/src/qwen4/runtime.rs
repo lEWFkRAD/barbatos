@@ -418,4 +418,184 @@ impl Qwen4PeerRuntime {
         }
         (caps, reps)
     }
+
+    /// Inspect metadata for all allocated Qwen4 KV/GDN slots (non-blocking if a slot is busy).
+    pub fn list_kv_slots(&self) -> Vec<Qwen4SlotSummary> {
+        let mut out = Vec::with_capacity(self.slots.len());
+        for (idx, m) in self.slots.iter().enumerate() {
+            if let Some(s) = m.try_lock() {
+                let preview = if !s.prefix_tokens.is_empty() {
+                    let take = s.prefix_tokens.len().min(600);
+                    let tail_start = s.prefix_tokens.len().saturating_sub(take);
+                    let mut raw = Vec::with_capacity(take * 4);
+                    for &tid in &s.prefix_tokens[tail_start..] {
+                        raw.extend_from_slice(self.tokenizer.token_bytes(tid));
+                    }
+                    let txt = String::from_utf8_lossy(&raw).into_owned();
+                    // Prefer the last <|im_start|>user snippet if present, else compact tail
+                    let snip = if let Some(p) = txt.rfind("<|im_start|>user") {
+                        let after = &txt[p + "<|im_start|>user".len()..];
+                        let body = after.split("<|im_end|>").next().unwrap_or(after).trim();
+                        body.chars().take(120).collect::<String>()
+                    } else {
+                        txt.trim().chars().rev().take(120).collect::<String>().chars().rev().collect()
+                    };
+                    snip.replace('\n', " ")
+                } else {
+                    String::new()
+                };
+                out.push(Qwen4SlotSummary {
+                    slot_idx: idx,
+                    slot_uid: s.slot_uid,
+                    pos: s.pos,
+                    max_ctx: s.max_ctx,
+                    prefix_len: s.prefix_tokens.len(),
+                    n_full_visits: s.qsa_k.len(),
+                    n_lin_visits: s.gdn_ssm.len(),
+                    busy: false,
+                    is_background: s.is_background,
+                    session_id: s.session_id.clone(),
+                    last_used_unix: s.last_used_unix,
+                    preview,
+                });
+            } else {
+                out.push(Qwen4SlotSummary {
+                    slot_idx: idx,
+                    slot_uid: 0,
+                    pos: 0,
+                    max_ctx: self.max_ctx,
+                    prefix_len: 0,
+                    n_full_visits: 0,
+                    n_lin_visits: 0,
+                    busy: true,
+                    is_background: false,
+                    session_id: None,
+                    last_used_unix: 0,
+                    preview: String::new(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Read-only binary snapshot of a live Qwen4 slot's FP8 QSA K/V cache (and optional GDN FP32 SSM states).
+    ///
+    /// Binary format (`BQKV1`):
+    /// - 64-byte header (little-endian):
+    ///   - `[0..8]`   magic `b"BQKV0001"`
+    ///   - `[8..12]`  `slot_idx: u32`
+    ///   - `[12..16]` `pos_dumped: u32` (number of token positions copied, `<= max_tokens`)
+    ///   - `[16..20]` `total_pos: u32` (actual `slot.pos`)
+    ///   - `[20..24]` `n_full: u32` (number of QSA full-attention visits)
+    ///   - `[24..28]` `n_head_kv: u32` (2)
+    ///   - `[28..32]` `head_dim: u32` (256)
+    ///   - `[32..36]` `n_lin_dumped: u32` (0 unless `include_gdn`, else number of GDN SSM matrices)
+    ///   - `[36..40]` `ssm_val_heads: u32` (32)
+    ///   - `[40..44]` `ssm_head_dim: u32` (128)
+    ///   - `[44..48]` `flags: u32` (bit 0 = FP8 E4M3 K/V)
+    ///   - `[48..64]` reserved zeroes
+    /// - Payload:
+    ///   - `qsa_k`: `n_full` contiguous blocks of `pos_dumped * n_head_kv * head_dim` bytes (FP8 E4M3)
+    ///   - `qsa_v`: `n_full` contiguous blocks of `pos_dumped * n_head_kv * head_dim` bytes (FP8 E4M3)
+    ///   - optional `gdn_ssm`: `n_lin_dumped` contiguous blocks of `ssm_val_heads * ssm_head_dim * ssm_head_dim * 4` bytes (F32)
+    pub fn dump_slot_kv_binary(
+        &self,
+        slot_idx: Option<usize>,
+        max_tokens: usize,
+        include_gdn: bool,
+    ) -> Result<Vec<u8>> {
+        let chosen_idx = match slot_idx {
+            Some(i) => {
+                if i >= self.slots.len() {
+                    anyhow::bail!("slot_idx {i} out of range (0..{})", self.slots.len());
+                }
+                i
+            }
+            None => {
+                let mut best: Option<(usize, usize)> = None;
+                for (i, m) in self.slots.iter().enumerate() {
+                    if let Some(s) = m.try_lock() {
+                        if s.pos > 0 && best.map_or(true, |(_, bp)| s.pos > bp) {
+                            best = Some((i, s.pos));
+                        }
+                    }
+                }
+                best.map(|(i, _)| i)
+                    .ok_or_else(|| anyhow::anyhow!("no populated Qwen4 KV slot found (all slots empty or busy)"))?
+            }
+        };
+
+        let slot = self.slots[chosen_idx].lock();
+        let total_pos = slot.pos;
+        if total_pos == 0 {
+            anyhow::bail!("slot {chosen_idx} has pos=0 (empty KV cache)");
+        }
+        let pos_dumped = total_pos.min(max_tokens.clamp(1, 32768));
+        let n_full = slot.qsa_k.len();
+        let kv_row_bytes = if n_full > 0 && slot.max_ctx > 0 {
+            slot.qsa_k[0].bytes() / slot.max_ctx
+        } else {
+            512
+        };
+        let n_head_kv: u32 = 2;
+        let head_dim: u32 = (kv_row_bytes / n_head_kv as usize).max(1) as u32;
+        let per_layer_kv_bytes = pos_dumped * kv_row_bytes;
+
+        let n_lin_dumped = if include_gdn { slot.gdn_ssm.len() } else { 0 };
+        let ssm_bytes = if n_lin_dumped > 0 { slot.gdn_ssm[0].bytes() } else { 0 };
+        let ssm_val_heads: u32 = 32;
+        let ssm_head_dim: u32 = 128;
+
+        let total_bytes = 64
+            + n_full * per_layer_kv_bytes * 2
+            + n_lin_dumped * ssm_bytes;
+        let mut out = vec![0u8; total_bytes];
+
+        out[0..8].copy_from_slice(b"BQKV0001");
+        out[8..12].copy_from_slice(&(chosen_idx as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(pos_dumped as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&(total_pos as u32).to_le_bytes());
+        out[20..24].copy_from_slice(&(n_full as u32).to_le_bytes());
+        out[24..28].copy_from_slice(&n_head_kv.to_le_bytes());
+        out[28..32].copy_from_slice(&head_dim.to_le_bytes());
+        out[32..36].copy_from_slice(&(n_lin_dumped as u32).to_le_bytes());
+        out[36..40].copy_from_slice(&ssm_val_heads.to_le_bytes());
+        out[40..44].copy_from_slice(&ssm_head_dim.to_le_bytes());
+        out[44..48].copy_from_slice(&1u32.to_le_bytes());
+
+        let stream = barbatos_cuda_sys::CudaStream::new()?;
+        let mut off = 64usize;
+        for buf in &slot.qsa_k {
+            buf.copy_to_host_async(&mut out[off..off + per_layer_kv_bytes], &stream)?;
+            off += per_layer_kv_bytes;
+        }
+        for buf in &slot.qsa_v {
+            buf.copy_to_host_async(&mut out[off..off + per_layer_kv_bytes], &stream)?;
+            off += per_layer_kv_bytes;
+        }
+        if include_gdn {
+            for buf in &slot.gdn_ssm {
+                buf.copy_to_host_async(&mut out[off..off + ssm_bytes], &stream)?;
+                off += ssm_bytes;
+            }
+        }
+        stream.sync()?;
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Qwen4SlotSummary {
+    pub slot_idx: usize,
+    pub slot_uid: u64,
+    pub pos: usize,
+    pub max_ctx: usize,
+    pub prefix_len: usize,
+    pub n_full_visits: usize,
+    pub n_lin_visits: usize,
+    pub busy: bool,
+    pub is_background: bool,
+    pub session_id: Option<String>,
+    pub last_used_unix: u64,
+    pub preview: String,
 }

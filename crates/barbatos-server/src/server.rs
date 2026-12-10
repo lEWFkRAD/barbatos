@@ -368,6 +368,8 @@ fn build_router_with_backend(backend: ServerBackend) -> Router {
     let control_routes = Router::new()
         .route("/v1/status", get(status))
         .route("/v1/kv/telemetry", get(kv_telemetry))
+        .route("/v1/kv/slots", get(kv_slots))
+        .route("/v1/kv/dump", get(kv_dump))
         .route("/v1/rsi/overlays", get(list_overlays))
         .route("/v1/rsi/overlays/load", post(load_overlay))
         .route("/v1/rsi/overlays/rollback", post(rollback_overlay))
@@ -1080,6 +1082,81 @@ async fn kv_telemetry(
             })))
         }
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KvDumpQuery {
+    #[serde(default)]
+    slot: Option<usize>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    include_gdn: Option<bool>,
+}
+
+async fn kv_slots(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<AppState>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
+    let Some(qp) = st.backend.qwen4_peer() else {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "qwen4_not_loaded",
+            "Qwen4-35B-A3B runtime is not loaded",
+        ));
+    };
+    let slots = qp.list_kv_slots();
+    Ok(Json(json!({ "slots": slots })))
+}
+
+async fn kv_dump(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<KvDumpQuery>,
+    State(st): State<AppState>,
+) -> std::result::Result<Response, (StatusCode, Json<Value>)> {
+    require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
+    let Some(qp) = st.backend.qwen4_peer() else {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "qwen4_not_loaded",
+            "Qwen4-35B-A3B runtime is not loaded",
+        ));
+    };
+    let max_tokens = q.max_tokens.unwrap_or(8192).clamp(1, 32768);
+    let include_gdn = q.include_gdn.unwrap_or(false);
+    let slot_idx = q.slot;
+    let bytes = tokio::task::spawn_blocking(move || {
+        qp.dump_slot_kv_binary(slot_idx, max_tokens, include_gdn)
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "kv_dump blocking task failed");
+        openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "internal_error",
+            "failed to dump KV cache",
+        )
+    })?
+    .map_err(|e| {
+        openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "kv_dump_failed",
+            e.to_string(),
+        )
+    })?;
+    let mut resp = bytes.into_response();
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    Ok(resp)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1892,6 +1969,7 @@ async fn chat_completions(
                 priority: turn_req.priority,
                 logprobs: want_logprobs,
                 top_logprobs: top_logprobs_n,
+                session_id: turn_req.session_id.clone(),
             };
             tokio::spawn(async move {
                 if tx.is_closed() {

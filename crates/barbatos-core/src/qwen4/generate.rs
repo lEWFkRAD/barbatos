@@ -954,6 +954,11 @@ impl Qwen4PeerRuntime {
         let (parent_slot_idx, mut slot) =
             self.pick_and_lock_slot(pick_prefix_ids, target_passes, forced_slot, is_background);
         slot.is_background = is_background;
+        slot.session_id = tir_opts.session_id.clone();
+        slot.last_used_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         Ok(Ok(PreparedTurn {
             parent_slot_idx,
             slot,
