@@ -41,6 +41,8 @@ pub struct Qwen4TirOptions {
     pub logprobs: bool,
     /// Number of top alternative token logprobs per generated token (`0..=64`).
     pub top_logprobs: usize,
+    /// Optional client session ID (`X-Basalt-Session`) for slot/session observability.
+    pub session_id: Option<String>,
 }
 
 impl Default for Qwen4TirOptions {
@@ -61,6 +63,7 @@ impl Default for Qwen4TirOptions {
             priority: crate::TurnPriority::Interactive,
             logprobs: false,
             top_logprobs: 0,
+            session_id: None,
         }
     }
 }

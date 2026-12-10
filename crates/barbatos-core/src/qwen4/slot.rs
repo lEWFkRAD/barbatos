@@ -322,6 +322,10 @@ pub struct Qwen4SlotStateGpu {
     /// True when this slot's cached conversation belongs to a `TurnPriority::Background` turn
     /// (preferred eviction victim over warm interactive chats).
     pub is_background: bool,
+    /// Optional client session ID (`X-Basalt-Session`) that last populated this slot.
+    pub session_id: Option<String>,
+    /// Unix timestamp (seconds) when this slot was last updated.
+    pub last_used_unix: u64,
 }
 
 impl Qwen4SlotStateGpu {
@@ -462,6 +466,8 @@ impl Qwen4SlotStateGpu {
             gen_penalty_ring: std::collections::VecDeque::with_capacity(QWEN4_PENALTY_WINDOW),
             gen_penalty_counts: std::collections::HashMap::with_capacity(256),
             is_background: false,
+            session_id: None,
+            last_used_unix: 0,
         })
     }
 
