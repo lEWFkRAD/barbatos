@@ -1087,7 +1087,7 @@ mod tests {
 
     #[test]
     fn fork_branch_sampling_bans_and_answer_strips_stray_tool_calls() {
-        let sp = crate::qwen4_executor::Qwen4SamplingParams::greedy()
+        let sp = crate::qwen4::Qwen4SamplingParams::greedy()
             .with_banned_tokens(&[151657, 151658, 151657]);
         assert!(sp.has_bans());
         assert!(sp.has_logit_modifiers());

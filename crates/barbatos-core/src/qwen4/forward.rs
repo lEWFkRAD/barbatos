@@ -843,11 +843,6 @@ impl Qwen4Executor {
                 .as_ref()
                 .map(Qwen4Drafter::tap_request)
                 .unwrap_or(SpecTapRequest::None),
-            SpecMethod::Mtp if matches!(target, Qwen4SlotTarget::Single(_)) => self
-                .mtp
-                .as_ref()
-                .map(Qwen4Drafter::tap_request)
-                .unwrap_or(SpecTapRequest::None),
             _ => SpecTapRequest::None,
         };
         let loop_start = self.loop_cfg.loop_start;
@@ -856,7 +851,6 @@ impl Qwen4Executor {
         let mut next_hc_normed = false;
         for (vi, v) in visits.iter().enumerate() {
             let l = v.layer;
-            self.run_loop_v4_pre_hooks(v, &ctx, &mut prof)?;
             self.run_ple_layer_inject(
                 l,
                 &mut target,
@@ -919,7 +913,7 @@ impl Qwen4Executor {
                 overlay,
                 &mut prof,
             )?;
-            self.run_loop_v4_post_hooks(v, &g, &ctx, post_layer_tap, &mut prof)?;
+            self.run_post_layer_hooks(v, &g, &ctx, post_layer_tap, &mut prof)?;
         }
 
         match &mut target {
@@ -939,38 +933,6 @@ impl Qwen4Executor {
                 if !use_dpos {
                     for s in slots.iter_mut() {
                         s.pos += *k_steps;
-                    }
-                }
-            }
-        }
-
-        // MTP hidden capture via `SpecTapRequest::MtpLastHidden`: copy the final
-        // row's 4-stream hidden (`scratch.h_cur` row `rows - 1`, `[hc_dim]` F32)
-        // into `slot.spec.mtp.hidden` on non-verify Single forwards. Speculative
-        // verify commits the exact accepted row `n_committed - 1` after acceptance.
-        // Zero overhead for `SpecTapRequest::None` and `SpecTapRequest::Dflash2`.
-        if !capture_spec_snaps && tap_req.wants_mtp_last_hidden() {
-            if let Qwen4SlotTarget::Single(slot) = &mut target {
-                if !use_dpos {
-                    slot.ensure_mtp_state(&self.weights, &self.stream)?;
-                }
-                if let Some(ref mut m) = slot.spec.mtp {
-                    let hc_dim_usize = hc_dim as usize;
-                    let src = unsafe {
-                        (self.scratch.h_cur.as_ptr() as *const f32)
-                            .add((rows - 1) * hc_dim_usize)
-                    };
-                    check(unsafe {
-                        ffi::barbatos_cuda_memcpy_d2d_async(
-                            m.hidden.as_mut_ptr(),
-                            src as *const std::ffi::c_void,
-                            hc_dim_usize * 4,
-                            self.stream.raw(),
-                        )
-                    })?;
-                    m.has_hidden = true;
-                    if !use_dpos {
-                        slot.spec.mtp_hidden_pos = Some(slot.pos);
                     }
                 }
             }
@@ -1147,149 +1109,6 @@ impl Qwen4Executor {
             )
         })?;
         Ok((ple_inline, ple_handle))
-    }
-
-    fn run_loop_v4_pre_hooks(
-        &mut self,
-        v: &barbatos_loader::Qwen4Visit,
-        ctx: &ForwardCtx,
-        prof: &mut ForwardProf,
-    ) -> Result<()> {
-        let l = v.layer;
-        let rows = ctx.rows;
-        let rows_i = ctx.rows_i;
-        let h_dim = ctx.h_dim;
-        let hc_c = ctx.hc_c;
-        let hc_dim = ctx.hc_dim;
-        let eff_passes = ctx.eff_passes;
-        let st = self.stream.raw();
-        // Open-Channel v4 pure-recurrence pre-layer hooks (HCWorkspaceEntry at core_start & HCCrossPassMixer)
-        if eff_passes > 1 {
-            if let Some(ref v4) = self.loop_v4 {
-                let n_bytes = rows * (hc_dim as usize) * 4;
-                if v.pass == 0 && l == v4.core_start {
-                    check(unsafe {
-                        ffi::barbatos_cuda_memcpy_d2d_async(
-                            self.scratch.loop_anchor.as_mut_ptr(),
-                            self.scratch.h_cur.as_ptr(),
-                            n_bytes,
-                            st,
-                        )
-                    })?;
-                } else if v.pass >= 1 && l == v4.core_start {
-                    let ep = v4.entry_pass(v.pass);
-                    check(unsafe {
-                        ffi::barbatos_qwen4_loop_v4_entry_prep_f32(
-                            self.scratch.loop_anchor.as_ptr() as *const f32,
-                            self.scratch.loop_s_prev.as_ptr() as *const f32,
-                            v4.norm_a_w1p.as_ptr() as *const f32,
-                            v4.norm_s_w1p.as_ptr() as *const f32,
-                            self.scratch.loop_cat.as_mut_ptr() as *mut f32,
-                            self.scratch.qkv_buf.as_mut_ptr() as *mut f32,
-                            rows_i,
-                            h_dim,
-                            hc_c,
-                            v4.s_hat_rms_match as i32,
-                            v4.eps,
-                            st,
-                        )
-                    })?;
-                    check(unsafe {
-                        ffi::barbatos_bf16_gemm_f32(
-                            v4.entry_a.as_ptr() as *const u16,
-                            self.scratch.loop_cat.as_ptr() as *const f32,
-                            self.scratch.hc_z.as_mut_ptr() as *mut f32,
-                            rows_i,
-                            v4.entry_rank as i32,
-                            2 * hc_dim,
-                            st,
-                        )
-                    })?;
-                    check(unsafe {
-                        ffi::barbatos_bf16_gemm_f32(
-                            v4.entry_b.as_ptr() as *const u16,
-                            self.scratch.hc_z.as_ptr() as *const f32,
-                            self.scratch.hc_up.as_mut_ptr() as *mut f32,
-                            rows_i,
-                            hc_dim,
-                            v4.entry_rank as i32,
-                            st,
-                        )
-                    })?;
-                    check(unsafe {
-                        ffi::barbatos_qwen4_loop_v4_entry_finish_f32(
-                            self.scratch.loop_anchor.as_ptr() as *const f32,
-                            self.scratch.qkv_buf.as_ptr() as *const f32,
-                            self.scratch.hc_up.as_ptr() as *const f32,
-                            ep.gs_tanh.as_ptr() as *const f32,
-                            ep.gm_eff.as_ptr() as *const f32,
-                            self.scratch.h_cur.as_mut_ptr() as *mut f32,
-                            rows_i,
-                            h_dim,
-                            hc_c,
-                            v4.delta_rms_match as i32,
-                            v4.eps,
-                            st,
-                        )
-                    })?;
-                }
-                if v.pass >= 1 {
-                    if let Some(Some(mx)) = v4.mixers.get(l) {
-                        let mp = &mx.passes[v.pass.saturating_sub(1).min(mx.passes.len() - 1)];
-                        check(unsafe {
-                            ffi::barbatos_qwen4_hc_group_rmsnorm_f32(
-                                self.scratch.loop_s_prev.as_ptr() as *const f32,
-                                mx.norm_w1p.as_ptr() as *const f32,
-                                self.scratch.h_norm.as_mut_ptr() as *mut f32,
-                                rows_i,
-                                h_dim,
-                                hc_c,
-                                v4.eps,
-                                st,
-                            )
-                        })?;
-                        check(unsafe {
-                            ffi::barbatos_bf16_gemm_f32(
-                                mx.mix_a.as_ptr() as *const u16,
-                                self.scratch.h_norm.as_ptr() as *const f32,
-                                self.scratch.hc_z.as_mut_ptr() as *mut f32,
-                                rows_i,
-                                mx.rank as i32,
-                                hc_dim,
-                                st,
-                            )
-                        })?;
-                        check(unsafe {
-                            ffi::barbatos_bf16_gemm_f32(
-                                mx.mix_b.as_ptr() as *const u16,
-                                self.scratch.hc_z.as_ptr() as *const f32,
-                                self.scratch.hc_up.as_mut_ptr() as *mut f32,
-                                rows_i,
-                                hc_dim,
-                                mx.rank as i32,
-                                st,
-                            )
-                        })?;
-                        check(unsafe {
-                            ffi::barbatos_qwen4_loop_v4_mixer_finish_f32(
-                                self.scratch.h_cur.as_mut_ptr() as *mut f32,
-                                self.scratch.hc_up.as_ptr() as *const f32,
-                                mp.one_plus_dk_eff.as_ptr() as *const f32,
-                                mp.gamma_eff.as_ptr() as *const f32,
-                                rows_i,
-                                h_dim,
-                                hc_c,
-                                v4.delta_rms_match as i32,
-                                v4.eps,
-                                st,
-                            )
-                        })?;
-                    }
-                }
-            }
-        }
-        prof.lap(ProfBucket::V4, &self.stream)?;
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -2827,15 +2646,8 @@ impl Qwen4Executor {
             if vi + 1 < visits.len() {
                 let nv = &visits[vi + 1];
                 let nl = nv.layer;
-                let has_v4_pre = eff_passes > 1
-                    && self.loop_v4.as_ref().map_or(false, |v4| {
-                        nl == v4.core_start
-                            || (nv.pass >= 1
-                                && v4.mixers.get(nl).and_then(|m| m.as_ref()).is_some())
-                    });
                 let has_ple = self.weights.layers[nl].ple.is_some();
-                if !has_v4_pre
-                    && !has_ple
+                if !has_ple
                     && self.weights.layers[nl].hc_attn.down_q8_soa.is_some()
                     && self.weights.layers[nl].hc_attn.up_q8_soa.is_some()
                 {
@@ -2906,7 +2718,7 @@ impl Qwen4Executor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_loop_v4_post_hooks(
+    fn run_post_layer_hooks(
         &mut self,
         v: &barbatos_loader::Qwen4Visit,
         g: &barbatos_loader::Qwen4ModelGeometry,
@@ -2922,59 +2734,10 @@ impl Qwen4Executor {
         let hc_dim = ctx.hc_dim;
         let eff_passes = ctx.eff_passes;
         let st = self.stream.raw();
-        // Post-core loop exit hook: Open-Channel v4 state handoff / LoopCD-Hidden OR legacy Gen-4/Gen-5 blend
+        // Post-core loop exit hook: native looped Qwen4 blend
         if eff_passes > 1 && l + 1 == self.loop_cfg.loop_end {
             let n_bytes = rows * (hc_dim as usize) * 4;
-            if let Some(ref v4) = self.loop_v4 {
-                if v.pass == 0 {
-                    if v4.loop_cd_omega != 0.0 && v4.loop_cd_ref_first {
-                        check(unsafe {
-                            ffi::barbatos_cuda_memcpy_d2d_async(
-                                self.scratch.h_pass0.as_mut_ptr(),
-                                self.scratch.h_cur.as_ptr(),
-                                n_bytes,
-                                st,
-                            )
-                        })?;
-                    }
-                    check(unsafe {
-                        ffi::barbatos_cuda_memcpy_d2d_async(
-                            self.scratch.loop_s_prev.as_mut_ptr(),
-                            self.scratch.h_cur.as_ptr(),
-                            n_bytes,
-                            st,
-                        )
-                    })?;
-                } else if v.pass + 1 < eff_passes {
-                    check(unsafe {
-                        ffi::barbatos_cuda_memcpy_d2d_async(
-                            self.scratch.loop_s_prev.as_mut_ptr(),
-                            self.scratch.h_cur.as_ptr(),
-                            n_bytes,
-                            st,
-                        )
-                    })?;
-                } else if v4.loop_cd_omega != 0.0 {
-                    let ref_ptr = if v4.loop_cd_ref_first {
-                        self.scratch.h_pass0.as_ptr() as *const f32
-                    } else {
-                        self.scratch.loop_s_prev.as_ptr() as *const f32
-                    };
-                    check(unsafe {
-                        ffi::barbatos_qwen4_loop_v4_loop_cd_f32(
-                            self.scratch.h_cur.as_mut_ptr() as *mut f32,
-                            ref_ptr,
-                            rows_i,
-                            h_dim,
-                            hc_c,
-                            v4.loop_cd_per_stream as i32,
-                            v4.loop_cd_omega,
-                            v4.eps,
-                            st,
-                        )
-                    })?;
-                }
-            } else if v.pass == 0 {
+            if v.pass == 0 {
                 check(unsafe {
                     ffi::barbatos_cuda_memcpy_d2d_async(
                         self.scratch.h_pass0.as_mut_ptr(),
@@ -3579,8 +3342,7 @@ impl Qwen4Executor {
             None
         };
         let eff_passes = self.effective_passes();
-        let mean_drift = if self.loop_v4.is_none()
-            && eff_passes > 1
+        let mean_drift = if eff_passes > 1
             && self.loop_cfg.adaptive_blend
             && self.loop_cfg.alpha < 1.0
         {

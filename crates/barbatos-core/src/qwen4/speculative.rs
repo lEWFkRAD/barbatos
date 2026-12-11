@@ -138,17 +138,6 @@ impl Qwen4Executor {
                         df2_slot.truncate_hi(pos0 + keep_len);
                     }
                 }
-                SpecMethod::Mtp => {
-                    if let Some(ref mut mtp) = self.mtp {
-                        mtp.on_rollback(&mut slot.spec, pos0 + keep_len);
-                    }
-                    if from_base {
-                        if let Some(ref mut mtp_slot) = slot.spec.mtp {
-                            mtp_slot.has_hidden = false;
-                        }
-                        slot.spec.mtp_hidden_pos = None;
-                    }
-                }
                 SpecMethod::None => {}
             }
         }
@@ -280,22 +269,6 @@ impl Qwen4Executor {
                     .unwrap_or(0);
                 (ready, cap)
             }
-            SpecMethod::Mtp => {
-                let ready = self.spec_snap.is_some()
-                    && max_drafts > 0
-                    && pos0.checked_add(2).map_or(false, |end| end <= eff_max_ctx)
-                    && self
-                        .mtp
-                        .as_ref()
-                        .map(|m| m.can_draft(&slot.spec, pos0))
-                        .unwrap_or(false);
-                let cap = self
-                    .mtp
-                    .as_ref()
-                    .map(Qwen4Drafter::max_drafts)
-                    .unwrap_or(0);
-                (ready, cap)
-            }
             SpecMethod::None => (false, 0),
         };
 
@@ -327,46 +300,32 @@ impl Qwen4Executor {
         static DISABLE_LOOKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let allow_lookup =
             !*DISABLE_LOOKUP.get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_LOOKUP").is_ok());
-        let (draft_ids, used_gpu_drafter): (Vec<u32>, bool) = if allow_lookup {
+        let draft_ids: Vec<u32> = if allow_lookup {
             if let Some(lkp) = Self::prompt_lookup_draft(history, anchor_token, n_drafts) {
-                (lkp, false)
+                lkp
             } else {
                 let backend = Qwen4DraftBackend::gpu(&self.weights, &self.stream);
-                let ids = match self.spec_method {
+                match self.spec_method {
                     SpecMethod::Dflash2 => self
                         .dflash2
                         .as_mut()
                         .unwrap()
                         .draft_single(&mut slot.spec, anchor_token, pos0, n_drafts, &backend)?
                         .0,
-                    SpecMethod::Mtp => self
-                        .mtp
-                        .as_mut()
-                        .unwrap()
-                        .draft_single(&mut slot.spec, anchor_token, pos0, n_drafts, &backend)?
-                        .0,
                     SpecMethod::None => unreachable!("can_spec is false for SpecMethod::None"),
-                };
-                (ids, true)
+                }
             }
         } else {
             let backend = Qwen4DraftBackend::gpu(&self.weights, &self.stream);
-            let ids = match self.spec_method {
+            match self.spec_method {
                 SpecMethod::Dflash2 => self
                     .dflash2
                     .as_mut()
                     .unwrap()
                     .draft_single(&mut slot.spec, anchor_token, pos0, n_drafts, &backend)?
                     .0,
-                SpecMethod::Mtp => self
-                    .mtp
-                    .as_mut()
-                    .unwrap()
-                    .draft_single(&mut slot.spec, anchor_token, pos0, n_drafts, &backend)?
-                    .0,
                 SpecMethod::None => unreachable!("can_spec is false for SpecMethod::None"),
-            };
-            (ids, true)
+            }
         };
         let n_drafts = draft_ids.len();
 
@@ -577,33 +536,6 @@ impl Qwen4Executor {
                 df2.on_rollback(&mut slot.spec, pos0 + n_committed);
                 df2.total_steps += 1;
                 df2.total_accepted_tokens += n_committed as u64;
-            }
-            SpecMethod::Mtp => {
-                // Copy the EXACT last accepted row's 4-stream hidden (`h_cur[n_committed - 1]`)
-                // into `slot.spec.mtp.hidden` so the next draft starts from the verified target state.
-                if let Some(ref mut m) = slot.spec.mtp {
-                    let hc_dim = self.weights.geometry.hc_count * self.weights.geometry.n_embd;
-                    let src = unsafe {
-                        (self.scratch.h_cur.as_ptr() as *const f32)
-                            .add((n_committed - 1) * hc_dim)
-                    };
-                    check(unsafe {
-                        ffi::barbatos_cuda_memcpy_d2d_async(
-                            m.hidden.as_mut_ptr(),
-                            src as *const std::ffi::c_void,
-                            hc_dim * 4,
-                            self.stream.raw(),
-                        )
-                    })?;
-                }
-                let backend = Qwen4DraftBackend::stream_only(&self.stream);
-                let mtp = self.mtp.as_mut().unwrap();
-                if used_gpu_drafter {
-                    mtp.on_rollback(&mut slot.spec, pos0 + n_committed);
-                }
-                mtp.on_commit(&mut slot.spec, 0, n_committed, pos0, &backend)?;
-                mtp.total_steps += 1;
-                mtp.total_accepted_tokens += n_committed as u64;
             }
             SpecMethod::None => {}
         }

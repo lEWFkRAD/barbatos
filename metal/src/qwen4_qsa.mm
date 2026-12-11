@@ -528,25 +528,6 @@ int32_t barbatos_qwen4_qsa_attn_gate_f32(
     return qsa_attn_gate_impl(q, gate, k_cache, v_cache, idx_q, idx_k_blk, out, nullptr, rows, pos_start, nullptr, n_head, n_head_kv, head_dim, budget, stream);
 }
 
-int32_t barbatos_qwen4_qsa_attn_gate_dpos_f32(
-    const float* q,
-    const float* gate,
-    const uint8_t* k_cache,
-    const uint8_t* v_cache,
-    const float* idx_q,
-    const uint8_t* idx_k_blk,
-    float* out,
-    int32_t rows,
-    const int32_t* pos_dev,
-    int32_t n_head,
-    int32_t n_head_kv,
-    int32_t head_dim,
-    int32_t budget,
-    void* stream
-) {
-    return qsa_attn_gate_impl(q, gate, k_cache, v_cache, idx_q, idx_k_blk, out, nullptr, rows, 0, pos_dev, n_head, n_head_kv, head_dim, budget, stream);
-}
-
 int32_t barbatos_qwen4_qsa_attn_gate_splitk_f32(
     const float* q,
     const float* gate,

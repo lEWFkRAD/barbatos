@@ -1,4 +1,4 @@
-//! `Qwen4PeerRuntime`: model loading, slot pool ownership, RSI/DFlash2/LoopV4/TIR attach & telemetry.
+//! `Qwen4PeerRuntime`: model loading, slot pool ownership, RSI/DFlash2/TIR attach & telemetry.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -101,8 +101,6 @@ pub struct Qwen4PeerRuntime {
     pub(super) worker_client: Mutex<Option<Arc<barbatos_tir::TirWorkerClient>>>,
     /// Lock-free / non-blocking snapshot of DFlash2 telemetry so `/v1/status` never stalls on `exec.lock()`.
     pub(super) dflash2_stats_cache: Mutex<Option<(u64, u64, u64, u64)>>,
-    /// Lock-free / non-blocking snapshot of MTP telemetry `(steps, accepted_tokens)` for `/v1/status`.
-    pub(super) mtp_stats_cache: Mutex<Option<(u64, u64)>>,
     /// Cached active `SpecMethod` (`SpecMethod::to_u8`) so `/v1/status` reads lock-free.
     pub(super) spec_method_cache: std::sync::atomic::AtomicU8,
     /// Active default loop passes (`1..=3`) cached lock-free for slot picking & `/v1/status`.
@@ -275,7 +273,6 @@ impl Qwen4PeerRuntime {
             platos_key: Mutex::new(None),
             worker_client: Mutex::new(None),
             dflash2_stats_cache: Mutex::new(None),
-            mtp_stats_cache: Mutex::new(None),
             spec_method_cache: std::sync::atomic::AtomicU8::new(init_spec_method),
             default_passes: std::sync::atomic::AtomicUsize::new(init_passes),
             max_passes,
@@ -324,27 +321,6 @@ impl Qwen4PeerRuntime {
         Ok(())
     }
 
-    /// Load and upload an Open-Channel `v4` pure-recurrence loop adapter (`Looped-Qwen4-35B-A3B`).
-    pub fn attach_loop_v4_file(&self, adapter_dir: &Path) -> Result<usize> {
-        if self.max_passes <= 1 {
-            anyhow::bail!(
-                "cannot attach v4 loop adapter when Qwen4PeerRuntime was allocated with max_passes=1"
-            );
-        }
-        let mut exec = self.exec.lock();
-        let adp = Arc::new(crate::qwen4_loop_v4::Qwen4LoopAdapterV4::load(
-            adapter_dir,
-            &exec.stream,
-        )?);
-        let vram = adp.total_vram_bytes;
-        exec.set_loop_v4_adapter(adp)?;
-        self.default_passes.store(
-            exec.loop_cfg.passes.clamp(1, 3),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        Ok(vram)
-    }
-
     /// Load and attach `RadixArk/Qwen4-35B-A3B-Dflash2` GPU speculative drafter onto Motor B.
     pub fn attach_dflash2_dir(&self, dir: &Path) -> Result<u64> {
         let mut exec = self.exec.lock();
@@ -357,41 +333,8 @@ impl Qwen4PeerRuntime {
         Ok(vram)
     }
 
-    /// Load and attach the pack's own NextN/MTP head as the speculative
-    /// drafter (Phase 2). Bails if the pack carries no complete MTP head.
-    /// Sets the executor's spec method to `SpecMethod::Mtp` on success.
-    pub fn attach_mtp(&self) -> Result<u64> {
-        let mut exec = self.exec.lock();
-        let vram = exec.attach_mtp()?;
-        *self.mtp_stats_cache.lock() = Some((0, 0));
-        self.spec_method_cache.store(
-            exec.spec_method.to_u8(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        Ok(vram)
-    }
-
-    /// Whether the MTP runtime is attached on the executor.
-    pub fn mtp_loaded(&self) -> bool {
-        self.mtp_stats().is_some()
-    }
-
-    /// Non-blocking snapshot of MTP telemetry `(total_steps, total_accepted_tokens)`.
-    pub fn mtp_stats(&self) -> Option<(u64, u64)> {
-        if let Some(exec) = self.exec.try_lock() {
-            let fresh = exec
-                .mtp
-                .as_ref()
-                .map(|m| (m.total_steps, m.total_accepted_tokens));
-            *self.mtp_stats_cache.lock() = fresh;
-            fresh
-        } else {
-            *self.mtp_stats_cache.lock()
-        }
-    }
-
     /// The speculative decoding method currently selected on the executor
-    /// (`dflash2` or `mtp` after a drafter attach, unless explicitly overridden).
+    /// (`dflash2` after a drafter attach, unless explicitly overridden).
     pub fn spec_method(&self) -> SpecMethod {
         SpecMethod::from_u8(
             self.spec_method_cache

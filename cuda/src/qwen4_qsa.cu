@@ -2718,7 +2718,7 @@ int32_t barbatos_qwen4_qsa_attn_gate_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t barbatos_qwen4_qsa_attn_gate_dpos_f32(
+static int32_t qwen4_qsa_attn_gate_dpos_impl(
     const float* q,
     const float* gate,
     const uint8_t* k_cache,
@@ -2952,7 +2952,7 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_dpos_f32(
             q, gate, k_cache, v_cache, idx_q, idx_k_blk, out, nullptr, split_scratch,
             rows, 0, pos_dev, n_head, n_head_kv, budget, stream);
     }
-    return barbatos_qwen4_qsa_attn_gate_dpos_f32(
+    return qwen4_qsa_attn_gate_dpos_impl(
         q, gate, k_cache, v_cache, idx_q, idx_k_blk, out,
         rows, pos_dev, n_head, n_head_kv, head_dim, budget, stream);
 }

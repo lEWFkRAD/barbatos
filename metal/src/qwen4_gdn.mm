@@ -169,53 +169,6 @@ int32_t barbatos_qwen4_gdn_recurrence_f32(
     );
 }
 
-int32_t barbatos_qwen4_gdn_recurrence_snap_f32(
-    const float* qkv_silu,
-    const float* alpha,
-    const float* beta_raw,
-    const float* ssm_a,
-    const float* dt_bias,
-    float* ssm_state,
-    float* ssm_snaps,
-    float* out,
-    int32_t rows,
-    int32_t num_k_heads,
-    int32_t num_v_heads,
-    int32_t head_dim,
-    void* stream
-) {
-    if (rows <= 0 || num_k_heads <= 0 || num_v_heads <= 0) return 0;
-    if (head_dim != 128) return set_error(-1, "qwen4_gdn_recurrence_snap_f32: head_dim != 128");
-    auto& rt = MetalRuntime::instance();
-    BufferSlice sqkv, sa, sb, ssma, sdt, sst, ssnap, so;
-    if (!rt.resolve(qkv_silu, &sqkv) || !rt.resolve(alpha, &sa) || !rt.resolve(beta_raw, &sb) ||
-        !rt.resolve(ssm_a, &ssma) || !rt.resolve(dt_bias, &sdt) || !rt.resolve(ssm_state, &sst) ||
-        !rt.resolve_or_dummy(ssm_snaps, &ssnap) || !rt.resolve(out, &so)) {
-        return set_error(-1, "qwen4_gdn_recurrence_snap_f32: untracked pointer");
-    }
-    int32_t mode = ssm_snaps ? 1 : 0;
-    return dispatch_kernel(
-        stream,
-        "qwen4_gdn_recurrence_128_kernel",
-        MTLSizeMake(static_cast<NSUInteger>(num_v_heads), 4, 1),
-        MTLSizeMake(128, 1, 1),
-        {
-            MetalArg::buffer(0, sqkv),
-            MetalArg::buffer(1, sa),
-            MetalArg::buffer(2, sb),
-            MetalArg::buffer(3, ssma),
-            MetalArg::buffer(4, sdt),
-            MetalArg::buffer(5, sst),
-            MetalArg::buffer(6, ssnap),
-            MetalArg::buffer(7, so),
-            MetalArg::value(8, rows),
-            MetalArg::value(9, num_k_heads),
-            MetalArg::value(10, num_v_heads),
-            MetalArg::value(11, mode),
-        }
-    );
-}
-
 int32_t barbatos_qwen4_gdn_recurrence_log_f32(
     const float* qkv_silu,
     const float* alpha,

@@ -226,11 +226,16 @@ fn collect_cuda_sources(
     include_dir: &Path,
     src_dir: &Path,
 ) -> (Vec<PathBuf>, Vec<PathBuf>, Option<std::time::SystemTime>) {
-    let mut header_files: Vec<PathBuf> = std::fs::read_dir(include_dir)
-        .expect("read cuda/include")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| matches!(p.extension().and_then(|s| s.to_str()), Some("h" | "cuh")))
-        .collect();
+    let mut header_files: Vec<PathBuf> = Vec::new();
+    for dir in [include_dir, src_dir] {
+        for p in std::fs::read_dir(dir)
+            .expect("read cuda dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| matches!(p.extension().and_then(|s| s.to_str()), Some("h" | "cuh")))
+        {
+            header_files.push(p);
+        }
+    }
     header_files.sort();
     for hdr in &header_files {
         println!("cargo:rerun-if-changed={}", hdr.display());
@@ -262,6 +267,8 @@ fn collect_cuda_sources(
 #[cfg(not(target_os = "macos"))]
 fn cuda_arch_flags() -> (String, Vec<String>) {
     let cuda_arch = env::var("BARBATOS_CUDA_ARCH").unwrap_or_else(|_| "sm_120a".to_string());
+    let embed_ptx = env::var("BARBATOS_CUDA_EMBED_PTX")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
     let arch_list: Vec<String> = env::var("BARBATOS_CUDA_ARCH_LIST")
         .unwrap_or_default()
         .split(',')
@@ -269,22 +276,29 @@ fn cuda_arch_flags() -> (String, Vec<String>) {
         .filter(|s| !s.is_empty())
         .collect();
     let arch_key = if arch_list.is_empty() {
-        cuda_arch.clone()
+        format!("{cuda_arch}:ptx={embed_ptx}")
     } else {
-        format!("list:{}", arch_list.join(","))
+        format!("list:{}:ptx={embed_ptx}", arch_list.join(","))
     };
     let mut flags = Vec::new();
+    let push_gencode = |flags: &mut Vec<String>, arch: &str| {
+        let compute_arch = if let Some(rest) = arch.strip_prefix("sm_") {
+            format!("compute_{rest}")
+        } else {
+            arch.to_string()
+        };
+        flags.push("-gencode".to_string());
+        flags.push(format!("arch={compute_arch},code={arch}"));
+        if embed_ptx && arch != compute_arch {
+            flags.push("-gencode".to_string());
+            flags.push(format!("arch={compute_arch},code={compute_arch}"));
+        }
+    };
     if arch_list.is_empty() {
-        flags.push(format!("-arch={cuda_arch}"));
+        push_gencode(&mut flags, &cuda_arch);
     } else {
         for a in &arch_list {
-            let compute_arch = if let Some(rest) = a.strip_prefix("sm_") {
-                format!("compute_{rest}")
-            } else {
-                a.clone()
-            };
-            flags.push("-gencode".to_string());
-            flags.push(format!("arch={compute_arch},code={a}"));
+            push_gencode(&mut flags, a);
         }
     }
     (arch_key, flags)
@@ -318,6 +332,7 @@ fn build_cuda_unix() {
 
     println!("cargo:rerun-if-env-changed=BARBATOS_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=BARBATOS_CUDA_ARCH_LIST");
+    println!("cargo:rerun-if-env-changed=BARBATOS_CUDA_EMBED_PTX");
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-changed={}", src_dir.display());
     println!("cargo:rerun-if-changed={}", include_dir.display());
@@ -357,6 +372,7 @@ fn build_cuda_unix() {
                 "-c".to_string(),
                 "-std=c++20".to_string(),
                 "-O3".to_string(),
+                "--compress-mode=size".to_string(),
             ];
             if !is_strict_fp32_unit(stem.as_ref()) {
                 args.push("--use_fast_math".to_string());
@@ -423,6 +439,7 @@ fn build_cuda_msvc() {
 
     println!("cargo:rerun-if-env-changed=BARBATOS_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=BARBATOS_CUDA_ARCH_LIST");
+    println!("cargo:rerun-if-env-changed=BARBATOS_CUDA_EMBED_PTX");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-changed={}", src_dir.display());
@@ -467,6 +484,7 @@ fn build_cuda_msvc() {
                 "-c".to_string(),
                 "-std=c++20".to_string(),
                 "-O3".to_string(),
+                "--compress-mode=size".to_string(),
                 "-Xcompiler".to_string(),
                 "/MD".to_string(),
             ];

@@ -88,7 +88,7 @@ pub struct RuntimeConfig {
     #[serde(default)]
     pub auto_residual_compact: Option<bool>,
     pub dflash2_enabled: bool,
-    /// Explicit speculative decoding method (`dflash2` | `mtp` | `none`).
+    /// Explicit speculative decoding method (`dflash2` | `none`).
     /// When set it wins over the derived behavior (and over
     /// `dflash2_enabled`); when absent, selection is derived from the
     /// legacy flags exactly as before. `skip_serializing_if` keeps the

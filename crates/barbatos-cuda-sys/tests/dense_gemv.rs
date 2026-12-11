@@ -703,76 +703,18 @@ fn cuda_q8_0_aos_and_bf16_tile64_mma_parity() {
         }
         let x_f32: Vec<f32> = (0..rows * in_dim).map(|_| next_u() * 0.5).collect();
 
-        // 1. Verify Q8_0 AoS MMA vs single-row Q8_0 GEMV reference (exact bit/FP32 match!)
-        let mut d_wq8 = DeviceBuf::alloc(w_q8.len()).unwrap();
-        let mut d_x = DeviceBuf::alloc(x_f32.len() * 4).unwrap();
-        let mut d_xq8 = DeviceBuf::alloc(rows * n_blocks * 48).unwrap();
-        let mut d_out_mma = DeviceBuf::alloc(rows * out_dim * 4).unwrap();
-        let mut d_out_ref = DeviceBuf::alloc(rows * out_dim * 4).unwrap();
-        d_wq8.copy_from_host_async(&w_q8, &stream).unwrap();
-        d_x.copy_from_host_async(
-            unsafe { std::slice::from_raw_parts(x_f32.as_ptr() as *const u8, x_f32.len() * 4) },
-            &stream,
-        )
-        .unwrap();
-        check(unsafe {
-            ffi::barbatos_quantize_q8_1_f32(
-                d_x.as_ptr() as *const f32,
-                d_xq8.as_mut_ptr(),
-                rows as i32,
-                in_dim as i32,
-                stream.raw(),
-            )
-        })
-        .unwrap();
-        check(unsafe {
-            ffi::barbatos_q8_0_gemm_preq_f32(
-                d_wq8.as_ptr(),
-                d_xq8.as_ptr(),
-                d_out_mma.as_mut_ptr() as *mut f32,
-                rows as i32,
-                out_dim as i32,
-                in_dim as i32,
-                stream.raw(),
-            )
-        })
-        .unwrap();
-        // Compare against row-by-row `rows=1` reference path!
-        for r in 0..rows {
-            unsafe {
-                let xr = (d_xq8.as_ptr() as *const u8).add(r * n_blocks * 48)
-                    as *const std::ffi::c_void;
-                let yr = (d_out_ref.as_mut_ptr() as *mut f32).add(r * out_dim);
-                check(ffi::barbatos_q8_0_gemm_preq_f32(
-                    d_wq8.as_ptr(),
-                    xr,
-                    yr,
-                    1,
-                    out_dim as i32,
-                    in_dim as i32,
-                    stream.raw(),
-                ))
-                .unwrap();
-            }
-        }
-        let mut mma_b = vec![0u8; rows * out_dim * 4];
-        let mut ref_b = vec![0u8; rows * out_dim * 4];
-        d_out_mma.copy_to_host_async(&mut mma_b, &stream).unwrap();
-        d_out_ref.copy_to_host_async(&mut ref_b, &stream).unwrap();
-        stream.sync().unwrap();
-        let y_mma = bytes_as_f32(&mma_b);
-        let y_ref = bytes_as_f32(&ref_b);
-        let mut max_q8_err = 0.0f32;
-        for i in 0..y_mma.len() {
-            max_q8_err = max_q8_err.max((y_mma[i] - y_ref[i]).abs());
-        }
-        assert!(
-            max_q8_err < 1e-4,
-            "Q8_0 AoS MMA mismatch (rows={rows}, out={out_dim}, in={in_dim}): max_err={max_q8_err}"
-        );
-
-        // 2. Verify BF16 tile64 MMA vs CPU reference (for rows >= 16)
+        // Verify BF16 tile64 MMA vs CPU reference (for rows >= 16)
         if rows >= 16 {
+            let mut d_x = DeviceBuf::alloc(x_f32.len() * 4).unwrap();
+            let mut d_out_mma = DeviceBuf::alloc(rows * out_dim * 4).unwrap();
+            let mut mma_b = vec![0u8; rows * out_dim * 4];
+            d_x.copy_from_host_async(
+                unsafe {
+                    std::slice::from_raw_parts(x_f32.as_ptr() as *const u8, x_f32.len() * 4)
+                },
+                &stream,
+            )
+            .unwrap();
             let mut d_wbf = DeviceBuf::alloc(w_bf16.len() * 2).unwrap();
             d_wbf
                 .copy_from_host_async(

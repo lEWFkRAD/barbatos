@@ -140,30 +140,6 @@ impl GpuBackendCaps {
             }
         }
     }
-
-    /// Derive exact hardware capabilities from a live [`GpuInfo`] returned by [`init_device`].
-    pub fn from_gpu_info(info: &GpuInfo) -> Self {
-        #[cfg(target_os = "macos")]
-        {
-            let _ = info;
-            Self::compile_time_default()
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let sm = info.compute_major * 10 + info.compute_minor;
-            Self {
-                backend_kind: GpuBackendKind::Cuda,
-                supports_graphs: true,
-                supports_pdl: sm >= 90,
-                supports_unified_mmap: false,
-                supports_nvfp4_hw: sm >= 120,
-                supports_fp8_hw: sm >= 89,
-                supports_dflash2_kernels: true,
-                default_max_exec_rows: 2048,
-                default_qwen4_slots: 12,
-            }
-        }
-    }
 }
 
 static CACHED_BACKEND_CAPS: std::sync::RwLock<Option<GpuBackendCaps>> =
@@ -183,7 +159,25 @@ pub fn backend_caps() -> GpuBackendCaps {
 impl GpuInfo {
     /// Hardware & backend capabilities corresponding to this initialized GPU device.
     pub fn caps(&self) -> GpuBackendCaps {
-        GpuBackendCaps::from_gpu_info(self)
+        #[cfg(target_os = "macos")]
+        {
+            GpuBackendCaps::compile_time_default()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let sm = self.compute_major * 10 + self.compute_minor;
+            GpuBackendCaps {
+                backend_kind: GpuBackendKind::Cuda,
+                supports_graphs: true,
+                supports_pdl: sm >= 90,
+                supports_unified_mmap: false,
+                supports_nvfp4_hw: sm >= 120,
+                supports_fp8_hw: sm >= 89,
+                supports_dflash2_kernels: true,
+                default_max_exec_rows: 2048,
+                default_qwen4_slots: 12,
+            }
+        }
     }
 }
 

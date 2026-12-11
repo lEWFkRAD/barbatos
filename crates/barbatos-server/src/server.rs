@@ -683,13 +683,6 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
     } else {
         0.0
     };
-    let mtp = p.mtp_stats();
-    let (mtp_steps, mtp_acc) = mtp.unwrap_or((0, 0));
-    let mtp_al = if mtp_steps > 0 {
-        ((mtp_acc as f64 / mtp_steps as f64) * 100.0).round() / 100.0
-    } else {
-        0.0
-    };
     let (cb_steps, cb_toks) = p.continuous_batch_stats();
     json!({
         "enabled": true,
@@ -714,10 +707,6 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
         "qwen4_dflash2_mean_accept_len": df_al,
         "qwen4_dflash2_graph_captures": df_caps,
         "qwen4_dflash2_graph_replays": df_reps,
-        "qwen4_mtp_loaded": mtp.is_some(),
-        "qwen4_mtp_steps": mtp_steps,
-        "qwen4_mtp_accepted_tokens": mtp_acc,
-        "qwen4_mtp_mean_accept_len": mtp_al,
         "platos_key_loaded": p.platos_key_loaded(),
     })
 }
@@ -805,7 +794,6 @@ async fn status(
                     "bg_max_temp_c": bg_max_temp_c(),
                     "spec_method": q.qwen4.spec_method().as_str(),
                     "dflash2_loaded": q.qwen4.dflash2_stats().is_some(),
-                    "mtp_loaded": q.qwen4.mtp_loaded(),
                     "tir_worker_configured": q.qwen4.tir_worker_configured(),
                     "dual_motor": q_json,
                     "perf": {

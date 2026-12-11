@@ -515,36 +515,23 @@ fn cuda_qwen4_spec_rollback_and_multi_hc_hardware_parity() {
         unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
     };
 
-    // 1. GDN conv1d + recurrence per-step snapshot parity (rows=8 vs 8x serial rows=1)
+    // 1. GDN conv1d per-step snapshot parity (rows=8 vs 8x serial rows=1)
     let rows = 8usize;
     let kh = 16usize;
     let vh = 32usize;
     let d = 128usize;
     let conv_dim = (kh * 2 + vh) * d;
-    let ssm_elems = vh * d * d;
     let conv_elems = conv_dim * 3;
 
     let qkv_in: Vec<f32> = (0..rows * conv_dim).map(|_| next_f() * 0.4).collect();
     let conv_w: Vec<f32> = (0..conv_dim * 4).map(|_| next_f() * 0.3).collect();
     let conv_init: Vec<f32> = (0..conv_elems).map(|_| next_f() * 0.2).collect();
-    let alpha: Vec<f32> = (0..rows * vh).map(|_| next_f() * 0.5).collect();
-    let beta: Vec<f32> = (0..rows * vh).map(|_| next_f() * 0.5).collect();
-    let ssm_a: Vec<f32> = (0..vh).map(|_| -0.15 - next_f().abs() * 0.25).collect();
-    let dt_b: Vec<f32> = (0..vh).map(|_| next_f() * 0.3).collect();
-    let ssm_init: Vec<f32> = (0..ssm_elems).map(|_| next_f() * 0.1).collect();
 
     let mut d_qkv = DeviceBuf::alloc(qkv_in.len() * 4).unwrap();
     let mut d_cw = DeviceBuf::alloc(conv_w.len() * 4).unwrap();
     let mut d_cs_snap = DeviceBuf::alloc(conv_elems * 4).unwrap();
     let mut d_cs_snaps = DeviceBuf::alloc((rows - 1) * conv_elems * 4).unwrap();
     let mut d_qkv_out = DeviceBuf::alloc(qkv_in.len() * 4).unwrap();
-    let mut d_a = DeviceBuf::alloc(alpha.len() * 4).unwrap();
-    let mut d_b = DeviceBuf::alloc(beta.len() * 4).unwrap();
-    let mut d_sa = DeviceBuf::alloc(ssm_a.len() * 4).unwrap();
-    let mut d_dt = DeviceBuf::alloc(dt_b.len() * 4).unwrap();
-    let mut d_ssm_snap = DeviceBuf::alloc(ssm_elems * 4).unwrap();
-    let mut d_ssm_snaps = DeviceBuf::alloc((rows - 1) * ssm_elems * 4).unwrap();
-    let mut d_out_snap = DeviceBuf::alloc(rows * vh * d * 4).unwrap();
 
     d_qkv
         .copy_from_host_async(to_bytes(&qkv_in), &stream)
@@ -553,14 +540,6 @@ fn cuda_qwen4_spec_rollback_and_multi_hc_hardware_parity() {
         .unwrap();
     d_cs_snap
         .copy_from_host_async(to_bytes(&conv_init), &stream)
-        .unwrap();
-    d_a.copy_from_host_async(to_bytes(&alpha), &stream).unwrap();
-    d_b.copy_from_host_async(to_bytes(&beta), &stream).unwrap();
-    d_sa.copy_from_host_async(to_bytes(&ssm_a), &stream)
-        .unwrap();
-    d_dt.copy_from_host_async(to_bytes(&dt_b), &stream).unwrap();
-    d_ssm_snap
-        .copy_from_host_async(to_bytes(&ssm_init), &stream)
         .unwrap();
 
     check(unsafe {
@@ -576,38 +555,14 @@ fn cuda_qwen4_spec_rollback_and_multi_hc_hardware_parity() {
         )
     })
     .unwrap();
-    check(unsafe {
-        ffi::barbatos_qwen4_gdn_recurrence_snap_f32(
-            d_qkv_out.as_ptr() as *const f32,
-            d_a.as_ptr() as *const f32,
-            d_b.as_ptr() as *const f32,
-            d_sa.as_ptr() as *const f32,
-            d_dt.as_ptr() as *const f32,
-            d_ssm_snap.as_mut_ptr() as *mut f32,
-            d_ssm_snaps.as_mut_ptr() as *mut f32,
-            d_out_snap.as_mut_ptr() as *mut f32,
-            rows as i32,
-            kh as i32,
-            vh as i32,
-            d as i32,
-            stream.raw(),
-        )
-    })
-    .unwrap();
 
     let mut d_cs_ref = DeviceBuf::alloc(conv_elems * 4).unwrap();
-    let mut d_ssm_ref = DeviceBuf::alloc(ssm_elems * 4).unwrap();
     let mut d_qkv_1 = DeviceBuf::alloc(conv_dim * 4).unwrap();
-    let mut d_out_1 = DeviceBuf::alloc(vh * d * 4).unwrap();
     d_cs_ref
         .copy_from_host_async(to_bytes(&conv_init), &stream)
         .unwrap();
-    d_ssm_ref
-        .copy_from_host_async(to_bytes(&ssm_init), &stream)
-        .unwrap();
 
     let mut max_conv_err = 0.0f32;
-    let mut max_ssm_err = 0.0f32;
     for r in 0..rows {
         unsafe {
             check(ffi::barbatos_qwen4_gdn_conv1d_silu_f32(
@@ -620,41 +575,15 @@ fn cuda_qwen4_spec_rollback_and_multi_hc_hardware_parity() {
                 stream.raw(),
             ))
             .unwrap();
-            check(ffi::barbatos_qwen4_gdn_recurrence_f32(
-                d_qkv_1.as_ptr() as *const f32,
-                (d_a.as_ptr() as *const f32).add(r * vh),
-                (d_b.as_ptr() as *const f32).add(r * vh),
-                d_sa.as_ptr() as *const f32,
-                d_dt.as_ptr() as *const f32,
-                d_ssm_ref.as_mut_ptr() as *mut f32,
-                d_out_1.as_mut_ptr() as *mut f32,
-                1,
-                kh as i32,
-                vh as i32,
-                d as i32,
-                stream.raw(),
-            ))
-            .unwrap();
         }
         let mut cs_ref = vec![0.0f32; conv_elems];
         let mut cs_got = vec![0.0f32; conv_elems];
-        let mut ss_ref = vec![0.0f32; ssm_elems];
-        let mut ss_got = vec![0.0f32; ssm_elems];
         unsafe {
             d_cs_ref
                 .copy_to_host_async(
                     std::slice::from_raw_parts_mut(
                         cs_ref.as_mut_ptr() as *mut u8,
                         conv_elems * 4,
-                    ),
-                    &stream,
-                )
-                .unwrap();
-            d_ssm_ref
-                .copy_to_host_async(
-                    std::slice::from_raw_parts_mut(
-                        ss_ref.as_mut_ptr() as *mut u8,
-                        ssm_elems * 4,
                     ),
                     &stream,
                 )
@@ -668,14 +597,6 @@ fn cuda_qwen4_spec_rollback_and_multi_hc_hardware_parity() {
                     stream.raw(),
                 ))
                 .unwrap();
-                check(ffi::barbatos_cuda_memcpy_d2h_async(
-                    ss_got.as_mut_ptr() as *mut std::ffi::c_void,
-                    (d_ssm_snaps.as_ptr() as *const f32).add(r * ssm_elems)
-                        as *const std::ffi::c_void,
-                    ssm_elems * 4,
-                    stream.raw(),
-                ))
-                .unwrap();
             } else {
                 d_cs_snap
                     .copy_to_host_async(
@@ -686,31 +607,18 @@ fn cuda_qwen4_spec_rollback_and_multi_hc_hardware_parity() {
                         &stream,
                     )
                     .unwrap();
-                d_ssm_snap
-                    .copy_to_host_async(
-                        std::slice::from_raw_parts_mut(
-                            ss_got.as_mut_ptr() as *mut u8,
-                            ssm_elems * 4,
-                        ),
-                        &stream,
-                    )
-                    .unwrap();
             }
         }
         stream.sync().unwrap();
         for (a, b) in cs_ref.iter().zip(cs_got.iter()) {
             max_conv_err = max_conv_err.max((a - b).abs());
         }
-        for (a, b) in ss_ref.iter().zip(ss_got.iter()) {
-            max_ssm_err = max_ssm_err.max((a - b).abs());
-        }
     }
-    eprintln!("GDN Snap Rollback Parity (rows={rows}): max_conv_err={max_conv_err:.7}, max_ssm_err={max_ssm_err:.7}");
+    eprintln!("GDN Conv Snap Rollback Parity (rows={rows}): max_conv_err={max_conv_err:.7}");
     assert!(
         max_conv_err < 1e-6,
         "GDN conv snap mismatch: {max_conv_err}"
     );
-    assert!(max_ssm_err < 1e-5, "GDN ssm snap mismatch: {max_ssm_err}");
 
     // 2. Multi-row Split-KV QSA (rows=8) vs scalar QSA reference
     let max_ctx = 512usize;
@@ -805,47 +713,6 @@ fn cuda_qwen4_spec_rollback_and_multi_hc_hardware_parity() {
         max_qsa_e < 1e-4,
         "Multi-row Split-KV QSA mismatch: {max_qsa_e}"
     );
-
-    // 3. Multi-row argmax parity
-    let vocab = 10000usize;
-    let logits_h: Vec<f32> = (0..rows * vocab).map(|_| next_f() * 10.0).collect();
-    let mut d_log = DeviceBuf::alloc(logits_h.len() * 4).unwrap();
-    let mut d_arg = DeviceBuf::alloc(rows * 4).unwrap();
-    d_log
-        .copy_from_host_async(to_bytes(&logits_h), &stream)
-        .unwrap();
-    check(unsafe {
-        ffi::barbatos_argmax_rows_f32(
-            d_log.as_ptr() as *const f32,
-            d_arg.as_mut_ptr() as *mut i32,
-            rows as i32,
-            vocab as i32,
-            stream.raw(),
-        )
-    })
-    .unwrap();
-    let mut got_ids = vec![0i32; rows];
-    unsafe {
-        d_arg
-            .copy_to_host_async(
-                std::slice::from_raw_parts_mut(got_ids.as_mut_ptr() as *mut u8, rows * 4),
-                &stream,
-            )
-            .unwrap();
-    }
-    stream.sync().unwrap();
-    for r in 0..rows {
-        let row = &logits_h[r * vocab..(r + 1) * vocab];
-        let mut best_i = 0usize;
-        let mut best_v = f32::NEG_INFINITY;
-        for (j, &v) in row.iter().enumerate() {
-            if v > best_v {
-                best_v = v;
-                best_i = j;
-            }
-        }
-        assert_eq!(got_ids[r] as usize, best_i, "argmax mismatch at row {r}");
-    }
 }
 
 
@@ -996,7 +863,7 @@ fn cuda_qwen4_gdn_log_commit_parity_and_bench() {
         );
     }
 
-    // 2. GDN Log + Commit-All bit-exact parity vs Snap + Memcpy (including double-rollback via from_base=1!)
+    // 2. GDN Log + Commit-All bit-exact parity vs serial recurrence (including double-rollback via from_base=1!)
     {
         let nk = 16usize;
         let nv = 32usize;
@@ -1018,12 +885,11 @@ fn cuda_qwen4_gdn_log_commit_parity_and_bench() {
         let mut d_beta = DeviceBuf::alloc(beta_h.len() * 4).unwrap();
         let mut d_a = DeviceBuf::alloc(a_h.len() * 4).unwrap();
         let mut d_dt = DeviceBuf::alloc(dt_h.len() * 4).unwrap();
-        let mut d_s_snap = DeviceBuf::alloc(ssm_elems * 4).unwrap();
-        let mut d_snaps = DeviceBuf::alloc((rows - 1) * ssm_elems * 4).unwrap();
+        let mut d_s_ref = DeviceBuf::alloc(ssm_elems * 4).unwrap();
         let mut d_s_log = DeviceBuf::alloc(ssm_elems * 4).unwrap();
         let mut d_s_base = DeviceBuf::alloc(ssm_elems * 4).unwrap();
         let mut d_log = DeviceBuf::alloc(rows * log_row_elems * 4).unwrap();
-        let mut d_o_snap = DeviceBuf::alloc(rows * nv * hd * 4).unwrap();
+        let mut d_o_ref = DeviceBuf::alloc(rows * nv * hd * 4).unwrap();
         let mut d_o_log = DeviceBuf::alloc(rows * nv * hd * 4).unwrap();
         let mut d_ptrs = DeviceBuf::alloc(8).unwrap();
         let ptr_val: u64 = d_s_log.as_ptr() as u64;
@@ -1059,7 +925,7 @@ fn cuda_qwen4_gdn_log_commit_parity_and_bench() {
                 &stream,
             )
             .unwrap();
-            d_s_snap
+            d_s_ref
                 .copy_from_host_async(
                     std::slice::from_raw_parts(s0_h.as_ptr() as *const u8, s0_h.len() * 4),
                     &stream,
@@ -1076,24 +942,38 @@ fn cuda_qwen4_gdn_log_commit_parity_and_bench() {
                 .unwrap();
         }
 
-        check(unsafe {
-            ffi::barbatos_qwen4_gdn_recurrence_snap_f32(
-                d_qkv.as_ptr() as *const f32,
-                d_alpha.as_ptr() as *const f32,
-                d_beta.as_ptr() as *const f32,
-                d_a.as_ptr() as *const f32,
-                d_dt.as_ptr() as *const f32,
-                d_s_snap.as_mut_ptr() as *mut f32,
-                d_snaps.as_mut_ptr() as *mut f32,
-                d_o_snap.as_mut_ptr() as *mut f32,
-                rows as i32,
-                nk as i32,
-                nv as i32,
-                hd as i32,
-                stream.raw(),
-            )
-        })
-        .unwrap();
+        // Capture reference states after each step via serial 1-row recurrence
+        let mut ref_states: Vec<Vec<f32>> = Vec::with_capacity(rows);
+        for r in 0..rows {
+            check(unsafe {
+                ffi::barbatos_qwen4_gdn_recurrence_f32(
+                    (d_qkv.as_ptr() as *const f32).add(r * conv_dim),
+                    (d_alpha.as_ptr() as *const f32).add(r * nv),
+                    (d_beta.as_ptr() as *const f32).add(r * nv),
+                    d_a.as_ptr() as *const f32,
+                    d_dt.as_ptr() as *const f32,
+                    d_s_ref.as_mut_ptr() as *mut f32,
+                    (d_o_ref.as_mut_ptr() as *mut f32).add(r * nv * hd),
+                    1,
+                    nk as i32,
+                    nv as i32,
+                    hd as i32,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+            let mut st = vec![0.0f32; ssm_elems];
+            unsafe {
+                d_s_ref
+                    .copy_to_host_async(
+                        std::slice::from_raw_parts_mut(st.as_mut_ptr() as *mut u8, ssm_elems * 4),
+                        &stream,
+                    )
+                    .unwrap();
+            }
+            stream.sync().unwrap();
+            ref_states.push(st);
+        }
         check(unsafe {
             ffi::barbatos_qwen4_gdn_recurrence_log_f32(
                 d_qkv.as_ptr() as *const f32,
@@ -1117,7 +997,7 @@ fn cuda_qwen4_gdn_log_commit_parity_and_bench() {
         let mut ho_s = vec![0.0f32; rows * nv * hd];
         let mut ho_l = vec![0.0f32; rows * nv * hd];
         unsafe {
-            d_o_snap
+            d_o_ref
                 .copy_to_host_async(
                     std::slice::from_raw_parts_mut(
                         ho_s.as_mut_ptr() as *mut u8,
@@ -1142,7 +1022,7 @@ fn cuda_qwen4_gdn_log_commit_parity_and_bench() {
             .zip(ho_l.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(err_out == 0.0, "GDN log vs snap output mismatch: {err_out}");
+        assert!(err_out == 0.0, "GDN log vs ref output mismatch: {err_out}");
 
         // Commit keep_len=6 (from_base=0, saves S_0 into d_s_base), then double-rollback to keep_len=2 (from_base=1), then keep_len=8!
         for &(keep_len, from_base) in &[(6usize, 0i32), (2, 1), (8, 1)] {
@@ -1162,7 +1042,6 @@ fn cuda_qwen4_gdn_log_commit_parity_and_bench() {
             })
             .unwrap();
             let mut h_got = vec![0.0f32; ssm_elems];
-            let mut h_exp = vec![0.0f32; ssm_elems];
             unsafe {
                 d_s_log
                     .copy_to_host_async(
@@ -1173,28 +1052,9 @@ fn cuda_qwen4_gdn_log_commit_parity_and_bench() {
                         &stream,
                     )
                     .unwrap();
-                if keep_len == rows {
-                    d_s_snap
-                        .copy_to_host_async(
-                            std::slice::from_raw_parts_mut(
-                                h_exp.as_mut_ptr() as *mut u8,
-                                ssm_elems * 4,
-                            ),
-                            &stream,
-                        )
-                        .unwrap();
-                } else {
-                    check(ffi::barbatos_cuda_memcpy_d2h_async(
-                        h_exp.as_mut_ptr() as *mut std::ffi::c_void,
-                        (d_snaps.as_ptr() as *const u8).add((keep_len - 1) * ssm_elems * 4)
-                            as *const c_void,
-                        ssm_elems * 4,
-                        stream.raw(),
-                    ))
-                    .unwrap();
-                }
             }
             stream.sync().unwrap();
+            let h_exp = &ref_states[keep_len - 1];
             let err_st = h_got
                 .iter()
                 .zip(h_exp.iter())
@@ -1205,151 +1065,6 @@ fn cuda_qwen4_gdn_log_commit_parity_and_bench() {
                 "GDN commit keep_len={keep_len} from_base={from_base} mismatch: {err_st}"
             );
         }
-    }
-}
-
-
-#[test]
-#[ignore = "heavy GPU microbenchmark (>1.8 GiB VRAM)"]
-fn cuda_qwen4_gdn_log_commit_bench() {
-    if device_count().unwrap_or(0) <= 0 {
-        return;
-    }
-    init_device(0).unwrap();
-    let stream = CudaStream::new().unwrap();
-    {
-        let nk = 16usize;
-        let nv = 32usize;
-        let hd = 128usize;
-        let rows = 8usize;
-        let conv_dim = (nk * 2 + nv) * hd;
-        let ssm_elems = nv * hd * hd;
-        let log_row_elems = (nk + nv) * hd + 2 * nv;
-
-        let mut d_qkv = DeviceBuf::alloc(rows * conv_dim * 4).unwrap();
-        let mut d_alpha = DeviceBuf::alloc(rows * nv * 4).unwrap();
-        let mut d_beta = DeviceBuf::alloc(rows * nv * 4).unwrap();
-        let mut d_a = DeviceBuf::alloc(nv * 4).unwrap();
-        let mut d_dt = DeviceBuf::alloc(nv * 4).unwrap();
-        let mut d_snaps = DeviceBuf::alloc((rows - 1) * ssm_elems * 4).unwrap();
-        let mut d_o_snap = DeviceBuf::alloc(rows * nv * hd * 4).unwrap();
-        let mut d_o_log = DeviceBuf::alloc(rows * nv * hd * 4).unwrap();
-        d_qkv.zero_async(&stream).unwrap();
-        d_alpha.zero_async(&stream).unwrap();
-        d_beta.zero_async(&stream).unwrap();
-        d_a.zero_async(&stream).unwrap();
-        d_dt.zero_async(&stream).unwrap();
-        d_snaps.zero_async(&stream).unwrap();
-        d_o_snap.zero_async(&stream).unwrap();
-        d_o_log.zero_async(&stream).unwrap();
-
-        // Microbenchmark: 18-visit scaled (36 MiB total VRAM, safe!) Legacy Snap+Rollback vs New Log+CommitAll
-        let n_vis = 18usize;
-        let mut ssm_bufs: Vec<DeviceBuf> = (0..n_vis)
-            .map(|_| {
-                let mut b = DeviceBuf::alloc(ssm_elems * 4).unwrap();
-                b.zero_async(&stream).unwrap();
-                b
-            })
-            .collect();
-        let ptrs_h: Vec<u64> = ssm_bufs.iter().map(|b| b.as_ptr() as u64).collect();
-        let mut d_vptrs = DeviceBuf::alloc(n_vis * 8).unwrap();
-        unsafe {
-            d_vptrs
-                .copy_from_host_async(
-                    std::slice::from_raw_parts(ptrs_h.as_ptr() as *const u8, n_vis * 8),
-                    &stream,
-                )
-                .unwrap();
-        }
-        let mut d_log_all = DeviceBuf::alloc(n_vis * rows * log_row_elems * 4).unwrap();
-        let mut d_base_all = DeviceBuf::alloc(n_vis * ssm_elems * 4).unwrap();
-        d_log_all.zero_async(&stream).unwrap();
-        d_base_all.zero_async(&stream).unwrap();
-        stream.sync().unwrap();
-
-        let iters = 20usize;
-        // Legacy: n_vis x snap_kernel + n_vis x memcpy_d2d
-        let t0 = std::time::Instant::now();
-        for _ in 0..iters {
-            for l in 0..n_vis {
-                check(unsafe {
-                    ffi::barbatos_qwen4_gdn_recurrence_snap_f32(
-                        d_qkv.as_ptr() as *const f32,
-                        d_alpha.as_ptr() as *const f32,
-                        d_beta.as_ptr() as *const f32,
-                        d_a.as_ptr() as *const f32,
-                        d_dt.as_ptr() as *const f32,
-                        ssm_bufs[l].as_mut_ptr() as *mut f32,
-                        d_snaps.as_mut_ptr() as *mut f32,
-                        d_o_snap.as_mut_ptr() as *mut f32,
-                        rows as i32,
-                        nk as i32,
-                        nv as i32,
-                        hd as i32,
-                        stream.raw(),
-                    )
-                })
-                .unwrap();
-            }
-            for l in 0..n_vis {
-                check(unsafe {
-                    ffi::barbatos_cuda_memcpy_d2d_async(
-                        ssm_bufs[l].as_mut_ptr(),
-                        d_snaps.as_ptr(),
-                        ssm_elems * 4,
-                        stream.raw(),
-                    )
-                })
-                .unwrap();
-            }
-        }
-        stream.sync().unwrap();
-        let us_old = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
-
-        // New: n_vis x log_kernel + 1 x commit_all_kernel (keep_len=4)
-        let t1 = std::time::Instant::now();
-        for _ in 0..iters {
-            for l in 0..n_vis {
-                check(unsafe {
-                    ffi::barbatos_qwen4_gdn_recurrence_log_f32(
-                        d_qkv.as_ptr() as *const f32,
-                        d_alpha.as_ptr() as *const f32,
-                        d_beta.as_ptr() as *const f32,
-                        d_a.as_ptr() as *const f32,
-                        d_dt.as_ptr() as *const f32,
-                        ssm_bufs[l].as_ptr() as *const f32,
-                        (d_log_all.as_mut_ptr() as *mut f32).add(l * rows * log_row_elems),
-                        d_o_log.as_mut_ptr() as *mut f32,
-                        rows as i32,
-                        nk as i32,
-                        nv as i32,
-                        hd as i32,
-                        stream.raw(),
-                    )
-                })
-                .unwrap();
-            }
-            check(unsafe {
-                ffi::barbatos_qwen4_gdn_commit_all_f32(
-                    d_vptrs.as_ptr() as *const u64,
-                    d_base_all.as_mut_ptr() as *mut f32,
-                    d_log_all.as_ptr() as *const f32,
-                    n_vis as i32,
-                    rows as i32,
-                    4,
-                    0,
-                    nk as i32,
-                    nv as i32,
-                    stream.raw(),
-                )
-            })
-            .unwrap();
-        }
-        stream.sync().unwrap();
-        let us_new = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
-        eprintln!("BENCH GDN verify+commit (x{n_vis}, scaled 3x for 54 visits): Legacy={us_old:.1}us vs New={us_new:.1}us (speedup={:.2}x, est 54-visit saved={:.2}ms)",
-            us_old / us_new, (us_old - us_new) * 3.0 / 1000.0);
     }
 }
 
@@ -1731,7 +1446,7 @@ fn cuda_qwen4_component_profile_bench() {
         });
         let us_argmax8 = measure(&stream, 50, || {
             check(unsafe {
-                ffi::barbatos_argmax_rows_f32(
+                ffi::barbatos_argmax_f32(
                     d_logits.as_ptr() as *const f32,
                     d_arg.as_ptr() as *mut i32,
                     8,

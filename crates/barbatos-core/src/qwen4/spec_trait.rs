@@ -25,7 +25,6 @@ pub enum SpecMethod {
     #[default]
     None,
     Dflash2,
-    Mtp,
 }
 
 impl SpecMethod {
@@ -33,15 +32,13 @@ impl SpecMethod {
         match self {
             SpecMethod::None => "none",
             SpecMethod::Dflash2 => "dflash2",
-            SpecMethod::Mtp => "mtp",
         }
     }
 
-    /// Parse the canonical CLI/profile spelling (`dflash2` | `mtp` | `none`).
+    /// Parse the canonical CLI/profile spelling (`dflash2` | `none`).
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "dflash2" => Some(SpecMethod::Dflash2),
-            "mtp" => Some(SpecMethod::Mtp),
             "none" => Some(SpecMethod::None),
             _ => None,
         }
@@ -52,7 +49,6 @@ impl SpecMethod {
         match self {
             SpecMethod::None => 0,
             SpecMethod::Dflash2 => 1,
-            SpecMethod::Mtp => 2,
         }
     }
 
@@ -60,7 +56,6 @@ impl SpecMethod {
     pub fn from_u8(v: u8) -> Self {
         match v {
             1 => SpecMethod::Dflash2,
-            2 => SpecMethod::Mtp,
             _ => SpecMethod::None,
         }
     }
@@ -79,8 +74,7 @@ impl FromStr for SpecMethod {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "none" | "off" | "disabled" => Ok(SpecMethod::None),
             "dflash2" | "df2" => Ok(SpecMethod::Dflash2),
-            "mtp" => Ok(SpecMethod::Mtp),
-            other => bail!("unknown SpecMethod '{other}' (expected none|dflash2|mtp)"),
+            other => bail!("unknown SpecMethod '{other}' (expected none|dflash2)"),
         }
     }
 }
@@ -95,18 +89,12 @@ pub enum SpecTapRequest {
         mode: Qwen4TapMode,
         tap_first_pass: bool,
     },
-    MtpLastHidden,
 }
 
 impl SpecTapRequest {
     #[inline]
     pub fn is_active(&self) -> bool {
         !matches!(self, SpecTapRequest::None)
-    }
-
-    #[inline]
-    pub fn wants_mtp_last_hidden(&self) -> bool {
-        matches!(self, SpecTapRequest::MtpLastHidden)
     }
 
     #[inline]
@@ -366,6 +354,7 @@ mod tests {
     struct MockDrafter {
         method: SpecMethod,
         max_k: usize,
+        synced_pos: Option<usize>,
         commit_log: Vec<(usize, usize, usize)>,
         rollback_log: Vec<usize>,
     }
@@ -375,6 +364,7 @@ mod tests {
             Self {
                 method,
                 max_k,
+                synced_pos: None,
                 commit_log: Vec::new(),
                 rollback_log: Vec::new(),
             }
@@ -402,30 +392,29 @@ mod tests {
                     mode: Qwen4TapMode::OutputHc,
                     tap_first_pass: false,
                 },
-                SpecMethod::Mtp => SpecTapRequest::MtpLastHidden,
             }
         }
 
-        fn can_draft(&self, slot_state: &Qwen4SpecSlotState, pos0: usize) -> bool {
-            slot_state.mtp_hidden_pos == Some(pos0)
+        fn can_draft(&self, _slot_state: &Qwen4SpecSlotState, pos0: usize) -> bool {
+            self.synced_pos == Some(pos0)
         }
 
         fn on_commit(
             &mut self,
-            slot_state: &mut Qwen4SpecSlotState,
+            _slot_state: &mut Qwen4SpecSlotState,
             start_idx: usize,
             count: usize,
             pos0: usize,
             _backend: &Qwen4DraftBackend<'_>,
         ) -> Result<()> {
             self.commit_log.push((start_idx, count, pos0));
-            slot_state.mtp_hidden_pos = Some(pos0 + count);
+            self.synced_pos = Some(pos0 + count);
             Ok(())
         }
 
-        fn on_rollback(&mut self, slot_state: &mut Qwen4SpecSlotState, keep_pos: usize) {
+        fn on_rollback(&mut self, _slot_state: &mut Qwen4SpecSlotState, keep_pos: usize) {
             self.rollback_log.push(keep_pos);
-            slot_state.mtp_hidden_pos = Some(keep_pos);
+            self.synced_pos = Some(keep_pos);
         }
 
         fn draft_single(
@@ -451,7 +440,6 @@ mod tests {
         for (m, s) in [
             (SpecMethod::None, "none"),
             (SpecMethod::Dflash2, "dflash2"),
-            (SpecMethod::Mtp, "mtp"),
         ] {
             assert_eq!(m.to_string(), s);
             assert_eq!(SpecMethod::from_str(s).unwrap(), m);
@@ -463,12 +451,12 @@ mod tests {
         assert_eq!(SpecMethod::from_str("OFF").unwrap(), SpecMethod::None);
         assert_eq!(SpecMethod::from_str("DF2").unwrap(), SpecMethod::Dflash2);
         assert!(SpecMethod::from_str("bogus").is_err());
-        for m in [SpecMethod::Dflash2, SpecMethod::Mtp, SpecMethod::None] {
+        assert!(SpecMethod::from_str("mtp").is_err());
+        for m in [SpecMethod::Dflash2, SpecMethod::None] {
             assert_eq!(SpecMethod::from_name(m.as_str()), Some(m));
             assert_eq!(SpecMethod::from_u8(m.to_u8()), m);
         }
         assert_eq!(SpecMethod::from_name("DFLASH2"), Some(SpecMethod::Dflash2));
-        assert_eq!(SpecMethod::from_name(" mtp "), Some(SpecMethod::Mtp));
         assert_eq!(SpecMethod::from_name("bogus"), None);
         assert_eq!(SpecMethod::default(), SpecMethod::None);
     }
@@ -481,7 +469,6 @@ mod tests {
             tap_first_pass: false,
         };
         assert!(req_next.is_active());
-        assert!(!req_next.wants_mtp_last_hidden());
         // Layer 2 captures tap for target_layer 1 (outside loop [16, 24))
         assert_eq!(req_next.next_attn_tap_slot(2, 0, 2, 16, 24), Some(0));
         // Layer 20 is inside loop [16, 24): tap_first_pass=false -> skip pass 0, fire on pass 1
@@ -500,20 +487,13 @@ mod tests {
             Some((2, Qwen4TapMode::OutputHc))
         );
         assert_eq!(req_out.post_layer_tap(19, 1, 2, 16, 24), None);
-
-        let req_mtp = SpecTapRequest::MtpLastHidden;
-        assert!(req_mtp.is_active());
-        assert!(req_mtp.wants_mtp_last_hidden());
-        assert_eq!(req_mtp.next_attn_tap_slot(2, 0, 1, 16, 24), None);
-        assert_eq!(req_mtp.post_layer_tap(1, 0, 1, 16, 24), None);
     }
 
     #[test]
     fn mock_drafter_contract_commit_draft_batch_and_rollback() {
-        let mut drafter = MockDrafter::new(SpecMethod::Mtp, 3);
-        assert_eq!(drafter.kind(), SpecMethod::Mtp);
+        let mut drafter = MockDrafter::new(SpecMethod::Dflash2, 3);
+        assert_eq!(drafter.kind(), SpecMethod::Dflash2);
         assert_eq!(drafter.max_drafts(), 3);
-        assert_eq!(drafter.tap_request(), SpecTapRequest::MtpLastHidden);
 
         let backend = Qwen4DraftBackend::cpu_mock();
         let mut s0 = Qwen4SpecSlotState::new();
@@ -522,9 +502,7 @@ mod tests {
 
         // Commit prefill positions -> drafter becomes ready
         drafter.on_commit(&mut s0, 0, 16, 0, &backend).unwrap();
-        drafter.on_commit(&mut s1, 0, 24, 0, &backend).unwrap();
         assert!(drafter.can_draft(&s0, 16));
-        assert!(drafter.can_draft(&s1, 24));
 
         // Single-lane draft (capped to max_drafts=3)
         let (ids, confs) = drafter
@@ -536,7 +514,7 @@ mod tests {
         // Multi-lane default batch draft
         let mut batch_slots = [&mut s0, &mut s1];
         let batch_out = drafter
-            .draft_batch(&mut batch_slots, &[100, 200], &[16, 24], 2, &backend)
+            .draft_batch(&mut batch_slots, &[100, 200], &[16, 16], 2, &backend)
             .unwrap();
         assert_eq!(batch_out[0].0, vec![101, 102]);
         assert_eq!(batch_out[1].0, vec![201, 202]);
@@ -545,7 +523,7 @@ mod tests {
         drafter.on_rollback(&mut s0, 18);
         assert!(drafter.can_draft(&s0, 18));
         assert!(!drafter.can_draft(&s0, 16));
-        assert_eq!(drafter.commit_log, vec![(0, 16, 0), (0, 24, 0)]);
+        assert_eq!(drafter.commit_log, vec![(0, 16, 0)]);
         assert_eq!(drafter.rollback_log, vec![18]);
     }
 }

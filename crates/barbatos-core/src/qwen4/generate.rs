@@ -1048,9 +1048,7 @@ impl Qwen4PeerRuntime {
                 exec.loop_cfg.passes = p.clamp(1, self.max_passes);
             }
             let active_passes = exec.loop_cfg.passes;
-            let loop_mode = if exec.loop_v4.is_some() && active_passes > 1 {
-                format!("qwen4-loop-v4-t{active_passes}")
-            } else if active_passes > 1 {
+            let loop_mode = if active_passes > 1 {
                 format!("qwen4-loop-exit-t{active_passes}")
             } else {
                 "qwen4-base-t1".to_string()
@@ -1803,7 +1801,7 @@ impl Qwen4PeerRuntime {
                     && !ps.tag_buf.contains('<')
                     && remaining >= 2
                 {
-                    (remaining - 1).min(crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_K - 1)
+                    (remaining - 1).min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_K - 1)
                 } else {
                     0
                 };
@@ -1823,7 +1821,7 @@ impl Qwen4PeerRuntime {
                     exec.loop_cfg.passes = p.clamp(1, self.max_passes);
                 }
                 let ov_ref = overlay_opt.map(|o| o.as_ref());
-                // Single-lane (`C=1`): active drafter (DFlash2 Block-8 or NextN/MTP) + Prompt-Lookup
+                // Single-lane (`C=1`): active drafter (DFlash2 Block-8) + Prompt-Lookup
                 // works for BOTH greedy AND temp>0 via exact Draft + Target-Sample Matching!
                 let step_res = if spec_allowed
                     && !want_logprobs

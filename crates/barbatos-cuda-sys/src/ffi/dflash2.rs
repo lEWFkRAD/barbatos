@@ -144,15 +144,6 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
     #[cfg(feature = "inkling2")]
-    pub fn barbatos_dflash2_gather_bf16_rows(
-        src_bf16: *const u16,
-        ids: *const i32,
-        dst_bf16: *mut u16,
-        n_short: i32,
-        dim: i32,
-        stream: *mut c_void,
-    ) -> i32;
-    #[cfg(feature = "inkling2")]
     pub fn barbatos_dflash2_pack_taps_q8_1(
         tap: *const f32,
         tap_stride_rows: i32,
