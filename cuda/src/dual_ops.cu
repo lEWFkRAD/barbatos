@@ -66,19 +66,6 @@ __global__ void shared_expert_gate_add_kernel(
     }
 }
 
-__global__ void silu_mul_f32_kernel(
-    const float* __restrict__ gate,
-    const float* __restrict__ up,
-    float* __restrict__ out,
-    int64_t n
-) {
-    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        const float g = gate[i];
-        out[i] = (g / (1.0f + __expf(-g))) * up[i];
-    }
-}
-
 // Single-CTA (256 threads) exact Top-K (K <= 64) selection + exact full-vocab log-sum-exp softmax probs +
 // Shannon entropy H_t + top-2 margin m_t for one row of `logits[rows, vocab]`.
 // Grid: (rows), Block: 256
@@ -212,60 +199,6 @@ __global__ void __launch_bounds__(256) topk_logits_f32_kernel(
     }
 }
 
-// Fast 1-pass multi-row argmax (deterministic lowest-index tie break, < 5 us for 8 rows x 248320 vocab).
-// Grid: (rows), Block: 256
-__global__ void __launch_bounds__(256) argmax_rows_f32_kernel(
-    const float* __restrict__ logits,
-    int32_t* __restrict__ out_ids,
-    int32_t vocab
-) {
-    const int r = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const float* row = logits + (size_t)r * vocab;
-
-    float best_v = -INFINITY;
-    int32_t best_i = 0x7fffffff;
-    for (int j = tid; j < vocab; j += 256) {
-        const float v = row[j];
-        if (v > best_v || (v == best_v && j < best_i)) {
-            best_v = v;
-            best_i = j;
-        }
-    }
-#pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, best_v, m);
-        const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, m);
-        if (ov > best_v || (ov == best_v && oi < best_i)) {
-            best_v = ov;
-            best_i = oi;
-        }
-    }
-    __shared__ float s_v[8];
-    __shared__ int32_t s_i[8];
-    if (lane == 0) {
-        s_v[warp] = best_v;
-        s_i[warp] = best_i;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        float v = (lane < 8) ? s_v[lane] : -INFINITY;
-        int32_t id = (lane < 8) ? s_i[lane] : 0x7fffffff;
-#pragma unroll
-        for (int m = 4; m > 0; m >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, v, m);
-            const int32_t oi = __shfl_xor_sync(0xffffffffu, id, m);
-            if (ov > v || (ov == v && oi < id)) {
-                v = ov;
-                id = oi;
-            }
-        }
-        if (lane == 0) out_ids[r] = (id >= 0 && id < vocab) ? id : 0;
-    }
-}
-
 // Level 3 Plato's Key diversity-preserving gated residual injection:
 //   g = g_max * sigmoid(gate_logit + bias_g) * (1 - lambda_div * max(0, cos(h, peer))^2)
 //   h_inout[r, c] += g * peer_proj[r, c]
@@ -368,19 +301,6 @@ int32_t barbatos_shared_expert_gate_add_f32(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t barbatos_silu_mul_f32(
-    const float* gate,
-    const float* up,
-    float* out,
-    int32_t n,
-    void* stream
-) {
-    if (n <= 0) return 0;
-    silu_mul_f32_kernel<<<(unsigned)(((int64_t)n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
-        gate, up, out, (int64_t)n);
-    return (int32_t)cudaGetLastError();
-}
-
 int32_t barbatos_topk_logits_f32(
     const float* logits,
     int32_t* out_ids,
@@ -396,20 +316,6 @@ int32_t barbatos_topk_logits_f32(
     if (vocab <= 0 || k <= 0 || k > 64 || k > vocab) return (int32_t)cudaErrorInvalidValue;
     topk_logits_f32_kernel<<<(unsigned)rows, 256, 0, (cudaStream_t)stream>>>(
         logits, out_ids, out_probs, out_entropy, out_margin, vocab, k);
-    return (int32_t)cudaGetLastError();
-}
-
-int32_t barbatos_argmax_rows_f32(
-    const float* logits,
-    int32_t* out_ids,
-    int32_t rows,
-    int32_t vocab,
-    void* stream
-) {
-    if (rows <= 0) return 0;
-    if (vocab <= 0) return (int32_t)cudaErrorInvalidValue;
-    argmax_rows_f32_kernel<<<(unsigned)rows, 256, 0, (cudaStream_t)stream>>>(
-        logits, out_ids, vocab);
     return (int32_t)cudaGetLastError();
 }
 

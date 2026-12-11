@@ -288,70 +288,6 @@ __global__ void __launch_bounds__(256) attnres_rmsnorm_q8_1row_kernel(
     }
 }
 
-__global__ void ctrl_pair_norm_kernel(
-    const float* __restrict__ dest,
-    const float* __restrict__ msg,
-    float* __restrict__ pair_out,
-    int32_t dim,
-    float eps
-) {
-    const int r = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int n_warps = blockDim.x >> 5;
-    __shared__ float red[8];
-    __shared__ float inv_d, inv_m;
-
-    const float* dp = dest + (size_t)r * dim;
-    const float* mp = msg + (size_t)r * dim;
-    float sd = 0.0f, sm = 0.0f;
-    for (int c = tid; c < dim; c += blockDim.x) {
-        sd = fmaf(dp[c], dp[c], sd);
-        sm = fmaf(mp[c], mp[c], sm);
-    }
-    sd = warp_sum(sd);
-    if (lane == 0) red[warp] = sd;
-    __syncthreads();
-    if (tid == 0) {
-        float t = 0.0f;
-        for (int w = 0; w < n_warps; ++w) t += red[w];
-        inv_d = rsqrtf(t / (float)dim + eps);
-    }
-    __syncthreads();
-
-    sm = warp_sum(sm);
-    if (lane == 0) red[warp] = sm;
-    __syncthreads();
-    if (tid == 0) {
-        float t = 0.0f;
-        for (int w = 0; w < n_warps; ++w) t += red[w];
-        inv_m = rsqrtf(t / (float)dim + eps);
-    }
-    __syncthreads();
-
-    float* dst = pair_out + (size_t)r * (2 * dim);
-    for (int c = tid; c < dim; c += blockDim.x) {
-        dst[c] = dp[c] * inv_d;
-        dst[dim + c] = mp[c] * inv_m;
-    }
-}
-
-__global__ void ctrl_blend_kernel(
-    const float* __restrict__ dest,
-    const float* __restrict__ msg,
-    const float* __restrict__ gain_out,
-    const float* __restrict__ forget_out,
-    float* __restrict__ out,
-    int64_t total
-) {
-    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    float f = fast_tanh(forget_out[idx]);
-    float g = fast_tanh(gain_out[idx]);
-    out[idx] = (1.0f - f) * dest[idx] + g * msg[idx];
-}
-
 // Fused loop-controller gain + forget BF16 GEMV + tanh blend:
 // 128 threads = 16 groups of 8 lanes -> 16 channels/block -> 144 blocks saturating Blackwell SMs!
 // Replaces 3 serial launches (gain + forget + blend) with ONE 100%-active fused launch!
@@ -448,61 +384,6 @@ __global__ void __launch_bounds__(128) ctrl_gain_forget_blend_bf16_kernel(
         const float f = fast_tanh(f_acc);
         const float g = fast_tanh(g_acc);
         out[idx] = (1.0f - f) * dest[idx] + g * msg[idx];
-    }
-}
-
-// 3-way parallel ctrl_pair_norm (s=0,1,2 for Q,K,V in ONE launch, float4 loads, 1 barrier instead of 4!)
-__global__ void __launch_bounds__(256) ctrl_pair_norm_3x_kernel(
-    const float* __restrict__ dest_base,
-    int32_t dest_is_distinct,
-    const float* __restrict__ msg_base,
-    float* __restrict__ pair_out_3x,
-    int32_t rows,
-    int32_t dim,
-    float eps
-) {
-    const int r = blockIdx.x;
-    const int s = blockIdx.y; // 0, 1, 2
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    __shared__ float red_d[8], red_m[8];
-    __shared__ float inv_d, inv_m;
-
-    const size_t slot_stride = (size_t)rows * dim;
-    const float* dp = dest_base + (dest_is_distinct ? (size_t)s * slot_stride : 0) + (size_t)r * dim;
-    const float* mp = msg_base + (size_t)s * slot_stride + (size_t)r * dim;
-
-    float sd = 0.0f, sm = 0.0f;
-    const int n4 = dim >> 2;
-    const float4* d4 = reinterpret_cast<const float4*>(dp);
-    const float4* m4 = reinterpret_cast<const float4*>(mp);
-    for (int i = tid; i < n4; i += 256) {
-        float4 dv = d4[i];
-        float4 mv = m4[i];
-        sd = fmaf(dv.x, dv.x, fmaf(dv.y, dv.y, fmaf(dv.z, dv.z, fmaf(dv.w, dv.w, sd))));
-        sm = fmaf(mv.x, mv.x, fmaf(mv.y, mv.y, fmaf(mv.z, mv.z, fmaf(mv.w, mv.w, sm))));
-    }
-    sd = warp_sum(sd);
-    sm = warp_sum(sm);
-    if (lane == 0) { red_d[warp] = sd; red_m[warp] = sm; }
-    __syncthreads();
-    if (tid == 0) {
-        float td = 0.0f, tm = 0.0f;
-        for (int w = 0; w < 8; ++w) { td += red_d[w]; tm += red_m[w]; }
-        inv_d = rsqrtf(td / (float)dim + eps);
-        inv_m = rsqrtf(tm / (float)dim + eps);
-    }
-    __syncthreads();
-
-    float* dst = pair_out_3x + (size_t)s * ((size_t)rows * 2 * dim) + (size_t)r * (2 * dim);
-    float4* dst0 = reinterpret_cast<float4*>(dst);
-    float4* dst1 = reinterpret_cast<float4*>(dst + dim);
-    for (int i = tid; i < n4; i += 256) {
-        float4 dv = d4[i];
-        float4 mv = m4[i];
-        dst0[i] = make_float4(dv.x * inv_d, dv.y * inv_d, dv.z * inv_d, dv.w * inv_d);
-        dst1[i] = make_float4(mv.x * inv_m, mv.y * inv_m, mv.z * inv_m, mv.w * inv_m);
     }
 }
 
@@ -2238,38 +2119,6 @@ int32_t barbatos_attnres_mix(
     return (int32_t)cudaGetLastError();
 }
 
-int32_t barbatos_ctrl_pair_norm(
-    const float* dest,
-    const float* msg,
-    float* pair_out,
-    int32_t rows,
-    int32_t dim,
-    float eps,
-    void* stream
-) {
-    if (rows <= 0) return 0;
-    if (dim <= 0) return (int32_t)cudaErrorInvalidValue;
-    ctrl_pair_norm_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(dest, msg, pair_out, dim, eps);
-    return (int32_t)cudaGetLastError();
-}
-
-int32_t barbatos_ctrl_blend(
-    const float* dest,
-    const float* msg,
-    const float* gain_out,
-    const float* forget_out,
-    float* out,
-    int32_t rows,
-    int32_t dim,
-    void* stream
-) {
-    if (rows <= 0 || dim <= 0) return 0;
-    int64_t total = (int64_t)rows * dim;
-    ctrl_blend_kernel<<<(uint32_t)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
-        dest, msg, gain_out, forget_out, out, total);
-    return (int32_t)cudaGetLastError();
-}
-
 int32_t barbatos_ctrl_gain_forget_blend_bf16(
     const float* dest,
     const float* msg,
@@ -2302,24 +2151,6 @@ int32_t barbatos_ctrl_gain_forget_blend_bf16(
     dim3 grid((dim + 15) / 16, rows);
     return (int32_t)barbatos_launch_pdl(ctrl_gain_forget_blend_bf16_kernel, grid, dim3(128), 0, stream,
         dest, msg, z_f32, gain_bf16, forget_bf16, out, dim, rank);
-}
-
-int32_t barbatos_ctrl_pair_norm_3x(
-    const float* dest_base,
-    int32_t dest_is_distinct,
-    const float* msg_base,
-    float* pair_out_3x,
-    int32_t rows,
-    int32_t dim,
-    float eps,
-    void* stream
-) {
-    if (rows <= 0) return 0;
-    if (dim <= 0) return (int32_t)cudaErrorInvalidValue;
-    dim3 grid(rows, 3);
-    ctrl_pair_norm_3x_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
-        dest_base, dest_is_distinct, msg_base, pair_out_3x, rows, dim, eps);
-    return (int32_t)cudaGetLastError();
 }
 
 int32_t barbatos_ctrl_down_bf16(

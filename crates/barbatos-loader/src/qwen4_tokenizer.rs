@@ -3,17 +3,17 @@
 //!
 //! Zero external crate dependencies beyond `regex`, `serde_json`, and `anyhow`.
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 
 use anyhow::{anyhow, bail, Result};
 use regex::Regex;
 use serde_json::Value;
 
+use crate::bpe_common::{
+    bpe_merge_spans, for_each_pretokenized_chunk, gpt2_bytes_to_unicode, MAX_VOCAB_ID,
+};
 use crate::tokenizer::{vision_image_sentinel, ChatImage, ChatMessage, ChatTemplateOptions};
 use crate::traits::TokenizerAssets;
-
-const MAX_VOCAB_ID: u32 = 1_000_000;
 
 pub struct Qwen4Tokenizer {
     /// Raw byte sequence -> rank (0..248043)
@@ -55,33 +55,6 @@ fn decode_base64(input: &str) -> Result<Vec<u8>> {
         }
     }
     Ok(out)
-}
-
-fn gpt2_byte_decoder() -> HashMap<char, u8> {
-    let mut bs: Vec<u32> = Vec::with_capacity(256);
-    for b in 33u32..=126 {
-        bs.push(b);
-    }
-    for b in 161u32..=172 {
-        bs.push(b);
-    }
-    for b in 174u32..=255 {
-        bs.push(b);
-    }
-    let mut cs = bs.clone();
-    let mut n = 0u32;
-    for b in 0u32..=255 {
-        if !bs.contains(&b) {
-            bs.push(b);
-            cs.push(256 + n);
-            n += 1;
-        }
-    }
-    let mut dec = HashMap::with_capacity(256);
-    for (b, c) in bs.into_iter().zip(cs.into_iter()) {
-        dec.insert(char::from_u32(c).unwrap(), b as u8);
-    }
-    dec
 }
 
 impl Qwen4Tokenizer {
@@ -161,7 +134,7 @@ impl Qwen4Tokenizer {
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Vec<i32>>(s).ok())
                 .unwrap_or_default();
-            let byte_dec = gpt2_byte_decoder();
+            let (_, byte_dec) = gpt2_bytes_to_unicode();
             for (piece, tid) in vocab_map {
                 let idx = tid as usize;
                 let ttype = token_types.get(idx).copied().unwrap_or(1);
@@ -263,125 +236,29 @@ impl Qwen4Tokenizer {
             return;
         }
 
-        // Doubly-linked list over byte spans + min-heap keyed by `(rank, left_idx, span_len)`.
         let start: Vec<usize> = (0..n).collect();
         let mut end: Vec<usize> = (1..=n).collect();
-        let mut prev = vec![usize::MAX; n];
-        let mut next = vec![usize::MAX; n];
-        let mut alive = vec![true; n];
-        let mut pair_rank = vec![u32::MAX; n];
-        for i in 0..n {
-            if i > 0 {
-                prev[i] = i - 1;
-            }
-            if i + 1 < n {
-                next[i] = i + 1;
-            }
-        }
-
-        let mut heap: BinaryHeap<Reverse<(u32, usize, usize)>> = BinaryHeap::with_capacity(n);
-        for i in 0..(n - 1) {
-            if let Some(&r) = self.encoder.get(&piece[i..i + 2]) {
-                pair_rank[i] = r;
-                heap.push(Reverse((r, i, 2)));
-            }
-        }
-
-        while let Some(Reverse((rank, left, span_len))) = heap.pop() {
-            if !alive[left] || pair_rank[left] != rank {
-                continue;
-            }
-            let right = next[left];
-            if right == usize::MAX || !alive[right] || (end[right] - start[left]) != span_len {
-                continue;
-            }
-
-            // Merge `left` and `right` in O(1).
-            end[left] = end[right];
-            alive[right] = false;
-            let after = next[right];
-            next[left] = after;
-            if after != usize::MAX {
-                prev[after] = left;
-            }
-
-            // Update rank of `(left, after)`.
-            if after != usize::MAX {
-                let r = self
-                    .encoder
-                    .get(&piece[start[left]..end[after]])
-                    .copied()
-                    .unwrap_or(u32::MAX);
-                pair_rank[left] = r;
-                if r != u32::MAX {
-                    heap.push(Reverse((r, left, end[after] - start[left])));
+        bpe_merge_spans(
+            &start,
+            &mut end,
+            |(ls, _), (_, re)| {
+                self.encoder
+                    .get(&piece[ls..re])
+                    .map(|&r| r as usize)
+                    .unwrap_or(usize::MAX)
+            },
+            |s, e| {
+                if let Some(&rank) = self.encoder.get(&piece[s..e]) {
+                    out.push(rank);
                 }
-            } else {
-                pair_rank[left] = u32::MAX;
-            }
-
-            // Update rank of `(before, left)`.
-            let before = prev[left];
-            if before != usize::MAX {
-                let r = self
-                    .encoder
-                    .get(&piece[start[before]..end[left]])
-                    .copied()
-                    .unwrap_or(u32::MAX);
-                pair_rank[before] = r;
-                if r != u32::MAX {
-                    heap.push(Reverse((r, before, end[left] - start[before])));
-                }
-            }
-        }
-
-        let mut cur = 0usize;
-        while cur != usize::MAX {
-            if let Some(&rank) = self.encoder.get(&piece[start[cur]..end[cur]]) {
-                out.push(rank);
-            }
-            cur = next[cur];
-        }
+            },
+        );
     }
 
     fn encode_ordinary(&self, text: &str, out: &mut Vec<u32>) {
-        let mut pos = 0usize;
-        while pos < text.len() {
-            let Some(m) = self.pre_regex.find_at(text, pos) else {
-                break;
-            };
-            let m_start = m.start();
-            let m_end = m.end();
-            if m_start > pos {
-                self.byte_pair_encode(text[pos..m_start].as_bytes(), out);
-            }
-            let s = &text[m_start..m_end];
-            // Emulate `\s+(?!\S)` exact tiktoken lookahead: leave the final whitespace char
-            // unconsumed so the next regex match attaches it to the following word/punctuation
-            // (e.g. `"    hello"` -> `encode("   ") + encode(" hello")`).
-            let chunk_end = if !s.contains('\n')
-                && !s.contains('\r')
-                && s.chars().all(char::is_whitespace)
-                && m_end < text.len()
-                && !text[m_end..].starts_with(char::is_whitespace)
-            {
-                let last_char_len = s.chars().next_back().map(|c| c.len_utf8()).unwrap_or(0);
-                if last_char_len > 0 && last_char_len < s.len() {
-                    m_end - last_char_len
-                } else {
-                    m_end
-                }
-            } else {
-                m_end
-            };
-            self.byte_pair_encode(text[m_start..chunk_end].as_bytes(), out);
-            pos = if chunk_end > pos {
-                chunk_end
-            } else {
-                let step = text[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-                pos + step
-            };
-        }
+        for_each_pretokenized_chunk(&self.pre_regex, text, |piece| {
+            self.byte_pair_encode(piece.as_bytes(), out);
+        });
     }
 
     pub fn encode(&self, text: &str, allow_special: bool) -> Vec<u32> {

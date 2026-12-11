@@ -13,9 +13,8 @@ use sha2::{Digest, Sha256};
 use crate::platform_io::{read_exact_at as file_read_exact_at, MmapRegion};
 
 use crate::traits::{
-    detect_mtp_geometry, DenseI8TensorSpec, Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry,
-    ModelArch, ModelPack, MtpGeometry, PleTableSpec, Qwen4ModelGeometry, TensorSpec,
-    TokenizerAssets, VisionTowerSpec,
+    DenseI8TensorSpec, Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry, ModelArch, ModelPack,
+    PleTableSpec, Qwen4ModelGeometry, TensorSpec, TokenizerAssets, VisionTowerSpec,
 };
 
 pub const BASALTMF_MAGIC: &[u8; 8] = b"BASALTMF";
@@ -325,8 +324,6 @@ pub struct BasaltContainer {
     tensors: BTreeMap<String, TensorSpec>,
     dense_i8_tensors: BTreeMap<String, DenseI8TensorSpec>,
     experts: Vec<ExpertLayerSpec>,
-    mtp_experts: Vec<ExpertLayerSpec>,
-    mtp_geometry: Option<MtpGeometry>,
     rsi_patch_tag: Option<String>,
     ple_mmap: Option<MmapRegion>,
     token_embd_mmap: Option<MmapRegion>,
@@ -1201,61 +1198,6 @@ impl BasaltContainer {
             .map(|(l, e)| e.ok_or_else(|| anyhow!("experts.layout missing layer {l}")))
             .collect::<Result<_>>()?;
 
-        let mut mtp_experts = Vec::new();
-        if let (Some(mtp_exp_sec), Some(mtp_lay_sec)) = (
-            sections.get("mtp/experts"),
-            sections.get("mtp/experts.layout"),
-        ) {
-            let mbuf =
-                read_section_verified_file(&file, mtp_lay_sec, MAX_METADATA_SECTION_BYTES)?;
-            let mstr = String::from_utf8(mbuf).context("decoding mtp/experts.layout")?;
-            for line in mstr.lines() {
-                let t = line.trim();
-                if t.is_empty() || t.starts_with('#') {
-                    continue;
-                }
-                let parts: Vec<&str> = t.split_whitespace().collect();
-                if parts.len() < 5 {
-                    bail!("malformed mtp/experts.layout line: '{t}'");
-                }
-                let layer: usize = parts[0].parse()?;
-                let gu_type: i32 = parts[1].parse()?;
-                let d_type: i32 = parts[2].parse()?;
-                let section_offset: u64 = parts[3].parse()?;
-                let blob_bytes: u64 = parts[4].parse()?;
-                let layer_bytes = n_expert_u64
-                    .checked_mul(blob_bytes)
-                    .ok_or_else(|| anyhow!("mtp/experts.layout layer {layer} span overflow"))?;
-                let sec_end = section_offset
-                    .checked_add(layer_bytes)
-                    .ok_or_else(|| anyhow!("mtp/experts.layout layer {layer} end overflow"))?;
-                if sec_end > mtp_exp_sec.bytes {
-                    bail!(
-                        "mtp/experts.layout layer {layer} range {section_offset}..{sec_end} exceeds 'mtp/experts' size {}",
-                        mtp_exp_sec.bytes
-                    );
-                }
-                let file_offset = mtp_exp_sec
-                    .offset
-                    .checked_add(section_offset)
-                    .ok_or_else(|| anyhow!("mtp/experts.layout layer {layer} file_offset overflow"))?;
-                mtp_experts.push(ExpertLayerSpec {
-                    layer,
-                    gu_type,
-                    d_type,
-                    section_offset,
-                    file_offset,
-                    blob_bytes,
-                });
-            }
-            mtp_experts.sort_by_key(|e| e.layer);
-            for pair in mtp_experts.windows(2) {
-                if pair[0].layer == pair[1].layer {
-                    bail!("duplicate layer {} in mtp/experts.layout", pair[0].layer);
-                }
-            }
-        }
-
         let rsi_patch_tag = meta
             .pointer("/rsi_patch/tag")
             .and_then(|v| v.as_str())
@@ -1304,16 +1246,6 @@ impl BasaltContainer {
             .get("token_embd.weight")
             .and_then(|spec| MmapRegion::map_section(&file, spec.file_offset, spec.bytes));
 
-        // MTP/NextN head presence is derived from the tensor manifest +
-        // the parsed mtp/experts section count (pure detection, no I/O).
-        let mtp_geometry = detect_mtp_geometry(
-            tensors
-                .keys()
-                .chain(dense_i8_tensors.keys())
-                .map(|s| s.as_str()),
-            mtp_experts.len(),
-        );
-
         Ok(Self {
             path,
             file,
@@ -1325,8 +1257,6 @@ impl BasaltContainer {
             tensors,
             dense_i8_tensors,
             experts,
-            mtp_experts,
-            mtp_geometry,
             rsi_patch_tag,
             ple_mmap,
             token_embd_mmap,
@@ -1419,19 +1349,6 @@ impl BasaltContainer {
         }
         let digest: [u8; 32] = hasher.finalize().into();
         Ok(digest == sec.sha256)
-    }
-
-    /// MTP/NextN head geometry derived at open time from the tensor
-    /// manifest (see `detect_mtp_geometry`). `None` = pack has no MTP head.
-    pub fn mtp_geometry(&self) -> Option<MtpGeometry> {
-        self.mtp_geometry
-    }
-
-    pub fn mtp_expert_layer(&self, layer: usize) -> Option<&ExpertLayerSpec> {
-        self.mtp_experts
-            .binary_search_by_key(&layer, |e| e.layer)
-            .ok()
-            .map(|idx| &self.mtp_experts[idx])
     }
 
     pub fn read_exact_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<()> {
@@ -1614,10 +1531,6 @@ impl ModelPack for BasaltContainer {
 
     fn dflash2_geometry(&self) -> Option<&Dflash2Geometry> {
         self.dflash2.as_ref()
-    }
-
-    fn mtp_geometry(&self) -> Option<MtpGeometry> {
-        self.mtp_geometry
     }
 
     fn tensor_meta(&self, name: &str) -> Option<&TensorSpec> {

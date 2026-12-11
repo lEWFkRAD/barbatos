@@ -21,7 +21,7 @@ pub(super) struct Qwen4BatchReq {
     passes_override: Option<usize>,
     is_background: bool,
     reply: Arc<(
-        std::sync::Mutex<Option<Result<crate::qwen4_executor::Qwen4SpecStepResult, String>>>,
+        std::sync::Mutex<Option<Result<crate::qwen4::Qwen4SpecStepResult, String>>>,
         std::sync::Condvar,
     )>,
 }
@@ -91,12 +91,12 @@ impl Qwen4PeerRuntime {
         if b_len <= 1 {
             return crate::QDF2_MAX_DRAFTS;
         }
-        let spec_cap = df2_max_batch.min(crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_B);
+        let spec_cap = df2_max_batch.min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_B);
         if b_len > spec_cap {
             return 0;
         }
         if let Some(d) = env_override {
-            return d.min(crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_K - 1);
+            return d.min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_K - 1);
         }
         match b_len {
             2..=4 => 2,
@@ -118,7 +118,7 @@ impl Qwen4PeerRuntime {
         sampling: Qwen4SamplingParams,
         passes_override: Option<usize>,
         is_background: bool,
-    ) -> Result<crate::qwen4_executor::Qwen4SpecStepResult> {
+    ) -> Result<crate::qwen4::Qwen4SpecStepResult> {
         let reply = Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
         let req = Qwen4BatchReq {
             slot_ptr: slot as *mut Qwen4SlotStateGpu,
@@ -151,7 +151,7 @@ impl Qwen4PeerRuntime {
                 let target = self
                     .decoding_turns
                     .load(std::sync::atomic::Ordering::Relaxed)
-                    .clamp(1, self.num_chat_lanes().clamp(1, crate::qwen4_executor::QWEN4_MAX_BATCH_DECODE));
+                    .clamp(1, self.num_chat_lanes().clamp(1, crate::qwen4::QWEN4_MAX_BATCH_DECODE));
                 if st.queue.len() >= target {
                     self.batch_cv.notify_all();
                 }
@@ -191,7 +191,7 @@ impl Qwen4PeerRuntime {
             });
             let max_b = self
                 .num_chat_lanes()
-                .clamp(1, crate::qwen4_executor::QWEN4_MAX_BATCH_DECODE);
+                .clamp(1, crate::qwen4::QWEN4_MAX_BATCH_DECODE);
             loop {
                 let batch = {
                     let mut st = self.batch_q.lock().unwrap();
@@ -279,7 +279,7 @@ impl Qwen4PeerRuntime {
                     std::env::var("BARBATOS_QWEN4_BATCH_DRAFTS")
                         .ok()
                         .and_then(|v| v.trim().parse::<usize>().ok())
-                        .map(|d| d.min(crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_K - 1))
+                        .map(|d| d.min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_K - 1))
                 });
                 let policy_cap = Self::adaptive_batch_draft_cap(
                     b_len,
@@ -293,7 +293,7 @@ impl Qwen4PeerRuntime {
                     .min()
                     .unwrap_or(0)
                     .min(policy_cap);
-                let step_res: Result<Vec<crate::qwen4_executor::Qwen4SpecStepResult>> = {
+                let step_res: Result<Vec<crate::qwen4::Qwen4SpecStepResult>> = {
                     let mut exec = self.exec.lock();
                     let orig_passes = exec.loop_cfg.passes;
                     if let Some(p) = key_passes {
@@ -312,7 +312,7 @@ impl Qwen4PeerRuntime {
                         .map(|r| unsafe { std::slice::from_raw_parts(r.history_ptr, r.history_len) })
                         .collect();
                     let r = if b_len >= 2
-                        && b_len <= exec.df2_max_batch.min(crate::qwen4_executor::QWEN4_BATCH_SPEC_MAX_B)
+                        && b_len <= exec.df2_max_batch.min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_B)
                         && allow_batch_spec
                         && min_drafts >= 1
                         && exec.spec_method == SpecMethod::Dflash2
@@ -350,7 +350,7 @@ impl Qwen4PeerRuntime {
                                 out_toks
                                     .into_iter()
                                     .enumerate()
-                                    .map(|(bi, tok)| crate::qwen4_executor::Qwen4SpecStepResult {
+                                    .map(|(bi, tok)| crate::qwen4::Qwen4SpecStepResult {
                                         tokens: vec![tok],
                                         pos0: slot_refs[bi].pos.saturating_sub(1),
                                         prev_ple_ctx: slot_refs[bi].ple_prev_tokens,

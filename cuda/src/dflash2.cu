@@ -1,118 +1,19 @@
-#include "barbatos_cuda.h"
-#include "barbatos_pdl.cuh"
-
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-#include <cmath>
-#include <cstdint>
+#include "dflash2_common.cuh"
 
 namespace {
 
+using namespace barbatos_df2;
+
 constexpr int kDf2Width = 2304;
-constexpr int kDf2Block = 8;
+constexpr int kDf2Block = kBlock;
 constexpr int kDf2Heads = 32;
 constexpr int kDf2KvHeads = 8;
-constexpr int kDf2HeadDim = 128;
-constexpr int kDf2ConvGroup = 16;
+constexpr int kDf2HeadDim = kHeadDim;
+constexpr int kDf2ConvGroup = kConvGroup;
 constexpr int kDf2ConvGroups = kDf2Width / kDf2ConvGroup; // 144
 constexpr int kDf2Dyn = 4 * kDf2ConvGroups;               // 576
-constexpr int kDf2Rank = 256;
-constexpr int kDf2TopK = 16;
-constexpr int kDf2TopChunk = 4096;
 constexpr int kDf2BlocksPerRow = kDf2Width / 32;          // 72
 constexpr int kDf2MaxBatch = 4;
-
-struct __align__(16) SmemQ8_1 {
-    int32_t qs[8];
-    float d;
-    float _pad[3];
-};
-
-__device__ __forceinline__ float bf16f(uint16_t u) {
-    return __uint_as_float((uint32_t)u << 16);
-}
-
-__device__ __forceinline__ float fast_tanh(float x) {
-    float y;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-}
-
-__device__ __forceinline__ float softcap_val(float v, float cap) {
-    return cap > 0.0f ? cap * fast_tanh(v / cap) : v;
-}
-
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, m);
-    }
-    return v;
-}
-
-__device__ __forceinline__ float warp_max(float v) {
-#pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
-    }
-    return v;
-}
-
-__device__ __forceinline__ float block_sum256(float v, float* red) {
-    v = warp_sum(v);
-    const int w = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    if (lane == 0) red[w] = v;
-    __syncthreads();
-    float s = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) s += red[j];
-    __syncthreads();
-    return s;
-}
-
-__device__ __forceinline__ void warp_quantize_q8_1(float v, int lane, SmemQ8_1* dst) {
-    const float amax = warp_max(fabsf(v));
-    const float d = (amax > 1e-30f) ? (amax / 127.0f) : 0.0f;
-    const float inv_d = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
-    const int32_t qi = max(-127, min(127, __float2int_rn(v * inv_d))) & 0xFF;
-    const int32_t q1 = __shfl_down_sync(0xffffffffu, qi, 1);
-    const int32_t q2 = __shfl_down_sync(0xffffffffu, qi, 2);
-    const int32_t q3 = __shfl_down_sync(0xffffffffu, qi, 3);
-    if ((lane & 3) == 0) {
-        dst->qs[lane >> 2] = qi | (q1 << 8) | (q2 << 16) | (q3 << 24);
-    }
-    if (lane == 0) dst->d = d;
-}
-
-__device__ __forceinline__ bool better_cand(float a, int ia, float b, int ib) {
-    return a > b || (a == b && ia < ib);
-}
-
-__device__ __forceinline__ bool strict_better(float a, int ia, int ja, float b, int ib, int jb) {
-    return a > b || (a == b && (ia < ib || (ia == ib && ja < jb)));
-}
-
-__device__ __forceinline__ bool is_token_id(int32_t id) {
-    return id >= 0 && id != 0x7fffffff;
-}
-
-struct Df2RopeFreq {
-    double inv[kDf2HeadDim / 2];
-};
-
-Df2RopeFreq make_df2_rope(float rope_base) {
-    thread_local float s_last_base = -1.0f;
-    thread_local Df2RopeFreq s_cached{};
-    if (s_last_base != rope_base) {
-        for (int i = 0; i < kDf2HeadDim / 2; ++i) {
-            s_cached.inv[i] = std::pow((double)rope_base, -2.0 * (double)i / (double)kDf2HeadDim);
-        }
-        s_last_base = rope_base;
-    }
-    return s_cached;
-}
 
 // ---- 1. Precompute normed mask embedding vector ----
 __global__ void __launch_bounds__(256) df2_make_mask_kernel(
@@ -176,31 +77,6 @@ __global__ void __launch_bounds__(256) df2_gather_q8_soa_rows_kernel(
     }
 }
 
-// ---- 2b. Gather shortlist rows from BF16 output.weight -> compact [n_short, 2304] BF16 ----
-__global__ void __launch_bounds__(256) df2_gather_bf16_rows_kernel(
-    const uint16_t* __restrict__ src_bf16,
-    const int32_t* __restrict__ ids,
-    uint16_t* __restrict__ dst_bf16,
-    int32_t n_short,
-    int32_t dim
-) {
-    const int r = blockIdx.x;
-    if (r >= n_short) return;
-    const int32_t id = ids[r];
-    uint4* d4 = reinterpret_cast<uint4*>(dst_bf16 + (int64_t)r * dim);
-    const int n8 = dim >> 3;
-    if (id < 0) {
-        for (int i = threadIdx.x; i < n8; i += blockDim.x) {
-            d4[i] = make_uint4(0u, 0u, 0u, 0u);
-        }
-        return;
-    }
-    const uint4* s4 = reinterpret_cast<const uint4*>(src_bf16 + (int64_t)id * dim);
-    for (int i = threadIdx.x; i < n8; i += blockDim.x) {
-        d4[i] = s4[i];
-    }
-}
-
 // ---- 3. Pack 4 target feature taps [4, tap_stride_rows, 2304] -> SmemQ8_1 [rows, 288] ----
 __global__ void __launch_bounds__(256) df2_pack_taps_q8_1_kernel(
     const float* __restrict__ tap,
@@ -227,7 +103,7 @@ __global__ void __launch_bounds__(kDf2HeadDim) df2_kv_commit_kernel(
     const float* __restrict__ vb,
     const float* __restrict__ k_norm,
     float eps,
-    const __grid_constant__ Df2RopeFreq rope,
+    const __grid_constant__ RopeFreq rope,
     const int32_t* __restrict__ pos_dev,
     uint16_t* __restrict__ k_ring,
     uint16_t* __restrict__ v_ring,
@@ -454,7 +330,7 @@ __global__ void __launch_bounds__(kDf2HeadDim) df2_block_qk_prep_kernel(
     const float* __restrict__ q_norm,
     const float* __restrict__ k_norm,
     float eps,
-    const __grid_constant__ Df2RopeFreq rope,
+    const __grid_constant__ RopeFreq rope,
     const int32_t* __restrict__ meta,
     float* __restrict__ q_rot_out,
     const uint64_t* __restrict__ k_rings_dev,
@@ -684,315 +560,6 @@ __global__ void __launch_bounds__(256) df2_norm_draft_rows_kernel(
     }
 }
 
-// ---- 11. Exact Top-16 + softcapped tail LSE extraction from exact BF16 logits ----
-__global__ void __launch_bounds__(256) df2_top16_part_kernel(
-    const float* __restrict__ logits,
-    int32_t n_cols,
-    float cap,
-    float2* __restrict__ part,
-    float2* __restrict__ part_lse
-) {
-    __shared__ float w_val[8 * kDf2TopK];
-    __shared__ int w_id[8 * kDf2TopK];
-    __shared__ float lse_sh[8];
-
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int r = blockIdx.x;
-    const int chunk = blockIdx.y;
-    const int c0 = chunk * kDf2TopChunk;
-    const float* row = logits + (int64_t)r * n_cols;
-    barbatos_pdl_wait();
-
-    float vals[16];
-    uint32_t alive = 0u;
-    float tm = -INFINITY;
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const int col = c0 + j * 256 + tid;
-        if (col < n_cols) {
-            const float v = row[col];
-            vals[j] = v;
-            alive |= (1u << j);
-            tm = fmaxf(tm, v);
-        } else {
-            vals[j] = -INFINITY;
-        }
-    }
-    if (isfinite(tm)) tm = softcap_val(tm, cap);
-
-    for (int k = 0; k < kDf2TopK; ++k) {
-        float bv = -INFINITY;
-        int bi = 0x7fffffff, bj = -1;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            if (alive & (1u << j)) {
-                const int col = c0 + j * 256 + tid;
-                if (better_cand(vals[j], col, bv, bi)) {
-                    bv = vals[j];
-                    bi = col;
-                    bj = j;
-                }
-            }
-        }
-        int wl = lane, wj = bj;
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-            const int ol = __shfl_xor_sync(0xffffffffu, wl, o);
-            const int oj = __shfl_xor_sync(0xffffffffu, wj, o);
-            if (better_cand(ov, oi, bv, bi)) {
-                bv = ov;
-                bi = oi;
-                wl = ol;
-                wj = oj;
-            }
-        }
-        if (lane == wl && wj >= 0 && wj < 16) alive &= ~(1u << wj);
-        if (lane == 0) {
-            w_val[warp * kDf2TopK + k] = bv;
-            w_id[warp * kDf2TopK + k] = bi;
-        }
-    }
-    {
-        const float wm = warp_max(tm);
-        if (lane == 0) lse_sh[warp] = wm;
-    }
-    __syncthreads();
-
-    float2* dst = part + ((int64_t)r * gridDim.y + chunk) * kDf2TopK;
-    if (tid < 8 * kDf2TopK) {
-        const float mv = w_val[tid];
-        const int mi = w_id[tid];
-        int rk = 0;
-        for (int j = 0; j < 8 * kDf2TopK; ++j) {
-            if (strict_better(w_val[j], w_id[j], j, mv, mi, tid)) ++rk;
-        }
-        if (rk < kDf2TopK) dst[rk] = make_float2(mv, __int_as_float(mi));
-    }
-
-    float cm = lse_sh[0];
-#pragma unroll
-    for (int w = 1; w < 8; ++w) cm = fmaxf(cm, lse_sh[w]);
-    float tl = 0.0f;
-    if (isfinite(cm)) {
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const int col = c0 + j * 256 + tid;
-            if (col < n_cols) tl += __expf(softcap_val(vals[j], cap) - cm);
-        }
-    }
-    const float wl = warp_sum(tl);
-    __syncthreads();
-    if (lane == 0) lse_sh[warp] = wl;
-    __syncthreads();
-    barbatos_pdl_launch_dependents();
-    if (tid == 0) {
-        float sl = 0.0f;
-#pragma unroll
-        for (int w = 0; w < 8; ++w) sl += lse_sh[w];
-        part_lse[(int64_t)r * gridDim.y + chunk] = make_float2(cm, sl);
-    }
-}
-
-__global__ void __launch_bounds__(512) df2_top16_merge_kernel(
-    const float2* __restrict__ part,
-    const float2* __restrict__ part_lse,
-    int32_t chunks,
-    int32_t n_vocab,
-    int32_t n_cols,
-    const int32_t* __restrict__ col_map,
-    float cap,
-    int32_t* __restrict__ cand_out,
-    float* __restrict__ tail_lse_out
-) {
-    constexpr int kSlots = 64 * kDf2TopK; // 1024
-    __shared__ float all_v[kSlots];
-    __shared__ int all_id[kSlots];
-    __shared__ float m_all_sh;
-    __shared__ float l_all_sh;
-
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int r = blockIdx.x;
-    const int n_cand = chunks * kDf2TopK;
-    const float2* src = part + (int64_t)r * n_cand;
-    barbatos_pdl_wait();
-
-    for (int idx = tid; idx < kSlots; idx += 512) {
-        float vo = -INFINITY;
-        int io = 0x7fffffff;
-        if (idx < n_cand) {
-            const float2 p = src[idx];
-            const int col = __float_as_int(p.y);
-            const int id = col_map ? (col >= 0 && col < n_cols ? __ldg(col_map + col) : -1) : col;
-            if (id >= 0 && id < n_vocab) {
-                vo = p.x;
-                io = id;
-            }
-        }
-        all_v[idx] = vo;
-        all_id[idx] = io;
-    }
-
-    if (warp == 15) {
-        const float2* lr = part_lse + (int64_t)r * chunks;
-        const int c0 = lane;
-        const int c1 = lane + 32;
-        const float2 p0 = c0 < chunks ? lr[c0] : make_float2(-INFINITY, 0.0f);
-        const float2 p1 = c1 < chunks ? lr[c1] : make_float2(-INFINITY, 0.0f);
-        const float m_all = warp_max(fmaxf(p0.x, p1.x));
-        float l_loc = 0.0f;
-        if (isfinite(m_all)) {
-            if (c0 < chunks && isfinite(p0.x)) l_loc += p0.y * __expf(p0.x - m_all);
-            if (c1 < chunks && isfinite(p1.x)) l_loc += p1.y * __expf(p1.x - m_all);
-        }
-        const float l_all = warp_sum(l_loc);
-        if (lane == 0) {
-            m_all_sh = m_all;
-            l_all_sh = l_all;
-        }
-    }
-    __syncthreads();
-
-    // Dynamic bitonic sort sized to next_pow2(n_cand) (e.g. 128 for Inkling shortlist: 28 barriers vs 55!)
-    int sort_n = 32;
-    while (sort_n < n_cand && sort_n < kSlots) sort_n <<= 1;
-    const int half_n = sort_n >> 1;
-    for (int k = 2; k <= sort_n; k <<= 1) {
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            if (tid < half_n) {
-                const int i = 2 * tid - (tid & (j - 1));
-                const int o = i + j;
-                const float vi = all_v[i], vo = all_v[o];
-                const int ii = all_id[i], io = all_id[o];
-                if (((i & k) == 0) == better_cand(vo, io, vi, ii)) {
-                    all_v[i] = vo;
-                    all_id[i] = io;
-                    all_v[o] = vi;
-                    all_id[o] = ii;
-                }
-            }
-            __syncthreads();
-        }
-    }
-
-    int32_t* out = cand_out + (int64_t)r * 2 * kDf2TopK;
-    barbatos_pdl_launch_dependents();
-    if (tid < kDf2TopK) {
-        out[tid] = all_id[tid];
-        out[kDf2TopK + tid] = __float_as_int(all_v[tid]);
-    }
-    if (warp == 0) {
-        const float m_all = m_all_sh;
-        const float u = (lane < kDf2TopK && all_id[lane] < n_vocab) ? all_v[lane] : -INFINITY;
-        const float term = (isfinite(u) && isfinite(m_all)) ? __expf(softcap_val(u, cap) - m_all) : 0.0f;
-        const float s16 = warp_sum(term);
-        if (lane == 0) {
-            tail_lse_out[2 * r] = m_all;
-            tail_lse_out[2 * r + 1] = fmaxf(0.0f, l_all_sh - s16);
-        }
-    }
-}
-
-// ---- 12. 16-warp rank-256 bilinear candidate selector ----
-__global__ void __launch_bounds__(512) df2_select_kernel(
-    const int32_t* __restrict__ meta,
-    const int32_t* __restrict__ cand,
-    const float* __restrict__ tail_lse,
-    const float* __restrict__ g,
-    const uint16_t* __restrict__ pred,
-    const uint16_t* __restrict__ succ,
-    int32_t n_drafts,
-    float cap,
-    int32_t* __restrict__ ids_out,
-    float* __restrict__ conf_out
-) {
-    __shared__ __align__(16) float pg[kDf2Rank];
-    __shared__ float sc_sh[kDf2TopK];
-    __shared__ int32_t prev_s;
-
-    const int b = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int32_t* cand_b = cand + (int64_t)(b * n_drafts) * 2 * kDf2TopK;
-    const float* tail_b = tail_lse ? (tail_lse + (int64_t)(b * n_drafts) * 2) : nullptr;
-    const float* g_b = g + (int64_t)(b * n_drafts) * kDf2Rank;
-    int32_t* ids_b = ids_out + (int64_t)(b * n_drafts);
-    float* conf_b = conf_out + (int64_t)(b * n_drafts);
-    barbatos_pdl_wait();
-    const int32_t anchor = meta[b * 3];
-
-    for (int d = 0; d < n_drafts; ++d) {
-        const int32_t prev = (d == 0) ? anchor : prev_s;
-        if (tid < kDf2Rank) {
-            pg[tid] = is_token_id(prev)
-                ? bf16f(__ldg(pred + (int64_t)prev * kDf2Rank + tid)) * g_b[(int64_t)d * kDf2Rank + tid]
-                : 0.0f;
-        }
-        __syncthreads();
-
-        const int32_t id = cand_b[d * 2 * kDf2TopK + warp];
-        float dot = 0.0f;
-        if (is_token_id(id)) {
-            const uint4 sv = __ldg(reinterpret_cast<const uint4*>(succ + (int64_t)id * kDf2Rank) + lane);
-            const float4 p0 = reinterpret_cast<const float4*>(pg)[2 * lane];
-            const float4 p1 = reinterpret_cast<const float4*>(pg)[2 * lane + 1];
-            dot = fmaf(p0.x, bf16f((uint16_t)(sv.x & 0xffffu)), dot);
-            dot = fmaf(p0.y, bf16f((uint16_t)(sv.x >> 16)), dot);
-            dot = fmaf(p0.z, bf16f((uint16_t)(sv.y & 0xffffu)), dot);
-            dot = fmaf(p0.w, bf16f((uint16_t)(sv.y >> 16)), dot);
-            dot = fmaf(p1.x, bf16f((uint16_t)(sv.z & 0xffffu)), dot);
-            dot = fmaf(p1.y, bf16f((uint16_t)(sv.z >> 16)), dot);
-            dot = fmaf(p1.z, bf16f((uint16_t)(sv.w & 0xffffu)), dot);
-            dot = fmaf(p1.w, bf16f((uint16_t)(sv.w >> 16)), dot);
-            dot = warp_sum(dot);
-        }
-        if (lane == 0) {
-            sc_sh[warp] = __int_as_float(cand_b[d * 2 * kDf2TopK + kDf2TopK + warp]) + dot;
-        }
-        __syncthreads();
-
-        if (warp == 0) {
-            float bv = lane < kDf2TopK ? sc_sh[lane] : -INFINITY;
-            int32_t bi = lane < kDf2TopK ? cand_b[d * 2 * kDf2TopK + lane] : 0x7fffffff;
-            const float my_sc = bv;
-            const bool my_real = is_token_id(bi);
-#pragma unroll
-            for (int o = 8; o > 0; o >>= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
-                if (better_cand(ov, oi, bv, bi)) {
-                    bv = ov;
-                    bi = oi;
-                }
-            }
-            const float top = softcap_val(bv, cap);
-            float m_ref = top;
-            float tail_term = 0.0f;
-            if (tail_b) {
-                const float m_t = tail_b[2 * d];
-                const float l_t = tail_b[2 * d + 1];
-                if (isfinite(m_t) && l_t > 0.0f) {
-                    m_ref = fmaxf(top, m_t);
-                    tail_term = l_t * __expf(m_t - m_ref);
-                }
-            }
-            const float z16 = warp_sum(my_real ? __expf(softcap_val(my_sc, cap) - m_ref) : 0.0f);
-            if (lane == 0) {
-                ids_b[d] = bi;
-                conf_b[d] = is_token_id(bi) ? (__expf(top - m_ref) / (z16 + tail_term)) : 0.0f;
-                prev_s = bi;
-            }
-        }
-        if (d + 1 < n_drafts) __syncthreads();
-    }
-}
-
 } // namespace
 
 extern "C" {
@@ -1021,19 +588,6 @@ int32_t barbatos_dflash2_gather_q8_soa_rows(
     if (n_short <= 0) return 0;
     df2_gather_q8_soa_rows_kernel<<<n_short, 256, 0, (cudaStream_t)stream>>>(
         src_bf16, ids, (uint8_t*)dst_q8_soa, n_short, dim);
-    return (int32_t)cudaGetLastError();
-}
-
-int32_t barbatos_dflash2_gather_bf16_rows(
-    const uint16_t* src_bf16,
-    const int32_t* ids,
-    uint16_t* dst_bf16,
-    int32_t n_short,
-    int32_t dim,
-    void* stream
-) {
-    if (n_short <= 0) return 0;
-    df2_gather_bf16_rows_kernel<<<n_short, 256, 0, (cudaStream_t)stream>>>(src_bf16, ids, dst_bf16, n_short, dim);
     return (int32_t)cudaGetLastError();
 }
 
@@ -1068,7 +622,7 @@ int32_t barbatos_dflash2_kv_commit(
     if (cap <= 0 || (cap & (cap - 1)) != 0 || cap < kDf2Block) return (int32_t)cudaErrorInvalidValue;
     dim3 grid(rows, kDf2KvHeads);
     return (int32_t)barbatos_launch_pdl(df2_kv_commit_kernel, grid, dim3(kDf2HeadDim), 0, stream,
-        kb, vb, k_norm, eps, make_df2_rope(rope_base), pos_dev, k_ring, v_ring, cap - 1);
+        kb, vb, k_norm, eps, make_rope_freq(rope_base), pos_dev, k_ring, v_ring, cap - 1);
 }
 
 int32_t barbatos_dflash2_block_inputs_norm_q8(
@@ -1141,7 +695,7 @@ int32_t barbatos_dflash2_block_qk_prep(
     if (cap <= 0 || (cap & (cap - 1)) != 0 || cap < kDf2Block) return (int32_t)cudaErrorInvalidValue;
     dim3 grid(batch * kDf2Block, kDf2Heads + kDf2KvHeads);
     return (int32_t)barbatos_launch_pdl(df2_block_qk_prep_kernel, grid, dim3(kDf2HeadDim), 0, stream,
-        q, kb, vb, q_norm, k_norm, eps, make_df2_rope(rope_base), meta_dev,
+        q, kb, vb, q_norm, k_norm, eps, make_rope_freq(rope_base), meta_dev,
         q_rot_out, k_rings_dev, v_rings_dev, cap - 1);
 }
 
@@ -1190,17 +744,8 @@ int32_t barbatos_dflash2_top16(
     float* tail_lse_out,
     void* stream
 ) {
-    if (n_drafts <= 0 || n_cols <= 0) return 0;
-    const int chunks = (n_cols + kDf2TopChunk - 1) / kDf2TopChunk;
-    if (chunks > 64) return (int32_t)cudaErrorInvalidValue;
-    float2* part = (float2*)scratch;
-    float2* part_lse = part + (size_t)n_drafts * chunks * kDf2TopK;
-    dim3 grid_p(n_drafts, chunks);
-    cudaError_t err = barbatos_launch_pdl(df2_top16_part_kernel, grid_p, dim3(256), 0, stream,
-        logits, n_cols, cap, part, part_lse);
-    if (err != cudaSuccess) return (int32_t)err;
-    return (int32_t)barbatos_launch_pdl(df2_top16_merge_kernel, dim3(n_drafts), dim3(512), 0, stream,
-        part, part_lse, chunks, n_vocab, n_cols, col_map, cap, cand_out, tail_lse_out);
+    return barbatos_df2::launch_top16(
+        logits, n_drafts, n_vocab, n_cols, col_map, cap, scratch, cand_out, tail_lse_out, stream);
 }
 
 int32_t barbatos_dflash2_select(
@@ -1218,8 +763,8 @@ int32_t barbatos_dflash2_select(
     void* stream
 ) {
     if (batch <= 0 || batch > kDf2MaxBatch || n_drafts <= 0) return 0;
-    return (int32_t)barbatos_launch_pdl(df2_select_kernel, dim3(batch), dim3(512), 0, stream,
-        meta_dev, cand, tail_lse, g, pred, succ, n_drafts, cap, ids_out, conf_out);
+    return barbatos_df2::launch_select(
+        meta_dev, cand, tail_lse, g, pred, succ, batch, n_drafts, cap, ids_out, conf_out, stream);
 }
 
 } // extern "C"

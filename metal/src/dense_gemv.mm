@@ -307,95 +307,6 @@ int32_t barbatos_q8_0_soa_swiglu_preq_f32(
     );
 }
 
-int32_t barbatos_q8_0_gemm_f32(
-    const void* w_q8_0,
-    const float* x_f32,
-    float* out_f32,
-    int32_t rows,
-    int32_t out_dim,
-    int32_t in_dim,
-    void* stream
-) {
-    if (rows <= 0 || out_dim <= 0 || in_dim <= 0) return 0;
-    if ((in_dim & 31) != 0) return set_error(-1, "q8_0_gemm_f32: in_dim not multiple of 32");
-    auto& rt = MetalRuntime::instance();
-    BufferSlice sw, sx, so;
-    if (!rt.resolve(w_q8_0, &sw) || !rt.resolve(x_f32, &sx) || !rt.resolve(out_f32, &so)) {
-        return set_error(-1, "q8_0_gemm_f32: untracked pointer");
-    }
-    NSUInteger gx = static_cast<NSUInteger>((out_dim + 3) / 4);
-    return dispatch_kernel(
-        stream,
-        "q8_0_aos_gemm_f32_kernel",
-        MTLSizeMake(gx, static_cast<NSUInteger>(rows), 1),
-        MTLSizeMake(128, 1, 1),
-        {
-            MetalArg::buffer(0, sw),
-            MetalArg::buffer(1, sx),
-            MetalArg::buffer(2, so),
-            MetalArg::value(3, rows),
-            MetalArg::value(4, out_dim),
-            MetalArg::value(5, in_dim),
-        }
-    );
-}
-
-int32_t barbatos_q8_0_gemm_preq_f32(
-    const void* w_q8_0,
-    const void* x_q8_1,
-    float* out_f32,
-    int32_t rows,
-    int32_t out_dim,
-    int32_t in_dim,
-    void* stream
-) {
-    if (rows <= 0 || out_dim <= 0 || in_dim <= 0) return 0;
-    if ((in_dim & 31) != 0) return set_error(-1, "q8_0_gemm_preq_f32: in_dim not multiple of 32");
-    auto& rt = MetalRuntime::instance();
-    BufferSlice sw, sx, so;
-    if (!rt.resolve(w_q8_0, &sw) || !rt.resolve(x_q8_1, &sx) || !rt.resolve(out_f32, &so)) {
-        return set_error(-1, "q8_0_gemm_preq_f32: untracked pointer");
-    }
-    NSUInteger gx = static_cast<NSUInteger>((out_dim + 3) / 4);
-    return dispatch_kernel(
-        stream,
-        "q8_0_aos_gemm_preq_f32_kernel",
-        MTLSizeMake(gx, static_cast<NSUInteger>(rows), 1),
-        MTLSizeMake(128, 1, 1),
-        {
-            MetalArg::buffer(0, sw),
-            MetalArg::buffer(1, sx),
-            MetalArg::buffer(2, so),
-            MetalArg::value(3, rows),
-            MetalArg::value(4, out_dim),
-            MetalArg::value(5, in_dim),
-        }
-    );
-}
-
-int32_t barbatos_q8_0_gemm_q4_preq_f32(
-    const void* w0, float* out0, int32_t d0,
-    const void* w1, float* out1, int32_t d1,
-    const void* w2, float* out2, int32_t d2,
-    const void* w3, float* out3, int32_t d3,
-    const void* x_q8_1,
-    int32_t rows,
-    int32_t in_dim,
-    void* stream
-) {
-    if (rows <= 0 || in_dim <= 0) return 0;
-    const void* ws[4] = {w0, w1, w2, w3};
-    float* outs[4] = {out0, out1, out2, out3};
-    int32_t ds[4] = {d0, d1, d2, d3};
-    for (int i = 0; i < 4; ++i) {
-        if (ds[i] > 0 && ws[i] && outs[i]) {
-            int32_t rc = barbatos_q8_0_gemm_preq_f32(ws[i], x_q8_1, outs[i], rows, ds[i], in_dim, stream);
-            if (rc != 0) return rc;
-        }
-    }
-    return 0;
-}
-
 int32_t barbatos_bf16_gemm_f32(
     const uint16_t* w_bf16,
     const float* x_f32,
@@ -668,34 +579,6 @@ int32_t barbatos_shared_expert_gate_add_f32(
             MetalArg::buffer(2, sg),
             MetalArg::value(3, rows),
             MetalArg::value(4, dim),
-        }
-    );
-}
-
-int32_t barbatos_silu_mul_f32(
-    const float* gate,
-    const float* up,
-    float* out,
-    int32_t n,
-    void* stream
-) {
-    if (n <= 0) return 0;
-    auto& rt = MetalRuntime::instance();
-    BufferSlice sg, su, so;
-    if (!rt.resolve(gate, &sg) || !rt.resolve(up, &su) || !rt.resolve(out, &so)) {
-        return set_error(-1, "silu_mul_f32: untracked pointer");
-    }
-    NSUInteger gx = static_cast<NSUInteger>((n + 255) / 256);
-    return dispatch_kernel(
-        stream,
-        "silu_mul_f32_kernel",
-        MTLSizeMake(gx, 1, 1),
-        MTLSizeMake(256, 1, 1),
-        {
-            MetalArg::buffer(0, sg),
-            MetalArg::buffer(1, su),
-            MetalArg::buffer(2, so),
-            MetalArg::value(3, n),
         }
     );
 }

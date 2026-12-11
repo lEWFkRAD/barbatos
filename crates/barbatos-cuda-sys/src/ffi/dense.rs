@@ -12,15 +12,6 @@ extern "C" {
         eps: f32,
         stream: *mut c_void,
     ) -> i32;
-    pub fn barbatos_q8_0_gemm_f32(
-        w_q8_0: *const c_void,
-        x_f32: *const f32,
-        out_f32: *mut f32,
-        rows: i32,
-        out_dim: i32,
-        in_dim: i32,
-        stream: *mut c_void,
-    ) -> i32;
     pub fn barbatos_quantize_q8_1_f32(
         x_f32: *const f32,
         x_q8_1: *mut c_void,
@@ -71,33 +62,6 @@ extern "C" {
         in_dim: i32,
         stream: *mut c_void,
     ) -> i32;
-    pub fn barbatos_q8_0_gemm_preq_f32(
-        w_q8_0: *const c_void,
-        x_q8_1: *const c_void,
-        out_f32: *mut f32,
-        rows: i32,
-        out_dim: i32,
-        in_dim: i32,
-        stream: *mut c_void,
-    ) -> i32;
-    pub fn barbatos_q8_0_gemm_q4_preq_f32(
-        w0: *const c_void,
-        out0: *mut f32,
-        d0: i32,
-        w1: *const c_void,
-        out1: *mut f32,
-        d1: i32,
-        w2: *const c_void,
-        out2: *mut f32,
-        d2: i32,
-        w3: *const c_void,
-        out3: *mut f32,
-        d3: i32,
-        x_q8_1: *const c_void,
-        rows: i32,
-        in_dim: i32,
-        stream: *mut c_void,
-    ) -> i32;
     pub fn barbatos_bf16_gemm_f32(
         w_bf16: *const u16,
         x_f32: *const f32,
@@ -131,13 +95,6 @@ extern "C" {
         gate_scalar: *const f32,
         rows: i32,
         dim: i32,
-        stream: *mut c_void,
-    ) -> i32;
-    pub fn barbatos_silu_mul_f32(
-        gate: *const f32,
-        up: *const f32,
-        out: *mut f32,
-        n: i32,
         stream: *mut c_void,
     ) -> i32;
     pub fn barbatos_topk_logits_f32(
