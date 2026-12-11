@@ -63,57 +63,6 @@ extern "C" {
         alpha_base: f32,
         stream: *mut c_void,
     ) -> i32;
-    pub fn barbatos_qwen4_loop_v4_entry_prep_f32(
-        anchor: *const f32,
-        s_prev: *const f32,
-        norm_a_w1p: *const f32,
-        norm_s_w1p: *const f32,
-        cat_out: *mut f32,
-        s_hat_out: *mut f32,
-        rows: i32,
-        h_dim: i32,
-        hc_count: i32,
-        s_hat_rms_match: i32,
-        eps: f32,
-        stream: *mut c_void,
-    ) -> i32;
-    pub fn barbatos_qwen4_loop_v4_entry_finish_f32(
-        anchor: *const f32,
-        s_hat: *const f32,
-        delta: *const f32,
-        gs_tanh: *const f32,
-        gm_eff: *const f32,
-        h_out: *mut f32,
-        rows: i32,
-        h_dim: i32,
-        hc_count: i32,
-        delta_rms_match: i32,
-        eps: f32,
-        stream: *mut c_void,
-    ) -> i32;
-    pub fn barbatos_qwen4_loop_v4_mixer_finish_f32(
-        h_inout: *mut f32,
-        delta: *const f32,
-        one_plus_dk_eff: *const f32,
-        gamma_eff: *const f32,
-        rows: i32,
-        h_dim: i32,
-        hc_count: i32,
-        delta_rms_match: i32,
-        eps: f32,
-        stream: *mut c_void,
-    ) -> i32;
-    pub fn barbatos_qwen4_loop_v4_loop_cd_f32(
-        h_inout: *mut f32,
-        h_ref: *const f32,
-        rows: i32,
-        h_dim: i32,
-        hc_count: i32,
-        per_stream: i32,
-        omega: f32,
-        eps: f32,
-        stream: *mut c_void,
-    ) -> i32;
     pub fn barbatos_qwen4_hc_down_silu_inject_1row_f32(
         down_bf16: *const u16,
         inject_bf16: *const u16,
@@ -490,22 +439,6 @@ extern "C" {
         eps: f32,
         stream: *mut c_void,
     ) -> i32;
-    pub fn barbatos_qwen4_qsa_attn_gate_dpos_f32(
-        q: *const f32,
-        gate: *const f32,
-        k_cache: *const u8,
-        v_cache: *const u8,
-        idx_q: *const f32,
-        idx_k_blk: *const u8,
-        out: *mut f32,
-        rows: i32,
-        pos_dev: *const i32,
-        n_head: i32,
-        n_head_kv: i32,
-        head_dim: i32,
-        budget: i32,
-        stream: *mut c_void,
-    ) -> i32;
     pub fn barbatos_qwen4_qsa_attn_gate_splitk_f32(
         q: *const f32,
         gate: *const f32,
@@ -595,21 +528,6 @@ extern "C" {
         qkv_out: *mut f32,
         rows: i32,
         conv_dim: i32,
-        stream: *mut c_void,
-    ) -> i32;
-    pub fn barbatos_qwen4_gdn_recurrence_snap_f32(
-        qkv_silu: *const f32,
-        alpha: *const f32,
-        beta_raw: *const f32,
-        ssm_a: *const f32,
-        dt_bias: *const f32,
-        ssm_state: *mut f32,
-        ssm_snaps: *mut f32,
-        out: *mut f32,
-        rows: i32,
-        num_k_heads: i32,
-        num_v_heads: i32,
-        head_dim: i32,
         stream: *mut c_void,
     ) -> i32;
     pub fn barbatos_qwen4_gdn_recurrence_log_f32(

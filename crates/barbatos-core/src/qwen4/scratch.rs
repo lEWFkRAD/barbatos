@@ -17,9 +17,6 @@ pub(super) struct Qwen4Scratch {
     pub(super) h_cur: DeviceBuf,   // [R, 8192]
     pub(super) h_norm: DeviceBuf,  // [R, 8192]
     pub(super) h_pass0: DeviceBuf, // [R, 8192] (saved at pass-0 exit of core)
-    pub(super) loop_anchor: DeviceBuf, // [R, 8192] (v4 prelude exit saved right before core_start)
-    pub(super) loop_s_prev: DeviceBuf, // [R, 8192] (v4 previous pass exit saved at core_end)
-    pub(super) loop_cat: DeviceBuf, // [R, 16384] (v4 WorkspaceEntry [ns, na] concat buffer)
     pub(super) hc_z: DeviceBuf,    // [R, 256]
     pub(super) hc_up: DeviceBuf,   // [R, 8192]
     pub(super) hc_inj: DeviceBuf,  // [R, 4]
@@ -82,9 +79,6 @@ impl Qwen4Scratch {
             h_cur: DeviceBuf::alloc(r * 8192 * 4)?,
             h_norm: DeviceBuf::alloc(r * 8192 * 4)?,
             h_pass0: DeviceBuf::alloc(r * 8192 * 4)?,
-            loop_anchor: DeviceBuf::alloc(r * 8192 * 4)?,
-            loop_s_prev: DeviceBuf::alloc(r * 8192 * 4)?,
-            loop_cat: DeviceBuf::alloc(r * 16384 * 4)?,
             hc_z: DeviceBuf::alloc(r * 256 * 4)?,
             hc_up: DeviceBuf::alloc(r * 8192 * 4)?,
             hc_inj: DeviceBuf::alloc(r * 4 * 4)?,

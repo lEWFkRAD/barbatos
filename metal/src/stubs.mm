@@ -6,20 +6,8 @@ int32_t barbatos_attnres_mix( const float* const* state_ptrs_host, int32_t n_sta
     return barbatos_metal::set_error(-1, "barbatos_attnres_mix: not yet implemented on Metal backend");
 }
 
-int32_t barbatos_ctrl_pair_norm( const float* dest, const float* msg, float* pair_out, int32_t rows, int32_t dim, float eps, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_ctrl_pair_norm: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_ctrl_blend( const float* dest, const float* msg, const float* gain_out, const float* forget_out, float* out, int32_t rows, int32_t dim, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_ctrl_blend: not yet implemented on Metal backend");
-}
-
 int32_t barbatos_ctrl_gain_forget_blend_bf16( const float* dest, const float* msg, const float* z_f32, const uint16_t* gain_bf16, const uint16_t* forget_bf16, float* out, int32_t rows, int32_t dim, int32_t rank, void* stream ) {
     return barbatos_metal::set_error(-1, "barbatos_ctrl_gain_forget_blend_bf16: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_ctrl_pair_norm_3x( const float* dest_base, int32_t dest_is_distinct, const float* msg_base, float* pair_out_3x, int32_t rows, int32_t dim, float eps, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_ctrl_pair_norm_3x: not yet implemented on Metal backend");
 }
 
 int32_t barbatos_ctrl_down_bf16( const uint16_t* down0, const uint16_t* down1, const uint16_t* down2, const float* pair_in, float* z_out, int32_t n_slots, int32_t rows, int32_t rank, int32_t in_dim, void* stream ) {
@@ -92,10 +80,6 @@ int32_t barbatos_dflash2_make_mask( const uint16_t* emb_bf16, int32_t mask_id, c
 
 int32_t barbatos_dflash2_gather_q8_soa_rows( const uint16_t* src_bf16, const int32_t* ids, void* dst_q8_soa, int32_t n_short, int32_t dim, void* stream ) {
     return barbatos_metal::set_error(-1, "barbatos_dflash2_gather_q8_soa_rows: not yet implemented on Metal backend");
-}
-
-int32_t barbatos_dflash2_gather_bf16_rows( const uint16_t* src_bf16, const int32_t* ids, uint16_t* dst_bf16, int32_t n_short, int32_t dim, void* stream ) {
-    return barbatos_metal::set_error(-1, "barbatos_dflash2_gather_bf16_rows: not yet implemented on Metal backend");
 }
 
 int32_t barbatos_dflash2_pack_taps_q8_1( const float* tap, int32_t tap_stride_rows, int32_t row0, int32_t rows, void* out_q8_1, void* stream ) {

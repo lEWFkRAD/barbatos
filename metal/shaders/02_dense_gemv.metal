@@ -567,77 +567,6 @@ kernel void q8_0_soa_swiglu_preq_f32_kernel(
     }
 }
 
-// AoS Q8_0 (34 bytes per 32-element block: 2B fp16 d + 32B int8 qs) vs F32 or Q8_1
-kernel void q8_0_aos_gemm_f32_kernel(
-    device const uint8_t* w_q8_0 [[buffer(0)]],
-    device const float* x_f32 [[buffer(1)]],
-    device float* out_f32 [[buffer(2)]],
-    constant int32_t& rows [[buffer(3)]],
-    constant int32_t& out_dim [[buffer(4)]],
-    constant int32_t& in_dim [[buffer(5)]],
-    uint2 tgp [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
-) {
-    uint warp = tid >> 5;
-    uint lane = tid & 31u;
-    int32_t o = int32_t(tgp.x * 4u + warp);
-    if (o >= out_dim) return;
-    int32_t r = int32_t(tgp.y);
-    if (r >= rows) return;
-
-    int32_t n_blocks = in_dim >> 5;
-    device const uint8_t* w_row = w_q8_0 + ulong(o) * ulong(n_blocks) * 34ul;
-    device const float* x_row = x_f32 + ulong(r) * ulong(in_dim);
-
-    float acc = 0.0f;
-    for (int32_t b = 0; b < n_blocks; ++b) {
-        device const uint8_t* blk = w_row + ulong(b) * 34ul;
-        uint16_t d_bits = uint16_t(blk[0]) | (uint16_t(blk[1]) << 8);
-        float dw = f16_to_f32(d_bits);
-        int8_t q = int8_t(blk[2 + lane]);
-        acc = fma(dw * float(q), x_row[(b << 5) + int32_t(lane)], acc);
-    }
-    acc = simd_sum(acc);
-    if (lane == 0u) {
-        out_f32[ulong(r) * ulong(out_dim) + ulong(o)] = acc;
-    }
-}
-
-kernel void q8_0_aos_gemm_preq_f32_kernel(
-    device const uint8_t* w_q8_0 [[buffer(0)]],
-    device const SmemQ8_1* x_q8_1 [[buffer(1)]],
-    device float* out_f32 [[buffer(2)]],
-    constant int32_t& rows [[buffer(3)]],
-    constant int32_t& out_dim [[buffer(4)]],
-    constant int32_t& in_dim [[buffer(5)]],
-    uint2 tgp [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
-) {
-    uint warp = tid >> 5;
-    uint lane = tid & 31u;
-    int32_t o = int32_t(tgp.x * 4u + warp);
-    if (o >= out_dim) return;
-    int32_t r = int32_t(tgp.y);
-    if (r >= rows) return;
-
-    int32_t n_blocks = in_dim >> 5;
-    device const uint8_t* w_row = w_q8_0 + ulong(o) * ulong(n_blocks) * 34ul;
-    device const SmemQ8_1* xq = x_q8_1 + ulong(r) * ulong(n_blocks);
-
-    float acc = 0.0f;
-    for (int32_t b = 0; b < n_blocks; ++b) {
-        device const uint8_t* blk = w_row + ulong(b) * 34ul;
-        uint16_t d_bits = uint16_t(blk[0]) | (uint16_t(blk[1]) << 8);
-        float dw = f16_to_f32(d_bits);
-        int32_t prod = int32_t(int8_t(blk[2 + lane])) * int32_t(xq[b].qs[lane]);
-        acc = fma(dw * xq[b].d, float(prod), acc);
-    }
-    acc = simd_sum(acc);
-    if (lane == 0u) {
-        out_f32[ulong(r) * ulong(out_dim) + ulong(o)] = acc;
-    }
-}
-
 // 64x64 simdgroup_float8x8 tiled BF16 GEMM (Prefill, rows >= 16)
 kernel void bf16_gemm_f32_mma64_kernel(
     device const uint16_t* w_bf16 [[buffer(0)]],
@@ -1290,18 +1219,5 @@ kernel void shared_expert_gate_add_kernel(
     if (c < dim) {
         ulong idx = ulong(r) * ulong(dim) + ulong(c);
         out_inout[idx] += g * shexp_out[idx];
-    }
-}
-
-kernel void silu_mul_f32_kernel(
-    device const float* gate [[buffer(0)]],
-    device const float* up [[buffer(1)]],
-    device float* out [[buffer(2)]],
-    constant int32_t& n [[buffer(3)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    int32_t i = int32_t(gid);
-    if (i < n) {
-        out[i] = silu_f32(gate[i]) * up[i];
     }
 }

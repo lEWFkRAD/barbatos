@@ -23,7 +23,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::coupling::{
     BarycenterCommit, ByteTrieArena, EvoiAction, EvoiConfig, EvoiDecision, EvoiState,
-    HandoffPacket, HandoffResponse, PlatosKeyBridge,
+    PlatosKeyBridge,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,7 +142,6 @@ pub struct DualCostLedger {
     pub byte_barycenter_steps: usize,
     pub consult_calls: usize,
     pub delegate_calls: usize,
-    pub handoff_calls: usize,
     pub platos_key_injections: usize,
 }
 
@@ -354,33 +353,6 @@ impl DualMotorCoordinator {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)
-    }
-
-    /// Helper to validate and execute a Level 2 pass-boundary handoff packet budget.
-    pub fn prepare_handoff(
-        &self,
-        pkt: &HandoffPacket,
-        budget: &mut ThreePoolTokenBudget,
-        ledger: &mut DualCostLedger,
-    ) -> Option<(usize, String)> {
-        let granted = budget.grant_inter_motor(pkt.budget_tokens);
-        if granted == 0 {
-            return None;
-        }
-        ledger.handoff_calls += 1;
-        let prompt = crate::coupling::LoopDivergenceProbe::render_callee_prompt(pkt);
-        Some((granted, prompt))
-    }
-
-    pub fn finalize_handoff(
-        &self,
-        resp: &HandoffResponse,
-        budget: &mut ThreePoolTokenBudget,
-        ledger: &mut DualCostLedger,
-    ) {
-        budget.record_inter_motor(resp.tokens_used);
-        ledger.motor_b_tokens += resp.tokens_used;
-        ledger.motor_b_loop_passes += resp.loop_passes_used;
     }
 
     pub fn evoi_action_label(action: EvoiAction) -> &'static str {

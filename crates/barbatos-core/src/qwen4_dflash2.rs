@@ -15,7 +15,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use barbatos_cuda_sys::{check, ffi, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf};
 use serde::Deserialize;
 
-use crate::qwen4_executor::QWEN4_MAX_EXEC_ROWS;
+use crate::qwen4::QWEN4_MAX_EXEC_ROWS;
 use crate::qwen4_weights::Qwen4Weights;
 
 static NEXT_QDF2_RUNTIME_UID: AtomicU64 = AtomicU64::new(1);

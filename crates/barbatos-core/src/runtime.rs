@@ -666,7 +666,7 @@ impl BarbatosEngine {
         let mut arena = crate::coupling::ByteTrieArena::new();
         let mut ledger = crate::dual_motor::DualCostLedger::default();
         let mut motor_b_synced = false;
-        let mut last_top_b: Option<crate::qwen4_executor::TopKLogitSummary> = None;
+        let mut last_top_b: Option<crate::qwen4::TopKLogitSummary> = None;
         let mut pending_text_for_b = String::new();
         let mut committed_all = String::new();
 

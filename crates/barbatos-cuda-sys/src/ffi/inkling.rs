@@ -34,25 +34,6 @@ extern "C" {
         out_stride: i64,
         stream: *mut c_void,
     ) -> i32;
-    pub fn barbatos_ctrl_pair_norm(
-        dest: *const f32,
-        msg: *const f32,
-        pair_out: *mut f32,
-        rows: i32,
-        dim: i32,
-        eps: f32,
-        stream: *mut c_void,
-    ) -> i32;
-    pub fn barbatos_ctrl_blend(
-        dest: *const f32,
-        msg: *const f32,
-        gain_out: *const f32,
-        forget_out: *const f32,
-        out: *mut f32,
-        rows: i32,
-        dim: i32,
-        stream: *mut c_void,
-    ) -> i32;
     pub fn barbatos_ctrl_gain_forget_blend_bf16(
         dest: *const f32,
         msg: *const f32,
@@ -63,16 +44,6 @@ extern "C" {
         rows: i32,
         dim: i32,
         rank: i32,
-        stream: *mut c_void,
-    ) -> i32;
-    pub fn barbatos_ctrl_pair_norm_3x(
-        dest_base: *const f32,
-        dest_is_distinct: i32,
-        msg_base: *const f32,
-        pair_out_3x: *mut f32,
-        rows: i32,
-        dim: i32,
-        eps: f32,
         stream: *mut c_void,
     ) -> i32;
     pub fn barbatos_ctrl_down_bf16(

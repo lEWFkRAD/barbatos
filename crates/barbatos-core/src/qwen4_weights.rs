@@ -870,7 +870,7 @@ impl Qwen4Weights {
     }
 }
 
-/// Shared HC-block loader used by both `Qwen4Weights::load` and `Qwen4MtpWeights::load`:
+/// Shared HC-block loader for `Qwen4Weights::load`:
 /// uploads BF16 when `BARBATOS_QWEN4_BF16_HC=1`, otherwise requantizes `down`/`up` to Q8_0 SoA.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_hc_weights(

@@ -16,7 +16,7 @@ use barbatos_core::{
 use barbatos_cuda_sys::{BarbatosKvEncoding, CudaStream, BARBATOS_PAGE_TOKENS};
 use barbatos_loader::{
     BasaltContainer, ChatMessage, ChatTemplateOptions, InklingTokenizer, ModelArch, ModelPack,
-    MtpGeometry, Qwen4Tokenizer,
+    Qwen4Tokenizer,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing::field::{Field, Visit};
@@ -207,7 +207,7 @@ enum Cmd {
         reasoning_effort: String,
         #[arg(long, default_value_t = false)]
         residual_compact: bool,
-        /// Speculative decoding method: `dflash2` | `mtp` | `none`.
+        /// Speculative decoding method: `dflash2` | `none`.
         /// Bare `--spec` (no value) means `dflash2`, preserving the legacy
         /// boolean-flag behavior. Without `--spec`, the method is derived
         /// from the legacy flags (Qwen4: `--qwen4-dflash2` dir present;
@@ -220,9 +220,6 @@ enum Cmd {
         /// Optional loop exit-blend alpha override for Qwen4-35B-A3B (defaults to 0.35)
         #[arg(long)]
         loop_alpha: Option<f32>,
-        /// Optional Open-Channel v4 pure-recurrence loop adapter directory (`Looped-Qwen4-35B-A3B`)
-        #[arg(long)]
-        qwen4_loop_adapter: Option<PathBuf>,
         /// Optional Qwen4 DFlash2 speculative drafter directory (`RadixArk/Qwen4-35B-A3B-Dflash2`)
         #[arg(long)]
         qwen4_dflash2: Option<PathBuf>,
@@ -249,11 +246,10 @@ enum Cmd {
         nvme_slab_path: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         load_dflash2: bool,
-        /// Speculative decoding method: `dflash2` | `mtp` | `none`
-        /// (mutually exclusive). Without `--spec`, the method is derived
-        /// from the legacy flags exactly as before (`--qwen4-dflash2` /
-        /// `BARBATOS_QWEN4_DFLASH2` for Qwen4, `--load-dflash2` for
-        /// Inkling), so existing launches are unchanged.
+        /// Speculative decoding method: `dflash2` | `none`.
+        /// Without `--spec`, the method is derived from the legacy flags
+        /// (`--qwen4-dflash2` / `BARBATOS_QWEN4_DFLASH2` for Qwen4,
+        /// `--load-dflash2` for Inkling), so existing launches are unchanged.
         #[arg(long, value_enum)]
         spec: Option<SpecMethodArg>,
         #[arg(long, default_value_t = true)]
@@ -273,9 +269,6 @@ enum Cmd {
         /// Optional version-pinned `.pkey` Level-3 Plato's Key latent bridge (`2304 <-> 2048`)
         #[arg(long)]
         platos_key: Option<PathBuf>,
-        /// Optional Open-Channel v4 pure-recurrence loop adapter directory (`Looped-Qwen4-35B-A3B`) for Motor B
-        #[arg(long)]
-        qwen4_loop_adapter: Option<PathBuf>,
         /// Optional Qwen4 DFlash2 speculative drafter directory (`RadixArk/Qwen4-35B-A3B-Dflash2`) for Motor B
         #[arg(long)]
         qwen4_dflash2: Option<PathBuf>,
@@ -289,17 +282,9 @@ enum Cmd {
 }
 
 /// CLI spelling of the speculative decoding selector (`--spec`).
-///
-/// DFlash2 and MTP are mutually exclusive by design — exactly one
-/// speculative method may be active. When `--spec` is not passed (and the
-/// hardware profile does not set `spec_method`), the method is *derived*
-/// from the legacy flags exactly as before: DFlash2 when a drafter is
-/// supplied (`--qwen4-dflash2` / `BARBATOS_QWEN4_DFLASH2` / `--load-dflash2`
-/// / profile `dflash2_enabled`), otherwise none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum SpecMethodArg {
     Dflash2,
-    Mtp,
     None,
 }
 
@@ -307,7 +292,6 @@ impl SpecMethodArg {
     fn to_core(self) -> SpecMethod {
         match self {
             SpecMethodArg::Dflash2 => SpecMethod::Dflash2,
-            SpecMethodArg::Mtp => SpecMethod::Mtp,
             SpecMethodArg::None => SpecMethod::None,
         }
     }
@@ -315,9 +299,7 @@ impl SpecMethodArg {
 
 /// Resolve the effective speculative method: explicit CLI `--spec` wins,
 /// then the profile's `spec_method`, then derivation from the legacy
-/// flags (`derived_dflash2` — computed by the caller per architecture,
-/// because the legacy signals differ: Qwen4 derives from the drafter
-/// dir/env, Inkling from `--load-dflash2` / profile `dflash2_enabled`).
+/// flags (`derived_dflash2`).
 fn resolve_spec_method(
     cli_spec: Option<SpecMethodArg>,
     active_profile: Option<&profile::HardwareProfile>,
@@ -331,7 +313,7 @@ fn resolve_spec_method(
             return SpecMethod::from_name(name).ok_or_else(|| {
                 anyhow!(
                     "invalid spec_method '{name}' in hardware profile \
-                     (expected one of: dflash2, mtp, none)"
+                     (expected one of: dflash2, none)"
                 )
             });
         }
@@ -343,49 +325,9 @@ fn resolve_spec_method(
     })
 }
 
-/// Pure geometry validation for `validate_spec_qwen4` (unit-testable without a pack file).
-fn validate_spec_qwen4_geometry(
-    method: SpecMethod,
-    mtp_geom: Option<MtpGeometry>,
-    model_label: &str,
-    dflash2_dir_supplied: bool,
-) -> Result<()> {
+/// Hard startup validation for an explicit/derived speculative selection on Qwen4.
+fn validate_spec_qwen4(method: SpecMethod, dflash2_dir_supplied: bool) -> Result<()> {
     match method {
-        SpecMethod::Mtp => {
-            if dflash2_dir_supplied {
-                anyhow::bail!(
-                    "--spec mtp conflicts with a supplied DFlash2 drafter: \
-                     speculative methods are mutually exclusive (drop --qwen4-dflash2 / \
-                     BARBATOS_QWEN4_DFLASH2, or pick --spec dflash2)"
-                );
-            }
-            let Some(mtp) = mtp_geom else {
-                anyhow::bail!(
-                    "--spec mtp: pack has no MTP head: {model_label} carries no mtp.* \
-                     tensors in its manifest"
-                );
-            };
-            if !mtp.is_complete() {
-                let mut missing = Vec::new();
-                if !mtp.has_fusion {
-                    missing.push("fusion block (mtp.fc_*/mtp.pre_fc_norm_*)");
-                }
-                if !mtp.has_output_hc {
-                    missing.push("output HC block (mtp.output_hc_*)");
-                }
-                if mtp.experts_layers < mtp.n_layers {
-                    missing.push("mtp/experts section for every MTP layer");
-                }
-                anyhow::bail!(
-                    "--spec mtp: {model_label} carries an incomplete MTP head \
-                     ({} layer(s) detected; missing: {}); refusing to start instead \
-                     of silently falling back",
-                    mtp.n_layers,
-                    missing.join(", ")
-                );
-            }
-            Ok(())
-        }
         SpecMethod::Dflash2 => {
             if !dflash2_dir_supplied {
                 anyhow::bail!(
@@ -397,20 +339,6 @@ fn validate_spec_qwen4_geometry(
         }
         SpecMethod::None => Ok(()),
     }
-}
-
-/// Hard startup validation for an explicit/derived speculative selection on a
-/// Qwen4 pack. Never falls back silently: no head -> "pack has no MTP head";
-/// partial head -> "incomplete MTP head" naming the missing pieces; complete
-/// head -> Ok (the runtime attach happens after the main weights load, via
-/// `Qwen4Executor::attach_mtp`).
-fn validate_spec_qwen4(
-    method: SpecMethod,
-    pack: &BasaltContainer,
-    model_label: &str,
-    dflash2_dir_supplied: bool,
-) -> Result<()> {
-    validate_spec_qwen4_geometry(method, pack.mtp_geometry(), model_label, dflash2_dir_supplied)
 }
 
 fn cli_arg_was_passed(flag: &str) -> bool {
@@ -556,7 +484,6 @@ async fn main() -> Result<()> {
             spec,
             loop_passes,
             loop_alpha,
-            qwen4_loop_adapter,
             qwen4_dflash2,
             profile,
             profile_id,
@@ -594,14 +521,7 @@ async fn main() -> Result<()> {
             let stream = CudaStream::new()?;
             let pack = BasaltContainer::open(&model)?;
             if pack.arch() == ModelArch::Qwen4Moe {
-                // Fail fast on an MTP/conflict selection BEFORE any GPU
-                // weights load (manifest-only check on the opened pack).
-                validate_spec_qwen4(
-                    spec_qwen4,
-                    &pack,
-                    &model.display().to_string(),
-                    qwen4_drafter_supplied,
-                )?;
+                validate_spec_qwen4(spec_qwen4, qwen4_drafter_supplied)?;
                 let pack = std::sync::Arc::new(pack);
                 let tok = Qwen4Tokenizer::from_assets(&pack.tokenizer_assets()?)?;
                 let t_load = std::time::Instant::now();
@@ -647,30 +567,6 @@ async fn main() -> Result<()> {
                     &stream,
                 )?;
                 let mut exec = Qwen4Executor::new_with_max_passes(weights, alloc_passes)?;
-                if let Some(ref adp_dir) = qwen4_loop_adapter {
-                    let adp = std::sync::Arc::new(barbatos_core::Qwen4LoopAdapterV4::load(
-                        adp_dir,
-                        &exec.stream,
-                    )?);
-                    println!(
-                        "Attached v4 loop adapter {} (core=[{}, {}), T={}, delta_rms_match={}, cd_omega={:.2}, {:.2} MiB VRAM)",
-                        adp_dir.display(),
-                        adp.core_start,
-                        adp.core_end,
-                        adp.num_passes,
-                        adp.delta_rms_match,
-                        adp.loop_cd_omega,
-                        adp.total_vram_bytes as f64 / (1024.0 * 1024.0),
-                    );
-                    exec.set_loop_v4_adapter(adp)?;
-                }
-                if spec_qwen4 == SpecMethod::Mtp {
-                    let vram = exec.attach_mtp()?;
-                    println!(
-                        "Attached Qwen4 MTP (NextN) head from pack ({:.2} MiB VRAM)",
-                        vram as f64 / (1024.0 * 1024.0)
-                    );
-                }
                 if spec_qwen4 == SpecMethod::Dflash2 {
                     if let Some(ref df_dir) = qwen4_dflash2 {
                         let vram = exec.attach_dflash2(df_dir)?;
@@ -688,10 +584,6 @@ async fn main() -> Result<()> {
                         );
                     }
                 }
-                // Pin the resolved selection on the executor (also overrides
-                // a BARBATOS_QWEN4_DFLASH2 env auto-attach when `--spec none`
-                // was explicitly selected). For MTP, `attach_mtp` above
-                // already pinned it; this re-asserts the same value.
                 exec.set_spec_method(spec_qwen4)?;
                 println!("Speculative method: {}", spec_qwen4.as_str());
                 if let Some(p) = loop_passes {
@@ -767,17 +659,6 @@ async fn main() -> Result<()> {
                         df.total_steps, df.total_accepted_tokens, al, df.graph_captures, df.graph_replays
                     );
                 }
-                if let Some(ref mtp) = exec.mtp {
-                    let al = if mtp.total_steps > 0 {
-                        mtp.total_accepted_tokens as f64 / mtp.total_steps as f64
-                    } else {
-                        0.0
-                    };
-                    println!(
-                        "MTP Spec Stats: steps={}, accepted_toks={}, AL={:.3} tok/step",
-                        mtp.total_steps, mtp.total_accepted_tokens, al
-                    );
-                }
                 println!(
                     "\nGenerated {} tokens in {:.2}s ({:.1} tok/s):\n{}\n",
                     generated.len(),
@@ -798,12 +679,6 @@ async fn main() -> Result<()> {
                 weights.load_elapsed_ms
             );
 
-            if spec_inkling == SpecMethod::Mtp {
-                anyhow::bail!(
-                    "--spec mtp is unsupported for the Inkling architecture: \
-                     pack/arch has no MTP head"
-                );
-            }
             let mut dflash2 = if spec_inkling == SpecMethod::Dflash2 {
                 match Dflash2Weights::load_if_present(&pack, &weights, &stream)? {
                     Some(w) => {
@@ -1116,7 +991,6 @@ async fn main() -> Result<()> {
             peer_model,
             dual_journal,
             platos_key,
-            qwen4_loop_adapter,
             qwen4_dflash2,
             profile,
             profile_id,
@@ -1179,14 +1053,7 @@ async fn main() -> Result<()> {
             let primary_pack = BasaltContainer::open(&model)?;
             let primary_arch = primary_pack.arch();
             if primary_arch == ModelArch::Qwen4Moe {
-                // Fail fast on an MTP/conflict selection BEFORE any GPU
-                // weights load (manifest-only check on the opened pack).
-                validate_spec_qwen4(
-                    spec_qwen4,
-                    &primary_pack,
-                    &model.display().to_string(),
-                    qwen4_drafter_supplied,
-                )?;
+                validate_spec_qwen4(spec_qwen4, qwen4_drafter_supplied)?;
                 drop(primary_pack);
                 let gpu_info = barbatos_cuda_sys::init_device(0)?;
                 let security_gate = if let Some(ref tf) = tir_kernel_token_file {
@@ -1194,19 +1061,11 @@ async fn main() -> Result<()> {
                 } else {
                     std::sync::Arc::new(barbatos_tir::TirSecurityGate::disabled())
                 };
-                let has_loop_adapter = qwen4_loop_adapter.is_some()
-                    || std::env::var("BARBATOS_QWEN4_LOOP_ADAPTER")
-                        .map(|v| !v.trim().is_empty())
-                        .unwrap_or(false);
-                let qwen4_max_passes = if has_loop_adapter {
-                    3
-                } else {
-                    std::env::var("BARBATOS_QWEN4_DEFAULT_PASSES")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                        .map(|p| p.clamp(1, 3))
-                        .unwrap_or(1)
-                };
+                let qwen4_max_passes = std::env::var("BARBATOS_QWEN4_DEFAULT_PASSES")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .map(|p| p.clamp(1, 3))
+                    .unwrap_or(1);
                 println!(
                     "Barbatos Standalone Qwen4: loading {} (max_ctx={}, max_passes={})...",
                     model.display(),
@@ -1226,21 +1085,6 @@ async fn main() -> Result<()> {
                     qwen4.attach_tir_worker(wc);
                     println!("Qwen4 Tier-1 TIR worker attached at {}", sock.display());
                 }
-                if let Some(adp_dir) = qwen4_loop_adapter {
-                    let vram = qwen4.attach_loop_v4_file(&adp_dir)?;
-                    println!(
-                        "Open-Channel v4 Qwen4 Loop Adapter loaded from {} ({:.2} MiB VRAM)",
-                        adp_dir.display(),
-                        vram as f64 / (1024.0 * 1024.0)
-                    );
-                }
-                if spec_qwen4 == SpecMethod::Mtp {
-                    let vram = qwen4.attach_mtp()?;
-                    println!(
-                        "Qwen4 MTP (NextN) head loaded from pack ({:.2} MiB VRAM)",
-                        vram as f64 / (1024.0 * 1024.0)
-                    );
-                }
                 if spec_qwen4 == SpecMethod::Dflash2 {
                     if let Some(df_dir) = qwen4_dflash2 {
                         let vram = qwen4.attach_dflash2_dir(&df_dir)?;
@@ -1251,8 +1095,6 @@ async fn main() -> Result<()> {
                         );
                     }
                 }
-                // Pin the resolved selection (overrides an env auto-attach
-                // when `--spec none` was explicitly selected).
                 qwen4.set_spec_method(spec_qwen4)?;
                 println!(
                     "Speculative method: {} (standalone Qwen4)",
@@ -1294,12 +1136,6 @@ async fn main() -> Result<()> {
             cfg.tir_worker_socket = resolved_worker_socket;
             cfg.tir_kernel_token_file = tir_kernel_token_file;
             cfg.nvme_slab_path = nvme_slab_path;
-            if spec_inkling == SpecMethod::Mtp {
-                anyhow::bail!(
-                    "--spec mtp is unsupported for the Inkling architecture: \
-                     pack/arch has no MTP head"
-                );
-            }
             // With no explicit `--spec`, `spec_inkling` was derived from
             // the resolved `load_dflash2`, so this matches legacy behavior;
             // an explicit `--spec none`/`dflash2` overrides the legacy flag.
@@ -1316,29 +1152,12 @@ async fn main() -> Result<()> {
             }
             let engine = BarbatosEngine::load(cfg)?;
             if let Some(peer_path) = peer_model {
-                let has_loop_adapter = qwen4_loop_adapter.is_some()
-                    || std::env::var("BARBATOS_QWEN4_LOOP_ADAPTER")
-                        .map(|v| !v.trim().is_empty())
-                        .unwrap_or(false);
-                let qwen4_max_passes = if has_loop_adapter {
-                    3
-                } else {
-                    std::env::var("BARBATOS_QWEN4_DEFAULT_PASSES")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                        .map(|p| p.clamp(1, 3))
-                        .unwrap_or(1)
-                };
-                // Fail fast on an MTP/conflict selection for Motor B
-                // BEFORE the peer weights load (manifest-only check).
-                let peer_pack = BasaltContainer::open(&peer_path)?;
-                validate_spec_qwen4(
-                    spec_qwen4,
-                    &peer_pack,
-                    &peer_path.display().to_string(),
-                    qwen4_drafter_supplied,
-                )?;
-                drop(peer_pack);
+                let qwen4_max_passes = std::env::var("BARBATOS_QWEN4_DEFAULT_PASSES")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .map(|p| p.clamp(1, 3))
+                    .unwrap_or(1);
+                validate_spec_qwen4(spec_qwen4, qwen4_drafter_supplied)?;
                 println!(
                     "Barbatos Twin-Reactor: loading co-resident Motor B from {} (max_ctx={}, max_passes={})...",
                     peer_path.display(),
@@ -1354,21 +1173,6 @@ async fn main() -> Result<()> {
                 )?;
                 if let Some(ref wc) = engine.worker_client {
                     peer.attach_tir_worker(std::sync::Arc::clone(wc));
-                }
-                if let Some(adp_dir) = qwen4_loop_adapter {
-                    let vram = peer.attach_loop_v4_file(&adp_dir)?;
-                    println!(
-                        "Open-Channel v4 Qwen4 Loop Adapter loaded from {} ({:.2} MiB VRAM)",
-                        adp_dir.display(),
-                        vram as f64 / (1024.0 * 1024.0)
-                    );
-                }
-                if spec_qwen4 == SpecMethod::Mtp {
-                    let vram = peer.attach_mtp()?;
-                    println!(
-                        "Qwen4 MTP (NextN) head loaded from pack ({:.2} MiB VRAM)",
-                        vram as f64 / (1024.0 * 1024.0)
-                    );
                 }
                 if spec_qwen4 == SpecMethod::Dflash2 {
                     if let Some(df_dir) = qwen4_dflash2 {
@@ -1449,7 +1253,6 @@ mod tests {
                 peer_model,
                 dual_journal,
                 platos_key,
-                qwen4_loop_adapter,
                 qwen4_dflash2,
                 profile,
                 profile_id,
@@ -1460,7 +1263,6 @@ mod tests {
                 assert_eq!(peer_model, None);
                 assert_eq!(dual_journal, None);
                 assert_eq!(platos_key, None);
-                assert_eq!(qwen4_loop_adapter, None);
                 assert_eq!(qwen4_dflash2, None);
                 assert_eq!(model, PathBuf::from("/tmp/test.basalt"));
                 assert_eq!(bind, "127.0.0.1:8012");
@@ -1524,15 +1326,10 @@ mod tests {
             resolve_spec_method(None, None, false).unwrap(),
             SpecMethod::None
         );
-        // Explicit --spec always wins over derivation (mutual exclusion
-        // is enforced by validation, not by silent derivation).
+        // Explicit --spec always wins over derivation.
         assert_eq!(
             resolve_spec_method(Some(SpecMethodArg::None), None, true).unwrap(),
             SpecMethod::None
-        );
-        assert_eq!(
-            resolve_spec_method(Some(SpecMethodArg::Mtp), None, true).unwrap(),
-            SpecMethod::Mtp
         );
         assert_eq!(
             resolve_spec_method(Some(SpecMethodArg::Dflash2), None, false).unwrap(),
@@ -1541,22 +1338,22 @@ mod tests {
         // Profile `spec_method` overrides derived flag, while CLI overrides profile.
         let profile_json = r#"{
             "schema_version": "1.0",
-            "profile_id": "test-mtp",
+            "profile_id": "test-df2",
             "provenance": { "status": "prior", "source": "unit-test", "recorded_at": "2026-12-08T00:00:00Z" },
             "hardware_fingerprint": { "vendor": "nvidia", "backend": "cuda", "arch_tag": "sm_120", "gpu_model": "RTX PRO 6000", "gpu_count": 1, "mem_class": "discrete", "vram_gib": 96.0, "bandwidth_gbps": 1792.0 },
             "model_target": { "mode": "standalone", "primary_model": "qwen4-35b-a3b", "primary_quant": "nvfp4" },
-            "runtime_config": { "max_ctx": 32768, "slots": 1, "dflash2_enabled": true, "spec_method": "mtp", "cuda_graphs": true, "prefill_chunk_rows": 512 },
+            "runtime_config": { "max_ctx": 32768, "slots": 1, "dflash2_enabled": true, "spec_method": "none", "cuda_graphs": true, "prefill_chunk_rows": 512 },
             "safety_envelope": { "estimated_vram_gib": 30.0, "min_free_vram_gib": 4.0, "max_temp_c": 80, "turbofit_ceiling_tier": "T0" },
             "scorecard": {}
         }"#;
         let prof: profile::HardwareProfile = serde_json::from_str(profile_json).unwrap();
         assert_eq!(
             resolve_spec_method(None, Some(&prof), true).unwrap(),
-            SpecMethod::Mtp
+            SpecMethod::None
         );
         assert_eq!(
-            resolve_spec_method(Some(SpecMethodArg::None), Some(&prof), true).unwrap(),
-            SpecMethod::None
+            resolve_spec_method(Some(SpecMethodArg::Dflash2), Some(&prof), false).unwrap(),
+            SpecMethod::Dflash2
         );
         // Invalid profile spec_method fails cleanly.
         let mut bad_prof = prof;
@@ -1565,43 +1362,11 @@ mod tests {
     }
 
     #[test]
-    fn validate_spec_qwen4_geometry_covers_absent_partial_complete_and_conflict() {
-        let complete = MtpGeometry {
-            n_layers: 1,
-            has_fusion: true,
-            has_output_hc: true,
-            experts_layers: 1,
-        };
-        let partial = MtpGeometry {
-            n_layers: 1,
-            has_fusion: false,
-            has_output_hc: true,
-            experts_layers: 0,
-        };
-        // MTP complete without DFlash2 drafter -> Ok
-        assert!(validate_spec_qwen4_geometry(SpecMethod::Mtp, Some(complete), "p.basalt", false).is_ok());
-        // MTP conflicts with supplied DFlash2 drafter -> Err
-        let err = validate_spec_qwen4_geometry(SpecMethod::Mtp, Some(complete), "p.basalt", true)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("conflicts"), "unexpected error: {err}");
-        // MTP absent -> Err naming no MTP head
-        let err = validate_spec_qwen4_geometry(SpecMethod::Mtp, None, "p.basalt", false)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("pack has no MTP head"), "unexpected error: {err}");
-        // MTP partial -> Err naming missing fusion and experts
-        let err = validate_spec_qwen4_geometry(SpecMethod::Mtp, Some(partial), "p.basalt", false)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("incomplete MTP head"), "unexpected error: {err}");
-        assert!(err.contains("fusion block"), "unexpected error: {err}");
-        assert!(err.contains("mtp/experts"), "unexpected error: {err}");
-        // DFlash2 requires drafter
-        assert!(validate_spec_qwen4_geometry(SpecMethod::Dflash2, None, "p.basalt", false).is_err());
-        assert!(validate_spec_qwen4_geometry(SpecMethod::Dflash2, None, "p.basalt", true).is_ok());
-        // None always allowed
-        assert!(validate_spec_qwen4_geometry(SpecMethod::None, None, "p.basalt", true).is_ok());
+    fn validate_spec_qwen4_requires_drafter_for_dflash2() {
+        assert!(validate_spec_qwen4(SpecMethod::Dflash2, false).is_err());
+        assert!(validate_spec_qwen4(SpecMethod::Dflash2, true).is_ok());
+        assert!(validate_spec_qwen4(SpecMethod::None, true).is_ok());
+        assert!(validate_spec_qwen4(SpecMethod::None, false).is_ok());
     }
 
     #[test]
@@ -1612,11 +1377,11 @@ mod tests {
             "--model",
             "/tmp/test.basalt",
             "--spec",
-            "mtp",
+            "dflash2",
         ])
-        .expect("--spec mtp must parse on serve");
+        .expect("--spec dflash2 must parse on serve");
         match cli.cmd {
-            Cmd::Serve { spec, .. } => assert_eq!(spec, Some(SpecMethodArg::Mtp)),
+            Cmd::Serve { spec, .. } => assert_eq!(spec, Some(SpecMethodArg::Dflash2)),
             _ => panic!("expected Cmd::Serve"),
         }
 
