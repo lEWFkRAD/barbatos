@@ -270,6 +270,40 @@ int32_t barbatos_qwen4_gdn_recurrence_batch_f32(
     );
 }
 
+int32_t barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t batch,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+) {
+    if (batch <= 0 || num_k_heads <= 0 || num_v_heads <= 0) return 0;
+    void* tmp = nullptr;
+    size_t bytes = static_cast<size_t>(batch) * static_cast<size_t>(num_v_heads) * 128u * sizeof(float);
+    int32_t rc = barbatos_cuda_malloc(&tmp, bytes);
+    if (rc != 0) return rc;
+    rc = barbatos_qwen4_gdn_recurrence_batch_f32(
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs,
+        reinterpret_cast<float*>(tmp), batch, num_k_heads, num_v_heads, head_dim, stream);
+    if (rc == 0) {
+        rc = barbatos_qwen4_gdn_norm_gate_q8_1row_f32(
+            reinterpret_cast<const float*>(tmp), z_gate, norm_w, out_q8,
+            batch * num_v_heads, rms_eps, stream);
+    }
+    barbatos_cuda_free(tmp);
+    return rc;
+}
+
 int32_t barbatos_qwen4_gdn_recurrence_batch_log_f32(
     const float* qkv_silu,
     const float* alpha,

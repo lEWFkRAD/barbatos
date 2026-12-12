@@ -1539,6 +1539,7 @@ impl Qwen4Executor {
             )
         })?;
         prof.lap(ProfBucket::GdnProj, &self.stream)?;
+        let mut gdn_q8_fused = false;
         match target {
             Qwen4SlotTarget::Single(slot) => {
                 if capture_spec_snaps && rows > 1 && self.spec_snap.is_some() {
@@ -1631,22 +1632,45 @@ impl Qwen4Executor {
                         st,
                     )
                 })?;
-                check(unsafe {
-                    ffi::barbatos_qwen4_gdn_recurrence_batch_f32(
-                        self.scratch.qkv_silu.as_ptr() as *const f32,
-                        self.scratch.gdn_alpha.as_ptr() as *const f32,
-                        self.scratch.gdn_beta.as_ptr() as *const f32,
-                        gdn.ssm_a.as_ptr() as *const f32,
-                        gdn.ssm_dt_bias.as_ptr() as *const f32,
-                        ssm_ptrs,
-                        self.scratch.gdn_out.as_mut_ptr() as *mut f32,
-                        rows_i,
-                        g.ssm_key_heads as i32,
-                        g.ssm_val_heads as i32,
-                        g.ssm_head_dim as i32,
-                        st,
-                    )
-                })?;
+                if g.ssm_head_dim == 128 {
+                    check(unsafe {
+                        ffi::barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_f32(
+                            self.scratch.qkv_silu.as_ptr() as *const f32,
+                            self.scratch.gdn_alpha.as_ptr() as *const f32,
+                            self.scratch.gdn_beta.as_ptr() as *const f32,
+                            gdn.ssm_a.as_ptr() as *const f32,
+                            gdn.ssm_dt_bias.as_ptr() as *const f32,
+                            ssm_ptrs,
+                            self.scratch.z_gate.as_ptr() as *const f32,
+                            gdn.ssm_norm.as_ptr() as *const f32,
+                            self.scratch.q8_act.as_mut_ptr(),
+                            g.rms_eps,
+                            rows_i,
+                            g.ssm_key_heads as i32,
+                            g.ssm_val_heads as i32,
+                            g.ssm_head_dim as i32,
+                            st,
+                        )
+                    })?;
+                    gdn_q8_fused = true;
+                } else {
+                    check(unsafe {
+                        ffi::barbatos_qwen4_gdn_recurrence_batch_f32(
+                            self.scratch.qkv_silu.as_ptr() as *const f32,
+                            self.scratch.gdn_alpha.as_ptr() as *const f32,
+                            self.scratch.gdn_beta.as_ptr() as *const f32,
+                            gdn.ssm_a.as_ptr() as *const f32,
+                            gdn.ssm_dt_bias.as_ptr() as *const f32,
+                            ssm_ptrs,
+                            self.scratch.gdn_out.as_mut_ptr() as *mut f32,
+                            rows_i,
+                            g.ssm_key_heads as i32,
+                            g.ssm_val_heads as i32,
+                            g.ssm_head_dim as i32,
+                            st,
+                        )
+                    })?;
+                }
             }
             Qwen4SlotTarget::BatchSpec { slots, k_steps } => {
                 let b_len = slots.len();
@@ -1704,7 +1728,9 @@ impl Qwen4Executor {
                 })?;
             }
         }
-        if g.ssm_head_dim == 128 {
+        if gdn_q8_fused {
+            prof.lap(ProfBucket::GdnRec, &self.stream)?;
+        } else if g.ssm_head_dim == 128 {
             check(unsafe {
                 ffi::barbatos_qwen4_gdn_norm_gate_q8_1row_f32(
                     self.scratch.gdn_out.as_ptr() as *const f32,

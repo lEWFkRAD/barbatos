@@ -899,19 +899,26 @@ __global__ void __launch_bounds__(256) qwen4_qsa_sparse_select_1row_kernel(
 
     __shared__ float s_wmin[8];
     __shared__ float s_wmax[8];
-    __shared__ int s_hist[64];
+    __shared__ int s_hist[8][64];
+    __shared__ int s_wtie[8];
     __shared__ int s_sel_cnt;
-    __shared__ int s_tie_cnt;
     __shared__ int s_cut_bin;
     __shared__ int s_tie_budget;
     __shared__ float s_bmin;
     __shared__ float s_inv_span;
 
-    if (tid < 64) s_hist[tid] = 0;
-    if (tid == 0) { s_sel_cnt = 0; s_tie_cnt = 0; }
+    for (int i = tid; i < 8 * 64; i += 256) (&s_hist[0][0])[i] = 0;
+    if (tid == 0) s_sel_cnt = 0;
 
     float tmin = INFINITY, tmax = -INFINITY;
-    for (int b = tid; b < n_blocks; b += 256) {
+    const int n4 = n_blocks >> 2;
+    const float4* idx_scores4 = reinterpret_cast<const float4*>(idx_scores);
+    for (int b4 = tid; b4 < n4; b4 += 256) {
+        const float4 v = idx_scores4[b4];
+        tmin = fminf(tmin, fminf(fminf(v.x, v.y), fminf(v.z, v.w)));
+        tmax = fmaxf(tmax, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+    }
+    for (int b = (n4 << 2) + tid; b < n_blocks; b += 256) {
         const float sc = idx_scores[b];
         tmin = fminf(tmin, sc);
         tmax = fmaxf(tmax, sc);
@@ -939,21 +946,37 @@ __global__ void __launch_bounds__(256) qwen4_qsa_sparse_select_1row_kernel(
     const float b_min = s_bmin;
     const float inv_span = s_inv_span;
 
-    for (int b = tid; b < n_blocks; b += 256) {
-        int bin = (int)((idx_scores[b] - b_min) * inv_span);
-        bin = max(0, min(63, bin));
-        atomicAdd(&s_hist[bin], 1);
+    // Pass B: Zero-atomic warp-private histogram via __match_any_sync (32x fewer updates, 0 contention!)
+    for (int b0 = 0; b0 < n_blocks; b0 += 256) {
+        const int b = b0 + tid;
+        const bool valid = (b < n_blocks);
+        const uint32_t active = __ballot_sync(0xffffffffu, valid);
+        if (valid) {
+            int bin = (int)((idx_scores[b] - b_min) * inv_span);
+            bin = max(0, min(63, bin));
+            const uint32_t eq = __match_any_sync(active, bin);
+            if (lane == (__ffs(eq) - 1)) {
+                s_hist[warp][bin] += __popc(eq);
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < 64) {
+        int sum = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += s_hist[w][tid];
+        s_hist[0][tid] = sum;
     }
     __syncthreads();
     if (tid == 0) {
         int acc = 0;
         int cut_bin = 0;
         for (int bin = 63; bin >= 0; --bin) {
-            if (acc + s_hist[bin] >= keep_blocks) {
+            if (acc + s_hist[0][bin] >= keep_blocks) {
                 cut_bin = bin;
                 break;
             }
-            acc += s_hist[bin];
+            acc += s_hist[0][bin];
         }
         s_cut_bin = cut_bin;
         s_tie_budget = max(0, keep_blocks - acc);
@@ -961,24 +984,56 @@ __global__ void __launch_bounds__(256) qwen4_qsa_sparse_select_1row_kernel(
     __syncthreads();
     const int cut_bin = s_cut_bin;
     const int tie_budget = s_tie_budget;
+    const uint32_t lane_lt = (1u << lane) - 1u;
 
-    // Needle-preserving 2-tier selection: ALL strictly > cut_bin blocks guaranteed; ties capped at tie_budget!
-    for (int b = tid; b < n_blocks; b += 256) {
-        int bin = (int)((idx_scores[b] - b_min) * inv_span);
-        bin = max(0, min(63, bin));
-        if (bin > cut_bin) {
-            const int idx = atomicAdd(&s_sel_cnt, 1);
-            if (idx < keep_blocks) {
-                sel_blocks[idx] = b;
+    // Pass C: Deterministic needle-preserving 2-tier selection with warp-aggregated atomics + early tie cutoff!
+    int tie_rem = tie_budget;
+    for (int b0 = 0; b0 < n_blocks; b0 += 256) {
+        const int b = b0 + tid;
+        const bool valid = (b < n_blocks);
+        int bin = -1;
+        if (valid) {
+            bin = (int)((idx_scores[b] - b_min) * inv_span);
+            bin = max(0, min(63, bin));
+        }
+        const uint32_t m_hi = __ballot_sync(0xffffffffu, valid && bin > cut_bin);
+        if (m_hi) {
+            const int leader = __ffs(m_hi) - 1;
+            int base = 0;
+            if (lane == leader) base = atomicAdd(&s_sel_cnt, __popc(m_hi));
+            base = __shfl_sync(0xffffffffu, base, leader);
+            if (valid && bin > cut_bin) {
+                const int idx = base + __popc(m_hi & lane_lt);
+                if (idx < keep_blocks) sel_blocks[idx] = b;
             }
-        } else if (bin == cut_bin && tie_budget > 0) {
-            const int ti = atomicAdd(&s_tie_cnt, 1);
-            if (ti < tie_budget) {
-                const int idx = atomicAdd(&s_sel_cnt, 1);
-                if (idx < keep_blocks) {
-                    sel_blocks[idx] = b;
+        }
+        if (tie_rem > 0) {
+            const uint32_t m_tie = __ballot_sync(0xffffffffu, valid && bin == cut_bin);
+            if (lane == 0) s_wtie[warp] = __popc(m_tie);
+            __syncthreads();
+            int w_off = 0, tot_tie = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (w < warp) w_off += s_wtie[w];
+                tot_tie += s_wtie[w];
+            }
+            const int take_chunk = min(tot_tie, tie_rem);
+            if (m_tie && w_off < take_chunk) {
+                const int take_w = min(s_wtie[warp], take_chunk - w_off);
+                const int leader = __ffs(m_tie) - 1;
+                int sbase = keep_blocks;
+                if (lane == leader) sbase = atomicAdd(&s_sel_cnt, take_w);
+                sbase = __shfl_sync(0xffffffffu, sbase, leader);
+                if (valid && bin == cut_bin) {
+                    const int rank = __popc(m_tie & lane_lt);
+                    if (rank < take_w) {
+                        const int idx = sbase + rank;
+                        if (idx < keep_blocks) sel_blocks[idx] = b;
+                    }
                 }
             }
+            tie_rem -= take_chunk;
+            __syncthreads();
         }
     }
     __syncthreads();
@@ -1619,19 +1674,26 @@ __global__ void __launch_bounds__(256) qwen4_qsa_sparse_select_batch_kernel(
 
     __shared__ float s_wmin[8];
     __shared__ float s_wmax[8];
-    __shared__ int s_hist[64];
+    __shared__ int s_hist[8][64];
+    __shared__ int s_wtie[8];
     __shared__ int s_sel_cnt;
-    __shared__ int s_tie_cnt;
     __shared__ int s_cut_bin;
     __shared__ int s_tie_budget;
     __shared__ float s_bmin;
     __shared__ float s_inv_span;
 
-    if (tid < 64) s_hist[tid] = 0;
-    if (tid == 0) { s_sel_cnt = 0; s_tie_cnt = 0; }
+    for (int i = tid; i < 8 * 64; i += 256) (&s_hist[0][0])[i] = 0;
+    if (tid == 0) s_sel_cnt = 0;
 
     float tmin = INFINITY, tmax = -INFINITY;
-    for (int b = tid; b < n_blocks; b += 256) {
+    const int n4 = n_blocks >> 2;
+    const float4* idx_scores4 = reinterpret_cast<const float4*>(idx_scores);
+    for (int b4 = tid; b4 < n4; b4 += 256) {
+        const float4 v = idx_scores4[b4];
+        tmin = fminf(tmin, fminf(fminf(v.x, v.y), fminf(v.z, v.w)));
+        tmax = fmaxf(tmax, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+    }
+    for (int b = (n4 << 2) + tid; b < n_blocks; b += 256) {
         const float sc = idx_scores[b];
         tmin = fminf(tmin, sc);
         tmax = fmaxf(tmax, sc);
@@ -1659,21 +1721,36 @@ __global__ void __launch_bounds__(256) qwen4_qsa_sparse_select_batch_kernel(
     const float b_min = s_bmin;
     const float inv_span = s_inv_span;
 
-    for (int b = tid; b < n_blocks; b += 256) {
-        int bin = (int)((idx_scores[b] - b_min) * inv_span);
-        bin = max(0, min(63, bin));
-        atomicAdd(&s_hist[bin], 1);
+    for (int b0 = 0; b0 < n_blocks; b0 += 256) {
+        const int b = b0 + tid;
+        const bool valid = (b < n_blocks);
+        const uint32_t active = __ballot_sync(0xffffffffu, valid);
+        if (valid) {
+            int bin = (int)((idx_scores[b] - b_min) * inv_span);
+            bin = max(0, min(63, bin));
+            const uint32_t eq = __match_any_sync(active, bin);
+            if (lane == (__ffs(eq) - 1)) {
+                s_hist[warp][bin] += __popc(eq);
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < 64) {
+        int sum = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += s_hist[w][tid];
+        s_hist[0][tid] = sum;
     }
     __syncthreads();
     if (tid == 0) {
         int acc = 0;
         int cut_bin = 0;
         for (int bin = 63; bin >= 0; --bin) {
-            if (acc + s_hist[bin] >= keep_blocks) {
+            if (acc + s_hist[0][bin] >= keep_blocks) {
                 cut_bin = bin;
                 break;
             }
-            acc += s_hist[bin];
+            acc += s_hist[0][bin];
         }
         s_cut_bin = cut_bin;
         s_tie_budget = max(0, keep_blocks - acc);
@@ -1681,19 +1758,55 @@ __global__ void __launch_bounds__(256) qwen4_qsa_sparse_select_batch_kernel(
     __syncthreads();
     const int cut_bin = s_cut_bin;
     const int tie_budget = s_tie_budget;
+    const uint32_t lane_lt = (1u << lane) - 1u;
 
-    for (int b = tid; b < n_blocks; b += 256) {
-        int bin = (int)((idx_scores[b] - b_min) * inv_span);
-        bin = max(0, min(63, bin));
-        if (bin > cut_bin) {
-            const int idx = atomicAdd(&s_sel_cnt, 1);
-            if (idx < keep_blocks) sel_blocks[idx] = b;
-        } else if (bin == cut_bin && tie_budget > 0) {
-            const int ti = atomicAdd(&s_tie_cnt, 1);
-            if (ti < tie_budget) {
-                const int idx = atomicAdd(&s_sel_cnt, 1);
+    int tie_rem = tie_budget;
+    for (int b0 = 0; b0 < n_blocks; b0 += 256) {
+        const int b = b0 + tid;
+        const bool valid = (b < n_blocks);
+        int bin = -1;
+        if (valid) {
+            bin = (int)((idx_scores[b] - b_min) * inv_span);
+            bin = max(0, min(63, bin));
+        }
+        const uint32_t m_hi = __ballot_sync(0xffffffffu, valid && bin > cut_bin);
+        if (m_hi) {
+            const int leader = __ffs(m_hi) - 1;
+            int base = 0;
+            if (lane == leader) base = atomicAdd(&s_sel_cnt, __popc(m_hi));
+            base = __shfl_sync(0xffffffffu, base, leader);
+            if (valid && bin > cut_bin) {
+                const int idx = base + __popc(m_hi & lane_lt);
                 if (idx < keep_blocks) sel_blocks[idx] = b;
             }
+        }
+        if (tie_rem > 0) {
+            const uint32_t m_tie = __ballot_sync(0xffffffffu, valid && bin == cut_bin);
+            if (lane == 0) s_wtie[warp] = __popc(m_tie);
+            __syncthreads();
+            int w_off = 0, tot_tie = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (w < warp) w_off += s_wtie[w];
+                tot_tie += s_wtie[w];
+            }
+            const int take_chunk = min(tot_tie, tie_rem);
+            if (m_tie && w_off < take_chunk) {
+                const int take_w = min(s_wtie[warp], take_chunk - w_off);
+                const int leader = __ffs(m_tie) - 1;
+                int sbase = keep_blocks;
+                if (lane == leader) sbase = atomicAdd(&s_sel_cnt, take_w);
+                sbase = __shfl_sync(0xffffffffu, sbase, leader);
+                if (valid && bin == cut_bin) {
+                    const int rank = __popc(m_tie & lane_lt);
+                    if (rank < take_w) {
+                        const int idx = sbase + rank;
+                        if (idx < keep_blocks) sel_blocks[idx] = b;
+                    }
+                }
+            }
+            tie_rem -= take_chunk;
+            __syncthreads();
         }
     }
     __syncthreads();
@@ -3061,7 +3174,7 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32(
     }
     uint8_t* base = static_cast<uint8_t*>(split_scratch);
     const QsaBatchSlot* slots = static_cast<const QsaBatchSlot*>(slots_dev);
-    const unsigned score_ctas = (b_len <= 2) ? 64u : (b_len <= 8 ? 24u : 16u);
+    const unsigned score_ctas = (b_len <= 2) ? 64u : 32u;
 
     cudaError_t err = barbatos_launch_pdl(
         qwen4_qsa_sparse_score_batch_kernel, dim3(score_ctas, 1u, (unsigned)b_len), dim3(256), 0, stream,

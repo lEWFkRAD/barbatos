@@ -1253,6 +1253,237 @@ __global__ void __launch_bounds__(256) qwen4_hc_down_q8_silu_inject_multirow_ker
     barbatos_pdl_launch_dependents();
 }
 
+// SM 12.0 INT8 Tensor Core mma.sync.m16n8k32 HC Down+SiLU+Inject kernel:
+// 8-warp split-K with 3-stage 128-bit cp.async.cg.L2::256B (ZERO __syncthreads() in K-loop!),
+// processes 16 output rows x 8 batch rows per CTA -> ~2.5x faster than scalar __dp4a!
+// Grid: (lowrank/16 + (inject_bf16 ? hc_count : 0), (rows + 7) / 8), Block: 256 (8 warps)
+__global__ void __launch_bounds__(256) qwen4_hc_down_q8_silu_inject_mma_kernel(
+    const uint8_t* __restrict__ down_q8_soa,
+    const uint16_t* __restrict__ inject_bf16,
+    const HcSmemQ8_1* __restrict__ h_q8,
+    const float* __restrict__ h_norm,
+    float* __restrict__ z_out,
+    float* __restrict__ inj_out,
+    int32_t rows,
+    int32_t lowrank,
+    int32_t hc_dim,
+    int32_t hc_count
+) {
+    const int n_m_tiles = lowrank >> 4;
+    const int bx = blockIdx.x;
+    const int r0 = (int)blockIdx.y * 8;
+    const int nr = min(8, rows - r0);
+    if (nr <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ union {
+        alignas(16) int32_t sm_a[8][3][16][16]; // 24 KiB: 8 warps x 3 stages x 16 rows x 64B
+        float sm_red[8][32][4];                 //  4 KiB: 8-warp split-K reduction
+        float sm_inj[8][8];                     // 256 B: inject_bf16 reduction
+    } sm;
+
+    if (bx >= n_m_tiles) {
+        barbatos_pdl_wait();
+        const int s_idx = bx - n_m_tiles;
+        const uint4* wv = reinterpret_cast<const uint4*>(inject_bf16 + (size_t)s_idx * hc_dim);
+        const int n8 = hc_dim >> 3;
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int i = tid; i < n8; i += 256) {
+            const uint4 u = __ldg(&wv[i]);
+            __nv_bfloat162 b0, b1, b2, b3;
+            *reinterpret_cast<uint32_t*>(&b0) = u.x;
+            *reinterpret_cast<uint32_t*>(&b1) = u.y;
+            *reinterpret_cast<uint32_t*>(&b2) = u.z;
+            *reinterpret_cast<uint32_t*>(&b3) = u.w;
+            const float2 f0 = __bfloat1622float2(b0);
+            const float2 f1 = __bfloat1622float2(b1);
+            const float2 f2 = __bfloat1622float2(b2);
+            const float2 f3 = __bfloat1622float2(b3);
+#pragma unroll
+            for (int ri = 0; ri < 8; ++ri) {
+                if (ri < nr) {
+                    const float4* xv = reinterpret_cast<const float4*>(h_norm + (size_t)(r0 + ri) * hc_dim);
+                    const float4 x0 = xv[i * 2];
+                    const float4 x1 = xv[i * 2 + 1];
+                    acc[ri] = fmaf(f0.x, x0.x, acc[ri]); acc[ri] = fmaf(f0.y, x0.y, acc[ri]);
+                    acc[ri] = fmaf(f1.x, x0.z, acc[ri]); acc[ri] = fmaf(f1.y, x0.w, acc[ri]);
+                    acc[ri] = fmaf(f2.x, x1.x, acc[ri]); acc[ri] = fmaf(f2.y, x1.y, acc[ri]);
+                    acc[ri] = fmaf(f3.x, x1.z, acc[ri]); acc[ri] = fmaf(f3.y, x1.w, acc[ri]);
+                }
+            }
+        }
+#pragma unroll
+        for (int ri = 0; ri < 8; ++ri) {
+            const float v = warp_sum_hc(acc[ri]);
+            if (lane == 0) sm.sm_inj[ri][warp] = v;
+        }
+        __syncthreads();
+        if (tid < nr) {
+            const float tot = sm.sm_inj[tid][0] + sm.sm_inj[tid][1] + sm.sm_inj[tid][2] + sm.sm_inj[tid][3]
+                            + sm.sm_inj[tid][4] + sm.sm_inj[tid][5] + sm.sm_inj[tid][6] + sm.sm_inj[tid][7];
+            inj_out[(size_t)(r0 + tid) * hc_count + s_idx] = tot;
+        }
+        __syncthreads();
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    const int m0 = bx * 16;
+    const int grp = lane >> 2; // 0..7
+    const int tg = lane & 3;   // 0..3
+    const int row_m0 = m0 + grp;
+    const int row_m1 = m0 + grp + 8;
+
+    const int n_blocks = hc_dim >> 5;
+    const int b_per_warp = n_blocks >> 3; // hc_dim is multiple of 512 -> b_per_warp >= 2 and even!
+    const int b_start = warp * b_per_warp;
+    const int n_pairs = b_per_warp >> 1;
+
+    const int8_t* qs_base = reinterpret_cast<const int8_t*>(down_q8_soa);
+    const uint16_t* ds_base = reinterpret_cast<const uint16_t*>(down_q8_soa + (size_t)lowrank * hc_dim);
+    const uint32_t* wd32_m0 = reinterpret_cast<const uint32_t*>(ds_base + (size_t)row_m0 * n_blocks);
+    const uint32_t* wd32_m1 = reinterpret_cast<const uint32_t*>(ds_base + (size_t)row_m1 * n_blocks);
+
+    const int c4_swiz = tg ^ ((grp >> 1) & 3);
+    const int8_t* g_row0 = qs_base + (size_t)row_m0 * hc_dim + (size_t)tg * 16;
+    const int8_t* g_row1 = qs_base + (size_t)row_m1 * hc_dim + (size_t)tg * 16;
+
+    auto issue_pair = [&](int stage, int pair_idx) {
+        const size_t k_byte = (size_t)(b_start + pair_idx * 2) * 32;
+        const uint32_t sm0 = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.sm_a[warp][stage][grp][c4_swiz * 4]));
+        const uint32_t sm1 = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.sm_a[warp][stage][grp + 8][c4_swiz * 4]));
+        asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" :: "r"(sm0), "l"(g_row0 + k_byte));
+        asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" :: "r"(sm1), "l"(g_row1 + k_byte));
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    // Prefetch first 2 weight pairs BEFORE PDL wait!
+    if (n_pairs > 0) issue_pair(0, 0);
+    if (n_pairs > 1) issue_pair(1, 1);
+    barbatos_pdl_wait();
+
+    const int sw_base = (grp >> 1) & 3;
+    const int sw_c0 = (0 ^ sw_base) * 4 + tg;
+    const int sw_c1 = (1 ^ sw_base) * 4 + tg;
+    const int sw_c2 = (2 ^ sw_base) * 4 + tg;
+    const int sw_c3 = (3 ^ sw_base) * 4 + tg;
+
+    const int rn_b = r0 + grp;
+    const bool v_nb = (rn_b < rows);
+    const HcSmemQ8_1* x_row_b = h_q8 + (size_t)(v_nb ? rn_b : 0) * n_blocks;
+    const int rn0 = r0 + tg * 2;
+    const int rn1 = rn0 + 1;
+    const bool v_r0 = (rn0 < rows);
+    const bool v_r1 = (rn1 < rows);
+    const HcSmemQ8_1* x_row_0 = h_q8 + (size_t)(v_r0 ? rn0 : 0) * n_blocks;
+    const HcSmemQ8_1* x_row_1 = h_q8 + (size_t)(v_r1 ? rn1 : 0) * n_blocks;
+
+    float a0_f = 0.0f, a1_f = 0.0f, a2_f = 0.0f, a3_f = 0.0f;
+
+    for (int p = 0; p < n_pairs; ++p) {
+        const int s = p % 3;
+        const int b0_idx = b_start + p * 2;
+        if (p + 2 < n_pairs) {
+            issue_pair((p + 2) % 3, p + 2);
+            asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+        } else if (p + 1 < n_pairs) {
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        }
+        __syncwarp();
+
+        const uint32_t wd_u0 = __ldg(&wd32_m0[b0_idx >> 1]);
+        const uint32_t wd_u1 = __ldg(&wd32_m1[b0_idx >> 1]);
+        __half2 h2_0, h2_1;
+        *reinterpret_cast<uint32_t*>(&h2_0) = wd_u0;
+        *reinterpret_cast<uint32_t*>(&h2_1) = wd_u1;
+        const float2 dw0 = __half22float2(h2_0);
+        const float2 dw1 = __half22float2(h2_1);
+
+        // Block 0 of pair
+        {
+            const int32_t qa0 = sm.sm_a[warp][s][grp    ][sw_c0];
+            const int32_t qa1 = sm.sm_a[warp][s][grp + 8][sw_c0];
+            const int32_t qa2 = sm.sm_a[warp][s][grp    ][sw_c1];
+            const int32_t qa3 = sm.sm_a[warp][s][grp + 8][sw_c1];
+            const int32_t qb0 = v_nb ? x_row_b[b0_idx].qs[tg]     : 0;
+            const int32_t qb1 = v_nb ? x_row_b[b0_idx].qs[tg + 4] : 0;
+            int32_t d0, d1, d2, d3;
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                : "r"(qa0), "r"(qa1), "r"(qa2), "r"(qa3),
+                  "r"(qb0), "r"(qb1), "r"(0), "r"(0), "r"(0), "r"(0)
+            );
+            const float dx0 = v_r0 ? x_row_0[b0_idx].d : 0.0f;
+            const float dx1 = v_r1 ? x_row_1[b0_idx].d : 0.0f;
+            a0_f = fmaf(dw0.x * dx0, (float)d0, a0_f);
+            a1_f = fmaf(dw0.x * dx1, (float)d1, a1_f);
+            a2_f = fmaf(dw1.x * dx0, (float)d2, a2_f);
+            a3_f = fmaf(dw1.x * dx1, (float)d3, a3_f);
+        }
+        // Block 1 of pair
+        {
+            const int b1_idx = b0_idx + 1;
+            const int32_t qa0 = sm.sm_a[warp][s][grp    ][sw_c2];
+            const int32_t qa1 = sm.sm_a[warp][s][grp + 8][sw_c2];
+            const int32_t qa2 = sm.sm_a[warp][s][grp    ][sw_c3];
+            const int32_t qa3 = sm.sm_a[warp][s][grp + 8][sw_c3];
+            const int32_t qb0 = v_nb ? x_row_b[b1_idx].qs[tg]     : 0;
+            const int32_t qb1 = v_nb ? x_row_b[b1_idx].qs[tg + 4] : 0;
+            int32_t d0, d1, d2, d3;
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+                : "r"(qa0), "r"(qa1), "r"(qa2), "r"(qa3),
+                  "r"(qb0), "r"(qb1), "r"(0), "r"(0), "r"(0), "r"(0)
+            );
+            const float dx0 = v_r0 ? x_row_0[b1_idx].d : 0.0f;
+            const float dx1 = v_r1 ? x_row_1[b1_idx].d : 0.0f;
+            a0_f = fmaf(dw0.y * dx0, (float)d0, a0_f);
+            a1_f = fmaf(dw0.y * dx1, (float)d1, a1_f);
+            a2_f = fmaf(dw1.y * dx0, (float)d2, a2_f);
+            a3_f = fmaf(dw1.y * dx1, (float)d3, a3_f);
+        }
+        __syncwarp();
+    }
+
+    __syncthreads(); // Ensure all 8 warps finished reading sm.sm_a before writing union sm.sm_red
+    sm.sm_red[warp][lane][0] = a0_f;
+    sm.sm_red[warp][lane][1] = a1_f;
+    sm.sm_red[warp][lane][2] = a2_f;
+    sm.sm_red[warp][lane][3] = a3_f;
+    __syncthreads();
+    barbatos_pdl_launch_dependents();
+
+    if (warp == 0) {
+        float s0 = sm.sm_red[0][lane][0], s1 = sm.sm_red[0][lane][1];
+        float s2 = sm.sm_red[0][lane][2], s3 = sm.sm_red[0][lane][3];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            s0 += sm.sm_red[w][lane][0];
+            s1 += sm.sm_red[w][lane][1];
+            s2 += sm.sm_red[w][lane][2];
+            s3 += sm.sm_red[w][lane][3];
+        }
+        const float denom = (float)hc_count;
+        if (v_r0) {
+            z_out[(size_t)rn0 * lowrank + row_m0] = silu_exact(s0 / denom);
+            z_out[(size_t)rn0 * lowrank + row_m1] = silu_exact(s2 / denom);
+        }
+        if (v_r1) {
+            z_out[(size_t)rn1 * lowrank + row_m0] = silu_exact(s1 / denom);
+            z_out[(size_t)rn1 * lowrank + row_m1] = silu_exact(s3 / denom);
+        }
+    }
+}
+
 // Grid: (rows, h_dim / 32) — rows in blockIdx.x avoids 65,535 gridDim.y cap at 320K!
 __global__ void __launch_bounds__(512) qwen4_hc_up_q8_mix_q8_multi_kernel(
     const uint8_t* __restrict__ up_q8_soa,
@@ -1965,6 +2196,14 @@ int32_t barbatos_qwen4_hc_down_q8_silu_inject_multi_f32(
     if (rows <= 0) return 0;
     if (lowrank <= 0 || hc_dim <= 0 || (hc_dim & 31) != 0 || hc_count <= 0) return (int32_t)cudaErrorInvalidValue;
     const unsigned grid = (unsigned)(lowrank + (inject_bf16 != nullptr ? hc_count : 0));
+    if (rows >= 5 && rows <= 24 && (lowrank & 15) == 0 && (hc_dim & 511) == 0) {
+        const unsigned m_grid = (unsigned)((lowrank >> 4) + (inject_bf16 != nullptr ? hc_count : 0));
+        return (int32_t)barbatos_launch_pdl(
+            qwen4_hc_down_q8_silu_inject_mma_kernel,
+            dim3(m_grid, (unsigned)((rows + 7) / 8)), dim3(256), 0, stream,
+            (const uint8_t*)down_q8_soa, inject_bf16, (const HcSmemQ8_1*)h_q8, h_norm, z_out, inj_out,
+            rows, lowrank, hc_dim, hc_count);
+    }
     if (rows >= 2 && (hc_dim & 31) == 0) {
         if (rows <= 4) {
             return (int32_t)barbatos_launch_pdl(

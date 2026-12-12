@@ -995,6 +995,25 @@ int32_t barbatos_qwen4_gdn_recurrence_batch_f32(
     void* stream
 );
 
+// Fused Batched 1-token-per-slot GDN recurrence + RMSNorm + Sigmoid-Gate + Q8_1 quant (0 gdn_out roundtrip!)
+int32_t barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_f32(
+    const float* qkv_silu,        // [batch, conv_dim]
+    const float* alpha,           // [batch, num_v_heads]
+    const float* beta_raw,        // [batch, num_v_heads]
+    const float* ssm_a,           // [num_v_heads]
+    const float* dt_bias,         // [num_v_heads]
+    const uint64_t* ssm_ptrs,     // [batch]
+    const float* z_gate,          // [batch, num_v_heads * 128]
+    const float* norm_w,          // [128]
+    void* out_q8,                 // [batch * num_v_heads * 4] Q8_1
+    float rms_eps,
+    int32_t batch,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
 int32_t barbatos_qwen4_gdn_conv1d_silu_batch_snap_f32(
     const float* qkv_in,          // [batch * k_steps, conv_dim]
     const float* conv_w,          // [conv_dim, 4]
