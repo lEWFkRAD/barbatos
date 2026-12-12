@@ -1634,3 +1634,184 @@ fn cuda_qwen4_qsa_nvfp4_storage_and_attention_parity() {
         "NVFP4 shadow prefill drift too large: {pf_max} vs refmax {pf_ref_max}"
     );
 }
+
+
+#[test]
+fn cuda_qwen4_ple_gather_bit_exact_parity() {
+    if device_count().unwrap_or(0) <= 0 {
+        return;
+    }
+    init_device(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+
+    fn f16_to_f32(bits: u16) -> f32 {
+        let sign = ((bits >> 15) & 1) as u32;
+        let exp = ((bits >> 10) & 0x1F) as u32;
+        let mant = (bits & 0x3FF) as u32;
+        let f_bits = if exp == 0 {
+            if mant == 0 {
+                sign << 31
+            } else {
+                let mut m = mant;
+                let mut e: i32 = -14;
+                while (m & 0x400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                m &= 0x3FF;
+                (sign << 31) | (((e + 127) as u32) << 23) | (m << 13)
+            }
+        } else if exp == 31 {
+            (sign << 31) | (0xFF << 23) | (mant << 13)
+        } else {
+            (sign << 31) | ((exp + 112) << 23) | (mant << 13)
+        };
+        f32::from_bits(f_bits)
+    }
+
+    let total_rows = 257u64;
+    let n_rows = 64usize;
+    let mut seed = 0x5EED_CAFE_u64;
+    let mut next_u8 = || -> u8 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u8
+    };
+    let scales_f16: [u16; 8] = [0x3C00, 0x3800, 0xBC00, 0x3400, 0x4000, 0xB800, 0x2E66, 0x3E00];
+
+    // Q4_0 (72 B/row)
+    let mut h_q4 = vec![0u8; total_rows as usize * 72];
+    for r in 0..total_rows as usize {
+        for b in 0..4 {
+            let off = r * 72 + b * 18;
+            let sb = scales_f16[(r * 7 + b) % scales_f16.len()].to_le_bytes();
+            h_q4[off] = sb[0];
+            h_q4[off + 1] = sb[1];
+            for j in 0..16 {
+                h_q4[off + 2 + j] = next_u8();
+            }
+        }
+    }
+    let mut row_ids = Vec::with_capacity(n_rows);
+    for i in 0..n_rows {
+        if i == n_rows - 1 {
+            row_ids.push(total_rows + 5);
+        } else {
+            row_ids.push(((i * 37 + 13) as u64) % total_rows);
+        }
+    }
+    let mut d_q4 = DeviceBuf::alloc(h_q4.len()).unwrap();
+    let mut d_ids = DeviceBuf::alloc(n_rows * 8).unwrap();
+    let mut d_out = DeviceBuf::alloc(n_rows * 128 * 4).unwrap();
+    d_q4.copy_from_host_async(&h_q4, &stream).unwrap();
+    d_ids
+        .copy_from_host_async(
+            unsafe { std::slice::from_raw_parts(row_ids.as_ptr() as *const u8, n_rows * 8) },
+            &stream,
+        )
+        .unwrap();
+    check(unsafe {
+        ffi::barbatos_qwen4_ple_gather_f32(
+            d_q4.as_ptr() as *const u8,
+            d_ids.as_ptr() as *const u64,
+            d_out.as_mut_ptr() as *mut f32,
+            n_rows as i32,
+            total_rows,
+            0,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    let mut h_out = vec![0.0f32; n_rows * 128];
+    d_out
+        .copy_to_host_async(
+            unsafe { std::slice::from_raw_parts_mut(h_out.as_mut_ptr() as *mut u8, h_out.len() * 4) },
+            &stream,
+        )
+        .unwrap();
+    stream.sync().unwrap();
+
+    for (i, &rid) in row_ids.iter().enumerate() {
+        for d in 0..128 {
+            let expected = if rid >= total_rows {
+                0.0f32
+            } else {
+                let b = d / 32;
+                let lane = d % 32;
+                let off = rid as usize * 72 + b * 18;
+                let sc = f16_to_f32(u16::from_le_bytes([h_q4[off], h_q4[off + 1]]));
+                let byte = h_q4[off + 2 + (lane & 15)];
+                let q = if lane < 16 {
+                    (byte & 0x0f) as i32 - 8
+                } else {
+                    (byte >> 4) as i32 - 8
+                };
+                q as f32 * sc
+            };
+            assert_eq!(
+                h_out[i * 128 + d].to_bits(),
+                expected.to_bits(),
+                "Q4_0 PLE gather mismatch at row={i} rid={rid} d={d}: got {} vs {}",
+                h_out[i * 128 + d],
+                expected
+            );
+        }
+    }
+
+    // Q8_0 (136 B/row)
+    let mut h_q8 = vec![0u8; total_rows as usize * 136];
+    for r in 0..total_rows as usize {
+        for b in 0..4 {
+            let off = r * 136 + b * 34;
+            let sb = scales_f16[(r * 5 + b) % scales_f16.len()].to_le_bytes();
+            h_q8[off] = sb[0];
+            h_q8[off + 1] = sb[1];
+            for j in 0..32 {
+                h_q8[off + 2 + j] = next_u8();
+            }
+        }
+    }
+    let mut d_q8 = DeviceBuf::alloc(h_q8.len()).unwrap();
+    d_q8.copy_from_host_async(&h_q8, &stream).unwrap();
+    check(unsafe {
+        ffi::barbatos_qwen4_ple_gather_f32(
+            d_q8.as_ptr() as *const u8,
+            d_ids.as_ptr() as *const u64,
+            d_out.as_mut_ptr() as *mut f32,
+            n_rows as i32,
+            total_rows,
+            1,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    d_out
+        .copy_to_host_async(
+            unsafe { std::slice::from_raw_parts_mut(h_out.as_mut_ptr() as *mut u8, h_out.len() * 4) },
+            &stream,
+        )
+        .unwrap();
+    stream.sync().unwrap();
+
+    for (i, &rid) in row_ids.iter().enumerate() {
+        for d in 0..128 {
+            let expected = if rid >= total_rows {
+                0.0f32
+            } else {
+                let b = d / 32;
+                let lane = d % 32;
+                let off = rid as usize * 136 + b * 34;
+                let sc = f16_to_f32(u16::from_le_bytes([h_q8[off], h_q8[off + 1]]));
+                let q = h_q8[off + 2 + lane] as i8;
+                q as f32 * sc
+            };
+            assert_eq!(
+                h_out[i * 128 + d].to_bits(),
+                expected.to_bits(),
+                "Q8_0 PLE gather mismatch at row={i} rid={rid} d={d}: got {} vs {}",
+                h_out[i * 128 + d],
+                expected
+            );
+        }
+    }
+    eprintln!("PLE gather Q4_0 + Q8_0 bit-exact parity PASS (n_rows={n_rows})");
+}

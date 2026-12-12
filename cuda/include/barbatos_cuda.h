@@ -1454,6 +1454,16 @@ int32_t barbatos_q8_0_soa_shexp_fused_multi_f32(
     void* stream
 );
 
+int32_t barbatos_qwen4_ple_gather_f32(
+    const uint8_t* table,
+    const uint64_t* row_ids,
+    float* out,
+    int32_t n_rows,
+    uint64_t total_rows,
+    int32_t is_q8,
+    void* stream
+);
+
 int32_t barbatos_qwen4_ple_gate_f32(
     const float* key_normed,
     const float* query_normed,

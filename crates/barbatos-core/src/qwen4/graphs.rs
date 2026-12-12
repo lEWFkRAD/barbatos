@@ -116,16 +116,20 @@ impl Qwen4Executor {
                 slot.eos_token_id,
                 ple_w,
             );
-            let mut ple_stack = [0.0f32; 16 * 128];
-            let n_floats = row_ids.len() * 128;
-            let ple_slice = &mut ple_stack[..n_floats];
-            self.weights.pack.read_ple_rows_q4_0(&row_ids, ple_slice)?;
-            let ple_bytes: &[u8] = unsafe {
-                std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_floats * 4)
-            };
-            self.scratch
-                .ple_emb
-                .copy_from_host_async(ple_bytes, &self.stream)?;
+            if self.weights.ple_table_gpu.is_some() {
+                self.stage_ple_row_ids(&row_ids)?;
+            } else {
+                let mut ple_stack = [0.0f32; 16 * 128];
+                let n_floats = row_ids.len() * 128;
+                let ple_slice = &mut ple_stack[..n_floats];
+                self.weights.pack.read_ple_rows_q4_0(&row_ids, ple_slice)?;
+                let ple_bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_floats * 4)
+                };
+                self.scratch
+                    .ple_emb
+                    .copy_from_host_async(ple_bytes, &self.stream)?;
+            }
         }
         if self.weights.token_embd.is_none() {
             let mut x_stack = [0.0f32; 2048];
@@ -323,30 +327,34 @@ impl Qwen4Executor {
                 );
                 all_ids.extend_from_slice(&r_ids);
             }
-            let n_floats = all_ids.len() * 128;
-            let n_bytes = n_floats * 4;
-            if n_bytes <= self.scratch.ple_host_pinned.bytes() {
-                let raw = &mut self.scratch.ple_host_pinned.as_mut_slice()[..n_bytes];
-                let ple_slice: &mut [f32] = unsafe {
-                    std::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut f32, n_floats)
-                };
-                self.weights.pack.read_ple_rows_q4_0(&all_ids, ple_slice)?;
-                let ple_bytes = &self.scratch.ple_host_pinned.as_slice()[..n_bytes];
-                self.scratch
-                    .ple_emb
-                    .copy_from_host_async(ple_bytes, &self.stream)?;
+            if self.weights.ple_table_gpu.is_some() {
+                self.stage_ple_row_ids(&all_ids)?;
             } else {
-                if self.ple_verify_host.len() < n_floats {
-                    self.ple_verify_host.resize(n_floats, 0.0f32);
+                let n_floats = all_ids.len() * 128;
+                let n_bytes = n_floats * 4;
+                if n_bytes <= self.scratch.ple_host_pinned.bytes() {
+                    let raw = &mut self.scratch.ple_host_pinned.as_mut_slice()[..n_bytes];
+                    let ple_slice: &mut [f32] = unsafe {
+                        std::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut f32, n_floats)
+                    };
+                    self.weights.pack.read_ple_rows_q4_0(&all_ids, ple_slice)?;
+                    let ple_bytes = &self.scratch.ple_host_pinned.as_slice()[..n_bytes];
+                    self.scratch
+                        .ple_emb
+                        .copy_from_host_async(ple_bytes, &self.stream)?;
+                } else {
+                    if self.ple_verify_host.len() < n_floats {
+                        self.ple_verify_host.resize(n_floats, 0.0f32);
+                    }
+                    let ple_slice = &mut self.ple_verify_host[..n_floats];
+                    self.weights.pack.read_ple_rows_q4_0(&all_ids, ple_slice)?;
+                    let ple_bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_bytes)
+                    };
+                    self.scratch
+                        .ple_emb
+                        .copy_from_host_async(ple_bytes, &self.stream)?;
                 }
-                let ple_slice = &mut self.ple_verify_host[..n_floats];
-                self.weights.pack.read_ple_rows_q4_0(&all_ids, ple_slice)?;
-                let ple_bytes: &[u8] = unsafe {
-                    std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_bytes)
-                };
-                self.scratch
-                    .ple_emb
-                    .copy_from_host_async(ple_bytes, &self.stream)?;
             }
         }
         let t_after_ple = if batch_timing { Some(std::time::Instant::now()) } else { None };

@@ -1062,7 +1062,10 @@ impl Qwen4Executor {
                     all
                 }
             };
-            if rows <= QWEN4_BATCH_SPEC_MAX_ROWS {
+            if self.weights.ple_table_gpu.is_some() {
+                self.stage_ple_row_ids(&row_ids)?;
+                None
+            } else if rows <= QWEN4_BATCH_SPEC_MAX_ROWS {
                 let mut buf = vec![0.0f32; row_ids.len() * 128];
                 self.weights.pack.read_ple_rows_q4_0(&row_ids, &mut buf)?;
                 ple_inline = Some(buf);
@@ -1144,6 +1147,38 @@ impl Qwen4Executor {
         Ok((ple_inline, ple_handle))
     }
 
+    /// Stage PLE row IDs onto device (`scratch.ple_row_ids`) via pinned async H2D when small
+    /// (`<= 24 * 16` rows = 3 KiB) or direct async H2D for large prefill chunks (`<= 256 KiB`).
+    pub(super) fn stage_ple_row_ids(&mut self, row_ids: &[u64]) -> Result<()> {
+        let n_bytes = row_ids
+            .len()
+            .checked_mul(8)
+            .ok_or_else(|| anyhow::anyhow!("PLE row_ids byte length overflow"))?;
+        if n_bytes == 0 {
+            return Ok(());
+        }
+        if n_bytes > self.scratch.ple_row_ids.bytes() {
+            bail!(
+                "PLE row_ids overflow: need {n_bytes} B > scratch {} B",
+                self.scratch.ple_row_ids.bytes()
+            );
+        }
+        let src_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(row_ids.as_ptr() as *const u8, n_bytes) };
+        if n_bytes <= self.scratch.ple_ids_pinned.bytes() {
+            self.scratch.ple_ids_pinned.as_mut_slice()[..n_bytes].copy_from_slice(src_bytes);
+            let pinned_slice = &self.scratch.ple_ids_pinned.as_slice()[..n_bytes];
+            self.scratch
+                .ple_row_ids
+                .copy_from_host_async(pinned_slice, &self.stream)?;
+        } else {
+            self.scratch
+                .ple_row_ids
+                .copy_from_host_async(src_bytes, &self.stream)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn run_ple_layer_inject(
         &mut self,
@@ -1166,7 +1201,20 @@ impl Qwen4Executor {
         let lw = &self.weights.layers[l];
         // Optional PLE injection at Layer 1 (before attn_hyper_connection, exact HF order!)
         if let Some(ref ple_w) = lw.ple {
-            let run_ple = if ple_preloaded {
+            let run_ple = if let Some(ref ple_gpu) = self.weights.ple_table_gpu {
+                check(unsafe {
+                    ffi::barbatos_qwen4_ple_gather_f32(
+                        ple_gpu.buf.as_ptr() as *const u8,
+                        self.scratch.ple_row_ids.as_ptr() as *const u64,
+                        self.scratch.ple_emb.as_mut_ptr() as *mut f32,
+                        (rows * 16) as i32,
+                        ple_gpu.total_rows,
+                        if ple_gpu.is_q8 { 1 } else { 0 },
+                        st,
+                    )
+                })?;
+                true
+            } else if ple_preloaded {
                 true
             } else {
                 let host_ple_opt = if let Some(buf) = ple_inline.take() {

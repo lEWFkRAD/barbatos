@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
-use barbatos_cuda_sys::{CudaStream, DeviceBuf};
+use barbatos_cuda_sys::{check, ffi, CudaStream, DeviceBuf, PinnedBuf};
 use barbatos_loader::{BasaltContainer, ModelPack, Qwen4ModelGeometry};
 
 /// MOD-83 Wave 2: loader-side consumption of the hardware-profile expert budget
@@ -202,6 +202,17 @@ pub struct Qwen4LayerWeights {
     pub experts_host_staging: Option<barbatos_cuda_sys::PinnedBuf>,
 }
 
+/// Optional GPU-resident Q4_0 / Q8_0 PLE n-gram table (`BARBATOS_QWEN4_PLE_VRAM=1`).
+/// Eliminates CPU random DRAM gathers + pageable H2D copies on every decode/Batch/BatchSpec/prefill step
+/// and frees the 10.73 GiB anonymous host RAM PLE cache.
+pub struct Qwen4PleGpuTable {
+    pub buf: DeviceBuf,
+    pub total_rows: u64,
+    pub dim: usize,
+    pub row_bytes: usize,
+    pub is_q8: bool,
+}
+
 pub struct Qwen4Weights {
     pub pack: Arc<BasaltContainer>,
     pub geometry: Qwen4ModelGeometry,
@@ -227,6 +238,8 @@ pub struct Qwen4Weights {
     /// support). `None` for text-only packs, whose load behavior is
     /// unchanged.
     pub vision: Option<crate::qwen4::vision::Qwen4VisionTower>,
+    /// Optional GPU-resident PLE table (`BARBATOS_QWEN4_PLE_VRAM=1`).
+    pub ple_table_gpu: Option<Qwen4PleGpuTable>,
 }
 
 #[inline]
@@ -855,7 +868,75 @@ impl Qwen4Weights {
         };
 
         pack.drop_weights_page_cache();
-        pack.start_ple_ram_cache();
+
+        // Optional GPU-resident PLE table (`BARBATOS_QWEN4_PLE_VRAM=1`): streams the raw Q4_0/Q8_0
+        // PLE table straight to VRAM via a 16 MiB pinned staging buffer (skipping host RAM cache).
+        let ple_vram_requested = std::env::var("BARBATOS_QWEN4_PLE_VRAM")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let ple_table_gpu = if ple_vram_requested {
+            if let Some(ref ple_spec) = g.ple {
+                if ple_spec.dim == 128 && (ple_spec.row_bytes == 72 || ple_spec.row_bytes == 136) && g.n_embd == 16 * 128 {
+                    let total_bytes = usize::try_from(
+                        ple_spec
+                            .total_rows
+                            .checked_mul(ple_spec.row_bytes as u64)
+                            .ok_or_else(|| anyhow!("PLE VRAM size overflow"))?,
+                    )?;
+                    let t0 = std::time::Instant::now();
+                    let mut dev_buf = DeviceBuf::alloc(total_bytes)
+                        .with_context(|| format!("allocating {:.2} GiB VRAM for GPU-resident PLE table", total_bytes as f64 / GIB))?;
+                    const CHUNK: usize = 16 * 1024 * 1024;
+                    let mut pinned = PinnedBuf::alloc(CHUNK.min(total_bytes.max(1)))?;
+                    let base_ptr = dev_buf.as_mut_ptr() as *mut u8;
+                    let st = stream.raw();
+                    pack.stream_ple_section_chunks(CHUNK, |off, slice| {
+                        pinned.as_mut_slice()[..slice.len()].copy_from_slice(slice);
+                        check(unsafe {
+                            ffi::barbatos_cuda_memcpy_h2d_async(
+                                base_ptr.add(off) as *mut std::ffi::c_void,
+                                pinned.as_slice().as_ptr() as *const std::ffi::c_void,
+                                slice.len(),
+                                st,
+                            )
+                        })?;
+                        stream.sync()?;
+                        Ok(())
+                    })?;
+                    let secs = t0.elapsed().as_secs_f64();
+                    let gib = total_bytes as f64 / GIB;
+                    let is_q8 = ple_spec.row_bytes == 136;
+                    eprintln!(
+                        "[ple-vram] loaded {gib:.2} GiB PLE table ({} rows, {}) directly to GPU VRAM in {secs:.2}s ({:.2} GiB/s)",
+                        ple_spec.total_rows,
+                        if is_q8 { "Q8_0" } else { "Q4_0" },
+                        gib / secs.max(1e-6),
+                    );
+                    vram += total_bytes;
+                    Some(Qwen4PleGpuTable {
+                        buf: dev_buf,
+                        total_rows: ple_spec.total_rows,
+                        dim: ple_spec.dim,
+                        row_bytes: ple_spec.row_bytes,
+                        is_q8,
+                    })
+                } else {
+                    eprintln!(
+                        "[ple-vram] unsupported PLE shape dim={} row_bytes={} n_embd={}; falling back to host RAM",
+                        ple_spec.dim, ple_spec.row_bytes, g.n_embd
+                    );
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if ple_table_gpu.is_none() {
+            pack.start_ple_ram_cache();
+        }
         Ok(Self {
             pack,
             geometry: g,
@@ -868,6 +949,7 @@ impl Qwen4Weights {
             total_vram_bytes: vram,
             expert_residency,
             vision,
+            ple_table_gpu,
         })
     }
 }

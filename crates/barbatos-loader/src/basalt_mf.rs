@@ -1327,6 +1327,70 @@ impl BasaltContainer {
     /// - `"0"` / `"false"`: disabled (stays on `ple_mmap`)
     /// - `"1"` / `"true"`: forced on
     /// - unset (default): auto-enabled on Linux when `MemAvailable >= ple_bytes + 12 GiB`
+    /// Streams the raw offloaded Qwen4 PLE table (`"ple"` section) sequentially in `chunk_bytes`
+    /// slices to `on_chunk(byte_offset, bytes)`, evicting each chunk from Linux page cache via
+    /// `POSIX_FADV_DONTNEED` immediately after read so uploading the 10.73 GiB table straight to
+    /// GPU VRAM keeps peak host RAM at ~1 chunk (~16 MiB).
+    pub fn stream_ple_section_chunks<F>(
+        &self,
+        chunk_bytes: usize,
+        mut on_chunk: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(usize, &[u8]) -> Result<()>,
+    {
+        let ple_spec = self
+            .qwen4_geometry
+            .as_ref()
+            .and_then(|qg| qg.ple.as_ref())
+            .ok_or_else(|| anyhow!("pack has no offloaded 'ple' section"))?;
+        let ple_bytes_u64 = ple_spec
+            .total_rows
+            .checked_mul(ple_spec.row_bytes as u64)
+            .ok_or_else(|| anyhow!("PLE table byte size overflow"))?;
+        let ple_bytes = usize::try_from(ple_bytes_u64)
+            .map_err(|_| anyhow!("PLE table size exceeds usize"))?;
+        let end = ple_spec
+            .file_offset
+            .checked_add(ple_bytes_u64)
+            .ok_or_else(|| anyhow!("PLE file offset overflow"))?;
+        if end > self.file_bytes {
+            bail!(
+                "PLE section range {}..{} exceeds container size {}",
+                ple_spec.file_offset,
+                end,
+                self.file_bytes
+            );
+        }
+        let step = chunk_bytes.max(1024 * 1024);
+        let mut buf = vec![0u8; step.min(ple_bytes.max(1))];
+        let mut pos = 0usize;
+        while pos < ple_bytes {
+            let take = (ple_bytes - pos).min(buf.len());
+            let foff = ple_spec.file_offset + pos as u64;
+            file_read_exact_at(&self.file, &mut buf[..take], foff)?;
+            on_chunk(pos, &buf[..take])?;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::io::AsRawFd;
+                extern "C" {
+                    fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+                }
+                const POSIX_FADV_DONTNEED: i32 = 4;
+                unsafe {
+                    let _ = posix_fadvise(
+                        self.file.as_raw_fd(),
+                        foff as i64,
+                        take as i64,
+                        POSIX_FADV_DONTNEED,
+                    );
+                }
+            }
+            pos += take;
+        }
+        Ok(ple_bytes)
+    }
+
     pub fn start_ple_ram_cache(&self) {
         if self.ple_ram_started.swap(true, Ordering::AcqRel) {
             return;
