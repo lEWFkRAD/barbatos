@@ -46,8 +46,8 @@ use slot::ACTIVE_QWEN4_LOOP_FP;
 pub const QWEN4_MAX_EXEC_ROWS: usize = 2048;
 /// Max QSA compressed indexer blocks supported by `qwen4_qsa.cu` (`QSA_MAX_IDX_BLOCKS = 131072` -> 524,288 tokens).
 pub const QWEN4_QSA_MAX_IDX_BLOCKS: usize = 131_072;
-/// Max concurrent lanes supported by Qwen4 continuous batching (`1 <= B <= 16`).
-pub const QWEN4_MAX_BATCH_DECODE: usize = 16;
+/// Max concurrent lanes supported by Qwen4 continuous batching (`1 <= B <= 24`).
+pub const QWEN4_MAX_BATCH_DECODE: usize = 24;
 /// Max concurrent lanes supported by Qwen4 Batched DFlash2 speculative verify (`B <= 6`).
 pub const QWEN4_BATCH_SPEC_MAX_B: usize = 6;
 /// Max tokens per lane in Qwen4 Batched DFlash2 (`1 anchor + 3 drafts = 4` -> `B * K <= 24` rows!).
@@ -82,8 +82,11 @@ pub struct Qwen4Executor {
     last_spec_was_batch: bool,
     /// Reusable host buffer for block-verify PLE gather (zero heap alloc per verify step).
     ple_verify_host: Vec<f32>,
-    /// Cached Blackwell CUDA Graphs for continuous-batching `B=2..=6` 1-tok decode steps keyed by `(cfg_key, slot_uids)`!
-    batch_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, Vec<u64>), CudaGraphExec>,
+    /// Cached Blackwell CUDA Graphs for continuous-batching `B=2..=24` 1-tok decode steps keyed by `(cfg_key, b_len)`!
+    /// All per-slot GPU pointers (GDN, QSA, PLE) are passed via device pointer tables, so graphs are slot-UID-agnostic.
+    batch_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, usize), CudaGraphExec>,
+    /// Last staged batch slot UID sequence + pass count (skips redundant pointer-table H2D copies in steady state).
+    last_batch_ptrs_key: (usize, Vec<u64>),
     /// Cached Blackwell CUDA Graphs for Batched DFlash2 verify (`B=2..=6, K=2..=4`) keyed by `(cfg_key, k_steps, slot_uids)`!
     batch_spec_graphs:
         std::collections::HashMap<(Qwen4GraphConfigKey, usize, Vec<u64>), CudaGraphExec>,
@@ -298,6 +301,7 @@ impl Qwen4Executor {
             last_spec_was_batch: false,
             ple_verify_host: Vec::new(),
             batch_graphs: std::collections::HashMap::new(),
+            last_batch_ptrs_key: (0, Vec::new()),
             batch_spec_graphs: std::collections::HashMap::new(),
             df2_max_batch,
             df2_draft_conf,

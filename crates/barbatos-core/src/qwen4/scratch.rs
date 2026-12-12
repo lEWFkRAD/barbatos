@@ -1,7 +1,7 @@
 //! Device scratch buffers, speculative verification snapshot buffers, and PLE row ID hashing.
 
 use anyhow::Result;
-use barbatos_cuda_sys::DeviceBuf;
+use barbatos_cuda_sys::{DeviceBuf, PinnedBuf};
 
 use crate::qwen4_dflash2::{QDF2_BLOCK, QDF2_MAX_DRAFTS};
 use crate::qwen4_weights::{Qwen4PleLayerWeights, Qwen4Weights};
@@ -57,7 +57,9 @@ pub(super) struct Qwen4Scratch {
     pub(super) topk_entropy: DeviceBuf, // [1] f32
     pub(super) topk_margin: DeviceBuf,  // [1] f32
     pub(super) loop_drift: DeviceBuf,   // [R * 4] f32 per-stream pass-0->pass-1 L2 drift telemetry
-    // Continuous-batching & GPU top-k/top-p sampling scratch (~16 MiB total, supports up to B=16 lanes)
+    // Continuous-batching & GPU top-k/top-p sampling scratch (supports up to B=24 lanes)
+    pub(super) ple_host_pinned: PinnedBuf, // [QWEN4_MAX_BATCH_DECODE * 16 * 128] f32 pinned host staging
+    pub(super) batch_ple_ptrs: DeviceBuf, // [QWEN4_MAX_BATCH_DECODE] u64 (slot ple_conv_hist ptrs)
     pub(super) batch_gdn_ptrs: DeviceBuf, // [64 * QWEN4_MAX_BATCH_DECODE * 2] u64 (conv_ptrs + ssm_ptrs)
     pub(super) batch_qsa_ptrs: DeviceBuf, // [32 * QWEN4_MAX_BATCH_DECODE] QsaBatchSlotGpu
     pub(super) d_pos_batch: DeviceBuf, // [QWEN4_MAX_BATCH_DECODE] i32 per-lane dynamic KV positions for CUDA-Graphed batch steps!
@@ -115,6 +117,8 @@ impl Qwen4Scratch {
             topk_entropy: DeviceBuf::alloc(4)?,
             topk_margin: DeviceBuf::alloc(4)?,
             loop_drift: DeviceBuf::alloc(r * 4 * 4)?,
+            ple_host_pinned: PinnedBuf::alloc(QWEN4_MAX_BATCH_DECODE * 16 * 128 * 4)?,
+            batch_ple_ptrs: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * 8)?,
             batch_gdn_ptrs: DeviceBuf::alloc(64 * QWEN4_MAX_BATCH_DECODE * 2 * 8)?,
             batch_qsa_ptrs: DeviceBuf::alloc(
                 32 * QWEN4_MAX_BATCH_DECODE * std::mem::size_of::<QsaBatchSlotGpu>(),

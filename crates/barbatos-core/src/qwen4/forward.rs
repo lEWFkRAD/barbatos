@@ -1271,24 +1271,18 @@ impl Qwen4Executor {
                         }
                     }
                     Qwen4SlotTarget::Batch(slots) => {
-                        let stride = hc_dim as usize;
-                        for (bi, s) in slots.iter_mut().enumerate() {
-                            check(unsafe {
-                                ffi::barbatos_qwen4_ple_dilated_conv_add_f32(
-                                    (self.scratch.h_cur.as_mut_ptr() as *mut f32)
-                                        .add(bi * stride),
-                                    (self.scratch.ple_gated.as_ptr() as *const f32)
-                                        .add(bi * stride),
-                                    (self.scratch.h_norm.as_ptr() as *const f32)
-                                        .add(bi * stride),
-                                    ple_w.conv1d.as_ptr() as *const u16,
-                                    s.ple_conv_hist.as_mut_ptr() as *mut f32,
-                                    1,
-                                    hc_dim,
-                                    st,
-                                )
-                            })?;
-                        }
+                        check(unsafe {
+                            ffi::barbatos_qwen4_ple_dilated_conv_add_batch_f32(
+                                self.scratch.h_cur.as_mut_ptr() as *mut f32,
+                                self.scratch.ple_gated.as_ptr() as *const f32,
+                                self.scratch.h_norm.as_ptr() as *const f32,
+                                ple_w.conv1d.as_ptr() as *const u16,
+                                self.scratch.batch_ple_ptrs.as_ptr() as *const u64,
+                                slots.len() as i32,
+                                hc_dim,
+                                st,
+                            )
+                        })?;
                     }
                     Qwen4SlotTarget::BatchSpec { slots, k_steps } => {
                         let k = *k_steps;

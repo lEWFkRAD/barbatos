@@ -520,6 +520,16 @@ extern "C" {
         c_dim: i32,
         stream: *mut c_void,
     ) -> i32;
+    pub fn barbatos_qwen4_ple_dilated_conv_add_batch_f32(
+        h_inout: *mut f32,
+        gated_raw: *const f32,
+        gated_normed: *const f32,
+        conv_w_f16: *const u16,
+        hist_ptrs: *const u64,
+        batch: i32,
+        c_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn barbatos_qwen4_gdn_conv1d_silu_snap_f32(
         qkv_in: *const f32,
         conv_w: *const f32,

@@ -150,8 +150,45 @@ __global__ void qwen4_ple_dilated_conv_add_snap_kernel(
         }
     }
 
-#pragma unroll
+    #pragma unroll
     for (int i = 0; i < 9; ++i) st[i] = hbuf[i];
+}
+
+// Batched 1-step dilated causal conv1d + residual add across B slots via device pointer table.
+// Grid: ((C + 255) / 256, batch), Block: 256 -> 1 launch & slot-UID-independent CUDA Graphs!
+__global__ void qwen4_ple_dilated_conv_add_batch_kernel(
+    float* __restrict__ h_inout,               // [batch, C]
+    const float* __restrict__ gated_raw,       // [batch, C]
+    const float* __restrict__ gated_normed,    // [batch, C]
+    const uint16_t* __restrict__ conv_w_f16,   // [C, 4] F16
+    const uint64_t* __restrict__ hist_ptrs,    // [batch] device ptrs to [C, 9]
+    int32_t batch,
+    int32_t C
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int bi = blockIdx.y;
+    if (c >= C || bi >= batch) return;
+
+    const __half* hw = reinterpret_cast<const __half*>(conv_w_f16 + (size_t)c * 4);
+    const float w0 = __half2float(hw[0]);
+    const float w1 = __half2float(hw[1]);
+    const float w2 = __half2float(hw[2]);
+    const float w3 = __half2float(hw[3]);
+
+    float* hist = reinterpret_cast<float*>(hist_ptrs[bi]);
+    float* st = hist + (size_t)c * 9;
+    float hbuf[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) hbuf[i] = st[i];
+
+    const size_t idx = (size_t)bi * C + c;
+    const float xn = gated_normed[idx];
+    const float conv_v = hbuf[0] * w0 + hbuf[3] * w1 + hbuf[6] * w2 + xn * w3;
+    const float conv_silu = conv_v / (1.0f + __expf(-conv_v));
+    h_inout[idx] += gated_raw[idx] + conv_silu;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) st[i] = hbuf[i + 1];
+    st[8] = xn;
 }
 
 }  // namespace
@@ -204,6 +241,24 @@ int32_t barbatos_qwen4_ple_dilated_conv_add_snap_f32(
     if (rows <= 0 || C <= 0) return 0;
     qwen4_ple_dilated_conv_add_snap_kernel<<<(unsigned)(((int64_t)C + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
         h_inout, gated_raw, gated_normed, conv_w_f16, hist, hist_snaps, rows, C);
+    return (int32_t)cudaGetLastError();
+}
+
+int32_t barbatos_qwen4_ple_dilated_conv_add_batch_f32(
+    float* h_inout,
+    const float* gated_raw,
+    const float* gated_normed,
+    const uint16_t* conv_w_f16,
+    const uint64_t* hist_ptrs,
+    int32_t batch,
+    int32_t C,
+    void* stream
+) {
+    if (batch <= 0 || C <= 0) return 0;
+    if (hist_ptrs == nullptr) return (int32_t)cudaErrorInvalidValue;
+    dim3 grid((unsigned)(((int64_t)C + 255) / 256), (unsigned)batch);
+    qwen4_ple_dilated_conv_add_batch_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+        h_inout, gated_raw, gated_normed, conv_w_f16, hist_ptrs, batch, C);
     return (int32_t)cudaGetLastError();
 }
 

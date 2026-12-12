@@ -854,6 +854,8 @@ impl Qwen4Weights {
             None => None,
         };
 
+        pack.drop_weights_page_cache();
+        pack.start_ple_ram_cache();
         Ok(Self {
             pack,
             geometry: g,

@@ -52,6 +52,18 @@ __device__ __forceinline__ int32_t barbatos_pdl_load_settled_i32(const int32_t* 
 #endif
 }
 
+__device__ __forceinline__ uint4 barbatos_ld_stream_u4(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+#else
+    return *reinterpret_cast<const uint4*>(p);
+#endif
+}
+
 __device__ __forceinline__ uint32_t barbatos_ld_stream_u32(const void* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t v;

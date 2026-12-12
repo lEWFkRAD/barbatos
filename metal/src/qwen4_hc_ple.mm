@@ -563,4 +563,32 @@ int32_t barbatos_qwen4_ple_dilated_conv_add_snap_f32(
     );
 }
 
+int32_t barbatos_qwen4_ple_dilated_conv_add_batch_f32(
+    float* h_inout,
+    const float* gated_raw,
+    const float* gated_normed,
+    const uint16_t* conv_w_f16,
+    const uint64_t* hist_ptrs,
+    int32_t batch,
+    int32_t C,
+    void* stream
+) {
+    if (batch <= 0 || C <= 0) return 0;
+    if (!hist_ptrs) return set_error(-1, "qwen4_ple_dilated_conv_add_batch_f32: null hist_ptrs");
+    for (int32_t bi = 0; bi < batch; ++bi) {
+        int32_t rc = barbatos_qwen4_ple_dilated_conv_add_f32(
+            h_inout + static_cast<size_t>(bi) * C,
+            gated_raw + static_cast<size_t>(bi) * C,
+            gated_normed + static_cast<size_t>(bi) * C,
+            conv_w_f16,
+            reinterpret_cast<float*>(hist_ptrs[bi]),
+            1,
+            C,
+            stream
+        );
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
 } // extern "C"

@@ -3030,7 +3030,7 @@ int32_t barbatos_qwen4_qsa_prep_all_batch_f32(
     void* stream
 ) {
     if (b_len <= 0) return 0;
-    if (b_len > 16 || head_dim != 256 || n_head <= 0 || n_head_kv <= 0 || slots_dev == nullptr || pos_dev == nullptr) {
+    if (b_len > 32 || head_dim != 256 || n_head <= 0 || n_head_kv <= 0 || slots_dev == nullptr || pos_dev == nullptr) {
         return (int32_t)cudaErrorInvalidValue;
     }
     const unsigned gx = (unsigned)(n_head + n_head_kv + 5);
@@ -3056,7 +3056,7 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32(
     void* stream
 ) {
     if (b_len <= 0) return 0;
-    if (b_len > 16 || n_head != 16 || n_head_kv != 2 || split_scratch == nullptr || slots_dev == nullptr || pos_dev == nullptr) {
+    if (b_len > 32 || n_head != 16 || n_head_kv != 2 || split_scratch == nullptr || slots_dev == nullptr || pos_dev == nullptr) {
         return (int32_t)cudaErrorInvalidValue;
     }
     uint8_t* base = static_cast<uint8_t*>(split_scratch);

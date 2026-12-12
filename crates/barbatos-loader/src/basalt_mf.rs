@@ -4,13 +4,15 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::platform_io::{read_exact_at as file_read_exact_at, MmapRegion};
+use crate::platform_io::{
+    linux_mem_available_bytes, read_exact_at as file_read_exact_at, AnonRegion, MmapRegion,
+};
 
 use crate::traits::{
     DenseI8TensorSpec, Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry, ModelArch, ModelPack,
@@ -325,12 +327,14 @@ pub struct BasaltContainer {
     dense_i8_tensors: BTreeMap<String, DenseI8TensorSpec>,
     experts: Vec<ExpertLayerSpec>,
     rsi_patch_tag: Option<String>,
-    ple_mmap: Option<MmapRegion>,
+    ple_mmap: Option<Arc<MmapRegion>>,
+    ple_ram: Arc<OnceLock<AnonRegion>>,
     token_embd_mmap: Option<MmapRegion>,
     vision: Option<VisionTowerSpec>,
     vision_tensors: BTreeMap<String, TensorSpec>,
     vision_mmap: Option<MmapRegion>,
     ple_prewarm_stop: Arc<AtomicBool>,
+    ple_ram_started: AtomicBool,
 }
 
 impl Drop for BasaltContainer {
@@ -1204,42 +1208,13 @@ impl BasaltContainer {
             .map(|s| s.to_string());
 
         let ple_prewarm_stop = Arc::new(AtomicBool::new(false));
+        let ple_ram = Arc::new(OnceLock::new());
         let ple_mmap = qwen4_geometry
             .as_ref()
             .and_then(|qg| qg.ple.as_ref())
             .and_then(|ple_spec| {
                 let ple_bytes = ple_spec.total_rows.checked_mul(ple_spec.row_bytes as u64)?;
-                let m = MmapRegion::map_section(&file, ple_spec.file_offset, ple_bytes)?;
-                // Non-blocking sequential page-cache pre-warmer (eliminates random NVMe page faults
-                // during Qwen4 PLE n-gram gathers with zero VRAM cost; disable via BARBATOS_PLE_PREWARM=0).
-                let default_prewarm = !cfg!(target_os = "macos");
-                let prewarm = std::env::var("BARBATOS_PLE_PREWARM")
-                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                    .unwrap_or(default_prewarm);
-                if prewarm {
-                    if let Ok(f_clone) = file.try_clone() {
-                        let stop = Arc::clone(&ple_prewarm_stop);
-                        let off0 = ple_spec.file_offset;
-                        let total = ple_bytes;
-                        let _ = std::thread::Builder::new()
-                            .name("barbatos-ple-prewarm".to_string())
-                            .spawn(move || {
-                                let mut buf = vec![0u8; 8 * 1024 * 1024];
-                                let mut done = 0u64;
-                                while done < total && !stop.load(Ordering::Relaxed) {
-                                    let want = ((total - done) as usize).min(buf.len());
-                                    let Some(read_off) = off0.checked_add(done) else {
-                                        break;
-                                    };
-                                    if file_read_exact_at(&f_clone, &mut buf[..want], read_off).is_err() {
-                                        break;
-                                    }
-                                    done += want as u64;
-                                }
-                            });
-                    }
-                }
-                Some(m)
+                Some(Arc::new(MmapRegion::map_section(&file, ple_spec.file_offset, ple_bytes)?))
             });
 
         let token_embd_mmap = tensors
@@ -1259,11 +1234,13 @@ impl BasaltContainer {
             experts,
             rsi_patch_tag,
             ple_mmap,
+            ple_ram,
             token_embd_mmap,
             vision,
             vision_tensors,
             vision_mmap,
             ple_prewarm_stop,
+            ple_ram_started: AtomicBool::new(false),
         })
     }
 
@@ -1281,6 +1258,162 @@ impl BasaltContainer {
 
     pub fn sections(&self) -> &BTreeMap<String, SectionEntry> {
         &self.sections
+    }
+
+    /// Release OS page cache for non-PLE weight sections (`experts`, `gguf`, `vision/mmproj`)
+    /// after uploading them to VRAM so the mmap'd `ple` table stays hot in host RAM.
+    /// Carefully preserves the exact byte range of the PLE table even when embedded inside `"gguf"`.
+    pub fn drop_weights_page_cache(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+            }
+            const POSIX_FADV_DONTNEED: i32 = 4;
+            let fd = self.file.as_raw_fd();
+            // Compute protected byte range for host-resident PLE table (aligned outward to 4 KiB).
+            let ple_range: Option<(u64, u64)> = self
+                .qwen4_geometry
+                .as_ref()
+                .and_then(|qg| qg.ple.as_ref())
+                .and_then(|p| {
+                    let bytes = p.total_rows.checked_mul(p.row_bytes as u64)?;
+                    let start = p.file_offset & !4095u64;
+                    let end = p.file_offset.checked_add(bytes)?.saturating_add(4095) & !4095u64;
+                    Some((start, end))
+                });
+            let fadvise_drop = |start: u64, end: u64| {
+                if end > start && (end - start) >= (1 << 20) {
+                    unsafe {
+                        let _ = posix_fadvise(
+                            fd,
+                            start as i64,
+                            (end - start) as i64,
+                            POSIX_FADV_DONTNEED,
+                        );
+                    }
+                }
+            };
+            for (name, sec) in &self.sections {
+                if name == "ple" || sec.bytes < (1 << 20) {
+                    continue;
+                }
+                let s0 = sec.offset;
+                let s1 = sec.offset.saturating_add(sec.bytes);
+                if let Some((p0, p1)) = ple_range {
+                    if s1 <= p0 || s0 >= p1 {
+                        fadvise_drop(s0, s1);
+                    } else {
+                        if s0 < p0 {
+                            fadvise_drop(s0, p0);
+                        }
+                        if s1 > p1 {
+                            fadvise_drop(p1, s1);
+                        }
+                    }
+                } else {
+                    fadvise_drop(s0, s1);
+                }
+            }
+        }
+    }
+
+    /// Asynchronously loads the offloaded Qwen4 PLE table into anonymous host RAM (`AnonRegion`)
+    /// so random per-step PLE gathers never suffer NVMe page faults or `kswapd` clean file-cache
+    /// eviction under high-order allocation pressure. Called once after GPU weights finish loading.
+    ///
+    /// Controlled by `BARBATOS_PLE_RAM`:
+    /// - `"0"` / `"false"`: disabled (stays on `ple_mmap`)
+    /// - `"1"` / `"true"`: forced on
+    /// - unset (default): auto-enabled on Linux when `MemAvailable >= ple_bytes + 12 GiB`
+    pub fn start_ple_ram_cache(&self) {
+        if self.ple_ram_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(ple_spec) = self.qwen4_geometry.as_ref().and_then(|qg| qg.ple.as_ref()) else {
+            return;
+        };
+        let Some(ple_bytes_u64) = ple_spec.total_rows.checked_mul(ple_spec.row_bytes as u64) else {
+            return;
+        };
+        let Ok(ple_bytes) = usize::try_from(ple_bytes_u64) else {
+            return;
+        };
+        let mode = std::env::var("BARBATOS_PLE_RAM").ok();
+        let enable = match mode.as_deref() {
+            Some("0") | Some("false") | Some("FALSE") => false,
+            Some("1") | Some("true") | Some("TRUE") => true,
+            _ => {
+                if cfg!(target_os = "linux") {
+                    const HEADROOM: u64 = 12 * 1024 * 1024 * 1024;
+                    linux_mem_available_bytes()
+                        .is_some_and(|avail| avail >= ple_bytes_u64.saturating_add(HEADROOM))
+                } else {
+                    false
+                }
+            }
+        };
+        if !enable {
+            return;
+        }
+        let Ok(file_clone) = self.file.try_clone() else {
+            return;
+        };
+        let ple_off = ple_spec.file_offset;
+        let stop = Arc::clone(&self.ple_prewarm_stop);
+        let ple_ram = Arc::clone(&self.ple_ram);
+        let _ = std::thread::Builder::new()
+            .name("barbatos-ple-ram".to_string())
+            .spawn(move || {
+                let t0 = std::time::Instant::now();
+                let Some(mut buf) = AnonRegion::alloc(ple_bytes) else {
+                    eprintln!("[ple-ram] AnonRegion::alloc({ple_bytes}) failed; staying on mmap");
+                    return;
+                };
+                let dst = buf.as_mut_slice();
+                const CHUNK: usize = 16 * 1024 * 1024;
+                let mut pos = 0usize;
+                while pos < ple_bytes {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let take = (ple_bytes - pos).min(CHUNK);
+                    let foff = ple_off + pos as u64;
+                    if let Err(e) = file_read_exact_at(&file_clone, &mut dst[pos..pos + take], foff) {
+                        eprintln!("[ple-ram] read failed at +{pos}: {e}; staying on mmap");
+                        return;
+                    }
+                    // Immediately drop the file's page-cache copy of this chunk so peak host RAM
+                    // stays strictly 1x ple_bytes (10.7 GiB), never 2x!
+                    #[cfg(target_os = "linux")]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        extern "C" {
+                            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+                        }
+                        const POSIX_FADV_DONTNEED: i32 = 4;
+                        unsafe {
+                            let _ = posix_fadvise(
+                                file_clone.as_raw_fd(),
+                                foff as i64,
+                                take as i64,
+                                POSIX_FADV_DONTNEED,
+                            );
+                        }
+                    }
+                    pos += take;
+                }
+                if !stop.load(Ordering::Relaxed) {
+                    let secs = t0.elapsed().as_secs_f64();
+                    let gib = ple_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let _ = ple_ram.set(buf);
+                    eprintln!(
+                        "[ple-ram] cached {gib:.2} GiB PLE table in anonymous RAM in {secs:.2}s ({:.2} GiB/s)",
+                        gib / secs.max(1e-6)
+                    );
+                }
+            });
     }
 
     pub fn tensor_count(&self) -> usize {
@@ -1631,7 +1764,11 @@ impl ModelPack for BasaltContainer {
                 dim
             );
         }
-        let mmap_bytes = self.ple_mmap.as_ref().map(|m| m.as_slice());
+        let mmap_bytes = self
+            .ple_ram
+            .get()
+            .map(|r| r.as_slice())
+            .or_else(|| self.ple_mmap.as_ref().map(|m| m.as_slice()));
         let decode_slice = |rids: &[u64], out_slice: &mut [f32]| -> Result<()> {
             let mut raw = [0u8; MAX_PLE_ROW_BYTES];
             for (i, &rid) in rids.iter().enumerate() {
