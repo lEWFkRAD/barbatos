@@ -416,6 +416,16 @@ impl Qwen4Executor {
                         idx_k_blk_cache: s.qsa_idx_k_blk[f_idx].as_ptr() as u64,
                         max_ctx: s.max_ctx as i32,
                         pad: 0,
+                        k_scl: s
+                            .qsa_k_scl
+                            .get(f_idx)
+                            .map(|b| b.as_ptr() as u64)
+                            .unwrap_or(0),
+                        v_scl: s
+                            .qsa_v_scl
+                            .get(f_idx)
+                            .map(|b| b.as_ptr() as u64)
+                            .unwrap_or(0),
                     });
                 }
             }
