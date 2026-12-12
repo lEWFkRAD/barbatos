@@ -1112,3 +1112,338 @@ fn cuda_qwen4_qsa_c18_longctx_bench() {
     unsafe { ffi::barbatos_set_qsa_split_k(32) };
 }
 
+
+#[test]
+fn cuda_qwen4_qsa_nvfp4_storage_and_attention_parity() {
+    if device_count().unwrap_or(0) <= 0 {
+        return;
+    }
+    init_device(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+
+    let n_head = 16usize;
+    let n_head_kv = 2usize;
+    let head_dim = 256usize;
+    let n_rot = 64usize;
+    let max_ctx = 1024usize;
+    let seq = 128usize;
+    let budget = 2048usize;
+    let q_dim = n_head * head_dim; // 4096
+    let q_proj_dim = q_dim * 2; // 8192
+    let kv_dim = n_head_kv * head_dim; // 512
+    let q8_row_bytes = (q_dim / 32) * 48;
+
+    let mut rng: u64 = 0xabcd_ef01_2345_6789;
+    let mut next_f = || -> f32 {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (((rng >> 40) as u32) as f32 / (1u32 << 24) as f32 - 0.5) * 1.2
+    };
+    let to_bytes =
+        |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+    let make_f32 = |h: &[f32]| -> DeviceBuf {
+        let mut d = DeviceBuf::alloc(h.len() * 4).unwrap();
+        d.copy_from_host_async(to_bytes(h), &stream).unwrap();
+        d
+    };
+
+    // Host inputs: one projection row per position.
+    let q_proj_h: Vec<f32> = (0..seq * q_proj_dim).map(|_| next_f()).collect();
+    let k_proj_h: Vec<f32> = (0..seq * kv_dim).map(|_| next_f()).collect();
+    // V rows get a per-row gain cycle so the cache sees varied dynamic range.
+    let v_proj_h: Vec<f32> = (0..seq * kv_dim)
+        .map(|i| {
+            let row = i / kv_dim;
+            let gain = 0.35 + 0.45 * ((row % 7) as f32);
+            next_f() * gain
+        })
+        .collect();
+    let q_norm_h: Vec<f32> = (0..head_dim).map(|_| 0.9 + 0.2 * next_f().abs()).collect();
+    let k_norm_h: Vec<f32> = (0..head_dim).map(|_| 0.9 + 0.2 * next_f().abs()).collect();
+    let idx_q_in_h: Vec<f32> = (0..512).map(|_| next_f()).collect();
+    let idx_k_in_h: Vec<f32> = (0..128).map(|_| next_f()).collect();
+    let idx_q_norm_h: Vec<f32> = (0..128).map(|_| 0.9 + 0.2 * next_f().abs()).collect();
+    let idx_k_norm_h: Vec<f32> = (0..128).map(|_| 0.9 + 0.2 * next_f().abs()).collect();
+    let pos_h: Vec<i32> = (0..seq as i32).collect();
+
+    let d_q_proj = make_f32(&q_proj_h);
+    let d_k_proj = make_f32(&k_proj_h);
+    let d_v_proj = make_f32(&v_proj_h);
+    let d_q_norm = make_f32(&q_norm_h);
+    let d_k_norm = make_f32(&k_norm_h);
+    let d_idx_q_in = make_f32(&idx_q_in_h);
+    let d_idx_k_in = make_f32(&idx_k_in_h);
+    let d_idx_q_norm = make_f32(&idx_q_norm_h);
+    let d_idx_k_norm = make_f32(&idx_k_norm_h);
+    let mut d_pos = DeviceBuf::alloc(seq * 4).unwrap();
+    d_pos
+        .copy_from_host_async(
+            unsafe { std::slice::from_raw_parts(pos_h.as_ptr() as *const u8, seq * 4) },
+            &stream,
+        )
+        .unwrap();
+
+    // FP8 caches.
+    let mut d_k8 = DeviceBuf::alloc(max_ctx * kv_dim).unwrap();
+    let mut d_v8 = DeviceBuf::alloc(max_ctx * kv_dim).unwrap();
+    let mut d_raw8 = DeviceBuf::alloc(32 * 128 * 4).unwrap();
+    let mut d_blk8 = DeviceBuf::alloc((max_ctx / 4) * 128).unwrap();
+    // NVFP4 caches: packed rows are head_dim/2 bytes per head, scales head_dim/16.
+    let mut d_k4 = DeviceBuf::alloc(max_ctx * kv_dim / 2).unwrap();
+    let mut d_v4 = DeviceBuf::alloc(max_ctx * kv_dim / 2).unwrap();
+    let mut d_kscl = DeviceBuf::alloc(max_ctx * n_head_kv * (head_dim / 16)).unwrap();
+    let mut d_vscl = DeviceBuf::alloc(max_ctx * n_head_kv * (head_dim / 16)).unwrap();
+    let mut d_raw4 = DeviceBuf::alloc(32 * 128 * 4).unwrap();
+    let mut d_blk4 = DeviceBuf::alloc((max_ctx / 4) * 128).unwrap();
+    d_k8.zero_async(&stream).unwrap();
+    d_v8.zero_async(&stream).unwrap();
+    d_k4.zero_async(&stream).unwrap();
+    d_v4.zero_async(&stream).unwrap();
+    d_kscl.zero_async(&stream).unwrap();
+    d_vscl.zero_async(&stream).unwrap();
+
+    let mut d_q_out = DeviceBuf::alloc(q_dim * 4).unwrap();
+    let mut d_gate = DeviceBuf::alloc(q_dim * 4).unwrap();
+    let mut d_q_out4 = DeviceBuf::alloc(q_dim * 4).unwrap();
+    let mut d_gate4 = DeviceBuf::alloc(q_dim * 4).unwrap();
+    let mut d_idx_q_out = DeviceBuf::alloc(512 * 4).unwrap();
+    let mut d_idx_q_out4 = DeviceBuf::alloc(512 * 4).unwrap();
+
+    // Commit seq rows into both caches with identical inputs.
+    for p in 0..seq {
+        let pos_dev = unsafe { (d_pos.as_ptr() as *const i32).add(p) };
+        check(unsafe {
+            ffi::barbatos_qwen4_qsa_prep_all_1row_f32(
+                (d_q_proj.as_ptr() as *const f32).add(p * q_proj_dim),
+                (d_k_proj.as_ptr() as *const f32).add(p * kv_dim),
+                (d_v_proj.as_ptr() as *const f32).add(p * kv_dim),
+                d_q_norm.as_ptr() as *const f32,
+                d_k_norm.as_ptr() as *const f32,
+                d_idx_q_in.as_ptr() as *const f32,
+                d_idx_k_in.as_ptr() as *const f32,
+                d_idx_q_norm.as_ptr() as *const f32,
+                d_idx_k_norm.as_ptr() as *const f32,
+                d_q_out.as_mut_ptr() as *mut f32,
+                d_gate.as_mut_ptr() as *mut f32,
+                d_k8.as_mut_ptr() as *mut u8,
+                d_v8.as_mut_ptr() as *mut u8,
+                d_idx_q_out.as_mut_ptr() as *mut f32,
+                d_raw8.as_mut_ptr() as *mut f32,
+                d_blk8.as_mut_ptr() as *mut u8,
+                0,
+                pos_dev,
+                max_ctx as i32,
+                n_head as i32,
+                n_head_kv as i32,
+                head_dim as i32,
+                n_rot as i32,
+                1_000_000.0,
+                1e-6,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        check(unsafe {
+            ffi::barbatos_qwen4_qsa_prep_all_1row_nvfp4_f32(
+                (d_q_proj.as_ptr() as *const f32).add(p * q_proj_dim),
+                (d_k_proj.as_ptr() as *const f32).add(p * kv_dim),
+                (d_v_proj.as_ptr() as *const f32).add(p * kv_dim),
+                d_q_norm.as_ptr() as *const f32,
+                d_k_norm.as_ptr() as *const f32,
+                d_idx_q_in.as_ptr() as *const f32,
+                d_idx_k_in.as_ptr() as *const f32,
+                d_idx_q_norm.as_ptr() as *const f32,
+                d_idx_k_norm.as_ptr() as *const f32,
+                d_q_out4.as_mut_ptr() as *mut f32,
+                d_gate4.as_mut_ptr() as *mut f32,
+                d_k4.as_mut_ptr() as *mut u8,
+                d_v4.as_mut_ptr() as *mut u8,
+                d_kscl.as_mut_ptr() as *mut u8,
+                d_vscl.as_mut_ptr() as *mut u8,
+                d_idx_q_out4.as_mut_ptr() as *mut f32,
+                d_raw4.as_mut_ptr() as *mut f32,
+                d_blk4.as_mut_ptr() as *mut u8,
+                0,
+                pos_dev,
+                max_ctx as i32,
+                n_head as i32,
+                n_head_kv as i32,
+                head_dim as i32,
+                n_rot as i32,
+                1_000_000.0,
+                1e-6,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+    }
+
+    // Decode attention at the final position. Both runs share the FP8 run's
+    // q/gate and indexer state so only the KV storage format differs.
+    let mut d_split = DeviceBuf::alloc(16 * 1536 * 1024).unwrap();
+    d_split.zero_async(&stream).unwrap();
+    let mut d_q8_a = DeviceBuf::alloc(q8_row_bytes).unwrap();
+    let mut d_q8_b = DeviceBuf::alloc(q8_row_bytes).unwrap();
+    let pos_last = unsafe { (d_pos.as_ptr() as *const i32).add(seq - 1) };
+    check(unsafe {
+        ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_1row_f32(
+            d_q_out.as_ptr() as *const f32,
+            d_gate.as_ptr() as *const f32,
+            d_k8.as_ptr() as *const u8,
+            d_v8.as_ptr() as *const u8,
+            d_idx_q_out.as_ptr() as *const f32,
+            d_blk8.as_ptr() as *const u8,
+            d_q8_a.as_mut_ptr() as *mut std::ffi::c_void,
+            d_split.as_mut_ptr(),
+            0,
+            pos_last,
+            n_head as i32,
+            n_head_kv as i32,
+            budget as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    check(unsafe {
+        ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_1row_nvfp4_f32(
+            d_q_out.as_ptr() as *const f32,
+            d_gate.as_ptr() as *const f32,
+            d_k4.as_ptr() as *const u8,
+            d_v4.as_ptr() as *const u8,
+            d_kscl.as_ptr() as *const u8,
+            d_vscl.as_ptr() as *const u8,
+            d_idx_q_out.as_ptr() as *const f32,
+            d_blk8.as_ptr() as *const u8,
+            d_q8_b.as_mut_ptr() as *mut std::ffi::c_void,
+            d_split.as_mut_ptr(),
+            0,
+            pos_last,
+            n_head as i32,
+            n_head_kv as i32,
+            budget as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+
+    // Read everything back.
+    let mut h_k8 = vec![0u8; max_ctx * kv_dim];
+    let mut h_v8 = vec![0u8; max_ctx * kv_dim];
+    let mut h_k4 = vec![0u8; max_ctx * kv_dim / 2];
+    let mut h_v4 = vec![0u8; max_ctx * kv_dim / 2];
+    let mut h_ks = vec![0u8; max_ctx * n_head_kv * (head_dim / 16)];
+    let mut h_vs = vec![0u8; max_ctx * n_head_kv * (head_dim / 16)];
+    let mut h_q8a = vec![0u8; q8_row_bytes];
+    let mut h_q8b = vec![0u8; q8_row_bytes];
+    d_k8.copy_to_host_async(&mut h_k8, &stream).unwrap();
+    d_v8.copy_to_host_async(&mut h_v8, &stream).unwrap();
+    d_k4.copy_to_host_async(&mut h_k4, &stream).unwrap();
+    d_v4.copy_to_host_async(&mut h_v4, &stream).unwrap();
+    d_kscl.copy_to_host_async(&mut h_ks, &stream).unwrap();
+    d_vscl.copy_to_host_async(&mut h_vs, &stream).unwrap();
+    d_q8_a.copy_to_host_async(&mut h_q8a, &stream).unwrap();
+    d_q8_b.copy_to_host_async(&mut h_q8b, &stream).unwrap();
+    stream.sync().unwrap();
+
+    fn e4m3(b: u8) -> f32 {
+        let sign = if b & 0x80 != 0 { -1.0f32 } else { 1.0 };
+        let exp = ((b >> 3) & 0xF) as i32;
+        let man = (b & 0x7) as f32;
+        if exp == 0 {
+            sign * (man / 8.0) * (1.0f32 / 64.0)
+        } else if exp == 15 && man == 7.0 {
+            f32::NAN
+        } else {
+            sign * (1.0 + man / 8.0) * 2f32.powi(exp - 7)
+        }
+    }
+    fn e2m1(code: u8) -> f32 {
+        let mag = match code & 7 {
+            0 => 0.0,
+            1 => 0.5,
+            2 => 1.0,
+            3 => 1.5,
+            4 => 2.0,
+            5 => 3.0,
+            6 => 4.0,
+            _ => 6.0,
+        };
+        if code & 8 != 0 {
+            -mag
+        } else {
+            mag
+        }
+    }
+    // Storage error: NVFP4 decode vs FP8 decode of the same committed rows.
+    let (mut k_max, mut k_sq, mut v_max, mut v_sq, mut v8_true_sq, mut v4_true_sq) =
+        (0.0f32, 0.0f64, 0.0f32, 0.0f64, 0.0f64, 0.0f64);
+    let (mut k_ref_max, mut v_ref_max) = (0.0f32, 0.0f32);
+    let mut n = 0usize;
+    for pos in 0..seq {
+        for hk in 0..n_head_kv {
+            let row = pos * n_head_kv + hk;
+            for d in 0..head_dim {
+                let f8k = e4m3(h_k8[row * head_dim + d]);
+                let f8v = e4m3(h_v8[row * head_dim + d]);
+                let byte = h_k4[row * (head_dim / 2) + (d >> 1)];
+                let nib = if d & 1 == 0 { byte & 0xF } else { byte >> 4 };
+                let scl_k = e4m3(h_ks[row * (head_dim / 16) + (d >> 4)]);
+                let f4k = e2m1(nib) * scl_k;
+                let bytev = h_v4[row * (head_dim / 2) + (d >> 1)];
+                let nibv = if d & 1 == 0 { bytev & 0xF } else { bytev >> 4 };
+                let scl_v = e4m3(h_vs[row * (head_dim / 16) + (d >> 4)]);
+                let f4v = e2m1(nibv) * scl_v;
+                k_ref_max = k_ref_max.max(f8k.abs());
+                v_ref_max = v_ref_max.max(f8v.abs());
+                k_max = k_max.max((f4k - f8k).abs());
+                v_max = v_max.max((f4v - f8v).abs());
+                k_sq += ((f4k - f8k) as f64).powi(2);
+                v_sq += ((f4v - f8v) as f64).powi(2);
+                let true_v = v_proj_h[pos * kv_dim + hk * head_dim + d];
+                v8_true_sq += ((f8v - true_v) as f64).powi(2);
+                v4_true_sq += ((f4v - true_v) as f64).powi(2);
+                n += 1;
+            }
+        }
+    }
+    let nf = n as f64;
+    let k_rms = (k_sq / nf).sqrt() as f32;
+    let v_rms = (v_sq / nf).sqrt() as f32;
+    let v8_true_rms = (v8_true_sq / nf).sqrt() as f32;
+    let v4_true_rms = (v4_true_sq / nf).sqrt() as f32;
+
+    // Attention output error (dequantized Q8 blocks, same scheme as the
+    // batch parity test).
+    let (mut a_max, mut a_sq, mut a_ref_max) = (0.0f32, 0.0f64, 0.0f32);
+    let mut na = 0usize;
+    for blk in 0..(q_dim / 32) {
+        let off = blk * 48;
+        let da = f32::from_le_bytes(h_q8a[off + 32..off + 36].try_into().unwrap());
+        let db = f32::from_le_bytes(h_q8b[off + 32..off + 36].try_into().unwrap());
+        for j in 0..32 {
+            let va = (h_q8a[off + j] as i8) as f32 * da;
+            let vb = (h_q8b[off + j] as i8) as f32 * db;
+            a_ref_max = a_ref_max.max(va.abs());
+            a_max = a_max.max((va - vb).abs());
+            a_sq += ((va - vb) as f64).powi(2);
+            na += 1;
+        }
+    }
+    let a_rms = (a_sq / na as f64).sqrt() as f32;
+    eprintln!(
+        "NVFP4 parity: K store max={k_max:.5} rms={k_rms:.5} (refmax {k_ref_max:.3}) | \
+         V store max={v_max:.5} rms={v_rms:.5} (refmax {v_ref_max:.3}) | \
+         V vs true: fp8 rms={v8_true_rms:.5} nvfp4 rms={v4_true_rms:.5} | \
+         attn out max={a_max:.5} rms={a_rms:.5} (refmax {a_ref_max:.3})"
+    );
+    assert!(k_ref_max > 0.1 && v_ref_max > 0.1, "caches look empty");
+    assert!(
+        k_max < 0.30 * k_ref_max && v_max < 0.30 * v_ref_max,
+        "NVFP4 storage error too large: K {k_max} V {v_max}"
+    );
+    assert!(
+        a_max < 0.10 * a_ref_max.max(1.0),
+        "NVFP4 attention drift too large: {a_max} vs refmax {a_ref_max}"
+    );
+}
