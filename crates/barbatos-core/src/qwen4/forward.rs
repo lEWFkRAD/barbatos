@@ -302,28 +302,51 @@ impl Qwen4Executor {
                     st,
                 )
             })?;
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                    up_q8.as_ptr(),
-                    scratch.q8_act.as_ptr(),
-                    scratch.hc_up.as_mut_ptr() as *mut f32,
-                    rows,
-                    hc_dim,
-                    lr,
-                    st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_qwen4_hc_mix_f32(
-                    scratch.h_norm.as_ptr() as *const f32,
-                    scratch.hc_up.as_ptr() as *const f32,
-                    scratch.branch_in.as_mut_ptr() as *mut f32,
-                    rows,
-                    h_dim,
-                    hc_c,
-                    st,
-                )
-            })?;
+            let used_fused_up_mix = if cfg!(not(target_os = "macos"))
+                && rows >= 32
+                && hc_c == 4
+                && (lr & 127) == 0
+            {
+                check(unsafe {
+                    ffi::barbatos_qwen4_hc_up_q8_mix_preq_f32(
+                        up_q8.as_ptr(),
+                        scratch.q8_act.as_ptr(),
+                        scratch.h_norm.as_ptr() as *const f32,
+                        scratch.branch_in.as_mut_ptr() as *mut f32,
+                        rows,
+                        h_dim,
+                        lr,
+                        st,
+                    )
+                })?;
+                true
+            } else {
+                false
+            };
+            if !used_fused_up_mix {
+                check(unsafe {
+                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                        up_q8.as_ptr(),
+                        scratch.q8_act.as_ptr(),
+                        scratch.hc_up.as_mut_ptr() as *mut f32,
+                        rows,
+                        hc_dim,
+                        lr,
+                        st,
+                    )
+                })?;
+                check(unsafe {
+                    ffi::barbatos_qwen4_hc_mix_f32(
+                        scratch.h_norm.as_ptr() as *const f32,
+                        scratch.hc_up.as_ptr() as *const f32,
+                        scratch.branch_in.as_mut_ptr() as *mut f32,
+                        rows,
+                        h_dim,
+                        hc_c,
+                        st,
+                    )
+                })?;
+            }
             if compute_inject {
                 if let Some(ref inj_w) = hc.inject {
                     check(unsafe {

@@ -417,6 +417,12 @@ int32_t barbatos_qwen4_hc_up_q8_mix_q8_multi_f32(
     );
 }
 
+int32_t barbatos_qwen4_hc_up_q8_mix_preq_f32(
+    const void*, const void*, const float*, float*, int32_t, int32_t, int32_t, void*
+) {
+    return set_error(-1, "qwen4_hc_up_q8_mix_preq_f32: CUDA-only fused prefill kernel");
+}
+
 int32_t barbatos_qwen4_loop_exit_blend_f32(
     const float* h_pass0,
     float* h_pass1_inout,

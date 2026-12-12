@@ -841,5 +841,15 @@ extern "C" {
         lowrank: i32,
         stream: *mut c_void,
     ) -> i32;
+    pub fn barbatos_qwen4_hc_up_q8_mix_preq_f32(
+        up_q8_soa: *const c_void,
+        z_q8_1: *const c_void,
+        h_norm: *const f32,
+        mixed_out: *mut f32,
+        rows: i32,
+        h_dim: i32,
+        lowrank: i32,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn barbatos_set_qsa_split_k(split_k: i32);
 }
