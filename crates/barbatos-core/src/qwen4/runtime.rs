@@ -584,6 +584,12 @@ impl Qwen4PeerRuntime {
         };
 
         let slot = self.slots[chosen_idx].lock();
+        if slot.kv_quant == KvQuant::Nvfp4 {
+            anyhow::bail!(
+                "BQKV1 dump is FP8-only; slot {chosen_idx} uses NVFP4 KV \
+                 (packed layout would be mislabeled as FP8)"
+            );
+        }
         let total_pos = slot.pos;
         if total_pos == 0 {
             anyhow::bail!("slot {chosen_idx} has pos=0 (empty KV cache)");
