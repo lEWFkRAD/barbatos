@@ -877,8 +877,8 @@ __device__ __forceinline__ void mma_q8_0_soa_kslice_vec128(
         const size_t k_byte = (size_t)(b_start + pair_idx * 2) * 32;
         const uint32_t sm0 = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_a[stage][grp][c4_swiz * 4]));
         const uint32_t sm1 = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_a[stage][grp + 8][c4_swiz * 4]));
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sm0), "l"(g_row0 + k_byte), "r"(src_b0));
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sm1), "l"(g_row1 + k_byte), "r"(src_b1));
+        asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16, %2;\n" :: "r"(sm0), "l"(g_row0 + k_byte), "r"(src_b0));
+        asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16, %2;\n" :: "r"(sm1), "l"(g_row1 + k_byte), "r"(src_b1));
         asm volatile("cp.async.commit_group;\n");
     };
 
@@ -1388,7 +1388,10 @@ __global__ void __launch_bounds__(SPLIT_K * 32) q8_0_soa_gemm_q6_preq_mma_kernel
     int32_t rows,
     int32_t in_dim
 ) {
-    __shared__ float sm_out[SPLIT_K][N_TILES][16][8];
+    __shared__ union {
+        alignas(16) int32_t sm_a[SPLIT_K][3][16][16];
+        float sm_out[SPLIT_K][N_TILES][16][8];
+    } sm;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int tile = blockIdx.x;
@@ -1413,10 +1416,17 @@ __global__ void __launch_bounds__(SPLIT_K * 32) q8_0_soa_gemm_q6_preq_mma_kernel
     const uint16_t* ds_base = reinterpret_cast<const uint16_t*>(w_base + (size_t)d_cur * in_dim);
 
     float acc[N_TILES][4];
-    mma_q8_0_soa_kslice<N_TILES>(
-        qs_base, ds_base, x_q8_1, m0, d_cur, r0, rows, in_dim, n_blocks, b_start, b_end, lane, acc
-    );
-    mma_splitk_merge_store<N_TILES, SPLIT_K>(acc, sm_out, dst_base, m0, d_cur, r0, rows, warp, lane);
+    if (((b_end - b_start) & 1) == 0 && (b_start & 1) == 0 && (n_blocks & 3) == 0 && b_end > b_start) {
+        mma_q8_0_soa_kslice_vec128<N_TILES>(
+            qs_base, ds_base, x_q8_1, sm.sm_a[warp], m0, d_cur, r0, rows, in_dim, n_blocks, b_start, b_end, lane, acc
+        );
+        __syncthreads();
+    } else {
+        mma_q8_0_soa_kslice<N_TILES>(
+            qs_base, ds_base, x_q8_1, m0, d_cur, r0, rows, in_dim, n_blocks, b_start, b_end, lane, acc
+        );
+    }
+    mma_splitk_merge_store<N_TILES, SPLIT_K>(acc, sm.sm_out, dst_base, m0, d_cur, r0, rows, warp, lane);
 }
 
 // High-bandwidth 4-warp 128-bit cp.async INT8 TC Q6 GEMM (ZERO __syncthreads(), 16 rows/warp -> 64 rows/CTA)!
@@ -3442,11 +3452,13 @@ int32_t barbatos_q8_0_soa_gemm_preq_f32(
                 return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_nosmem_kernel<3>, grid, dim3(128), 0, stream,
                     (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
             }
-            dim3 grid(n_tiles, 1);
             if (n_tiles < 200) {
-                return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_kernel<3, 4>, grid, dim3(128), 0, stream,
+                // Split 8-row tiles across blockIdx.y (e.g. out_proj 128x3=384 CTAs on 188 SMs, L2 weight reuse!)
+                dim3 grid(n_tiles, (rows + 7) / 8);
+                return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_kernel<1, 4>, grid, dim3(128), 0, stream,
                     (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
             } else {
+                dim3 grid(n_tiles, 1);
                 return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_kernel<3, 2>, grid, dim3(64), 0, stream,
                     (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
             }
@@ -3457,11 +3469,12 @@ int32_t barbatos_q8_0_soa_gemm_preq_f32(
                 return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_nosmem_kernel<2>, grid, dim3(128), 0, stream,
                     (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
             }
-            dim3 grid(n_tiles, (rows + 15) / 16);
             if (n_tiles < 200) {
-                return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_kernel<2, 4>, grid, dim3(128), 0, stream,
+                dim3 grid(n_tiles, (rows + 7) / 8);
+                return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_kernel<1, 4>, grid, dim3(128), 0, stream,
                     (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
             } else {
+                dim3 grid(n_tiles, (rows + 15) / 16);
                 return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_kernel<2, 2>, grid, dim3(64), 0, stream,
                     (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
             }
@@ -3581,8 +3594,9 @@ int32_t barbatos_q8_0_soa_gemm_q6_preq_f32(
         const int32_t total_t = t0 + t1 + t2 + t3 + t4 + t5;
         if (rows >= 17 && rows <= 24) {
             if (total_t >= 200) {
-                dim3 grid((total_t + 3) / 4, 1);
-                return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_mma_vec128_kernel<3>, grid, dim3(128), 0, stream,
+                // 772 CTAs x 2 warps (SPLIT_K=2 vec128) eliminates the 193-CTA (188+5) tail wave on Blackwell!
+                dim3 grid(total_t, 1);
+                return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_mma_kernel<3, 2>, grid, dim3(64), 0, stream,
                     (const uint8_t*)w0, out0, d0, t0, (const uint8_t*)w1, out1, d1, t1,
                     (const uint8_t*)w2, out2, d2, t2, (const uint8_t*)w3, out3, d3, t3,
                     (const uint8_t*)w4, out4, d4, t4, (const uint8_t*)w5, out5, d5, t5,
@@ -3597,8 +3611,8 @@ int32_t barbatos_q8_0_soa_gemm_q6_preq_f32(
         }
         if (rows >= 9) {
             if (rows <= 16 && total_t >= 200) {
-                dim3 grid((total_t + 3) / 4, 1);
-                return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_mma_vec128_kernel<2>, grid, dim3(128), 0, stream,
+                dim3 grid(total_t, 1);
+                return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_mma_kernel<2, 2>, grid, dim3(64), 0, stream,
                     (const uint8_t*)w0, out0, d0, t0, (const uint8_t*)w1, out1, d1, t1,
                     (const uint8_t*)w2, out2, d2, t2, (const uint8_t*)w3, out3, d3, t3,
                     (const uint8_t*)w4, out4, d4, t4, (const uint8_t*)w5, out5, d5, t5,

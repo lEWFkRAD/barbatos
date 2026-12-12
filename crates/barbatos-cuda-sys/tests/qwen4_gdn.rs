@@ -1898,9 +1898,184 @@ fn cuda_qwen4_c18_component_bench() {
         let rt_ms = us_rt * 40.0 / 1000.0;
         let lm_ms = us_lm / 1000.0;
         eprintln!(
-            "COMP r={rows:2} | HC={hc_ms:4.2}ms | GDN_P={gdn_p_ms:4.2}ms | GDN_R={gdn_r_ms:4.2}ms ({us_gdnr:5.1}us) | SHEXP={sh_ms:4.2}ms | ROUTER={rt_ms:4.2}ms ({us_rt:4.1}us) | LM={lm_ms:4.2}ms"
+            "COMP r={rows:2} | HC={hc_ms:4.2}ms (inj={us_inj:4.1} dn={us_hcd:4.1} up={us_hcu:4.1}) | GDN_P={gdn_p_ms:4.2}ms (q6={us_q6:4.1} op={us_ssmo:4.1}) | GDN_R={gdn_r_ms:4.2}ms ({us_gdnr:5.1}us) | SHEXP={sh_ms:4.2}ms | ROUTER={rt_ms:4.2}ms ({us_rt:4.1}us) | LM={lm_ms:4.2}ms"
         );
     }
+}
+
+#[test]
+fn cuda_qwen4_hc_c18_mma_parity() {
+    if device_count().unwrap_or(0) <= 0 {
+        return;
+    }
+    init_device(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+
+    const ROWS: usize = 18;
+    const H_DIM: usize = 2048;
+    const HC_COUNT: usize = 4;
+    const HC_DIM: usize = H_DIM * HC_COUNT; // 8192
+    const LOWRANK: usize = 256;
+
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_f = || -> f32 {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (((rng >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 0.8
+    };
+    let f32_to_bf16 = |x: f32| -> u16 { (x.to_bits() >> 16) as u16 };
+    let to_bytes_f32 = |v: &[f32]| -> &[u8] {
+        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+    };
+
+    // Build synthetic Q8_0 SoA down [256, 8192] & up [8192, 256], plus BF16 inject [4, 8192]
+    let build_q8_soa = |out_d: usize, in_d: usize, seed: u64| -> Vec<u8> {
+        let nb = in_d / 32;
+        let mut buf = vec![0u8; out_d * in_d + out_d * nb * 2];
+        let mut st = seed;
+        for i in 0..(out_d * in_d) {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+            buf[i] = (((st >> 56) as i8) / 3) as u8;
+        }
+        let d_off = out_d * in_d;
+        let scales: [u16; 4] = [0x2400, 0x2600, 0x2800, 0x2A00]; // small positive FP16 scales
+        for i in 0..(out_d * nb) {
+            let sc = scales[i & 3].to_le_bytes();
+            buf[d_off + i * 2] = sc[0];
+            buf[d_off + i * 2 + 1] = sc[1];
+        }
+        buf
+    };
+
+    let h_down_w = build_q8_soa(LOWRANK, HC_DIM, 0x1111);
+    let h_up_w = build_q8_soa(HC_DIM, LOWRANK, 0x2222);
+    let h_inj_w: Vec<u16> = (0..HC_COUNT * HC_DIM).map(|_| f32_to_bf16(next_f() * 0.1)).collect();
+    let h_norm: Vec<f32> = (0..ROWS * HC_DIM).map(|_| next_f()).collect();
+
+    let mut d_down_w = DeviceBuf::alloc(h_down_w.len()).unwrap();
+    let mut d_up_w = DeviceBuf::alloc(h_up_w.len()).unwrap();
+    let mut d_inj_w = DeviceBuf::alloc(h_inj_w.len() * 2).unwrap();
+    let mut d_h_norm = DeviceBuf::alloc(h_norm.len() * 4).unwrap();
+    let mut d_h_q8 = DeviceBuf::alloc(ROWS * (HC_DIM / 32) * 48).unwrap();
+    d_down_w.copy_from_host_async(&h_down_w, &stream).unwrap();
+    d_up_w.copy_from_host_async(&h_up_w, &stream).unwrap();
+    d_inj_w
+        .copy_from_host_async(
+            unsafe { std::slice::from_raw_parts(h_inj_w.as_ptr() as *const u8, h_inj_w.len() * 2) },
+            &stream,
+        )
+        .unwrap();
+    d_h_norm.copy_from_host_async(to_bytes_f32(&h_norm), &stream).unwrap();
+    check(unsafe {
+        ffi::barbatos_quantize_q8_1_f32(
+            d_h_norm.as_ptr() as *const f32,
+            d_h_q8.as_mut_ptr(),
+            ROWS as i32,
+            HC_DIM as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+
+    let mut d_z_bat = DeviceBuf::alloc(ROWS * LOWRANK * 4).unwrap();
+    let mut d_inj_bat = DeviceBuf::alloc(ROWS * HC_COUNT * 4).unwrap();
+    let mut d_mix_bat = DeviceBuf::alloc(ROWS * H_DIM * 4).unwrap();
+    let mut d_q8_bat = DeviceBuf::alloc(ROWS * (H_DIM / 32) * 48).unwrap();
+
+    let mut d_z_ref = DeviceBuf::alloc(ROWS * LOWRANK * 4).unwrap();
+    let mut d_inj_ref = DeviceBuf::alloc(ROWS * HC_COUNT * 4).unwrap();
+    let mut d_mix_ref = DeviceBuf::alloc(ROWS * H_DIM * 4).unwrap();
+    let mut d_q8_ref = DeviceBuf::alloc(ROWS * (H_DIM / 32) * 48).unwrap();
+
+    // Batched rows=18 (hits MMA HC_down + MMA HC_up including partial tail tile nr=2!)
+    check(unsafe {
+        ffi::barbatos_qwen4_hc_down_q8_silu_inject_multi_f32(
+            d_down_w.as_ptr(),
+            d_inj_w.as_ptr() as *const u16,
+            d_h_q8.as_ptr(),
+            d_h_norm.as_ptr() as *const f32,
+            d_z_bat.as_mut_ptr() as *mut f32,
+            d_inj_bat.as_mut_ptr() as *mut f32,
+            ROWS as i32,
+            LOWRANK as i32,
+            HC_DIM as i32,
+            HC_COUNT as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    check(unsafe {
+        ffi::barbatos_qwen4_hc_up_q8_mix_q8_multi_f32(
+            d_up_w.as_ptr(),
+            d_z_bat.as_ptr() as *const f32,
+            d_h_norm.as_ptr() as *const f32,
+            d_mix_bat.as_mut_ptr() as *mut f32,
+            d_q8_bat.as_mut_ptr(),
+            ROWS as i32,
+            H_DIM as i32,
+            LOWRANK as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+
+    // Serial rows=1 reference for every row 0..17
+    for r in 0..ROWS {
+        unsafe {
+            check(ffi::barbatos_qwen4_hc_down_q8_silu_inject_multi_f32(
+                d_down_w.as_ptr(),
+                d_inj_w.as_ptr() as *const u16,
+                (d_h_q8.as_ptr() as *const u8).add(r * (HC_DIM / 32) * 48) as *const std::ffi::c_void,
+                (d_h_norm.as_ptr() as *const f32).add(r * HC_DIM),
+                (d_z_ref.as_mut_ptr() as *mut f32).add(r * LOWRANK),
+                (d_inj_ref.as_mut_ptr() as *mut f32).add(r * HC_COUNT),
+                1,
+                LOWRANK as i32,
+                HC_DIM as i32,
+                HC_COUNT as i32,
+                stream.raw(),
+            ))
+            .unwrap();
+            check(ffi::barbatos_qwen4_hc_up_q8_mix_q8_multi_f32(
+                d_up_w.as_ptr(),
+                (d_z_ref.as_ptr() as *const f32).add(r * LOWRANK),
+                (d_h_norm.as_ptr() as *const f32).add(r * HC_DIM),
+                (d_mix_ref.as_mut_ptr() as *mut f32).add(r * H_DIM),
+                (d_q8_ref.as_mut_ptr() as *mut u8).add(r * (H_DIM / 32) * 48) as *mut std::ffi::c_void,
+                1,
+                H_DIM as i32,
+                LOWRANK as i32,
+                stream.raw(),
+            ))
+            .unwrap();
+        }
+    }
+
+    let read_f32 = |buf: &DeviceBuf, n: usize| -> Vec<f32> {
+        let mut h = vec![0.0f32; n];
+        buf.copy_to_host_async(
+            unsafe { std::slice::from_raw_parts_mut(h.as_mut_ptr() as *mut u8, n * 4) },
+            &stream,
+        )
+        .unwrap();
+        stream.sync().unwrap();
+        h
+    };
+    let z_b = read_f32(&d_z_bat, ROWS * LOWRANK);
+    let z_r = read_f32(&d_z_ref, ROWS * LOWRANK);
+    let i_b = read_f32(&d_inj_bat, ROWS * HC_COUNT);
+    let i_r = read_f32(&d_inj_ref, ROWS * HC_COUNT);
+    let m_b = read_f32(&d_mix_bat, ROWS * H_DIM);
+    let m_r = read_f32(&d_mix_ref, ROWS * H_DIM);
+
+    let max_z = z_b.iter().zip(&z_r).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let max_i = i_b.iter().zip(&i_r).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let max_m = m_b.iter().zip(&m_r).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    eprintln!("PARITY HC C18 MMA (rows=18): max_z={max_z:.7} max_inj={max_i:.7} max_mix={max_m:.7}");
+    assert!(max_z < 1e-4, "HC down C18 MMA parity failed: max_z={max_z}");
+    assert!(max_i < 1e-4, "HC inject C18 MMA parity failed: max_inj={max_i}");
+    assert!(max_m < 1e-4, "HC up C18 MMA parity failed: max_mix={max_m}");
 }
 
 
@@ -2238,6 +2413,91 @@ fn cuda_sample_topkp_and_batch_gdn_parity() {
         .fold(0.0f32, f32::max);
     assert!(max_err < 1e-5, "batch GDN max_err={max_err}");
     eprintln!("PARITY sample_topkp + batch_gdn (B=4): max_err={max_err:.8}");
+
+    // Also verify fused barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_f32 vs unfused 2-kernel path!
+    let z_host: Vec<f32> = (0..batch * nv * hd)
+        .map(|i| (((i * 19 + 7) % 41) as f32 - 20.0) * 0.1)
+        .collect();
+    let nw_host: Vec<f32> = (0..hd).map(|i| 0.7 + 0.01 * ((i % 17) as f32)).collect();
+    let mut d_z = DeviceBuf::alloc(z_host.len() * 4).unwrap();
+    let mut d_nw = DeviceBuf::alloc(nw_host.len() * 4).unwrap();
+    d_z.copy_from_host_async(f32_as_bytes(&z_host), &stream).unwrap();
+    d_nw.copy_from_host_async(f32_as_bytes(&nw_host), &stream).unwrap();
+    let q8_bytes = batch * nv * 4 * 48;
+    let mut d_q8_ref = DeviceBuf::alloc(q8_bytes).unwrap();
+    let mut d_q8_fused = DeviceBuf::alloc(q8_bytes).unwrap();
+    // Both ssm_batch and ssm_ref currently hold identical post-step-1 states -> step 2 on both!
+    check(unsafe {
+        ffi::barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_f32(
+            d_silu_b.as_ptr() as *const f32,
+            d_alpha.as_ptr() as *const f32,
+            d_beta.as_ptr() as *const f32,
+            d_a.as_ptr() as *const f32,
+            d_dt.as_ptr() as *const f32,
+            d_ssm_ptrs.as_ptr() as *const u64,
+            d_z.as_ptr() as *const f32,
+            d_nw.as_ptr() as *const f32,
+            d_q8_fused.as_mut_ptr(),
+            1e-6,
+            batch as i32,
+            nk as i32,
+            nv as i32,
+            hd as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    for b in 0..batch {
+        check(unsafe {
+            ffi::barbatos_qwen4_gdn_recurrence_f32(
+                (d_silu_r.as_ptr() as *const f32).add(b * cdim),
+                (d_alpha.as_ptr() as *const f32).add(b * nv),
+                (d_beta.as_ptr() as *const f32).add(b * nv),
+                d_a.as_ptr() as *const f32,
+                d_dt.as_ptr() as *const f32,
+                ssm_ref[b].as_mut_ptr() as *mut f32,
+                (d_out_r.as_mut_ptr() as *mut f32).add(b * nv * hd),
+                1,
+                nk as i32,
+                nv as i32,
+                hd as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+    }
+    check(unsafe {
+        ffi::barbatos_qwen4_gdn_norm_gate_q8_1row_f32(
+            d_out_r.as_ptr() as *const f32,
+            d_z.as_ptr() as *const f32,
+            d_nw.as_ptr() as *const f32,
+            d_q8_ref.as_mut_ptr(),
+            (batch * nv) as i32,
+            1e-6,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    let mut h_q8_ref = vec![0u8; q8_bytes];
+    let mut h_q8_fused = vec![0u8; q8_bytes];
+    d_q8_ref.copy_to_host_async(&mut h_q8_ref, &stream).unwrap();
+    d_q8_fused.copy_to_host_async(&mut h_q8_fused, &stream).unwrap();
+    stream.sync().unwrap();
+    let mut max_q_diff = 0i32;
+    let mut max_d_diff = 0.0f32;
+    for blk in 0..(batch * nv * 4) {
+        let off = blk * 48;
+        let dr = f32::from_le_bytes(h_q8_ref[off + 32..off + 36].try_into().unwrap());
+        let df = f32::from_le_bytes(h_q8_fused[off + 32..off + 36].try_into().unwrap());
+        max_d_diff = max_d_diff.max((dr - df).abs());
+        for j in 0..32 {
+            let qr = h_q8_ref[off + j] as i8 as i32;
+            let qf = h_q8_fused[off + j] as i8 as i32;
+            max_q_diff = max_q_diff.max((qr - qf).abs());
+        }
+    }
+    assert!(max_d_diff < 1e-6 && max_q_diff <= 1, "fused GDN norm_gate_q8 mismatch: d={max_d_diff} q={max_q_diff}");
+    eprintln!("PARITY fused batch_gdn_norm_gate_q8 (B=4): max_d_diff={max_d_diff:.8} max_q_diff={max_q_diff}");
 }
 
 

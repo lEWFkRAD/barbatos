@@ -397,17 +397,22 @@ __global__ void __launch_bounds__(256) qwen4_gdn_conv_commit_batch_all_kernel(
 
 // Batched 1-token-per-slot Gated DeltaNet recurrence across `batch` independent Qwen4 slots!
 // Grid: (num_v_heads, 4, batch) = 512 CTAs at B=4 (100% SM saturation!), Block: 128
-// Vectorized float4 (LDG.128/STG.128) Batched GDN Recurrence:
+// Vectorized float4 (LDG.128/STG.128) Batched GDN Recurrence (+ optional fused RMSNorm + Sigmoid-Gate + Q8_1 quant):
 // Grid: (num_v_heads, 1, batch), Block: 256 (8 warps x 16 k-rows, 32 lanes x float4 = full 128 v-row!).
-// 4x fewer CTAs (zero duplicate q/k L2 norm work), 128-bit coalesced state R+W, ZERO register spill!
-__global__ void __launch_bounds__(256, 3) qwen4_gdn_recurrence_128_batch_kernel(
+// Full `#pragma unroll` + `__launch_bounds__(256, 2)` keeps `col[16]` 100% in registers (STACK: 0!).
+template <bool FUSE_NORM_GATE_Q8>
+__global__ void __launch_bounds__(256, 2) qwen4_gdn_recurrence_128_batch_kernel(
     const float* __restrict__ qkv_silu,    // [batch, conv_dim]
     const float* __restrict__ alpha,       // [batch, num_v_heads]
     const float* __restrict__ beta_raw,    // [batch, num_v_heads]
     const float* __restrict__ ssm_a,       // [num_v_heads]
     const float* __restrict__ dt_bias,     // [num_v_heads]
     const uint64_t* __restrict__ ssm_ptrs, // [batch] -> float[num_v_heads, 128, 128]
-    float* __restrict__ out,               // [batch, num_v_heads * 128]
+    float* __restrict__ out,               // [batch, num_v_heads * 128] (unused when FUSE_NORM_GATE_Q8)
+    const float* __restrict__ z_gate,      // [batch, num_v_heads * 128] (used when FUSE_NORM_GATE_Q8)
+    const float* __restrict__ norm_w,      // [128] (used when FUSE_NORM_GATE_Q8)
+    GdnSmemQ8_1* __restrict__ out_q8,      // [batch * num_v_heads * 4] (used when FUSE_NORM_GATE_Q8)
+    float rms_eps,
     int32_t batch,
     int32_t num_k_heads,
     int32_t num_v_heads
@@ -440,7 +445,7 @@ __global__ void __launch_bounds__(256, 3) qwen4_gdn_recurrence_128_batch_kernel(
     barbatos_pdl_wait();
     float4* st_head = reinterpret_cast<float4*>(reinterpret_cast<float*>(ssm_ptrs[b]) + (size_t)hv * 128 * 128);
     float4 col[16];
-#pragma unroll 4
+#pragma unroll
     for (int kk = 0; kk < 16; ++kk) {
         col[kk] = st_head[(size_t)(k_base + kk) * 32 + lane];
     }
@@ -480,7 +485,7 @@ __global__ void __launch_bounds__(256, 3) qwen4_gdn_recurrence_128_batch_kernel(
     const float4 vt = reinterpret_cast<const float4*>(row_qkv + v_off)[lane];
 
     float4 kv_p = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-#pragma unroll 4
+#pragma unroll
     for (int kk = 0; kk < 16; ++kk) {
         const float sk = s_k[k_base + kk];
         float4 sv = col[kk];
@@ -508,7 +513,7 @@ __global__ void __launch_bounds__(256, 3) qwen4_gdn_recurrence_128_batch_kernel(
         (vt.w - kv_mem.w) * beta
     );
     float4 ov_p = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-#pragma unroll 4
+#pragma unroll
     for (int kk = 0; kk < 16; ++kk) {
         const float sk = s_k[k_base + kk];
         const float sq = s_q[k_base + kk];
@@ -525,20 +530,66 @@ __global__ void __launch_bounds__(256, 3) qwen4_gdn_recurrence_128_batch_kernel(
     }
     s_part_ov[warp][lane] = ov_p;
     __syncthreads();
-    if (warp == 0) {
-        float4 o = s_part_ov[0][lane];
+
+    // Write updated state back to HBM first (overlaps with warp-0 output reduction!)
 #pragma unroll
-        for (int w = 1; w < 8; ++w) {
-            const float4 t = s_part_ov[w][lane];
-            o.x += t.x; o.y += t.y; o.z += t.z; o.w += t.w;
-        }
-        reinterpret_cast<float4*>(out + (size_t)b * num_v_heads * 128 + hv * 128)[lane] = o;
-    }
-#pragma unroll 4
     for (int kk = 0; kk < 16; ++kk) {
         st_head[(size_t)(k_base + kk) * 32 + lane] = col[kk];
     }
-    __syncthreads();
+
+    if (FUSE_NORM_GATE_Q8) {
+        if (warp == 0) {
+            float4 o = s_part_ov[0][lane];
+#pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                const float4 t = s_part_ov[w][lane];
+                o.x += t.x; o.y += t.y; o.z += t.z; o.w += t.w;
+            }
+            const float sq = warp_sum_gdn(o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w);
+            const float inv_rms = rsqrtf(sq * (1.0f / 128.0f) + rms_eps);
+            const float4 nw = reinterpret_cast<const float4*>(norm_w)[lane];
+            const size_t head_base = ((size_t)b * num_v_heads + hv) * 128;
+            const float4 zv = reinterpret_cast<const float4*>(z_gate + head_base)[lane];
+            float4 y;
+            y.x = (o.x * inv_rms * nw.x) * sigmoid_f(zv.x);
+            y.y = (o.y * inv_rms * nw.y) * sigmoid_f(zv.y);
+            y.z = (o.z * inv_rms * nw.z) * sigmoid_f(zv.z);
+            y.w = (o.w * inv_rms * nw.w) * sigmoid_f(zv.w);
+            reinterpret_cast<float4*>(s_q)[lane] = y;
+        }
+        __syncthreads();
+        if (warp < 4) {
+            const float y = s_q[warp * 32 + lane];
+            const float amax = warp_max_gdn(fabsf(y));
+            const float scale = (amax > 1e-30f) ? (amax / 127.0f) : 0.0f;
+            const float inv_s = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
+            const int32_t qi = max(-127, min(127, __float2int_rn(y * inv_s))) & 0xFF;
+            const int32_t q1 = __shfl_down_sync(0xffffffffu, qi, 1);
+            const int32_t q2 = __shfl_down_sync(0xffffffffu, qi, 2);
+            const int32_t q3 = __shfl_down_sync(0xffffffffu, qi, 3);
+            const int32_t w = qi | (q1 << 8) | (q2 << 16) | (q3 << 24);
+            const int32_t w1 = __shfl_down_sync(0xffffffffu, w, 4);
+            const int32_t w2 = __shfl_down_sync(0xffffffffu, w, 8);
+            const int32_t w3 = __shfl_down_sync(0xffffffffu, w, 12);
+            GdnSmemQ8_1* dst = out_q8 + ((size_t)b * num_v_heads + hv) * 4 + warp;
+            if (lane == 0 || lane == 16) {
+                *reinterpret_cast<int4*>(&dst->qs[lane >> 2]) = make_int4(w, w1, w2, w3);
+            }
+            if (lane == 0) dst->d = scale;
+        }
+        __syncthreads();
+    } else {
+        if (warp == 0) {
+            float4 o = s_part_ov[0][lane];
+#pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                const float4 t = s_part_ov[w][lane];
+                o.x += t.x; o.y += t.y; o.z += t.z; o.w += t.w;
+            }
+            reinterpret_cast<float4*>(out + (size_t)b * num_v_heads * 128 + hv * 128)[lane] = o;
+        }
+        __syncthreads();
+    }
     barbatos_pdl_launch_dependents();
 }
 
@@ -2161,8 +2212,36 @@ int32_t barbatos_qwen4_gdn_recurrence_batch_f32(
     if (head_dim != 128) return (int32_t)cudaErrorInvalidValue;
     dim3 grid((unsigned)num_v_heads, 1, (unsigned)batch);
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_batch_kernel, grid, dim3(256), 0, stream,
+        qwen4_gdn_recurrence_128_batch_kernel<false>, grid, dim3(256), 0, stream,
         qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, out,
+        (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
+        batch, num_k_heads, num_v_heads);
+}
+
+int32_t barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t batch,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+) {
+    if (batch <= 0) return 0;
+    if (head_dim != 128) return (int32_t)cudaErrorInvalidValue;
+    dim3 grid((unsigned)num_v_heads, 1, (unsigned)batch);
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_gdn_recurrence_128_batch_kernel<true>, grid, dim3(256), 0, stream,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, (float*)nullptr,
+        z_gate, norm_w, (GdnSmemQ8_1*)out_q8, rms_eps,
         batch, num_k_heads, num_v_heads);
 }
 

@@ -965,3 +965,150 @@ fn cuda_qwen4_qsa_batch_parity_and_bench() {
     );
 }
 
+#[test]
+#[ignore = "C=18 long-context QSA microbenchmark"]
+fn cuda_qwen4_qsa_c18_longctx_bench() {
+    if device_count().unwrap_or(0) <= 0 {
+        return;
+    }
+    init_device(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct QsaBatchSlot {
+        k_cache: u64,
+        v_cache: u64,
+        idx_k_raw_cache: u64,
+        idx_k_blk_cache: u64,
+        max_ctx: i32,
+        pad: i32,
+    }
+
+    let b_len = 18usize;
+    let n_head = 16usize;
+    let n_head_kv = 2usize;
+    let head_dim = 256usize;
+    let budget = 2048usize;
+    let max_ctx = 160_000usize;
+    let q_dim = n_head * head_dim;
+    let kv_dim = n_head_kv * head_dim;
+    let q8_row_bytes = (q_dim / 32) * 48;
+
+    let d_q = DeviceBuf::alloc(b_len * q_dim * 4).unwrap();
+    let d_gate = DeviceBuf::alloc(b_len * q_dim * 4).unwrap();
+    let mut d_idx_q = DeviceBuf::alloc(b_len * 512 * 4).unwrap();
+    let mut d_q8 = DeviceBuf::alloc(b_len * q8_row_bytes).unwrap();
+    let mut d_split = DeviceBuf::alloc(b_len * 1536 * 1024).unwrap();
+
+    // Put a realistic needle peak so 99% of blocks land in bin 0 (worst-case tie_cnt/hist contention!)
+    let h_idx_q = vec![1.0f32; b_len * 512];
+    d_idx_q
+        .copy_from_host_async(
+            unsafe { std::slice::from_raw_parts(h_idx_q.as_ptr() as *const u8, h_idx_q.len() * 4) },
+            &stream,
+        )
+        .unwrap();
+
+    // Share 1 large 160K KV/indexer buffer across slots (160K * 512B * 2 = 164 MB + 5 MB idx_blk)
+    let d_k = DeviceBuf::alloc(max_ctx * kv_dim).unwrap();
+    let d_v = DeviceBuf::alloc(max_ctx * kv_dim).unwrap();
+    let d_raw = DeviceBuf::alloc(32 * 128 * 4).unwrap();
+    let mut d_blk = DeviceBuf::alloc((max_ctx / 4) * 128).unwrap();
+    let mut h_blk = vec![0x30u8; (max_ctx / 4) * 128]; // uniform baseline FP8 ~0.5
+    // Plant 16 needle blocks with large FP8 value (0x68) so 99.9% of blocks cluster in bin 0!
+    for nb in 0..16 {
+        let off = (nb * 1000) * 128;
+        for j in 0..128 {
+            h_blk[off + j] = 0x68u8;
+        }
+    }
+    d_blk.copy_from_host_async(&h_blk, &stream).unwrap();
+
+    let slots_h: Vec<QsaBatchSlot> = (0..b_len)
+        .map(|_| QsaBatchSlot {
+            k_cache: d_k.as_ptr() as u64,
+            v_cache: d_v.as_ptr() as u64,
+            idx_k_raw_cache: d_raw.as_ptr() as u64,
+            idx_k_blk_cache: d_blk.as_ptr() as u64,
+            max_ctx: max_ctx as i32,
+            pad: 0,
+        })
+        .collect();
+    let mut d_slots = DeviceBuf::alloc(b_len * std::mem::size_of::<QsaBatchSlot>()).unwrap();
+    d_slots
+        .copy_from_host_async(
+            unsafe { std::slice::from_raw_parts(slots_h.as_ptr() as *const u8, d_slots.bytes()) },
+            &stream,
+        )
+        .unwrap();
+    let mut d_pos = DeviceBuf::alloc(b_len * 4).unwrap();
+
+    for &(label, pos_long, n_long) in &[
+        ("all18_short(200)", 200i32, 0usize),
+        ("17x200+1x150K", 150_000i32, 1usize),
+        ("all18_8K", 8_192i32, 18usize),
+        ("all18_150K", 150_000i32, 18usize),
+    ] {
+        let mut pos_h = vec![200i32; b_len];
+        for i in 0..n_long {
+            pos_h[i] = pos_long;
+        }
+        d_pos
+            .copy_from_host_async(
+                unsafe { std::slice::from_raw_parts(pos_h.as_ptr() as *const u8, b_len * 4) },
+                &stream,
+            )
+            .unwrap();
+        for &sk in &[32i32, 16, 8] {
+            unsafe { ffi::barbatos_set_qsa_split_k(sk) };
+            // Warmup
+            for _ in 0..10 {
+                check(unsafe {
+                    ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32(
+                        d_q.as_ptr() as *const f32,
+                        d_gate.as_ptr() as *const f32,
+                        d_idx_q.as_ptr() as *const f32,
+                        d_slots.as_ptr(),
+                        d_q8.as_mut_ptr(),
+                        d_split.as_mut_ptr(),
+                        d_pos.as_ptr() as *const i32,
+                        b_len as i32,
+                        n_head as i32,
+                        n_head_kv as i32,
+                        budget as i32,
+                        stream.raw(),
+                    )
+                })
+                .unwrap();
+            }
+            stream.sync().unwrap();
+            let iters = 100usize;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                check(unsafe {
+                    ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32(
+                        d_q.as_ptr() as *const f32,
+                        d_gate.as_ptr() as *const f32,
+                        d_idx_q.as_ptr() as *const f32,
+                        d_slots.as_ptr(),
+                        d_q8.as_mut_ptr(),
+                        d_split.as_mut_ptr(),
+                        d_pos.as_ptr() as *const i32,
+                        b_len as i32,
+                        n_head as i32,
+                        n_head_kv as i32,
+                        budget as i32,
+                        stream.raw(),
+                    )
+                })
+                .unwrap();
+            }
+            stream.sync().unwrap();
+            let ms_10l = t0.elapsed().as_secs_f64() * 1000.0 * 10.0 / iters as f64;
+            eprintln!("QSA_C18 {label:16} split_k={sk:2} -> 10L = {ms_10l:6.3} ms");
+        }
+    }
+    unsafe { ffi::barbatos_set_qsa_split_k(32) };
+}
+

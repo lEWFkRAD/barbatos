@@ -137,6 +137,23 @@ extern "C" {
         head_dim: i32,
         stream: *mut c_void,
     ) -> i32;
+    pub fn barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_f32(
+        qkv_silu: *const f32,
+        alpha: *const f32,
+        beta_raw: *const f32,
+        ssm_a: *const f32,
+        dt_bias: *const f32,
+        ssm_ptrs: *const u64,
+        z_gate: *const f32,
+        norm_w: *const f32,
+        out_q8: *mut c_void,
+        rms_eps: f32,
+        batch: i32,
+        num_k_heads: i32,
+        num_v_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn barbatos_qwen4_gdn_conv1d_silu_batch_snap_f32(
         qkv_in: *const f32,
         conv_w: *const f32,

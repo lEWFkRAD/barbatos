@@ -1894,6 +1894,10 @@ __global__ void __launch_bounds__(256) moe_bucket_experts_kernel(
     }
 }
 
+__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr) {
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr));
+}
 __device__ __forceinline__ void cp_async_ca_16(void* smem_ptr, const void* gmem_ptr) {
     const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr));
@@ -3194,8 +3198,23 @@ static inline cudaError_t launch_nvfp4_f16_mma_decode(
 // hardware `cvt.rn.f16x2.e4m3x2` + `__nv_cvt_fp4x2_to_halfraw2` + `mma.sync.m16n8k16` with
 // streaming `ld.global.cs` weight loads and 8x weight reuse across matching tokens!
 // ============================================================================
+__device__ __forceinline__ BarbatosChunkNvfp4 load_chunk_smem_nvfp4(
+    const uint8_t* row_smem, int c_loc
+) {
+    const uint8_t* blk = row_smem + (c_loc >> 1) * 36;
+    const int half = c_loc & 1;
+    BarbatosChunkNvfp4 ch;
+    ch.s = *reinterpret_cast<const uint16_t*>(blk + half * 2);
+    const uint32_t* qp = reinterpret_cast<const uint32_t*>(blk + 4 + half * 16);
+    ch.q.x = qp[0];
+    ch.q.y = qp[1];
+    ch.q.z = qp[2];
+    ch.q.w = qp[3];
+    return ch;
+}
+
 template <int H, int I, int UP_WARPS>
-__global__ void __launch_bounds__(UP_WARPS * 32, 6)
+__global__ void __launch_bounds__(UP_WARPS * 32, 4)
 moe_up_nvfp4_f16_mma_grouped_kernel(
     const __half* __restrict__ x,
     const MoeGroupMeta* __restrict__ meta,
@@ -3205,14 +3224,19 @@ moe_up_nvfp4_f16_mma_grouped_kernel(
     float gate_softcap,
     float up_softcap
 ) {
-    // 4 tiles per CTA (32 gate + 32 up rows): loads x ONCE per K-iter across all 4 tiles
-    // (4x fewer CTAs & x reads), pipelines W1 loads, and all 4 warps reduce & SwiGLU in parallel!
+    // 4 tiles per CTA (32 gate + 32 up rows): 100% coalesced 128-bit cp.async.cg double-buffered
+    // SMEM staging (288B = 18 uint4 = exact 9 L2 sectors per row slice, zero sector waste!)
+    // + register x reuse across 4 tiles + 4-warp parallel SwiGLU epilogue!
     constexpr int UP_ITERS = (H / 128) / UP_WARPS;
+    constexpr int SLICE_B = 288; // 8 NVFP4 blocks (512 elems) = 288B = 18 uint4
     constexpr size_t ROW_B = (size_t)(H / 64) * 36;
     constexpr size_t GU_B = (size_t)I * ROW_B;
     constexpr size_t TAIL_OFF = 2 * GU_B + (size_t)H * (size_t)(I / 64) * 36;
 
-    __shared__ float red[4][UP_WARPS][32][4];
+    __shared__ union {
+        __align__(16) uint8_t s_w[2][16][SLICE_B];
+        float red[4][UP_WARPS][32][4];
+    } sm;
     __shared__ int32_t s_rows[8];
     __shared__ int32_t s_pairs[8];
 
@@ -3220,65 +3244,79 @@ moe_up_nvfp4_f16_mma_grouped_kernel(
     barbatos_pdl_wait();
     if (grp_idx >= meta->n_groups) return;
 
+    const int tid = threadIdx.x;
     const int cnt = meta->grp_cnt[grp_idx];
-    if (threadIdx.x < cnt) {
-        const int p = meta->grp_pairs[grp_idx][threadIdx.x];
-        s_pairs[threadIdx.x] = p;
-        s_rows[threadIdx.x] = p / k;
+    if (tid < cnt) {
+        const int p = meta->grp_pairs[grp_idx][tid];
+        s_pairs[tid] = p;
+        s_rows[tid] = p / k;
     }
     __syncthreads();
 
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     const int g = lane >> 2;
     const int t = lane & 3;
     const int tile_base = blockIdx.x * 4;
+    const int c_loc = 4 * warp + t;
+    const int smem_r0 = ((g & 1) << 3) + (g >> 1);
+    const int smem_r1 = smem_r0 + 4;
 
     const int e = meta->grp_exp[grp_idx];
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(expert_ptrs[e]);
     const float* tail = reinterpret_cast<const float*>(blob + TAIL_OFF);
     const float factor = (g & 1) ? __ldg(&tail[1]) : __ldg(&tail[0]);
-    const uint8_t* mat_base = (g & 1) ? (blob + GU_B) : blob;
-    const int r_base = tile_base * 8 + (g >> 1);
-    const uint8_t* wbase = mat_base + (size_t)r_base * ROW_B;
-
     const __half* xrow = (g < cnt) ? (x + (size_t)s_rows[g] * H) : nullptr;
+
+    // Precompute coalesced 16B load coordinates for 16 rows x 18 uint4 = 288 uint4 per tile
+    const int r0_ld = tid / 18, u0_ld = tid % 18;
+    const int r1_ld = (tid + 128) / 18, u1_ld = (tid + 128) % 18;
+    const int r2_ld = (tid + 256) / 18, u2_ld = (tid + 256) % 18;
+    const size_t off0 = ((r0_ld & 8) ? GU_B : 0) + (size_t)(r0_ld & 7) * ROW_B + (size_t)u0_ld * 16;
+    const size_t off1 = ((r1_ld & 8) ? GU_B : 0) + (size_t)(r1_ld & 7) * ROW_B + (size_t)u1_ld * 16;
+    const size_t off2 = ((r2_ld & 8) ? GU_B : 0) + (size_t)(r2_ld & 7) * ROW_B + (size_t)u2_ld * 16;
+
+    auto issue_up_tile = [&](int buf, int it, int ti) {
+        const uint8_t* tbase = blob + (size_t)((tile_base + ti) * 8) * ROW_B + (size_t)it * SLICE_B;
+        uint4* dst = reinterpret_cast<uint4*>(&sm.s_w[buf][0][0]);
+        cp_async_cg_16(dst + tid, tbase + off0);
+        cp_async_cg_16(dst + tid + 128, tbase + off1);
+        if (tid < 32) cp_async_cg_16(dst + tid + 256, tbase + off2);
+        cp_async_commit();
+    };
 
     float d[4][4] = {{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f}};
     uint32_t xregs[16];
-    const int c0 = 4 * warp + t;
-    BarbatosChunkNvfp4 nxt_r0 = load_chunk_barbatos_nvfp4(wbase, c0);
-    BarbatosChunkNvfp4 nxt_r1 = load_chunk_barbatos_nvfp4(wbase + 4 * ROW_B, c0);
-    load_x_f16_regs(xregs, xrow, c0);
+    issue_up_tile(0, 0, 0);
+    load_x_f16_regs(xregs, xrow, c_loc);
 
-#pragma unroll
+#pragma unroll 1
     for (int it = 0; it < UP_ITERS; ++it) {
-        const int cc = 4 * (warp + it * UP_WARPS) + t;
 #pragma unroll
         for (int ti = 0; ti < 4; ++ti) {
-            const BarbatosChunkNvfp4 cur_r0 = nxt_r0;
-            const BarbatosChunkNvfp4 cur_r1 = nxt_r1;
+            const int cur = ti & 1;
+            const int nxt = cur ^ 1;
+            cp_async_wait_0();
+            __syncthreads();
             if (ti + 1 < 4) {
-                const uint8_t* wn = wbase + (size_t)((ti + 1) * 8) * ROW_B;
-                nxt_r0 = load_chunk_barbatos_nvfp4(wn, cc);
-                nxt_r1 = load_chunk_barbatos_nvfp4(wn + 4 * ROW_B, cc);
+                issue_up_tile(nxt, it, ti + 1);
             } else if (it + 1 < UP_ITERS) {
-                const int cn = 4 * (warp + (it + 1) * UP_WARPS) + t;
-                nxt_r0 = load_chunk_barbatos_nvfp4(wbase, cn);
-                nxt_r1 = load_chunk_barbatos_nvfp4(wbase + 4 * ROW_B, cn);
+                issue_up_tile(nxt, it + 1, 0);
             }
+            const BarbatosChunkNvfp4 cur_r0 = load_chunk_smem_nvfp4(sm.s_w[cur][smem_r0], c_loc);
+            const BarbatosChunkNvfp4 cur_r1 = load_chunk_smem_nvfp4(sm.s_w[cur][smem_r1], c_loc);
             mma_nvfp4_with_x(cur_r0, cur_r1, xregs, d[ti]);
         }
         if (it + 1 < UP_ITERS) {
-            const int cn = 4 * (warp + (it + 1) * UP_WARPS) + t;
-            load_x_f16_regs(xregs, xrow, cn);
+            load_x_f16_regs(xregs, xrow, 4 * (warp + (it + 1) * UP_WARPS) + t);
         }
     }
+    __syncthreads();
 
 #pragma unroll
     for (int ti = 0; ti < 4; ++ti) {
 #pragma unroll
-        for (int v = 0; v < 4; ++v) red[ti][warp][lane][v] = d[ti][v];
+        for (int v = 0; v < 4; ++v) sm.red[ti][warp][lane][v] = d[ti][v];
     }
     __syncthreads();
     barbatos_pdl_launch_dependents();
@@ -3289,7 +3327,7 @@ moe_up_nvfp4_f16_mma_grouped_kernel(
 #pragma unroll
     for (int ww = 0; ww < UP_WARPS; ++ww) {
 #pragma unroll
-        for (int v = 0; v < 4; ++v) s[v] += red[warp][ww][lane][v];
+        for (int v = 0; v < 4; ++v) s[v] += sm.red[warp][ww][lane][v];
     }
 #pragma unroll
     for (int v = 0; v < 4; ++v) s[v] *= factor;
@@ -3335,91 +3373,116 @@ moe_down_nvfp4_f16_mma_grouped_kernel(
     float* __restrict__ out_f32,
     int32_t k
 ) {
-    // 4 tiles (64 output rows) per CTA: loads act ONCE into registers, pipelines W2 across 4 tiles,
-    // 1 single __syncthreads(), and all 4 warps reduce & atomicAdd their tile in parallel!
+    // 4 tiles (64 contiguous output rows) per CTA: 100% coalesced 128-bit cp.async.cg double-buffered
+    // SMEM staging (16 rows * 288B = 4608B = 36 contiguous cache lines per tile, 0 sector waste!),
+    // act loaded ONCE into registers, 4-warp parallel reduce + 64-bit red.global.add.v2.f32!
     constexpr int DOWN_WARPS = I / 128; // 4 warps = 128 threads for Qwen4 I=512
     constexpr size_t GU_ROW_B = (size_t)(H / 64) * 36;
-    constexpr size_t D_ROW_B = (size_t)(I / 64) * 36;
+    constexpr size_t D_ROW_B = (size_t)(I / 64) * 36; // 288B
     constexpr size_t DOWN_OFF = 2 * (size_t)I * GU_ROW_B;
     constexpr size_t TAIL_OFF = DOWN_OFF + (size_t)H * D_ROW_B;
 
     const int grp_idx = blockIdx.y;
     if (grp_idx >= barbatos_pdl_load_settled_i32(&meta->n_groups)) return;
 
-    __shared__ float red[4][DOWN_WARPS][32][4];
+    __shared__ union {
+        __align__(16) uint8_t s_w[2][16][D_ROW_B];
+        float red[4][DOWN_WARPS][32][4];
+    } sm;
     __shared__ int32_t s_rows[8];
     __shared__ int32_t s_pairs[8];
     __shared__ float s_wts[8];
 
+    const int tid = threadIdx.x;
     const int cnt = barbatos_pdl_load_settled_i32(&meta->grp_cnt[grp_idx]);
-    if (threadIdx.x < cnt) {
-        const int p = barbatos_pdl_load_settled_i32(&meta->grp_pairs[grp_idx][threadIdx.x]);
-        s_pairs[threadIdx.x] = p;
-        s_rows[threadIdx.x] = p / k;
-        s_wts[threadIdx.x] = __ldg(&expert_weights[p]);
+    if (tid < cnt) {
+        const int p = barbatos_pdl_load_settled_i32(&meta->grp_pairs[grp_idx][tid]);
+        s_pairs[tid] = p;
+        s_rows[tid] = p / k;
+        s_wts[tid] = __ldg(&expert_weights[p]);
     }
     __syncthreads();
 
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     const int g = lane >> 2;
     const int t = lane & 3;
     const int tile_base = blockIdx.x * 4;
     const int c = 4 * warp + t;
 
-    // Prefetch tile 0 W2 via streaming ld.global.cs BEFORE waiting on Stage-1 act!
     const int e = barbatos_pdl_load_settled_i32(&meta->grp_exp[grp_idx]);
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(expert_ptrs[e]);
     const uint8_t* dbase = blob + DOWN_OFF;
 
-    BarbatosChunkNvfp4 nxt_r0 = load_chunk_barbatos_nvfp4(dbase + (size_t)(tile_base * 16 + g) * D_ROW_B, c);
-    BarbatosChunkNvfp4 nxt_r1 = load_chunk_barbatos_nvfp4(dbase + (size_t)(tile_base * 16 + g + 8) * D_ROW_B, c);
+    auto issue_down_tile = [&](int buf, int ti) {
+        const uint4* src = reinterpret_cast<const uint4*>(dbase + (size_t)((tile_base + ti) * 16) * D_ROW_B);
+        uint4* dst = reinterpret_cast<uint4*>(&sm.s_w[buf][0][0]);
+        cp_async_cg_16(dst + tid, src + tid);
+        cp_async_cg_16(dst + tid + 128, src + tid + 128);
+        if (tid < 32) cp_async_cg_16(dst + tid + 256, src + tid + 256);
+        cp_async_commit();
+    };
+
+    // Prefetch tile 0 W2 via 128-bit cp.async.cg BEFORE waiting on Stage-1 act!
+    issue_down_tile(0, 0);
 
     barbatos_pdl_wait();
     uint32_t xregs[16];
     const __half* arow = (g < cnt) ? (act + (size_t)s_pairs[g] * I) : nullptr;
     load_x_f16_regs(xregs, arow, c);
 
+    float d[4][4] = {{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f}};
 #pragma unroll
     for (int ti = 0; ti < 4; ++ti) {
-        const BarbatosChunkNvfp4 cur_r0 = nxt_r0;
-        const BarbatosChunkNvfp4 cur_r1 = nxt_r1;
-        if (ti + 1 < 4) {
-            const size_t nr0 = (size_t)((tile_base + ti + 1) * 16 + g);
-            nxt_r0 = load_chunk_barbatos_nvfp4(dbase + nr0 * D_ROW_B, c);
-            nxt_r1 = load_chunk_barbatos_nvfp4(dbase + (nr0 + 8) * D_ROW_B, c);
-        }
-        float d[4] = {0.f, 0.f, 0.f, 0.f};
-        mma_nvfp4_with_x(cur_r0, cur_r1, xregs, d);
+        const int cur = ti & 1;
+        const int nxt = cur ^ 1;
+        cp_async_wait_0();
+        __syncthreads();
+        if (ti + 1 < 4) issue_down_tile(nxt, ti + 1);
+        const BarbatosChunkNvfp4 cur_r0 = load_chunk_smem_nvfp4(sm.s_w[cur][g], c);
+        const BarbatosChunkNvfp4 cur_r1 = load_chunk_smem_nvfp4(sm.s_w[cur][g + 8], c);
+        mma_nvfp4_with_x(cur_r0, cur_r1, xregs, d[ti]);
+    }
+    __syncthreads();
+
 #pragma unroll
-        for (int v = 0; v < 4; ++v) red[ti][warp][lane][v] = d[v];
+    for (int ti = 0; ti < 4; ++ti) {
+#pragma unroll
+        for (int v = 0; v < 4; ++v) sm.red[ti][warp][lane][v] = d[ti][v];
     }
     __syncthreads();
     barbatos_pdl_launch_dependents();
 
-    // All 4 warps reduce & scatter their tile in parallel!
+    // All 4 warps reduce & fire-and-forget 64-bit red.global.add.v2.f32 scatter in parallel (2x fewer atomics!)
     const float wf = __ldg(&reinterpret_cast<const float*>(blob + TAIL_OFF)[2]);
     float s[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int ww = 0; ww < DOWN_WARPS; ++ww) {
 #pragma unroll
-        for (int v = 0; v < 4; ++v) s[v] += red[warp][ww][lane][v];
+        for (int v = 0; v < 4; ++v) s[v] += sm.red[warp][ww][lane][v];
     }
-    const int n0 = 2 * t;
-    const int n1 = 2 * t + 1;
-    const int ch0 = (tile_base + warp) * 16 + g;
-    const int ch1 = ch0 + 8;
-    if (n0 < cnt) {
-        const float w0 = wf * s_wts[n0];
-        float* dst = out_f32 + (size_t)s_rows[n0] * H;
-        atomicAdd(&dst[ch0], s[0] * w0);
-        atomicAdd(&dst[ch1], s[2] * w0);
-    }
-    if (n1 < cnt) {
-        const float w1 = wf * s_wts[n1];
-        float* dst = out_f32 + (size_t)s_rows[n1] * H;
-        atomicAdd(&dst[ch0], s[1] * w1);
-        atomicAdd(&dst[ch1], s[3] * w1);
+    // Pair adjacent channels (ch0, ch0+1) and (ch1, ch1+1) across lane ^ 4 for 64-bit red.add.v2.f32!
+    const float s0_hi = __shfl_xor_sync(0xffffffffu, s[0], 4);
+    const float s1_hi = __shfl_xor_sync(0xffffffffu, s[1], 4);
+    const float s2_hi = __shfl_xor_sync(0xffffffffu, s[2], 4);
+    const float s3_hi = __shfl_xor_sync(0xffffffffu, s[3], 4);
+    if ((g & 1) == 0) {
+        const int n0 = 2 * t;
+        const int n1 = 2 * t + 1;
+        const int ch0 = (tile_base + warp) * 16 + g;
+        const int ch1 = ch0 + 8;
+        if (n0 < cnt) {
+            const float w0 = wf * s_wts[n0];
+            float* dst = out_f32 + (size_t)s_rows[n0] * H;
+            atomic_add_f32x2(&dst[ch0], s[0] * w0, s0_hi * w0);
+            atomic_add_f32x2(&dst[ch1], s[2] * w0, s2_hi * w0);
+        }
+        if (n1 < cnt) {
+            const float w1 = wf * s_wts[n1];
+            float* dst = out_f32 + (size_t)s_rows[n1] * H;
+            atomic_add_f32x2(&dst[ch0], s[1] * w1, s1_hi * w1);
+            atomic_add_f32x2(&dst[ch1], s[3] * w1, s3_hi * w1);
+        }
     }
 }
 
@@ -3510,7 +3573,7 @@ __device__ __forceinline__ void q8_vec_gu_row(
     }
 }
 
-__global__ void __launch_bounds__(128, 6)
+__global__ void __launch_bounds__(128, 4)
 moe_gate_up_swiglu_q8_vec_grouped_kernel(
     const SmemQ8_1* __restrict__ x_q8,
     const MoeGroupMeta* __restrict__ meta,
@@ -3603,6 +3666,7 @@ __device__ __forceinline__ void q8_vec_down_8rows(
     const int sub_w = lane & 7;    // 0..7
     uint4* dst4 = reinterpret_cast<uint4*>(s_w);
 
+    float prev_v[CNT];
     for (int r = 0; r < 8; ++r) {
         const uint4* dsrc = reinterpret_cast<const uint4*>(d_base + (size_t)r * 544);
         dst4[lane] = barbatos_ld_stream_u4(dsrc + lane);
@@ -3629,8 +3693,14 @@ __device__ __forceinline__ void q8_vec_down_8rows(
 #pragma unroll
         for (int i = 0; i < CNT; ++i) {
             const float v = warp_sum(acc[i]);
-            if (lane == 0) {
-                atomicAdd(&out_f32[(size_t)s_rows[i] * 2048 + c_base + r], s_wts[i] * v);
+            if ((r & 1) == 0) {
+                prev_v[i] = v;
+            } else if (lane == 0) {
+                atomic_add_f32x2(
+                    &out_f32[(size_t)s_rows[i] * 2048 + c_base + r - 1],
+                    s_wts[i] * prev_v[i],
+                    s_wts[i] * v
+                );
             }
         }
         __syncwarp();
@@ -3898,7 +3968,7 @@ int32_t barbatos_moe_forward_overlay(
             const int32_t total_pairs = rows * k;
             const int32_t max_groups = total_pairs < 320 ? total_pairs : 320;
 
-            if (barbatos_moe_mma_enabled() && rows >= 13 && n_embd == 2048 && n_ff == 512) {
+            if (barbatos_moe_mma_enabled() && rows >= 9 && n_embd == 2048 && n_ff == 512) {
                 cudaError_t err = barbatos_launch_pdl(moe_prep_nvfp4_grouped_kernel, dim3(rows + 1), dim3(256), 0, stream,
                     x_f32, x_h2, out_f32, expert_ids, rows, n_embd, total_pairs, 8, meta);
                 if (err != cudaSuccess) return (int32_t)err;
