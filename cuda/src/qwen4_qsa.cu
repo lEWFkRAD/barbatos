@@ -57,46 +57,26 @@ __device__ __forceinline__ __half2 fp8x2_e4m3_to_half2(uint16_t raw2) {
 }
 
 // ---------------------------------------------------------------------------
-// NVFP4 KV storage: FP4 e2m1 codes packed 2-per-byte, per-16-dim block scales
-// stored as FP8 e4m3 bytes (scale = block_amax / 6, itself FP8-rounded; the
-// encode step divides by the ROUNDED scale so encode/decode agree exactly).
-// Packed layout mirrors the FP8 layout with the dim axis halved:
-//   data [pos, n_head_kv, head_dim/2], scales [pos, n_head_kv, head_dim/16].
+// 4-bit asymmetric KV storage (KvQuant::Nvfp4): unsigned 4-bit codes (0..15)
+// packed 2-per-byte (low nibble = even dim) with per-16-dim packed FP8 e4m3
+// [min_fp8 (lo byte), scale_fp8 (hi byte)] metadata (2 bytes per 16-dim block).
+// Dequantization: val = min_fp8 + code * scale_fp8.
+//
+// Compared to symmetric FP4 e2m1 (144 B/tok/head), asymmetric uint4 + FP8
+// [min, scale] (160 B/tok/head vs 256 B FP8 = 1.60x smaller) cuts real Qwen4
+// K/V and QSA attention quantization MSE by ~2x (eliminating channel-bias
+// waste and e2m1's coarse 4->6 gap) AND decodes both min and scale in a single
+// hardware PTX `cvt.rn.f16x2.e4m3x2` + branchless FMA (no scalar switch LUT).
+// Layout:
+//   data   [pos, n_head_kv, head_dim/2]        (128 B/tok/head at D=256)
+//   scales [pos, n_head_kv, (head_dim/16) * 2] ( 32 B/tok/head at D=256)
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ float e2m1_decode(uint32_t code) {
-    float mag;
-    switch (code & 7u) {
-        case 0: mag = 0.0f; break;
-        case 1: mag = 0.5f; break;
-        case 2: mag = 1.0f; break;
-        case 3: mag = 1.5f; break;
-        case 4: mag = 2.0f; break;
-        case 5: mag = 3.0f; break;
-        case 6: mag = 4.0f; break;
-        default: mag = 6.0f; break;
-    }
-    return (code & 8u) ? -mag : mag;
-}
 
-__device__ __forceinline__ uint32_t e2m1_encode(float x) {
-    const uint32_t sign = (x < 0.0f) ? 8u : 0u;
-    const float a = fabsf(x);
-    uint32_t mag;
-    if (a < 0.25f) mag = 0u;
-    else if (a < 0.75f) mag = 1u;
-    else if (a < 1.25f) mag = 2u;
-    else if (a < 1.75f) mag = 3u;
-    else if (a < 2.5f) mag = 4u;
-    else if (a < 3.5f) mag = 5u;
-    else if (a < 5.0f) mag = 6u;
-    else mag = 7u;
-    return sign | mag;
-}
-
-// Store one element of a (pos, hk) row held by thread `d` (d = dim) into the
-// NVFP4 packed buffers. Threads in a 16-dim block shuffle to get the block
-// amax; the block leader (d % 16 == 0) writes the scale byte; even threads
-// write the packed byte for dims (d, d+1).
+// Store one element of a (pos, hk) row held by thread `d` (d = 0..255) into
+// the asymmetric 4-bit KV buffers. All 16 threads in each 16-dim block shuffle
+// to compute (min, max); the block leader (d % 16 == 0) stores the aligned
+// uint16_t [min_fp8, scale_fp8] metadata; every 8th thread stores a coalesced
+// uint32_t of 8 packed nibbles.
 __device__ __forceinline__ void nvfp4_store_elem(
     uint8_t* __restrict__ packed,
     uint8_t* __restrict__ scales,
@@ -106,41 +86,85 @@ __device__ __forceinline__ void nvfp4_store_elem(
     int32_t n_head_kv,
     int32_t d
 ) {
-    float a = fabsf(val);
-    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
-    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
-    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 4));
-    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 8));
-    const float scl = fp8_e4m3_to_f32(f32_to_fp8_e4m3(a * (1.0f / 6.0f)));
+    float mn = val;
+    float mx = val;
+    mn = fminf(mn, __shfl_xor_sync(0xffffffffu, mn, 1));
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+    mn = fminf(mn, __shfl_xor_sync(0xffffffffu, mn, 2));
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+    mn = fminf(mn, __shfl_xor_sync(0xffffffffu, mn, 4));
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 4));
+    mn = fminf(mn, __shfl_xor_sync(0xffffffffu, mn, 8));
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
+
+    uint8_t mn_b = f32_to_fp8_e4m3(mn);
+    const float mn_q = fp8_e4m3_to_f32(mn_b);
+    const float span = fmaxf(mx - mn_q, 0.0f);
+    uint8_t scl_b = f32_to_fp8_e4m3(span * (1.0f / 15.0f));
+    const float scl_q = fp8_e4m3_to_f32(scl_b);
+    if (scl_q <= 0.0f) {
+        mn_b = f32_to_fp8_e4m3(0.5f * (mn + mx));
+        scl_b = 0u;
+    }
+
     const size_t row = (size_t)pos * n_head_kv + hk;
     if ((d & 15) == 0) {
-        scales[row * 16 + (d >> 4)] = f32_to_fp8_e4m3(a * (1.0f / 6.0f));
+        const uint16_t meta = (uint16_t)mn_b | ((uint16_t)scl_b << 8);
+        *reinterpret_cast<uint16_t*>(scales + row * 32 + ((d >> 4) << 1)) = meta;
     }
-    const uint32_t code = (scl > 0.0f) ? e2m1_encode(val / scl) : 0u;
-    const uint32_t partner = __shfl_xor_sync(0xffffffffu, code, 1);
-    if ((d & 1) == 0) {
-        packed[row * 128 + (d >> 1)] = (uint8_t)(code | (partner << 4));
+
+    uint32_t code = 0u;
+    if (scl_q > 0.0f) {
+        const float qf = fminf(fmaxf((val - mn_q) / scl_q, 0.0f), 15.0f);
+        code = (uint32_t)__float2int_rn(qf) & 0xfu;
+    }
+    const uint32_t c1 = __shfl_xor_sync(0xffffffffu, code, 1);
+    const uint32_t b0 = code | (c1 << 4);
+    const uint32_t b1 = __shfl_xor_sync(0xffffffffu, b0, 2);
+    const uint32_t w0 = b0 | (b1 << 8);
+    const uint32_t w1 = __shfl_xor_sync(0xffffffffu, w0, 4);
+    if ((d & 7) == 0) {
+        *reinterpret_cast<uint32_t*>(packed + row * 128 + (d >> 1)) = w0 | (w1 << 16);
     }
 }
 
 // Load 4 consecutive dims (ld_c, multiple of 4, never crosses a 16-block)
-// of one (pos, hk) row from the NVFP4 packed buffers as floats.
-__device__ __forceinline__ float4 nvfp4_load4(
-    const uint8_t* __restrict__ packed,
-    const uint8_t* __restrict__ scales,
+// of BOTH K and V for one (pos, hk) row from the asymmetric 4-bit KV buffers.
+// Issues all 4 read-only __ldg loads upfront to overlap DRAM/L2 latency and
+// decodes each block's [min_fp8, scale_fp8] via one hardware PTX fp8x2 convert.
+__device__ __forceinline__ void nvfp4_load4_kv(
+    const uint8_t* __restrict__ k_packed,
+    const uint8_t* __restrict__ k_scales,
+    const uint8_t* __restrict__ v_packed,
+    const uint8_t* __restrict__ v_scales,
     int32_t pos,
     int32_t hk,
     int32_t n_head_kv,
-    int32_t ld_c
+    int32_t ld_c,
+    float4* __restrict__ k_out,
+    float4* __restrict__ v_out
 ) {
     const size_t row = (size_t)pos * n_head_kv + hk;
-    const uint16_t p2 = *reinterpret_cast<const uint16_t*>(packed + row * 128 + (ld_c >> 1));
-    const float scl = fp8_e4m3_to_f32(scales[row * 16 + (ld_c >> 4)]);
-    return make_float4(
-        e2m1_decode(p2 & 0xfu) * scl,
-        e2m1_decode((p2 >> 4) & 0xfu) * scl,
-        e2m1_decode((p2 >> 8) & 0xfu) * scl,
-        e2m1_decode((p2 >> 12) & 0xfu) * scl);
+    const size_t p_off = row * 128 + (ld_c >> 1);
+    const size_t m_off = row * 32 + ((ld_c >> 4) << 1);
+    const uint16_t kp = __ldg(reinterpret_cast<const uint16_t*>(k_packed + p_off));
+    const uint16_t km = __ldg(reinterpret_cast<const uint16_t*>(k_scales + m_off));
+    const uint16_t vp = __ldg(reinterpret_cast<const uint16_t*>(v_packed + p_off));
+    const uint16_t vm = __ldg(reinterpret_cast<const uint16_t*>(v_scales + m_off));
+
+    const float2 kms = __half22float2(fp8x2_e4m3_to_half2(km));
+    const float2 vms = __half22float2(fp8x2_e4m3_to_half2(vm));
+
+    *k_out = make_float4(
+        fmaf((float)(kp & 0xfu), kms.y, kms.x),
+        fmaf((float)((kp >> 4) & 0xfu), kms.y, kms.x),
+        fmaf((float)((kp >> 8) & 0xfu), kms.y, kms.x),
+        fmaf((float)(kp >> 12), kms.y, kms.x));
+    *v_out = make_float4(
+        fmaf((float)(vp & 0xfu), vms.y, vms.x),
+        fmaf((float)((vp >> 4) & 0xfu), vms.y, vms.x),
+        fmaf((float)((vp >> 8) & 0xfu), vms.y, vms.x),
+        fmaf((float)(vp >> 12), vms.y, vms.x));
 }
 
 __device__ __forceinline__ void qsa_rope_sincos(
@@ -1225,10 +1249,10 @@ __global__ void __launch_bounds__(256) qwen4_qsa_decode_splitk_gqa8_kernel(
         const int ld_c = (tid & 63) << 2; // 0..252 step 4 (4 FP8 bytes = uint32_t)
         if (ld_u < n_t) {
             if (NVFP4) {
-                const float4 kf = nvfp4_load4(k_cache, k_scl, t0 + ld_u, hk, n_head_kv, ld_c);
-                const float4 vf = nvfp4_load4(v_cache, v_scl, t0 + ld_u, hk, n_head_kv, ld_c);
-                *reinterpret_cast<float4*>(&s_k[ld_u][ld_c]) = kf;
-                *reinterpret_cast<float4*>(&s_v[ld_u][ld_c]) = vf;
+                nvfp4_load4_kv(
+                    k_cache, k_scl, v_cache, v_scl, t0 + ld_u, hk, n_head_kv, ld_c,
+                    reinterpret_cast<float4*>(&s_k[ld_u][ld_c]),
+                    reinterpret_cast<float4*>(&s_v[ld_u][ld_c]));
             } else {
                 const size_t kv_base = ((size_t)(t0 + ld_u) * n_head_kv + hk) * 256 + ld_c;
                 const uint32_t k4 = *reinterpret_cast<const uint32_t*>(k_cache + kv_base);
@@ -2029,10 +2053,10 @@ __global__ void __launch_bounds__(256) qwen4_qsa_decode_splitk_gqa8_batch_kernel
         const int ld_c = (tid & 63) << 2;
         if (ld_u < n_t) {
             if (NVFP4) {
-                const float4 kf = nvfp4_load4(k_cache, k_scl, t0 + ld_u, hk, n_head_kv, ld_c);
-                const float4 vf = nvfp4_load4(v_cache, v_scl, t0 + ld_u, hk, n_head_kv, ld_c);
-                *reinterpret_cast<float4*>(&s_k[ld_u][ld_c]) = kf;
-                *reinterpret_cast<float4*>(&s_v[ld_u][ld_c]) = vf;
+                nvfp4_load4_kv(
+                    k_cache, k_scl, v_cache, v_scl, t0 + ld_u, hk, n_head_kv, ld_c,
+                    reinterpret_cast<float4*>(&s_k[ld_u][ld_c]),
+                    reinterpret_cast<float4*>(&s_v[ld_u][ld_c]));
             } else {
                 const size_t kv_base = ((size_t)(t0 + ld_u) * n_head_kv + hk) * 256 + ld_c;
                 const uint32_t k4 = *reinterpret_cast<const uint32_t*>(k_cache + kv_base);
@@ -3571,14 +3595,18 @@ __global__ void __launch_bounds__(256) qwen4_qsa_nvfp4_dequant_kernel(
     const int hk = rh % n_head_kv;
     const int d = threadIdx.x;
     const size_t row = (size_t)pos * n_head_kv + hk;
-    const float ks = fp8_e4m3_to_f32(k_scl[row * 16 + (d >> 4)]);
-    const float vs = fp8_e4m3_to_f32(v_scl[row * 16 + (d >> 4)]);
-    const uint8_t kb = k_packed[row * 128 + (d >> 1)];
-    const uint8_t vb = v_packed[row * 128 + (d >> 1)];
+    const size_t m_off = row * 32 + ((d >> 4) << 1);
+    const size_t p_off = row * 128 + (d >> 1);
+    const uint16_t km = __ldg(reinterpret_cast<const uint16_t*>(k_scl + m_off));
+    const uint16_t vm = __ldg(reinterpret_cast<const uint16_t*>(v_scl + m_off));
+    const uint8_t kb = __ldg(k_packed + p_off);
+    const uint8_t vb = __ldg(v_packed + p_off);
+    const float2 kms = __half22float2(fp8x2_e4m3_to_half2(km));
+    const float2 vms = __half22float2(fp8x2_e4m3_to_half2(vm));
     const uint32_t kc = (d & 1) ? (uint32_t)(kb >> 4) : (uint32_t)(kb & 0xfu);
     const uint32_t vc = (d & 1) ? (uint32_t)(vb >> 4) : (uint32_t)(vb & 0xfu);
-    k_out[row * 256 + d] = f32_to_fp8_e4m3(e2m1_decode(kc) * ks);
-    v_out[row * 256 + d] = f32_to_fp8_e4m3(e2m1_decode(vc) * vs);
+    k_out[row * 256 + d] = f32_to_fp8_e4m3(fmaf((float)kc, kms.y, kms.x));
+    v_out[row * 256 + d] = f32_to_fp8_e4m3(fmaf((float)vc, vms.y, vms.x));
 }
 
 static int32_t nvfp4_dequant_to_shadow(

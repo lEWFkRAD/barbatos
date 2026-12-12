@@ -67,6 +67,8 @@ pub struct Qwen4Executor {
     pub max_passes: usize,
     /// Optional native Blackwell GPU Qwen4 DFlash2 Block-8 speculative drafter.
     pub dflash2: Option<Qwen4Dflash2Runtime>,
+    /// Canonical directory from which `dflash2` was loaded (prevents duplicate VRAM reload).
+    dflash2_dir: Option<std::path::PathBuf>,
     /// Selected speculative decoding method (see `SpecMethod`). Derived on
     /// drafter attach; an explicit startup selection overrides it via
     /// `set_spec_method`. All speculative entry points gate on this, so
@@ -303,6 +305,7 @@ impl Qwen4Executor {
             loop_cfg,
             max_passes,
             dflash2: None,
+            dflash2_dir: None,
             spec_method: SpecMethod::None,
             kv_quant: KvQuant::Fp8,
             kv4_shadow_k: None,
@@ -333,6 +336,13 @@ impl Qwen4Executor {
 
     /// Load and attach `RadixArk/Qwen4-35B-A3B-Dflash2` onto GPU + allocate per-step verify snapshots.
     pub fn attach_dflash2(&mut self, dir: &std::path::Path) -> Result<u64> {
+        let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if self.dflash2_dir.as_ref() == Some(&canon) {
+            if let Some(ref rt) = self.dflash2 {
+                self.spec_method = SpecMethod::Dflash2;
+                return Ok(rt.weights.total_vram_bytes);
+            }
+        }
         let df_w = Qwen4Dflash2Weights::load(dir, &self.weights, &self.stream)?;
         let vram = df_w.total_vram_bytes;
         let rt = Qwen4Dflash2Runtime::new(df_w)?;
@@ -343,6 +353,7 @@ impl Qwen4Executor {
             self.batch_spec = Some(Qwen4BatchSpecBuf::alloc(&self.weights, self.max_passes)?);
         }
         self.dflash2 = Some(rt);
+        self.dflash2_dir = Some(canon);
         // Derived selection: attaching a drafter selects DFlash2, matching
         // the legacy behavior. An explicit `--spec` selection applied
         // afterwards via `set_spec_method` wins over this.
