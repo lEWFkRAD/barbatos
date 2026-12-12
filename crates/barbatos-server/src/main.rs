@@ -326,11 +326,11 @@ fn resolve_spec_method(
 }
 
 /// Resolve the KV storage format from the hardware profile's
-/// `runtime_config.kv_quant` (default FP8). NVFP4 + DFlash2 is a hard
-/// startup error in v1 (the drafter verify path reads FP8 KV).
+/// `runtime_config.kv_quant` (default FP8). NVFP4 composes with any spec
+/// method: the verify forward routes KV through the NVFP4 kernels.
 fn resolve_kv_quant(
     active_profile: Option<&profile::HardwareProfile>,
-    spec_qwen4: SpecMethod,
+    _spec_qwen4: SpecMethod,
 ) -> Result<KvQuant> {
     let mut quant = KvQuant::Fp8;
     if let Some(p) = active_profile {
@@ -342,12 +342,6 @@ fn resolve_kv_quant(
                 )
             })?;
         }
-    }
-    if quant == KvQuant::Nvfp4 && spec_qwen4 == SpecMethod::Dflash2 {
-        anyhow::bail!(
-            "kv_quant=nvfp4 is incompatible with spec_method=dflash2 in v1; \
-             set spec_method=none or kv_quant=fp8"
-        );
     }
     Ok(quant)
 }

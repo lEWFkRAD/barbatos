@@ -27,6 +27,11 @@ pub struct Qwen4GraphConfigKey {
     pub adaptive_blend: bool,
     pub dflash2_uid: u64,
     pub spec_method: SpecMethod,
+    /// KV storage format the graph was captured against. A slot's format is
+    /// fixed for the process lifetime, but keying on it keeps a future
+    /// runtime format switch from replaying a graph against packed buffers
+    /// of the other format.
+    pub kv_quant: super::slot::KvQuant,
     pub do_df2: bool,
     pub tap_mode: u8,
     pub tap_first_pass: bool,
@@ -67,6 +72,7 @@ impl Qwen4Executor {
             adaptive_blend: self.loop_cfg.adaptive_blend,
             dflash2_uid,
             spec_method: self.spec_method,
+            kv_quant: self.kv_quant,
             do_df2,
             tap_mode,
             tap_first_pass,

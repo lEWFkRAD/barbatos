@@ -17,7 +17,7 @@ use super::QWEN4_QSA_MAX_IDX_BLOCKS;
 /// `Nvfp4` packs e2m1 codes 2-per-byte with per-16-dim FP8 e4m3 block
 /// scales in the companion `qsa_k_scl`/`qsa_v_scl` buffers (144 bytes per
 /// token-head vs 256 for FP8 at head_dim 256).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KvQuant {
     Fp8,
     Nvfp4,
