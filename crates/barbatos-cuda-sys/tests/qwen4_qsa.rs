@@ -1450,6 +1450,7 @@ fn cuda_qwen4_qsa_nvfp4_storage_and_attention_parity() {
     let mut d_q_v = DeviceBuf::alloc(verify_rows * q_dim * 4).unwrap();
     let mut d_g_v = DeviceBuf::alloc(verify_rows * q_dim * 4).unwrap();
     let mut d_q8_v = DeviceBuf::alloc(verify_rows * (q_dim / 32) * 48).unwrap();
+    d_q8_v.zero_async(&stream).unwrap();
     let mut d_k4_v = DeviceBuf::alloc(max_ctx * kv_dim / 2).unwrap();
     let mut d_v4_v = DeviceBuf::alloc(max_ctx * kv_dim / 2).unwrap();
     let mut d_ks_v = DeviceBuf::alloc(max_ctx * n_head_kv * meta_per_th).unwrap();
@@ -1814,4 +1815,394 @@ fn cuda_qwen4_ple_gather_bit_exact_parity() {
         }
     }
     eprintln!("PLE gather Q4_0 + Q8_0 bit-exact parity PASS (n_rows={n_rows})");
+}
+
+#[test]
+fn cuda_qwen4_hc_up_q8_mix_preq_parity() {
+    let stream = CudaStream::new().unwrap();
+    let rows = 137usize; // intentionally non-multiple of 128
+    let h_dim = 2048usize;
+    let hc_c = 4usize;
+    let lowrank = 256usize;
+    let hc_dim = h_dim * hc_c;
+    let n_blocks = lowrank / 32;
+
+    let mut state = 0x51a7_3319_88f2_1c4du64;
+    let mut next_f = || -> f32 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (((state >> 40) as u32) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+    };
+
+    // Build synthetic Q8_0 SoA weight [hc_dim, lowrank] + fp16 scales [hc_dim, lowrank/32]
+    let w_bytes = hc_dim * lowrank + hc_dim * n_blocks * 2;
+    let mut h_w = vec![0u8; w_bytes];
+    for b in h_w[..hc_dim * lowrank].iter_mut() {
+        *b = ((next_f() * 60.0) as i8) as u8;
+    }
+    let sc_off = hc_dim * lowrank;
+    for i in 0..(hc_dim * n_blocks) {
+        // small positive fp16 scale ~0.015625 (0x2400) .. ~0.03125 (0x2800)
+        let bits: u16 = 0x2200u16 + ((i as u16) & 0x03ff);
+        h_w[sc_off + i * 2..sc_off + i * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+    }
+    let h_z: Vec<f32> = (0..rows * lowrank).map(|_| next_f() * 0.5).collect();
+    let h_norm: Vec<f32> = (0..rows * hc_dim).map(|_| next_f() * 0.8).collect();
+    let to_bytes =
+        |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+
+    let mut d_w = DeviceBuf::alloc(w_bytes).unwrap();
+    let mut d_z = DeviceBuf::alloc(h_z.len() * 4).unwrap();
+    let mut d_zq = DeviceBuf::alloc(rows * n_blocks * 48).unwrap();
+    let mut d_hnorm = DeviceBuf::alloc(h_norm.len() * 4).unwrap();
+    let mut d_up = DeviceBuf::alloc(rows * hc_dim * 4).unwrap();
+    let mut d_mix_ref = DeviceBuf::alloc(rows * h_dim * 4).unwrap();
+    let mut d_mix_fused = DeviceBuf::alloc(rows * h_dim * 4).unwrap();
+
+    d_w.copy_from_host_async(&h_w, &stream).unwrap();
+    d_z.copy_from_host_async(to_bytes(&h_z), &stream).unwrap();
+    d_hnorm.copy_from_host_async(to_bytes(&h_norm), &stream).unwrap();
+
+    check(unsafe {
+        ffi::barbatos_quantize_q8_1_f32(
+            d_z.as_ptr() as *const f32,
+            d_zq.as_mut_ptr(),
+            rows as i32,
+            lowrank as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    check(unsafe {
+        ffi::barbatos_q8_0_soa_gemm_preq_f32(
+            d_w.as_ptr(),
+            d_zq.as_ptr(),
+            d_up.as_mut_ptr() as *mut f32,
+            rows as i32,
+            hc_dim as i32,
+            lowrank as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    check(unsafe {
+        ffi::barbatos_qwen4_hc_mix_f32(
+            d_hnorm.as_ptr() as *const f32,
+            d_up.as_ptr() as *const f32,
+            d_mix_ref.as_mut_ptr() as *mut f32,
+            rows as i32,
+            h_dim as i32,
+            hc_c as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    check(unsafe {
+        ffi::barbatos_qwen4_hc_up_q8_mix_preq_f32(
+            d_w.as_ptr(),
+            d_zq.as_ptr(),
+            d_hnorm.as_ptr() as *const f32,
+            d_mix_fused.as_mut_ptr() as *mut f32,
+            rows as i32,
+            h_dim as i32,
+            lowrank as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+
+    let mut out_ref = vec![0.0f32; rows * h_dim];
+    let mut out_fused = vec![0.0f32; rows * h_dim];
+    d_mix_ref
+        .copy_to_host_async(
+            unsafe { std::slice::from_raw_parts_mut(out_ref.as_mut_ptr() as *mut u8, out_ref.len() * 4) },
+            &stream,
+        )
+        .unwrap();
+    d_mix_fused
+        .copy_to_host_async(
+            unsafe { std::slice::from_raw_parts_mut(out_fused.as_mut_ptr() as *mut u8, out_fused.len() * 4) },
+            &stream,
+        )
+        .unwrap();
+    stream.sync().unwrap();
+
+    let mut max_err = 0.0f32;
+    for (&a, &b) in out_ref.iter().zip(out_fused.iter()) {
+        max_err = max_err.max((a - b).abs());
+    }
+    eprintln!("Fused HC up_q8_mix_preq (rows={rows}, h_dim={h_dim}): max_err={max_err:.3e}");
+    assert!(max_err < 1e-5, "hc_up_q8_mix_preq parity failed: max_err={max_err}");
+}
+
+#[test]
+fn cuda_qwen4_indexer_prep_parallel_bit_exact_parity() {
+    let stream = CudaStream::new().unwrap();
+    let total_rows = 2072usize;
+    let max_ctx = 4096usize;
+    let n_rot = 64i32;
+    let rope_theta = 10_000_000.0f32;
+    let eps = 1e-6f32;
+
+    let mut state = 0x99d1_2f04_7a5e_0031u64;
+    let mut next_f = || -> f32 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (((state >> 40) as u32) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+    };
+    let h_iq_in: Vec<f32> = (0..total_rows * 512).map(|_| next_f()).collect();
+    let h_ik_in: Vec<f32> = (0..total_rows * 128).map(|_| next_f()).collect();
+    let h_iq_norm: Vec<f32> = (0..128).map(|_| 0.8 + next_f() * 0.2).collect();
+    let h_ik_norm: Vec<f32> = (0..128).map(|_| 0.8 + next_f() * 0.2).collect();
+    let to_bytes =
+        |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+
+    let mut d_iq_in = DeviceBuf::alloc(h_iq_in.len() * 4).unwrap();
+    let mut d_ik_in = DeviceBuf::alloc(h_ik_in.len() * 4).unwrap();
+    let mut d_iq_n = DeviceBuf::alloc(128 * 4).unwrap();
+    let mut d_ik_n = DeviceBuf::alloc(128 * 4).unwrap();
+    let mut d_iq_ser = DeviceBuf::alloc(h_iq_in.len() * 4).unwrap();
+    let mut d_iq_par = DeviceBuf::alloc(h_iq_in.len() * 4).unwrap();
+    let mut d_raw_ser = DeviceBuf::alloc(32 * 128 * 4).unwrap();
+    let mut d_raw_par = DeviceBuf::alloc(32 * 128 * 4).unwrap();
+    let mut d_blk_ser = DeviceBuf::alloc((max_ctx / 4) * 128).unwrap();
+    let mut d_blk_par = DeviceBuf::alloc((max_ctx / 4) * 128).unwrap();
+
+    d_iq_in.copy_from_host_async(to_bytes(&h_iq_in), &stream).unwrap();
+    d_ik_in.copy_from_host_async(to_bytes(&h_ik_in), &stream).unwrap();
+    d_iq_n.copy_from_host_async(to_bytes(&h_iq_norm), &stream).unwrap();
+    d_ik_n.copy_from_host_async(to_bytes(&h_ik_norm), &stream).unwrap();
+    d_raw_ser.zero_async(&stream).unwrap();
+    d_raw_par.zero_async(&stream).unwrap();
+    d_blk_ser.zero_async(&stream).unwrap();
+    d_blk_par.zero_async(&stream).unwrap();
+
+    // Reference: 1-row serial calls (hits rows <= 4 serial path)
+    for r in 0..total_rows {
+        check(unsafe {
+            ffi::barbatos_qwen4_qsa_indexer_prep_f32(
+                (d_iq_in.as_ptr() as *const f32).add(r * 512),
+                (d_ik_in.as_ptr() as *const f32).add(r * 128),
+                d_iq_n.as_ptr() as *const f32,
+                d_ik_n.as_ptr() as *const f32,
+                (d_iq_ser.as_mut_ptr() as *mut f32).add(r * 512),
+                d_raw_ser.as_mut_ptr() as *mut f32,
+                d_blk_ser.as_mut_ptr() as *mut u8,
+                1,
+                r as i32,
+                max_ctx as i32,
+                n_rot,
+                rope_theta,
+                eps,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+    }
+
+    // Parallel chunks across unaligned boundaries: 5 + 2048 + 19 = 2072
+    for &(pos0, chunk) in &[(0usize, 5usize), (5usize, 2048usize), (2053usize, 19usize)] {
+        check(unsafe {
+            ffi::barbatos_qwen4_qsa_indexer_prep_f32(
+                (d_iq_in.as_ptr() as *const f32).add(pos0 * 512),
+                (d_ik_in.as_ptr() as *const f32).add(pos0 * 128),
+                d_iq_n.as_ptr() as *const f32,
+                d_ik_n.as_ptr() as *const f32,
+                (d_iq_par.as_mut_ptr() as *mut f32).add(pos0 * 512),
+                d_raw_par.as_mut_ptr() as *mut f32,
+                d_blk_par.as_mut_ptr() as *mut u8,
+                chunk as i32,
+                pos0 as i32,
+                max_ctx as i32,
+                n_rot,
+                rope_theta,
+                eps,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+    }
+
+    let mut iq_s = vec![0.0f32; total_rows * 512];
+    let mut iq_p = vec![0.0f32; total_rows * 512];
+    let mut raw_s = vec![0.0f32; 32 * 128];
+    let mut raw_p = vec![0.0f32; 32 * 128];
+    let mut blk_s = vec![0u8; (max_ctx / 4) * 128];
+    let mut blk_p = vec![0u8; (max_ctx / 4) * 128];
+    d_iq_ser.copy_to_host_async(unsafe { std::slice::from_raw_parts_mut(iq_s.as_mut_ptr() as *mut u8, iq_s.len() * 4) }, &stream).unwrap();
+    d_iq_par.copy_to_host_async(unsafe { std::slice::from_raw_parts_mut(iq_p.as_mut_ptr() as *mut u8, iq_p.len() * 4) }, &stream).unwrap();
+    d_raw_ser.copy_to_host_async(unsafe { std::slice::from_raw_parts_mut(raw_s.as_mut_ptr() as *mut u8, raw_s.len() * 4) }, &stream).unwrap();
+    d_raw_par.copy_to_host_async(unsafe { std::slice::from_raw_parts_mut(raw_p.as_mut_ptr() as *mut u8, raw_p.len() * 4) }, &stream).unwrap();
+    d_blk_ser.copy_to_host_async(&mut blk_s, &stream).unwrap();
+    d_blk_par.copy_to_host_async(&mut blk_p, &stream).unwrap();
+    stream.sync().unwrap();
+
+    assert_eq!(iq_s, iq_p, "parallel indexer_prep idx_q_out mismatch");
+    assert_eq!(raw_s, raw_p, "parallel indexer_prep ring cache mismatch");
+    assert_eq!(blk_s, blk_p, "parallel indexer_prep idx_k_blk_cache mismatch");
+    eprintln!("Parallel indexer_prep (chunks 5+2048+19) bit-exact parity PASS");
+}
+
+#[test]
+fn cuda_qwen4_qsa_nvfp4_prefill_2stage_boundary_parity() {
+    let stream = CudaStream::new().unwrap();
+    // Straddle budget=2048 AND exceed budget+budget/2=3072 in ONE chunk: pos_start=2000, rows=1536!
+    let pos_start = 2000usize;
+    let rows = 1536usize;
+    let seq_len = pos_start + rows;
+    let n_head = 16usize;
+    let n_head_kv = 2usize;
+    let head_dim = 256usize;
+    let budget = 2048i32;
+
+    let mut state = 0x3a1c_90e5_44b2_7711u64;
+    let mut next_f = || -> f32 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (((state >> 40) as u32) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+    };
+    let to_bytes =
+        |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+
+    let h_k: Vec<f32> = (0..seq_len * n_head_kv * head_dim).map(|_| next_f() * 0.7).collect();
+    let h_v: Vec<f32> = (0..seq_len * n_head_kv * head_dim).map(|_| next_f() * 0.7).collect();
+    let h_kn = vec![1.0f32; head_dim];
+    let h_q: Vec<f32> = (0..rows * n_head * head_dim).map(|_| next_f() * 0.5).collect();
+    let h_gate: Vec<f32> = (0..rows * n_head * head_dim).map(|_| next_f() * 0.5).collect();
+    let h_iq: Vec<f32> = (0..rows * 4 * 128).map(|_| next_f() * 0.4).collect();
+    let h_ik: Vec<u8> = (0..(seq_len / 4) * 128)
+        .map(|_| (((next_f().abs() * 40.0) as u8) & 0x3f) | 0x20)
+        .collect();
+
+    let mut d_k_in = DeviceBuf::alloc(h_k.len() * 4).unwrap();
+    let mut d_v_in = DeviceBuf::alloc(h_v.len() * 4).unwrap();
+    let mut d_kn = DeviceBuf::alloc(head_dim * 4).unwrap();
+    let mut d_k_fp8 = DeviceBuf::alloc(seq_len * n_head_kv * head_dim).unwrap();
+    let mut d_v_fp8 = DeviceBuf::alloc(seq_len * n_head_kv * head_dim).unwrap();
+    let mut d_k_nv4 = DeviceBuf::alloc(seq_len * n_head_kv * (head_dim / 2)).unwrap();
+    let mut d_v_nv4 = DeviceBuf::alloc(seq_len * n_head_kv * (head_dim / 2)).unwrap();
+    let mut d_ks_nv4 = DeviceBuf::alloc(seq_len * n_head_kv * 32).unwrap();
+    let mut d_vs_nv4 = DeviceBuf::alloc(seq_len * n_head_kv * 32).unwrap();
+    let mut d_q = DeviceBuf::alloc(h_q.len() * 4).unwrap();
+    let mut d_gate = DeviceBuf::alloc(h_gate.len() * 4).unwrap();
+    let mut d_iq = DeviceBuf::alloc(h_iq.len() * 4).unwrap();
+    let mut d_ik = DeviceBuf::alloc(h_ik.len()).unwrap();
+    let mut d_out_fp8 = DeviceBuf::alloc(rows * n_head * head_dim * 4).unwrap();
+    let mut d_out_nv4 = DeviceBuf::alloc(rows * n_head * head_dim * 4).unwrap();
+    let mut d_split = DeviceBuf::alloc(12 * 1024 * 1024).unwrap();
+
+    d_k_in.copy_from_host_async(to_bytes(&h_k), &stream).unwrap();
+    d_v_in.copy_from_host_async(to_bytes(&h_v), &stream).unwrap();
+    d_kn.copy_from_host_async(to_bytes(&h_kn), &stream).unwrap();
+    d_q.copy_from_host_async(to_bytes(&h_q), &stream).unwrap();
+    d_gate.copy_from_host_async(to_bytes(&h_gate), &stream).unwrap();
+    d_iq.copy_from_host_async(to_bytes(&h_iq), &stream).unwrap();
+    d_ik.copy_from_host_async(&h_ik, &stream).unwrap();
+
+    // Commit identical K/V into both FP8 and NVFP4 caches
+    check(unsafe {
+        ffi::barbatos_qwen4_qsa_kv_commit_f32(
+            d_k_in.as_ptr() as *const f32,
+            d_v_in.as_ptr() as *const f32,
+            d_kn.as_ptr() as *const f32,
+            d_k_fp8.as_mut_ptr() as *mut u8,
+            d_v_fp8.as_mut_ptr() as *mut u8,
+            seq_len as i32,
+            0,
+            seq_len as i32,
+            n_head_kv as i32,
+            head_dim as i32,
+            64,
+            10_000_000.0,
+            1e-6,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    check(unsafe {
+        ffi::barbatos_qwen4_qsa_kv_commit_nvfp4_f32(
+            d_k_in.as_ptr() as *const f32,
+            d_v_in.as_ptr() as *const f32,
+            d_kn.as_ptr() as *const f32,
+            d_k_nv4.as_mut_ptr() as *mut u8,
+            d_v_nv4.as_mut_ptr() as *mut u8,
+            d_ks_nv4.as_mut_ptr() as *mut u8,
+            d_vs_nv4.as_mut_ptr() as *mut u8,
+            seq_len as i32,
+            0,
+            seq_len as i32,
+            n_head_kv as i32,
+            head_dim as i32,
+            64,
+            10_000_000.0,
+            1e-6,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+
+    // FP8 2-stage reference
+    check(unsafe {
+        ffi::barbatos_qwen4_qsa_attn_gate_splitk_f32(
+            d_q.as_ptr() as *const f32,
+            d_gate.as_ptr() as *const f32,
+            d_k_fp8.as_ptr() as *const u8,
+            d_v_fp8.as_ptr() as *const u8,
+            d_iq.as_ptr() as *const f32,
+            d_ik.as_ptr() as *const u8,
+            d_out_fp8.as_mut_ptr() as *mut f32,
+            d_split.as_mut_ptr(),
+            rows as i32,
+            pos_start as i32,
+            n_head as i32,
+            n_head_kv as i32,
+            head_dim as i32,
+            budget,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+
+    // Native NVFP4 2-stage prefill with NULL shadow pointers (proves zero shadow dequant!)
+    check(unsafe {
+        ffi::barbatos_qwen4_qsa_attn_gate_splitk_nvfp4_f32(
+            d_q.as_ptr() as *const f32,
+            d_gate.as_ptr() as *const f32,
+            d_k_nv4.as_ptr() as *const u8,
+            d_v_nv4.as_ptr() as *const u8,
+            d_ks_nv4.as_ptr() as *const u8,
+            d_vs_nv4.as_ptr() as *const u8,
+            d_iq.as_ptr() as *const f32,
+            d_ik.as_ptr() as *const u8,
+            d_out_nv4.as_mut_ptr() as *mut f32,
+            d_split.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            rows as i32,
+            pos_start as i32,
+            n_head as i32,
+            n_head_kv as i32,
+            head_dim as i32,
+            budget,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+
+    let mut out_fp8 = vec![0.0f32; rows * n_head * head_dim];
+    let mut out_nv4 = vec![0.0f32; rows * n_head * head_dim];
+    d_out_fp8.copy_to_host_async(unsafe { std::slice::from_raw_parts_mut(out_fp8.as_mut_ptr() as *mut u8, out_fp8.len() * 4) }, &stream).unwrap();
+    d_out_nv4.copy_to_host_async(unsafe { std::slice::from_raw_parts_mut(out_nv4.as_mut_ptr() as *mut u8, out_nv4.len() * 4) }, &stream).unwrap();
+    stream.sync().unwrap();
+
+    let mut max_err = 0.0f32;
+    let mut sum_sq = 0.0f64;
+    for (&a, &b) in out_fp8.iter().zip(out_nv4.iter()) {
+        assert!(b.is_finite(), "non-finite NVFP4 2-stage output");
+        let e = (a - b).abs();
+        max_err = max_err.max(e);
+        sum_sq += (e as f64) * (e as f64);
+    }
+    let rms = (sum_sq / out_fp8.len() as f64).sqrt();
+    eprintln!(
+        "NVFP4 2-stage budget-straddling prefill (pos={pos_start}, rows={rows}, null shadow): max_err={max_err:.5}, rms={rms:.5}"
+    );
+    assert!(rms < 0.01 && max_err < 0.05, "NVFP4 2-stage parity failed: max={max_err}, rms={rms}");
 }

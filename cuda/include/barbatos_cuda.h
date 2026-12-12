@@ -1620,6 +1620,17 @@ int32_t barbatos_qwen4_hc_up_q8_mix_q8_multi_f32(
     void* stream
 );
 
+int32_t barbatos_qwen4_hc_up_q8_mix_preq_f32(
+    const void* up_q8_soa,
+    const void* z_q8_1,
+    const float* h_norm,
+    float* mixed_out,
+    int32_t rows,
+    int32_t h_dim,
+    int32_t lowrank,
+    void* stream
+);
+
 // ---- Qwen4-35B-A3B DFlash2 Block-8 Speculative Drafter (qwen4_dflash2.cu) ----
 
 int32_t barbatos_qdf2_quantize_bf16_to_q8_soa(
