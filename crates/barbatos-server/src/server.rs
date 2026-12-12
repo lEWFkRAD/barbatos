@@ -684,6 +684,17 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
         0.0
     };
     let (cb_steps, cb_toks) = p.continuous_batch_stats();
+    let (
+        tok_read,
+        tok_prefill_eval,
+        tok_cached,
+        tok_gen,
+        completed_turns,
+        last_decode_tps,
+        last_prefill_tps,
+        uptime_secs,
+    ) = p.live_token_telemetry();
+    let slots_summary = p.aggregate_slots_summary();
     json!({
         "enabled": true,
         "peer_model": p.model_name,
@@ -692,6 +703,17 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
         "qwen4_chat_lanes": p.num_chat_lanes(),
         "qwen4_active_turns": p.active_turns_count(),
         "qwen4_interactive_turns": p.interactive_turns_count(),
+        "qwen4_prefilling_turns": p.prefilling_turns_count(),
+        "qwen4_decoding_turns": p.decoding_turns_count(),
+        "tokens_read_total": tok_read,
+        "tokens_prefill_eval_total": tok_prefill_eval,
+        "tokens_cached_total": tok_cached,
+        "tokens_generated_total": tok_gen,
+        "completed_turns_total": completed_turns,
+        "last_decode_tps": last_decode_tps,
+        "last_prefill_tps": last_prefill_tps,
+        "uptime_secs": uptime_secs,
+        "slots_summary": slots_summary,
         "qwen4_df2_max_batch": p.df2_max_batch(),
         "qwen4_max_ctx": p.max_ctx(),
         "qwen4_default_passes": p.default_loop_passes(),

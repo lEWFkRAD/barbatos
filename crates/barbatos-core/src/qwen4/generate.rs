@@ -625,6 +625,7 @@ impl Qwen4PeerRuntime {
         let prefill_topk_k = prepared
             .logprobs
             .then_some(prepared.top_logprobs.clamp(1, 64));
+        let t_prefill = std::time::Instant::now();
         let (next_tok, first_topk, active_passes, cached_prompt_tokens, loop_mode) = match self
             .prefill_turn(
                 &mut prepared.slot,
@@ -668,6 +669,25 @@ impl Qwen4PeerRuntime {
                 loop_mode,
             ),
         };
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let eval_toks = prompt_len.saturating_sub(cached_prompt_tokens);
+            self.total_prompt_tokens.fetch_add(prompt_len as u64, Relaxed);
+            self.total_cached_prompt_tokens
+                .fetch_add(cached_prompt_tokens as u64, Relaxed);
+            self.total_prefill_eval_tokens
+                .fetch_add(eval_toks as u64, Relaxed);
+            if eval_toks >= 32 {
+                let dt = t_prefill.elapsed().as_secs_f64().max(1e-4);
+                let ptps_x10 = ((eval_toks as f64 / dt) * 10.0).round() as u64;
+                if ptps_x10 > 0 {
+                    self.last_prefill_tps_x10.store(ptps_x10, Relaxed);
+                }
+            }
+            if let Some(hint) = self.slot_pos_hints.get(prepared.parent_slot_idx) {
+                hint.store(prepared.slot.pos, Relaxed);
+            }
+        }
 
         self.run_decode_loop(
             prepared,
@@ -1378,6 +1398,8 @@ impl Qwen4PeerRuntime {
         };
         let spec_allowed = std::env::var("BARBATOS_QWEN4_DISABLE_SPEC").is_err();
 
+        let telemetry_slot_idx = prepared.parent_slot_idx;
+        let telemetry_slot_base_pos = slot.pos;
         let mut emit_and_parse = |ps: &mut StreamParseState,
                                       tok: u32,
                                       tir_fsm: &barbatos_tir::TirSessionFsm,
@@ -1386,6 +1408,23 @@ impl Qwen4PeerRuntime {
             ps.out_ids.push(tok);
             ps.history_ids.push(tok);
             ps.step_toks += 1;
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                self.total_generated_tokens.fetch_add(1, Relaxed);
+                let n = ps.out_ids.len();
+                if (n & 7) == 0 {
+                    if let Some(hint) = self.slot_pos_hints.get(telemetry_slot_idx) {
+                        hint.store(telemetry_slot_base_pos.saturating_add(n).min(self.max_ctx), Relaxed);
+                    }
+                    let dt = t_dec.elapsed().as_secs_f64();
+                    if dt >= 0.05 {
+                        let tps_x10 = ((n as f64 / dt) * 10.0).round() as u64;
+                        if tps_x10 > 0 {
+                            self.last_decode_tps_x10.store(tps_x10, Relaxed);
+                        }
+                    }
+                }
+            }
 
             // O(1) amortized incremental UTF-8 decode + `<think>` / `</think>` + `<tool_batch>` + `<tool_call>` parser
             ps.utf8_buf.extend_from_slice(self.tokenizer.token_bytes(tok));
@@ -2084,9 +2123,21 @@ impl Qwen4PeerRuntime {
             }
         }
         let elapsed = t_dec.elapsed().as_secs_f64().max(1e-6);
+        let final_tps = ps.out_ids.len() as f64 / elapsed;
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.total_completed_turns.fetch_add(1, Relaxed);
+            if let Some(hint) = self.slot_pos_hints.get(telemetry_slot_idx) {
+                hint.store(slot.pos, Relaxed);
+            }
+            if ps.out_ids.len() >= 4 && final_tps.is_finite() && final_tps > 0.0 {
+                self.last_decode_tps_x10
+                    .store((final_tps * 10.0).round() as u64, Relaxed);
+            }
+        }
         Ok((
             ps.out_ids.len(),
-            ps.out_ids.len() as f64 / elapsed,
+            final_tps,
             active_passes,
             prompt_len,
             cached_prompt_tokens,
