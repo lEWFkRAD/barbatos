@@ -249,6 +249,8 @@ pub struct Qwen4SlotStateGpu {
     pub conv_snap: Option<Qwen4RecurrentSnap>,
     /// Cached Blackwell CUDA Graphs for single-token decode: keyed by `(cfg_key, slot_uid, topk_k)`
     pub decode_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, u64, usize), CudaGraphExec>,
+    /// Cached Blackwell CUDA Graphs for single-token sampled/penalized/overlay decode: keyed by `(cfg_key, slot_uid)`
+    pub sampled_decode_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, u64), CudaGraphExec>,
     /// Cached Blackwell CUDA Graphs for multi-row speculative verify (`rows = 2..=8`): keyed by `(cfg_key, slot_uid, rows)`
     pub verify_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, u64, usize), CudaGraphExec>,
     pub graph_captures: u64,
@@ -426,6 +428,7 @@ impl Qwen4SlotStateGpu {
             prefix_snap: None,
             conv_snap: None,
             decode_graphs: std::collections::HashMap::new(),
+            sampled_decode_graphs: std::collections::HashMap::new(),
             verify_graphs: std::collections::HashMap::new(),
             graph_captures: 0,
             graph_replays: 0,

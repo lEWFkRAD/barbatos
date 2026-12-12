@@ -157,10 +157,11 @@ __global__ void __launch_bounds__(256) qwen4_gdn_conv1d_silu_batch_snap_kernel(
 }
 
 // Batched K-step Zero-Snapshot Log-Only Gated DeltaNet recurrence across `batch` independent Qwen4 slots!
+// Vectorized float4 (LDG.128) Batched Speculative Log-Only GDN Recurrence (zero-spill, STACK:0!)
 // Reads `ssm_ptrs[b]` READ-ONLY (zero SSM snapshot write storm!), writes `out[b*k_steps + r]` and
 // compact pre-normalized `gdn_log_visit[(b*k_steps + r) * log_row_stride]`.
-// Grid: (num_v_heads, 4, batch), Block: 128
-__global__ void __launch_bounds__(128, 4) qwen4_gdn_recurrence_128_batch_log_kernel(
+// Grid: (num_v_heads, 1, batch), Block: 256 (8 warps x 16 k-rows, 32 lanes x float4 = full 128 v-row!).
+__global__ void __launch_bounds__(256, 2) qwen4_gdn_recurrence_128_batch_log_kernel(
     const float* __restrict__ qkv_silu,    // [batch * k_steps, conv_dim]
     const float* __restrict__ alpha,       // [batch * k_steps, num_v_heads]
     const float* __restrict__ beta_raw,    // [batch * k_steps, num_v_heads]
@@ -175,15 +176,13 @@ __global__ void __launch_bounds__(128, 4) qwen4_gdn_recurrence_128_batch_log_ker
     int32_t num_v_heads
 ) {
     const int hv = blockIdx.x;
-    const int v_blk = blockIdx.y;
     const int b = blockIdx.z;
-    if (hv >= num_v_heads || v_blk >= 4 || b >= batch) return;
+    if (hv >= num_v_heads || b >= batch) return;
     const int hk = hv % num_k_heads;
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int v = v_blk * 32 + lane;
-    const int k_base = warp * 32;
+    const int tid = threadIdx.x;    // 0..255
+    const int lane = tid & 31;      // 0..31 -> float4 v_vec index
+    const int warp = tid >> 5;      // 0..7  -> k_blk (16 k-rows per warp)
+    const int k_base = warp * 16;
     const int conv_dim = (num_k_heads * 2 + num_v_heads) * 128;
     const int q_off = hk * 128;
     const int k_off = num_k_heads * 128 + hk * 128;
@@ -200,30 +199,33 @@ __global__ void __launch_bounds__(128, 4) qwen4_gdn_recurrence_128_batch_log_ker
     __shared__ float s_k[128];
     __shared__ float s_red_q[4];
     __shared__ float s_red_k[4];
-    __shared__ float s_part_kv[4][32];
-    __shared__ float s_part_ov[4][32];
+    __shared__ float4 s_part_kv[8][32];
+    __shared__ float4 s_part_ov[8][32];
     __shared__ float s_q_inv;
     __shared__ float s_k_inv;
 
     barbatos_pdl_wait();
-    const float* st_head = reinterpret_cast<const float*>(ssm_ptrs[b]) + (size_t)hv * 128 * 128;
-    float col[32];
-#pragma unroll 4
-    for (int kk = 0; kk < 32; ++kk) {
-        col[kk] = st_head[(size_t)(k_base + kk) * 128 + v];
+    const float4* st_head = reinterpret_cast<const float4*>(
+        reinterpret_cast<const float*>(ssm_ptrs[b]) + (size_t)hv * 128 * 128);
+    float4 col[16];
+#pragma unroll
+    for (int kk = 0; kk < 16; ++kk) {
+        col[kk] = st_head[(size_t)(k_base + kk) * 32 + lane];
     }
 
     for (int r = 0; r < k_steps; ++r) {
         const size_t row = (size_t)b * k_steps + r;
         const float* row_qkv = qkv_silu + row * conv_dim;
-        const float qv = row_qkv[q_off + tid];
-        const float kv = row_qkv[k_off + tid];
-
-        const float q_sq = warp_sum_gdn(qv * qv);
-        const float k_sq = warp_sum_gdn(kv * kv);
-        if (lane == 0) {
-            s_red_q[warp] = q_sq;
-            s_red_k[warp] = k_sq;
+        float qv = 0.0f, kv = 0.0f;
+        if (tid < 128) {
+            qv = row_qkv[q_off + tid];
+            kv = row_qkv[k_off + tid];
+            const float q_sq = warp_sum_gdn(qv * qv);
+            const float k_sq = warp_sum_gdn(kv * kv);
+            if (lane == 0) {
+                s_red_q[warp] = q_sq;
+                s_red_k[warp] = k_sq;
+            }
         }
         __syncthreads();
         if (warp == 0) {
@@ -237,60 +239,93 @@ __global__ void __launch_bounds__(128, 4) qwen4_gdn_recurrence_128_batch_log_ker
             }
         }
         __syncthreads();
-        const float sk_val = kv * s_k_inv;
-        s_q[tid] = qv * s_q_inv;
-        s_k[tid] = sk_val;
+        if (tid < 128) {
+            const float sk_val = kv * s_k_inv;
+            s_q[tid] = qv * s_q_inv;
+            s_k[tid] = sk_val;
+            if (hv < num_k_heads) {
+                float* log_row = gdn_log_visit + row * log_row_stride;
+                log_row[hk * 128 + tid] = sk_val;
+            }
+        }
         __syncthreads();
 
         const float decay = __expf(a_val * softplus_f(alpha[row * num_v_heads + hv] + dt_b));
         const float beta = sigmoid_f(beta_raw[row * num_v_heads + hv]);
-        const float vt = row_qkv[v_off + v];
+        const float4 vt = reinterpret_cast<const float4*>(row_qkv + v_off)[lane];
 
-        float* log_row = gdn_log_visit + row * log_row_stride;
-        if (hv < num_k_heads && v_blk == 0) {
-            log_row[hk * 128 + tid] = sk_val;
-        }
         if (warp == 0) {
-            log_row[log_k_elems + hv * 128 + v] = vt;
-            if (v_blk == 0 && lane == 0) {
+            float* log_row = gdn_log_visit + row * log_row_stride;
+            float* lv = log_row + log_k_elems + hv * 128 + lane * 4;
+            lv[0] = vt.x; lv[1] = vt.y; lv[2] = vt.z; lv[3] = vt.w;
+            if (lane == 0) {
                 log_row[log_k_elems + log_v_elems + hv] = decay;
                 log_row[log_k_elems + log_v_elems + num_v_heads + hv] = beta;
             }
         }
 
-        float kv_p = 0.0f;
-#pragma unroll 4
-        for (int kk = 0; kk < 32; ++kk) {
-            const float sv = col[kk] * decay;
+        float4 kv_p = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const float sk = s_k[k_base + kk];
+            float4 sv = col[kk];
+            sv.x *= decay; sv.y *= decay; sv.z *= decay; sv.w *= decay;
             col[kk] = sv;
-            kv_p = fmaf(sv, s_k[k_base + kk], kv_p);
+            kv_p.x = fmaf(sv.x, sk, kv_p.x);
+            kv_p.y = fmaf(sv.y, sk, kv_p.y);
+            kv_p.z = fmaf(sv.z, sk, kv_p.z);
+            kv_p.w = fmaf(sv.w, sk, kv_p.w);
         }
         s_part_kv[warp][lane] = kv_p;
         __syncthreads();
-        const float kv_mem = s_part_kv[0][lane] + s_part_kv[1][lane] + s_part_kv[2][lane] + s_part_kv[3][lane];
+        float4 kv_mem = s_part_kv[0][lane];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float4 t = s_part_kv[w][lane];
+            kv_mem.x += t.x; kv_mem.y += t.y; kv_mem.z += t.z; kv_mem.w += t.w;
+        }
 
-        const float delta = (vt - kv_mem) * beta;
-        float ov_p = 0.0f;
-#pragma unroll 4
-        for (int kk = 0; kk < 32; ++kk) {
-            const float sv = fmaf(s_k[k_base + kk], delta, col[kk]);
+        const float4 delta = make_float4(
+            (vt.x - kv_mem.x) * beta,
+            (vt.y - kv_mem.y) * beta,
+            (vt.z - kv_mem.z) * beta,
+            (vt.w - kv_mem.w) * beta
+        );
+        float4 ov_p = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const float sk = s_k[k_base + kk];
+            const float sq = s_q[k_base + kk];
+            float4 sv = col[kk];
+            sv.x = fmaf(sk, delta.x, sv.x);
+            sv.y = fmaf(sk, delta.y, sv.y);
+            sv.z = fmaf(sk, delta.z, sv.z);
+            sv.w = fmaf(sk, delta.w, sv.w);
             col[kk] = sv;
-            ov_p = fmaf(sv, s_q[k_base + kk], ov_p);
+            ov_p.x = fmaf(sv.x, sq, ov_p.x);
+            ov_p.y = fmaf(sv.y, sq, ov_p.y);
+            ov_p.z = fmaf(sv.z, sq, ov_p.z);
+            ov_p.w = fmaf(sv.w, sq, ov_p.w);
         }
         s_part_ov[warp][lane] = ov_p;
         __syncthreads();
         if (warp == 0) {
-            out[row * num_v_heads * 128 + hv * 128 + v] =
-                s_part_ov[0][lane] + s_part_ov[1][lane] + s_part_ov[2][lane] + s_part_ov[3][lane];
+            float4 ov = s_part_ov[0][lane];
+#pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                const float4 t = s_part_ov[w][lane];
+                ov.x += t.x; ov.y += t.y; ov.z += t.z; ov.w += t.w;
+            }
+            reinterpret_cast<float4*>(out + row * num_v_heads * 128 + hv * 128)[lane] = ov;
         }
         __syncthreads();
     }
     barbatos_pdl_launch_dependents();
 }
 
-// Single-launch GPU commit/replay across ALL `n_lin` visits x ALL `batch` lanes with per-lane `keep_lens[b]`!
-// Grid: (num_v_heads, 4, n_lin * batch), Block: 128
-__global__ void __launch_bounds__(128, 4) qwen4_gdn_commit_batch_all_128_kernel(
+// Vectorized float4 (LDG.128/STG.128) Single-launch GPU commit/replay across ALL `n_lin` visits x ALL `batch` lanes!
+// Grid: (num_v_heads, 1, n_lin * batch), Block: 256
+__global__ void __launch_bounds__(256, 2) qwen4_gdn_commit_batch_all_128_kernel(
     const uint64_t* __restrict__ ssm_ptrs_all, // [n_lin * batch] indexed by lin * batch + b
     const float* __restrict__ gdn_log_all,     // [n_lin, batch, k_steps, log_row_stride]
     const int32_t* __restrict__ keep_lens,     // [batch] each in 1..=k_steps
@@ -301,11 +336,10 @@ __global__ void __launch_bounds__(128, 4) qwen4_gdn_commit_batch_all_128_kernel(
     int32_t num_v_heads
 ) {
     const int hv = blockIdx.x;
-    const int v_blk = blockIdx.y;
     const int lin_b = blockIdx.z;
     const int lin = lin_b / batch;
     const int b = lin_b % batch;
-    if (hv >= num_v_heads || v_blk >= 4 || lin >= n_lin) return;
+    if (hv >= num_v_heads || lin >= n_lin) return;
     const int keep_len = keep_lens[b];
     if (keep_len <= 0) return;
 
@@ -313,57 +347,79 @@ __global__ void __launch_bounds__(128, 4) qwen4_gdn_commit_batch_all_128_kernel(
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int v = v_blk * 32 + lane;
-    const int k_base = warp * 32;
+    const int k_base = warp * 16;
 
     const int log_k_elems = num_k_heads * 128;
     const int log_v_elems = num_v_heads * 128;
     const int log_row_stride = log_k_elems + log_v_elems + 2 * num_v_heads;
     const size_t log_visit_stride = (size_t)batch * k_steps * log_row_stride;
 
-    float* st_dst = reinterpret_cast<float*>(ssm_ptrs_all[(size_t)lin * batch + b]) + (size_t)hv * 128 * 128;
+    float4* st_dst = reinterpret_cast<float4*>(
+        reinterpret_cast<float*>(ssm_ptrs_all[(size_t)lin * batch + b]) + (size_t)hv * 128 * 128);
     const float* log_lane = gdn_log_all + (size_t)lin * log_visit_stride + ((size_t)b * k_steps) * log_row_stride;
 
     __shared__ float s_k[128];
-    __shared__ float s_part_kv[4][32];
+    __shared__ float4 s_part_kv[8][32];
 
     barbatos_pdl_wait();
-    float col[32];
-#pragma unroll 4
-    for (int kk = 0; kk < 32; ++kk) {
-        col[kk] = st_dst[(size_t)(k_base + kk) * 128 + v];
+    float4 col[16];
+#pragma unroll
+    for (int kk = 0; kk < 16; ++kk) {
+        col[kk] = st_dst[(size_t)(k_base + kk) * 32 + lane];
     }
 
     for (int r = 0; r < keep_len; ++r) {
         const float* log_row = log_lane + (size_t)r * log_row_stride;
-        s_k[tid] = log_row[hk * 128 + tid];
-        const float vt = log_row[log_k_elems + hv * 128 + v];
+        if (tid < 128) s_k[tid] = log_row[hk * 128 + tid];
+        const float* lv = log_row + log_k_elems + hv * 128 + lane * 4;
+        const float4 vt = make_float4(lv[0], lv[1], lv[2], lv[3]);
         const float decay = log_row[log_k_elems + log_v_elems + hv];
         const float beta = log_row[log_k_elems + log_v_elems + num_v_heads + hv];
         __syncthreads();
 
-        float kv_p = 0.0f;
-#pragma unroll 4
-        for (int kk = 0; kk < 32; ++kk) {
-            const float sv = col[kk] * decay;
+        float4 kv_p = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const float sk = s_k[k_base + kk];
+            float4 sv = col[kk];
+            sv.x *= decay; sv.y *= decay; sv.z *= decay; sv.w *= decay;
             col[kk] = sv;
-            kv_p = fmaf(sv, s_k[k_base + kk], kv_p);
+            kv_p.x = fmaf(sv.x, sk, kv_p.x);
+            kv_p.y = fmaf(sv.y, sk, kv_p.y);
+            kv_p.z = fmaf(sv.z, sk, kv_p.z);
+            kv_p.w = fmaf(sv.w, sk, kv_p.w);
         }
         s_part_kv[warp][lane] = kv_p;
         __syncthreads();
-        const float kv_mem = s_part_kv[0][lane] + s_part_kv[1][lane] + s_part_kv[2][lane] + s_part_kv[3][lane];
+        float4 kv_mem = s_part_kv[0][lane];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float4 t = s_part_kv[w][lane];
+            kv_mem.x += t.x; kv_mem.y += t.y; kv_mem.z += t.z; kv_mem.w += t.w;
+        }
 
-        const float delta = (vt - kv_mem) * beta;
-#pragma unroll 4
-        for (int kk = 0; kk < 32; ++kk) {
-            col[kk] = fmaf(s_k[k_base + kk], delta, col[kk]);
+        const float4 delta = make_float4(
+            (vt.x - kv_mem.x) * beta,
+            (vt.y - kv_mem.y) * beta,
+            (vt.z - kv_mem.z) * beta,
+            (vt.w - kv_mem.w) * beta
+        );
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const float sk = s_k[k_base + kk];
+            float4 sv = col[kk];
+            sv.x = fmaf(sk, delta.x, sv.x);
+            sv.y = fmaf(sk, delta.y, sv.y);
+            sv.z = fmaf(sk, delta.z, sv.z);
+            sv.w = fmaf(sk, delta.w, sv.w);
+            col[kk] = sv;
         }
         __syncthreads();
     }
 
-#pragma unroll 4
-    for (int kk = 0; kk < 32; ++kk) {
-        st_dst[(size_t)(k_base + kk) * 128 + v] = col[kk];
+#pragma unroll
+    for (int kk = 0; kk < 16; ++kk) {
+        st_dst[(size_t)(k_base + kk) * 32 + lane] = col[kk];
     }
     barbatos_pdl_launch_dependents();
 }
@@ -685,13 +741,9 @@ __global__ void qwen4_gdn_conv1d_silu_snap_kernel(
     barbatos_pdl_launch_dependents();
 }
 
-// Exact Gated Delta Rule recurrence for all 32 V-heads (1 CTA per V-head, 128 threads = 1 thread per V-dim column!).
-// State layout: `ssm_state[num_v_heads, 128, 128]` indexed `[hv * 16384 + k * 128 + v]` -> 100% coalesced across v=0..127!
-// High-occupancy zero-spill Gated Delta Rule recurrence for head_dim == 128.
-// Grid: (num_v_heads, 4) = 128 CTAs (4x SM occupancy on Blackwell!), Block: 128 threads (4 warps x 32 lanes).
-//   - blockIdx.x = hv (0..31), blockIdx.y = v_blk (0..3) -> v = v_blk*32 + lane (100% coalesced across lane 0..31!)
-//   - warp (0..3) owns k_base = warp*32 .. k_base+31 -> ONLY 32 floats per thread (ZERO local-memory register spill!)
-__global__ void __launch_bounds__(128, 4) qwen4_gdn_recurrence_128_kernel(
+// Vectorized float4 (LDG.128/STG.128) zero-spill Gated Delta Rule recurrence for head_dim == 128.
+// Grid: (num_v_heads, 1), Block: 256 (8 warps x 16 k-rows, 32 lanes x float4 = full 128 v-row, STACK:0!).
+__global__ void __launch_bounds__(256, 2) qwen4_gdn_recurrence_128_kernel(
     const float* __restrict__ qkv_silu,
     const float* __restrict__ alpha,
     const float* __restrict__ beta_raw,
@@ -704,14 +756,12 @@ __global__ void __launch_bounds__(128, 4) qwen4_gdn_recurrence_128_kernel(
     int32_t num_v_heads
 ) {
     const int hv = blockIdx.x;
-    const int v_blk = blockIdx.y;
-    if (hv >= num_v_heads || v_blk >= 4) return;
+    if (hv >= num_v_heads) return;
     const int hk = hv % num_k_heads;
-    const int tid = threadIdx.x;    // 0..127
-    const int lane = tid & 31;      // 0..31 -> v_local
-    const int warp = tid >> 5;      // 0..3  -> k_blk
-    const int v = v_blk * 32 + lane;
-    const int k_base = warp * 32;
+    const int tid = threadIdx.x;    // 0..255
+    const int lane = tid & 31;      // 0..31 -> float4 v_vec index
+    const int warp = tid >> 5;      // 0..7  -> k_blk (16 k-rows per warp)
+    const int k_base = warp * 16;
     const int conv_dim = (num_k_heads * 2 + num_v_heads) * 128;
     const int q_off = hk * 128;
     const int k_off = num_k_heads * 128 + hk * 128;
@@ -724,30 +774,31 @@ __global__ void __launch_bounds__(128, 4) qwen4_gdn_recurrence_128_kernel(
     __shared__ float s_k[128];
     __shared__ float s_red_q[4];
     __shared__ float s_red_k[4];
-    __shared__ float s_part_kv[4][32];
-    __shared__ float s_part_ov[4][32];
+    __shared__ float4 s_part_kv[8][32];
+    __shared__ float4 s_part_ov[8][32];
     __shared__ float s_q_inv;
     __shared__ float s_k_inv;
 
     barbatos_pdl_wait();
-    float* st_head = ssm_state + (size_t)hv * 128 * 128;
-    float col[32];
-#pragma unroll 4
-    for (int kk = 0; kk < 32; ++kk) {
-        col[kk] = st_head[(size_t)(k_base + kk) * 128 + v];
+    float4* st_head = reinterpret_cast<float4*>(ssm_state + (size_t)hv * 128 * 128);
+    float4 col[16];
+#pragma unroll
+    for (int kk = 0; kk < 16; ++kk) {
+        col[kk] = st_head[(size_t)(k_base + kk) * 32 + lane];
     }
 
     for (int r = 0; r < rows; ++r) {
         const float* row_qkv = qkv_silu + (size_t)r * conv_dim;
-        const float qv = row_qkv[q_off + tid];
-        const float kv = row_qkv[k_off + tid];
-
-        // Combined Q + K L2-norm reduction (1 barrier instead of 4!)
-        const float q_sq = warp_sum_gdn(qv * qv);
-        const float k_sq = warp_sum_gdn(kv * kv);
-        if (lane == 0) {
-            s_red_q[warp] = q_sq;
-            s_red_k[warp] = k_sq;
+        float qv = 0.0f, kv = 0.0f;
+        if (tid < 128) {
+            qv = row_qkv[q_off + tid];
+            kv = row_qkv[k_off + tid];
+            const float q_sq = warp_sum_gdn(qv * qv);
+            const float k_sq = warp_sum_gdn(kv * kv);
+            if (lane == 0) {
+                s_red_q[warp] = q_sq;
+                s_red_k[warp] = k_sq;
+            }
         }
         __syncthreads();
         if (warp == 0) {
@@ -761,55 +812,83 @@ __global__ void __launch_bounds__(128, 4) qwen4_gdn_recurrence_128_kernel(
             }
         }
         __syncthreads();
-        s_q[tid] = qv * s_q_inv;
-        s_k[tid] = kv * s_k_inv;
+        if (tid < 128) {
+            s_q[tid] = qv * s_q_inv;
+            s_k[tid] = kv * s_k_inv;
+        }
         __syncthreads();
 
         const float decay = __expf(a_val * softplus_f(alpha[(size_t)r * num_v_heads + hv] + dt_b));
         const float beta = sigmoid_f(beta_raw[(size_t)r * num_v_heads + hv]);
-        const float vt = row_qkv[v_off + v];
+        const float4 vt = reinterpret_cast<const float4*>(row_qkv + v_off)[lane];
 
-        // 1. Decay state and compute partial kv_mem across k_base..k_base+31
-        float kv_p = 0.0f;
-#pragma unroll 4
-        for (int kk = 0; kk < 32; ++kk) {
-            const float sv = col[kk] * decay;
+        float4 kv_p = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const float sk = s_k[k_base + kk];
+            float4 sv = col[kk];
+            sv.x *= decay; sv.y *= decay; sv.z *= decay; sv.w *= decay;
             col[kk] = sv;
-            kv_p = fmaf(sv, s_k[k_base + kk], kv_p);
+            kv_p.x = fmaf(sv.x, sk, kv_p.x);
+            kv_p.y = fmaf(sv.y, sk, kv_p.y);
+            kv_p.z = fmaf(sv.z, sk, kv_p.z);
+            kv_p.w = fmaf(sv.w, sk, kv_p.w);
         }
         s_part_kv[warp][lane] = kv_p;
         __syncthreads();
-        const float kv_mem = s_part_kv[0][lane] + s_part_kv[1][lane] + s_part_kv[2][lane] + s_part_kv[3][lane];
+        float4 kv_mem = s_part_kv[0][lane];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float4 t = s_part_kv[w][lane];
+            kv_mem.x += t.x; kv_mem.y += t.y; kv_mem.z += t.z; kv_mem.w += t.w;
+        }
 
-        // 2. Delta update and partial output across k_base..k_base+31
-        const float delta = (vt - kv_mem) * beta;
-        float ov_p = 0.0f;
-#pragma unroll 4
-        for (int kk = 0; kk < 32; ++kk) {
-            const float sv = fmaf(s_k[k_base + kk], delta, col[kk]);
+        const float4 delta = make_float4(
+            (vt.x - kv_mem.x) * beta,
+            (vt.y - kv_mem.y) * beta,
+            (vt.z - kv_mem.z) * beta,
+            (vt.w - kv_mem.w) * beta
+        );
+        float4 ov_p = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const float sk = s_k[k_base + kk];
+            const float sq = s_q[k_base + kk];
+            float4 sv = col[kk];
+            sv.x = fmaf(sk, delta.x, sv.x);
+            sv.y = fmaf(sk, delta.y, sv.y);
+            sv.z = fmaf(sk, delta.z, sv.z);
+            sv.w = fmaf(sk, delta.w, sv.w);
             col[kk] = sv;
-            ov_p = fmaf(sv, s_q[k_base + kk], ov_p);
+            ov_p.x = fmaf(sv.x, sq, ov_p.x);
+            ov_p.y = fmaf(sv.y, sq, ov_p.y);
+            ov_p.z = fmaf(sv.z, sq, ov_p.z);
+            ov_p.w = fmaf(sv.w, sq, ov_p.w);
         }
         s_part_ov[warp][lane] = ov_p;
         __syncthreads();
         if (warp == 0) {
-            out[(size_t)r * num_v_heads * 128 + hv * 128 + v] =
-                s_part_ov[0][lane] + s_part_ov[1][lane] + s_part_ov[2][lane] + s_part_ov[3][lane];
+            float4 ov = s_part_ov[0][lane];
+#pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                const float4 t = s_part_ov[w][lane];
+                ov.x += t.x; ov.y += t.y; ov.z += t.z; ov.w += t.w;
+            }
+            reinterpret_cast<float4*>(out + (size_t)r * num_v_heads * 128 + hv * 128)[lane] = ov;
         }
         __syncthreads();
     }
 
-#pragma unroll 4
-    for (int kk = 0; kk < 32; ++kk) {
-        st_head[(size_t)(k_base + kk) * 128 + v] = col[kk];
+#pragma unroll
+    for (int kk = 0; kk < 16; ++kk) {
+        st_head[(size_t)(k_base + kk) * 32 + lane] = col[kk];
     }
     barbatos_pdl_launch_dependents();
 }
 
-// Zero-snapshot Log-Only Gated Delta Rule recurrence for speculative block verify (rows <= 16).
-// Reads `ssm_state` read-only (ZERO 756 MiB/step ssm_snaps write storm!), writes `out` and compact
-// pre-normalized `gdn_log_visit[r, ...]` (`k_norm[nk*128], v[nv*128], decay[nv], beta[nv]` = 24.8 KB/row!).
-__global__ void __launch_bounds__(128, 4) qwen4_gdn_recurrence_128_log_kernel(
+// Vectorized float4 (LDG.128) Zero-snapshot Log-Only Gated Delta Rule recurrence for speculative block verify.
+// Grid: (num_v_heads, 1), Block: 256 (8 warps x 16 k-rows, 32 lanes x float4 = full 128 v-row, STACK:0!)
+__global__ void __launch_bounds__(256, 2) qwen4_gdn_recurrence_128_log_kernel(
     const float* __restrict__ qkv_silu,
     const float* __restrict__ alpha,
     const float* __restrict__ beta_raw,
@@ -823,14 +902,12 @@ __global__ void __launch_bounds__(128, 4) qwen4_gdn_recurrence_128_log_kernel(
     int32_t num_v_heads
 ) {
     const int hv = blockIdx.x;
-    const int v_blk = blockIdx.y;
-    if (hv >= num_v_heads || v_blk >= 4) return;
+    if (hv >= num_v_heads) return;
     const int hk = hv % num_k_heads;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int v = v_blk * 32 + lane;
-    const int k_base = warp * 32;
+    const int k_base = warp * 16;
     const int conv_dim = (num_k_heads * 2 + num_v_heads) * 128;
     const int q_off = hk * 128;
     const int k_off = num_k_heads * 128 + hk * 128;
@@ -847,29 +924,31 @@ __global__ void __launch_bounds__(128, 4) qwen4_gdn_recurrence_128_log_kernel(
     __shared__ float s_k[128];
     __shared__ float s_red_q[4];
     __shared__ float s_red_k[4];
-    __shared__ float s_part_kv[4][32];
-    __shared__ float s_part_ov[4][32];
+    __shared__ float4 s_part_kv[8][32];
+    __shared__ float4 s_part_ov[8][32];
     __shared__ float s_q_inv;
     __shared__ float s_k_inv;
 
     barbatos_pdl_wait();
-    const float* st_head = ssm_state + (size_t)hv * 128 * 128;
-    float col[32];
-#pragma unroll 4
-    for (int kk = 0; kk < 32; ++kk) {
-        col[kk] = st_head[(size_t)(k_base + kk) * 128 + v];
+    const float4* st_head = reinterpret_cast<const float4*>(ssm_state + (size_t)hv * 128 * 128);
+    float4 col[16];
+#pragma unroll
+    for (int kk = 0; kk < 16; ++kk) {
+        col[kk] = st_head[(size_t)(k_base + kk) * 32 + lane];
     }
 
     for (int r = 0; r < rows; ++r) {
         const float* row_qkv = qkv_silu + (size_t)r * conv_dim;
-        const float qv = row_qkv[q_off + tid];
-        const float kv = row_qkv[k_off + tid];
-
-        const float q_sq = warp_sum_gdn(qv * qv);
-        const float k_sq = warp_sum_gdn(kv * kv);
-        if (lane == 0) {
-            s_red_q[warp] = q_sq;
-            s_red_k[warp] = k_sq;
+        float qv = 0.0f, kv = 0.0f;
+        if (tid < 128) {
+            qv = row_qkv[q_off + tid];
+            kv = row_qkv[k_off + tid];
+            const float q_sq = warp_sum_gdn(qv * qv);
+            const float k_sq = warp_sum_gdn(kv * kv);
+            if (lane == 0) {
+                s_red_q[warp] = q_sq;
+                s_red_k[warp] = k_sq;
+            }
         }
         __syncthreads();
         if (warp == 0) {
@@ -883,62 +962,93 @@ __global__ void __launch_bounds__(128, 4) qwen4_gdn_recurrence_128_log_kernel(
             }
         }
         __syncthreads();
-        const float sk_val = kv * s_k_inv;
-        s_q[tid] = qv * s_q_inv;
-        s_k[tid] = sk_val;
+        if (tid < 128) {
+            const float sk_val = kv * s_k_inv;
+            s_q[tid] = qv * s_q_inv;
+            s_k[tid] = sk_val;
+            if (hv < num_k_heads) {
+                float* log_row = gdn_log_visit + (size_t)r * log_row_stride;
+                log_row[hk * 128 + tid] = sk_val;
+            }
+        }
         __syncthreads();
 
         const float decay = __expf(a_val * softplus_f(alpha[(size_t)r * num_v_heads + hv] + dt_b));
         const float beta = sigmoid_f(beta_raw[(size_t)r * num_v_heads + hv]);
-        const float vt = row_qkv[v_off + v];
+        const float4 vt = reinterpret_cast<const float4*>(row_qkv + v_off)[lane];
 
-        // Log pre-normalized (k_norm, v, decay, beta) once with zero write races!
-        float* log_row = gdn_log_visit + (size_t)r * log_row_stride;
-        if (hv < num_k_heads && v_blk == 0) {
-            log_row[hk * 128 + tid] = sk_val;
-        }
         if (warp == 0) {
-            log_row[log_k_elems + hv * 128 + v] = vt;
-            if (v_blk == 0 && lane == 0) {
+            float* log_row = gdn_log_visit + (size_t)r * log_row_stride;
+            float* lv = log_row + log_k_elems + hv * 128 + lane * 4;
+            lv[0] = vt.x; lv[1] = vt.y; lv[2] = vt.z; lv[3] = vt.w;
+            if (lane == 0) {
                 log_row[log_k_elems + log_v_elems + hv] = decay;
                 log_row[log_k_elems + log_v_elems + num_v_heads + hv] = beta;
             }
         }
 
-        float kv_p = 0.0f;
-#pragma unroll 4
-        for (int kk = 0; kk < 32; ++kk) {
-            const float sv = col[kk] * decay;
+        float4 kv_p = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const float sk = s_k[k_base + kk];
+            float4 sv = col[kk];
+            sv.x *= decay; sv.y *= decay; sv.z *= decay; sv.w *= decay;
             col[kk] = sv;
-            kv_p = fmaf(sv, s_k[k_base + kk], kv_p);
+            kv_p.x = fmaf(sv.x, sk, kv_p.x);
+            kv_p.y = fmaf(sv.y, sk, kv_p.y);
+            kv_p.z = fmaf(sv.z, sk, kv_p.z);
+            kv_p.w = fmaf(sv.w, sk, kv_p.w);
         }
         s_part_kv[warp][lane] = kv_p;
         __syncthreads();
-        const float kv_mem = s_part_kv[0][lane] + s_part_kv[1][lane] + s_part_kv[2][lane] + s_part_kv[3][lane];
+        float4 kv_mem = s_part_kv[0][lane];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float4 t = s_part_kv[w][lane];
+            kv_mem.x += t.x; kv_mem.y += t.y; kv_mem.z += t.z; kv_mem.w += t.w;
+        }
 
-        const float delta = (vt - kv_mem) * beta;
-        float ov_p = 0.0f;
-#pragma unroll 4
-        for (int kk = 0; kk < 32; ++kk) {
-            const float sv = fmaf(s_k[k_base + kk], delta, col[kk]);
+        const float4 delta = make_float4(
+            (vt.x - kv_mem.x) * beta,
+            (vt.y - kv_mem.y) * beta,
+            (vt.z - kv_mem.z) * beta,
+            (vt.w - kv_mem.w) * beta
+        );
+        float4 ov_p = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const float sk = s_k[k_base + kk];
+            const float sq = s_q[k_base + kk];
+            float4 sv = col[kk];
+            sv.x = fmaf(sk, delta.x, sv.x);
+            sv.y = fmaf(sk, delta.y, sv.y);
+            sv.z = fmaf(sk, delta.z, sv.z);
+            sv.w = fmaf(sk, delta.w, sv.w);
             col[kk] = sv;
-            ov_p = fmaf(sv, s_q[k_base + kk], ov_p);
+            ov_p.x = fmaf(sv.x, sq, ov_p.x);
+            ov_p.y = fmaf(sv.y, sq, ov_p.y);
+            ov_p.z = fmaf(sv.z, sq, ov_p.z);
+            ov_p.w = fmaf(sv.w, sq, ov_p.w);
         }
         s_part_ov[warp][lane] = ov_p;
         __syncthreads();
         if (warp == 0) {
-            out[(size_t)r * num_v_heads * 128 + hv * 128 + v] =
-                s_part_ov[0][lane] + s_part_ov[1][lane] + s_part_ov[2][lane] + s_part_ov[3][lane];
+            float4 ov = s_part_ov[0][lane];
+#pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                const float4 t = s_part_ov[w][lane];
+                ov.x += t.x; ov.y += t.y; ov.z += t.z; ov.w += t.w;
+            }
+            reinterpret_cast<float4*>(out + (size_t)r * num_v_heads * 128 + hv * 128)[lane] = ov;
         }
         __syncthreads();
     }
     barbatos_pdl_launch_dependents();
 }
 
-// Single-launch GPU commit/replay of ALL `n_lin` GDN SSM states from compact `gdn_log_all`!
-// Replaces 54 cudaMemcpyD2DAsync calls + 756 MiB/step ssm_snaps with 1 parallel launch (6,912 CTAs)!
-// Grid: (num_v_heads, 4, n_lin), Block: 128
-__global__ void __launch_bounds__(128, 4) qwen4_gdn_commit_all_128_kernel(
+// Vectorized float4 (LDG.128/STG.128) Single-launch GPU commit/replay of ALL `n_lin` GDN SSM states!
+// Grid: (num_v_heads, 1, n_lin), Block: 256
+__global__ void __launch_bounds__(256, 2) qwen4_gdn_commit_all_128_kernel(
     const uint64_t* __restrict__ ssm_ptrs,
     float* __restrict__ ssm_base_all,
     const float* __restrict__ gdn_log_all,
@@ -950,15 +1060,13 @@ __global__ void __launch_bounds__(128, 4) qwen4_gdn_commit_all_128_kernel(
     int32_t num_v_heads
 ) {
     const int hv = blockIdx.x;
-    const int v_blk = blockIdx.y;
     const int lin = blockIdx.z;
-    if (hv >= num_v_heads || v_blk >= 4 || lin >= n_lin) return;
+    if (hv >= num_v_heads || lin >= n_lin) return;
     const int hk = hv % num_k_heads;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int v = v_blk * 32 + lane;
-    const int k_base = warp * 32;
+    const int k_base = warp * 16;
 
     const size_t state_stride = (size_t)num_v_heads * 128 * 128;
     const int log_k_elems = num_k_heads * 128;
@@ -966,57 +1074,80 @@ __global__ void __launch_bounds__(128, 4) qwen4_gdn_commit_all_128_kernel(
     const int log_row_stride = log_k_elems + log_v_elems + 2 * num_v_heads;
     const size_t log_visit_stride = (size_t)max_rows * log_row_stride;
 
-    float* st_dst = reinterpret_cast<float*>(ssm_ptrs[lin]) + (size_t)hv * 128 * 128;
-    float* st_base = (ssm_base_all != nullptr)
-        ? (ssm_base_all + (size_t)lin * state_stride + (size_t)hv * 128 * 128)
+    float4* st_dst = reinterpret_cast<float4*>(
+        reinterpret_cast<float*>(ssm_ptrs[lin]) + (size_t)hv * 128 * 128);
+    float4* st_base = (ssm_base_all != nullptr)
+        ? reinterpret_cast<float4*>(ssm_base_all + (size_t)lin * state_stride + (size_t)hv * 128 * 128)
         : nullptr;
-    const float* st_src = (from_base != 0 && st_base != nullptr) ? st_base : st_dst;
+    const float4* st_src = (from_base != 0 && st_base != nullptr) ? st_base : st_dst;
     const float* log_visit = gdn_log_all + (size_t)lin * log_visit_stride;
 
     __shared__ float s_k[128];
-    __shared__ float s_part_kv[4][32];
+    __shared__ float4 s_part_kv[8][32];
 
     barbatos_pdl_wait();
-    float col[32];
-#pragma unroll 4
-    for (int kk = 0; kk < 32; ++kk) {
-        const float sv = st_src[(size_t)(k_base + kk) * 128 + v];
+    float4 col[16];
+#pragma unroll
+    for (int kk = 0; kk < 16; ++kk) {
+        const float4 sv = st_src[(size_t)(k_base + kk) * 32 + lane];
         col[kk] = sv;
         if (from_base == 0 && st_base != nullptr) {
-            st_base[(size_t)(k_base + kk) * 128 + v] = sv;
+            st_base[(size_t)(k_base + kk) * 32 + lane] = sv;
         }
     }
 
     for (int r = 0; r < keep_len; ++r) {
         const float* log_row = log_visit + (size_t)r * log_row_stride;
-        s_k[tid] = log_row[hk * 128 + tid];
-        const float vt = log_row[log_k_elems + hv * 128 + v];
+        if (tid < 128) s_k[tid] = log_row[hk * 128 + tid];
+        const float* lv = log_row + log_k_elems + hv * 128 + lane * 4;
+        const float4 vt = make_float4(lv[0], lv[1], lv[2], lv[3]);
         const float decay = log_row[log_k_elems + log_v_elems + hv];
         const float beta = log_row[log_k_elems + log_v_elems + num_v_heads + hv];
         __syncthreads();
 
-        float kv_p = 0.0f;
-#pragma unroll 4
-        for (int kk = 0; kk < 32; ++kk) {
-            const float sv = col[kk] * decay;
+        float4 kv_p = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const float sk = s_k[k_base + kk];
+            float4 sv = col[kk];
+            sv.x *= decay; sv.y *= decay; sv.z *= decay; sv.w *= decay;
             col[kk] = sv;
-            kv_p = fmaf(sv, s_k[k_base + kk], kv_p);
+            kv_p.x = fmaf(sv.x, sk, kv_p.x);
+            kv_p.y = fmaf(sv.y, sk, kv_p.y);
+            kv_p.z = fmaf(sv.z, sk, kv_p.z);
+            kv_p.w = fmaf(sv.w, sk, kv_p.w);
         }
         s_part_kv[warp][lane] = kv_p;
         __syncthreads();
-        const float kv_mem = s_part_kv[0][lane] + s_part_kv[1][lane] + s_part_kv[2][lane] + s_part_kv[3][lane];
+        float4 kv_mem = s_part_kv[0][lane];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float4 t = s_part_kv[w][lane];
+            kv_mem.x += t.x; kv_mem.y += t.y; kv_mem.z += t.z; kv_mem.w += t.w;
+        }
 
-        const float delta = (vt - kv_mem) * beta;
-#pragma unroll 4
-        for (int kk = 0; kk < 32; ++kk) {
-            col[kk] = fmaf(s_k[k_base + kk], delta, col[kk]);
+        const float4 delta = make_float4(
+            (vt.x - kv_mem.x) * beta,
+            (vt.y - kv_mem.y) * beta,
+            (vt.z - kv_mem.z) * beta,
+            (vt.w - kv_mem.w) * beta
+        );
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const float sk = s_k[k_base + kk];
+            float4 sv = col[kk];
+            sv.x = fmaf(sk, delta.x, sv.x);
+            sv.y = fmaf(sk, delta.y, sv.y);
+            sv.z = fmaf(sk, delta.z, sv.z);
+            sv.w = fmaf(sk, delta.w, sv.w);
+            col[kk] = sv;
         }
         __syncthreads();
     }
 
-#pragma unroll 4
-    for (int kk = 0; kk < 32; ++kk) {
-        st_dst[(size_t)(k_base + kk) * 128 + v] = col[kk];
+#pragma unroll
+    for (int kk = 0; kk < 16; ++kk) {
+        st_dst[(size_t)(k_base + kk) * 32 + lane] = col[kk];
     }
     barbatos_pdl_launch_dependents();
 }
@@ -2065,9 +2196,9 @@ int32_t barbatos_qwen4_gdn_recurrence_log_f32(
 ) {
     if (rows <= 0 || num_v_heads <= 0) return 0;
     if (head_dim != 128) return (int32_t)cudaErrorInvalidValue;
-    dim3 grid((unsigned)num_v_heads, 4);
+    dim3 grid((unsigned)num_v_heads, 1);
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_log_kernel, grid, dim3(128), 0, stream,
+        qwen4_gdn_recurrence_128_log_kernel, grid, dim3(256), 0, stream,
         qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, gdn_log_visit, out,
         rows, num_k_heads, num_v_heads);
 }
@@ -2085,9 +2216,9 @@ int32_t barbatos_qwen4_gdn_commit_all_f32(
     void* stream
 ) {
     if (n_lin <= 0 || keep_len <= 0) return 0;
-    dim3 grid((unsigned)num_v_heads, 4, (unsigned)n_lin);
+    dim3 grid((unsigned)num_v_heads, 1, (unsigned)n_lin);
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_commit_all_128_kernel, grid, dim3(128), 0, stream,
+        qwen4_gdn_commit_all_128_kernel, grid, dim3(256), 0, stream,
         ssm_ptrs, ssm_base_all, gdn_log_all, n_lin, max_rows, keep_len, from_base,
         num_k_heads, num_v_heads);
 }
@@ -2139,9 +2270,9 @@ int32_t barbatos_qwen4_gdn_recurrence_f32(
             qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
             rows, num_k_heads, num_v_heads);
     }
-    dim3 grid((unsigned)num_v_heads, 4);
+    dim3 grid((unsigned)num_v_heads, 1);
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_kernel, grid, dim3(128), 0, stream,
+        qwen4_gdn_recurrence_128_kernel, grid, dim3(256), 0, stream,
         qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
         rows, num_k_heads, num_v_heads);
 }
@@ -2281,9 +2412,9 @@ int32_t barbatos_qwen4_gdn_recurrence_batch_log_f32(
 ) {
     if (batch <= 0 || k_steps <= 0) return 0;
     if (head_dim != 128) return (int32_t)cudaErrorInvalidValue;
-    dim3 grid((unsigned)num_v_heads, 4, (unsigned)batch);
+    dim3 grid((unsigned)num_v_heads, 1, (unsigned)batch);
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_batch_log_kernel, grid, dim3(128), 0, stream,
+        qwen4_gdn_recurrence_128_batch_log_kernel, grid, dim3(256), 0, stream,
         qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, gdn_log_visit, out,
         batch, k_steps, num_k_heads, num_v_heads);
 }
@@ -2300,9 +2431,9 @@ int32_t barbatos_qwen4_gdn_commit_batch_all_f32(
     void* stream
 ) {
     if (n_lin <= 0 || batch <= 0 || k_steps <= 0) return 0;
-    dim3 grid((unsigned)num_v_heads, 4, (unsigned)(n_lin * batch));
+    dim3 grid((unsigned)num_v_heads, 1, (unsigned)(n_lin * batch));
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_commit_batch_all_128_kernel, grid, dim3(128), 0, stream,
+        qwen4_gdn_commit_batch_all_128_kernel, grid, dim3(256), 0, stream,
         ssm_ptrs_all, gdn_log_all, keep_lens, n_lin, batch, k_steps, num_k_heads, num_v_heads);
 }
 

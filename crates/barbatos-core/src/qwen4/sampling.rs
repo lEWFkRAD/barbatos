@@ -155,7 +155,17 @@ impl Qwen4Executor {
         sampling: Qwen4SamplingParams,
         rows: usize,
     ) -> Result<()> {
-        let mut descs_h = vec![barbatos_cuda_sys::BarbatosLogitPenaltyDesc::default(); rows];
+        let desc_size = std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>();
+        let descs_slice = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.scratch.pen_descs_pinned.as_mut_ptr()
+                    as *mut barbatos_cuda_sys::BarbatosLogitPenaltyDesc,
+                rows,
+            )
+        };
+        for d in descs_slice.iter_mut() {
+            *d = barbatos_cuda_sys::BarbatosLogitPenaltyDesc::default();
+        }
         let ban_n = (sampling.banned_len as usize).min(sampling.banned_tokens.len());
         let has_pen = sampling.has_penalties() && !slot.gen_penalty_counts.is_empty();
         if has_pen || ban_n > 0 {
@@ -165,52 +175,59 @@ impl Qwen4Executor {
             } else {
                 0
             };
-            let mut ids_h = Vec::with_capacity(pen_n + ban_n);
-            let mut cnts_h = Vec::with_capacity(pen_n + ban_n);
+            let total_entries = pen_n + ban_n;
+            let ids_p = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.scratch.pen_ids_pinned.as_mut_ptr() as *mut i32,
+                    total_entries,
+                )
+            };
+            let cnts_p = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.scratch.pen_counts_pinned.as_mut_ptr() as *mut u16,
+                    total_entries,
+                )
+            };
+            let mut idx = 0usize;
             if has_pen {
                 for (&tok, &cnt) in slot.gen_penalty_counts.iter().take(pen_n) {
-                    ids_h.push(tok as i32);
+                    ids_p[idx] = tok as i32;
                     // Reserve 0xFFFF for hard logit bans inside apply_penalties_f32_kernel.
-                    cnts_h.push(cnt.min(0xFFFE));
+                    cnts_p[idx] = cnt.min(0xFFFE);
+                    idx += 1;
                 }
             }
             for &btok in &sampling.banned_tokens[..ban_n] {
-                ids_h.push(btok as i32);
-                cnts_h.push(0xFFFFu16);
+                ids_p[idx] = btok as i32;
+                cnts_p[idx] = 0xFFFFu16;
+                idx += 1;
             }
-            unsafe {
-                self.scratch.pen_ids_dev.copy_from_host_async(
-                    std::slice::from_raw_parts(ids_h.as_ptr() as *const u8, ids_h.len() * 4),
-                    &self.stream,
-                )?;
-                self.scratch.pen_counts_dev.copy_from_host_async(
-                    std::slice::from_raw_parts(cnts_h.as_ptr() as *const u8, cnts_h.len() * 2),
-                    &self.stream,
-                )?;
-            }
+            self.scratch.pen_ids_dev.copy_from_host_async(
+                &self.scratch.pen_ids_pinned.as_slice()[..idx * 4],
+                &self.stream,
+            )?;
+            self.scratch.pen_counts_dev.copy_from_host_async(
+                &self.scratch.pen_counts_pinned.as_slice()[..idx * 2],
+                &self.stream,
+            )?;
             let desc = barbatos_cuda_sys::BarbatosLogitPenaltyDesc {
                 presence_penalty: sampling.presence_penalty,
                 frequency_penalty: sampling.frequency_penalty,
                 repetition_penalty: sampling.repetition_penalty,
-                n_entries: ids_h.len() as i32,
+                n_entries: idx as i32,
                 entry_offset: 0,
                 pad0: if ban_n > 0 { 1 } else { 0 },
                 pad1: 0,
                 pad2: 0,
             };
-            for d in &mut descs_h {
+            for d in descs_slice.iter_mut() {
                 *d = desc;
             }
         }
-        unsafe {
-            self.scratch.pen_descs_dev.copy_from_host_async(
-                std::slice::from_raw_parts(
-                    descs_h.as_ptr() as *const u8,
-                    rows * std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>(),
-                ),
-                &self.stream,
-            )?;
-        }
+        self.scratch.pen_descs_dev.copy_from_host_async(
+            &self.scratch.pen_descs_pinned.as_slice()[..rows * desc_size],
+            &self.stream,
+        )?;
         Ok(())
     }
 
@@ -221,27 +238,55 @@ impl Qwen4Executor {
         rows_per_lane: usize,
     ) -> Result<()> {
         let total_rows = slots.len() * rows_per_lane;
-        let mut descs_h = vec![barbatos_cuda_sys::BarbatosLogitPenaltyDesc::default(); total_rows];
-        let mut ids_h: Vec<i32> = Vec::new();
-        let mut cnts_h: Vec<u16> = Vec::new();
+        let desc_size = std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>();
+        let max_ids = self.scratch.pen_ids_pinned.bytes() / 4;
+        let descs_slice = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.scratch.pen_descs_pinned.as_mut_ptr()
+                    as *mut barbatos_cuda_sys::BarbatosLogitPenaltyDesc,
+                total_rows,
+            )
+        };
+        for d in descs_slice.iter_mut() {
+            *d = barbatos_cuda_sys::BarbatosLogitPenaltyDesc::default();
+        }
+        let ids_p = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.scratch.pen_ids_pinned.as_mut_ptr() as *mut i32,
+                max_ids,
+            )
+        };
+        let cnts_p = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.scratch.pen_counts_pinned.as_mut_ptr() as *mut u16,
+                max_ids,
+            )
+        };
+        let mut cursor = 0usize;
         for (bi, (s, &sp)) in slots.iter().zip(samplings.iter()).enumerate() {
             let ban_n = (sp.banned_len as usize).min(sp.banned_tokens.len());
             let has_pen = sp.has_penalties() && !s.gen_penalty_counts.is_empty();
             if has_pen || ban_n > 0 {
-                let off = ids_h.len();
+                let off = cursor;
                 let max_pen = QWEN4_PENALTY_MAX_UNIQUE.saturating_sub(ban_n);
                 if has_pen {
                     let n_entries = s.gen_penalty_counts.len().min(max_pen);
                     for (&tok, &cnt) in s.gen_penalty_counts.iter().take(n_entries) {
-                        ids_h.push(tok as i32);
-                        cnts_h.push(cnt.min(0xFFFE));
+                        if cursor < max_ids {
+                            ids_p[cursor] = tok as i32;
+                            cnts_p[cursor] = cnt.min(0xFFFE);
+                            cursor += 1;
+                        }
                     }
                 }
                 for &btok in &sp.banned_tokens[..ban_n] {
-                    ids_h.push(btok as i32);
-                    cnts_h.push(0xFFFFu16);
+                    if cursor < max_ids {
+                        ids_p[cursor] = btok as i32;
+                        cnts_p[cursor] = 0xFFFFu16;
+                        cursor += 1;
+                    }
                 }
-                let n_total = ids_h.len() - off;
+                let n_total = cursor - off;
                 let desc = barbatos_cuda_sys::BarbatosLogitPenaltyDesc {
                     presence_penalty: sp.presence_penalty,
                     frequency_penalty: sp.frequency_penalty,
@@ -253,29 +298,24 @@ impl Qwen4Executor {
                     pad2: 0,
                 };
                 for r in 0..rows_per_lane {
-                    descs_h[bi * rows_per_lane + r] = desc;
+                    descs_slice[bi * rows_per_lane + r] = desc;
                 }
             }
         }
-        unsafe {
-            if !ids_h.is_empty() {
-                self.scratch.pen_ids_dev.copy_from_host_async(
-                    std::slice::from_raw_parts(ids_h.as_ptr() as *const u8, ids_h.len() * 4),
-                    &self.stream,
-                )?;
-                self.scratch.pen_counts_dev.copy_from_host_async(
-                    std::slice::from_raw_parts(cnts_h.as_ptr() as *const u8, cnts_h.len() * 2),
-                    &self.stream,
-                )?;
-            }
-            self.scratch.pen_descs_dev.copy_from_host_async(
-                std::slice::from_raw_parts(
-                    descs_h.as_ptr() as *const u8,
-                    total_rows * std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>(),
-                ),
+        if cursor > 0 {
+            self.scratch.pen_ids_dev.copy_from_host_async(
+                &self.scratch.pen_ids_pinned.as_slice()[..cursor * 4],
+                &self.stream,
+            )?;
+            self.scratch.pen_counts_dev.copy_from_host_async(
+                &self.scratch.pen_counts_pinned.as_slice()[..cursor * 2],
                 &self.stream,
             )?;
         }
+        self.scratch.pen_descs_dev.copy_from_host_async(
+            &self.scratch.pen_descs_pinned.as_slice()[..total_rows * desc_size],
+            &self.stream,
+        )?;
         Ok(())
     }
 }

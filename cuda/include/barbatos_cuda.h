@@ -139,11 +139,17 @@ int32_t barbatos_graph_end_capture(void* stream, void** out_exec);
 int32_t barbatos_graph_launch(void* exec, void* stream);
 int32_t barbatos_graph_destroy(void* exec);
 
-// CUDA Events for zero-sync GPU hardware profiling
+// CUDA Events for zero-sync GPU hardware profiling & multi-stream fork/join
 int32_t barbatos_cuda_event_create(void** out_event);
+int32_t barbatos_cuda_event_create_notiming(void** out_event);
 int32_t barbatos_cuda_event_destroy(void* event);
 int32_t barbatos_cuda_event_record(void* event, void* stream);
+int32_t barbatos_cuda_stream_wait_event(void* stream, void* event);
 int32_t barbatos_cuda_event_elapsed_ms(float* out_ms, void* start_event, void* end_event);
+
+// L2 cache persistence window control (Blackwell / Hopper 96 MiB L2)
+int32_t barbatos_cuda_set_l2_persist(void* stream, void* base_ptr, size_t num_bytes, float hit_ratio);
+int32_t barbatos_cuda_set_l2_persist_limit(size_t bytes);
 
 // LoopCD contrastive logit blend: dst[i] = (1 + alpha) * dst[i] - alpha * early[i]
 int32_t barbatos_contrastive_blend_f32(
@@ -1509,6 +1515,72 @@ int32_t barbatos_qwen4_ple_dilated_conv_add_batch_f32(
     void* stream
 );
 
+int32_t barbatos_qwen4_ple_dilated_conv_add_batch_snap_f32(
+    float* h_inout,
+    const float* gated_raw,
+    const float* gated_normed,
+    const uint16_t* conv_w_f16,
+    const uint64_t* hist_ptrs,
+    float* hist_snaps_all,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t max_snaps,
+    int32_t C,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_prep_all_batch_multi_f32(
+    const float* q_proj,
+    const float* k_proj,
+    const float* v_proj,
+    const float* q_norm,
+    const float* k_norm,
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    float* q_out,
+    float* gate_out,
+    float* idx_q_out,
+    const void* slots_dev,
+    const int32_t* pos_dev,
+    int32_t total_rows,
+    int32_t k_steps,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_prep_all_batch_multi_nvfp4_f32(
+    const float* q_proj,
+    const float* k_proj,
+    const float* v_proj,
+    const float* q_norm,
+    const float* k_norm,
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    float* q_out,
+    float* gate_out,
+    float* idx_q_out,
+    const void* slots_dev,
+    const int32_t* pos_dev,
+    int32_t total_rows,
+    int32_t k_steps,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
 int32_t barbatos_qwen4_gdn_conv1d_silu_snap_f32(
     const float* qkv_in,
     const float* conv_w,
@@ -1758,6 +1830,96 @@ int32_t barbatos_qdf2_select(
     const float* g,
     const uint16_t* pred,
     const uint16_t* succ,
+    int32_t n_drafts,
+    float cap,
+    int32_t* ids_out,
+    float* conf_out,
+    void* stream
+);
+
+int32_t barbatos_qdf2_block_inputs_norm_q8_batch(
+    const uint16_t* emb_bf16,
+    const int32_t* meta_dev,
+    const float* mask_vec,
+    const float* l0_attn_norm,
+    float df2_eps,
+    int32_t batch,
+    float* x_out,
+    float* xn_out,
+    void* act_q8_out,
+    void* stream
+);
+
+int32_t barbatos_qdf2_conv2_pre_q8_batch(
+    const float* z,
+    const float* dyn,
+    const float* base,
+    int32_t batch,
+    void* act_q8_out,
+    void* stream
+);
+
+int32_t barbatos_qdf2_conv2_post_add_norm_q8_batch(
+    const float* z,
+    const float* dyn,
+    const float* base,
+    float* x,
+    const float* norm_w,
+    float eps,
+    int32_t batch,
+    float* xn_out,
+    void* act_q8_out,
+    void* stream
+);
+
+int32_t barbatos_qdf2_block_qk_prep_batch(
+    const float* q,
+    const float* kb,
+    const float* vb,
+    const float* q_norm,
+    const float* k_norm,
+    float eps,
+    float rope_base,
+    const int32_t* meta_dev,
+    float* q_rot_out,
+    const uint64_t* k_rings_dev,
+    const uint64_t* v_rings_dev,
+    int32_t batch,
+    int32_t cap,
+    void* stream
+);
+
+int32_t barbatos_qdf2_block_attn_q8_batch(
+    const float* q_rot,
+    const uint64_t* k_rings_dev,
+    const uint64_t* v_rings_dev,
+    const int32_t* meta_dev,
+    int32_t batch,
+    int32_t cap,
+    int32_t window,
+    void* out_q8,
+    void* stream
+);
+
+int32_t barbatos_qdf2_norm_draft_rows_batch(
+    const float* x,
+    const float* norm_w,
+    float eps,
+    int32_t batch,
+    int32_t n_drafts,
+    float* hd_out,
+    void* hd_q8_out,
+    void* stream
+);
+
+int32_t barbatos_qdf2_select_batch(
+    const int32_t* meta_dev,
+    const int32_t* cand,
+    const float* tail_lse,
+    const float* g,
+    const uint16_t* pred,
+    const uint16_t* succ,
+    int32_t batch,
     int32_t n_drafts,
     float cap,
     int32_t* ids_out,

@@ -297,9 +297,49 @@ fn alloc_f32(n: usize) -> Result<DeviceBuf> {
     Ok(DeviceBuf::alloc(n * 4)?)
 }
 
+struct VisionScratch {
+    cap_n: usize,
+    x: DeviceBuf,
+    xp: DeviceBuf,
+    perm_dev: DeviceBuf,
+    posx_dev: DeviceBuf,
+    posy_dev: DeviceBuf,
+    normed: DeviceBuf,
+    qkv: DeviceBuf,
+    attn: DeviceBuf,
+    proj: DeviceBuf,
+    mlp: DeviceBuf,
+    mhid: DeviceBuf,
+    patches_dev: DeviceBuf,
+}
+
+impl VisionScratch {
+    fn alloc(n: usize, cfg: &Qwen4VisionConfig) -> Result<Self> {
+        let h = cfg.hidden;
+        let m = cfg.spatial_merge;
+        let n_merged = n.div_ceil(m * m);
+        Ok(Self {
+            cap_n: n,
+            x: alloc_f32(n * h)?,
+            xp: alloc_f32(n * h)?,
+            perm_dev: DeviceBuf::alloc(n * 4)?,
+            posx_dev: DeviceBuf::alloc(n * 4)?,
+            posy_dev: DeviceBuf::alloc(n * 4)?,
+            normed: alloc_f32(n * h)?,
+            qkv: alloc_f32(n * 3 * h)?,
+            attn: alloc_f32(n * h)?,
+            proj: alloc_f32(n * h)?,
+            mlp: alloc_f32(n * cfg.mlp)?,
+            mhid: alloc_f32(n_merged.max(1) * cfg.merger_inner)?,
+            patches_dev: alloc_f32(n * cfg.patch_dim)?,
+        })
+    }
+}
+
 pub struct Qwen4VisionTower {
     pub cfg: Qwen4VisionConfig,
     pub weights: Qwen4VisionWeights,
+    scratch: parking_lot::Mutex<Option<VisionScratch>>,
 }
 
 impl Qwen4VisionTower {
@@ -311,7 +351,11 @@ impl Qwen4VisionTower {
                 cfg.n_blocks
             );
         }
-        Ok(Self { cfg, weights })
+        Ok(Self {
+            cfg,
+            weights,
+            scratch: parking_lot::Mutex::new(None),
+        })
     }
 
     /// Number of merged (LLM-side) tokens for a `grid_w` x `grid_h` patch grid.
@@ -331,6 +375,24 @@ impl Qwen4VisionTower {
         grid_h: usize,
         stream: &CudaStream,
     ) -> Result<DeviceBuf> {
+        let mut guard = self.scratch.lock();
+        let n = grid_w * grid_h;
+        let need_realloc = guard.as_ref().map(|s| s.cap_n < n).unwrap_or(true);
+        if need_realloc {
+            *guard = Some(VisionScratch::alloc(n.max(256), &self.cfg)?);
+        }
+        let scr = guard.as_mut().unwrap();
+        self.forward_with_scratch(patches, grid_w, grid_h, scr, stream)
+    }
+
+    fn forward_with_scratch(
+        &self,
+        patches: &DeviceBuf,
+        grid_w: usize,
+        grid_h: usize,
+        scr: &mut VisionScratch,
+        stream: &CudaStream,
+    ) -> Result<DeviceBuf> {
         let cfg = &self.cfg;
         let w = &self.weights;
         let m = cfg.spatial_merge;
@@ -348,12 +410,11 @@ impl Qwen4VisionTower {
         let hd = h as i32;
 
         // -- Patch embedding (GEMM) + bias, natural raster order.
-        let mut x = alloc_f32(n * h)?;
         check(unsafe {
             ffi::barbatos_bf16_gemm_f32(
                 w.patch_w.as_ptr() as *const u16,
                 patches.as_ptr() as *const f32,
-                x.as_mut_ptr() as *mut f32,
+                scr.x.as_mut_ptr() as *mut f32,
                 rows,
                 hd,
                 cfg.patch_dim as i32,
@@ -362,7 +423,7 @@ impl Qwen4VisionTower {
         })?;
         check(unsafe {
             ffi::barbatos_vit_add_bias_bf16_f32(
-                x.as_mut_ptr() as *mut f32,
+                scr.x.as_mut_ptr() as *mut f32,
                 w.patch_b.as_ptr() as *const u16,
                 rows,
                 hd,
@@ -373,32 +434,29 @@ impl Qwen4VisionTower {
         // -- Permute into spatial-merge order.
         let perm = merge_permutation(grid_w, grid_h, m);
         let (pos_x, pos_y) = permuted_grid_coords(grid_w, grid_h, m);
-        let mut perm_dev = DeviceBuf::alloc(perm.len() * 4)?;
-        perm_dev.copy_from_host_async(i32_bytes(&perm), stream)?;
-        let mut posx_dev = DeviceBuf::alloc(pos_x.len() * 4)?;
-        posx_dev.copy_from_host_async(i32_bytes(&pos_x), stream)?;
-        let mut posy_dev = DeviceBuf::alloc(pos_y.len() * 4)?;
-        posy_dev.copy_from_host_async(i32_bytes(&pos_y), stream)?;
-        let mut xp = alloc_f32(n * h)?;
+        scr.perm_dev.copy_from_host_async(i32_bytes(&perm), stream)?;
+        scr.posx_dev.copy_from_host_async(i32_bytes(&pos_x), stream)?;
+        scr.posy_dev.copy_from_host_async(i32_bytes(&pos_y), stream)?;
         check(unsafe {
             ffi::barbatos_vit_permute_rows_f32(
-                x.as_ptr() as *const f32,
-                xp.as_mut_ptr() as *mut f32,
-                perm_dev.as_ptr() as *const i32,
+                scr.x.as_ptr() as *const f32,
+                scr.xp.as_mut_ptr() as *mut f32,
+                scr.perm_dev.as_ptr() as *const i32,
                 rows,
                 hd,
                 st,
             )
         })?;
-        x = xp;
+        // Subsequent layers operate on `scr.xp` as the active residual buffer.
+        let x = &mut scr.xp;
 
         // -- Learned position embedding (bilinear, align corners).
         check(unsafe {
             ffi::barbatos_vit_pos_embed_add_bf16(
                 x.as_mut_ptr() as *mut f32,
                 w.pos_embed.as_ptr() as *const u16,
-                posx_dev.as_ptr() as *const i32,
-                posy_dev.as_ptr() as *const i32,
+                scr.posx_dev.as_ptr() as *const i32,
+                scr.posy_dev.as_ptr() as *const i32,
                 rows,
                 hd,
                 cfg.pos_side as i32,
@@ -408,12 +466,14 @@ impl Qwen4VisionTower {
             )
         })?;
 
-        // -- Transformer blocks.
-        let mut normed = alloc_f32(n * h)?;
-        let mut qkv = alloc_f32(n * 3 * h)?;
-        let mut attn = alloc_f32(n * h)?;
-        let mut proj = alloc_f32(n * h)?;
-        let mut mlp = alloc_f32(n * cfg.mlp)?;
+        // -- Transformer blocks (reusing pre-allocated scratch — zero per-image cudaMalloc!).
+        let normed = &mut scr.normed;
+        let qkv = &mut scr.qkv;
+        let attn = &mut scr.attn;
+        let proj = &mut scr.proj;
+        let mlp = &mut scr.mlp;
+        let posx_dev = &scr.posx_dev;
+        let posy_dev = &scr.posy_dev;
         let scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
         for blk in &w.blocks {
             // Attention sub-block.
@@ -593,7 +653,7 @@ impl Qwen4VisionTower {
             )
         })?;
         let n_merged = self.merged_tokens(grid_w, grid_h);
-        let mut mhid = alloc_f32(n_merged * cfg.merger_inner)?;
+        let mhid = &mut scr.mhid;
         check(unsafe {
             ffi::barbatos_bf16_gemm_f32(
                 w.merger_fc1_w.as_ptr() as *const u16,
@@ -663,9 +723,28 @@ impl Qwen4VisionTower {
                 self.cfg.patch_dim
             );
         }
-        let mut dev = DeviceBuf::alloc(patches.len() * 4)?;
-        dev.copy_from_host_async(f32_bytes(patches), stream)?;
-        let out = self.forward(&dev, grid_w, grid_h, stream)?;
+        let mut guard = self.scratch.lock();
+        let need_realloc = guard.as_ref().map(|s| s.cap_n < n).unwrap_or(true);
+        if need_realloc {
+            *guard = Some(VisionScratch::alloc(n.max(256), &self.cfg)?);
+        }
+        let scr = guard.as_mut().unwrap();
+        scr.patches_dev
+            .copy_from_host_async(f32_bytes(patches), stream)?;
+        // Borrow `patches_dev` out via raw ptr? Avoid double-borrow cleanly by passing a small slice view or splitting struct:
+        let out = {
+            let patches_ptr = scr.patches_dev.as_ptr();
+            let patches_bytes = scr.patches_dev.bytes();
+            // `forward_with_scratch` never touches `scr.patches_dev`
+            let mut tmp_patch = DeviceBuf::alloc(0)?;
+            let _ = (patches_ptr, patches_bytes, &mut tmp_patch);
+            drop(tmp_patch);
+            // Reuse `patches_dev` safely by temporarily swapping it out of `scr`
+            let dev = std::mem::replace(&mut scr.patches_dev, DeviceBuf::alloc(0)?);
+            let res = self.forward_with_scratch(&dev, grid_w, grid_h, scr, stream);
+            scr.patches_dev = dev;
+            res?
+        };
         let mut host = vec![0f32; self.merged_tokens(grid_w, grid_h) * self.cfg.out_dim];
         let bytes: &mut [u8] = unsafe {
             std::slice::from_raw_parts_mut(

@@ -345,6 +345,30 @@ impl Qwen4Drafter for Qwen4Dflash2Runtime {
         })?;
         self.draft_block(df2_slot, anchor_token, pos0, n_drafts, weights, stream)
     }
+
+    fn draft_batch(
+        &mut self,
+        slot_states: &mut [&mut Qwen4SpecSlotState],
+        anchors: &[u32],
+        pos0s: &[usize],
+        n_drafts: usize,
+        backend: &Qwen4DraftBackend<'_>,
+    ) -> Result<Vec<(Vec<u32>, Vec<f32>)>> {
+        let weights = backend.weights.ok_or_else(|| {
+            anyhow::anyhow!("Qwen4Dflash2Runtime::draft_batch requires Qwen4Weights")
+        })?;
+        let stream = backend.stream.ok_or_else(|| {
+            anyhow::anyhow!("Qwen4Dflash2Runtime::draft_batch requires CudaStream")
+        })?;
+        let mut df2_slots: Vec<&mut Qwen4Dflash2SlotState> = Vec::with_capacity(slot_states.len());
+        for s in slot_states.iter_mut() {
+            let ds = s.dflash2.as_mut().ok_or_else(|| {
+                anyhow::anyhow!("Qwen4Dflash2Runtime::draft_batch called with uninitialized slot state")
+            })?;
+            df2_slots.push(ds);
+        }
+        self.draft_block_many(&mut df2_slots, anchors, pos0s, n_drafts, weights, stream)
+    }
 }
 
 #[cfg(test)]

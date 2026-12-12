@@ -923,15 +923,22 @@ __global__ void __launch_bounds__(256) qwen4_hc_group_rmsnorm_q8_multi_kernel(
     const int warp = threadIdx.x >> 5;
 
     barbatos_pdl_wait();
-    float reg_h[8];
+    const int sub_id = threadIdx.x >> 3;   // 0..31 (32 sub-warps of 8 lanes)
+    const int sub_lane = threadIdx.x & 7;  // 0..7 (each lane owns 4 contiguous floats = float4!)
+    float4 reg_h4[2];
     float sum_sq = 0.0f;
     if (h_dim == 2048) {
+        const float4* src4 = reinterpret_cast<const float4*>(src);
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const int c = ((warp + k * 8) << 5) + lane;
-            const float v = src[c];
-            reg_h[k] = v;
-            sum_sq = fmaf(v, v, sum_sq);
+        for (int k = 0; k < 2; ++k) {
+            const int b = sub_id + k * 32;
+            const int c4 = (b << 3) + sub_lane;
+            const float4 v = src4[c4];
+            reg_h4[k] = v;
+            sum_sq = fmaf(v.x, v.x, sum_sq);
+            sum_sq = fmaf(v.y, v.y, sum_sq);
+            sum_sq = fmaf(v.z, v.z, sum_sq);
+            sum_sq = fmaf(v.w, v.w, sum_sq);
         }
     } else {
         const float4* src4 = reinterpret_cast<const float4*>(src);
@@ -958,27 +965,38 @@ __global__ void __launch_bounds__(256) qwen4_hc_group_rmsnorm_q8_multi_kernel(
     constexpr float kInv127 = 1.0f / 127.0f;
 
     if (h_dim == 2048) {
+        float4* dst4 = reinterpret_cast<float4*>(dst);
+        const float4* ws4 = reinterpret_cast<const float4*>(ws);
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const int b = warp + k * 8;
-            const int c = (b << 5) + lane;
-            const float y = reg_h[k] * inv_rms * __ldg(&ws[c]);
-            dst[c] = y;
-            const float amax = warp_max_hc(fabsf(y));
+        for (int k = 0; k < 2; ++k) {
+            const int b = sub_id + k * 32;
+            const int c4 = (b << 3) + sub_lane;
+            const float4 wv = __ldg(&ws4[c4]);
+            const float4 hv = reg_h4[k];
+            const float4 y = make_float4(
+                hv.x * inv_rms * wv.x,
+                hv.y * inv_rms * wv.y,
+                hv.z * inv_rms * wv.z,
+                hv.w * inv_rms * wv.w);
+            dst4[c4] = y;
+            float amax = fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
             const float d = (amax > 1e-30f) ? (amax * kInv127) : 0.0f;
             const float inv_d = (amax > 1e-30f) ? __fdividef(127.0f, amax) : 0.0f;
-            const int32_t qi = max(-127, min(127, __float2int_rn(y * inv_d))) & 0xFF;
-            const int32_t q1 = __shfl_down_sync(0xffffffffu, qi, 1);
-            const int32_t q2 = __shfl_down_sync(0xffffffffu, qi, 2);
-            const int32_t q3 = __shfl_down_sync(0xffffffffu, qi, 3);
-            const int32_t w0 = qi | (q1 << 8) | (q2 << 16) | (q3 << 24);
-            const int32_t w1 = __shfl_down_sync(0xffffffffu, w0, 4);
-            const int32_t w2 = __shfl_down_sync(0xffffffffu, w0, 8);
-            const int32_t w3 = __shfl_down_sync(0xffffffffu, w0, 12);
-            if (lane == 0 || lane == 16) {
-                *reinterpret_cast<int4*>(&q_dst[b].qs[lane >> 2]) = make_int4(w0, w1, w2, w3);
+            const int32_t q0 = max(-127, min(127, __float2int_rn(y.x * inv_d))) & 0xFF;
+            const int32_t q1 = max(-127, min(127, __float2int_rn(y.y * inv_d))) & 0xFF;
+            const int32_t q2 = max(-127, min(127, __float2int_rn(y.z * inv_d))) & 0xFF;
+            const int32_t q3 = max(-127, min(127, __float2int_rn(y.w * inv_d))) & 0xFF;
+            const int32_t w0 = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+            const int32_t w1 = __shfl_down_sync(0xffffffffu, w0, 1);
+            const int32_t w2 = __shfl_down_sync(0xffffffffu, w0, 2);
+            const int32_t w3 = __shfl_down_sync(0xffffffffu, w0, 3);
+            if (sub_lane == 0 || sub_lane == 4) {
+                *reinterpret_cast<int4*>(&q_dst[b].qs[sub_lane]) = make_int4(w0, w1, w2, w3);
             }
-            if (lane == 0) q_dst[b].d = d;
+            if (sub_lane == 0) q_dst[b].d = d;
         }
     } else {
         for (int b = warp; b < n_blocks; b += 8) {
@@ -1033,16 +1051,29 @@ __global__ void __launch_bounds__(256) qwen4_hc_inject_rmsnorm_q8_multi_kernel(
 
     barbatos_pdl_wait();
     const float w_inj = 2.0f * sigmoid_exact(inj_logits[(size_t)r * hc_count + s] / (float)hc_count);
-    float reg_h[8];
+    const int sub_id = threadIdx.x >> 3;
+    const int sub_lane = threadIdx.x & 7;
+    float4 reg_h4[2];
     float sum_sq = 0.0f;
     if (h_dim == 2048) {
+        float4* h4 = reinterpret_cast<float4*>(h_s);
+        const float4* b4 = reinterpret_cast<const float4*>(br);
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const int c = ((warp + k * 8) << 5) + lane;
-            const float hv = fmaf(__ldg(&br[c]), w_inj, h_s[c]);
-            h_s[c] = hv;
-            reg_h[k] = hv;
-            sum_sq = fmaf(hv, hv, sum_sq);
+        for (int k = 0; k < 2; ++k) {
+            const int b = sub_id + k * 32;
+            const int c4 = (b << 3) + sub_lane;
+            float4 hv = h4[c4];
+            const float4 bv = __ldg(&b4[c4]);
+            hv.x = fmaf(bv.x, w_inj, hv.x);
+            hv.y = fmaf(bv.y, w_inj, hv.y);
+            hv.z = fmaf(bv.z, w_inj, hv.z);
+            hv.w = fmaf(bv.w, w_inj, hv.w);
+            h4[c4] = hv;
+            reg_h4[k] = hv;
+            sum_sq = fmaf(hv.x, hv.x, sum_sq);
+            sum_sq = fmaf(hv.y, hv.y, sum_sq);
+            sum_sq = fmaf(hv.z, hv.z, sum_sq);
+            sum_sq = fmaf(hv.w, hv.w, sum_sq);
         }
     } else {
         float4* h4 = reinterpret_cast<float4*>(h_s);
@@ -1076,27 +1107,38 @@ __global__ void __launch_bounds__(256) qwen4_hc_inject_rmsnorm_q8_multi_kernel(
     constexpr float kInv127 = 1.0f / 127.0f;
 
     if (h_dim == 2048) {
+        float4* dst4 = reinterpret_cast<float4*>(dst);
+        const float4* ws4 = reinterpret_cast<const float4*>(ws);
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const int b = warp + k * 8;
-            const int c = (b << 5) + lane;
-            const float y = reg_h[k] * inv_rms * __ldg(&ws[c]);
-            dst[c] = y;
-            const float amax = warp_max_hc(fabsf(y));
+        for (int k = 0; k < 2; ++k) {
+            const int b = sub_id + k * 32;
+            const int c4 = (b << 3) + sub_lane;
+            const float4 wv = __ldg(&ws4[c4]);
+            const float4 hv = reg_h4[k];
+            const float4 y = make_float4(
+                hv.x * inv_rms * wv.x,
+                hv.y * inv_rms * wv.y,
+                hv.z * inv_rms * wv.z,
+                hv.w * inv_rms * wv.w);
+            dst4[c4] = y;
+            float amax = fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
             const float d = (amax > 1e-30f) ? (amax * kInv127) : 0.0f;
             const float inv_d = (amax > 1e-30f) ? __fdividef(127.0f, amax) : 0.0f;
-            const int32_t qi = max(-127, min(127, __float2int_rn(y * inv_d))) & 0xFF;
-            const int32_t q1 = __shfl_down_sync(0xffffffffu, qi, 1);
-            const int32_t q2 = __shfl_down_sync(0xffffffffu, qi, 2);
-            const int32_t q3 = __shfl_down_sync(0xffffffffu, qi, 3);
-            const int32_t w0 = qi | (q1 << 8) | (q2 << 16) | (q3 << 24);
-            const int32_t w1 = __shfl_down_sync(0xffffffffu, w0, 4);
-            const int32_t w2 = __shfl_down_sync(0xffffffffu, w0, 8);
-            const int32_t w3 = __shfl_down_sync(0xffffffffu, w0, 12);
-            if (lane == 0 || lane == 16) {
-                *reinterpret_cast<int4*>(&q_dst[b].qs[lane >> 2]) = make_int4(w0, w1, w2, w3);
+            const int32_t q0 = max(-127, min(127, __float2int_rn(y.x * inv_d))) & 0xFF;
+            const int32_t q1 = max(-127, min(127, __float2int_rn(y.y * inv_d))) & 0xFF;
+            const int32_t q2 = max(-127, min(127, __float2int_rn(y.z * inv_d))) & 0xFF;
+            const int32_t q3 = max(-127, min(127, __float2int_rn(y.w * inv_d))) & 0xFF;
+            const int32_t w0 = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+            const int32_t w1 = __shfl_down_sync(0xffffffffu, w0, 1);
+            const int32_t w2 = __shfl_down_sync(0xffffffffu, w0, 2);
+            const int32_t w3 = __shfl_down_sync(0xffffffffu, w0, 3);
+            if (sub_lane == 0 || sub_lane == 4) {
+                *reinterpret_cast<int4*>(&q_dst[b].qs[sub_lane]) = make_int4(w0, w1, w2, w3);
             }
-            if (lane == 0) q_dst[b].d = d;
+            if (sub_lane == 0) q_dst[b].d = d;
         }
     } else {
         for (int b = warp; b < n_blocks; b += 8) {

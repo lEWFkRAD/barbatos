@@ -1,10 +1,25 @@
 #include "barbatos_cuda.h"
+#include "barbatos_pdl.cuh"
 
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstring>
 
 namespace {
+
+constexpr int32_t kSplitMaxRows = 32;
+constexpr int32_t kSplitChunks = 64;
+constexpr int32_t kSplitMinVocab = 8192;
+
+// Static device-side split-vocab reduction buffers (CUDA-graph-capturable, zero cudaMalloc, zero ABI change).
+__device__ float g_split_v[kSplitMaxRows * kSplitChunks];
+__device__ int32_t g_split_i[kSplitMaxRows * kSplitChunks];
+__device__ float g_row_max[kSplitMaxRows];
+__device__ int32_t g_row_argmax[kSplitMaxRows];
+__device__ float g_topkp_cv[kSplitMaxRows][512];
+__device__ int32_t g_topkp_ci[kSplitMaxRows][512];
+__device__ int32_t g_topkp_hist[kSplitMaxRows][64];
+__device__ int32_t g_topkp_cnt[kSplitMaxRows];
 
 thread_local char g_last_err[512] = {0};
 
@@ -20,10 +35,149 @@ __global__ void vec_add_f32_kernel(const float* __restrict__ a,
                                    const float* __restrict__ b,
                                    float* __restrict__ out,
                                    int32_t n) {
-    int32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) {
-        out[idx] = a[idx] + b[idx];
+    barbatos_pdl_wait();
+    const int32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int32_t n4 = n >> 2;
+    if (idx < n4 && ((((uintptr_t)a | (uintptr_t)b | (uintptr_t)out) & 15u) == 0u)) {
+        const float4 va = reinterpret_cast<const float4*>(a)[idx];
+        const float4 vb = reinterpret_cast<const float4*>(b)[idx];
+        reinterpret_cast<float4*>(out)[idx] = make_float4(va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w);
+    } else if ((((uintptr_t)a | (uintptr_t)b | (uintptr_t)out) & 15u) != 0u) {
+        const int32_t base = idx << 2;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (base + k < n) out[base + k] = a[base + k] + b[base + k];
+        }
+    } else if (idx == n4) {
+        const int32_t tail = n4 << 2;
+        for (int32_t i = tail; i < n; ++i) out[i] = a[i] + b[i];
     }
+    barbatos_pdl_launch_dependents();
+}
+
+__global__ void argmax_f32_part_kernel(const float* __restrict__ logits,
+                                       int32_t vocab,
+                                       int32_t init_topkp_state) {
+    const int split = blockIdx.x;
+    const int r = blockIdx.y;
+    const int tid = threadIdx.x;
+    const float* row = logits + (size_t)r * vocab;
+
+    if (init_topkp_state && split == 0) {
+        if (tid == 0) g_topkp_cnt[r] = 1;
+        if (tid < 64) g_topkp_hist[r][tid] = (tid == 0) ? 1 : 0;
+    }
+
+    const int chunk = (vocab + kSplitChunks - 1) / kSplitChunks;
+    const int start = split * chunk;
+    const int end = min(vocab, start + chunk);
+
+    barbatos_pdl_wait();
+    float best_v = -INFINITY;
+    int32_t best_i = 0x7fffffff;
+
+    int i = start + tid;
+    if ((((uintptr_t)row) & 15u) == 0u) {
+        const int aligned_start = (start + 3) & ~3;
+        const int aligned_end = end & ~3;
+        for (int p = start + tid; p < min(aligned_start, end); p += blockDim.x) {
+            const float v = row[p];
+            if (v > best_v || (v == best_v && p < best_i)) { best_v = v; best_i = p; }
+        }
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        const int i4_start = aligned_start >> 2;
+        const int i4_end = aligned_end >> 2;
+        for (int i4 = i4_start + tid; i4 < i4_end; i4 += blockDim.x) {
+            const float4 v4 = row4[i4];
+            const int base = i4 << 2;
+            if (v4.x > best_v || (v4.x == best_v && base < best_i)) { best_v = v4.x; best_i = base; }
+            if (v4.y > best_v || (v4.y == best_v && base + 1 < best_i)) { best_v = v4.y; best_i = base + 1; }
+            if (v4.z > best_v || (v4.z == best_v && base + 2 < best_i)) { best_v = v4.z; best_i = base + 2; }
+            if (v4.w > best_v || (v4.w == best_v && base + 3 < best_i)) { best_v = v4.w; best_i = base + 3; }
+        }
+        for (int p = max(aligned_end, start) + tid; p < end; p += blockDim.x) {
+            const float v = row[p];
+            if (v > best_v || (v == best_v && p < best_i)) { best_v = v; best_i = p; }
+        }
+    } else {
+        for (; i < end; i += blockDim.x) {
+            const float v = row[i];
+            if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
+        }
+    }
+
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, m);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, m);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+    if ((tid & 31) == 0) {
+        sm_v[tid >> 5] = best_v;
+        sm_i[tid >> 5] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = sm_v[0];
+        int32_t fi = sm_i[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                fv = sm_v[w];
+                fi = sm_i[w];
+            }
+        }
+        const int out_slot = r * kSplitChunks + split;
+        g_split_v[out_slot] = fv;
+        g_split_i[out_slot] = (fi == 0x7fffffff) ? 0 : fi;
+    }
+    barbatos_pdl_launch_dependents();
+}
+
+__global__ void argmax_f32_merge_kernel(int32_t* __restrict__ out_ids, int32_t write_out_ids) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    barbatos_pdl_wait();
+    const int base = r * kSplitChunks;
+    float best_v = (tid < kSplitChunks) ? g_split_v[base + tid] : -INFINITY;
+    int32_t best_i = (tid < kSplitChunks) ? g_split_i[base + tid] : 0x7fffffff;
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, m);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, m);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float sm_v[2];
+    __shared__ int32_t sm_i[2];
+    if ((tid & 31) == 0) {
+        sm_v[tid >> 5] = best_v;
+        sm_i[tid >> 5] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = sm_v[0];
+        int32_t fi = sm_i[0];
+        if (sm_v[1] > fv || (sm_v[1] == fv && sm_i[1] < fi)) {
+            fv = sm_v[1];
+            fi = sm_i[1];
+        }
+        g_row_max[r] = fv;
+        g_row_argmax[r] = fi;
+        g_topkp_cv[r][0] = fv;
+        g_topkp_ci[r][0] = fi;
+        if (write_out_ids) {
+            out_ids[r] = fi;
+        }
+    }
+    barbatos_pdl_launch_dependents();
 }
 
 __global__ void argmax_f32_kernel(const float* __restrict__ logits,
@@ -33,6 +187,7 @@ __global__ void argmax_f32_kernel(const float* __restrict__ logits,
     const int tid = threadIdx.x;
     const float* row = logits + (size_t)r * vocab;
 
+    barbatos_pdl_wait();
     float best_v = -INFINITY;
     int32_t best_i = 0;
     for (int i = tid; i < vocab; i += blockDim.x) {
@@ -71,6 +226,7 @@ __global__ void argmax_f32_kernel(const float* __restrict__ logits,
         }
         out_ids[r] = fi;
     }
+    barbatos_pdl_launch_dependents();
 }
 
 struct __align__(16) GumbelSampleParams {
@@ -228,16 +384,26 @@ __global__ void apply_penalties_f32_kernel(
 ) {
     const int r = blockIdx.x;
     const int tid = threadIdx.x;
-    if (!descs) return;
+    barbatos_pdl_wait();
+    if (!descs) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
     const LogitPenaltyDesc d = descs[r];
     const int n = d.n_entries;
-    if (n <= 0) return;
+    if (n <= 0) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
     const float pp = d.presence_penalty;
     const float fp = d.frequency_penalty;
     const float rp = d.repetition_penalty;
     const bool has_rp = (rp > 0.0f && fabsf(rp - 1.0f) > 1e-6f);
     const bool has_bans = (d._pad0 != 0);
-    if (pp == 0.0f && fp == 0.0f && !has_rp && !has_bans) return;
+    if (pp == 0.0f && fp == 0.0f && !has_rp && !has_bans) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
 
     float* row = logits + (size_t)r * vocab;
     const int off = d.entry_offset;
@@ -262,6 +428,486 @@ __global__ void apply_penalties_f32_kernel(
             }
         }
     }
+    barbatos_pdl_launch_dependents();
+}
+
+// Multi-CTA split-vocab Pass 2 for sample_gumbel_f32 (64 CTAs/row, float4 vectorized + PDL)
+__global__ void sample_gumbel_f32_pass2_part_kernel(
+    const float* __restrict__ logits,
+    int32_t vocab,
+    const GumbelSampleParams* __restrict__ params
+) {
+    const int split = blockIdx.x;
+    const int r = blockIdx.y;
+    const int tid = threadIdx.x;
+    barbatos_pdl_wait();
+
+    const GumbelSampleParams* p_row = (params && params[0]._pad != 0) ? (params + r) : params;
+    const float inv_temp = p_row ? p_row->inv_temp : 0.0f;
+    if (inv_temp <= 0.0f) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    const float row_max = g_row_max[r];
+    const float thresh = row_max - (3.0f / inv_temp);
+    const uint64_t base_seed = p_row->seed ^ ((uint64_t)(r + 1) * 0x9e3779b97f4a7c15ULL);
+    const float* row = logits + (size_t)r * vocab;
+
+    const int chunk = (vocab + kSplitChunks - 1) / kSplitChunks;
+    const int start = split * chunk;
+    const int end = min(vocab, start + chunk);
+
+    float s_best_v = -INFINITY;
+    int32_t s_best_i = 0x7fffffff;
+    auto eval_tok = [&](float lv, int32_t idx) {
+        if (lv >= thresh) {
+            uint64_t z = base_seed + (uint64_t)idx * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z ^= (z >> 31);
+            const float g = gumbel_from_u64(z);
+            const float v = fmaf(lv - row_max, inv_temp, g);
+            if (v > s_best_v || (v == s_best_v && idx < s_best_i)) {
+                s_best_v = v;
+                s_best_i = idx;
+            }
+        }
+    };
+    if ((((uintptr_t)row) & 15u) == 0u) {
+        const int aligned_start = (start + 3) & ~3;
+        const int aligned_end = end & ~3;
+        for (int p = start + tid; p < min(aligned_start, end); p += blockDim.x) eval_tok(row[p], p);
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        for (int i4 = (aligned_start >> 2) + tid; i4 < (aligned_end >> 2); i4 += blockDim.x) {
+            const float4 v4 = row4[i4];
+            const int base = i4 << 2;
+            if (v4.x >= thresh) eval_tok(v4.x, base);
+            if (v4.y >= thresh) eval_tok(v4.y, base + 1);
+            if (v4.z >= thresh) eval_tok(v4.z, base + 2);
+            if (v4.w >= thresh) eval_tok(v4.w, base + 3);
+        }
+        for (int p = max(aligned_end, start) + tid; p < end; p += blockDim.x) eval_tok(row[p], p);
+    } else {
+        for (int p = start + tid; p < end; p += blockDim.x) eval_tok(row[p], p);
+    }
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, s_best_v, m);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, s_best_i, m);
+        if (ov > s_best_v || (ov == s_best_v && oi < s_best_i)) {
+            s_best_v = ov;
+            s_best_i = oi;
+        }
+    }
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+    if ((tid & 31) == 0) {
+        sm_v[tid >> 5] = s_best_v;
+        sm_i[tid >> 5] = s_best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = sm_v[0];
+        int32_t fi = sm_i[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                fv = sm_v[w];
+                fi = sm_i[w];
+            }
+        }
+        g_split_v[r * kSplitChunks + split] = fv;
+        g_split_i[r * kSplitChunks + split] = fi;
+    }
+    barbatos_pdl_launch_dependents();
+}
+
+__global__ void sample_gumbel_f32_pass2_merge_kernel(
+    int32_t* __restrict__ out_ids,
+    const GumbelSampleParams* __restrict__ params
+) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    barbatos_pdl_wait();
+    const GumbelSampleParams* p_row = (params && params[0]._pad != 0) ? (params + r) : params;
+    const float inv_temp = p_row ? p_row->inv_temp : 0.0f;
+    if (inv_temp <= 0.0f) {
+        if (tid == 0) out_ids[r] = g_row_argmax[r];
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+    const int base = r * kSplitChunks;
+    float best_v = (tid < kSplitChunks) ? g_split_v[base + tid] : -INFINITY;
+    int32_t best_i = (tid < kSplitChunks) ? g_split_i[base + tid] : 0x7fffffff;
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, m);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, m);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float sm_v[2];
+    __shared__ int32_t sm_i[2];
+    if ((tid & 31) == 0) {
+        sm_v[tid >> 5] = best_v;
+        sm_i[tid >> 5] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = sm_v[0];
+        int32_t fi = sm_i[0];
+        if (sm_v[1] > fv || (sm_v[1] == fv && sm_i[1] < fi)) {
+            fv = sm_v[1];
+            fi = sm_i[1];
+        }
+        out_ids[r] = (fi == 0x7fffffff) ? g_row_argmax[r] : fi;
+    }
+    barbatos_pdl_launch_dependents();
+}
+
+// Multi-CTA split-vocab Pass 2 for sample_topkp_f32 (handles BOTH pure Gumbel-Max AND top_k/top_p candidate scan!)
+__global__ void sample_topkp_f32_pass2_part_kernel(
+    const float* __restrict__ logits,
+    int32_t vocab,
+    const SampleTopKpParams* __restrict__ params
+) {
+    const int split = blockIdx.x;
+    const int r = blockIdx.y;
+    const int tid = threadIdx.x;
+    barbatos_pdl_wait();
+
+    const SampleTopKpParams* p_row = (params && params[0].per_row != 0) ? (params + r) : params;
+    const float inv_temp = p_row ? p_row->inv_temp : 0.0f;
+    if (inv_temp <= 0.0f) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    const float min_p = p_row ? p_row->min_p : 0.05f;
+    const float top_p = p_row ? p_row->top_p : 1.0f;
+    const int32_t top_k = p_row ? p_row->top_k : 0;
+    const int32_t eff_k = (top_k > 0) ? min(top_k, 64) : ((top_p > 0.0f && top_p < 1.0f) ? 64 : 0);
+
+    const float row_max = g_row_max[r];
+    const int32_t argmax_id = g_row_argmax[r];
+    const float min_p_thresh = (min_p >= 1.0f) ? row_max : ((min_p > 0.0f) ? (row_max + __logf(min_p) / inv_temp) : -INFINITY);
+    const float* row = logits + (size_t)r * vocab;
+
+    const int chunk = (vocab + kSplitChunks - 1) / kSplitChunks;
+    const int start = split * chunk;
+    const int end = min(vocab, start + chunk);
+
+    if (eff_k == 0) {
+        const uint64_t base_seed = p_row->seed ^ ((uint64_t)(r + 1) * 0x9e3779b97f4a7c15ULL);
+        float s_best_v = -INFINITY;
+        int32_t s_best_i = 0x7fffffff;
+        auto eval_tok = [&](float lv, int32_t idx) {
+            if (lv >= min_p_thresh) {
+                uint64_t z = base_seed + (uint64_t)idx * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                z ^= (z >> 31);
+                const float g = gumbel_from_u64(z);
+                const float v = fmaf(lv - row_max, inv_temp, g);
+                if (v > s_best_v || (v == s_best_v && idx < s_best_i)) {
+                    s_best_v = v;
+                    s_best_i = idx;
+                }
+            }
+        };
+        if ((((uintptr_t)row) & 15u) == 0u) {
+            const int aligned_start = (start + 3) & ~3;
+            const int aligned_end = end & ~3;
+            for (int p = start + tid; p < min(aligned_start, end); p += blockDim.x) eval_tok(row[p], p);
+            const float4* row4 = reinterpret_cast<const float4*>(row);
+            for (int i4 = (aligned_start >> 2) + tid; i4 < (aligned_end >> 2); i4 += blockDim.x) {
+                const float4 v4 = row4[i4];
+                const int base = i4 << 2;
+                if (v4.x >= min_p_thresh) eval_tok(v4.x, base);
+                if (v4.y >= min_p_thresh) eval_tok(v4.y, base + 1);
+                if (v4.z >= min_p_thresh) eval_tok(v4.z, base + 2);
+                if (v4.w >= min_p_thresh) eval_tok(v4.w, base + 3);
+            }
+            for (int p = max(aligned_end, start) + tid; p < end; p += blockDim.x) eval_tok(row[p], p);
+        } else {
+            for (int p = start + tid; p < end; p += blockDim.x) eval_tok(row[p], p);
+        }
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, s_best_v, m);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, s_best_i, m);
+            if (ov > s_best_v || (ov == s_best_v && oi < s_best_i)) {
+                s_best_v = ov;
+                s_best_i = oi;
+            }
+        }
+        __shared__ float sm_v[8];
+        __shared__ int32_t sm_i[8];
+        if ((tid & 31) == 0) {
+            sm_v[tid >> 5] = s_best_v;
+            sm_i[tid >> 5] = s_best_i;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = sm_v[0];
+            int32_t fi = sm_i[0];
+#pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                    fv = sm_v[w];
+                    fi = sm_i[w];
+                }
+            }
+            g_split_v[r * kSplitChunks + split] = fv;
+            g_split_i[r * kSplitChunks + split] = fi;
+        }
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    // Top-K / Top-P candidate collection in parallel across 64 CTAs!
+    const float window_thresh = fmaxf(min_p_thresh, row_max - 8.0f / inv_temp);
+    auto push_cand = [&](float lv, int32_t idx) {
+        if (idx != argmax_id && lv >= window_thresh) {
+            const int32_t slot = atomicAdd(&g_topkp_cnt[r], 1);
+            if (slot < 512) {
+                g_topkp_cv[r][slot] = lv;
+                g_topkp_ci[r][slot] = idx;
+            }
+            const float diff = fmaxf(0.0f, (row_max - lv) * inv_temp);
+            const int bin = min(63, (int)(diff * 8.0f));
+            atomicAdd(&g_topkp_hist[r][bin], 1);
+        }
+    };
+    if ((((uintptr_t)row) & 15u) == 0u) {
+        const int aligned_start = (start + 3) & ~3;
+        const int aligned_end = end & ~3;
+        for (int p = start + tid; p < min(aligned_start, end); p += blockDim.x) push_cand(row[p], p);
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        for (int i4 = (aligned_start >> 2) + tid; i4 < (aligned_end >> 2); i4 += blockDim.x) {
+            const float4 v4 = row4[i4];
+            const int base = i4 << 2;
+            if (v4.x >= window_thresh) push_cand(v4.x, base);
+            if (v4.y >= window_thresh) push_cand(v4.y, base + 1);
+            if (v4.z >= window_thresh) push_cand(v4.z, base + 2);
+            if (v4.w >= window_thresh) push_cand(v4.w, base + 3);
+        }
+        for (int p = max(aligned_end, start) + tid; p < end; p += blockDim.x) push_cand(row[p], p);
+    } else {
+        for (int p = start + tid; p < end; p += blockDim.x) push_cand(row[p], p);
+    }
+    barbatos_pdl_launch_dependents();
+}
+
+__global__ void sample_topkp_f32_pass2_merge_kernel(
+    const float* __restrict__ logits,
+    int32_t* __restrict__ out_ids,
+    int32_t vocab,
+    const SampleTopKpParams* __restrict__ params
+) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    barbatos_pdl_wait();
+
+    const SampleTopKpParams* p_row = (params && params[0].per_row != 0) ? (params + r) : params;
+    const float inv_temp = p_row ? p_row->inv_temp : 0.0f;
+    const float row_max = g_row_max[r];
+    const int32_t argmax_id = g_row_argmax[r];
+    if (inv_temp <= 0.0f) {
+        if (tid == 0) out_ids[r] = argmax_id;
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    const float min_p = p_row ? p_row->min_p : 0.05f;
+    const float top_p = p_row ? p_row->top_p : 1.0f;
+    const int32_t top_k = p_row ? p_row->top_k : 0;
+    const int32_t eff_k = (top_k > 0) ? min(top_k, 64) : ((top_p > 0.0f && top_p < 1.0f) ? 64 : 0);
+    const uint64_t base_seed = p_row->seed ^ ((uint64_t)(r + 1) * 0x9e3779b97f4a7c15ULL);
+
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+
+    if (eff_k == 0) {
+        const int base = r * kSplitChunks;
+        float best_v = (tid < kSplitChunks) ? g_split_v[base + tid] : -INFINITY;
+        int32_t best_i = (tid < kSplitChunks) ? g_split_i[base + tid] : 0x7fffffff;
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, m);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, m);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if ((tid & 31) == 0 && tid < 64) {
+            sm_v[tid >> 5] = best_v;
+            sm_i[tid >> 5] = best_i;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = sm_v[0];
+            int32_t fi = sm_i[0];
+            if (sm_v[1] > fv || (sm_v[1] == fv && sm_i[1] < fi)) {
+                fv = sm_v[1];
+                fi = sm_i[1];
+            }
+            out_ids[r] = (fi == 0x7fffffff) ? argmax_id : fi;
+        }
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    __shared__ float s_cv[512];
+    __shared__ int32_t s_ci[512];
+    __shared__ int32_t s_cnt;
+    __shared__ float s_thresh2;
+    __shared__ float s_topk_v[64];
+    __shared__ int32_t s_topk_i[64];
+
+    int32_t n_cand = g_topkp_cnt[r];
+    if (n_cand > 512) {
+        const float min_p_thresh = (min_p >= 1.0f) ? row_max : ((min_p > 0.0f) ? (row_max + __logf(min_p) / inv_temp) : -INFINITY);
+        if (tid == 0) {
+            int acc = 0;
+            int cut_bin = 63;
+            for (int b = 0; b < 64; ++b) {
+                acc += g_topkp_hist[r][b];
+                if (acc >= eff_k) {
+                    cut_bin = b;
+                    break;
+                }
+            }
+            s_thresh2 = fmaxf(min_p_thresh, row_max - ((float)(cut_bin + 1) * 0.125f) / inv_temp);
+            s_cv[0] = row_max;
+            s_ci[0] = argmax_id;
+            s_cnt = 1;
+        }
+        __syncthreads();
+        const float th2 = s_thresh2;
+        const float* row = logits + (size_t)r * vocab;
+        for (int i = tid; i < vocab; i += 256) {
+            const float lv = row[i];
+            if (i != argmax_id && lv >= th2) {
+                const int32_t slot = atomicAdd(&s_cnt, 1);
+                if (slot < 512) {
+                    s_cv[slot] = lv;
+                    s_ci[slot] = i;
+                }
+            }
+        }
+        __syncthreads();
+        n_cand = min(s_cnt, 512);
+    } else {
+        for (int idx = tid; idx < n_cand; idx += 256) {
+            s_cv[idx] = g_topkp_cv[r][idx];
+            s_ci[idx] = g_topkp_ci[r][idx];
+        }
+        __syncthreads();
+    }
+
+    if (n_cand <= 0) {
+        if (tid == 0) out_ids[r] = argmax_id;
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    const int32_t k_take = min(eff_k, n_cand);
+    for (int step = 0; step < k_take; ++step) {
+        float lv = -INFINITY;
+        int32_t li = -1;
+        for (int idx = tid; idx < n_cand; idx += 256) {
+            const float v = s_cv[idx];
+            if (v > lv || (v == lv && (li < 0 || s_ci[idx] < s_ci[li]))) {
+                lv = v;
+                li = idx;
+            }
+        }
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, lv, m);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, li, m);
+            if (ov > lv || (ov == lv && oi >= 0 && (li < 0 || s_ci[oi] < s_ci[li]))) {
+                lv = ov;
+                li = oi;
+            }
+        }
+        if ((tid & 31) == 0) {
+            sm_v[tid >> 5] = lv;
+            sm_i[tid >> 5] = li;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = sm_v[0];
+            int32_t fi = sm_i[0];
+            for (int w = 1; w < 8; ++w) {
+                const float wv = sm_v[w];
+                const int32_t wi = sm_i[w];
+                if (wv > fv || (wv == fv && wi >= 0 && (fi < 0 || s_ci[wi] < s_ci[fi]))) {
+                    fv = wv;
+                    fi = wi;
+                }
+            }
+            if (fi >= 0) {
+                s_topk_v[step] = fv;
+                s_topk_i[step] = s_ci[fi];
+                s_cv[fi] = -INFINITY;
+            } else {
+                s_topk_v[step] = -INFINITY;
+                s_topk_i[step] = argmax_id;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        float probs[64];
+        float p_sum = 0.0f;
+        for (int j = 0; j < k_take; ++j) {
+            const float pj = (s_topk_v[j] > -1e30f) ? __expf((s_topk_v[j] - row_max) * inv_temp) : 0.0f;
+            probs[j] = pj;
+            p_sum += pj;
+        }
+        if (p_sum <= 0.0f) {
+            out_ids[r] = argmax_id;
+            barbatos_pdl_launch_dependents();
+            return;
+        }
+        const float inv_sum = 1.0f / p_sum;
+        int32_t n_keep = k_take;
+        if (top_p > 0.0f && top_p < 1.0f) {
+            float cum = 0.0f;
+            n_keep = 1;
+            for (int j = 0; j < k_take; ++j) {
+                cum += probs[j] * inv_sum;
+                n_keep = j + 1;
+                if (cum >= top_p) break;
+            }
+        }
+        float keep_sum = 0.0f;
+        for (int j = 0; j < n_keep; ++j) keep_sum += probs[j];
+        uint64_t z = base_seed + 0x9e3779b97f4a7c15ULL;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        z ^= (z >> 31);
+        const float u = ((float)((uint32_t)(z >> 41)) + 0.5f) * (1.0f / 8388608.0f);
+        const float target = u * keep_sum;
+        float acc = 0.0f;
+        int32_t chosen = s_topk_i[0];
+        for (int j = 0; j < n_keep; ++j) {
+            acc += probs[j];
+            if (acc >= target) {
+                chosen = s_topk_i[j];
+                break;
+            }
+        }
+        out_ids[r] = chosen;
+    }
+    barbatos_pdl_launch_dependents();
 }
 
 __global__ void sample_topkp_f32_kernel(
@@ -616,6 +1262,25 @@ __global__ void contrastive_blend_f32_kernel(float* __restrict__ dst,
     }
 }
 
+__global__ void contrastive_blend_apply_f32_kernel(float* __restrict__ dst,
+                                                   const float* __restrict__ early,
+                                                   int32_t n,
+                                                   float alpha) {
+    barbatos_pdl_wait();
+    const float thresh = g_row_max[0] - 2.30258509f; // max_logit + ln(0.1)
+    const int32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        const float v = dst[idx];
+        if (v >= thresh) {
+            const float e = early[idx];
+            dst[idx] = isfinite(e) ? ((1.0f + alpha) * v - alpha * e) : v;
+        } else {
+            dst[idx] = -1.0e9f;
+        }
+    }
+    barbatos_pdl_launch_dependents();
+}
+
 } // namespace
 
 extern "C" {
@@ -730,16 +1395,25 @@ const char* barbatos_cuda_last_error(void) {
 
 int32_t barbatos_cuda_vec_add_f32(const float* a, const float* b, float* out, int32_t n, void* stream) {
     if (n <= 0) return 0;
-    int32_t threads = 256;
-    int32_t blocks = (int32_t)(((int64_t)n + threads - 1) / threads);
-    vec_add_f32_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(a, b, out, n);
-    return set_err(cudaGetLastError(), "vec_add_f32_kernel");
+    const int32_t n4 = (n + 3) >> 2;
+    const int32_t threads = 256;
+    const int32_t blocks = (int32_t)(((int64_t)n4 + 1 + threads - 1) / threads);
+    return set_err(barbatos_launch_pdl(vec_add_f32_kernel, dim3((uint32_t)blocks), dim3((uint32_t)threads), 0, stream, a, b, out, n), "vec_add_f32_kernel");
 }
 
 int32_t barbatos_argmax_f32(const float* logits, int32_t* out_ids, int32_t rows, int32_t vocab, void* stream) {
     if (rows <= 0 || vocab <= 0) return 0;
-    argmax_f32_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(logits, out_ids, vocab);
-    return set_err(cudaGetLastError(), "argmax_f32_kernel");
+    if (rows <= kSplitMaxRows && vocab >= kSplitMinVocab) {
+        cudaError_t err = barbatos_launch_pdl(
+            argmax_f32_part_kernel, dim3((uint32_t)kSplitChunks, (uint32_t)rows), dim3(256), 0, stream,
+            logits, vocab, (int32_t)0);
+        if (err != cudaSuccess) return set_err(err, "argmax_f32_part_kernel");
+        err = barbatos_launch_pdl(
+            argmax_f32_merge_kernel, dim3((uint32_t)rows), dim3(64), 0, stream,
+            out_ids, (int32_t)1);
+        return set_err(err, "argmax_f32_merge_kernel");
+    }
+    return set_err(barbatos_launch_pdl(argmax_f32_kernel, dim3((uint32_t)rows), dim3(256), 0, stream, logits, out_ids, vocab), "argmax_f32_kernel");
 }
 
 int32_t barbatos_sample_gumbel_f32(
@@ -751,9 +1425,26 @@ int32_t barbatos_sample_gumbel_f32(
     void* stream
 ) {
     if (rows <= 0 || vocab <= 0) return 0;
-    sample_gumbel_f32_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(
-        logits, out_ids, vocab, (const GumbelSampleParams*)sample_params_dev);
-    return set_err(cudaGetLastError(), "sample_gumbel_f32_kernel");
+    if (rows <= kSplitMaxRows && vocab >= kSplitMinVocab) {
+        cudaError_t err = barbatos_launch_pdl(
+            argmax_f32_part_kernel, dim3((uint32_t)kSplitChunks, (uint32_t)rows), dim3(256), 0, stream,
+            logits, vocab, (int32_t)0);
+        if (err != cudaSuccess) return set_err(err, "sample_gumbel_part1");
+        err = barbatos_launch_pdl(
+            argmax_f32_merge_kernel, dim3((uint32_t)rows), dim3(64), 0, stream,
+            out_ids, (int32_t)0);
+        if (err != cudaSuccess) return set_err(err, "sample_gumbel_merge1");
+        err = barbatos_launch_pdl(
+            sample_gumbel_f32_pass2_part_kernel, dim3((uint32_t)kSplitChunks, (uint32_t)rows), dim3(256), 0, stream,
+            logits, vocab, (const GumbelSampleParams*)sample_params_dev);
+        if (err != cudaSuccess) return set_err(err, "sample_gumbel_pass2_part");
+        err = barbatos_launch_pdl(
+            sample_gumbel_f32_pass2_merge_kernel, dim3((uint32_t)rows), dim3(64), 0, stream,
+            out_ids, (const GumbelSampleParams*)sample_params_dev);
+        return set_err(err, "sample_gumbel_pass2_merge");
+    }
+    return set_err(barbatos_launch_pdl(sample_gumbel_f32_kernel, dim3((uint32_t)rows), dim3(256), 0, stream,
+        logits, out_ids, vocab, (const GumbelSampleParams*)sample_params_dev), "sample_gumbel_f32_kernel");
 }
 
 int32_t barbatos_sample_topkp_f32(
@@ -765,9 +1456,26 @@ int32_t barbatos_sample_topkp_f32(
     void* stream
 ) {
     if (rows <= 0 || vocab <= 0) return 0;
-    sample_topkp_f32_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(
-        logits, out_ids, vocab, (const SampleTopKpParams*)params_dev);
-    return set_err(cudaGetLastError(), "sample_topkp_f32_kernel");
+    if (rows <= kSplitMaxRows && vocab >= kSplitMinVocab) {
+        cudaError_t err = barbatos_launch_pdl(
+            argmax_f32_part_kernel, dim3((uint32_t)kSplitChunks, (uint32_t)rows), dim3(256), 0, stream,
+            logits, vocab, (int32_t)1);
+        if (err != cudaSuccess) return set_err(err, "sample_topkp_part1");
+        err = barbatos_launch_pdl(
+            argmax_f32_merge_kernel, dim3((uint32_t)rows), dim3(64), 0, stream,
+            out_ids, (int32_t)0);
+        if (err != cudaSuccess) return set_err(err, "sample_topkp_merge1");
+        err = barbatos_launch_pdl(
+            sample_topkp_f32_pass2_part_kernel, dim3((uint32_t)kSplitChunks, (uint32_t)rows), dim3(256), 0, stream,
+            logits, vocab, (const SampleTopKpParams*)params_dev);
+        if (err != cudaSuccess) return set_err(err, "sample_topkp_pass2_part");
+        err = barbatos_launch_pdl(
+            sample_topkp_f32_pass2_merge_kernel, dim3((uint32_t)rows), dim3(256), 0, stream,
+            logits, out_ids, vocab, (const SampleTopKpParams*)params_dev);
+        return set_err(err, "sample_topkp_pass2_merge");
+    }
+    return set_err(barbatos_launch_pdl(sample_topkp_f32_kernel, dim3((uint32_t)rows), dim3(256), 0, stream,
+        logits, out_ids, vocab, (const SampleTopKpParams*)params_dev), "sample_topkp_f32_kernel");
 }
 
 int32_t barbatos_apply_penalties_f32(
@@ -780,13 +1488,12 @@ int32_t barbatos_apply_penalties_f32(
     void* stream
 ) {
     if (rows <= 0 || vocab <= 0 || !descs_dev || !token_ids_dev || !token_counts_dev) return 0;
-    apply_penalties_f32_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(
+    return set_err(barbatos_launch_pdl(apply_penalties_f32_kernel, dim3((uint32_t)rows), dim3(256), 0, stream,
         logits,
         vocab,
         (const LogitPenaltyDesc*)descs_dev,
         token_ids_dev,
-        token_counts_dev);
-    return set_err(cudaGetLastError(), "apply_penalties_f32_kernel");
+        token_counts_dev), "apply_penalties_f32_kernel");
 }
 
 int32_t barbatos_graph_begin_capture(void* stream) {
@@ -801,6 +1508,8 @@ int32_t barbatos_graph_end_capture(void* stream, void** out_exec) {
     err = cudaGraphInstantiate(&exec, graph, 0);
     cudaGraphDestroy(graph);
     if (err != cudaSuccess) return set_err(err, "cudaGraphInstantiate");
+    // Pre-upload graph executable to GPU before first replay so first launch avoids upload stall.
+    (void)cudaGraphUpload(exec, (cudaStream_t)stream);
     *out_exec = (void*)exec;
     return 0;
 }
@@ -822,6 +1531,14 @@ int32_t barbatos_cuda_event_create(void** out_event) {
     return 0;
 }
 
+int32_t barbatos_cuda_event_create_notiming(void** out_event) {
+    cudaEvent_t ev = nullptr;
+    cudaError_t err = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+    if (err != cudaSuccess) return set_err(err, "cudaEventCreateWithFlags");
+    *out_event = (void*)ev;
+    return 0;
+}
+
 int32_t barbatos_cuda_event_destroy(void* event) {
     if (!event) return 0;
     return set_err(cudaEventDestroy((cudaEvent_t)event), "cudaEventDestroy");
@@ -831,12 +1548,57 @@ int32_t barbatos_cuda_event_record(void* event, void* stream) {
     return set_err(cudaEventRecord((cudaEvent_t)event, (cudaStream_t)stream), "cudaEventRecord");
 }
 
+int32_t barbatos_cuda_stream_wait_event(void* stream, void* event) {
+    return set_err(cudaStreamWaitEvent((cudaStream_t)stream, (cudaEvent_t)event, 0), "cudaStreamWaitEvent");
+}
+
 int32_t barbatos_cuda_event_elapsed_ms(float* out_ms, void* start_event, void* end_event) {
     return set_err(cudaEventElapsedTime(out_ms, (cudaEvent_t)start_event, (cudaEvent_t)end_event), "cudaEventElapsedTime");
 }
 
+int32_t barbatos_cuda_set_l2_persist(void* stream, void* base_ptr, size_t num_bytes, float hit_ratio) {
+    if (!stream) return 0;
+    cudaStreamAttrValue attr{};
+    attr.accessPolicyWindow.base_ptr = base_ptr;
+    attr.accessPolicyWindow.num_bytes = num_bytes;
+    attr.accessPolicyWindow.hitRatio = (num_bytes > 0) ? hit_ratio : 0.0f;
+    attr.accessPolicyWindow.hitProp = (num_bytes > 0) ? cudaAccessPropertyPersisting : cudaAccessPropertyNormal;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+    cudaError_t err = cudaStreamSetAttribute((cudaStream_t)stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+    if (err != cudaSuccess) {
+        // Non-fatal on devices/drivers that cap persisting window size
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return 0;
+}
+
+int32_t barbatos_cuda_set_l2_persist_limit(size_t bytes) {
+    cudaError_t err = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, bytes);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return 0;
+}
+
 int32_t barbatos_contrastive_blend_f32(float* dst_logits, const float* early_logits, int32_t n, float alpha, void* stream) {
     if (n <= 0) return 0;
+    if (n >= kSplitMinVocab) {
+        cudaError_t err = barbatos_launch_pdl(
+            argmax_f32_part_kernel, dim3((uint32_t)kSplitChunks, 1u), dim3(256), 0, stream,
+            dst_logits, n, (int32_t)0);
+        if (err != cudaSuccess) return set_err(err, "contrastive_blend_max_part");
+        err = barbatos_launch_pdl(
+            argmax_f32_merge_kernel, dim3(1u), dim3(64), 0, stream,
+            (int32_t*)nullptr, (int32_t)0);
+        if (err != cudaSuccess) return set_err(err, "contrastive_blend_max_merge");
+        const uint32_t blocks = (uint32_t)((n + 255) / 256);
+        err = barbatos_launch_pdl(
+            contrastive_blend_apply_f32_kernel, dim3(blocks), dim3(256), 0, stream,
+            dst_logits, early_logits, n, alpha);
+        return set_err(err, "contrastive_blend_apply_f32_kernel");
+    }
     contrastive_blend_f32_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(dst_logits, early_logits, n, alpha);
     return set_err(cudaGetLastError(), "contrastive_blend_f32_kernel");
 }

@@ -99,9 +99,13 @@ pub struct Qwen4Executor {
     batch_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, usize), CudaGraphExec>,
     /// Last staged batch slot UID sequence + pass count (skips redundant pointer-table H2D copies in steady state).
     last_batch_ptrs_key: (usize, Vec<u64>),
-    /// Cached Blackwell CUDA Graphs for Batched DFlash2 verify (`B=2..=6, K=2..=4`) keyed by `(cfg_key, k_steps, slot_uids)`!
+    /// Cached Blackwell CUDA Graphs for Batched DFlash2 verify (`B=2..=6, K=2..=4`), slot-UID-agnostic,
+    /// keyed by `(cfg_key, k_steps, b_len)`!
     batch_spec_graphs:
-        std::collections::HashMap<(Qwen4GraphConfigKey, usize, Vec<u64>), CudaGraphExec>,
+        std::collections::HashMap<(Qwen4GraphConfigKey, usize, usize), CudaGraphExec>,
+    /// Executor-level graph capture/replay counters for `batch_graphs` & `batch_spec_graphs`.
+    pub batch_graph_captures: u64,
+    pub batch_graph_replays: u64,
     /// Runtime-tunable DFlash2 max batch size (`BARBATOS_DF2_MAX_BATCH`, default 3, clamped `1..=12`).
     pub df2_max_batch: usize,
     /// Runtime-tunable DFlash2 single-lane draft confidence threshold (`BARBATOS_DF2_DRAFT_CONF`, default 0.55).
@@ -319,12 +323,23 @@ impl Qwen4Executor {
             batch_graphs: std::collections::HashMap::new(),
             last_batch_ptrs_key: (0, Vec::new()),
             batch_spec_graphs: std::collections::HashMap::new(),
+            batch_graph_captures: 0,
+            batch_graph_replays: 0,
             df2_max_batch,
             df2_draft_conf,
             df2_batch_conf,
             active_overlay: None,
         };
         *ACTIVE_QWEN4_LOOP_FP.lock() = Some(exec.loop_fingerprint());
+        // Enable Blackwell L2 cache persistence for hot activation scratch so cold MoE/LM-head
+        // streaming reads do not evict reused activation / HC / Q8_1 staging buffers.
+        let _ = barbatos_cuda_sys::set_l2_persist_limit(32 * 1024 * 1024);
+        let q8_bytes = exec.scratch.q8_act.bytes().min(16 * 1024 * 1024);
+        if q8_bytes > 0 {
+            let _ = exec
+                .stream
+                .set_l2_persist(exec.scratch.q8_act.as_mut_ptr(), q8_bytes, 0.75);
+        }
         if let Ok(df_path) = std::env::var("BARBATOS_QWEN4_DFLASH2") {
             let trimmed = df_path.trim();
             if !trimmed.is_empty() {

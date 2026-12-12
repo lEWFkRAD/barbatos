@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
-use barbatos_cuda_sys::{check, ffi, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf};
+use barbatos_cuda_sys::{check, ffi, CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf};
 use serde::Deserialize;
 
 use crate::qwen4::QWEN4_MAX_EXEC_ROWS;
@@ -25,6 +25,8 @@ pub const QDF2_WIDTH: usize = 2048;
 pub const QDF2_TAPS: usize = 5;
 pub const QDF2_BLOCK: usize = 8;
 pub const QDF2_MAX_DRAFTS: usize = 7;
+pub const QDF2_MAX_BATCH: usize = 6;
+pub const QDF2_MAX_BATCH_DRAFTS: usize = 24;
 pub const QDF2_HEADS: usize = 16;
 pub const QDF2_KV_HEADS: usize = 2;
 pub const QDF2_HEAD_DIM: usize = 128;
@@ -715,28 +717,39 @@ pub struct Qwen4Dflash2Runtime {
     tap_q8: DeviceBuf, // [QWEN4_MAX_EXEC_ROWS, 320] SmemQ8_1
     c_raw: DeviceBuf,  // [QWEN4_MAX_EXEC_ROWS, 2048] F32
 
-    // Block-8 draft scratch
-    x: DeviceBuf,       // [8, 2048] F32
-    xn: DeviceBuf,      // [8, 2048] F32
-    z: DeviceBuf,       // [8, 2048] F32
-    dyn_buf: DeviceBuf, // [8, 512] F32
-    q: DeviceBuf,       // [8, 2048] F32
-    q_rot: DeviceBuf,   // [8, 2048] F32
-    kb: DeviceBuf,      // [QWEN4_MAX_EXEC_ROWS, 256] F32
-    vb: DeviceBuf,      // [QWEN4_MAX_EXEC_ROWS, 256] F32
-    mlp_h: DeviceBuf,   // [8, 6144] F32
-    act_q8: DeviceBuf,  // [QWEN4_MAX_EXEC_ROWS, max_q8_blocks] SmemQ8_1
-    hd: DeviceBuf,      // [7, 2048] F32
-    g: DeviceBuf,       // [7, 256] F32
-    logits: DeviceBuf,  // [7, 248320] F32
-    top_scr: DeviceBuf, // [7, chunks, 17] float2
-    cand: DeviceBuf,    // [7, 32] i32
-    tail_lse: DeviceBuf,// [7, 2] f32
+    // Block-8 draft scratch (sized for batched drafting B=1..=QDF2_MAX_BATCH)
+    x: DeviceBuf,        // [B*8, 2048] F32
+    xn: DeviceBuf,       // [B*8, 2048] F32
+    z: DeviceBuf,        // [B*8, 2048] F32
+    dyn_buf: DeviceBuf,  // [B*8, 512] F32
+    q: DeviceBuf,        // [B*8, 2048] F32
+    q_rot: DeviceBuf,    // [B*8, 2048] F32
+    kb: DeviceBuf,       // [QWEN4_MAX_EXEC_ROWS, 256] F32
+    vb: DeviceBuf,       // [QWEN4_MAX_EXEC_ROWS, 256] F32
+    mlp_h: DeviceBuf,    // [B*8, 6144] F32
+    act_q8: DeviceBuf,   // [QWEN4_MAX_EXEC_ROWS, max_q8_blocks] SmemQ8_1
+    hd: DeviceBuf,       // [MAX_BATCH_DRAFTS, 2048] F32
+    g: DeviceBuf,        // [MAX_BATCH_DRAFTS, 256] F32
+    logits: DeviceBuf,   // [MAX_BATCH_DRAFTS, 248320] F32
+    top_scr: DeviceBuf,  // [MAX_BATCH_DRAFTS, chunks, 17] float2
+    cand: DeviceBuf,     // [MAX_BATCH_DRAFTS, 32] i32
+    tail_lse: DeviceBuf, // [MAX_BATCH_DRAFTS, 2] f32
 
-    // Device I/O
-    meta_dev: DeviceBuf, // [3] i32: {anchor_id, pos0, lo}
-    ids_dev: DeviceBuf,  // [7] i32
-    conf_dev: DeviceBuf, // [7] f32
+    // Device & pinned I/O (zero pageable H2D/D2H on hot path!)
+    meta_dev: DeviceBuf,     // [B * 3] i32: {anchor_id, pos0, lo}
+    ids_dev: DeviceBuf,      // [MAX_BATCH_DRAFTS] i32
+    conf_dev: DeviceBuf,     // [MAX_BATCH_DRAFTS] f32
+    k_rings_dev: DeviceBuf,  // [n_layers * B] u64
+    v_rings_dev: DeviceBuf,  // [n_layers * B] u64
+    meta_pinned: PinnedBuf,  // [B * 3] i32
+    ids_pinned: PinnedBuf,   // [MAX_BATCH_DRAFTS] i32
+    conf_pinned: PinnedBuf,  // [MAX_BATCH_DRAFTS] f32
+    rings_pinned: PinnedBuf, // [n_layers * B * 2] u64
+
+    // Fork/join side stream & notiming events for parallel lm_head || selector_hidden inside captured graphs
+    side_stream: CudaStream,
+    ev_fork: CudaEvent,
+    ev_join: CudaEvent,
 
     // Optional L2-resident 32K Q8_0 SoA draft head (68 MiB -> fits in Blackwell's 96 MB L2!)
     draft_head_q8_soa: Option<(DeviceBuf, usize)>,
@@ -744,6 +757,8 @@ pub struct Qwen4Dflash2Runtime {
 
     // Full-block draft CUDA Graphs keyed by `(slot_uid, slot_identity_key, n_drafts)`
     draft_graphs: HashMap<(u64, u64, usize), CudaGraphExec>,
+    // Slot-UID-agnostic batched draft CUDA Graphs keyed by `(batch, n_drafts, short_head)`
+    draft_many_graphs: HashMap<(usize, usize, bool), CudaGraphExec>,
     pub graph_captures: u64,
     pub graph_replays: u64,
     pub total_steps: u64,
@@ -754,32 +769,44 @@ impl Qwen4Dflash2Runtime {
     pub fn new(weights: Qwen4Dflash2Weights) -> Result<Self> {
         let n_ff = weights.cfg.intermediate_size;
         let n_vocab = weights.cfg.vocab_size;
+        let n_layers = weights.layers.len().max(1);
         let chunks = n_vocab.div_ceil(QDF2_TOP_CHUNK);
         let max_q8_blocks = (n_ff / 32).max(QDF2_WIDTH / 32);
+        let max_blk_rows = QDF2_MAX_BATCH * QDF2_BLOCK;
+        let max_draft_rows = QDF2_MAX_BATCH_DRAFTS.max(QDF2_MAX_DRAFTS);
 
         let tap_buf = DeviceBuf::alloc(QDF2_TAPS * QWEN4_MAX_EXEC_ROWS * QDF2_WIDTH * 4)?;
         let tap_q8 = DeviceBuf::alloc(QWEN4_MAX_EXEC_ROWS * (QDF2_TAPS * QDF2_WIDTH / 32) * 48)?;
         let c_raw = DeviceBuf::alloc(QWEN4_MAX_EXEC_ROWS * QDF2_WIDTH * 4)?;
 
-        let x = DeviceBuf::alloc(QDF2_BLOCK * QDF2_WIDTH * 4)?;
-        let xn = DeviceBuf::alloc(QDF2_BLOCK * QDF2_WIDTH * 4)?;
-        let z = DeviceBuf::alloc(QDF2_BLOCK * QDF2_WIDTH * 4)?;
-        let dyn_buf = DeviceBuf::alloc(QDF2_BLOCK * QDF2_DYN * 4)?;
-        let q = DeviceBuf::alloc(QDF2_BLOCK * (QDF2_HEADS * QDF2_HEAD_DIM) * 4)?;
-        let q_rot = DeviceBuf::alloc(QDF2_BLOCK * (QDF2_HEADS * QDF2_HEAD_DIM) * 4)?;
+        let x = DeviceBuf::alloc(max_blk_rows * QDF2_WIDTH * 4)?;
+        let xn = DeviceBuf::alloc(max_blk_rows * QDF2_WIDTH * 4)?;
+        let z = DeviceBuf::alloc(max_blk_rows * QDF2_WIDTH * 4)?;
+        let dyn_buf = DeviceBuf::alloc(max_blk_rows * QDF2_DYN * 4)?;
+        let q = DeviceBuf::alloc(max_blk_rows * (QDF2_HEADS * QDF2_HEAD_DIM) * 4)?;
+        let q_rot = DeviceBuf::alloc(max_blk_rows * (QDF2_HEADS * QDF2_HEAD_DIM) * 4)?;
         let kb = DeviceBuf::alloc(QWEN4_MAX_EXEC_ROWS * (QDF2_KV_HEADS * QDF2_HEAD_DIM) * 4)?;
         let vb = DeviceBuf::alloc(QWEN4_MAX_EXEC_ROWS * (QDF2_KV_HEADS * QDF2_HEAD_DIM) * 4)?;
-        let mlp_h = DeviceBuf::alloc(QDF2_BLOCK * n_ff * 4)?;
+        let mlp_h = DeviceBuf::alloc(max_blk_rows * n_ff * 4)?;
         let act_q8 = DeviceBuf::alloc(QWEN4_MAX_EXEC_ROWS * max_q8_blocks * 48)?;
-        let hd = DeviceBuf::alloc(QDF2_MAX_DRAFTS * QDF2_WIDTH * 4)?;
-        let g = DeviceBuf::alloc(QDF2_MAX_DRAFTS * QDF2_RANK * 4)?;
-        let logits = DeviceBuf::alloc(QDF2_MAX_DRAFTS * n_vocab * 4)?;
-        let top_scr = DeviceBuf::alloc(QDF2_MAX_DRAFTS * chunks * (QDF2_TOPK + 1) * 8)?;
-        let cand = DeviceBuf::alloc(QDF2_MAX_DRAFTS * 2 * QDF2_TOPK * 4)?;
-        let tail_lse = DeviceBuf::alloc(QDF2_MAX_DRAFTS * 2 * 4)?;
-        let meta_dev = DeviceBuf::alloc(3 * 4)?;
-        let ids_dev = DeviceBuf::alloc(QDF2_MAX_DRAFTS * 4)?;
-        let conf_dev = DeviceBuf::alloc(QDF2_MAX_DRAFTS * 4)?;
+        let hd = DeviceBuf::alloc(max_draft_rows * QDF2_WIDTH * 4)?;
+        let g = DeviceBuf::alloc(max_draft_rows * QDF2_RANK * 4)?;
+        let logits = DeviceBuf::alloc(max_draft_rows * n_vocab * 4)?;
+        let top_scr = DeviceBuf::alloc(max_draft_rows * chunks * (QDF2_TOPK + 1) * 8)?;
+        let cand = DeviceBuf::alloc(max_draft_rows * 2 * QDF2_TOPK * 4)?;
+        let tail_lse = DeviceBuf::alloc(max_draft_rows * 2 * 4)?;
+        let meta_dev = DeviceBuf::alloc(QDF2_MAX_BATCH * 3 * 4)?;
+        let ids_dev = DeviceBuf::alloc(max_draft_rows * 4)?;
+        let conf_dev = DeviceBuf::alloc(max_draft_rows * 4)?;
+        let k_rings_dev = DeviceBuf::alloc(n_layers * QDF2_MAX_BATCH * 8)?;
+        let v_rings_dev = DeviceBuf::alloc(n_layers * QDF2_MAX_BATCH * 8)?;
+        let meta_pinned = PinnedBuf::alloc(QDF2_MAX_BATCH * 3 * 4)?;
+        let ids_pinned = PinnedBuf::alloc(max_draft_rows * 4)?;
+        let conf_pinned = PinnedBuf::alloc(max_draft_rows * 4)?;
+        let rings_pinned = PinnedBuf::alloc(n_layers * QDF2_MAX_BATCH * 2 * 8)?;
+        let side_stream = CudaStream::new()?;
+        let ev_fork = CudaEvent::new_notiming()?;
+        let ev_join = CudaEvent::new_notiming()?;
 
         let tap_first_pass = std::env::var("BARBATOS_QWEN4_DFLASH2_TAP_PASS")
             .map(|v| v.eq_ignore_ascii_case("first") || v == "0")
@@ -812,9 +839,19 @@ impl Qwen4Dflash2Runtime {
             meta_dev,
             ids_dev,
             conf_dev,
+            k_rings_dev,
+            v_rings_dev,
+            meta_pinned,
+            ids_pinned,
+            conf_pinned,
+            rings_pinned,
+            side_stream,
+            ev_fork,
+            ev_join,
             draft_head_q8_soa: None,
             draft_head_init_done: false,
             draft_graphs: HashMap::new(),
+            draft_many_graphs: HashMap::new(),
             graph_captures: 0,
             graph_replays: 0,
             total_steps: 0,
@@ -1181,6 +1218,23 @@ impl Qwen4Dflash2Runtime {
             )
         })?;
 
+        // Fork `side_stream` so `selector_hidden` runs IN PARALLEL with `lm_head` + `top16`
+        // inside the captured CUDA Graph DAG!
+        self.ev_fork.record(stream)?;
+        self.side_stream.wait_event(&self.ev_fork)?;
+        check(unsafe {
+            ffi::barbatos_bf16_gemm_f32(
+                self.weights.selector_hidden.as_ptr() as *const u16,
+                self.hd.as_ptr() as *const f32,
+                self.g.as_mut_ptr() as *mut f32,
+                nd,
+                QDF2_RANK as i32,
+                QDF2_WIDTH as i32,
+                self.side_stream.raw(),
+            )
+        })?;
+        self.ev_join.record(&self.side_stream)?;
+
         let mut head_vocab = n_vocab;
         if let Some((ref draft_q8, dv)) = self.draft_head_q8_soa {
             head_vocab = dv as i32;
@@ -1222,18 +1276,6 @@ impl Qwen4Dflash2Runtime {
         }
 
         check(unsafe {
-            ffi::barbatos_bf16_gemm_f32(
-                self.weights.selector_hidden.as_ptr() as *const u16,
-                self.hd.as_ptr() as *const f32,
-                self.g.as_mut_ptr() as *mut f32,
-                nd,
-                QDF2_RANK as i32,
-                QDF2_WIDTH as i32,
-                st,
-            )
-        })?;
-
-        check(unsafe {
             ffi::barbatos_qdf2_top16(
                 self.logits.as_ptr() as *const f32,
                 nd,
@@ -1246,6 +1288,8 @@ impl Qwen4Dflash2Runtime {
             )
         })?;
 
+        stream.wait_event(&self.ev_join)?;
+
         check(unsafe {
             ffi::barbatos_qdf2_select(
                 self.meta_dev.as_ptr() as *const i32,
@@ -1254,6 +1298,339 @@ impl Qwen4Dflash2Runtime {
                 self.g.as_ptr() as *const f32,
                 self.weights.selector_pred.as_ptr() as *const u16,
                 self.weights.selector_succ.as_ptr() as *const u16,
+                nd,
+                cap,
+                self.ids_dev.as_mut_ptr() as *mut i32,
+                self.conf_dev.as_mut_ptr() as *mut f32,
+                st,
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Launch batched 5-layer Block-8 draft kernels across `batch` slots (`1..=QDF2_MAX_BATCH`)
+    /// using slot-agnostic `k_rings_dev`/`v_rings_dev` indirection and parallel `lm_head || selector_hidden`!
+    fn launch_draft_kernels_batch(
+        &mut self,
+        batch: usize,
+        n_drafts: usize,
+        target_weights: &Qwen4Weights,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let Some(ref te_dev) = target_weights.token_embd else {
+            bail!("Qwen4Dflash2Runtime requires GPU-resident target token_embd");
+        };
+        let st = stream.raw();
+        let eps = self.weights.cfg.rms_norm_eps;
+        let rope_theta = self.weights.cfg.rope_theta;
+        let window = self.weights.cfg.sliding_window as i32;
+        let cap = self
+            .weights
+            .cfg
+            .dflash_config
+            .final_logit_softcapping
+            .unwrap_or(0.0);
+        let n_ff = self.weights.cfg.intermediate_size as i32;
+        let n_vocab = self.weights.cfg.vocab_size as i32;
+        let q_dim = (QDF2_HEADS * QDF2_HEAD_DIM) as i32;
+        let kv_dim = (QDF2_KV_HEADS * QDF2_HEAD_DIM) as i32;
+        let b_i = batch as i32;
+        let blk = (batch * QDF2_BLOCK) as i32;
+        let ring_cap = QDF2_RING_CAP as i32;
+
+        check(unsafe {
+            ffi::barbatos_qdf2_block_inputs_norm_q8_batch(
+                te_dev.as_ptr() as *const u16,
+                self.meta_dev.as_ptr() as *const i32,
+                self.weights.mask_vec.as_ptr() as *const f32,
+                self.weights.layers[0].attn_norm.as_ptr() as *const f32,
+                eps,
+                b_i,
+                self.x.as_mut_ptr() as *mut f32,
+                self.xn.as_mut_ptr() as *mut f32,
+                self.act_q8.as_mut_ptr(),
+                st,
+            )
+        })?;
+
+        let n_layers = self.weights.layers.len();
+        for l in 0..n_layers {
+            let lw = &self.weights.layers[l];
+            let k_rings_l = unsafe { (self.k_rings_dev.as_ptr() as *const u64).add(l * batch) };
+            let v_rings_l = unsafe { (self.v_rings_dev.as_ptr() as *const u64).add(l * batch) };
+
+            check(unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    lw.conv_a.as_ptr(),
+                    self.act_q8.as_ptr(),
+                    self.dyn_buf.as_mut_ptr() as *mut f32,
+                    blk,
+                    QDF2_DYN as i32,
+                    QDF2_WIDTH as i32,
+                    st,
+                )
+            })?;
+            check(unsafe {
+                ffi::barbatos_qdf2_conv2_pre_q8_batch(
+                    self.xn.as_ptr() as *const f32,
+                    self.dyn_buf.as_ptr() as *const f32,
+                    lw.base_a.as_ptr() as *const f32,
+                    b_i,
+                    self.act_q8.as_mut_ptr(),
+                    st,
+                )
+            })?;
+            check(unsafe {
+                ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
+                    lw.wq.as_ptr(),
+                    self.q.as_mut_ptr() as *mut f32,
+                    q_dim,
+                    lw.wk.as_ptr(),
+                    self.kb.as_mut_ptr() as *mut f32,
+                    kv_dim,
+                    lw.wv.as_ptr(),
+                    self.vb.as_mut_ptr() as *mut f32,
+                    kv_dim,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    self.act_q8.as_ptr(),
+                    blk,
+                    QDF2_WIDTH as i32,
+                    st,
+                )
+            })?;
+            check(unsafe {
+                ffi::barbatos_qdf2_block_qk_prep_batch(
+                    self.q.as_ptr() as *const f32,
+                    self.kb.as_ptr() as *const f32,
+                    self.vb.as_ptr() as *const f32,
+                    lw.q_norm.as_ptr() as *const f32,
+                    lw.k_norm.as_ptr() as *const f32,
+                    eps,
+                    rope_theta,
+                    self.meta_dev.as_ptr() as *const i32,
+                    self.q_rot.as_mut_ptr() as *mut f32,
+                    k_rings_l,
+                    v_rings_l,
+                    b_i,
+                    ring_cap,
+                    st,
+                )
+            })?;
+            check(unsafe {
+                ffi::barbatos_qdf2_block_attn_q8_batch(
+                    self.q_rot.as_ptr() as *const f32,
+                    k_rings_l,
+                    v_rings_l,
+                    self.meta_dev.as_ptr() as *const i32,
+                    b_i,
+                    ring_cap,
+                    window,
+                    self.act_q8.as_mut_ptr(),
+                    st,
+                )
+            })?;
+            check(unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    lw.wo.as_ptr(),
+                    self.act_q8.as_ptr(),
+                    self.z.as_mut_ptr() as *mut f32,
+                    blk,
+                    QDF2_WIDTH as i32,
+                    q_dim,
+                    st,
+                )
+            })?;
+            check(unsafe {
+                ffi::barbatos_qdf2_conv2_post_add_norm_q8_batch(
+                    self.z.as_ptr() as *const f32,
+                    self.dyn_buf.as_ptr() as *const f32,
+                    lw.base_a.as_ptr() as *const f32,
+                    self.x.as_mut_ptr() as *mut f32,
+                    lw.post_norm.as_ptr() as *const f32,
+                    eps,
+                    b_i,
+                    self.xn.as_mut_ptr() as *mut f32,
+                    self.act_q8.as_mut_ptr(),
+                    st,
+                )
+            })?;
+            check(unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    lw.conv_f.as_ptr(),
+                    self.act_q8.as_ptr(),
+                    self.dyn_buf.as_mut_ptr() as *mut f32,
+                    blk,
+                    QDF2_DYN as i32,
+                    QDF2_WIDTH as i32,
+                    st,
+                )
+            })?;
+            check(unsafe {
+                ffi::barbatos_qdf2_conv2_pre_q8_batch(
+                    self.xn.as_ptr() as *const f32,
+                    self.dyn_buf.as_ptr() as *const f32,
+                    lw.base_f.as_ptr() as *const f32,
+                    b_i,
+                    self.act_q8.as_mut_ptr(),
+                    st,
+                )
+            })?;
+            check(unsafe {
+                ffi::barbatos_q8_0_soa_swiglu_preq_f32(
+                    lw.gate.as_ptr(),
+                    lw.up.as_ptr(),
+                    self.act_q8.as_ptr(),
+                    self.mlp_h.as_mut_ptr() as *mut f32,
+                    blk,
+                    n_ff,
+                    QDF2_WIDTH as i32,
+                    st,
+                )
+            })?;
+            check(unsafe {
+                ffi::barbatos_quantize_q8_1_f32(
+                    self.mlp_h.as_ptr() as *const f32,
+                    self.act_q8.as_mut_ptr(),
+                    blk,
+                    n_ff,
+                    st,
+                )
+            })?;
+            check(unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    lw.down.as_ptr(),
+                    self.act_q8.as_ptr(),
+                    self.z.as_mut_ptr() as *mut f32,
+                    blk,
+                    QDF2_WIDTH as i32,
+                    n_ff,
+                    st,
+                )
+            })?;
+            let next_norm_ptr = if l + 1 < n_layers {
+                self.weights.layers[l + 1].attn_norm.as_ptr() as *const f32
+            } else {
+                std::ptr::null()
+            };
+            check(unsafe {
+                ffi::barbatos_qdf2_conv2_post_add_norm_q8_batch(
+                    self.z.as_ptr() as *const f32,
+                    self.dyn_buf.as_ptr() as *const f32,
+                    lw.base_f.as_ptr() as *const f32,
+                    self.x.as_mut_ptr() as *mut f32,
+                    next_norm_ptr,
+                    eps,
+                    b_i,
+                    self.xn.as_mut_ptr() as *mut f32,
+                    self.act_q8.as_mut_ptr(),
+                    st,
+                )
+            })?;
+        }
+
+        let nd = n_drafts as i32;
+        let total_nd = (batch * n_drafts) as i32;
+        let use_q8_head = target_weights.output_q8_soa.is_some();
+        check(unsafe {
+            ffi::barbatos_qdf2_norm_draft_rows_batch(
+                self.x.as_ptr() as *const f32,
+                self.weights.norm.as_ptr() as *const f32,
+                eps,
+                b_i,
+                nd,
+                self.hd.as_mut_ptr() as *mut f32,
+                if use_q8_head { self.act_q8.as_mut_ptr() } else { std::ptr::null_mut() },
+                st,
+            )
+        })?;
+
+        self.ev_fork.record(stream)?;
+        self.side_stream.wait_event(&self.ev_fork)?;
+        check(unsafe {
+            ffi::barbatos_bf16_gemm_f32(
+                self.weights.selector_hidden.as_ptr() as *const u16,
+                self.hd.as_ptr() as *const f32,
+                self.g.as_mut_ptr() as *mut f32,
+                total_nd,
+                QDF2_RANK as i32,
+                QDF2_WIDTH as i32,
+                self.side_stream.raw(),
+            )
+        })?;
+        self.ev_join.record(&self.side_stream)?;
+
+        let mut head_vocab = n_vocab;
+        if let Some((ref draft_q8, dv)) = self.draft_head_q8_soa {
+            head_vocab = dv as i32;
+            check(unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    draft_q8.as_ptr(),
+                    self.act_q8.as_ptr(),
+                    self.logits.as_mut_ptr() as *mut f32,
+                    total_nd,
+                    head_vocab,
+                    QDF2_WIDTH as i32,
+                    st,
+                )
+            })?;
+        } else if let Some(ref out_q8) = target_weights.output_q8_soa {
+            check(unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    out_q8.as_ptr(),
+                    self.act_q8.as_ptr(),
+                    self.logits.as_mut_ptr() as *mut f32,
+                    total_nd,
+                    n_vocab,
+                    QDF2_WIDTH as i32,
+                    st,
+                )
+            })?;
+        } else if let Some(ref out_bf) = target_weights.output {
+            check(unsafe {
+                ffi::barbatos_bf16_gemm_f32(
+                    out_bf.as_ptr() as *const u16,
+                    self.hd.as_ptr() as *const f32,
+                    self.logits.as_mut_ptr() as *mut f32,
+                    total_nd,
+                    n_vocab,
+                    QDF2_WIDTH as i32,
+                    st,
+                )
+            })?;
+        }
+
+        check(unsafe {
+            ffi::barbatos_qdf2_top16(
+                self.logits.as_ptr() as *const f32,
+                total_nd,
+                head_vocab,
+                cap,
+                self.top_scr.as_mut_ptr(),
+                self.cand.as_mut_ptr() as *mut i32,
+                self.tail_lse.as_mut_ptr() as *mut f32,
+                st,
+            )
+        })?;
+
+        stream.wait_event(&self.ev_join)?;
+
+        check(unsafe {
+            ffi::barbatos_qdf2_select_batch(
+                self.meta_dev.as_ptr() as *const i32,
+                self.cand.as_ptr() as *const i32,
+                self.tail_lse.as_ptr() as *const f32,
+                self.g.as_ptr() as *const f32,
+                self.weights.selector_pred.as_ptr() as *const u16,
+                self.weights.selector_succ.as_ptr() as *const u16,
+                b_i,
                 nd,
                 cap,
                 self.ids_dev.as_mut_ptr() as *mut i32,
@@ -1338,20 +1715,29 @@ impl Qwen4Dflash2Runtime {
         }
         self.ensure_draft_head(target_weights, stream)?;
         let n_drafts = n_drafts.clamp(1, QDF2_MAX_DRAFTS);
-        let meta = [anchor_id as i32, pos0 as i32, df2_slot.lo as i32];
-        let meta_bytes = unsafe { std::slice::from_raw_parts(meta.as_ptr() as *const u8, 12) };
-        self.meta_dev.copy_from_host_async(meta_bytes, stream)?;
+        let meta_i32 = unsafe {
+            std::slice::from_raw_parts_mut(self.meta_pinned.as_mut_ptr() as *mut i32, 3)
+        };
+        meta_i32[0] = anchor_id as i32;
+        meta_i32[1] = pos0 as i32;
+        meta_i32[2] = df2_slot.lo as i32;
+        self.meta_dev
+            .copy_from_host_async(&self.meta_pinned.as_slice()[..12], stream)?;
 
         let gkey = (df2_slot.slot_uid, df2_slot.identity_key(), n_drafts);
         static DISABLE_QDF2_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let disable_graph = *DISABLE_QDF2_GRAPH
-            .get_or_init(|| std::env::var("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH").is_ok());
+        let disable_graph = *DISABLE_QDF2_GRAPH.get_or_init(|| {
+            std::env::var("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH")
+                .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(false)
+        });
         if disable_graph {
             self.launch_draft_kernels(df2_slot, n_drafts, target_weights, stream)?;
         } else if let Some(graph) = self.draft_graphs.get(&gkey) {
             graph.launch(stream)?;
             self.graph_replays += 1;
         } else {
+            stream.sync()?;
             CudaGraphExec::begin_capture(stream)?;
             let res = self.launch_draft_kernels(df2_slot, n_drafts, target_weights, stream);
             let graph = CudaGraphExec::end_capture(stream);
@@ -1362,20 +1748,161 @@ impl Qwen4Dflash2Runtime {
             self.graph_captures += 1;
         }
 
-        let mut ids_i32 = vec![0i32; n_drafts];
-        let mut confs = vec![0.0f32; n_drafts];
-        unsafe {
-            self.ids_dev.copy_to_host_async(
-                std::slice::from_raw_parts_mut(ids_i32.as_mut_ptr() as *mut u8, n_drafts * 4),
-                stream,
-            )?;
-            self.conf_dev.copy_to_host_async(
-                std::slice::from_raw_parts_mut(confs.as_mut_ptr() as *mut u8, n_drafts * 4),
-                stream,
-            )?;
-        }
+        let nbytes = n_drafts * 4;
+        self.ids_dev
+            .copy_to_host_async(&mut self.ids_pinned.as_mut_slice()[..nbytes], stream)?;
+        self.conf_dev
+            .copy_to_host_async(&mut self.conf_pinned.as_mut_slice()[..nbytes], stream)?;
         stream.sync()?;
-        let ids = ids_i32.into_iter().map(|x| x.max(0) as u32).collect();
-        Ok((ids, confs))
+        let ids_i32 = unsafe {
+            std::slice::from_raw_parts(self.ids_pinned.as_ptr() as *const i32, n_drafts)
+        };
+        let confs_f32 = unsafe {
+            std::slice::from_raw_parts(self.conf_pinned.as_ptr() as *const f32, n_drafts)
+        };
+        let ids = ids_i32.iter().map(|&x| x.max(0) as u32).collect();
+        Ok((ids, confs_f32.to_vec()))
+    }
+
+    /// Batched DFlash2 drafting across `B = 1..=QDF2_MAX_BATCH` slots in ONE slot-agnostic
+    /// CUDA Graph launch + ONE `stream.sync()` (reads drafter & LM head weights ONCE instead of B×!).
+    pub fn draft_block_many(
+        &mut self,
+        df2_slots: &mut [&mut Qwen4Dflash2SlotState],
+        anchors: &[u32],
+        pos0s: &[usize],
+        n_drafts: usize,
+        target_weights: &Qwen4Weights,
+        stream: &CudaStream,
+    ) -> Result<Vec<(Vec<u32>, Vec<f32>)>> {
+        let batch = df2_slots.len();
+        if batch == 0 {
+            return Ok(Vec::new());
+        }
+        if batch == 1 {
+            return Ok(vec![self.draft_block(
+                df2_slots[0],
+                anchors[0],
+                pos0s[0],
+                n_drafts,
+                target_weights,
+                stream,
+            )?]);
+        }
+        if batch != anchors.len() || batch != pos0s.len() {
+            bail!(
+                "DFlash2 draft_block_many length mismatch: slots={batch} anchors={} pos0s={}",
+                anchors.len(),
+                pos0s.len()
+            );
+        }
+        let n_drafts = n_drafts.clamp(1, QDF2_MAX_DRAFTS);
+        if batch > QDF2_MAX_BATCH || batch * n_drafts > QDF2_MAX_BATCH_DRAFTS {
+            // Chunk fallback if called with oversized batch
+            let mut out = Vec::with_capacity(batch);
+            for i in 0..batch {
+                out.push(self.draft_block(
+                    df2_slots[i],
+                    anchors[i],
+                    pos0s[i],
+                    n_drafts,
+                    target_weights,
+                    stream,
+                )?);
+            }
+            return Ok(out);
+        }
+        for (bi, &aid) in anchors.iter().enumerate() {
+            if (aid as usize) >= self.weights.cfg.vocab_size {
+                bail!(
+                    "DFlash2 draft_block_many anchor[{bi}]={aid} >= vocab_size={}",
+                    self.weights.cfg.vocab_size
+                );
+            }
+        }
+        self.ensure_draft_head(target_weights, stream)?;
+
+        // Stage per-lane metadata + per-layer KV ring pointer tables via pinned memory (1 async H2D each)
+        let n_layers = self.weights.layers.len();
+        let meta_i32 = unsafe {
+            std::slice::from_raw_parts_mut(self.meta_pinned.as_mut_ptr() as *mut i32, batch * 3)
+        };
+        for bi in 0..batch {
+            meta_i32[bi * 3] = anchors[bi] as i32;
+            meta_i32[bi * 3 + 1] = pos0s[bi] as i32;
+            meta_i32[bi * 3 + 2] = df2_slots[bi].lo as i32;
+        }
+        let rings_u64 = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.rings_pinned.as_mut_ptr() as *mut u64,
+                n_layers * batch * 2,
+            )
+        };
+        let half = n_layers * batch;
+        for l in 0..n_layers {
+            for bi in 0..batch {
+                rings_u64[l * batch + bi] = df2_slots[bi].k_ring[l].as_ptr() as u64;
+                rings_u64[half + l * batch + bi] = df2_slots[bi].v_ring[l].as_ptr() as u64;
+            }
+        }
+        let rings_bytes = half * 8;
+        self.meta_dev
+            .copy_from_host_async(&self.meta_pinned.as_slice()[..batch * 3 * 4], stream)?;
+        self.k_rings_dev
+            .copy_from_host_async(&self.rings_pinned.as_slice()[..rings_bytes], stream)?;
+        self.v_rings_dev.copy_from_host_async(
+            &self.rings_pinned.as_slice()[rings_bytes..rings_bytes * 2],
+            stream,
+        )?;
+
+        let gkey = (batch, n_drafts, self.draft_head_q8_soa.is_some());
+        static DISABLE_QDF2_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let disable_graph = *DISABLE_QDF2_GRAPH.get_or_init(|| {
+            std::env::var("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH")
+                .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(false)
+        });
+        if disable_graph {
+            self.launch_draft_kernels_batch(batch, n_drafts, target_weights, stream)?;
+        } else if let Some(graph) = self.draft_many_graphs.get(&gkey) {
+            graph.launch(stream)?;
+            self.graph_replays += 1;
+        } else {
+            stream.sync()?;
+            CudaGraphExec::begin_capture(stream)?;
+            let res = self.launch_draft_kernels_batch(batch, n_drafts, target_weights, stream);
+            let graph = CudaGraphExec::end_capture(stream);
+            res?;
+            let graph = graph?;
+            graph.launch(stream)?;
+            self.draft_many_graphs.insert(gkey, graph);
+            self.graph_captures += 1;
+        }
+
+        let total_nd = batch * n_drafts;
+        let nbytes = total_nd * 4;
+        self.ids_dev
+            .copy_to_host_async(&mut self.ids_pinned.as_mut_slice()[..nbytes], stream)?;
+        self.conf_dev
+            .copy_to_host_async(&mut self.conf_pinned.as_mut_slice()[..nbytes], stream)?;
+        stream.sync()?;
+
+        let ids_i32 = unsafe {
+            std::slice::from_raw_parts(self.ids_pinned.as_ptr() as *const i32, total_nd)
+        };
+        let confs_f32 = unsafe {
+            std::slice::from_raw_parts(self.conf_pinned.as_ptr() as *const f32, total_nd)
+        };
+        let mut out = Vec::with_capacity(batch);
+        for bi in 0..batch {
+            let off = bi * n_drafts;
+            let ids = ids_i32[off..off + n_drafts]
+                .iter()
+                .map(|&x| x.max(0) as u32)
+                .collect();
+            let confs = confs_f32[off..off + n_drafts].to_vec();
+            out.push((ids, confs));
+        }
+        Ok(out)
     }
 }

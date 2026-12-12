@@ -102,11 +102,20 @@ extern "C" {
     pub fn barbatos_graph_launch(exec: *mut c_void, stream: *mut c_void) -> i32;
     pub fn barbatos_graph_destroy(exec: *mut c_void) -> i32;
     pub fn barbatos_cuda_event_create(out_event: *mut *mut c_void) -> i32;
+    pub fn barbatos_cuda_event_create_notiming(out_event: *mut *mut c_void) -> i32;
     pub fn barbatos_cuda_event_destroy(event: *mut c_void) -> i32;
     pub fn barbatos_cuda_event_record(event: *mut c_void, stream: *mut c_void) -> i32;
+    pub fn barbatos_cuda_stream_wait_event(stream: *mut c_void, event: *mut c_void) -> i32;
     pub fn barbatos_cuda_event_elapsed_ms(
         out_ms: *mut f32,
         start_event: *mut c_void,
         end_event: *mut c_void,
     ) -> i32;
+    pub fn barbatos_cuda_set_l2_persist(
+        stream: *mut c_void,
+        base_ptr: *mut c_void,
+        num_bytes: usize,
+        hit_ratio: f32,
+    ) -> i32;
+    pub fn barbatos_cuda_set_l2_persist_limit(bytes: usize) -> i32;
 }

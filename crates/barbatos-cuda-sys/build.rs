@@ -373,6 +373,7 @@ fn build_cuda_unix() {
                 "-std=c++20".to_string(),
                 "-O3".to_string(),
                 "--compress-mode=size".to_string(),
+                "--extra-device-vectorization".to_string(),
             ];
             if !is_strict_fp32_unit(stem.as_ref()) {
                 args.push("--use_fast_math".to_string());

@@ -474,6 +474,14 @@ impl Qwen4PeerRuntime {
                 reps += g.graph_replays;
             }
         }
+        if let Some(exec) = self.exec.try_lock() {
+            caps += exec.batch_graph_captures;
+            reps += exec.batch_graph_replays;
+            if let Some(ref df2) = exec.dflash2 {
+                caps += df2.graph_captures;
+                reps += df2.graph_replays;
+            }
+        }
         (caps, reps)
     }
 
