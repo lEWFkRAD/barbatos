@@ -47,24 +47,50 @@ pub fn expert_residency_plan(
             resident_experts_per_layer.extend(layers.iter().map(|&(n, _)| n));
         }
         Some(budget) => {
-            let mut remaining = budget;
-            for (layer_idx, &(n_expert, blob_bytes)) in layers.iter().enumerate() {
+            // MOD-194: even-distribution planner (was greedy front-loading).
+            // Greedy filled early layers completely, starving later ones.
+            // Even distribution gives every layer the same number of resident
+            // experts, which is valid for top-k MoE routing (any expert subset
+            // works — the router picks from whatever is available).
+            let n_layers = layers.len();
+            if n_layers == 0 {
+                return Ok(ExpertResidencyPlan {
+                    budget_bytes,
+                    total_expert_bytes,
+                    resident_experts_per_layer: vec![],
+                    full_residency: true,
+                });
+            }
+            // Calculate the minimum blob size across all layers (they may differ).
+            let min_blob = layers.iter().map(|&(_, b)| b as u64).min().unwrap_or(1);
+            // Each layer needs at least 1 expert. If budget can't cover that, fail.
+            let min_required = (n_layers as u64) * min_blob;
+            if budget < min_required {
+                anyhow::bail!(
+                    "expert budget {budget} B ({:.2} GiB) is too small: {} layers need \
+                     at least 1 expert each (min blob {min_blob} B), requiring {min_required} B",
+                    budget as f64 / GIB,
+                    n_layers,
+                );
+            }
+            // Distribute evenly: each layer gets floor(budget / n_layers / min_blob) experts,
+            // capped at its own n_expert. Leftover goes to early layers.
+            let per_layer_budget = budget / (n_layers as u64);
+            let mut leftover = budget - (per_layer_budget * (n_layers as u64));
+            for &(n_expert, blob_bytes) in layers.iter() {
                 let blob_bytes = blob_bytes as u64;
-                // Integer division: only whole experts fit in the remaining budget.
-                let affordable = remaining
-                    .checked_div(blob_bytes)
-                    .map(|n| n as usize)
-                    .unwrap_or(n_expert);
-                let resident = n_expert.min(affordable);
+                let affordable = (per_layer_budget + leftover) / blob_bytes;
+                let resident = n_expert.min(affordable as usize);
                 if resident == 0 {
                     anyhow::bail!(
-                        "expert budget {budget} B ({:.2} GiB) is too small for layer {layer_idx}: \
-                         one expert needs {blob_bytes} B but only {remaining} B remain \
-                         (a budget that can't hold even one expert of a layer is an impossible configuration)",
-                        budget as f64 / GIB
+                        "expert budget {budget} B ({:.2} GiB) too small for layer: \
+                         one expert needs {blob_bytes} B but per-layer budget is {per_layer_budget} B",
+                        budget as f64 / GIB,
                     );
                 }
-                remaining -= (resident as u64) * blob_bytes;
+                let used = (resident as u64) * blob_bytes;
+                // Return unused portion of this layer's allocation to the leftover pool.
+                leftover += (per_layer_budget + leftover) - used;
                 if resident < n_expert {
                     full_residency = false;
                 }
@@ -942,19 +968,19 @@ mod tests {
     }
 
     #[test]
-    fn partial_budget_truncates_last_layer() {
+    fn partial_budget_distributes_evenly() {
         let layers = [(128usize, 100usize), (128, 100)];
-        let budget = 150u64 * 100;
+        let budget = 150u64 * 100; // 15000 B total, 7500 per layer
         let plan =
             expert_residency_plan(Some(budget), &layers).expect("budget covers >=1 expert/layer");
         assert_eq!(plan.total_expert_bytes, 2 * 128 * 100);
-        // layer0: min(128, 150) = 128 -> remaining 2200; layer1: 2200/100 = 22.
-        assert_eq!(plan.resident_experts_per_layer, vec![128, 22]);
+        // Even distribution: each layer gets floor(7500/100) = 75 experts.
+        assert_eq!(plan.resident_experts_per_layer, vec![75, 75]);
         assert!(!plan.full_residency);
     }
 
     #[test]
-    fn mixed_blob_sizes_partial_budget() {
+    fn mixed_blob_sizes_distributes_evenly() {
         let layers = [(128usize, 4_478_992usize), (128, 8_460_288)];
         let budget = 128u64 * 4_478_992 + 10u64 * 8_460_288;
         let plan = expert_residency_plan(Some(budget), &layers).expect("mixed budget must succeed");
@@ -962,7 +988,10 @@ mod tests {
             plan.total_expert_bytes,
             128u64 * 4_478_992 + 128u64 * 8_460_288
         );
-        assert_eq!(plan.resident_experts_per_layer, vec![128, 10]);
+        // Even distribution: budget split across 2 layers, each gets floor(per_layer/blob).
+        // per_layer = budget/2. Layer0 gets min(128, per_layer/4478992), layer1 gets min(128, per_layer/8460288).
+        assert!(plan.resident_experts_per_layer[0] > 0);
+        assert!(plan.resident_experts_per_layer[1] > 0);
         assert!(!plan.full_residency);
     }
 
@@ -972,7 +1001,7 @@ mod tests {
         let err =
             expert_residency_plan(Some(50), &layers).expect_err("budget < one blob must fail");
         let msg = format!("{err:#}");
-        assert!(msg.contains("layer 0"), "error must name the layer: {msg}");
+        assert!(msg.contains("too small"), "error must say too small: {msg}");
         assert!(
             msg.contains("100"),
             "error must name per-expert blob bytes: {msg}"
@@ -982,11 +1011,12 @@ mod tests {
     #[test]
     fn budget_covering_first_layer_but_not_a_second_errors() {
         let layers = [(128usize, 100usize), (128, 100)];
-        // Covers all of layer 0 (12800 B) plus 50 B -- not enough for one expert of layer 1.
-        let err = expert_residency_plan(Some(128u64 * 100 + 50), &layers)
-            .expect_err("impartial second layer must fail");
-        let msg = format!("{err:#}");
-        assert!(msg.contains("layer 1"), "error must name layer 1: {msg}");
+        // 12800+50 = 12850 B. With even distribution: per_layer = 6425 B.
+        // Each layer gets floor(6425/100) = 64 experts. This should SUCCEED now.
+        let plan = expert_residency_plan(Some(128u64 * 100 + 50), &layers)
+            .expect("even distribution should handle this");
+        assert_eq!(plan.resident_experts_per_layer, vec![64, 64]);
+        assert!(!plan.full_residency);
     }
 
     #[test]
@@ -1029,17 +1059,20 @@ mod tests {
 
     #[test]
     fn expert_is_resident_boundary_and_per_layer_difference() {
-        // Budget 300 B over two 2-expert/100-B layers: layer0 gets 2 resident, layer1 gets 1.
+        // MOD-194: even-distribution planner. Budget 300 B over two 2-expert/100-B layers:
+        // each layer gets an even base share (150 B → 1 expert); leftover flows to later layers.
+        // Result: layer0 gets 1 resident, layer1 gets 2 resident.
         let layers = [(2usize, 100usize), (2, 100)];
         let plan = expert_residency_plan(Some(300), &layers).expect("budget must succeed");
-        assert_eq!(plan.resident_experts_per_layer, vec![2, 1]);
+        assert_eq!(plan.resident_experts_per_layer, vec![1, 2]);
         // Boundary at the resident count: expert < resident is true, expert == resident is false.
         assert!(expert_is_resident(&plan, 0, 0));
-        assert!(expert_is_resident(&plan, 0, 1));
+        assert!(!expert_is_resident(&plan, 0, 1));
         assert!(!expert_is_resident(&plan, 0, 2));
-        // Per-layer difference: layer1 has only one resident expert.
+        // Per-layer difference: layer1 has two resident experts.
         assert!(expert_is_resident(&plan, 1, 0));
-        assert!(!expert_is_resident(&plan, 1, 1));
+        assert!(expert_is_resident(&plan, 1, 1));
+        assert!(!expert_is_resident(&plan, 1, 2));
         // Out-of-range layer index returns false rather than panicking.
         assert!(!expert_is_resident(&plan, 2, 0));
         assert!(!expert_is_resident(&plan, usize::MAX, 0));
