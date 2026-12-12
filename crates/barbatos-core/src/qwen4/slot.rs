@@ -69,6 +69,11 @@ pub(super) struct QsaBatchSlotGpu {
     pub(super) idx_k_blk_cache: u64,
     pub(super) max_ctx: i32,
     pub(super) pad: i32,
+    /// NVFP4 block-scale buffers (0 when the slot is FP8). Appended at the
+    /// end so the FP8 field offsets are unchanged; the CUDA `QsaBatchSlot`
+    /// struct matches this layout exactly.
+    pub(super) k_scl: u64,
+    pub(super) v_scl: u64,
 }
 
 pub(super) enum Qwen4SlotTarget<'a, 'b> {

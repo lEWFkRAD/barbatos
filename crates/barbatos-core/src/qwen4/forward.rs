@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
-use barbatos_cuda_sys::{check, ffi, CudaStream};
+use barbatos_cuda_sys::{check, ffi, CudaStream, DeviceBuf};
 use barbatos_loader::ModelPack;
 
 use crate::qwen4_dflash2::{Qwen4TapMode, QDF2_BLOCK, QDF2_MAX_DRAFTS, QDF2_RING_CAP, QDF2_WIDTH};
@@ -16,7 +16,8 @@ use super::vision_splice::{
 };
 use super::scratch::{compute_ple_row_ids, Qwen4Scratch};
 use super::slot::{
-    QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, TopKLogitSummary, ACTIVE_QWEN4_LOOP_FP,
+    KvQuant, QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, TopKLogitSummary,
+    ACTIVE_QWEN4_LOOP_FP,
 };
 use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod, SpecTapRequest};
 use super::{
@@ -142,6 +143,28 @@ impl ForwardProf {
             );
         }
     }
+}
+
+/// FP8 shadow buffers for the NVFP4 prefill bridge, allocated on first
+/// use and grown to the largest slot max_ctx seen. Returns (K, V) raw
+/// pointers, each sized `[max_ctx, n_head_kv, head_dim]` FP8 bytes.
+/// Free function over the executor's shadow fields so callers can use it
+/// while `self.weights` is immutably borrowed.
+fn kv4_shadow_ptrs(
+    k: &mut Option<DeviceBuf>,
+    v: &mut Option<DeviceBuf>,
+    g: &barbatos_loader::Qwen4ModelGeometry,
+    max_ctx: usize,
+) -> Result<(*mut u8, *mut u8)> {
+    let bytes = max_ctx * g.n_head_kv * g.head_dim;
+    if k.as_ref().map_or(true, |b| b.bytes() < bytes) {
+        *k = Some(DeviceBuf::alloc(bytes)?);
+        *v = Some(DeviceBuf::alloc(bytes)?);
+    }
+    Ok((
+        k.as_mut().unwrap().as_mut_ptr() as *mut u8,
+        v.as_mut().unwrap().as_mut_ptr() as *mut u8,
+    ))
 }
 
 impl Qwen4Executor {
@@ -781,6 +804,16 @@ impl Qwen4Executor {
                                 idx_k_blk_cache: s.qsa_idx_k_blk[f_idx].as_ptr() as u64,
                                 max_ctx: s.max_ctx as i32,
                                 pad: 0,
+                                k_scl: s
+                                    .qsa_k_scl
+                                    .get(f_idx)
+                                    .map(|b| b.as_ptr() as u64)
+                                    .unwrap_or(0),
+                                v_scl: s
+                                    .qsa_v_scl
+                                    .get(f_idx)
+                                    .map(|b| b.as_ptr() as u64)
+                                    .unwrap_or(0),
                             });
                         }
                     }
@@ -1848,13 +1881,27 @@ impl Qwen4Executor {
         match target {
             Qwen4SlotTarget::Batch(slots) => {
                 let b_len = slots.len();
+                let kv4 = slots[0].kv_quant == KvQuant::Nvfp4;
+                if slots.iter().any(|s| (s.kv_quant == KvQuant::Nvfp4) != kv4) {
+                    bail!("mixed kv_quant formats in one batch target");
+                }
+                let prep_batch_fn = if kv4 {
+                    ffi::barbatos_qwen4_qsa_prep_all_batch_nvfp4_f32
+                } else {
+                    ffi::barbatos_qwen4_qsa_prep_all_batch_f32
+                };
+                let attn_batch_fn = if kv4 {
+                    ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_nvfp4_f32
+                } else {
+                    ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32
+                };
                 let qsa_slots_visit = unsafe {
                     (self.scratch.batch_qsa_ptrs.as_ptr() as *const QsaBatchSlotGpu)
                         .add(f_idx * b_len)
                         as *const std::ffi::c_void
                 };
                 check(unsafe {
-                    ffi::barbatos_qwen4_qsa_prep_all_batch_f32(
+                    prep_batch_fn(
                         self.scratch.qkv_buf.as_ptr() as *const f32,
                         self.scratch.qsa_k.as_ptr() as *const f32,
                         self.scratch.qsa_v.as_ptr() as *const f32,
@@ -1880,7 +1927,7 @@ impl Qwen4Executor {
                     )
                 })?;
                 check(unsafe {
-                    ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32(
+                    attn_batch_fn(
                         self.scratch.gdn_out.as_ptr() as *const f32,
                         self.scratch.z_gate.as_ptr() as *const f32,
                         self.scratch.idx_q_out.as_ptr() as *const f32,
@@ -1898,6 +1945,9 @@ impl Qwen4Executor {
                 prof.lap(ProfBucket::QsaAttn, &self.stream)?;
             }
             Qwen4SlotTarget::BatchSpec { slots, k_steps } => {
+                if slots.iter().any(|s| s.kv_quant == KvQuant::Nvfp4) {
+                    bail!("BatchSpec (DFlash2 verify) cannot run on NVFP4 slots in v1");
+                }
                 let k = *k_steps;
                 let k_i = k as i32;
                 let q_proj_stride = (q_dim as usize) * 2;
@@ -1996,6 +2046,17 @@ impl Qwen4Executor {
                 prof.lap(ProfBucket::QsaAttn, &self.stream)?;
             }
             Qwen4SlotTarget::Single(slot) => {
+                let kv4 = slot.kv_quant == KvQuant::Nvfp4;
+                let k_scl_ptr = slot
+                    .qsa_k_scl
+                    .get(f_idx)
+                    .map(|b| b.as_ptr() as *const u8)
+                    .unwrap_or(std::ptr::null());
+                let v_scl_ptr = slot
+                    .qsa_v_scl
+                    .get(f_idx)
+                    .map(|b| b.as_ptr() as *const u8)
+                    .unwrap_or(std::ptr::null());
                 if rows == 1 && g.head_dim == 256 && g.n_head == 16 && g.n_head_kv == 2
                 {
                     let dpos_ptr = if use_dpos {
@@ -2003,6 +2064,75 @@ impl Qwen4Executor {
                     } else {
                         std::ptr::null()
                     };
+                    if kv4 {
+                        check(unsafe {
+                            ffi::barbatos_qwen4_qsa_prep_all_1row_nvfp4_f32(
+                                self.scratch.qkv_buf.as_ptr() as *const f32,
+                                self.scratch.qsa_k.as_ptr() as *const f32,
+                                self.scratch.qsa_v.as_ptr() as *const f32,
+                                qsa.attn_q_norm.as_ptr() as *const f32,
+                                qsa.attn_k_norm.as_ptr() as *const f32,
+                                self.scratch.idx_q_in.as_ptr() as *const f32,
+                                self.scratch.idx_k_in.as_ptr() as *const f32,
+                                qsa.idx_q_norm.as_ptr() as *const f32,
+                                qsa.idx_k_norm.as_ptr() as *const f32,
+                                self.scratch.gdn_out.as_mut_ptr() as *mut f32,
+                                self.scratch.z_gate.as_mut_ptr() as *mut f32,
+                                slot.qsa_k[f_idx].as_mut_ptr() as *mut u8,
+                                slot.qsa_v[f_idx].as_mut_ptr() as *mut u8,
+                                slot.qsa_k_scl[f_idx].as_mut_ptr() as *mut u8,
+                                slot.qsa_v_scl[f_idx].as_mut_ptr() as *mut u8,
+                                self.scratch.idx_q_out.as_mut_ptr() as *mut f32,
+                                slot.qsa_idx_k_raw[f_idx].as_mut_ptr() as *mut f32,
+                                slot.qsa_idx_k_blk[f_idx].as_mut_ptr() as *mut u8,
+                                pos_start,
+                                dpos_ptr,
+                                slot.max_ctx as i32,
+                                g.n_head as i32,
+                                g.n_head_kv as i32,
+                                g.head_dim as i32,
+                                g.rope_dim as i32,
+                                g.rope_theta,
+                                g.rms_eps,
+                                st,
+                            )
+                        })?;
+                        check(unsafe {
+                            ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_1row_nvfp4_f32(
+                                self.scratch.gdn_out.as_ptr() as *const f32,
+                                self.scratch.z_gate.as_ptr() as *const f32,
+                                slot.qsa_k[f_idx].as_ptr() as *const u8,
+                                slot.qsa_v[f_idx].as_ptr() as *const u8,
+                                k_scl_ptr,
+                                v_scl_ptr,
+                                self.scratch.idx_q_out.as_ptr() as *const f32,
+                                slot.qsa_idx_k_blk[f_idx].as_ptr() as *const u8,
+                                self.scratch.q8_act.as_mut_ptr(),
+                                self.scratch.qsa_split_buf.as_mut_ptr(),
+                                pos_start,
+                                dpos_ptr,
+                                g.n_head as i32,
+                                g.n_head_kv as i32,
+                                g.indexer_budget as i32,
+                                st,
+                            )
+                        })?;
+                        prof.lap(ProfBucket::QsaAttn, &self.stream)?;
+                        // Skip the FP8 block below.
+                        check(unsafe {
+                            ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                                qsa.attn_output.as_ptr(),
+                                self.scratch.q8_act.as_ptr(),
+                                self.scratch.branch_out.as_mut_ptr() as *mut f32,
+                                rows_i,
+                                h_dim,
+                                q_dim,
+                                st,
+                            )
+                        })?;
+                        prof.lap(ProfBucket::QsaProj, &self.stream)?;
+                        return Ok(());
+                    }
                     check(unsafe {
                         ffi::barbatos_qwen4_qsa_prep_all_1row_f32(
                             self.scratch.qkv_buf.as_ptr() as *const f32,
@@ -2071,24 +2201,47 @@ impl Qwen4Executor {
                                 st,
                             )
                         })?;
-                        check(unsafe {
-                            ffi::barbatos_qwen4_qsa_kv_commit_dpos_f32(
-                                self.scratch.qsa_k.as_ptr() as *const f32,
-                                self.scratch.qsa_v.as_ptr() as *const f32,
-                                qsa.attn_k_norm.as_ptr() as *const f32,
-                                slot.qsa_k[f_idx].as_mut_ptr() as *mut u8,
-                                slot.qsa_v[f_idx].as_mut_ptr() as *mut u8,
-                                rows_i,
-                                dpos_ptr,
-                                slot.max_ctx as i32,
-                                g.n_head_kv as i32,
-                                g.head_dim as i32,
-                                g.rope_dim as i32,
-                                g.rope_theta,
-                                g.rms_eps,
-                                st,
-                            )
-                        })?;
+                        if kv4 {
+                            check(unsafe {
+                                ffi::barbatos_qwen4_qsa_kv_commit_dpos_nvfp4_f32(
+                                    self.scratch.qsa_k.as_ptr() as *const f32,
+                                    self.scratch.qsa_v.as_ptr() as *const f32,
+                                    qsa.attn_k_norm.as_ptr() as *const f32,
+                                    slot.qsa_k[f_idx].as_mut_ptr() as *mut u8,
+                                    slot.qsa_v[f_idx].as_mut_ptr() as *mut u8,
+                                    slot.qsa_k_scl[f_idx].as_mut_ptr() as *mut u8,
+                                    slot.qsa_v_scl[f_idx].as_mut_ptr() as *mut u8,
+                                    rows_i,
+                                    dpos_ptr,
+                                    slot.max_ctx as i32,
+                                    g.n_head_kv as i32,
+                                    g.head_dim as i32,
+                                    g.rope_dim as i32,
+                                    g.rope_theta,
+                                    g.rms_eps,
+                                    st,
+                                )
+                            })?;
+                        } else {
+                            check(unsafe {
+                                ffi::barbatos_qwen4_qsa_kv_commit_dpos_f32(
+                                    self.scratch.qsa_k.as_ptr() as *const f32,
+                                    self.scratch.qsa_v.as_ptr() as *const f32,
+                                    qsa.attn_k_norm.as_ptr() as *const f32,
+                                    slot.qsa_k[f_idx].as_mut_ptr() as *mut u8,
+                                    slot.qsa_v[f_idx].as_mut_ptr() as *mut u8,
+                                    rows_i,
+                                    dpos_ptr,
+                                    slot.max_ctx as i32,
+                                    g.n_head_kv as i32,
+                                    g.head_dim as i32,
+                                    g.rope_dim as i32,
+                                    g.rope_theta,
+                                    g.rms_eps,
+                                    st,
+                                )
+                            })?;
+                        }
                         check(unsafe {
                             ffi::barbatos_qwen4_qsa_indexer_prep_dpos_f32(
                                 self.scratch.idx_q_in.as_ptr() as *const f32,
@@ -2111,7 +2264,28 @@ impl Qwen4Executor {
                             && g.head_dim == 256
                             && g.n_head == 16
                             && g.n_head_kv == 2;
-                        if direct_q8 {
+                        if direct_q8 && kv4 {
+                            check(unsafe {
+                                ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_dpos_nvfp4_f32(
+                                    self.scratch.gdn_out.as_ptr() as *const f32,
+                                    self.scratch.z_gate.as_ptr() as *const f32,
+                                    slot.qsa_k[f_idx].as_ptr() as *const u8,
+                                    slot.qsa_v[f_idx].as_ptr() as *const u8,
+                                    k_scl_ptr,
+                                    v_scl_ptr,
+                                    self.scratch.idx_q_out.as_ptr() as *const f32,
+                                    slot.qsa_idx_k_blk[f_idx].as_ptr() as *const u8,
+                                    self.scratch.q8_act.as_mut_ptr(),
+                                    self.scratch.qsa_split_buf.as_mut_ptr(),
+                                    rows_i,
+                                    dpos_ptr,
+                                    g.n_head as i32,
+                                    g.n_head_kv as i32,
+                                    g.indexer_budget as i32,
+                                    st,
+                                )
+                            })?;
+                        } else if direct_q8 {
                             check(unsafe {
                                 ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_dpos_f32(
                                     self.scratch.gdn_out.as_ptr() as *const f32,
@@ -2127,6 +2301,46 @@ impl Qwen4Executor {
                                     g.n_head as i32,
                                     g.n_head_kv as i32,
                                     g.indexer_budget as i32,
+                                    st,
+                                )
+                            })?;
+                        } else if kv4 {
+                            let (sh_k, sh_v) = kv4_shadow_ptrs(
+                                &mut self.kv4_shadow_k,
+                                &mut self.kv4_shadow_v,
+                                g,
+                                slot.max_ctx,
+                            )?;
+                            check(unsafe {
+                                ffi::barbatos_qwen4_qsa_attn_gate_splitk_dpos_nvfp4_f32(
+                                    self.scratch.gdn_out.as_ptr() as *const f32,
+                                    self.scratch.z_gate.as_ptr() as *const f32,
+                                    slot.qsa_k[f_idx].as_ptr() as *const u8,
+                                    slot.qsa_v[f_idx].as_ptr() as *const u8,
+                                    k_scl_ptr,
+                                    v_scl_ptr,
+                                    self.scratch.idx_q_out.as_ptr() as *const f32,
+                                    slot.qsa_idx_k_blk[f_idx].as_ptr() as *const u8,
+                                    self.scratch.qkv_silu.as_mut_ptr() as *mut f32,
+                                    self.scratch.qsa_split_buf.as_mut_ptr(),
+                                    sh_k,
+                                    sh_v,
+                                    rows_i,
+                                    dpos_ptr,
+                                    g.n_head as i32,
+                                    g.n_head_kv as i32,
+                                    g.head_dim as i32,
+                                    g.indexer_budget as i32,
+                                    slot.max_ctx as i32,
+                                    st,
+                                )
+                            })?;
+                            check(unsafe {
+                                ffi::barbatos_quantize_q8_1_f32(
+                                    self.scratch.qkv_silu.as_ptr() as *const f32,
+                                    self.scratch.q8_act.as_mut_ptr(),
+                                    rows_i,
+                                    q_dim,
                                     st,
                                 )
                             })?;
@@ -2178,24 +2392,47 @@ impl Qwen4Executor {
                                 st,
                             )
                         })?;
-                        check(unsafe {
-                            ffi::barbatos_qwen4_qsa_kv_commit_f32(
-                                self.scratch.qsa_k.as_ptr() as *const f32,
-                                self.scratch.qsa_v.as_ptr() as *const f32,
-                                qsa.attn_k_norm.as_ptr() as *const f32,
-                                slot.qsa_k[f_idx].as_mut_ptr() as *mut u8,
-                                slot.qsa_v[f_idx].as_mut_ptr() as *mut u8,
-                                rows_i,
-                                pos_start,
-                                slot.max_ctx as i32,
-                                g.n_head_kv as i32,
-                                g.head_dim as i32,
-                                g.rope_dim as i32,
-                                g.rope_theta,
-                                g.rms_eps,
-                                st,
-                            )
-                        })?;
+                        if kv4 {
+                            check(unsafe {
+                                ffi::barbatos_qwen4_qsa_kv_commit_nvfp4_f32(
+                                    self.scratch.qsa_k.as_ptr() as *const f32,
+                                    self.scratch.qsa_v.as_ptr() as *const f32,
+                                    qsa.attn_k_norm.as_ptr() as *const f32,
+                                    slot.qsa_k[f_idx].as_mut_ptr() as *mut u8,
+                                    slot.qsa_v[f_idx].as_mut_ptr() as *mut u8,
+                                    slot.qsa_k_scl[f_idx].as_mut_ptr() as *mut u8,
+                                    slot.qsa_v_scl[f_idx].as_mut_ptr() as *mut u8,
+                                    rows_i,
+                                    pos_start,
+                                    slot.max_ctx as i32,
+                                    g.n_head_kv as i32,
+                                    g.head_dim as i32,
+                                    g.rope_dim as i32,
+                                    g.rope_theta,
+                                    g.rms_eps,
+                                    st,
+                                )
+                            })?;
+                        } else {
+                            check(unsafe {
+                                ffi::barbatos_qwen4_qsa_kv_commit_f32(
+                                    self.scratch.qsa_k.as_ptr() as *const f32,
+                                    self.scratch.qsa_v.as_ptr() as *const f32,
+                                    qsa.attn_k_norm.as_ptr() as *const f32,
+                                    slot.qsa_k[f_idx].as_mut_ptr() as *mut u8,
+                                    slot.qsa_v[f_idx].as_mut_ptr() as *mut u8,
+                                    rows_i,
+                                    pos_start,
+                                    slot.max_ctx as i32,
+                                    g.n_head_kv as i32,
+                                    g.head_dim as i32,
+                                    g.rope_dim as i32,
+                                    g.rope_theta,
+                                    g.rms_eps,
+                                    st,
+                                )
+                            })?;
+                        }
                         check(unsafe {
                             ffi::barbatos_qwen4_qsa_indexer_prep_f32(
                                 self.scratch.idx_q_in.as_ptr() as *const f32,
@@ -2214,25 +2451,57 @@ impl Qwen4Executor {
                                 st,
                             )
                         })?;
-                        check(unsafe {
-                            ffi::barbatos_qwen4_qsa_attn_gate_splitk_f32(
-                                self.scratch.gdn_out.as_ptr() as *const f32,
-                                self.scratch.z_gate.as_ptr() as *const f32,
-                                slot.qsa_k[f_idx].as_ptr() as *const u8,
-                                slot.qsa_v[f_idx].as_ptr() as *const u8,
-                                self.scratch.idx_q_out.as_ptr() as *const f32,
-                                slot.qsa_idx_k_blk[f_idx].as_ptr() as *const u8,
-                                self.scratch.qkv_silu.as_mut_ptr() as *mut f32, // reuse first [R, 4096]
-                                self.scratch.qsa_split_buf.as_mut_ptr(),
-                                rows_i,
-                                pos_start,
-                                g.n_head as i32,
-                                g.n_head_kv as i32,
-                                g.head_dim as i32,
-                                g.indexer_budget as i32,
-                                st,
-                            )
-                        })?;
+                        if kv4 {
+                            let (sh_k, sh_v) = kv4_shadow_ptrs(
+                                &mut self.kv4_shadow_k,
+                                &mut self.kv4_shadow_v,
+                                g,
+                                slot.max_ctx,
+                            )?;
+                            check(unsafe {
+                                ffi::barbatos_qwen4_qsa_attn_gate_splitk_nvfp4_f32(
+                                    self.scratch.gdn_out.as_ptr() as *const f32,
+                                    self.scratch.z_gate.as_ptr() as *const f32,
+                                    slot.qsa_k[f_idx].as_ptr() as *const u8,
+                                    slot.qsa_v[f_idx].as_ptr() as *const u8,
+                                    k_scl_ptr,
+                                    v_scl_ptr,
+                                    self.scratch.idx_q_out.as_ptr() as *const f32,
+                                    slot.qsa_idx_k_blk[f_idx].as_ptr() as *const u8,
+                                    self.scratch.qkv_silu.as_mut_ptr() as *mut f32,
+                                    self.scratch.qsa_split_buf.as_mut_ptr(),
+                                    sh_k,
+                                    sh_v,
+                                    rows_i,
+                                    pos_start,
+                                    g.n_head as i32,
+                                    g.n_head_kv as i32,
+                                    g.head_dim as i32,
+                                    g.indexer_budget as i32,
+                                    st,
+                                )
+                            })?;
+                        } else {
+                            check(unsafe {
+                                ffi::barbatos_qwen4_qsa_attn_gate_splitk_f32(
+                                    self.scratch.gdn_out.as_ptr() as *const f32,
+                                    self.scratch.z_gate.as_ptr() as *const f32,
+                                    slot.qsa_k[f_idx].as_ptr() as *const u8,
+                                    slot.qsa_v[f_idx].as_ptr() as *const u8,
+                                    self.scratch.idx_q_out.as_ptr() as *const f32,
+                                    slot.qsa_idx_k_blk[f_idx].as_ptr() as *const u8,
+                                    self.scratch.qkv_silu.as_mut_ptr() as *mut f32, // reuse first [R, 4096]
+                                    self.scratch.qsa_split_buf.as_mut_ptr(),
+                                    rows_i,
+                                    pos_start,
+                                    g.n_head as i32,
+                                    g.n_head_kv as i32,
+                                    g.head_dim as i32,
+                                    g.indexer_budget as i32,
+                                    st,
+                                )
+                            })?;
+                        }
                         prof.lap(ProfBucket::QsaAttn, &self.stream)?;
                         check(unsafe {
                             ffi::barbatos_quantize_q8_1_f32(

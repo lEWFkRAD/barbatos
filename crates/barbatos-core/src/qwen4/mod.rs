@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
-use barbatos_cuda_sys::{CudaGraphExec, CudaStream};
+use barbatos_cuda_sys::{CudaGraphExec, CudaStream, DeviceBuf};
 
 use crate::qwen4_dflash2::{Qwen4Dflash2Runtime, Qwen4Dflash2Weights};
 use crate::qwen4_weights::Qwen4Weights;
@@ -77,6 +77,11 @@ pub struct Qwen4Executor {
     /// own `kv_quant`. NVFP4 v1 is incompatible with DFlash2 speculation
     /// (the drafter verify path reads FP8 KV); `set_kv_quant` enforces it.
     pub kv_quant: KvQuant,
+    /// Lazily allocated FP8 shadow buffers for the NVFP4 prefill bridge
+    /// (one layer's worth of KV at a time), sized to the largest slot
+    /// max_ctx seen. Unused on the native NVFP4 decode paths.
+    pub kv4_shadow_k: Option<DeviceBuf>,
+    pub kv4_shadow_v: Option<DeviceBuf>,
     /// Lazily allocated per-step GDN/PLE snapshot + batched verify logits scratch.
     spec_snap: Option<Qwen4SpecSnapBuf>,
     /// Multi-lane Batched DFlash2 verify/commit scratch (~95.5 MiB).
@@ -300,6 +305,8 @@ impl Qwen4Executor {
             dflash2: None,
             spec_method: SpecMethod::None,
             kv_quant: KvQuant::Fp8,
+            kv4_shadow_k: None,
+            kv4_shadow_v: None,
             spec_snap: None,
             batch_spec: None,
             last_spec_slot_uid: None,
