@@ -34,7 +34,7 @@ pub use graphs::Qwen4GraphConfigKey;
 pub use sampling::Qwen4SamplingParams;
 pub use scratch::compute_ple_row_ids;
 pub use slot::{
-    Qwen4LoopConfig, Qwen4LoopFingerprint, Qwen4RecurrentSnap, Qwen4SlotStateGpu,
+    KvQuant, Qwen4LoopConfig, Qwen4LoopFingerprint, Qwen4RecurrentSnap, Qwen4SlotStateGpu,
     Qwen4SpecSlotState, TopKLogitSummary,
 };
 pub use spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod, SpecTapRequest};
@@ -72,6 +72,11 @@ pub struct Qwen4Executor {
     /// `set_spec_method`. All speculative entry points gate on this, so
     /// `SpecMethod::None` disables speculation even if a drafter is loaded.
     pub spec_method: SpecMethod,
+    /// KV cache storage format for QSA layers (see `KvQuant`). Slots are
+    /// allocated with this format; kernel launches must match the slot's
+    /// own `kv_quant`. NVFP4 v1 is incompatible with DFlash2 speculation
+    /// (the drafter verify path reads FP8 KV); `set_kv_quant` enforces it.
+    pub kv_quant: KvQuant,
     /// Lazily allocated per-step GDN/PLE snapshot + batched verify logits scratch.
     spec_snap: Option<Qwen4SpecSnapBuf>,
     /// Multi-lane Batched DFlash2 verify/commit scratch (~95.5 MiB).
@@ -294,6 +299,7 @@ impl Qwen4Executor {
             max_passes,
             dflash2: None,
             spec_method: SpecMethod::None,
+            kv_quant: KvQuant::Fp8,
             spec_snap: None,
             batch_spec: None,
             last_spec_slot_uid: None,
@@ -381,6 +387,20 @@ impl Qwen4Executor {
         }
         self.batch_graphs.clear();
         self.batch_spec_graphs.clear();
+        Ok(())
+    }
+
+    /// Apply an explicit KV storage format selection (from the hardware
+    /// profile's `kv_quant`). Hard-fails on the NVFP4 + DFlash2 combination:
+    /// the drafter verify path reads FP8 KV in v1.
+    pub fn set_kv_quant(&mut self, quant: KvQuant) -> Result<()> {
+        if quant == KvQuant::Nvfp4 && self.spec_method == SpecMethod::Dflash2 {
+            bail!(
+                "kv_quant=nvfp4 is incompatible with spec_method=dflash2 in v1 \
+                 (drafter verify reads FP8 KV); use spec_method=none"
+            );
+        }
+        self.kv_quant = quant;
         Ok(())
     }
 }

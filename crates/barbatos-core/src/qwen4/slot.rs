@@ -12,6 +12,50 @@ use super::graphs::Qwen4GraphConfigKey;
 use super::sampling::QWEN4_PENALTY_WINDOW;
 use super::QWEN4_QSA_MAX_IDX_BLOCKS;
 
+/// KV cache storage format for the QSA full-attention layers.
+/// `Fp8` is the production format (e4m3, 1 byte/elem, unscaled).
+/// `Nvfp4` packs e2m1 codes 2-per-byte with per-16-dim FP8 e4m3 block
+/// scales in the companion `qsa_k_scl`/`qsa_v_scl` buffers (144 bytes per
+/// token-head vs 256 for FP8 at head_dim 256).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvQuant {
+    Fp8,
+    Nvfp4,
+}
+
+impl KvQuant {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "fp8" | "none" => Some(Self::Fp8),
+            "nvfp4" => Some(Self::Nvfp4),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fp8 => "fp8",
+            Self::Nvfp4 => "nvfp4",
+        }
+    }
+
+    /// Data bytes per token per KV head (head_dim elements).
+    pub fn data_bytes_per_token_head(&self, head_dim: usize) -> usize {
+        match self {
+            Self::Fp8 => head_dim,
+            Self::Nvfp4 => head_dim / 2,
+        }
+    }
+
+    /// Scale bytes per token per KV head (zero for FP8).
+    pub fn scale_bytes_per_token_head(&self, head_dim: usize) -> usize {
+        match self {
+            Self::Fp8 => 0,
+            Self::Nvfp4 => head_dim / 16,
+        }
+    }
+}
+
 pub(super) static NEXT_QWEN4_SLOT_UID: AtomicU64 = AtomicU64::new(1);
 pub(super) static ACTIVE_QWEN4_LOOP_FP: parking_lot::Mutex<Option<Qwen4LoopFingerprint>> =
     parking_lot::Mutex::new(None);
@@ -172,9 +216,16 @@ pub struct Qwen4SlotStateGpu {
     /// Device pointer tables `[n_lin]` u64 for 1-launch GPU commit/rollback of all GDN SSM & conv states!
     pub gdn_ssm_ptrs: DeviceBuf,
     pub gdn_conv_ptrs: DeviceBuf,
-    /// 18 QSA full visits (10 base + 8 looped): FP8 K/V `[max_ctx, 2 * 256]` + indexer raw/compressed keys
+    /// 18 QSA full visits (10 base + 8 looped): K/V `[max_ctx, 2 * 256]` + indexer raw/compressed keys.
+    /// Storage format is `kv_quant`: FP8 (1 B/elem) by default; NVFP4 packs the
+    /// same logical layout at half the data bytes plus per-block scales below.
+    pub kv_quant: KvQuant,
     pub qsa_k: Vec<DeviceBuf>,
     pub qsa_v: Vec<DeviceBuf>,
+    /// NVFP4 per-block scale buffers (empty unless `kv_quant == Nvfp4`):
+    /// `[max_ctx, n_head_kv, head_dim / 16]` FP8 e4m3 scale bytes.
+    pub qsa_k_scl: Vec<DeviceBuf>,
+    pub qsa_v_scl: Vec<DeviceBuf>,
     pub qsa_idx_k_raw: Vec<DeviceBuf>,
     pub qsa_idx_k_blk: Vec<DeviceBuf>,
     /// PLE dilated conv1d history `[8192 * 9]` F32
@@ -223,6 +274,19 @@ impl Qwen4SlotStateGpu {
         max_ctx: usize,
         max_passes: usize,
         stream: &CudaStream,
+    ) -> Result<Self> {
+        Self::alloc_for_passes_kv(w, max_ctx, max_passes, stream, KvQuant::Fp8)
+    }
+
+    /// Allocate with an explicit KV storage format. NVFP4 slots allocate
+    /// packed data buffers plus per-block scale buffers; kernels must be
+    /// launched with the matching format (see `kv_quant`).
+    pub fn alloc_for_passes_kv(
+        w: &Qwen4Weights,
+        max_ctx: usize,
+        max_passes: usize,
+        stream: &CudaStream,
+        kv_quant: KvQuant,
     ) -> Result<Self> {
         let g = &w.geometry;
         let max_passes = max_passes.clamp(1, 3);
@@ -287,11 +351,15 @@ impl Qwen4SlotStateGpu {
             )?;
         }
 
-        let kv_bytes = max_ctx_aligned * g.n_head_kv * g.head_dim; // FP8 1B/elem
+        let kv_bytes = max_ctx_aligned * g.n_head_kv * kv_quant.data_bytes_per_token_head(g.head_dim);
+        let kv_scl_bytes =
+            max_ctx_aligned * g.n_head_kv * kv_quant.scale_bytes_per_token_head(g.head_dim);
         let idx_raw_bytes = 32 * g.indexer_head_dim * 4; // F32 32-token ring (16 KiB/visit vs >128 MiB!)
         let idx_blk_bytes = (max_ctx_aligned / 4) * g.indexer_head_dim; // FP8
         let mut qsa_k = Vec::with_capacity(n_full);
         let mut qsa_v = Vec::with_capacity(n_full);
+        let mut qsa_k_scl = Vec::with_capacity(n_full);
+        let mut qsa_v_scl = Vec::with_capacity(n_full);
         let mut qsa_idx_k_raw = Vec::with_capacity(n_full);
         let mut qsa_idx_k_blk = Vec::with_capacity(n_full);
         for _ in 0..n_full {
@@ -305,6 +373,14 @@ impl Qwen4SlotStateGpu {
             ib.zero_async(stream)?;
             qsa_k.push(k);
             qsa_v.push(v);
+            if kv_scl_bytes > 0 {
+                let mut ks = DeviceBuf::alloc(kv_scl_bytes)?;
+                let mut vs = DeviceBuf::alloc(kv_scl_bytes)?;
+                ks.zero_async(stream)?;
+                vs.zero_async(stream)?;
+                qsa_k_scl.push(ks);
+                qsa_v_scl.push(vs);
+            }
             qsa_idx_k_raw.push(ir);
             qsa_idx_k_blk.push(ib);
         }
@@ -329,8 +405,11 @@ impl Qwen4SlotStateGpu {
             gdn_conv,
             gdn_ssm_ptrs,
             gdn_conv_ptrs,
+            kv_quant,
             qsa_k,
             qsa_v,
+            qsa_k_scl,
+            qsa_v_scl,
             qsa_idx_k_raw,
             qsa_idx_k_blk,
             ple_conv_hist,
@@ -423,6 +502,13 @@ impl Qwen4SlotStateGpu {
                 self.qsa_k.len()
             );
         }
+        if src.kv_quant != self.kv_quant {
+            bail!(
+                "cannot clone slot state: kv_quant mismatch (src={}, dst={})",
+                src.kv_quant.as_str(),
+                self.kv_quant.as_str()
+            );
+        }
         // Invalidate child's prefix/conv cache affinity so temporary forked branches never falsely
         // match a future unrelated chat turn, while keeping allocated snapshot buffers reusable.
         self.prefix_tokens.clear();
@@ -485,6 +571,26 @@ impl Qwen4SlotStateGpu {
                         st,
                     )
                 })?;
+                if !src.qsa_k_scl.is_empty() {
+                    let scl_row_bytes = src.qsa_k_scl[0].bytes() / src.max_ctx;
+                    let scl_copy_bytes = src.pos * scl_row_bytes;
+                    check(unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            self.qsa_k_scl[i].as_mut_ptr(),
+                            src.qsa_k_scl[i].as_ptr(),
+                            scl_copy_bytes.min(self.qsa_k_scl[i].bytes()),
+                            st,
+                        )
+                    })?;
+                    check(unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            self.qsa_v_scl[i].as_mut_ptr(),
+                            src.qsa_v_scl[i].as_ptr(),
+                            scl_copy_bytes.min(self.qsa_v_scl[i].bytes()),
+                            st,
+                        )
+                    })?;
+                }
                 check(unsafe {
                     ffi::barbatos_cuda_memcpy_d2d_async(
                         self.qsa_idx_k_raw[i].as_mut_ptr(),
@@ -533,6 +639,7 @@ impl Qwen4SlotStateGpu {
             || sp > self.max_ctx
             || src.gdn_ssm.len() > self.gdn_ssm.len()
             || src.qsa_k.len() > self.qsa_k.len()
+            || src.kv_quant != self.kv_quant
         {
             return Ok(false);
         }
@@ -570,6 +677,26 @@ impl Qwen4SlotStateGpu {
                     st,
                 )
             })?;
+            if !src.qsa_k_scl.is_empty() {
+                let scl_row_bytes = src.qsa_k_scl[0].bytes() / src.max_ctx;
+                let scl_copy_bytes = sp * scl_row_bytes;
+                check(unsafe {
+                    ffi::barbatos_cuda_memcpy_d2d_async(
+                        self.qsa_k_scl[i].as_mut_ptr(),
+                        src.qsa_k_scl[i].as_ptr(),
+                        scl_copy_bytes.min(self.qsa_k_scl[i].bytes()),
+                        st,
+                    )
+                })?;
+                check(unsafe {
+                    ffi::barbatos_cuda_memcpy_d2d_async(
+                        self.qsa_v_scl[i].as_mut_ptr(),
+                        src.qsa_v_scl[i].as_ptr(),
+                        scl_copy_bytes.min(self.qsa_v_scl[i].bytes()),
+                        st,
+                    )
+                })?;
+            }
             check(unsafe {
                 ffi::barbatos_cuda_memcpy_d2d_async(
                     self.qsa_idx_k_raw[i].as_mut_ptr(),
