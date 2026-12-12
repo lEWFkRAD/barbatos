@@ -203,8 +203,11 @@ impl Qwen4PeerRuntime {
                     // Brief burst coalescing: wake immediately once all active decoders are queued;
                     // allow up to 1ms when sibling prompts are finishing prefill or >=4 lanes are active
                     // so Linux CFS wake jitter never splits C=12 into B=11+B=1.
-                    let wait_cap = if self.prefilling_turns.load(std::sync::atomic::Ordering::Relaxed) > 0
-                        || self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed) >= 4
+                    let dec_now = self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed);
+                    let wait_cap = if dec_now >= 8 {
+                        std::time::Duration::from_millis(2)
+                    } else if self.prefilling_turns.load(std::sync::atomic::Ordering::Relaxed) > 0
+                        || dec_now >= 4
                     {
                         std::time::Duration::from_millis(1)
                     } else {
@@ -241,13 +244,28 @@ impl Qwen4PeerRuntime {
                     // At most 1 background turn piggybacks only if total batch stays <= 2, otherwise
                     // background turns run in the very next batch cycle while interactive keeps full
                     // single/small-batch DFlash2 speed!
+                    // When an interactive turn is at the head of the queue AND interactive count
+                    // is within `df2_max_batch` (speculative regime), keep background turns out so
+                    // interactive keeps small-batch DFlash2 speed. Once interactive turns already
+                    // exceed `df2_max_batch` (K=1 non-speculative regime), merge background turns
+                    // into the SAME batch to avoid splitting into two full weight passes!
                     let interactive_head = !first.is_background;
+                    let interactive_queued = if interactive_head {
+                        1 + st
+                            .queue
+                            .iter()
+                            .filter(|r| !r.is_background && r.passes_override == key_passes)
+                            .count()
+                    } else {
+                        0
+                    };
+                    let defer_bg = interactive_head && interactive_queued <= self.df2_max_batch;
                     let mut b = Vec::with_capacity(max_b);
                     b.push(first);
                     let mut i = 0usize;
                     while b.len() < max_b && i < st.queue.len() {
                         if st.queue[i].passes_override == key_passes {
-                            if interactive_head && st.queue[i].is_background {
+                            if defer_bg && st.queue[i].is_background {
                                 i += 1;
                                 continue;
                             }

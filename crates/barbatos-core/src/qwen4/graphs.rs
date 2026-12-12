@@ -301,6 +301,9 @@ impl Qwen4Executor {
         let pos0s: Vec<i32> = slots.iter().map(|s| s.pos as i32).collect();
 
         let t_batch_start = std::time::Instant::now();
+        static BATCH_TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let batch_timing = *BATCH_TIMING
+            .get_or_init(|| std::env::var("BARBATOS_BATCH_TIMING").as_deref() == Ok("1"));
         // Stage ALL dynamic per-step inputs async H2D BEFORE CUDA Graph launch!
         let ple_idx = self.ple_layer_idx()?;
         if let Some(ple_w) = ple_idx.and_then(|idx| self.weights.layers[idx].ple.as_ref()) {
@@ -315,18 +318,32 @@ impl Qwen4Executor {
                 all_ids.extend_from_slice(&r_ids);
             }
             let n_floats = all_ids.len() * 128;
-            if self.ple_verify_host.len() < n_floats {
-                self.ple_verify_host.resize(n_floats, 0.0f32);
+            let n_bytes = n_floats * 4;
+            if n_bytes <= self.scratch.ple_host_pinned.bytes() {
+                let raw = &mut self.scratch.ple_host_pinned.as_mut_slice()[..n_bytes];
+                let ple_slice: &mut [f32] = unsafe {
+                    std::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut f32, n_floats)
+                };
+                self.weights.pack.read_ple_rows_q4_0(&all_ids, ple_slice)?;
+                let ple_bytes = &self.scratch.ple_host_pinned.as_slice()[..n_bytes];
+                self.scratch
+                    .ple_emb
+                    .copy_from_host_async(ple_bytes, &self.stream)?;
+            } else {
+                if self.ple_verify_host.len() < n_floats {
+                    self.ple_verify_host.resize(n_floats, 0.0f32);
+                }
+                let ple_slice = &mut self.ple_verify_host[..n_floats];
+                self.weights.pack.read_ple_rows_q4_0(&all_ids, ple_slice)?;
+                let ple_bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_bytes)
+                };
+                self.scratch
+                    .ple_emb
+                    .copy_from_host_async(ple_bytes, &self.stream)?;
             }
-            let ple_slice = &mut self.ple_verify_host[..n_floats];
-            self.weights.pack.read_ple_rows_q4_0(&all_ids, ple_slice)?;
-            let ple_bytes: &[u8] = unsafe {
-                std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_floats * 4)
-            };
-            self.scratch
-                .ple_emb
-                .copy_from_host_async(ple_bytes, &self.stream)?;
         }
+        let t_after_ple = if batch_timing { Some(std::time::Instant::now()) } else { None };
         if self.weights.token_embd.is_none() {
             let h = self.weights.geometry.n_embd;
             let mut x_vec = vec![0.0f32; b_len * h];
@@ -360,46 +377,70 @@ impl Qwen4Executor {
                 );
             }
         }
-        let mut ptrs_h = Vec::with_capacity(n_lin_visits * b_len * 2);
-        for lin_idx in 0..n_lin_visits {
-            for s in slots.iter() {
-                ptrs_h.push(s.gdn_conv[lin_idx].as_ptr() as u64);
+        let cur_uids: Vec<u64> = slots.iter().map(|s| s.slot_uid).collect();
+        let ptrs_dirty = self.last_batch_ptrs_key.0 != eff_passes
+            || self.last_batch_ptrs_key.1 != cur_uids;
+        if ptrs_dirty {
+            let ple_ptrs_h: Vec<u64> = slots
+                .iter()
+                .map(|s| s.ple_conv_hist.as_ptr() as u64)
+                .collect();
+            let mut ptrs_h = Vec::with_capacity(n_lin_visits * b_len * 2);
+            for lin_idx in 0..n_lin_visits {
+                for s in slots.iter() {
+                    ptrs_h.push(s.gdn_conv[lin_idx].as_ptr() as u64);
+                }
             }
-        }
-        for lin_idx in 0..n_lin_visits {
-            for s in slots.iter() {
-                ptrs_h.push(s.gdn_ssm[lin_idx].as_ptr() as u64);
+            for lin_idx in 0..n_lin_visits {
+                for s in slots.iter() {
+                    ptrs_h.push(s.gdn_ssm[lin_idx].as_ptr() as u64);
+                }
             }
-        }
-        let ptrs_bytes = ptrs_h
-            .len()
-            .checked_mul(8)
-            .ok_or_else(|| anyhow::anyhow!("batch_gdn_ptrs size overflow"))?;
-        if ptrs_bytes > self.scratch.batch_gdn_ptrs.bytes() {
-            bail!(
-                "batch_gdn_ptrs overflow: need {ptrs_bytes} B > scratch {} B (n_lin={n_lin_visits}, B={b_len})",
-                self.scratch.batch_gdn_ptrs.bytes()
-            );
-        }
-        let mut qsa_h = Vec::with_capacity(n_full_visits * b_len);
-        for f_idx in 0..n_full_visits {
-            for s in slots.iter() {
-                qsa_h.push(QsaBatchSlotGpu {
-                    k_cache: s.qsa_k[f_idx].as_ptr() as u64,
-                    v_cache: s.qsa_v[f_idx].as_ptr() as u64,
-                    idx_k_raw_cache: s.qsa_idx_k_raw[f_idx].as_ptr() as u64,
-                    idx_k_blk_cache: s.qsa_idx_k_blk[f_idx].as_ptr() as u64,
-                    max_ctx: s.max_ctx as i32,
-                    pad: 0,
-                });
+            let ptrs_bytes = ptrs_h
+                .len()
+                .checked_mul(8)
+                .ok_or_else(|| anyhow::anyhow!("batch_gdn_ptrs size overflow"))?;
+            if ptrs_bytes > self.scratch.batch_gdn_ptrs.bytes() {
+                bail!(
+                    "batch_gdn_ptrs overflow: need {ptrs_bytes} B > scratch {} B (n_lin={n_lin_visits}, B={b_len})",
+                    self.scratch.batch_gdn_ptrs.bytes()
+                );
             }
-        }
-        let qsa_bytes = qsa_h.len() * std::mem::size_of::<QsaBatchSlotGpu>();
-        if qsa_bytes > self.scratch.batch_qsa_ptrs.bytes() {
-            bail!(
-                "batch_qsa_ptrs overflow: need {qsa_bytes} B > scratch {} B (n_full={n_full_visits}, B={b_len})",
-                self.scratch.batch_qsa_ptrs.bytes()
-            );
+            let mut qsa_h = Vec::with_capacity(n_full_visits * b_len);
+            for f_idx in 0..n_full_visits {
+                for s in slots.iter() {
+                    qsa_h.push(QsaBatchSlotGpu {
+                        k_cache: s.qsa_k[f_idx].as_ptr() as u64,
+                        v_cache: s.qsa_v[f_idx].as_ptr() as u64,
+                        idx_k_raw_cache: s.qsa_idx_k_raw[f_idx].as_ptr() as u64,
+                        idx_k_blk_cache: s.qsa_idx_k_blk[f_idx].as_ptr() as u64,
+                        max_ctx: s.max_ctx as i32,
+                        pad: 0,
+                    });
+                }
+            }
+            let qsa_bytes = qsa_h.len() * std::mem::size_of::<QsaBatchSlotGpu>();
+            if qsa_bytes > self.scratch.batch_qsa_ptrs.bytes() {
+                bail!(
+                    "batch_qsa_ptrs overflow: need {qsa_bytes} B > scratch {} B (n_full={n_full_visits}, B={b_len})",
+                    self.scratch.batch_qsa_ptrs.bytes()
+                );
+            }
+            unsafe {
+                self.scratch.batch_ple_ptrs.copy_from_host_async(
+                    std::slice::from_raw_parts(ple_ptrs_h.as_ptr() as *const u8, b_len * 8),
+                    &self.stream,
+                )?;
+                self.scratch.batch_gdn_ptrs.copy_from_host_async(
+                    std::slice::from_raw_parts(ptrs_h.as_ptr() as *const u8, ptrs_bytes),
+                    &self.stream,
+                )?;
+                self.scratch.batch_qsa_ptrs.copy_from_host_async(
+                    std::slice::from_raw_parts(qsa_h.as_ptr() as *const u8, qsa_bytes),
+                    &self.stream,
+                )?;
+            }
+            self.last_batch_ptrs_key = (eff_passes, cur_uids);
         }
         let mut params_h = Vec::with_capacity(b_len);
         for (bi, &sp) in sampling.iter().enumerate() {
@@ -418,14 +459,6 @@ impl Qwen4Executor {
                 std::slice::from_raw_parts(pos0s.as_ptr() as *const u8, b_len * 4),
                 &self.stream,
             )?;
-            self.scratch.batch_gdn_ptrs.copy_from_host_async(
-                std::slice::from_raw_parts(ptrs_h.as_ptr() as *const u8, ptrs_bytes),
-                &self.stream,
-            )?;
-            self.scratch.batch_qsa_ptrs.copy_from_host_async(
-                std::slice::from_raw_parts(qsa_h.as_ptr() as *const u8, qsa_bytes),
-                &self.stream,
-            )?;
             self.scratch.sample_params_dev.copy_from_host_async(
                 std::slice::from_raw_parts(
                     params_h.as_ptr() as *const u8,
@@ -435,24 +468,21 @@ impl Qwen4Executor {
             )?;
         }
         self.stage_penalties_for_batch_slots(slots, sampling, 1)?;
+        let t_after_stage = if batch_timing { Some(std::time::Instant::now()) } else { None };
 
         let cur_fp = self.loop_fingerprint();
         *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
         for s in slots.iter_mut() {
             s.last_loop_fp = cur_fp;
         }
-        // Only capture & commit DFlash2 taps during small batches (B <= 3) where batched speculation
-        // is active; at B >= 4 (K = 1) skipping per-lane ungraphed commit_taps eliminates up to 120
-        // ungraphed CUDA launches + 12x5-layer KV commits per step!
-        // Layer 1 PLE dilated conv1d binds each slot's `ple_conv_hist` GPU pointer directly into the
-        // captured CUDA Graph, so `graph_key` MUST include the ordered `slot_uid` tuple (matching
-        // `batch_spec_graphs`) to prevent cross-slot Layer 1 state corruption.
+        // Layer 1 PLE, GDN, and QSA all read per-slot GPU pointers via device pointer tables staged
+        // above, so the captured CUDA Graph depends only on `(cfg_key, b_len)` — zero cache thrash!
         let do_df2 = self.spec_method == SpecMethod::Dflash2
             && self.dflash2.is_some()
             && b_len <= self.df2_max_batch;
         let graph_key = (
             self.graph_config_key_with_overlay(do_df2, overlay),
-            slots.iter().map(|s| s.slot_uid).collect::<Vec<u64>>(),
+            b_len,
         );
         static DISABLE_BATCH_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let use_graph = !*DISABLE_BATCH_GRAPH.get_or_init(|| {
@@ -591,6 +621,21 @@ impl Qwen4Executor {
             )?;
         }
         self.stream.sync()?;
+        if let (Some(tp), Some(ts)) = (t_after_ple, t_after_stage) {
+            static STEP_CTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = STEP_CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if b_len >= 8 && (n & 7) == 0 {
+                let ple_ms = (tp - t_batch_start).as_secs_f64() * 1000.0;
+                let h2d_ms = (ts - tp).as_secs_f64() * 1000.0;
+                let gpu_ms = ts.elapsed().as_secs_f64() * 1000.0;
+                let tot_ms = t_batch_start.elapsed().as_secs_f64() * 1000.0;
+                eprintln!(
+                    "[qwen4-batch-timing] B={b_len} ple={ple_ms:.2}ms h2d={h2d_ms:.2}ms gpu={gpu_ms:.2}ms tot={tot_ms:.2}ms (slot_tps={:.1}, agg={:.1})",
+                    1000.0 / tot_ms.max(1e-3),
+                    (b_len as f64) * 1000.0 / tot_ms.max(1e-3),
+                );
+            }
+        }
         Ok(out_ids.into_iter().map(|x| x.max(0) as u32).collect())
     }
 }

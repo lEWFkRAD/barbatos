@@ -815,6 +815,7 @@ impl Qwen4Executor {
                 &self.stream,
             )?;
         }
+        self.last_batch_ptrs_key.1.clear();
         self.stage_penalties_for_batch_slots(slots, samplings, k_steps)?;
 
         // 3. Launch (or capture once) the ENTIRE 40-layer Batched Speculative Verify pass into ONE CUDA Graph!

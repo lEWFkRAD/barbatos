@@ -258,6 +258,52 @@ impl MmapRegion {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+
+    pub fn advise_sequential(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            extern "C" {
+                fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+            }
+            const MADV_SEQUENTIAL: i32 = 2;
+            unsafe {
+                let _ = madvise(self.ptr as *mut std::ffi::c_void, self.len, MADV_SEQUENTIAL);
+            }
+        }
+    }
+
+    pub fn advise_willneed_range(&self, offset: usize, len: usize) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            extern "C" {
+                fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+            }
+            const MADV_WILLNEED: i32 = 3;
+            let clamped = len.min(self.len.saturating_sub(offset));
+            if clamped > 0 {
+                unsafe {
+                    let _ = madvise(
+                        self.ptr.add(offset) as *mut std::ffi::c_void,
+                        clamped,
+                        MADV_WILLNEED,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn advise_random(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            extern "C" {
+                fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+            }
+            const MADV_RANDOM: i32 = 1;
+            unsafe {
+                let _ = madvise(self.ptr as *mut std::ffi::c_void, self.len, MADV_RANDOM);
+            }
+        }
+    }
 }
 
 impl Drop for MmapRegion {
@@ -283,5 +329,126 @@ impl Drop for MmapRegion {
                 CloseHandle(self.mapping);
             }
         }
+    }
+}
+
+/// Anonymous RAM buffer (on Unix uses `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` so pages return
+/// immediately to the OS on drop and are immune to clean file page-cache eviction by `kswapd`).
+pub struct AnonRegion {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ptr: *mut u8,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    len: usize,
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    buf: Vec<u8>,
+}
+
+unsafe impl Send for AnonRegion {}
+unsafe impl Sync for AnonRegion {}
+
+impl AnonRegion {
+    pub fn alloc(len: usize) -> Option<Self> {
+        if len == 0 {
+            return None;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            extern "C" {
+                fn mmap(
+                    addr: *mut std::ffi::c_void,
+                    length: usize,
+                    prot: i32,
+                    flags: i32,
+                    fd: i32,
+                    offset: i64,
+                ) -> *mut std::ffi::c_void;
+            }
+            const PROT_READ: i32 = 1;
+            const PROT_WRITE: i32 = 2;
+            const MAP_PRIVATE: i32 = 2;
+            #[cfg(target_os = "linux")]
+            const MAP_ANONYMOUS: i32 = 0x20;
+            #[cfg(target_os = "macos")]
+            const MAP_ANONYMOUS: i32 = 0x1000;
+            let ptr = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if ptr as isize == -1 {
+                return None;
+            }
+            Some(Self {
+                ptr: ptr as *mut u8,
+                len,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(len).ok()?;
+            buf.resize(len, 0);
+            Some(Self { buf })
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            &self.buf
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            &mut self.buf
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for AnonRegion {
+    fn drop(&mut self) {
+        extern "C" {
+            fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+        }
+        unsafe {
+            munmap(self.ptr as *mut std::ffi::c_void, self.len);
+        }
+    }
+}
+
+/// Returns Linux `MemAvailable` in bytes by reading `/proc/meminfo`, or `None` on non-Linux.
+pub fn linux_mem_available_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return kb.checked_mul(1024);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
