@@ -11,6 +11,7 @@ use crate::dual_motor::DualMotorCoordinator;
 use crate::qwen4_weights::Qwen4Weights;
 
 use super::scheduler::Qwen4BatchQueue;
+use super::slot::KvQuant;
 use super::spec_trait::SpecMethod;
 use super::vision::Qwen4VisionConfig;
 use super::{Qwen4Executor, Qwen4SlotStateGpu};
@@ -160,6 +161,25 @@ impl Qwen4PeerRuntime {
         Self::load_inner(pack_path, max_ctx, max_passes, String::new(), journal_path, false)
     }
 
+    /// Standalone load with an explicit KV storage format for the slot pool.
+    pub fn load_standalone_with_kv(
+        pack_path: &Path,
+        max_ctx: usize,
+        max_passes: usize,
+        journal_path: Option<PathBuf>,
+        kv_quant: KvQuant,
+    ) -> Result<Arc<Self>> {
+        Self::load_inner_kv(
+            pack_path,
+            max_ctx,
+            max_passes,
+            String::new(),
+            journal_path,
+            false,
+            kv_quant,
+        )
+    }
+
     fn load_inner(
         pack_path: &Path,
         max_ctx: usize,
@@ -167,6 +187,27 @@ impl Qwen4PeerRuntime {
         ink_sha256: String,
         journal_path: Option<PathBuf>,
         reserve_peer_slot: bool,
+    ) -> Result<Arc<Self>> {
+        Self::load_inner_kv(
+            pack_path,
+            max_ctx,
+            max_passes,
+            ink_sha256,
+            journal_path,
+            reserve_peer_slot,
+            KvQuant::Fp8,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_inner_kv(
+        pack_path: &Path,
+        max_ctx: usize,
+        max_passes: usize,
+        ink_sha256: String,
+        journal_path: Option<PathBuf>,
+        reserve_peer_slot: bool,
+        kv_quant: KvQuant,
     ) -> Result<Arc<Self>> {
         let max_passes = max_passes.clamp(1, 3);
         let pack = Arc::new(BasaltContainer::open(pack_path)?);
@@ -218,13 +259,20 @@ impl Qwen4PeerRuntime {
             } else {
                 max_ctx
             };
-            let s = Qwen4SlotStateGpu::alloc_for_passes(&weights, slot_ctx, max_passes, &stream)?;
+            let s = Qwen4SlotStateGpu::alloc_for_passes_kv(
+                &weights,
+                slot_ctx,
+                max_passes,
+                &stream,
+                kv_quant,
+            )?;
             if idx == 0 {
                 chat_max_ctx = s.max_ctx;
             }
             slots.push(Mutex::new(s));
         }
-        let exec = Qwen4Executor::new_with_max_passes(weights, max_passes)?;
+        let mut exec = Qwen4Executor::new_with_max_passes(weights, max_passes)?;
+        exec.set_kv_quant(kv_quant)?;
         let init_passes = exec.loop_cfg.passes.clamp(1, max_passes);
         let init_spec_method = exec.spec_method.to_u8();
         let df2_max_batch = exec.df2_max_batch;

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{anyhow, Result};
 use barbatos_core::{
     sample_token, BarbatosEngine, Dflash2Runtime, Dflash2Weights, EngineConfig, Inkling2Executor,
-    Inkling2Weights, LoopScheduleMode, PagedKvArenaGpu, Qwen4Executor, Qwen4PeerRuntime,
+    Inkling2Weights, KvQuant, LoopScheduleMode, PagedKvArenaGpu, Qwen4Executor, Qwen4PeerRuntime,
     Qwen4SlotStateGpu, Qwen4Weights, SlotMicroGpu, SpecMethod, DF2_MAX_DRAFTS,
 };
 use barbatos_cuda_sys::{BarbatosKvEncoding, CudaStream, BARBATOS_PAGE_TOKENS};
@@ -325,6 +325,33 @@ fn resolve_spec_method(
     })
 }
 
+/// Resolve the KV storage format from the hardware profile's
+/// `runtime_config.kv_quant` (default FP8). NVFP4 + DFlash2 is a hard
+/// startup error in v1 (the drafter verify path reads FP8 KV).
+fn resolve_kv_quant(
+    active_profile: Option<&profile::HardwareProfile>,
+    spec_qwen4: SpecMethod,
+) -> Result<KvQuant> {
+    let mut quant = KvQuant::Fp8;
+    if let Some(p) = active_profile {
+        if let Some(ref name) = p.runtime_config.kv_quant {
+            quant = KvQuant::from_name(name).ok_or_else(|| {
+                anyhow!(
+                    "invalid kv_quant '{name}' in hardware profile \
+                     (expected one of: fp8, none, nvfp4)"
+                )
+            })?;
+        }
+    }
+    if quant == KvQuant::Nvfp4 && spec_qwen4 == SpecMethod::Dflash2 {
+        anyhow::bail!(
+            "kv_quant=nvfp4 is incompatible with spec_method=dflash2 in v1; \
+             set spec_method=none or kv_quant=fp8"
+        );
+    }
+    Ok(quant)
+}
+
 /// Hard startup validation for an explicit/derived speculative selection on Qwen4.
 fn validate_spec_qwen4(method: SpecMethod, dflash2_dir_supplied: bool) -> Result<()> {
     match method {
@@ -508,6 +535,7 @@ async fn main() -> Result<()> {
                     .map(|p| p.runtime_config.dflash2_enabled)
                     .unwrap_or(false),
             )?;
+            let kv_qwen4 = resolve_kv_quant(active_profile.as_ref(), spec_qwen4)?;
             let residual_compact = if cli_arg_was_passed("--residual-compact") {
                 residual_compact
             } else if let Some(ref p) = active_profile {
@@ -560,11 +588,12 @@ async fn main() -> Result<()> {
                 let alloc_passes = loop_passes
                     .unwrap_or(weights.geometry.loop_passes)
                     .clamp(1, 3);
-                let mut slot = Qwen4SlotStateGpu::alloc_for_passes(
+                let mut slot = Qwen4SlotStateGpu::alloc_for_passes_kv(
                     &weights,
                     max_ctx,
                     alloc_passes,
                     &stream,
+                    kv_qwen4,
                 )?;
                 let mut exec = Qwen4Executor::new_with_max_passes(weights, alloc_passes)?;
                 if spec_qwen4 == SpecMethod::Dflash2 {
@@ -586,6 +615,8 @@ async fn main() -> Result<()> {
                 }
                 exec.set_spec_method(spec_qwen4)?;
                 println!("Speculative method: {}", spec_qwen4.as_str());
+                exec.set_kv_quant(kv_qwen4)?;
+                println!("KV quant: {}", kv_qwen4.as_str());
                 if let Some(p) = loop_passes {
                     exec.loop_cfg.passes = p.clamp(1, 3);
                 }
@@ -1032,6 +1063,7 @@ async fn main() -> Result<()> {
                 resolve_spec_method(spec, active_profile.as_ref(), qwen4_drafter_supplied)?;
             let spec_inkling =
                 resolve_spec_method(spec, active_profile.as_ref(), load_dflash2)?;
+            let kv_qwen4 = resolve_kv_quant(active_profile.as_ref(), spec_qwen4)?;
             let mut worker_supervisor = if auto_spawn_tir_worker {
                 let script_path = tir_worker_script.unwrap_or_else(default_tir_worker_script);
                 let sup = TirWorkerSupervisor::ensure_or_spawn_async(WorkerSupervisorConfig {
@@ -1072,12 +1104,14 @@ async fn main() -> Result<()> {
                     max_ctx,
                     qwen4_max_passes
                 );
-                let qwen4 = Qwen4PeerRuntime::load_standalone_with_max_passes(
+                let qwen4 = Qwen4PeerRuntime::load_standalone_with_kv(
                     &model,
                     max_ctx,
                     qwen4_max_passes,
                     dual_journal,
+                    kv_qwen4,
                 )?;
+                println!("KV quant: {} (standalone Qwen4)", kv_qwen4.as_str());
                 if let Some(ref sock) = resolved_worker_socket {
                     let wc = std::sync::Arc::new(barbatos_tir::TirWorkerClient::new(
                         barbatos_tir::TirWorkerConfig::new(sock.clone()),
@@ -1164,6 +1198,12 @@ async fn main() -> Result<()> {
                     max_ctx,
                     qwen4_max_passes
                 );
+                if kv_qwen4 == KvQuant::Nvfp4 {
+                    anyhow::bail!(
+                        "kv_quant=nvfp4 is not supported in dual-motor mode in v1; \
+                         use the standalone Qwen4 path or kv_quant=fp8"
+                    );
+                }
                 let peer = Qwen4PeerRuntime::load_with_max_passes(
                     &peer_path,
                     max_ctx,

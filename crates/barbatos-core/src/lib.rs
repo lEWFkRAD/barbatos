@@ -24,7 +24,7 @@ pub use executor::{
     MicroSlotTables, PagedKvArenaGpu, SlotMicroGpu, MAX_BATCH_DECODE, MAX_EXEC_ROWS,
 };
 pub use qwen4::{
-    compute_ple_row_ids, Qwen4DraftBackend, Qwen4Drafter, Qwen4Executor, Qwen4LoopConfig,
+    compute_ple_row_ids, KvQuant, Qwen4DraftBackend, Qwen4Drafter, Qwen4Executor, Qwen4LoopConfig,
     Qwen4SamplingParams, Qwen4SlotStateGpu, Qwen4SpecSlotState, Qwen4SpecStepResult,
     Qwen4TokenLogprob, Qwen4TopLogprob, SpecMethod, SpecTapRequest, TopKLogitSummary,
     QWEN4_MAX_BATCH_DECODE, QWEN4_MAX_EXEC_ROWS,
