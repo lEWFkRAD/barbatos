@@ -393,18 +393,22 @@ impl Qwen4Executor {
                     slot.eos_token_id,
                     ple_w,
                 );
-                let n_floats = row_ids.len() * 128;
-                if self.ple_verify_host.len() < n_floats {
-                    self.ple_verify_host.resize(n_floats, 0.0f32);
+                if self.weights.ple_table_gpu.is_some() {
+                    self.stage_ple_row_ids(&row_ids)?;
+                } else {
+                    let n_floats = row_ids.len() * 128;
+                    if self.ple_verify_host.len() < n_floats {
+                        self.ple_verify_host.resize(n_floats, 0.0f32);
+                    }
+                    let ple_slice = &mut self.ple_verify_host[..n_floats];
+                    self.weights.pack.read_ple_rows_q4_0(&row_ids, ple_slice)?;
+                    let ple_bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_floats * 4)
+                    };
+                    self.scratch
+                        .ple_emb
+                        .copy_from_host_async(ple_bytes, &self.stream)?;
                 }
-                let ple_slice = &mut self.ple_verify_host[..n_floats];
-                self.weights.pack.read_ple_rows_q4_0(&row_ids, ple_slice)?;
-                let ple_bytes: &[u8] = unsafe {
-                    std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_floats * 4)
-                };
-                self.scratch
-                    .ple_emb
-                    .copy_from_host_async(ple_bytes, &self.stream)?;
             }
             if self.weights.token_embd.is_none() {
                 let h = self.weights.geometry.n_embd;
@@ -716,18 +720,22 @@ impl Qwen4Executor {
                 );
                 all_ids.extend_from_slice(&r_ids);
             }
-            let n_floats = all_ids.len() * 128;
-            if self.ple_verify_host.len() < n_floats {
-                self.ple_verify_host.resize(n_floats, 0.0f32);
+            if self.weights.ple_table_gpu.is_some() {
+                self.stage_ple_row_ids(&all_ids)?;
+            } else {
+                let n_floats = all_ids.len() * 128;
+                if self.ple_verify_host.len() < n_floats {
+                    self.ple_verify_host.resize(n_floats, 0.0f32);
+                }
+                let ple_slice = &mut self.ple_verify_host[..n_floats];
+                self.weights.pack.read_ple_rows_q4_0(&all_ids, ple_slice)?;
+                let ple_bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_floats * 4)
+                };
+                self.scratch
+                    .ple_emb
+                    .copy_from_host_async(ple_bytes, &self.stream)?;
             }
-            let ple_slice = &mut self.ple_verify_host[..n_floats];
-            self.weights.pack.read_ple_rows_q4_0(&all_ids, ple_slice)?;
-            let ple_bytes: &[u8] = unsafe {
-                std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_floats * 4)
-            };
-            self.scratch
-                .ple_emb
-                .copy_from_host_async(ple_bytes, &self.stream)?;
         }
         if self.weights.token_embd.is_none() {
             let h = self.weights.geometry.n_embd;

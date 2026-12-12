@@ -36,6 +36,7 @@ pub(super) struct Qwen4Scratch {
     pub(super) idx_q_out: DeviceBuf,     // [R, 512]
     pub(super) qsa_split_buf: DeviceBuf, // 1 MiB FlashDecoding Split-KV + parallel sparse QSA indexer scratch
     // PLE workspaces
+    pub(super) ple_row_ids: DeviceBuf, // [R * 16] u64 device row IDs for GPU-resident PLE gather
     pub(super) ple_emb: DeviceBuf,   // [R, 2048]
     pub(super) ple_key: DeviceBuf,   // [R, 8192]
     pub(super) ple_val: DeviceBuf,   // [R, 2048]
@@ -59,6 +60,7 @@ pub(super) struct Qwen4Scratch {
     pub(super) loop_drift: DeviceBuf,   // [R * 4] f32 per-stream pass-0->pass-1 L2 drift telemetry
     // Continuous-batching & GPU top-k/top-p sampling scratch (supports up to B=24 lanes)
     pub(super) ple_host_pinned: PinnedBuf, // [QWEN4_MAX_BATCH_DECODE * 16 * 128] f32 pinned host staging
+    pub(super) ple_ids_pinned: PinnedBuf,  // [QWEN4_MAX_BATCH_DECODE * 16] u64 pinned staging for GPU-resident PLE gather
     pub(super) batch_ple_ptrs: DeviceBuf, // [QWEN4_MAX_BATCH_DECODE] u64 (slot ple_conv_hist ptrs)
     pub(super) batch_gdn_ptrs: DeviceBuf, // [64 * QWEN4_MAX_BATCH_DECODE * 2] u64 (conv_ptrs + ssm_ptrs)
     pub(super) batch_qsa_ptrs: DeviceBuf, // [32 * QWEN4_MAX_BATCH_DECODE] QsaBatchSlotGpu
@@ -98,6 +100,7 @@ impl Qwen4Scratch {
             idx_k_in: DeviceBuf::alloc(r * 128 * 4)?,
             idx_q_out: DeviceBuf::alloc(r * 512 * 4)?,
             qsa_split_buf: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * 1536 * 1024)?,
+            ple_row_ids: DeviceBuf::alloc(r * 16 * 8)?,
             ple_emb: DeviceBuf::alloc(r * 2048 * 4)?,
             ple_key: DeviceBuf::alloc(r * 8192 * 4)?,
             ple_val: DeviceBuf::alloc(r * 2048 * 4)?,
@@ -118,6 +121,7 @@ impl Qwen4Scratch {
             topk_margin: DeviceBuf::alloc(4)?,
             loop_drift: DeviceBuf::alloc(r * 4 * 4)?,
             ple_host_pinned: PinnedBuf::alloc(QWEN4_MAX_BATCH_DECODE * 16 * 128 * 4)?,
+            ple_ids_pinned: PinnedBuf::alloc(QWEN4_MAX_BATCH_DECODE * 16 * 8)?,
             batch_ple_ptrs: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * 8)?,
             batch_gdn_ptrs: DeviceBuf::alloc(64 * QWEN4_MAX_BATCH_DECODE * 2 * 8)?,
             batch_qsa_ptrs: DeviceBuf::alloc(

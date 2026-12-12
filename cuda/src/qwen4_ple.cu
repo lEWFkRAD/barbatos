@@ -20,6 +20,61 @@ __device__ __forceinline__ float sigmoid_ple(float x) {
     return 1.0f / (1.0f + __expf(-x));
 }
 
+// GPU-resident PLE table gather + dequantize (Q4_0: 72 B/row = 4 blocks x 18 B -> 128 f32).
+// Bit-exact match to `BasaltContainer::read_ple_rows_q4_0` (low nibble -> 0..15, high -> 16..31).
+// Grid: (n_rows), Block: (128). 100% CUDA-Graph capture safe.
+__global__ void __launch_bounds__(128) qwen4_ple_gather_q4_0_kernel(
+    const uint8_t* __restrict__ table,
+    const uint64_t* __restrict__ row_ids,
+    float* __restrict__ out,
+    int32_t n_rows,
+    uint64_t total_rows
+) {
+    const int r = blockIdx.x;
+    if (r >= n_rows) return;
+    const int d = threadIdx.x;  // 0..127
+    const uint64_t rid = __ldg(row_ids + r);
+    if (rid >= total_rows) {
+        out[(size_t)r * 128 + d] = 0.0f;
+        return;
+    }
+    const int blk = d >> 5;   // 0..3
+    const int lane = d & 31;  // 0..31
+    // 72 and 18 are both even, and `table` is 256-byte aligned -> `bptr` is guaranteed 2-byte aligned.
+    const uint8_t* bptr = table + rid * 72ULL + (size_t)blk * 18ULL;
+    const uint16_t d_bits = __ldg(reinterpret_cast<const uint16_t*>(bptr));
+    const float scale = __half2float(__ushort_as_half(d_bits));
+    const uint8_t byte = __ldg(bptr + 2 + (lane & 15));
+    const int q = (lane < 16) ? ((int)(byte & 0x0fu) - 8) : ((int)(byte >> 4) - 8);
+    out[(size_t)r * 128 + d] = (float)q * scale;
+}
+
+// GPU-resident PLE table gather + dequantize (Q8_0: 136 B/row = 4 blocks x 34 B -> 128 f32).
+// Grid: (n_rows), Block: (128).
+__global__ void __launch_bounds__(128) qwen4_ple_gather_q8_0_kernel(
+    const uint8_t* __restrict__ table,
+    const uint64_t* __restrict__ row_ids,
+    float* __restrict__ out,
+    int32_t n_rows,
+    uint64_t total_rows
+) {
+    const int r = blockIdx.x;
+    if (r >= n_rows) return;
+    const int d = threadIdx.x;  // 0..127
+    const uint64_t rid = __ldg(row_ids + r);
+    if (rid >= total_rows) {
+        out[(size_t)r * 128 + d] = 0.0f;
+        return;
+    }
+    const int blk = d >> 5;   // 0..3
+    const int lane = d & 31;  // 0..31
+    const uint8_t* bptr = table + rid * 136ULL + (size_t)blk * 34ULL;
+    const uint16_t d_bits = __ldg(reinterpret_cast<const uint16_t*>(bptr));
+    const float scale = __half2float(__ushort_as_half(d_bits));
+    const int8_t q = (int8_t)__ldg(bptr + 2 + lane);
+    out[(size_t)r * 128 + d] = (float)q * scale;
+}
+
 // Compute gated_value[r, s, c] = sigmoid(sign(dot) * sqrt(max(|dot|, 1e-6))) * value[r, c]
 // where dot = sum_c(norm_key(key)[r, s, c] * norm_query(H)[r, s, c]) / sqrt(h_dim).
 // Grid: (rows * hc_count), Block: 256
@@ -194,6 +249,29 @@ __global__ void qwen4_ple_dilated_conv_add_batch_kernel(
 }  // namespace
 
 extern "C" {
+
+int32_t barbatos_qwen4_ple_gather_f32(
+    const uint8_t* table,
+    const uint64_t* row_ids,
+    float* out,
+    int32_t n_rows,
+    uint64_t total_rows,
+    int32_t is_q8,
+    void* stream
+) {
+    if (n_rows <= 0) return 0;
+    if (table == nullptr || row_ids == nullptr || out == nullptr) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    if (is_q8) {
+        qwen4_ple_gather_q8_0_kernel<<<(unsigned)n_rows, 128, 0, (cudaStream_t)stream>>>(
+            table, row_ids, out, n_rows, total_rows);
+    } else {
+        qwen4_ple_gather_q4_0_kernel<<<(unsigned)n_rows, 128, 0, (cudaStream_t)stream>>>(
+            table, row_ids, out, n_rows, total_rows);
+    }
+    return (int32_t)cudaGetLastError();
+}
 
 int32_t barbatos_qwen4_ple_gate_f32(
     const float* key_normed,
