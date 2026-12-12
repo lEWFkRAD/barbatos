@@ -316,12 +316,17 @@ impl Qwen4Tokenizer {
         opts: &ChatTemplateOptions,
     ) -> String {
         let mut s = String::new();
-        for msg in messages {
+        let last_user_idx = messages
+            .iter()
+            .rposition(|m| allowlist_qwen4_role(&m.role).unwrap_or("user") == "user");
+        for (idx, msg) in messages.iter().enumerate() {
             let role = allowlist_qwen4_role(&msg.role).unwrap_or("user");
             s.push_str("<|im_start|>");
             s.push_str(role);
             s.push('\n');
-            if role == "assistant" && opts.preserve_thinking {
+            let preserve_this_turn =
+                opts.preserve_thinking || last_user_idx.is_some_and(|u| idx > u);
+            if role == "assistant" && preserve_this_turn {
                 if let Some(ref rc) = msg.reasoning_content {
                     if !rc.is_empty() {
                         s.push_str("<think>\n");
@@ -480,8 +485,11 @@ impl Qwen4Tokenizer {
         let mut out = Vec::new();
         let tool_call_start = self.special_token_id("<tool_call>");
         let tool_call_end = self.special_token_id("</tool_call>");
+        let last_user_idx = messages
+            .iter()
+            .rposition(|m| allowlist_qwen4_role(&m.role) == Some("user"));
 
-        for msg in messages {
+        for (idx, msg) in messages.iter().enumerate() {
             let role = allowlist_qwen4_role(&msg.role)
                 .ok_or_else(|| anyhow!("disallowed Qwen4 chat role '{}'", msg.role))?;
             out.push(self.im_start_id);
@@ -489,7 +497,9 @@ impl Qwen4Tokenizer {
             self.encode_ordinary("\n", &mut out);
 
             let mut ended_with_newline = true;
-            if role == "assistant" && opts.preserve_thinking {
+            let preserve_this_turn =
+                opts.preserve_thinking || last_user_idx.is_some_and(|u| idx > u);
+            if role == "assistant" && preserve_this_turn {
                 if let Some(ref rc) = msg.reasoning_content {
                     if !rc.is_empty() {
                         if let Some(tid) = self.think_start_id {
@@ -1073,5 +1083,45 @@ mod tests {
         let ids = tok.render_chat_tokens(&[msg], &opts).unwrap();
         assert!(!ids.contains(&vs));
         assert!(!ids.contains(&pad));
+    }
+
+    #[test]
+    fn qwen4_preserves_intra_turn_thinking_and_strips_prior_turns() {
+        let tok = make_synthetic_qwen4_tokenizer_with_vision();
+        let mk = |role: &str, content: &str, reasoning: Option<&str>| ChatMessage {
+            role: role.to_string(),
+            content: Some(content.to_string()),
+            reasoning_content: reasoning.map(str::to_string),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            images: Vec::new(),
+        };
+        let msgs = vec![
+            mk("system", "sys", None),
+            mk("user", "turn one", None),
+            mk("assistant", "answer one", Some("PRIOR_THOUGHT_STRIP")),
+            mk("user", "turn two", None),
+            mk("assistant", "", Some("ACTIVE_TURN_THOUGHT_KEEP")),
+            mk("tool", "tool result", None),
+        ];
+        let opts = ChatTemplateOptions {
+            reasoning_effort: "high".to_string(),
+            add_generation_prompt: true,
+            preserve_thinking: false,
+        };
+        let rendered = tok.render_chat_prompt(&msgs, &opts);
+        assert!(
+            !rendered.contains("PRIOR_THOUGHT_STRIP"),
+            "completed prior turn thinking must stay stripped: {rendered}"
+        );
+        assert!(
+            rendered.contains("<think>\nACTIVE_TURN_THOUGHT_KEEP\n</think>\n"),
+            "active intra-turn tool-loop thinking must be preserved: {rendered}"
+        );
+        let ids = tok.render_chat_tokens(&msgs, &opts).unwrap();
+        let decoded = tok.decode(&ids);
+        assert!(!decoded.contains("PRIOR_THOUGHT_STRIP"));
+        assert!(decoded.contains("ACTIVE_TURN_THOUGHT_KEEP"));
     }
 }
