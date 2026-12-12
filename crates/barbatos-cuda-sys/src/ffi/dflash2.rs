@@ -124,6 +124,89 @@ extern "C" {
         conf_out: *mut f32,
         stream: *mut c_void,
     ) -> i32;
+    pub fn barbatos_qdf2_block_inputs_norm_q8_batch(
+        emb_bf16: *const u16,
+        meta_dev: *const i32,
+        mask_vec: *const f32,
+        l0_attn_norm: *const f32,
+        df2_eps: f32,
+        batch: i32,
+        x_out: *mut f32,
+        xn_out: *mut f32,
+        act_q8_out: *mut c_void,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qdf2_conv2_pre_q8_batch(
+        z: *const f32,
+        dyn_w: *const f32,
+        base: *const f32,
+        batch: i32,
+        act_q8_out: *mut c_void,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qdf2_conv2_post_add_norm_q8_batch(
+        z: *const f32,
+        dyn_w: *const f32,
+        base: *const f32,
+        x: *mut f32,
+        norm_w: *const f32,
+        eps: f32,
+        batch: i32,
+        xn_out: *mut f32,
+        act_q8_out: *mut c_void,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qdf2_block_qk_prep_batch(
+        q: *const f32,
+        kb: *const f32,
+        vb: *const f32,
+        q_norm: *const f32,
+        k_norm: *const f32,
+        eps: f32,
+        rope_base: f32,
+        meta_dev: *const i32,
+        q_rot_out: *mut f32,
+        k_rings_dev: *const u64,
+        v_rings_dev: *const u64,
+        batch: i32,
+        cap: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qdf2_block_attn_q8_batch(
+        q_rot: *const f32,
+        k_rings_dev: *const u64,
+        v_rings_dev: *const u64,
+        meta_dev: *const i32,
+        batch: i32,
+        cap: i32,
+        window: i32,
+        out_q8: *mut c_void,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qdf2_norm_draft_rows_batch(
+        x: *const f32,
+        norm_w: *const f32,
+        eps: f32,
+        batch: i32,
+        n_drafts: i32,
+        hd_out: *mut f32,
+        hd_q8_out: *mut c_void,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qdf2_select_batch(
+        meta_dev: *const i32,
+        cand: *const i32,
+        tail_lse: *const f32,
+        g: *const f32,
+        pred: *const u16,
+        succ: *const u16,
+        batch: i32,
+        n_drafts: i32,
+        cap: f32,
+        ids_out: *mut i32,
+        conf_out: *mut f32,
+        stream: *mut c_void,
+    ) -> i32;
     #[cfg(feature = "inkling2")]
     // DFlash2 Block-8 Speculative Drafter
     pub fn barbatos_dflash2_make_mask(

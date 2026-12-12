@@ -71,6 +71,17 @@ pub(super) struct Qwen4Scratch {
     pub(super) pen_descs_dev: DeviceBuf, // [max(24, B)] BarbatosLogitPenaltyDesc
     pub(super) pen_ids_dev: DeviceBuf, // [B * QWEN4_PENALTY_MAX_UNIQUE] i32
     pub(super) pen_counts_dev: DeviceBuf, // [B * QWEN4_PENALTY_MAX_UNIQUE] u16
+    // Pinned host staging buffers for zero-sync async H2D/D2H on decode/batch/verify hot paths
+    pub(super) tok_ids_pinned: PinnedBuf,
+    pub(super) d_pos_pinned: PinnedBuf,
+    pub(super) sample_params_pinned: PinnedBuf,
+    pub(super) sample_out_pinned: PinnedBuf,
+    pub(super) pen_descs_pinned: PinnedBuf,
+    pub(super) pen_ids_pinned: PinnedBuf,
+    pub(super) pen_counts_pinned: PinnedBuf,
+    pub(super) batch_ple_ptrs_pinned: PinnedBuf,
+    pub(super) batch_gdn_ptrs_pinned: PinnedBuf,
+    pub(super) batch_qsa_ptrs_pinned: PinnedBuf,
 }
 
 impl Qwen4Scratch {
@@ -143,6 +154,34 @@ impl Qwen4Scratch {
             pen_ids_dev: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * QWEN4_PENALTY_MAX_UNIQUE * 4)?,
             pen_counts_dev: DeviceBuf::alloc(
                 QWEN4_MAX_BATCH_DECODE * QWEN4_PENALTY_MAX_UNIQUE * 2,
+            )?,
+            tok_ids_pinned: PinnedBuf::alloc(
+                QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE) * 4,
+            )?,
+            d_pos_pinned: PinnedBuf::alloc(
+                QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE) * 4,
+            )?,
+            sample_params_pinned: PinnedBuf::alloc(
+                QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE)
+                    * std::mem::size_of::<SampleTopKpParamsGpu>(),
+            )?,
+            sample_out_pinned: PinnedBuf::alloc(
+                QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE) * 4,
+            )?,
+            pen_descs_pinned: PinnedBuf::alloc(
+                QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE)
+                    * std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>(),
+            )?,
+            pen_ids_pinned: PinnedBuf::alloc(
+                QWEN4_MAX_BATCH_DECODE * QWEN4_PENALTY_MAX_UNIQUE * 4,
+            )?,
+            pen_counts_pinned: PinnedBuf::alloc(
+                QWEN4_MAX_BATCH_DECODE * QWEN4_PENALTY_MAX_UNIQUE * 2,
+            )?,
+            batch_ple_ptrs_pinned: PinnedBuf::alloc(QWEN4_MAX_BATCH_DECODE * 8)?,
+            batch_gdn_ptrs_pinned: PinnedBuf::alloc(64 * QWEN4_MAX_BATCH_DECODE * 2 * 8)?,
+            batch_qsa_ptrs_pinned: PinnedBuf::alloc(
+                32 * QWEN4_MAX_BATCH_DECODE * std::mem::size_of::<QsaBatchSlotGpu>(),
             )?,
         })
     }

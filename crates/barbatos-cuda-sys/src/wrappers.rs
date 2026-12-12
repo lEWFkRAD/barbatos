@@ -283,6 +283,22 @@ impl CudaStream {
     pub fn sync(&self) -> Result<()> {
         check(unsafe { ffi::barbatos_cuda_stream_sync(self.raw.as_ptr()) })
     }
+
+    /// Make this stream wait for `event` without stalling the host (CUDA-Graph-capture safe for fork/join DAGs!).
+    pub fn wait_event(&self, event: &CudaEvent) -> Result<()> {
+        check(unsafe { ffi::barbatos_cuda_stream_wait_event(self.raw.as_ptr(), event.raw()) })
+    }
+
+    /// Configure Blackwell L2 cache persisting access policy window for `[base_ptr, base_ptr + num_bytes)`.
+    pub fn set_l2_persist(&self, base_ptr: *mut c_void, num_bytes: usize, hit_ratio: f32) -> Result<()> {
+        check(unsafe {
+            ffi::barbatos_cuda_set_l2_persist(self.raw.as_ptr(), base_ptr, num_bytes, hit_ratio)
+        })
+    }
+}
+
+pub fn set_l2_persist_limit(bytes: usize) -> Result<()> {
+    check(unsafe { ffi::barbatos_cuda_set_l2_persist_limit(bytes) })
 }
 
 impl Drop for CudaStream {
@@ -338,6 +354,17 @@ impl CudaEvent {
             raw: NonNull::new(raw).ok_or_else(|| CudaError::Runtime {
                 code: -1,
                 message: "barbatos_cuda_event_create returned null".into(),
+            })?,
+        })
+    }
+
+    pub fn new_notiming() -> Result<Self> {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        check(unsafe { ffi::barbatos_cuda_event_create_notiming(&mut raw) })?;
+        Ok(Self {
+            raw: NonNull::new(raw).ok_or_else(|| CudaError::Runtime {
+                code: -1,
+                message: "barbatos_cuda_event_create_notiming returned null".into(),
             })?,
         })
     }
@@ -750,6 +777,14 @@ impl PinnedBuf {
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.bytes) }
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr.as_ptr()
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr.as_ptr()
     }
 
     pub fn bytes(&self) -> usize {

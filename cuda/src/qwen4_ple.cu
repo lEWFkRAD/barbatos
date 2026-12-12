@@ -3,6 +3,7 @@
 // Pitfall #3 enforced: conv1d consumes `grouped_norm(gated, ple_norm_conv)`, NOT raw `gated`!
 
 #include "barbatos_cuda.h"
+#include "barbatos_pdl.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -246,6 +247,61 @@ __global__ void qwen4_ple_dilated_conv_add_batch_kernel(
     st[8] = xn;
 }
 
+// Batched multi-step snapshot-capturing dilated causal conv1d + add for BatchSpec (`B <= 6, K <= 4`).
+// Slot-UID-agnostic via `hist_ptrs[batch]`! Writes intermediate snapshots `0..k_steps-2` into
+// `hist_snaps_all[bi * lane_snap_elems + r * C * 9 + c * 9 .. +9]`.
+// Grid: ((C + 255) / 256, batch), Block: 256.
+__global__ void qwen4_ple_dilated_conv_add_batch_snap_kernel(
+    float* __restrict__ h_inout,               // [batch * k_steps, C]
+    const float* __restrict__ gated_raw,       // [batch * k_steps, C]
+    const float* __restrict__ gated_normed,    // [batch * k_steps, C]
+    const uint16_t* __restrict__ conv_w_f16,   // [C, 4] F16
+    const uint64_t* __restrict__ hist_ptrs,    // [batch] device ptrs to [C, 9]
+    float* __restrict__ hist_snaps_all,        // [batch, max_snaps, C, 9]
+    int32_t batch,
+    int32_t k_steps,
+    int32_t max_snaps,
+    int32_t C
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int bi = blockIdx.y;
+    if (c >= C || bi >= batch) return;
+    barbatos_pdl_wait();
+
+    const __half* hw = reinterpret_cast<const __half*>(conv_w_f16 + (size_t)c * 4);
+    const float w0 = __half2float(hw[0]);
+    const float w1 = __half2float(hw[1]);
+    const float w2 = __half2float(hw[2]);
+    const float w3 = __half2float(hw[3]);
+
+    float* hist = reinterpret_cast<float*>(hist_ptrs[bi]);
+    float* st = hist + (size_t)c * 9;
+    float hbuf[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) hbuf[i] = st[i];
+
+    const size_t row_base = (size_t)bi * k_steps;
+    float* lane_snaps = hist_snaps_all + (size_t)bi * (size_t)max_snaps * (size_t)C * 9;
+    for (int r = 0; r < k_steps; ++r) {
+        const size_t idx = (row_base + r) * C + c;
+        const float xn = gated_normed[idx];
+        const float conv_v = hbuf[0] * w0 + hbuf[3] * w1 + hbuf[6] * w2 + xn * w3;
+        const float conv_silu = conv_v / (1.0f + __expf(-conv_v));
+        h_inout[idx] += gated_raw[idx] + conv_silu;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) hbuf[i] = hbuf[i + 1];
+        hbuf[8] = xn;
+        if (hist_snaps_all != nullptr && r + 1 < k_steps && r < max_snaps) {
+            float* sn = lane_snaps + ((size_t)r * C + c) * 9;
+#pragma unroll
+            for (int i = 0; i < 9; ++i) sn[i] = hbuf[i];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 9; ++i) st[i] = hbuf[i];
+    barbatos_pdl_launch_dependents();
+}
+
 }  // namespace
 
 extern "C" {
@@ -264,13 +320,11 @@ int32_t barbatos_qwen4_ple_gather_f32(
         return (int32_t)cudaErrorInvalidValue;
     }
     if (is_q8) {
-        qwen4_ple_gather_q8_0_kernel<<<(unsigned)n_rows, 128, 0, (cudaStream_t)stream>>>(
-            table, row_ids, out, n_rows, total_rows);
-    } else {
-        qwen4_ple_gather_q4_0_kernel<<<(unsigned)n_rows, 128, 0, (cudaStream_t)stream>>>(
+        return (int32_t)barbatos_launch_pdl(qwen4_ple_gather_q8_0_kernel, dim3((unsigned)n_rows), dim3(128), 0, stream,
             table, row_ids, out, n_rows, total_rows);
     }
-    return (int32_t)cudaGetLastError();
+    return (int32_t)barbatos_launch_pdl(qwen4_ple_gather_q4_0_kernel, dim3((unsigned)n_rows), dim3(128), 0, stream,
+        table, row_ids, out, n_rows, total_rows);
 }
 
 int32_t barbatos_qwen4_ple_gate_f32(
@@ -284,9 +338,8 @@ int32_t barbatos_qwen4_ple_gate_f32(
     void* stream
 ) {
     if (rows <= 0 || h_dim <= 0 || hc_count <= 0) return 0;
-    qwen4_ple_gate_kernel<<<(unsigned)((int64_t)rows * hc_count), 256, 0, (cudaStream_t)stream>>>(
+    return (int32_t)barbatos_launch_pdl(qwen4_ple_gate_kernel, dim3((unsigned)((int64_t)rows * hc_count)), dim3(256), 0, stream,
         key_normed, query_normed, value, gated_out, h_dim, hc_count);
-    return (int32_t)cudaGetLastError();
 }
 
 int32_t barbatos_qwen4_ple_dilated_conv_add_f32(
@@ -300,9 +353,8 @@ int32_t barbatos_qwen4_ple_dilated_conv_add_f32(
     void* stream
 ) {
     if (rows <= 0 || C <= 0) return 0;
-    qwen4_ple_dilated_conv_add_kernel<<<(unsigned)(((int64_t)C + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+    return (int32_t)barbatos_launch_pdl(qwen4_ple_dilated_conv_add_kernel, dim3((unsigned)(((int64_t)C + 255) / 256)), dim3(256), 0, stream,
         h_inout, gated_raw, gated_normed, conv_w_f16, hist, rows, C);
-    return (int32_t)cudaGetLastError();
 }
 
 int32_t barbatos_qwen4_ple_dilated_conv_add_snap_f32(
@@ -317,9 +369,8 @@ int32_t barbatos_qwen4_ple_dilated_conv_add_snap_f32(
     void* stream
 ) {
     if (rows <= 0 || C <= 0) return 0;
-    qwen4_ple_dilated_conv_add_snap_kernel<<<(unsigned)(((int64_t)C + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+    return (int32_t)barbatos_launch_pdl(qwen4_ple_dilated_conv_add_snap_kernel, dim3((unsigned)(((int64_t)C + 255) / 256)), dim3(256), 0, stream,
         h_inout, gated_raw, gated_normed, conv_w_f16, hist, hist_snaps, rows, C);
-    return (int32_t)cudaGetLastError();
 }
 
 int32_t barbatos_qwen4_ple_dilated_conv_add_batch_f32(
@@ -335,9 +386,28 @@ int32_t barbatos_qwen4_ple_dilated_conv_add_batch_f32(
     if (batch <= 0 || C <= 0) return 0;
     if (hist_ptrs == nullptr) return (int32_t)cudaErrorInvalidValue;
     dim3 grid((unsigned)(((int64_t)C + 255) / 256), (unsigned)batch);
-    qwen4_ple_dilated_conv_add_batch_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+    return (int32_t)barbatos_launch_pdl(qwen4_ple_dilated_conv_add_batch_kernel, grid, dim3(256), 0, stream,
         h_inout, gated_raw, gated_normed, conv_w_f16, hist_ptrs, batch, C);
-    return (int32_t)cudaGetLastError();
+}
+
+int32_t barbatos_qwen4_ple_dilated_conv_add_batch_snap_f32(
+    float* h_inout,
+    const float* gated_raw,
+    const float* gated_normed,
+    const uint16_t* conv_w_f16,
+    const uint64_t* hist_ptrs,
+    float* hist_snaps_all,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t max_snaps,
+    int32_t C,
+    void* stream
+) {
+    if (batch <= 0 || k_steps <= 0 || C <= 0) return 0;
+    if (hist_ptrs == nullptr) return (int32_t)cudaErrorInvalidValue;
+    dim3 grid((unsigned)(((int64_t)C + 255) / 256), (unsigned)batch);
+    return (int32_t)barbatos_launch_pdl(qwen4_ple_dilated_conv_add_batch_snap_kernel, grid, dim3(256), 0, stream,
+        h_inout, gated_raw, gated_normed, conv_w_f16, hist_ptrs, hist_snaps_all, batch, k_steps, max_snaps, C);
 }
 
 }  // extern "C"
