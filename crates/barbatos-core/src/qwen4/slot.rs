@@ -14,9 +14,9 @@ use super::QWEN4_QSA_MAX_IDX_BLOCKS;
 
 /// KV cache storage format for the QSA full-attention layers.
 /// `Fp8` is the production format (e4m3, 1 byte/elem, unscaled).
-/// `Nvfp4` packs e2m1 codes 2-per-byte with per-16-dim FP8 e4m3 block
-/// scales in the companion `qsa_k_scl`/`qsa_v_scl` buffers (144 bytes per
-/// token-head vs 256 for FP8 at head_dim 256).
+/// `Nvfp4` packs asymmetric 4-bit codes (`0..=15`, 2-per-byte) with per-16-dim
+/// FP8 e4m3 `[min, scale]` pairs in the companion `qsa_k_scl`/`qsa_v_scl`
+/// buffers (160 bytes per token-head vs 256 for FP8 at head_dim 256 = 1.60x smaller).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KvQuant {
     Fp8,
@@ -47,11 +47,12 @@ impl KvQuant {
         }
     }
 
-    /// Scale bytes per token per KV head (zero for FP8).
+    /// Scale/metadata bytes per token per KV head (zero for FP8;
+    /// 2 bytes `[min_fp8, scale_fp8]` per 16-dim block for 4-bit KV).
     pub fn scale_bytes_per_token_head(&self, head_dim: usize) -> usize {
         match self {
             Self::Fp8 => 0,
-            Self::Nvfp4 => head_dim / 16,
+            Self::Nvfp4 => (head_dim / 16) * 2,
         }
     }
 }
@@ -227,8 +228,8 @@ pub struct Qwen4SlotStateGpu {
     pub kv_quant: KvQuant,
     pub qsa_k: Vec<DeviceBuf>,
     pub qsa_v: Vec<DeviceBuf>,
-    /// NVFP4 per-block scale buffers (empty unless `kv_quant == Nvfp4`):
-    /// `[max_ctx, n_head_kv, head_dim / 16]` FP8 e4m3 scale bytes.
+    /// 4-bit KV per-block metadata buffers (empty unless `kv_quant == Nvfp4`):
+    /// `[max_ctx, n_head_kv, (head_dim / 16) * 2]` packed FP8 e4m3 `[min, scale]` pairs.
     pub qsa_k_scl: Vec<DeviceBuf>,
     pub qsa_v_scl: Vec<DeviceBuf>,
     pub qsa_idx_k_raw: Vec<DeviceBuf>,

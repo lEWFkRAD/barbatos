@@ -20,14 +20,17 @@
   but byte counts derive from buffer sizes, so they follow automatically.
 - `profile.rs` declares `kv_quant: Option<String>`; nothing consumes it.
 
-## NVFP4 format (this implementation)
-- FP4 e2m1 codes, 2 per byte (low nibble = even dim).
-- Block = 16 consecutive dims (one head_dim row = 16 blocks).
-- Per-block scale: FP8 e4m3 byte, scale = amax / 6.0 (e2m1 max magnitude).
-  No global tensor scale in v1 (K is norm-bounded; V monitored via tests).
+## 4-bit KV format (`kv_quant = "nvfp4"`)
+- Asymmetric unsigned 4-bit codes (`0..15`), 2 per byte (low nibble = even dim).
+- Block = 16 consecutive dims (one head_dim=256 row = 16 blocks).
+- Per-block metadata: 2 bytes `[min_fp8, scale_fp8]` (aligned `uint16_t`),
+  with `val = min_fp8 + code * scale_fp8`, `scale_fp8 = fp8((max - min_q) / 15)`.
+  Decoded in-kernel via a single hardware PTX `cvt.rn.f16x2.e4m3x2` + branchless FMA
+  (replacing the earlier scalar e2m1 switch LUT, which was 1.2x-2.3x slower than FP8
+  and had ~2x higher attention MSE on biased Qwen4 K/V blocks).
 - Packed layout mirrors the FP8 layout with dim axis halved:
-  data [max_ctx, n_head_kv, 128] bytes; scales [max_ctx, n_head_kv, 16] bytes.
-- Bytes per token per head: 144 vs 256 (FP8) = 1.78x smaller pool footprint.
+  data `[max_ctx, n_head_kv, 128]` bytes; metadata `[max_ctx, n_head_kv, 32]` bytes.
+- Bytes per token per head: 160 vs 256 (FP8) = 1.60x smaller pool footprint.
 
 ## Plan
 - Phase 1 (this branch): flag wiring (`kv_quant`: unset/"none" = FP8 path
