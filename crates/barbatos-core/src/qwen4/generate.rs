@@ -117,6 +117,40 @@ where
 
 const QWEN4_MAX_TOOL_CALL_BUF_BYTES: usize = 65_536;
 
+/// Whether to skip injecting redundant native TIR tool schemas (`fs_inspect`, `kb_recall`,
+/// `ctx_grep`/`ctx_lines`/`ctx_info`) when `intercept_enabled` is active and the outer harness
+/// already exposes the transparently intercepted equivalents (`read_file`/`search_files`,
+/// `hindsight_recall`). Defaults to `true` (`BARBATOS_QWEN4_DEDUP_TIR_SCHEMAS=0` disables).
+pub(crate) fn qwen4_dedup_tir_schemas_enabled() -> bool {
+    std::env::var("BARBATOS_QWEN4_DEDUP_TIR_SCHEMAS")
+        .map(|v| {
+            let t = v.trim();
+            t != "0" && !t.eq_ignore_ascii_case("false") && !t.eq_ignore_ascii_case("off")
+        })
+        .unwrap_or(true)
+}
+
+/// Returns `true` when `tir_tool_name` is redundant in `<tools>` because `intercept_enabled`
+/// already transparently intercepts equivalent outer harness tools in-GPU.
+/// Note: `TirSessionFsm` still accepts direct calls to these native TIR tools if emitted.
+pub(crate) fn is_redundant_tir_tool_schema(
+    tir_tool_name: &str,
+    intercept_enabled: bool,
+    client_tool_names: &std::collections::HashSet<String>,
+    dedup_enabled: bool,
+) -> bool {
+    if !dedup_enabled || !intercept_enabled {
+        return false;
+    }
+    let has_outer_fs =
+        client_tool_names.contains("read_file") && client_tool_names.contains("search_files");
+    match tir_tool_name {
+        "fs_inspect" | "ctx_grep" | "ctx_lines" | "ctx_info" => has_outer_fs,
+        "kb_recall" => client_tool_names.contains("hindsight_recall"),
+        _ => false,
+    }
+}
+
 struct TurnGuard<'a>(&'a std::sync::atomic::AtomicUsize);
 impl Drop for TurnGuard<'_> {
     fn drop(&mut self) {
@@ -712,10 +746,19 @@ impl Qwen4PeerRuntime {
                     tool_lines.push(line);
                 }
             }
+            let dedup_tir_schemas = qwen4_dedup_tir_schemas_enabled();
             // Inject Tier-0 specs when Tier-0 is active and either no outer tools were passed
             // OR kernel TIR mode is active (so `both`/`kernel`/`kernel_merge` expose native TIR tools alongside outer tools).
             if calc_enabled && (tools.is_empty() || kernel_enabled) {
                 for (name, schema) in qwen4_tier0_tool_schemas() {
+                    if is_redundant_tir_tool_schema(
+                        name,
+                        intercept_enabled,
+                        &client_tool_names,
+                        dedup_tir_schemas,
+                    ) {
+                        continue;
+                    }
                     if !client_tool_names.contains(*name) {
                         tool_lines.push((*schema).to_string());
                     }
@@ -729,6 +772,14 @@ impl Qwen4PeerRuntime {
                         continue;
                     }
                     if tir_opts.readonly_only && *is_mutating {
+                        continue;
+                    }
+                    if is_redundant_tir_tool_schema(
+                        name,
+                        intercept_enabled,
+                        &client_tool_names,
+                        dedup_tir_schemas,
+                    ) {
                         continue;
                     }
                     if !client_tool_names.contains(*name) {
@@ -2203,5 +2254,40 @@ mod logprob_tests {
         assert!(lp.logprob.is_finite());
         assert!(lp.logprob <= (0.05f64 + 1e-6).ln());
         assert!(lp.top_logprobs.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod qwen4_tir_dedup_tests {
+    use super::is_redundant_tir_tool_schema;
+    use std::collections::HashSet;
+
+    #[test]
+    fn redundant_tir_tool_schema_deduplication_works() {
+        let mut client = HashSet::new();
+        client.insert("read_file".to_string());
+        client.insert("search_files".to_string());
+        client.insert("hindsight_recall".to_string());
+
+        assert!(is_redundant_tir_tool_schema("fs_inspect", true, &client, true));
+        assert!(is_redundant_tir_tool_schema("kb_recall", true, &client, true));
+        assert!(is_redundant_tir_tool_schema("ctx_grep", true, &client, true));
+        assert!(is_redundant_tir_tool_schema("ctx_lines", true, &client, true));
+        assert!(is_redundant_tir_tool_schema("ctx_info", true, &client, true));
+
+        // Unique TIR capabilities are NEVER deduplicated.
+        assert!(!is_redundant_tir_tool_schema("python_calc", true, &client, true));
+        assert!(!is_redundant_tir_tool_schema("sys_probe", true, &client, true));
+        assert!(!is_redundant_tir_tool_schema("sandbox_patch", true, &client, true));
+        assert!(!is_redundant_tir_tool_schema("sandbox_test", true, &client, true));
+
+        // When intercept is off or dedup is disabled, keep all TIR schemas.
+        assert!(!is_redundant_tir_tool_schema("fs_inspect", false, &client, true));
+        assert!(!is_redundant_tir_tool_schema("fs_inspect", true, &client, false));
+
+        // TIR-only callers with no outer tools keep every TIR schema.
+        let empty = HashSet::new();
+        assert!(!is_redundant_tir_tool_schema("fs_inspect", true, &empty, true));
+        assert!(!is_redundant_tir_tool_schema("kb_recall", true, &empty, true));
     }
 }

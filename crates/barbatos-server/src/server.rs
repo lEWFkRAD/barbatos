@@ -1596,6 +1596,17 @@ fn qwen4_default_temperature() -> f32 {
     })
 }
 
+fn qwen4_default_tool_temperature() -> f32 {
+    static DEF_TOOL_TEMP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *DEF_TOOL_TEMP.get_or_init(|| {
+        std::env::var("BARBATOS_QWEN4_TOOL_TEMP")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .unwrap_or(0.35)
+    })
+}
+
 fn qwen4_default_presence_penalty() -> f32 {
     static DEF_PP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *DEF_PP.get_or_init(|| {
@@ -1603,7 +1614,18 @@ fn qwen4_default_presence_penalty() -> f32 {
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|p| p.is_finite() && *p >= -2.0 && *p <= 2.0)
-            .unwrap_or(1.0)
+            .unwrap_or(0.5)
+    })
+}
+
+fn qwen4_default_tool_presence_penalty() -> f32 {
+    static DEF_TOOL_PP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *DEF_TOOL_PP.get_or_init(|| {
+        std::env::var("BARBATOS_QWEN4_TOOL_PRESENCE_PENALTY")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|p| p.is_finite() && *p >= -2.0 && *p <= 2.0)
+            .unwrap_or(0.15)
     })
 }
 
@@ -1932,12 +1954,21 @@ async fn chat_completions(
             let effort = turn_req.reasoning_effort.clone();
             let passes_override =
                 resolve_qwen4_passes_override(&model_lc, req.loop_passes, &headers);
-            let q_temp = req.temperature.unwrap_or_else(qwen4_default_temperature);
-            let q_presence = req.presence_penalty.unwrap_or_else(|| {
-                if q_temp > 0.0 {
-                    qwen4_default_presence_penalty()
+            let has_tools = !tools.is_empty();
+            let q_temp = req.temperature.unwrap_or_else(|| {
+                if has_tools {
+                    qwen4_default_tool_temperature()
                 } else {
+                    qwen4_default_temperature()
+                }
+            });
+            let q_presence = req.presence_penalty.unwrap_or_else(|| {
+                if q_temp <= 0.0 {
                     0.0
+                } else if has_tools {
+                    qwen4_default_tool_presence_penalty()
+                } else {
+                    qwen4_default_presence_penalty()
                 }
             });
             let q_freq = req.frequency_penalty.unwrap_or(0.0);
