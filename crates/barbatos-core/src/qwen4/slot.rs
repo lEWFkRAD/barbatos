@@ -661,6 +661,21 @@ impl Qwen4SlotStateGpu {
             return Ok(false);
         }
 
+        if self.prefix_snap.is_none() {
+            let needed = Self::snap_alloc_bytes(&ps.gdn_ssm, &ps.gdn_conv, &ps.ple_conv_hist);
+            let min_free = super::graphs::snap_alloc_min_free_bytes();
+            if !super::graphs::has_free_vram_for_alloc(needed, min_free) {
+                tracing::warn!(
+                    slot_uid = self.slot_uid,
+                    needed_mib = needed / (1024 * 1024),
+                    free_mib = super::graphs::cuda_free_vram_bytes().unwrap_or(0) / (1024 * 1024),
+                    min_free_mib = min_free / (1024 * 1024),
+                    "skipping sibling prefix_snap seed to preserve GPU VRAM reserve"
+                );
+                return Ok(false);
+            }
+        }
+
         self.pos = 0;
         self.prefix_tokens.clear();
         self.prefix_passes = 0;
@@ -736,7 +751,7 @@ impl Qwen4SlotStateGpu {
             }
         }
 
-        Self::save_snap_into(
+        let saved = Self::save_snap_into(
             &mut self.prefix_snap,
             sp,
             ps.ple_prev_tokens,
@@ -752,7 +767,29 @@ impl Qwen4SlotStateGpu {
         self.last_loop_fp = ps.loop_fp;
         self.eos_token_id = src.eos_token_id;
         stream.sync()?;
-        Ok(true)
+        Ok(saved)
+    }
+
+    /// Clears all cached CUDA Graphs owned by this slot to reclaim driver memory under VRAM pressure.
+    pub fn clear_cached_graphs(&mut self) -> usize {
+        let n = self.decode_graphs.len()
+            + self.sampled_decode_graphs.len()
+            + self.verify_graphs.len();
+        self.decode_graphs.clear();
+        self.sampled_decode_graphs.clear();
+        self.verify_graphs.clear();
+        n
+    }
+
+    fn snap_alloc_bytes(
+        gdn_ssm: &[DeviceBuf],
+        gdn_conv: &[DeviceBuf],
+        ple_conv_hist: &DeviceBuf,
+    ) -> u64 {
+        let ssm: u64 = gdn_ssm.iter().map(|b| b.bytes() as u64).sum();
+        let conv: u64 = gdn_conv.iter().map(|b| b.bytes() as u64).sum();
+        ssm.saturating_add(conv)
+            .saturating_add(ple_conv_hist.bytes() as u64)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -768,20 +805,48 @@ impl Qwen4SlotStateGpu {
         loop_fp: Qwen4LoopFingerprint,
         is_conv: bool,
         stream: &CudaStream,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if pos == 0 || (pos & 3) != 0 || tokens.len() != pos {
-            return Ok(());
+            return Ok(false);
         }
         if target.is_none() {
-            let mut dst_ssm = Vec::with_capacity(gdn_ssm.len());
-            let mut dst_conv = Vec::with_capacity(gdn_conv.len());
-            for b in gdn_ssm {
-                dst_ssm.push(DeviceBuf::alloc(b.bytes())?);
+            let needed = Self::snap_alloc_bytes(gdn_ssm, gdn_conv, ple_conv_hist);
+            let min_free = super::graphs::snap_alloc_min_free_bytes();
+            if !super::graphs::has_free_vram_for_alloc(needed, min_free) {
+                tracing::warn!(
+                    is_conv,
+                    needed_mib = needed / (1024 * 1024),
+                    free_mib = super::graphs::cuda_free_vram_bytes().unwrap_or(0) / (1024 * 1024),
+                    min_free_mib = min_free / (1024 * 1024),
+                    "skipping optional recurrent snapshot allocation to preserve GPU VRAM reserve"
+                );
+                return Ok(false);
             }
-            for b in gdn_conv {
-                dst_conv.push(DeviceBuf::alloc(b.bytes())?);
-            }
-            let dst_ple = DeviceBuf::alloc(ple_conv_hist.bytes())?;
+            let alloc_res: barbatos_cuda_sys::Result<(Vec<DeviceBuf>, Vec<DeviceBuf>, DeviceBuf)> =
+                (|| {
+                    let mut dst_ssm = Vec::with_capacity(gdn_ssm.len());
+                    let mut dst_conv = Vec::with_capacity(gdn_conv.len());
+                    for b in gdn_ssm {
+                        dst_ssm.push(DeviceBuf::alloc(b.bytes())?);
+                    }
+                    for b in gdn_conv {
+                        dst_conv.push(DeviceBuf::alloc(b.bytes())?);
+                    }
+                    let dst_ple = DeviceBuf::alloc(ple_conv_hist.bytes())?;
+                    Ok((dst_ssm, dst_conv, dst_ple))
+                })();
+            let (dst_ssm, dst_conv, dst_ple) = match alloc_res {
+                Ok(bufs) => bufs,
+                Err(e) => {
+                    tracing::warn!(
+                        is_conv,
+                        needed_mib = needed / (1024 * 1024),
+                        error = %e,
+                        "skipping optional recurrent snapshot allocation after GPU allocation failure"
+                    );
+                    return Ok(false);
+                }
+            };
             *target = Some(Qwen4RecurrentSnap {
                 tokens: Vec::new(),
                 pos: 0,
@@ -825,7 +890,7 @@ impl Qwen4SlotStateGpu {
                 df2.save_prefix_snap(pos, stream)?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn resolved_restore_loop_fp(&self, passes: usize) -> Qwen4LoopFingerprint {
@@ -854,7 +919,7 @@ impl Qwen4SlotStateGpu {
         loop_fp: Qwen4LoopFingerprint,
         stream: &CudaStream,
     ) -> Result<()> {
-        Self::save_snap_into(
+        let _ = Self::save_snap_into(
             &mut self.prefix_snap,
             self.pos,
             self.ple_prev_tokens,
@@ -866,7 +931,8 @@ impl Qwen4SlotStateGpu {
             loop_fp,
             false,
             stream,
-        )
+        )?;
+        Ok(())
     }
 
     /// Snapshot current GDN + PLE recurrent state at `self.pos` into the rolling multi-turn
@@ -889,7 +955,7 @@ impl Qwen4SlotStateGpu {
         loop_fp: Qwen4LoopFingerprint,
         stream: &CudaStream,
     ) -> Result<()> {
-        Self::save_snap_into(
+        let _ = Self::save_snap_into(
             &mut self.conv_snap,
             self.pos,
             self.ple_prev_tokens,
@@ -901,7 +967,8 @@ impl Qwen4SlotStateGpu {
             loop_fp,
             true,
             stream,
-        )
+        )?;
+        Ok(())
     }
 
     /// Restore recurrent state from the longest matching 4-aligned snapshot (`conv_snap` or `prefix_snap`)

@@ -602,12 +602,41 @@ impl Qwen4Dflash2SlotState {
             return Ok(());
         }
         if target.is_none() {
-            let mut ks = Vec::with_capacity(k_ring.len());
-            let mut vs = Vec::with_capacity(v_ring.len());
-            for (k, v) in k_ring.iter().zip(v_ring.iter()) {
-                ks.push(DeviceBuf::alloc(k.bytes())?);
-                vs.push(DeviceBuf::alloc(v.bytes())?);
+            let needed: u64 = k_ring
+                .iter()
+                .chain(v_ring.iter())
+                .map(|b| b.bytes() as u64)
+                .sum();
+            let min_free = crate::qwen4::graphs::snap_alloc_min_free_bytes();
+            if !crate::qwen4::graphs::has_free_vram_for_alloc(needed, min_free) {
+                tracing::warn!(
+                    needed_mib = needed / (1024 * 1024),
+                    free_mib = crate::qwen4::graphs::cuda_free_vram_bytes().unwrap_or(0) / (1024 * 1024),
+                    min_free_mib = min_free / (1024 * 1024),
+                    "skipping optional DFlash2 ring snapshot allocation to preserve GPU VRAM reserve"
+                );
+                return Ok(());
             }
+            let alloc_res: barbatos_cuda_sys::Result<(Vec<DeviceBuf>, Vec<DeviceBuf>)> = (|| {
+                let mut ks = Vec::with_capacity(k_ring.len());
+                let mut vs = Vec::with_capacity(v_ring.len());
+                for (k, v) in k_ring.iter().zip(v_ring.iter()) {
+                    ks.push(DeviceBuf::alloc(k.bytes())?);
+                    vs.push(DeviceBuf::alloc(v.bytes())?);
+                }
+                Ok((ks, vs))
+            })();
+            let (ks, vs) = match alloc_res {
+                Ok(bufs) => bufs,
+                Err(e) => {
+                    tracing::warn!(
+                        needed_mib = needed / (1024 * 1024),
+                        error = %e,
+                        "skipping optional DFlash2 ring snapshot allocation after GPU allocation failure"
+                    );
+                    return Ok(());
+                }
+            };
             *target = Some(Qdf2RingSnap {
                 k_ring: ks,
                 v_ring: vs,
@@ -765,7 +794,17 @@ pub struct Qwen4Dflash2Runtime {
     pub total_accepted_tokens: u64,
 }
 
+const QDF2_MAX_DRAFT_GRAPH_CACHE: usize = 24;
+const QDF2_MAX_BATCH_DRAFT_GRAPH_CACHE: usize = 16;
+
 impl Qwen4Dflash2Runtime {
+    /// Clears cached DFlash2 single-slot and batched CUDA Graphs to reclaim driver memory.
+    pub fn clear_cached_graphs(&mut self) -> usize {
+        let n = self.draft_graphs.len() + self.draft_many_graphs.len();
+        self.draft_graphs.clear();
+        self.draft_many_graphs.clear();
+        n
+    }
     pub fn new(weights: Qwen4Dflash2Weights) -> Result<Self> {
         let n_ff = weights.cfg.intermediate_size;
         let n_vocab = weights.cfg.vocab_size;
@@ -1731,21 +1770,63 @@ impl Qwen4Dflash2Runtime {
                 .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(false)
         });
-        if disable_graph {
+        let mut ran_via_graph = false;
+        if !disable_graph {
+            if let Some(graph) = self.draft_graphs.get(&gkey) {
+                graph.launch(stream)?;
+                self.graph_replays += 1;
+                ran_via_graph = true;
+            } else {
+                let min_free = crate::qwen4::graphs::graph_capture_min_free_bytes();
+                let mut can_capture = crate::qwen4::graphs::has_free_vram_bytes(min_free);
+                if !can_capture {
+                    let evicted = self.clear_cached_graphs();
+                    can_capture = crate::qwen4::graphs::has_free_vram_bytes(min_free);
+                    if !can_capture {
+                        tracing::warn!(
+                            slot_uid = df2_slot.slot_uid,
+                            n_drafts,
+                            evicted,
+                            free_mib = crate::qwen4::graphs::cuda_free_vram_bytes().unwrap_or(0) / (1024 * 1024),
+                            min_free_mib = min_free / (1024 * 1024),
+                            "skipping DFlash2 draft CUDA graph capture due to low free VRAM; running eager"
+                        );
+                    }
+                }
+                if can_capture {
+                    stream.sync()?;
+                    CudaGraphExec::begin_capture(stream)?;
+                    let res = self.launch_draft_kernels(df2_slot, n_drafts, target_weights, stream);
+                    let graph = CudaGraphExec::end_capture(stream);
+                    res?;
+                    match graph {
+                        Ok(graph) => {
+                            crate::qwen4::graphs::evict_one_prefer_pred(
+                                &mut self.draft_graphs,
+                                QDF2_MAX_DRAFT_GRAPH_CACHE,
+                                |k| k.2 != QDF2_MAX_DRAFTS,
+                            );
+                            graph.launch(stream)?;
+                            self.draft_graphs.insert(gkey, graph);
+                            self.graph_captures += 1;
+                            ran_via_graph = true;
+                        }
+                        Err(e) => {
+                            let evicted = self.clear_cached_graphs();
+                            tracing::warn!(
+                                slot_uid = df2_slot.slot_uid,
+                                n_drafts,
+                                evicted,
+                                error = %e,
+                                "DFlash2 draft CUDA graph instantiate failed; evicted graphs and falling back to eager"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !ran_via_graph {
             self.launch_draft_kernels(df2_slot, n_drafts, target_weights, stream)?;
-        } else if let Some(graph) = self.draft_graphs.get(&gkey) {
-            graph.launch(stream)?;
-            self.graph_replays += 1;
-        } else {
-            stream.sync()?;
-            CudaGraphExec::begin_capture(stream)?;
-            let res = self.launch_draft_kernels(df2_slot, n_drafts, target_weights, stream);
-            let graph = CudaGraphExec::end_capture(stream);
-            res?;
-            let graph = graph?;
-            graph.launch(stream)?;
-            self.draft_graphs.insert(gkey, graph);
-            self.graph_captures += 1;
         }
 
         let nbytes = n_drafts * 4;
@@ -1862,21 +1943,63 @@ impl Qwen4Dflash2Runtime {
                 .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(false)
         });
-        if disable_graph {
+        let mut ran_via_graph = false;
+        if !disable_graph {
+            if let Some(graph) = self.draft_many_graphs.get(&gkey) {
+                graph.launch(stream)?;
+                self.graph_replays += 1;
+                ran_via_graph = true;
+            } else {
+                let min_free = crate::qwen4::graphs::graph_capture_min_free_bytes();
+                let mut can_capture = crate::qwen4::graphs::has_free_vram_bytes(min_free);
+                if !can_capture {
+                    let evicted = self.clear_cached_graphs();
+                    can_capture = crate::qwen4::graphs::has_free_vram_bytes(min_free);
+                    if !can_capture {
+                        tracing::warn!(
+                            batch,
+                            n_drafts,
+                            evicted,
+                            free_mib = crate::qwen4::graphs::cuda_free_vram_bytes().unwrap_or(0) / (1024 * 1024),
+                            min_free_mib = min_free / (1024 * 1024),
+                            "skipping DFlash2 batched draft CUDA graph capture due to low free VRAM; running eager"
+                        );
+                    }
+                }
+                if can_capture {
+                    stream.sync()?;
+                    CudaGraphExec::begin_capture(stream)?;
+                    let res = self.launch_draft_kernels_batch(batch, n_drafts, target_weights, stream);
+                    let graph = CudaGraphExec::end_capture(stream);
+                    res?;
+                    match graph {
+                        Ok(graph) => {
+                            crate::qwen4::graphs::evict_one_prefer_pred(
+                                &mut self.draft_many_graphs,
+                                QDF2_MAX_BATCH_DRAFT_GRAPH_CACHE,
+                                |k| k.1 != QDF2_MAX_DRAFTS,
+                            );
+                            graph.launch(stream)?;
+                            self.draft_many_graphs.insert(gkey, graph);
+                            self.graph_captures += 1;
+                            ran_via_graph = true;
+                        }
+                        Err(e) => {
+                            let evicted = self.clear_cached_graphs();
+                            tracing::warn!(
+                                batch,
+                                n_drafts,
+                                evicted,
+                                error = %e,
+                                "DFlash2 batched draft CUDA graph instantiate failed; evicted graphs and falling back to eager"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !ran_via_graph {
             self.launch_draft_kernels_batch(batch, n_drafts, target_weights, stream)?;
-        } else if let Some(graph) = self.draft_many_graphs.get(&gkey) {
-            graph.launch(stream)?;
-            self.graph_replays += 1;
-        } else {
-            stream.sync()?;
-            CudaGraphExec::begin_capture(stream)?;
-            let res = self.launch_draft_kernels_batch(batch, n_drafts, target_weights, stream);
-            let graph = CudaGraphExec::end_capture(stream);
-            res?;
-            let graph = graph?;
-            graph.launch(stream)?;
-            self.draft_many_graphs.insert(gkey, graph);
-            self.graph_captures += 1;
         }
 
         let total_nd = batch * n_drafts;
