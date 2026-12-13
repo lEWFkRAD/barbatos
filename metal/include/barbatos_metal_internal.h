@@ -140,6 +140,7 @@ int32_t dispatch_kernel_indirect(
 int32_t stream_blit_copy(void* stream, const BufferSlice& dst, const BufferSlice& src, size_t bytes);
 int32_t stream_blit_fill(void* stream, const BufferSlice& dst, uint8_t value, size_t bytes);
 int32_t stream_sync_internal(void* stream);
+int32_t stream_sync_if_h2d_pending(void* stream, const void* ptr);
 
 #endif // __OBJC__
 
