@@ -94,6 +94,8 @@ pub struct Qwen4PeerRuntime {
     pub(super) batch_cv: std::sync::Condvar,
     pub(super) batch_steps: std::sync::atomic::AtomicU64,
     pub(super) batch_tokens: std::sync::atomic::AtomicU64,
+    pub(super) piggyback_steps: std::sync::atomic::AtomicU64,
+    pub(super) piggyback_prefill_tokens: std::sync::atomic::AtomicU64,
     /// Lock-free per-slot KV position hints updated on prefill/decode so live telemetry
     /// reports exact active lane occupancy without contending on busy slot mutexes.
     pub(super) slot_pos_hints: Vec<std::sync::atomic::AtomicUsize>,
@@ -333,10 +335,13 @@ impl Qwen4PeerRuntime {
             batch_q: std::sync::Mutex::new(Qwen4BatchQueue {
                 leader_active: false,
                 queue: std::collections::VecDeque::with_capacity(16),
+                prefill_queue: std::collections::VecDeque::with_capacity(8),
             }),
             batch_cv: std::sync::Condvar::new(),
             batch_steps: std::sync::atomic::AtomicU64::new(0),
             batch_tokens: std::sync::atomic::AtomicU64::new(0),
+            piggyback_steps: std::sync::atomic::AtomicU64::new(0),
+            piggyback_prefill_tokens: std::sync::atomic::AtomicU64::new(0),
             slot_pos_hints: (0..n_slots)
                 .map(|_| std::sync::atomic::AtomicUsize::new(0))
                 .collect(),

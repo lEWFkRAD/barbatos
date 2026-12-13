@@ -483,7 +483,25 @@ impl Qwen4PeerRuntime {
         } else {
             usize::MAX
         };
+        static PIGGYBACK_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let piggyback_enabled = !*PIGGYBACK_DISABLED.get_or_init(|| {
+            std::env::var("BARBATOS_QWEN4_DISABLE_PIGGYBACK")
+                .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(false)
+        });
+        static PIGGYBACK_CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let piggyback_chunk = *PIGGYBACK_CHUNK.get_or_init(|| {
+            std::env::var("BARBATOS_QWEN4_PIGGYBACK_CHUNK")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .map(|v| v.clamp(16, 512))
+                .unwrap_or(64)
+        });
         let exec_max_rows = self.exec.lock().max_exec_rows();
+        let max_b = self
+            .num_chat_lanes()
+            .clamp(1, crate::qwen4::QWEN4_MAX_BATCH_DECODE);
+        let max_piggy_rows = exec_max_rows.saturating_sub(max_b).max(16);
         let mut off = 0usize;
         while off < tokens.len() {
             if is_cancelled() {
@@ -494,17 +512,46 @@ impl Qwen4PeerRuntime {
                     .interactive_turns
                     .load(std::sync::atomic::Ordering::Acquire)
                     > 0;
-            let busy =
-                interactive_busy || self.active_turns.load(std::sync::atomic::Ordering::Relaxed) > 1;
-            let chunk_cap = if interactive_busy {
+            let dec_now = self
+                .decoding_turns
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let busy = interactive_busy
+                || self
+                    .active_turns
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    > 1;
+            let can_piggyback = piggyback_enabled
+                && dec_now > 0
+                && vision_cursor.is_none()
+                && overlay.is_none();
+            let chunk_cap = if can_piggyback {
+                let target_p = if interactive_busy {
+                    (piggyback_chunk / 2).max(16)
+                } else {
+                    piggyback_chunk
+                };
+                target_p.min(max_piggy_rows)
+            } else if interactive_busy {
                 256.min(exec_max_rows)
             } else if busy {
-                512.min(exec_max_rows)
+                256.min(exec_max_rows)
             } else {
                 exec_max_rows
             };
             let take = (tokens.len() - off).min(chunk_cap);
-            let need_df2 = off + take > df2_start;
+            // Skip throwaway DFlash2 tail taps when concurrency already exceeds `df2_max_batch`
+            // (since B > df2_max_batch disables DFlash2 anyway), allowing 100% piggybacking.
+            let need_df2 = (off + take > df2_start) && (dec_now < self.df2_max_batch);
+            if can_piggyback && !need_df2 {
+                self.submit_prefill_chunk(
+                    slot,
+                    &tokens[off..off + take],
+                    passes_override,
+                    is_background,
+                )?;
+                off += take;
+                continue;
+            }
             {
                 let mut exec = self.exec.lock();
                 let orig_passes = exec.loop_cfg.passes;
@@ -1022,8 +1069,13 @@ impl Qwen4PeerRuntime {
         } else {
             &prompt_ids
         };
-        let (parent_slot_idx, mut slot) =
-            self.pick_and_lock_slot(pick_prefix_ids, target_passes, forced_slot, is_background);
+        let (parent_slot_idx, mut slot) = self.pick_and_lock_slot(
+            pick_prefix_ids,
+            target_passes,
+            forced_slot,
+            is_background,
+            tir_opts.session_id.as_deref(),
+        );
         slot.is_background = is_background;
         slot.session_id = tir_opts.session_id.clone();
         slot.last_used_unix = std::time::SystemTime::now()
@@ -2127,6 +2179,10 @@ impl Qwen4PeerRuntime {
         }
         let elapsed = t_dec.elapsed().as_secs_f64().max(1e-6);
         let final_tps = ps.out_ids.len() as f64 / elapsed;
+        slot.last_used_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(slot.last_used_unix);
         {
             use std::sync::atomic::Ordering::Relaxed;
             self.total_completed_turns.fetch_add(1, Relaxed);
