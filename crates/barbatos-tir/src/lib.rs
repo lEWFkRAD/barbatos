@@ -955,6 +955,131 @@ normal_line=hello_world
     }
 
     #[test]
+    fn repeat_failure_streak_escalates_tombstone_on_identical_repeated_failures() {
+        let mut fsm = TirSessionFsm::new(TirSessionConfig::default());
+        let fail = |path: &str| PassOutcome {
+            tool_name: "fs_inspect".to_string(),
+            summary: format!("fs_inspect {path}"),
+            output: format!("ERROR: path not found: {path}"),
+            latency_ms: 1.0,
+            is_tier0: false,
+            is_error: true,
+        };
+        // Pass 1: first failure — plain tombstone, no escalation yet.
+        let act = fsm.record_pass(&[fail("/nope")], 64);
+        match act {
+            KvAction::Rollback { tombstone_block, .. } => {
+                assert!(tombstone_block.contains("Previous attempt"));
+                assert!(!tombstone_block.contains("REPEATED FAILURE"));
+            }
+            other => panic!("expected rollback #1, got {other:?}"),
+        }
+        assert_eq!(fsm.repeat_failure_streak(), 0);
+        // Pass 2: identical repeat — still plain (repeat streak 1 < limit 2).
+        let act = fsm.record_pass(&[fail("/nope")], 64);
+        match act {
+            KvAction::Rollback { tombstone_block, .. } => {
+                assert!(tombstone_block.contains("Previous attempt"));
+                assert!(!tombstone_block.contains("REPEATED FAILURE"));
+            }
+            other => panic!("expected rollback #2, got {other:?}"),
+        }
+        assert_eq!(fsm.repeat_failure_streak(), 1);
+        // Pass 3: third identical failure — escalated "do not retry" directive.
+        let act = fsm.record_pass(&[fail("/nope")], 64);
+        match act {
+            KvAction::Rollback { tombstone_block, .. } => {
+                assert!(tombstone_block.contains("REPEATED FAILURE (3 identical failures in a row)"));
+                assert!(tombstone_block.contains("Do not retry this exact call"));
+                assert!(tombstone_block.contains("ERROR: path not found: /nope"));
+            }
+            other => panic!("expected rollback #3, got {other:?}"),
+        }
+        assert_eq!(fsm.repeat_failure_streak(), 2);
+        // Pass 4: fourth identical failure — rollback #4 (budget not yet exhausted),
+        // still carrying the escalated directive.
+        let act = fsm.record_pass(&[fail("/nope")], 64);
+        match act {
+            KvAction::Rollback { tombstone_block, rollback_index, .. } => {
+                assert_eq!(rollback_index, 4);
+                assert!(tombstone_block.contains("REPEATED FAILURE (4 identical failures in a row)"));
+            }
+            other => panic!("expected rollback #4, got {other:?}"),
+        }
+        assert_eq!(fsm.repeat_failure_streak(), 3);
+        // Pass 5: rollback budget exhausted (max_rollbacks = 4) — no more rollbacks,
+        // but the repeat streak keeps counting the nonproductive repetition.
+        let act = fsm.record_pass(&[fail("/nope")], 64);
+        assert!(matches!(act, KvAction::None));
+        assert_eq!(fsm.repeat_failure_streak(), 4);
+    }
+
+    #[test]
+    fn productive_retry_and_legitimate_reads_reset_repeat_failure_streak() {
+        let mut fsm = TirSessionFsm::new(TirSessionConfig::default());
+        let fail = |tool: &str, output: &str| PassOutcome {
+            tool_name: tool.to_string(),
+            summary: tool.to_string(),
+            output: output.to_string(),
+            latency_ms: 1.0,
+            is_tier0: false,
+            is_error: true,
+        };
+        // Two identical failures build a repeat streak of 1.
+        fsm.record_pass(&[fail("fs_inspect", "ERROR: path not found: /nope")], 64);
+        fsm.record_pass(&[fail("fs_inspect", "ERROR: path not found: /nope")], 64);
+        assert_eq!(fsm.repeat_failure_streak(), 1);
+        // Productive retry: same tool, different arguments (different error text) resets it.
+        fsm.record_pass(&[fail("fs_inspect", "ERROR: path not found: /nope2")], 64);
+        assert_eq!(fsm.repeat_failure_streak(), 0);
+        // Productive retry: different tool failing resets it.
+        fsm.record_pass(&[fail("fs_inspect", "ERROR: path not found: /nope")], 64);
+        fsm.record_pass(&[fail("ctx_grep", "ERROR: unknown tool: ctx_grep")], 64);
+        assert_eq!(fsm.repeat_failure_streak(), 0);
+        // Legitimate read: a successful (empty-result) read resets the repeat streak and
+        // the failure streak, so the next identical failure starts over.
+        let ok_read = PassOutcome {
+            tool_name: "ctx_grep".to_string(),
+            summary: "ctx_grep (0 matches)".to_string(),
+            output: "(0 matches for 'foo' in context)".to_string(),
+            latency_ms: 1.0,
+            is_tier0: true,
+            is_error: false,
+        };
+        fsm.record_pass(&[fail("fs_inspect", "ERROR: path not found: /nope")], 64);
+        fsm.record_pass(&[ok_read], 64);
+        assert_eq!(fsm.repeat_failure_streak(), 0);
+        assert_eq!(fsm.failure_streak(), 0);
+        fsm.record_pass(&[fail("fs_inspect", "ERROR: path not found: /nope")], 64);
+        assert_eq!(fsm.repeat_failure_streak(), 0);
+        assert_eq!(fsm.failure_streak(), 1);
+    }
+
+    #[test]
+    fn repeated_permission_denials_count_toward_escalation() {
+        let mut fsm = TirSessionFsm::new(TirSessionConfig::default());
+        let denied = || PassOutcome {
+            tool_name: "sandbox_patch".to_string(),
+            summary: "sandbox_patch[RO](deny)".to_string(),
+            output: "POLICY_DENIED: mutating or non-read-only call".to_string(),
+            latency_ms: 1.0,
+            is_tier0: false,
+            is_error: true,
+        };
+        for _ in 0..3 {
+            fsm.record_pass(&[denied()], 64);
+        }
+        assert_eq!(fsm.repeat_failure_streak(), 2);
+        // The fourth identical denial produced an escalated rollback tombstone.
+        match fsm.record_pass(&[denied()], 64) {
+            KvAction::Rollback { tombstone_block, .. } => {
+                assert!(tombstone_block.contains("REPEATED FAILURE (4 identical failures in a row)"));
+            }
+            other => panic!("expected rollback #4, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn fsm_deep_turn_kv_fold_triggers_at_4_hops_and_1200_older_tokens() {
         let mut fsm = TirSessionFsm::new(TirSessionConfig {
             mode: TirMode::KernelMerge,
