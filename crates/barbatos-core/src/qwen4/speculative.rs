@@ -6,7 +6,10 @@ use barbatos_loader::ModelPack;
 
 use crate::qwen4_dflash2::{QDF2_BLOCK, QDF2_MAX_DRAFTS};
 
-use super::graphs::{qwen4_graphs_enabled, QWEN4_MAX_BATCH_GRAPH_CACHE};
+use super::graphs::{
+    cuda_free_vram_bytes, evict_one_prefer_pred, graph_capture_min_free_bytes, has_free_vram_bytes,
+    qwen4_graphs_enabled, QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE, QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE,
+};
 use super::sampling::{Qwen4SamplingParams, SampleTopKpParamsGpu};
 use super::scratch::compute_ple_row_ids;
 use super::slot::{QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, ACTIVE_QWEN4_LOOP_FP};
@@ -453,13 +456,74 @@ impl Qwen4Executor {
                 slot.slot_uid,
                 rows,
             );
+            let mut ran_via_graph = false;
             if let Some(graph) = slot.verify_graphs.get(&gkey) {
                 graph.launch(&self.stream)?;
                 slot.graph_replays += 1;
+                ran_via_graph = true;
             } else {
-                self.stream.sync()?;
-                CudaGraphExec::begin_capture(&self.stream)?;
-                let cap_res = self.forward_chunk_inner(
+                let min_free = graph_capture_min_free_bytes();
+                let mut can_capture = has_free_vram_bytes(min_free);
+                if !can_capture {
+                    let evicted =
+                        self.evict_executor_graphs_for_vram() + slot.clear_cached_graphs();
+                    can_capture = has_free_vram_bytes(min_free);
+                    if !can_capture {
+                        tracing::warn!(
+                            slot_uid = slot.slot_uid,
+                            rows,
+                            evicted,
+                            free_mib = cuda_free_vram_bytes().unwrap_or(0) / (1024 * 1024),
+                            min_free_mib = min_free / (1024 * 1024),
+                            "skipping speculative verify CUDA graph capture due to low free VRAM; running eager"
+                        );
+                    }
+                }
+                if can_capture {
+                    self.stream.sync()?;
+                    CudaGraphExec::begin_capture(&self.stream)?;
+                    let cap_res = self.forward_chunk_inner(
+                        Qwen4SlotTarget::Single(slot),
+                        &block,
+                        false,
+                        true,
+                        true,
+                        None,
+                        true,
+                        capture_df2_taps,
+                        overlay,
+                        None,
+                    );
+                    let graph = CudaGraphExec::end_capture(&self.stream);
+                    cap_res?;
+                    match graph {
+                        Ok(graph) => {
+                            evict_one_prefer_pred(
+                                &mut slot.verify_graphs,
+                                QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE,
+                                |k| k.2 != QDF2_BLOCK,
+                            );
+                            graph.launch(&self.stream)?;
+                            slot.verify_graphs.insert(gkey, graph);
+                            slot.graph_captures += 1;
+                            ran_via_graph = true;
+                        }
+                        Err(e) => {
+                            let evicted =
+                                self.evict_executor_graphs_for_vram() + slot.clear_cached_graphs();
+                            tracing::warn!(
+                                slot_uid = slot.slot_uid,
+                                rows,
+                                evicted,
+                                error = %e,
+                                "speculative verify CUDA graph instantiate failed; evicted graphs and falling back to eager"
+                            );
+                        }
+                    }
+                }
+            }
+            if !ran_via_graph {
+                self.forward_chunk_inner(
                     Qwen4SlotTarget::Single(slot),
                     &block,
                     false,
@@ -470,13 +534,7 @@ impl Qwen4Executor {
                     capture_df2_taps,
                     overlay,
                     None,
-                );
-                let graph = CudaGraphExec::end_capture(&self.stream);
-                cap_res?;
-                let graph = graph?;
-                graph.launch(&self.stream)?;
-                slot.verify_graphs.insert(gkey, graph);
-                slot.graph_captures += 1;
+                )?;
             }
             slot.pos += rows;
         } else {
@@ -926,39 +984,73 @@ impl Qwen4Executor {
             b_len,
         );
         let use_graph = qwen4_graphs_enabled();
+        let mut ran_via_graph = false;
         if use_graph {
-            let captured_now = !self.batch_spec_graphs.contains_key(&graph_key);
-            if captured_now {
-                self.stream.sync()?;
-                CudaGraphExec::begin_capture(&self.stream)?;
-                let cap_res = self.forward_chunk_inner(
-                    Qwen4SlotTarget::BatchSpec { slots, k_steps },
-                    &flat_tokens,
-                    false,
-                    true,
-                    true,
-                    None,
-                    true,
-                    true,
-                    overlay,
-                    None,
-                );
-                let exec = CudaGraphExec::end_capture(&self.stream);
-                cap_res?;
-                let exec = exec?;
-                if self.batch_spec_graphs.len() >= QWEN4_MAX_BATCH_GRAPH_CACHE {
-                    self.batch_spec_graphs.clear();
-                }
-                self.batch_spec_graphs.insert(graph_key, exec);
-                self.batch_graph_captures += 1;
-            } else {
+            if let Some(graph) = self.batch_spec_graphs.get(&graph_key) {
+                graph.launch(&self.stream)?;
                 self.batch_graph_replays += 1;
+                ran_via_graph = true;
+            } else {
+                let min_free = graph_capture_min_free_bytes();
+                let mut can_capture = has_free_vram_bytes(min_free);
+                if !can_capture {
+                    let evicted = self.evict_executor_graphs_for_vram();
+                    can_capture = has_free_vram_bytes(min_free);
+                    if !can_capture {
+                        tracing::warn!(
+                            b_len,
+                            k_steps,
+                            evicted,
+                            free_mib = cuda_free_vram_bytes().unwrap_or(0) / (1024 * 1024),
+                            min_free_mib = min_free / (1024 * 1024),
+                            "skipping batch spec verify CUDA graph capture due to low free VRAM; running eager"
+                        );
+                    }
+                }
+                if can_capture {
+                    self.stream.sync()?;
+                    CudaGraphExec::begin_capture(&self.stream)?;
+                    let cap_res = self.forward_chunk_inner(
+                        Qwen4SlotTarget::BatchSpec { slots, k_steps },
+                        &flat_tokens,
+                        false,
+                        true,
+                        true,
+                        None,
+                        true,
+                        true,
+                        overlay,
+                        None,
+                    );
+                    let exec = CudaGraphExec::end_capture(&self.stream);
+                    cap_res?;
+                    match exec {
+                        Ok(exec) => {
+                            evict_one_prefer_pred(
+                                &mut self.batch_spec_graphs,
+                                QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE,
+                                |k| k.1 != QWEN4_BATCH_SPEC_MAX_K,
+                            );
+                            exec.launch(&self.stream)?;
+                            self.batch_spec_graphs.insert(graph_key, exec);
+                            self.batch_graph_captures += 1;
+                            ran_via_graph = true;
+                        }
+                        Err(e) => {
+                            let evicted = self.evict_executor_graphs_for_vram();
+                            tracing::warn!(
+                                b_len,
+                                k_steps,
+                                evicted,
+                                error = %e,
+                                "batch spec verify CUDA graph instantiate failed; evicted graphs and falling back to eager"
+                            );
+                        }
+                    }
+                }
             }
-            self.batch_spec_graphs
-                .get(&graph_key)
-                .unwrap()
-                .launch(&self.stream)?;
-        } else {
+        }
+        if !ran_via_graph {
             self.forward_chunk_inner(
                 Qwen4SlotTarget::BatchSpec { slots, k_steps },
                 &flat_tokens,

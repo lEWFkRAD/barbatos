@@ -14,7 +14,111 @@ use super::slot::{
 use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod};
 use super::{Qwen4Executor, QWEN4_MAX_BATCH_DECODE, QWEN4_QSA_MAX_IDX_BLOCKS};
 
-pub(super) const QWEN4_MAX_BATCH_GRAPH_CACHE: usize = 64;
+pub(super) const QWEN4_MAX_BATCH_GRAPH_CACHE: usize = 24;
+pub(super) const QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE: usize = 16;
+pub(super) const QWEN4_MAX_SLOT_DECODE_GRAPH_CACHE: usize = 2;
+pub(super) const QWEN4_MAX_SLOT_SAMPLED_GRAPH_CACHE: usize = 2;
+pub(super) const QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE: usize = 2;
+
+/// Minimum free GPU VRAM preserved before instantiating a new CUDA Graph (384 MiB default).
+/// Override via `BARBATOS_QWEN4_GRAPH_MIN_FREE_MIB`.
+pub(crate) const QWEN4_GRAPH_CAPTURE_MIN_FREE_MIB_DEFAULT: u64 = 384;
+
+/// Minimum free GPU VRAM preserved before lazily allocating optional per-slot recurrent snapshots
+/// (`prefix_snap` / `conv_snap`, ~63 MiB each) so 24 slots cannot exhaust VRAM headroom (1024 MiB default).
+/// Override via `BARBATOS_QWEN4_SNAP_MIN_FREE_MIB`.
+pub(crate) const QWEN4_SNAP_ALLOC_MIN_FREE_MIB_DEFAULT: u64 = 1024;
+
+fn parse_mib_env(var: &str, default_mib: u64) -> u64 {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default_mib)
+        .saturating_mul(1024 * 1024)
+}
+
+#[inline]
+pub(crate) fn graph_capture_min_free_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        parse_mib_env(
+            "BARBATOS_QWEN4_GRAPH_MIN_FREE_MIB",
+            QWEN4_GRAPH_CAPTURE_MIN_FREE_MIB_DEFAULT,
+        )
+    })
+}
+
+#[inline]
+pub(crate) fn snap_alloc_min_free_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        parse_mib_env(
+            "BARBATOS_QWEN4_SNAP_MIN_FREE_MIB",
+            QWEN4_SNAP_ALLOC_MIN_FREE_MIB_DEFAULT,
+        )
+    })
+}
+
+#[inline]
+pub(crate) fn vram_allows_alloc(free_bytes: u64, alloc_bytes: u64, min_reserve_bytes: u64) -> bool {
+    free_bytes >= alloc_bytes.saturating_add(min_reserve_bytes)
+}
+
+#[inline]
+pub(crate) fn cuda_free_vram_bytes() -> Option<u64> {
+    barbatos_cuda_sys::mem_info(barbatos_cuda_sys::active_device_id())
+        .ok()
+        .map(|(free, _)| free)
+}
+
+#[inline]
+pub(crate) fn has_free_vram_bytes(min_free_bytes: u64) -> bool {
+    cuda_free_vram_bytes()
+        .map(|free| vram_allows_alloc(free, 0, min_free_bytes))
+        .unwrap_or(true)
+}
+
+#[inline]
+pub(crate) fn has_free_vram_for_alloc(alloc_bytes: u64, min_reserve_bytes: u64) -> bool {
+    cuda_free_vram_bytes()
+        .map(|free| vram_allows_alloc(free, alloc_bytes, min_reserve_bytes))
+        .unwrap_or(true)
+}
+
+/// Evicts entries from a bounded CUDA graph cache until `map.len() < max_entries`,
+/// preferring keys matching `prefer_evict` (e.g., rare tail step lengths) so hot steady-state
+/// graphs remain resident.
+pub(crate) fn evict_one_prefer_pred<K, V, F>(
+    map: &mut std::collections::HashMap<K, V>,
+    max_entries: usize,
+    prefer_evict: F,
+) -> usize
+where
+    K: Eq + std::hash::Hash + Copy,
+    F: Fn(&K) -> bool,
+{
+    if max_entries == 0 {
+        let n = map.len();
+        map.clear();
+        return n;
+    }
+    let mut evicted = 0usize;
+    while map.len() >= max_entries {
+        let victim = map
+            .keys()
+            .find(|k| prefer_evict(k))
+            .copied()
+            .or_else(|| map.keys().next().copied());
+        match victim {
+            Some(k) => {
+                map.remove(&k);
+                evicted += 1;
+            }
+            None => break,
+        }
+    }
+    evicted
+}
 
 /// Consistent check for `BARBATOS_QWEN4_DISABLE_GRAPH` / `BARBATOS_QWEN4_PROFILE=1`
 /// (treats `"0"` and `"false"` as graphs ENABLED across every Qwen4 graph cache).
@@ -54,6 +158,18 @@ pub struct Qwen4GraphConfigKey {
 }
 
 impl Qwen4Executor {
+    /// Clears executor-owned CUDA graph caches (`batch_graphs`, `batch_spec_graphs`, and DFlash2
+    /// draft graphs) to reclaim CUDA driver memory under VRAM pressure.
+    pub(super) fn evict_executor_graphs_for_vram(&mut self) -> usize {
+        let mut evicted = self.batch_graphs.len() + self.batch_spec_graphs.len();
+        self.batch_graphs.clear();
+        self.batch_spec_graphs.clear();
+        if let Some(ref mut df2) = self.dflash2 {
+            evicted += df2.clear_cached_graphs();
+        }
+        evicted
+    }
+
     pub(super) fn graph_config_key(&self, do_df2: bool) -> Qwen4GraphConfigKey {
         self.graph_config_key_with_overlay(do_df2, None)
     }
@@ -188,13 +304,74 @@ impl Qwen4Executor {
         *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
         slot.last_loop_fp = cur_fp;
         let gkey = (self.graph_config_key(false), slot.slot_uid, k);
-        if let Some(graph) = slot.decode_graphs.get(&gkey) {
-            graph.launch(&self.stream)?;
-            slot.graph_replays += 1;
-        } else {
-            self.stream.sync()?;
-            CudaGraphExec::begin_capture(&self.stream)?;
-            let cap_res = self.forward_chunk_inner(
+        let mut ran_via_graph = false;
+        if qwen4_graphs_enabled() {
+            if let Some(graph) = slot.decode_graphs.get(&gkey) {
+                graph.launch(&self.stream)?;
+                slot.graph_replays += 1;
+                ran_via_graph = true;
+            } else {
+                let min_free = graph_capture_min_free_bytes();
+                let mut can_capture = has_free_vram_bytes(min_free);
+                if !can_capture {
+                    let evicted =
+                        self.evict_executor_graphs_for_vram() + slot.clear_cached_graphs();
+                    can_capture = has_free_vram_bytes(min_free);
+                    if !can_capture {
+                        tracing::warn!(
+                            slot_uid = slot.slot_uid,
+                            evicted,
+                            free_mib = cuda_free_vram_bytes().unwrap_or(0) / (1024 * 1024),
+                            min_free_mib = min_free / (1024 * 1024),
+                            "skipping topk decode CUDA graph capture due to low free VRAM; running eager"
+                        );
+                    }
+                }
+                if can_capture {
+                    self.stream.sync()?;
+                    CudaGraphExec::begin_capture(&self.stream)?;
+                    let cap_res = self.forward_chunk_inner(
+                        Qwen4SlotTarget::Single(slot),
+                        &[token_id],
+                        true,
+                        true,
+                        true,
+                        Some(k),
+                        false,
+                        false,
+                        None,
+                        None,
+                    );
+                    let graph = CudaGraphExec::end_capture(&self.stream);
+                    cap_res?;
+                    match graph {
+                        Ok(graph) => {
+                            evict_one_prefer_pred(
+                                &mut slot.decode_graphs,
+                                QWEN4_MAX_SLOT_DECODE_GRAPH_CACHE,
+                                |_| false,
+                            );
+                            graph.launch(&self.stream)?;
+                            slot.decode_graphs.insert(gkey, graph);
+                            slot.graph_captures += 1;
+                            ran_via_graph = true;
+                        }
+                        Err(e) => {
+                            let evicted =
+                                self.evict_executor_graphs_for_vram() + slot.clear_cached_graphs();
+                            tracing::warn!(
+                                slot_uid = slot.slot_uid,
+                                evicted,
+                                error = %e,
+                                "topk decode CUDA graph instantiate failed; evicted graphs and falling back to eager"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !ran_via_graph {
+            self.forward_chunk_inner(
                 Qwen4SlotTarget::Single(slot),
                 &[token_id],
                 true,
@@ -205,13 +382,7 @@ impl Qwen4Executor {
                 false,
                 None,
                 None,
-            );
-            let graph = CudaGraphExec::end_capture(&self.stream);
-            cap_res?;
-            let graph = graph?;
-            graph.launch(&self.stream)?;
-            slot.decode_graphs.insert(gkey, graph);
-            slot.graph_captures += 1;
+            )?;
         }
         slot.pos += 1;
 
@@ -360,59 +531,99 @@ impl Qwen4Executor {
         );
         let n_vocab = self.weights.geometry.n_vocab as i32;
 
+        let mut ran_via_graph = false;
         if qwen4_graphs_enabled() {
             if let Some(graph) = slot.sampled_decode_graphs.get(&gkey) {
                 graph.launch(&self.stream)?;
                 slot.graph_replays += 1;
+                ran_via_graph = true;
             } else {
-                self.stream.sync()?;
-                let st = self.stream.raw();
-                CudaGraphExec::begin_capture(&self.stream)?;
-                let cap_res = self
-                    .forward_chunk_inner(
-                        Qwen4SlotTarget::Single(slot),
-                        &[token_id],
-                        true,
-                        true,
-                        true,
-                        None,
-                        false,
-                        do_df2,
-                        overlay,
-                        None,
-                    )
-                    .and_then(|()| {
-                        check(unsafe {
-                            ffi::barbatos_apply_penalties_f32(
-                                self.scratch.logits.as_mut_ptr() as *mut f32,
-                                1,
-                                n_vocab,
-                                self.scratch.pen_descs_dev.as_ptr(),
-                                self.scratch.pen_ids_dev.as_ptr() as *const i32,
-                                self.scratch.pen_counts_dev.as_ptr() as *const u16,
-                                st,
-                            )
-                        })?;
-                        check(unsafe {
-                            ffi::barbatos_sample_topkp_f32(
-                                self.scratch.logits.as_ptr() as *const f32,
-                                self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
-                                1,
-                                n_vocab,
-                                self.scratch.sample_params_dev.as_ptr(),
-                                st,
-                            )
-                        })?;
-                        Ok(())
-                    });
-                let exec = CudaGraphExec::end_capture(&self.stream);
-                cap_res?;
-                let exec = exec?;
-                exec.launch(&self.stream)?;
-                slot.sampled_decode_graphs.insert(gkey, exec);
-                slot.graph_captures += 1;
+                let min_free = graph_capture_min_free_bytes();
+                let mut can_capture = has_free_vram_bytes(min_free);
+                if !can_capture {
+                    let evicted =
+                        self.evict_executor_graphs_for_vram() + slot.clear_cached_graphs();
+                    can_capture = has_free_vram_bytes(min_free);
+                    if !can_capture {
+                        tracing::warn!(
+                            slot_uid = slot.slot_uid,
+                            evicted,
+                            free_mib = cuda_free_vram_bytes().unwrap_or(0) / (1024 * 1024),
+                            min_free_mib = min_free / (1024 * 1024),
+                            "skipping sampled decode CUDA graph capture due to low free VRAM; running eager"
+                        );
+                    }
+                }
+                if can_capture {
+                    self.stream.sync()?;
+                    let st = self.stream.raw();
+                    CudaGraphExec::begin_capture(&self.stream)?;
+                    let cap_res = self
+                        .forward_chunk_inner(
+                            Qwen4SlotTarget::Single(slot),
+                            &[token_id],
+                            true,
+                            true,
+                            true,
+                            None,
+                            false,
+                            do_df2,
+                            overlay,
+                            None,
+                        )
+                        .and_then(|()| {
+                            check(unsafe {
+                                ffi::barbatos_apply_penalties_f32(
+                                    self.scratch.logits.as_mut_ptr() as *mut f32,
+                                    1,
+                                    n_vocab,
+                                    self.scratch.pen_descs_dev.as_ptr(),
+                                    self.scratch.pen_ids_dev.as_ptr() as *const i32,
+                                    self.scratch.pen_counts_dev.as_ptr() as *const u16,
+                                    st,
+                                )
+                            })?;
+                            check(unsafe {
+                                ffi::barbatos_sample_topkp_f32(
+                                    self.scratch.logits.as_ptr() as *const f32,
+                                    self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
+                                    1,
+                                    n_vocab,
+                                    self.scratch.sample_params_dev.as_ptr(),
+                                    st,
+                                )
+                            })?;
+                            Ok(())
+                        });
+                    let exec = CudaGraphExec::end_capture(&self.stream);
+                    cap_res?;
+                    match exec {
+                        Ok(exec) => {
+                            evict_one_prefer_pred(
+                                &mut slot.sampled_decode_graphs,
+                                QWEN4_MAX_SLOT_SAMPLED_GRAPH_CACHE,
+                                |_| false,
+                            );
+                            exec.launch(&self.stream)?;
+                            slot.sampled_decode_graphs.insert(gkey, exec);
+                            slot.graph_captures += 1;
+                            ran_via_graph = true;
+                        }
+                        Err(e) => {
+                            let evicted =
+                                self.evict_executor_graphs_for_vram() + slot.clear_cached_graphs();
+                            tracing::warn!(
+                                slot_uid = slot.slot_uid,
+                                evicted,
+                                error = %e,
+                                "sampled decode CUDA graph instantiate failed; evicted graphs and falling back to eager"
+                            );
+                        }
+                    }
+                }
             }
-        } else {
+        }
+        if !ran_via_graph {
             let st = self.stream.raw();
             self.forward_chunk_inner(
                 Qwen4SlotTarget::Single(slot),
@@ -768,64 +979,98 @@ impl Qwen4Executor {
         );
         let use_graph = qwen4_graphs_enabled();
 
+        let mut ran_via_graph = false;
         if use_graph {
-            let captured_now = !self.batch_graphs.contains_key(&graph_key);
-            if captured_now {
-                self.stream.sync()?;
-                let n_vocab = self.weights.geometry.n_vocab as i32;
-                let st = self.stream.raw();
-                CudaGraphExec::begin_capture(&self.stream)?;
-                let cap_res = self
-                    .forward_chunk_inner(
-                        Qwen4SlotTarget::Batch(slots),
-                        tokens,
-                        true,
-                        true,
-                        true,
-                        None,
-                        false,
-                        do_df2,
-                        overlay,
-                        None,
-                    )
-                    .and_then(|()| {
-                        check(unsafe {
-                            ffi::barbatos_apply_penalties_f32(
-                                self.scratch.batch_logits.as_mut_ptr() as *mut f32,
-                                b_len as i32,
-                                n_vocab,
-                                self.scratch.pen_descs_dev.as_ptr(),
-                                self.scratch.pen_ids_dev.as_ptr() as *const i32,
-                                self.scratch.pen_counts_dev.as_ptr() as *const u16,
-                                st,
-                            )
-                        })?;
-                        check(unsafe {
-                            ffi::barbatos_sample_topkp_f32(
-                                self.scratch.batch_logits.as_ptr() as *const f32,
-                                self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
-                                b_len as i32,
-                                n_vocab,
-                                self.scratch.sample_params_dev.as_ptr(),
-                                st,
-                            )
-                        })?;
-                        Ok(())
-                    });
-                let exec = CudaGraphExec::end_capture(&self.stream);
-                cap_res?;
-                let exec = exec?;
-                if self.batch_graphs.len() >= QWEN4_MAX_BATCH_GRAPH_CACHE {
-                    self.batch_graphs.clear();
-                }
-                self.batch_graphs.insert(graph_key.clone(), exec);
-                self.batch_graph_captures += 1;
-            } else {
+            if let Some(graph) = self.batch_graphs.get(&graph_key) {
+                graph.launch(&self.stream)?;
                 self.batch_graph_replays += 1;
+                ran_via_graph = true;
+            } else {
+                let min_free = graph_capture_min_free_bytes();
+                let mut can_capture = has_free_vram_bytes(min_free);
+                if !can_capture {
+                    let evicted = self.evict_executor_graphs_for_vram();
+                    can_capture = has_free_vram_bytes(min_free);
+                    if !can_capture {
+                        tracing::warn!(
+                            b_len,
+                            evicted,
+                            free_mib = cuda_free_vram_bytes().unwrap_or(0) / (1024 * 1024),
+                            min_free_mib = min_free / (1024 * 1024),
+                            "skipping batch decode CUDA graph capture due to low free VRAM; running eager"
+                        );
+                    }
+                }
+                if can_capture {
+                    self.stream.sync()?;
+                    let n_vocab = self.weights.geometry.n_vocab as i32;
+                    let st = self.stream.raw();
+                    CudaGraphExec::begin_capture(&self.stream)?;
+                    let cap_res = self
+                        .forward_chunk_inner(
+                            Qwen4SlotTarget::Batch(slots),
+                            tokens,
+                            true,
+                            true,
+                            true,
+                            None,
+                            false,
+                            do_df2,
+                            overlay,
+                            None,
+                        )
+                        .and_then(|()| {
+                            check(unsafe {
+                                ffi::barbatos_apply_penalties_f32(
+                                    self.scratch.batch_logits.as_mut_ptr() as *mut f32,
+                                    b_len as i32,
+                                    n_vocab,
+                                    self.scratch.pen_descs_dev.as_ptr(),
+                                    self.scratch.pen_ids_dev.as_ptr() as *const i32,
+                                    self.scratch.pen_counts_dev.as_ptr() as *const u16,
+                                    st,
+                                )
+                            })?;
+                            check(unsafe {
+                                ffi::barbatos_sample_topkp_f32(
+                                    self.scratch.batch_logits.as_ptr() as *const f32,
+                                    self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
+                                    b_len as i32,
+                                    n_vocab,
+                                    self.scratch.sample_params_dev.as_ptr(),
+                                    st,
+                                )
+                            })?;
+                            Ok(())
+                        });
+                    let exec = CudaGraphExec::end_capture(&self.stream);
+                    cap_res?;
+                    match exec {
+                        Ok(exec) => {
+                            evict_one_prefer_pred(
+                                &mut self.batch_graphs,
+                                QWEN4_MAX_BATCH_GRAPH_CACHE,
+                                |_| false,
+                            );
+                            exec.launch(&self.stream)?;
+                            self.batch_graphs.insert(graph_key, exec);
+                            self.batch_graph_captures += 1;
+                            ran_via_graph = true;
+                        }
+                        Err(e) => {
+                            let evicted = self.evict_executor_graphs_for_vram();
+                            tracing::warn!(
+                                b_len,
+                                evicted,
+                                error = %e,
+                                "batch decode CUDA graph instantiate failed; evicted graphs and falling back to eager"
+                            );
+                        }
+                    }
+                }
             }
-            let graph = self.batch_graphs.get(&graph_key).unwrap();
-            graph.launch(&self.stream)?;
-        } else {
+        }
+        if !ran_via_graph {
             let t_stage_ms = t_batch_start.elapsed().as_secs_f64() * 1000.0;
             self.forward_chunk_inner(
                 Qwen4SlotTarget::Batch(slots),
@@ -922,5 +1167,41 @@ impl Qwen4Executor {
             }
         }
         Ok(out_ids.into_iter().map(|x| x.max(0) as u32).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn vram_allows_alloc_respects_reserve_and_saturation() {
+        let mib = 1024 * 1024;
+        assert!(vram_allows_alloc(1024 * mib, 0, 384 * mib));
+        assert!(vram_allows_alloc(384 * mib, 0, 384 * mib));
+        assert!(!vram_allows_alloc(384 * mib - 1, 0, 384 * mib));
+        assert!(vram_allows_alloc(1100 * mib, 64 * mib, 1024 * mib));
+        assert!(!vram_allows_alloc(1080 * mib, 64 * mib, 1024 * mib));
+        assert!(!vram_allows_alloc(u64::MAX - 1, u64::MAX, 1));
+    }
+
+    #[test]
+    fn evict_one_prefer_pred_preserves_steady_state_entries() {
+        let mut cache: HashMap<(u64, usize), u32> = HashMap::new();
+        cache.insert((1, 8), 100);
+        cache.insert((1, 3), 200);
+        // Prefer evicting non-8 tail lengths before steady-state rows=8.
+        let evicted = evict_one_prefer_pred(&mut cache, 2, |k| k.1 != 8);
+        assert_eq!(evicted, 1);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key(&(1, 8)));
+        assert!(!cache.contains_key(&(1, 3)));
+
+        // When all remaining entries are steady-state, still enforces the cap.
+        cache.insert((2, 8), 300);
+        let evicted2 = evict_one_prefer_pred(&mut cache, 2, |k| k.1 != 8);
+        assert_eq!(evicted2, 1);
+        assert_eq!(cache.len(), 1);
     }
 }

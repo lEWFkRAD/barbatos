@@ -247,10 +247,18 @@ pub fn init_device(device_id: i32) -> Result<GpuInfo> {
         free_vram_bytes: raw.free_vram_bytes,
         name,
     };
+    ACTIVE_DEVICE_ID.store(info.device_id, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut guard) = CACHED_BACKEND_CAPS.write() {
         *guard = Some(info.caps());
     }
     Ok(info)
+}
+
+static ACTIVE_DEVICE_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Returns the device ID most recently initialized via [`init_device`] (defaults to `0`).
+pub fn active_device_id() -> i32 {
+    ACTIVE_DEVICE_ID.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn mem_info(device_id: i32) -> Result<(u64, u64)> {
