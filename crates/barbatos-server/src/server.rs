@@ -2053,8 +2053,21 @@ async fn chat_completions(
             let env_tir_enabled = std::env::var("BARBATOS_QWEN4_TIR")
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"))
                 .unwrap_or(true);
-            let parsed_response_format =
-                parse_response_format(req.response_format.as_ref()).ok().flatten();
+            // Wave C strict token-level grammar masking (`BARBATOS_QWEN4_GRAMMAR=1` or header
+            // `x-barbatos-grammar: strict`). Kept opt-in so high-concurrency background callers
+            // sending `response_format` (e.g. Hindsight extraction pools) stay on the full-speed
+            // CUDA-Graphed continuous-batching + DFlash2 path unless strict masking is requested.
+            let strict_grammar = std::env::var("BARBATOS_QWEN4_GRAMMAR").as_deref() == Ok("1")
+                || headers
+                    .get("x-barbatos-grammar")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.eq_ignore_ascii_case("strict") || v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+            let parsed_response_format = if strict_grammar {
+                parse_response_format(req.response_format.as_ref()).ok().flatten()
+            } else {
+                None
+            };
             let q_tir_opts = Qwen4TirOptions {
                 mode: turn_req.tir_mode,
                 tier1_authorized: turn_req.tier1_authorized,
