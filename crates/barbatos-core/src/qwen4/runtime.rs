@@ -417,6 +417,23 @@ impl Qwen4PeerRuntime {
             exec.spec_method.to_u8(),
             std::sync::atomic::Ordering::Relaxed,
         );
+        if std::env::var("BARBATOS_QWEN4_PREWARM_GRAPHS").as_deref() == Ok("1") {
+            let prewarm_b = self
+                .df2_max_batch
+                .min(self.slots.len())
+                .min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_B);
+            if prewarm_b >= 2 {
+                let mut guards: Vec<parking_lot::MutexGuard<'_, Qwen4SlotStateGpu>> = self
+                    .slots
+                    .iter()
+                    .take(prewarm_b)
+                    .map(|m| m.lock())
+                    .collect();
+                let mut refs: Vec<&mut Qwen4SlotStateGpu> =
+                    guards.iter_mut().map(|g| &mut **g).collect();
+                let _ = exec.prewarm_hot_cuda_graphs_refs(&mut refs);
+            }
+        }
         Ok(vram)
     }
 

@@ -1072,6 +1072,26 @@ int32_t barbatos_qwen4_gdn_conv_commit_batch_all_f32(
     void* stream
 );
 
+int32_t barbatos_qwen4_spec_accept_batch_i32(
+    const int32_t* flat_tokens,    // [batch * k_steps]
+    const int32_t* sample_out,     // [batch * k_steps]
+    int32_t* keep_lens,            // [batch]
+    int32_t batch,
+    int32_t k_steps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_ple_conv_commit_batch_f32(
+    const uint64_t* ple_ptrs,      // [batch]
+    const float* ple_conv_snaps,   // [batch, max_snaps, ple_step_elems]
+    const int32_t* keep_lens,      // [batch]
+    int32_t batch,
+    int32_t k_steps,
+    int32_t max_snaps,
+    int32_t ple_step_elems,
+    void* stream
+);
+
 int32_t barbatos_qwen4_qsa_prep_all_1row_f32(
     const float* q_proj,
     const float* k_proj,

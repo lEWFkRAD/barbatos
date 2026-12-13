@@ -202,6 +202,24 @@ extern "C" {
         conv_elems: i32,
         stream: *mut c_void,
     ) -> i32;
+    pub fn barbatos_qwen4_spec_accept_batch_i32(
+        flat_tokens: *const i32,
+        sample_out: *const i32,
+        keep_lens: *mut i32,
+        batch: i32,
+        k_steps: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_ple_conv_commit_batch_f32(
+        ple_ptrs: *const u64,
+        ple_conv_snaps: *const f32,
+        keep_lens: *const i32,
+        batch: i32,
+        k_steps: i32,
+        max_snaps: i32,
+        ple_step_elems: i32,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn barbatos_qwen4_qsa_prep_all_1row_f32(
         q_proj: *const f32,
         k_proj: *const f32,
