@@ -797,7 +797,41 @@ impl JsonGrammarState {
                     return false;
                 }
                 if b == b'\\' {
-                    // For strict schema keys / enums, reject unnecessary escapes if no allowed value contains '\\'.
+                    // For strict schema keys / enums, reject escapes unless an allowed candidate
+                    // actually starts with the current prefix + '\\' (prevents `\uXXXX` deadlock loops).
+                    let mut cand = buf.clone();
+                    cand.push(b);
+                    if purpose == StrPurpose::ObjectKey {
+                        if let Some(ContainerFrame::Object {
+                            schema: obj_schema,
+                            seen_keys,
+                            ..
+                        }) = self.stack.last()
+                        {
+                            if let SchemaKind::Object {
+                                properties,
+                                additional_properties,
+                                ..
+                            } = obj_schema.as_ref()
+                            {
+                                if !*additional_properties {
+                                    let ok = properties.iter().any(|(k, _)| {
+                                        !seen_keys.contains(k) && k.as_bytes().starts_with(&cand)
+                                    });
+                                    if !ok {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    } else if let SchemaKind::String {
+                        enum_values: Some(ref vals),
+                    } = schema.as_ref()
+                    {
+                        if !vals.iter().any(|v| v.as_bytes().starts_with(&cand)) {
+                            return false;
+                        }
+                    }
                     buf.push(b);
                     self.phase = AutomatonPhase::InString {
                         purpose,
@@ -1312,5 +1346,32 @@ mod tests {
         assert_eq!(s, r#"{"ok":true}"#);
         let parsed: Value = serde_json::from_str(&s).unwrap();
         assert_eq!(parsed["ok"], true);
+    }
+
+    #[test]
+    fn strict_schema_key_and_enum_reject_spurious_backslash_escapes() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "status": { "type": "string", "enum": ["ok", "warn", "fail"] },
+                "verified": { "type": "boolean" }
+            },
+            "required": ["status", "verified"],
+            "additionalProperties": false
+        });
+        let mut g = JsonGrammarState::from_spec(&ResponseFormatSpec::JsonSchema {
+            name: "s".into(),
+            schema,
+        })
+        .unwrap();
+        for &b in br#"{"verif"# {
+            assert!(g.step_byte(b));
+        }
+        // Backslash escape inside strict schema key must be rejected!
+        assert!(!g.step_byte(b'\\'));
+        for &b in br#"ied":true,"status":"ok"}"# {
+            assert!(g.step_byte(b));
+        }
+        assert!(g.is_complete());
     }
 }
