@@ -991,27 +991,19 @@ impl Qwen4SlotStateGpu {
         loop_fp: Qwen4LoopFingerprint,
         stream: &CudaStream,
     ) -> Result<Option<usize>> {
-        let matches = |opt: &Option<Qwen4RecurrentSnap>| -> usize {
-            match opt {
-                Some(snap)
-                    if snap.pos > 0
-                        && snap.passes == loop_fp.passes
-                        && snap.loop_fp == loop_fp
-                        && prompt_ids.len() > snap.pos
-                        && prompt_ids[..snap.pos] == snap.tokens[..] =>
-                {
-                    snap.pos
-                }
-                _ => 0,
-            }
-        };
-        let conv_hit = matches(&self.conv_snap);
-        let sys_hit = matches(&self.prefix_snap);
-        if conv_hit == 0 && sys_hit == 0 {
+        let conv_meta = self
+            .conv_snap
+            .as_ref()
+            .map(|s| (s.pos, s.passes, s.loop_fp, s.tokens.as_slice()));
+        let prefix_meta = self
+            .prefix_snap
+            .as_ref()
+            .map(|s| (s.pos, s.passes, s.loop_fp, s.tokens.as_slice()));
+        let Some((use_conv, chosen_pos)) =
+            select_recurrent_snap_hit(conv_meta, prefix_meta, prompt_ids, loop_fp)
+        else {
             return Ok(None);
-        }
-        let use_conv = conv_hit >= sys_hit;
-        let chosen_pos = if use_conv { conv_hit } else { sys_hit };
+        };
         // If we branch from `prefix_snap` (earlier than `conv_snap`), positions `>= sys_hit` will
         // be overwritten, so invalidate `conv_snap` immediately to preserve KV/recurrent consistency.
         if !use_conv {
@@ -1056,5 +1048,93 @@ impl Qwen4SlotStateGpu {
         self.last_loop_fp = restored_fp;
         self.spec.restore_snap(use_conv, chosen_pos, stream)?;
         Ok(Some(chosen_pos))
+    }
+}
+
+/// Pure prefix-snapshot selection helper shared by `try_restore_prefix_snap_with_fp`
+/// and offline boundary tests (MOD-288).
+///
+/// Returns `Some((use_conv, chosen_pos))` only when `prompt_ids` is a **strict**
+/// extension (`prompt_ids.len() > snap.pos`) with byte/token-identical prefix AND
+/// identical `passes` and full `Qwen4LoopFingerprint`.
+fn select_recurrent_snap_hit(
+    conv_snap: Option<(usize, usize, Qwen4LoopFingerprint, &[u32])>,
+    prefix_snap: Option<(usize, usize, Qwen4LoopFingerprint, &[u32])>,
+    prompt_ids: &[u32],
+    loop_fp: Qwen4LoopFingerprint,
+) -> Option<(bool, usize)> {
+    let matches = |opt: Option<(usize, usize, Qwen4LoopFingerprint, &[u32])>| -> usize {
+        match opt {
+            Some((pos, passes, fp, tokens))
+                if pos > 0
+                    && passes == loop_fp.passes
+                    && fp == loop_fp
+                    && prompt_ids.len() > pos
+                    && tokens.len() == pos
+                    && prompt_ids[..pos] == tokens[..] =>
+            {
+                pos
+            }
+            _ => 0,
+        }
+    };
+    let conv_hit = matches(conv_snap);
+    let sys_hit = matches(prefix_snap);
+    if conv_hit == 0 && sys_hit == 0 {
+        return None;
+    }
+    let use_conv = conv_hit >= sys_hit;
+    Some((use_conv, if use_conv { conv_hit } else { sys_hit }))
+}
+
+#[cfg(test)]
+mod bm_prefix_snap_tests {
+    use super::*;
+
+    fn fp(passes: usize, v4_uid: u64) -> Qwen4LoopFingerprint {
+        Qwen4LoopFingerprint {
+            loop_start: 0,
+            loop_end: 0,
+            passes,
+            alpha_bits: 0,
+            adaptive_blend: false,
+            v4_uid,
+        }
+    }
+
+    #[test]
+    fn bm_prefix_snap_requires_strict_prefix_exact_tokens_and_matching_fingerprint() {
+        let sys_toks = [10u32, 20, 30, 40];
+        let conv_toks = [10u32, 20, 30, 40, 50, 60, 70, 80];
+        let fp1 = fp(1, 0);
+        let fp_overlay = fp(1, 7);
+        let fp_passes2 = fp(2, 0);
+
+        let sys = Some((4, 1, fp1, sys_toks.as_slice()));
+        let conv = Some((8, 1, fp1, conv_toks.as_slice()));
+
+        // Warm continuation extending conv_snap chooses conv_snap (pos 8).
+        let warm = [10u32, 20, 30, 40, 50, 60, 70, 80, 90];
+        assert_eq!(select_recurrent_snap_hit(conv, sys, &warm, fp1), Some((true, 8)));
+
+        // Exact equal length (no suffix token to prefill) must NOT match conv_snap; falls back to sys (pos 4).
+        assert_eq!(select_recurrent_snap_hit(conv, sys, &conv_toks, fp1), Some((false, 4)));
+        assert_eq!(select_recurrent_snap_hit(None, sys, &sys_toks, fp1), None);
+
+        // Single-token edit inside system prefix (e.g., memory replacement / one space / delimiter)
+        // must force full cold recomputation (None).
+        let edited_sys = [10u32, 20, 999, 40, 50, 60, 70, 80, 90];
+        assert_eq!(select_recurrent_snap_hit(conv, sys, &edited_sys, fp1), None);
+        let edited_delim = [10u32, 20, 30, 41, 50];
+        assert_eq!(select_recurrent_snap_hit(conv, sys, &edited_delim, fp1), None);
+
+        // Branching after system prefix (e.g., fork / compaction / retry) hits prefix_snap (use_conv=false),
+        // signaling caller to invalidate stale conv_snap.
+        let branched = [10u32, 20, 30, 40, 99, 100];
+        assert_eq!(select_recurrent_snap_hit(conv, sys, &branched, fp1), Some((false, 4)));
+
+        // Overlay or loop-pass mismatch cannot spuriously match even with identical tokens.
+        assert_eq!(select_recurrent_snap_hit(conv, sys, &warm, fp_overlay), None);
+        assert_eq!(select_recurrent_snap_hit(conv, sys, &warm, fp_passes2), None);
     }
 }
