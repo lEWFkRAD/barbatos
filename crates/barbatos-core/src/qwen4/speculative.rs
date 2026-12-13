@@ -1122,11 +1122,16 @@ impl Qwen4Executor {
             let bsnap = self.batch_spec.as_mut().unwrap();
             let n_lin_active = n_lin_visits.min(bsnap.n_lin_alloc);
             unsafe {
-                bsnap.keep_lens_dev.copy_from_host_async(
-                    std::slice::from_raw_parts(keep_lens_h.as_ptr() as *const u8, b_len * 4),
-                    &self.stream,
-                )?;
+                let kl_p = std::slice::from_raw_parts_mut(
+                    bsnap.keep_lens_pinned.as_mut_ptr() as *mut i32,
+                    b_len,
+                );
+                kl_p.copy_from_slice(&keep_lens_h);
             }
+            bsnap.keep_lens_dev.copy_from_host_async(
+                &bsnap.keep_lens_pinned.as_slice()[..b_len * 4],
+                &self.stream,
+            )?;
             let conv_ptrs_all = self.scratch.batch_gdn_ptrs.as_ptr() as *const u64;
             let ssm_ptrs_all = unsafe { conv_ptrs_all.add(n_lin_visits * b_len) };
             check(unsafe {
@@ -1186,14 +1191,19 @@ impl Qwen4Executor {
             }
         }
 
-        // 7. Commit each lane's `keep_len` verified target taps into its DFlash2 5-layer KV ring!
+        // 7. Commit ALL lanes' `keep_len` verified target taps into their DFlash2 5-layer KV rings
+        //    in ONE batched 6-launch pass (reads fc & 5x wk/wv ONCE instead of B×!).
         {
             let backend = Qwen4DraftBackend::stream_only(&self.stream);
             let df2 = self.dflash2.as_mut().unwrap();
-            for (bi, s) in slots.iter_mut().enumerate() {
-                let keep_len = keep_lens_h[bi] as usize;
-                df2.on_commit(&mut s.spec, bi * k_steps, keep_len, pos0s[bi], &backend)?;
-                df2.on_rollback(&mut s.spec, pos0s[bi] + keep_len);
+            let start_idxs: Vec<usize> = (0..b_len).map(|bi| bi * k_steps).collect();
+            let counts: Vec<usize> = keep_lens_h.iter().map(|&k| k as usize).collect();
+            let mut spec_refs: Vec<&mut super::slot::Qwen4SpecSlotState> =
+                slots.iter_mut().map(|s| &mut s.spec).collect();
+            df2.on_commit_batch(&mut spec_refs, &start_idxs, &counts, &pos0s, &backend)?;
+            for (bi, spec) in spec_refs.iter_mut().enumerate() {
+                let keep_len = counts[bi];
+                df2.on_rollback(spec, pos0s[bi] + keep_len);
                 df2.total_steps += 1;
                 df2.total_accepted_tokens += keep_len as u64;
             }

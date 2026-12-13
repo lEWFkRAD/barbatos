@@ -522,3 +522,248 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
         "PARITY qwen4_dflash2 all 12 kernels: mask_err={mask_err:.7} q8_err={q8_err:.5} hd_err={hd_err:.7} attn_err={attn_err:.5} conf_err={conf_err:.7}"
     );
 }
+
+#[test]
+fn qwen4_dflash2_batched_commit_and_mapped_top16_parity() {
+    if device_count().unwrap_or(0) <= 0 {
+        return;
+    }
+    init_device(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+
+    const W: usize = 2048;
+    const KV_HEADS: usize = 2;
+    const HDIM: usize = 128;
+    const KV_DIM: usize = KV_HEADS * HDIM;
+    const N_LAYERS: usize = 5;
+    const BATCH: usize = 3;
+    const CAP: usize = 64;
+    const EPS: f32 = 1e-6;
+    const ROPE_BASE: f32 = 10_000_000.0;
+
+    // 1. Parity: pack_taps_q8_1_indexed vs pack_taps_q8_1 across 3 lanes with variable counts [2, 1, 3]
+    let tap_stride = 16usize;
+    let mut taps_h = vec![0.0f32; 5 * tap_stride * W];
+    for (i, v) in taps_h.iter_mut().enumerate() {
+        *v = (((i * 31 + 7) % 113) as f32 - 56.0) * 0.017;
+    }
+    let mut d_taps = DeviceBuf::alloc(taps_h.len() * 4).unwrap();
+    d_taps.copy_from_host_async(f32_as_bytes(&taps_h), &stream).unwrap();
+
+    let row0s = [0usize, 4, 8];
+    let counts = [2usize, 1, 3];
+    let pos0s = [10usize, 27, 62]; // tests ring wraparound at CAP=64 too!
+    let total_rows: usize = counts.iter().sum();
+
+    let mut commit_meta_h: Vec<i32> = Vec::with_capacity(total_rows * 3);
+    for bi in 0..BATCH {
+        for k in 0..counts[bi] {
+            commit_meta_h.push((row0s[bi] + k) as i32);
+            commit_meta_h.push((pos0s[bi] + k) as i32);
+            commit_meta_h.push(bi as i32);
+        }
+    }
+    let mut d_commit_meta = DeviceBuf::alloc(commit_meta_h.len() * 4).unwrap();
+    d_commit_meta.copy_from_host_async(i32_as_bytes(&commit_meta_h), &stream).unwrap();
+
+    let mut d_idx_q8 = DeviceBuf::alloc(total_rows * 320 * 48).unwrap();
+    check(unsafe {
+        ffi::barbatos_qdf2_pack_taps_q8_1_indexed(
+            d_taps.as_ptr() as *const f32,
+            tap_stride as i32,
+            d_commit_meta.as_ptr() as *const i32,
+            total_rows as i32,
+            d_idx_q8.as_mut_ptr(),
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    let mut h_idx_q8 = vec![0u8; total_rows * 320 * 48];
+    d_idx_q8.copy_to_host_async(&mut h_idx_q8, &stream).unwrap();
+
+    let mut ref_q8_all = Vec::with_capacity(total_rows * 320 * 48);
+    let mut d_ref_q8 = DeviceBuf::alloc(4 * 320 * 48).unwrap();
+    for bi in 0..BATCH {
+        check(unsafe {
+            ffi::barbatos_qdf2_pack_taps_q8_1(
+                d_taps.as_ptr() as *const f32,
+                tap_stride as i32,
+                row0s[bi] as i32,
+                counts[bi] as i32,
+                d_ref_q8.as_mut_ptr(),
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        let mut h_part = vec![0u8; counts[bi] * 320 * 48];
+        d_ref_q8.copy_to_host_async(&mut h_part, &stream).unwrap();
+        stream.sync().unwrap();
+        ref_q8_all.extend_from_slice(&h_part);
+    }
+    assert_eq!(h_idx_q8, ref_q8_all, "pack_taps_q8_1_indexed must be bit-identical to pack_taps_q8_1");
+
+    // 2. Parity: kv_commit_all_layers_batch vs per-layer per-lane kv_commit
+    let mut kb_all_h = vec![0.0f32; N_LAYERS * total_rows * KV_DIM];
+    let mut vb_all_h = vec![0.0f32; N_LAYERS * total_rows * KV_DIM];
+    for (i, v) in kb_all_h.iter_mut().enumerate() {
+        *v = (((i * 19 + 5) % 89) as f32 - 44.0) * 0.03;
+    }
+    for (i, v) in vb_all_h.iter_mut().enumerate() {
+        *v = (((i * 23 + 11) % 83) as f32 - 41.0) * 0.03;
+    }
+    let mut d_kb = DeviceBuf::alloc(kb_all_h.len() * 4).unwrap();
+    let mut d_vb = DeviceBuf::alloc(vb_all_h.len() * 4).unwrap();
+    d_kb.copy_from_host_async(f32_as_bytes(&kb_all_h), &stream).unwrap();
+    d_vb.copy_from_host_async(f32_as_bytes(&vb_all_h), &stream).unwrap();
+
+    let mut d_knorms = Vec::with_capacity(N_LAYERS);
+    let mut knorm_ptrs_h = Vec::with_capacity(N_LAYERS);
+    for l in 0..N_LAYERS {
+        let kn: Vec<f32> = (0..HDIM).map(|d| 0.75 + 0.01 * (l as f32) + 0.002 * (d as f32)).collect();
+        let mut buf = DeviceBuf::alloc(HDIM * 4).unwrap();
+        buf.copy_from_host_async(f32_as_bytes(&kn), &stream).unwrap();
+        knorm_ptrs_h.push(buf.as_ptr() as u64);
+        d_knorms.push(buf);
+    }
+    let mut d_knorm_ptrs = DeviceBuf::alloc(N_LAYERS * 8).unwrap();
+    let knp_bytes = unsafe { std::slice::from_raw_parts(knorm_ptrs_h.as_ptr() as *const u8, N_LAYERS * 8) };
+    d_knorm_ptrs.copy_from_host_async(knp_bytes, &stream).unwrap();
+
+    let ring_bytes = CAP * KV_DIM * 2;
+    let mut batch_k_rings = Vec::new();
+    let mut batch_v_rings = Vec::new();
+    let mut ref_k_rings = Vec::new();
+    let mut ref_v_rings = Vec::new();
+    for _ in 0..(N_LAYERS * BATCH) {
+        let mut bk = DeviceBuf::alloc(ring_bytes).unwrap();
+        let mut bv = DeviceBuf::alloc(ring_bytes).unwrap();
+        let mut rk = DeviceBuf::alloc(ring_bytes).unwrap();
+        let mut rv = DeviceBuf::alloc(ring_bytes).unwrap();
+        bk.zero_async(&stream).unwrap();
+        bv.zero_async(&stream).unwrap();
+        rk.zero_async(&stream).unwrap();
+        rv.zero_async(&stream).unwrap();
+        batch_k_rings.push(bk);
+        batch_v_rings.push(bv);
+        ref_k_rings.push(rk);
+        ref_v_rings.push(rv);
+    }
+    let kr_ptrs_h: Vec<u64> = batch_k_rings.iter().map(|b| b.as_ptr() as u64).collect();
+    let vr_ptrs_h: Vec<u64> = batch_v_rings.iter().map(|b| b.as_ptr() as u64).collect();
+    let mut d_kr_ptrs = DeviceBuf::alloc(kr_ptrs_h.len() * 8).unwrap();
+    let mut d_vr_ptrs = DeviceBuf::alloc(vr_ptrs_h.len() * 8).unwrap();
+    d_kr_ptrs.copy_from_host_async(
+        unsafe { std::slice::from_raw_parts(kr_ptrs_h.as_ptr() as *const u8, kr_ptrs_h.len() * 8) },
+        &stream,
+    ).unwrap();
+    d_vr_ptrs.copy_from_host_async(
+        unsafe { std::slice::from_raw_parts(vr_ptrs_h.as_ptr() as *const u8, vr_ptrs_h.len() * 8) },
+        &stream,
+    ).unwrap();
+
+    check(unsafe {
+        ffi::barbatos_qdf2_kv_commit_all_layers_batch(
+            d_kb.as_ptr() as *const f32,
+            d_vb.as_ptr() as *const f32,
+            d_knorm_ptrs.as_ptr() as *const u64,
+            EPS,
+            ROPE_BASE,
+            d_commit_meta.as_ptr() as *const i32,
+            d_kr_ptrs.as_ptr() as *const u64,
+            d_vr_ptrs.as_ptr() as *const u64,
+            N_LAYERS as i32,
+            BATCH as i32,
+            total_rows as i32,
+            CAP as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+
+    // Reference: per-layer per-lane barbatos_qdf2_kv_commit
+    for l in 0..N_LAYERS {
+        let mut r_off = 0usize;
+        for bi in 0..BATCH {
+            let cnt = counts[bi];
+            let layer_base = (l * total_rows + r_off) * KV_DIM;
+            check(unsafe {
+                ffi::barbatos_qdf2_kv_commit(
+                    (d_kb.as_ptr() as *const f32).add(layer_base),
+                    (d_vb.as_ptr() as *const f32).add(layer_base),
+                    d_knorms[l].as_ptr() as *const f32,
+                    EPS,
+                    ROPE_BASE,
+                    pos0s[bi] as i32,
+                    cnt as i32,
+                    ref_k_rings[l * BATCH + bi].as_mut_ptr() as *mut u16,
+                    ref_v_rings[l * BATCH + bi].as_mut_ptr() as *mut u16,
+                    CAP as i32,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+            r_off += cnt;
+        }
+    }
+    stream.sync().unwrap();
+
+    for idx in 0..(N_LAYERS * BATCH) {
+        let mut h_bk = vec![0u8; ring_bytes];
+        let mut h_rk = vec![0u8; ring_bytes];
+        let mut h_bv = vec![0u8; ring_bytes];
+        let mut h_rv = vec![0u8; ring_bytes];
+        batch_k_rings[idx].copy_to_host_async(&mut h_bk, &stream).unwrap();
+        ref_k_rings[idx].copy_to_host_async(&mut h_rk, &stream).unwrap();
+        batch_v_rings[idx].copy_to_host_async(&mut h_bv, &stream).unwrap();
+        ref_v_rings[idx].copy_to_host_async(&mut h_rv, &stream).unwrap();
+        stream.sync().unwrap();
+        assert_eq!(h_bk, h_rk, "k_ring mismatch at idx={idx}");
+        assert_eq!(h_bv, h_rv, "v_ring mismatch at idx={idx}");
+    }
+
+    // 3. Parity: barbatos_qdf2_top16_mapped maps special token columns to full vocab IDs (>= 248044)
+    const FULL_VOCAB: usize = 248_320;
+    const COMPACT_COLS: usize = 4096;
+    let mut col_map_h: Vec<i32> = (0..(COMPACT_COLS - 64) as i32).collect();
+    for i in 0..64i32 {
+        col_map_h.push(248_044 + i);
+    }
+    let mut logits_h = vec![-2.0f32; COMPACT_COLS];
+    // Make </think> (248069 = col (4096 - 64) + 25) the #1 token and <|im_end|> (248046 = +2) #2
+    let col_end_think = (COMPACT_COLS - 64) + (248_069 - 248_044);
+    let col_im_end = (COMPACT_COLS - 64) + (248_046 - 248_044);
+    logits_h[col_end_think] = 12.5;
+    logits_h[col_im_end] = 11.25;
+    logits_h[42] = 9.0;
+
+    let mut d_logits = DeviceBuf::alloc(COMPACT_COLS * 4).unwrap();
+    let mut d_col_map = DeviceBuf::alloc(COMPACT_COLS * 4).unwrap();
+    let mut d_scr = DeviceBuf::alloc(64 * 17 * 8).unwrap();
+    let mut d_cand = DeviceBuf::alloc(32 * 4).unwrap();
+    let mut d_tail = DeviceBuf::alloc(2 * 4).unwrap();
+    d_logits.copy_from_host_async(f32_as_bytes(&logits_h), &stream).unwrap();
+    d_col_map.copy_from_host_async(i32_as_bytes(&col_map_h), &stream).unwrap();
+    check(unsafe {
+        ffi::barbatos_qdf2_top16_mapped(
+            d_logits.as_ptr() as *const f32,
+            1,
+            FULL_VOCAB as i32,
+            COMPACT_COLS as i32,
+            d_col_map.as_ptr() as *const i32,
+            0.0,
+            d_scr.as_mut_ptr(),
+            d_cand.as_mut_ptr() as *mut i32,
+            d_tail.as_mut_ptr() as *mut f32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    let mut h_cand_b = vec![0u8; 32 * 4];
+    d_cand.copy_to_host_async(&mut h_cand_b, &stream).unwrap();
+    stream.sync().unwrap();
+    let h_cand = bytes_as_i32(&h_cand_b);
+    assert_eq!(h_cand[0], 248_069, "mapped top-1 must be </think> (248069)");
+    assert_eq!(h_cand[1], 248_046, "mapped top-2 must be <|im_end|> (248046)");
+    assert_eq!(h_cand[2], 42, "mapped top-3 must be 42");
+    eprintln!("PARITY qwen4_dflash2 batched commit + mapped top16: BIT-EXACT PASS!");
+}

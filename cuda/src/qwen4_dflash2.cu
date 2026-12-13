@@ -25,7 +25,7 @@ constexpr int kQdfTopChunk = kTopChunk;
 constexpr int kQdfBlocksPerRow = kQdfWidth / 32;          // 64
 constexpr int kQdfAttnWarps = 16;
 constexpr int kQdfMaxBatch = 8;
-constexpr int kQdfMaxSplitSlots = 12; // max (batch * split_k) across B=1..8
+constexpr int kQdfMaxSplitSlots = 16; // max (batch * split_k) across B=1..8 (16*1, 8*2, 4*4, 2*8)
 
 // Static device split-K partial staging for GQA-8 shared-KV DFlash2 block attention (~800 KB total).
 // Indexed as [b * split_k + sk][row][head] -> (m, l, acc[128]).
@@ -95,6 +95,27 @@ __global__ void __launch_bounds__(256) qdf2_pack_taps_q8_1_kernel(
     warp_quantize_q8_1(xi, lane, &out_q8[(int64_t)r * kTotalBlocks + b]);
 }
 
+// Indexed variant for batched multi-lane tap commits: commit_meta[r * 3 + 0] = src_row.
+__global__ void __launch_bounds__(256) qdf2_pack_taps_q8_1_indexed_kernel(
+    const float* __restrict__ tap,
+    int32_t tap_stride_rows,
+    const int32_t* __restrict__ commit_meta,
+    SmemQ8_1* __restrict__ out_q8
+) {
+    constexpr int kTotalBlocks = kQdfTaps * kQdfBlocksPerRow; // 320
+    const int r = blockIdx.x;
+    const int b = blockIdx.y * 8 + (threadIdx.x >> 5);
+    if (b >= kTotalBlocks) return;
+    const int lane = threadIdx.x & 31;
+    const int slot = b / kQdfBlocksPerRow;
+    const int sb = b - slot * kQdfBlocksPerRow;
+    const int64_t tap_stride_floats = (int64_t)tap_stride_rows * kQdfWidth;
+    barbatos_pdl_wait();
+    const int32_t src_row = commit_meta[r * 3];
+    const float xi = tap[(int64_t)slot * tap_stride_floats + (int64_t)src_row * kQdfWidth + sb * 32 + lane];
+    warp_quantize_q8_1(xi, lane, &out_q8[(int64_t)r * kTotalBlocks + b]);
+}
+
 // ---- 3. Commit target context KV to one Qwen4 DFlash2 layer's FP16 ring buffer (2 KV heads x 128) ----
 __global__ void __launch_bounds__(kQdfHeadDim) qdf2_kv_commit_kernel(
     const float* __restrict__ kb,
@@ -138,6 +159,62 @@ __global__ void __launch_bounds__(kQdfHeadDim) qdf2_kv_commit_kernel(
     const int64_t dst_off = (cell * kQdfKvHeads + head) * kQdfHeadDim + d;
     k_ring[dst_off] = __half_as_ushort(__float2half_rn(rot));
     v_ring[dst_off] = __half_as_ushort(__float2half_rn(vb[((int64_t)r * kQdfKvHeads + head) * kQdfHeadDim + d]));
+}
+
+// Fused all-layers, multi-lane KV commit: grid = (total_rows, n_layers * kQdfKvHeads), block = 128.
+// kb/vb layout: [n_layers, total_rows, kQdfKvHeads, kQdfHeadDim].
+// commit_meta[r * 3 + {0,1,2}] = {src_row, dst_pos, lane_idx}.
+__global__ void __launch_bounds__(kQdfHeadDim) qdf2_kv_commit_all_layers_batch_kernel(
+    const float* __restrict__ kb,
+    const float* __restrict__ vb,
+    const uint64_t* __restrict__ k_norm_ptrs,
+    float eps,
+    const __grid_constant__ RopeFreq rope,
+    const int32_t* __restrict__ commit_meta,
+    const uint64_t* __restrict__ k_rings_dev,
+    const uint64_t* __restrict__ v_rings_dev,
+    int32_t batch,
+    int32_t total_rows,
+    int32_t cap_mask
+) {
+    __shared__ float red[4];
+    __shared__ float y_sh[kQdfHeadDim];
+    const int r = blockIdx.x;
+    const int lh = blockIdx.y;
+    const int l = lh / kQdfKvHeads;
+    const int head = lh - l * kQdfKvHeads;
+    const int d = threadIdx.x;
+    const int lane = d & 31;
+    const int warp = d >> 5;
+    barbatos_pdl_wait();
+
+    const int64_t kv_off = (((int64_t)l * total_rows + r) * kQdfKvHeads + head) * kQdfHeadDim + d;
+    const float* k_norm = reinterpret_cast<const float*>(k_norm_ptrs[l]);
+    const float x = kb[kv_off];
+    const float ws = warp_sum(x * x);
+    if (lane == 0) red[warp] = ws;
+    __syncthreads();
+    const float inv = rsqrtf((red[0] + red[1] + red[2] + red[3]) * (1.0f / (float)kQdfHeadDim) + eps);
+    const float y = x * inv * k_norm[d];
+    y_sh[d] = y;
+    __syncthreads();
+
+    const int pair = d & 63;
+    const int32_t p = commit_meta[r * 3 + 1];
+    const int32_t lane_idx = commit_meta[r * 3 + 2];
+    double ang = (double)p * rope.inv[pair];
+    ang -= 6.28318530717958647692 * rint(ang * 0.15915494309189533577);
+    float sn = 0.0f, cs = 1.0f;
+    sincosf((float)ang, &sn, &cs);
+    const float rot = (d < 64) ? (y_sh[pair] * cs - y_sh[pair + 64] * sn)
+                               : (y_sh[pair] * sn + y_sh[pair + 64] * cs);
+
+    uint16_t* k_ring = reinterpret_cast<uint16_t*>(k_rings_dev[(int64_t)l * batch + lane_idx]);
+    uint16_t* v_ring = reinterpret_cast<uint16_t*>(v_rings_dev[(int64_t)l * batch + lane_idx]);
+    const int64_t cell = (int64_t)(p & cap_mask);
+    const int64_t dst_off = (cell * kQdfKvHeads + head) * kQdfHeadDim + d;
+    k_ring[dst_off] = __half_as_ushort(__float2half_rn(rot));
+    v_ring[dst_off] = __half_as_ushort(__float2half_rn(vb[kv_off]));
 }
 
 // ---- 4. Block-8 inputs (row 0 = raw BF16 anchor embed, rows 1..7 = mask_vec) + fused L0 attn_norm + Q8_1 ----
@@ -1211,7 +1288,7 @@ static int32_t qdf2_block_attn_gqa8_impl(
     if (batch <= 0 || batch > kQdfMaxBatch || window <= 0 || cap <= 0 || (cap & (cap - 1)) != 0 || cap < window + kQdfBlock) {
         return (int32_t)cudaErrorInvalidValue;
     }
-    const int32_t split_k = (batch == 1) ? 8 : (batch <= 2 ? 4 : (batch <= 6 ? 2 : 1));
+    const int32_t split_k = (batch == 1) ? 16 : (batch <= 2 ? 8 : (batch <= 4 ? 4 : 2));
     dim3 grid_part(kQdfKvHeads, kQdfBlock / 2, (unsigned)(batch * split_k));
     cudaError_t err = barbatos_launch_pdl(
         qdf2_block_attn_gqa8_part_kernel, grid_part, dim3(512), 0, stream,
@@ -1294,6 +1371,63 @@ int32_t barbatos_qdf2_top16(
 ) {
     return barbatos_df2::launch_top16(
         logits, n_drafts, n_vocab, n_vocab, nullptr, cap, scratch, cand_out, tail_lse_out, stream);
+}
+
+int32_t barbatos_qdf2_top16_mapped(
+    const float* logits,
+    int32_t n_drafts,
+    int32_t n_vocab,
+    int32_t n_cols,
+    const int32_t* col_map,
+    float cap,
+    void* scratch,
+    int32_t* cand_out,
+    float* tail_lse_out,
+    void* stream
+) {
+    return barbatos_df2::launch_top16(
+        logits, n_drafts, n_vocab, n_cols, col_map, cap, scratch, cand_out, tail_lse_out, stream);
+}
+
+int32_t barbatos_qdf2_pack_taps_q8_1_indexed(
+    const float* tap,
+    int32_t tap_stride_rows,
+    const int32_t* commit_meta,
+    int32_t total_rows,
+    void* out_q8_1,
+    void* stream
+) {
+    if (total_rows <= 0) return 0;
+    constexpr int kTotalBlocks = kQdfTaps * kQdfBlocksPerRow; // 320
+    dim3 grid((unsigned)total_rows, (unsigned)((kTotalBlocks + 7) / 8));
+    return (int32_t)barbatos_launch_pdl(
+        qdf2_pack_taps_q8_1_indexed_kernel, grid, dim3(256), 0, stream,
+        tap, tap_stride_rows, commit_meta, (SmemQ8_1*)out_q8_1);
+}
+
+int32_t barbatos_qdf2_kv_commit_all_layers_batch(
+    const float* kb,
+    const float* vb,
+    const uint64_t* k_norm_ptrs,
+    float eps,
+    float rope_base,
+    const int32_t* commit_meta,
+    const uint64_t* k_rings_dev,
+    const uint64_t* v_rings_dev,
+    int32_t n_layers,
+    int32_t batch,
+    int32_t total_rows,
+    int32_t cap,
+    void* stream
+) {
+    if (total_rows <= 0 || n_layers <= 0 || batch <= 0) return 0;
+    if (cap <= 0 || (cap & (cap - 1)) != 0 || cap < kQdfBlock) return (int32_t)cudaErrorInvalidValue;
+    const RopeFreq rope = make_rope_freq(rope_base);
+    dim3 grid((unsigned)total_rows, (unsigned)(n_layers * kQdfKvHeads));
+    return (int32_t)barbatos_launch_pdl(
+        qdf2_kv_commit_all_layers_batch_kernel, grid, dim3(kQdfHeadDim), 0, stream,
+        kb, vb, k_norm_ptrs, eps, rope, commit_meta, k_rings_dev, v_rings_dev,
+        batch, total_rows, cap - 1);
 }
 
 int32_t barbatos_qdf2_select_batch(

@@ -27,6 +27,10 @@ pub const QDF2_BLOCK: usize = 8;
 pub const QDF2_MAX_DRAFTS: usize = 7;
 pub const QDF2_MAX_BATCH: usize = 6;
 pub const QDF2_MAX_BATCH_DRAFTS: usize = 24;
+pub const QDF2_MAX_COMMIT_LANES: usize = 24;
+pub const QDF2_MAX_COMMIT_ROWS: usize = 409;
+pub const QDF2_SPECIAL_START: usize = 248_044;
+pub const QDF2_SPECIAL_COUNT: usize = 64;
 pub const QDF2_HEADS: usize = 16;
 pub const QDF2_KV_HEADS: usize = 2;
 pub const QDF2_HEAD_DIM: usize = 128;
@@ -768,25 +772,34 @@ pub struct Qwen4Dflash2Runtime {
     meta_dev: DeviceBuf,     // [B * 3] i32: {anchor_id, pos0, lo}
     ids_dev: DeviceBuf,      // [MAX_BATCH_DRAFTS] i32
     conf_dev: DeviceBuf,     // [MAX_BATCH_DRAFTS] f32
-    k_rings_dev: DeviceBuf,  // [n_layers * B] u64
-    v_rings_dev: DeviceBuf,  // [n_layers * B] u64
+    k_rings_dev: DeviceBuf,  // [n_layers * B] u64 (draft path)
+    v_rings_dev: DeviceBuf,  // [n_layers * B] u64 (draft path)
     meta_pinned: PinnedBuf,  // [B * 3] i32
     ids_pinned: PinnedBuf,   // [MAX_BATCH_DRAFTS] i32
     conf_pinned: PinnedBuf,  // [MAX_BATCH_DRAFTS] f32
-    rings_pinned: PinnedBuf, // [n_layers * B * 2] u64
+    rings_pinned: PinnedBuf, // [n_layers * B * 2] u64 (draft path)
+
+    // Dedicated commit-taps staging buffers (disjoint from draft_block_many pinned/device staging
+    // so async post-sync commit_taps_batch can overlap safely with the next draft_block_many H2D!)
+    k_norm_ptrs_dev: DeviceBuf,      // [n_layers] u64 (static, uploaded once)
+    commit_meta_dev: DeviceBuf,      // [QDF2_MAX_COMMIT_ROWS * 3] i32: {src_row, dst_pos, lane_idx}
+    commit_meta_pinned: PinnedBuf,   // [QDF2_MAX_COMMIT_ROWS * 3] i32
+    commit_k_rings_dev: DeviceBuf,   // [n_layers * QDF2_MAX_COMMIT_LANES] u64
+    commit_v_rings_dev: DeviceBuf,   // [n_layers * QDF2_MAX_COMMIT_LANES] u64
+    commit_rings_pinned: PinnedBuf,  // [n_layers * QDF2_MAX_COMMIT_LANES * 2] u64
 
     // Fork/join side stream & notiming events for parallel lm_head || selector_hidden inside captured graphs
     side_stream: CudaStream,
     ev_fork: CudaEvent,
     ev_join: CudaEvent,
 
-    // Optional L2-resident 32K Q8_0 SoA draft head (68 MiB -> fits in Blackwell's 96 MB L2!)
+    // Optional L2-resident Q8_0 SoA draft head (68 MiB -> fits in Blackwell's 96 MB L2!)
+    // plus optional col_map mapping compact columns -> full vocab IDs (including Qwen4 special tokens).
     draft_head_q8_soa: Option<(DeviceBuf, usize)>,
+    draft_head_col_map: Option<DeviceBuf>,
     draft_head_init_done: bool,
 
-    // Full-block draft CUDA Graphs keyed by `(slot_uid, slot_identity_key, n_drafts)`
-    draft_graphs: HashMap<(u64, u64, usize), CudaGraphExec>,
-    // Slot-UID-agnostic batched draft CUDA Graphs keyed by `(batch, n_drafts, short_head)`
+    // Slot-UID-agnostic draft CUDA Graphs keyed by `(batch, n_drafts, short_head)` for ALL B=1..=QDF2_MAX_BATCH!
     draft_many_graphs: HashMap<(usize, usize, bool), CudaGraphExec>,
     pub graph_captures: u64,
     pub graph_replays: u64,
@@ -794,14 +807,12 @@ pub struct Qwen4Dflash2Runtime {
     pub total_accepted_tokens: u64,
 }
 
-const QDF2_MAX_DRAFT_GRAPH_CACHE: usize = 24;
-const QDF2_MAX_BATCH_DRAFT_GRAPH_CACHE: usize = 16;
+const QDF2_MAX_BATCH_DRAFT_GRAPH_CACHE: usize = 24;
 
 impl Qwen4Dflash2Runtime {
-    /// Clears cached DFlash2 single-slot and batched CUDA Graphs to reclaim driver memory.
+    /// Clears cached DFlash2 slot-agnostic CUDA Graphs to reclaim driver memory.
     pub fn clear_cached_graphs(&mut self) -> usize {
-        let n = self.draft_graphs.len() + self.draft_many_graphs.len();
-        self.draft_graphs.clear();
+        let n = self.draft_many_graphs.len();
         self.draft_many_graphs.clear();
         n
     }
@@ -847,6 +858,28 @@ impl Qwen4Dflash2Runtime {
         let ev_fork = CudaEvent::new_notiming()?;
         let ev_join = CudaEvent::new_notiming()?;
 
+        let mut k_norm_ptrs_dev = DeviceBuf::alloc(n_layers * 8)?;
+        let k_norm_ptrs_h: Vec<u64> = weights
+            .layers
+            .iter()
+            .map(|lw| lw.k_norm.as_ptr() as u64)
+            .collect();
+        if !k_norm_ptrs_h.is_empty() {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    k_norm_ptrs_h.as_ptr() as *const u8,
+                    k_norm_ptrs_h.len() * 8,
+                )
+            };
+            k_norm_ptrs_dev.copy_from_host_async(bytes, &side_stream)?;
+            side_stream.sync()?;
+        }
+        let commit_meta_dev = DeviceBuf::alloc(QDF2_MAX_COMMIT_ROWS * 3 * 4)?;
+        let commit_meta_pinned = PinnedBuf::alloc(QDF2_MAX_COMMIT_ROWS * 3 * 4)?;
+        let commit_k_rings_dev = DeviceBuf::alloc(n_layers * QDF2_MAX_COMMIT_LANES * 8)?;
+        let commit_v_rings_dev = DeviceBuf::alloc(n_layers * QDF2_MAX_COMMIT_LANES * 8)?;
+        let commit_rings_pinned = PinnedBuf::alloc(n_layers * QDF2_MAX_COMMIT_LANES * 2 * 8)?;
+
         let tap_first_pass = std::env::var("BARBATOS_QWEN4_DFLASH2_TAP_PASS")
             .map(|v| v.eq_ignore_ascii_case("first") || v == "0")
             .unwrap_or(false);
@@ -884,12 +917,18 @@ impl Qwen4Dflash2Runtime {
             ids_pinned,
             conf_pinned,
             rings_pinned,
+            k_norm_ptrs_dev,
+            commit_meta_dev,
+            commit_meta_pinned,
+            commit_k_rings_dev,
+            commit_v_rings_dev,
+            commit_rings_pinned,
             side_stream,
             ev_fork,
             ev_join,
             draft_head_q8_soa: None,
+            draft_head_col_map: None,
             draft_head_init_done: false,
-            draft_graphs: HashMap::new(),
             draft_many_graphs: HashMap::new(),
             graph_captures: 0,
             graph_replays: 0,
@@ -921,6 +960,12 @@ impl Qwen4Dflash2Runtime {
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
+        }
+        let n_layers = self.weights.layers.len().max(1);
+        let max_fused = QDF2_MAX_COMMIT_ROWS.min(QWEN4_MAX_EXEC_ROWS / n_layers);
+        if rows <= max_fused {
+            let mut slots = [df2_slot];
+            return self.commit_taps_batch(&mut slots, &[row0], &[rows], &[pos0], stream);
         }
         let row_end = row0
             .checked_add(rows)
@@ -1023,6 +1068,259 @@ impl Qwen4Dflash2Runtime {
         Ok(())
     }
 
+    /// Fused batched target tap commit across `B` lanes (`1 <= B <= QDF2_MAX_COMMIT_LANES`) and
+    /// all 5 DFlash2 layers in 6 GPU launches total (reads `fc` and 5×`wk/wv` ONCE instead of `B×`!).
+    pub fn commit_taps_batch(
+        &mut self,
+        df2_slots: &mut [&mut Qwen4Dflash2SlotState],
+        row0s: &[usize],
+        counts: &[usize],
+        pos0s: &[usize],
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let batch = df2_slots.len();
+        if batch == 0 {
+            return Ok(());
+        }
+        if batch != row0s.len() || batch != counts.len() || batch != pos0s.len() {
+            bail!(
+                "DFlash2 commit_taps_batch length mismatch: slots={batch} row0s={} counts={} pos0s={}",
+                row0s.len(),
+                counts.len(),
+                pos0s.len()
+            );
+        }
+        let total_rows: usize = counts.iter().sum();
+        if total_rows == 0 {
+            return Ok(());
+        }
+        let n_layers = self.weights.layers.len().max(1);
+        let max_fused = QDF2_MAX_COMMIT_ROWS.min(QWEN4_MAX_EXEC_ROWS / n_layers);
+        let cap0 = df2_slots[0].cap;
+        let uniform_cap = df2_slots.iter().all(|s| s.cap == cap0);
+        if batch > QDF2_MAX_COMMIT_LANES || total_rows > max_fused || !uniform_cap {
+            for bi in 0..batch {
+                if counts[bi] > 0 {
+                    self.commit_taps(df2_slots[bi], row0s[bi], counts[bi], pos0s[bi], stream)?;
+                }
+            }
+            return Ok(());
+        }
+        for bi in 0..batch {
+            let end = row0s[bi]
+                .checked_add(counts[bi])
+                .ok_or_else(|| anyhow!("DFlash2 commit_taps_batch overflow on lane {bi}"))?;
+            if end > QWEN4_MAX_EXEC_ROWS {
+                bail!(
+                    "DFlash2 commit_taps_batch out of bounds: lane {bi} row0={} + count={} > {QWEN4_MAX_EXEC_ROWS}",
+                    row0s[bi],
+                    counts[bi]
+                );
+            }
+        }
+
+        // Stage compact per-row metadata {src_row, dst_pos, lane_idx} + per-layer ring pointers via pinned memory.
+        let meta_i32 = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.commit_meta_pinned.as_mut_ptr() as *mut i32,
+                total_rows * 3,
+            )
+        };
+        let mut r_idx = 0usize;
+        for bi in 0..batch {
+            for k in 0..counts[bi] {
+                meta_i32[r_idx * 3] = (row0s[bi] + k) as i32;
+                meta_i32[r_idx * 3 + 1] = (pos0s[bi] + k) as i32;
+                meta_i32[r_idx * 3 + 2] = bi as i32;
+                r_idx += 1;
+            }
+        }
+        let half = n_layers * batch;
+        let rings_u64 = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.commit_rings_pinned.as_mut_ptr() as *mut u64,
+                half * 2,
+            )
+        };
+        for l in 0..n_layers {
+            for bi in 0..batch {
+                rings_u64[l * batch + bi] = df2_slots[bi].k_ring[l].as_ptr() as u64;
+                rings_u64[half + l * batch + bi] = df2_slots[bi].v_ring[l].as_ptr() as u64;
+            }
+        }
+        let meta_bytes = total_rows * 3 * 4;
+        let rings_bytes = half * 8;
+        self.commit_meta_dev
+            .copy_from_host_async(&self.commit_meta_pinned.as_slice()[..meta_bytes], stream)?;
+        self.commit_k_rings_dev
+            .copy_from_host_async(&self.commit_rings_pinned.as_slice()[..rings_bytes], stream)?;
+        self.commit_v_rings_dev.copy_from_host_async(
+            &self.commit_rings_pinned.as_slice()[rings_bytes..rings_bytes * 2],
+            stream,
+        )?;
+
+        let st = stream.raw();
+        let eps = self.weights.cfg.rms_norm_eps;
+        let rope_theta = self.weights.cfg.rope_theta;
+        let kv_dim = (QDF2_KV_HEADS * QDF2_HEAD_DIM) as i32;
+        let kv_dim_u = QDF2_KV_HEADS * QDF2_HEAD_DIM;
+        let total_rows_i = total_rows as i32;
+
+        // 1. Pack all R rows across all B lanes -> tap_q8[0..R]
+        check(unsafe {
+            ffi::barbatos_qdf2_pack_taps_q8_1_indexed(
+                self.tap_buf.as_ptr() as *const f32,
+                QWEN4_MAX_EXEC_ROWS as i32,
+                self.commit_meta_dev.as_ptr() as *const i32,
+                total_rows_i,
+                self.tap_q8.as_mut_ptr(),
+                st,
+            )
+        })?;
+
+        // 2. Single fc GEMM over all R rows (reads 22 MB fc weight ONCE!)
+        check(unsafe {
+            ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                self.weights.fc.as_ptr(),
+                self.tap_q8.as_ptr(),
+                self.c_raw.as_mut_ptr() as *mut f32,
+                total_rows_i,
+                QDF2_WIDTH as i32,
+                (QDF2_TAPS * QDF2_WIDTH) as i32,
+                st,
+            )
+        })?;
+
+        // 3. Single hidden_norm + Q8_1 quantize over all R rows
+        check(unsafe {
+            ffi::barbatos_rmsnorm_multi_f32(
+                self.c_raw.as_ptr() as *const f32,
+                self.weights.hidden_norm.as_ptr() as *const f32,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                self.act_q8.as_mut_ptr(),
+                1,
+                total_rows_i,
+                QDF2_WIDTH as i32,
+                eps,
+                st,
+            )
+        })?;
+
+        // 4. Fused multi-layer wk/wv Q6 GEMMs (up to 3 layers = 6 matrices per launch -> 2 launches for 5 layers!)
+        let layer_stride_f32 = total_rows * kv_dim_u;
+        let kb_base = self.kb.as_mut_ptr() as *mut f32;
+        let vb_base = self.vb.as_mut_ptr() as *mut f32;
+        let mut l0 = 0usize;
+        while l0 < n_layers {
+            let l1 = l0 + 1;
+            let l2 = l0 + 2;
+            let (w0, y0, n0) = (
+                self.weights.layers[l0].wk.as_ptr(),
+                unsafe { kb_base.add(l0 * layer_stride_f32) },
+                kv_dim,
+            );
+            let (w1, y1, n1) = (
+                self.weights.layers[l0].wv.as_ptr(),
+                unsafe { vb_base.add(l0 * layer_stride_f32) },
+                kv_dim,
+            );
+            let (w2, y2, n2, w3, y3, n3) = if l1 < n_layers {
+                (
+                    self.weights.layers[l1].wk.as_ptr(),
+                    unsafe { kb_base.add(l1 * layer_stride_f32) },
+                    kv_dim,
+                    self.weights.layers[l1].wv.as_ptr(),
+                    unsafe { vb_base.add(l1 * layer_stride_f32) },
+                    kv_dim,
+                )
+            } else {
+                (
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            let (w4, y4, n4, w5, y5, n5) = if l2 < n_layers {
+                (
+                    self.weights.layers[l2].wk.as_ptr(),
+                    unsafe { kb_base.add(l2 * layer_stride_f32) },
+                    kv_dim,
+                    self.weights.layers[l2].wv.as_ptr(),
+                    unsafe { vb_base.add(l2 * layer_stride_f32) },
+                    kv_dim,
+                )
+            } else {
+                (
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            check(unsafe {
+                ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
+                    w0,
+                    y0,
+                    n0,
+                    w1,
+                    y1,
+                    n1,
+                    w2,
+                    y2,
+                    n2,
+                    w3,
+                    y3,
+                    n3,
+                    w4,
+                    y4,
+                    n4,
+                    w5,
+                    y5,
+                    n5,
+                    self.act_q8.as_ptr(),
+                    total_rows_i,
+                    QDF2_WIDTH as i32,
+                    st,
+                )
+            })?;
+            l0 += 3;
+        }
+
+        // 5. Single fused k_norm + RoPE + FP16 ring write across ALL layers x ALL R rows x ALL B lanes!
+        check(unsafe {
+            ffi::barbatos_qdf2_kv_commit_all_layers_batch(
+                self.kb.as_ptr() as *const f32,
+                self.vb.as_ptr() as *const f32,
+                self.k_norm_ptrs_dev.as_ptr() as *const u64,
+                eps,
+                rope_theta,
+                self.commit_meta_dev.as_ptr() as *const i32,
+                self.commit_k_rings_dev.as_ptr() as *const u64,
+                self.commit_v_rings_dev.as_ptr() as *const u64,
+                n_layers as i32,
+                batch as i32,
+                total_rows_i,
+                cap0 as i32,
+                st,
+            )
+        })?;
+
+        for bi in 0..batch {
+            if counts[bi] > 0 {
+                df2_slots[bi].note(pos0s[bi], counts[bi]);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
     fn launch_draft_kernels(
         &mut self,
         df2_slot: &mut Qwen4Dflash2SlotState,
@@ -1646,18 +1944,35 @@ impl Qwen4Dflash2Runtime {
             })?;
         }
 
-        check(unsafe {
-            ffi::barbatos_qdf2_top16(
-                self.logits.as_ptr() as *const f32,
-                total_nd,
-                head_vocab,
-                cap,
-                self.top_scr.as_mut_ptr(),
-                self.cand.as_mut_ptr() as *mut i32,
-                self.tail_lse.as_mut_ptr() as *mut f32,
-                st,
-            )
-        })?;
+        if let Some(ref cmap) = self.draft_head_col_map {
+            check(unsafe {
+                ffi::barbatos_qdf2_top16_mapped(
+                    self.logits.as_ptr() as *const f32,
+                    total_nd,
+                    n_vocab,
+                    head_vocab,
+                    cmap.as_ptr() as *const i32,
+                    cap,
+                    self.top_scr.as_mut_ptr(),
+                    self.cand.as_mut_ptr() as *mut i32,
+                    self.tail_lse.as_mut_ptr() as *mut f32,
+                    st,
+                )
+            })?;
+        } else {
+            check(unsafe {
+                ffi::barbatos_qdf2_top16(
+                    self.logits.as_ptr() as *const f32,
+                    total_nd,
+                    head_vocab,
+                    cap,
+                    self.top_scr.as_mut_ptr(),
+                    self.cand.as_mut_ptr() as *mut i32,
+                    self.tail_lse.as_mut_ptr() as *mut f32,
+                    st,
+                )
+            })?;
+        }
 
         stream.wait_event(&self.ev_join)?;
 
@@ -1712,31 +2027,101 @@ impl Qwen4Dflash2Runtime {
         let src_qs_total = n_vocab * qs_row_bytes;
         let dst_qs_total = dv * qs_row_bytes;
         let dst_ds_total = dv * ds_row_bytes;
+        let enable_special_map = std::env::var("BARBATOS_QWEN4_DFLASH2_SPECIAL_MAP")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let include_specials = enable_special_map
+            && dv >= QDF2_SPECIAL_COUNT * 2
+            && dv <= QDF2_SPECIAL_START
+            && QDF2_SPECIAL_START + QDF2_SPECIAL_COUNT <= n_vocab;
         let mut buf = DeviceBuf::alloc(dst_qs_total + dst_ds_total)?;
         let st = stream.raw();
-        check(unsafe {
-            ffi::barbatos_cuda_memcpy_d2d_async(
-                buf.as_mut_ptr(),
-                out_q8.as_ptr(),
-                dst_qs_total,
-                st,
-            )
-        })?;
-        check(unsafe {
-            ffi::barbatos_cuda_memcpy_d2d_async(
-                (buf.as_mut_ptr() as *mut u8).add(dst_qs_total) as *mut std::ffi::c_void,
-                (out_q8.as_ptr() as *const u8).add(src_qs_total) as *const std::ffi::c_void,
-                dst_ds_total,
-                st,
-            )
-        })?;
-        stream.sync()?;
+        if include_specials {
+            let base_rows = dv - QDF2_SPECIAL_COUNT;
+            let base_qs_bytes = base_rows * qs_row_bytes;
+            let spec_qs_bytes = QDF2_SPECIAL_COUNT * qs_row_bytes;
+            let base_ds_bytes = base_rows * ds_row_bytes;
+            let spec_ds_bytes = QDF2_SPECIAL_COUNT * ds_row_bytes;
+            // Copy base [0..base_rows) qs + special [248044..248108) qs
+            check(unsafe {
+                ffi::barbatos_cuda_memcpy_d2d_async(
+                    buf.as_mut_ptr(),
+                    out_q8.as_ptr(),
+                    base_qs_bytes,
+                    st,
+                )
+            })?;
+            check(unsafe {
+                ffi::barbatos_cuda_memcpy_d2d_async(
+                    (buf.as_mut_ptr() as *mut u8).add(base_qs_bytes) as *mut std::ffi::c_void,
+                    (out_q8.as_ptr() as *const u8).add(QDF2_SPECIAL_START * qs_row_bytes)
+                        as *const std::ffi::c_void,
+                    spec_qs_bytes,
+                    st,
+                )
+            })?;
+            // Copy base [0..base_rows) ds + special [248044..248108) ds
+            check(unsafe {
+                ffi::barbatos_cuda_memcpy_d2d_async(
+                    (buf.as_mut_ptr() as *mut u8).add(dst_qs_total) as *mut std::ffi::c_void,
+                    (out_q8.as_ptr() as *const u8).add(src_qs_total) as *const std::ffi::c_void,
+                    base_ds_bytes,
+                    st,
+                )
+            })?;
+            check(unsafe {
+                ffi::barbatos_cuda_memcpy_d2d_async(
+                    (buf.as_mut_ptr() as *mut u8).add(dst_qs_total + base_ds_bytes)
+                        as *mut std::ffi::c_void,
+                    (out_q8.as_ptr() as *const u8)
+                        .add(src_qs_total + QDF2_SPECIAL_START * ds_row_bytes)
+                        as *const std::ffi::c_void,
+                    spec_ds_bytes,
+                    st,
+                )
+            })?;
+            let mut col_map_h = Vec::with_capacity(dv);
+            for i in 0..base_rows {
+                col_map_h.push(i as i32);
+            }
+            for i in 0..QDF2_SPECIAL_COUNT {
+                col_map_h.push((QDF2_SPECIAL_START + i) as i32);
+            }
+            let mut col_map_dev = DeviceBuf::alloc(dv * 4)?;
+            let cmap_bytes = unsafe {
+                std::slice::from_raw_parts(col_map_h.as_ptr() as *const u8, dv * 4)
+            };
+            col_map_dev.copy_from_host_async(cmap_bytes, stream)?;
+            stream.sync()?;
+            self.draft_head_col_map = Some(col_map_dev);
+        } else {
+            check(unsafe {
+                ffi::barbatos_cuda_memcpy_d2d_async(
+                    buf.as_mut_ptr(),
+                    out_q8.as_ptr(),
+                    dst_qs_total,
+                    st,
+                )
+            })?;
+            check(unsafe {
+                ffi::barbatos_cuda_memcpy_d2d_async(
+                    (buf.as_mut_ptr() as *mut u8).add(dst_qs_total) as *mut std::ffi::c_void,
+                    (out_q8.as_ptr() as *const u8).add(src_qs_total) as *const std::ffi::c_void,
+                    dst_ds_total,
+                    st,
+                )
+            })?;
+            stream.sync()?;
+            self.draft_head_col_map = None;
+        }
         self.draft_head_q8_soa = Some((buf, dv));
         self.draft_head_init_done = true;
         Ok(())
     }
 
-    /// Draft up to 7 speculative tokens in ONE CUDA-Graphed 5-layer pass (~0.5 ms!).
+    /// Draft up to 7 speculative tokens in ONE slot-agnostic CUDA-Graphed 5-layer pass (~0.5 ms!).
+    /// Delegates to `draft_block_many(B=1)` so all 22+ KV slots share ONE cached graph per `n_drafts`
+    /// with zero per-slot graph cache churn!
     pub fn draft_block(
         &mut self,
         df2_slot: &mut Qwen4Dflash2SlotState,
@@ -1746,103 +2131,10 @@ impl Qwen4Dflash2Runtime {
         target_weights: &Qwen4Weights,
         stream: &CudaStream,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
-        if (anchor_id as usize) >= self.weights.cfg.vocab_size {
-            bail!(
-                "DFlash2 draft_block anchor_id={anchor_id} >= vocab_size={}",
-                self.weights.cfg.vocab_size
-            );
-        }
-        self.ensure_draft_head(target_weights, stream)?;
-        let n_drafts = n_drafts.clamp(1, QDF2_MAX_DRAFTS);
-        let meta_i32 = unsafe {
-            std::slice::from_raw_parts_mut(self.meta_pinned.as_mut_ptr() as *mut i32, 3)
-        };
-        meta_i32[0] = anchor_id as i32;
-        meta_i32[1] = pos0 as i32;
-        meta_i32[2] = df2_slot.lo as i32;
-        self.meta_dev
-            .copy_from_host_async(&self.meta_pinned.as_slice()[..12], stream)?;
-
-        let gkey = (df2_slot.slot_uid, df2_slot.identity_key(), n_drafts);
-        static DISABLE_QDF2_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let disable_graph = *DISABLE_QDF2_GRAPH.get_or_init(|| {
-            std::env::var("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH")
-                .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(false)
-        });
-        let mut ran_via_graph = false;
-        if !disable_graph {
-            if let Some(graph) = self.draft_graphs.get(&gkey) {
-                graph.launch(stream)?;
-                self.graph_replays += 1;
-                ran_via_graph = true;
-            } else {
-                let min_free = crate::qwen4::graphs::graph_capture_min_free_bytes();
-                let mut can_capture = crate::qwen4::graphs::has_free_vram_bytes(min_free);
-                if !can_capture {
-                    let evicted = self.clear_cached_graphs();
-                    can_capture = crate::qwen4::graphs::has_free_vram_bytes(min_free);
-                    if !can_capture {
-                        tracing::warn!(
-                            slot_uid = df2_slot.slot_uid,
-                            n_drafts,
-                            evicted,
-                            free_mib = crate::qwen4::graphs::cuda_free_vram_bytes().unwrap_or(0) / (1024 * 1024),
-                            min_free_mib = min_free / (1024 * 1024),
-                            "skipping DFlash2 draft CUDA graph capture due to low free VRAM; running eager"
-                        );
-                    }
-                }
-                if can_capture {
-                    stream.sync()?;
-                    CudaGraphExec::begin_capture(stream)?;
-                    let res = self.launch_draft_kernels(df2_slot, n_drafts, target_weights, stream);
-                    let graph = CudaGraphExec::end_capture(stream);
-                    res?;
-                    match graph {
-                        Ok(graph) => {
-                            crate::qwen4::graphs::evict_one_prefer_pred(
-                                &mut self.draft_graphs,
-                                QDF2_MAX_DRAFT_GRAPH_CACHE,
-                                |k| k.2 != QDF2_MAX_DRAFTS,
-                            );
-                            graph.launch(stream)?;
-                            self.draft_graphs.insert(gkey, graph);
-                            self.graph_captures += 1;
-                            ran_via_graph = true;
-                        }
-                        Err(e) => {
-                            let evicted = self.clear_cached_graphs();
-                            tracing::warn!(
-                                slot_uid = df2_slot.slot_uid,
-                                n_drafts,
-                                evicted,
-                                error = %e,
-                                "DFlash2 draft CUDA graph instantiate failed; evicted graphs and falling back to eager"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        if !ran_via_graph {
-            self.launch_draft_kernels(df2_slot, n_drafts, target_weights, stream)?;
-        }
-
-        let nbytes = n_drafts * 4;
-        self.ids_dev
-            .copy_to_host_async(&mut self.ids_pinned.as_mut_slice()[..nbytes], stream)?;
-        self.conf_dev
-            .copy_to_host_async(&mut self.conf_pinned.as_mut_slice()[..nbytes], stream)?;
-        stream.sync()?;
-        let ids_i32 = unsafe {
-            std::slice::from_raw_parts(self.ids_pinned.as_ptr() as *const i32, n_drafts)
-        };
-        let confs_f32 = unsafe {
-            std::slice::from_raw_parts(self.conf_pinned.as_ptr() as *const f32, n_drafts)
-        };
-        let ids = ids_i32.iter().map(|&x| x.max(0) as u32).collect();
-        Ok((ids, confs_f32.to_vec()))
+        let mut slots = [df2_slot];
+        let mut out =
+            self.draft_block_many(&mut slots, &[anchor_id], &[pos0], n_drafts, target_weights, stream)?;
+        Ok(out.pop().unwrap())
     }
 
     /// Batched DFlash2 drafting across `B = 1..=QDF2_MAX_BATCH` slots in ONE slot-agnostic
@@ -1859,16 +2151,6 @@ impl Qwen4Dflash2Runtime {
         let batch = df2_slots.len();
         if batch == 0 {
             return Ok(Vec::new());
-        }
-        if batch == 1 {
-            return Ok(vec![self.draft_block(
-                df2_slots[0],
-                anchors[0],
-                pos0s[0],
-                n_drafts,
-                target_weights,
-                stream,
-            )?]);
         }
         if batch != anchors.len() || batch != pos0s.len() {
             bail!(

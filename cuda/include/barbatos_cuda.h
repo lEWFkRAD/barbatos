@@ -1927,6 +1927,44 @@ int32_t barbatos_qdf2_select_batch(
     void* stream
 );
 
+int32_t barbatos_qdf2_pack_taps_q8_1_indexed(
+    const float* tap,
+    int32_t tap_stride_rows,
+    const int32_t* commit_meta,
+    int32_t total_rows,
+    void* out_q8_1,
+    void* stream
+);
+
+int32_t barbatos_qdf2_kv_commit_all_layers_batch(
+    const float* kb,
+    const float* vb,
+    const uint64_t* k_norm_ptrs,
+    float eps,
+    float rope_base,
+    const int32_t* commit_meta,
+    const uint64_t* k_rings_dev,
+    const uint64_t* v_rings_dev,
+    int32_t n_layers,
+    int32_t batch,
+    int32_t total_rows,
+    int32_t cap,
+    void* stream
+);
+
+int32_t barbatos_qdf2_top16_mapped(
+    const float* logits,
+    int32_t n_drafts,
+    int32_t n_vocab,
+    int32_t n_cols,
+    const int32_t* col_map,
+    float cap,
+    void* scratch,
+    int32_t* cand_out,
+    float* tail_lse_out,
+    void* stream
+);
+
 
 // ---- Qwen3-VL Vision Tower (qwen4_vision.cu) ----
 // F32 activations, BF16 weights as stored in the pack's vision/mmproj section.

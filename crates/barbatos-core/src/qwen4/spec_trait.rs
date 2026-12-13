@@ -230,6 +230,39 @@ pub trait Qwen4Drafter: Send {
         backend: &Qwen4DraftBackend<'_>,
     ) -> Result<()>;
 
+    fn on_commit_batch(
+        &mut self,
+        slot_states: &mut [&mut Qwen4SpecSlotState],
+        start_idxs: &[usize],
+        counts: &[usize],
+        pos0s: &[usize],
+        backend: &Qwen4DraftBackend<'_>,
+    ) -> Result<()> {
+        if slot_states.len() != start_idxs.len()
+            || slot_states.len() != counts.len()
+            || slot_states.len() != pos0s.len()
+        {
+            bail!(
+                "Qwen4Drafter::on_commit_batch length mismatch: slots={} start_idxs={} counts={} pos0s={}",
+                slot_states.len(),
+                start_idxs.len(),
+                counts.len(),
+                pos0s.len()
+            );
+        }
+        for (((st, &s0), &cnt), &p0) in slot_states
+            .iter_mut()
+            .zip(start_idxs.iter())
+            .zip(counts.iter())
+            .zip(pos0s.iter())
+        {
+            if cnt > 0 {
+                self.on_commit(st, s0, cnt, p0, backend)?;
+            }
+        }
+        Ok(())
+    }
+
     fn on_rollback(&mut self, slot_state: &mut Qwen4SpecSlotState, keep_pos: usize);
 
     fn draft_single(
@@ -318,6 +351,28 @@ impl Qwen4Drafter for Qwen4Dflash2Runtime {
             }
         };
         self.commit_taps(df2_slot, start_idx, count, pos0, stream)
+    }
+
+    fn on_commit_batch(
+        &mut self,
+        slot_states: &mut [&mut Qwen4SpecSlotState],
+        start_idxs: &[usize],
+        counts: &[usize],
+        pos0s: &[usize],
+        backend: &Qwen4DraftBackend<'_>,
+    ) -> Result<()> {
+        let stream = backend.stream.ok_or_else(|| {
+            anyhow::anyhow!("Qwen4Dflash2Runtime::on_commit_batch requires CudaStream")
+        })?;
+        let n_layers = self.weights.layers.len();
+        let mut df2_slots: Vec<&mut Qwen4Dflash2SlotState> = Vec::with_capacity(slot_states.len());
+        for st in slot_states.iter_mut() {
+            if st.dflash2.is_none() {
+                st.dflash2 = Some(Qwen4Dflash2SlotState::alloc(n_layers, stream)?);
+            }
+            df2_slots.push(st.dflash2.as_mut().unwrap());
+        }
+        self.commit_taps_batch(&mut df2_slots, start_idxs, counts, pos0s, stream)
     }
 
     fn on_rollback(&mut self, slot_state: &mut Qwen4SpecSlotState, keep_pos: usize) {
