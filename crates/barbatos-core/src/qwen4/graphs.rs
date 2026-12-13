@@ -1171,6 +1171,87 @@ impl Qwen4Executor {
         }
         Ok(out_ids.into_iter().map(|x| x.max(0) as u32).collect())
     }
+
+    /// Wave B2 (MOD-300): Pre-warm hot CUDA Graph banks at startup so early requests
+    /// never pay cold capture latency spikes (100-400 ms) and toggling between greedy
+    /// and sampled modes hits already-resident slot-agnostic graphs immediately.
+    ///
+    /// Respects `graph_capture_min_free_bytes()` before each capture and resets all
+    /// touched dummy slots cleanly on return. Gated by `BARBATOS_QWEN4_PREWARM_GRAPHS=1`.
+    pub fn prewarm_hot_cuda_graphs_refs(
+        &mut self,
+        slots: &mut [&mut Qwen4SlotStateGpu],
+    ) -> usize {
+        if !qwen4_graphs_enabled() || slots.len() < 2 {
+            return 0;
+        }
+        let max_b = slots.len().min(super::QWEN4_BATCH_SPEC_MAX_B);
+        let t0 = std::time::Instant::now();
+        let before = self.batch_graph_captures;
+        let min_free = graph_capture_min_free_bytes();
+
+        // Seed minimal 4-token dummy prefill on slots[0..max_b] so both 1-tok decode graphs
+        // and DFlash2 batched verify graphs (if attached) have valid pos>=4 and tap rings.
+        let seed_tokens = [1u32, 2, 3, 4];
+        let want_taps = self.spec_method == SpecMethod::Dflash2 && self.dflash2.is_some();
+        for s in slots.iter_mut().take(max_b) {
+            let _ = s.reset(&self.stream);
+            if self
+                .forward_chunk_with_taps(s, &seed_tokens, false, want_taps)
+                .is_err()
+            {
+                break;
+            }
+        }
+
+        // 1. Pre-warm 1-tok slot-agnostic continuous-batching graphs for B = 2..=max_b
+        //    (these serve BOTH greedy and sampled modes via dynamic `sample_params_dev`).
+        for b in 2..=max_b {
+            if !has_free_vram_bytes(min_free) {
+                break;
+            }
+            let toks = vec![4u32; b];
+            let samplings = vec![Qwen4SamplingParams::greedy(); b];
+            let _ = self.forward_batch_1tok_sampled(&mut slots[..b], &toks, &samplings);
+        }
+
+        // 2. If DFlash2 is attached, pre-warm batched verify graphs for B = 2..=max_b
+        //    across K = 4 (3 drafts, steady state) and K = 2, 3 (trimmed/controller widths).
+        if self.spec_method == SpecMethod::Dflash2 && self.dflash2.is_some() {
+            let hist_dummy = [1u32, 2, 3, 4];
+            for b in 2..=max_b {
+                for n_drafts in [3usize, 2, 1] {
+                    if !has_free_vram_bytes(min_free) {
+                        break;
+                    }
+                    let toks = vec![4u32; b];
+                    let samplings = vec![Qwen4SamplingParams::greedy(); b];
+                    let histories: Vec<&[u32]> = vec![&hist_dummy; b];
+                    let _ = self.speculative_batch_step_sampled(
+                        &mut slots[..b],
+                        &toks,
+                        &histories,
+                        &samplings,
+                        n_drafts,
+                    );
+                }
+            }
+        }
+
+        // Cleanly reset all touched dummy slots so zero prewarm state leaks into real sessions.
+        for s in slots.iter_mut().take(max_b) {
+            let _ = s.reset(&self.stream);
+        }
+        let _ = self.stream.sync();
+        let captured = (self.batch_graph_captures - before) as usize;
+        tracing::info!(
+            captured,
+            max_b,
+            elapsed_ms = t0.elapsed().as_millis() as u64,
+            "Qwen4 pre-warmed hot CUDA graph banks"
+        );
+        captured
+    }
 }
 
 #[cfg(test)]
