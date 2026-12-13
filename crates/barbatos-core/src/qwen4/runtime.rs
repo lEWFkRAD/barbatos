@@ -301,6 +301,26 @@ impl Qwen4PeerRuntime {
             slot_uids.push(s.slot_uid);
             slots.push(Mutex::new(s));
         }
+        {
+            let mut tot_reserved = 0usize;
+            let mut tot_physical = 0usize;
+            let mut any_vmm = false;
+            for sm in &slots {
+                let s = sm.lock();
+                any_vmm |= s.vmm_paged;
+                tot_reserved += s.kv_reserved_bytes();
+                tot_physical += s.kv_physical_bytes();
+            }
+            tracing::info!(
+                n_slots,
+                max_ctx = chat_max_ctx,
+                kv_quant = kv_quant.as_str(),
+                vmm_paged = any_vmm,
+                kv_reserved_mib = tot_reserved / (1024 * 1024),
+                kv_physical_mib = tot_physical / (1024 * 1024),
+                "Qwen4 slot pool initialized"
+            );
+        }
         let mut exec = Qwen4Executor::new_with_max_passes(weights, max_passes)?;
         exec.set_kv_quant(kv_quant)?;
         let init_passes = exec.loop_cfg.passes.clamp(1, max_passes);

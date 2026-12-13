@@ -56,6 +56,29 @@ int32_t barbatos_cuda_memcpy_d2h_async(void* dst, const void* src, size_t bytes,
 int32_t barbatos_cuda_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream);
 const char* barbatos_cuda_last_error(void);
 
+// ---- CUDA Virtual Memory Management (VMM) for Dynamic Paged KV + CoW Sharing ----
+int32_t barbatos_vmm_granularity(int32_t device_id, size_t* out_granularity);
+int32_t barbatos_vmm_reserve(size_t aligned_bytes, size_t alignment, uint64_t* out_va);
+int32_t barbatos_vmm_free_va(uint64_t va, size_t aligned_bytes);
+int32_t barbatos_vmm_alloc_chunk(int32_t device_id, size_t chunk_bytes, uint64_t* out_handle);
+int32_t barbatos_vmm_release_chunk(uint64_t handle);
+int32_t barbatos_vmm_map(
+    uint64_t va,
+    size_t offset,
+    size_t chunk_bytes,
+    uint64_t handle,
+    int32_t device_id,
+    int32_t read_only
+);
+int32_t barbatos_vmm_set_access(
+    uint64_t va,
+    size_t offset,
+    size_t chunk_bytes,
+    int32_t device_id,
+    int32_t read_only
+);
+int32_t barbatos_vmm_unmap(uint64_t va, size_t offset, size_t chunk_bytes);
+
 int32_t barbatos_cuda_vec_add_f32(const float* a, const float* b, float* out, int32_t n, void* stream);
 
 // GPU-side batched argmax: out_ids[r] = argmax_j logits[r * vocab + j] (eliminates 800 KiB D2H on greedy decode!)

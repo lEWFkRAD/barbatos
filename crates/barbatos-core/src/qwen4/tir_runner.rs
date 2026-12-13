@@ -204,7 +204,7 @@ impl Qwen4PeerRuntime {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_qwen4_fork_think<C: Fn() -> bool>(
         &self,
-        parent_slot: &Qwen4SlotStateGpu,
+        parent_slot: &mut Qwen4SlotStateGpu,
         parent_slot_idx: usize,
         boundary_tok: u32,
         boundary_already_im_end: bool,

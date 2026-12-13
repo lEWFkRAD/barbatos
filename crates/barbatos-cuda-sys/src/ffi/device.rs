@@ -58,6 +58,27 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
     pub fn barbatos_cuda_last_error() -> *const c_char;
+    pub fn barbatos_vmm_granularity(device_id: i32, out_granularity: *mut usize) -> i32;
+    pub fn barbatos_vmm_reserve(aligned_bytes: usize, alignment: usize, out_va: *mut u64) -> i32;
+    pub fn barbatos_vmm_free_va(va: u64, aligned_bytes: usize) -> i32;
+    pub fn barbatos_vmm_alloc_chunk(device_id: i32, chunk_bytes: usize, out_handle: *mut u64) -> i32;
+    pub fn barbatos_vmm_release_chunk(handle: u64) -> i32;
+    pub fn barbatos_vmm_map(
+        va: u64,
+        offset: usize,
+        chunk_bytes: usize,
+        handle: u64,
+        device_id: i32,
+        read_only: i32,
+    ) -> i32;
+    pub fn barbatos_vmm_set_access(
+        va: u64,
+        offset: usize,
+        chunk_bytes: usize,
+        device_id: i32,
+        read_only: i32,
+    ) -> i32;
+    pub fn barbatos_vmm_unmap(va: u64, offset: usize, chunk_bytes: usize) -> i32;
     pub fn barbatos_cuda_vec_add_f32(
         a: *const f32,
         b: *const f32,
