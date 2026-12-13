@@ -39,6 +39,26 @@ from model_file import ModelFile, ModelWriter, TENSOR_ALIGN  # noqa: E402
 
 TYPE_ID = {"F32": 0, "F16": 1, "Q4_0": 2, "Q8_0": 8, "I64": 27, "BF16": 30, "NVFP4": 40}
 
+# --- Stick "IQ3-equivalent" recipe (portable-modesty-stick PLAN.md, Phase 1) ---
+# Only formats the Barbatos loader/executor has kernels for, pushed to their
+# floor: experts NVFP4 on all 40 layers (no Q8_0 coda), PLE stays Q4_0,
+# token_embd / lm_head / hyper-connection down+up stored Q8_0 (the runtime
+# already converts those BF16->Q8_0 at load; storing Q8_0 is byte-savings with
+# no functional delta), MTP skipped (the slim engine dropped MTP; the
+# production Obliterated pack ships no MTP either).
+STICK_IQ3_LAYER_OVERRIDES = {
+    "attn_hyper_connection.input_mix_weight_down.weight": ("hc_attn_down.weight", "Q8_0", "id"),
+    "attn_hyper_connection.input_mix_weight_up.weight": ("hc_attn_up.weight", "Q8_0", "id"),
+    "mlp_hyper_connection.input_mix_weight_down.weight": ("hc_ffn_down.weight", "Q8_0", "id"),
+    "mlp_hyper_connection.input_mix_weight_up.weight": ("hc_ffn_up.weight", "Q8_0", "id"),
+}
+STICK_IQ3_GLOBAL_OVERRIDES = {
+    "model.language_model.embed_tokens.weight": ("token_embd.weight", "Q8_0", "id"),
+    "lm_head.weight": ("output.weight", "Q8_0", "id"),
+    "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight": ("output_hc_down.weight", "Q8_0", "id"),
+    "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight": ("output_hc_up.weight", "Q8_0", "id"),
+}
+
 GDN_K_HEADS = 16
 GDN_V_HEADS = 32
 GDN_HEAD_DIM = 128
@@ -525,12 +545,21 @@ def build_pack(
     q8_coda_start: int = 36,
     tokenizer_basalt: pathlib.Path | None = None,
     pack_name: str | None = None,
+    recipe: str = "production",
 ) -> None:
     t_start = time.time()
     q = CudaQuantizer(so_path)
     run_self_test(q)
 
     idx = SafetensorsIndex(model_dir)
+    stick = recipe == "stick-iq3"
+    layer_rules = dict(LAYER_RULES)
+    global_rules_src = dict(GLOBAL_RULES)
+    if stick:
+        layer_rules.update(STICK_IQ3_LAYER_OVERRIDES)
+        global_rules_src.update(STICK_IQ3_GLOBAL_OVERRIDES)
+        q8_coda_start = 10 ** 9  # all-NVFP4 experts, no Q8_0 coda
+    print(f"[pack] recipe={recipe} q8_coda_start={q8_coda_start} skip_mtp={stick}", flush=True)
     tc = idx.text
     n_layers = int(tc["num_hidden_layers"])
     assert n_layers == 40
@@ -555,7 +584,7 @@ def build_pack(
 
     try:
         # 1. Routed experts (L0..35 NVFP4, L36..39 Q8_0)
-        print("[pack] 1/6 Packing 40 layers x 256 routed experts (NVFP4 + Q8_0 coda)...", flush=True)
+        print(f"[pack] 1/6 Packing 40 layers x 256 routed experts (recipe={recipe})...", flush=True)
         lm_layers_pfx = f"{idx.lm_prefix}.layers"
         exp_gen, exp_layout = pack_experts_chunks(idx, q, lm_layers_pfx, n_layers, q8_coda_start)
         writer.add_chunks("experts", exp_gen)
@@ -565,7 +594,7 @@ def build_pack(
         writer.add_bytes("experts.layout", ("\n".join(layout_lines) + "\n").encode("utf-8"))
 
         # 2. MTP routed experts (1 layer NVFP4, optional if stripped)
-        if "mtp.layers.0.mlp.experts.gate_up_proj" in idx.t:
+        if not stick and "mtp.layers.0.mlp.experts.gate_up_proj" in idx.t:
             print("[pack] 2/6 Packing MTP routed experts (NVFP4)...", flush=True)
             mtp_gen, mtp_layout = pack_experts_chunks(idx, q, "mtp.layers", 1, 999)
             writer.add_chunks("mtp/experts", mtp_gen)
@@ -579,14 +608,16 @@ def build_pack(
         gguf_plan: list[tuple[str, str, str, str, tuple[int, int] | None]] = []
         idx_q_rows = int(tc["indexer_n_heads"]) * int(tc["indexer_head_dim"])  # 4 * 128 = 512
 
-        global_rules = dict(GLOBAL_RULES)
+        global_rules = dict(global_rules_src)
         if idx.lm_prefix == "model":
-            for k, val in list(GLOBAL_RULES.items()):
+            for k, val in list(global_rules_src.items()):
                 if k.startswith("model.language_model."):
                     global_rules[k.replace("model.language_model.", "model.", 1)] = val
         lm_layer_re = re.compile(rf"^{re.escape(lm_layers_pfx)}\.(\d+)\.(.+)$")
 
         for k in idx.order:
+            if stick and k.startswith("mtp."):
+                continue
             if k in global_rules:
                 dst, ty, how = global_rules[k]
                 gguf_plan.append((dst, k, ty, how, None))
@@ -601,8 +632,8 @@ def build_pack(
                     gguf_plan.append((f"blk.{l}.indexer.q_proj.weight", k, "BF16", "id", (0, idx_q_rows)))
                     gguf_plan.append((f"blk.{l}.indexer.k_proj.weight", k, "BF16", "id", (idx_q_rows, tot_r)))
                     continue
-                if suf in LAYER_RULES:
-                    dst, ty, how = LAYER_RULES[suf]
+                if suf in layer_rules:
+                    dst, ty, how = layer_rules[suf]
                     gguf_plan.append((f"blk.{l}.{dst}", k, ty, how, None))
                 else:
                     raise RuntimeError(f"Unmapped language_model tensor: {k}")
@@ -617,8 +648,8 @@ def build_pack(
                     gguf_plan.append((f"mtp.blk.{l}.indexer.q_proj.weight", k, "BF16", "id", (0, idx_q_rows)))
                     gguf_plan.append((f"mtp.blk.{l}.indexer.k_proj.weight", k, "BF16", "id", (idx_q_rows, tot_r)))
                     continue
-                if suf in LAYER_RULES:
-                    dst, ty, how = LAYER_RULES[suf]
+                if suf in layer_rules:
+                    dst, ty, how = layer_rules[suf]
                     gguf_plan.append((f"mtp.blk.{l}.{dst}", k, ty, how, None))
                 else:
                     raise RuntimeError(f"Unmapped mtp tensor: {k}")
@@ -786,6 +817,7 @@ def build_pack(
             "arch": "qwen4_moe",
             "name": eff_name,
             "format_version": 2,
+            "recipe": recipe,
             "gguf_kv": gguf_kv,
             "ple_layout": {
                 "section": "ple",
@@ -832,6 +864,7 @@ def main() -> None:
     ap.add_argument("--tokenizer-basalt", default="/home/jeffrey-watts/models/Qwen4-35B-A3B-Looped-Gen4-NVFP4-q8coda.basalt")
     ap.add_argument("--so", default="/home/jeffrey-watts/barbatos/tools/libqwen4_quant.so")
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--recipe", choices=["production", "stick-iq3"], default="production")
     args = ap.parse_args()
 
     if args.self_test:
@@ -849,6 +882,7 @@ def main() -> None:
         so_path=pathlib.Path(args.so),
         tokenizer_basalt=pathlib.Path(args.tokenizer_basalt) if args.tokenizer_basalt else None,
         pack_name=args.name,
+        recipe=args.recipe,
     )
 
 
