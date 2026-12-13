@@ -84,6 +84,14 @@ pub(super) enum Qwen4SlotTarget<'a, 'b> {
         slots: &'a mut [&'b mut Qwen4SlotStateGpu],
         k_steps: usize,
     },
+    /// Piggyback mixed prefill + decode in ONE shared 40-layer forward pass:
+    /// rows `[0..prefill_rows]` advance `prefill`, while rows `[prefill_rows..prefill_rows+B]`
+    /// advance `decode_slots` by 1 token each and compute logits/sampling ONLY for the `B` decode rows.
+    Mixed {
+        prefill: &'a mut Qwen4SlotStateGpu,
+        prefill_rows: usize,
+        decode_slots: &'a mut [&'b mut Qwen4SlotStateGpu],
+    },
 }
 
 /// Runtime loop schedule override for Qwen4-35B-A3B (defaults to Gen-5 adaptive HC exit `[16,24) x 2, alpha=0.35`).

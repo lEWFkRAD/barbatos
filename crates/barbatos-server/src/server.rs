@@ -684,6 +684,7 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
         0.0
     };
     let (cb_steps, cb_toks) = p.continuous_batch_stats();
+    let (pb_steps, pb_prefill_toks) = p.piggyback_stats();
     let (
         tok_read,
         tok_prefill_eval,
@@ -723,6 +724,8 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
         "qwen4_graph_replays": reps,
         "qwen4_continuous_batch_steps": cb_steps,
         "qwen4_continuous_batch_tokens": cb_toks,
+        "qwen4_piggyback_steps": pb_steps,
+        "qwen4_piggyback_prefill_tokens": pb_prefill_toks,
         "spec_method": p.spec_method().as_str(),
         "qwen4_dflash2_loaded": df2.is_some(),
         "qwen4_dflash2_steps": df_steps,
