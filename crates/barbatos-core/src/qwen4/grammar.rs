@@ -1310,8 +1310,11 @@ impl JsonGrammarState {
             }
         }
 
-        // Rare fallback if fewer than `want_k` valid tokens appeared in the top-256 logits.
-        if candidates.is_empty() || (sampling.top_k > 0 && candidates.len() < want_k) {
+        // Only fall back to full-vocab scan if ZERO valid tokens appeared in the top-256 logits.
+        // Structural JSON tokens (like `:`, `{`, `}`, or a single schema key) legitimately have
+        // fewer than `top_k` valid tokens in the entire vocabulary; falling back when `candidates`
+        // is already non-empty would unnecessarily scan all 151K tokens on every punctuation step!
+        if candidates.is_empty() {
             candidates.clear();
             if complete {
                 for &stop_id in &vocab.stop_tokens {
