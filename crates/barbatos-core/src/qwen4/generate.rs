@@ -1490,7 +1490,17 @@ impl Qwen4PeerRuntime {
             stop_tail: String::new(),
             hit_stop_seq: false,
         };
-        let mut loop_guard = Qwen4LoopGuard::new(prepared.reasoning_budget_tokens, !thinking_disabled);
+        // Always reserve answer tokens at the tail of `max_tokens` so `thinking_level=max`
+        // (`reasoning_budget_tokens: None`) and multi-hop TIR turns cleanly close `</think>`
+        // before hitting `finish_reason=length` with zero visible content (preventing empty retries).
+        let answer_reserve = (max_tokens / 4).min(2048);
+        let hard_think_ceiling =
+            (max_tokens > 256).then(|| max_tokens.saturating_sub(answer_reserve).max(128));
+        let mut loop_guard = Qwen4LoopGuard::new_with_ceiling(
+            prepared.reasoning_budget_tokens,
+            hard_think_ceiling,
+            !thinking_disabled,
+        );
         let is_qwen4_stop_tok = |tok: u32| -> bool {
             tok == self.tokenizer.eos_token_id
                 || tok == self.tokenizer.im_end_id
