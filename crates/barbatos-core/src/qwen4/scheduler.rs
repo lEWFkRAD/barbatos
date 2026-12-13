@@ -717,10 +717,13 @@ impl Qwen4PeerRuntime {
             return (0, self.slots[0].lock());
         }
         let pool = self.num_chat_lanes().max(1);
-        // Reserve 2 interactive-first lanes when pool >= 6 (or 1 when pool >= 4) so background
-        // subagents and remote batch jobs cannot saturate every slot and block interactive chat turns.
+        // Reserve interactive-first lanes (4 when pool >= 12, 2 when pool >= 6, 1 when pool >= 4)
+        // so background bursts (e.g. Hindsight fact extraction, subagents, batch jobs) cannot
+        // evict warm interactive Modesty sessions or their shared system-prompt `prefix_snap`.
         let bg_slot_start = if !is_background {
             0
+        } else if pool >= 12 {
+            4
         } else if pool >= 6 {
             2
         } else if pool >= 4 {
