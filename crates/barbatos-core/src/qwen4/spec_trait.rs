@@ -265,6 +265,12 @@ pub trait Qwen4Drafter: Send {
 
     fn on_rollback(&mut self, slot_state: &mut Qwen4SpecSlotState, keep_pos: usize);
 
+    /// Draft up to `n_drafts` tokens for a single lane.
+    ///
+    /// Score contract: returns `(draft_token_ids, confidences)` where both vectors
+    /// have length `n_drafts` (clamped to `max_drafts()`) and every confidence is a
+    /// finite probability in `0.0..=1.0` (matching single-lane `df2_draft_conf` and
+    /// batch `df2_batch_conf` threshold semantics).
     fn draft_single(
         &mut self,
         slot_state: &mut Qwen4SpecSlotState,
@@ -274,6 +280,10 @@ pub trait Qwen4Drafter: Send {
         backend: &Qwen4DraftBackend<'_>,
     ) -> Result<(Vec<u32>, Vec<f32>)>;
 
+    /// Batched variant of [`Self::draft_single`].
+    ///
+    /// Score contract: returns one `(draft_token_ids, confidences)` pair per lane in
+    /// input order, each with length `n_drafts` and finite probabilities in `0.0..=1.0`.
     fn draft_batch(
         &mut self,
         slot_states: &mut [&mut Qwen4SpecSlotState],

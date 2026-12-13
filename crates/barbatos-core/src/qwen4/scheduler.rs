@@ -17,6 +17,7 @@ pub(super) struct Qwen4BatchReq {
     history_len: usize,
     token: u32,
     max_drafts: usize,
+    bypasses: u32,
     sampling: Qwen4SamplingParams,
     passes: usize,
     is_background: bool,
@@ -168,6 +169,7 @@ impl Qwen4PeerRuntime {
             history_len: history.len(),
             token,
             max_drafts,
+            bypasses: 0,
             sampling,
             passes,
             is_background,
@@ -324,45 +326,23 @@ impl Qwen4PeerRuntime {
                     break;
                 }
             }
-            if let Some(first) = st.queue.pop_front() {
-                let key_passes = first.passes;
-                let interactive_head = !first.is_background;
-                let interactive_queued = if interactive_head {
-                    1 + st
-                        .queue
-                        .iter()
-                        .filter(|r| !r.is_background && r.passes == key_passes)
-                        .count()
-                } else {
-                    0
-                };
-                // When no prefill is waiting AND interactive count is within `df2_max_batch`,
-                // keep background decode turns out so interactive keeps small-batch DFlash2 speed.
-                // When piggybacking a prefill chunk (K=1 anyway), merge all decoders so every
-                // active lane rides the shared weight pass!
-                let has_matching_prefill = st
-                    .prefill_queue
-                    .iter()
-                    .any(|pr| pr.passes == key_passes);
-                let defer_bg = !has_matching_prefill
-                    && interactive_head
-                    && interactive_queued <= self.df2_max_batch;
-                let mut b = Vec::with_capacity(max_b);
-                b.push(first);
-                let mut i = 0usize;
-                while b.len() < max_b && i < st.queue.len() {
-                    if st.queue[i].passes == key_passes {
-                        if defer_bg && st.queue[i].is_background {
-                            i += 1;
-                            continue;
-                        }
-                        b.push(st.queue.remove(i).unwrap());
-                    } else {
-                        i += 1;
-                    }
-                }
-                // Canonical slot ordering collapses all B! arrival permutations into 1 cached CUDA Graph!
-                b.sort_by_key(|r| r.slot_ptr as usize);
+            // Optional fairness at selection only. Never detach a waiting caller.
+            // Note: read once on first batch step via OnceLock.
+            static BYPASS_LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            let limit = *BYPASS_LIMIT.get_or_init(|| {
+                parse_bg_bypass_limit(std::env::var("BARBATOS_QWEN4_BG_BYPASS_LIMIT").ok().as_deref())
+            });
+            if !st.queue.is_empty() {
+                let st_ref = &mut *st;
+                let prefill_queue = &st_ref.prefill_queue;
+                let b = select_decode_batch(
+                    &mut st_ref.queue,
+                    |passes| prefill_queue.iter().any(|pr| pr.passes == passes),
+                    max_b,
+                    self.df2_max_batch,
+                    limit,
+                );
+                let key_passes = b[0].passes;
                 // Pop at most ONE compatible prefill chunk to piggyback on this decode batch.
                 let pr = st
                     .prefill_queue
@@ -989,6 +969,7 @@ mod tests {
             history_len: 0,
             token: 0,
             max_drafts: 0,
+            bypasses: 0,
             sampling: Qwen4SamplingParams::greedy(),
             passes: 1,
             is_background: false,
@@ -1077,4 +1058,240 @@ mod tests {
         assert!(res.as_ref().unwrap_err().contains("panicked"));
     }
 
+}
+
+fn parse_bg_bypass_limit(raw: Option<&str>) -> u32 {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    match s.parse::<u32>() {
+        Ok(v) => v,
+        Err(_) => {
+            tracing::warn!(
+                raw = %s,
+                "invalid BARBATOS_QWEN4_BG_BYPASS_LIMIT; keeping disabled (0)"
+            );
+            0
+        }
+    }
+}
+
+fn due_background_index(mut rows: impl Iterator<Item = (bool, u32)>, limit: u32) -> Option<usize> {
+    if limit == 0 {
+        return None;
+    }
+    rows.position(|(background, bypasses)| background && bypasses >= limit)
+}
+
+/// Select the next decode batch from `queue` under the queue lock.
+///
+/// With `bypass_limit == 0` (default), behavior is identical to `cba4a02`: pop the
+/// head request, defer background decoders when an interactive head fits within
+/// `df2_max_batch` and no matching prefill is waiting, and sort by `slot_ptr`.
+///
+/// With `bypass_limit > 0`, at most ONE oldest due background request (`bypasses >= limit`)
+/// is promoted to head (preserving relative FIFO order of all other requests). When
+/// compatible interactive requests are waiting and `1 + interactive_waiting <= df2_max_batch`
+/// with no matching prefill, `defer_bg` stays active for the *remaining* background requests
+/// ("serve-due-only") so promoting one aged background lane never drags the entire
+/// background queue into an interactive DFlash2 small-batch step.
+fn select_decode_batch(
+    queue: &mut std::collections::VecDeque<Qwen4BatchReq>,
+    has_matching_prefill_fn: impl Fn(usize) -> bool,
+    max_b: usize,
+    df2_max_batch: usize,
+    bypass_limit: u32,
+) -> Vec<Qwen4BatchReq> {
+    let promoted_due_bg = if let Some(index) = due_background_index(
+        queue.iter().map(|r| (r.is_background, r.bypasses)),
+        bypass_limit,
+    ) {
+        // Preserve relative order of every other request.
+        queue.make_contiguous()[..=index].rotate_right(1);
+        true
+    } else {
+        false
+    };
+    let Some(first) = queue.pop_front() else {
+        return Vec::new();
+    };
+    let key_passes = first.passes;
+    let interactive_head = !first.is_background;
+    let interactive_compatible = queue
+        .iter()
+        .filter(|r| !r.is_background && r.passes == key_passes)
+        .count();
+    let has_matching_prefill = has_matching_prefill_fn(key_passes);
+    // When no prefill is waiting:
+    // - If head is interactive and total compatible interactive count <= df2_max_batch, defer bg.
+    // - If head is a single promoted due bg AND interactive work is waiting AND
+    //   (1 + interactive_compatible) <= df2_max_batch, still defer OTHER bg requests
+    //   ("serve-due-only") so interactive keeps small-batch DFlash2 speed.
+    let defer_bg = if has_matching_prefill {
+        false
+    } else if interactive_head {
+        (1 + interactive_compatible) <= df2_max_batch
+    } else if promoted_due_bg && interactive_compatible > 0 {
+        (1 + interactive_compatible) <= df2_max_batch
+    } else {
+        false
+    };
+    let mut b = Vec::with_capacity(max_b);
+    b.push(first);
+    let mut i = 0usize;
+    while b.len() < max_b && i < queue.len() {
+        if queue[i].passes == key_passes {
+            if defer_bg && queue[i].is_background {
+                i += 1;
+                continue;
+            }
+            b.push(queue.remove(i).unwrap());
+        } else {
+            i += 1;
+        }
+    }
+    // Canonical slot ordering collapses all B! arrival permutations into 1 cached CUDA Graph!
+    b.sort_by_key(|r| r.slot_ptr as usize);
+    if bypass_limit > 0 && (interactive_head || defer_bg) {
+        for r in queue.iter_mut().filter(|r| r.is_background) {
+            r.bypasses = r.bypasses.saturating_add(1);
+        }
+    }
+    b
+}
+
+#[cfg(test)]
+mod bm_queue_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    fn mk_req(id: usize, is_background: bool, passes: usize, max_drafts: usize, bypasses: u32) -> Qwen4BatchReq {
+        Qwen4BatchReq {
+            slot_ptr: id as *mut Qwen4SlotStateGpu,
+            history_ptr: std::ptr::null(),
+            history_len: 0,
+            token: id as u32,
+            max_drafts,
+            bypasses,
+            sampling: Qwen4SamplingParams::greedy(),
+            passes,
+            is_background,
+            reply: Arc::new((
+                std::sync::atomic::AtomicBool::new(false),
+                std::sync::Mutex::new(None),
+            )),
+        }
+    }
+
+    #[test]
+    fn bm_queue_aging_and_env_parsing() {
+        assert_eq!(parse_bg_bypass_limit(None), 0);
+        assert_eq!(parse_bg_bypass_limit(Some("")), 0);
+        assert_eq!(parse_bg_bypass_limit(Some("0")), 0);
+        assert_eq!(parse_bg_bypass_limit(Some(" 4 ")), 4);
+        assert_eq!(parse_bg_bypass_limit(Some("-1")), 0);
+        assert_eq!(parse_bg_bypass_limit(Some("abc")), 0);
+
+        let rows = [(false, 0), (false, 0), (true, 0), (false, 0), (false, 0), (true, 1)];
+        assert_eq!(due_background_index(rows.into_iter(), 1), Some(5));
+        assert_eq!(due_background_index(rows.into_iter(), 99), None);
+        let burst = [(false, 90), (true, 3), (true, 7)];
+        assert_eq!(due_background_index(burst.into_iter(), 3), Some(1));
+        assert_eq!(due_background_index(burst.into_iter(), 0), None);
+        assert_eq!(due_background_index(std::iter::empty(), 1), None);
+        for age in 0..=3 {
+            let queue = [(false, 0), (true, age)];
+            assert_eq!(due_background_index(queue.into_iter(), 3), (age == 3).then_some(1));
+        }
+    }
+
+    #[test]
+    fn bm_queue_default_limit_zero_matches_legacy_defer_and_prefill_merge() {
+        let mut q = VecDeque::from([
+            mk_req(10, false, 1, 3, 0),
+            mk_req(20, true, 1, 3, 5),
+            mk_req(30, false, 1, 0, 0),
+            mk_req(40, false, 1, 3, 0),
+        ]);
+        // limit=0: background is deferred even with bypasses=5, and zero-budget control [3,0,3] is untouched.
+        let b = select_decode_batch(&mut q, |_| false, 8, 6, 0);
+        let ids: Vec<u32> = b.iter().map(|r| r.token).collect();
+        let budgets: Vec<usize> = b.iter().map(|r| r.max_drafts).collect();
+        assert_eq!(ids, vec![10, 30, 40]);
+        assert_eq!(budgets, vec![3, 0, 3]);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].token, 20);
+        assert_eq!(q[0].bypasses, 5, "limit=0 must not mutate bypasses");
+
+        // With matching prefill, all compatible decoders merge regardless of interactive_head.
+        let mut q2 = VecDeque::from([
+            mk_req(10, false, 1, 3, 0),
+            mk_req(20, true, 1, 3, 0),
+        ]);
+        let b2 = select_decode_batch(&mut q2, |p| p == 1, 8, 6, 0);
+        assert_eq!(b2.iter().map(|r| r.token).collect::<Vec<_>>(), vec![10, 20]);
+        assert!(q2.is_empty());
+    }
+
+    #[test]
+    fn bm_queue_serve_due_only_does_not_pull_extra_background_into_interactive_batch() {
+        // Queue has 2 interactive + 1 due bg (age=3) + 3 fresh bg (age=0).
+        // With df2_max_batch=4 and limit=3, promoting the due bg must form [BG_due, I1, I2] (B=3 <= 4),
+        // NOT pull all 3 fresh background lanes into B=6.
+        let mut q = VecDeque::from([
+            mk_req(1, false, 1, 3, 0),
+            mk_req(2, false, 1, 3, 0),
+            mk_req(100, true, 1, 3, 3),
+            mk_req(101, true, 1, 3, 0),
+            mk_req(102, true, 1, 3, 0),
+            mk_req(103, true, 1, 3, 0),
+        ]);
+        let b = select_decode_batch(&mut q, |_| false, 8, 4, 3);
+        let ids: Vec<u32> = b.iter().map(|r| r.token).collect();
+        assert_eq!(ids, vec![1, 2, 100], "only the single due background request should join interactive batch");
+        // Remaining 3 fresh background requests preserve FIFO order and each aged 0 -> 1.
+        let rem: Vec<(u32, u32)> = q.iter().map(|r| (r.token, r.bypasses)).collect();
+        assert_eq!(rem, vec![(101, 1), (102, 1), (103, 1)]);
+    }
+
+    #[test]
+    fn bm_queue_sustained_interactive_stream_bounds_background_deferral_and_preserves_passes() {
+        let mut q = VecDeque::from([
+            mk_req(1, false, 1, 3, 0),
+            mk_req(50, true, 1, 3, 0),
+            mk_req(60, true, 2, 3, 0), // incompatible passes=2
+        ]);
+        // Steps 1..=3: interactive runs, bg50 ages 0->1->2->3 (and bg60 ages 0->1->2->3).
+        for step in 1..=3u32 {
+            let b = select_decode_batch(&mut q, |_| false, 8, 4, 3);
+            assert_eq!(b.iter().map(|r| r.token).collect::<Vec<_>>(), vec![step]);
+            assert_eq!(q[0].token, 50);
+            assert_eq!(q[0].bypasses, step);
+            // Next interactive arrives before next step.
+            q.push_front(mk_req((step + 1) as usize, false, 1, 3, 0));
+        }
+        // Step 4: bg50 has bypasses==3 >= limit, so it is promoted and joins interactive #4.
+        // bg60 has passes=2, so it is NOT mixed into the passes=1 batch.
+        let b4 = select_decode_batch(&mut q, |_| false, 8, 4, 3);
+        assert_eq!(b4.iter().map(|r| r.token).collect::<Vec<_>>(), vec![4, 50]);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].token, 60);
+
+        // Next step with no interactive left: bg60 runs cleanly by itself.
+        let b5 = select_decode_batch(&mut q, |_| false, 8, 4, 3);
+        assert_eq!(b5.iter().map(|r| r.token).collect::<Vec<_>>(), vec![60]);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn bm_queue_background_only_merges_all_compatible_lanes() {
+        let mut q = VecDeque::from([
+            mk_req(10, true, 1, 3, 3),
+            mk_req(20, true, 1, 3, 0),
+            mk_req(30, true, 1, 3, 0),
+        ]);
+        let b = select_decode_batch(&mut q, |_| false, 8, 4, 3);
+        assert_eq!(b.iter().map(|r| r.token).collect::<Vec<_>>(), vec![10, 20, 30]);
+        assert!(q.is_empty());
+    }
 }
