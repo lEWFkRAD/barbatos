@@ -378,6 +378,9 @@ impl Qwen4PeerRuntime {
                                     .collect()
                             })
                     };
+                    if r.is_ok() {
+                        self.maybe_sample_neural_pulse(&slot_refs, &exec.stream);
+                    }
                     drop(slot_refs);
                     exec.loop_cfg.passes = orig_passes;
                     r

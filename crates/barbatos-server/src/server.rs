@@ -714,6 +714,7 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
         "last_prefill_tps": last_prefill_tps,
         "uptime_secs": uptime_secs,
         "slots_summary": slots_summary,
+        "neural_pulse": p.neural_pulse_snapshot(),
         "qwen4_df2_max_batch": p.df2_max_batch(),
         "qwen4_max_ctx": p.max_ctx(),
         "qwen4_default_passes": p.default_loop_passes(),
