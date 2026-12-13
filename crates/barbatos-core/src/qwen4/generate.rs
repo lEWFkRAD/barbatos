@@ -1317,28 +1317,38 @@ impl Qwen4PeerRuntime {
             }
             _ => None,
         };
-        let (next_tok, first_topk) = {
+        let (next_tok, first_topk) = if let Some(gram) = prefill_grammar {
+            let vocab = self.vocab_grammar_index();
+            let logits = {
+                let mut exec = self.exec.lock();
+                let orig_passes = exec.loop_cfg.passes;
+                if let Some(p) = passes_override {
+                    exec.loop_cfg.passes = p.clamp(1, self.max_passes);
+                }
+                let res = exec.forward_tokens_logits(slot, &prompt_ids[tail_start..]);
+                if res.is_ok() && !use_overlay && text_prefix_limit > 0 {
+                    slot.prefix_tokens = prompt_ids[..text_prefix_limit].to_vec();
+                    slot.prefix_passes = active_passes;
+                }
+                exec.loop_cfg.passes = orig_passes;
+                res?
+            };
+            // Sample on CPU strictly AFTER releasing `self.exec.lock()` so other GPU lanes never stall.
+            let tok = gram.sample_valid_token(
+                &logits,
+                &vocab,
+                sampling,
+                (slot.pos as u64) ^ 0x517c_c1b7,
+            );
+            (tok, None)
+        } else {
             let mut exec = self.exec.lock();
             let orig_passes = exec.loop_cfg.passes;
             if let Some(p) = passes_override {
                 exec.loop_cfg.passes = p.clamp(1, self.max_passes);
             }
             let ov_ref = overlay_opt.map(|o| o.as_ref());
-            let first_tok_res: Result<(u32, Option<TopKLogitSummary>)> = if let Some(gram) =
-                prefill_grammar
-            {
-                let vocab = self.vocab_grammar_index();
-                exec.forward_tokens_logits(slot, &prompt_ids[tail_start..])
-                    .map(|logits| {
-                        let tok = gram.sample_valid_token(
-                            &logits,
-                            &vocab,
-                            sampling,
-                            (slot.pos as u64) ^ 0x517c_c1b7,
-                        );
-                        (tok, None)
-                    })
-            } else if vision.is_some() {
+            let first_tok_res: Result<(u32, Option<TopKLogitSummary>)> = if vision.is_some() {
                 exec.forward_tokens_sampled_with_vision_and_topk(
                     slot,
                     &prompt_ids[tail_start..],
@@ -2008,6 +2018,31 @@ impl Qwen4PeerRuntime {
                     Some(active_passes),
                     is_background,
                 )?)
+            } else if grammar_active {
+                let gram = grammar_state.as_ref().unwrap();
+                let vocab = grammar_vocab.as_ref().unwrap();
+                let logits = {
+                    let mut exec = self.exec.lock();
+                    let orig_passes = exec.loop_cfg.passes;
+                    if let Some(p) = passes_override {
+                        exec.loop_cfg.passes = p.clamp(1, self.max_passes);
+                    }
+                    let res = exec.forward_tokens_logits(slot, &[next]);
+                    if res.is_ok() {
+                        self.maybe_sample_neural_pulse_single(slot, &exec.stream);
+                    }
+                    exec.loop_cfg.passes = orig_passes;
+                    res?
+                };
+                // Sample on CPU strictly AFTER releasing `self.exec.lock()` so concurrent GPU lanes never stall.
+                next = gram.sample_valid_token(
+                    &logits,
+                    vocab,
+                    sampling,
+                    (slot.pos as u64) ^ ((ps.step_toks as u64) << 16),
+                );
+                next_topk = None;
+                None
             } else {
                 let mut exec = self.exec.lock();
                 let orig_passes = exec.loop_cfg.passes;
@@ -2017,20 +2052,7 @@ impl Qwen4PeerRuntime {
                 let ov_ref = overlay_opt.map(|o| o.as_ref());
                 // Single-lane (`C=1`): active drafter (DFlash2 Block-8) + Prompt-Lookup
                 // works for BOTH greedy AND temp>0 via exact Draft + Target-Sample Matching!
-                let step_res = if grammar_active {
-                    let gram = grammar_state.as_ref().unwrap();
-                    let vocab = grammar_vocab.as_ref().unwrap();
-                    exec.forward_tokens_logits(slot, &[next]).map(|logits| {
-                        next = gram.sample_valid_token(
-                            &logits,
-                            vocab,
-                            sampling,
-                            (slot.pos as u64) ^ ((ps.step_toks as u64) << 16),
-                        );
-                        next_topk = None;
-                        None
-                    })
-                } else if spec_allowed
+                let step_res = if spec_allowed
                     && !want_logprobs
                     && exec.has_active_drafter()
                     && remaining >= 2
