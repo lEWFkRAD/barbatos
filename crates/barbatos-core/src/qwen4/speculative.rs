@@ -690,8 +690,8 @@ impl Qwen4Executor {
         self.last_spec_verify_rows = 0;
         self.last_spec_was_batch = true;
 
-        let n_drafts = n_drafts.clamp(1, QWEN4_BATCH_SPEC_MAX_K - 1);
-        let k_steps = 1 + n_drafts;
+        let mut n_drafts = n_drafts.clamp(1, QWEN4_BATCH_SPEC_MAX_K - 1);
+        let mut k_steps = 1 + n_drafts;
         if b_len < 2
             || b_len > QWEN4_BATCH_SPEC_MAX_B
             || self.spec_method != SpecMethod::Dflash2
@@ -758,6 +758,10 @@ impl Qwen4Executor {
         static BATCH_PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let prof_b = *BATCH_PROF
             .get_or_init(|| std::env::var("BARBATOS_QWEN4_BATCH_PROF").as_deref() == Ok("1"));
+        static CONF_TRIM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let conf_trim = *CONF_TRIM
+            .get_or_init(|| std::env::var("BARBATOS_QWEN4_CONF_TRIM").as_deref() == Ok("1"));
+        let need_shadow = prof_b || conf_trim;
         static DISABLE_LOOKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let allow_lookup =
             !*DISABLE_LOOKUP.get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_LOOKUP").is_ok());
@@ -765,6 +769,7 @@ impl Qwen4Executor {
         let mut shadow = [None; QWEN4_BATCH_SPEC_MAX_B];
         let mut drafts_opt: Vec<Option<Vec<u32>>> = vec![None; b_len];
         let mut gpu_indices: Vec<usize> = Vec::with_capacity(b_len);
+        self.last_batch_gpu_mask = [false; QWEN4_BATCH_SPEC_MAX_B];
         for bi in 0..b_len {
             if allow_lookup {
                 if let Some(lkp) = Self::prompt_lookup_draft(histories[bi], anchors[bi], n_drafts) {
@@ -775,6 +780,7 @@ impl Qwen4Executor {
                 }
             }
             gpu_indices.push(bi);
+            self.last_batch_gpu_mask[bi] = true;
         }
         if !gpu_indices.is_empty() {
             let backend = Qwen4DraftBackend::gpu(&self.weights, &self.stream);
@@ -783,7 +789,7 @@ impl Qwen4Executor {
                 let bi = gpu_indices[0];
                 let (d_ids, scores) = df2
                     .draft_single(&mut slots[bi].spec, anchors[bi], pos0s[bi], n_drafts, &backend)?;
-                if prof_b {
+                if need_shadow {
                     shadow[bi] = shadow_draft_keep(&scores, n_drafts, self.df2_batch_conf);
                 }
                 drafts_opt[bi] = Some(d_ids);
@@ -800,13 +806,28 @@ impl Qwen4Executor {
                 let batch_drafts =
                     df2.draft_batch(&mut spec_refs, &gpu_anchors, &gpu_pos0s, n_drafts, &backend)?;
                 for (&bi, (d_ids, scores)) in gpu_indices.iter().zip(batch_drafts.into_iter()) {
-                    if prof_b {
+                    if need_shadow {
                         shadow[bi] = shadow_draft_keep(&scores, n_drafts, self.df2_batch_conf);
                     }
                     drafts_opt[bi] = Some(d_ids);
                 }
             }
         }
+        // Wave A2: Confidence-gated common-width batch trimming (opt-in via BARBATOS_QWEN4_CONF_TRIM=1).
+        // Only trims when ALL lanes are GPU-scored with valid probabilities and agree on a smaller
+        // common width `max_i(keep_i) < n_drafts`. Exact verification is preserved for every token.
+        if conf_trim {
+            let eff_drafts =
+                common_width_trimmed_drafts(&shadow, b_len, gpu_indices.len(), n_drafts);
+            if eff_drafts < n_drafts {
+                for slot_d in drafts_opt.iter_mut().flatten() {
+                    slot_d.truncate(eff_drafts);
+                }
+                n_drafts = eff_drafts;
+                k_steps = 1 + n_drafts;
+            }
+        }
+        self.last_batch_eff_drafts = n_drafts;
         let mut drafts_per_lane: Vec<Vec<u32>> = Vec::with_capacity(b_len);
         let mut flat_tokens: Vec<u32> = Vec::with_capacity(b_len * k_steps);
         for bi in 0..b_len {
@@ -1370,9 +1391,63 @@ impl ShadowBatchSummary {
     }
 }
 
+/// Compute common-width batch draft count from per-lane confidence proposals.
+///
+/// Only reduces `requested` when EVERY lane in `0..b_len` was GPU-drafted
+/// (`gpu_count == b_len`) and produced a valid `Some(keep)` score. Lookup lanes
+/// have no confidence score and typically high acceptance, so mixed batches keep
+/// the full `requested` width.
+fn common_width_trimmed_drafts(
+    shadow: &[Option<usize>],
+    b_len: usize,
+    gpu_count: usize,
+    requested: usize,
+) -> usize {
+    if requested <= 1 || b_len == 0 || gpu_count != b_len || shadow.len() < b_len {
+        return requested;
+    }
+    let mut max_keep = 1usize;
+    for &opt in &shadow[..b_len] {
+        match opt {
+            Some(k) => max_keep = max_keep.max(k),
+            None => return requested,
+        }
+    }
+    max_keep.clamp(1, requested)
+}
+
 #[cfg(test)]
 mod bm_draft_tests {
-    use super::{shadow_draft_keep, ShadowBatchSummary};
+    use super::{common_width_trimmed_drafts, shadow_draft_keep, ShadowBatchSummary};
+
+    #[test]
+    fn bm_common_width_trimming_rules() {
+        // All 3 GPU lanes agree on <=2 drafts -> trims 3 -> 2.
+        assert_eq!(
+            common_width_trimmed_drafts(&[Some(1), Some(2), Some(1)], 3, 3, 3),
+            2
+        );
+        // All 3 GPU lanes want only 1 draft -> trims 3 -> 1.
+        assert_eq!(
+            common_width_trimmed_drafts(&[Some(1), Some(1), Some(1)], 3, 3, 3),
+            1
+        );
+        // One lane wants full 3 drafts -> preserves 3.
+        assert_eq!(
+            common_width_trimmed_drafts(&[Some(1), Some(3), Some(1)], 3, 3, 3),
+            3
+        );
+        // Mixed lookup lane (gpu_count < b_len) -> never trims.
+        assert_eq!(
+            common_width_trimmed_drafts(&[None, Some(1), Some(1)], 3, 2, 3),
+            3
+        );
+        // Invalid score on one GPU lane -> never trims.
+        assert_eq!(
+            common_width_trimmed_drafts(&[Some(1), None, Some(1)], 3, 3, 3),
+            3
+        );
+    }
 
     #[test]
     fn bm_draft_keep() {
