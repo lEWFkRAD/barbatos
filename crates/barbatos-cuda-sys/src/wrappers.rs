@@ -607,6 +607,38 @@ impl DeviceBuf {
         })
     }
 
+    /// Asynchronously copies `dst.len()` bytes starting at `byte_offset` from this device buffer into `dst`.
+    ///
+    /// Note: `dst` must remain valid and not be read until `stream` completes the transfer.
+    pub fn copy_range_to_host_async(
+        &self,
+        byte_offset: usize,
+        dst: &mut [u8],
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let end = byte_offset.checked_add(dst.len()).ok_or(CudaError::SizeMismatch {
+            expected: self.bytes,
+            actual: usize::MAX,
+        })?;
+        if end > self.bytes {
+            return Err(CudaError::SizeMismatch {
+                expected: self.bytes,
+                actual: end,
+            });
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        check(unsafe {
+            ffi::barbatos_cuda_memcpy_d2h_async(
+                dst.as_mut_ptr() as *mut c_void,
+                self.ptr.as_ptr().add(byte_offset) as *const c_void,
+                dst.len(),
+                stream.raw(),
+            )
+        })
+    }
+
     pub fn copy_from_device_async(&mut self, src: &DeviceBuf, stream: &CudaStream) -> Result<()> {
         if src.bytes > self.bytes {
             return Err(CudaError::SizeMismatch {

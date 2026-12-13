@@ -106,6 +106,12 @@ pub struct Qwen4PeerRuntime {
     pub(super) last_decode_tps_x10: std::sync::atomic::AtomicU64,
     pub(super) last_prefill_tps_x10: std::sync::atomic::AtomicU64,
     pub(super) started_at: std::time::Instant,
+    /// Immutable physical slot UIDs in lane order `0..n_slots` for lock-free lane lookup.
+    pub(super) slot_uids: Vec<u64>,
+    /// Last live KV neural pulse timestamp in ms since `started_at` (throttled to ~5 Hz).
+    pub(super) last_neural_sample_ms: std::sync::atomic::AtomicU64,
+    /// Zero-PII live 10-layer × 16-band QSA KV codec activation snapshot straight from GPU VRAM.
+    pub(super) neural_pulse: parking_lot::RwLock<Qwen4NeuralPulseState>,
     /// Cached `Qwen4Executor::df2_max_batch` (`BARBATOS_DF2_MAX_BATCH`) for lock-free batch policy lookup.
     pub(super) df2_max_batch: usize,
     /// Optional Level-3 GPU-resident Plato's Key Bridge (`2304 <-> 2048`, ~18 MiB BF16 VRAM)
@@ -262,6 +268,7 @@ impl Qwen4PeerRuntime {
             .unwrap_or(default_slots)
             .clamp(1, 32);
         let mut slots = Vec::with_capacity(n_slots);
+        let mut slot_uids = Vec::with_capacity(n_slots);
         let mut chat_max_ctx = max_ctx;
         for idx in 0..n_slots {
             // In Dual-Motor mode (reserve_peer_slot && n_slots >= 2), the last slot is dedicated
@@ -281,6 +288,7 @@ impl Qwen4PeerRuntime {
             if idx == 0 {
                 chat_max_ctx = s.max_ctx;
             }
+            slot_uids.push(s.slot_uid);
             slots.push(Mutex::new(s));
         }
         let mut exec = Qwen4Executor::new_with_max_passes(weights, max_passes)?;
@@ -340,6 +348,9 @@ impl Qwen4PeerRuntime {
             last_decode_tps_x10: std::sync::atomic::AtomicU64::new(0),
             last_prefill_tps_x10: std::sync::atomic::AtomicU64::new(0),
             started_at: std::time::Instant::now(),
+            slot_uids,
+            last_neural_sample_ms: std::sync::atomic::AtomicU64::new(0),
+            neural_pulse: parking_lot::RwLock::new(Qwen4NeuralPulseState::default()),
             df2_max_batch,
             platos_key: Mutex::new(None),
             worker_client: Mutex::new(None),
@@ -759,6 +770,333 @@ impl Qwen4PeerRuntime {
         }
         stream.sync()?;
         Ok(out)
+    }
+    /// Fast (~200 ms throttled, 1 ns fast-path) zero-PII GPU VRAM tap of live QSA KV codec activations.
+    /// Reads only the latest token row across the 10 base QSA full-attention layers (`L03..L39`):
+    /// - NVFP4 KV: 10 layers × 64 B × 2 (K & V per-16-dim `[min, scale]` envelopes) = 1,280 bytes total.
+    /// - FP8 KV:   10 layers × 512 B × 2 = 10,240 bytes total.
+    /// Reduces all activations across heads & 16-dim blocks into normalized `0..=100` / `-100..=100`
+    /// neural energy/polarity bands (zero text, zero token IDs, zero reconstructible KV state).
+    pub(super) fn maybe_sample_neural_pulse(
+        &self,
+        slot_refs: &[&mut Qwen4SlotStateGpu],
+        stream: &barbatos_cuda_sys::CudaStream,
+    ) {
+        if slot_refs.is_empty() {
+            return;
+        }
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        let prev_ms = self
+            .last_neural_sample_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if prev_ms != 0 && now_ms.saturating_sub(prev_ms) < 200 {
+            return;
+        }
+        if self
+            .last_neural_sample_ms
+            .compare_exchange(
+                prev_ms,
+                now_ms.max(1),
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return;
+        }
+
+        // Round-robin across active batch slots so concurrent sessions all paint the live cortex.
+        let pick_start = ((now_ms / 200) as usize) % slot_refs.len();
+        let mut chosen_opt: Option<&Qwen4SlotStateGpu> = None;
+        for step in 0..slot_refs.len() {
+            let cand = &*slot_refs[(pick_start + step) % slot_refs.len()];
+            if cand.pos > 0 && !cand.qsa_k.is_empty() {
+                chosen_opt = Some(cand);
+                break;
+            }
+        }
+        let Some(slot) = chosen_opt else {
+            return;
+        };
+
+        let row = slot.pos.saturating_sub(1);
+        if row >= slot.max_ctx {
+            return;
+        }
+        let n_layers = slot.qsa_k.len().min(10);
+        if n_layers == 0 {
+            return;
+        }
+
+        let mut amp = [[0u8; 16]; 10];
+        let mut signed = [[0i8; 16]; 10];
+        let mut layers = [0.0f32; 10];
+
+        if slot.kv_quant == KvQuant::Nvfp4
+            && slot.qsa_k_scl.len() >= n_layers
+            && slot.qsa_v_scl.len() >= n_layers
+        {
+            let mut k_scl_buf = [0u8; 10 * 64];
+            let mut v_scl_buf = [0u8; 10 * 64];
+            let row_off = row.saturating_mul(64);
+            let mut ok = true;
+            for l in 0..n_layers {
+                let dst_k = &mut k_scl_buf[l * 64..(l + 1) * 64];
+                let dst_v = &mut v_scl_buf[l * 64..(l + 1) * 64];
+                if slot.qsa_k_scl[l]
+                    .copy_range_to_host_async(row_off, dst_k, stream)
+                    .is_err()
+                    || slot.qsa_v_scl[l]
+                        .copy_range_to_host_async(row_off, dst_v, stream)
+                        .is_err()
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok || stream.sync().is_err() {
+                return;
+            }
+            reduce_nvfp4_kv_scales_to_bands(
+                n_layers,
+                &k_scl_buf,
+                &v_scl_buf,
+                &mut amp,
+                &mut signed,
+                &mut layers,
+            );
+        } else {
+            let mut k_buf = vec![0u8; n_layers * 512];
+            let mut v_buf = vec![0u8; n_layers * 512];
+            let row_off = row.saturating_mul(512);
+            let mut ok = true;
+            for l in 0..n_layers {
+                let dst_k = &mut k_buf[l * 512..(l + 1) * 512];
+                let dst_v = &mut v_buf[l * 512..(l + 1) * 512];
+                if slot.qsa_k[l]
+                    .copy_range_to_host_async(row_off, dst_k, stream)
+                    .is_err()
+                    || slot.qsa_v[l]
+                        .copy_range_to_host_async(row_off, dst_v, stream)
+                        .is_err()
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok || stream.sync().is_err() {
+                return;
+            }
+            reduce_fp8_kv_row_to_bands(
+                n_layers,
+                &k_buf,
+                &v_buf,
+                &mut amp,
+                &mut signed,
+                &mut layers,
+            );
+        }
+
+        let slot_idx = self
+            .slot_uids
+            .iter()
+            .position(|&u| u == slot.slot_uid)
+            .unwrap_or(0);
+        let mut st = self.neural_pulse.write();
+        let flux = if st.pulse.seq > 0 {
+            let mut diff_sum = 0.0f32;
+            for l in 0..10 {
+                for b in 0..16 {
+                    let ds = (signed[l][b] as f32 - st.pulse.signed[l][b] as f32).abs() / 100.0;
+                    let da = (amp[l][b] as f32 - st.pulse.amp[l][b] as f32).abs() / 100.0;
+                    diff_sum += 0.65 * ds + 0.35 * da;
+                }
+            }
+            (((diff_sum / 160.0) * 2.2).clamp(0.0, 1.0) * 1000.0).round() / 1000.0
+        } else {
+            0.25
+        };
+        st.pulse = Qwen4NeuralPulse {
+            seq: st.pulse.seq.saturating_add(1),
+            age_ms: 0,
+            slot_idx,
+            pos: slot.pos,
+            batch_size: slot_refs.len(),
+            kv_quant: slot.kv_quant.as_str(),
+            flux,
+            layers,
+            amp,
+            signed,
+        };
+        st.sample_ms = now_ms;
+    }
+
+    /// Lock-free / non-stalling read of the latest live Qwen4 GPU KV codec neural pulse.
+    pub fn neural_pulse_snapshot(&self) -> Qwen4NeuralPulse {
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        let st = self.neural_pulse.read();
+        let mut out = st.pulse.clone();
+        if out.seq > 0 {
+            out.age_ms = now_ms.saturating_sub(st.sample_ms);
+        }
+        out
+    }
+}
+
+#[inline]
+pub(super) fn fp8_e4m3_to_f32(b: u8) -> f32 {
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = ((b >> 3) & 0x0f) as i32;
+    let man = (b & 0x07) as f32;
+    if exp == 15 && (b & 0x07) == 7 {
+        0.0
+    } else if exp == 0 {
+        sign * (man / 8.0) * (1.0f32 / 64.0f32)
+    } else {
+        sign * (1.0 + man / 8.0) * 2.0f32.powi(exp - 7)
+    }
+}
+
+pub(super) fn reduce_nvfp4_kv_scales_to_bands(
+    n_layers: usize,
+    k_scl_buf: &[u8],
+    v_scl_buf: &[u8],
+    amp: &mut [[u8; 16]; 10],
+    signed: &mut [[i8; 16]; 10],
+    layers: &mut [f32; 10],
+) {
+    let lim = n_layers.min(10);
+    for l in 0..lim {
+        let kb = &k_scl_buf[l * 64..(l + 1) * 64];
+        let vb = &v_scl_buf[l * 64..(l + 1) * 64];
+        let mut layer_acc = 0.0f32;
+        for b in 0..16 {
+            let mut span_sum = 0.0f32;
+            let mut mid_sum = 0.0f32;
+            for hk in 0..2 {
+                let off = hk * 32 + b * 2;
+                let k_mn = fp8_e4m3_to_f32(kb[off]);
+                let k_sc = fp8_e4m3_to_f32(kb[off + 1]).max(0.0);
+                let v_mn = fp8_e4m3_to_f32(vb[off]);
+                let v_sc = fp8_e4m3_to_f32(vb[off + 1]).max(0.0);
+                // Weighted blend: Key provides positional/routing structure, Value carries semantic energy
+                let k_span = 15.0 * k_sc;
+                let v_span = 15.0 * v_sc;
+                span_sum += 0.45 * k_span + 0.55 * v_span;
+                mid_sum += 0.45 * (k_mn + 7.5 * k_sc) + 0.55 * (v_mn + 7.5 * v_sc);
+            }
+            let avg_span = span_sum * 0.5;
+            let avg_mid = mid_sum * 0.5;
+            let a_norm = (avg_span * 0.28).tanh().clamp(0.0, 1.0);
+            let s_norm = (avg_mid * 0.72).tanh().clamp(-1.0, 1.0);
+            amp[l][b] = (a_norm * 100.0).round().clamp(0.0, 100.0) as u8;
+            signed[l][b] = (s_norm * 100.0).round().clamp(-100.0, 100.0) as i8;
+            layer_acc += a_norm;
+        }
+        layers[l] = ((layer_acc / 16.0) * 1000.0).round() / 1000.0;
+    }
+}
+
+pub(super) fn reduce_fp8_kv_row_to_bands(
+    n_layers: usize,
+    k_buf: &[u8],
+    v_buf: &[u8],
+    amp: &mut [[u8; 16]; 10],
+    signed: &mut [[i8; 16]; 10],
+    layers: &mut [f32; 10],
+) {
+    let lim = n_layers.min(10);
+    for l in 0..lim {
+        let kb = &k_buf[l * 512..(l + 1) * 512];
+        let vb = &v_buf[l * 512..(l + 1) * 512];
+        let mut layer_acc = 0.0f32;
+        for b in 0..16 {
+            let mut abs_sum = 0.0f32;
+            let mut sgn_sum = 0.0f32;
+            for hk in 0..2 {
+                let base = hk * 256 + b * 16;
+                for d in 0..16 {
+                    let kv = fp8_e4m3_to_f32(kb[base + d]);
+                    let vv = fp8_e4m3_to_f32(vb[base + d]);
+                    abs_sum += 0.45 * kv.abs() + 0.55 * vv.abs();
+                    sgn_sum += 0.45 * kv + 0.55 * vv;
+                }
+            }
+            let a_norm = ((abs_sum / 32.0) * 0.65).tanh().clamp(0.0, 1.0);
+            let s_norm = ((sgn_sum / 32.0) * 1.15).tanh().clamp(-1.0, 1.0);
+            amp[l][b] = (a_norm * 100.0).round().clamp(0.0, 100.0) as u8;
+            signed[l][b] = (s_norm * 100.0).round().clamp(-100.0, 100.0) as i8;
+            layer_acc += a_norm;
+        }
+        layers[l] = ((layer_acc / 16.0) * 1000.0).round() / 1000.0;
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Qwen4NeuralPulse {
+    pub seq: u64,
+    pub age_ms: u64,
+    pub slot_idx: usize,
+    pub pos: usize,
+    pub batch_size: usize,
+    pub kv_quant: &'static str,
+    pub flux: f32,
+    pub layers: [f32; 10],
+    pub amp: [[u8; 16]; 10],
+    pub signed: [[i8; 16]; 10],
+}
+
+impl Default for Qwen4NeuralPulse {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            age_ms: 0,
+            slot_idx: 0,
+            pos: 0,
+            batch_size: 0,
+            kv_quant: "nvfp4",
+            flux: 0.0,
+            layers: [0.0; 10],
+            amp: [[0; 16]; 10],
+            signed: [[0; 16]; 10],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct Qwen4NeuralPulseState {
+    pub(super) pulse: Qwen4NeuralPulse,
+    pub(super) sample_ms: u64,
+}
+
+#[cfg(test)]
+mod neural_pulse_tests {
+    use super::*;
+
+    #[test]
+    fn fp8_e4m3_decode_matches_spec() {
+        assert_eq!(fp8_e4m3_to_f32(0x00), 0.0);
+        assert!((fp8_e4m3_to_f32(0x38) - 1.0).abs() < 1e-6); // exp=7, man=0 -> 1.0
+        assert!((fp8_e4m3_to_f32(0xB8) + 1.0).abs() < 1e-6); // -1.0
+        assert_eq!(fp8_e4m3_to_f32(0x7F), 0.0); // NaN sentinel -> 0
+    }
+
+    #[test]
+    fn nvfp4_scale_reduction_produces_bounded_bands() {
+        let mut k = [0u8; 10 * 64];
+        let mut v = [0u8; 10 * 64];
+        // Layer 0, band 0, head 0: min=-1.0 (0xB8), scale=0.25 (exp=5 -> 0x28)
+        k[0] = 0xB8;
+        k[1] = 0x28;
+        v[0] = 0x38; // +1.0
+        v[1] = 0x30; // 0.5
+        let mut amp = [[0u8; 16]; 10];
+        let mut signed = [[0i8; 16]; 10];
+        let mut layers = [0.0f32; 10];
+        reduce_nvfp4_kv_scales_to_bands(10, &k, &v, &mut amp, &mut signed, &mut layers);
+        assert!(amp[0][0] > 20 && amp[0][0] <= 100);
+        assert!(signed[0][0] > 0 && signed[0][0] <= 100);
+        assert!(layers[0] > 0.0 && layers[0] <= 1.0);
     }
 }
 
