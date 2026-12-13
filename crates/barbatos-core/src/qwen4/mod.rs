@@ -236,12 +236,12 @@ impl Qwen4Executor {
                 Err(_) => {
                     tracing::warn!(
                         raw = %raw,
-                        "Ignoring invalid BARBATOS_DF2_MAX_BATCH (using default 4)"
+                        "Ignoring invalid BARBATOS_DF2_MAX_BATCH (using default 6)"
                     );
-                    (4, false)
+                    (6, false)
                 }
             },
-            _ => (4, false),
+            _ => (6, false),
         };
         let (df2_draft_conf, df2_draft_conf_from_env) =
             match std::env::var("BARBATOS_DF2_DRAFT_CONF") {

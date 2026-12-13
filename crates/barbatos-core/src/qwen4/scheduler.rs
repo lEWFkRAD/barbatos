@@ -116,8 +116,7 @@ impl Qwen4PeerRuntime {
     /// Adaptive `B -> n_drafts` policy cap wired to `df2_max_batch` (benchmark-tuned on Blackwell SM 12.0):
     /// - `B = 1` -> `QDF2_MAX_DRAFTS` (7 drafts / K=8)
     /// - `2 <= B <= df2_max_batch.min(QWEN4_BATCH_SPEC_MAX_B)`:
-    ///   - `B = 2..=5`: 2 drafts (`K=3`, peak aggregate + per-lane tok/s across C=2..5)
-    ///   - `B = 6`: 1 draft (`K=2`)
+    ///   - `B = 2..=6`: 3 drafts (`K=4`, peak aggregate + per-lane tok/s across C=2..6 with fused 6-launch tap commit)
     /// - `B > df2_max_batch` -> 0 drafts (`K=1`, no tap commit overhead)
     /// Explicit `BARBATOS_QWEN4_BATCH_DRAFTS=0..3` still overrides `B >= 2` when `B <= df2_max_batch`.
     pub(crate) fn adaptive_batch_draft_cap(
@@ -136,8 +135,7 @@ impl Qwen4PeerRuntime {
             return d.min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_K - 1);
         }
         match b_len {
-            2..=4 => 2,
-            5..=6 => 1,
+            2..=6 => 3,
             _ => 0,
         }
     }
@@ -1012,19 +1010,20 @@ mod tests {
         assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(1, 3, None), crate::QDF2_MAX_DRAFTS);
         assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(1, 5, Some(1)), crate::QDF2_MAX_DRAFTS);
 
-        // Default Blackwell df2_max_batch=4: B=2..=4 -> 2 drafts (K=3), B>=5 -> 0.
+        // Default Blackwell df2_max_batch=6: B=2..=6 -> 3 drafts (K=4), B>=7 -> 0.
+        for b in 2..=6 {
+            assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 6, None), 3);
+        }
+        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(7, 12, None), 0);
+
+        // Lower df2_max_batch=4 disables speculation at B=5..6.
         for b in 2..=4 {
-            assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 4, None), 2);
+            assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 4, None), 3);
         }
         assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(5, 4, None), 0);
 
-        // df2_max_batch=6 enables K=2 at B=5..=6, still clamped above QWEN4_BATCH_SPEC_MAX_B (6).
-        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(5, 6, None), 1);
-        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(6, 6, None), 1);
-        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(7, 12, None), 0);
-
         // Lower df2_max_batch=3 disables speculation at B=4..6.
-        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(3, 3, None), 2);
+        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(3, 3, None), 3);
         assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(4, 3, None), 0);
 
         // Explicit env override applies only inside 2..=df2_max_batch.min(6).

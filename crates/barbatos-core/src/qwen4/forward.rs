@@ -613,6 +613,15 @@ impl Qwen4Executor {
         all_tokens.extend_from_slice(prefill_tokens);
         all_tokens.extend_from_slice(decode_tokens);
 
+        static PIGGYBACK_DF2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let allow_piggyback_df2 = *PIGGYBACK_DF2.get_or_init(|| {
+            std::env::var("BARBATOS_QWEN4_PIGGYBACK_DF2")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true)
+        });
+        let capture_decode_df2 =
+            allow_piggyback_df2 && self.spec_method == SpecMethod::Dflash2 && self.dflash2.is_some();
+
         self.forward_chunk_inner(
             Qwen4SlotTarget::Mixed {
                 prefill: prefill_slot,
@@ -625,7 +634,7 @@ impl Qwen4Executor {
             false,
             None,
             false,
-            false,
+            capture_decode_df2,
             overlay,
             None,
         )?;
@@ -662,15 +671,28 @@ impl Qwen4Executor {
         }
         .to_vec();
 
-        // Invalidate DFlash2 rings on lanes that advanced without target taps so they never
-        // draft against a stale position gap when pure decode resumes.
+        // Keep active decode lanes' DFlash2 KV rings 100% hot across piggyback prefill chunks
+        // via one async batched 6-launch tap commit (overlapping with CPU token delivery!),
+        // while resetting the non-tail prefill slot (tail chunks handle their own tap capture).
         if self.spec_method == SpecMethod::Dflash2 && self.dflash2.is_some() {
             if let Some(ref mut df2_slot) = prefill_slot.spec.dflash2 {
                 df2_slot.reset();
             }
-            for s in decode_slots.iter_mut() {
-                if let Some(ref mut df2_slot) = s.spec.dflash2 {
-                    df2_slot.reset();
+            if capture_decode_df2 {
+                let backend = Qwen4DraftBackend::stream_only(&self.stream);
+                if let Some(ref mut df2) = self.dflash2 {
+                    let start_idxs: Vec<usize> = (0..b_len).collect();
+                    let counts: Vec<usize> = vec![1; b_len];
+                    let pos0s_u: Vec<usize> = pos0s.iter().map(|&p| p as usize).collect();
+                    let mut spec_refs: Vec<&mut super::slot::Qwen4SpecSlotState> =
+                        decode_slots.iter_mut().map(|s| &mut s.spec).collect();
+                    df2.on_commit_batch(&mut spec_refs, &start_idxs, &counts, &pos0s_u, &backend)?;
+                }
+            } else {
+                for s in decode_slots.iter_mut() {
+                    if let Some(ref mut df2_slot) = s.spec.dflash2 {
+                        df2_slot.reset();
+                    }
                 }
             }
         }
@@ -1875,15 +1897,16 @@ impl Qwen4Executor {
         }
         if let Some(ti) = next_attn_tap_slot {
             if let Some(ref mut df2) = self.dflash2 {
+                let tap_row_off = ctx.mixed_prefill_rows;
+                let tap_rows = rows - tap_row_off;
                 let dst = df2.tap_slot_ptr(ti) as *mut std::ffi::c_void;
-                let bytes = rows * QDF2_WIDTH * 4;
+                let src = unsafe {
+                    (self.scratch.branch_in.as_ptr() as *const f32).add(tap_row_off * QDF2_WIDTH)
+                        as *const std::ffi::c_void
+                };
+                let bytes = tap_rows * QDF2_WIDTH * 4;
                 check(unsafe {
-                    ffi::barbatos_cuda_memcpy_d2d_async(
-                        dst,
-                        self.scratch.branch_in.as_ptr(),
-                        bytes,
-                        st,
-                    )
+                    ffi::barbatos_cuda_memcpy_d2d_async(dst, src, bytes, st)
                 })?;
             }
         }
@@ -3729,26 +3752,34 @@ impl Qwen4Executor {
                         false,
                     )?;
                     if let Some(ref mut df2) = self.dflash2 {
+                        let tap_row_off = ctx.mixed_prefill_rows;
+                        let tap_rows = rows - tap_row_off;
                         let dst = df2.tap_slot_ptr(ti) as *mut std::ffi::c_void;
-                        let bytes = rows * QDF2_WIDTH * 4;
+                        let src = unsafe {
+                            (self.scratch.branch_in.as_ptr() as *const f32)
+                                .add(tap_row_off * QDF2_WIDTH)
+                                as *const std::ffi::c_void
+                        };
+                        let bytes = tap_rows * QDF2_WIDTH * 4;
                         check(unsafe {
-                            ffi::barbatos_cuda_memcpy_d2d_async(
-                                dst,
-                                self.scratch.branch_in.as_ptr(),
-                                bytes,
-                                st,
-                            )
+                            ffi::barbatos_cuda_memcpy_d2d_async(dst, src, bytes, st)
                         })?;
                     }
                 }
                 Qwen4TapMode::HcMean => {
                     if let Some(ref mut df2) = self.dflash2 {
+                        let tap_row_off = ctx.mixed_prefill_rows;
+                        let tap_rows = (rows - tap_row_off) as i32;
                         let dst = df2.tap_slot_ptr(ti);
+                        let src = unsafe {
+                            (self.scratch.h_cur.as_ptr() as *const f32)
+                                .add(tap_row_off * (hc_c as usize) * (h_dim as usize))
+                        };
                         check(unsafe {
                             ffi::barbatos_qwen4_hc_mean_f32(
-                                self.scratch.h_cur.as_ptr() as *const f32,
+                                src,
                                 dst,
-                                rows_i,
+                                tap_rows,
                                 h_dim,
                                 hc_c,
                                 st,

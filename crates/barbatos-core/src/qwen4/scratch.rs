@@ -282,6 +282,8 @@ pub(super) struct Qwen4BatchSpecBuf {
     pub(super) verify_argmax: DeviceBuf,
     /// `[MAX_B]` i32 per-lane accepted token counts for 2-launch GPU commit/rollback
     pub(super) keep_lens_dev: DeviceBuf,
+    /// Pinned `[MAX_B]` i32 staging for zero-sync async H2D of `keep_lens_dev`
+    pub(super) keep_lens_pinned: PinnedBuf,
     pub(super) n_lin_alloc: usize,
     pub(super) log_row_elems: usize,
     pub(super) conv_step_elems: usize,
@@ -317,6 +319,7 @@ impl Qwen4BatchSpecBuf {
         let verify_logits = DeviceBuf::alloc(QWEN4_BATCH_SPEC_MAX_ROWS * g.n_vocab * 4)?;
         let verify_argmax = DeviceBuf::alloc(QWEN4_BATCH_SPEC_MAX_ROWS * 4)?;
         let keep_lens_dev = DeviceBuf::alloc(QWEN4_BATCH_SPEC_MAX_B * 4)?;
+        let keep_lens_pinned = PinnedBuf::alloc(QWEN4_BATCH_SPEC_MAX_B * 4)?;
         Ok(Self {
             gdn_log_all,
             gdn_conv_snaps_all,
@@ -324,6 +327,7 @@ impl Qwen4BatchSpecBuf {
             verify_logits,
             verify_argmax,
             keep_lens_dev,
+            keep_lens_pinned,
             n_lin_alloc: n_lin,
             log_row_elems,
             conv_step_elems,

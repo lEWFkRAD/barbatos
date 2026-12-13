@@ -207,6 +207,41 @@ extern "C" {
         conf_out: *mut f32,
         stream: *mut c_void,
     ) -> i32;
+    pub fn barbatos_qdf2_pack_taps_q8_1_indexed(
+        tap: *const f32,
+        tap_stride_rows: i32,
+        commit_meta: *const i32,
+        total_rows: i32,
+        out_q8_1: *mut c_void,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qdf2_kv_commit_all_layers_batch(
+        kb: *const f32,
+        vb: *const f32,
+        k_norm_ptrs: *const u64,
+        eps: f32,
+        rope_base: f32,
+        commit_meta: *const i32,
+        k_rings_dev: *const u64,
+        v_rings_dev: *const u64,
+        n_layers: i32,
+        batch: i32,
+        total_rows: i32,
+        cap: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qdf2_top16_mapped(
+        logits: *const f32,
+        n_drafts: i32,
+        n_vocab: i32,
+        n_cols: i32,
+        col_map: *const i32,
+        cap: f32,
+        scratch: *mut c_void,
+        cand_out: *mut i32,
+        tail_lse_out: *mut f32,
+        stream: *mut c_void,
+    ) -> i32;
     #[cfg(feature = "inkling2")]
     // DFlash2 Block-8 Speculative Drafter
     pub fn barbatos_dflash2_make_mask(

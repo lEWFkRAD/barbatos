@@ -1135,14 +1135,17 @@ impl Qwen4Executor {
         }
         .to_vec();
 
-        // Keep each lane's DFlash2 KV ring synced asynchronously in background on `self.stream`,
+        // Keep each lane's DFlash2 KV ring synced asynchronously in ONE batched 6-launch pass on `self.stream`,
         // or invalidate the ring at B > df2_max_batch so lanes never draft against a stale gap.
         if do_df2 {
             let backend = Qwen4DraftBackend::stream_only(&self.stream);
             if let Some(ref mut df2) = self.dflash2 {
-                for (bi, s) in slots.iter_mut().enumerate() {
-                    df2.on_commit(&mut s.spec, bi, 1, pos0s[bi] as usize, &backend)?;
-                }
+                let start_idxs: Vec<usize> = (0..b_len).collect();
+                let counts: Vec<usize> = vec![1; b_len];
+                let pos0s_u: Vec<usize> = pos0s.iter().map(|&p| p as usize).collect();
+                let mut spec_refs: Vec<&mut super::slot::Qwen4SpecSlotState> =
+                    slots.iter_mut().map(|s| &mut s.spec).collect();
+                df2.on_commit_batch(&mut spec_refs, &start_idxs, &counts, &pos0s_u, &backend)?;
             }
         } else if self.spec_method == SpecMethod::Dflash2 && self.dflash2.is_some() {
             for s in slots.iter_mut() {
