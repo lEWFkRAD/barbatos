@@ -1944,6 +1944,9 @@ impl Qwen4PeerRuntime {
                         None
                     })
                 };
+                if step_res.is_ok() {
+                    self.maybe_sample_neural_pulse_single(slot, &exec.stream);
+                }
                 exec.loop_cfg.passes = orig_passes;
                 step_res?
             };

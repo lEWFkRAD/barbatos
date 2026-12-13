@@ -777,6 +777,16 @@ impl Qwen4PeerRuntime {
     /// - FP8 KV:   10 layers × 512 B × 2 = 10,240 bytes total.
     /// Reduces all activations across heads & 16-dim blocks into normalized `0..=100` / `-100..=100`
     /// neural energy/polarity bands (zero text, zero token IDs, zero reconstructible KV state).
+    /// Single-lane (`C=1`) convenience wrapper for `maybe_sample_neural_pulse`.
+    pub(super) fn maybe_sample_neural_pulse_single(
+        &self,
+        slot: &mut Qwen4SlotStateGpu,
+        stream: &barbatos_cuda_sys::CudaStream,
+    ) {
+        let mut refs = [slot];
+        self.maybe_sample_neural_pulse(&mut refs, stream);
+    }
+
     pub(super) fn maybe_sample_neural_pulse(
         &self,
         slot_refs: &[&mut Qwen4SlotStateGpu],
