@@ -1569,7 +1569,7 @@ impl Qwen4Executor {
                         self.scratch.ple_emb.as_mut_ptr() as *mut f32,
                         (rows * 16) as i32,
                         ple_gpu.total_rows,
-                        if ple_gpu.is_q8 { 1 } else { 0 },
+                        ple_gpu.format as i32,
                         st,
                     )
                 })?;
