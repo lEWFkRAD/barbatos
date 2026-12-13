@@ -202,7 +202,16 @@ pub struct Qwen4LayerWeights {
     pub experts_host_staging: Option<barbatos_cuda_sys::PinnedBuf>,
 }
 
-/// Optional GPU-resident Q4_0 / Q8_0 PLE n-gram table (`BARBATOS_QWEN4_PLE_VRAM=1`).
+/// Storage format for GPU-resident Qwen4 PLE n-gram table (ABI matches `barbatos_qwen4_ple_gather_f32`).
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PleGpuFormat {
+    Q4_0 = 0,
+    Q8_0 = 1,
+    Bf16 = 2,
+}
+
+/// Optional GPU-resident Q4_0 / Q8_0 / BF16 PLE n-gram table (`BARBATOS_QWEN4_PLE_VRAM=1` or `BARBATOS_QWEN4_PLE_BF16_FILE`).
 /// Eliminates CPU random DRAM gathers + pageable H2D copies on every decode/Batch/BatchSpec/prefill step
 /// and frees the 10.73 GiB anonymous host RAM PLE cache.
 pub struct Qwen4PleGpuTable {
@@ -210,7 +219,7 @@ pub struct Qwen4PleGpuTable {
     pub total_rows: u64,
     pub dim: usize,
     pub row_bytes: usize,
-    pub is_q8: bool,
+    pub format: PleGpuFormat,
 }
 
 pub struct Qwen4Weights {
@@ -927,14 +936,97 @@ impl Qwen4Weights {
 
         pack.drop_weights_page_cache();
 
-        // Optional GPU-resident PLE table (`BARBATOS_QWEN4_PLE_VRAM=1`): streams the raw Q4_0/Q8_0
-        // PLE table straight to VRAM via a 16 MiB pinned staging buffer (skipping host RAM cache).
-        let ple_vram_requested = std::env::var("BARBATOS_QWEN4_PLE_VRAM")
+        // Optional GPU-resident PLE table:
+        // 1. `BARBATOS_QWEN4_PLE_BF16_FILE=<path>`: streams an unquantized raw BF16 PLE table
+        //    (`total_rows * 256` bytes, 38.15 GiB for Qwen4-35B) straight to GPU VRAM via a 16 MiB
+        //    pinned staging buffer, overriding the pack's quantized Q4_0/Q8_0 PLE section!
+        // 2. `BARBATOS_QWEN4_PLE_VRAM=1`: streams the pack's own Q4_0/Q8_0/BF16 PLE section to VRAM.
+        let ple_bf16_file = std::env::var("BARBATOS_QWEN4_PLE_BF16_FILE")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let ple_vram_requested = ple_bf16_file.is_some()
+            || std::env::var("BARBATOS_QWEN4_PLE_VRAM")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
         let ple_table_gpu = if ple_vram_requested {
             if let Some(ref ple_spec) = g.ple {
-                if ple_spec.dim == 128 && (ple_spec.row_bytes == 72 || ple_spec.row_bytes == 136) && g.n_embd == 16 * 128 {
+                if let Some(ref bf16_path) = ple_bf16_file {
+                    if ple_spec.dim != 128 || g.n_embd != 16 * 128 {
+                        anyhow::bail!(
+                            "BARBATOS_QWEN4_PLE_BF16_FILE requires PLE dim=128 and n_embd=2048 (got dim={}, n_embd={})",
+                            ple_spec.dim,
+                            g.n_embd
+                        );
+                    }
+                    let expected_bytes = usize::try_from(
+                        ple_spec
+                            .total_rows
+                            .checked_mul(256)
+                            .ok_or_else(|| anyhow!("BF16 PLE VRAM size overflow"))?,
+                    )?;
+                    let meta = std::fs::metadata(bf16_path).with_context(|| {
+                        format!("reading metadata for BARBATOS_QWEN4_PLE_BF16_FILE={bf16_path}")
+                    })?;
+                    if meta.len() as usize != expected_bytes {
+                        anyhow::bail!(
+                            "BARBATOS_QWEN4_PLE_BF16_FILE={bf16_path} size {} != expected {} ({} rows x 256 B)",
+                            meta.len(),
+                            expected_bytes,
+                            ple_spec.total_rows
+                        );
+                    }
+                    let t0 = std::time::Instant::now();
+                    let mut dev_buf = DeviceBuf::alloc(expected_bytes).with_context(|| {
+                        format!(
+                            "allocating {:.2} GiB VRAM for GPU-resident BF16 PLE table",
+                            expected_bytes as f64 / GIB
+                        )
+                    })?;
+                    const CHUNK: usize = 16 * 1024 * 1024;
+                    let mut pinned = PinnedBuf::alloc(CHUNK.min(expected_bytes.max(1)))?;
+                    let mut file = std::fs::File::open(bf16_path).with_context(|| {
+                        format!("opening BARBATOS_QWEN4_PLE_BF16_FILE={bf16_path}")
+                    })?;
+                    let base_ptr = dev_buf.as_mut_ptr() as *mut u8;
+                    let st = stream.raw();
+                    let mut off = 0usize;
+                    while off < expected_bytes {
+                        let want = (expected_bytes - off).min(CHUNK);
+                        use std::io::Read as _;
+                        file.read_exact(&mut pinned.as_mut_slice()[..want])?;
+                        check(unsafe {
+                            ffi::barbatos_cuda_memcpy_h2d_async(
+                                base_ptr.add(off) as *mut std::ffi::c_void,
+                                pinned.as_slice().as_ptr() as *const std::ffi::c_void,
+                                want,
+                                st,
+                            )
+                        })?;
+                        stream.sync()?;
+                        off += want;
+                    }
+                    let secs = t0.elapsed().as_secs_f64();
+                    let gib = expected_bytes as f64 / GIB;
+                    eprintln!(
+                        "[ple-vram] loaded {gib:.2} GiB PLE table ({} rows, BF16 from {bf16_path}) directly to GPU VRAM in {secs:.2}s ({:.2} GiB/s)",
+                        ple_spec.total_rows,
+                        gib / secs.max(1e-6),
+                    );
+                    vram += expected_bytes;
+                    Some(Qwen4PleGpuTable {
+                        buf: dev_buf,
+                        total_rows: ple_spec.total_rows,
+                        dim: ple_spec.dim,
+                        row_bytes: 256,
+                        format: PleGpuFormat::Bf16,
+                    })
+                } else if ple_spec.dim == 128
+                    && (ple_spec.row_bytes == 72
+                        || ple_spec.row_bytes == 136
+                        || ple_spec.row_bytes == 256)
+                    && g.n_embd == 16 * 128
+                {
                     let total_bytes = usize::try_from(
                         ple_spec
                             .total_rows
@@ -963,11 +1055,14 @@ impl Qwen4Weights {
                     })?;
                     let secs = t0.elapsed().as_secs_f64();
                     let gib = total_bytes as f64 / GIB;
-                    let is_q8 = ple_spec.row_bytes == 136;
+                    let (format, label) = match ple_spec.row_bytes {
+                        256 => (PleGpuFormat::Bf16, "BF16"),
+                        136 => (PleGpuFormat::Q8_0, "Q8_0"),
+                        _ => (PleGpuFormat::Q4_0, "Q4_0"),
+                    };
                     eprintln!(
-                        "[ple-vram] loaded {gib:.2} GiB PLE table ({} rows, {}) directly to GPU VRAM in {secs:.2}s ({:.2} GiB/s)",
+                        "[ple-vram] loaded {gib:.2} GiB PLE table ({} rows, {label}) directly to GPU VRAM in {secs:.2}s ({:.2} GiB/s)",
                         ple_spec.total_rows,
-                        if is_q8 { "Q8_0" } else { "Q4_0" },
                         gib / secs.max(1e-6),
                     );
                     vram += total_bytes;
@@ -976,7 +1071,7 @@ impl Qwen4Weights {
                         total_rows: ple_spec.total_rows,
                         dim: ple_spec.dim,
                         row_bytes: ple_spec.row_bytes,
-                        is_q8,
+                        format,
                     })
                 } else {
                     eprintln!(
