@@ -17,6 +17,7 @@ pub(super) struct Qwen4BatchReq {
     history_len: usize,
     token: u32,
     max_drafts: usize,
+    bypasses: u32,
     sampling: Qwen4SamplingParams,
     passes: usize,
     is_background: bool,
@@ -168,6 +169,7 @@ impl Qwen4PeerRuntime {
             history_len: history.len(),
             token,
             max_drafts,
+            bypasses: 0,
             sampling,
             passes,
             is_background,
@@ -324,6 +326,20 @@ impl Qwen4PeerRuntime {
                     break;
                 }
             }
+            // Optional fairness at selection only. Never detach a waiting caller.
+            static BYPASS_LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            let limit = *BYPASS_LIMIT.get_or_init(|| {
+                std::env::var("BARBATOS_QWEN4_BG_BYPASS_LIMIT")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .unwrap_or(0)
+            });
+            if let Some(index) = due_background_index(
+                st.queue.iter().map(|r| (r.is_background, r.bypasses)), limit,
+            ) {
+                // Preserve relative order of every other request.
+                st.queue.make_contiguous()[..=index].rotate_right(1);
+            }
             if let Some(first) = st.queue.pop_front() {
                 let key_passes = first.passes;
                 let interactive_head = !first.is_background;
@@ -363,6 +379,11 @@ impl Qwen4PeerRuntime {
                 }
                 // Canonical slot ordering collapses all B! arrival permutations into 1 cached CUDA Graph!
                 b.sort_by_key(|r| r.slot_ptr as usize);
+                if limit > 0 && interactive_head {
+                    for r in st.queue.iter_mut().filter(|r| r.is_background) {
+                        r.bypasses = r.bypasses.saturating_add(1);
+                    }
+                }
                 // Pop at most ONE compatible prefill chunk to piggyback on this decode batch.
                 let pr = st
                     .prefill_queue
@@ -989,6 +1010,7 @@ mod tests {
             history_len: 0,
             token: 0,
             max_drafts: 0,
+            bypasses: 0,
             sampling: Qwen4SamplingParams::greedy(),
             passes: 1,
             is_background: false,
@@ -1077,4 +1099,31 @@ mod tests {
         assert!(res.as_ref().unwrap_err().contains("panicked"));
     }
 
+}
+
+fn due_background_index(mut rows: impl Iterator<Item = (bool, u32)>, limit: u32) -> Option<usize> {
+    if limit == 0 {
+        return None;
+    }
+    rows.position(|(background, bypasses)| background && bypasses >= limit)
+}
+
+#[cfg(test)]
+mod bm_queue_tests {
+    use super::due_background_index;
+
+    #[test]
+    fn bm_queue_aging() {
+        let rows = [(false, 0), (false, 0), (true, 0), (false, 0), (false, 0), (true, 1)];
+        assert_eq!(due_background_index(rows.into_iter(), 1), Some(5));
+        assert_eq!(due_background_index(rows.into_iter(), 99), None);
+        let burst = [(false, 90), (true, 3), (true, 7)];
+        assert_eq!(due_background_index(burst.into_iter(), 3), Some(1));
+        assert_eq!(due_background_index(burst.into_iter(), 0), None);
+        assert_eq!(due_background_index(std::iter::empty(), 1), None);
+        for age in 0..=3 {
+            let queue = [(false, 0), (true, age)];
+            assert_eq!(due_background_index(queue.into_iter(), 3), (age == 3).then_some(1));
+        }
+    }
 }
