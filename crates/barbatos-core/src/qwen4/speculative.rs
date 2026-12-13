@@ -762,6 +762,7 @@ impl Qwen4Executor {
         let allow_lookup =
             !*DISABLE_LOOKUP.get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_LOOKUP").is_ok());
         // 1. Check prompt-lookup first; batch ALL remaining lanes into ONE DFlash2 `draft_batch` graph launch + 1 sync!
+        let mut shadow = [None; QWEN4_BATCH_SPEC_MAX_B];
         let mut drafts_opt: Vec<Option<Vec<u32>>> = vec![None; b_len];
         let mut gpu_indices: Vec<usize> = Vec::with_capacity(b_len);
         for bi in 0..b_len {
@@ -780,9 +781,11 @@ impl Qwen4Executor {
             let df2 = self.dflash2.as_mut().unwrap();
             if gpu_indices.len() == 1 {
                 let bi = gpu_indices[0];
-                let d_ids = df2
-                    .draft_single(&mut slots[bi].spec, anchors[bi], pos0s[bi], n_drafts, &backend)?
-                    .0;
+                let (d_ids, scores) = df2
+                    .draft_single(&mut slots[bi].spec, anchors[bi], pos0s[bi], n_drafts, &backend)?;
+                if prof_b {
+                    shadow[bi] = shadow_draft_keep(&scores, n_drafts, self.df2_batch_conf);
+                }
                 drafts_opt[bi] = Some(d_ids);
             } else {
                 let gpu_anchors: Vec<u32> = gpu_indices.iter().map(|&bi| anchors[bi]).collect();
@@ -796,7 +799,10 @@ impl Qwen4Executor {
                 }
                 let batch_drafts =
                     df2.draft_batch(&mut spec_refs, &gpu_anchors, &gpu_pos0s, n_drafts, &backend)?;
-                for (&bi, (d_ids, _)) in gpu_indices.iter().zip(batch_drafts.into_iter()) {
+                for (&bi, (d_ids, scores)) in gpu_indices.iter().zip(batch_drafts.into_iter()) {
+                    if prof_b {
+                        shadow[bi] = shadow_draft_keep(&scores, n_drafts, self.df2_batch_conf);
+                    }
                     drafts_opt[bi] = Some(d_ids);
                 }
             }
@@ -1253,6 +1259,33 @@ impl Qwen4Executor {
             self.stream.sync()?;
             let t_commit_ms = t_s2.elapsed().as_secs_f64() * 1000.0;
             let tot_acc: i32 = keep_lens_h.iter().sum();
+            // Paired counts for valid scored lanes only. Lookup has no confidence.
+            let summary =
+                ShadowBatchSummary::from_batch(b_len, &gpu_indices, &shadow, &keep_lens_h);
+            if summary.all_gpu_invalid {
+                tracing::warn!(
+                    b_len,
+                    n_drafts,
+                    invalid = summary.invalid,
+                    df2_batch_conf = self.df2_batch_conf,
+                    "qwen4 batch shadow confidence: all GPU lanes produced invalid/out-of-range scores (expected len==n_drafts in 0.0..=1.0)"
+                );
+            }
+            eprintln!(
+                "[qwen4-shadow] B={b_len} drafts={n_drafts} lookup={} invalid={} scored={} proposed={} accepted={} omitted_accepted={} retention={:.1}%{}",
+                summary.lookup,
+                summary.invalid,
+                summary.scored,
+                summary.proposed,
+                summary.accepted,
+                summary.omitted_accepted,
+                summary.retention_pct(),
+                if summary.all_gpu_invalid {
+                    " WARNING=all_gpu_scores_invalid"
+                } else {
+                    ""
+                }
+            );
             eprintln!(
                 "[qwen4-bspec] B={b_len} K={k_steps} acc={tot_acc}/{total_rows} | draft={t_draft_ms:.2}ms verify={t_verify_ms:.2}ms commit+taps={t_commit_ms:.2}ms tot={:.2}ms",
                 t_draft_ms + t_verify_ms + t_commit_ms
@@ -1260,5 +1293,130 @@ impl Qwen4Executor {
         }
 
         Ok(results)
+    }
+}
+
+/// Apply the proposed batch confidence prefix rule (`df2_batch_conf`, matching the
+/// single-lane `df2_draft_conf` prefix rule) in shadow mode without changing any
+/// verification input. Scores must be probabilities in `0.0..=1.0` of length `requested`.
+fn shadow_draft_keep(scores: &[f32], requested: usize, threshold: f32) -> Option<usize> {
+    if requested == 0
+        || scores.len() != requested
+        || !(0.0..=1.0).contains(&threshold)
+        || !scores.iter().all(|s| (0.0..=1.0).contains(s))
+    {
+        return None;
+    }
+    let mut keep = 1;
+    for &score in &scores[1..] {
+        if score < threshold {
+            break;
+        }
+        keep += 1;
+    }
+    Some(keep)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShadowBatchSummary {
+    lookup: usize,
+    invalid: usize,
+    scored: usize,
+    proposed: usize,
+    accepted: usize,
+    omitted_accepted: usize,
+    all_gpu_invalid: bool,
+}
+
+impl ShadowBatchSummary {
+    fn from_batch(
+        b_len: usize,
+        gpu_indices: &[usize],
+        shadow: &[Option<usize>],
+        keep_lens_h: &[i32],
+    ) -> Self {
+        let (mut scored, mut proposed, mut accepted, mut omitted_accepted) = (0, 0, 0, 0);
+        for &bi in gpu_indices {
+            if let Some(keep) = shadow.get(bi).copied().flatten() {
+                // `keep_lens_h[bi]` includes the anchor token; subtract 1 for accepted drafts only.
+                let actual = (keep_lens_h[bi] as usize).saturating_sub(1);
+                scored += 1;
+                proposed += keep;
+                accepted += actual;
+                omitted_accepted += actual.saturating_sub(keep);
+            }
+        }
+        let lookup = b_len.saturating_sub(gpu_indices.len());
+        let invalid = gpu_indices.len().saturating_sub(scored);
+        let all_gpu_invalid = !gpu_indices.is_empty() && scored == 0;
+        Self {
+            lookup,
+            invalid,
+            scored,
+            proposed,
+            accepted,
+            omitted_accepted,
+            all_gpu_invalid,
+        }
+    }
+
+    fn retention_pct(&self) -> f64 {
+        if self.accepted == 0 {
+            100.0
+        } else {
+            let retained = self.accepted.saturating_sub(self.omitted_accepted);
+            (retained as f64) * 100.0 / (self.accepted as f64)
+        }
+    }
+}
+
+#[cfg(test)]
+mod bm_draft_tests {
+    use super::{shadow_draft_keep, ShadowBatchSummary};
+
+    #[test]
+    fn bm_draft_keep() {
+        assert_eq!(shadow_draft_keep(&[0.99, 0.72, 0.10], 3, 0.70), Some(2));
+        assert_eq!(shadow_draft_keep(&[f32::NAN, 0.5], 2, 0.1), None);
+        assert_eq!(shadow_draft_keep(&[0.0, 0.7, 0.0], 3, 0.7), Some(2));
+        assert_eq!(shadow_draft_keep(&[0.1, 0.1], 2, 0.0), Some(2));
+        assert_eq!(shadow_draft_keep(&[0.1, 0.1], 2, 0.7), Some(1));
+        assert_eq!(shadow_draft_keep(&[], 0, 0.7), None);
+        assert_eq!(shadow_draft_keep(&[0.8], 2, 0.7), None);
+        assert_eq!(shadow_draft_keep(&[0.8], 1, f32::NAN), None);
+        assert_eq!(shadow_draft_keep(&[1.1], 1, 0.7), None);
+        assert_eq!(shadow_draft_keep(&[-0.5, 0.8], 2, 0.7), None);
+    }
+
+    #[test]
+    fn bm_shadow_summary_tracks_lookup_retention_and_all_invalid_anomaly() {
+        // 4 lanes: lane 0 = lookup, lane 1 = scored (proposed 2, keep_len 4 -> 3 accepted drafts -> 1 omitted),
+        // lane 2 = scored (proposed 3, keep_len 2 -> 1 accepted draft -> 0 omitted), lane 3 = invalid score.
+        let gpu_indices = [1, 2, 3];
+        let shadow = [None, Some(2), Some(3), None, None, None];
+        let keep_lens_h = [4, 4, 2, 3];
+        let s = ShadowBatchSummary::from_batch(4, &gpu_indices, &shadow, &keep_lens_h);
+        assert_eq!(s.lookup, 1);
+        assert_eq!(s.invalid, 1);
+        assert_eq!(s.scored, 2);
+        assert_eq!(s.proposed, 5);
+        assert_eq!(s.accepted, 4);
+        assert_eq!(s.omitted_accepted, 1);
+        assert!(!s.all_gpu_invalid);
+        assert!((s.retention_pct() - 75.0).abs() < 1e-6);
+
+        // All GPU lanes invalid (e.g. if drafter emitted log-probs/logits) must flag anomaly.
+        let bad_shadow = [None, None, None, None, None, None];
+        let bad = ShadowBatchSummary::from_batch(3, &[0, 2], &bad_shadow, &[3, 4, 2]);
+        assert_eq!(bad.lookup, 1);
+        assert_eq!(bad.invalid, 2);
+        assert_eq!(bad.scored, 0);
+        assert!(bad.all_gpu_invalid);
+
+        // Pure lookup batch (no GPU lanes) is NOT an anomaly.
+        let lookup_only = ShadowBatchSummary::from_batch(2, &[], &bad_shadow, &[4, 4]);
+        assert_eq!(lookup_only.lookup, 2);
+        assert_eq!(lookup_only.invalid, 0);
+        assert!(!lookup_only.all_gpu_invalid);
     }
 }

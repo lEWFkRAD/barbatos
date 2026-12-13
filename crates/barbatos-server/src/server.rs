@@ -2583,6 +2583,9 @@ mod tests {
         assert_eq!(f4["usage"]["completion_tokens"], 34);
         assert_eq!(f4["usage"]["total_tokens"], 154);
         assert_eq!(f4["usage"]["prompt_tokens_details"]["cached_tokens"], 64);
+        assert_eq!(f4["usage"]["barbatos_tir_hops"], 1);
+        assert_eq!(f4["usage"]["barbatos_loop_passes"], 270);
+        assert!(f4["usage"].get("kiln_loop_passes").is_none());
 
         assert_eq!(frames[5], "[DONE]");
     }
