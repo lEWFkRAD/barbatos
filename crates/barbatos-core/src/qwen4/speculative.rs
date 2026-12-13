@@ -479,6 +479,7 @@ impl Qwen4Executor {
             let cur_fp = self.loop_fingerprint();
             *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
             slot.last_loop_fp = cur_fp;
+            slot.ensure_kv_writable_range(slot.pos, slot.pos + rows, &self.stream)?;
             let capture_df2_taps = self.spec_method == SpecMethod::Dflash2;
             let gkey = (
                 self.graph_config_key_with_overlay(capture_df2_taps, overlay),
@@ -892,7 +893,8 @@ impl Qwen4Executor {
             eff_passes,
             &self.weights.geometry.full_pattern,
         );
-        for (bi, s) in slots.iter().enumerate() {
+        for (bi, s) in slots.iter_mut().enumerate() {
+            s.ensure_kv_writable_range(s.pos, s.pos + k_steps, &self.stream)?;
             if n_lin_visits > s.gdn_conv.len()
                 || n_lin_visits > s.gdn_ssm.len()
                 || n_full_visits > s.qsa_k.len()

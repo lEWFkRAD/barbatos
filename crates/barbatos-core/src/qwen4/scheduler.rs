@@ -1019,9 +1019,9 @@ impl Qwen4PeerRuntime {
                 }
             }
         };
-        if let Some((idx, mut dst, src)) = seed_pair {
+        if let Some((idx, mut dst, mut src)) = seed_pair {
             let exec = self.exec.lock();
-            if let Err(e) = dst.clone_prefix_snap_from(&src, &exec.stream) {
+            if let Err(e) = dst.clone_prefix_snap_from(&mut src, &exec.stream) {
                 tracing::warn!(slot = idx, "failed to seed prefix_snap from sibling slot: {e:#}");
             }
             drop(exec);

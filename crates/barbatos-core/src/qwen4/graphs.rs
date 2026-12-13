@@ -299,10 +299,12 @@ impl Qwen4Executor {
             .copy_from_host_async(&self.scratch.d_pos_pinned.as_slice()[..4], &self.stream)?;
 
         // 2. Capture once per full loop-config key per slot, then replay in 1 CUDA Graph launch!
+        slot.ensure_kv_writable_range(slot.pos, slot.pos + 1, &self.stream)?;
         let eff_passes = self.effective_passes();
         let cur_fp = self.loop_fingerprint();
         *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
         slot.last_loop_fp = cur_fp;
+        slot.ensure_kv_writable_range(slot.pos, slot.pos + 1, &self.stream)?;
         let gkey = (self.graph_config_key(false), slot.slot_uid, k);
         let mut ran_via_graph = false;
         if qwen4_graphs_enabled() {
@@ -524,6 +526,7 @@ impl Qwen4Executor {
         let cur_fp = self.loop_fingerprint();
         *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
         slot.last_loop_fp = cur_fp;
+        slot.ensure_kv_writable_range(slot.pos, slot.pos + 1, &self.stream)?;
         let do_df2 = self.spec_method == SpecMethod::Dflash2 && self.dflash2.is_some();
         let gkey = (
             self.graph_config_key_with_overlay(do_df2, overlay),
@@ -967,6 +970,7 @@ impl Qwen4Executor {
         *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
         for s in slots.iter_mut() {
             s.last_loop_fp = cur_fp;
+            s.ensure_kv_writable_range(s.pos, s.pos + 1, &self.stream)?;
         }
         // Layer 1 PLE, GDN, and QSA all read per-slot GPU pointers via device pointer tables staged
         // above, so the captured CUDA Graph depends only on `(cfg_key, b_len)` — zero cache thrash!

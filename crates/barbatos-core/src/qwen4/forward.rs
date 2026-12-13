@@ -981,7 +981,7 @@ impl Qwen4Executor {
                 eff_passes,
                 &g.full_pattern,
             );
-        match &target {
+        match &mut target {
             Qwen4SlotTarget::Single(slot) => {
                 if n_lin_visits > slot.gdn_ssm.len()
                     || n_lin_visits > slot.gdn_conv.len()
@@ -993,9 +993,10 @@ impl Qwen4Executor {
                         slot.qsa_k.len()
                     );
                 }
+                slot.ensure_kv_writable_range(slot.pos, slot.pos + rows, &self.stream)?;
             }
-            Qwen4SlotTarget::Batch(slots) | Qwen4SlotTarget::BatchSpec { slots, .. } => {
-                for (bi, s) in slots.iter().enumerate() {
+            Qwen4SlotTarget::Batch(slots) => {
+                for (bi, s) in slots.iter_mut().enumerate() {
                     if n_lin_visits > s.gdn_ssm.len()
                         || n_lin_visits > s.gdn_conv.len()
                         || n_full_visits > s.qsa_k.len()
@@ -1006,13 +1007,31 @@ impl Qwen4Executor {
                             s.qsa_k.len()
                         );
                     }
+                    s.ensure_kv_writable_range(s.pos, s.pos + 1, &self.stream)?;
+                }
+            }
+            Qwen4SlotTarget::BatchSpec { slots, k_steps } => {
+                let ks = *k_steps;
+                for (bi, s) in slots.iter_mut().enumerate() {
+                    if n_lin_visits > s.gdn_ssm.len()
+                        || n_lin_visits > s.gdn_conv.len()
+                        || n_full_visits > s.qsa_k.len()
+                    {
+                        bail!(
+                            "Qwen4SlotStateGpu[batch {bi}] capacity exceeded (passes={eff_passes}: need {n_lin_visits} lin / {n_full_visits} full, allocated {} / {})",
+                            s.gdn_ssm.len(),
+                            s.qsa_k.len()
+                        );
+                    }
+                    s.ensure_kv_writable_range(s.pos, s.pos + ks, &self.stream)?;
                 }
             }
             Qwen4SlotTarget::Mixed {
                 prefill,
                 decode_slots,
-                ..
+                prefill_rows,
             } => {
+                let pf_rows = *prefill_rows;
                 if n_lin_visits > prefill.gdn_ssm.len()
                     || n_lin_visits > prefill.gdn_conv.len()
                     || n_full_visits > prefill.qsa_k.len()
@@ -1023,7 +1042,8 @@ impl Qwen4Executor {
                         prefill.qsa_k.len()
                     );
                 }
-                for (bi, s) in decode_slots.iter().enumerate() {
+                prefill.ensure_kv_writable_range(prefill.pos, prefill.pos + pf_rows, &self.stream)?;
+                for (bi, s) in decode_slots.iter_mut().enumerate() {
                     if n_lin_visits > s.gdn_ssm.len()
                         || n_lin_visits > s.gdn_conv.len()
                         || n_full_visits > s.qsa_k.len()
@@ -1034,6 +1054,7 @@ impl Qwen4Executor {
                             s.qsa_k.len()
                         );
                     }
+                    s.ensure_kv_writable_range(s.pos, s.pos + 1, &self.stream)?;
                 }
             }
         }
