@@ -141,9 +141,17 @@ pub struct Qwen4PeerRuntime {
     /// Bounded content-hash LRU cache of post-merger vision embeddings (avoids re-decoding &
     /// re-running the 27-layer ViT tower across multi-turn chat history with images).
     pub(super) vision_cache: Mutex<VisionEmbeddingCache>,
+    /// Lazily initialized first-byte-bucketed vocab index for grammar-constrained generation (MOD-301 Wave C).
+    pub(super) grammar_vocab: std::sync::OnceLock<Arc<super::VocabGrammarIndex>>,
 }
 
 impl Qwen4PeerRuntime {
+    /// Returns (and lazily initializes once) the vocabulary index for JSON/Schema grammar masking.
+    pub fn vocab_grammar_index(&self) -> Arc<super::VocabGrammarIndex> {
+        Arc::clone(self.grammar_vocab.get_or_init(|| {
+            Arc::new(super::VocabGrammarIndex::from_qwen4_tokenizer(&self.tokenizer))
+        }))
+    }
     /// Whether the loaded pack's vision tower was uploaded at load
     /// time (Phase 6). Lock-free: immutable after load so HTTP request
     /// routing never stalls behind an active prefill/vision pass.
@@ -369,6 +377,7 @@ impl Qwen4PeerRuntime {
             n_embd,
             image_token_id,
             vision_cache: Mutex::new(VisionEmbeddingCache::default()),
+            grammar_vocab: std::sync::OnceLock::new(),
         }))
     }
 

@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
+use barbatos_core::qwen4::ResponseFormatSpec;
 use barbatos_core::{
     BarbatosEngine, ChatTurnRequest, EngineEvent, LoopScheduleMode, Qwen4PeerRuntime,
     Qwen4SamplingParams, Qwen4TirOptions, TurnPriority,
@@ -1694,11 +1695,47 @@ struct ChatCompletionReq {
     logprobs: Option<bool>,
     #[serde(default)]
     top_logprobs: Option<usize>,
+    #[serde(default)]
+    response_format: Option<Value>,
+}
+
+fn parse_response_format(val: Option<&Value>) -> std::result::Result<Option<ResponseFormatSpec>, (&'static str, String)> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    let Some(ty) = v.get("type").and_then(|t| t.as_str()) else {
+        return Err(("invalid_response_format", "response_format.type must be a string".to_string()));
+    };
+    match ty {
+        "text" => Ok(Some(ResponseFormatSpec::Text)),
+        "json_object" => Ok(Some(ResponseFormatSpec::JsonObject)),
+        "json_schema" => {
+            let js = v.get("json_schema").ok_or_else(|| {
+                ("invalid_response_format", "response_format.json_schema is required for type=json_schema".to_string())
+            })?;
+            let name = js
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("response")
+                .to_string();
+            let schema = js.get("schema").cloned().ok_or_else(|| {
+                ("invalid_response_format", "response_format.json_schema.schema is required".to_string())
+            })?;
+            Ok(Some(ResponseFormatSpec::JsonSchema { name, schema }))
+        }
+        other => Err((
+            "invalid_response_format",
+            format!("unsupported response_format.type '{other}' (expected text, json_object, or json_schema)"),
+        )),
+    }
 }
 
 fn validate_chat_request(req: &ChatCompletionReq) -> std::result::Result<(), (&'static str, String)> {
     if req.messages.is_empty() {
         return Err(("empty_messages", "messages must not be empty".to_string()));
+    }
+    if let Err(e) = parse_response_format(req.response_format.as_ref()) {
+        return Err(e);
     }
     if let Some(temp) = req.temperature {
         if !temp.is_finite() || temp < 0.0 {
@@ -2016,6 +2053,8 @@ async fn chat_completions(
             let env_tir_enabled = std::env::var("BARBATOS_QWEN4_TIR")
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"))
                 .unwrap_or(true);
+            let parsed_response_format =
+                parse_response_format(req.response_format.as_ref()).ok().flatten();
             let q_tir_opts = Qwen4TirOptions {
                 mode: turn_req.tir_mode,
                 tier1_authorized: turn_req.tier1_authorized,
@@ -2030,6 +2069,7 @@ async fn chat_completions(
                 logprobs: want_logprobs,
                 top_logprobs: top_logprobs_n,
                 session_id: turn_req.session_id.clone(),
+                response_format: parsed_response_format,
             };
             tokio::spawn(async move {
                 if tx.is_closed() {
