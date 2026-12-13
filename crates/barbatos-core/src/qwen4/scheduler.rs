@@ -791,6 +791,7 @@ impl Qwen4PeerRuntime {
             0
         };
         let search_len = (pool - bg_slot_start).max(1);
+        self.maybe_reclaim_idle_vmm_slots(pool);
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -1029,6 +1030,83 @@ impl Qwen4PeerRuntime {
             return (idx, dst);
         }
         (fallback_idx, self.slots[fallback_idx].lock())
+    }
+
+    /// Wave D low-VRAM safeguard: when `BARBATOS_QWEN4_PAGED_KV=1` is active and GPU free VRAM
+    /// drops below `BARBATOS_QWEN4_VMM_MIN_FREE_MIB` (default 2,560 MiB), proactively unmap VMM
+    /// KV pages from unlocked idle slots (oldest background slots first, then oldest interactive
+    /// slots, always keeping at least one warm slot intact) until free VRAM rises above
+    /// `target + 1,024 MiB` hysteresis. Prevents low-VRAM CUDA-graph / snapshot skipping under
+    /// shared-GPU workloads (e.g. BF16 PLE + TTS/sidecars).
+    pub(super) fn maybe_reclaim_idle_vmm_slots(&self, pool: usize) {
+        static VMM_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*VMM_ENABLED
+            .get_or_init(|| std::env::var("BARBATOS_QWEN4_PAGED_KV").as_deref() == Ok("1"))
+        {
+            return;
+        }
+        static MIN_FREE_BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let min_free = *MIN_FREE_BYTES.get_or_init(|| {
+            std::env::var("BARBATOS_QWEN4_VMM_MIN_FREE_MIB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(2560)
+                .saturating_mul(1024 * 1024)
+        });
+        if min_free == 0 {
+            return;
+        }
+        let Some(free_before) = super::graphs::cuda_free_vram_bytes() else {
+            return;
+        };
+        if free_before >= min_free {
+            return;
+        }
+        let target_free = min_free.saturating_add(1024 * 1024 * 1024);
+        let mut victims: Vec<(usize, bool, u64, usize)> = Vec::new();
+        for i in 0..pool.min(self.slots.len()) {
+            if let Some(g) = self.slots[i].try_lock() {
+                let phys = g.kv_physical_bytes();
+                if g.vmm_paged && phys > 0 {
+                    victims.push((i, g.is_background, g.last_used_unix, phys));
+                }
+            }
+        }
+        if victims.len() <= 1 {
+            return;
+        }
+        // Reclaim oldest background slots first, then oldest interactive slots.
+        victims.sort_by_key(|&(_, is_bg, last_used, _)| (!is_bg, last_used));
+        let max_reclaim = victims.len().saturating_sub(1);
+        let mut reclaimed_slots = 0usize;
+        let mut reclaimed_bytes = 0usize;
+        for &(idx, _, _, _) in victims.iter().take(max_reclaim) {
+            if let Some(mut slot) = self.slots[idx].try_lock() {
+                let phys = slot.kv_physical_bytes();
+                if phys == 0 {
+                    continue;
+                }
+                let exec = self.exec.lock();
+                if slot.reset(&exec.stream).is_ok() {
+                    reclaimed_slots += 1;
+                    reclaimed_bytes += phys;
+                }
+                drop(exec);
+            }
+            if super::graphs::cuda_free_vram_bytes().is_some_and(|f| f >= target_free) {
+                break;
+            }
+        }
+        if reclaimed_slots > 0 {
+            let free_after = super::graphs::cuda_free_vram_bytes().unwrap_or(free_before);
+            tracing::info!(
+                reclaimed_slots,
+                reclaimed_mib = reclaimed_bytes / (1024 * 1024),
+                free_before_mib = free_before / (1024 * 1024),
+                free_after_mib = free_after / (1024 * 1024),
+                "Wave D VMM reclaimed idle slot KV pages under GPU VRAM pressure"
+            );
+        }
     }
 }
 

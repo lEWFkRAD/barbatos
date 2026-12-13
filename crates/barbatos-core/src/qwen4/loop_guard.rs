@@ -149,6 +149,7 @@ pub(crate) struct Qwen4LoopGuard {
 }
 
 impl Qwen4LoopGuard {
+    #[allow(dead_code)]
     pub(crate) fn new(budget: Option<usize>, initial_in_think: bool) -> Self {
         Self::new_with_ceiling(budget, None, initial_in_think)
     }
