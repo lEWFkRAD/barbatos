@@ -149,6 +149,21 @@ impl TirBatchExecution {
         out
     }
 
+    /// Qwen4 has no rollback here. Keep the actual evidence and add one hint
+    /// on the third identical failed batch, never on changed inputs or success.
+    pub fn record_qwen4_batch(&self, fsm: &mut crate::TirSessionFsm) -> String {
+        let outcomes = self.pass_outcomes();
+        let _ = fsm.record_pass(&outcomes, 0);
+        let mut body = self.format_qwen4_injection();
+        if !outcomes.is_empty()
+            && fsm.repeat_failure_streak() == 2
+            && !outcomes.iter().any(|o| matches!(o.tool_name.as_str(), "sandbox_test" | "sandbox_shell"))
+        {
+            body.push_str("\n[Same failure three times. Respect any denial. Use existing evidence or report what is missing.]");
+        }
+        body
+    }
+
     /// Format Qwen4 tool-response body in exact call order.
     /// Single-call batches return the exact raw output (100% backwards-compatible).
     /// Multi-call batches wrap each slot clearly in call order with its call id and tool name.
@@ -276,6 +291,89 @@ pub fn canonical_dedup_key(dec: &TirDispatchDecision) -> Option<String> {
     }
 }
 
+/// Bounded canonical call identity derived from a decision's ACTUAL arguments.
+///
+/// Repeat-failure detection must never claim "identical failure" for two calls whose
+/// arguments differ, even when the error text is byte-identical (generic worker or
+/// denial errors do not embed the inputs). The identity is the canonical JSON of the
+/// decision's real inputs, capped at a fixed length with an FNV-1a digest of the
+/// full canonical form appended when truncated, so huge arguments stay bounded
+/// without collapsing distinct inputs.
+///
+/// Returns `None` when the decision carries no argument identity at all, so callers
+/// fail closed (no repeat claim) rather than guess.
+pub fn bounded_call_identity(dec: &TirDispatchDecision) -> Option<String> {
+    let raw = match dec {
+        TirDispatchDecision::InterceptTier0 {
+            tool_name,
+            arguments,
+            ..
+        } => format!("{}::{}", tool_name, canonical_json(arguments)),
+        TirDispatchDecision::InterceptTier1 {
+            tool_name,
+            worker_method,
+            worker_params,
+            ..
+        } => format!(
+            "{}::{}::{}",
+            tool_name,
+            worker_method,
+            canonical_json(worker_params)
+        ),
+        TirDispatchDecision::InterceptTier1Calc { tool_name, code, .. } => {
+            format!("{}::calc::{}", tool_name, code)
+        }
+        TirDispatchDecision::RefusedTier1 { tool_name, reason } => {
+            format!("{}::refused::{}", tool_name, reason)
+        }
+        TirDispatchDecision::ForkThink {
+            tasks,
+            max_tokens,
+            ..
+        } => {
+            let tasks_value: Value = tasks
+                .iter()
+                .map(|t| Value::String(t.clone()))
+                .collect();
+            format!("fork_think::{}::{}", canonical_json(&tasks_value), max_tokens)
+        }
+        TirDispatchDecision::MotorConsult {
+            query,
+            budget_tokens,
+            ..
+        } => format!("motor_consult::{}::{}", query, budget_tokens),
+        TirDispatchDecision::MotorDelegate {
+            subproblem,
+            budget_tokens,
+            ..
+        } => format!("motor_delegate::{}::{}", subproblem, budget_tokens),
+        TirDispatchDecision::PassThroughToOuter { call, reason } => {
+            format!("{}::{}::{}", call.name, reason, canonical_json(&call.arguments))
+        }
+    };
+    Some(bound_identity_string(&raw))
+}
+
+/// Cap a canonical identity string at a fixed bound; when truncated, append an
+/// FNV-1a digest of the FULL string so distinct long inputs sharing a prefix stay
+/// distinct while the stored identity stays bounded.
+fn bound_identity_string(raw: &str) -> String {
+    const CAP: usize = 192;
+    if raw.len() <= CAP {
+        return raw.to_string();
+    }
+    let mut end = CAP;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in raw.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{}#{:016x}", &raw[..end], h)
+}
+
 /// Parse an Inkling-2 `<|content_tool_batch|>` JSON payload into a bounded list of `ToolCall`s.
 /// Accepts either a JSON array `[ { "name": ..., "args": ... }, ... ]` or an object
 /// `{ "calls": [ ... ] }`. Malformed JSON returns `None` cleanly (never panics).
@@ -347,6 +445,10 @@ pub async fn execute_single_kernel_decision(
         per_call_timeout
     };
 
+    // Bounded call identity from the decision's ACTUAL arguments, computed before
+    // the match consumes `dec`; carried on the outcome so repeat-failure detection can
+    // distinguish changed inputs that fail with an identical generic error.
+    let call_identity = bounded_call_identity(&dec);
     let (tool_name, summary, output, is_tier0, is_error) = match dec {
         TirDispatchDecision::InterceptTier0 {
             tool_name,
@@ -454,6 +556,7 @@ pub async fn execute_single_kernel_decision(
         latency_ms: ms,
         is_tier0,
         is_error,
+        call_identity,
     }
 }
 
@@ -533,7 +636,7 @@ pub async fn execute_tir_batch(
                 }
 
                 // Execute all unique leaders concurrently via JoinSet (per-call timeout isolated).
-                let leader_meta: Vec<(usize, String, String, bool)> = leaders
+                let leader_meta: Vec<(usize, String, String, bool, Option<String>)> = leaders
                     .iter()
                     .map(|(idx, dec)| {
                         let (tool, summary) = decision_name_and_summary(dec);
@@ -542,7 +645,8 @@ pub async fn execute_tir_batch(
                             TirDispatchDecision::InterceptTier0 { .. }
                                 | TirDispatchDecision::InterceptTier1Calc { .. }
                         );
-                        (*idx, tool, summary, is_t0)
+                        let identity = bounded_call_identity(dec);
+                        (*idx, tool, summary, is_t0, identity)
                     })
                     .collect();
                 let mut leader_outcomes: HashMap<usize, PassOutcome> =
@@ -581,7 +685,7 @@ pub async fn execute_tir_batch(
                     }
                 }
                 // Guarantee 1:1 call-slot alignment even if a spawned JoinSet task panicked or aborted.
-                for (leader_idx, tool_name, summary, is_tier0) in leader_meta {
+                for (leader_idx, tool_name, summary, is_tier0, call_identity) in leader_meta {
                     leader_outcomes.entry(leader_idx).or_insert_with(|| PassOutcome {
                         tool_name,
                         summary,
@@ -589,6 +693,7 @@ pub async fn execute_tir_batch(
                         latency_ms: 0.0,
                         is_tier0,
                         is_error: true,
+                        call_identity,
                     });
                 }
 
@@ -603,6 +708,9 @@ pub async fn execute_tir_batch(
                                 latency_ms: 0.0,
                                 is_tier0: outcome.is_tier0,
                                 is_error: outcome.is_error,
+                                // Dedup is keyed on the canonical argument identity, so a
+                                // duplicate's call identity is the leader's by construction.
+                                call_identity: outcome.call_identity.clone(),
                             };
                             if mode == BatchExecMode::Parallel {
                                 parallel_count += 1;
@@ -778,8 +886,8 @@ pub fn decision_name_and_summary(dec: &TirDispatchDecision) -> (String, String) 
 mod tests {
     use super::*;
     use crate::fsm::{
-        Inkling2StreamEvent, Inkling2StreamParser, TirMode, TirSessionConfig, TirSessionFsm,
-        TAG_CONTENT_TOOL_BATCH, TAG_END_MESSAGE, TAG_MESSAGE_MODEL,
+        Inkling2StreamEvent, Inkling2StreamParser, KvAction, TirMode, TirSessionConfig,
+        TirSessionFsm, TAG_CONTENT_TOOL_BATCH, TAG_END_MESSAGE, TAG_MESSAGE_MODEL,
     };
     use crate::worker_client::TirWorkerConfig;
     use std::path::PathBuf;
@@ -1277,5 +1385,176 @@ mod tests {
             par.wall_ms,
             seq_ms
         );
+    }
+
+    /// Live-path composition test: `TirSessionFsm::decide` -> `execute_tir_batch` ->
+    /// `pass_outcomes` -> `record_pass`, exactly as `runtime.rs` and the Qwen4 TIR runner wire
+    /// it. The mock worker returns the SAME generic error for every path, so the only
+    /// difference between the negative-control calls is their ACTUAL arguments: changed
+    /// inputs must never be claimed as an identical repeat (no false "do not retry this
+    /// exact call" advice), while the same call repeated must still escalate at the cap.
+    #[tokio::test]
+    async fn live_path_repeat_failure_requires_identical_call_identity_not_error_text() {
+        let mut qwen = TirSessionFsm::new(TirSessionConfig::default());
+        let sock = temp_sock_path("repeat-identity");
+        let wc = spawn_concurrent_mock_worker(sock.clone(), |_method, _params| {
+            (false, "ERROR: permission denied".to_string(), 1)
+        })
+        .await;
+        let tier0 = Arc::new(Tier0Engine::new(String::new()));
+        let mut fsm = TirSessionFsm::new(TirSessionConfig {
+            mode: TirMode::KernelMerge,
+            tier1_authorized: true,
+            kv_rollback_enabled: true,
+            rollback_min_tokens: 1,
+            // Six rollbacks are exercised below (3 negative-control + 3
+            // positive-control passes); the default budget of 4 would starve the
+            // positive control before it reaches the escalation cap.
+            max_rollbacks: 8,
+            ..Default::default()
+        });
+        let call = |path: &str| ToolCall {
+            name: "fs_inspect".to_string(),
+            arguments: json!({"op": "read_lines", "path": path}),
+            raw_payload: String::new(),
+        };
+
+        // Negative control: three DIFFERENT inputs failing with an IDENTICAL generic
+        // error must never be claimed as a repeat — the repeat streak stays 0 and the
+        // tombstone never escalates, so no false "do not retry this exact call" advice
+        // is emitted for changed inputs.
+        for (i, path) in ["/nope-a", "/nope-b", "/nope-c"].iter().enumerate() {
+            let dec = fsm.decide(&call(path));
+            let exec = execute_tir_batch(
+                vec![dec],
+                Arc::clone(&tier0),
+                Some(Arc::clone(&wc)),
+                format!("b-neg-{i}"),
+                Duration::from_secs(2),
+            )
+            .await;
+            let outcomes = exec.pass_outcomes();
+            assert!(
+                outcomes[0].call_identity.is_some(),
+                "live dispatch path must carry bounded call identity from actual args"
+            );
+            assert!(outcomes[0].output.contains("permission denied"));
+            assert_eq!(exec.record_qwen4_batch(&mut qwen), exec.format_qwen4_injection());
+            match fsm.record_pass(&outcomes, 64) {
+                KvAction::Rollback { tombstone_block, .. } => {
+                    assert!(tombstone_block.contains("Previous attempt"));
+                    assert!(
+                        !tombstone_block.contains("REPEATED FAILURE"),
+                        "changed inputs with an identical generic error must not escalate"
+                    );
+                }
+                other => panic!("expected rollback, got {other:?}"),
+            }
+            assert_eq!(fsm.repeat_failure_streak(), 0);
+        }
+        let _ = std::fs::remove_file(&sock);
+
+        // Positive control: the SAME call (same actual arguments) repeated must still
+        // escalate at the cap with the explicit directive.
+        for i in 0..3 {
+            let dec = fsm.decide(&call("/nope-a"));
+            let exec = execute_tir_batch(
+                vec![dec],
+                Arc::clone(&tier0),
+                Some(Arc::clone(&wc)),
+                format!("b-pos-{i}"),
+                Duration::from_secs(2),
+            )
+            .await;
+            let body = exec.record_qwen4_batch(&mut qwen);
+            assert!(body.starts_with(&exec.format_qwen4_injection()));
+            assert_eq!(body.contains("Same failure three times"), i == 2);
+            if i == 2 {
+                assert_eq!(exec.record_qwen4_batch(&mut qwen), exec.format_qwen4_injection());
+            }
+            let outcomes = exec.pass_outcomes();
+            match fsm.record_pass(&outcomes, 64) {
+                KvAction::Rollback { tombstone_block, .. } => {
+                    if i == 2 {
+                        assert!(tombstone_block.contains("REPEATED FAILURE (3 identical failures in a row)"));
+                        assert!(tombstone_block.contains("Do not retry this exact call"));
+                    } else {
+                        assert!(!tombstone_block.contains("REPEATED FAILURE"));
+                    }
+                }
+                other => panic!("expected rollback, got {other:?}"),
+            }
+        }
+        assert_eq!(fsm.repeat_failure_streak(), 2);
+    }
+
+    /// Live-path denial preservation: `decide()` under the readonly X-Barbatos-Tir-Policy
+    /// refuses mutating calls before dispatch; the RefusedTier1 outcome carries bounded
+    /// call identity from the ACTUAL tool + reason, so repeated denials of the SAME call
+    /// escalate while a DIFFERENT mutating tool is never conflated with them.
+    #[tokio::test]
+    async fn live_path_repeated_identical_denials_escalate_but_different_tools_do_not() {
+        let tier0 = Arc::new(Tier0Engine::new(String::new()));
+        let mut fsm = TirSessionFsm::new(TirSessionConfig {
+            mode: TirMode::KernelMerge,
+            tier1_authorized: true,
+            readonly_only: true,
+            kv_rollback_enabled: true,
+            rollback_min_tokens: 1,
+            max_rollbacks: 8,
+            ..Default::default()
+        });
+        let call = |name: &str| ToolCall {
+            name: name.to_string(),
+            arguments: json!({"path": "/tmp/x.py"}),
+            raw_payload: String::new(),
+        };
+        // Three identical sandbox_patch denials -> escalation at the cap.
+        for i in 0..3 {
+            let dec = fsm.decide(&call("sandbox_patch"));
+            let exec = execute_tir_batch(
+                vec![dec],
+                Arc::clone(&tier0),
+                None,
+                format!("b-deny-{i}"),
+                Duration::from_secs(2),
+            )
+            .await;
+            let outcomes = exec.pass_outcomes();
+            assert!(outcomes[0].call_identity.is_some());
+            assert!(outcomes[0].output.contains("POLICY_DENIED"));
+            match fsm.record_pass(&outcomes, 64) {
+                KvAction::Rollback { tombstone_block, .. } => {
+                    if i == 2 {
+                        assert!(tombstone_block.contains("REPEATED FAILURE (3 identical failures in a row)"));
+                    } else {
+                        assert!(!tombstone_block.contains("REPEATED FAILURE"));
+                    }
+                }
+                other => panic!("expected rollback, got {other:?}"),
+            }
+        }
+        assert_eq!(fsm.repeat_failure_streak(), 2);
+        // A DIFFERENT tool denied by its own reason must not be conflated with the first
+        // tool's repeats: the repeat streak resets. (motor_consult with no query is
+        // refused before dispatch and is NOT in the sandbox_test/sandbox_shell rollback
+        // exclusion list, so its denial still rolls back.)
+        let dec = fsm.decide(&call("motor_consult"));
+        let exec = execute_tir_batch(
+            vec![dec],
+            Arc::clone(&tier0),
+            None,
+            "b-deny-other".to_string(),
+            Duration::from_secs(2),
+        )
+        .await;
+        match fsm.record_pass(&exec.pass_outcomes(), 64) {
+            KvAction::Rollback { tombstone_block, .. } => {
+                assert!(tombstone_block.contains("POLICY_DENIED"));
+                assert!(!tombstone_block.contains("REPEATED FAILURE"));
+            }
+            other => panic!("expected rollback, got {other:?}"),
+        }
+        assert_eq!(fsm.repeat_failure_streak(), 0);
     }
 }

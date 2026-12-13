@@ -8,11 +8,12 @@ pub mod tier0;
 pub mod worker_client;
 
 pub use batch::{
-    build_batch_telemetry_block, canonical_dedup_key, canonical_json, default_max_batch_size,
-    execute_single_kernel_decision, execute_tir_batch, is_decision_parallel_eligible,
-    parse_tool_batch_json, plan_tir_batch_waves, BatchCallResult, BatchExecMode,
-    TirBatchExecution, TirBatchJournalCall, TirBatchJournalEntry, TirBatchWave,
-    DEFAULT_MAX_BATCH_SIZE, HARD_MAX_BATCH_SIZE, READONLY_WORKER_METHODS,
+    build_batch_telemetry_block, bounded_call_identity, canonical_dedup_key, canonical_json,
+    default_max_batch_size, execute_single_kernel_decision, execute_tir_batch,
+    is_decision_parallel_eligible, parse_tool_batch_json, plan_tir_batch_waves,
+    BatchCallResult, BatchExecMode, TirBatchExecution, TirBatchJournalCall,
+    TirBatchJournalEntry, TirBatchWave, DEFAULT_MAX_BATCH_SIZE, HARD_MAX_BATCH_SIZE,
+    READONLY_WORKER_METHODS,
 };
 pub use fsm::{
     format_batch_header_marker, format_batch_hop_marker, format_fold_marker, format_hop_marker,
@@ -873,6 +874,7 @@ normal_line=hello_world
                 latency_ms: 1.0,
                 is_tier0: false,
                 is_error: true,
+                call_identity: None,
             }],
             20,
         );
@@ -889,6 +891,7 @@ normal_line=hello_world
                 latency_ms: 45.0,
                 is_tier0: false,
                 is_error: true,
+                call_identity: None,
             }],
             120,
         );
@@ -905,6 +908,7 @@ normal_line=hello_world
                 latency_ms: 2.3,
                 is_tier0: true,
                 is_error: true,
+                call_identity: None,
             }],
             64,
         );
@@ -938,6 +942,7 @@ normal_line=hello_world
                     latency_ms: 1.0,
                     is_tier0: false,
                     is_error: true,
+                    call_identity: None,
                 },
                 PassOutcome {
                     tool_name: "fs_inspect".into(),
@@ -946,12 +951,234 @@ normal_line=hello_world
                     latency_ms: 1.0,
                     is_tier0: false,
                     is_error: false,
+                    call_identity: None,
                 },
             ],
             80,
         );
         assert_eq!(mixed, KvAction::None);
         assert_eq!(fsm.failure_streak(), 0);
+    }
+
+    #[test]
+    fn repeat_failure_streak_escalates_tombstone_on_identical_repeated_failures() {
+        let mut fsm = TirSessionFsm::new(TirSessionConfig::default());
+        // Identity is derived from the ACTUAL arguments via the same bounded-call-identity
+        // function the live dispatch path uses, so the repeat claim is earned, not assumed.
+        let fail = |path: &str| {
+            let dec = TirDispatchDecision::InterceptTier1 {
+                tool_name: "fs_inspect".to_string(),
+                worker_method: "fs_inspect".to_string(),
+                worker_params: json!({"path": path, "op": "read_lines"}),
+                summary: format!("fs_inspect(read_lines {path})"),
+            };
+            PassOutcome {
+                tool_name: "fs_inspect".to_string(),
+                summary: format!("fs_inspect {path}"),
+                output: format!("ERROR: path not found: {path}"),
+                latency_ms: 1.0,
+                is_tier0: false,
+                is_error: true,
+                call_identity: bounded_call_identity(&dec),
+            }
+        };
+        // Pass 1: first failure — plain tombstone, no escalation yet.
+        let act = fsm.record_pass(&[fail("/nope")], 64);
+        match act {
+            KvAction::Rollback { tombstone_block, .. } => {
+                assert!(tombstone_block.contains("Previous attempt"));
+                assert!(!tombstone_block.contains("REPEATED FAILURE"));
+            }
+            other => panic!("expected rollback #1, got {other:?}"),
+        }
+        assert_eq!(fsm.repeat_failure_streak(), 0);
+        // Pass 2: identical repeat — still plain (repeat streak 1 < limit 2).
+        let act = fsm.record_pass(&[fail("/nope")], 64);
+        match act {
+            KvAction::Rollback { tombstone_block, .. } => {
+                assert!(tombstone_block.contains("Previous attempt"));
+                assert!(!tombstone_block.contains("REPEATED FAILURE"));
+            }
+            other => panic!("expected rollback #2, got {other:?}"),
+        }
+        assert_eq!(fsm.repeat_failure_streak(), 1);
+        // Pass 3: third identical failure — escalated "do not retry" directive.
+        let act = fsm.record_pass(&[fail("/nope")], 64);
+        match act {
+            KvAction::Rollback { tombstone_block, .. } => {
+                assert!(tombstone_block.contains("REPEATED FAILURE (3 identical failures in a row)"));
+                assert!(tombstone_block.contains("Do not retry this exact call"));
+                assert!(tombstone_block.contains("ERROR: path not found: /nope"));
+            }
+            other => panic!("expected rollback #3, got {other:?}"),
+        }
+        assert_eq!(fsm.repeat_failure_streak(), 2);
+        // Pass 4: fourth identical failure — rollback #4 (budget not yet exhausted),
+        // still carrying the escalated directive.
+        let act = fsm.record_pass(&[fail("/nope")], 64);
+        match act {
+            KvAction::Rollback { tombstone_block, rollback_index, .. } => {
+                assert_eq!(rollback_index, 4);
+                assert!(tombstone_block.contains("REPEATED FAILURE (4 identical failures in a row)"));
+            }
+            other => panic!("expected rollback #4, got {other:?}"),
+        }
+        assert_eq!(fsm.repeat_failure_streak(), 3);
+        // Pass 5: rollback budget exhausted (max_rollbacks = 4) — no more rollbacks,
+        // but the repeat streak keeps counting the nonproductive repetition.
+        let act = fsm.record_pass(&[fail("/nope")], 64);
+        assert!(matches!(act, KvAction::None));
+        assert_eq!(fsm.repeat_failure_streak(), 4);
+    }
+
+    #[test]
+    fn productive_retry_and_legitimate_reads_reset_repeat_failure_streak() {
+        let mut fsm = TirSessionFsm::new(TirSessionConfig::default());
+        let fail = |path: &str| {
+            let dec = TirDispatchDecision::InterceptTier1 {
+                tool_name: "fs_inspect".to_string(),
+                worker_method: "fs_inspect".to_string(),
+                worker_params: json!({"path": path}),
+                summary: format!("fs_inspect({path})"),
+            };
+            PassOutcome {
+                tool_name: "fs_inspect".to_string(),
+                summary: format!("fs_inspect {path}"),
+                output: format!("ERROR: path not found: {path}"),
+                latency_ms: 1.0,
+                is_tier0: false,
+                is_error: true,
+                call_identity: bounded_call_identity(&dec),
+            }
+        };
+        let grep_fail = || {
+            let dec = TirDispatchDecision::InterceptTier0 {
+                tool_name: "ctx_grep".to_string(),
+                arguments: json!({"pattern": "foo"}),
+                summary: "ctx_grep(foo)".to_string(),
+            };
+            PassOutcome {
+                tool_name: "ctx_grep".to_string(),
+                summary: "ctx_grep(foo)".to_string(),
+                output: "ERROR: invalid regex".to_string(),
+                latency_ms: 1.0,
+                is_tier0: true,
+                is_error: true,
+                call_identity: bounded_call_identity(&dec),
+            }
+        };
+        // Two identical failures (same actual arguments) build a repeat streak of 1.
+        fsm.record_pass(&[fail("/nope")], 64);
+        fsm.record_pass(&[fail("/nope")], 64);
+        assert_eq!(fsm.repeat_failure_streak(), 1);
+        // Productive retry: same tool, DIFFERENT actual arguments resets it even though
+        // the error text shape is the same.
+        fsm.record_pass(&[fail("/nope2")], 64);
+        assert_eq!(fsm.repeat_failure_streak(), 0);
+        // Productive retry: different tool failing resets it.
+        fsm.record_pass(&[fail("/nope")], 64);
+        fsm.record_pass(&[grep_fail()], 64);
+        assert_eq!(fsm.repeat_failure_streak(), 0);
+        // Legitimate read: a successful (empty-result) read resets the repeat streak and
+        // the failure streak, so the next identical failure starts over.
+        let ok_read = PassOutcome {
+            tool_name: "ctx_grep".to_string(),
+            summary: "ctx_grep (0 matches)".to_string(),
+            output: "(0 matches for 'foo' in context)".to_string(),
+            latency_ms: 1.0,
+            is_tier0: true,
+            is_error: false,
+            // Success never enters the failure signature; identity is irrelevant here.
+            call_identity: None,
+        };
+        fsm.record_pass(&[fail("/nope")], 64);
+        fsm.record_pass(&[ok_read], 64);
+        assert_eq!(fsm.repeat_failure_streak(), 0);
+        assert_eq!(fsm.failure_streak(), 0);
+        fsm.record_pass(&[fail("/nope")], 64);
+        assert_eq!(fsm.repeat_failure_streak(), 0);
+        assert_eq!(fsm.failure_streak(), 1);
+    }
+
+    #[test]
+    fn repeated_permission_denials_count_toward_escalation() {
+        let mut fsm = TirSessionFsm::new(TirSessionConfig::default());
+        let denied = || {
+            let dec = TirDispatchDecision::RefusedTier1 {
+                tool_name: "sandbox_patch".to_string(),
+                reason: "mutating or non-read-only call".to_string(),
+            };
+            PassOutcome {
+                tool_name: "sandbox_patch".to_string(),
+                summary: "sandbox_patch[RO](deny)".to_string(),
+                output: "POLICY_DENIED: mutating or non-read-only call".to_string(),
+                latency_ms: 1.0,
+                is_tier0: false,
+                is_error: true,
+                call_identity: bounded_call_identity(&dec),
+            }
+        };
+        for _ in 0..3 {
+            fsm.record_pass(&[denied()], 64);
+        }
+        assert_eq!(fsm.repeat_failure_streak(), 2);
+        // The fourth identical denial produced an escalated rollback tombstone.
+        match fsm.record_pass(&[denied()], 64) {
+            KvAction::Rollback { tombstone_block, .. } => {
+                assert!(tombstone_block.contains("REPEATED FAILURE (4 identical failures in a row)"));
+            }
+            other => panic!("expected rollback #4, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_call_identity_fails_closed_no_repeat_escalation() {
+        let mut fsm = TirSessionFsm::new(TirSessionConfig::default());
+        // Identical tool + identical generic error, but NO bounded call identity: without the
+        // actual arguments we can never claim the pass was an identical repeat, so the
+        // repeat streak must stay 0 (fail closed) even though the failure streak keeps counting.
+        let fail = || PassOutcome {
+            tool_name: "fs_inspect".to_string(),
+            summary: "fs_inspect".to_string(),
+            output: "ERROR: permission denied".to_string(),
+            latency_ms: 1.0,
+            is_tier0: false,
+            is_error: true,
+            call_identity: None,
+        };
+        for _ in 0..4 {
+            fsm.record_pass(&[fail()], 64);
+        }
+        assert_eq!(fsm.repeat_failure_streak(), 0);
+        assert_eq!(fsm.failure_streak(), 4);
+    }
+
+    #[test]
+    fn bounded_call_identity_is_bounded_and_distinguishes_actual_args() {
+        let dec = |path: &str| TirDispatchDecision::InterceptTier1 {
+            tool_name: "read_file".to_string(),
+            worker_method: "fs_inspect".to_string(),
+            worker_params: json!({"path": path}),
+            summary: String::new(),
+        };
+        let id_a = bounded_call_identity(&dec("/a")).expect("identity for actual args");
+        let id_a2 = bounded_call_identity(&dec("/a")).expect("identity for actual args");
+        let id_b = bounded_call_identity(&dec("/b")).expect("identity for actual args");
+        // Same actual arguments -> same identity; changed arguments -> different identity.
+        assert_eq!(id_a, id_a2);
+        assert_ne!(id_a, id_b);
+        // Huge arguments stay bounded, and distinct long inputs sharing a prefix stay distinct.
+        let big = |tail: &str| TirDispatchDecision::InterceptTier1 {
+            tool_name: "read_file".to_string(),
+            worker_method: "fs_inspect".to_string(),
+            worker_params: json!({"path": format!("{}{}", "x".repeat(10_000), tail)}),
+            summary: String::new(),
+        };
+        let id_big1 = bounded_call_identity(&big("1")).expect("bounded identity");
+        let id_big2 = bounded_call_identity(&big("2")).expect("bounded identity");
+        assert!(id_big1.len() <= 192 + 17, "identity must stay bounded: {}", id_big1.len());
+        assert!(id_big2.len() <= 192 + 17);
+        assert_ne!(id_big1, id_big2);
     }
 
     #[test]
@@ -970,6 +1197,7 @@ normal_line=hello_world
                 latency_ms: 3.2,
                 is_tier0: false,
                 is_error: false,
+                call_identity: None,
             }]
         };
 
@@ -1021,6 +1249,7 @@ normal_line=hello_world
                     latency_ms: 1.0,
                     is_tier0: false,
                     is_error: false,
+                    call_identity: None,
                 }],
                 200, // older 2 hops = 400 < 1200
             );
@@ -1597,6 +1826,7 @@ safe_text=hello_world
                     latency_ms: 1.0,
                     is_tier0: true,
                     is_error: false,
+                    call_identity: None,
                 },
                 PassOutcome {
                     tool_name: "python_calc".into(),
@@ -1605,6 +1835,7 @@ safe_text=hello_world
                     latency_ms: 1.0,
                     is_tier0: true,
                     is_error: false,
+                    call_identity: None,
                 },
             ],
             20,
@@ -1630,6 +1861,7 @@ safe_text=hello_world
             latency_ms: 1.0,
             is_tier0: false,
             is_error: false,
+            call_identity: None,
         };
         assert!(!non_err.failed());
 
@@ -1649,6 +1881,7 @@ safe_text=hello_world
                 latency_ms: 1.0,
                 is_tier0: false,
                 is_error: false,
+                call_identity: None,
             }]
         };
         assert_eq!(fsm.record_pass(&mk(1), 700), KvAction::None);

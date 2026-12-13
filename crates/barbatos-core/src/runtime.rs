@@ -2653,6 +2653,11 @@ impl BarbatosEngine {
                         tir_fsm.record_batch_journal(exec.journal_entry);
                     } else {
                         for dec in kernel_batch {
+                            // Bounded call identity from the decision's ACTUAL arguments,
+                            // computed before the match consumes `dec`; carried on each
+                            // outcome so repeat-failure detection never conflates changed
+                            // inputs that fail with an identical generic error.
+                            let call_identity = barbatos_tir::bounded_call_identity(&dec);
                             match dec {
                                 TirDispatchDecision::InterceptTier0 {
                                     tool_name,
@@ -2676,6 +2681,7 @@ impl BarbatosEngine {
                                         latency_ms: ms,
                                         is_tier0: true,
                                         is_error: !res.ok,
+                                        call_identity,
                                     });
                                 }
                                 TirDispatchDecision::InterceptTier1 {
@@ -2706,6 +2712,7 @@ impl BarbatosEngine {
                                         latency_ms: ms,
                                         is_tier0: false,
                                         is_error: is_err,
+                                        call_identity,
                                     });
                                 }
                                 TirDispatchDecision::ForkThink {
@@ -2748,6 +2755,7 @@ impl BarbatosEngine {
                                         latency_ms: ms,
                                         is_tier0: false,
                                         is_error: false,
+                                        call_identity,
                                     });
                                 }
                                 TirDispatchDecision::MotorConsult {
@@ -2794,6 +2802,7 @@ impl BarbatosEngine {
                                         latency_ms: ms,
                                         is_tier0: false,
                                         is_error: is_err,
+                                        call_identity,
                                     });
                                 }
                                 TirDispatchDecision::MotorDelegate {
@@ -2840,6 +2849,7 @@ impl BarbatosEngine {
                                         latency_ms: ms,
                                         is_tier0: false,
                                         is_error: is_err,
+                                        call_identity,
                                     });
                                 }
                                 TirDispatchDecision::InterceptTier1Calc {
@@ -2871,6 +2881,7 @@ impl BarbatosEngine {
                                         latency_ms: ms,
                                         is_tier0: false,
                                         is_error: !res.ok,
+                                        call_identity,
                                     });
                                 }
                                 TirDispatchDecision::RefusedTier1 { tool_name, reason } => {
@@ -2887,6 +2898,7 @@ impl BarbatosEngine {
                                         latency_ms: 0.1,
                                         is_tier0: false,
                                         is_error: true,
+                                        call_identity,
                                     });
                                 }
                                 TirDispatchDecision::PassThroughToOuter { .. } => {}

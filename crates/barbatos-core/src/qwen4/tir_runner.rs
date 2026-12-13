@@ -188,10 +188,8 @@ impl Qwen4PeerRuntime {
         };
 
         let call_count = exec.entries.len();
-        let outcomes = exec.pass_outcomes();
-        let _ = tir_fsm.record_pass(&outcomes, 0);
+        let injection = exec.record_qwen4_batch(tir_fsm);
         tir_fsm.record_batch_journal(exec.journal_entry.clone());
-        let injection = exec.format_qwen4_injection();
         (exec.telemetry_block, injection, call_count)
     }
 
@@ -272,6 +270,16 @@ impl Qwen4PeerRuntime {
             let out = "fork_think deferred: all sibling GPU lanes are currently serving active chats; reason through the branches directly.".to_string();
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             let marker = barbatos_tir::format_hop_marker("fork_think", summary, &out, ms, false);
+            // Bounded call identity from the ACTUAL fork_think arguments (filtered
+            // task list + per-branch ceiling), so repeat-failure detection never conflates
+            // different fork inputs that fail with an identical generic error.
+            let call_identity = barbatos_tir::bounded_call_identity(
+                &barbatos_tir::TirDispatchDecision::ForkThink {
+                    tasks: tasks.clone(),
+                    max_tokens,
+                    summary: summary.to_string(),
+                },
+            );
             let outcome = barbatos_tir::PassOutcome {
                 tool_name: "fork_think".to_string(),
                 summary: summary.to_string(),
@@ -279,6 +287,7 @@ impl Qwen4PeerRuntime {
                 latency_ms: ms,
                 is_tier0: false,
                 is_error: true,
+                call_identity,
             };
             let _ = tir_fsm.record_pass(&[outcome], 0);
             return (marker, out, 1);
@@ -496,6 +505,13 @@ impl Qwen4PeerRuntime {
         );
 
         let marker = barbatos_tir::format_hop_marker("fork_think", summary, &out, ms, false);
+        let call_identity = barbatos_tir::bounded_call_identity(
+            &barbatos_tir::TirDispatchDecision::ForkThink {
+                tasks: tasks.clone(),
+                max_tokens,
+                summary: summary.to_string(),
+            },
+        );
         let outcome = barbatos_tir::PassOutcome {
             tool_name: "fork_think".to_string(),
             summary: summary.to_string(),
@@ -503,6 +519,7 @@ impl Qwen4PeerRuntime {
             latency_ms: ms,
             is_tier0: false,
             is_error: false,
+            call_identity,
         };
         let _ = tir_fsm.record_pass(&[outcome], 0);
         (marker, out, 1)

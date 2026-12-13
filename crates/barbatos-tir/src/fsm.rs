@@ -69,6 +69,16 @@ pub const TIER1_MUTATING_NAMES: &[&str] = &[
     "sandbox_shell",
 ];
 
+/// Consecutive all-failed TIR passes with a byte-identical bounded call identity
+/// (tool + ACTUAL arguments) AND identical normalized error text before the rollback
+/// tombstone escalates from "try a different approach" to an explicit "do not repeat
+/// this exact call" directive. A productive retry (different arguments, different
+/// tool, different error text, or any success) resets the repeat counter, so only
+/// *repeated nonproductive* failures of the SAME call escalate. Two different
+/// inputs that happen to fail with an identical generic error are never
+/// conflated into a repeat claim.
+const REPEAT_FAILURE_ESCALATION_LIMIT: usize = 2;
+
 /// Outer harness (Hermes/Modesty) tools eligible for transparent strictly-read-only interception.
 pub const INTERCEPT_CANDIDATE_TOOLS: &[&str] = &[
     "read_file",
@@ -202,6 +212,12 @@ pub struct PassOutcome {
     pub latency_ms: f64,
     pub is_tier0: bool,
     pub is_error: bool,
+    /// Bounded canonical identity of the ACTUAL call arguments this outcome was
+    /// executed with (see `barbatos_tir::bounded_call_identity`). `None` when the
+    /// caller could not establish argument identity; repeat-failure detection then
+    /// fails closed and never claims the pass was an identical repeat.
+    #[serde(default)]
+    pub call_identity: Option<String>,
 }
 
 impl PassOutcome {
@@ -811,6 +827,14 @@ pub struct TirSessionFsm {
     hops: Vec<HopRecord>,
     total_calls: usize,
     failure_streak: usize,
+    /// Normalized signature of the most recent all-failed TIR pass (sorted per-call
+    /// `tool::error` signatures). `None` after any pass with at least one success.
+    last_failed_signature: Option<String>,
+    /// Consecutive all-failed TIR passes whose failure signature is byte-identical
+    /// to the previous one — i.e. repeated nonproductive native tool failures.
+    /// Productive retries (different tool or different error text) and legitimate
+    /// reads (any success) reset this to 0.
+    repeat_failure_streak: usize,
     rollback_count: usize,
     fold_count: usize,
     batch_seq: usize,
@@ -825,6 +849,8 @@ impl TirSessionFsm {
             hops: Vec::new(),
             total_calls: 0,
             failure_streak: 0,
+            last_failed_signature: None,
+            repeat_failure_streak: 0,
             rollback_count: 0,
             fold_count: 0,
             batch_seq: 0,
@@ -877,6 +903,13 @@ impl TirSessionFsm {
 
     pub fn failure_streak(&self) -> usize {
         self.failure_streak
+    }
+
+    /// Consecutive byte-identical all-failed TIR passes (repeated nonproductive
+    /// native tool failures). 0 means the most recent failure was not a repeat of
+    /// the previous one — a productive retry, a different failure, or a success.
+    pub fn repeat_failure_streak(&self) -> usize {
+        self.repeat_failure_streak
     }
 
     pub fn rollback_count(&self) -> usize {
@@ -1180,8 +1213,30 @@ impl TirSessionFsm {
         let all_failed = outcomes.iter().all(PassOutcome::failed);
         if all_failed {
             self.failure_streak += 1;
+            // Repeated nonproductive failure detection: an all-failed pass whose
+            // bounded failure signature (tool + ACTUAL call arguments + normalized
+            // error text) is byte-identical to the previous one is a repeat of the
+            // same failing call, not a productive retry. A missing call identity
+            // fails closed: without the actual arguments we can never claim the
+            // pass was an identical repeat, so no false "do not retry this exact
+            // call" advice is emitted for changed inputs.
+            let signature = failed_pass_signature(outcomes);
+            let repeated = match (&signature, &self.last_failed_signature) {
+                (Some(cur), Some(prev)) => cur == prev,
+                _ => false,
+            };
+            if repeated {
+                self.repeat_failure_streak += 1;
+            } else {
+                self.repeat_failure_streak = 0;
+            }
+            self.last_failed_signature = signature;
         } else {
             self.failure_streak = 0;
+            // Any success — including legitimate reads that return empty results —
+            // makes the pass productive and resets the repeat counter.
+            self.repeat_failure_streak = 0;
+            self.last_failed_signature = None;
         }
 
         let contains_excluded_sandbox = outcomes
@@ -1200,17 +1255,27 @@ impl TirSessionFsm {
         if should_rollback {
             self.rollback_count += 1;
             let primary_tool = outcomes[0].tool_name.clone();
+            // Escalate the tombstone directive once the same failing call has
+            // repeated past the limit: retrying it again is provably nonproductive.
+            let repeated = self.repeat_failure_streak >= REPEAT_FAILURE_ESCALATION_LIMIT;
             let tombstone_blocks: Vec<String> = outcomes
                 .iter()
                 .map(|o| {
                     let err_preview: String = o.output.replace('\n', " ").chars().take(220).collect();
-                    format_inkling2_tool_result(
-                        &o.tool_name,
-                        &format!(
+                    let directive = if repeated {
+                        format!(
+                            "[KV-ROLLBACK] REPEATED FAILURE ({} identical failures in a row): {} failed: {}. Do not retry this exact call — change the tool or arguments, or finish.",
+                            self.repeat_failure_streak + 1,
+                            o.summary,
+                            err_preview
+                        )
+                    } else {
+                        format!(
                             "[KV-ROLLBACK] Previous attempt ({}) failed: {}. Rewound {} failed tokens; try a different approach.",
                             o.summary, err_preview, tokens_burned
-                        ),
-                    )
+                        )
+                    };
+                    format_inkling2_tool_result(&o.tool_name, &directive)
                 })
                 .collect();
             let tombstone_block = tombstone_blocks.join("");
@@ -1651,6 +1716,31 @@ pub fn format_batch_hop_marker(
     format!(
         "[{prefix} batch={batch_id} idx={batch_index} call={call_id} mode={execution_mode}] {clean_summary} => {clean_out} ({latency_ms:.1}ms)\n"
     )
+}
+
+/// Normalized failure signature for an all-failed TIR pass: the sorted per-call
+/// signatures of every failed outcome, joined with `|`. A per-call signature is the
+/// tool name, the bounded call identity of the ACTUAL arguments the call was
+/// executed with, and the error text with whitespace collapsed; deterministic
+/// failures (policy denials, unknown tools, missing paths, invalid arguments)
+/// reproduce byte-identically and match, while transient failures with varying
+/// text do not.
+///
+/// Returns `None` when any failed outcome lacks a bounded call identity: without
+/// the actual arguments we can never claim two passes were the "same call", so
+/// callers fail closed (no repeat escalation) rather than risk false repeat
+/// advice for changed inputs that happen to fail with an identical generic error.
+fn failed_pass_signature(outcomes: &[PassOutcome]) -> Option<String> {
+    let mut sigs: Vec<String> = outcomes
+        .iter()
+        .map(|o| {
+            let identity = o.call_identity.as_deref()?;
+            let normalized = o.output.split_whitespace().collect::<Vec<_>>().join(" ");
+            Some(format!("{}::{}::{}", o.tool_name, identity, normalized))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    sigs.sort();
+    Some(sigs.join("|"))
 }
 
 /// Format an inline SSE KV rollback marker matching Modesty's `TirEventParser`:
