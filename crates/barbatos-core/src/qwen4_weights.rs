@@ -552,6 +552,45 @@ impl Qwen4Weights {
 
         let mut layers = Vec::with_capacity(g.n_layers);
         let mut base_expert_ptrs = Vec::with_capacity(g.n_layers);
+        let whole_layers: usize = if let Ok(v) = std::env::var("BARBATOS_METAL_WHOLE_EXPERT_LAYERS") {
+            v.parse::<usize>().unwrap_or(0)
+        } else if cfg!(target_os = "macos") {
+            // Auto-select whole-layer MTLResidencySet count within recommendedMaxWorkingSetSize
+            // (eliminates per-layer CPU-GPU syncs & per-dispatch useResource IOMMU wiring).
+            let ws_total = barbatos_cuda_sys::mem_info(0)
+                .map(|(_free, total)| total as usize)
+                .unwrap_or(0);
+            let reserve_gib = if std::env::var("BARBATOS_QWEN4_DFLASH2_RESERVE").as_deref() == Ok("1") {
+                2.15
+            } else {
+                0.75
+            };
+            // Dense weights across 40 layers (~1.76 GiB) + already-loaded embeddings/head (`vram`) + reserve
+            let est_dense_bytes = vram + (g.n_layers * 45 * 1024 * 1024);
+            let reserve_bytes = (reserve_gib * GIB) as usize;
+            let budget = ws_total.saturating_sub(est_dense_bytes + reserve_bytes);
+            let mut acc = 0usize;
+            let mut count = 0usize;
+            for &(n_exp, b_sz) in &layer_specs {
+                let lb = n_exp * b_sz;
+                if acc + lb <= budget {
+                    acc += lb;
+                    count += 1;
+                } else {
+                    break;
+                }
+            }
+            count
+        } else {
+            0
+        };
+        if cfg!(target_os = "macos") && whole_layers > 0 {
+            eprintln!(
+                "[qwen4] metal MTLResidencySet whole-layer experts={whole_layers}/{} (sparse slabs={})",
+                g.n_layers,
+                g.n_layers.saturating_sub(whole_layers),
+            );
+        }
         for l in 0..g.n_layers {
             let pfx = format!("blk.{l}");
             let (hc_attn, b_ha) = load_hc(
@@ -767,7 +806,26 @@ impl Qwen4Weights {
                     .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                     .unwrap_or(false);
                 let experts_blob = if !disable_mmap {
-                    if let Some(mapped) = DeviceBuf::map_expert_slab_readonly(
+                    if l < whole_layers {
+                        if let Some(mapped) =
+                            DeviceBuf::map_file_readonly(pack.file(), espec.file_offset, layer_exp_bytes)?
+                        {
+                            mapped
+                        } else if let Some(mapped) = DeviceBuf::map_expert_slab_readonly(
+                            pack.file(),
+                            espec.file_offset,
+                            g.n_expert,
+                            blob_bytes,
+                        )? {
+                            mapped
+                        } else {
+                            let mut host_exp = vec![0u8; layer_exp_bytes];
+                            pack.read_exact_at(espec.file_offset, &mut host_exp)?;
+                            let mut buf = DeviceBuf::alloc(layer_exp_bytes)?;
+                            buf.copy_from_host_async(&host_exp, stream)?;
+                            buf
+                        }
+                    } else if let Some(mapped) = DeviceBuf::map_expert_slab_readonly(
                         pack.file(),
                         espec.file_offset,
                         g.n_expert,
