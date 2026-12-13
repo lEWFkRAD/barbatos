@@ -762,6 +762,7 @@ impl Qwen4Executor {
         let allow_lookup =
             !*DISABLE_LOOKUP.get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_LOOKUP").is_ok());
         // 1. Check prompt-lookup first; batch ALL remaining lanes into ONE DFlash2 `draft_batch` graph launch + 1 sync!
+        let mut shadow = [None; QWEN4_BATCH_SPEC_MAX_B];
         let mut drafts_opt: Vec<Option<Vec<u32>>> = vec![None; b_len];
         let mut gpu_indices: Vec<usize> = Vec::with_capacity(b_len);
         for bi in 0..b_len {
@@ -780,9 +781,11 @@ impl Qwen4Executor {
             let df2 = self.dflash2.as_mut().unwrap();
             if gpu_indices.len() == 1 {
                 let bi = gpu_indices[0];
-                let d_ids = df2
-                    .draft_single(&mut slots[bi].spec, anchors[bi], pos0s[bi], n_drafts, &backend)?
-                    .0;
+                let (d_ids, scores) = df2
+                    .draft_single(&mut slots[bi].spec, anchors[bi], pos0s[bi], n_drafts, &backend)?;
+                if prof_b {
+                    shadow[bi] = shadow_draft_keep(&scores, n_drafts, self.df2_batch_conf);
+                }
                 drafts_opt[bi] = Some(d_ids);
             } else {
                 let gpu_anchors: Vec<u32> = gpu_indices.iter().map(|&bi| anchors[bi]).collect();
@@ -796,7 +799,10 @@ impl Qwen4Executor {
                 }
                 let batch_drafts =
                     df2.draft_batch(&mut spec_refs, &gpu_anchors, &gpu_pos0s, n_drafts, &backend)?;
-                for (&bi, (d_ids, _)) in gpu_indices.iter().zip(batch_drafts.into_iter()) {
+                for (&bi, (d_ids, scores)) in gpu_indices.iter().zip(batch_drafts.into_iter()) {
+                    if prof_b {
+                        shadow[bi] = shadow_draft_keep(&scores, n_drafts, self.df2_batch_conf);
+                    }
                     drafts_opt[bi] = Some(d_ids);
                 }
             }
@@ -1253,6 +1259,21 @@ impl Qwen4Executor {
             self.stream.sync()?;
             let t_commit_ms = t_s2.elapsed().as_secs_f64() * 1000.0;
             let tot_acc: i32 = keep_lens_h.iter().sum();
+            // Paired counts for valid scored lanes only. Lookup has no confidence.
+            let (mut scored, mut proposed, mut accepted, mut lost) = (0usize, 0usize, 0usize, 0usize);
+            for &bi in &gpu_indices {
+                if let Some(keep) = shadow[bi] {
+                    let actual = (keep_lens_h[bi] as usize).saturating_sub(1);
+                    scored += 1;
+                    proposed += keep;
+                    accepted += actual;
+                    lost += actual.saturating_sub(keep);
+                }
+            }
+            eprintln!(
+                "[qwen4-shadow] B={b_len} drafts={n_drafts} lookup={} invalid={} scored={scored} proposed={proposed} accepted={accepted} omitted_accepted={lost}",
+                b_len - gpu_indices.len(), gpu_indices.len() - scored
+            );
             eprintln!(
                 "[qwen4-bspec] B={b_len} K={k_steps} acc={tot_acc}/{total_rows} | draft={t_draft_ms:.2}ms verify={t_verify_ms:.2}ms commit+taps={t_commit_ms:.2}ms tot={:.2}ms",
                 t_draft_ms + t_verify_ms + t_commit_ms
@@ -1260,5 +1281,40 @@ impl Qwen4Executor {
         }
 
         Ok(results)
+    }
+}
+
+/// Simulate the single-lane rule without changing any verification input.
+fn shadow_draft_keep(scores: &[f32], requested: usize, threshold: f32) -> Option<usize> {
+    if requested == 0 || scores.len() != requested || !(0.0..=1.0).contains(&threshold)
+        || !scores.iter().all(|s| (0.0..=1.0).contains(s))
+    {
+        return None;
+    }
+    let mut keep = 1;
+    for &score in &scores[1..] {
+        if score < threshold {
+            break;
+        }
+        keep += 1;
+    }
+    Some(keep)
+}
+
+#[cfg(test)]
+mod bm_draft_tests {
+    use super::shadow_draft_keep;
+
+    #[test]
+    fn bm_draft_keep() {
+        assert_eq!(shadow_draft_keep(&[0.99, 0.72, 0.10], 3, 0.70), Some(2));
+        assert_eq!(shadow_draft_keep(&[f32::NAN, 0.5], 2, 0.1), None);
+        assert_eq!(shadow_draft_keep(&[0.0, 0.7, 0.0], 3, 0.7), Some(2));
+        assert_eq!(shadow_draft_keep(&[0.1, 0.1], 2, 0.0), Some(2));
+        assert_eq!(shadow_draft_keep(&[0.1, 0.1], 2, 0.7), Some(1));
+        assert_eq!(shadow_draft_keep(&[], 0, 0.7), None);
+        assert_eq!(shadow_draft_keep(&[0.8], 2, 0.7), None);
+        assert_eq!(shadow_draft_keep(&[0.8], 1, f32::NAN), None);
+        assert_eq!(shadow_draft_keep(&[1.1], 1, 0.7), None);
     }
 }
