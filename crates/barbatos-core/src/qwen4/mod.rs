@@ -159,6 +159,12 @@ pub struct Qwen4Executor {
     /// keyed by `(cfg_key, k_steps, b_len)`!
     batch_spec_graphs:
         std::collections::HashMap<(Qwen4GraphConfigKey, usize, usize), CudaGraphExec>,
+    /// Cached Blackwell CUDA Graphs for packed nonuniform-lane verify (`BARBATOS_QWEN4_PACKED_VERIFY=1`),
+    /// slot-UID-agnostic, keyed by `(cfg_key, b_len, total_rows, total_snaps)`.
+    packed_spec_graphs:
+        std::collections::HashMap<(Qwen4GraphConfigKey, usize, usize, usize), CudaGraphExec>,
+    /// Per-slot EMA draft acceptance rate feeding the packed lane selector.
+    packed_slot_ema: std::collections::HashMap<u64, f32>,
     /// Executor-level graph capture/replay counters for `batch_graphs` & `batch_spec_graphs`.
     pub batch_graph_captures: u64,
     pub batch_graph_replays: u64,
@@ -397,6 +403,8 @@ impl Qwen4Executor {
             batch_graphs: std::collections::HashMap::new(),
             last_batch_ptrs_key: (0, Vec::new()),
             batch_spec_graphs: std::collections::HashMap::new(),
+            packed_spec_graphs: std::collections::HashMap::new(),
+            packed_slot_ema: std::collections::HashMap::new(),
             batch_graph_captures: 0,
             batch_graph_replays: 0,
             df2_max_batch,
@@ -451,6 +459,7 @@ impl Qwen4Executor {
         self.spec_method = SpecMethod::Dflash2;
         self.batch_graphs.clear();
         self.batch_spec_graphs.clear();
+        self.packed_spec_graphs.clear();
         Ok(vram)
     }
 
@@ -496,6 +505,7 @@ impl Qwen4Executor {
         }
         self.batch_graphs.clear();
         self.batch_spec_graphs.clear();
+        self.packed_spec_graphs.clear();
         Ok(())
     }
 

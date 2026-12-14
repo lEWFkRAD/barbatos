@@ -59,6 +59,74 @@ pub fn prepare(
     Ok((choice, map))
 }
 
+/// Opt-in switch for packed nonuniform speculative verification on CUDA Linux builds.
+/// Lazily latched once per process so hot-path gating is a single atomic load.
+pub fn packed_verify_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(target_os = "linux")
+            && std::env::var("BARBATOS_QWEN4_PACKED_VERIFY").as_deref() == Ok("1")
+    })
+}
+
+/// Pure lane-depth selector for one packed verification step (each selected lane
+/// gets exactly one draft row; unselected lanes are anchor-only).
+///
+/// Priority 1: eligible lanes with a prompt-lookup hit, in ascending lane order.
+/// Priority 2: remaining eligible lanes by descending EMA (NaN treated as 0.0,
+/// ties broken by ascending lane index). The row budget is `MAX_ROWS - b_len`,
+/// so `b_len + sum(depths) <= MAX_ROWS` and `sum(depths) <= MAX_SNAPS`.
+pub fn select_packed_draft_lanes(
+    b_len: usize,
+    eligible: &[bool],
+    lookup_hit: &[bool],
+    ema: &[f32],
+) -> Vec<u8> {
+    let mut depths = vec![0u8; b_len];
+    if b_len == 0 || b_len > layout::MAX_B || b_len >= layout::MAX_ROWS {
+        return depths;
+    }
+    let budget = layout::MAX_ROWS.saturating_sub(b_len);
+    let mut used = 0usize;
+    // Priority 1: prompt-lookup hits among eligible lanes, ascending lane index.
+    for i in 0..b_len {
+        if used >= budget {
+            break;
+        }
+        if eligible.get(i).copied().unwrap_or(false)
+            && lookup_hit.get(i).copied().unwrap_or(false)
+        {
+            depths[i] = 1;
+            used += 1;
+        }
+    }
+    if used >= budget {
+        return depths;
+    }
+    let norm_ema = |i: usize| -> f32 {
+        match ema.get(i).copied().unwrap_or(0.0) {
+            v if v.is_nan() => 0.0,
+            v => v,
+        }
+    };
+    // Priority 2: remaining eligible lanes by descending EMA, tie-break lowest index.
+    let mut candidates: Vec<usize> = (0..b_len)
+        .filter(|&i| depths[i] == 0 && eligible.get(i).copied().unwrap_or(false))
+        .collect();
+    candidates.sort_by(|&a, &b| match norm_ema(b).partial_cmp(&norm_ema(a)) {
+        Some(std::cmp::Ordering::Equal) | None => a.cmp(&b),
+        Some(ord) => ord,
+    });
+    for i in candidates {
+        if used >= budget {
+            break;
+        }
+        depths[i] = 1;
+        used += 1;
+    }
+    depths
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,5 +332,169 @@ mod tests {
                 .len(),
             16
         );
+    }
+
+    #[test]
+    fn packed_verify_enabled_matches_process_env() {
+        let expect = cfg!(target_os = "linux")
+            && std::env::var("BARBATOS_QWEN4_PACKED_VERIFY").as_deref() == Ok("1");
+        assert_eq!(packed_verify_enabled(), expect);
+        // OnceLock latches the same value on repeat calls.
+        assert_eq!(packed_verify_enabled(), expect);
+    }
+
+    #[test]
+    fn select_packed_lookup_priority_beats_higher_ema() {
+        // B=16, budget=8. 2 lookup lanes with low EMA + high-EMA GPU-eligible
+        // lanes: both lookups must be selected and only the top 6 EMA lanes fill
+        // the remaining budget.
+        let b_len = 16;
+        let eligible = vec![true; b_len];
+        let mut lookup_hit = vec![false; b_len];
+        let mut ema = vec![0.0f32; b_len];
+        lookup_hit[0] = true;
+        ema[0] = 0.10;
+        lookup_hit[1] = true;
+        ema[1] = 0.05;
+        for lane in 2..=9 {
+            ema[lane] = 0.90 - 0.03 * (lane - 2) as f32;
+        }
+        for lane in 10..=15 {
+            ema[lane] = 0.20 - 0.01 * (lane - 10) as f32;
+        }
+        let depths = select_packed_draft_lanes(b_len, &eligible, &lookup_hit, &ema);
+        assert_eq!(depths[0], 1);
+        assert_eq!(depths[1], 1);
+        for lane in 2..=7 {
+            assert_eq!(depths[lane], 1, "lane {lane} should be selected");
+        }
+        for lane in 8..16 {
+            assert_eq!(depths[lane], 0, "lane {lane} should not be selected");
+        }
+        assert_eq!(depths.iter().map(|&d| d as usize).sum::<usize>(), 8);
+        assert_eq!(b_len + depths.iter().map(|&d| d as usize).sum::<usize>(), 24);
+    }
+
+    #[test]
+    fn select_packed_b16_picks_exact_top_eight_ema() {
+        let b_len = 16;
+        let eligible = vec![true; b_len];
+        let lookup_hit = vec![false; b_len];
+        // Distinct EMA; lane 15 highest, lane 0 lowest: top 8 = lanes 8..16.
+        let ema: Vec<f32> = (0..b_len).map(|i| i as f32 / 10.0).collect();
+        let depths = select_packed_draft_lanes(b_len, &eligible, &lookup_hit, &ema);
+        for lane in 0..8 {
+            assert_eq!(depths[lane], 0);
+        }
+        for lane in 8..16 {
+            assert_eq!(depths[lane], 1);
+        }
+        assert_eq!(depths.iter().map(|&d| d as usize).sum::<usize>(), 8);
+        assert_eq!(24, b_len + depths.iter().map(|&d| d as usize).sum::<usize>());
+    }
+
+    #[test]
+    fn select_packed_deterministic_tie_break_lowest_index() {
+        let b_len = 16;
+        let eligible = vec![true; b_len];
+        let lookup_hit = vec![false; b_len];
+        let ema = vec![0.5f32; b_len];
+        let depths = select_packed_draft_lanes(b_len, &eligible, &lookup_hit, &ema);
+        for lane in 0..8 {
+            assert_eq!(depths[lane], 1);
+        }
+        for lane in 8..16 {
+            assert_eq!(depths[lane], 0);
+        }
+        assert_eq!(
+            depths,
+            select_packed_draft_lanes(b_len, &eligible, &lookup_hit, &ema)
+        );
+    }
+
+    #[test]
+    fn select_packed_ineligible_lane_is_isolated() {
+        let b_len = 16;
+        let mut eligible = vec![true; b_len];
+        eligible[3] = false; // short-context lane
+        let mut lookup_hit = vec![false; b_len];
+        lookup_hit[3] = true; // even a lookup hit cannot enable an ineligible lane
+        let ema = vec![0.8f32; b_len];
+        let depths = select_packed_draft_lanes(b_len, &eligible, &lookup_hit, &ema);
+        assert_eq!(depths[3], 0, "ineligible lane must never get a draft");
+        // Budget 8 is still fully spent on the other 15 eligible lanes.
+        assert_eq!(depths.iter().map(|&d| d as usize).sum::<usize>(), 8);
+        let selected: Vec<usize> = depths
+            .iter()
+            .enumerate()
+            .filter(|(_, &d)| d == 1)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(selected, vec![0, 1, 2, 4, 5, 6, 7, 8]);
+        assert_eq!(24, b_len + selected.len());
+
+        // All-ineligible returns all zeros.
+        let none = vec![false; b_len];
+        assert_eq!(
+            select_packed_draft_lanes(b_len, &none, &lookup_hit, &ema),
+            vec![0u8; b_len]
+        );
+    }
+
+    #[test]
+    fn select_packed_nan_ema_is_safe_and_ranked_last() {
+        let b_len = 16;
+        let eligible = vec![true; b_len];
+        let lookup_hit = vec![false; b_len];
+        let mut ema = vec![0.5f32; b_len];
+        ema[0] = f32::NAN;
+        ema[1] = f32::NAN;
+        for lane in 2..10 {
+            ema[lane] = 0.9;
+        }
+        // NaN treated as 0.0 < 0.5, so top 8 are lanes 2..=9.
+        let depths = select_packed_draft_lanes(b_len, &eligible, &lookup_hit, &ema);
+        assert_eq!(depths[0], 0);
+        assert_eq!(depths[1], 0);
+        for lane in 2..10 {
+            assert_eq!(depths[lane], 1);
+        }
+        for lane in 10..16 {
+            assert_eq!(depths[lane], 0);
+        }
+        // All-NaN still deterministic: ascending lane index.
+        let all_nan = vec![f32::NAN; b_len];
+        let d2 = select_packed_draft_lanes(b_len, &eligible, &lookup_hit, &all_nan);
+        assert_eq!(d2, [vec![1u8; 8], vec![0u8; 8]].concat());
+    }
+
+    #[test]
+    fn select_packed_budgets_b13_through_b16() {
+        for (b_len, expected) in [(13usize, 11usize), (14, 10), (15, 9), (16, 8)] {
+            let eligible = vec![true; b_len];
+            let lookup_hit = vec![false; b_len];
+            // Descending EMA by lane index so exactly the first `expected` lanes win.
+            let ema: Vec<f32> = (0..b_len).map(|i| (b_len - i) as f32).collect();
+            let depths = select_packed_draft_lanes(b_len, &eligible, &lookup_hit, &ema);
+            let snaps: usize = depths.iter().map(|&d| d as usize).sum();
+            assert_eq!(snaps, expected, "B={b_len}");
+            assert_eq!(b_len + snaps, 24, "B={b_len}");
+            for lane in 0..expected {
+                assert_eq!(depths[lane], 1);
+            }
+            for lane in expected..b_len {
+                assert_eq!(depths[lane], 0);
+            }
+        }
+        // Out-of-range batch sizes return all zeros.
+        for b_len in [0usize, 17, 24, 32] {
+            let d = select_packed_draft_lanes(
+                b_len,
+                &vec![true; b_len],
+                &vec![true; b_len],
+                &vec![1.0; b_len],
+            );
+            assert_eq!(d, vec![0u8; b_len]);
+        }
     }
 }
