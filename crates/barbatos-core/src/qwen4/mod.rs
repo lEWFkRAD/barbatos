@@ -11,6 +11,8 @@ pub mod grammar;
 pub mod graphs;
 pub(crate) mod graph_probe;
 pub mod loop_guard;
+#[allow(dead_code)]
+pub(crate) mod packed_verify;
 pub mod runtime;
 pub mod sampling;
 pub mod scheduler;
