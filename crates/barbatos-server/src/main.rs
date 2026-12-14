@@ -1,3 +1,4 @@
+mod dsv41_server;
 mod multimodal;
 mod profile;
 mod server;
@@ -452,7 +453,16 @@ async fn main() -> Result<()> {
             }
 
             let assets = pack.tokenizer_assets()?;
-            if pack.arch() == ModelArch::Qwen4Moe {
+            if pack.arch() == ModelArch::DeepSeek41 {
+                dsv41_server::print_dsv41_inspect(&pack)?;
+                let dtok = barbatos_loader::DeepSeek41Tokenizer::from_assets(&assets)?;
+                println!(
+                    "Tokenizer (DeepSeek-V4.1 BPE): {} vocab tokens, bos={}, eos={}",
+                    dtok.vocab_size(),
+                    dtok.bos_token_id,
+                    dtok.eos_token_id
+                );
+            } else if pack.arch() == ModelArch::Qwen4Moe {
                 let qg = pack
                     .qwen4_geometry()
                     .ok_or_else(|| anyhow!("Qwen4 pack missing qwen4_geometry metadata"))?;
@@ -1081,6 +1091,22 @@ async fn main() -> Result<()> {
 
             let primary_pack = BasaltContainer::open(&model)?;
             let primary_arch = primary_pack.arch();
+            if primary_arch == ModelArch::DeepSeek41 {
+                let model_name = primary_pack
+                    .deepseek41_geometry()
+                    .map(|g| g.model_name.clone());
+                drop(primary_pack);
+                let cfg = dsv41_server::Dsv41ServeConfig::from_env_and_cli(
+                    max_ctx,
+                    model_name.as_deref(),
+                );
+                let serve_res = dsv41_server::serve_dsv41_standalone(&model, cfg, &bind).await;
+                if let Some(mut sup) = worker_supervisor.take() {
+                    sup.shutdown_async().await;
+                }
+                serve_res?;
+                return Ok(());
+            }
             if primary_arch == ModelArch::Qwen4Moe {
                 validate_spec_qwen4(spec_qwen4, qwen4_drafter_supplied)?;
                 drop(primary_pack);

@@ -15,6 +15,7 @@
 //! No external crates are used so this module compiles standalone with
 //! `rustc --edition 2021 --test` and drops into `barbatos-core` unchanged.
 
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
@@ -39,6 +40,19 @@ pub const ENGRAM_ROW_VALUES: usize = 256;
 pub const ENGRAM_ROW_BYTES: usize = 144;
 /// Maximum sessions in one batched prefetch step.
 pub const MAX_BATCH_SESSIONS: usize = 16;
+/// Default size of the Layer-1 (Engram slot 0) bounded LRU row cache in MiB.
+pub const DEFAULT_ENGRAM_L1_CACHE_MIB: usize = 512;
+/// Environment variable overriding the Layer-1 Engram LRU row cache size in
+/// MiB (`0` disables the cache; Layer 14 is always uncached).
+pub const ENGRAM_L1_CACHE_MIB_ENV: &str = "BARBATOS_DSV41_ENGRAM_L1_CACHE_MIB";
+
+/// Parse `BARBATOS_DSV41_ENGRAM_L1_CACHE_MIB` (default 512 MiB).
+pub fn engram_l1_cache_mib_from_env() -> usize {
+    match std::env::var(ENGRAM_L1_CACHE_MIB_ENV) {
+        Ok(v) => v.trim().parse::<usize>().unwrap_or(DEFAULT_ENGRAM_L1_CACHE_MIB),
+        Err(_) => DEFAULT_ENGRAM_L1_CACHE_MIB,
+    }
+}
 
 /// IQ4_NL non-linear codebook, verbatim from Basalt 0.6
 /// `include/basalt/artifact/dequant.hpp` (ggml-common.h `kvalues_iq4nl`).
@@ -711,6 +725,13 @@ pub struct EngramPrefetcherConfig {
     pub workers_per_layer: usize,
     /// Number of sector-aligned bounce buffers per worker (1..=64).
     pub bounce_slots: usize,
+    /// Bounded dynamic LRU row cache size in MiB for Engram Layer 1 (slot 0).
+    /// Defaults to `BARBATOS_DSV41_ENGRAM_L1_CACHE_MIB` or 512 MiB; `0`
+    /// disables the cache. Engram Layer 14 (slot 1) is never cached.
+    pub l1_cache_mib: usize,
+    /// Optional explicit row-count cap for the Layer-1 cache (overrides the
+    /// MiB-derived capacity when set). Intended for tuning/tests.
+    pub l1_cache_max_rows: Option<usize>,
 }
 
 impl EngramPrefetcherConfig {
@@ -722,7 +743,15 @@ impl EngramPrefetcherConfig {
             prefer_direct: true,
             workers_per_layer: 2,
             bounce_slots: 4,
+            l1_cache_mib: engram_l1_cache_mib_from_env(),
+            l1_cache_max_rows: None,
         }
+    }
+
+    /// Override the Layer-1 cache size in MiB (`0` disables it).
+    pub fn with_l1_cache_mib(mut self, mib: usize) -> Self {
+        self.l1_cache_mib = mib;
+        self
     }
 
     pub fn validate(&self, n_layers: usize) -> Result<(), String> {
@@ -762,6 +791,8 @@ pub struct PrefetchStats {
     pub buffered_rows: AtomicU64,
     pub layer_jobs: AtomicU64,
     pub errors: AtomicU64,
+    pub l1_cache_hits: AtomicU64,
+    pub l1_cache_misses: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -789,6 +820,38 @@ impl PrefetchStats {
             errors: self.errors.load(Ordering::Relaxed),
         }
     }
+
+    fn engram_snapshot(&self) -> EngramPrefetchStats {
+        EngramPrefetchStats {
+            rows_requested: self.rows_requested.load(Ordering::Relaxed),
+            rows_read: self.rows_read.load(Ordering::Relaxed),
+            bytes_read: self.bytes_read.load(Ordering::Relaxed),
+            physical_bytes_read: self.physical_bytes_read.load(Ordering::Relaxed),
+            direct_rows: self.direct_rows.load(Ordering::Relaxed),
+            buffered_rows: self.buffered_rows.load(Ordering::Relaxed),
+            layer_jobs: self.layer_jobs.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+            l1_cache_hits: self.l1_cache_hits.load(Ordering::Relaxed),
+            l1_cache_misses: self.l1_cache_misses.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Engram prefetch stats including the Layer-1 LRU cache counters.
+/// Kept separate from [`PrefetchStatsSnapshot`] so existing callers stay
+/// source-compatible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngramPrefetchStats {
+    pub rows_requested: u64,
+    pub rows_read: u64,
+    pub bytes_read: u64,
+    pub physical_bytes_read: u64,
+    pub direct_rows: u64,
+    pub buffered_rows: u64,
+    pub layer_jobs: u64,
+    pub errors: u64,
+    pub l1_cache_hits: u64,
+    pub l1_cache_misses: u64,
 }
 
 /// One session's contribution to a batched prefetch step.
@@ -826,6 +889,9 @@ impl SessionStep {
 struct ChunkResult {
     start_row: usize,
     data: Vec<u8>,
+    /// `true` when the chunk was read from NVMe and should be inserted into
+    /// the Layer-1 cache; `false` when the chunk is already a cache hit.
+    cache_insert: bool,
 }
 
 #[derive(Debug)]
@@ -833,6 +899,143 @@ struct RowChunkJob {
     start_row: usize,
     rows: Vec<u64>,
     result_tx: Sender<Result<ChunkResult, String>>,
+}
+
+/// Bounded dynamic LRU row cache (O(1) lookup/insert/evict, std-only).
+///
+/// Used exclusively for Engram Layer 1 (slot 0), whose 0.3 ms prefetch
+/// deadline is 30x tighter than Layer 14's 9.3 ms. Layer 14 never enters
+/// this cache and always reads straight from NVMe via `O_DIRECT`.
+struct LruNode {
+    row_id: u64,
+    data: Vec<u8>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+struct LruRowCache {
+    capacity_rows: usize,
+    row_bytes: usize,
+    map: HashMap<u64, usize>,
+    nodes: Vec<LruNode>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl LruRowCache {
+    fn new(capacity_rows: usize, row_bytes: usize) -> Self {
+        Self {
+            capacity_rows,
+            row_bytes,
+            map: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    fn capacity_rows(&self) -> usize {
+        self.capacity_rows
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn contains(&self, row_id: u64) -> bool {
+        self.map.contains_key(&row_id)
+    }
+
+    fn get(&mut self, row_id: u64) -> Option<&[u8]> {
+        let idx = *self.map.get(&row_id)?;
+        self.move_to_front(idx);
+        Some(&self.nodes[idx].data)
+    }
+
+    fn put(&mut self, row_id: u64, data: Vec<u8>) {
+        if self.capacity_rows == 0 || self.row_bytes == 0 {
+            return;
+        }
+        if let Some(&idx) = self.map.get(&row_id) {
+            self.nodes[idx].data = data;
+            self.move_to_front(idx);
+            return;
+        }
+        while self.map.len() >= self.capacity_rows {
+            if !self.evict_tail() {
+                break;
+            }
+        }
+        let node = LruNode {
+            row_id,
+            data,
+            prev: None,
+            next: self.head,
+        };
+        let idx = if let Some(i) = self.free.pop() {
+            self.nodes[i] = node;
+            i
+        } else {
+            self.nodes.push(node);
+            self.nodes.len() - 1
+        };
+        if let Some(h) = self.head {
+            self.nodes[h].prev = Some(idx);
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+        self.map.insert(row_id, idx);
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        if let Some(p) = prev {
+            self.nodes[p].next = next;
+        }
+        if let Some(n) = next {
+            self.nodes[n].prev = prev;
+        }
+        if self.tail == Some(idx) {
+            self.tail = prev;
+        }
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = self.head;
+        if let Some(h) = self.head {
+            self.nodes[h].prev = Some(idx);
+        }
+        self.head = Some(idx);
+        if self.tail.is_none() {
+            self.tail = Some(idx);
+        }
+    }
+
+    fn evict_tail(&mut self) -> bool {
+        let idx = match self.tail {
+            Some(i) => i,
+            None => return false,
+        };
+        let prev = self.nodes[idx].prev;
+        self.tail = prev;
+        if let Some(p) = prev {
+            self.nodes[p].next = None;
+        } else {
+            self.head = None;
+        }
+        let row_id = self.nodes[idx].row_id;
+        self.map.remove(&row_id);
+        self.nodes[idx].data = Vec::new();
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = None;
+        self.free.push(idx);
+        true
+    }
 }
 
 /// Collected rows for one Engram layer. Rows are laid out in canonical
@@ -870,6 +1073,7 @@ pub struct PrefetchTicket {
     request_id: u64,
     row_bytes: usize,
     pending: Vec<Option<LayerPending>>,
+    l1_cache: Option<Arc<Mutex<LruRowCache>>>,
 }
 
 impl PrefetchTicket {
@@ -909,6 +1113,21 @@ impl PrefetchTicket {
                             chunk.data.len(),
                             packed.len()
                         ));
+                    }
+                    if chunk.cache_insert {
+                        if let (0, Some(cache)) = (pending.layer_slot, &self.l1_cache) {
+                            if self.row_bytes > 0 && chunk.data.len() % self.row_bytes == 0 {
+                                let count = chunk.data.len() / self.row_bytes;
+                                let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+                                for k in 0..count {
+                                    if let Some(&row_id) = pending.rows.get(chunk.start_row + k) {
+                                        let row = &chunk.data
+                                            [k * self.row_bytes..(k + 1) * self.row_bytes];
+                                        c.put(row_id, row.to_vec());
+                                    }
+                                }
+                            }
+                        }
                     }
                     packed[off..off + chunk.data.len()].copy_from_slice(&chunk.data);
                     received += 1;
@@ -955,6 +1174,7 @@ pub struct EngramPrefetcher {
     worker_handles: Vec<std::thread::JoinHandle<()>>,
     stats: Arc<PrefetchStats>,
     next_request: AtomicU64,
+    l1_cache: Option<Arc<Mutex<LruRowCache>>>,
 }
 
 impl EngramPrefetcher {
@@ -973,10 +1193,26 @@ impl EngramPrefetcher {
         let direct = fd.direct;
         let fd = Arc::new(fd);
         let stats = Arc::new(PrefetchStats::default());
+        let n_layers = params.n_layers();
+        let l1_capacity_rows = if config.l1_cache_mib == 0 || n_layers == 0 {
+            0
+        } else if let Some(rows) = config.l1_cache_max_rows {
+            rows
+        } else {
+            (config.l1_cache_mib.saturating_mul(1024 * 1024)) / row_bytes
+        };
+        let l1_cache = if l1_capacity_rows > 0 {
+            Some(Arc::new(Mutex::new(LruRowCache::new(
+                l1_capacity_rows,
+                row_bytes,
+            ))))
+        } else {
+            None
+        };
 
-        let mut layer_txs = Vec::with_capacity(params.n_layers());
+        let mut layer_txs = Vec::with_capacity(n_layers);
         let mut worker_handles = Vec::new();
-        for layer_slot in 0..params.n_layers() {
+        for layer_slot in 0..n_layers {
             let (tx, rx) = mpsc::channel::<RowChunkJob>();
             let rx = Arc::new(Mutex::new(rx));
             let layer_offset = config.layer_file_offsets[layer_slot];
@@ -1027,6 +1263,7 @@ impl EngramPrefetcher {
                                 .send(res.map(|data| ChunkResult {
                                     start_row: job.start_row,
                                     data,
+                                    cache_insert: true,
                                 }));
                         }
                     })
@@ -1046,6 +1283,7 @@ impl EngramPrefetcher {
             worker_handles,
             stats,
             next_request: AtomicU64::new(1),
+            l1_cache,
         })
     }
 
@@ -1071,6 +1309,29 @@ impl EngramPrefetcher {
 
     pub fn stats(&self) -> PrefetchStatsSnapshot {
         self.stats.snapshot()
+    }
+
+    /// Extended stats including Layer-1 LRU cache hit/miss counters.
+    pub fn engram_stats(&self) -> EngramPrefetchStats {
+        self.stats.engram_snapshot()
+    }
+
+    pub fn l1_cache_enabled(&self) -> bool {
+        self.l1_cache.is_some()
+    }
+
+    pub fn l1_cache_capacity_rows(&self) -> usize {
+        self.l1_cache
+            .as_ref()
+            .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()).capacity_rows())
+            .unwrap_or(0)
+    }
+
+    pub fn l1_cache_entries(&self) -> usize {
+        self.l1_cache
+            .as_ref()
+            .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()).len())
+            .unwrap_or(0)
     }
 
     /// Compute row ids for every Engram layer for a batched step of B = 1..=16
@@ -1115,26 +1376,95 @@ impl EngramPrefetcher {
 
         let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
         let mut pending = Vec::with_capacity(n_layers);
+        // Dispatch in layer order: Layer-1 (slot 0) cache misses are queued
+        // before Layer-14 (slot 1) NVMe reads so the tight 0.3 ms Layer-1
+        // deadline wins the disk queue. Layer 14 is never cached.
         for (layer_slot, rows) in per_layer_rows.into_iter().enumerate() {
             let (tx, rx) = mpsc::channel::<Result<ChunkResult, String>>();
             let n = rows.len();
             let mut expected_chunks = 0usize;
             if n > 0 {
-                let workers = self.config.workers_per_layer.min(n).max(1);
-                let chunk_size = (n + workers - 1) / workers;
-                let mut start = 0usize;
-                while start < n {
-                    let end = (start + chunk_size).min(n);
-                    let job = RowChunkJob {
-                        start_row: start,
-                        rows: rows[start..end].to_vec(),
-                        result_tx: tx.clone(),
-                    };
-                    self.layer_txs[layer_slot]
-                        .send(job)
-                        .map_err(|e| format!("dispatch to engram layer {layer_slot}: {e}"))?;
-                    expected_chunks += 1;
-                    start = end;
+                let mut job_runs: Vec<(usize, Vec<u64>)> = Vec::new();
+                if layer_slot == 0 && self.l1_cache.is_some() {
+                    let cache = self.l1_cache.as_ref().unwrap();
+                    let mut hits = 0u64;
+                    let mut misses = 0u64;
+                    {
+                        let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut i = 0usize;
+                        while i < n {
+                            let first = c.get(rows[i]).map(|d| d.to_vec());
+                            if let Some(first) = first {
+                                let start = i;
+                                let mut data = first;
+                                i += 1;
+                                while i < n {
+                                    let next = c.get(rows[i]).map(|d| d.to_vec());
+                                    match next {
+                                        Some(d) => {
+                                            data.extend_from_slice(&d);
+                                            i += 1;
+                                        }
+                                        None => break,
+                                    }
+                                }
+                                hits += (i - start) as u64;
+                                tx.send(Ok(ChunkResult {
+                                    start_row: start,
+                                    data,
+                                    cache_insert: false,
+                                }))
+                                .map_err(|e| {
+                                    format!(
+                                        "dispatch cached engram layer {layer_slot}: {e}"
+                                    )
+                                })?;
+                                expected_chunks += 1;
+                            } else {
+                                let start = i;
+                                let mut run = Vec::new();
+                                run.push(rows[i]);
+                                i += 1;
+                                while i < n && !c.contains(rows[i]) {
+                                    run.push(rows[i]);
+                                    i += 1;
+                                }
+                                misses += run.len() as u64;
+                                job_runs.push((start, run));
+                            }
+                        }
+                    }
+                    self.stats
+                        .l1_cache_hits
+                        .fetch_add(hits, Ordering::Relaxed);
+                    self.stats
+                        .l1_cache_misses
+                        .fetch_add(misses, Ordering::Relaxed);
+                } else {
+                    job_runs.push((0, rows.clone()));
+                }
+                if !job_runs.is_empty() {
+                    let total_jobs: usize = job_runs.iter().map(|(_, r)| r.len()).sum();
+                    let workers = self.config.workers_per_layer.min(total_jobs).max(1);
+                    let chunk_size = (total_jobs + workers - 1) / workers;
+                    for (run_start, run) in job_runs {
+                        let mut off = 0usize;
+                        while off < run.len() {
+                            let end = (off + chunk_size).min(run.len());
+                            let job = RowChunkJob {
+                                start_row: run_start + off,
+                                rows: run[off..end].to_vec(),
+                                result_tx: tx.clone(),
+                            };
+                            self.layer_txs[layer_slot]
+                                .send(job)
+                                .map_err(|e| {
+                                    format!("dispatch to engram layer {layer_slot}: {e}")
+                                })?;
+                            expected_chunks += 1;
+                            off = end;
+                        }
+                    }
                 }
             }
             drop(tx);
@@ -1149,6 +1479,7 @@ impl EngramPrefetcher {
             request_id,
             row_bytes: self.params.row_bytes,
             pending,
+            l1_cache: self.l1_cache.clone(),
         })
     }
 
@@ -1778,6 +2109,200 @@ mod tests {
             prev: None,
         }];
         assert!(pf.issue_batch(&empty).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lru_row_cache_evicts_least_recently_used() {
+        let one = [1u8; 4];
+        let three = [3u8; 4];
+        let nine = [9u8; 4];
+        let mut c = LruRowCache::new(3, 4);
+        c.put(1, vec![1; 4]);
+        c.put(2, vec![2; 4]);
+        c.put(3, vec![3; 4]);
+        assert_eq!(c.len(), 3);
+        // Touch row 1 so row 2 becomes the LRU tail.
+        assert_eq!(c.get(1), Some(&one[..]));
+        c.put(4, vec![4; 4]);
+        assert_eq!(c.len(), 3);
+        assert!(c.contains(1));
+        assert!(c.contains(3));
+        assert!(c.contains(4));
+        assert!(!c.contains(2));
+        // Updating an existing key neither grows nor evicts.
+        c.put(1, vec![9; 4]);
+        assert_eq!(c.len(), 3);
+        assert_eq!(c.get(1), Some(&nine[..]));
+        assert_eq!(c.get(3), Some(&three[..]));
+        // Capacity 0 stays empty.
+        let mut z = LruRowCache::new(0, 4);
+        z.put(7, vec![7; 4]);
+        assert_eq!(z.len(), 0);
+        assert!(z.get(7).is_none());
+    }
+
+    #[test]
+    fn l1_cache_hits_are_bit_exact_and_layer14_stays_uncached() {
+        let params = multi_layer_params(20_000);
+        params.validate().unwrap();
+        let dir = test_tmp_dir("l1-hit");
+        let (path, offsets) = make_synthetic_table(&dir, &params, 512, true);
+        let mut cfg = EngramPrefetcherConfig::new(path.clone(), offsets.clone());
+        cfg.prefer_direct = true;
+        cfg.workers_per_layer = 1;
+        cfg.bounce_slots = 2;
+        cfg.l1_cache_mib = 1;
+        cfg.l1_cache_max_rows = Some(100_000);
+        let pf = EngramPrefetcher::open(params.clone(), cfg).unwrap();
+        assert!(pf.l1_cache_enabled());
+        assert_eq!(pf.l1_cache_capacity_rows(), 100_000);
+
+        let steps = vec![
+            SessionStep {
+                session_id: 0,
+                tokens: vec![5],
+                pos0: 5,
+                prev: Some([1, 2, 3]),
+            },
+            SessionStep {
+                session_id: 1,
+                tokens: vec![9],
+                pos0: 7,
+                prev: Some([2, 3, 4]),
+            },
+        ];
+        let out1 = pf.gather_batch(&steps).unwrap();
+        let s1 = pf.engram_stats();
+        assert_eq!(s1.l1_cache_hits, 0);
+        assert_eq!(s1.l1_cache_misses, 48);
+        assert_eq!(s1.rows_requested, 96);
+        assert_eq!(s1.rows_read, 96);
+        let unique_l0: std::collections::HashSet<u64> = out1[0].rows.iter().copied().collect();
+        assert_eq!(pf.l1_cache_entries(), unique_l0.len());
+
+        // Verify first-batch bytes against the file.
+        for (layer_slot, out) in out1.iter().enumerate() {
+            for (ri, &rid) in out.rows.iter().enumerate() {
+                let want = read_row_expected(&path, offsets[layer_slot], rid, 144);
+                assert_eq!(out.row(ri), &want[..]);
+            }
+        }
+
+        // Second identical batch: Layer 1 is served entirely from cache,
+        // Layer 14 is read from disk again and never enters the cache.
+        let out2 = pf.gather_batch(&steps).unwrap();
+        let s2 = pf.engram_stats();
+        assert_eq!(s2.l1_cache_hits, 48);
+        assert_eq!(s2.l1_cache_misses, 48);
+        assert_eq!(s2.rows_requested, 192);
+        // Only Layer 14's 48 rows hit the disk on the second batch.
+        assert_eq!(s2.rows_read, 144);
+        assert_eq!(s2.rows_read - s1.rows_read, 48);
+        assert_eq!(s2.bytes_read - s1.bytes_read, 48 * 144);
+        assert_eq!(pf.l1_cache_entries(), unique_l0.len());
+        assert_eq!(out1[0].rows, out2[0].rows);
+        assert_eq!(out1[1].rows, out2[1].rows);
+        assert_eq!(out1[0].packed, out2[0].packed);
+        assert_eq!(out1[1].packed, out2[1].packed);
+        for (ri, &rid) in out2[0].rows.iter().enumerate() {
+            let want = read_row_expected(&path, offsets[0], rid, 144);
+            assert_eq!(out2[0].row(ri), &want[..]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l1_cache_evicts_bounded_rows_and_stays_bit_exact() {
+        let params = multi_layer_params(20_000);
+        let dir = test_tmp_dir("l1-evict");
+        let (path, offsets) = make_synthetic_table(&dir, &params, 512, true);
+        let mut cfg = EngramPrefetcherConfig::new(path.clone(), offsets.clone());
+        cfg.prefer_direct = true;
+        cfg.workers_per_layer = 1;
+        cfg.bounce_slots = 2;
+        cfg.l1_cache_mib = 1;
+        cfg.l1_cache_max_rows = Some(4);
+        let pf = EngramPrefetcher::open(params.clone(), cfg).unwrap();
+        assert_eq!(pf.l1_cache_capacity_rows(), 4);
+
+        let st = SlotEngramState::new();
+        let steps = vec![SessionStep::decode(0, 5, &st)];
+        let out1 = pf.gather_batch(&steps).unwrap();
+        let s1 = pf.engram_stats();
+        assert_eq!(s1.l1_cache_hits, 0);
+        assert_eq!(s1.l1_cache_misses, 24);
+        assert_eq!(pf.l1_cache_entries(), 4);
+
+        let out2 = pf.gather_batch(&steps).unwrap();
+        let s2 = pf.engram_stats();
+        let delta_hits = s2.l1_cache_hits - s1.l1_cache_hits;
+        let delta_misses = s2.l1_cache_misses - s1.l1_cache_misses;
+        assert_eq!(delta_hits + delta_misses, 24);
+        assert!(delta_hits > 0 && delta_hits <= 4, "hits={delta_hits}");
+        assert!(delta_misses >= 20, "misses={delta_misses}");
+        assert_eq!(pf.l1_cache_entries(), 4);
+        assert_eq!(out1[0].rows, out2[0].rows);
+        assert_eq!(out1[0].packed, out2[0].packed);
+        assert_eq!(out1[1].packed, out2[1].packed);
+        for (ri, &rid) in out2[0].rows.iter().enumerate() {
+            let want = read_row_expected(&path, offsets[0], rid, 144);
+            assert_eq!(out2[0].row(ri), &want[..]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l1_cache_disabled_when_mib_zero() {
+        let params = multi_layer_params(20_000);
+        let dir = test_tmp_dir("l1-off");
+        let (path, offsets) = make_synthetic_table(&dir, &params, 512, true);
+        let mut cfg = EngramPrefetcherConfig::new(path.clone(), offsets.clone());
+        cfg.prefer_direct = false;
+        cfg.workers_per_layer = 1;
+        cfg.l1_cache_mib = 0;
+        let pf = EngramPrefetcher::open(params.clone(), cfg).unwrap();
+        assert!(!pf.l1_cache_enabled());
+        assert_eq!(pf.l1_cache_capacity_rows(), 0);
+        let st = SlotEngramState::new();
+        let steps = vec![SessionStep::decode(0, 5, &st)];
+        let out1 = pf.gather_batch(&steps).unwrap();
+        let s1 = pf.engram_stats();
+        assert_eq!(s1.l1_cache_hits, 0);
+        assert_eq!(s1.l1_cache_misses, 0);
+        assert_eq!(s1.rows_read, 48);
+        let out2 = pf.gather_batch(&steps).unwrap();
+        let s2 = pf.engram_stats();
+        assert_eq!(s2.l1_cache_hits, 0);
+        assert_eq!(s2.l1_cache_misses, 0);
+        assert_eq!(s2.rows_read, 96);
+        assert_eq!(pf.l1_cache_entries(), 0);
+        assert_eq!(out1[0].packed, out2[0].packed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l1_cache_config_defaults_and_mib_capacity() {
+        let cfg = EngramPrefetcherConfig::new(PathBuf::from("/nonexistent"), vec![0]);
+        let env_val = std::env::var(ENGRAM_L1_CACHE_MIB_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_ENGRAM_L1_CACHE_MIB);
+        assert_eq!(cfg.l1_cache_mib, env_val);
+        assert_eq!(cfg.l1_cache_max_rows, None);
+        assert_eq!(cfg.clone().with_l1_cache_mib(0).l1_cache_mib, 0);
+
+        // 512 MiB / 144 B rows ~= 3.7M IQ4_NL rows.
+        let params = multi_layer_params(20_000);
+        let dir = test_tmp_dir("l1-cap");
+        let (path, offsets) = make_synthetic_table(&dir, &params, 512, true);
+        let mut cfg = EngramPrefetcherConfig::new(path, offsets);
+        cfg.l1_cache_mib = 512;
+        let pf = EngramPrefetcher::open(params, cfg).unwrap();
+        assert_eq!(
+            pf.l1_cache_capacity_rows(),
+            (512usize * 1024 * 1024) / ENGRAM_ROW_BYTES
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

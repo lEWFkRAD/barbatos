@@ -210,6 +210,7 @@ pub struct DeepSeek41Tokenizer {
     /// merge key `"{left}\0{right}"` -> merge rank.
     merges: HashMap<String, usize>,
     byte_encoder: [char; 256],
+    #[allow(dead_code)]
     byte_decoder: HashMap<char, u8>,
     /// Special tokens sorted longest-first for greedy matching.
     special_tokens: Vec<(String, u32)>,

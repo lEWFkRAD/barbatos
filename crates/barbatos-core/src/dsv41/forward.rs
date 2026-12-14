@@ -154,6 +154,106 @@ pub fn kv_source_index(geom: &DeepSeek41ModelGeometry, layer: usize) -> Option<u
     geom.kv_source_layer_ids.iter().position(|&l| l == src)
 }
 
+/// Basalt 0.7.2 Layer-20 prefill prompt-skip threshold.
+///
+/// Only layers `[2, 8, 14, 20]` own long-range compressed KV; layers 21..39
+/// read only a 128-token sliding window. A pure-prefill chunk whose rightmost
+/// token is strictly more than this many tokens before the end of its prompt
+/// cannot affect layers 21..39, so it can stop after layer 20.
+pub const PROMPT_SKIP_TAIL_TOKENS: usize = 2668;
+/// Number of layers executed when prompt-skip fires (layers `0..=20`).
+pub const PROMPT_SKIP_MAX_LAYER: usize = 21;
+/// Escape hatch: set to `1` to disable prompt-skip unconditionally.
+pub const PROMPT_SKIP_DISABLE_ENV: &str = "BARBATOS_DSV41_NO_PROMPT_SKIP";
+
+/// True when `BARBATOS_DSV41_NO_PROMPT_SKIP=1` (or `true`).
+pub fn prompt_skip_disabled_by_env() -> bool {
+    match std::env::var(PROMPT_SKIP_DISABLE_ENV) {
+        Ok(v) => {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true")
+        }
+        Err(_) => false,
+    }
+}
+
+/// Policy for the Layer-20 prefill prompt-skip optimization.
+///
+/// `prompt_ends[i]` is the exclusive prompt length for
+/// `batch.engram_steps[i]`. Missing/negative entries or a length mismatch
+/// disable skipping (safe default: run all layers).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefillPromptSkipPolicy {
+    /// Master switch; `false` never skips.
+    pub enabled: bool,
+    /// Emergency escape hatch (mirrors `BARBATOS_DSV41_NO_PROMPT_SKIP=1`).
+    pub no_prompt_skip: bool,
+    /// Skip only when the rightmost token is strictly more than this many
+    /// tokens before the end of its prompt.
+    pub tail_tokens: usize,
+    /// Exclusive prompt end per session, aligned with
+    /// [`ForwardBatch::engram_steps`].
+    pub prompt_ends: Vec<i64>,
+}
+
+impl Default for PrefillPromptSkipPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            no_prompt_skip: prompt_skip_disabled_by_env(),
+            tail_tokens: PROMPT_SKIP_TAIL_TOKENS,
+            prompt_ends: Vec::new(),
+        }
+    }
+}
+
+impl PrefillPromptSkipPolicy {
+    /// Enabled policy with the Basalt 0.7.2 default threshold (honouring the
+    /// `BARBATOS_DSV41_NO_PROMPT_SKIP` escape hatch).
+    pub fn new(prompt_ends: Vec<i64>) -> Self {
+        Self {
+            prompt_ends,
+            ..Self::default()
+        }
+    }
+
+    /// Enabled policy with an explicit tail threshold.
+    pub fn with_tail_tokens(prompt_ends: Vec<i64>, tail_tokens: usize) -> Self {
+        Self {
+            tail_tokens,
+            prompt_ends,
+            ..Self::default()
+        }
+    }
+
+    /// Disabled policy: always runs every layer.
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            no_prompt_skip: true,
+            tail_tokens: PROMPT_SKIP_TAIL_TOKENS,
+            prompt_ends: Vec::new(),
+        }
+    }
+}
+
+/// Stats reported by [`forward_batch_with_prompt_skip`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptSkipStats {
+    /// Total model layers in the geometry (40 for DeepSeek-V4.1-1214).
+    pub total_layers: usize,
+    /// Number of layers actually executed (exclusive upper bound).
+    pub max_layer: usize,
+    /// Number of trailing layers skipped (`total_layers - max_layer`).
+    pub layers_skipped: usize,
+    /// True when at least one layer was skipped.
+    pub skipped: bool,
+    /// Tail threshold that was evaluated.
+    pub tail_tokens: usize,
+    /// Whether prompt-skip was active for this batch.
+    pub prompt_skip_enabled: bool,
+}
+
 /// One flat multi-session batch handed to [`forward_batch`].
 #[derive(Clone, Copy, Debug)]
 pub struct ForwardBatch<'a> {
@@ -258,6 +358,64 @@ impl<'a> ForwardBatch<'a> {
         }
         Ok(())
     }
+}
+
+/// Pure Layer-20 prompt-skip decision for one flat batch.
+///
+/// Returns [`PROMPT_SKIP_MAX_LAYER`] (21, i.e. layers `0..=20`) only when:
+/// - prompt-skip is enabled and not disabled by policy or environment,
+/// - the policy supplies one prompt end per session step,
+/// - every session step is pure prefill (more than one token; any decode row
+///   disables skipping), and
+/// - every row's position is strictly more than `tail_tokens` before its
+///   session's prompt end.
+///
+/// Otherwise returns `n_layers`, so mixed decode/prefill batches and prompt
+/// tails within the threshold always execute all layers.
+pub fn max_layer_for_batch(
+    n_layers: usize,
+    batch: &ForwardBatch<'_>,
+    policy: &PrefillPromptSkipPolicy,
+) -> usize {
+    if !policy.enabled || policy.no_prompt_skip || prompt_skip_disabled_by_env() {
+        return n_layers;
+    }
+    if batch.engram_steps.is_empty()
+        || policy.prompt_ends.len() != batch.engram_steps.len()
+    {
+        return n_layers;
+    }
+    let tail = policy.tail_tokens as i64;
+    let mut cursor = 0usize;
+    for (si, step) in batch.engram_steps.iter().enumerate() {
+        // Any decode row (single-token step) makes this a mixed batch.
+        if step.tokens.len() <= 1 {
+            return n_layers;
+        }
+        let prompt_end = policy.prompt_ends[si];
+        if prompt_end <= 0 {
+            return n_layers;
+        }
+        let n = step.tokens.len();
+        if cursor + n > batch.positions.len() {
+            return n_layers;
+        }
+        for j in 0..n {
+            let pos = batch.positions[cursor + j] as i64;
+            if pos < 0 || pos >= prompt_end {
+                return n_layers;
+            }
+            let tokens_after = prompt_end - 1 - pos;
+            if tokens_after <= tail {
+                return n_layers;
+            }
+        }
+        cursor += n;
+    }
+    if cursor != batch.positions.len() {
+        return n_layers;
+    }
+    PROMPT_SKIP_MAX_LAYER.min(n_layers)
 }
 
 #[inline]
@@ -395,8 +553,47 @@ pub fn forward_batch(
     stream_b: &CudaStream,
     batch: &ForwardBatch<'_>,
 ) -> Result<()> {
+    forward_batch_with_prompt_skip(
+        weights,
+        scratch,
+        stream_a,
+        stream_b,
+        batch,
+        &PrefillPromptSkipPolicy::disabled(),
+    )
+    .map(|_| ())
+}
+
+/// Run the forward pass with the Basalt 0.7.2 Layer-20 prefill prompt-skip
+/// policy, returning [`PromptSkipStats`] describing how many layers ran.
+///
+/// When [`max_layer_for_batch`] returns 21, pure-prefill chunks that are more
+/// than `PROMPT_SKIP_TAIL_TOKENS` before their prompt end stop after layer 20
+/// (layers 21..39 only read a 128-token sliding window and cannot observe
+/// those tokens). Mixed decode+prefill batches and prompt tails within the
+/// threshold always execute all `n_layers` layers.
+pub fn forward_batch_with_prompt_skip(
+    weights: &Dsv41Weights,
+    scratch: &mut Dsv41Scratch,
+    stream_a: &CudaStream,
+    stream_b: &CudaStream,
+    batch: &ForwardBatch<'_>,
+    policy: &PrefillPromptSkipPolicy,
+) -> Result<PromptSkipStats> {
     batch.validate()?;
     let geom = &weights.geometry;
+    let n_layers = geom.n_layers;
+    let max_layer = max_layer_for_batch(n_layers, batch, policy);
+    let skip_stats = PromptSkipStats {
+        total_layers: n_layers,
+        max_layer,
+        layers_skipped: n_layers.saturating_sub(max_layer),
+        skipped: max_layer < n_layers,
+        tail_tokens: policy.tail_tokens,
+        prompt_skip_enabled: policy.enabled
+            && !policy.no_prompt_skip
+            && !prompt_skip_disabled_by_env(),
+    };
     let rows = batch.tokens.len();
     let sessions = batch.engram_steps.len();
     scratch.validate_batch(rows, sessions)?;
@@ -502,6 +699,9 @@ pub fn forward_batch(
 
     // ---- 3. Layer loop ----
     for entry in &schedule {
+        if entry.layer >= max_layer {
+            break;
+        }
         let layer = entry.layer;
         let lw = &weights.layers[layer];
 
@@ -1377,7 +1577,7 @@ pub fn forward_batch(
         h,
         stream_a,
     )?;
-    Ok(())
+    Ok(skip_stats)
 }
 
 /// Copy per-segment sampled logits pointer helper used by the executor:
@@ -1567,5 +1767,244 @@ mod tests {
         let plain_hi = super::super::scratch::rope_steps_plain(160_000.0, 64);
         assert!((yarn[0] / plain_hi[0] - 1.0).abs() < 0.1);
         assert!(yarn[31] < plain_hi[31]);
+    }
+
+    /// Build a single-session pure-prefill batch of `len` tokens starting at
+    /// `pos0` with prompt end `prompt_end`.
+    fn prefill_batch_one(
+        pos0: i32,
+        len: usize,
+        prompt_end: i64,
+    ) -> (
+        Vec<i32>,
+        Vec<i32>,
+        Vec<i32>,
+        Vec<SessionStep>,
+        Vec<i64>,
+    ) {
+        let tokens: Vec<i32> = (0..len).map(|i| (i as i32) + 1).collect();
+        let positions: Vec<i32> = (0..len).map(|i| pos0 + i as i32).collect();
+        let slot_ids: Vec<i32> = vec![0; len];
+        let steps = vec![SessionStep {
+            session_id: 0,
+            tokens: tokens.clone(),
+            pos0: pos0 as i64,
+            prev: Some([0, 0, 0]),
+        }];
+        let _ = prompt_end;
+        (slot_ids, positions, tokens, steps, vec![prompt_end])
+    }
+
+    #[test]
+    fn prompt_skip_boundary_at_2668_vs_2669() {
+        if prompt_skip_disabled_by_env() {
+            return;
+        }
+        // prompt_end=10000, len=4: tokens_after = prompt_end - pos0 - len.
+        // pos0=7328 -> tokens_after=2668 (NOT strictly greater) -> run all 40.
+        let (slot_ids, positions, tokens, steps, ends) =
+            prefill_batch_one(7328, 4, 10_000);
+        let batch = ForwardBatch {
+            slot_ids: &slot_ids,
+            positions: &positions,
+            tokens: &tokens,
+            engram_steps: &steps,
+            engram_keep: None,
+        };
+        batch.validate().unwrap();
+        let policy = PrefillPromptSkipPolicy::new(ends.clone());
+        assert_eq!(max_layer_for_batch(40, &batch, &policy), 40);
+
+        // pos0=7327 -> rightmost token is 2669 tokens before prompt end -> 21.
+        let (slot_ids, positions, tokens, steps, ends) =
+            prefill_batch_one(7327, 4, 10_000);
+        let batch = ForwardBatch {
+            slot_ids: &slot_ids,
+            positions: &positions,
+            tokens: &tokens,
+            engram_steps: &steps,
+            engram_keep: None,
+        };
+        batch.validate().unwrap();
+        let policy = PrefillPromptSkipPolicy::new(ends);
+        assert_eq!(max_layer_for_batch(40, &batch, &policy), 21);
+        // Never exceeds the model's layer count.
+        assert_eq!(max_layer_for_batch(16, &batch, &policy), 16);
+        assert_eq!(max_layer_for_batch(21, &batch, &policy), 21);
+
+        // Custom threshold boundary: tokens_after 10 vs 11.
+        let (slot_ids, positions, tokens, steps, ends) =
+            prefill_batch_one(10_000 - 4 - 10, 4, 10_000);
+        let batch = ForwardBatch {
+            slot_ids: &slot_ids,
+            positions: &positions,
+            tokens: &tokens,
+            engram_steps: &steps,
+            engram_keep: None,
+        };
+        let p10 = PrefillPromptSkipPolicy::with_tail_tokens(ends.clone(), 10);
+        assert_eq!(max_layer_for_batch(40, &batch, &p10), 40);
+        let (slot_ids, positions, tokens, steps, ends) =
+            prefill_batch_one(10_000 - 4 - 11, 4, 10_000);
+        let batch = ForwardBatch {
+            slot_ids: &slot_ids,
+            positions: &positions,
+            tokens: &tokens,
+            engram_steps: &steps,
+            engram_keep: None,
+        };
+        let p10 = PrefillPromptSkipPolicy::with_tail_tokens(ends, 10);
+        assert_eq!(max_layer_for_batch(40, &batch, &p10), 21);
+    }
+
+    #[test]
+    fn prompt_skip_mixed_decode_and_prefill_never_skips() {
+        if prompt_skip_disabled_by_env() {
+            return;
+        }
+        // Session 0: 4-token prefill far before prompt end. Session 1: decode
+        // row (1 token), also far before its prompt end. A decode row in the
+        // batch must force all 40 layers.
+        let tokens = vec![1, 2, 3, 4, 9];
+        let positions = vec![1000, 1001, 1002, 1003, 1000];
+        let slot_ids = vec![0, 0, 0, 0, 1];
+        let steps = vec![
+            SessionStep {
+                session_id: 0,
+                tokens: vec![1, 2, 3, 4],
+                pos0: 1000,
+                prev: Some([0, 0, 0]),
+            },
+            SessionStep {
+                session_id: 1,
+                tokens: vec![9],
+                pos0: 1000,
+                prev: Some([0, 0, 0]),
+            },
+        ];
+        let batch = ForwardBatch {
+            slot_ids: &slot_ids,
+            positions: &positions,
+            tokens: &tokens,
+            engram_steps: &steps,
+            engram_keep: None,
+        };
+        batch.validate().unwrap();
+        let policy = PrefillPromptSkipPolicy::new(vec![10_000, 10_000]);
+        assert_eq!(max_layer_for_batch(40, &batch, &policy), 40);
+
+        // Same session ordering with the prefill row last still never skips.
+        let tokens = vec![9, 1, 2, 3, 4];
+        let positions = vec![1000, 1000, 1001, 1002, 1003];
+        let slot_ids = vec![1, 0, 0, 0, 0];
+        let steps = vec![
+            SessionStep {
+                session_id: 1,
+                tokens: vec![9],
+                pos0: 1000,
+                prev: Some([0, 0, 0]),
+            },
+            SessionStep {
+                session_id: 0,
+                tokens: vec![1, 2, 3, 4],
+                pos0: 1000,
+                prev: Some([0, 0, 0]),
+            },
+        ];
+        let batch = ForwardBatch {
+            slot_ids: &slot_ids,
+            positions: &positions,
+            tokens: &tokens,
+            engram_steps: &steps,
+            engram_keep: None,
+        };
+        batch.validate().unwrap();
+        assert_eq!(max_layer_for_batch(40, &batch, &policy), 40);
+    }
+
+    #[test]
+    fn prompt_skip_no_prompt_skip_and_disabled_never_skip() {
+        if prompt_skip_disabled_by_env() {
+            return;
+        }
+        let (slot_ids, positions, tokens, steps, ends) =
+            prefill_batch_one(7327, 4, 10_000);
+        let batch = ForwardBatch {
+            slot_ids: &slot_ids,
+            positions: &positions,
+            tokens: &tokens,
+            engram_steps: &steps,
+            engram_keep: None,
+        };
+        batch.validate().unwrap();
+        let enabled = PrefillPromptSkipPolicy::new(ends);
+        assert_eq!(max_layer_for_batch(40, &batch, &enabled), 21);
+
+        let mut no_skip = enabled.clone();
+        no_skip.no_prompt_skip = true;
+        assert_eq!(max_layer_for_batch(40, &batch, &no_skip), 40);
+
+        let mut off = enabled.clone();
+        off.enabled = false;
+        assert_eq!(max_layer_for_batch(40, &batch, &off), 40);
+
+        assert_eq!(
+            max_layer_for_batch(40, &batch, &PrefillPromptSkipPolicy::disabled()),
+            40
+        );
+
+        // Missing/mismatched prompt ends and unknown prompt end are safe.
+        let empty = PrefillPromptSkipPolicy::new(Vec::new());
+        assert_eq!(max_layer_for_batch(40, &batch, &empty), 40);
+        let bad_end = PrefillPromptSkipPolicy::new(vec![0]);
+        assert_eq!(max_layer_for_batch(40, &batch, &bad_end), 40);
+        // A token at or beyond the prompt end cannot skip.
+        let beyond = PrefillPromptSkipPolicy::new(vec![7328]);
+        assert_eq!(max_layer_for_batch(40, &batch, &beyond), 40);
+    }
+
+    #[test]
+    fn prompt_skip_multisession_requires_all_rows_far_from_end() {
+        if prompt_skip_disabled_by_env() {
+            return;
+        }
+        let tokens = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let positions = vec![1000, 1001, 1002, 1003, 5000, 5001, 5002, 5003];
+        let slot_ids = vec![0, 0, 0, 0, 1, 1, 1, 1];
+        let steps = vec![
+            SessionStep {
+                session_id: 0,
+                tokens: vec![1, 2, 3, 4],
+                pos0: 1000,
+                prev: Some([0, 0, 0]),
+            },
+            SessionStep {
+                session_id: 1,
+                tokens: vec![5, 6, 7, 8],
+                pos0: 5000,
+                prev: Some([0, 0, 0]),
+            },
+        ];
+        let batch = ForwardBatch {
+            slot_ids: &slot_ids,
+            positions: &positions,
+            tokens: &tokens,
+            engram_steps: &steps,
+            engram_keep: None,
+        };
+        batch.validate().unwrap();
+
+        // Both sessions far from their prompt ends -> skip.
+        let both_far = PrefillPromptSkipPolicy::new(vec![10_000, 10_000]);
+        assert_eq!(max_layer_for_batch(40, &batch, &both_far), 21);
+
+        // Second session's rightmost token is exactly 2668 from prompt end
+        // (prompt_end=5003+1+2668=7672) -> must run all layers.
+        let second_at_boundary = PrefillPromptSkipPolicy::new(vec![10_000, 7672]);
+        assert_eq!(max_layer_for_batch(40, &batch, &second_at_boundary), 40);
+
+        // Second session one token further from end (2669) -> skip again.
+        let second_just_far = PrefillPromptSkipPolicy::new(vec![10_000, 7673]);
+        assert_eq!(max_layer_for_batch(40, &batch, &second_just_far), 21);
     }
 }
