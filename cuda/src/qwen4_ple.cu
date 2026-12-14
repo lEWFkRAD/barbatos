@@ -76,6 +76,27 @@ __global__ void __launch_bounds__(128) qwen4_ple_gather_q8_0_kernel(
     out[(size_t)r * 128 + d] = (float)q * scale;
 }
 
+// GPU-resident PLE table gather (BF16: 256 B/row = 128 x uint16 -> 128 f32, zero dequant).
+// Grid: (n_rows), Block: (128). 100% CUDA-Graph capture safe.
+__global__ void __launch_bounds__(128) qwen4_ple_gather_bf16_kernel(
+    const uint8_t* __restrict__ table,
+    const uint64_t* __restrict__ row_ids,
+    float* __restrict__ out,
+    int32_t n_rows,
+    uint64_t total_rows
+) {
+    const int r = blockIdx.x;
+    if (r >= n_rows) return;
+    const int d = threadIdx.x;  // 0..127
+    const uint64_t rid = __ldg(row_ids + r);
+    if (rid >= total_rows) {
+        out[(size_t)r * 128 + d] = 0.0f;
+        return;
+    }
+    const uint16_t bf_bits = __ldg(reinterpret_cast<const uint16_t*>(table + rid * 256ULL) + d);
+    out[(size_t)r * 128 + d] = __uint_as_float((uint32_t)bf_bits << 16);
+}
+
 // Compute gated_value[r, s, c] = sigmoid(sign(dot) * sqrt(max(|dot|, 1e-6))) * value[r, c]
 // where dot = sum_c(norm_key(key)[r, s, c] * norm_query(H)[r, s, c]) / sqrt(h_dim).
 // Grid: (rows * hc_count), Block: 256
@@ -319,7 +340,11 @@ int32_t barbatos_qwen4_ple_gather_f32(
     if (table == nullptr || row_ids == nullptr || out == nullptr) {
         return (int32_t)cudaErrorInvalidValue;
     }
-    if (is_q8) {
+    if (is_q8 == 2) {
+        return (int32_t)barbatos_launch_pdl(qwen4_ple_gather_bf16_kernel, dim3((unsigned)n_rows), dim3(128), 0, stream,
+            table, row_ids, out, n_rows, total_rows);
+    }
+    if (is_q8 == 1) {
         return (int32_t)barbatos_launch_pdl(qwen4_ple_gather_q8_0_kernel, dim3((unsigned)n_rows), dim3(128), 0, stream,
             table, row_ids, out, n_rows, total_rows);
     }

@@ -28,7 +28,7 @@ pub const SECTION_ALIGN: u64 = 2 << 20;
 pub const VISION_SECTION: &str = "vision/mmproj";
 const MAX_SECTIONS: usize = 4096;
 const MAX_METADATA_SECTION_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_PLE_ROW_BYTES: usize = 136;
+const MAX_PLE_ROW_BYTES: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct SectionEntry {
@@ -618,12 +618,17 @@ impl BasaltContainer {
                 let q8_row_bytes = (dim / 32)
                     .checked_mul(34)
                     .ok_or_else(|| anyhow!("PLE Q8_0 row byte calculation overflow"))?;
+                let bf16_row_bytes = dim
+                    .checked_mul(2)
+                    .ok_or_else(|| anyhow!("PLE BF16 row byte calculation overflow"))?;
                 if row_bytes == 0
                     || row_bytes > MAX_PLE_ROW_BYTES
-                    || (row_bytes != q4_row_bytes && row_bytes != q8_row_bytes)
+                    || (row_bytes != q4_row_bytes
+                        && row_bytes != q8_row_bytes
+                        && row_bytes != bf16_row_bytes)
                 {
                     bail!(
-                        "invalid PLE row_bytes {row_bytes} (expected {q4_row_bytes} for Q4_0 or {q8_row_bytes} for Q8_0, max {MAX_PLE_ROW_BYTES})"
+                        "invalid PLE row_bytes {row_bytes} (expected {q4_row_bytes} for Q4_0, {q8_row_bytes} for Q8_0, or {bf16_row_bytes} for BF16, max {MAX_PLE_ROW_BYTES})"
                     );
                 }
                 let total_rows = kv
@@ -675,6 +680,7 @@ impl BasaltContainer {
                 let row_bytes = match type_id {
                     2 => (dim / 32) * 18,  // Q4_0
                     8 => (dim / 32) * 34,  // Q8_0
+                    30 => dim * 2,         // BF16
                     other => bail!("unsupported per_layer_token_embd.weight type_id {other}"),
                 };
                 if row_bytes > MAX_PLE_ROW_BYTES {
@@ -1807,14 +1813,20 @@ impl ModelPack for BasaltContainer {
         let q8_row_bytes = (dim / 32)
             .checked_mul(34)
             .ok_or_else(|| anyhow!("PLE Q8_0 row bytes overflow"))?;
+        let bf16_row_bytes = dim
+            .checked_mul(2)
+            .ok_or_else(|| anyhow!("PLE BF16 row bytes overflow"))?;
         if row_bytes == 0
             || row_bytes > MAX_PLE_ROW_BYTES
-            || (row_bytes != q4_row_bytes && row_bytes != q8_row_bytes)
+            || (row_bytes != q4_row_bytes
+                && row_bytes != q8_row_bytes
+                && row_bytes != bf16_row_bytes)
         {
             bail!(
-                "invalid PLE row_bytes {row_bytes} (expected {q4_row_bytes} for Q4_0 or {q8_row_bytes} for Q8_0)"
+                "invalid PLE row_bytes {row_bytes} (expected {q4_row_bytes} for Q4_0, {q8_row_bytes} for Q8_0, or {bf16_row_bytes} for BF16)"
             );
         }
+        let is_bf16 = row_bytes == bf16_row_bytes;
         let is_q8 = row_bytes == q8_row_bytes;
         let expected_dst = row_ids
             .len()
@@ -1899,7 +1911,12 @@ impl ModelPack for BasaltContainer {
                     &raw[..row_bytes]
                 };
                 let out = &mut out_slice[i * dim..(i + 1) * dim];
-                if is_q8 {
+                if is_bf16 {
+                    for j in 0..dim {
+                        let bits = u16::from_le_bytes([src[j * 2], src[j * 2 + 1]]);
+                        out[j] = f32::from_bits((bits as u32) << 16);
+                    }
+                } else if is_q8 {
                     for b in 0..(dim / 32) {
                         let blk = &src[b * 34..(b + 1) * 34];
                         let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));

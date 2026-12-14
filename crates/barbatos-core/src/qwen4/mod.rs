@@ -4,8 +4,10 @@
 //! - Executor: `sampling`, `slot`, `scratch`, `graphs`, `forward`, `speculative`
 //! - Runtime: `loop_guard`, `runtime`, `scheduler`, `tir_runner`, `generate`
 
+pub mod draft_controller;
 pub mod forward;
 pub mod generate;
+pub mod grammar;
 pub mod graphs;
 pub mod loop_guard;
 pub mod runtime;
@@ -30,6 +32,7 @@ use crate::qwen4_dflash2::{Qwen4Dflash2Runtime, Qwen4Dflash2Weights};
 use crate::qwen4_weights::Qwen4Weights;
 
 pub use generate::{Qwen4TokenLogprob, Qwen4TopLogprob};
+pub use grammar::{JsonGrammarState, ResponseFormatSpec, VocabGrammarIndex};
 pub use graphs::Qwen4GraphConfigKey;
 pub use sampling::Qwen4SamplingParams;
 pub use scratch::compute_ple_row_ids;
@@ -112,6 +115,11 @@ pub struct Qwen4Executor {
     pub df2_draft_conf: f32,
     /// Runtime-tunable DFlash2 batched confidence threshold (`BARBATOS_DF2_BATCH_CONF`, default 0.70).
     pub df2_batch_conf: f32,
+    /// Online cost-model speculative draft controller (QEngine-style, MOD-299 Wave A).
+    pub draft_controller: draft_controller::Qwen4DraftController,
+    /// Metadata from the most recent batch speculative step (used by the draft controller).
+    pub last_batch_eff_drafts: usize,
+    pub last_batch_gpu_mask: [bool; QWEN4_BATCH_SPEC_MAX_B],
     /// Optional active `BARBRSI2` live surgical MoE expert overlay handle (zero-copy per-layer pointers).
     pub active_overlay: Option<Arc<barbatos_rsi::DynamicOverlayHandle>>,
 }
@@ -337,6 +345,9 @@ impl Qwen4Executor {
             df2_max_batch,
             df2_draft_conf,
             df2_batch_conf,
+            draft_controller: draft_controller::Qwen4DraftController::new(),
+            last_batch_eff_drafts: 0,
+            last_batch_gpu_mask: [false; QWEN4_BATCH_SPEC_MAX_B],
             active_overlay: None,
         };
         *ACTIVE_QWEN4_LOOP_FP.lock() = Some(exec.loop_fingerprint());

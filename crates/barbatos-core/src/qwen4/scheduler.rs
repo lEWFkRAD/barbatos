@@ -18,6 +18,7 @@ pub(super) struct Qwen4BatchReq {
     token: u32,
     max_drafts: usize,
     bypasses: u32,
+    zero_draft_bypasses: u32,
     sampling: Qwen4SamplingParams,
     passes: usize,
     is_background: bool,
@@ -170,6 +171,7 @@ impl Qwen4PeerRuntime {
             token,
             max_drafts,
             bypasses: 0,
+            zero_draft_bypasses: 0,
             sampling,
             passes,
             is_background,
@@ -332,15 +334,20 @@ impl Qwen4PeerRuntime {
             let limit = *BYPASS_LIMIT.get_or_init(|| {
                 parse_bg_bypass_limit(std::env::var("BARBATOS_QWEN4_BG_BYPASS_LIMIT").ok().as_deref())
             });
+            static ISOLATE_ZERO_DRAFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let isolate_zero_draft = *ISOLATE_ZERO_DRAFT.get_or_init(|| {
+                std::env::var("BARBATOS_QWEN4_ISOLATE_ZERO_DRAFT").as_deref() == Ok("1")
+            });
             if !st.queue.is_empty() {
                 let st_ref = &mut *st;
                 let prefill_queue = &st_ref.prefill_queue;
-                let b = select_decode_batch(
+                let b = select_decode_batch_with_isolation(
                     &mut st_ref.queue,
                     |passes| prefill_queue.iter().any(|pr| pr.passes == passes),
                     max_b,
                     self.df2_max_batch,
                     limit,
+                    isolate_zero_draft,
                 );
                 let key_passes = b[0].passes;
                 // Pop at most ONE compatible prefill chunk to piggyback on this decode batch.
@@ -503,6 +510,10 @@ impl Qwen4PeerRuntime {
                     .and_then(|v| v.trim().parse::<usize>().ok())
                     .map(|d| d.min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_K - 1))
             });
+            static LEARNED_DRAFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let use_learned_draft = *LEARNED_DRAFT.get_or_init(|| {
+                std::env::var("BARBATOS_QWEN4_LEARNED_DRAFT").as_deref() == Ok("1")
+            });
             let policy_cap =
                 Self::adaptive_batch_draft_cap(b_len, self.df2_max_batch, env_d_override);
             let min_drafts = batch_guard
@@ -526,6 +537,11 @@ impl Qwen4PeerRuntime {
                     .iter()
                     .map(|r| unsafe { std::slice::from_raw_parts(r.history_ptr, r.history_len) })
                     .collect();
+                let t_ctrl = std::time::Instant::now();
+                let mut ctrl_was_probe = false;
+                let mut ctrl_ran_drafts = 0usize;
+                let mut ctrl_gpu_mask: Option<[bool; crate::qwen4::QWEN4_BATCH_SPEC_MAX_B]> = None;
+
                 let r = if b_len >= 2
                     && b_len <= exec.df2_max_batch.min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_B)
                     && allow_batch_spec
@@ -533,13 +549,40 @@ impl Qwen4PeerRuntime {
                     && exec.spec_method == SpecMethod::Dflash2
                     && exec.dflash2.is_some()
                 {
-                    exec.speculative_batch_step_sampled(
-                        &mut slot_refs,
-                        &toks,
-                        &histories,
-                        &samplings,
-                        min_drafts,
-                    )
+                    let chosen_drafts = if use_learned_draft && env_d_override.is_none() {
+                        let (k, is_probe) = exec.draft_controller.choose_drafts(b_len, min_drafts);
+                        ctrl_was_probe = is_probe;
+                        k
+                    } else {
+                        min_drafts
+                    };
+                    if chosen_drafts >= 1 {
+                        let out = exec.speculative_batch_step_sampled(
+                            &mut slot_refs,
+                            &toks,
+                            &histories,
+                            &samplings,
+                            chosen_drafts,
+                        );
+                        ctrl_ran_drafts = exec.last_batch_eff_drafts;
+                        ctrl_gpu_mask = Some(exec.last_batch_gpu_mask);
+                        out
+                    } else {
+                        exec.forward_batch_1tok_sampled(&mut slot_refs, &toks, &samplings)
+                            .map(|out_toks| {
+                                out_toks
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(bi, tok)| crate::qwen4::Qwen4SpecStepResult {
+                                        tokens: vec![tok],
+                                        pos0: slot_refs[bi].pos.saturating_sub(1),
+                                        prev_ple_ctx: slot_refs[bi].ple_prev_tokens,
+                                        verified_block: vec![toks[bi]],
+                                        n_committed: 1,
+                                    })
+                                    .collect()
+                            })
+                    }
                 } else if b_len == 1
                     && batch_guard.0[0].max_drafts >= 1
                     && exec.has_active_drafter()
@@ -551,14 +594,35 @@ impl Qwen4PeerRuntime {
                         .max_drafts
                         .min(exec.active_max_drafts())
                         .min(crate::QDF2_MAX_DRAFTS);
-                    exec.speculative_step_sampled(
-                        slot_refs[0],
-                        toks[0],
-                        max_d,
-                        samplings[0],
-                        histories[0],
-                    )
-                    .map(|res| vec![res])
+                    let chosen_d = if use_learned_draft {
+                        let (k, is_probe) = exec.draft_controller.choose_drafts(1, max_d);
+                        ctrl_was_probe = is_probe;
+                        k
+                    } else {
+                        max_d
+                    };
+                    if chosen_d >= 1 {
+                        ctrl_ran_drafts = chosen_d;
+                        exec.speculative_step_sampled(
+                            slot_refs[0],
+                            toks[0],
+                            chosen_d,
+                            samplings[0],
+                            histories[0],
+                        )
+                        .map(|res| vec![res])
+                    } else {
+                        exec.forward_batch_1tok_sampled(&mut slot_refs, &toks, &samplings)
+                            .map(|out_toks| {
+                                vec![crate::qwen4::Qwen4SpecStepResult {
+                                    tokens: vec![out_toks[0]],
+                                    pos0: slot_refs[0].pos.saturating_sub(1),
+                                    prev_ple_ctx: slot_refs[0].ple_prev_tokens,
+                                    verified_block: vec![toks[0]],
+                                    n_committed: 1,
+                                }]
+                            })
+                    }
                 } else {
                     exec.forward_batch_1tok_sampled(&mut slot_refs, &toks, &samplings)
                         .map(|out_toks| {
@@ -575,6 +639,21 @@ impl Qwen4PeerRuntime {
                                 .collect()
                         })
                 };
+                if use_learned_draft && b_len <= crate::qwen4::draft_controller::MAX_CTRL_B {
+                    if let Ok(ref step_vec) = r {
+                        let elapsed_ms = t_ctrl.elapsed().as_secs_f64() * 1000.0;
+                        let keep_lens: Vec<usize> = step_vec.iter().map(|s| s.n_committed).collect();
+                        let mask_slice = ctrl_gpu_mask.as_ref().map(|m| &m[..b_len]);
+                        exec.draft_controller.observe_step(
+                            b_len,
+                            ctrl_ran_drafts,
+                            &keep_lens,
+                            elapsed_ms,
+                            ctrl_was_probe,
+                            mask_slice,
+                        );
+                    }
+                }
                 if r.is_ok() {
                     self.maybe_sample_neural_pulse(&slot_refs, &exec.stream);
                 }
@@ -712,6 +791,7 @@ impl Qwen4PeerRuntime {
             0
         };
         let search_len = (pool - bg_slot_start).max(1);
+        self.maybe_reclaim_idle_vmm_slots(pool);
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -940,9 +1020,9 @@ impl Qwen4PeerRuntime {
                 }
             }
         };
-        if let Some((idx, mut dst, src)) = seed_pair {
+        if let Some((idx, mut dst, mut src)) = seed_pair {
             let exec = self.exec.lock();
-            if let Err(e) = dst.clone_prefix_snap_from(&src, &exec.stream) {
+            if let Err(e) = dst.clone_prefix_snap_from(&mut src, &exec.stream) {
                 tracing::warn!(slot = idx, "failed to seed prefix_snap from sibling slot: {e:#}");
             }
             drop(exec);
@@ -950,6 +1030,83 @@ impl Qwen4PeerRuntime {
             return (idx, dst);
         }
         (fallback_idx, self.slots[fallback_idx].lock())
+    }
+
+    /// Wave D low-VRAM safeguard: when `BARBATOS_QWEN4_PAGED_KV=1` is active and GPU free VRAM
+    /// drops below `BARBATOS_QWEN4_VMM_MIN_FREE_MIB` (default 2,560 MiB), proactively unmap VMM
+    /// KV pages from unlocked idle slots (oldest background slots first, then oldest interactive
+    /// slots, always keeping at least one warm slot intact) until free VRAM rises above
+    /// `target + 1,024 MiB` hysteresis. Prevents low-VRAM CUDA-graph / snapshot skipping under
+    /// shared-GPU workloads (e.g. BF16 PLE + TTS/sidecars).
+    pub(super) fn maybe_reclaim_idle_vmm_slots(&self, pool: usize) {
+        static VMM_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*VMM_ENABLED
+            .get_or_init(|| std::env::var("BARBATOS_QWEN4_PAGED_KV").as_deref() == Ok("1"))
+        {
+            return;
+        }
+        static MIN_FREE_BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let min_free = *MIN_FREE_BYTES.get_or_init(|| {
+            std::env::var("BARBATOS_QWEN4_VMM_MIN_FREE_MIB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(2560)
+                .saturating_mul(1024 * 1024)
+        });
+        if min_free == 0 {
+            return;
+        }
+        let Some(free_before) = super::graphs::cuda_free_vram_bytes() else {
+            return;
+        };
+        if free_before >= min_free {
+            return;
+        }
+        let target_free = min_free.saturating_add(1024 * 1024 * 1024);
+        let mut victims: Vec<(usize, bool, u64, usize)> = Vec::new();
+        for i in 0..pool.min(self.slots.len()) {
+            if let Some(g) = self.slots[i].try_lock() {
+                let phys = g.kv_physical_bytes();
+                if g.vmm_paged && phys > 0 {
+                    victims.push((i, g.is_background, g.last_used_unix, phys));
+                }
+            }
+        }
+        if victims.len() <= 1 {
+            return;
+        }
+        // Reclaim oldest background slots first, then oldest interactive slots.
+        victims.sort_by_key(|&(_, is_bg, last_used, _)| (!is_bg, last_used));
+        let max_reclaim = victims.len().saturating_sub(1);
+        let mut reclaimed_slots = 0usize;
+        let mut reclaimed_bytes = 0usize;
+        for &(idx, _, _, _) in victims.iter().take(max_reclaim) {
+            if let Some(mut slot) = self.slots[idx].try_lock() {
+                let phys = slot.kv_physical_bytes();
+                if phys == 0 {
+                    continue;
+                }
+                let exec = self.exec.lock();
+                if slot.reset(&exec.stream).is_ok() {
+                    reclaimed_slots += 1;
+                    reclaimed_bytes += phys;
+                }
+                drop(exec);
+            }
+            if super::graphs::cuda_free_vram_bytes().is_some_and(|f| f >= target_free) {
+                break;
+            }
+        }
+        if reclaimed_slots > 0 {
+            let free_after = super::graphs::cuda_free_vram_bytes().unwrap_or(free_before);
+            tracing::info!(
+                reclaimed_slots,
+                reclaimed_mib = reclaimed_bytes / (1024 * 1024),
+                free_before_mib = free_before / (1024 * 1024),
+                free_after_mib = free_after / (1024 * 1024),
+                "Wave D VMM reclaimed idle slot KV pages under GPU VRAM pressure"
+            );
+        }
     }
 }
 
@@ -970,6 +1127,7 @@ mod tests {
             token: 0,
             max_drafts: 0,
             bypasses: 0,
+            zero_draft_bypasses: 0,
             sampling: Qwen4SamplingParams::greedy(),
             passes: 1,
             is_background: false,
@@ -1083,18 +1241,7 @@ fn due_background_index(mut rows: impl Iterator<Item = (bool, u32)>, limit: u32)
     rows.position(|(background, bypasses)| background && bypasses >= limit)
 }
 
-/// Select the next decode batch from `queue` under the queue lock.
-///
-/// With `bypass_limit == 0` (default), behavior is identical to `cba4a02`: pop the
-/// head request, defer background decoders when an interactive head fits within
-/// `df2_max_batch` and no matching prefill is waiting, and sort by `slot_ptr`.
-///
-/// With `bypass_limit > 0`, at most ONE oldest due background request (`bypasses >= limit`)
-/// is promoted to head (preserving relative FIFO order of all other requests). When
-/// compatible interactive requests are waiting and `1 + interactive_waiting <= df2_max_batch`
-/// with no matching prefill, `defer_bg` stays active for the *remaining* background requests
-/// ("serve-due-only") so promoting one aged background lane never drags the entire
-/// background queue into an interactive DFlash2 small-batch step.
+#[cfg(test)]
 fn select_decode_batch(
     queue: &mut std::collections::VecDeque<Qwen4BatchReq>,
     has_matching_prefill_fn: impl Fn(usize) -> bool,
@@ -1102,31 +1249,69 @@ fn select_decode_batch(
     df2_max_batch: usize,
     bypass_limit: u32,
 ) -> Vec<Qwen4BatchReq> {
-    let promoted_due_bg = if let Some(index) = due_background_index(
+    select_decode_batch_with_isolation(
+        queue,
+        has_matching_prefill_fn,
+        max_b,
+        df2_max_batch,
+        bypass_limit,
+        false,
+    )
+}
+
+/// Select the next decode batch from `queue` under the queue lock.
+///
+/// Extends `select_decode_batch` with Wave A3 (`isolate_zero_draft`): when enabled
+/// and no prefill piggyback is pending (prefill forces K=1 anyway), `max_drafts == 0`
+/// lanes (e.g., an agent inside a tool-call boundary) are isolated from `max_drafts > 0`
+/// speculative batches so a single non-speculative request never poisons DFlash2 for
+/// the rest of the batch. A bounded aging limit (`ZERO_DRAFT_BYPASS_LIMIT = 2`) ensures
+/// zero-draft lanes are never starved.
+fn select_decode_batch_with_isolation(
+    queue: &mut std::collections::VecDeque<Qwen4BatchReq>,
+    has_matching_prefill_fn: impl Fn(usize) -> bool,
+    max_b: usize,
+    df2_max_batch: usize,
+    bypass_limit: u32,
+    isolate_zero_draft: bool,
+) -> Vec<Qwen4BatchReq> {
+    const ZERO_DRAFT_BYPASS_LIMIT: u32 = 2;
+
+    let mut promoted_due_bg = false;
+    if isolate_zero_draft {
+        // Prevent starvation of isolated zero-draft requests first (max 2 speculative bypasses).
+        if let Some(zd_idx) = queue
+            .iter()
+            .position(|r| r.max_drafts == 0 && r.zero_draft_bypasses >= ZERO_DRAFT_BYPASS_LIMIT)
+        {
+            queue.make_contiguous()[..=zd_idx].rotate_right(1);
+        } else if let Some(index) = due_background_index(
+            queue.iter().map(|r| (r.is_background, r.bypasses)),
+            bypass_limit,
+        ) {
+            queue.make_contiguous()[..=index].rotate_right(1);
+            promoted_due_bg = true;
+        }
+    } else if let Some(index) = due_background_index(
         queue.iter().map(|r| (r.is_background, r.bypasses)),
         bypass_limit,
     ) {
         // Preserve relative order of every other request.
         queue.make_contiguous()[..=index].rotate_right(1);
-        true
-    } else {
-        false
-    };
+        promoted_due_bg = true;
+    }
+
     let Some(first) = queue.pop_front() else {
         return Vec::new();
     };
     let key_passes = first.passes;
     let interactive_head = !first.is_background;
+    let head_wants_spec = first.max_drafts > 0;
     let interactive_compatible = queue
         .iter()
         .filter(|r| !r.is_background && r.passes == key_passes)
         .count();
     let has_matching_prefill = has_matching_prefill_fn(key_passes);
-    // When no prefill is waiting:
-    // - If head is interactive and total compatible interactive count <= df2_max_batch, defer bg.
-    // - If head is a single promoted due bg AND interactive work is waiting AND
-    //   (1 + interactive_compatible) <= df2_max_batch, still defer OTHER bg requests
-    //   ("serve-due-only") so interactive keeps small-batch DFlash2 speed.
     let defer_bg = if has_matching_prefill {
         false
     } else if interactive_head {
@@ -1136,6 +1321,8 @@ fn select_decode_batch(
     } else {
         false
     };
+    // Only isolate zero-draft lanes when this batch can actually run batched speculation (no prefill).
+    let isolate_active = isolate_zero_draft && !has_matching_prefill;
     let mut b = Vec::with_capacity(max_b);
     b.push(first);
     let mut i = 0usize;
@@ -1144,6 +1331,14 @@ fn select_decode_batch(
             if defer_bg && queue[i].is_background {
                 i += 1;
                 continue;
+            }
+            if isolate_active {
+                let item_wants_spec = queue[i].max_drafts > 0;
+                // Keep speculative lanes separate from zero-draft lanes so neither poisons the other.
+                if head_wants_spec != item_wants_spec {
+                    i += 1;
+                    continue;
+                }
             }
             b.push(queue.remove(i).unwrap());
         } else {
@@ -1155,6 +1350,14 @@ fn select_decode_batch(
     if bypass_limit > 0 && (interactive_head || defer_bg) {
         for r in queue.iter_mut().filter(|r| r.is_background) {
             r.bypasses = r.bypasses.saturating_add(1);
+        }
+    }
+    if isolate_active && head_wants_spec {
+        for r in queue
+            .iter_mut()
+            .filter(|r| r.max_drafts == 0 && r.passes == key_passes)
+        {
+            r.zero_draft_bypasses = r.zero_draft_bypasses.saturating_add(1);
         }
     }
     b
@@ -1173,6 +1376,7 @@ mod bm_queue_tests {
             token: id as u32,
             max_drafts,
             bypasses,
+            zero_draft_bypasses: 0,
             sampling: Qwen4SamplingParams::greedy(),
             passes,
             is_background,
@@ -1293,5 +1497,42 @@ mod bm_queue_tests {
         let b = select_decode_batch(&mut q, |_| false, 8, 4, 3);
         assert_eq!(b.iter().map(|r| r.token).collect::<Vec<_>>(), vec![10, 20, 30]);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn bm_queue_isolate_zero_draft_protects_spec_batch_without_starvation() {
+        // 3 speculative lanes + 1 zero-draft tool-call lane.
+        let mut q = VecDeque::from([
+            mk_req(1, false, 1, 7, 0),
+            mk_req(2, false, 1, 0, 0), // tool-calling lane (zero budget)
+            mk_req(3, false, 1, 7, 0),
+            mk_req(4, false, 1, 7, 0),
+        ]);
+        // Step 1: speculative lanes batch together [1, 3, 4] with min_drafts=7 (NOT poisoned to 0!).
+        let b1 = select_decode_batch_with_isolation(&mut q, |_| false, 8, 6, 0, true);
+        assert_eq!(b1.iter().map(|r| r.token).collect::<Vec<_>>(), vec![1, 3, 4]);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].token, 2);
+        assert_eq!(q[0].zero_draft_bypasses, 1);
+
+        // Even under sustained speculative arrivals, after 2 bypasses lane 2 is promoted cleanly.
+        q.push_front(mk_req(5, false, 1, 7, 0));
+        let b2 = select_decode_batch_with_isolation(&mut q, |_| false, 8, 6, 0, true);
+        assert_eq!(b2.iter().map(|r| r.token).collect::<Vec<_>>(), vec![5]);
+        assert_eq!(q[0].zero_draft_bypasses, 2);
+
+        q.push_front(mk_req(6, false, 1, 7, 0));
+        let b3 = select_decode_batch_with_isolation(&mut q, |_| false, 8, 6, 0, true);
+        assert_eq!(b3.iter().map(|r| r.token).collect::<Vec<_>>(), vec![2], "zero-draft lane must be served after 2 bypasses");
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].token, 6);
+
+        // On a prefill-piggyback step (K=1 anyway), zero-draft and speculative lanes merge freely!
+        let mut q_pf = VecDeque::from([
+            mk_req(1, false, 1, 7, 0),
+            mk_req(2, false, 1, 0, 0),
+        ]);
+        let b_pf = select_decode_batch_with_isolation(&mut q_pf, |p| p == 1, 8, 6, 0, true);
+        assert_eq!(b_pf.iter().map(|r| r.token).collect::<Vec<_>>(), vec![1, 2]);
     }
 }

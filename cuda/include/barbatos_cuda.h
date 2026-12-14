@@ -56,6 +56,29 @@ int32_t barbatos_cuda_memcpy_d2h_async(void* dst, const void* src, size_t bytes,
 int32_t barbatos_cuda_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream);
 const char* barbatos_cuda_last_error(void);
 
+// ---- CUDA Virtual Memory Management (VMM) for Dynamic Paged KV + CoW Sharing ----
+int32_t barbatos_vmm_granularity(int32_t device_id, size_t* out_granularity);
+int32_t barbatos_vmm_reserve(size_t aligned_bytes, size_t alignment, uint64_t* out_va);
+int32_t barbatos_vmm_free_va(uint64_t va, size_t aligned_bytes);
+int32_t barbatos_vmm_alloc_chunk(int32_t device_id, size_t chunk_bytes, uint64_t* out_handle);
+int32_t barbatos_vmm_release_chunk(uint64_t handle);
+int32_t barbatos_vmm_map(
+    uint64_t va,
+    size_t offset,
+    size_t chunk_bytes,
+    uint64_t handle,
+    int32_t device_id,
+    int32_t read_only
+);
+int32_t barbatos_vmm_set_access(
+    uint64_t va,
+    size_t offset,
+    size_t chunk_bytes,
+    int32_t device_id,
+    int32_t read_only
+);
+int32_t barbatos_vmm_unmap(uint64_t va, size_t offset, size_t chunk_bytes);
+
 int32_t barbatos_cuda_vec_add_f32(const float* a, const float* b, float* out, int32_t n, void* stream);
 
 // GPU-side batched argmax: out_ids[r] = argmax_j logits[r * vocab + j] (eliminates 800 KiB D2H on greedy decode!)
@@ -1069,6 +1092,26 @@ int32_t barbatos_qwen4_gdn_conv_commit_batch_all_f32(
     int32_t batch,
     int32_t k_steps,
     int32_t conv_elems,
+    void* stream
+);
+
+int32_t barbatos_qwen4_spec_accept_batch_i32(
+    const int32_t* flat_tokens,    // [batch * k_steps]
+    const int32_t* sample_out,     // [batch * k_steps]
+    int32_t* keep_lens,            // [batch]
+    int32_t batch,
+    int32_t k_steps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_ple_conv_commit_batch_f32(
+    const uint64_t* ple_ptrs,      // [batch]
+    const float* ple_conv_snaps,   // [batch, max_snaps, ple_step_elems]
+    const int32_t* keep_lens,      // [batch]
+    int32_t batch,
+    int32_t k_steps,
+    int32_t max_snaps,
+    int32_t ple_step_elems,
     void* stream
 );
 

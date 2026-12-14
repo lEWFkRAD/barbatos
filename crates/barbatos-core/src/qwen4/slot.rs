@@ -1,9 +1,194 @@
 //! Per-slot GPU state, recurrent snapshots, loop configuration, and slot cloning/restoration.
 
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Result};
-use barbatos_cuda_sys::{check, ffi, CudaGraphExec, CudaStream, DeviceBuf};
+use barbatos_cuda_sys::{check, ffi, CudaGraphExec, CudaStream, DeviceBuf, VmmBuf};
+
+/// Dual-mode GPU buffer backing Qwen4 QSA KV & compressed indexer storage (MOD-302 Wave D).
+///
+/// - `Contiguous(DeviceBuf)`: legacy upfront `cudaMalloc` (default).
+/// - `Vmm(VmmBuf)`: CUDA Virtual Memory Management (`BARBATOS_QWEN4_PAGED_KV=1`): reserves full
+///   virtual address space at 0 physical VRAM, maps 2 MiB physical chunks on demand, unmaps on
+///   slot reset, and shares full prefix chunks zero-copy with hardware Copy-on-Write across slots!
+pub enum KvSlotBuf {
+    Contiguous(DeviceBuf),
+    Vmm(VmmBuf),
+}
+
+impl KvSlotBuf {
+    pub fn alloc_contiguous(bytes: usize, stream: &CudaStream) -> Result<Self> {
+        let mut buf = DeviceBuf::alloc(bytes)?;
+        buf.zero_async(stream)?;
+        Ok(Self::Contiguous(buf))
+    }
+
+    pub fn alloc_vmm(bytes: usize) -> Result<Self> {
+        Ok(Self::Vmm(VmmBuf::reserve(bytes)?))
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const c_void {
+        match self {
+            Self::Contiguous(b) => b.as_ptr(),
+            Self::Vmm(v) => v.as_ptr(),
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&mut self) -> *mut c_void {
+        match self {
+            Self::Contiguous(b) => b.as_mut_ptr(),
+            Self::Vmm(v) => v.as_mut_ptr(),
+        }
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Contiguous(b) => b.bytes(),
+            Self::Vmm(v) => v.bytes(),
+        }
+    }
+
+    #[inline]
+    pub fn physical_bytes(&self) -> usize {
+        match self {
+            Self::Contiguous(b) => b.bytes(),
+            Self::Vmm(v) => v.mapped_physical_bytes(),
+        }
+    }
+
+    #[inline]
+    pub fn shared_chunks(&self) -> usize {
+        match self {
+            Self::Contiguous(_) => 0,
+            Self::Vmm(v) => v.shared_chunk_count(),
+        }
+    }
+
+    #[inline]
+    pub fn cow_splits(&self) -> u64 {
+        match self {
+            Self::Contiguous(_) => 0,
+            Self::Vmm(v) => v.cow_splits(),
+        }
+    }
+
+    #[inline]
+    pub fn chunk_bytes(&self) -> usize {
+        match self {
+            Self::Contiguous(b) => b.bytes(),
+            Self::Vmm(v) => v.chunk_bytes(),
+        }
+    }
+
+    pub fn copy_to_host_async(&self, dst: &mut [u8], stream: &CudaStream) -> Result<()> {
+        match self {
+            Self::Contiguous(b) => Ok(b.copy_to_host_async(dst, stream)?),
+            Self::Vmm(v) => Ok(v.copy_to_host_async(dst, stream)?),
+        }
+    }
+
+    pub fn copy_range_to_host_async(
+        &self,
+        byte_offset: usize,
+        dst: &mut [u8],
+        stream: &CudaStream,
+    ) -> Result<()> {
+        match self {
+            Self::Contiguous(b) => Ok(b.copy_range_to_host_async(byte_offset, dst, stream)?),
+            Self::Vmm(v) => Ok(v.copy_range_to_host_async(byte_offset, dst, stream)?),
+        }
+    }
+
+    pub fn ensure_writable_bytes(
+        &mut self,
+        start: usize,
+        end: usize,
+        preserve_prefix: bool,
+        stream: &CudaStream,
+    ) -> Result<usize> {
+        match self {
+            Self::Contiguous(_) => Ok(0),
+            Self::Vmm(v) => Ok(v.ensure_writable_range(start, end, preserve_prefix, stream)?),
+        }
+    }
+
+    pub fn unmap_all(&mut self) -> usize {
+        match self {
+            Self::Contiguous(_) => 0,
+            Self::Vmm(v) => v.unmap_from_chunk(0),
+        }
+    }
+
+    /// Copy `[0..copy_bytes)` from `src` into `self`.
+    /// When both buffers are VMM-backed, all complete 2 MiB chunks strictly inside `copy_bytes`
+    /// are shared ZERO-COPY via `VmmBuf::share_chunk_from` (hardware CoW), and only the
+    /// trailing partial chunk (`< 2 MiB`) is copied D2D into a private writable chunk!
+    /// Returns `(shared_bytes, copied_bytes)`.
+    pub fn share_prefix_and_copy_tail(
+        &mut self,
+        src: &mut KvSlotBuf,
+        copy_bytes: usize,
+        stream: &CudaStream,
+    ) -> Result<(usize, usize)> {
+        let total = copy_bytes.min(self.bytes()).min(src.bytes());
+        if total == 0 {
+            return Ok((0, 0));
+        }
+        match (self, src) {
+            (Self::Vmm(dst_v), Self::Vmm(src_v)) => {
+                let chunk = dst_v.chunk_bytes();
+                let full_chunks = total / chunk;
+                let mut shared_bytes = 0usize;
+                for ci in 0..full_chunks {
+                    if dst_v.share_chunk_from(ci, src_v)? {
+                        shared_bytes += chunk;
+                    } else {
+                        let off = ci * chunk;
+                        dst_v.ensure_writable_range(off, off + chunk, false, stream)?;
+                        check(unsafe {
+                            ffi::barbatos_cuda_memcpy_d2d_async(
+                                (dst_v.as_mut_ptr() as *mut u8).add(off) as *mut c_void,
+                                (src_v.as_ptr() as *const u8).add(off) as *const c_void,
+                                chunk,
+                                stream.raw(),
+                            )
+                        })?;
+                    }
+                }
+                let rem = total - full_chunks * chunk;
+                if rem > 0 {
+                    let tail_off = full_chunks * chunk;
+                    dst_v.ensure_writable_range(tail_off, tail_off + rem, false, stream)?;
+                    check(unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            (dst_v.as_mut_ptr() as *mut u8).add(tail_off) as *mut c_void,
+                            (src_v.as_ptr() as *const u8).add(tail_off) as *const c_void,
+                            rem,
+                            stream.raw(),
+                        )
+                    })?;
+                }
+                Ok((shared_bytes, total.saturating_sub(shared_bytes)))
+            }
+            (dst, src) => {
+                dst.ensure_writable_bytes(0, total, false, stream)?;
+                check(unsafe {
+                    ffi::barbatos_cuda_memcpy_d2d_async(
+                        dst.as_mut_ptr(),
+                        src.as_ptr(),
+                        total,
+                        stream.raw(),
+                    )
+                })?;
+                Ok((0, total))
+            }
+        }
+    }
+}
 
 use crate::qwen4_dflash2::Qwen4Dflash2SlotState;
 use crate::qwen4_weights::Qwen4Weights;
@@ -234,14 +419,23 @@ pub struct Qwen4SlotStateGpu {
     /// Storage format is `kv_quant`: FP8 (1 B/elem) by default; NVFP4 packs the
     /// same logical layout at half the data bytes plus per-block scales below.
     pub kv_quant: KvQuant,
-    pub qsa_k: Vec<DeviceBuf>,
-    pub qsa_v: Vec<DeviceBuf>,
+    pub qsa_k: Vec<KvSlotBuf>,
+    pub qsa_v: Vec<KvSlotBuf>,
     /// 4-bit KV per-block metadata buffers (empty unless `kv_quant == Nvfp4`):
     /// `[max_ctx, n_head_kv, (head_dim / 16) * 2]` packed FP8 e4m3 `[min, scale]` pairs.
-    pub qsa_k_scl: Vec<DeviceBuf>,
-    pub qsa_v_scl: Vec<DeviceBuf>,
+    pub qsa_k_scl: Vec<KvSlotBuf>,
+    pub qsa_v_scl: Vec<KvSlotBuf>,
     pub qsa_idx_k_raw: Vec<DeviceBuf>,
-    pub qsa_idx_k_blk: Vec<DeviceBuf>,
+    pub qsa_idx_k_blk: Vec<KvSlotBuf>,
+    /// True when QSA KV/indexer buffers use CUDA VMM on-demand paging + CoW sharing (`BARBATOS_QWEN4_PAGED_KV=1`).
+    pub vmm_paged: bool,
+    pub kv_row_bytes: usize,
+    pub scl_row_bytes: usize,
+    pub idx_blk_row_bytes: usize,
+    /// Fast-path VMM watermark: token positions `[priv_writable_lo..priv_writable_hi)` are
+    /// guaranteed already mapped and privately writable across all 5 QSA KV/indexer buffer sets.
+    pub priv_writable_lo: usize,
+    pub priv_writable_hi: usize,
     /// PLE dilated conv1d history `[8192 * 9]` F32
     pub ple_conv_hist: DeviceBuf,
     /// Previous 2 tokens for exact PLE n-gram hashing (initialized to `[eos_id, eos_id]`)
@@ -367,11 +561,18 @@ impl Qwen4SlotStateGpu {
             )?;
         }
 
-        let kv_bytes = max_ctx_aligned * g.n_head_kv * kv_quant.data_bytes_per_token_head(g.head_dim);
-        let kv_scl_bytes =
-            max_ctx_aligned * g.n_head_kv * kv_quant.scale_bytes_per_token_head(g.head_dim);
+        let kv_row_bytes = g.n_head_kv * kv_quant.data_bytes_per_token_head(g.head_dim);
+        let scl_row_bytes = g.n_head_kv * kv_quant.scale_bytes_per_token_head(g.head_dim);
+        let idx_blk_row_bytes = g.indexer_head_dim;
+        let kv_bytes = max_ctx_aligned * kv_row_bytes;
+        let kv_scl_bytes = max_ctx_aligned * scl_row_bytes;
         let idx_raw_bytes = 32 * g.indexer_head_dim * 4; // F32 32-token ring (16 KiB/visit vs >128 MiB!)
-        let idx_blk_bytes = (max_ctx_aligned / 4) * g.indexer_head_dim; // FP8
+        let idx_blk_bytes = (max_ctx_aligned / 4) * idx_blk_row_bytes; // FP8
+        let want_vmm = std::env::var("BARBATOS_QWEN4_PAGED_KV").as_deref() == Ok("1");
+        let vmm_ok = want_vmm && VmmBuf::granularity(barbatos_cuda_sys::active_device_id()).is_ok();
+        if want_vmm && !vmm_ok {
+            tracing::warn!("BARBATOS_QWEN4_PAGED_KV=1 requested, but CUDA VMM is unavailable; falling back to contiguous cudaMalloc");
+        }
         let mut qsa_k = Vec::with_capacity(n_full);
         let mut qsa_v = Vec::with_capacity(n_full);
         let mut qsa_k_scl = Vec::with_capacity(n_full);
@@ -379,21 +580,35 @@ impl Qwen4SlotStateGpu {
         let mut qsa_idx_k_raw = Vec::with_capacity(n_full);
         let mut qsa_idx_k_blk = Vec::with_capacity(n_full);
         for _ in 0..n_full {
-            let mut k = DeviceBuf::alloc(kv_bytes)?;
-            let mut v = DeviceBuf::alloc(kv_bytes)?;
+            let (k, v, ib) = if vmm_ok {
+                (
+                    KvSlotBuf::alloc_vmm(kv_bytes)?,
+                    KvSlotBuf::alloc_vmm(kv_bytes)?,
+                    KvSlotBuf::alloc_vmm(idx_blk_bytes)?,
+                )
+            } else {
+                (
+                    KvSlotBuf::alloc_contiguous(kv_bytes, stream)?,
+                    KvSlotBuf::alloc_contiguous(kv_bytes, stream)?,
+                    KvSlotBuf::alloc_contiguous(idx_blk_bytes, stream)?,
+                )
+            };
             let mut ir = DeviceBuf::alloc(idx_raw_bytes)?;
-            let mut ib = DeviceBuf::alloc(idx_blk_bytes)?;
-            k.zero_async(stream)?;
-            v.zero_async(stream)?;
             ir.zero_async(stream)?;
-            ib.zero_async(stream)?;
             qsa_k.push(k);
             qsa_v.push(v);
             if kv_scl_bytes > 0 {
-                let mut ks = DeviceBuf::alloc(kv_scl_bytes)?;
-                let mut vs = DeviceBuf::alloc(kv_scl_bytes)?;
-                ks.zero_async(stream)?;
-                vs.zero_async(stream)?;
+                let (ks, vs) = if vmm_ok {
+                    (
+                        KvSlotBuf::alloc_vmm(kv_scl_bytes)?,
+                        KvSlotBuf::alloc_vmm(kv_scl_bytes)?,
+                    )
+                } else {
+                    (
+                        KvSlotBuf::alloc_contiguous(kv_scl_bytes, stream)?,
+                        KvSlotBuf::alloc_contiguous(kv_scl_bytes, stream)?,
+                    )
+                };
                 qsa_k_scl.push(ks);
                 qsa_v_scl.push(vs);
             }
@@ -428,6 +643,12 @@ impl Qwen4SlotStateGpu {
             qsa_v_scl,
             qsa_idx_k_raw,
             qsa_idx_k_blk,
+            vmm_paged: vmm_ok,
+            kv_row_bytes,
+            scl_row_bytes,
+            idx_blk_row_bytes,
+            priv_writable_lo: 0,
+            priv_writable_hi: if vmm_ok { 0 } else { max_ctx_aligned },
             ple_conv_hist,
             ple_prev_tokens: [g.eos_token_id, g.eos_token_id],
             eos_token_id: g.eos_token_id,
@@ -496,13 +717,141 @@ impl Qwen4SlotStateGpu {
         }
         self.ple_conv_hist.zero_async(stream)?;
         stream.sync()?;
+        if self.vmm_paged {
+            for b in &mut self.qsa_k {
+                b.unmap_all();
+            }
+            for b in &mut self.qsa_v {
+                b.unmap_all();
+            }
+            for b in &mut self.qsa_k_scl {
+                b.unmap_all();
+            }
+            for b in &mut self.qsa_v_scl {
+                b.unmap_all();
+            }
+            for b in &mut self.qsa_idx_k_blk {
+                b.unmap_all();
+            }
+            self.priv_writable_lo = 0;
+            self.priv_writable_hi = 0;
+        }
         Ok(())
     }
 
+    /// Ensure QSA KV + scale + indexer pages covering token range `[start_tok, end_tok)` are
+    /// mapped AND privately writable (on-demand VMM mapping + hardware Copy-on-Write split).
+    ///
+    /// Fast path when `!vmm_paged` or already privately mapped: single integer comparison (~1 ns).
+    pub fn ensure_kv_writable_range(
+        &mut self,
+        start_tok: usize,
+        end_tok: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        if !self.vmm_paged {
+            return Ok(());
+        }
+        let end_clamped = end_tok.min(self.max_ctx);
+        if end_clamped <= start_tok {
+            return Ok(());
+        }
+        if start_tok >= self.priv_writable_lo && end_clamped <= self.priv_writable_hi {
+            return Ok(());
+        }
+        let preserve_prefix = start_tok > 0;
+        let kv_start = start_tok * self.kv_row_bytes;
+        let kv_end = end_clamped * self.kv_row_bytes;
+        let scl_start = start_tok * self.scl_row_bytes;
+        let scl_end = end_clamped * self.scl_row_bytes;
+        let idx_start = (start_tok / 4) * self.idx_blk_row_bytes;
+        let idx_end = end_clamped.div_ceil(4) * self.idx_blk_row_bytes;
+
+        for b in &mut self.qsa_k {
+            b.ensure_writable_bytes(kv_start, kv_end, preserve_prefix, stream)?;
+        }
+        for b in &mut self.qsa_v {
+            b.ensure_writable_bytes(kv_start, kv_end, preserve_prefix, stream)?;
+        }
+        if self.scl_row_bytes > 0 {
+            for b in &mut self.qsa_k_scl {
+                b.ensure_writable_bytes(scl_start, scl_end, preserve_prefix, stream)?;
+            }
+            for b in &mut self.qsa_v_scl {
+                b.ensure_writable_bytes(scl_start, scl_end, preserve_prefix, stream)?;
+            }
+        }
+        for b in &mut self.qsa_idx_k_blk {
+            b.ensure_writable_bytes(idx_start, idx_end, preserve_prefix, stream)?;
+        }
+
+        // Compute the intersection of fully privately-writable chunks across all 5 buffer sets
+        // so subsequent decode steps inside the same 2 MiB page hit the 1-ns integer fast path.
+        let mut safe_hi = self.max_ctx;
+        if let Some(b) = self.qsa_k.first() {
+            let c = b.chunk_bytes().max(1);
+            let last_chunk = (kv_end.saturating_sub(1)) / c;
+            safe_hi = safe_hi.min(((last_chunk + 1) * c) / self.kv_row_bytes.max(1));
+        }
+        if self.scl_row_bytes > 0 {
+            if let Some(b) = self.qsa_k_scl.first() {
+                let c = b.chunk_bytes().max(1);
+                let last_chunk = (scl_end.saturating_sub(1)) / c;
+                safe_hi = safe_hi.min(((last_chunk + 1) * c) / self.scl_row_bytes);
+            }
+        }
+        if let Some(b) = self.qsa_idx_k_blk.first() {
+            let c = b.chunk_bytes().max(1);
+            let last_chunk = (idx_end.saturating_sub(1)) / c;
+            let blks = ((last_chunk + 1) * c) / self.idx_blk_row_bytes.max(1);
+            safe_hi = safe_hi.min(blks.saturating_mul(4));
+        }
+        let new_lo = start_tok;
+        let new_hi = safe_hi.max(end_clamped);
+        if self.priv_writable_lo == self.priv_writable_hi {
+            self.priv_writable_lo = new_lo;
+            self.priv_writable_hi = new_hi;
+        } else if new_lo <= self.priv_writable_hi && new_hi >= self.priv_writable_lo {
+            self.priv_writable_lo = self.priv_writable_lo.min(new_lo);
+            self.priv_writable_hi = self.priv_writable_hi.max(new_hi);
+        } else {
+            self.priv_writable_lo = new_lo;
+            self.priv_writable_hi = new_hi;
+        }
+        Ok(())
+    }
+
+    /// Physical VRAM currently backed by this slot's QSA KV + indexer buffers.
+    pub fn kv_physical_bytes(&self) -> usize {
+        self.qsa_k.iter().map(|b| b.physical_bytes()).sum::<usize>()
+            + self.qsa_v.iter().map(|b| b.physical_bytes()).sum::<usize>()
+            + self.qsa_k_scl.iter().map(|b| b.physical_bytes()).sum::<usize>()
+            + self.qsa_v_scl.iter().map(|b| b.physical_bytes()).sum::<usize>()
+            + self.qsa_idx_k_blk.iter().map(|b| b.physical_bytes()).sum::<usize>()
+    }
+
+    /// Total reserved virtual QSA KV + indexer bytes for this slot.
+    pub fn kv_reserved_bytes(&self) -> usize {
+        self.qsa_k.iter().map(|b| b.bytes()).sum::<usize>()
+            + self.qsa_v.iter().map(|b| b.bytes()).sum::<usize>()
+            + self.qsa_k_scl.iter().map(|b| b.bytes()).sum::<usize>()
+            + self.qsa_v_scl.iter().map(|b| b.bytes()).sum::<usize>()
+            + self.qsa_idx_k_blk.iter().map(|b| b.bytes()).sum::<usize>()
+    }
+
+    /// Number of 2 MiB VMM chunks currently shared zero-copy with sibling slots.
+    pub fn kv_shared_chunks(&self) -> usize {
+        self.qsa_k.iter().map(|b| b.shared_chunks()).sum::<usize>()
+            + self.qsa_v.iter().map(|b| b.shared_chunks()).sum::<usize>()
+            + self.qsa_k_scl.iter().map(|b| b.shared_chunks()).sum::<usize>()
+            + self.qsa_v_scl.iter().map(|b| b.shared_chunks()).sum::<usize>()
+            + self.qsa_idx_k_blk.iter().map(|b| b.shared_chunks()).sum::<usize>()
+    }
+
     /// Deep-clone the live GPU KV + GDN SSM + PLE recurrent state from `src` into `self`
-    /// using zero-alloc async D2D memcpys (`[0..src.pos)` for QSA KV and compressed indexer blocks).
+    /// (with zero-copy CoW 2 MiB VMM page sharing when `BARBATOS_QWEN4_PAGED_KV=1`!).
     /// Used by `fork_think` to launch simultaneous parallel thought branches across sibling GPU slots.
-    pub fn clone_state_from(&mut self, src: &Qwen4SlotStateGpu, stream: &CudaStream) -> Result<()> {
+    pub fn clone_state_from(&mut self, src: &mut Qwen4SlotStateGpu, stream: &CudaStream) -> Result<()> {
         if src.pos > self.max_ctx {
             bail!(
                 "cannot clone slot state: src.pos={} exceeds dst.max_ctx={}",
@@ -565,48 +914,29 @@ impl Qwen4SlotStateGpu {
         })?;
 
         if src.pos > 0 {
-            let kv_row_bytes = src.qsa_k[0].bytes() / src.max_ctx;
-            let kv_copy_bytes = src.pos * kv_row_bytes;
+            if self.vmm_paged || src.vmm_paged {
+                // Ensure no in-flight GPU kernel is still touching `src` or `self` before VMM MMU updates.
+                stream.sync()?;
+            }
+            let kv_copy_bytes = src.pos * src.kv_row_bytes;
             let blk_count = src.pos.div_ceil(4);
-            let idx_blk_row_bytes = src.qsa_idx_k_blk[0].bytes() / (src.max_ctx / 4);
-            let idx_blk_copy_bytes = blk_count * idx_blk_row_bytes;
+            let idx_blk_copy_bytes = blk_count * src.idx_blk_row_bytes;
+            let scl_copy_bytes = src.pos * src.scl_row_bytes;
 
             for i in 0..src.qsa_k.len() {
-                check(unsafe {
-                    ffi::barbatos_cuda_memcpy_d2d_async(
-                        self.qsa_k[i].as_mut_ptr(),
-                        src.qsa_k[i].as_ptr(),
-                        kv_copy_bytes.min(self.qsa_k[i].bytes()),
-                        st,
-                    )
-                })?;
-                check(unsafe {
-                    ffi::barbatos_cuda_memcpy_d2d_async(
-                        self.qsa_v[i].as_mut_ptr(),
-                        src.qsa_v[i].as_ptr(),
-                        kv_copy_bytes.min(self.qsa_v[i].bytes()),
-                        st,
-                    )
-                })?;
+                self.qsa_k[i].share_prefix_and_copy_tail(&mut src.qsa_k[i], kv_copy_bytes, stream)?;
+                self.qsa_v[i].share_prefix_and_copy_tail(&mut src.qsa_v[i], kv_copy_bytes, stream)?;
                 if !src.qsa_k_scl.is_empty() {
-                    let scl_row_bytes = src.qsa_k_scl[0].bytes() / src.max_ctx;
-                    let scl_copy_bytes = src.pos * scl_row_bytes;
-                    check(unsafe {
-                        ffi::barbatos_cuda_memcpy_d2d_async(
-                            self.qsa_k_scl[i].as_mut_ptr(),
-                            src.qsa_k_scl[i].as_ptr(),
-                            scl_copy_bytes.min(self.qsa_k_scl[i].bytes()),
-                            st,
-                        )
-                    })?;
-                    check(unsafe {
-                        ffi::barbatos_cuda_memcpy_d2d_async(
-                            self.qsa_v_scl[i].as_mut_ptr(),
-                            src.qsa_v_scl[i].as_ptr(),
-                            scl_copy_bytes.min(self.qsa_v_scl[i].bytes()),
-                            st,
-                        )
-                    })?;
+                    self.qsa_k_scl[i].share_prefix_and_copy_tail(
+                        &mut src.qsa_k_scl[i],
+                        scl_copy_bytes,
+                        stream,
+                    )?;
+                    self.qsa_v_scl[i].share_prefix_and_copy_tail(
+                        &mut src.qsa_v_scl[i],
+                        scl_copy_bytes,
+                        stream,
+                    )?;
                 }
                 check(unsafe {
                     ffi::barbatos_cuda_memcpy_d2d_async(
@@ -619,15 +949,18 @@ impl Qwen4SlotStateGpu {
                     )
                 })?;
                 if idx_blk_copy_bytes > 0 {
-                    check(unsafe {
-                        ffi::barbatos_cuda_memcpy_d2d_async(
-                            self.qsa_idx_k_blk[i].as_mut_ptr(),
-                            src.qsa_idx_k_blk[i].as_ptr(),
-                            idx_blk_copy_bytes.min(self.qsa_idx_k_blk[i].bytes()),
-                            st,
-                        )
-                    })?;
+                    self.qsa_idx_k_blk[i].share_prefix_and_copy_tail(
+                        &mut src.qsa_idx_k_blk[i],
+                        idx_blk_copy_bytes,
+                        stream,
+                    )?;
                 }
+            }
+            if self.vmm_paged {
+                self.priv_writable_lo = 0;
+                self.priv_writable_hi = 0;
+                src.priv_writable_lo = 0;
+                src.priv_writable_hi = 0;
             }
         }
 
@@ -643,16 +976,16 @@ impl Qwen4SlotStateGpu {
     /// Synchronizes `stream` before returning so `src` may be unlocked safely immediately after.
     pub fn clone_prefix_snap_from(
         &mut self,
-        src: &Qwen4SlotStateGpu,
+        src: &mut Qwen4SlotStateGpu,
         stream: &CudaStream,
     ) -> Result<bool> {
-        let Some(ref ps) = src.prefix_snap else {
+        let Some(ps) = src.prefix_snap.as_ref().map(|p| (p.pos, p.tokens.len())) else {
             return Ok(false);
         };
-        let sp = ps.pos;
+        let sp = ps.0;
         if sp == 0
             || (sp & 3) != 0
-            || ps.tokens.len() != sp
+            || ps.1 != sp
             || sp > self.max_ctx
             || src.gdn_ssm.len() > self.gdn_ssm.len()
             || src.qsa_k.len() > self.qsa_k.len()
@@ -662,7 +995,8 @@ impl Qwen4SlotStateGpu {
         }
 
         if self.prefix_snap.is_none() {
-            let needed = Self::snap_alloc_bytes(&ps.gdn_ssm, &ps.gdn_conv, &ps.ple_conv_hist);
+            let ps_ref = src.prefix_snap.as_ref().unwrap();
+            let needed = Self::snap_alloc_bytes(&ps_ref.gdn_ssm, &ps_ref.gdn_conv, &ps_ref.ple_conv_hist);
             let min_free = super::graphs::snap_alloc_min_free_bytes();
             if !super::graphs::has_free_vram_for_alloc(needed, min_free) {
                 tracing::warn!(
@@ -686,48 +1020,28 @@ impl Qwen4SlotStateGpu {
         }
         self.spec.reset_and_invalidate();
 
+        if self.vmm_paged || src.vmm_paged {
+            stream.sync()?;
+        }
         let st = stream.raw();
-        let kv_row_bytes = src.qsa_k[0].bytes() / src.max_ctx;
-        let kv_copy_bytes = sp * kv_row_bytes;
-        let idx_blk_row_bytes = src.qsa_idx_k_blk[0].bytes() / (src.max_ctx / 4);
-        let idx_blk_copy_bytes = (sp / 4) * idx_blk_row_bytes;
+        let kv_copy_bytes = sp * src.kv_row_bytes;
+        let idx_blk_copy_bytes = (sp / 4) * src.idx_blk_row_bytes;
+        let scl_copy_bytes = sp * src.scl_row_bytes;
 
         for i in 0..src.qsa_k.len() {
-            check(unsafe {
-                ffi::barbatos_cuda_memcpy_d2d_async(
-                    self.qsa_k[i].as_mut_ptr(),
-                    src.qsa_k[i].as_ptr(),
-                    kv_copy_bytes.min(self.qsa_k[i].bytes()),
-                    st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_cuda_memcpy_d2d_async(
-                    self.qsa_v[i].as_mut_ptr(),
-                    src.qsa_v[i].as_ptr(),
-                    kv_copy_bytes.min(self.qsa_v[i].bytes()),
-                    st,
-                )
-            })?;
+            self.qsa_k[i].share_prefix_and_copy_tail(&mut src.qsa_k[i], kv_copy_bytes, stream)?;
+            self.qsa_v[i].share_prefix_and_copy_tail(&mut src.qsa_v[i], kv_copy_bytes, stream)?;
             if !src.qsa_k_scl.is_empty() {
-                let scl_row_bytes = src.qsa_k_scl[0].bytes() / src.max_ctx;
-                let scl_copy_bytes = sp * scl_row_bytes;
-                check(unsafe {
-                    ffi::barbatos_cuda_memcpy_d2d_async(
-                        self.qsa_k_scl[i].as_mut_ptr(),
-                        src.qsa_k_scl[i].as_ptr(),
-                        scl_copy_bytes.min(self.qsa_k_scl[i].bytes()),
-                        st,
-                    )
-                })?;
-                check(unsafe {
-                    ffi::barbatos_cuda_memcpy_d2d_async(
-                        self.qsa_v_scl[i].as_mut_ptr(),
-                        src.qsa_v_scl[i].as_ptr(),
-                        scl_copy_bytes.min(self.qsa_v_scl[i].bytes()),
-                        st,
-                    )
-                })?;
+                self.qsa_k_scl[i].share_prefix_and_copy_tail(
+                    &mut src.qsa_k_scl[i],
+                    scl_copy_bytes,
+                    stream,
+                )?;
+                self.qsa_v_scl[i].share_prefix_and_copy_tail(
+                    &mut src.qsa_v_scl[i],
+                    scl_copy_bytes,
+                    stream,
+                )?;
             }
             check(unsafe {
                 ffi::barbatos_cuda_memcpy_d2d_async(
@@ -740,17 +1054,21 @@ impl Qwen4SlotStateGpu {
                 )
             })?;
             if idx_blk_copy_bytes > 0 {
-                check(unsafe {
-                    ffi::barbatos_cuda_memcpy_d2d_async(
-                        self.qsa_idx_k_blk[i].as_mut_ptr(),
-                        src.qsa_idx_k_blk[i].as_ptr(),
-                        idx_blk_copy_bytes.min(self.qsa_idx_k_blk[i].bytes()),
-                        st,
-                    )
-                })?;
+                self.qsa_idx_k_blk[i].share_prefix_and_copy_tail(
+                    &mut src.qsa_idx_k_blk[i],
+                    idx_blk_copy_bytes,
+                    stream,
+                )?;
             }
         }
+        if self.vmm_paged {
+            self.priv_writable_lo = 0;
+            self.priv_writable_hi = 0;
+            src.priv_writable_lo = 0;
+            src.priv_writable_hi = 0;
+        }
 
+        let ps = src.prefix_snap.as_ref().unwrap();
         let saved = Self::save_snap_into(
             &mut self.prefix_snap,
             sp,

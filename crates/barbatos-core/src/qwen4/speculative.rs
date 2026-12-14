@@ -479,6 +479,7 @@ impl Qwen4Executor {
             let cur_fp = self.loop_fingerprint();
             *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
             slot.last_loop_fp = cur_fp;
+            slot.ensure_kv_writable_range(slot.pos, slot.pos + rows, &self.stream)?;
             let capture_df2_taps = self.spec_method == SpecMethod::Dflash2;
             let gkey = (
                 self.graph_config_key_with_overlay(capture_df2_taps, overlay),
@@ -690,8 +691,8 @@ impl Qwen4Executor {
         self.last_spec_verify_rows = 0;
         self.last_spec_was_batch = true;
 
-        let n_drafts = n_drafts.clamp(1, QWEN4_BATCH_SPEC_MAX_K - 1);
-        let k_steps = 1 + n_drafts;
+        let mut n_drafts = n_drafts.clamp(1, QWEN4_BATCH_SPEC_MAX_K - 1);
+        let mut k_steps = 1 + n_drafts;
         if b_len < 2
             || b_len > QWEN4_BATCH_SPEC_MAX_B
             || self.spec_method != SpecMethod::Dflash2
@@ -758,6 +759,10 @@ impl Qwen4Executor {
         static BATCH_PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let prof_b = *BATCH_PROF
             .get_or_init(|| std::env::var("BARBATOS_QWEN4_BATCH_PROF").as_deref() == Ok("1"));
+        static CONF_TRIM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let conf_trim = *CONF_TRIM
+            .get_or_init(|| std::env::var("BARBATOS_QWEN4_CONF_TRIM").as_deref() == Ok("1"));
+        let need_shadow = prof_b || conf_trim;
         static DISABLE_LOOKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let allow_lookup =
             !*DISABLE_LOOKUP.get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_LOOKUP").is_ok());
@@ -765,6 +770,7 @@ impl Qwen4Executor {
         let mut shadow = [None; QWEN4_BATCH_SPEC_MAX_B];
         let mut drafts_opt: Vec<Option<Vec<u32>>> = vec![None; b_len];
         let mut gpu_indices: Vec<usize> = Vec::with_capacity(b_len);
+        self.last_batch_gpu_mask = [false; QWEN4_BATCH_SPEC_MAX_B];
         for bi in 0..b_len {
             if allow_lookup {
                 if let Some(lkp) = Self::prompt_lookup_draft(histories[bi], anchors[bi], n_drafts) {
@@ -775,6 +781,7 @@ impl Qwen4Executor {
                 }
             }
             gpu_indices.push(bi);
+            self.last_batch_gpu_mask[bi] = true;
         }
         if !gpu_indices.is_empty() {
             let backend = Qwen4DraftBackend::gpu(&self.weights, &self.stream);
@@ -783,7 +790,7 @@ impl Qwen4Executor {
                 let bi = gpu_indices[0];
                 let (d_ids, scores) = df2
                     .draft_single(&mut slots[bi].spec, anchors[bi], pos0s[bi], n_drafts, &backend)?;
-                if prof_b {
+                if need_shadow {
                     shadow[bi] = shadow_draft_keep(&scores, n_drafts, self.df2_batch_conf);
                 }
                 drafts_opt[bi] = Some(d_ids);
@@ -800,13 +807,28 @@ impl Qwen4Executor {
                 let batch_drafts =
                     df2.draft_batch(&mut spec_refs, &gpu_anchors, &gpu_pos0s, n_drafts, &backend)?;
                 for (&bi, (d_ids, scores)) in gpu_indices.iter().zip(batch_drafts.into_iter()) {
-                    if prof_b {
+                    if need_shadow {
                         shadow[bi] = shadow_draft_keep(&scores, n_drafts, self.df2_batch_conf);
                     }
                     drafts_opt[bi] = Some(d_ids);
                 }
             }
         }
+        // Wave A2: Confidence-gated common-width batch trimming (opt-in via BARBATOS_QWEN4_CONF_TRIM=1).
+        // Only trims when ALL lanes are GPU-scored with valid probabilities and agree on a smaller
+        // common width `max_i(keep_i) < n_drafts`. Exact verification is preserved for every token.
+        if conf_trim {
+            let eff_drafts =
+                common_width_trimmed_drafts(&shadow, b_len, gpu_indices.len(), n_drafts);
+            if eff_drafts < n_drafts {
+                for slot_d in drafts_opt.iter_mut().flatten() {
+                    slot_d.truncate(eff_drafts);
+                }
+                n_drafts = eff_drafts;
+                k_steps = 1 + n_drafts;
+            }
+        }
+        self.last_batch_eff_drafts = n_drafts;
         let mut drafts_per_lane: Vec<Vec<u32>> = Vec::with_capacity(b_len);
         let mut flat_tokens: Vec<u32> = Vec::with_capacity(b_len * k_steps);
         for bi in 0..b_len {
@@ -871,7 +893,8 @@ impl Qwen4Executor {
             eff_passes,
             &self.weights.geometry.full_pattern,
         );
-        for (bi, s) in slots.iter().enumerate() {
+        for (bi, s) in slots.iter_mut().enumerate() {
+            s.ensure_kv_writable_range(s.pos, s.pos + k_steps, &self.stream)?;
             if n_lin_visits > s.gdn_conv.len()
                 || n_lin_visits > s.gdn_ssm.len()
                 || n_full_visits > s.qsa_k.len()
@@ -1112,89 +1135,50 @@ impl Qwen4Executor {
             )?;
         }
 
-        // 4. Read back `B * K` sampled target token IDs via pinned memory (<= 96 bytes!)
-        self.batch_spec
-            .as_ref()
-            .unwrap()
-            .verify_argmax
-            .copy_to_host_async(
-                &mut self.scratch.sample_out_pinned.as_mut_slice()[..total_rows * 4],
-                &self.stream,
-            )?;
-        self.stream.sync()?;
-        let target_i32: Vec<i32> = unsafe {
-            std::slice::from_raw_parts(
-                self.scratch.sample_out_pinned.as_ptr() as *const i32,
-                total_rows,
-            )
-        }
-        .to_vec();
-        let t_verify_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
-        let t_s2 = std::time::Instant::now();
-        let mut keep_lens_h = Vec::with_capacity(b_len);
-        let mut results = Vec::with_capacity(b_len);
-        let mut any_rollback = false;
-        for bi in 0..b_len {
-            let base = bi * k_steps;
-            let t0 = target_i32[base].max(0) as u32;
-            let mut accepted = Vec::with_capacity(k_steps);
-            accepted.push(t0);
-            let mut keep_len = 1usize;
-            for i in 0..n_drafts {
-                let tgt = target_i32[base + i].max(0) as u32;
-                if drafts_per_lane[bi][i] == tgt {
-                    keep_len += 1;
-                    accepted.push(target_i32[base + i + 1].max(0) as u32);
-                } else {
-                    break;
-                }
-            }
-            if keep_len < k_steps {
-                any_rollback = true;
-            }
-            keep_lens_h.push(keep_len as i32);
-            results.push(Qwen4SpecStepResult {
-                tokens: accepted,
-                pos0: pos0s[bi],
-                prev_ple_ctx: prev_ple_ctxs[bi],
-                verified_block: flat_tokens[base..base + k_steps].to_vec(),
-                n_committed: keep_len,
-            });
-        }
+        // 4. Speculative acceptance + GDN/PLE commit/rollback.
+        // Wave B1 (MOD-300): when BARBATOS_QWEN4_ON_DEVICE_ACCEPT=1, compute keep_lens
+        // directly on GPU from staged tok_ids & verify_argmax, enqueue GDN SSM + GDN conv +
+        // PLE conv commits on the SAME stream with ZERO mid-step CPU stall / H2D round-trip,
+        // then perform ONE stream.sync() to read back both verify_argmax and keep_lens!
+        static ON_DEVICE_ACCEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on_device_accept = *ON_DEVICE_ACCEPT
+            .get_or_init(|| std::env::var("BARBATOS_QWEN4_ON_DEVICE_ACCEPT").as_deref() == Ok("1"));
 
-        // 6. Commit/rollback ALL `B` lanes x ALL `n_lin` GDN visits in 2 single GPU launches!
         let g = &self.weights.geometry;
         let st = self.stream.raw();
-        {
-            let bsnap = self.batch_spec.as_mut().unwrap();
-            let n_lin_active = n_lin_visits.min(bsnap.n_lin_alloc);
-            unsafe {
-                let kl_p = std::slice::from_raw_parts_mut(
-                    bsnap.keep_lens_pinned.as_mut_ptr() as *mut i32,
-                    b_len,
-                );
-                kl_p.copy_from_slice(&keep_lens_h);
-            }
-            bsnap.keep_lens_dev.copy_from_host_async(
-                &bsnap.keep_lens_pinned.as_slice()[..b_len * 4],
-                &self.stream,
-            )?;
-            let conv_ptrs_all = self.scratch.batch_gdn_ptrs.as_ptr() as *const u64;
-            let ssm_ptrs_all = unsafe { conv_ptrs_all.add(n_lin_visits * b_len) };
-            check(unsafe {
-                ffi::barbatos_qwen4_gdn_commit_batch_all_f32(
-                    ssm_ptrs_all,
-                    bsnap.gdn_log_all.as_ptr() as *const f32,
-                    bsnap.keep_lens_dev.as_ptr() as *const i32,
-                    n_lin_active as i32,
-                    b_len as i32,
-                    k_steps as i32,
-                    g.ssm_key_heads as i32,
-                    g.ssm_val_heads as i32,
-                    st,
-                )
-            })?;
-            if any_rollback {
+        let ple_step_elems = g.hc_count * g.n_embd * 9;
+        let ple_step_bytes = ple_step_elems * 4;
+        let ple_lane_bytes = (QWEN4_BATCH_SPEC_MAX_K - 1) * ple_step_bytes;
+
+        let (t_verify_ms, t_s2, keep_lens_h, results) = if on_device_accept {
+            {
+                let bsnap = self.batch_spec.as_mut().unwrap();
+                let n_lin_active = n_lin_visits.min(bsnap.n_lin_alloc);
+                let conv_ptrs_all = self.scratch.batch_gdn_ptrs.as_ptr() as *const u64;
+                let ssm_ptrs_all = unsafe { conv_ptrs_all.add(n_lin_visits * b_len) };
+                check(unsafe {
+                    ffi::barbatos_qwen4_spec_accept_batch_i32(
+                        self.scratch.tok_ids.as_ptr() as *const i32,
+                        bsnap.verify_argmax.as_ptr() as *const i32,
+                        bsnap.keep_lens_dev.as_mut_ptr() as *mut i32,
+                        b_len as i32,
+                        k_steps as i32,
+                        st,
+                    )
+                })?;
+                check(unsafe {
+                    ffi::barbatos_qwen4_gdn_commit_batch_all_f32(
+                        ssm_ptrs_all,
+                        bsnap.gdn_log_all.as_ptr() as *const f32,
+                        bsnap.keep_lens_dev.as_ptr() as *const i32,
+                        n_lin_active as i32,
+                        b_len as i32,
+                        k_steps as i32,
+                        g.ssm_key_heads as i32,
+                        g.ssm_val_heads as i32,
+                        st,
+                    )
+                })?;
                 check(unsafe {
                     ffi::barbatos_qwen4_gdn_conv_commit_batch_all_f32(
                         conv_ptrs_all,
@@ -1207,36 +1191,195 @@ impl Qwen4Executor {
                         st,
                     )
                 })?;
+                check(unsafe {
+                    ffi::barbatos_qwen4_ple_conv_commit_batch_f32(
+                        self.scratch.batch_ple_ptrs.as_ptr() as *const u64,
+                        bsnap.ple_conv_snaps.as_ptr() as *const f32,
+                        bsnap.keep_lens_dev.as_ptr() as *const i32,
+                        b_len as i32,
+                        k_steps as i32,
+                        (QWEN4_BATCH_SPEC_MAX_K - 1) as i32,
+                        ple_step_elems as i32,
+                        st,
+                    )
+                })?;
+                bsnap.verify_argmax.copy_to_host_async(
+                    &mut self.scratch.sample_out_pinned.as_mut_slice()[..total_rows * 4],
+                    &self.stream,
+                )?;
+                bsnap.keep_lens_dev.copy_to_host_async(
+                    &mut bsnap.keep_lens_pinned.as_mut_slice()[..b_len * 4],
+                    &self.stream,
+                )?;
             }
-            let ple_step_bytes = g.hc_count * g.n_embd * 9 * 4;
-            let ple_lane_bytes = (QWEN4_BATCH_SPEC_MAX_K - 1) * ple_step_bytes;
+            // Single sync covers verify + on-device accept + GDN/PLE commits!
+            self.stream.sync()?;
+            let t_verify_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
+            let t_s2 = std::time::Instant::now();
+            let target_i32: Vec<i32> = unsafe {
+                std::slice::from_raw_parts(
+                    self.scratch.sample_out_pinned.as_ptr() as *const i32,
+                    total_rows,
+                )
+            }
+            .to_vec();
+            let keep_lens_h: Vec<i32> = {
+                let bsnap = self.batch_spec.as_ref().unwrap();
+                unsafe {
+                    std::slice::from_raw_parts(bsnap.keep_lens_pinned.as_ptr() as *const i32, b_len)
+                }
+                .to_vec()
+            };
+            let mut results = Vec::with_capacity(b_len);
             for (bi, s) in slots.iter_mut().enumerate() {
-                let keep_len = keep_lens_h[bi] as usize;
+                let base = bi * k_steps;
+                let keep_len = (keep_lens_h[bi] as usize).clamp(1, k_steps);
+                let mut accepted = Vec::with_capacity(keep_len);
+                for i in 0..keep_len {
+                    accepted.push(target_i32[base + i].max(0) as u32);
+                }
+                let verified_block = flat_tokens[base..base + k_steps].to_vec();
                 s.pos = pos0s[bi] + keep_len;
                 if keep_len < k_steps {
-                    let snap_idx = keep_len - 1;
-                    let ple_src = unsafe {
-                        (bsnap.ple_conv_snaps.as_ptr() as *const u8)
-                            .add(bi * ple_lane_bytes + snap_idx * ple_step_bytes)
-                            as *const std::ffi::c_void
+                    s.ple_prev_tokens = if keep_len >= 2 {
+                        [verified_block[keep_len - 2], verified_block[keep_len - 1]]
+                    } else {
+                        [prev_ple_ctxs[bi][1], verified_block[0]]
                     };
+                }
+                results.push(Qwen4SpecStepResult {
+                    tokens: accepted,
+                    pos0: pos0s[bi],
+                    prev_ple_ctx: prev_ple_ctxs[bi],
+                    verified_block,
+                    n_committed: keep_len,
+                });
+            }
+            (t_verify_ms, t_s2, keep_lens_h, results)
+        } else {
+            // Legacy host-side acceptance path (default for A/B).
+            self.batch_spec
+                .as_ref()
+                .unwrap()
+                .verify_argmax
+                .copy_to_host_async(
+                    &mut self.scratch.sample_out_pinned.as_mut_slice()[..total_rows * 4],
+                    &self.stream,
+                )?;
+            self.stream.sync()?;
+            let target_i32: Vec<i32> = unsafe {
+                std::slice::from_raw_parts(
+                    self.scratch.sample_out_pinned.as_ptr() as *const i32,
+                    total_rows,
+                )
+            }
+            .to_vec();
+            let t_verify_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
+            let t_s2 = std::time::Instant::now();
+            let mut keep_lens_h = Vec::with_capacity(b_len);
+            let mut results = Vec::with_capacity(b_len);
+            let mut any_rollback = false;
+            for bi in 0..b_len {
+                let base = bi * k_steps;
+                let t0 = target_i32[base].max(0) as u32;
+                let mut accepted = Vec::with_capacity(k_steps);
+                accepted.push(t0);
+                let mut keep_len = 1usize;
+                for i in 0..n_drafts {
+                    let tgt = target_i32[base + i].max(0) as u32;
+                    if drafts_per_lane[bi][i] == tgt {
+                        keep_len += 1;
+                        accepted.push(target_i32[base + i + 1].max(0) as u32);
+                    } else {
+                        break;
+                    }
+                }
+                if keep_len < k_steps {
+                    any_rollback = true;
+                }
+                keep_lens_h.push(keep_len as i32);
+                results.push(Qwen4SpecStepResult {
+                    tokens: accepted,
+                    pos0: pos0s[bi],
+                    prev_ple_ctx: prev_ple_ctxs[bi],
+                    verified_block: flat_tokens[base..base + k_steps].to_vec(),
+                    n_committed: keep_len,
+                });
+            }
+
+            // 6. Commit/rollback ALL `B` lanes x ALL `n_lin` GDN visits in 2 single GPU launches!
+            {
+                let bsnap = self.batch_spec.as_mut().unwrap();
+                let n_lin_active = n_lin_visits.min(bsnap.n_lin_alloc);
+                unsafe {
+                    let kl_p = std::slice::from_raw_parts_mut(
+                        bsnap.keep_lens_pinned.as_mut_ptr() as *mut i32,
+                        b_len,
+                    );
+                    kl_p.copy_from_slice(&keep_lens_h);
+                }
+                bsnap.keep_lens_dev.copy_from_host_async(
+                    &bsnap.keep_lens_pinned.as_slice()[..b_len * 4],
+                    &self.stream,
+                )?;
+                let conv_ptrs_all = self.scratch.batch_gdn_ptrs.as_ptr() as *const u64;
+                let ssm_ptrs_all = unsafe { conv_ptrs_all.add(n_lin_visits * b_len) };
+                check(unsafe {
+                    ffi::barbatos_qwen4_gdn_commit_batch_all_f32(
+                        ssm_ptrs_all,
+                        bsnap.gdn_log_all.as_ptr() as *const f32,
+                        bsnap.keep_lens_dev.as_ptr() as *const i32,
+                        n_lin_active as i32,
+                        b_len as i32,
+                        k_steps as i32,
+                        g.ssm_key_heads as i32,
+                        g.ssm_val_heads as i32,
+                        st,
+                    )
+                })?;
+                if any_rollback {
                     check(unsafe {
-                        ffi::barbatos_cuda_memcpy_d2d_async(
-                            s.ple_conv_hist.as_mut_ptr(),
-                            ple_src,
-                            ple_step_bytes,
+                        ffi::barbatos_qwen4_gdn_conv_commit_batch_all_f32(
+                            conv_ptrs_all,
+                            bsnap.gdn_conv_snaps_all.as_ptr() as *const f32,
+                            bsnap.keep_lens_dev.as_ptr() as *const i32,
+                            n_lin_active as i32,
+                            b_len as i32,
+                            k_steps as i32,
+                            bsnap.conv_step_elems as i32,
                             st,
                         )
                     })?;
-                    let blk = &results[bi].verified_block;
-                    s.ple_prev_tokens = if keep_len >= 2 {
-                        [blk[keep_len - 2], blk[keep_len - 1]]
-                    } else {
-                        [prev_ple_ctxs[bi][1], blk[0]]
-                    };
+                }
+                for (bi, s) in slots.iter_mut().enumerate() {
+                    let keep_len = keep_lens_h[bi] as usize;
+                    s.pos = pos0s[bi] + keep_len;
+                    if keep_len < k_steps {
+                        let snap_idx = keep_len - 1;
+                        let ple_src = unsafe {
+                            (bsnap.ple_conv_snaps.as_ptr() as *const u8)
+                                .add(bi * ple_lane_bytes + snap_idx * ple_step_bytes)
+                                as *const std::ffi::c_void
+                        };
+                        check(unsafe {
+                            ffi::barbatos_cuda_memcpy_d2d_async(
+                                s.ple_conv_hist.as_mut_ptr(),
+                                ple_src,
+                                ple_step_bytes,
+                                st,
+                            )
+                        })?;
+                        let blk = &results[bi].verified_block;
+                        s.ple_prev_tokens = if keep_len >= 2 {
+                            [blk[keep_len - 2], blk[keep_len - 1]]
+                        } else {
+                            [prev_ple_ctxs[bi][1], blk[0]]
+                        };
+                    }
                 }
             }
-        }
+            (t_verify_ms, t_s2, keep_lens_h, results)
+        };
 
         // 7. Commit ALL lanes' `keep_len` verified target taps into their DFlash2 5-layer KV rings
         //    in ONE batched 6-launch pass (reads fc & 5x wk/wv ONCE instead of B×!).
@@ -1370,9 +1513,63 @@ impl ShadowBatchSummary {
     }
 }
 
+/// Compute common-width batch draft count from per-lane confidence proposals.
+///
+/// Only reduces `requested` when EVERY lane in `0..b_len` was GPU-drafted
+/// (`gpu_count == b_len`) and produced a valid `Some(keep)` score. Lookup lanes
+/// have no confidence score and typically high acceptance, so mixed batches keep
+/// the full `requested` width.
+fn common_width_trimmed_drafts(
+    shadow: &[Option<usize>],
+    b_len: usize,
+    gpu_count: usize,
+    requested: usize,
+) -> usize {
+    if requested <= 1 || b_len == 0 || gpu_count != b_len || shadow.len() < b_len {
+        return requested;
+    }
+    let mut max_keep = 1usize;
+    for &opt in &shadow[..b_len] {
+        match opt {
+            Some(k) => max_keep = max_keep.max(k),
+            None => return requested,
+        }
+    }
+    max_keep.clamp(1, requested)
+}
+
 #[cfg(test)]
 mod bm_draft_tests {
-    use super::{shadow_draft_keep, ShadowBatchSummary};
+    use super::{common_width_trimmed_drafts, shadow_draft_keep, ShadowBatchSummary};
+
+    #[test]
+    fn bm_common_width_trimming_rules() {
+        // All 3 GPU lanes agree on <=2 drafts -> trims 3 -> 2.
+        assert_eq!(
+            common_width_trimmed_drafts(&[Some(1), Some(2), Some(1)], 3, 3, 3),
+            2
+        );
+        // All 3 GPU lanes want only 1 draft -> trims 3 -> 1.
+        assert_eq!(
+            common_width_trimmed_drafts(&[Some(1), Some(1), Some(1)], 3, 3, 3),
+            1
+        );
+        // One lane wants full 3 drafts -> preserves 3.
+        assert_eq!(
+            common_width_trimmed_drafts(&[Some(1), Some(3), Some(1)], 3, 3, 3),
+            3
+        );
+        // Mixed lookup lane (gpu_count < b_len) -> never trims.
+        assert_eq!(
+            common_width_trimmed_drafts(&[None, Some(1), Some(1)], 3, 2, 3),
+            3
+        );
+        // Invalid score on one GPU lane -> never trims.
+        assert_eq!(
+            common_width_trimmed_drafts(&[Some(1), None, Some(1)], 3, 3, 3),
+            3
+        );
+    }
 
     #[test]
     fn bm_draft_keep() {

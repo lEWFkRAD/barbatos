@@ -2,8 +2,12 @@
 #include "barbatos_pdl.cuh"
 
 #include <cuda_runtime.h>
+#include <cuda.h>
 #include <cstdio>
 #include <cstring>
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 namespace {
 
@@ -1601,6 +1605,164 @@ int32_t barbatos_contrastive_blend_f32(float* dst_logits, const float* early_log
     }
     contrastive_blend_f32_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(dst_logits, early_logits, n, alpha);
     return set_err(cudaGetLastError(), "contrastive_blend_f32_kernel");
+}
+
+// ---- CUDA Virtual Memory Management (VMM) for Dynamic Paged KV + CoW Radix Sharing (MOD-302 Wave D) ----
+// Dynamically loaded from libcuda.so.1 so zero extra link libraries are required.
+namespace {
+
+struct VmmApi {
+    bool initialized = false;
+    bool available = false;
+    CUresult (*cuMemGetAllocationGranularity)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags) = nullptr;
+    CUresult (*cuMemAddressReserve)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long) = nullptr;
+    CUresult (*cuMemAddressFree)(CUdeviceptr, size_t) = nullptr;
+    CUresult (*cuMemCreate)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long) = nullptr;
+    CUresult (*cuMemRelease)(CUmemGenericAllocationHandle) = nullptr;
+    CUresult (*cuMemMap)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long) = nullptr;
+    CUresult (*cuMemSetAccess)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) = nullptr;
+    CUresult (*cuMemUnmap)(CUdeviceptr, size_t) = nullptr;
+};
+
+static VmmApi& get_vmm_api() {
+    static VmmApi api;
+    if (!api.initialized) {
+        api.initialized = true;
+#ifndef _WIN32
+        void* lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (!lib) lib = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
+        if (lib) {
+            api.cuMemGetAllocationGranularity = reinterpret_cast<decltype(api.cuMemGetAllocationGranularity)>(dlsym(lib, "cuMemGetAllocationGranularity"));
+            api.cuMemAddressReserve = reinterpret_cast<decltype(api.cuMemAddressReserve)>(dlsym(lib, "cuMemAddressReserve"));
+            api.cuMemAddressFree = reinterpret_cast<decltype(api.cuMemAddressFree)>(dlsym(lib, "cuMemAddressFree"));
+            api.cuMemCreate = reinterpret_cast<decltype(api.cuMemCreate)>(dlsym(lib, "cuMemCreate"));
+            api.cuMemRelease = reinterpret_cast<decltype(api.cuMemRelease)>(dlsym(lib, "cuMemRelease"));
+            api.cuMemMap = reinterpret_cast<decltype(api.cuMemMap)>(dlsym(lib, "cuMemMap"));
+            api.cuMemSetAccess = reinterpret_cast<decltype(api.cuMemSetAccess)>(dlsym(lib, "cuMemSetAccess"));
+            api.cuMemUnmap = reinterpret_cast<decltype(api.cuMemUnmap)>(dlsym(lib, "cuMemUnmap"));
+            api.available = api.cuMemGetAllocationGranularity && api.cuMemAddressReserve
+                && api.cuMemAddressFree && api.cuMemCreate && api.cuMemRelease
+                && api.cuMemMap && api.cuMemSetAccess && api.cuMemUnmap;
+        }
+#endif
+    }
+    return api;
+}
+
+int32_t set_cu_err(CUresult res, const char* ctx) {
+    if (res == CUDA_SUCCESS) return 0;
+    std::snprintf(g_last_err, sizeof(g_last_err), "%s: CUresult=%d", ctx, (int)res);
+    return (int32_t)res;
+}
+
+} // anonymous namespace
+
+int32_t barbatos_vmm_granularity(int32_t device_id, size_t* out_granularity) {
+    if (!out_granularity) return -1;
+    // Ensure CUDA runtime primary context is initialized.
+    (void)cudaFree(0);
+    auto& api = get_vmm_api();
+    if (!api.available) {
+        std::snprintf(g_last_err, sizeof(g_last_err), "CUDA VMM API unavailable");
+        return -1;
+    }
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = device_id;
+    size_t gran = 0;
+    CUresult r = api.cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+    if (r != CUDA_SUCCESS) return set_cu_err(r, "cuMemGetAllocationGranularity");
+    *out_granularity = gran;
+    return 0;
+}
+
+int32_t barbatos_vmm_reserve(size_t aligned_bytes, size_t alignment, uint64_t* out_va) {
+    if (!out_va || aligned_bytes == 0) return -1;
+    auto& api = get_vmm_api();
+    if (!api.available) return -1;
+    CUdeviceptr ptr = 0;
+    CUresult r = api.cuMemAddressReserve(&ptr, aligned_bytes, alignment, 0, 0);
+    if (r != CUDA_SUCCESS) return set_cu_err(r, "cuMemAddressReserve");
+    *out_va = (uint64_t)ptr;
+    return 0;
+}
+
+int32_t barbatos_vmm_free_va(uint64_t va, size_t aligned_bytes) {
+    if (va == 0 || aligned_bytes == 0) return 0;
+    auto& api = get_vmm_api();
+    if (!api.available) return 0;
+    return set_cu_err(api.cuMemAddressFree((CUdeviceptr)va, aligned_bytes), "cuMemAddressFree");
+}
+
+int32_t barbatos_vmm_alloc_chunk(int32_t device_id, size_t chunk_bytes, uint64_t* out_handle) {
+    if (!out_handle || chunk_bytes == 0) return -1;
+    auto& api = get_vmm_api();
+    if (!api.available) return -1;
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = device_id;
+    CUmemGenericAllocationHandle handle = 0;
+    CUresult r = api.cuMemCreate(&handle, chunk_bytes, &prop, 0);
+    if (r != CUDA_SUCCESS) return set_cu_err(r, "cuMemCreate");
+    *out_handle = (uint64_t)handle;
+    return 0;
+}
+
+int32_t barbatos_vmm_release_chunk(uint64_t handle) {
+    if (handle == 0) return 0;
+    auto& api = get_vmm_api();
+    if (!api.available) return 0;
+    return set_cu_err(api.cuMemRelease((CUmemGenericAllocationHandle)handle), "cuMemRelease");
+}
+
+int32_t barbatos_vmm_map(
+    uint64_t va,
+    size_t offset,
+    size_t chunk_bytes,
+    uint64_t handle,
+    int32_t device_id,
+    int32_t read_only
+) {
+    auto& api = get_vmm_api();
+    if (!api.available) return -1;
+    CUdeviceptr dst = (CUdeviceptr)(va + offset);
+    CUresult r = api.cuMemMap(dst, chunk_bytes, 0, (CUmemGenericAllocationHandle)handle, 0);
+    if (r != CUDA_SUCCESS) return set_cu_err(r, "cuMemMap");
+    CUmemAccessDesc desc{};
+    desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    desc.location.id = device_id;
+    desc.flags = read_only ? CU_MEM_ACCESS_FLAGS_PROT_READ : CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    r = api.cuMemSetAccess(dst, chunk_bytes, &desc, 1);
+    if (r != CUDA_SUCCESS) {
+        (void)api.cuMemUnmap(dst, chunk_bytes);
+        return set_cu_err(r, "cuMemSetAccess");
+    }
+    return 0;
+}
+
+int32_t barbatos_vmm_set_access(
+    uint64_t va,
+    size_t offset,
+    size_t chunk_bytes,
+    int32_t device_id,
+    int32_t read_only
+) {
+    auto& api = get_vmm_api();
+    if (!api.available) return -1;
+    CUdeviceptr dst = (CUdeviceptr)(va + offset);
+    CUmemAccessDesc desc{};
+    desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    desc.location.id = device_id;
+    desc.flags = read_only ? CU_MEM_ACCESS_FLAGS_PROT_READ : CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    return set_cu_err(api.cuMemSetAccess(dst, chunk_bytes, &desc, 1), "cuMemSetAccess");
+}
+
+int32_t barbatos_vmm_unmap(uint64_t va, size_t offset, size_t chunk_bytes) {
+    auto& api = get_vmm_api();
+    if (!api.available) return 0;
+    return set_cu_err(api.cuMemUnmap((CUdeviceptr)(va + offset), chunk_bytes), "cuMemUnmap");
 }
 
 } // extern "C"

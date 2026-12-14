@@ -1814,7 +1814,58 @@ fn cuda_qwen4_ple_gather_bit_exact_parity() {
             );
         }
     }
-    eprintln!("PLE gather Q4_0 + Q8_0 bit-exact parity PASS (n_rows={n_rows})");
+    // BF16 (256 B/row = 128 x uint16)
+    let mut h_bf16 = vec![0u8; total_rows as usize * 256];
+    for r in 0..total_rows as usize {
+        for d in 0..128 {
+            let val = ((r as f32 * 0.13) - (d as f32 * 0.07)) * if (r + d) % 2 == 0 { 1.0 } else { -1.0 };
+            let bits = (val.to_bits() >> 16) as u16;
+            let b = bits.to_le_bytes();
+            let off = r * 256 + d * 2;
+            h_bf16[off] = b[0];
+            h_bf16[off + 1] = b[1];
+        }
+    }
+    let mut d_bf16 = DeviceBuf::alloc(h_bf16.len()).unwrap();
+    d_bf16.copy_from_host_async(&h_bf16, &stream).unwrap();
+    check(unsafe {
+        ffi::barbatos_qwen4_ple_gather_f32(
+            d_bf16.as_ptr() as *const u8,
+            d_ids.as_ptr() as *const u64,
+            d_out.as_mut_ptr() as *mut f32,
+            n_rows as i32,
+            total_rows,
+            2,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    d_out
+        .copy_to_host_async(
+            unsafe { std::slice::from_raw_parts_mut(h_out.as_mut_ptr() as *mut u8, h_out.len() * 4) },
+            &stream,
+        )
+        .unwrap();
+    stream.sync().unwrap();
+    for (i, &rid) in row_ids.iter().enumerate() {
+        for d in 0..128 {
+            let expected = if rid >= total_rows {
+                0.0f32
+            } else {
+                let off = rid as usize * 256 + d * 2;
+                let bits = u16::from_le_bytes([h_bf16[off], h_bf16[off + 1]]);
+                f32::from_bits((bits as u32) << 16)
+            };
+            assert_eq!(
+                h_out[i * 128 + d].to_bits(),
+                expected.to_bits(),
+                "BF16 PLE gather mismatch at row={i} rid={rid} d={d}: got {} vs {}",
+                h_out[i * 128 + d],
+                expected
+            );
+        }
+    }
+    eprintln!("PLE gather Q4_0 + Q8_0 + BF16 bit-exact parity PASS (n_rows={n_rows})");
 }
 
 #[test]
