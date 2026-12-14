@@ -867,7 +867,7 @@ impl Qwen4Executor {
                     || slots.len() > qwen4_batch_spec_max_b()
                     || k < 2
                     || k > QWEN4_BATCH_SPEC_MAX_K
-                    || slots.len() * k > QWEN4_BATCH_SPEC_MAX_ROWS
+                    || k - 1 > super::batch_draft_limit(slots.len(), qwen4_batch_spec_max_b())
                     || slots.len() * (k - 1) > super::QWEN4_BATCH_SPEC_MAX_SNAPS
                     || slots.len() * k != rows
                 {
@@ -3991,7 +3991,7 @@ impl Qwen4Executor {
             && ((is_batch_spec && self.batch_spec.is_some())
                 || (!is_batch_spec && self.spec_snap.is_some()))
         {
-            // Batched verification head (single-lane K<=8 OR multi-lane B*K<=24): fused multi-row output_hc -> Q8_1, ONE batched lm_head GEMM, + GPU sampling!
+            // Batched verification head (single-lane K<=8 OR multi-lane B*K<=32): fused multi-row output_hc -> Q8_1, ONE batched lm_head GEMM, + GPU sampling!
             let out_q8_multi = rows >= 2
                 && rows <= QWEN4_MAX_BATCH_DECODE
                 && hc_c == 4

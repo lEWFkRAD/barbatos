@@ -15,7 +15,7 @@ use super::scratch::compute_ple_row_ids;
 use super::slot::{QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, ACTIVE_QWEN4_LOOP_FP};
 use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod};
 use super::{
-    Qwen4Executor, QWEN4_BATCH_SPEC_MAX_B_WIDE, QWEN4_BATCH_SPEC_MAX_K, QWEN4_QSA_MAX_IDX_BLOCKS,
+    Qwen4Executor, QWEN4_BATCH_SPEC_MAX_B_EXTENDED, QWEN4_BATCH_SPEC_MAX_K, QWEN4_QSA_MAX_IDX_BLOCKS,
 };
 
 /// Result of one speculative block-8 draft+verify step on Qwen4Executor.
@@ -773,7 +773,7 @@ impl Qwen4Executor {
         let allow_lookup =
             !*DISABLE_LOOKUP.get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_LOOKUP").is_ok());
         // 1. Check prompt-lookup first; batch ALL remaining lanes into ONE DFlash2 `draft_batch` graph launch + 1 sync!
-        let mut shadow = [None; QWEN4_BATCH_SPEC_MAX_B_WIDE];
+        let mut shadow = [None; QWEN4_BATCH_SPEC_MAX_B_EXTENDED];
         let mut drafts_opt: Vec<Option<Vec<u32>>> = vec![None; b_len];
         let mut gpu_indices: Vec<usize> = Vec::with_capacity(b_len);
         for bi in 0..b_len {
@@ -852,6 +852,13 @@ impl Qwen4Executor {
         let t_draft_ms = t_s0.elapsed().as_secs_f64() * 1000.0;
         let t_s1 = std::time::Instant::now();
         let total_rows = b_len * k_steps;
+        // Check the actual storage before forming raw per-row staging slices.
+        if total_rows > self.max_exec_rows
+            || total_rows > super::verify_row_capacity(super::qwen4_batch_spec_max_b())
+            || !self.scratch.supports_verify_rows(total_rows)
+        {
+            bail!("Insufficient verification scratch for B={b_len} K={k_steps}");
+        }
 
         // 2. Stage ALL dynamic per-step inputs async H2D BEFORE CUDA Graph launch!
         let ple_idx = self.ple_layer_idx()?;
@@ -1111,7 +1118,7 @@ impl Qwen4Executor {
                                 &mut self.batch_spec_graphs,
                                 QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE,
                                 // K=3 or K=2 is a steady-state graph at wide B, not a tail.
-                                |k| k.1 != 1 + super::batch_draft_limit(k.2, super::qwen4_wide_spec_batch_enabled()),
+                                |k| k.1 != 1 + super::batch_draft_limit(k.2, super::qwen4_batch_spec_max_b()),
                             );
                             exec.launch(&self.stream)?;
                             self.batch_spec_graphs.insert(graph_key, exec);

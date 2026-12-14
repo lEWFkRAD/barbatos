@@ -16,7 +16,7 @@
 
 /// Maximum batch size tracked by the controller (`1..=MAX_CTRL_B`).
 /// The latency prior for new widths is extrapolated, not a benchmark.
-pub const MAX_CTRL_B: usize = super::QWEN4_BATCH_SPEC_MAX_B_WIDE;
+pub const MAX_CTRL_B: usize = super::QWEN4_BATCH_SPEC_MAX_B_EXTENDED;
 /// Maximum draft count tracked (`0..=MAX_CTRL_DRAFTS`, i.e., `K = 1..=8`).
 pub const MAX_CTRL_DRAFTS: usize = 7;
 /// Maximum fraction of cumulative decode time spent on exploration probes (0.4%).

@@ -1991,7 +1991,7 @@ impl Qwen4PeerRuntime {
                     gram.advance_token(next, vocab);
                 }
             }
-            // Batched DFlash2 for eligible multi-lane steps (B*K <= 24).
+            // Batched DFlash2 for eligible multi-lane steps (B*K <= 32 with SPEC16).
             // Single-lane (`C=1`): full DFlash2 Block-8 + Prompt-Lookup for BOTH greedy AND temp>0!
             let remaining = max_tokens.saturating_sub(ps.step_toks);
             let grammar_active = grammar_state.is_some() && !ps.in_think;

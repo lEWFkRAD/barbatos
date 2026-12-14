@@ -1224,7 +1224,7 @@ impl Qwen4Executor {
         if self.spec_method == SpecMethod::Dflash2 && self.dflash2.is_some() {
             let hist_dummy = [1u32, 2, 3, 4];
             for b in 2..=max_b {
-                let limit = super::batch_draft_limit(b, super::qwen4_wide_spec_batch_enabled());
+                let limit = super::batch_draft_limit(b, max_b);
                 for n_drafts in (1..=limit).rev() {
                     if !has_free_vram_bytes(min_free) {
                         break;

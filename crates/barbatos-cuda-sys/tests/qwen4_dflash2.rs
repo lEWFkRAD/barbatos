@@ -541,6 +541,10 @@ fn qwen4_dflash2_batched_commit_and_mapped_top16_parity() {
 fn wide_spec_taps_commit() {
     init_device(0).unwrap();
     let stream = CudaStream::new().unwrap();
+    for counts in [[2; 16], [1; 16], std::array::from_fn(|b| 1 + b % 2)] {
+        check_tap_shape(&stream, 32, std::array::from_fn(|b| b * 2), counts,
+                        std::array::from_fn(|b| 63 + 7 * b));
+    }
     for counts in [[2; 12], std::array::from_fn(|b| 1 + b % 2)] {
         check_tap_shape(&stream, 24, std::array::from_fn(|b| b * 2), counts,
                         std::array::from_fn(|b| 63 + 7 * b));

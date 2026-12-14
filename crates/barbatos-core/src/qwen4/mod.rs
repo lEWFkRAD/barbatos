@@ -53,49 +53,56 @@ pub const QWEN4_QSA_MAX_IDX_BLOCKS: usize = 131_072;
 pub const QWEN4_MAX_BATCH_DECODE: usize = 24;
 /// Default batched verifier width. Also defines the original packed scratch budget.
 pub const QWEN4_BATCH_SPEC_MAX_B: usize = 6;
-/// Largest CUDA batch with one anchor and at least one draft per lane.
-/// Independent of the 24-position target budget; opt in before allocating scratch.
+/// Wide mode alone keeps the qualified 12-lane / 24-row policy.
 pub const QWEN4_BATCH_SPEC_MAX_B_WIDE: usize = 12;
-/// Max tokens per lane in Qwen4 Batched DFlash2 (`1 anchor + 3 drafts = 4` -> `B * K <= 24` rows!).
+/// Additional opt-in: 13..=16 only, one draft and one anchor per lane.
+pub const QWEN4_BATCH_SPEC_MAX_B_EXTENDED: usize = 16;
 pub const QWEN4_BATCH_SPEC_MAX_K: usize = 4;
 pub const QWEN4_BATCH_SPEC_MAX_ROWS: usize = 24;
-// Packed GDN snapshots only store intermediate positions (no final state).
+const EXTENDED_VERIFY_ROWS: usize = 2 * QWEN4_BATCH_SPEC_MAX_B_EXTENDED;
+// Recurrent snapshots store intermediate positions only, not the final state.
 pub(super) const QWEN4_BATCH_SPEC_MAX_SNAPS: usize =
     QWEN4_BATCH_SPEC_MAX_B * (QWEN4_BATCH_SPEC_MAX_K - 1);
 const _: () = assert!(QWEN4_BATCH_SPEC_MAX_B_WIDE * 2 <= QWEN4_BATCH_SPEC_MAX_ROWS);
-const _: () = assert!(QWEN4_BATCH_SPEC_MAX_ROWS <= QWEN4_MAX_BATCH_DECODE);
+const _: () = assert!(QWEN4_BATCH_SPEC_MAX_B_EXTENDED <= QWEN4_BATCH_SPEC_MAX_SNAPS);
+const _: () = assert!(QWEN4_BATCH_SPEC_MAX_B_EXTENDED <= QWEN4_MAX_BATCH_DECODE);
+const _: () = assert!(EXTENDED_VERIFY_ROWS <= 32); // CUDA QSA multi-row dispatch limit
 
-/// CUDA-only experiment. Read once at process startup, before scratch allocation.
-pub(crate) fn qwen4_wide_spec_batch_enabled() -> bool {
-    static WIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WIDE.get_or_init(|| {
-        cfg!(target_os = "linux")
-            && std::env::var("BARBATOS_QWEN4_WIDE_SPEC_BATCH").as_deref() == Ok("1")
-    })
+pub fn qwen4_batch_spec_max_b_for(wide: bool) -> usize {
+    if wide { QWEN4_BATCH_SPEC_MAX_B_WIDE } else { QWEN4_BATCH_SPEC_MAX_B }
 }
 
-/// One anchor per lane. The target log and logits hold at most 24 rows.
-/// Zero denotes an unsupported batched shape, not the separate solo path.
-pub(crate) fn batch_draft_limit(b: usize, wide: bool) -> usize {
-    if !(2..=qwen4_batch_spec_max_b_for(wide)).contains(&b) {
+fn spec_lane_cap(wide: bool, extended: bool) -> usize {
+    if wide && extended {
+        QWEN4_BATCH_SPEC_MAX_B_EXTENDED
+    } else {
+        qwen4_batch_spec_max_b_for(wide)
+    }
+}
+
+/// Latch both flags together before allocating scratch. A numeric cap alone
+/// must never open an unallocated shape, nor can SPEC16 enable wide mode.
+pub fn qwen4_batch_spec_max_b() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| spec_lane_cap(
+        cfg!(target_os = "linux")
+            && std::env::var("BARBATOS_QWEN4_WIDE_SPEC_BATCH").as_deref() == Ok("1"),
+        std::env::var("BARBATOS_QWEN4_SPEC16").as_deref() == Ok("1"),
+    ))
+}
+
+pub(super) fn verify_row_capacity(max_b: usize) -> usize {
+    if max_b > QWEN4_BATCH_SPEC_MAX_B_WIDE { EXTENDED_VERIFY_ROWS } else { QWEN4_BATCH_SPEC_MAX_ROWS }
+}
+
+/// Keep B<=12 identical. Do not spend the extra rows on deeper drafts at
+/// B=7..10: this experiment measures width only. Solo has a separate policy.
+pub(crate) fn batch_draft_limit(b: usize, max_b: usize) -> usize {
+    if !(2..=max_b.min(QWEN4_BATCH_SPEC_MAX_B_EXTENDED)).contains(&b) {
         return 0;
     }
-    let draft_rows = (QWEN4_BATCH_SPEC_MAX_ROWS / b).saturating_sub(1);
+    let draft_rows = (verify_row_capacity(b) / b).saturating_sub(1);
     draft_rows.min(QWEN4_BATCH_SPEC_MAX_K - 1).min(QWEN4_BATCH_SPEC_MAX_SNAPS / b)
-}
-
-/// Pure (testable) lane cap for the given wide-mode flag.
-pub fn qwen4_batch_spec_max_b_for(wide: bool) -> usize {
-    if wide {
-        QWEN4_BATCH_SPEC_MAX_B_WIDE
-    } else {
-        QWEN4_BATCH_SPEC_MAX_B
-    }
-}
-
-/// Effective batch-spec lane cap honoring `BARBATOS_QWEN4_WIDE_SPEC_BATCH`.
-pub fn qwen4_batch_spec_max_b() -> usize {
-    qwen4_batch_spec_max_b_for(qwen4_wide_spec_batch_enabled())
 }
 
 static NEXT_QWEN4_EXEC_UID: AtomicU64 = AtomicU64::new(1);
@@ -143,14 +150,14 @@ pub struct Qwen4Executor {
     batch_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, usize), CudaGraphExec>,
     /// Last staged batch slot UID sequence + pass count (skips redundant pointer-table H2D copies in steady state).
     last_batch_ptrs_key: (usize, Vec<u64>),
-    /// Cached Blackwell CUDA Graphs for Batched DFlash2 verify (`B*K <= 24, K=2..=4`), slot-UID-agnostic,
+    /// Cached Blackwell CUDA Graphs for Batched DFlash2 verify (`B*K <= 32, K=2..=4`), slot-UID-agnostic,
     /// keyed by `(cfg_key, k_steps, b_len)`!
     batch_spec_graphs:
         std::collections::HashMap<(Qwen4GraphConfigKey, usize, usize), CudaGraphExec>,
     /// Executor-level graph capture/replay counters for `batch_graphs` & `batch_spec_graphs`.
     pub batch_graph_captures: u64,
     pub batch_graph_replays: u64,
-    /// Runtime-tunable DFlash2 max batch size (`BARBATOS_DF2_MAX_BATCH`, default 6, or 12 in wide mode).
+    /// Runtime-tunable DFlash2 max batch size (`BARBATOS_DF2_MAX_BATCH`, default 6, wide 12, experimental 16).
     pub df2_max_batch: usize,
     /// Runtime-tunable DFlash2 single-lane draft confidence threshold (`BARBATOS_DF2_DRAFT_CONF`, default 0.55).
     pub df2_draft_conf: f32,
@@ -160,7 +167,7 @@ pub struct Qwen4Executor {
     pub draft_controller: draft_controller::Qwen4DraftController,
     /// Metadata from the most recent batch speculative step (used by the draft controller).
     pub last_batch_eff_drafts: usize,
-    pub last_batch_gpu_mask: [bool; QWEN4_BATCH_SPEC_MAX_B_WIDE],
+    pub last_batch_gpu_mask: [bool; QWEN4_BATCH_SPEC_MAX_B_EXTENDED],
     /// Optional active `BARBRSI2` live surgical MoE expert overlay handle (zero-copy per-layer pointers).
     pub active_overlay: Option<Arc<barbatos_rsi::DynamicOverlayHandle>>,
 }
@@ -221,11 +228,13 @@ impl Qwen4Executor {
         let stream = CudaStream::new()?;
         let caps = barbatos_cuda_sys::backend_caps();
         let default_rows = caps.default_max_exec_rows.min(QWEN4_MAX_EXEC_ROWS);
+        let spec_cap = qwen4_batch_spec_max_b();
+        let min_rows = verify_row_capacity(spec_cap);
         let max_exec_rows = std::env::var("BARBATOS_QWEN4_PREFILL_CHUNK")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .map(|v| v.clamp(QWEN4_BATCH_SPEC_MAX_ROWS, QWEN4_MAX_EXEC_ROWS))
-            .unwrap_or(default_rows);
+            .unwrap_or(default_rows)
+            .clamp(min_rows, QWEN4_MAX_EXEC_ROWS);
         let init_batch_lanes = std::env::var("BARBATOS_QWEN4_SLOTS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -281,13 +290,13 @@ impl Qwen4Executor {
         let (df2_max_batch, df2_max_batch_from_env) = match std::env::var("BARBATOS_DF2_MAX_BATCH")
         {
             Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
-                Ok(v) if (1..=12).contains(&v) => (v, true),
+                Ok(v) if (1..=spec_cap).contains(&v) => (v, true),
                 Ok(v) => {
-                    let clamped = v.clamp(1, 12);
+                    let clamped = v.clamp(1, spec_cap);
                     tracing::warn!(
                         raw = %raw,
                         clamped,
-                        "Clamped BARBATOS_DF2_MAX_BATCH to 1..=12"
+                        spec_cap, "Clamped BARBATOS_DF2_MAX_BATCH to the active mode"
                     );
                     (clamped, true)
                 }
@@ -299,10 +308,8 @@ impl Qwen4Executor {
                     (qwen4_batch_spec_max_b(), false)
                 }
             },
-            // Wide spec batch (opt-in) raises the default DFlash2 batch cap
-            // from 6 to 12 so `BARBATOS_QWEN4_WIDE_SPEC_BATCH=1` alone is
-            // sufficient; an explicit BARBATOS_DF2_MAX_BATCH still wins.
-            _ => (qwen4_batch_spec_max_b(), false),
+            // Explicit lower caps still win in each mode.
+            _ => (spec_cap, false),
         };
         let (df2_draft_conf, df2_draft_conf_from_env) =
             match std::env::var("BARBATOS_DF2_DRAFT_CONF") {
@@ -391,7 +398,7 @@ impl Qwen4Executor {
             df2_batch_conf,
             draft_controller: draft_controller::Qwen4DraftController::new(),
             last_batch_eff_drafts: 0,
-            last_batch_gpu_mask: [false; QWEN4_BATCH_SPEC_MAX_B_WIDE],
+            last_batch_gpu_mask: [false; QWEN4_BATCH_SPEC_MAX_B_EXTENDED],
             active_overlay: None,
         };
         *ACTIVE_QWEN4_LOOP_FP.lock() = Some(exec.loop_fingerprint());

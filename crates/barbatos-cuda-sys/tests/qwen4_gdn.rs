@@ -2517,7 +2517,8 @@ fn cuda_qwen4_gdn_batch_spec_verify_commit_parity() {
 fn wide_spec_gdn_commit() {
     init_device(0).unwrap();
     let stream = CudaStream::new().unwrap();
-    for (batch, steps) in [(6, 4), (7, 3), (8, 3), (9, 2), (10, 2), (11, 2), (12, 2)] {
+    for (batch, steps) in [(6, 4), (7, 3), (8, 3), (9, 2), (10, 2), (11, 2), (12, 2),
+                           (13, 2), (14, 2), (15, 2), (16, 2)] {
         check_gdn_commit_shape(&stream, batch, steps);
     }
 }
