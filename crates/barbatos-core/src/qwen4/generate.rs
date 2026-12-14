@@ -1566,54 +1566,69 @@ impl Qwen4PeerRuntime {
                                         arguments: targs.clone(),
                                         raw_payload: raw_tc.clone(),
                                     };
-                                    let dec = if budget_left == 0 {
-                                        barbatos_tir::TirDispatchDecision::RefusedTier1 {
+                                    let decisions = if budget_left == 0 {
+                                        vec![barbatos_tir::TirDispatchDecision::RefusedTier1 {
                                             tool_name: tname.clone(),
                                             reason: format!(
                                                 "per-round native TIR hop cap reached ({}/{max_tir_hops}); use declared outer tools or finish your current pass so the harness can continue with a fresh TIR budget",
                                                 ps.tir_hops
                                             ),
+                                        }]
+                                    } else {
+                                        let many = tir_fsm.decide_many(&tc);
+                                        if many.len() <= budget_left {
+                                            many
+                                        } else {
+                                            vec![tir_fsm.decide(&tc)]
+                                        }
+                                    };
+                                    let is_passthrough = decisions.len() == 1
+                                        && matches!(
+                                            decisions[0],
+                                            barbatos_tir::TirDispatchDecision::PassThroughToOuter { .. }
+                                        );
+                                    if is_passthrough {
+                                        // If we already queued TIR calls in a batch before hitting an outer call,
+                                        // append an explicit deferral response for the outer slot and flush the
+                                        // TIR batch so we never mix outer + TIR in one step and never silently drop
+                                        // the outer tool call.
+                                        if !ps.pending_tir_batch.is_empty() {
+                                            ps.pending_tir_batch.push(
+                                                barbatos_tir::TirDispatchDecision::RefusedTier1 {
+                                                    tool_name: tname.clone(),
+                                                    reason: "outer tool call deferred: cannot be batched in the same step as internal TIR calls; re-emit in the next step after reviewing these results".to_string(),
+                                                },
+                                            );
+                                            ready_batch = Some(std::mem::take(&mut ps.pending_tir_batch));
+                                            ps.in_tool_batch = false;
+                                            ps.awaiting_batch_cont = false;
+                                            ps.tag_buf.clear();
+                                            break;
                                         }
                                     } else {
-                                        tir_fsm.decide(&tc)
-                                    };
-                                    match dec {
-                                        barbatos_tir::TirDispatchDecision::PassThroughToOuter { .. } => {
-                                            // If we already queued TIR calls in a batch before hitting an outer call,
-                                            // append an explicit deferral response for the outer slot and flush the
-                                            // TIR batch so we never mix outer + TIR in one step and never silently drop
-                                            // the outer tool call.
-                                            if !ps.pending_tir_batch.is_empty() {
-                                                ps.pending_tir_batch.push(
-                                                    barbatos_tir::TirDispatchDecision::RefusedTier1 {
-                                                        tool_name: tname.clone(),
-                                                        reason: "outer tool call deferred: cannot be batched in the same step as internal TIR calls; re-emit in the next step after reviewing these results".to_string(),
-                                                    },
-                                                );
-                                                ready_batch = Some(std::mem::take(&mut ps.pending_tir_batch));
-                                                ps.in_tool_batch = false;
-                                                ps.awaiting_batch_cont = false;
-                                                ps.tag_buf.clear();
-                                                break;
-                                            }
+                                        let expanded_chain = decisions.len() > 1;
+                                        let all_eligible = decisions
+                                            .iter()
+                                            .all(barbatos_tir::is_decision_parallel_eligible);
+                                        ps.pending_tir_batch.extend(decisions);
+                                        let hit_cap = ps.pending_tir_batch.len() >= max_batch_size
+                                            || ps.tir_hops + ps.pending_tir_batch.len() >= max_tir_hops;
+                                        if hit_cap
+                                            || (!ps.in_tool_batch
+                                                && (expanded_chain
+                                                    || !all_eligible
+                                                    || max_batch_size <= 1))
+                                        {
+                                            ready_batch = Some(std::mem::take(&mut ps.pending_tir_batch));
+                                            ps.in_tool_batch = false;
+                                            ps.awaiting_batch_cont = false;
+                                            ps.tag_buf.clear();
+                                            break;
                                         }
-                                        other => {
-                                            let eligible = barbatos_tir::is_decision_parallel_eligible(&other);
-                                            ps.pending_tir_batch.push(other);
-                                            let hit_cap = ps.pending_tir_batch.len() >= max_batch_size
-                                                || ps.tir_hops + ps.pending_tir_batch.len() >= max_tir_hops;
-                                            if hit_cap || (!ps.in_tool_batch && (!eligible || max_batch_size <= 1)) {
-                                                ready_batch = Some(std::mem::take(&mut ps.pending_tir_batch));
-                                                ps.in_tool_batch = false;
-                                                ps.awaiting_batch_cont = false;
-                                                ps.tag_buf.clear();
-                                                break;
-                                            }
-                                            if !ps.in_tool_batch {
-                                                ps.awaiting_batch_cont = true;
-                                            }
-                                            continue;
+                                        if !ps.in_tool_batch {
+                                            ps.awaiting_batch_cont = true;
                                         }
+                                        continue;
                                     }
                                 }
                                 if !is_internal_tir_only
