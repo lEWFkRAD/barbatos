@@ -1877,6 +1877,7 @@ impl Qwen4PeerRuntime {
                         sampling,
                         None,
                         overlay_opt,
+                        is_background,
                     )?;
                     ps.in_think = !thinking_disabled;
                     ps.utf8_buf.clear();
@@ -1945,6 +1946,7 @@ impl Qwen4PeerRuntime {
                     sampling,
                     None,
                     overlay_opt,
+                    is_background,
                 )?;
                 ps.in_think = !thinking_disabled;
                 ps.utf8_buf.clear();
@@ -1970,6 +1972,7 @@ impl Qwen4PeerRuntime {
                         sampling,
                         None,
                         overlay_opt,
+                        is_background,
                     )?;
                     ps.in_think = false;
                     ps.tag_buf.clear();
@@ -1996,26 +1999,47 @@ impl Qwen4PeerRuntime {
                 && !want_logprobs
                 && !grammar_active
                 && (self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed) >= 2
-                    || self.active_turns.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+                    || self.prefilling_turns.load(std::sync::atomic::Ordering::Relaxed) > 0);
             let mut allow_mid_tir_rollback = true;
             let lookup_hist = &ps.history_ids[..ps.history_ids.len().saturating_sub(1)];
             let spec_res = if use_c_batch {
                 allow_mid_tir_rollback = false;
-                // Keep multi-lane batched speculation active whenever we are NOT inside or opening
-                // a `<tool_call>` block: any valid `<tool_call><function=...>...</tool_call>` spans
-                // >= 7 tokens while batched verify commits at most 3 tokens (K<=4), so `</tool_call>`
-                // can never commit mid-block before `ps.in_tool_call` drops `max_d` to 0.
-                let max_d = if spec_allowed
-                    && !ps.in_tool_call
-                    && !ps.in_tool_batch
-                    && !ps.awaiting_batch_cont
-                    && ps.pending_tir_batch.is_empty()
-                    && !ps.tag_buf.contains('<')
-                    && remaining >= 2
+                // Keep multi-lane batched speculation active whenever `</tool_call>` cannot trigger
+                // an in-loop TIR interception:
+                // - When TIR is disabled or an outer tool call already streamed, TIR can never fire,
+                //   so full single-lane K=8 (clamped to K=4 by `adaptive_batch_draft_cap` for B>=2)
+                //   stays enabled even inside large `write_file`/`edit_file` payloads.
+                // - Inside `<tool_call>` while TIR is active, once `<function=NAME>` closes we check
+                //   whether `NAME` is a TIR/intercept candidate; pure outer tools (`write_file`,
+                //   `edit_file`, `web_fetch`, `mcp_plugin`, etc.) keep full DFlash2 speculation
+                //   instead of dropping `max_d` to 0 and poisoning sibling lanes!
+                // - Outside `<tool_call>` while TIR is active, cap `max_d` to 4 (K=5, commits <= 5
+                //   tokens; clamped to 3/K=4 for B>=2) so a minimal `<tool_call><function=x></function></tool_call>`
+                //   (>= 6 tokens) can never open and close inside one non-rollbackable verify block.
+                let tir_could_fire = any_tir_enabled && !ps.emitted_outer_tool_calls;
+                let in_tir_risk_tool = ps.in_tool_call
+                    && tool_call_may_intercept_tir(
+                        &ps.tool_call_buf,
+                        any_tir_enabled,
+                        ps.emitted_outer_tool_calls,
+                        !ps.pending_tir_batch.is_empty(),
+                    );
+                let tag_tir_risk = tir_could_fire && ps.tag_buf.contains('<');
+                let max_d = if !spec_allowed
+                    || remaining < 2
+                    || in_tir_risk_tool
+                    || ps.in_tool_batch
+                    || ps.awaiting_batch_cont
+                    || !ps.pending_tir_batch.is_empty()
+                    || tag_tir_risk
                 {
-                    (remaining - 1).min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_K - 1)
-                } else {
                     0
+                } else if !tir_could_fire || ps.in_tool_call {
+                    // Either TIR cannot fire in this turn, or we are inside a confirmed pure-outer
+                    // `<tool_call>` (closing it flips `emitted_outer_tool_calls = true`).
+                    (remaining - 1).min(crate::QDF2_MAX_DRAFTS)
+                } else {
+                    (remaining - 1).min(4)
                 };
                 Some(self.submit_batch_step(
                     slot,
@@ -2156,6 +2180,7 @@ impl Qwen4PeerRuntime {
                                 sampling,
                                 if rb_consumed { None } else { rollback },
                                 overlay_opt,
+                                is_background,
                             )?;
                             ps.in_think = !thinking_disabled;
                             ps.utf8_buf.clear();
@@ -2213,6 +2238,7 @@ impl Qwen4PeerRuntime {
                             sampling,
                             if rb_consumed { None } else { rollback },
                             overlay_opt,
+                            is_background,
                         )?;
                         ps.in_think = !thinking_disabled;
                         ps.utf8_buf.clear();
@@ -2243,6 +2269,7 @@ impl Qwen4PeerRuntime {
                                 sampling,
                                 rollback,
                                 overlay_opt,
+                                is_background,
                             )?;
                             ps.in_think = false;
                             ps.tag_buf.clear();
@@ -2498,4 +2525,109 @@ mod qwen4_tir_dedup_tests {
         assert!(!is_redundant_tir_tool_schema("fs_inspect", true, &empty, true));
         assert!(!is_redundant_tir_tool_schema("kb_recall", true, &empty, true));
     }
+
+    #[test]
+    fn tool_call_may_intercept_tir_preserves_dflash2_for_outer_tools() {
+        use super::tool_call_may_intercept_tir;
+
+        // TIR disabled or outer tool already emitted -> never blocks speculation.
+        assert!(!tool_call_may_intercept_tir("", false, false, false));
+        assert!(!tool_call_may_intercept_tir("<function=read_file>", true, true, false));
+
+        // Before `<function=...>` header closes, stay conservative.
+        assert!(tool_call_may_intercept_tir("\n<function=write_fi", true, false, false));
+
+        // Confirmed pure outer tools stay in full DFlash2 speculation!
+        assert!(!tool_call_may_intercept_tir(
+            "\n<function=write_file>\n<parameter=path>",
+            true,
+            false,
+            false
+        ));
+        assert!(!tool_call_may_intercept_tir(
+            "\n<function=edit_file>\n<parameter=path>",
+            true,
+            false,
+            false
+        ));
+        assert!(!tool_call_may_intercept_tir(
+            "\n<function=web_fetch>\n<parameter=url>",
+            true,
+            false,
+            false
+        ));
+        assert!(!tool_call_may_intercept_tir(
+            "\n<function=mcp_plugin>\n<parameter=plugin>",
+            true,
+            false,
+            false
+        ));
+
+        // TIR Tier-0, Tier-1, and transparent-intercept candidates still guard rollback safety.
+        assert!(tool_call_may_intercept_tir(
+            "\n<function=python_calc>\n",
+            true,
+            false,
+            false
+        ));
+        assert!(tool_call_may_intercept_tir(
+            "\n<function=sys_probe>\n",
+            true,
+            false,
+            false
+        ));
+        assert!(tool_call_may_intercept_tir(
+            "\n<function=read_file>\n",
+            true,
+            false,
+            false
+        ));
+        assert!(tool_call_may_intercept_tir(
+            "\n<function=terminal>\n",
+            true,
+            false,
+            false
+        ));
+
+        // Pending TIR batch always stays conservative because closing an outer call flushes it.
+        assert!(tool_call_may_intercept_tir(
+            "\n<function=write_file>\n",
+            true,
+            false,
+            true
+        ));
+    }
+}
+
+/// Returns `true` only when an in-progress `<tool_call>` block could trigger in-loop TIR
+/// interception (or flush a pending TIR batch) when `</tool_call>` closes.
+/// Pure outer tools (`write_file`, `edit_file`, `web_fetch`, `mcp_plugin`, `loop_track`, etc.)
+/// never trigger TIR interception and therefore keep full batched DFlash2 speculation active
+/// instead of dropping `max_d` to 0 and poisoning sibling concurrent lanes.
+pub(crate) fn tool_call_may_intercept_tir(
+    tool_call_buf: &str,
+    any_tir_enabled: bool,
+    emitted_outer_tool_calls: bool,
+    has_pending_tir_batch: bool,
+) -> bool {
+    if !any_tir_enabled || emitted_outer_tool_calls {
+        return false;
+    }
+    if has_pending_tir_batch {
+        return true;
+    }
+    let Some(fn_start) = tool_call_buf.find("<function=") else {
+        return true;
+    };
+    let after = &tool_call_buf[fn_start + "<function=".len()..];
+    let Some(fn_end) = after.find('>') else {
+        return true;
+    };
+    let name = after[..fn_end].trim();
+    if name.is_empty() {
+        return true;
+    }
+    barbatos_tir::TIER0_TOOL_NAMES.contains(&name)
+        || barbatos_tir::TIER1_KERNEL_NAMES.contains(&name)
+        || barbatos_tir::INTERCEPT_CANDIDATE_TOOLS.contains(&name)
 }
