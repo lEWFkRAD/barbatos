@@ -19,6 +19,8 @@ struct QsaBatchSlotHost {
     uint64_t idx_k_blk_cache;
     int32_t max_ctx;
     int32_t _pad;
+    uint64_t k_scl;
+    uint64_t v_scl;
 };
 
 QsaRopeTurns make_rope_turns(int32_t n_rot, float rope_theta) {
@@ -65,7 +67,9 @@ bool translate_qsa_slots(
         if (!translate_one(src[b].k_cache, &out_slots[b].k_cache) ||
             !translate_one(src[b].v_cache, &out_slots[b].v_cache) ||
             !translate_one(src[b].idx_k_raw_cache, &out_slots[b].idx_k_raw_cache) ||
-            !translate_one(src[b].idx_k_blk_cache, &out_slots[b].idx_k_blk_cache)) {
+            !translate_one(src[b].idx_k_blk_cache, &out_slots[b].idx_k_blk_cache) ||
+            !translate_one(src[b].k_scl, &out_slots[b].k_scl) ||
+            !translate_one(src[b].v_scl, &out_slots[b].v_scl)) {
             return false;
         }
     }
