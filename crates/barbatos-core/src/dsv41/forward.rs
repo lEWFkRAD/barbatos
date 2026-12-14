@@ -490,42 +490,29 @@ pub fn rotate_q_inplace(
     }
 }
 
-/// Apply Q-RoPE through the pinned host bridge.
-///
-/// The FFI exposes RoPE for KV rows, index keys and index queries, but no
-/// dedicated kernel for the 64-head Q latent. `q_full` is therefore copied
-/// D2H, rotated on the host, and copied back H2D on the compute stream.
-fn apply_q_rope_bridge(
+/// Apply Q-RoPE in-place on device over the last 64 dims of every head of `q_full`.
+fn apply_q_rope_gpu(
     scratch: &mut Dsv41Scratch,
     rows: usize,
     n_head: usize,
     head_dim: usize,
-    steps: &[f32],
-    positions: &[i32],
+    rope_freq_dev: *const f32,
     stream: &CudaStream,
 ) -> Result<()> {
-    let elems = rows * n_head * head_dim;
-    let bytes = elems * 4;
-    let dst_host = scratch.q_pinned.as_mut_ptr() as *mut c_void;
-    let src_dev = scratch.q_full.as_ptr();
     check_rc(
-        "barbatos_cuda_memcpy_d2h_async(q)",
+        "dsv41_q_rope_inplace_f32",
         unsafe {
-            ffi::barbatos_cuda_memcpy_d2h_async(dst_host, src_dev, bytes, stream.raw())
+            ffi::dsv41_q_rope_inplace_f32(
+                f32m(&mut scratch.q_full),
+                scratch.positions_dev.as_ptr() as *const i32,
+                rope_freq_dev,
+                rows as i32,
+                n_head as i32,
+                head_dim as i32,
+                DSV41_ROPE_DIMS as i32,
+                stream.raw(),
+            )
         },
-    )?;
-    stream.sync()?;
-    {
-        let q = unsafe {
-            std::slice::from_raw_parts_mut(scratch.q_pinned.as_mut_ptr() as *mut f32, elems)
-        };
-        rotate_q_inplace(q, rows, n_head, head_dim, steps, positions);
-    }
-    let dst_dev = scratch.q_full.as_mut_ptr();
-    let src_host = scratch.q_pinned.as_ptr() as *const c_void;
-    check_rc(
-        "barbatos_cuda_memcpy_h2d_async(q)",
-        unsafe { ffi::barbatos_cuda_memcpy_h2d_async(dst_dev, src_host, bytes, stream.raw()) },
     )
 }
 
@@ -792,11 +779,6 @@ pub fn forward_batch_with_prompt_skip(
         } else {
             f32p(&scratch.rope_freq_comp)
         };
-        let rope_host_steps = if rope_is_win {
-            scratch.rope_steps_win.clone()
-        } else {
-            scratch.rope_steps_comp.clone()
-        };
 
         // 3b. Attention sublayer: Sinkhorn-20 mHC mixes + collapse.
         let cur_ptr = if cur_is_a {
@@ -917,14 +899,13 @@ pub fn forward_batch_with_prompt_skip(
             q_lora,
             stream_a,
         )?;
-        // Q-RoPE over the last 64 dims of each of the 64 heads.
-        apply_q_rope_bridge(
+        // Q-RoPE over the last 64 dims of each of the 64 heads (in-place on GPU).
+        apply_q_rope_gpu(
             scratch,
             rows,
             n_head,
             head_dim,
-            &rope_host_steps,
-            batch.positions,
+            rope_dev_ptr,
             stream_a,
         )?;
 

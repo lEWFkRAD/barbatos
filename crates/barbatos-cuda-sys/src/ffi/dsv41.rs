@@ -277,6 +277,17 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn dsv41_q_rope_inplace_f32(
+        q_full: *mut f32,
+        positions: *const i32,
+        rope_freq: *const f32,
+        n_rows: i32,
+        n_head: i32,
+        head_dim: i32,
+        rope_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn dsv41_idx_rope_round_f32(
         iq: *mut f32,
         positions: *const i32,

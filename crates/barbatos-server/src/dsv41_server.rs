@@ -419,6 +419,7 @@ impl LiveDsv41Engine {
 
         let mut wcfg = Dsv41WeightsConfig::for_context(max_ctx).with_max_slots(max_slots);
         wcfg.ring_bytes_per_layer = (cfg.ring_mib as u64) * 1024 * 1024;
+        wcfg.vram_reserve_bytes = (cfg.vram_reserve_mib as u64) * 1024 * 1024;
         wcfg.kv_format = if cfg.kv_fp16 {
             Dsv41KvFormat::Fp16
         } else {
@@ -645,6 +646,14 @@ fn run_live_dsv41_worker(
                 .engram_l1_cache_hits
                 .store(es.l1_cache_hits, Ordering::Relaxed);
         }
+        let pcie_deduped_miss_pairs: u64 = exec
+            .weights
+            .staging_rings()
+            .map(|ring| ring.stats().deduped_miss_pairs)
+            .sum();
+        counters
+            .pcie_deduped_misses
+            .store(pcie_deduped_miss_pairs, Ordering::Relaxed);
 
         // 4. Fan out newly generated tokens to each session stream.
         let mut finished_slots: Vec<(usize, String)> = Vec::new();

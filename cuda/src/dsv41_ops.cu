@@ -23,6 +23,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -723,6 +724,35 @@ __global__ void __launch_bounds__(128) index_key_kernel(const float* __restrict_
 // 4. Lightning indexer - port of attn_index.cu (score, block max/mask, top-k)
 // =================================================================================================
 
+// Q latent RoPE: one block per row computes cos/sin once per pair in shared memory, then applies
+// the interleaved rotation across every head. Matches forward.rs rotate_q_inplace bit-for-bit.
+__global__ void q_rope_inplace_kernel(float* __restrict__ q_full, const int32_t* __restrict__ positions,
+                                      const float* __restrict__ freq, int n_head, int head_dim,
+                                      int rope_dim) {
+    extern __shared__ float2 cs[];
+    const int row = blockIdx.x;
+    const int half = rope_dim >> 1;
+    const int nope = head_dim - rope_dim;
+    const float pos = (float) positions[row];
+    for (int p = threadIdx.x; p < half; p += blockDim.x) {
+        float s, c;
+        sincosf(pos * freq[p], &s, &c);
+        cs[p] = make_float2(c, s);
+    }
+    __syncthreads();
+    float* qrow = q_full + (size_t) row * n_head * head_dim + nope;
+    const int total = n_head * half;
+    for (int idx = threadIdx.x; idx < total; idx += blockDim.x) {
+        const int h = idx / half;
+        const int p = idx - h * half;
+        float* qp = qrow + (size_t) h * head_dim + 2 * p;
+        const float2 c = cs[p];
+        const float x0 = qp[0], x1 = qp[1];
+        qp[0] = x0 * c.x - x1 * c.y;
+        qp[1] = x0 * c.y + x1 * c.x;
+    }
+}
+
 // Rotates the last 64 dims of every query head at its row's position, then (round) rounds each head
 // as an index key, in place. Block (row, head), 128 threads (one dim per thread).
 __global__ void idx_rope_round_kernel(float* __restrict__ iq, const int32_t* __restrict__ positions,
@@ -1358,13 +1388,30 @@ __global__ void __launch_bounds__(256) attn_out_b_kernel(const float* __restrict
 
 inline cudaStream_t as_stream(void* s) { return static_cast<cudaStream_t>(s); }
 
+// F10: cache the per-device SM count so the MQA hot path never calls cudaDeviceGetAttribute.
+int device_sm_count() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return 1;
+    constexpr int kMaxDevices = 64;
+    static std::atomic<int> cache[kMaxDevices];
+    if (dev < kMaxDevices) {
+        int sms = cache[dev].load(std::memory_order_relaxed);
+        if (sms > 0) return sms;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0)
+            sms = 1;
+        cache[dev].store(sms, std::memory_order_relaxed);
+        return sms;
+    }
+    int sms = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) sms = 1;
+    return sms;
+}
+
 int launch_mqa_partial(const float* q, const uint64_t* slot_swa_ptrs, const uint64_t* slot_kv_ptrs,
                        const int32_t* slot_ids, const int32_t* positions, const int32_t* sel,
                        const int32_t* comp_limit, int n_rows, int n_sel, int ratio, float scale, int n_win,
                        int n_chunks, float* o_part, float* ml, int fmt, cudaStream_t s) {
-    int dev = 0, sms = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    const int sms = device_sm_count();
     const bool small = (long long) n_chunks * (kAttnHeads / 8) * n_rows <= (long long) sms;
     const bool sparse = sel != nullptr && n_sel > 0;
     const int eff_fmt = sparse ? fmt : (fmt == DSV41_LATENT_FP8_FP4 ? DSV41_LATENT_FP8_FP4
@@ -1559,6 +1606,21 @@ int32_t dsv41_index_key_write_f32(const float* comp_pre, const int32_t* row_of, 
     else
         index_key_kernel<false><<<n_rows, 128, 0, s>>>(comp_pre, row_of, slot_ids, positions, slot_ik_ptrs, w_idx_k,
                                                        idx_k_norm_w, ratio, rms_eps, rope_freq, fp8 != 0);
+    return check_launch_host();
+}
+
+// ---- 3b. Q latent RoPE ------------------------------------------------------------------------
+
+int32_t dsv41_q_rope_inplace_f32(float* q_full, const int32_t* positions, const float* rope_freq,
+                                 int32_t n_rows, int32_t n_head, int32_t head_dim, int32_t rope_dim,
+                                 void* stream) {
+    if (!q_full || !positions || !rope_freq) return DSV41_OPS_ERR_ARG;
+    if (n_rows <= 0 || n_head <= 0 || head_dim <= 0 || rope_dim <= 0) return DSV41_OPS_ERR_ARG;
+    if (rope_dim > head_dim || (rope_dim & 1) != 0) return DSV41_OPS_ERR_ARG;
+    const int half = rope_dim >> 1;
+    const size_t shmem = (size_t) half * sizeof(float2);
+    q_rope_inplace_kernel<<<dim3((unsigned) n_rows), 256, shmem, as_stream(stream)>>>(
+        q_full, positions, rope_freq, n_head, head_dim, rope_dim);
     return check_launch_host();
 }
 

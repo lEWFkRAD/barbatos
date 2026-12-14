@@ -290,6 +290,25 @@ int32_t dsv41_index_key_write_f32(
     void* stream
 );
 
+// ---- 3b. Q latent RoPE ------------------------------------------------------------------------
+
+// Rotate the last rope_dim dims (adjacent interleaved pairs) of every head of q_full at
+// positions[row], in place. q_full: [n_rows][n_head][head_dim] fp32 contiguous.
+// Angle per (row, pair p): theta = positions[row] * rope_freq[p];
+//   x0' = x0 * cos(theta) - x1 * sin(theta);
+//   x1' = x0 * sin(theta) + x1 * cos(theta);
+// rope_freq: [rope_dim / 2] angular steps. Matches barbatos-core forward.rs rotate_q_inplace.
+int32_t dsv41_q_rope_inplace_f32(
+    float* q_full,
+    const int32_t* positions,
+    const float* rope_freq,
+    int32_t n_rows,
+    int32_t n_head,
+    int32_t head_dim,
+    int32_t rope_dim,
+    void* stream
+);
+
 // ---- 4. Lightning indexer ----------------------------------------------------------------------
 
 // Rotate the last 64 dims of each of the 32 query heads at positions[row], then (fp8 != 0)

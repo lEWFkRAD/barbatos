@@ -40,7 +40,7 @@ use serde_json::Value;
 use super::engram::{fp16_to_f32, EngramPrefetcher, EngramPrefetcherConfig};
 use super::slots::{default_max_slots_for_context, MAX_SLOTS_LIMIT};
 use super::tier_manager::{
-    plan_expert_tier, ExpertPlacementPlan, ExpertProfile, ExpertQuant, TierBudget, TierManager,
+    expected_hit_rate, ExpertPlacementPlan, ExpertProfile, ExpertQuant, TierBudget, TierManager,
     ZipfParams, HIDDEN, INTERMEDIATE, N_EXPERTS, N_LAYERS,
 };
 
@@ -66,6 +66,12 @@ pub const DEFAULT_RING_BYTES: u64 = ffi::BARBATOS_DSV41_DEFAULT_RING_BYTES;
 pub const DEFAULT_AUTO_CONTEXT_LEN: usize = 131_072;
 
 pub const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+const MIB_BYTES: u64 = 1024 * 1024;
+/// Conservative scratch budget for the executor's preallocated device buffers
+/// (<=64-row flat batch, indexer workspace, Engram staging, sampling params).
+pub const DSV41_SCRATCH_RESERVE_BYTES: u64 = 1536 * MIB_BYTES;
+/// Default VRAM headroom kept free beyond the model's own allocations.
+pub const DSV41_DEFAULT_VRAM_RESERVE_BYTES: u64 = 4 * 1024 * MIB_BYTES;
 
 // ---------------------------------------------------------------------------
 // KV pool layout (pure, CPU-testable)
@@ -1508,8 +1514,15 @@ pub struct Dsv41WeightsConfig {
     /// Concurrent session slots. `0` selects the context-based default
     /// (16 at <=128K, 8 at <=256K, 4 at <=512K, 2 above).
     pub max_slots: usize,
-    /// Per-layer expert staging ring bytes (default 64 MiB).
+    /// Per-layer expert staging ring bytes (default 64 MiB; 32 MiB still holds
+    /// 3-4 slots and saves 1.25 GiB of VRAM).
     pub ring_bytes_per_layer: u64,
+    /// Live-VRAM headroom kept free beyond measured fixed weights, staging
+    /// rings and the scratch budget (default 4 GiB; the server maps
+    /// `BARBATOS_DSV41_VRAM_RESERVE_MIB` into this field).
+    pub vram_reserve_bytes: u64,
+    /// Optional hard cap on hot experts per layer (`BARBATOS_DSV41_MAX_HOT_PER_LAYER`).
+    pub max_hot_per_layer: Option<usize>,
     pub kv_format: Dsv41KvFormat,
     /// Optional routing-frequency profile for hot-expert ranking.
     pub profile: Option<ExpertProfile>,
@@ -1530,6 +1543,8 @@ impl Default for Dsv41WeightsConfig {
             context_len: 0,
             max_slots: 0,
             ring_bytes_per_layer: DEFAULT_RING_BYTES,
+            vram_reserve_bytes: DSV41_DEFAULT_VRAM_RESERVE_BYTES,
+            max_hot_per_layer: None,
             kv_format: Dsv41KvFormat::Fp8,
             profile: None,
             embed_token_in_vram: false,
@@ -1559,6 +1574,16 @@ impl Dsv41WeightsConfig {
 
     pub fn with_ring_bytes(mut self, ring_bytes_per_layer: u64) -> Self {
         self.ring_bytes_per_layer = ring_bytes_per_layer;
+        self
+    }
+
+    pub fn with_vram_reserve_bytes(mut self, vram_reserve_bytes: u64) -> Self {
+        self.vram_reserve_bytes = vram_reserve_bytes;
+        self
+    }
+
+    pub fn with_max_hot_per_layer(mut self, max_hot_per_layer: Option<usize>) -> Self {
+        self.max_hot_per_layer = max_hot_per_layer;
         self
     }
 
@@ -2462,20 +2487,245 @@ fn attach_layer_experts(
 // Tier manager construction
 // ---------------------------------------------------------------------------
 
+/// Result of fitting hot experts against ACTUAL per-expert blob sizes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotExpertFit {
+    pub hot_experts_per_layer: Vec<usize>,
+    pub hot_experts_total: usize,
+    pub hot_bytes: u64,
+    pub cold_experts_total: usize,
+    pub cold_bytes: u64,
+    pub avail_expert_vram_bytes: u64,
+    pub vram_free_after: u64,
+    pub feasible: bool,
+}
+
+/// Choose per-layer hot expert counts against the ACTUAL per-expert blob sizes
+/// so the total hot VRAM never exceeds `avail_expert_vram_bytes`.
+///
+/// `layer_ranked_blobs[layer]` lists every expert of that layer in hot-ranking
+/// order (most valuable first). Experts are admitted round-robin to the layer
+/// with the lowest current hot count whose next expert still fits, so uniform
+/// packs stay balanced (`base`/`base+1`) while mixed packs follow real blob
+/// sizes and `max_hot_per_layer` imposes an optional hard per-layer cap.
+pub fn fit_hot_experts_to_actual_vram_budget(
+    layer_ranked_blobs: &[Vec<u64>],
+    avail_expert_vram_bytes: u64,
+    max_hot_per_layer: Option<usize>,
+) -> Result<HotExpertFit> {
+    if layer_ranked_blobs.is_empty() {
+        bail!("fit_hot_experts_to_actual_vram_budget: no layers");
+    }
+    let mut total_all_bytes = 0u64;
+    let mut total_experts = 0usize;
+    for (l, blobs) in layer_ranked_blobs.iter().enumerate() {
+        if blobs.is_empty() {
+            bail!("fit_hot_experts_to_actual_vram_budget: layer {l} has no experts");
+        }
+        for (i, &b) in blobs.iter().enumerate() {
+            if b == 0 {
+                bail!(
+                    "fit_hot_experts_to_actual_vram_budget: layer {l} expert {i} has zero blob bytes"
+                );
+            }
+            total_all_bytes = total_all_bytes
+                .checked_add(b)
+                .ok_or_else(|| anyhow!("fit_hot_experts_to_actual_vram_budget: byte sum overflow"))?;
+        }
+        total_experts = total_experts
+            .checked_add(blobs.len())
+            .ok_or_else(|| anyhow!("fit_hot_experts_to_actual_vram_budget: expert count overflow"))?;
+    }
+
+    let n_layers = layer_ranked_blobs.len();
+    let mut counts = vec![0usize; n_layers];
+    let mut hot_bytes = 0u64;
+    loop {
+        let mut best: Option<(usize, usize, u64)> = None; // (count, layer, blob)
+        for (l, blobs) in layer_ranked_blobs.iter().enumerate() {
+            let c = counts[l];
+            if c >= blobs.len() || max_hot_per_layer.map_or(false, |cap| c >= cap) {
+                continue;
+            }
+            let b = blobs[c];
+            let Some(candidate_total) = hot_bytes.checked_add(b) else {
+                continue;
+            };
+            if candidate_total > avail_expert_vram_bytes {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((bc, _, bb)) => c < bc || (c == bc && b < bb),
+            };
+            if better {
+                best = Some((c, l, b));
+            }
+        }
+        let Some((_, l, b)) = best else {
+            break;
+        };
+        counts[l] += 1;
+        hot_bytes += b;
+    }
+
+    let hot_experts_total: usize = counts.iter().sum();
+    let cold_experts_total = total_experts - hot_experts_total;
+    let cold_bytes = total_all_bytes - hot_bytes;
+    Ok(HotExpertFit {
+        hot_experts_per_layer: counts,
+        hot_experts_total,
+        hot_bytes,
+        cold_experts_total,
+        cold_bytes,
+        avail_expert_vram_bytes,
+        vram_free_after: avail_expert_vram_bytes.saturating_sub(hot_bytes),
+        feasible: hot_experts_total > 0,
+    })
+}
+
+fn ranked_layer_expert_blobs(
+    pack: &BasaltContainer,
+    geom: &DeepSeek41ModelGeometry,
+    profile: Option<&ExpertProfile>,
+) -> Result<Vec<Vec<u64>>> {
+    if let Some(p) = profile {
+        if p.n_layers != geom.n_layers || p.n_experts != geom.n_expert {
+            bail!(
+                "expert profile dims {}x{} != {}x{}",
+                p.n_layers,
+                p.n_experts,
+                geom.n_layers,
+                geom.n_expert
+            );
+        }
+    }
+    let mut out = Vec::with_capacity(geom.n_layers);
+    for l in 0..geom.n_layers {
+        let ranking: Vec<usize> = match profile {
+            Some(p) => p.ranking(l),
+            None => (0..geom.n_expert).collect(),
+        };
+        let mut blobs = Vec::with_capacity(geom.n_expert);
+        for e in ranking {
+            let d = pack
+                .expert_descriptor(l, e)
+                .ok_or_else(|| anyhow!("missing expert descriptor ({l}, {e})"))?;
+            blobs.push(d.blob_bytes);
+        }
+        out.push(blobs);
+    }
+    Ok(out)
+}
+
+fn probe_live_vram() -> Option<(u64, u64)> {
+    let device_id = barbatos_cuda_sys::active_device_id();
+    let mut free = 0u64;
+    let mut total = 0u64;
+    let rc = unsafe { ffi::barbatos_cuda_mem_info(device_id, &mut free, &mut total) };
+    if rc == 0 && total > 0 {
+        Some((free, total))
+    } else {
+        None
+    }
+}
+
+fn resolve_max_hot_per_layer(cfg: &Dsv41WeightsConfig, n_expert: usize) -> Option<usize> {
+    let cap = cfg.max_hot_per_layer.or_else(|| {
+        std::env::var("BARBATOS_DSV41_MAX_HOT_PER_LAYER")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+    });
+    cap.map(|c| c.min(n_expert))
+}
+
 fn build_tier_manager(
     pack: &BasaltContainer,
     geom: &DeepSeek41ModelGeometry,
     cfg: &Dsv41WeightsConfig,
     summary: &Dsv41ExpertPackSummary,
+    measured_fixed_vram_bytes: u64,
+    rings_budget_bytes: u64,
+    scratch_reserve_bytes: u64,
+    avail_expert_vram_bytes: u64,
+    effective_total_vram_bytes: u64,
 ) -> Result<TierManager> {
     let zipf = ZipfParams::new(geom.n_expert, cfg.zipf_exponent)
         .map_err(|e| anyhow!("invalid Zipf params: {e}"))?;
     let budget = TierBudget::rtx_pro_6000_multi_session(cfg.max_slots, cfg.context_len);
+    let ram_usable = budget.usable_ram_bytes();
+    let fixed_without_reserve = measured_fixed_vram_bytes
+        .saturating_add(rings_budget_bytes)
+        .saturating_add(scratch_reserve_bytes);
+    let fixed_with_reserve = fixed_without_reserve.saturating_add(cfg.vram_reserve_bytes);
 
     if !summary.hybrid {
-        let plan: ExpertPlacementPlan =
-            plan_expert_tier(&budget, summary.hot_quant, summary.hot_quant, zipf)
-                .map_err(|e| anyhow!("expert tier planning failed: {e}"))?;
+        let ranked_blobs = ranked_layer_expert_blobs(pack, geom, cfg.profile.as_ref())?;
+        let cap = resolve_max_hot_per_layer(cfg, geom.n_expert);
+        let fit = fit_hot_experts_to_actual_vram_budget(
+            &ranked_blobs,
+            avail_expert_vram_bytes,
+            cap,
+        )?;
+        if !fit.feasible {
+            bail!(
+                "DeepSeek-V4.1 VRAM budget: no room for hot experts after fixed {:.2} GiB, \
+                 rings {:.2} GiB, scratch {:.2} GiB, reserve {:.2} GiB (available expert VRAM {:.2} GiB)",
+                measured_fixed_vram_bytes as f64 / GIB,
+                rings_budget_bytes as f64 / GIB,
+                scratch_reserve_bytes as f64 / GIB,
+                cfg.vram_reserve_bytes as f64 / GIB,
+                avail_expert_vram_bytes as f64 / GIB
+            );
+        }
+        let expected: f64 = fit
+            .hot_experts_per_layer
+            .iter()
+            .map(|&h| expected_hit_rate(h, geom.n_expert, cfg.zipf_exponent))
+            .sum::<f64>()
+            / geom.n_layers as f64;
+        let cold_ram_bytes = fit.cold_bytes.min(ram_usable);
+        let mut notes = vec![
+            format!(
+                "measured fixed VRAM {:.2} GiB (dense+KV+descriptors) + rings {:.2} GiB + \
+                 scratch {:.2} GiB + reserve {:.2} GiB; expert budget {:.2} GiB",
+                measured_fixed_vram_bytes as f64 / GIB,
+                rings_budget_bytes as f64 / GIB,
+                scratch_reserve_bytes as f64 / GIB,
+                cfg.vram_reserve_bytes as f64 / GIB,
+                avail_expert_vram_bytes as f64 / GIB
+            ),
+            format!(
+                "actual per-layer blob sizing: {} hot experts (avg {:.2}/layer), hot bytes {:.2} GiB; \
+                 {} cold experts, cold bytes {:.2} GiB",
+                fit.hot_experts_total,
+                fit.hot_experts_total as f64 / geom.n_layers as f64,
+                fit.hot_bytes as f64 / GIB,
+                fit.cold_experts_total,
+                fit.cold_bytes as f64 / GIB
+            ),
+        ];
+        if let Some(c) = cap {
+            notes.push(format!("hot experts per layer capped at {c}"));
+        }
+        let plan = ExpertPlacementPlan {
+            hot_quant: summary.hot_quant,
+            cold_quant: summary.cold_quant,
+            hot_experts_per_layer: fit.hot_experts_per_layer,
+            hot_experts_total: fit.hot_experts_total,
+            hot_bytes: fit.hot_bytes,
+            cold_experts_total: fit.cold_experts_total,
+            cold_bytes: fit.cold_bytes,
+            cold_ram_bytes,
+            cold_ssd_bytes: fit.cold_bytes - cold_ram_bytes,
+            kv_bytes_total: budget.kv_bytes_total(),
+            vram_fixed_bytes: fixed_with_reserve,
+            vram_free_after: fit.vram_free_after,
+            ram_free_after: ram_usable - cold_ram_bytes,
+            expected_hit_rate: expected,
+            feasible: true,
+            notes,
+        };
         TierManager::new(
             plan,
             cfg.profile.as_ref(),
@@ -2488,8 +2738,6 @@ fn build_tier_manager(
             .hybrid_hot_masks
             .as_ref()
             .ok_or_else(|| anyhow!("hybrid expert summary is missing hot masks"))?;
-        let mut plan = plan_expert_tier(&budget, summary.hot_quant, summary.cold_quant, zipf)
-            .map_err(|e| anyhow!("expert tier planning failed: {e}"))?;
         let mut hot_counts = Vec::with_capacity(geom.n_layers);
         let mut hot_bytes = 0u64;
         let mut cold_bytes = 0u64;
@@ -2512,28 +2760,46 @@ fn build_tier_manager(
             }
             hot_counts.push(hc);
         }
+        if hot_bytes > avail_expert_vram_bytes {
+            bail!(
+                "hybrid v8 pack hot set needs {:.2} GiB but only {:.2} GiB of expert VRAM fits \
+                 after measured fixed {:.2} GiB, rings {:.2} GiB, scratch {:.2} GiB and reserve {:.2} GiB",
+                hot_bytes as f64 / GIB,
+                avail_expert_vram_bytes as f64 / GIB,
+                measured_fixed_vram_bytes as f64 / GIB,
+                rings_budget_bytes as f64 / GIB,
+                scratch_reserve_bytes as f64 / GIB,
+                cfg.vram_reserve_bytes as f64 / GIB
+            );
+        }
         let hot_total: usize = hot_counts.iter().sum();
         let cold_total = geom.n_layers * geom.n_expert - hot_total;
-        let ram_usable = budget.usable_ram_bytes();
-        let fixed = budget.fixed_vram_bytes();
-        plan.hot_experts_per_layer = hot_counts;
-        plan.hot_experts_total = hot_total;
-        plan.hot_bytes = hot_bytes;
-        plan.cold_experts_total = cold_total;
-        plan.cold_bytes = cold_bytes;
-        plan.cold_ram_bytes = cold_bytes.min(ram_usable);
-        plan.cold_ssd_bytes = cold_bytes - plan.cold_ram_bytes;
-        plan.ram_free_after = ram_usable - plan.cold_ram_bytes;
-        plan.kv_bytes_total = budget.kv_bytes_total();
-        plan.vram_fixed_bytes = fixed;
-        plan.vram_free_after = budget.vram_bytes.saturating_sub(fixed.saturating_add(hot_bytes));
-        plan.feasible = hot_total > 0;
-        plan.notes.push(format!(
-            "hybrid v8: honoring pack per-expert hot set ({hot_total} hot, {cold_total} cold); \
-             exact hot bytes {:.2} GiB, cold bytes {:.2} GiB",
-            hot_bytes as f64 / GIB,
-            cold_bytes as f64 / GIB
-        ));
+        let cold_ram_bytes = cold_bytes.min(ram_usable);
+        let vram_free_after = effective_total_vram_bytes
+            .saturating_sub(fixed_with_reserve.saturating_add(hot_bytes));
+        let plan = ExpertPlacementPlan {
+            hot_quant: summary.hot_quant,
+            cold_quant: summary.cold_quant,
+            hot_experts_per_layer: hot_counts,
+            hot_experts_total: hot_total,
+            hot_bytes,
+            cold_experts_total: cold_total,
+            cold_bytes,
+            cold_ram_bytes,
+            cold_ssd_bytes: cold_bytes - cold_ram_bytes,
+            kv_bytes_total: budget.kv_bytes_total(),
+            vram_fixed_bytes: fixed_with_reserve,
+            vram_free_after,
+            ram_free_after: ram_usable - cold_ram_bytes,
+            expected_hit_rate: 0.0,
+            feasible: hot_total > 0,
+            notes: vec![format!(
+                "hybrid v8: honoring pack per-expert hot set ({hot_total} hot, {cold_total} cold); \
+                 exact hot bytes {:.2} GiB, cold bytes {:.2} GiB",
+                hot_bytes as f64 / GIB,
+                cold_bytes as f64 / GIB
+            )],
+        };
 
         // Encode the pack's hot membership as a profile so HotExpertSet keeps
         // exactly the experts the pack stored at the higher precision.
@@ -2609,9 +2875,16 @@ impl Dsv41Weights {
                 geom.n_ff_exp
             );
         }
-        let cfg = cfg.resolve(&geom)?;
+        let mut cfg = cfg.resolve(&geom)?;
+        if cfg.vram_reserve_bytes == DSV41_DEFAULT_VRAM_RESERVE_BYTES {
+            if let Ok(v) = std::env::var("BARBATOS_DSV41_VRAM_RESERVE_MIB") {
+                if let Ok(n) = v.trim().parse::<u64>() {
+                    cfg.vram_reserve_bytes = n.saturating_mul(MIB_BYTES);
+                }
+            }
+        }
 
-        // ---- Expert placement plan (uniform IQ1_M/IQ2_XXS or v8 hybrid) ----
+        // ---- Expert pack summary (placement planned AFTER measured VRAM) ----
         let hybrid = detect_hybrid_pack(&pack, &geom)?;
         let hybrid_masks = if hybrid {
             read_hybrid_masks_from_pack(&pack, &geom)?
@@ -2619,9 +2892,8 @@ impl Dsv41Weights {
             None
         };
         let summary = summarize_expert_pack(&pack, &geom, hybrid_masks.as_deref())?;
-        let tier = build_tier_manager(&pack, &geom, &cfg, &summary)?;
 
-        // ---- Global tensors ----
+        // ---- Global dense tensors ----
         let mut dense_vram_bytes = 0usize;
         let (output_head, b) = upload_dense_q8_0_soa(
             &pack,
@@ -2653,36 +2925,13 @@ impl Dsv41Weights {
         )?;
         dense_vram_bytes += b;
 
-        // ---- Per-layer dense upload, expert slabs, staging rings ----
+        // ---- Per-layer dense upload (experts attached once VRAM is measured) ----
         let mut layers = Vec::with_capacity(geom.n_layers);
-        let mut experts_vram_bytes = 0u64;
-        let mut experts_ram_bytes = 0u64;
-        let mut staging_ring_bytes = 0u64;
-        let mut descs_dev_bytes = 0usize;
         for l in 0..geom.n_layers {
             let names = Dsv41LayerTensorNames::for_layer(&geom, l)?;
-            let (mut lw, layer_dense_bytes) = upload_layer_dense(&pack, &geom, l, &names, stream)
+            let (lw, layer_dense_bytes) = upload_layer_dense(&pack, &geom, l, &names, stream)
                 .with_context(|| format!("loading dense weights for layer {l}"))?;
             dense_vram_bytes += layer_dense_bytes;
-
-            let hot_mask: Vec<bool> = (0..geom.n_expert)
-                .map(|e| tier.hot.is_hot(l, e))
-                .collect();
-            let (vram_b, ram_b) =
-                attach_layer_experts(&pack, &geom, &mut lw, &hot_mask, cfg.ring_bytes_per_layer, stream)
-                    .with_context(|| format!("loading routed experts for layer {l}"))?;
-            experts_vram_bytes = experts_vram_bytes
-                .checked_add(vram_b)
-                .ok_or_else(|| anyhow!("total expert VRAM bytes overflow"))?;
-            experts_ram_bytes = experts_ram_bytes
-                .checked_add(ram_b)
-                .ok_or_else(|| anyhow!("total expert RAM bytes overflow"))?;
-            descs_dev_bytes += lw.descs_dev.bytes();
-            if lw.staging.is_some() {
-                staging_ring_bytes = staging_ring_bytes
-                    .checked_add(cfg.ring_bytes_per_layer)
-                    .ok_or_else(|| anyhow!("staging ring byte total overflow"))?;
-            }
             layers.push(lw);
         }
 
@@ -2699,6 +2948,89 @@ impl Dsv41Weights {
             + 2 * kv_layout.kv_ptr_table_len
             + 2 * kv_layout.state_ptr_table_len)
             * size_of::<u64>();
+
+        // ---- Measure exact fixed VRAM before placing experts ----
+        let descs_dev_bytes = geom
+            .n_layers
+            .checked_mul(geom.n_expert)
+            .and_then(|n| n.checked_mul(size_of::<ffi::Dsv41ExpertDesc>()))
+            .ok_or_else(|| anyhow!("expert descriptor VRAM byte count overflow"))?;
+        let measured_fixed_vram_bytes = (dense_vram_bytes as u64)
+            .saturating_add(kv_bytes)
+            .saturating_add(kv_ptr_table_bytes as u64)
+            .saturating_add(descs_dev_bytes as u64);
+        let rings_budget_bytes = (geom.n_layers as u64)
+            .saturating_mul(cfg.ring_bytes_per_layer);
+        let nominal_total = TierBudget::rtx_pro_6000_multi_session(
+            cfg.max_slots,
+            cfg.context_len,
+        )
+        .vram_bytes;
+        let live_vram = probe_live_vram();
+        let (effective_total_vram_bytes, avail_expert_vram_bytes) = match live_vram {
+            Some((free_now, _total_now)) => {
+                let avail_live = free_now
+                    .saturating_sub(rings_budget_bytes)
+                    .saturating_sub(DSV41_SCRATCH_RESERVE_BYTES)
+                    .saturating_sub(cfg.vram_reserve_bytes);
+                let avail_budget = nominal_total
+                    .saturating_sub(measured_fixed_vram_bytes)
+                    .saturating_sub(rings_budget_bytes)
+                    .saturating_sub(DSV41_SCRATCH_RESERVE_BYTES)
+                    .saturating_sub(cfg.vram_reserve_bytes);
+                let effective = measured_fixed_vram_bytes
+                    .saturating_add(free_now)
+                    .min(nominal_total);
+                (effective, avail_live.min(avail_budget))
+            }
+            None => {
+                let avail_budget = nominal_total
+                    .saturating_sub(measured_fixed_vram_bytes)
+                    .saturating_sub(rings_budget_bytes)
+                    .saturating_sub(DSV41_SCRATCH_RESERVE_BYTES)
+                    .saturating_sub(cfg.vram_reserve_bytes);
+                (nominal_total, avail_budget)
+            }
+        };
+
+        // ---- Expert placement against measured VRAM + actual blob sizes ----
+        let tier = build_tier_manager(
+            &pack,
+            &geom,
+            &cfg,
+            &summary,
+            measured_fixed_vram_bytes,
+            rings_budget_bytes,
+            DSV41_SCRATCH_RESERVE_BYTES,
+            avail_expert_vram_bytes,
+            effective_total_vram_bytes,
+        )?;
+
+        // ---- Per-layer expert slabs + staging rings ----
+        let mut experts_vram_bytes = 0u64;
+        let mut experts_ram_bytes = 0u64;
+        let mut staging_ring_bytes = 0u64;
+        let mut actual_descs_dev_bytes = 0usize;
+        for (l, lw) in layers.iter_mut().enumerate() {
+            let hot_mask: Vec<bool> = (0..geom.n_expert)
+                .map(|e| tier.hot.is_hot(l, e))
+                .collect();
+            let (vram_b, ram_b) =
+                attach_layer_experts(&pack, &geom, lw, &hot_mask, cfg.ring_bytes_per_layer, stream)
+                    .with_context(|| format!("loading routed experts for layer {l}"))?;
+            experts_vram_bytes = experts_vram_bytes
+                .checked_add(vram_b)
+                .ok_or_else(|| anyhow!("total expert VRAM bytes overflow"))?;
+            experts_ram_bytes = experts_ram_bytes
+                .checked_add(ram_b)
+                .ok_or_else(|| anyhow!("total expert RAM bytes overflow"))?;
+            actual_descs_dev_bytes += lw.descs_dev.bytes();
+            if lw.staging.is_some() {
+                staging_ring_bytes = staging_ring_bytes
+                    .checked_add(cfg.ring_bytes_per_layer)
+                    .ok_or_else(|| anyhow!("staging ring byte total overflow"))?;
+            }
+        }
 
         // ---- Engram prefetcher on the pack's O_DIRECT Engram section ----
         let engram = match pack.engram_table() {
@@ -2718,8 +3050,30 @@ impl Dsv41Weights {
             .saturating_add(usize::try_from(experts_vram_bytes).unwrap_or(usize::MAX))
             .saturating_add(usize::try_from(kv_bytes).unwrap_or(usize::MAX))
             .saturating_add(usize::try_from(staging_ring_bytes).unwrap_or(usize::MAX))
-            .saturating_add(descs_dev_bytes)
+            .saturating_add(actual_descs_dev_bytes)
             .saturating_add(kv_ptr_table_bytes);
+
+        let live_probe = match live_vram {
+            Some((free_now, total_now)) => format!(
+                "free={:.2}GiB,total={:.2}GiB",
+                free_now as f64 / GIB,
+                total_now as f64 / GIB
+            ),
+            None => "unavailable".to_string(),
+        };
+        tracing::info!(
+            "Dsv41Weights loaded: dense_gib={:.3} kv_gib={:.3} rings_gib={:.3} hot_experts_gib={:.3} cold_ram_gib={:.3} total_vram_gib={:.3} hot_experts={} hot_per_layer_avg={:.2} vram_reserve_gib={:.3} live_probe={}",
+            dense_vram_bytes as f64 / GIB,
+            kv_bytes as f64 / GIB,
+            staging_ring_bytes as f64 / GIB,
+            experts_vram_bytes as f64 / GIB,
+            experts_ram_bytes as f64 / GIB,
+            total_vram_bytes as f64 / GIB,
+            tier.plan.hot_experts_total,
+            tier.plan.hot_experts_total as f64 / geom.n_layers as f64,
+            cfg.vram_reserve_bytes as f64 / GIB,
+            live_probe
+        );
 
         Ok(Self {
             pack,
@@ -3384,7 +3738,19 @@ mod tests {
         assert_eq!(c.context_len, 131_072);
         assert_eq!(c.max_slots, 16);
         assert_eq!(c.ring_bytes_per_layer, 64 * MIB);
+        assert_eq!(c.vram_reserve_bytes, DSV41_DEFAULT_VRAM_RESERVE_BYTES);
+        assert_eq!(c.max_hot_per_layer, None);
         assert_eq!(c.kv_format, Dsv41KvFormat::Fp8);
+
+        let tuned = Dsv41WeightsConfig::default()
+            .with_ring_bytes(32 * MIB)
+            .with_vram_reserve_bytes(2 * 1024 * MIB)
+            .with_max_hot_per_layer(Some(260))
+            .resolve(&geom)
+            .unwrap();
+        assert_eq!(tuned.ring_bytes_per_layer, 32 * MIB);
+        assert_eq!(tuned.vram_reserve_bytes, 2 * 1024 * MIB);
+        assert_eq!(tuned.max_hot_per_layer, Some(260));
 
         let c256 = Dsv41WeightsConfig::for_context(262_144)
             .resolve(&geom)
@@ -3594,5 +3960,133 @@ mod tests {
         }
         assert!(f32_to_q8_0_soa(&vals, rows, 48).is_err());
         assert!(f32_to_q8_0_soa(&vals[..vals.len() - 1], rows, cols).is_err());
+    }
+
+    #[test]
+    fn hot_fit_proves_zero_oom_on_real_11_81_gib_dense_iq1m_profile() {
+        let total = (95.59 * GIB) as u64;
+        let dense = (11.81 * GIB) as u64;
+        let kv = 16 * 132_925_960u64;
+        let rings = 40 * 64 * MIB;
+        let scratch = DSV41_SCRATCH_RESERVE_BYTES;
+        let reserve = DSV41_DEFAULT_VRAM_RESERVE_BYTES;
+        let avail = total - dense - kv - rings - scratch - reserve;
+        // Mixed IQ1_M-pack average from the audit: 7,458,048 B/expert.
+        let blob = 7_458_048u64;
+        let layers = vec![vec![blob; N_EXPERTS]; N_LAYERS];
+        let fit = fit_hot_experts_to_actual_vram_budget(&layers, avail, None).unwrap();
+        assert!(fit.feasible);
+        assert_eq!(
+            fit.hot_experts_total,
+            fit.hot_experts_per_layer.iter().sum::<usize>()
+        );
+        assert!(fit.hot_bytes <= avail);
+        assert!(avail - fit.hot_bytes < blob);
+        let min = *fit.hot_experts_per_layer.iter().min().unwrap();
+        let max = *fit.hot_experts_per_layer.iter().max().unwrap();
+        assert!(max - min <= 1);
+        assert!(
+            min >= 255 && max <= 275,
+            "IQ1_M hot/layer {min}..{max} outside 255..=275"
+        );
+        let cold_gib = fit.cold_bytes as f64 / GIB;
+        assert!(
+            cold_gib > 30.0 && cold_gib < 34.5,
+            "cold pinned RAM {cold_gib:.2} GiB outside 30..=34.5"
+        );
+        let allocated = dense + kv + rings + scratch + fit.hot_bytes;
+        assert!(
+            allocated <= total - reserve,
+            "allocated {allocated} B > total-reserve {} B",
+            total - reserve
+        );
+        assert!((allocated as f64 / GIB) < 95.59);
+        // The old 330 hot/layer plan would have needed ~108 GiB and OOMed.
+        let legacy = dense + kv + rings + 40 * 330 * 7_741_440;
+        assert!(legacy as f64 / GIB > 100.0);
+    }
+
+    #[test]
+    fn hot_fit_uses_actual_mixed_per_layer_blob_sizes() {
+        let blob_for = |type_id: i32| -> u64 {
+            match type_id {
+                19 => 6_912_000,  // IQ1_S
+                29 => 7_741_440,  // IQ1_M
+                16 => 9_123_840,  // IQ2_XXS
+                22 => 11_335_680, // IQ2_S
+                other => panic!("unexpected type {other}"),
+            }
+        };
+        let mut layers = Vec::with_capacity(N_LAYERS);
+        for l in 0..N_LAYERS {
+            let mut blobs = Vec::with_capacity(N_EXPERTS);
+            for e in 0..N_EXPERTS {
+                let ty = match l {
+                    0..=16 => 19,
+                    17..=18 => if e % 4 == 0 { 22 } else { 19 },
+                    19..=25 => if e % 2 == 0 { 16 } else { 19 },
+                    26..=27 => if e % 2 == 0 { 29 } else { 19 },
+                    28..=34 => if e % 2 == 0 { 16 } else { 29 },
+                    35..=37 => if e % 2 == 0 { 29 } else { 19 },
+                    _ => if e % 3 == 0 { 22 } else { 16 },
+                };
+                blobs.push(blob_for(ty));
+            }
+            layers.push(blobs);
+        }
+        let total = (95.59 * GIB) as u64;
+        let dense = (11.81 * GIB) as u64;
+        let kv = 16 * 132_925_960u64;
+        let rings = 40 * 64 * MIB;
+        let scratch = DSV41_SCRATCH_RESERVE_BYTES;
+        let reserve = DSV41_DEFAULT_VRAM_RESERVE_BYTES;
+        let avail = total - dense - kv - rings - scratch - reserve;
+        let fit = fit_hot_experts_to_actual_vram_budget(&layers, avail, None).unwrap();
+        assert!(fit.feasible);
+        assert!(fit.hot_bytes <= avail);
+        let recomputed: u64 = layers
+            .iter()
+            .zip(fit.hot_experts_per_layer.iter())
+            .map(|(blobs, &count)| blobs[..count].iter().sum::<u64>())
+            .sum();
+        assert_eq!(fit.hot_bytes, recomputed);
+        let min = *fit.hot_experts_per_layer.iter().min().unwrap();
+        let max = *fit.hot_experts_per_layer.iter().max().unwrap();
+        assert!(min < max, "mixed blob sizes must change per-layer hot counts");
+        let allocated = dense + kv + rings + scratch + fit.hot_bytes;
+        assert!(allocated <= total - reserve);
+        // Cold tier must fit the 62 GiB host with its 12 GiB reserve.
+        let ram_usable = TierBudget::rtx_pro_6000_multi_session(16, 131_072).usable_ram_bytes();
+        assert!(fit.cold_bytes <= ram_usable);
+    }
+
+    #[test]
+    fn hot_fit_respects_cap_budget_and_rejects_bad_inputs() {
+        let layers = vec![vec![10_000_000u64; 4], vec![1_000_000u64; 4]];
+        let fit =
+            fit_hot_experts_to_actual_vram_budget(&layers, 12_000_000, Some(2)).unwrap();
+        assert_eq!(fit.hot_experts_per_layer, vec![1, 2]);
+        assert_eq!(fit.hot_experts_total, 3);
+        assert_eq!(fit.hot_bytes, 12_000_000);
+        assert_eq!(fit.vram_free_after, 0);
+        assert_eq!(fit.cold_experts_total, 5);
+        assert_eq!(fit.cold_bytes, 44_000_000 - 12_000_000);
+
+        // Per-layer cap applies even when budget is unlimited.
+        let capped =
+            fit_hot_experts_to_actual_vram_budget(&layers, u64::MAX, Some(1)).unwrap();
+        assert_eq!(capped.hot_experts_per_layer, vec![1, 1]);
+        assert_eq!(capped.hot_experts_total, 2);
+
+        // Zero budget is feasible=false rather than an overflow/panic.
+        let empty = fit_hot_experts_to_actual_vram_budget(&layers, 0, None).unwrap();
+        assert!(!empty.feasible);
+        assert_eq!(empty.hot_experts_total, 0);
+        assert_eq!(empty.hot_bytes, 0);
+        assert_eq!(empty.cold_bytes, 44_000_000);
+
+        assert!(fit_hot_experts_to_actual_vram_budget(&[], 1, None).is_err());
+        assert!(fit_hot_experts_to_actual_vram_budget(&[vec![]], 1, None).is_err());
+        assert!(fit_hot_experts_to_actual_vram_budget(&[vec![0u64]], 1, None).is_err());
     }
 }

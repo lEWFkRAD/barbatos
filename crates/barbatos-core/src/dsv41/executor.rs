@@ -104,6 +104,10 @@ pub struct Dsv41ExecutorConfig {
     pub profile_path: Option<PathBuf>,
     /// Flush cadence in completed steps (`0` = never periodic; shutdown only).
     pub profile_flush_interval_steps: u64,
+    /// Allow cross-slot prefix hits to skip prefill. Disabled by default until
+    /// per-slot GPU KV / SWA / indexer / compressor-state copy is implemented:
+    /// a new slot's GPU buffers do not contain the reused prefix yet.
+    pub allow_cross_slot_prefix_reuse: bool,
 }
 
 impl Default for Dsv41ExecutorConfig {
@@ -116,6 +120,7 @@ impl Default for Dsv41ExecutorConfig {
             stop_token_ids: Vec::new(),
             profile_path: None,
             profile_flush_interval_steps: 512,
+            allow_cross_slot_prefix_reuse: false,
         }
     }
 }
@@ -553,6 +558,60 @@ pub enum Dsv41StopReason {
     ContextFull,
 }
 
+/// Resolve the prefill start position for a newly admitted slot.
+///
+/// With cross-slot prefix reuse disabled (the default until per-slot GPU KV and
+/// compressor-state copy exists), the slot always cold-prefills from position 0
+/// with fresh Engram state and zeroed compressor state. The returned bool is
+/// `true` when the caller must force a cold restart. With reuse enabled, a
+/// full-prompt prefix hit recomputes its last chunk so logits are produced.
+pub fn admit_prefix_start_pos(
+    tokens_len: usize,
+    slot_pos: usize,
+    prefix_chunk_tokens: usize,
+    allow_cross_slot_prefix_reuse: bool,
+) -> (usize, bool) {
+    if !allow_cross_slot_prefix_reuse {
+        return (0, true);
+    }
+    let ct = prefix_chunk_tokens.max(1);
+    let start = if slot_pos == tokens_len && slot_pos > 0 {
+        slot_pos.saturating_sub(ct)
+    } else {
+        slot_pos
+    };
+    (start, false)
+}
+
+/// Validate batch row slot and position bounds before dispatching kernels.
+pub fn validate_step_batch_bounds(
+    rows: &[Dsv41BatchRow],
+    max_slots: usize,
+    max_ctx: usize,
+) -> Result<(), String> {
+    for (i, row) in rows.iter().enumerate() {
+        if row.slot_id >= max_slots {
+            return Err(format!(
+                "batch row {i}: slot_id {} out of range (max_slots {max_slots})",
+                row.slot_id
+            ));
+        }
+        if row.position < 0 {
+            return Err(format!(
+                "batch row {i}: negative position {} for slot {}",
+                row.position, row.slot_id
+            ));
+        }
+        if row.position as usize >= max_ctx {
+            return Err(format!(
+                "batch row {i}: position {} >= max_ctx {max_ctx} for slot {}",
+                row.position, row.slot_id
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Check whether `token` is a configured stop token.
 pub fn stop_reason_for(token: i32, cfg: &Dsv41ExecutorConfig) -> Option<Dsv41StopReason> {
     if cfg.eos_token_ids.contains(&token) {
@@ -691,33 +750,38 @@ impl Dsv41Executor {
             .pool
             .admit(tokens, priority)
             .map_err(|e| anyhow::anyhow!("SlotPool::admit: {e}"))?;
-        let ct = self.pool.config().prefix_chunk_tokens.max(1);
         let slot_pos = self
             .pool
             .slot(slot_id)
             .ok_or_else(|| anyhow::anyhow!("slot {slot_id} missing after admit"))?
             .pos;
-        // A full-prompt prefix hit leaves no suffix to prefill and therefore no
-        // logits row. Recompute the last chunk (safe: prefix chunks are aligned
-        // to `prefix_chunk_tokens`, which is a multiple of every ratio) so the
-        // last token produces logits again.
-        let mut start_pos = if slot_pos == tokens.len() && slot_pos > 0 {
-            slot_pos.saturating_sub(ct)
+        let (mut start_pos, forced_cold_restart) = admit_prefix_start_pos(
+            tokens.len(),
+            slot_pos,
+            self.pool.config().prefix_chunk_tokens,
+            self.config.allow_cross_slot_prefix_reuse,
+        );
+        let mut cold_restart = forced_cold_restart;
+        let state = if forced_cold_restart {
+            // Cross-slot prefix reuse is disabled: the newly assigned slot's
+            // GPU KV/SWA/indexer/compressor buffers do not contain the prefix,
+            // so always cold-prefill from position 0 with clean state.
+            self.zero_slot_compressor_state(slot_id)?;
+            self.prefix_snapshots.retain(|_, s| s.prefix_len <= 0);
+            SlotEngramState::new()
         } else {
-            slot_pos
-        };
-        let mut cold_restart = false;
-        let state = match resolve_engram_prefix(&self.prefix_snapshots, tokens, start_pos) {
-            Dsv41PrefixResolution::Snapshot(st) | Dsv41PrefixResolution::Derived(st) => st,
-            Dsv41PrefixResolution::ColdRestart => {
-                cold_restart = true;
-                start_pos = 0;
-                // Stale compressor partial-group state must not leak into a
-                // cold prefill; zero the slot's 4 compressor states.
-                self.zero_slot_compressor_state(slot_id)?;
-                self.prefix_snapshots
-                    .retain(|_, s| s.prefix_len <= start_pos);
-                SlotEngramState::new()
+            match resolve_engram_prefix(&self.prefix_snapshots, tokens, start_pos) {
+                Dsv41PrefixResolution::Snapshot(st) | Dsv41PrefixResolution::Derived(st) => st,
+                Dsv41PrefixResolution::ColdRestart => {
+                    cold_restart = true;
+                    start_pos = 0;
+                    // Stale compressor partial-group state must not leak into a
+                    // cold prefill; zero the slot's 4 compressor states.
+                    self.zero_slot_compressor_state(slot_id)?;
+                    self.prefix_snapshots
+                        .retain(|_, s| s.prefix_len <= start_pos);
+                    SlotEngramState::new()
+                }
             }
         };
         let rt = self
@@ -788,6 +852,12 @@ impl Dsv41Executor {
                 ..Default::default()
             });
         }
+        validate_step_batch_bounds(
+            &plan.rows,
+            self.weights.kv_pool.max_slots,
+            self.weights.kv_pool.max_ctx,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
         let rows = plan.rows.len();
         let n_seg = plan.segments.len();
         let slot_ids: Vec<i32> = plan.rows.iter().map(|r| r.slot_id as i32).collect();
@@ -1427,5 +1497,45 @@ mod tests {
         assert!(profile_flush_due(4, 4, true));
         assert!(!profile_flush_due(5, 4, true));
         assert!(!profile_flush_due(4, 0, true));
+    }
+
+    #[test]
+    fn cross_slot_prefix_reuse_disabled_by_default_and_opt_in_restores_skip() {
+        let cfg = Dsv41ExecutorConfig::default();
+        assert!(!cfg.allow_cross_slot_prefix_reuse);
+
+        // Default mode: even a full prefix hit cold-prefills from position 0
+        // and forces fresh compressor state.
+        assert_eq!(admit_prefix_start_pos(1024, 512, 512, false), (0, true));
+        assert_eq!(admit_prefix_start_pos(1024, 1024, 512, false), (0, true));
+        assert_eq!(admit_prefix_start_pos(1024, 0, 512, false), (0, true));
+
+        // Opt-in mode keeps the legacy snapshot/reuse verification path.
+        assert_eq!(admit_prefix_start_pos(1024, 512, 512, true), (512, false));
+        assert_eq!(admit_prefix_start_pos(1024, 1024, 512, true), (512, false));
+        assert_eq!(admit_prefix_start_pos(1024, 0, 512, true), (0, false));
+    }
+
+    #[test]
+    fn batch_bounds_validation_rejects_bad_slots_and_positions() {
+        let ok = vec![
+            Dsv41BatchRow { slot_id: 0, token: 1, position: 0 },
+            Dsv41BatchRow { slot_id: 3, token: 2, position: 7 },
+        ];
+        assert!(validate_step_batch_bounds(&ok, 4, 128).is_ok());
+
+        let bad_slot = vec![Dsv41BatchRow { slot_id: 4, token: 1, position: 0 }];
+        let err = validate_step_batch_bounds(&bad_slot, 4, 128).unwrap_err();
+        assert!(err.contains("slot_id 4 out of range"));
+
+        let neg_pos = vec![Dsv41BatchRow { slot_id: 1, token: 1, position: -1 }];
+        assert!(validate_step_batch_bounds(&neg_pos, 4, 128)
+            .unwrap_err()
+            .contains("negative position"));
+
+        let past_ctx = vec![Dsv41BatchRow { slot_id: 1, token: 1, position: 128 }];
+        assert!(validate_step_batch_bounds(&past_ctx, 4, 128)
+            .unwrap_err()
+            .contains(">= max_ctx"));
     }
 }
