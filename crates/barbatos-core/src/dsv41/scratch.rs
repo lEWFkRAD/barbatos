@@ -264,6 +264,10 @@ pub struct Dsv41Scratch {
     pub engram_rows_raw: DeviceBuf,
     /// `[max_rows * 24, 256]` f32 decoded rows.
     pub engram_rows_f32: DeviceBuf,
+    /// Pre-quantized Q8_1 Engram input rows `[max_rows, 6144/32]`.
+    pub q8_engram: DeviceBuf,
+    /// Pre-quantized Q8_1 grouped attention intermediate `[max_rows, 8192/32]`.
+    pub q8_oa: DeviceBuf,
     /// `[max_rows, 5, n_embd]` f32 projected Engram key/value rows.
     pub engram_kv: DeviceBuf,
     pub engram_keep: DeviceBuf,
@@ -456,6 +460,8 @@ impl Dsv41Scratch {
 
             engram_rows_raw: DeviceBuf::alloc(r * engram_cols * DSV41_ENGRAM_ROW_BYTES)?,
             engram_rows_f32: DeviceBuf::alloc(r * engram_cols * DSV41_ENGRAM_ROW_VALUES * 4)?,
+            q8_engram: DeviceBuf::alloc(q8_1_bytes(r, engram_cols * DSV41_ENGRAM_ROW_VALUES))?,
+            q8_oa: DeviceBuf::alloc(q8_1_bytes(r, o_width))?,
             engram_kv: DeviceBuf::alloc(r * (geom.hc_mult + 1) * h * 4)?,
             engram_keep: DeviceBuf::alloc(r * 4)?,
             engram_keep_pinned: PinnedBuf::alloc(r * 4)?,

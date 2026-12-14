@@ -453,6 +453,49 @@ int32_t dsv41_attn_out_grouped_f32(
     void* stream
 );
 
+// Grouped output-A projection with Q8_0 SoA weights (o_groups = 8, NT = 16 token reuse):
+//   wo_a_q8_0_soa holds the [8*1024][4096] matrix in the shared Q8_0 SoA layout
+//   `[8*1024*4096] int8 codes` followed by `[8*1024*128] uint16 (f16) block scales`
+//   (same layout as f32_to_q8_0_soa and dense_gemv.cu). Each warp owns one output row and
+//   reuses every int8 weight load across up to 16 rows of attn; attn is quantized on the fly
+//   per 32-element block (d = amax / 127, round-to-nearest, clamp +-127).
+// attn: [n_rows][8*4096] fp32; oa: [n_rows][8*1024] fp32.
+int32_t dsv41_attn_out_grouped_a_q8_0_soa_f32(
+    const float* attn,
+    const void* wo_a_q8_0_soa,
+    float* oa,
+    int32_t n_rows,
+    void* stream
+);
+
+// ---- 6. Dense elementwise / F32 GEMM helpers ---------------------------------------------------
+
+// Clamped SwiGLU (Basalt dense_ops.cu):
+//   gv = fminf(g, limit); uv = fminf(fmaxf(u, -limit), limit);
+//   out[i] = (gv / (1 + expf(-gv))) * uv;
+// gate, up, out are [n_elems] fp32 (out must not alias gate/up).
+int32_t dsv41_swiglu_clamped_f32(
+    const float* gate,
+    const float* up,
+    float* out,
+    int32_t n_elems,
+    float limit,
+    void* stream
+);
+
+// Exact fp32 GEMM: y[r][o] = sum_c w[o][c] * x[r][c].
+// w: [out_dim][in_dim] fp32; x: [n_rows][in_dim] fp32; y: [n_rows][out_dim] fp32.
+// Warp per output row, NT = 16 token reuse (single weight pass for n_rows <= 16).
+int32_t dsv41_gemm_f32_f32(
+    const float* w_f32,
+    const float* x_f32,
+    float* y_f32,
+    int32_t n_rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
+
 #ifdef __cplusplus
 }
 #endif

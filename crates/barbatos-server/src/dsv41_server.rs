@@ -56,7 +56,7 @@ pub struct Dsv41ServeConfig {
     pub enable_dspark: bool,
     /// VRAM headroom reserved for desktop / CUDA context (MiB).
     pub vram_reserve_mib: usize,
-    /// MoE execution mode (`"grouped_zerocopy"` default, or `"staged"`).
+    /// MoE execution mode (`"staged"` default, or `"grouped_zerocopy"`).
     pub moe_mode: String,
     /// Public model alias advertised on `/v1/models`.
     pub model_alias: String,
@@ -73,7 +73,7 @@ impl Default for Dsv41ServeConfig {
             ring_mib: 64,
             enable_dspark: false,
             vram_reserve_mib: 3072,
-            moe_mode: "grouped_zerocopy".to_string(),
+            moe_mode: "staged".to_string(),
             model_alias: "deepseek-v4.1-flash-1214".to_string(),
             kv_fp16: false,
         }
@@ -131,9 +131,9 @@ impl Dsv41ServeConfig {
                     Some(mode) => cfg.moe_mode = mode.to_string(),
                     None => {
                         tracing::warn!(
-                            "unknown BARBATOS_DSV41_MOE_MODE={trimmed:?}; using grouped_zerocopy"
+                            "unknown BARBATOS_DSV41_MOE_MODE={trimmed:?}; using staged"
                         );
-                        cfg.moe_mode = "grouped_zerocopy".to_string();
+                        cfg.moe_mode = "staged".to_string();
                     }
                 }
             }
@@ -723,9 +723,17 @@ fn run_live_dsv41_worker(
                 continue;
             };
             let mut hit_stop = false;
-            for &tok in &sout.generated_tokens {
+            for (i, &tok) in sout.generated_tokens.iter().enumerate() {
                 sess.completion_tokens += 1;
                 counters.total_decode_tokens.fetch_add(1, Ordering::Relaxed);
+                // Count sampled EOS for usage, but never decode it into a delta.
+                if tok == tokenizer.eos_token_id as i32
+                    || (i + 1 == sout.generated_tokens.len()
+                        && matches!(sout.stop_reason, Some(Dsv41StopReason::Eos)))
+                {
+                    hit_stop = true;
+                    break;
+                }
                 let piece = tokenizer.decode(&[tok as u32], false);
                 if !piece.is_empty() {
                     sess.generated_tail.push_str(&piece);
@@ -1536,7 +1544,7 @@ mod tests {
                 active_sessions: self.active.load(Ordering::Relaxed),
                 max_slots: 16,
                 max_ctx: 131_072,
-                moe_mode: "grouped_zerocopy".to_string(),
+                moe_mode: "staged".to_string(),
                 prompt_skip_steps: 7,
                 hot_vram_experts: 11_760,
                 cold_ram_experts: 3_600,
@@ -1789,9 +1797,9 @@ mod tests {
     }
 
     #[test]
-    fn moe_mode_defaults_to_grouped_zerocopy_and_accepts_staged() {
+    fn moe_mode_defaults_to_staged_and_accepts_grouped_zerocopy() {
         let cfg = Dsv41ServeConfig::default();
-        assert_eq!(cfg.moe_mode, "grouped_zerocopy");
+        assert_eq!(cfg.moe_mode, "staged");
         assert_eq!(cfg.vram_reserve_mib, 3072);
         assert_eq!(
             normalize_moe_mode("grouped_zerocopy"),
@@ -1822,7 +1830,7 @@ mod tests {
         let (status, payload) = strip_http_headers_and_unchunk(&raw);
         assert_eq!(status, 200);
         let v: Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(v["moe_mode"], "grouped_zerocopy");
+        assert_eq!(v["moe_mode"], "staged");
         assert_eq!(v["prompt_skip_steps"], 7);
         srv.abort();
     }

@@ -54,6 +54,13 @@ pub struct Dsv41StagingCtx {
     _private: [u8; 0],
 }
 
+/// Opaque shared Copy-Engine staging pool reused across sequentially executed layers.
+/// Slots are tagged `(layer_id, expert_id)` so the pool acts as a cross-layer LRU cache.
+#[repr(C)]
+pub struct Dsv41SharedRing {
+    _private: [u8; 0],
+}
+
 /// Opaque persistent device scratch for the Rung-1 zero-sync grouped MoE path.
 #[repr(C)]
 pub struct Dsv41GroupedWorkspace {
@@ -126,6 +133,32 @@ extern "C" {
         ring_bytes: u64,
     ) -> i32;
     pub fn dsv41_staging_destroy(ctx: *mut Dsv41StagingCtx) -> i32;
+    pub fn dsv41_shared_ring_create(
+        out_ring: *mut *mut Dsv41SharedRing,
+        ring_bytes: u64,
+    ) -> i32;
+    pub fn dsv41_shared_ring_destroy(ring: *mut Dsv41SharedRing) -> i32;
+    pub fn dsv41_shared_ring_bytes(ring: *const Dsv41SharedRing) -> u64;
+    pub fn dsv41_shared_ring_slot_bytes(ring: *const Dsv41SharedRing) -> u64;
+    pub fn dsv41_shared_ring_num_slots(ring: *const Dsv41SharedRing) -> i32;
+    pub fn dsv41_staging_create_shared(
+        out_ctx: *mut *mut Dsv41StagingCtx,
+        descs_host: *const Dsv41ExpertDesc,
+        n_expert: i32,
+        n_embd: i32,
+        n_ff: i32,
+        shared_ring: *mut Dsv41SharedRing,
+        layer_id: u32,
+    ) -> i32;
+    pub fn dsv41_staging_create_with_shared_ring(
+        out_ctx: *mut *mut Dsv41StagingCtx,
+        descs_host: *const Dsv41ExpertDesc,
+        n_expert: i32,
+        n_embd: i32,
+        n_ff: i32,
+        shared_ring: *mut Dsv41SharedRing,
+        layer_id: u32,
+    ) -> i32;
     pub fn dsv41_staging_slot_bytes(ctx: *const Dsv41StagingCtx) -> u64;
     pub fn dsv41_staging_num_slots(ctx: *const Dsv41StagingCtx) -> i32;
     pub fn dsv41_staging_stats(
@@ -444,6 +477,30 @@ extern "C" {
         oa: *mut f32,
         out: *mut f32,
         n_rows: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn dsv41_attn_out_grouped_a_q8_0_soa_f32(
+        attn: *const f32,
+        wo_a_q8_0_soa: *const c_void,
+        oa: *mut f32,
+        n_rows: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn dsv41_swiglu_clamped_f32(
+        gate: *const f32,
+        up: *const f32,
+        out: *mut f32,
+        n_elems: i32,
+        limit: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn dsv41_gemm_f32_f32(
+        w_f32: *const f32,
+        x_f32: *const f32,
+        y_f32: *mut f32,
+        n_rows: i32,
+        out_dim: i32,
+        in_dim: i32,
         stream: *mut c_void,
     ) -> i32;
 }

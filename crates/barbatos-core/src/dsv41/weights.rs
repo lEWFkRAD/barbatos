@@ -1118,6 +1118,82 @@ impl Drop for Dsv41StagingRing {
     }
 }
 
+/// Shared single Copy-Engine staging ring reused across all 40 layers (saves
+/// ~1.8 GiB VRAM over 40 per-layer rings and maintains a cross-layer LRU).
+pub struct Dsv41SharedRingHandle {
+    ptr: std::ptr::NonNull<ffi::Dsv41SharedRing>,
+    bytes: u64,
+}
+
+unsafe impl Send for Dsv41SharedRingHandle {}
+unsafe impl Sync for Dsv41SharedRingHandle {}
+
+impl Dsv41SharedRingHandle {
+    pub fn create(ring_bytes: u64) -> Result<Self> {
+        let mut raw: *mut ffi::Dsv41SharedRing = std::ptr::null_mut();
+        let rc = unsafe { ffi::dsv41_shared_ring_create(&mut raw, ring_bytes) };
+        if rc != 0 {
+            bail!("dsv41_shared_ring_create failed (ring_bytes={ring_bytes}): rc={rc}");
+        }
+        let ptr = std::ptr::NonNull::new(raw)
+            .ok_or_else(|| anyhow!("dsv41_shared_ring_create returned null"))?;
+        Ok(Self {
+            ptr,
+            bytes: ring_bytes,
+        })
+    }
+
+    pub fn raw(&self) -> *mut ffi::Dsv41SharedRing {
+        self.ptr.as_ptr()
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for Dsv41SharedRingHandle {
+    fn drop(&mut self) {
+        let _ = unsafe { ffi::dsv41_shared_ring_destroy(self.ptr.as_ptr()) };
+    }
+}
+
+impl Dsv41StagingRing {
+    pub fn create_shared(
+        descs: &[ffi::Dsv41ExpertDesc],
+        n_embd: i32,
+        n_ff: i32,
+        shared: &Dsv41SharedRingHandle,
+        layer_id: u32,
+    ) -> Result<Self> {
+        if descs.is_empty() {
+            bail!("dsv41_staging_create_shared: empty descriptor table");
+        }
+        let n_expert = i32::try_from(descs.len())
+            .map_err(|_| anyhow!("dsv41_staging_create_shared: n_expert overflow"))?;
+        let mut raw: *mut ffi::Dsv41StagingCtx = std::ptr::null_mut();
+        let rc = unsafe {
+            ffi::dsv41_staging_create_shared(
+                &mut raw,
+                descs.as_ptr(),
+                n_expert,
+                n_embd,
+                n_ff,
+                shared.raw(),
+                layer_id,
+            )
+        };
+        if rc != 0 {
+            bail!(
+                "dsv41_staging_create_shared failed (layer={layer_id}, n_expert={n_expert}): rc={rc}"
+            );
+        }
+        let ptr = std::ptr::NonNull::new(raw)
+            .ok_or_else(|| anyhow!("dsv41_staging_create_shared returned null"))?;
+        Ok(Self { ptr })
+    }
+}
+
 /// Pinned host memory allocated with `cudaHostAllocMapped` so Blackwell SMs can
 /// read cold Tier-1 experts directly over PCIe 5.0 via UVA without staging
 /// rings or per-layer host syncs.
@@ -2248,18 +2324,20 @@ fn upload_layer_dense(
     take(b);
     let (attn_sinks, b) = upload_dense_f32(pack, &names.attn_sinks, n_head, stream, "attn_sinks")?;
     take(b);
-    let (attn_output_a, b) = upload_dense_bf16(
+    let (attn_output_a, b) = upload_dense_q8_0_soa(
         pack,
         &names.attn_output_a,
-        o_lora * n_head * head_dim,
+        o_groups * o_lora,
+        (n_head * head_dim) / o_groups,
         stream,
         "attn_output_a",
     )?;
     take(b);
-    let (attn_output_b, b) = upload_dense_bf16(
+    let (attn_output_b, b) = upload_dense_q8_0_soa(
         pack,
         &names.attn_output_b,
-        h * o_groups * o_lora,
+        h,
+        o_groups * o_lora,
         stream,
         "attn_output_b",
     )?;
@@ -2357,10 +2435,11 @@ fn upload_layer_dense(
 
     let (engram_kv, engram_gate, engram_kv_type) = match (&names.engram_kv, &names.engram_gate) {
         (Some(kv_name), Some(gate_name)) => {
-            let (kv, b) = upload_dense_bf16(
+            let (kv, b) = upload_dense_q8_0_soa(
                 pack,
                 kv_name,
-                engram_cols * engram_head_dim * (hc_mult + 1) * h,
+                (hc_mult + 1) * h,
+                engram_cols * engram_head_dim,
                 stream,
                 "engram_kv",
             )?;
@@ -2368,7 +2447,7 @@ fn upload_layer_dense(
             let (gate, b) =
                 upload_dense_f32(pack, gate_name, hc_mult * h, stream, "engram_gate")?;
             take(b);
-            (Some(kv), Some(gate), 30)
+            (Some(kv), Some(gate), 8)
         }
         (None, None) => (None, None, 0),
         _ => bail!("layer {layer}: geometry declares inconsistent Engram tensor names"),
@@ -2385,7 +2464,7 @@ fn upload_layer_dense(
     take(b);
 
     let (ffn_gate_inp, b) =
-        upload_dense_q8_0_soa(pack, &names.ffn_gate_inp, n_expert, h, stream, "ffn_gate_inp")?;
+        upload_dense_f32(pack, &names.ffn_gate_inp, n_expert * h, stream, "ffn_gate_inp")?;
     take(b);
     let (exp_probs_b, b) = upload_dense_f32(pack, &names.exp_probs_b, n_expert, stream, "exp_probs_b")?;
     take(b);
@@ -2458,6 +2537,7 @@ fn attach_layer_experts(
     hot_mask: &[bool],
     ring_bytes: u64,
     zero_copy_grouped: bool,
+    shared_ring: Option<&Dsv41SharedRingHandle>,
     stream: &CudaStream,
 ) -> Result<(u64, u64)> {
     let layer = lw.layer;
@@ -2552,12 +2632,22 @@ fn attach_layer_experts(
     let descs_dev = upload_descriptors_dev(&descs_host, stream, layer)?;
 
     let staging = if !zero_copy_grouped && split.cold_count > 0 {
-        Some(Dsv41StagingRing::create(
-            &descs_host,
-            geom.n_embd as i32,
-            geom.n_ff_exp as i32,
-            ring_bytes,
-        )?)
+        if let Some(shared) = shared_ring {
+            Some(Dsv41StagingRing::create_shared(
+                &descs_host,
+                geom.n_embd as i32,
+                geom.n_ff_exp as i32,
+                shared,
+                layer as u32,
+            )?)
+        } else {
+            Some(Dsv41StagingRing::create(
+                &descs_host,
+                geom.n_embd as i32,
+                geom.n_ff_exp as i32,
+                ring_bytes,
+            )?)
+        }
     } else {
         None
     };
@@ -2929,6 +3019,9 @@ pub struct Dsv41Weights {
     pub output_head: DeviceBuf,
     pub output_norm: DeviceBuf,
     pub layers: Vec<Dsv41LayerWeights>,
+    /// Shared single Copy-Engine staging ring (declared AFTER `layers` so every
+    /// per-layer `Dsv41StagingRing` drops before the shared ring is freed).
+    pub shared_ring: Option<Dsv41SharedRingHandle>,
     pub kv_pool: Dsv41KvPoolGpu,
     /// Async `O_DIRECT` Engram prefetcher (layers 1 and 14), when present.
     pub engram_prefetcher: Option<EngramPrefetcher>,
@@ -3052,11 +3145,15 @@ impl Dsv41Weights {
             .saturating_add(kv_bytes)
             .saturating_add(kv_ptr_table_bytes as u64)
             .saturating_add(descs_dev_bytes as u64);
-        let rings_budget_bytes = if cfg.zero_copy_grouped {
+        // Rung 2B: pool ONE shared 96 MiB Copy-Engine staging ring across all 40
+        // layers (holds 8+ slots even for 11.3 MB IQ2_S experts while saving
+        // ~1.8 GiB VRAM vs 40 separate rings!).
+        let shared_ring_bytes = if cfg.zero_copy_grouped {
             0
         } else {
-            (geom.n_layers as u64).saturating_mul(cfg.ring_bytes_per_layer)
+            cfg.ring_bytes_per_layer.max(96 * 1024 * 1024)
         };
+        let rings_budget_bytes = shared_ring_bytes;
         let nominal_total = TierBudget::rtx_pro_6000_multi_session(
             cfg.max_slots,
             cfg.context_len,
@@ -3102,12 +3199,28 @@ impl Dsv41Weights {
             effective_total_vram_bytes,
         )?;
 
-        // ---- Per-layer expert slabs + staging rings ----
+        // ---- Shared single staging ring + per-layer expert slabs ----
+        // Find the layer with the largest single expert blob so the shared ring
+        // initializes its slot stride to the global max blob size on first attach!
+        let shared_ring = if !cfg.zero_copy_grouped && shared_ring_bytes > 0 {
+            Some(Dsv41SharedRingHandle::create(shared_ring_bytes)?)
+        } else {
+            None
+        };
+        let mut layer_order: Vec<usize> = (0..geom.n_layers).collect();
+        layer_order.sort_by_key(|&l| {
+            let max_b = (0..geom.n_expert)
+                .filter_map(|e| pack.expert_descriptor(l, e).map(|d| d.blob_bytes))
+                .max()
+                .unwrap_or(0);
+            std::cmp::Reverse(max_b)
+        });
         let mut experts_vram_bytes = 0u64;
         let mut experts_ram_bytes = 0u64;
-        let mut staging_ring_bytes = 0u64;
+        let staging_ring_bytes = shared_ring.as_ref().map(|r| r.bytes()).unwrap_or(0);
         let mut actual_descs_dev_bytes = 0usize;
-        for (l, lw) in layers.iter_mut().enumerate() {
+        for l in layer_order {
+            let lw = &mut layers[l];
             let hot_mask: Vec<bool> = (0..geom.n_expert)
                 .map(|e| tier.hot.is_hot(l, e))
                 .collect();
@@ -3118,6 +3231,7 @@ impl Dsv41Weights {
                 &hot_mask,
                 cfg.ring_bytes_per_layer,
                 cfg.zero_copy_grouped,
+                shared_ring.as_ref(),
                 stream,
             )
             .with_context(|| format!("loading routed experts for layer {l}"))?;
@@ -3128,11 +3242,6 @@ impl Dsv41Weights {
                 .checked_add(ram_b)
                 .ok_or_else(|| anyhow!("total expert RAM bytes overflow"))?;
             actual_descs_dev_bytes += lw.descs_dev.bytes();
-            if lw.staging.is_some() {
-                staging_ring_bytes = staging_ring_bytes
-                    .checked_add(cfg.ring_bytes_per_layer)
-                    .ok_or_else(|| anyhow!("staging ring byte total overflow"))?;
-            }
         }
 
         // ---- Engram prefetcher on the pack's O_DIRECT Engram section ----
@@ -3186,6 +3295,7 @@ impl Dsv41Weights {
             output_head,
             output_norm,
             layers,
+            shared_ring,
             kv_pool,
             engram_prefetcher: engram,
             tier_manager: tier,

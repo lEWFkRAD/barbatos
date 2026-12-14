@@ -1831,6 +1831,7 @@ __global__ void __launch_bounds__(DSV41_GROUP_MAX_EXPERTS) dsv41_group_pairs_ker
 __global__ void __launch_bounds__(128) dsv41_gate_up_swiglu_grouped_kernel(
     const block_q8_1* __restrict__ xq,
     const Dsv41ExpertDesc* __restrict__ descs,
+    const uint64_t* __restrict__ overrides,
     const int32_t* __restrict__ unique_exp_ids,
     const int32_t* __restrict__ group_offsets,
     const int32_t* __restrict__ sorted_pairs,
@@ -1853,10 +1854,15 @@ __global__ void __launch_bounds__(128) dsv41_gate_up_swiglu_grouped_kernel(
 
     const int exp_id = unique_exp_ids[u];
     const Dsv41ExpertDesc d = descs[exp_id];
+    const uint64_t ovr_base = overrides ? overrides[exp_id] : 0ull;
+    const Dsv41Offsets off = dsv41_offsets(d, n_embd, n_ff);
     const size_t g_row = (size_t)(n_embd >> 8) * (size_t)dsv41_type_block_bytes_dev(d.type_gate);
     const size_t u_row = (size_t)(n_embd >> 8) * (size_t)dsv41_type_block_bytes_dev(d.type_up);
-    const uint8_t* gptr = (const uint8_t*)d.ptr_gate + (size_t)j * g_row;
-    const uint8_t* uptr = (const uint8_t*)d.ptr_up + (size_t)j * u_row;
+    const uint8_t* gptr = ovr_base ? (const uint8_t*)ovr_base + (size_t)j * g_row
+                                   : (const uint8_t*)d.ptr_gate + (size_t)j * g_row;
+    const uint8_t* uptr = ovr_base
+        ? (const uint8_t*)(ovr_base + off.gate_bytes) + (size_t)j * u_row
+        : (const uint8_t*)d.ptr_up + (size_t)j * u_row;
     const int n_embd_blocks = n_embd >> 5;
 
     for (int base = p0; base < p1; base += 8) {
@@ -1901,6 +1907,7 @@ __global__ void __launch_bounds__(128) dsv41_gate_up_swiglu_grouped_kernel(
 __global__ void __launch_bounds__(128) dsv41_down_sum_grouped_kernel(
     const block_q8_1* __restrict__ hq,
     const Dsv41ExpertDesc* __restrict__ descs,
+    const uint64_t* __restrict__ overrides,
     const int32_t* __restrict__ unique_exp_ids,
     const int32_t* __restrict__ group_offsets,
     const int32_t* __restrict__ sorted_pairs,
@@ -1923,8 +1930,12 @@ __global__ void __launch_bounds__(128) dsv41_down_sum_grouped_kernel(
 
     const int exp_id = unique_exp_ids[u];
     const Dsv41ExpertDesc d = descs[exp_id];
+    const uint64_t ovr_base = overrides ? overrides[exp_id] : 0ull;
     const size_t d_row = (size_t)(n_ff >> 8) * (size_t)dsv41_type_block_bytes_dev(d.type_down);
-    const uint8_t* dptr = (const uint8_t*)d.ptr_down + (size_t)c * d_row;
+    const Dsv41Offsets off = ovr_base ? dsv41_offsets(d, n_embd, n_ff) : Dsv41Offsets{0, 0, d_row};
+    const uint8_t* dptr = ovr_base
+        ? (const uint8_t*)(ovr_base + off.gate_bytes + off.up_bytes) + (size_t)c * d_row
+        : (const uint8_t*)d.ptr_down + (size_t)c * d_row;
     const int n_ff_blocks = n_ff >> 5;
 
     for (int base = p0; base < p1; base += 8) {
@@ -2016,31 +2027,31 @@ int launch_group_pairs(const int32_t* expert_ids, const Dsv41ExpertDesc* descs,
 }
 
 int launch_gate_up_grouped(const block_q8_1* xq, const Dsv41ExpertDesc* descs,
+                           const uint64_t* overrides,
                            const int32_t* unique_exp_ids, const int32_t* group_offsets,
                            const int32_t* sorted_pairs, const int32_t* n_unique_dev,
                            float* h_out, int32_t n_embd, int32_t n_ff, int32_t k,
-                           int32_t total_pairs, int32_t n_expert,
+                           int32_t total_pairs, int32_t grid_y,
                            float swiglu_limit, cudaStream_t st) {
-    if (total_pairs <= 0) return 0;
+    if (total_pairs <= 0 || grid_y <= 0) return 0;
     const unsigned gx = (unsigned)((n_ff + DSV41_GU_WARPS - 1) / DSV41_GU_WARPS);
-    const int ny = total_pairs < n_expert ? total_pairs : n_expert;
-    dsv41_gate_up_swiglu_grouped_kernel<<<dim3(gx, (unsigned)ny), 128, 0, st>>>(
-        xq, descs, unique_exp_ids, group_offsets, sorted_pairs, n_unique_dev,
+    dsv41_gate_up_swiglu_grouped_kernel<<<dim3(gx, (unsigned)grid_y), 128, 0, st>>>(
+        xq, descs, overrides, unique_exp_ids, group_offsets, sorted_pairs, n_unique_dev,
         h_out, n_embd, n_ff, k, swiglu_limit);
     return (int)cudaGetLastError();
 }
 
 int launch_down_grouped(const block_q8_1* hq, const Dsv41ExpertDesc* descs,
+                        const uint64_t* overrides,
                         const int32_t* unique_exp_ids, const int32_t* group_offsets,
                         const int32_t* sorted_pairs, const int32_t* n_unique_dev,
                         const float* expert_weights, float* out_f32,
                         int32_t n_embd, int32_t n_ff, int32_t k,
-                        int32_t total_pairs, int32_t n_expert, cudaStream_t st) {
-    if (total_pairs <= 0) return 0;
+                        int32_t total_pairs, int32_t grid_y, cudaStream_t st) {
+    if (total_pairs <= 0 || grid_y <= 0) return 0;
     const unsigned gx = (unsigned)((n_embd + DSV41_GU_WARPS - 1) / DSV41_GU_WARPS);
-    const int ny = total_pairs < n_expert ? total_pairs : n_expert;
-    dsv41_down_sum_grouped_kernel<<<dim3(gx, (unsigned)ny), 128, 0, st>>>(
-        hq, descs, unique_exp_ids, group_offsets, sorted_pairs, n_unique_dev,
+    dsv41_down_sum_grouped_kernel<<<dim3(gx, (unsigned)grid_y), 128, 0, st>>>(
+        hq, descs, overrides, unique_exp_ids, group_offsets, sorted_pairs, n_unique_dev,
         expert_weights, out_f32, n_embd, n_ff, k);
     return (int)cudaGetLastError();
 }
@@ -2079,6 +2090,22 @@ int expert_bytes(const Dsv41ExpertDesc& d, int n_embd, int n_ff,
 // ============================================================================
 // Staging context + host-side tiering
 // ============================================================================
+struct Dsv41Slot {
+    uint32_t layer_id = 0;
+    int32_t exp_id = -1;
+    uint64_t last_use = 0;
+};
+
+// Shared Copy-Engine staging pool reused across sequentially executed layers.
+struct Dsv41SharedRing {
+    uint8_t* ring_dev = nullptr;
+    uint64_t ring_bytes = 0;
+    uint64_t slot_bytes = 0;
+    int32_t n_slots = 0;
+    Dsv41Slot* slots = nullptr;
+    uint64_t tick = 0;
+};
+
 struct Dsv41StagingCtx {
     int32_t n_expert = 0;
     int32_t n_embd = 0;
@@ -2091,14 +2118,39 @@ struct Dsv41StagingCtx {
     uint64_t* overrides_host = nullptr;
     Dsv41ExpertDesc* descs_host = nullptr;
 
+    // Shared-ring attachment state. For a private ring, slots/own_tick are owned by ctx.
+    Dsv41SharedRing* shared_ring = nullptr;
+    uint32_t layer_id = 0;
+    Dsv41Slot* slots = nullptr;
+    uint64_t* tick = nullptr;
+    uint64_t own_tick = 0;
+    bool owns_ring_dev = false;
+    bool owns_slots = false;
+
     int32_t cap_pairs = 0;
     int32_t* pair_dev_a = nullptr;
     int32_t* pair_dev_b = nullptr;
+    // Persistent pinned host control buffers (no pageable std::vector H2D copies).
     int32_t* ids_host = nullptr;
-
-    int32_t* slot_expert = nullptr;     // [n_slots], -1 = empty
-    uint64_t* slot_last_use = nullptr;  // [n_slots]
-    uint64_t tick = 0;
+    int32_t* res_pairs_host = nullptr;
+    int32_t* wave_pairs_host = nullptr;
+    int32_t* grp_unique_host_a = nullptr;
+    int32_t* grp_offsets_host_a = nullptr;
+    int32_t* grp_sorted_host_a = nullptr;
+    int32_t* grp_nunique_host_a = nullptr;
+    int32_t* grp_unique_host_b = nullptr;
+    int32_t* grp_offsets_host_b = nullptr;
+    int32_t* grp_sorted_host_b = nullptr;
+    int32_t* grp_nunique_host_b = nullptr;
+    // Device grouped workspace arrays (separate sets for concurrent streams A and B).
+    int32_t* grp_unique_dev_a = nullptr;
+    int32_t* grp_offsets_dev_a = nullptr;
+    int32_t* grp_sorted_dev_a = nullptr;
+    int32_t* grp_nunique_dev_a = nullptr;
+    int32_t* grp_unique_dev_b = nullptr;
+    int32_t* grp_offsets_dev_b = nullptr;
+    int32_t* grp_sorted_dev_b = nullptr;
+    int32_t* grp_nunique_dev_b = nullptr;
 
     uint64_t stat_hits = 0;
     uint64_t stat_copies = 0;
@@ -2111,6 +2163,7 @@ struct Dsv41StagingCtx {
     cudaEvent_t overrides_copy_event = nullptr;
 
     std::vector<std::vector<int32_t>> pairs_by_expert;
+    std::vector<std::vector<int32_t>> res_pairs_by_expert;
 };
 
 // Persistent device scratch for the Rung-1 grouped path (one per executor).
@@ -2126,23 +2179,210 @@ struct Dsv41GroupedWorkspace {
 
 namespace {
 
+constexpr int32_t DSV41_TIERED_DEFAULT_CAP_PAIRS = 1024;
+constexpr int32_t DSV41_TIERED_GROUP_THRESHOLD = 6;
+
+void free_control_buffers(Dsv41StagingCtx* ctx) {
+#define DSV41_FREE_DEV(p) do { if ((p)) { cudaFree(p); (p) = nullptr; } } while (0)
+#define DSV41_FREE_HOST(p) do { if ((p)) { cudaFreeHost(p); (p) = nullptr; } } while (0)
+    DSV41_FREE_DEV(ctx->pair_dev_a);
+    DSV41_FREE_DEV(ctx->pair_dev_b);
+    DSV41_FREE_DEV(ctx->grp_unique_dev_a);
+    DSV41_FREE_DEV(ctx->grp_offsets_dev_a);
+    DSV41_FREE_DEV(ctx->grp_sorted_dev_a);
+    DSV41_FREE_DEV(ctx->grp_nunique_dev_a);
+    DSV41_FREE_DEV(ctx->grp_unique_dev_b);
+    DSV41_FREE_DEV(ctx->grp_offsets_dev_b);
+    DSV41_FREE_DEV(ctx->grp_sorted_dev_b);
+    DSV41_FREE_DEV(ctx->grp_nunique_dev_b);
+    DSV41_FREE_HOST(ctx->ids_host);
+    DSV41_FREE_HOST(ctx->res_pairs_host);
+    DSV41_FREE_HOST(ctx->wave_pairs_host);
+    DSV41_FREE_HOST(ctx->grp_unique_host_a);
+    DSV41_FREE_HOST(ctx->grp_offsets_host_a);
+    DSV41_FREE_HOST(ctx->grp_sorted_host_a);
+    DSV41_FREE_HOST(ctx->grp_nunique_host_a);
+    DSV41_FREE_HOST(ctx->grp_unique_host_b);
+    DSV41_FREE_HOST(ctx->grp_offsets_host_b);
+    DSV41_FREE_HOST(ctx->grp_sorted_host_b);
+    DSV41_FREE_HOST(ctx->grp_nunique_host_b);
+#undef DSV41_FREE_DEV
+#undef DSV41_FREE_HOST
+    ctx->cap_pairs = 0;
+}
+
+int alloc_control_buffers(Dsv41StagingCtx* ctx, int32_t cap) {
+    const size_t cap_bytes = (size_t)cap * sizeof(int32_t);
+    const size_t uniq_bytes = (size_t)ctx->n_expert * sizeof(int32_t);
+    const size_t off_bytes = (size_t)(ctx->n_expert + 1) * sizeof(int32_t);
+    const size_t one_bytes = sizeof(int32_t);
+    cudaError_t e = cudaSuccess;
+    do {
+        if ((e = cudaMalloc((void**)&ctx->pair_dev_a, cap_bytes)) != cudaSuccess) break;
+        if ((e = cudaMalloc((void**)&ctx->pair_dev_b, cap_bytes)) != cudaSuccess) break;
+        if ((e = cudaMalloc((void**)&ctx->grp_unique_dev_a, uniq_bytes)) != cudaSuccess) break;
+        if ((e = cudaMalloc((void**)&ctx->grp_offsets_dev_a, off_bytes)) != cudaSuccess) break;
+        if ((e = cudaMalloc((void**)&ctx->grp_sorted_dev_a, cap_bytes)) != cudaSuccess) break;
+        if ((e = cudaMalloc((void**)&ctx->grp_nunique_dev_a, one_bytes)) != cudaSuccess) break;
+        if ((e = cudaMalloc((void**)&ctx->grp_unique_dev_b, uniq_bytes)) != cudaSuccess) break;
+        if ((e = cudaMalloc((void**)&ctx->grp_offsets_dev_b, off_bytes)) != cudaSuccess) break;
+        if ((e = cudaMalloc((void**)&ctx->grp_sorted_dev_b, cap_bytes)) != cudaSuccess) break;
+        if ((e = cudaMalloc((void**)&ctx->grp_nunique_dev_b, one_bytes)) != cudaSuccess) break;
+        if ((e = cudaMallocHost((void**)&ctx->ids_host, cap_bytes)) != cudaSuccess) break;
+        if ((e = cudaMallocHost((void**)&ctx->res_pairs_host, cap_bytes)) != cudaSuccess) break;
+        if ((e = cudaMallocHost((void**)&ctx->wave_pairs_host, cap_bytes)) != cudaSuccess) break;
+        if ((e = cudaMallocHost((void**)&ctx->grp_unique_host_a, uniq_bytes)) != cudaSuccess) break;
+        if ((e = cudaMallocHost((void**)&ctx->grp_offsets_host_a, off_bytes)) != cudaSuccess) break;
+        if ((e = cudaMallocHost((void**)&ctx->grp_sorted_host_a, cap_bytes)) != cudaSuccess) break;
+        if ((e = cudaMallocHost((void**)&ctx->grp_nunique_host_a, one_bytes)) != cudaSuccess) break;
+        if ((e = cudaMallocHost((void**)&ctx->grp_unique_host_b, uniq_bytes)) != cudaSuccess) break;
+        if ((e = cudaMallocHost((void**)&ctx->grp_offsets_host_b, off_bytes)) != cudaSuccess) break;
+        if ((e = cudaMallocHost((void**)&ctx->grp_sorted_host_b, cap_bytes)) != cudaSuccess) break;
+        if ((e = cudaMallocHost((void**)&ctx->grp_nunique_host_b, one_bytes)) != cudaSuccess) break;
+        ctx->cap_pairs = cap;
+        return 0;
+    } while (0);
+    free_control_buffers(ctx);
+    return (int)e;
+}
+
 int ensure_pair_capacity(Dsv41StagingCtx* ctx, int32_t need_pairs, cudaStream_t A, cudaStream_t B) {
     if (need_pairs <= ctx->cap_pairs) return 0;
+    if (need_pairs > 65535) return (int)cudaErrorInvalidValue;
     if (A) cudaStreamSynchronize(A);
     if (B) cudaStreamSynchronize(B);
-    int32_t new_cap = ctx->cap_pairs > 0 ? ctx->cap_pairs : 256;
+    int32_t new_cap = ctx->cap_pairs > 0 ? ctx->cap_pairs : DSV41_TIERED_DEFAULT_CAP_PAIRS;
     while (new_cap < need_pairs) new_cap *= 2;
-    if (ctx->pair_dev_a) { cudaFree(ctx->pair_dev_a); ctx->pair_dev_a = nullptr; }
-    if (ctx->pair_dev_b) { cudaFree(ctx->pair_dev_b); ctx->pair_dev_b = nullptr; }
-    if (ctx->ids_host) { cudaFreeHost(ctx->ids_host); ctx->ids_host = nullptr; }
+    free_control_buffers(ctx);
+    return alloc_control_buffers(ctx, new_cap);
+}
+
+int staging_create_impl(
+    Dsv41StagingCtx** out_ctx,
+    const Dsv41ExpertDesc* descs_host,
+    int32_t n_expert,
+    int32_t n_embd,
+    int32_t n_ff,
+    uint64_t ring_bytes,
+    Dsv41SharedRing* shared_ring,
+    uint32_t layer_id) {
+    if (!out_ctx || !descs_host) return (int)cudaErrorInvalidValue;
+    if (n_expert <= 0 || (n_embd & 255) || (n_ff & 255) || n_embd <= 0 || n_ff <= 0)
+        return (int)cudaErrorInvalidValue;
+    if (shared_ring && !shared_ring->ring_dev) return (int)cudaErrorInvalidValue;
+
+    uint64_t max_blob = 0;
+    for (int e = 0; e < n_expert; ++e) {
+        uint64_t g, u, d;
+        int rc = expert_bytes(descs_host[e], n_embd, n_ff, g, u, d);
+        if (rc) return rc;
+        max_blob = std::max(max_blob, g + u + d);
+    }
+    const uint64_t layer_slot_bytes = (max_blob + 255ull) & ~255ull;
+    if (layer_slot_bytes == 0) return (int)cudaErrorInvalidValue;
+
+    uint64_t eff_ring_bytes = 0;
+    uint64_t eff_slot_bytes = 0;
+    int32_t eff_n_slots = 0;
+    uint8_t* eff_ring_dev = nullptr;
+    Dsv41Slot* eff_slots = nullptr;
+    bool owns_ring_dev = false;
+    bool owns_slots = false;
+
+    if (shared_ring) {
+        if (shared_ring->slot_bytes == 0) {
+            const uint64_t nb = shared_ring->ring_bytes / layer_slot_bytes;
+            if (nb < 1) return (int)cudaErrorInvalidValue;
+            shared_ring->slot_bytes = layer_slot_bytes;
+            shared_ring->n_slots = (int32_t)nb;
+            shared_ring->slots =
+                (Dsv41Slot*)malloc((size_t)shared_ring->n_slots * sizeof(Dsv41Slot));
+            if (!shared_ring->slots) {
+                shared_ring->slot_bytes = 0;
+                shared_ring->n_slots = 0;
+                return (int)cudaErrorMemoryAllocation;
+            }
+            for (int s = 0; s < shared_ring->n_slots; ++s) {
+                shared_ring->slots[s].layer_id = 0;
+                shared_ring->slots[s].exp_id = -1;
+                shared_ring->slots[s].last_use = 0;
+            }
+            shared_ring->tick = 0;
+        } else if (layer_slot_bytes > shared_ring->slot_bytes) {
+            // Shared pool slot stride is fixed by its first attached layer.
+            return (int)cudaErrorInvalidValue;
+        }
+        eff_ring_bytes = shared_ring->ring_bytes;
+        eff_slot_bytes = shared_ring->slot_bytes;
+        eff_n_slots = shared_ring->n_slots;
+        eff_ring_dev = shared_ring->ring_dev;
+        eff_slots = shared_ring->slots;
+    } else {
+        if (ring_bytes == 0) ring_bytes = BARBATOS_DSV41_DEFAULT_RING_BYTES;
+        const uint64_t nb = ring_bytes / layer_slot_bytes;
+        if (nb < 1) return (int)cudaErrorInvalidValue;
+        eff_ring_bytes = ring_bytes;
+        eff_slot_bytes = layer_slot_bytes;
+        eff_n_slots = (int32_t)nb;
+        cudaError_t e = cudaMalloc((void**)&eff_ring_dev, ring_bytes);
+        if (e != cudaSuccess) return (int)e;
+        eff_slots = (Dsv41Slot*)malloc((size_t)eff_n_slots * sizeof(Dsv41Slot));
+        if (!eff_slots) {
+            cudaFree(eff_ring_dev);
+            return (int)cudaErrorMemoryAllocation;
+        }
+        for (int s = 0; s < eff_n_slots; ++s) {
+            eff_slots[s].layer_id = 0;
+            eff_slots[s].exp_id = -1;
+            eff_slots[s].last_use = 0;
+        }
+        owns_ring_dev = true;
+        owns_slots = true;
+    }
+
+    Dsv41StagingCtx* ctx = new Dsv41StagingCtx();
+    ctx->n_expert = n_expert;
+    ctx->n_embd = n_embd;
+    ctx->n_ff = n_ff;
+    ctx->ring_bytes = eff_ring_bytes;
+    ctx->slot_bytes = eff_slot_bytes;
+    ctx->n_slots = eff_n_slots;
+    ctx->ring_dev = eff_ring_dev;
+    ctx->shared_ring = shared_ring;
+    ctx->layer_id = shared_ring ? layer_id : 0u;
+    ctx->slots = eff_slots;
+    ctx->tick = shared_ring ? &shared_ring->tick : &ctx->own_tick;
+    ctx->owns_ring_dev = owns_ring_dev;
+    ctx->owns_slots = owns_slots;
+
+    ctx->descs_host = (Dsv41ExpertDesc*)malloc((size_t)n_expert * sizeof(Dsv41ExpertDesc));
+    if (!ctx->descs_host) {
+        if (owns_ring_dev) cudaFree(eff_ring_dev);
+        if (owns_slots) free(eff_slots);
+        delete ctx;
+        return (int)cudaErrorMemoryAllocation;
+    }
+    memcpy(ctx->descs_host, descs_host, (size_t)n_expert * sizeof(Dsv41ExpertDesc));
+    ctx->pairs_by_expert.resize((size_t)n_expert);
+    ctx->res_pairs_by_expert.resize((size_t)n_expert);
+
     cudaError_t e;
-    e = cudaMalloc((void**)&ctx->pair_dev_a, (size_t)new_cap * sizeof(int32_t));
-    if (e != cudaSuccess) return (int)e;
-    e = cudaMalloc((void**)&ctx->pair_dev_b, (size_t)new_cap * sizeof(int32_t));
-    if (e != cudaSuccess) return (int)e;
-    e = cudaMallocHost((void**)&ctx->ids_host, (size_t)new_cap * sizeof(int32_t));
-    if (e != cudaSuccess) return (int)e;
-    ctx->cap_pairs = new_cap;
+    e = cudaMalloc((void**)&ctx->overrides_dev, (size_t)n_expert * sizeof(uint64_t));
+    if (e != cudaSuccess) { dsv41_staging_destroy(ctx); return (int)e; }
+    e = cudaMallocHost((void**)&ctx->overrides_host, (size_t)n_expert * sizeof(uint64_t));
+    if (e != cudaSuccess) { dsv41_staging_destroy(ctx); return (int)e; }
+    memset(ctx->overrides_host, 0, (size_t)n_expert * sizeof(uint64_t));
+    e = cudaEventCreateWithFlags(&ctx->prep_event, cudaEventDisableTiming);
+    if (e != cudaSuccess) { dsv41_staging_destroy(ctx); return (int)e; }
+    e = cudaEventCreateWithFlags(&ctx->b_done_event, cudaEventDisableTiming);
+    if (e != cudaSuccess) { dsv41_staging_destroy(ctx); return (int)e; }
+    e = cudaEventCreateWithFlags(&ctx->overrides_copy_event, cudaEventDisableTiming);
+    if (e != cudaSuccess) { dsv41_staging_destroy(ctx); return (int)e; }
+
+    const int rc = alloc_control_buffers(ctx, DSV41_TIERED_DEFAULT_CAP_PAIRS);
+    if (rc) { dsv41_staging_destroy(ctx); return rc; }
+
+    *out_ctx = ctx;
     return 0;
 }
 
@@ -2243,6 +2483,40 @@ int32_t dsv41_moe_forward(
 }
 
 // ---- 3. Staging context ----
+int32_t dsv41_shared_ring_create(Dsv41SharedRing** out_ring, uint64_t ring_bytes) {
+    if (!out_ring) return (int)cudaErrorInvalidValue;
+    if (ring_bytes == 0) ring_bytes = BARBATOS_DSV41_DEFAULT_RING_BYTES;
+    Dsv41SharedRing* ring = new Dsv41SharedRing();
+    ring->ring_bytes = ring_bytes;
+    cudaError_t e = cudaMalloc((void**)&ring->ring_dev, ring_bytes);
+    if (e != cudaSuccess) {
+        delete ring;
+        return (int)e;
+    }
+    *out_ring = ring;
+    return 0;
+}
+
+int32_t dsv41_shared_ring_destroy(Dsv41SharedRing* ring) {
+    if (!ring) return 0;
+    if (ring->ring_dev) cudaFree(ring->ring_dev);
+    free(ring->slots);
+    delete ring;
+    return 0;
+}
+
+uint64_t dsv41_shared_ring_bytes(const Dsv41SharedRing* ring) {
+    return ring ? ring->ring_bytes : 0;
+}
+
+uint64_t dsv41_shared_ring_slot_bytes(const Dsv41SharedRing* ring) {
+    return ring ? ring->slot_bytes : 0;
+}
+
+int32_t dsv41_shared_ring_num_slots(const Dsv41SharedRing* ring) {
+    return ring ? ring->n_slots : 0;
+}
+
 int32_t dsv41_staging_create(
     Dsv41StagingCtx** out_ctx,
     const Dsv41ExpertDesc* descs_host,
@@ -2250,79 +2524,46 @@ int32_t dsv41_staging_create(
     int32_t n_embd,
     int32_t n_ff,
     uint64_t ring_bytes) {
-    if (!out_ctx || !descs_host) return (int)cudaErrorInvalidValue;
-    if (n_expert <= 0 || (n_embd & 255) || (n_ff & 255) || n_embd <= 0 || n_ff <= 0)
-        return (int)cudaErrorInvalidValue;
+    return staging_create_impl(out_ctx, descs_host, n_expert, n_embd, n_ff,
+                               ring_bytes, nullptr, 0u);
+}
 
-    uint64_t max_blob = 0;
-    for (int e = 0; e < n_expert; ++e) {
-        uint64_t g, u, d;
-        int rc = expert_bytes(descs_host[e], n_embd, n_ff, g, u, d);
-        if (rc) return rc;
-        max_blob = std::max(max_blob, g + u + d);
-    }
-    const uint64_t slot_bytes = (max_blob + 255ull) & ~255ull;
-    if (slot_bytes == 0) return (int)cudaErrorInvalidValue;
-    if (ring_bytes == 0) ring_bytes = BARBATOS_DSV41_DEFAULT_RING_BYTES;
-    const int32_t n_slots = (int32_t)(ring_bytes / slot_bytes);
-    if (n_slots < 1) return (int)cudaErrorInvalidValue;
+int32_t dsv41_staging_create_shared(
+    Dsv41StagingCtx** out_ctx,
+    const Dsv41ExpertDesc* descs_host,
+    int32_t n_expert,
+    int32_t n_embd,
+    int32_t n_ff,
+    Dsv41SharedRing* shared_ring,
+    uint32_t layer_id) {
+    if (!shared_ring) return (int)cudaErrorInvalidValue;
+    return staging_create_impl(out_ctx, descs_host, n_expert, n_embd, n_ff,
+                               0, shared_ring, layer_id);
+}
 
-    Dsv41StagingCtx* ctx = new Dsv41StagingCtx();
-    ctx->n_expert = n_expert;
-    ctx->n_embd = n_embd;
-    ctx->n_ff = n_ff;
-    ctx->ring_bytes = ring_bytes;
-    ctx->slot_bytes = slot_bytes;
-    ctx->n_slots = n_slots;
-
-    ctx->descs_host = (Dsv41ExpertDesc*)malloc((size_t)n_expert * sizeof(Dsv41ExpertDesc));
-    ctx->slot_expert = (int32_t*)malloc((size_t)n_slots * sizeof(int32_t));
-    ctx->slot_last_use = (uint64_t*)malloc((size_t)n_slots * sizeof(uint64_t));
-    ctx->pairs_by_expert.resize(n_expert);
-    if (!ctx->descs_host || !ctx->slot_expert || !ctx->slot_last_use) {
-        free(ctx->descs_host); free(ctx->slot_expert); free(ctx->slot_last_use);
-        delete ctx;
-        return (int)cudaErrorMemoryAllocation;
-    }
-    memcpy(ctx->descs_host, descs_host, (size_t)n_expert * sizeof(Dsv41ExpertDesc));
-    for (int s = 0; s < n_slots; ++s) {
-        ctx->slot_expert[s] = -1;
-        ctx->slot_last_use[s] = 0;
-    }
-
-    cudaError_t e;
-    e = cudaMalloc((void**)&ctx->ring_dev, ring_bytes);
-    if (e != cudaSuccess) { dsv41_staging_destroy(ctx); return (int)e; }
-    e = cudaMalloc((void**)&ctx->overrides_dev, (size_t)n_expert * sizeof(uint64_t));
-    if (e != cudaSuccess) { dsv41_staging_destroy(ctx); return (int)e; }
-    e = cudaMallocHost((void**)&ctx->overrides_host, (size_t)n_expert * sizeof(uint64_t));
-    if (e != cudaSuccess) { dsv41_staging_destroy(ctx); return (int)e; }
-    memset(ctx->overrides_host, 0, (size_t)n_expert * sizeof(uint64_t));
-    e = cudaEventCreateWithFlags(&ctx->prep_event, cudaEventDisableTiming);
-    if (e != cudaSuccess) { dsv41_staging_destroy(ctx); return (int)e; }
-    e = cudaEventCreateWithFlags(&ctx->b_done_event, cudaEventDisableTiming);
-    if (e != cudaSuccess) { dsv41_staging_destroy(ctx); return (int)e; }
-    e = cudaEventCreateWithFlags(&ctx->overrides_copy_event, cudaEventDisableTiming);
-    if (e != cudaSuccess) { dsv41_staging_destroy(ctx); return (int)e; }
-
-    *out_ctx = ctx;
-    return 0;
+int32_t dsv41_staging_create_with_shared_ring(
+    Dsv41StagingCtx** out_ctx,
+    const Dsv41ExpertDesc* descs_host,
+    int32_t n_expert,
+    int32_t n_embd,
+    int32_t n_ff,
+    Dsv41SharedRing* shared_ring,
+    uint32_t layer_id) {
+    return dsv41_staging_create_shared(out_ctx, descs_host, n_expert, n_embd, n_ff,
+                                       shared_ring, layer_id);
 }
 
 int32_t dsv41_staging_destroy(Dsv41StagingCtx* ctx) {
     if (!ctx) return 0;
-    if (ctx->ring_dev) cudaFree(ctx->ring_dev);
+    if (ctx->owns_ring_dev && ctx->ring_dev) cudaFree(ctx->ring_dev);
+    if (ctx->owns_slots) free(ctx->slots);
     if (ctx->overrides_dev) cudaFree(ctx->overrides_dev);
     if (ctx->overrides_host) cudaFreeHost(ctx->overrides_host);
-    if (ctx->pair_dev_a) cudaFree(ctx->pair_dev_a);
-    if (ctx->pair_dev_b) cudaFree(ctx->pair_dev_b);
-    if (ctx->ids_host) cudaFreeHost(ctx->ids_host);
+    free_control_buffers(ctx);
     if (ctx->prep_event) cudaEventDestroy(ctx->prep_event);
     if (ctx->b_done_event) cudaEventDestroy(ctx->b_done_event);
     if (ctx->overrides_copy_event) cudaEventDestroy(ctx->overrides_copy_event);
     free(ctx->descs_host);
-    free(ctx->slot_expert);
-    free(ctx->slot_last_use);
     delete ctx;
     return 0;
 }
@@ -2358,10 +2599,11 @@ int32_t dsv41_staging_stats_ex(const Dsv41StagingCtx* ctx, Dsv41StagingStats* ou
 int32_t dsv41_staging_reset_lru(Dsv41StagingCtx* ctx) {
     if (!ctx) return (int)cudaErrorInvalidValue;
     for (int s = 0; s < ctx->n_slots; ++s) {
-        ctx->slot_expert[s] = -1;
-        ctx->slot_last_use[s] = 0;
+        ctx->slots[s].layer_id = 0;
+        ctx->slots[s].exp_id = -1;
+        ctx->slots[s].last_use = 0;
     }
-    ctx->tick = 0;
+    if (ctx->tick) *ctx->tick = 0;
     if (ctx->overrides_host) memset(ctx->overrides_host, 0, (size_t)ctx->n_expert * sizeof(uint64_t));
     return 0;
 }
@@ -2408,21 +2650,24 @@ int32_t dsv41_moe_forward_tiered(
     rc = (int)cudaStreamSynchronize(A);
     if (rc != (int)cudaSuccess) return rc;
 
-    std::vector<int32_t> res_pairs;
+    for (int e = 0; e < ctx->n_expert; ++e) {
+        ctx->pairs_by_expert[(size_t)e].clear();
+        ctx->res_pairs_by_expert[(size_t)e].clear();
+    }
     std::vector<int32_t> miss_order;
-    res_pairs.reserve((size_t)total_pairs);
-    miss_order.reserve((size_t)total_pairs);
-    for (int e = 0; e < ctx->n_expert; ++e) ctx->pairs_by_expert[e].clear();
+    miss_order.reserve((size_t)ctx->n_expert);
+    int32_t res_count = 0;
     long long miss_pairs_total = 0;
     for (int p = 0; p < (int)total_pairs; ++p) {
         const int e = ctx->ids_host[p];
         if (e < 0 || e >= ctx->n_expert) return (int)cudaErrorInvalidValue;
         if (ctx->descs_host[e].tier == 0) {
-            res_pairs.push_back(p);
+            ctx->res_pairs_host[res_count++] = p;
+            ctx->res_pairs_by_expert[(size_t)e].push_back(p);
         } else {
             // Cross-row dedup: an expert selected by several rows/sessions is staged once.
-            if (ctx->pairs_by_expert[e].empty()) miss_order.push_back(e);
-            ctx->pairs_by_expert[e].push_back(p);
+            if (ctx->pairs_by_expert[(size_t)e].empty()) miss_order.push_back(e);
+            ctx->pairs_by_expert[(size_t)e].push_back(p);
             miss_pairs_total++;
         }
     }
@@ -2438,21 +2683,14 @@ int32_t dsv41_moe_forward_tiered(
     if (rc != (int)cudaSuccess) return rc;
 
     // Stream B: stage misses in waves of <= n_slots distinct experts, with LRU replacement.
+    // Host-side pair/grouping arrays are persistent pinned memory owned by ctx.
+    const bool dump_grouped_batch = total_pairs > (long long)DSV41_TIERED_GROUP_THRESHOLD;
     bool prep_waited = false;
     bool overrides_in_flight = false;
     for (size_t base = 0; base < miss_order.size(); base += (size_t)ctx->n_slots) {
         const size_t end = std::min(miss_order.size(), base + (size_t)ctx->n_slots);
-        std::vector<int32_t> wave_pairs;
-        std::vector<int32_t> wave_experts;
-        for (size_t wi = base; wi < end; ++wi) {
-            const int e = miss_order[wi];
-            wave_experts.push_back(e);
-            const auto& v = ctx->pairs_by_expert[e];
-            wave_pairs.insert(wave_pairs.end(), v.begin(), v.end());
-        }
-        if (wave_pairs.empty()) continue;
 
-        // Wait for the previous wave's async override-table upload before reusing pinned host memory.
+        // Wait for the previous wave's async uploads before reusing pinned host buffers.
         if (overrides_in_flight) {
             rc = (int)cudaEventSynchronize(ctx->overrides_copy_event);
             if (rc != (int)cudaSuccess) return rc;
@@ -2461,7 +2699,10 @@ int32_t dsv41_moe_forward_tiered(
         // Fill overrides_host fresh each wave (zero = no override for other experts).
         memset(ctx->overrides_host, 0, (size_t)ctx->n_expert * sizeof(uint64_t));
 
-        for (int e : wave_experts) {
+        int32_t np = 0;
+        int32_t nu = 0;
+        for (size_t wi = base; wi < end; ++wi) {
+            const int e = miss_order[wi];
             const Dsv41ExpertDesc& d = ctx->descs_host[e];
             uint64_t gate_bytes, up_bytes, down_bytes;
             rc = expert_bytes(d, n_embd, n_ff, gate_bytes, up_bytes, down_bytes);
@@ -2469,7 +2710,8 @@ int32_t dsv41_moe_forward_tiered(
 
             int slot = -1;
             for (int s = 0; s < ctx->n_slots; ++s) {
-                if (ctx->slot_expert[s] == e) { slot = s; break; }
+                if (ctx->slots[s].exp_id == e &&
+                    ctx->slots[s].layer_id == ctx->layer_id) { slot = s; break; }
             }
             if (slot >= 0) {
                 ctx->stat_hits++;
@@ -2477,43 +2719,87 @@ int32_t dsv41_moe_forward_tiered(
                 int victim = -1;
                 uint64_t oldest = std::numeric_limits<uint64_t>::max();
                 for (int s = 0; s < ctx->n_slots; ++s) {
-                    if (ctx->slot_expert[s] < 0) { victim = s; break; }
-                    if (ctx->slot_last_use[s] < oldest) {
-                        oldest = ctx->slot_last_use[s];
+                    if (ctx->slots[s].exp_id < 0) { victim = s; break; }
+                    if (ctx->slots[s].last_use < oldest) {
+                        oldest = ctx->slots[s].last_use;
                         victim = s;
                     }
                 }
                 if (victim < 0) return (int)cudaErrorInvalidValue;
-                if (ctx->slot_expert[victim] >= 0) ctx->stat_evictions++;
-                ctx->slot_expert[victim] = e;
+                if (ctx->slots[victim].exp_id >= 0) ctx->stat_evictions++;
+                ctx->slots[victim].layer_id = ctx->layer_id;
+                ctx->slots[victim].exp_id = e;
                 slot = victim;
 
                 uint8_t* dst = ctx->ring_dev + (size_t)slot * (size_t)ctx->slot_bytes;
-                rc = (int)cudaMemcpyAsync(dst, (const void*)d.ptr_gate, (size_t)gate_bytes,
-                                          cudaMemcpyHostToDevice, B);
-                if (rc != (int)cudaSuccess) return rc;
-                rc = (int)cudaMemcpyAsync(dst + gate_bytes, (const void*)d.ptr_up, (size_t)up_bytes,
-                                          cudaMemcpyHostToDevice, B);
-                if (rc != (int)cudaSuccess) return rc;
-                rc = (int)cudaMemcpyAsync(dst + gate_bytes + up_bytes, (const void*)d.ptr_down,
-                                          (size_t)down_bytes, cudaMemcpyHostToDevice, B);
-                if (rc != (int)cudaSuccess) return rc;
+                const bool contiguous =
+                    (d.ptr_up == d.ptr_gate + gate_bytes) &&
+                    (d.ptr_down == d.ptr_up + up_bytes);
+                if (contiguous) {
+                    // (gate, up, down) is packed contiguous in the loader blob: one DMA.
+                    rc = (int)cudaMemcpyAsync(dst, (const void*)d.ptr_gate,
+                                              (size_t)(gate_bytes + up_bytes + down_bytes),
+                                              cudaMemcpyHostToDevice, B);
+                    if (rc != (int)cudaSuccess) return rc;
+                } else {
+                    rc = (int)cudaMemcpyAsync(dst, (const void*)d.ptr_gate, (size_t)gate_bytes,
+                                              cudaMemcpyHostToDevice, B);
+                    if (rc != (int)cudaSuccess) return rc;
+                    rc = (int)cudaMemcpyAsync(dst + gate_bytes, (const void*)d.ptr_up,
+                                              (size_t)up_bytes, cudaMemcpyHostToDevice, B);
+                    if (rc != (int)cudaSuccess) return rc;
+                    rc = (int)cudaMemcpyAsync(dst + gate_bytes + up_bytes,
+                                              (const void*)d.ptr_down, (size_t)down_bytes,
+                                              cudaMemcpyHostToDevice, B);
+                    if (rc != (int)cudaSuccess) return rc;
+                }
                 ctx->stat_copies++;
             }
-            ctx->tick++;
-            ctx->slot_last_use[slot] = ctx->tick;
-            uint8_t* slot_base = ctx->ring_dev + (size_t)slot * (size_t)ctx->slot_bytes;
-            ctx->overrides_host[e] = (uint64_t)slot_base;
-        }
+            if (ctx->tick) *ctx->tick += 1;
+            ctx->slots[slot].last_use = ctx->tick ? *ctx->tick : 0;
+            const uint64_t slot_base =
+                (uint64_t)(ctx->ring_dev + (size_t)slot * (size_t)ctx->slot_bytes);
+            ctx->overrides_host[e] = slot_base;
 
-        // Upload wave pair list + override table on stream B.
-        rc = (int)cudaMemcpyAsync(ctx->pair_dev_b, wave_pairs.data(),
-                                  wave_pairs.size() * sizeof(int32_t), cudaMemcpyHostToDevice, B);
+            ctx->grp_unique_host_b[nu] = e;
+            ctx->grp_offsets_host_b[nu] = np;
+            const auto& pv = ctx->pairs_by_expert[(size_t)e];
+            for (size_t pi = 0; pi < pv.size(); ++pi) {
+                const int32_t p = pv[pi];
+                ctx->wave_pairs_host[np] = p;
+                ctx->grp_sorted_host_b[np] = p;
+                ++np;
+            }
+            ++nu;
+        }
+        if (np <= 0) continue;
+        ctx->grp_offsets_host_b[nu] = np;
+        ctx->grp_nunique_host_b[0] = nu;
+
+        // Upload wave pair list + override table + expert-grouped arrays on stream B.
+        rc = (int)cudaMemcpyAsync(ctx->pair_dev_b, ctx->wave_pairs_host,
+                                  (size_t)np * sizeof(int32_t), cudaMemcpyHostToDevice, B);
         if (rc != (int)cudaSuccess) return rc;
         rc = (int)cudaMemcpyAsync(ctx->overrides_dev, ctx->overrides_host,
                                   (size_t)ctx->n_expert * sizeof(uint64_t),
                                   cudaMemcpyHostToDevice, B);
         if (rc != (int)cudaSuccess) return rc;
+        const bool use_grouped = (np > 1) && dump_grouped_batch;
+        if (use_grouped) {
+            rc = (int)cudaMemcpyAsync(ctx->grp_unique_dev_b, ctx->grp_unique_host_b,
+                                      (size_t)nu * sizeof(int32_t), cudaMemcpyHostToDevice, B);
+            if (rc != (int)cudaSuccess) return rc;
+            rc = (int)cudaMemcpyAsync(ctx->grp_offsets_dev_b, ctx->grp_offsets_host_b,
+                                      (size_t)(nu + 1) * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice, B);
+            if (rc != (int)cudaSuccess) return rc;
+            rc = (int)cudaMemcpyAsync(ctx->grp_sorted_dev_b, ctx->grp_sorted_host_b,
+                                      (size_t)np * sizeof(int32_t), cudaMemcpyHostToDevice, B);
+            if (rc != (int)cudaSuccess) return rc;
+            rc = (int)cudaMemcpyAsync(ctx->grp_nunique_dev_b, ctx->grp_nunique_host_b,
+                                      sizeof(int32_t), cudaMemcpyHostToDevice, B);
+            if (rc != (int)cudaSuccess) return rc;
+        }
         rc = (int)cudaEventRecord(ctx->overrides_copy_event, B);
         if (rc != (int)cudaSuccess) return rc;
         overrides_in_flight = true;
@@ -2525,17 +2811,34 @@ int32_t dsv41_moe_forward_tiered(
         }
         prep_waited = true;
 
-        const int32_t np = (int32_t)wave_pairs.size();
-        rc = launch_gate_up((const block_q8_1*)xq_scratch, descs_dev, ctx->overrides_dev,
-                            ctx->pair_dev_b, expert_ids_dev, h_scratch,
-                            n_embd, n_ff, k, np, swiglu_limit, B);
-        if (rc) return rc;
+        if (use_grouped) {
+            rc = launch_gate_up_grouped((const block_q8_1*)xq_scratch, descs_dev,
+                                        ctx->overrides_dev, ctx->grp_unique_dev_b,
+                                        ctx->grp_offsets_dev_b, ctx->grp_sorted_dev_b,
+                                        ctx->grp_nunique_dev_b, h_scratch,
+                                        n_embd, n_ff, k, np, nu, swiglu_limit, B);
+            if (rc) return rc;
+        } else {
+            rc = launch_gate_up((const block_q8_1*)xq_scratch, descs_dev, ctx->overrides_dev,
+                                ctx->pair_dev_b, expert_ids_dev, h_scratch,
+                                n_embd, n_ff, k, np, swiglu_limit, B);
+            if (rc) return rc;
+        }
         rc = launch_quantize(h_scratch, ctx->pair_dev_b, np, n_ff, (block_q8_1*)hq_scratch, B);
         if (rc) return rc;
-        rc = launch_down((const block_q8_1*)hq_scratch, descs_dev, ctx->overrides_dev,
-                         ctx->pair_dev_b, expert_ids_dev, expert_weights_dev, out_f32,
-                         n_embd, n_ff, k, np, B);
-        if (rc) return rc;
+        if (use_grouped) {
+            rc = launch_down_grouped((const block_q8_1*)hq_scratch, descs_dev,
+                                     ctx->overrides_dev, ctx->grp_unique_dev_b,
+                                     ctx->grp_offsets_dev_b, ctx->grp_sorted_dev_b,
+                                     ctx->grp_nunique_dev_b, expert_weights_dev, out_f32,
+                                     n_embd, n_ff, k, np, nu, B);
+            if (rc) return rc;
+        } else {
+            rc = launch_down((const block_q8_1*)hq_scratch, descs_dev, ctx->overrides_dev,
+                             ctx->pair_dev_b, expert_ids_dev, expert_weights_dev, out_f32,
+                             n_embd, n_ff, k, np, B);
+            if (rc) return rc;
+        }
         ctx->stat_waves++;
     }
 
@@ -2543,21 +2846,71 @@ int32_t dsv41_moe_forward_tiered(
     if (ev != cudaSuccess) return (int)ev;
 
     // Stream A: resident hits run immediately (overlap with B copies and miss computes).
-    if (!res_pairs.empty()) {
-        rc = (int)cudaMemcpyAsync(ctx->pair_dev_a, res_pairs.data(),
-                                  res_pairs.size() * sizeof(int32_t), cudaMemcpyHostToDevice, A);
-        if (rc != (int)cudaSuccess) return rc;
-        const int32_t np = (int32_t)res_pairs.size();
-        rc = launch_gate_up((const block_q8_1*)xq_scratch, descs_dev, nullptr,
-                            ctx->pair_dev_a, expert_ids_dev, h_scratch,
-                            n_embd, n_ff, k, np, swiglu_limit, A);
-        if (rc) return rc;
-        rc = launch_quantize(h_scratch, ctx->pair_dev_a, np, n_ff, (block_q8_1*)hq_scratch, A);
-        if (rc) return rc;
-        rc = launch_down((const block_q8_1*)hq_scratch, descs_dev, nullptr,
-                         ctx->pair_dev_a, expert_ids_dev, expert_weights_dev, out_f32,
-                         n_embd, n_ff, k, np, A);
-        if (rc) return rc;
+    if (res_count > 0) {
+        if (res_count > 1 && dump_grouped_batch) {
+            int32_t np = 0;
+            int32_t nu = 0;
+            for (int e = 0; e < ctx->n_expert; ++e) {
+                const auto& pv = ctx->res_pairs_by_expert[(size_t)e];
+                if (pv.empty()) continue;
+                ctx->grp_unique_host_a[nu] = e;
+                ctx->grp_offsets_host_a[nu] = np;
+                for (size_t pi = 0; pi < pv.size(); ++pi) {
+                    ctx->grp_sorted_host_a[np] = pv[pi];
+                    ++np;
+                }
+                ++nu;
+            }
+            ctx->grp_offsets_host_a[nu] = np;
+            ctx->grp_nunique_host_a[0] = nu;
+
+            rc = (int)cudaMemcpyAsync(ctx->pair_dev_a, ctx->res_pairs_host,
+                                      (size_t)np * sizeof(int32_t), cudaMemcpyHostToDevice, A);
+            if (rc != (int)cudaSuccess) return rc;
+            rc = (int)cudaMemcpyAsync(ctx->grp_unique_dev_a, ctx->grp_unique_host_a,
+                                      (size_t)nu * sizeof(int32_t), cudaMemcpyHostToDevice, A);
+            if (rc != (int)cudaSuccess) return rc;
+            rc = (int)cudaMemcpyAsync(ctx->grp_offsets_dev_a, ctx->grp_offsets_host_a,
+                                      (size_t)(nu + 1) * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice, A);
+            if (rc != (int)cudaSuccess) return rc;
+            rc = (int)cudaMemcpyAsync(ctx->grp_sorted_dev_a, ctx->grp_sorted_host_a,
+                                      (size_t)np * sizeof(int32_t), cudaMemcpyHostToDevice, A);
+            if (rc != (int)cudaSuccess) return rc;
+            rc = (int)cudaMemcpyAsync(ctx->grp_nunique_dev_a, ctx->grp_nunique_host_a,
+                                      sizeof(int32_t), cudaMemcpyHostToDevice, A);
+            if (rc != (int)cudaSuccess) return rc;
+
+            rc = launch_gate_up_grouped((const block_q8_1*)xq_scratch, descs_dev, nullptr,
+                                        ctx->grp_unique_dev_a, ctx->grp_offsets_dev_a,
+                                        ctx->grp_sorted_dev_a, ctx->grp_nunique_dev_a,
+                                        h_scratch, n_embd, n_ff, k, np, nu, swiglu_limit, A);
+            if (rc) return rc;
+            rc = launch_quantize(h_scratch, ctx->pair_dev_a, np, n_ff,
+                                 (block_q8_1*)hq_scratch, A);
+            if (rc) return rc;
+            rc = launch_down_grouped((const block_q8_1*)hq_scratch, descs_dev, nullptr,
+                                     ctx->grp_unique_dev_a, ctx->grp_offsets_dev_a,
+                                     ctx->grp_sorted_dev_a, ctx->grp_nunique_dev_a,
+                                     expert_weights_dev, out_f32, n_embd, n_ff, k, np, nu, A);
+            if (rc) return rc;
+        } else {
+            rc = (int)cudaMemcpyAsync(ctx->pair_dev_a, ctx->res_pairs_host,
+                                      (size_t)res_count * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice, A);
+            if (rc != (int)cudaSuccess) return rc;
+            rc = launch_gate_up((const block_q8_1*)xq_scratch, descs_dev, nullptr,
+                                ctx->pair_dev_a, expert_ids_dev, h_scratch,
+                                n_embd, n_ff, k, res_count, swiglu_limit, A);
+            if (rc) return rc;
+            rc = launch_quantize(h_scratch, ctx->pair_dev_a, res_count, n_ff,
+                                 (block_q8_1*)hq_scratch, A);
+            if (rc) return rc;
+            rc = launch_down((const block_q8_1*)hq_scratch, descs_dev, nullptr,
+                             ctx->pair_dev_a, expert_ids_dev, expert_weights_dev, out_f32,
+                             n_embd, n_ff, k, res_count, A);
+            if (rc) return rc;
+        }
     }
 
     // Join: work queued on stream A after this call observes all stream B atomics.
@@ -2702,7 +3055,7 @@ int32_t dsv41_moe_forward_grouped(
                             ws->cold_expert_reads_dev, st);
     if (rc) return rc;
 
-    rc = launch_gate_up_grouped((const block_q8_1*)xq_scratch, descs_dev,
+    rc = launch_gate_up_grouped((const block_q8_1*)xq_scratch, descs_dev, nullptr,
                                 ws->unique_exp_ids_dev, ws->group_offsets_dev,
                                 ws->sorted_pairs_dev, ws->n_unique_dev, h_scratch,
                                 n_embd, n_ff, k, np, ws->n_expert, swiglu_limit, st);
@@ -2711,7 +3064,7 @@ int32_t dsv41_moe_forward_grouped(
     rc = launch_quantize(h_scratch, nullptr, np, n_ff, (block_q8_1*)hq_scratch, st);
     if (rc) return rc;
 
-    rc = launch_down_grouped((const block_q8_1*)hq_scratch, descs_dev,
+    rc = launch_down_grouped((const block_q8_1*)hq_scratch, descs_dev, nullptr,
                              ws->unique_exp_ids_dev, ws->group_offsets_dev,
                              ws->sorted_pairs_dev, ws->n_unique_dev,
                              expert_weights_dev, out_f32, n_embd, n_ff, k,

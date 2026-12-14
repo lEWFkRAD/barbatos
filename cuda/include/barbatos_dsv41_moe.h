@@ -45,7 +45,8 @@ typedef enum Dsv41QuantType {
 // tier: 0 = tensors are VRAM resident, ptr_* are device pointers.
 //       1 = tensors live in pinned host RAM, ptr_* are pinned host pointers to copy from
 //           (ptr_up == ptr_gate + gate_bytes and ptr_down == ptr_up + up_bytes for the contiguous
-//           loader blob; the stager issues three copies and does not require contiguity).
+//           loader blob; the stager coalesces contiguous blobs into one cudaMemcpyAsync and
+//           otherwise issues three copies).
 // type_gate / type_up / type_down are independent per tensor, so a layer may mix IQ2_XXS and IQ1_S
 // experts, or mix gate/up/down quant types within one expert.
 typedef struct Dsv41ExpertDesc {
@@ -60,6 +61,13 @@ typedef struct Dsv41ExpertDesc {
 
 // Opaque host-side staging context (ring buffer, LRU table, pinned control arrays, events).
 typedef struct Dsv41StagingCtx Dsv41StagingCtx;
+
+// Opaque shared Copy-Engine staging pool. One GPU buffer (e.g. 64 MiB) reused by all
+// sequentially executed layers instead of one private ring per layer (reclaims ~1.8 GiB
+// of VRAM across 40 layers). Ring slots are tagged with (layer_id, expert_id) so the pool
+// is a true cross-layer LRU cache when cold misses are sparse; an expert that hit on
+// layer 17 in one decode step still hits on layer 17 in the next step without a DMA.
+typedef struct Dsv41SharedRing Dsv41SharedRing;
 
 // Cumulative staging counters for one context. deduped_miss_pairs counts duplicate tier-1
 // routed pairs avoided by cross-row batch deduplication: for a batch of `rows` tokens x `k`
@@ -137,6 +145,36 @@ int32_t dsv41_staging_create(
     uint64_t ring_bytes
 );
 int32_t dsv41_staging_destroy(Dsv41StagingCtx* ctx);
+// Create a shared staging ring (one cudaMalloc of `ring_bytes`; 0 selects the 64 MiB default).
+int32_t dsv41_shared_ring_create(Dsv41SharedRing** out_ring, uint64_t ring_bytes);
+int32_t dsv41_shared_ring_destroy(Dsv41SharedRing* ring);
+uint64_t dsv41_shared_ring_bytes(const Dsv41SharedRing* ring);
+uint64_t dsv41_shared_ring_slot_bytes(const Dsv41SharedRing* ring);
+int32_t dsv41_shared_ring_num_slots(const Dsv41SharedRing* ring);
+// Create a per-layer staging context that reuses a shared ring instead of allocating its own
+// VRAM. The slot stride is fixed by the largest expert blob seen on the first attach (rounded
+// up to 256 bytes); a later layer whose largest blob exceeds that stride is rejected.
+// Slots are tagged (layer_id, expert_id) in the shared LRU directory. The shared ring must
+// outlive every context attached to it.
+int32_t dsv41_staging_create_shared(
+    Dsv41StagingCtx** out_ctx,
+    const Dsv41ExpertDesc* descs_host,
+    int32_t n_expert,
+    int32_t n_embd,
+    int32_t n_ff,
+    Dsv41SharedRing* shared_ring,
+    uint32_t layer_id
+);
+// Alias for dsv41_staging_create_shared.
+int32_t dsv41_staging_create_with_shared_ring(
+    Dsv41StagingCtx** out_ctx,
+    const Dsv41ExpertDesc* descs_host,
+    int32_t n_expert,
+    int32_t n_embd,
+    int32_t n_ff,
+    Dsv41SharedRing* shared_ring,
+    uint32_t layer_id
+);
 uint64_t dsv41_staging_slot_bytes(const Dsv41StagingCtx* ctx);
 int32_t dsv41_staging_num_slots(const Dsv41StagingCtx* ctx);
 int32_t dsv41_staging_stats(
@@ -171,6 +209,12 @@ int32_t dsv41_staging_reset_lru(Dsv41StagingCtx* ctx);
 // Tier 1 host pointers must point to pinned host memory (cudaHostAlloc / loader pinned staging).
 // descs_dev must match ctx's descs_host tier/type fields; the streaming kernels read descs_dev for
 // resident hits and type metadata, and use per-expert ring overrides for misses.
+// Host-side control buffers (routing ids, pair lists, override table, grouped expert arrays)
+// are persistent cudaMallocHost pinned memory owned by ctx, so no pageable std::vector copy
+// introduces a hidden host synchronization. Contiguous cold-expert blobs are coalesced into
+// one cudaMemcpyAsync. Waves/resident sets with more than 6 routed pairs dispatch through the
+// expert-grouped IQ kernels (gate/up/swiglu and down) with exact grid.y = n_unique, reading
+// each expert's weights once per tile of up to 8 pairs; <= 6 pairs keeps the flat fast path.
 int32_t dsv41_moe_forward_tiered(
     Dsv41StagingCtx* ctx,
     const float* x_f32,
@@ -228,6 +272,8 @@ int32_t dsv41_grouped_ws_reset_cold_reads(Dsv41GroupedWorkspace* ws, void* strea
 //   - Grouped gate+up+swiglu and down kernels assign one CTA to each (j_tile, unique_expert)
 //     and process all pairs sharing that expert in tiles of G <= 8, reading and dequantizing
 //     each IQ weight block once per tile (reused across all G token inputs in registers).
+//     grid.y = n_expert for CUDA-graph safety in this UVA path (the staged path launches with
+//     exact grid.y = n_unique because the host already knows the wave's unique expert count).
 //   - Descriptor pointers may target Tier-0 VRAM or Tier-1 UVA-mapped pinned host RAM
 //     (pointers from dsv41_host_get_device_ptr / dsv41_malloc_mapped_pinned); no staging ring,
 //     no copies, no cudaStreamSynchronize, no host round-trips.

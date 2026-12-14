@@ -902,6 +902,128 @@ def dequant_mxfp4(raw, rows, cols):
 
 
 # ------------------------------------------------------------------ DSpark
+DSPARK_DENSE_LINEARS = tuple(
+    f"blk.{stage}.{role}.weight" for stage in range(3)
+    for role in ("attn_kv", "attn_output_a", "attn_output_b", "attn_q_a", "attn_q_b",
+                 "ffn_gate_shexp", "ffn_down_shexp", "ffn_up_shexp")
+) + ("fc.weight",)
+
+# First 32 entries per stage of deepseek41-40x384-dspark.prof (1017, not calibrated on 1214).
+DSPARK_SEED = (
+    [97,8,19,33,85,43,36,117,68,47,67,93,92,17,72,5,95,123,3,61,2,101,121,110,62,27,14,65,71,24,73,70],
+    [121,98,109,61,113,126,58,78,24,56,114,82,26,79,63,62,29,100,25,52,10,66,76,49,89,122,115,90,32,19,28,11],
+    [19,101,58,98,97,81,17,103,127,78,6,80,9,122,16,53,12,39,120,102,111,27,83,82,96,84,88,14,49,15,93,51],
+)
+
+
+def load_dspark_ranking(path, stages=3, experts=128):
+    path = pathlib.Path(path)
+    raw = path.read_bytes()
+    count = stages * experts
+    if raw.lstrip().startswith((b'[', b'{')):
+        try:
+            rows = json.loads(raw)
+        except ValueError as e:
+            raise ConvertError(f"invalid DSpark JSON: {e}") from e
+        if isinstance(rows, dict):
+            rows = rows.get('stages')
+        if not isinstance(rows, list) or len(rows) != stages or not all(isinstance(r, list) for r in rows):
+            raise ConvertError(f"expected {stages} DSpark ranking lists")
+        pairs = [(s, e) for s, row in enumerate(rows) for e in row]
+    else:
+        if len(raw) != 20 + count * 8 or struct.unpack_from('<5I', raw) != (1, stages, experts, count, count):
+            raise ConvertError(f"invalid DSpark profile header or size: {path}")
+        pairs = list(struct.iter_unpack('<HH', raw[20:20 + count * 4]))
+    if (any(type(e) is not int or not 0 <= e < experts or s >= stages for s, e in pairs)
+            or len(set(pairs)) != len(pairs)):
+        raise ConvertError(f"duplicate or invalid DSpark ranking entry: {path}")
+    return pairs
+
+
+def q8_0_soa_matrix(x):
+    if x.ndim != 2 or not x.shape[1] or x.shape[1] % 32 or not np.isfinite(x).all():
+        raise ConvertError('expected finite Q8_0 matrix with whole blocks')
+    blocks = np.asarray(x, dtype=np.float32).reshape(-1, 32)
+    d = np.max(np.abs(blocks), axis=1) / np.float32(127)
+    inv = np.divide(np.float32(1), d, out=np.zeros_like(d), where=d > 0)
+    y = blocks * inv[:, None]
+    a = np.abs(y)
+    whole = np.floor(a)
+    q = np.copysign(whole + (a - whole >= 0.5), y).clip(-127, 127)
+    return q.astype(np.int8).tobytes() + d.astype('<f2').tobytes()
+
+
+def dspark_dense_matrix(raw, t, rows, cols):
+    if t.type_name == 'BF16':
+        return (np.frombuffer(raw, '<u2').astype(np.uint32) << 16).view(np.float32).reshape(rows, cols)
+    if t.type_name in ('F16', 'F32'):
+        return np.frombuffer(raw, '<f2' if t.type_name == 'F16' else '<f4').astype(np.float32).reshape(rows, cols)
+    if t.type_name == 'Q8_0':
+        return dequant_q8_0(raw, rows, cols)
+    # GGML K blocks: unpack each group of 32 in logical column order.
+    q5 = t.type_name == 'Q5_K'
+    b = np.frombuffer(raw, np.uint8).reshape(-1, 176 if q5 else 210)
+    out = np.empty((len(b), 256), np.float32)
+    if q5:
+        d, dm = b[:, :4].view('<f2').astype(np.float32).T
+        sc = b[:, 4:16]
+        for j in range(8):
+            scale = sc[:, j] & 63 if j < 4 else (sc[:, j+4] & 15) | ((sc[:, j-4] >> 6) << 4)
+            minimum = sc[:, j+4] & 63 if j < 4 else (sc[:, j+4] >> 4) | ((sc[:, j] >> 6) << 4)
+            k = 48 + 32 * (j // 2)
+            q = ((b[:, k:k+32] >> (4 * (j % 2))) & 15) | (((b[:, 16:48] >> j) & 1) << 4)
+            out[:, j*32:j*32+32] = (d * scale)[:, None] * q - (dm * minimum)[:, None]
+    else:
+        d = b[:, 208:].view('<f2').astype(np.float32)
+        scales = b[:, 192:208].view(np.int8)
+        for j in range(8):
+            k = 64 * (j // 4) + 32 * (j % 2)
+            h = 128 + 32 * (j // 4)
+            q = ((b[:, k:k+32] >> (4 * ((j // 2) % 2))) & 15) | (((b[:, h:h+32] >> (2 * (j % 4))) & 3) << 4)
+            out[:, j*32:j*32+32] = (d * scales[:, 2*j:2*j+2]).repeat(16, axis=1) * (q.astype(np.int16) - 32)
+    return out.reshape(rows, cols)
+
+
+def write_dspark_dense(g, writer):
+    tensors = {t.name: t for t in g.tensors}
+    entries = []
+
+    def chunks():
+        pos = 0
+        for name in DSPARK_DENSE_LINEARS:
+            t = tensors[name]
+            cols, rows = t.shape
+            off = align_up(pos, 256)
+            if off > pos:
+                yield bytes(off - pos)
+            size = rows * cols * 34 // 32
+            entries.append(dict(name=name, rows=rows, cols=cols, offset=off, bytes=size))
+            pos = off + size
+            scales = bytearray()
+            stride = t.expected_bytes() // rows
+            for first in range(0, rows, 128):
+                n = min(128, rows - first)
+                raw = pread_exact(g.path, g.data_start + t.offset + first * stride, n * stride)
+                if t.type_name == 'Q8_0':
+                    blocks = np.frombuffer(raw, np.uint8).reshape(-1, 34)
+                    yield blocks[:, 2:].tobytes()
+                    scales.extend(blocks[:, :2].tobytes())
+                else:
+                    packed = q8_0_soa_matrix(dspark_dense_matrix(raw, t, n, cols))
+                    yield packed[:n * cols]
+                    scales.extend(packed[n * cols:])
+            yield bytes(scales)
+
+    size = writer.add_chunks('dspark/dense', chunks())
+    if size != entries[-1]['offset'] + entries[-1]['bytes']:
+        raise ConvertError('DSpark dense size mismatch')
+    layout = f'# dspark dense v1: name rows cols offset bytes (count {len(entries)}, total {size})\n'
+    layout += ''.join('{name} {rows} {cols} {offset} {bytes}\n'.format(**e) for e in entries)
+    writer.add_bytes('dspark/dense.layout', layout.encode())
+    return dict(section='dspark/dense', layout='dspark/dense.layout', type='Q8_0_SOA', align=256,
+                count=len(entries), bytes=size, tensors=entries)
+
+
 def check_dspark(path):
     if not pathlib.Path(path).is_file():
         raise ConvertError(f"missing input: {path}")
@@ -911,9 +1033,25 @@ def check_dspark(path):
         raise ConvertError(f"{path}: {e}")
     if g.metadata.get("general.architecture") != "dflash":
         raise ConvertError(f"{path} is not a DSpark (dflash) drafter GGUF")
-    for t in g.tensors:
-        if t.name == "fc.weight" and t.type_name in FLOAT_TYPES:
-            raise ConvertError(f"{path}: {t.name} is {t.type_name}, which no decode kernel reads; take the Q8_0 drafter")
+    tensors = {t.name: t for t in g.tensors}
+    # Older small Q8 drafters retain their original nested dense tensors.
+    if g.metadata.get('dflash.block_count') != 3 and g.metadata.get('dflash.expert_count') != 128 and not any(
+            t.name in DSPARK_DENSE_LINEARS and t.type_name != 'Q8_0' for t in g.tensors):
+        return g
+    for key, value in {'dflash.block_count': 3, 'dflash.expert_count': 128, 'dflash.expert_used_count': 3,
+                       'dflash.block_size': 5, 'dflash.embedding_length': 5120, 'dflash.expert_feed_forward_length': 2304,
+                       'dflash.target_layers': [37, 38, 39], 'tokenizer.ggml.mask_token_id': 128799}.items():
+        if g.metadata.get(key) != value:
+            raise ConvertError(f'{path}: expected {key}={value}')
+    for name in DSPARK_DENSE_LINEARS:
+        t = tensors.get(name)
+        if (not t or len(t.shape) != 2 or min(t.shape) <= 0 or t.type_name not in ('Q8_0', 'Q5_K', 'Q6_K', 'BF16', 'F32', 'F16')
+                or t.shape[0] % (256 if t.type_name in ('Q5_K', 'Q6_K') else 32)):
+            raise ConvertError(f"invalid DSpark {name}: {getattr(t, 'type_name', 'missing')}")
+    for name in ('markov_w1.weight', 'markov_w2.weight'):
+        t = tensors.get(name)
+        if not t or t.type_name != 'BF16' or len(t.shape) != 2 or t.shape[0] != 256:
+            raise ConvertError(f'{name} must be rank-256 BF16')
     return g
 
 
@@ -924,8 +1062,8 @@ def dspark_record(path, nvfp4=None):
     return rec
 
 
-def _gguf_without_experts(g, expert_re, writer):
-    keep = [t for t in g.tensors if not expert_re.match(t.name)]
+def _gguf_without_tensors(g, drop, writer):
+    keep = [t for t in g.tensors if not drop(t.name)]
     align = g.alignment
     offsets = []
     pos = 0
@@ -965,7 +1103,7 @@ def _gguf_without_experts(g, expert_re, writer):
     return new_size, keep
 
 
-def write_dspark_nvfp4(g, writer):
+def write_dspark_nvfp4(g, writer, keep=None, profile=None):
     expert_re = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
     stages = sorted({int(m.group(1)) for t in g.tensors if (m := expert_re.match(t.name))})
     if not stages:
@@ -984,6 +1122,8 @@ def write_dspark_nvfp4(g, writer):
             if len(t.shape) != 3:
                 raise ConvertError(f"DSpark {name} is {t.shape}, expected 3D [cols, rows, experts]")
             ne = int(t.shape[2])
+            if ne <= 0:
+                raise ConvertError(f'{name}: empty expert axis')
             if n_expert is None:
                 n_expert = ne
             if ne != n_expert:
@@ -999,6 +1139,36 @@ def write_dspark_nvfp4(g, writer):
             original_expert_bytes += eb
             roles.append((name, t, rows, cols, eb // n_expert))
         stage_plan.append((l, roles))
+
+    full = g.metadata.get('dflash.block_count') == 3
+    if full and (stages != [0, 1, 2] or n_expert != 128):
+        raise ConvertError('expected 3 DSpark stages with 128 experts each')
+    if n_expert is None:
+        raise ConvertError('missing DSpark expert count')
+    orig = n_expert
+    if keep is None:
+        keep = 32 if full else orig
+    n_expert = keep or orig
+    if not min(3, orig) <= n_expert <= orig:
+        raise ConvertError(f'invalid DSpark keep count: {keep}')
+    if profile:
+        pairs = load_dspark_ranking(profile, len(stages), orig)
+        ranked = [[e for s, e in pairs if s == l] for l in stages]
+        source = str(profile)
+        seed = 'basalt-shipped-1017' if pathlib.Path(profile).name == 'deepseek41-40x384-dspark.prof' else 'user-supplied'
+    elif n_expert == orig:
+        ranked = [list(range(orig)) for _ in stages]
+        source = seed = 'all'
+    elif full and n_expert <= 32:
+        ranked = DSPARK_SEED
+        source, seed = 'embedded:deepseek41-40x384-dspark.prof', 'basalt-shipped-1017'
+    else:
+        raise ConvertError('supply --dspark-profile for this expert count')
+    if any(len(row) < n_expert for row in ranked):
+        raise ConvertError('insufficient ranked experts in --dspark-profile')
+    kept_ids = [sorted(row[:n_expert]) for row in ranked]
+    source_bytes = original_expert_bytes
+    original_expert_bytes = source_bytes // orig * n_expert
 
     def role_matrix(raw, t, rows, cols):
         if t.type_name == "Q8_0":
@@ -1022,7 +1192,7 @@ def write_dspark_nvfp4(g, writer):
 
     def chunks():
         for l, roles in stage_plan:
-            for e in range(n_expert):
+            for e in kept_ids[stages.index(l)]:
                 parts = []
                 tail = []
                 for name, t, rows, cols, pb in roles:
@@ -1045,7 +1215,10 @@ def write_dspark_nvfp4(g, writer):
     head = (f"# dspark experts v1: stage gate_type up_type down_type offset blob_bytes "
             f"(n_expert {n_expert}, total {size})\n")
     writer.add_bytes("dspark/experts.layout", (head + "".join(lines)).encode("utf-8"))
-    new_gguf_bytes, keep = _gguf_without_experts(g, expert_re, writer)
+    def drop(name):
+        return expert_re.match(name) or (full and name in DSPARK_DENSE_LINEARS)
+
+    new_gguf_bytes, keep = _gguf_without_tensors(g, drop, writer)
     return {
         "section": "dspark/experts", "layout": "dspark/experts.layout",
         "type": "NVFP4", "type_id": 40, "stages": stages, "n_expert": n_expert,
@@ -1053,7 +1226,10 @@ def write_dspark_nvfp4(g, writer):
         "tail": "fp32 {s_gate, s_up, s_down, 0} per expert",
         "original_expert_bytes": original_expert_bytes,
         "nvfp4_expert_bytes": nvfp4_expert_bytes,
-        "saved_bytes": original_expert_bytes - nvfp4_expert_bytes,
+        "saved_bytes": max(0, original_expert_bytes - nvfp4_expert_bytes),
+        "n_expert_orig": orig, "kept_experts": kept_ids, "source_expert_bytes_all": source_bytes,
+        "ranking_source": source, "ranking_seed": seed,
+        "byte_delta_nvfp4_minus_source": nvfp4_expert_bytes - original_expert_bytes,
         "dspark_gguf_bytes": new_gguf_bytes,
         "kept_tensors": [t.name for t in keep],
     }
@@ -1095,7 +1271,10 @@ def build_pack(args):
             raise ConvertError("hot and cold GGUFs disagree on expert_count")
         hot_sets = load_hot_profile(args.hot_profile, n_layers, n_expert)
 
-    if args.dspark_nvfp4 and not args.dspark:
+    keep = getattr(args, 'dspark_top_experts', getattr(args, 'dspark_keep', None))
+    profile = getattr(args, 'dspark_profile', None)
+    repack = args.dspark_nvfp4 or keep is not None or bool(profile)
+    if repack and not args.dspark:
         raise ConvertError("--dspark-nvfp4 needs --dspark FILE")
     dspark_g = check_dspark(args.dspark) if args.dspark else None
     mmproj = pathlib.Path(args.mmproj) if args.mmproj else None
@@ -1179,11 +1358,13 @@ def build_pack(args):
 
         # 6. DSpark
         dspark_meta = None
-        if args.dspark:
-            if args.dspark_nvfp4:
-                nv = write_dspark_nvfp4(dspark_g, writer)
+        if dspark_g is not None:
+            if repack:
+                nv = write_dspark_nvfp4(dspark_g, writer, keep, profile)
                 dspark_meta = {"section": "dspark/gguf", "bytes": nv["dspark_gguf_bytes"],
                                "architecture": "dflash", "nvfp4": nv}
+                if dspark_g.metadata.get('dflash.block_count') == 3:
+                    dspark_meta['dense'] = write_dspark_dense(dspark_g, writer)
             else:
                 nv = None
                 writer.add_copy("dspark/gguf", args.dspark, 0, pathlib.Path(args.dspark).stat().st_size)
@@ -1242,6 +1423,9 @@ def main():
     ap.add_argument("--name", default=None)
     ap.add_argument("--mmproj", default=None, help="optional deepseek41v projector GGUF")
     ap.add_argument("--dspark", default=None, help="optional DSpark drafter GGUF")
+    ap.add_argument('--dspark-top-experts', '--dspark-keep', type=int, metavar='N',
+                    help='enable NVFP4 repack, keep N per stage (default 32 for 1214, 0 for all)')
+    ap.add_argument('--dspark-profile', help='Basalt .prof or JSON rankings; embedded 1017 seed through Top-32')
     ap.add_argument("--dspark-nvfp4", action="store_true",
                     help="repack DSpark routed experts into NVFP4 type 40 (with --dspark)")
     ap.add_argument("--hybrid-cold-gguf", nargs="+", default=None,

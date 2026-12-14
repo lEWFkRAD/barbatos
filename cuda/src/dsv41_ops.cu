@@ -456,6 +456,7 @@ __global__ void engram_copy_f32_kernel(const float* __restrict__ rows, float* __
 
 // Engram projection: kv_out[r][o] = dot(engram_kv[o][0..6144), rows_f32[r][0..6144)).
 // One warp per output row, NT tokens per weight read; weights are bf16 [5*n_embd][6144].
+template <int NT>
 __global__ void engram_project_kernel(const float* __restrict__ rows_f32, const uint16_t* __restrict__ w,
                                       float* __restrict__ kv_out, int n_rows, int n_embd) {
     constexpr int kIn = BARBATOS_DSV41_OPS_ENGRAM_COLS * BARBATOS_DSV41_OPS_ENGRAM_ROW_VALUES;   // 6144
@@ -463,21 +464,21 @@ __global__ void engram_project_kernel(const float* __restrict__ rows_f32, const 
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int o = blockIdx.x * 8 + warp;
     if (o >= out_dim) return;
-    const int r0 = blockIdx.y * 8;
-    float acc[8];
+    const int r0 = blockIdx.y * NT;
+    float acc[NT];
 #pragma unroll
-    for (int t = 0; t < 8; ++t) acc[t] = 0.f;
+    for (int t = 0; t < NT; ++t) acc[t] = 0.f;
     const uint16_t* wr = w + (size_t) o * kIn;
     for (int c = lane; c < kIn; c += 32) {
         const float wv = bf16_to_f32(wr[c]);
 #pragma unroll
-        for (int t = 0; t < 8; ++t) {
+        for (int t = 0; t < NT; ++t) {
             const int r = r0 + t;
             if (r < n_rows) acc[t] = fmaf(wv, rows_f32[(size_t) r * kIn + c], acc[t]);
         }
     }
 #pragma unroll
-    for (int t = 0; t < 8; ++t) {
+    for (int t = 0; t < NT; ++t) {
         const float s = warp_sum(acc[t]);
         const int r = r0 + t;
         if (lane == 0 && r < n_rows) kv_out[(size_t) r * out_dim + o] = s;
@@ -1384,6 +1385,156 @@ __global__ void __launch_bounds__(256) attn_out_b_kernel(const float* __restrict
     }
 }
 
+// ---- Q8_0 SoA grouped output-A projection ------------------------------------------------------
+
+__device__ __forceinline__ float f16_bits_to_f32(uint16_t b) {
+    return __half2float(__ushort_as_half(b));
+}
+
+__device__ __forceinline__ int32_t q8_round_clamp(float v, float inv) {
+    return max(-127, min(127, __float2int_rn(v * inv)));
+}
+
+__device__ __forceinline__ int32_t pack_q8x4(int32_t a, int32_t b, int32_t c, int32_t d) {
+    const uint32_t u = ((uint32_t) a & 0xffu) | (((uint32_t) b & 0xffu) << 8) |
+                       (((uint32_t) c & 0xffu) << 16) | (((uint32_t) d & 0xffu) << 24);
+    return (int32_t) u;
+}
+
+// One warp per output row within a group; every 16-byte int8 weight chunk (16 weights) is read
+// once and reused across up to NT = 16 attn rows in registers. Lane pairs (2j, 2j+1) own the two
+// halves of one 32-element Q8_0 block, so the block amax is combined with a single xor shuffle
+// and the on-the-fly activation quantization matches f32_to_q8_0_soa (d = amax / 127, rn, clamp).
+template <int NT>
+__global__ void __launch_bounds__(256) attn_out_a_q8_0_soa_kernel(const float* __restrict__ attn,
+                                                                  const int8_t* __restrict__ w_qs,
+                                                                  const uint16_t* __restrict__ w_ds,
+                                                                  float* __restrict__ oa, int n_rows) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp;   // output row within the group: 0..1023
+    if (row >= kAttnOutRank) return;
+    const int g = blockIdx.y;
+    const int r0 = blockIdx.z * NT;
+    const int wrow = g * kAttnOutRank + row;
+    constexpr int kBlocks = kAttnGroupIn / 32;   // 128
+    constexpr int kChunks4 = kAttnGroupIn / 16;  // 256 int4 chunks of 16 int8 weights
+    const int4* wq4 = reinterpret_cast<const int4*>(w_qs + (size_t) wrow * kAttnGroupIn);
+    const uint16_t* wd_row = w_ds + (size_t) wrow * kBlocks;
+    const size_t row_stride = (size_t) kAttnGroupIn * kAttnGroups;
+    const size_t group_off = (size_t) g * kAttnGroupIn;
+
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.f;
+
+    for (int i = lane; i < kChunks4; i += 32) {
+        const int4 w16 = wq4[i];
+        const float dw = f16_bits_to_f32(wd_row[i >> 1]);
+        const float* ap = attn + group_off + (size_t) i * 16;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const int r = r0 + t;
+            if (r < n_rows) {
+                const float* xp = ap + (size_t) r * row_stride;
+                const float4 x0 = *reinterpret_cast<const float4*>(xp);
+                const float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
+                const float4 x2 = *reinterpret_cast<const float4*>(xp + 8);
+                const float4 x3 = *reinterpret_cast<const float4*>(xp + 12);
+                float amax = fmaxf(fmaxf(fabsf(x0.x), fabsf(x0.y)), fmaxf(fabsf(x0.z), fabsf(x0.w)));
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(x1.x), fabsf(x1.y)), fmaxf(fabsf(x1.z), fabsf(x1.w))));
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(x2.x), fabsf(x2.y)), fmaxf(fabsf(x2.z), fabsf(x2.w))));
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(x3.x), fabsf(x3.y)), fmaxf(fabsf(x3.z), fabsf(x3.w))));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                const float d = amax * (1.0f / 127.0f);
+                const float inv = amax > 0.f ? (127.0f / amax) : 0.f;
+                const int32_t q0 = pack_q8x4(q8_round_clamp(x0.x, inv), q8_round_clamp(x0.y, inv),
+                                             q8_round_clamp(x0.z, inv), q8_round_clamp(x0.w, inv));
+                const int32_t q1 = pack_q8x4(q8_round_clamp(x1.x, inv), q8_round_clamp(x1.y, inv),
+                                             q8_round_clamp(x1.z, inv), q8_round_clamp(x1.w, inv));
+                const int32_t q2 = pack_q8x4(q8_round_clamp(x2.x, inv), q8_round_clamp(x2.y, inv),
+                                             q8_round_clamp(x2.z, inv), q8_round_clamp(x2.w, inv));
+                const int32_t q3 = pack_q8x4(q8_round_clamp(x3.x, inv), q8_round_clamp(x3.y, inv),
+                                             q8_round_clamp(x3.z, inv), q8_round_clamp(x3.w, inv));
+                int32_t dot = __dp4a(w16.x, q0, 0);
+                dot = __dp4a(w16.y, q1, dot);
+                dot = __dp4a(w16.z, q2, dot);
+                dot = __dp4a(w16.w, q3, dot);
+                acc[t] = fmaf(dw * d, (float) dot, acc[t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float s = warp_sum(acc[t]);
+        const int r = r0 + t;
+        if (lane == 0 && r < n_rows)
+            oa[(size_t) r * kAttnOutWidth + (size_t) g * kAttnOutRank + row] = s;
+    }
+}
+
+// ---- Dense elementwise / F32 GEMM helpers ------------------------------------------------------
+
+// gv = fminf(g, limit); uv = fminf(fmaxf(u, -limit), limit); out = silu(gv) * uv
+// (Basalt dense_ops.cu ClampedSwiGLU, exact fp32).
+__global__ void __launch_bounds__(256) swiglu_clamped_kernel(const float* __restrict__ gate,
+                                                             const float* __restrict__ up,
+                                                             float* __restrict__ out, int n_elems, float limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_elems) return;
+    const float gv = fminf(gate[i], limit);
+    const float uv = fminf(fmaxf(up[i], -limit), limit);
+    out[i] = (gv / (1.0f + expf(-gv))) * uv;
+}
+
+// Exact fp32 GEMM y[r][o] = sum_c w[o][c] * x[r][c]: one warp per output row, NT = 16 rows per
+// weight pass. Vectorised float4 path when the host verifies 16-byte alignment and in_dim % 4 == 0.
+template <int NT, bool kVec4>
+__global__ void __launch_bounds__(256) gemm_f32_f32_kernel(const float* __restrict__ w,
+                                                           const float* __restrict__ x, float* __restrict__ y,
+                                                           int n_rows, int out_dim, int in_dim) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp;
+    if (row >= out_dim) return;
+    const int r0 = blockIdx.y * NT;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.f;
+    const float* wr = w + (size_t) row * in_dim;
+    if constexpr (kVec4) {
+        const int n4 = in_dim >> 2;
+        const float4* w4 = reinterpret_cast<const float4*>(wr);
+        for (int i = lane; i < n4; i += 32) {
+            const float4 wv = w4[i];
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const int r = r0 + t;
+                if (r < n_rows) {
+                    const float4 xv = reinterpret_cast<const float4*>(x + (size_t) r * in_dim)[i];
+                    acc[t] = fmaf(wv.x, xv.x, acc[t]);
+                    acc[t] = fmaf(wv.y, xv.y, acc[t]);
+                    acc[t] = fmaf(wv.z, xv.z, acc[t]);
+                    acc[t] = fmaf(wv.w, xv.w, acc[t]);
+                }
+            }
+        }
+    } else {
+        for (int c = lane; c < in_dim; c += 32) {
+            const float wv = wr[c];
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const int r = r0 + t;
+                if (r < n_rows) acc[t] = fmaf(wv, x[(size_t) r * in_dim + c], acc[t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float s = warp_sum(acc[t]);
+        const int r = r0 + t;
+        if (lane == 0 && r < n_rows) y[(size_t) r * out_dim + row] = s;
+    }
+}
+
 // ---- launch helpers ----------------------------------------------------------------------------
 
 inline cudaStream_t as_stream(void* s) { return static_cast<cudaStream_t>(s); }
@@ -1548,8 +1699,13 @@ int32_t dsv41_engram_project_bf16_f32(const float* rows_f32, const uint16_t* eng
     if (!rows_f32 || !engram_kv_bf16 || !kv_out) return DSV41_OPS_ERR_ARG;
     if (n_rows < 1 || n_rows > BARBATOS_DSV41_OPS_MAX_ROWS || n_embd < 1) return DSV41_OPS_ERR_ARG;
     const int out_dim = 5 * n_embd;
-    dim3 grid((out_dim + 7) / 8, (n_rows + 7) / 8);
-    engram_project_kernel<<<grid, 256, 0, as_stream(stream)>>>(rows_f32, engram_kv_bf16, kv_out, n_rows, n_embd);
+    const int nt = n_rows > 8 ? 16 : 8;
+    cudaStream_t s = as_stream(stream);
+    dim3 grid((out_dim + 7) / 8, (n_rows + nt - 1) / nt);
+    if (nt == 16)
+        engram_project_kernel<16><<<grid, 256, 0, s>>>(rows_f32, engram_kv_bf16, kv_out, n_rows, n_embd);
+    else
+        engram_project_kernel<8><<<grid, 256, 0, s>>>(rows_f32, engram_kv_bf16, kv_out, n_rows, n_embd);
     return check_launch_host();
 }
 
@@ -1723,15 +1879,33 @@ int32_t dsv41_attn_out_grouped_a_f32(const float* attn, const void* wo_a, int32_
     if (!attn || !wo_a || !oa) return DSV41_OPS_ERR_ARG;
     if (n_rows < 1 || n_rows > BARBATOS_DSV41_OPS_MAX_ROWS) return DSV41_OPS_ERR_ARG;
     cudaStream_t s = as_stream(stream);
-    const int nt = n_rows >= 4 ? 8 : 1;
+    const int nt = n_rows > 8 ? 16 : (n_rows >= 4 ? 8 : 1);
     const dim3 grid(kAttnOutRank / 8, kAttnGroups, (n_rows + nt - 1) / nt);
     if (wo_a_bf16) {
-        if (nt == 8) attn_out_a_kernel<true, 8><<<grid, 256, 0, s>>>(attn, wo_a, oa, n_rows);
+        if (nt == 16) attn_out_a_kernel<true, 16><<<grid, 256, 0, s>>>(attn, wo_a, oa, n_rows);
+        else if (nt == 8) attn_out_a_kernel<true, 8><<<grid, 256, 0, s>>>(attn, wo_a, oa, n_rows);
         else attn_out_a_kernel<true, 1><<<grid, 256, 0, s>>>(attn, wo_a, oa, n_rows);
     } else {
-        if (nt == 8) attn_out_a_kernel<false, 8><<<grid, 256, 0, s>>>(attn, wo_a, oa, n_rows);
+        if (nt == 16) attn_out_a_kernel<false, 16><<<grid, 256, 0, s>>>(attn, wo_a, oa, n_rows);
+        else if (nt == 8) attn_out_a_kernel<false, 8><<<grid, 256, 0, s>>>(attn, wo_a, oa, n_rows);
         else attn_out_a_kernel<false, 1><<<grid, 256, 0, s>>>(attn, wo_a, oa, n_rows);
     }
+    return check_launch_host();
+}
+
+int32_t dsv41_attn_out_grouped_a_q8_0_soa_f32(const float* attn, const void* wo_a_q8_0_soa, float* oa,
+                                              int32_t n_rows, void* stream) {
+    if (!attn || !wo_a_q8_0_soa || !oa) return DSV41_OPS_ERR_ARG;
+    if (n_rows < 1 || n_rows > BARBATOS_DSV41_OPS_MAX_ROWS) return DSV41_OPS_ERR_ARG;
+    cudaStream_t s = as_stream(stream);
+    const int nt = n_rows > 8 ? 16 : (n_rows >= 4 ? 8 : 1);
+    const int8_t* w_qs = reinterpret_cast<const int8_t*>(wo_a_q8_0_soa);
+    const uint16_t* w_ds = reinterpret_cast<const uint16_t*>(
+        static_cast<const uint8_t*>(wo_a_q8_0_soa) + (size_t) kAttnGroups * kAttnOutRank * kAttnGroupIn);
+    const dim3 grid(kAttnOutRank / 8, kAttnGroups, (n_rows + nt - 1) / nt);
+    if (nt == 16) attn_out_a_q8_0_soa_kernel<16><<<grid, 256, 0, s>>>(attn, w_qs, w_ds, oa, n_rows);
+    else if (nt == 8) attn_out_a_q8_0_soa_kernel<8><<<grid, 256, 0, s>>>(attn, w_qs, w_ds, oa, n_rows);
+    else attn_out_a_q8_0_soa_kernel<1><<<grid, 256, 0, s>>>(attn, w_qs, w_ds, oa, n_rows);
     return check_launch_host();
 }
 
@@ -1740,13 +1914,15 @@ int32_t dsv41_attn_out_grouped_b_f32(const float* oa, const void* wo_b, int32_t 
     if (!oa || !wo_b || !out) return DSV41_OPS_ERR_ARG;
     if (n_rows < 1 || n_rows > BARBATOS_DSV41_OPS_MAX_ROWS) return DSV41_OPS_ERR_ARG;
     cudaStream_t s = as_stream(stream);
-    const int nt = n_rows >= 4 ? 8 : 1;
+    const int nt = n_rows > 8 ? 16 : (n_rows >= 4 ? 8 : 1);
     const dim3 grid(BARBATOS_DSV41_OPS_N_EMBD / 8, (n_rows + nt - 1) / nt);
     if (wo_b_bf16) {
-        if (nt == 8) attn_out_b_kernel<true, 8><<<grid, 256, 0, s>>>(oa, wo_b, out, n_rows);
+        if (nt == 16) attn_out_b_kernel<true, 16><<<grid, 256, 0, s>>>(oa, wo_b, out, n_rows);
+        else if (nt == 8) attn_out_b_kernel<true, 8><<<grid, 256, 0, s>>>(oa, wo_b, out, n_rows);
         else attn_out_b_kernel<true, 1><<<grid, 256, 0, s>>>(oa, wo_b, out, n_rows);
     } else {
-        if (nt == 8) attn_out_b_kernel<false, 8><<<grid, 256, 0, s>>>(oa, wo_b, out, n_rows);
+        if (nt == 16) attn_out_b_kernel<false, 16><<<grid, 256, 0, s>>>(oa, wo_b, out, n_rows);
+        else if (nt == 8) attn_out_b_kernel<false, 8><<<grid, 256, 0, s>>>(oa, wo_b, out, n_rows);
         else attn_out_b_kernel<false, 1><<<grid, 256, 0, s>>>(oa, wo_b, out, n_rows);
     }
     return check_launch_host();
@@ -1758,6 +1934,41 @@ int32_t dsv41_attn_out_grouped_f32(const float* attn, const void* wo_a, int32_t 
     int32_t err = dsv41_attn_out_grouped_a_f32(attn, wo_a, wo_a_bf16, oa, n_rows, stream);
     if (err != DSV41_OPS_OK) return err;
     return dsv41_attn_out_grouped_b_f32(oa, wo_b, wo_b_bf16, out, n_rows, stream);
+}
+
+// ---- 6. Dense elementwise / F32 GEMM helpers ---------------------------------------------------
+
+int32_t dsv41_swiglu_clamped_f32(const float* gate, const float* up, float* out, int32_t n_elems, float limit,
+                                 void* stream) {
+    if (!gate || !up || !out) return DSV41_OPS_ERR_ARG;
+    if (n_elems < 0) return DSV41_OPS_ERR_ARG;
+    if (n_elems == 0) return DSV41_OPS_OK;
+    const int grid = (n_elems + 255) / 256;
+    swiglu_clamped_kernel<<<grid, 256, 0, as_stream(stream)>>>(gate, up, out, n_elems, limit);
+    return check_launch_host();
+}
+
+int32_t dsv41_gemm_f32_f32(const float* w_f32, const float* x_f32, float* y_f32, int32_t n_rows, int32_t out_dim,
+                           int32_t in_dim, void* stream) {
+    if (!w_f32 || !x_f32 || !y_f32) return DSV41_OPS_ERR_ARG;
+    if (n_rows < 1 || n_rows > BARBATOS_DSV41_OPS_MAX_ROWS || out_dim < 1 || in_dim < 1) return DSV41_OPS_ERR_ARG;
+    cudaStream_t s = as_stream(stream);
+    const int nt = n_rows > 8 ? 16 : (n_rows >= 4 ? 8 : 1);
+    const dim3 grid((out_dim + 7) / 8, (n_rows + nt - 1) / nt);
+    const bool aligned = ((uintptr_t) w_f32 & 15u) == 0u && ((uintptr_t) x_f32 & 15u) == 0u && (in_dim & 3) == 0;
+#define DSV41_LAUNCH_GEMM_F32(NT, VEC) \
+    gemm_f32_f32_kernel<NT, VEC><<<grid, 256, 0, s>>>(w_f32, x_f32, y_f32, n_rows, out_dim, in_dim)
+    if (aligned) {
+        if (nt == 16) DSV41_LAUNCH_GEMM_F32(16, true);
+        else if (nt == 8) DSV41_LAUNCH_GEMM_F32(8, true);
+        else DSV41_LAUNCH_GEMM_F32(1, true);
+    } else {
+        if (nt == 16) DSV41_LAUNCH_GEMM_F32(16, false);
+        else if (nt == 8) DSV41_LAUNCH_GEMM_F32(8, false);
+        else DSV41_LAUNCH_GEMM_F32(1, false);
+    }
+#undef DSV41_LAUNCH_GEMM_F32
+    return check_launch_host();
 }
 
 }   // extern "C"

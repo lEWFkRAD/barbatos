@@ -738,18 +738,27 @@ pub fn forward_batch_with_prompt_skip(
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("layer {layer}: missing engram_gate weight"))?;
             let kv_out_ptr = f32m(&mut scratch.engram_kv);
+            let engram_in_dim = DSV41_ENGRAM_COLS * super::scratch::DSV41_ENGRAM_ROW_VALUES;
             check_rc(
-                "dsv41_engram_project_bf16_f32",
+                "barbatos_quantize_q8_1_f32(engram)",
                 unsafe {
-                    ffi::dsv41_engram_project_bf16_f32(
+                    ffi::barbatos_quantize_q8_1_f32(
                         rows_f32_ptr,
-                        engram_kv_w.as_ptr() as *const u16,
-                        kv_out_ptr,
+                        scratch.q8_engram.as_mut_ptr(),
                         rows as i32,
-                        h as i32,
+                        engram_in_dim as i32,
                         stream_a.raw(),
                     )
                 },
+            )?;
+            gemm_preq(
+                engram_kv_w,
+                &scratch.q8_engram,
+                kv_out_ptr,
+                rows,
+                (geom.hc_mult + 1) * h,
+                engram_in_dim,
+                stream_a,
             )?;
             let cur_ptr = if cur_is_a {
                 f32m(&mut scratch.streams_a)
@@ -1266,22 +1275,39 @@ pub fn forward_batch_with_prompt_skip(
             },
         )?;
 
-        // 3f. Grouped (o_groups = 8) low-rank output projection (BF16 weights).
+        // 3f. Grouped (o_groups = 8) low-rank output projection (Rung-2B Q8_0 SoA).
         check_rc(
-            "dsv41_attn_out_grouped_f32",
+            "dsv41_attn_out_grouped_a_q8_0_soa_f32",
             unsafe {
-                ffi::dsv41_attn_out_grouped_f32(
+                ffi::dsv41_attn_out_grouped_a_q8_0_soa_f32(
                     f32p(&scratch.attn_out),
                     cvoid(&lw.attn_output_a),
-                    1,
-                    cvoid(&lw.attn_output_b),
-                    1,
                     f32m(&mut scratch.attn_oa),
-                    f32m(&mut scratch.attn_proj),
                     rows as i32,
                     stream_a.raw(),
                 )
             },
+        )?;
+        check_rc(
+            "barbatos_quantize_q8_1_f32(attn_oa)",
+            unsafe {
+                ffi::barbatos_quantize_q8_1_f32(
+                    f32p(&scratch.attn_oa),
+                    scratch.q8_oa.as_mut_ptr(),
+                    rows as i32,
+                    scratch.o_width as i32,
+                    stream_a.raw(),
+                )
+            },
+        )?;
+        gemm_preq(
+            &lw.attn_output_b,
+            &scratch.q8_oa,
+            f32m(&mut scratch.attn_proj),
+            rows,
+            h,
+            scratch.o_width,
+            stream_a,
         )?;
 
         // 3g. mHC post for attention, ping-pong to the other stream buffer.
@@ -1375,13 +1401,13 @@ pub fn forward_batch_with_prompt_skip(
             },
         )?;
 
-        // 3i. Router: gate GEMV + sqrt-softplus top-6 with noaux_tc bias.
+        // 3i. Router: exact F32 gate GEMM + sqrt-softplus top-6 with noaux_tc bias.
         check_rc(
-            "barbatos_q8_0_soa_gemm_preq_f32(router)",
+            "dsv41_gemm_f32_f32(router)",
             unsafe {
-                ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                    cvoid(&lw.ffn_gate_inp),
-                    cvoid(&scratch.q8_h),
+                ffi::dsv41_gemm_f32_f32(
+                    f32p(&lw.ffn_gate_inp),
+                    f32p(&scratch.x_norm),
                     f32m(&mut scratch.router_logits),
                     rows as i32,
                     n_expert as i32,
