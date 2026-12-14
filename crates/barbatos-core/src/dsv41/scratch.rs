@@ -124,6 +124,63 @@ pub fn rope_steps_yarn(
         .collect()
 }
 
+/// Persistent device scratch shared by all 40 layers for Rung-1 zero-sync
+/// expert-grouped MoE (`dsv41_moe_forward_grouped`).
+pub struct Dsv41GroupedWs {
+    ptr: *mut ffi::Dsv41GroupedWorkspace,
+}
+
+unsafe impl Send for Dsv41GroupedWs {}
+unsafe impl Sync for Dsv41GroupedWs {}
+
+impl Dsv41GroupedWs {
+    pub fn create(max_pairs: usize, n_expert: usize) -> Result<Self> {
+        let mut ptr: *mut ffi::Dsv41GroupedWorkspace = std::ptr::null_mut();
+        let rc = unsafe {
+            ffi::dsv41_grouped_ws_create(&mut ptr, max_pairs as i32, n_expert as i32)
+        };
+        if rc != 0 || ptr.is_null() {
+            bail!(
+                "dsv41_grouped_ws_create failed (rc={rc}, max_pairs={max_pairs}, n_expert={n_expert})"
+            );
+        }
+        Ok(Self { ptr })
+    }
+
+    pub fn raw(&self) -> *mut ffi::Dsv41GroupedWorkspace {
+        self.ptr
+    }
+
+    pub fn read_cold_expert_reads(&self, stream: &CudaStream) -> u64 {
+        let dev = unsafe { ffi::dsv41_grouped_ws_cold_reads_dev_ptr(self.ptr) };
+        if dev.is_null() {
+            return 0;
+        }
+        let mut val: u64 = 0;
+        let rc = unsafe {
+            ffi::barbatos_cuda_memcpy_d2h_async(
+                (&mut val as *mut u64) as *mut std::ffi::c_void,
+                dev as *const std::ffi::c_void,
+                std::mem::size_of::<u64>(),
+                stream.raw(),
+            )
+        };
+        if rc == 0 && stream.sync().is_ok() {
+            val
+        } else {
+            0
+        }
+    }
+}
+
+impl Drop for Dsv41GroupedWs {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            let _ = unsafe { ffi::dsv41_grouped_ws_destroy(self.ptr) };
+        }
+    }
+}
+
 /// All device / pinned buffers for one executor.
 pub struct Dsv41Scratch {
     pub max_rows: usize,
@@ -240,6 +297,7 @@ pub struct Dsv41Scratch {
     pub sample_params_pinned: PinnedBuf,
     pub sample_out_ids_dev: DeviceBuf,
     pub sample_out_ids_pinned: PinnedBuf,
+    pub grouped_ws: Dsv41GroupedWs,
 }
 
 impl Dsv41Scratch {
@@ -426,6 +484,7 @@ impl Dsv41Scratch {
             sample_params_pinned: PinnedBuf::alloc(r * sample_size)?,
             sample_out_ids_dev: DeviceBuf::alloc(r * 4)?,
             sample_out_ids_pinned: PinnedBuf::alloc(r * 4)?,
+            grouped_ws: Dsv41GroupedWs::create((r * top_k).max(1024), n_expert)?,
         })
     }
 

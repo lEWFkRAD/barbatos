@@ -1446,31 +1446,56 @@ pub fn forward_batch_with_prompt_skip(
             stream_a,
         )?;
 
-        // 3k. Routed MoE: dual-stream tiered IQ MoE (stream A VRAM hits ||
-        // stream B PCIe 5.0 batch-deduped RAM misses).
-        check_rc(
-            "dsv41_moe_forward_tiered",
-            unsafe {
-                ffi::dsv41_moe_forward_tiered(
-                    lw.staging_ctx,
-                    f32p(&scratch.x_norm),
-                    lw.descs_dev.as_ptr() as *const ffi::Dsv41ExpertDesc,
-                    scratch.exp_ids.as_ptr() as *const i32,
-                    f32p(&scratch.exp_weights),
-                    f32m(&mut scratch.moe_h),
-                    scratch.moe_xq.as_mut_ptr(),
-                    scratch.moe_hq.as_mut_ptr(),
-                    f32m(&mut scratch.moe_out),
-                    rows as i32,
-                    top_k as i32,
-                    h as i32,
-                    n_ff as i32,
-                    geom.swiglu_limit,
-                    stream_a.raw(),
-                    stream_b.raw(),
-                )
-            },
-        )?;
+        // 3k. Routed MoE: Rung-1 zero-sync expert-grouped UVA mode (default)
+        // or legacy dual-stream staged ring fallback (`BARBATOS_DSV41_MOE_MODE=staged`).
+        if weights.config.zero_copy_grouped {
+            check_rc(
+                "dsv41_moe_forward_grouped",
+                unsafe {
+                    ffi::dsv41_moe_forward_grouped(
+                        scratch.grouped_ws.raw(),
+                        f32p(&scratch.x_norm),
+                        lw.descs_dev.as_ptr() as *const ffi::Dsv41ExpertDesc,
+                        scratch.exp_ids.as_ptr() as *const i32,
+                        f32p(&scratch.exp_weights),
+                        f32m(&mut scratch.moe_h),
+                        scratch.moe_xq.as_mut_ptr(),
+                        scratch.moe_hq.as_mut_ptr(),
+                        f32m(&mut scratch.moe_out),
+                        rows as i32,
+                        top_k as i32,
+                        h as i32,
+                        n_ff as i32,
+                        geom.swiglu_limit,
+                        stream_a.raw(),
+                    )
+                },
+            )?;
+        } else {
+            check_rc(
+                "dsv41_moe_forward_tiered",
+                unsafe {
+                    ffi::dsv41_moe_forward_tiered(
+                        lw.staging_ctx,
+                        f32p(&scratch.x_norm),
+                        lw.descs_dev.as_ptr() as *const ffi::Dsv41ExpertDesc,
+                        scratch.exp_ids.as_ptr() as *const i32,
+                        f32p(&scratch.exp_weights),
+                        f32m(&mut scratch.moe_h),
+                        scratch.moe_xq.as_mut_ptr(),
+                        scratch.moe_hq.as_mut_ptr(),
+                        f32m(&mut scratch.moe_out),
+                        rows as i32,
+                        top_k as i32,
+                        h as i32,
+                        n_ff as i32,
+                        geom.swiglu_limit,
+                        stream_a.raw(),
+                        stream_b.raw(),
+                    )
+                },
+            )?;
+        }
         check_rc(
             "barbatos_cuda_vec_add_f32(moe+shexp)",
             unsafe {

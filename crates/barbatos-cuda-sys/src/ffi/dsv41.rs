@@ -54,6 +54,12 @@ pub struct Dsv41StagingCtx {
     _private: [u8; 0],
 }
 
+/// Opaque persistent device scratch for the Rung-1 zero-sync grouped MoE path.
+#[repr(C)]
+pub struct Dsv41GroupedWorkspace {
+    _private: [u8; 0],
+}
+
 extern "C" {
     // ---- Geometry / size helpers ----
     pub fn dsv41_quant_block_bytes(type_: i32) -> i32;
@@ -154,7 +160,51 @@ extern "C" {
         stream_b: *mut c_void,
     ) -> i32;
 
-    // ---- 4. Multi-session non-MoE ops (barbatos_dsv41_ops.h) ----
+    // ---- 4. UVA mapped-pinned host memory helpers ----
+    pub fn dsv41_host_get_device_ptr(
+        out_dev_ptr: *mut *mut c_void,
+        host_ptr: *mut c_void,
+    ) -> i32;
+    pub fn dsv41_malloc_mapped_pinned(
+        out_host_ptr: *mut *mut c_void,
+        out_dev_ptr: *mut *mut c_void,
+        bytes: usize,
+    ) -> i32;
+    pub fn dsv41_free_pinned(host_ptr: *mut c_void);
+
+    // ---- 5. Rung-1 zero-sync expert-grouped MoE ----
+    pub fn dsv41_grouped_ws_create(
+        out_ws: *mut *mut Dsv41GroupedWorkspace,
+        max_pairs: i32,
+        n_expert: i32,
+    ) -> i32;
+    pub fn dsv41_grouped_ws_destroy(ws: *mut Dsv41GroupedWorkspace) -> i32;
+    pub fn dsv41_grouped_ws_cold_reads_dev_ptr(
+        ws: *const Dsv41GroupedWorkspace,
+    ) -> *mut u64;
+    pub fn dsv41_grouped_ws_reset_cold_reads(
+        ws: *mut Dsv41GroupedWorkspace,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn dsv41_moe_forward_grouped(
+        ws: *mut Dsv41GroupedWorkspace,
+        x_f32: *const f32,
+        descs_dev: *const Dsv41ExpertDesc,
+        expert_ids_dev: *const i32,
+        expert_weights_dev: *const f32,
+        h_scratch: *mut f32,
+        xq_scratch: *mut c_void,
+        hq_scratch: *mut c_void,
+        out_f32: *mut f32,
+        rows: i32,
+        k: i32,
+        n_embd: i32,
+        n_ff: i32,
+        swiglu_limit: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    // ---- 6. Multi-session non-MoE ops (barbatos_dsv41_ops.h) ----
     pub fn dsv41_ops_hc_mixes_workspace_floats(n_rows: i32) -> u64;
     pub fn dsv41_ops_sparse_mqa_workspace_floats(n_rows: i32, n_sel: i32) -> u64;
     pub fn dsv41_ops_compress_workspace_bytes(n_rows: i32) -> u64;

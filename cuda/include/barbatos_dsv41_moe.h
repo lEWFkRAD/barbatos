@@ -190,6 +190,68 @@ int32_t dsv41_moe_forward_tiered(
     void* stream_b
 );
 
+// ---- 4. UVA mapped-pinned host memory helpers ----
+// Resolve the device-accessible alias of an existing pinned/mapped host allocation with
+// cudaHostGetDevicePointer. Used to populate Tier-1 expert descriptor pointers with UVA
+// device addresses so the grouped kernels read host RAM directly without a staging copy.
+int32_t dsv41_host_get_device_ptr(void** out_dev_ptr, void* host_ptr);
+// Allocate `bytes` of pinned, device-mapped host memory (cudaHostAllocMapped) and return both
+// the host pointer (for DMA-free CPU access and cudaFreeHost) and its UVA device alias.
+int32_t dsv41_malloc_mapped_pinned(void** out_host_ptr, void** out_dev_ptr, size_t bytes);
+// Free a pinned host allocation produced by dsv41_malloc_mapped_pinned (or cudaHostAlloc).
+void dsv41_free_pinned(void* host_ptr);
+
+// ---- 5. Rung-1 zero-sync expert-grouped MoE ----
+// Persistent device scratch shared by all 40 layers: expert-grouping arrays (unique ids,
+// group offsets, sorted pairs, n_unique) plus an optional cold-expert-read counter.
+// Allocated once per executor; tiny (~8 KiB + padding for max_pairs up to 1024).
+typedef struct Dsv41GroupedWorkspace Dsv41GroupedWorkspace;
+
+// Create the persistent grouped workspace. max_pairs must cover rows * k (e.g. 64 * 16 = 1024;
+// <= 0 selects 1024). n_expert must be 1..384. The cold expert read counter starts at zero.
+int32_t dsv41_grouped_ws_create(
+    Dsv41GroupedWorkspace** out_ws,
+    int32_t max_pairs,
+    int32_t n_expert
+);
+int32_t dsv41_grouped_ws_destroy(Dsv41GroupedWorkspace* ws);
+// Device pointer to the cumulative uint64 counter of unique Tier-1 experts touched. Telemetry
+// can copy it out later; it is never read on the host by dsv41_moe_forward_grouped.
+uint64_t* dsv41_grouped_ws_cold_reads_dev_ptr(const Dsv41GroupedWorkspace* ws);
+// Asynchronously reset the cold expert read counter on `stream`.
+int32_t dsv41_grouped_ws_reset_cold_reads(Dsv41GroupedWorkspace* ws, void* stream);
+
+// Zero-host-sync, expert-grouped MoE forward (CUDA-graph compatible, single stream):
+//   - dsv41_group_pairs_kernel buckets all rows*k routed pairs by expert on device (1 block,
+//     384 shared-memory bins): unique_exp_ids[n_unique], group_offsets[n_unique+1],
+//     sorted_pairs[rows*k], n_unique.
+//   - Grouped gate+up+swiglu and down kernels assign one CTA to each (j_tile, unique_expert)
+//     and process all pairs sharing that expert in tiles of G <= 8, reading and dequantizing
+//     each IQ weight block once per tile (reused across all G token inputs in registers).
+//   - Descriptor pointers may target Tier-0 VRAM or Tier-1 UVA-mapped pinned host RAM
+//     (pointers from dsv41_host_get_device_ptr / dsv41_malloc_mapped_pinned); no staging ring,
+//     no copies, no cudaStreamSynchronize, no host round-trips.
+//   - out_f32 is zeroed internally; accumulation uses atomicAdd within this single stream.
+// xq_scratch: [rows, n_embd/32] block_q8_1; hq_scratch: [rows*k, n_ff/32] block_q8_1;
+// h_scratch: [rows*k, n_ff] float; out_f32: [rows, n_embd] float.
+int32_t dsv41_moe_forward_grouped(
+    Dsv41GroupedWorkspace* ws,
+    const float* x_f32,
+    const Dsv41ExpertDesc* descs_dev,
+    const int32_t* expert_ids_dev,
+    const float* expert_weights_dev,
+    float* h_scratch,
+    void* xq_scratch,
+    void* hq_scratch,
+    float* out_f32,
+    int32_t rows,
+    int32_t k,
+    int32_t n_embd,
+    int32_t n_ff,
+    float swiglu_limit,
+    void* stream
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -35,7 +35,7 @@ use anyhow::{bail, Result};
 use barbatos_cuda_sys::{ffi, CudaStream};
 
 use super::engram::{PrefetchStatsSnapshot, SessionStep, SlotEngramSnapshot, SlotEngramState};
-use super::forward::{forward_batch, ForwardBatch};
+use super::forward::{forward_batch_with_prompt_skip, ForwardBatch, PrefillPromptSkipPolicy};
 use super::scratch::{
     check_rc, Dsv41SampleParamsGpu, Dsv41Scratch, DSV41_MAX_ROWS, DSV41_MAX_SLOTS,
 };
@@ -202,6 +202,9 @@ pub struct Dsv41SlotSegment {
     pub pos0: i32,
     /// Absolute position of the last forwarded row + 1.
     pub next_pos: usize,
+    /// Authoritative prompt length for this slot's session, used by the
+    /// Basalt 0.7.2 Layer-20 prompt-skip policy.
+    pub prompt_len: usize,
 }
 
 /// Planned flat batch for one executor step (pure, GPU-free planning).
@@ -455,6 +458,7 @@ pub fn plan_step_batch(
             is_prefill,
             pos0: pos0 as i32,
             next_pos,
+            prompt_len: rt.prompt_len,
         });
     }
 
@@ -468,6 +472,24 @@ pub fn plan_step_batch(
         .validate(cfg.max_rows, cfg.max_batch_sessions)
         .map_err(|e| format!("{e}"))?;
     Ok(batch)
+}
+
+/// Build the Basalt 0.7.2 Layer-20 prompt-skip policy for a planned step.
+///
+/// The prompt ends are taken from each planned segment's authoritative
+/// `prompt_len` and stay aligned with `plan.engram_steps` (both are in
+/// scheduling order). Decode segments contribute their prompt length too,
+/// but `max_layer_for_batch` refuses to skip whenever any segment is a
+/// single-token decode step.
+pub fn prompt_skip_policy_for_segments(
+    segments: &[Dsv41SlotSegment],
+) -> PrefillPromptSkipPolicy {
+    PrefillPromptSkipPolicy::new(
+        segments
+            .iter()
+            .map(|seg| seg.prompt_len as i64)
+            .collect(),
+    )
 }
 
 /// FNV-1a 64-bit hash of a token prefix (used to key Engram snapshots).
@@ -649,6 +671,9 @@ pub struct Dsv41StepOutput {
     pub route_total: usize,
     /// True when this step performed a periodic `expert-profile.bin` flush.
     pub profile_flushed: bool,
+    /// True when the Layer-20 prompt-skip policy skipped trailing layers on
+    /// this step's pure-prefill batch.
+    pub prompt_skip_applied: bool,
 }
 
 /// Multi-session DeepSeek-V4.1-Flash executor.
@@ -665,6 +690,8 @@ pub struct Dsv41Executor {
     pub profile_dirty: bool,
     pub last_profile_flush_step: u64,
     pub profile_flushes: u64,
+    /// Count of executor steps where the Layer-20 prompt-skip fired.
+    pub prompt_skip_steps: u64,
 }
 
 impl Dsv41Executor {
@@ -712,6 +739,7 @@ impl Dsv41Executor {
             profile_dirty: false,
             last_profile_flush_step: 0,
             profile_flushes: 0,
+            prompt_skip_steps: 0,
         })
     }
 
@@ -870,13 +898,18 @@ impl Dsv41Executor {
             engram_steps: &plan.engram_steps,
             engram_keep: None,
         };
-        forward_batch(
+        let skip_policy = prompt_skip_policy_for_segments(&plan.segments);
+        let skip_stats = forward_batch_with_prompt_skip(
             &self.weights,
             &mut self.scratch,
             &self.stream_a,
             &self.stream_b,
             &batch,
+            &skip_policy,
         )?;
+        if skip_stats.skipped {
+            self.prompt_skip_steps += 1;
+        }
 
         // ---- Stage per-segment sampling params + launch top-k/top-p ----
         let n_vocab = self.scratch.n_vocab;
@@ -1068,6 +1101,7 @@ impl Dsv41Executor {
             route_hot_hits,
             route_total,
             profile_flushed,
+            prompt_skip_applied: skip_stats.skipped,
         })
     }
 
@@ -1537,5 +1571,104 @@ mod tests {
         assert!(validate_step_batch_bounds(&past_ctx, 4, 128)
             .unwrap_err()
             .contains(">= max_ctx"));
+    }
+
+    fn skip_max_layer_for_plan(plan: &Dsv41StepBatch) -> usize {
+        let slot_ids: Vec<i32> = plan.rows.iter().map(|r| r.slot_id as i32).collect();
+        let positions: Vec<i32> = plan.rows.iter().map(|r| r.position).collect();
+        let tokens: Vec<i32> = plan.rows.iter().map(|r| r.token).collect();
+        let batch = ForwardBatch {
+            slot_ids: &slot_ids,
+            positions: &positions,
+            tokens: &tokens,
+            engram_steps: &plan.engram_steps,
+            engram_keep: None,
+        };
+        let policy = prompt_skip_policy_for_segments(&plan.segments);
+        super::super::forward::max_layer_for_batch(40, &batch, &policy)
+    }
+
+    fn single_prefill_plan(prompt_len: usize, chunk_pos: Option<usize>) -> Dsv41StepBatch {
+        let mut pool = small_pool(1, 64);
+        let mut runtimes: Vec<Dsv41SlotRuntime> = (0..1).map(Dsv41SlotRuntime::new).collect();
+        let cfg = small_cfg(64, 1, 64);
+        let tokens: Vec<i32> = (0..prompt_len as i32).collect();
+        let sid = pool.admit(&tokens, Priority::Interactive).unwrap();
+        let start = chunk_pos.unwrap_or(0);
+        let mut state = SlotEngramState::new();
+        state.set_from_prefix(&tokens, start).unwrap();
+        runtimes[sid].prompt_len = prompt_len;
+        runtimes[sid].chunk_pos = start;
+        runtimes[sid].engram_state = state;
+        plan_step_batch(&mut pool, &mut runtimes, &cfg).unwrap()
+    }
+
+    #[test]
+    fn prompt_skip_fires_only_on_long_pure_prefill_chunks_before_prompt_end() {
+        if super::super::forward::prompt_skip_disabled_by_env() {
+            return;
+        }
+        // Rightmost forwarded token of the 64-row chunk is at position 63.
+        // prompt_len 2732 -> 2732 - 1 - 63 = 2668 tokens remain (tail, all 40).
+        let tail = single_prefill_plan(2732, None);
+        assert_eq!(tail.rows.len(), 64);
+        assert_eq!(skip_max_layer_for_plan(&tail), 40);
+
+        // One token further from the end (2669 > 2668): layers 21..39 skip.
+        let far = single_prefill_plan(2733, None);
+        assert_eq!(far.rows.len(), 64);
+        assert_eq!(skip_max_layer_for_plan(&far), 21);
+        assert_eq!(far.segments[0].prompt_len, 2733);
+        let policy = prompt_skip_policy_for_segments(&far.segments);
+        assert_eq!(policy.prompt_ends, vec![2733]);
+        assert!(policy.enabled);
+
+        // Longer prompt, later chunk still > 2668 tokens from prompt end skips.
+        let later_far = single_prefill_plan(4000, Some(1000));
+        assert_eq!(skip_max_layer_for_plan(&later_far), 21);
+        // Later chunk inside the 2668-token tail runs all 40 layers.
+        let later_tail = single_prefill_plan(4000, Some(1335));
+        assert_eq!(later_tail.rows.len(), 64);
+        assert_eq!(skip_max_layer_for_plan(&later_tail), 40);
+    }
+
+    #[test]
+    fn prompt_skip_disabled_on_prompt_tail_and_mixed_decode_step() {
+        if super::super::forward::prompt_skip_disabled_by_env() {
+            return;
+        }
+        // Prompt tail within 2668 tokens of the end always runs all 40 layers.
+        let tail = single_prefill_plan(3000, Some(2950));
+        assert_eq!(skip_max_layer_for_plan(&tail), 40);
+
+        // Mixed decode + far-from-end prefill: decode row disables skip.
+        let mut pool = small_pool(2, 64);
+        let mut runtimes: Vec<Dsv41SlotRuntime> = (0..2).map(Dsv41SlotRuntime::new).collect();
+        let cfg = small_cfg(64, 2, 64);
+
+        let a_tokens: Vec<i32> = (0..2800).collect();
+        let a_sid = pool.admit(&a_tokens, Priority::Interactive).unwrap();
+        runtimes[a_sid].prompt_len = a_tokens.len();
+        runtimes[a_sid].chunk_pos = 0;
+
+        let b_prompt = vec![1, 2, 3, 4];
+        let b_sid = pool.admit(&b_prompt, Priority::Interactive).unwrap();
+        pool.finish_prefill(b_sid).unwrap();
+        pool.push_token(b_sid, 99).unwrap();
+        runtimes[b_sid].prompt_len = b_prompt.len();
+        runtimes[b_sid].chunk_pos = b_prompt.len();
+        let mut bstate = SlotEngramState::new();
+        bstate.set_from_prefix(&b_prompt, b_prompt.len()).unwrap();
+        runtimes[b_sid].engram_state = bstate;
+
+        let mixed = plan_step_batch(&mut pool, &mut runtimes, &cfg).unwrap();
+        assert!(mixed.segments.iter().any(|s| !s.is_prefill));
+        let policy = prompt_skip_policy_for_segments(&mixed.segments);
+        assert_eq!(policy.prompt_ends.len(), mixed.engram_steps.len());
+        assert_eq!(skip_max_layer_for_plan(&mixed), 40);
+
+        // Pure-prefill version of slot A alone would skip.
+        let pure = single_prefill_plan(2800, None);
+        assert_eq!(skip_max_layer_for_plan(&pure), 21);
     }
 }

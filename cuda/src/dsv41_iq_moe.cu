@@ -1219,6 +1219,304 @@ __device__ __forceinline__ Dsv41Offsets dsv41_offsets(const Dsv41ExpertDesc& d,
 }
 
 // ============================================================================
+// Rung-1 expert-grouped weight reuse: split each IQ vec_dot into a weight-only
+// decode (performed ONCE per 32-value chunk) and a lightweight apply against
+// one block_q8_1 activation vector. A tile of up to 8 pairs sharing an expert
+// therefore decodes its weight block once and reuses the decoded registers for
+// all G token inputs, cutting HBM / PCIe zero-copy traffic by up to 8x.
+// ============================================================================
+struct DecIQ1S { int g0[4]; int g1[4]; float d1q; float delta; };
+__device__ __forceinline__ DecIQ1S decode_iq1_s(const uint8_t* __restrict__ row,
+                                                int kbx, int iqs) {
+    const block_iq1_s* bq1 = (const block_iq1_s*)row + kbx;
+    const int qs_packed = get_int_b2(bq1->qs, iqs);
+    const uint8_t* qs = (const uint8_t*)&qs_packed;
+    const int qh = bq1->qh[iqs];
+    DecIQ1S d;
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        const int grid = iq1s_grid_gpu[qs[idx] | (((qh >> (3 * idx)) & 0x07) << 8)];
+        d.g0[idx] = (grid >> 0) & 0x0F0F0F0F;
+        d.g1[idx] = (grid >> 4) & 0x0F0F0F0F;
+    }
+    d.d1q = __half2float(bq1->d) * (float)(((qh >> 11) & 0x0E) + 1);
+    d.delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+    return d;
+}
+__device__ __forceinline__ float apply_iq1_s(const DecIQ1S& d, const block_q8_1* __restrict__ x,
+                                             int iqs) {
+    int sumi = 0, sumy = 0;
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        const int u0 = get_int_b4(x[iqs].qs, 2 * idx + 0);
+        const int u1 = get_int_b4(x[iqs].qs, 2 * idx + 1);
+        sumi = DSV41_DP4A(d.g0[idx], u0, sumi);
+        sumi = DSV41_DP4A(d.g1[idx], u1, sumi);
+        sumy = DSV41_DP4A(u0, 0x01010101, sumy);
+        sumy = DSV41_DP4A(u1, 0x01010101, sumy);
+    }
+    return d.d1q * __low2float(x[iqs].ds) * ((float)sumi + d.delta * (float)sumy);
+}
+
+struct DecIQ1M { int g0[4]; int g1[4]; float delta[4]; float dbase; float sc0; float sc1; };
+__device__ __forceinline__ DecIQ1M decode_iq1_m(const uint8_t* __restrict__ row,
+                                                int kbx, int iqs) {
+    const block_iq1_m* bq1 = (const block_iq1_m*)row + kbx;
+    const int qs_packed = get_int_b4(bq1->qs, iqs);
+    const uint8_t* qsb = (const uint8_t*)&qs_packed;
+    DecIQ1M d;
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        const int qhl = bq1->qh[2 * iqs + idx / 2] >> (4 * (idx % 2));
+        const int grid = iq1s_grid_gpu[qsb[idx] | ((qhl & 0x07) << 8)];
+        d.g0[idx] = (grid >> 0) & 0x0F0F0F0F;
+        d.g1[idx] = (grid >> 4) & 0x0F0F0F0F;
+        d.delta[idx] = -1.0f + IQ1M_DELTA - (qhl & 0x08) * (2.0f * IQ1M_DELTA / 0x08);
+    }
+    const uint16_t* sc = (const uint16_t*)bq1->scales;
+    iq1m_scale_t scale;
+    scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+    d.dbase = __half2float(scale.f16);
+    const int tmp = sc[iqs / 2] >> (6 * (iqs % 2));
+    d.sc0 = (float)(2 * ((tmp >> 0) & 0x07) + 1);
+    d.sc1 = (float)(2 * ((tmp >> 3) & 0x07) + 1);
+    return d;
+}
+__device__ __forceinline__ float apply_iq1_m(const DecIQ1M& d, const block_q8_1* __restrict__ x,
+                                             int iqs) {
+    int sumi[2] = {0, 0};
+    float sumf[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        const int u0 = get_int_b4(x[iqs].qs, 2 * idx + 0);
+        const int u1 = get_int_b4(x[iqs].qs, 2 * idx + 1);
+        const int grp = idx / 2;
+        sumi[grp] = DSV41_DP4A(d.g0[idx], u0, sumi[grp]);
+        sumi[grp] = DSV41_DP4A(d.g1[idx], u1, sumi[grp]);
+        int sumy = 0;
+        sumy = DSV41_DP4A(u0, 0x01010101, sumy);
+        sumy = DSV41_DP4A(u1, 0x01010101, sumy);
+        sumf[grp] += d.delta[idx] * sumy;
+    }
+    const float dd = d.dbase * __low2float(x[iqs].ds);
+    return dd * (((float)sumi[0] + sumf[0]) * d.sc0 + ((float)sumi[1] + sumf[1]) * d.sc1);
+}
+
+struct DecIQ2XXS { int g0[4]; int g1[4]; int ls; float dbase; };
+__device__ __forceinline__ DecIQ2XXS decode_iq2_xxs(const uint8_t* __restrict__ row,
+                                                    int kbx, int iqs) {
+    const block_iq2_xxs* bq2 = (const block_iq2_xxs*)row + kbx;
+    const int q2 = get_int_b2(bq2->qs, iqs);
+    const uint32_t aux32 = (uint32_t)get_int_b2(bq2->qs, iqs + 1);
+    DecIQ2XXS d;
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[packed_byte((uint32_t)q2, idx)];
+        const uint32_t signs = unpack_ksigns((uint8_t)(aux32 >> (7 * idx)));
+        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+        d.g0[idx] = __vsub4(grid_pos.x ^ signs0, signs0);
+        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+        d.g1[idx] = __vsub4(grid_pos.y ^ signs1, signs1);
+    }
+    d.ls = (int)(aux32 >> 27) | 1;
+    d.dbase = __half2float(bq2->d);
+    return d;
+}
+__device__ __forceinline__ float apply_iq2_xxs(const DecIQ2XXS& d,
+                                               const block_q8_1* __restrict__ x, int iqs) {
+    int sumi = 0;
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        const int u0 = get_int_b4(x[iqs / 2].qs, 2 * idx + 0);
+        const int u1 = get_int_b4(x[iqs / 2].qs, 2 * idx + 1);
+        sumi = DSV41_DP4A(d.g0[idx], u0, sumi);
+        sumi = DSV41_DP4A(d.g1[idx], u1, sumi);
+    }
+    sumi = sumi * d.ls / 8;
+    return d.dbase * __low2float(x[iqs / 2].ds) * sumi;
+}
+
+struct DecIQ2XS { int g0[4]; int g1[4]; int ls0; int ls1; float dbase; };
+__device__ __forceinline__ DecIQ2XS decode_iq2_xs(const uint8_t* __restrict__ row,
+                                                  int kbx, int iqs) {
+    const block_iq2_xs* bq2 = (const block_iq2_xs*)row + kbx;
+    const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
+    const uint16_t* q2 = (const uint16_t*)&q2_packed;
+    DecIQ2XS d;
+    d.ls0 = bq2->scales[iqs / 2] & 0x0F;
+    d.ls1 = bq2->scales[iqs / 2] >> 4;
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[idx] & 0x1FF];
+        const uint32_t signs = unpack_ksigns((uint8_t)(q2[idx] >> 9));
+        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+        d.g0[idx] = __vsub4(grid_pos.x ^ signs0, signs0);
+        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+        d.g1[idx] = __vsub4(grid_pos.y ^ signs1, signs1);
+    }
+    d.dbase = __half2float(bq2->d);
+    return d;
+}
+__device__ __forceinline__ float apply_iq2_xs(const DecIQ2XS& d, const block_q8_1* __restrict__ x,
+                                              int iqs) {
+    int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        const int u0 = get_int_b4(x[iqs / 2].qs, 2 * idx + 0);
+        const int u1 = get_int_b4(x[iqs / 2].qs, 2 * idx + 1);
+        if (idx < 2) {
+            sumi0 = DSV41_DP4A(d.g0[idx], u0, sumi0);
+            sumi0 = DSV41_DP4A(d.g1[idx], u1, sumi0);
+        } else {
+            sumi1 = DSV41_DP4A(d.g0[idx], u0, sumi1);
+            sumi1 = DSV41_DP4A(d.g1[idx], u1, sumi1);
+        }
+    }
+    const int sumi = (sumi0 * d.ls0 + sumi1 * d.ls1 + (sumi0 + sumi1) / 2) / 4;
+    return d.dbase * __low2float(x[iqs / 2].ds) * sumi;
+}
+
+struct DecIQ2S { int g0[4]; int g1[4]; int ls0; int ls1; float dbase; };
+__device__ __forceinline__ DecIQ2S decode_iq2_s(const uint8_t* __restrict__ row,
+                                                int kbx, int iqs) {
+    const block_iq2_s* bq2 = (const block_iq2_s*)row + kbx;
+    const int qs_packed = get_int_b2(bq2->qs, iqs / 2);
+    const int qh = bq2->qh[iqs / 2];
+    const int signs_packed_32 = get_int_b2(bq2->qs, QK_K / 32 + iqs / 2);
+    DecIQ2S d;
+    d.ls0 = bq2->scales[iqs / 2] & 0x0F;
+    d.ls1 = bq2->scales[iqs / 2] >> 4;
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        const int l0 = 2 * idx;
+        const int* grid_pos = (const int*)(iq2s_grid + (packed_byte((uint32_t)qs_packed, idx) |
+                                                        ((qh << (8 - l0)) & 0x300)));
+        const uint32_t sgn = packed_byte((uint32_t)signs_packed_32, idx);
+        const int signs0 = __vcmpne4(((sgn & 0x03) << 7) | ((sgn & 0x0C) << 21), 0x00000000);
+        const int signs1 = __vcmpne4(((sgn & 0x30) << 3) | ((sgn & 0xC0) << 17), 0x00000000);
+        d.g0[idx] = __vsub4(grid_pos[0] ^ signs0, signs0);
+        d.g1[idx] = __vsub4(grid_pos[1] ^ signs1, signs1);
+    }
+    d.dbase = __half2float(bq2->d);
+    return d;
+}
+__device__ __forceinline__ float apply_iq2_s(const DecIQ2S& d, const block_q8_1* __restrict__ x,
+                                             int iqs) {
+    int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        const int u0 = get_int_b4(x[iqs / 2].qs, 2 * idx + 0);
+        const int u1 = get_int_b4(x[iqs / 2].qs, 2 * idx + 1);
+        if (idx < 2) {
+            sumi0 = DSV41_DP4A(d.g0[idx], u0, sumi0);
+            sumi0 = DSV41_DP4A(d.g1[idx], u1, sumi0);
+        } else {
+            sumi1 = DSV41_DP4A(d.g0[idx], u0, sumi1);
+            sumi1 = DSV41_DP4A(d.g1[idx], u1, sumi1);
+        }
+    }
+    const int sumi = (sumi0 * d.ls0 + sumi1 * d.ls1 + (sumi0 + sumi1) / 2) / 4;
+    return d.dbase * __low2float(x[iqs / 2].ds) * sumi;
+}
+
+template <int TY> struct QTG;
+template <> struct QTG<19> {
+    static constexpr int ipb = 8, step = 1;
+    using Dec = DecIQ1S;
+    __device__ static Dec decode(const uint8_t* r, int k, int i) { return decode_iq1_s(r, k, i); }
+    __device__ static float apply(const Dec& d, const block_q8_1* x, int i) {
+        return apply_iq1_s(d, x, i);
+    }
+};
+template <> struct QTG<29> {
+    static constexpr int ipb = 8, step = 1;
+    using Dec = DecIQ1M;
+    __device__ static Dec decode(const uint8_t* r, int k, int i) { return decode_iq1_m(r, k, i); }
+    __device__ static float apply(const Dec& d, const block_q8_1* x, int i) {
+        return apply_iq1_m(d, x, i);
+    }
+};
+template <> struct QTG<16> {
+    static constexpr int ipb = 8, step = 2;
+    using Dec = DecIQ2XXS;
+    __device__ static Dec decode(const uint8_t* r, int k, int i) { return decode_iq2_xxs(r, k, i); }
+    __device__ static float apply(const Dec& d, const block_q8_1* x, int i) {
+        return apply_iq2_xxs(d, x, i);
+    }
+};
+template <> struct QTG<17> {
+    static constexpr int ipb = 8, step = 2;
+    using Dec = DecIQ2XS;
+    __device__ static Dec decode(const uint8_t* r, int k, int i) { return decode_iq2_xs(r, k, i); }
+    __device__ static float apply(const Dec& d, const block_q8_1* x, int i) {
+        return apply_iq2_xs(d, x, i);
+    }
+};
+template <> struct QTG<22> {
+    static constexpr int ipb = 8, step = 2;
+    using Dec = DecIQ2S;
+    __device__ static Dec decode(const uint8_t* r, int k, int i) { return decode_iq2_s(r, k, i); }
+    __device__ static float apply(const Dec& d, const block_q8_1* x, int i) {
+        return apply_iq2_s(d, x, i);
+    }
+};
+
+// Weight rows shared across G <= 8 activation vectors sharing one expert.
+template <int TY>
+__device__ __forceinline__ void row_dot_grouped_t(const uint8_t* __restrict__ row,
+                                                  const block_q8_1* const* xs, int G,
+                                                  float* __restrict__ out, int nb, int lane) {
+    using F = QTG<TY>;
+    float s[8];
+#pragma unroll
+    for (int g = 0; g < 8; ++g) s[g] = 0.0f;
+    const int total = nb * F::ipb;
+    for (int k = lane; k < total; k += 32) {
+        const int kbx = k / F::ipb;
+        const int iqs = F::step * (k % F::ipb);
+        const auto dec = F::decode(row, kbx, iqs);
+        const long long xoff = (long long)kbx * (QK_K / 32);
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            if (g < G) s[g] += F::apply(dec, xs[g] + xoff, iqs);
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        if (g < G) out[g] = dsv41_warp_sum(s[g]);
+    }
+}
+
+// Q2_K / Q3_K are not used by the routed experts on this checkpoint; keep correctness with a
+// per-pair fallback rather than silently returning zero.
+template <int TY>
+__device__ __forceinline__ void row_dot_grouped_fallback(const uint8_t* __restrict__ row,
+                                                         const block_q8_1* const* xs, int G,
+                                                         float* __restrict__ out, int nb,
+                                                         int lane) {
+    for (int g = 0; g < G; ++g) out[g] = row_dot_t<TY>(row, xs[g], nb, lane);
+}
+
+__device__ __forceinline__ void row_dot_type_grouped(int32_t type,
+                                                     const uint8_t* __restrict__ row,
+                                                     const block_q8_1* const* xs, int G,
+                                                     float* __restrict__ out, int dim, int lane) {
+    const int nb = dim >> 8;
+    switch (type) {
+        case 19: row_dot_grouped_t<19>(row, xs, G, out, nb, lane); break;
+        case 29: row_dot_grouped_t<29>(row, xs, G, out, nb, lane); break;
+        case 16: row_dot_grouped_t<16>(row, xs, G, out, nb, lane); break;
+        case 17: row_dot_grouped_t<17>(row, xs, G, out, nb, lane); break;
+        case 22: row_dot_grouped_t<22>(row, xs, G, out, nb, lane); break;
+        case 10: row_dot_grouped_fallback<10>(row, xs, G, out, nb, lane); break;
+        case 11: row_dot_grouped_fallback<11>(row, xs, G, out, nb, lane); break;
+        default:
+            for (int g = 0; g < G; ++g) out[g] = 0.0f;
+            break;
+    }
+}
+
+// ============================================================================
 // 1. sqrtsoftplus + noaux_tc bias top-k router
 // ============================================================================
 __global__ void __launch_bounds__(512) dsv41_router_sqrtsoftplus_kernel(
@@ -1443,6 +1741,225 @@ __global__ void __launch_bounds__(128) dsv41_down_sum_kernel(
 }
 
 // ============================================================================
+// Rung-1 device-side expert grouping (ZERO host sync)
+// One CTA, 384 shared-memory bins: counts and scatters all rows*k routed pairs
+// into compact (unique_exp_ids, group_offsets, sorted_pairs) arrays and records
+// n_unique on device. Also increments the optional cold Tier-1 read counter
+// once per unique expert touched. Runs on the same stream as the MoE compute so
+// consumer kernels see the grouped arrays with no host round-trip.
+// ============================================================================
+constexpr int DSV41_GROUP_MAX_EXPERTS = BARBATOS_DSV41_N_EXPERT;
+
+__global__ void __launch_bounds__(DSV41_GROUP_MAX_EXPERTS) dsv41_group_pairs_kernel(
+    const int32_t* __restrict__ expert_ids,
+    const Dsv41ExpertDesc* __restrict__ descs,
+    int32_t total_pairs,
+    int32_t n_expert,
+    int32_t* __restrict__ unique_exp_ids,
+    int32_t* __restrict__ group_offsets,
+    int32_t* __restrict__ sorted_pairs,
+    int32_t* __restrict__ n_unique_dev,
+    uint64_t* __restrict__ cold_expert_reads) {
+    __shared__ int s_count[DSV41_GROUP_MAX_EXPERTS];
+    __shared__ int s_offset[DSV41_GROUP_MAX_EXPERTS];
+    __shared__ int s_fill[DSV41_GROUP_MAX_EXPERTS];
+    __shared__ int s_uniq[DSV41_GROUP_MAX_EXPERTS];
+    __shared__ int s_nuniq;
+
+    const int tid = threadIdx.x;
+    if (tid < n_expert) {
+        s_count[tid] = 0;
+        s_offset[tid] = 0;
+        s_fill[tid] = 0;
+    }
+    __syncthreads();
+
+    for (int p = tid; p < total_pairs; p += DSV41_GROUP_MAX_EXPERTS) {
+        const int e = expert_ids[p];
+        if ((unsigned)e < (unsigned)n_expert) atomicAdd(&s_count[e], 1);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int running = 0;
+        int u = 0;
+        for (int e = 0; e < n_expert; ++e) {
+            s_offset[e] = running;
+            if (s_count[e] > 0) {
+                group_offsets[u] = running;
+                unique_exp_ids[u] = e;
+                s_uniq[u] = e;
+                running += s_count[e];
+                ++u;
+            }
+        }
+        group_offsets[u] = running;
+        n_unique_dev[0] = u;
+        s_nuniq = u;
+    }
+    __syncthreads();
+
+    for (int p = tid; p < total_pairs; p += DSV41_GROUP_MAX_EXPERTS) {
+        const int e = expert_ids[p];
+        if ((unsigned)e < (unsigned)n_expert) {
+            const int pos = s_offset[e] + atomicAdd(&s_fill[e], 1);
+            sorted_pairs[pos] = p;
+        }
+    }
+
+    if (cold_expert_reads != nullptr) {
+        int added = 0;
+        for (int u = tid; u < s_nuniq; u += DSV41_GROUP_MAX_EXPERTS) {
+            if (descs[s_uniq[u]].tier == 1) ++added;
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            added += __shfl_down_sync(0xffffffffu, added, off);
+        }
+        if ((tid & 31) == 0 && added > 0) {
+            atomicAdd((unsigned long long*)cold_expert_reads, (unsigned long long)added);
+        }
+    }
+}
+
+// ============================================================================
+// Rung-1 expert-grouped Gate + Up + ClampedSwiGLU
+// One CTA per (j_tile, unique expert). Each warp owns one output row j, loads and
+// decodes its gate/up weight rows ONCE per tile of G <= 8 routed pairs sharing the
+// expert, and reuses the decoded blocks across all G token inputs.
+// ============================================================================
+__global__ void __launch_bounds__(128) dsv41_gate_up_swiglu_grouped_kernel(
+    const block_q8_1* __restrict__ xq,
+    const Dsv41ExpertDesc* __restrict__ descs,
+    const int32_t* __restrict__ unique_exp_ids,
+    const int32_t* __restrict__ group_offsets,
+    const int32_t* __restrict__ sorted_pairs,
+    const int32_t* __restrict__ n_unique_dev,
+    float* __restrict__ h_out,
+    int32_t n_embd,
+    int32_t n_ff,
+    int32_t k,
+    float swiglu_limit) {
+    const int u = blockIdx.y;
+    if (u >= n_unique_dev[0]) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int j = blockIdx.x * DSV41_GU_WARPS + warp;
+    if (j >= n_ff) return;
+
+    const int p0 = group_offsets[u];
+    const int p1 = group_offsets[u + 1];
+    if (p0 >= p1) return;
+
+    const int exp_id = unique_exp_ids[u];
+    const Dsv41ExpertDesc d = descs[exp_id];
+    const size_t g_row = (size_t)(n_embd >> 8) * (size_t)dsv41_type_block_bytes_dev(d.type_gate);
+    const size_t u_row = (size_t)(n_embd >> 8) * (size_t)dsv41_type_block_bytes_dev(d.type_up);
+    const uint8_t* gptr = (const uint8_t*)d.ptr_gate + (size_t)j * g_row;
+    const uint8_t* uptr = (const uint8_t*)d.ptr_up + (size_t)j * u_row;
+    const int n_embd_blocks = n_embd >> 5;
+
+    for (int base = p0; base < p1; base += 8) {
+        const int rem = p1 - base;
+        const int G = rem < 8 ? rem : 8;
+        const block_q8_1* xs[8];
+        int pairs[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            if (g < G) {
+                const int pair = sorted_pairs[base + g];
+                pairs[g] = pair;
+                xs[g] = xq + (size_t)(pair / k) * (size_t)n_embd_blocks;
+            } else {
+                pairs[g] = 0;
+                xs[g] = nullptr;
+            }
+        }
+        float gout[8];
+        float uout[8];
+        row_dot_type_grouped(d.type_gate, gptr, xs, G, gout, n_embd, lane);
+        row_dot_type_grouped(d.type_up, uptr, xs, G, uout, n_embd, lane);
+        if (lane == 0) {
+#pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                if (g < G) {
+                    const float gv = fminf(gout[g], swiglu_limit);
+                    const float uv = fminf(fmaxf(uout[g], -swiglu_limit), swiglu_limit);
+                    h_out[(size_t)pairs[g] * (size_t)n_ff + (size_t)j] =
+                        gv / (1.0f + __expf(-gv)) * uv;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Rung-1 expert-grouped Down projection
+// One CTA per (column_tile, unique expert); each warp owns one output column c
+// and decodes each down weight row once per tile of G <= 8 pairs.
+// ============================================================================
+__global__ void __launch_bounds__(128) dsv41_down_sum_grouped_kernel(
+    const block_q8_1* __restrict__ hq,
+    const Dsv41ExpertDesc* __restrict__ descs,
+    const int32_t* __restrict__ unique_exp_ids,
+    const int32_t* __restrict__ group_offsets,
+    const int32_t* __restrict__ sorted_pairs,
+    const int32_t* __restrict__ n_unique_dev,
+    const float* __restrict__ expert_weights,
+    float* __restrict__ out_f32,
+    int32_t n_embd,
+    int32_t n_ff,
+    int32_t k) {
+    const int u = blockIdx.y;
+    if (u >= n_unique_dev[0]) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int c = blockIdx.x * DSV41_GU_WARPS + warp;
+    if (c >= n_embd) return;
+
+    const int p0 = group_offsets[u];
+    const int p1 = group_offsets[u + 1];
+    if (p0 >= p1) return;
+
+    const int exp_id = unique_exp_ids[u];
+    const Dsv41ExpertDesc d = descs[exp_id];
+    const size_t d_row = (size_t)(n_ff >> 8) * (size_t)dsv41_type_block_bytes_dev(d.type_down);
+    const uint8_t* dptr = (const uint8_t*)d.ptr_down + (size_t)c * d_row;
+    const int n_ff_blocks = n_ff >> 5;
+
+    for (int base = p0; base < p1; base += 8) {
+        const int rem = p1 - base;
+        const int G = rem < 8 ? rem : 8;
+        const block_q8_1* xs[8];
+        int pairs[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            if (g < G) {
+                const int pair = sorted_pairs[base + g];
+                pairs[g] = pair;
+                xs[g] = hq + (size_t)pair * (size_t)n_ff_blocks;
+            } else {
+                pairs[g] = 0;
+                xs[g] = nullptr;
+            }
+        }
+        float vals[8];
+        row_dot_type_grouped(d.type_down, dptr, xs, G, vals, n_ff, lane);
+        if (lane == 0) {
+#pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                if (g < G) {
+                    const int pair = pairs[g];
+                    const int row = pair / k;
+                    atomicAdd(&out_f32[(size_t)row * (size_t)n_embd + (size_t)c],
+                              expert_weights[pair] * vals[g]);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
 // Host launch helpers
 // ============================================================================
 int launch_quantize(const float* src, const int32_t* pair_list, int32_t n_pairs, int32_t dim,
@@ -1482,6 +1999,49 @@ int launch_down(const block_q8_1* hq, const Dsv41ExpertDesc* descs,
     dsv41_down_sum_kernel<<<dim3(gx, (unsigned)n_pairs), 128, 0, st>>>(
         hq, descs, overrides, pair_list, expert_ids, expert_weights, out_f32,
         n_embd, n_ff, k, n_pairs);
+    return (int)cudaGetLastError();
+}
+
+// ---- Rung-1 grouped launch helpers ----
+int launch_group_pairs(const int32_t* expert_ids, const Dsv41ExpertDesc* descs,
+                       int32_t total_pairs, int32_t n_expert,
+                       int32_t* unique_exp_ids, int32_t* group_offsets,
+                       int32_t* sorted_pairs, int32_t* n_unique_dev,
+                       uint64_t* cold_expert_reads, cudaStream_t st) {
+    if (total_pairs <= 0) return 0;
+    dsv41_group_pairs_kernel<<<1, DSV41_GROUP_MAX_EXPERTS, 0, st>>>(
+        expert_ids, descs, total_pairs, n_expert,
+        unique_exp_ids, group_offsets, sorted_pairs, n_unique_dev, cold_expert_reads);
+    return (int)cudaGetLastError();
+}
+
+int launch_gate_up_grouped(const block_q8_1* xq, const Dsv41ExpertDesc* descs,
+                           const int32_t* unique_exp_ids, const int32_t* group_offsets,
+                           const int32_t* sorted_pairs, const int32_t* n_unique_dev,
+                           float* h_out, int32_t n_embd, int32_t n_ff, int32_t k,
+                           int32_t total_pairs, int32_t n_expert,
+                           float swiglu_limit, cudaStream_t st) {
+    if (total_pairs <= 0) return 0;
+    const unsigned gx = (unsigned)((n_ff + DSV41_GU_WARPS - 1) / DSV41_GU_WARPS);
+    const int ny = total_pairs < n_expert ? total_pairs : n_expert;
+    dsv41_gate_up_swiglu_grouped_kernel<<<dim3(gx, (unsigned)ny), 128, 0, st>>>(
+        xq, descs, unique_exp_ids, group_offsets, sorted_pairs, n_unique_dev,
+        h_out, n_embd, n_ff, k, swiglu_limit);
+    return (int)cudaGetLastError();
+}
+
+int launch_down_grouped(const block_q8_1* hq, const Dsv41ExpertDesc* descs,
+                        const int32_t* unique_exp_ids, const int32_t* group_offsets,
+                        const int32_t* sorted_pairs, const int32_t* n_unique_dev,
+                        const float* expert_weights, float* out_f32,
+                        int32_t n_embd, int32_t n_ff, int32_t k,
+                        int32_t total_pairs, int32_t n_expert, cudaStream_t st) {
+    if (total_pairs <= 0) return 0;
+    const unsigned gx = (unsigned)((n_embd + DSV41_GU_WARPS - 1) / DSV41_GU_WARPS);
+    const int ny = total_pairs < n_expert ? total_pairs : n_expert;
+    dsv41_down_sum_grouped_kernel<<<dim3(gx, (unsigned)ny), 128, 0, st>>>(
+        hq, descs, unique_exp_ids, group_offsets, sorted_pairs, n_unique_dev,
+        expert_weights, out_f32, n_embd, n_ff, k);
     return (int)cudaGetLastError();
 }
 
@@ -1551,6 +2111,17 @@ struct Dsv41StagingCtx {
     cudaEvent_t overrides_copy_event = nullptr;
 
     std::vector<std::vector<int32_t>> pairs_by_expert;
+};
+
+// Persistent device scratch for the Rung-1 grouped path (one per executor).
+struct Dsv41GroupedWorkspace {
+    int32_t max_pairs = 0;
+    int32_t n_expert = 0;
+    int32_t* unique_exp_ids_dev = nullptr;   // [n_expert]
+    int32_t* group_offsets_dev = nullptr;     // [n_expert + 1]
+    int32_t* sorted_pairs_dev = nullptr;      // [max_pairs]
+    int32_t* n_unique_dev = nullptr;          // [1]
+    uint64_t* cold_expert_reads_dev = nullptr;// [1]
 };
 
 namespace {
@@ -1991,6 +2562,160 @@ int32_t dsv41_moe_forward_tiered(
 
     // Join: work queued on stream A after this call observes all stream B atomics.
     rc = (int)cudaStreamWaitEvent(A, ctx->b_done_event, 0);
+    return rc ? rc : (int)cudaGetLastError();
+}
+
+// ---- 4. UVA mapped-pinned host helpers ----
+int32_t dsv41_host_get_device_ptr(void** out_dev_ptr, void* host_ptr) {
+    if (!out_dev_ptr) return (int)cudaErrorInvalidValue;
+    if (!host_ptr) {
+        *out_dev_ptr = nullptr;
+        return (int)cudaErrorInvalidValue;
+    }
+    void* dev = nullptr;
+    cudaError_t e = cudaHostGetDevicePointer(&dev, host_ptr, 0);
+    if (e != cudaSuccess) return (int)e;
+    *out_dev_ptr = dev;
+    return 0;
+}
+
+int32_t dsv41_malloc_mapped_pinned(void** out_host_ptr, void** out_dev_ptr, size_t bytes) {
+    if (!out_host_ptr || !out_dev_ptr) return (int)cudaErrorInvalidValue;
+    if (bytes == 0) {
+        *out_host_ptr = nullptr;
+        *out_dev_ptr = nullptr;
+        return 0;
+    }
+    void* host = nullptr;
+    void* dev = nullptr;
+    cudaError_t e = cudaHostAlloc(&host, bytes, cudaHostAllocMapped);
+    if (e != cudaSuccess) return (int)e;
+    e = cudaHostGetDevicePointer(&dev, host, 0);
+    if (e != cudaSuccess) {
+        cudaFreeHost(host);
+        return (int)e;
+    }
+    *out_host_ptr = host;
+    *out_dev_ptr = dev;
+    return 0;
+}
+
+void dsv41_free_pinned(void* host_ptr) {
+    if (host_ptr) cudaFreeHost(host_ptr);
+}
+
+// ---- 5. Rung-1 grouped workspace + forward ----
+int32_t dsv41_grouped_ws_create(Dsv41GroupedWorkspace** out_ws, int32_t max_pairs,
+                                int32_t n_expert) {
+    if (!out_ws) return (int)cudaErrorInvalidValue;
+    if (n_expert <= 0 || n_expert > DSV41_GROUP_MAX_EXPERTS) return (int)cudaErrorInvalidValue;
+    if (max_pairs <= 0) max_pairs = 1024;
+
+    Dsv41GroupedWorkspace* ws = new Dsv41GroupedWorkspace();
+    ws->max_pairs = max_pairs;
+    ws->n_expert = n_expert;
+
+    cudaError_t e;
+    e = cudaMalloc((void**)&ws->unique_exp_ids_dev, (size_t)n_expert * sizeof(int32_t));
+    if (e != cudaSuccess) { dsv41_grouped_ws_destroy(ws); return (int)e; }
+    e = cudaMalloc((void**)&ws->group_offsets_dev, (size_t)(n_expert + 1) * sizeof(int32_t));
+    if (e != cudaSuccess) { dsv41_grouped_ws_destroy(ws); return (int)e; }
+    e = cudaMalloc((void**)&ws->sorted_pairs_dev, (size_t)max_pairs * sizeof(int32_t));
+    if (e != cudaSuccess) { dsv41_grouped_ws_destroy(ws); return (int)e; }
+    e = cudaMalloc((void**)&ws->n_unique_dev, sizeof(int32_t));
+    if (e != cudaSuccess) { dsv41_grouped_ws_destroy(ws); return (int)e; }
+    e = cudaMalloc((void**)&ws->cold_expert_reads_dev, sizeof(uint64_t));
+    if (e != cudaSuccess) { dsv41_grouped_ws_destroy(ws); return (int)e; }
+    e = cudaMemset(ws->n_unique_dev, 0, sizeof(int32_t));
+    if (e != cudaSuccess) { dsv41_grouped_ws_destroy(ws); return (int)e; }
+    e = cudaMemset(ws->cold_expert_reads_dev, 0, sizeof(uint64_t));
+    if (e != cudaSuccess) { dsv41_grouped_ws_destroy(ws); return (int)e; }
+
+    *out_ws = ws;
+    return 0;
+}
+
+int32_t dsv41_grouped_ws_destroy(Dsv41GroupedWorkspace* ws) {
+    if (!ws) return 0;
+    if (ws->unique_exp_ids_dev) cudaFree(ws->unique_exp_ids_dev);
+    if (ws->group_offsets_dev) cudaFree(ws->group_offsets_dev);
+    if (ws->sorted_pairs_dev) cudaFree(ws->sorted_pairs_dev);
+    if (ws->n_unique_dev) cudaFree(ws->n_unique_dev);
+    if (ws->cold_expert_reads_dev) cudaFree(ws->cold_expert_reads_dev);
+    delete ws;
+    return 0;
+}
+
+uint64_t* dsv41_grouped_ws_cold_reads_dev_ptr(const Dsv41GroupedWorkspace* ws) {
+    return ws ? ws->cold_expert_reads_dev : nullptr;
+}
+
+int32_t dsv41_grouped_ws_reset_cold_reads(Dsv41GroupedWorkspace* ws, void* stream) {
+    if (!ws) return (int)cudaErrorInvalidValue;
+    cudaStream_t st = (cudaStream_t)stream;
+    cudaError_t e = cudaMemsetAsync(ws->cold_expert_reads_dev, 0, sizeof(uint64_t), st);
+    return (int)e;
+}
+
+int32_t dsv41_moe_forward_grouped(
+    Dsv41GroupedWorkspace* ws,
+    const float* x_f32,
+    const Dsv41ExpertDesc* descs_dev,
+    const int32_t* expert_ids_dev,
+    const float* expert_weights_dev,
+    float* h_scratch,
+    void* xq_scratch,
+    void* hq_scratch,
+    float* out_f32,
+    int32_t rows,
+    int32_t k,
+    int32_t n_embd,
+    int32_t n_ff,
+    float swiglu_limit,
+    void* stream) {
+    if (!ws) return (int)cudaErrorInvalidValue;
+    if (rows <= 0) return 0;
+    if (!x_f32 || !descs_dev || !expert_ids_dev || !expert_weights_dev || !h_scratch ||
+        !xq_scratch || !hq_scratch || !out_f32)
+        return (int)cudaErrorInvalidValue;
+    if ((n_embd & 255) || (n_ff & 255) || n_embd <= 0 || n_ff <= 0 || k <= 0)
+        return (int)cudaErrorInvalidValue;
+    const long long total_pairs = (long long)rows * (long long)k;
+    if (total_pairs > (long long)ws->max_pairs || total_pairs > 65535LL)
+        return (int)cudaErrorInvalidValue;
+    if (ws->n_expert <= 0 || ws->n_expert > DSV41_GROUP_MAX_EXPERTS)
+        return (int)cudaErrorInvalidValue;
+
+    cudaStream_t st = (cudaStream_t)stream;
+    const int32_t np = (int32_t)total_pairs;
+
+    int rc = (int)cudaMemsetAsync(out_f32, 0, (size_t)rows * (size_t)n_embd * sizeof(float), st);
+    if (rc != (int)cudaSuccess) return rc;
+
+    rc = launch_quantize(x_f32, nullptr, rows, n_embd, (block_q8_1*)xq_scratch, st);
+    if (rc) return rc;
+
+    // Device-side grouping: no D2H, no host bucketing, no stream sync.
+    rc = launch_group_pairs(expert_ids_dev, descs_dev, np, ws->n_expert,
+                            ws->unique_exp_ids_dev, ws->group_offsets_dev,
+                            ws->sorted_pairs_dev, ws->n_unique_dev,
+                            ws->cold_expert_reads_dev, st);
+    if (rc) return rc;
+
+    rc = launch_gate_up_grouped((const block_q8_1*)xq_scratch, descs_dev,
+                                ws->unique_exp_ids_dev, ws->group_offsets_dev,
+                                ws->sorted_pairs_dev, ws->n_unique_dev, h_scratch,
+                                n_embd, n_ff, k, np, ws->n_expert, swiglu_limit, st);
+    if (rc) return rc;
+
+    rc = launch_quantize(h_scratch, nullptr, np, n_ff, (block_q8_1*)hq_scratch, st);
+    if (rc) return rc;
+
+    rc = launch_down_grouped((const block_q8_1*)hq_scratch, descs_dev,
+                             ws->unique_exp_ids_dev, ws->group_offsets_dev,
+                             ws->sorted_pairs_dev, ws->n_unique_dev,
+                             expert_weights_dev, out_f32, n_embd, n_ff, k,
+                             np, ws->n_expert, st);
     return rc ? rc : (int)cudaGetLastError();
 }
 

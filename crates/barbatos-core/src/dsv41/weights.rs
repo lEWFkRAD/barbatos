@@ -1118,6 +1118,63 @@ impl Drop for Dsv41StagingRing {
     }
 }
 
+/// Pinned host memory allocated with `cudaHostAllocMapped` so Blackwell SMs can
+/// read cold Tier-1 experts directly over PCIe 5.0 via UVA without staging
+/// rings or per-layer host syncs.
+pub struct MappedPinnedBuf {
+    host_ptr: *mut u8,
+    dev_addr: u64,
+    bytes: usize,
+}
+
+unsafe impl Send for MappedPinnedBuf {}
+unsafe impl Sync for MappedPinnedBuf {}
+
+impl MappedPinnedBuf {
+    pub fn alloc(bytes: usize) -> Result<Self> {
+        if bytes == 0 {
+            return Ok(Self {
+                host_ptr: std::ptr::null_mut(),
+                dev_addr: 0,
+                bytes: 0,
+            });
+        }
+        let mut host_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut dev_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        let rc = unsafe { ffi::dsv41_malloc_mapped_pinned(&mut host_raw, &mut dev_raw, bytes) };
+        if rc != 0 || host_raw.is_null() || dev_raw.is_null() {
+            bail!(
+                "dsv41_malloc_mapped_pinned failed (rc={rc}, bytes={bytes})"
+            );
+        }
+        Ok(Self {
+            host_ptr: host_raw as *mut u8,
+            dev_addr: dev_raw as u64,
+            bytes,
+        })
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.bytes == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.host_ptr, self.bytes) }
+        }
+    }
+
+    pub fn device_addr(&self) -> u64 {
+        self.dev_addr
+    }
+}
+
+impl Drop for MappedPinnedBuf {
+    fn drop(&mut self) {
+        if !self.host_ptr.is_null() {
+            unsafe { ffi::dsv41_free_pinned(self.host_ptr as *mut std::ffi::c_void) };
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Layer tensor-name resolution (pure, 1:1 with Basalt / packer names)
 // ---------------------------------------------------------------------------
@@ -1535,6 +1592,9 @@ pub struct Dsv41WeightsConfig {
     /// Require the Engram prefetcher when the pack has Engram layers.
     pub require_engram: bool,
     pub zipf_exponent: f64,
+    /// Rung-1 zero-sync expert-grouped MoE with UVA mapped pinned cold experts
+    /// (zero staging rings, zero per-layer host syncs).
+    pub zero_copy_grouped: bool,
 }
 
 impl Default for Dsv41WeightsConfig {
@@ -1554,6 +1614,7 @@ impl Default for Dsv41WeightsConfig {
             engram_bounce_slots: 4,
             require_engram: true,
             zipf_exponent: 1.0,
+            zero_copy_grouped: false,
         }
     }
 }
@@ -2081,8 +2142,10 @@ pub struct Dsv41LayerWeights {
     // ---- routed experts ----
     /// Contiguous hot (tier 0) expert blobs in VRAM.
     pub experts_vram: DeviceBuf,
-    /// Contiguous cold (tier 1) expert blobs in pinned host RAM.
+    /// Contiguous cold (tier 1) expert blobs in pinned host RAM (staged mode).
     pub experts_ram: Option<PinnedBuf>,
+    /// Contiguous cold (tier 1) expert blobs in UVA-mapped pinned host RAM (zero-copy grouped mode).
+    pub experts_ram_mapped: Option<MappedPinnedBuf>,
     /// Host mirror of the 384 descriptors (tier/types/pointers).
     pub descs_host: Vec<ffi::Dsv41ExpertDesc>,
     /// Device copy of `descs_host`, passed to `dsv41_moe_forward_tiered`.
@@ -2368,6 +2431,7 @@ fn upload_layer_dense(
         exp_probs_b,
         experts_vram: DeviceBuf::alloc(0)?,
         experts_ram: None,
+        experts_ram_mapped: None,
         descs_host: Vec::new(),
         descs_dev: DeviceBuf::alloc(0)?,
         hot_count: 0,
@@ -2386,6 +2450,7 @@ fn attach_layer_experts(
     lw: &mut Dsv41LayerWeights,
     hot_mask: &[bool],
     ring_bytes: u64,
+    zero_copy_grouped: bool,
     stream: &CudaStream,
 ) -> Result<(u64, u64)> {
     let layer = lw.layer;
@@ -2432,26 +2497,46 @@ fn attach_layer_experts(
     }
     drop(vram_host);
 
-    let (experts_ram, ram_base) = if split.ram_bytes > 0 {
+    let (experts_ram, experts_ram_mapped, ram_base) = if split.ram_bytes > 0 {
         let ram_bytes = usize::try_from(split.ram_bytes)
             .map_err(|_| anyhow!("layer {layer}: pinned RAM expert slab exceeds usize"))?;
-        let mut ram = PinnedBuf::alloc(ram_bytes)
-            .with_context(|| format!("allocating layer {layer} pinned expert slab ({ram_bytes} B)"))?;
-        for (e, d) in descs.iter().enumerate() {
-            if let Some(off) = split.cold_offset[e] {
-                let start = usize::try_from(off)
-                    .map_err(|_| anyhow!("layer {layer} expert {e}: offset overflow"))?;
-                let end = start
-                    .checked_add(d.blob_bytes as usize)
-                    .ok_or_else(|| anyhow!("layer {layer} expert {e}: range overflow"))?;
-                pack.read_expert_blob_into(layer, e, &mut ram.as_mut_slice()[start..end])
-                    .with_context(|| format!("reading cold expert ({layer}, {e})"))?;
+        if zero_copy_grouped {
+            let mut mapped = MappedPinnedBuf::alloc(ram_bytes).with_context(|| {
+                format!("allocating layer {layer} mapped pinned expert slab ({ram_bytes} B)")
+            })?;
+            for (e, d) in descs.iter().enumerate() {
+                if let Some(off) = split.cold_offset[e] {
+                    let start = usize::try_from(off)
+                        .map_err(|_| anyhow!("layer {layer} expert {e}: offset overflow"))?;
+                    let end = start
+                        .checked_add(d.blob_bytes as usize)
+                        .ok_or_else(|| anyhow!("layer {layer} expert {e}: range overflow"))?;
+                    pack.read_expert_blob_into(layer, e, &mut mapped.as_mut_slice()[start..end])
+                        .with_context(|| format!("reading cold expert ({layer}, {e})"))?;
+                }
             }
+            let base = mapped.device_addr();
+            (None, Some(mapped), base)
+        } else {
+            let mut ram = PinnedBuf::alloc(ram_bytes).with_context(|| {
+                format!("allocating layer {layer} pinned expert slab ({ram_bytes} B)")
+            })?;
+            for (e, d) in descs.iter().enumerate() {
+                if let Some(off) = split.cold_offset[e] {
+                    let start = usize::try_from(off)
+                        .map_err(|_| anyhow!("layer {layer} expert {e}: offset overflow"))?;
+                    let end = start
+                        .checked_add(d.blob_bytes as usize)
+                        .ok_or_else(|| anyhow!("layer {layer} expert {e}: range overflow"))?;
+                    pack.read_expert_blob_into(layer, e, &mut ram.as_mut_slice()[start..end])
+                        .with_context(|| format!("reading cold expert ({layer}, {e})"))?;
+                }
+            }
+            let base = ram.as_ptr() as u64;
+            (Some(ram), None, base)
         }
-        let base = ram.as_ptr() as u64;
-        (Some(ram), base)
     } else {
-        (None, 0)
+        (None, None, 0)
     };
 
     let descs_host =
@@ -2459,7 +2544,7 @@ fn attach_layer_experts(
             .with_context(|| format!("building layer {layer} expert descriptors"))?;
     let descs_dev = upload_descriptors_dev(&descs_host, stream, layer)?;
 
-    let staging = if split.cold_count > 0 {
+    let staging = if !zero_copy_grouped && split.cold_count > 0 {
         Some(Dsv41StagingRing::create(
             &descs_host,
             geom.n_embd as i32,
@@ -2472,6 +2557,7 @@ fn attach_layer_experts(
 
     lw.experts_vram = experts_vram;
     lw.experts_ram = experts_ram;
+    lw.experts_ram_mapped = experts_ram_mapped;
     lw.descs_host = descs_host;
     lw.descs_dev = descs_dev;
     lw.hot_count = split.hot_count;
@@ -2959,8 +3045,11 @@ impl Dsv41Weights {
             .saturating_add(kv_bytes)
             .saturating_add(kv_ptr_table_bytes as u64)
             .saturating_add(descs_dev_bytes as u64);
-        let rings_budget_bytes = (geom.n_layers as u64)
-            .saturating_mul(cfg.ring_bytes_per_layer);
+        let rings_budget_bytes = if cfg.zero_copy_grouped {
+            0
+        } else {
+            (geom.n_layers as u64).saturating_mul(cfg.ring_bytes_per_layer)
+        };
         let nominal_total = TierBudget::rtx_pro_6000_multi_session(
             cfg.max_slots,
             cfg.context_len,
@@ -3015,9 +3104,16 @@ impl Dsv41Weights {
             let hot_mask: Vec<bool> = (0..geom.n_expert)
                 .map(|e| tier.hot.is_hot(l, e))
                 .collect();
-            let (vram_b, ram_b) =
-                attach_layer_experts(&pack, &geom, lw, &hot_mask, cfg.ring_bytes_per_layer, stream)
-                    .with_context(|| format!("loading routed experts for layer {l}"))?;
+            let (vram_b, ram_b) = attach_layer_experts(
+                &pack,
+                &geom,
+                lw,
+                &hot_mask,
+                cfg.ring_bytes_per_layer,
+                cfg.zero_copy_grouped,
+                stream,
+            )
+            .with_context(|| format!("loading routed experts for layer {l}"))?;
             experts_vram_bytes = experts_vram_bytes
                 .checked_add(vram_b)
                 .ok_or_else(|| anyhow!("total expert VRAM bytes overflow"))?;

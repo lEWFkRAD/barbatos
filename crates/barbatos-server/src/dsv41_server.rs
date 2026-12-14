@@ -56,6 +56,8 @@ pub struct Dsv41ServeConfig {
     pub enable_dspark: bool,
     /// VRAM headroom reserved for desktop / CUDA context (MiB).
     pub vram_reserve_mib: usize,
+    /// MoE execution mode (`"grouped_zerocopy"` default, or `"staged"`).
+    pub moe_mode: String,
     /// Public model alias advertised on `/v1/models`.
     pub model_alias: String,
     /// Use unrounded FP16 KV instead of production FP8.
@@ -71,9 +73,19 @@ impl Default for Dsv41ServeConfig {
             ring_mib: 64,
             enable_dspark: false,
             vram_reserve_mib: 3072,
+            moe_mode: "grouped_zerocopy".to_string(),
             model_alias: "deepseek-v4.1-flash-1214".to_string(),
             kv_fp16: false,
         }
+    }
+}
+
+/// Normalize `BARBATOS_DSV41_MOE_MODE` to a supported mode name.
+fn normalize_moe_mode(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "grouped_zerocopy" => Some("grouped_zerocopy"),
+        "staged" => Some("staged"),
+        _ => None,
     }
 }
 
@@ -110,6 +122,20 @@ impl Dsv41ServeConfig {
         if let Ok(v) = std::env::var("BARBATOS_DSV41_VRAM_RESERVE_MIB") {
             if let Ok(n) = v.trim().parse::<usize>() {
                 cfg.vram_reserve_mib = n;
+            }
+        }
+        if let Ok(v) = std::env::var("BARBATOS_DSV41_MOE_MODE") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                match normalize_moe_mode(trimmed) {
+                    Some(mode) => cfg.moe_mode = mode.to_string(),
+                    None => {
+                        tracing::warn!(
+                            "unknown BARBATOS_DSV41_MOE_MODE={trimmed:?}; using grouped_zerocopy"
+                        );
+                        cfg.moe_mode = "grouped_zerocopy".to_string();
+                    }
+                }
             }
         }
         if let Ok(v) = std::env::var("BARBATOS_DSV41_KV_FP16") {
@@ -335,6 +361,8 @@ pub struct Dsv41TelemetrySnapshot {
     pub active_sessions: usize,
     pub max_slots: usize,
     pub max_ctx: usize,
+    pub moe_mode: String,
+    pub prompt_skip_steps: u64,
     pub hot_vram_experts: usize,
     pub cold_ram_experts: usize,
     pub pcie_deduped_misses: u64,
@@ -378,12 +406,14 @@ struct LiveSharedCounters {
     pcie_deduped_misses: AtomicU64,
     hot_vram_experts: AtomicUsize,
     cold_ram_experts: AtomicUsize,
+    prompt_skip_steps: AtomicU64,
     shutdown: AtomicBool,
 }
 
 /// Live single-owner continuous-batching GPU worker wrapping `Dsv41Executor`.
 pub struct LiveDsv41Engine {
     model_id: String,
+    moe_mode: String,
     max_slots: usize,
     max_ctx: usize,
     tokenizer: Arc<DeepSeek41Tokenizer>,
@@ -408,13 +438,33 @@ impl LiveDsv41Engine {
 
         let profile = match &cfg.hot_profile_path {
             Some(p) if p.exists() => match ExpertProfile::load_bin(p) {
-                Ok(prof) => Some(prof),
+                Ok(prof) => {
+                    let total_picks = prof.total_hits();
+                    println!(
+                        "Loaded hot-expert profile from {} (total_picks={})",
+                        p.display(),
+                        total_picks
+                    );
+                    tracing::info!(
+                        path = %p.display(),
+                        total_picks,
+                        "Loaded hot-expert profile"
+                    );
+                    Some(prof)
+                }
                 Err(e) => {
                     tracing::warn!("ignoring invalid DeepSeek-V4.1 profile {}: {e}", p.display());
                     None
                 }
             },
-            _ => None,
+            Some(p) => {
+                tracing::warn!(
+                    "hot-expert profile {} does not exist; starting with cold ranking",
+                    p.display()
+                );
+                None
+            }
+            None => None,
         };
 
         let mut wcfg = Dsv41WeightsConfig::for_context(max_ctx).with_max_slots(max_slots);
@@ -426,6 +476,7 @@ impl LiveDsv41Engine {
             Dsv41KvFormat::Fp8
         };
         wcfg.profile = profile;
+        wcfg.zero_copy_grouped = cfg.moe_mode == "grouped_zerocopy";
 
         let load_stream_cfg = (
             Arc::clone(&pack),
@@ -446,6 +497,7 @@ impl LiveDsv41Engine {
             pcie_deduped_misses: AtomicU64::new(0),
             hot_vram_experts: AtomicUsize::new(0),
             cold_ram_experts: AtomicUsize::new(0),
+            prompt_skip_steps: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
         });
 
@@ -507,6 +559,7 @@ impl LiveDsv41Engine {
 
         Ok(Self {
             model_id,
+            moe_mode: cfg.moe_mode.clone(),
             max_slots,
             max_ctx,
             tokenizer,
@@ -545,6 +598,8 @@ impl Dsv41SessionEngine for LiveDsv41Engine {
             active_sessions: self.counters.active_sessions.load(Ordering::Relaxed),
             max_slots: self.max_slots,
             max_ctx: self.max_ctx,
+            moe_mode: self.moe_mode.clone(),
+            prompt_skip_steps: self.counters.prompt_skip_steps.load(Ordering::Relaxed),
             hot_vram_experts: self.counters.hot_vram_experts.load(Ordering::Relaxed),
             cold_ram_experts: self.counters.cold_ram_experts.load(Ordering::Relaxed),
             pcie_deduped_misses: self.counters.pcie_deduped_misses.load(Ordering::Relaxed),
@@ -637,6 +692,9 @@ fn run_live_dsv41_worker(
         };
 
         // Update live telemetry counters.
+        if step_out.prompt_skip_applied {
+            counters.prompt_skip_steps.fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(ref pre) = exec.weights.engram_prefetcher {
             let es = pre.engram_stats();
             counters
@@ -646,11 +704,14 @@ fn run_live_dsv41_worker(
                 .engram_l1_cache_hits
                 .store(es.l1_cache_hits, Ordering::Relaxed);
         }
-        let pcie_deduped_miss_pairs: u64 = exec
-            .weights
-            .staging_rings()
-            .map(|ring| ring.stats().deduped_miss_pairs)
-            .sum();
+        let pcie_deduped_miss_pairs: u64 = if exec.weights.config.zero_copy_grouped {
+            exec.scratch.grouped_ws.read_cold_expert_reads(&exec.stream_a)
+        } else {
+            exec.weights
+                .staging_rings()
+                .map(|ring| ring.stats().deduped_miss_pairs)
+                .sum()
+        };
         counters
             .pcie_deduped_misses
             .store(pcie_deduped_miss_pairs, Ordering::Relaxed);
@@ -1357,13 +1418,15 @@ pub async fn serve_dsv41_standalone(
     let engine = Arc::new(LiveDsv41Engine::load(model_path, &cfg)?);
     let t = engine.telemetry();
     println!(
-        "Barbatos DeepSeek-V4.1-Flash ready: {} ({} concurrent slots x {} ctx, hot VRAM experts={}, cold RAM experts={}, ring={} MiB)",
+        "Barbatos DeepSeek-V4.1-Flash ready: {} ({} concurrent slots x {} ctx, moe_mode={}, hot VRAM experts={}, cold RAM experts={}, ring={} MiB, vram_reserve={} MiB)",
         t.model,
         t.max_slots,
         t.max_ctx,
+        t.moe_mode,
         t.hot_vram_experts,
         t.cold_ram_experts,
         cfg.ring_mib,
+        cfg.vram_reserve_mib,
     );
     let app = build_dsv41_router(engine);
     let listener = tokio::net::TcpListener::bind(bind)
@@ -1473,6 +1536,8 @@ mod tests {
                 active_sessions: self.active.load(Ordering::Relaxed),
                 max_slots: 16,
                 max_ctx: 131_072,
+                moe_mode: "grouped_zerocopy".to_string(),
+                prompt_skip_steps: 7,
                 hot_vram_experts: 11_760,
                 cold_ram_experts: 3_600,
                 pcie_deduped_misses: 42,
@@ -1720,6 +1785,45 @@ mod tests {
         for h in handles {
             h.await.unwrap();
         }
+        srv.abort();
+    }
+
+    #[test]
+    fn moe_mode_defaults_to_grouped_zerocopy_and_accepts_staged() {
+        let cfg = Dsv41ServeConfig::default();
+        assert_eq!(cfg.moe_mode, "grouped_zerocopy");
+        assert_eq!(cfg.vram_reserve_mib, 3072);
+        assert_eq!(
+            normalize_moe_mode("grouped_zerocopy"),
+            Some("grouped_zerocopy")
+        );
+        assert_eq!(normalize_moe_mode(" staged "), Some("staged"));
+        assert_eq!(normalize_moe_mode("STAGED"), Some("staged"));
+        assert_eq!(normalize_moe_mode("bogus"), None);
+        assert_eq!(normalize_moe_mode(""), None);
+    }
+
+    #[tokio::test]
+    async fn telemetry_exposes_moe_mode_and_prompt_skip_steps() {
+        let engine = Arc::new(MockMultiSessionEngine::new());
+        let app = build_dsv41_router(engine);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = "GET /v1/telemetry HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let raw = String::from_utf8(resp).unwrap();
+        let (status, payload) = strip_http_headers_and_unchunk(&raw);
+        assert_eq!(status, 200);
+        let v: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["moe_mode"], "grouped_zerocopy");
+        assert_eq!(v["prompt_skip_steps"], 7);
         srv.abort();
     }
 }
