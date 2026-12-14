@@ -2,6 +2,7 @@
 
 pub mod coupling;
 pub mod dflash2;
+pub mod dsv41;
 pub mod dual_motor;
 pub mod executor;
 pub mod qwen4;

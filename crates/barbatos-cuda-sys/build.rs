@@ -313,6 +313,8 @@ fn is_strict_fp32_unit(stem: &str) -> bool {
         "qwen4_hc"
             | "qwen4_gdn"
             | "qwen4_qsa"
+            | "dsv41_iq_moe"
+            | "dsv41_ops"
             | "device"
             | "attention"
             | "dual_ops"
