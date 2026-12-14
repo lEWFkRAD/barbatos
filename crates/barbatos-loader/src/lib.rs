@@ -3,6 +3,7 @@
 pub mod basalt_mf;
 mod bpe_common;
 pub mod dsv41;
+pub mod dsv41_tokenizer;
 pub mod platform_io;
 pub mod qwen4_tokenizer;
 pub mod tokenizer;
@@ -11,6 +12,10 @@ pub mod traits;
 pub use basalt_mf::{BasaltContainer, SectionEntry, VISION_SECTION};
 pub use dsv41::{
     EngramHashParams, EngramTokenState, SlotEngramSnapshot,
+};
+pub use dsv41_tokenizer::{
+    dsv41_reasoning_effort_budget, DeepSeek41Tokenizer, Dsv41ParseEvent, Dsv41StreamParser,
+    Dsv41TemplateOptions, Dsv41ThinkingMode,
 };
 pub use qwen4_tokenizer::{is_qwen4_thinking_disabled, Qwen4Tokenizer};
 pub use tokenizer::{

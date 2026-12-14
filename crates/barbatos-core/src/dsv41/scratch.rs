@@ -1,0 +1,583 @@
+//! Preallocated device / pinned scratch for the flat multi-session
+//! DeepSeek-V4.1-Flash-1214 forward engine.
+//!
+//! ## Weight contract (read `forward.rs` for the authoritative field list)
+//!
+//! This module references only:
+//! - `super::weights::Dsv41KvPoolGpu` for `max_slots`, `max_ctx`, `fp8` and the
+//!   per-slot device pointer tables (`slot_swa_ptrs(layer)`,
+//!   `slot_kv_ptrs(kv_src_idx)`, `slot_ik_ptrs(idx_src_idx)`,
+//!   `slot_state_kv_ptrs(kv_src_idx)`, `slot_state_score_ptrs(kv_src_idx)`).
+//! - `barbatos_loader::DeepSeek41ModelGeometry` for every model dimension.
+//!
+//! Every buffer is sized for a flat batch of at most [`DSV41_MAX_ROWS`] = 64
+//! rows (tokens) belonging to at most [`DSV41_MAX_SLOTS`] = 32 concurrent
+//! sessions. Rows of one session are contiguous, which is the layout the
+//! batched Engram prefetcher produces (`(session, token, column)`).
+//!
+//! All allocations happen once in [`Dsv41Scratch::alloc`]; the forward pass and
+//! the executor never allocate on the hot path.
+
+use anyhow::{bail, Result};
+use barbatos_cuda_sys::{ffi, CudaStream, DeviceBuf, PinnedBuf};
+use barbatos_loader::DeepSeek41ModelGeometry;
+
+use super::engram::MAX_BATCH_SESSIONS;
+use super::weights::Dsv41KvPoolGpu;
+
+pub const DSV41_MAX_ROWS: usize = 64;
+pub const DSV41_MAX_SLOTS: usize = 32;
+pub const DSV41_HC_MULT: usize = 4;
+pub const DSV41_HC_COEF: usize = 24;
+pub const DSV41_HC_EPS: f32 = 1e-6;
+pub const DSV41_ROPE_DIMS: usize = 64;
+pub const DSV41_ROPE_STEPS: usize = DSV41_ROPE_DIMS / 2;
+pub const DSV41_WINDOW_SLOTS: usize = 136;
+pub const DSV41_ENGRAM_COLS: usize = 24;
+pub const DSV41_ENGRAM_ROW_VALUES: usize = 256;
+pub const DSV41_ENGRAM_ROW_BYTES: usize = 144;
+pub const DSV41_ENGRAM_F32_BYTES: usize = 1024;
+pub const DSV41_IDX_HEADS: usize = 32;
+pub const DSV41_IDX_DIM: usize = 128;
+pub const DSV41_IDX_TOPK: usize = 512;
+pub const DSV41_CAND_BLOCKS: usize = 2048;
+pub const DSV41_CAND_BLOCK_SIZE: usize = 8;
+/// One Q8_1 activation block: 32 int8 values + float scale, 16-byte aligned.
+pub const DSV41_Q8_1_BLOCK_BYTES: usize = 48;
+
+/// Per-row sampling parameter block, layout-compatible with Barbatos
+/// `barbatos_sample_topkp_f32` (`SampleTopKpParams` in `cuda/src/device.cu`).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dsv41SampleParamsGpu {
+    pub inv_temp: f32,
+    pub min_p: f32,
+    pub top_p: f32,
+    pub top_k: i32,
+    pub seed: u64,
+    pub per_row: u32,
+    pub pad: u32,
+}
+
+/// Convert a device FFI return code to an `anyhow` result with context.
+#[inline]
+pub fn check_rc(what: &str, rc: i32) -> Result<()> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        bail!("{what} failed with code {rc}")
+    }
+}
+
+/// Bytes of a Q8_1 activation matrix `[rows, dim]` for `barbatos_quantize_q8_1_f32`.
+#[inline]
+pub fn q8_1_bytes(rows: usize, dim: usize) -> usize {
+    rows * (dim / 32) * DSV41_Q8_1_BLOCK_BYTES
+}
+
+/// Plain RoPE angular steps for adjacent pairs over `rope_dim` dims.
+/// `steps[i] = base^(-2i / rope_dim)`, i in `0..rope_dim/2`.
+pub fn rope_steps_plain(base: f32, rope_dim: usize) -> Vec<f32> {
+    let half = rope_dim / 2;
+    (0..half)
+        .map(|i| 1.0 / base.powf((2.0 * i as f32) / rope_dim as f32))
+        .collect()
+}
+
+/// YaRN-scaled RoPE angular steps (interleaved adjacent pairs).
+///
+/// Low-frequency dimensions (those whose wavelength spans at least
+/// `beta_fast` rotations at `orig_ctx`) are interpolated by `1/factor`;
+/// high-frequency dimensions (`<= beta_slow` rotations) are extrapolated;
+/// the band in between is blended linearly. `mscale` is 1 for this model
+/// (the kernel comment in `dsv41_ops.cu` notes Basalt's compressed table has
+/// `mscale = 1`).
+pub fn rope_steps_yarn(
+    base: f32,
+    rope_dim: usize,
+    factor: f32,
+    orig_ctx: f32,
+    beta_fast: f32,
+    beta_slow: f32,
+) -> Vec<f32> {
+    let plain = rope_steps_plain(base, rope_dim);
+    if factor <= 0.0 || !factor.is_finite() {
+        return plain;
+    }
+    let two_pi = std::f32::consts::TAU;
+    plain
+        .iter()
+        .map(|&f| {
+            let rotations = orig_ctx * f / two_pi;
+            // High-frequency dims (many rotations over orig_ctx) are
+            // extrapolated; low-frequency dims (few rotations) are fully
+            // interpolated by 1/factor; the band blends linearly.
+            let t = if beta_fast > beta_slow {
+                ((beta_fast - rotations) / (beta_fast - beta_slow)).clamp(0.0, 1.0)
+            } else if rotations <= beta_slow {
+                1.0
+            } else {
+                0.0
+            };
+            f * (1.0 - t) + (f / factor) * t
+        })
+        .collect()
+}
+
+/// All device / pinned buffers for one executor.
+pub struct Dsv41Scratch {
+    pub max_rows: usize,
+    pub max_slots: usize,
+    pub score_cap: usize,
+    pub n_blk: usize,
+    pub n_layers: usize,
+    pub n_embd: usize,
+    pub n_vocab: usize,
+    pub n_ff: usize,
+    pub n_expert: usize,
+    pub top_k: usize,
+    pub q_lora_rank: usize,
+    pub o_width: usize,
+    pub head_dim: usize,
+    pub n_head: usize,
+    pub engram_cols: usize,
+
+    // ---- Batch metadata (device + pinned H2D / D2H) ----
+    pub slot_ids_dev: DeviceBuf,
+    pub slot_ids_pinned: PinnedBuf,
+    pub positions_dev: DeviceBuf,
+    pub positions_pinned: PinnedBuf,
+    pub tokens_dev: DeviceBuf,
+    pub tokens_pinned: PinnedBuf,
+    pub sampled_ids_dev: DeviceBuf,
+    pub sampled_ids_pinned: PinnedBuf,
+
+    // ---- mHC activation streams + sublayer vectors ----
+    /// `[max_rows, 4, n_embd]` f32 ping-pong stream A.
+    pub streams_a: DeviceBuf,
+    /// `[max_rows, 4, n_embd]` f32 ping-pong stream B.
+    pub streams_b: DeviceBuf,
+    /// `[max_rows, n_embd]` f32 embedding / collapsed vector.
+    pub emb: DeviceBuf,
+    /// `[max_rows, n_embd]` f32 collapsed sublayer input.
+    pub x_vec: DeviceBuf,
+    /// `[max_rows, n_embd]` f32 RMSNorm output.
+    pub x_norm: DeviceBuf,
+
+    // ---- Q8_1 quantized activations ----
+    pub q8_h: DeviceBuf,
+    pub q8_qlora: DeviceBuf,
+    pub q8_ffn: DeviceBuf,
+
+    // ---- Attention workspaces ----
+    pub q_latent: DeviceBuf,
+    pub q_a_normed: DeviceBuf,
+    pub q_full: DeviceBuf,
+    /// Pinned host mirror of `q_full` for the Q-RoPE bridge (no dedicated
+    /// CUDA q-RoPE kernel exists in the FFI; see `forward.rs`).
+    pub q_pinned: PinnedBuf,
+    pub kv_raw: DeviceBuf,
+    pub ckv: DeviceBuf,
+    pub csc: DeviceBuf,
+    pub attn_out: DeviceBuf,
+    pub attn_oa: DeviceBuf,
+    pub attn_proj: DeviceBuf,
+
+    // ---- MoE / shared expert workspaces ----
+    pub router_logits: DeviceBuf,
+    pub exp_ids: DeviceBuf,
+    pub exp_weights: DeviceBuf,
+    pub moe_out: DeviceBuf,
+    pub shexp_h: DeviceBuf,
+    pub shexp_out: DeviceBuf,
+    pub branch_out: DeviceBuf,
+    pub moe_xq: DeviceBuf,
+    pub moe_hq: DeviceBuf,
+    pub moe_h: DeviceBuf,
+    /// `[n_layers, max_rows, top_k]` i32 route ids logged for online
+    /// `TierManager` hit tracking (copied D2D after each layer's router).
+    pub route_ids_log: DeviceBuf,
+
+    // ---- mHC workspaces ----
+    pub hc_ws: DeviceBuf,
+    pub hc_coef_attn: DeviceBuf,
+    pub hc_coef_ffn: DeviceBuf,
+
+    // ---- Engram staging ----
+    /// `[max_rows * 24, 144]` u8 raw IQ4_NL rows uploaded from the prefetcher.
+    pub engram_rows_raw: DeviceBuf,
+    /// `[max_rows * 24, 256]` f32 decoded rows.
+    pub engram_rows_f32: DeviceBuf,
+    /// `[max_rows, 5, n_embd]` f32 projected Engram key/value rows.
+    pub engram_kv: DeviceBuf,
+    pub engram_keep: DeviceBuf,
+    pub engram_keep_pinned: PinnedBuf,
+
+    // ---- Compressor scratch (`comp_pre [rows, 512]` f32 + `row_of [rows]` i32) ----
+    pub comp_ws: DeviceBuf,
+
+    // ---- Lightning indexer workspaces ----
+    pub idx_q: DeviceBuf,
+    pub idx_iw: DeviceBuf,
+    pub idx_scores: DeviceBuf,
+    pub idx_bscore: DeviceBuf,
+    pub idx_blk_ok: DeviceBuf,
+    pub idx_sel: DeviceBuf,
+    pub idx_sel_n: DeviceBuf,
+    pub idx_cand: DeviceBuf,
+    pub idx_cand_n: DeviceBuf,
+    pub sparse_mqa_ws: DeviceBuf,
+
+    // ---- RoPE tables (host copy + device copy) ----
+    pub rope_steps_win: Vec<f32>,
+    pub rope_steps_comp: Vec<f32>,
+    pub rope_freq_win: DeviceBuf,
+    pub rope_freq_comp: DeviceBuf,
+
+    // ---- LM head + sampling ----
+    pub logits: DeviceBuf,
+    pub sample_params_dev: DeviceBuf,
+    pub sample_params_pinned: PinnedBuf,
+    pub sample_out_ids_dev: DeviceBuf,
+    pub sample_out_ids_pinned: PinnedBuf,
+}
+
+impl Dsv41Scratch {
+    /// Allocate every buffer once for a flat `max_rows <= 64` batch and
+    /// `max_slots <= 32` sessions.
+    pub fn alloc(
+        geom: &DeepSeek41ModelGeometry,
+        kv_pool: &Dsv41KvPoolGpu,
+        max_rows: usize,
+        max_slots: usize,
+        init_stream: &CudaStream,
+    ) -> Result<Self> {
+        if max_rows == 0 || max_rows > DSV41_MAX_ROWS {
+            bail!(
+                "Dsv41Scratch: max_rows {} out of 1..={}",
+                max_rows,
+                DSV41_MAX_ROWS
+            );
+        }
+        if max_slots == 0 || max_slots > DSV41_MAX_SLOTS {
+            bail!(
+                "Dsv41Scratch: max_slots {} out of 1..={}",
+                max_slots,
+                DSV41_MAX_SLOTS
+            );
+        }
+        geom.validate()
+            .map_err(|e| anyhow::anyhow!("Dsv41Scratch: invalid geometry: {e}"))?;
+
+        let r = max_rows;
+        let s = max_slots;
+        let h = geom.n_embd;
+        let n_ff = geom.n_ff_exp;
+        let n_expert = geom.n_expert;
+        let top_k = geom.n_expert_used;
+        let n_vocab = geom.n_vocab;
+        let n_layers = geom.n_layers;
+        let n_head = geom.n_head;
+        let head_dim = geom.head_dim;
+        let q_lora = geom.q_lora_rank;
+        let o_width = geom.o_groups * geom.o_lora_rank;
+        let engram_cols = geom.engram_n_cols();
+
+        // FFI-derived workspace sizes.
+        let (mut xq_bytes, mut hq_bytes, mut h_bytes) = (0u64, 0u64, 0u64);
+        check_rc(
+            "dsv41_scratch_bytes",
+            unsafe {
+                ffi::dsv41_scratch_bytes(
+                    r as i32,
+                    top_k as i32,
+                    h as i32,
+                    n_ff as i32,
+                    &mut xq_bytes,
+                    &mut hq_bytes,
+                    &mut h_bytes,
+                )
+            },
+        )?;
+        let hc_ws_floats = unsafe { ffi::dsv41_ops_hc_mixes_workspace_floats(r as i32) } as usize;
+        let sparse_mqa_floats =
+            unsafe { ffi::dsv41_ops_sparse_mqa_workspace_floats(r as i32, DSV41_IDX_TOPK as i32) }
+                as usize;
+        let comp_ws_bytes =
+            unsafe { ffi::dsv41_ops_compress_workspace_bytes(r as i32) } as usize;
+
+        let score_cap = kv_pool.max_ctx.max(1) + 1;
+        let block_size = geom.candidate_block_size.max(1);
+        let n_blk = (score_cap + block_size - 1) / block_size;
+        let idx_scores_bytes = unsafe {
+            ffi::dsv41_ops_indexer_scores_bytes(r as i32, score_cap as i32)
+        } as usize;
+
+        // RoPE tables: window layers (ratio 0) base 10000, compressed layers
+        // (ratio != 0) base 160000 with YaRN factor 16 / original context 65536.
+        let rope_steps_win = rope_steps_plain(10_000.0, DSV41_ROPE_DIMS);
+        let rope_steps_comp = rope_steps_yarn(
+            160_000.0,
+            DSV41_ROPE_DIMS,
+            16.0,
+            65_536.0,
+            32.0,
+            1.0,
+        );
+        let mut rope_freq_win = DeviceBuf::alloc(DSV41_ROPE_STEPS * 4)?;
+        rope_freq_win.copy_from_host_async(as_f32_bytes(&rope_steps_win), init_stream)?;
+        let mut rope_freq_comp = DeviceBuf::alloc(DSV41_ROPE_STEPS * 4)?;
+        rope_freq_comp.copy_from_host_async(as_f32_bytes(&rope_steps_comp), init_stream)?;
+        // The source slices are stack-local; make the one-time upload complete
+        // before they go out of scope.
+        init_stream.sync()?;
+
+        let sample_size = std::mem::size_of::<Dsv41SampleParamsGpu>();
+
+        Ok(Self {
+            max_rows: r,
+            max_slots: s,
+            score_cap,
+            n_blk,
+            n_layers,
+            n_embd: h,
+            n_vocab,
+            n_ff,
+            n_expert,
+            top_k,
+            q_lora_rank: q_lora,
+            o_width,
+            head_dim,
+            n_head,
+            engram_cols,
+
+            slot_ids_dev: DeviceBuf::alloc(r * 4)?,
+            slot_ids_pinned: PinnedBuf::alloc(r * 4)?,
+            positions_dev: DeviceBuf::alloc(r * 4)?,
+            positions_pinned: PinnedBuf::alloc(r * 4)?,
+            tokens_dev: DeviceBuf::alloc(r * 4)?,
+            tokens_pinned: PinnedBuf::alloc(r * 4)?,
+            sampled_ids_dev: DeviceBuf::alloc(s * 4)?,
+            sampled_ids_pinned: PinnedBuf::alloc(s * 4)?,
+
+            streams_a: DeviceBuf::alloc(r * DSV41_HC_MULT * h * 4)?,
+            streams_b: DeviceBuf::alloc(r * DSV41_HC_MULT * h * 4)?,
+            emb: DeviceBuf::alloc(r * h * 4)?,
+            x_vec: DeviceBuf::alloc(r * h * 4)?,
+            x_norm: DeviceBuf::alloc(r * h * 4)?,
+
+            q8_h: DeviceBuf::alloc(q8_1_bytes(r, h))?,
+            q8_qlora: DeviceBuf::alloc(q8_1_bytes(r, q_lora))?,
+            q8_ffn: DeviceBuf::alloc(q8_1_bytes(r, n_ff))?,
+
+            q_latent: DeviceBuf::alloc(r * q_lora * 4)?,
+            q_a_normed: DeviceBuf::alloc(r * q_lora * 4)?,
+            q_full: DeviceBuf::alloc(r * n_head * head_dim * 4)?,
+            q_pinned: PinnedBuf::alloc(r * n_head * head_dim * 4)?,
+            kv_raw: DeviceBuf::alloc(r * head_dim * 4)?,
+            ckv: DeviceBuf::alloc(r * head_dim * 4)?,
+            csc: DeviceBuf::alloc(r * head_dim * 4)?,
+            attn_out: DeviceBuf::alloc(r * n_head * head_dim * 4)?,
+            attn_oa: DeviceBuf::alloc(r * o_width * 4)?,
+            attn_proj: DeviceBuf::alloc(r * h * 4)?,
+
+            router_logits: DeviceBuf::alloc(r * n_expert * 4)?,
+            exp_ids: DeviceBuf::alloc(r * top_k * 4)?,
+            exp_weights: DeviceBuf::alloc(r * top_k * 4)?,
+            moe_out: DeviceBuf::alloc(r * h * 4)?,
+            shexp_h: DeviceBuf::alloc(r * n_ff * 4)?,
+            shexp_out: DeviceBuf::alloc(r * h * 4)?,
+            branch_out: DeviceBuf::alloc(r * h * 4)?,
+            moe_xq: DeviceBuf::alloc(xq_bytes as usize)?,
+            moe_hq: DeviceBuf::alloc(hq_bytes as usize)?,
+            moe_h: DeviceBuf::alloc(h_bytes as usize)?,
+            route_ids_log: DeviceBuf::alloc(n_layers * r * top_k * 4)?,
+
+            hc_ws: DeviceBuf::alloc(hc_ws_floats * 4)?,
+            hc_coef_attn: DeviceBuf::alloc(r * DSV41_HC_COEF * 4)?,
+            hc_coef_ffn: DeviceBuf::alloc(r * DSV41_HC_COEF * 4)?,
+
+            engram_rows_raw: DeviceBuf::alloc(r * engram_cols * DSV41_ENGRAM_ROW_BYTES)?,
+            engram_rows_f32: DeviceBuf::alloc(r * engram_cols * DSV41_ENGRAM_ROW_VALUES * 4)?,
+            engram_kv: DeviceBuf::alloc(r * (geom.hc_mult + 1) * h * 4)?,
+            engram_keep: DeviceBuf::alloc(r * 4)?,
+            engram_keep_pinned: PinnedBuf::alloc(r * 4)?,
+
+            comp_ws: DeviceBuf::alloc(comp_ws_bytes)?,
+
+            idx_q: DeviceBuf::alloc(r * DSV41_IDX_HEADS * DSV41_IDX_DIM * 4)?,
+            idx_iw: DeviceBuf::alloc(r * DSV41_IDX_HEADS * 4)?,
+            idx_scores: DeviceBuf::alloc(idx_scores_bytes)?,
+            idx_bscore: DeviceBuf::alloc(r * n_blk * 4)?,
+            idx_blk_ok: DeviceBuf::alloc(r * n_blk)?,
+            idx_sel: DeviceBuf::alloc(r * DSV41_IDX_TOPK * 4)?,
+            idx_sel_n: DeviceBuf::alloc(r * 4)?,
+            idx_cand: DeviceBuf::alloc(r * DSV41_CAND_BLOCKS * 4)?,
+            idx_cand_n: DeviceBuf::alloc(r * 4)?,
+            sparse_mqa_ws: DeviceBuf::alloc(sparse_mqa_floats * 4)?,
+
+            rope_steps_win,
+            rope_steps_comp,
+            rope_freq_win,
+            rope_freq_comp,
+
+            logits: DeviceBuf::alloc(r * n_vocab * 4)?,
+            sample_params_dev: DeviceBuf::alloc(r * sample_size)?,
+            sample_params_pinned: PinnedBuf::alloc(r * sample_size)?,
+            sample_out_ids_dev: DeviceBuf::alloc(r * 4)?,
+            sample_out_ids_pinned: PinnedBuf::alloc(r * 4)?,
+        })
+    }
+
+    /// Byte offset of `row_of` inside `comp_ws` (immediately after `comp_pre`).
+    #[inline]
+    pub fn comp_row_of_offset(&self) -> usize {
+        self.max_rows * 512 * 4
+    }
+
+    /// Maximum concurrent sessions the Engram prefetcher accepts.
+    #[inline]
+    pub fn max_batch_sessions(&self) -> usize {
+        MAX_BATCH_SESSIONS.min(self.max_slots)
+    }
+
+    /// Validate that a batch fits the preallocated row / slot budgets.
+    pub fn validate_batch(&self, rows: usize, sessions: usize) -> Result<()> {
+        if rows == 0 || rows > self.max_rows {
+            bail!(
+                "Dsv41 batch rows {} out of 1..={}",
+                rows,
+                self.max_rows
+            );
+        }
+        if sessions == 0 || sessions > self.max_batch_sessions() {
+            bail!(
+                "Dsv41 batch sessions {} out of 1..={}",
+                sessions,
+                self.max_batch_sessions()
+            );
+        }
+        Ok(())
+    }
+}
+
+fn as_f32_bytes(v: &[f32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }
+}
+
+/// Copy `values` into a pinned i32 buffer (little-endian host).
+pub fn fill_pinned_i32(pinned: &mut PinnedBuf, values: &[i32]) -> Result<()> {
+    let need = values.len() * 4;
+    if need > pinned.bytes() {
+        bail!(
+            "fill_pinned_i32: {} values ({} B) exceed pinned buffer {} B",
+            values.len(),
+            need,
+            pinned.bytes()
+        );
+    }
+    let dst = pinned.as_mut_ptr() as *mut i32;
+    unsafe {
+        std::ptr::copy_nonoverlapping(values.as_ptr(), dst, values.len());
+    }
+    Ok(())
+}
+
+/// Copy `values` into a pinned f32 buffer.
+pub fn fill_pinned_f32(pinned: &mut PinnedBuf, values: &[f32]) -> Result<()> {
+    let need = values.len() * 4;
+    if need > pinned.bytes() {
+        bail!(
+            "fill_pinned_f32: {} values ({} B) exceed pinned buffer {} B",
+            values.len(),
+            need,
+            pinned.bytes()
+        );
+    }
+    let dst = pinned.as_mut_ptr() as *mut f32;
+    unsafe {
+        std::ptr::copy_nonoverlapping(values.as_ptr(), dst, values.len());
+    }
+    Ok(())
+}
+
+/// Read a pinned i32 buffer.
+pub fn read_pinned_i32(pinned: &PinnedBuf, count: usize) -> Result<Vec<i32>> {
+    if count * 4 > pinned.bytes() {
+        bail!(
+            "read_pinned_i32: {} values exceed pinned buffer {} B",
+            count,
+            pinned.bytes()
+        );
+    }
+    let src = pinned.as_ptr() as *const i32;
+    Ok(unsafe { std::slice::from_raw_parts(src, count) }.to_vec())
+}
+
+/// Upload an i32 slice from pinned memory to a device buffer.
+pub fn upload_i32_async(
+    dev: &mut DeviceBuf,
+    pinned: &mut PinnedBuf,
+    values: &[i32],
+    stream: &CudaStream,
+) -> Result<()> {
+    fill_pinned_i32(pinned, values)?;
+    let bytes = values.len() * 4;
+    check_rc(
+        "barbatos_cuda_memcpy_h2d_async",
+        unsafe {
+            ffi::barbatos_cuda_memcpy_h2d_async(
+                dev.as_mut_ptr(),
+                pinned.as_ptr() as *const std::ffi::c_void,
+                bytes,
+                stream.raw(),
+            )
+        },
+    )
+}
+
+/// Upload an f32 slice from pinned memory to a device buffer.
+pub fn upload_f32_async(
+    dev: &mut DeviceBuf,
+    pinned: &mut PinnedBuf,
+    values: &[f32],
+    stream: &CudaStream,
+) -> Result<()> {
+    fill_pinned_f32(pinned, values)?;
+    let bytes = values.len() * 4;
+    check_rc(
+        "barbatos_cuda_memcpy_h2d_async",
+        unsafe {
+            ffi::barbatos_cuda_memcpy_h2d_async(
+                dev.as_mut_ptr(),
+                pinned.as_ptr() as *const std::ffi::c_void,
+                bytes,
+                stream.raw(),
+            )
+        },
+    )
+}
+
+/// Download an i32 device buffer into a pinned buffer (async; caller syncs).
+pub fn download_i32_async(
+    pinned: &mut PinnedBuf,
+    dev: &DeviceBuf,
+    count: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let bytes = count * 4;
+    if bytes > pinned.bytes() || bytes > dev.bytes() {
+        bail!("download_i32_async: count {} exceeds buffer sizes", count);
+    }
+    check_rc(
+        "barbatos_cuda_memcpy_d2h_async",
+        unsafe {
+            ffi::barbatos_cuda_memcpy_d2h_async(
+                pinned.as_mut_ptr() as *mut std::ffi::c_void,
+                dev.as_ptr(),
+                bytes,
+                stream.raw(),
+            )
+        },
+    )
+}

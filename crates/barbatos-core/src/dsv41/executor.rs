@@ -1,0 +1,1431 @@
+//! Continuous-batching executor for DeepSeek-V4.1-Flash-1214.
+//!
+//! Wraps:
+//! - [`SlotPool`] (`dsv41/slots.rs`) for continuous-batching slot admission,
+//!   prefix-hash matching and CoW accounting,
+//! - [`Dsv41Weights`] (`dsv41/weights.rs`, see the contract doc-comment at the
+//!   top of `forward.rs`),
+//! - [`Dsv41Scratch`] (`dsv41/scratch.rs`) for the flat `rows <= 64` batch,
+//! - two CUDA streams (`stream_a` compute / resident experts, `stream_b`
+//!   PCIe 5.0 cold-expert staging).
+//!
+//! ## Step semantics
+//!
+//! `SlotPool` counts a pending decode token in `slot.pos` and `slot.tokens`.
+//! The executor therefore forwards `slot.tokens[slot.pos - 1]` at position
+//! `slot.pos - 1` on a decode step and appends the freshly sampled token with
+//! `SlotPool::push_token` after sampling. During chunked prefill, the executor
+//! tracks the exact KV-written prefix in [`Dsv41SlotRuntime::chunk_pos`] and
+//! calls `SlotPool::finish_prefill` only when the whole prompt is written.
+//!
+//! ## Engram prefix safety (#30944)
+//!
+//! Every admitted slot resolves its [`SlotEngramState`] from the authoritative
+//! prompt vector and absolute position, never from KV-cache occupancy. Prefix
+//! snapshots are keyed by an FNV-1a hash of `prompt[..prefix_len]`; on a hit
+//! [`SlotEngramSnapshot::restore`] re-derives the state and checks the stored
+//! prefix tail. A mismatch returns [`Dsv41PrefixResolution::ColdRestart`], the
+//! executor zeroes the slot's compressor state and cold-prefills from position
+//! 0 instead of feeding a stale n-gram history.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use anyhow::{bail, Result};
+use barbatos_cuda_sys::{ffi, CudaStream};
+
+use super::engram::{PrefetchStatsSnapshot, SessionStep, SlotEngramSnapshot, SlotEngramState};
+use super::forward::{forward_batch, ForwardBatch};
+use super::scratch::{
+    check_rc, Dsv41SampleParamsGpu, Dsv41Scratch, DSV41_MAX_ROWS, DSV41_MAX_SLOTS,
+};
+use super::slots::{BatchSelection, PoolStats, Priority, SlotPool, SlotState};
+use super::tier_manager::RouteRequest;
+use super::weights::Dsv41Weights;
+
+/// Per-request sampling parameters.
+#[derive(Clone, Copy, Debug)]
+pub struct Dsv41SamplingParams {
+    pub temperature: f32,
+    pub top_k: i32,
+    pub top_p: f32,
+    pub min_p: f32,
+    /// Non-zero seed makes sampling deterministic for a given row.
+    pub seed: u64,
+}
+
+impl Dsv41SamplingParams {
+    pub const fn greedy() -> Self {
+        Self {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed: 0,
+        }
+    }
+
+    pub fn to_gpu(&self, per_row: bool) -> Dsv41SampleParamsGpu {
+        let inv_temp = if self.temperature > 0.0 && self.temperature.is_finite() {
+            1.0 / self.temperature
+        } else {
+            0.0
+        };
+        Dsv41SampleParamsGpu {
+            inv_temp,
+            min_p: self.min_p.clamp(0.0, 1.0),
+            top_p: self.top_p.clamp(0.0, 1.0),
+            top_k: self.top_k.max(0),
+            seed: self.seed,
+            per_row: if per_row { 1 } else { 0 },
+            pad: 0,
+        }
+    }
+}
+
+impl Default for Dsv41SamplingParams {
+    fn default() -> Self {
+        Self::greedy()
+    }
+}
+
+/// Executor configuration.
+#[derive(Clone, Debug)]
+pub struct Dsv41ExecutorConfig {
+    /// Concurrent sessions per step (`1..=16`, Engram prefetcher limit).
+    pub max_batch_sessions: usize,
+    /// Flat rows per step (`1..=64`, kernel limit).
+    pub max_rows: usize,
+    /// Maximum prefill tokens per session per step.
+    pub prefill_chunk_rows: usize,
+    pub eos_token_ids: Vec<i32>,
+    pub stop_token_ids: Vec<i32>,
+    /// Where periodic `expert-profile.bin` flushes land.
+    pub profile_path: Option<PathBuf>,
+    /// Flush cadence in completed steps (`0` = never periodic; shutdown only).
+    pub profile_flush_interval_steps: u64,
+}
+
+impl Default for Dsv41ExecutorConfig {
+    fn default() -> Self {
+        Self {
+            max_batch_sessions: 16,
+            max_rows: DSV41_MAX_ROWS,
+            prefill_chunk_rows: DSV41_MAX_ROWS,
+            eos_token_ids: Vec::new(),
+            stop_token_ids: Vec::new(),
+            profile_path: None,
+            profile_flush_interval_steps: 512,
+        }
+    }
+}
+
+impl Dsv41ExecutorConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.max_batch_sessions == 0 || self.max_batch_sessions > 16 {
+            bail!(
+                "Dsv41ExecutorConfig: max_batch_sessions {} out of 1..=16",
+                self.max_batch_sessions
+            );
+        }
+        if self.max_rows == 0 || self.max_rows > DSV41_MAX_ROWS {
+            bail!(
+                "Dsv41ExecutorConfig: max_rows {} out of 1..={}",
+                self.max_rows,
+                DSV41_MAX_ROWS
+            );
+        }
+        if self.prefill_chunk_rows == 0 || self.prefill_chunk_rows > self.max_rows {
+            bail!(
+                "Dsv41ExecutorConfig: prefill_chunk_rows {} out of 1..={}",
+                self.prefill_chunk_rows,
+                self.max_rows
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Per-slot runtime state (indexed by slot id).
+#[derive(Clone, Debug)]
+pub struct Dsv41SlotRuntime {
+    pub slot_id: usize,
+    pub engram_state: SlotEngramState,
+    /// Number of prompt tokens whose KV has been written.
+    pub chunk_pos: usize,
+    pub prompt_len: usize,
+    pub sampling: Dsv41SamplingParams,
+    pub finished: bool,
+    /// True when prefix verification failed and the slot was cold-restarted.
+    pub cold_restart: bool,
+}
+
+impl Dsv41SlotRuntime {
+    pub fn new(slot_id: usize) -> Self {
+        Self {
+            slot_id,
+            engram_state: SlotEngramState::new(),
+            chunk_pos: 0,
+            prompt_len: 0,
+            sampling: Dsv41SamplingParams::greedy(),
+            finished: false,
+            cold_restart: false,
+        }
+    }
+
+    pub fn is_prefill(&self) -> bool {
+        self.chunk_pos < self.prompt_len
+    }
+}
+
+/// One row of a flat step batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dsv41BatchRow {
+    pub slot_id: usize,
+    pub token: i32,
+    pub position: i32,
+}
+
+/// One session's contiguous row segment within a step batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dsv41SlotSegment {
+    pub slot_id: usize,
+    pub row_start: usize,
+    pub row_count: usize,
+    pub is_prefill: bool,
+    /// First absolute position of the segment.
+    pub pos0: i32,
+    /// Absolute position of the last forwarded row + 1.
+    pub next_pos: usize,
+}
+
+/// Planned flat batch for one executor step (pure, GPU-free planning).
+#[derive(Clone, Debug)]
+pub struct Dsv41StepBatch {
+    pub tick: u64,
+    pub rows: Vec<Dsv41BatchRow>,
+    pub segments: Vec<Dsv41SlotSegment>,
+    pub engram_steps: Vec<SessionStep>,
+}
+
+impl Dsv41StepBatch {
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn validate(&self, max_rows: usize, max_sessions: usize) -> Result<()> {
+        if self.rows.len() > max_rows {
+            bail!(
+                "Dsv41StepBatch: {} rows exceed max_rows {}",
+                self.rows.len(),
+                max_rows
+            );
+        }
+        if self.segments.len() > max_sessions {
+            bail!(
+                "Dsv41StepBatch: {} sessions exceed max_sessions {}",
+                self.segments.len(),
+                max_sessions
+            );
+        }
+        let mut cursor = 0usize;
+        if self.segments.len() != self.engram_steps.len() {
+            bail!(
+                "Dsv41StepBatch: {} segments != {} engram steps",
+                self.segments.len(),
+                self.engram_steps.len()
+            );
+        }
+        for (i, (seg, step)) in self
+            .segments
+            .iter()
+            .zip(self.engram_steps.iter())
+            .enumerate()
+        {
+            if seg.row_start != cursor {
+                bail!(
+                    "Dsv41StepBatch: segment {i} row_start {} != cursor {}",
+                    seg.row_start,
+                    cursor
+                );
+            }
+            if seg.row_count == 0 {
+                bail!("Dsv41StepBatch: segment {i} has zero rows");
+            }
+            let end = seg.row_start + seg.row_count;
+            if end > self.rows.len() {
+                bail!("Dsv41StepBatch: segment {i} overruns rows");
+            }
+            if step.session_id != seg.slot_id || step.tokens.len() != seg.row_count {
+                bail!("Dsv41StepBatch: segment {i} disagrees with Engram step");
+            }
+            if step.pos0 != seg.pos0 as i64 {
+                bail!("Dsv41StepBatch: segment {i} pos0 disagrees with Engram step");
+            }
+            for j in 0..seg.row_count {
+                let row = self.rows[seg.row_start + j];
+                if row.slot_id != seg.slot_id {
+                    bail!("Dsv41StepBatch: row {} slot mismatch", seg.row_start + j);
+                }
+                if row.position as i64 != step.pos0 + j as i64 {
+                    bail!("Dsv41StepBatch: row {} position mismatch", seg.row_start + j);
+                }
+                if row.token != step.tokens[j] {
+                    bail!("Dsv41StepBatch: row {} token mismatch", seg.row_start + j);
+                }
+            }
+            if seg.next_pos != seg.pos0 as usize + seg.row_count {
+                bail!("Dsv41StepBatch: segment {i} next_pos mismatch");
+            }
+            cursor = end;
+        }
+        if cursor != self.rows.len() {
+            bail!(
+                "Dsv41StepBatch: segments cover {} of {} rows",
+                cursor,
+                self.rows.len()
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Plan one mixed chunked-prefill + multi-session decode step.
+///
+/// Decode rows are allocated first (one row per decoding session) so decode
+/// latency is never starved by prefill; the remaining row budget is split
+/// across prefill sessions in scheduling order, capped by
+/// `prefill_chunk_rows` per session. Rows of each session are contiguous, in
+/// scheduling order, matching the batched Engram prefetcher's
+/// `(session, token, column)` layout.
+pub fn plan_step_batch(
+    pool: &mut SlotPool,
+    runtimes: &mut [Dsv41SlotRuntime],
+    cfg: &Dsv41ExecutorConfig,
+) -> Result<Dsv41StepBatch, String> {
+    cfg.validate().map_err(|e| format!("{e}"))?;
+    let selection: BatchSelection = pool.schedule_step(cfg.max_batch_sessions);
+    if selection.slots.is_empty() {
+        return Ok(Dsv41StepBatch {
+            tick: selection.tick,
+            rows: Vec::new(),
+            segments: Vec::new(),
+            engram_steps: Vec::new(),
+        });
+    }
+
+    // Allocation per selected slot: (is_prefill, n_rows).
+    let mut alloc: Vec<Option<(bool, usize)>> = vec![None; selection.slots.len()];
+    let mut decode_indices = Vec::new();
+    let mut prefill_indices = Vec::new();
+
+    for (i, &slot_id) in selection.slots.iter().enumerate() {
+        let slot = pool
+            .slot(slot_id)
+            .ok_or_else(|| format!("plan_step_batch: slot {slot_id} out of range"))?;
+        let rt = runtimes
+            .get(slot_id)
+            .ok_or_else(|| format!("plan_step_batch: runtime for slot {slot_id} missing"))?;
+        if rt.finished {
+            continue;
+        }
+        if rt.chunk_pos < rt.prompt_len {
+            prefill_indices.push(i);
+        } else {
+            // Decode: forward the pending token `tokens[pos - 1]` at pos - 1.
+            if slot.tokens.is_empty() || slot.pos == 0 {
+                return Err(format!(
+                    "plan_step_batch: slot {slot_id} has no pending decode token"
+                ));
+            }
+            let token_index = slot.pos - 1;
+            if token_index >= slot.tokens.len() {
+                return Err(format!(
+                    "plan_step_batch: slot {slot_id} pos {} exceeds tokens {}",
+                    slot.pos,
+                    slot.tokens.len()
+                ));
+            }
+            if rt.engram_state.next_pos != token_index {
+                return Err(format!(
+                    "plan_step_batch: slot {slot_id} Engram state next_pos {} != decode position {}",
+                    rt.engram_state.next_pos, token_index
+                ));
+            }
+            decode_indices.push(i);
+            alloc[i] = Some((false, 1));
+        }
+    }
+
+    if decode_indices.len() > cfg.max_rows {
+        return Err(format!(
+            "plan_step_batch: {} decode sessions exceed max_rows {}",
+            decode_indices.len(),
+            cfg.max_rows
+        ));
+    }
+    let mut remaining = cfg.max_rows - decode_indices.len();
+
+    for &i in &prefill_indices {
+        if remaining == 0 {
+            break;
+        }
+        let slot_id = selection.slots[i];
+        let slot = pool
+            .slot(slot_id)
+            .ok_or_else(|| format!("plan_step_batch: slot {slot_id} out of range"))?;
+        let rt = &runtimes[slot_id];
+        if rt.chunk_pos > rt.prompt_len {
+            return Err(format!(
+                "plan_step_batch: slot {slot_id} chunk_pos {} > prompt_len {}",
+                rt.chunk_pos, rt.prompt_len
+            ));
+        }
+        if rt.prompt_len > slot.tokens.len() {
+            return Err(format!(
+                "plan_step_batch: slot {slot_id} prompt_len {} > tokens {}",
+                rt.prompt_len,
+                slot.tokens.len()
+            ));
+        }
+        if rt.engram_state.next_pos != rt.chunk_pos {
+            return Err(format!(
+                "plan_step_batch: slot {slot_id} Engram next_pos {} != chunk_pos {}",
+                rt.engram_state.next_pos, rt.chunk_pos
+            ));
+        }
+        let pending = rt.prompt_len - rt.chunk_pos;
+        let n = pending.min(cfg.prefill_chunk_rows).min(remaining);
+        if n == 0 {
+            continue;
+        }
+        alloc[i] = Some((true, n));
+        remaining -= n;
+    }
+
+    let mut rows = Vec::with_capacity(cfg.max_rows - remaining);
+    let mut segments = Vec::new();
+    let mut engram_steps = Vec::new();
+
+    for (i, &slot_id) in selection.slots.iter().enumerate() {
+        let Some((is_prefill, n)) = alloc[i] else {
+            continue;
+        };
+        let slot = pool
+            .slot(slot_id)
+            .ok_or_else(|| format!("plan_step_batch: slot {slot_id} out of range"))?;
+        let rt = &runtimes[slot_id];
+        let row_start = rows.len();
+        let mut seg_tokens = Vec::with_capacity(n);
+        let pos0: usize;
+        if is_prefill {
+            pos0 = rt.chunk_pos;
+            for j in 0..n {
+                let token = slot.tokens[pos0 + j];
+                rows.push(Dsv41BatchRow {
+                    slot_id,
+                    token,
+                    position: (pos0 + j) as i32,
+                });
+                seg_tokens.push(token);
+            }
+        } else {
+            let token_index = slot.pos - 1;
+            pos0 = token_index;
+            let token = slot.tokens[token_index];
+            rows.push(Dsv41BatchRow {
+                slot_id,
+                token,
+                position: token_index as i32,
+            });
+            seg_tokens.push(token);
+        }
+        let next_pos = pos0 + n;
+        let step = SessionStep::from_state(slot_id, &rt.engram_state, &seg_tokens);
+        engram_steps.push(step);
+        segments.push(Dsv41SlotSegment {
+            slot_id,
+            row_start,
+            row_count: n,
+            is_prefill,
+            pos0: pos0 as i32,
+            next_pos,
+        });
+    }
+
+    let batch = Dsv41StepBatch {
+        tick: selection.tick,
+        rows,
+        segments,
+        engram_steps,
+    };
+    batch
+        .validate(cfg.max_rows, cfg.max_batch_sessions)
+        .map_err(|e| format!("{e}"))?;
+    Ok(batch)
+}
+
+/// FNV-1a 64-bit hash of a token prefix (used to key Engram snapshots).
+pub fn engram_prefix_hash(tokens: &[i32]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    for &t in tokens {
+        for b in (t as u32).to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+    }
+    h ^= tokens.len() as u64;
+    h = h.wrapping_mul(FNV_PRIME);
+    h ^ (h >> 29)
+}
+
+/// Result of resolving a slot's Engram history at a reused prefix boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Dsv41PrefixResolution {
+    /// A stored snapshot verified against the prompt (tail + re-derived state).
+    Snapshot(SlotEngramState),
+    /// No snapshot: exact state derived from the authoritative prompt.
+    Derived(SlotEngramState),
+    /// A stored snapshot disagreed with the prompt: cold-prefill from 0.
+    ColdRestart,
+}
+
+/// Resolve the Engram state for `prompt[..prefix_len]`.
+///
+/// This is the #30944 guard: history is always a function of the prompt
+/// vector, never reconstructed from cache occupancy. A snapshot that fails
+/// `restore` forces a cold restart rather than a silent wrong hash.
+pub fn resolve_engram_prefix(
+    snapshots: &HashMap<u64, SlotEngramSnapshot>,
+    prompt: &[i32],
+    prefix_len: usize,
+) -> Dsv41PrefixResolution {
+    if prefix_len == 0 {
+        return Dsv41PrefixResolution::Derived(SlotEngramState::new());
+    }
+    if prefix_len > prompt.len() {
+        return Dsv41PrefixResolution::ColdRestart;
+    }
+    let key = engram_prefix_hash(&prompt[..prefix_len]);
+    if let Some(snap) = snapshots.get(&key) {
+        if snap.prefix_len == prefix_len {
+            return match snap.restore(prompt) {
+                Ok(st) if st.next_pos == prefix_len => Dsv41PrefixResolution::Snapshot(st),
+                _ => Dsv41PrefixResolution::ColdRestart,
+            };
+        }
+    }
+    let mut st = SlotEngramState::new();
+    match st.set_from_prefix(prompt, prefix_len) {
+        Ok(()) => Dsv41PrefixResolution::Derived(st),
+        Err(_) => Dsv41PrefixResolution::ColdRestart,
+    }
+}
+
+/// Capture and store a prefix snapshot for `prompt[..state.next_pos]`.
+pub fn record_prefix_snapshot(
+    snapshots: &mut HashMap<u64, SlotEngramSnapshot>,
+    state: &SlotEngramState,
+    prompt: &[i32],
+) -> Option<u64> {
+    let prefix_len = state.next_pos;
+    if prefix_len == 0 || prefix_len > prompt.len() {
+        return None;
+    }
+    let prefix = &prompt[..prefix_len];
+    match SlotEngramSnapshot::capture(state, prefix) {
+        Ok(snap) => {
+            let key = engram_prefix_hash(prefix);
+            snapshots.insert(key, snap);
+            Some(key)
+        }
+        Err(_) => None,
+    }
+}
+
+/// Why a slot stopped generating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dsv41StopReason {
+    Eos,
+    StopToken,
+    ContextFull,
+}
+
+/// Check whether `token` is a configured stop token.
+pub fn stop_reason_for(token: i32, cfg: &Dsv41ExecutorConfig) -> Option<Dsv41StopReason> {
+    if cfg.eos_token_ids.contains(&token) {
+        Some(Dsv41StopReason::Eos)
+    } else if cfg.stop_token_ids.contains(&token) {
+        Some(Dsv41StopReason::StopToken)
+    } else {
+        None
+    }
+}
+
+/// Per-slot result of one executor step.
+#[derive(Clone, Debug)]
+pub struct Dsv41SlotOutput {
+    pub slot_id: usize,
+    /// Token sampled at the end of the segment (only for a final prefill
+    /// chunk or a decode step; `None` for an intermediate prefill chunk).
+    pub sampled_token: Option<i32>,
+    /// Tokens newly appended to the slot's token vector this step.
+    pub generated_tokens: Vec<i32>,
+    pub finished: bool,
+    pub stop_reason: Option<Dsv41StopReason>,
+}
+
+/// Aggregate result of one executor step.
+#[derive(Clone, Debug, Default)]
+pub struct Dsv41StepOutput {
+    pub tick: u64,
+    pub rows: usize,
+    pub segments: usize,
+    pub slot_outputs: Vec<Dsv41SlotOutput>,
+    /// Routed-expert occurrences satisfied by VRAM-resident hot experts.
+    pub route_hot_hits: usize,
+    /// Total routed-expert occurrences observed by the TierManager.
+    pub route_total: usize,
+    /// True when this step performed a periodic `expert-profile.bin` flush.
+    pub profile_flushed: bool,
+}
+
+/// Multi-session DeepSeek-V4.1-Flash executor.
+pub struct Dsv41Executor {
+    pub weights: Dsv41Weights,
+    pub pool: SlotPool,
+    pub scratch: Dsv41Scratch,
+    pub stream_a: CudaStream,
+    pub stream_b: CudaStream,
+    pub config: Dsv41ExecutorConfig,
+    pub runtimes: Vec<Dsv41SlotRuntime>,
+    pub prefix_snapshots: HashMap<u64, SlotEngramSnapshot>,
+    pub steps_run: u64,
+    pub profile_dirty: bool,
+    pub last_profile_flush_step: u64,
+    pub profile_flushes: u64,
+}
+
+impl Dsv41Executor {
+    pub fn new(
+        weights: Dsv41Weights,
+        pool: SlotPool,
+        config: Dsv41ExecutorConfig,
+    ) -> Result<Self> {
+        config.validate()?;
+        let max_slots = pool.max_slots().min(DSV41_MAX_SLOTS);
+        if weights.kv_pool.max_slots < pool.max_slots() {
+            bail!(
+                "Dsv41Executor: kv_pool.max_slots {} < pool.max_slots {}",
+                weights.kv_pool.max_slots,
+                pool.max_slots()
+            );
+        }
+        if weights.kv_pool.max_ctx < pool.config().context_len {
+            bail!(
+                "Dsv41Executor: kv_pool.max_ctx {} < pool.context_len {}",
+                weights.kv_pool.max_ctx,
+                pool.config().context_len
+            );
+        }
+        let stream_a = CudaStream::new()?;
+        let stream_b = CudaStream::new()?;
+        let scratch = Dsv41Scratch::alloc(
+            &weights.geometry,
+            &weights.kv_pool,
+            config.max_rows,
+            max_slots,
+            &stream_a,
+        )?;
+        let runtimes = (0..max_slots).map(Dsv41SlotRuntime::new).collect();
+        Ok(Self {
+            weights,
+            pool,
+            scratch,
+            stream_a,
+            stream_b,
+            config,
+            runtimes,
+            prefix_snapshots: HashMap::new(),
+            steps_run: 0,
+            profile_dirty: false,
+            last_profile_flush_step: 0,
+            profile_flushes: 0,
+        })
+    }
+
+    pub fn pool_stats(&self) -> PoolStats {
+        self.pool.stats()
+    }
+
+    pub fn engram_stats(&self) -> PrefetchStatsSnapshot {
+        match &self.weights.engram_prefetcher {
+            Some(p) => p.stats(),
+            None => PrefetchStatsSnapshot {
+                rows_requested: 0,
+                rows_read: 0,
+                bytes_read: 0,
+                physical_bytes_read: 0,
+                direct_rows: 0,
+                buffered_rows: 0,
+                layer_jobs: 0,
+                errors: 0,
+            },
+        }
+    }
+
+    /// Admit a session and restore its Engram state at the reused prefix
+    /// boundary (or cold-restart when a snapshot disagrees with the prompt).
+    pub fn admit(
+        &mut self,
+        tokens: &[i32],
+        priority: Priority,
+        sampling: Dsv41SamplingParams,
+    ) -> Result<usize> {
+        if tokens.is_empty() {
+            bail!("Dsv41Executor::admit: empty prompt");
+        }
+        let slot_id = self
+            .pool
+            .admit(tokens, priority)
+            .map_err(|e| anyhow::anyhow!("SlotPool::admit: {e}"))?;
+        let ct = self.pool.config().prefix_chunk_tokens.max(1);
+        let slot_pos = self
+            .pool
+            .slot(slot_id)
+            .ok_or_else(|| anyhow::anyhow!("slot {slot_id} missing after admit"))?
+            .pos;
+        // A full-prompt prefix hit leaves no suffix to prefill and therefore no
+        // logits row. Recompute the last chunk (safe: prefix chunks are aligned
+        // to `prefix_chunk_tokens`, which is a multiple of every ratio) so the
+        // last token produces logits again.
+        let mut start_pos = if slot_pos == tokens.len() && slot_pos > 0 {
+            slot_pos.saturating_sub(ct)
+        } else {
+            slot_pos
+        };
+        let mut cold_restart = false;
+        let state = match resolve_engram_prefix(&self.prefix_snapshots, tokens, start_pos) {
+            Dsv41PrefixResolution::Snapshot(st) | Dsv41PrefixResolution::Derived(st) => st,
+            Dsv41PrefixResolution::ColdRestart => {
+                cold_restart = true;
+                start_pos = 0;
+                // Stale compressor partial-group state must not leak into a
+                // cold prefill; zero the slot's 4 compressor states.
+                self.zero_slot_compressor_state(slot_id)?;
+                self.prefix_snapshots
+                    .retain(|_, s| s.prefix_len <= start_pos);
+                SlotEngramState::new()
+            }
+        };
+        let rt = self
+            .runtimes
+            .get_mut(slot_id)
+            .ok_or_else(|| anyhow::anyhow!("runtime slot {slot_id} missing"))?;
+        *rt = Dsv41SlotRuntime {
+            slot_id,
+            engram_state: state,
+            chunk_pos: start_pos,
+            prompt_len: tokens.len(),
+            sampling,
+            finished: false,
+            cold_restart,
+        };
+        Ok(slot_id)
+    }
+
+    /// Zero the compressor partial-group state (`state_kv` + `state_score`)
+    /// for one slot across all 4 cache-owning layers.
+    fn zero_slot_compressor_state(&mut self, slot_id: usize) -> Result<()> {
+        let geom = &self.weights.geometry;
+        let max_slots = self.weights.kv_pool.max_slots;
+        let n_src = geom.kv_source_layer_ids.len();
+        for kv_idx in 0..n_src {
+            let layer = geom.kv_source_layer_ids[kv_idx];
+            let ratio = geom.compress_ratio(layer).max(1) as usize;
+            let bytes = ratio * geom.head_dim * 4;
+            let tables: [&[u64]; 2] = [
+                self.weights
+                    .kv_pool
+                    .state_kv_ptrs_host(kv_idx)
+                    .unwrap_or(&[]),
+                self.weights
+                    .kv_pool
+                    .state_score_ptrs_host(kv_idx)
+                    .unwrap_or(&[]),
+            ];
+            for ptrs in tables {
+                let ptr = ptrs.get(slot_id).copied().unwrap_or(0);
+                if ptr != 0 {
+                    check_rc(
+                        "barbatos_cuda_memset_async(compressor_state)",
+                        unsafe {
+                            ffi::barbatos_cuda_memset_async(
+                                ptr as *mut std::ffi::c_void,
+                                0,
+                                bytes,
+                                self.stream_a.raw(),
+                            )
+                        },
+                    )?;
+                    self.stream_a.sync()?;
+                }
+            }
+        }
+        let _ = max_slots;
+        Ok(())
+    }
+
+    /// Run one continuous-batching step.
+    pub fn step(&mut self) -> Result<Dsv41StepOutput> {
+        let plan = plan_step_batch(&mut self.pool, &mut self.runtimes, &self.config)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if plan.is_empty() {
+            return Ok(Dsv41StepOutput {
+                tick: plan.tick,
+                ..Default::default()
+            });
+        }
+        let rows = plan.rows.len();
+        let n_seg = plan.segments.len();
+        let slot_ids: Vec<i32> = plan.rows.iter().map(|r| r.slot_id as i32).collect();
+        let positions: Vec<i32> = plan.rows.iter().map(|r| r.position).collect();
+        let tokens: Vec<i32> = plan.rows.iter().map(|r| r.token).collect();
+        let batch = ForwardBatch {
+            slot_ids: &slot_ids,
+            positions: &positions,
+            tokens: &tokens,
+            engram_steps: &plan.engram_steps,
+            engram_keep: None,
+        };
+        forward_batch(
+            &self.weights,
+            &mut self.scratch,
+            &self.stream_a,
+            &self.stream_b,
+            &batch,
+        )?;
+
+        // ---- Stage per-segment sampling params + launch top-k/top-p ----
+        let n_vocab = self.scratch.n_vocab;
+        let param_size = std::mem::size_of::<Dsv41SampleParamsGpu>();
+        let mut params_host = vec![0u8; n_seg * param_size];
+        for (si, seg) in plan.segments.iter().enumerate() {
+            let p = self.runtimes[seg.slot_id].sampling.to_gpu(false);
+            let bytes = unsafe {
+                std::slice::from_raw_parts(&p as *const Dsv41SampleParamsGpu as *const u8, param_size)
+            };
+            params_host[si * param_size..(si + 1) * param_size].copy_from_slice(bytes);
+        }
+        {
+            let pinned = self.scratch.sample_params_pinned.as_mut_slice();
+            pinned[..params_host.len()].copy_from_slice(&params_host);
+            let src = self.scratch.sample_params_pinned.as_ptr() as *const std::ffi::c_void;
+            let dst = self.scratch.sample_params_dev.as_mut_ptr();
+            check_rc(
+                "barbatos_cuda_memcpy_h2d_async(sample_params)",
+                unsafe {
+                    ffi::barbatos_cuda_memcpy_h2d_async(
+                        dst,
+                        src,
+                        params_host.len(),
+                        self.stream_a.raw(),
+                    )
+                },
+            )?;
+        }
+        for (si, seg) in plan.segments.iter().enumerate() {
+            let sample_row = seg.row_start + seg.row_count - 1;
+            let logits_ptr = unsafe {
+                (self.scratch.logits.as_ptr() as *const f32).add(sample_row * n_vocab)
+            };
+            let out_ptr = unsafe {
+                (self.scratch.sample_out_ids_dev.as_mut_ptr() as *mut i32).add(si)
+            };
+            let params_ptr = unsafe {
+                (self.scratch.sample_params_dev.as_ptr() as *const u8)
+                    .add(si * param_size) as *const std::ffi::c_void
+            };
+            check_rc(
+                "barbatos_sample_topkp_f32",
+                unsafe {
+                    ffi::barbatos_sample_topkp_f32(
+                        logits_ptr,
+                        out_ptr,
+                        1,
+                        n_vocab as i32,
+                        params_ptr,
+                        self.stream_a.raw(),
+                    )
+                },
+            )?;
+        }
+
+        // ---- Async D2H of sampled ids + per-layer route ids, then one sync ----
+        {
+            let src = self.scratch.sample_out_ids_dev.as_ptr();
+            let dst = self.scratch.sample_out_ids_pinned.as_mut_ptr() as *mut std::ffi::c_void;
+            check_rc(
+                "barbatos_cuda_memcpy_d2h_async(sample_ids)",
+                unsafe {
+                    ffi::barbatos_cuda_memcpy_d2h_async(
+                        dst,
+                        src,
+                        n_seg * 4,
+                        self.stream_a.raw(),
+                    )
+                },
+            )?;
+        }
+        let n_layers = self.weights.geometry.n_layers;
+        let route_elems = n_layers * self.scratch.max_rows * self.scratch.top_k;
+        let mut route_bytes = vec![0u8; route_elems * 4];
+        self.scratch
+            .route_ids_log
+            .copy_to_host_async(&mut route_bytes, &self.stream_a)?;
+        self.stream_a.sync()?;
+        let sampled = super::scratch::read_pinned_i32(&self.scratch.sample_out_ids_pinned, n_seg)?;
+
+        // ---- TierManager online hit tracking ----
+        let (route_hot_hits, route_total) = self.observe_routes(&route_bytes, &plan, n_layers);
+        if route_total > 0 {
+            self.profile_dirty = true;
+        }
+
+        // ---- Commit per-segment state, snapshots, EOS/stop ----
+        let mut slot_outputs = Vec::with_capacity(n_seg);
+        let ct = self.pool.config().prefix_chunk_tokens.max(1);
+        for (si, seg) in plan.segments.iter().enumerate() {
+            let slot_id = seg.slot_id;
+            let next_token = sampled[si];
+            if seg.is_prefill {
+                let seg_tokens: Vec<i32> =
+                    tokens[seg.row_start..seg.row_start + seg.row_count].to_vec();
+                let rt = &mut self.runtimes[slot_id];
+                rt.engram_state
+                    .commit(&seg_tokens)
+                    .map_err(|e| anyhow::anyhow!("engram commit prefill: {e}"))?;
+                rt.chunk_pos += seg.row_count;
+                let chunk_pos = rt.chunk_pos;
+                let prompt_len = rt.prompt_len;
+                // Snapshot at chunk boundaries and at prompt completion.
+                if chunk_pos % ct == 0 || chunk_pos == prompt_len {
+                    let prompt = self
+                        .pool
+                        .slot(slot_id)
+                        .map(|s| s.tokens.clone())
+                        .unwrap_or_default();
+                    if chunk_pos <= prompt.len() {
+                        record_prefix_snapshot(
+                            &mut self.prefix_snapshots,
+                            &self.runtimes[slot_id].engram_state,
+                            &prompt,
+                        );
+                    }
+                }
+                if chunk_pos < prompt_len {
+                    slot_outputs.push(Dsv41SlotOutput {
+                        slot_id,
+                        sampled_token: None,
+                        generated_tokens: Vec::new(),
+                        finished: false,
+                        stop_reason: None,
+                    });
+                    continue;
+                }
+                // Prompt complete: finalize prefill and append first sampled token.
+                self.pool
+                    .finish_prefill(slot_id)
+                    .map_err(|e| anyhow::anyhow!("finish_prefill: {e}"))?;
+                let out = self.append_generated(slot_id, next_token);
+                slot_outputs.push(Dsv41SlotOutput {
+                    slot_id,
+                    sampled_token: Some(next_token),
+                    generated_tokens: out.generated,
+                    finished: out.finished,
+                    stop_reason: out.stop_reason,
+                });
+            } else {
+                // Decode: the forwarded token's KV is now written; commit it to
+                // the Engram history before appending the next sampled token.
+                let forwarded = tokens[seg.row_start];
+                {
+                    let rt = &mut self.runtimes[slot_id];
+                    rt.engram_state
+                        .commit(&[forwarded])
+                        .map_err(|e| anyhow::anyhow!("engram commit decode: {e}"))?;
+                    let next_pos = rt.engram_state.next_pos;
+                    if next_pos % ct == 0 {
+                        let prompt = self
+                            .pool
+                            .slot(slot_id)
+                            .map(|s| s.tokens.clone())
+                            .unwrap_or_default();
+                        if next_pos <= prompt.len() {
+                            record_prefix_snapshot(
+                                &mut self.prefix_snapshots,
+                                &self.runtimes[slot_id].engram_state,
+                                &prompt,
+                            );
+                        }
+                    }
+                }
+                let out = self.append_generated(slot_id, next_token);
+                slot_outputs.push(Dsv41SlotOutput {
+                    slot_id,
+                    sampled_token: Some(next_token),
+                    generated_tokens: out.generated,
+                    finished: out.finished,
+                    stop_reason: out.stop_reason,
+                });
+            }
+        }
+
+        self.steps_run += 1;
+        let mut profile_flushed = false;
+        let interval = self.config.profile_flush_interval_steps;
+        if self.profile_dirty && interval > 0 && self.steps_run % interval == 0 {
+            profile_flushed = self.flush_profile()?;
+        }
+
+        Ok(Dsv41StepOutput {
+            tick: plan.tick,
+            rows,
+            segments: n_seg,
+            slot_outputs,
+            route_hot_hits,
+            route_total,
+            profile_flushed,
+        })
+    }
+
+    /// Append a sampled token to the slot; handle stop tokens and context-full.
+    fn append_generated(&mut self, slot_id: usize, token: i32) -> AppendOutcome {
+        let stop = stop_reason_for(token, &self.config);
+        let push_res = self.pool.push_token(slot_id, token);
+        if let Err(e) = push_res {
+            // Context full: release the slot and report it as finished.
+            let _ = self.pool.release(slot_id);
+            self.runtimes[slot_id].finished = true;
+            let reason = if e.contains("context full") {
+                Dsv41StopReason::ContextFull
+            } else {
+                Dsv41StopReason::StopToken
+            };
+            return AppendOutcome {
+                generated: vec![token],
+                finished: true,
+                stop_reason: Some(reason),
+            };
+        }
+        if let Some(reason) = stop {
+            let _ = self.pool.release(slot_id);
+            self.runtimes[slot_id].finished = true;
+            return AppendOutcome {
+                generated: vec![token],
+                finished: true,
+                stop_reason: Some(reason),
+            };
+        }
+        AppendOutcome {
+            generated: vec![token],
+            finished: false,
+            stop_reason: None,
+        }
+    }
+
+    /// Record routed expert hits in the online `TierManager` and count hot hits.
+    fn observe_routes(
+        &mut self,
+        route_bytes: &[u8],
+        plan: &Dsv41StepBatch,
+        n_layers: usize,
+    ) -> (usize, usize) {
+        let max_rows = self.scratch.max_rows;
+        let top_k = self.scratch.top_k;
+        let n_expert = self.weights.geometry.n_expert;
+        let mut ids = Vec::with_capacity(route_bytes.len() / 4);
+        for chunk in route_bytes.chunks_exact(4) {
+            ids.push(i32::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        let mut requests = Vec::new();
+        let mut hot_hits = 0usize;
+        let mut total = 0usize;
+        for layer in 0..n_layers {
+            let base = layer * max_rows * top_k;
+            for seg in &plan.segments {
+                let mut experts = Vec::new();
+                for r in 0..seg.row_count {
+                    let row = seg.row_start + r;
+                    for k in 0..top_k {
+                        let e = ids[base + row * top_k + k];
+                        if e >= 0 && (e as usize) < n_expert {
+                            experts.push(e as usize);
+                        }
+                    }
+                }
+                if experts.is_empty() {
+                    continue;
+                }
+                total += experts.len();
+                for &e in &experts {
+                    if self.weights.tier_manager.is_hot(layer, e) {
+                        hot_hits += 1;
+                    }
+                }
+                requests.push(RouteRequest {
+                    session_id: seg.slot_id,
+                    layer,
+                    experts,
+                });
+            }
+        }
+        if !requests.is_empty() {
+            let _ = self.weights.tier_manager.observe_routes(&requests);
+        }
+        (hot_hits, total)
+    }
+
+    /// Persist the online expert profile (`expert-profile.bin`) if dirty.
+    pub fn flush_profile(&mut self) -> Result<bool> {
+        let Some(path) = self.config.profile_path.clone() else {
+            return Ok(false);
+        };
+        self.weights
+            .tier_manager
+            .hits
+            .save_bin(&path)
+            .map_err(|e| anyhow::anyhow!("save {}: {e}", path.display()))?;
+        self.profile_dirty = false;
+        self.last_profile_flush_step = self.steps_run;
+        self.profile_flushes += 1;
+        Ok(true)
+    }
+
+    /// Flush the profile on shutdown (best effort).
+    pub fn shutdown(&mut self) {
+        if self.profile_dirty {
+            let _ = self.flush_profile();
+        }
+    }
+
+    /// Prefix-safe rollback of a slot to `to_pos` (generated tokens only).
+    ///
+    /// Rewinds the slot pool, re-derives the Engram state from the remaining
+    /// authoritative tokens, and drops snapshots above the rollback point.
+    pub fn rollback_slot(&mut self, slot_id: usize, to_pos: usize) -> Result<()> {
+        let slot = self
+            .pool
+            .slot(slot_id)
+            .ok_or_else(|| anyhow::anyhow!("rollback_slot: slot {slot_id} missing"))?;
+        if to_pos > slot.pos {
+            bail!(
+                "rollback_slot: to_pos {} > slot pos {}",
+                to_pos,
+                slot.pos
+            );
+        }
+        self.pool
+            .rewind(slot_id, to_pos)
+            .map_err(|e| anyhow::anyhow!("SlotPool::rewind: {e}"))?;
+        let prompt = self.pool.slot(slot_id).unwrap().tokens.clone();
+        let rt = self
+            .runtimes
+            .get_mut(slot_id)
+            .ok_or_else(|| anyhow::anyhow!("rollback_slot: runtime {slot_id} missing"))?;
+        if to_pos > rt.engram_state.next_pos {
+            bail!(
+                "rollback_slot: to_pos {} > Engram next_pos {}",
+                to_pos,
+                rt.engram_state.next_pos
+            );
+        }
+        rt.engram_state
+            .rollback(to_pos, &prompt)
+            .map_err(|e| anyhow::anyhow!("engram rollback: {e}"))?;
+        rt.chunk_pos = to_pos.min(rt.prompt_len);
+        rt.finished = false;
+        self.prefix_snapshots.retain(|_, s| s.prefix_len <= to_pos);
+        Ok(())
+    }
+}
+
+struct AppendOutcome {
+    generated: Vec<i32>,
+    finished: bool,
+    stop_reason: Option<Dsv41StopReason>,
+}
+
+impl Drop for Dsv41Executor {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Pure helper: is a periodic profile flush due?
+pub fn profile_flush_due(
+    steps_run: u64,
+    interval: u64,
+    profile_dirty: bool,
+) -> bool {
+    profile_dirty && interval > 0 && steps_run % interval == 0
+}
+
+/// True when a slot is waiting on prefill work.
+pub fn slot_needs_prefill(pool: &SlotPool, slot_id: usize, rt: &Dsv41SlotRuntime) -> bool {
+    pool.slot(slot_id)
+        .map(|s| s.state != SlotState::Free && rt.chunk_pos < s.tokens.len())
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsv41::slots::SlotPoolConfig;
+
+    fn small_pool(max_slots: usize, chunk: usize) -> SlotPool {
+        let mut cfg = SlotPoolConfig::for_context(4096).with_max_slots(max_slots);
+        cfg.prefix_chunk_tokens = chunk;
+        SlotPool::new(cfg).unwrap()
+    }
+
+    fn small_cfg(max_rows: usize, max_sessions: usize, chunk_rows: usize) -> Dsv41ExecutorConfig {
+        Dsv41ExecutorConfig {
+            max_batch_sessions: max_sessions,
+            max_rows,
+            prefill_chunk_rows: chunk_rows,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn plan_mixed_prefill_and_multi_session_decode() {
+        let mut pool = small_pool(4, 4);
+        let mut runtimes: Vec<Dsv41SlotRuntime> = (0..4).map(Dsv41SlotRuntime::new).collect();
+        let cfg = small_cfg(8, 4, 4);
+
+        // Slot A: 10-token prompt, needs prefill.
+        let a_tokens: Vec<i32> = (0..10).map(|i| 100 + i).collect();
+        let a = pool.admit(&a_tokens, Priority::Interactive).unwrap();
+        runtimes[a].prompt_len = a_tokens.len();
+        runtimes[a].chunk_pos = 0;
+        runtimes[a].engram_state = SlotEngramState::new();
+
+        // Slot B: 4-token prompt already prefilled + one pending decode token.
+        let b_prompt = vec![1, 2, 3, 4];
+        let b = pool.admit(&b_prompt, Priority::Interactive).unwrap();
+        pool.finish_prefill(b).unwrap();
+        pool.push_token(b, 99).unwrap();
+        runtimes[b].prompt_len = 4;
+        runtimes[b].chunk_pos = 4;
+        let mut bst = SlotEngramState::new();
+        bst.set_from_prefix(&b_prompt, 4).unwrap();
+        runtimes[b].engram_state = bst;
+
+        // Slot C: 8-token prompt, needs prefill.
+        let c_tokens: Vec<i32> = (0..8).map(|i| 200 + i).collect();
+        let c = pool.admit(&c_tokens, Priority::Interactive).unwrap();
+        runtimes[c].prompt_len = c_tokens.len();
+        runtimes[c].chunk_pos = 0;
+        runtimes[c].engram_state = SlotEngramState::new();
+
+        let plan = plan_step_batch(&mut pool, &mut runtimes, &cfg).unwrap();
+        plan.validate(cfg.max_rows, cfg.max_batch_sessions).unwrap();
+        // 1 decode row + 4 prefill rows for A + 3 prefill rows for C = 8.
+        assert_eq!(plan.rows.len(), 8);
+        assert_eq!(plan.segments.len(), 3);
+
+        let seg_a = plan.segments.iter().find(|s| s.slot_id == a).unwrap();
+        let seg_b = plan.segments.iter().find(|s| s.slot_id == b).unwrap();
+        let seg_c = plan.segments.iter().find(|s| s.slot_id == c).unwrap();
+        assert!(seg_a.is_prefill && seg_a.row_count == 4 && seg_a.pos0 == 0);
+        assert!(!seg_b.is_prefill && seg_b.row_count == 1 && seg_b.pos0 == 4);
+        assert!(seg_c.is_prefill && seg_c.row_count == 3 && seg_c.pos0 == 0);
+
+        let brow = plan.rows[seg_b.row_start];
+        assert_eq!(brow.token, 99);
+        assert_eq!(brow.position, 4);
+
+        for seg in &plan.segments {
+            let step = plan
+                .engram_steps
+                .iter()
+                .find(|s| s.session_id == seg.slot_id)
+                .unwrap();
+            assert_eq!(step.tokens.len(), seg.row_count);
+            assert_eq!(step.pos0, seg.pos0 as i64);
+        }
+        assert_eq!(plan.engram_steps.len(), 3);
+
+        // Smaller budget: decode still gets its row, prefill shares the rest.
+        let cfg4 = small_cfg(4, 4, 4);
+        let plan4 = plan_step_batch(&mut pool, &mut runtimes, &cfg4).unwrap();
+        assert_eq!(plan4.rows.len(), 4);
+        let seg_b4 = plan4.segments.iter().find(|s| s.slot_id == b).unwrap();
+        assert_eq!(seg_b4.row_count, 1);
+        assert!(plan4.segments.iter().all(|s| s.row_count <= 4));
+    }
+
+    #[test]
+    fn plan_respects_prefill_chunk_and_session_order() {
+        let mut pool = small_pool(2, 4);
+        let mut runtimes: Vec<Dsv41SlotRuntime> = (0..2).map(Dsv41SlotRuntime::new).collect();
+        let cfg = small_cfg(6, 2, 3);
+        let p0: Vec<i32> = (0..20).collect();
+        let p1: Vec<i32> = (100..112).collect();
+        let s0 = pool.admit(&p0, Priority::Interactive).unwrap();
+        let s1 = pool.admit(&p1, Priority::Interactive).unwrap();
+        for (sid, len) in [(s0, p0.len()), (s1, p1.len())] {
+            runtimes[sid].prompt_len = len;
+            runtimes[sid].chunk_pos = 0;
+        }
+        let plan = plan_step_batch(&mut pool, &mut runtimes, &cfg).unwrap();
+        plan.validate(cfg.max_rows, cfg.max_batch_sessions).unwrap();
+        assert_eq!(plan.rows.len(), 6);
+        // Each session capped at prefill_chunk_rows = 3.
+        assert_eq!(plan.segments.len(), 2);
+        assert_eq!(plan.segments[0].row_count, 3);
+        assert_eq!(plan.segments[1].row_count, 3);
+        // Rows are contiguous per session and positions ascend.
+        for seg in &plan.segments {
+            for j in 0..seg.row_count {
+                let row = plan.rows[seg.row_start + j];
+                assert_eq!(row.slot_id, seg.slot_id);
+                assert_eq!(row.position as usize, seg.pos0 as usize + j);
+            }
+        }
+    }
+
+    #[test]
+    fn engram_prefetch_overlaps_layer_zero() {
+        let geom = super::super::forward::test_geometry_1214();
+        let sched = super::super::forward::layer_schedule(&geom);
+        let waits = super::super::forward::engram_wait_schedule(&geom);
+        // Issued once before layer 0, consumed at layers 1 and 14.
+        assert_eq!(waits, vec![(1, 0), (14, 1)]);
+        assert!(waits.iter().all(|(layer, _)| *layer > 0));
+        // Layer 1 waits before its attention mix; layer 14 later in the stack.
+        assert_eq!(sched[1].engram_slot, Some(0));
+        assert_eq!(sched[14].engram_slot, Some(1));
+        assert_eq!(sched[0].engram_slot, None);
+        // Layer 14's rows are in flight during layers 0..13.
+        assert!(waits[1].0 - waits[0].0 >= 13);
+    }
+
+    #[test]
+    fn prefix_snapshot_verification_prevents_30944_corruption() {
+        let prompt: Vec<i32> = (0..12).collect();
+        let mut state = SlotEngramState::new();
+        state.set_from_prefix(&prompt, 8).unwrap();
+        let mut snaps = HashMap::new();
+        let key = record_prefix_snapshot(&mut snaps, &state, &prompt).unwrap();
+        assert_eq!(key, engram_prefix_hash(&prompt[..8]));
+
+        // Same prefix, different suffix: verified snapshot is reused.
+        let mut extended = prompt[..8].to_vec();
+        extended.extend_from_slice(&[50, 51, 52]);
+        match resolve_engram_prefix(&snaps, &extended, 8) {
+            Dsv41PrefixResolution::Snapshot(st) => {
+                assert_eq!(st.next_pos, 8);
+                assert_eq!(st.last, [5, 6, 7]);
+            }
+            other => panic!("expected verified snapshot, got {other:?}"),
+        }
+
+        // Mutated token inside the reused prefix: the prefix hash changes so
+        // the stale snapshot is never consulted, and a direct restore of the
+        // old snapshot against the mutated prompt is refused.
+        let mut mutated = extended.clone();
+        mutated[6] = 999;
+        match resolve_engram_prefix(&snaps, &mutated, 8) {
+            Dsv41PrefixResolution::Derived(st) => {
+                assert_eq!(st.next_pos, 8);
+                assert_eq!(st.last, [5, 999, 7]);
+            }
+            other => panic!("expected fresh derivation, got {other:?}"),
+        }
+        assert!(snaps.get(&key).unwrap().restore(&mutated).is_err());
+
+        // No snapshot: exact derivation from the authoritative prompt.
+        match resolve_engram_prefix(&HashMap::new(), &prompt, 5) {
+            Dsv41PrefixResolution::Derived(st) => {
+                assert_eq!(st.next_pos, 5);
+                assert_eq!(st.last, [2, 3, 4]);
+            }
+            other => panic!("expected derived state, got {other:?}"),
+        }
+        assert_eq!(
+            resolve_engram_prefix(&snaps, &prompt, 13),
+            Dsv41PrefixResolution::ColdRestart
+        );
+        assert_eq!(
+            resolve_engram_prefix(&snaps, &prompt, 0),
+            Dsv41PrefixResolution::Derived(SlotEngramState::new())
+        );
+    }
+
+    #[test]
+    fn prefix_safe_rollback_recomputes_exact_history() {
+        let prompt: Vec<i32> = vec![1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 1, 3];
+        let mut st = SlotEngramState::new();
+        st.set_from_prefix(&prompt, 9).unwrap();
+        let mut snaps = HashMap::new();
+        record_prefix_snapshot(&mut snaps, &st, &prompt).unwrap();
+
+        // Simulate speculative forward of 3 tokens then accepting only 1.
+        let block = &prompt[9..12];
+        st.rows_for_block(
+            &super::super::engram::EngramHashParams {
+                n_gram: 4,
+                n_head: 1,
+                pad_token_id: 0,
+                token_map: (0..16).collect(),
+                mult: vec![3, 5, 7, 11],
+                primes: vec![101, 103, 107],
+                offsets: vec![0, 1000, 2000],
+                rows_per_layer: vec![5000],
+                row_bytes: 144,
+            },
+            0,
+            block,
+        )
+        .unwrap();
+        st.commit(&block[..1]).unwrap();
+        assert_eq!(st.next_pos, 10);
+
+        // Rollback to 9: state must equal a fresh derivation from the prompt.
+        st.rollback(9, &prompt).unwrap();
+        let mut fresh = SlotEngramState::new();
+        fresh.set_from_prefix(&prompt, 9).unwrap();
+        assert_eq!(st, fresh);
+        // Snapshot at 9 still verifies against the prompt.
+        assert!(matches!(
+            resolve_engram_prefix(&snaps, &prompt, 9),
+            Dsv41PrefixResolution::Snapshot(_)
+        ));
+        // Rollback beyond next_pos is refused.
+        assert!(st.rollback(20, &prompt).is_err());
+        // Snapshots above the rollback point are dropped.
+        snaps.retain(|_, s| s.prefix_len <= 9);
+        assert!(snaps.values().all(|s| s.prefix_len <= 9));
+    }
+
+    #[test]
+    fn stop_token_detection_and_profile_cadence() {
+        let cfg = Dsv41ExecutorConfig {
+            eos_token_ids: vec![2],
+            stop_token_ids: vec![7],
+            profile_flush_interval_steps: 4,
+            ..Default::default()
+        };
+        assert_eq!(stop_reason_for(2, &cfg), Some(Dsv41StopReason::Eos));
+        assert_eq!(stop_reason_for(7, &cfg), Some(Dsv41StopReason::StopToken));
+        assert_eq!(stop_reason_for(3, &cfg), None);
+        assert!(!profile_flush_due(4, 4, false));
+        assert!(profile_flush_due(4, 4, true));
+        assert!(!profile_flush_due(5, 4, true));
+        assert!(!profile_flush_due(4, 0, true));
+    }
+}

@@ -12,16 +12,28 @@
 //! - [`tier_manager`]: Zipfian hot-expert placement planner, online hit counter
 //!   with `expert-profile.bin` save/load, and multi-session batch miss
 //!   coalescer with staging-wave planning.
+//! - [`weights`]: dense weight upload/conversion (F32, BF16, Q8_0, Q5_K),
+//!   routed-expert tier slabs, and the multi-session FP8 KV pool.
+//! - [`scratch`]: preallocated device/pinned scratch for a flat `rows <= 64`
+//!   multi-session batch.
+//! - [`forward`]: the complete 40-layer batched forward pass.
+//! - [`executor`]: continuous-batching executor over the slot pool, scratch,
+//!   and dual CUDA streams.
 //!
-//! Nothing in this module tree depends on CUDA or on `crate::` items, so it can
-//! be included standalone from a `rustc --edition 2021 --test` harness and
-//! dropped into `barbatos-core` by adding `pub mod dsv41;` to `lib.rs`.
+//! The first three modules (`engram`, `slots`, `tier_manager`) are std-only and
+//! can be included standalone from a `rustc --edition 2021 --test` harness.
+//! `weights`, `scratch`, `forward`, and `executor` use `barbatos-cuda-sys` and
+//! `barbatos-loader` and are built as part of `barbatos-core`.
 
 #![allow(dead_code)]
 
 pub mod engram;
+pub mod executor;
+pub mod forward;
+pub mod scratch;
 pub mod slots;
 pub mod tier_manager;
+pub mod weights;
 
 #[allow(unused_imports)]
 pub use engram::{
@@ -42,4 +54,35 @@ pub use tier_manager::{
     ExpertHitCounter, ExpertPlacementPlan, ExpertProfile, ExpertQuant, HotExpertSet,
     RouteRequest, StepStagingPlan, StagingWave, TierBudget, TierManager, WaveRequest,
     ZipfParams,
+};
+#[allow(unused_imports)]
+pub use weights::{
+    dequantize_dense_to_f32, dequantize_q5_k, dequantize_q5_k_block, dequantize_q8_0,
+    f32_to_bf16_bytes, f32_to_q8_0_soa, q5_k_scale_min_k4, widen_bf16_to_f32_bytes,
+    Dsv41ExpertPackSummary, Dsv41ExpertSplitPlan, Dsv41KvBaseAddrs, Dsv41KvFormat, Dsv41KvLayout,
+    Dsv41KvPoolConfig, Dsv41KvPoolGpu, Dsv41KvPointerTables, Dsv41KvSourceLayout,
+    Dsv41LayerTensorNames, Dsv41LayerWeights, Dsv41StagingRing, Dsv41StagingSizing,
+    Dsv41Weights, Dsv41WeightsConfig, Q5_K_BLOCK_BYTES, Q5_K_BLOCK_VALUES,
+};
+#[allow(unused_imports)]
+pub use scratch::{
+    check_rc, download_i32_async, fill_pinned_f32, fill_pinned_i32, q8_1_bytes, read_pinned_i32,
+    rope_steps_plain, rope_steps_yarn, upload_f32_async, upload_i32_async, Dsv41SampleParamsGpu,
+    Dsv41Scratch, DSV41_CAND_BLOCKS, DSV41_CAND_BLOCK_SIZE, DSV41_ENGRAM_COLS,
+    DSV41_ENGRAM_F32_BYTES, DSV41_ENGRAM_ROW_BYTES, DSV41_ENGRAM_ROW_VALUES, DSV41_HC_COEF,
+    DSV41_HC_EPS, DSV41_HC_MULT, DSV41_IDX_DIM, DSV41_IDX_HEADS, DSV41_IDX_TOPK, DSV41_MAX_ROWS,
+    DSV41_MAX_SLOTS, DSV41_Q8_1_BLOCK_BYTES, DSV41_ROPE_DIMS, DSV41_ROPE_STEPS,
+    DSV41_WINDOW_SLOTS,
+};
+#[allow(unused_imports)]
+pub use forward::{
+    engram_wait_schedule, forward_batch, kv_source_index, layer_schedule, logits_row_offset,
+    rotate_q_inplace, Dsv41LayerSchedule, Dsv41RopeKind, ForwardBatch,
+};
+#[allow(unused_imports)]
+pub use executor::{
+    engram_prefix_hash, plan_step_batch, profile_flush_due, record_prefix_snapshot,
+    resolve_engram_prefix, slot_needs_prefill, stop_reason_for, Dsv41BatchRow, Dsv41Executor,
+    Dsv41ExecutorConfig, Dsv41PrefixResolution, Dsv41SamplingParams, Dsv41SlotOutput,
+    Dsv41SlotRuntime, Dsv41SlotSegment, Dsv41StepBatch, Dsv41StepOutput, Dsv41StopReason,
 };
