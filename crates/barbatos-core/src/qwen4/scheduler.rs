@@ -83,6 +83,10 @@ pub(super) struct Qwen4BatchQueue {
     pub(super) leader_active: bool,
     pub(super) queue: std::collections::VecDeque<Qwen4BatchReq>,
     pub(super) prefill_queue: std::collections::VecDeque<Qwen4PrefillChunkReq>,
+    /// Cooldown steps remaining before piggybacking another background prefill onto interactive decode.
+    pub(super) bg_piggy_cd: u32,
+    /// Cooldown steps remaining before piggybacking another interactive prefill onto interactive decode.
+    pub(super) int_piggy_cd: u32,
 }
 
 
@@ -350,12 +354,35 @@ impl Qwen4PeerRuntime {
                     isolate_zero_draft,
                 );
                 let key_passes = b[0].passes;
-                // Pop at most ONE compatible prefill chunk to piggyback on this decode batch.
-                let pr = st
-                    .prefill_queue
-                    .iter()
-                    .position(|p| p.passes == key_passes)
-                    .and_then(|idx| st.prefill_queue.remove(idx));
+                let has_interactive_decode = b.iter().any(|r| !r.is_background);
+                static BG_PIGGY_STRIDE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+                let bg_stride = *BG_PIGGY_STRIDE.get_or_init(|| {
+                    std::env::var("BARBATOS_QWEN4_BG_PIGGYBACK_STRIDE")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .unwrap_or(3)
+                        .min(32)
+                });
+                static INT_PIGGY_STRIDE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+                let int_stride = *INT_PIGGY_STRIDE.get_or_init(|| {
+                    std::env::var("BARBATOS_QWEN4_INT_PIGGYBACK_STRIDE")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .unwrap_or(1)
+                        .min(16)
+                });
+                // Pace eager mixed piggyback passes so interactive decode stays in CUDA-Graphed
+                // DFlash2 for `bg_stride` (default 3) consecutive steps between background prefill
+                // chunks instead of dropping every single token into eager non-speculative passes!
+                let pr = pop_paced_piggyback_prefill(
+                    &mut st_ref.prefill_queue,
+                    key_passes,
+                    has_interactive_decode,
+                    &mut st_ref.bg_piggy_cd,
+                    &mut st_ref.int_piggy_cd,
+                    bg_stride,
+                    int_stride,
+                );
                 (b, pr)
             } else if let Some(pr) = st.prefill_queue.pop_front() {
                 (Vec::new(), Some(pr))
@@ -1110,6 +1137,53 @@ impl Qwen4PeerRuntime {
     }
 }
 
+/// Pop at most one compatible prefill chunk to piggyback onto a decode batch, paced so
+/// interactive decoders stay in CUDA-Graphed DFlash2 for `bg_stride` consecutive steps
+/// between background prefill chunks (and `int_stride` steps between interactive prefill chunks).
+pub(super) fn pop_paced_piggyback_prefill(
+    prefill_queue: &mut std::collections::VecDeque<Qwen4PrefillChunkReq>,
+    key_passes: usize,
+    has_interactive_decode: bool,
+    bg_cd: &mut u32,
+    int_cd: &mut u32,
+    bg_stride: u32,
+    int_stride: u32,
+) -> Option<Qwen4PrefillChunkReq> {
+    if !has_interactive_decode {
+        return prefill_queue
+            .iter()
+            .position(|p| p.passes == key_passes)
+            .and_then(|idx| prefill_queue.remove(idx));
+    }
+    // 1. Interactive prefill takes priority over background prefill.
+    if let Some(idx) = prefill_queue
+        .iter()
+        .position(|p| p.passes == key_passes && !p.is_background)
+    {
+        if *int_cd == 0 {
+            *int_cd = int_stride;
+            return prefill_queue.remove(idx);
+        }
+        *int_cd = int_cd.saturating_sub(1);
+        return None;
+    }
+    *int_cd = 0;
+    // 2. Background prefill is paced by `bg_stride` pure interactive DFlash2 decode steps.
+    if let Some(idx) = prefill_queue
+        .iter()
+        .position(|p| p.passes == key_passes && p.is_background)
+    {
+        if *bg_cd == 0 {
+            *bg_cd = bg_stride;
+            return prefill_queue.remove(idx);
+        }
+        *bg_cd = bg_cd.saturating_sub(1);
+        return None;
+    }
+    *bg_cd = 0;
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1534,5 +1608,31 @@ mod bm_queue_tests {
         ]);
         let b_pf = select_decode_batch_with_isolation(&mut q_pf, |p| p == 1, 8, 6, 0, true);
         assert_eq!(b_pf.iter().map(|r| r.token).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    #[test]
+    fn paced_piggyback_gives_interactive_decode_stride_pure_dflash2_steps() {
+        let mk_pf = |is_background: bool, tokens_len: usize| Qwen4PrefillChunkReq {
+            slot_ptr: std::ptr::null_mut(),
+            tokens_ptr: std::ptr::null(),
+            tokens_len,
+            passes: 1,
+            is_background,
+            reply: Arc::new((
+                std::sync::atomic::AtomicBool::new(false),
+                std::sync::Mutex::new(None),
+            )),
+        };
+        let mut pq = VecDeque::from([mk_pf(true, 256), mk_pf(true, 256), mk_pf(true, 256)]);
+        let (mut bg_cd, mut int_cd) = (0u32, 0u32);
+        // With bg_stride=3: step 0 pops chunk 1, steps 1..=3 run pure DFlash2, step 4 pops chunk 2.
+        assert!(pop_paced_piggyback_prefill(&mut pq, 1, true, &mut bg_cd, &mut int_cd, 3, 1).is_some());
+        assert!(pop_paced_piggyback_prefill(&mut pq, 1, true, &mut bg_cd, &mut int_cd, 3, 1).is_none());
+        assert!(pop_paced_piggyback_prefill(&mut pq, 1, true, &mut bg_cd, &mut int_cd, 3, 1).is_none());
+        assert!(pop_paced_piggyback_prefill(&mut pq, 1, true, &mut bg_cd, &mut int_cd, 3, 1).is_none());
+        assert!(pop_paced_piggyback_prefill(&mut pq, 1, true, &mut bg_cd, &mut int_cd, 3, 1).is_some());
+        // Background-only decode pops immediately with zero cooldown.
+        assert!(pop_paced_piggyback_prefill(&mut pq, 1, false, &mut bg_cd, &mut int_cd, 3, 1).is_some());
+        assert!(pq.is_empty());
     }
 }

@@ -364,6 +364,8 @@ impl Qwen4PeerRuntime {
                 leader_active: false,
                 queue: std::collections::VecDeque::with_capacity(16),
                 prefill_queue: std::collections::VecDeque::with_capacity(8),
+                bg_piggy_cd: 0,
+                int_piggy_cd: 0,
             }),
             batch_cv: std::sync::Condvar::new(),
             batch_steps: std::sync::atomic::AtomicU64::new(0),
