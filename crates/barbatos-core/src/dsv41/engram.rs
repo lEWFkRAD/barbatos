@@ -225,20 +225,45 @@ impl EngramHashParams {
         if self.pad_token_id >= self.token_map.len() {
             return Err("pad_token_id out of token_map".into());
         }
-        for i in 0..self.primes.len() {
-            let pr = self.primes[i];
-            if pr == 0 {
-                return Err(format!("zero prime at column {i}"));
+        let total_rows: u64 = self.rows_per_layer.iter().copied().sum();
+        let mut base = 0u64;
+        for e in 0..nl {
+            let rows = self.rows_per_layer[e];
+            for c in 0..cols {
+                let i = e * cols + c;
+                let pr = self.primes[i];
+                if pr == 0 {
+                    return Err(format!("zero prime at column {i}"));
+                }
+                let off = self.offsets[i];
+                let global_ok =
+                    off >= base && off.checked_add(pr).is_some_and(|x| x <= base + rows);
+                let local_ok = off.checked_add(pr).is_some_and(|x| x <= rows);
+                if !global_ok && !local_ok {
+                    return Err(format!(
+                        "head range exceeds table rows at column {i}: off {off} + prime {pr} > rows {rows} (total {total_rows})"
+                    ));
+                }
             }
-            let rows = self.rows_per_layer[i / cols];
-            let off = self.offsets[i];
-            if off > rows || pr > rows - off {
-                return Err(format!(
-                    "head range exceeds table rows at column {i}: off {off} + prime {pr} > rows {rows}"
-                ));
-            }
+            base = base
+                .checked_add(rows)
+                .ok_or_else(|| "rows_per_layer sum overflow".to_string())?;
         }
         Ok(())
+    }
+
+    /// True when `offsets` for Engram layers `e >= 1` are global row indices
+    /// into the single concatenated `per_layer_token_embd` table (matching the
+    /// real DeepSeek-V4.1-Flash GGUF/BASALTMF format) rather than layer-local.
+    pub fn uses_global_offsets(&self) -> bool {
+        if self.rows_per_layer.len() < 2 {
+            return false;
+        }
+        let cols = self.n_cols();
+        if self.offsets.len() <= cols {
+            return false;
+        }
+        self.offsets[cols] >= self.rows_per_layer[0]
     }
 
     #[inline]

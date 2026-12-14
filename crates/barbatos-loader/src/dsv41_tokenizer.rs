@@ -214,6 +214,8 @@ pub struct DeepSeek41Tokenizer {
     byte_decoder: HashMap<char, u8>,
     /// Special tokens sorted longest-first for greedy matching.
     special_tokens: Vec<(String, u32)>,
+    /// Fast first-byte filter covering all special tokens (including non-'<' like `｜DSML｜`).
+    special_first_bytes: [bool; 256],
     special_by_name: HashMap<String, u32>,
     pre_nums: Regex,
     pre_cjk: Regex,
@@ -321,6 +323,12 @@ impl DeepSeek41Tokenizer {
             }
         }
         special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let mut special_first_bytes = [false; 256];
+        for (tok, _) in &special_tokens {
+            if let Some(&b0) = tok.as_bytes().first() {
+                special_first_bytes[b0 as usize] = true;
+            }
+        }
 
         let mut merges = HashMap::new();
         for (rank, line) in assets.merges_txt.lines().enumerate() {
@@ -390,6 +398,7 @@ impl DeepSeek41Tokenizer {
             byte_encoder,
             byte_decoder,
             special_tokens,
+            special_first_bytes,
             special_by_name,
             pre_nums,
             pre_cjk,
@@ -545,7 +554,7 @@ impl DeepSeek41Tokenizer {
         while pos < text.len() {
             let rest = &text[pos..];
             let mut matched: Option<(usize, u32)> = None;
-            if rest.as_bytes()[0] == b'<' {
+            if self.special_first_bytes[rest.as_bytes()[0] as usize] {
                 for (tok, id) in &self.special_tokens {
                     if rest.starts_with(tok.as_str()) {
                         matched = Some((tok.len(), *id));
@@ -705,8 +714,9 @@ impl DeepSeek41Tokenizer {
             let last = idx + 1 == total;
 
             if idx == 0 {
+                out.push_str(DSV41_BOS_TOKEN);
                 if thinking || role == "system" {
-                    out.push_str(DSV41_BOS_TOKEN);
+                    out.push_str(DSV41_SYSTEM_TOKEN);
                 }
                 if thinking {
                     out.push_str(&format!(

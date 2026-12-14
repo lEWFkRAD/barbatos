@@ -3131,17 +3131,25 @@ fn open_engram_prefetcher(
     params
         .validate()
         .map_err(|e| anyhow!("invalid Engram table spec: {e}"))?;
-    let mut offsets = Vec::with_capacity(spec.rows_per_layer.len());
-    let mut off = spec.file_offset;
-    for (e, &rows) in spec.rows_per_layer.iter().enumerate() {
-        offsets.push(off);
-        let layer_bytes = rows
-            .checked_mul(spec.row_bytes as u64)
-            .ok_or_else(|| anyhow!("Engram layer {e} byte size overflow"))?;
-        off = off
-            .checked_add(layer_bytes)
-            .ok_or_else(|| anyhow!("Engram layer {e} file offset overflow"))?;
-    }
+    let offsets = if params.uses_global_offsets() {
+        // Real DeepSeek-V4.1 GGUF/BASALTMF stores global row offsets into the
+        // concatenated `engram` section (e.g., Layer 14 starts at row
+        // 384,006,168), so every Engram layer addresses from `spec.file_offset`.
+        vec![spec.file_offset; spec.rows_per_layer.len()]
+    } else {
+        let mut layer_offs = Vec::with_capacity(spec.rows_per_layer.len());
+        let mut off = spec.file_offset;
+        for (e, &rows) in spec.rows_per_layer.iter().enumerate() {
+            layer_offs.push(off);
+            let layer_bytes = rows
+                .checked_mul(spec.row_bytes as u64)
+                .ok_or_else(|| anyhow!("Engram layer {e} byte size overflow"))?;
+            off = off
+                .checked_add(layer_bytes)
+                .ok_or_else(|| anyhow!("Engram layer {e} file offset overflow"))?;
+        }
+        layer_offs
+    };
     let mut ecfg = EngramPrefetcherConfig::new(pack.path().to_path_buf(), offsets);
     ecfg.sector_bytes = cfg.engram_sector_bytes;
     ecfg.prefer_direct = cfg.engram_prefer_direct;
