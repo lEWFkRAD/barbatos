@@ -6,6 +6,8 @@
 //! captures the entire 5-layer block-8 draft + full-vocab head + Top-16 + rank-256 bilinear
 //! candidate selector into a single Blackwell CUDA Graph (~0.5 ms / 7-token draft!).
 
+mod draft_cache;
+use draft_cache::DraftCache;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -14,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
+use crate::qwen4::graph_probe::{Bank as GraphBank, Shape as GraphShape};
 use barbatos_cuda_sys::{check, ffi, CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf};
 use serde::Deserialize;
 
@@ -1170,6 +1173,7 @@ impl Qwen4Dflash2SlotState {
 
 /// GPU-resident Qwen4 DFlash2 speculative engine with CUDA Graph capture.
 pub struct Qwen4Dflash2Runtime {
+    pub(crate) graph_probe: crate::qwen4::graph_probe::Probe,
     pub dflash2_uid: u64,
     pub weights: Qwen4Dflash2Weights,
     pub tap_mode: Qwen4TapMode,
@@ -1234,7 +1238,7 @@ pub struct Qwen4Dflash2Runtime {
     draft_head_init_done: bool,
 
     // Slot-UID-agnostic draft CUDA Graphs keyed by `(batch, n_drafts, short_head)` for all enabled batch widths.
-    draft_many_graphs: HashMap<(usize, usize, bool), CudaGraphExec>,
+    draft_many_graphs: DraftCache<CudaGraphExec, QDF2_MAX_BATCH_DRAFT_GRAPH_CACHE>,
     pub graph_captures: u64,
     pub graph_replays: u64,
     pub total_steps: u64,
@@ -1332,6 +1336,7 @@ impl Qwen4Dflash2Runtime {
 
         Ok(Self {
             dflash2_uid: NEXT_QDF2_RUNTIME_UID.fetch_add(1, Ordering::Relaxed),
+            graph_probe: crate::qwen4::graph_probe::Probe::from_env(),
             weights,
             tap_mode: Qwen4TapMode::from_env(),
             tap_first_pass,
@@ -1378,7 +1383,9 @@ impl Qwen4Dflash2Runtime {
             draft_head_q8_soa: None,
             draft_head_col_map: None,
             draft_head_init_done: false,
-            draft_many_graphs: HashMap::new(),
+            draft_many_graphs: DraftCache::new(
+                std::env::var("BARBATOS_QWEN4_DRAFT_LRU").as_deref() == Ok("1"),
+            ),
             graph_captures: 0,
             graph_replays: 0,
             total_steps: 0,
@@ -2720,13 +2727,15 @@ impl Qwen4Dflash2Runtime {
                 .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(false)
         });
+        let shape = GraphShape::new(GraphBank::Draft, batch, n_drafts, gkey.2);
         let mut ran_via_graph = false;
         if !disable_graph {
-            if let Some(graph) = self.draft_many_graphs.get(&gkey) {
-                graph.launch(stream)?;
+            if self.draft_many_graphs.try_hit(gkey, |graph| graph.launch(stream))? {
+                self.graph_probe.hit(shape);
                 self.graph_replays += 1;
                 ran_via_graph = true;
             } else {
+                self.graph_probe.miss(shape);
                 let min_free = crate::qwen4::graphs::graph_capture_min_free_bytes();
                 let mut can_capture = crate::qwen4::graphs::has_free_vram_bytes(min_free);
                 if !can_capture {
@@ -2744,28 +2753,38 @@ impl Qwen4Dflash2Runtime {
                     }
                 }
                 if can_capture {
+                    let mut measurement = self.graph_probe.start();
                     stream.sync()?;
+                    measurement.synced();
                     CudaGraphExec::begin_capture(stream)?;
                     let res = self.launch_draft_kernels_batch(batch, n_drafts, target_weights, stream);
+                    measurement.recorded();
                     let graph = CudaGraphExec::end_capture(stream);
+                    measurement.instantiated();
                     res?;
                     match graph {
                         Ok(graph) => {
-                            crate::qwen4::graphs::evict_one_prefer_pred(
-                                &mut self.draft_many_graphs,
-                                QDF2_MAX_BATCH_DRAFT_GRAPH_CACHE,
-                                |k| {
-                                    let cap = crate::qwen4::qwen4_batch_spec_max_b();
-                                    let steady = if cap > QDF2_MAX_BATCH && k.0 > 1 {
-                                        crate::qwen4::batch_draft_limit(k.0, cap)
-                                    } else {
-                                        QDF2_MAX_DRAFTS
-                                    };
-                                    k.1 != steady
+                            let before_insert = self.draft_many_graphs.len().saturating_add(1);
+                            self.draft_many_graphs.admit(
+                                gkey,
+                                graph,
+                                |map, limit| {
+                                    crate::qwen4::graphs::evict_one_prefer_pred(map, limit, |k| {
+                                        let cap = crate::qwen4::qwen4_batch_spec_max_b();
+                                        let steady = if cap > QDF2_MAX_BATCH && k.0 > 1 {
+                                            crate::qwen4::batch_draft_limit(k.0, cap)
+                                        } else {
+                                            QDF2_MAX_DRAFTS
+                                        };
+                                        k.1 != steady
+                                    });
                                 },
+                                |exec| exec.launch(stream),
+                            )?;
+                            self.graph_probe.filled(
+                                shape, measurement,
+                                before_insert.saturating_sub(self.draft_many_graphs.len()),
                             );
-                            graph.launch(stream)?;
-                            self.draft_many_graphs.insert(gkey, graph);
                             self.graph_captures += 1;
                             ran_via_graph = true;
                         }

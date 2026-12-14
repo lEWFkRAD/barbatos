@@ -9,6 +9,7 @@ pub mod forward;
 pub mod generate;
 pub mod grammar;
 pub mod graphs;
+pub(crate) mod graph_probe;
 pub mod loop_guard;
 pub mod runtime;
 pub mod sampling;
@@ -18,6 +19,7 @@ pub mod slot;
 pub mod spec_trait;
 pub mod speculative;
 pub mod tir_runner;
+mod verify_fast;
 pub mod vision;
 pub mod vision_preprocess;
 pub mod vision_splice;
@@ -109,6 +111,7 @@ static NEXT_QWEN4_EXEC_UID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Qwen4Executor {
     executor_uid: u64,
+    graph_probe: graph_probe::Probe,
     pub weights: Arc<Qwen4Weights>,
     pub stream: CudaStream,
     scratch: Qwen4Scratch,
@@ -370,6 +373,7 @@ impl Qwen4Executor {
         );
         let mut exec = Self {
             executor_uid: NEXT_QWEN4_EXEC_UID.fetch_add(1, Ordering::Relaxed),
+            graph_probe: graph_probe::Probe::from_env(),
             weights,
             stream,
             scratch,
