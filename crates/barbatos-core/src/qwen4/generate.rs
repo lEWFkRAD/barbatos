@@ -496,15 +496,15 @@ impl Qwen4PeerRuntime {
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .map(|v| v.clamp(16, 1024))
-                .unwrap_or(256)
+                .unwrap_or(512)
         });
         static BG_PIGGYBACK_CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let bg_piggyback_chunk = *BG_PIGGYBACK_CHUNK.get_or_init(|| {
             std::env::var("BARBATOS_QWEN4_BG_PIGGYBACK_CHUNK")
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
-                .map(|v| v.clamp(16, 512))
-                .unwrap_or(64)
+                .map(|v| v.clamp(16, 1024))
+                .unwrap_or(256)
         });
         let exec_max_rows = self.exec.lock().max_exec_rows();
         let max_b = self
@@ -534,9 +534,7 @@ impl Qwen4PeerRuntime {
                 && vision_cursor.is_none()
                 && overlay.is_none();
             let chunk_cap = if can_piggyback {
-                let target_p = if interactive_busy {
-                    (bg_piggyback_chunk / 2).max(16)
-                } else if is_background {
+                let target_p = if is_background {
                     bg_piggyback_chunk
                 } else {
                     interactive_piggyback_chunk
