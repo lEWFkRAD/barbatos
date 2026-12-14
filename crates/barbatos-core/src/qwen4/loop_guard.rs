@@ -149,14 +149,39 @@ pub(crate) struct Qwen4LoopGuard {
 }
 
 impl Qwen4LoopGuard {
+    #[allow(dead_code)]
     pub(crate) fn new(budget: Option<usize>, initial_in_think: bool) -> Self {
-        let clean = budget.filter(|&b| b > 0);
+        Self::new_with_ceiling(budget, None, initial_in_think)
+    }
+
+    /// Construct a guard with an explicit per-hop `budget` AND an optional hard cumulative
+    /// `max_think_ceiling` (derived from `max_tokens - answer_reserve`) so even `thinking_level=max`
+    /// (`budget: None`) or multi-hop TIR turns always force `</think>` with room left for a visible
+    /// answer instead of hitting `finish_reason=length` with zero content.
+    pub(crate) fn new_with_ceiling(
+        budget: Option<usize>,
+        max_think_ceiling: Option<usize>,
+        initial_in_think: bool,
+    ) -> Self {
+        let clean_ceil = max_think_ceiling.filter(|&c| c > 0);
+        let clean = match (budget.filter(|&b| b > 0), clean_ceil) {
+            (Some(b), Some(c)) => Some(b.min(c)),
+            (Some(b), None) => Some(b),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        };
+        let cum_budget = match (budget.filter(|&b| b > 0), clean_ceil) {
+            (Some(b), Some(c)) => Some(b.saturating_mul(4).min(c)),
+            (Some(b), None) => Some(b.saturating_mul(4)),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        };
         Self {
             reasoning_tokens: 0,
             total_reasoning_tokens: 0,
             budget: clean,
             per_hop_budget: clean,
-            cumulative_budget: clean.map(|b| b.saturating_mul(4)),
+            cumulative_budget: cum_budget,
             wrapped_think: false,
             last_in_think: initial_in_think,
             detector: RepetitionLoopGuard::new(
@@ -488,6 +513,44 @@ mod tests {
             }
         }
         assert!(cum_hit, "cumulative reasoning ceiling must still trigger");
+    }
+
+    #[test]
+    fn loop_guard_ceiling_caps_unbounded_max_thinking_before_max_tokens() {
+        // Simulates thinking_level=max (budget=None) with a hard ceiling reserving answer room.
+        let mut g = Qwen4LoopGuard::new_with_ceiling(None, Some(12), true);
+        let mut closed_at = None;
+        for i in 0..20u32 {
+            if matches!(
+                g.on_token(1000 + i, true, true),
+                Qwen4GuardAction::ForceCloseThink { .. }
+            ) {
+                closed_at = Some(i + 1);
+                break;
+            }
+        }
+        assert_eq!(closed_at, Some(12));
+
+        // Even with TIR hop resets, cumulative thinking never exceeds the hard ceiling!
+        let mut g2 = Qwen4LoopGuard::new_with_ceiling(Some(10), Some(15), true);
+        for i in 0..9u32 {
+            assert_eq!(g2.on_token(2000 + i, true, true), Qwen4GuardAction::None);
+        }
+        g2.reset_for_tir_hop();
+        let mut cum_closed_at = None;
+        for i in 0..10u32 {
+            if matches!(
+                g2.on_token(3000 + i, true, true),
+                Qwen4GuardAction::ForceCloseThink {
+                    reason: "cumulative_reasoning_budget",
+                    ..
+                }
+            ) {
+                cum_closed_at = Some(9 + i + 1);
+                break;
+            }
+        }
+        assert_eq!(cum_closed_at, Some(15));
     }
 
     #[test]

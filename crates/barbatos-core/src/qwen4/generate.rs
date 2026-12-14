@@ -215,6 +215,7 @@ struct PreparedTurn<'a> {
     is_background: bool,
     logprobs: bool,
     top_logprobs: usize,
+    response_format: Option<super::ResponseFormatSpec>,
 }
 
 enum PrefillOutcome {
@@ -682,6 +683,15 @@ impl Qwen4PeerRuntime {
         let prefill_topk_k = prepared
             .logprobs
             .then_some(prepared.top_logprobs.clamp(1, 64));
+        let prefill_grammar = prepared
+            .thinking_disabled
+            .then(|| {
+                prepared
+                    .response_format
+                    .as_ref()
+                    .and_then(super::JsonGrammarState::from_spec)
+            })
+            .flatten();
         let t_prefill = std::time::Instant::now();
         let (next_tok, first_topk, active_passes, cached_prompt_tokens, loop_mode) = match self
             .prefill_turn(
@@ -694,6 +704,7 @@ impl Qwen4PeerRuntime {
                 prepared.is_background,
                 prefill_topk_k,
                 prepared.vision.as_ref(),
+                prefill_grammar.as_ref(),
                 &is_cancelled,
             )? {
             PrefillOutcome::Cancelled {
@@ -1113,6 +1124,7 @@ impl Qwen4PeerRuntime {
             is_background,
             logprobs: tir_opts.logprobs,
             top_logprobs: tir_opts.top_logprobs.min(64),
+            response_format: tir_opts.response_format,
         }))
     }
 
@@ -1141,6 +1153,7 @@ impl Qwen4PeerRuntime {
         is_background: bool,
         top_logprobs_k: Option<usize>,
         vision: Option<&Qwen4VisionEmbeddings>,
+        prefill_grammar: Option<&super::JsonGrammarState>,
         is_cancelled: &C,
     ) -> Result<PrefillOutcome> {
         self.prefilling_turns
@@ -1304,7 +1317,31 @@ impl Qwen4PeerRuntime {
             }
             _ => None,
         };
-        let (next_tok, first_topk) = {
+        let (next_tok, first_topk) = if let Some(gram) = prefill_grammar {
+            let vocab = self.vocab_grammar_index();
+            let logits = {
+                let mut exec = self.exec.lock();
+                let orig_passes = exec.loop_cfg.passes;
+                if let Some(p) = passes_override {
+                    exec.loop_cfg.passes = p.clamp(1, self.max_passes);
+                }
+                let res = exec.forward_tokens_logits(slot, &prompt_ids[tail_start..]);
+                if res.is_ok() && !use_overlay && text_prefix_limit > 0 {
+                    slot.prefix_tokens = prompt_ids[..text_prefix_limit].to_vec();
+                    slot.prefix_passes = active_passes;
+                }
+                exec.loop_cfg.passes = orig_passes;
+                res?
+            };
+            // Sample on CPU strictly AFTER releasing `self.exec.lock()` so other GPU lanes never stall.
+            let tok = gram.sample_valid_token(
+                &logits,
+                &vocab,
+                sampling,
+                (slot.pos as u64) ^ 0x517c_c1b7,
+            );
+            (tok, None)
+        } else {
             let mut exec = self.exec.lock();
             let orig_passes = exec.loop_cfg.passes;
             if let Some(p) = passes_override {
@@ -1402,6 +1439,13 @@ impl Qwen4PeerRuntime {
         let want_logprobs = prepared.logprobs;
         let top_logprobs_limit = prepared.top_logprobs.min(64);
         let logprobs_fetch_k = want_logprobs.then_some(top_logprobs_limit.clamp(1, 64));
+        let mut grammar_state = prepared
+            .response_format
+            .as_ref()
+            .and_then(super::JsonGrammarState::from_spec);
+        let grammar_vocab = grammar_state
+            .as_ref()
+            .map(|_| self.vocab_grammar_index());
         self.decoding_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let _decode_guard = TurnGuard(&self.decoding_turns);
         self.batch_cv.notify_all();
@@ -1446,7 +1490,17 @@ impl Qwen4PeerRuntime {
             stop_tail: String::new(),
             hit_stop_seq: false,
         };
-        let mut loop_guard = Qwen4LoopGuard::new(prepared.reasoning_budget_tokens, !thinking_disabled);
+        // Always reserve answer tokens at the tail of `max_tokens` so `thinking_level=max`
+        // (`reasoning_budget_tokens: None`) and multi-hop TIR turns cleanly close `</think>`
+        // before hitting `finish_reason=length` with zero visible content (preventing empty retries).
+        let answer_reserve = (max_tokens / 4).min(2048);
+        let hard_think_ceiling =
+            (max_tokens > 256).then(|| max_tokens.saturating_sub(answer_reserve).max(128));
+        let mut loop_guard = Qwen4LoopGuard::new_with_ceiling(
+            prepared.reasoning_budget_tokens,
+            hard_think_ceiling,
+            !thinking_disabled,
+        );
         let is_qwen4_stop_tok = |tok: u32| -> bool {
             tok == self.tokenizer.eos_token_id
                 || tok == self.tokenizer.im_end_id
@@ -1930,11 +1984,19 @@ impl Qwen4PeerRuntime {
                 }
             }
 
+            // Advance grammar state for emitted visible tokens (outside `<think>`).
+            if let (Some(ref mut gram), Some(ref vocab)) = (&mut grammar_state, &grammar_vocab) {
+                if !ps.in_think {
+                    gram.advance_token(next, vocab);
+                }
+            }
             // Continuous Batching + Batched DFlash2 (`B=2..=6`, `K=2..=4`) when >= 2 Qwen4 lanes are active!
             // Single-lane (`C=1`): full DFlash2 Block-8 + Prompt-Lookup for BOTH greedy AND temp>0!
             let remaining = max_tokens.saturating_sub(ps.step_toks);
+            let grammar_active = grammar_state.is_some() && !ps.in_think;
             let use_c_batch = !use_overlay
                 && !want_logprobs
+                && !grammar_active
                 && (self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed) >= 2
                     || self.active_turns.load(std::sync::atomic::Ordering::Relaxed) >= 2);
             let mut allow_mid_tir_rollback = true;
@@ -1966,6 +2028,31 @@ impl Qwen4PeerRuntime {
                     Some(active_passes),
                     is_background,
                 )?)
+            } else if grammar_active {
+                let gram = grammar_state.as_ref().unwrap();
+                let vocab = grammar_vocab.as_ref().unwrap();
+                let logits = {
+                    let mut exec = self.exec.lock();
+                    let orig_passes = exec.loop_cfg.passes;
+                    if let Some(p) = passes_override {
+                        exec.loop_cfg.passes = p.clamp(1, self.max_passes);
+                    }
+                    let res = exec.forward_tokens_logits(slot, &[next]);
+                    if res.is_ok() {
+                        self.maybe_sample_neural_pulse_single(slot, &exec.stream);
+                    }
+                    exec.loop_cfg.passes = orig_passes;
+                    res?
+                };
+                // Sample on CPU strictly AFTER releasing `self.exec.lock()` so concurrent GPU lanes never stall.
+                next = gram.sample_valid_token(
+                    &logits,
+                    vocab,
+                    sampling,
+                    (slot.pos as u64) ^ ((ps.step_toks as u64) << 16),
+                );
+                next_topk = None;
+                None
             } else {
                 let mut exec = self.exec.lock();
                 let orig_passes = exec.loop_cfg.passes;

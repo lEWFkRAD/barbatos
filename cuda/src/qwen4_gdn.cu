@@ -451,6 +451,58 @@ __global__ void __launch_bounds__(256) qwen4_gdn_conv_commit_batch_all_kernel(
     dst[idx] = src[idx];
 }
 
+// On-device speculative batch acceptance (Wave B1, MOD-300):
+// Computes keep_lens[b] in [1, k_steps] directly on GPU from staged flat_tokens
+// ([anchor, d0, d1, ...]) and verified target tokens sample_out, eliminating the
+// mid-step CPU sync + H2D keep_lens round-trip before GDN/PLE commit/rollback!
+__global__ void __launch_bounds__(32) qwen4_spec_accept_batch_kernel(
+    const int32_t* __restrict__ flat_tokens, // [batch * k_steps]
+    const int32_t* __restrict__ sample_out,  // [batch * k_steps]
+    int32_t* __restrict__ keep_lens,         // [batch]
+    int32_t batch,
+    int32_t k_steps
+) {
+    const int b = threadIdx.x;
+    if (b >= batch) return;
+    const int base = b * k_steps;
+    int keep = 1;
+    for (int i = 0; i < k_steps - 1; ++i) {
+        const int draft = flat_tokens[base + 1 + i];
+        const int tgt = sample_out[base + i];
+        if (tgt >= 0 && draft == tgt) {
+            keep += 1;
+        } else {
+            break;
+        }
+    }
+    keep_lens[b] = keep;
+}
+
+// Device-side batched PLE conv history rollback (Wave B1, MOD-300):
+// Replaces per-lane host cudaMemcpyAsync loops so PLE rollback executes right
+// after qwen4_spec_accept_batch_kernel on GPU with zero host involvement.
+__global__ void __launch_bounds__(256) qwen4_ple_conv_commit_batch_kernel(
+    const uint64_t* __restrict__ ple_ptrs,      // [batch]
+    const float* __restrict__ ple_conv_snaps,   // [batch, max_snaps, ple_step_elems]
+    const int32_t* __restrict__ keep_lens,      // [batch]
+    int32_t batch,
+    int32_t k_steps,
+    int32_t max_snaps,
+    int32_t ple_step_elems
+) {
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    const int b = blockIdx.y;
+    if (idx >= ple_step_elems || b >= batch) return;
+    const int keep_len = keep_lens[b];
+    if (keep_len <= 0 || keep_len >= k_steps) return;
+    const int snap_idx = keep_len - 1;
+    if (snap_idx >= max_snaps) return;
+    float* dst = reinterpret_cast<float*>(ple_ptrs[b]);
+    const float* src = ple_conv_snaps
+        + ((size_t)b * max_snaps + snap_idx) * ple_step_elems;
+    dst[idx] = src[idx];
+}
+
 // Batched 1-token-per-slot Gated DeltaNet recurrence across `batch` independent Qwen4 slots!
 // Grid: (num_v_heads, 4, batch) = 512 CTAs at B=4 (100% SM saturation!), Block: 128
 // Vectorized float4 (LDG.128/STG.128) Batched GDN Recurrence (+ optional fused RMSNorm + Sigmoid-Gate + Q8_1 quant):
@@ -2452,6 +2504,38 @@ int32_t barbatos_qwen4_gdn_conv_commit_batch_all_f32(
     return (int32_t)barbatos_launch_pdl(
         qwen4_gdn_conv_commit_batch_all_kernel, grid, dim3(256), 0, stream,
         conv_ptrs_all, conv_snaps_all, keep_lens, n_lin, batch, k_steps, conv_elems);
+}
+
+int32_t barbatos_qwen4_spec_accept_batch_i32(
+    const int32_t* flat_tokens,
+    const int32_t* sample_out,
+    int32_t* keep_lens,
+    int32_t batch,
+    int32_t k_steps,
+    void* stream
+) {
+    if (batch <= 0 || k_steps <= 0) return 0;
+    if (batch > 32) return (int32_t)cudaErrorInvalidValue;
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_spec_accept_batch_kernel, dim3(1), dim3(32), 0, stream,
+        flat_tokens, sample_out, keep_lens, batch, k_steps);
+}
+
+int32_t barbatos_qwen4_ple_conv_commit_batch_f32(
+    const uint64_t* ple_ptrs,
+    const float* ple_conv_snaps,
+    const int32_t* keep_lens,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t max_snaps,
+    int32_t ple_step_elems,
+    void* stream
+) {
+    if (batch <= 0 || k_steps <= 1 || max_snaps <= 0 || ple_step_elems <= 0) return 0;
+    dim3 grid((unsigned)((ple_step_elems + 255) / 256), (unsigned)batch);
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_ple_conv_commit_batch_kernel, grid, dim3(256), 0, stream,
+        ple_ptrs, ple_conv_snaps, keep_lens, batch, k_steps, max_snaps, ple_step_elems);
 }
 
 }  // extern "C"

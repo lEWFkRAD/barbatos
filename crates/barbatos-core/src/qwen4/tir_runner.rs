@@ -43,6 +43,8 @@ pub struct Qwen4TirOptions {
     pub top_logprobs: usize,
     /// Optional client session ID (`X-Basalt-Session`) for slot/session observability.
     pub session_id: Option<String>,
+    /// Optional grammar-constrained response format (`json_object` / `json_schema`, MOD-301 Wave C).
+    pub response_format: Option<super::ResponseFormatSpec>,
 }
 
 impl Default for Qwen4TirOptions {
@@ -64,6 +66,7 @@ impl Default for Qwen4TirOptions {
             logprobs: false,
             top_logprobs: 0,
             session_id: None,
+            response_format: None,
         }
     }
 }
@@ -201,7 +204,7 @@ impl Qwen4PeerRuntime {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_qwen4_fork_think<C: Fn() -> bool>(
         &self,
-        parent_slot: &Qwen4SlotStateGpu,
+        parent_slot: &mut Qwen4SlotStateGpu,
         parent_slot_idx: usize,
         boundary_tok: u32,
         boundary_already_im_end: bool,

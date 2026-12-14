@@ -141,9 +141,17 @@ pub struct Qwen4PeerRuntime {
     /// Bounded content-hash LRU cache of post-merger vision embeddings (avoids re-decoding &
     /// re-running the 27-layer ViT tower across multi-turn chat history with images).
     pub(super) vision_cache: Mutex<VisionEmbeddingCache>,
+    /// Lazily initialized first-byte-bucketed vocab index for grammar-constrained generation (MOD-301 Wave C).
+    pub(super) grammar_vocab: std::sync::OnceLock<Arc<super::VocabGrammarIndex>>,
 }
 
 impl Qwen4PeerRuntime {
+    /// Returns (and lazily initializes once) the vocabulary index for JSON/Schema grammar masking.
+    pub fn vocab_grammar_index(&self) -> Arc<super::VocabGrammarIndex> {
+        Arc::clone(self.grammar_vocab.get_or_init(|| {
+            Arc::new(super::VocabGrammarIndex::from_qwen4_tokenizer(&self.tokenizer))
+        }))
+    }
     /// Whether the loaded pack's vision tower was uploaded at load
     /// time (Phase 6). Lock-free: immutable after load so HTTP request
     /// routing never stalls behind an active prefill/vision pass.
@@ -293,6 +301,26 @@ impl Qwen4PeerRuntime {
             slot_uids.push(s.slot_uid);
             slots.push(Mutex::new(s));
         }
+        {
+            let mut tot_reserved = 0usize;
+            let mut tot_physical = 0usize;
+            let mut any_vmm = false;
+            for sm in &slots {
+                let s = sm.lock();
+                any_vmm |= s.vmm_paged;
+                tot_reserved += s.kv_reserved_bytes();
+                tot_physical += s.kv_physical_bytes();
+            }
+            tracing::info!(
+                n_slots,
+                max_ctx = chat_max_ctx,
+                kv_quant = kv_quant.as_str(),
+                vmm_paged = any_vmm,
+                kv_reserved_mib = tot_reserved / (1024 * 1024),
+                kv_physical_mib = tot_physical / (1024 * 1024),
+                "Qwen4 slot pool initialized"
+            );
+        }
         let mut exec = Qwen4Executor::new_with_max_passes(weights, max_passes)?;
         exec.set_kv_quant(kv_quant)?;
         let init_passes = exec.loop_cfg.passes.clamp(1, max_passes);
@@ -369,6 +397,7 @@ impl Qwen4PeerRuntime {
             n_embd,
             image_token_id,
             vision_cache: Mutex::new(VisionEmbeddingCache::default()),
+            grammar_vocab: std::sync::OnceLock::new(),
         }))
     }
 
@@ -417,6 +446,23 @@ impl Qwen4PeerRuntime {
             exec.spec_method.to_u8(),
             std::sync::atomic::Ordering::Relaxed,
         );
+        if std::env::var("BARBATOS_QWEN4_PREWARM_GRAPHS").as_deref() == Ok("1") {
+            let prewarm_b = self
+                .df2_max_batch
+                .min(self.slots.len())
+                .min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_B);
+            if prewarm_b >= 2 {
+                let mut guards: Vec<parking_lot::MutexGuard<'_, Qwen4SlotStateGpu>> = self
+                    .slots
+                    .iter()
+                    .take(prewarm_b)
+                    .map(|m| m.lock())
+                    .collect();
+                let mut refs: Vec<&mut Qwen4SlotStateGpu> =
+                    guards.iter_mut().map(|g| &mut **g).collect();
+                let _ = exec.prewarm_hot_cuda_graphs_refs(&mut refs);
+            }
+        }
         Ok(vram)
     }
 
