@@ -587,13 +587,18 @@ impl Qwen4PeerRuntime {
         sampling: Qwen4SamplingParams,
         rollback: Option<(usize, [u32; 2], &[u32])>,
         overlay: Option<&Arc<barbatos_rsi::DynamicOverlayHandle>>,
+        is_background: bool,
     ) -> Result<u32> {
         if delta_ids.is_empty() {
             bail!("empty TIR continuation delta_ids");
         }
+        static DISABLE_PIGGYBACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let piggyback_enabled = !*DISABLE_PIGGYBACK
+            .get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_PIGGYBACK").is_ok());
         let max_chunk = self.exec.lock().max_exec_rows();
+        let max_piggy_rows = max_chunk.saturating_sub(crate::qwen4::QWEN4_MAX_BATCH_DECODE).max(64);
         let busy = self.active_turns.load(std::sync::atomic::Ordering::Relaxed) > 1;
-        let chunk_cap = if busy { 512.min(max_chunk) } else { max_chunk };
+        let chunk_cap = if busy { 512.min(max_piggy_rows) } else { max_chunk };
 
         // Step 1: apply optional mid-block rollback atomically before feeding any continuation tokens.
         if let Some((pos0, prev_ple, keep_block)) = rollback {
@@ -608,10 +613,25 @@ impl Qwen4PeerRuntime {
         }
 
         // Step 2: if delta_ids exceeds one chunk, prefill all leading chunks cooperatively!
+        // When sibling lanes are decoding and DFlash2 tail taps are not needed yet, piggyback
+        // leading chunks onto the shared continuous-batching pass instead of holding `exec.lock()`
+        // exclusively and stalling concurrent interactive chats.
         let mut off = 0usize;
         while delta_ids.len() - off > chunk_cap {
             let take = chunk_cap;
-            let need_df2 = delta_ids.len() - (off + take) <= 512;
+            let dec_now = self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed);
+            let need_df2 =
+                (delta_ids.len() - (off + take) <= 512) && (dec_now < self.df2_max_batch);
+            if piggyback_enabled && dec_now > 0 && overlay.is_none() && !need_df2 {
+                self.submit_prefill_chunk(
+                    slot,
+                    &delta_ids[off..off + take],
+                    passes_override,
+                    is_background,
+                )?;
+                off += take;
+                continue;
+            }
             {
                 let mut exec = self.exec.lock();
                 let orig_passes = exec.loop_cfg.passes;
