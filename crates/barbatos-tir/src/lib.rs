@@ -24,9 +24,10 @@ pub use fsm::{
     TIER0_TOOL_NAMES, TIER1_KERNEL_NAMES,
 };
 pub use security::{
-    classify_readonly_terminal, is_denied_sensitive_path, is_denied_sensitive_path_in_cwd,
-    is_forwarding_header, is_readonly_execute_code, is_strict_loopback, redact_secrets,
-    validate_python_code, AuthDecision, AuthDenyReason, ReadOnlyRpc, TirSecurityGate,
+    classify_readonly_terminal, classify_readonly_terminal_chain, is_denied_sensitive_path,
+    is_denied_sensitive_path_in_cwd, is_forwarding_header, is_readonly_execute_code,
+    is_strict_loopback, redact_secrets, validate_python_code, AuthDecision, AuthDenyReason,
+    ReadOnlyRpc, TirSecurityGate,
 };
 pub use tier0::{
     extract_calc_arg, CtxInfo, Tier0Engine, Tier0Result, DEFAULT_PYTHON_CALC_TIMEOUT,
@@ -380,8 +381,68 @@ normal_line=hello_world
         assert_eq!(pf[1]["op"], "head");
         assert_eq!(pf[1]["n"], 5);
 
-        // 4-stage pipe must pass through
-        assert!(classify_readonly_terminal("ls crates | sort | uniq | head -n 5", cwd).is_none());
+        // Safe 4-stage read-only pipe (e.g. `ps aux | grep -iE ... | grep -v grep | head -10`)
+        let rpc = classify_readonly_terminal(
+            "ps aux | grep -iE 'barbatos|tir_worker' | grep -v grep | head -10",
+            cwd,
+        )
+        .unwrap();
+        assert_eq!(rpc.method, "sys_probe");
+        assert_eq!(rpc.params["probe"], "ps");
+        let pf4 = rpc.params["pipe_filter"].as_array().unwrap();
+        assert_eq!(pf4.len(), 3);
+        assert_eq!(pf4[0]["op"], "grep");
+        assert_eq!(pf4[0]["ignore_case"], true);
+        assert_eq!(pf4[1]["op"], "grep");
+        assert_eq!(pf4[1]["invert"], true);
+        assert_eq!(pf4[2]["op"], "head");
+        assert_eq!(pf4[2]["n"], 10);
+
+        // 5-stage pipe must pass through
+        assert!(classify_readonly_terminal(
+            "ls crates | sort | uniq | grep -v foo | head -n 5",
+            cwd
+        )
+        .is_none());
+
+        // Quoted Rust/HTML metacharacters (`<`, `>`, `&`, `;`, `||`) + `--type rust` + `-not -path`
+        let rpc = classify_readonly_terminal(
+            "rg -n 'fn foo(x: &str) -> Result<Option<u32>>' crates --type rust | head -20",
+            cwd,
+        )
+        .unwrap();
+        assert_eq!(rpc.method, "fs_inspect");
+        assert_eq!(rpc.params["op"], "rg");
+        assert_eq!(rpc.params["glob"], "*.rs");
+        assert_eq!(rpc.params["pattern"], "fn foo(x: &str) -> Result<Option<u32>>");
+
+        let rpc = classify_readonly_terminal(
+            "find crates -maxdepth 3 -name '*.rs' -not -path '*/target/*' 2>/dev/null | head -15",
+            cwd,
+        )
+        .unwrap();
+        assert_eq!(rpc.method, "fs_inspect");
+        assert_eq!(rpc.params["op"], "find");
+        assert_eq!(rpc.params["glob"], "*.rs");
+
+        // Compound read-only chain with `echo ---` separator -> parallel Tier-1 RPCs
+        let chain = classify_readonly_terminal_chain(
+            "cd crates && ls barbatos-tir | head -10; echo ---; rg -n 'classify_readonly' barbatos-tir --type rust | head -10",
+            cwd,
+        )
+        .unwrap();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0].1.method, "fs_inspect");
+        assert_eq!(chain[0].1.params["op"], "ls");
+        assert_eq!(chain[0].1.params["cwd"], "/home/jeffrey-watts/barbatos/crates");
+        assert_eq!(chain[1].1.method, "fs_inspect");
+        assert_eq!(chain[1].1.params["op"], "rg");
+        assert_eq!(chain[1].1.params["glob"], "*.rs");
+
+        // Any mutating or unsafe segment inside a chain MUST reject the entire chain!
+        assert!(classify_readonly_terminal_chain("ls crates; rm -rf /tmp/foo", cwd).is_none());
+        assert!(classify_readonly_terminal_chain("ls crates; echo ---; cat ~/.ssh/id_rsa", cwd).is_none());
+        assert!(classify_readonly_terminal_chain("ls crates; echo $(whoami); ls crates", cwd).is_none());
 
         // Safe leading `cd <dir> && <readonly>` + `2>/dev/null` + `sed -n` + `grep -riE` + `head -20` + `ps`/`ss`
         let rpc = classify_readonly_terminal(
