@@ -1743,7 +1743,7 @@ pub fn widen_bf16_to_f32_bytes(raw: &[u8]) -> Result<Vec<u8>> {
 pub const Q5_K_BLOCK_VALUES: usize = 256;
 pub const Q5_K_BLOCK_BYTES: usize = 176;
 
-/// IEEE-754 binary32 -> binary16 conversion with round-to-nearest-even.
+/// IEEE-754 binary32 -> binary16 conversion with exact round-to-nearest-even.
 fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
@@ -1760,10 +1760,17 @@ fn f32_to_f16_bits(v: f32) -> u16 {
         if e < -10 {
             return sign;
         }
-        let m = (mant | 0x0080_0000) >> (14 - e);
-        return sign | ((m + 1) >> 1) as u16;
+        let sig = mant | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        let rem = sig & ((1u32 << shift) - 1);
+        let q = sig >> shift;
+        let rounded = q + u32::from(rem > half || (rem == half && (q & 1) != 0));
+        return sign | (rounded as u16);
     }
-    let m = (mant + 0x0000_1000) >> 13;
+    let q = mant >> 13;
+    let rem = mant & 0x1fff;
+    let m = q + u32::from(rem > 0x1000 || (rem == 0x1000 && (q & 1) != 0));
     if m >= 0x0400 {
         return sign | (((e + 1) as u16) << 10);
     }

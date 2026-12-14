@@ -75,23 +75,23 @@ pub fn q8_1_bytes(rows: usize, dim: usize) -> usize {
     rows * (dim / 32) * DSV41_Q8_1_BLOCK_BYTES
 }
 
-/// Plain RoPE angular steps for adjacent pairs over `rope_dim` dims.
-/// `steps[i] = base^(-2i / rope_dim)`, i in `0..rope_dim/2`.
+/// Plain RoPE angular steps for adjacent pairs over `rope_dim` dims
+/// (iterative recurrence matching Basalt `kernels/attn_mqa.cu:53-71`).
 pub fn rope_steps_plain(base: f32, rope_dim: usize) -> Vec<f32> {
     let half = rope_dim / 2;
-    (0..half)
-        .map(|i| 1.0 / base.powf((2.0 * i as f32) / rope_dim as f32))
-        .collect()
+    let theta_scale = base.powf(-2.0 / rope_dim as f32);
+    let mut extrap = 1.0f32;
+    let mut out = Vec::with_capacity(half);
+    for _ in 0..half {
+        out.push(extrap);
+        extrap *= theta_scale;
+    }
+    out
 }
 
-/// YaRN-scaled RoPE angular steps (interleaved adjacent pairs).
-///
-/// Low-frequency dimensions (those whose wavelength spans at least
-/// `beta_fast` rotations at `orig_ctx`) are interpolated by `1/factor`;
-/// high-frequency dimensions (`<= beta_slow` rotations) are extrapolated;
-/// the band in between is blended linearly. `mscale` is 1 for this model
-/// (the kernel comment in `dsv41_ops.cu` notes Basalt's compressed table has
-/// `mscale = 1`).
+/// YaRN-scaled RoPE angular steps (interleaved adjacent pairs) matching Basalt
+/// `kernels/attn_mqa.cu:42-77` (linear interpolation in RoPE pair index with
+/// floor/ceil logarithmic correction bounds; `mscale = 1`).
 pub fn rope_steps_yarn(
     base: f32,
     rope_dim: usize,
@@ -100,26 +100,25 @@ pub fn rope_steps_yarn(
     beta_fast: f32,
     beta_slow: f32,
 ) -> Vec<f32> {
-    let plain = rope_steps_plain(base, rope_dim);
     if factor <= 0.0 || !factor.is_finite() {
-        return plain;
+        return rope_steps_plain(base, rope_dim);
     }
-    let two_pi = std::f32::consts::TAU;
-    plain
-        .iter()
-        .map(|&f| {
-            let rotations = orig_ctx * f / two_pi;
-            // High-frequency dims (many rotations over orig_ctx) are
-            // extrapolated; low-frequency dims (few rotations) are fully
-            // interpolated by 1/factor; the band blends linearly.
-            let t = if beta_fast > beta_slow {
-                ((beta_fast - rotations) / (beta_fast - beta_slow)).clamp(0.0, 1.0)
-            } else if rotations <= beta_slow {
-                1.0
-            } else {
-                0.0
-            };
-            f * (1.0 - t) + (f / factor) * t
+    let n = rope_dim as f32;
+    let corr = |beta: f32| {
+        n * (orig_ctx / (beta * std::f32::consts::TAU)).ln() / (2.0 * base.ln())
+    };
+    let lo = corr(beta_fast).floor().max(0.0);
+    let hi = corr(beta_slow).ceil().min(n - 1.0);
+    let theta_scale = base.powf(-2.0 / n);
+    let freq_scale = 1.0 / factor;
+    let mut extrap = 1.0f32;
+    (0..rope_dim / 2)
+        .map(|i| {
+            let y = (i as f32 - lo) / (hi - lo).max(0.001);
+            let ramp = 1.0 - y.clamp(0.0, 1.0);
+            let step = (freq_scale * extrap) * (1.0 - ramp) + extrap * ramp;
+            extrap *= theta_scale;
+            step
         })
         .collect()
 }

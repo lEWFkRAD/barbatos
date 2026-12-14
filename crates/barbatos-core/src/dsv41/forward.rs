@@ -810,25 +810,36 @@ pub fn forward_batch_with_prompt_skip(
                 )
             },
         )?;
-        check_rc(
-            "dsv41_hc_pre_f32(attn)",
-            unsafe {
-                ffi::dsv41_hc_pre_f32(
-                    cur_ptr,
-                    f32p(&scratch.hc_coef_attn),
-                    DSV41_HC_COEF as i32,
-                    f32m(&mut scratch.x_vec),
-                    rows as i32,
-                    h as i32,
-                    stream_a.raw(),
-                )
-            },
-        )?;
+        // DeepSeek-V4.1 single-pass mHC collapse rule (Basalt session.cpp:1371-1377,
+        // hc_parity.cpp:251-263):
+        // - Layer 0 attention collapses stream 0 directly (`scratch.emb`, since
+        //   `hc_expand` copied `emb` into all 4 streams and layer 0 has no Engram).
+        // - Layer `l > 0` attention collapses with the PREVIOUS layer's FFN `pre`
+        //   (`scratch.hc_coef_ffn`, still intact until the FFN mix below).
+        let attn_x_ptr = if layer == 0 {
+            f32p(&scratch.emb)
+        } else {
+            check_rc(
+                "dsv41_hc_pre_f32(attn)",
+                unsafe {
+                    ffi::dsv41_hc_pre_f32(
+                        cur_ptr,
+                        f32p(&scratch.hc_coef_ffn),
+                        DSV41_HC_COEF as i32,
+                        f32m(&mut scratch.x_vec),
+                        rows as i32,
+                        h as i32,
+                        stream_a.raw(),
+                    )
+                },
+            )?;
+            f32p(&scratch.x_vec)
+        };
         check_rc(
             "barbatos_rmsnorm_f32(attn)",
             unsafe {
                 ffi::barbatos_rmsnorm_f32(
-                    f32p(&scratch.x_vec),
+                    attn_x_ptr,
                     f32p(&lw.attn_norm),
                     f32m(&mut scratch.x_norm),
                     rows as i32,
@@ -1321,12 +1332,14 @@ pub fn forward_batch_with_prompt_skip(
                 )
             },
         )?;
+        // DeepSeek-V4.1 FFN collapses with THIS layer's attention `pre`
+        // (`scratch.hc_coef_attn`, Basalt session.cpp:1398 / prefill.cpp:626).
         check_rc(
             "dsv41_hc_pre_f32(ffn)",
             unsafe {
                 ffi::dsv41_hc_pre_f32(
                     cur_ptr,
-                    f32p(&scratch.hc_coef_ffn),
+                    f32p(&scratch.hc_coef_attn),
                     DSV41_HC_COEF as i32,
                     f32m(&mut scratch.x_vec),
                     rows as i32,

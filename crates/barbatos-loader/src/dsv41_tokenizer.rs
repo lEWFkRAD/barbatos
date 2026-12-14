@@ -34,7 +34,7 @@ pub const DSV41_USER_TOKEN: &str = "<\u{ff5c}User\u{ff5c}>";
 pub const DSV41_ASSISTANT_TOKEN: &str = "<\u{ff5c}Assistant\u{ff5c}>";
 pub const DSV41_LATEST_REMINDER_TOKEN: &str = "<\u{ff5c}latest_reminder\u{ff5c}>";
 pub const DSV41_IMAGE_TOKEN: &str = "<\u{ff5c}deepseek_image\u{ff5c}>";
-pub const DSV41_THINK_START: &str = " thinking";
+pub const DSV41_THINK_START: &str = "<think>";
 pub const DSV41_THINK_END: &str = "</think>";
 
 pub const DSV41_TASK_ACTION_TOKEN: &str = "<\u{ff5c}action\u{ff5c}>";
