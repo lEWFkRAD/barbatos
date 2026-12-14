@@ -1991,7 +1991,7 @@ impl Qwen4PeerRuntime {
                     gram.advance_token(next, vocab);
                 }
             }
-            // Continuous Batching + Batched DFlash2 (`B=2..=6`, `K=2..=4`) when >= 2 Qwen4 lanes are active!
+            // Batched DFlash2 for eligible multi-lane steps (B*K <= 24).
             // Single-lane (`C=1`): full DFlash2 Block-8 + Prompt-Lookup for BOTH greedy AND temp>0!
             let remaining = max_tokens.saturating_sub(ps.step_toks);
             let grammar_active = grammar_state.is_some() && !ps.in_think;
@@ -2007,7 +2007,7 @@ impl Qwen4PeerRuntime {
                 // Keep multi-lane batched speculation active whenever `</tool_call>` cannot trigger
                 // an in-loop TIR interception:
                 // - When TIR is disabled or an outer tool call already streamed, TIR can never fire,
-                //   so full single-lane K=8 (clamped to K=4 by `adaptive_batch_draft_cap` for B>=2)
+                //   so full single-lane K=8 (clamped by `adaptive_batch_draft_cap` for B>=2)
                 //   stays enabled even inside large `write_file`/`edit_file` payloads.
                 // - Inside `<tool_call>` while TIR is active, once `<function=NAME>` closes we check
                 //   whether `NAME` is a TIR/intercept candidate; pure outer tools (`write_file`,

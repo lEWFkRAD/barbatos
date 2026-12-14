@@ -27,10 +27,52 @@ pub const QDF2_WIDTH: usize = 2048;
 pub const QDF2_TAPS: usize = 5;
 pub const QDF2_BLOCK: usize = 8;
 pub const QDF2_MAX_DRAFTS: usize = 7;
-pub const QDF2_MAX_BATCH: usize = 6;
+/// Default lane count. The CUDA path supports 12 with wide speculation enabled.
+pub const QDF2_MAX_BATCH: usize = crate::qwen4::QWEN4_BATCH_SPEC_MAX_B;
+
+pub(crate) fn draft_fits_one_launch(b: usize, drafts: usize, wide: bool) -> bool {
+    let cap = crate::qwen4::qwen4_batch_spec_max_b_for(wide);
+    (1..=cap).contains(&b)
+        && (1..=QDF2_MAX_DRAFTS).contains(&drafts)
+        && b * drafts <= QDF2_MAX_BATCH_DRAFTS
+}
 pub const QDF2_MAX_BATCH_DRAFTS: usize = 24;
 pub const QDF2_MAX_COMMIT_LANES: usize = 24;
 pub const QDF2_MAX_COMMIT_ROWS: usize = 409;
+
+// Fused KV commit stages one contiguous K/V projection per layer. The source
+// stride is the runtime tap allocation, not the global prefill ceiling.
+fn fused_commit_limit(tap_rows: usize, layers: usize) -> usize {
+    QDF2_MAX_COMMIT_ROWS.min(tap_rows).min(QWEN4_MAX_EXEC_ROWS / layers.max(1))
+}
+
+fn kv_workspace_rows(tap_rows: usize, layers: usize, block_rows: usize) -> usize {
+    tap_rows.max(block_rows).max(fused_commit_limit(tap_rows, layers) * layers)
+}
+
+#[cfg(test)]
+mod wide_spec_tests {
+    use super::*;
+
+    #[test]
+    fn fused_kv_covers_all_layers_and_full_draft_blocks() {
+        assert_eq!(kv_workspace_rows(24, 5, 96), 120);
+        assert_eq!(kv_workspace_rows(2048, 5, 96), 2048);
+        for layers in [1, 3, 5, 8] {
+            for rows in [8, 24, 32, 64, 128, 256, 409, 512, 1024, 2048] {
+                let max_commit = fused_commit_limit(rows, layers);
+                assert!(max_commit <= rows && max_commit <= QDF2_MAX_COMMIT_ROWS);
+                for b in 1..=crate::qwen4::QWEN4_BATCH_SPEC_MAX_B_WIDE {
+                    let space = kv_workspace_rows(rows, layers, b * QDF2_BLOCK);
+                    assert!(space >= max_commit * layers);
+                    assert!(space >= rows && space >= b * QDF2_BLOCK);
+                    assert!(space <= QWEN4_MAX_EXEC_ROWS);
+                }
+            }
+        }
+    }
+}
+
 pub const QDF2_SPECIAL_START: usize = 248_044;
 pub const QDF2_SPECIAL_COUNT: usize = 64;
 pub const QDF2_HEADS: usize = 16;
@@ -1140,7 +1182,7 @@ pub struct Qwen4Dflash2Runtime {
     tap_q8: DeviceBuf, // [QWEN4_MAX_EXEC_ROWS, 320] SmemQ8_1
     c_raw: DeviceBuf,  // [QWEN4_MAX_EXEC_ROWS, 2048] F32
 
-    // Block-8 draft scratch (sized for batched drafting B=1..=QDF2_MAX_BATCH)
+    // Block-8 draft scratch, sized to the active policy before graph capture.
     x: DeviceBuf,        // [B*8, 2048] F32
     xn: DeviceBuf,       // [B*8, 2048] F32
     z: DeviceBuf,        // [B*8, 2048] F32
@@ -1191,7 +1233,7 @@ pub struct Qwen4Dflash2Runtime {
     draft_head_col_map: Option<DeviceBuf>,
     draft_head_init_done: bool,
 
-    // Slot-UID-agnostic draft CUDA Graphs keyed by `(batch, n_drafts, short_head)` for ALL B=1..=QDF2_MAX_BATCH!
+    // Slot-UID-agnostic draft CUDA Graphs keyed by `(batch, n_drafts, short_head)` for all enabled batch widths.
     draft_many_graphs: HashMap<(usize, usize, bool), CudaGraphExec>,
     pub graph_captures: u64,
     pub graph_replays: u64,
@@ -1219,7 +1261,12 @@ impl Qwen4Dflash2Runtime {
         let n_layers = weights.layers.len().max(1);
         let chunks = n_vocab.div_ceil(QDF2_TOP_CHUNK);
         let max_q8_blocks = (n_ff / 32).max(QDF2_WIDTH / 32);
-        let max_blk_rows = QDF2_MAX_BATCH * QDF2_BLOCK;
+        let max_batch = crate::qwen4::qwen4_batch_spec_max_b();
+        let max_blk_rows = max_batch * QDF2_BLOCK;
+        // Draft kernels consume a full eight-position block per lane, even
+        // with one proposal. At B=12 this needs 96 rows even if prefill is 24.
+        let work_rows = max_rows.max(max_blk_rows);
+        let kv_rows = kv_workspace_rows(max_rows, n_layers, max_blk_rows);
         let max_draft_rows = QDF2_MAX_BATCH_DRAFTS.max(QDF2_MAX_DRAFTS);
 
         let tap_buf = DeviceBuf::alloc(QDF2_TAPS * max_rows * QDF2_WIDTH * 4)?;
@@ -1232,27 +1279,27 @@ impl Qwen4Dflash2Runtime {
         let dyn_buf = DeviceBuf::alloc(max_blk_rows * QDF2_DYN * 4)?;
         let q = DeviceBuf::alloc(max_blk_rows * (QDF2_HEADS * QDF2_HEAD_DIM) * 4)?;
         let q_rot = DeviceBuf::alloc(max_blk_rows * (QDF2_HEADS * QDF2_HEAD_DIM) * 4)?;
-        let kb = DeviceBuf::alloc(max_rows * (QDF2_KV_HEADS * QDF2_HEAD_DIM) * 4)?;
-        let vb = DeviceBuf::alloc(max_rows * (QDF2_KV_HEADS * QDF2_HEAD_DIM) * 4)?;
+        let kb = DeviceBuf::alloc(kv_rows * (QDF2_KV_HEADS * QDF2_HEAD_DIM) * 4)?;
+        let vb = DeviceBuf::alloc(kv_rows * (QDF2_KV_HEADS * QDF2_HEAD_DIM) * 4)?;
         let mlp_h = DeviceBuf::alloc(max_blk_rows * n_ff * 4)?;
-        let act_q8 = DeviceBuf::alloc(max_rows * max_q8_blocks * 48)?;
+        let act_q8 = DeviceBuf::alloc(work_rows * max_q8_blocks * 48)?;
         let hd = DeviceBuf::alloc(max_draft_rows * QDF2_WIDTH * 4)?;
         let g = DeviceBuf::alloc(max_draft_rows * QDF2_RANK * 4)?;
         let logits = DeviceBuf::alloc(max_draft_rows * n_vocab * 4)?;
         let top_scr = DeviceBuf::alloc(max_draft_rows * chunks * (QDF2_TOPK + 1) * 8)?;
         let cand = DeviceBuf::alloc(max_draft_rows * 2 * QDF2_TOPK * 4)?;
         let tail_lse = DeviceBuf::alloc(max_draft_rows * 2 * 4)?;
-        let meta_dev = DeviceBuf::alloc(QDF2_MAX_BATCH * 3 * 4)?;
-        let anchor_embd_bf16 = DeviceBuf::alloc(QDF2_MAX_BATCH * QDF2_WIDTH * 2)?;
+        let meta_dev = DeviceBuf::alloc(max_batch * 3 * 4)?;
+        let anchor_embd_bf16 = DeviceBuf::alloc(max_batch * QDF2_WIDTH * 2)?;
         let anchor_zero_meta = DeviceBuf::alloc(4)?;
         let ids_dev = DeviceBuf::alloc(max_draft_rows * 4)?;
         let conf_dev = DeviceBuf::alloc(max_draft_rows * 4)?;
-        let k_rings_dev = DeviceBuf::alloc(n_layers * QDF2_MAX_BATCH * 8)?;
-        let v_rings_dev = DeviceBuf::alloc(n_layers * QDF2_MAX_BATCH * 8)?;
-        let meta_pinned = PinnedBuf::alloc(QDF2_MAX_BATCH * 3 * 4)?;
+        let k_rings_dev = DeviceBuf::alloc(n_layers * max_batch * 8)?;
+        let v_rings_dev = DeviceBuf::alloc(n_layers * max_batch * 8)?;
+        let meta_pinned = PinnedBuf::alloc(max_batch * 3 * 4)?;
         let ids_pinned = PinnedBuf::alloc(max_draft_rows * 4)?;
         let conf_pinned = PinnedBuf::alloc(max_draft_rows * 4)?;
-        let rings_pinned = PinnedBuf::alloc(n_layers * QDF2_MAX_BATCH * 2 * 8)?;
+        let rings_pinned = PinnedBuf::alloc(n_layers * max_batch * 2 * 8)?;
         let side_stream = CudaStream::new()?;
         let ev_fork = CudaEvent::new_notiming()?;
         let ev_join = CudaEvent::new_notiming()?;
@@ -1364,7 +1411,7 @@ impl Qwen4Dflash2Runtime {
             return Ok(());
         }
         let n_layers = self.weights.layers.len().max(1);
-        let max_fused = QDF2_MAX_COMMIT_ROWS.min(QWEN4_MAX_EXEC_ROWS / n_layers);
+        let max_fused = fused_commit_limit(self.max_exec_rows, n_layers);
         if rows <= max_fused {
             let mut slots = [df2_slot];
             return self.commit_taps_batch(&mut slots, &[row0], &[rows], &[pos0], stream);
@@ -1493,12 +1540,13 @@ impl Qwen4Dflash2Runtime {
                 pos0s.len()
             );
         }
-        let total_rows: usize = counts.iter().sum();
+        let total_rows = counts.iter().try_fold(0usize, |n, &count| n.checked_add(count))
+            .ok_or_else(|| anyhow!("DFlash2 commit row count overflow"))?;
         if total_rows == 0 {
             return Ok(());
         }
         let n_layers = self.weights.layers.len().max(1);
-        let max_fused = QDF2_MAX_COMMIT_ROWS.min(QWEN4_MAX_EXEC_ROWS / n_layers);
+        let max_fused = fused_commit_limit(self.max_exec_rows, n_layers);
         let cap0 = df2_slots[0].cap;
         let uniform_cap = df2_slots.iter().all(|s| s.cap == cap0);
         if batch > QDF2_MAX_COMMIT_LANES || total_rows > max_fused || !uniform_cap {
@@ -1513,11 +1561,12 @@ impl Qwen4Dflash2Runtime {
             let end = row0s[bi]
                 .checked_add(counts[bi])
                 .ok_or_else(|| anyhow!("DFlash2 commit_taps_batch overflow on lane {bi}"))?;
-            if end > QWEN4_MAX_EXEC_ROWS {
+            if end > self.max_exec_rows {
                 bail!(
-                    "DFlash2 commit_taps_batch out of bounds: lane {bi} row0={} + count={} > {QWEN4_MAX_EXEC_ROWS}",
+                    "DFlash2 commit_taps_batch out of bounds: lane {bi} row0={} + count={} > {}",
                     row0s[bi],
-                    counts[bi]
+                    counts[bi],
+                    self.max_exec_rows
                 );
             }
         }
@@ -1573,7 +1622,7 @@ impl Qwen4Dflash2Runtime {
         check(unsafe {
             ffi::barbatos_qdf2_pack_taps_q8_1_indexed(
                 self.tap_buf.as_ptr() as *const f32,
-                QWEN4_MAX_EXEC_ROWS as i32,
+                self.max_exec_rows as i32,
                 self.commit_meta_dev.as_ptr() as *const i32,
                 total_rows_i,
                 self.tap_q8.as_mut_ptr(),
@@ -2059,7 +2108,7 @@ impl Qwen4Dflash2Runtime {
         Ok(())
     }
 
-    /// Launch batched 5-layer Block-8 draft kernels across `batch` slots (`1..=QDF2_MAX_BATCH`)
+    /// Launch batched 5-layer Block-8 draft kernels across `batch` slots up to the active lane cap
     /// using slot-agnostic `k_rings_dev`/`v_rings_dev` indirection and parallel `lm_head || selector_hidden`!
     fn launch_draft_kernels_batch(
         &mut self,
@@ -2558,7 +2607,7 @@ impl Qwen4Dflash2Runtime {
         Ok(out.pop().unwrap())
     }
 
-    /// Batched DFlash2 drafting across `B = 1..=QDF2_MAX_BATCH` slots in ONE slot-agnostic
+    /// Batched DFlash2 drafting across all supported slots in ONE slot-agnostic
     /// CUDA Graph launch + ONE `stream.sync()` (reads drafter & LM head weights ONCE instead of B×!).
     pub fn draft_block_many(
         &mut self,
@@ -2581,7 +2630,7 @@ impl Qwen4Dflash2Runtime {
             );
         }
         let n_drafts = n_drafts.clamp(1, QDF2_MAX_DRAFTS);
-        if batch > QDF2_MAX_BATCH || batch * n_drafts > QDF2_MAX_BATCH_DRAFTS {
+        if !draft_fits_one_launch(batch, n_drafts, crate::qwen4::qwen4_wide_spec_batch_enabled()) {
             // Chunk fallback if called with oversized batch
             let mut out = Vec::with_capacity(batch);
             for i in 0..batch {
@@ -2705,7 +2754,15 @@ impl Qwen4Dflash2Runtime {
                             crate::qwen4::graphs::evict_one_prefer_pred(
                                 &mut self.draft_many_graphs,
                                 QDF2_MAX_BATCH_DRAFT_GRAPH_CACHE,
-                                |k| k.1 != QDF2_MAX_DRAFTS,
+                                |k| {
+                                    let wide = crate::qwen4::qwen4_wide_spec_batch_enabled();
+                                    let steady = if wide && k.0 > 1 {
+                                        crate::qwen4::batch_draft_limit(k.0, true)
+                                    } else {
+                                        QDF2_MAX_DRAFTS
+                                    };
+                                    k.1 != steady
+                                },
                             );
                             graph.launch(stream)?;
                             self.draft_many_graphs.insert(gkey, graph);

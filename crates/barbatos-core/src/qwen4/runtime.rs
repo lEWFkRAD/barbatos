@@ -452,7 +452,7 @@ impl Qwen4PeerRuntime {
             let prewarm_b = self
                 .df2_max_batch
                 .min(self.slots.len())
-                .min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_B);
+                .min(crate::qwen4::qwen4_batch_spec_max_b());
             if prewarm_b >= 2 {
                 let mut guards: Vec<parking_lot::MutexGuard<'_, Qwen4SlotStateGpu>> = self
                     .slots

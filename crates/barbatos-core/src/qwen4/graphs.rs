@@ -1189,7 +1189,7 @@ impl Qwen4Executor {
         if !qwen4_graphs_enabled() || slots.len() < 2 {
             return 0;
         }
-        let max_b = slots.len().min(super::QWEN4_BATCH_SPEC_MAX_B);
+        let max_b = slots.len().min(self.df2_max_batch).min(super::qwen4_batch_spec_max_b());
         let t0 = std::time::Instant::now();
         let before = self.batch_graph_captures;
         let min_free = graph_capture_min_free_bytes();
@@ -1220,11 +1220,12 @@ impl Qwen4Executor {
         }
 
         // 2. If DFlash2 is attached, pre-warm batched verify graphs for B = 2..=max_b
-        //    across K = 4 (3 drafts, steady state) and K = 2, 3 (trimmed/controller widths).
+        //    Only capture K values that fit this width, largest first.
         if self.spec_method == SpecMethod::Dflash2 && self.dflash2.is_some() {
             let hist_dummy = [1u32, 2, 3, 4];
             for b in 2..=max_b {
-                for n_drafts in [3usize, 2, 1] {
+                let limit = super::batch_draft_limit(b, super::qwen4_wide_spec_batch_enabled());
+                for n_drafts in (1..=limit).rev() {
                     if !has_free_vram_bytes(min_free) {
                         break;
                     }
