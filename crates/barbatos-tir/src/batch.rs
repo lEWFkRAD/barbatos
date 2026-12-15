@@ -40,6 +40,7 @@ pub const READONLY_WORKER_METHODS: &[&str] = &[
     "fs_inspect",
     "kb_recall",
     "sys_probe",
+    "cua_inspect",
     "sandbox_diff",
     "ws_read",
     "ws_stat",
