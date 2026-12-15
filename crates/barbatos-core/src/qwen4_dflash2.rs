@@ -2897,6 +2897,24 @@ impl Qwen4Dflash2Runtime {
         self.draft_head_init_done = true;
         Ok(())
     }
+}
+
+/// Device-resident pointers produced by `draft_block_many_async_gpu` for zero-sync GPU
+/// Draft -> Verify handoff on the same CUDA stream (no mid-step `stream.sync()` or D2H copy).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Dflash2AsyncDraftPtrs {
+    pub ids_dev: *const i32,
+    pub q_ids_dev: *const i32,
+    pub q_probs_dev: *const f32,
+}
+
+impl Qwen4Dflash2Runtime {
+    /// True when the drafter runs 100% on GPU (`cpu_selector` disabled), allowing zero-sync
+    /// GPU Draft -> Verify handoff without a mid-step host readback.
+    #[inline]
+    pub(crate) fn can_async_gpu_draft(&self) -> bool {
+        self.weights.cpu_selector.is_none()
+    }
 
     /// Draft up to 7 speculative tokens in ONE slot-agnostic CUDA-Graphed 5-layer pass (~0.5 ms!).
     /// Delegates to `draft_block_many(B=1)` so all 22+ KV slots share ONE cached graph per `n_drafts`
@@ -2968,13 +2986,10 @@ impl Qwen4Dflash2Runtime {
         Ok(out.pop().unwrap())
     }
 
-    /// Batched DFlash2 drafting with optional GPU logit penalties and optional top-16 sampled
-    /// candidate selection (returning exact `DraftTokenDist` per drafted position).
-    ///
-    /// When `penalties` is `None` and `sampling_opts` is `None`, runs the exact zero-overhead
-    /// greedy CUDA Graph path.
+    /// Shared setup + CUDA Graph launch for batched DFlash2 drafting (no D2H readback or sync).
+    /// Returns `sampled_select` indicating whether `draft_q_ids_dev`/`draft_q_probs_dev` were populated.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draft_block_many_with_opts(
+    fn launch_draft_block_many_gpu(
         &mut self,
         df2_slots: &mut [&mut Qwen4Dflash2SlotState],
         anchors: &[u32],
@@ -2984,44 +2999,8 @@ impl Qwen4Dflash2Runtime {
         penalties: Option<DraftPenaltyPtrs>,
         sampling_opts: Option<&[(Qwen4SamplingParams, SampleTopKpParamsGpu)]>,
         stream: &CudaStream,
-    ) -> Result<Vec<(Vec<u32>, Vec<f32>, Vec<DraftTokenDist>)>> {
+    ) -> Result<bool> {
         let batch = df2_slots.len();
-        if batch == 0 {
-            return Ok(Vec::new());
-        }
-        if batch != anchors.len() || batch != pos0s.len() {
-            bail!(
-                "DFlash2 draft_block_many length mismatch: slots={batch} anchors={} pos0s={}",
-                anchors.len(),
-                pos0s.len()
-            );
-        }
-        if let Some(sp) = sampling_opts {
-            if sp.len() != batch {
-                bail!(
-                    "DFlash2 draft_block_many sampling_opts mismatch: slots={batch} sampling={}",
-                    sp.len()
-                );
-            }
-        }
-        let n_drafts = n_drafts.clamp(1, QDF2_MAX_DRAFTS);
-        if !draft_fits_one_launch(batch, n_drafts, crate::qwen4::qwen4_batch_spec_max_b()) {
-            // Chunk fallback if called with oversized batch
-            let mut out = Vec::with_capacity(batch);
-            for i in 0..batch {
-                out.push(self.draft_block_with_opts(
-                    df2_slots[i],
-                    anchors[i],
-                    pos0s[i],
-                    n_drafts,
-                    target_weights,
-                    if i == 0 { penalties } else { None },
-                    sampling_opts.map(|s| s[i]),
-                    stream,
-                )?);
-            }
-            return Ok(out);
-        }
         for (bi, &aid) in anchors.iter().enumerate() {
             if (aid as usize) >= self.weights.cfg.vocab_size {
                 bail!(
@@ -3223,6 +3202,137 @@ impl Qwen4Dflash2Runtime {
                 stream,
             )?;
         }
+        Ok(sampled_select)
+    }
+
+    /// Zero-sync GPU batched draft launch: enqueues the DFlash2 CUDA Graph on `stream` with
+    /// NO D2H copy and NO `stream.sync()`, returning device pointers for direct GPU Draft->Verify handoff.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_block_many_async_gpu(
+        &mut self,
+        df2_slots: &mut [&mut Qwen4Dflash2SlotState],
+        anchors: &[u32],
+        pos0s: &[usize],
+        n_drafts: usize,
+        target_weights: &Qwen4Weights,
+        penalties: Option<DraftPenaltyPtrs>,
+        sampling_opts: Option<&[(Qwen4SamplingParams, SampleTopKpParamsGpu)]>,
+        stream: &CudaStream,
+    ) -> Result<Dflash2AsyncDraftPtrs> {
+        let batch = df2_slots.len();
+        if batch == 0 || batch != anchors.len() || batch != pos0s.len() {
+            bail!(
+                "DFlash2 draft_block_many_async_gpu invalid lengths: slots={batch} anchors={} pos0s={}",
+                anchors.len(),
+                pos0s.len()
+            );
+        }
+        if let Some(sp) = sampling_opts {
+            if sp.len() != batch {
+                bail!(
+                    "DFlash2 draft_block_many_async_gpu sampling_opts mismatch: slots={batch} sampling={}",
+                    sp.len()
+                );
+            }
+        }
+        if self.weights.cpu_selector.is_some() {
+            bail!("DFlash2 draft_block_many_async_gpu requires GPU selector");
+        }
+        let n_drafts = n_drafts.clamp(1, QDF2_MAX_DRAFTS);
+        if !draft_fits_one_launch(batch, n_drafts, crate::qwen4::qwen4_batch_spec_max_b()) {
+            bail!(
+                "DFlash2 draft_block_many_async_gpu shape B={batch} n_drafts={n_drafts} exceeds single-launch cap"
+            );
+        }
+        let sampled_select = self.launch_draft_block_many_gpu(
+            df2_slots,
+            anchors,
+            pos0s,
+            n_drafts,
+            target_weights,
+            penalties,
+            sampling_opts,
+            stream,
+        )?;
+        Ok(Dflash2AsyncDraftPtrs {
+            ids_dev: self.ids_dev.as_ptr() as *const i32,
+            q_ids_dev: if sampled_select {
+                self.draft_q_ids_dev.as_ptr() as *const i32
+            } else {
+                std::ptr::null()
+            },
+            q_probs_dev: if sampled_select {
+                self.draft_q_probs_dev.as_ptr() as *const f32
+            } else {
+                std::ptr::null()
+            },
+        })
+    }
+
+    /// Batched DFlash2 drafting with optional GPU logit penalties and optional top-16 sampled
+    /// candidate selection (returning exact `DraftTokenDist` per drafted position).
+    ///
+    /// When `penalties` is `None` and `sampling_opts` is `None`, runs the exact zero-overhead
+    /// greedy CUDA Graph path.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_block_many_with_opts(
+        &mut self,
+        df2_slots: &mut [&mut Qwen4Dflash2SlotState],
+        anchors: &[u32],
+        pos0s: &[usize],
+        n_drafts: usize,
+        target_weights: &Qwen4Weights,
+        penalties: Option<DraftPenaltyPtrs>,
+        sampling_opts: Option<&[(Qwen4SamplingParams, SampleTopKpParamsGpu)]>,
+        stream: &CudaStream,
+    ) -> Result<Vec<(Vec<u32>, Vec<f32>, Vec<DraftTokenDist>)>> {
+        let batch = df2_slots.len();
+        if batch == 0 {
+            return Ok(Vec::new());
+        }
+        if batch != anchors.len() || batch != pos0s.len() {
+            bail!(
+                "DFlash2 draft_block_many length mismatch: slots={batch} anchors={} pos0s={}",
+                anchors.len(),
+                pos0s.len()
+            );
+        }
+        if let Some(sp) = sampling_opts {
+            if sp.len() != batch {
+                bail!(
+                    "DFlash2 draft_block_many sampling_opts mismatch: slots={batch} sampling={}",
+                    sp.len()
+                );
+            }
+        }
+        let n_drafts = n_drafts.clamp(1, QDF2_MAX_DRAFTS);
+        if !draft_fits_one_launch(batch, n_drafts, crate::qwen4::qwen4_batch_spec_max_b()) {
+            // Chunk fallback if called with oversized batch
+            let mut out = Vec::with_capacity(batch);
+            for i in 0..batch {
+                out.push(self.draft_block_with_opts(
+                    df2_slots[i],
+                    anchors[i],
+                    pos0s[i],
+                    n_drafts,
+                    target_weights,
+                    if i == 0 { penalties } else { None },
+                    sampling_opts.map(|s| s[i]),
+                    stream,
+                )?);
+            }
+            return Ok(out);
+        }
+        let sampled_select = self.launch_draft_block_many_gpu(
+            df2_slots,
+            anchors,
+            pos0s,
+            n_drafts,
+            target_weights,
+            penalties,
+            sampling_opts,
+            stream,
+        )?;
 
         let total_nd = batch * n_drafts;
         if let Some(ref cpu_sel) = self.weights.cpu_selector {

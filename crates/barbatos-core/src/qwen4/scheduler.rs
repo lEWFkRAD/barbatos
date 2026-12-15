@@ -373,12 +373,16 @@ impl Qwen4PeerRuntime {
             let isolate_zero_draft = *ISOLATE_ZERO_DRAFT.get_or_init(|| {
                 std::env::var("BARBATOS_QWEN4_ISOLATE_ZERO_DRAFT").as_deref() == Ok("1")
             });
+            static BG_DEFER_MAX_B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let bg_defer_max_b = *BG_DEFER_MAX_B.get_or_init(|| {
+                parse_bg_defer_max_b(std::env::var("BARBATOS_QWEN4_BG_DEFER_MAX_B").ok().as_deref())
+            });
             if !st.queue.is_empty() {
                 let st_ref = &mut *st;
                 let prefill_queue = &st_ref.prefill_queue;
                 let bg_cd_snap = st_ref.bg_piggy_cd;
                 let int_cd_snap = st_ref.int_piggy_cd;
-                let b = select_decode_batch_with_isolation(
+                let b = select_decode_batch_with_policy(
                     &mut st_ref.queue,
                     |passes, has_interactive| {
                         prefill_due_for_passes(
@@ -391,6 +395,7 @@ impl Qwen4PeerRuntime {
                     },
                     max_b,
                     self.df2_max_batch,
+                    bg_defer_max_b,
                     limit,
                     isolate_zero_draft,
                 );
@@ -583,6 +588,7 @@ impl Qwen4PeerRuntime {
                 }
                 drop(slot_refs);
                 exec.loop_cfg.passes = orig_passes;
+                self.publish_exec_telemetry(&exec);
                 r
             };
             match mixed_res {
@@ -798,6 +804,7 @@ impl Qwen4PeerRuntime {
                 }
                 drop(slot_refs);
                 exec.loop_cfg.passes = orig_passes;
+                self.publish_exec_telemetry(&exec);
                 r
             };
             if let Ok(ref res_vec) = step_res {
@@ -1760,6 +1767,17 @@ fn select_decode_batch(
     )
 }
 
+/// Default max interactive batch width at which background lanes are deferred (`K=3..4` low-B
+/// regime). Above 8 interactive lanes (`K=2` or non-spec), deferring background lanes wastes extra
+/// forward passes without improving per-user interactive throughput.
+const DEFAULT_BG_DEFER_MAX_B: usize = 8;
+
+fn parse_bg_defer_max_b(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.min(crate::qwen4::QWEN4_MAX_BATCH_DECODE_64))
+        .unwrap_or(DEFAULT_BG_DEFER_MAX_B)
+}
+
 /// Select the next decode batch from `queue` under the queue lock.
 ///
 /// Extends `select_decode_batch` with Wave A3 (`isolate_zero_draft`): when enabled
@@ -1768,11 +1786,32 @@ fn select_decode_batch(
 /// speculative batches so a single non-speculative request never poisons DFlash2 for
 /// the rest of the batch. A bounded aging limit (`ZERO_DRAFT_BYPASS_LIMIT = 2`) ensures
 /// zero-draft lanes are never starved.
+#[cfg(test)]
 fn select_decode_batch_with_isolation(
     queue: &mut std::collections::VecDeque<Qwen4BatchReq>,
     has_matching_prefill_fn: impl Fn(usize, bool) -> bool,
     max_b: usize,
     df2_max_batch: usize,
+    bypass_limit: u32,
+    isolate_zero_draft: bool,
+) -> Vec<Qwen4BatchReq> {
+    select_decode_batch_with_policy(
+        queue,
+        has_matching_prefill_fn,
+        max_b,
+        df2_max_batch,
+        DEFAULT_BG_DEFER_MAX_B,
+        bypass_limit,
+        isolate_zero_draft,
+    )
+}
+
+fn select_decode_batch_with_policy(
+    queue: &mut std::collections::VecDeque<Qwen4BatchReq>,
+    has_matching_prefill_fn: impl Fn(usize, bool) -> bool,
+    max_b: usize,
+    df2_max_batch: usize,
+    bg_defer_max_b: usize,
     bypass_limit: u32,
     isolate_zero_draft: bool,
 ) -> Vec<Qwen4BatchReq> {
@@ -1826,17 +1865,25 @@ fn select_decode_batch_with_isolation(
     } else {
         max_b
     };
+    let bg_defer_cap = bg_defer_max_b.min(df2_max_batch);
     let defer_bg = if has_matching_prefill {
         false
     } else if interactive_head {
-        (1 + interactive_compatible) <= df2_max_batch
+        (1 + interactive_compatible) <= bg_defer_cap
     } else if promoted_due_bg && interactive_compatible > 0 {
-        (1 + interactive_compatible) <= df2_max_batch
+        (1 + interactive_compatible) <= bg_defer_cap
     } else {
         false
     };
-    // Only isolate zero-draft lanes when this batch can actually run batched speculation (no prefill).
-    let isolate_active = isolate_zero_draft && !has_matching_prefill;
+    let total_compatible = 1 + queue
+        .iter()
+        .filter(|r| r.passes == key_passes && (!defer_bg || !r.is_background))
+        .count();
+    // Only isolate zero-draft lanes when this batch can actually run batched speculation
+    // (no prefill AND total compatible batch fits within `df2_max_batch`). Above `df2_max_batch`,
+    // the batch runs 1-token decode regardless, so splitting a zero-draft lane wastes a full step!
+    let isolate_active =
+        isolate_zero_draft && !has_matching_prefill && total_compatible <= df2_max_batch;
     let mut b = Vec::with_capacity(effective_max_b);
     b.push(first);
     let mut i = 0usize;
@@ -2229,5 +2276,47 @@ mod bm_queue_tests {
         assert!(!is_stale_stateless_slot(false, 200, 400, 300));
         assert!(!is_stale_stateless_slot(true, 100, 1000, 300));
         assert!(!is_stale_stateless_slot(false, 100, 1000, 0));
+    }
+
+    #[test]
+    fn high_batch_interactive_batches_with_bg_instead_of_splitting_steps() {
+        // 16 interactive + 4 background with df2_max_batch=16, default bg_defer_max_b=8:
+        // Must batch all 20 together into ONE step instead of deferring the 4 background lanes!
+        let mut q = VecDeque::new();
+        for id in 1..=16 {
+            q.push_back(mk_req(id, false, 1, 3, 0));
+        }
+        for id in 17..=20 {
+            q.push_back(mk_req(id, true, 1, 3, 0));
+        }
+        let b = select_decode_batch_with_isolation(&mut q, |_, _| false, 64, 16, 3, true);
+        assert_eq!(b.len(), 20, "C=16 interactive + 4 bg must batch together as B=20");
+        assert!(q.is_empty());
+
+        // Low-B (4 interactive + 4 background) MUST still defer background to protect K=4 latency!
+        let mut q_low = VecDeque::new();
+        for id in 1..=4 {
+            q_low.push_back(mk_req(id, false, 1, 3, 0));
+        }
+        for id in 5..=8 {
+            q_low.push_back(mk_req(id, true, 1, 3, 0));
+        }
+        let b_low = select_decode_batch_with_isolation(&mut q_low, |_, _| false, 64, 16, 3, true);
+        assert_eq!(b_low.len(), 4, "B=4 interactive must still defer background lanes");
+        assert_eq!(q_low.len(), 4);
+    }
+
+    #[test]
+    fn isolate_zero_draft_skipped_above_df2_max_batch() {
+        // 16 spec lanes + 1 zero-draft lane (total=17 > df2_max_batch=16):
+        // Batch runs 1-token decode regardless, so zero-draft must NOT be split into a solo step!
+        let mut q = VecDeque::new();
+        for id in 1..=16 {
+            q.push_back(mk_req(id, false, 1, 3, 0));
+        }
+        q.push_back(mk_req(17, false, 1, 0, 0));
+        let b = select_decode_batch_with_isolation(&mut q, |_, _| false, 64, 16, 3, true);
+        assert_eq!(b.len(), 17, "B=17 > df2_max_batch must keep zero-draft lane in the same batch");
+        assert!(q.is_empty());
     }
 }

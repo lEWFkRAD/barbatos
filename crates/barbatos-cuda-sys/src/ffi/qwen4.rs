@@ -1363,3 +1363,43 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BarbatosQwen4DraftBridgeMeta {
+    pub anchor: i32,
+    pub prev0: i32,
+    pub prev1: i32,
+    pub eos_id: i32,
+    pub gpu_lane_idx: i32,
+    pub pad: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BarbatosQwen4PleHashConst {
+    pub multipliers: [i64; 3],
+    pub vocab_sizes: [i64; 16],
+    pub offsets: [i64; 16],
+}
+
+extern "C" {
+    pub fn barbatos_qwen4_bridge_draft_to_verify(
+        meta: *const BarbatosQwen4DraftBridgeMeta,
+        df2_ids: *const i32,
+        lkp_drafts: *const i32,
+        df2_q_ids: *const i32,
+        df2_q_probs: *const f32,
+        tok_ids_out: *mut i32,
+        ple_row_ids_out: *mut u64,
+        reject_draft_ids_out: *mut i32,
+        reject_q_ids_out: *mut i32,
+        reject_q_probs_out: *mut f32,
+        ple_const: *const BarbatosQwen4PleHashConst,
+        batch: i32,
+        n_drafts: i32,
+        n_vocab: i32,
+        use_rejection: i32,
+        stream: *mut c_void,
+    ) -> i32;
+}
