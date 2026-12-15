@@ -1168,10 +1168,13 @@ impl Qwen4Weights {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let ple_vram_requested = ple_bf16_file.is_some()
-            || std::env::var("BARBATOS_QWEN4_PLE_VRAM")
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        // 3. `BARBATOS_QWEN4_PLE_NVME_FILE=<path>` takes precedence over both above: the PLE
+        //    table stays on NVMe (streamed on demand by the pack reader) and never enters VRAM.
+        let ple_vram_requested = !pack.ple_nvme_active()
+            && (ple_bf16_file.is_some()
+                || std::env::var("BARBATOS_QWEN4_PLE_VRAM")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")));
         let ple_table_gpu = if ple_vram_requested {
             if let Some(ref ple_spec) = g.ple {
                 if let Some(ref bf16_path) = ple_bf16_file {
