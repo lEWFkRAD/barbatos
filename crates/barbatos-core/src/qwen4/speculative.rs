@@ -54,6 +54,18 @@ pub(super) fn plan_prompt_lookup_verify(lkp_len: usize, requested: usize) -> (us
     (valid, verify_drafts)
 }
 
+/// Runtime toggle for Zero-Sync GPU Draft->Verify handoff (`BARBATOS_QWEN4_ZERO_SYNC_SPEC=0` to disable).
+/// Default ON on CUDA when `ON_DEVICE_ACCEPT=1`, GPU-resident PLE & token_embd, and hot verify graph!
+#[inline]
+pub(crate) fn zero_sync_spec_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("BARBATOS_QWEN4_ZERO_SYNC_SPEC")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
 /// Result of one speculative block-8 draft+verify step on Qwen4Executor.
 #[derive(Debug, Clone)]
 pub struct Qwen4SpecStepResult {
@@ -990,6 +1002,9 @@ impl Qwen4Executor {
         let use_rejection = cfg!(not(target_os = "macos"))
             && spec_rejection_enabled()
             && samplings.iter().any(|s| s.temperature > 0.0);
+        static ON_DEVICE_ACCEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on_device_accept = *ON_DEVICE_ACCEPT
+            .get_or_init(|| std::env::var("BARBATOS_QWEN4_ON_DEVICE_ACCEPT").as_deref() == Ok("1"));
         let mut shadow = [None; QWEN4_BATCH_SPEC_MAX_B_SPEC24];
         let mut drafts_opt: Vec<Option<Vec<u32>>> = vec![None; b_len];
         let mut draft_dists_opt: Vec<Option<Vec<DraftTokenDist>>> = vec![None; b_len];
@@ -1012,6 +1027,222 @@ impl Qwen4Executor {
             gpu_indices.push(bi);
             self.last_batch_gpu_mask[bi] = true;
         }
+
+        let graph_key_pre = (
+            self.graph_config_key_with_overlay(true, overlay),
+            k_steps,
+            b_len,
+        );
+        let use_graph_pre =
+            barbatos_cuda_sys::backend_caps().supports_graphs && qwen4_graphs_enabled();
+        let total_rows_pre = b_len * k_steps;
+        let can_zero_sync = cfg!(not(target_os = "macos"))
+            && zero_sync_spec_enabled()
+            && on_device_accept
+            && !need_shadow
+            && !gpu_indices.is_empty()
+            && use_graph_pre
+            && self.batch_spec_graphs.contains_key(&graph_key_pre)
+            && self.weights.ple_table_gpu.is_some()
+            && self.weights.token_embd.is_some()
+            && total_rows_pre <= self.max_exec_rows
+            && total_rows_pre <= super::verify_row_capacity(super::qwen4_batch_spec_max_b())
+            && self.scratch.supports_verify_rows(total_rows_pre)
+            && self
+                .dflash2
+                .as_ref()
+                .map(|d| d.can_async_gpu_draft())
+                .unwrap_or(false)
+            && crate::qwen4_dflash2::draft_fits_one_launch(
+                gpu_indices.len(),
+                n_drafts,
+                super::qwen4_batch_spec_max_b(),
+            );
+
+        let mut zero_sync_used = false;
+        #[allow(unused_mut)]
+        let mut flat_tokens: Vec<u32> = Vec::new();
+        let mut drafts_per_lane: Vec<Vec<u32>> = Vec::new();
+        let mut dists_per_lane: Vec<Vec<DraftTokenDist>> = Vec::new();
+
+        if can_zero_sync {
+            #[cfg(not(target_os = "macos"))]
+            {
+                let any_gpu_pen = gpu_indices
+                    .iter()
+                    .any(|&bi| slot_has_active_penalties(slots[bi], samplings[bi]));
+                self.stage_penalties_for_draft_and_verify(
+                    slots,
+                    samplings,
+                    &gpu_indices,
+                    n_drafts,
+                    k_steps,
+                )?;
+                let pen_ptrs = any_gpu_pen.then(|| DraftPenaltyPtrs {
+                    descs_dev: self.scratch.draft_pen_descs_dev.as_ptr(),
+                    ids_dev: self.scratch.pen_ids_dev.as_ptr() as *const i32,
+                    counts_dev: self.scratch.pen_counts_dev.as_ptr() as *const u16,
+                });
+                let gpu_sampling_opts: Option<Vec<(Qwen4SamplingParams, SampleTopKpParamsGpu)>> =
+                    use_rejection.then(|| {
+                        gpu_indices
+                            .iter()
+                            .map(|&bi| {
+                                let sp = samplings[bi];
+                                let salt = if sp.seed.is_some() {
+                                    (pos0s[bi] as u64) ^ 0x4446_3251_0000_0001u64
+                                } else {
+                                    (pos0s[bi] as u64)
+                                        ^ ((bi as u64) << 32)
+                                        ^ 0x4446_3251_0000_0001u64
+                                };
+                                (sp, Self::make_sample_param_gpu(sp, salt, true))
+                            })
+                            .collect()
+                    });
+                let gpu_anchors: Vec<u32> = gpu_indices.iter().map(|&bi| anchors[bi]).collect();
+                let gpu_pos0s: Vec<usize> = gpu_indices.iter().map(|&bi| pos0s[bi]).collect();
+                let df2 = self
+                    .dflash2
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("DFlash2 runtime not attached for batch draft"))?;
+                let mut df2_refs: Vec<&mut crate::qwen4_dflash2::Qwen4Dflash2SlotState> =
+                    Vec::with_capacity(gpu_indices.len());
+                for (bi, s) in slots.iter_mut().enumerate() {
+                    if drafts_opt[bi].is_none() {
+                        let ds = s.spec.dflash2.as_mut().ok_or_else(|| {
+                            anyhow::anyhow!("DFlash2 slot state uninitialized for batch lane {bi}")
+                        })?;
+                        df2_refs.push(ds);
+                    }
+                }
+                let async_draft = df2.draft_block_many_async_gpu(
+                    &mut df2_refs,
+                    &gpu_anchors,
+                    &gpu_pos0s,
+                    n_drafts,
+                    &self.weights,
+                    pen_ptrs,
+                    gpu_sampling_opts.as_deref(),
+                    &self.stream,
+                )?;
+
+                // Stage tiny bridge metadata (+ optional prompt-lookup drafts) async H2D, then run
+                // ONE 1-warp/lane GPU bridge kernel (<2 us) to populate tok_ids, ple_row_ids, and
+                // rejection distributions on GPU with ZERO mid-step stream.sync()!
+                let mut lane_to_gpu = [-1i32; super::QWEN4_BATCH_SPEC_MAX_B_SPEC24];
+                for (gi, &bi) in gpu_indices.iter().enumerate() {
+                    lane_to_gpu[bi] = gi as i32;
+                }
+                let has_lkp_lanes = gpu_indices.len() < b_len;
+                unsafe {
+                    let meta_p = std::slice::from_raw_parts_mut(
+                        self.scratch.bridge_meta_pinned.as_mut_ptr()
+                            as *mut ffi::BarbatosQwen4DraftBridgeMeta,
+                        b_len,
+                    );
+                    for bi in 0..b_len {
+                        meta_p[bi] = ffi::BarbatosQwen4DraftBridgeMeta {
+                            anchor: anchors[bi] as i32,
+                            prev0: slots[bi].ple_prev_tokens[0] as i32,
+                            prev1: slots[bi].ple_prev_tokens[1] as i32,
+                            eos_id: slots[bi].eos_token_id as i32,
+                            gpu_lane_idx: lane_to_gpu[bi],
+                            pad: 0,
+                        };
+                    }
+                    if has_lkp_lanes {
+                        let lkp_p = std::slice::from_raw_parts_mut(
+                            self.scratch.bridge_lkp_drafts_pinned.as_mut_ptr() as *mut i32,
+                            b_len * n_drafts,
+                        );
+                        for bi in 0..b_len {
+                            if let Some(ref d_ids) = drafts_opt[bi] {
+                                for d in 0..n_drafts {
+                                    lkp_p[bi * n_drafts + d] = d_ids[d] as i32;
+                                }
+                            }
+                        }
+                    }
+                }
+                let meta_bytes =
+                    b_len * std::mem::size_of::<ffi::BarbatosQwen4DraftBridgeMeta>();
+                self.scratch.bridge_meta_dev.copy_from_host_async(
+                    &self.scratch.bridge_meta_pinned.as_slice()[..meta_bytes],
+                    &self.stream,
+                )?;
+                if has_lkp_lanes {
+                    let lkp_bytes = b_len * n_drafts * 4;
+                    self.scratch.bridge_lkp_drafts_dev.copy_from_host_async(
+                        &self.scratch.bridge_lkp_drafts_pinned.as_slice()[..lkp_bytes],
+                        &self.stream,
+                    )?;
+                }
+                let ple_idx = self.ple_layer_idx()?;
+                let ple_const_opt: Option<ffi::BarbatosQwen4PleHashConst> = ple_idx
+                    .and_then(|idx| self.weights.layers[idx].ple.as_ref())
+                    .map(|ple_w| {
+                        let mut vs = [0i64; 16];
+                        let mut offs = [0i64; 16];
+                        for h in 0..16 {
+                            vs[h] = ple_w.vocab_sizes[h];
+                            offs[h] = ple_w.offsets[h];
+                        }
+                        ffi::BarbatosQwen4PleHashConst {
+                            multipliers: ple_w.multipliers,
+                            vocab_sizes: vs,
+                            offsets: offs,
+                        }
+                    });
+                let (ple_out_ptr, ple_const_ptr) = if let Some(ref pc) = ple_const_opt {
+                    (
+                        self.scratch.ple_row_ids.as_mut_ptr() as *mut u64,
+                        pc as *const ffi::BarbatosQwen4PleHashConst,
+                    )
+                } else {
+                    (std::ptr::null_mut(), std::ptr::null())
+                };
+                check(unsafe {
+                    ffi::barbatos_qwen4_bridge_draft_to_verify(
+                        self.scratch.bridge_meta_dev.as_ptr()
+                            as *const ffi::BarbatosQwen4DraftBridgeMeta,
+                        async_draft.ids_dev,
+                        if has_lkp_lanes {
+                            self.scratch.bridge_lkp_drafts_dev.as_ptr() as *const i32
+                        } else {
+                            std::ptr::null()
+                        },
+                        async_draft.q_ids_dev,
+                        async_draft.q_probs_dev,
+                        self.scratch.tok_ids.as_mut_ptr() as *mut i32,
+                        ple_out_ptr,
+                        if use_rejection {
+                            self.scratch.reject_draft_ids_dev.as_mut_ptr() as *mut i32
+                        } else {
+                            std::ptr::null_mut()
+                        },
+                        if use_rejection {
+                            self.scratch.reject_q_ids_dev.as_mut_ptr() as *mut i32
+                        } else {
+                            std::ptr::null_mut()
+                        },
+                        if use_rejection {
+                            self.scratch.reject_q_probs_dev.as_mut_ptr() as *mut f32
+                        } else {
+                            std::ptr::null_mut()
+                        },
+                        ple_const_ptr,
+                        b_len as i32,
+                        n_drafts as i32,
+                        self.weights.geometry.n_vocab as i32,
+                        i32::from(use_rejection),
+                        self.stream.raw(),
+                    )
+                })?;
+                self.last_batch_eff_drafts = n_drafts;
+                zero_sync_used = true;
+            }
+        } else {
         if !gpu_indices.is_empty() {
             let any_gpu_pen = gpu_indices
                 .iter()
@@ -1126,9 +1357,9 @@ impl Qwen4Executor {
             }
         }
         self.last_batch_eff_drafts = n_drafts;
-        let mut drafts_per_lane: Vec<Vec<u32>> = Vec::with_capacity(b_len);
-        let mut dists_per_lane: Vec<Vec<DraftTokenDist>> = Vec::with_capacity(b_len);
-        let mut flat_tokens: Vec<u32> = Vec::with_capacity(b_len * k_steps);
+        drafts_per_lane.reserve(b_len);
+        dists_per_lane.reserve(b_len);
+        flat_tokens.reserve(b_len * k_steps);
         for bi in 0..b_len {
             let d_ids = drafts_opt[bi]
                 .take()
@@ -1149,6 +1380,7 @@ impl Qwen4Executor {
             dists_per_lane.push(d_dists);
         }
         self.validate_tokens(&flat_tokens, false)?;
+        }
         let t_draft_ms = t_s0.elapsed().as_secs_f64() * 1000.0;
         let t_s1 = std::time::Instant::now();
         let total_rows = b_len * k_steps;
@@ -1161,6 +1393,7 @@ impl Qwen4Executor {
         }
 
         // 2. Stage ALL dynamic per-step inputs async H2D BEFORE CUDA Graph launch!
+        if !zero_sync_used {
         let ple_idx = self.ple_layer_idx()?;
         if let Some(ple_w) = ple_idx.and_then(|idx| self.weights.layers[idx].ple.as_ref()) {
             let mut all_ids = Vec::with_capacity(total_rows * 16);
@@ -1201,6 +1434,7 @@ impl Qwen4Executor {
             self.scratch
                 .x_emb
                 .copy_from_host_async(x_bytes, &self.stream)?;
+        }
         }
 
         let eff_passes = self.effective_passes();
@@ -1331,10 +1565,6 @@ impl Qwen4Executor {
         }
         let sp_bytes = total_rows * std::mem::size_of::<SampleTopKpParamsGpu>();
         unsafe {
-            let tok_p = std::slice::from_raw_parts_mut(
-                self.scratch.tok_ids_pinned.as_mut_ptr() as *mut i32,
-                total_rows,
-            );
             let pos_p = std::slice::from_raw_parts_mut(
                 self.scratch.d_pos_pinned.as_mut_ptr() as *mut i32,
                 total_rows,
@@ -1343,10 +1573,18 @@ impl Qwen4Executor {
                 self.scratch.sample_params_pinned.as_mut_ptr() as *mut SampleTopKpParamsGpu,
                 total_rows,
             );
+            if !zero_sync_used {
+                let tok_p = std::slice::from_raw_parts_mut(
+                    self.scratch.tok_ids_pinned.as_mut_ptr() as *mut i32,
+                    total_rows,
+                );
+                for row in 0..total_rows {
+                    tok_p[row] = flat_tokens[row] as i32;
+                }
+            }
             for bi in 0..b_len {
                 for r in 0..k_steps {
                     let row = bi * k_steps + r;
-                    tok_p[row] = flat_tokens[row] as i32;
                     pos_p[row] = pos0s_i32[bi] + r as i32;
                     let salt = if samplings[bi].seed.is_some() {
                         ((pos0s[bi] + r) as u64).wrapping_add(1)
@@ -1357,10 +1595,12 @@ impl Qwen4Executor {
                 }
             }
         }
-        self.scratch.tok_ids.copy_from_host_async(
-            &self.scratch.tok_ids_pinned.as_slice()[..total_rows * 4],
-            &self.stream,
-        )?;
+        if !zero_sync_used {
+            self.scratch.tok_ids.copy_from_host_async(
+                &self.scratch.tok_ids_pinned.as_slice()[..total_rows * 4],
+                &self.stream,
+            )?;
+        }
         self.scratch.d_pos_batch.copy_from_host_async(
             &self.scratch.d_pos_pinned.as_slice()[..total_rows * 4],
             &self.stream,
@@ -1369,7 +1609,9 @@ impl Qwen4Executor {
             &self.scratch.sample_params_pinned.as_slice()[..sp_bytes],
             &self.stream,
         )?;
-        self.stage_penalties_for_batch_slots(slots, samplings, k_steps)?;
+        if !zero_sync_used {
+            self.stage_penalties_for_batch_slots(slots, samplings, k_steps)?;
+        }
 
         // 3. Launch (or capture once) the ENTIRE 40-layer Batched Speculative Verify pass into ONE
         //    slot-UID-agnostic CUDA Graph keyed solely by `(cfg_key, k_steps, b_len)`!
@@ -1484,19 +1726,16 @@ impl Qwen4Executor {
         // directly on GPU from staged tok_ids & verify_argmax, enqueue GDN SSM + GDN conv +
         // PLE conv commits on the SAME stream with ZERO mid-step CPU stall / H2D round-trip,
         // then perform ONE stream.sync() to read back both verify_argmax and keep_lens!
-        static ON_DEVICE_ACCEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on_device_accept = *ON_DEVICE_ACCEPT
-            .get_or_init(|| std::env::var("BARBATOS_QWEN4_ON_DEVICE_ACCEPT").as_deref() == Ok("1"));
-
         let g = &self.weights.geometry;
         let st = self.stream.raw();
         let ple_step_elems = g.hc_count * g.n_embd * 9;
         let ple_step_bytes = ple_step_elems * 4;
         let ple_lane_bytes = (QWEN4_BATCH_SPEC_MAX_K - 1) * ple_step_bytes;
 
-        // Stage draft_ids + draft_q_ids + draft_q_probs once if exact rejection sampling is active.
+        // Stage draft_ids + draft_q_ids + draft_q_probs once if exact rejection sampling is active
+        // (skipped when Zero-Sync GPU Bridge already populated them directly GPU->GPU!).
         #[cfg(not(target_os = "macos"))]
-        if use_rejection {
+        if use_rejection && !zero_sync_used {
             let total_drafts = b_len * n_drafts;
             let d_bytes = total_drafts * 4;
             let q_bytes = total_drafts * DRAFT_DIST_TOPK * 4;
@@ -1647,9 +1886,24 @@ impl Qwen4Executor {
                     &mut bsnap.keep_lens_pinned.as_mut_slice()[..b_len * 4],
                     &self.stream,
                 )?;
+                if zero_sync_used {
+                    self.scratch.tok_ids.copy_to_host_async(
+                        &mut self.scratch.tok_ids_pinned.as_mut_slice()[..total_rows * 4],
+                        &self.stream,
+                    )?;
+                }
             }
-            // Single sync covers verify + on-device accept + GDN/PLE commits!
+            // Single sync covers draft (zero-sync) + verify + on-device accept + GDN/PLE commits!
             self.stream.sync()?;
+            if zero_sync_used {
+                let toks_i32 = unsafe {
+                    std::slice::from_raw_parts(
+                        self.scratch.tok_ids_pinned.as_ptr() as *const i32,
+                        total_rows,
+                    )
+                };
+                flat_tokens = toks_i32.iter().map(|&x| x.max(0) as u32).collect();
+            }
             let t_verify_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
             let t_s2 = std::time::Instant::now();
             let target_i32: Vec<i32> = unsafe {
@@ -1679,7 +1933,7 @@ impl Qwen4Executor {
                 }
                 let verified_block = flat_tokens[base..base + k_steps].to_vec();
                 s.pos = pos0s[bi] + keep_len;
-                if keep_len < k_steps {
+                if zero_sync_used || keep_len < k_steps {
                     s.ple_prev_tokens = if keep_len >= 2 {
                         [verified_block[keep_len - 2], verified_block[keep_len - 1]]
                     } else {

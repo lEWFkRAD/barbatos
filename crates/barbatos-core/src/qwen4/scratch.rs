@@ -110,6 +110,13 @@ pub(super) struct Qwen4Scratch {
     pub(super) reject_out_tokens_dev: DeviceBuf,      // [row_cap] i32
     pub(super) reject_keep_lens_dev: DeviceBuf,       // [cap] i32
     pub(super) reject_keep_lens_pinned: PinnedBuf,    // [cap] i32
+    // Zero-sync GPU Draft -> Verify bridge staging (~5 KiB total, zero realloc)
+    pub(super) bridge_meta_dev: DeviceBuf,            // [24] BarbatosQwen4DraftBridgeMeta (576 B)
+    pub(super) bridge_meta_pinned: PinnedBuf,         // [24] BarbatosQwen4DraftBridgeMeta (576 B)
+    pub(super) bridge_lkp_drafts_dev: DeviceBuf,      // [24 * 7] i32 (672 B)
+    pub(super) bridge_lkp_drafts_pinned: PinnedBuf,   // [24 * 7] i32 (672 B)
+    pub(super) draft_pen_descs_dev: DeviceBuf,        // [row_cap] BarbatosLogitPenaltyDesc (disjoint from verify!)
+    pub(super) draft_pen_descs_pinned: PinnedBuf,     // [row_cap] BarbatosLogitPenaltyDesc
     pub(super) batch_lanes: usize,
 }
 
@@ -232,6 +239,28 @@ impl Qwen4Scratch {
             reject_out_tokens_dev: DeviceBuf::alloc(row_cap * 4)?,
             reject_keep_lens_dev: DeviceBuf::alloc(cap * 4)?,
             reject_keep_lens_pinned: PinnedBuf::alloc(cap * 4)?,
+            bridge_meta_dev: DeviceBuf::alloc(
+                super::QWEN4_BATCH_SPEC_MAX_B_SPEC24
+                    * std::mem::size_of::<barbatos_cuda_sys::ffi::BarbatosQwen4DraftBridgeMeta>(),
+            )?,
+            bridge_meta_pinned: PinnedBuf::alloc(
+                super::QWEN4_BATCH_SPEC_MAX_B_SPEC24
+                    * std::mem::size_of::<barbatos_cuda_sys::ffi::BarbatosQwen4DraftBridgeMeta>(),
+            )?,
+            bridge_lkp_drafts_dev: DeviceBuf::alloc(
+                super::QWEN4_BATCH_SPEC_MAX_B_SPEC24 * crate::qwen4_dflash2::QDF2_MAX_DRAFTS * 4,
+            )?,
+            bridge_lkp_drafts_pinned: PinnedBuf::alloc(
+                super::QWEN4_BATCH_SPEC_MAX_B_SPEC24 * crate::qwen4_dflash2::QDF2_MAX_DRAFTS * 4,
+            )?,
+            draft_pen_descs_dev: DeviceBuf::alloc(
+                row_cap
+                    * std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>(),
+            )?,
+            draft_pen_descs_pinned: PinnedBuf::alloc(
+                row_cap
+                    * std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>(),
+            )?,
             batch_lanes: lanes,
         })
     }

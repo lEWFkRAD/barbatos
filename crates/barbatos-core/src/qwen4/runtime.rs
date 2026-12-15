@@ -120,9 +120,14 @@ pub struct Qwen4PeerRuntime {
     pub(super) platos_key: Mutex<Option<crate::coupling::PlatosKeyGpu>>,
     /// Optional isolated `0600` Unix-socket Tier-1 TIR worker client (`tir_worker.py`).
     pub(super) worker_client: Mutex<Option<Arc<barbatos_tir::TirWorkerClient>>>,
-    /// Lock-free / non-blocking snapshot of DFlash2 telemetry so `/v1/status` never stalls on `exec.lock()`.
+    /// Lock-free / non-blocking snapshot of DFlash2 & CUDA graph telemetry so `/v1/status`
+    /// never stalls or drops counters on `exec.lock()` contention during continuous bursts.
     pub(super) dflash2_stats_cache: Mutex<Option<(u64, u64, u64, u64)>>,
     pub(super) dflash2_batch_stats_cache: Mutex<Option<crate::qwen4_dflash2::Qwen4Dflash2BatchStats>>,
+    pub(super) exec_graph_caps_cache: std::sync::atomic::AtomicU64,
+    pub(super) exec_graph_reps_cache: std::sync::atomic::AtomicU64,
+    pub(super) total_graph_caps_hwm: std::sync::atomic::AtomicU64,
+    pub(super) total_graph_reps_hwm: std::sync::atomic::AtomicU64,
     /// Cached active `SpecMethod` (`SpecMethod::to_u8`) so `/v1/status` reads lock-free.
     pub(super) spec_method_cache: std::sync::atomic::AtomicU8,
     /// Active default loop passes (`1..=3`) cached lock-free for slot picking & `/v1/status`.
@@ -399,6 +404,10 @@ impl Qwen4PeerRuntime {
             worker_client: Mutex::new(None),
             dflash2_stats_cache: Mutex::new(None),
             dflash2_batch_stats_cache: Mutex::new(None),
+            exec_graph_caps_cache: std::sync::atomic::AtomicU64::new(0),
+            exec_graph_reps_cache: std::sync::atomic::AtomicU64::new(0),
+            total_graph_caps_hwm: std::sync::atomic::AtomicU64::new(0),
+            total_graph_reps_hwm: std::sync::atomic::AtomicU64::new(0),
             spec_method_cache: std::sync::atomic::AtomicU8::new(init_spec_method),
             default_passes: std::sync::atomic::AtomicUsize::new(init_passes),
             max_passes,
@@ -607,23 +616,57 @@ impl Qwen4PeerRuntime {
         serde_json::to_value(rows).ok()
     }
 
+    /// Publish executor-owned graph and DFlash2 counters while `exec` is already locked at the
+    /// end of a step so `/v1/status` reads strictly fresh, monotonic telemetry without `try_lock()` misses.
+    pub(super) fn publish_exec_telemetry(&self, exec: &Qwen4Executor) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut caps = exec.batch_graph_captures;
+        let mut reps = exec.batch_graph_replays;
+        if let Some(ref df2) = exec.dflash2 {
+            caps += df2.graph_captures;
+            reps += df2.graph_replays;
+            *self.dflash2_stats_cache.lock() = Some((
+                df2.total_steps,
+                df2.total_accepted_tokens,
+                df2.graph_captures,
+                df2.graph_replays,
+            ));
+            *self.dflash2_batch_stats_cache.lock() = Some(df2.batch_stats);
+        }
+        self.exec_graph_caps_cache.fetch_max(caps, Relaxed);
+        self.exec_graph_reps_cache.fetch_max(reps, Relaxed);
+    }
+
     pub fn graph_stats(&self) -> (u64, u64) {
-        let mut caps = 0u64;
-        let mut reps = 0u64;
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut slot_caps = 0u64;
+        let mut slot_reps = 0u64;
         for s in &self.slots {
             if let Some(g) = s.try_lock() {
-                caps += g.graph_captures;
-                reps += g.graph_replays;
+                slot_caps += g.graph_captures;
+                slot_reps += g.graph_replays;
             }
         }
-        if let Some(exec) = self.exec.try_lock() {
-            caps += exec.batch_graph_captures;
-            reps += exec.batch_graph_replays;
-            if let Some(ref df2) = exec.dflash2 {
-                caps += df2.graph_captures;
-                reps += df2.graph_replays;
-            }
-        }
+        let (exec_caps, exec_reps) = if let Some(exec) = self.exec.try_lock() {
+            self.publish_exec_telemetry(&exec);
+            (
+                self.exec_graph_caps_cache.load(Relaxed),
+                self.exec_graph_reps_cache.load(Relaxed),
+            )
+        } else {
+            (
+                self.exec_graph_caps_cache.load(Relaxed),
+                self.exec_graph_reps_cache.load(Relaxed),
+            )
+        };
+        let caps = self
+            .total_graph_caps_hwm
+            .fetch_max(slot_caps.saturating_add(exec_caps), Relaxed)
+            .max(slot_caps.saturating_add(exec_caps));
+        let reps = self
+            .total_graph_reps_hwm
+            .fetch_max(slot_reps.saturating_add(exec_reps), Relaxed)
+            .max(slot_reps.saturating_add(exec_reps));
         (caps, reps)
     }
 

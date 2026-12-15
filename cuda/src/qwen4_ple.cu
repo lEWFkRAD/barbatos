@@ -323,6 +323,121 @@ __global__ void qwen4_ple_dilated_conv_add_batch_snap_kernel(
     barbatos_pdl_launch_dependents();
 }
 
+__device__ __forceinline__ int64_t ple_rem_euclid_i64(int64_t a, int64_t v) {
+    if (v <= 0) return 0;
+    int64_t r = a % v;
+    return (r < 0) ? (r + v) : r;
+}
+
+// Zero-sync GPU Draft -> Verify bridge (1 warp per lane, <2 us):
+// Reads DFlash2 GPU draft IDs (or CPU prompt-lookup drafts), populates verify `tok_ids_out`,
+// computes bit-exact 16-head PLE n-gram `ple_row_ids_out` (matching Rust `compute_ple_row_ids`),
+// and forwards top-16 draft distributions GPU->GPU for exact Leviathan rejection sampling.
+__global__ void __launch_bounds__(32) qwen4_bridge_draft_to_verify_kernel(
+    const BarbatosQwen4DraftBridgeMeta* __restrict__ meta,
+    const int32_t* __restrict__ df2_ids,
+    const int32_t* __restrict__ lkp_drafts,
+    const int32_t* __restrict__ df2_q_ids,
+    const float* __restrict__ df2_q_probs,
+    int32_t* __restrict__ tok_ids_out,
+    uint64_t* __restrict__ ple_row_ids_out,
+    int32_t* __restrict__ reject_draft_ids_out,
+    int32_t* __restrict__ reject_q_ids_out,
+    float* __restrict__ reject_q_probs_out,
+    BarbatosQwen4PleHashConst ple_const,
+    int32_t batch,
+    int32_t n_drafts,
+    int32_t n_vocab,
+    int32_t use_rejection
+) {
+    const int bi = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    if (bi >= batch) return;
+
+    const int k_steps = 1 + n_drafts;
+    const int total_hist = 2 + k_steps;  // <= 10 (k_steps <= 8)
+    __shared__ int32_t s_hist[10];
+    __shared__ int32_t s_seg[10];
+
+    const BarbatosQwen4DraftBridgeMeta m = meta[bi];
+    const int gpu_lane = m.gpu_lane_idx;
+
+    if (tid == 0) {
+        s_hist[0] = m.prev0;
+        s_hist[1] = m.prev1;
+        int32_t anch = m.anchor;
+        if (anch < 0) anch = 0;
+        if (anch >= n_vocab) anch = n_vocab - 1;
+        s_hist[2] = anch;
+        for (int d = 0; d < n_drafts; ++d) {
+            int32_t raw = 0;
+            if (gpu_lane >= 0) {
+                raw = df2_ids[gpu_lane * n_drafts + d];
+            } else if (lkp_drafts != nullptr) {
+                raw = lkp_drafts[bi * n_drafts + d];
+            }
+            if (raw < 0) raw = 0;
+            if (raw >= n_vocab) raw = n_vocab - 1;
+            s_hist[3 + d] = raw;
+        }
+        int last_eos = -1;
+        for (int i = 0; i < total_hist; ++i) {
+            s_seg[i] = last_eos + 1;
+            if (s_hist[i] == m.eos_id) {
+                last_eos = i;
+            }
+        }
+    }
+    __syncwarp();
+
+    // 1. Write flat verify token IDs [batch, k_steps]
+    if (tid < k_steps) {
+        tok_ids_out[bi * k_steps + tid] = s_hist[2 + tid];
+    }
+
+    // 2. Compute exact 16-head PLE n-gram row IDs [batch, k_steps, 16]
+    if (ple_row_ids_out != nullptr && tid < 16) {
+        const uint64_t m0 = (uint64_t)ple_const.multipliers[0];
+        const uint64_t m1 = (uint64_t)ple_const.multipliers[1];
+        const uint64_t m2 = (uint64_t)ple_const.multipliers[2];
+        const int64_t v_sz = ple_const.vocab_sizes[tid];
+        const int64_t off = ple_const.offsets[tid];
+        const uint32_t eos_u = (uint32_t)m.eos_id;
+
+        for (int r = 0; r < k_steps; ++r) {
+            const int i = 2 + r;
+            const int pos_in_seg = (i > s_seg[i]) ? (i - s_seg[i]) : 0;
+            const uint64_t s0 = (uint64_t)(uint32_t)s_hist[i];
+            const uint64_t s1 = (uint64_t)((pos_in_seg >= 1) ? (uint32_t)s_hist[i - 1] : eos_u);
+            const uint64_t s2 = (uint64_t)((pos_in_seg >= 2) ? (uint32_t)s_hist[i - 2] : eos_u);
+            const uint64_t h2_u = (s0 * m0) ^ (s1 * m1);
+            const uint64_t h3_u = h2_u ^ (s2 * m2);
+            const int64_t h = (tid < 8) ? (int64_t)h2_u : (int64_t)h3_u;
+            const int64_t row_id = ple_rem_euclid_i64(h, v_sz) + off;
+            ple_row_ids_out[((size_t)(bi * k_steps + r)) * 16 + (size_t)tid] = (uint64_t)row_id;
+        }
+    }
+
+    // 3. Forward draft IDs & top-16 draft distributions for exact rejection sampling (zero CPU bounce!)
+    if (use_rejection != 0 && tid < 16) {
+        for (int d = 0; d < n_drafts; ++d) {
+            const int dst_idx = bi * n_drafts + d;
+            const int32_t tok = s_hist[3 + d];
+            if (tid == 0) {
+                reject_draft_ids_out[dst_idx] = tok;
+            }
+            if (gpu_lane >= 0 && df2_q_ids != nullptr && df2_q_probs != nullptr) {
+                const int src_idx = gpu_lane * n_drafts + d;
+                reject_q_ids_out[dst_idx * 16 + tid] = df2_q_ids[src_idx * 16 + tid];
+                reject_q_probs_out[dst_idx * 16 + tid] = df2_q_probs[src_idx * 16 + tid];
+            } else {
+                reject_q_ids_out[dst_idx * 16 + tid] = (tid == 0) ? tok : -1;
+                reject_q_probs_out[dst_idx * 16 + tid] = (tid == 0) ? 1.0f : 0.0f;
+            }
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -433,6 +548,61 @@ int32_t barbatos_qwen4_ple_dilated_conv_add_batch_snap_f32(
     dim3 grid((unsigned)(((int64_t)C + 255) / 256), (unsigned)batch);
     return (int32_t)barbatos_launch_pdl(qwen4_ple_dilated_conv_add_batch_snap_kernel, grid, dim3(256), 0, stream,
         h_inout, gated_raw, gated_normed, conv_w_f16, hist_ptrs, hist_snaps_all, batch, k_steps, max_snaps, C);
+}
+
+int32_t barbatos_qwen4_bridge_draft_to_verify(
+    const BarbatosQwen4DraftBridgeMeta* meta,
+    const int32_t* df2_ids,
+    const int32_t* lkp_drafts,
+    const int32_t* df2_q_ids,
+    const float* df2_q_probs,
+    int32_t* tok_ids_out,
+    uint64_t* ple_row_ids_out,
+    int32_t* reject_draft_ids_out,
+    int32_t* reject_q_ids_out,
+    float* reject_q_probs_out,
+    const BarbatosQwen4PleHashConst* ple_const,
+    int32_t batch,
+    int32_t n_drafts,
+    int32_t n_vocab,
+    int32_t use_rejection,
+    void* stream
+) {
+    if (batch < 1 || batch > 24 || n_drafts < 1 || n_drafts > 7 || n_vocab <= 0) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    if (meta == nullptr || tok_ids_out == nullptr) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    if (ple_row_ids_out != nullptr && ple_const == nullptr) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    if (use_rejection != 0 &&
+        (reject_draft_ids_out == nullptr || reject_q_ids_out == nullptr || reject_q_probs_out == nullptr)) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    BarbatosQwen4PleHashConst pc{};
+    if (ple_const != nullptr) {
+        pc = *ple_const;
+    }
+    qwen4_bridge_draft_to_verify_kernel<<<dim3((unsigned)batch), dim3(32), 0, (cudaStream_t)stream>>>(
+        meta,
+        df2_ids,
+        lkp_drafts,
+        df2_q_ids,
+        df2_q_probs,
+        tok_ids_out,
+        ple_row_ids_out,
+        reject_draft_ids_out,
+        reject_q_ids_out,
+        reject_q_probs_out,
+        pc,
+        batch,
+        n_drafts,
+        n_vocab,
+        use_rejection
+    );
+    return (int32_t)cudaGetLastError();
 }
 
 }  // extern "C"

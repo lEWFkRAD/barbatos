@@ -443,6 +443,130 @@ impl Qwen4Executor {
         Ok(())
     }
 
+    /// Jointly stage penalties for BOTH DFlash2 draft (`gpu_indices × n_drafts` in disjoint
+    /// `draft_pen_descs_dev`) and target verification (`slots.len() × k_steps` in `pen_descs_dev`),
+    /// uploading `pen_ids_dev` and `pen_counts_dev` ONCE per step for zero-sync Draft -> Verify!
+    pub(super) fn stage_penalties_for_draft_and_verify(
+        &mut self,
+        slots: &[&mut Qwen4SlotStateGpu],
+        samplings: &[Qwen4SamplingParams],
+        gpu_indices: &[usize],
+        n_drafts: usize,
+        k_steps: usize,
+    ) -> Result<()> {
+        let b_len = slots.len();
+        let verify_rows = b_len * k_steps;
+        let draft_rows = gpu_indices.len() * n_drafts;
+        let desc_size = std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>();
+        let max_ids = self.scratch.pen_ids_pinned.bytes() / 4;
+        let verify_descs = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.scratch.pen_descs_pinned.as_mut_ptr()
+                    as *mut barbatos_cuda_sys::BarbatosLogitPenaltyDesc,
+                verify_rows,
+            )
+        };
+        for d in verify_descs.iter_mut() {
+            *d = barbatos_cuda_sys::BarbatosLogitPenaltyDesc::default();
+        }
+        let draft_descs = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.scratch.draft_pen_descs_pinned.as_mut_ptr()
+                    as *mut barbatos_cuda_sys::BarbatosLogitPenaltyDesc,
+                draft_rows,
+            )
+        };
+        for d in draft_descs.iter_mut() {
+            *d = barbatos_cuda_sys::BarbatosLogitPenaltyDesc::default();
+        }
+        let ids_p = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.scratch.pen_ids_pinned.as_mut_ptr() as *mut i32,
+                max_ids,
+            )
+        };
+        let cnts_p = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.scratch.pen_counts_pinned.as_mut_ptr() as *mut u16,
+                max_ids,
+            )
+        };
+        let mut slot_descs = [barbatos_cuda_sys::BarbatosLogitPenaltyDesc::default();
+            super::QWEN4_BATCH_SPEC_MAX_B_SPEC24];
+        let mut cursor = 0usize;
+        for (bi, (s, &sp)) in slots.iter().zip(samplings.iter()).enumerate() {
+            let ban_n = (sp.banned_len as usize).min(sp.banned_tokens.len());
+            let has_pen = sp.has_penalties() && !s.gen_penalty_counts.is_empty();
+            if has_pen || ban_n > 0 {
+                let off = cursor;
+                let max_pen = QWEN4_PENALTY_MAX_UNIQUE.saturating_sub(ban_n);
+                if has_pen {
+                    let n_entries = s.gen_penalty_counts.len().min(max_pen);
+                    for (&tok, &cnt) in s.gen_penalty_counts.iter().take(n_entries) {
+                        if cursor < max_ids {
+                            ids_p[cursor] = tok as i32;
+                            cnts_p[cursor] = cnt.min(0xFFFE);
+                            cursor += 1;
+                        }
+                    }
+                }
+                for &btok in &sp.banned_tokens[..ban_n] {
+                    if cursor < max_ids {
+                        ids_p[cursor] = btok as i32;
+                        cnts_p[cursor] = 0xFFFFu16;
+                        cursor += 1;
+                    }
+                }
+                let n_total = cursor - off;
+                let desc = barbatos_cuda_sys::BarbatosLogitPenaltyDesc {
+                    presence_penalty: sp.presence_penalty,
+                    frequency_penalty: sp.frequency_penalty,
+                    repetition_penalty: sp.repetition_penalty,
+                    n_entries: n_total as i32,
+                    entry_offset: off as i32,
+                    pad0: if ban_n > 0 { 1 } else { 0 },
+                    pad1: 0,
+                    pad2: 0,
+                };
+                if bi < slot_descs.len() {
+                    slot_descs[bi] = desc;
+                }
+                for r in 0..k_steps {
+                    verify_descs[bi * k_steps + r] = desc;
+                }
+            }
+        }
+        for (out_bi, &bi) in gpu_indices.iter().enumerate() {
+            if bi < slot_descs.len() {
+                let desc = slot_descs[bi];
+                for d in 0..n_drafts {
+                    draft_descs[out_bi * n_drafts + d] = desc;
+                }
+            }
+        }
+        if cursor > 0 {
+            self.scratch.pen_ids_dev.copy_from_host_async(
+                &self.scratch.pen_ids_pinned.as_slice()[..cursor * 4],
+                &self.stream,
+            )?;
+            self.scratch.pen_counts_dev.copy_from_host_async(
+                &self.scratch.pen_counts_pinned.as_slice()[..cursor * 2],
+                &self.stream,
+            )?;
+        }
+        if draft_rows > 0 {
+            self.scratch.draft_pen_descs_dev.copy_from_host_async(
+                &self.scratch.draft_pen_descs_pinned.as_slice()[..draft_rows * desc_size],
+                &self.stream,
+            )?;
+        }
+        self.scratch.pen_descs_dev.copy_from_host_async(
+            &self.scratch.pen_descs_pinned.as_slice()[..verify_rows * desc_size],
+            &self.stream,
+        )?;
+        Ok(())
+    }
+
     /// Packed adaptive-verification penalty staging: each lane owns a contiguous
     /// row block `[row_start..row_start + row_len)` described by
     /// `BarbatosPackedLaneDesc`. Mirrors `stage_penalties_for_batch_slots` but

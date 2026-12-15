@@ -2659,6 +2659,40 @@ int32_t barbatos_qwen4_gdn_commit_batch_all_fp16state_f32(
     void* stream
 );
 
+typedef struct BarbatosQwen4DraftBridgeMeta {
+    int32_t anchor;
+    int32_t prev0;
+    int32_t prev1;
+    int32_t eos_id;
+    int32_t gpu_lane_idx;
+    int32_t pad;
+} BarbatosQwen4DraftBridgeMeta;
+
+typedef struct BarbatosQwen4PleHashConst {
+    int64_t multipliers[3];
+    int64_t vocab_sizes[16];
+    int64_t offsets[16];
+} BarbatosQwen4PleHashConst;
+
+int32_t barbatos_qwen4_bridge_draft_to_verify(
+    const BarbatosQwen4DraftBridgeMeta* meta,
+    const int32_t* df2_ids,
+    const int32_t* lkp_drafts,
+    const int32_t* df2_q_ids,
+    const float* df2_q_probs,
+    int32_t* tok_ids_out,
+    uint64_t* ple_row_ids_out,
+    int32_t* reject_draft_ids_out,
+    int32_t* reject_q_ids_out,
+    float* reject_q_probs_out,
+    const BarbatosQwen4PleHashConst* ple_const,
+    int32_t batch,
+    int32_t n_drafts,
+    int32_t n_vocab,
+    int32_t use_rejection,
+    void* stream
+);
+
 #ifdef __cplusplus
 }
 #endif
