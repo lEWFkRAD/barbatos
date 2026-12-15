@@ -967,3 +967,156 @@ extern "C" {
     ) -> i32;
     pub fn barbatos_set_qsa_split_k(split_k: i32);
 }
+
+#[cfg(target_os = "linux")]
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BarbatosPackedLaneDesc {
+    /// Anchor row index in `[0, total_rows)`.
+    pub row_start: i32,
+    /// `1 + depth_b` in `[1, 4]` (`1` => anchor-only).
+    pub row_len: i32,
+    /// GDN conv snapshot offset in `[0, total_snaps]`; unused when `row_len == 1`.
+    pub snap_base: i32,
+    pub _pad: i32,
+}
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    pub fn barbatos_qwen4_ple_dilated_conv_add_packed_snap_f32(
+        h_inout: *mut f32,
+        gated_raw: *const f32,
+        gated_normed: *const f32,
+        conv_w_f16: *const u16,
+        hist_ptrs: *const u64,
+        hist_snaps_all: *mut f32,
+        lane_descs: *const BarbatosPackedLaneDesc,
+        batch: i32,
+        total_rows: i32,
+        max_snaps: i32,
+        c: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_ple_conv_commit_packed_f32(
+        ple_ptrs: *const u64,
+        ple_conv_snaps: *const f32,
+        keep_lens: *const i32,
+        lane_descs: *const BarbatosPackedLaneDesc,
+        batch: i32,
+        max_snaps: i32,
+        ple_step_elems: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_gdn_conv1d_silu_packed_snap_f32(
+        qkv_in: *const f32,
+        conv_w: *const f32,
+        conv_ptrs: *const u64,
+        conv_snaps_visit: *mut f32,
+        qkv_out: *mut f32,
+        lane_descs: *const BarbatosPackedLaneDesc,
+        batch: i32,
+        total_rows: i32,
+        total_snaps: i32,
+        conv_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_gdn_recurrence_packed_log_f32(
+        qkv_silu: *const f32,
+        alpha: *const f32,
+        beta_raw: *const f32,
+        ssm_a: *const f32,
+        dt_bias: *const f32,
+        ssm_ptrs: *const u64,
+        gdn_log_visit: *mut f32,
+        out: *mut f32,
+        lane_descs: *const BarbatosPackedLaneDesc,
+        batch: i32,
+        total_rows: i32,
+        num_k_heads: i32,
+        num_v_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_spec_accept_packed_i32(
+        flat_tokens: *const i32,
+        sample_out: *const i32,
+        keep_lens: *mut i32,
+        lane_descs: *const BarbatosPackedLaneDesc,
+        batch: i32,
+        total_rows: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_gdn_commit_packed_all_f32(
+        ssm_ptrs_all: *const u64,
+        gdn_log_all: *const f32,
+        keep_lens: *const i32,
+        lane_descs: *const BarbatosPackedLaneDesc,
+        n_lin: i32,
+        batch: i32,
+        total_rows: i32,
+        num_k_heads: i32,
+        num_v_heads: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_gdn_conv_commit_packed_all_f32(
+        conv_ptrs_all: *const u64,
+        conv_snaps_all: *const f32,
+        keep_lens: *const i32,
+        lane_descs: *const BarbatosPackedLaneDesc,
+        n_lin: i32,
+        batch: i32,
+        total_snaps: i32,
+        conv_elems: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_qsa_prep_all_packed_f32(
+        q_proj: *const f32,
+        k_proj: *const f32,
+        v_proj: *const f32,
+        q_norm: *const f32,
+        k_norm: *const f32,
+        idx_q_in: *const f32,
+        idx_k_in: *const f32,
+        idx_q_norm: *const f32,
+        idx_k_norm: *const f32,
+        q_out: *mut f32,
+        gate_out: *mut f32,
+        idx_q_out: *mut f32,
+        slots_dev: *const c_void,
+        pos_dev: *const i32,
+        row_start_len: *const i32,
+        total_rows: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        head_dim: i32,
+        n_rot: i32,
+        rope_theta: f32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_qsa_prep_all_packed_nvfp4_f32(
+        q_proj: *const f32,
+        k_proj: *const f32,
+        v_proj: *const f32,
+        q_norm: *const f32,
+        k_norm: *const f32,
+        idx_q_in: *const f32,
+        idx_k_in: *const f32,
+        idx_q_norm: *const f32,
+        idx_k_norm: *const f32,
+        q_out: *mut f32,
+        gate_out: *mut f32,
+        idx_q_out: *mut f32,
+        slots_dev: *const c_void,
+        pos_dev: *const i32,
+        row_start_len: *const i32,
+        total_rows: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        head_dim: i32,
+        n_rot: i32,
+        rope_theta: f32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+}

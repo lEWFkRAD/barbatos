@@ -1770,6 +1770,159 @@ int32_t barbatos_qwen4_gemm_q6_verify32_f32(
     int32_t in_dim,
     void* stream
 );
+
+// ---- Packed 24-row speculative verification kernels (Linux CUDA only) ----
+typedef struct {
+    int32_t row_start;  // anchor row index in [0, total_rows)
+    int32_t row_len;    // 1 + depth_b in [1, 4] (1 => anchor-only)
+    int32_t snap_base;  // GDN conv snapshot offset in [0, total_snaps]; unused when row_len == 1
+    int32_t _pad;
+} BarbatosPackedLaneDesc; // 16 bytes, align 16
+
+int32_t barbatos_qwen4_ple_dilated_conv_add_packed_snap_f32(
+    float* h_inout,
+    const float* gated_raw,
+    const float* gated_normed,
+    const uint16_t* conv_w_f16,
+    const uint64_t* hist_ptrs,
+    float* hist_snaps_all,
+    const BarbatosPackedLaneDesc* lane_descs,
+    int32_t batch,
+    int32_t total_rows,
+    int32_t max_snaps,
+    int32_t C,
+    void* stream
+);
+
+int32_t barbatos_qwen4_ple_conv_commit_packed_f32(
+    const uint64_t* ple_ptrs,
+    const float* ple_conv_snaps,
+    const int32_t* keep_lens,
+    const BarbatosPackedLaneDesc* lane_descs,
+    int32_t batch,
+    int32_t max_snaps,
+    int32_t ple_step_elems,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_conv1d_silu_packed_snap_f32(
+    const float* qkv_in,
+    const float* conv_w,
+    const uint64_t* conv_ptrs,
+    float* conv_snaps_visit,
+    float* qkv_out,
+    const BarbatosPackedLaneDesc* lane_descs,
+    int32_t batch,
+    int32_t total_rows,
+    int32_t total_snaps,
+    int32_t conv_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_packed_log_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    float* gdn_log_visit,
+    float* out,
+    const BarbatosPackedLaneDesc* lane_descs,
+    int32_t batch,
+    int32_t total_rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_spec_accept_packed_i32(
+    const int32_t* flat_tokens,
+    const int32_t* sample_out,
+    int32_t* keep_lens,
+    const BarbatosPackedLaneDesc* lane_descs,
+    int32_t batch,
+    int32_t total_rows,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_commit_packed_all_f32(
+    const uint64_t* ssm_ptrs_all,
+    const float* gdn_log_all,
+    const int32_t* keep_lens,
+    const BarbatosPackedLaneDesc* lane_descs,
+    int32_t n_lin,
+    int32_t batch,
+    int32_t total_rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_conv_commit_packed_all_f32(
+    const uint64_t* conv_ptrs_all,
+    const float* conv_snaps_all,
+    const int32_t* keep_lens,
+    const BarbatosPackedLaneDesc* lane_descs,
+    int32_t n_lin,
+    int32_t batch,
+    int32_t total_snaps,
+    int32_t conv_elems,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_prep_all_packed_f32(
+    const float* q_proj,
+    const float* k_proj,
+    const float* v_proj,
+    const float* q_norm,
+    const float* k_norm,
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    float* q_out,
+    float* gate_out,
+    float* idx_q_out,
+    const void* slots_dev,
+    const int32_t* pos_dev,
+    const int32_t* row_start_len,
+    int32_t total_rows,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_prep_all_packed_nvfp4_f32(
+    const float* q_proj,
+    const float* k_proj,
+    const float* v_proj,
+    const float* q_norm,
+    const float* k_norm,
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    float* q_out,
+    float* gate_out,
+    float* idx_q_out,
+    const void* slots_dev,
+    const int32_t* pos_dev,
+    const int32_t* row_start_len,
+    int32_t total_rows,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
 #endif
 
 int32_t barbatos_qwen4_hc_up_q8_mix_preq_f32(

@@ -93,6 +93,13 @@ pub(super) struct Qwen4Scratch {
     pub(super) batch_ple_ptrs_pinned: PinnedBuf,
     pub(super) batch_gdn_ptrs_pinned: PinnedBuf,
     pub(super) batch_qsa_ptrs_pinned: PinnedBuf,
+    // Packed adaptive-verification staging: fixed max 16 lanes (16 B descs) and
+    // max 24 rows (i32 row_len table). Sizes are fixed, so ensure_batch_lanes
+    // never reallocates these.
+    pub(super) packed_lanes_dev: DeviceBuf,          // [16] BarbatosPackedLaneDesc (256 B)
+    pub(super) packed_lanes_pinned: PinnedBuf,       // [16] BarbatosPackedLaneDesc (256 B)
+    pub(super) packed_row_start_len_dev: DeviceBuf,  // [24] i32 (96 B)
+    pub(super) packed_row_start_len_pinned: PinnedBuf, // [24] i32 (96 B)
     pub(super) batch_lanes: usize,
 }
 
@@ -205,6 +212,10 @@ impl Qwen4Scratch {
             batch_qsa_ptrs_pinned: PinnedBuf::alloc(
                 32 * row_cap * std::mem::size_of::<QsaBatchSlotGpu>(),
             )?,
+            packed_lanes_dev: DeviceBuf::alloc(16 * 16)?,
+            packed_lanes_pinned: PinnedBuf::alloc(16 * 16)?,
+            packed_row_start_len_dev: DeviceBuf::alloc(24 * 4)?,
+            packed_row_start_len_pinned: PinnedBuf::alloc(24 * 4)?,
             batch_lanes: lanes,
         })
     }
