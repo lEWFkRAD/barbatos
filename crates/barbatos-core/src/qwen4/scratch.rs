@@ -9,9 +9,17 @@ use crate::qwen4_weights::{Qwen4PleLayerWeights, Qwen4Weights};
 use super::sampling::{SampleTopKpParamsGpu, QWEN4_PENALTY_MAX_UNIQUE};
 use super::slot::QsaBatchSlotGpu;
 use super::{
-    QWEN4_BATCH_SPEC_MAX_K, QWEN4_BATCH_SPEC_MAX_ROWS, QWEN4_BATCH_SPEC_MAX_SNAPS,
+    QWEN4_BATCH_SPEC_MAX_K, QWEN4_BATCH_SPEC_MAX_SNAPS,
     QWEN4_MAX_BATCH_DECODE,
 };
+
+// The QSA batch kernel indexes one 1.5 MiB region per *target row*,
+// not per request. Keep its address stable when decode logits grow.
+const QSA_SPLIT_BYTES_PER_ROW: usize = 1536 * 1024;
+
+pub(super) fn staged_rows(max_b: usize) -> usize {
+    QWEN4_MAX_BATCH_DECODE.max(super::verify_row_capacity(max_b))
+}
 
 pub(super) struct Qwen4Scratch {
     pub(super) tok_ids: DeviceBuf,
@@ -37,7 +45,7 @@ pub(super) struct Qwen4Scratch {
     pub(super) idx_q_in: DeviceBuf,      // [R, 512]
     pub(super) idx_k_in: DeviceBuf,      // [R, 128]
     pub(super) idx_q_out: DeviceBuf,     // [R, 512]
-    pub(super) qsa_split_buf: DeviceBuf, // 1 MiB FlashDecoding Split-KV + parallel sparse QSA indexer scratch
+    pub(super) qsa_split_buf: DeviceBuf, // 1.5 MiB per target row
     // PLE workspaces
     pub(super) ple_row_ids: DeviceBuf, // [R * 16] u64 device row IDs for GPU-resident PLE gather
     pub(super) ple_emb: DeviceBuf,   // [R, 2048]
@@ -62,16 +70,16 @@ pub(super) struct Qwen4Scratch {
     pub(super) topk_margin: DeviceBuf,  // [1] f32
     pub(super) loop_drift: DeviceBuf,   // [R * 4] f32 per-stream pass-0->pass-1 L2 drift telemetry
     // Continuous-batching & GPU top-k/top-p sampling scratch (supports up to B=24 lanes)
-    pub(super) ple_host_pinned: PinnedBuf, // [QWEN4_MAX_BATCH_DECODE * 16 * 128] f32 pinned host staging
-    pub(super) ple_ids_pinned: PinnedBuf,  // [QWEN4_MAX_BATCH_DECODE * 16] u64 pinned staging for GPU-resident PLE gather
+    pub(super) ple_host_pinned: PinnedBuf, // [row_cap * 16 * 128] f32 pinned host staging
+    pub(super) ple_ids_pinned: PinnedBuf,  // [row_cap * 16] u64 pinned staging for GPU-resident PLE gather
     pub(super) batch_ple_ptrs: DeviceBuf, // [QWEN4_MAX_BATCH_DECODE] u64 (slot ple_conv_hist ptrs)
     pub(super) batch_gdn_ptrs: DeviceBuf, // [64 * QWEN4_MAX_BATCH_DECODE * 2] u64 (conv_ptrs + ssm_ptrs)
-    pub(super) batch_qsa_ptrs: DeviceBuf, // [32 * QWEN4_MAX_BATCH_DECODE] QsaBatchSlotGpu
-    pub(super) d_pos_batch: DeviceBuf, // [QWEN4_MAX_BATCH_DECODE] i32 per-lane dynamic KV positions for CUDA-Graphed batch steps!
+    pub(super) batch_qsa_ptrs: DeviceBuf, // [32 * row_cap] QsaBatchSlotGpu
+    pub(super) d_pos_batch: DeviceBuf, // [row_cap] i32 per-row dynamic KV positions for CUDA-Graphed batch steps!
     pub(super) batch_logits: DeviceBuf, // [QWEN4_MAX_BATCH_DECODE, 248320] F32 (~15.9 MiB)
-    pub(super) sample_params_dev: DeviceBuf, // [24] SampleTopKpParamsGpu
-    pub(super) sample_out_ids: DeviceBuf, // [24] i32
-    pub(super) pen_descs_dev: DeviceBuf, // [max(24, B)] BarbatosLogitPenaltyDesc
+    pub(super) sample_params_dev: DeviceBuf, // [row_cap] SampleTopKpParamsGpu
+    pub(super) sample_out_ids: DeviceBuf, // [row_cap] i32
+    pub(super) pen_descs_dev: DeviceBuf, // [row_cap] BarbatosLogitPenaltyDesc
     pub(super) pen_ids_dev: DeviceBuf, // [B * QWEN4_PENALTY_MAX_UNIQUE] i32
     pub(super) pen_counts_dev: DeviceBuf, // [B * QWEN4_PENALTY_MAX_UNIQUE] u16
     // Pinned host staging buffers for zero-sync async H2D/D2H on decode/batch/verify hot paths
@@ -97,6 +105,7 @@ impl Qwen4Scratch {
     ) -> Result<Self> {
         let r = max_rows;
         let lanes = batch_lanes.clamp(1, QWEN4_MAX_BATCH_DECODE);
+        let row_cap = staged_rows(super::qwen4_batch_spec_max_b());
         let loop_r = if max_passes > 1 { r } else { 0 };
         let is_metal = barbatos_cuda_sys::backend_caps().backend_kind
             == barbatos_cuda_sys::GpuBackendKind::Metal;
@@ -123,7 +132,7 @@ impl Qwen4Scratch {
             idx_q_in: DeviceBuf::alloc(r * 512 * 4)?,
             idx_k_in: DeviceBuf::alloc(r * 128 * 4)?,
             idx_q_out: DeviceBuf::alloc(r * 512 * 4)?,
-            qsa_split_buf: DeviceBuf::alloc(lanes * 1536 * 1024)?,
+            qsa_split_buf: DeviceBuf::alloc(row_cap * QSA_SPLIT_BYTES_PER_ROW)?,
             ple_row_ids: DeviceBuf::alloc(r * 16 * 8)?,
             ple_emb: DeviceBuf::alloc(r * 2048 * 4)?,
             ple_key: DeviceBuf::alloc(r * 8192 * 4)?,
@@ -144,24 +153,24 @@ impl Qwen4Scratch {
             topk_entropy: DeviceBuf::alloc(4)?,
             topk_margin: DeviceBuf::alloc(4)?,
             loop_drift: DeviceBuf::alloc(r * 4 * 4)?,
-            ple_host_pinned: PinnedBuf::alloc(QWEN4_MAX_BATCH_DECODE * 16 * 128 * 4)?,
-            ple_ids_pinned: PinnedBuf::alloc(QWEN4_MAX_BATCH_DECODE * 16 * 8)?,
+            ple_host_pinned: PinnedBuf::alloc(row_cap * 16 * 128 * 4)?,
+            ple_ids_pinned: PinnedBuf::alloc(row_cap * 16 * 8)?,
             batch_ple_ptrs: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * 8)?,
             batch_gdn_ptrs: DeviceBuf::alloc(64 * QWEN4_MAX_BATCH_DECODE * 2 * 8)?,
             batch_qsa_ptrs: DeviceBuf::alloc(
-                32 * QWEN4_MAX_BATCH_DECODE * std::mem::size_of::<QsaBatchSlotGpu>(),
+                32 * row_cap * std::mem::size_of::<QsaBatchSlotGpu>(),
             )?,
-            d_pos_batch: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * 4)?,
+            d_pos_batch: DeviceBuf::alloc(row_cap * 4)?,
             batch_logits: DeviceBuf::alloc(lanes * n_vocab * 4)?,
             sample_params_dev: DeviceBuf::alloc(
-                QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE)
+                row_cap
                     * std::mem::size_of::<SampleTopKpParamsGpu>(),
             )?,
             sample_out_ids: DeviceBuf::alloc(
-                QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE) * 4,
+                row_cap * 4,
             )?,
             pen_descs_dev: DeviceBuf::alloc(
-                QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE)
+                row_cap
                     * std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>(),
             )?,
             pen_ids_dev: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * QWEN4_PENALTY_MAX_UNIQUE * 4)?,
@@ -169,20 +178,20 @@ impl Qwen4Scratch {
                 QWEN4_MAX_BATCH_DECODE * QWEN4_PENALTY_MAX_UNIQUE * 2,
             )?,
             tok_ids_pinned: PinnedBuf::alloc(
-                QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE) * 4,
+                row_cap * 4,
             )?,
             d_pos_pinned: PinnedBuf::alloc(
-                QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE) * 4,
+                row_cap * 4,
             )?,
             sample_params_pinned: PinnedBuf::alloc(
-                QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE)
+                row_cap
                     * std::mem::size_of::<SampleTopKpParamsGpu>(),
             )?,
             sample_out_pinned: PinnedBuf::alloc(
-                QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE) * 4,
+                row_cap * 4,
             )?,
             pen_descs_pinned: PinnedBuf::alloc(
-                QWEN4_BATCH_SPEC_MAX_ROWS.max(QWEN4_MAX_BATCH_DECODE)
+                row_cap
                     * std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>(),
             )?,
             pen_ids_pinned: PinnedBuf::alloc(
@@ -194,16 +203,29 @@ impl Qwen4Scratch {
             batch_ple_ptrs_pinned: PinnedBuf::alloc(QWEN4_MAX_BATCH_DECODE * 8)?,
             batch_gdn_ptrs_pinned: PinnedBuf::alloc(64 * QWEN4_MAX_BATCH_DECODE * 2 * 8)?,
             batch_qsa_ptrs_pinned: PinnedBuf::alloc(
-                32 * QWEN4_MAX_BATCH_DECODE * std::mem::size_of::<QsaBatchSlotGpu>(),
+                32 * row_cap * std::mem::size_of::<QsaBatchSlotGpu>(),
             )?,
             batch_lanes: lanes,
         })
     }
 
+    pub(super) fn supports_verify_rows(&self, rows: usize) -> bool {
+        let params = rows * std::mem::size_of::<SampleTopKpParamsGpu>();
+        let desc = rows * std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>();
+        self.qsa_split_buf.bytes() >= rows * QSA_SPLIT_BYTES_PER_ROW
+            && self.d_pos_batch.bytes() >= rows * 4
+            && self.d_pos_pinned.bytes() >= rows * 4
+            && self.tok_ids_pinned.bytes() >= rows * 4
+            && self.sample_params_pinned.bytes() >= params
+            && self.sample_params_dev.bytes() >= params
+            && self.sample_out_pinned.bytes() >= rows * 4
+            && self.pen_descs_pinned.bytes() >= desc
+            && self.pen_descs_dev.bytes() >= desc
+    }
+
     pub(super) fn ensure_batch_lanes(&mut self, needed: usize, n_vocab: usize) -> Result<()> {
         let target = needed.clamp(1, QWEN4_MAX_BATCH_DECODE);
         if target > self.batch_lanes {
-            self.qsa_split_buf = DeviceBuf::alloc(target * 1536 * 1024)?;
             self.batch_logits = DeviceBuf::alloc(target * n_vocab * 4)?;
             self.batch_lanes = target;
         }
@@ -295,7 +317,7 @@ pub(super) struct Qwen4SpecSnapBuf {
     pub(super) verify_argmax: DeviceBuf,
 }
 
-/// Batched DFlash2 scratch: B*K <= 24 target rows; B*(K-1) <= 18 packed snapshots.
+/// Batched DFlash2 scratch: B*K <= 32 target rows; B*(K-1) <= 18 packed snapshots.
 pub(super) struct Qwen4BatchSpecBuf {
     /// `[n_lin, MAX_B * MAX_K, log_row_elems]` F32 (~17.1 MiB at n_lin=30)
     pub(super) gdn_log_all: DeviceBuf,
@@ -336,7 +358,8 @@ impl Qwen4BatchSpecBuf {
             (g.ssm_key_heads + g.ssm_val_heads) * g.ssm_head_dim + 2 * g.ssm_val_heads;
         let conv_dim = (g.ssm_key_heads * 2 + g.ssm_val_heads) * g.ssm_head_dim;
         let conv_step_elems = conv_dim * (g.ssm_conv_kernel - 1);
-        let gdn_log_all = DeviceBuf::alloc(n_lin * QWEN4_BATCH_SPEC_MAX_ROWS * log_row_elems * 4)?;
+        let rows = super::verify_row_capacity(super::qwen4_batch_spec_max_b());
+        let gdn_log_all = DeviceBuf::alloc(n_lin * rows * log_row_elems * 4)?;
         let gdn_conv_snaps_all = DeviceBuf::alloc(
             n_lin * QWEN4_BATCH_SPEC_MAX_SNAPS * conv_step_elems * 4,
         )?;
@@ -346,8 +369,8 @@ impl Qwen4BatchSpecBuf {
         let ple_conv_snaps = DeviceBuf::alloc(
             lanes * (QWEN4_BATCH_SPEC_MAX_K - 1) * g.hc_count * g.n_embd * 9 * 4,
         )?;
-        let verify_logits = DeviceBuf::alloc(QWEN4_BATCH_SPEC_MAX_ROWS * g.n_vocab * 4)?;
-        let verify_argmax = DeviceBuf::alloc(QWEN4_BATCH_SPEC_MAX_ROWS * 4)?;
+        let verify_logits = DeviceBuf::alloc(rows * g.n_vocab * 4)?;
+        let verify_argmax = DeviceBuf::alloc(rows * 4)?;
         let keep_lens_dev = DeviceBuf::alloc(lanes * 4)?;
         let keep_lens_pinned = PinnedBuf::alloc(lanes * 4)?;
         Ok(Self {

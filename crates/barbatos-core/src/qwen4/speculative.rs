@@ -1,6 +1,7 @@
 //! Speculative decoding verification, commit/rollback, prompt-lookup fallback, and batched DFlash2 verify.
 
 use anyhow::{bail, Result};
+use crate::qwen4::graph_probe::{Bank as GraphBank, Shape as GraphShape};
 use barbatos_cuda_sys::{check, ffi, CudaGraphExec};
 use barbatos_loader::ModelPack;
 
@@ -15,7 +16,7 @@ use super::scratch::compute_ple_row_ids;
 use super::slot::{QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, ACTIVE_QWEN4_LOOP_FP};
 use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod};
 use super::{
-    Qwen4Executor, QWEN4_BATCH_SPEC_MAX_B_WIDE, QWEN4_BATCH_SPEC_MAX_K, QWEN4_QSA_MAX_IDX_BLOCKS,
+    Qwen4Executor, QWEN4_BATCH_SPEC_MAX_B_EXTENDED, QWEN4_BATCH_SPEC_MAX_K, QWEN4_QSA_MAX_IDX_BLOCKS,
 };
 
 /// Result of one speculative block-8 draft+verify step on Qwen4Executor.
@@ -488,12 +489,15 @@ impl Qwen4Executor {
                 slot.slot_uid,
                 rows,
             );
+            let shape = GraphShape::new(GraphBank::SlotVerify, 1, rows, capture_df2_taps);
             let mut ran_via_graph = false;
             if let Some(graph) = slot.verify_graphs.get(&gkey) {
                 graph.launch(&self.stream)?;
+                self.graph_probe.hit(shape);
                 slot.graph_replays += 1;
                 ran_via_graph = true;
             } else {
+                self.graph_probe.miss(shape);
                 let min_free = graph_capture_min_free_bytes();
                 let mut can_capture = has_free_vram_bytes(min_free);
                 if !can_capture {
@@ -512,7 +516,9 @@ impl Qwen4Executor {
                     }
                 }
                 if can_capture {
+                    let mut measurement = self.graph_probe.start();
                     self.stream.sync()?;
+                    measurement.synced();
                     CudaGraphExec::begin_capture(&self.stream)?;
                     let cap_res = self.forward_chunk_inner(
                         Qwen4SlotTarget::Single(slot),
@@ -526,10 +532,13 @@ impl Qwen4Executor {
                         overlay,
                         None,
                     );
+                    measurement.recorded();
                     let graph = CudaGraphExec::end_capture(&self.stream);
+                    measurement.instantiated();
                     cap_res?;
                     match graph {
                         Ok(graph) => {
+                            let before_insert = slot.verify_graphs.len().saturating_add(1);
                             evict_one_prefer_pred(
                                 &mut slot.verify_graphs,
                                 QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE,
@@ -537,6 +546,10 @@ impl Qwen4Executor {
                             );
                             graph.launch(&self.stream)?;
                             slot.verify_graphs.insert(gkey, graph);
+                            self.graph_probe.filled(
+                                shape, measurement,
+                                before_insert.saturating_sub(slot.verify_graphs.len()),
+                            );
                             slot.graph_captures += 1;
                             ran_via_graph = true;
                         }
@@ -773,7 +786,7 @@ impl Qwen4Executor {
         let allow_lookup =
             !*DISABLE_LOOKUP.get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_LOOKUP").is_ok());
         // 1. Check prompt-lookup first; batch ALL remaining lanes into ONE DFlash2 `draft_batch` graph launch + 1 sync!
-        let mut shadow = [None; QWEN4_BATCH_SPEC_MAX_B_WIDE];
+        let mut shadow = [None; QWEN4_BATCH_SPEC_MAX_B_EXTENDED];
         let mut drafts_opt: Vec<Option<Vec<u32>>> = vec![None; b_len];
         let mut gpu_indices: Vec<usize> = Vec::with_capacity(b_len);
         for bi in 0..b_len {
@@ -852,6 +865,13 @@ impl Qwen4Executor {
         let t_draft_ms = t_s0.elapsed().as_secs_f64() * 1000.0;
         let t_s1 = std::time::Instant::now();
         let total_rows = b_len * k_steps;
+        // Check the actual storage before forming raw per-row staging slices.
+        if total_rows > self.max_exec_rows
+            || total_rows > super::verify_row_capacity(super::qwen4_batch_spec_max_b())
+            || !self.scratch.supports_verify_rows(total_rows)
+        {
+            bail!("Insufficient verification scratch for B={b_len} K={k_steps}");
+        }
 
         // 2. Stage ALL dynamic per-step inputs async H2D BEFORE CUDA Graph launch!
         let ple_idx = self.ple_layer_idx()?;
@@ -1065,13 +1085,16 @@ impl Qwen4Executor {
         );
         let use_graph =
             barbatos_cuda_sys::backend_caps().supports_graphs && qwen4_graphs_enabled();
+        let shape = GraphShape::new(GraphBank::Verify, b_len, k_steps, true);
         let mut ran_via_graph = false;
         if use_graph {
             if let Some(graph) = self.batch_spec_graphs.get(&graph_key) {
                 graph.launch(&self.stream)?;
+                self.graph_probe.hit(shape);
                 self.batch_graph_replays += 1;
                 ran_via_graph = true;
             } else {
+                self.graph_probe.miss(shape);
                 let min_free = graph_capture_min_free_bytes();
                 let mut can_capture = has_free_vram_bytes(min_free);
                 if !can_capture {
@@ -1089,7 +1112,9 @@ impl Qwen4Executor {
                     }
                 }
                 if can_capture {
+                    let mut measurement = self.graph_probe.start();
                     self.stream.sync()?;
+                    measurement.synced();
                     CudaGraphExec::begin_capture(&self.stream)?;
                     let cap_res = self.forward_chunk_inner(
                         Qwen4SlotTarget::BatchSpec { slots, k_steps },
@@ -1103,18 +1128,25 @@ impl Qwen4Executor {
                         overlay,
                         None,
                     );
+                    measurement.recorded();
                     let exec = CudaGraphExec::end_capture(&self.stream);
+                    measurement.instantiated();
                     cap_res?;
                     match exec {
                         Ok(exec) => {
+                            let before_insert = self.batch_spec_graphs.len().saturating_add(1);
                             evict_one_prefer_pred(
                                 &mut self.batch_spec_graphs,
                                 QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE,
                                 // K=3 or K=2 is a steady-state graph at wide B, not a tail.
-                                |k| k.1 != 1 + super::batch_draft_limit(k.2, super::qwen4_wide_spec_batch_enabled()),
+                                |k| k.1 != 1 + super::batch_draft_limit(k.2, super::qwen4_batch_spec_max_b()),
                             );
                             exec.launch(&self.stream)?;
                             self.batch_spec_graphs.insert(graph_key, exec);
+                            self.graph_probe.filled(
+                                shape, measurement,
+                                before_insert.saturating_sub(self.batch_spec_graphs.len()),
+                            );
                             self.batch_graph_captures += 1;
                             ran_via_graph = true;
                         }

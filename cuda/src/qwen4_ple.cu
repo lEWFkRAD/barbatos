@@ -268,7 +268,7 @@ __global__ void qwen4_ple_dilated_conv_add_batch_kernel(
     st[8] = xn;
 }
 
-// Batched multi-step snapshot-capturing dilated causal conv1d + add for BatchSpec (B*K <= 24, K <= 4).
+// Batched multi-step snapshot-capturing dilated causal conv1d + add for BatchSpec (B*K <= 32, K <= 4).
 // Slot-UID-agnostic via `hist_ptrs[batch]`! Writes intermediate snapshots `0..k_steps-2` into
 // `hist_snaps_all[bi * lane_snap_elems + r * C * 9 + c * 9 .. +9]`.
 // Grid: ((C + 255) / 256, batch), Block: 256.
