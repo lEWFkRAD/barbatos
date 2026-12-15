@@ -4,7 +4,9 @@
 
 #![cfg(not(target_os = "macos"))]
 
-use barbatos_cuda_sys::{check, ffi, BarbatosTopKpParams, CudaGraphExec, CudaStream, DeviceBuf};
+use barbatos_cuda_sys::{
+    check, device_count, ffi, BarbatosTopKpParams, CudaGraphExec, CudaStream, DeviceBuf,
+};
 
 fn f32_as_bytes(s: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) }
@@ -33,6 +35,9 @@ fn f32_to_bf16(v: f32) -> u16 {
 
 #[test]
 fn spec_reject_and_select_sampled_invalid_shape_errors() {
+    if device_count().unwrap_or(0) <= 0 {
+        return;
+    }
     let stream = CudaStream::new().unwrap();
     // Invalid batch / n_drafts / null pointers for barbatos_qdf2_select_sampled_batch.
     let rc1 = unsafe {
@@ -97,6 +102,9 @@ fn spec_reject_and_select_sampled_invalid_shape_errors() {
 
 #[test]
 fn qdf2_select_sampled_greedy_parity_and_graph_replay() {
+    if device_count().unwrap_or(0) <= 0 {
+        return;
+    }
     const BATCH: usize = 2;
     const N_DRAFTS: usize = 4;
     const TOPK: usize = 16;
@@ -324,6 +332,9 @@ fn qdf2_select_sampled_greedy_parity_and_graph_replay() {
 
 #[test]
 fn spec_reject_verify_small_and_split_vocab_and_graph_replay() {
+    if device_count().unwrap_or(0) <= 0 {
+        return;
+    }
     let stream = CudaStream::new().unwrap();
     // Test BOTH small-vocab single-CTA (V=64) AND large split-vocab 64-CTA (V=16384)!
     for &vocab in &[64usize, 16_384usize] {
