@@ -85,9 +85,10 @@ use barbatos_cuda_sys::{
 };
 use barbatos_loader::{DeepSeek41ModelGeometry, IndexMode};
 
+use super::dspark::dspark_v2_enabled;
 use super::engram::SessionStep;
 use super::graphs::{
-    cuda_graphs_enabled_by_env, graph_key_for_batch, graphs_allowed, Dsv41GraphCache,
+    cuda_graphs_enabled_by_env, graph_key_for_batch_opts, graphs_allowed, Dsv41GraphCache,
     Dsv41GraphEntry, Dsv41GraphKey, Dsv41StagedGraphSet,
 };
 use super::scratch::{
@@ -930,6 +931,26 @@ impl<'a> ForwardCore<'a> {
         if scratch.dspark_tap_active {
             if let Some(dslot) = geom.dspark_target_slot(layer) {
                 if dslot < 3 {
+                    if dspark_v2_enabled() {
+                        // Rung-9 V2: one fused kernel writes directly into
+                        // `tap_buf[row*3*h + slot*h]` (single graph-capturable
+                        // launch per target layer).
+                        let out_stride = (3 * h) as i32;
+                        check_rc(
+                            "barbatos_dspark_tap_hc_mean_f32",
+                            unsafe {
+                                ffi::barbatos_dspark_tap_hc_mean_f32(
+                                    f32p(&scratch.streams_a),
+                                    rows as i32,
+                                    h as i32,
+                                    f32m(&mut scratch.dspark_tap_buf),
+                                    out_stride,
+                                    dslot as i32,
+                                    stream_a.raw(),
+                                )
+                            },
+                        )?;
+                    } else {
                     check_rc(
                         "dsv41_hc_pre_f32(dspark_tap)",
                         unsafe {
@@ -961,6 +982,7 @@ impl<'a> ForwardCore<'a> {
                                 )
                             },
                         )?;
+                    }
                     }
                 }
             }
@@ -2356,14 +2378,23 @@ fn forward_inner(
     };
 
     // ---- 2c. Rung-5A CUDA Graph decode path (pure decode, rows <= 16) ----
-    // Skip graph capture when DSpark hidden-state tapping is active so tap-on
-    // steps always populate `dspark_tap_buf` cleanly.
+    // Base skips graph capture when DSpark hidden-state tapping is active.
+    // Rung-9 V2 namespaces the cache by tap mode (and verify shape), so
+    // tap-on DSpark verify batches capture and replay too.
+    let v2_graphs = dspark_v2_enabled();
+    let tap_graph_ok = v2_graphs || !core.scratch.dspark_tap_active;
     if let Some(cache) = graph_cache {
-        if !core.scratch.dspark_tap_active
+        if tap_graph_ok
             && graphs_allowed(cuda_graphs_enabled_by_env(), timing_enabled())
             && !cache.capture_disabled()
         {
-            if let Some(key) = graph_key_for_batch(batch, n_layers, max_layer) {
+            if let Some(key) = graph_key_for_batch_opts(
+                batch,
+                n_layers,
+                max_layer,
+                core.scratch.dspark_tap_active,
+                v2_graphs,
+            ) {
                 let ran = if weights.config.zero_copy_grouped {
                     run_monolithic_graph(&mut core, cache, key, &schedule)?
                 } else {

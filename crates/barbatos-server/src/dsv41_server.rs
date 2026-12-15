@@ -21,7 +21,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use barbatos_core::dsv41::{
     default_max_slots_for_context, fp8_kv_bytes_per_session, parse_prefill_chunk, plan_expert_tier,
-    Dsv41Executor, Dsv41ExecutorConfig, Dsv41KvFormat, Dsv41SamplingParams, Dsv41StopReason,
+    Dsv41Executor, Dsv41ExecutorConfig, Dsv41DsparkTelemetry, Dsv41KvFormat, Dsv41SamplingParams, Dsv41StopReason,
     Dsv41Weights, Dsv41WeightsConfig, ExpertProfile, ExpertQuant, Priority, SlotPool,
     SlotPoolConfig, TierBudget, ZipfParams,
     DSV41_DEFAULT_PREFILL_CHUNK, DSV41_MAX_ROWS, DSV41_MAX_SLOTS,
@@ -425,6 +425,30 @@ pub struct Dsv41TelemetrySnapshot {
     pub dspark_draft_rounds: u64,
     pub dspark_mean_accept: f64,
     pub dspark_auto_off_steps: u64,
+    // ---- Rung-9 additive DSpark telemetry (old fields above unchanged) ----
+    pub dspark_v2: bool,
+    pub dspark_mode: String,
+    pub dspark_gate_enabled: bool,
+    pub dspark_auto_off: bool,
+    pub dspark_accepted_prefix_tokens: u64,
+    pub dspark_drafted_tokens: u64,
+    pub dspark_mean_accepted_prefix: f64,
+    pub dspark_mean_committed_tokens: f64,
+    pub dspark_mean_accept_per_window: f64,
+    pub dspark_pos_accept: [u64; 5],
+    pub dspark_pos_attempt: [u64; 5],
+    pub dspark_rounds_by_k: [u64; 5],
+    pub dspark_rolling_accept0: f64,
+    pub dspark_committed_per_round: f64,
+    pub dspark_guard: bool,
+    pub dspark_last_k: usize,
+    pub dspark_last_batch: usize,
+    pub dspark_window_reset_count: u64,
+    pub dspark_prefill_inject_chunks: u64,
+    pub dspark_recent_committed_64: Vec<f64>,
+    pub dspark_recent_accept_64: Vec<f64>,
+    pub dspark_recent_committed_256: Vec<f64>,
+    pub dspark_recent_accept_256: Vec<f64>,
 }
 
 pub trait Dsv41SessionEngine: Send + Sync {
@@ -432,6 +456,10 @@ pub trait Dsv41SessionEngine: Send + Sync {
     fn max_ctx(&self) -> usize;
     fn tokenizer(&self) -> &DeepSeek41Tokenizer;
     fn telemetry(&self) -> Dsv41TelemetrySnapshot;
+    /// Zero DSpark phase counters (returns false if unsupported).
+    fn reset_dspark_phase(&self) -> bool {
+        false
+    }
     fn submit(&self, req: Dsv41EngineRequest) -> Result<mpsc::UnboundedReceiver<Dsv41EngineEvent>>;
 }
 
@@ -465,7 +493,25 @@ struct LiveSharedCounters {
     dspark_draft_rounds: AtomicU64,
     dspark_mean_accept_bits: AtomicU64,
     dspark_auto_off_steps: AtomicU64,
+    dspark_full: std::sync::Mutex<Dsv41DsparkTelemetry>,
+    dspark_reset_requested: AtomicBool,
     shutdown: AtomicBool,
+}
+
+fn refresh_dspark_counters(counters: &LiveSharedCounters, t: &Dsv41DsparkTelemetry) {
+    counters.dspark_loaded.store(t.loaded, Ordering::Relaxed);
+    counters
+        .dspark_draft_rounds
+        .store(t.draft_rounds, Ordering::Relaxed);
+    counters
+        .dspark_mean_accept_bits
+        .store(t.mean_accept.to_bits(), Ordering::Relaxed);
+    counters
+        .dspark_auto_off_steps
+        .store(t.auto_off_steps, Ordering::Relaxed);
+    if let Ok(mut guard) = counters.dspark_full.lock() {
+        *guard = t.clone();
+    }
 }
 
 /// Live single-owner continuous-batching GPU worker wrapping `Dsv41Executor`.
@@ -562,6 +608,8 @@ impl LiveDsv41Engine {
             dspark_draft_rounds: AtomicU64::new(0),
             dspark_mean_accept_bits: AtomicU64::new(0),
             dspark_auto_off_steps: AtomicU64::new(0),
+            dspark_full: std::sync::Mutex::new(Dsv41DsparkTelemetry::default()),
+            dspark_reset_requested: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         });
 
@@ -603,19 +651,8 @@ impl LiveDsv41Engine {
                         worker_counters
                             .cold_ram_experts
                             .store(cold_ram, Ordering::Relaxed);
-                        let (dspark_loaded, dr, ma, aoff) = executor.dspark_telemetry();
-                        worker_counters
-                            .dspark_loaded
-                            .store(dspark_loaded, Ordering::Relaxed);
-                        worker_counters
-                            .dspark_draft_rounds
-                            .store(dr, Ordering::Relaxed);
-                        worker_counters
-                            .dspark_mean_accept_bits
-                            .store(ma.to_bits(), Ordering::Relaxed);
-                        worker_counters
-                            .dspark_auto_off_steps
-                            .store(aoff, Ordering::Relaxed);
+                        let dspark_full = executor.dspark_telemetry_full();
+                        refresh_dspark_counters(&worker_counters, &dspark_full);
                         let _ = ready_tx.send(Ok((hot_vram, cold_ram)));
                         run_live_dsv41_worker(executor, worker_tok, job_rx, worker_counters);
                     }
@@ -671,6 +708,12 @@ impl Dsv41SessionEngine for LiveDsv41Engine {
     fn telemetry(&self) -> Dsv41TelemetrySnapshot {
         let total_tok = self.counters.total_decode_tokens.load(Ordering::Relaxed);
         let elapsed = self.started_at.elapsed().as_secs_f64().max(0.001);
+        let full = self
+            .counters
+            .dspark_full
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         Dsv41TelemetrySnapshot {
             ok: !self.counters.shutdown.load(Ordering::Relaxed),
             model: self.model_id.clone(),
@@ -693,7 +736,37 @@ impl Dsv41SessionEngine for LiveDsv41Engine {
                 self.counters.dspark_mean_accept_bits.load(Ordering::Relaxed),
             ),
             dspark_auto_off_steps: self.counters.dspark_auto_off_steps.load(Ordering::Relaxed),
+            dspark_v2: full.v2,
+            dspark_mode: full.mode,
+            dspark_gate_enabled: full.gate_enabled,
+            dspark_auto_off: full.auto_off,
+            dspark_accepted_prefix_tokens: full.accepted_prefix_tokens,
+            dspark_drafted_tokens: full.drafted_tokens,
+            dspark_mean_accepted_prefix: full.mean_accepted_prefix,
+            dspark_mean_committed_tokens: full.mean_committed_tokens,
+            dspark_mean_accept_per_window: full.mean_accept_per_window,
+            dspark_pos_accept: full.pos_accept,
+            dspark_pos_attempt: full.pos_attempt,
+            dspark_rounds_by_k: full.rounds_by_k,
+            dspark_rolling_accept0: full.rolling_accept0,
+            dspark_committed_per_round: full.committed_per_round,
+            dspark_guard: full.guard,
+            dspark_last_k: full.last_k,
+            dspark_last_batch: full.last_batch,
+            dspark_window_reset_count: full.window_reset_count,
+            dspark_prefill_inject_chunks: full.prefill_inject_chunks,
+            dspark_recent_committed_64: full.recent_committed_64,
+            dspark_recent_accept_64: full.recent_accept_64,
+            dspark_recent_committed_256: full.recent_committed_256,
+            dspark_recent_accept_256: full.recent_accept_256,
         }
+    }
+
+    fn reset_dspark_phase(&self) -> bool {
+        self.counters
+            .dspark_reset_requested
+            .store(true, Ordering::Relaxed);
+        true
     }
 
     fn submit(&self, req: Dsv41EngineRequest) -> Result<mpsc::UnboundedReceiver<Dsv41EngineEvent>> {
@@ -715,6 +788,12 @@ fn run_live_dsv41_worker(
     let mut pending: Vec<LiveJob> = Vec::new();
 
     while !counters.shutdown.load(Ordering::Relaxed) {
+        // 0. Honor a requested DSpark phase-counter reset from the router.
+        if counters.dspark_reset_requested.swap(false, Ordering::Relaxed) {
+            exec.dspark_reset_phase();
+            let full = exec.dspark_telemetry_full();
+            refresh_dspark_counters(&counters, &full);
+        }
         // 1. Drain newly arrived requests (blocking briefly if idle).
         if active.is_empty() && pending.is_empty() {
             match job_rx.recv_timeout(Duration::from_millis(50)) {
@@ -781,17 +860,8 @@ fn run_live_dsv41_worker(
             counters.prompt_skip_steps.fetch_add(1, Ordering::Relaxed);
         }
         {
-            let (loaded, rounds, mean_accept, auto_off) = exec.dspark_telemetry();
-            counters.dspark_loaded.store(loaded, Ordering::Relaxed);
-            counters
-                .dspark_draft_rounds
-                .store(rounds, Ordering::Relaxed);
-            counters
-                .dspark_mean_accept_bits
-                .store(mean_accept.to_bits(), Ordering::Relaxed);
-            counters
-                .dspark_auto_off_steps
-                .store(auto_off, Ordering::Relaxed);
+            let full = exec.dspark_telemetry_full();
+            refresh_dspark_counters(&counters, &full);
         }
         if let Some(ref pre) = exec.weights.engram_prefetcher {
             let es = pre.engram_stats();
@@ -1163,6 +1233,7 @@ pub fn build_dsv41_router(engine: Arc<dyn Dsv41SessionEngine>) -> Router {
         .route("/health", get(handle_health))
         .route("/v1/models", get(handle_models))
         .route("/v1/telemetry", get(handle_telemetry))
+        .route("/v1/dspark/reset", post(handle_dspark_reset))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .with_state(state)
 }
@@ -1199,6 +1270,11 @@ async fn handle_models(State(state): State<Dsv41RouterState>) -> Json<Value> {
 
 async fn handle_telemetry(State(state): State<Dsv41RouterState>) -> Json<Dsv41TelemetrySnapshot> {
     Json(state.engine.telemetry())
+}
+
+async fn handle_dspark_reset(State(state): State<Dsv41RouterState>) -> Json<Value> {
+    let ok = state.engine.reset_dspark_phase();
+    Json(json!({ "ok": ok }))
 }
 
 async fn handle_chat_completions(
@@ -1656,7 +1732,34 @@ mod tests {
                 dspark_draft_rounds: 0,
                 dspark_mean_accept: 0.0,
                 dspark_auto_off_steps: 0,
+                dspark_v2: false,
+                dspark_mode: "off".to_string(),
+                dspark_gate_enabled: false,
+                dspark_auto_off: false,
+                dspark_accepted_prefix_tokens: 0,
+                dspark_drafted_tokens: 0,
+                dspark_mean_accepted_prefix: 0.0,
+                dspark_mean_committed_tokens: 0.0,
+                dspark_mean_accept_per_window: 0.0,
+                dspark_pos_accept: [0; 5],
+                dspark_pos_attempt: [0; 5],
+                dspark_rounds_by_k: [0; 5],
+                dspark_rolling_accept0: 0.0,
+                dspark_committed_per_round: 0.0,
+                dspark_guard: false,
+                dspark_last_k: 0,
+                dspark_last_batch: 0,
+                dspark_window_reset_count: 0,
+                dspark_prefill_inject_chunks: 0,
+                dspark_recent_committed_64: Vec::new(),
+                dspark_recent_accept_64: Vec::new(),
+                dspark_recent_committed_256: Vec::new(),
+                dspark_recent_accept_256: Vec::new(),
             }
+        }
+
+        fn reset_dspark_phase(&self) -> bool {
+            true
         }
 
         fn submit(

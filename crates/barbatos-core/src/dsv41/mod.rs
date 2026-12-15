@@ -101,16 +101,17 @@ pub use forward::{
 };
 #[allow(unused_imports)]
 pub use graphs::{
-    cuda_graphs_enabled_by_env, graph_key_for_batch, graphs_allowed, parse_cuda_graphs_env,
-    Dsv41GraphCache, Dsv41GraphEntry, Dsv41GraphKey, Dsv41StagedGraphSet,
+    cuda_graphs_enabled_by_env, graph_key_for_batch, graph_key_for_batch_opts, graphs_allowed,
+    parse_cuda_graphs_env, Dsv41GraphCache, Dsv41GraphEntry, Dsv41GraphKey, Dsv41StagedGraphSet,
     DSV41_COMPRESSED_CTX_THRESHOLD, DSV41_CUDA_GRAPHS_ENV, DSV41_GRAPH_MAX_CACHE_ENTRIES,
     DSV41_GRAPH_MAX_ROWS,
 };
 #[allow(unused_imports)]
 pub use executor::{
-    engram_prefix_hash, plan_step_batch, profile_flush_due, record_prefix_snapshot,
-    resolve_engram_prefix, sample_row_chunks, slot_needs_prefill, stop_reason_for,
-    Dsv41BatchRow, Dsv41Executor,
-    Dsv41ExecutorConfig, Dsv41PrefixResolution, Dsv41SamplingParams, Dsv41SlotOutput,
-    Dsv41SlotRuntime, Dsv41SlotSegment, Dsv41StepBatch, Dsv41StepOutput, Dsv41StopReason,
+    dspark_prefill_inject_range, dspark_should_mark_reset, engram_prefix_hash, plan_step_batch,
+    profile_flush_due, record_prefix_snapshot, resolve_engram_prefix, sample_row_chunks,
+    slot_needs_prefill, stop_reason_for, DSparkPrefillInject, Dsv41BatchRow, Dsv41Executor,
+    Dsv41DsparkTelemetry, Dsv41ExecutorConfig, Dsv41PrefixResolution, Dsv41SamplingParams,
+    Dsv41SlotOutput, Dsv41SlotRuntime, Dsv41SlotSegment, Dsv41StepBatch, Dsv41StepOutput,
+    Dsv41StopReason,
 };
