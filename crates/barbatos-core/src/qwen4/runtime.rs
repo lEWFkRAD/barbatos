@@ -477,6 +477,11 @@ impl Qwen4PeerRuntime {
         )
     }
 
+    /// Latched process-wide Qwen4 speculative / wide-kernel flags for status reporting.
+    pub fn spec_flags_snapshot(&self) -> super::SpecFlagsSnapshot {
+        super::SpecFlagsSnapshot::current()
+    }
+
     /// Apply an explicit speculative-method selection (see
     /// `Qwen4Executor::set_spec_method` — hard-fails if the requested
     /// drafter is not attached).
@@ -550,6 +555,24 @@ impl Qwen4PeerRuntime {
     /// Return the maximum loop passes (`1..=3`) supported by Motor B's allocated slot KV/GDN buffers.
     pub fn max_loop_passes(&self) -> usize {
         self.max_passes
+    }
+
+    /// Private diagnostic only. Never block the executor for status polling.
+    /// Absence means disabled or busy, never a valid zero-valued sample.
+    pub fn idle_graph_probe(&self) -> Option<serde_json::Value> {
+        if self.active_turns_count() != 0 {
+            return None;
+        }
+        let exec = self.exec.try_lock()?;
+        let mut rows = exec.graph_probe.snapshot()?;
+        if let Some(df) = exec.dflash2.as_ref() {
+            rows.extend(df.graph_probe.snapshot()?);
+        }
+        drop(exec);
+        if self.active_turns_count() != 0 {
+            return None;
+        }
+        serde_json::to_value(rows).ok()
     }
 
     pub fn graph_stats(&self) -> (u64, u64) {

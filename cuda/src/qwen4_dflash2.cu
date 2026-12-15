@@ -24,13 +24,13 @@ constexpr int kQdfTopK = kTopK;
 constexpr int kQdfTopChunk = kTopChunk;
 constexpr int kQdfBlocksPerRow = kQdfWidth / 32;          // 64
 constexpr int kQdfAttnWarps = 16;
-constexpr int kQdfMaxBatch = 12;
-// Preserve the reduction order at B=5..8 and use it for B=9..12 too.
+constexpr int kQdfMaxBatch = 16;
+// Preserve the reduction order through B=12, extend two splits to B=16.
 // This is the neural sub-batch, not necessarily the full verifier width.
 constexpr int qdf_splits(int b) {
     return b == 1 ? 16 : (b <= 2 ? 8 : (b <= 4 ? 4 : 2));
 }
-constexpr int kQdfMaxSplitSlots = 24;
+constexpr int kQdfMaxSplitSlots = 2 * kQdfMaxBatch;
 static_assert([] {
     for (int b = 1; b <= kQdfMaxBatch; ++b) {
         if (b * qdf_splits(b) > kQdfMaxSplitSlots) return false;
@@ -229,7 +229,7 @@ __global__ void __launch_bounds__(kQdfHeadDim) qdf2_kv_commit_all_layers_batch_k
 }
 
 // ---- 4. Block-8 inputs (row 0 = raw BF16 anchor embed, rows 1..7 = mask_vec) + fused L0 attn_norm + Q8_1 ----
-// Supports both B=1 and batched B=1..12 (`row = b * 8 + t`, `meta[b * 3]`).
+// Supports both B=1 and batched B=1..16 (`row = b * 8 + t`, `meta[b * 3]`).
 __global__ void __launch_bounds__(256) qdf2_block_inputs_norm_q8_kernel(
     const uint16_t* __restrict__ emb,
     const int32_t* __restrict__ meta, // [batch, 3]: [anchor_id, pos0, lo]
