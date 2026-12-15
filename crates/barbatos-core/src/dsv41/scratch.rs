@@ -10,9 +10,11 @@
 //!   `slot_state_kv_ptrs(kv_src_idx)`, `slot_state_score_ptrs(kv_src_idx)`).
 //! - `barbatos_loader::DeepSeek41ModelGeometry` for every model dimension.
 //!
-//! Every buffer is sized for a flat batch of at most [`DSV41_MAX_ROWS`] = 64
-//! rows (tokens) belonging to at most [`DSV41_MAX_SLOTS`] = 32 concurrent
-//! sessions. Rows of one session are contiguous, which is the layout the
+//! Every buffer is sized for a flat batch of at most [`DSV41_MAX_ROWS`] = 256
+//! rows (tokens) belonging to at most [`DSV41_MAX_SLOTS`] = 64 concurrent
+//! sessions; the executor sizes the actual allocation dynamically to
+//! `prefill_chunk_rows.max(max_slots)` (default 128 rows, ~410 MiB; 256 rows
+//! is an opt-in ~820 MiB). Rows of one session are contiguous, which is the layout the
 //! batched Engram prefetcher produces (`(session, token, column)`).
 //!
 //! All allocations happen once in [`Dsv41Scratch::alloc`]; the forward pass and
@@ -25,8 +27,35 @@ use barbatos_loader::DeepSeek41ModelGeometry;
 use super::engram::MAX_BATCH_SESSIONS;
 use super::weights::Dsv41KvPoolGpu;
 
-pub const DSV41_MAX_ROWS: usize = 64;
-pub const DSV41_MAX_SLOTS: usize = 32;
+pub const DSV41_MAX_ROWS: usize = 256;
+pub const DSV41_MAX_SLOTS: usize = 64;
+/// Default prefill chunk / flat-batch row budget (tokens per row chunk).
+pub const DSV41_DEFAULT_PREFILL_CHUNK: usize = 128;
+/// Environment override for the prefill chunk (1..=[`DSV41_MAX_ROWS`]).
+pub const PREFILL_CHUNK_ENV: &str = "BARBATOS_DSV41_PREFILL_CHUNK";
+/// Minimum grouped-MoE pair workspace (covers 256 rows x 6 experts = 1536).
+pub const DSV41_MIN_GROUPED_PAIRS: usize = 2048;
+/// Maximum rows per `barbatos_sample_topkp_f32` call (its split-vocab global
+/// scratch `kSplitMaxRows` in `cuda/src/device.cu` is 32).
+pub const DSV41_SAMPLE_CHUNK_ROWS: usize = 32;
+
+/// Parse `BARBATOS_DSV41_PREFILL_CHUNK` values. Returns `None` for anything
+/// outside `1..=DSV41_MAX_ROWS` (or non-numeric).
+pub fn parse_prefill_chunk(raw: &str) -> Option<usize> {
+    raw.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| (1..=DSV41_MAX_ROWS).contains(&n))
+}
+
+/// Resolve the prefill chunk from `BARBATOS_DSV41_PREFILL_CHUNK`, defaulting
+/// to [`DSV41_DEFAULT_PREFILL_CHUNK`] (128) when unset or invalid.
+pub fn prefill_chunk_from_env() -> usize {
+    std::env::var(PREFILL_CHUNK_ENV)
+        .ok()
+        .and_then(|v| parse_prefill_chunk(&v))
+        .unwrap_or(DSV41_DEFAULT_PREFILL_CHUNK)
+}
 pub const DSV41_HC_MULT: usize = 4;
 pub const DSV41_HC_COEF: usize = 24;
 pub const DSV41_HC_EPS: f32 = 1e-6;
@@ -315,8 +344,8 @@ pub struct Dsv41Scratch {
 }
 
 impl Dsv41Scratch {
-    /// Allocate every buffer once for a flat `max_rows <= 64` batch and
-    /// `max_slots <= 32` sessions.
+    /// Allocate every buffer once for a flat `max_rows <= 256` batch and
+    /// `max_slots <= 64` sessions.
     pub fn alloc(
         geom: &DeepSeek41ModelGeometry,
         kv_pool: &Dsv41KvPoolGpu,
@@ -503,7 +532,10 @@ impl Dsv41Scratch {
             sample_params_pinned: PinnedBuf::alloc(r * sample_size)?,
             sample_out_ids_dev: DeviceBuf::alloc(r * 4)?,
             sample_out_ids_pinned: PinnedBuf::alloc(r * 4)?,
-            grouped_ws: Dsv41GroupedWs::create((r * top_k).max(1024), n_expert)?,
+            grouped_ws: Dsv41GroupedWs::create(
+                (r * top_k).max(DSV41_MIN_GROUPED_PAIRS),
+                n_expert,
+            )?,
         })
     }
 
@@ -537,6 +569,139 @@ impl Dsv41Scratch {
         }
         Ok(())
     }
+}
+
+/// Exact bytes [`Dsv41Scratch::alloc`] requests for `max_rows`, `max_slots`
+/// and `max_ctx` (device + pinned, including grouped-MoE workspace). Mirrors
+/// the allocation list one-for-one so tests can assert the default 128-row
+/// scratch footprint (~410 MiB @128K with 64 slots) and the opt-in 256-row
+/// footprint (~820 MiB) without a GPU.
+pub fn estimated_scratch_bytes(
+    geom: &DeepSeek41ModelGeometry,
+    max_ctx: usize,
+    max_rows: usize,
+    max_slots: usize,
+) -> Result<u64> {
+    if max_rows == 0 || max_rows > DSV41_MAX_ROWS {
+        bail!(
+            "Dsv41Scratch: max_rows {} out of 1..={}",
+            max_rows,
+            DSV41_MAX_ROWS
+        );
+    }
+    if max_slots == 0 || max_slots > DSV41_MAX_SLOTS {
+        bail!(
+            "Dsv41Scratch: max_slots {} out of 1..={}",
+            max_slots,
+            DSV41_MAX_SLOTS
+        );
+    }
+    geom.validate()
+        .map_err(|e| anyhow::anyhow!("Dsv41Scratch: invalid geometry: {e}"))?;
+    let r = max_rows as u64;
+    let s = max_slots as u64;
+    let h = geom.n_embd as u64;
+    let n_ff = geom.n_ff_exp as u64;
+    let n_expert = geom.n_expert as u64;
+    let top_k = geom.n_expert_used as u64;
+    let n_vocab = geom.n_vocab as u64;
+    let n_layers = geom.n_layers as u64;
+    let n_head = geom.n_head as u64;
+    let head_dim = geom.head_dim as u64;
+    let q_lora = geom.q_lora_rank as u64;
+    let o_width = (geom.o_groups * geom.o_lora_rank) as u64;
+    let engram_cols = geom.engram_n_cols() as u64;
+    let (mut xq_bytes, mut hq_bytes, mut h_bytes) = (0u64, 0u64, 0u64);
+    check_rc(
+        "dsv41_scratch_bytes",
+        unsafe {
+            ffi::dsv41_scratch_bytes(
+                r as i32,
+                top_k as i32,
+                h as i32,
+                n_ff as i32,
+                &mut xq_bytes,
+                &mut hq_bytes,
+                &mut h_bytes,
+            )
+        },
+    )?;
+    let hc_ws_floats = unsafe { ffi::dsv41_ops_hc_mixes_workspace_floats(r as i32) } as u64;
+    let sparse_mqa_floats = unsafe {
+        ffi::dsv41_ops_sparse_mqa_workspace_floats(r as i32, DSV41_IDX_TOPK as i32)
+    } as u64;
+    let comp_ws_bytes =
+        unsafe { ffi::dsv41_ops_compress_workspace_bytes(r as i32) } as u64;
+    let score_cap = max_ctx.max(1) as u64 + 1;
+    let block_size = geom.candidate_block_size.max(1) as u64;
+    let n_blk = (score_cap + block_size - 1) / block_size;
+    let idx_scores_bytes =
+        unsafe { ffi::dsv41_ops_indexer_scores_bytes(r as i32, score_cap as i32) } as u64;
+    let q8 = |rows: u64, dim: u64| q8_1_bytes(rows as usize, dim as usize) as u64;
+    let sample_size = std::mem::size_of::<Dsv41SampleParamsGpu>() as u64;
+    let max_pairs = (r * top_k).max(DSV41_MIN_GROUPED_PAIRS as u64);
+
+    // Device + pinned allocations in `alloc`.
+    let dev = r * 4
+        + r * 4
+        + r * 4
+        + s * 4 // metadata
+        + 2 * r * DSV41_HC_MULT as u64 * h * 4
+        + 3 * r * h * 4
+        + q8(r, h)
+        + q8(r, q_lora)
+        + q8(r, n_ff)
+        + 2 * r * q_lora * 4
+        + r * n_head * head_dim * 4
+        + 3 * r * head_dim * 4
+        + r * n_head * head_dim * 4
+        + r * o_width * 4
+        + r * h * 4
+        + r * n_expert * 4
+        + 2 * r * top_k * 4
+        + 3 * r * h * 4
+        + r * n_ff * 4
+        + xq_bytes
+        + hq_bytes
+        + h_bytes
+        + 2 * n_layers * r * top_k * 4
+        + hc_ws_floats * 4
+        + 2 * r * DSV41_HC_COEF as u64 * 4
+        + 3 * r * engram_cols * DSV41_ENGRAM_ROW_BYTES as u64
+        + r * engram_cols * DSV41_ENGRAM_ROW_VALUES as u64 * 4
+        + q8(r, engram_cols * DSV41_ENGRAM_ROW_VALUES as u64)
+        + q8(r, o_width)
+        + r * (geom.hc_mult as u64 + 1) * h * 4
+        + r * 4
+        + comp_ws_bytes
+        + r * DSV41_IDX_HEADS as u64 * DSV41_IDX_DIM as u64 * 4
+        + r * DSV41_IDX_HEADS as u64 * 4
+        + idx_scores_bytes
+        + r * n_blk * 4
+        + r * n_blk
+        + r * DSV41_IDX_TOPK as u64 * 4
+        + r * 4
+        + r * DSV41_CAND_BLOCKS as u64 * 4
+        + r * 4
+        + sparse_mqa_floats * 4
+        + 2 * DSV41_ROPE_STEPS as u64 * 4
+        + r * n_vocab * 4
+        + 2 * r * sample_size
+        + 2 * r * 4
+        // Grouped workspace: unique ids, offsets, sorted pairs (device),
+        // n_unique and cold-read counters.
+        + max_pairs * 4
+        + (2 * n_expert + 1) * 4
+        + 12;
+    // Pinned mirrors: metadata, q_full, route ids, keep, sample params/out.
+    let pinned = 3 * r * 4
+        + s * 4
+        + r * n_head * head_dim * 4
+        + n_layers * r * top_k * 4
+        + r * 4
+        + r * sample_size
+        + r * 4;
+    Ok(dev + pinned)
 }
 
 fn as_f32_bytes(v: &[f32]) -> &[u8] {
@@ -658,4 +823,51 @@ pub fn download_i32_async(
             )
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsv41::forward::test_geometry_1214;
+
+    #[test]
+    fn prefill_chunk_env_parsing() {
+        assert_eq!(parse_prefill_chunk("1"), Some(1));
+        assert_eq!(parse_prefill_chunk("128"), Some(128));
+        assert_eq!(parse_prefill_chunk("256"), Some(256));
+        assert_eq!(parse_prefill_chunk("0"), None);
+        assert_eq!(parse_prefill_chunk("257"), None);
+        assert_eq!(parse_prefill_chunk("-1"), None);
+        assert_eq!(parse_prefill_chunk("x"), None);
+    }
+
+    #[test]
+    fn scratch_bytes_are_dynamic_and_wide_ready() {
+        let geom = test_geometry_1214();
+        const MIB: f64 = 1024.0 * 1024.0;
+        // Default 128-row scratch with 64 slots @ 128K stays ~410 MiB.
+        let b128 = estimated_scratch_bytes(&geom, 131_072, 128, 64).unwrap();
+        assert!(
+            b128 as f64 / MIB > 380.0 && b128 as f64 / MIB < 430.0,
+            "128-row scratch = {:.2} MiB",
+            b128 as f64 / MIB
+        );
+        // Opt-in 256-row scratch fits inside the 1536 MiB reserve.
+        let b256 = estimated_scratch_bytes(&geom, 131_072, 256, 64).unwrap();
+        assert!(
+            b256 as f64 / MIB > 780.0 && b256 as f64 / MIB < 850.0,
+            "256-row scratch = {:.2} MiB",
+            b256 as f64 / MIB
+        );
+        assert!(b256 <= crate::dsv41::weights::DSV41_SCRATCH_RESERVE_BYTES);
+        // Constants cover 64 concurrent slots and 256-row chunks.
+        assert_eq!(DSV41_MAX_SLOTS, 64);
+        assert_eq!(DSV41_MAX_ROWS, 256);
+        assert_eq!(DSV41_DEFAULT_PREFILL_CHUNK, 128);
+        assert_eq!(DSV41_MIN_GROUPED_PAIRS, 2048);
+        assert_eq!(DSV41_SAMPLE_CHUNK_ROWS, 32);
+        // Reject out-of-range sizing.
+        assert!(estimated_scratch_bytes(&geom, 131_072, 257, 64).is_err());
+        assert!(estimated_scratch_bytes(&geom, 131_072, 128, 65).is_err());
+    }
 }

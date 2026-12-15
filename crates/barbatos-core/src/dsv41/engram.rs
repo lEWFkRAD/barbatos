@@ -8,7 +8,7 @@
 //!    commit / rollback / prefix-restore validation. This is the guard against
 //!    the llama.cpp #30944 class of cached-prefix corruption.
 //! 4. A multi-session async `O_DIRECT` (with automatic buffered `pread`
-//!    fallback) row prefetcher supporting batched B = 1..16 sessions, with
+//!    fallback) row prefetcher supporting batched B = 1..64 sessions, with
 //!    dedicated per-layer worker threads so Engram layer 1 (model layer 1)
 //!    overlaps layer 0 and Engram layer 2 (model layer 14) overlaps layers 0..13.
 //!
@@ -39,7 +39,7 @@ pub const ENGRAM_ROW_VALUES: usize = 256;
 /// Bytes in one IQ4_NL Engram row (8 blocks of 18).
 pub const ENGRAM_ROW_BYTES: usize = 144;
 /// Maximum sessions in one batched prefetch step.
-pub const MAX_BATCH_SESSIONS: usize = 16;
+pub const MAX_BATCH_SESSIONS: usize = 64;
 /// Default size of the Layer-1 (Engram slot 0) bounded LRU row cache in MiB.
 pub const DEFAULT_ENGRAM_L1_CACHE_MIB: usize = 512;
 /// Environment variable overriding the Layer-1 Engram LRU row cache size in
@@ -1214,7 +1214,7 @@ impl PrefetchTicket {
 ///
 /// One dedicated worker pool per Engram layer reads rows via `O_DIRECT`
 /// (sector-aligned bounce buffers) or buffered `pread`. Batched steps accept
-/// B = 1..=16 sessions and produce `48 * B` rows across the two Engram layers
+/// B = 1..=64 sessions and produce `48 * B` rows across the two Engram layers
 /// (`24 * B` per layer).
 pub struct EngramPrefetcher {
     params: EngramHashParams,
@@ -1391,7 +1391,7 @@ impl EngramPrefetcher {
             .unwrap_or(0)
     }
 
-    /// Compute row ids for every Engram layer for a batched step of B = 1..=16
+    /// Compute row ids for every Engram layer for a batched step of B = 1..=64
     /// sessions and dispatch async reads to the dedicated per-layer workers.
     pub fn issue_batch(&self, sessions: &[SessionStep]) -> Result<PrefetchTicket, String> {
         if sessions.is_empty() {
@@ -2022,18 +2022,24 @@ mod tests {
 
                 let mut ticket = pf.issue_batch(&steps).unwrap();
                 assert_eq!(ticket.layer_count(), 2);
-                // Decode: 24 columns x 16 sessions = 384 rows per layer, 48*B total.
-                assert_eq!(ticket.row_count(0), Some(24 * 16));
-                assert_eq!(ticket.row_count(1), Some(24 * 16));
+                // Decode: 24 columns x B sessions rows per layer, 48*B total.
+                assert_eq!(ticket.row_count(0), Some(24 * MAX_BATCH_SESSIONS));
+                assert_eq!(ticket.row_count(1), Some(24 * MAX_BATCH_SESSIONS));
 
                 // Collect layer 0 first (model layer 1) while layer 1 still runs.
                 let layer0 = ticket.wait_layer(0).unwrap();
-                assert_eq!(layer0.row_count(), 384);
+                assert_eq!(layer0.row_count(), 24 * MAX_BATCH_SESSIONS);
                 let layer1 = ticket.wait_layer(1).unwrap();
-                assert_eq!(layer1.row_count(), 384);
+                assert_eq!(layer1.row_count(), 24 * MAX_BATCH_SESSIONS);
                 assert!(ticket.wait_layer(0).is_err());
-                assert_eq!(layer0.packed.len(), 384 * 144);
-                assert_eq!(layer1.packed.len(), 384 * 144);
+                assert_eq!(
+                    layer0.packed.len(),
+                    24 * MAX_BATCH_SESSIONS * 144
+                );
+                assert_eq!(
+                    layer1.packed.len(),
+                    24 * MAX_BATCH_SESSIONS * 144
+                );
 
                 let total_rows = layer0.row_count() + layer1.row_count();
                 assert_eq!(total_rows, 48 * MAX_BATCH_SESSIONS);
@@ -2076,20 +2082,21 @@ mod tests {
                 }
 
                 let stats = pf.stats();
-                assert_eq!(stats.rows_requested, 768);
-                assert_eq!(stats.rows_read, 768);
-                assert_eq!(stats.bytes_read, 768 * 144);
+                let want_rows = 48 * MAX_BATCH_SESSIONS as u64;
+                assert_eq!(stats.rows_requested, want_rows);
+                assert_eq!(stats.rows_read, want_rows);
+                assert_eq!(stats.bytes_read, want_rows * 144);
                 assert_eq!(stats.errors, 0);
                 if pf.is_direct() {
-                    assert_eq!(stats.direct_rows, 768);
+                    assert_eq!(stats.direct_rows, want_rows);
                     assert_eq!(stats.buffered_rows, 0);
                     // 144-byte rows need at most 2 sectors per read.
-                    assert!(stats.physical_bytes_read >= 768 * sector as u64);
-                    assert!(stats.physical_bytes_read <= 768 * 2 * sector as u64);
+                    assert!(stats.physical_bytes_read >= want_rows * sector as u64);
+                    assert!(stats.physical_bytes_read <= want_rows * 2 * sector as u64);
                 } else {
-                    assert_eq!(stats.buffered_rows, 768);
+                    assert_eq!(stats.buffered_rows, want_rows);
                     assert_eq!(stats.direct_rows, 0);
-                    assert_eq!(stats.physical_bytes_read, 768 * 144);
+                    assert_eq!(stats.physical_bytes_read, want_rows * 144);
                 }
                 // states still unused after gathering: commit and check next rows match full pass.
                 let mut st0 = states.remove(0);
@@ -2161,7 +2168,7 @@ mod tests {
         let pf = EngramPrefetcher::open(params, cfg).unwrap();
         let st = SlotEngramState::new();
         assert!(pf.issue_batch(&[]).is_err());
-        let too_many: Vec<SessionStep> = (0..17)
+        let too_many: Vec<SessionStep> = (0..(MAX_BATCH_SESSIONS + 1))
             .map(|i| SessionStep::decode(i, 1, &st))
             .collect();
         assert!(pf.issue_batch(&too_many).is_err());

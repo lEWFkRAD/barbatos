@@ -2722,7 +2722,7 @@ struct Dsv41GroupedWorkspace {
 
 namespace {
 
-constexpr int32_t DSV41_TIERED_DEFAULT_CAP_PAIRS = 1024;
+constexpr int32_t DSV41_TIERED_DEFAULT_CAP_PAIRS = 2048;
 constexpr int32_t DSV41_TIERED_GROUP_THRESHOLD = 6;
 
 void free_control_buffers(Dsv41StagingCtx* ctx) {
@@ -3575,7 +3575,7 @@ int32_t dsv41_grouped_ws_create(Dsv41GroupedWorkspace** out_ws, int32_t max_pair
                                 int32_t n_expert) {
     if (!out_ws) return (int)cudaErrorInvalidValue;
     if (n_expert <= 0 || n_expert > DSV41_GROUP_MAX_EXPERTS) return (int)cudaErrorInvalidValue;
-    if (max_pairs <= 0) max_pairs = 1024;
+    if (max_pairs <= 0) max_pairs = 2048;
 
     Dsv41GroupedWorkspace* ws = new Dsv41GroupedWorkspace();
     ws->max_pairs = max_pairs;

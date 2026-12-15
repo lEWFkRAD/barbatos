@@ -14,7 +14,7 @@
 //!   coalescer with staging-wave planning.
 //! - [`weights`]: dense weight upload/conversion (F32, BF16, Q8_0, Q5_K),
 //!   routed-expert tier slabs, and the multi-session FP8 KV pool.
-//! - [`scratch`]: preallocated device/pinned scratch for a flat `rows <= 64`
+//! - [`scratch`]: preallocated device/pinned scratch for a flat `rows <= 256`
 //!   multi-session batch.
 //! - [`forward`]: the complete 40-layer batched forward pass.
 //! - [`executor`]: continuous-batching executor over the slot pool, scratch,
@@ -73,7 +73,9 @@ pub use scratch::{
     DSV41_ENGRAM_F32_BYTES, DSV41_ENGRAM_ROW_BYTES, DSV41_ENGRAM_ROW_VALUES, DSV41_HC_COEF,
     DSV41_HC_EPS, DSV41_HC_MULT, DSV41_IDX_DIM, DSV41_IDX_HEADS, DSV41_IDX_TOPK, DSV41_MAX_ROWS,
     DSV41_MAX_SLOTS, DSV41_Q8_1_BLOCK_BYTES, DSV41_ROPE_DIMS, DSV41_ROPE_STEPS,
-    DSV41_WINDOW_SLOTS,
+    DSV41_WINDOW_SLOTS, DSV41_DEFAULT_PREFILL_CHUNK, DSV41_MIN_GROUPED_PAIRS,
+    DSV41_SAMPLE_CHUNK_ROWS, PREFILL_CHUNK_ENV, parse_prefill_chunk, prefill_chunk_from_env,
+    estimated_scratch_bytes,
 };
 #[allow(unused_imports)]
 pub use forward::{
@@ -92,7 +94,8 @@ pub use graphs::{
 #[allow(unused_imports)]
 pub use executor::{
     engram_prefix_hash, plan_step_batch, profile_flush_due, record_prefix_snapshot,
-    resolve_engram_prefix, slot_needs_prefill, stop_reason_for, Dsv41BatchRow, Dsv41Executor,
+    resolve_engram_prefix, sample_row_chunks, slot_needs_prefill, stop_reason_for,
+    Dsv41BatchRow, Dsv41Executor,
     Dsv41ExecutorConfig, Dsv41PrefixResolution, Dsv41SamplingParams, Dsv41SlotOutput,
     Dsv41SlotRuntime, Dsv41SlotSegment, Dsv41StepBatch, Dsv41StepOutput, Dsv41StopReason,
 };

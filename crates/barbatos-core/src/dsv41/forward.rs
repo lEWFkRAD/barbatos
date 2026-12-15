@@ -1,7 +1,7 @@
 //! Full 40-layer multi-session DeepSeek-V4.1-Flash-1214 forward engine.
 //!
-//! One call executes ONE flat batch of `B = 1..=16` concurrent sessions
-//! (mixed chunked prefill + batched decode) with `rows = 1..=64` tokens.
+//! One call executes ONE flat batch of `B = 1..=64` concurrent sessions
+//! (mixed chunked prefill + batched decode) with `rows = 1..=256` tokens.
 //!
 //! ## Exact `super::weights` contract (Lane 1 `dsv41/weights.rs`)
 //!
@@ -21,7 +21,7 @@
 //! }
 //!
 //! Dsv41KvPoolGpu {
-//!   max_slots: usize,                           // 1..=32
+//!   max_slots: usize,                           // 1..=64
 //!   max_ctx: usize,
 //!   fp8: bool,                                  // true: FP8/FP4 packed rows
 //!   fn slot_swa_ptrs(&self, layer: usize) -> &DeviceBuf;          // u64[max_slots]
