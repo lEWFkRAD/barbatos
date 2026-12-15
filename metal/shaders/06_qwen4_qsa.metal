@@ -14,6 +14,8 @@ struct QsaBatchSlot {
     uint64_t idx_k_blk_cache;
     int32_t max_ctx;
     int32_t _pad;
+    uint64_t k_scl;
+    uint64_t v_scl;
 };
 
 inline void qsa_rope_sincos_exact(

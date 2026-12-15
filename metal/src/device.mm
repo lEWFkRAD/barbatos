@@ -76,6 +76,9 @@ struct MetalGraphExec {
 struct MetalEvent {
     std::mutex mu;
     id<MTLCommandBuffer> cmd = nil;
+    id<MTLEvent> mtl_event = nil;
+    uint64_t signal_val = 0;
+    MetalStream* capture_owner = nullptr;
     double fallback_sec = 0.0;
 };
 
@@ -198,8 +201,10 @@ struct MetalStream {
     size_t h2d_ring_off = 0;
     static constexpr size_t kH2DRingBytes = 2 * 1024 * 1024;
     bool capturing = false;
+    std::atomic<MetalStream*> capture_redirect{nullptr};
     std::vector<RecordedOp> captured_ops;
     std::unordered_set<const void*> h2d_pending_dsts;
+    std::unordered_set<const void*> h2d_pending_bufs;
 
     void end_encoders_locked() {
         if (active_compute != nil) {
@@ -279,6 +284,7 @@ struct MetalStream {
             last_committed = nil;
             h2d_ring_off = 0;
             h2d_pending_dsts.clear();
+            h2d_pending_bufs.clear();
             if (st.enabled) {
                 st.syncs.fetch_add(1, std::memory_order_relaxed);
                 st.wait_wall_ns.fetch_add(static_cast<uint64_t>((monotonic_seconds() - t0) * 1e9), std::memory_order_relaxed);
@@ -291,7 +297,7 @@ struct MetalStream {
         return 0;
     }
 
-    void encode_compute_locked(
+    int32_t encode_compute_locked(
         id<MTLComputePipelineState> pso,
         MTLSize grid_groups,
         MTLSize tg_threads,
@@ -302,11 +308,47 @@ struct MetalStream {
     ) {
         auto& st = MetalStats::instance();
         double t0 = st.enabled ? monotonic_seconds() : 0.0;
+        if (!h2d_pending_bufs.empty()) {
+            auto& rt = MetalRuntime::instance();
+            bool need_sync = false;
+            for (const auto& a : args) {
+                if (a.kind == MetalArg::Kind::PtrArray && a.ptr_src != nullptr && a.ptr_count > 0) {
+                    BufferSlice ps;
+                    if (rt.resolve(a.ptr_src, &ps) &&
+                        h2d_pending_bufs.find((__bridge const void*)ps.buf) != h2d_pending_bufs.end()) {
+                        need_sync = true;
+                        break;
+                    }
+                }
+            }
+            if (need_sync) {
+                int32_t rc = sync_locked();
+                if (rc != 0) return rc;
+            }
+        }
         id<MTLComputeCommandEncoder> enc = ensure_compute_locked();
         [enc setComputePipelineState:pso];
+        size_t dyn_use_res = 0;
         for (const auto& a : args) {
             if (a.kind == MetalArg::Kind::Buffer) {
                 [enc setBuffer:a.buf offset:a.offset atIndex:a.index];
+            } else if (a.kind == MetalArg::Kind::PtrArray) {
+                if (a.ptr_src == nullptr || a.ptr_count <= 0) {
+                    uint64_t zero = 0;
+                    [enc setBytes:&zero length:sizeof(zero) atIndex:a.index];
+                } else {
+                    std::vector<uint64_t> addrs;
+                    std::vector<id<MTLBuffer>> res;
+                    if (!MetalRuntime::instance().resolve_ptr_array(a.ptr_src, a.ptr_count, addrs, res)) {
+                        return -1;
+                    }
+                    [enc setBytes:addrs.data() length:addrs.size() * sizeof(uint64_t) atIndex:a.index];
+                    if (!res.empty()) {
+                        MTLResourceUsage usage = a.ptr_rw ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
+                        [enc useResources:res.data() count:res.size() usage:usage];
+                        dyn_use_res += res.size();
+                    }
+                }
             } else {
                 [enc setBytes:a.bytes.data() length:a.bytes.size() atIndex:a.index];
             }
@@ -323,9 +365,10 @@ struct MetalStream {
         [enc dispatchThreadgroups:grid_groups threadsPerThreadgroup:tg_threads];
         if (st.enabled) {
             st.dispatches.fetch_add(1, std::memory_order_relaxed);
-            st.use_res.fetch_add(extra_ro.size() + extra_rw.size(), std::memory_order_relaxed);
+            st.use_res.fetch_add(extra_ro.size() + extra_rw.size() + dyn_use_res, std::memory_order_relaxed);
             st.encode_wall_ns.fetch_add(static_cast<uint64_t>((monotonic_seconds() - t0) * 1e9), std::memory_order_relaxed);
         }
+        return 0;
     }
 
     void encode_compute_indirect_locked(
@@ -990,6 +1033,11 @@ MetalStream* unwrap_stream(void* stream) {
     return MetalRuntime::instance().default_stream();
 }
 
+static MetalStream* resolve_capture_stream(MetalStream* s) {
+    MetalStream* redir = s->capture_redirect.load(std::memory_order_acquire);
+    return redir ? redir : s;
+}
+
 int32_t dispatch_kernel(
     void* stream,
     const char* kernel_name,
@@ -1004,7 +1052,7 @@ int32_t dispatch_kernel(
     id<MTLComputePipelineState> pso = MetalRuntime::instance().pipeline(kernel_name);
     if (pso == nil) return -1;
 
-    MetalStream* s = unwrap_stream(stream);
+    MetalStream* s = resolve_capture_stream(unwrap_stream(stream));
     std::lock_guard<std::mutex> lk(s->mu);
     if (s->capturing) {
         RecordedOp op;
@@ -1023,7 +1071,8 @@ int32_t dispatch_kernel(
         auto& ms = MetalStats::instance();
         if (ms.per_kernel) {
             s->flush_locked();
-            s->encode_compute_locked(pso, grid_groups, tg_threads, args, extra_read_resources, extra_rw_resources, threadgroup_mem_bytes);
+            int32_t rc = s->encode_compute_locked(pso, grid_groups, tg_threads, args, extra_read_resources, extra_rw_resources, threadgroup_mem_bytes);
+            if (rc != 0) return rc;
             std::string kname(kernel_name);
             s->end_encoders_locked();
             id<MTLCommandBuffer> cb = s->active_cmd;
@@ -1042,7 +1091,8 @@ int32_t dispatch_kernel(
                 s->last_committed = cb;
             }
         } else {
-            s->encode_compute_locked(pso, grid_groups, tg_threads, args, extra_read_resources, extra_rw_resources, threadgroup_mem_bytes);
+            int32_t rc = s->encode_compute_locked(pso, grid_groups, tg_threads, args, extra_read_resources, extra_rw_resources, threadgroup_mem_bytes);
+            if (rc != 0) return rc;
         }
     }
     return 0;
@@ -1063,7 +1113,7 @@ int32_t dispatch_kernel_indirect(
     id<MTLComputePipelineState> pso = MetalRuntime::instance().pipeline(kernel_name);
     if (pso == nil) return -1;
 
-    MetalStream* s = unwrap_stream(stream);
+    MetalStream* s = resolve_capture_stream(unwrap_stream(stream));
     std::lock_guard<std::mutex> lk(s->mu);
     if (s->capturing) {
         RecordedOp op;
@@ -1087,7 +1137,7 @@ int32_t dispatch_kernel_indirect(
 
 int32_t stream_blit_copy(void* stream, const BufferSlice& dst, const BufferSlice& src, size_t bytes) {
     if (bytes == 0) return 0;
-    MetalStream* s = unwrap_stream(stream);
+    MetalStream* s = resolve_capture_stream(unwrap_stream(stream));
     std::lock_guard<std::mutex> lk(s->mu);
     if (s->capturing) {
         RecordedOp op;
@@ -1108,7 +1158,7 @@ int32_t stream_blit_copy(void* stream, const BufferSlice& dst, const BufferSlice
 
 int32_t stream_blit_fill(void* stream, const BufferSlice& dst, uint8_t value, size_t bytes) {
     if (bytes == 0) return 0;
-    MetalStream* s = unwrap_stream(stream);
+    MetalStream* s = resolve_capture_stream(unwrap_stream(stream));
     std::lock_guard<std::mutex> lk(s->mu);
     if (s->capturing) {
         RecordedOp op;
@@ -1138,16 +1188,21 @@ int32_t stream_sync_if_h2d_pending(void* stream, const void* ptr) {
     if (!ptr) return 0;
     MetalStream* s = unwrap_stream(stream);
     std::lock_guard<std::mutex> lk(s->mu);
-    if (s->h2d_pending_dsts.find(ptr) == s->h2d_pending_dsts.end()) {
-        return 0;
+    bool pending = (s->h2d_pending_dsts.find(ptr) != s->h2d_pending_dsts.end());
+    if (!pending && !s->h2d_pending_bufs.empty()) {
+        BufferSlice ps;
+        if (MetalRuntime::instance().resolve(ptr, &ps)) {
+            pending = (s->h2d_pending_bufs.find((__bridge const void*)ps.buf) != s->h2d_pending_bufs.end());
+        }
     }
+    if (!pending) return 0;
     @autoreleasepool {
         return s->sync_locked();
     }
 }
 
 bool is_stream_capturing(void* stream) {
-    MetalStream* s = unwrap_stream(stream);
+    MetalStream* s = resolve_capture_stream(unwrap_stream(stream));
     std::lock_guard<std::mutex> lk(s->mu);
     return s->capturing;
 }
@@ -1282,6 +1337,18 @@ int32_t barbatos_cuda_memcpy_h2d_async(void* dst, const void* src, size_t bytes,
         return set_error(-1, "memcpy_h2d_async: dst %p not tracked", dst);
     }
     if (rt.resolve(src, &src_s)) {
+        MetalStream* s = resolve_capture_stream(unwrap_stream(stream));
+        {
+            std::lock_guard<std::mutex> lk(s->mu);
+            if (!s->capturing && s->active_cmd == nil && s->last_committed == nil) {
+                std::memcpy(dst, src, bytes);
+                return 0;
+            }
+            if (!s->capturing) {
+                s->h2d_pending_dsts.insert(dst);
+                s->h2d_pending_bufs.insert((__bridge const void*)dst_s.buf);
+            }
+        }
         return stream_blit_copy(stream, dst_s, src_s, bytes);
     }
     // Untracked host source: if GPU is already idle just memcpy; otherwise stage small H2D
@@ -1307,6 +1374,7 @@ int32_t barbatos_cuda_memcpy_h2d_async(void* dst, const void* src, size_t bytes,
                     s->h2d_ring_off += aligned;
                     std::memcpy(s->h2d_ring_ptr + off, src, bytes);
                     s->h2d_pending_dsts.insert(dst);
+                    s->h2d_pending_bufs.insert((__bridge const void*)dst_s.buf);
                     s->encode_blit_copy_locked(dst_s.buf, dst_s.offset, s->h2d_ring, off, bytes);
                     return 0;
                 }
@@ -1521,7 +1589,7 @@ int32_t barbatos_graph_end_capture(void* stream, void** out_exec) {
 int32_t barbatos_graph_launch(void* exec, void* stream) {
     if (!exec) return set_error(-1, "graph_launch: null exec");
     auto* g = reinterpret_cast<MetalGraphExec*>(exec);
-    MetalStream* s = unwrap_stream(stream);
+    MetalStream* s = resolve_capture_stream(unwrap_stream(stream));
     std::lock_guard<std::mutex> lk(s->mu);
     if (s->capturing) {
         s->captured_ops.insert(s->captured_ops.end(), g->ops.begin(), g->ops.end());
@@ -1530,7 +1598,8 @@ int32_t barbatos_graph_launch(void* exec, void* stream) {
     @autoreleasepool {
         for (const auto& op : g->ops) {
             if (op.kind == RecordedOp::Kind::Compute) {
-                s->encode_compute_locked(op.pso, op.grid_groups, op.tg_threads, op.args, op.extra_ro, op.extra_rw, op.tg_mem_bytes);
+                int32_t rc = s->encode_compute_locked(op.pso, op.grid_groups, op.tg_threads, op.args, op.extra_ro, op.extra_rw, op.tg_mem_bytes);
+                if (rc != 0) return rc;
             } else if (op.kind == RecordedOp::Kind::ComputeIndirect) {
                 s->encode_compute_indirect_locked(op.pso, op.indirect_buf, op.indirect_off, op.tg_threads, op.args, op.extra_ro, op.extra_rw, op.tg_mem_bytes);
             } else if (op.kind == RecordedOp::Kind::BlitCopy) {
@@ -1555,6 +1624,10 @@ int32_t barbatos_cuda_event_create(void** out_event) {
     return 0;
 }
 
+int32_t barbatos_cuda_event_create_notiming(void** out_event) {
+    return barbatos_cuda_event_create(out_event);
+}
+
 int32_t barbatos_cuda_event_destroy(void* event) {
     if (!event) return 0;
     delete reinterpret_cast<MetalEvent*>(event);
@@ -1564,17 +1637,99 @@ int32_t barbatos_cuda_event_destroy(void* event) {
 int32_t barbatos_cuda_event_record(void* event, void* stream) {
     if (!event) return set_error(-1, "event_record: null event");
     auto* ev = reinterpret_cast<MetalEvent*>(event);
-    MetalStream* s = unwrap_stream(stream);
+    MetalStream* raw_s = unwrap_stream(stream);
+    // If this stream was temporarily redirected into a capturing stream via stream_wait_event,
+    // propagate the capture owner onto `event` and clear the redirect on join!
+    MetalStream* redir = raw_s->capture_redirect.exchange(nullptr, std::memory_order_acq_rel);
+    if (redir != nullptr) {
+        std::lock_guard<std::mutex> elk(ev->mu);
+        ev->capture_owner = redir;
+        ev->cmd = nil;
+        ev->fallback_sec = monotonic_seconds();
+        return 0;
+    }
+
     id<MTLCommandBuffer> cmd = nil;
+    id<MTLEvent> mtl_ev = nil;
+    uint64_t val = 0;
     {
-        std::lock_guard<std::mutex> lk(s->mu);
+        std::lock_guard<std::mutex> lk(raw_s->mu);
+        if (raw_s->capturing) {
+            std::lock_guard<std::mutex> elk(ev->mu);
+            ev->capture_owner = raw_s;
+            ev->cmd = nil;
+            ev->fallback_sec = monotonic_seconds();
+            return 0;
+        }
         @autoreleasepool {
-            cmd = s->flush_locked();
+            {
+                std::lock_guard<std::mutex> elk(ev->mu);
+                if (ev->mtl_event == nil && MetalRuntime::instance().device() != nil) {
+                    ev->mtl_event = [MetalRuntime::instance().device() newEvent];
+                }
+                mtl_ev = ev->mtl_event;
+                val = ++ev->signal_val;
+            }
+            if (mtl_ev != nil) {
+                raw_s->end_encoders_locked();
+                id<MTLCommandBuffer> cb = raw_s->ensure_cmd_locked();
+                [cb encodeSignalEvent:mtl_ev value:val];
+            }
+            cmd = raw_s->flush_locked();
         }
     }
     std::lock_guard<std::mutex> elk(ev->mu);
+    ev->capture_owner = nullptr;
     ev->cmd = cmd;
     ev->fallback_sec = monotonic_seconds();
+    return 0;
+}
+
+int32_t barbatos_cuda_stream_wait_event(void* stream, void* event) {
+    if (!event) return set_error(-1, "stream_wait_event: null event");
+    auto* ev = reinterpret_cast<MetalEvent*>(event);
+    MetalStream* s = unwrap_stream(stream);
+
+    MetalStream* cap_owner = nullptr;
+    id<MTLEvent> mtl_ev = nil;
+    uint64_t val = 0;
+    {
+        std::lock_guard<std::mutex> elk(ev->mu);
+        cap_owner = ev->capture_owner;
+        mtl_ev = ev->mtl_event;
+        val = ev->signal_val;
+        if (cap_owner == s) {
+            ev->capture_owner = nullptr;
+        }
+    }
+    if (cap_owner != nullptr) {
+        if (cap_owner != s) {
+            // Forked side stream joins the capturing stream's op list cleanly.
+            s->capture_redirect.store(cap_owner, std::memory_order_release);
+        }
+        return 0;
+    }
+    if (mtl_ev != nil && val > 0) {
+        std::lock_guard<std::mutex> lk(s->mu);
+        @autoreleasepool {
+            s->end_encoders_locked();
+            id<MTLCommandBuffer> cb = s->ensure_cmd_locked();
+            [cb encodeWaitForEvent:mtl_ev value:val];
+        }
+    }
+    return 0;
+}
+
+int32_t barbatos_cuda_set_l2_persist(void* stream, void* base_ptr, size_t num_bytes, float hit_ratio) {
+    (void)stream;
+    (void)base_ptr;
+    (void)num_bytes;
+    (void)hit_ratio;
+    return 0;
+}
+
+int32_t barbatos_cuda_set_l2_persist_limit(size_t bytes) {
+    (void)bytes;
     return 0;
 }
 

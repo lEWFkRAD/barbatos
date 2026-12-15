@@ -41,10 +41,14 @@ fn parse_mib_env(var: &str, default_mib: u64) -> u64 {
 pub(crate) fn graph_capture_min_free_bytes() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| {
-        parse_mib_env(
-            "BARBATOS_QWEN4_GRAPH_MIN_FREE_MIB",
-            QWEN4_GRAPH_CAPTURE_MIN_FREE_MIB_DEFAULT,
-        )
+        // Metal graph replay lists live in host RAM (0 B GPU VRAM), whereas
+        // CUDA `cudaGraphInstantiate` reserves GPU memory on tight VRAM budgets.
+        let default_mib = if cfg!(target_os = "macos") {
+            0
+        } else {
+            QWEN4_GRAPH_CAPTURE_MIN_FREE_MIB_DEFAULT
+        };
+        parse_mib_env("BARBATOS_QWEN4_GRAPH_MIN_FREE_MIB", default_mib)
     })
 }
 

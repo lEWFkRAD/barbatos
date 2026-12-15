@@ -142,6 +142,28 @@ kernel void qdf2_pack_taps_q8_1_kernel(
     qdf_warp_quantize_q8_1(xi, lane, &out_q8[ulong(r) * ulong(kTotalBlocks) + ulong(b)]);
 }
 
+// Indexed variant for batched multi-lane tap commits: commit_meta[r * 3 + 0] = src_row.
+kernel void qdf2_pack_taps_q8_1_indexed_kernel(
+    device const float* tap [[buffer(0)]],
+    device const int32_t* commit_meta [[buffer(1)]],
+    device SmemQ8_1* out_q8 [[buffer(2)]],
+    constant int32_t& tap_stride_rows [[buffer(3)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    constexpr int32_t kTotalBlocks = kQdfTaps * kQdfBlocksPerRow; // 320
+    int32_t r = int32_t(tgp.x);
+    int32_t b = int32_t(tgp.y) * 8 + int32_t(tid >> 5);
+    if (b >= kTotalBlocks) return;
+    uint lane = tid & 31u;
+    int32_t slot = b / kQdfBlocksPerRow;
+    int32_t sb = b - slot * kQdfBlocksPerRow;
+    ulong tap_stride_floats = ulong(tap_stride_rows) * ulong(kQdfWidth);
+    int32_t src_row = commit_meta[r * 3];
+    float xi = tap[ulong(slot) * tap_stride_floats + ulong(src_row) * ulong(kQdfWidth) + ulong(sb * 32) + lane];
+    qdf_warp_quantize_q8_1(xi, lane, &out_q8[ulong(r) * ulong(kTotalBlocks) + ulong(b)]);
+}
+
 // ---- 3. Commit target context KV to one Qwen4 DFlash2 layer's FP16 ring buffer ----
 kernel void qdf2_kv_commit_kernel(
     device const float* kb [[buffer(0)]],
@@ -185,6 +207,58 @@ kernel void qdf2_kv_commit_kernel(
     v_ring[dst_off] = f32_to_f16(vb[(ulong(r) * ulong(kQdfKvHeads) + ulong(head)) * ulong(kQdfHeadDim) + d]);
 }
 
+// Fused all-layers, multi-lane KV commit: grid = (total_rows, n_layers * kQdfKvHeads), TG = 128.
+kernel void qdf2_kv_commit_all_layers_batch_kernel(
+    device const float* kb [[buffer(0)]],
+    device const float* vb [[buffer(1)]],
+    constant uint64_t* k_norm_ptrs [[buffer(2)]],
+    device const int32_t* commit_meta [[buffer(3)]],
+    constant uint64_t* k_rings_dev [[buffer(4)]],
+    constant uint64_t* v_rings_dev [[buffer(5)]],
+    constant QdfRopeTurns& turns [[buffer(6)]],
+    constant float& eps [[buffer(7)]],
+    constant int32_t& batch [[buffer(8)]],
+    constant int32_t& total_rows [[buffer(9)]],
+    constant int32_t& cap_mask [[buffer(10)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint d [[thread_index_in_threadgroup]]
+) {
+    threadgroup float red[4];
+    threadgroup float y_sh[128];
+    int32_t r = int32_t(tgp.x);
+    int32_t lh = int32_t(tgp.y);
+    int32_t l = lh / kQdfKvHeads;
+    int32_t head = lh - l * kQdfKvHeads;
+    uint lane = d & 31u;
+    uint warp = d >> 5;
+
+    ulong kv_off = ((ulong(l) * ulong(total_rows) + ulong(r)) * ulong(kQdfKvHeads) + ulong(head)) * ulong(kQdfHeadDim) + d;
+    device const float* k_norm = reinterpret_cast<device const float*>(k_norm_ptrs[l]);
+    float x = kb[kv_off];
+    float ws = simd_sum(x * x);
+    if (lane == 0u) red[warp] = ws;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt((red[0] + red[1] + red[2] + red[3]) * (1.0f / float(kQdfHeadDim)) + eps);
+    float y = x * inv * k_norm[d];
+    y_sh[d] = y;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int32_t pair = int32_t(d & 63u);
+    int32_t p = commit_meta[r * 3 + 1];
+    int32_t lane_idx = commit_meta[r * 3 + 2];
+    float sn = 0.0f, cs = 1.0f;
+    qdf_rope_sincos_exact(p, pair, turns, sn, cs);
+    float rot = (d < 64u) ? (y_sh[pair] * cs - y_sh[pair + 64] * sn)
+                          : (y_sh[pair] * sn + y_sh[pair + 64] * cs);
+
+    device uint16_t* k_ring = reinterpret_cast<device uint16_t*>(k_rings_dev[l * batch + lane_idx]);
+    device uint16_t* v_ring = reinterpret_cast<device uint16_t*>(v_rings_dev[l * batch + lane_idx]);
+    ulong cell = ulong(p & cap_mask);
+    ulong dst_off = (cell * ulong(kQdfKvHeads) + ulong(head)) * ulong(kQdfHeadDim) + d;
+    k_ring[dst_off] = f32_to_f16(rot);
+    v_ring[dst_off] = f32_to_f16(vb[kv_off]);
+}
+
 // ---- 4. Block-8 inputs + fused L0 attn_norm + Q8_1 ----
 kernel void qdf2_block_inputs_norm_q8_kernel(
     device const uint16_t* emb [[buffer(0)]],
@@ -204,8 +278,10 @@ kernel void qdf2_block_inputs_norm_q8_kernel(
     device float* xnr = xn_out + ulong(row) * ulong(kQdfWidth);
 
     float xv[8];
-    if (row == 0u) {
-        int32_t anchor = meta[0];
+    uint b = row >> 3;
+    uint t = row & 7u;
+    if (t == 0u) {
+        int32_t anchor = meta[b * 3u];
         if (anchor >= 0) {
             device const uint16_t* e = emb + ulong(anchor) * ulong(kQdfWidth);
             for (int i = 0; i < 8; ++i) {
@@ -349,12 +425,16 @@ kernel void qdf2_block_qk_prep_kernel(
     constant QdfRopeTurns& turns [[buffer(9)]],
     constant float& eps [[buffer(10)]],
     constant int32_t& cap_mask [[buffer(11)]],
+    constant uint64_t* k_rings_dev [[buffer(12)]],
+    constant uint64_t* v_rings_dev [[buffer(13)]],
+    constant uint32_t& use_rings_dev [[buffer(14)]],
     uint2 tgp [[threadgroup_position_in_grid]],
     uint d [[thread_index_in_threadgroup]]
 ) {
     threadgroup float red[4];
     threadgroup float y_sh[128];
     int32_t row = int32_t(tgp.x);
+    int32_t b = row >> 3;
     int32_t t = row & 7;
     int32_t h = int32_t(tgp.y); // 0..17
     uint lane = d & 31u;
@@ -373,7 +453,7 @@ kernel void qdf2_block_qk_prep_kernel(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     int32_t pair = int32_t(d & 63u);
-    int32_t p = meta[1] + t;
+    int32_t p = meta[b * 3 + 1] + t;
     float sn = 0.0f, cs = 1.0f;
     qdf_rope_sincos_exact(p, pair, turns, sn, cs);
     float rot = (d < 64u) ? (y_sh[pair] * cs - y_sh[pair + 64] * sn)
@@ -382,10 +462,12 @@ kernel void qdf2_block_qk_prep_kernel(
         q_rot_out[(ulong(row) * ulong(kQdfHeads) + ulong(head)) * ulong(kQdfHeadDim) + d] = rot;
         return;
     }
+    device uint16_t* kr = (use_rings_dev != 0u) ? reinterpret_cast<device uint16_t*>(k_rings_dev[b]) : k_ring;
+    device uint16_t* vr = (use_rings_dev != 0u) ? reinterpret_cast<device uint16_t*>(v_rings_dev[b]) : v_ring;
     ulong cell = ulong(p & cap_mask);
     ulong dst_off = (cell * ulong(kQdfKvHeads) + ulong(head)) * ulong(kQdfHeadDim) + d;
-    k_ring[dst_off] = f32_to_f16(rot);
-    v_ring[dst_off] = f32_to_f16(vb[(ulong(row) * ulong(kQdfKvHeads) + ulong(head)) * ulong(kQdfHeadDim) + d]);
+    kr[dst_off] = f32_to_f16(rot);
+    vr[dst_off] = f32_to_f16(vb[(ulong(row) * ulong(kQdfKvHeads) + ulong(head)) * ulong(kQdfHeadDim) + d]);
 }
 
 // ---- 8. 16-Warp Split-K Non-Causal Sliding-Window FlashAttention + fused sub-warp Q8_1 ----
@@ -397,7 +479,10 @@ kernel void qdf2_block_attn_q8_kernel(
     device SmemQ8_1* out_q8 [[buffer(4)]],
     constant int32_t& cap_mask [[buffer(5)]],
     constant int32_t& window [[buffer(6)]],
-    uint2 tgp [[threadgroup_position_in_grid]],
+    constant uint64_t* k_rings_dev [[buffer(7)]],
+    constant uint64_t* v_rings_dev [[buffer(8)]],
+    constant uint32_t& use_rings_dev [[buffer(9)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup float sm_m[16];
@@ -405,21 +490,26 @@ kernel void qdf2_block_attn_q8_kernel(
     threadgroup float sm_acc[16][128];
 
     int32_t head = int32_t(tgp.x); // 0..15
-    int32_t row = int32_t(tgp.y);  // 0..7
+    int32_t row_in_blk = int32_t(tgp.y);  // 0..7
+    int32_t b = int32_t(tgp.z);    // 0..batch-1
+    int32_t global_row = b * kQdfBlock + row_in_blk;
     uint warp = tid >> 5;
     uint lane = tid & 31u;
     int32_t kv_head = head >> 3;
 
-    int64_t pos0 = int64_t(meta[1]);
-    int64_t lo = int64_t(meta[2]);
+    int64_t pos0 = int64_t(meta[b * 3 + 1]);
+    int64_t lo = int64_t(meta[b * 3 + 2]);
     bool block_win = (lo > 0 && (pos0 - lo) < int64_t(window) - 1);
-    int64_t raw_lo = pos0 + int64_t(row) - int64_t(window) + 1;
+    int64_t raw_lo = pos0 + int64_t(row_in_blk) - int64_t(window) + 1;
     int64_t k_lo = block_win ? lo : (raw_lo > 0 ? raw_lo : 0);
     int64_t k_hi = pos0 + int64_t(kQdfBlock);
 
+    device const uint16_t* kr = (use_rings_dev != 0u) ? reinterpret_cast<device const uint16_t*>(k_rings_dev[b]) : k_ring;
+    device const uint16_t* vr = (use_rings_dev != 0u) ? reinterpret_cast<device const uint16_t*>(v_rings_dev[b]) : v_ring;
+
     float scale = 0.08838834764831845f; // 1 / sqrt(128)
     float4 qv = *reinterpret_cast<device const float4*>(
-        q_rot + (ulong(row) * ulong(kQdfHeads) + ulong(head)) * ulong(kQdfHeadDim) + ulong(lane * 4u)
+        q_rot + (ulong(global_row) * ulong(kQdfHeads) + ulong(head)) * ulong(kQdfHeadDim) + ulong(lane * 4u)
     ) * scale;
 
     float m = -INFINITY;
@@ -429,8 +519,8 @@ kernel void qdf2_block_attn_q8_kernel(
     for (int64_t pk = k_lo + int64_t(warp); pk < k_hi; pk += int64_t(kQdfAttnWarps)) {
         ulong cell = ulong(pk & int64_t(cap_mask));
         ulong kv_off = (cell * ulong(kQdfKvHeads) + ulong(kv_head)) * ulong(kQdfHeadDim) + ulong(lane * 4u);
-        float4 kv = qdf_load_fp16x4_f32(k_ring + kv_off);
-        float4 vv = qdf_load_fp16x4_f32(v_ring + kv_off);
+        float4 kv = qdf_load_fp16x4_f32(kr + kv_off);
+        float4 vv = qdf_load_fp16x4_f32(vr + kv_off);
 
         float dot = simd_sum(fma(qv.x, kv.x, fma(qv.y, kv.y, fma(qv.z, kv.z, qv.w * kv.w))));
         if (dot <= m) {
@@ -494,7 +584,7 @@ kernel void qdf2_block_attn_q8_kernel(
         int8_t q1 = int8_t(clamp(int32_t(rint(y1 * inv_d)), -127, 127));
         int8_t q2 = int8_t(clamp(int32_t(rint(y2 * inv_d)), -127, 127));
         int8_t q3 = int8_t(clamp(int32_t(rint(y3 * inv_d)), -127, 127));
-        device SmemQ8_1* dst = out_q8 + ulong(row) * ulong(kQdfHeads * 4) + ulong(head * 4) + ulong(lane >> 3);
+        device SmemQ8_1* dst = out_q8 + ulong(global_row) * ulong(kQdfHeads * 4) + ulong(head * 4) + ulong(lane >> 3);
         uint sub = lane & 7u;
         dst->qs[sub * 4u + 0u] = q0;
         dst->qs[sub * 4u + 1u] = q1;
@@ -512,13 +602,17 @@ kernel void qdf2_norm_draft_rows_kernel(
     device SmemQ8_1* hd_q8_out [[buffer(3)]],
     constant float& eps [[buffer(4)]],
     constant uint32_t& has_q8 [[buffer(5)]],
-    uint d_row [[threadgroup_position_in_grid]],
+    constant int32_t& n_drafts [[buffer(6)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup float red[8];
     threadgroup float sh[2048];
-    device const float* xr = x + ulong(1u + d_row) * ulong(kQdfWidth);
-    device float* hr = hd_out + ulong(d_row) * ulong(kQdfWidth);
+    int32_t d_row = int32_t(tgp.x);
+    int32_t b = int32_t(tgp.y);
+    ulong out_row = ulong(b) * ulong(n_drafts) + ulong(d_row);
+    device const float* xr = x + ulong(b * kQdfBlock + 1 + d_row) * ulong(kQdfWidth);
+    device float* hr = hd_out + out_row * ulong(kQdfWidth);
 
     float xv[8];
     float ss = 0.0f;
@@ -537,7 +631,7 @@ kernel void qdf2_norm_draft_rows_kernel(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint warp = tid >> 5;
         uint lane = tid & 31u;
-        device SmemQ8_1* qrow = hd_q8_out + ulong(d_row) * ulong(kQdfBlocksPerRow);
+        device SmemQ8_1* qrow = hd_q8_out + out_row * ulong(kQdfBlocksPerRow);
         for (int32_t blk = int32_t(warp); blk < kQdfBlocksPerRow; blk += 8) {
             qdf_warp_quantize_q8_1(sh[blk * 32 + int32_t(lane)], lane, &qrow[blk]);
         }
@@ -660,6 +754,9 @@ kernel void qdf2_top16_merge_kernel(
     constant int32_t& chunks [[buffer(4)]],
     constant int32_t& n_vocab [[buffer(5)]],
     constant float& cap [[buffer(6)]],
+    device const int32_t* col_map [[buffer(7)]],
+    constant int32_t& n_cols [[buffer(8)]],
+    constant uint32_t& has_col_map [[buffer(9)]],
     uint r [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
@@ -679,7 +776,8 @@ kernel void qdf2_top16_merge_kernel(
         int32_t io = 0x7fffffff;
         if (idx < n_cand) {
             float2 p = src[idx];
-            int32_t id = as_type<int32_t>(p.y);
+            int32_t col = as_type<int32_t>(p.y);
+            int32_t id = (has_col_map != 0u) ? ((col >= 0 && col < n_cols) ? col_map[col] : -1) : col;
             if (id >= 0 && id < n_vocab) {
                 vo = p.x;
                 io = id;
@@ -755,6 +853,7 @@ kernel void qdf2_select_kernel(
     constant int32_t& n_drafts [[buffer(8)]],
     constant float& cap [[buffer(9)]],
     constant uint32_t& has_tail [[buffer(10)]],
+    uint b [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup float pg[256];
@@ -763,18 +862,24 @@ kernel void qdf2_select_kernel(
 
     uint warp = tid >> 5;
     uint lane = tid & 31u;
-    int32_t anchor = meta[0];
+    ulong base_nd = ulong(b) * ulong(n_drafts);
+    device const int32_t* cand_b = cand + base_nd * ulong(2 * kQdfTopK);
+    device const float* tail_b = tail_lse + base_nd * 2ul;
+    device const float* g_b = g + base_nd * ulong(kQdfRank);
+    device int32_t* ids_b = ids_out + base_nd;
+    device float* conf_b = conf_out + base_nd;
+    int32_t anchor = meta[b * 3u];
 
     for (int32_t d = 0; d < n_drafts; ++d) {
         int32_t prev = (d == 0) ? anchor : prev_s;
         if (int32_t(tid) < kQdfRank) {
             pg[tid] = qdf_is_token_id(prev)
-                ? (bf16_to_f32(pred[ulong(prev) * ulong(kQdfRank) + tid]) * g[ulong(d) * ulong(kQdfRank) + tid])
+                ? (bf16_to_f32(pred[ulong(prev) * ulong(kQdfRank) + tid]) * g_b[ulong(d) * ulong(kQdfRank) + tid])
                 : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        int32_t id = cand[d * 2 * kQdfTopK + int32_t(warp)];
+        int32_t id = cand_b[d * 2 * kQdfTopK + int32_t(warp)];
         float dot = 0.0f;
         if (qdf_is_token_id(id)) {
             device const uint4* sp = reinterpret_cast<device const uint4*>(succ + ulong(id) * ulong(kQdfRank));
@@ -791,13 +896,13 @@ kernel void qdf2_select_kernel(
             dot = simd_sum(dot);
         }
         if (lane == 0u) {
-            sc_sh[warp] = as_type<float>(cand[d * 2 * kQdfTopK + kQdfTopK + int32_t(warp)]) + dot;
+            sc_sh[warp] = as_type<float>(cand_b[d * 2 * kQdfTopK + kQdfTopK + int32_t(warp)]) + dot;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (warp == 0u) {
             float bv = (int32_t(lane) < kQdfTopK) ? sc_sh[lane] : -INFINITY;
-            int32_t bi = (int32_t(lane) < kQdfTopK) ? cand[d * 2 * kQdfTopK + int32_t(lane)] : 0x7fffffff;
+            int32_t bi = (int32_t(lane) < kQdfTopK) ? cand_b[d * 2 * kQdfTopK + int32_t(lane)] : 0x7fffffff;
             float my_sc = bv;
             bool my_real = qdf_is_token_id(bi);
             for (ushort o = 8; o > 0; o >>= 1) {
@@ -812,8 +917,8 @@ kernel void qdf2_select_kernel(
             float m_ref = top;
             float tail_term = 0.0f;
             if (has_tail != 0u) {
-                float m_t = tail_lse[2 * d];
-                float l_t = tail_lse[2 * d + 1];
+                float m_t = tail_b[2 * d];
+                float l_t = tail_b[2 * d + 1];
                 if (isfinite(m_t) && l_t > 0.0f) {
                     m_ref = fmax(top, m_t);
                     tail_term = l_t * exp(m_t - m_ref);
@@ -821,8 +926,8 @@ kernel void qdf2_select_kernel(
             }
             float z16 = simd_sum(my_real ? exp(qdf_softcap(my_sc, cap) - m_ref) : 0.0f);
             if (lane == 0u) {
-                ids_out[d] = bi;
-                conf_out[d] = qdf_is_token_id(bi) ? (exp(top - m_ref) / (z16 + tail_term)) : 0.0f;
+                ids_b[d] = bi;
+                conf_b[d] = qdf_is_token_id(bi) ? (exp(top - m_ref) / (z16 + tail_term)) : 0.0f;
                 prev_s = bi;
             }
         }
