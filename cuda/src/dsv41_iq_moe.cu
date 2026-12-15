@@ -1219,204 +1219,284 @@ __device__ __forceinline__ Dsv41Offsets dsv41_offsets(const Dsv41ExpertDesc& d,
 }
 
 // ============================================================================
-// Rung-1 expert-grouped weight reuse: split each IQ vec_dot into a weight-only
-// decode (performed ONCE per 32-value chunk) and a lightweight apply against
-// one block_q8_1 activation vector. A tile of up to 8 pairs sharing an expert
-// therefore decodes its weight block once and reuses the decoded registers for
-// all G token inputs, cutting HBM / PCIe zero-copy traffic by up to 8x.
+// Rung-3 expert-grouped weight reuse + fused gate/up.
+// Split each IQ vec_dot into a weight-only decode (once per 32-value chunk)
+// and an apply against one block_q8_1 activation vector. Gate and Up are fused
+// into a single K-loop that decodes both weight rows and loads each activation
+// block's 8 q8_1 words once, feeding both rows. All five live IQ formats are
+// compile-time specializations and the group width is a compile-time G = 1/2/4/8
+// so accumulators stay in registers with static (fully unrolled) loops.
+// Weight blocks and codebook tables are accessed through __ldg().
 // ============================================================================
+__device__ __forceinline__ int ldg_u8(const uint8_t* p) {
+    return (int)__ldg(p);
+}
+__device__ __forceinline__ uint16_t ldg_u16(const void* p) {
+    return __ldg((const uint16_t*)p);
+}
+__device__ __forceinline__ int ldg_b2(const void* x, const int& i32) {
+    const uint16_t* x16 = (const uint16_t*)x;
+    int v0 = (int)__ldg(&x16[2 * i32 + 0]);
+    int v1 = (int)__ldg(&x16[2 * i32 + 1]);
+    return v0 | (v1 << 16);
+}
+__device__ __forceinline__ int ldg_b4(const void* x, const int& i32) {
+    return __ldg((const int*)x + i32);
+}
+__device__ __forceinline__ float ldg_half_f32(const __half* p) {
+    return __half2float(__ldg(p));
+}
+__device__ __forceinline__ uint2 ldg_u2(const uint64_t* base, int idx) {
+    return __ldg(((const uint2*)base) + idx);
+}
+
 struct DecIQ1S { int g0[4]; int g1[4]; float d1q; float delta; };
 __device__ __forceinline__ DecIQ1S decode_iq1_s(const uint8_t* __restrict__ row,
                                                 int kbx, int iqs) {
     const block_iq1_s* bq1 = (const block_iq1_s*)row + kbx;
-    const int qs_packed = get_int_b2(bq1->qs, iqs);
+    const int qs_packed = ldg_b2(bq1->qs, iqs);
     const uint8_t* qs = (const uint8_t*)&qs_packed;
-    const int qh = bq1->qh[iqs];
+    const int qh = (int)ldg_u16(&bq1->qh[iqs]);
     DecIQ1S d;
 #pragma unroll
     for (int idx = 0; idx < 4; ++idx) {
-        const int grid = iq1s_grid_gpu[qs[idx] | (((qh >> (3 * idx)) & 0x07) << 8)];
+        const int grid = (int)__ldg(&iq1s_grid_gpu[qs[idx] | (((qh >> (3 * idx)) & 0x07) << 8)]);
         d.g0[idx] = (grid >> 0) & 0x0F0F0F0F;
         d.g1[idx] = (grid >> 4) & 0x0F0F0F0F;
     }
-    d.d1q = __half2float(bq1->d) * (float)(((qh >> 11) & 0x0E) + 1);
+    d.d1q = ldg_half_f32(&bq1->d) * (float)(((qh >> 11) & 0x0E) + 1);
     d.delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
     return d;
-}
-__device__ __forceinline__ float apply_iq1_s(const DecIQ1S& d, const block_q8_1* __restrict__ x,
-                                             int iqs) {
-    int sumi = 0, sumy = 0;
-#pragma unroll
-    for (int idx = 0; idx < 4; ++idx) {
-        const int u0 = get_int_b4(x[iqs].qs, 2 * idx + 0);
-        const int u1 = get_int_b4(x[iqs].qs, 2 * idx + 1);
-        sumi = DSV41_DP4A(d.g0[idx], u0, sumi);
-        sumi = DSV41_DP4A(d.g1[idx], u1, sumi);
-        sumy = DSV41_DP4A(u0, 0x01010101, sumy);
-        sumy = DSV41_DP4A(u1, 0x01010101, sumy);
-    }
-    return d.d1q * __low2float(x[iqs].ds) * ((float)sumi + d.delta * (float)sumy);
 }
 
 struct DecIQ1M { int g0[4]; int g1[4]; float delta[4]; float dbase; float sc0; float sc1; };
 __device__ __forceinline__ DecIQ1M decode_iq1_m(const uint8_t* __restrict__ row,
                                                 int kbx, int iqs) {
     const block_iq1_m* bq1 = (const block_iq1_m*)row + kbx;
-    const int qs_packed = get_int_b4(bq1->qs, iqs);
+    const int qs_packed = ldg_b4(bq1->qs, iqs);
     const uint8_t* qsb = (const uint8_t*)&qs_packed;
     DecIQ1M d;
 #pragma unroll
     for (int idx = 0; idx < 4; ++idx) {
-        const int qhl = bq1->qh[2 * iqs + idx / 2] >> (4 * (idx % 2));
-        const int grid = iq1s_grid_gpu[qsb[idx] | ((qhl & 0x07) << 8)];
+        const int qhl = ldg_u8(&bq1->qh[2 * iqs + idx / 2]) >> (4 * (idx % 2));
+        const int grid = (int)__ldg(&iq1s_grid_gpu[qsb[idx] | ((qhl & 0x07) << 8)]);
         d.g0[idx] = (grid >> 0) & 0x0F0F0F0F;
         d.g1[idx] = (grid >> 4) & 0x0F0F0F0F;
         d.delta[idx] = -1.0f + IQ1M_DELTA - (qhl & 0x08) * (2.0f * IQ1M_DELTA / 0x08);
     }
     const uint16_t* sc = (const uint16_t*)bq1->scales;
+    const int s0 = (int)ldg_u16(sc + 0);
+    const int s1 = (int)ldg_u16(sc + 1);
+    const int s2 = (int)ldg_u16(sc + 2);
+    const int s3 = (int)ldg_u16(sc + 3);
     iq1m_scale_t scale;
-    scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+    scale.u16 = (uint16_t)((s0 >> 12) | ((s1 >> 8) & 0x00F0) |
+                           ((s2 >> 4) & 0x0F00) | (s3 & 0xF000));
     d.dbase = __half2float(scale.f16);
-    const int tmp = sc[iqs / 2] >> (6 * (iqs % 2));
+    const int tmp = (int)ldg_u16(sc + (iqs / 2)) >> (6 * (iqs % 2));
     d.sc0 = (float)(2 * ((tmp >> 0) & 0x07) + 1);
     d.sc1 = (float)(2 * ((tmp >> 3) & 0x07) + 1);
     return d;
-}
-__device__ __forceinline__ float apply_iq1_m(const DecIQ1M& d, const block_q8_1* __restrict__ x,
-                                             int iqs) {
-    int sumi[2] = {0, 0};
-    float sumf[2] = {0.0f, 0.0f};
-#pragma unroll
-    for (int idx = 0; idx < 4; ++idx) {
-        const int u0 = get_int_b4(x[iqs].qs, 2 * idx + 0);
-        const int u1 = get_int_b4(x[iqs].qs, 2 * idx + 1);
-        const int grp = idx / 2;
-        sumi[grp] = DSV41_DP4A(d.g0[idx], u0, sumi[grp]);
-        sumi[grp] = DSV41_DP4A(d.g1[idx], u1, sumi[grp]);
-        int sumy = 0;
-        sumy = DSV41_DP4A(u0, 0x01010101, sumy);
-        sumy = DSV41_DP4A(u1, 0x01010101, sumy);
-        sumf[grp] += d.delta[idx] * sumy;
-    }
-    const float dd = d.dbase * __low2float(x[iqs].ds);
-    return dd * (((float)sumi[0] + sumf[0]) * d.sc0 + ((float)sumi[1] + sumf[1]) * d.sc1);
 }
 
 struct DecIQ2XXS { int g0[4]; int g1[4]; int ls; float dbase; };
 __device__ __forceinline__ DecIQ2XXS decode_iq2_xxs(const uint8_t* __restrict__ row,
                                                     int kbx, int iqs) {
     const block_iq2_xxs* bq2 = (const block_iq2_xxs*)row + kbx;
-    const int q2 = get_int_b2(bq2->qs, iqs);
-    const uint32_t aux32 = (uint32_t)get_int_b2(bq2->qs, iqs + 1);
+    const int q2 = ldg_b2(bq2->qs, iqs);
+    const uint32_t aux32 = (uint32_t)ldg_b2(bq2->qs, iqs + 1);
     DecIQ2XXS d;
 #pragma unroll
     for (int idx = 0; idx < 4; ++idx) {
-        const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[packed_byte((uint32_t)q2, idx)];
+        const uint2 grid_pos = ldg_u2(iq2xxs_grid, (int)packed_byte((uint32_t)q2, idx));
         const uint32_t signs = unpack_ksigns((uint8_t)(aux32 >> (7 * idx)));
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-        d.g0[idx] = __vsub4(grid_pos.x ^ signs0, signs0);
+        d.g0[idx] = __vsub4((int)grid_pos.x ^ signs0, signs0);
         const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-        d.g1[idx] = __vsub4(grid_pos.y ^ signs1, signs1);
+        d.g1[idx] = __vsub4((int)grid_pos.y ^ signs1, signs1);
     }
     d.ls = (int)(aux32 >> 27) | 1;
-    d.dbase = __half2float(bq2->d);
+    d.dbase = ldg_half_f32(&bq2->d);
     return d;
-}
-__device__ __forceinline__ float apply_iq2_xxs(const DecIQ2XXS& d,
-                                               const block_q8_1* __restrict__ x, int iqs) {
-    int sumi = 0;
-#pragma unroll
-    for (int idx = 0; idx < 4; ++idx) {
-        const int u0 = get_int_b4(x[iqs / 2].qs, 2 * idx + 0);
-        const int u1 = get_int_b4(x[iqs / 2].qs, 2 * idx + 1);
-        sumi = DSV41_DP4A(d.g0[idx], u0, sumi);
-        sumi = DSV41_DP4A(d.g1[idx], u1, sumi);
-    }
-    sumi = sumi * d.ls / 8;
-    return d.dbase * __low2float(x[iqs / 2].ds) * sumi;
 }
 
 struct DecIQ2XS { int g0[4]; int g1[4]; int ls0; int ls1; float dbase; };
 __device__ __forceinline__ DecIQ2XS decode_iq2_xs(const uint8_t* __restrict__ row,
                                                   int kbx, int iqs) {
     const block_iq2_xs* bq2 = (const block_iq2_xs*)row + kbx;
-    const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
+    const int2 q2_packed = make_int2(ldg_b2(bq2->qs, iqs + 0), ldg_b2(bq2->qs, iqs + 1));
     const uint16_t* q2 = (const uint16_t*)&q2_packed;
     DecIQ2XS d;
-    d.ls0 = bq2->scales[iqs / 2] & 0x0F;
-    d.ls1 = bq2->scales[iqs / 2] >> 4;
+    const int sc = ldg_u8(&bq2->scales[iqs / 2]);
+    d.ls0 = sc & 0x0F;
+    d.ls1 = sc >> 4;
 #pragma unroll
     for (int idx = 0; idx < 4; ++idx) {
-        const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[idx] & 0x1FF];
+        const uint2 grid_pos = ldg_u2(iq2xs_grid, (int)(q2[idx] & 0x1FF));
         const uint32_t signs = unpack_ksigns((uint8_t)(q2[idx] >> 9));
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-        d.g0[idx] = __vsub4(grid_pos.x ^ signs0, signs0);
+        d.g0[idx] = __vsub4((int)grid_pos.x ^ signs0, signs0);
         const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-        d.g1[idx] = __vsub4(grid_pos.y ^ signs1, signs1);
+        d.g1[idx] = __vsub4((int)grid_pos.y ^ signs1, signs1);
     }
-    d.dbase = __half2float(bq2->d);
+    d.dbase = ldg_half_f32(&bq2->d);
     return d;
-}
-__device__ __forceinline__ float apply_iq2_xs(const DecIQ2XS& d, const block_q8_1* __restrict__ x,
-                                              int iqs) {
-    int sumi0 = 0, sumi1 = 0;
-#pragma unroll
-    for (int idx = 0; idx < 4; ++idx) {
-        const int u0 = get_int_b4(x[iqs / 2].qs, 2 * idx + 0);
-        const int u1 = get_int_b4(x[iqs / 2].qs, 2 * idx + 1);
-        if (idx < 2) {
-            sumi0 = DSV41_DP4A(d.g0[idx], u0, sumi0);
-            sumi0 = DSV41_DP4A(d.g1[idx], u1, sumi0);
-        } else {
-            sumi1 = DSV41_DP4A(d.g0[idx], u0, sumi1);
-            sumi1 = DSV41_DP4A(d.g1[idx], u1, sumi1);
-        }
-    }
-    const int sumi = (sumi0 * d.ls0 + sumi1 * d.ls1 + (sumi0 + sumi1) / 2) / 4;
-    return d.dbase * __low2float(x[iqs / 2].ds) * sumi;
 }
 
 struct DecIQ2S { int g0[4]; int g1[4]; int ls0; int ls1; float dbase; };
 __device__ __forceinline__ DecIQ2S decode_iq2_s(const uint8_t* __restrict__ row,
                                                 int kbx, int iqs) {
     const block_iq2_s* bq2 = (const block_iq2_s*)row + kbx;
-    const int qs_packed = get_int_b2(bq2->qs, iqs / 2);
-    const int qh = bq2->qh[iqs / 2];
-    const int signs_packed_32 = get_int_b2(bq2->qs, QK_K / 32 + iqs / 2);
+    const int qs_packed = ldg_b2(bq2->qs, iqs / 2);
+    const int qh = ldg_u8(&bq2->qh[iqs / 2]);
+    const int signs_packed_32 = ldg_b2(bq2->qs, QK_K / 32 + iqs / 2);
     DecIQ2S d;
-    d.ls0 = bq2->scales[iqs / 2] & 0x0F;
-    d.ls1 = bq2->scales[iqs / 2] >> 4;
+    const int sc = ldg_u8(&bq2->scales[iqs / 2]);
+    d.ls0 = sc & 0x0F;
+    d.ls1 = sc >> 4;
 #pragma unroll
     for (int idx = 0; idx < 4; ++idx) {
         const int l0 = 2 * idx;
-        const int* grid_pos = (const int*)(iq2s_grid + (packed_byte((uint32_t)qs_packed, idx) |
-                                                        ((qh << (8 - l0)) & 0x300)));
+        const int gidx = (int)(packed_byte((uint32_t)qs_packed, idx) |
+                               ((qh << (8 - l0)) & 0x300));
+        const uint2 grid_pos = ldg_u2(iq2s_grid, gidx);
         const uint32_t sgn = packed_byte((uint32_t)signs_packed_32, idx);
         const int signs0 = __vcmpne4(((sgn & 0x03) << 7) | ((sgn & 0x0C) << 21), 0x00000000);
         const int signs1 = __vcmpne4(((sgn & 0x30) << 3) | ((sgn & 0xC0) << 17), 0x00000000);
-        d.g0[idx] = __vsub4(grid_pos[0] ^ signs0, signs0);
-        d.g1[idx] = __vsub4(grid_pos[1] ^ signs1, signs1);
+        d.g0[idx] = __vsub4((int)grid_pos.x ^ signs0, signs0);
+        d.g1[idx] = __vsub4((int)grid_pos.y ^ signs1, signs1);
     }
-    d.dbase = __half2float(bq2->d);
+    d.dbase = ldg_half_f32(&bq2->d);
     return d;
 }
-__device__ __forceinline__ float apply_iq2_s(const DecIQ2S& d, const block_q8_1* __restrict__ x,
+
+// Preloaded q8_1 block words (the four 8-byte halves shared by every live IQ format).
+__device__ __forceinline__ void load_q8_words(const block_q8_1* __restrict__ xb,
+                                              int (&w0)[4], int (&w1)[4], float& ds) {
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        w0[idx] = get_int_b4(xb->qs, 2 * idx + 0);
+        w1[idx] = get_int_b4(xb->qs, 2 * idx + 1);
+    }
+    ds = __low2float(xb->ds);
+}
+
+__device__ __forceinline__ float apply_iq1_s_pre(const DecIQ1S& d, const int (&w0)[4],
+                                                 const int (&w1)[4], float ds) {
+    int sumi = 0, sumy = 0;
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        sumi = DSV41_DP4A(d.g0[idx], w0[idx], sumi);
+        sumi = DSV41_DP4A(d.g1[idx], w1[idx], sumi);
+        sumy = DSV41_DP4A(w0[idx], 0x01010101, sumy);
+        sumy = DSV41_DP4A(w1[idx], 0x01010101, sumy);
+    }
+    return d.d1q * ds * ((float)sumi + d.delta * (float)sumy);
+}
+
+__device__ __forceinline__ float apply_iq1_s(const DecIQ1S& d, const block_q8_1* __restrict__ x,
                                              int iqs) {
+    int w0[4], w1[4];
+    float ds;
+    load_q8_words(x + iqs, w0, w1, ds);
+    return apply_iq1_s_pre(d, w0, w1, ds);
+}
+
+__device__ __forceinline__ float apply_iq1_m_pre(const DecIQ1M& d, const int (&w0)[4],
+                                                 const int (&w1)[4], float ds) {
+    int sumi[2] = {0, 0};
+    float sumf[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        const int grp = idx / 2;
+        sumi[grp] = DSV41_DP4A(d.g0[idx], w0[idx], sumi[grp]);
+        sumi[grp] = DSV41_DP4A(d.g1[idx], w1[idx], sumi[grp]);
+        int sumy = 0;
+        sumy = DSV41_DP4A(w0[idx], 0x01010101, sumy);
+        sumy = DSV41_DP4A(w1[idx], 0x01010101, sumy);
+        sumf[grp] += d.delta[idx] * sumy;
+    }
+    const float dd = d.dbase * ds;
+    return dd * (((float)sumi[0] + sumf[0]) * d.sc0 +
+                 ((float)sumi[1] + sumf[1]) * d.sc1);
+}
+
+__device__ __forceinline__ float apply_iq1_m(const DecIQ1M& d, const block_q8_1* __restrict__ x,
+                                             int iqs) {
+    int w0[4], w1[4];
+    float ds;
+    load_q8_words(x + iqs, w0, w1, ds);
+    return apply_iq1_m_pre(d, w0, w1, ds);
+}
+
+__device__ __forceinline__ float apply_iq2_xxs_pre(const DecIQ2XXS& d, const int (&w0)[4],
+                                                   const int (&w1)[4], float ds) {
+    int sumi = 0;
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        sumi = DSV41_DP4A(d.g0[idx], w0[idx], sumi);
+        sumi = DSV41_DP4A(d.g1[idx], w1[idx], sumi);
+    }
+    sumi = sumi * d.ls / 8;
+    return d.dbase * ds * sumi;
+}
+
+__device__ __forceinline__ float apply_iq2_xxs(const DecIQ2XXS& d,
+                                               const block_q8_1* __restrict__ x, int iqs) {
+    int w0[4], w1[4];
+    float ds;
+    load_q8_words(x + iqs / 2, w0, w1, ds);
+    return apply_iq2_xxs_pre(d, w0, w1, ds);
+}
+
+__device__ __forceinline__ float apply_iq2_xs_pre(const DecIQ2XS& d, const int (&w0)[4],
+                                                  const int (&w1)[4], float ds) {
     int sumi0 = 0, sumi1 = 0;
 #pragma unroll
     for (int idx = 0; idx < 4; ++idx) {
-        const int u0 = get_int_b4(x[iqs / 2].qs, 2 * idx + 0);
-        const int u1 = get_int_b4(x[iqs / 2].qs, 2 * idx + 1);
         if (idx < 2) {
-            sumi0 = DSV41_DP4A(d.g0[idx], u0, sumi0);
-            sumi0 = DSV41_DP4A(d.g1[idx], u1, sumi0);
+            sumi0 = DSV41_DP4A(d.g0[idx], w0[idx], sumi0);
+            sumi0 = DSV41_DP4A(d.g1[idx], w1[idx], sumi0);
         } else {
-            sumi1 = DSV41_DP4A(d.g0[idx], u0, sumi1);
-            sumi1 = DSV41_DP4A(d.g1[idx], u1, sumi1);
+            sumi1 = DSV41_DP4A(d.g0[idx], w0[idx], sumi1);
+            sumi1 = DSV41_DP4A(d.g1[idx], w1[idx], sumi1);
         }
     }
     const int sumi = (sumi0 * d.ls0 + sumi1 * d.ls1 + (sumi0 + sumi1) / 2) / 4;
-    return d.dbase * __low2float(x[iqs / 2].ds) * sumi;
+    return d.dbase * ds * sumi;
+}
+
+__device__ __forceinline__ float apply_iq2_xs(const DecIQ2XS& d, const block_q8_1* __restrict__ x,
+                                              int iqs) {
+    int w0[4], w1[4];
+    float ds;
+    load_q8_words(x + iqs / 2, w0, w1, ds);
+    return apply_iq2_xs_pre(d, w0, w1, ds);
+}
+
+__device__ __forceinline__ float apply_iq2_s_pre(const DecIQ2S& d, const int (&w0)[4],
+                                                 const int (&w1)[4], float ds) {
+    int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+    for (int idx = 0; idx < 4; ++idx) {
+        if (idx < 2) {
+            sumi0 = DSV41_DP4A(d.g0[idx], w0[idx], sumi0);
+            sumi0 = DSV41_DP4A(d.g1[idx], w1[idx], sumi0);
+        } else {
+            sumi1 = DSV41_DP4A(d.g0[idx], w0[idx], sumi1);
+            sumi1 = DSV41_DP4A(d.g1[idx], w1[idx], sumi1);
+        }
+    }
+    const int sumi = (sumi0 * d.ls0 + sumi1 * d.ls1 + (sumi0 + sumi1) / 2) / 4;
+    return d.dbase * ds * sumi;
+}
+
+__device__ __forceinline__ float apply_iq2_s(const DecIQ2S& d, const block_q8_1* __restrict__ x,
+                                             int iqs) {
+    int w0[4], w1[4];
+    float ds;
+    load_q8_words(x + iqs / 2, w0, w1, ds);
+    return apply_iq2_s_pre(d, w0, w1, ds);
 }
 
 template <int TY> struct QTG;
@@ -1427,6 +1507,9 @@ template <> struct QTG<19> {
     __device__ static float apply(const Dec& d, const block_q8_1* x, int i) {
         return apply_iq1_s(d, x, i);
     }
+    __device__ static float apply_pre(const Dec& d, const int (&w0)[4], const int (&w1)[4], float ds) {
+        return apply_iq1_s_pre(d, w0, w1, ds);
+    }
 };
 template <> struct QTG<29> {
     static constexpr int ipb = 8, step = 1;
@@ -1434,6 +1517,9 @@ template <> struct QTG<29> {
     __device__ static Dec decode(const uint8_t* r, int k, int i) { return decode_iq1_m(r, k, i); }
     __device__ static float apply(const Dec& d, const block_q8_1* x, int i) {
         return apply_iq1_m(d, x, i);
+    }
+    __device__ static float apply_pre(const Dec& d, const int (&w0)[4], const int (&w1)[4], float ds) {
+        return apply_iq1_m_pre(d, w0, w1, ds);
     }
 };
 template <> struct QTG<16> {
@@ -1443,6 +1529,9 @@ template <> struct QTG<16> {
     __device__ static float apply(const Dec& d, const block_q8_1* x, int i) {
         return apply_iq2_xxs(d, x, i);
     }
+    __device__ static float apply_pre(const Dec& d, const int (&w0)[4], const int (&w1)[4], float ds) {
+        return apply_iq2_xxs_pre(d, w0, w1, ds);
+    }
 };
 template <> struct QTG<17> {
     static constexpr int ipb = 8, step = 2;
@@ -1450,6 +1539,9 @@ template <> struct QTG<17> {
     __device__ static Dec decode(const uint8_t* r, int k, int i) { return decode_iq2_xs(r, k, i); }
     __device__ static float apply(const Dec& d, const block_q8_1* x, int i) {
         return apply_iq2_xs(d, x, i);
+    }
+    __device__ static float apply_pre(const Dec& d, const int (&w0)[4], const int (&w1)[4], float ds) {
+        return apply_iq2_xs_pre(d, w0, w1, ds);
     }
 };
 template <> struct QTG<22> {
@@ -1459,31 +1551,181 @@ template <> struct QTG<22> {
     __device__ static float apply(const Dec& d, const block_q8_1* x, int i) {
         return apply_iq2_s(d, x, i);
     }
+    __device__ static float apply_pre(const Dec& d, const int (&w0)[4], const int (&w1)[4], float ds) {
+        return apply_iq2_s_pre(d, w0, w1, ds);
+    }
 };
 
-// Weight rows shared across G <= 8 activation vectors sharing one expert.
+// Single live-format row dot over one activation: compile-time format, no runtime switch.
 template <int TY>
-__device__ __forceinline__ void row_dot_grouped_t(const uint8_t* __restrict__ row,
-                                                  const block_q8_1* const* xs, int G,
-                                                  float* __restrict__ out, int nb, int lane) {
+__device__ __forceinline__ float row_dot_iq_t(const uint8_t* __restrict__ row,
+                                              const block_q8_1* __restrict__ x,
+                                              int nb, int lane) {
     using F = QTG<TY>;
-    float s[8];
-#pragma unroll
-    for (int g = 0; g < 8; ++g) s[g] = 0.0f;
-    const int total = nb * F::ipb;
+    static_assert(F::ipb == 8, "live IQ traits are 8 calls per superblock");
+    float s = 0.0f;
+    const int total = nb * 8;
     for (int k = lane; k < total; k += 32) {
-        const int kbx = k / F::ipb;
-        const int iqs = F::step * (k % F::ipb);
+        const int kbx = k >> 3;
+        const int sub = k & 7;
+        const int iqs = F::step * sub;
         const auto dec = F::decode(row, kbx, iqs);
-        const long long xoff = (long long)kbx * (QK_K / 32);
+        const block_q8_1* xb = x + kbx * (QK_K / 32) + sub;
+        int w0[4], w1[4];
+        float ds;
+        load_q8_words(xb, w0, w1, ds);
+        s += F::apply_pre(dec, w0, w1, ds);
+    }
+    return dsv41_warp_sum(s);
+}
+
+// Fused gate+up row dot: one K-loop decodes both rows and reads each q8_1 block once.
+template <int TG, int TU>
+__device__ __forceinline__ void row_dot_pair_t(const uint8_t* __restrict__ grow,
+                                               const uint8_t* __restrict__ urow,
+                                               const block_q8_1* __restrict__ x,
+                                               int nb, int lane, float& g, float& u) {
+    using FG = QTG<TG>;
+    using FU = QTG<TU>;
+    static_assert(FG::ipb == 8 && FU::ipb == 8, "live IQ traits are 8 calls per superblock");
+    float sg = 0.0f, su = 0.0f;
+    const int total = nb * 8;
+    for (int k = lane; k < total; k += 32) {
+        const int kbx = k >> 3;
+        const int sub = k & 7;
+        const auto dg = FG::decode(grow, kbx, FG::step * sub);
+        const auto du = FU::decode(urow, kbx, FU::step * sub);
+        const block_q8_1* xb = x + kbx * (QK_K / 32) + sub;
+        int w0[4], w1[4];
+        float ds;
+        load_q8_words(xb, w0, w1, ds);
+        sg += FG::apply_pre(dg, w0, w1, ds);
+        su += FU::apply_pre(du, w0, w1, ds);
+    }
+    g = dsv41_warp_sum(sg);
+    u = dsv41_warp_sum(su);
+}
+
+// Grouped (up to G pairs sharing one expert), compile-time format and G.
+template <int TY, int G, bool EXACT>
+__device__ __forceinline__ void row_dot_grouped_g_t(const uint8_t* __restrict__ row,
+                                                    const block_q8_1* __restrict__ xq,
+                                                    const int (&xbase)[G], int n, int nb,
+                                                    int lane, float (&out)[G]) {
+    using F = QTG<TY>;
+    static_assert(F::ipb == 8, "live IQ traits are 8 calls per superblock");
+    float s[G];
 #pragma unroll
-        for (int g = 0; g < 8; ++g) {
-            if (g < G) s[g] += F::apply(dec, xs[g] + xoff, iqs);
+    for (int g = 0; g < G; ++g) s[g] = 0.0f;
+    const int total = nb * 8;
+    for (int k = lane; k < total; k += 32) {
+        const int kbx = k >> 3;
+        const int sub = k & 7;
+        const int iqs = F::step * sub;
+        const auto dec = F::decode(row, kbx, iqs);
+        const int xblk = kbx * (QK_K / 32) + sub;
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            if (EXACT || g < n) {
+                const block_q8_1* xb = xq + xbase[g] + xblk;
+                int w0[4], w1[4];
+                float ds;
+                load_q8_words(xb, w0, w1, ds);
+                s[g] += F::apply_pre(dec, w0, w1, ds);
+            }
         }
     }
 #pragma unroll
-    for (int g = 0; g < 8; ++g) {
-        if (g < G) out[g] = dsv41_warp_sum(s[g]);
+    for (int g = 0; g < G; ++g) {
+        if (EXACT || g < n) out[g] = dsv41_warp_sum(s[g]);
+    }
+}
+
+// Grouped fused gate+up pair: decodes gate and up once and loads each activation block once.
+template <int TG, int TU, int G, bool EXACT>
+__device__ __forceinline__ void row_dot_pair_grouped_t(const uint8_t* __restrict__ grow,
+                                                       const uint8_t* __restrict__ urow,
+                                                       const block_q8_1* __restrict__ xq,
+                                                       const int (&xbase)[G], int n, int nb,
+                                                       int lane, float (&og)[G],
+                                                       float (&ou)[G]) {
+    using FG = QTG<TG>;
+    using FU = QTG<TU>;
+    static_assert(FG::ipb == 8 && FU::ipb == 8, "live IQ traits are 8 calls per superblock");
+    float sg[G], su[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) { sg[g] = 0.0f; su[g] = 0.0f; }
+    const int total = nb * 8;
+    for (int k = lane; k < total; k += 32) {
+        const int kbx = k >> 3;
+        const int sub = k & 7;
+        const auto dg = FG::decode(grow, kbx, FG::step * sub);
+        const auto du = FU::decode(urow, kbx, FU::step * sub);
+        const int xblk = kbx * (QK_K / 32) + sub;
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            if (EXACT || g < n) {
+                const block_q8_1* xb = xq + xbase[g] + xblk;
+                int w0[4], w1[4];
+                float ds;
+                load_q8_words(xb, w0, w1, ds);
+                sg[g] += FG::apply_pre(dg, w0, w1, ds);
+                su[g] += FU::apply_pre(du, w0, w1, ds);
+            }
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        if (EXACT || g < n) {
+            og[g] = dsv41_warp_sum(sg[g]);
+            ou[g] = dsv41_warp_sum(su[g]);
+        }
+    }
+}
+
+// Grouped fused gate+up that writes ClampedSwiGLU directly (no output arrays held live).
+template <int TG, int TU, int G, bool EXACT>
+__device__ __forceinline__ void gate_up_pair_grouped_swiglu_t(
+    const uint8_t* __restrict__ grow,
+    const uint8_t* __restrict__ urow,
+    const block_q8_1* __restrict__ xq,
+    const int (&xbase)[G], const int (&pairs)[G], int n, int nb, int lane,
+    float* __restrict__ h_out, int j, int n_ff, float swiglu_limit) {
+    using FG = QTG<TG>;
+    using FU = QTG<TU>;
+    static_assert(FG::ipb == 8 && FU::ipb == 8, "live IQ traits are 8 calls per superblock");
+    float sg[G], su[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) { sg[g] = 0.0f; su[g] = 0.0f; }
+    const int total = nb * 8;
+    for (int k = lane; k < total; k += 32) {
+        const int kbx = k >> 3;
+        const int sub = k & 7;
+        const auto dg = FG::decode(grow, kbx, FG::step * sub);
+        const auto du = FU::decode(urow, kbx, FU::step * sub);
+        const int xblk = kbx * (QK_K / 32) + sub;
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            if (EXACT || g < n) {
+                const block_q8_1* xb = xq + xbase[g] + xblk;
+                int w0[4], w1[4];
+                float ds;
+                load_q8_words(xb, w0, w1, ds);
+                sg[g] += FG::apply_pre(dg, w0, w1, ds);
+                su[g] += FU::apply_pre(du, w0, w1, ds);
+            }
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        if (EXACT || g < n) {
+            const float gv = fminf(dsv41_warp_sum(sg[g]), swiglu_limit);
+            const float uv = fminf(fmaxf(dsv41_warp_sum(su[g]), -swiglu_limit), swiglu_limit);
+            if (lane == 0) {
+                h_out[(size_t)pairs[g] * (size_t)n_ff + (size_t)j] =
+                    gv / (1.0f + __expf(-gv)) * uv;
+            }
+        }
     }
 }
 
@@ -1503,16 +1745,82 @@ __device__ __forceinline__ void row_dot_type_grouped(int32_t type,
                                                      float* __restrict__ out, int dim, int lane) {
     const int nb = dim >> 8;
     switch (type) {
-        case 19: row_dot_grouped_t<19>(row, xs, G, out, nb, lane); break;
-        case 29: row_dot_grouped_t<29>(row, xs, G, out, nb, lane); break;
-        case 16: row_dot_grouped_t<16>(row, xs, G, out, nb, lane); break;
-        case 17: row_dot_grouped_t<17>(row, xs, G, out, nb, lane); break;
-        case 22: row_dot_grouped_t<22>(row, xs, G, out, nb, lane); break;
         case 10: row_dot_grouped_fallback<10>(row, xs, G, out, nb, lane); break;
         case 11: row_dot_grouped_fallback<11>(row, xs, G, out, nb, lane); break;
         default:
             for (int g = 0; g < G; ++g) out[g] = 0.0f;
             break;
+    }
+}
+
+// Flat dispatch once per row (not per K iteration): live IQ types use the ldg/decode path.
+__device__ __forceinline__ float row_dot_live_dispatch(int32_t type,
+                                                       const uint8_t* __restrict__ row,
+                                                       const block_q8_1* __restrict__ x,
+                                                       int dim, int lane) {
+    const int nb = dim >> 8;
+    switch (type) {
+        case 19: return row_dot_iq_t<19>(row, x, nb, lane);
+        case 29: return row_dot_iq_t<29>(row, x, nb, lane);
+        case 16: return row_dot_iq_t<16>(row, x, nb, lane);
+        case 17: return row_dot_iq_t<17>(row, x, nb, lane);
+        case 22: return row_dot_iq_t<22>(row, x, nb, lane);
+        default: return row_dot_type(type, row, x, dim, lane);
+    }
+}
+
+// Grouped single-row dispatch for a runtime format and runtime n <= 8.
+template <int TY>
+__device__ __forceinline__ void grouped_dispatch_g(const uint8_t* __restrict__ row,
+                                                   const block_q8_1* __restrict__ xq,
+                                                   const int (&xb8)[8], int n, int nb,
+                                                   int lane, float (&out8)[8]) {
+    if (n == 1) {
+        const int x1[1] = {xb8[0]};
+        float o1[1];
+        row_dot_grouped_g_t<TY, 1, true>(row, xq, x1, n, nb, lane, o1);
+        out8[0] = o1[0];
+    } else if (n == 2) {
+        const int x2[2] = {xb8[0], xb8[1]};
+        float o2[2];
+        row_dot_grouped_g_t<TY, 2, true>(row, xq, x2, n, nb, lane, o2);
+        out8[0] = o2[0];
+        out8[1] = o2[1];
+    } else if (n <= 4) {
+        const int x4[4] = {xb8[0], xb8[1], xb8[2], xb8[3]};
+        float o4[4];
+        if (n == 4) row_dot_grouped_g_t<TY, 4, true>(row, xq, x4, n, nb, lane, o4);
+        else row_dot_grouped_g_t<TY, 4, false>(row, xq, x4, n, nb, lane, o4);
+        for (int g = 0; g < n; ++g) out8[g] = o4[g];
+    } else {
+        int x8[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) x8[g] = xb8[g];
+        float o8[8];
+        if (n == 8) row_dot_grouped_g_t<TY, 8, true>(row, xq, x8, n, nb, lane, o8);
+        else row_dot_grouped_g_t<TY, 8, false>(row, xq, x8, n, nb, lane, o8);
+        for (int g = 0; g < n; ++g) out8[g] = o8[g];
+    }
+}
+
+__device__ __forceinline__ void row_dot_grouped_dispatch(int32_t type,
+                                                         const uint8_t* __restrict__ row,
+                                                         const block_q8_1* __restrict__ xq,
+                                                         const int (&xb8)[8], int n, int nb,
+                                                         int lane, float (&out8)[8]) {
+    switch (type) {
+        case 19: grouped_dispatch_g<19>(row, xq, xb8, n, nb, lane, out8); break;
+        case 29: grouped_dispatch_g<29>(row, xq, xb8, n, nb, lane, out8); break;
+        case 16: grouped_dispatch_g<16>(row, xq, xb8, n, nb, lane, out8); break;
+        case 17: grouped_dispatch_g<17>(row, xq, xb8, n, nb, lane, out8); break;
+        case 22: grouped_dispatch_g<22>(row, xq, xb8, n, nb, lane, out8); break;
+        default: {
+            const block_q8_1* xs[8];
+#pragma unroll
+            for (int g = 0; g < 8; ++g) xs[g] = xq + xb8[g];
+            row_dot_type_grouped(type, row, xs, n, out8, nb << 8, lane);
+            break;
+        }
     }
 }
 
@@ -1693,9 +2001,29 @@ __global__ void __launch_bounds__(128) dsv41_gate_up_swiglu_kernel(
     const uint8_t* uptr = base ? (const uint8_t*)(base + off.gate_bytes)
                                : (const uint8_t*)d.ptr_up;
     const block_q8_1* xr = xq + (size_t)row * (n_embd >> 5);
+    const uint8_t* grow = gptr + (size_t)j * g_row;
+    const uint8_t* urow = uptr + (size_t)j * u_row;
+    const int nb = n_embd >> 8;
 
-    float g = row_dot_type(d.type_gate, gptr + (size_t)j * g_row, xr, n_embd, lane);
-    float u = row_dot_type(d.type_up, uptr + (size_t)j * u_row, xr, n_embd, lane);
+    float g, u;
+    const int32_t tg = d.type_gate;
+    const int32_t tu = d.type_up;
+    if (tg == tu) {
+        switch (tg) {
+            case 19: row_dot_pair_t<19, 19>(grow, urow, xr, nb, lane, g, u); break;
+            case 29: row_dot_pair_t<29, 29>(grow, urow, xr, nb, lane, g, u); break;
+            case 16: row_dot_pair_t<16, 16>(grow, urow, xr, nb, lane, g, u); break;
+            case 17: row_dot_pair_t<17, 17>(grow, urow, xr, nb, lane, g, u); break;
+            case 22: row_dot_pair_t<22, 22>(grow, urow, xr, nb, lane, g, u); break;
+            default:
+                g = row_dot_live_dispatch(tg, grow, xr, n_embd, lane);
+                u = row_dot_live_dispatch(tu, urow, xr, n_embd, lane);
+                break;
+        }
+    } else {
+        g = row_dot_live_dispatch(tg, grow, xr, n_embd, lane);
+        u = row_dot_live_dispatch(tu, urow, xr, n_embd, lane);
+    }
 
     if (lane == 0) {
         g = fminf(g, swiglu_limit);
@@ -1734,7 +2062,9 @@ __global__ void __launch_bounds__(128) dsv41_down_sum_kernel(
                                : (const uint8_t*)d.ptr_down;
     const block_q8_1* hr = hq + (size_t)pair * (n_ff >> 5);
 
-    const float val = row_dot_type(d.type_down, dptr + (size_t)c * off.d_row_bytes, hr, n_ff, lane);
+    const float val = row_dot_live_dispatch(d.type_down,
+                                            dptr + (size_t)c * off.d_row_bytes,
+                                            hr, n_ff, lane);
     if (lane == 0) {
         atomicAdd(&out_f32[(size_t)row * n_embd + c], expert_weights[pair] * val);
     }
@@ -1823,11 +2153,116 @@ __global__ void __launch_bounds__(DSV41_GROUP_MAX_EXPERTS) dsv41_group_pairs_ker
 }
 
 // ============================================================================
-// Rung-1 expert-grouped Gate + Up + ClampedSwiGLU
-// One CTA per (j_tile, unique expert). Each warp owns one output row j, loads and
-// decodes its gate/up weight rows ONCE per tile of G <= 8 routed pairs sharing the
-// expert, and reuses the decoded blocks across all G token inputs.
+// Rung-3 expert-grouped Gate + Up + ClampedSwiGLU
+// One CTA per (j_tile, unique expert). Each warp owns one output row j and
+// decodes both weight rows once per tile of G <= 8 routed pairs sharing the
+// expert, reading each pair's q8_1 activation block once for both rows. The
+// format and tile width are compile-time (G = 1, 2, 4, 8) so accumulators
+// stay in registers with fully unrolled loops.
 // ============================================================================
+template <int TY, int G, bool EXACT>
+__device__ __forceinline__ void gate_up_tile_fused_t(
+    const uint8_t* __restrict__ grow,
+    const uint8_t* __restrict__ urow,
+    const block_q8_1* __restrict__ xq,
+    const int32_t* __restrict__ sorted_pairs,
+    int base, int n, int k, int n_embd_blocks, int nb, int lane,
+    float* __restrict__ h_out, int j, int n_ff, float swiglu_limit) {
+    int xbase[G];
+    int pairs[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        if (EXACT || g < n) {
+            const int pair = sorted_pairs[base + g];
+            pairs[g] = pair;
+            xbase[g] = (pair / k) * n_embd_blocks;
+        } else {
+            pairs[g] = 0;
+            xbase[g] = 0;
+        }
+    }
+    gate_up_pair_grouped_swiglu_t<TY, TY, G, EXACT>(grow, urow, xq, xbase, pairs, n, nb,
+                                                    lane, h_out, j, n_ff, swiglu_limit);
+}
+
+template <int TY>
+__device__ __forceinline__ void gate_up_grouped_loop_t(
+    const uint8_t* __restrict__ grow,
+    const uint8_t* __restrict__ urow,
+    const block_q8_1* __restrict__ xq,
+    const int32_t* __restrict__ sorted_pairs,
+    int p0, int p1, int k, int n_embd_blocks, int nb, int lane,
+    float* __restrict__ h_out, int j, int n_ff, float swiglu_limit) {
+    for (int base = p0; base < p1; base += 8) {
+        const int n = (p1 - base) < 8 ? (p1 - base) : 8;
+        if (n == 1) {
+            gate_up_tile_fused_t<TY, 1, true>(grow, urow, xq, sorted_pairs, base, n, k,
+                                              n_embd_blocks, nb, lane, h_out, j, n_ff,
+                                              swiglu_limit);
+        } else if (n == 2) {
+            gate_up_tile_fused_t<TY, 2, true>(grow, urow, xq, sorted_pairs, base, n, k,
+                                              n_embd_blocks, nb, lane, h_out, j, n_ff,
+                                              swiglu_limit);
+        } else if (n == 4) {
+            gate_up_tile_fused_t<TY, 4, true>(grow, urow, xq, sorted_pairs, base, n, k,
+                                              n_embd_blocks, nb, lane, h_out, j, n_ff,
+                                              swiglu_limit);
+        } else if (n == 8) {
+            gate_up_tile_fused_t<TY, 8, true>(grow, urow, xq, sorted_pairs, base, n, k,
+                                              n_embd_blocks, nb, lane, h_out, j, n_ff,
+                                              swiglu_limit);
+        } else if (n < 4) {
+            gate_up_tile_fused_t<TY, 4, false>(grow, urow, xq, sorted_pairs, base, n, k,
+                                               n_embd_blocks, nb, lane, h_out, j, n_ff,
+                                               swiglu_limit);
+        } else {
+            gate_up_tile_fused_t<TY, 8, false>(grow, urow, xq, sorted_pairs, base, n, k,
+                                               n_embd_blocks, nb, lane, h_out, j, n_ff,
+                                               swiglu_limit);
+        }
+    }
+}
+
+__device__ __noinline__ void gate_up_grouped_generic_loop(
+    int32_t tg, int32_t tu,
+    const uint8_t* __restrict__ grow,
+    const uint8_t* __restrict__ urow,
+    const block_q8_1* __restrict__ xq,
+    const int32_t* __restrict__ sorted_pairs,
+    int p0, int p1, int k, int n_embd_blocks, int nb, int lane,
+    float* __restrict__ h_out, int j, int n_ff, float swiglu_limit) {
+    for (int base = p0; base < p1; base += 8) {
+        const int n = (p1 - base) < 8 ? (p1 - base) : 8;
+        int xb8[8];
+        int pairs[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            if (g < n) {
+                const int pair = sorted_pairs[base + g];
+                pairs[g] = pair;
+                xb8[g] = (pair / k) * n_embd_blocks;
+            } else {
+                pairs[g] = 0;
+                xb8[g] = 0;
+            }
+        }
+        float gout[8], uout[8];
+        row_dot_grouped_dispatch(tg, grow, xq, xb8, n, nb, lane, gout);
+        row_dot_grouped_dispatch(tu, urow, xq, xb8, n, nb, lane, uout);
+        if (lane == 0) {
+#pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                if (g < n) {
+                    const float gv = fminf(gout[g], swiglu_limit);
+                    const float uv = fminf(fmaxf(uout[g], -swiglu_limit), swiglu_limit);
+                    h_out[(size_t)pairs[g] * (size_t)n_ff + (size_t)j] =
+                        gv / (1.0f + __expf(-gv)) * uv;
+                }
+            }
+        }
+    }
+}
+
 __global__ void __launch_bounds__(128) dsv41_gate_up_swiglu_grouped_kernel(
     const block_q8_1* __restrict__ xq,
     const Dsv41ExpertDesc* __restrict__ descs,
@@ -1864,46 +2299,157 @@ __global__ void __launch_bounds__(128) dsv41_gate_up_swiglu_grouped_kernel(
         ? (const uint8_t*)(ovr_base + off.gate_bytes) + (size_t)j * u_row
         : (const uint8_t*)d.ptr_up + (size_t)j * u_row;
     const int n_embd_blocks = n_embd >> 5;
+    const int nb = n_embd >> 8;
 
+    if (d.type_gate == d.type_up) {
+        switch (d.type_gate) {
+            case 19:
+                gate_up_grouped_loop_t<19>(gptr, uptr, xq, sorted_pairs, p0, p1, k,
+                                           n_embd_blocks, nb, lane, h_out, j, n_ff,
+                                           swiglu_limit);
+                return;
+            case 29:
+                gate_up_grouped_loop_t<29>(gptr, uptr, xq, sorted_pairs, p0, p1, k,
+                                           n_embd_blocks, nb, lane, h_out, j, n_ff,
+                                           swiglu_limit);
+                return;
+            case 16:
+                gate_up_grouped_loop_t<16>(gptr, uptr, xq, sorted_pairs, p0, p1, k,
+                                           n_embd_blocks, nb, lane, h_out, j, n_ff,
+                                           swiglu_limit);
+                return;
+            case 17:
+                gate_up_grouped_loop_t<17>(gptr, uptr, xq, sorted_pairs, p0, p1, k,
+                                           n_embd_blocks, nb, lane, h_out, j, n_ff,
+                                           swiglu_limit);
+                return;
+            case 22:
+                gate_up_grouped_loop_t<22>(gptr, uptr, xq, sorted_pairs, p0, p1, k,
+                                           n_embd_blocks, nb, lane, h_out, j, n_ff,
+                                           swiglu_limit);
+                return;
+            default:
+                break;
+        }
+    }
+    gate_up_grouped_generic_loop(d.type_gate, d.type_up, gptr, uptr, xq, sorted_pairs,
+                                 p0, p1, k, n_embd_blocks, nb, lane, h_out, j, n_ff,
+                                 swiglu_limit);
+}
+
+// ============================================================================
+// Rung-3 expert-grouped Down projection
+// One CTA per (column_tile, unique expert); each warp owns one output column c
+// and decodes each down weight row once per tile of G <= 8 pairs, with
+// compile-time format and tile width.
+// ============================================================================
+template <int TY, int G, bool EXACT>
+__device__ __forceinline__ void down_tile_fused_t(
+    const uint8_t* __restrict__ dptr,
+    const block_q8_1* __restrict__ hq,
+    const int32_t* __restrict__ sorted_pairs,
+    int base, int n, int k, int n_ff_blocks, int nb, int lane,
+    const float* __restrict__ expert_weights,
+    float* __restrict__ out_f32, int n_embd, int c) {
+    int xbase[G];
+    int pairs[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        if (EXACT || g < n) {
+            const int pair = sorted_pairs[base + g];
+            pairs[g] = pair;
+            xbase[g] = pair * n_ff_blocks;
+        } else {
+            pairs[g] = 0;
+            xbase[g] = 0;
+        }
+    }
+    float vals[G];
+    row_dot_grouped_g_t<TY, G, EXACT>(dptr, hq, xbase, n, nb, lane, vals);
+    if (lane == 0) {
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            if (EXACT || g < n) {
+                const int pair = pairs[g];
+                const int row = pair / k;
+                atomicAdd(&out_f32[(size_t)row * (size_t)n_embd + (size_t)c],
+                          expert_weights[pair] * vals[g]);
+            }
+        }
+    }
+}
+
+template <int TY>
+__device__ __forceinline__ void down_grouped_loop_t(
+    const uint8_t* __restrict__ dptr,
+    const block_q8_1* __restrict__ hq,
+    const int32_t* __restrict__ sorted_pairs,
+    int p0, int p1, int k, int n_ff_blocks, int nb, int lane,
+    const float* __restrict__ expert_weights,
+    float* __restrict__ out_f32, int n_embd, int c) {
     for (int base = p0; base < p1; base += 8) {
-        const int rem = p1 - base;
-        const int G = rem < 8 ? rem : 8;
-        const block_q8_1* xs[8];
+        const int n = (p1 - base) < 8 ? (p1 - base) : 8;
+        if (n == 1) {
+            down_tile_fused_t<TY, 1, true>(dptr, hq, sorted_pairs, base, n, k, n_ff_blocks,
+                                           nb, lane, expert_weights, out_f32, n_embd, c);
+        } else if (n == 2) {
+            down_tile_fused_t<TY, 2, true>(dptr, hq, sorted_pairs, base, n, k, n_ff_blocks,
+                                           nb, lane, expert_weights, out_f32, n_embd, c);
+        } else if (n == 4) {
+            down_tile_fused_t<TY, 4, true>(dptr, hq, sorted_pairs, base, n, k, n_ff_blocks,
+                                           nb, lane, expert_weights, out_f32, n_embd, c);
+        } else if (n == 8) {
+            down_tile_fused_t<TY, 8, true>(dptr, hq, sorted_pairs, base, n, k, n_ff_blocks,
+                                           nb, lane, expert_weights, out_f32, n_embd, c);
+        } else if (n < 4) {
+            down_tile_fused_t<TY, 4, false>(dptr, hq, sorted_pairs, base, n, k, n_ff_blocks,
+                                            nb, lane, expert_weights, out_f32, n_embd, c);
+        } else {
+            down_tile_fused_t<TY, 8, false>(dptr, hq, sorted_pairs, base, n, k, n_ff_blocks,
+                                            nb, lane, expert_weights, out_f32, n_embd, c);
+        }
+    }
+}
+
+__device__ __noinline__ void down_grouped_generic_loop(
+    int32_t td,
+    const uint8_t* __restrict__ dptr,
+    const block_q8_1* __restrict__ hq,
+    const int32_t* __restrict__ sorted_pairs,
+    int p0, int p1, int k, int n_ff_blocks, int nb, int lane,
+    const float* __restrict__ expert_weights,
+    float* __restrict__ out_f32, int n_embd, int c) {
+    for (int base = p0; base < p1; base += 8) {
+        const int n = (p1 - base) < 8 ? (p1 - base) : 8;
+        int xb8[8];
         int pairs[8];
 #pragma unroll
         for (int g = 0; g < 8; ++g) {
-            if (g < G) {
+            if (g < n) {
                 const int pair = sorted_pairs[base + g];
                 pairs[g] = pair;
-                xs[g] = xq + (size_t)(pair / k) * (size_t)n_embd_blocks;
+                xb8[g] = pair * n_ff_blocks;
             } else {
                 pairs[g] = 0;
-                xs[g] = nullptr;
+                xb8[g] = 0;
             }
         }
-        float gout[8];
-        float uout[8];
-        row_dot_type_grouped(d.type_gate, gptr, xs, G, gout, n_embd, lane);
-        row_dot_type_grouped(d.type_up, uptr, xs, G, uout, n_embd, lane);
+        float vals[8];
+        row_dot_grouped_dispatch(td, dptr, hq, xb8, n, nb, lane, vals);
         if (lane == 0) {
 #pragma unroll
             for (int g = 0; g < 8; ++g) {
-                if (g < G) {
-                    const float gv = fminf(gout[g], swiglu_limit);
-                    const float uv = fminf(fmaxf(uout[g], -swiglu_limit), swiglu_limit);
-                    h_out[(size_t)pairs[g] * (size_t)n_ff + (size_t)j] =
-                        gv / (1.0f + __expf(-gv)) * uv;
+                if (g < n) {
+                    const int pair = pairs[g];
+                    const int row = pair / k;
+                    atomicAdd(&out_f32[(size_t)row * (size_t)n_embd + (size_t)c],
+                              expert_weights[pair] * vals[g]);
                 }
             }
         }
     }
 }
 
-// ============================================================================
-// Rung-1 expert-grouped Down projection
-// One CTA per (column_tile, unique expert); each warp owns one output column c
-// and decodes each down weight row once per tile of G <= 8 pairs.
-// ============================================================================
 __global__ void __launch_bounds__(128) dsv41_down_sum_grouped_kernel(
     const block_q8_1* __restrict__ hq,
     const Dsv41ExpertDesc* __restrict__ descs,
@@ -1937,37 +2483,34 @@ __global__ void __launch_bounds__(128) dsv41_down_sum_grouped_kernel(
         ? (const uint8_t*)(ovr_base + off.gate_bytes + off.up_bytes) + (size_t)c * d_row
         : (const uint8_t*)d.ptr_down + (size_t)c * d_row;
     const int n_ff_blocks = n_ff >> 5;
+    const int nb = n_ff >> 8;
 
-    for (int base = p0; base < p1; base += 8) {
-        const int rem = p1 - base;
-        const int G = rem < 8 ? rem : 8;
-        const block_q8_1* xs[8];
-        int pairs[8];
-#pragma unroll
-        for (int g = 0; g < 8; ++g) {
-            if (g < G) {
-                const int pair = sorted_pairs[base + g];
-                pairs[g] = pair;
-                xs[g] = hq + (size_t)pair * (size_t)n_ff_blocks;
-            } else {
-                pairs[g] = 0;
-                xs[g] = nullptr;
-            }
-        }
-        float vals[8];
-        row_dot_type_grouped(d.type_down, dptr, xs, G, vals, n_ff, lane);
-        if (lane == 0) {
-#pragma unroll
-            for (int g = 0; g < 8; ++g) {
-                if (g < G) {
-                    const int pair = pairs[g];
-                    const int row = pair / k;
-                    atomicAdd(&out_f32[(size_t)row * (size_t)n_embd + (size_t)c],
-                              expert_weights[pair] * vals[g]);
-                }
-            }
-        }
+    switch (d.type_down) {
+        case 19:
+            down_grouped_loop_t<19>(dptr, hq, sorted_pairs, p0, p1, k, n_ff_blocks, nb,
+                                    lane, expert_weights, out_f32, n_embd, c);
+            return;
+        case 29:
+            down_grouped_loop_t<29>(dptr, hq, sorted_pairs, p0, p1, k, n_ff_blocks, nb,
+                                    lane, expert_weights, out_f32, n_embd, c);
+            return;
+        case 16:
+            down_grouped_loop_t<16>(dptr, hq, sorted_pairs, p0, p1, k, n_ff_blocks, nb,
+                                    lane, expert_weights, out_f32, n_embd, c);
+            return;
+        case 17:
+            down_grouped_loop_t<17>(dptr, hq, sorted_pairs, p0, p1, k, n_ff_blocks, nb,
+                                    lane, expert_weights, out_f32, n_embd, c);
+            return;
+        case 22:
+            down_grouped_loop_t<22>(dptr, hq, sorted_pairs, p0, p1, k, n_ff_blocks, nb,
+                                    lane, expert_weights, out_f32, n_embd, c);
+            return;
+        default:
+            break;
     }
+    down_grouped_generic_loop(d.type_down, dptr, hq, sorted_pairs, p0, p1, k,
+                              n_ff_blocks, nb, lane, expert_weights, out_f32, n_embd, c);
 }
 
 // ============================================================================
@@ -2674,6 +3217,77 @@ int32_t dsv41_moe_forward_tiered(
     ctx->stat_deduped_miss_pairs +=
         (uint64_t)(miss_pairs_total - (long long)miss_order.size());
 
+    const bool dump_grouped_batch = total_pairs > (long long)DSV41_TIERED_GROUP_THRESHOLD;
+
+    // Rung-3 zero-overhead fast path: every routed expert is tier-0 (no misses, the
+    // common case at small batch). No stream B launches, no event wait/record, and the
+    // resident pair list is the identity permutation so pair_list = nullptr.
+    if (miss_order.empty()) {
+        if (res_count <= 0) return (int)cudaGetLastError();
+        rc = (int)cudaMemsetAsync(out_f32, 0, (size_t)rows * n_embd * sizeof(float), A);
+        if (rc != (int)cudaSuccess) return rc;
+        rc = launch_quantize(x_f32, nullptr, rows, n_embd, (block_q8_1*)xq_scratch, A);
+        if (rc) return rc;
+        if (res_count > 1 && dump_grouped_batch) {
+            int32_t np = 0;
+            int32_t nu = 0;
+            for (int e = 0; e < ctx->n_expert; ++e) {
+                const auto& pv = ctx->res_pairs_by_expert[(size_t)e];
+                if (pv.empty()) continue;
+                ctx->grp_unique_host_a[nu] = e;
+                ctx->grp_offsets_host_a[nu] = np;
+                for (size_t pi = 0; pi < pv.size(); ++pi) {
+                    ctx->grp_sorted_host_a[np] = pv[pi];
+                    ++np;
+                }
+                ++nu;
+            }
+            ctx->grp_offsets_host_a[nu] = np;
+            ctx->grp_nunique_host_a[0] = nu;
+
+            rc = (int)cudaMemcpyAsync(ctx->grp_unique_dev_a, ctx->grp_unique_host_a,
+                                      (size_t)nu * sizeof(int32_t), cudaMemcpyHostToDevice, A);
+            if (rc != (int)cudaSuccess) return rc;
+            rc = (int)cudaMemcpyAsync(ctx->grp_offsets_dev_a, ctx->grp_offsets_host_a,
+                                      (size_t)(nu + 1) * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice, A);
+            if (rc != (int)cudaSuccess) return rc;
+            rc = (int)cudaMemcpyAsync(ctx->grp_sorted_dev_a, ctx->grp_sorted_host_a,
+                                      (size_t)np * sizeof(int32_t), cudaMemcpyHostToDevice, A);
+            if (rc != (int)cudaSuccess) return rc;
+            rc = (int)cudaMemcpyAsync(ctx->grp_nunique_dev_a, ctx->grp_nunique_host_a,
+                                      sizeof(int32_t), cudaMemcpyHostToDevice, A);
+            if (rc != (int)cudaSuccess) return rc;
+
+            rc = launch_gate_up_grouped((const block_q8_1*)xq_scratch, descs_dev, nullptr,
+                                        ctx->grp_unique_dev_a, ctx->grp_offsets_dev_a,
+                                        ctx->grp_sorted_dev_a, ctx->grp_nunique_dev_a,
+                                        h_scratch, n_embd, n_ff, k, np, nu, swiglu_limit, A);
+            if (rc) return rc;
+            rc = launch_quantize(h_scratch, nullptr, np, n_ff,
+                                 (block_q8_1*)hq_scratch, A);
+            if (rc) return rc;
+            rc = launch_down_grouped((const block_q8_1*)hq_scratch, descs_dev, nullptr,
+                                     ctx->grp_unique_dev_a, ctx->grp_offsets_dev_a,
+                                     ctx->grp_sorted_dev_a, ctx->grp_nunique_dev_a,
+                                     expert_weights_dev, out_f32, n_embd, n_ff, k, np, nu, A);
+            if (rc) return rc;
+        } else {
+            rc = launch_gate_up((const block_q8_1*)xq_scratch, descs_dev, nullptr,
+                                nullptr, expert_ids_dev, h_scratch,
+                                n_embd, n_ff, k, res_count, swiglu_limit, A);
+            if (rc) return rc;
+            rc = launch_quantize(h_scratch, nullptr, res_count, n_ff,
+                                 (block_q8_1*)hq_scratch, A);
+            if (rc) return rc;
+            rc = launch_down((const block_q8_1*)hq_scratch, descs_dev, nullptr,
+                             nullptr, expert_ids_dev, expert_weights_dev, out_f32,
+                             n_embd, n_ff, k, res_count, A);
+            if (rc) return rc;
+        }
+        return (int)cudaGetLastError();
+    }
+
     // Stream A prep: zero output, quantize x.
     rc = (int)cudaMemsetAsync(out_f32, 0, (size_t)rows * n_embd * sizeof(float), A);
     if (rc != (int)cudaSuccess) return rc;
@@ -2684,7 +3298,6 @@ int32_t dsv41_moe_forward_tiered(
 
     // Stream B: stage misses in waves of <= n_slots distinct experts, with LRU replacement.
     // Host-side pair/grouping arrays are persistent pinned memory owned by ctx.
-    const bool dump_grouped_batch = total_pairs > (long long)DSV41_TIERED_GROUP_THRESHOLD;
     bool prep_waited = false;
     bool overrides_in_flight = false;
     for (size_t base = 0; base < miss_order.size(); base += (size_t)ctx->n_slots) {
@@ -3055,10 +3668,13 @@ int32_t dsv41_moe_forward_grouped(
                             ws->cold_expert_reads_dev, st);
     if (rc) return rc;
 
+    // n_unique <= min(total_pairs, n_expert): cap grid.y exactly instead of launching
+    // n_expert (384) blocks per j-tile (28M empty CTAs/step at B=1 before Rung 3).
+    const int32_t grid_y = np < ws->n_expert ? np : ws->n_expert;
     rc = launch_gate_up_grouped((const block_q8_1*)xq_scratch, descs_dev, nullptr,
                                 ws->unique_exp_ids_dev, ws->group_offsets_dev,
                                 ws->sorted_pairs_dev, ws->n_unique_dev, h_scratch,
-                                n_embd, n_ff, k, np, ws->n_expert, swiglu_limit, st);
+                                n_embd, n_ff, k, np, grid_y, swiglu_limit, st);
     if (rc) return rc;
 
     rc = launch_quantize(h_scratch, nullptr, np, n_ff, (block_q8_1*)hq_scratch, st);
@@ -3068,7 +3684,7 @@ int32_t dsv41_moe_forward_grouped(
                              ws->unique_exp_ids_dev, ws->group_offsets_dev,
                              ws->sorted_pairs_dev, ws->n_unique_dev,
                              expert_weights_dev, out_f32, n_embd, n_ff, k,
-                             np, ws->n_expert, st);
+                             np, grid_y, st);
     return rc ? rc : (int)cudaGetLastError();
 }
 

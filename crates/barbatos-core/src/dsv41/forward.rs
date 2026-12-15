@@ -76,9 +76,11 @@
 //! BF16 buffers are row-major little-endian `u16` bits.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{bail, Result};
-use barbatos_cuda_sys::{ffi, CudaStream, DeviceBuf};
+use barbatos_cuda_sys::{ffi, CudaEvent, CudaStream, DeviceBuf};
 use barbatos_loader::{DeepSeek41ModelGeometry, IndexMode};
 
 use super::engram::SessionStep;
@@ -177,6 +179,138 @@ pub fn prompt_skip_disabled_by_env() -> bool {
     }
 }
 
+/// Opt-in env var enabling the per-stage GPU timing breakdown. Any value
+/// other than `1`/`true` (or unset) leaves the profiler compiled out of the
+/// hot path: zero extra events, syncs or allocations.
+pub const PROFILE_TIMING_ENV: &str = "BARBATOS_DSV41_PROFILE_TIMING";
+/// Number of stages reported by the timing profiler.
+pub const PROFILE_STAGE_COUNT: usize = 8;
+const STAGE_ENGRAM: usize = 0;
+const STAGE_MHC: usize = 1;
+const STAGE_QKV: usize = 2;
+const STAGE_MQA: usize = 3;
+const STAGE_OUT: usize = 4;
+const STAGE_RSHEXP: usize = 5;
+const STAGE_MOE: usize = 6;
+const STAGE_LM_HEAD: usize = 7;
+
+fn env_flag_enabled(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true")
+        }
+        Err(_) => false,
+    }
+}
+
+/// True when `BARBATOS_DSV41_PROFILE_TIMING=1` (or `true`).
+pub fn profile_timing_enabled_by_env() -> bool {
+    env_flag_enabled(PROFILE_TIMING_ENV)
+}
+
+/// Checked once per process on the first forward; thereafter one cached bool.
+#[inline]
+fn timing_enabled() -> bool {
+    static ONCE: OnceLock<bool> = OnceLock::new();
+    *ONCE.get_or_init(profile_timing_enabled_by_env)
+}
+
+static TIMING_WINDOW_STEPS: AtomicU64 = AtomicU64::new(0);
+static TIMING_WINDOW_ROWS: AtomicU64 = AtomicU64::new(0);
+static TIMING_WINDOW_TOTALS: Mutex<[f64; PROFILE_STAGE_COUNT]> =
+    Mutex::new([0.0; PROFILE_STAGE_COUNT]);
+
+/// Zero-sync GPU stage profiler built from chained CUDA events on `stream`.
+/// Only created and touched when [`timing_enabled`] is true.
+struct StageProfiler<'a> {
+    enabled: bool,
+    stream: &'a CudaStream,
+    events: Vec<CudaEvent>,
+    labels: Vec<usize>,
+}
+
+impl<'a> StageProfiler<'a> {
+    fn new(enabled: bool, stream: &'a CudaStream) -> Self {
+        let mut p = Self {
+            enabled,
+            stream,
+            events: Vec::new(),
+            labels: Vec::new(),
+        };
+        if enabled {
+            match CudaEvent::new() {
+                Ok(ev) if ev.record(stream).is_ok() => p.events.push(ev),
+                _ => p.enabled = false,
+            }
+        }
+        p
+    }
+
+    /// Record a stage-end event. `stage` is the stage that just finished.
+    #[inline]
+    fn mark(&mut self, stage: usize) {
+        if !self.enabled {
+            return;
+        }
+        match CudaEvent::new() {
+            Ok(ev) => {
+                if ev.record(self.stream).is_ok() {
+                    self.labels.push(stage);
+                    self.events.push(ev);
+                }
+            }
+            Err(_) => self.enabled = false,
+        }
+    }
+
+    /// Sync once, diff each consecutive event pair into its stage bucket and
+    /// print an averaged breakdown line every 32 forward calls.
+    fn finish(self, rows: usize) {
+        if !self.enabled || self.events.len() < 2 {
+            return;
+        }
+        if self.stream.sync().is_err() {
+            return;
+        }
+        let mut totals = [0.0f64; PROFILE_STAGE_COUNT];
+        for i in 1..self.events.len() {
+            if let Ok(ms) = self.events[i - 1].elapsed_ms(&self.events[i]) {
+                let stage = self.labels[i - 1].min(PROFILE_STAGE_COUNT - 1);
+                totals[stage] += ms as f64;
+            }
+        }
+        let mut window = match TIMING_WINDOW_TOTALS.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for (w, t) in window.iter_mut().zip(totals.iter()) {
+            *w += *t;
+        }
+        TIMING_WINDOW_ROWS.store(rows as u64, Ordering::Relaxed);
+        let n = TIMING_WINDOW_STEPS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 32 == 0 {
+            let avg = |v: f64| v / 32.0;
+            let win_rows = TIMING_WINDOW_ROWS.load(Ordering::Relaxed);
+            let total: f64 = window.iter().sum();
+            eprintln!(
+                "[DSV41-TIMING] rows={win_rows} steps=32 total={:.2}ms | engram={:.2} mhc={:.2} qkv={:.2} mqa={:.2} out={:.2} rshexp={:.2} moe={:.2} head={:.2}",
+                avg(total),
+                avg(window[STAGE_ENGRAM]),
+                avg(window[STAGE_MHC]),
+                avg(window[STAGE_QKV]),
+                avg(window[STAGE_MQA]),
+                avg(window[STAGE_OUT]),
+                avg(window[STAGE_RSHEXP]),
+                avg(window[STAGE_MOE]),
+                avg(window[STAGE_LM_HEAD]),
+            );
+            *window = [0.0; PROFILE_STAGE_COUNT];
+            TIMING_WINDOW_STEPS.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Policy for the Layer-20 prefill prompt-skip optimization.
 ///
 /// `prompt_ends[i]` is the exclusive prompt length for
@@ -269,6 +403,14 @@ pub struct ForwardBatch<'a> {
     pub engram_steps: &'a [SessionStep],
     /// Optional `[rows]` Engram keep flags (1 text, 0 image). `None` = all 1.
     pub engram_keep: Option<&'a [f32]>,
+    /// Optional strictly-increasing list of flat row indices whose logits are
+    /// needed. `None` keeps the legacy behavior (all rows, logits `[row, n_vocab]`).
+    /// `Some(rows)` runs the final collapse / `output_norm` / LM-head GEMM only
+    /// for these rows, writing compact logits `[k, n_vocab]` for `k in
+    /// 0..rows.len()`; `Some(&[])` skips step 4 (final collapse, norm and
+    /// `output_head`) entirely. Intermediate prefill chunks therefore pay zero
+    /// LM-head cost.
+    pub sample_rows: Option<&'a [usize]>,
 }
 
 impl<'a> ForwardBatch<'a> {
@@ -296,6 +438,24 @@ impl<'a> ForwardBatch<'a> {
         if let Some(k) = self.engram_keep {
             if k.len() != rows {
                 bail!("ForwardBatch: engram_keep len {} != rows {}", k.len(), rows);
+            }
+        }
+        if let Some(sr) = self.sample_rows {
+            let mut prev: Option<usize> = None;
+            for (k, &r) in sr.iter().enumerate() {
+                if r >= rows {
+                    bail!(
+                        "ForwardBatch: sample_rows[{k}] = {r} out of range for {rows} rows"
+                    );
+                }
+                if let Some(p) = prev {
+                    if r <= p {
+                        bail!(
+                            "ForwardBatch: sample_rows must be strictly increasing (index {k}: {r} <= {p})"
+                        );
+                    }
+                }
+                prev = Some(r);
             }
         }
         if self.engram_steps.is_empty() {
@@ -683,6 +843,7 @@ pub fn forward_batch_with_prompt_skip(
 
     let schedule = layer_schedule(geom);
     let mut cur_is_a = true;
+    let mut profiler = StageProfiler::new(timing_enabled(), stream_a);
 
     // ---- 3. Layer loop ----
     for entry in &schedule {
@@ -780,6 +941,7 @@ pub fn forward_batch_with_prompt_skip(
                     )
                 },
             )?;
+            profiler.mark(STAGE_ENGRAM);
         }
 
         let rope_is_win = entry.rope == Dsv41RopeKind::Window;
@@ -844,6 +1006,7 @@ pub fn forward_batch_with_prompt_skip(
             )?;
             f32p(&scratch.x_vec)
         };
+        profiler.mark(STAGE_MHC);
         check_rc(
             "barbatos_rmsnorm_f32(attn)",
             unsafe {
@@ -1072,6 +1235,7 @@ pub fn forward_batch_with_prompt_skip(
         }
 
         // 3d. Lightning indexer (8 passes: layers 2, 8, 14, 20, 24, 28, 32, 36).
+        profiler.mark(STAGE_QKV);
         if entry.index_mode != IndexMode::None {
             let idx_q_b = lw
                 .indexer_attn_q_b
@@ -1276,6 +1440,7 @@ pub fn forward_batch_with_prompt_skip(
         )?;
 
         // 3f. Grouped (o_groups = 8) low-rank output projection (Rung-2B Q8_0 SoA).
+        profiler.mark(STAGE_MQA);
         check_rc(
             "dsv41_attn_out_grouped_a_q8_0_soa_f32",
             unsafe {
@@ -1327,6 +1492,7 @@ pub fn forward_batch_with_prompt_skip(
             },
         )?;
         cur_is_a = !cur_is_a;
+        profiler.mark(STAGE_OUT);
 
         // 3h. FFN sublayer: Sinkhorn-20 mHC mixes + collapse + RMSNorm.
         let cur_ptr = if cur_is_a {
@@ -1374,6 +1540,7 @@ pub fn forward_batch_with_prompt_skip(
                 )
             },
         )?;
+        profiler.mark(STAGE_MHC);
         check_rc(
             "barbatos_rmsnorm_f32(ffn)",
             unsafe {
@@ -1433,7 +1600,9 @@ pub fn forward_batch_with_prompt_skip(
             },
         )?;
         // Log route ids for online TierManager hit tracking (one D2D per layer).
-        let log_off = layer * scratch.max_rows * top_k * 4;
+        // Stride is compact (`rows * top_k`) so the written prefix is contiguous
+        // for the `layers_run * rows * top_k` readback.
+        let log_off = layer * rows * top_k * 4;
         let log_dst = unsafe { (scratch.route_ids_log.as_mut_ptr() as *mut u8).add(log_off) };
         check_rc(
             "barbatos_cuda_memcpy_d2d_async(route_ids)",
@@ -1484,6 +1653,7 @@ pub fn forward_batch_with_prompt_skip(
             n_ff,
             stream_a,
         )?;
+        profiler.mark(STAGE_RSHEXP);
 
         // 3k. Routed MoE: Rung-1 zero-sync expert-grouped UVA mode (default)
         // or legacy dual-stream staged ring fallback (`BARBATOS_DSV41_MOE_MODE=staged`).
@@ -1565,63 +1735,106 @@ pub fn forward_batch_with_prompt_skip(
             },
         )?;
         cur_is_a = !cur_is_a;
+        profiler.mark(STAGE_MOE);
     }
 
     // ---- 4. Final collapse (last FFN pre) + output norm + LM head ----
-    let cur_ptr = if cur_is_a {
-        f32m(&mut scratch.streams_a)
-    } else {
-        f32m(&mut scratch.streams_b)
-    };
-    check_rc(
-        "dsv41_hc_pre_f32(final)",
-        unsafe {
-            ffi::dsv41_hc_pre_f32(
-                cur_ptr,
-                f32p(&scratch.hc_coef_ffn),
-                DSV41_HC_COEF as i32,
-                f32m(&mut scratch.x_vec),
-                rows as i32,
-                h as i32,
-                stream_a.raw(),
-            )
-        },
-    )?;
-    check_rc(
-        "barbatos_rmsnorm_f32(output)",
-        unsafe {
-            ffi::barbatos_rmsnorm_f32(
-                f32p(&scratch.x_vec),
-                f32p(&weights.output_norm),
-                f32m(&mut scratch.x_norm),
-                rows as i32,
-                h as i32,
-                geom.rms_eps,
-                stream_a.raw(),
-            )
-        },
-    )?;
-    check_rc(
-        "barbatos_quantize_q8_1_f32(output)",
-        unsafe {
-            ffi::barbatos_quantize_q8_1_f32(
-                f32p(&scratch.x_norm),
-                scratch.q8_h.as_mut_ptr(),
-                rows as i32,
-                h as i32,
-                stream_a.raw(),
-            )
-        },
-    )?;
-    gemm_preq(
-        &weights.output_head,
-        &scratch.q8_h,
-        f32m(&mut scratch.logits),
-        rows,
-        n_vocab,
-        h,
-        stream_a,
-    )?;
+    // `batch.sample_rows`:
+    // - `None`: legacy all-rows logits `[row, n_vocab]`.
+    // - `Some(list)`: only these rows need logits; final collapse + norm run
+    //   for all rows (cheap), then `x_norm` rows are compact-gathered in place
+    //   and only `list.len()` rows go through `q8_1` + the `output_head` GEMM
+    //   (logits written compactly at `[k, n_vocab]`, `k in 0..list.len()`).
+    // - `Some(&[])`: pure intermediate prefill chunk. Skip the entire step 4:
+    //   no final `hc_pre`, no `output_norm`, no `q8_1`, no 703 MB LM-head GEMM.
+    let sample_rows = batch.sample_rows;
+    let n_sample = sample_rows.map_or(rows, |s| s.len());
+    if n_sample > 0 {
+        let cur_ptr = if cur_is_a {
+            f32m(&mut scratch.streams_a)
+        } else {
+            f32m(&mut scratch.streams_b)
+        };
+        check_rc(
+            "dsv41_hc_pre_f32(final)",
+            unsafe {
+                ffi::dsv41_hc_pre_f32(
+                    cur_ptr,
+                    f32p(&scratch.hc_coef_ffn),
+                    DSV41_HC_COEF as i32,
+                    f32m(&mut scratch.x_vec),
+                    rows as i32,
+                    h as i32,
+                    stream_a.raw(),
+                )
+            },
+        )?;
+        check_rc(
+            "barbatos_rmsnorm_f32(output)",
+            unsafe {
+                ffi::barbatos_rmsnorm_f32(
+                    f32p(&scratch.x_vec),
+                    f32p(&weights.output_norm),
+                    f32m(&mut scratch.x_norm),
+                    rows as i32,
+                    h as i32,
+                    geom.rms_eps,
+                    stream_a.raw(),
+                )
+            },
+        )?;
+        let gather_needed = match sample_rows {
+            None => false,
+            Some(list) => {
+                !(list.len() == rows && list.iter().enumerate().all(|(k, &r)| k == r))
+            }
+        };
+        if gather_needed {
+            let list = sample_rows.unwrap_or(&[]);
+            let row_bytes = h * 4;
+            let xnorm_mut = scratch.x_norm.as_mut_ptr();
+            let xnorm_src = xnorm_mut as *const u8;
+            for (k, &r) in list.iter().enumerate() {
+                if r == k {
+                    continue;
+                }
+                check_rc(
+                    "barbatos_cuda_memcpy_d2d_async(sample_gather)",
+                    unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            (xnorm_mut as *mut u8).add(k * row_bytes) as *mut c_void,
+                            xnorm_src.add(r * row_bytes) as *const c_void,
+                            row_bytes,
+                            stream_a.raw(),
+                        )
+                    },
+                )?;
+            }
+        }
+        check_rc(
+            "barbatos_quantize_q8_1_f32(output)",
+            unsafe {
+                ffi::barbatos_quantize_q8_1_f32(
+                    f32p(&scratch.x_norm),
+                    scratch.q8_h.as_mut_ptr(),
+                    n_sample as i32,
+                    h as i32,
+                    stream_a.raw(),
+                )
+            },
+        )?;
+        gemm_preq(
+            &weights.output_head,
+            &scratch.q8_h,
+            f32m(&mut scratch.logits),
+            n_sample,
+            n_vocab,
+            h,
+            stream_a,
+        )?;
+    }
+    profiler.mark(STAGE_LM_HEAD);
+    profiler.finish(rows);
     Ok(skip_stats)
 }
 
@@ -1750,6 +1963,7 @@ mod tests {
             tokens: &[10, 11],
             engram_steps: std::slice::from_ref(&step),
             engram_keep: None,
+            sample_rows: None,
         };
         batch.validate().unwrap();
 
@@ -1773,6 +1987,7 @@ mod tests {
 
         let bad_keep = ForwardBatch {
             engram_keep: Some(&[1.0]),
+            sample_rows: None,
             ..batch
         };
         assert!(bad_keep.validate().is_err());
@@ -1855,6 +2070,7 @@ mod tests {
             tokens: &tokens,
             engram_steps: &steps,
             engram_keep: None,
+            sample_rows: None,
         };
         batch.validate().unwrap();
         let policy = PrefillPromptSkipPolicy::new(ends.clone());
@@ -1869,6 +2085,7 @@ mod tests {
             tokens: &tokens,
             engram_steps: &steps,
             engram_keep: None,
+            sample_rows: None,
         };
         batch.validate().unwrap();
         let policy = PrefillPromptSkipPolicy::new(ends);
@@ -1886,6 +2103,7 @@ mod tests {
             tokens: &tokens,
             engram_steps: &steps,
             engram_keep: None,
+            sample_rows: None,
         };
         let p10 = PrefillPromptSkipPolicy::with_tail_tokens(ends.clone(), 10);
         assert_eq!(max_layer_for_batch(40, &batch, &p10), 40);
@@ -1897,6 +2115,7 @@ mod tests {
             tokens: &tokens,
             engram_steps: &steps,
             engram_keep: None,
+            sample_rows: None,
         };
         let p10 = PrefillPromptSkipPolicy::with_tail_tokens(ends, 10);
         assert_eq!(max_layer_for_batch(40, &batch, &p10), 21);
@@ -1933,6 +2152,7 @@ mod tests {
             tokens: &tokens,
             engram_steps: &steps,
             engram_keep: None,
+            sample_rows: None,
         };
         batch.validate().unwrap();
         let policy = PrefillPromptSkipPolicy::new(vec![10_000, 10_000]);
@@ -1962,6 +2182,7 @@ mod tests {
             tokens: &tokens,
             engram_steps: &steps,
             engram_keep: None,
+            sample_rows: None,
         };
         batch.validate().unwrap();
         assert_eq!(max_layer_for_batch(40, &batch, &policy), 40);
@@ -1980,6 +2201,7 @@ mod tests {
             tokens: &tokens,
             engram_steps: &steps,
             engram_keep: None,
+            sample_rows: None,
         };
         batch.validate().unwrap();
         let enabled = PrefillPromptSkipPolicy::new(ends);
@@ -2036,6 +2258,7 @@ mod tests {
             tokens: &tokens,
             engram_steps: &steps,
             engram_keep: None,
+            sample_rows: None,
         };
         batch.validate().unwrap();
 
@@ -2051,5 +2274,56 @@ mod tests {
         // Second session one token further from end (2669) -> skip again.
         let second_just_far = PrefillPromptSkipPolicy::new(vec![10_000, 7673]);
         assert_eq!(max_layer_for_batch(40, &batch, &second_just_far), 21);
+    }
+
+    #[test]
+    fn sample_rows_validation_rejects_unsorted_duplicate_or_out_of_range() {
+        let step = SessionStep {
+            session_id: 0,
+            tokens: vec![1, 2, 3],
+            pos0: 0,
+            prev: Some([0, 0, 0]),
+        };
+        let ok_rows = [0usize, 2];
+        let batch = ForwardBatch {
+            slot_ids: &[0, 0, 0],
+            positions: &[0, 1, 2],
+            tokens: &[1, 2, 3],
+            engram_steps: std::slice::from_ref(&step),
+            engram_keep: None,
+            sample_rows: Some(&ok_rows),
+        };
+        batch.validate().unwrap();
+
+        // Empty sample list is valid: pure intermediate prefill chunk.
+        let empty: [usize; 0] = [];
+        ForwardBatch {
+            sample_rows: Some(&empty),
+            ..batch
+        }
+        .validate()
+        .unwrap();
+
+        let dup = [1usize, 1];
+        assert!(ForwardBatch {
+            sample_rows: Some(&dup),
+            ..batch
+        }
+        .validate()
+        .is_err());
+        let unsorted = [2usize, 0];
+        assert!(ForwardBatch {
+            sample_rows: Some(&unsorted),
+            ..batch
+        }
+        .validate()
+        .is_err());
+        let oob = [3usize];
+        assert!(ForwardBatch {
+            sample_rows: Some(&oob),
+            ..batch
+        }
+        .validate()
+        .is_err());
     }
 }

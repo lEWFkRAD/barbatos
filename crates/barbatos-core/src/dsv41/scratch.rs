@@ -253,6 +253,10 @@ pub struct Dsv41Scratch {
     /// `[n_layers, max_rows, top_k]` i32 route ids logged for online
     /// `TierManager` hit tracking (copied D2D after each layer's router).
     pub route_ids_log: DeviceBuf,
+    /// Pinned host mirror for the compact used-prefix of `route_ids_log`
+    /// (`[layers_run, rows, top_k]` i32). Allocated once and reused across
+    /// steps; only downloaded when executor profiling is enabled.
+    pub route_ids_pinned: PinnedBuf,
 
     // ---- mHC workspaces ----
     pub hc_ws: DeviceBuf,
@@ -453,6 +457,7 @@ impl Dsv41Scratch {
             moe_hq: DeviceBuf::alloc(hq_bytes as usize)?,
             moe_h: DeviceBuf::alloc(h_bytes as usize)?,
             route_ids_log: DeviceBuf::alloc(n_layers * r * top_k * 4)?,
+            route_ids_pinned: PinnedBuf::alloc(n_layers * r * top_k * 4)?,
 
             hc_ws: DeviceBuf::alloc(hc_ws_floats * 4)?,
             hc_coef_attn: DeviceBuf::alloc(r * DSV41_HC_COEF * 4)?,

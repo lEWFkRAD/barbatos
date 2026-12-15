@@ -492,6 +492,33 @@ pub fn prompt_skip_policy_for_segments(
     )
 }
 
+/// Compute the compact LM-head sample rows for a planned step.
+///
+/// A segment produces a token when it is a decode segment (`!is_prefill`) or
+/// when its last forwarded row reaches the end of its prompt
+/// (`segment.next_pos >= segment.prompt_len`). Only that last row
+/// (`row_start + row_count - 1`) needs logits; intermediate prefill chunks
+/// produce nothing and need no LM-head work at all.
+///
+/// Segments are contiguous in flat row order, so the returned indices are
+/// strictly increasing (as [`ForwardBatch::sample_rows`] requires).
+/// The second return value maps each segment index to its compact logits row
+/// (`None` when the segment produces no token).
+pub fn compute_sample_rows(plan: &Dsv41StepBatch) -> (Vec<usize>, Vec<Option<usize>>) {
+    let mut rows = Vec::new();
+    let mut per_seg = Vec::with_capacity(plan.segments.len());
+    for seg in &plan.segments {
+        let produces_token = !seg.is_prefill || seg.next_pos >= seg.prompt_len;
+        if produces_token && seg.row_count > 0 {
+            per_seg.push(Some(rows.len()));
+            rows.push(seg.row_start + seg.row_count - 1);
+        } else {
+            per_seg.push(None);
+        }
+    }
+    (rows, per_seg)
+}
+
 /// FNV-1a 64-bit hash of a token prefix (used to key Engram snapshots).
 pub fn engram_prefix_hash(tokens: &[i32]) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -888,6 +915,8 @@ impl Dsv41Executor {
         .map_err(|e| anyhow::anyhow!("{e}"))?;
         let rows = plan.rows.len();
         let n_seg = plan.segments.len();
+        let (sample_rows, seg_sample_idx) = compute_sample_rows(&plan);
+        let n_sample = sample_rows.len();
         let slot_ids: Vec<i32> = plan.rows.iter().map(|r| r.slot_id as i32).collect();
         let positions: Vec<i32> = plan.rows.iter().map(|r| r.position).collect();
         let tokens: Vec<i32> = plan.rows.iter().map(|r| r.token).collect();
@@ -897,6 +926,7 @@ impl Dsv41Executor {
             tokens: &tokens,
             engram_steps: &plan.engram_steps,
             engram_keep: None,
+            sample_rows: Some(&sample_rows),
         };
         let skip_policy = prompt_skip_policy_for_segments(&plan.segments);
         let skip_stats = forward_batch_with_prompt_skip(
@@ -912,62 +942,68 @@ impl Dsv41Executor {
         }
 
         // ---- Stage per-segment sampling params + launch top-k/top-p ----
+        // Only segments that produce a token are sampled; their logits live
+        // compactly at rows `0..n_sample` (see `compute_sample_rows`).
         let n_vocab = self.scratch.n_vocab;
         let param_size = std::mem::size_of::<Dsv41SampleParamsGpu>();
-        let mut params_host = vec![0u8; n_seg * param_size];
-        for (si, seg) in plan.segments.iter().enumerate() {
-            let p = self.runtimes[seg.slot_id].sampling.to_gpu(false);
-            let bytes = unsafe {
-                std::slice::from_raw_parts(&p as *const Dsv41SampleParamsGpu as *const u8, param_size)
-            };
-            params_host[si * param_size..(si + 1) * param_size].copy_from_slice(bytes);
-        }
-        {
-            let pinned = self.scratch.sample_params_pinned.as_mut_slice();
-            pinned[..params_host.len()].copy_from_slice(&params_host);
-            let src = self.scratch.sample_params_pinned.as_ptr() as *const std::ffi::c_void;
-            let dst = self.scratch.sample_params_dev.as_mut_ptr();
-            check_rc(
-                "barbatos_cuda_memcpy_h2d_async(sample_params)",
-                unsafe {
-                    ffi::barbatos_cuda_memcpy_h2d_async(
-                        dst,
-                        src,
-                        params_host.len(),
-                        self.stream_a.raw(),
-                    )
-                },
-            )?;
-        }
-        for (si, seg) in plan.segments.iter().enumerate() {
-            let sample_row = seg.row_start + seg.row_count - 1;
-            let logits_ptr = unsafe {
-                (self.scratch.logits.as_ptr() as *const f32).add(sample_row * n_vocab)
-            };
-            let out_ptr = unsafe {
-                (self.scratch.sample_out_ids_dev.as_mut_ptr() as *mut i32).add(si)
-            };
-            let params_ptr = unsafe {
-                (self.scratch.sample_params_dev.as_ptr() as *const u8)
-                    .add(si * param_size) as *const std::ffi::c_void
-            };
-            check_rc(
-                "barbatos_sample_topkp_f32",
-                unsafe {
-                    ffi::barbatos_sample_topkp_f32(
-                        logits_ptr,
-                        out_ptr,
-                        1,
-                        n_vocab as i32,
-                        params_ptr,
-                        self.stream_a.raw(),
-                    )
-                },
-            )?;
+        if n_sample > 0 {
+            let mut params_host = vec![0u8; n_seg * param_size];
+            for (si, seg) in plan.segments.iter().enumerate() {
+                let p = self.runtimes[seg.slot_id].sampling.to_gpu(false);
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(&p as *const Dsv41SampleParamsGpu as *const u8, param_size)
+                };
+                params_host[si * param_size..(si + 1) * param_size].copy_from_slice(bytes);
+            }
+            {
+                let pinned = self.scratch.sample_params_pinned.as_mut_slice();
+                pinned[..params_host.len()].copy_from_slice(&params_host);
+                let src = self.scratch.sample_params_pinned.as_ptr() as *const std::ffi::c_void;
+                let dst = self.scratch.sample_params_dev.as_mut_ptr();
+                check_rc(
+                    "barbatos_cuda_memcpy_h2d_async(sample_params)",
+                    unsafe {
+                        ffi::barbatos_cuda_memcpy_h2d_async(
+                            dst,
+                            src,
+                            params_host.len(),
+                            self.stream_a.raw(),
+                        )
+                    },
+                )?;
+            }
+            for (si, _seg) in plan.segments.iter().enumerate() {
+                let Some(sidx) = seg_sample_idx[si] else {
+                    continue;
+                };
+                let logits_ptr = unsafe {
+                    (self.scratch.logits.as_ptr() as *const f32).add(sidx * n_vocab)
+                };
+                let out_ptr = unsafe {
+                    (self.scratch.sample_out_ids_dev.as_mut_ptr() as *mut i32).add(sidx)
+                };
+                let params_ptr = unsafe {
+                    (self.scratch.sample_params_dev.as_ptr() as *const u8)
+                        .add(si * param_size) as *const std::ffi::c_void
+                };
+                check_rc(
+                    "barbatos_sample_topkp_f32",
+                    unsafe {
+                        ffi::barbatos_sample_topkp_f32(
+                            logits_ptr,
+                            out_ptr,
+                            1,
+                            n_vocab as i32,
+                            params_ptr,
+                            self.stream_a.raw(),
+                        )
+                    },
+                )?;
+            }
         }
 
-        // ---- Async D2H of sampled ids + per-layer route ids, then one sync ----
-        {
+        // ---- Async D2H of sampled ids + optional route ids, then one sync ----
+        if n_sample > 0 {
             let src = self.scratch.sample_out_ids_dev.as_ptr();
             let dst = self.scratch.sample_out_ids_pinned.as_mut_ptr() as *mut std::ffi::c_void;
             check_rc(
@@ -976,23 +1012,61 @@ impl Dsv41Executor {
                     ffi::barbatos_cuda_memcpy_d2h_async(
                         dst,
                         src,
-                        n_seg * 4,
+                        n_sample * 4,
                         self.stream_a.raw(),
                     )
                 },
             )?;
         }
-        let n_layers = self.weights.geometry.n_layers;
-        let route_elems = n_layers * self.scratch.max_rows * self.scratch.top_k;
-        let mut route_bytes = vec![0u8; route_elems * 4];
-        self.scratch
-            .route_ids_log
-            .copy_to_host_async(&mut route_bytes, &self.stream_a)?;
-        self.stream_a.sync()?;
-        let sampled = super::scratch::read_pinned_i32(&self.scratch.sample_out_ids_pinned, n_seg)?;
+        // Route-id readback feeds the online TierManager profile only. When no
+        // profile path is configured, skip the full-capacity download and the
+        // per-step host allocation entirely. When enabled, download only the
+        // compact `layers_run * rows * top_k` prefix into the reused pinned
+        // buffer (skipped prompt-skip layers are never read).
+        let routes_enabled = self.config.profile_path.is_some();
+        let mut route_elems = 0usize;
+        if routes_enabled {
+            route_elems = skip_stats.max_layer * rows * self.scratch.top_k;
+            check_rc(
+                "barbatos_cuda_memcpy_d2h_async(route_ids)",
+                unsafe {
+                    ffi::barbatos_cuda_memcpy_d2h_async(
+                        self.scratch.route_ids_pinned.as_mut_ptr() as *mut std::ffi::c_void,
+                        self.scratch.route_ids_log.as_ptr(),
+                        route_elems * 4,
+                        self.stream_a.raw(),
+                    )
+                },
+            )?;
+        }
+        if n_sample > 0 || routes_enabled {
+            self.stream_a.sync()?;
+        }
+        let sampled = if n_sample > 0 {
+            super::scratch::read_pinned_i32(&self.scratch.sample_out_ids_pinned, n_sample)?
+        } else {
+            Vec::new()
+        };
 
         // ---- TierManager online hit tracking ----
-        let (route_hot_hits, route_total) = self.observe_routes(&route_bytes, &plan, n_layers);
+        let (route_hot_hits, route_total) = if routes_enabled && route_elems > 0 {
+            let ids = unsafe {
+                std::slice::from_raw_parts(
+                    self.scratch.route_ids_pinned.as_ptr() as *const i32,
+                    route_elems,
+                )
+            };
+            observe_routes(
+                &mut self.weights,
+                &self.scratch,
+                ids,
+                &plan,
+                skip_stats.max_layer,
+                rows,
+            )
+        } else {
+            (0, 0)
+        };
         if route_total > 0 {
             self.profile_dirty = true;
         }
@@ -1002,7 +1076,7 @@ impl Dsv41Executor {
         let ct = self.pool.config().prefix_chunk_tokens.max(1);
         for (si, seg) in plan.segments.iter().enumerate() {
             let slot_id = seg.slot_id;
-            let next_token = sampled[si];
+            let next_token = seg_sample_idx[si].map(|k| sampled[k]);
             if seg.is_prefill {
                 let seg_tokens: Vec<i32> =
                     tokens[seg.row_start..seg.row_start + seg.row_count].to_vec();
@@ -1039,6 +1113,8 @@ impl Dsv41Executor {
                     continue;
                 }
                 // Prompt complete: finalize prefill and append first sampled token.
+                let next_token = next_token
+                    .expect("final prefill segment must produce a sampled token");
                 self.pool
                     .finish_prefill(slot_id)
                     .map_err(|e| anyhow::anyhow!("finish_prefill: {e}"))?;
@@ -1075,6 +1151,8 @@ impl Dsv41Executor {
                         }
                     }
                 }
+                let next_token = next_token
+                    .expect("decode segment must produce a sampled token");
                 let out = self.append_generated(slot_id, next_token);
                 slot_outputs.push(Dsv41SlotOutput {
                     slot_id,
@@ -1138,58 +1216,6 @@ impl Dsv41Executor {
             finished: false,
             stop_reason: None,
         }
-    }
-
-    /// Record routed expert hits in the online `TierManager` and count hot hits.
-    fn observe_routes(
-        &mut self,
-        route_bytes: &[u8],
-        plan: &Dsv41StepBatch,
-        n_layers: usize,
-    ) -> (usize, usize) {
-        let max_rows = self.scratch.max_rows;
-        let top_k = self.scratch.top_k;
-        let n_expert = self.weights.geometry.n_expert;
-        let mut ids = Vec::with_capacity(route_bytes.len() / 4);
-        for chunk in route_bytes.chunks_exact(4) {
-            ids.push(i32::from_le_bytes(chunk.try_into().unwrap()));
-        }
-        let mut requests = Vec::new();
-        let mut hot_hits = 0usize;
-        let mut total = 0usize;
-        for layer in 0..n_layers {
-            let base = layer * max_rows * top_k;
-            for seg in &plan.segments {
-                let mut experts = Vec::new();
-                for r in 0..seg.row_count {
-                    let row = seg.row_start + r;
-                    for k in 0..top_k {
-                        let e = ids[base + row * top_k + k];
-                        if e >= 0 && (e as usize) < n_expert {
-                            experts.push(e as usize);
-                        }
-                    }
-                }
-                if experts.is_empty() {
-                    continue;
-                }
-                total += experts.len();
-                for &e in &experts {
-                    if self.weights.tier_manager.is_hot(layer, e) {
-                        hot_hits += 1;
-                    }
-                }
-                requests.push(RouteRequest {
-                    session_id: seg.slot_id,
-                    layer,
-                    experts,
-                });
-            }
-        }
-        if !requests.is_empty() {
-            let _ = self.weights.tier_manager.observe_routes(&requests);
-        }
-        (hot_hits, total)
     }
 
     /// Persist the online expert profile (`expert-profile.bin`) if dirty.
@@ -1260,6 +1286,62 @@ struct AppendOutcome {
     generated: Vec<i32>,
     finished: bool,
     stop_reason: Option<Dsv41StopReason>,
+}
+
+/// Record routed expert hits in the online `TierManager` and count hot hits.
+///
+/// `ids` is the compact `[n_layers, rows, top_k]` i32 route log downloaded
+/// from `scratch.route_ids_log` (row stride `rows`, not `max_rows`).
+fn observe_routes(
+    weights: &mut Dsv41Weights,
+    scratch: &Dsv41Scratch,
+    ids: &[i32],
+    plan: &Dsv41StepBatch,
+    n_layers: usize,
+    rows: usize,
+) -> (usize, usize) {
+    let top_k = scratch.top_k;
+    let n_expert = weights.geometry.n_expert;
+    let mut requests = Vec::new();
+    let mut hot_hits = 0usize;
+    let mut total = 0usize;
+    for layer in 0..n_layers {
+        let base = layer * rows * top_k;
+        for seg in &plan.segments {
+            let mut experts = Vec::new();
+            for r in 0..seg.row_count {
+                let row = seg.row_start + r;
+                let row_base = base + row * top_k;
+                for k in 0..top_k {
+                    if row_base + k >= ids.len() {
+                        break;
+                    }
+                    let e = ids[row_base + k];
+                    if e >= 0 && (e as usize) < n_expert {
+                        experts.push(e as usize);
+                    }
+                }
+            }
+            if experts.is_empty() {
+                continue;
+            }
+            total += experts.len();
+            for &e in &experts {
+                if weights.tier_manager.is_hot(layer, e) {
+                    hot_hits += 1;
+                }
+            }
+            requests.push(RouteRequest {
+                session_id: seg.slot_id,
+                layer,
+                experts,
+            });
+        }
+    }
+    if !requests.is_empty() {
+        let _ = weights.tier_manager.observe_routes(&requests);
+    }
+    (hot_hits, total)
 }
 
 impl Drop for Dsv41Executor {
@@ -1583,6 +1665,7 @@ mod tests {
             tokens: &tokens,
             engram_steps: &plan.engram_steps,
             engram_keep: None,
+            sample_rows: None,
         };
         let policy = prompt_skip_policy_for_segments(&plan.segments);
         super::super::forward::max_layer_for_batch(40, &batch, &policy)
@@ -1670,5 +1753,92 @@ mod tests {
         // Pure-prefill version of slot A alone would skip.
         let pure = single_prefill_plan(2800, None);
         assert_eq!(skip_max_layer_for_plan(&pure), 21);
+    }
+
+    #[test]
+    fn sample_rows_empty_for_intermediate_prefill_chunk() {
+        // 64-row chunk at position 0 of a 4000-token prompt does not reach the
+        // prompt end: no segment produces a token, so step 4 is skipped.
+        let plan = single_prefill_plan(4000, None);
+        assert_eq!(plan.rows.len(), 64);
+        assert!(plan.segments[0].is_prefill);
+        assert_eq!(plan.segments[0].next_pos, 64);
+        assert!(plan.segments[0].next_pos < plan.segments[0].prompt_len);
+        let (sample_rows, per_seg) = compute_sample_rows(&plan);
+        assert!(sample_rows.is_empty());
+        assert_eq!(per_seg, vec![None]);
+    }
+
+    #[test]
+    fn sample_rows_single_last_row_for_final_prefill_chunk() {
+        // 24-row final prefill chunk: only row 23 needs logits.
+        let plan = single_prefill_plan(24, None);
+        assert_eq!(plan.rows.len(), 24);
+        assert_eq!(plan.segments[0].next_pos, 24);
+        assert_eq!(plan.segments[0].prompt_len, 24);
+        let (sample_rows, per_seg) = compute_sample_rows(&plan);
+        assert_eq!(sample_rows, vec![23]);
+        assert_eq!(per_seg, vec![Some(0)]);
+    }
+
+    #[test]
+    fn sample_rows_identity_for_pure_decode_batch_of_eight() {
+        let mut pool = small_pool(8, 4);
+        let mut runtimes: Vec<Dsv41SlotRuntime> = (0..8).map(Dsv41SlotRuntime::new).collect();
+        let cfg = small_cfg(8, 8, 1);
+        for i in 0..8usize {
+            let prompt: Vec<i32> = (0..4).map(|j| (i as i32) * 10 + j).collect();
+            let sid = pool.admit(&prompt, Priority::Interactive).unwrap();
+            pool.finish_prefill(sid).unwrap();
+            pool.push_token(sid, 99).unwrap();
+            runtimes[sid].prompt_len = prompt.len();
+            runtimes[sid].chunk_pos = prompt.len();
+            let mut st = SlotEngramState::new();
+            st.set_from_prefix(&prompt, prompt.len()).unwrap();
+            runtimes[sid].engram_state = st;
+        }
+        let plan = plan_step_batch(&mut pool, &mut runtimes, &cfg).unwrap();
+        assert_eq!(plan.rows.len(), 8);
+        assert_eq!(plan.segments.len(), 8);
+        assert!(plan.segments.iter().all(|s| !s.is_prefill && s.row_count == 1));
+        let (sample_rows, per_seg) = compute_sample_rows(&plan);
+        assert_eq!(sample_rows, (0..8).collect::<Vec<usize>>());
+        assert_eq!(per_seg, (0..8).map(Some).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn sample_rows_compacts_mixed_intermediate_and_final_prefill() {
+        // Two prefill sessions: slot 0 finishes its 24-token prompt this step
+        // (sampled), slot 1 is an intermediate chunk of a longer prompt (not
+        // sampled). Decode ordering is first, then prefill in scheduling order.
+        let mut pool = small_pool(2, 64);
+        let mut runtimes: Vec<Dsv41SlotRuntime> = (0..2).map(Dsv41SlotRuntime::new).collect();
+        // 24 rows per segment fits both sessions in the 64-row batch budget.
+        let cfg = small_cfg(64, 2, 24);
+        let p0: Vec<i32> = (0..24).collect();
+        let p1: Vec<i32> = (0..4000).collect();
+        let s0 = pool.admit(&p0, Priority::Interactive).unwrap();
+        let s1 = pool.admit(&p1, Priority::Interactive).unwrap();
+        for (sid, len) in [(s0, p0.len()), (s1, p1.len())] {
+            runtimes[sid].prompt_len = len;
+            runtimes[sid].chunk_pos = 0;
+        }
+        let plan = plan_step_batch(&mut pool, &mut runtimes, &cfg).unwrap();
+        let seg_final = plan.segments.iter().find(|s| s.slot_id == s0).unwrap();
+        let seg_inter = plan.segments.iter().find(|s| s.slot_id == s1).unwrap();
+        assert_eq!(seg_final.row_count, 24);
+        assert_eq!(seg_final.next_pos, 24);
+        assert_eq!(seg_inter.row_count, 24);
+        assert!(seg_inter.next_pos < seg_inter.prompt_len);
+        let (sample_rows, per_seg) = compute_sample_rows(&plan);
+        // Only the final prefill segment's last row is sampled.
+        assert_eq!(
+            sample_rows,
+            vec![seg_final.row_start + seg_final.row_count - 1]
+        );
+        let idx_final = plan.segments.iter().position(|s| s.slot_id == s0).unwrap();
+        let idx_inter = plan.segments.iter().position(|s| s.slot_id == s1).unwrap();
+        assert_eq!(per_seg[idx_final], Some(0));
+        assert_eq!(per_seg[idx_inter], None);
     }
 }
