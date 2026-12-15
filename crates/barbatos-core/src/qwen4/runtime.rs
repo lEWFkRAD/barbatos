@@ -276,7 +276,14 @@ impl Qwen4PeerRuntime {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(default_slots)
-            .clamp(1, 32);
+            .clamp(1, super::qwen4_max_slots());
+        if n_slots > super::QWEN4_MAX_SLOTS && !super::qwen4_gdn_state_fp16() {
+            tracing::warn!(
+                n_slots,
+                "BARBATOS_QWEN4_SLOTS={n_slots} > {} without FP16 GDN state; set BARBATOS_QWEN4_GDN_STATE_FP16=1 to save ~1.9 GiB VRAM",
+                super::QWEN4_MAX_SLOTS
+            );
+        }
         let mut slots = Vec::with_capacity(n_slots);
         let mut slot_uids = Vec::with_capacity(n_slots);
         let mut chat_max_ctx = max_ctx;

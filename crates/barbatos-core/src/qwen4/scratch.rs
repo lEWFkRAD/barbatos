@@ -8,17 +8,14 @@ use crate::qwen4_weights::{Qwen4PleLayerWeights, Qwen4Weights};
 
 use super::sampling::{SampleTopKpParamsGpu, QWEN4_PENALTY_MAX_UNIQUE};
 use super::slot::QsaBatchSlotGpu;
-use super::{
-    QWEN4_BATCH_SPEC_MAX_K, QWEN4_BATCH_SPEC_MAX_SNAPS,
-    QWEN4_MAX_BATCH_DECODE,
-};
+use super::{QWEN4_BATCH_SPEC_MAX_K, QWEN4_BATCH_SPEC_MAX_SNAPS};
 
 // The QSA batch kernel indexes one 1.5 MiB region per *target row*,
 // not per request. Keep its address stable when decode logits grow.
 const QSA_SPLIT_BYTES_PER_ROW: usize = 1536 * 1024;
 
 pub(super) fn staged_rows(max_b: usize) -> usize {
-    QWEN4_MAX_BATCH_DECODE.max(super::verify_row_capacity(max_b))
+    super::qwen4_max_batch_decode().max(super::verify_row_capacity(max_b))
 }
 
 pub(super) struct Qwen4Scratch {
@@ -111,7 +108,8 @@ impl Qwen4Scratch {
         batch_lanes: usize,
     ) -> Result<Self> {
         let r = max_rows;
-        let lanes = batch_lanes.clamp(1, QWEN4_MAX_BATCH_DECODE);
+        let cap = super::qwen4_max_batch_decode();
+        let lanes = batch_lanes.clamp(1, cap);
         let row_cap = staged_rows(super::qwen4_batch_spec_max_b());
         let loop_r = if max_passes > 1 { r } else { 0 };
         let is_metal = barbatos_cuda_sys::backend_caps().backend_kind
@@ -162,8 +160,8 @@ impl Qwen4Scratch {
             loop_drift: DeviceBuf::alloc(r * 4 * 4)?,
             ple_host_pinned: PinnedBuf::alloc(row_cap * 16 * 128 * 4)?,
             ple_ids_pinned: PinnedBuf::alloc(row_cap * 16 * 8)?,
-            batch_ple_ptrs: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * 8)?,
-            batch_gdn_ptrs: DeviceBuf::alloc(64 * QWEN4_MAX_BATCH_DECODE * 2 * 8)?,
+            batch_ple_ptrs: DeviceBuf::alloc(cap * 8)?,
+            batch_gdn_ptrs: DeviceBuf::alloc(64 * cap * 2 * 8)?,
             batch_qsa_ptrs: DeviceBuf::alloc(
                 32 * row_cap * std::mem::size_of::<QsaBatchSlotGpu>(),
             )?,
@@ -180,10 +178,8 @@ impl Qwen4Scratch {
                 row_cap
                     * std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>(),
             )?,
-            pen_ids_dev: DeviceBuf::alloc(QWEN4_MAX_BATCH_DECODE * QWEN4_PENALTY_MAX_UNIQUE * 4)?,
-            pen_counts_dev: DeviceBuf::alloc(
-                QWEN4_MAX_BATCH_DECODE * QWEN4_PENALTY_MAX_UNIQUE * 2,
-            )?,
+            pen_ids_dev: DeviceBuf::alloc(cap * QWEN4_PENALTY_MAX_UNIQUE * 4)?,
+            pen_counts_dev: DeviceBuf::alloc(cap * QWEN4_PENALTY_MAX_UNIQUE * 2)?,
             tok_ids_pinned: PinnedBuf::alloc(
                 row_cap * 4,
             )?,
@@ -201,14 +197,10 @@ impl Qwen4Scratch {
                 row_cap
                     * std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>(),
             )?,
-            pen_ids_pinned: PinnedBuf::alloc(
-                QWEN4_MAX_BATCH_DECODE * QWEN4_PENALTY_MAX_UNIQUE * 4,
-            )?,
-            pen_counts_pinned: PinnedBuf::alloc(
-                QWEN4_MAX_BATCH_DECODE * QWEN4_PENALTY_MAX_UNIQUE * 2,
-            )?,
-            batch_ple_ptrs_pinned: PinnedBuf::alloc(QWEN4_MAX_BATCH_DECODE * 8)?,
-            batch_gdn_ptrs_pinned: PinnedBuf::alloc(64 * QWEN4_MAX_BATCH_DECODE * 2 * 8)?,
+            pen_ids_pinned: PinnedBuf::alloc(cap * QWEN4_PENALTY_MAX_UNIQUE * 4)?,
+            pen_counts_pinned: PinnedBuf::alloc(cap * QWEN4_PENALTY_MAX_UNIQUE * 2)?,
+            batch_ple_ptrs_pinned: PinnedBuf::alloc(cap * 8)?,
+            batch_gdn_ptrs_pinned: PinnedBuf::alloc(64 * cap * 2 * 8)?,
             batch_qsa_ptrs_pinned: PinnedBuf::alloc(
                 32 * row_cap * std::mem::size_of::<QsaBatchSlotGpu>(),
             )?,
@@ -235,7 +227,7 @@ impl Qwen4Scratch {
     }
 
     pub(super) fn ensure_batch_lanes(&mut self, needed: usize, n_vocab: usize) -> Result<()> {
-        let target = needed.clamp(1, QWEN4_MAX_BATCH_DECODE);
+        let target = needed.clamp(1, super::qwen4_max_batch_decode());
         if target > self.batch_lanes {
             self.batch_logits = DeviceBuf::alloc(target * n_vocab * 4)?;
             self.batch_lanes = target;

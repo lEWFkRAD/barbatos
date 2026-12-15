@@ -21,8 +21,9 @@ use super::slot::{
 };
 use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod, SpecTapRequest};
 use super::{
-    qwen4_batch_spec_max_b, Qwen4Executor, QWEN4_BATCH_SPEC_MAX_K, QWEN4_BATCH_SPEC_MAX_ROWS,
-    QWEN4_MAX_BATCH_DECODE, QWEN4_MAX_EXEC_ROWS, QWEN4_QSA_MAX_IDX_BLOCKS,
+    qwen4_batch_spec_max_b, qwen4_max_batch_decode, Qwen4Executor, QWEN4_BATCH_SPEC_MAX_K,
+    QWEN4_BATCH_SPEC_MAX_ROWS, QWEN4_MAX_BATCH_DECODE, QWEN4_MAX_EXEC_ROWS,
+    QWEN4_QSA_MAX_IDX_BLOCKS,
 };
 
 struct ForwardCtx {
@@ -847,9 +848,10 @@ impl Qwen4Executor {
                 slot.pos as i32
             }
             Qwen4SlotTarget::Batch(slots) => {
-                if slots.len() != rows || rows > QWEN4_MAX_BATCH_DECODE {
+                let max_batch = qwen4_max_batch_decode();
+                if slots.len() != rows || rows > max_batch {
                     bail!(
-                        "Qwen4 batch size mismatch: slots={} tokens={} (max={QWEN4_MAX_BATCH_DECODE})",
+                        "Qwen4 batch size mismatch: slots={} tokens={} (max={max_batch})",
                         slots.len(),
                         rows
                     );
@@ -1244,6 +1246,13 @@ impl Qwen4Executor {
                         (g.n_embd, g.hc_count, g.hc_lowrank, g.n_ff_shared),
                     )
                 }
+                Qwen4SlotTarget::Batch(_) => super::verify_fast::Paths::for_batch_decode64(
+                    barbatos_cuda_sys::backend_caps().backend_kind
+                        == barbatos_cuda_sys::GpuBackendKind::Cuda,
+                    qwen4_max_batch_decode(),
+                    rows,
+                    (g.n_embd, g.hc_count, g.hc_lowrank, g.n_ff_shared),
+                ),
                 _ => Default::default(),
             },
             rows,
@@ -1937,7 +1946,7 @@ impl Qwen4Executor {
         let hc_dim = ctx.hc_dim;
         let st = self.stream.raw();
         let attn_q8_ready = rows >= 1
-            && (rows <= QWEN4_MAX_BATCH_DECODE || ctx.fast.hc)
+            && (rows <= QWEN4_MAX_BATCH_DECODE || ctx.fast.hc || ctx.fast.decode64)
             && hc_c == 4
             && (h_dim & 31) == 0
             && g.hc_lowrank == 256
@@ -2104,6 +2113,7 @@ impl Qwen4Executor {
         let route = super::verify_dispatch::gemm_q6_route(
             cfg!(target_os = "linux"),
             ctx.fast.gemm,
+            ctx.fast.decode64,
             rows,
             h_dim as usize,
             gemm_tiles,
@@ -2639,7 +2649,8 @@ impl Qwen4Executor {
         }
         let outproj_route = super::verify_dispatch::q8_outproj32_route(
             cfg!(target_os = "linux"),
-            super::verify_fast::bf16_gemm32_enabled(),
+            ctx.fast.decode64 || super::verify_fast::bf16_gemm32_enabled(),
+            ctx.fast.decode64,
             rows,
             h_dim as usize,
             v_dim as usize,
@@ -2702,6 +2713,7 @@ impl Qwen4Executor {
         let route = super::verify_dispatch::gemm_q6_route(
             cfg!(target_os = "linux"),
             ctx.fast.gemm,
+            ctx.fast.decode64,
             rows,
             h_dim as usize,
             gemm_tiles,
@@ -3648,7 +3660,8 @@ impl Qwen4Executor {
         }
         let outproj_route = super::verify_dispatch::q8_outproj32_route(
             cfg!(target_os = "linux"),
-            super::verify_fast::bf16_gemm32_enabled(),
+            ctx.fast.decode64 || super::verify_fast::bf16_gemm32_enabled(),
+            ctx.fast.decode64,
             rows,
             h_dim as usize,
             q_dim as usize,
@@ -3684,7 +3697,7 @@ impl Qwen4Executor {
         let hc_ffn = &self.weights.layers[l].hc_ffn;
         let mut ffn_q8_ready = false;
         if rows >= 1
-            && (rows <= QWEN4_MAX_BATCH_DECODE || ctx.fast.hc)
+            && (rows <= QWEN4_MAX_BATCH_DECODE || ctx.fast.hc || ctx.fast.decode64)
             && hc_c == 4
             && (hc_dim & 31) == 0
             && g.hc_lowrank == 256
@@ -3850,7 +3863,8 @@ impl Qwen4Executor {
         // Router consumes FP32 activations directly (Pitfall #6!)
         let router_route = super::verify_dispatch::bf16_gemm32_route(
             cfg!(target_os = "linux"),
-            super::verify_fast::bf16_gemm32_enabled(),
+            ctx.fast.decode64 || super::verify_fast::bf16_gemm32_enabled(),
+            ctx.fast.decode64,
             rows,
             g.n_expert,
             h_dim as usize,
@@ -3950,7 +3964,7 @@ impl Qwen4Executor {
                     st,
                 )
             })?;
-        } else if (rows <= QWEN4_MAX_BATCH_DECODE || ctx.fast.shared)
+        } else if (rows <= QWEN4_MAX_BATCH_DECODE || ctx.fast.shared || ctx.fast.decode64)
             && (h_dim & 127) == 0
             && (g.n_ff_shared & 31) == 0
             && g.n_ff_shared >= 64
@@ -3969,6 +3983,7 @@ impl Qwen4Executor {
             let route = super::verify_dispatch::shexp_route(
                 cfg!(target_os = "linux"),
                 ctx.fast.shared,
+                ctx.fast.decode64,
                 rows,
                 h_dim as usize,
                 g.n_ff_shared,
@@ -4281,7 +4296,7 @@ impl Qwen4Executor {
                 (self.scratch.h_cur.as_ptr() as *const f32).add(mixed_p * (hc_dim as usize))
             };
             let out_q8_multi = dec_rows >= 1
-                && dec_rows <= QWEN4_MAX_BATCH_DECODE
+                && (dec_rows <= QWEN4_MAX_BATCH_DECODE || ctx.fast.decode64)
                 && hc_c == 4
                 && (h_dim & 31) == 0
                 && g.hc_lowrank == 256
@@ -4306,34 +4321,50 @@ impl Qwen4Executor {
                         )
                     })?;
                 }
-                check(unsafe {
-                    ffi::barbatos_qwen4_hc_down_q8_silu_inject_multi_f32(
-                        hc.down_q8_soa.as_ref().unwrap().as_ptr(),
-                        std::ptr::null(),
-                        self.scratch.q8_act.as_ptr(),
-                        self.scratch.h_norm.as_ptr() as *const f32,
-                        self.scratch.hc_z.as_mut_ptr() as *mut f32,
-                        self.scratch.hc_inj.as_mut_ptr() as *mut f32,
-                        dec_rows_i,
-                        lr,
-                        hc_dim,
-                        hc_c,
-                        st,
-                    )
-                })?;
-                check(unsafe {
-                    ffi::barbatos_qwen4_hc_up_q8_mix_q8_multi_f32(
-                        hc.up_q8_soa.as_ref().unwrap().as_ptr(),
-                        self.scratch.hc_z.as_ptr() as *const f32,
-                        self.scratch.h_norm.as_ptr() as *const f32,
-                        std::ptr::null_mut(),
-                        self.scratch.q8_act.as_mut_ptr(),
+                if ctx.fast.decode64 {
+                    super::verify_dispatch::project_multi_hc(
+                        ctx.fast,
+                        &mut self.scratch,
+                        &self.stream,
+                        hc,
+                        dec_rows,
                         dec_rows_i,
                         h_dim,
-                        lr,
-                        st,
-                    )
-                })?;
+                        hc_c,
+                        hc_dim,
+                        false,
+                        false,
+                    )?;
+                } else {
+                    check(unsafe {
+                        ffi::barbatos_qwen4_hc_down_q8_silu_inject_multi_f32(
+                            hc.down_q8_soa.as_ref().unwrap().as_ptr(),
+                            std::ptr::null(),
+                            self.scratch.q8_act.as_ptr(),
+                            self.scratch.h_norm.as_ptr() as *const f32,
+                            self.scratch.hc_z.as_mut_ptr() as *mut f32,
+                            self.scratch.hc_inj.as_mut_ptr() as *mut f32,
+                            dec_rows_i,
+                            lr,
+                            hc_dim,
+                            hc_c,
+                            st,
+                        )
+                    })?;
+                    check(unsafe {
+                        ffi::barbatos_qwen4_hc_up_q8_mix_q8_multi_f32(
+                            hc.up_q8_soa.as_ref().unwrap().as_ptr(),
+                            self.scratch.hc_z.as_ptr() as *const f32,
+                            self.scratch.h_norm.as_ptr() as *const f32,
+                            std::ptr::null_mut(),
+                            self.scratch.q8_act.as_mut_ptr(),
+                            dec_rows_i,
+                            h_dim,
+                            lr,
+                            st,
+                        )
+                    })?;
+                }
             } else {
                 if mixed_p > 0 {
                     let dec_bytes = dec_rows * (hc_dim as usize) * 4;
@@ -4388,17 +4419,24 @@ impl Qwen4Executor {
                         )
                     })?;
                 }
-                check(unsafe {
-                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                        out_q8.as_ptr(),
-                        self.scratch.q8_act.as_ptr(),
-                        self.scratch.batch_logits.as_mut_ptr() as *mut f32,
-                        dec_rows_i,
-                        g.n_vocab as i32,
-                        h_dim,
-                        st,
-                    )
-                })?;
+                let lm_route = super::verify_dispatch::lm_head_route(
+                    cfg!(target_os = "linux"),
+                    ctx.fast.gemm,
+                    ctx.fast.decode64,
+                    dec_rows,
+                    h_dim as usize,
+                    g.n_vocab,
+                );
+                super::verify_dispatch::launch_verify_lm_head(
+                    lm_route,
+                    out_q8.as_ptr(),
+                    self.scratch.q8_act.as_ptr(),
+                    self.scratch.batch_logits.as_mut_ptr() as *mut f32,
+                    dec_rows_i,
+                    g.n_vocab as i32,
+                    h_dim,
+                    st,
+                )?;
             } else if let Some(ref out_bf) = self.weights.output {
                 check(unsafe {
                     ffi::barbatos_bf16_gemm_f32(
@@ -4419,7 +4457,7 @@ impl Qwen4Executor {
         {
             // Batched verification head (single-lane K<=8 OR multi-lane B*K<=32): fused multi-row output_hc -> Q8_1, ONE batched lm_head GEMM, + GPU sampling!
             let out_q8_multi = rows >= 2
-                && (rows <= QWEN4_MAX_BATCH_DECODE || ctx.fast.head)
+                && (rows <= QWEN4_MAX_BATCH_DECODE || ctx.fast.head || ctx.fast.decode64)
                 && hc_c == 4
                 && (h_dim & 31) == 0
                 && g.hc_lowrank == 256
@@ -4500,6 +4538,7 @@ impl Qwen4Executor {
                 let route = super::verify_dispatch::lm_head_route(
                     cfg!(target_os = "linux"),
                     ctx.fast.gemm,
+                    ctx.fast.decode64,
                     rows,
                     h_dim as usize,
                     g.n_vocab,

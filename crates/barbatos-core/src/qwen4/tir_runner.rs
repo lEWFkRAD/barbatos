@@ -596,7 +596,9 @@ impl Qwen4PeerRuntime {
         let piggyback_enabled = !*DISABLE_PIGGYBACK
             .get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_PIGGYBACK").is_ok());
         let max_chunk = self.exec.lock().max_exec_rows();
-        let max_piggy_rows = max_chunk.saturating_sub(crate::qwen4::QWEN4_MAX_BATCH_DECODE).max(64);
+        let max_piggy_rows = max_chunk
+            .saturating_sub(crate::qwen4::qwen4_max_batch_decode())
+            .max(64);
         let busy = self.active_turns.load(std::sync::atomic::Ordering::Relaxed) > 1;
         let chunk_cap = if busy { 512.min(max_piggy_rows) } else { max_chunk };
 

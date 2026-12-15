@@ -302,13 +302,20 @@ impl Qwen4PeerRuntime {
         });
         let max_b = self
             .num_chat_lanes()
-            .clamp(1, crate::qwen4::QWEN4_MAX_BATCH_DECODE);
+            .clamp(1, crate::qwen4::qwen4_max_batch_decode());
 
         let (batch, prefill_req) = {
             let mut st = self.batch_q.lock().unwrap();
             if st.queue.is_empty() && st.prefill_queue.is_empty() {
                 return;
             }
+            // Mixed prefill+decode piggyback keeps the original 24-lane cap;
+            // pure decode opens up to the latched 64-lane cap when BATCH64=1.
+            let batch_cap = if st.prefill_queue.is_empty() {
+                max_b
+            } else {
+                max_b.min(crate::qwen4::QWEN4_MAX_BATCH_DECODE)
+            };
             // Brief burst coalescing: wake immediately once all active decoders are queued;
             // allow up to 1-2ms when sibling prompts are finishing prefill or >=4 lanes are active
             // so Linux CFS wake jitter never splits C=12 into B=11+B=1, and so a prefill chunk
@@ -329,7 +336,7 @@ impl Qwen4PeerRuntime {
                 let target = if dec_cur == 0 && !st.prefill_queue.is_empty() {
                     0
                 } else {
-                    dec_cur.clamp(1, max_b)
+                    dec_cur.clamp(1, batch_cap)
                 };
                 if st.queue.len() >= target {
                     break;
@@ -360,7 +367,7 @@ impl Qwen4PeerRuntime {
                 let b = select_decode_batch_with_isolation(
                     &mut st_ref.queue,
                     |passes| prefill_queue.iter().any(|pr| pr.passes == passes),
-                    max_b,
+                    batch_cap,
                     self.df2_max_batch,
                     limit,
                     isolate_zero_draft,
