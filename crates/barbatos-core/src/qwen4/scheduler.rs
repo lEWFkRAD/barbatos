@@ -1078,19 +1078,81 @@ impl Qwen4PeerRuntime {
         (fallback_idx, self.slots[fallback_idx].lock())
     }
 
-    /// Wave D low-VRAM safeguard: when `BARBATOS_QWEN4_PAGED_KV=1` is active and GPU free VRAM
-    /// drops below `BARBATOS_QWEN4_VMM_MIN_FREE_MIB` (default 2,560 MiB for <=32-slot pools,
-    /// 1,536 MiB for >32-slot pools; 0 disables reclaim), proactively unmap VMM
-    /// KV pages from unlocked idle slots (oldest background slots first, then oldest interactive
-    /// slots, always keeping at least one warm slot intact) until free VRAM rises above
-    /// `target + 1,024 MiB` hysteresis. Prevents low-VRAM CUDA-graph / snapshot skipping under
-    /// shared-GPU workloads (e.g. BF16 PLE + TTS/sidecars).
+    /// Wave D low-VRAM safeguard + proactive stateless idle KV hygiene:
+    /// 1. When `BARBATOS_QWEN4_STATELESS_IDLE_SECS` (default 300s, 0 disables) is active,
+    ///    non-blockingly unmap VMM KV pages from unlocked idle `session_id = None` slots
+    ///    untouched for at least that TTL (cleans up one-shot vision, ping, and test turns).
+    /// 2. When GPU free VRAM drops below `BARBATOS_QWEN4_VMM_MIN_FREE_MIB` (default 2,560 MiB
+    ///    for <=32-slot pools, 1,536 MiB for >32-slot pools; 0 disables reclaim), proactively
+    ///    unmap unlocked idle VMM slots ordered by `(!is_background, has_session_id, last_used)`
+    ///    so background slots go first, stateless slots second, and named interactive sessions
+    ///    are protected last, until free VRAM rises above `target + 1,024 MiB`.
     pub(super) fn maybe_reclaim_idle_vmm_slots(&self, pool: usize) {
         static VMM_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*VMM_ENABLED
             .get_or_init(|| std::env::var("BARBATOS_QWEN4_PAGED_KV").as_deref() == Ok("1"))
         {
             return;
+        }
+        static STATELESS_IDLE_SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let stateless_ttl = *STATELESS_IDLE_SECS.get_or_init(|| {
+            std::env::var("BARBATOS_QWEN4_STATELESS_IDLE_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(300)
+        });
+        if stateless_ttl > 0 {
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut stale_idxs: Vec<usize> = Vec::new();
+            for i in 0..pool.min(self.slots.len()) {
+                if let Some(g) = self.slots[i].try_lock() {
+                    if g.vmm_paged
+                        && g.kv_physical_bytes() > 0
+                        && is_stale_stateless_slot(
+                            g.session_id.is_some(),
+                            g.last_used_unix,
+                            now_unix,
+                            stateless_ttl,
+                        )
+                    {
+                        stale_idxs.push(i);
+                    }
+                }
+            }
+            if !stale_idxs.is_empty() {
+                let mut reclaimed_slots = 0usize;
+                let mut reclaimed_bytes = 0usize;
+                for idx in stale_idxs {
+                    if let Some(mut slot) = self.slots[idx].try_lock() {
+                        let phys = slot.kv_physical_bytes();
+                        if phys == 0 || slot.session_id.is_some() {
+                            continue;
+                        }
+                        if let Some(exec) = self.exec.try_lock() {
+                            if slot.reset(&exec.stream).is_ok() {
+                                reclaimed_slots += 1;
+                                reclaimed_bytes += phys;
+                                if let Some(hint) = self.slot_pos_hints.get(idx) {
+                                    hint.store(0, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if reclaimed_slots > 0 {
+                    tracing::info!(
+                        reclaimed_slots,
+                        reclaimed_mib = reclaimed_bytes / (1024 * 1024),
+                        ttl_secs = stateless_ttl,
+                        "Wave D VMM reclaimed stale stateless idle KV pages"
+                    );
+                }
+            }
         }
         static EXPLICIT_MIN_FREE_BYTES: std::sync::OnceLock<Option<u64>> =
             std::sync::OnceLock::new();
@@ -1113,24 +1175,33 @@ impl Qwen4PeerRuntime {
             return;
         }
         let target_free = min_free.saturating_add(1024 * 1024 * 1024);
-        let mut victims: Vec<(usize, bool, u64, usize)> = Vec::new();
+        let mut victims: Vec<(usize, bool, bool, u64, usize)> = Vec::new();
         for i in 0..pool.min(self.slots.len()) {
             if let Some(g) = self.slots[i].try_lock() {
                 let phys = g.kv_physical_bytes();
                 if g.vmm_paged && phys > 0 {
-                    victims.push((i, g.is_background, g.last_used_unix, phys));
+                    victims.push((
+                        i,
+                        g.is_background,
+                        g.session_id.is_some(),
+                        g.last_used_unix,
+                        phys,
+                    ));
                 }
             }
         }
         if victims.len() <= 1 {
             return;
         }
-        // Reclaim oldest background slots first, then oldest interactive slots.
-        victims.sort_by_key(|&(_, is_bg, last_used, _)| (!is_bg, last_used));
+        // Reclaim oldest background slots first, then oldest stateless slots, protecting
+        // named interactive sessions (`session_id = Some(...)`) last.
+        victims.sort_by_key(|&(_, is_bg, has_session, last_used, _)| {
+            vmm_eviction_order_key(is_bg, has_session, last_used)
+        });
         let max_reclaim = victims.len().saturating_sub(1);
         let mut reclaimed_slots = 0usize;
         let mut reclaimed_bytes = 0usize;
-        for &(idx, _, _, _) in victims.iter().take(max_reclaim) {
+        for &(idx, _, _, _, _) in victims.iter().take(max_reclaim) {
             if let Some(mut slot) = self.slots[idx].try_lock() {
                 let phys = slot.kv_physical_bytes();
                 if phys == 0 {
@@ -1140,6 +1211,9 @@ impl Qwen4PeerRuntime {
                 if slot.reset(&exec.stream).is_ok() {
                     reclaimed_slots += 1;
                     reclaimed_bytes += phys;
+                    if let Some(hint) = self.slot_pos_hints.get(idx) {
+                        hint.store(0, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 drop(exec);
             }
@@ -1158,6 +1232,29 @@ impl Qwen4PeerRuntime {
             );
         }
     }
+}
+
+/// Eviction sort key for Wave D VMM low-VRAM reclaim:
+/// background slots first, then stateless (`session_id = None`) slots, then named interactive
+/// sessions (`session_id = Some(...)`), oldest `last_used_unix` first within each tier.
+#[inline]
+pub(super) fn vmm_eviction_order_key(
+    is_background: bool,
+    has_session_id: bool,
+    last_used_unix: u64,
+) -> (bool, bool, u64) {
+    (!is_background, has_session_id, last_used_unix)
+}
+
+/// Returns true when an idle stateless slot (`session_id = None`) has exceeded the idle TTL.
+#[inline]
+pub(super) fn is_stale_stateless_slot(
+    has_session_id: bool,
+    last_used_unix: u64,
+    now_unix: u64,
+    ttl_secs: u64,
+) -> bool {
+    ttl_secs > 0 && !has_session_id && now_unix.saturating_sub(last_used_unix) >= ttl_secs
 }
 
 /// Pop at most one compatible prefill chunk to piggyback onto a decode batch, paced so
@@ -1731,5 +1828,31 @@ mod bm_queue_tests {
         // Background-only decode pops immediately with zero cooldown.
         assert!(pop_paced_piggyback_prefill(&mut pq, 1, false, &mut bg_cd, &mut int_cd, 3, 1).is_some());
         assert!(pq.is_empty());
+    }
+
+    #[test]
+    fn vmm_eviction_order_protects_named_sessions_over_stateless_and_bg() {
+        let mut items = vec![
+            ("named_old", vmm_eviction_order_key(false, true, 100)),
+            ("stateless_new", vmm_eviction_order_key(false, false, 500)),
+            ("stateless_old", vmm_eviction_order_key(false, false, 200)),
+            ("bg_new", vmm_eviction_order_key(true, true, 900)),
+            ("bg_stateless", vmm_eviction_order_key(true, false, 800)),
+        ];
+        items.sort_by_key(|x| x.1);
+        let order: Vec<&str> = items.into_iter().map(|x| x.0).collect();
+        assert_eq!(
+            order,
+            vec!["bg_stateless", "bg_new", "stateless_old", "stateless_new", "named_old"]
+        );
+    }
+
+    #[test]
+    fn stale_stateless_slot_ttl_respects_session_id_and_zero_disable() {
+        assert!(is_stale_stateless_slot(false, 100, 400, 300));
+        assert!(is_stale_stateless_slot(false, 0, 500, 300));
+        assert!(!is_stale_stateless_slot(false, 200, 400, 300));
+        assert!(!is_stale_stateless_slot(true, 100, 1000, 300));
+        assert!(!is_stale_stateless_slot(false, 100, 1000, 0));
     }
 }
