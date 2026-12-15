@@ -1403,3 +1403,128 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 }
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    pub fn barbatos_qwen4_ple_dilated_conv_add_indirect_f32(
+        h_inout: *mut f32,
+        gated_raw: *const f32,
+        gated_normed: *const f32,
+        conv_w_f16: *const u16,
+        hist_ptr_dev: *const u64,
+        rows: i32,
+        c_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_gdn_conv1d_silu_indirect_f32(
+        qkv_in: *const f32,
+        conv_w: *const f32,
+        conv_state_ptr_dev: *const u64,
+        qkv_out: *mut f32,
+        rows: i32,
+        conv_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_gdn_recurrence_indirect_f32(
+        qkv_silu: *const f32,
+        alpha: *const f32,
+        beta_raw: *const f32,
+        ssm_a: *const f32,
+        dt_bias: *const f32,
+        ssm_state_ptr_dev: *const u64,
+        out: *mut f32,
+        rows: i32,
+        num_k_heads: i32,
+        num_v_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_gdn_recurrence_fp16state_indirect_f32(
+        qkv_silu: *const f32,
+        alpha: *const f32,
+        beta_raw: *const f32,
+        ssm_a: *const f32,
+        dt_bias: *const f32,
+        ssm_state_ptr_dev: *const u64,
+        out: *mut f32,
+        rows: i32,
+        num_k_heads: i32,
+        num_v_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_qsa_kv_commit_slot_dpos_f32(
+        k_proj: *const f32,
+        v_proj: *const f32,
+        k_norm: *const f32,
+        slot_dev: *const c_void,
+        pos_dev: *const i32,
+        rows: i32,
+        n_head_kv: i32,
+        head_dim: i32,
+        n_rot: i32,
+        rope_theta: f32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_qsa_kv_commit_slot_dpos_nvfp4_f32(
+        k_proj: *const f32,
+        v_proj: *const f32,
+        k_norm: *const f32,
+        slot_dev: *const c_void,
+        pos_dev: *const i32,
+        rows: i32,
+        n_head_kv: i32,
+        head_dim: i32,
+        n_rot: i32,
+        rope_theta: f32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_qsa_indexer_prep_slot_dpos_f32(
+        idx_q_in: *const f32,
+        idx_k_in: *const f32,
+        idx_q_norm: *const f32,
+        idx_k_norm: *const f32,
+        idx_q_out: *mut f32,
+        slot_dev: *const c_void,
+        pos_dev: *const i32,
+        rows: i32,
+        n_rot: i32,
+        rope_theta: f32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_qsa_attn_gate_prefill_slot_dpos_f32(
+        q: *const f32,
+        gate: *const f32,
+        idx_q: *const f32,
+        slot_dev: *const c_void,
+        pos_dev: *const i32,
+        out: *mut f32,
+        split_scratch: *mut c_void,
+        rows: i32,
+        regime: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        head_dim: i32,
+        budget: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_qsa_attn_gate_prefill_slot_dpos_nvfp4_f32(
+        q: *const f32,
+        gate: *const f32,
+        idx_q: *const f32,
+        slot_dev: *const c_void,
+        pos_dev: *const i32,
+        out: *mut f32,
+        split_scratch: *mut c_void,
+        rows: i32,
+        regime: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        head_dim: i32,
+        budget: i32,
+        stream: *mut c_void,
+    ) -> i32;
+}

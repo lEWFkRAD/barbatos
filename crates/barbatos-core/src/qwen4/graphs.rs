@@ -55,6 +55,8 @@ pub(super) const QWEN4_MAX_SLOT_SAMPLED_GRAPH_CACHE: usize = 2;
 /// Holds both steady-state single-lane verify buckets (`rows = 4` and `rows = 8`) plus 1
 /// scratch entry for rare end-of-turn tail lengths without evicting either hot bucket.
 pub(super) const QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE: usize = 3;
+/// Bounded cache for slot-agnostic bucketed piggyback graphs (`M ∈ {128, 256}`, exact + sparse regimes).
+pub(super) const QWEN4_MAX_MIXED_GRAPH_CACHE: usize = 16;
 
 /// Minimum free GPU VRAM preserved before instantiating a new CUDA Graph (384 MiB default).
 /// Override via `BARBATOS_QWEN4_GRAPH_MIN_FREE_MIB`.
@@ -292,14 +294,17 @@ pub struct Qwen4GraphConfigKey {
 
 impl Qwen4Executor {
     /// Clears executor-owned CUDA graph caches (`batch_graphs`, `batch_spec_graphs`,
-    /// `packed_spec_graphs`, and DFlash2 draft graphs) to reclaim CUDA driver memory
+    /// `packed_spec_graphs`, `mixed_graphs`, and DFlash2 draft/commit graphs) to reclaim CUDA driver memory
     /// under VRAM pressure.
     pub(super) fn evict_executor_graphs_for_vram(&mut self) -> usize {
-        let mut evicted =
-            self.batch_graphs.len() + self.batch_spec_graphs.len() + self.packed_spec_graphs.len();
+        let mut evicted = self.batch_graphs.len()
+            + self.batch_spec_graphs.len()
+            + self.packed_spec_graphs.len()
+            + self.mixed_graphs.len();
         self.batch_graphs.clear();
         self.batch_spec_graphs.clear();
         self.packed_spec_graphs.clear();
+        self.mixed_graphs.clear();
         if let Some(ref mut df2) = self.dflash2 {
             evicted += df2.clear_cached_graphs();
         }
@@ -1176,6 +1181,7 @@ impl Qwen4Executor {
             self.batch_graphs.clear();
             self.batch_spec_graphs.clear();
             self.packed_spec_graphs.clear();
+            self.mixed_graphs.clear();
         }
         // Layer 1 PLE, GDN, and QSA all read per-slot GPU pointers via device pointer tables staged
         // above, so the captured CUDA Graph depends only on `(cfg_key, b_len)` — zero cache thrash!

@@ -95,6 +95,22 @@ mod wide_spec_tests {
             }
         }
     }
+
+    #[test]
+    fn commit_taps_ring_stride_and_graph_eligibility() {
+        // On CUDA, fixed stride QDF2_MAX_COMMIT_LANES shares ONE graph cache across all B=1..=24.
+        for b in 1..=QDF2_MAX_COMMIT_LANES {
+            assert_eq!(commit_taps_ring_stride(true, b), QDF2_MAX_COMMIT_LANES);
+            assert_eq!(commit_taps_ring_stride(false, b), b);
+        }
+        assert!(commit_taps_graph_eligible(true, true, 1));
+        assert!(commit_taps_graph_eligible(true, true, 48));
+        assert!(commit_taps_graph_eligible(true, true, 64));
+        assert!(!commit_taps_graph_eligible(true, true, 0));
+        assert!(!commit_taps_graph_eligible(true, true, 65));
+        assert!(!commit_taps_graph_eligible(false, true, 8));
+        assert!(!commit_taps_graph_eligible(true, false, 8));
+    }
 }
 
 pub const QDF2_SPECIAL_START: usize = 248_044;
@@ -1382,6 +1398,9 @@ pub struct Qwen4Dflash2Runtime {
 
     // Slot-UID-agnostic draft CUDA Graphs keyed by `(batch, n_drafts, short_head, flags)` for all enabled batch widths.
     draft_many_graphs: DraftCache<CudaGraphExec, QDF2_MAX_BATCH_DRAFT_GRAPH_CACHE>,
+    // Slot-UID-agnostic tap-commit CUDA Graphs keyed by `(ring_stride, total_rows, cap0)`.
+    // On CUDA `ring_stride == QDF2_MAX_COMMIT_LANES` (24), so all B=1..=24 share ONE compact bank!
+    commit_taps_graphs: HashMap<(usize, usize, usize), CudaGraphExec>,
     pub graph_captures: u64,
     pub graph_replays: u64,
     pub total_steps: u64,
@@ -1461,6 +1480,26 @@ impl Qwen4Dflash2BatchStats {
     }
 }
 const QDF2_MAX_BATCH_DRAFT_GRAPH_CACHE: usize = 32;
+const QDF2_MAX_COMMIT_GRAPH_CACHE: usize = 64;
+const QDF2_COMMIT_GRAPH_MAX_ROWS: usize = 64;
+
+#[inline]
+pub(crate) fn commit_taps_ring_stride(is_cuda: bool, batch: usize) -> usize {
+    if is_cuda {
+        QDF2_MAX_COMMIT_LANES
+    } else {
+        batch
+    }
+}
+
+#[inline]
+pub(crate) fn commit_taps_graph_eligible(
+    supports_graphs: bool,
+    graphs_enabled: bool,
+    total_rows: usize,
+) -> bool {
+    supports_graphs && graphs_enabled && total_rows > 0 && total_rows <= QDF2_COMMIT_GRAPH_MAX_ROWS
+}
 
 impl Qwen4Dflash2Runtime {
     /// Record one lane's verified DFlash2 block into both global and per-`B`-bucket counters.
@@ -1472,8 +1511,9 @@ impl Qwen4Dflash2Runtime {
     }
     /// Clears cached DFlash2 slot-agnostic CUDA Graphs to reclaim driver memory.
     pub fn clear_cached_graphs(&mut self) -> usize {
-        let n = self.draft_many_graphs.len();
+        let n = self.draft_many_graphs.len() + self.commit_taps_graphs.len();
         self.draft_many_graphs.clear();
+        self.commit_taps_graphs.clear();
         n
     }
     pub fn new(weights: Qwen4Dflash2Weights) -> Result<Self> {
@@ -1622,6 +1662,7 @@ impl Qwen4Dflash2Runtime {
             draft_many_graphs: DraftCache::new(
                 std::env::var("BARBATOS_QWEN4_DRAFT_LRU").as_deref() == Ok("1"),
             ),
+            commit_taps_graphs: HashMap::new(),
             graph_captures: 0,
             graph_replays: 0,
             total_steps: 0,
@@ -1831,7 +1872,10 @@ impl Qwen4Dflash2Runtime {
                 r_idx += 1;
             }
         }
-        let half = n_layers * batch;
+        let is_cuda = barbatos_cuda_sys::backend_caps().backend_kind
+            == barbatos_cuda_sys::GpuBackendKind::Cuda;
+        let ring_stride = commit_taps_ring_stride(is_cuda, batch);
+        let half = n_layers * ring_stride;
         let rings_u64 = unsafe {
             std::slice::from_raw_parts_mut(
                 self.commit_rings_pinned.as_mut_ptr() as *mut u64,
@@ -1839,9 +1883,19 @@ impl Qwen4Dflash2Runtime {
             )
         };
         for l in 0..n_layers {
-            for bi in 0..batch {
-                rings_u64[l * batch + bi] = df2_slots[bi].k_ring[l].as_ptr() as u64;
-                rings_u64[half + l * batch + bi] = df2_slots[bi].v_ring[l].as_ptr() as u64;
+            let k0 = df2_slots[0].k_ring[l].as_ptr() as u64;
+            let v0 = df2_slots[0].v_ring[l].as_ptr() as u64;
+            for bi in 0..ring_stride {
+                let (kr, vr) = if bi < batch {
+                    (
+                        df2_slots[bi].k_ring[l].as_ptr() as u64,
+                        df2_slots[bi].v_ring[l].as_ptr() as u64,
+                    )
+                } else {
+                    (k0, v0)
+                };
+                rings_u64[l * ring_stride + bi] = kr;
+                rings_u64[half + l * ring_stride + bi] = vr;
             }
         }
         let meta_bytes = total_rows * 3 * 4;
@@ -1855,6 +1909,113 @@ impl Qwen4Dflash2Runtime {
             stream,
         )?;
 
+        static DISABLE_COMMIT_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let graphs_enabled = !*DISABLE_COMMIT_GRAPH.get_or_init(|| {
+            let d1 = std::env::var("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH")
+                .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(false);
+            let d2 = std::env::var("BARBATOS_QWEN4_DISABLE_GRAPH")
+                .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(false);
+            let prof = std::env::var("BARBATOS_QWEN4_PROFILE").as_deref() == Ok("1");
+            d1 || d2 || prof
+        });
+        let use_graph = commit_taps_graph_eligible(
+            barbatos_cuda_sys::backend_caps().supports_graphs,
+            graphs_enabled,
+            total_rows,
+        );
+        let gkey = (ring_stride, total_rows, cap0);
+        let shape = GraphShape::new(GraphBank::CommitTaps, ring_stride, total_rows, is_cuda);
+        let mut ran_via_graph = false;
+        if use_graph {
+            if let Some(graph) = self.commit_taps_graphs.get(&gkey) {
+                graph.launch(stream)?;
+                self.graph_probe.hit(shape);
+                self.graph_replays += 1;
+                ran_via_graph = true;
+            } else {
+                self.graph_probe.miss(shape);
+                let min_free = crate::qwen4::graphs::graph_capture_min_free_bytes();
+                let mut can_capture = crate::qwen4::graphs::has_free_vram_bytes(min_free);
+                if !can_capture {
+                    let evicted = self.clear_cached_graphs();
+                    can_capture = crate::qwen4::graphs::has_free_vram_bytes(min_free);
+                    if !can_capture {
+                        tracing::warn!(
+                            batch,
+                            total_rows,
+                            evicted,
+                            free_mib = crate::qwen4::graphs::cuda_free_vram_bytes().unwrap_or(0)
+                                / (1024 * 1024),
+                            min_free_mib = min_free / (1024 * 1024),
+                            "skipping DFlash2 commit_taps_batch CUDA graph capture due to low free VRAM; running eager"
+                        );
+                    }
+                }
+                if can_capture {
+                    let mut measurement = self.graph_probe.start();
+                    stream.sync()?;
+                    measurement.synced();
+                    CudaGraphExec::begin_capture(stream)?;
+                    let res =
+                        self.launch_commit_taps_batch_kernels(ring_stride, total_rows, cap0, stream);
+                    measurement.recorded();
+                    let graph = CudaGraphExec::end_capture(stream);
+                    measurement.instantiated();
+                    res?;
+                    match graph {
+                        Ok(graph) => {
+                            let before_insert = self.commit_taps_graphs.len().saturating_add(1);
+                            crate::qwen4::graphs::evict_one_prefer_pred(
+                                &mut self.commit_taps_graphs,
+                                QDF2_MAX_COMMIT_GRAPH_CACHE,
+                                |k| k.1 > 48,
+                            );
+                            graph.launch(stream)?;
+                            self.commit_taps_graphs.insert(gkey, graph);
+                            self.graph_probe.filled(
+                                shape,
+                                measurement,
+                                before_insert.saturating_sub(self.commit_taps_graphs.len()),
+                            );
+                            self.graph_captures += 1;
+                            ran_via_graph = true;
+                        }
+                        Err(e) => {
+                            let evicted = self.clear_cached_graphs();
+                            tracing::warn!(
+                                batch,
+                                total_rows,
+                                evicted,
+                                error = %e,
+                                "DFlash2 commit_taps_batch CUDA graph instantiate failed; falling back to eager"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !ran_via_graph {
+            self.launch_commit_taps_batch_kernels(ring_stride, total_rows, cap0, stream)?;
+        }
+
+        for bi in 0..batch {
+            if counts[bi] > 0 {
+                df2_slots[bi].note(pos0s[bi], counts[bi]);
+            }
+        }
+        Ok(())
+    }
+
+    fn launch_commit_taps_batch_kernels(
+        &mut self,
+        ring_stride: usize,
+        total_rows: usize,
+        cap0: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let n_layers = self.weights.layers.len().max(1);
         let st = stream.raw();
         let eps = self.weights.cfg.rms_norm_eps;
         let rope_theta = self.weights.cfg.rope_theta;
@@ -2001,18 +2162,12 @@ impl Qwen4Dflash2Runtime {
                 self.commit_k_rings_dev.as_ptr() as *const u64,
                 self.commit_v_rings_dev.as_ptr() as *const u64,
                 n_layers as i32,
-                batch as i32,
+                ring_stride as i32,
                 total_rows_i,
                 cap0 as i32,
                 st,
             )
         })?;
-
-        for bi in 0..batch {
-            if counts[bi] > 0 {
-                df2_slots[bi].note(pos0s[bi], counts[bi]);
-            }
-        }
         Ok(())
     }
 

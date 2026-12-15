@@ -2693,6 +2693,129 @@ int32_t barbatos_qwen4_bridge_draft_to_verify(
     void* stream
 );
 
+// Slot-agnostic / dynamic-position indirect prefill helpers for CUDA-Graphed Bucketed Piggyback.
+int32_t barbatos_qwen4_ple_dilated_conv_add_indirect_f32(
+    float* h_inout,
+    const float* gated_raw,
+    const float* gated_normed,
+    const uint16_t* conv_w_f16,
+    const uint64_t* hist_ptr_dev,
+    int32_t rows,
+    int32_t C,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_conv1d_silu_indirect_f32(
+    const float* qkv_in,
+    const float* conv_w,
+    const uint64_t* conv_state_ptr_dev,
+    float* qkv_out,
+    int32_t rows,
+    int32_t conv_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_recurrence_indirect_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_state_ptr_dev,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_recurrence_fp16state_indirect_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_state_ptr_dev,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_qsa_kv_commit_slot_dpos_f32(
+    const float* k_proj,
+    const float* v_proj,
+    const float* k_norm,
+    const void* slot_dev,
+    const int32_t* pos_dev,
+    int32_t rows,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+int32_t barbatos_qwen4_qsa_kv_commit_slot_dpos_nvfp4_f32(
+    const float* k_proj,
+    const float* v_proj,
+    const float* k_norm,
+    const void* slot_dev,
+    const int32_t* pos_dev,
+    int32_t rows,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+int32_t barbatos_qwen4_qsa_indexer_prep_slot_dpos_f32(
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    float* idx_q_out,
+    const void* slot_dev,
+    const int32_t* pos_dev,
+    int32_t rows,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+int32_t barbatos_qwen4_qsa_attn_gate_prefill_slot_dpos_f32(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const void* slot_dev,
+    const int32_t* pos_dev,
+    float* out,
+    void* split_scratch,
+    int32_t rows,
+    int32_t regime,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t budget,
+    void* stream
+);
+int32_t barbatos_qwen4_qsa_attn_gate_prefill_slot_dpos_nvfp4_f32(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const void* slot_dev,
+    const int32_t* pos_dev,
+    float* out,
+    void* split_scratch,
+    int32_t rows,
+    int32_t regime,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t budget,
+    void* stream
+);
+
 #ifdef __cplusplus
 }
 #endif
