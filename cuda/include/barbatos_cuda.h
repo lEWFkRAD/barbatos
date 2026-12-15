@@ -2001,6 +2001,30 @@ int32_t barbatos_bf16_gemm_64_f32(
     int32_t in_dim,
     void* stream
 );
+
+// Native Blackwell NVFP4 dense GEMM (qwen4_nvfp4_dense.cu).
+// w_nvfp4: [out_dim][in_dim/64][36] 36-byte NVFP4 blocks; x_f32: [rows, in_dim] FP32.
+// scratch: see barbatos_qwen4_nvfp4_dense_scratch_bytes(rows, in_dim).
+int32_t barbatos_qwen4_nvfp4_dense_gemm_f32(
+    const void* w_nvfp4,
+    float w_gscale,
+    const float* x_f32,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* scratch,
+    void* stream
+);
+size_t barbatos_qwen4_nvfp4_dense_scratch_bytes(int32_t rows, int32_t in_dim);
+// Elementwise SwiGLU: out[i] = silu(gate[i]) * up[i] over n FP32 elements.
+int32_t barbatos_qwen4_nvfp4_dense_swiglu_f32(
+    const float* gate,
+    const float* up,
+    float* out,
+    int32_t n,
+    void* stream
+);
 #endif
 
 int32_t barbatos_qwen4_hc_up_q8_mix_preq_f32(

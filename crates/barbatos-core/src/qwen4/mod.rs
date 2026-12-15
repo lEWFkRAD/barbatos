@@ -24,7 +24,6 @@ pub mod speculative;
 pub mod tir_runner;
 mod verify_dispatch;
 mod verify_fast;
-#[allow(dead_code)]
 pub(crate) mod nvfp4_dense;
 pub mod vision;
 pub mod vision_preprocess;
@@ -147,6 +146,27 @@ pub fn qwen4_gdn_state_fp16() -> bool {
     *ENABLED.get_or_init(|| {
         cfg!(target_os = "linux")
             && std::env::var("BARBATOS_QWEN4_GDN_STATE_FP16").as_deref() == Ok("1")
+    })
+}
+
+/// Opt-in Blackwell NVFP4 dense weights (`BARBATOS_QWEN4_NVFP4_DENSE=1`, Linux only).
+/// Default `false` keeps the exact Q8_0 SoA load path and VRAM footprint.
+/// Latched once so weight loading and forward dispatch always agree.
+pub fn qwen4_nvfp4_dense() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(target_os = "linux")
+            && std::env::var("BARBATOS_QWEN4_NVFP4_DENSE").as_deref() == Ok("1")
+    })
+}
+
+/// Opt-in NVFP4 LM head (`BARBATOS_QWEN4_NVFP4_LM_HEAD=1`, Linux only), independent
+/// of `qwen4_nvfp4_dense()` so the LM head can be A/B tested on its own.
+pub fn qwen4_nvfp4_dense_lm_head() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(target_os = "linux")
+            && std::env::var("BARBATOS_QWEN4_NVFP4_LM_HEAD").as_deref() == Ok("1")
     })
 }
 

@@ -75,6 +75,7 @@ const fn build_ue4m3() -> [f32; 127] {
 
 /// Decode a positive E4M3 (UE4M3) scale code.
 #[inline]
+#[allow(dead_code)]
 pub fn ue4m3_to_f32(code: u8) -> f32 {
     let c = (code & 0x7f) as usize;
     if c >= UE4M3.len() {
@@ -89,6 +90,7 @@ const E2M1_MAG: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
 
 /// Decode an E2M1 nibble (bit 3 is the sign, bits 0..2 are the magnitude code).
 #[inline]
+#[allow(dead_code)]
 pub fn e2m1_to_f32(nib: u8) -> f32 {
     let v = E2M1_MAG[(nib & 7) as usize];
     if nib & 8 != 0 {
@@ -278,6 +280,7 @@ pub fn fp16_to_f32(h: u16) -> f32 {
 
 /// Encode f32 to IEEE binary16 bits (round-to-nearest, matches Q8_0 `d` storage).
 #[inline]
+#[allow(dead_code)]
 pub fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
@@ -318,6 +321,7 @@ pub fn q8_0_bytes(rows: usize, cols: usize) -> Result<u64> {
 }
 
 /// Byte footprint of a `[rows, cols]` matrix in NVFP4 (`36 B / 64 values`).
+#[allow(dead_code)]
 pub fn nvfp4_bytes(rows: usize, cols: usize) -> Result<u64> {
     if cols == 0 || cols % NVFP4_BLOCK_ELEMS != 0 {
         return err(format!(
@@ -331,6 +335,7 @@ pub fn nvfp4_bytes(rows: usize, cols: usize) -> Result<u64> {
 }
 
 /// Exact compression ratio as the irreducible fraction `nvfp4/q8 = 9/17 ≈ 0.5294`.
+#[allow(dead_code)]
 pub fn nvfp4_over_q8_0_ratio() -> (u64, u64) {
     (9, 17)
 }
@@ -713,6 +718,7 @@ pub fn q8_0_soa_to_nvfp4_blocks(raw_soa: &[u8], rows: usize, cols: usize) -> Res
 
 /// Decode one row of a packed NVFP4 matrix `[rows][cols/64][36]` with its global
 /// scale into `cols` f32 values. Host reference matching the CUDA decoder.
+#[allow(dead_code)]
 pub fn nvfp4_dequant_row(
     packed: &[u8],
     rows: usize,
@@ -754,6 +760,7 @@ pub fn nvfp4_dequant_row(
 }
 
 /// Decode a whole packed NVFP4 matrix to row-major f32 `[rows, cols]`.
+#[allow(dead_code)]
 pub fn nvfp4_dequant_matrix(
     packed: &[u8],
     rows: usize,
@@ -775,6 +782,7 @@ pub fn nvfp4_dequant_matrix(
 /// Qwen4 dense-family byte savings: exact per-tensor sums for the 40-layer model
 /// (given `n_qsa` full-attention/QSA layers, the rest GDN). Returns
 /// `(q8_0_soa_bytes, nvfp4_bytes)` for the dense + LM-head set that should convert.
+#[allow(dead_code)]
 pub fn qwen4_dense_byte_footprint(n_qsa: usize) -> (u64, u64) {
     let n_layers = 40u64;
     let n_gdn = n_layers - n_qsa as u64;

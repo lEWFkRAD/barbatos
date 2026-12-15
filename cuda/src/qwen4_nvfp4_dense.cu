@@ -827,6 +827,18 @@ inline size_t qw4_align256(size_t v) {
     return (v + 255u) & ~(size_t) 255u;
 }
 
+__global__ void __launch_bounds__(256) k_qw4_swiglu_f32(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    int64_t n
+) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = gate[i];
+    out[i] = (g / (1.0f + expf(-g))) * up[i];
+}
+
 }  // namespace
 
 extern "C" {
@@ -1024,6 +1036,20 @@ int32_t barbatos_qwen4_nvfp4_host_gemm_f32(
         }
     }
     return BARBATOS_QWEN4_NVFP4_OK;
+}
+
+int32_t barbatos_qwen4_nvfp4_dense_swiglu_f32(
+    const float* gate,
+    const float* up,
+    float* out,
+    int32_t n,
+    void* stream
+) {
+    if (!gate || !up || !out || n < 0) return BARBATOS_QWEN4_NVFP4_ERR_ARG;
+    if (n == 0) return BARBATOS_QWEN4_NVFP4_OK;
+    const unsigned grid = (unsigned) (((int64_t) n + 255) / 256);
+    k_qw4_swiglu_f32<<<grid, 256, 0, (cudaStream_t) stream>>>(gate, up, out, (int64_t) n);
+    return (int32_t) cudaGetLastError();
 }
 
 }  // extern "C"
