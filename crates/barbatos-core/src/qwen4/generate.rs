@@ -1491,9 +1491,20 @@ impl Qwen4PeerRuntime {
         // Always reserve answer tokens at the tail of `max_tokens` so `thinking_level=max`
         // (`reasoning_budget_tokens: None`) and multi-hop TIR turns cleanly close `</think>`
         // before hitting `finish_reason=length` with zero visible content (preventing empty retries).
-        let answer_reserve = (max_tokens / 4).min(2048);
-        let hard_think_ceiling =
-            (max_tokens > 256).then(|| max_tokens.saturating_sub(answer_reserve).max(128));
+        // Optional `BARBATOS_QWEN4_DEFAULT_THINK_CAP` caps unbounded callers (`reasoning_budget_tokens: None`)
+        // without overriding explicit per-request `reasoning_budget_tokens`.
+        static DEFAULT_THINK_CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let default_think_cap = *DEFAULT_THINK_CAP.get_or_init(|| {
+            std::env::var("BARBATOS_QWEN4_DEFAULT_THINK_CAP")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+        });
+        let hard_think_ceiling = effective_think_ceiling(
+            max_tokens,
+            prepared.reasoning_budget_tokens,
+            default_think_cap,
+        );
         let mut loop_guard = Qwen4LoopGuard::new_with_ceiling(
             prepared.reasoning_budget_tokens,
             hard_think_ceiling,
@@ -2319,10 +2330,22 @@ impl Qwen4PeerRuntime {
         }
         let elapsed = t_dec.elapsed().as_secs_f64().max(1e-6);
         let final_tps = ps.out_ids.len() as f64 / elapsed;
-        slot.last_used_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(slot.last_used_unix);
+        let stateless_vision =
+            prepared.vision.is_some() && slot.session_id.is_none() && slot.vmm_paged;
+        if stateless_vision {
+            // One-shot vision turns embed unique image patch KV that will never get a prefix hit.
+            // Release VMM pages non-blockingly if the executor is free; otherwise mark `last_used_unix = 0`
+            // so the next stateless TTL sweep reclaims the slot immediately without stalling this reply.
+            if let Some(exec) = self.exec.try_lock() {
+                let _ = slot.reset(&exec.stream);
+            }
+            slot.last_used_unix = 0;
+        } else {
+            slot.last_used_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(slot.last_used_unix);
+        }
         {
             use std::sync::atomic::Ordering::Relaxed;
             self.total_completed_turns.fetch_add(1, Relaxed);
@@ -2458,6 +2481,25 @@ impl Qwen4PeerRuntime {
     }
 }
 
+/// Compute the hard `<think>` token ceiling for a turn: reserves answer tokens from `max_tokens`,
+/// and when the caller left `reasoning_budget_tokens` unset (`None`), applies optional server-side
+/// `default_think_cap` (`BARBATOS_QWEN4_DEFAULT_THINK_CAP`) so runaway unbounded thinking wraps up
+/// cleanly instead of burning 14K+ tokens.
+#[inline]
+pub(super) fn effective_think_ceiling(
+    max_tokens: usize,
+    explicit_budget: Option<usize>,
+    default_think_cap: usize,
+) -> Option<usize> {
+    let answer_reserve = (max_tokens / 4).min(2048);
+    let base = (max_tokens > 256).then(|| max_tokens.saturating_sub(answer_reserve).max(128));
+    if explicit_budget.is_none() && default_think_cap > 0 {
+        base.map(|c| c.min(default_think_cap.max(128)))
+    } else {
+        base
+    }
+}
+
 #[cfg(test)]
 mod logprob_tests {
     use super::*;
@@ -2504,6 +2546,21 @@ mod logprob_tests {
         assert!(lp.logprob.is_finite());
         assert!(lp.logprob <= (0.05f64 + 1e-6).ln());
         assert!(lp.top_logprobs.is_empty());
+    }
+
+    #[test]
+    fn effective_think_ceiling_caps_unbounded_only_when_configured() {
+        use super::effective_think_ceiling;
+
+        // Default (cap=0) matches legacy `max_tokens - min(max_tokens/4, 2048)`.
+        assert_eq!(effective_think_ceiling(16384, None, 0), Some(14336));
+        assert_eq!(effective_think_ceiling(256, None, 6144), None);
+
+        // Configured default cap applies to unbounded callers (`None`), never overrides explicit budget.
+        assert_eq!(effective_think_ceiling(16384, None, 6144), Some(6144));
+        assert_eq!(effective_think_ceiling(4096, None, 6144), Some(3072));
+        assert_eq!(effective_think_ceiling(16384, Some(12288), 6144), Some(14336));
+        assert_eq!(effective_think_ceiling(16384, None, 32), Some(128));
     }
 }
 
