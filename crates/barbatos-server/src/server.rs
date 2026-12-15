@@ -735,6 +735,7 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
         "qwen4_dflash2_graph_captures": df_caps,
         "qwen4_dflash2_graph_replays": df_reps,
         "platos_key_loaded": p.platos_key_loaded(),
+        "qwen4_spec_flags": p.spec_flags_snapshot(),
     })
 }
 
@@ -789,7 +790,11 @@ async fn status(
                     "models": st.backend.exposed_model_count(),
                 }));
             };
-            let q_json = qwen4_runtime_status_json(&q.qwen4);
+            let mut q_json = qwen4_runtime_status_json(&q.qwen4);
+            // Only on the existing authorized standalone status branch, never on dashboards.
+            if let Some(rows) = q.qwen4.idle_graph_probe() {
+                q_json["qwen4_graph_probe"] = rows;
+            }
             let (cb_steps, cb_toks) = q.qwen4.continuous_batch_stats();
             let (df_steps, df_acc, _, _) = q.qwen4.dflash2_stats().unwrap_or((0, 0, 0, 0));
             return Json(json!({
@@ -1684,6 +1689,8 @@ struct ChatCompletionReq {
     #[serde(default, alias = "repeat_penalty")]
     repetition_penalty: Option<f32>,
     #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
     stop: Option<StopParam>,
     #[serde(default)]
     reasoning_effort: Option<String>,
@@ -2042,7 +2049,8 @@ async fn chat_completions(
                 turn_req.top_p,
                 turn_req.min_p,
             )
-            .with_penalties(q_presence, q_freq, q_rep);
+            .with_penalties(q_presence, q_freq, q_rep)
+            .with_seed(req.seed);
             let stop_sequences = req.stop.map(StopParam::into_vec).unwrap_or_default();
             let explicit_tir_off = headers
                 .get("x-basalt-tir")

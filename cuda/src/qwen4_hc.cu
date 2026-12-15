@@ -2585,6 +2585,31 @@ int32_t barbatos_qwen4_hc_up_q8_mix_q8_multi_f32(
 }
 
 
+#if defined(__linux__)
+// Separate entry point: ordinary multi-row and prefill calls retain their old dispatch.
+// Eight-row tiles use nr=min(8,rows-r0); no per-CTA storage scales with grid.y.
+int32_t barbatos_qwen4_hc_verify32_f32(
+    const void* down, const void* up, const uint16_t* inject,
+    const float* norm, void* acts, float* z, float* inj, float* mixed,
+    int32_t rows, void* stream
+) {
+    if (rows < 26 || rows > 32 || (rows & 1) || !down || !up || !norm || !acts || !z
+        || (inject && !inj)) return (int32_t)cudaErrorInvalidValue;
+    const unsigned tiles = (unsigned)((rows + 7) / 8);
+    // Input [rows,8192] Q8_1 is dead after the down projection. As in the
+    // original two-launch HC path, reuse it for [rows,2048] Q8_1 on the same stream.
+    const cudaError_t rc = barbatos_launch_pdl(
+        qwen4_hc_down_q8_silu_inject_mma_kernel,
+        dim3(16u + (inject ? 4u : 0u), tiles), dim3(256), 0, stream,
+        (const uint8_t*)down, inject, (const HcSmemQ8_1*)acts, norm, z, inj,
+        rows, 256, 8192, 4);
+    if (rc != cudaSuccess) return (int32_t)rc;
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_hc_up_q8_mix_q8_mma_kernel<1>, dim3(64u, tiles), dim3(256), 0, stream,
+        (const uint8_t*)up, z, norm, mixed, (HcSmemQ8_1*)acts, rows, 2048, 256);
+}
+#endif
+
 int32_t barbatos_qwen4_hc_up_q8_mix_preq_f32(
     const void* up_q8_soa,
     const void* z_q8_1,

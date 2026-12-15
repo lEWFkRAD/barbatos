@@ -922,6 +922,39 @@ extern "C" {
         lowrank: i32,
         stream: *mut c_void,
     ) -> i32;
+    /// CUDA verification, 26/28/30/32 rows. HC width 4*2048, low rank 256.
+    /// `acts` holds 256 Q8_1 blocks per input row and is overwritten by the output.
+    #[cfg(target_os = "linux")]
+    pub fn barbatos_qwen4_hc_verify32_f32(
+        down: *const c_void,
+        up: *const c_void,
+        inject: *const u16,
+        norm: *const f32,
+        acts: *mut c_void,
+        z: *mut f32,
+        inj: *mut f32,
+        mixed: *mut f32,
+        rows: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    /// CUDA verification only. `hidden` needs 512 floats per row, not Q8 storage.
+    #[cfg(target_os = "linux")]
+    pub fn barbatos_qwen4_shexp_verify32_f32(
+        gate: *const c_void,
+        up: *const c_void,
+        down: *const c_void,
+        gate_inp: *const u16,
+        x_q8: *const c_void,
+        x: *const f32,
+        hidden: *mut f32,
+        sig: *mut f32,
+        out: *mut f32,
+        rows: i32,
+        out_dim: i32,
+        n_ff: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn barbatos_qwen4_hc_up_q8_mix_preq_f32(
         up_q8_soa: *const c_void,
         z_q8_1: *const c_void,

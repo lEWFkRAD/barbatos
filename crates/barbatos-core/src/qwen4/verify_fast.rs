@@ -1,0 +1,189 @@
+//! Scope wide kernels to actual, already-validated BatchSpec targets. All switches
+//! are immutable for the lifetime of CUDA graphs. No effect on prefill or decode.
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) struct Paths {
+    pub hc: bool,
+    pub shared: bool,
+    pub head: bool,
+    pub gemm: bool,
+}
+
+impl Paths {
+    pub(super) fn configured() -> Self {
+        static CONFIG: OnceLock<Paths> = OnceLock::new();
+        *CONFIG.get_or_init(|| {
+            let enabled = |name| std::env::var(name).as_deref() == Ok("1");
+            Self {
+                hc: enabled("BARBATOS_QWEN4_VERIFY_HC32"),
+                shared: enabled("BARBATOS_QWEN4_VERIFY_SHEXP32"),
+                head: enabled("BARBATOS_QWEN4_VERIFY_HEAD32"),
+                gemm: enabled("BARBATOS_QWEN4_VERIFY_GEMM32"),
+            }
+        })
+    }
+
+    /// Geometry is (hidden width, HC count, low rank, shared FF width).
+    pub(super) fn for_target(
+        self,
+        cuda: bool,
+        cap: usize,
+        spec: Option<(usize, usize)>,
+        rows: usize,
+        geom: (usize, usize, usize, usize),
+    ) -> Self {
+        let Some((b, 2)) = spec else {
+            return Self::default();
+        };
+        if !cuda
+            || cap != 16
+            || !(13..=16).contains(&b)
+            || rows != b * 2
+            || geom != (2048, 4, 256, 512)
+        {
+            return Self::default();
+        }
+        Self {
+            head: self.hc && self.head,
+            ..self
+        }
+    }
+}
+
+/// Latched snapshot of the process-wide Qwen4 speculative / wide-kernel flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SpecFlagsSnapshot {
+    pub wide_spec: bool,
+    pub spec16: bool,
+    pub draft_lru: bool,
+    pub hc32: bool,
+    pub shexp32: bool,
+    pub head32: bool,
+    pub gemm32: bool,
+    pub max_batch_decode: usize,
+}
+
+impl SpecFlagsSnapshot {
+    pub fn current() -> Self {
+        static SNAP: OnceLock<SpecFlagsSnapshot> = OnceLock::new();
+        *SNAP.get_or_init(|| {
+            let enabled = |name| std::env::var(name).as_deref() == Ok("1");
+            let paths = Paths::configured();
+            Self {
+                wide_spec: cfg!(target_os = "linux")
+                    && enabled("BARBATOS_QWEN4_WIDE_SPEC_BATCH"),
+                spec16: enabled("BARBATOS_QWEN4_SPEC16"),
+                draft_lru: enabled("BARBATOS_QWEN4_DRAFT_LRU"),
+                hc32: paths.hc,
+                shexp32: paths.shared,
+                head32: paths.head,
+                gemm32: paths.gemm,
+                max_batch_decode: super::qwen4_batch_spec_max_b(),
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const G: (usize, usize, usize, usize) = (2048, 4, 256, 512);
+    const ALL: Paths = Paths {
+        hc: true,
+        shared: true,
+        head: true,
+        gemm: true,
+    };
+    #[test]
+    fn only_supported_rectangles() {
+        let off = Paths::default();
+        for b in 0..=32 {
+            for k in 0..=5 {
+                for cap in [6, 12, 16] {
+                    let got = ALL.for_target(true, cap, Some((b, k)), b * k, G);
+                    assert_eq!(
+                        got,
+                        if cap == 16 && k == 2 && (13..=16).contains(&b) {
+                            ALL
+                        } else {
+                            off
+                        }
+                    );
+                }
+            }
+        }
+        for r in 0..=40 {
+            assert_eq!(ALL.for_target(true, 16, None, r, G), off);
+            assert_eq!(ALL.for_target(false, 16, Some((16, 2)), r, G), off);
+            assert_eq!(
+                ALL.for_target(true, 16, Some((16, 2)), r, G),
+                if r == 32 { ALL } else { off }
+            );
+        }
+        assert_eq!(ALL.for_target(true, 16, Some((usize::MAX, 2)), 32, G), off);
+        for g in [
+            (1024, 4, 256, 512),
+            (2048, 3, 256, 512),
+            (2048, 4, 128, 512),
+            (2048, 4, 256, 1024),
+        ] {
+            assert_eq!(ALL.for_target(true, 16, Some((13, 2)), 26, g), off);
+        }
+    }
+    #[test]
+    fn independent_opt_ins() {
+        for mask in 0..16 {
+            let selected = Paths {
+                hc: mask & 1 != 0,
+                shared: mask & 2 != 0,
+                head: mask & 4 != 0,
+                gemm: mask & 8 != 0,
+            };
+            let got = selected.for_target(true, 16, Some((14, 2)), 28, G);
+            assert_eq!(got.hc, selected.hc);
+            assert_eq!(got.shared, selected.shared);
+            assert_eq!(got.head, selected.hc && selected.head);
+            assert_eq!(got.gemm, selected.gemm);
+        }
+    }
+    #[test]
+    fn snapshot_serializes_all_keys() {
+        let v = serde_json::to_value(SpecFlagsSnapshot::current()).unwrap();
+        let obj = v.as_object().expect("snapshot must serialize as an object");
+        for key in [
+            "wide_spec",
+            "spec16",
+            "draft_lru",
+            "hc32",
+            "shexp32",
+            "head32",
+            "gemm32",
+            "max_batch_decode",
+        ] {
+            assert!(obj.contains_key(key), "missing key {key}");
+        }
+        assert_eq!(obj.len(), 8);
+    }
+
+    #[test]
+    fn latched_mode_matches_process() {
+        let p = Paths::configured();
+        assert_eq!(
+            p.hc,
+            std::env::var("BARBATOS_QWEN4_VERIFY_HC32").as_deref() == Ok("1")
+        );
+        assert_eq!(
+            p.shared,
+            std::env::var("BARBATOS_QWEN4_VERIFY_SHEXP32").as_deref() == Ok("1")
+        );
+        assert_eq!(
+            p.head,
+            std::env::var("BARBATOS_QWEN4_VERIFY_HEAD32").as_deref() == Ok("1")
+        );
+        assert_eq!(
+            p.gemm,
+            std::env::var("BARBATOS_QWEN4_VERIFY_GEMM32").as_deref() == Ok("1")
+        );
+    }
+}

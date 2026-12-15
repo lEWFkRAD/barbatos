@@ -73,6 +73,10 @@ fn wide_spec_target() {
     check_ple_qsa::<10, 2, 20>(&stream);
     check_ple_qsa::<11, 2, 22>(&stream);
     check_ple_qsa::<12, 2, 24>(&stream);
+    check_ple_qsa::<13, 2, 26>(&stream);
+    check_ple_qsa::<14, 2, 28>(&stream);
+    check_ple_qsa::<15, 2, 30>(&stream);
+    check_ple_qsa::<16, 2, 32>(&stream);
 }
 
 #[cfg(target_os = "linux")]
@@ -81,7 +85,7 @@ fn wide_spec_target() {
 fn wide_spec_drafter() {
     init_device(0).unwrap();
     let stream = CudaStream::new().unwrap();
-    for b in 6..=12 {
+    for b in 6..=16 {
         let drafts = match b { 6 => 3, 7 | 8 => 2, _ => 1 };
         check_qdf2(&stream, b, drafts, false);
     }
@@ -458,6 +462,130 @@ fn check_ple_qsa<const B: usize, const K: usize, const TOTAL: usize>(stream: &Cu
     assert_eq!(bad, 0, "QSA cached state B={B} K={K}");
     assert_eq!(ib_ref_h, ib_bat_h, "QSA prep_all_batch_multi idx_k_blk mismatch!");
     eprintln!("PARITY PLE snap and QSA prep B={B}, K={K}");
+    if TOTAL < 24 { return; }
+
+    // Prep alone never touches the per-row split workspace. Compare the actual
+    // NVFP4 batched attention to one serial launch per position, including
+    // the row crossing the raw-index ring boundary at B=16. Each lane's two
+    // positions share KV but have independent queries and attention scratch.
+    const Q8_BYTES: usize = NH * HD / 32 * 48;
+    const SCRATCH: usize = 1536 * 1024;
+    let mut split = DeviceBuf::alloc(TOTAL * SCRATCH).unwrap();
+    let mut one = DeviceBuf::alloc(SCRATCH).unwrap();
+    let mut serial = DeviceBuf::alloc(TOTAL * Q8_BYTES).unwrap();
+    let mut batched = DeviceBuf::alloc(TOTAL * Q8_BYTES).unwrap();
+    for budget in [2048, 16] {
+        for buf in [&mut split, &mut one, &mut serial, &mut batched] {
+            buf.zero_async(stream).unwrap();
+        }
+        for (r, &pos) in pos_all.iter().enumerate() {
+            let s = r / K;
+            check(unsafe {
+                ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_1row_nvfp4_f32(
+                    d_q_ref.as_ptr().cast::<f32>().add(r * NH * HD),
+                    d_g_ref.as_ptr().cast::<f32>().add(r * NH * HD),
+                    d_kc_ref.as_ptr().cast::<u8>().add(s * kv_bytes),
+                    d_vc_ref.as_ptr().cast::<u8>().add(s * kv_bytes),
+                    d_ks_ref.as_ptr().cast::<u8>().add(s * scl_bytes),
+                    d_vs_ref.as_ptr().cast::<u8>().add(s * scl_bytes),
+                    d_iq_ref.as_ptr().cast::<f32>().add(r * 4 * 128),
+                    d_ib_ref.as_ptr().cast::<u8>().add(s * blk_bytes),
+                    serial.as_mut_ptr().cast::<u8>().add(r * Q8_BYTES).cast(),
+                    one.as_mut_ptr(), pos, std::ptr::null(), NH as i32, NHKV as i32,
+                    budget, stream.raw(),
+                )
+            }).unwrap();
+        }
+        check(unsafe {
+            ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_nvfp4_f32(
+                d_q_bat.as_ptr().cast(), d_g_bat.as_ptr().cast(), d_iq_bat.as_ptr().cast(),
+                d_slots.as_ptr(), batched.as_mut_ptr(), split.as_mut_ptr(), d_pos.as_ptr().cast(),
+                TOTAL as i32, NH as i32, NHKV as i32, budget, stream.raw(),
+            )
+        }).unwrap();
+        let mut a = vec![0; TOTAL * Q8_BYTES];
+        let mut b = vec![0; TOTAL * Q8_BYTES];
+        serial.copy_to_host_async(&mut a, stream).unwrap();
+        batched.copy_to_host_async(&mut b, stream).unwrap();
+        stream.sync().unwrap();
+        let mut worst = 0.0f32;
+        for (r, (ar, br)) in a.chunks_exact(Q8_BYTES).zip(b.chunks_exact(Q8_BYTES)).enumerate() {
+            let (mut peak, mut err) = (0.0f32, 0.0f32);
+            for (x, y) in ar.chunks_exact(48).zip(br.chunks_exact(48)) {
+                let dx = f32::from_le_bytes(x[32..36].try_into().unwrap());
+                let dy = f32::from_le_bytes(y[32..36].try_into().unwrap());
+                assert!(dx.is_finite() && dy.is_finite());
+                for j in 0..32 {
+                    let u = (x[j] as i8) as f32 * dx;
+                    let v = (y[j] as i8) as f32 * dy;
+                    peak = peak.max(u.abs());
+                    err = err.max((u - v).abs());
+                }
+            }
+            // Same dequantized Q8 tolerance as qwen4_qsa, enforced for every row.
+            assert!(peak > 1e-3 && err < 1e-2 * peak.max(1.0),
+                    "NVFP4 B={B} K={K} row={r} budget={budget} err={err} peak={peak}");
+            worst = worst.max(err);
+        }
+        eprintln!("PARITY target NVFP4 B={B} rows={TOTAL} budget={budget} max_err={worst}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires CUDA, no model or server"]
+fn wide_spec_sample_rows() {
+    init_device(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+    const VOCAB: usize = 248_320;
+    for rows in [24usize, 26, 28, 30, 32] {
+        let lanes = rows / 2;
+        let mut logits = vec![-100.0f32; rows * VOCAB];
+        let banned: Vec<i32> = (0..lanes).map(|i| (i * 15001 + 98) as i32).collect();
+        let mut expected = Vec::new();
+        let mut descriptors = Vec::new();
+        let mut params = Vec::new();
+        for r in 0..rows {
+            let lane = r / 2;
+            let peak = banned[lane] as usize;
+            let allowed = peak + 1 + r % 2;
+            logits[r * VOCAB + peak] = 50.0;
+            logits[r * VOCAB + allowed] = 20.0;
+            expected.push(allowed as i32);
+            descriptors.push(BarbatosLogitPenaltyDesc {
+                repetition_penalty: 1.0, n_entries: 1, entry_offset: lane as i32,
+                pad0: 1, ..Default::default()
+            });
+            params.push(BarbatosTopKpParams {
+                inv_temp: if r % 2 == 0 { 0.0 } else { 1.0 / 0.6 },
+                min_p: 0.0, top_p: 0.95, top_k: 20, per_row: 1, seed: 4000 + r as u64, pad: 0,
+            });
+        }
+        let upload = |bytes: &[u8]| {
+            let mut buf = DeviceBuf::alloc(bytes.len()).unwrap();
+            buf.copy_from_host_async(bytes, &stream).unwrap();
+            buf
+        };
+        let counts = vec![u16::MAX; lanes];
+        let mut l = upload(f32_as_bytes(&logits));
+        let ids = upload(i32_as_bytes(&banned));
+        let cnt = upload(u16_as_bytes(&counts));
+        let d = upload(unsafe { std::slice::from_raw_parts(descriptors.as_ptr().cast::<u8>(), std::mem::size_of_val(&descriptors[..])) });
+        let p = upload(unsafe { std::slice::from_raw_parts(params.as_ptr().cast::<u8>(), std::mem::size_of_val(&params[..])) });
+        let mut y = DeviceBuf::alloc(rows * 4).unwrap();
+        check(unsafe { ffi::barbatos_apply_penalties_f32(
+            l.as_mut_ptr().cast(), rows as i32, VOCAB as i32, d.as_ptr(), ids.as_ptr().cast(),
+            cnt.as_ptr().cast(), stream.raw(),
+        ) }).unwrap();
+        check(unsafe { ffi::barbatos_sample_topkp_f32(
+            l.as_ptr().cast(), y.as_mut_ptr().cast(), rows as i32, VOCAB as i32, p.as_ptr(), stream.raw(),
+        ) }).unwrap();
+        let mut result = vec![0u8; rows * 4];
+        y.copy_to_host_async(&mut result, &stream).unwrap();
+        stream.sync().unwrap();
+        assert_eq!(bytes_as_i32(&result).as_slice(), expected.as_slice(), "rows={rows}");
+        eprintln!("PARITY sample with blocked peak, B={lanes} rows={rows}");
+    }
 }
 
 #[test]
@@ -722,7 +850,7 @@ fn cuda_qdf2_batched_b4_parity_and_qsa_prefill_microbench() {
 
 #[allow(non_snake_case)]
 fn check_qdf2(stream: &CudaStream, B: usize, N_DRAFTS: usize, bench: bool) {
-    assert!((1..=12).contains(&B) && (1..=7).contains(&N_DRAFTS));
+    assert!((1..=16).contains(&B) && (1..=7).contains(&N_DRAFTS));
     const W: usize = 2048;
     const BLK: usize = 8;
     const HEADS: usize = 16;
@@ -749,7 +877,7 @@ fn check_qdf2(stream: &CudaStream, B: usize, N_DRAFTS: usize, bench: bool) {
 
     // Distinct anchors and positions per lane. The final lanes wrap the ring.
     let meta_host: Vec<i32> = (0..B).flat_map(|s| {
-        let pos = [12, 25, 30, 5, 43, 50, 59, 62, 63, 80, 122, 127][s];
+        let pos = [12, 25, 30, 5, 43, 50, 59, 62, 63, 80, 122, 127, 128, 159, 189, 191][s];
         [((3 + 5 * s) % 32) as i32, pos, pos]
     }).collect();
 
