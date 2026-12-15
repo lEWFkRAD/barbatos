@@ -11,6 +11,7 @@ use super::loop_guard::{
     decode_utf8_incremental, Qwen4GuardAction, Qwen4LoopGuard, Qwen4StopAction,
 };
 use super::runtime::Qwen4PeerRuntime;
+use super::scheduler::{qwen4_async_overlap_enabled, Qwen4BatchReply};
 use super::tir_runner::{
     parse_qwen4_tool_call, qwen4_fork_think_enabled, qwen4_tier0_tool_schemas,
     qwen4_tier1_kernel_tool_schemas, qwen4_tool_batch_prompt_suffix, Qwen4TirOptions,
@@ -160,36 +161,104 @@ impl Drop for TurnGuard<'_> {
     }
 }
 
-struct DecodePauseGuard<'a> {
-    decoding_turns: &'a std::sync::atomic::AtomicUsize,
-    prefilling_turns: &'a std::sync::atomic::AtomicUsize,
-    batch_cv: &'a std::sync::Condvar,
+/// Decrements `decoding_turns` on turn exit AND notifies `batch_cv` under a brief `batch_q`
+/// lock so the batch driver never stalls up to `wait_cap` waiting for a finished lane.
+struct DecodeTurnGuard<'a>(&'a Qwen4PeerRuntime);
+impl Drop for DecodeTurnGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .decoding_turns
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        let _g = self.0.batch_q.lock().unwrap_or_else(|e| e.into_inner());
+        self.0.batch_cv.notify_all();
+    }
 }
 
+struct DecodePauseGuard<'a>(&'a Qwen4PeerRuntime);
+
 impl<'a> DecodePauseGuard<'a> {
-    fn pause(
-        decoding_turns: &'a std::sync::atomic::AtomicUsize,
-        prefilling_turns: &'a std::sync::atomic::AtomicUsize,
-        batch_cv: &'a std::sync::Condvar,
-    ) -> Self {
-        decoding_turns.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        prefilling_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        batch_cv.notify_all();
-        Self {
-            decoding_turns,
-            prefilling_turns,
-            batch_cv,
+    fn pause(rt: &'a Qwen4PeerRuntime) -> Self {
+        rt.decoding_turns
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        rt.prefilling_turns
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        {
+            let _g = rt.batch_q.lock().unwrap_or_else(|e| e.into_inner());
+            rt.batch_cv.notify_all();
         }
+        Self(rt)
     }
 }
 
 impl Drop for DecodePauseGuard<'_> {
     fn drop(&mut self) {
-        self.prefilling_turns
+        self.0
+            .prefilling_turns
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        self.decoding_turns
+        self.0
+            .decoding_turns
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.batch_cv.notify_all();
+        let _g = self.0.batch_q.lock().unwrap_or_else(|e| e.into_inner());
+        self.0.batch_cv.notify_all();
+    }
+}
+
+/// Reusable zero-allocation (after warmup) delta staging buffer allowing a decode worker to
+/// enqueue step `N+1` onto the GPU batch driver BEFORE invoking potentially allocating/blocking
+/// `on_delta` SSE callbacks (SGLang-style async overlap).
+struct DeltaBatchBuf {
+    buf: String,
+    spans: Vec<(usize, usize, bool)>,
+}
+
+impl DeltaBatchBuf {
+    fn with_capacity(bytes: usize) -> Self {
+        Self {
+            buf: String::with_capacity(bytes),
+            spans: Vec::with_capacity(8),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, text: &str, is_reasoning: bool) {
+        if text.is_empty() {
+            return;
+        }
+        let start = self.buf.len();
+        self.buf.push_str(text);
+        let end = self.buf.len();
+        if let Some(last) = self.spans.last_mut() {
+            if last.2 == is_reasoning && last.1 == start {
+                last.1 = end;
+                return;
+            }
+        }
+        self.spans.push((start, end, is_reasoning));
+    }
+
+    #[inline]
+    fn flush<F: FnMut(&str, bool)>(&mut self, on_delta: &mut F) {
+        if self.spans.is_empty() {
+            return;
+        }
+        for &(start, end, is_reasoning) in &self.spans {
+            on_delta(&self.buf[start..end], is_reasoning);
+        }
+        self.spans.clear();
+        self.buf.clear();
+    }
+}
+
+#[inline]
+fn flush_pending_tool_calls<G: FnMut(String, serde_json::Value)>(
+    pending: &mut Vec<(String, serde_json::Value)>,
+    on_tool_call: &mut G,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    for (name, args) in pending.drain(..) {
+        on_tool_call(name, args);
     }
 }
 
@@ -1456,8 +1525,12 @@ impl Qwen4PeerRuntime {
             .as_ref()
             .map(|_| self.vocab_grammar_index());
         self.decoding_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let _decode_guard = TurnGuard(&self.decoding_turns);
+        let _decode_guard = DecodeTurnGuard(self);
         self.batch_cv.notify_all();
+        let async_overlap = qwen4_async_overlap_enabled();
+        let track_penalties = sampling.has_penalties();
+        let mut pending_deltas = DeltaBatchBuf::with_capacity(128);
+        let mut pending_outer_tcs: Vec<(String, serde_json::Value)> = Vec::new();
         let t_dec = std::time::Instant::now();
         struct StreamParseState {
             out_ids: Vec<u32>,
@@ -1564,19 +1637,22 @@ impl Qwen4PeerRuntime {
 
         let telemetry_slot_idx = prepared.parent_slot_idx;
         let telemetry_slot_base_pos = slot.pos;
-        let mut emit_and_parse = |ps: &mut StreamParseState,
+        let emit_and_parse = |ps: &mut StreamParseState,
                                       tok: u32,
                                       tir_fsm: &barbatos_tir::TirSessionFsm,
-                                      on_delta: &mut F|
+                                      delta_buf: &mut DeltaBatchBuf,
+                                      outer_tcs: &mut Vec<(String, serde_json::Value)>|
          -> Option<Vec<barbatos_tir::TirDispatchDecision>> {
             ps.out_ids.push(tok);
             ps.history_ids.push(tok);
             ps.step_toks += 1;
             {
                 use std::sync::atomic::Ordering::Relaxed;
-                self.total_generated_tokens.fetch_add(1, Relaxed);
                 let n = ps.out_ids.len();
+                // Batch-flush shared `total_generated_tokens` every 8 tokens (+ remainder on exit)
+                // to cut 64-thread atomic cache-line contention by 8x.
                 if (n & 7) == 0 {
+                    self.total_generated_tokens.fetch_add(8, Relaxed);
                     if let Some(hint) = self.slot_pos_hints.get(telemetry_slot_idx) {
                         hint.store(telemetry_slot_base_pos.saturating_add(n).min(self.max_ctx), Relaxed);
                     }
@@ -1684,14 +1760,14 @@ impl Qwen4PeerRuntime {
                                 if !is_internal_tir_only
                                     && (is_client_tool || (has_outer_tools && client_tool_names.is_empty()))
                                 {
-                                    on_tool_call(tname, targs);
+                                    outer_tcs.push((tname, targs));
                                     ps.emitted_outer_tool_calls = true;
                                     continue;
                                 }
                             }
                             let fallback_tc = format!("<tool_call>{raw_tc}</tool_call>");
                             ps.has_visible_content = true;
-                            on_delta(&fallback_tc, false);
+                            delta_buf.push(&fallback_tc, false);
                             continue;
                         }
                         let needle = "</tool_call>";
@@ -1718,7 +1794,7 @@ impl Qwen4PeerRuntime {
                             if !ps.in_think && !flushed.trim().is_empty() {
                                 ps.has_visible_content = true;
                             }
-                            on_delta(&flushed, ps.in_think);
+                            delta_buf.push(&flushed, ps.in_think);
                         }
                         break;
                     }
@@ -1801,6 +1877,40 @@ impl Qwen4PeerRuntime {
                         }
                     }
 
+                    // Fast path (99.5% of prose/code tokens): all tag needles (`</think>`,
+                    // `<think>`, `<tool_call>`, `<tool_batch>`) begin with `'<'`. When `tag_buf`
+                    // contains no `'<'`, no tag can match and no partial prefix can be held back!
+                    if !ps.tag_buf.as_bytes().contains(&b'<') {
+                        if !ps.tag_buf.is_empty() {
+                            let piece = ps.tag_buf.as_str();
+                            if !ps.in_think && !piece.trim().is_empty() {
+                                ps.has_visible_content = true;
+                            }
+                            delta_buf.push(piece, ps.in_think);
+                            if !stop_sequences.is_empty() && !ps.in_think {
+                                ps.stop_tail.push_str(piece);
+                                let keep = max_stop_len.saturating_add(128);
+                                if ps.stop_tail.len() > keep * 2 {
+                                    let mut cut = ps.stop_tail.len() - keep;
+                                    while cut < ps.stop_tail.len()
+                                        && !ps.stop_tail.is_char_boundary(cut)
+                                    {
+                                        cut += 1;
+                                    }
+                                    ps.stop_tail.drain(..cut);
+                                }
+                                if stop_sequences
+                                    .iter()
+                                    .any(|s| !s.is_empty() && ps.stop_tail.contains(s.as_str()))
+                                {
+                                    ps.hit_stop_seq = true;
+                                }
+                            }
+                            ps.tag_buf.clear();
+                        }
+                        break;
+                    }
+
                     let think_needle = if ps.in_think { "</think>" } else { "<think>" };
                     let tc_needle = "<tool_call>";
                     let tb_needle = "<tool_batch>";
@@ -1831,7 +1941,7 @@ impl Qwen4PeerRuntime {
                                 if !ps.in_think && !before.trim().is_empty() {
                                     ps.has_visible_content = true;
                                 }
-                                on_delta(before, ps.in_think);
+                                delta_buf.push(before, ps.in_think);
                             }
                             ps.tag_buf.drain(..ic + tc_needle.len());
                             ps.in_tool_call = true;
@@ -1844,7 +1954,7 @@ impl Qwen4PeerRuntime {
                                 if !ps.in_think && !before.trim().is_empty() {
                                     ps.has_visible_content = true;
                                 }
-                                on_delta(before, ps.in_think);
+                                delta_buf.push(before, ps.in_think);
                             }
                             ps.tag_buf.drain(..ib + tb_needle.len());
                             ps.in_tool_batch = true;
@@ -1856,7 +1966,7 @@ impl Qwen4PeerRuntime {
                                 if !ps.in_think && !before.trim().is_empty() {
                                     ps.has_visible_content = true;
                                 }
-                                on_delta(before, ps.in_think);
+                                delta_buf.push(before, ps.in_think);
                             }
                             ps.in_think = !ps.in_think;
                             let mut rest_start = idx + think_needle.len();
@@ -1889,7 +1999,7 @@ impl Qwen4PeerRuntime {
                                 if !ps.in_think && !piece.trim().is_empty() {
                                     ps.has_visible_content = true;
                                 }
-                                on_delta(piece, ps.in_think);
+                                delta_buf.push(piece, ps.in_think);
                                 if !stop_sequences.is_empty() && !ps.in_think {
                                     ps.stop_tail.push_str(piece);
                                     let keep = max_stop_len.saturating_add(128);
@@ -1924,11 +2034,7 @@ impl Qwen4PeerRuntime {
                     ps.in_tool_batch = false;
                     ps.awaiting_batch_cont = false;
                     ps.tag_buf.clear();
-                    let _pause = DecodePauseGuard::pause(
-                        &self.decoding_turns,
-                        &self.prefilling_turns,
-                        &self.batch_cv,
-                    );
+                    let _pause = DecodePauseGuard::pause(self);
                     let boundary_tok = self.tokenizer.im_end_id;
                     let (marker, tool_out, call_cnt, _) = self.execute_qwen4_tir_step(
                         tir_batch,
@@ -1998,11 +2104,7 @@ impl Qwen4PeerRuntime {
                         if rescue_ids.is_empty() {
                             break;
                         }
-                        let _pause = DecodePauseGuard::pause(
-                            &self.decoding_turns,
-                            &self.prefilling_turns,
-                            &self.batch_cv,
-                        );
+                        let _pause = DecodePauseGuard::pause(self);
                         ps.history_ids.extend_from_slice(&rescue_ids);
                         next = self.prefill_tir_delta_and_sample(
                             slot,
@@ -2035,11 +2137,7 @@ impl Qwen4PeerRuntime {
                         if rescue_ids.is_empty() {
                             break;
                         }
-                        let _pause = DecodePauseGuard::pause(
-                            &self.decoding_turns,
-                            &self.prefilling_turns,
-                            &self.batch_cv,
-                        );
+                        let _pause = DecodePauseGuard::pause(self);
                         ps.history_ids.extend_from_slice(&rescue_ids);
                         next = self.prefill_tir_delta_and_sample(
                             slot,
@@ -2054,13 +2152,25 @@ impl Qwen4PeerRuntime {
                     }
                 }
             }
-            slot.record_gen_token(next);
+            if track_penalties {
+                slot.record_gen_token(next);
+            }
             let was_content_tok = !ps.in_think
                 && !ps.in_tool_call
                 && !ps.in_tool_batch
                 && Some(next) != self.tokenizer.think_start_id
                 && Some(next) != self.tokenizer.think_end_id;
-            let pending_tir = emit_and_parse(&mut ps, next, &*tir_fsm, &mut on_delta);
+            let pending_tir = emit_and_parse(
+                &mut ps,
+                next,
+                &*tir_fsm,
+                &mut pending_deltas,
+                &mut pending_outer_tcs,
+            );
+            if !async_overlap || want_logprobs {
+                pending_deltas.flush(&mut on_delta);
+                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+            }
             if ps.has_visible_content {
                 loop_guard.note_content("x");
             }
@@ -2081,6 +2191,8 @@ impl Qwen4PeerRuntime {
                 }
             }
             if ps.step_toks >= max_tokens || is_cancelled() || ps.hit_stop_seq {
+                pending_deltas.flush(&mut on_delta);
+                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
                 break;
             }
 
@@ -2088,11 +2200,9 @@ impl Qwen4PeerRuntime {
             // lanes don't stall on tool I/O), execute eligible read-only calls concurrently, emit Modesty-
             // compatible batch/hop telemetry, and inject the continuation directly onto the hot slot!
             if let Some(tir_batch) = pending_tir {
-                let _pause = DecodePauseGuard::pause(
-                    &self.decoding_turns,
-                    &self.prefilling_turns,
-                    &self.batch_cv,
-                );
+                pending_deltas.flush(&mut on_delta);
+                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+                let _pause = DecodePauseGuard::pause(self);
                 let (marker, tool_out, call_cnt, _) = self.execute_qwen4_tir_step(
                     tir_batch,
                     slot,
@@ -2142,6 +2252,8 @@ impl Qwen4PeerRuntime {
             ) {
                 Qwen4GuardAction::None => {}
                 Qwen4GuardAction::ForceCloseThink { reason, detail } => {
+                    pending_deltas.flush(&mut on_delta);
+                    flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
                     tracing::warn!(reason, detail, step_toks = ps.step_toks, "qwen4 loop guard forcing </think> wrap-up");
                     if ps.in_tool_call || ps.in_tool_batch {
                         let mut aborted = String::from("<tool_call>");
@@ -2154,11 +2266,7 @@ impl Qwen4PeerRuntime {
                         ps.tool_call_buf.clear();
                         ps.pending_tir_batch.clear();
                     }
-                    let _pause = DecodePauseGuard::pause(
-                        &self.decoding_turns,
-                        &self.prefilling_turns,
-                        &self.batch_cv,
-                    );
+                    let _pause = DecodePauseGuard::pause(self);
                     let close_ids = build_think_close_ids(next);
                     ps.history_ids.extend_from_slice(&close_ids[1..]);
                     next = self.prefill_tir_delta_and_sample(
@@ -2176,6 +2284,8 @@ impl Qwen4PeerRuntime {
                     continue;
                 }
                 Qwen4GuardAction::StopLoop { reason, detail } => {
+                    pending_deltas.flush(&mut on_delta);
+                    flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
                     tracing::warn!(reason, detail, step_toks = ps.step_toks, "qwen4 loop guard stopping degenerate repetition");
                     ps.hit_loop_stop = true;
                     break;
@@ -2238,7 +2348,10 @@ impl Qwen4PeerRuntime {
                 } else {
                     (remaining - 1).min(4)
                 };
-                Some(self.submit_batch_step(
+                // SGLang-style async overlap: enqueue step N+1 onto the GPU batch driver FIRST,
+                // then deliver step N's SSE deltas / outer tool calls CONCURRENTLY while the GPU
+                // executes step N+1, and finally park on the per-request `ReplySlot`!
+                let handle = self.enqueue_batch_step_async(
                     slot,
                     next,
                     lookup_hist,
@@ -2246,8 +2359,19 @@ impl Qwen4PeerRuntime {
                     sampling,
                     Some(active_passes),
                     is_background,
-                )?)
+                );
+                pending_deltas.flush(&mut on_delta);
+                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+                match handle.wait()? {
+                    Qwen4BatchReply::SingleTok(tok) => {
+                        next = tok;
+                        None
+                    }
+                    Qwen4BatchReply::Spec(sr) => Some(sr),
+                }
             } else if grammar_active {
+                pending_deltas.flush(&mut on_delta);
+                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
                 let gram = grammar_state.as_ref().unwrap();
                 let vocab = grammar_vocab.as_ref().unwrap();
                 let logits = {
@@ -2273,6 +2397,8 @@ impl Qwen4PeerRuntime {
                 next_topk = None;
                 None
             } else {
+                pending_deltas.flush(&mut on_delta);
+                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
                 let mut exec = self.exec.lock();
                 let orig_passes = exec.loop_cfg.passes;
                 if let Some(p) = passes_override {
@@ -2333,11 +2459,7 @@ impl Qwen4PeerRuntime {
                             ps.in_tool_batch = false;
                             ps.awaiting_batch_cont = false;
                             ps.tag_buf.clear();
-                            let _pause = DecodePauseGuard::pause(
-                                &self.decoding_turns,
-                                &self.prefilling_turns,
-                                &self.batch_cv,
-                            );
+                            let _pause = DecodePauseGuard::pause(self);
                             let boundary_tok = self.tokenizer.im_end_id;
                             let keep_len = ti + 1;
                             let rollback = if allow_mid_tir_rollback && keep_len < res.n_committed {
@@ -2415,11 +2537,7 @@ impl Qwen4PeerRuntime {
                                 if rescue_ids.is_empty() {
                                     break 'gen_loop;
                                 }
-                                let _pause = DecodePauseGuard::pause(
-                                    &self.decoding_turns,
-                                    &self.prefilling_turns,
-                                    &self.batch_cv,
-                                );
+                                let _pause = DecodePauseGuard::pause(self);
                                 let keep_len = ti + 1;
                                 let rollback = if keep_len < res.n_committed {
                                     Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
@@ -2458,11 +2576,7 @@ impl Qwen4PeerRuntime {
                                 if rescue_ids.is_empty() {
                                     break 'gen_loop;
                                 }
-                                let _pause = DecodePauseGuard::pause(
-                                    &self.decoding_turns,
-                                    &self.prefilling_turns,
-                                    &self.batch_cv,
-                                );
+                                let _pause = DecodePauseGuard::pause(self);
                                 let keep_len = ti + 1;
                                 let rollback = if keep_len < res.n_committed {
                                     Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
@@ -2483,8 +2597,18 @@ impl Qwen4PeerRuntime {
                             }
                         }
                     }
-                    slot.record_gen_token(tok);
-                    let mid_tir = emit_and_parse(&mut ps, tok, &*tir_fsm, &mut on_delta);
+                    if track_penalties {
+                        slot.record_gen_token(tok);
+                    }
+                    let mid_tir = emit_and_parse(
+                        &mut ps,
+                        tok,
+                        &*tir_fsm,
+                        &mut pending_deltas,
+                        &mut pending_outer_tcs,
+                    );
+                    pending_deltas.flush(&mut on_delta);
+                    flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
                     if ps.has_visible_content {
                         loop_guard.note_content("x");
                     }
@@ -2495,11 +2619,7 @@ impl Qwen4PeerRuntime {
                         break 'gen_loop;
                     }
                     if let Some(tir_batch) = mid_tir {
-                        let _pause = DecodePauseGuard::pause(
-                            &self.decoding_turns,
-                            &self.prefilling_turns,
-                            &self.batch_cv,
-                        );
+                        let _pause = DecodePauseGuard::pause(self);
                         let keep_len = ti + 1;
                         let rollback = if allow_mid_tir_rollback && keep_len < res.n_committed {
                             Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
@@ -2567,11 +2687,7 @@ impl Qwen4PeerRuntime {
                                 ps.tool_call_buf.clear();
                                 ps.pending_tir_batch.clear();
                             }
-                            let _pause = DecodePauseGuard::pause(
-                                &self.decoding_turns,
-                                &self.prefilling_turns,
-                                &self.batch_cv,
-                            );
+                            let _pause = DecodePauseGuard::pause(self);
                             let close_ids = build_think_close_ids(tok);
                             ps.history_ids.extend_from_slice(&close_ids[1..]);
                             let keep_len = ti + 1;
@@ -2604,7 +2720,15 @@ impl Qwen4PeerRuntime {
                 next = res.tokens[m - 1];
             }
         }
-        drop(emit_and_parse);
+        pending_deltas.flush(&mut on_delta);
+        flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+        {
+            let rem = (ps.out_ids.len() & 7) as u64;
+            if rem > 0 {
+                self.total_generated_tokens
+                    .fetch_add(rem, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         if !ps.utf8_buf.is_empty() {
             ps.tag_buf.push_str(&String::from_utf8_lossy(&ps.utf8_buf));
             ps.utf8_buf.clear();
@@ -3204,4 +3328,49 @@ pub(crate) fn tool_call_may_intercept_tir(
     barbatos_tir::TIER0_TOOL_NAMES.contains(&name)
         || barbatos_tir::TIER1_KERNEL_NAMES.contains(&name)
         || barbatos_tir::INTERCEPT_CANDIDATE_TOOLS.contains(&name)
+}
+
+#[cfg(test)]
+mod async_overlap_tests {
+    use super::*;
+
+    #[test]
+    fn delta_batch_buf_coalesces_adjacent_same_mode_and_preserves_order() {
+        let mut buf = DeltaBatchBuf::with_capacity(64);
+        buf.push("Hel", true);
+        buf.push("lo", true);
+        buf.push(" ", true);
+        buf.push("world", false);
+        buf.push("!", false);
+        buf.push("", false);
+        buf.push("again", true);
+
+        let mut seen: Vec<(String, bool)> = Vec::new();
+        buf.flush(&mut |s, r| seen.push((s.to_string(), r)));
+        assert_eq!(
+            seen,
+            vec![
+                ("Hello ".to_string(), true),
+                ("world!".to_string(), false),
+                ("again".to_string(), true),
+            ]
+        );
+        // Second flush is a no-op and buffers are reused cleanly.
+        seen.clear();
+        buf.flush(&mut |s, r| seen.push((s.to_string(), r)));
+        assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn no_lt_fast_path_condition_is_exact_for_all_tag_prefixes() {
+        let needles = ["</think>", "<think>", "<tool_call>", "<tool_batch>"];
+        for needle in needles {
+            for k in 1..=needle.len() {
+                assert!(
+                    needle[..k].as_bytes().contains(&b'<'),
+                    "every non-empty prefix of {needle} must contain '<'"
+                );
+            }
+        }
+    }
 }

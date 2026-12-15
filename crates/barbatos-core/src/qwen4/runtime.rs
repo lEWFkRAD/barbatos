@@ -90,8 +90,17 @@ pub struct Qwen4PeerRuntime {
     pub(super) interactive_turns: std::sync::atomic::AtomicUsize,
     pub(super) prefilling_turns: std::sync::atomic::AtomicUsize,
     pub(super) decoding_turns: std::sync::atomic::AtomicUsize,
-    pub(super) batch_q: std::sync::Mutex<Qwen4BatchQueue>,
-    pub(super) batch_cv: std::sync::Condvar,
+    pub(super) batch_q: Arc<std::sync::Mutex<Qwen4BatchQueue>>,
+    pub(super) batch_cv: Arc<std::sync::Condvar>,
+    /// Lock-free mirrors of `batch_q.{queue,prefill_queue}.len()` so the dedicated batch driver
+    /// can perform a brief lock-free coalescing spin between consecutive steps without contending
+    /// on `batch_q` while returning workers race to re-enqueue step `N+1`.
+    pub(super) queued_decode_len: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) queued_prefill_len: Arc<std::sync::atomic::AtomicUsize>,
+    /// Lock-free shutdown flag observed by the dedicated batch-driver thread on `Drop`.
+    pub(super) batch_shutdown: Arc<std::sync::atomic::AtomicBool>,
+    /// Optional dedicated background batch-driver thread handle (joined cleanly in `Drop`).
+    pub(super) batch_driver: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub(super) batch_steps: std::sync::atomic::AtomicU64,
     pub(super) batch_tokens: std::sync::atomic::AtomicU64,
     pub(super) piggyback_steps: std::sync::atomic::AtomicU64,
@@ -358,7 +367,7 @@ impl Qwen4PeerRuntime {
             qwen_sha.clone(),
             journal_path,
         ));
-        Ok(Arc::new(Self {
+        let rt = Arc::new(Self {
             model_name,
             max_ctx: chat_max_ctx,
             pack_sha256: qwen_sha,
@@ -373,14 +382,12 @@ impl Qwen4PeerRuntime {
             interactive_turns: std::sync::atomic::AtomicUsize::new(0),
             prefilling_turns: std::sync::atomic::AtomicUsize::new(0),
             decoding_turns: std::sync::atomic::AtomicUsize::new(0),
-            batch_q: std::sync::Mutex::new(Qwen4BatchQueue {
-                leader_active: false,
-                queue: std::collections::VecDeque::with_capacity(16),
-                prefill_queue: std::collections::VecDeque::with_capacity(8),
-                bg_piggy_cd: 0,
-                int_piggy_cd: 0,
-            }),
-            batch_cv: std::sync::Condvar::new(),
+            batch_q: Arc::new(std::sync::Mutex::new(Qwen4BatchQueue::new())),
+            batch_cv: Arc::new(std::sync::Condvar::new()),
+            queued_decode_len: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            queued_prefill_len: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            batch_shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            batch_driver: Mutex::new(None),
             batch_steps: std::sync::atomic::AtomicU64::new(0),
             batch_tokens: std::sync::atomic::AtomicU64::new(0),
             piggyback_steps: std::sync::atomic::AtomicU64::new(0),
@@ -418,7 +425,9 @@ impl Qwen4PeerRuntime {
             image_token_id,
             vision_cache: Mutex::new(VisionEmbeddingCache::default()),
             grammar_vocab: std::sync::OnceLock::new(),
-        }))
+        });
+        rt.start_batch_driver_if_enabled();
+        Ok(rt)
     }
 
     /// List all mounted Qwen4 `BARBRSI2` surgical MoE expert overlays.
@@ -1104,6 +1113,12 @@ impl Qwen4PeerRuntime {
             out.age_ms = now_ms.saturating_sub(st.sample_ms);
         }
         out
+    }
+}
+
+impl Drop for Qwen4PeerRuntime {
+    fn drop(&mut self) {
+        self.stop_batch_driver();
     }
 }
 
