@@ -1,4 +1,5 @@
 #include "barbatos_cuda.h"
+#include "barbatos_dsv41_dense_cta.h"
 #include "barbatos_pdl.cuh"
 
 #include <cuda_bf16.h>
@@ -3577,8 +3578,13 @@ int32_t barbatos_q8_0_soa_gemm_preq_f32(
     }
     if (rows >= 5 && (in_dim & 127) == 0) {
         const int32_t n_tiles = (out_dim + 15) / 16;
+        // Opt-in: only take the 4-warp nosmem path when it actually supplies enough
+        // CTAs; a 5120-output projection would otherwise launch just 80 CTAs on 188 SMs.
+        const bool nosmem_wide = barbatos_dsv41_dense_cta_fix_enabled()
+            ? ((out_dim + 63) / 64) >= 188
+            : (out_dim >= 4096);
         if (rows >= 17 && rows <= 24) {
-            if (out_dim >= 4096) {
+            if (nosmem_wide) {
                 dim3 grid((out_dim + 63) / 64, 1);
                 return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_nosmem_kernel<3>, grid, dim3(128), 0, stream,
                     (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
@@ -3595,7 +3601,7 @@ int32_t barbatos_q8_0_soa_gemm_preq_f32(
             }
         }
         if (rows >= 9) {
-            if (rows <= 16 && out_dim >= 4096) {
+            if (rows <= 16 && nosmem_wide) {
                 dim3 grid((out_dim + 63) / 64, 1);
                 return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_nosmem_kernel<2>, grid, dim3(128), 0, stream,
                     (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
@@ -3611,7 +3617,7 @@ int32_t barbatos_q8_0_soa_gemm_preq_f32(
             }
         }
         // rows = 4..8: SM 12.0 INT8 Tensor Core mma.sync.m16n8k32
-        if (out_dim >= 4096) {
+        if (nosmem_wide) {
             dim3 grid((out_dim + 63) / 64, 1);
             return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_nosmem_kernel<1>, grid, dim3(128), 0, stream,
                 (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
@@ -3662,6 +3668,13 @@ int32_t barbatos_q8_0_soa_swiglu_preq_f32(
         const int32_t n_tiles = (n_ff + 15) / 16;
         if (rows >= 9) {
             dim3 grid(n_tiles, (rows + 15) / 16);
+            if (barbatos_dsv41_dense_cta_fix_enabled()) {
+                // 4 warps/CTA (SPLIT_K=4) doubles resident warps to 576 for n_ff=2304,
+                // keeping weight traffic identical (each K slice read once).
+                return (int32_t)barbatos_launch_pdl(q8_0_soa_swiglu_preq_mma_kernel<2, 4>, grid, dim3(128), 0, stream,
+                    (const uint8_t*)w_gate_soa, (const uint8_t*)w_up_soa, (const SmemQ8_1*)x_q8_1,
+                    out_f32, rows, n_ff, in_dim);
+            }
             return (int32_t)barbatos_launch_pdl(q8_0_soa_swiglu_preq_mma_kernel<2, 2>, grid, dim3(64), 0, stream,
                 (const uint8_t*)w_gate_soa, (const uint8_t*)w_up_soa, (const SmemQ8_1*)x_q8_1,
                 out_f32, rows, n_ff, in_dim);

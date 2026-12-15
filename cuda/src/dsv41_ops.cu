@@ -18,6 +18,7 @@
 // Compile without --use_fast_math to keep IEEE FP32 parity across the 40-layer chain.
 
 #include "barbatos_dsv41_ops.h"
+#include "barbatos_dsv41_dense_cta.h"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -1655,22 +1656,26 @@ __global__ void __launch_bounds__(256) swiglu_clamped_kernel(const float* __rest
 }
 
 // Exact fp32 GEMM y[r][o] = sum_c w[o][c] * x[r][c].
-// 256-thread CTA (8 warps) computes 4 output rows x NT tokens: two warps per output row split
-// K in half, x is staged once per 256-float K chunk in shared memory and reused by all 4 rows,
-// and weight reads are 128-bit coalesced __ldg (scalar fallback when alignment/vec4 fails).
-template <int NT, bool kVec4>
-__global__ void __launch_bounds__(256) gemm_f32_f32_kernel(const float* __restrict__ w,
-                                                           const float* __restrict__ x, float* __restrict__ y,
-                                                           int n_rows, int out_dim, int in_dim) {
+// kRows * 64-thread CTA (2 warps per output row) computes kRows output rows x NT tokens:
+// two warps per output row split K in half, x is staged once per 256-float K chunk in
+// shared memory and reused by all rows, and weight reads are 128-bit coalesced __ldg
+// (scalar fallback when alignment/vec4 fails). kRows=4 is the baseline (256 threads);
+// kRows=2 gives a 128-thread variant with twice as many CTAs for narrow out_dim.
+template <int NT, bool kVec4, int kRows>
+__global__ void __launch_bounds__(kRows * 64) gemm_f32_f32_kernel(const float* __restrict__ w,
+                                                                 const float* __restrict__ x,
+                                                                 float* __restrict__ y,
+                                                                 int n_rows, int out_dim, int in_dim) {
     constexpr int kC = 256;
+    constexpr int kThreads = kRows * 64;
     __shared__ alignas(16) float xs[NT][kC];
-    __shared__ float red[4][2][NT];
+    __shared__ float red[kRows][2][NT];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31;
-    const int row_local = warp >> 1;   // 0..3
+    const int row_local = warp >> 1;   // 0..kRows-1
     const int kh = warp & 1;           // 0..1 K half
-    const int row0 = blockIdx.x * 4;
+    const int row0 = blockIdx.x * kRows;
     const int r0 = blockIdx.y * NT;
     const int row = row0 + row_local;
     const bool v_row = (row < out_dim);
@@ -1688,7 +1693,7 @@ __global__ void __launch_bounds__(256) gemm_f32_f32_kernel(const float* __restri
         if constexpr (kVec4) {
             const int n4k = klen >> 2;
             constexpr int kTotal4 = NT * (kC >> 2);
-            for (int idx = tid; idx < kTotal4; idx += 256) {
+            for (int idx = tid; idx < kTotal4; idx += kThreads) {
                 const int t = idx >> 6;
                 const int c4 = idx & 63;
                 const int r = r0 + t;
@@ -1715,7 +1720,7 @@ __global__ void __launch_bounds__(256) gemm_f32_f32_kernel(const float* __restri
             __syncthreads();
         } else {
             constexpr int kTotal = NT * kC;
-            for (int idx = tid; idx < kTotal; idx += 256) {
+            for (int idx = tid; idx < kTotal; idx += kThreads) {
                 const int t = idx >> 8;
                 const int c = idx & (kC - 1);
                 const int r = r0 + t;
@@ -1741,7 +1746,7 @@ __global__ void __launch_bounds__(256) gemm_f32_f32_kernel(const float* __restri
         if (lane == 0) red[row_local][kh][t] = s;
     }
     __syncthreads();
-    if (tid < 4 * NT) {
+    if (tid < kRows * NT) {
         const int rl = tid / NT;
         const int t = tid - rl * NT;
         const int r = r0 + t;
@@ -2186,18 +2191,37 @@ int32_t dsv41_gemm_f32_f32(const float* w_f32, const float* x_f32, float* y_f32,
     if (n_rows < 1 || n_rows > BARBATOS_DSV41_OPS_MAX_ROWS || out_dim < 1 || in_dim < 1) return DSV41_OPS_ERR_ARG;
     cudaStream_t s = as_stream(stream);
     const int nt = n_rows <= 1 ? 1 : (n_rows <= 4 ? 4 : 16);
-    const dim3 grid((out_dim + 3) / 4, (n_rows + nt - 1) / nt);
+    // Opt-in: narrow router out_dim (384) gives only 96 CTAs at 4 rows/CTA; a
+    // 2-row 128-thread CTA doubles that to 192 CTAs without changing F32 math.
+    const int rows_per_cta = (barbatos_dsv41_dense_cta_fix_enabled() && ((out_dim + 3) / 4) < 188) ? 2 : 4;
+    const dim3 grid((out_dim + rows_per_cta - 1) / rows_per_cta, (n_rows + nt - 1) / nt);
     const bool aligned = ((uintptr_t) w_f32 & 15u) == 0u && ((uintptr_t) x_f32 & 15u) == 0u && (in_dim & 3) == 0;
-#define DSV41_LAUNCH_GEMM_F32(NT, VEC) \
-    gemm_f32_f32_kernel<NT, VEC><<<grid, 256, 0, s>>>(w_f32, x_f32, y_f32, n_rows, out_dim, in_dim)
+#define DSV41_LAUNCH_GEMM_F32(NT, VEC, ROWS) \
+    gemm_f32_f32_kernel<NT, VEC, ROWS><<<grid, ROWS * 64, 0, s>>>(w_f32, x_f32, y_f32, n_rows, out_dim, in_dim)
     if (aligned) {
-        if (nt == 16) DSV41_LAUNCH_GEMM_F32(16, true);
-        else if (nt == 4) DSV41_LAUNCH_GEMM_F32(4, true);
-        else DSV41_LAUNCH_GEMM_F32(1, true);
+        if (rows_per_cta == 2) {
+            if (nt == 16) DSV41_LAUNCH_GEMM_F32(16, true, 2);
+            else if (nt == 4) DSV41_LAUNCH_GEMM_F32(4, true, 2);
+            else DSV41_LAUNCH_GEMM_F32(1, true, 2);
+        } else if (nt == 16) {
+            DSV41_LAUNCH_GEMM_F32(16, true, 4);
+        } else if (nt == 4) {
+            DSV41_LAUNCH_GEMM_F32(4, true, 4);
+        } else {
+            DSV41_LAUNCH_GEMM_F32(1, true, 4);
+        }
     } else {
-        if (nt == 16) DSV41_LAUNCH_GEMM_F32(16, false);
-        else if (nt == 4) DSV41_LAUNCH_GEMM_F32(4, false);
-        else DSV41_LAUNCH_GEMM_F32(1, false);
+        if (rows_per_cta == 2) {
+            if (nt == 16) DSV41_LAUNCH_GEMM_F32(16, false, 2);
+            else if (nt == 4) DSV41_LAUNCH_GEMM_F32(4, false, 2);
+            else DSV41_LAUNCH_GEMM_F32(1, false, 2);
+        } else if (nt == 16) {
+            DSV41_LAUNCH_GEMM_F32(16, false, 4);
+        } else if (nt == 4) {
+            DSV41_LAUNCH_GEMM_F32(4, false, 4);
+        } else {
+            DSV41_LAUNCH_GEMM_F32(1, false, 4);
+        }
     }
 #undef DSV41_LAUNCH_GEMM_F32
     return check_launch_host();
