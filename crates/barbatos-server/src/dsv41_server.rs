@@ -2,7 +2,7 @@
 //!
 //! Wires `barbatos_loader::DeepSeek41Tokenizer` + `Dsv41StreamParser` and
 //! `barbatos_core::dsv41::Dsv41Executor` into an OpenAI-compatible `axum`
-//! server supporting up to 16+ concurrent sessions with continuous batching,
+//! server supporting up to 64 concurrent sessions with continuous batching,
 //! streaming `<think>` reasoning deltas, and parallel `<｜DSML｜calls>` tool calls.
 
 use std::collections::HashMap;
@@ -20,10 +20,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use barbatos_core::dsv41::{
-    default_max_slots_for_context, fp8_kv_bytes_per_session, plan_expert_tier,
+    default_max_slots_for_context, fp8_kv_bytes_per_session, parse_prefill_chunk, plan_expert_tier,
     Dsv41Executor, Dsv41ExecutorConfig, Dsv41KvFormat, Dsv41SamplingParams, Dsv41StopReason,
     Dsv41Weights, Dsv41WeightsConfig, ExpertProfile, ExpertQuant, Priority, SlotPool,
     SlotPoolConfig, TierBudget, ZipfParams,
+    DSV41_DEFAULT_PREFILL_CHUNK, DSV41_MAX_ROWS, DSV41_MAX_SLOTS,
 };
 use barbatos_cuda_sys::CudaStream;
 use barbatos_loader::{
@@ -48,6 +49,9 @@ pub struct Dsv41ServeConfig {
     pub max_slots: usize,
     /// Per-session maximum context length (`0` = min(pack, 131_072)).
     pub max_ctx: usize,
+    /// Prefill chunk / flat-batch row budget (`1..=256`, default 128,
+    /// override with `BARBATOS_DSV41_PREFILL_CHUNK=128` or `256`).
+    pub prefill_chunk_rows: usize,
     /// Optional path to `expert-profile.bin` for Zipfian hot-expert ranking & flush.
     pub hot_profile_path: Option<PathBuf>,
     /// Per-layer PCIe 5.0 VRAM staging ring size in MiB (default 64).
@@ -72,6 +76,7 @@ impl Default for Dsv41ServeConfig {
         Self {
             max_slots: 0,
             max_ctx: 131_072,
+            prefill_chunk_rows: DSV41_DEFAULT_PREFILL_CHUNK,
             hot_profile_path: None,
             ring_mib: 64,
             enable_dspark: false,
@@ -105,6 +110,18 @@ impl Dsv41ServeConfig {
         if let Ok(v) = std::env::var("BARBATOS_DSV41_MAX_SLOTS") {
             if let Ok(n) = v.trim().parse::<usize>() {
                 cfg.max_slots = n;
+            }
+        }
+        if let Ok(v) = std::env::var("BARBATOS_DSV41_PREFILL_CHUNK") {
+            match parse_prefill_chunk(&v) {
+                Some(n) => cfg.prefill_chunk_rows = n,
+                None => {
+                    tracing::warn!(
+                        "invalid BARBATOS_DSV41_PREFILL_CHUNK={v:?} (allowed 1..={}); using {}",
+                        DSV41_MAX_ROWS,
+                        cfg.prefill_chunk_rows
+                    );
+                }
             }
         }
         if let Ok(v) = std::env::var("BARBATOS_DSV41_RING_MIB") {
@@ -181,7 +198,11 @@ impl Dsv41ServeConfig {
         } else {
             self.max_slots
         };
-        raw.clamp(1, 32)
+        raw.clamp(1, DSV41_MAX_SLOTS)
+    }
+
+    pub fn resolved_prefill_chunk_rows(&self) -> usize {
+        self.prefill_chunk_rows.clamp(1, DSV41_MAX_ROWS)
     }
 }
 
@@ -282,7 +303,15 @@ pub fn inspect_dsv41_pack(pack: &BasaltContainer) -> Result<Dsv41PackReport> {
     };
 
     let mut fit_table = Vec::new();
-    for &(sessions, ctx) in &[(1, 131_072), (8, 131_072), (16, 131_072), (8, 262_144), (16, 262_144)] {
+    for &(sessions, ctx) in &[
+        (1, 131_072),
+        (8, 131_072),
+        (16, 131_072),
+        (32, 131_072),
+        (64, 65_536),
+        (8, 262_144),
+        (16, 262_144),
+    ] {
         let budget = TierBudget::rtx_pro_6000_multi_session(sessions, ctx);
         let plan = plan_expert_tier(&budget, est_quant, est_quant, ZipfParams::default_384())
             .map_err(|e| anyhow!("plan_expert_tier: {e}"))?;
@@ -513,6 +542,7 @@ impl LiveDsv41Engine {
             wcfg,
             max_ctx,
             max_slots,
+            cfg.resolved_prefill_chunk_rows(),
             tokenizer.eos_token_id as i32,
             cfg.hot_profile_path.clone(),
             geom.n_layers * geom.n_expert,
@@ -543,7 +573,7 @@ impl LiveDsv41Engine {
         std::thread::Builder::new()
             .name("barbatos-dsv41-gpu".to_string())
             .spawn(move || {
-                let (pack, wcfg, max_ctx, max_slots, eos_id, profile_path, total_experts) =
+                let (pack, wcfg, max_ctx, max_slots, chunk, eos_id, profile_path, total_experts) =
                     load_stream_cfg;
                 let init_res: Result<(Dsv41Executor, usize, usize)> = (|| {
                     let _gpu = barbatos_cuda_sys::init_device(0)
@@ -557,7 +587,9 @@ impl LiveDsv41Engine {
                     )
                     .map_err(|e| anyhow!("SlotPool::new: {e}"))?;
                     let mut ecfg = Dsv41ExecutorConfig::default();
-                    ecfg.max_batch_sessions = max_slots.min(16);
+                    ecfg.max_batch_sessions = max_slots;
+                    ecfg.prefill_chunk_rows = chunk;
+                    ecfg.max_rows = chunk.max(max_slots);
                     ecfg.eos_token_ids = vec![eos_id];
                     ecfg.profile_path = profile_path;
                     let executor = Dsv41Executor::new(weights, pool, ecfg)?;
@@ -1879,6 +1911,80 @@ mod tests {
         assert_eq!(normalize_moe_mode("STAGED"), Some("staged"));
         assert_eq!(normalize_moe_mode("bogus"), None);
         assert_eq!(normalize_moe_mode(""), None);
+    }
+
+    fn test_geometry_for_config() -> DeepSeek41ModelGeometry {
+        let mut ratios = Vec::with_capacity(40);
+        ratios.extend_from_slice(&[0u8, 0]);
+        ratios.extend(std::iter::repeat(2u8).take(18));
+        ratios.extend(std::iter::repeat(1u8).take(20));
+        DeepSeek41ModelGeometry {
+            model_name: "test".to_string(),
+            n_layers: 40,
+            n_embd: 5120,
+            n_vocab: 129_280,
+            context_length: 1_048_576,
+            n_head: 64,
+            n_head_kv: 1,
+            head_dim: 512,
+            qk_rope_head_dim: 64,
+            q_lora_rank: 1280,
+            o_lora_rank: 1024,
+            o_groups: 8,
+            kv_source_layer_ids: vec![2, 8, 14, 20],
+            index_source_layer_ids: vec![2, 8, 14, 20, 24, 28, 32, 36],
+            index_n_heads: 32,
+            index_head_dim: 128,
+            index_topk: 512,
+            candidate_source_layer_id: 20,
+            candidate_topk_blocks: 2048,
+            candidate_block_size: 8,
+            compress_ratios: ratios,
+            sliding_window: 128,
+            hc_mult: 4,
+            hc_sinkhorn_iters: 20,
+            engram_layer_ids: vec![1, 14],
+            engram_num_embeddings: vec![100, 100],
+            engram_max_ngram_size: 4,
+            engram_n_heads: 8,
+            engram_head_dim: 256,
+            dspark_block_size: 5,
+            dspark_target_layer_ids: vec![37, 38, 39],
+            n_expert: 384,
+            n_expert_used: 6,
+            n_ff_exp: 2304,
+            n_expert_shared: 1,
+            routed_scaling_factor: 1.5,
+            swiglu_limit: 10.0,
+            rms_eps: 1e-20,
+        }
+    }
+
+    #[test]
+    fn wide_slots_and_prefill_chunk_config() {
+        let geom = test_geometry_for_config();
+        let mut cfg = Dsv41ServeConfig::default();
+        assert_eq!(cfg.prefill_chunk_rows, DSV41_DEFAULT_PREFILL_CHUNK);
+        assert_eq!(cfg.resolved_prefill_chunk_rows(), 128);
+
+        // 32 @ 128K and 64 @ 64K resolve cleanly; 64 is the clamp.
+        cfg.max_slots = 32;
+        cfg.max_ctx = 131_072;
+        assert_eq!(cfg.resolved_slots(&geom), 32);
+        cfg.max_slots = 64;
+        cfg.max_ctx = 65_536;
+        assert_eq!(cfg.resolved_slots(&geom), 64);
+        cfg.max_slots = 100;
+        assert_eq!(cfg.resolved_slots(&geom), DSV41_MAX_SLOTS);
+
+        // Prefill chunk accepts 128/256 and clamps to 1..=256.
+        assert_eq!(parse_prefill_chunk("256"), Some(256));
+        cfg.prefill_chunk_rows = 256;
+        assert_eq!(cfg.resolved_prefill_chunk_rows(), 256);
+        cfg.prefill_chunk_rows = 512;
+        assert_eq!(cfg.resolved_prefill_chunk_rows(), DSV41_MAX_ROWS);
+        cfg.prefill_chunk_rows = 0;
+        assert_eq!(cfg.resolved_prefill_chunk_rows(), 1);
     }
 
     #[tokio::test]

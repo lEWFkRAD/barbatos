@@ -64,7 +64,8 @@ pub const IDX_ROW_BYTES_FP16: usize = 256;
 
 pub const DEFAULT_RING_BYTES: u64 = ffi::BARBATOS_DSV41_DEFAULT_RING_BYTES;
 /// Auto context length when the config leaves `context_len = 0`: the default
-/// multi-session configuration of the RTX PRO 6000 box (16 slots @ 128K).
+/// multi-session configuration of the RTX PRO 6000 box (16 slots @ 128K default;
+/// up to 64 slots at 64K or 32 slots at 128K within ~4 GiB compressed FP8 KV).
 pub const DEFAULT_AUTO_CONTEXT_LEN: usize = 131_072;
 
 pub const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -3742,7 +3743,9 @@ mod tests {
             + (1024 - 288) * (3 * (8192 / 2 + 1) + 8193)
             + (256 - 80) * (3 * (8192 / 2 + 1) + 8193));
         assert!(Dsv41KvLayout::compute(&geom, 0, 8_192, Dsv41KvFormat::Fp8).is_err());
-        assert!(Dsv41KvLayout::compute(&geom, 33, 8_192, Dsv41KvFormat::Fp8).is_err());
+        assert!(Dsv41KvLayout::compute(&geom, 33, 8_192, Dsv41KvFormat::Fp8).is_ok());
+        assert!(Dsv41KvLayout::compute(&geom, 64, 8_192, Dsv41KvFormat::Fp8).is_ok());
+        assert!(Dsv41KvLayout::compute(&geom, 65, 8_192, Dsv41KvFormat::Fp8).is_err());
         assert!(Dsv41KvLayout::compute(&geom, 1, 0, Dsv41KvFormat::Fp8).is_err());
     }
 
@@ -4109,10 +4112,10 @@ mod tests {
         assert_eq!(c1m.max_slots, 2);
 
         let explicit = Dsv41WeightsConfig::for_context(131_072)
-            .with_max_slots(32)
+            .with_max_slots(64)
             .resolve(&geom)
             .unwrap();
-        assert_eq!(explicit.max_slots, 32);
+        assert_eq!(explicit.max_slots, 64);
 
         let zero_ring = Dsv41WeightsConfig {
             ring_bytes_per_layer: 0,
@@ -4123,7 +4126,7 @@ mod tests {
         assert_eq!(zero_ring.ring_bytes_per_layer, DEFAULT_RING_BYTES);
 
         assert!(Dsv41WeightsConfig::for_context(131_072)
-            .with_max_slots(33)
+            .with_max_slots(65)
             .resolve(&geom)
             .is_err());
         assert!(Dsv41WeightsConfig::for_context(2_000_000)

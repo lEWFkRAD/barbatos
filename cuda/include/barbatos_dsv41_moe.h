@@ -248,11 +248,11 @@ void dsv41_free_pinned(void* host_ptr);
 // ---- 5. Rung-1 zero-sync expert-grouped MoE ----
 // Persistent device scratch shared by all 40 layers: expert-grouping arrays (unique ids,
 // group offsets, sorted pairs, n_unique) plus an optional cold-expert-read counter.
-// Allocated once per executor; tiny (~8 KiB + padding for max_pairs up to 1024).
+// Allocated once per executor; tiny (~16 KiB + padding for max_pairs up to 2048).
 typedef struct Dsv41GroupedWorkspace Dsv41GroupedWorkspace;
 
-// Create the persistent grouped workspace. max_pairs must cover rows * k (e.g. 64 * 16 = 1024;
-// <= 0 selects 1024). n_expert must be 1..384. The cold expert read counter starts at zero.
+// Create the persistent grouped workspace. max_pairs must cover rows * k (e.g. 256 * 6 = 1536;
+// <= 0 selects 2048). n_expert must be 1..384. The cold expert read counter starts at zero.
 int32_t dsv41_grouped_ws_create(
     Dsv41GroupedWorkspace** out_ws,
     int32_t max_pairs,

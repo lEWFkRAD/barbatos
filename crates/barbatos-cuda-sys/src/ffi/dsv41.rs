@@ -1,7 +1,7 @@
 //! DeepSeek-V4.1-Flash native IQ MoE and PCIe 5.0 dual-stream expert tiering FFI.
 //!
 //! Mirrors `cuda/include/barbatos_dsv41_moe.h`. Multi-session continuous batching
-//! (`rows = 1..64`, `k = 6`) is handled by `dsv41_moe_forward_tiered`, which deduplicates
+//! (`rows = 1..256`, `k = 6`) is handled by `dsv41_moe_forward_tiered`, which deduplicates
 //! unique tier-1 (host-RAM) expert ids across all rows before issuing PCIe H2D copies.
 
 use std::ffi::c_void;

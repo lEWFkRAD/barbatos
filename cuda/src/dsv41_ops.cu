@@ -11,7 +11,7 @@
 //   src/kernels/cuda/mhc.cu                        (MIT, Copyright (c) 2023-2026 The ggml authors)
 //   include/basalt/kernels/mqa_chunk.cuh           (MIT, Copyright (c) 2023-2026 The ggml authors)
 //
-// Generalised to flat multi-session batches: n_rows (1..64) tokens of arbitrary concurrent slots,
+// Generalised to flat multi-session batches: n_rows (1..256) tokens of arbitrary concurrent slots,
 // per-row slot_ids and positions, per-slot ring / compressed-KV / index-key / compressor-state
 // pointer tables, all read on device so one CUDA graph serves any lane permutation.
 //

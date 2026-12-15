@@ -5,7 +5,7 @@
 //!   prefix-hash matching and CoW accounting,
 //! - [`Dsv41Weights`] (`dsv41/weights.rs`, see the contract doc-comment at the
 //!   top of `forward.rs`),
-//! - [`Dsv41Scratch`] (`dsv41/scratch.rs`) for the flat `rows <= 64` batch,
+//! - [`Dsv41Scratch`] (`dsv41/scratch.rs`) for the flat `rows <= 256` batch,
 //! - two CUDA streams (`stream_a` compute / resident experts, `stream_b`
 //!   PCIe 5.0 cold-expert staging).
 //!
@@ -39,7 +39,8 @@ use super::engram::{PrefetchStatsSnapshot, SessionStep, SlotEngramSnapshot, Slot
 use super::forward::{forward_batch, forward_batch_with_graph_cache, ForwardBatch, PrefillPromptSkipPolicy};
 use super::graphs::{Dsv41GraphCache, Dsv41GraphEntry};
 use super::scratch::{
-    check_rc, Dsv41SampleParamsGpu, Dsv41Scratch, DSV41_MAX_ROWS, DSV41_MAX_SLOTS,
+    check_rc, prefill_chunk_from_env, Dsv41SampleParamsGpu, Dsv41Scratch,
+    DSV41_MAX_ROWS, DSV41_MAX_SLOTS, DSV41_SAMPLE_CHUNK_ROWS,
 };
 use super::slots::{BatchSelection, PoolStats, Priority, SlotPool, SlotState};
 use super::tier_manager::RouteRequest;
@@ -94,11 +95,12 @@ impl Default for Dsv41SamplingParams {
 /// Executor configuration.
 #[derive(Clone, Debug)]
 pub struct Dsv41ExecutorConfig {
-    /// Concurrent sessions per step (`1..=16`, Engram prefetcher limit).
+    /// Concurrent sessions per step (`1..=64`, Engram prefetcher limit).
     pub max_batch_sessions: usize,
-    /// Flat rows per step (`1..=64`, kernel limit).
+    /// Flat rows per step (`1..=256`, kernel limit).
     pub max_rows: usize,
-    /// Maximum prefill tokens per session per step.
+    /// Maximum prefill tokens per session per step (default 128, env
+    /// `BARBATOS_DSV41_PREFILL_CHUNK`, max 256).
     pub prefill_chunk_rows: usize,
     pub eos_token_ids: Vec<i32>,
     pub stop_token_ids: Vec<i32>,
@@ -112,10 +114,11 @@ pub struct Dsv41ExecutorConfig {
 
 impl Default for Dsv41ExecutorConfig {
     fn default() -> Self {
+        let chunk = prefill_chunk_from_env();
         Self {
-            max_batch_sessions: 16,
-            max_rows: DSV41_MAX_ROWS,
-            prefill_chunk_rows: DSV41_MAX_ROWS,
+            max_batch_sessions: DSV41_MAX_SLOTS,
+            max_rows: chunk,
+            prefill_chunk_rows: chunk,
             eos_token_ids: Vec::new(),
             stop_token_ids: Vec::new(),
             profile_path: None,
@@ -126,11 +129,19 @@ impl Default for Dsv41ExecutorConfig {
 }
 
 impl Dsv41ExecutorConfig {
+    /// Rows the preallocated scratch must cover: prefill chunk size or the
+    /// concurrent slot count, whichever is larger (default 128; 256 is opt-in
+    /// via `BARBATOS_DSV41_PREFILL_CHUNK=256`).
+    pub fn scratch_rows(&self, max_slots: usize) -> usize {
+        self.prefill_chunk_rows.max(max_slots)
+    }
+
     pub fn validate(&self) -> Result<()> {
-        if self.max_batch_sessions == 0 || self.max_batch_sessions > 16 {
+        if self.max_batch_sessions == 0 || self.max_batch_sessions > DSV41_MAX_SLOTS {
             bail!(
-                "Dsv41ExecutorConfig: max_batch_sessions {} out of 1..=16",
-                self.max_batch_sessions
+                "Dsv41ExecutorConfig: max_batch_sessions {} out of 1..={}",
+                self.max_batch_sessions,
+                DSV41_MAX_SLOTS
             );
         }
         if self.max_rows == 0 || self.max_rows > DSV41_MAX_ROWS {
@@ -149,6 +160,20 @@ impl Dsv41ExecutorConfig {
         }
         Ok(())
     }
+}
+
+/// Split `n_sample` compact logit rows into `<= 32`-row slices matching
+/// `barbatos_sample_topkp_f32`'s split-vocab limit (`kSplitMaxRows = 32` in
+/// `cuda/src/device.cu`). Each returned pair is `(start, end)`.
+pub fn sample_row_chunks(n_sample: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity((n_sample + DSV41_SAMPLE_CHUNK_ROWS - 1) / DSV41_SAMPLE_CHUNK_ROWS);
+    let mut start = 0usize;
+    while start < n_sample {
+        let end = (start + DSV41_SAMPLE_CHUNK_ROWS).min(n_sample);
+        out.push((start, end));
+        start = end;
+    }
+    out
 }
 
 /// Per-slot runtime state (indexed by slot id).
@@ -820,10 +845,20 @@ impl Dsv41Executor {
         }
         let stream_a = CudaStream::new()?;
         let stream_b = CudaStream::new()?;
+        let scratch_rows = config.scratch_rows(max_slots);
+        if config.max_rows > scratch_rows {
+            bail!(
+                "Dsv41Executor: max_rows {} exceeds scratch rows {} (prefill_chunk_rows {} vs max_slots {})",
+                config.max_rows,
+                scratch_rows,
+                config.prefill_chunk_rows,
+                max_slots
+            );
+        }
         let scratch = Dsv41Scratch::alloc(
             &weights.geometry,
             &weights.kv_pool,
-            config.max_rows,
+            scratch_rows,
             max_slots,
             &stream_a,
         )?;
@@ -1394,13 +1429,16 @@ impl Dsv41Executor {
         // compactly at rows `0..n_sample` (see `compute_sample_rows`).
         let param_size = std::mem::size_of::<Dsv41SampleParamsGpu>();
         if !spec_mode && n_sample > 0 {
-            let mut params_host = vec![0u8; n_seg * param_size];
+            let mut params_host = vec![0u8; n_sample * param_size];
             for (si, seg) in plan.segments.iter().enumerate() {
-                let p = self.runtimes[seg.slot_id].sampling.to_gpu(false);
+                let Some(sidx) = seg_sample_idx[si] else {
+                    continue;
+                };
+                let p = self.runtimes[seg.slot_id].sampling.to_gpu(true);
                 let bytes = unsafe {
                     std::slice::from_raw_parts(&p as *const Dsv41SampleParamsGpu as *const u8, param_size)
                 };
-                params_host[si * param_size..(si + 1) * param_size].copy_from_slice(bytes);
+                params_host[sidx * param_size..(sidx + 1) * param_size].copy_from_slice(bytes);
             }
             {
                 let pinned = self.scratch.sample_params_pinned.as_mut_slice();
@@ -1419,19 +1457,20 @@ impl Dsv41Executor {
                     },
                 )?;
             }
-            for (si, _seg) in plan.segments.iter().enumerate() {
-                let Some(sidx) = seg_sample_idx[si] else {
-                    continue;
-                };
-                let logits_ptr = unsafe {
-                    (self.scratch.logits.as_ptr() as *const f32).add(sidx * n_vocab)
-                };
-                let out_ptr = unsafe {
-                    (self.scratch.sample_out_ids_dev.as_mut_ptr() as *mut i32).add(sidx)
-                };
+            // Dispatch compact sample rows in <= 32-row slices so the
+            // split-vocab sampler never exceeds its kSplitMaxRows = 32 tables.
+            let logits_base =
+                self.scratch.logits.as_ptr() as *const f32;
+            let out_base =
+                self.scratch.sample_out_ids_dev.as_mut_ptr() as *mut i32;
+            let params_base =
+                self.scratch.sample_params_dev.as_ptr() as *const u8;
+            for (start, end) in sample_row_chunks(n_sample) {
+                let rows_in_slice = end - start;
+                let logits_ptr = unsafe { logits_base.add(start * n_vocab) };
+                let out_ptr = unsafe { out_base.add(start) };
                 let params_ptr = unsafe {
-                    (self.scratch.sample_params_dev.as_ptr() as *const u8)
-                        .add(si * param_size) as *const std::ffi::c_void
+                    params_base.add(start * param_size) as *const std::ffi::c_void
                 };
                 check_rc(
                     "barbatos_sample_topkp_f32",
@@ -1439,7 +1478,7 @@ impl Dsv41Executor {
                         ffi::barbatos_sample_topkp_f32(
                             logits_ptr,
                             out_ptr,
-                            1,
+                            rows_in_slice as i32,
                             n_vocab as i32,
                             params_ptr,
                             self.stream_a.raw(),
@@ -2366,13 +2405,118 @@ mod tests {
         assert!(seg_inter.next_pos < seg_inter.prompt_len);
         let (sample_rows, per_seg) = compute_sample_rows(&plan);
         // Only the final prefill segment's last row is sampled.
-        assert_eq!(
-            sample_rows,
-            vec![seg_final.row_start + seg_final.row_count - 1]
-        );
+        assert_eq!(sample_rows, vec![seg_final.row_start + seg_final.row_count - 1]);
         let idx_final = plan.segments.iter().position(|s| s.slot_id == s0).unwrap();
         let idx_inter = plan.segments.iter().position(|s| s.slot_id == s1).unwrap();
         assert_eq!(per_seg[idx_final], Some(0));
         assert_eq!(per_seg[idx_inter], None);
+    }
+
+    #[test]
+    fn prefill_chunk_128_and_256_planning_validation_and_scratch_sizing() {
+        use super::super::scratch::parse_prefill_chunk;
+        assert_eq!(parse_prefill_chunk("128"), Some(128));
+        assert_eq!(parse_prefill_chunk(" 256 "), Some(256));
+        assert_eq!(parse_prefill_chunk("64"), Some(64));
+        assert_eq!(parse_prefill_chunk("0"), None);
+        assert_eq!(parse_prefill_chunk("257"), None);
+        assert_eq!(parse_prefill_chunk("bogus"), None);
+
+        for &chunk in &[128usize, 256] {
+            let mut pool = small_pool(64, 512);
+            let mut runtimes: Vec<Dsv41SlotRuntime> =
+                (0..64).map(Dsv41SlotRuntime::new).collect();
+            let cfg = small_cfg(chunk, 64, chunk);
+            cfg.validate().unwrap();
+            assert_eq!(cfg.scratch_rows(64), chunk);
+            let prompt: Vec<i32> = (0..(chunk * 2) as i32).collect();
+            let sid = pool.admit(&prompt, Priority::Interactive).unwrap();
+            runtimes[sid].prompt_len = prompt.len();
+            runtimes[sid].chunk_pos = 0;
+            let plan = plan_step_batch(&mut pool, &mut runtimes, &cfg).unwrap();
+            assert_eq!(plan.rows.len(), chunk);
+            assert_eq!(plan.segments.len(), 1);
+            assert_eq!(plan.segments[0].row_count, chunk);
+            assert_eq!(plan.segments[0].next_pos, chunk);
+            assert!(plan.segments[0].is_prefill);
+            // Intermediate chunk of a 2x-chunk prompt produces no sample rows.
+            let (sample_rows, _) = compute_sample_rows(&plan);
+            assert!(sample_rows.is_empty());
+        }
+
+        // Scratch rows track prefill_chunk.max(max_slots).
+        let cfg = small_cfg(128, 64, 128);
+        assert_eq!(cfg.scratch_rows(64), 128);
+        assert_eq!(cfg.scratch_rows(16), 128);
+        let cfg = small_cfg(64, 64, 64);
+        assert_eq!(cfg.scratch_rows(64), 64);
+
+        // Bounds: 256 is the ceiling, 0 and >max_rows are rejected, 64
+        // sessions is legal and 65 is rejected.
+        assert!(small_cfg(256, 64, 256).validate().is_ok());
+        assert!(small_cfg(257, 64, 256).validate().is_err());
+        let mut bad = small_cfg(256, 64, 256);
+        bad.prefill_chunk_rows = 0;
+        assert!(bad.validate().is_err());
+        bad.prefill_chunk_rows = 257;
+        assert!(bad.validate().is_err());
+        let mut bad_sessions = small_cfg(128, 64, 128);
+        bad_sessions.max_batch_sessions = 65;
+        assert!(bad_sessions.validate().is_err());
+        bad_sessions.max_batch_sessions = 64;
+        assert!(bad_sessions.validate().is_ok());
+    }
+
+    #[test]
+    fn plan_64_concurrent_decode_sessions_with_chunk_128() {
+        let mut pool = small_pool(64, 4);
+        let mut runtimes: Vec<Dsv41SlotRuntime> =
+            (0..64).map(Dsv41SlotRuntime::new).collect();
+        let cfg = small_cfg(128, 64, 128);
+        for i in 0..64usize {
+            let prompt: Vec<i32> = (0..4).map(|j| (i as i32) * 10 + j).collect();
+            let sid = pool.admit(&prompt, Priority::Interactive).unwrap();
+            pool.finish_prefill(sid).unwrap();
+            pool.push_token(sid, 99).unwrap();
+            runtimes[sid].prompt_len = prompt.len();
+            runtimes[sid].chunk_pos = prompt.len();
+            let mut st = SlotEngramState::new();
+            st.set_from_prefix(&prompt, prompt.len()).unwrap();
+            runtimes[sid].engram_state = st;
+        }
+        let plan = plan_step_batch(&mut pool, &mut runtimes, &cfg).unwrap();
+        assert_eq!(plan.rows.len(), 64);
+        assert_eq!(plan.segments.len(), 64);
+        plan.validate(cfg.max_rows, cfg.max_batch_sessions).unwrap();
+        assert!(plan.segments.iter().all(|s| !s.is_prefill && s.row_count == 1));
+        let (sample_rows, per_seg) = compute_sample_rows(&plan);
+        assert_eq!(sample_rows, (0..64).collect::<Vec<usize>>());
+        assert_eq!(per_seg, (0..64).map(Some).collect::<Vec<_>>());
+        // 64 sample rows dispatch as two <=32-row slices.
+        assert_eq!(sample_row_chunks(64), vec![(0, 32), (32, 64)]);
+    }
+
+    #[test]
+    fn sample_row_chunks_never_exceed_32_rows() {
+        assert!(sample_row_chunks(0).is_empty());
+        assert_eq!(sample_row_chunks(1), vec![(0, 1)]);
+        assert_eq!(sample_row_chunks(32), vec![(0, 32)]);
+        assert_eq!(sample_row_chunks(33), vec![(0, 32), (32, 33)]);
+        assert_eq!(sample_row_chunks(64), vec![(0, 32), (32, 64)]);
+        assert_eq!(
+            sample_row_chunks(256),
+            (0..8).map(|i| (i * 32, (i + 1) * 32)).collect::<Vec<_>>()
+        );
+        for n in 0..=DSV41_MAX_ROWS {
+            let chunks = sample_row_chunks(n);
+            assert_eq!(chunks.len(), (n + 31) / 32);
+            let mut cursor = 0usize;
+            for (start, end) in chunks {
+                assert_eq!(start, cursor);
+                assert!(end > start && end - start <= DSV41_SAMPLE_CHUNK_ROWS);
+                cursor = end;
+            }
+            assert_eq!(cursor, n);
+        }
     }
 }

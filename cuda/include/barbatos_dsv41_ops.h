@@ -4,7 +4,7 @@
 // MIT Basalt 0.6 (src/models/deepseek41/kernels/* and src/kernels/cuda/mhc.cu) and generalising
 // every kernel to flat multi-session continuous-batching batches:
 //
-//   n_rows tokens (1..64) belonging to arbitrary concurrent slots.
+//   n_rows tokens (1..256) belonging to arbitrary concurrent slots.
 //   Per row:  slot_ids[row]  (int32 device array), positions[row] (int32 device array).
 //   Per slot: slot_swa_ptrs[slot] (uint64 device array -> SWA-128 ring base)
 //             slot_kv_ptrs[slot]  (uint64 device array -> FP8/FP16 compressed KV base)
@@ -76,7 +76,7 @@ extern "C" {
 #define BARBATOS_DSV41_OPS_ENGRAM_IQ4_NL_ROW_BYTES 144
 #define BARBATOS_DSV41_OPS_ENGRAM_F32_ROW_BYTES 1024
 
-#define BARBATOS_DSV41_OPS_MAX_ROWS 64
+#define BARBATOS_DSV41_OPS_MAX_ROWS 256
 
 // Error codes
 #define DSV41_OPS_OK 0

@@ -5,8 +5,9 @@
 //! concurrent sessions on one RTX PRO 6000 practical, so this module provides:
 //!
 //! - exact FP8 KV byte accounting per session and for the whole pool,
-//! - a configurable slot pool (`max_slots` up to 32; default 16 at 128K and
-//!   8 at 256K),
+//! - a configurable slot pool (`max_slots` up to 64; default 16 at 128K and
+//!   8 at 256K; `BARBATOS_DSV41_MAX_SLOTS=32` at 128K or `64` at 64K fits in
+//!   ~3.96 GiB of compressed FP8 KV),
 //! - interactive vs background scheduling with anti-starvation aging,
 //! - prefix-hash matching over chunked KV with Copy-on-Write (CoW) reuse
 //!   tracking across sessions.
@@ -49,7 +50,7 @@ pub fn fp8_kv_bytes_per_session(context_len: usize) -> u64 {
     window + csa + hca + COMPRESSOR_STATE_BYTES + workspace
 }
 
-pub const MAX_SLOTS_LIMIT: usize = 32;
+pub const MAX_SLOTS_LIMIT: usize = 64;
 pub const DEFAULT_SLOTS_128K: usize = 16;
 pub const DEFAULT_SLOTS_256K: usize = 8;
 
@@ -73,7 +74,7 @@ pub fn default_max_slots_for_context(context_len: usize) -> usize {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotPoolConfig {
-    /// Number of concurrent session slots (1..=32).
+    /// Number of concurrent session slots (1..=64).
     pub max_slots: usize,
     /// Maximum context length per session in tokens.
     pub context_len: usize,
@@ -753,13 +754,18 @@ mod tests {
         assert_eq!(p256.max_slots(), 8);
         assert_eq!(p256.kv_bytes_total(), 8 * 262_949_384);
 
-        // Configurable up to 32 slots.
+        // Configurable up to 64 slots.
         let cfg32 = SlotPoolConfig::for_context(131_072).with_max_slots(32);
         let p32 = SlotPool::new(cfg32).unwrap();
         assert_eq!(p32.max_slots(), 32);
         assert_eq!(p32.kv_bytes_total(), 32 * 132_925_960);
 
-        let too_many = SlotPoolConfig::for_context(131_072).with_max_slots(33);
+        let cfg64 = SlotPoolConfig::for_context(65_536).with_max_slots(64);
+        let p64 = SlotPool::new(cfg64).unwrap();
+        assert_eq!(p64.max_slots(), 64);
+        assert_eq!(p64.kv_bytes_total(), 64 * 67_914_248);
+
+        let too_many = SlotPoolConfig::for_context(131_072).with_max_slots(65);
         assert!(SlotPool::new(too_many).is_err());
         let zero = SlotPoolConfig::for_context(131_072).with_max_slots(0);
         assert!(SlotPool::new(zero).is_err());
@@ -778,6 +784,47 @@ mod tests {
                 .with_kv_budget(exact - 1),
         );
         assert!(short.is_err());
+    }
+
+    #[test]
+    fn wide_concurrency_fits_kv_budget() {
+        const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+        // 64 concurrent sessions at 64K compressed FP8 KV ~= 3.96 GiB.
+        let p64_64k = SlotPool::new(
+            SlotPoolConfig::for_context(65_536).with_max_slots(64),
+        )
+        .unwrap();
+        assert_eq!(p64_64k.max_slots(), 64);
+        let gib_64_64k = p64_64k.kv_bytes_total() as f64 / GIB;
+        assert!(
+            gib_64_64k <= 4.1,
+            "64 sessions @ 64K KV = {gib_64_64k:.3} GiB > 4.1 GiB"
+        );
+
+        // 32 concurrent sessions at 128K compressed FP8 KV ~= 3.96 GiB.
+        let p32_128k = SlotPool::new(
+            SlotPoolConfig::for_context(131_072).with_max_slots(32),
+        )
+        .unwrap();
+        assert_eq!(p32_128k.max_slots(), 32);
+        let gib_32_128k = p32_128k.kv_bytes_total() as f64 / GIB;
+        assert!(
+            gib_32_128k <= 4.1,
+            "32 sessions @ 128K KV = {gib_32_128k:.3} GiB > 4.1 GiB"
+        );
+
+        // 64 sessions at 128K is also allowed (~7.92 GiB) within the 95 GiB card.
+        let p64_128k = SlotPool::new(
+            SlotPoolConfig::for_context(131_072).with_max_slots(64),
+        )
+        .unwrap();
+        let gib_64_128k = p64_128k.kv_bytes_total() as f64 / GIB;
+        assert!(gib_64_128k > 7.8 && gib_64_128k < 8.0);
+        assert_eq!(MAX_SLOTS_LIMIT, 64);
+        assert!(SlotPool::new(
+            SlotPoolConfig::for_context(131_072).with_max_slots(65)
+        )
+        .is_err());
     }
 
     #[test]
