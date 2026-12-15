@@ -1286,6 +1286,7 @@ void barbatos_set_qsa_split_k(int32_t split_k);
 
 // Runtime QSA decode radix indexer override (<0 = env default, 0 = legacy 64-bin, >0 = 1-pass FP16-radix).
 void barbatos_set_qsa_radix_decode(int32_t enabled);
+void barbatos_set_qsa_batch_shared_kv(int32_t enabled);
 
 int32_t barbatos_moe_route_softmax_zero_1row(
     const float* logits,
@@ -2405,6 +2406,23 @@ int32_t barbatos_qdf2_top16_mapped(
     void* stream
 );
 
+// Penalty-safe mapped draft logit penalty pass for `BARBATOS_QWEN4_DFLASH2_SPECIAL_MAP=1`.
+// Columns `[0, base_rows)` identity-map to token IDs `0..base_rows-1`; columns `[base_rows, n_cols)`
+// (up to 256 entries) map via `special_tok_ids_dev[0 .. n_cols - base_rows - 1]` (e.g., `col_map + base_rows`).
+// Applies identical ban/repetition/presence/frequency penalties as `barbatos_apply_penalties_f32`
+// without aliasing unmapped mid-vocab IDs onto special-token columns.
+int32_t barbatos_qdf2_apply_penalties_mapped_f32(
+    float* logits,
+    int32_t rows,
+    int32_t n_cols,
+    int32_t base_rows,
+    const int32_t* special_tok_ids_dev,
+    const void* descs_dev,
+    const int32_t* token_ids_dev,
+    const uint16_t* token_counts_dev,
+    void* stream
+);
+
 
 // ---- Qwen3-VL Vision Tower (qwen4_vision.cu) ----
 // F32 activations, BF16 weights as stored in the pack's vision/mmproj section.
@@ -2656,6 +2674,126 @@ int32_t barbatos_qwen4_gdn_commit_batch_all_fp16state_f32(
     int32_t k_steps,
     int32_t num_k_heads,
     int32_t num_v_heads,
+    void* stream
+);
+
+// Runtime V_SPLITS override for GDN testing/benchmarking: -1 = env/default, 0 = force 1, 1 = auto, 2/4 = force.
+void barbatos_qwen4_gdn_set_vsplit_override(int32_t mode);
+
+// Fused single-slot GDN recurrence + per-head RMSNorm + sigmoid(z_gate) + Q8_1 quantization (supports V_SPLITS=4/2/1).
+int32_t barbatos_qwen4_gdn_recurrence_norm_gate_q8_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_norm_gate_q8_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+// Fused single-slot speculative log-only GDN recurrence + RMSNorm + sigmoid(z_gate) + Q8_1.
+int32_t barbatos_qwen4_gdn_recurrence_log_norm_gate_q8_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const float* ssm_state,
+    float* gdn_log_visit,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_log_norm_gate_q8_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const float* ssm_state,
+    float* gdn_log_visit,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+// Fused BatchSpec log-only GDN recurrence + RMSNorm + sigmoid(z_gate) + Q8_1 (supports V_SPLITS=4/2/1).
+int32_t barbatos_qwen4_gdn_recurrence_batch_log_norm_gate_q8_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    float* gdn_log_visit,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_batch_log_norm_gate_q8_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    float* gdn_log_visit,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
     void* stream
 );
 
