@@ -678,6 +678,7 @@ fn require_engine(
 fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
     let (caps, reps) = p.graph_stats();
     let df2 = p.dflash2_stats();
+    let df2_by_batch = p.dflash2_batch_stats().unwrap_or_default().to_json_value();
     let (df_steps, df_acc, df_caps, df_reps) = df2.unwrap_or((0, 0, 0, 0));
     let df_al = if df_steps > 0 {
         ((df_acc as f64 / df_steps as f64) * 100.0).round() / 100.0
@@ -734,6 +735,7 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
         "qwen4_dflash2_mean_accept_len": df_al,
         "qwen4_dflash2_graph_captures": df_caps,
         "qwen4_dflash2_graph_replays": df_reps,
+        "qwen4_dflash2_by_batch": df2_by_batch,
         "platos_key_loaded": p.platos_key_loaded(),
         "qwen4_spec_flags": p.spec_flags_snapshot(),
     })
@@ -3066,5 +3068,27 @@ mod tests {
         let rows = vec![0.0f32; (count + 1) * cfg.out_dim];
         let emb = Qwen4VisionEmbeddings::new(rows, cfg.out_dim).unwrap();
         assert!(validate_vision_splice(&tokens, Some(IMG), cfg.out_dim, Some(&emb)).is_err());
+    }
+
+    #[test]
+    fn dflash2_by_batch_status_json_schema() {
+        let mut stats = barbatos_core::Qwen4Dflash2BatchStats::default();
+        stats.record_lane(1, 5);
+        stats.record_lane(4, 3);
+        stats.record_lane(8, 2);
+        stats.record_lane(12, 2);
+        stats.record_lane(16, 1);
+        let v = stats.to_json_value();
+        for key in ["b1", "b2_6", "b7_8", "b9_12", "b13_16"] {
+            assert!(v.get(key).is_some(), "missing bucket {key}");
+            assert!(v[key].get("steps").and_then(|x| x.as_u64()).is_some());
+            assert!(v[key].get("accepted").and_then(|x| x.as_u64()).is_some());
+            assert!(v[key].get("mean_accept_len").and_then(|x| x.as_f64()).is_some());
+        }
+        assert_eq!(v["b1"], json!({"steps": 1, "accepted": 5, "mean_accept_len": 5.0}));
+        assert_eq!(v["b2_6"], json!({"steps": 1, "accepted": 3, "mean_accept_len": 3.0}));
+        assert_eq!(v["b7_8"], json!({"steps": 1, "accepted": 2, "mean_accept_len": 2.0}));
+        assert_eq!(v["b9_12"], json!({"steps": 1, "accepted": 2, "mean_accept_len": 2.0}));
+        assert_eq!(v["b13_16"], json!({"steps": 1, "accepted": 1, "mean_accept_len": 1.0}));
     }
 }

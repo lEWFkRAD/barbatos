@@ -592,15 +592,27 @@ impl Qwen4PeerRuntime {
         if delta_ids.is_empty() {
             bail!("empty TIR continuation delta_ids");
         }
-        static DISABLE_PIGGYBACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let piggyback_enabled = !*DISABLE_PIGGYBACK
-            .get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_PIGGYBACK").is_ok());
+        let piggyback_enabled = !super::generate::qwen4_piggyback_disabled();
+        let (interactive_piggyback_chunk, bg_piggyback_chunk) =
+            super::generate::qwen4_piggyback_chunks();
+        let target_piggy_chunk = if is_background {
+            bg_piggyback_chunk
+        } else {
+            interactive_piggyback_chunk
+        };
+        let df2_tail = super::generate::qwen4_df2_prefill_tail();
+        let df2_start = delta_ids.len().saturating_sub(df2_tail);
         let max_chunk = self.exec.lock().max_exec_rows();
-        let max_piggy_rows = max_chunk
-            .saturating_sub(crate::qwen4::qwen4_max_batch_decode())
-            .max(64);
+        let max_b = self
+            .num_chat_lanes()
+            .clamp(1, crate::qwen4::qwen4_max_batch_decode());
+        let max_piggy_rows = max_chunk.saturating_sub(max_b).max(16);
         let busy = self.active_turns.load(std::sync::atomic::Ordering::Relaxed) > 1;
-        let chunk_cap = if busy { 512.min(max_piggy_rows) } else { max_chunk };
+        let tail_cap = if busy {
+            target_piggy_chunk.min(max_piggy_rows)
+        } else {
+            max_chunk
+        };
 
         // Step 1: apply optional mid-block rollback atomically before feeding any continuation tokens.
         if let Some((pos0, prev_ple, keep_block)) = rollback {
@@ -616,15 +628,41 @@ impl Qwen4PeerRuntime {
 
         // Step 2: if delta_ids exceeds one chunk, prefill all leading chunks cooperatively!
         // When sibling lanes are decoding and DFlash2 tail taps are not needed yet, piggyback
-        // leading chunks onto the shared continuous-batching pass instead of holding `exec.lock()`
-        // exclusively and stalling concurrent interactive chats.
+        // leading chunks onto the shared continuous-batching pass (tile-aligned to `dec_now`)
+        // instead of holding `exec.lock()` exclusively and stalling concurrent interactive chats.
         let mut off = 0usize;
-        while delta_ids.len() - off > chunk_cap {
-            let take = chunk_cap;
+        while delta_ids.len() - off > tail_cap {
+            let rem_lead = (delta_ids.len() - off).saturating_sub(1);
             let dec_now = self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed);
-            let need_df2 =
-                (delta_ids.len() - (off + take) <= 512) && (dec_now < self.df2_max_batch);
-            if piggyback_enabled && dec_now > 0 && overlay.is_none() && !need_df2 {
+            let can_piggyback = piggyback_enabled && dec_now > 0 && overlay.is_none();
+            let want_df2_tail = dec_now < self.df2_max_batch;
+            let can_piggy_this_chunk = can_piggyback && (!want_df2_tail || off < df2_start);
+            let mut take = if can_piggy_this_chunk {
+                let piggy_rem = if want_df2_tail {
+                    (df2_start - off).min(rem_lead)
+                } else {
+                    rem_lead
+                };
+                super::generate::aligned_piggyback_take(
+                    piggy_rem,
+                    target_piggy_chunk,
+                    max_piggy_rows,
+                    dec_now,
+                )
+            } else {
+                rem_lead.min(tail_cap)
+            };
+            take = super::generate::clip_take_before_df2_tail(
+                off,
+                take,
+                df2_start,
+                can_piggyback,
+                want_df2_tail,
+            )
+            .min(rem_lead)
+            .max(1);
+            let need_df2 = (off + take > df2_start) && want_df2_tail;
+            if can_piggyback && !need_df2 {
                 self.submit_prefill_chunk(
                     slot,
                     &delta_ids[off..off + take],

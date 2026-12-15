@@ -418,6 +418,7 @@ impl Qwen4Executor {
             );
             dst.copy_from_slice(&row_start_len);
         }
+        self.last_batch_ptrs_key = super::BatchPtrsCacheKey::None;
         self.scratch.batch_ple_ptrs.copy_from_host_async(
             &self.scratch.batch_ple_ptrs_pinned.as_slice()[..b_len * 8],
             &self.stream,
@@ -450,7 +451,6 @@ impl Qwen4Executor {
             &self.scratch.packed_row_start_len_pinned.as_slice()[..rsl_bytes],
             &self.stream,
         )?;
-        self.last_batch_ptrs_key.1.clear();
         self.stage_penalties_for_packed_slots(slots, samplings, &lane_descs, total_rows)?;
 
         // 5. Launch (or capture once) ONE packed verify CUDA Graph keyed by
@@ -726,8 +726,7 @@ impl Qwen4Executor {
             for (bi, spec) in spec_refs.iter_mut().enumerate() {
                 let keep_len = counts[bi];
                 df2.on_rollback(spec, pos0s[bi] + keep_len);
-                df2.total_steps += 1;
-                df2.total_accepted_tokens += keep_len as u64;
+                df2.record_accept(b_len, keep_len as u64);
             }
         }
         if prof_b {

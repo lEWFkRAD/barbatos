@@ -310,11 +310,23 @@ impl Qwen4PeerRuntime {
                 return;
             }
             // Mixed prefill+decode piggyback keeps the original 24-lane cap;
-            // pure decode opens up to the latched 64-lane cap when BATCH64=1.
-            let batch_cap = if st.prefill_queue.is_empty() {
-                max_b
-            } else {
+            // pure decode (including paced pure-DFlash2 steps when piggyback is on cooldown)
+            // opens up to the latched 64-lane cap when BATCH64=1.
+            let prefill_due_for_wait = !st.prefill_queue.is_empty()
+                && (st.queue.iter().all(|r| r.is_background)
+                    || st.prefill_queue.iter().any(|p| {
+                        prefill_due_for_passes(
+                            &st.prefill_queue,
+                            p.passes,
+                            true,
+                            st.bg_piggy_cd,
+                            st.int_piggy_cd,
+                        )
+                    }));
+            let batch_cap = if prefill_due_for_wait {
                 max_b.min(crate::qwen4::QWEN4_MAX_BATCH_DECODE)
+            } else {
+                max_b
             };
             // Brief burst coalescing: wake immediately once all active decoders are queued;
             // allow up to 1-2ms when sibling prompts are finishing prefill or >=4 lanes are active
@@ -364,10 +376,20 @@ impl Qwen4PeerRuntime {
             if !st.queue.is_empty() {
                 let st_ref = &mut *st;
                 let prefill_queue = &st_ref.prefill_queue;
+                let bg_cd_snap = st_ref.bg_piggy_cd;
+                let int_cd_snap = st_ref.int_piggy_cd;
                 let b = select_decode_batch_with_isolation(
                     &mut st_ref.queue,
-                    |passes| prefill_queue.iter().any(|pr| pr.passes == passes),
-                    batch_cap,
+                    |passes, has_interactive| {
+                        prefill_due_for_passes(
+                            prefill_queue,
+                            passes,
+                            has_interactive,
+                            bg_cd_snap,
+                            int_cd_snap,
+                        )
+                    },
+                    max_b,
                     self.df2_max_batch,
                     limit,
                     isolate_zero_draft,
@@ -393,15 +415,28 @@ impl Qwen4PeerRuntime {
                 // Pace eager mixed piggyback passes so interactive decode stays in CUDA-Graphed
                 // DFlash2 for `bg_stride` (default 3) consecutive steps between background prefill
                 // chunks instead of dropping every single token into eager non-speculative passes!
-                let pr = pop_paced_piggyback_prefill(
-                    &mut st_ref.prefill_queue,
-                    key_passes,
-                    has_interactive_decode,
-                    &mut st_ref.bg_piggy_cd,
-                    &mut st_ref.int_piggy_cd,
-                    bg_stride,
-                    int_stride,
-                );
+                let pr = if b.len() <= crate::qwen4::QWEN4_MAX_BATCH_DECODE {
+                    pop_paced_piggyback_prefill(
+                        &mut st_ref.prefill_queue,
+                        key_passes,
+                        has_interactive_decode,
+                        &mut st_ref.bg_piggy_cd,
+                        &mut st_ref.int_piggy_cd,
+                        bg_stride,
+                        int_stride,
+                    )
+                } else {
+                    // Pure-decode batch exceeded the 24-lane mixed piggyback cap (BATCH64=1 on a
+                    // paced step); still advance cooldowns so the next due step clamps to 24 and pops.
+                    tick_paced_piggyback_cooldowns(
+                        &st_ref.prefill_queue,
+                        key_passes,
+                        has_interactive_decode,
+                        &mut st_ref.bg_piggy_cd,
+                        &mut st_ref.int_piggy_cd,
+                    );
+                    None
+                };
                 (b, pr)
             } else if let Some(pr) = st.prefill_queue.pop_front() {
                 (Vec::new(), Some(pr))
@@ -648,15 +683,17 @@ impl Qwen4PeerRuntime {
                         max_d
                     };
                     if chosen_d >= 1 {
-                        ctrl_ran_drafts = chosen_d;
-                        exec.speculative_step_sampled(
+                        let out = exec.speculative_step_sampled(
                             slot_refs[0],
                             toks[0],
                             chosen_d,
                             samplings[0],
                             histories[0],
-                        )
-                        .map(|res| vec![res])
+                        );
+                        if let Ok(ref res) = out {
+                            ctrl_ran_drafts = effective_step_drafts(res);
+                        }
+                        out.map(|res| vec![res])
                     } else {
                         exec.forward_batch_1tok_sampled(&mut slot_refs, &toks, &samplings)
                             .map(|out_toks| {
@@ -1257,6 +1294,72 @@ pub(super) fn is_stale_stateless_slot(
     ttl_secs > 0 && !has_session_id && now_unix.saturating_sub(last_used_unix) >= ttl_secs
 }
 
+/// Actual post-truncation draft count verified in a `B = 1` `Qwen4SpecStepResult`
+/// (`verified_block` is `[anchor, draft_0, ..., draft_{k-1}]`, or `[anchor]` on fallback).
+#[inline]
+pub(super) fn effective_step_drafts(res: &crate::qwen4::Qwen4SpecStepResult) -> usize {
+    res.verified_block.len().saturating_sub(1)
+}
+
+/// Non-mutating lookahead mirroring `pop_paced_piggyback_prefill`: returns `true` iff a
+/// piggyback prefill chunk for `key_passes` will actually be popped on THIS step given the
+/// current pacing cooldowns (`bg_cd`, `int_cd`) and whether the selected batch includes any
+/// interactive decoder (`has_interactive_decode`).
+pub(super) fn prefill_due_for_passes(
+    prefill_queue: &std::collections::VecDeque<Qwen4PrefillChunkReq>,
+    key_passes: usize,
+    has_interactive_decode: bool,
+    bg_cd: u32,
+    int_cd: u32,
+) -> bool {
+    if !has_interactive_decode {
+        return prefill_queue.iter().any(|p| p.passes == key_passes);
+    }
+    if prefill_queue
+        .iter()
+        .any(|p| p.passes == key_passes && !p.is_background)
+    {
+        return int_cd == 0;
+    }
+    if prefill_queue
+        .iter()
+        .any(|p| p.passes == key_passes && p.is_background)
+    {
+        return bg_cd == 0;
+    }
+    false
+}
+
+/// Advance pacing cooldowns on a paced pure-decode step (`b.len() > QWEN4_MAX_BATCH_DECODE`)
+/// without popping a prefill chunk so the next due step clamps to 24 and pops without starvation.
+fn tick_paced_piggyback_cooldowns(
+    prefill_queue: &std::collections::VecDeque<Qwen4PrefillChunkReq>,
+    key_passes: usize,
+    has_interactive_decode: bool,
+    bg_cd: &mut u32,
+    int_cd: &mut u32,
+) {
+    if !has_interactive_decode {
+        return;
+    }
+    if prefill_queue
+        .iter()
+        .any(|p| p.passes == key_passes && !p.is_background)
+    {
+        *int_cd = int_cd.saturating_sub(1);
+        return;
+    }
+    *int_cd = 0;
+    if prefill_queue
+        .iter()
+        .any(|p| p.passes == key_passes && p.is_background)
+    {
+        *bg_cd = bg_cd.saturating_sub(1);
+        return;
+    }
+    *bg_cd = 0;
+}
+
 /// Pop at most one compatible prefill chunk to piggyback onto a decode batch, paced so
 /// interactive decoders stay in CUDA-Graphed DFlash2 for `bg_stride` consecutive steps
 /// between background prefill chunks (and `int_stride` steps between interactive prefill chunks).
@@ -1519,7 +1622,7 @@ fn select_decode_batch(
 ) -> Vec<Qwen4BatchReq> {
     select_decode_batch_with_isolation(
         queue,
-        has_matching_prefill_fn,
+        |passes, _| has_matching_prefill_fn(passes),
         max_b,
         df2_max_batch,
         bypass_limit,
@@ -1537,7 +1640,7 @@ fn select_decode_batch(
 /// zero-draft lanes are never starved.
 fn select_decode_batch_with_isolation(
     queue: &mut std::collections::VecDeque<Qwen4BatchReq>,
-    has_matching_prefill_fn: impl Fn(usize) -> bool,
+    has_matching_prefill_fn: impl Fn(usize, bool) -> bool,
     max_b: usize,
     df2_max_batch: usize,
     bypass_limit: u32,
@@ -1579,7 +1682,20 @@ fn select_decode_batch_with_isolation(
         .iter()
         .filter(|r| !r.is_background && r.passes == key_passes)
         .count();
-    let has_matching_prefill = has_matching_prefill_fn(key_passes);
+    let interactive_joinable = if isolate_zero_draft {
+        queue.iter().any(|r| {
+            !r.is_background && r.passes == key_passes && (r.max_drafts > 0) == head_wants_spec
+        })
+    } else {
+        interactive_compatible > 0
+    };
+    let batch_has_interactive = interactive_head || (max_b > 1 && interactive_joinable);
+    let has_matching_prefill = has_matching_prefill_fn(key_passes, batch_has_interactive);
+    let effective_max_b = if has_matching_prefill {
+        max_b.min(crate::qwen4::QWEN4_MAX_BATCH_DECODE)
+    } else {
+        max_b
+    };
     let defer_bg = if has_matching_prefill {
         false
     } else if interactive_head {
@@ -1591,10 +1707,10 @@ fn select_decode_batch_with_isolation(
     };
     // Only isolate zero-draft lanes when this batch can actually run batched speculation (no prefill).
     let isolate_active = isolate_zero_draft && !has_matching_prefill;
-    let mut b = Vec::with_capacity(max_b);
+    let mut b = Vec::with_capacity(effective_max_b);
     b.push(first);
     let mut i = 0usize;
-    while b.len() < max_b && i < queue.len() {
+    while b.len() < effective_max_b && i < queue.len() {
         if queue[i].passes == key_passes {
             if defer_bg && queue[i].is_background {
                 i += 1;
@@ -1777,7 +1893,7 @@ mod bm_queue_tests {
             mk_req(4, false, 1, 7, 0),
         ]);
         // Step 1: speculative lanes batch together [1, 3, 4] with min_drafts=7 (NOT poisoned to 0!).
-        let b1 = select_decode_batch_with_isolation(&mut q, |_| false, 8, 6, 0, true);
+        let b1 = select_decode_batch_with_isolation(&mut q, |_, _| false, 8, 6, 0, true);
         assert_eq!(b1.iter().map(|r| r.token).collect::<Vec<_>>(), vec![1, 3, 4]);
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].token, 2);
@@ -1785,12 +1901,12 @@ mod bm_queue_tests {
 
         // Even under sustained speculative arrivals, after 2 bypasses lane 2 is promoted cleanly.
         q.push_front(mk_req(5, false, 1, 7, 0));
-        let b2 = select_decode_batch_with_isolation(&mut q, |_| false, 8, 6, 0, true);
+        let b2 = select_decode_batch_with_isolation(&mut q, |_, _| false, 8, 6, 0, true);
         assert_eq!(b2.iter().map(|r| r.token).collect::<Vec<_>>(), vec![5]);
         assert_eq!(q[0].zero_draft_bypasses, 2);
 
         q.push_front(mk_req(6, false, 1, 7, 0));
-        let b3 = select_decode_batch_with_isolation(&mut q, |_| false, 8, 6, 0, true);
+        let b3 = select_decode_batch_with_isolation(&mut q, |_, _| false, 8, 6, 0, true);
         assert_eq!(b3.iter().map(|r| r.token).collect::<Vec<_>>(), vec![2], "zero-draft lane must be served after 2 bypasses");
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].token, 6);
@@ -1800,8 +1916,137 @@ mod bm_queue_tests {
             mk_req(1, false, 1, 7, 0),
             mk_req(2, false, 1, 0, 0),
         ]);
-        let b_pf = select_decode_batch_with_isolation(&mut q_pf, |p| p == 1, 8, 6, 0, true);
+        let b_pf = select_decode_batch_with_isolation(&mut q_pf, |p, _| p == 1, 8, 6, 0, true);
         assert_eq!(b_pf.iter().map(|r| r.token).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    #[test]
+    fn paced_cooldown_lookahead_preserves_defer_bg_isolate_active_and_batch64_cap() {
+        let mk_pf = |is_background: bool, passes: usize| Qwen4PrefillChunkReq {
+            slot_ptr: std::ptr::null_mut(),
+            tokens_ptr: std::ptr::null(),
+            tokens_len: 256,
+            passes,
+            is_background,
+            reply: Arc::new((
+                std::sync::atomic::AtomicBool::new(false),
+                std::sync::Mutex::new(None),
+            )),
+        };
+
+        // Background prefill queued, but bg_cd = 2 (paced pure-DFlash2 step!):
+        // lookahead must return false for interactive decode, true for bg-only decode.
+        let pq_bg = VecDeque::from([mk_pf(true, 1)]);
+        assert!(!prefill_due_for_passes(&pq_bg, 1, true, 2, 0));
+        assert!(prefill_due_for_passes(&pq_bg, 1, true, 0, 0));
+        assert!(prefill_due_for_passes(&pq_bg, 1, false, 2, 0));
+        assert!(!prefill_due_for_passes(&pq_bg, 2, true, 0, 0));
+
+        // Interactive prefill takes priority over bg prefill and checks int_cd.
+        let pq_both = VecDeque::from([mk_pf(true, 1), mk_pf(false, 1)]);
+        assert!(!prefill_due_for_passes(&pq_both, 1, true, 0, 1));
+        assert!(prefill_due_for_passes(&pq_both, 1, true, 3, 0));
+
+        // On a paced step (bg_cd = 2), select_decode_batch_with_isolation MUST preserve BOTH
+        // `defer_bg` (background lane 20 stays queued) AND `isolate_active` (zero-draft lane 30
+        // stays queued so interactive spec lanes [10, 40] keep full DFlash2).
+        let mut q = VecDeque::from([
+            mk_req(10, false, 1, 7, 0),
+            mk_req(20, true, 1, 7, 0),
+            mk_req(30, false, 1, 0, 0),
+            mk_req(40, false, 1, 7, 0),
+        ]);
+        let b_paced = select_decode_batch_with_isolation(
+            &mut q,
+            |passes, has_int| prefill_due_for_passes(&pq_bg, passes, has_int, 2, 0),
+            64,
+            6,
+            0,
+            true,
+        );
+        assert_eq!(
+            b_paced.iter().map(|r| r.token).collect::<Vec<_>>(),
+            vec![10, 40],
+            "paced pure-DFlash2 step must preserve defer_bg and isolate_active"
+        );
+        assert_eq!(q.iter().map(|r| r.token).collect::<Vec<_>>(), vec![20, 30]);
+
+        // On a due step (bg_cd = 0), all compatible lanes merge (up to 24-lane piggyback cap).
+        let mut q_due = VecDeque::from([
+            mk_req(10, false, 1, 7, 0),
+            mk_req(20, true, 1, 7, 0),
+            mk_req(30, false, 1, 0, 0),
+            mk_req(40, false, 1, 7, 0),
+        ]);
+        let b_due = select_decode_batch_with_isolation(
+            &mut q_due,
+            |passes, has_int| prefill_due_for_passes(&pq_bg, passes, has_int, 0, 0),
+            64,
+            6,
+            0,
+            true,
+        );
+        assert_eq!(
+            b_due.iter().map(|r| r.token).collect::<Vec<_>>(),
+            vec![10, 20, 30, 40]
+        );
+
+        // BATCH64 cap: paced step allows >24 lanes (30), whereas due step clamps to 24.
+        let mut q_big_paced: VecDeque<Qwen4BatchReq> =
+            (1..=30).map(|i| mk_req(i, false, 1, 0, 0)).collect();
+        let b_big_paced = select_decode_batch_with_isolation(
+            &mut q_big_paced,
+            |passes, has_int| prefill_due_for_passes(&pq_bg, passes, has_int, 2, 0),
+            64,
+            6,
+            0,
+            false,
+        );
+        assert_eq!(b_big_paced.len(), 30);
+
+        let mut q_big_due: VecDeque<Qwen4BatchReq> =
+            (1..=30).map(|i| mk_req(i, false, 1, 0, 0)).collect();
+        let b_big_due = select_decode_batch_with_isolation(
+            &mut q_big_due,
+            |passes, has_int| prefill_due_for_passes(&pq_bg, passes, has_int, 0, 0),
+            64,
+            6,
+            0,
+            false,
+        );
+        assert_eq!(b_big_due.len(), crate::qwen4::QWEN4_MAX_BATCH_DECODE);
+    }
+
+    #[test]
+    fn effective_step_drafts_tracks_post_truncation_b1_drafts_for_controller() {
+        let truncated = crate::qwen4::Qwen4SpecStepResult {
+            tokens: vec![10, 11, 12, 13],
+            pos0: 100,
+            prev_ple_ctx: [1, 2],
+            verified_block: vec![9, 10, 11, 12], // 1 anchor + 3 post-truncation drafts
+            n_committed: 4,
+        };
+        assert_eq!(effective_step_drafts(&truncated), 3);
+
+        let fallback = crate::qwen4::Qwen4SpecStepResult {
+            tokens: vec![10],
+            pos0: 100,
+            prev_ple_ctx: [1, 2],
+            verified_block: vec![9], // 1-tok fallback (!can_spec)
+            n_committed: 1,
+        };
+        assert_eq!(effective_step_drafts(&fallback), 0);
+
+        // Feeding post-truncation n_drafts=3 with n_committed=4 must NOT record a false rejection
+        // at draft pos 3, and must update latency bucket k_steps=4 (not k_steps=8).
+        let mut ctrl = crate::qwen4::draft_controller::Qwen4DraftController::new();
+        let before_pos3 = ctrl.acc_probs()[3];
+        let before_lat8 = ctrl.latency_ms(1, 8);
+        let before_lat4 = ctrl.latency_ms(1, 4);
+        ctrl.observe_step(1, effective_step_drafts(&truncated), &[truncated.n_committed], 9.0, false, None);
+        assert_eq!(ctrl.acc_probs()[3], before_pos3);
+        assert_eq!(ctrl.latency_ms(1, 8), before_lat8);
+        assert_ne!(ctrl.latency_ms(1, 4), before_lat4);
     }
 
     #[test]

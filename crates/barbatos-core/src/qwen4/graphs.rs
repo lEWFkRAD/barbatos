@@ -900,9 +900,9 @@ impl Qwen4Executor {
             }
         }
         let cur_uids: Vec<u64> = slots.iter().map(|s| s.slot_uid).collect();
-        let ptrs_dirty = self.last_batch_ptrs_key.0 != eff_passes
-            || self.last_batch_ptrs_key.1 != cur_uids;
+        let ptrs_dirty = !self.last_batch_ptrs_key.matches_batch(eff_passes, &cur_uids);
         if ptrs_dirty {
+            self.last_batch_ptrs_key = super::BatchPtrsCacheKey::None;
             let ple_ptrs_p = unsafe {
                 std::slice::from_raw_parts_mut(
                     self.scratch.batch_ple_ptrs_pinned.as_mut_ptr() as *mut u64,
@@ -991,7 +991,10 @@ impl Qwen4Executor {
                 &self.scratch.batch_qsa_ptrs_pinned.as_slice()[..qsa_bytes],
                 &self.stream,
             )?;
-            self.last_batch_ptrs_key = (eff_passes, cur_uids);
+            self.last_batch_ptrs_key = super::BatchPtrsCacheKey::Batch {
+                eff_passes,
+                slot_uids: cur_uids,
+            };
         }
         let sp_bytes = b_len * std::mem::size_of::<SampleTopKpParamsGpu>();
         unsafe {
