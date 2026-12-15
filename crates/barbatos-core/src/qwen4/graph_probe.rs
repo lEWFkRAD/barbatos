@@ -13,6 +13,8 @@ pub(crate) enum Bank {
     Decode,
     Verify,
     Draft,
+    CommitTaps,
+    Piggyback,
 }
 
 /// Width is target B except Draft, where it is the actual neural sub-batch G.

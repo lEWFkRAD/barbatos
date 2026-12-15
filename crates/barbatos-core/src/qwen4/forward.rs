@@ -3,12 +3,17 @@
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
-use barbatos_cuda_sys::{check, ffi, CudaStream, DeviceBuf};
+use barbatos_cuda_sys::{check, ffi, CudaGraphExec, CudaStream, DeviceBuf};
 use barbatos_loader::ModelPack;
 
+use crate::qwen4::graph_probe::{Bank as GraphBank, Shape as GraphShape};
 use crate::qwen4_dflash2::{Qwen4TapMode, QDF2_BLOCK, QDF2_MAX_DRAFTS, QDF2_RING_CAP, QDF2_WIDTH};
 use crate::qwen4_weights::{Nvfp4DenseMatrix, Qwen4HcWeights, Qwen4MixerWeights};
 
+use super::graphs::{
+    cuda_free_vram_bytes, evict_one_prefer_pred, graph_capture_min_free_bytes, has_free_vram_bytes,
+    needs_batch_lane_grow, qwen4_graphs_enabled, QWEN4_MAX_MIXED_GRAPH_CACHE,
+};
 use super::sampling::{Qwen4SamplingParams, SampleTopKpParamsGpu};
 use super::vision_splice::{
     image_row_positions, splice_vision_rows_device, splice_vision_rows_host,
@@ -39,11 +44,50 @@ struct ForwardCtx {
     is_batch: bool,
     is_batch_spec: bool,
     mixed_prefill_rows: usize,
+    mixed_qsa_regime: u8,
     use_dpos: bool,
     ple_preloaded: bool,
     compute_last_logits: bool,
     topk_in_stream: Option<usize>,
     capture_spec_snaps: bool,
+}
+
+/// Returns `true` when `(p_len, b_len)` lands in one of the aligned bucketed piggyback
+/// shapes (`M = P + B ∈ {128, 256}`, with `p_len > 8` so prefill takes the 2-stage QSA path).
+#[inline]
+pub(crate) fn is_graphed_piggyback_bucket(p_len: usize, b_len: usize) -> bool {
+    p_len > 8 && b_len >= 1 && matches!(p_len.saturating_add(b_len), 128 | 256)
+}
+
+/// Classify QSA prefill regime for a CUDA-Graphed bucketed piggyback step:
+/// - `Some(0)`: exact causal prefill (`pos_start + p_len <= budget` or `max_n_blocks <= keep_blocks`)
+/// - `Some(1)`: single-wave sparse prefill (`pos_start + p_len > budget`, fits inside 12 MiB split scratch)
+/// - `None`: multi-wave ultra-long context or unsupported shape -> fail-closed eager fallback!
+pub(crate) fn classify_mixed_qsa_regime(
+    pos_start: usize,
+    p_len: usize,
+    budget: usize,
+) -> Option<u8> {
+    const QSA_PREFILL_OFF_SEL_CNT: usize = 2048 * 512 * 4;
+    const OFF_WORK: usize = (QSA_PREFILL_OFF_SEL_CNT + 2048 * 4 + 4095) & !4095;
+    const AVAIL_BYTES: usize = (12 * 1024 * 1024) - OFF_WORK;
+    if p_len <= 8 || p_len > 2048 || budget < 8 {
+        return None;
+    }
+    let max_seq = pos_start.checked_add(p_len)?;
+    let keep_blocks = ((budget / 2) >> 2).min(512);
+    let max_n_blocks = max_seq.saturating_sub(budget / 2) / 4;
+    if max_seq <= budget || max_n_blocks <= keep_blocks {
+        Some(0)
+    } else {
+        let hist_aligned = (p_len * 256 * 4 + 4095) & !4095;
+        let score_bytes = p_len.checked_mul(max_n_blocks)?.checked_mul(2)?;
+        if hist_aligned.checked_add(score_bytes)? <= AVAIL_BYTES {
+            Some(1)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -757,44 +801,522 @@ impl Qwen4Executor {
             && self.spec_method == SpecMethod::Dflash2
             && self.dflash2.is_some();
 
-        self.forward_chunk_inner(
-            Qwen4SlotTarget::Mixed {
-                prefill: prefill_slot,
-                prefill_rows: p_len,
-                decode_slots,
-            },
-            &all_tokens,
-            true,
-            false,
-            false,
-            None,
-            false,
-            capture_decode_df2,
-            overlay,
-            None,
-        )?;
+        let max_supported_ctx = QWEN4_QSA_MAX_IDX_BLOCKS * 4;
+        let eff_passes = self.effective_passes();
+        let (_, n_lin_visits, n_full_visits) = barbatos_loader::Qwen4ModelGeometry::build_visits(
+            self.weights.geometry.n_layers,
+            self.loop_cfg.loop_start,
+            self.loop_cfg.loop_end,
+            eff_passes,
+            &self.weights.geometry.full_pattern,
+        );
+        let qsa_regime_opt =
+            classify_mixed_qsa_regime(prefill_slot.pos, p_len, self.weights.geometry.indexer_budget);
+        let any_qsa_attn_nvfp4 = self.weights.layers.iter().any(|lw| {
+            matches!(lw.mixer, Qwen4MixerWeights::Qsa(ref q) if q.attn_output_nvfp4.is_some())
+        });
+        let ple_idx = self.ple_layer_idx()?;
+        let can_graph_piggyback = cfg!(target_os = "linux")
+            && super::qwen4_graph_piggyback_enabled()
+            && qwen4_graphs_enabled()
+            && barbatos_cuda_sys::backend_caps().supports_graphs
+            && is_graphed_piggyback_bucket(p_len, b_len)
+            && qsa_regime_opt.is_some()
+            && self.weights.token_embd.is_some()
+            && (ple_idx.is_none() || self.weights.ple_table_gpu.is_some())
+            && self.weights.geometry.n_head == 16
+            && self.weights.geometry.n_head_kv == 2
+            && self.weights.geometry.head_dim == 256
+            && !any_qsa_attn_nvfp4
+            && prefill_slot.kv_quant == self.kv_quant
+            && decode_slots.iter().all(|s| s.kv_quant == self.kv_quant)
+            && (p_len + b_len) * 4 <= self.scratch.tok_ids_pinned.bytes()
+            && (b_len + 1) * 4 <= self.scratch.d_pos_pinned.bytes()
+            && n_lin_visits <= 64
+            && n_full_visits <= 32;
 
-        check(unsafe {
-            ffi::barbatos_apply_penalties_f32(
-                self.scratch.batch_logits.as_mut_ptr() as *mut f32,
-                b_len as i32,
-                self.weights.geometry.n_vocab as i32,
-                self.scratch.pen_descs_dev.as_ptr(),
-                self.scratch.pen_ids_dev.as_ptr() as *const i32,
-                self.scratch.pen_counts_dev.as_ptr() as *const u16,
-                self.stream.raw(),
-            )
-        })?;
-        check(unsafe {
-            ffi::barbatos_sample_topkp_f32(
-                self.scratch.batch_logits.as_ptr() as *const f32,
-                self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
-                b_len as i32,
-                self.weights.geometry.n_vocab as i32,
-                self.scratch.sample_params_dev.as_ptr(),
-                self.stream.raw(),
-            )
-        })?;
+        if can_graph_piggyback {
+            let qsa_regime = qsa_regime_opt.unwrap();
+            // Validate bounds & capacity up front before mutating slot PLE history or staging H2D.
+            let p_end = prefill_slot
+                .pos
+                .checked_add(p_len)
+                .ok_or_else(|| anyhow::anyhow!("Qwen4SlotStateGpu[mixed prefill] pos overflow"))?;
+            if p_end > prefill_slot.max_ctx || p_end > max_supported_ctx {
+                bail!(
+                    "Qwen4SlotStateGpu[mixed prefill] context overflow: pos={} + p={p_len} > max_ctx={} (limit={max_supported_ctx})",
+                    prefill_slot.pos,
+                    prefill_slot.max_ctx
+                );
+            }
+            if n_lin_visits > prefill_slot.gdn_ssm_len()
+                || n_lin_visits > prefill_slot.gdn_conv.len()
+                || n_full_visits > prefill_slot.qsa_k.len()
+            {
+                bail!(
+                    "Qwen4SlotStateGpu[mixed prefill] capacity exceeded (passes={eff_passes}: need {n_lin_visits} lin / {n_full_visits} full, allocated {} / {})",
+                    prefill_slot.gdn_ssm_len(),
+                    prefill_slot.qsa_k.len()
+                );
+            }
+            for (bi, s) in decode_slots.iter().enumerate() {
+                if s.slot_uid == prefill_slot.slot_uid {
+                    bail!("Qwen4 mixed target aliases prefill slot with decode slot {bi}");
+                }
+                let end = s.pos.checked_add(1).ok_or_else(|| {
+                    anyhow::anyhow!("Qwen4SlotStateGpu[mixed decode {bi}] pos overflow")
+                })?;
+                if end > s.max_ctx || end > max_supported_ctx {
+                    bail!(
+                        "Qwen4SlotStateGpu[mixed decode {bi}] context overflow: pos={} + 1 > max_ctx={} (limit={max_supported_ctx})",
+                        s.pos,
+                        s.max_ctx
+                    );
+                }
+                if n_lin_visits > s.gdn_ssm_len()
+                    || n_lin_visits > s.gdn_conv.len()
+                    || n_full_visits > s.qsa_k.len()
+                {
+                    bail!(
+                        "Qwen4SlotStateGpu[mixed decode {bi}] capacity exceeded (passes={eff_passes}: need {n_lin_visits} lin / {n_full_visits} full, allocated {} / {})",
+                        s.gdn_ssm_len(),
+                        s.qsa_k.len()
+                    );
+                }
+            }
+
+            if needs_batch_lane_grow(b_len, self.scratch.batch_lanes) {
+                self.scratch
+                    .ensure_batch_lanes(b_len, self.weights.geometry.n_vocab)?;
+                self.batch_graphs.clear();
+                self.batch_spec_graphs.clear();
+                self.packed_spec_graphs.clear();
+                self.mixed_graphs.clear();
+            }
+            prefill_slot.ensure_kv_writable_range(
+                prefill_slot.pos,
+                prefill_slot.pos + p_len,
+                &self.stream,
+            )?;
+            for s in decode_slots.iter_mut() {
+                s.ensure_kv_writable_range(s.pos, s.pos + 1, &self.stream)?;
+            }
+
+            // Stage PLE row IDs via pinned memory.
+            if let Some(ple_w) = ple_idx.and_then(|idx| self.weights.layers[idx].ple.as_ref()) {
+                let mut all_ids = Vec::with_capacity((p_len + b_len) * 16);
+                let p_ids = compute_ple_row_ids(
+                    prefill_tokens,
+                    &mut prefill_slot.ple_prev_tokens,
+                    prefill_slot.eos_token_id,
+                    ple_w,
+                );
+                all_ids.extend_from_slice(&p_ids);
+                for (bi, s) in decode_slots.iter_mut().enumerate() {
+                    let r_ids = compute_ple_row_ids(
+                        &[decode_tokens[bi]],
+                        &mut s.ple_prev_tokens,
+                        s.eos_token_id,
+                        ple_w,
+                    );
+                    all_ids.extend_from_slice(&r_ids);
+                }
+                self.stage_ple_row_ids(&all_ids)?;
+            }
+
+            // Stage token IDs + dynamic positions (decode slots in d_pos_pinned[..b_len], prefill pos at [b_len]).
+            let total_rows = p_len + b_len;
+            unsafe {
+                let tok_p = std::slice::from_raw_parts_mut(
+                    self.scratch.tok_ids_pinned.as_mut_ptr() as *mut i32,
+                    total_rows,
+                );
+                for (i, &t) in all_tokens.iter().enumerate() {
+                    tok_p[i] = t as i32;
+                }
+                let pos_p = std::slice::from_raw_parts_mut(
+                    self.scratch.d_pos_pinned.as_mut_ptr() as *mut i32,
+                    b_len + 1,
+                );
+                for bi in 0..b_len {
+                    pos_p[bi] = pos0s[bi];
+                }
+                pos_p[b_len] = prefill_slot.pos as i32;
+            }
+            self.scratch.tok_ids.copy_from_host_async(
+                &self.scratch.tok_ids_pinned.as_slice()[..total_rows * 4],
+                &self.stream,
+            )?;
+            self.scratch.d_pos_batch.copy_from_host_async(
+                &self.scratch.d_pos_pinned.as_slice()[..b_len * 4],
+                &self.stream,
+            )?;
+            self.scratch.d_pos.copy_from_host_async(
+                &self.scratch.d_pos_pinned.as_slice()[b_len * 4..(b_len + 1) * 4],
+                &self.stream,
+            )?;
+
+            // Stage prefill slot indirect pointer tables (<3 KiB pinned H2D).
+            unsafe {
+                *(self.scratch.prefill_ple_ptr_pinned.as_mut_ptr() as *mut u64) =
+                    prefill_slot.ple_conv_hist.as_ptr() as u64;
+                let gdn_p = std::slice::from_raw_parts_mut(
+                    self.scratch.prefill_gdn_ptrs_pinned.as_mut_ptr() as *mut u64,
+                    n_lin_visits * 2,
+                );
+                for lin_idx in 0..n_lin_visits {
+                    gdn_p[lin_idx] = prefill_slot.gdn_conv[lin_idx].as_ptr() as u64;
+                    gdn_p[n_lin_visits + lin_idx] = prefill_slot.gdn_ssm_visit_ptr(lin_idx) as u64;
+                }
+                let qsa_p = std::slice::from_raw_parts_mut(
+                    self.scratch.prefill_qsa_ptrs_pinned.as_mut_ptr() as *mut QsaBatchSlotGpu,
+                    n_full_visits,
+                );
+                for f_idx in 0..n_full_visits {
+                    qsa_p[f_idx] = QsaBatchSlotGpu {
+                        k_cache: prefill_slot.qsa_k[f_idx].as_ptr() as u64,
+                        v_cache: prefill_slot.qsa_v[f_idx].as_ptr() as u64,
+                        idx_k_raw_cache: prefill_slot.qsa_idx_k_raw[f_idx].as_ptr() as u64,
+                        idx_k_blk_cache: prefill_slot.qsa_idx_k_blk[f_idx].as_ptr() as u64,
+                        max_ctx: prefill_slot.max_ctx as i32,
+                        pad: 0,
+                        k_scl: prefill_slot
+                            .qsa_k_scl
+                            .get(f_idx)
+                            .map(|b| b.as_ptr() as u64)
+                            .unwrap_or(0),
+                        v_scl: prefill_slot
+                            .qsa_v_scl
+                            .get(f_idx)
+                            .map(|b| b.as_ptr() as u64)
+                            .unwrap_or(0),
+                    };
+                }
+            }
+            self.scratch.prefill_ple_ptr.copy_from_host_async(
+                &self.scratch.prefill_ple_ptr_pinned.as_slice()[..8],
+                &self.stream,
+            )?;
+            self.scratch.prefill_gdn_ptrs.copy_from_host_async(
+                &self.scratch.prefill_gdn_ptrs_pinned.as_slice()[..n_lin_visits * 2 * 8],
+                &self.stream,
+            )?;
+            self.scratch.prefill_qsa_ptrs.copy_from_host_async(
+                &self.scratch.prefill_qsa_ptrs_pinned.as_slice()
+                    [..n_full_visits * std::mem::size_of::<QsaBatchSlotGpu>()],
+                &self.stream,
+            )?;
+
+            // Stage decode slot pointer tables (reusing cached Batch layout when unchanged!).
+            let cur_uids: Vec<u64> = decode_slots.iter().map(|s| s.slot_uid).collect();
+            let ptrs_dirty = !self.last_batch_ptrs_key.matches_batch(eff_passes, &cur_uids);
+            if ptrs_dirty {
+                self.last_batch_ptrs_key = super::BatchPtrsCacheKey::None;
+                let ple_ptrs_p = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        self.scratch.batch_ple_ptrs_pinned.as_mut_ptr() as *mut u64,
+                        b_len,
+                    )
+                };
+                for (bi, s) in decode_slots.iter().enumerate() {
+                    ple_ptrs_p[bi] = s.ple_conv_hist.as_ptr() as u64;
+                }
+                let ptrs_len = n_lin_visits * b_len * 2;
+                let ptrs_bytes = ptrs_len
+                    .checked_mul(8)
+                    .ok_or_else(|| anyhow::anyhow!("batch_gdn_ptrs size overflow"))?;
+                if ptrs_bytes > self.scratch.batch_gdn_ptrs.bytes() {
+                    bail!(
+                        "batch_gdn_ptrs overflow: need {ptrs_bytes} B > scratch {} B (n_lin={n_lin_visits}, B={b_len})",
+                        self.scratch.batch_gdn_ptrs.bytes()
+                    );
+                }
+                let ptrs_p = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        self.scratch.batch_gdn_ptrs_pinned.as_mut_ptr() as *mut u64,
+                        ptrs_len,
+                    )
+                };
+                let mut p_idx = 0usize;
+                for lin_idx in 0..n_lin_visits {
+                    for s in decode_slots.iter() {
+                        ptrs_p[p_idx] = s.gdn_conv[lin_idx].as_ptr() as u64;
+                        p_idx += 1;
+                    }
+                }
+                for lin_idx in 0..n_lin_visits {
+                    for s in decode_slots.iter() {
+                        ptrs_p[p_idx] = s.gdn_ssm_visit_ptr(lin_idx) as u64;
+                        p_idx += 1;
+                    }
+                }
+                let qsa_len = n_full_visits * b_len;
+                let qsa_bytes = qsa_len * std::mem::size_of::<QsaBatchSlotGpu>();
+                if qsa_bytes > self.scratch.batch_qsa_ptrs.bytes() {
+                    bail!(
+                        "batch_qsa_ptrs overflow: need {qsa_bytes} B > scratch {} B (n_full={n_full_visits}, B={b_len})",
+                        self.scratch.batch_qsa_ptrs.bytes()
+                    );
+                }
+                let qsa_p = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        self.scratch.batch_qsa_ptrs_pinned.as_mut_ptr() as *mut QsaBatchSlotGpu,
+                        qsa_len,
+                    )
+                };
+                let mut q_idx = 0usize;
+                for f_idx in 0..n_full_visits {
+                    for s in decode_slots.iter() {
+                        qsa_p[q_idx] = QsaBatchSlotGpu {
+                            k_cache: s.qsa_k[f_idx].as_ptr() as u64,
+                            v_cache: s.qsa_v[f_idx].as_ptr() as u64,
+                            idx_k_raw_cache: s.qsa_idx_k_raw[f_idx].as_ptr() as u64,
+                            idx_k_blk_cache: s.qsa_idx_k_blk[f_idx].as_ptr() as u64,
+                            max_ctx: s.max_ctx as i32,
+                            pad: 0,
+                            k_scl: s
+                                .qsa_k_scl
+                                .get(f_idx)
+                                .map(|b| b.as_ptr() as u64)
+                                .unwrap_or(0),
+                            v_scl: s
+                                .qsa_v_scl
+                                .get(f_idx)
+                                .map(|b| b.as_ptr() as u64)
+                                .unwrap_or(0),
+                        };
+                        q_idx += 1;
+                    }
+                }
+                self.scratch.batch_ple_ptrs.copy_from_host_async(
+                    &self.scratch.batch_ple_ptrs_pinned.as_slice()[..b_len * 8],
+                    &self.stream,
+                )?;
+                self.scratch.batch_gdn_ptrs.copy_from_host_async(
+                    &self.scratch.batch_gdn_ptrs_pinned.as_slice()[..ptrs_bytes],
+                    &self.stream,
+                )?;
+                self.scratch.batch_qsa_ptrs.copy_from_host_async(
+                    &self.scratch.batch_qsa_ptrs_pinned.as_slice()[..qsa_bytes],
+                    &self.stream,
+                )?;
+                self.last_batch_ptrs_key = super::BatchPtrsCacheKey::Batch {
+                    eff_passes,
+                    slot_uids: cur_uids,
+                };
+            }
+
+            let cur_fp = self.loop_fingerprint();
+            *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
+            prefill_slot.last_loop_fp = cur_fp;
+            for s in decode_slots.iter_mut() {
+                s.last_loop_fp = cur_fp;
+            }
+            let graph_key = (
+                self.graph_config_key_with_overlay(capture_decode_df2, overlay),
+                p_len,
+                b_len,
+                qsa_regime,
+            );
+            let shape = GraphShape::new(
+                GraphBank::Piggyback,
+                p_len + b_len,
+                b_len,
+                qsa_regime != 0,
+            );
+            let n_vocab = self.weights.geometry.n_vocab as i32;
+            let mut ran_via_graph = false;
+            if let Some(graph) = self.mixed_graphs.get(&graph_key) {
+                graph.launch(&self.stream)?;
+                self.graph_probe.hit(shape);
+                self.batch_graph_replays += 1;
+                ran_via_graph = true;
+            } else {
+                self.graph_probe.miss(shape);
+                let min_free = graph_capture_min_free_bytes();
+                let mut can_capture = has_free_vram_bytes(min_free);
+                if !can_capture {
+                    let evicted = self.evict_executor_graphs_for_vram();
+                    can_capture = has_free_vram_bytes(min_free);
+                    if !can_capture {
+                        tracing::warn!(
+                            p_len,
+                            b_len,
+                            qsa_regime,
+                            evicted,
+                            free_mib = cuda_free_vram_bytes().unwrap_or(0) / (1024 * 1024),
+                            min_free_mib = min_free / (1024 * 1024),
+                            "skipping piggyback CUDA graph capture due to low free VRAM; running eager"
+                        );
+                    }
+                }
+                if can_capture {
+                    let mut measurement = self.graph_probe.start();
+                    self.stream.sync()?;
+                    measurement.synced();
+                    let st = self.stream.raw();
+                    CudaGraphExec::begin_capture(&self.stream)?;
+                    let cap_res = self
+                        .forward_chunk_inner(
+                            Qwen4SlotTarget::Mixed {
+                                prefill: prefill_slot,
+                                prefill_rows: p_len,
+                                decode_slots,
+                            },
+                            &all_tokens,
+                            true,
+                            true,
+                            true,
+                            None,
+                            false,
+                            capture_decode_df2,
+                            overlay,
+                            None,
+                        )
+                        .and_then(|()| {
+                            check(unsafe {
+                                ffi::barbatos_apply_penalties_f32(
+                                    self.scratch.batch_logits.as_mut_ptr() as *mut f32,
+                                    b_len as i32,
+                                    n_vocab,
+                                    self.scratch.pen_descs_dev.as_ptr(),
+                                    self.scratch.pen_ids_dev.as_ptr() as *const i32,
+                                    self.scratch.pen_counts_dev.as_ptr() as *const u16,
+                                    st,
+                                )
+                            })?;
+                            check(unsafe {
+                                ffi::barbatos_sample_topkp_f32(
+                                    self.scratch.batch_logits.as_ptr() as *const f32,
+                                    self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
+                                    b_len as i32,
+                                    n_vocab,
+                                    self.scratch.sample_params_dev.as_ptr(),
+                                    st,
+                                )
+                            })?;
+                            Ok(())
+                        });
+                    measurement.recorded();
+                    let exec = CudaGraphExec::end_capture(&self.stream);
+                    measurement.instantiated();
+                    cap_res?;
+                    match exec {
+                        Ok(exec) => {
+                            let before_insert = self.mixed_graphs.len().saturating_add(1);
+                            evict_one_prefer_pred(
+                                &mut self.mixed_graphs,
+                                QWEN4_MAX_MIXED_GRAPH_CACHE,
+                                |_| false,
+                            );
+                            exec.launch(&self.stream)?;
+                            self.mixed_graphs.insert(graph_key, exec);
+                            self.graph_probe.filled(
+                                shape,
+                                measurement,
+                                before_insert.saturating_sub(self.mixed_graphs.len()),
+                            );
+                            self.batch_graph_captures += 1;
+                            ran_via_graph = true;
+                        }
+                        Err(e) => {
+                            let evicted = self.evict_executor_graphs_for_vram();
+                            tracing::warn!(
+                                p_len,
+                                b_len,
+                                qsa_regime,
+                                evicted,
+                                error = %e,
+                                "piggyback CUDA graph instantiate failed; evicted graphs and falling back to eager"
+                            );
+                        }
+                    }
+                }
+            }
+            if !ran_via_graph {
+                let st = self.stream.raw();
+                self.forward_chunk_inner(
+                    Qwen4SlotTarget::Mixed {
+                        prefill: prefill_slot,
+                        prefill_rows: p_len,
+                        decode_slots,
+                    },
+                    &all_tokens,
+                    true,
+                    true,
+                    true,
+                    None,
+                    false,
+                    capture_decode_df2,
+                    overlay,
+                    None,
+                )?;
+                check(unsafe {
+                    ffi::barbatos_apply_penalties_f32(
+                        self.scratch.batch_logits.as_mut_ptr() as *mut f32,
+                        b_len as i32,
+                        n_vocab,
+                        self.scratch.pen_descs_dev.as_ptr(),
+                        self.scratch.pen_ids_dev.as_ptr() as *const i32,
+                        self.scratch.pen_counts_dev.as_ptr() as *const u16,
+                        st,
+                    )
+                })?;
+                check(unsafe {
+                    ffi::barbatos_sample_topkp_f32(
+                        self.scratch.batch_logits.as_ptr() as *const f32,
+                        self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
+                        b_len as i32,
+                        n_vocab,
+                        self.scratch.sample_params_dev.as_ptr(),
+                        st,
+                    )
+                })?;
+            }
+            prefill_slot.pos += p_len;
+            for s in decode_slots.iter_mut() {
+                s.pos += 1;
+            }
+        } else {
+            self.forward_chunk_inner(
+                Qwen4SlotTarget::Mixed {
+                    prefill: prefill_slot,
+                    prefill_rows: p_len,
+                    decode_slots,
+                },
+                &all_tokens,
+                true,
+                false,
+                false,
+                None,
+                false,
+                capture_decode_df2,
+                overlay,
+                None,
+            )?;
+
+            check(unsafe {
+                ffi::barbatos_apply_penalties_f32(
+                    self.scratch.batch_logits.as_mut_ptr() as *mut f32,
+                    b_len as i32,
+                    self.weights.geometry.n_vocab as i32,
+                    self.scratch.pen_descs_dev.as_ptr(),
+                    self.scratch.pen_ids_dev.as_ptr() as *const i32,
+                    self.scratch.pen_counts_dev.as_ptr() as *const u16,
+                    self.stream.raw(),
+                )
+            })?;
+            check(unsafe {
+                ffi::barbatos_sample_topkp_f32(
+                    self.scratch.batch_logits.as_ptr() as *const f32,
+                    self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
+                    b_len as i32,
+                    self.weights.geometry.n_vocab as i32,
+                    self.scratch.sample_params_dev.as_ptr(),
+                    self.stream.raw(),
+                )
+            })?;
+        }
 
         self.scratch.sample_out_ids.copy_to_host_async(
             &mut self.scratch.sample_out_pinned.as_mut_slice()[..b_len * 4],
@@ -968,6 +1490,7 @@ impl Qwen4Executor {
             self.batch_graphs.clear();
             self.batch_spec_graphs.clear();
             self.packed_spec_graphs.clear();
+            self.mixed_graphs.clear();
         }
         let pos_start: i32 = match &target {
             Qwen4SlotTarget::Single(slot) => {
@@ -1388,36 +1911,60 @@ impl Qwen4Executor {
                         &self.stream,
                     )?;
                 }
-                let mut ptrs_h = Vec::with_capacity(n_lin_visits * b_len * 2);
-                for lin_idx in 0..n_lin_visits {
-                    for s in slots.iter() {
-                        ptrs_h.push(s.gdn_conv[lin_idx].as_ptr() as u64);
-                    }
-                }
-                for lin_idx in 0..n_lin_visits {
-                    for s in slots.iter() {
-                        ptrs_h.push(s.gdn_ssm_visit_ptr(lin_idx) as u64);
-                    }
-                }
-                let ptrs_bytes = ptrs_h
-                    .len()
+                let ptrs_len = n_lin_visits * b_len * 2;
+                let ptrs_bytes = ptrs_len
                     .checked_mul(8)
                     .ok_or_else(|| anyhow::anyhow!("batch_gdn_ptrs size overflow"))?;
-                if ptrs_bytes > self.scratch.batch_gdn_ptrs.bytes() {
+                if ptrs_bytes > self.scratch.batch_gdn_ptrs.bytes()
+                    || ptrs_bytes > self.scratch.batch_gdn_ptrs_pinned.bytes()
+                {
                     bail!(
                         "batch_gdn_ptrs overflow: need {ptrs_bytes} B > scratch {} B (n_lin={n_lin_visits}, B={b_len})",
                         self.scratch.batch_gdn_ptrs.bytes()
                     );
                 }
-                unsafe {
-                    self.scratch.batch_gdn_ptrs.copy_from_host_async(
-                        std::slice::from_raw_parts(ptrs_h.as_ptr() as *const u8, ptrs_bytes),
-                        &self.stream,
-                    )?;
+                let ptrs_p = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        self.scratch.batch_gdn_ptrs_pinned.as_mut_ptr() as *mut u64,
+                        ptrs_len,
+                    )
+                };
+                let mut p_idx = 0usize;
+                for lin_idx in 0..n_lin_visits {
+                    for s in slots.iter() {
+                        ptrs_p[p_idx] = s.gdn_conv[lin_idx].as_ptr() as u64;
+                        p_idx += 1;
+                    }
                 }
+                for lin_idx in 0..n_lin_visits {
+                    for s in slots.iter() {
+                        ptrs_p[p_idx] = s.gdn_ssm_visit_ptr(lin_idx) as u64;
+                        p_idx += 1;
+                    }
+                }
+                self.scratch.batch_gdn_ptrs.copy_from_host_async(
+                    &self.scratch.batch_gdn_ptrs_pinned.as_slice()[..ptrs_bytes],
+                    &self.stream,
+                )?;
                 if is_batch || mixed_prefill_rows > 0 {
                     let qsa_rows = b_len * qsa_k_steps;
-                    let mut qsa_h = Vec::with_capacity(n_full_visits * qsa_rows);
+                    let qsa_len = n_full_visits * qsa_rows;
+                    let qsa_bytes = qsa_len * std::mem::size_of::<QsaBatchSlotGpu>();
+                    if qsa_bytes > self.scratch.batch_qsa_ptrs.bytes()
+                        || qsa_bytes > self.scratch.batch_qsa_ptrs_pinned.bytes()
+                    {
+                        bail!(
+                            "batch_qsa_ptrs overflow: need {qsa_bytes} B > scratch {} B",
+                            self.scratch.batch_qsa_ptrs.bytes()
+                        );
+                    }
+                    let qsa_p = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            self.scratch.batch_qsa_ptrs_pinned.as_mut_ptr() as *mut QsaBatchSlotGpu,
+                            qsa_len,
+                        )
+                    };
+                    let mut q_idx = 0usize;
                     for f_idx in 0..n_full_visits {
                         for s in slots.iter() {
                             let entry = QsaBatchSlotGpu {
@@ -1439,46 +1986,42 @@ impl Qwen4Executor {
                                     .unwrap_or(0),
                             };
                             for _ in 0..qsa_k_steps {
-                                qsa_h.push(entry);
+                                qsa_p[q_idx] = entry;
+                                q_idx += 1;
                             }
                         }
                     }
-                    let qsa_bytes = qsa_h.len() * std::mem::size_of::<QsaBatchSlotGpu>();
-                    if qsa_bytes > self.scratch.batch_qsa_ptrs.bytes() {
-                        bail!(
-                            "batch_qsa_ptrs overflow: need {qsa_bytes} B > scratch {} B",
-                            self.scratch.batch_qsa_ptrs.bytes()
-                        );
-                    }
-                    unsafe {
-                        self.scratch.batch_qsa_ptrs.copy_from_host_async(
-                            std::slice::from_raw_parts(qsa_h.as_ptr() as *const u8, qsa_bytes),
-                            &self.stream,
-                        )?;
-                    }
+                    self.scratch.batch_qsa_ptrs.copy_from_host_async(
+                        &self.scratch.batch_qsa_ptrs_pinned.as_slice()[..qsa_bytes],
+                        &self.stream,
+                    )?;
                     if !use_dpos {
-                        let mut pos_h = Vec::with_capacity(qsa_rows);
-                        for s in slots.iter() {
-                            for r in 0..qsa_k_steps {
-                                pos_h.push((s.pos + r) as i32);
-                            }
-                        }
-                        if pos_h.len() * 4 > self.scratch.d_pos_batch.bytes() {
+                        let pos_bytes = qsa_rows * 4;
+                        if pos_bytes > self.scratch.d_pos_batch.bytes()
+                            || pos_bytes > self.scratch.d_pos_pinned.bytes()
+                        {
                             bail!(
-                                "d_pos_batch overflow: need {} B > scratch {} B",
-                                pos_h.len() * 4,
+                                "d_pos_batch overflow: need {pos_bytes} B > scratch {} B",
                                 self.scratch.d_pos_batch.bytes()
                             );
                         }
-                        unsafe {
-                            self.scratch.d_pos_batch.copy_from_host_async(
-                                std::slice::from_raw_parts(
-                                    pos_h.as_ptr() as *const u8,
-                                    pos_h.len() * 4,
-                                ),
-                                &self.stream,
-                            )?;
+                        let pos_p = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                self.scratch.d_pos_pinned.as_mut_ptr() as *mut i32,
+                                qsa_rows,
+                            )
+                        };
+                        let mut pi = 0usize;
+                        for s in slots.iter() {
+                            for r in 0..qsa_k_steps {
+                                pos_p[pi] = (s.pos + r) as i32;
+                                pi += 1;
+                            }
                         }
+                        self.scratch.d_pos_batch.copy_from_host_async(
+                            &self.scratch.d_pos_pinned.as_slice()[..pos_bytes],
+                            &self.stream,
+                        )?;
                     }
                 }
             }
@@ -1522,6 +2065,17 @@ impl Qwen4Executor {
             is_batch,
             is_batch_spec,
             mixed_prefill_rows,
+            mixed_qsa_regime: match &target {
+                Qwen4SlotTarget::Mixed {
+                    prefill,
+                    prefill_rows,
+                    ..
+                } if use_dpos => {
+                    classify_mixed_qsa_regime(prefill.pos, *prefill_rows, g.indexer_budget)
+                        .unwrap_or(0)
+                }
+                _ => 0,
+            },
             use_dpos,
             ple_preloaded,
             compute_last_logits,
@@ -1834,13 +2388,30 @@ impl Qwen4Executor {
         // 1. Upload token IDs -> embed (GPU BF16 or host-mmap Q8_0/BF16) -> 4-stream HC expand
         if let Some(ref te_dev) = self.weights.token_embd {
             if !ple_preloaded {
-                let tok_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-                let tok_bytes: &[u8] = unsafe {
-                    std::slice::from_raw_parts(tok_i32.as_ptr() as *const u8, tok_i32.len() * 4)
-                };
-                self.scratch
-                    .tok_ids
-                    .copy_from_host_async(tok_bytes, &self.stream)?;
+                let tok_bytes_len = rows * 4;
+                if tok_bytes_len <= self.scratch.tok_ids_pinned.bytes() {
+                    let tok_p = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            self.scratch.tok_ids_pinned.as_mut_ptr() as *mut i32,
+                            rows,
+                        )
+                    };
+                    for (dst, &src) in tok_p.iter_mut().zip(tokens.iter()) {
+                        *dst = src as i32;
+                    }
+                    self.scratch.tok_ids.copy_from_host_async(
+                        &self.scratch.tok_ids_pinned.as_slice()[..tok_bytes_len],
+                        &self.stream,
+                    )?;
+                } else {
+                    let tok_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+                    let tok_bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(tok_i32.as_ptr() as *const u8, tok_bytes_len)
+                    };
+                    self.scratch
+                        .tok_ids
+                        .copy_from_host_async(tok_bytes, &self.stream)?;
+                }
             }
             check(unsafe {
                 ffi::barbatos_embed_bf16_f32(
@@ -2207,6 +2778,35 @@ impl Qwen4Executor {
                     } => {
                         let p = *prefill_rows;
                         let off = p * (hc_dim as usize);
+                        #[cfg(target_os = "linux")]
+                        if ctx.use_dpos {
+                            check(unsafe {
+                                ffi::barbatos_qwen4_ple_dilated_conv_add_indirect_f32(
+                                    self.scratch.h_cur.as_mut_ptr() as *mut f32,
+                                    self.scratch.ple_gated.as_ptr() as *const f32,
+                                    self.scratch.h_norm.as_ptr() as *const f32,
+                                    ple_w.conv1d.as_ptr() as *const u16,
+                                    self.scratch.prefill_ple_ptr.as_ptr() as *const u64,
+                                    p as i32,
+                                    hc_dim,
+                                    st,
+                                )
+                            })?;
+                        } else {
+                            check(unsafe {
+                                ffi::barbatos_qwen4_ple_dilated_conv_add_f32(
+                                    self.scratch.h_cur.as_mut_ptr() as *mut f32,
+                                    self.scratch.ple_gated.as_ptr() as *const f32,
+                                    self.scratch.h_norm.as_ptr() as *const f32,
+                                    ple_w.conv1d.as_ptr() as *const u16,
+                                    prefill.ple_conv_hist.as_mut_ptr() as *mut f32,
+                                    p as i32,
+                                    hc_dim,
+                                    st,
+                                )
+                            })?;
+                        }
+                        #[cfg(not(target_os = "linux"))]
                         check(unsafe {
                             ffi::barbatos_qwen4_ple_dilated_conv_add_f32(
                                 self.scratch.h_cur.as_mut_ptr() as *mut f32,
@@ -2864,50 +3464,152 @@ impl Qwen4Executor {
                 let b_len = decode_slots.len();
                 let b_i = b_len as i32;
                 // 1) Prefill slice [0..p] on `prefill` slot
-                check(unsafe {
-                    ffi::barbatos_qwen4_gdn_conv1d_silu_f32(
-                        self.scratch.qkv_buf.as_ptr() as *const f32,
-                        gdn.ssm_conv1d.as_ptr() as *const f32,
-                        prefill.gdn_conv[lin_idx].as_mut_ptr() as *mut f32,
-                        self.scratch.qkv_silu.as_mut_ptr() as *mut f32,
-                        p_i,
-                        conv_dim as i32,
-                        st,
-                    )
-                })?;
-                check(unsafe {
-                    if gdn_fp16 {
-                        ffi::barbatos_qwen4_gdn_recurrence_fp16state_f32(
-                            self.scratch.qkv_silu.as_ptr() as *const f32,
-                            self.scratch.gdn_alpha.as_ptr() as *const f32,
-                            self.scratch.gdn_beta.as_ptr() as *const f32,
-                            gdn.ssm_a.as_ptr() as *const f32,
-                            gdn.ssm_dt_bias.as_ptr() as *const f32,
-                            prefill.gdn_ssm_visit_mut_ptr(lin_idx) as *mut f32,
-                            self.scratch.gdn_out.as_mut_ptr() as *mut f32,
+                #[cfg(target_os = "linux")]
+                if ctx.use_dpos {
+                    let pf_conv_ptr = unsafe {
+                        (self.scratch.prefill_gdn_ptrs.as_ptr() as *const u64).add(lin_idx)
+                    };
+                    let pf_ssm_ptr = unsafe {
+                        (self.scratch.prefill_gdn_ptrs.as_ptr() as *const u64)
+                            .add(n_lin_visits + lin_idx)
+                    };
+                    check(unsafe {
+                        ffi::barbatos_qwen4_gdn_conv1d_silu_indirect_f32(
+                            self.scratch.qkv_buf.as_ptr() as *const f32,
+                            gdn.ssm_conv1d.as_ptr() as *const f32,
+                            pf_conv_ptr,
+                            self.scratch.qkv_silu.as_mut_ptr() as *mut f32,
                             p_i,
-                            g.ssm_key_heads as i32,
-                            g.ssm_val_heads as i32,
-                            g.ssm_head_dim as i32,
+                            conv_dim as i32,
                             st,
                         )
-                    } else {
-                        ffi::barbatos_qwen4_gdn_recurrence_f32(
-                            self.scratch.qkv_silu.as_ptr() as *const f32,
-                            self.scratch.gdn_alpha.as_ptr() as *const f32,
-                            self.scratch.gdn_beta.as_ptr() as *const f32,
-                            gdn.ssm_a.as_ptr() as *const f32,
-                            gdn.ssm_dt_bias.as_ptr() as *const f32,
-                            prefill.gdn_ssm_visit_mut_ptr(lin_idx) as *mut f32,
-                            self.scratch.gdn_out.as_mut_ptr() as *mut f32,
+                    })?;
+                    check(unsafe {
+                        if gdn_fp16 {
+                            ffi::barbatos_qwen4_gdn_recurrence_fp16state_indirect_f32(
+                                self.scratch.qkv_silu.as_ptr() as *const f32,
+                                self.scratch.gdn_alpha.as_ptr() as *const f32,
+                                self.scratch.gdn_beta.as_ptr() as *const f32,
+                                gdn.ssm_a.as_ptr() as *const f32,
+                                gdn.ssm_dt_bias.as_ptr() as *const f32,
+                                pf_ssm_ptr,
+                                self.scratch.gdn_out.as_mut_ptr() as *mut f32,
+                                p_i,
+                                g.ssm_key_heads as i32,
+                                g.ssm_val_heads as i32,
+                                g.ssm_head_dim as i32,
+                                st,
+                            )
+                        } else {
+                            ffi::barbatos_qwen4_gdn_recurrence_indirect_f32(
+                                self.scratch.qkv_silu.as_ptr() as *const f32,
+                                self.scratch.gdn_alpha.as_ptr() as *const f32,
+                                self.scratch.gdn_beta.as_ptr() as *const f32,
+                                gdn.ssm_a.as_ptr() as *const f32,
+                                gdn.ssm_dt_bias.as_ptr() as *const f32,
+                                pf_ssm_ptr,
+                                self.scratch.gdn_out.as_mut_ptr() as *mut f32,
+                                p_i,
+                                g.ssm_key_heads as i32,
+                                g.ssm_val_heads as i32,
+                                g.ssm_head_dim as i32,
+                                st,
+                            )
+                        }
+                    })?;
+                } else {
+                    check(unsafe {
+                        ffi::barbatos_qwen4_gdn_conv1d_silu_f32(
+                            self.scratch.qkv_buf.as_ptr() as *const f32,
+                            gdn.ssm_conv1d.as_ptr() as *const f32,
+                            prefill.gdn_conv[lin_idx].as_mut_ptr() as *mut f32,
+                            self.scratch.qkv_silu.as_mut_ptr() as *mut f32,
                             p_i,
-                            g.ssm_key_heads as i32,
-                            g.ssm_val_heads as i32,
-                            g.ssm_head_dim as i32,
+                            conv_dim as i32,
                             st,
                         )
-                    }
-                })?;
+                    })?;
+                    check(unsafe {
+                        if gdn_fp16 {
+                            ffi::barbatos_qwen4_gdn_recurrence_fp16state_f32(
+                                self.scratch.qkv_silu.as_ptr() as *const f32,
+                                self.scratch.gdn_alpha.as_ptr() as *const f32,
+                                self.scratch.gdn_beta.as_ptr() as *const f32,
+                                gdn.ssm_a.as_ptr() as *const f32,
+                                gdn.ssm_dt_bias.as_ptr() as *const f32,
+                                prefill.gdn_ssm_visit_mut_ptr(lin_idx) as *mut f32,
+                                self.scratch.gdn_out.as_mut_ptr() as *mut f32,
+                                p_i,
+                                g.ssm_key_heads as i32,
+                                g.ssm_val_heads as i32,
+                                g.ssm_head_dim as i32,
+                                st,
+                            )
+                        } else {
+                            ffi::barbatos_qwen4_gdn_recurrence_f32(
+                                self.scratch.qkv_silu.as_ptr() as *const f32,
+                                self.scratch.gdn_alpha.as_ptr() as *const f32,
+                                self.scratch.gdn_beta.as_ptr() as *const f32,
+                                gdn.ssm_a.as_ptr() as *const f32,
+                                gdn.ssm_dt_bias.as_ptr() as *const f32,
+                                prefill.gdn_ssm_visit_mut_ptr(lin_idx) as *mut f32,
+                                self.scratch.gdn_out.as_mut_ptr() as *mut f32,
+                                p_i,
+                                g.ssm_key_heads as i32,
+                                g.ssm_val_heads as i32,
+                                g.ssm_head_dim as i32,
+                                st,
+                            )
+                        }
+                    })?;
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    check(unsafe {
+                        ffi::barbatos_qwen4_gdn_conv1d_silu_f32(
+                            self.scratch.qkv_buf.as_ptr() as *const f32,
+                            gdn.ssm_conv1d.as_ptr() as *const f32,
+                            prefill.gdn_conv[lin_idx].as_mut_ptr() as *mut f32,
+                            self.scratch.qkv_silu.as_mut_ptr() as *mut f32,
+                            p_i,
+                            conv_dim as i32,
+                            st,
+                        )
+                    })?;
+                    check(unsafe {
+                        if gdn_fp16 {
+                            ffi::barbatos_qwen4_gdn_recurrence_fp16state_f32(
+                                self.scratch.qkv_silu.as_ptr() as *const f32,
+                                self.scratch.gdn_alpha.as_ptr() as *const f32,
+                                self.scratch.gdn_beta.as_ptr() as *const f32,
+                                gdn.ssm_a.as_ptr() as *const f32,
+                                gdn.ssm_dt_bias.as_ptr() as *const f32,
+                                prefill.gdn_ssm_visit_mut_ptr(lin_idx) as *mut f32,
+                                self.scratch.gdn_out.as_mut_ptr() as *mut f32,
+                                p_i,
+                                g.ssm_key_heads as i32,
+                                g.ssm_val_heads as i32,
+                                g.ssm_head_dim as i32,
+                                st,
+                            )
+                        } else {
+                            ffi::barbatos_qwen4_gdn_recurrence_f32(
+                                self.scratch.qkv_silu.as_ptr() as *const f32,
+                                self.scratch.gdn_alpha.as_ptr() as *const f32,
+                                self.scratch.gdn_beta.as_ptr() as *const f32,
+                                gdn.ssm_a.as_ptr() as *const f32,
+                                gdn.ssm_dt_bias.as_ptr() as *const f32,
+                                prefill.gdn_ssm_visit_mut_ptr(lin_idx) as *mut f32,
+                                self.scratch.gdn_out.as_mut_ptr() as *mut f32,
+                                p_i,
+                                g.ssm_key_heads as i32,
+                                g.ssm_val_heads as i32,
+                                g.ssm_head_dim as i32,
+                                st,
+                            )
+                        }
+                    })?;
+                }
                 // 2) Decode slice [p..p+b_len] on `decode_slots`
                 let conv_ptrs = unsafe {
                     (self.scratch.batch_gdn_ptrs.as_ptr() as *const u64).add(lin_idx * b_len)
@@ -4038,36 +4740,22 @@ impl Qwen4Executor {
                     .map(|b| b.as_ptr() as *const u8)
                     .unwrap_or(std::ptr::null());
                 // 1) Prefill slice [0..p] -> writes `q8_act[0..p]`
-                check(unsafe {
-                    ffi::barbatos_qwen4_qsa_q_prep_f32(
-                        self.scratch.qkv_buf.as_ptr() as *const f32,
-                        qsa.attn_q_norm.as_ptr() as *const f32,
-                        self.scratch.gdn_out.as_mut_ptr() as *mut f32,
-                        self.scratch.z_gate.as_mut_ptr() as *mut f32,
-                        p_i,
-                        pos_start,
-                        g.n_head as i32,
-                        g.head_dim as i32,
-                        g.rope_dim as i32,
-                        g.rope_theta,
-                        g.rms_eps,
-                        st,
-                    )
-                })?;
-                if kv4_p {
+                #[cfg(target_os = "linux")]
+                let ran_prefill_dpos = if use_dpos {
+                    let pf_qsa_slot_dev = unsafe {
+                        (self.scratch.prefill_qsa_ptrs.as_ptr() as *const QsaBatchSlotGpu)
+                            .add(f_idx) as *const std::ffi::c_void
+                    };
+                    let dpos_ptr = self.scratch.d_pos.as_ptr() as *const i32;
                     check(unsafe {
-                        ffi::barbatos_qwen4_qsa_kv_commit_nvfp4_f32(
-                            self.scratch.qsa_k.as_ptr() as *const f32,
-                            self.scratch.qsa_v.as_ptr() as *const f32,
-                            qsa.attn_k_norm.as_ptr() as *const f32,
-                            prefill.qsa_k[f_idx].as_mut_ptr() as *mut u8,
-                            prefill.qsa_v[f_idx].as_mut_ptr() as *mut u8,
-                            prefill.qsa_k_scl[f_idx].as_mut_ptr() as *mut u8,
-                            prefill.qsa_v_scl[f_idx].as_mut_ptr() as *mut u8,
+                        ffi::barbatos_qwen4_qsa_q_prep_dpos_f32(
+                            self.scratch.qkv_buf.as_ptr() as *const f32,
+                            qsa.attn_q_norm.as_ptr() as *const f32,
+                            self.scratch.gdn_out.as_mut_ptr() as *mut f32,
+                            self.scratch.z_gate.as_mut_ptr() as *mut f32,
                             p_i,
-                            pos_start,
-                            prefill.max_ctx as i32,
-                            g.n_head_kv as i32,
+                            dpos_ptr,
+                            g.n_head as i32,
                             g.head_dim as i32,
                             g.rope_dim as i32,
                             g.rope_theta,
@@ -4075,18 +4763,112 @@ impl Qwen4Executor {
                             st,
                         )
                     })?;
-                } else {
+                    if kv4_p {
+                        check(unsafe {
+                            ffi::barbatos_qwen4_qsa_kv_commit_slot_dpos_nvfp4_f32(
+                                self.scratch.qsa_k.as_ptr() as *const f32,
+                                self.scratch.qsa_v.as_ptr() as *const f32,
+                                qsa.attn_k_norm.as_ptr() as *const f32,
+                                pf_qsa_slot_dev,
+                                dpos_ptr,
+                                p_i,
+                                g.n_head_kv as i32,
+                                g.head_dim as i32,
+                                g.rope_dim as i32,
+                                g.rope_theta,
+                                g.rms_eps,
+                                st,
+                            )
+                        })?;
+                    } else {
+                        check(unsafe {
+                            ffi::barbatos_qwen4_qsa_kv_commit_slot_dpos_f32(
+                                self.scratch.qsa_k.as_ptr() as *const f32,
+                                self.scratch.qsa_v.as_ptr() as *const f32,
+                                qsa.attn_k_norm.as_ptr() as *const f32,
+                                pf_qsa_slot_dev,
+                                dpos_ptr,
+                                p_i,
+                                g.n_head_kv as i32,
+                                g.head_dim as i32,
+                                g.rope_dim as i32,
+                                g.rope_theta,
+                                g.rms_eps,
+                                st,
+                            )
+                        })?;
+                    }
                     check(unsafe {
-                        ffi::barbatos_qwen4_qsa_kv_commit_f32(
-                            self.scratch.qsa_k.as_ptr() as *const f32,
-                            self.scratch.qsa_v.as_ptr() as *const f32,
-                            qsa.attn_k_norm.as_ptr() as *const f32,
-                            prefill.qsa_k[f_idx].as_mut_ptr() as *mut u8,
-                            prefill.qsa_v[f_idx].as_mut_ptr() as *mut u8,
+                        ffi::barbatos_qwen4_qsa_indexer_prep_slot_dpos_f32(
+                            self.scratch.idx_q_in.as_ptr() as *const f32,
+                            self.scratch.idx_k_in.as_ptr() as *const f32,
+                            qsa.idx_q_norm.as_ptr() as *const f32,
+                            qsa.idx_k_norm.as_ptr() as *const f32,
+                            self.scratch.idx_q_out.as_mut_ptr() as *mut f32,
+                            pf_qsa_slot_dev,
+                            dpos_ptr,
+                            p_i,
+                            g.rope_dim as i32,
+                            g.rope_theta,
+                            g.rms_eps,
+                            st,
+                        )
+                    })?;
+                    if kv4_p {
+                        check(unsafe {
+                            ffi::barbatos_qwen4_qsa_attn_gate_prefill_slot_dpos_nvfp4_f32(
+                                self.scratch.gdn_out.as_ptr() as *const f32,
+                                self.scratch.z_gate.as_ptr() as *const f32,
+                                self.scratch.idx_q_out.as_ptr() as *const f32,
+                                pf_qsa_slot_dev,
+                                dpos_ptr,
+                                self.scratch.qkv_silu.as_mut_ptr() as *mut f32,
+                                self.scratch.qsa_split_buf.as_mut_ptr(),
+                                p_i,
+                                ctx.mixed_qsa_regime as i32,
+                                g.n_head as i32,
+                                g.n_head_kv as i32,
+                                g.head_dim as i32,
+                                g.indexer_budget as i32,
+                                st,
+                            )
+                        })?;
+                    } else {
+                        check(unsafe {
+                            ffi::barbatos_qwen4_qsa_attn_gate_prefill_slot_dpos_f32(
+                                self.scratch.gdn_out.as_ptr() as *const f32,
+                                self.scratch.z_gate.as_ptr() as *const f32,
+                                self.scratch.idx_q_out.as_ptr() as *const f32,
+                                pf_qsa_slot_dev,
+                                dpos_ptr,
+                                self.scratch.qkv_silu.as_mut_ptr() as *mut f32,
+                                self.scratch.qsa_split_buf.as_mut_ptr(),
+                                p_i,
+                                ctx.mixed_qsa_regime as i32,
+                                g.n_head as i32,
+                                g.n_head_kv as i32,
+                                g.head_dim as i32,
+                                g.indexer_budget as i32,
+                                st,
+                            )
+                        })?;
+                    }
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(target_os = "linux"))]
+                let ran_prefill_dpos = false;
+                if !ran_prefill_dpos {
+                    check(unsafe {
+                        ffi::barbatos_qwen4_qsa_q_prep_f32(
+                            self.scratch.qkv_buf.as_ptr() as *const f32,
+                            qsa.attn_q_norm.as_ptr() as *const f32,
+                            self.scratch.gdn_out.as_mut_ptr() as *mut f32,
+                            self.scratch.z_gate.as_mut_ptr() as *mut f32,
                             p_i,
                             pos_start,
-                            prefill.max_ctx as i32,
-                            g.n_head_kv as i32,
+                            g.n_head as i32,
                             g.head_dim as i32,
                             g.rope_dim as i32,
                             g.rope_theta,
@@ -4094,75 +4876,116 @@ impl Qwen4Executor {
                             st,
                         )
                     })?;
-                }
-                check(unsafe {
-                    ffi::barbatos_qwen4_qsa_indexer_prep_f32(
-                        self.scratch.idx_q_in.as_ptr() as *const f32,
-                        self.scratch.idx_k_in.as_ptr() as *const f32,
-                        qsa.idx_q_norm.as_ptr() as *const f32,
-                        qsa.idx_k_norm.as_ptr() as *const f32,
-                        self.scratch.idx_q_out.as_mut_ptr() as *mut f32,
-                        prefill.qsa_idx_k_raw[f_idx].as_mut_ptr() as *mut f32,
-                        prefill.qsa_idx_k_blk[f_idx].as_mut_ptr() as *mut u8,
-                        p_i,
-                        pos_start,
-                        prefill.max_ctx as i32,
-                        g.rope_dim as i32,
-                        g.rope_theta,
-                        g.rms_eps,
-                        st,
-                    )
-                })?;
-                if kv4_p {
-                    let (sh_k, sh_v) = kv4_shadow_ptrs(
-                        &mut self.kv4_shadow_k,
-                        &mut self.kv4_shadow_v,
-                        g,
-                        prefill.max_ctx,
-                    )?;
+                    if kv4_p {
+                        check(unsafe {
+                            ffi::barbatos_qwen4_qsa_kv_commit_nvfp4_f32(
+                                self.scratch.qsa_k.as_ptr() as *const f32,
+                                self.scratch.qsa_v.as_ptr() as *const f32,
+                                qsa.attn_k_norm.as_ptr() as *const f32,
+                                prefill.qsa_k[f_idx].as_mut_ptr() as *mut u8,
+                                prefill.qsa_v[f_idx].as_mut_ptr() as *mut u8,
+                                prefill.qsa_k_scl[f_idx].as_mut_ptr() as *mut u8,
+                                prefill.qsa_v_scl[f_idx].as_mut_ptr() as *mut u8,
+                                p_i,
+                                pos_start,
+                                prefill.max_ctx as i32,
+                                g.n_head_kv as i32,
+                                g.head_dim as i32,
+                                g.rope_dim as i32,
+                                g.rope_theta,
+                                g.rms_eps,
+                                st,
+                            )
+                        })?;
+                    } else {
+                        check(unsafe {
+                            ffi::barbatos_qwen4_qsa_kv_commit_f32(
+                                self.scratch.qsa_k.as_ptr() as *const f32,
+                                self.scratch.qsa_v.as_ptr() as *const f32,
+                                qsa.attn_k_norm.as_ptr() as *const f32,
+                                prefill.qsa_k[f_idx].as_mut_ptr() as *mut u8,
+                                prefill.qsa_v[f_idx].as_mut_ptr() as *mut u8,
+                                p_i,
+                                pos_start,
+                                prefill.max_ctx as i32,
+                                g.n_head_kv as i32,
+                                g.head_dim as i32,
+                                g.rope_dim as i32,
+                                g.rope_theta,
+                                g.rms_eps,
+                                st,
+                            )
+                        })?;
+                    }
                     check(unsafe {
-                        ffi::barbatos_qwen4_qsa_attn_gate_splitk_nvfp4_f32(
-                            self.scratch.gdn_out.as_ptr() as *const f32,
-                            self.scratch.z_gate.as_ptr() as *const f32,
-                            prefill.qsa_k[f_idx].as_ptr() as *const u8,
-                            prefill.qsa_v[f_idx].as_ptr() as *const u8,
-                            k_scl_p,
-                            v_scl_p,
-                            self.scratch.idx_q_out.as_ptr() as *const f32,
-                            prefill.qsa_idx_k_blk[f_idx].as_ptr() as *const u8,
-                            self.scratch.qkv_silu.as_mut_ptr() as *mut f32,
-                            self.scratch.qsa_split_buf.as_mut_ptr(),
-                            sh_k,
-                            sh_v,
+                        ffi::barbatos_qwen4_qsa_indexer_prep_f32(
+                            self.scratch.idx_q_in.as_ptr() as *const f32,
+                            self.scratch.idx_k_in.as_ptr() as *const f32,
+                            qsa.idx_q_norm.as_ptr() as *const f32,
+                            qsa.idx_k_norm.as_ptr() as *const f32,
+                            self.scratch.idx_q_out.as_mut_ptr() as *mut f32,
+                            prefill.qsa_idx_k_raw[f_idx].as_mut_ptr() as *mut f32,
+                            prefill.qsa_idx_k_blk[f_idx].as_mut_ptr() as *mut u8,
                             p_i,
                             pos_start,
-                            g.n_head as i32,
-                            g.n_head_kv as i32,
-                            g.head_dim as i32,
-                            g.indexer_budget as i32,
+                            prefill.max_ctx as i32,
+                            g.rope_dim as i32,
+                            g.rope_theta,
+                            g.rms_eps,
                             st,
                         )
                     })?;
-                } else {
-                    check(unsafe {
-                        ffi::barbatos_qwen4_qsa_attn_gate_splitk_f32(
-                            self.scratch.gdn_out.as_ptr() as *const f32,
-                            self.scratch.z_gate.as_ptr() as *const f32,
-                            prefill.qsa_k[f_idx].as_ptr() as *const u8,
-                            prefill.qsa_v[f_idx].as_ptr() as *const u8,
-                            self.scratch.idx_q_out.as_ptr() as *const f32,
-                            prefill.qsa_idx_k_blk[f_idx].as_ptr() as *const u8,
-                            self.scratch.qkv_silu.as_mut_ptr() as *mut f32,
-                            self.scratch.qsa_split_buf.as_mut_ptr(),
-                            p_i,
-                            pos_start,
-                            g.n_head as i32,
-                            g.n_head_kv as i32,
-                            g.head_dim as i32,
-                            g.indexer_budget as i32,
-                            st,
-                        )
-                    })?;
+                    if kv4_p {
+                        let (sh_k, sh_v) = kv4_shadow_ptrs(
+                            &mut self.kv4_shadow_k,
+                            &mut self.kv4_shadow_v,
+                            g,
+                            prefill.max_ctx,
+                        )?;
+                        check(unsafe {
+                            ffi::barbatos_qwen4_qsa_attn_gate_splitk_nvfp4_f32(
+                                self.scratch.gdn_out.as_ptr() as *const f32,
+                                self.scratch.z_gate.as_ptr() as *const f32,
+                                prefill.qsa_k[f_idx].as_ptr() as *const u8,
+                                prefill.qsa_v[f_idx].as_ptr() as *const u8,
+                                k_scl_p,
+                                v_scl_p,
+                                self.scratch.idx_q_out.as_ptr() as *const f32,
+                                prefill.qsa_idx_k_blk[f_idx].as_ptr() as *const u8,
+                                self.scratch.qkv_silu.as_mut_ptr() as *mut f32,
+                                self.scratch.qsa_split_buf.as_mut_ptr(),
+                                sh_k,
+                                sh_v,
+                                p_i,
+                                pos_start,
+                                g.n_head as i32,
+                                g.n_head_kv as i32,
+                                g.head_dim as i32,
+                                g.indexer_budget as i32,
+                                st,
+                            )
+                        })?;
+                    } else {
+                        check(unsafe {
+                            ffi::barbatos_qwen4_qsa_attn_gate_splitk_f32(
+                                self.scratch.gdn_out.as_ptr() as *const f32,
+                                self.scratch.z_gate.as_ptr() as *const f32,
+                                prefill.qsa_k[f_idx].as_ptr() as *const u8,
+                                prefill.qsa_v[f_idx].as_ptr() as *const u8,
+                                self.scratch.idx_q_out.as_ptr() as *const f32,
+                                prefill.qsa_idx_k_blk[f_idx].as_ptr() as *const u8,
+                                self.scratch.qkv_silu.as_mut_ptr() as *mut f32,
+                                self.scratch.qsa_split_buf.as_mut_ptr(),
+                                p_i,
+                                pos_start,
+                                g.n_head as i32,
+                                g.n_head_kv as i32,
+                                g.head_dim as i32,
+                                g.indexer_budget as i32,
+                                st,
+                            )
+                        })?;
+                    }
                 }
                 check(unsafe {
                     ffi::barbatos_quantize_q8_1_f32(
@@ -6291,5 +7114,50 @@ impl Qwen4Executor {
             None
         };
         Ok((out_id[0].max(0) as u32, summary_opt))
+    }
+}
+
+#[cfg(test)]
+mod graphed_piggyback_tests {
+    use super::{classify_mixed_qsa_regime, is_graphed_piggyback_bucket};
+
+    #[test]
+    fn graphed_piggyback_buckets_accept_only_aligned_128_and_256() {
+        for b in 1..=24usize {
+            assert!(is_graphed_piggyback_bucket(128 - b, b), "M=128 B={b}");
+            assert!(is_graphed_piggyback_bucket(256 - b, b), "M=256 B={b}");
+        }
+        assert!(!is_graphed_piggyback_bucket(0, 128));
+        assert!(!is_graphed_piggyback_bucket(8, 120));
+        assert!(!is_graphed_piggyback_bucket(128, 0));
+        assert!(!is_graphed_piggyback_bucket(60, 4));
+        assert!(!is_graphed_piggyback_bucket(120, 7));
+        assert!(!is_graphed_piggyback_bucket(120, 9));
+        assert!(!is_graphed_piggyback_bucket(240, 15));
+        assert!(!is_graphed_piggyback_bucket(500, 12));
+    }
+
+    #[test]
+    fn classify_mixed_qsa_regime_separates_exact_sparse_and_multiwave_fallback() {
+        // Exact causal prefill regime: max_seq <= budget (2048).
+        assert_eq!(classify_mixed_qsa_regime(0, 120, 2048), Some(0));
+        assert_eq!(classify_mixed_qsa_regime(1928, 120, 2048), Some(0));
+        assert_eq!(classify_mixed_qsa_regime(1800, 248, 2048), Some(0));
+
+        // Sparse 1-wave regime: max_seq > budget and fits inside 12 MiB split scratch.
+        assert_eq!(classify_mixed_qsa_regime(2048, 120, 2048), Some(1));
+        assert_eq!(classify_mixed_qsa_regime(4096, 248, 2048), Some(1));
+        assert_eq!(classify_mixed_qsa_regime(60_000, 248, 2048), Some(1));
+        assert_eq!(classify_mixed_qsa_regime(120_000, 120, 2048), Some(1));
+
+        // Ultra-long contexts that require multi-wave staging fail closed to eager (`None`).
+        assert_eq!(classify_mixed_qsa_regime(100_000, 248, 2048), None);
+        assert_eq!(classify_mixed_qsa_regime(200_000, 120, 2048), None);
+
+        // Invalid / out-of-range shapes fail closed (`None`).
+        assert_eq!(classify_mixed_qsa_regime(0, 8, 2048), None);
+        assert_eq!(classify_mixed_qsa_regime(0, 2049, 2048), None);
+        assert_eq!(classify_mixed_qsa_regime(0, 120, 4), None);
+        assert_eq!(classify_mixed_qsa_regime(usize::MAX, 120, 2048), None);
     }
 }

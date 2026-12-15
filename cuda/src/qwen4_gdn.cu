@@ -465,6 +465,7 @@ __global__ void qwen4_gdn_conv1d_silu_kernel(
     const float* __restrict__ qkv_in,    // [rows, C]
     const float* __restrict__ conv_w,    // [C, 4]
     float* __restrict__ conv_state,      // [C, 3] (in/out)
+    const uint64_t* __restrict__ conv_state_ptr_dev, // optional 1-elem device ptr table
     float* __restrict__ qkv_out,         // [rows, C]
     int32_t rows,
     int32_t C
@@ -474,7 +475,10 @@ __global__ void qwen4_gdn_conv1d_silu_kernel(
 
     const float* w = conv_w + (size_t)c * 4;
     const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
-    float* st = conv_state + (size_t)c * 3;
+    float* eff_conv = (conv_state_ptr_dev != nullptr)
+        ? reinterpret_cast<float*>(*conv_state_ptr_dev)
+        : conv_state;
+    float* st = eff_conv + (size_t)c * 3;
     barbatos_pdl_wait();
     float s0 = st[0];
     float s1 = st[1];
@@ -1108,6 +1112,7 @@ __global__ void __launch_bounds__(256) qwen4_gdn_conv1d_silu_prefill_kernel(
     const float* __restrict__ qkv_in,    // [rows, C]
     const float* __restrict__ conv_w,    // [C, 4]
     float* __restrict__ conv_state,      // [C, 3] (in/out)
+    const uint64_t* __restrict__ conv_state_ptr_dev, // optional 1-elem device ptr table
     float* __restrict__ qkv_out,         // [rows, C]
     int32_t rows,
     int32_t C
@@ -1118,7 +1123,10 @@ __global__ void __launch_bounds__(256) qwen4_gdn_conv1d_silu_prefill_kernel(
 
     const float* w = conv_w + (size_t)c * 4;
     const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
-    float* st = conv_state + (size_t)c * 3;
+    float* eff_conv = (conv_state_ptr_dev != nullptr)
+        ? reinterpret_cast<float*>(*conv_state_ptr_dev)
+        : conv_state;
+    float* st = eff_conv + (size_t)c * 3;
     barbatos_pdl_wait();
 
     float s0, s1, s2;
@@ -1205,6 +1213,7 @@ qwen4_gdn_recurrence_128_kernel(
     const float* __restrict__ ssm_a,
     const float* __restrict__ dt_bias,
     float* __restrict__ ssm_state,
+    const uint64_t* __restrict__ ssm_state_ptr_dev,
     float* __restrict__ out,
     int32_t rows,
     int32_t num_k_heads,
@@ -1241,7 +1250,9 @@ qwen4_gdn_recurrence_128_kernel(
     __shared__ float s_k_inv;
 
     barbatos_pdl_wait();
-    uint8_t* st_base = reinterpret_cast<uint8_t*>(ssm_state);
+    uint8_t* st_base = (ssm_state_ptr_dev != nullptr)
+        ? reinterpret_cast<uint8_t*>(*ssm_state_ptr_dev)
+        : reinterpret_cast<uint8_t*>(ssm_state);
     uint8_t* st_head = st_base
         + (size_t)hv * 128 * 128 * gdn_state_elem_bytes<STATE_FP16>();
     float* st_scales = gdn_state_head_scales<STATE_FP16>(st_base, num_v_heads, hv);
@@ -1664,6 +1675,7 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_prefill_wy16_kernel(
     const float* __restrict__ ssm_a,
     const float* __restrict__ dt_bias,
     float* __restrict__ ssm_state,
+    const uint64_t* __restrict__ ssm_state_ptr_dev,
     float* __restrict__ out,
     int32_t rows,
     int32_t num_k_heads,
@@ -1714,7 +1726,9 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_prefill_wy16_kernel(
     __shared__ float s_decay_end;     //      4 B: exp(G_{B-1})
 
     barbatos_pdl_wait();
-    uint8_t* st_base = reinterpret_cast<uint8_t*>(ssm_state);
+    uint8_t* st_base = (ssm_state_ptr_dev != nullptr)
+        ? reinterpret_cast<uint8_t*>(*ssm_state_ptr_dev)
+        : reinterpret_cast<uint8_t*>(ssm_state);
     uint8_t* st_head = st_base
         + (size_t)hv * 128 * 128 * gdn_state_elem_bytes<STATE_FP16>();
     float* st_scales = gdn_state_head_scales<STATE_FP16>(st_base, num_v_heads, hv);
@@ -2056,6 +2070,7 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_prefill_wy32_kernel(
     const float* __restrict__ ssm_a,
     const float* __restrict__ dt_bias,
     float* __restrict__ ssm_state,
+    const uint64_t* __restrict__ ssm_state_ptr_dev,
     float* __restrict__ out,
     int32_t rows,
     int32_t num_k_heads,
@@ -2084,7 +2099,9 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_prefill_wy32_kernel(
     const float q_scale = rsqrtf(128.0f);
 
     barbatos_pdl_wait();
-    uint8_t* st_base = reinterpret_cast<uint8_t*>(ssm_state);
+    uint8_t* st_base = (ssm_state_ptr_dev != nullptr)
+        ? reinterpret_cast<uint8_t*>(*ssm_state_ptr_dev)
+        : reinterpret_cast<uint8_t*>(ssm_state);
     uint8_t* st_head = st_base
         + (size_t)hv * 128 * 128 * gdn_state_elem_bytes<STATE_FP16>();
     float* st_scales = gdn_state_head_scales<STATE_FP16>(st_base, num_v_heads, hv);
@@ -2603,6 +2620,59 @@ __global__ void __launch_bounds__(128) qwen4_gdn_norm_gate_q8_1row_kernel(
     if (lane == 0) dst->d = scale;
 }
 
+template <bool STATE_FP16>
+static int32_t launch_gdn_recurrence_impl(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    const uint64_t* ssm_state_ptr_dev,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+) {
+    if (rows <= 0 || num_v_heads <= 0) return 0;
+    if (head_dim != 128) return (int32_t)cudaErrorInvalidValue;
+    static const bool force_serial = (std::getenv("BARBATOS_QWEN4_GDN_SERIAL") != nullptr);
+    if (rows >= 64 && !force_serial) {
+        dim3 grid_wy((unsigned)num_v_heads, 8);
+        return (int32_t)barbatos_launch_pdl(
+            qwen4_gdn_prefill_wy32_kernel<STATE_FP16>, grid_wy, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, ssm_state_ptr_dev, out,
+            rows, num_k_heads, num_v_heads);
+    }
+    if (rows >= 32 && !force_serial) {
+        dim3 grid_wy((unsigned)num_v_heads, 8);
+        return (int32_t)barbatos_launch_pdl(
+            qwen4_gdn_prefill_wy16_kernel<STATE_FP16>, grid_wy, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, ssm_state_ptr_dev, out,
+            rows, num_k_heads, num_v_heads);
+    }
+    const int32_t vs = gdn_choose_vsplits(num_v_heads);
+    dim3 grid((unsigned)num_v_heads, (unsigned)vs);
+    if (vs == 4) {
+        return (int32_t)barbatos_launch_pdl(
+            qwen4_gdn_recurrence_128_kernel<STATE_FP16, 4>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, ssm_state_ptr_dev, out,
+            rows, num_k_heads, num_v_heads);
+    }
+    if (vs == 2) {
+        return (int32_t)barbatos_launch_pdl(
+            qwen4_gdn_recurrence_128_kernel<STATE_FP16, 2>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, ssm_state_ptr_dev, out,
+            rows, num_k_heads, num_v_heads);
+    }
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_gdn_recurrence_128_kernel<STATE_FP16, 1>, grid, dim3(256), 0, stream,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, ssm_state_ptr_dev, out,
+        rows, num_k_heads, num_v_heads);
+}
+
 }  // namespace
 
 extern "C" {
@@ -2621,11 +2691,36 @@ int32_t barbatos_qwen4_gdn_conv1d_silu_f32(
         dim3 grid((unsigned)((conv_dim + 255) / 256), (unsigned)((rows + 15) / 16));
         return (int32_t)barbatos_launch_pdl(
             qwen4_gdn_conv1d_silu_prefill_kernel, grid, dim3(256), 0, stream,
-            qkv_in, conv_w, conv_state, qkv_out, rows, conv_dim);
+            qkv_in, conv_w, conv_state, (const uint64_t*)nullptr, qkv_out, rows, conv_dim);
     }
     return (int32_t)barbatos_launch_pdl(
         qwen4_gdn_conv1d_silu_kernel, dim3((unsigned)((conv_dim + 255) / 256)), dim3(256), 0, stream,
-        qkv_in, conv_w, conv_state, qkv_out, rows, conv_dim);
+        qkv_in, conv_w, conv_state, (const uint64_t*)nullptr, qkv_out, rows, conv_dim);
+}
+
+int32_t barbatos_qwen4_gdn_conv1d_silu_indirect_f32(
+    const float* qkv_in,
+    const float* conv_w,
+    const uint64_t* conv_state_ptr_dev,
+    float* qkv_out,
+    int32_t rows,
+    int32_t conv_dim,
+    void* stream
+) {
+    if (rows < 0 || conv_dim < 0) return (int32_t)cudaErrorInvalidValue;
+    if (rows == 0 || conv_dim == 0) return 0;
+    if (!qkv_in || !conv_w || !conv_state_ptr_dev || !qkv_out) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    if (rows >= 16) {
+        dim3 grid((unsigned)((conv_dim + 255) / 256), (unsigned)((rows + 15) / 16));
+        return (int32_t)barbatos_launch_pdl(
+            qwen4_gdn_conv1d_silu_prefill_kernel, grid, dim3(256), 0, stream,
+            qkv_in, conv_w, (float*)nullptr, conv_state_ptr_dev, qkv_out, rows, conv_dim);
+    }
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_gdn_conv1d_silu_kernel, dim3((unsigned)((conv_dim + 255) / 256)), dim3(256), 0, stream,
+        qkv_in, conv_w, (float*)nullptr, conv_state_ptr_dev, qkv_out, rows, conv_dim);
 }
 
 int32_t barbatos_qwen4_gdn_conv1d_silu_snap_f32(
@@ -2744,41 +2839,34 @@ int32_t barbatos_qwen4_gdn_recurrence_f32(
     int32_t head_dim,
     void* stream
 ) {
-    if (rows <= 0 || num_v_heads <= 0) return 0;
-    if (head_dim != 128) return (int32_t)cudaErrorInvalidValue;
-    static const bool force_serial = (std::getenv("BARBATOS_QWEN4_GDN_SERIAL") != nullptr);
-    if (rows >= 64 && !force_serial) {
-        dim3 grid_wy((unsigned)num_v_heads, 8);
-        return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_prefill_wy32_kernel<false>, grid_wy, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
-            rows, num_k_heads, num_v_heads);
+    return launch_gdn_recurrence_impl<false>(
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, nullptr, out,
+        rows, num_k_heads, num_v_heads, head_dim, stream);
+}
+
+int32_t barbatos_qwen4_gdn_recurrence_indirect_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_state_ptr_dev,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+) {
+    if (rows < 0 || num_k_heads < 0 || num_v_heads < 0) return (int32_t)cudaErrorInvalidValue;
+    if (rows == 0 || num_v_heads == 0) return 0;
+    if (!qkv_silu || !alpha || !beta_raw || !ssm_a || !dt_bias || !ssm_state_ptr_dev || !out
+        || num_k_heads <= 0) {
+        return (int32_t)cudaErrorInvalidValue;
     }
-    if (rows >= 32 && !force_serial) {
-        dim3 grid_wy((unsigned)num_v_heads, 8);
-        return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_prefill_wy16_kernel<false>, grid_wy, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
-            rows, num_k_heads, num_v_heads);
-    }
-    const int32_t vs = gdn_choose_vsplits(num_v_heads);
-    dim3 grid((unsigned)num_v_heads, (unsigned)vs);
-    if (vs == 4) {
-        return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_kernel<false, 4>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
-            rows, num_k_heads, num_v_heads);
-    }
-    if (vs == 2) {
-        return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_kernel<false, 2>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
-            rows, num_k_heads, num_v_heads);
-    }
-    return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_kernel<false, 1>, grid, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
-        rows, num_k_heads, num_v_heads);
+    return launch_gdn_recurrence_impl<false>(
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, nullptr, ssm_state_ptr_dev, out,
+        rows, num_k_heads, num_v_heads, head_dim, stream);
 }
 
 int32_t barbatos_qwen4_gdn_norm_gate_f32(
@@ -3048,7 +3136,7 @@ int32_t barbatos_qwen4_gdn_prefill_wy16_f32(
     dim3 grid_wy((unsigned)num_v_heads, 8);
     return (int32_t)barbatos_launch_pdl(
         qwen4_gdn_prefill_wy16_kernel<false>, grid_wy, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, (const uint64_t*)nullptr, out,
         rows, num_k_heads, num_v_heads);
 }
 
@@ -3072,41 +3160,34 @@ int32_t barbatos_qwen4_gdn_recurrence_fp16state_f32(
     int32_t head_dim,
     void* stream
 ) {
-    if (rows <= 0 || num_v_heads <= 0) return 0;
-    if (head_dim != 128) return (int32_t)cudaErrorInvalidValue;
-    static const bool force_serial = (std::getenv("BARBATOS_QWEN4_GDN_SERIAL") != nullptr);
-    if (rows >= 64 && !force_serial) {
-        dim3 grid_wy((unsigned)num_v_heads, 8);
-        return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_prefill_wy32_kernel<true>, grid_wy, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
-            rows, num_k_heads, num_v_heads);
+    return launch_gdn_recurrence_impl<true>(
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, nullptr, out,
+        rows, num_k_heads, num_v_heads, head_dim, stream);
+}
+
+int32_t barbatos_qwen4_gdn_recurrence_fp16state_indirect_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_state_ptr_dev,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+) {
+    if (rows < 0 || num_k_heads < 0 || num_v_heads < 0) return (int32_t)cudaErrorInvalidValue;
+    if (rows == 0 || num_v_heads == 0) return 0;
+    if (!qkv_silu || !alpha || !beta_raw || !ssm_a || !dt_bias || !ssm_state_ptr_dev || !out
+        || num_k_heads <= 0) {
+        return (int32_t)cudaErrorInvalidValue;
     }
-    if (rows >= 32 && !force_serial) {
-        dim3 grid_wy((unsigned)num_v_heads, 8);
-        return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_prefill_wy16_kernel<true>, grid_wy, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
-            rows, num_k_heads, num_v_heads);
-    }
-    const int32_t vs = gdn_choose_vsplits(num_v_heads);
-    dim3 grid((unsigned)num_v_heads, (unsigned)vs);
-    if (vs == 4) {
-        return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_kernel<true, 4>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
-            rows, num_k_heads, num_v_heads);
-    }
-    if (vs == 2) {
-        return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_kernel<true, 2>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
-            rows, num_k_heads, num_v_heads);
-    }
-    return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_kernel<true, 1>, grid, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
-        rows, num_k_heads, num_v_heads);
+    return launch_gdn_recurrence_impl<true>(
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, nullptr, ssm_state_ptr_dev, out,
+        rows, num_k_heads, num_v_heads, head_dim, stream);
 }
 
 int32_t barbatos_qwen4_gdn_recurrence_1row_fp16state_f32(
@@ -3130,18 +3211,18 @@ int32_t barbatos_qwen4_gdn_recurrence_1row_fp16state_f32(
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
             qwen4_gdn_recurrence_128_kernel<true, 4>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, (const uint64_t*)nullptr, out,
             rows, num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
             qwen4_gdn_recurrence_128_kernel<true, 2>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, (const uint64_t*)nullptr, out,
             rows, num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
         qwen4_gdn_recurrence_128_kernel<true, 1>, grid, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, (const uint64_t*)nullptr, out,
         rows, num_k_heads, num_v_heads);
 }
 
@@ -3164,7 +3245,7 @@ int32_t barbatos_qwen4_gdn_prefill_wy16_fp16state_f32(
     dim3 grid_wy((unsigned)num_v_heads, 8);
     return (int32_t)barbatos_launch_pdl(
         qwen4_gdn_prefill_wy16_kernel<true>, grid_wy, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, (const uint64_t*)nullptr, out,
         rows, num_k_heads, num_v_heads);
 }
 
@@ -3187,7 +3268,7 @@ int32_t barbatos_qwen4_gdn_prefill_wy32_fp16state_f32(
     dim3 grid_wy((unsigned)num_v_heads, 8);
     return (int32_t)barbatos_launch_pdl(
         qwen4_gdn_prefill_wy32_kernel<true>, grid_wy, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, out,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, (const uint64_t*)nullptr, out,
         rows, num_k_heads, num_v_heads);
 }
 
