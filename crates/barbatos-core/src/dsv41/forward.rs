@@ -76,7 +76,6 @@
 //! BF16 buffers are row-major little-endian `u16` bits.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{bail, Result};
@@ -222,10 +221,80 @@ fn timing_enabled() -> bool {
     *ONCE.get_or_init(profile_timing_enabled_by_env)
 }
 
-static TIMING_WINDOW_STEPS: AtomicU64 = AtomicU64::new(0);
-static TIMING_WINDOW_ROWS: AtomicU64 = AtomicU64::new(0);
-static TIMING_WINDOW_TOTALS: Mutex<[f64; PROFILE_STAGE_COUNT]> =
-    Mutex::new([0.0; PROFILE_STAGE_COUNT]);
+/// Phase class for a single forward call. Prefill, decode and mixed batches
+/// are accumulated in separate buckets so a timing line never mixes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchPhase {
+    Decode,
+    Prefill,
+    Mixed,
+}
+
+impl BatchPhase {
+    fn from_batch(batch: &ForwardBatch<'_>) -> Self {
+        if batch.engram_steps.is_empty() {
+            return if batch.tokens.len() <= 1 {
+                Self::Decode
+            } else {
+                Self::Prefill
+            };
+        }
+        let all_decode = batch.engram_steps.iter().all(|s| s.tokens.len() == 1);
+        let all_prefill = batch.engram_steps.iter().all(|s| s.tokens.len() > 1);
+        if all_decode {
+            Self::Decode
+        } else if all_prefill {
+            Self::Prefill
+        } else {
+            Self::Mixed
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Decode => 0,
+            Self::Prefill => 1,
+            Self::Mixed => 2,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Decode => "decode",
+            Self::Prefill => "prefill",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
+/// Number of MoE miss classes tracked per phase: zero-miss (all-hot tier-0)
+/// versus cold-miss (tier-1 staging path executed).
+const PROFILE_MISS_CLASSES: usize = 2;
+const PROFILE_BUCKET_COUNT: usize = 3 * PROFILE_MISS_CLASSES;
+
+#[derive(Clone, Copy)]
+struct TimingBucket {
+    steps: u64,
+    rows_sum: u64,
+    rows_min: u64,
+    rows_max: u64,
+    totals: [f64; PROFILE_STAGE_COUNT],
+}
+
+impl TimingBucket {
+    const fn new() -> Self {
+        Self {
+            steps: 0,
+            rows_sum: 0,
+            rows_min: 0,
+            rows_max: 0,
+            totals: [0.0; PROFILE_STAGE_COUNT],
+        }
+    }
+}
+
+static TIMING_BUCKETS: Mutex<[TimingBucket; PROFILE_BUCKET_COUNT]> =
+    Mutex::new([TimingBucket::new(); PROFILE_BUCKET_COUNT]);
 
 /// Zero-sync GPU stage profiler built from chained CUDA events on `stream`.
 /// Only created and touched when [`timing_enabled`] is true.
@@ -271,8 +340,10 @@ impl<'a> StageProfiler<'a> {
     }
 
     /// Sync once, diff each consecutive event pair into its stage bucket and
-    /// print an averaged breakdown line every 32 forward calls.
-    fn finish(self, rows: usize) {
+    /// print an averaged breakdown line every 32 forward calls in the same
+    /// (phase, cold-miss) bucket. Prefill, decode, mixed and cold/zero-miss
+    /// calls never share a line or row average.
+    fn finish(self, rows: usize, phase: BatchPhase, cold_miss: bool) {
         if !self.enabled || self.events.len() < 2 {
             return;
         }
@@ -286,33 +357,49 @@ impl<'a> StageProfiler<'a> {
                 totals[stage] += ms as f64;
             }
         }
-        let mut window = match TIMING_WINDOW_TOTALS.lock() {
+        let miss_class = if cold_miss { 1 } else { 0 };
+        let bucket_idx = phase.index() * PROFILE_MISS_CLASSES + miss_class;
+        let mut buckets = match TIMING_BUCKETS.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        for (w, t) in window.iter_mut().zip(totals.iter()) {
+        let b = &mut buckets[bucket_idx];
+        if b.steps == 0 {
+            b.rows_min = rows as u64;
+            b.rows_max = rows as u64;
+        } else {
+            b.rows_min = b.rows_min.min(rows as u64);
+            b.rows_max = b.rows_max.max(rows as u64);
+        }
+        b.steps += 1;
+        b.rows_sum += rows as u64;
+        for (w, t) in b.totals.iter_mut().zip(totals.iter()) {
             *w += *t;
         }
-        TIMING_WINDOW_ROWS.store(rows as u64, Ordering::Relaxed);
-        let n = TIMING_WINDOW_STEPS.fetch_add(1, Ordering::Relaxed) + 1;
-        if n % 32 == 0 {
-            let avg = |v: f64| v / 32.0;
-            let win_rows = TIMING_WINDOW_ROWS.load(Ordering::Relaxed);
-            let total: f64 = window.iter().sum();
+        if b.steps % 32 == 0 {
+            let steps = b.steps;
+            let avg = |v: f64| v / steps as f64;
+            let total: f64 = b.totals.iter().sum();
+            let avg_rows = b.rows_sum as f64 / steps as f64;
             eprintln!(
-                "[DSV41-TIMING] rows={win_rows} steps=32 total={:.2}ms | engram={:.2} mhc={:.2} qkv={:.2} mqa={:.2} out={:.2} rshexp={:.2} moe={:.2} head={:.2}",
+                "[DSV41-TIMING] phase={} miss={} rows={}..{} avg_rows={:.1} steps={} total={:.2}ms | engram={:.2} mhc={:.2} qkv={:.2} mqa={:.2} out={:.2} rshexp={:.2} moe={:.2} head={:.2}",
+                phase.label(),
+                if cold_miss { "cold" } else { "zero" },
+                b.rows_min,
+                b.rows_max,
+                avg_rows,
+                steps,
                 avg(total),
-                avg(window[STAGE_ENGRAM]),
-                avg(window[STAGE_MHC]),
-                avg(window[STAGE_QKV]),
-                avg(window[STAGE_MQA]),
-                avg(window[STAGE_OUT]),
-                avg(window[STAGE_RSHEXP]),
-                avg(window[STAGE_MOE]),
-                avg(window[STAGE_LM_HEAD]),
+                avg(b.totals[STAGE_ENGRAM]),
+                avg(b.totals[STAGE_MHC]),
+                avg(b.totals[STAGE_QKV]),
+                avg(b.totals[STAGE_MQA]),
+                avg(b.totals[STAGE_OUT]),
+                avg(b.totals[STAGE_RSHEXP]),
+                avg(b.totals[STAGE_MOE]),
+                avg(b.totals[STAGE_LM_HEAD]),
             );
-            *window = [0.0; PROFILE_STAGE_COUNT];
-            TIMING_WINDOW_STEPS.store(0, Ordering::Relaxed);
+            *b = TimingBucket::new();
         }
     }
 }
@@ -2377,19 +2464,47 @@ fn forward_inner(
     }
 
     // ---- Eager path (prefill, mixed, wide batches, profiling, fallback) ----
+    let timing_on = timing_enabled();
     core.embed()?;
-    let mut profiler = StageProfiler::new(timing_enabled(), stream_a);
+    let mut profiler = StageProfiler::new(timing_on, stream_a);
+    let phase = BatchPhase::from_batch(batch);
+    let mut moe_cold_miss = false;
     for entry in &schedule {
         if entry.layer >= max_layer {
             break;
         }
         let layer = entry.layer;
         core.layer_pre(layer, entry, Some(&mut profiler))?;
-        core.layer_moe(layer)?;
+        if timing_on {
+            // Snapshot staging stats around the MoE call to tag this forward as
+            // cold-miss (tier-1 staging path ran) or zero-miss (all-hot path).
+            let staging = weights.layers[layer].staging_ctx;
+            if !staging.is_null() {
+                let mut before = ffi::Dsv41StagingStats::default();
+                let ok_before =
+                    unsafe { ffi::dsv41_staging_stats_ex(staging, &mut before) } == 0;
+                core.layer_moe(layer)?;
+                let mut after = ffi::Dsv41StagingStats::default();
+                let ok_after = unsafe { ffi::dsv41_staging_stats_ex(staging, &mut after) } == 0;
+                if ok_before
+                    && ok_after
+                    && (after.hits != before.hits
+                        || after.copies != before.copies
+                        || after.evictions != before.evictions
+                        || after.waves != before.waves)
+                {
+                    moe_cold_miss = true;
+                }
+            } else {
+                core.layer_moe(layer)?;
+            }
+        } else {
+            core.layer_moe(layer)?;
+        }
         core.layer_post(Some(&mut profiler))?;
     }
     core.head(batch.sample_rows, Some(&mut profiler))?;
-    profiler.finish(rows);
+    profiler.finish(rows, phase, moe_cold_miss);
     Ok(skip_stats)
 }
 
@@ -2880,5 +2995,74 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn batch_phase_separates_decode_prefill_and_mixed() {
+        let decode_steps = vec![SessionStep {
+            session_id: 0,
+            tokens: vec![1],
+            pos0: 5,
+            prev: Some([0, 0, 0]),
+        }];
+        let decode = ForwardBatch {
+            slot_ids: &[0],
+            positions: &[5],
+            tokens: &[1],
+            engram_steps: &decode_steps,
+            engram_keep: None,
+            sample_rows: None,
+        };
+        assert_eq!(BatchPhase::from_batch(&decode), BatchPhase::Decode);
+
+        let prefill_steps = vec![SessionStep {
+            session_id: 0,
+            tokens: vec![1, 2, 3],
+            pos0: 5,
+            prev: Some([0, 0, 0]),
+        }];
+        let prefill = ForwardBatch {
+            slot_ids: &[0, 0, 0],
+            positions: &[5, 6, 7],
+            tokens: &[1, 2, 3],
+            engram_steps: &prefill_steps,
+            engram_keep: None,
+            sample_rows: None,
+        };
+        assert_eq!(BatchPhase::from_batch(&prefill), BatchPhase::Prefill);
+
+        let mixed_steps = vec![
+            SessionStep {
+                session_id: 0,
+                tokens: vec![1, 2],
+                pos0: 5,
+                prev: Some([0, 0, 0]),
+            },
+            SessionStep {
+                session_id: 1,
+                tokens: vec![3],
+                pos0: 9,
+                prev: Some([0, 0, 0]),
+            },
+        ];
+        let mixed = ForwardBatch {
+            slot_ids: &[0, 0, 1],
+            positions: &[5, 6, 9],
+            tokens: &[1, 2, 3],
+            engram_steps: &mixed_steps,
+            engram_keep: None,
+            sample_rows: None,
+        };
+        assert_eq!(BatchPhase::from_batch(&mixed), BatchPhase::Mixed);
+
+        // Every (phase, miss) pair maps to a distinct timing bucket.
+        let mut seen = std::collections::HashSet::new();
+        for phase in [BatchPhase::Decode, BatchPhase::Prefill, BatchPhase::Mixed] {
+            for cold in [false, true] {
+                let idx = phase.index() * PROFILE_MISS_CLASSES + usize::from(cold);
+                assert!(idx < PROFILE_BUCKET_COUNT);
+                assert!(seen.insert(idx));
+            }
+        }
     }
 }
