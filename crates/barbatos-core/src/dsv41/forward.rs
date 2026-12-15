@@ -752,6 +752,7 @@ fn mark_stage(prof: &mut Option<&mut StageProfiler<'_>>, stage: usize) {
 /// stream-ordered kernel launches with stable device pointers, so each piece
 /// can be captured into a CUDA Graph.
 struct ForwardCore<'a> {
+    tc_iq: bool,
     weights: &'a Dsv41Weights,
     scratch: &'a mut Dsv41Scratch,
     stream_a: &'a CudaStream,
@@ -1788,6 +1789,7 @@ impl<'a> ForwardCore<'a> {
                         n_ff as i32,
                         geom.swiglu_limit,
                         stream_a.raw(),
+                        i32::from(self.tc_iq),
                     )
                 },
             )?;
@@ -2346,7 +2348,16 @@ fn forward_inner(
     }
 
     let schedule = layer_schedule(geom);
+    static TC_IQ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *TC_IQ.get_or_init(|| {
+        std::env::var("BARBATOS_DSV41_TC_IQ_MOE").as_deref() == Ok("1")
+    });
     let mut core = ForwardCore {
+        tc_iq: enabled
+            && matches!(option_env!("BARBATOS_CUDA_ARCH"), Some("sm_120a"))
+            && matches!(rows, 128 | 256)
+            && !batch.engram_steps.is_empty()
+            && batch.engram_steps.iter().all(|step| step.tokens.len() > 1),
         weights,
         scratch,
         stream_a,

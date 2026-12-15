@@ -235,6 +235,7 @@ extern "C" {
         n_ff: i32,
         swiglu_limit: f32,
         stream: *mut c_void,
+        tc_iq: i32,
     ) -> i32;
 
     // ---- 6. Multi-session non-MoE ops (barbatos_dsv41_ops.h) ----

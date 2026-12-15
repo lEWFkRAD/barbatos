@@ -2263,6 +2263,92 @@ __device__ __noinline__ void gate_up_grouped_generic_loop(
     }
 }
 
+__device__ __forceinline__ int iq_tile_end(const Dsv41ExpertDesc& d, int start, int end) {
+    return d.tier == 0 && d.type_gate == 16 && d.type_up == 16 && d.ptr_gate && d.ptr_up
+        ? start + (end - start) / 8 * 8 : start;
+}
+
+__device__ __forceinline__ void iq_mma(int *c,int a,int b,int d,int e,int x,int y){
+ asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{0,0,0,0};":"=r"(c[0]),"=r"(c[1]),"=r"(c[2]),"=r"(c[3]):"r"(a),"r"(b),"r"(d),"r"(e),"r"(x),"r"(y));}
+
+template<int T>
+__global__ void __maxnreg__(80) iq_tc_gate_up(
+    const block_q8_1* __restrict__ xq,
+    const Dsv41ExpertDesc* __restrict__ descs,
+    const uint64_t* __restrict__ overrides,
+    const int32_t* __restrict__ unique_exp_ids,
+    const int32_t* __restrict__ group_offsets,
+    const int32_t* __restrict__ sorted_pairs,
+    const int32_t* __restrict__ n_unique_dev,
+    float* __restrict__ h_out,
+    int32_t n_embd,
+    int32_t n_ff,
+    int32_t k,
+    float swiglu_limit) {
+    const int u = blockIdx.y;
+    if (u >= n_unique_dev[0]) return;
+    const auto d = descs[unique_exp_ids[u]];
+    const int start = group_offsets[u];
+    const int end = iq_tile_end(d, start, group_offsets[u+1]);
+    if (start == end) return;
+    __shared__ int W[64][8], X[8][8], odd[64], pairs[8];
+    __shared__ float base[64], ds[8];
+    const int t = threadIdx.x, col = t % 4, g = (t % 32) / 4;
+    const int row = (t / 32) * 16 + g, j = blockIdx.x * 64;
+    const int nq = n_embd / 32;
+    const size_t stride = (n_embd / 256) * dsv41_type_block_bytes_dev(T);
+    for (int pos = start; pos < end; pos += 8) {
+        if (t < 8) pairs[t] = sorted_pairs[pos+t];
+        __syncthreads();
+        float gate[4] = {};
+#pragma unroll 1
+        for (int proj = 0; proj < 2; ++proj) {
+            const auto weights = (const uint8_t*)(proj ? d.ptr_up : d.ptr_gate);
+            float acc[4] = {};
+#pragma unroll 1
+            for (int q = 0; q < nq; ++q) {
+                if (t < 64) {
+                    const auto v = QTG<T>::decode(weights + (j+t)*stride, q/8, (q%8)*QTG<T>::step);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        W[t][2*i] = v.g0[i];
+                        W[t][2*i+1] = v.g1[i];
+                    }
+                    base[t] = v.dbase;
+                    odd[t] = v.ls;
+                } else {
+                    const int b = (t-64)/8;
+                    const auto& x = xq[(size_t)(pairs[b]/k)*nq + q];
+                    X[b][t%8] = get_int_b4(x.qs, t%8);
+                    if (t%8 == 0) ds[b] = __low2float(x.ds);
+                }
+                __syncthreads();
+                int dot[4];
+                iq_mma(dot, W[row][col], W[row+8][col], W[row][col+4], W[row+8][col+4],
+                       X[g][col], X[g][col+4]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int r = row + 8*(i/2);
+                    acc[i] += base[r] * ds[2*col+i%2] * (dot[i]*odd[r]/8);
+                }
+                __syncthreads();
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (!proj) gate[i] = acc[i];
+                else {
+                    const float gv = fminf(gate[i], swiglu_limit);
+                    const float uv = fminf(fmaxf(acc[i], -swiglu_limit), swiglu_limit);
+                    h_out[(size_t)pairs[2*col+i%2]*n_ff + j + row + 8*(i/2)] =
+                        gv / (1.0f + __expf(-gv)) * uv;
+                }
+            }
+        }
+        __syncthreads(); // protect pair indices before the next tile
+    }
+}
+
+template<bool Tail = false>
 __global__ void __launch_bounds__(128) dsv41_gate_up_swiglu_grouped_kernel(
     const block_q8_1* __restrict__ xq,
     const Dsv41ExpertDesc* __restrict__ descs,
@@ -2283,12 +2369,16 @@ __global__ void __launch_bounds__(128) dsv41_gate_up_swiglu_grouped_kernel(
     const int j = blockIdx.x * DSV41_GU_WARPS + warp;
     if (j >= n_ff) return;
 
-    const int p0 = group_offsets[u];
+    int p0 = group_offsets[u];
     const int p1 = group_offsets[u + 1];
     if (p0 >= p1) return;
 
     const int exp_id = unique_exp_ids[u];
     const Dsv41ExpertDesc d = descs[exp_id];
+    if constexpr (Tail) {
+        p0 = iq_tile_end(d, p0, p1);
+        if (p0 == p1) return;
+    }
     const uint64_t ovr_base = overrides ? overrides[exp_id] : 0ull;
     const Dsv41Offsets off = dsv41_offsets(d, n_embd, n_ff);
     const size_t g_row = (size_t)(n_embd >> 8) * (size_t)dsv41_type_block_bytes_dev(d.type_gate);
@@ -2575,10 +2665,21 @@ int launch_gate_up_grouped(const block_q8_1* xq, const Dsv41ExpertDesc* descs,
                            const int32_t* sorted_pairs, const int32_t* n_unique_dev,
                            float* h_out, int32_t n_embd, int32_t n_ff, int32_t k,
                            int32_t total_pairs, int32_t grid_y,
-                           float swiglu_limit, cudaStream_t st) {
+                           float swiglu_limit, cudaStream_t st, bool tc = false) {
     if (total_pairs <= 0 || grid_y <= 0) return 0;
     const unsigned gx = (unsigned)((n_ff + DSV41_GU_WARPS - 1) / DSV41_GU_WARPS);
-    dsv41_gate_up_swiglu_grouped_kernel<<<dim3(gx, (unsigned)grid_y), 128, 0, st>>>(
+    if (tc && !overrides) {
+        iq_tc_gate_up<16><<<dim3(n_ff / 64, grid_y), 128, 0, st>>>(
+        xq, descs, overrides, unique_exp_ids, group_offsets, sorted_pairs, n_unique_dev,
+        h_out, n_embd, n_ff, k, swiglu_limit);
+        int rc = (int)cudaGetLastError();
+        if (rc) return rc;
+        dsv41_gate_up_swiglu_grouped_kernel<true><<<dim3(gx, grid_y), 128, 0, st>>>(
+        xq, descs, overrides, unique_exp_ids, group_offsets, sorted_pairs, n_unique_dev,
+        h_out, n_embd, n_ff, k, swiglu_limit);
+        return (int)cudaGetLastError();
+    }
+    dsv41_gate_up_swiglu_grouped_kernel<false><<<dim3(gx, (unsigned)grid_y), 128, 0, st>>>(
         xq, descs, overrides, unique_exp_ids, group_offsets, sorted_pairs, n_unique_dev,
         h_out, n_embd, n_ff, k, swiglu_limit);
     return (int)cudaGetLastError();
@@ -3638,7 +3739,14 @@ int32_t dsv41_moe_forward_grouped(
     int32_t n_embd,
     int32_t n_ff,
     float swiglu_limit,
-    void* stream) {
+    void* stream, int tc_iq) {
+    if (tc_iq == 1) {
+        int device, major, minor;
+        if (cudaGetDevice(&device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
+            major != 12 || minor != 0) tc_iq = 0;
+    }
     if (!ws) return (int)cudaErrorInvalidValue;
     if (rows <= 0) return 0;
     if (!x_f32 || !descs_dev || !expert_ids_dev || !expert_weights_dev || !h_scratch ||
@@ -3674,7 +3782,9 @@ int32_t dsv41_moe_forward_grouped(
     rc = launch_gate_up_grouped((const block_q8_1*)xq_scratch, descs_dev, nullptr,
                                 ws->unique_exp_ids_dev, ws->group_offsets_dev,
                                 ws->sorted_pairs_dev, ws->n_unique_dev, h_scratch,
-                                n_embd, n_ff, k, np, grid_y, swiglu_limit, st);
+                                n_embd, n_ff, k, np, grid_y, swiglu_limit, st,
+                                tc_iq == 1 && (rows == 128 || rows == 256) && k == 6 &&
+                                ws->n_expert == 384 && n_embd == 5120 && n_ff == 2304);
     if (rc) return rc;
 
     rc = launch_quantize(h_scratch, nullptr, np, n_ff, (block_q8_1*)hq_scratch, st);
