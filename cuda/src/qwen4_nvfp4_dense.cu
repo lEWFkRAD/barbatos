@@ -14,28 +14,30 @@
 // Weight bytes per element: 36/64 = 0.5625 B/param vs Q8_0 SoA 34/32 = 1.0625 B/param
 // => 9/17 = 0.529x weight bytes (~-1.2 GB off every Qwen4 decode step).
 //
-// Two GEMM paths (both consume FP32 activations x_f32 and need caller scratch):
-//   * rows 1..=16  : on-GPU quantization of x_f32 -> 36-byte GGML block_q8_1 rows
-//                    (fp16 block scale; exact dsv41 math) followed by warp-parallel
-//                    coalesced NVFP4 x Q8_1 dp4a dot-product kernels adapted from
-//                    dsv41_nvfp4_dense.cu (aligned uint4 weight loads for rows<=3,
-//                    K-tiled shared activation staging with NT token reuse for 4..16).
-//   * rows >= 17   : online split-half NVFP4 activation quantization (same 36-byte
-//                    layout as the weights, zero weight bit-shuffling) + native
-//                    Blackwell OMMA.SF.16864
-//                    (mma.sync.aligned.m16n8k64...mxf4nvf4.block_scale.scale_vec::4X)
-//                    Tensor Core GEMM with cp.async double-buffered shared staging.
+// Two GEMM paths (FP32 and pre-quantized 48-byte SmemQ8_1 inputs):
+//   * rows 1..=3   : single-launch direct vectorized NVFP4 GEMV (zero quant launch!):
+//                    FP32 input uses SM 12.0 hardware cvt.rn.f16x2.e2m1x2 + FP32 FMA with
+//                    aligned 128-bit weight loads; SmemQ8_1 input consumes 48-byte
+//                    Barbatos SmemQ8_1 blocks directly via coalesced uint4 + dp4a.
+//   * rows 4..=64  : online vectorized split-half NVFP4 activation quantizer + Weight-in-A
+//                    (M=16 weight rows x N=8*NT_SUB tokens) 4-warp Split-K native Blackwell
+//                    OMMA.SF.16864 Tensor Core GEMM with 100% coalesced 128-bit cp.async.cg
+//                    double-buffered SMEM weight streaming (exact 9 L2 sectors per 288B slice).
+//   * rows >= 65   : large-batch OMMA.SF.16864 Tensor Core GEMM (MW=1..2, M_TILE=128..256).
 //                    Compiled for __CUDA_ARCH__ < 1200 with a compile-clean software
 //                    emulation fallback so the module builds on every arch.
 //
-// Scratch requirement for barbatos_qwen4_nvfp4_dense_gemm_f32:
-//   rows <= 16 : rows * (in_dim/32) * 36 bytes  (Q8_1 activation blocks)
-//   rows >= 17 : align256(rows*4) + rows * (in_dim/64) * 36 bytes
+// Scratch requirement for barbatos_qwen4_nvfp4_dense_gemm_f32 / _q8_1_f32:
+//   rows <= 3  : 0 bytes (scratch_bytes returns >= 256 for backward compatibility)
+//   rows >= 4  : align256(rows*4) + rows * (in_dim/64) * 36 bytes
 //                (row global scales + split-half NVFP4 activation blocks)
-//   Use BARBATOS_QWEN4_NVFP4_DENSE_SCRATCH_BYTES(rows, in_dim) for a safe upper bound.
+//   Use barbatos_qwen4_nvfp4_dense_scratch_bytes(rows, in_dim) for a safe upper bound.
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#include <cuda_fp4.h>
+#endif
 
 #include <cmath>
 #include <cstdint>
@@ -56,11 +58,20 @@ constexpr int kTileWarps = kTileThreads / 32;
 
 // ---- Decode path (rows 1..=16): NVFP4 x Q8_1 dp4a, adapted from dsv41 ------------
 
-struct Q81 {
-    __half2 ds;
-    int8_t qs[kQ81BlockElems];
+// Compact 36-byte Q8_1 block with exact FP32 scale (used for rows <= 3 FP32 input staging).
+struct CompactQ81_36 {
+    float d;
+    int32_t qs[8];
 };
-static_assert(sizeof(Q81) == kQ81BlockBytes, "Q81 size");
+static_assert(sizeof(CompactQ81_36) == kQ81BlockBytes, "CompactQ81_36 size");
+
+// Production Barbatos 48-byte SmemQ8_1 block layout (shared by QSA, GDN, HC, quantize_q8_1).
+struct __align__(16) BarbatosSmemQ8_1 {
+    int32_t qs[8];
+    float d;
+    float _pad[3];
+};
+static_assert(sizeof(BarbatosSmemQ8_1) == 48, "BarbatosSmemQ8_1 size");
 
 // Exact positive E4M3 (UE4M3) decode for codes 0..126. Code 0x7F is NaN and never emitted.
 __host__ __device__ __forceinline__ float nv_ue4m3_f32(uint8_t code) {
@@ -75,6 +86,25 @@ __host__ __device__ __forceinline__ float nv_ue4m3_f32(uint8_t code) {
     std::memcpy(&v, &bits, sizeof(v));
     return v;
 #endif
+}
+
+__device__ __forceinline__ __half2 mxf4_fp4x2_to_half2(uint8_t byte) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t) byte, __NV_E2M1);
+    return *reinterpret_cast<const __half2*>(&hr);
+#else
+    static constexpr float kMag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const uint32_t lo = byte & 0xFu;
+    const uint32_t hi = (byte >> 4) & 0xFu;
+    const float fl = (lo & 8u) ? -kMag[lo & 7u] : kMag[lo & 7u];
+    const float fh = (hi & 8u) ? -kMag[hi & 7u] : kMag[hi & 7u];
+    return __floats2half2_rn(fl, fh);
+#endif
+}
+
+__device__ __forceinline__ void mxf4_cp_async_cg_16(void* smem_ptr, const void* gmem_ptr) {
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr));
 }
 
 // E2M1 magnitudes doubled as signed int8 (the per-subblock scale supplies the
@@ -102,57 +132,6 @@ struct Stage {
     int32_t v[NT][4][4][NB];
     float d[NT][2][NB];   // per 32-value Q8_1 block: [token][half][block]
 };
-
-// Stages Q8_1 blocks of `rows` tokens starting at token `r0`, NVFP4 blocks
-// [kt, kt + nb_tile) (all <= NB) into shared memory in NVFP4 nibble order.
-template <int NT, int NB>
-__device__ __forceinline__ void stage_q81(
-    const Q81* __restrict__ x,
-    int rows,
-    int r0,
-    int nb32,
-    int kt,
-    int nb_tile,
-    Stage<NT, NB>& st,
-    int tid
-) {
-    const int total = NT * nb_tile * 2;
-#pragma unroll 1
-    for (int idx = tid; idx < total; idx += kThreads) {
-        const int t = idx / (nb_tile * 2);
-        const int j = idx - t * (nb_tile * 2);
-        const int lb = j >> 1;
-        const int half = j & 1;
-        const int r = r0 + t;
-        const int s0 = half * 2;
-        if (r >= rows) {
-            st.v[t][s0][0][lb] = 0;
-            st.v[t][s0][1][lb] = 0;
-            st.v[t][s0][2][lb] = 0;
-            st.v[t][s0][3][lb] = 0;
-            st.v[t][s0 + 1][0][lb] = 0;
-            st.v[t][s0 + 1][1][lb] = 0;
-            st.v[t][s0 + 1][2][lb] = 0;
-            st.v[t][s0 + 1][3][lb] = 0;
-            st.d[t][half][lb] = 0.f;
-            continue;
-        }
-        const int* p = reinterpret_cast<const int*>(
-            x + (size_t) r * nb32 + (size_t) (kt + lb) * 2 + half);
-        const uint32_t dsw = (uint32_t) __ldg(p + 0);
-        const int a0 = __ldg(p + 1), a1 = __ldg(p + 2), a2 = __ldg(p + 3), a3 = __ldg(p + 4);
-        const int b0 = __ldg(p + 5), b1 = __ldg(p + 6), b2 = __ldg(p + 7), b3 = __ldg(p + 8);
-        st.v[t][s0][0][lb] = (int32_t) __byte_perm((unsigned) a0, (unsigned) a2, 0x5140u);
-        st.v[t][s0][1][lb] = (int32_t) __byte_perm((unsigned) a0, (unsigned) a2, 0x7362u);
-        st.v[t][s0][2][lb] = (int32_t) __byte_perm((unsigned) a1, (unsigned) a3, 0x5140u);
-        st.v[t][s0][3][lb] = (int32_t) __byte_perm((unsigned) a1, (unsigned) a3, 0x7362u);
-        st.v[t][s0 + 1][0][lb] = (int32_t) __byte_perm((unsigned) b0, (unsigned) b2, 0x5140u);
-        st.v[t][s0 + 1][1][lb] = (int32_t) __byte_perm((unsigned) b0, (unsigned) b2, 0x7362u);
-        st.v[t][s0 + 1][2][lb] = (int32_t) __byte_perm((unsigned) b1, (unsigned) b3, 0x5140u);
-        st.v[t][s0 + 1][3][lb] = (int32_t) __byte_perm((unsigned) b1, (unsigned) b3, 0x7362u);
-        st.d[t][half][lb] = __half2float(__ushort_as_half((uint16_t) (dsw & 0xffffu)));
-    }
-}
 
 // One 16-value NVFP4 subblock dotted against the staged activation for all NT tokens.
 template <int NT, int NB>
@@ -207,38 +186,165 @@ __device__ __forceinline__ void accum_block(
                       0.5f * nv_ue4m3_f32((uint8_t) (w0 >> 24)) * gs, acc);
 }
 
-// ---- Solo / low-batch (rows <= 3, nb divisible by 4, nb <= 128) ------------------
-template <int NT>
-__global__ void __launch_bounds__(kThreads, 4) k_qw4_nvfp4_gemm_solo_vec(
+__device__ __forceinline__ float warp_max_f32(float v) {
+#pragma unroll
+    for (int m = 16; m; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
+    return v;
+}
+
+// ---- Fast 1-pass FP32 -> CompactQ81_36 quantizer (rows = 1..3) -----------------
+__global__ void __launch_bounds__(kThreads) k_qw4_quantize_f32_to_c36(
+    const float* __restrict__ src,
+    CompactQ81_36* __restrict__ dst,
+    int rows,
+    int dim
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nb32 = dim >> 5;
+    const long long gb = (long long) blockIdx.x * kWarps + warp;
+    const long long total = (long long) rows * nb32;
+    if (gb >= total) return;
+    const long long row = gb / nb32;
+    const int blk = (int) (gb % nb32);
+    const float xi = __ldg(src + (size_t) row * dim + (size_t) blk * 32 + lane);
+    const float amax = warp_max_f32(fabsf(xi));
+    const float d = amax * (1.0f / 127.0f);
+    const float inv_d = (amax > 0.0f) ? (127.0f * __frcp_rn(amax)) : 0.0f;
+    const int32_t q = max(-127, min(127, __float2int_rn(xi * inv_d))) & 0xFF;
+    const int32_t q1 = __shfl_down_sync(0xffffffffu, q, 1);
+    const int32_t q2 = __shfl_down_sync(0xffffffffu, q, 2);
+    const int32_t q3 = __shfl_down_sync(0xffffffffu, q, 3);
+    CompactQ81_36* out = dst + (size_t) row * nb32 + blk;
+    if ((lane & 3) == 0) {
+        out->qs[lane >> 2] = q | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    }
+    if (lane == 0) out->d = d;
+}
+
+template <int NT, int NB, int THREADS>
+__device__ __forceinline__ void stage_c36(
+    const CompactQ81_36* __restrict__ x,
+    int rows,
+    int nb32,
+    int kt,
+    int nb_tile,
+    Stage<NT, NB>& st,
+    int tid
+) {
+    const int total = NT * nb_tile * 2;
+#pragma unroll 1
+    for (int idx = tid; idx < total; idx += THREADS) {
+        const int t = idx / (nb_tile * 2);
+        const int j = idx - t * (nb_tile * 2);
+        const int lb = j >> 1;
+        const int half = j & 1;
+        const int s0 = half * 2;
+        if (t >= rows) {
+            st.v[t][s0][0][lb] = 0; st.v[t][s0][1][lb] = 0;
+            st.v[t][s0][2][lb] = 0; st.v[t][s0][3][lb] = 0;
+            st.v[t][s0 + 1][0][lb] = 0; st.v[t][s0 + 1][1][lb] = 0;
+            st.v[t][s0 + 1][2][lb] = 0; st.v[t][s0 + 1][3][lb] = 0;
+            st.d[t][half][lb] = 0.0f;
+            continue;
+        }
+        const CompactQ81_36* xb = x + (size_t) t * nb32 + (size_t) (kt + lb) * 2 + half;
+        const float dx = __ldg(&xb->d);
+        const int a0 = __ldg(&xb->qs[0]), a1 = __ldg(&xb->qs[1]);
+        const int a2 = __ldg(&xb->qs[2]), a3 = __ldg(&xb->qs[3]);
+        const int b0 = __ldg(&xb->qs[4]), b1 = __ldg(&xb->qs[5]);
+        const int b2 = __ldg(&xb->qs[6]), b3 = __ldg(&xb->qs[7]);
+        st.v[t][s0][0][lb] = (int32_t) __byte_perm((unsigned) a0, (unsigned) a2, 0x5140u);
+        st.v[t][s0][1][lb] = (int32_t) __byte_perm((unsigned) a0, (unsigned) a2, 0x7362u);
+        st.v[t][s0][2][lb] = (int32_t) __byte_perm((unsigned) a1, (unsigned) a3, 0x5140u);
+        st.v[t][s0][3][lb] = (int32_t) __byte_perm((unsigned) a1, (unsigned) a3, 0x7362u);
+        st.v[t][s0 + 1][0][lb] = (int32_t) __byte_perm((unsigned) b0, (unsigned) b2, 0x5140u);
+        st.v[t][s0 + 1][1][lb] = (int32_t) __byte_perm((unsigned) b0, (unsigned) b2, 0x7362u);
+        st.v[t][s0 + 1][2][lb] = (int32_t) __byte_perm((unsigned) b1, (unsigned) b3, 0x5140u);
+        st.v[t][s0 + 1][3][lb] = (int32_t) __byte_perm((unsigned) b1, (unsigned) b3, 0x7362u);
+        st.d[t][half][lb] = dx;
+    }
+}
+
+template <int NT, int NB, int THREADS>
+__device__ __forceinline__ void stage_smemq81_t(
+    const BarbatosSmemQ8_1* __restrict__ x,
+    int rows,
+    int nb32,
+    int kt,
+    int nb_tile,
+    Stage<NT, NB>& st,
+    int tid
+) {
+    const int total = NT * nb_tile * 2;
+#pragma unroll 1
+    for (int idx = tid; idx < total; idx += THREADS) {
+        const int t = idx / (nb_tile * 2);
+        const int j = idx - t * (nb_tile * 2);
+        const int lb = j >> 1;
+        const int half = j & 1;
+        const int s0 = half * 2;
+        if (t >= rows) {
+            st.v[t][s0][0][lb] = 0; st.v[t][s0][1][lb] = 0;
+            st.v[t][s0][2][lb] = 0; st.v[t][s0][3][lb] = 0;
+            st.v[t][s0 + 1][0][lb] = 0; st.v[t][s0 + 1][1][lb] = 0;
+            st.v[t][s0 + 1][2][lb] = 0; st.v[t][s0 + 1][3][lb] = 0;
+            st.d[t][half][lb] = 0.0f;
+            continue;
+        }
+        const BarbatosSmemQ8_1* xb = x + (size_t) t * nb32 + (size_t) (kt + lb) * 2 + half;
+        const int4 qa = __ldg(reinterpret_cast<const int4*>(&xb->qs[0]));
+        const int4 qb = __ldg(reinterpret_cast<const int4*>(&xb->qs[4]));
+        const float dx = __ldg(&xb->d);
+        st.v[t][s0][0][lb] = (int32_t) __byte_perm((unsigned) qa.x, (unsigned) qa.z, 0x5140u);
+        st.v[t][s0][1][lb] = (int32_t) __byte_perm((unsigned) qa.x, (unsigned) qa.z, 0x7362u);
+        st.v[t][s0][2][lb] = (int32_t) __byte_perm((unsigned) qa.y, (unsigned) qa.w, 0x5140u);
+        st.v[t][s0][3][lb] = (int32_t) __byte_perm((unsigned) qa.y, (unsigned) qa.w, 0x7362u);
+        st.v[t][s0 + 1][0][lb] = (int32_t) __byte_perm((unsigned) qb.x, (unsigned) qb.z, 0x5140u);
+        st.v[t][s0 + 1][1][lb] = (int32_t) __byte_perm((unsigned) qb.x, (unsigned) qb.z, 0x7362u);
+        st.v[t][s0 + 1][2][lb] = (int32_t) __byte_perm((unsigned) qb.y, (unsigned) qb.w, 0x5140u);
+        st.v[t][s0 + 1][3][lb] = (int32_t) __byte_perm((unsigned) qb.y, (unsigned) qb.w, 0x7362u);
+        st.d[t][half][lb] = dx;
+    }
+}
+
+// 4-warp (128-thread, 6-CTA/SM) solo GEMV with aligned uint4 weight loads + 0-way SMEM conflicts.
+template <int NT, int NB_MAX, bool IS_SMEM_Q8>
+__global__ void __launch_bounds__(128, NB_MAX <= 64 ? 6 : 4) k_qw4_nvfp4_gemv_solo(
     const uint8_t* __restrict__ w,
     float gs,
-    const Q81* __restrict__ x,
+    const void* __restrict__ x_ptr,
     float* __restrict__ out,
     int rows,
     int out_dim,
     int in_dim
 ) {
-    __shared__ Stage<NT, kMaxSoloBlocks> st;
+    __shared__ Stage<NT, NB_MAX> st;
     const int nb = in_dim / kNvfp4BlockElems;
     const int nb32 = in_dim / kQ81BlockElems;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int o = blockIdx.x * kWarps + warp;
+    const int o = blockIdx.x * 4 + warp;
     const bool active = o < out_dim;
 
-    stage_q81<NT, kMaxSoloBlocks>(x, rows, 0, nb32, 0, nb, st, tid);
+    if constexpr (IS_SMEM_Q8) {
+        stage_smemq81_t<NT, NB_MAX, 128>(
+            static_cast<const BarbatosSmemQ8_1*>(x_ptr), rows, nb32, 0, nb, st, tid);
+    } else {
+        stage_c36<NT, NB_MAX, 128>(
+            static_cast<const CompactQ81_36*>(x_ptr), rows, nb32, 0, nb, st, tid);
+    }
     __syncthreads();
 
     float acc[NT];
 #pragma unroll
-    for (int t = 0; t < NT; ++t) acc[t] = 0.f;
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
 
     if (active) {
         const uint8_t* row = w + (size_t) o * (size_t) nb * kNvfp4BlockBytes;
 #pragma unroll 1
         for (int b = lane; b < nb; b += 32) {
-            // Every 16-byte tab is aligned (row_bytes is a multiple of 16 when nb % 4 == 0).
             const int sh = b & 3;
             const uint4* p = reinterpret_cast<const uint4*>(
                 row + (size_t) b * kNvfp4BlockBytes - (size_t) sh * 4);
@@ -255,7 +361,7 @@ __global__ void __launch_bounds__(kThreads, 4) k_qw4_nvfp4_gemm_solo_vec(
             const uint32_t w6 = sh == 0 ? b2 : (sh == 1 ? b3 : (sh == 2 ? d0 : d1));
             const uint32_t w7 = sh == 0 ? b3 : (sh == 1 ? d0 : (sh == 2 ? d1 : d2));
             const uint32_t w8 = sh == 0 ? d0 : (sh == 1 ? d1 : (sh == 2 ? d2 : d3));
-            accum_block<NT, kMaxSoloBlocks>(st, b, gs, w0, w1, w2, w3, w4, w5, w6, w7, w8, acc);
+            accum_block<NT, NB_MAX>(st, b, gs, w0, w1, w2, w3, w4, w5, w6, w7, w8, acc);
         }
     }
 #pragma unroll
@@ -265,12 +371,12 @@ __global__ void __launch_bounds__(kThreads, 4) k_qw4_nvfp4_gemm_solo_vec(
     }
 }
 
-// ---- Tiled decode GEMM (rows 4..16, and generic fallback) ------------------------
-template <int NT>
-__global__ void __launch_bounds__(kThreads, 4) k_qw4_nvfp4_gemm_tile(
+// Generic K-tiled fallback for rows <= 3 when (nb & 3) != 0 (e.g., in_dim = 64, 128, 192).
+template <int NT, bool IS_SMEM_Q8>
+__global__ void __launch_bounds__(128, 6) k_qw4_nvfp4_gemv_tiled(
     const uint8_t* __restrict__ w,
     float gs,
-    const Q81* __restrict__ x,
+    const void* __restrict__ x_ptr,
     float* __restrict__ out,
     int rows,
     int out_dim,
@@ -282,18 +388,23 @@ __global__ void __launch_bounds__(kThreads, 4) k_qw4_nvfp4_gemm_tile(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int o = blockIdx.x * kWarps + warp;
-    const int r0 = blockIdx.y * NT;
+    const int o = blockIdx.x * 4 + warp;
     const bool active = o < out_dim;
 
     float acc[NT];
 #pragma unroll
-    for (int t = 0; t < NT; ++t) acc[t] = 0.f;
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
 
-    const uint8_t* row = active ? w + (size_t) o * (size_t) nb * kNvfp4BlockBytes : nullptr;
+    const uint8_t* row = active ? (w + (size_t) o * (size_t) nb * kNvfp4BlockBytes) : nullptr;
     for (int kt = 0; kt < nb; kt += kTileBlocks) {
         const int nb_tile = min(kTileBlocks, nb - kt);
-        stage_q81<NT, kTileBlocks>(x, rows, r0, nb32, kt, nb_tile, st, tid);
+        if constexpr (IS_SMEM_Q8) {
+            stage_smemq81_t<NT, kTileBlocks, 128>(
+                static_cast<const BarbatosSmemQ8_1*>(x_ptr), rows, nb32, kt, nb_tile, st, tid);
+        } else {
+            stage_c36<NT, kTileBlocks, 128>(
+                static_cast<const CompactQ81_36*>(x_ptr), rows, nb32, kt, nb_tile, st, tid);
+        }
         __syncthreads();
         if (active && lane < nb_tile) {
             const uint32_t* p = reinterpret_cast<const uint32_t*>(
@@ -302,54 +413,12 @@ __global__ void __launch_bounds__(kThreads, 4) k_qw4_nvfp4_gemm_tile(
                 __ldg(p + 0), __ldg(p + 1), __ldg(p + 2), __ldg(p + 3), __ldg(p + 4),
                 __ldg(p + 5), __ldg(p + 6), __ldg(p + 7), __ldg(p + 8), acc);
         }
-        __syncthreads();
+        if (kt + kTileBlocks < nb) __syncthreads();
     }
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
         const float s = warp_sum(acc[t]);
-        if (lane == 0 && active && r0 + t < rows) out[(size_t) (r0 + t) * out_dim + o] = s;
-    }
-}
-
-// ---- Quantize FP32 activations to 36-byte GGML block_q8_1 (decode path) ----------
-__device__ __forceinline__ float q8_1_finite(float v) {
-    return fabsf(v) > 65504.0f ? copysignf(65504.0f, v) : v;
-}
-
-__device__ __forceinline__ int8_t q8_1_quant(float xi, float d, float amax) {
-    if (amax == 0.0f) return 0;
-    const float q = roundf(xi / d);
-    return (int8_t) (q > 127.0f ? 127.0f : (q < -127.0f ? -127.0f : q));
-}
-
-__global__ void __launch_bounds__(kThreads) k_qw4_quantize_q8_1_36b(
-    const float* __restrict__ src,
-    Q81* __restrict__ dst,
-    int rows,
-    int dim
-) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int nb = dim >> 5;
-    const long long gb = (long long) blockIdx.x * kWarps + warp;
-    const long long total = (long long) rows * nb;
-    if (gb >= total) return;
-    const long long row = gb / nb;
-    const int blk = (int) (gb % nb);
-    const float xi = src[(size_t) row * dim + blk * 32 + lane];
-    float amax = fabsf(xi);
-    float sum = xi;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    }
-    const float d = q8_1_finite(amax / 127.0f);
-    const int8_t q = q8_1_quant(xi, d, amax);
-    Q81* out = dst + (size_t) row * nb + blk;
-    out->qs[lane] = q;
-    if (lane == 0) {
-        out->ds = make_half2(__float2half(q8_1_finite(d)), __float2half(q8_1_finite(sum)));
+        if (lane == 0 && active && t < rows) out[(size_t) t * out_dim + o] = s;
     }
 }
 
@@ -543,8 +612,64 @@ __device__ __forceinline__ void mxf4_cp_async_wait_1() {
     asm volatile("cp.async.wait_group 1;\n" ::: "memory");
 }
 
+// Register-resident 3-candidate MSE-optimal UE4M3 scale + E2M1 sub-block quantizer.
+// Tests {c0, c0-1, c0-2} in registers using hardware cvt.rn.f16x2.e2m1x2 to minimize L2
+// activation quantization error on both Gaussian and Uniform distributions.
+__device__ __forceinline__ void mxf4_quant_sub16_opt(
+    const float (&v)[16],
+    float smax,
+    float row_scale,
+    float inv_row6,
+    uint8_t& out_sbyte,
+    uint64_t& out_packed
+) {
+    if (!(smax > 0.0f)) {
+        out_sbyte = 0;
+        out_packed = 0;
+        return;
+    }
+    float s_raw = smax * inv_row6;
+    if (s_raw > 448.0f) s_raw = 448.0f;
+    const int c0 = (int) (mxf4_cvt_e4m3x2(s_raw, 0.0f) & 0xFFu);
+    int best_c = c0;
+    float best_err = 1e38f;
+    uint64_t best_packed = 0;
+#pragma unroll
+    for (int d = 0; d < 3; ++d) {
+        const int c = c0 - d;
+        if (c <= 0) break;
+        const float sd = row_scale * mxf4_e4m3_byte_to_f32((uint32_t) c);
+        if (!(sd > 0.0f)) continue;
+        const float inv = __frcp_rn(sd);
+        float err = 0.0f;
+        uint64_t packed = 0;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const uint16_t pair = mxf4_cvt_e2m1x2(v[b] * inv, v[b + 8] * inv);
+            const uint8_t pb = (uint8_t) (pair & 0xFFu);
+            packed |= ((uint64_t) pb) << (b * 8);
+            const float2 f = __half22float2(mxf4_fp4x2_to_half2(pb));
+            const float e0 = fmaf(f.x, sd, -v[b]);
+            const float e1 = fmaf(f.y, sd, -v[b + 8]);
+            err = fmaf(e0, e0, fmaf(e1, e1, err));
+        }
+        if (err < best_err) {
+            best_err = err;
+            best_c = c;
+            best_packed = packed;
+        }
+    }
+    if (best_err < 1e37f) {
+        out_sbyte = (uint8_t) best_c;
+        out_packed = best_packed;
+    } else {
+        out_sbyte = 0;
+        out_packed = 0;
+    }
+}
+
 // ---- Split-half NVFP4 activation quantizer: [rows, dim] F32 -> [rows, dim/64] 36B
-//      blocks + per-row FP32 global scale (identical layout to the weights) --------
+//      blocks + per-row FP32 global scale (vectorized float4 loads + 3-cand MSE opt) ----
 __global__ void __launch_bounds__(kTileThreads) k_qw4_quant_split_nvfp4(
     const float* __restrict__ src,
     uint8_t* __restrict__ dst_blocks,
@@ -560,10 +685,14 @@ __global__ void __launch_bounds__(kTileThreads) k_qw4_quant_split_nvfp4(
 
     __shared__ float s_wmax[kTileWarps];
     const float* __restrict__ row = src + (size_t) r * dim;
+    const float4* __restrict__ row4 = reinterpret_cast<const float4*>(row);
+    const int n4 = dim >> 2;
 
     float local_max = 0.0f;
-    for (int i = tid; i < dim; i += kTileThreads) {
-        local_max = fmaxf(local_max, fabsf(row[i]));
+    for (int i = tid; i < n4; i += kTileThreads) {
+        const float4 q = row4[i];
+        local_max = fmaxf(local_max,
+            fmaxf(fmaxf(fabsf(q.x), fabsf(q.y)), fmaxf(fabsf(q.z), fabsf(q.w))));
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -582,7 +711,8 @@ __global__ void __launch_bounds__(kTileThreads) k_qw4_quant_split_nvfp4(
     __syncthreads();
 
     const float row_max = s_wmax[0];
-    const float row_scale = (row_max > 1e-30f) ? (row_max / (6.0f * 448.0f)) : 1.0f;
+    const float row_scale = (row_max > 1e-30f) ? (row_max * (1.0f / (6.0f * 448.0f))) : 1.0f;
+    const float inv_row6 = __frcp_rn(row_scale * 6.0f);
     if (tid == 0) dst_scale[r] = row_scale;
 
     const int n_blocks = dim >> 6;
@@ -590,41 +720,238 @@ __global__ void __launch_bounds__(kTileThreads) k_qw4_quant_split_nvfp4(
     for (int sb = tid; sb < n_sub; sb += kTileThreads) {
         const int blk = sb >> 2;
         const int s = sb & 3;
-        const float* __restrict__ p = row + (size_t) blk * 64 + s * 16;
-
-        float v[16];
-        float smax = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            v[i] = p[i];
-            smax = fmaxf(smax, fabsf(v[i]));
-        }
+        const float4* __restrict__ p4 = reinterpret_cast<const float4*>(row + (size_t) blk * 64 + s * 16);
+        const float4 q0 = p4[0], q1 = p4[1], q2 = p4[2], q3 = p4[3];
+        const float v[16] = {
+            q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w,
+            q2.x, q2.y, q2.z, q2.w, q3.x, q3.y, q3.z, q3.w
+        };
+        float smax = fmaxf(
+            fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)), fmaxf(fabsf(q0.z), fabsf(q0.w))),
+            fmaxf(fmaxf(fabsf(q1.x), fabsf(q1.y)), fmaxf(fabsf(q1.z), fabsf(q1.w)))
+        );
+        smax = fmaxf(smax, fmaxf(
+            fmaxf(fmaxf(fabsf(q2.x), fabsf(q2.y)), fmaxf(fabsf(q2.z), fabsf(q2.w))),
+            fmaxf(fmaxf(fabsf(q3.x), fabsf(q3.y)), fmaxf(fabsf(q3.z), fabsf(q3.w)))
+        ));
 
         uint8_t sbyte = 0;
         uint64_t packed = 0;
-        if (smax > 0.0f) {
-            float s_raw = smax / (row_scale * 6.0f);
-            if (s_raw > 448.0f) s_raw = 448.0f;
-            sbyte = (uint8_t) (mxf4_cvt_e4m3x2(s_raw, 0.0f) & 0xFFu);
-            // Re-decode the rounded e4m3 scale so values quantize against the exact stored scale.
-            const float s_dec = mxf4_e4m3_byte_to_f32(sbyte);
-            if (s_dec > 0.0f) {
-                const float inv = 1.0f / (row_scale * s_dec);
-#pragma unroll
-                for (int b = 0; b < 8; ++b) {
-                    const uint16_t pair = mxf4_cvt_e2m1x2(v[b] * inv, v[b + 8] * inv);
-                    packed |= ((uint64_t) (pair & 0xFFu)) << (b * 8);
-                }
-            } else {
-                sbyte = 0;
-                packed = 0;
-            }
-        }
+        mxf4_quant_sub16_opt(v, smax, row_scale, inv_row6, sbyte, packed);
 
         uint8_t* ob = dst_blocks + ((size_t) r * n_blocks + blk) * 36;
         ob[s] = sbyte;
         *reinterpret_cast<uint32_t*>(ob + 4 + s * 8) = (uint32_t) (packed & 0xFFFFFFFFu);
         *reinterpret_cast<uint32_t*>(ob + 8 + s * 8) = (uint32_t) (packed >> 32);
+    }
+}
+
+// ---- SmemQ8_1 (48B) -> split-half NVFP4 activation quantizer --------------------
+__global__ void __launch_bounds__(kTileThreads) k_qw4_quant_smemq81_to_split_nvfp4(
+    const BarbatosSmemQ8_1* __restrict__ src,
+    uint8_t* __restrict__ dst_blocks,
+    float* __restrict__ dst_scale,
+    int32_t rows,
+    int32_t dim
+) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float s_wmax[kTileWarps];
+    const int nb32 = dim >> 5;
+    const BarbatosSmemQ8_1* __restrict__ row_q = src + (size_t) r * nb32;
+
+    // Each SmemQ8_1 block has d = amax / 127.0f, so max(|v|) <= 127.0f * d.
+    float local_max = 0.0f;
+    for (int b32 = tid; b32 < nb32; b32 += kTileThreads) {
+        local_max = fmaxf(local_max, fabsf(row_q[b32].d) * 127.0f);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+    }
+    if (lane == 0) s_wmax[warp] = local_max;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < kTileWarps) ? s_wmax[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+        }
+        if (lane == 0) s_wmax[0] = v;
+    }
+    __syncthreads();
+
+    const float row_max = s_wmax[0];
+    const float row_scale = (row_max > 1e-30f) ? (row_max * (1.0f / (6.0f * 448.0f))) : 1.0f;
+    const float inv_row6 = __frcp_rn(row_scale * 6.0f);
+    if (tid == 0) dst_scale[r] = row_scale;
+
+    const int n_blocks = dim >> 6;
+    const int n_sub = dim >> 4;
+    for (int sb = tid; sb < n_sub; sb += kTileThreads) {
+        const int blk = sb >> 2;
+        const int s = sb & 3;
+        const int b32 = blk * 2 + (s >> 1);
+        const int half16 = s & 1;
+        const BarbatosSmemQ8_1* xb = row_q + b32;
+        const float d = __ldg(&xb->d);
+        const int4 q4 = __ldg(reinterpret_cast<const int4*>(&xb->qs[half16 * 4]));
+        const uint32_t words[4] = {
+            (uint32_t) q4.x, (uint32_t) q4.y, (uint32_t) q4.z, (uint32_t) q4.w
+        };
+        float v[16];
+        float smax = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t ww = words[w];
+            const float v0 = (float) (int8_t) (ww & 0xFFu) * d;
+            const float v1 = (float) (int8_t) ((ww >> 8) & 0xFFu) * d;
+            const float v2 = (float) (int8_t) ((ww >> 16) & 0xFFu) * d;
+            const float v3 = (float) (int8_t) (ww >> 24) * d;
+            v[w * 4 + 0] = v0; v[w * 4 + 1] = v1; v[w * 4 + 2] = v2; v[w * 4 + 3] = v3;
+            smax = fmaxf(smax, fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
+        }
+
+        uint8_t sbyte = 0;
+        uint64_t packed = 0;
+        mxf4_quant_sub16_opt(v, smax, row_scale, inv_row6, sbyte, packed);
+
+        uint8_t* ob = dst_blocks + ((size_t) r * n_blocks + blk) * 36;
+        ob[s] = sbyte;
+        *reinterpret_cast<uint32_t*>(ob + 4 + s * 8) = (uint32_t) (packed & 0xFFFFFFFFu);
+        *reinterpret_cast<uint32_t*>(ob + 8 + s * 8) = (uint32_t) (packed >> 32);
+    }
+}
+
+// ---- Weight-in-A, Coalesced 128-bit 8-Warp Split-K OMMA.SF.16864 GEMM (rows = 4..64) ---
+// Each CTA owns M = 16 weight rows x N = NT_SUB * 8 tokens, split across 8 warps in K
+// (1 NVFP4 block per warp per 512-elem slice -> 2x warp occupancy on out_dim=2048,
+// 1.125 cp.async.cg.16 loads/thread, half the weight registers, zero dummy warps!).
+template <int NT_SUB>
+__global__ void __launch_bounds__(256, NT_SUB <= 4 ? 4 : 2) k_qw4_nvfp4_gemm_omma_wt(
+    const uint8_t* __restrict__ a_nvfp4,
+    const float* __restrict__ a_scale,
+    const uint8_t* __restrict__ b_nvfp4,
+    float w_gscale,
+    float* __restrict__ out,
+    int rows,
+    int out_dim,
+    int in_dim
+) {
+    constexpr int SLICE_B = 288; // 8 NVFP4 blocks (512 elems) = 18 uint4
+    constexpr int K_WARPS = 8;
+    __shared__ union {
+        __align__(16) uint8_t s_w[2][16][SLICE_B];
+        float red[K_WARPS][NT_SUB][32][4];
+    } sm;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2;
+    const int t4 = lane & 3;
+
+    const int out_base = blockIdx.x * 16;
+    const int n_base = blockIdx.y * (NT_SUB * 8);
+    const int nb = in_dim >> 6;
+    const size_t row_b = (size_t) nb * 36;
+    const int n_iters = nb >> 3; // in_dim / 512
+
+    const int r0_ld = tid / 18, u0_ld = tid % 18;
+    const int r1_ld = (tid + 256) / 18, u1_ld = (tid + 256) % 18;
+    const int o0_ld = min(out_base + r0_ld, out_dim - 1);
+    const int o1_ld = min(out_base + r1_ld, out_dim - 1);
+    const uint8_t* src0 = b_nvfp4 + (size_t) o0_ld * row_b + (size_t) u0_ld * 16;
+    const uint8_t* src1 = (tid < 32) ? (b_nvfp4 + (size_t) o1_ld * row_b + (size_t) u1_ld * 16) : nullptr;
+
+    auto issue_w_slice = [&](int buf, int it) {
+        const size_t off = (size_t) it * SLICE_B;
+        uint4* dst = reinterpret_cast<uint4*>(&sm.s_w[buf][0][0]);
+        mxf4_cp_async_cg_16(dst + tid, src0 + off);
+        if (tid < 32) mxf4_cp_async_cg_16(dst + tid + 256, src1 + off);
+        mxf4_cp_async_commit();
+    };
+
+    issue_w_slice(0, 0);
+
+    float acc[NT_SUB][4];
+#pragma unroll
+    for (int ns = 0; ns < NT_SUB; ++ns) {
+        acc[ns][0] = acc[ns][1] = acc[ns][2] = acc[ns][3] = 0.0f;
+    }
+
+    const int w_off = warp * 36;
+#pragma unroll 1
+    for (int it = 0; it < n_iters; ++it) {
+        const int cur = it & 1;
+        const int nxt = cur ^ 1;
+        mxf4_cp_async_wait_0();
+        __syncthreads();
+        if (it + 1 < n_iters) {
+            issue_w_slice(nxt, it + 1);
+        }
+
+        // Load this warp's 1 weight K-block for rows (group, group+8) ONCE
+        // and reuse across all NT_SUB token tiles!
+        const uint8_t* w0 = &sm.s_w[cur][group][w_off];
+        const uint8_t* w8 = &sm.s_w[cur][group + 8][w_off];
+        const uint32_t a0 = *reinterpret_cast<const uint32_t*>(w0 + 4 + t4 * 4);
+        const uint32_t a1 = *reinterpret_cast<const uint32_t*>(w8 + 4 + t4 * 4);
+        const uint32_t a2 = *reinterpret_cast<const uint32_t*>(w0 + 20 + t4 * 4);
+        const uint32_t a3 = *reinterpret_cast<const uint32_t*>(w8 + 20 + t4 * 4);
+        const uint32_t sa = (t4 == 0) ? *reinterpret_cast<const uint32_t*>(w0)
+                          : ((t4 == 1) ? *reinterpret_cast<const uint32_t*>(w8) : 0u);
+
+        const size_t x_koff = (size_t) (it * 8 + warp) * 36;
+#pragma unroll
+        for (int ns = 0; ns < NT_SUB; ++ns) {
+            const int tok = n_base + ns * 8 + group;
+            uint32_t b0 = 0u, b1 = 0u, sb = 0u;
+            if (tok < rows) {
+                const uint8_t* xp = a_nvfp4 + (size_t) tok * row_b + x_koff;
+                b0 = __ldg(reinterpret_cast<const uint32_t*>(xp + 4 + t4 * 4));
+                b1 = __ldg(reinterpret_cast<const uint32_t*>(xp + 20 + t4 * 4));
+                sb = (t4 == 0) ? __ldg(reinterpret_cast<const uint32_t*>(xp)) : 0u;
+            }
+            mxf4_mma(acc[ns][0], acc[ns][1], acc[ns][2], acc[ns][3],
+                     a0, a1, a2, a3, b0, b1, sa, sb);
+        }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int ns = 0; ns < NT_SUB; ++ns) {
+#pragma unroll
+        for (int v = 0; v < 4; ++v) sm.red[warp][ns][lane][v] = acc[ns][v];
+    }
+    __syncthreads();
+
+    const int o0 = out_base + group;
+    const int o8 = o0 + 8;
+    if (warp < NT_SUB) {
+        const int ns = warp;
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int ww = 0; ww < K_WARPS; ++ww) {
+#pragma unroll
+            for (int v = 0; v < 4; ++v) s[v] += sm.red[ww][ns][lane][v];
+        }
+        const int tok0 = n_base + ns * 8 + t4 * 2;
+        const int tok1 = tok0 + 1;
+        if (tok0 < rows) {
+            const float sc0 = __ldg(&a_scale[tok0]) * w_gscale;
+            if (o0 < out_dim) out[(size_t) tok0 * out_dim + o0] = s[0] * sc0;
+            if (o8 < out_dim) out[(size_t) tok0 * out_dim + o8] = s[2] * sc0;
+        }
+        if (tok1 < rows) {
+            const float sc1 = __ldg(&a_scale[tok1]) * w_gscale;
+            if (o0 < out_dim) out[(size_t) tok1 * out_dim + o0] = s[1] * sc1;
+            if (o8 < out_dim) out[(size_t) tok1 * out_dim + o8] = s[3] * sc1;
+        }
     }
 }
 
@@ -769,15 +1096,17 @@ __global__ void __launch_bounds__(kTileThreads) k_qw4_nvfp4_gemm_omma(
 #pragma unroll
         for (int ns = 0; ns < 2; ++ns) {
             const int col = n_base + ns * 8 + t4 * 2;
-            if (col + 1 < out_dim) {
-                if (r0 < rows) {
-                    *reinterpret_cast<float2*>(out + (size_t) r0 * out_dim + col) =
-                        make_float2(acc[ms][ns][0] * sc0, acc[ms][ns][1] * sc0);
-                }
-                if (r8 < rows) {
-                    *reinterpret_cast<float2*>(out + (size_t) r8 * out_dim + col) =
-                        make_float2(acc[ms][ns][2] * sc8, acc[ms][ns][3] * sc8);
-                }
+            if (r0 < rows) {
+                if (col < out_dim)
+                    out[(size_t) r0 * out_dim + col] = acc[ms][ns][0] * sc0;
+                if (col + 1 < out_dim)
+                    out[(size_t) r0 * out_dim + col + 1] = acc[ms][ns][1] * sc0;
+            }
+            if (r8 < rows) {
+                if (col < out_dim)
+                    out[(size_t) r8 * out_dim + col] = acc[ms][ns][2] * sc8;
+                if (col + 1 < out_dim)
+                    out[(size_t) r8 * out_dim + col + 1] = acc[ms][ns][3] * sc8;
             }
         }
     }
@@ -839,6 +1168,104 @@ __global__ void __launch_bounds__(256) k_qw4_swiglu_f32(
     out[i] = (g / (1.0f + expf(-g))) * up[i];
 }
 
+template <bool IS_SMEM_Q8>
+static inline int32_t launch_qw4_nvfp4_gemv_small(
+    const uint8_t* w,
+    float w_gscale,
+    const void* x_ptr,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    cudaStream_t s
+) {
+    const int nb = in_dim / kNvfp4BlockElems;
+    const unsigned gx = (unsigned) ((out_dim + 3) / 4);
+    if ((nb & 3) == 0 && nb <= 64) {
+        if (rows == 1)
+            k_qw4_nvfp4_gemv_solo<1, 64, IS_SMEM_Q8><<<dim3(gx, 1), 128, 0, s>>>(
+                w, w_gscale, x_ptr, out_f32, rows, out_dim, in_dim);
+        else if (rows == 2)
+            k_qw4_nvfp4_gemv_solo<2, 64, IS_SMEM_Q8><<<dim3(gx, 1), 128, 0, s>>>(
+                w, w_gscale, x_ptr, out_f32, rows, out_dim, in_dim);
+        else
+            k_qw4_nvfp4_gemv_solo<3, 64, IS_SMEM_Q8><<<dim3(gx, 1), 128, 0, s>>>(
+                w, w_gscale, x_ptr, out_f32, rows, out_dim, in_dim);
+    } else if ((nb & 3) == 0 && nb <= kMaxSoloBlocks) {
+        if (rows == 1)
+            k_qw4_nvfp4_gemv_solo<1, kMaxSoloBlocks, IS_SMEM_Q8><<<dim3(gx, 1), 128, 0, s>>>(
+                w, w_gscale, x_ptr, out_f32, rows, out_dim, in_dim);
+        else if (rows == 2)
+            k_qw4_nvfp4_gemv_solo<2, kMaxSoloBlocks, IS_SMEM_Q8><<<dim3(gx, 1), 128, 0, s>>>(
+                w, w_gscale, x_ptr, out_f32, rows, out_dim, in_dim);
+        else
+            k_qw4_nvfp4_gemv_solo<3, kMaxSoloBlocks, IS_SMEM_Q8><<<dim3(gx, 1), 128, 0, s>>>(
+                w, w_gscale, x_ptr, out_f32, rows, out_dim, in_dim);
+    } else {
+        if (rows == 1)
+            k_qw4_nvfp4_gemv_tiled<1, IS_SMEM_Q8><<<dim3(gx, 1), 128, 0, s>>>(
+                w, w_gscale, x_ptr, out_f32, rows, out_dim, in_dim);
+        else if (rows == 2)
+            k_qw4_nvfp4_gemv_tiled<2, IS_SMEM_Q8><<<dim3(gx, 1), 128, 0, s>>>(
+                w, w_gscale, x_ptr, out_f32, rows, out_dim, in_dim);
+        else
+            k_qw4_nvfp4_gemv_tiled<3, IS_SMEM_Q8><<<dim3(gx, 1), 128, 0, s>>>(
+                w, w_gscale, x_ptr, out_f32, rows, out_dim, in_dim);
+    }
+    return (int32_t) cudaGetLastError();
+}
+
+static inline int32_t launch_qw4_nvfp4_omma_dispatch(
+    const uint8_t* x_blocks,
+    const float* x_scale,
+    const uint8_t* w,
+    float w_gscale,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    cudaStream_t s
+) {
+    const int nb = in_dim / kNvfp4BlockElems;
+    if (rows <= 64 && (nb & 7) == 0) {
+        const unsigned gx = (unsigned) ((out_dim + 15) / 16);
+        if (rows <= 8) {
+            k_qw4_nvfp4_gemm_omma_wt<1><<<dim3(gx, 1), 256, 0, s>>>(
+                x_blocks, x_scale, w, w_gscale, out_f32, rows, out_dim, in_dim);
+        } else if (rows <= 16) {
+            k_qw4_nvfp4_gemm_omma_wt<2><<<dim3(gx, 1), 256, 0, s>>>(
+                x_blocks, x_scale, w, w_gscale, out_f32, rows, out_dim, in_dim);
+        } else if (rows <= 32) {
+            k_qw4_nvfp4_gemm_omma_wt<4><<<dim3(gx, 1), 256, 0, s>>>(
+                x_blocks, x_scale, w, w_gscale, out_f32, rows, out_dim, in_dim);
+        } else if (out_dim <= 2048) {
+            // For out_dim <= 2048 (gx <= 128), gy = 2 gives 256 CTAs (> 188 SMs) while weights stay hot in L2!
+            const unsigned gy = (unsigned) ((rows + 31) / 32);
+            k_qw4_nvfp4_gemm_omma_wt<4><<<dim3(gx, gy), 256, 0, s>>>(
+                x_blocks, x_scale, w, w_gscale, out_f32, rows, out_dim, in_dim);
+        } else {
+            k_qw4_nvfp4_gemm_omma_wt<8><<<dim3(gx, 1), 256, 0, s>>>(
+                x_blocks, x_scale, w, w_gscale, out_f32, rows, out_dim, in_dim);
+        }
+        return (int32_t) cudaGetLastError();
+    }
+
+    constexpr int kWT = 16;   // output columns per CTA
+    const unsigned gx = (unsigned) ((out_dim + kWT - 1) / kWT);
+    if (rows <= 128) {
+        constexpr int kM1 = 8 * 16;   // MW = 1 -> 128 rows per CTA
+        const unsigned gy = (unsigned) ((rows + kM1 - 1) / kM1);
+        k_qw4_nvfp4_gemm_omma<1><<<dim3(gx, gy), kTileThreads, 0, s>>>(
+            x_blocks, x_scale, w, w_gscale, out_f32, rows, out_dim, in_dim);
+    } else {
+        constexpr int kM2 = 2 * 8 * 16;   // MW = 2 -> 256 rows per CTA
+        const unsigned gy = (unsigned) ((rows + kM2 - 1) / kM2);
+        k_qw4_nvfp4_gemm_omma<2><<<dim3(gx, gy), kTileThreads, 0, s>>>(
+            x_blocks, x_scale, w, w_gscale, out_f32, rows, out_dim, in_dim);
+    }
+    return (int32_t) cudaGetLastError();
+}
+
 }  // namespace
 
 extern "C" {
@@ -851,7 +1278,7 @@ extern "C" {
 
 size_t barbatos_qwen4_nvfp4_dense_scratch_bytes(int32_t rows, int32_t in_dim) {
     if (rows <= 0 || in_dim <= 0) return 0;
-    if (rows <= 16) {
+    if (rows <= 3) {
         return qw4_align256((size_t) rows * (size_t) (in_dim / 32) * 36u);
     }
     const size_t scales = qw4_align256((size_t) rows * sizeof(float));
@@ -863,7 +1290,7 @@ size_t barbatos_qwen4_nvfp4_dense_scratch_bytes(int32_t rows, int32_t in_dim) {
 //   w_nvfp4    : [out_dim][in_dim/64 * 36] bytes, 36-byte NVFP4 blocks
 //   w_gscale   : single f32 global weight scale
 //   x_f32      : [rows][in_dim] row-major f32 activations
-//   rows       : 1..=16 decode dp4a path; >=17 split-half NVFP4 + OMMA.SF.16864 path
+//   rows       : 1..=3 direct 1-launch hardware-FP4 GEMV; >=4 split-half NVFP4 + OMMA.SF.16864
 //   in_dim     : positive multiple of 64, <= 8192
 //   scratch    : see barbatos_qwen4_nvfp4_dense_scratch_bytes(rows, in_dim)
 int32_t barbatos_qwen4_nvfp4_dense_gemm_f32(
@@ -882,57 +1309,24 @@ int32_t barbatos_qwen4_nvfp4_dense_gemm_f32(
     if ((in_dim % kNvfp4BlockElems) != 0 || in_dim > BARBATOS_QWEN4_NVFP4_DENSE_MAX_IN_DIM)
         return BARBATOS_QWEN4_NVFP4_ERR_ARG;
     if (((uintptr_t) w_nvfp4 & 3u) != 0) return BARBATOS_QWEN4_NVFP4_ERR_ARG;
-    const int nb = in_dim / kNvfp4BlockElems;
     const uint8_t* w = static_cast<const uint8_t*>(w_nvfp4);
     const cudaStream_t s = (cudaStream_t) stream;
     cudaError_t err;
 
-    if (rows <= 16) {
-        // ---- Decode path: x_f32 -> Q8_1 36B blocks, then NVFP4 x Q8_1 dp4a ----
+    if (rows <= 3) {
+        // ---- Low-M GEMV (rows = 1..3): 1-pass FP32->36B Q8_1 + 4-warp coalesced uint4 GEMV ----
         const int nb32 = in_dim / kQ81BlockElems;
-        Q81* xq = static_cast<Q81*>(scratch);
+        CompactQ81_36* xq = static_cast<CompactQ81_36*>(scratch);
         const long long blocks = (long long) rows * nb32;
-        const long long gridq = (blocks + kWarps - 1) / kWarps;
-        if (gridq > 2147483647LL) return BARBATOS_QWEN4_NVFP4_ERR_ARG;
-        k_qw4_quantize_q8_1_36b<<<(unsigned) gridq, kThreads, 0, s>>>(
-            x_f32, xq, rows, in_dim);
+        const unsigned gridq = (unsigned) ((blocks + kWarps - 1) / kWarps);
+        k_qw4_quantize_f32_to_c36<<<gridq, kThreads, 0, s>>>(x_f32, xq, rows, in_dim);
         err = cudaGetLastError();
         if (err != cudaSuccess) return (int32_t) err;
-
-        const unsigned gx = (unsigned) ((out_dim + kWarps - 1) / kWarps);
-        if (rows <= 3 && (nb & 3) == 0 && nb <= kMaxSoloBlocks) {
-            if (rows == 1)
-                k_qw4_nvfp4_gemm_solo_vec<1><<<dim3(gx, 1), kThreads, 0, s>>>(
-                    w, w_gscale, xq, out_f32, rows, out_dim, in_dim);
-            else if (rows == 2)
-                k_qw4_nvfp4_gemm_solo_vec<2><<<dim3(gx, 1), kThreads, 0, s>>>(
-                    w, w_gscale, xq, out_f32, rows, out_dim, in_dim);
-            else
-                k_qw4_nvfp4_gemm_solo_vec<3><<<dim3(gx, 1), kThreads, 0, s>>>(
-                    w, w_gscale, xq, out_f32, rows, out_dim, in_dim);
-        } else if (rows <= 3) {
-            if (rows == 1)
-                k_qw4_nvfp4_gemm_tile<1><<<dim3(gx, 1), kThreads, 0, s>>>(
-                    w, w_gscale, xq, out_f32, rows, out_dim, in_dim);
-            else if (rows == 2)
-                k_qw4_nvfp4_gemm_tile<2><<<dim3(gx, 1), kThreads, 0, s>>>(
-                    w, w_gscale, xq, out_f32, rows, out_dim, in_dim);
-            else
-                k_qw4_nvfp4_gemm_tile<3><<<dim3(gx, 1), kThreads, 0, s>>>(
-                    w, w_gscale, xq, out_f32, rows, out_dim, in_dim);
-        } else if (rows <= 8) {
-            const unsigned gy = (unsigned) ((rows + 7) / 8);
-            k_qw4_nvfp4_gemm_tile<8><<<dim3(gx, gy), kThreads, 0, s>>>(
-                w, w_gscale, xq, out_f32, rows, out_dim, in_dim);
-        } else {
-            const unsigned gy = (unsigned) ((rows + 15) / 16);
-            k_qw4_nvfp4_gemm_tile<16><<<dim3(gx, gy), kThreads, 0, s>>>(
-                w, w_gscale, xq, out_f32, rows, out_dim, in_dim);
-        }
-        return (int32_t) cudaGetLastError();
+        return launch_qw4_nvfp4_gemv_small<false>(
+            w, w_gscale, xq, out_f32, rows, out_dim, in_dim, s);
     }
 
-    // ---- Batched/prefill path: split-half NVFP4 activation quantize + OMMA ----
+    // ---- Native Blackwell OMMA.SF.16864 path (rows >= 4) ----
     uint8_t* sc = static_cast<uint8_t*>(scratch);
     const size_t scales_bytes = qw4_align256((size_t) rows * sizeof(float));
     float* x_scale = reinterpret_cast<float*>(sc);
@@ -943,20 +1337,49 @@ int32_t barbatos_qwen4_nvfp4_dense_gemm_f32(
     err = cudaGetLastError();
     if (err != cudaSuccess) return (int32_t) err;
 
-    constexpr int kWT = 16;   // output columns per CTA
-    const unsigned gx = (unsigned) ((out_dim + kWT - 1) / kWT);
-    if (rows <= 128) {
-        constexpr int kM1 = 8 * 16;   // MW = 1 -> 128 rows per CTA
-        const unsigned gy = (unsigned) ((rows + kM1 - 1) / kM1);
-        k_qw4_nvfp4_gemm_omma<1><<<dim3(gx, gy), kTileThreads, 0, s>>>(
-            x_blocks, x_scale, w, w_gscale, out_f32, rows, out_dim, in_dim);
-    } else {
-        constexpr int kM2 = 2 * 8 * 16;   // MW = 2 -> 256 rows per CTA
-        const unsigned gy = (unsigned) ((rows + kM2 - 1) / kM2);
-        k_qw4_nvfp4_gemm_omma<2><<<dim3(gx, gy), kTileThreads, 0, s>>>(
-            x_blocks, x_scale, w, w_gscale, out_f32, rows, out_dim, in_dim);
+    return launch_qw4_nvfp4_omma_dispatch(
+        x_blocks, x_scale, w, w_gscale, out_f32, rows, out_dim, in_dim, s);
+}
+
+// Pre-quantized Barbatos SmemQ8_1 (48-byte) input entry point: enables 100% CUDA-Graph-safe
+// fused QSA (Single/Batch/BatchSpec/PackedSpec/Mixed/MixedSpec) and fused GDN norm-gate!
+int32_t barbatos_qwen4_nvfp4_dense_gemm_q8_1_f32(
+    const void* w_nvfp4,
+    float w_gscale,
+    const void* x_q8_1,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* scratch,
+    void* stream
+) {
+    if (!w_nvfp4 || !x_q8_1 || !out_f32 || !scratch) return BARBATOS_QWEN4_NVFP4_ERR_ARG;
+    if (rows <= 0 || out_dim <= 0 || in_dim <= 0) return BARBATOS_QWEN4_NVFP4_ERR_ARG;
+    if ((in_dim % kNvfp4BlockElems) != 0 || in_dim > BARBATOS_QWEN4_NVFP4_DENSE_MAX_IN_DIM)
+        return BARBATOS_QWEN4_NVFP4_ERR_ARG;
+    if (((uintptr_t) w_nvfp4 & 3u) != 0) return BARBATOS_QWEN4_NVFP4_ERR_ARG;
+    const uint8_t* w = static_cast<const uint8_t*>(w_nvfp4);
+    const auto* xq = static_cast<const BarbatosSmemQ8_1*>(x_q8_1);
+    const cudaStream_t s = (cudaStream_t) stream;
+
+    if (rows <= 3) {
+        return launch_qw4_nvfp4_gemv_small<true>(
+            w, w_gscale, xq, out_f32, rows, out_dim, in_dim, s);
     }
-    return (int32_t) cudaGetLastError();
+
+    uint8_t* sc = static_cast<uint8_t*>(scratch);
+    const size_t scales_bytes = qw4_align256((size_t) rows * sizeof(float));
+    float* x_scale = reinterpret_cast<float*>(sc);
+    uint8_t* x_blocks = sc + scales_bytes;
+
+    k_qw4_quant_smemq81_to_split_nvfp4<<<(unsigned) rows, kTileThreads, 0, s>>>(
+        xq, x_blocks, x_scale, rows, in_dim);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return (int32_t) err;
+
+    return launch_qw4_nvfp4_omma_dispatch(
+        x_blocks, x_scale, w, w_gscale, out_f32, rows, out_dim, in_dim, s);
 }
 
 // Host-only reference: decode one row of packed NVFP4 [rows][cols/64][36] -> out_f32[cols].

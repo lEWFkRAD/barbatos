@@ -2099,6 +2099,18 @@ int32_t barbatos_qwen4_nvfp4_dense_gemm_f32(
     void* scratch,
     void* stream
 );
+// Same NVFP4 dense GEMM consuming pre-quantized 48-byte Barbatos SmemQ8_1 activations.
+int32_t barbatos_qwen4_nvfp4_dense_gemm_q8_1_f32(
+    const void* w_nvfp4,
+    float w_gscale,
+    const void* x_q8_1,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* scratch,
+    void* stream
+);
 size_t barbatos_qwen4_nvfp4_dense_scratch_bytes(int32_t rows, int32_t in_dim);
 // Elementwise SwiGLU: out[i] = silu(gate[i]) * up[i] over n FP32 elements.
 int32_t barbatos_qwen4_nvfp4_dense_swiglu_f32(
