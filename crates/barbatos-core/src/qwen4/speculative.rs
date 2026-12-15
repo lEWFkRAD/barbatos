@@ -413,9 +413,17 @@ impl Qwen4Executor {
                         let pen_ptrs = if has_pen {
                             let stage_rows = 1 + n_drafts;
                             self.stage_penalties_for_single_slot(slot, sampling, stage_rows)?;
+                            // Mirror into `draft_pen_descs_dev` so B=1 and B>=2 DFlash2 drafts
+                            // share ONE constant `cached_pen_ptrs` triple (zero graph evictions!).
+                            let draft_desc_bytes = n_drafts
+                                * std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>();
+                            self.scratch.draft_pen_descs_dev.copy_from_host_async(
+                                &self.scratch.pen_descs_pinned.as_slice()[..draft_desc_bytes],
+                                &self.stream,
+                            )?;
                             penalties_staged_for_rows = stage_rows;
                             Some(DraftPenaltyPtrs {
-                                descs_dev: self.scratch.pen_descs_dev.as_ptr(),
+                                descs_dev: self.scratch.draft_pen_descs_dev.as_ptr(),
                                 ids_dev: self.scratch.pen_ids_dev.as_ptr() as *const i32,
                                 counts_dev: self.scratch.pen_counts_dev.as_ptr() as *const u16,
                             })
@@ -1250,7 +1258,7 @@ impl Qwen4Executor {
             let pen_ptrs = if any_gpu_pen {
                 self.stage_penalties_for_subset_slots(slots, samplings, &gpu_indices, n_drafts)?;
                 Some(DraftPenaltyPtrs {
-                    descs_dev: self.scratch.pen_descs_dev.as_ptr(),
+                    descs_dev: self.scratch.draft_pen_descs_dev.as_ptr(),
                     ids_dev: self.scratch.pen_ids_dev.as_ptr() as *const i32,
                     counts_dev: self.scratch.pen_counts_dev.as_ptr() as *const u16,
                 })
