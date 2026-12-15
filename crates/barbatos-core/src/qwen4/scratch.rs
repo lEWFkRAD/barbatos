@@ -91,6 +91,13 @@ pub(super) struct Qwen4Scratch {
     pub(super) batch_ple_ptrs_pinned: PinnedBuf,
     pub(super) batch_gdn_ptrs_pinned: PinnedBuf,
     pub(super) batch_qsa_ptrs_pinned: PinnedBuf,
+    // Slot-agnostic prefill pointer tables for CUDA-Graphed Bucketed Piggyback (<6 KiB total)
+    pub(super) prefill_ple_ptr: DeviceBuf,           // [1] u64
+    pub(super) prefill_ple_ptr_pinned: PinnedBuf,    // [1] u64
+    pub(super) prefill_gdn_ptrs: DeviceBuf,          // [64 * 2] u64 (conv_ptrs + ssm_ptrs)
+    pub(super) prefill_gdn_ptrs_pinned: PinnedBuf,   // [64 * 2] u64
+    pub(super) prefill_qsa_ptrs: DeviceBuf,          // [32] QsaBatchSlotGpu
+    pub(super) prefill_qsa_ptrs_pinned: PinnedBuf,   // [32] QsaBatchSlotGpu
     // Packed adaptive-verification staging: fixed max 16 lanes (16 B descs) and
     // max 24 rows (i32 row_len table). Sizes are fixed, so ensure_batch_lanes
     // never reallocates these.
@@ -179,7 +186,7 @@ impl Qwen4Scratch {
             topk_margin: DeviceBuf::alloc(4)?,
             loop_drift: DeviceBuf::alloc(r * 4 * 4)?,
             ple_host_pinned: PinnedBuf::alloc(row_cap * 16 * 128 * 4)?,
-            ple_ids_pinned: PinnedBuf::alloc(row_cap * 16 * 8)?,
+            ple_ids_pinned: PinnedBuf::alloc(r.max(row_cap) * 16 * 8)?,
             batch_ple_ptrs: DeviceBuf::alloc(cap * 8)?,
             batch_gdn_ptrs: DeviceBuf::alloc(64 * cap * 2 * 8)?,
             batch_qsa_ptrs: DeviceBuf::alloc(
@@ -201,10 +208,10 @@ impl Qwen4Scratch {
             pen_ids_dev: DeviceBuf::alloc(cap * QWEN4_PENALTY_MAX_UNIQUE * 4)?,
             pen_counts_dev: DeviceBuf::alloc(cap * QWEN4_PENALTY_MAX_UNIQUE * 2)?,
             tok_ids_pinned: PinnedBuf::alloc(
-                row_cap * 4,
+                r.max(row_cap) * 4,
             )?,
             d_pos_pinned: PinnedBuf::alloc(
-                row_cap * 4,
+                (row_cap + 1) * 4,
             )?,
             sample_params_pinned: PinnedBuf::alloc(
                 row_cap
@@ -223,6 +230,14 @@ impl Qwen4Scratch {
             batch_gdn_ptrs_pinned: PinnedBuf::alloc(64 * cap * 2 * 8)?,
             batch_qsa_ptrs_pinned: PinnedBuf::alloc(
                 32 * row_cap * std::mem::size_of::<QsaBatchSlotGpu>(),
+            )?,
+            prefill_ple_ptr: DeviceBuf::alloc(8)?,
+            prefill_ple_ptr_pinned: PinnedBuf::alloc(8)?,
+            prefill_gdn_ptrs: DeviceBuf::alloc(64 * 2 * 8)?,
+            prefill_gdn_ptrs_pinned: PinnedBuf::alloc(64 * 2 * 8)?,
+            prefill_qsa_ptrs: DeviceBuf::alloc(32 * std::mem::size_of::<QsaBatchSlotGpu>())?,
+            prefill_qsa_ptrs_pinned: PinnedBuf::alloc(
+                32 * std::mem::size_of::<QsaBatchSlotGpu>(),
             )?,
             packed_lanes_dev: DeviceBuf::alloc(16 * 16)?,
             packed_lanes_pinned: PinnedBuf::alloc(16 * 16)?,
