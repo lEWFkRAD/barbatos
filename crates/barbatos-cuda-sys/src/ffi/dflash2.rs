@@ -207,6 +207,24 @@ extern "C" {
         conf_out: *mut f32,
         stream: *mut c_void,
     ) -> i32;
+    #[cfg(not(target_os = "macos"))]
+    pub fn barbatos_qdf2_select_sampled_batch(
+        meta_dev: *const i32,
+        cand: *const i32,
+        tail_lse: *const f32,
+        g: *const f32,
+        pred: *const u16,
+        succ: *const u16,
+        sample_params_dev: *const c_void,
+        batch: i32,
+        n_drafts: i32,
+        cap: f32,
+        ids_out: *mut i32,
+        conf_out: *mut f32,
+        draft_q_ids_out: *mut i32,
+        draft_q_probs_out: *mut f32,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn barbatos_qdf2_pack_taps_q8_1_indexed(
         tap: *const f32,
         tap_stride_rows: i32,
