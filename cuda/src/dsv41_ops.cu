@@ -1896,7 +1896,7 @@ int32_t dsv41_hc_expand_f32(const float* emb, float* x, int32_t n_rows, int32_t 
 int32_t dsv41_engram_rows_to_f32(const void* rows, int32_t row_bytes, int32_t type_id, int32_t n_rows,
                                  float* out_f32, void* stream) {
     if (!rows || !out_f32) return DSV41_OPS_ERR_ARG;
-    if (n_rows < 1 || n_rows > 4096) return DSV41_OPS_ERR_ARG;
+    if (n_rows < 1 || n_rows > BARBATOS_DSV41_OPS_MAX_ROWS * 24) return DSV41_OPS_ERR_ARG;
     cudaStream_t s = as_stream(stream);
     if (type_id == DSV41_ENGRAM_TYPE_IQ4_NL) {
         if (row_bytes != BARBATOS_DSV41_OPS_ENGRAM_IQ4_NL_ROW_BYTES) return DSV41_OPS_ERR_ARG;
