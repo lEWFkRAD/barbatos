@@ -3085,7 +3085,7 @@ impl Qwen4Executor {
                             st,
                         )
                     })?;
-                    if g.ssm_head_dim == 128 && !ssm_nvfp4_on && rows <= 8 {
+                    if g.ssm_head_dim == 128 && rows <= 8 {
                         check(unsafe {
                             if gdn_fp16 {
                                 ffi::barbatos_qwen4_gdn_recurrence_log_norm_gate_q8_fp16state_f32(
@@ -3177,7 +3177,7 @@ impl Qwen4Executor {
                             st,
                         )
                     })?;
-                    if g.ssm_head_dim == 128 && !ssm_nvfp4_on && rows <= 8 {
+                    if g.ssm_head_dim == 128 && rows <= 8 {
                         check(unsafe {
                             if gdn_fp16 {
                                 ffi::barbatos_qwen4_gdn_recurrence_norm_gate_q8_fp16state_f32(
@@ -3389,7 +3389,7 @@ impl Qwen4Executor {
                         st,
                     )
                 })?;
-                if g.ssm_head_dim == 128 && !ssm_nvfp4_on && k <= 8 {
+                if g.ssm_head_dim == 128 && k <= 8 {
                     check(unsafe {
                         if gdn_fp16 {
                             ffi::barbatos_qwen4_gdn_recurrence_batch_log_norm_gate_q8_fp16state_f32(
