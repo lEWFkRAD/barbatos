@@ -136,6 +136,13 @@ pub(crate) enum Qwen4GuardAction {
     StopLoop { reason: &'static str, detail: usize },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Qwen4StopAction {
+    AllowStop,
+    ForceCloseThink { reason: &'static str },
+    ForceOpenAnswer { reason: &'static str },
+}
+
 #[derive(Debug)]
 pub(crate) struct Qwen4LoopGuard {
     reasoning_tokens: usize,
@@ -145,6 +152,9 @@ pub(crate) struct Qwen4LoopGuard {
     cumulative_budget: Option<usize>,
     wrapped_think: bool,
     last_in_think: bool,
+    answered: bool,
+    forced_answer_open: bool,
+    stop_rescues: u8,
     detector: RepetitionLoopGuard,
 }
 
@@ -184,6 +194,9 @@ impl Qwen4LoopGuard {
             cumulative_budget: cum_budget,
             wrapped_think: false,
             last_in_think: initial_in_think,
+            answered: false,
+            forced_answer_open: false,
+            stop_rescues: 0,
             detector: RepetitionLoopGuard::new(
                 QWEN4_LOOP_WINDOW,
                 QWEN4_LOOP_MIN_SPAN,
@@ -191,6 +204,24 @@ impl Qwen4LoopGuard {
                 QWEN4_LOOP_SINGLE_TOK_CAP,
             ),
         }
+    }
+
+    pub(crate) fn note_content(&mut self, piece: &str) {
+        if !piece.trim().is_empty() {
+            self.answered = true;
+        }
+    }
+
+    pub(crate) fn note_tool_call(&mut self) {
+        self.answered = true;
+    }
+
+    /// True once cumulative reasoning across TIR hops has reached the turn-level thinking cap,
+    /// telling TIR continuations to open an already-closed `<think>\n\n</think>\n\n` block instead
+    /// of reopening `<think>\n` and tripping a 1-token `ForceCloseThink` spiral.
+    pub(crate) fn is_cumulative_budget_exhausted(&self) -> bool {
+        self.cumulative_budget
+            .is_some_and(|cb| self.total_reasoning_tokens >= cb)
     }
 
     pub(crate) fn reset_window(&mut self) {
@@ -208,10 +239,59 @@ impl Qwen4LoopGuard {
         self.budget = self.per_hop_budget;
     }
 
+    /// Intercept premature EOS (`<|im_end|>`) when Qwen4 stops inside `<think>` or right after
+    /// `</think>` with zero visible non-whitespace content and zero outer tool calls.
+    pub(crate) fn on_stop_token(
+        &mut self,
+        in_think: bool,
+        in_tool_call: bool,
+        had_tir_hops: bool,
+        can_recover: bool,
+    ) -> Qwen4StopAction {
+        if self.answered || !can_recover || in_tool_call || self.stop_rescues >= 2 {
+            return Qwen4StopAction::AllowStop;
+        }
+        if in_think {
+            self.stop_rescues += 1;
+            self.wrapped_think = true;
+            self.budget = None;
+            self.last_in_think = false;
+            self.reset_window();
+            return Qwen4StopAction::ForceCloseThink {
+                reason: "eos_in_think",
+            };
+        }
+        if !self.forced_answer_open
+            && (self.total_reasoning_tokens > 0 || had_tir_hops || self.wrapped_think)
+        {
+            self.stop_rescues += 1;
+            self.forced_answer_open = true;
+            self.reset_window();
+            let reason = if self.wrapped_think {
+                "empty_eos_after_wrap"
+            } else {
+                "empty_eos_after_think"
+            };
+            return Qwen4StopAction::ForceOpenAnswer { reason };
+        }
+        Qwen4StopAction::AllowStop
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn on_token(
         &mut self,
         tok: u32,
         in_think: bool,
+        allow_wrap: bool,
+    ) -> Qwen4GuardAction {
+        self.on_token_with_tool_state(tok, in_think, false, allow_wrap)
+    }
+
+    pub(crate) fn on_token_with_tool_state(
+        &mut self,
+        tok: u32,
+        in_think: bool,
+        in_tool_call: bool,
         allow_wrap: bool,
     ) -> Qwen4GuardAction {
         if in_think != self.last_in_think {
@@ -232,6 +312,12 @@ impl Qwen4LoopGuard {
                 .cumulative_budget
                 .map_or(false, |cb| self.total_reasoning_tokens >= cb);
         let budget_hit = hop_budget_hit || cum_budget_hit;
+
+        // Never slice an active non-repeating `<tool_call>` in half solely due to a thinking budget tick;
+        // let the tool call close cleanly unless genuine token repetition is detected.
+        if rep_hit.is_none() && in_tool_call {
+            return Qwen4GuardAction::None;
+        }
 
         if rep_hit.is_some() || budget_hit {
             let (reason, detail) = match rep_hit {
@@ -551,6 +637,114 @@ mod tests {
             }
         }
         assert_eq!(cum_closed_at, Some(15));
+    }
+
+    #[test]
+    fn qwen4_on_stop_token_rescues_premature_eos_in_think_and_whitespace_only_reply() {
+        let mut g = Qwen4LoopGuard::new_with_ceiling(Some(100), Some(400), true);
+        // Generate some reasoning tokens
+        for i in 0..5u32 {
+            assert_eq!(g.on_token(10 + i, true, true), Qwen4GuardAction::None);
+        }
+        // 1. Premature EOS while still inside `<think>` -> ForceCloseThink
+        assert_eq!(
+            g.on_stop_token(true, false, false, true),
+            Qwen4StopAction::ForceCloseThink {
+                reason: "eos_in_think"
+            }
+        );
+        // Whitespace-only content (`"\n\n"`) must NOT mark the turn answered.
+        g.note_content("\n\n");
+        // 2. Immediate EOS after forced wrap with only whitespace -> ForceOpenAnswer
+        assert_eq!(
+            g.on_stop_token(false, false, false, true),
+            Qwen4StopAction::ForceOpenAnswer {
+                reason: "empty_eos_after_wrap"
+            }
+        );
+        // 3. Rescue budget exhausted -> AllowStop (never loops)
+        assert_eq!(
+            g.on_stop_token(false, false, false, true),
+            Qwen4StopAction::AllowStop
+        );
+
+        // Once real content or an outer tool call arrives, stop is always allowed immediately.
+        let mut g2 = Qwen4LoopGuard::new_with_ceiling(Some(100), Some(400), true);
+        assert_eq!(g2.on_token(42, true, true), Qwen4GuardAction::None);
+        g2.note_content("Done.");
+        assert_eq!(
+            g2.on_stop_token(false, false, false, true),
+            Qwen4StopAction::AllowStop
+        );
+
+        let mut g3 = Qwen4LoopGuard::new_with_ceiling(Some(100), Some(400), true);
+        assert_eq!(g3.on_token(42, true, true), Qwen4GuardAction::None);
+        g3.note_tool_call();
+        assert_eq!(
+            g3.on_stop_token(false, false, true, true),
+            Qwen4StopAction::AllowStop
+        );
+    }
+
+    #[test]
+    fn qwen4_defers_budget_close_inside_tool_call_but_catches_tool_repetition() {
+        let mut g = Qwen4LoopGuard::new_with_ceiling(Some(5), Some(20), true);
+        for i in 0..4u32 {
+            assert_eq!(
+                g.on_token_with_tool_state(100 + i, true, false, true),
+                Qwen4GuardAction::None
+            );
+        }
+        // Crossing the reasoning budget while writing a valid non-repeating `<tool_call>` defers wrap.
+        assert_eq!(
+            g.on_token_with_tool_state(105, true, true, true),
+            Qwen4GuardAction::None
+        );
+        // Once the tool call finishes (`in_tool_call = false`), budget wrap fires cleanly.
+        assert!(matches!(
+            g.on_token_with_tool_state(106, true, false, true),
+            Qwen4GuardAction::ForceCloseThink {
+                reason: "reasoning_budget",
+                ..
+            }
+        ));
+
+        // Genuine repetition inside `<tool_call>` MUST still trigger the guard!
+        let mut g2 = Qwen4LoopGuard::new_with_ceiling(Some(500), Some(2000), true);
+        let mut hit = Qwen4GuardAction::None;
+        for _ in 0..QWEN4_LOOP_SINGLE_TOK_CAP {
+            hit = g2.on_token_with_tool_state(999, true, true, true);
+            if hit != Qwen4GuardAction::None {
+                break;
+            }
+        }
+        assert!(matches!(
+            hit,
+            Qwen4GuardAction::ForceCloseThink {
+                reason: "single_token_repeat",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn qwen4_cumulative_budget_exhausted_reports_true_at_turn_ceiling() {
+        // Per-hop default cap 10, hard turn ceiling 25 -> TIR hops allowed up to 25 cumulative tokens.
+        let mut g = Qwen4LoopGuard::new_with_ceiling(Some(10), Some(25), true);
+        for hop in 0..2u32 {
+            for i in 0..10u32 {
+                let _ = g.on_token(100 + hop * 20 + i, true, true);
+            }
+            assert!(!g.is_cumulative_budget_exhausted());
+            g.reset_for_tir_hop();
+        }
+        for i in 0..5u32 {
+            let _ = g.on_token(500 + i, true, true);
+        }
+        assert!(
+            g.is_cumulative_budget_exhausted(),
+            "exhausted flag must flip at 25 so subsequent TIR continuations skip reopening <think>"
+        );
     }
 
     #[test]
