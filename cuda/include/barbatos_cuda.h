@@ -1735,6 +1735,43 @@ int32_t barbatos_qwen4_hc_up_q8_mix_q8_multi_f32(
     void* stream
 );
 
+#if defined(__linux__)
+// CUDA BatchSpec only: 26,28,30,32 rows. HC dimensions 2048 x 4, rank 256.
+// acts: 256 x 48 bytes/row in, 64 x 48 bytes/row out; mixed and inject optional.
+int32_t barbatos_qwen4_hc_verify32_f32(
+    const void* down, const void* up, const uint16_t* inject,
+    const float* norm, void* acts, float* z, float* inj, float* mixed,
+    int32_t rows, void* stream);
+// hidden is FP32 [rows,512], NOT Q8_1. sig is FP32 [rows]. in/out widths 2048.
+int32_t barbatos_qwen4_shexp_verify32_f32(
+    const void* gate, const void* up, const void* down, const uint16_t* gate_inp,
+    const void* x_q8, const float* x, float* hidden, float* sig, float* out,
+    int32_t rows, int32_t out_dim, int32_t n_ff, int32_t in_dim, void* stream);
+// Single-pass 32-row Q8_0 preq verification GEMM (rows in {26,28,30,32}; out_dim >= 4096; in_dim % 128 == 0).
+int32_t barbatos_qwen4_gemm_preq_verify32_f32(
+    const void* w_q8_soa,
+    const void* x_q8_1,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
+// Single-pass 32-row 6-way Q6 verification GEMM (rows in {26,28,30,32}; in_dim % 128 == 0; d_i >= 0; total_t >= 200).
+int32_t barbatos_qwen4_gemm_q6_verify32_f32(
+    const void* w0, float* out0, int32_t d0,
+    const void* w1, float* out1, int32_t d1,
+    const void* w2, float* out2, int32_t d2,
+    const void* w3, float* out3, int32_t d3,
+    const void* w4, float* out4, int32_t d4,
+    const void* w5, float* out5, int32_t d5,
+    const void* x_q8_1,
+    int32_t rows,
+    int32_t in_dim,
+    void* stream
+);
+#endif
+
 int32_t barbatos_qwen4_hc_up_q8_mix_preq_f32(
     const void* up_q8_soa,
     const void* z_q8_1,
