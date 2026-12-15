@@ -14,42 +14,47 @@
 
 namespace {
 
-// Opt-in scaled FP16 recurrent state storage (BARBATOS_QWEN4_GDN_STATE_FP16=1):
+// Opt-in scaled INT16 recurrent state storage (BARBATOS_QWEN4_GDN_STATE_FP16=1):
 // All decay/delta math stays in FP32 registers; only the HBM-resident GDN state
-// `S[num_v_heads, 128, 128]` is stored as scaled __half. To avoid subnormal
-// underflow across long decode chains (plain FP16 loses precision below 6.1e-5)
-// every (head hv, k-row, 16-v-col block `v_blk` = 0..7) gets its own dynamic
-// FP32 scale:
-//   data  region: __half S_q[hv, k, v]              (num_v_heads * 128 * 128 * 2 B)
+// `S[num_v_heads, 128, 128]` is stored as per-16-v-col dynamically scaled signed
+// 16-bit integers (15-bit magnitude, 32,767 signed levels -> 32x the mantissa
+// precision of FP16, ~96 dB SNR, no NaN/Inf/subnormal corner cases). Every
+// (head hv, k-row, 16-v-col block `v_blk` = 0..7) gets its own dynamic FP32
+// scale, in the exact same 1.125 MiB/visit layout as the earlier FP16 format:
+//   data  region: int16_t S_q[hv, k, v]             (num_v_heads * 128 * 128 * 2 B)
 //   scale region: float S_scale[hv, k, v_blk]       (num_v_heads * 128 * 8 * 4 B)
-// Quantized values use the full [-60000, +60000] FP16 normal range (10-bit
-// mantissa, never subnormal, never overflows 65504). A v_blk is exactly 16
-// v-elements = 4 lanes x float4, so its max is a 2-shuffle 4-lane butterfly and
-// matches the 16-v-col CTA tiling of wy16/wy32 with zero cross-CTA coordination.
+// Quantized values use the full [-32767, +32767] signed INT16 range, stored as
+// aligned `short4` (one 64-bit STG.E.64 / LDG.E.64 per 4 v-values). A v_blk is
+// exactly 16 v-elements = 4 lanes x float4, so its max is a 2-shuffle 4-lane
+// butterfly and matches the 16-v-col CTA tiling of wy16/wy32 with zero
+// cross-CTA coordination.
 // Per visit at num_v_heads=32: 1,048,576 + 131,072 = 1,179,648 B (1.125 MiB).
 static constexpr int GDN_STATE_V_BLOCKS = 8;        // 128 v-cols / 16 per block
-static constexpr float GDN_STATE_MAX_Q = 60000.0f;  // < FP16 max 65504 with margin
+static constexpr float GDN_STATE_MAX_Q = 32767.0f;  // signed INT16 max magnitude
 static constexpr float GDN_STATE_MIN_RMAX = 1e-35f; // track down to 1e-35 without flush
 
-__device__ __forceinline__ float4 gdn_load_state_fp16_vec4(const void* ptr) {
-    const uint2 raw = *reinterpret_cast<const uint2*>(ptr);
-    union { uint32_t u; __half2 h; } lo, hi;
-    lo.u = raw.x;
-    hi.u = raw.y;
-    const float2 f01 = __half22float2(lo.h);
-    const float2 f23 = __half22float2(hi.h);
-    return make_float4(f01.x, f01.y, f23.x, f23.y);
+__device__ __forceinline__ int gdn_quant_i16(float qf) {
+    // Round-to-nearest-even then clamp to symmetric [-32767, +32767] (never -32768).
+    int q = __float2int_rn(qf);
+    if (q > 32767) q = 32767;
+    if (q < -32767) q = -32767;
+    return q;
 }
 
-__device__ __forceinline__ void gdn_store_state_fp16_vec4(void* ptr, float4 v) {
-    v.x = fminf(fmaxf(v.x, -GDN_STATE_MAX_Q), GDN_STATE_MAX_Q);
-    v.y = fminf(fmaxf(v.y, -GDN_STATE_MAX_Q), GDN_STATE_MAX_Q);
-    v.z = fminf(fmaxf(v.z, -GDN_STATE_MAX_Q), GDN_STATE_MAX_Q);
-    v.w = fminf(fmaxf(v.w, -GDN_STATE_MAX_Q), GDN_STATE_MAX_Q);
-    union { uint32_t u; __half2 h; } lo, hi;
-    lo.h = __float22half2_rn(make_float2(v.x, v.y));
-    hi.h = __float22half2_rn(make_float2(v.z, v.w));
-    *reinterpret_cast<uint2*>(ptr) = make_uint2(lo.u, hi.u);
+__device__ __forceinline__ float4 gdn_load_state_i16_vec4(const void* ptr) {
+    const short4 q = *reinterpret_cast<const short4*>(ptr);
+    return make_float4(
+        (float)q.x, (float)q.y, (float)q.z, (float)q.w);
+}
+
+__device__ __forceinline__ void gdn_store_state_i16_vec4(void* ptr, float4 v) {
+    // `v` is already scaled into [-32767, +32767]; pack into one 64-bit store.
+    const short4 q = make_short4(
+        (short)gdn_quant_i16(v.x),
+        (short)gdn_quant_i16(v.y),
+        (short)gdn_quant_i16(v.z),
+        (short)gdn_quant_i16(v.w));
+    *reinterpret_cast<short4*>(ptr) = q;
 }
 
 __device__ __forceinline__ float gdn_vblk_absmax4(float4 v) {
@@ -68,7 +73,7 @@ __device__ __forceinline__ size_t gdn_state_elem_bytes() {
     return STATE_FP16 ? 2 : 4;
 }
 
-// Bytes per GDN visit buffer (all `num_v_heads` heads, FP16 data + scales when enabled).
+// Bytes per GDN visit buffer (all `num_v_heads` heads, INT16 data + scales when enabled).
 template <bool STATE_FP16>
 __device__ __forceinline__ size_t gdn_state_visit_bytes(int32_t num_v_heads) {
     const size_t data_bytes =
@@ -81,7 +86,7 @@ __device__ __forceinline__ size_t gdn_state_visit_bytes(int32_t num_v_heads) {
     }
 }
 
-// Per-head dynamic scale table pointer (append tail after all heads' FP16 data).
+// Per-head dynamic scale table pointer (append tail after all heads' INT16 data).
 template <bool STATE_FP16>
 __device__ __forceinline__ float* gdn_state_head_scales(
     uint8_t* base, int32_t num_v_heads, int32_t hv) {
@@ -109,9 +114,9 @@ __device__ __forceinline__ const float* gdn_state_head_scales_const(
 }
 
 // `head` points at element 0 of head `hv`'s [128, 128] state matrix.
-// `head_scales` points at head `hv`'s [128, 8] FP32 scale table (FP16 only).
+// `head_scales` points at head `hv`'s [128, 8] FP32 scale table (INT16 only).
 // `elem` is the flattened element index of the first of 4 consecutive v-values
-// (always a multiple of 4, so both float4 and uint2 accesses are naturally aligned).
+// (always a multiple of 4, so both float4 and short4 accesses are naturally aligned).
 template <bool STATE_FP16>
 __device__ __forceinline__ float4 gdn_state_load_vec4(
     const uint8_t* head, const float* head_scales, size_t elem) {
@@ -119,7 +124,7 @@ __device__ __forceinline__ float4 gdn_state_load_vec4(
         const size_t k = elem >> 7;
         const size_t v_blk = (elem & 127) >> 4;
         const float scale = head_scales[k * GDN_STATE_V_BLOCKS + v_blk];
-        const float4 q = gdn_load_state_fp16_vec4(head + elem * 2);
+        const float4 q = gdn_load_state_i16_vec4(head + elem * 2);
         return make_float4(q.x * scale, q.y * scale, q.z * scale, q.w * scale);
     } else {
         (void)head_scales;
@@ -147,14 +152,14 @@ __device__ __forceinline__ void gdn_state_store_vec4(
             q.z = v.z * inv_scale;
             q.w = v.w * inv_scale;
         } else {
-            // Ultra-tiny rows where 60000/rmax overflows FP32: normalize first.
+            // Ultra-tiny rows where 32767/rmax overflows FP32: normalize first.
             const float inv_r = 1.0f / rmax;
             q.x = (v.x * inv_r) * GDN_STATE_MAX_Q;
             q.y = (v.y * inv_r) * GDN_STATE_MAX_Q;
             q.z = (v.z * inv_r) * GDN_STATE_MAX_Q;
             q.w = (v.w * inv_r) * GDN_STATE_MAX_Q;
         }
-        gdn_store_state_fp16_vec4(head + elem * 2, q);
+        gdn_store_state_i16_vec4(head + elem * 2, q);
     } else {
         (void)head_scales;
         *reinterpret_cast<float4*>(head + elem * 4) = v;
@@ -2795,9 +2800,9 @@ int32_t barbatos_qwen4_gdn_prefill_wy16_f32(
 }
 
 // ============================================================================
-// Opt-in FP16 recurrent-state entry points (BARBATOS_QWEN4_GDN_STATE_FP16=1).
+// Opt-in scaled INT16 recurrent-state entry points (BARBATOS_QWEN4_GDN_STATE_FP16=1).
 // Existing FP32 entry points above are untouched; these dispatch the same
-// kernels instantiated with STATE_FP16=true, reading/writing __half state.
+// kernels instantiated with STATE_FP16=true, reading/writing scaled short4 state.
 // ============================================================================
 
 int32_t barbatos_qwen4_gdn_recurrence_fp16state_f32(
