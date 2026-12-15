@@ -538,7 +538,8 @@ impl Qwen4SlotStateGpu {
                 base_full.max(g.num_full_visits).max(18),
             )
         };
-        let ssm_bytes = g.ssm_val_heads * g.ssm_head_dim * g.ssm_head_dim * 4; // 2 MiB
+        let ssm_elem_bytes = if super::qwen4_gdn_state_fp16() { 2 } else { 4 };
+        let ssm_bytes = g.ssm_val_heads * g.ssm_head_dim * g.ssm_head_dim * ssm_elem_bytes; // 2 MiB FP32 / 1 MiB FP16
         let conv_dim = (g.ssm_key_heads * 2 + g.ssm_val_heads) * g.ssm_head_dim; // 8192
         let conv_bytes = conv_dim * (g.ssm_conv_kernel - 1) * 4; // 96 KiB
 

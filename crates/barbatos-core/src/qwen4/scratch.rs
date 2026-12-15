@@ -415,7 +415,9 @@ impl Qwen4SpecSnapBuf {
         } else {
             base_lin.max(g.num_linear_visits).max(54)
         };
-        let ssm_step_bytes = g.ssm_val_heads * g.ssm_head_dim * g.ssm_head_dim * 4;
+        let ssm_elem_bytes = if super::qwen4_gdn_state_fp16() { 2 } else { 4 };
+        let ssm_step_bytes =
+            g.ssm_val_heads * g.ssm_head_dim * g.ssm_head_dim * ssm_elem_bytes;
         let log_row_elems =
             (g.ssm_key_heads + g.ssm_val_heads) * g.ssm_head_dim + 2 * g.ssm_val_heads;
         let conv_dim = (g.ssm_key_heads * 2 + g.ssm_val_heads) * g.ssm_head_dim;

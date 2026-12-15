@@ -102,6 +102,17 @@ pub(super) fn verify_row_capacity(max_b: usize) -> usize {
     if max_b > QWEN4_BATCH_SPEC_MAX_B_WIDE { EXTENDED_VERIFY_ROWS } else { QWEN4_BATCH_SPEC_MAX_ROWS }
 }
 
+/// Opt-in FP16 GDN recurrent-state storage (`BARBATOS_QWEN4_GDN_STATE_FP16=1`, Linux only).
+/// Default `false` preserves the exact FP32 state layout and kernel path (zero VRAM/behavior change).
+/// Latched once so slot allocation, snapshot sizing and kernel dispatch always agree.
+pub fn qwen4_gdn_state_fp16() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(target_os = "linux")
+            && std::env::var("BARBATOS_QWEN4_GDN_STATE_FP16").as_deref() == Ok("1")
+    })
+}
+
 /// Keep B<=12 identical. Do not spend the extra rows on deeper drafts at
 /// B=7..10: this experiment measures width only. Solo has a separate policy.
 pub(crate) fn batch_draft_limit(b: usize, max_b: usize) -> usize {
