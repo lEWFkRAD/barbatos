@@ -280,6 +280,7 @@ int32_t dsv41_grouped_ws_reset_cold_reads(Dsv41GroupedWorkspace* ws, void* strea
 //   - out_f32 is zeroed internally; accumulation uses atomicAdd within this single stream.
 // xq_scratch: [rows, n_embd/32] block_q8_1; hq_scratch: [rows*k, n_ff/32] block_q8_1;
 // h_scratch: [rows*k, n_ff] float; out_f32: [rows, n_embd] float.
+// tc_iq=1 only for pure prefill on matching sm_120a; otherwise pass 0.
 int32_t dsv41_moe_forward_grouped(
     Dsv41GroupedWorkspace* ws,
     const float* x_f32,
@@ -295,7 +296,7 @@ int32_t dsv41_moe_forward_grouped(
     int32_t n_embd,
     int32_t n_ff,
     float swiglu_limit,
-    void* stream
+    void* stream, int tc_iq
 );
 
 #ifdef __cplusplus

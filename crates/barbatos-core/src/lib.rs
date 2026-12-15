@@ -3,6 +3,9 @@
 pub mod coupling;
 pub mod dflash2;
 pub mod dsv41;
+#[cfg(test)]
+#[path = "tc_iq_parity.rs"]
+mod dsv41_tc_iq_parity;
 pub mod dual_motor;
 pub mod executor;
 pub mod qwen4;
