@@ -182,7 +182,7 @@ impl Qwen4Executor {
     /// Prompt-Lookup n-gram suffix matcher (inspired by qwengine): scans recent prompt+output history
     /// for the latest matching 6-token or 4-token suffix ending at `anchor_token`, proposing up to
     /// `n_drafts` continuation tokens in <3us on CPU (skips entire 5-layer GPU draft pass!).
-    fn prompt_lookup_draft(
+    pub(super) fn prompt_lookup_draft(
         history: &[u32],
         anchor_token: u32,
         n_drafts: usize,
@@ -743,6 +743,20 @@ impl Qwen4Executor {
                 .ensure_batch_lanes(b_len, self.weights.geometry.n_vocab)?;
             self.batch_graphs.clear();
             self.batch_spec_graphs.clear();
+            self.packed_spec_graphs.clear();
+        }
+
+        // Opt-in packed nonuniform-lane verification (13..=16 lanes, at most 24 rows).
+        // Must run BEFORE the rectangular `all_ready` gate so one lane without context
+        // headroom cannot force plain 1-token decode for the whole batch.
+        #[cfg(target_os = "linux")]
+        if super::packed_verify::packed_verify_enabled()
+            && super::qwen4_batch_spec_max_b() == QWEN4_BATCH_SPEC_MAX_B_EXTENDED
+            && (13..=QWEN4_BATCH_SPEC_MAX_B_EXTENDED).contains(&b_len)
+        {
+            return self.speculative_packed_batch_step_sampled(
+                slots, anchors, histories, samplings, overlay,
+            );
         }
 
         // Check every lane is DFlash2-ready and has context headroom for k_steps
@@ -1500,6 +1514,7 @@ impl Qwen4Executor {
 
         Ok(results)
     }
+
 }
 
 /// Apply the proposed batch confidence prefix rule (`df2_batch_conf`, matching the
