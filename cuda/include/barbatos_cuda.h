@@ -1201,8 +1201,72 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32(
     void* stream
 );
 
-// Runtime QSA decode split-K selector (clamped to 8, 16, or 32; default 32).
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_multi_f32(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const void* slots_dev,
+    void* out_q8,
+    void* split_scratch,
+    const int32_t* pos_dev,
+    int32_t total_rows,
+    int32_t k_steps,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_multi_nvfp4_f32(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const void* slots_dev,
+    void* out_q8,
+    void* split_scratch,
+    const int32_t* pos_dev,
+    int32_t total_rows,
+    int32_t k_steps,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+);
+
+// Standalone Stage-0 sparse indexer entrypoints + scratch layout introspection (parity & bench).
+void barbatos_qwen4_qsa_scratch_sel_layout(
+    size_t* row_stride,
+    size_t* off_sel_blk,
+    size_t* off_sel_cnt
+);
+
+int32_t barbatos_qwen4_qsa_sparse_select_f32(
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    void* split_scratch,
+    int32_t rows,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t budget,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_sparse_select_batch_f32(
+    const float* idx_q,
+    const void* slots_dev,
+    void* split_scratch,
+    const int32_t* pos_dev,
+    int32_t total_rows,
+    int32_t k_steps,
+    int32_t budget,
+    void* stream
+);
+
+// Runtime QSA decode split-K selector (0 = batch-adaptive auto; explicit 8, 16, 32, or 64).
 void barbatos_set_qsa_split_k(int32_t split_k);
+
+// Runtime QSA decode radix indexer override (<0 = env default, 0 = legacy 64-bin, >0 = 1-pass FP16-radix).
+void barbatos_set_qsa_radix_decode(int32_t enabled);
 
 int32_t barbatos_moe_route_softmax_zero_1row(
     const float* logits,

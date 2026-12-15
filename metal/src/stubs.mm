@@ -178,6 +178,18 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_nvfp4_f32(const float* q, c
     return barbatos_metal::set_error(-1, "barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_nvfp4_f32: not yet implemented on Metal backend");
 }
 
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_multi_nvfp4_f32(const float* q, const float* gate, const float* idx_q, const void* slots_dev, void* out_q8, void* split_scratch, const int32_t* pos_dev, int32_t total_rows, int32_t k_steps, int32_t n_head, int32_t n_head_kv, int32_t budget, void* stream) {
+    return barbatos_metal::set_error(-1, "barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_multi_nvfp4_f32: not yet implemented on Metal backend");
+}
+
+int32_t barbatos_qwen4_qsa_sparse_select_f32(const float* idx_q, const uint8_t* idx_k_blk, void* split_scratch, int32_t rows, int32_t pos_start, const int32_t* pos_dev, int32_t budget, void* stream) {
+    return barbatos_metal::set_error(-1, "barbatos_qwen4_qsa_sparse_select_f32: not yet implemented on Metal backend");
+}
+
+int32_t barbatos_qwen4_qsa_sparse_select_batch_f32(const float* idx_q, const void* slots_dev, void* split_scratch, const int32_t* pos_dev, int32_t total_rows, int32_t k_steps, int32_t budget, void* stream) {
+    return barbatos_metal::set_error(-1, "barbatos_qwen4_qsa_sparse_select_batch_f32: not yet implemented on Metal backend");
+}
+
 int32_t barbatos_qwen4_qsa_kv_commit_nvfp4_f32(const float* k_proj, const float* v_proj, const float* k_norm, uint8_t* k_cache, uint8_t* v_cache, uint8_t* k_scl, uint8_t* v_scl, int32_t rows, int32_t pos_start, int32_t max_ctx, int32_t n_head_kv, int32_t head_dim, int32_t n_rot, float rope_theta, float eps, void* stream) {
     return barbatos_metal::set_error(-1, "barbatos_qwen4_qsa_kv_commit_nvfp4_f32: not yet implemented on Metal backend");
 }

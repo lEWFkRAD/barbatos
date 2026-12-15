@@ -1108,4 +1108,28 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32(
     );
 }
 
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_multi_f32(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const void* slots_dev,
+    void* out_q8,
+    void* split_scratch,
+    const int32_t* pos_dev,
+    int32_t total_rows,
+    int32_t k_steps,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+) {
+    if (total_rows <= 0) return 0;
+    if (k_steps <= 0 || k_steps > 8 || (total_rows % k_steps) != 0) {
+        return set_error(-1, "qwen4_qsa_attn_gate_splitk_q8_batch_multi_f32: invalid k_steps");
+    }
+    return barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32(
+        q, gate, idx_q, slots_dev, out_q8, split_scratch, pos_dev,
+        total_rows, n_head, n_head_kv, budget, stream);
+}
+
 } // extern "C"
