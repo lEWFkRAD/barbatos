@@ -436,7 +436,7 @@ impl Qwen4Executor {
                 &self.stream,
             )?;
         }
-        self.scratch.pen_descs_dev.copy_from_host_async(
+        self.scratch.draft_pen_descs_dev.copy_from_host_async(
             &self.scratch.pen_descs_pinned.as_slice()[..total_rows * desc_size],
             &self.stream,
         )?;
