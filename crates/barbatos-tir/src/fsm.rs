@@ -18,8 +18,8 @@ use serde_json::{json, Value};
 
 use crate::batch::{default_max_batch_size, parse_tool_batch_json, TirBatchJournalEntry};
 use crate::security::{
-    classify_readonly_terminal, classify_readonly_terminal_chain, is_denied_sensitive_path,
-    is_denied_sensitive_path_in_cwd, is_readonly_execute_code,
+    build_cua_inspect_params, classify_readonly_terminal, classify_readonly_terminal_chain,
+    is_denied_sensitive_path, is_denied_sensitive_path_in_cwd, is_readonly_execute_code,
 };
 use crate::tier0::extract_calc_arg;
 use crate::worker_client::DEFAULT_WORKER_TIMEOUT;
@@ -52,6 +52,7 @@ pub const TIER1_KERNEL_NAMES: &[&str] = &[
     "fs_inspect",
     "kb_recall",
     "sys_probe",
+    "cua_inspect",
     "fork_think",
     "motor_consult",
     "motor_delegate",
@@ -948,7 +949,7 @@ impl TirSessionFsm {
             };
         }
 
-        // 2. Tier-1 native kernel syscalls (fs_inspect, kb_recall, sys_probe, fork_think, sandbox_*)
+        // 2. Tier-1 native kernel syscalls (fs_inspect, kb_recall, sys_probe, cua_inspect, fork_think, sandbox_*)
         if TIER1_KERNEL_NAMES.contains(&name) && !client_owned {
             if !self.config.kernel_enabled() {
                 return TirDispatchDecision::RefusedTier1 {
@@ -1069,6 +1070,25 @@ impl TirSessionFsm {
                     tasks,
                     max_tokens,
                     summary,
+                };
+            }
+
+            if name == "cua_inspect" {
+                let params = match build_cua_inspect_params(&call.arguments) {
+                    Ok(p) => p,
+                    Err(reason) => {
+                        return TirDispatchDecision::RefusedTier1 {
+                            tool_name: call.name.clone(),
+                            reason,
+                        };
+                    }
+                };
+                let cua_tool = params["tool"].as_str().unwrap_or("").to_string();
+                return TirDispatchDecision::InterceptTier1 {
+                    tool_name: call.name.clone(),
+                    worker_method: "cua_inspect".to_string(),
+                    worker_params: params,
+                    summary: format!("cua_inspect({cua_tool})"),
                 };
             }
 

@@ -24,10 +24,11 @@ pub use fsm::{
     TIER0_TOOL_NAMES, TIER1_KERNEL_NAMES,
 };
 pub use security::{
-    classify_readonly_terminal, classify_readonly_terminal_chain, is_denied_sensitive_path,
-    is_denied_sensitive_path_in_cwd, is_forwarding_header, is_readonly_execute_code,
-    is_strict_loopback, redact_secrets, validate_python_code, AuthDecision, AuthDenyReason,
-    ReadOnlyRpc, TirSecurityGate,
+    build_cua_inspect_params, classify_readonly_terminal, classify_readonly_terminal_chain,
+    is_allowed_cua_inspect_tool, is_denied_sensitive_path, is_denied_sensitive_path_in_cwd,
+    is_forwarding_header, is_readonly_execute_code, is_strict_loopback, redact_secrets,
+    validate_python_code, AuthDecision, AuthDenyReason, ReadOnlyRpc, TirSecurityGate,
+    CUA_INSPECT_DEFAULT_MAX_CHARS, CUA_INSPECT_MAX_CHARS_LIMIT, CUA_INSPECT_READONLY_TOOLS,
 };
 pub use tier0::{
     extract_calc_arg, CtxInfo, Tier0Engine, Tier0Result, DEFAULT_PYTHON_CALC_TIMEOUT,
@@ -1843,5 +1844,178 @@ safe_text=hello_world
 
         server.abort();
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    // =========================================================================
+    // 5. Read-only CUA inspection syscall (`cua_inspect`)
+    // =========================================================================
+
+    #[test]
+    fn cua_inspect_allowlist_and_param_parsing() {
+        assert_eq!(
+            CUA_INSPECT_READONLY_TOOLS,
+            &[
+                "get_screen_size",
+                "list_windows",
+                "list_apps",
+                "get_window_state",
+                "get_cursor_position",
+                "verify_state",
+                "parse_visual_regions",
+            ]
+        );
+        for tool in CUA_INSPECT_READONLY_TOOLS {
+            assert!(is_allowed_cua_inspect_tool(tool), "{tool} must be allowed");
+        }
+        for denied in [
+            "",
+            "click",
+            "type_text",
+            "key_press",
+            "screenshot",
+            "get_screenshot",
+            "drag",
+            "GET_SCREEN_SIZE",
+        ] {
+            assert!(
+                !is_allowed_cua_inspect_tool(denied),
+                "mutating/unknown tool {denied:?} must be denied"
+            );
+        }
+
+        // Sanitizes payload: only tool/args/max_chars survive, args object preserved.
+        let params = build_cua_inspect_params(&json!({
+            "tool": "get_window_state",
+            "args": {"window_id": 42, "include_tree": true},
+            "max_chars": 512,
+            "extra_injected": "drop me"
+        }))
+        .unwrap();
+        assert_eq!(
+            params,
+            json!({
+                "tool": "get_window_state",
+                "args": {"window_id": 42, "include_tree": true},
+                "max_chars": 512
+            })
+        );
+
+        // Missing/null args default to {} and missing max_chars uses the default budget.
+        let params = build_cua_inspect_params(&json!({"tool": "get_screen_size"})).unwrap();
+        assert_eq!(
+            params,
+            json!({
+                "tool": "get_screen_size",
+                "args": {},
+                "max_chars": CUA_INSPECT_DEFAULT_MAX_CHARS
+            })
+        );
+        let params =
+            build_cua_inspect_params(&json!({"tool": "list_windows", "args": null})).unwrap();
+        assert_eq!(params["args"], json!({}));
+
+        // max_chars is clamped into 1..=CUA_INSPECT_MAX_CHARS_LIMIT.
+        let zero = build_cua_inspect_params(&json!({"tool": "list_apps", "max_chars": 0})).unwrap();
+        assert_eq!(zero["max_chars"], json!(CUA_INSPECT_DEFAULT_MAX_CHARS));
+        let huge =
+            build_cua_inspect_params(&json!({"tool": "list_apps", "max_chars": 9_999_999}))
+                .unwrap();
+        assert_eq!(huge["max_chars"], json!(CUA_INSPECT_MAX_CHARS_LIMIT));
+
+        // Empty / non-allowlisted tool and non-object args are hard errors.
+        assert!(build_cua_inspect_params(&json!({})).is_err());
+        assert!(build_cua_inspect_params(&json!({"tool": "  "})).is_err());
+        let err = build_cua_inspect_params(&json!({"tool": "click", "args": {"x": 1}}))
+            .unwrap_err();
+        assert!(err.contains("not an allowlisted read-only CUA tool"), "{err}");
+        let err = build_cua_inspect_params(&json!({"tool": "list_windows", "args": ["bad"]}))
+            .unwrap_err();
+        assert!(err.contains("must be a JSON object"), "{err}");
+    }
+
+    #[test]
+    fn cua_inspect_dispatches_to_tier1_worker_and_refuses_unlisted_tools() {
+        let fsm = TirSessionFsm::new(TirSessionConfig {
+            mode: TirMode::KernelMerge,
+            tier1_authorized: true,
+            readonly_only: true,
+            cwd: Some("/home/jeffrey-watts/barbatos".to_string()),
+            ..Default::default()
+        });
+
+        let dec = fsm.decide(&ToolCall {
+            name: "cua_inspect".into(),
+            arguments: json!({
+                "tool": "get_window_state",
+                "args": {"window_id": 7},
+                "max_chars": 256
+            }),
+            raw_payload: String::new(),
+        });
+        match dec {
+            TirDispatchDecision::InterceptTier1 {
+                worker_method,
+                worker_params,
+                summary,
+                ..
+            } => {
+                assert_eq!(worker_method, "cua_inspect");
+                assert_eq!(
+                    worker_params,
+                    json!({
+                        "tool": "get_window_state",
+                        "args": {"window_id": 7},
+                        "max_chars": 256
+                    })
+                );
+                assert_eq!(summary, "cua_inspect(get_window_state)");
+            }
+            other => panic!("expected InterceptTier1, got {other:?}"),
+        }
+
+        // Read-only CUA syscall is parallel-eligible and dedups canonically.
+        let dec_parallel = fsm.decide(&ToolCall {
+            name: "cua_inspect".into(),
+            arguments: json!({"tool": "get_screen_size", "args": {}}),
+            raw_payload: String::new(),
+        });
+        assert!(is_decision_parallel_eligible(&dec_parallel));
+        assert_eq!(
+            canonical_dedup_key(&dec_parallel).unwrap(),
+            r#"t1:cua_inspect:{"args":{},"max_chars":8000,"tool":"get_screen_size"}"#
+        );
+        assert!(READONLY_WORKER_METHODS.contains(&"cua_inspect"));
+
+        // Non-allowlisted / mutating CUA tool must be refused, never dispatched.
+        let refused = fsm.decide(&ToolCall {
+            name: "cua_inspect".into(),
+            arguments: json!({"tool": "click", "args": {"x": 10, "y": 20}}),
+            raw_payload: String::new(),
+        });
+        assert!(
+            matches!(refused, TirDispatchDecision::RefusedTier1 { .. }),
+            "click must be refused, got {refused:?}"
+        );
+
+        // Malformed args must be refused.
+        let refused = fsm.decide(&ToolCall {
+            name: "cua_inspect".into(),
+            arguments: json!({"tool": "list_windows", "args": "not-an-object"}),
+            raw_payload: String::new(),
+        });
+        assert!(matches!(refused, TirDispatchDecision::RefusedTier1 { .. }));
+
+        // Unauthorized callers cannot reach cua_inspect even with an allowlisted tool.
+        let unauth = TirSessionFsm::new(TirSessionConfig {
+            mode: TirMode::KernelMerge,
+            tier1_authorized: false,
+            ..Default::default()
+        });
+        let refused = unauth.decide(&ToolCall {
+            name: "cua_inspect".into(),
+            arguments: json!({"tool": "list_windows"}),
+            raw_payload: String::new(),
+        });
+        assert!(matches!(refused, TirDispatchDecision::RefusedTier1 { .. }));
     }
 }
