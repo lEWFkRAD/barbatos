@@ -1454,10 +1454,13 @@ impl Qwen4PeerRuntime {
             stop_tail: String,
             hit_stop_seq: bool,
         }
+        const QWEN4_LOOKUP_HISTORY_CAP: usize = 262_144;
         let max_batch_size = tir_fsm.max_batch_size();
-        let mut history_init = Vec::with_capacity(prompt_ids.len().min(8192) + max_tokens);
-        let h_start = prompt_ids.len().saturating_sub(8192);
+        let h_start = prompt_ids.len().saturating_sub(QWEN4_LOOKUP_HISTORY_CAP);
+        let mut history_init =
+            Vec::with_capacity((prompt_ids.len() - h_start).saturating_add(max_tokens));
         history_init.extend_from_slice(&prompt_ids[h_start..]);
+        slot.prompt_lookup_index.sync_history(&history_init);
         let stop_sequences = prepared.stop_sequences;
         let max_stop_len = stop_sequences.iter().map(|s| s.len()).max().unwrap_or(0);
         let mut ps = StreamParseState {

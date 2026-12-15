@@ -118,6 +118,21 @@ extern "C" {
         token_counts_dev: *const u16,
         stream: *mut c_void,
     ) -> i32;
+    #[cfg(not(target_os = "macos"))]
+    pub fn barbatos_spec_reject_verify_f32(
+        verify_logits: *const f32,
+        draft_ids: *const i32,
+        draft_q_ids: *const i32,
+        draft_q_probs: *const f32,
+        valid_drafts_dev: *const i32,
+        sample_params_dev: *const c_void,
+        batch: i32,
+        k_steps: i32,
+        vocab: i32,
+        out_tokens: *mut i32,
+        out_keep_lens: *mut i32,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn barbatos_graph_begin_capture(stream: *mut c_void) -> i32;
     pub fn barbatos_graph_end_capture(stream: *mut c_void, out_exec: *mut *mut c_void) -> i32;
     pub fn barbatos_graph_launch(exec: *mut c_void, stream: *mut c_void) -> i32;

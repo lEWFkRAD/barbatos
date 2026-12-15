@@ -3,7 +3,7 @@
 //! oldest first, preallocated once, and never needs a timestamp or rollover.
 use std::collections::HashMap;
 
-type Key = (usize, usize, bool);
+type Key = (usize, usize, bool, u8);
 
 pub(super) struct DraftCache<V, const N: usize> {
     entries: HashMap<Key, V>,
@@ -25,6 +25,13 @@ impl<V, const N: usize> DraftCache<V, N> {
         self.entries.clear();
         if let Some(order) = &mut self.order {
             order.clear();
+        }
+    }
+
+    pub(super) fn retain(&mut self, mut pred: impl FnMut(&Key) -> bool) {
+        self.entries.retain(|k, _| pred(k));
+        if let Some(order) = &mut self.order {
+            order.retain(|k| self.entries.contains_key(k));
         }
     }
 
@@ -95,9 +102,9 @@ mod tests {
     fn never(_: &mut HashMap<Key, usize>, _: usize) {
         panic!("legacy eviction in LRU")
     }
-    const A: Key = (1, 7, true);
-    const B: Key = (1, 1, true);
-    const C: Key = (1, 1, false);
+    const A: Key = (1, 7, true, 0);
+    const B: Key = (1, 1, true, 0);
+    const C: Key = (1, 1, false, 0);
 
     #[test]
     fn mixed_widths_head_depth_and_reinsert() {
@@ -110,7 +117,7 @@ mod tests {
         c.admit(A, 4, never, ok).unwrap();
         assert_eq!(c.len(), 2);
         assert_eq!(c.entries[&A], 4);
-        c.admit((16, 1, true), 5, never, ok).unwrap();
+        c.admit((16, 1, true, 0), 5, never, ok).unwrap();
         assert!(!c.try_hit(C, ok).unwrap());
         c.clear();
         assert_eq!(c.len(), 0);
@@ -174,7 +181,7 @@ mod tests {
         let addr = c.order.as_ref().unwrap().as_ptr();
         let mut recent = Vec::new();
         for i in 0..10000usize {
-            let k = (1 + i % 8, 1 + (i / 11) % 3, i % 5 != 0);
+            let k = (1 + i % 8, 1 + (i / 11) % 3, i % 5 != 0, (i % 4) as u8);
             let hit = c.try_hit(k, ok).unwrap();
             assert_eq!(hit, recent.contains(&k));
             if !hit {
