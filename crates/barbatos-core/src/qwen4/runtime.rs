@@ -477,6 +477,11 @@ impl Qwen4PeerRuntime {
         )
     }
 
+    /// Latched process-wide Qwen4 speculative / wide-kernel flags for status reporting.
+    pub fn spec_flags_snapshot(&self) -> super::SpecFlagsSnapshot {
+        super::SpecFlagsSnapshot::current()
+    }
+
     /// Apply an explicit speculative-method selection (see
     /// `Qwen4Executor::set_spec_method` — hard-fails if the requested
     /// drafter is not attached).

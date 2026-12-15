@@ -51,6 +51,40 @@ impl Paths {
     }
 }
 
+/// Latched snapshot of the process-wide Qwen4 speculative / wide-kernel flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SpecFlagsSnapshot {
+    pub wide_spec: bool,
+    pub spec16: bool,
+    pub draft_lru: bool,
+    pub hc32: bool,
+    pub shexp32: bool,
+    pub head32: bool,
+    pub gemm32: bool,
+    pub max_batch_decode: usize,
+}
+
+impl SpecFlagsSnapshot {
+    pub fn current() -> Self {
+        static SNAP: OnceLock<SpecFlagsSnapshot> = OnceLock::new();
+        *SNAP.get_or_init(|| {
+            let enabled = |name| std::env::var(name).as_deref() == Ok("1");
+            let paths = Paths::configured();
+            Self {
+                wide_spec: cfg!(target_os = "linux")
+                    && enabled("BARBATOS_QWEN4_WIDE_SPEC_BATCH"),
+                spec16: enabled("BARBATOS_QWEN4_SPEC16"),
+                draft_lru: enabled("BARBATOS_QWEN4_DRAFT_LRU"),
+                hc32: paths.hc,
+                shexp32: paths.shared,
+                head32: paths.head,
+                gemm32: paths.gemm,
+                max_batch_decode: super::qwen4_batch_spec_max_b(),
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,6 +147,25 @@ mod tests {
             assert_eq!(got.gemm, selected.gemm);
         }
     }
+    #[test]
+    fn snapshot_serializes_all_keys() {
+        let v = serde_json::to_value(SpecFlagsSnapshot::current()).unwrap();
+        let obj = v.as_object().expect("snapshot must serialize as an object");
+        for key in [
+            "wide_spec",
+            "spec16",
+            "draft_lru",
+            "hc32",
+            "shexp32",
+            "head32",
+            "gemm32",
+            "max_batch_decode",
+        ] {
+            assert!(obj.contains_key(key), "missing key {key}");
+        }
+        assert_eq!(obj.len(), 8);
+    }
+
     #[test]
     fn latched_mode_matches_process() {
         let p = Paths::configured();

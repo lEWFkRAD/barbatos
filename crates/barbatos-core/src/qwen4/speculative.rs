@@ -747,7 +747,10 @@ impl Qwen4Executor {
 
         // Check every lane is DFlash2-ready and has context headroom for k_steps
         let max_supported_ctx = QWEN4_QSA_MAX_IDX_BLOCKS * 4;
-        let df2_ref = self.dflash2.as_ref().unwrap();
+        let df2_ref = self
+            .dflash2
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("DFlash2 runtime not attached for batch speculative step"))?;
         let all_ready = slots.iter().all(|s| {
             s.pos
                 .checked_add(k_steps)
@@ -803,7 +806,10 @@ impl Qwen4Executor {
         }
         if !gpu_indices.is_empty() {
             let backend = Qwen4DraftBackend::gpu(&self.weights, &self.stream);
-            let df2 = self.dflash2.as_mut().unwrap();
+            let df2 = self
+                .dflash2
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("DFlash2 runtime not attached for batch draft"))?;
             if gpu_indices.len() == 1 {
                 let bi = gpu_indices[0];
                 let (d_ids, scores) = df2
@@ -1036,11 +1042,12 @@ impl Qwen4Executor {
                     let row = bi * k_steps + r;
                     tok_p[row] = flat_tokens[row] as i32;
                     pos_p[row] = pos0s_i32[bi] + r as i32;
-                    params_p[row] = Self::make_sample_param_gpu(
-                        samplings[bi],
-                        ((pos0s[bi] + r) as u64) ^ ((bi as u64) << 32) ^ ((r as u64) << 44),
-                        true,
-                    );
+                    let salt = if samplings[bi].seed.is_some() {
+                        ((pos0s[bi] + r) as u64).wrapping_add(1)
+                    } else {
+                        ((pos0s[bi] + r) as u64) ^ ((bi as u64) << 32) ^ ((r as u64) << 44)
+                    };
+                    params_p[row] = Self::make_sample_param_gpu(samplings[bi], salt, true);
                 }
             }
         }
@@ -1196,7 +1203,10 @@ impl Qwen4Executor {
 
         let (t_verify_ms, t_s2, keep_lens_h, results) = if on_device_accept {
             {
-                let bsnap = self.batch_spec.as_mut().unwrap();
+                let bsnap = self
+                    .batch_spec
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("batch spec scratch not allocated"))?;
                 let n_lin_active = n_lin_visits.min(bsnap.n_lin_alloc);
                 let conv_ptrs_all = self.scratch.batch_gdn_ptrs.as_ptr() as *const u64;
                 let ssm_ptrs_all = unsafe { conv_ptrs_all.add(n_lin_visits * b_len) };
@@ -1268,7 +1278,10 @@ impl Qwen4Executor {
             }
             .to_vec();
             let keep_lens_h: Vec<i32> = {
-                let bsnap = self.batch_spec.as_ref().unwrap();
+                let bsnap = self
+                    .batch_spec
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("batch spec scratch not allocated"))?;
                 unsafe {
                     std::slice::from_raw_parts(bsnap.keep_lens_pinned.as_ptr() as *const i32, b_len)
                 }
@@ -1304,7 +1317,7 @@ impl Qwen4Executor {
             // Legacy host-side acceptance path (default for A/B).
             self.batch_spec
                 .as_ref()
-                .unwrap()
+                .ok_or_else(|| anyhow::anyhow!("batch spec scratch not allocated"))?
                 .verify_argmax
                 .copy_to_host_async(
                     &mut self.scratch.sample_out_pinned.as_mut_slice()[..total_rows * 4],
@@ -1353,7 +1366,10 @@ impl Qwen4Executor {
 
             // 6. Commit/rollback ALL `B` lanes x ALL `n_lin` GDN visits in 2 single GPU launches!
             {
-                let bsnap = self.batch_spec.as_mut().unwrap();
+                let bsnap = self
+                    .batch_spec
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("batch spec scratch not allocated"))?;
                 let n_lin_active = n_lin_visits.min(bsnap.n_lin_alloc);
                 unsafe {
                     let kl_p = std::slice::from_raw_parts_mut(
@@ -1429,7 +1445,10 @@ impl Qwen4Executor {
         //    in ONE batched 6-launch pass (reads fc & 5x wk/wv ONCE instead of B×!).
         {
             let backend = Qwen4DraftBackend::stream_only(&self.stream);
-            let df2 = self.dflash2.as_mut().unwrap();
+            let df2 = self
+                .dflash2
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("DFlash2 runtime not attached for commit"))?;
             let start_idxs: Vec<usize> = (0..b_len).map(|bi| bi * k_steps).collect();
             let counts: Vec<usize> = keep_lens_h.iter().map(|&k| k as usize).collect();
             let mut spec_refs: Vec<&mut super::slot::Qwen4SpecSlotState> =

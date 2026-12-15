@@ -169,55 +169,6 @@ fn kv4_shadow_ptrs(
 }
 
 impl Qwen4Executor {
-    // Caller has already produced h_norm and Q8_1 input. All three multi-row
-    // sites require rank 256, HC count 4, and both SoA matrices. The ordinary
-    // decode/mixed logits path has its own sliced row count and stays separate.
-    fn project_multi_hc(
-        ctx: &ForwardCtx,
-        scratch: &mut Qwen4Scratch,
-        stream: &CudaStream,
-        hc: &Qwen4HcWeights,
-        inject: bool,
-        save_mixed: bool,
-    ) -> Result<()> {
-        let down = hc.down_q8_soa.as_ref().unwrap().as_ptr();
-        let up = hc.up_q8_soa.as_ref().unwrap().as_ptr();
-        let norm = scratch.h_norm.as_ptr() as *const f32;
-        let z = scratch.hc_z.as_mut_ptr() as *mut f32;
-        let inj = scratch.hc_inj.as_mut_ptr() as *mut f32;
-        let acts = scratch.q8_act.as_mut_ptr();
-        let weight = hc.inject.as_ref().filter(|_| inject)
-            .map_or(std::ptr::null(), |w| w.as_ptr() as *const u16);
-        let mixed = if save_mixed {
-            scratch.branch_in.as_mut_ptr() as *mut f32
-        } else {
-            std::ptr::null_mut()
-        };
-        let st = stream.raw();
-        let rows = ctx.rows_i;
-        #[cfg(target_os = "linux")]
-        if ctx.rows > QWEN4_MAX_BATCH_DECODE {
-            debug_assert!(if inject { ctx.fast.hc } else { ctx.fast.head });
-            check(unsafe {
-                ffi::barbatos_qwen4_hc_verify32_f32(
-                    down, up, weight, norm, acts, z, inj, mixed, rows, st,
-                )
-            })?;
-            return Ok(());
-        }
-        check(unsafe {
-            ffi::barbatos_qwen4_hc_down_q8_silu_inject_multi_f32(
-                down, weight, acts, norm, z, inj, rows, 256, ctx.hc_dim, ctx.hc_c, st,
-            )
-        })?;
-        check(unsafe {
-            ffi::barbatos_qwen4_hc_up_q8_mix_q8_multi_f32(
-                up, z, norm, mixed, acts, rows, ctx.h_dim, 256, st,
-            )
-        })?;
-        Ok(())
-    }
-
     fn run_hc_pre(
         g: &barbatos_loader::Qwen4ModelGeometry,
         scratch: &mut Qwen4Scratch,
@@ -1749,9 +1700,15 @@ impl Qwen4Executor {
                 match target {
                     Qwen4SlotTarget::Single(slot) => {
                         if capture_spec_snaps && rows > 1 && self.spec_snap.is_some() {
-                            let ple_snaps_ptr =
-                                self.spec_snap.as_mut().unwrap().ple_conv_snaps.as_mut_ptr()
-                                    as *mut f32;
+                            let ple_snaps_ptr = self
+                                .spec_snap
+                                .as_mut()
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("Qwen4 PLE snap: spec_snap scratch is missing")
+                                })?
+                                .ple_conv_snaps
+                                .as_mut_ptr()
+                                as *mut f32;
                             check(unsafe {
                                 ffi::barbatos_qwen4_ple_dilated_conv_add_snap_f32(
                                     self.scratch.h_cur.as_mut_ptr() as *mut f32,
@@ -1954,11 +1911,16 @@ impl Qwen4Executor {
                         )
                     })?;
                 }
-                Self::project_multi_hc(
-                    ctx,
+                super::verify_dispatch::project_multi_hc(
+                    ctx.fast,
                     &mut self.scratch,
                     &self.stream,
                     hc,
+                    ctx.rows,
+                    ctx.rows_i,
+                    ctx.h_dim,
+                    ctx.hc_c,
+                    ctx.hc_dim,
                     true,
                     next_attn_tap_slot.is_some(),
                 )?;
@@ -2032,70 +1994,46 @@ impl Qwen4Executor {
         let gemm_tiles = (conv_dim as i32 + 15) / 16
             + (v_dim as i32 + 15) / 16
             + ((g.ssm_val_heads as i32) + 15) / 16 * 2;
-        let gemm32 = ctx.fast.gemm && (h_dim & 127) == 0 && gemm_tiles >= 200;
-        #[cfg(target_os = "linux")]
-        if gemm32 {
-            check(unsafe {
-                ffi::barbatos_qwen4_gemm_q6_verify32_f32(
-                    gdn.attn_qkv.as_ptr(),
-                    self.scratch.qkv_buf.as_mut_ptr() as *mut f32,
-                    conv_dim as i32,
-                    gdn.attn_gate.as_ptr(),
-                    self.scratch.z_gate.as_mut_ptr() as *mut f32,
-                    v_dim as i32,
-                    gdn.ssm_alpha.as_ptr(),
-                    self.scratch.gdn_alpha.as_mut_ptr() as *mut f32,
-                    g.ssm_val_heads as i32,
-                    gdn.ssm_beta.as_ptr(),
-                    self.scratch.gdn_beta.as_mut_ptr() as *mut f32,
-                    g.ssm_val_heads as i32,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    self.scratch.q8_act.as_ptr(),
-                    rows_i,
-                    h_dim,
-                    st,
-                )
-            })?;
-        }
-        if !gemm32 {
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
-                    gdn.attn_qkv.as_ptr(),
-                    self.scratch.qkv_buf.as_mut_ptr() as *mut f32,
-                    conv_dim as i32,
-                    gdn.attn_gate.as_ptr(),
-                    self.scratch.z_gate.as_mut_ptr() as *mut f32,
-                    v_dim as i32,
-                    gdn.ssm_alpha.as_ptr(),
-                    self.scratch.gdn_alpha.as_mut_ptr() as *mut f32,
-                    g.ssm_val_heads as i32,
-                    gdn.ssm_beta.as_ptr(),
-                    self.scratch.gdn_beta.as_mut_ptr() as *mut f32,
-                    g.ssm_val_heads as i32,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    self.scratch.q8_act.as_ptr(),
-                    rows_i,
-                    h_dim,
-                    st,
-                )
-            })?;
-        }
+        let route = super::verify_dispatch::gemm_q6_route(
+            cfg!(target_os = "linux"),
+            ctx.fast.gemm,
+            rows,
+            h_dim as usize,
+            gemm_tiles,
+        );
+        super::verify_dispatch::launch_gemm_q6(
+            route,
+            gdn.attn_qkv.as_ptr(),
+            self.scratch.qkv_buf.as_mut_ptr() as *mut f32,
+            conv_dim as i32,
+            gdn.attn_gate.as_ptr(),
+            self.scratch.z_gate.as_mut_ptr() as *mut f32,
+            v_dim as i32,
+            gdn.ssm_alpha.as_ptr(),
+            self.scratch.gdn_alpha.as_mut_ptr() as *mut f32,
+            g.ssm_val_heads as i32,
+            gdn.ssm_beta.as_ptr(),
+            self.scratch.gdn_beta.as_mut_ptr() as *mut f32,
+            g.ssm_val_heads as i32,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+            self.scratch.q8_act.as_ptr(),
+            rows_i,
+            h_dim,
+            st,
+        )?;
         prof.lap(ProfBucket::GdnProj, &self.stream)?;
         let mut gdn_q8_fused = false;
         match target {
             Qwen4SlotTarget::Single(slot) => {
                 if capture_spec_snaps && rows > 1 && self.spec_snap.is_some() {
-                    let snap = self.spec_snap.as_mut().unwrap();
+                    let snap = self.spec_snap.as_mut().ok_or_else(|| {
+                        anyhow::anyhow!("Qwen4 GDN snap: spec_snap scratch is missing")
+                    })?;
                     let conv_snap_ptr = unsafe {
                         (snap.gdn_conv_snaps_all.as_mut_ptr() as *mut f32)
                             .add(lin_idx * QDF2_MAX_DRAFTS * snap.conv_step_elems)
@@ -2448,64 +2386,38 @@ impl Qwen4Executor {
             + (kv_dim + 15) / 16
             + ((g.indexer_n_heads * g.indexer_head_dim) as i32 + 15) / 16
             + (g.indexer_head_dim as i32 + 15) / 16;
-        let gemm32 = ctx.fast.gemm && (h_dim & 127) == 0 && gemm_tiles >= 200;
-        #[cfg(target_os = "linux")]
-        if gemm32 {
-            check(unsafe {
-                ffi::barbatos_qwen4_gemm_q6_verify32_f32(
-                    qsa.attn_q.as_ptr(),
-                    self.scratch.qkv_buf.as_mut_ptr() as *mut f32,
-                    q_proj_dim,
-                    qsa.attn_k.as_ptr(),
-                    self.scratch.qsa_k.as_mut_ptr() as *mut f32,
-                    kv_dim,
-                    qsa.attn_v.as_ptr(),
-                    self.scratch.qsa_v.as_mut_ptr() as *mut f32,
-                    kv_dim,
-                    qsa.idx_q_proj.as_ptr(),
-                    self.scratch.idx_q_in.as_mut_ptr() as *mut f32,
-                    (g.indexer_n_heads * g.indexer_head_dim) as i32,
-                    qsa.idx_k_proj.as_ptr(),
-                    self.scratch.idx_k_in.as_mut_ptr() as *mut f32,
-                    g.indexer_head_dim as i32,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    self.scratch.q8_act.as_ptr(),
-                    rows_i,
-                    h_dim,
-                    st,
-                )
-            })?;
-        }
-        if !gemm32 {
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
-                    qsa.attn_q.as_ptr(),
-                    self.scratch.qkv_buf.as_mut_ptr() as *mut f32,
-                    q_proj_dim,
-                    qsa.attn_k.as_ptr(),
-                    self.scratch.qsa_k.as_mut_ptr() as *mut f32,
-                    kv_dim,
-                    qsa.attn_v.as_ptr(),
-                    self.scratch.qsa_v.as_mut_ptr() as *mut f32,
-                    kv_dim,
-                    qsa.idx_q_proj.as_ptr(),
-                    self.scratch.idx_q_in.as_mut_ptr() as *mut f32,
-                    (g.indexer_n_heads * g.indexer_head_dim) as i32,
-                    qsa.idx_k_proj.as_ptr(),
-                    self.scratch.idx_k_in.as_mut_ptr() as *mut f32,
-                    g.indexer_head_dim as i32,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    self.scratch.q8_act.as_ptr(),
-                    rows_i,
-                    h_dim,
-                    st,
-                )
-            })?;
-        }
+        let route = super::verify_dispatch::gemm_q6_route(
+            cfg!(target_os = "linux"),
+            ctx.fast.gemm,
+            rows,
+            h_dim as usize,
+            gemm_tiles,
+        );
+        super::verify_dispatch::launch_gemm_q6(
+            route,
+            qsa.attn_q.as_ptr(),
+            self.scratch.qkv_buf.as_mut_ptr() as *mut f32,
+            q_proj_dim,
+            qsa.attn_k.as_ptr(),
+            self.scratch.qsa_k.as_mut_ptr() as *mut f32,
+            kv_dim,
+            qsa.attn_v.as_ptr(),
+            self.scratch.qsa_v.as_mut_ptr() as *mut f32,
+            kv_dim,
+            qsa.idx_q_proj.as_ptr(),
+            self.scratch.idx_q_in.as_mut_ptr() as *mut f32,
+            (g.indexer_n_heads * g.indexer_head_dim) as i32,
+            qsa.idx_k_proj.as_ptr(),
+            self.scratch.idx_k_in.as_mut_ptr() as *mut f32,
+            g.indexer_head_dim as i32,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+            self.scratch.q8_act.as_ptr(),
+            rows_i,
+            h_dim,
+            st,
+        )?;
         prof.lap(ProfBucket::QsaProj, &self.stream)?;
         match target {
             Qwen4SlotTarget::Batch(slots) => {
@@ -3444,11 +3356,16 @@ impl Qwen4Executor {
                         st,
                     )
                 })?;
-                Self::project_multi_hc(
-                    ctx,
+                super::verify_dispatch::project_multi_hc(
+                    ctx.fast,
                     &mut self.scratch,
                     &self.stream,
                     hc_ffn,
+                    ctx.rows,
+                    ctx.rows_i,
+                    ctx.h_dim,
+                    ctx.hc_c,
+                    ctx.hc_dim,
                     true,
                     true,
                 )?;
@@ -3646,47 +3563,30 @@ impl Qwen4Executor {
                     )
                 })?;
             }
-            #[cfg(target_os = "linux")]
-            if ctx.fast.shared {
-                check(unsafe {
-                    ffi::barbatos_qwen4_shexp_verify32_f32(
-                        lw.ffn_gate_shexp.as_ptr(),
-                        lw.ffn_up_shexp.as_ptr(),
-                        lw.ffn_down_shexp.as_ptr(),
-                        lw.ffn_gate_inp_shexp.as_ptr() as *const u16,
-                        self.scratch.q8_act.as_ptr(),
-                        self.scratch.branch_in.as_ptr() as *const f32,
-                        self.scratch.shexp_h.as_mut_ptr() as *mut f32,
-                        self.scratch.shexp_scalar.as_mut_ptr() as *mut f32,
-                        self.scratch.branch_out.as_mut_ptr() as *mut f32,
-                        rows_i,
-                        h_dim,
-                        g.n_ff_shared as i32,
-                        h_dim,
-                        st,
-                    )
-                })?;
-            }
-            if !ctx.fast.shared {
-                check(unsafe {
-                    ffi::barbatos_q8_0_soa_shexp_fused_multi_f32(
-                        lw.ffn_gate_shexp.as_ptr(),
-                        lw.ffn_up_shexp.as_ptr(),
-                        lw.ffn_down_shexp.as_ptr(),
-                        lw.ffn_gate_inp_shexp.as_ptr() as *const u16,
-                        self.scratch.q8_act.as_ptr(),
-                        self.scratch.branch_in.as_ptr() as *const f32,
-                        self.scratch.shexp_h.as_mut_ptr(),
-                        self.scratch.shexp_scalar.as_mut_ptr() as *mut f32,
-                        self.scratch.branch_out.as_mut_ptr() as *mut f32,
-                        rows_i,
-                        h_dim,
-                        g.n_ff_shared as i32,
-                        h_dim,
-                        st,
-                    )
-                })?;
-            }
+            let route = super::verify_dispatch::shexp_route(
+                cfg!(target_os = "linux"),
+                ctx.fast.shared,
+                rows,
+                h_dim as usize,
+                g.n_ff_shared,
+            );
+            super::verify_dispatch::launch_shexp_multi(
+                route,
+                lw.ffn_gate_shexp.as_ptr(),
+                lw.ffn_up_shexp.as_ptr(),
+                lw.ffn_down_shexp.as_ptr(),
+                lw.ffn_gate_inp_shexp.as_ptr() as *const u16,
+                self.scratch.q8_act.as_ptr(),
+                self.scratch.branch_in.as_ptr() as *const f32,
+                self.scratch.shexp_h.as_mut_ptr(),
+                self.scratch.shexp_scalar.as_mut_ptr() as *mut f32,
+                self.scratch.branch_out.as_mut_ptr() as *mut f32,
+                rows_i,
+                h_dim,
+                g.n_ff_shared as i32,
+                h_dim,
+                st,
+            )?;
         } else {
             if !ffn_q8_ready {
                 check(unsafe {
@@ -4140,11 +4040,16 @@ impl Qwen4Executor {
                         )
                     })?;
                 }
-                Self::project_multi_hc(
-                    ctx,
+                super::verify_dispatch::project_multi_hc(
+                    ctx.fast,
                     &mut self.scratch,
                     &self.stream,
                     hc,
+                    ctx.rows,
+                    ctx.rows_i,
+                    ctx.h_dim,
+                    ctx.hc_c,
+                    ctx.hc_dim,
                     false,
                     false,
                 )?;
@@ -4161,13 +4066,17 @@ impl Qwen4Executor {
             }
             prof.lap(ProfBucket::Hc, &self.stream)?;
             let (vlogits_ptr, vargmax_ptr) = if is_batch_spec {
-                let bsnap = self.batch_spec.as_mut().unwrap();
+                let bsnap = self.batch_spec.as_mut().ok_or_else(|| {
+                    anyhow::anyhow!("Qwen4 verify head: batch_spec scratch is missing")
+                })?;
                 (
                     bsnap.verify_logits.as_mut_ptr() as *mut f32,
                     bsnap.verify_argmax.as_mut_ptr() as *mut i32,
                 )
             } else {
-                let snap = self.spec_snap.as_mut().unwrap();
+                let snap = self.spec_snap.as_mut().ok_or_else(|| {
+                    anyhow::anyhow!("Qwen4 verify head: spec_snap scratch is missing")
+                })?;
                 (
                     snap.verify_logits.as_mut_ptr() as *mut f32,
                     snap.verify_argmax.as_mut_ptr() as *mut i32,
@@ -4185,34 +4094,23 @@ impl Qwen4Executor {
                         )
                     })?;
                 }
-                let gemm32 = ctx.fast.gemm && g.n_vocab >= 4096 && (h_dim & 127) == 0;
-                #[cfg(target_os = "linux")]
-                if gemm32 {
-                    check(unsafe {
-                        ffi::barbatos_qwen4_gemm_preq_verify32_f32(
-                            out_q8.as_ptr(),
-                            self.scratch.q8_act.as_ptr(),
-                            vlogits_ptr,
-                            rows_i,
-                            g.n_vocab as i32,
-                            h_dim,
-                            st,
-                        )
-                    })?;
-                }
-                if !gemm32 {
-                    check(unsafe {
-                        ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                            out_q8.as_ptr(),
-                            self.scratch.q8_act.as_ptr(),
-                            vlogits_ptr,
-                            rows_i,
-                            g.n_vocab as i32,
-                            h_dim,
-                            st,
-                        )
-                    })?;
-                }
+                let route = super::verify_dispatch::lm_head_route(
+                    cfg!(target_os = "linux"),
+                    ctx.fast.gemm,
+                    rows,
+                    h_dim as usize,
+                    g.n_vocab,
+                );
+                super::verify_dispatch::launch_verify_lm_head(
+                    route,
+                    out_q8.as_ptr(),
+                    self.scratch.q8_act.as_ptr(),
+                    vlogits_ptr,
+                    rows_i,
+                    g.n_vocab as i32,
+                    h_dim,
+                    st,
+                )?;
             } else if let Some(ref out_bf) = self.weights.output {
                 check(unsafe {
                     ffi::barbatos_bf16_gemm_f32(

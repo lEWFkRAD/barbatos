@@ -735,6 +735,7 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
         "qwen4_dflash2_graph_captures": df_caps,
         "qwen4_dflash2_graph_replays": df_reps,
         "platos_key_loaded": p.platos_key_loaded(),
+        "qwen4_spec_flags": p.spec_flags_snapshot(),
     })
 }
 
@@ -1688,6 +1689,8 @@ struct ChatCompletionReq {
     #[serde(default, alias = "repeat_penalty")]
     repetition_penalty: Option<f32>,
     #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
     stop: Option<StopParam>,
     #[serde(default)]
     reasoning_effort: Option<String>,
@@ -2046,7 +2049,8 @@ async fn chat_completions(
                 turn_req.top_p,
                 turn_req.min_p,
             )
-            .with_penalties(q_presence, q_freq, q_rep);
+            .with_penalties(q_presence, q_freq, q_rep)
+            .with_seed(req.seed);
             let stop_sequences = req.stop.map(StopParam::into_vec).unwrap_or_default();
             let explicit_tir_off = headers
                 .get("x-basalt-tir")

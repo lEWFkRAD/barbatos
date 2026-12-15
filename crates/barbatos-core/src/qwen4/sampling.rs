@@ -18,6 +18,8 @@ pub struct Qwen4SamplingParams {
     pub presence_penalty: f32,
     pub frequency_penalty: f32,
     pub repetition_penalty: f32,
+    /// Optional OpenAI-style explicit sampling seed. When `None`, entropy advances per call.
+    pub seed: Option<u64>,
     /// Optional hard-banned token IDs (masked to `-1e30f` inside `barbatos_apply_penalties_f32`).
     pub banned_tokens: [u32; 4],
     pub banned_len: u8,
@@ -33,6 +35,7 @@ impl Qwen4SamplingParams {
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
             repetition_penalty: 1.0,
+            seed: None,
             banned_tokens: [0; 4],
             banned_len: 0,
         }
@@ -53,6 +56,7 @@ impl Qwen4SamplingParams {
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
             repetition_penalty: 1.0,
+            seed: None,
             banned_tokens: [0; 4],
             banned_len: 0,
         }
@@ -91,6 +95,12 @@ impl Qwen4SamplingParams {
         self
     }
 
+    /// Attach an explicit request seed (`None` restores per-call entropy).
+    pub fn with_seed(mut self, seed: Option<u64>) -> Self {
+        self.seed = seed;
+        self
+    }
+
     pub fn has_penalties(&self) -> bool {
         self.presence_penalty.abs() > 1e-6
             || self.frequency_penalty.abs() > 1e-6
@@ -104,6 +114,15 @@ impl Qwen4SamplingParams {
     pub fn has_logit_modifiers(&self) -> bool {
         self.has_penalties() || self.has_bans()
     }
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 #[repr(C, align(16))]
@@ -130,9 +149,13 @@ impl Qwen4Executor {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x9e37_79b9_7f4a_7c15);
-        let seed = nanos.wrapping_mul(0xbf58_476d_1ce4_e5b9)
-            ^ ctr.wrapping_mul(0x94d0_49bb_1331_11eb)
-            ^ salt;
+        let seed = if let Some(user_seed) = s.seed {
+            splitmix64(user_seed ^ salt)
+        } else {
+            nanos.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                ^ ctr.wrapping_mul(0x94d0_49bb_1331_11eb)
+                ^ salt
+        };
         let inv_temp = if s.temperature > 0.0 {
             1.0 / s.temperature
         } else {
@@ -317,5 +340,31 @@ impl Qwen4Executor {
             &self.stream,
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_seed_is_deterministic_and_salt_sensitive() {
+        let p = Qwen4SamplingParams::for_qwen4(0.8, None, None, None)
+            .with_seed(Some(0xDEAD_BEEF));
+        let a = Qwen4Executor::make_sample_param_gpu(p, 42, true).seed;
+        let b = Qwen4Executor::make_sample_param_gpu(p, 42, true).seed;
+        assert_eq!(a, b);
+        assert_eq!(a, splitmix64(0xDEAD_BEEF ^ 42));
+        let c = Qwen4Executor::make_sample_param_gpu(p, 43, true).seed;
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn omitted_seed_advances_entropy_across_calls() {
+        let p = Qwen4SamplingParams::greedy();
+        assert_eq!(p.seed, None);
+        let a = Qwen4Executor::make_sample_param_gpu(p, 7, true).seed;
+        let b = Qwen4Executor::make_sample_param_gpu(p, 7, true).seed;
+        assert_ne!(a, b);
     }
 }

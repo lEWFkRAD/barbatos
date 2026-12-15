@@ -79,6 +79,13 @@ pub(crate) fn has_free_vram_bytes(min_free_bytes: u64) -> bool {
         .unwrap_or(true)
 }
 
+/// `batch_logits` / batch scratch lanes must be grown before any batch graph
+/// lookup or capture so a captured graph never references a reallocated buffer.
+#[inline]
+pub(super) fn needs_batch_lane_grow(b_len: usize, current_lanes: usize) -> bool {
+    b_len > current_lanes
+}
+
 #[inline]
 pub(crate) fn has_free_vram_for_alloc(alloc_bytes: u64, min_reserve_bytes: u64) -> bool {
     cuda_free_vram_bytes()
@@ -969,11 +976,12 @@ impl Qwen4Executor {
             for bi in 0..b_len {
                 tok_p[bi] = tok_i32[bi];
                 pos_p[bi] = pos0s[bi];
-                params_p[bi] = Self::make_sample_param_gpu(
-                    sampling[bi],
-                    (pos0s[bi] as u64) ^ ((bi as u64) << 32),
-                    true,
-                );
+                let salt = if sampling[bi].seed.is_some() {
+                    (pos0s[bi] as u64).wrapping_add(1)
+                } else {
+                    (pos0s[bi] as u64) ^ ((bi as u64) << 32)
+                };
+                params_p[bi] = Self::make_sample_param_gpu(sampling[bi], salt, true);
             }
         }
         self.scratch.tok_ids.copy_from_host_async(
@@ -996,6 +1004,13 @@ impl Qwen4Executor {
         for s in slots.iter_mut() {
             s.last_loop_fp = cur_fp;
             s.ensure_kv_writable_range(s.pos, s.pos + 1, &self.stream)?;
+        }
+        // Grow batch decode scratch and drop stale graphs BEFORE any graph lookup/capture.
+        if needs_batch_lane_grow(b_len, self.scratch.batch_lanes) {
+            self.scratch
+                .ensure_batch_lanes(b_len, self.weights.geometry.n_vocab)?;
+            self.batch_graphs.clear();
+            self.batch_spec_graphs.clear();
         }
         // Layer 1 PLE, GDN, and QSA all read per-slot GPU pointers via device pointer tables staged
         // above, so the captured CUDA Graph depends only on `(cfg_key, b_len)` — zero cache thrash!
@@ -1310,6 +1325,15 @@ mod tests {
         assert!(vram_allows_alloc(1100 * mib, 64 * mib, 1024 * mib));
         assert!(!vram_allows_alloc(1080 * mib, 64 * mib, 1024 * mib));
         assert!(!vram_allows_alloc(u64::MAX - 1, u64::MAX, 1));
+    }
+
+    #[test]
+    fn needs_batch_lane_grow_only_when_batch_exceeds_capacity() {
+        assert!(!needs_batch_lane_grow(0, 0));
+        assert!(!needs_batch_lane_grow(1, 1));
+        assert!(!needs_batch_lane_grow(6, 24));
+        assert!(needs_batch_lane_grow(2, 1));
+        assert!(needs_batch_lane_grow(13, 12));
     }
 
     #[test]

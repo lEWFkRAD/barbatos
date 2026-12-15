@@ -19,6 +19,7 @@ pub mod slot;
 pub mod spec_trait;
 pub mod speculative;
 pub mod tir_runner;
+mod verify_dispatch;
 mod verify_fast;
 pub mod vision;
 pub mod vision_preprocess;
@@ -37,6 +38,7 @@ pub use generate::{Qwen4TokenLogprob, Qwen4TopLogprob};
 pub use grammar::{JsonGrammarState, ResponseFormatSpec, VocabGrammarIndex};
 pub use graphs::Qwen4GraphConfigKey;
 pub use sampling::Qwen4SamplingParams;
+pub use verify_fast::SpecFlagsSnapshot;
 pub use scratch::compute_ple_row_ids;
 pub use slot::{
     KvQuant, Qwen4LoopConfig, Qwen4LoopFingerprint, Qwen4RecurrentSnap, Qwen4SlotStateGpu,
@@ -369,6 +371,7 @@ impl Qwen4Executor {
             df2_draft_conf_from_env,
             df2_batch_conf,
             df2_batch_conf_from_env,
+            spec_flags = ?verify_fast::SpecFlagsSnapshot::current(),
             "Qwen4Executor runtime knobs initialized"
         );
         let mut exec = Self {
