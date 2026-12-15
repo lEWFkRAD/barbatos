@@ -264,8 +264,15 @@ pub struct Dsv41Scratch {
     pub hc_coef_ffn: DeviceBuf,
 
     // ---- Engram staging ----
-    /// `[max_rows * 24, 144]` u8 raw IQ4_NL rows uploaded from the prefetcher.
+    /// `[max_rows * 24, 144]` u8 raw IQ4_NL rows uploaded from the prefetcher
+    /// (legacy shared slab; Rung-5A graphs use the dedicated per-layer slabs).
     pub engram_rows_raw: DeviceBuf,
+    /// `[max_rows * 24, 144]` u8 raw IQ4_NL rows for Engram layer 1 (slot 0),
+    /// staged before layer 0 so no H2D copy occurs inside a captured graph.
+    pub engram_rows_raw_l1: DeviceBuf,
+    /// `[max_rows * 24, 144]` u8 raw IQ4_NL rows for Engram layer 14 (slot 1),
+    /// staged before layer 0 so no H2D copy occurs inside a captured graph.
+    pub engram_rows_raw_l14: DeviceBuf,
     /// `[max_rows * 24, 256]` f32 decoded rows.
     pub engram_rows_f32: DeviceBuf,
     /// Pre-quantized Q8_1 Engram input rows `[max_rows, 6144/32]`.
@@ -464,6 +471,8 @@ impl Dsv41Scratch {
             hc_coef_ffn: DeviceBuf::alloc(r * DSV41_HC_COEF * 4)?,
 
             engram_rows_raw: DeviceBuf::alloc(r * engram_cols * DSV41_ENGRAM_ROW_BYTES)?,
+            engram_rows_raw_l1: DeviceBuf::alloc(r * engram_cols * DSV41_ENGRAM_ROW_BYTES)?,
+            engram_rows_raw_l14: DeviceBuf::alloc(r * engram_cols * DSV41_ENGRAM_ROW_BYTES)?,
             engram_rows_f32: DeviceBuf::alloc(r * engram_cols * DSV41_ENGRAM_ROW_VALUES * 4)?,
             q8_engram: DeviceBuf::alloc(q8_1_bytes(r, engram_cols * DSV41_ENGRAM_ROW_VALUES))?,
             q8_oa: DeviceBuf::alloc(q8_1_bytes(r, o_width))?,

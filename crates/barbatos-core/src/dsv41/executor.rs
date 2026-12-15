@@ -35,7 +35,8 @@ use anyhow::{bail, Result};
 use barbatos_cuda_sys::{ffi, CudaStream};
 
 use super::engram::{PrefetchStatsSnapshot, SessionStep, SlotEngramSnapshot, SlotEngramState};
-use super::forward::{forward_batch_with_prompt_skip, ForwardBatch, PrefillPromptSkipPolicy};
+use super::forward::{forward_batch_with_graph_cache, ForwardBatch, PrefillPromptSkipPolicy};
+use super::graphs::{Dsv41GraphCache, Dsv41GraphEntry};
 use super::scratch::{
     check_rc, Dsv41SampleParamsGpu, Dsv41Scratch, DSV41_MAX_ROWS, DSV41_MAX_SLOTS,
 };
@@ -750,6 +751,8 @@ pub struct Dsv41Executor {
     pub profile_flushes: u64,
     /// Count of executor steps where the Layer-20 prompt-skip fired.
     pub prompt_skip_steps: u64,
+    /// Rung-5A CUDA Graph decode cache (pure decode `rows <= 16`).
+    pub graphs: Dsv41GraphCache<Dsv41GraphEntry>,
 }
 
 impl Dsv41Executor {
@@ -799,7 +802,14 @@ impl Dsv41Executor {
             last_profile_flush_step: 0,
             profile_flushes: 0,
             prompt_skip_steps: 0,
+            graphs: Dsv41GraphCache::with_default_capacity(),
         })
+    }
+
+    /// Drop every cached decode graph (e.g. after a VRAM-pressure reallocation
+    /// or stream drain). Returns the number of evicted entries.
+    pub fn invalidate_cuda_graphs(&mut self) -> usize {
+        self.graphs.clear()
     }
 
     pub fn pool_stats(&self) -> PoolStats {
@@ -975,13 +985,14 @@ impl Dsv41Executor {
                 previous.insert(seg.slot_id, (live.ids, live.ring_floor));
             }
         }
-        let skip_stats = forward_batch_with_prompt_skip(
+        let skip_stats = forward_batch_with_graph_cache(
             &self.weights,
             &mut self.scratch,
             &self.stream_a,
             &self.stream_b,
             &batch,
             &skip_policy,
+            &mut self.graphs,
         )?;
         if skip_stats.skipped {
             self.prompt_skip_steps += 1;

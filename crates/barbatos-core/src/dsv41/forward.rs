@@ -80,10 +80,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{bail, Result};
-use barbatos_cuda_sys::{ffi, CudaEvent, CudaStream, DeviceBuf};
+use barbatos_cuda_sys::{
+    ffi, CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, StreamCaptureGuard,
+};
 use barbatos_loader::{DeepSeek41ModelGeometry, IndexMode};
 
 use super::engram::SessionStep;
+use super::graphs::{
+    cuda_graphs_enabled_by_env, graph_key_for_batch, graphs_allowed, Dsv41GraphCache,
+    Dsv41GraphEntry, Dsv41GraphKey, Dsv41StagedGraphSet,
+};
 use super::scratch::{
     check_rc, q8_1_bytes, Dsv41Scratch, DSV41_CAND_BLOCKS, DSV41_ENGRAM_COLS, DSV41_HC_COEF,
     DSV41_HC_EPS, DSV41_HC_MULT, DSV41_IDX_DIM, DSV41_IDX_HEADS, DSV41_ROPE_DIMS, DSV41_ROPE_STEPS,
@@ -676,213 +682,111 @@ fn apply_q_rope_gpu(
     )
 }
 
-/// Run the complete 40-layer forward pass for one flat batch.
-///
-/// Ordering:
-/// 1. Issue async `EngramPrefetcher` for Engram layers (1 and 14) before
-///    embedding / layer 0.
-/// 2. Embedding + `hc_expand` into four residual streams.
-/// 3. Per layer: Engram gate-add (layers 1, 14) -> Sinkhorn-20 mHC mixes/pre
-///    -> attention RMSNorm -> Q-LoRA -> Q-RoPE -> KV window write -> 4-source
-///    compressor + index-key write (2, 8, 14, 20) -> 8-layer lightning indexer
-///    (Full / Level-1 / Level-2) -> `dsv41_sparse_mqa_f32` -> grouped output
-///    -> mHC post -> FFN mHC mixes/pre -> RMSNorm -> router + shared expert +
-///    `dsv41_moe_forward_tiered` (stream A VRAM hits || stream B PCIe 5.0
-///    batch-deduped RAM misses) -> mHC post.
-/// 4. Final mHC pre with the last FFN `pre`, `output_norm`, LM head logits.
-///
-/// Results land in `scratch.logits` (`[rows, n_vocab]` f32). The caller syncs
-/// `stream_a` before sampling.
-pub fn forward_batch(
-    weights: &Dsv41Weights,
-    scratch: &mut Dsv41Scratch,
-    stream_a: &CudaStream,
-    stream_b: &CudaStream,
-    batch: &ForwardBatch<'_>,
-) -> Result<()> {
-    forward_batch_with_prompt_skip(
-        weights,
-        scratch,
-        stream_a,
-        stream_b,
-        batch,
-        &PrefillPromptSkipPolicy::disabled(),
-    )
-    .map(|_| ())
+#[inline]
+fn mark_stage(prof: &mut Option<&mut StageProfiler<'_>>, stage: usize) {
+    if let Some(p) = prof.as_deref_mut() {
+        p.mark(stage);
+    }
 }
 
-/// Run the forward pass with the Basalt 0.7.2 Layer-20 prefill prompt-skip
-/// policy, returning [`PromptSkipStats`] describing how many layers ran.
+/// Kernel-sequence body of one forward call, split into graph-friendly pieces.
 ///
-/// When [`max_layer_for_batch`] returns 21, pure-prefill chunks that are more
-/// than `PROMPT_SKIP_TAIL_TOKENS` before their prompt end stop after layer 20
-/// (layers 21..39 only read a 128-token sliding window and cannot observe
-/// those tokens). Mixed decode+prefill batches and prompt tails within the
-/// threshold always execute all `n_layers` layers.
-pub fn forward_batch_with_prompt_skip(
-    weights: &Dsv41Weights,
-    scratch: &mut Dsv41Scratch,
-    stream_a: &CudaStream,
-    stream_b: &CudaStream,
-    batch: &ForwardBatch<'_>,
-    policy: &PrefillPromptSkipPolicy,
-) -> Result<PromptSkipStats> {
-    batch.validate()?;
-    let geom = &weights.geometry;
-    let n_layers = geom.n_layers;
-    let max_layer = max_layer_for_batch(n_layers, batch, policy);
-    let skip_stats = PromptSkipStats {
-        total_layers: n_layers,
-        max_layer,
-        layers_skipped: n_layers.saturating_sub(max_layer),
-        skipped: max_layer < n_layers,
-        tail_tokens: policy.tail_tokens,
-        prompt_skip_enabled: policy.enabled
-            && !policy.no_prompt_skip
-            && !prompt_skip_disabled_by_env(),
-    };
-    let rows = batch.tokens.len();
-    let sessions = batch.engram_steps.len();
-    scratch.validate_batch(rows, sessions)?;
-    if weights.layers.len() < geom.n_layers {
-        bail!(
-            "forward_batch: weights.layers len {} < geometry.n_layers {}",
-            weights.layers.len(),
-            geom.n_layers
-        );
-    }
-    if geom.kv_source_layer_ids.is_empty() {
-        bail!("forward_batch: geometry has no compressed KV source layers");
-    }
+/// `layer_pre` assumes the current mHC hidden state lives in `streams_a` on
+/// entry (true at the start of every layer: both sublayer posts flip the
+/// ping-pong twice) and leaves the post-attention state in `streams_b`,
+/// `x_norm` / `exp_ids` ready for the routed MoE, and the shared-expert output
+/// in `shexp_out`. `layer_post` consumes the routed MoE output (`moe_out`) and
+/// flips the state back into `streams_a`. Every piece is a pure sequence of
+/// stream-ordered kernel launches with stable device pointers, so each piece
+/// can be captured into a CUDA Graph.
+struct ForwardCore<'a> {
+    weights: &'a Dsv41Weights,
+    scratch: &'a mut Dsv41Scratch,
+    stream_a: &'a CudaStream,
+    stream_b: &'a CudaStream,
+    rows: usize,
+    fp8: bool,
+}
 
-    let h = geom.n_embd;
-    let n_ff = geom.n_ff_exp;
-    let n_expert = geom.n_expert;
-    let top_k = geom.n_expert_used;
-    let q_lora = geom.q_lora_rank;
-    let n_head = geom.n_head;
-    let head_dim = geom.head_dim;
-    let n_vocab = geom.n_vocab;
-    let idx_heads = geom.index_n_heads;
-    let idx_dim = geom.index_head_dim;
-    let idx_topk = geom.index_topk;
-    let cand_blocks = geom.candidate_topk_blocks;
-    let cand_block_size = geom.candidate_block_size;
-    let fp8 = weights.kv_pool.fp8;
-    let fp8_flag = if fp8 { 1 } else { 0 };
-
-    // ---- 1. Async Engram prefetch BEFORE layer 0 ----
-    let mut ticket = weights
-        .engram_prefetcher
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("forward_batch: Engram prefetcher is not open"))?
-        .issue_batch(batch.engram_steps)
-        .map_err(|e| anyhow::anyhow!("engram issue_batch: {e}"))?;
-
-    // ---- 2. Upload batch metadata and embedding ----
-    super::scratch::upload_i32_async(
-        &mut scratch.slot_ids_dev,
-        &mut scratch.slot_ids_pinned,
-        batch.slot_ids,
-        stream_a,
-    )?;
-    super::scratch::upload_i32_async(
-        &mut scratch.positions_dev,
-        &mut scratch.positions_pinned,
-        batch.positions,
-        stream_a,
-    )?;
-    super::scratch::upload_i32_async(
-        &mut scratch.tokens_dev,
-        &mut scratch.tokens_pinned,
-        batch.tokens,
-        stream_a,
-    )?;
-    if let Some(keep) = batch.engram_keep {
-        super::scratch::upload_f32_async(
-            &mut scratch.engram_keep,
-            &mut scratch.engram_keep_pinned,
-            keep,
-            stream_a,
+impl<'a> ForwardCore<'a> {
+    fn embed(&mut self) -> Result<()> {
+        let stream_a = self.stream_a;
+        let rows = self.rows;
+        let geom = &self.weights.geometry;
+        let h = geom.n_embd;
+        let scratch = &mut *self.scratch;
+        check_rc(
+            "barbatos_embed_bf16_f32",
+            unsafe {
+                ffi::barbatos_embed_bf16_f32(
+                    self.weights.token_embd.as_ptr() as *const u16,
+                    scratch.tokens_dev.as_ptr() as *const i32,
+                    f32m(&mut scratch.emb),
+                    rows as i32,
+                    h as i32,
+                    stream_a.raw(),
+                )
+            },
         )?;
-    } else {
-        let ones = vec![1.0f32; rows];
-        super::scratch::upload_f32_async(
-            &mut scratch.engram_keep,
-            &mut scratch.engram_keep_pinned,
-            &ones,
-            stream_a,
-        )?;
+        check_rc(
+            "dsv41_hc_expand_f32",
+            unsafe {
+                ffi::dsv41_hc_expand_f32(
+                    f32p(&scratch.emb),
+                    f32m(&mut scratch.streams_a),
+                    rows as i32,
+                    h as i32,
+                    stream_a.raw(),
+                )
+            },
+        )
     }
 
-    check_rc(
-        "barbatos_embed_bf16_f32",
-        unsafe {
-            ffi::barbatos_embed_bf16_f32(
-                weights.token_embd.as_ptr() as *const u16,
-                scratch.tokens_dev.as_ptr() as *const i32,
-                f32m(&mut scratch.emb),
-                rows as i32,
-                h as i32,
-                stream_a.raw(),
-            )
-        },
-    )?;
-    check_rc(
-        "dsv41_hc_expand_f32",
-        unsafe {
-            ffi::dsv41_hc_expand_f32(
-                f32p(&scratch.emb),
-                f32m(&mut scratch.streams_a),
-                rows as i32,
-                h as i32,
-                stream_a.raw(),
-            )
-        },
-    )?;
-
-    let schedule = layer_schedule(geom);
-    let mut cur_is_a = true;
-    let mut profiler = StageProfiler::new(timing_enabled(), stream_a);
-
-    // ---- 3. Layer loop ----
-    for entry in &schedule {
-        if entry.layer >= max_layer {
-            break;
-        }
-        let layer = entry.layer;
-        let lw = &weights.layers[layer];
+    /// Layer `l` from its Engram gate-add through attention, compressor /
+    /// indexer and the shared expert (everything before the routed MoE).
+    fn layer_pre(
+        &mut self,
+        layer: usize,
+        entry: &Dsv41LayerSchedule,
+        mut prof: Option<&mut StageProfiler<'_>>,
+    ) -> Result<()> {
+        let stream_a = self.stream_a;
+        let rows = self.rows;
+        let fp8 = self.fp8;
+        let fp8_flag = if fp8 { 1 } else { 0 };
+        let geom = &self.weights.geometry;
+        let lw = &self.weights.layers[layer];
+        let h = geom.n_embd;
+        let n_ff = geom.n_ff_exp;
+        let n_expert = geom.n_expert;
+        let top_k = geom.n_expert_used;
+        let q_lora = geom.q_lora_rank;
+        let n_head = geom.n_head;
+        let head_dim = geom.head_dim;
+        let idx_heads = geom.index_n_heads;
+        let idx_dim = geom.index_head_dim;
+        let idx_topk = geom.index_topk;
+        let cand_blocks = geom.candidate_topk_blocks;
+        let cand_block_size = geom.candidate_block_size;
+        let scratch = &mut *self.scratch;
 
         // 3a. Engram residual gate-add (layers 1 and 14) before attention mix.
+        // The raw IQ4_NL rows were pre-uploaded into dedicated per-layer slabs
+        // before layer 0, so this is pure device work (graph-capturable).
         if let Some(slot) = entry.engram_slot {
-            let lo = ticket
-                .wait_layer(slot)
-                .map_err(|e| anyhow::anyhow!("engram wait layer slot {slot}: {e}"))?;
             let expected_rows = rows * DSV41_ENGRAM_COLS;
-            if lo.row_count() != expected_rows {
-                bail!(
-                    "forward_batch: engram slot {slot} returned {} rows, expected {}",
-                    lo.row_count(),
-                    expected_rows
-                );
-            }
-            if lo.row_bytes != super::scratch::DSV41_ENGRAM_ROW_BYTES {
-                bail!(
-                    "forward_batch: unsupported engram row_bytes {}",
-                    lo.row_bytes
-                );
-            }
-            scratch
-                .engram_rows_raw
-                .copy_from_host_async(&lo.packed, stream_a)?;
-            let raw_ptr = scratch.engram_rows_raw.as_ptr();
+            let raw_ptr = match slot {
+                0 => scratch.engram_rows_raw_l1.as_ptr(),
+                1 => scratch.engram_rows_raw_l14.as_ptr(),
+                other => bail!("layer {layer}: unsupported engram slot {other}"),
+            };
             let rows_f32_ptr = f32m(&mut scratch.engram_rows_f32);
             check_rc(
                 "dsv41_engram_rows_to_f32",
                 unsafe {
                     ffi::dsv41_engram_rows_to_f32(
                         raw_ptr,
-                        lo.row_bytes as i32,
+                        super::scratch::DSV41_ENGRAM_ROW_BYTES as i32,
                         20, // DSV41_ENGRAM_TYPE_IQ4_NL
                         expected_rows as i32,
                         rows_f32_ptr,
@@ -921,11 +825,7 @@ pub fn forward_batch_with_prompt_skip(
                 engram_in_dim,
                 stream_a,
             )?;
-            let cur_ptr = if cur_is_a {
-                f32m(&mut scratch.streams_a)
-            } else {
-                f32m(&mut scratch.streams_b)
-            };
+            let cur_ptr = f32m(&mut scratch.streams_a);
             check_rc(
                 "dsv41_engram_gate_add_f32",
                 unsafe {
@@ -941,7 +841,7 @@ pub fn forward_batch_with_prompt_skip(
                     )
                 },
             )?;
-            profiler.mark(STAGE_ENGRAM);
+            mark_stage(&mut prof, STAGE_ENGRAM);
         }
 
         let rope_is_win = entry.rope == Dsv41RopeKind::Window;
@@ -952,16 +852,8 @@ pub fn forward_batch_with_prompt_skip(
         };
 
         // 3b. Attention sublayer: Sinkhorn-20 mHC mixes + collapse.
-        let cur_ptr = if cur_is_a {
-            f32m(&mut scratch.streams_a)
-        } else {
-            f32m(&mut scratch.streams_b)
-        };
-        let other_ptr = if cur_is_a {
-            f32m(&mut scratch.streams_b)
-        } else {
-            f32m(&mut scratch.streams_a)
-        };
+        let cur_ptr = f32m(&mut scratch.streams_a);
+        let other_ptr = f32m(&mut scratch.streams_b);
         check_rc(
             "dsv41_hc_mixes_f32(attn)",
             unsafe {
@@ -1006,7 +898,7 @@ pub fn forward_batch_with_prompt_skip(
             )?;
             f32p(&scratch.x_vec)
         };
-        profiler.mark(STAGE_MHC);
+        mark_stage(&mut prof, STAGE_MHC);
         check_rc(
             "barbatos_rmsnorm_f32(attn)",
             unsafe {
@@ -1083,14 +975,7 @@ pub fn forward_batch_with_prompt_skip(
             stream_a,
         )?;
         // Q-RoPE over the last 64 dims of each of the 64 heads (in-place on GPU).
-        apply_q_rope_gpu(
-            scratch,
-            rows,
-            n_head,
-            head_dim,
-            rope_dev_ptr,
-            stream_a,
-        )?;
+        apply_q_rope_gpu(scratch, rows, n_head, head_dim, rope_dev_ptr, stream_a)?;
 
         // KV latent + SWA-128 ring write.
         check_rc(
@@ -1115,7 +1000,7 @@ pub fn forward_batch_with_prompt_skip(
                     f32p(&lw.kv_norm),
                     scratch.slot_ids_dev.as_ptr() as *const i32,
                     scratch.positions_dev.as_ptr() as *const i32,
-                    weights.kv_pool.slot_swa_ptrs(layer),
+                    self.weights.kv_pool.slot_swa_ptrs(layer),
                     rows as i32,
                     geom.rms_eps,
                     rope_dev_ptr,
@@ -1188,13 +1073,13 @@ pub fn forward_batch_with_prompt_skip(
                         f32p(comp_norm),
                         scratch.slot_ids_dev.as_ptr() as *const i32,
                         scratch.positions_dev.as_ptr() as *const i32,
-                        weights.kv_pool.slot_kv_ptrs(kv_idx),
-                        weights.kv_pool.slot_state_kv_ptrs(kv_idx),
-                        weights.kv_pool.slot_state_score_ptrs(kv_idx),
+                        self.weights.kv_pool.slot_kv_ptrs(kv_idx),
+                        self.weights.kv_pool.slot_state_kv_ptrs(kv_idx),
+                        self.weights.kv_pool.slot_state_score_ptrs(kv_idx),
                         comp_pre,
                         row_of,
                         rows as i32,
-                        weights.kv_pool.max_slots as i32,
+                        self.weights.kv_pool.max_slots as i32,
                         ratio,
                         geom.rms_eps,
                         rope_dev_ptr,
@@ -1219,7 +1104,7 @@ pub fn forward_batch_with_prompt_skip(
                         row_of,
                         scratch.slot_ids_dev.as_ptr() as *const i32,
                         scratch.positions_dev.as_ptr() as *const i32,
-                        weights.kv_pool.slot_ik_ptrs(kv_idx),
+                        self.weights.kv_pool.slot_ik_ptrs(kv_idx),
                         idx_k.as_ptr(),
                         1, // BF16 [128, 512]
                         f32p(idx_k_norm),
@@ -1235,7 +1120,7 @@ pub fn forward_batch_with_prompt_skip(
         }
 
         // 3d. Lightning indexer (8 passes: layers 2, 8, 14, 20, 24, 28, 32, 36).
-        profiler.mark(STAGE_QKV);
+        mark_stage(&mut prof, STAGE_QKV);
         if entry.index_mode != IndexMode::None {
             let idx_q_b = lw
                 .indexer_attn_q_b
@@ -1324,7 +1209,7 @@ pub fn forward_batch_with_prompt_skip(
                         f32p(&scratch.idx_iw),
                         scratch.positions_dev.as_ptr() as *const i32,
                         scratch.slot_ids_dev.as_ptr() as *const i32,
-                        weights.kv_pool.slot_ik_ptrs(kv_idx),
+                        self.weights.kv_pool.slot_ik_ptrs(kv_idx),
                         rows as i32,
                         score_cap,
                         ratio,
@@ -1411,14 +1296,14 @@ pub fn forward_batch_with_prompt_skip(
             1
         };
         let kv_idx = kv_source_index(geom, layer).unwrap_or(0);
-        let kv_ptrs = weights.kv_pool.slot_kv_ptrs(kv_idx);
+        let kv_ptrs = self.weights.kv_pool.slot_kv_ptrs(kv_idx);
         let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
         check_rc(
             "dsv41_sparse_mqa_f32",
             unsafe {
                 ffi::dsv41_sparse_mqa_f32(
                     f32p(&scratch.q_full),
-                    weights.kv_pool.slot_swa_ptrs(layer),
+                    self.weights.kv_pool.slot_swa_ptrs(layer),
                     kv_ptrs,
                     scratch.slot_ids_dev.as_ptr() as *const i32,
                     scratch.positions_dev.as_ptr() as *const i32,
@@ -1440,7 +1325,7 @@ pub fn forward_batch_with_prompt_skip(
         )?;
 
         // 3f. Grouped (o_groups = 8) low-rank output projection (Rung-2B Q8_0 SoA).
-        profiler.mark(STAGE_MQA);
+        mark_stage(&mut prof, STAGE_MQA);
         check_rc(
             "dsv41_attn_out_grouped_a_q8_0_soa_f32",
             unsafe {
@@ -1491,20 +1376,10 @@ pub fn forward_batch_with_prompt_skip(
                 )
             },
         )?;
-        cur_is_a = !cur_is_a;
-        profiler.mark(STAGE_OUT);
+        mark_stage(&mut prof, STAGE_OUT);
 
         // 3h. FFN sublayer: Sinkhorn-20 mHC mixes + collapse + RMSNorm.
-        let cur_ptr = if cur_is_a {
-            f32m(&mut scratch.streams_a)
-        } else {
-            f32m(&mut scratch.streams_b)
-        };
-        let other_ptr = if cur_is_a {
-            f32m(&mut scratch.streams_b)
-        } else {
-            f32m(&mut scratch.streams_a)
-        };
+        let cur_ptr = f32m(&mut scratch.streams_b);
         check_rc(
             "dsv41_hc_mixes_f32(ffn)",
             unsafe {
@@ -1540,7 +1415,7 @@ pub fn forward_batch_with_prompt_skip(
                 )
             },
         )?;
-        profiler.mark(STAGE_MHC);
+        mark_stage(&mut prof, STAGE_MHC);
         check_rc(
             "barbatos_rmsnorm_f32(ffn)",
             unsafe {
@@ -1601,7 +1476,8 @@ pub fn forward_batch_with_prompt_skip(
         )?;
         // Log route ids for online TierManager hit tracking (one D2D per layer).
         // Stride is compact (`rows * top_k`) so the written prefix is contiguous
-        // for the `layers_run * rows * top_k` readback.
+        // for the `layers_run * rows * top_k` readback. Fixed for a captured
+        // `rows` width; D2D copies are graph-capturable.
         let log_off = layer * rows * top_k * 4;
         let log_dst = unsafe { (scratch.route_ids_log.as_mut_ptr() as *mut u8).add(log_off) };
         check_rc(
@@ -1653,11 +1529,24 @@ pub fn forward_batch_with_prompt_skip(
             n_ff,
             stream_a,
         )?;
-        profiler.mark(STAGE_RSHEXP);
+        mark_stage(&mut prof, STAGE_RSHEXP);
+        Ok(())
+    }
 
-        // 3k. Routed MoE: Rung-1 zero-sync expert-grouped UVA mode (default)
-        // or legacy dual-stream staged ring fallback (`BARBATOS_DSV41_MOE_MODE=staged`).
-        if weights.config.zero_copy_grouped {
+    /// Routed MoE for layer `layer`: zero-sync grouped UVA (default,
+    /// graph-capturable) or the Copy-Engine tiered path (`staged` mode, run
+    /// eagerly between per-layer graphs).
+    fn layer_moe(&mut self, layer: usize) -> Result<()> {
+        let stream_a = self.stream_a;
+        let stream_b = self.stream_b;
+        let rows = self.rows;
+        let geom = &self.weights.geometry;
+        let lw = &self.weights.layers[layer];
+        let h = geom.n_embd;
+        let n_ff = geom.n_ff_exp;
+        let top_k = geom.n_expert_used;
+        let scratch = &mut *self.scratch;
+        if self.weights.config.zero_copy_grouped {
             check_rc(
                 "dsv41_moe_forward_grouped",
                 unsafe {
@@ -1705,6 +1594,17 @@ pub fn forward_batch_with_prompt_skip(
                 },
             )?;
         }
+        Ok(())
+    }
+
+    /// `vec_add(moe_out, shexp_out)` + mHC post for FFN (ping-pong back into
+    /// `streams_a`).
+    fn layer_post(&mut self, mut prof: Option<&mut StageProfiler<'_>>) -> Result<()> {
+        let stream_a = self.stream_a;
+        let rows = self.rows;
+        let geom = &self.weights.geometry;
+        let h = geom.n_embd;
+        let scratch = &mut *self.scratch;
         check_rc(
             "barbatos_cuda_vec_add_f32(moe+shexp)",
             unsafe {
@@ -1717,8 +1617,8 @@ pub fn forward_batch_with_prompt_skip(
                 )
             },
         )?;
-
-        // 3l. mHC post for FFN.
+        let cur_ptr = f32m(&mut scratch.streams_b);
+        let other_ptr = f32m(&mut scratch.streams_a);
         check_rc(
             "dsv41_hc_post_f32(ffn)",
             unsafe {
@@ -1734,106 +1634,514 @@ pub fn forward_batch_with_prompt_skip(
                 )
             },
         )?;
-        cur_is_a = !cur_is_a;
-        profiler.mark(STAGE_MOE);
+        mark_stage(&mut prof, STAGE_MOE);
+        Ok(())
     }
 
-    // ---- 4. Final collapse (last FFN pre) + output norm + LM head ----
-    // `batch.sample_rows`:
-    // - `None`: legacy all-rows logits `[row, n_vocab]`.
-    // - `Some(list)`: only these rows need logits; final collapse + norm run
-    //   for all rows (cheap), then `x_norm` rows are compact-gathered in place
-    //   and only `list.len()` rows go through `q8_1` + the `output_head` GEMM
-    //   (logits written compactly at `[k, n_vocab]`, `k in 0..list.len()`).
-    // - `Some(&[])`: pure intermediate prefill chunk. Skip the entire step 4:
-    //   no final `hc_pre`, no `output_norm`, no `q8_1`, no 703 MB LM-head GEMM.
-    let sample_rows = batch.sample_rows;
-    let n_sample = sample_rows.map_or(rows, |s| s.len());
-    if n_sample > 0 {
-        let cur_ptr = if cur_is_a {
-            f32m(&mut scratch.streams_a)
-        } else {
-            f32m(&mut scratch.streams_b)
-        };
-        check_rc(
-            "dsv41_hc_pre_f32(final)",
-            unsafe {
-                ffi::dsv41_hc_pre_f32(
-                    cur_ptr,
-                    f32p(&scratch.hc_coef_ffn),
-                    DSV41_HC_COEF as i32,
-                    f32m(&mut scratch.x_vec),
-                    rows as i32,
-                    h as i32,
-                    stream_a.raw(),
-                )
-            },
-        )?;
-        check_rc(
-            "barbatos_rmsnorm_f32(output)",
-            unsafe {
-                ffi::barbatos_rmsnorm_f32(
-                    f32p(&scratch.x_vec),
-                    f32p(&weights.output_norm),
-                    f32m(&mut scratch.x_norm),
-                    rows as i32,
-                    h as i32,
-                    geom.rms_eps,
-                    stream_a.raw(),
-                )
-            },
-        )?;
-        let gather_needed = match sample_rows {
-            None => false,
-            Some(list) => {
-                !(list.len() == rows && list.iter().enumerate().all(|(k, &r)| k == r))
-            }
-        };
-        if gather_needed {
-            let list = sample_rows.unwrap_or(&[]);
-            let row_bytes = h * 4;
-            let xnorm_mut = scratch.x_norm.as_mut_ptr();
-            let xnorm_src = xnorm_mut as *const u8;
-            for (k, &r) in list.iter().enumerate() {
-                if r == k {
-                    continue;
+    /// Final collapse (last FFN pre) + output norm + LM head.
+    fn head(
+        &mut self,
+        sample_rows: Option<&[usize]>,
+        mut prof: Option<&mut StageProfiler<'_>>,
+    ) -> Result<()> {
+        let stream_a = self.stream_a;
+        let rows = self.rows;
+        let geom = &self.weights.geometry;
+        let h = geom.n_embd;
+        let n_vocab = geom.n_vocab;
+        let scratch = &mut *self.scratch;
+        let n_sample = sample_rows.map_or(rows, |s| s.len());
+        if n_sample > 0 {
+            let cur_ptr = f32m(&mut scratch.streams_a);
+            check_rc(
+                "dsv41_hc_pre_f32(final)",
+                unsafe {
+                    ffi::dsv41_hc_pre_f32(
+                        cur_ptr,
+                        f32p(&scratch.hc_coef_ffn),
+                        DSV41_HC_COEF as i32,
+                        f32m(&mut scratch.x_vec),
+                        rows as i32,
+                        h as i32,
+                        stream_a.raw(),
+                    )
+                },
+            )?;
+            check_rc(
+                "barbatos_rmsnorm_f32(output)",
+                unsafe {
+                    ffi::barbatos_rmsnorm_f32(
+                        f32p(&scratch.x_vec),
+                        f32p(&self.weights.output_norm),
+                        f32m(&mut scratch.x_norm),
+                        rows as i32,
+                        h as i32,
+                        geom.rms_eps,
+                        stream_a.raw(),
+                    )
+                },
+            )?;
+            let gather_needed = match sample_rows {
+                None => false,
+                Some(list) => {
+                    !(list.len() == rows && list.iter().enumerate().all(|(k, &r)| k == r))
                 }
-                check_rc(
-                    "barbatos_cuda_memcpy_d2d_async(sample_gather)",
-                    unsafe {
-                        ffi::barbatos_cuda_memcpy_d2d_async(
-                            (xnorm_mut as *mut u8).add(k * row_bytes) as *mut c_void,
-                            xnorm_src.add(r * row_bytes) as *const c_void,
-                            row_bytes,
-                            stream_a.raw(),
-                        )
-                    },
-                )?;
+            };
+            if gather_needed {
+                let list = sample_rows.unwrap_or(&[]);
+                let row_bytes = h * 4;
+                let xnorm_mut = scratch.x_norm.as_mut_ptr();
+                let xnorm_src = xnorm_mut as *const u8;
+                for (k, &r) in list.iter().enumerate() {
+                    if r == k {
+                        continue;
+                    }
+                    check_rc(
+                        "barbatos_cuda_memcpy_d2d_async(sample_gather)",
+                        unsafe {
+                            ffi::barbatos_cuda_memcpy_d2d_async(
+                                (xnorm_mut as *mut u8).add(k * row_bytes) as *mut c_void,
+                                xnorm_src.add(r * row_bytes) as *const c_void,
+                                row_bytes,
+                                stream_a.raw(),
+                            )
+                        },
+                    )?;
+                }
+            }
+            check_rc(
+                "barbatos_quantize_q8_1_f32(output)",
+                unsafe {
+                    ffi::barbatos_quantize_q8_1_f32(
+                        f32p(&scratch.x_norm),
+                        scratch.q8_h.as_mut_ptr(),
+                        n_sample as i32,
+                        h as i32,
+                        stream_a.raw(),
+                    )
+                },
+            )?;
+            gemm_preq(
+                &self.weights.output_head,
+                &scratch.q8_h,
+                f32m(&mut scratch.logits),
+                n_sample,
+                n_vocab,
+                h,
+                stream_a,
+            )?;
+        }
+        mark_stage(&mut prof, STAGE_LM_HEAD);
+        Ok(())
+    }
+}
+
+/// Capture `body` into a `CudaGraphExec` on `stream`. The caller must have
+/// drained `stream` first. If `body` fails, the guard ends capture and destroys
+/// the partial graph, leaving the stream clean.
+fn capture_graph_once<F>(stream: &CudaStream, body: F) -> Result<CudaGraphExec>
+where
+    F: FnOnce() -> Result<()>,
+{
+    let guard = StreamCaptureGuard::begin(stream)?;
+    body()?;
+    guard.finish().map_err(Into::into)
+}
+
+fn report_graph_fallback(cache: &mut Dsv41GraphCache<Dsv41GraphEntry>, err: &anyhow::Error) {
+    let first = cache.disable_after_failure();
+    if first {
+        tracing::warn!(
+            error = %err,
+            "DSV41 CUDA graph capture failed; falling back to eager launch"
+        );
+    }
+}
+
+/// Monolithic grouped-MoE decode graph: embedding + all 40 layers + LM head in
+/// one `CudaGraphExec` (~720 kernel launches -> one `cudaGraphLaunch`).
+fn run_monolithic_graph(
+    core: &mut ForwardCore<'_>,
+    cache: &mut Dsv41GraphCache<Dsv41GraphEntry>,
+    key: Dsv41GraphKey,
+    schedule: &[Dsv41LayerSchedule],
+) -> Result<bool> {
+    let hit = match cache.get(key) {
+        Some(Dsv41GraphEntry::Monolithic(graph)) => {
+            graph.launch(core.stream_a)?;
+            true
+        }
+        Some(_) => false,
+        None => false,
+    };
+    if hit {
+        cache.record_replays(1);
+        return Ok(true);
+    }
+    cache.remove(key);
+
+    // Capture only; nothing executes until the graph is launched below.
+    core.stream_a.sync()?;
+    let body = capture_graph_once(core.stream_a, || {
+        core.embed()?;
+        for entry in schedule {
+            let layer = entry.layer;
+            core.layer_pre(layer, entry, None)?;
+            core.layer_moe(layer)?;
+            core.layer_post(None)?;
+        }
+        core.head(None, None)?;
+        Ok(())
+    });
+    let graph = match body {
+        Ok(g) => g,
+        Err(e) => {
+            report_graph_fallback(cache, &e);
+            return Ok(false);
+        }
+    };
+    cache.insert(key, Dsv41GraphEntry::Monolithic(graph));
+    cache.record_captures(1);
+    if let Some(Dsv41GraphEntry::Monolithic(g)) = cache.get(key) {
+        g.launch(core.stream_a)?;
+    }
+    cache.record_replays(1);
+    Ok(true)
+}
+
+/// Staged decode graphs (Copy-Engine tiered MoE): per-layer `G_pre[l]` and
+/// `G_post[l]` around the eager `dsv41_moe_forward_tiered` call, plus `G_head`.
+/// ~720 host launches collapse to ~121 (1 + 3 per layer + 1).
+fn run_staged_graph(
+    core: &mut ForwardCore<'_>,
+    cache: &mut Dsv41GraphCache<Dsv41GraphEntry>,
+    key: Dsv41GraphKey,
+    schedule: &[Dsv41LayerSchedule],
+) -> Result<bool> {
+    let n_layers = schedule.len();
+    // Cache hit: replay G_pre[l] -> eager tiered MoE -> G_post[l], then G_head.
+    let mut ran = false;
+    if let Some(Dsv41GraphEntry::Staged(set)) = cache.get(key) {
+        if set.pre.len() == n_layers && set.post.len() == n_layers {
+            for entry in schedule {
+                let layer = entry.layer;
+                set.pre[layer].launch(core.stream_a)?;
+                core.layer_moe(layer)?;
+                set.post[layer].launch(core.stream_a)?;
+            }
+            set.head.launch(core.stream_a)?;
+            ran = true;
+        }
+    }
+    if ran {
+        cache.record_replays((n_layers * 2 + 1) as u64);
+        return Ok(true);
+    }
+    cache.remove(key);
+
+    // Capture all graphs first (capture records ops without executing them),
+    // so a partial capture failure leaves no device state mutated and eager
+    // fallback is exact.
+    let mut pre: Vec<CudaGraphExec> = Vec::with_capacity(n_layers);
+    let mut post: Vec<CudaGraphExec> = Vec::with_capacity(n_layers);
+    let mut capture_err: Option<anyhow::Error> = None;
+    for entry in schedule {
+        let layer = entry.layer;
+        let stream = core.stream_a;
+        if let Err(e) = stream.sync() {
+            capture_err = Some(e.into());
+            break;
+        }
+        match capture_graph_once(stream, || core.layer_pre(layer, entry, None)) {
+            Ok(g) => pre.push(g),
+            Err(e) => {
+                capture_err = Some(e);
+                break;
             }
         }
-        check_rc(
-            "barbatos_quantize_q8_1_f32(output)",
-            unsafe {
-                ffi::barbatos_quantize_q8_1_f32(
-                    f32p(&scratch.x_norm),
-                    scratch.q8_h.as_mut_ptr(),
-                    n_sample as i32,
-                    h as i32,
-                    stream_a.raw(),
-                )
-            },
+        if let Err(e) = stream.sync() {
+            capture_err = Some(e.into());
+            break;
+        }
+        match capture_graph_once(stream, || core.layer_post(None)) {
+            Ok(g) => post.push(g),
+            Err(e) => {
+                capture_err = Some(e);
+                break;
+            }
+        }
+    }
+    let head = if capture_err.is_none() {
+        let stream = core.stream_a;
+        if let Err(e) = stream.sync() {
+            capture_err = Some(e.into());
+            None
+        } else {
+            match capture_graph_once(stream, || core.head(None, None)) {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    capture_err = Some(e);
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let Some(head) = head else {
+        let e = capture_err
+            .unwrap_or_else(|| anyhow::anyhow!("staged CUDA graph capture aborted"));
+        report_graph_fallback(cache, &e);
+        return Ok(false);
+    };
+    let set = Dsv41StagedGraphSet { pre, post, head };
+    let count = (n_layers * 2 + 1) as u64;
+    cache.insert(key, Dsv41GraphEntry::Staged(set));
+    cache.record_captures(count);
+
+    // Execute this step through the freshly captured graphs.
+    if let Some(Dsv41GraphEntry::Staged(set)) = cache.get(key) {
+        for entry in schedule {
+            let layer = entry.layer;
+            set.pre[layer].launch(core.stream_a)?;
+            core.layer_moe(layer)?;
+            set.post[layer].launch(core.stream_a)?;
+        }
+        set.head.launch(core.stream_a)?;
+    }
+    cache.record_replays(count);
+    Ok(true)
+}
+
+/// Run the complete 40-layer forward pass for one flat batch.
+///
+/// Ordered:
+/// 1. Issue async `EngramPrefetcher` for Engram layers (1 and 14) before
+///    embedding / layer 0, then wait for BOTH slots and stage their raw rows
+///    into dedicated per-layer device slabs (`engram_rows_raw_l1` / `_l14`)
+///    before layer 0. No H2D copy happens inside the layer loop.
+/// 2. Embedding + `hc_expand` into four residual streams.
+/// 3. Per layer: Engram gate-add (layers 1, 14) -> Sinkhorn-20 mHC mixes/pre
+///    -> attention RMSNorm -> Q-LoRA -> Q-RoPE -> KV window write -> 4-source
+///    compressor + index-key write (2, 8, 14, 20) -> 8-layer lightning indexer
+///    (Full / Level-1 / Level-2) -> `dsv41_sparse_mqa_f32` -> grouped output
+///    -> mHC post -> FFN mHC mixes/pre -> RMSNorm -> router + shared expert +
+///    routed MoE -> mHC post.
+/// 4. Final mHC pre with the last FFN `pre`, `output_norm`, LM head logits.
+///
+/// Results land in `scratch.logits` (`[rows, n_vocab]` f32). The caller syncs
+/// `stream_a` before sampling.
+pub fn forward_batch(
+    weights: &Dsv41Weights,
+    scratch: &mut Dsv41Scratch,
+    stream_a: &CudaStream,
+    stream_b: &CudaStream,
+    batch: &ForwardBatch<'_>,
+) -> Result<()> {
+    forward_inner(
+        weights,
+        scratch,
+        stream_a,
+        stream_b,
+        batch,
+        &PrefillPromptSkipPolicy::disabled(),
+        None,
+    )
+    .map(|_| ())
+}
+
+/// Run the forward pass with the Basalt 0.7.2 Layer-20 prefill prompt-skip
+/// policy, returning [`PromptSkipStats`] describing how many layers ran.
+/// Always eager (no graph cache); the executor uses
+/// [`forward_batch_with_graph_cache`].
+pub fn forward_batch_with_prompt_skip(
+    weights: &Dsv41Weights,
+    scratch: &mut Dsv41Scratch,
+    stream_a: &CudaStream,
+    stream_b: &CudaStream,
+    batch: &ForwardBatch<'_>,
+    policy: &PrefillPromptSkipPolicy,
+) -> Result<PromptSkipStats> {
+    forward_inner(weights, scratch, stream_a, stream_b, batch, policy, None)
+}
+
+/// Run the forward pass with prompt-skip plus Rung-5A CUDA Graph decode replay
+/// through `graphs`. Eligible pure decode batches (`rows <= 16`) use a single
+/// monolithic graph in grouped-MoE mode or per-layer `G_pre`/`G_post` graphs
+/// around the eager tiered MoE in staged mode. Every other shape runs eager.
+pub fn forward_batch_with_graph_cache(
+    weights: &Dsv41Weights,
+    scratch: &mut Dsv41Scratch,
+    stream_a: &CudaStream,
+    stream_b: &CudaStream,
+    batch: &ForwardBatch<'_>,
+    policy: &PrefillPromptSkipPolicy,
+    graphs: &mut Dsv41GraphCache<Dsv41GraphEntry>,
+) -> Result<PromptSkipStats> {
+    forward_inner(
+        weights,
+        scratch,
+        stream_a,
+        stream_b,
+        batch,
+        policy,
+        Some(graphs),
+    )
+}
+
+fn forward_inner(
+    weights: &Dsv41Weights,
+    scratch: &mut Dsv41Scratch,
+    stream_a: &CudaStream,
+    stream_b: &CudaStream,
+    batch: &ForwardBatch<'_>,
+    policy: &PrefillPromptSkipPolicy,
+    graph_cache: Option<&mut Dsv41GraphCache<Dsv41GraphEntry>>,
+) -> Result<PromptSkipStats> {
+    batch.validate()?;
+    let geom = &weights.geometry;
+    let n_layers = geom.n_layers;
+    let max_layer = max_layer_for_batch(n_layers, batch, policy);
+    let skip_stats = PromptSkipStats {
+        total_layers: n_layers,
+        max_layer,
+        layers_skipped: n_layers.saturating_sub(max_layer),
+        skipped: max_layer < n_layers,
+        tail_tokens: policy.tail_tokens,
+        prompt_skip_enabled: policy.enabled
+            && !policy.no_prompt_skip
+            && !prompt_skip_disabled_by_env(),
+    };
+    let rows = batch.tokens.len();
+    let sessions = batch.engram_steps.len();
+    scratch.validate_batch(rows, sessions)?;
+    if weights.layers.len() < geom.n_layers {
+        bail!(
+            "forward_batch: weights.layers len {} < geometry.n_layers {}",
+            weights.layers.len(),
+            geom.n_layers
+        );
+    }
+    if geom.kv_source_layer_ids.is_empty() {
+        bail!("forward_batch: geometry has no compressed KV source layers");
+    }
+
+    let fp8 = weights.kv_pool.fp8;
+
+    // ---- 1. Async Engram prefetch BEFORE layer 0 ----
+    let mut ticket = weights
+        .engram_prefetcher
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("forward_batch: Engram prefetcher is not open"))?
+        .issue_batch(batch.engram_steps)
+        .map_err(|e| anyhow::anyhow!("engram issue_batch: {e}"))?;
+
+    // ---- 2. Upload batch metadata and embedding ----
+    super::scratch::upload_i32_async(
+        &mut scratch.slot_ids_dev,
+        &mut scratch.slot_ids_pinned,
+        batch.slot_ids,
+        stream_a,
+    )?;
+    super::scratch::upload_i32_async(
+        &mut scratch.positions_dev,
+        &mut scratch.positions_pinned,
+        batch.positions,
+        stream_a,
+    )?;
+    super::scratch::upload_i32_async(
+        &mut scratch.tokens_dev,
+        &mut scratch.tokens_pinned,
+        batch.tokens,
+        stream_a,
+    )?;
+    if let Some(keep) = batch.engram_keep {
+        super::scratch::upload_f32_async(
+            &mut scratch.engram_keep,
+            &mut scratch.engram_keep_pinned,
+            keep,
+            stream_a,
         )?;
-        gemm_preq(
-            &weights.output_head,
-            &scratch.q8_h,
-            f32m(&mut scratch.logits),
-            n_sample,
-            n_vocab,
-            h,
+    } else {
+        let ones = vec![1.0f32; rows];
+        super::scratch::upload_f32_async(
+            &mut scratch.engram_keep,
+            &mut scratch.engram_keep_pinned,
+            &ones,
             stream_a,
         )?;
     }
-    profiler.mark(STAGE_LM_HEAD);
+
+    // ---- 2b. Stage BOTH Engram layers into dedicated slabs BEFORE layer 0 ----
+    // Layers 1 and 14 read `engram_rows_raw_l1` / `_l14` directly, so the
+    // 40-layer loop contains zero host waits and zero H2D copies (capturable).
+    for (_layer, slot) in engram_wait_schedule(geom) {
+        let lo = ticket
+            .wait_layer(slot)
+            .map_err(|e| anyhow::anyhow!("engram wait layer slot {slot}: {e}"))?;
+        let expected_rows = rows * DSV41_ENGRAM_COLS;
+        if lo.row_count() != expected_rows {
+            bail!(
+                "forward_batch: engram slot {slot} returned {} rows, expected {}",
+                lo.row_count(),
+                expected_rows
+            );
+        }
+        if lo.row_bytes != super::scratch::DSV41_ENGRAM_ROW_BYTES {
+            bail!(
+                "forward_batch: unsupported engram row_bytes {}",
+                lo.row_bytes
+            );
+        }
+        let buf = match slot {
+            0 => &mut scratch.engram_rows_raw_l1,
+            1 => &mut scratch.engram_rows_raw_l14,
+            other => bail!("forward_batch: unsupported engram slot {other}"),
+        };
+        buf.copy_from_host_async(&lo.packed, stream_a)?;
+    }
+
+    let schedule = layer_schedule(geom);
+    let mut core = ForwardCore {
+        weights,
+        scratch,
+        stream_a,
+        stream_b,
+        rows,
+        fp8,
+    };
+
+    // ---- 2c. Rung-5A CUDA Graph decode path (pure decode, rows <= 16) ----
+    if let Some(cache) = graph_cache {
+        if graphs_allowed(cuda_graphs_enabled_by_env(), timing_enabled())
+            && !cache.capture_disabled()
+        {
+            if let Some(key) = graph_key_for_batch(batch, n_layers, max_layer) {
+                let ran = if weights.config.zero_copy_grouped {
+                    run_monolithic_graph(&mut core, cache, key, &schedule)?
+                } else {
+                    run_staged_graph(&mut core, cache, key, &schedule)?
+                };
+                if ran {
+                    return Ok(skip_stats);
+                }
+            }
+        }
+    }
+
+    // ---- Eager path (prefill, mixed, wide batches, profiling, fallback) ----
+    core.embed()?;
+    let mut profiler = StageProfiler::new(timing_enabled(), stream_a);
+    for entry in &schedule {
+        if entry.layer >= max_layer {
+            break;
+        }
+        let layer = entry.layer;
+        core.layer_pre(layer, entry, Some(&mut profiler))?;
+        core.layer_moe(layer)?;
+        core.layer_post(Some(&mut profiler))?;
+    }
+    core.head(batch.sample_rows, Some(&mut profiler))?;
     profiler.finish(rows);
     Ok(skip_stats)
 }

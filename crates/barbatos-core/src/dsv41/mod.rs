@@ -30,6 +30,7 @@
 pub mod engram;
 pub mod executor;
 pub mod forward;
+pub mod graphs;
 pub mod scratch;
 pub mod slots;
 pub mod tier_manager;
@@ -76,8 +77,17 @@ pub use scratch::{
 };
 #[allow(unused_imports)]
 pub use forward::{
-    engram_wait_schedule, forward_batch, kv_source_index, layer_schedule, logits_row_offset,
-    rotate_q_inplace, Dsv41LayerSchedule, Dsv41RopeKind, ForwardBatch,
+    engram_wait_schedule, forward_batch, forward_batch_with_graph_cache,
+    forward_batch_with_prompt_skip, kv_source_index, layer_schedule, logits_row_offset,
+    rotate_q_inplace, Dsv41LayerSchedule, Dsv41RopeKind, ForwardBatch, PrefillPromptSkipPolicy,
+    PromptSkipStats,
+};
+#[allow(unused_imports)]
+pub use graphs::{
+    cuda_graphs_enabled_by_env, graph_key_for_batch, graphs_allowed, parse_cuda_graphs_env,
+    Dsv41GraphCache, Dsv41GraphEntry, Dsv41GraphKey, Dsv41StagedGraphSet,
+    DSV41_COMPRESSED_CTX_THRESHOLD, DSV41_CUDA_GRAPHS_ENV, DSV41_GRAPH_MAX_CACHE_ENTRIES,
+    DSV41_GRAPH_MAX_ROWS,
 };
 #[allow(unused_imports)]
 pub use executor::{
