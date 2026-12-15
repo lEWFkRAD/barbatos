@@ -789,7 +789,11 @@ async fn status(
                     "models": st.backend.exposed_model_count(),
                 }));
             };
-            let q_json = qwen4_runtime_status_json(&q.qwen4);
+            let mut q_json = qwen4_runtime_status_json(&q.qwen4);
+            // Only on the existing authorized standalone status branch, never on dashboards.
+            if let Some(rows) = q.qwen4.idle_graph_probe() {
+                q_json["qwen4_graph_probe"] = rows;
+            }
             let (cb_steps, cb_toks) = q.qwen4.continuous_batch_stats();
             let (df_steps, df_acc, _, _) = q.qwen4.dflash2_stats().unwrap_or((0, 0, 0, 0));
             return Json(json!({

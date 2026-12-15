@@ -552,6 +552,24 @@ impl Qwen4PeerRuntime {
         self.max_passes
     }
 
+    /// Private diagnostic only. Never block the executor for status polling.
+    /// Absence means disabled or busy, never a valid zero-valued sample.
+    pub fn idle_graph_probe(&self) -> Option<serde_json::Value> {
+        if self.active_turns_count() != 0 {
+            return None;
+        }
+        let exec = self.exec.try_lock()?;
+        let mut rows = exec.graph_probe.snapshot()?;
+        if let Some(df) = exec.dflash2.as_ref() {
+            rows.extend(df.graph_probe.snapshot()?);
+        }
+        drop(exec);
+        if self.active_turns_count() != 0 {
+            return None;
+        }
+        serde_json::to_value(rows).ok()
+    }
+
     pub fn graph_stats(&self) -> (u64, u64) {
         let mut caps = 0u64;
         let mut reps = 0u64;
