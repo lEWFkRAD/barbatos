@@ -2508,8 +2508,21 @@ fn cuda_qwen4_gdn_batch_spec_verify_commit_parity() {
     }
     init_device(0).unwrap();
     let stream = CudaStream::new().unwrap();
-    let batch = 4usize;
-    let k_steps = 4usize;
+    check_gdn_commit_shape(&stream, 4, 4);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires CUDA, no model or server"]
+fn wide_spec_gdn_commit() {
+    init_device(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+    for (batch, steps) in [(6, 4), (7, 3), (8, 3), (9, 2), (10, 2), (11, 2), (12, 2)] {
+        check_gdn_commit_shape(&stream, batch, steps);
+    }
+}
+
+fn check_gdn_commit_shape(stream: &CudaStream, batch: usize, k_steps: usize) {
     let n_lin = 3usize;
     let nk = 16usize;
     let nv = 32usize;
@@ -2518,7 +2531,7 @@ fn cuda_qwen4_gdn_batch_spec_verify_commit_parity() {
     let conv_elems = cdim * 3;
     let ssm_elems = nv * hd * hd;
     let log_row_stride = (nk + nv) * hd + 2 * nv;
-    let keep_lens: [i32; 4] = [1, 2, 3, 4];
+    let keep_lens: Vec<i32> = (0..batch).map(|i| (1 + i % k_steps) as i32).collect();
 
     let mut st = 0xfeed_cafe_1234_5678u64;
     let mut next_f = |scale: f32| -> f32 {
@@ -2697,6 +2710,7 @@ fn cuda_qwen4_gdn_batch_spec_verify_commit_parity() {
                 .unwrap();
         }
         stream.sync().unwrap();
+        assert!(hb.iter().chain(&hr).all(|v| v.is_finite()));
         let err = hb
             .iter()
             .zip(hr.iter())
@@ -2705,7 +2719,7 @@ fn cuda_qwen4_gdn_batch_spec_verify_commit_parity() {
         max_out_err = max_out_err.max(err);
     }
 
-    // Now commit/rollback ALL [n_lin * batch] states in 2 GPU launches with heterogeneous keep_lens=[1,2,3,4]!
+    // Now commit/rollback ALL [n_lin * batch] states in 2 GPU launches with heterogeneous keep lengths.
     check(unsafe {
         ffi::barbatos_qwen4_gdn_commit_batch_all_f32(
             d_ssm_ptrs.as_ptr() as *const u64,
@@ -2811,6 +2825,7 @@ fn cuda_qwen4_gdn_batch_spec_verify_commit_parity() {
                     .unwrap();
             }
             stream.sync().unwrap();
+            assert!(sb.iter().chain(&sr).chain(&cb).chain(&cr).all(|v| v.is_finite()));
             max_ssm_err = max_ssm_err.max(
                 sb.iter()
                     .zip(sr.iter())
@@ -2837,6 +2852,6 @@ fn cuda_qwen4_gdn_batch_spec_verify_commit_parity() {
         max_conv_err < 1e-6,
         "batch spec GDN conv commit max_err={max_conv_err}"
     );
-    eprintln!("PARITY batch_spec_gdn (B=4, K=4, keep=[1,2,3,4]): out={max_out_err:.8} ssm={max_ssm_err:.8} conv={max_conv_err:.8}");
+    eprintln!("PARITY batch_spec_gdn (B={batch}, K={k_steps}, keep={keep_lens:?}): out={max_out_err:.8} ssm={max_ssm_err:.8} conv={max_conv_err:.8}");
 }
 

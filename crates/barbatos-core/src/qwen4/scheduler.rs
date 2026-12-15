@@ -121,7 +121,9 @@ impl Qwen4PeerRuntime {
 
     /// Adaptive `B -> n_drafts` policy cap wired to `df2_max_batch` (benchmark-tuned on Blackwell SM 12.0):
     /// - `B = 1` -> `QDF2_MAX_DRAFTS` (7 drafts / K=8)
-    /// - `2 <= B <= df2_max_batch.min(QWEN4_BATCH_SPEC_MAX_B)`:
+    /// - `2 <= B <= df2_max_batch.min(qwen4_batch_spec_max_b())`:
+    ///   - `B = 9..=12` (opt-in only): 1 draft, K=2.
+    ///   - `B = 7..=8` (opt-in only): 2 drafts, K=3; overrides respect the row cap.
     ///   - `B = 2..=6`: 3 drafts (`K=4`, peak aggregate + per-lane tok/s across C=2..6 with fused 6-launch tap commit)
     /// - `B > df2_max_batch` -> 0 drafts (`K=1`, no tap commit overhead)
     /// Explicit `BARBATOS_QWEN4_BATCH_DRAFTS=0..3` still overrides `B >= 2` when `B <= df2_max_batch`.
@@ -130,20 +132,30 @@ impl Qwen4PeerRuntime {
         df2_max_batch: usize,
         env_override: Option<usize>,
     ) -> usize {
-        if b_len <= 1 {
+        Self::adaptive_batch_draft_cap_for(
+            b_len,
+            df2_max_batch,
+            env_override,
+            crate::qwen4::qwen4_wide_spec_batch_enabled(),
+        )
+    }
+
+    /// Pure (env-free) variant so CPU tests can exercise the wide-mode
+    /// boundaries without mutating process-global env state.
+    pub(crate) fn adaptive_batch_draft_cap_for(
+        b_len: usize,
+        df2_max_batch: usize,
+        env_override: Option<usize>,
+        wide: bool,
+    ) -> usize {
+        if b_len == 1 {
             return crate::QDF2_MAX_DRAFTS;
         }
-        let spec_cap = df2_max_batch.min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_B);
-        if b_len > spec_cap {
+        if b_len > df2_max_batch {
             return 0;
         }
-        if let Some(d) = env_override {
-            return d.min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_K - 1);
-        }
-        match b_len {
-            2..=6 => 3,
-            _ => 0,
-        }
+        let cap = crate::qwen4::batch_draft_limit(b_len, wide);
+        env_override.unwrap_or(cap).min(cap)
     }
 
     /// Submit one decode step from a concurrently decoding Qwen4 lane into the
@@ -567,10 +579,10 @@ impl Qwen4PeerRuntime {
                 let t_ctrl = std::time::Instant::now();
                 let mut ctrl_was_probe = false;
                 let mut ctrl_ran_drafts = 0usize;
-                let mut ctrl_gpu_mask: Option<[bool; crate::qwen4::QWEN4_BATCH_SPEC_MAX_B]> = None;
+                let mut ctrl_gpu_mask: Option<[bool; crate::qwen4::QWEN4_BATCH_SPEC_MAX_B_WIDE]> = None;
 
                 let r = if b_len >= 2
-                    && b_len <= exec.df2_max_batch.min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_B)
+                    && b_len <= exec.df2_max_batch.min(crate::qwen4::qwen4_batch_spec_max_b())
                     && allow_batch_spec
                     && min_drafts >= 1
                     && exec.spec_method == SpecMethod::Dflash2
@@ -666,7 +678,7 @@ impl Qwen4PeerRuntime {
                                 .collect()
                         })
                 };
-                if use_learned_draft && b_len <= crate::qwen4::draft_controller::MAX_CTRL_B {
+                if use_learned_draft && b_len <= crate::qwen4::qwen4_batch_spec_max_b() {
                     if let Ok(ref step_vec) = r {
                         let elapsed_ms = t_ctrl.elapsed().as_secs_f64() * 1000.0;
                         let keep_lens: Vec<usize> = step_vec.iter().map(|s| s.n_committed).collect();
@@ -1230,7 +1242,7 @@ mod tests {
         for b in 2..=6 {
             assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 6, None), 3);
         }
-        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(7, 12, None), 0);
+        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap_for(7, 12, None, false), 0);
 
         // Lower df2_max_batch=4 disables speculation at B=5..6.
         for b in 2..=4 {
@@ -1242,10 +1254,59 @@ mod tests {
         assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(3, 3, None), 3);
         assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(4, 3, None), 0);
 
-        // Explicit env override applies only inside 2..=df2_max_batch.min(6).
+        // Explicit env override can further reduce the effective draft limit.
         assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(4, 5, Some(1)), 1);
         assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(6, 5, Some(1)), 0);
         assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(3, 5, Some(0)), 0);
+    }
+
+    #[test]
+    fn wide_spec_caps_and_scratch_bounds() {
+        use crate::qwen4::{QWEN4_BATCH_SPEC_MAX_B, QWEN4_BATCH_SPEC_MAX_K, QWEN4_BATCH_SPEC_MAX_ROWS};
+        for wide in [false, true] {
+            for b in 0..=32 {
+                for configured in 1..=12 {
+                    for requested in [None, Some(0), Some(1), Some(2), Some(3), Some(usize::MAX)] {
+                        let n = Qwen4PeerRuntime::adaptive_batch_draft_cap_for(b, configured, requested, wide);
+                        let expected = match b {
+                            1 => 7,
+                            2..=6 if b <= configured => requested.unwrap_or(3).min(3),
+                            7..=8 if wide && b <= configured => requested.unwrap_or(2).min(2),
+                            9..=12 if wide && b <= configured => requested.unwrap_or(1).min(1),
+                            _ => 0,
+                        };
+                        assert_eq!(n, expected, "B={b} cap={configured} override={requested:?} wide={wide}");
+                        if b < 2 || n == 0 { continue; }
+                        assert!(b * (1 + n) <= QWEN4_BATCH_SPEC_MAX_ROWS);
+                        assert!(b * n <= QWEN4_BATCH_SPEC_MAX_B * (QWEN4_BATCH_SPEC_MAX_K - 1));
+                        assert!(b <= crate::qwen4::draft_controller::MAX_CTRL_B);
+                        for gpu_lanes in 1..=b {
+                            assert!(crate::qwen4_dflash2::draft_fits_one_launch(gpu_lanes, n, wide));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_spec_runtime_gate() {
+        let wide = cfg!(target_os = "linux")
+            && std::env::var("BARBATOS_QWEN4_WIDE_SPEC_BATCH").as_deref() == Ok("1");
+        assert_eq!(crate::qwen4::qwen4_batch_spec_max_b(), if wide { 12 } else { 6 });
+        for b in [7, 8] {
+            assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 8, Some(3)), if wide { 2 } else { 0 });
+            assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 6, None), 0);
+            assert_eq!(crate::qwen4_dflash2::draft_fits_one_launch(b, 2, wide), wide);
+        }
+        for b in 9..=12 {
+            assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 12, Some(3)), usize::from(wide));
+            assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 8, None), 0);
+            assert_eq!(crate::qwen4_dflash2::draft_fits_one_launch(b, 1, wide), wide);
+        }
+        assert!(!crate::qwen4_dflash2::draft_fits_one_launch(13, 1, true));
+        assert!(!crate::qwen4_dflash2::draft_fits_one_launch(12, 3, true));
+        assert!(!crate::qwen4_dflash2::draft_fits_one_launch(8, 4, true));
     }
 
     #[test]
