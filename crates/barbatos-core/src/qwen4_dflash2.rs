@@ -2657,10 +2657,28 @@ impl Qwen4Dflash2Runtime {
 
         // Penalty-aware drafting: apply pre-staged slot presence/frequency/repetition penalties
         // to draft logits BEFORE top-16 extraction (<10 us, zero overhead when `penalties` is None).
-        // When `draft_head_col_map` is None (default 32K/full head), column `c == token_id c`
-        // so `apply_penalties_f32_kernel` naturally bounds-checks `tok < head_vocab`.
+        // When `draft_head_col_map` is Some (`SPECIAL_MAP=1`), columns `[0..base_rows)` map to
+        // `0..base_rows-1` and `[base_rows..head_vocab)` alias special tokens (e.g., `<think>`,
+        // `</think>`, `<tool_call>`, `<|im_end|>`) — `barbatos_qdf2_apply_penalties_mapped_f32`
+        // remaps special token penalties accurately without aliasing mid-vocab IDs.
         if let Some(pen) = penalties {
-            if self.draft_head_col_map.is_none() {
+            if let Some(ref cmap) = self.draft_head_col_map {
+                let base_rows = (head_vocab as usize).saturating_sub(QDF2_SPECIAL_COUNT);
+                let spec_ptr = unsafe { (cmap.as_ptr() as *const i32).add(base_rows) };
+                check(unsafe {
+                    ffi::barbatos_qdf2_apply_penalties_mapped_f32(
+                        self.logits.as_mut_ptr() as *mut f32,
+                        total_nd,
+                        head_vocab,
+                        base_rows as i32,
+                        spec_ptr,
+                        pen.descs_dev,
+                        pen.ids_dev,
+                        pen.counts_dev,
+                        st,
+                    )
+                })?;
+            } else {
                 check(unsafe {
                     ffi::barbatos_apply_penalties_f32(
                         self.logits.as_mut_ptr() as *mut f32,
@@ -3011,7 +3029,7 @@ impl Qwen4Dflash2Runtime {
         }
         self.ensure_draft_head(target_weights, stream)?;
 
-        let apply_pen = penalties.is_some() && self.draft_head_col_map.is_none();
+        let apply_pen = penalties.is_some();
         if let Some(pen) = penalties {
             if apply_pen {
                 let key = pen.addr_key();

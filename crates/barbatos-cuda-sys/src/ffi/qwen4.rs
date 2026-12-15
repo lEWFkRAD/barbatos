@@ -1196,6 +1196,115 @@ extern "C" {
         head_dim: i32,
         stream: *mut c_void,
     ) -> i32;
+    pub fn barbatos_qwen4_gdn_set_vsplit_override(mode: i32);
+    pub fn barbatos_qwen4_gdn_recurrence_norm_gate_q8_f32(
+        qkv_silu: *const f32,
+        alpha: *const f32,
+        beta_raw: *const f32,
+        ssm_a: *const f32,
+        dt_bias: *const f32,
+        ssm_state: *mut f32,
+        z_gate: *const f32,
+        norm_w: *const f32,
+        out_q8: *mut c_void,
+        rms_eps: f32,
+        rows: i32,
+        num_k_heads: i32,
+        num_v_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_gdn_recurrence_norm_gate_q8_fp16state_f32(
+        qkv_silu: *const f32,
+        alpha: *const f32,
+        beta_raw: *const f32,
+        ssm_a: *const f32,
+        dt_bias: *const f32,
+        ssm_state: *mut f32,
+        z_gate: *const f32,
+        norm_w: *const f32,
+        out_q8: *mut c_void,
+        rms_eps: f32,
+        rows: i32,
+        num_k_heads: i32,
+        num_v_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_gdn_recurrence_log_norm_gate_q8_f32(
+        qkv_silu: *const f32,
+        alpha: *const f32,
+        beta_raw: *const f32,
+        ssm_a: *const f32,
+        dt_bias: *const f32,
+        ssm_state: *const f32,
+        gdn_log_visit: *mut f32,
+        z_gate: *const f32,
+        norm_w: *const f32,
+        out_q8: *mut c_void,
+        rms_eps: f32,
+        rows: i32,
+        num_k_heads: i32,
+        num_v_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_gdn_recurrence_log_norm_gate_q8_fp16state_f32(
+        qkv_silu: *const f32,
+        alpha: *const f32,
+        beta_raw: *const f32,
+        ssm_a: *const f32,
+        dt_bias: *const f32,
+        ssm_state: *const f32,
+        gdn_log_visit: *mut f32,
+        z_gate: *const f32,
+        norm_w: *const f32,
+        out_q8: *mut c_void,
+        rms_eps: f32,
+        rows: i32,
+        num_k_heads: i32,
+        num_v_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_gdn_recurrence_batch_log_norm_gate_q8_f32(
+        qkv_silu: *const f32,
+        alpha: *const f32,
+        beta_raw: *const f32,
+        ssm_a: *const f32,
+        dt_bias: *const f32,
+        ssm_ptrs: *const u64,
+        gdn_log_visit: *mut f32,
+        z_gate: *const f32,
+        norm_w: *const f32,
+        out_q8: *mut c_void,
+        rms_eps: f32,
+        batch: i32,
+        k_steps: i32,
+        num_k_heads: i32,
+        num_v_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_gdn_recurrence_batch_log_norm_gate_q8_fp16state_f32(
+        qkv_silu: *const f32,
+        alpha: *const f32,
+        beta_raw: *const f32,
+        ssm_a: *const f32,
+        dt_bias: *const f32,
+        ssm_ptrs: *const u64,
+        gdn_log_visit: *mut f32,
+        z_gate: *const f32,
+        norm_w: *const f32,
+        out_q8: *mut c_void,
+        rms_eps: f32,
+        batch: i32,
+        k_steps: i32,
+        num_k_heads: i32,
+        num_v_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn barbatos_qwen4_gdn_commit_batch_all_fp16state_f32(
         ssm_ptrs_all: *const u64,
         gdn_log_all: *const f32,
@@ -1209,6 +1318,7 @@ extern "C" {
     ) -> i32;
     pub fn barbatos_set_qsa_split_k(split_k: i32);
     pub fn barbatos_set_qsa_radix_decode(enabled: i32);
+    pub fn barbatos_set_qsa_batch_shared_kv(enabled: i32);
 }
 
 #[cfg(target_os = "linux")]

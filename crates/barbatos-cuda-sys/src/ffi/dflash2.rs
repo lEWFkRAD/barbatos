@@ -260,6 +260,17 @@ extern "C" {
         tail_lse_out: *mut f32,
         stream: *mut c_void,
     ) -> i32;
+    pub fn barbatos_qdf2_apply_penalties_mapped_f32(
+        logits: *mut f32,
+        rows: i32,
+        n_cols: i32,
+        base_rows: i32,
+        special_tok_ids_dev: *const i32,
+        descs_dev: *const c_void,
+        token_ids_dev: *const i32,
+        token_counts_dev: *const u16,
+        stream: *mut c_void,
+    ) -> i32;
     #[cfg(feature = "inkling2")]
     // DFlash2 Block-8 Speculative Drafter
     pub fn barbatos_dflash2_make_mask(

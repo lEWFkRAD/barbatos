@@ -1361,3 +1361,427 @@ fn qwen4_dflash2_spec24_batch_parity_graph_and_invalid_shape() {
         );
     }
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TestLogitPenaltyDesc {
+    presence_penalty: f32,
+    frequency_penalty: f32,
+    repetition_penalty: f32,
+    n_entries: i32,
+    entry_offset: i32,
+    pad0: i32,
+    pad1: i32,
+    pad2: i32,
+}
+
+#[test]
+fn qwen4_dflash2_special_map_penalties_parity_graph_and_invalid_shape() {
+    if device_count().unwrap_or(0) <= 0 {
+        return;
+    }
+    init_device(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+
+    const FULL_VOCAB: usize = 248_320;
+    const COMPACT_COLS: usize = 32_768;
+    const SPECIAL_START: usize = 248_044;
+    const SPECIAL_COUNT: usize = 64;
+    const BASE_ROWS: usize = COMPACT_COLS - SPECIAL_COUNT; // 32704
+    const ROWS: usize = 4;
+
+    // 1. Invalid shape / pointer rejection checks.
+    let mut d_dummy = DeviceBuf::alloc(256).unwrap();
+    let d_spec_dummy = DeviceBuf::alloc(256 * 4).unwrap();
+    let d_desc_dummy = DeviceBuf::alloc(64).unwrap();
+    let d_ids_dummy = DeviceBuf::alloc(64).unwrap();
+    let d_cnt_dummy = DeviceBuf::alloc(64).unwrap();
+    assert_ne!(
+        unsafe {
+            ffi::barbatos_qdf2_apply_penalties_mapped_f32(
+                d_dummy.as_mut_ptr() as *mut f32,
+                -1,
+                COMPACT_COLS as i32,
+                BASE_ROWS as i32,
+                d_spec_dummy.as_ptr() as *const i32,
+                d_desc_dummy.as_ptr(),
+                d_ids_dummy.as_ptr() as *const i32,
+                d_cnt_dummy.as_ptr() as *const u16,
+                stream.raw(),
+            )
+        },
+        0,
+        "must reject rows < 0"
+    );
+    assert_ne!(
+        unsafe {
+            ffi::barbatos_qdf2_apply_penalties_mapped_f32(
+                d_dummy.as_mut_ptr() as *mut f32,
+                1,
+                0,
+                0,
+                std::ptr::null(),
+                d_desc_dummy.as_ptr(),
+                d_ids_dummy.as_ptr() as *const i32,
+                d_cnt_dummy.as_ptr() as *const u16,
+                stream.raw(),
+            )
+        },
+        0,
+        "must reject n_cols <= 0"
+    );
+    assert_ne!(
+        unsafe {
+            ffi::barbatos_qdf2_apply_penalties_mapped_f32(
+                d_dummy.as_mut_ptr() as *mut f32,
+                1,
+                COMPACT_COLS as i32,
+                COMPACT_COLS as i32 + 1,
+                d_spec_dummy.as_ptr() as *const i32,
+                d_desc_dummy.as_ptr(),
+                d_ids_dummy.as_ptr() as *const i32,
+                d_cnt_dummy.as_ptr() as *const u16,
+                stream.raw(),
+            )
+        },
+        0,
+        "must reject base_rows > n_cols"
+    );
+    assert_ne!(
+        unsafe {
+            ffi::barbatos_qdf2_apply_penalties_mapped_f32(
+                d_dummy.as_mut_ptr() as *mut f32,
+                1,
+                COMPACT_COLS as i32,
+                (COMPACT_COLS - 257) as i32,
+                d_spec_dummy.as_ptr() as *const i32,
+                d_desc_dummy.as_ptr(),
+                d_ids_dummy.as_ptr() as *const i32,
+                d_cnt_dummy.as_ptr() as *const u16,
+                stream.raw(),
+            )
+        },
+        0,
+        "must reject n_special > 256"
+    );
+    assert_ne!(
+        unsafe {
+            ffi::barbatos_qdf2_apply_penalties_mapped_f32(
+                d_dummy.as_mut_ptr() as *mut f32,
+                1,
+                COMPACT_COLS as i32,
+                BASE_ROWS as i32,
+                std::ptr::null(),
+                d_desc_dummy.as_ptr(),
+                d_ids_dummy.as_ptr() as *const i32,
+                d_cnt_dummy.as_ptr() as *const u16,
+                stream.raw(),
+            )
+        },
+        0,
+        "must reject null special_tok_ids when n_special > 0"
+    );
+    assert_ne!(
+        unsafe {
+            ffi::barbatos_qdf2_apply_penalties_mapped_f32(
+                std::ptr::null_mut(),
+                1,
+                COMPACT_COLS as i32,
+                BASE_ROWS as i32,
+                d_spec_dummy.as_ptr() as *const i32,
+                d_desc_dummy.as_ptr(),
+                d_ids_dummy.as_ptr() as *const i32,
+                d_cnt_dummy.as_ptr() as *const u16,
+                stream.raw(),
+            )
+        },
+        0,
+        "must reject null logits when rows > 0"
+    );
+
+    // 2. Build col_map matching `BARBATOS_QWEN4_DFLASH2_SPECIAL_MAP=1`.
+    let mut col_map_h = Vec::with_capacity(COMPACT_COLS);
+    for c in 0..BASE_ROWS {
+        col_map_h.push(c as i32);
+    }
+    for i in 0..SPECIAL_COUNT {
+        col_map_h.push((SPECIAL_START + i) as i32);
+    }
+
+    // Build deterministic full-vocab logits [ROWS, FULL_VOCAB] and slice exact mapped columns.
+    let mut full_logits_h = vec![0.0f32; ROWS * FULL_VOCAB];
+    for r in 0..ROWS {
+        for v in 0..FULL_VOCAB {
+            let h = ((r * 131 + v * 17 + 7) % 1009) as f32;
+            full_logits_h[r * FULL_VOCAB + v] = (h - 504.0) * 0.005;
+        }
+        // Elevate special tokens (<|im_end|>=248046, <think>=248068, </think>=248069, <tool_call>=248070)
+        // and base tokens (42, 1000) so penalties visibly change top-16 order!
+        full_logits_h[r * FULL_VOCAB + 248_046] = 11.5 - r as f32 * 0.3;
+        full_logits_h[r * FULL_VOCAB + 248_068] = 13.0 - r as f32 * 0.2;
+        full_logits_h[r * FULL_VOCAB + 248_069] = 12.2 + r as f32 * 0.1;
+        full_logits_h[r * FULL_VOCAB + 248_070] = -3.5; // negative logit to test rp * v branch!
+        full_logits_h[r * FULL_VOCAB + 42] = 10.8;
+        full_logits_h[r * FULL_VOCAB + 1000] = -2.4;
+        // Mid-vocab tokens 32704..32767 (NOT in compact head) — must NEVER alias special cols!
+        full_logits_h[r * FULL_VOCAB + 32_704] = 9.9;
+        full_logits_h[r * FULL_VOCAB + 32_728] = 9.8; // col 32728 is <think> (248068)!
+    }
+
+    let mut mapped_logits_init = vec![0.0f32; ROWS * COMPACT_COLS];
+    for r in 0..ROWS {
+        for c in 0..COMPACT_COLS {
+            let tok = col_map_h[c] as usize;
+            mapped_logits_init[r * COMPACT_COLS + c] = full_logits_h[r * FULL_VOCAB + tok];
+        }
+    }
+
+    // Build heterogeneous per-row penalty lists:
+    // Row 0: presence + frequency + repetition (>1.0) + ban on <think> (248068) + unmapped mid-vocab aliases (32704, 32728, 32729) + out-of-range/neg IDs
+    // Row 1: repetition (<1.0) + frequency + ban on mid-vocab 32728 (must NOT ban <think>!) + penalty on </think>, <tool_call>, <|im_end|>
+    // Row 2: bans-only row (pp=0, fp=0, rp=1.0, pad0=1) banning <|im_end|> and base token 42
+    // Row 3: neutral row (all neutral, pad0=0 -> must be no-op)
+    let mut pen_ids_h: Vec<i32> = Vec::new();
+    let mut pen_cnt_h: Vec<u16> = Vec::new();
+    let mut descs_h: Vec<TestLogitPenaltyDesc> = Vec::new();
+
+    // Row 0
+    let off0 = pen_ids_h.len() as i32;
+    let r0_entries: &[(i32, u16)] = &[
+        (0, 2),
+        (42, 5),
+        (1000, 3),
+        (32_703, 1),          // last base col
+        (32_704, 0xFFFF),     // unmapped! would wrongly ban col 32704 (248044) if unmapped!
+        (32_728, 0xFFFF),     // unmapped! would wrongly ban col 32728 (<think>) if unmapped!
+        (32_729, 4),          // unmapped! would wrongly penalize col 32729 (</think>)!
+        (248_044, 1),         // first special col
+        (248_046, 3),         // <|im_end|>
+        (248_068, 0xFFFF),    // <think> banned!
+        (248_069, 2),         // </think>
+        (248_070, 4),         // <tool_call> (negative logit)
+        (248_107, 2),         // last special col
+        (248_108, 7),         // just past special range (unmapped)
+        (-5, 3),              // negative invalid ID
+        (248_319, 1),         // unmapped high vocab
+    ];
+    for &(id, cnt) in r0_entries {
+        pen_ids_h.push(id);
+        pen_cnt_h.push(cnt);
+    }
+    descs_h.push(TestLogitPenaltyDesc {
+        presence_penalty: 0.6,
+        frequency_penalty: 0.15,
+        repetition_penalty: 1.25,
+        n_entries: r0_entries.len() as i32,
+        entry_offset: off0,
+        pad0: 1,
+        pad1: 0,
+        pad2: 0,
+    });
+
+    // Row 1
+    let off1 = pen_ids_h.len() as i32;
+    let r1_entries: &[(i32, u16)] = &[
+        (42, 1),
+        (1000, 2),
+        (32_728, 0xFFFF), // unmapped mid-vocab ban: must NOT touch <think> (col 32728)!
+        (248_046, 2),
+        (248_069, 5),
+        (248_070, 3),
+        (248_068, 0),     // cnt == 0 must be ignored
+    ];
+    for &(id, cnt) in r1_entries {
+        pen_ids_h.push(id);
+        pen_cnt_h.push(cnt);
+    }
+    descs_h.push(TestLogitPenaltyDesc {
+        presence_penalty: 0.0,
+        frequency_penalty: 0.25,
+        repetition_penalty: 0.85,
+        n_entries: r1_entries.len() as i32,
+        entry_offset: off1,
+        pad0: 1,
+        pad1: 0,
+        pad2: 0,
+    });
+
+    // Row 2: bans only
+    let off2 = pen_ids_h.len() as i32;
+    let r2_entries: &[(i32, u16)] = &[(42, 0xFFFF), (248_046, 0xFFFF), (32_706, 0xFFFF)];
+    for &(id, cnt) in r2_entries {
+        pen_ids_h.push(id);
+        pen_cnt_h.push(cnt);
+    }
+    descs_h.push(TestLogitPenaltyDesc {
+        presence_penalty: 0.0,
+        frequency_penalty: 0.0,
+        repetition_penalty: 1.0,
+        n_entries: r2_entries.len() as i32,
+        entry_offset: off2,
+        pad0: 1,
+        pad1: 0,
+        pad2: 0,
+    });
+
+    // Row 3: neutral (must be no-op)
+    descs_h.push(TestLogitPenaltyDesc {
+        presence_penalty: 0.0,
+        frequency_penalty: 0.0,
+        repetition_penalty: 1.0,
+        n_entries: r0_entries.len() as i32,
+        entry_offset: off0,
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
+    });
+
+    let mut d_full = DeviceBuf::alloc(full_logits_h.len() * 4).unwrap();
+    let mut d_mapped = DeviceBuf::alloc(mapped_logits_init.len() * 4).unwrap();
+    let mut d_mapped_gr = DeviceBuf::alloc(mapped_logits_init.len() * 4).unwrap();
+    let mut d_col_map = DeviceBuf::alloc(COMPACT_COLS * 4).unwrap();
+    let mut d_descs = DeviceBuf::alloc(descs_h.len() * std::mem::size_of::<TestLogitPenaltyDesc>()).unwrap();
+    let mut d_ids = DeviceBuf::alloc(pen_ids_h.len() * 4).unwrap();
+    let mut d_cnts = DeviceBuf::alloc(pen_cnt_h.len() * 2).unwrap();
+
+    d_full.copy_from_host_async(f32_as_bytes(&full_logits_h), &stream).unwrap();
+    d_mapped.copy_from_host_async(f32_as_bytes(&mapped_logits_init), &stream).unwrap();
+    d_mapped_gr.copy_from_host_async(f32_as_bytes(&mapped_logits_init), &stream).unwrap();
+    d_col_map.copy_from_host_async(i32_as_bytes(&col_map_h), &stream).unwrap();
+    d_descs
+        .copy_from_host_async(
+            unsafe {
+                std::slice::from_raw_parts(
+                    descs_h.as_ptr() as *const u8,
+                    descs_h.len() * std::mem::size_of::<TestLogitPenaltyDesc>(),
+                )
+            },
+            &stream,
+        )
+        .unwrap();
+    d_ids.copy_from_host_async(i32_as_bytes(&pen_ids_h), &stream).unwrap();
+    d_cnts.copy_from_host_async(u16_as_bytes(&pen_cnt_h), &stream).unwrap();
+
+    // 3. Run full-vocab reference penalty pass + SPECIAL_MAP=1 mapped penalty pass.
+    check(unsafe {
+        ffi::barbatos_apply_penalties_f32(
+            d_full.as_mut_ptr() as *mut f32,
+            ROWS as i32,
+            FULL_VOCAB as i32,
+            d_descs.as_ptr(),
+            d_ids.as_ptr() as *const i32,
+            d_cnts.as_ptr() as *const u16,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+
+    let spec_ptr = unsafe { (d_col_map.as_ptr() as *const i32).add(BASE_ROWS) };
+    check(unsafe {
+        ffi::barbatos_qdf2_apply_penalties_mapped_f32(
+            d_mapped.as_mut_ptr() as *mut f32,
+            ROWS as i32,
+            COMPACT_COLS as i32,
+            BASE_ROWS as i32,
+            spec_ptr,
+            d_descs.as_ptr(),
+            d_ids.as_ptr() as *const i32,
+            d_cnts.as_ptr() as *const u16,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+
+    // Also verify top-16 mapped extraction after mapped penalties!
+    let mut d_top_scr = DeviceBuf::alloc(ROWS * 64 * 17 * 8).unwrap();
+    let mut d_cand = DeviceBuf::alloc(ROWS * 32 * 4).unwrap();
+    let mut d_tail = DeviceBuf::alloc(ROWS * 2 * 4).unwrap();
+    check(unsafe {
+        ffi::barbatos_qdf2_top16_mapped(
+            d_mapped.as_ptr() as *const f32,
+            ROWS as i32,
+            FULL_VOCAB as i32,
+            COMPACT_COLS as i32,
+            d_col_map.as_ptr() as *const i32,
+            0.0,
+            d_top_scr.as_mut_ptr(),
+            d_cand.as_mut_ptr() as *mut i32,
+            d_tail.as_mut_ptr() as *mut f32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+
+    let mut full_out_b = vec![0u8; full_logits_h.len() * 4];
+    let mut mapped_out_b = vec![0u8; mapped_logits_init.len() * 4];
+    let mut cand_b = vec![0u8; ROWS * 32 * 4];
+    d_full.copy_to_host_async(&mut full_out_b, &stream).unwrap();
+    d_mapped.copy_to_host_async(&mut mapped_out_b, &stream).unwrap();
+    d_cand.copy_to_host_async(&mut cand_b, &stream).unwrap();
+    stream.sync().unwrap();
+
+    let full_out = bytes_as_f32(&full_out_b);
+    let mapped_out = bytes_as_f32(&mapped_out_b);
+    let cand = bytes_as_i32(&cand_b);
+
+    let mut max_err = 0.0f32;
+    for r in 0..ROWS {
+        for c in 0..COMPACT_COLS {
+            let tok = col_map_h[c] as usize;
+            let got = mapped_out[r * COMPACT_COLS + c];
+            let exp = full_out[r * FULL_VOCAB + tok];
+            assert_eq!(
+                got.to_bits(),
+                exp.to_bits(),
+                "SPECIAL_MAP penalty mismatch at row={r} col={c} tok={tok}: got={got} exp={exp}"
+            );
+            max_err = max_err.max((got - exp).abs());
+        }
+    }
+    // Sanity check key behavioral guarantees:
+    // Row 0: <think> (248068) was banned -> must NOT be top-1; </think> (248069) penalized but still top!
+    assert_ne!(cand[0], 248_068, "Row 0: banned <think> must not be top-1");
+    assert_eq!(cand[0], 248_069, "Row 0: </think> must remain top-1 after <think> ban");
+    // Row 1: unmapped 32728 ban must NOT touch <think> (248068), and rp=0.85 boosts </think> (12.3/0.85 - 1.25 = 13.22 > 12.8)!
+    assert_eq!(cand[32], 248_069, "Row 1: rp=0.85 must boost </think> to top-1");
+    assert_eq!(cand[33], 248_068, "Row 1: unmapped 32728 ban must not corrupt <think> (#2)");
+    assert_eq!(
+        mapped_out[1 * COMPACT_COLS + (BASE_ROWS + (248_068 - SPECIAL_START))],
+        12.8f32,
+        "Row 1: <think> logit must remain completely uncorrupted"
+    );
+    // Row 2: <|im_end|> (248046) and 42 banned, <think> stays top-1!
+    assert_eq!(cand[64], 248_068, "Row 2: <think> must remain top-1");
+    assert_eq!(
+        mapped_out[2 * COMPACT_COLS + (BASE_ROWS + (248_046 - SPECIAL_START))],
+        -1e30f32,
+        "Row 2: <|im_end|> must be banned to -1e30"
+    );
+
+    // 4. CUDA Graph capture + replay bit-exactness!
+    CudaGraphExec::begin_capture(&stream).unwrap();
+    check(unsafe {
+        ffi::barbatos_qdf2_apply_penalties_mapped_f32(
+            d_mapped_gr.as_mut_ptr() as *mut f32,
+            ROWS as i32,
+            COMPACT_COLS as i32,
+            BASE_ROWS as i32,
+            spec_ptr,
+            d_descs.as_ptr(),
+            d_ids.as_ptr() as *const i32,
+            d_cnts.as_ptr() as *const u16,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    let graph = CudaGraphExec::end_capture(&stream).unwrap();
+    graph.launch(&stream).unwrap();
+    let mut graph_out_b = vec![0u8; mapped_logits_init.len() * 4];
+    d_mapped_gr.copy_to_host_async(&mut graph_out_b, &stream).unwrap();
+    stream.sync().unwrap();
+    assert_eq!(graph_out_b, mapped_out_b, "CUDA Graph replay mismatch for SPECIAL_MAP penalties");
+
+    eprintln!(
+        "PARITY SPECIAL_MAP=1 mapped penalties (ROWS={ROWS}, FULL={FULL_VOCAB}, COMPACT={COMPACT_COLS}, SPEC={SPECIAL_COUNT}): max_err={max_err:.8} (BIT-EXACT) + CUDA Graph PASS!"
+    );
+}
