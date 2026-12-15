@@ -13,9 +13,19 @@ use super::slot::{
     QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, TopKLogitSummary, ACTIVE_QWEN4_LOOP_FP,
 };
 use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod};
-use super::{Qwen4Executor, QWEN4_MAX_BATCH_DECODE, QWEN4_QSA_MAX_IDX_BLOCKS};
+use super::{Qwen4Executor, QWEN4_QSA_MAX_IDX_BLOCKS};
 
 pub(super) const QWEN4_MAX_BATCH_GRAPH_CACHE: usize = 24;
+
+/// Batch decode CUDA graph cache cap: default 24, lifted to 64 when `BARBATOS_QWEN4_BATCH64=1`.
+#[inline]
+pub(super) fn max_batch_graph_cache() -> usize {
+    if super::qwen4_max_batch_decode() == super::QWEN4_MAX_BATCH_DECODE_64 {
+        super::QWEN4_MAX_BATCH_DECODE_64
+    } else {
+        QWEN4_MAX_BATCH_GRAPH_CACHE
+    }
+}
 pub(super) const QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE: usize = 16;
 pub(super) const QWEN4_MAX_SLOT_DECODE_GRAPH_CACHE: usize = 2;
 pub(super) const QWEN4_MAX_SLOT_SAMPLED_GRAPH_CACHE: usize = 2;
@@ -754,9 +764,10 @@ impl Qwen4Executor {
             }
             return Ok(Vec::new());
         }
-        if b_len != tokens.len() || b_len != sampling.len() || b_len > QWEN4_MAX_BATCH_DECODE {
+        let max_batch = super::qwen4_max_batch_decode();
+        if b_len != tokens.len() || b_len != sampling.len() || b_len > max_batch {
             bail!(
-                "forward_batch_1tok_sampled invalid lengths: slots={b_len} tokens={} sampling={} (max={QWEN4_MAX_BATCH_DECODE})",
+                "forward_batch_1tok_sampled invalid lengths: slots={b_len} tokens={} sampling={} (max={max_batch})",
                 tokens.len(),
                 sampling.len()
             );
@@ -862,12 +873,12 @@ impl Qwen4Executor {
         );
         for (bi, s) in slots.iter().enumerate() {
             if n_lin_visits > s.gdn_conv.len()
-                || n_lin_visits > s.gdn_ssm.len()
+                || n_lin_visits > s.gdn_ssm_len()
                 || n_full_visits > s.qsa_k.len()
             {
                 bail!(
                     "Qwen4SlotStateGpu[batch {bi}] capacity exceeded (passes={eff_passes}: need {n_lin_visits} lin / {n_full_visits} full, allocated {} / {})",
-                    s.gdn_ssm.len(),
+                    s.gdn_ssm_len(),
                     s.qsa_k.len()
                 );
             }
@@ -910,7 +921,7 @@ impl Qwen4Executor {
             }
             for lin_idx in 0..n_lin_visits {
                 for s in slots.iter() {
-                    ptrs_p[p_idx] = s.gdn_ssm[lin_idx].as_ptr() as u64;
+                    ptrs_p[p_idx] = s.gdn_ssm_visit_ptr(lin_idx) as u64;
                     p_idx += 1;
                 }
             }
@@ -1109,7 +1120,7 @@ impl Qwen4Executor {
                             let before_insert = self.batch_graphs.len().saturating_add(1);
                             evict_one_prefer_pred(
                                 &mut self.batch_graphs,
-                                QWEN4_MAX_BATCH_GRAPH_CACHE,
+                                max_batch_graph_cache(),
                                 |_| false,
                             );
                             exec.launch(&self.stream)?;
@@ -1342,6 +1353,16 @@ mod tests {
         assert!(!needs_batch_lane_grow(6, 24));
         assert!(needs_batch_lane_grow(2, 1));
         assert!(needs_batch_lane_grow(13, 12));
+    }
+
+    #[test]
+    fn max_batch_graph_cache_matches_batch64_latch() {
+        let cap = max_batch_graph_cache();
+        if crate::qwen4::qwen4_max_batch_decode() == crate::qwen4::QWEN4_MAX_BATCH_DECODE_64 {
+            assert_eq!(cap, 64);
+        } else {
+            assert_eq!(cap, 24);
+        }
     }
 
     #[test]

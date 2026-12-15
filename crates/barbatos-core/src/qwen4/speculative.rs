@@ -95,19 +95,35 @@ impl Qwen4Executor {
             .as_mut()
             .map_or(std::ptr::null_mut(), |b| b.as_mut_ptr() as *mut f32);
         // 1. Single GPU launch replays 0..keep_len across ALL 54 linear visits in parallel!
+        let gdn_fp16 = super::qwen4_gdn_state_fp16();
         check(unsafe {
-            ffi::barbatos_qwen4_gdn_commit_all_f32(
-                slot.gdn_ssm_ptrs.as_ptr() as *const u64,
-                save_base_ptr,
-                snap.gdn_log_all.as_ptr() as *const f32,
-                n_lin_active as i32,
-                QDF2_BLOCK as i32,
-                keep_len as i32,
-                from_base as i32,
-                g.ssm_key_heads as i32,
-                g.ssm_val_heads as i32,
-                st,
-            )
+            if gdn_fp16 {
+                ffi::barbatos_qwen4_gdn_commit_all_fp16state_f32(
+                    slot.gdn_ssm_ptrs.as_ptr() as *const u64,
+                    save_base_ptr,
+                    snap.gdn_log_all.as_ptr() as *const f32,
+                    n_lin_active as i32,
+                    QDF2_BLOCK as i32,
+                    keep_len as i32,
+                    from_base as i32,
+                    g.ssm_key_heads as i32,
+                    g.ssm_val_heads as i32,
+                    st,
+                )
+            } else {
+                ffi::barbatos_qwen4_gdn_commit_all_f32(
+                    slot.gdn_ssm_ptrs.as_ptr() as *const u64,
+                    save_base_ptr,
+                    snap.gdn_log_all.as_ptr() as *const f32,
+                    n_lin_active as i32,
+                    QDF2_BLOCK as i32,
+                    keep_len as i32,
+                    from_base as i32,
+                    g.ssm_key_heads as i32,
+                    g.ssm_val_heads as i32,
+                    st,
+                )
+            }
         })?;
         // 2. Roll back GDN conv1d (1 GPU launch replacing 54 D2D memcpys!) & PLE conv1d when keep_len < rows
         if rollback_conv_ple {
@@ -947,12 +963,12 @@ impl Qwen4Executor {
         for (bi, s) in slots.iter_mut().enumerate() {
             s.ensure_kv_writable_range(s.pos, s.pos + k_steps, &self.stream)?;
             if n_lin_visits > s.gdn_conv.len()
-                || n_lin_visits > s.gdn_ssm.len()
+                || n_lin_visits > s.gdn_ssm_len()
                 || n_full_visits > s.qsa_k.len()
             {
                 bail!(
                     "Qwen4SlotStateGpu[batch-spec {bi}] capacity exceeded (passes={eff_passes}: need {n_lin_visits} lin / {n_full_visits} full, allocated {} / {})",
-                    s.gdn_ssm.len(),
+                    s.gdn_ssm_len(),
                     s.qsa_k.len()
                 );
             }
@@ -992,7 +1008,7 @@ impl Qwen4Executor {
         }
         for lin_idx in 0..n_lin_visits {
             for s in slots.iter() {
-                ptrs_p[p_idx] = s.gdn_ssm[lin_idx].as_ptr() as u64;
+                ptrs_p[p_idx] = s.gdn_ssm_visit_ptr(lin_idx) as u64;
                 p_idx += 1;
             }
         }
@@ -1224,6 +1240,7 @@ impl Qwen4Executor {
                 let n_lin_active = n_lin_visits.min(bsnap.n_lin_alloc);
                 let conv_ptrs_all = self.scratch.batch_gdn_ptrs.as_ptr() as *const u64;
                 let ssm_ptrs_all = unsafe { conv_ptrs_all.add(n_lin_visits * b_len) };
+                let gdn_fp16 = super::qwen4_gdn_state_fp16();
                 check(unsafe {
                     ffi::barbatos_qwen4_spec_accept_batch_i32(
                         self.scratch.tok_ids.as_ptr() as *const i32,
@@ -1235,17 +1252,31 @@ impl Qwen4Executor {
                     )
                 })?;
                 check(unsafe {
-                    ffi::barbatos_qwen4_gdn_commit_batch_all_f32(
-                        ssm_ptrs_all,
-                        bsnap.gdn_log_all.as_ptr() as *const f32,
-                        bsnap.keep_lens_dev.as_ptr() as *const i32,
-                        n_lin_active as i32,
-                        b_len as i32,
-                        k_steps as i32,
-                        g.ssm_key_heads as i32,
-                        g.ssm_val_heads as i32,
-                        st,
-                    )
+                    if gdn_fp16 {
+                        ffi::barbatos_qwen4_gdn_commit_batch_all_fp16state_f32(
+                            ssm_ptrs_all,
+                            bsnap.gdn_log_all.as_ptr() as *const f32,
+                            bsnap.keep_lens_dev.as_ptr() as *const i32,
+                            n_lin_active as i32,
+                            b_len as i32,
+                            k_steps as i32,
+                            g.ssm_key_heads as i32,
+                            g.ssm_val_heads as i32,
+                            st,
+                        )
+                    } else {
+                        ffi::barbatos_qwen4_gdn_commit_batch_all_f32(
+                            ssm_ptrs_all,
+                            bsnap.gdn_log_all.as_ptr() as *const f32,
+                            bsnap.keep_lens_dev.as_ptr() as *const i32,
+                            n_lin_active as i32,
+                            b_len as i32,
+                            k_steps as i32,
+                            g.ssm_key_heads as i32,
+                            g.ssm_val_heads as i32,
+                            st,
+                        )
+                    }
                 })?;
                 check(unsafe {
                     ffi::barbatos_qwen4_gdn_conv_commit_batch_all_f32(
@@ -1398,18 +1429,33 @@ impl Qwen4Executor {
                 )?;
                 let conv_ptrs_all = self.scratch.batch_gdn_ptrs.as_ptr() as *const u64;
                 let ssm_ptrs_all = unsafe { conv_ptrs_all.add(n_lin_visits * b_len) };
+                let gdn_fp16 = super::qwen4_gdn_state_fp16();
                 check(unsafe {
-                    ffi::barbatos_qwen4_gdn_commit_batch_all_f32(
-                        ssm_ptrs_all,
-                        bsnap.gdn_log_all.as_ptr() as *const f32,
-                        bsnap.keep_lens_dev.as_ptr() as *const i32,
-                        n_lin_active as i32,
-                        b_len as i32,
-                        k_steps as i32,
-                        g.ssm_key_heads as i32,
-                        g.ssm_val_heads as i32,
-                        st,
-                    )
+                    if gdn_fp16 {
+                        ffi::barbatos_qwen4_gdn_commit_batch_all_fp16state_f32(
+                            ssm_ptrs_all,
+                            bsnap.gdn_log_all.as_ptr() as *const f32,
+                            bsnap.keep_lens_dev.as_ptr() as *const i32,
+                            n_lin_active as i32,
+                            b_len as i32,
+                            k_steps as i32,
+                            g.ssm_key_heads as i32,
+                            g.ssm_val_heads as i32,
+                            st,
+                        )
+                    } else {
+                        ffi::barbatos_qwen4_gdn_commit_batch_all_f32(
+                            ssm_ptrs_all,
+                            bsnap.gdn_log_all.as_ptr() as *const f32,
+                            bsnap.keep_lens_dev.as_ptr() as *const i32,
+                            n_lin_active as i32,
+                            b_len as i32,
+                            k_steps as i32,
+                            g.ssm_key_heads as i32,
+                            g.ssm_val_heads as i32,
+                            st,
+                        )
+                    }
                 })?;
                 if any_rollback {
                     check(unsafe {
