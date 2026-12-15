@@ -388,6 +388,61 @@ extern "C" {
         budget: i32,
         stream: *mut c_void,
     ) -> i32;
+    pub fn barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_multi_nvfp4_f32(
+        q: *const f32,
+        gate: *const f32,
+        idx_q: *const f32,
+        slots_dev: *const c_void,
+        out_q8: *mut c_void,
+        split_scratch: *mut c_void,
+        pos_dev: *const i32,
+        total_rows: i32,
+        k_steps: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        budget: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_multi_f32(
+        q: *const f32,
+        gate: *const f32,
+        idx_q: *const f32,
+        slots_dev: *const c_void,
+        out_q8: *mut c_void,
+        split_scratch: *mut c_void,
+        pos_dev: *const i32,
+        total_rows: i32,
+        k_steps: i32,
+        n_head: i32,
+        n_head_kv: i32,
+        budget: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_qsa_scratch_sel_layout(
+        row_stride: *mut usize,
+        off_sel_blk: *mut usize,
+        off_sel_cnt: *mut usize,
+    );
+    pub fn barbatos_qwen4_qsa_sparse_select_f32(
+        idx_q: *const f32,
+        idx_k_blk: *const u8,
+        split_scratch: *mut c_void,
+        rows: i32,
+        pos_start: i32,
+        pos_dev: *const i32,
+        budget: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_qsa_sparse_select_batch_f32(
+        idx_q: *const f32,
+        slots_dev: *const c_void,
+        split_scratch: *mut c_void,
+        pos_dev: *const i32,
+        total_rows: i32,
+        k_steps: i32,
+        budget: i32,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn barbatos_qwen4_hc_down_q8_silu_inject_1row_f32(
         down_q8_soa: *const c_void,
         inject_bf16: *const u16,
@@ -1153,6 +1208,7 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
     pub fn barbatos_set_qsa_split_k(split_k: i32);
+    pub fn barbatos_set_qsa_radix_decode(enabled: i32);
 }
 
 #[cfg(target_os = "linux")]
