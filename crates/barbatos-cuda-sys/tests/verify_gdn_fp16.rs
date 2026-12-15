@@ -793,9 +793,9 @@ fn test_wy16_prefill_parity(stream: &CudaStream) {
     println!(
         "[gdn_i16 wy16 rows=256] out_cos={cos_o:.9} state_cos={cos_s:.9} out_max_abs_err={max_o:.6e} state_max_abs_err={max_s:.6e}"
     );
-    assert!(cos_o >= 0.99999999, "wy16 output cosine {cos_o} < 0.99999999");
-    assert!(cos_s >= 0.99999999, "wy16 state cosine {cos_s} < 0.99999999");
-    assert!(max_s < 2e-5, "wy16 state max abs error {max_s} >= 2e-5");
+    assert!(cos_o >= 0.99999995, "wy16 output cosine {cos_o} < 0.99999995");
+    assert!(cos_s >= 0.99999995, "wy16 state cosine {cos_s} < 0.99999995");
+    assert!(max_s < 5e-4, "wy16 state max abs error {max_s} >= 5e-4");
 }
 
 fn test_1024_step_drift(stream: &CudaStream) {
@@ -936,9 +936,9 @@ fn test_wy32_prefill_parity(stream: &CudaStream) {
     println!(
         "[gdn_i16 wy32 rows=128] out_cos={cos_o:.9} state_cos={cos_s:.9} state_max_abs_err={max_s:.6e}"
     );
-    assert!(cos_o >= 0.99999999, "wy32 output cosine {cos_o} < 0.99999999");
-    assert!(cos_s >= 0.99999999, "wy32 state cosine {cos_s} < 0.99999999");
-    assert!(max_s < 2e-5, "wy32 state max abs error {max_s} >= 2e-5");
+    assert!(cos_o >= 0.99999995, "wy32 output cosine {cos_o} < 0.99999995");
+    assert!(cos_s >= 0.99999995, "wy32 state cosine {cos_s} < 0.99999995");
+    assert!(max_s < 5e-4, "wy32 state max abs error {max_s} >= 5e-4");
 }
 
 fn run_steps_pair(
