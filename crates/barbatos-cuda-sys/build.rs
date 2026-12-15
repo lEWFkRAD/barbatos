@@ -312,6 +312,7 @@ fn is_strict_fp32_unit(stem: &str) -> bool {
         stem,
         "qwen4_hc"
             | "qwen4_gdn"
+            | "qwen4_nvfp4_dense"
             | "qwen4_qsa"
             | "device"
             | "attention"
