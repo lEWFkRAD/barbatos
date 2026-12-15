@@ -2104,7 +2104,17 @@ async fn chat_completions(
                 let tx_cancel = tx.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     if tx_cancel.is_closed() {
-                        return Ok((0usize, 0.0f64, 0usize, 0usize, 0usize, 0usize, String::new(), false));
+                        return Ok((
+                            0usize,
+                            0.0f64,
+                            0usize,
+                            0usize,
+                            0usize,
+                            0usize,
+                            String::new(),
+                            false,
+                            false,
+                        ));
                     }
                     peer.generate_chat_with_tools_tir_sampled_logprobs_cancellable_sync(
                         &msgs,
@@ -2156,11 +2166,11 @@ async fn chat_completions(
                     return;
                 }
                 match res {
-                    Ok(Ok((ntok, tps, passes, prompt_toks, cached_toks, tir_hops, loop_mode, has_tool_calls))) => {
+                    Ok(Ok((ntok, tps, passes, prompt_toks, cached_toks, tir_hops, loop_mode, has_tool_calls, truncated))) => {
                         let hit_max_tokens = max_tok > 0 && ntok >= max_tok;
                         let finish_reason = if has_tool_calls {
                             "tool_calls".to_string()
-                        } else if hit_max_tokens {
+                        } else if hit_max_tokens || truncated {
                             "length".to_string()
                         } else {
                             "stop".to_string()
