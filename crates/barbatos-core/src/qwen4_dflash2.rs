@@ -20,8 +20,29 @@ use crate::qwen4::graph_probe::{Bank as GraphBank, Shape as GraphShape};
 use barbatos_cuda_sys::{check, ffi, CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf};
 use serde::Deserialize;
 
+use crate::qwen4::rejection::DraftTokenDist;
+use crate::qwen4::sampling::{Qwen4SamplingParams, SampleTopKpParamsGpu};
 use crate::qwen4::QWEN4_MAX_EXEC_ROWS;
 use crate::qwen4_weights::Qwen4Weights;
+
+/// Device pointers to pre-staged per-row logit penalties (reusing `Qwen4Scratch::pen_*_dev`).
+#[derive(Debug, Clone, Copy)]
+pub struct DraftPenaltyPtrs {
+    pub descs_dev: *const std::ffi::c_void,
+    pub ids_dev: *const i32,
+    pub counts_dev: *const u16,
+}
+
+impl DraftPenaltyPtrs {
+    #[inline]
+    fn addr_key(self) -> (usize, usize, usize) {
+        (
+            self.descs_dev as usize,
+            self.ids_dev as usize,
+            self.counts_dev as usize,
+        )
+    }
+}
 
 static NEXT_QDF2_RUNTIME_UID: AtomicU64 = AtomicU64::new(1);
 static NEXT_QDF2_SLOT_UID: AtomicU64 = AtomicU64::new(1);
@@ -485,6 +506,119 @@ impl CpuSelectorTables {
             prev_s = bi;
         }
         (ids_out, conf_out)
+    }
+
+    /// Sampled CPU equivalent of `qdf2_select_sampled_kernel` for exact speculative rejection.
+    fn select_sampled(
+        &self,
+        anchor_id: i32,
+        cand: &[i32],
+        tail_lse: &[f32],
+        g: &[f32],
+        n_drafts: usize,
+        cap: f32,
+        sampling: Qwen4SamplingParams,
+        lane_seed: u64,
+    ) -> (Vec<u32>, Vec<f32>, Vec<DraftTokenDist>) {
+        if sampling.temperature <= 0.0 {
+            let (ids, confs) = self.select(anchor_id, cand, tail_lse, g, n_drafts, cap);
+            let dists = ids.iter().map(|&id| DraftTokenDist::one_hot(id)).collect();
+            return (ids, confs, dists);
+        }
+        #[inline]
+        fn softcap(v: f32, cap: f32) -> f32 {
+            if cap > 0.0 {
+                cap * (v / cap).tanh()
+            } else {
+                v
+            }
+        }
+        #[inline]
+        fn better(a: f32, ia: i32, b: f32, ib: i32) -> bool {
+            a > b || (a == b && ia < ib)
+        }
+        #[inline]
+        fn bf16_to_f32(lo: u8, hi: u8) -> f32 {
+            f32::from_bits((u16::from_le_bytes([lo, hi]) as u32) << 16)
+        }
+
+        let vocab = self.vocab_size;
+        let is_tok = |id: i32| id >= 0 && id != 0x7fff_ffff && (id as usize) < vocab;
+
+        let mut ids_out = Vec::with_capacity(n_drafts);
+        let mut conf_out = Vec::with_capacity(n_drafts);
+        let mut dists_out = Vec::with_capacity(n_drafts);
+        let mut pg = [0.0f32; QDF2_RANK];
+        let mut sc = [f32::NEG_INFINITY; QDF2_TOPK];
+        let mut cids = [-1i32; QDF2_TOPK];
+        let mut prev_s = anchor_id;
+
+        for d in 0..n_drafts {
+            let prev = if d == 0 { anchor_id } else { prev_s };
+            let g_row = &g[d * QDF2_RANK..(d + 1) * QDF2_RANK];
+            if is_tok(prev) {
+                let prow = self.pred_row(prev as usize);
+                for k in 0..QDF2_RANK {
+                    pg[k] = bf16_to_f32(prow[2 * k], prow[2 * k + 1]) * g_row[k];
+                }
+            } else {
+                pg.fill(0.0);
+            }
+
+            let cand_row = &cand[d * 2 * QDF2_TOPK..(d + 1) * 2 * QDF2_TOPK];
+            let mut bv = f32::NEG_INFINITY;
+            let mut bi = 0x7fff_ffffi32;
+            for w in 0..QDF2_TOPK {
+                let id = cand_row[w];
+                let base_logit = f32::from_bits(cand_row[QDF2_TOPK + w] as u32);
+                let mut dot = 0.0f32;
+                if is_tok(id) {
+                    let srow = self.succ_row(id as usize);
+                    for k in 0..QDF2_RANK {
+                        dot = pg[k].mul_add(bf16_to_f32(srow[2 * k], srow[2 * k + 1]), dot);
+                    }
+                    cids[w] = id;
+                } else {
+                    cids[w] = -1;
+                }
+                let s = base_logit + dot;
+                sc[w] = s;
+                if better(s, id, bv, bi) {
+                    bv = s;
+                    bi = id;
+                }
+            }
+
+            let top = softcap(bv, cap);
+            let m_t = tail_lse[2 * d];
+            let l_t = tail_lse[2 * d + 1];
+            let (m_ref, tail_term) = if m_t.is_finite() && l_t > 0.0 {
+                let mr = top.max(m_t);
+                (mr, l_t * (m_t - mr).exp())
+            } else {
+                (top, 0.0)
+            };
+            let mut z16 = 0.0f32;
+            for w in 0..QDF2_TOPK {
+                if is_tok(cand_row[w]) {
+                    z16 += (softcap(sc[w], cap) - m_ref).exp();
+                }
+            }
+            let conf = if is_tok(bi) {
+                (top - m_ref).exp() / (z16 + tail_term)
+            } else {
+                0.0
+            };
+
+            let step_seed = lane_seed ^ (((d + 1) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let (chosen, dist) =
+                DraftTokenDist::sample_from_top16_logits(&cids, &sc, cap, sampling, step_seed);
+            ids_out.push(chosen);
+            conf_out.push(conf);
+            dists_out.push(dist);
+            prev_s = chosen as i32;
+        }
+        (ids_out, conf_out, dists_out)
     }
 }
 
@@ -1217,6 +1351,15 @@ pub struct Qwen4Dflash2Runtime {
     conf_pinned: PinnedBuf,      // [MAX_BATCH_DRAFTS] f32
     rings_pinned: PinnedBuf,     // [n_layers * B * 2] u64 (draft path)
 
+    // Sampled draft selector staging for exact speculative rejection (tiny: ~6 KiB total)
+    draft_sample_params_dev: DeviceBuf,     // [B] SampleTopKpParamsGpu
+    draft_sample_params_pinned: PinnedBuf,  // [B] SampleTopKpParamsGpu
+    draft_q_ids_dev: DeviceBuf,             // [MAX_BATCH_DRAFTS, 16] i32
+    draft_q_probs_dev: DeviceBuf,           // [MAX_BATCH_DRAFTS, 16] f32
+    draft_q_ids_pinned: PinnedBuf,          // [MAX_BATCH_DRAFTS, 16] i32
+    draft_q_probs_pinned: PinnedBuf,        // [MAX_BATCH_DRAFTS, 16] f32
+    cached_pen_ptrs: Option<(usize, usize, usize)>,
+
     // Dedicated commit-taps staging buffers (disjoint from draft_block_many pinned/device staging
     // so async post-sync commit_taps_batch can overlap safely with the next draft_block_many H2D!)
     k_norm_ptrs_dev: DeviceBuf,      // [n_layers] u64 (static, uploaded once)
@@ -1237,7 +1380,7 @@ pub struct Qwen4Dflash2Runtime {
     draft_head_col_map: Option<DeviceBuf>,
     draft_head_init_done: bool,
 
-    // Slot-UID-agnostic draft CUDA Graphs keyed by `(batch, n_drafts, short_head)` for all enabled batch widths.
+    // Slot-UID-agnostic draft CUDA Graphs keyed by `(batch, n_drafts, short_head, flags)` for all enabled batch widths.
     draft_many_graphs: DraftCache<CudaGraphExec, QDF2_MAX_BATCH_DRAFT_GRAPH_CACHE>,
     pub graph_captures: u64,
     pub graph_replays: u64,
@@ -1245,7 +1388,7 @@ pub struct Qwen4Dflash2Runtime {
     pub total_accepted_tokens: u64,
 }
 
-const QDF2_MAX_BATCH_DRAFT_GRAPH_CACHE: usize = 24;
+const QDF2_MAX_BATCH_DRAFT_GRAPH_CACHE: usize = 32;
 
 impl Qwen4Dflash2Runtime {
     /// Clears cached DFlash2 slot-agnostic CUDA Graphs to reclaim driver memory.
@@ -1304,6 +1447,13 @@ impl Qwen4Dflash2Runtime {
         let ids_pinned = PinnedBuf::alloc(max_draft_rows * 4)?;
         let conf_pinned = PinnedBuf::alloc(max_draft_rows * 4)?;
         let rings_pinned = PinnedBuf::alloc(n_layers * max_batch * 2 * 8)?;
+        let sp_stride = std::mem::size_of::<SampleTopKpParamsGpu>();
+        let draft_sample_params_dev = DeviceBuf::alloc(max_batch * sp_stride)?;
+        let draft_sample_params_pinned = PinnedBuf::alloc(max_batch * sp_stride)?;
+        let draft_q_ids_dev = DeviceBuf::alloc(max_draft_rows * QDF2_TOPK * 4)?;
+        let draft_q_probs_dev = DeviceBuf::alloc(max_draft_rows * QDF2_TOPK * 4)?;
+        let draft_q_ids_pinned = PinnedBuf::alloc(max_draft_rows * QDF2_TOPK * 4)?;
+        let draft_q_probs_pinned = PinnedBuf::alloc(max_draft_rows * QDF2_TOPK * 4)?;
         let side_stream = CudaStream::new()?;
         let ev_fork = CudaEvent::new_notiming()?;
         let ev_join = CudaEvent::new_notiming()?;
@@ -1371,6 +1521,13 @@ impl Qwen4Dflash2Runtime {
             ids_pinned,
             conf_pinned,
             rings_pinned,
+            draft_sample_params_dev,
+            draft_sample_params_pinned,
+            draft_q_ids_dev,
+            draft_q_probs_dev,
+            draft_q_ids_pinned,
+            draft_q_probs_pinned,
+            cached_pen_ptrs: None,
             k_norm_ptrs_dev,
             commit_meta_dev,
             commit_meta_pinned,
@@ -2122,6 +2279,8 @@ impl Qwen4Dflash2Runtime {
         batch: usize,
         n_drafts: usize,
         target_weights: &Qwen4Weights,
+        penalties: Option<DraftPenaltyPtrs>,
+        sampled_select: bool,
         stream: &CudaStream,
     ) -> Result<()> {
         let te_ptr = if let Some(ref te_dev) = target_weights.token_embd {
@@ -2416,6 +2575,26 @@ impl Qwen4Dflash2Runtime {
             })?;
         }
 
+        // Penalty-aware drafting: apply pre-staged slot presence/frequency/repetition penalties
+        // to draft logits BEFORE top-16 extraction (<10 us, zero overhead when `penalties` is None).
+        // When `draft_head_col_map` is None (default 32K/full head), column `c == token_id c`
+        // so `apply_penalties_f32_kernel` naturally bounds-checks `tok < head_vocab`.
+        if let Some(pen) = penalties {
+            if self.draft_head_col_map.is_none() {
+                check(unsafe {
+                    ffi::barbatos_apply_penalties_f32(
+                        self.logits.as_mut_ptr() as *mut f32,
+                        total_nd,
+                        head_vocab,
+                        pen.descs_dev,
+                        pen.ids_dev,
+                        pen.counts_dev,
+                        st,
+                    )
+                })?;
+            }
+        }
+
         if let Some(ref cmap) = self.draft_head_col_map {
             check(unsafe {
                 ffi::barbatos_qdf2_top16_mapped(
@@ -2451,22 +2630,65 @@ impl Qwen4Dflash2Runtime {
         if let (Some(ref pred), Some(ref succ)) =
             (&self.weights.selector_pred, &self.weights.selector_succ)
         {
-            check(unsafe {
-                ffi::barbatos_qdf2_select_batch(
-                    self.meta_dev.as_ptr() as *const i32,
-                    self.cand.as_ptr() as *const i32,
-                    self.tail_lse.as_ptr() as *const f32,
-                    self.g.as_ptr() as *const f32,
-                    pred.as_ptr() as *const u16,
-                    succ.as_ptr() as *const u16,
-                    b_i,
-                    nd,
-                    cap,
-                    self.ids_dev.as_mut_ptr() as *mut i32,
-                    self.conf_dev.as_mut_ptr() as *mut f32,
-                    st,
-                )
-            })?;
+            #[cfg(not(target_os = "macos"))]
+            if sampled_select {
+                check(unsafe {
+                    ffi::barbatos_qdf2_select_sampled_batch(
+                        self.meta_dev.as_ptr() as *const i32,
+                        self.cand.as_ptr() as *const i32,
+                        self.tail_lse.as_ptr() as *const f32,
+                        self.g.as_ptr() as *const f32,
+                        pred.as_ptr() as *const u16,
+                        succ.as_ptr() as *const u16,
+                        self.draft_sample_params_dev.as_ptr(),
+                        b_i,
+                        nd,
+                        cap,
+                        self.ids_dev.as_mut_ptr() as *mut i32,
+                        self.conf_dev.as_mut_ptr() as *mut f32,
+                        self.draft_q_ids_dev.as_mut_ptr() as *mut i32,
+                        self.draft_q_probs_dev.as_mut_ptr() as *mut f32,
+                        st,
+                    )
+                })?;
+            } else {
+                check(unsafe {
+                    ffi::barbatos_qdf2_select_batch(
+                        self.meta_dev.as_ptr() as *const i32,
+                        self.cand.as_ptr() as *const i32,
+                        self.tail_lse.as_ptr() as *const f32,
+                        self.g.as_ptr() as *const f32,
+                        pred.as_ptr() as *const u16,
+                        succ.as_ptr() as *const u16,
+                        b_i,
+                        nd,
+                        cap,
+                        self.ids_dev.as_mut_ptr() as *mut i32,
+                        self.conf_dev.as_mut_ptr() as *mut f32,
+                        st,
+                    )
+                })?;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = sampled_select;
+                check(unsafe {
+                    ffi::barbatos_qdf2_select_batch(
+                        self.meta_dev.as_ptr() as *const i32,
+                        self.cand.as_ptr() as *const i32,
+                        self.tail_lse.as_ptr() as *const f32,
+                        self.g.as_ptr() as *const f32,
+                        pred.as_ptr() as *const u16,
+                        succ.as_ptr() as *const u16,
+                        b_i,
+                        nd,
+                        cap,
+                        self.ids_dev.as_mut_ptr() as *mut i32,
+                        self.conf_dev.as_mut_ptr() as *mut f32,
+                        st,
+                    )
+                })?;
+            }
         }
         Ok(())
     }
@@ -2625,6 +2847,64 @@ impl Qwen4Dflash2Runtime {
         target_weights: &Qwen4Weights,
         stream: &CudaStream,
     ) -> Result<Vec<(Vec<u32>, Vec<f32>)>> {
+        let out = self.draft_block_many_with_opts(
+            df2_slots,
+            anchors,
+            pos0s,
+            n_drafts,
+            target_weights,
+            None,
+            None,
+            stream,
+        )?;
+        Ok(out.into_iter().map(|(ids, confs, _)| (ids, confs)).collect())
+    }
+
+    /// Single-lane penalty-aware & optionally sampled DFlash2 drafting for exact speculative rejection.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_block_with_opts(
+        &mut self,
+        df2_slot: &mut Qwen4Dflash2SlotState,
+        anchor_id: u32,
+        pos0: usize,
+        n_drafts: usize,
+        target_weights: &Qwen4Weights,
+        penalties: Option<DraftPenaltyPtrs>,
+        sampling_opts: Option<(Qwen4SamplingParams, SampleTopKpParamsGpu)>,
+        stream: &CudaStream,
+    ) -> Result<(Vec<u32>, Vec<f32>, Vec<DraftTokenDist>)> {
+        let mut slots = [df2_slot];
+        let sp_arr = sampling_opts.map(|pair| [pair]);
+        let mut out = self.draft_block_many_with_opts(
+            &mut slots,
+            &[anchor_id],
+            &[pos0],
+            n_drafts,
+            target_weights,
+            penalties,
+            sp_arr.as_ref().map(|a| a.as_slice()),
+            stream,
+        )?;
+        Ok(out.pop().unwrap())
+    }
+
+    /// Batched DFlash2 drafting with optional GPU logit penalties and optional top-16 sampled
+    /// candidate selection (returning exact `DraftTokenDist` per drafted position).
+    ///
+    /// When `penalties` is `None` and `sampling_opts` is `None`, runs the exact zero-overhead
+    /// greedy CUDA Graph path.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_block_many_with_opts(
+        &mut self,
+        df2_slots: &mut [&mut Qwen4Dflash2SlotState],
+        anchors: &[u32],
+        pos0s: &[usize],
+        n_drafts: usize,
+        target_weights: &Qwen4Weights,
+        penalties: Option<DraftPenaltyPtrs>,
+        sampling_opts: Option<&[(Qwen4SamplingParams, SampleTopKpParamsGpu)]>,
+        stream: &CudaStream,
+    ) -> Result<Vec<(Vec<u32>, Vec<f32>, Vec<DraftTokenDist>)>> {
         let batch = df2_slots.len();
         if batch == 0 {
             return Ok(Vec::new());
@@ -2636,17 +2916,27 @@ impl Qwen4Dflash2Runtime {
                 pos0s.len()
             );
         }
+        if let Some(sp) = sampling_opts {
+            if sp.len() != batch {
+                bail!(
+                    "DFlash2 draft_block_many sampling_opts mismatch: slots={batch} sampling={}",
+                    sp.len()
+                );
+            }
+        }
         let n_drafts = n_drafts.clamp(1, QDF2_MAX_DRAFTS);
         if !draft_fits_one_launch(batch, n_drafts, crate::qwen4::qwen4_batch_spec_max_b()) {
             // Chunk fallback if called with oversized batch
             let mut out = Vec::with_capacity(batch);
             for i in 0..batch {
-                out.push(self.draft_block(
+                out.push(self.draft_block_with_opts(
                     df2_slots[i],
                     anchors[i],
                     pos0s[i],
                     n_drafts,
                     target_weights,
+                    if i == 0 { penalties } else { None },
+                    sampling_opts.map(|s| s[i]),
                     stream,
                 )?);
             }
@@ -2661,6 +2951,39 @@ impl Qwen4Dflash2Runtime {
             }
         }
         self.ensure_draft_head(target_weights, stream)?;
+
+        let apply_pen = penalties.is_some() && self.draft_head_col_map.is_none();
+        if let Some(pen) = penalties {
+            if apply_pen {
+                let key = pen.addr_key();
+                if self.cached_pen_ptrs != Some(key) {
+                    self.draft_many_graphs.retain(|k| (k.3 & 1) == 0);
+                    self.cached_pen_ptrs = Some(key);
+                }
+            }
+        }
+        let sampled_select = sampling_opts
+            .map(|sp| sp.iter().any(|(s, _)| s.temperature > 0.0))
+            .unwrap_or(false);
+        if let Some(sp_slice) = sampling_opts {
+            if sampled_select {
+                let sp_bytes = batch * std::mem::size_of::<SampleTopKpParamsGpu>();
+                unsafe {
+                    let dst = std::slice::from_raw_parts_mut(
+                        self.draft_sample_params_pinned.as_mut_ptr() as *mut SampleTopKpParamsGpu,
+                        batch,
+                    );
+                    for (bi, &(_, mut gpu_p)) in sp_slice.iter().enumerate() {
+                        gpu_p.per_row = 1;
+                        dst[bi] = gpu_p;
+                    }
+                }
+                self.draft_sample_params_dev.copy_from_host_async(
+                    &self.draft_sample_params_pinned.as_slice()[..sp_bytes],
+                    stream,
+                )?;
+            }
+        }
 
         let cpu_embd = target_weights.token_embd.is_none();
         if cpu_embd {
@@ -2720,7 +3043,8 @@ impl Qwen4Dflash2Runtime {
             stream,
         )?;
 
-        let gkey = (batch, n_drafts, self.draft_head_q8_soa.is_some());
+        let graph_flags: u8 = (if apply_pen { 1 } else { 0 }) | (if sampled_select { 2 } else { 0 });
+        let gkey = (batch, n_drafts, self.draft_head_q8_soa.is_some(), graph_flags);
         static DISABLE_QDF2_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let disable_graph = *DISABLE_QDF2_GRAPH.get_or_init(|| {
             std::env::var("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH")
@@ -2757,7 +3081,14 @@ impl Qwen4Dflash2Runtime {
                     stream.sync()?;
                     measurement.synced();
                     CudaGraphExec::begin_capture(stream)?;
-                    let res = self.launch_draft_kernels_batch(batch, n_drafts, target_weights, stream);
+                    let res = self.launch_draft_kernels_batch(
+                        batch,
+                        n_drafts,
+                        target_weights,
+                        if apply_pen { penalties } else { None },
+                        sampled_select,
+                        stream,
+                    );
                     measurement.recorded();
                     let graph = CudaGraphExec::end_capture(stream);
                     measurement.instantiated();
@@ -2803,7 +3134,14 @@ impl Qwen4Dflash2Runtime {
             }
         }
         if !ran_via_graph {
-            self.launch_draft_kernels_batch(batch, n_drafts, target_weights, stream)?;
+            self.launch_draft_kernels_batch(
+                batch,
+                n_drafts,
+                target_weights,
+                if apply_pen { penalties } else { None },
+                sampled_select,
+                stream,
+            )?;
         }
 
         let total_nd = batch * n_drafts;
@@ -2843,14 +3181,30 @@ impl Qwen4Dflash2Runtime {
                 let c_stride = n_drafts * 2 * QDF2_TOPK;
                 let t_stride = n_drafts * 2;
                 let g_stride = n_drafts * QDF2_RANK;
-                out.push(cpu_sel.select(
-                    anchors[bi] as i32,
-                    &cand_h[bi * c_stride..(bi + 1) * c_stride],
-                    &tail_h[bi * t_stride..(bi + 1) * t_stride],
-                    &g_h[bi * g_stride..(bi + 1) * g_stride],
-                    n_drafts,
-                    cap,
-                ));
+                if let Some(sp_slice) = sampling_opts {
+                    let (sp, gpu_p) = sp_slice[bi];
+                    out.push(cpu_sel.select_sampled(
+                        anchors[bi] as i32,
+                        &cand_h[bi * c_stride..(bi + 1) * c_stride],
+                        &tail_h[bi * t_stride..(bi + 1) * t_stride],
+                        &g_h[bi * g_stride..(bi + 1) * g_stride],
+                        n_drafts,
+                        cap,
+                        sp,
+                        gpu_p.seed,
+                    ));
+                } else {
+                    let (ids, confs) = cpu_sel.select(
+                        anchors[bi] as i32,
+                        &cand_h[bi * c_stride..(bi + 1) * c_stride],
+                        &tail_h[bi * t_stride..(bi + 1) * t_stride],
+                        &g_h[bi * g_stride..(bi + 1) * g_stride],
+                        n_drafts,
+                        cap,
+                    );
+                    let dists = ids.iter().map(|&id| DraftTokenDist::one_hot(id)).collect();
+                    out.push((ids, confs, dists));
+                }
             }
             return Ok(out);
         }
@@ -2860,6 +3214,16 @@ impl Qwen4Dflash2Runtime {
             .copy_to_host_async(&mut self.ids_pinned.as_mut_slice()[..nbytes], stream)?;
         self.conf_dev
             .copy_to_host_async(&mut self.conf_pinned.as_mut_slice()[..nbytes], stream)?;
+        let q_bytes = total_nd * QDF2_TOPK * 4;
+        #[cfg(not(target_os = "macos"))]
+        if sampled_select {
+            self.draft_q_ids_dev
+                .copy_to_host_async(&mut self.draft_q_ids_pinned.as_mut_slice()[..q_bytes], stream)?;
+            self.draft_q_probs_dev
+                .copy_to_host_async(&mut self.draft_q_probs_pinned.as_mut_slice()[..q_bytes], stream)?;
+        }
+        #[cfg(target_os = "macos")]
+        let _ = q_bytes;
         stream.sync()?;
 
         let ids_i32 = unsafe {
@@ -2868,15 +3232,42 @@ impl Qwen4Dflash2Runtime {
         let confs_f32 = unsafe {
             std::slice::from_raw_parts(self.conf_pinned.as_ptr() as *const f32, total_nd)
         };
+        let q_ids_i32 = unsafe {
+            std::slice::from_raw_parts(
+                self.draft_q_ids_pinned.as_ptr() as *const i32,
+                total_nd * QDF2_TOPK,
+            )
+        };
+        let q_probs_f32 = unsafe {
+            std::slice::from_raw_parts(
+                self.draft_q_probs_pinned.as_ptr() as *const f32,
+                total_nd * QDF2_TOPK,
+            )
+        };
         let mut out = Vec::with_capacity(batch);
         for bi in 0..batch {
             let off = bi * n_drafts;
-            let ids = ids_i32[off..off + n_drafts]
+            let ids: Vec<u32> = ids_i32[off..off + n_drafts]
                 .iter()
                 .map(|&x| x.max(0) as u32)
                 .collect();
             let confs = confs_f32[off..off + n_drafts].to_vec();
-            out.push((ids, confs));
+            let mut dists = Vec::with_capacity(n_drafts);
+            if sampled_select && cfg!(not(target_os = "macos")) {
+                for d in 0..n_drafts {
+                    let qoff = (off + d) * QDF2_TOPK;
+                    let mut dist = DraftTokenDist::default();
+                    dist.ids.copy_from_slice(&q_ids_i32[qoff..qoff + QDF2_TOPK]);
+                    dist.probs
+                        .copy_from_slice(&q_probs_f32[qoff..qoff + QDF2_TOPK]);
+                    dists.push(dist);
+                }
+            } else {
+                for &id in &ids {
+                    dists.push(DraftTokenDist::one_hot(id));
+                }
+            }
+            out.push((ids, confs, dists));
         }
         Ok(out)
     }

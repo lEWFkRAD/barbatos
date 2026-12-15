@@ -156,6 +156,25 @@ int32_t barbatos_apply_penalties_f32(
     void* stream
 );
 
+// GPU-side CUDA-Graph-capturable exact Leviathan et al. speculative rejection sampling verification.
+// Handles mixed-temperature batches (inv_temp <= 0 -> exact greedy; inv_temp > 0 -> exact
+// acceptance min(1, p(d_i)/q(d_i)) + exact residual max(0, p(x) - q(x)) / Z + exact bonus p(x)).
+// `valid_drafts_dev`: optional [batch] i32 capping verifiable drafts per lane (nullable -> all k_steps-1).
+int32_t barbatos_spec_reject_verify_f32(
+    const float* verify_logits,
+    const int32_t* draft_ids,
+    const int32_t* draft_q_ids,
+    const float* draft_q_probs,
+    const int32_t* valid_drafts_dev,
+    const void* sample_params_dev,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t vocab,
+    int32_t* out_tokens,
+    int32_t* out_keep_lens,
+    void* stream
+);
+
 // CUDA Graph capture/replay for zero-launch-overhead 48-visit decode!
 int32_t barbatos_graph_begin_capture(void* stream);
 int32_t barbatos_graph_end_capture(void* stream, void** out_exec);
@@ -2259,6 +2278,28 @@ int32_t barbatos_qdf2_select_batch(
     float cap,
     int32_t* ids_out,
     float* conf_out,
+    void* stream
+);
+
+// Sampled variant of barbatos_qdf2_select_batch for exact speculative rejection sampling.
+// `sample_params_dev`: [batch] array of BarbatosTopKpParams (32B each). When inv_temp > 0,
+// samples each draft token autoregressively from normalized top-16 q_d and writes the exact
+// 16-entry (token_id, q_prob) distribution to draft_q_ids_out / draft_q_probs_out.
+int32_t barbatos_qdf2_select_sampled_batch(
+    const int32_t* meta_dev,
+    const int32_t* cand,
+    const float* tail_lse,
+    const float* g,
+    const uint16_t* pred,
+    const uint16_t* succ,
+    const void* sample_params_dev,
+    int32_t batch,
+    int32_t n_drafts,
+    float cap,
+    int32_t* ids_out,
+    float* conf_out,
+    int32_t* draft_q_ids_out,
+    float* draft_q_probs_out,
     void* stream
 );
 

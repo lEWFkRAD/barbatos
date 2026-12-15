@@ -66,7 +66,11 @@ impl Qwen4Executor {
         if allow_lookup {
             for bi in 0..b_len {
                 if eligible[bi] {
-                    if let Some(lkp) = Self::prompt_lookup_draft(histories[bi], anchors[bi], 1) {
+                    if let Some(lkp) =
+                        slots[bi]
+                            .prompt_lookup_index
+                            .query_and_sync(histories[bi], anchors[bi], 1)
+                    {
                         if lkp.len() == 1 {
                             lookup_hit[bi] = true;
                             lookup_token[bi] = Some(lkp[0]);
