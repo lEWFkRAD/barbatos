@@ -316,6 +316,7 @@ fn is_strict_fp32_unit(stem: &str) -> bool {
             | "dsv41_iq_moe"
             | "dsv41_ops"
             | "dsv41_dspark"
+            | "dsv41_nvfp4_dense"
             | "device"
             | "attention"
             | "dual_ops"

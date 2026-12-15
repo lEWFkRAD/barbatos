@@ -44,6 +44,8 @@ pub const DSV41_CAND_BLOCKS: usize = 2048;
 pub const DSV41_CAND_BLOCK_SIZE: usize = 8;
 /// One Q8_1 activation block: 32 int8 values + float scale, 16-byte aligned.
 pub const DSV41_Q8_1_BLOCK_BYTES: usize = 48;
+/// One 36-byte GGML `block_q8_1` activation block used by the NVFP4 dense kernels.
+pub const DSV41_Q8_1_36B_BLOCK_BYTES: usize = 36;
 
 /// Per-row sampling parameter block, layout-compatible with Barbatos
 /// `barbatos_sample_topkp_f32` (`SampleTopKpParams` in `cuda/src/device.cu`).
@@ -73,6 +75,13 @@ pub fn check_rc(what: &str, rc: i32) -> Result<()> {
 #[inline]
 pub fn q8_1_bytes(rows: usize, dim: usize) -> usize {
     rows * (dim / 32) * DSV41_Q8_1_BLOCK_BYTES
+}
+
+/// Bytes of a 36-byte `block_q8_1` activation matrix `[rows, dim]` for
+/// `dsv41_quantize_q8_1_36b_f32`.
+#[inline]
+pub fn q8_1_36_bytes(rows: usize, dim: usize) -> usize {
+    rows * (dim / 32) * DSV41_Q8_1_36B_BLOCK_BYTES
 }
 
 /// Plain RoPE angular steps for adjacent pairs over `rope_dim` dims
@@ -224,6 +233,12 @@ pub struct Dsv41Scratch {
     pub q8_h: DeviceBuf,
     pub q8_qlora: DeviceBuf,
     pub q8_ffn: DeviceBuf,
+    // ---- 36-byte GGML block_q8_1 activations (NVFP4 dense path) ----
+    pub q8_engram_36b: DeviceBuf,
+    pub q8_h_36b: DeviceBuf,
+    pub q8_qlora_36b: DeviceBuf,
+    pub q8_oa_36b: DeviceBuf,
+    pub q8_ffn_36b: DeviceBuf,
 
     // ---- Attention workspaces ----
     pub q_latent: DeviceBuf,
@@ -441,6 +456,14 @@ impl Dsv41Scratch {
             q8_h: DeviceBuf::alloc(q8_1_bytes(r, h))?,
             q8_qlora: DeviceBuf::alloc(q8_1_bytes(r, q_lora))?,
             q8_ffn: DeviceBuf::alloc(q8_1_bytes(r, n_ff))?,
+            q8_engram_36b: DeviceBuf::alloc(q8_1_36_bytes(
+                r,
+                engram_cols * DSV41_ENGRAM_ROW_VALUES,
+            ))?,
+            q8_h_36b: DeviceBuf::alloc(q8_1_36_bytes(r, h))?,
+            q8_qlora_36b: DeviceBuf::alloc(q8_1_36_bytes(r, q_lora))?,
+            q8_oa_36b: DeviceBuf::alloc(q8_1_36_bytes(r, o_width))?,
+            q8_ffn_36b: DeviceBuf::alloc(q8_1_36_bytes(r, n_ff))?,
 
             q_latent: DeviceBuf::alloc(r * q_lora * 4)?,
             q_a_normed: DeviceBuf::alloc(r * q_lora * 4)?,

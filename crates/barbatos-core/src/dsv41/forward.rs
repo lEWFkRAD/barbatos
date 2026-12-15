@@ -625,6 +625,58 @@ fn gemm_preq(
     )
 }
 
+/// Rung-6 native Blackwell NVFP4 dense GEMM against a 36-byte Q8_1 activation.
+#[inline]
+fn gemm_nvfp4_preq(
+    w: &DeviceBuf,
+    gscale: f32,
+    q8_36b: &DeviceBuf,
+    out: *mut f32,
+    rows: usize,
+    out_dim: usize,
+    in_dim: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    check_rc(
+        "dsv41_nvfp4_gemm_f32",
+        unsafe {
+            ffi::dsv41_nvfp4_gemm_f32(
+                cvoid(w),
+                gscale,
+                cvoid(q8_36b),
+                out,
+                rows as i32,
+                out_dim as i32,
+                in_dim as i32,
+                stream.raw(),
+            )
+        },
+    )
+}
+
+/// Quantize f32 activations into 36-byte GGML `block_q8_1` rows for the NVFP4 path.
+#[inline]
+fn quantize_q8_1_36b(
+    x: *const f32,
+    dst: &mut DeviceBuf,
+    rows: usize,
+    dim: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    check_rc(
+        "dsv41_quantize_q8_1_36b_f32",
+        unsafe {
+            ffi::dsv41_quantize_q8_1_36b_f32(
+                x,
+                dst.as_mut_ptr(),
+                rows as i32,
+                dim as i32,
+                stream.raw(),
+            )
+        },
+    )
+}
+
 /// Rotate the last 64 dims of every head of `q` (`[rows, n_head, head_dim]`,
 /// adjacent interleaved pairs) by the position-dependent RoPE steps.
 pub fn rotate_q_inplace(
@@ -768,6 +820,7 @@ impl<'a> ForwardCore<'a> {
         let idx_topk = geom.index_topk;
         let cand_blocks = geom.candidate_topk_blocks;
         let cand_block_size = geom.candidate_block_size;
+        let nvfp4_dense = self.weights.nvfp4_dense;
         let scratch = &mut *self.scratch;
 
         // 3a. Engram residual gate-add (layers 1 and 14) before attention mix.
@@ -804,27 +857,47 @@ impl<'a> ForwardCore<'a> {
                 .ok_or_else(|| anyhow::anyhow!("layer {layer}: missing engram_gate weight"))?;
             let kv_out_ptr = f32m(&mut scratch.engram_kv);
             let engram_in_dim = DSV41_ENGRAM_COLS * super::scratch::DSV41_ENGRAM_ROW_VALUES;
-            check_rc(
-                "barbatos_quantize_q8_1_f32(engram)",
-                unsafe {
-                    ffi::barbatos_quantize_q8_1_f32(
-                        rows_f32_ptr,
-                        scratch.q8_engram.as_mut_ptr(),
-                        rows as i32,
-                        engram_in_dim as i32,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
-            gemm_preq(
-                engram_kv_w,
-                &scratch.q8_engram,
-                kv_out_ptr,
-                rows,
-                (geom.hc_mult + 1) * h,
-                engram_in_dim,
-                stream_a,
-            )?;
+            if nvfp4_dense {
+                quantize_q8_1_36b(
+                    rows_f32_ptr as *const f32,
+                    &mut scratch.q8_engram_36b,
+                    rows,
+                    engram_in_dim,
+                    stream_a,
+                )?;
+                gemm_nvfp4_preq(
+                    engram_kv_w,
+                    lw.engram_kv_gscale,
+                    &scratch.q8_engram_36b,
+                    kv_out_ptr,
+                    rows,
+                    (geom.hc_mult + 1) * h,
+                    engram_in_dim,
+                    stream_a,
+                )?;
+            } else {
+                check_rc(
+                    "barbatos_quantize_q8_1_f32(engram)",
+                    unsafe {
+                        ffi::barbatos_quantize_q8_1_f32(
+                            rows_f32_ptr,
+                            scratch.q8_engram.as_mut_ptr(),
+                            rows as i32,
+                            engram_in_dim as i32,
+                            stream_a.raw(),
+                        )
+                    },
+                )?;
+                gemm_preq(
+                    engram_kv_w,
+                    &scratch.q8_engram,
+                    kv_out_ptr,
+                    rows,
+                    (geom.hc_mult + 1) * h,
+                    engram_in_dim,
+                    stream_a,
+                )?;
+            }
             let cur_ptr = f32m(&mut scratch.streams_a);
             check_rc(
                 "dsv41_engram_gate_add_f32",
@@ -965,15 +1038,35 @@ impl<'a> ForwardCore<'a> {
                 )
             },
         )?;
-        gemm_preq(
-            &lw.attn_q_b,
-            &scratch.q8_qlora,
-            f32m(&mut scratch.q_full),
-            rows,
-            n_head * head_dim,
-            q_lora,
-            stream_a,
-        )?;
+        if nvfp4_dense {
+            quantize_q8_1_36b(
+                f32p(&scratch.q_a_normed),
+                &mut scratch.q8_qlora_36b,
+                rows,
+                q_lora,
+                stream_a,
+            )?;
+            gemm_nvfp4_preq(
+                &lw.attn_q_b,
+                lw.attn_q_b_gscale,
+                &scratch.q8_qlora_36b,
+                f32m(&mut scratch.q_full),
+                rows,
+                n_head * head_dim,
+                q_lora,
+                stream_a,
+            )?;
+        } else {
+            gemm_preq(
+                &lw.attn_q_b,
+                &scratch.q8_qlora,
+                f32m(&mut scratch.q_full),
+                rows,
+                n_head * head_dim,
+                q_lora,
+                stream_a,
+            )?;
+        }
         // Q-RoPE over the last 64 dims of each of the 64 heads (in-place on GPU).
         apply_q_rope_gpu(scratch, rows, n_head, head_dim, rope_dev_ptr, stream_a)?;
 
@@ -1324,41 +1417,77 @@ impl<'a> ForwardCore<'a> {
             },
         )?;
 
-        // 3f. Grouped (o_groups = 8) low-rank output projection (Rung-2B Q8_0 SoA).
+        // 3f. Grouped (o_groups = 8) low-rank output projection (Rung-2B Q8_0 SoA / Rung-6 NVFP4).
         mark_stage(&mut prof, STAGE_MQA);
-        check_rc(
-            "dsv41_attn_out_grouped_a_q8_0_soa_f32",
-            unsafe {
-                ffi::dsv41_attn_out_grouped_a_q8_0_soa_f32(
-                    f32p(&scratch.attn_out),
-                    cvoid(&lw.attn_output_a),
-                    f32m(&mut scratch.attn_oa),
-                    rows as i32,
-                    stream_a.raw(),
-                )
-            },
-        )?;
-        check_rc(
-            "barbatos_quantize_q8_1_f32(attn_oa)",
-            unsafe {
-                ffi::barbatos_quantize_q8_1_f32(
-                    f32p(&scratch.attn_oa),
-                    scratch.q8_oa.as_mut_ptr(),
-                    rows as i32,
-                    scratch.o_width as i32,
-                    stream_a.raw(),
-                )
-            },
-        )?;
-        gemm_preq(
-            &lw.attn_output_b,
-            &scratch.q8_oa,
-            f32m(&mut scratch.attn_proj),
-            rows,
-            h,
-            scratch.o_width,
-            stream_a,
-        )?;
+        if nvfp4_dense {
+            check_rc(
+                "dsv41_nvfp4_attn_out_grouped_a_f32",
+                unsafe {
+                    ffi::dsv41_nvfp4_attn_out_grouped_a_f32(
+                        f32p(&scratch.attn_out),
+                        cvoid(&lw.attn_output_a),
+                        lw.attn_output_a_gscale,
+                        f32m(&mut scratch.attn_oa),
+                        rows as i32,
+                        stream_a.raw(),
+                    )
+                },
+            )?;
+        } else {
+            check_rc(
+                "dsv41_attn_out_grouped_a_q8_0_soa_f32",
+                unsafe {
+                    ffi::dsv41_attn_out_grouped_a_q8_0_soa_f32(
+                        f32p(&scratch.attn_out),
+                        cvoid(&lw.attn_output_a),
+                        f32m(&mut scratch.attn_oa),
+                        rows as i32,
+                        stream_a.raw(),
+                    )
+                },
+            )?;
+        }
+        if nvfp4_dense {
+            quantize_q8_1_36b(
+                f32p(&scratch.attn_oa),
+                &mut scratch.q8_oa_36b,
+                rows,
+                scratch.o_width,
+                stream_a,
+            )?;
+            gemm_nvfp4_preq(
+                &lw.attn_output_b,
+                lw.attn_output_b_gscale,
+                &scratch.q8_oa_36b,
+                f32m(&mut scratch.attn_proj),
+                rows,
+                h,
+                scratch.o_width,
+                stream_a,
+            )?;
+        } else {
+            check_rc(
+                "barbatos_quantize_q8_1_f32(attn_oa)",
+                unsafe {
+                    ffi::barbatos_quantize_q8_1_f32(
+                        f32p(&scratch.attn_oa),
+                        scratch.q8_oa.as_mut_ptr(),
+                        rows as i32,
+                        scratch.o_width as i32,
+                        stream_a.raw(),
+                    )
+                },
+            )?;
+            gemm_preq(
+                &lw.attn_output_b,
+                &scratch.q8_oa,
+                f32m(&mut scratch.attn_proj),
+                rows,
+                h,
+                scratch.o_width,
+                stream_a,
+            )?;
+        }
 
         // 3g. mHC post for attention, ping-pong to the other stream buffer.
         check_rc(
@@ -1430,18 +1559,28 @@ impl<'a> ForwardCore<'a> {
                 )
             },
         )?;
-        check_rc(
-            "barbatos_quantize_q8_1_f32(ffn)",
-            unsafe {
-                ffi::barbatos_quantize_q8_1_f32(
-                    f32p(&scratch.x_norm),
-                    scratch.q8_h.as_mut_ptr(),
-                    rows as i32,
-                    h as i32,
-                    stream_a.raw(),
-                )
-            },
-        )?;
+        if nvfp4_dense {
+            quantize_q8_1_36b(
+                f32p(&scratch.x_norm),
+                &mut scratch.q8_h_36b,
+                rows,
+                h,
+                stream_a,
+            )?;
+        } else {
+            check_rc(
+                "barbatos_quantize_q8_1_f32(ffn)",
+                unsafe {
+                    ffi::barbatos_quantize_q8_1_f32(
+                        f32p(&scratch.x_norm),
+                        scratch.q8_h.as_mut_ptr(),
+                        rows as i32,
+                        h as i32,
+                        stream_a.raw(),
+                    )
+                },
+            )?;
+        }
 
         // 3i. Router: exact F32 gate GEMM + sqrt-softplus top-6 with noaux_tc bias.
         check_rc(
@@ -1492,43 +1631,84 @@ impl<'a> ForwardCore<'a> {
             },
         )?;
 
-        // 3j. Shared expert (Q8_0 SoA gate/up fused SwiGLU + down).
-        check_rc(
-            "barbatos_q8_0_soa_swiglu_preq_f32(shexp)",
-            unsafe {
-                ffi::barbatos_q8_0_soa_swiglu_preq_f32(
-                    cvoid(&lw.ffn_gate_shexp),
-                    cvoid(&lw.ffn_up_shexp),
-                    cvoid(&scratch.q8_h),
-                    f32m(&mut scratch.shexp_h),
-                    rows as i32,
-                    n_ff as i32,
-                    h as i32,
-                    stream_a.raw(),
-                )
-            },
-        )?;
-        check_rc(
-            "barbatos_quantize_q8_1_f32(shexp_h)",
-            unsafe {
-                ffi::barbatos_quantize_q8_1_f32(
-                    f32p(&scratch.shexp_h),
-                    scratch.q8_ffn.as_mut_ptr(),
-                    rows as i32,
-                    n_ff as i32,
-                    stream_a.raw(),
-                )
-            },
-        )?;
-        gemm_preq(
-            &lw.ffn_down_shexp,
-            &scratch.q8_ffn,
-            f32m(&mut scratch.shexp_out),
-            rows,
-            h,
-            n_ff,
-            stream_a,
-        )?;
+        // 3j. Shared expert (fused Gate+Up+ClampedSwiGLU + down; Q8_0 SoA or NVFP4).
+        if nvfp4_dense {
+            check_rc(
+                "dsv41_nvfp4_swiglu_f32(shexp)",
+                unsafe {
+                    ffi::dsv41_nvfp4_swiglu_f32(
+                        cvoid(&lw.ffn_gate_shexp),
+                        lw.ffn_gate_shexp_gscale,
+                        cvoid(&lw.ffn_up_shexp),
+                        lw.ffn_up_shexp_gscale,
+                        cvoid(&scratch.q8_h_36b),
+                        f32m(&mut scratch.shexp_h),
+                        rows as i32,
+                        n_ff as i32,
+                        h as i32,
+                        geom.swiglu_limit,
+                        stream_a.raw(),
+                    )
+                },
+            )?;
+        } else {
+            check_rc(
+                "barbatos_q8_0_soa_swiglu_preq_f32(shexp)",
+                unsafe {
+                    ffi::barbatos_q8_0_soa_swiglu_preq_f32(
+                        cvoid(&lw.ffn_gate_shexp),
+                        cvoid(&lw.ffn_up_shexp),
+                        cvoid(&scratch.q8_h),
+                        f32m(&mut scratch.shexp_h),
+                        rows as i32,
+                        n_ff as i32,
+                        h as i32,
+                        stream_a.raw(),
+                    )
+                },
+            )?;
+        }
+        if nvfp4_dense {
+            quantize_q8_1_36b(
+                f32p(&scratch.shexp_h),
+                &mut scratch.q8_ffn_36b,
+                rows,
+                n_ff,
+                stream_a,
+            )?;
+            gemm_nvfp4_preq(
+                &lw.ffn_down_shexp,
+                lw.ffn_down_shexp_gscale,
+                &scratch.q8_ffn_36b,
+                f32m(&mut scratch.shexp_out),
+                rows,
+                h,
+                n_ff,
+                stream_a,
+            )?;
+        } else {
+            check_rc(
+                "barbatos_quantize_q8_1_f32(shexp_h)",
+                unsafe {
+                    ffi::barbatos_quantize_q8_1_f32(
+                        f32p(&scratch.shexp_h),
+                        scratch.q8_ffn.as_mut_ptr(),
+                        rows as i32,
+                        n_ff as i32,
+                        stream_a.raw(),
+                    )
+                },
+            )?;
+            gemm_preq(
+                &lw.ffn_down_shexp,
+                &scratch.q8_ffn,
+                f32m(&mut scratch.shexp_out),
+                rows,
+                h,
+                n_ff,
+                stream_a,
+            )?;
+        }
         mark_stage(&mut prof, STAGE_RSHEXP);
         Ok(())
     }
@@ -1709,27 +1889,47 @@ impl<'a> ForwardCore<'a> {
                     )?;
                 }
             }
-            check_rc(
-                "barbatos_quantize_q8_1_f32(output)",
-                unsafe {
-                    ffi::barbatos_quantize_q8_1_f32(
-                        f32p(&scratch.x_norm),
-                        scratch.q8_h.as_mut_ptr(),
-                        n_sample as i32,
-                        h as i32,
-                        stream_a.raw(),
-                    )
-                },
-            )?;
-            gemm_preq(
-                &self.weights.output_head,
-                &scratch.q8_h,
-                f32m(&mut scratch.logits),
-                n_sample,
-                n_vocab,
-                h,
-                stream_a,
-            )?;
+            if self.weights.nvfp4_dense {
+                quantize_q8_1_36b(
+                    f32p(&scratch.x_norm),
+                    &mut scratch.q8_h_36b,
+                    n_sample,
+                    h,
+                    stream_a,
+                )?;
+                gemm_nvfp4_preq(
+                    &self.weights.output_head,
+                    self.weights.output_head_gscale,
+                    &scratch.q8_h_36b,
+                    f32m(&mut scratch.logits),
+                    n_sample,
+                    n_vocab,
+                    h,
+                    stream_a,
+                )?;
+            } else {
+                check_rc(
+                    "barbatos_quantize_q8_1_f32(output)",
+                    unsafe {
+                        ffi::barbatos_quantize_q8_1_f32(
+                            f32p(&scratch.x_norm),
+                            scratch.q8_h.as_mut_ptr(),
+                            n_sample as i32,
+                            h as i32,
+                            stream_a.raw(),
+                        )
+                    },
+                )?;
+                gemm_preq(
+                    &self.weights.output_head,
+                    &scratch.q8_h,
+                    f32m(&mut scratch.logits),
+                    n_sample,
+                    n_vocab,
+                    h,
+                    stream_a,
+                )?;
+            }
         }
         mark_stage(&mut prof, STAGE_LM_HEAD);
         Ok(())

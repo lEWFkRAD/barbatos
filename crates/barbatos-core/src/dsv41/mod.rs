@@ -31,6 +31,7 @@ pub mod engram;
 pub mod executor;
 pub mod forward;
 pub mod graphs;
+pub mod nvfp4_dense;
 pub mod scratch;
 pub mod slots;
 pub mod tier_manager;
@@ -66,8 +67,16 @@ pub use weights::{
     Dsv41Weights, Dsv41WeightsConfig, Q5_K_BLOCK_BYTES, Q5_K_BLOCK_VALUES,
 };
 #[allow(unused_imports)]
+pub use nvfp4_dense::{
+    dequant_q8_1_36b_rows, dense_family_byte_savings, e2m1_round, e2m1_to_f32, fp4q_global,
+    f32_to_nvfp4_blocks, nvfp4_dequant_matrix, nvfp4_dequant_row, quantize_q8_1_36b_rows,
+    ue4m3_round, ue4m3_to_f32, NVFP4_BLOCK_BYTES, NVFP4_BLOCK_ELEMS, NVFP4_DENSE_ENV,
+    Q8_1_BLOCK_BYTES, Q8_1_BLOCK_ELEMS,
+};
+#[allow(unused_imports)]
 pub use scratch::{
-    check_rc, download_i32_async, fill_pinned_f32, fill_pinned_i32, q8_1_bytes, read_pinned_i32,
+    check_rc, download_i32_async, fill_pinned_f32, fill_pinned_i32, q8_1_36_bytes, q8_1_bytes,
+    read_pinned_i32,
     rope_steps_plain, rope_steps_yarn, upload_f32_async, upload_i32_async, Dsv41SampleParamsGpu,
     Dsv41Scratch, DSV41_CAND_BLOCKS, DSV41_CAND_BLOCK_SIZE, DSV41_ENGRAM_COLS,
     DSV41_ENGRAM_F32_BYTES, DSV41_ENGRAM_ROW_BYTES, DSV41_ENGRAM_ROW_VALUES, DSV41_HC_COEF,
