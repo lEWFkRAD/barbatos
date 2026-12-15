@@ -27,9 +27,25 @@ pub(super) fn max_batch_graph_cache() -> usize {
     }
 }
 pub(super) const QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE: usize = 16;
+/// Wide/Spec16 batched verify cache cap: 15 steady-state widths (`B = 2..=16`) plus multiple
+/// `K` steps (`K = 2, 3, 4` for `B = 2..=6`) exceed 16 even during startup prewarm.
+pub(super) const QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE_WIDE: usize = 32;
+
+/// Batched speculative verify CUDA graph cache cap: default 16, lifted to 32 when wide/spec16
+/// mode is active so startup prewarm and live `B = 2..=16` steps do not self-evict.
+#[inline]
+pub(super) fn max_batch_spec_graph_cache() -> usize {
+    if super::qwen4_batch_spec_max_b() > super::QWEN4_BATCH_SPEC_MAX_B {
+        QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE_WIDE
+    } else {
+        QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE
+    }
+}
 pub(super) const QWEN4_MAX_SLOT_DECODE_GRAPH_CACHE: usize = 2;
 pub(super) const QWEN4_MAX_SLOT_SAMPLED_GRAPH_CACHE: usize = 2;
-pub(super) const QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE: usize = 2;
+/// Holds both steady-state single-lane verify buckets (`rows = 4` and `rows = 8`) plus 1
+/// scratch entry for rare end-of-turn tail lengths without evicting either hot bucket.
+pub(super) const QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE: usize = 3;
 
 /// Minimum free GPU VRAM preserved before instantiating a new CUDA Graph (384 MiB default).
 /// Override via `BARBATOS_QWEN4_GRAPH_MIN_FREE_MIB`.
@@ -1382,5 +1398,33 @@ mod tests {
         let evicted2 = evict_one_prefer_pred(&mut cache, 2, |k| k.1 != 8);
         assert_eq!(evicted2, 1);
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn slot_verify_cache_preserves_both_hot_buckets() {
+        let mut cache: HashMap<(u64, usize), u32> = HashMap::new();
+        cache.insert((1, 8), 100);
+        cache.insert((1, 4), 200);
+        cache.insert((1, 3), 300);
+        let evicted = evict_one_prefer_pred(
+            &mut cache,
+            QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE,
+            |k| k.1 != 8 && k.1 != 4,
+        );
+        assert_eq!(evicted, 1);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_key(&(1, 8)));
+        assert!(cache.contains_key(&(1, 4)));
+        assert!(!cache.contains_key(&(1, 3)));
+    }
+
+    #[test]
+    fn max_batch_spec_graph_cache_lifts_for_wide_spec() {
+        let cap = max_batch_spec_graph_cache();
+        if crate::qwen4::qwen4_batch_spec_max_b() > crate::qwen4::QWEN4_BATCH_SPEC_MAX_B {
+            assert_eq!(cap, QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE_WIDE);
+        } else {
+            assert_eq!(cap, QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE);
+        }
     }
 }
