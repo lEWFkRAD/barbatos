@@ -1079,7 +1079,8 @@ impl Qwen4PeerRuntime {
     }
 
     /// Wave D low-VRAM safeguard: when `BARBATOS_QWEN4_PAGED_KV=1` is active and GPU free VRAM
-    /// drops below `BARBATOS_QWEN4_VMM_MIN_FREE_MIB` (default 2,560 MiB), proactively unmap VMM
+    /// drops below `BARBATOS_QWEN4_VMM_MIN_FREE_MIB` (default 2,560 MiB for <=32-slot pools,
+    /// 1,536 MiB for >32-slot pools; 0 disables reclaim), proactively unmap VMM
     /// KV pages from unlocked idle slots (oldest background slots first, then oldest interactive
     /// slots, always keeping at least one warm slot intact) until free VRAM rises above
     /// `target + 1,024 MiB` hysteresis. Prevents low-VRAM CUDA-graph / snapshot skipping under
@@ -1091,17 +1092,20 @@ impl Qwen4PeerRuntime {
         {
             return;
         }
-        static MIN_FREE_BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let min_free = *MIN_FREE_BYTES.get_or_init(|| {
+        static EXPLICIT_MIN_FREE_BYTES: std::sync::OnceLock<Option<u64>> =
+            std::sync::OnceLock::new();
+        let explicit_min_free = *EXPLICIT_MIN_FREE_BYTES.get_or_init(|| {
             std::env::var("BARBATOS_QWEN4_VMM_MIN_FREE_MIB")
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(2560)
-                .saturating_mul(1024 * 1024)
+                .map(|mib| mib.saturating_mul(1024 * 1024))
         });
-        if min_free == 0 {
-            return;
-        }
+        let min_free = match explicit_min_free {
+            Some(0) => return,
+            Some(bytes) => bytes,
+            None if pool > 32 => 1536u64 * 1024 * 1024,
+            None => 2560u64 * 1024 * 1024,
+        };
         let Some(free_before) = super::graphs::cuda_free_vram_bytes() else {
             return;
         };

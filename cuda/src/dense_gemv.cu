@@ -4008,7 +4008,7 @@ int32_t barbatos_bf16_gemm_64_f32(
     void* stream
 ) {
     if (rows < 25 || rows > 64) return (int32_t)cudaErrorInvalidValue;
-    if (out_dim < 32 || out_dim > 2048) return (int32_t)cudaErrorInvalidValue;
+    if (out_dim < 32 || out_dim > 8192) return (int32_t)cudaErrorInvalidValue;
     if (in_dim <= 0 || (in_dim & 63) != 0) return (int32_t)cudaErrorInvalidValue;
     if (!w_bf16 || !x_f32 || !out_f32) return (int32_t)cudaErrorInvalidValue;
     if ((((uintptr_t)w_bf16) & 15) != 0 || (((uintptr_t)x_f32) & 15) != 0)
@@ -4254,7 +4254,7 @@ int32_t barbatos_bf16_gemm_32_f32(
     void* stream
 ) {
     if (rows < 25 || rows > 32) return (int32_t)cudaErrorInvalidValue;
-    if (out_dim < 32 || out_dim > 2048) return (int32_t)cudaErrorInvalidValue;
+    if (out_dim < 32 || out_dim > 8192) return (int32_t)cudaErrorInvalidValue;
     if (in_dim <= 0 || (in_dim & 63) != 0) return (int32_t)cudaErrorInvalidValue;
     if (!w_bf16 || !x_f32 || !out_f32) return (int32_t)cudaErrorInvalidValue;
     if ((((uintptr_t)w_bf16) & 15) != 0 || (((uintptr_t)x_f32) & 15) != 0)

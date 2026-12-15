@@ -110,8 +110,8 @@ pub(super) fn lm_head_route(
     }
 }
 
-/// BF16 dense projection (MoE router): opt-in Linux rows 25..=64 (batch64) or
-/// 25..=32 (verify32), out_dim 32..=2048, in_dim % 64 == 0.
+/// BF16 dense projection (MoE router, PLE key/val): opt-in Linux rows 25..=64
+/// (batch64) or 25..=32 (verify32), out_dim 32..=8192, in_dim % 64 == 0.
 /// Default legacy dispatch is unchanged when both flags are off.
 pub(super) fn bf16_gemm32_route(
     on_linux: bool,
@@ -123,7 +123,7 @@ pub(super) fn bf16_gemm32_route(
 ) -> VerifyRoute {
     if on_linux
         && enabled
-        && (32..=2048).contains(&out_dim)
+        && (32..=8192).contains(&out_dim)
         && in_dim > 0
         && (in_dim & 63) == 0
     {
@@ -799,12 +799,14 @@ mod tests {
                             (32, 2048),
                             (2048, 2048),
                             (2048, 4096),
-                            (24, 2048),
+                            (8192, 2048),
                             (2064, 2048),
+                            (8208, 2048),
+                            (24, 2048),
                             (256, 1984),
                         ] {
                             let shape_ok =
-                                (32..=2048).contains(&out_dim) && in_dim > 0 && (in_dim & 63) == 0;
+                                (32..=8192).contains(&out_dim) && in_dim > 0 && (in_dim & 63) == 0;
                             let expected =
                                 expected_route(on_linux, enabled, shape_ok, decode_cap, rows);
                             assert_eq!(
@@ -883,6 +885,10 @@ mod tests {
             );
             assert_eq!(
                 bf16_gemm32_route(false, true, true, rows, 256, 2048),
+                VerifyRoute::Legacy24
+            );
+            assert_eq!(
+                bf16_gemm32_route(false, true, true, rows, 8192, 2048),
                 VerifyRoute::Legacy24
             );
             assert_eq!(

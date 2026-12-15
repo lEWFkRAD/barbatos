@@ -1925,7 +1925,7 @@ int32_t barbatos_qwen4_qsa_prep_all_packed_nvfp4_f32(
 );
 
 // Opt-in 32-row (rows 25..=32, even or odd) BF16 GEMM entry point for wide dense
-// shapes (MoE router 256x2048, etc.): out_dim in 32..=2048, in_dim % 64 == 0,
+// shapes (MoE router 256x2048, PLE key 8192x2048, etc.): out_dim in 32..=8192, in_dim % 64 == 0,
 // 16-byte aligned w_bf16/x_f32. Default barbatos_bf16_gemm_f32 is unchanged.
 int32_t barbatos_bf16_gemm_32_f32(
     const uint16_t* w_bf16,

@@ -873,12 +873,12 @@ impl Qwen4Executor {
         );
         for (bi, s) in slots.iter().enumerate() {
             if n_lin_visits > s.gdn_conv.len()
-                || n_lin_visits > s.gdn_ssm.len()
+                || n_lin_visits > s.gdn_ssm_len()
                 || n_full_visits > s.qsa_k.len()
             {
                 bail!(
                     "Qwen4SlotStateGpu[batch {bi}] capacity exceeded (passes={eff_passes}: need {n_lin_visits} lin / {n_full_visits} full, allocated {} / {})",
-                    s.gdn_ssm.len(),
+                    s.gdn_ssm_len(),
                     s.qsa_k.len()
                 );
             }
@@ -921,7 +921,7 @@ impl Qwen4Executor {
             }
             for lin_idx in 0..n_lin_visits {
                 for s in slots.iter() {
-                    ptrs_p[p_idx] = s.gdn_ssm[lin_idx].as_ptr() as u64;
+                    ptrs_p[p_idx] = s.gdn_ssm_visit_ptr(lin_idx) as u64;
                     p_idx += 1;
                 }
             }

@@ -1154,13 +1154,13 @@ impl Qwen4Executor {
             );
         match &mut target {
             Qwen4SlotTarget::Single(slot) => {
-                if n_lin_visits > slot.gdn_ssm.len()
+                if n_lin_visits > slot.gdn_ssm_len()
                     || n_lin_visits > slot.gdn_conv.len()
                     || n_full_visits > slot.qsa_k.len()
                 {
                     bail!(
                         "Qwen4SlotStateGpu capacity exceeded (passes={eff_passes}: need {n_lin_visits} lin / {n_full_visits} full, allocated {} / {})",
-                        slot.gdn_ssm.len(),
+                        slot.gdn_ssm_len(),
                         slot.qsa_k.len()
                     );
                 }
@@ -1168,13 +1168,13 @@ impl Qwen4Executor {
             }
             Qwen4SlotTarget::Batch(slots) => {
                 for (bi, s) in slots.iter_mut().enumerate() {
-                    if n_lin_visits > s.gdn_ssm.len()
+                    if n_lin_visits > s.gdn_ssm_len()
                         || n_lin_visits > s.gdn_conv.len()
                         || n_full_visits > s.qsa_k.len()
                     {
                         bail!(
                             "Qwen4SlotStateGpu[batch {bi}] capacity exceeded (passes={eff_passes}: need {n_lin_visits} lin / {n_full_visits} full, allocated {} / {})",
-                            s.gdn_ssm.len(),
+                            s.gdn_ssm_len(),
                             s.qsa_k.len()
                         );
                     }
@@ -1184,13 +1184,13 @@ impl Qwen4Executor {
             Qwen4SlotTarget::BatchSpec { slots, k_steps } => {
                 let ks = *k_steps;
                 for (bi, s) in slots.iter_mut().enumerate() {
-                    if n_lin_visits > s.gdn_ssm.len()
+                    if n_lin_visits > s.gdn_ssm_len()
                         || n_lin_visits > s.gdn_conv.len()
                         || n_full_visits > s.qsa_k.len()
                     {
                         bail!(
                             "Qwen4SlotStateGpu[batch {bi}] capacity exceeded (passes={eff_passes}: need {n_lin_visits} lin / {n_full_visits} full, allocated {} / {})",
-                            s.gdn_ssm.len(),
+                            s.gdn_ssm_len(),
                             s.qsa_k.len()
                         );
                     }
@@ -1217,25 +1217,25 @@ impl Qwen4Executor {
                 prefill_rows,
             } => {
                 let pf_rows = *prefill_rows;
-                if n_lin_visits > prefill.gdn_ssm.len()
+                if n_lin_visits > prefill.gdn_ssm_len()
                     || n_lin_visits > prefill.gdn_conv.len()
                     || n_full_visits > prefill.qsa_k.len()
                 {
                     bail!(
                         "Qwen4SlotStateGpu[mixed prefill] capacity exceeded (passes={eff_passes}: need {n_lin_visits} lin / {n_full_visits} full, allocated {} / {})",
-                        prefill.gdn_ssm.len(),
+                        prefill.gdn_ssm_len(),
                         prefill.qsa_k.len()
                     );
                 }
                 prefill.ensure_kv_writable_range(prefill.pos, prefill.pos + pf_rows, &self.stream)?;
                 for (bi, s) in decode_slots.iter_mut().enumerate() {
-                    if n_lin_visits > s.gdn_ssm.len()
+                    if n_lin_visits > s.gdn_ssm_len()
                         || n_lin_visits > s.gdn_conv.len()
                         || n_full_visits > s.qsa_k.len()
                     {
                         bail!(
                             "Qwen4SlotStateGpu[mixed decode {bi}] capacity exceeded (passes={eff_passes}: need {n_lin_visits} lin / {n_full_visits} full, allocated {} / {})",
-                            s.gdn_ssm.len(),
+                            s.gdn_ssm_len(),
                             s.qsa_k.len()
                         );
                     }
@@ -1284,7 +1284,7 @@ impl Qwen4Executor {
                 }
                 for lin_idx in 0..n_lin_visits {
                     for s in slots.iter() {
-                        ptrs_h.push(s.gdn_ssm[lin_idx].as_ptr() as u64);
+                        ptrs_h.push(s.gdn_ssm_visit_ptr(lin_idx) as u64);
                     }
                 }
                 let ptrs_bytes = ptrs_h
@@ -1826,28 +1826,42 @@ impl Qwen4Executor {
             };
             if run_ple {
                 // key = key_proj(ple_emb), value = value_proj(ple_emb)
-                check(unsafe {
-                    ffi::barbatos_bf16_gemm_f32(
-                        ple_w.key_proj.as_ptr() as *const u16,
-                        self.scratch.ple_emb.as_ptr() as *const f32,
-                        self.scratch.ple_key.as_mut_ptr() as *mut f32,
-                        rows_i,
-                        hc_dim,
-                        h_dim,
-                        st,
-                    )
-                })?;
-                check(unsafe {
-                    ffi::barbatos_bf16_gemm_f32(
-                        ple_w.value_proj.as_ptr() as *const u16,
-                        self.scratch.ple_emb.as_ptr() as *const f32,
-                        self.scratch.ple_val.as_mut_ptr() as *mut f32,
-                        rows_i,
-                        h_dim,
-                        h_dim,
-                        st,
-                    )
-                })?;
+                let ple_key_route = super::verify_dispatch::bf16_gemm32_route(
+                    cfg!(target_os = "linux"),
+                    ctx.fast.decode64 || super::verify_fast::bf16_gemm32_enabled(),
+                    ctx.fast.decode64,
+                    rows,
+                    hc_dim as usize,
+                    h_dim as usize,
+                );
+                super::verify_dispatch::launch_bf16_gemm(
+                    ple_key_route,
+                    ple_w.key_proj.as_ptr() as *const u16,
+                    self.scratch.ple_emb.as_ptr() as *const f32,
+                    self.scratch.ple_key.as_mut_ptr() as *mut f32,
+                    rows_i,
+                    hc_dim,
+                    h_dim,
+                    st,
+                )?;
+                let ple_val_route = super::verify_dispatch::bf16_gemm32_route(
+                    cfg!(target_os = "linux"),
+                    ctx.fast.decode64 || super::verify_fast::bf16_gemm32_enabled(),
+                    ctx.fast.decode64,
+                    rows,
+                    h_dim as usize,
+                    h_dim as usize,
+                );
+                super::verify_dispatch::launch_bf16_gemm(
+                    ple_val_route,
+                    ple_w.value_proj.as_ptr() as *const u16,
+                    self.scratch.ple_emb.as_ptr() as *const f32,
+                    self.scratch.ple_val.as_mut_ptr() as *mut f32,
+                    rows_i,
+                    h_dim,
+                    h_dim,
+                    st,
+                )?;
                 // norm_key(key) -> hc_up, norm_query(H) -> h_norm
                 check(unsafe {
                     ffi::barbatos_qwen4_hc_group_rmsnorm_f32(
@@ -2308,7 +2322,7 @@ impl Qwen4Executor {
                                 self.scratch.gdn_beta.as_ptr() as *const f32,
                                 gdn.ssm_a.as_ptr() as *const f32,
                                 gdn.ssm_dt_bias.as_ptr() as *const f32,
-                                slot.gdn_ssm[lin_idx].as_ptr() as *const f32,
+                                slot.gdn_ssm_visit_ptr(lin_idx) as *const f32,
                                 gdn_log_ptr,
                                 self.scratch.gdn_out.as_mut_ptr() as *mut f32,
                                 rows_i,
@@ -2324,7 +2338,7 @@ impl Qwen4Executor {
                                 self.scratch.gdn_beta.as_ptr() as *const f32,
                                 gdn.ssm_a.as_ptr() as *const f32,
                                 gdn.ssm_dt_bias.as_ptr() as *const f32,
-                                slot.gdn_ssm[lin_idx].as_ptr() as *const f32,
+                                slot.gdn_ssm_visit_ptr(lin_idx) as *const f32,
                                 gdn_log_ptr,
                                 self.scratch.gdn_out.as_mut_ptr() as *mut f32,
                                 rows_i,
@@ -2355,7 +2369,7 @@ impl Qwen4Executor {
                                 self.scratch.gdn_beta.as_ptr() as *const f32,
                                 gdn.ssm_a.as_ptr() as *const f32,
                                 gdn.ssm_dt_bias.as_ptr() as *const f32,
-                                slot.gdn_ssm[lin_idx].as_mut_ptr() as *mut f32,
+                                slot.gdn_ssm_visit_mut_ptr(lin_idx) as *mut f32,
                                 self.scratch.gdn_out.as_mut_ptr() as *mut f32,
                                 rows_i,
                                 g.ssm_key_heads as i32,
@@ -2370,7 +2384,7 @@ impl Qwen4Executor {
                                 self.scratch.gdn_beta.as_ptr() as *const f32,
                                 gdn.ssm_a.as_ptr() as *const f32,
                                 gdn.ssm_dt_bias.as_ptr() as *const f32,
-                                slot.gdn_ssm[lin_idx].as_mut_ptr() as *mut f32,
+                                slot.gdn_ssm_visit_mut_ptr(lin_idx) as *mut f32,
                                 self.scratch.gdn_out.as_mut_ptr() as *mut f32,
                                 rows_i,
                                 g.ssm_key_heads as i32,
@@ -2658,7 +2672,7 @@ impl Qwen4Executor {
                             self.scratch.gdn_beta.as_ptr() as *const f32,
                             gdn.ssm_a.as_ptr() as *const f32,
                             gdn.ssm_dt_bias.as_ptr() as *const f32,
-                            prefill.gdn_ssm[lin_idx].as_mut_ptr() as *mut f32,
+                            prefill.gdn_ssm_visit_mut_ptr(lin_idx) as *mut f32,
                             self.scratch.gdn_out.as_mut_ptr() as *mut f32,
                             p_i,
                             g.ssm_key_heads as i32,
@@ -2673,7 +2687,7 @@ impl Qwen4Executor {
                             self.scratch.gdn_beta.as_ptr() as *const f32,
                             gdn.ssm_a.as_ptr() as *const f32,
                             gdn.ssm_dt_bias.as_ptr() as *const f32,
-                            prefill.gdn_ssm[lin_idx].as_mut_ptr() as *mut f32,
+                            prefill.gdn_ssm_visit_mut_ptr(lin_idx) as *mut f32,
                             self.scratch.gdn_out.as_mut_ptr() as *mut f32,
                             p_i,
                             g.ssm_key_heads as i32,

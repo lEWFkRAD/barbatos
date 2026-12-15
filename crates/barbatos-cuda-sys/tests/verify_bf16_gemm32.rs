@@ -421,7 +421,7 @@ fn wide_verify_bf16_gemm32_parity_and_bench() {
             ("bf16 rows=24", 24, ROUTER_OUT, ROUTER_IN, w_bf, x_bf, o_bf),
             ("bf16 rows=33", 33, ROUTER_OUT, ROUTER_IN, w_bf, x_bf, o_bf),
             ("bf16 out=24", 26, 24, ROUTER_IN, w_bf, x_bf, o_bf),
-            ("bf16 out=2064", 26, 2064, ROUTER_IN, w_bf, x_bf, o_bf),
+            ("bf16 out=8208", 26, 8208, ROUTER_IN, w_bf, x_bf, o_bf),
             ("bf16 in=2016", 26, ROUTER_OUT, 2016, w_bf, x_bf, o_bf),
             ("bf16 null w", 26, ROUTER_OUT, ROUTER_IN, std::ptr::null(), x_bf, o_bf),
             ("bf16 null x", 26, ROUTER_OUT, ROUTER_IN, w_bf, std::ptr::null(), o_bf),

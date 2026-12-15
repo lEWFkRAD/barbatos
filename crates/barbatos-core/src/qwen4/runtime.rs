@@ -717,7 +717,7 @@ impl Qwen4PeerRuntime {
                     max_ctx: s.max_ctx,
                     prefix_len: s.prefix_tokens.len(),
                     n_full_visits: s.qsa_k.len(),
-                    n_lin_visits: s.gdn_ssm.len(),
+                    n_lin_visits: s.gdn_ssm_len(),
                     busy: false,
                     is_background: s.is_background,
                     session_id: s.session_id.clone(),
@@ -813,8 +813,12 @@ impl Qwen4PeerRuntime {
         let head_dim: u32 = (kv_row_bytes / n_head_kv as usize).max(1) as u32;
         let per_layer_kv_bytes = pos_dumped * kv_row_bytes;
 
-        let n_lin_dumped = if include_gdn { slot.gdn_ssm.len() } else { 0 };
-        let ssm_bytes = if n_lin_dumped > 0 { slot.gdn_ssm[0].bytes() } else { 0 };
+        let n_lin_dumped = if include_gdn { slot.gdn_ssm_len() } else { 0 };
+        let ssm_bytes = if n_lin_dumped > 0 {
+            slot.gdn_ssm_visit_bytes
+        } else {
+            0
+        };
         let ssm_val_heads: u32 = 32;
         let ssm_head_dim: u32 = 128;
 
@@ -846,10 +850,9 @@ impl Qwen4PeerRuntime {
             off += per_layer_kv_bytes;
         }
         if include_gdn {
-            for buf in &slot.gdn_ssm {
-                buf.copy_to_host_async(&mut out[off..off + ssm_bytes], &stream)?;
-                off += ssm_bytes;
-            }
+            let dump_bytes = n_lin_dumped * ssm_bytes;
+            slot.gdn_ssm_slab
+                .copy_to_host_async(&mut out[off..off + dump_bytes], &stream)?;
         }
         stream.sync()?;
         Ok(out)
