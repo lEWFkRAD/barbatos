@@ -1364,7 +1364,7 @@ impl Qwen4Dflash2Runtime {
             return Ok(());
         }
         let n_layers = self.weights.layers.len().max(1);
-        let max_fused = QDF2_MAX_COMMIT_ROWS.min(QWEN4_MAX_EXEC_ROWS / n_layers);
+        let max_fused = QDF2_MAX_COMMIT_ROWS.min(self.max_exec_rows / n_layers);
         if rows <= max_fused {
             let mut slots = [df2_slot];
             return self.commit_taps_batch(&mut slots, &[row0], &[rows], &[pos0], stream);
@@ -1498,7 +1498,7 @@ impl Qwen4Dflash2Runtime {
             return Ok(());
         }
         let n_layers = self.weights.layers.len().max(1);
-        let max_fused = QDF2_MAX_COMMIT_ROWS.min(QWEN4_MAX_EXEC_ROWS / n_layers);
+        let max_fused = QDF2_MAX_COMMIT_ROWS.min(self.max_exec_rows / n_layers);
         let cap0 = df2_slots[0].cap;
         let uniform_cap = df2_slots.iter().all(|s| s.cap == cap0);
         if batch > QDF2_MAX_COMMIT_LANES || total_rows > max_fused || !uniform_cap {
@@ -1513,11 +1513,12 @@ impl Qwen4Dflash2Runtime {
             let end = row0s[bi]
                 .checked_add(counts[bi])
                 .ok_or_else(|| anyhow!("DFlash2 commit_taps_batch overflow on lane {bi}"))?;
-            if end > QWEN4_MAX_EXEC_ROWS {
+            if end > self.max_exec_rows {
                 bail!(
-                    "DFlash2 commit_taps_batch out of bounds: lane {bi} row0={} + count={} > {QWEN4_MAX_EXEC_ROWS}",
+                    "DFlash2 commit_taps_batch out of bounds: lane {bi} row0={} + count={} > {}",
                     row0s[bi],
-                    counts[bi]
+                    counts[bi],
+                    self.max_exec_rows
                 );
             }
         }
@@ -1573,7 +1574,7 @@ impl Qwen4Dflash2Runtime {
         check(unsafe {
             ffi::barbatos_qdf2_pack_taps_q8_1_indexed(
                 self.tap_buf.as_ptr() as *const f32,
-                QWEN4_MAX_EXEC_ROWS as i32,
+                self.max_exec_rows as i32,
                 self.commit_meta_dev.as_ptr() as *const i32,
                 total_rows_i,
                 self.tap_q8.as_mut_ptr(),
