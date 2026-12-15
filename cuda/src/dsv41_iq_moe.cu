@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -2929,6 +2930,110 @@ int staging_create_impl(
     return 0;
 }
 
+// Opt-in scheduling arm: BARBATOS_DSV41_MOE_OVERLAP=1 submits stream-A
+// resident kernels right after the first staging wave is enqueued on stream B,
+// before the host waits on overrides_copy_event for a later wave's pinned
+// metadata reuse. Unset/false preserves the baseline submission order exactly.
+bool dsv41_moe_overlap_enabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("BARBATOS_DSV41_MOE_OVERLAP");
+        if (!v) return false;
+        while (*v == ' ' || *v == '\t') ++v;
+        return std::strcmp(v, "1") == 0 ||
+               (std::strlen(v) >= 4 && std::strncmp(v, "true", 4) == 0) ||
+               (std::strlen(v) >= 4 && std::strncmp(v, "TRUE", 4) == 0);
+    }();
+    return enabled;
+}
+
+// Submit stream-A resident (tier-0) MoE kernels. Uses only A-side pinned host
+// arrays and A-side device pair/group workspaces; h_scratch/hq_scratch are
+// indexed by disjoint pair ids across A and B, and out_f32 is atomic-added.
+int submit_resident_a(
+    Dsv41StagingCtx* ctx,
+    const Dsv41ExpertDesc* descs_dev,
+    const int32_t* expert_ids_dev,
+    const float* expert_weights_dev,
+    float* h_scratch,
+    void* xq_scratch,
+    void* hq_scratch,
+    float* out_f32,
+    int32_t n_embd,
+    int32_t n_ff,
+    int32_t k,
+    float swiglu_limit,
+    int32_t res_count,
+    bool dump_grouped_batch,
+    cudaStream_t A) {
+    if (res_count <= 0) return 0;
+    int rc = 0;
+    if (res_count > 1 && dump_grouped_batch) {
+        int32_t np = 0;
+        int32_t nu = 0;
+        for (int e = 0; e < ctx->n_expert; ++e) {
+            const auto& pv = ctx->res_pairs_by_expert[(size_t)e];
+            if (pv.empty()) continue;
+            ctx->grp_unique_host_a[nu] = e;
+            ctx->grp_offsets_host_a[nu] = np;
+            for (size_t pi = 0; pi < pv.size(); ++pi) {
+                ctx->grp_sorted_host_a[np] = pv[pi];
+                ++np;
+            }
+            ++nu;
+        }
+        ctx->grp_offsets_host_a[nu] = np;
+        ctx->grp_nunique_host_a[0] = nu;
+
+        rc = (int)cudaMemcpyAsync(ctx->pair_dev_a, ctx->res_pairs_host,
+                                  (size_t)np * sizeof(int32_t), cudaMemcpyHostToDevice, A);
+        if (rc != (int)cudaSuccess) return rc;
+        rc = (int)cudaMemcpyAsync(ctx->grp_unique_dev_a, ctx->grp_unique_host_a,
+                                  (size_t)nu * sizeof(int32_t), cudaMemcpyHostToDevice, A);
+        if (rc != (int)cudaSuccess) return rc;
+        rc = (int)cudaMemcpyAsync(ctx->grp_offsets_dev_a, ctx->grp_offsets_host_a,
+                                  (size_t)(nu + 1) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, A);
+        if (rc != (int)cudaSuccess) return rc;
+        rc = (int)cudaMemcpyAsync(ctx->grp_sorted_dev_a, ctx->grp_sorted_host_a,
+                                  (size_t)np * sizeof(int32_t), cudaMemcpyHostToDevice, A);
+        if (rc != (int)cudaSuccess) return rc;
+        rc = (int)cudaMemcpyAsync(ctx->grp_nunique_dev_a, ctx->grp_nunique_host_a,
+                                  sizeof(int32_t), cudaMemcpyHostToDevice, A);
+        if (rc != (int)cudaSuccess) return rc;
+
+        rc = launch_gate_up_grouped((const block_q8_1*)xq_scratch, descs_dev, nullptr,
+                                    ctx->grp_unique_dev_a, ctx->grp_offsets_dev_a,
+                                    ctx->grp_sorted_dev_a, ctx->grp_nunique_dev_a,
+                                    h_scratch, n_embd, n_ff, k, np, nu, swiglu_limit, A);
+        if (rc) return rc;
+        rc = launch_quantize(h_scratch, ctx->pair_dev_a, np, n_ff,
+                             (block_q8_1*)hq_scratch, A);
+        if (rc) return rc;
+        rc = launch_down_grouped((const block_q8_1*)hq_scratch, descs_dev, nullptr,
+                                 ctx->grp_unique_dev_a, ctx->grp_offsets_dev_a,
+                                 ctx->grp_sorted_dev_a, ctx->grp_nunique_dev_a,
+                                 expert_weights_dev, out_f32, n_embd, n_ff, k, np, nu, A);
+        if (rc) return rc;
+    } else {
+        rc = (int)cudaMemcpyAsync(ctx->pair_dev_a, ctx->res_pairs_host,
+                                  (size_t)res_count * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, A);
+        if (rc != (int)cudaSuccess) return rc;
+        rc = launch_gate_up((const block_q8_1*)xq_scratch, descs_dev, nullptr,
+                            ctx->pair_dev_a, expert_ids_dev, h_scratch,
+                            n_embd, n_ff, k, res_count, swiglu_limit, A);
+        if (rc) return rc;
+        rc = launch_quantize(h_scratch, ctx->pair_dev_a, res_count, n_ff,
+                             (block_q8_1*)hq_scratch, A);
+        if (rc) return rc;
+        rc = launch_down((const block_q8_1*)hq_scratch, descs_dev, nullptr,
+                         ctx->pair_dev_a, expert_ids_dev, expert_weights_dev, out_f32,
+                         n_embd, n_ff, k, res_count, A);
+        if (rc) return rc;
+    }
+    return (int)cudaGetLastError();
+}
+
 }  // namespace
 
 extern "C" {
@@ -3298,6 +3403,8 @@ int32_t dsv41_moe_forward_tiered(
 
     // Stream B: stage misses in waves of <= n_slots distinct experts, with LRU replacement.
     // Host-side pair/grouping arrays are persistent pinned memory owned by ctx.
+    const bool overlap = dsv41_moe_overlap_enabled();
+    bool resident_submitted = false;
     bool prep_waited = false;
     bool overrides_in_flight = false;
     for (size_t base = 0; base < miss_order.size(); base += (size_t)ctx->n_slots) {
@@ -3453,77 +3560,29 @@ int32_t dsv41_moe_forward_tiered(
             if (rc) return rc;
         }
         ctx->stat_waves++;
+        // Opt-in overlap arm: submit resident A kernels after the first wave is
+        // enqueued and before the next iteration's overrides_copy_event host
+        // wait, so a multi-wave cold transfer no longer delays A submission.
+        if (overlap && !resident_submitted) {
+            rc = submit_resident_a(ctx, descs_dev, expert_ids_dev, expert_weights_dev,
+                                   h_scratch, xq_scratch, hq_scratch, out_f32,
+                                   n_embd, n_ff, k, swiglu_limit, res_count,
+                                   dump_grouped_batch, A);
+            if (rc) return rc;
+            resident_submitted = true;
+        }
     }
 
     cudaError_t ev = cudaEventRecord(ctx->b_done_event, B);
     if (ev != cudaSuccess) return (int)ev;
 
     // Stream A: resident hits run immediately (overlap with B copies and miss computes).
-    if (res_count > 0) {
-        if (res_count > 1 && dump_grouped_batch) {
-            int32_t np = 0;
-            int32_t nu = 0;
-            for (int e = 0; e < ctx->n_expert; ++e) {
-                const auto& pv = ctx->res_pairs_by_expert[(size_t)e];
-                if (pv.empty()) continue;
-                ctx->grp_unique_host_a[nu] = e;
-                ctx->grp_offsets_host_a[nu] = np;
-                for (size_t pi = 0; pi < pv.size(); ++pi) {
-                    ctx->grp_sorted_host_a[np] = pv[pi];
-                    ++np;
-                }
-                ++nu;
-            }
-            ctx->grp_offsets_host_a[nu] = np;
-            ctx->grp_nunique_host_a[0] = nu;
-
-            rc = (int)cudaMemcpyAsync(ctx->pair_dev_a, ctx->res_pairs_host,
-                                      (size_t)np * sizeof(int32_t), cudaMemcpyHostToDevice, A);
-            if (rc != (int)cudaSuccess) return rc;
-            rc = (int)cudaMemcpyAsync(ctx->grp_unique_dev_a, ctx->grp_unique_host_a,
-                                      (size_t)nu * sizeof(int32_t), cudaMemcpyHostToDevice, A);
-            if (rc != (int)cudaSuccess) return rc;
-            rc = (int)cudaMemcpyAsync(ctx->grp_offsets_dev_a, ctx->grp_offsets_host_a,
-                                      (size_t)(nu + 1) * sizeof(int32_t),
-                                      cudaMemcpyHostToDevice, A);
-            if (rc != (int)cudaSuccess) return rc;
-            rc = (int)cudaMemcpyAsync(ctx->grp_sorted_dev_a, ctx->grp_sorted_host_a,
-                                      (size_t)np * sizeof(int32_t), cudaMemcpyHostToDevice, A);
-            if (rc != (int)cudaSuccess) return rc;
-            rc = (int)cudaMemcpyAsync(ctx->grp_nunique_dev_a, ctx->grp_nunique_host_a,
-                                      sizeof(int32_t), cudaMemcpyHostToDevice, A);
-            if (rc != (int)cudaSuccess) return rc;
-
-            rc = launch_gate_up_grouped((const block_q8_1*)xq_scratch, descs_dev, nullptr,
-                                        ctx->grp_unique_dev_a, ctx->grp_offsets_dev_a,
-                                        ctx->grp_sorted_dev_a, ctx->grp_nunique_dev_a,
-                                        h_scratch, n_embd, n_ff, k, np, nu, swiglu_limit, A);
-            if (rc) return rc;
-            rc = launch_quantize(h_scratch, ctx->pair_dev_a, np, n_ff,
-                                 (block_q8_1*)hq_scratch, A);
-            if (rc) return rc;
-            rc = launch_down_grouped((const block_q8_1*)hq_scratch, descs_dev, nullptr,
-                                     ctx->grp_unique_dev_a, ctx->grp_offsets_dev_a,
-                                     ctx->grp_sorted_dev_a, ctx->grp_nunique_dev_a,
-                                     expert_weights_dev, out_f32, n_embd, n_ff, k, np, nu, A);
-            if (rc) return rc;
-        } else {
-            rc = (int)cudaMemcpyAsync(ctx->pair_dev_a, ctx->res_pairs_host,
-                                      (size_t)res_count * sizeof(int32_t),
-                                      cudaMemcpyHostToDevice, A);
-            if (rc != (int)cudaSuccess) return rc;
-            rc = launch_gate_up((const block_q8_1*)xq_scratch, descs_dev, nullptr,
-                                ctx->pair_dev_a, expert_ids_dev, h_scratch,
-                                n_embd, n_ff, k, res_count, swiglu_limit, A);
-            if (rc) return rc;
-            rc = launch_quantize(h_scratch, ctx->pair_dev_a, res_count, n_ff,
-                                 (block_q8_1*)hq_scratch, A);
-            if (rc) return rc;
-            rc = launch_down((const block_q8_1*)hq_scratch, descs_dev, nullptr,
-                             ctx->pair_dev_a, expert_ids_dev, expert_weights_dev, out_f32,
-                             n_embd, n_ff, k, res_count, A);
-            if (rc) return rc;
-        }
+    if (!resident_submitted) {
+        rc = submit_resident_a(ctx, descs_dev, expert_ids_dev, expert_weights_dev,
+                               h_scratch, xq_scratch, hq_scratch, out_f32,
+                               n_embd, n_ff, k, swiglu_limit, res_count,
+                               dump_grouped_batch, A);
+        if (rc) return rc;
     }
 
     // Join: work queued on stream A after this call observes all stream B atomics.
