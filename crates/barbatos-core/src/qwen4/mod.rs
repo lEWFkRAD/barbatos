@@ -338,15 +338,15 @@ impl Qwen4Executor {
             loop_cfg.passes = loop_cfg.passes.clamp(1, max_passes);
         }
         let qsa_split_k = match std::env::var("BARBATOS_QSA_SPLIT_K") {
-            Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<i32>() {
-                Ok(sk) if matches!(sk, 8 | 16 | 32) => {
+            Ok(raw) if !raw.trim().is_empty() => match parse_qsa_split_k_value(&raw) {
+                Some(sk) => {
                     barbatos_cuda_sys::set_qsa_split_k(sk);
                     Some(sk)
                 }
-                _ => {
+                None => {
                     tracing::warn!(
                         raw = %raw,
-                        "Ignoring invalid BARBATOS_QSA_SPLIT_K (expected 8, 16, or 32)"
+                        "Ignoring invalid BARBATOS_QSA_SPLIT_K (expected auto, 0, 8, 16, 32, or 64)"
                     );
                     None
                 }
@@ -591,9 +591,39 @@ impl Qwen4Executor {
     }
 }
 
+pub(crate) fn parse_qsa_split_k_value(raw: &str) -> Option<i32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("auto") || trimmed == "0" {
+        return Some(0);
+    }
+    match trimmed.parse::<i32>() {
+        Ok(sk) if matches!(sk, 8 | 16 | 32 | 64) => Some(sk),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod batch64_tests {
     use super::*;
+
+    #[test]
+    fn parse_qsa_split_k_supports_auto_and_explicit_overrides() {
+        assert_eq!(parse_qsa_split_k_value("auto"), Some(0));
+        assert_eq!(parse_qsa_split_k_value(" AUTO "), Some(0));
+        assert_eq!(parse_qsa_split_k_value("0"), Some(0));
+        assert_eq!(parse_qsa_split_k_value("8"), Some(8));
+        assert_eq!(parse_qsa_split_k_value("16"), Some(16));
+        assert_eq!(parse_qsa_split_k_value("32"), Some(32));
+        assert_eq!(parse_qsa_split_k_value("64"), Some(64));
+        assert_eq!(parse_qsa_split_k_value(""), None);
+        assert_eq!(parse_qsa_split_k_value("12"), None);
+        assert_eq!(parse_qsa_split_k_value("128"), None);
+        assert_eq!(parse_qsa_split_k_value("-1"), None);
+        assert_eq!(parse_qsa_split_k_value("invalid"), None);
+    }
 
     #[test]
     fn batch64_constants_and_latches_consistent() {

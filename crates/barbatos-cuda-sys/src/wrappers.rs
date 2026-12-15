@@ -186,9 +186,14 @@ pub fn set_moe_m_tile(m_tile: i32) {
     unsafe { ffi::barbatos_set_moe_m_tile(m_tile) };
 }
 
-/// Set runtime QSA decode split-K count (clamped to `8`, `16`, or `32`; default `32`).
+/// Set runtime QSA decode split-K count (`0` = batch-adaptive auto; explicit `8`, `16`, `32`, or `64`).
 pub fn set_qsa_split_k(split_k: i32) {
     unsafe { ffi::barbatos_set_qsa_split_k(split_k) };
+}
+
+/// Set runtime QSA decode radix indexer override (`<0` = env default, `0` = legacy 64-bin, `>0` = 1-pass FP16-radix).
+pub fn set_qsa_radix_decode(enabled: i32) {
+    unsafe { ffi::barbatos_set_qsa_radix_decode(enabled) };
 }
 
 pub fn check(code: i32) -> Result<()> {
