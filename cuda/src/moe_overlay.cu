@@ -4004,6 +4004,26 @@ int32_t barbatos_moe_forward_nvfp4_1row_prezeroed(
         n_embd, n_ff, k);
 }
 
+extern "C" int32_t barbatos_moe_prefill_fp4_enabled(void);
+extern "C" int32_t barbatos_moe_prefill_fp4_decode_enabled(void);
+extern "C" int32_t barbatos_moe_prefill_mxf4_f32(
+    const float* x_f32,
+    const int32_t* expert_ids,
+    const float* expert_weights,
+    const uint64_t* expert_ptrs,
+    float* scratch_h_f32,
+    float* out_f32,
+    void* scratch_aux,
+    size_t scratch_bytes,
+    int32_t rows,
+    int32_t n_embd,
+    int32_t n_ff,
+    int32_t k,
+    float gate_softcap,
+    float up_softcap,
+    void* stream
+);
+
 int32_t barbatos_moe_forward_overlay(
     const float* x_f32,
     const int32_t* expert_ids,
@@ -4026,6 +4046,19 @@ int32_t barbatos_moe_forward_overlay(
 
     if (quant_type == 40) {
         if ((n_embd & 63) != 0 || (n_ff & 63) != 0) return (int32_t)cudaErrorInvalidValue;
+        const bool fp4_prefill = rows > 64 && barbatos_moe_prefill_fp4_enabled();
+        const bool fp4_batch_decode = rows >= 32 && rows <= 64 && barbatos_moe_prefill_fp4_decode_enabled();
+        if (fp4_prefill || fp4_batch_decode) {
+            // Opt-in native Blackwell OMMA.SF.16864 (mxf4nvf4) NVFP4 prefill/decode path.
+            // Default OFF; BARBATOS_QWEN4_PREFILL_FP4=1 for rows > 64 and
+            // BARBATOS_QWEN4_MOE_FP4_DECODE=1 for rows 32..=64 (m_tile = 32 for <=4096 pairs).
+            // Falls through on any unsupported shape/budget.
+            const int32_t mxf4_rc = barbatos_moe_prefill_mxf4_f32(
+                x_f32, expert_ids, expert_weights, expert_ptrs,
+                scratch_gu, out_f32, scratch_q8_1, 36u * 1024u * 1024u,
+                rows, n_embd, n_ff, k, gate_softcap, up_softcap, stream);
+            if (mxf4_rc == 0) return 0;
+        }
         const size_t nv_x_bytes = (size_t)rows * n_embd * sizeof(__half);
         const size_t nv_h_bytes = (size_t)rows * k * n_ff * sizeof(__half);
         if (rows > 64 && rows <= 3584 && k <= 8 && scratch_q8_1 != nullptr

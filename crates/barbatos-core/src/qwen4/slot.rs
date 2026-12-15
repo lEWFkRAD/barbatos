@@ -6,6 +6,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{bail, Result};
 use barbatos_cuda_sys::{check, ffi, CudaGraphExec, CudaStream, DeviceBuf, VmmBuf};
 
+/// Alignment of each visit inside the pooled GDN SSM slab. 256-byte alignment keeps every
+/// FP32/FP16/scale access vectorized while avoiding CUDA's 2 MiB `cudaMalloc` rounding waste.
+pub(super) const GDN_SSM_VISIT_ALIGN: usize = 256;
+
+/// Aligned per-visit stride used inside the single contiguous GDN SSM slab.
+pub(super) fn gdn_ssm_visit_stride(ssm_bytes: usize) -> usize {
+    let align = GDN_SSM_VISIT_ALIGN;
+    ssm_bytes.saturating_add(align - 1) / align * align
+}
+
+/// Total bytes for one contiguous GDN SSM slab holding `n_lin` visits.
+pub(super) fn gdn_ssm_total_slab_bytes(n_lin: usize, visit_bytes: usize) -> usize {
+    n_lin.saturating_mul(visit_bytes)
+}
+
 /// Dual-mode GPU buffer backing Qwen4 QSA KV & compressed indexer storage (MOD-302 Wave D).
 ///
 /// - `Contiguous(DeviceBuf)`: legacy upfront `cudaMalloc` (default).
@@ -352,7 +367,7 @@ impl Qwen4LoopFingerprint {
     }
 }
 
-/// Lightweight GPU recurrent snapshot (`gdn_ssm` + `gdn_conv` + `ple_conv_hist`, ~88 MiB)
+/// Lightweight GPU recurrent snapshot (`gdn_ssm_slab` + `gdn_conv` + `ple_conv_hist`, ~88 MiB)
 /// at a 4-token-aligned prefix boundary (e.g. end of system prompt). QSA KV caches (`qsa_k/v/idx_k_blk`)
 /// are append-only in place inside the same slot, so restoring this snapshot + rewinding `slot.pos`
 /// gives instant ~0.05 ms prefix-cache hits without re-prefilling!
@@ -362,9 +377,30 @@ pub struct Qwen4RecurrentSnap {
     pub passes: usize,
     pub loop_fp: Qwen4LoopFingerprint,
     pub ple_prev_tokens: [u32; 2],
-    pub gdn_ssm: Vec<DeviceBuf>,
+    /// Single contiguous pooled GDN SSM snapshot (`gdn_ssm_n_lin * gdn_ssm_visit_bytes`).
+    pub gdn_ssm_slab: DeviceBuf,
+    pub gdn_ssm_n_lin: usize,
+    pub gdn_ssm_visit_bytes: usize,
     pub gdn_conv: Vec<DeviceBuf>,
     pub ple_conv_hist: DeviceBuf,
+}
+
+impl Qwen4RecurrentSnap {
+    pub fn gdn_ssm_len(&self) -> usize {
+        self.gdn_ssm_n_lin
+    }
+
+    pub fn gdn_ssm_visit_ptr(&self, lin_idx: usize) -> *const c_void {
+        debug_assert!(lin_idx < self.gdn_ssm_n_lin);
+        unsafe {
+            (self.gdn_ssm_slab.as_ptr() as *const u8)
+                .add(lin_idx * self.gdn_ssm_visit_bytes) as *const c_void
+        }
+    }
+
+    pub fn gdn_ssm_total_bytes(&self) -> usize {
+        self.gdn_ssm_slab.bytes()
+    }
 }
 
 /// Grouped per-slot speculative decoding state (DFlash2 KV ring).
@@ -416,8 +452,13 @@ pub struct Qwen4SlotStateGpu {
     pub max_passes: usize,
     /// Last loop-config fingerprint executed on this slot (for exact recurrent snapshot validation).
     pub last_loop_fp: Qwen4LoopFingerprint,
-    /// 54 linear visits (30 base + 24 looped): `ssm_state[32 * 128 * 128]` F32 (2 MiB/visit)
-    pub gdn_ssm: Vec<DeviceBuf>,
+    /// Single contiguous pooled GDN SSM slab spanning all linear visits
+    /// (`gdn_ssm_n_lin * gdn_ssm_visit_bytes`, 256-byte aligned visits). One `cudaMalloc`
+    /// per slot instead of one per visit avoids 2 MiB allocation rounding for 1.125 MiB
+    /// scaled-FP16 states (reclaiming ~1.68 GiB across 64 slots).
+    pub gdn_ssm_slab: DeviceBuf,
+    pub gdn_ssm_n_lin: usize,
+    pub gdn_ssm_visit_bytes: usize,
     /// 54 linear visits: `conv_state[8192 * 3]` F32 (96 KiB/visit)
     pub gdn_conv: Vec<DeviceBuf>,
     /// Device pointer tables `[n_lin]` u64 for 1-launch GPU commit/rollback of all GDN SSM & conv states!
@@ -480,6 +521,28 @@ pub struct Qwen4SlotStateGpu {
 }
 
 impl Qwen4SlotStateGpu {
+    pub fn gdn_ssm_len(&self) -> usize {
+        self.gdn_ssm_n_lin
+    }
+
+    pub fn gdn_ssm_visit_ptr(&self, lin_idx: usize) -> *const c_void {
+        debug_assert!(lin_idx < self.gdn_ssm_n_lin);
+        unsafe {
+            (self.gdn_ssm_slab.as_ptr() as *const u8)
+                .add(lin_idx * self.gdn_ssm_visit_bytes) as *const c_void
+        }
+    }
+
+    pub fn gdn_ssm_visit_mut_ptr(&mut self, lin_idx: usize) -> *mut c_void {
+        debug_assert!(lin_idx < self.gdn_ssm_n_lin);
+        let offset = lin_idx * self.gdn_ssm_visit_bytes;
+        unsafe { (self.gdn_ssm_slab.as_mut_ptr() as *mut u8).add(offset) as *mut c_void }
+    }
+
+    pub fn gdn_ssm_total_bytes(&self) -> usize {
+        self.gdn_ssm_slab.bytes()
+    }
+
     pub fn alloc(w: &Qwen4Weights, max_ctx: usize, stream: &CudaStream) -> Result<Self> {
         Self::alloc_for_passes(w, max_ctx, 3, stream)
     }
@@ -538,22 +601,33 @@ impl Qwen4SlotStateGpu {
                 base_full.max(g.num_full_visits).max(18),
             )
         };
-        let ssm_bytes = g.ssm_val_heads * g.ssm_head_dim * g.ssm_head_dim * 4; // 2 MiB
+        let ssm_elem_bytes = if super::qwen4_gdn_state_fp16() { 2 } else { 4 };
+        // Scaled FP16 appends one FP32 scale per (v_head, k_row, 16-v_col block):
+        // 1 MiB FP16 data + 128 KiB scales = 1.125 MiB/visit (vs 2 MiB FP32).
+        let ssm_bytes = if super::qwen4_gdn_state_fp16() {
+            g.ssm_val_heads * g.ssm_head_dim * g.ssm_head_dim * ssm_elem_bytes
+                + g.ssm_val_heads * g.ssm_head_dim * (g.ssm_head_dim / 16) * 4
+        } else {
+            g.ssm_val_heads * g.ssm_head_dim * g.ssm_head_dim * ssm_elem_bytes
+        };
         let conv_dim = (g.ssm_key_heads * 2 + g.ssm_val_heads) * g.ssm_head_dim; // 8192
         let conv_bytes = conv_dim * (g.ssm_conv_kernel - 1) * 4; // 96 KiB
 
-        let mut gdn_ssm = Vec::with_capacity(n_lin);
+        let ssm_visit_bytes = gdn_ssm_visit_stride(ssm_bytes);
+        let mut gdn_ssm_slab =
+            DeviceBuf::alloc(gdn_ssm_total_slab_bytes(n_lin, ssm_visit_bytes))?;
+        gdn_ssm_slab.zero_async(stream)?;
         let mut gdn_conv = Vec::with_capacity(n_lin);
         let mut ssm_ptrs_h = Vec::with_capacity(n_lin);
         let mut conv_ptrs_h = Vec::with_capacity(n_lin);
-        for _ in 0..n_lin {
-            let mut s = DeviceBuf::alloc(ssm_bytes)?;
+        for lin_idx in 0..n_lin {
             let mut c = DeviceBuf::alloc(conv_bytes)?;
-            s.zero_async(stream)?;
             c.zero_async(stream)?;
-            ssm_ptrs_h.push(s.as_ptr() as u64);
+            let ssm_ptr = unsafe {
+                (gdn_ssm_slab.as_ptr() as *const u8).add(lin_idx * ssm_visit_bytes) as u64
+            };
+            ssm_ptrs_h.push(ssm_ptr);
             conv_ptrs_h.push(c.as_ptr() as u64);
-            gdn_ssm.push(s);
             gdn_conv.push(c);
         }
         let mut gdn_ssm_ptrs = DeviceBuf::alloc(n_lin * 8)?;
@@ -640,7 +714,9 @@ impl Qwen4SlotStateGpu {
             pos: 0,
             max_passes,
             last_loop_fp: init_fp,
-            gdn_ssm,
+            gdn_ssm_slab,
+            gdn_ssm_n_lin: n_lin,
+            gdn_ssm_visit_bytes: ssm_visit_bytes,
             gdn_conv,
             gdn_ssm_ptrs,
             gdn_conv_ptrs,
@@ -717,9 +793,7 @@ impl Qwen4SlotStateGpu {
             s.tokens.clear();
         }
         self.spec.reset_and_invalidate();
-        for b in &mut self.gdn_ssm {
-            b.zero_async(stream)?;
-        }
+        self.gdn_ssm_slab.zero_async(stream)?;
         for b in &mut self.gdn_conv {
             b.zero_async(stream)?;
         }
@@ -867,13 +941,20 @@ impl Qwen4SlotStateGpu {
                 self.max_ctx
             );
         }
-        if src.gdn_ssm.len() > self.gdn_ssm.len() || src.qsa_k.len() > self.qsa_k.len() {
+        if src.gdn_ssm_len() > self.gdn_ssm_len() || src.qsa_k.len() > self.qsa_k.len() {
             bail!(
                 "cannot clone slot state: layer visit count mismatch (src lin={} full={}, dst lin={} full={})",
-                src.gdn_ssm.len(),
+                src.gdn_ssm_len(),
                 src.qsa_k.len(),
-                self.gdn_ssm.len(),
+                self.gdn_ssm_len(),
                 self.qsa_k.len()
+            );
+        }
+        if src.gdn_ssm_visit_bytes != self.gdn_ssm_visit_bytes {
+            bail!(
+                "cannot clone slot state: GDN SSM visit stride mismatch (src={}, dst={})",
+                src.gdn_ssm_visit_bytes,
+                self.gdn_ssm_visit_bytes
             );
         }
         if src.kv_quant != self.kv_quant {
@@ -899,12 +980,15 @@ impl Qwen4SlotStateGpu {
         self.spec.reset_and_invalidate();
 
         let st = stream.raw();
-        for (dst, s) in self.gdn_ssm.iter_mut().zip(src.gdn_ssm.iter()) {
-            let n = s.bytes().min(dst.bytes());
-            check(unsafe {
-                ffi::barbatos_cuda_memcpy_d2d_async(dst.as_mut_ptr(), s.as_ptr(), n, st)
-            })?;
-        }
+        let ssm_copy_bytes = src.gdn_ssm_total_bytes().min(self.gdn_ssm_total_bytes());
+        check(unsafe {
+            ffi::barbatos_cuda_memcpy_d2d_async(
+                self.gdn_ssm_slab.as_mut_ptr(),
+                src.gdn_ssm_slab.as_ptr(),
+                ssm_copy_bytes,
+                st,
+            )
+        })?;
         for (dst, s) in self.gdn_conv.iter_mut().zip(src.gdn_conv.iter()) {
             let n = s.bytes().min(dst.bytes());
             check(unsafe {
@@ -995,7 +1079,8 @@ impl Qwen4SlotStateGpu {
             || (sp & 3) != 0
             || ps.1 != sp
             || sp > self.max_ctx
-            || src.gdn_ssm.len() > self.gdn_ssm.len()
+            || src.gdn_ssm_len() > self.gdn_ssm_len()
+            || src.gdn_ssm_visit_bytes != self.gdn_ssm_visit_bytes
             || src.qsa_k.len() > self.qsa_k.len()
             || src.kv_quant != self.kv_quant
         {
@@ -1004,7 +1089,8 @@ impl Qwen4SlotStateGpu {
 
         if self.prefix_snap.is_none() {
             let ps_ref = src.prefix_snap.as_ref().unwrap();
-            let needed = Self::snap_alloc_bytes(&ps_ref.gdn_ssm, &ps_ref.gdn_conv, &ps_ref.ple_conv_hist);
+            let needed =
+                Self::snap_alloc_bytes(&ps_ref.gdn_ssm_slab, &ps_ref.gdn_conv, &ps_ref.ple_conv_hist);
             let min_free = super::graphs::snap_alloc_min_free_bytes();
             if !super::graphs::has_free_vram_for_alloc(needed, min_free) {
                 tracing::warn!(
@@ -1081,7 +1167,9 @@ impl Qwen4SlotStateGpu {
             &mut self.prefix_snap,
             sp,
             ps.ple_prev_tokens,
-            &ps.gdn_ssm,
+            &ps.gdn_ssm_slab,
+            ps.gdn_ssm_n_lin,
+            ps.gdn_ssm_visit_bytes,
             &ps.gdn_conv,
             &ps.ple_conv_hist,
             &mut self.spec.dflash2,
@@ -1108,11 +1196,11 @@ impl Qwen4SlotStateGpu {
     }
 
     fn snap_alloc_bytes(
-        gdn_ssm: &[DeviceBuf],
+        gdn_ssm_slab: &DeviceBuf,
         gdn_conv: &[DeviceBuf],
         ple_conv_hist: &DeviceBuf,
     ) -> u64 {
-        let ssm: u64 = gdn_ssm.iter().map(|b| b.bytes() as u64).sum();
+        let ssm = gdn_ssm_slab.bytes() as u64;
         let conv: u64 = gdn_conv.iter().map(|b| b.bytes() as u64).sum();
         ssm.saturating_add(conv)
             .saturating_add(ple_conv_hist.bytes() as u64)
@@ -1123,7 +1211,9 @@ impl Qwen4SlotStateGpu {
         target: &mut Option<Qwen4RecurrentSnap>,
         pos: usize,
         ple_prev_tokens: [u32; 2],
-        gdn_ssm: &[DeviceBuf],
+        gdn_ssm_slab: &DeviceBuf,
+        gdn_ssm_n_lin: usize,
+        gdn_ssm_visit_bytes: usize,
         gdn_conv: &[DeviceBuf],
         ple_conv_hist: &DeviceBuf,
         dflash2: &mut Option<Qwen4Dflash2SlotState>,
@@ -1136,7 +1226,7 @@ impl Qwen4SlotStateGpu {
             return Ok(false);
         }
         if target.is_none() {
-            let needed = Self::snap_alloc_bytes(gdn_ssm, gdn_conv, ple_conv_hist);
+            let needed = Self::snap_alloc_bytes(gdn_ssm_slab, gdn_conv, ple_conv_hist);
             let min_free = super::graphs::snap_alloc_min_free_bytes();
             if !super::graphs::has_free_vram_for_alloc(needed, min_free) {
                 tracing::warn!(
@@ -1148,13 +1238,10 @@ impl Qwen4SlotStateGpu {
                 );
                 return Ok(false);
             }
-            let alloc_res: barbatos_cuda_sys::Result<(Vec<DeviceBuf>, Vec<DeviceBuf>, DeviceBuf)> =
+            let alloc_res: barbatos_cuda_sys::Result<(DeviceBuf, Vec<DeviceBuf>, DeviceBuf)> =
                 (|| {
-                    let mut dst_ssm = Vec::with_capacity(gdn_ssm.len());
+                    let dst_ssm = DeviceBuf::alloc(gdn_ssm_slab.bytes())?;
                     let mut dst_conv = Vec::with_capacity(gdn_conv.len());
-                    for b in gdn_ssm {
-                        dst_ssm.push(DeviceBuf::alloc(b.bytes())?);
-                    }
                     for b in gdn_conv {
                         dst_conv.push(DeviceBuf::alloc(b.bytes())?);
                     }
@@ -1179,18 +1266,29 @@ impl Qwen4SlotStateGpu {
                 passes: loop_fp.passes,
                 loop_fp,
                 ple_prev_tokens,
-                gdn_ssm: dst_ssm,
+                gdn_ssm_slab: dst_ssm,
+                gdn_ssm_n_lin,
+                gdn_ssm_visit_bytes,
                 gdn_conv: dst_conv,
                 ple_conv_hist: dst_ple,
             });
         }
         let st = stream.raw();
         let snap = target.as_mut().unwrap();
-        for (dst, src) in snap.gdn_ssm.iter_mut().zip(gdn_ssm.iter()) {
-            check(unsafe {
-                ffi::barbatos_cuda_memcpy_d2d_async(dst.as_mut_ptr(), src.as_ptr(), src.bytes(), st)
-            })?;
+        if snap.gdn_ssm_slab.bytes() < gdn_ssm_slab.bytes() {
+            snap.gdn_ssm_slab = DeviceBuf::alloc(gdn_ssm_slab.bytes())?;
         }
+        snap.gdn_ssm_n_lin = gdn_ssm_n_lin;
+        snap.gdn_ssm_visit_bytes = gdn_ssm_visit_bytes;
+        let ssm_copy_bytes = gdn_ssm_slab.bytes().min(snap.gdn_ssm_slab.bytes());
+        check(unsafe {
+            ffi::barbatos_cuda_memcpy_d2d_async(
+                snap.gdn_ssm_slab.as_mut_ptr(),
+                gdn_ssm_slab.as_ptr(),
+                ssm_copy_bytes,
+                st,
+            )
+        })?;
         for (dst, src) in snap.gdn_conv.iter_mut().zip(gdn_conv.iter()) {
             check(unsafe {
                 ffi::barbatos_cuda_memcpy_d2d_async(dst.as_mut_ptr(), src.as_ptr(), src.bytes(), st)
@@ -1249,7 +1347,9 @@ impl Qwen4SlotStateGpu {
             &mut self.prefix_snap,
             self.pos,
             self.ple_prev_tokens,
-            &self.gdn_ssm,
+            &self.gdn_ssm_slab,
+            self.gdn_ssm_n_lin,
+            self.gdn_ssm_visit_bytes,
             &self.gdn_conv,
             &self.ple_conv_hist,
             &mut self.spec.dflash2,
@@ -1285,7 +1385,9 @@ impl Qwen4SlotStateGpu {
             &mut self.conv_snap,
             self.pos,
             self.ple_prev_tokens,
-            &self.gdn_ssm,
+            &self.gdn_ssm_slab,
+            self.gdn_ssm_n_lin,
+            self.gdn_ssm_visit_bytes,
             &self.gdn_conv,
             &self.ple_conv_hist,
             &mut self.spec.dflash2,
@@ -1345,11 +1447,22 @@ impl Qwen4SlotStateGpu {
             self.prefix_snap.as_ref().unwrap()
         };
         let st = stream.raw();
-        for (dst, src) in self.gdn_ssm.iter_mut().zip(snap.gdn_ssm.iter()) {
-            check(unsafe {
-                ffi::barbatos_cuda_memcpy_d2d_async(dst.as_mut_ptr(), src.as_ptr(), src.bytes(), st)
-            })?;
+        if snap.gdn_ssm_visit_bytes != self.gdn_ssm_visit_bytes {
+            bail!(
+                "cannot restore recurrent snapshot: GDN SSM visit stride mismatch (snap={}, slot={})",
+                snap.gdn_ssm_visit_bytes,
+                self.gdn_ssm_visit_bytes
+            );
         }
+        let ssm_copy_bytes = snap.gdn_ssm_total_bytes().min(self.gdn_ssm_total_bytes());
+        check(unsafe {
+            ffi::barbatos_cuda_memcpy_d2d_async(
+                self.gdn_ssm_slab.as_mut_ptr(),
+                snap.gdn_ssm_slab.as_ptr(),
+                ssm_copy_bytes,
+                st,
+            )
+        })?;
         for (dst, src) in self.gdn_conv.iter_mut().zip(snap.gdn_conv.iter()) {
             check(unsafe {
                 ffi::barbatos_cuda_memcpy_d2d_async(dst.as_mut_ptr(), src.as_ptr(), src.bytes(), st)
@@ -1462,5 +1575,43 @@ mod bm_prefix_snap_tests {
         // Overlay or loop-pass mismatch cannot spuriously match even with identical tokens.
         assert_eq!(select_recurrent_snap_hit(conv, sys, &warm, fp_overlay), None);
         assert_eq!(select_recurrent_snap_hit(conv, sys, &warm, fp_passes2), None);
+    }
+}
+
+#[cfg(test)]
+mod gdn_ssm_slab_tests {
+    use super::*;
+
+    #[test]
+    fn gdn_ssm_slab_stride_alignment_and_total_bytes_fp32_and_scaled_fp16() {
+        // Pure CPU layout math for the pooled GDN SSM slab.
+        assert_eq!(gdn_ssm_visit_stride(1), 256);
+        assert_eq!(gdn_ssm_visit_stride(257), 512);
+        assert_eq!(gdn_ssm_visit_stride(256), 256);
+
+        // FP32 state: 32 val heads * 128 * 128 * 4 B = 2 MiB/visit, already 256-byte aligned.
+        let fp32_ssm_bytes = 32 * 128 * 128 * 4;
+        let fp32_stride = gdn_ssm_visit_stride(fp32_ssm_bytes);
+        assert_eq!(fp32_ssm_bytes, 2_097_152);
+        assert_eq!(fp32_stride, 2_097_152);
+        assert_eq!(fp32_stride % GDN_SSM_VISIT_ALIGN, 0);
+        let fp32_total = gdn_ssm_total_slab_bytes(30, fp32_stride);
+        assert_eq!(fp32_total, 60 * 1024 * 1024); // 60 MiB for 30 visits
+
+        // Scaled FP16 state: 1 MiB FP16 data + 128 KiB FP32 scales = 1.125 MiB/visit.
+        let fp16_ssm_bytes = 32 * 128 * 128 * 2 + 32 * 128 * (128 / 16) * 4;
+        let fp16_stride = gdn_ssm_visit_stride(fp16_ssm_bytes);
+        assert_eq!(fp16_ssm_bytes, 1_179_648);
+        assert_eq!(fp16_stride, 1_179_648);
+        assert_eq!(fp16_stride % GDN_SSM_VISIT_ALIGN, 0);
+        let fp16_total = gdn_ssm_total_slab_bytes(30, fp16_stride);
+        assert_eq!(fp16_total, 35_389_440); // 33.75 MiB for 30 visits
+
+        // Previously each 1.125 MiB visit occupied a rounded 2 MiB cudaMalloc allocation
+        // (60 MiB/slot). The slab saves 26.25 MiB/slot = 1,680 MiB across 64 slots.
+        let padded_per_slot = 30 * 2_097_152;
+        let saving_per_slot = padded_per_slot - fp16_total;
+        assert_eq!(saving_per_slot, 27_525_120); // 26.25 MiB
+        assert_eq!(saving_per_slot * 64, 1_761_607_680); // 1,680 MiB
     }
 }

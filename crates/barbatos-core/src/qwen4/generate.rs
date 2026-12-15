@@ -509,7 +509,7 @@ impl Qwen4PeerRuntime {
         let exec_max_rows = self.exec.lock().max_exec_rows();
         let max_b = self
             .num_chat_lanes()
-            .clamp(1, crate::qwen4::QWEN4_MAX_BATCH_DECODE);
+            .clamp(1, crate::qwen4::qwen4_max_batch_decode());
         let max_piggy_rows = exec_max_rows.saturating_sub(max_b).max(16);
         let mut off = 0usize;
         while off < tokens.len() {

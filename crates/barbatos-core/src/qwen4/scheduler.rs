@@ -302,13 +302,20 @@ impl Qwen4PeerRuntime {
         });
         let max_b = self
             .num_chat_lanes()
-            .clamp(1, crate::qwen4::QWEN4_MAX_BATCH_DECODE);
+            .clamp(1, crate::qwen4::qwen4_max_batch_decode());
 
         let (batch, prefill_req) = {
             let mut st = self.batch_q.lock().unwrap();
             if st.queue.is_empty() && st.prefill_queue.is_empty() {
                 return;
             }
+            // Mixed prefill+decode piggyback keeps the original 24-lane cap;
+            // pure decode opens up to the latched 64-lane cap when BATCH64=1.
+            let batch_cap = if st.prefill_queue.is_empty() {
+                max_b
+            } else {
+                max_b.min(crate::qwen4::QWEN4_MAX_BATCH_DECODE)
+            };
             // Brief burst coalescing: wake immediately once all active decoders are queued;
             // allow up to 1-2ms when sibling prompts are finishing prefill or >=4 lanes are active
             // so Linux CFS wake jitter never splits C=12 into B=11+B=1, and so a prefill chunk
@@ -329,7 +336,7 @@ impl Qwen4PeerRuntime {
                 let target = if dec_cur == 0 && !st.prefill_queue.is_empty() {
                     0
                 } else {
-                    dec_cur.clamp(1, max_b)
+                    dec_cur.clamp(1, batch_cap)
                 };
                 if st.queue.len() >= target {
                     break;
@@ -360,7 +367,7 @@ impl Qwen4PeerRuntime {
                 let b = select_decode_batch_with_isolation(
                     &mut st_ref.queue,
                     |passes| prefill_queue.iter().any(|pr| pr.passes == passes),
-                    max_b,
+                    batch_cap,
                     self.df2_max_batch,
                     limit,
                     isolate_zero_draft,
@@ -1072,7 +1079,8 @@ impl Qwen4PeerRuntime {
     }
 
     /// Wave D low-VRAM safeguard: when `BARBATOS_QWEN4_PAGED_KV=1` is active and GPU free VRAM
-    /// drops below `BARBATOS_QWEN4_VMM_MIN_FREE_MIB` (default 2,560 MiB), proactively unmap VMM
+    /// drops below `BARBATOS_QWEN4_VMM_MIN_FREE_MIB` (default 2,560 MiB for <=32-slot pools,
+    /// 1,536 MiB for >32-slot pools; 0 disables reclaim), proactively unmap VMM
     /// KV pages from unlocked idle slots (oldest background slots first, then oldest interactive
     /// slots, always keeping at least one warm slot intact) until free VRAM rises above
     /// `target + 1,024 MiB` hysteresis. Prevents low-VRAM CUDA-graph / snapshot skipping under
@@ -1084,17 +1092,20 @@ impl Qwen4PeerRuntime {
         {
             return;
         }
-        static MIN_FREE_BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let min_free = *MIN_FREE_BYTES.get_or_init(|| {
+        static EXPLICIT_MIN_FREE_BYTES: std::sync::OnceLock<Option<u64>> =
+            std::sync::OnceLock::new();
+        let explicit_min_free = *EXPLICIT_MIN_FREE_BYTES.get_or_init(|| {
             std::env::var("BARBATOS_QWEN4_VMM_MIN_FREE_MIB")
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(2560)
-                .saturating_mul(1024 * 1024)
+                .map(|mib| mib.saturating_mul(1024 * 1024))
         });
-        if min_free == 0 {
-            return;
-        }
+        let min_free = match explicit_min_free {
+            Some(0) => return,
+            Some(bytes) => bytes,
+            None if pool > 32 => 1536u64 * 1024 * 1024,
+            None => 2560u64 * 1024 * 1024,
+        };
         let Some(free_before) = super::graphs::cuda_free_vram_bytes() else {
             return;
         };

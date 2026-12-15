@@ -24,6 +24,7 @@ pub mod speculative;
 pub mod tir_runner;
 mod verify_dispatch;
 mod verify_fast;
+pub(crate) mod nvfp4_dense;
 pub mod vision;
 pub mod vision_preprocess;
 pub mod vision_splice;
@@ -58,6 +59,10 @@ pub const QWEN4_MAX_EXEC_ROWS: usize = 2048;
 pub const QWEN4_QSA_MAX_IDX_BLOCKS: usize = 131_072;
 /// Max concurrent lanes supported by Qwen4 continuous batching (`1 <= B <= 24`).
 pub const QWEN4_MAX_BATCH_DECODE: usize = 24;
+/// Opt-in 64-lane continuous-batch decode width (`BARBATOS_QWEN4_BATCH64=1`, Linux only).
+pub const QWEN4_MAX_BATCH_DECODE_64: usize = 64;
+/// Default maximum concurrent lane pool size (`BARBATOS_QWEN4_SLOTS64=1` / `BATCH64=1` lifts to 64).
+pub const QWEN4_MAX_SLOTS: usize = 32;
 /// Default batched verifier width. Also defines the original packed scratch budget.
 pub const QWEN4_BATCH_SPEC_MAX_B: usize = 6;
 /// Wide mode alone keeps the qualified 12-lane / 24-row policy.
@@ -100,6 +105,69 @@ pub fn qwen4_batch_spec_max_b() -> usize {
 
 pub(super) fn verify_row_capacity(max_b: usize) -> usize {
     if max_b > QWEN4_BATCH_SPEC_MAX_B_WIDE { EXTENDED_VERIFY_ROWS } else { QWEN4_BATCH_SPEC_MAX_ROWS }
+}
+
+/// Opt-in 64-lane continuous batch decode (`BARBATOS_QWEN4_BATCH64=1`, Linux CUDA only).
+/// Default `24` preserves the exact allocated scratch sizes and kernel dispatch.
+/// Latched once so scratch sizing, slot clamping, graph caches and kernel routing agree.
+pub fn qwen4_max_batch_decode() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        if cfg!(target_os = "linux")
+            && std::env::var("BARBATOS_QWEN4_BATCH64").as_deref() == Ok("1")
+        {
+            QWEN4_MAX_BATCH_DECODE_64
+        } else {
+            QWEN4_MAX_BATCH_DECODE
+        }
+    })
+}
+
+/// Maximum concurrent lane pool size (`BARBATOS_QWEN4_BATCH64=1` or
+/// `BARBATOS_QWEN4_SLOTS64=1` -> 64, else 32). Latched once before slot allocation.
+pub fn qwen4_max_slots() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        if std::env::var("BARBATOS_QWEN4_BATCH64").as_deref() == Ok("1")
+            || std::env::var("BARBATOS_QWEN4_SLOTS64").as_deref() == Ok("1")
+        {
+            QWEN4_MAX_BATCH_DECODE_64
+        } else {
+            QWEN4_MAX_SLOTS
+        }
+    })
+}
+
+/// Opt-in FP16 GDN recurrent-state storage (`BARBATOS_QWEN4_GDN_STATE_FP16=1`, Linux only).
+/// Default `false` preserves the exact FP32 state layout and kernel path (zero VRAM/behavior change).
+/// Latched once so slot allocation, snapshot sizing and kernel dispatch always agree.
+pub fn qwen4_gdn_state_fp16() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(target_os = "linux")
+            && std::env::var("BARBATOS_QWEN4_GDN_STATE_FP16").as_deref() == Ok("1")
+    })
+}
+
+/// Opt-in Blackwell NVFP4 dense weights (`BARBATOS_QWEN4_NVFP4_DENSE=1`, Linux only).
+/// Default `false` keeps the exact Q8_0 SoA load path and VRAM footprint.
+/// Latched once so weight loading and forward dispatch always agree.
+pub fn qwen4_nvfp4_dense() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(target_os = "linux")
+            && std::env::var("BARBATOS_QWEN4_NVFP4_DENSE").as_deref() == Ok("1")
+    })
+}
+
+/// Opt-in NVFP4 LM head (`BARBATOS_QWEN4_NVFP4_LM_HEAD=1`, Linux only), independent
+/// of `qwen4_nvfp4_dense()` so the LM head can be A/B tested on its own.
+pub fn qwen4_nvfp4_dense_lm_head() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(target_os = "linux")
+            && std::env::var("BARBATOS_QWEN4_NVFP4_LM_HEAD").as_deref() == Ok("1")
+    })
 }
 
 /// Keep B<=12 identical. Do not spend the extra rows on deeper drafts at
@@ -243,7 +311,7 @@ impl Qwen4Executor {
         let caps = barbatos_cuda_sys::backend_caps();
         let default_rows = caps.default_max_exec_rows.min(QWEN4_MAX_EXEC_ROWS);
         let spec_cap = qwen4_batch_spec_max_b();
-        let min_rows = verify_row_capacity(spec_cap);
+        let min_rows = verify_row_capacity(spec_cap).max(qwen4_max_batch_decode());
         let max_exec_rows = std::env::var("BARBATOS_QWEN4_PREFILL_CHUNK")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -253,7 +321,7 @@ impl Qwen4Executor {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(caps.default_qwen4_slots)
-            .clamp(1, QWEN4_MAX_BATCH_DECODE);
+            .clamp(1, qwen4_max_batch_decode());
         let scratch = Qwen4Scratch::alloc(
             max_exec_rows,
             weights.geometry.n_vocab,
@@ -520,5 +588,37 @@ impl Qwen4Executor {
     pub fn set_kv_quant(&mut self, quant: KvQuant) -> Result<()> {
         self.kv_quant = quant;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod batch64_tests {
+    use super::*;
+
+    #[test]
+    fn batch64_constants_and_latches_consistent() {
+        assert_eq!(QWEN4_MAX_BATCH_DECODE, 24);
+        assert_eq!(QWEN4_MAX_BATCH_DECODE_64, 64);
+        assert_eq!(QWEN4_MAX_SLOTS, 32);
+        let cap = qwen4_max_batch_decode();
+        assert!(cap == QWEN4_MAX_BATCH_DECODE || cap == QWEN4_MAX_BATCH_DECODE_64);
+        let slots = qwen4_max_slots();
+        assert!(slots == QWEN4_MAX_SLOTS || slots == QWEN4_MAX_BATCH_DECODE_64);
+        let expected_cap = if cfg!(target_os = "linux")
+            && std::env::var("BARBATOS_QWEN4_BATCH64").as_deref() == Ok("1")
+        {
+            64
+        } else {
+            24
+        };
+        assert_eq!(cap, expected_cap);
+        let expected_slots = if std::env::var("BARBATOS_QWEN4_BATCH64").as_deref() == Ok("1")
+            || std::env::var("BARBATOS_QWEN4_SLOTS64").as_deref() == Ok("1")
+        {
+            64
+        } else {
+            32
+        };
+        assert_eq!(slots, expected_slots);
     }
 }

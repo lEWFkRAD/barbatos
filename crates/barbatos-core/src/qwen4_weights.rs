@@ -11,6 +11,25 @@ use anyhow::{anyhow, Context, Result};
 use barbatos_cuda_sys::{check, ffi, CudaStream, DeviceBuf, PinnedBuf};
 use barbatos_loader::{BasaltContainer, ModelPack, Qwen4ModelGeometry};
 
+use crate::qwen4::nvfp4_dense;
+
+/// GPU-resident NVFP4 dense matrix (`[out_dim][in_dim/64][36]` 36-byte blocks).
+/// Built on load from Q8_0 AoS / dense_i8 / BF16 / F32 weights.
+pub struct Nvfp4DenseMatrix {
+    pub buf: DeviceBuf,
+    pub global_scale: f32,
+    pub out_dim: usize,
+    pub in_dim: usize,
+}
+
+#[derive(Default)]
+struct Nvfp4LoadStats {
+    matrices: usize,
+    q8_bytes: u64,
+    nvfp4_bytes: u64,
+    convert_ms: f64,
+}
+
 /// MOD-83 Wave 2: loader-side consumption of the hardware-profile expert budget
 /// (`runtime_config.moe_expert_budget_gib` -> `BARBATOS_MOE_EXPERT_BUDGET_GIB`).
 #[derive(Debug, Clone)]
@@ -142,7 +161,8 @@ pub struct Qwen4HcWeights {
 pub struct Qwen4GdnWeights {
     pub attn_qkv: DeviceBuf,   // Q8_0 SoA [8192, 2048]
     pub attn_gate: DeviceBuf,  // Q8_0 SoA [4096, 2048]
-    pub ssm_out: DeviceBuf,    // Q8_0 SoA [2048, 4096]
+    pub ssm_out: Option<DeviceBuf>, // Q8_0 SoA [2048, 4096] (None when NVFP4)
+    pub ssm_out_nvfp4: Option<Nvfp4DenseMatrix>, // NVFP4 [2048, 4096]
     pub ssm_alpha: DeviceBuf,  // Q8_0 SoA [32, 2048] (fused into 4-way q6_preq launch!)
     pub ssm_beta: DeviceBuf,   // Q8_0 SoA [32, 2048] (fused into 4-way q6_preq launch!)
     pub ssm_a: DeviceBuf,      // F32 [32] (-exp(A_log))
@@ -155,7 +175,8 @@ pub struct Qwen4QsaWeights {
     pub attn_q: DeviceBuf,         // Q8_0 SoA [8192, 2048] (16 * [q(256)|gate(256)])
     pub attn_k: DeviceBuf,         // Q8_0 SoA [512, 2048]
     pub attn_v: DeviceBuf,         // Q8_0 SoA [512, 2048]
-    pub attn_output: DeviceBuf,    // Q8_0 SoA [2048, 4096]
+    pub attn_output: Option<DeviceBuf>, // Q8_0 SoA [2048, 4096] (None when NVFP4)
+    pub attn_output_nvfp4: Option<Nvfp4DenseMatrix>, // NVFP4 [2048, 4096]
     pub attn_q_norm: DeviceBuf,    // F32 [256] (+1 folded)
     pub attn_k_norm: DeviceBuf,    // F32 [256] (+1 folded)
     pub idx_q_proj: DeviceBuf,     // Q8_0 SoA [512, 2048] (fused into 5-way q6_preq launch!)
@@ -189,9 +210,12 @@ pub struct Qwen4LayerWeights {
     pub mixer: Qwen4MixerWeights,
     pub ple: Option<Qwen4PleLayerWeights>,
     pub ffn_gate_inp: DeviceBuf,       // BF16 [256, 2048]
-    pub ffn_gate_shexp: DeviceBuf,     // Q8_0 [512, 2048]
-    pub ffn_up_shexp: DeviceBuf,       // Q8_0 [512, 2048]
-    pub ffn_down_shexp: DeviceBuf,     // Q8_0 [2048, 512]
+    pub ffn_gate_shexp: Option<DeviceBuf>, // Q8_0 [512, 2048] (None when NVFP4)
+    pub ffn_up_shexp: Option<DeviceBuf>,   // Q8_0 [512, 2048] (None when NVFP4)
+    pub ffn_down_shexp: Option<DeviceBuf>, // Q8_0 [2048, 512] (None when NVFP4)
+    pub ffn_gate_shexp_nvfp4: Option<Nvfp4DenseMatrix>,
+    pub ffn_up_shexp_nvfp4: Option<Nvfp4DenseMatrix>,
+    pub ffn_down_shexp_nvfp4: Option<Nvfp4DenseMatrix>,
     pub ffn_gate_inp_shexp: DeviceBuf, // BF16 [1, 2048]
     pub experts_quant_type: i32,       // 40 = NVFP4, 8 = Q8_0
     pub experts_blob: DeviceBuf,       // contiguous [n_expert * blob_bytes]
@@ -230,6 +254,7 @@ pub struct Qwen4Weights {
     pub token_embd: Option<DeviceBuf>,
     pub output: Option<DeviceBuf>,         // BF16 [248320, 2048] (when BARBATOS_QWEN4_BF16_HEAD=1)
     pub output_q8_soa: Option<DeviceBuf>,  // Q8_0 SoA [248320, 2048] (540 MB vs 1017 MB BF16, 2x faster lm_head!)
+    pub output_nvfp4: Option<Nvfp4DenseMatrix>, // NVFP4 [248320, 2048] (when BARBATOS_QWEN4_NVFP4_LM_HEAD=1)
     pub output_hc: Qwen4HcWeights,
     pub layers: Vec<Qwen4LayerWeights>,
     /// Host copy of immutable base GPU pointers `[n_layers][n_expert]` for live `BARBRSI2` overlays.
@@ -313,6 +338,114 @@ pub(crate) fn upload_q8_0_soa_tensor(pack: &BasaltContainer, name: &str, stream:
     dev.copy_from_host_async(&soa, stream)?;
     stream.sync()?;
     Ok((dev, bytes))
+}
+
+/// Convert a Q8_0 / dense_i8 / BF16 / F32 tensor into NVFP4 on CPU and upload it to GPU,
+/// recording Q8_0-vs-NVFP4 byte stats. `rows` is out_dim, `cols` is in_dim.
+fn upload_nvfp4_dense_tensor(
+    pack: &BasaltContainer,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    stream: &CudaStream,
+    stats: &mut Nvfp4LoadStats,
+) -> Result<(Nvfp4DenseMatrix, usize)> {
+    let t0 = std::time::Instant::now();
+    let (packed, global_scale) = if let Some(spec) = pack.tensor_meta(name) {
+        let bytes = spec.bytes as usize;
+        if spec.type_id == 8 {
+            // Raw GGML Q8_0 AoS `[rows][cols/32][34]`.
+            let mut raw = vec![0u8; bytes];
+            pack.read_tensor_into(name, &mut raw)
+                .with_context(|| format!("reading Q8_0 tensor '{name}'"))?;
+            nvfp4_dense::q8_0_aos_to_nvfp4_blocks(&raw, rows, cols)
+                .map_err(|e| anyhow!("NVFP4 convert '{name}': {e}"))?
+        } else if spec.type_id == 30 {
+            // BF16 `[rows, cols]` -> f32 -> NVFP4 (single f32 matrix).
+            let need = rows
+                .checked_mul(cols)
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(|| anyhow!("tensor '{name}' BF16 size overflow ({rows}x{cols})"))?;
+            if bytes != need {
+                anyhow::bail!("tensor '{name}' bytes {bytes} != expected BF16 {need}");
+            }
+            let mut raw = vec![0u8; bytes];
+            pack.read_tensor_into(name, &mut raw)
+                .with_context(|| format!("reading BF16 tensor '{name}'"))?;
+            let mut vals = Vec::with_capacity(rows * cols);
+            vals.extend(raw.chunks_exact(2).map(|c| {
+                f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)
+            }));
+            nvfp4_dense::f32_to_nvfp4_blocks(&vals, rows, cols)
+                .map_err(|e| anyhow!("NVFP4 convert '{name}': {e}"))?
+        } else if spec.type_id == 0 {
+            // F32 `[rows, cols]`.
+            let need = rows
+                .checked_mul(cols)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| anyhow!("tensor '{name}' F32 size overflow ({rows}x{cols})"))?;
+            if bytes != need {
+                anyhow::bail!("tensor '{name}' bytes {bytes} != expected F32 {need}");
+            }
+            let mut raw = vec![0u8; bytes];
+            pack.read_tensor_into(name, &mut raw)
+                .with_context(|| format!("reading F32 tensor '{name}'"))?;
+            let vals: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            nvfp4_dense::f32_to_nvfp4_blocks(&vals, rows, cols)
+                .map_err(|e| anyhow!("NVFP4 convert '{name}': {e}"))?
+        } else {
+            anyhow::bail!(
+                "NVFP4 dense conversion of '{name}': unsupported type_id {} (dtype '{}')",
+                spec.type_id,
+                spec.dtype_name
+            );
+        }
+    } else if let Some(spec) = pack.dense_i8_tensor(name) {
+        if spec.out_dim != rows || spec.in_dim != cols {
+            anyhow::bail!(
+                "dense_i8 '{name}' shape {}x{} != expected {rows}x{cols}",
+                spec.out_dim,
+                spec.in_dim
+            );
+        }
+        let soa = pack
+            .read_dense_i8_as_q8_0_soa(name)
+            .with_context(|| format!("reading dense_i8 tensor '{name}'"))?;
+        nvfp4_dense::q8_0_soa_to_nvfp4_blocks(&soa, rows, cols)
+            .map_err(|e| anyhow!("NVFP4 convert '{name}': {e}"))?
+    } else {
+        anyhow::bail!("missing NVFP4-convertible tensor '{name}'");
+    };
+
+    let q8_bytes = nvfp4_dense::q8_0_bytes(rows, cols)
+        .map_err(|e| anyhow!("Q8_0 byte size for '{name}': {e}"))?;
+    let nv_bytes = packed.len();
+    let mut dev = DeviceBuf::alloc(nv_bytes)?;
+    dev.copy_from_host_async(&packed, stream)?;
+    stream.sync()?;
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    stats.matrices += 1;
+    stats.q8_bytes += q8_bytes;
+    stats.nvfp4_bytes += nv_bytes as u64;
+    stats.convert_ms += ms;
+    eprintln!(
+        "[qwen4] NVFP4 dense '{name}' {rows}x{cols}: Q8_0 {:.1} MiB -> NVFP4 {:.1} MiB in {:.1} ms",
+        q8_bytes as f64 / (1024.0 * 1024.0),
+        nv_bytes as f64 / (1024.0 * 1024.0),
+        ms,
+    );
+    Ok((
+        Nvfp4DenseMatrix {
+            buf: dev,
+            global_scale,
+            out_dim: rows,
+            in_dim: cols,
+        },
+        nv_bytes,
+    ))
 }
 
 /// Parallel CPU quantization of BF16 tensor (`[rows, cols]`) -> Q8_0 SoA `[qs_all | ds_all]`
@@ -482,6 +615,15 @@ impl Qwen4Weights {
             }
         }
         let mut vram = 0usize;
+        let nvfp4_dense_on = crate::qwen4::qwen4_nvfp4_dense();
+        let nvfp4_lm_head_on = crate::qwen4::qwen4_nvfp4_dense_lm_head();
+        let mut nvfp4_stats = Nvfp4LoadStats::default();
+        if nvfp4_dense_on || nvfp4_lm_head_on {
+            eprintln!(
+                "[qwen4] NVFP4 dense enabled: layers={} lm_head={}",
+                nvfp4_dense_on, nvfp4_lm_head_on
+            );
+        }
 
         let te_spec = pack
             .tensor_meta("token_embd.weight")
@@ -505,14 +647,25 @@ impl Qwen4Weights {
             && std::env::var("BARBATOS_QWEN4_BF16_HEAD")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-        let (output, output_q8_soa) = if force_bf16_head {
+        let (output, output_q8_soa, output_nvfp4) = if nvfp4_lm_head_on {
+            let (m, bo) = upload_nvfp4_dense_tensor(
+                &pack,
+                "output.weight",
+                g.n_vocab,
+                g.n_embd,
+                stream,
+                &mut nvfp4_stats,
+            )?;
+            vram += bo;
+            (None, None, Some(m))
+        } else if force_bf16_head {
             let (out_bf, bo) = upload_tensor(&pack, "output.weight", stream)?;
             vram += bo;
-            (Some(out_bf), None)
+            (Some(out_bf), None, None)
         } else {
             let (out_q8, bo) = upload_bf16_as_q8_0_soa(&pack, "output.weight", g.n_vocab, g.n_embd, stream)?;
             vram += bo;
-            (None, Some(out_q8))
+            (None, Some(out_q8), None)
         };
 
         let force_bf16_hc = std::env::var("BARBATOS_QWEN4_BF16_HC")
@@ -620,7 +773,20 @@ impl Qwen4Weights {
                 let (attn_q, b1) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_q.weight"), stream)?;
                 let (attn_k, b2) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_k.weight"), stream)?;
                 let (attn_v, b3) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_v.weight"), stream)?;
-                let (attn_output, b4) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_output.weight"), stream)?;
+                let (attn_output, attn_output_nvfp4, b4) = if nvfp4_dense_on {
+                    let (m, b) = upload_nvfp4_dense_tensor(
+                        &pack,
+                        &format!("{pfx}.attn_output.weight"),
+                        g.n_embd,
+                        g.n_head * g.head_dim,
+                        stream,
+                        &mut nvfp4_stats,
+                    )?;
+                    (None, Some(m), b)
+                } else {
+                    let (buf, b) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_output.weight"), stream)?;
+                    (Some(buf), None, b)
+                };
                 let (attn_q_norm, b5) = upload_tensor(&pack, &format!("{pfx}.attn_q_norm.weight"), stream)?;
                 let (attn_k_norm, b6) = upload_tensor(&pack, &format!("{pfx}.attn_k_norm.weight"), stream)?;
                 let (idx_q_proj, b7) = upload_bf16_as_q8_0_soa(
@@ -645,6 +811,7 @@ impl Qwen4Weights {
                     attn_k,
                     attn_v,
                     attn_output,
+                    attn_output_nvfp4,
                     attn_q_norm,
                     attn_k_norm,
                     idx_q_proj,
@@ -655,7 +822,20 @@ impl Qwen4Weights {
             } else {
                 let (attn_qkv, b1) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_qkv.weight"), stream)?;
                 let (attn_gate, b2) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.attn_gate.weight"), stream)?;
-                let (ssm_out, b3) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ssm_out.weight"), stream)?;
+                let (ssm_out, ssm_out_nvfp4, b3) = if nvfp4_dense_on {
+                    let (m, b) = upload_nvfp4_dense_tensor(
+                        &pack,
+                        &format!("{pfx}.ssm_out.weight"),
+                        g.n_embd,
+                        g.ssm_val_heads * g.ssm_head_dim,
+                        stream,
+                        &mut nvfp4_stats,
+                    )?;
+                    (None, Some(m), b)
+                } else {
+                    let (buf, b) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ssm_out.weight"), stream)?;
+                    (Some(buf), None, b)
+                };
                 let (ssm_alpha, b4) = upload_bf16_as_q8_0_soa(
                     &pack,
                     &format!("{pfx}.ssm_alpha.weight"),
@@ -679,6 +859,7 @@ impl Qwen4Weights {
                     attn_qkv,
                     attn_gate,
                     ssm_out,
+                    ssm_out_nvfp4,
                     ssm_alpha,
                     ssm_beta,
                     ssm_a,
@@ -763,9 +944,48 @@ impl Qwen4Weights {
             };
 
             let (ffn_gate_inp, b1) = upload_tensor(&pack, &format!("{pfx}.ffn_gate_inp.weight"), stream)?;
-            let (ffn_gate_shexp, b2) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ffn_gate_shexp.weight"), stream)?;
-            let (ffn_up_shexp, b3) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ffn_up_shexp.weight"), stream)?;
-            let (ffn_down_shexp, b4) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ffn_down_shexp.weight"), stream)?;
+            let (ffn_gate_shexp, ffn_gate_shexp_nvfp4, b2) = if nvfp4_dense_on {
+                let (m, b) = upload_nvfp4_dense_tensor(
+                    &pack,
+                    &format!("{pfx}.ffn_gate_shexp.weight"),
+                    g.n_ff_shared,
+                    g.n_embd,
+                    stream,
+                    &mut nvfp4_stats,
+                )?;
+                (None, Some(m), b)
+            } else {
+                let (buf, b) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ffn_gate_shexp.weight"), stream)?;
+                (Some(buf), None, b)
+            };
+            let (ffn_up_shexp, ffn_up_shexp_nvfp4, b3) = if nvfp4_dense_on {
+                let (m, b) = upload_nvfp4_dense_tensor(
+                    &pack,
+                    &format!("{pfx}.ffn_up_shexp.weight"),
+                    g.n_ff_shared,
+                    g.n_embd,
+                    stream,
+                    &mut nvfp4_stats,
+                )?;
+                (None, Some(m), b)
+            } else {
+                let (buf, b) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ffn_up_shexp.weight"), stream)?;
+                (Some(buf), None, b)
+            };
+            let (ffn_down_shexp, ffn_down_shexp_nvfp4, b4) = if nvfp4_dense_on {
+                let (m, b) = upload_nvfp4_dense_tensor(
+                    &pack,
+                    &format!("{pfx}.ffn_down_shexp.weight"),
+                    g.n_embd,
+                    g.n_ff_shared,
+                    stream,
+                    &mut nvfp4_stats,
+                )?;
+                (None, Some(m), b)
+            } else {
+                let (buf, b) = upload_q8_0_soa_tensor(&pack, &format!("{pfx}.ffn_down_shexp.weight"), stream)?;
+                (Some(buf), None, b)
+            };
             let (ffn_gate_inp_shexp, b5) = upload_tensor(&pack, &format!("{pfx}.ffn_gate_inp_shexp.weight"), stream)?;
             vram += b1 + b2 + b3 + b4 + b5;
 
@@ -910,6 +1130,9 @@ impl Qwen4Weights {
                 ffn_gate_shexp,
                 ffn_up_shexp,
                 ffn_down_shexp,
+                ffn_gate_shexp_nvfp4,
+                ffn_up_shexp_nvfp4,
+                ffn_down_shexp_nvfp4,
                 ffn_gate_inp_shexp,
                 experts_quant_type: espec.gu_type,
                 experts_blob,
@@ -1087,6 +1310,16 @@ impl Qwen4Weights {
             None
         };
 
+        if nvfp4_stats.matrices > 0 {
+            let q8_mib = nvfp4_stats.q8_bytes as f64 / (1024.0 * 1024.0);
+            let nv_mib = nvfp4_stats.nvfp4_bytes as f64 / (1024.0 * 1024.0);
+            let saved_mib = (nvfp4_stats.q8_bytes.saturating_sub(nvfp4_stats.nvfp4_bytes)) as f64
+                / (1024.0 * 1024.0);
+            eprintln!(
+                "[qwen4] NVFP4 dense total: {} matrices, Q8_0 {:.1} MiB -> NVFP4 {:.1} MiB (saved {:.1} MiB) in {:.1} ms",
+                nvfp4_stats.matrices, q8_mib, nv_mib, saved_mib, nvfp4_stats.convert_ms
+            );
+        }
         if ple_table_gpu.is_none() {
             pack.start_ple_ram_cache();
         }
@@ -1096,6 +1329,7 @@ impl Qwen4Weights {
             token_embd,
             output,
             output_q8_soa,
+            output_nvfp4,
             output_hc,
             layers,
             base_expert_ptrs,
