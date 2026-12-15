@@ -6,6 +6,7 @@ use barbatos_cuda_sys::{DeviceBuf, PinnedBuf};
 use crate::qwen4_dflash2::{QDF2_BLOCK, QDF2_MAX_DRAFTS};
 use crate::qwen4_weights::{Qwen4PleLayerWeights, Qwen4Weights};
 
+use super::rejection::DRAFT_DIST_TOPK;
 use super::sampling::{SampleTopKpParamsGpu, QWEN4_PENALTY_MAX_UNIQUE};
 use super::slot::QsaBatchSlotGpu;
 use super::{QWEN4_BATCH_SPEC_MAX_K, QWEN4_BATCH_SPEC_MAX_SNAPS};
@@ -97,6 +98,18 @@ pub(super) struct Qwen4Scratch {
     pub(super) packed_lanes_pinned: PinnedBuf,       // [16] BarbatosPackedLaneDesc (256 B)
     pub(super) packed_row_start_len_dev: DeviceBuf,  // [24] i32 (96 B)
     pub(super) packed_row_start_len_pinned: PinnedBuf, // [24] i32 (96 B)
+    // Speculative rejection verification staging (~10 KiB total, zero realloc)
+    pub(super) reject_draft_ids_dev: DeviceBuf,       // [row_cap] i32
+    pub(super) reject_draft_ids_pinned: PinnedBuf,    // [row_cap] i32
+    pub(super) reject_q_ids_dev: DeviceBuf,           // [row_cap, 16] i32
+    pub(super) reject_q_ids_pinned: PinnedBuf,        // [row_cap, 16] i32
+    pub(super) reject_q_probs_dev: DeviceBuf,         // [row_cap, 16] f32
+    pub(super) reject_q_probs_pinned: PinnedBuf,      // [row_cap, 16] f32
+    pub(super) reject_valid_drafts_dev: DeviceBuf,    // [cap] i32
+    pub(super) reject_valid_drafts_pinned: PinnedBuf, // [cap] i32
+    pub(super) reject_out_tokens_dev: DeviceBuf,      // [row_cap] i32
+    pub(super) reject_keep_lens_dev: DeviceBuf,       // [cap] i32
+    pub(super) reject_keep_lens_pinned: PinnedBuf,    // [cap] i32
     pub(super) batch_lanes: usize,
 }
 
@@ -208,6 +221,17 @@ impl Qwen4Scratch {
             packed_lanes_pinned: PinnedBuf::alloc(16 * 16)?,
             packed_row_start_len_dev: DeviceBuf::alloc(24 * 4)?,
             packed_row_start_len_pinned: PinnedBuf::alloc(24 * 4)?,
+            reject_draft_ids_dev: DeviceBuf::alloc(row_cap * 4)?,
+            reject_draft_ids_pinned: PinnedBuf::alloc(row_cap * 4)?,
+            reject_q_ids_dev: DeviceBuf::alloc(row_cap * DRAFT_DIST_TOPK * 4)?,
+            reject_q_ids_pinned: PinnedBuf::alloc(row_cap * DRAFT_DIST_TOPK * 4)?,
+            reject_q_probs_dev: DeviceBuf::alloc(row_cap * DRAFT_DIST_TOPK * 4)?,
+            reject_q_probs_pinned: PinnedBuf::alloc(row_cap * DRAFT_DIST_TOPK * 4)?,
+            reject_valid_drafts_dev: DeviceBuf::alloc(cap * 4)?,
+            reject_valid_drafts_pinned: PinnedBuf::alloc(cap * 4)?,
+            reject_out_tokens_dev: DeviceBuf::alloc(row_cap * 4)?,
+            reject_keep_lens_dev: DeviceBuf::alloc(cap * 4)?,
+            reject_keep_lens_pinned: PinnedBuf::alloc(cap * 4)?,
             batch_lanes: lanes,
         })
     }

@@ -1025,6 +1025,225 @@ __global__ void __launch_bounds__(512) qdf2_select_kernel(
     }
 }
 
+__device__ __forceinline__ double qdf2_u01_from_u64(uint64_t seed) {
+    uint64_t z = seed + 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z ^= (z >> 31);
+    return (double)(z >> 11) * (1.0 / 9007199254740992.0);
+}
+
+// ---- 11b. Sampled 16-warp rank-256 bilinear candidate selector for exact speculative rejection ----
+__global__ void __launch_bounds__(512) qdf2_select_sampled_kernel(
+    const int32_t* __restrict__ meta,
+    const int32_t* __restrict__ cand,
+    const float* __restrict__ tail_lse,
+    const float* __restrict__ g,
+    const uint16_t* __restrict__ pred,
+    const uint16_t* __restrict__ succ,
+    const BarbatosTopKpParams* __restrict__ sample_params,
+    int32_t n_drafts,
+    float cap,
+    int32_t* __restrict__ ids_out,
+    float* __restrict__ conf_out,
+    int32_t* __restrict__ draft_q_ids_out,
+    float* __restrict__ draft_q_probs_out
+) {
+    __shared__ __align__(16) float pg[kQdfRank];
+    __shared__ float sc_sh[kQdfTopK];
+    __shared__ int32_t id_sh[kQdfTopK];
+    __shared__ int32_t prev_s;
+
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int32_t* cand_b = cand + (int64_t)(b * n_drafts) * 2 * kQdfTopK;
+    const float* tail_b = tail_lse ? (tail_lse + (int64_t)(b * n_drafts) * 2) : nullptr;
+    const float* g_b = g + (int64_t)(b * n_drafts) * kQdfRank;
+    int32_t* ids_b = ids_out + (int64_t)(b * n_drafts);
+    float* conf_b = conf_out + (int64_t)(b * n_drafts);
+    int32_t* q_ids_b = draft_q_ids_out ? (draft_q_ids_out + (int64_t)(b * n_drafts) * kQdfTopK) : nullptr;
+    float* q_probs_b = draft_q_probs_out ? (draft_q_probs_out + (int64_t)(b * n_drafts) * kQdfTopK) : nullptr;
+    barbatos_pdl_wait();
+    const int32_t anchor = meta[b * 3];
+
+    const BarbatosTopKpParams* sp = sample_params
+        ? ((sample_params[0].per_row != 0) ? (sample_params + b) : sample_params)
+        : nullptr;
+    const float inv_temp = sp ? sp->inv_temp : 0.0f;
+    const float min_p = sp ? sp->min_p : 0.0f;
+    const float top_p = sp ? sp->top_p : 1.0f;
+    const int32_t top_k = sp ? sp->top_k : 0;
+    const uint64_t lane_seed = sp ? sp->seed : 0ULL;
+
+    for (int d = 0; d < n_drafts; ++d) {
+        const int32_t prev = (d == 0) ? anchor : prev_s;
+        if (tid < kQdfRank) {
+            pg[tid] = is_token_id(prev)
+                ? bf16f(__ldg(pred + (int64_t)prev * kQdfRank + tid)) * g_b[(int64_t)d * kQdfRank + tid]
+                : 0.0f;
+        }
+        __syncthreads();
+
+        const int32_t id = cand_b[d * 2 * kQdfTopK + warp];
+        float dot = 0.0f;
+        if (is_token_id(id)) {
+            const uint4 sv = __ldg(reinterpret_cast<const uint4*>(succ + (int64_t)id * kQdfRank) + lane);
+            const float4 p0 = reinterpret_cast<const float4*>(pg)[2 * lane];
+            const float4 p1 = reinterpret_cast<const float4*>(pg)[2 * lane + 1];
+            dot = fmaf(p0.x, bf16f((uint16_t)(sv.x & 0xffffu)), dot);
+            dot = fmaf(p0.y, bf16f((uint16_t)(sv.x >> 16)), dot);
+            dot = fmaf(p0.z, bf16f((uint16_t)(sv.y & 0xffffu)), dot);
+            dot = fmaf(p0.w, bf16f((uint16_t)(sv.y >> 16)), dot);
+            dot = fmaf(p1.x, bf16f((uint16_t)(sv.z & 0xffffu)), dot);
+            dot = fmaf(p1.y, bf16f((uint16_t)(sv.z >> 16)), dot);
+            dot = fmaf(p1.z, bf16f((uint16_t)(sv.w & 0xffffu)), dot);
+            dot = fmaf(p1.w, bf16f((uint16_t)(sv.w >> 16)), dot);
+            dot = warp_sum(dot);
+        }
+        if (lane == 0) {
+            sc_sh[warp] = __int_as_float(cand_b[d * 2 * kQdfTopK + kQdfTopK + warp]) + dot;
+            id_sh[warp] = id;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            float bv = lane < kQdfTopK ? sc_sh[lane] : -INFINITY;
+            int32_t bi = lane < kQdfTopK ? id_sh[lane] : 0x7fffffff;
+            const float my_sc = bv;
+            const bool my_real = is_token_id(bi);
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (better_cand(ov, oi, bv, bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            const float top = softcap_val(bv, cap);
+            float m_ref = top;
+            float tail_term = 0.0f;
+            if (tail_b) {
+                const float m_t = tail_b[2 * d];
+                const float l_t = tail_b[2 * d + 1];
+                if (isfinite(m_t) && l_t > 0.0f) {
+                    m_ref = fmaxf(top, m_t);
+                    tail_term = l_t * __expf(m_t - m_ref);
+                }
+            }
+            const float z16 = warp_sum(my_real ? __expf(softcap_val(my_sc, cap) - m_ref) : 0.0f);
+            const float conf = is_token_id(bi) ? (__expf(top - m_ref) / (z16 + tail_term)) : 0.0f;
+
+            if (inv_temp <= 0.0f) {
+                if (lane == 0) {
+                    ids_b[d] = bi;
+                    conf_b[d] = conf;
+                    prev_s = bi;
+                }
+                if (q_ids_b && q_probs_b && lane < kQdfTopK) {
+                    q_ids_b[d * kQdfTopK + lane] = (lane == 0 && is_token_id(bi)) ? bi : -1;
+                    q_probs_b[d * kQdfTopK + lane] = (lane == 0 && is_token_id(bi)) ? 1.0f : 0.0f;
+                }
+            } else if (lane == 0) {
+                int32_t ids16[kQdfTopK];
+                float log16[kQdfTopK];
+                int m = 0;
+                for (int w = 0; w < kQdfTopK; ++w) {
+                    const int32_t cid = id_sh[w];
+                    if (is_token_id(cid)) {
+                        ids16[m] = cid;
+                        log16[m] = softcap_val(sc_sh[w], cap);
+                        ++m;
+                    }
+                }
+                int32_t chosen_id = bi;
+                int32_t n_keep = 0;
+                float q_out[kQdfTopK];
+                if (m > 0) {
+                    // Insertion sort descending by (logit, -id).
+                    for (int i = 1; i < m; ++i) {
+                        const float kl = log16[i];
+                        const int32_t ki = ids16[i];
+                        int j = i - 1;
+                        while (j >= 0 && better_cand(kl, ki, log16[j], ids16[j])) {
+                            log16[j + 1] = log16[j];
+                            ids16[j + 1] = ids16[j];
+                            --j;
+                        }
+                        log16[j + 1] = kl;
+                        ids16[j + 1] = ki;
+                    }
+                    const float max_l = log16[0];
+                    const float min_p_thresh = (min_p >= 1.0f)
+                        ? max_l
+                        : ((min_p > 0.0f) ? (max_l + logf(min_p) / inv_temp) : -INFINITY);
+                    const int k_cap = (top_k > 0 && top_k < m) ? top_k : m;
+                    double w_arr[kQdfTopK];
+                    double w_sum = 0.0;
+                    int k_filt = 0;
+                    for (int j = 0; j < k_cap; ++j) {
+                        if (j > 0 && log16[j] < min_p_thresh) break;
+                        const double wj = (log16[j] > -1e30f)
+                            ? exp((double)(log16[j] - max_l) * (double)inv_temp)
+                            : 0.0;
+                        w_arr[j] = wj;
+                        w_sum += wj;
+                        k_filt = j + 1;
+                    }
+                    if (w_sum <= 0.0) {
+                        chosen_id = ids16[0];
+                        n_keep = 1;
+                        q_out[0] = 1.0f;
+                    } else {
+                        n_keep = k_filt;
+                        if (top_p > 0.0f && top_p < 1.0f) {
+                            const double inv_s = 1.0 / w_sum;
+                            double cum = 0.0;
+                            n_keep = 1;
+                            for (int j = 0; j < k_filt; ++j) {
+                                cum += w_arr[j] * inv_s;
+                                n_keep = j + 1;
+                                if (cum >= (double)top_p) break;
+                            }
+                        }
+                        double keep_sum = 0.0;
+                        for (int j = 0; j < n_keep; ++j) keep_sum += w_arr[j];
+                        const double inv_keep = (keep_sum > 0.0) ? (1.0 / keep_sum) : 0.0;
+                        for (int j = 0; j < n_keep; ++j) {
+                            q_out[j] = (float)(w_arr[j] * inv_keep);
+                        }
+                        const double u = qdf2_u01_from_u64(
+                            lane_seed ^ ((uint64_t)(d + 1) * 0x9e3779b97f4a7c15ULL));
+                        double acc = 0.0;
+                        int chosen_j = n_keep - 1;
+                        for (int j = 0; j < n_keep; ++j) {
+                            acc += (double)q_out[j];
+                            if (u < acc) {
+                                chosen_j = j;
+                                break;
+                            }
+                        }
+                        chosen_id = ids16[chosen_j];
+                    }
+                }
+                ids_b[d] = chosen_id;
+                conf_b[d] = conf;
+                prev_s = chosen_id;
+                if (q_ids_b && q_probs_b) {
+                    for (int j = 0; j < kQdfTopK; ++j) {
+                        q_ids_b[d * kQdfTopK + j] = (j < n_keep) ? ids16[j] : -1;
+                        q_probs_b[d * kQdfTopK + j] = (j < n_keep) ? q_out[j] : 0.0f;
+                    }
+                }
+            }
+        }
+        if (d + 1 < n_drafts) __syncthreads();
+    }
+    barbatos_pdl_launch_dependents();
+}
+
 }  // namespace
 
 namespace barbatos_df2 {
@@ -1459,6 +1678,36 @@ int32_t barbatos_qdf2_select_batch(
 ) {
     return barbatos_df2::launch_select(
         meta_dev, cand, tail_lse, g, pred, succ, batch, n_drafts, cap, ids_out, conf_out, stream);
+}
+
+int32_t barbatos_qdf2_select_sampled_batch(
+    const int32_t* meta_dev,
+    const int32_t* cand,
+    const float* tail_lse,
+    const float* g,
+    const uint16_t* pred,
+    const uint16_t* succ,
+    const void* sample_params_dev,
+    int32_t batch,
+    int32_t n_drafts,
+    float cap,
+    int32_t* ids_out,
+    float* conf_out,
+    int32_t* draft_q_ids_out,
+    float* draft_q_probs_out,
+    void* stream
+) {
+    if (batch <= 0 || n_drafts <= 0 || !meta_dev || !cand || !g || !pred || !succ || !ids_out || !conf_out) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    if ((draft_q_ids_out == nullptr) != (draft_q_probs_out == nullptr)) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    return (int32_t)barbatos_launch_pdl(
+        qdf2_select_sampled_kernel, dim3((unsigned)batch), dim3(512), 0, stream,
+        meta_dev, cand, tail_lse, g, pred, succ,
+        (const BarbatosTopKpParams*)sample_params_dev,
+        n_drafts, cap, ids_out, conf_out, draft_q_ids_out, draft_q_probs_out);
 }
 
 int32_t barbatos_qdf2_select(

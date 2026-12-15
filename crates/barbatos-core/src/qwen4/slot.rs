@@ -209,6 +209,7 @@ use crate::qwen4_dflash2::Qwen4Dflash2SlotState;
 use crate::qwen4_weights::Qwen4Weights;
 
 use super::graphs::Qwen4GraphConfigKey;
+use super::lookup_index::PromptLookupIndex;
 use super::sampling::QWEN4_PENALTY_WINDOW;
 use super::QWEN4_QSA_MAX_IDX_BLOCKS;
 
@@ -511,6 +512,8 @@ pub struct Qwen4SlotStateGpu {
     /// Rolling window of recent generated tokens in the active turn for GPU presence/frequency/repetition penalties.
     pub gen_penalty_ring: std::collections::VecDeque<u32>,
     pub gen_penalty_counts: std::collections::HashMap<u32, u16>,
+    /// Incremental O(1) 4-gram / 6-gram suffix index over full 262K prompt+output history.
+    pub prompt_lookup_index: PromptLookupIndex,
     /// True when this slot's cached conversation belongs to a `TurnPriority::Background` turn
     /// (preferred eviction victim over warm interactive chats).
     pub is_background: bool,
@@ -748,6 +751,7 @@ impl Qwen4SlotStateGpu {
             spec: Qwen4SpecSlotState::new(),
             gen_penalty_ring: std::collections::VecDeque::with_capacity(QWEN4_PENALTY_WINDOW),
             gen_penalty_counts: std::collections::HashMap::with_capacity(256),
+            prompt_lookup_index: PromptLookupIndex::new(),
             is_background: false,
             session_id: None,
             last_used_unix: 0,
@@ -782,6 +786,7 @@ impl Qwen4SlotStateGpu {
         self.prefix_tokens.clear();
         self.prefix_passes = 0;
         self.reset_gen_penalty_window();
+        self.prompt_lookup_index.clear();
         // Invalidate snapshot metadata whenever KV positions [0..) will be overwritten
         // (keep allocated DeviceBufs for zero-alloc reuse).
         if let Some(ref mut s) = self.prefix_snap {
@@ -969,6 +974,7 @@ impl Qwen4SlotStateGpu {
         self.prefix_tokens.clear();
         self.prefix_passes = 0;
         self.reset_gen_penalty_window();
+        self.prompt_lookup_index.clear();
         if let Some(ref mut s) = self.prefix_snap {
             s.pos = 0;
             s.tokens.clear();
@@ -1108,6 +1114,7 @@ impl Qwen4SlotStateGpu {
         self.prefix_tokens.clear();
         self.prefix_passes = 0;
         self.reset_gen_penalty_window();
+        self.prompt_lookup_index.clear();
         if let Some(ref mut cs) = self.conv_snap {
             cs.pos = 0;
             cs.tokens.clear();
@@ -1485,6 +1492,7 @@ impl Qwen4SlotStateGpu {
         self.prefix_tokens = restored_tokens;
         self.prefix_passes = restored_passes;
         self.last_loop_fp = restored_fp;
+        self.prompt_lookup_index.truncate(chosen_pos);
         self.spec.restore_snap(use_conv, chosen_pos, stream)?;
         Ok(Some(chosen_pos))
     }
