@@ -795,3 +795,569 @@ fn check_mapped_top16(stream: &CudaStream) {
     assert_eq!(h_cand[2], 42, "mapped top-3 must be 42");
     eprintln!("PARITY qwen4_dflash2 batched commit + mapped top16: BIT-EXACT PASS!");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn qwen4_dflash2_spec24_batch_parity_graph_and_invalid_shape() {
+    if device_count().unwrap_or(0) <= 0 {
+        return;
+    }
+    init_device(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+
+    const W: usize = 2048;
+    const BLK: usize = 8;
+    const HEADS: usize = 16;
+    const KV_HEADS: usize = 2;
+    const HDIM: usize = 128;
+    const KV_DIM: usize = KV_HEADS * HDIM;
+    const N_DRAFTS: usize = 1;
+    const CAP: usize = 64;
+    const WINDOW: usize = 32;
+    const EPS: f32 = 1e-6;
+    const ROPE_BASE: f32 = 1_000_000.0;
+
+    // Shared small weights (<= 1 MiB)
+    let emb_bf16: Vec<u16> = (0..32 * W)
+        .map(|i| f32_to_bf16((((i * 37 + 11) % 251) as f32 - 125.0) * 0.015))
+        .collect();
+    let norm_w_h: Vec<f32> = (0..W).map(|i| 0.8 + 0.0002 * (i as f32)).collect();
+    let base_h: Vec<f32> = (0..4 * W)
+        .map(|i| (((i * 17) % 31) as f32 - 15.0) * 0.01)
+        .collect();
+    let qn_h: Vec<f32> = (0..HDIM).map(|i| 0.9 + 0.002 * i as f32).collect();
+    let kn_h: Vec<f32> = (0..HDIM).map(|i| 1.1 - 0.002 * i as f32).collect();
+
+    let mut d_emb = DeviceBuf::alloc(emb_bf16.len() * 2).unwrap();
+    let mut d_mask = DeviceBuf::alloc(W * 4).unwrap();
+    let mut d_norm_w = DeviceBuf::alloc(W * 4).unwrap();
+    let mut d_base = DeviceBuf::alloc(base_h.len() * 4).unwrap();
+    let mut d_qn = DeviceBuf::alloc(HDIM * 4).unwrap();
+    let mut d_kn = DeviceBuf::alloc(HDIM * 4).unwrap();
+    d_emb.copy_from_host_async(u16_as_bytes(&emb_bf16), &stream).unwrap();
+    d_norm_w.copy_from_host_async(f32_as_bytes(&norm_w_h), &stream).unwrap();
+    d_base.copy_from_host_async(f32_as_bytes(&base_h), &stream).unwrap();
+    d_qn.copy_from_host_async(f32_as_bytes(&qn_h), &stream).unwrap();
+    d_kn.copy_from_host_async(f32_as_bytes(&kn_h), &stream).unwrap();
+    check(unsafe {
+        ffi::barbatos_qdf2_make_mask(
+            d_emb.as_ptr() as *const u16,
+            7,
+            d_mask.as_mut_ptr() as *mut f32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+
+    // 1. Invalid shape rejection across all 6 batched guards (batch = 0 and batch = 25).
+    let d_dummy = DeviceBuf::alloc(64).unwrap();
+    let mut d_dummy_out = DeviceBuf::alloc(64).unwrap();
+    for bad_batch in [0i32, 25i32] {
+        let e1 = unsafe {
+            ffi::barbatos_qdf2_block_inputs_norm_q8_batch(
+                d_emb.as_ptr() as *const u16,
+                d_dummy.as_ptr() as *const i32,
+                d_mask.as_ptr() as *const f32,
+                d_norm_w.as_ptr() as *const f32,
+                EPS,
+                bad_batch,
+                d_dummy_out.as_mut_ptr() as *mut f32,
+                d_dummy_out.as_mut_ptr() as *mut f32,
+                d_dummy_out.as_mut_ptr(),
+                stream.raw(),
+            )
+        };
+        assert_ne!(e1, 0, "block_inputs_norm_q8_batch must reject batch={bad_batch}");
+        let e2 = unsafe {
+            ffi::barbatos_qdf2_conv2_pre_q8_batch(
+                d_dummy.as_ptr() as *const f32,
+                d_dummy.as_ptr() as *const f32,
+                d_base.as_ptr() as *const f32,
+                bad_batch,
+                d_dummy_out.as_mut_ptr(),
+                stream.raw(),
+            )
+        };
+        assert_ne!(e2, 0, "conv2_pre_q8_batch must reject batch={bad_batch}");
+        let e3 = unsafe {
+            ffi::barbatos_qdf2_conv2_post_add_norm_q8_batch(
+                d_dummy.as_ptr() as *const f32,
+                d_dummy.as_ptr() as *const f32,
+                d_base.as_ptr() as *const f32,
+                d_dummy_out.as_mut_ptr() as *mut f32,
+                d_norm_w.as_ptr() as *const f32,
+                EPS,
+                bad_batch,
+                d_dummy_out.as_mut_ptr() as *mut f32,
+                d_dummy_out.as_mut_ptr(),
+                stream.raw(),
+            )
+        };
+        assert_ne!(e3, 0, "conv2_post_add_norm_q8_batch must reject batch={bad_batch}");
+        let e4 = unsafe {
+            ffi::barbatos_qdf2_block_qk_prep_batch(
+                d_dummy.as_ptr() as *const f32,
+                d_dummy.as_ptr() as *const f32,
+                d_dummy.as_ptr() as *const f32,
+                d_qn.as_ptr() as *const f32,
+                d_kn.as_ptr() as *const f32,
+                EPS,
+                ROPE_BASE,
+                d_dummy.as_ptr() as *const i32,
+                d_dummy_out.as_mut_ptr() as *mut f32,
+                d_dummy.as_ptr() as *const u64,
+                d_dummy.as_ptr() as *const u64,
+                bad_batch,
+                CAP as i32,
+                stream.raw(),
+            )
+        };
+        assert_ne!(e4, 0, "block_qk_prep_batch must reject batch={bad_batch}");
+        let e5 = unsafe {
+            ffi::barbatos_qdf2_block_attn_q8_batch(
+                d_dummy.as_ptr() as *const f32,
+                d_dummy.as_ptr() as *const u64,
+                d_dummy.as_ptr() as *const u64,
+                d_dummy.as_ptr() as *const i32,
+                bad_batch,
+                CAP as i32,
+                WINDOW as i32,
+                d_dummy_out.as_mut_ptr(),
+                stream.raw(),
+            )
+        };
+        assert_ne!(e5, 0, "block_attn_q8_batch must reject batch={bad_batch}");
+        let e6 = unsafe {
+            ffi::barbatos_qdf2_norm_draft_rows_batch(
+                d_dummy.as_ptr() as *const f32,
+                d_norm_w.as_ptr() as *const f32,
+                EPS,
+                bad_batch,
+                N_DRAFTS as i32,
+                d_dummy_out.as_mut_ptr() as *mut f32,
+                d_dummy_out.as_mut_ptr(),
+                stream.raw(),
+            )
+        };
+        assert_ne!(e6, 0, "norm_draft_rows_batch must reject batch={bad_batch}");
+    }
+
+    // 2. Hardware parity vs B=1 baseline + CUDA Graph replay parity for B = 17, 20, 24.
+    for batch in [17usize, 20, 24] {
+        let blk_rows = batch * BLK;
+        let ring_bytes = CAP * KV_DIM * 2;
+
+        // Per-lane meta: distinct anchors, pos0 values (including ring wrap > 64), and lo bounds.
+        let mut meta_h = vec![0i32; batch * 3];
+        for b in 0..batch {
+            meta_h[b * 3] = ((b * 3 + 1) % 32) as i32; // anchor id
+            meta_h[b * 3 + 1] = (12 + b * 3) as i32;   // pos0 (spans 12..81, crossing CAP=64)
+            meta_h[b * 3 + 2] = if b % 3 == 0 { (b * 2) as i32 } else { 0 }; // lo
+        }
+        let mut d_meta = DeviceBuf::alloc(meta_h.len() * 4).unwrap();
+        d_meta.copy_from_host_async(i32_as_bytes(&meta_h), &stream).unwrap();
+
+        let dyn_h: Vec<f32> = (0..blk_rows * 512)
+            .map(|i| (((i * 13 + 5) % 41) as f32 - 20.0) * 0.01)
+            .collect();
+        let q_h: Vec<f32> = (0..blk_rows * HEADS * HDIM)
+            .map(|i| (((i * 31 + 13) % 71) as f32 - 35.0) * 0.025)
+            .collect();
+        let kb_h: Vec<f32> = (0..blk_rows * KV_DIM)
+            .map(|i| (((i * 11 + 9) % 47) as f32 - 23.0) * 0.03)
+            .collect();
+        let vb_h: Vec<f32> = (0..blk_rows * KV_DIM)
+            .map(|i| (((i * 29 + 3) % 59) as f32 - 29.0) * 0.03)
+            .collect();
+
+        let mut d_dyn = DeviceBuf::alloc(dyn_h.len() * 4).unwrap();
+        let mut d_q = DeviceBuf::alloc(q_h.len() * 4).unwrap();
+        let mut d_kb = DeviceBuf::alloc(kb_h.len() * 4).unwrap();
+        let mut d_vb = DeviceBuf::alloc(vb_h.len() * 4).unwrap();
+        d_dyn.copy_from_host_async(f32_as_bytes(&dyn_h), &stream).unwrap();
+        d_q.copy_from_host_async(f32_as_bytes(&q_h), &stream).unwrap();
+        d_kb.copy_from_host_async(f32_as_bytes(&kb_h), &stream).unwrap();
+        d_vb.copy_from_host_async(f32_as_bytes(&vb_h), &stream).unwrap();
+
+        // Populate identical initial KV rings for batched and B=1 reference lanes.
+        let mut batch_k_rings = Vec::with_capacity(batch);
+        let mut batch_v_rings = Vec::with_capacity(batch);
+        let mut ref_k_rings = Vec::with_capacity(batch);
+        let mut ref_v_rings = Vec::with_capacity(batch);
+        let mut init_k_bytes = Vec::with_capacity(batch);
+        let mut init_v_bytes = Vec::with_capacity(batch);
+        for b in 0..batch {
+            let k_seed: Vec<u16> = (0..CAP * KV_DIM)
+                .map(|i| {
+                    // Valid finite FP16 values in [-0.5, 0.5]
+                    let s = ((i * 19 + b * 37) % 101) as i32 - 50;
+                    let sign = if s < 0 { 0x8000u16 } else { 0u16 };
+                    let mag = (s.unsigned_abs() as u16).min(50);
+                    if mag == 0 { 0 } else { sign | (12u16 << 10) | (mag * 16) }
+                })
+                .collect();
+            let v_seed: Vec<u16> = (0..CAP * KV_DIM)
+                .map(|i| {
+                    let s = ((i * 23 + b * 41) % 97) as i32 - 48;
+                    let sign = if s < 0 { 0x8000u16 } else { 0u16 };
+                    let mag = (s.unsigned_abs() as u16).min(48);
+                    if mag == 0 { 0 } else { sign | (12u16 << 10) | (mag * 16) }
+                })
+                .collect();
+            let kb_b = u16_as_bytes(&k_seed).to_vec();
+            let vb_b = u16_as_bytes(&v_seed).to_vec();
+            let mut bk = DeviceBuf::alloc(ring_bytes).unwrap();
+            let mut bv = DeviceBuf::alloc(ring_bytes).unwrap();
+            let mut rk = DeviceBuf::alloc(ring_bytes).unwrap();
+            let mut rv = DeviceBuf::alloc(ring_bytes).unwrap();
+            bk.copy_from_host_async(&kb_b, &stream).unwrap();
+            bv.copy_from_host_async(&vb_b, &stream).unwrap();
+            rk.copy_from_host_async(&kb_b, &stream).unwrap();
+            rv.copy_from_host_async(&vb_b, &stream).unwrap();
+            batch_k_rings.push(bk);
+            batch_v_rings.push(bv);
+            ref_k_rings.push(rk);
+            ref_v_rings.push(rv);
+            init_k_bytes.push(kb_b);
+            init_v_bytes.push(vb_b);
+        }
+        let kr_ptrs_h: Vec<u64> = batch_k_rings.iter().map(|b| b.as_ptr() as u64).collect();
+        let vr_ptrs_h: Vec<u64> = batch_v_rings.iter().map(|b| b.as_ptr() as u64).collect();
+        let mut d_kr_ptrs = DeviceBuf::alloc(batch * 8).unwrap();
+        let mut d_vr_ptrs = DeviceBuf::alloc(batch * 8).unwrap();
+        d_kr_ptrs
+            .copy_from_host_async(
+                unsafe { std::slice::from_raw_parts(kr_ptrs_h.as_ptr() as *const u8, batch * 8) },
+                &stream,
+            )
+            .unwrap();
+        d_vr_ptrs
+            .copy_from_host_async(
+                unsafe { std::slice::from_raw_parts(vr_ptrs_h.as_ptr() as *const u8, batch * 8) },
+                &stream,
+            )
+            .unwrap();
+
+        let mut d_x = DeviceBuf::alloc(blk_rows * W * 4).unwrap();
+        let mut d_xn = DeviceBuf::alloc(blk_rows * W * 4).unwrap();
+        let mut d_act_q8 = DeviceBuf::alloc(blk_rows * 64 * 48).unwrap();
+        let mut d_q_rot = DeviceBuf::alloc(q_h.len() * 4).unwrap();
+        let mut d_attn_q8 = DeviceBuf::alloc(blk_rows * HEADS * 4 * 48).unwrap();
+        let mut d_hd = DeviceBuf::alloc(batch * N_DRAFTS * W * 4).unwrap();
+        let mut d_hd_q8 = DeviceBuf::alloc(batch * N_DRAFTS * 64 * 48).unwrap();
+
+        let launch_batched = |st_raw: *mut std::ffi::c_void,
+                              dx: *mut f32,
+                              dxn: *mut f32,
+                              dact: *mut std::ffi::c_void,
+                              dqrot: *mut f32,
+                              dattn: *mut std::ffi::c_void,
+                              dhd: *mut f32,
+                              dhdq8: *mut std::ffi::c_void| {
+            check(unsafe {
+                ffi::barbatos_qdf2_block_inputs_norm_q8_batch(
+                    d_emb.as_ptr() as *const u16,
+                    d_meta.as_ptr() as *const i32,
+                    d_mask.as_ptr() as *const f32,
+                    d_norm_w.as_ptr() as *const f32,
+                    EPS,
+                    batch as i32,
+                    dx,
+                    dxn,
+                    dact,
+                    st_raw,
+                )
+            })
+            .unwrap();
+            check(unsafe {
+                ffi::barbatos_qdf2_conv2_pre_q8_batch(
+                    dxn as *const f32,
+                    d_dyn.as_ptr() as *const f32,
+                    d_base.as_ptr() as *const f32,
+                    batch as i32,
+                    dact,
+                    st_raw,
+                )
+            })
+            .unwrap();
+            check(unsafe {
+                ffi::barbatos_qdf2_conv2_post_add_norm_q8_batch(
+                    dxn as *const f32,
+                    d_dyn.as_ptr() as *const f32,
+                    d_base.as_ptr() as *const f32,
+                    dx,
+                    d_norm_w.as_ptr() as *const f32,
+                    EPS,
+                    batch as i32,
+                    dxn,
+                    dact,
+                    st_raw,
+                )
+            })
+            .unwrap();
+            check(unsafe {
+                ffi::barbatos_qdf2_block_qk_prep_batch(
+                    d_q.as_ptr() as *const f32,
+                    d_kb.as_ptr() as *const f32,
+                    d_vb.as_ptr() as *const f32,
+                    d_qn.as_ptr() as *const f32,
+                    d_kn.as_ptr() as *const f32,
+                    EPS,
+                    ROPE_BASE,
+                    d_meta.as_ptr() as *const i32,
+                    dqrot,
+                    d_kr_ptrs.as_ptr() as *const u64,
+                    d_vr_ptrs.as_ptr() as *const u64,
+                    batch as i32,
+                    CAP as i32,
+                    st_raw,
+                )
+            })
+            .unwrap();
+            check(unsafe {
+                ffi::barbatos_qdf2_block_attn_q8_batch(
+                    dqrot as *const f32,
+                    d_kr_ptrs.as_ptr() as *const u64,
+                    d_vr_ptrs.as_ptr() as *const u64,
+                    d_meta.as_ptr() as *const i32,
+                    batch as i32,
+                    CAP as i32,
+                    WINDOW as i32,
+                    dattn,
+                    st_raw,
+                )
+            })
+            .unwrap();
+            check(unsafe {
+                ffi::barbatos_qdf2_norm_draft_rows_batch(
+                    dx as *const f32,
+                    d_norm_w.as_ptr() as *const f32,
+                    EPS,
+                    batch as i32,
+                    N_DRAFTS as i32,
+                    dhd,
+                    dhdq8,
+                    st_raw,
+                )
+            })
+            .unwrap();
+        };
+
+        // Run eager batched pass
+        launch_batched(
+            stream.raw(),
+            d_x.as_mut_ptr() as *mut f32,
+            d_xn.as_mut_ptr() as *mut f32,
+            d_act_q8.as_mut_ptr(),
+            d_q_rot.as_mut_ptr() as *mut f32,
+            d_attn_q8.as_mut_ptr(),
+            d_hd.as_mut_ptr() as *mut f32,
+            d_hd_q8.as_mut_ptr(),
+        );
+        let mut h_eager_hd_b = vec![0u8; batch * N_DRAFTS * W * 4];
+        let mut h_eager_qrot_b = vec![0u8; q_h.len() * 4];
+        let mut h_eager_attn_q8 = vec![0u8; blk_rows * HEADS * 4 * 48];
+        d_hd.copy_to_host_async(&mut h_eager_hd_b, &stream).unwrap();
+        d_q_rot.copy_to_host_async(&mut h_eager_qrot_b, &stream).unwrap();
+        d_attn_q8.copy_to_host_async(&mut h_eager_attn_q8, &stream).unwrap();
+        stream.sync().unwrap();
+
+        // Run B=1 reference pass for every lane and check parity!
+        let mut d_rx = DeviceBuf::alloc(BLK * W * 4).unwrap();
+        let mut d_rxn = DeviceBuf::alloc(BLK * W * 4).unwrap();
+        let mut d_ract_q8 = DeviceBuf::alloc(BLK * 64 * 48).unwrap();
+        let mut d_rq_rot = DeviceBuf::alloc(BLK * HEADS * HDIM * 4).unwrap();
+        let mut d_rattn_q8 = DeviceBuf::alloc(BLK * HEADS * 4 * 48).unwrap();
+        let mut d_rhd = DeviceBuf::alloc(N_DRAFTS * W * 4).unwrap();
+        let mut d_rhd_q8 = DeviceBuf::alloc(N_DRAFTS * 64 * 48).unwrap();
+
+        let h_eager_hd = bytes_as_f32(&h_eager_hd_b);
+        let h_eager_qrot = bytes_as_f32(&h_eager_qrot_b);
+        let mut max_hd_err = 0.0f32;
+        let mut max_qrot_err = 0.0f32;
+        let mut max_attn_err = 0.0f32;
+
+        for b in 0..batch {
+            let meta_ptr = unsafe { (d_meta.as_ptr() as *const i32).add(b * 3) };
+            let dyn_ptr = unsafe { (d_dyn.as_ptr() as *const f32).add(b * BLK * 512) };
+            let q_ptr = unsafe { (d_q.as_ptr() as *const f32).add(b * BLK * HEADS * HDIM) };
+            let kb_ptr = unsafe { (d_kb.as_ptr() as *const f32).add(b * BLK * KV_DIM) };
+            let vb_ptr = unsafe { (d_vb.as_ptr() as *const f32).add(b * BLK * KV_DIM) };
+
+            check(unsafe {
+                ffi::barbatos_qdf2_block_inputs_norm_q8(
+                    d_emb.as_ptr() as *const u16,
+                    meta_ptr,
+                    d_mask.as_ptr() as *const f32,
+                    d_norm_w.as_ptr() as *const f32,
+                    EPS,
+                    d_rx.as_mut_ptr() as *mut f32,
+                    d_rxn.as_mut_ptr() as *mut f32,
+                    d_ract_q8.as_mut_ptr(),
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+            check(unsafe {
+                ffi::barbatos_qdf2_conv2_pre_q8(
+                    d_rxn.as_ptr() as *const f32,
+                    dyn_ptr,
+                    d_base.as_ptr() as *const f32,
+                    d_ract_q8.as_mut_ptr(),
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+            check(unsafe {
+                ffi::barbatos_qdf2_conv2_post_add_norm_q8(
+                    d_rxn.as_ptr() as *const f32,
+                    dyn_ptr,
+                    d_base.as_ptr() as *const f32,
+                    d_rx.as_mut_ptr() as *mut f32,
+                    d_norm_w.as_ptr() as *const f32,
+                    EPS,
+                    d_rxn.as_mut_ptr() as *mut f32,
+                    d_ract_q8.as_mut_ptr(),
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+            check(unsafe {
+                ffi::barbatos_qdf2_block_qk_prep(
+                    q_ptr,
+                    kb_ptr,
+                    vb_ptr,
+                    d_qn.as_ptr() as *const f32,
+                    d_kn.as_ptr() as *const f32,
+                    EPS,
+                    ROPE_BASE,
+                    meta_ptr,
+                    d_rq_rot.as_mut_ptr() as *mut f32,
+                    ref_k_rings[b].as_mut_ptr() as *mut u16,
+                    ref_v_rings[b].as_mut_ptr() as *mut u16,
+                    CAP as i32,
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+            check(unsafe {
+                ffi::barbatos_qdf2_block_attn_q8(
+                    d_rq_rot.as_ptr() as *const f32,
+                    ref_k_rings[b].as_ptr() as *const u16,
+                    ref_v_rings[b].as_ptr() as *const u16,
+                    meta_ptr,
+                    CAP as i32,
+                    WINDOW as i32,
+                    d_rattn_q8.as_mut_ptr(),
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+            check(unsafe {
+                ffi::barbatos_qdf2_norm_draft_rows(
+                    d_rx.as_ptr() as *const f32,
+                    d_norm_w.as_ptr() as *const f32,
+                    EPS,
+                    N_DRAFTS as i32,
+                    d_rhd.as_mut_ptr() as *mut f32,
+                    d_rhd_q8.as_mut_ptr(),
+                    stream.raw(),
+                )
+            })
+            .unwrap();
+
+            let mut h_rhd_b = vec![0u8; N_DRAFTS * W * 4];
+            let mut h_rqrot_b = vec![0u8; BLK * HEADS * HDIM * 4];
+            let mut h_rattn_q8 = vec![0u8; BLK * HEADS * 4 * 48];
+            let mut h_bk = vec![0u8; ring_bytes];
+            let mut h_rk = vec![0u8; ring_bytes];
+            let mut h_bv = vec![0u8; ring_bytes];
+            let mut h_rv = vec![0u8; ring_bytes];
+            d_rhd.copy_to_host_async(&mut h_rhd_b, &stream).unwrap();
+            d_rq_rot.copy_to_host_async(&mut h_rqrot_b, &stream).unwrap();
+            d_rattn_q8.copy_to_host_async(&mut h_rattn_q8, &stream).unwrap();
+            batch_k_rings[b].copy_to_host_async(&mut h_bk, &stream).unwrap();
+            ref_k_rings[b].copy_to_host_async(&mut h_rk, &stream).unwrap();
+            batch_v_rings[b].copy_to_host_async(&mut h_bv, &stream).unwrap();
+            ref_v_rings[b].copy_to_host_async(&mut h_rv, &stream).unwrap();
+            stream.sync().unwrap();
+
+            assert_eq!(h_bk, h_rk, "k_ring mismatch at B={batch} lane={b}");
+            assert_eq!(h_bv, h_rv, "v_ring mismatch at B={batch} lane={b}");
+
+            let h_rhd = bytes_as_f32(&h_rhd_b);
+            for c in 0..(N_DRAFTS * W) {
+                max_hd_err = max_hd_err.max((h_eager_hd[b * N_DRAFTS * W + c] - h_rhd[c]).abs());
+            }
+            let h_rqrot = bytes_as_f32(&h_rqrot_b);
+            let q_base = b * BLK * HEADS * HDIM;
+            for c in 0..(BLK * HEADS * HDIM) {
+                max_qrot_err = max_qrot_err.max((h_eager_qrot[q_base + c] - h_rqrot[c]).abs());
+            }
+            // Dequantize Q8_1 attention outputs (split_k=1 at B>16 vs split_k=16 at B=1).
+            let attn_lane_bytes = BLK * HEADS * 4 * 48;
+            let b_slice = &h_eager_attn_q8[b * attn_lane_bytes..(b + 1) * attn_lane_bytes];
+            for blk_i in 0..(BLK * HEADS * 4) {
+                let off = blk_i * 48;
+                let sb = f32::from_le_bytes(b_slice[off + 32..off + 36].try_into().unwrap());
+                let sr = f32::from_le_bytes(h_rattn_q8[off + 32..off + 36].try_into().unwrap());
+                for j in 0..32 {
+                    let vb = b_slice[off + j] as i8 as f32 * sb;
+                    let vr = h_rattn_q8[off + j] as i8 as f32 * sr;
+                    max_attn_err = max_attn_err.max((vb - vr).abs());
+                }
+            }
+        }
+        assert!(max_hd_err < 1e-6, "SPEC24 B={batch} hd err={max_hd_err}");
+        assert!(max_qrot_err < 1e-6, "SPEC24 B={batch} q_rot err={max_qrot_err}");
+        assert!(max_attn_err < 0.01, "SPEC24 B={batch} block_attn_q8 err={max_attn_err}");
+
+        // 3. CUDA Graph capture + replay parity (bit-exact vs eager!).
+        for b in 0..batch {
+            batch_k_rings[b].copy_from_host_async(&init_k_bytes[b], &stream).unwrap();
+            batch_v_rings[b].copy_from_host_async(&init_v_bytes[b], &stream).unwrap();
+        }
+        d_x.zero_async(&stream).unwrap();
+        d_xn.zero_async(&stream).unwrap();
+        d_q_rot.zero_async(&stream).unwrap();
+        d_attn_q8.zero_async(&stream).unwrap();
+        d_hd.zero_async(&stream).unwrap();
+        stream.sync().unwrap();
+
+        CudaGraphExec::begin_capture(&stream).unwrap();
+        launch_batched(
+            stream.raw(),
+            d_x.as_mut_ptr() as *mut f32,
+            d_xn.as_mut_ptr() as *mut f32,
+            d_act_q8.as_mut_ptr(),
+            d_q_rot.as_mut_ptr() as *mut f32,
+            d_attn_q8.as_mut_ptr(),
+            d_hd.as_mut_ptr() as *mut f32,
+            d_hd_q8.as_mut_ptr(),
+        );
+        let graph = CudaGraphExec::end_capture(&stream).unwrap();
+        graph.launch(&stream).unwrap();
+
+        let mut h_graph_hd_b = vec![0u8; batch * N_DRAFTS * W * 4];
+        let mut h_graph_qrot_b = vec![0u8; q_h.len() * 4];
+        let mut h_graph_attn_q8 = vec![0u8; blk_rows * HEADS * 4 * 48];
+        d_hd.copy_to_host_async(&mut h_graph_hd_b, &stream).unwrap();
+        d_q_rot.copy_to_host_async(&mut h_graph_qrot_b, &stream).unwrap();
+        d_attn_q8.copy_to_host_async(&mut h_graph_attn_q8, &stream).unwrap();
+        stream.sync().unwrap();
+
+        assert_eq!(h_graph_hd_b, h_eager_hd_b, "Graph replay hd mismatch at B={batch}");
+        assert_eq!(h_graph_qrot_b, h_eager_qrot_b, "Graph replay q_rot mismatch at B={batch}");
+        for (i, (x, y)) in h_graph_attn_q8
+            .chunks_exact(48)
+            .zip(h_eager_attn_q8.chunks_exact(48))
+            .enumerate()
+        {
+            assert_eq!(&x[..36], &y[..36], "Graph replay attn_q8 block {i} mismatch at B={batch}");
+        }
+
+        eprintln!(
+            "PARITY SPEC24 B={batch} (split_k=1): hd_err={max_hd_err:.7} qrot_err={max_qrot_err:.7} attn_err={max_attn_err:.6} + CUDA Graph BIT-EXACT PASS!"
+        );
+    }
+}

@@ -300,6 +300,16 @@ pub(super) enum Qwen4SlotTarget<'a, 'b> {
         prefill_rows: usize,
         decode_slots: &'a mut [&'b mut Qwen4SlotStateGpu],
     },
+    /// Piggyback mixed prefill + batched DFlash2 speculative verify in ONE shared 40-layer forward pass:
+    /// rows `[0..prefill_rows]` advance `prefill`, while rows `[prefill_rows..prefill_rows + B*k_steps]`
+    /// run batched speculative verify on `decode_slots` (capturing GDN/PLE snapshots & DFlash2 taps and
+    /// computing verify logits/sampling ONLY for the `B*k_steps` decode rows).
+    MixedSpec {
+        prefill: &'a mut Qwen4SlotStateGpu,
+        prefill_rows: usize,
+        decode_slots: &'a mut [&'b mut Qwen4SlotStateGpu],
+        k_steps: usize,
+    },
 }
 
 /// Runtime loop schedule override for Qwen4-35B-A3B (defaults to Gen-5 adaptive HC exit `[16,24) x 2, alpha=0.35`).

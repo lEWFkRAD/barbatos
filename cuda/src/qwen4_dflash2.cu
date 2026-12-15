@@ -24,13 +24,14 @@ constexpr int kQdfTopK = kTopK;
 constexpr int kQdfTopChunk = kTopChunk;
 constexpr int kQdfBlocksPerRow = kQdfWidth / 32;          // 64
 constexpr int kQdfAttnWarps = 16;
-constexpr int kQdfMaxBatch = 16;
-// Preserve the reduction order through B=12, extend two splits to B=16.
+constexpr int kQdfMaxBatch = 24;
+// Preserve the reduction order through B=16; for B=17..24 use 1 split
+// (0 extra static VRAM; 8*B = 136..192 CTAs already fills Blackwell's 188 SMs).
 // This is the neural sub-batch, not necessarily the full verifier width.
 constexpr int qdf_splits(int b) {
-    return b == 1 ? 16 : (b <= 2 ? 8 : (b <= 4 ? 4 : 2));
+    return b == 1 ? 16 : (b <= 2 ? 8 : (b <= 4 ? 4 : (b <= 16 ? 2 : 1)));
 }
-constexpr int kQdfMaxSplitSlots = 2 * kQdfMaxBatch;
+constexpr int kQdfMaxSplitSlots = 32;
 static_assert([] {
     for (int b = 1; b <= kQdfMaxBatch; ++b) {
         if (b * qdf_splits(b) > kQdfMaxSplitSlots) return false;

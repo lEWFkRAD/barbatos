@@ -3078,8 +3078,9 @@ mod tests {
         stats.record_lane(8, 2);
         stats.record_lane(12, 2);
         stats.record_lane(16, 1);
+        stats.record_lane(24, 2);
         let v = stats.to_json_value();
-        for key in ["b1", "b2_6", "b7_8", "b9_12", "b13_16"] {
+        for key in ["b1", "b2_6", "b7_8", "b9_12", "b13_16", "b17_24"] {
             assert!(v.get(key).is_some(), "missing bucket {key}");
             assert!(v[key].get("steps").and_then(|x| x.as_u64()).is_some());
             assert!(v[key].get("accepted").and_then(|x| x.as_u64()).is_some());
@@ -3090,5 +3091,6 @@ mod tests {
         assert_eq!(v["b7_8"], json!({"steps": 1, "accepted": 2, "mean_accept_len": 2.0}));
         assert_eq!(v["b9_12"], json!({"steps": 1, "accepted": 2, "mean_accept_len": 2.0}));
         assert_eq!(v["b13_16"], json!({"steps": 1, "accepted": 1, "mean_accept_len": 1.0}));
+        assert_eq!(v["b17_24"], json!({"steps": 1, "accepted": 2, "mean_accept_len": 2.0}));
     }
 }

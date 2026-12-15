@@ -30,11 +30,11 @@ pub const QDF2_WIDTH: usize = 2048;
 pub const QDF2_TAPS: usize = 5;
 pub const QDF2_BLOCK: usize = 8;
 pub const QDF2_MAX_DRAFTS: usize = 7;
-/// Default lane count. The experimental CUDA path supports 16 with both flags.
+/// Default lane count. Opt-in CUDA paths support 16 (`SPEC16`) and 24 (`SPEC24`).
 pub const QDF2_MAX_BATCH: usize = crate::qwen4::QWEN4_BATCH_SPEC_MAX_B;
 
 pub(crate) fn draft_fits_one_launch(b: usize, drafts: usize, max_b: usize) -> bool {
-    let cap = max_b.min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_B_EXTENDED);
+    let cap = max_b.min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_B_SPEC24);
     (1..=cap).contains(&b)
         && (1..=QDF2_MAX_DRAFTS).contains(&drafts)
         && b * drafts <= QDF2_MAX_BATCH_DRAFTS
@@ -65,7 +65,7 @@ mod wide_spec_tests {
             for rows in [8, 24, 32, 64, 128, 256, 409, 512, 1024, 2048] {
                 let max_commit = fused_commit_limit(rows, layers);
                 assert!(max_commit <= rows && max_commit <= QDF2_MAX_COMMIT_ROWS);
-                for b in 1..=crate::qwen4::QWEN4_BATCH_SPEC_MAX_B_EXTENDED {
+                for b in 1..=crate::qwen4::QWEN4_BATCH_SPEC_MAX_B_SPEC24 {
                     let space = kv_workspace_rows(rows, layers, b * QDF2_BLOCK);
                     assert!(space >= max_commit * layers);
                     assert!(space >= rows && space >= b * QDF2_BLOCK);
@@ -1280,7 +1280,7 @@ impl Qwen4Dflash2BucketStat {
 }
 
 /// Additive per-batch-size DFlash2 acceptance telemetry buckets matching Blackwell's
-/// adaptive draft-cap tiers (`B=1`, `B=2..=6`, `B=7..=8`, `B=9..=12`, `B=13..=16`).
+/// adaptive draft-cap tiers (`B=1`, `B=2..=6`, `B=7..=8`, `B=9..=12`, `B=13..=16`, `B=17..=24`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Qwen4Dflash2BatchStats {
     pub b1: Qwen4Dflash2BucketStat,
@@ -1288,6 +1288,7 @@ pub struct Qwen4Dflash2BatchStats {
     pub b7_8: Qwen4Dflash2BucketStat,
     pub b9_12: Qwen4Dflash2BucketStat,
     pub b13_16: Qwen4Dflash2BucketStat,
+    pub b17_24: Qwen4Dflash2BucketStat,
 }
 
 impl Qwen4Dflash2BatchStats {
@@ -1300,7 +1301,8 @@ impl Qwen4Dflash2BatchStats {
             2..=6 => self.b2_6.record(accepted_tokens),
             7..=8 => self.b7_8.record(accepted_tokens),
             9..=12 => self.b9_12.record(accepted_tokens),
-            _ => self.b13_16.record(accepted_tokens),
+            13..=16 => self.b13_16.record(accepted_tokens),
+            _ => self.b17_24.record(accepted_tokens),
         }
     }
 
@@ -1311,11 +1313,12 @@ impl Qwen4Dflash2BatchStats {
             "b7_8": self.b7_8.to_json_value(),
             "b9_12": self.b9_12.to_json_value(),
             "b13_16": self.b13_16.to_json_value(),
+            "b17_24": self.b17_24.to_json_value(),
         })
     }
 }
 
-const QDF2_MAX_BATCH_DRAFT_GRAPH_CACHE: usize = 24;
+const QDF2_MAX_BATCH_DRAFT_GRAPH_CACHE: usize = 32;
 
 impl Qwen4Dflash2Runtime {
     /// Record one lane's verified DFlash2 block into both global and per-`B`-bucket counters.
@@ -2984,12 +2987,16 @@ mod batch_stats_tests {
         // B=13..=16
         s.record_lane(13, 2);
         s.record_lane(16, 2);
+        // B=17..=24
+        s.record_lane(17, 2);
+        s.record_lane(24, 1);
 
         assert_eq!(s.b1, Qwen4Dflash2BucketStat { steps: 2, accepted: 9 });
         assert_eq!(s.b2_6, Qwen4Dflash2BucketStat { steps: 2, accepted: 7 });
         assert_eq!(s.b7_8, Qwen4Dflash2BucketStat { steps: 2, accepted: 5 });
         assert_eq!(s.b9_12, Qwen4Dflash2BucketStat { steps: 2, accepted: 3 });
         assert_eq!(s.b13_16, Qwen4Dflash2BucketStat { steps: 2, accepted: 4 });
+        assert_eq!(s.b17_24, Qwen4Dflash2BucketStat { steps: 2, accepted: 3 });
 
         let j = s.to_json_value();
         assert_eq!(j["b1"]["steps"], 2);
@@ -2999,9 +3006,12 @@ mod batch_stats_tests {
         assert_eq!(j["b7_8"]["mean_accept_len"], 2.5);
         assert_eq!(j["b9_12"]["mean_accept_len"], 1.5);
         assert_eq!(j["b13_16"]["mean_accept_len"], 2.0);
+        assert_eq!(j["b17_24"]["steps"], 2);
+        assert_eq!(j["b17_24"]["accepted"], 3);
+        assert_eq!(j["b17_24"]["mean_accept_len"], 1.5);
 
         let empty = Qwen4Dflash2BatchStats::default().to_json_value();
-        for key in ["b1", "b2_6", "b7_8", "b9_12", "b13_16"] {
+        for key in ["b1", "b2_6", "b7_8", "b9_12", "b13_16", "b17_24"] {
             assert_eq!(empty[key]["steps"], 0);
             assert_eq!(empty[key]["accepted"], 0);
             assert_eq!(empty[key]["mean_accept_len"], 0.0);

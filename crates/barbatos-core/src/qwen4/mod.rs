@@ -69,42 +69,74 @@ pub const QWEN4_BATCH_SPEC_MAX_B: usize = 6;
 pub const QWEN4_BATCH_SPEC_MAX_B_WIDE: usize = 12;
 /// Additional opt-in: 13..=16 only, one draft and one anchor per lane.
 pub const QWEN4_BATCH_SPEC_MAX_B_EXTENDED: usize = 16;
+/// Opt-in 24-lane batched verification (`BARBATOS_QWEN4_SPEC24=1`, requires `WIDE_SPEC_BATCH=1` + `SPEC16=1`):
+/// B=17..=24 at K=2 (48 verify rows, routed to verified MOD-428 64-row CUDA kernels).
+pub const QWEN4_BATCH_SPEC_MAX_B_SPEC24: usize = 24;
 pub const QWEN4_BATCH_SPEC_MAX_K: usize = 4;
 pub const QWEN4_BATCH_SPEC_MAX_ROWS: usize = 24;
 const EXTENDED_VERIFY_ROWS: usize = 2 * QWEN4_BATCH_SPEC_MAX_B_EXTENDED;
+const SPEC24_VERIFY_ROWS: usize = 2 * QWEN4_BATCH_SPEC_MAX_B_SPEC24;
 // Recurrent snapshots store intermediate positions only, not the final state.
 pub(super) const QWEN4_BATCH_SPEC_MAX_SNAPS: usize =
     QWEN4_BATCH_SPEC_MAX_B * (QWEN4_BATCH_SPEC_MAX_K - 1);
 const _: () = assert!(QWEN4_BATCH_SPEC_MAX_B_WIDE * 2 <= QWEN4_BATCH_SPEC_MAX_ROWS);
 const _: () = assert!(QWEN4_BATCH_SPEC_MAX_B_EXTENDED <= QWEN4_BATCH_SPEC_MAX_SNAPS);
 const _: () = assert!(QWEN4_BATCH_SPEC_MAX_B_EXTENDED <= QWEN4_MAX_BATCH_DECODE);
-const _: () = assert!(EXTENDED_VERIFY_ROWS <= 32); // CUDA QSA multi-row dispatch limit
+const _: () = assert!(QWEN4_BATCH_SPEC_MAX_B_SPEC24 <= QWEN4_MAX_BATCH_DECODE);
+const _: () = assert!(SPEC24_VERIFY_ROWS <= QWEN4_MAX_BATCH_DECODE_64);
 
 pub fn qwen4_batch_spec_max_b_for(wide: bool) -> usize {
     if wide { QWEN4_BATCH_SPEC_MAX_B_WIDE } else { QWEN4_BATCH_SPEC_MAX_B }
 }
 
-fn spec_lane_cap(wide: bool, extended: bool) -> usize {
-    if wide && extended {
+fn spec_lane_cap(wide: bool, extended: bool, spec24: bool) -> usize {
+    if wide && extended && spec24 {
+        QWEN4_BATCH_SPEC_MAX_B_SPEC24
+    } else if wide && extended {
         QWEN4_BATCH_SPEC_MAX_B_EXTENDED
     } else {
         qwen4_batch_spec_max_b_for(wide)
     }
 }
 
-/// Latch both flags together before allocating scratch. A numeric cap alone
-/// must never open an unallocated shape, nor can SPEC16 enable wide mode.
+/// Latch flags together before allocating scratch. A numeric cap alone must never open
+/// an unallocated shape, nor can SPEC16/SPEC24 enable lower opt-in tiers.
 pub fn qwen4_batch_spec_max_b() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| spec_lane_cap(
         cfg!(target_os = "linux")
             && std::env::var("BARBATOS_QWEN4_WIDE_SPEC_BATCH").as_deref() == Ok("1"),
         std::env::var("BARBATOS_QWEN4_SPEC16").as_deref() == Ok("1"),
+        std::env::var("BARBATOS_QWEN4_SPEC24").as_deref() == Ok("1"),
     ))
 }
 
+/// Opt-in fused piggyback prefill + DFlash2 speculative verify (`BARBATOS_QWEN4_MIXED_SPEC=1`,
+/// Linux only). Default `false` keeps Case A piggyback on the existing `K=1` mixed path.
+pub fn qwen4_mixed_spec_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(target_os = "linux")
+            && std::env::var("BARBATOS_QWEN4_MIXED_SPEC").as_deref() == Ok("1")
+    })
+}
+
 pub(super) fn verify_row_capacity(max_b: usize) -> usize {
-    if max_b > QWEN4_BATCH_SPEC_MAX_B_WIDE { EXTENDED_VERIFY_ROWS } else { QWEN4_BATCH_SPEC_MAX_ROWS }
+    if max_b > QWEN4_BATCH_SPEC_MAX_B_EXTENDED {
+        SPEC24_VERIFY_ROWS
+    } else if max_b > QWEN4_BATCH_SPEC_MAX_B_WIDE {
+        EXTENDED_VERIFY_ROWS
+    } else {
+        QWEN4_BATCH_SPEC_MAX_ROWS
+    }
+}
+
+pub(super) fn verify_snap_capacity(max_b: usize) -> usize {
+    if max_b > QWEN4_BATCH_SPEC_MAX_B_EXTENDED {
+        QWEN4_BATCH_SPEC_MAX_B_SPEC24
+    } else {
+        QWEN4_BATCH_SPEC_MAX_SNAPS
+    }
 }
 
 /// Opt-in 64-lane continuous batch decode (`BARBATOS_QWEN4_BATCH64=1`, Linux CUDA only).
@@ -170,14 +202,16 @@ pub fn qwen4_nvfp4_dense_lm_head() -> bool {
     })
 }
 
-/// Keep B<=12 identical. Do not spend the extra rows on deeper drafts at
-/// B=7..10: this experiment measures width only. Solo has a separate policy.
+/// Keep B<=12 identical (and B<=16 identical when SPEC24 is enabled). Do not spend
+/// extra rows on deeper drafts at B=7..10: wide tiers extend width only. Solo has a separate policy.
 pub(crate) fn batch_draft_limit(b: usize, max_b: usize) -> usize {
-    if !(2..=max_b.min(QWEN4_BATCH_SPEC_MAX_B_EXTENDED)).contains(&b) {
+    if !(2..=max_b.min(QWEN4_BATCH_SPEC_MAX_B_SPEC24)).contains(&b) {
         return 0;
     }
     let draft_rows = (verify_row_capacity(b) / b).saturating_sub(1);
-    draft_rows.min(QWEN4_BATCH_SPEC_MAX_K - 1).min(QWEN4_BATCH_SPEC_MAX_SNAPS / b)
+    draft_rows
+        .min(QWEN4_BATCH_SPEC_MAX_K - 1)
+        .min(verify_snap_capacity(b) / b)
 }
 
 static NEXT_QWEN4_EXEC_UID: AtomicU64 = AtomicU64::new(1);
@@ -276,7 +310,7 @@ pub struct Qwen4Executor {
     batch_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, usize), CudaGraphExec>,
     /// Last staged batch pointer-table layout + slot UID sequence (skips redundant H2D copies in steady state).
     last_batch_ptrs_key: BatchPtrsCacheKey,
-    /// Cached Blackwell CUDA Graphs for Batched DFlash2 verify (`B*K <= 32, K=2..=4`), slot-UID-agnostic,
+    /// Cached Blackwell CUDA Graphs for Batched DFlash2 verify (`B*K <= 48, K=2..=4`), slot-UID-agnostic,
     /// keyed by `(cfg_key, k_steps, b_len)`!
     batch_spec_graphs:
         std::collections::HashMap<(Qwen4GraphConfigKey, usize, usize), CudaGraphExec>,
@@ -289,7 +323,7 @@ pub struct Qwen4Executor {
     /// Executor-level graph capture/replay counters for `batch_graphs` & `batch_spec_graphs`.
     pub batch_graph_captures: u64,
     pub batch_graph_replays: u64,
-    /// Runtime-tunable DFlash2 max batch size (`BARBATOS_DF2_MAX_BATCH`, default 6, wide 12, experimental 16).
+    /// Runtime-tunable DFlash2 max batch size (`BARBATOS_DF2_MAX_BATCH`, default 6, wide 12, spec16 16, spec24 24).
     pub df2_max_batch: usize,
     /// Runtime-tunable DFlash2 single-lane draft confidence threshold (`BARBATOS_DF2_DRAFT_CONF`, default 0.55).
     pub df2_draft_conf: f32,
@@ -299,7 +333,7 @@ pub struct Qwen4Executor {
     pub draft_controller: draft_controller::Qwen4DraftController,
     /// Metadata from the most recent batch speculative step (used by the draft controller).
     pub last_batch_eff_drafts: usize,
-    pub last_batch_gpu_mask: [bool; QWEN4_BATCH_SPEC_MAX_B_EXTENDED],
+    pub last_batch_gpu_mask: [bool; QWEN4_BATCH_SPEC_MAX_B_SPEC24],
     /// Optional active `BARBRSI2` live surgical MoE expert overlay handle (zero-copy per-layer pointers).
     pub active_overlay: Option<Arc<barbatos_rsi::DynamicOverlayHandle>>,
 }
@@ -534,7 +568,7 @@ impl Qwen4Executor {
             df2_batch_conf,
             draft_controller: draft_controller::Qwen4DraftController::new(),
             last_batch_eff_drafts: 0,
-            last_batch_gpu_mask: [false; QWEN4_BATCH_SPEC_MAX_B_EXTENDED],
+            last_batch_gpu_mask: [false; QWEN4_BATCH_SPEC_MAX_B_SPEC24],
             active_overlay: None,
         };
         *ACTIVE_QWEN4_LOOP_FP.lock() = Some(exec.loop_fingerprint());

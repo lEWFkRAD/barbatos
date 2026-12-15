@@ -30,16 +30,26 @@ pub(super) const QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE: usize = 16;
 /// Wide/Spec16 batched verify cache cap: 15 steady-state widths (`B = 2..=16`) plus multiple
 /// `K` steps (`K = 2, 3, 4` for `B = 2..=6`) exceed 16 even during startup prewarm.
 pub(super) const QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE_WIDE: usize = 32;
+/// SPEC24 batched verify cache cap: 23 steady-state widths (`B = 2..=24`) plus multi-`K`
+/// entries for `B = 2..=8` need headroom above 32 so live `B = 17..=24` steps do not self-evict.
+pub(super) const QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE_SPEC24: usize = 40;
 
-/// Batched speculative verify CUDA graph cache cap: default 16, lifted to 32 when wide/spec16
-/// mode is active so startup prewarm and live `B = 2..=16` steps do not self-evict.
 #[inline]
-pub(super) fn max_batch_spec_graph_cache() -> usize {
-    if super::qwen4_batch_spec_max_b() > super::QWEN4_BATCH_SPEC_MAX_B {
+pub(super) fn max_batch_spec_graph_cache_for(max_b: usize) -> usize {
+    if max_b > super::QWEN4_BATCH_SPEC_MAX_B_EXTENDED {
+        QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE_SPEC24
+    } else if max_b > super::QWEN4_BATCH_SPEC_MAX_B {
         QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE_WIDE
     } else {
         QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE
     }
+}
+
+/// Batched speculative verify CUDA graph cache cap: default 16, lifted to 32 when wide/spec16
+/// mode is active, and 40 when SPEC24 is active.
+#[inline]
+pub(super) fn max_batch_spec_graph_cache() -> usize {
+    max_batch_spec_graph_cache_for(super::qwen4_batch_spec_max_b())
 }
 pub(super) const QWEN4_MAX_SLOT_DECODE_GRAPH_CACHE: usize = 2;
 pub(super) const QWEN4_MAX_SLOT_SAMPLED_GRAPH_CACHE: usize = 2;
@@ -1423,11 +1433,13 @@ mod tests {
 
     #[test]
     fn max_batch_spec_graph_cache_lifts_for_wide_spec() {
-        let cap = max_batch_spec_graph_cache();
-        if crate::qwen4::qwen4_batch_spec_max_b() > crate::qwen4::QWEN4_BATCH_SPEC_MAX_B {
-            assert_eq!(cap, QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE_WIDE);
-        } else {
-            assert_eq!(cap, QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE);
-        }
+        assert_eq!(max_batch_spec_graph_cache_for(6), QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE);
+        assert_eq!(max_batch_spec_graph_cache_for(12), QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE_WIDE);
+        assert_eq!(max_batch_spec_graph_cache_for(16), QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE_WIDE);
+        assert_eq!(max_batch_spec_graph_cache_for(24), QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE_SPEC24);
+        assert_eq!(
+            max_batch_spec_graph_cache(),
+            max_batch_spec_graph_cache_for(crate::qwen4::qwen4_batch_spec_max_b())
+        );
     }
 }
