@@ -24,6 +24,10 @@ __device__ float g_topkp_cv[kSplitMaxRows][512];
 __device__ int32_t g_topkp_ci[kSplitMaxRows][512];
 __device__ int32_t g_topkp_hist[kSplitMaxRows][64];
 __device__ int32_t g_topkp_cnt[kSplitMaxRows];
+__device__ uint8_t g_spec_accept[kSplitMaxRows];
+__device__ int32_t g_spec_repl[kSplitMaxRows];
+__device__ int32_t g_spec_bonus[kSplitMaxRows];
+__device__ double g_spec_zp_part[kSplitMaxRows * kSplitChunks];
 
 thread_local char g_last_err[512] = {0};
 
@@ -1229,6 +1233,1048 @@ __global__ void sample_topkp_f32_kernel(
     }
 }
 
+__device__ __forceinline__ double spec_u01_from_u64(uint64_t seed) {
+    uint64_t z = seed + 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z ^= (z >> 31);
+    return (double)(z >> 11) * (1.0 / 9007199254740992.0);
+}
+
+// Multi-CTA split-vocab Pass 2 for barbatos_spec_reject_verify_f32:
+// - eff_k > 0: collects top_k/top_p candidates into g_topkp_* across 64 CTAs/row.
+// - eff_k == 0: computes exact partition function Z_p chunks + exact Gumbel-Max bonus sample chunks.
+__global__ void spec_reject_pass2_part_kernel(
+    const float* __restrict__ logits,
+    int32_t vocab,
+    const SampleTopKpParams* __restrict__ params
+) {
+    const int split = blockIdx.x;
+    const int r = blockIdx.y;
+    const int tid = threadIdx.x;
+    barbatos_pdl_wait();
+
+    const SampleTopKpParams* p_row = (params && params[0].per_row != 0) ? (params + r) : params;
+    const float inv_temp = p_row ? p_row->inv_temp : 0.0f;
+    if (inv_temp <= 0.0f) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    const float min_p = p_row ? p_row->min_p : 0.0f;
+    const float top_p = p_row ? p_row->top_p : 1.0f;
+    const int32_t top_k = p_row ? p_row->top_k : 0;
+    const int32_t eff_k = (top_k > 0) ? min(top_k, 64) : ((top_p > 0.0f && top_p < 1.0f) ? 64 : 0);
+
+    const float row_max = g_row_max[r];
+    const int32_t argmax_id = g_row_argmax[r];
+    const float min_p_thresh = (min_p >= 1.0f) ? row_max : ((min_p > 0.0f) ? (row_max + __logf(min_p) / inv_temp) : -INFINITY);
+    const float* row = logits + (size_t)r * vocab;
+
+    const int chunk = (vocab + kSplitChunks - 1) / kSplitChunks;
+    const int start = split * chunk;
+    const int end = min(vocab, start + chunk);
+
+    if (eff_k == 0) {
+        const uint64_t bonus_seed = (p_row->seed ^ ((uint64_t)(r + 1) * 0x9e3779b97f4a7c15ULL)) ^ 0x2545f4914f6cdd1dULL;
+        float s_best_v = -INFINITY;
+        int32_t s_best_i = 0x7fffffff;
+        double zp_loc = 0.0;
+        auto eval_tok = [&](float lv, int32_t idx) {
+            if (lv >= min_p_thresh && lv > -1e30f) {
+                zp_loc += exp((double)(lv - row_max) * (double)inv_temp);
+                uint64_t z = bonus_seed + (uint64_t)idx * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                z ^= (z >> 31);
+                const float g = gumbel_from_u64(z);
+                const float v = fmaf(lv - row_max, inv_temp, g);
+                if (v > s_best_v || (v == s_best_v && idx < s_best_i)) {
+                    s_best_v = v;
+                    s_best_i = idx;
+                }
+            }
+        };
+        for (int p = start + tid; p < end; p += blockDim.x) {
+            eval_tok(row[p], p);
+        }
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, s_best_v, m);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, s_best_i, m);
+            if (ov > s_best_v || (ov == s_best_v && oi < s_best_i)) {
+                s_best_v = ov;
+                s_best_i = oi;
+            }
+            zp_loc += __shfl_xor_sync(0xffffffffu, zp_loc, m);
+        }
+        __shared__ float sm_v[8];
+        __shared__ int32_t sm_i[8];
+        __shared__ double sm_zp[8];
+        if ((tid & 31) == 0) {
+            sm_v[tid >> 5] = s_best_v;
+            sm_i[tid >> 5] = s_best_i;
+            sm_zp[tid >> 5] = zp_loc;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = sm_v[0];
+            int32_t fi = sm_i[0];
+            double zsum = sm_zp[0];
+#pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                zsum += sm_zp[w];
+                if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                    fv = sm_v[w];
+                    fi = sm_i[w];
+                }
+            }
+            g_split_v[r * kSplitChunks + split] = fv;
+            g_split_i[r * kSplitChunks + split] = fi;
+            g_spec_zp_part[r * kSplitChunks + split] = zsum;
+        }
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    const float window_thresh = fmaxf(min_p_thresh, row_max - 8.0f / inv_temp);
+    auto push_cand = [&](float lv, int32_t idx) {
+        if (idx != argmax_id && lv >= window_thresh) {
+            const int32_t slot = atomicAdd(&g_topkp_cnt[r], 1);
+            if (slot < 512) {
+                g_topkp_cv[r][slot] = lv;
+                g_topkp_ci[r][slot] = idx;
+            }
+            const float diff = fmaxf(0.0f, (row_max - lv) * inv_temp);
+            const int bin = min(63, (int)(diff * 8.0f));
+            atomicAdd(&g_topkp_hist[r][bin], 1);
+        }
+    };
+    if ((((uintptr_t)row) & 15u) == 0u) {
+        const int aligned_start = (start + 3) & ~3;
+        const int aligned_end = end & ~3;
+        for (int p = start + tid; p < min(aligned_start, end); p += blockDim.x) push_cand(row[p], p);
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        for (int i4 = (aligned_start >> 2) + tid; i4 < (aligned_end >> 2); i4 += blockDim.x) {
+            const float4 v4 = row4[i4];
+            const int base = i4 << 2;
+            if (v4.x >= window_thresh) push_cand(v4.x, base);
+            if (v4.y >= window_thresh) push_cand(v4.y, base + 1);
+            if (v4.z >= window_thresh) push_cand(v4.z, base + 2);
+            if (v4.w >= window_thresh) push_cand(v4.w, base + 3);
+        }
+        for (int p = max(aligned_end, start) + tid; p < end; p += blockDim.x) push_cand(row[p], p);
+    } else {
+        for (int p = start + tid; p < end; p += blockDim.x) push_cand(row[p], p);
+    }
+    barbatos_pdl_launch_dependents();
+}
+
+// Per-row exact Leviathan rejection check + residual/bonus sampling (post-split merge).
+__global__ void spec_reject_row_kernel(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ draft_ids,
+    const int32_t* __restrict__ draft_q_ids,
+    const float* __restrict__ draft_q_probs,
+    const SampleTopKpParams* __restrict__ params,
+    int32_t k_steps,
+    int32_t vocab
+) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    barbatos_pdl_wait();
+
+    const int n_drafts = k_steps - 1;
+    const int bi = r / k_steps;
+    const int d = r - bi * k_steps;
+    const bool has_draft = (d < n_drafts);
+    const int draft_idx = bi * n_drafts + d;
+
+    const SampleTopKpParams* p_row = (params && params[0].per_row != 0) ? (params + r) : params;
+    const float inv_temp = p_row ? p_row->inv_temp : 0.0f;
+    const float row_max = g_row_max[r];
+    const int32_t argmax_id = g_row_argmax[r];
+    if (inv_temp <= 0.0f) {
+        if (tid == 0) {
+            g_spec_bonus[r] = argmax_id;
+            g_spec_repl[r] = argmax_id;
+            g_spec_accept[r] = (has_draft && draft_ids[draft_idx] == argmax_id) ? 1u : 0u;
+        }
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    const float min_p = p_row ? p_row->min_p : 0.0f;
+    const float top_p = p_row ? p_row->top_p : 1.0f;
+    const int32_t top_k = p_row ? p_row->top_k : 0;
+    const int32_t eff_k = (top_k > 0) ? min(top_k, 64) : ((top_p > 0.0f && top_p < 1.0f) ? 64 : 0);
+    const uint64_t base_seed = p_row->seed ^ ((uint64_t)(r + 1) * 0x9e3779b97f4a7c15ULL);
+    const float min_p_thresh = (min_p >= 1.0f) ? row_max : ((min_p > 0.0f) ? (row_max + __logf(min_p) / inv_temp) : -INFINITY);
+    const float* row = logits + (size_t)r * vocab;
+
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+
+    if (eff_k == 0) {
+        __shared__ double s_zp;
+        __shared__ int32_t s_bonus;
+        __shared__ int32_t s_accepted;
+        __shared__ int32_t s_qid[16];
+        __shared__ float s_qprob[16];
+        __shared__ int32_t s_qn;
+
+        // Reduce bonus Gumbel-Max & Z_p across kSplitChunks (64)
+        float best_v = (tid < kSplitChunks) ? g_split_v[r * kSplitChunks + tid] : -INFINITY;
+        int32_t best_i = (tid < kSplitChunks) ? g_split_i[r * kSplitChunks + tid] : 0x7fffffff;
+        double zp_v = (tid < kSplitChunks) ? g_spec_zp_part[r * kSplitChunks + tid] : 0.0;
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, m);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, m);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+            zp_v += __shfl_xor_sync(0xffffffffu, zp_v, m);
+        }
+        __shared__ double sm_zp2[2];
+        if ((tid & 31) == 0 && tid < 64) {
+            sm_v[tid >> 5] = best_v;
+            sm_i[tid >> 5] = best_i;
+            sm_zp2[tid >> 5] = zp_v;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = sm_v[0];
+            int32_t fi = sm_i[0];
+            if (sm_v[1] > fv || (sm_v[1] == fv && sm_i[1] < fi)) {
+                fv = sm_v[1];
+                fi = sm_i[1];
+            }
+            const int32_t bonus_tok = (fi == 0x7fffffff) ? argmax_id : fi;
+            const double zp = sm_zp2[0] + sm_zp2[1];
+            s_zp = zp;
+            s_bonus = bonus_tok;
+            g_spec_bonus[r] = bonus_tok;
+            if (!has_draft) {
+                g_spec_accept[r] = 0u;
+                g_spec_repl[r] = bonus_tok;
+                s_accepted = 1;
+                s_qn = 0;
+            } else {
+                const int32_t d_tok = draft_ids[draft_idx];
+                const int32_t* qids = draft_q_ids + (size_t)draft_idx * 16;
+                const float* qprobs = draft_q_probs + (size_t)draft_idx * 16;
+                int qn = 0;
+                double q_di = 0.0;
+                for (int w = 0; w < 16; ++w) {
+                    const int32_t qid = qids[w];
+                    const float qp = qprobs[w];
+                    if (qid >= 0 && qid < vocab && qp > 0.0f) {
+                        s_qid[qn] = qid;
+                        s_qprob[qn] = qp;
+                        ++qn;
+                        if (qid == d_tok) q_di += (double)qp;
+                    }
+                }
+                s_qn = qn;
+                double p_di = 0.0;
+                if (d_tok >= 0 && d_tok < vocab && zp > 0.0) {
+                    const float lv = row[d_tok];
+                    if (lv >= min_p_thresh && lv > -1e30f) {
+                        p_di = exp((double)(lv - row_max) * (double)inv_temp) / zp;
+                    }
+                }
+                const double acc_prob = (q_di > 0.0) ? fmin(1.0, p_di / q_di) : 0.0;
+                const double u_acc = spec_u01_from_u64(base_seed ^ 0x517cc1b727220a95ULL);
+                const int acc = (u_acc < acc_prob) ? 1 : 0;
+                s_accepted = acc;
+                g_spec_accept[r] = (uint8_t)acc;
+                g_spec_repl[r] = acc ? d_tok : bonus_tok;
+            }
+        }
+        __syncthreads();
+        if (s_accepted != 0 || s_zp <= 0.0) {
+            barbatos_pdl_launch_dependents();
+            return;
+        }
+        // Rejected: exact full-vocab Gumbel-Max over log(max(0, p(x) - q(x))).
+        const double zp = s_zp;
+        const float log_zp = (float)log(zp);
+        const int qn = s_qn;
+        const uint64_t rep_seed = base_seed ^ 0x94d049bb133111ebULL;
+        float r_best_v = -INFINITY;
+        int32_t r_best_i = 0x7fffffff;
+        for (int i = tid; i < vocab; i += 256) {
+            const float lv = row[i];
+            if (lv >= min_p_thresh && lv > -1e30f) {
+                double q_here = 0.0;
+                for (int w = 0; w < qn; ++w) {
+                    if (s_qid[w] == i) q_here += (double)s_qprob[w];
+                }
+                float log_r;
+                if (q_here > 0.0) {
+                    const double pi = exp((double)(lv - row_max) * (double)inv_temp) / zp;
+                    const double rem = pi - q_here;
+                    if (rem <= 0.0) continue;
+                    log_r = (float)log(rem);
+                } else {
+                    log_r = (lv - row_max) * inv_temp - log_zp;
+                }
+                uint64_t z = rep_seed + (uint64_t)i * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                z ^= (z >> 31);
+                const float g = gumbel_from_u64(z);
+                const float v = log_r + g;
+                if (v > r_best_v || (v == r_best_v && i < r_best_i)) {
+                    r_best_v = v;
+                    r_best_i = i;
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, r_best_v, m);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, r_best_i, m);
+            if (ov > r_best_v || (ov == r_best_v && oi < r_best_i)) {
+                r_best_v = ov;
+                r_best_i = oi;
+            }
+        }
+        if ((tid & 31) == 0) {
+            sm_v[tid >> 5] = r_best_v;
+            sm_i[tid >> 5] = r_best_i;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = sm_v[0];
+            int32_t fi = sm_i[0];
+            for (int w = 1; w < 8; ++w) {
+                if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                    fv = sm_v[w];
+                    fi = sm_i[w];
+                }
+            }
+            g_spec_repl[r] = (fi == 0x7fffffff) ? s_bonus : fi;
+        }
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    // eff_k > 0: exact top_k (<=64) + min_p + top_p nucleus distribution in SMEM.
+    __shared__ float s_cv[512];
+    __shared__ int32_t s_ci[512];
+    __shared__ int32_t s_cnt;
+    __shared__ float s_thresh2;
+    __shared__ float s_topk_v[64];
+    __shared__ int32_t s_topk_i[64];
+
+    int32_t n_cand = g_topkp_cnt[r];
+    if (n_cand > 512) {
+        if (tid == 0) {
+            int acc = 0;
+            int cut_bin = 63;
+            for (int b = 0; b < 64; ++b) {
+                acc += g_topkp_hist[r][b];
+                if (acc >= eff_k) {
+                    cut_bin = b;
+                    break;
+                }
+            }
+            s_thresh2 = fmaxf(min_p_thresh, row_max - ((float)(cut_bin + 1) * 0.125f) / inv_temp);
+            s_cv[0] = row_max;
+            s_ci[0] = argmax_id;
+            s_cnt = 1;
+        }
+        __syncthreads();
+        const float th2 = s_thresh2;
+        for (int i = tid; i < vocab; i += 256) {
+            const float lv = row[i];
+            if (i != argmax_id && lv >= th2) {
+                const int32_t slot = atomicAdd(&s_cnt, 1);
+                if (slot < 512) {
+                    s_cv[slot] = lv;
+                    s_ci[slot] = i;
+                }
+            }
+        }
+        __syncthreads();
+        n_cand = min(s_cnt, 512);
+    } else {
+        for (int idx = tid; idx < n_cand; idx += 256) {
+            s_cv[idx] = g_topkp_cv[r][idx];
+            s_ci[idx] = g_topkp_ci[r][idx];
+        }
+        __syncthreads();
+    }
+
+    if (n_cand <= 0) {
+        if (tid == 0) {
+            g_spec_bonus[r] = argmax_id;
+            g_spec_repl[r] = argmax_id;
+            g_spec_accept[r] = (has_draft && draft_ids[draft_idx] == argmax_id) ? 1u : 0u;
+        }
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    const int32_t k_take = min(eff_k, n_cand);
+    for (int step = 0; step < k_take; ++step) {
+        float lv = -INFINITY;
+        int32_t li = -1;
+        for (int idx = tid; idx < n_cand; idx += 256) {
+            const float v = s_cv[idx];
+            if (v > lv || (v == lv && (li < 0 || s_ci[idx] < s_ci[li]))) {
+                lv = v;
+                li = idx;
+            }
+        }
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, lv, m);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, li, m);
+            if (ov > lv || (ov == lv && oi >= 0 && (li < 0 || s_ci[oi] < s_ci[li]))) {
+                lv = ov;
+                li = oi;
+            }
+        }
+        if ((tid & 31) == 0) {
+            sm_v[tid >> 5] = lv;
+            sm_i[tid >> 5] = li;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = sm_v[0];
+            int32_t fi = sm_i[0];
+            for (int w = 1; w < 8; ++w) {
+                const float wv = sm_v[w];
+                const int32_t wi = sm_i[w];
+                if (wv > fv || (wv == fv && wi >= 0 && (fi < 0 || s_ci[wi] < s_ci[fi]))) {
+                    fv = wv;
+                    fi = wi;
+                }
+            }
+            if (fi >= 0) {
+                s_topk_v[step] = fv;
+                s_topk_i[step] = s_ci[fi];
+                s_cv[fi] = -INFINITY;
+            } else {
+                s_topk_v[step] = -INFINITY;
+                s_topk_i[step] = argmax_id;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        double probs[64];
+        double p_sum = 0.0;
+        for (int j = 0; j < k_take; ++j) {
+            const double pj = (s_topk_v[j] > -1e30f)
+                ? exp((double)(s_topk_v[j] - row_max) * (double)inv_temp)
+                : 0.0;
+            probs[j] = pj;
+            p_sum += pj;
+        }
+        if (p_sum <= 0.0) {
+            g_spec_bonus[r] = argmax_id;
+            g_spec_repl[r] = argmax_id;
+            g_spec_accept[r] = (has_draft && draft_ids[draft_idx] == argmax_id) ? 1u : 0u;
+            barbatos_pdl_launch_dependents();
+            return;
+        }
+        const double inv_sum = 1.0 / p_sum;
+        int32_t n_keep = k_take;
+        if (top_p > 0.0f && top_p < 1.0f) {
+            double cum = 0.0;
+            n_keep = 1;
+            for (int j = 0; j < k_take; ++j) {
+                cum += probs[j] * inv_sum;
+                n_keep = j + 1;
+                if (cum >= (double)top_p) break;
+            }
+        }
+        double keep_sum = 0.0;
+        for (int j = 0; j < n_keep; ++j) keep_sum += probs[j];
+        const double inv_keep = (keep_sum > 0.0) ? (1.0 / keep_sum) : 0.0;
+        for (int j = 0; j < n_keep; ++j) probs[j] *= inv_keep;
+
+        // Direct bonus draw from p(x).
+        const double u_bonus = spec_u01_from_u64(base_seed ^ 0x2545f4914f6cdd1dULL);
+        double acc = 0.0;
+        int32_t bonus_tok = s_topk_i[n_keep - 1];
+        for (int j = 0; j < n_keep; ++j) {
+            acc += probs[j];
+            if (u_bonus < acc) {
+                bonus_tok = s_topk_i[j];
+                break;
+            }
+        }
+        g_spec_bonus[r] = bonus_tok;
+
+        if (!has_draft) {
+            g_spec_accept[r] = 0u;
+            g_spec_repl[r] = bonus_tok;
+            barbatos_pdl_launch_dependents();
+            return;
+        }
+
+        const int32_t d_tok = draft_ids[draft_idx];
+        const int32_t* qids = draft_q_ids + (size_t)draft_idx * 16;
+        const float* qprobs = draft_q_probs + (size_t)draft_idx * 16;
+
+        double p_di = 0.0;
+        for (int j = 0; j < n_keep; ++j) {
+            if (s_topk_i[j] == d_tok) {
+                p_di = probs[j];
+                break;
+            }
+        }
+        double q_di = 0.0;
+        for (int w = 0; w < 16; ++w) {
+            if (qids[w] == d_tok && qprobs[w] > 0.0f) {
+                q_di += (double)qprobs[w];
+            }
+        }
+        const double acc_prob = (q_di > 0.0) ? fmin(1.0, p_di / q_di) : 0.0;
+        const double u_acc = spec_u01_from_u64(base_seed ^ 0x517cc1b727220a95ULL);
+        if (u_acc < acc_prob) {
+            g_spec_accept[r] = 1u;
+            g_spec_repl[r] = d_tok;
+        } else {
+            g_spec_accept[r] = 0u;
+            double res_w[64];
+            double z_res = 0.0;
+            for (int j = 0; j < n_keep; ++j) {
+                const int32_t tj = s_topk_i[j];
+                double qj = 0.0;
+                for (int w = 0; w < 16; ++w) {
+                    if (qids[w] == tj && qprobs[w] > 0.0f) qj += (double)qprobs[w];
+                }
+                const double rw = fmax(0.0, probs[j] - qj);
+                res_w[j] = rw;
+                z_res += rw;
+            }
+            if (z_res > 0.0) {
+                const double u_rep = spec_u01_from_u64(base_seed ^ 0x94d049bb133111ebULL);
+                const double target = u_rep * z_res;
+                double racc = 0.0;
+                int32_t chosen = bonus_tok;
+                for (int j = 0; j < n_keep; ++j) {
+                    racc += res_w[j];
+                    if (racc >= target && res_w[j] > 0.0) {
+                        chosen = s_topk_i[j];
+                        break;
+                    }
+                }
+                g_spec_repl[r] = chosen;
+            } else {
+                g_spec_repl[r] = bonus_tok;
+            }
+        }
+    }
+    barbatos_pdl_launch_dependents();
+}
+
+// Single-CTA-per-row exact Leviathan rejection verifier for vocab < kSplitMinVocab.
+__global__ void spec_reject_single_cta_kernel(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ draft_ids,
+    const int32_t* __restrict__ draft_q_ids,
+    const float* __restrict__ draft_q_probs,
+    const SampleTopKpParams* __restrict__ params,
+    int32_t k_steps,
+    int32_t vocab
+) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* row = logits + (size_t)r * vocab;
+
+    const int n_drafts = k_steps - 1;
+    const int bi = r / k_steps;
+    const int d = r - bi * k_steps;
+    const bool has_draft = (d < n_drafts);
+    const int draft_idx = bi * n_drafts + d;
+
+    const SampleTopKpParams* p_row = (params && params[0].per_row != 0) ? (params + r) : params;
+    const float inv_temp = p_row ? p_row->inv_temp : 0.0f;
+
+    float best_v = -INFINITY;
+    int32_t best_i = 0;
+    for (int i = tid; i < vocab; i += 256) {
+        const float v = row[i];
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, m);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, m);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+    if ((tid & 31) == 0) {
+        sm_v[tid >> 5] = best_v;
+        sm_i[tid >> 5] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = sm_v[0];
+        int32_t fi = sm_i[0];
+        for (int w = 1; w < 8; ++w) {
+            if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                fv = sm_v[w];
+                fi = sm_i[w];
+            }
+        }
+        sm_v[0] = fv;
+        sm_i[0] = fi;
+        if (inv_temp <= 0.0f) {
+            g_spec_bonus[r] = fi;
+            g_spec_repl[r] = fi;
+            g_spec_accept[r] = (has_draft && draft_ids[draft_idx] == fi) ? 1u : 0u;
+        }
+    }
+    __syncthreads();
+    if (inv_temp <= 0.0f) return;
+
+    const float row_max = sm_v[0];
+    const int32_t argmax_id = sm_i[0];
+    const float min_p = p_row ? p_row->min_p : 0.0f;
+    const float top_p = p_row ? p_row->top_p : 1.0f;
+    const int32_t top_k = p_row ? p_row->top_k : 0;
+    const int32_t eff_k = (top_k > 0) ? min(top_k, 64) : ((top_p > 0.0f && top_p < 1.0f) ? 64 : 0);
+    const float min_p_thresh = (min_p >= 1.0f) ? row_max : ((min_p > 0.0f) ? (row_max + __logf(min_p) / inv_temp) : -INFINITY);
+    const uint64_t base_seed = p_row->seed ^ ((uint64_t)(r + 1) * 0x9e3779b97f4a7c15ULL);
+
+    if (eff_k == 0) {
+        __shared__ double sm_zp[8];
+        __shared__ double s_zp;
+        __shared__ int32_t s_bonus;
+        __shared__ int32_t s_accepted;
+        __shared__ int32_t s_qid[16];
+        __shared__ float s_qprob[16];
+        __shared__ int32_t s_qn;
+
+        const uint64_t bonus_seed = base_seed ^ 0x2545f4914f6cdd1dULL;
+        float b_best_v = -INFINITY;
+        int32_t b_best_i = 0x7fffffff;
+        double zp_loc = 0.0;
+        for (int i = tid; i < vocab; i += 256) {
+            const float lv = row[i];
+            if (lv >= min_p_thresh && lv > -1e30f) {
+                zp_loc += exp((double)(lv - row_max) * (double)inv_temp);
+                uint64_t z = bonus_seed + (uint64_t)i * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                z ^= (z >> 31);
+                const float g = gumbel_from_u64(z);
+                const float v = fmaf(lv - row_max, inv_temp, g);
+                if (v > b_best_v || (v == b_best_v && i < b_best_i)) {
+                    b_best_v = v;
+                    b_best_i = i;
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, b_best_v, m);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, b_best_i, m);
+            if (ov > b_best_v || (ov == b_best_v && oi < b_best_i)) {
+                b_best_v = ov;
+                b_best_i = oi;
+            }
+            zp_loc += __shfl_xor_sync(0xffffffffu, zp_loc, m);
+        }
+        if ((tid & 31) == 0) {
+            sm_v[tid >> 5] = b_best_v;
+            sm_i[tid >> 5] = b_best_i;
+            sm_zp[tid >> 5] = zp_loc;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = sm_v[0];
+            int32_t fi = sm_i[0];
+            double zp = sm_zp[0];
+            for (int w = 1; w < 8; ++w) {
+                zp += sm_zp[w];
+                if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                    fv = sm_v[w];
+                    fi = sm_i[w];
+                }
+            }
+            const int32_t bonus_tok = (fi == 0x7fffffff) ? argmax_id : fi;
+            s_zp = zp;
+            s_bonus = bonus_tok;
+            g_spec_bonus[r] = bonus_tok;
+            if (!has_draft) {
+                g_spec_accept[r] = 0u;
+                g_spec_repl[r] = bonus_tok;
+                s_accepted = 1;
+                s_qn = 0;
+            } else {
+                const int32_t d_tok = draft_ids[draft_idx];
+                const int32_t* qids = draft_q_ids + (size_t)draft_idx * 16;
+                const float* qprobs = draft_q_probs + (size_t)draft_idx * 16;
+                int qn = 0;
+                double q_di = 0.0;
+                for (int w = 0; w < 16; ++w) {
+                    const int32_t qid = qids[w];
+                    const float qp = qprobs[w];
+                    if (qid >= 0 && qid < vocab && qp > 0.0f) {
+                        s_qid[qn] = qid;
+                        s_qprob[qn] = qp;
+                        ++qn;
+                        if (qid == d_tok) q_di += (double)qp;
+                    }
+                }
+                s_qn = qn;
+                double p_di = 0.0;
+                if (d_tok >= 0 && d_tok < vocab && zp > 0.0) {
+                    const float lv = row[d_tok];
+                    if (lv >= min_p_thresh && lv > -1e30f) {
+                        p_di = exp((double)(lv - row_max) * (double)inv_temp) / zp;
+                    }
+                }
+                const double acc_prob = (q_di > 0.0) ? fmin(1.0, p_di / q_di) : 0.0;
+                const double u_acc = spec_u01_from_u64(base_seed ^ 0x517cc1b727220a95ULL);
+                const int acc = (u_acc < acc_prob) ? 1 : 0;
+                s_accepted = acc;
+                g_spec_accept[r] = (uint8_t)acc;
+                g_spec_repl[r] = acc ? d_tok : bonus_tok;
+            }
+        }
+        __syncthreads();
+        if (s_accepted != 0 || s_zp <= 0.0) return;
+
+        const double zp = s_zp;
+        const float log_zp = (float)log(zp);
+        const int qn = s_qn;
+        const uint64_t rep_seed = base_seed ^ 0x94d049bb133111ebULL;
+        float r_best_v = -INFINITY;
+        int32_t r_best_i = 0x7fffffff;
+        for (int i = tid; i < vocab; i += 256) {
+            const float lv = row[i];
+            if (lv >= min_p_thresh && lv > -1e30f) {
+                double q_here = 0.0;
+                for (int w = 0; w < qn; ++w) {
+                    if (s_qid[w] == i) q_here += (double)s_qprob[w];
+                }
+                float log_r;
+                if (q_here > 0.0) {
+                    const double pi = exp((double)(lv - row_max) * (double)inv_temp) / zp;
+                    const double rem = pi - q_here;
+                    if (rem <= 0.0) continue;
+                    log_r = (float)log(rem);
+                } else {
+                    log_r = (lv - row_max) * inv_temp - log_zp;
+                }
+                uint64_t z = rep_seed + (uint64_t)i * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                z ^= (z >> 31);
+                const float g = gumbel_from_u64(z);
+                const float v = log_r + g;
+                if (v > r_best_v || (v == r_best_v && i < r_best_i)) {
+                    r_best_v = v;
+                    r_best_i = i;
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, r_best_v, m);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, r_best_i, m);
+            if (ov > r_best_v || (ov == r_best_v && oi < r_best_i)) {
+                r_best_v = ov;
+                r_best_i = oi;
+            }
+        }
+        if ((tid & 31) == 0) {
+            sm_v[tid >> 5] = r_best_v;
+            sm_i[tid >> 5] = r_best_i;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = sm_v[0];
+            int32_t fi = sm_i[0];
+            for (int w = 1; w < 8; ++w) {
+                if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                    fv = sm_v[w];
+                    fi = sm_i[w];
+                }
+            }
+            g_spec_repl[r] = (fi == 0x7fffffff) ? s_bonus : fi;
+        }
+        return;
+    }
+
+    __shared__ float s_cv[512];
+    __shared__ int32_t s_ci[512];
+    __shared__ int32_t s_hist[64];
+    __shared__ int32_t s_cnt;
+    __shared__ float s_thresh2;
+    __shared__ float s_topk_v[64];
+    __shared__ int32_t s_topk_i[64];
+
+    if (tid == 0) {
+        s_cv[0] = row_max;
+        s_ci[0] = argmax_id;
+        s_cnt = 1;
+    }
+    if (tid < 64) s_hist[tid] = (tid == 0) ? 1 : 0;
+    __syncthreads();
+
+    const float window_thresh = (vocab <= 512)
+        ? min_p_thresh
+        : fmaxf(min_p_thresh, row_max - 8.0f / inv_temp);
+    for (int i = tid; i < vocab; i += 256) {
+        const float lv = row[i];
+        if (i != argmax_id && lv >= window_thresh) {
+            const int32_t slot = atomicAdd(&s_cnt, 1);
+            if (slot < 512) {
+                s_cv[slot] = lv;
+                s_ci[slot] = i;
+            }
+            const float diff = fmaxf(0.0f, (row_max - lv) * inv_temp);
+            const int bin = min(63, (int)(diff * 8.0f));
+            atomicAdd(&s_hist[bin], 1);
+        }
+    }
+    __syncthreads();
+
+    int32_t n_cand = s_cnt;
+    if (n_cand > 512) {
+        if (tid == 0) {
+            int acc = 0;
+            int cut_bin = 63;
+            for (int b = 0; b < 64; ++b) {
+                acc += s_hist[b];
+                if (acc >= eff_k) {
+                    cut_bin = b;
+                    break;
+                }
+            }
+            s_thresh2 = fmaxf(min_p_thresh, row_max - ((float)(cut_bin + 1) * 0.125f) / inv_temp);
+            s_cv[0] = row_max;
+            s_ci[0] = argmax_id;
+            s_cnt = 1;
+        }
+        __syncthreads();
+        const float th2 = s_thresh2;
+        for (int i = tid; i < vocab; i += 256) {
+            const float lv = row[i];
+            if (i != argmax_id && lv >= th2) {
+                const int32_t slot = atomicAdd(&s_cnt, 1);
+                if (slot < 512) {
+                    s_cv[slot] = lv;
+                    s_ci[slot] = i;
+                }
+            }
+        }
+        __syncthreads();
+        n_cand = min(s_cnt, 512);
+    }
+
+    const int32_t k_take = min(eff_k, n_cand);
+    for (int step = 0; step < k_take; ++step) {
+        float lv = -INFINITY;
+        int32_t li = -1;
+        for (int idx = tid; idx < n_cand; idx += 256) {
+            const float v = s_cv[idx];
+            if (v > lv || (v == lv && (li < 0 || s_ci[idx] < s_ci[li]))) {
+                lv = v;
+                li = idx;
+            }
+        }
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, lv, m);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, li, m);
+            if (ov > lv || (ov == lv && oi >= 0 && (li < 0 || s_ci[oi] < s_ci[li]))) {
+                lv = ov;
+                li = oi;
+            }
+        }
+        if ((tid & 31) == 0) {
+            sm_v[tid >> 5] = lv;
+            sm_i[tid >> 5] = li;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float fv = sm_v[0];
+            int32_t fi = sm_i[0];
+            for (int w = 1; w < 8; ++w) {
+                const float wv = sm_v[w];
+                const int32_t wi = sm_i[w];
+                if (wv > fv || (wv == fv && wi >= 0 && (fi < 0 || s_ci[wi] < s_ci[fi]))) {
+                    fv = wv;
+                    fi = wi;
+                }
+            }
+            if (fi >= 0) {
+                s_topk_v[step] = fv;
+                s_topk_i[step] = s_ci[fi];
+                s_cv[fi] = -INFINITY;
+            } else {
+                s_topk_v[step] = -INFINITY;
+                s_topk_i[step] = argmax_id;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        double probs[64];
+        double p_sum = 0.0;
+        for (int j = 0; j < k_take; ++j) {
+            const double pj = (s_topk_v[j] > -1e30f)
+                ? exp((double)(s_topk_v[j] - row_max) * (double)inv_temp)
+                : 0.0;
+            probs[j] = pj;
+            p_sum += pj;
+        }
+        if (p_sum <= 0.0) {
+            g_spec_bonus[r] = argmax_id;
+            g_spec_repl[r] = argmax_id;
+            g_spec_accept[r] = (has_draft && draft_ids[draft_idx] == argmax_id) ? 1u : 0u;
+            return;
+        }
+        const double inv_sum = 1.0 / p_sum;
+        int32_t n_keep = k_take;
+        if (top_p > 0.0f && top_p < 1.0f) {
+            double cum = 0.0;
+            n_keep = 1;
+            for (int j = 0; j < k_take; ++j) {
+                cum += probs[j] * inv_sum;
+                n_keep = j + 1;
+                if (cum >= (double)top_p) break;
+            }
+        }
+        double keep_sum = 0.0;
+        for (int j = 0; j < n_keep; ++j) keep_sum += probs[j];
+        const double inv_keep = (keep_sum > 0.0) ? (1.0 / keep_sum) : 0.0;
+        for (int j = 0; j < n_keep; ++j) probs[j] *= inv_keep;
+
+        const double u_bonus = spec_u01_from_u64(base_seed ^ 0x2545f4914f6cdd1dULL);
+        double acc = 0.0;
+        int32_t bonus_tok = s_topk_i[n_keep - 1];
+        for (int j = 0; j < n_keep; ++j) {
+            acc += probs[j];
+            if (u_bonus < acc) {
+                bonus_tok = s_topk_i[j];
+                break;
+            }
+        }
+        g_spec_bonus[r] = bonus_tok;
+
+        if (!has_draft) {
+            g_spec_accept[r] = 0u;
+            g_spec_repl[r] = bonus_tok;
+            return;
+        }
+
+        const int32_t d_tok = draft_ids[draft_idx];
+        const int32_t* qids = draft_q_ids + (size_t)draft_idx * 16;
+        const float* qprobs = draft_q_probs + (size_t)draft_idx * 16;
+
+        double p_di = 0.0;
+        for (int j = 0; j < n_keep; ++j) {
+            if (s_topk_i[j] == d_tok) {
+                p_di = probs[j];
+                break;
+            }
+        }
+        double q_di = 0.0;
+        for (int w = 0; w < 16; ++w) {
+            if (qids[w] == d_tok && qprobs[w] > 0.0f) {
+                q_di += (double)qprobs[w];
+            }
+        }
+        const double acc_prob = (q_di > 0.0) ? fmin(1.0, p_di / q_di) : 0.0;
+        const double u_acc = spec_u01_from_u64(base_seed ^ 0x517cc1b727220a95ULL);
+        if (u_acc < acc_prob) {
+            g_spec_accept[r] = 1u;
+            g_spec_repl[r] = d_tok;
+        } else {
+            g_spec_accept[r] = 0u;
+            double res_w[64];
+            double z_res = 0.0;
+            for (int j = 0; j < n_keep; ++j) {
+                const int32_t tj = s_topk_i[j];
+                double qj = 0.0;
+                for (int w = 0; w < 16; ++w) {
+                    if (qids[w] == tj && qprobs[w] > 0.0f) qj += (double)qprobs[w];
+                }
+                const double rw = fmax(0.0, probs[j] - qj);
+                res_w[j] = rw;
+                z_res += rw;
+            }
+            if (z_res > 0.0) {
+                const double u_rep = spec_u01_from_u64(base_seed ^ 0x94d049bb133111ebULL);
+                const double target = u_rep * z_res;
+                double racc = 0.0;
+                int32_t chosen = bonus_tok;
+                for (int j = 0; j < n_keep; ++j) {
+                    racc += res_w[j];
+                    if (racc >= target && res_w[j] > 0.0) {
+                        chosen = s_topk_i[j];
+                        break;
+                    }
+                }
+                g_spec_repl[r] = chosen;
+            } else {
+                g_spec_repl[r] = bonus_tok;
+            }
+        }
+    }
+}
+
+__global__ void spec_reject_merge_lanes_kernel(
+    const int32_t* __restrict__ draft_ids,
+    const int32_t* __restrict__ valid_drafts_dev,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t* __restrict__ out_tokens,
+    int32_t* __restrict__ out_keep_lens
+) {
+    const int bi = blockIdx.x * blockDim.x + threadIdx.x;
+    barbatos_pdl_wait();
+    if (bi >= batch) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+    const int n_drafts = k_steps - 1;
+    const int base = bi * k_steps;
+    int v_cap = n_drafts;
+    if (valid_drafts_dev) {
+        const int vd = valid_drafts_dev[bi];
+        v_cap = max(0, min(vd, n_drafts));
+    }
+    int keep_len = 1;
+    for (int d = 0; d < v_cap; ++d) {
+        if (g_spec_accept[base + d] != 0u) {
+            out_tokens[base + d] = draft_ids[bi * n_drafts + d];
+            keep_len += 1;
+        } else {
+            out_tokens[base + d] = g_spec_repl[base + d];
+            break;
+        }
+    }
+    if (keep_len == v_cap + 1) {
+        out_tokens[base + v_cap] = g_spec_bonus[base + v_cap];
+    }
+    out_keep_lens[bi] = keep_len;
+    barbatos_pdl_launch_dependents();
+}
+
 // Textbook Plausibility-Masked Contrastive Decoding (LoopCD):
 // Restricts contrast strictly to V_head = { i : dst[i] >= max(dst) + log(0.1) }
 // so implausible/EOS tokens can NEVER be boosted by subtracting negative early logits!
@@ -1498,6 +2544,63 @@ int32_t barbatos_apply_penalties_f32(
         (const LogitPenaltyDesc*)descs_dev,
         token_ids_dev,
         token_counts_dev), "apply_penalties_f32_kernel");
+}
+
+int32_t barbatos_spec_reject_verify_f32(
+    const float* verify_logits,
+    const int32_t* draft_ids,
+    const int32_t* draft_q_ids,
+    const float* draft_q_probs,
+    const int32_t* valid_drafts_dev,
+    const void* sample_params_dev,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t vocab,
+    int32_t* out_tokens,
+    int32_t* out_keep_lens,
+    void* stream
+) {
+    if (batch <= 0 || k_steps < 2 || vocab <= 0
+        || !verify_logits || !draft_ids || !draft_q_ids || !draft_q_probs
+        || !sample_params_dev || !out_tokens || !out_keep_lens) {
+        return set_err(cudaErrorInvalidValue, "barbatos_spec_reject_verify_f32 invalid args");
+    }
+    const int64_t total_rows_64 = (int64_t)batch * (int64_t)k_steps;
+    if (total_rows_64 <= 0 || total_rows_64 > kSplitMaxRows) {
+        return set_err(cudaErrorInvalidValue, "barbatos_spec_reject_verify_f32 total_rows exceeds kSplitMaxRows");
+    }
+    const int32_t total_rows = (int32_t)total_rows_64;
+    cudaError_t err = cudaSuccess;
+    if (vocab >= kSplitMinVocab) {
+        err = barbatos_launch_pdl(
+            argmax_f32_part_kernel, dim3((uint32_t)kSplitChunks, (uint32_t)total_rows), dim3(256), 0, stream,
+            verify_logits, vocab, (int32_t)1);
+        if (err != cudaSuccess) return set_err(err, "spec_reject_part1");
+        err = barbatos_launch_pdl(
+            argmax_f32_merge_kernel, dim3((uint32_t)total_rows), dim3(64), 0, stream,
+            (int32_t*)nullptr, (int32_t)0);
+        if (err != cudaSuccess) return set_err(err, "spec_reject_merge1");
+        err = barbatos_launch_pdl(
+            spec_reject_pass2_part_kernel, dim3((uint32_t)kSplitChunks, (uint32_t)total_rows), dim3(256), 0, stream,
+            verify_logits, vocab, (const SampleTopKpParams*)sample_params_dev);
+        if (err != cudaSuccess) return set_err(err, "spec_reject_pass2_part");
+        err = barbatos_launch_pdl(
+            spec_reject_row_kernel, dim3((uint32_t)total_rows), dim3(256), 0, stream,
+            verify_logits, draft_ids, draft_q_ids, draft_q_probs,
+            (const SampleTopKpParams*)sample_params_dev, k_steps, vocab);
+        if (err != cudaSuccess) return set_err(err, "spec_reject_row");
+    } else {
+        err = barbatos_launch_pdl(
+            spec_reject_single_cta_kernel, dim3((uint32_t)total_rows), dim3(256), 0, stream,
+            verify_logits, draft_ids, draft_q_ids, draft_q_probs,
+            (const SampleTopKpParams*)sample_params_dev, k_steps, vocab);
+        if (err != cudaSuccess) return set_err(err, "spec_reject_single_cta");
+    }
+    const uint32_t merge_blocks = (uint32_t)((batch + 63) / 64);
+    err = barbatos_launch_pdl(
+        spec_reject_merge_lanes_kernel, dim3(merge_blocks), dim3(64), 0, stream,
+        draft_ids, valid_drafts_dev, batch, k_steps, out_tokens, out_keep_lens);
+    return set_err(err, "spec_reject_merge_lanes");
 }
 
 int32_t barbatos_graph_begin_capture(void* stream) {

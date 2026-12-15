@@ -127,14 +127,22 @@ fn splitmix64(mut x: u64) -> u64 {
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
-pub(super) struct SampleTopKpParamsGpu {
-    pub(super) inv_temp: f32,
-    pub(super) min_p: f32,
-    pub(super) top_p: f32,
-    pub(super) top_k: i32,
-    pub(super) seed: u64,
-    pub(super) per_row: u32,
-    pub(super) pad: u32,
+pub(crate) struct SampleTopKpParamsGpu {
+    pub(crate) inv_temp: f32,
+    pub(crate) min_p: f32,
+    pub(crate) top_p: f32,
+    pub(crate) top_k: i32,
+    pub(crate) seed: u64,
+    pub(crate) per_row: u32,
+    pub(crate) pad: u32,
+}
+
+#[inline]
+pub(super) fn slot_has_active_penalties(
+    slot: &Qwen4SlotStateGpu,
+    sampling: Qwen4SamplingParams,
+) -> bool {
+    (sampling.has_penalties() && !slot.gen_penalty_counts.is_empty()) || sampling.has_bans()
 }
 
 impl Qwen4Executor {
@@ -322,6 +330,99 @@ impl Qwen4Executor {
                 };
                 for r in 0..rows_per_lane {
                     descs_slice[bi * rows_per_lane + r] = desc;
+                }
+            }
+        }
+        if cursor > 0 {
+            self.scratch.pen_ids_dev.copy_from_host_async(
+                &self.scratch.pen_ids_pinned.as_slice()[..cursor * 4],
+                &self.stream,
+            )?;
+            self.scratch.pen_counts_dev.copy_from_host_async(
+                &self.scratch.pen_counts_pinned.as_slice()[..cursor * 2],
+                &self.stream,
+            )?;
+        }
+        self.scratch.pen_descs_dev.copy_from_host_async(
+            &self.scratch.pen_descs_pinned.as_slice()[..total_rows * desc_size],
+            &self.stream,
+        )?;
+        Ok(())
+    }
+
+    /// Stage penalties for an indexed subset of batch lanes (e.g. GPU-drafted lanes inside
+    /// `speculative_batch_step_sampled_with_overlay` when some lanes hit prompt lookup).
+    pub(super) fn stage_penalties_for_subset_slots(
+        &mut self,
+        slots: &[&mut Qwen4SlotStateGpu],
+        samplings: &[Qwen4SamplingParams],
+        lane_indices: &[usize],
+        rows_per_lane: usize,
+    ) -> Result<()> {
+        let total_rows = lane_indices.len() * rows_per_lane;
+        let desc_size = std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>();
+        let max_ids = self.scratch.pen_ids_pinned.bytes() / 4;
+        let descs_slice = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.scratch.pen_descs_pinned.as_mut_ptr()
+                    as *mut barbatos_cuda_sys::BarbatosLogitPenaltyDesc,
+                total_rows,
+            )
+        };
+        for d in descs_slice.iter_mut() {
+            *d = barbatos_cuda_sys::BarbatosLogitPenaltyDesc::default();
+        }
+        let ids_p = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.scratch.pen_ids_pinned.as_mut_ptr() as *mut i32,
+                max_ids,
+            )
+        };
+        let cnts_p = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.scratch.pen_counts_pinned.as_mut_ptr() as *mut u16,
+                max_ids,
+            )
+        };
+        let mut cursor = 0usize;
+        for (out_bi, &bi) in lane_indices.iter().enumerate() {
+            let s = &slots[bi];
+            let sp = samplings[bi];
+            let ban_n = (sp.banned_len as usize).min(sp.banned_tokens.len());
+            let has_pen = sp.has_penalties() && !s.gen_penalty_counts.is_empty();
+            if has_pen || ban_n > 0 {
+                let off = cursor;
+                let max_pen = QWEN4_PENALTY_MAX_UNIQUE.saturating_sub(ban_n);
+                if has_pen {
+                    let n_entries = s.gen_penalty_counts.len().min(max_pen);
+                    for (&tok, &cnt) in s.gen_penalty_counts.iter().take(n_entries) {
+                        if cursor < max_ids {
+                            ids_p[cursor] = tok as i32;
+                            cnts_p[cursor] = cnt.min(0xFFFE);
+                            cursor += 1;
+                        }
+                    }
+                }
+                for &btok in &sp.banned_tokens[..ban_n] {
+                    if cursor < max_ids {
+                        ids_p[cursor] = btok as i32;
+                        cnts_p[cursor] = 0xFFFFu16;
+                        cursor += 1;
+                    }
+                }
+                let n_total = cursor - off;
+                let desc = barbatos_cuda_sys::BarbatosLogitPenaltyDesc {
+                    presence_penalty: sp.presence_penalty,
+                    frequency_penalty: sp.frequency_penalty,
+                    repetition_penalty: sp.repetition_penalty,
+                    n_entries: n_total as i32,
+                    entry_offset: off as i32,
+                    pad0: if ban_n > 0 { 1 } else { 0 },
+                    pad1: 0,
+                    pad2: 0,
+                };
+                for r in 0..rows_per_lane {
+                    descs_slice[out_bi * rows_per_lane + r] = desc;
                 }
             }
         }
