@@ -1199,13 +1199,13 @@ impl Qwen4Executor {
             }
             Qwen4SlotTarget::PackedSpec { slots, .. } => {
                 for (bi, s) in slots.iter_mut().enumerate() {
-                    if n_lin_visits > s.gdn_ssm.len()
+                    if n_lin_visits > s.gdn_ssm_len()
                         || n_lin_visits > s.gdn_conv.len()
                         || n_full_visits > s.qsa_k.len()
                     {
                         bail!(
                             "Qwen4SlotStateGpu[packed-spec {bi}] capacity exceeded (passes={eff_passes}: need {n_lin_visits} lin / {n_full_visits} full, allocated {} / {})",
-                            s.gdn_ssm.len(),
+                            s.gdn_ssm_len(),
                             s.qsa_k.len()
                         );
                     }
