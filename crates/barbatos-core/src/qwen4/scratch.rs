@@ -8,7 +8,7 @@ use crate::qwen4_weights::{Qwen4PleLayerWeights, Qwen4Weights};
 
 use super::sampling::{SampleTopKpParamsGpu, QWEN4_PENALTY_MAX_UNIQUE};
 use super::slot::QsaBatchSlotGpu;
-use super::{QWEN4_BATCH_SPEC_MAX_K, QWEN4_BATCH_SPEC_MAX_SNAPS};
+use super::QWEN4_BATCH_SPEC_MAX_K;
 
 // The QSA batch kernel indexes one 1.5 MiB region per *target row*,
 // not per request. Keep its address stable when decode logits grow.
@@ -361,14 +361,16 @@ impl Qwen4BatchSpecBuf {
             (g.ssm_key_heads + g.ssm_val_heads) * g.ssm_head_dim + 2 * g.ssm_val_heads;
         let conv_dim = (g.ssm_key_heads * 2 + g.ssm_val_heads) * g.ssm_head_dim;
         let conv_step_elems = conv_dim * (g.ssm_conv_kernel - 1);
-        let rows = super::verify_row_capacity(super::qwen4_batch_spec_max_b());
+        let max_b = super::qwen4_batch_spec_max_b();
+        let rows = super::verify_row_capacity(max_b);
+        let snaps = super::verify_snap_capacity(max_b);
         let gdn_log_all = DeviceBuf::alloc(n_lin * rows * log_row_elems * 4)?;
         let gdn_conv_snaps_all = DeviceBuf::alloc(
-            n_lin * QWEN4_BATCH_SPEC_MAX_SNAPS * conv_step_elems * 4,
+            n_lin * snaps * conv_step_elems * 4,
         )?;
-        // GDN uses packed B*(K-1) above (at most 18). PLE uses a fixed
+        // GDN uses packed B*(K-1) above (18 for <=SPEC16, 24 for SPEC24). PLE uses a fixed
         // stride of MAX_K-1 per lane; keep the default allocation when off.
-        let lanes = super::qwen4_batch_spec_max_b();
+        let lanes = max_b;
         let ple_conv_snaps = DeviceBuf::alloc(
             lanes * (QWEN4_BATCH_SPEC_MAX_K - 1) * g.hc_count * g.n_embd * 9 * 4,
         )?;

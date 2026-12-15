@@ -38,18 +38,31 @@ impl Paths {
         let Some((b, 2)) = spec else {
             return Self::default();
         };
-        if !cuda
-            || cap != 16
-            || !(13..=16).contains(&b)
-            || rows != b * 2
-            || geom != (2048, 4, 256, 512)
-        {
+        if !cuda || b.checked_mul(2) != Some(rows) || geom != (2048, 4, 256, 512) {
             return Self::default();
         }
-        Self {
-            head: self.hc && self.head,
-            ..self
+        if cap == super::QWEN4_BATCH_SPEC_MAX_B_SPEC24
+            && (super::QWEN4_BATCH_SPEC_MAX_B_EXTENDED + 1..=super::QWEN4_BATCH_SPEC_MAX_B_SPEC24)
+                .contains(&b)
+        {
+            return Self {
+                hc: true,
+                shared: true,
+                head: true,
+                gemm: true,
+                decode64: true,
+            };
         }
+        if (cap == super::QWEN4_BATCH_SPEC_MAX_B_EXTENDED
+            || cap == super::QWEN4_BATCH_SPEC_MAX_B_SPEC24)
+            && (13..=super::QWEN4_BATCH_SPEC_MAX_B_EXTENDED).contains(&b)
+        {
+            return Self {
+                head: self.hc && self.head,
+                ..self
+            };
+        }
+        Self::default()
     }
 
     /// Pure opt-in activation for the 64-lane batch decode kernels
@@ -91,6 +104,8 @@ pub(super) fn bf16_gemm32_enabled() -> bool {
 pub struct SpecFlagsSnapshot {
     pub wide_spec: bool,
     pub spec16: bool,
+    pub spec24: bool,
+    pub mixed_spec: bool,
     pub draft_lru: bool,
     pub hc32: bool,
     pub shexp32: bool,
@@ -106,10 +121,14 @@ impl SpecFlagsSnapshot {
         *SNAP.get_or_init(|| {
             let enabled = |name| std::env::var(name).as_deref() == Ok("1");
             let paths = Paths::configured();
+            let wide_spec = cfg!(target_os = "linux")
+                && enabled("BARBATOS_QWEN4_WIDE_SPEC_BATCH");
+            let spec16 = enabled("BARBATOS_QWEN4_SPEC16");
             Self {
-                wide_spec: cfg!(target_os = "linux")
-                    && enabled("BARBATOS_QWEN4_WIDE_SPEC_BATCH"),
-                spec16: enabled("BARBATOS_QWEN4_SPEC16"),
+                wide_spec,
+                spec16,
+                spec24: wide_spec && spec16 && enabled("BARBATOS_QWEN4_SPEC24"),
+                mixed_spec: super::qwen4_mixed_spec_enabled(),
                 draft_lru: enabled("BARBATOS_QWEN4_DRAFT_LRU"),
                 hc32: paths.hc,
                 shexp32: paths.shared,
@@ -193,6 +212,8 @@ mod tests {
         for key in [
             "wide_spec",
             "spec16",
+            "spec24",
+            "mixed_spec",
             "draft_lru",
             "hc32",
             "shexp32",
@@ -203,7 +224,7 @@ mod tests {
         ] {
             assert!(obj.contains_key(key), "missing key {key}");
         }
-        assert_eq!(obj.len(), 9);
+        assert_eq!(obj.len(), 11);
     }
 
     #[test]
@@ -271,5 +292,38 @@ mod tests {
         let base = Paths::configured();
         assert!(!base.decode64);
         assert_eq!(Paths::for_batch_decode64(true, 24, 32, G), Paths::default());
+    }
+
+    #[test]
+    fn spec24_routes_rows_34_to_48_into_batch64_kernels() {
+        let off = Paths::default();
+        let decode64_all = Paths {
+            hc: true,
+            shared: true,
+            head: true,
+            gemm: true,
+            decode64: true,
+        };
+        for b in 0..=28 {
+            for k in 0..=4 {
+                let got_off_base = off.for_target(true, 24, Some((b, k)), b * k, G);
+                let got_all_base = ALL.for_target(true, 24, Some((b, k)), b * k, G);
+                if k == 2 && (17..=24).contains(&b) {
+                    assert_eq!(got_off_base, decode64_all, "SPEC24 B={b} K=2 must force batch64");
+                    assert_eq!(got_all_base, decode64_all, "SPEC24 B={b} K=2 must force batch64");
+                } else if k == 2 && (13..=16).contains(&b) {
+                    assert_eq!(got_off_base, off);
+                    assert_eq!(got_all_base, ALL);
+                } else {
+                    assert_eq!(got_off_base, off);
+                    assert_eq!(got_all_base, off);
+                }
+            }
+        }
+        // Non-CUDA, mismatched rows, or wrong geometry must stay off.
+        assert_eq!(off.for_target(false, 24, Some((24, 2)), 48, G), off);
+        assert_eq!(off.for_target(true, 24, Some((24, 2)), 47, G), off);
+        assert_eq!(off.for_target(true, 24, Some((24, 2)), 48, (1024, 4, 256, 512)), off);
+        assert_eq!(off.for_target(true, 16, Some((17, 2)), 34, G), off);
     }
 }
