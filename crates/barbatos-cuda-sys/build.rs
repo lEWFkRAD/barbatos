@@ -336,6 +336,7 @@ fn build_cuda_unix() {
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-changed={}", src_dir.display());
     println!("cargo:rerun-if-changed={}", include_dir.display());
+    println!("cargo:rerun-if-changed={}", src_dir.join("moe_mxf4.cu").display());
 
     let (_header_files, cu_files, header_mtime) = collect_cuda_sources(&include_dir, &src_dir);
     let nvcc = env::var("NVCC").unwrap_or_else(|_| {
@@ -445,6 +446,7 @@ fn build_cuda_msvc() {
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-changed={}", src_dir.display());
     println!("cargo:rerun-if-changed={}", include_dir.display());
+    println!("cargo:rerun-if-changed={}", src_dir.join("moe_mxf4.cu").display());
 
     let cuda_path = env::var("CUDA_PATH").unwrap_or_default();
     let nvcc = env::var("NVCC").unwrap_or_else(|_| {
