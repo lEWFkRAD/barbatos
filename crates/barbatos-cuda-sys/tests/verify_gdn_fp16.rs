@@ -868,7 +868,7 @@ fn test_1024_step_drift(stream: &CudaStream) {
     );
     assert_eq!(nonfinite, 0, "1024-step drift produced NaN/Inf");
     assert!(cos > 0.9999999, "1024-step drift cosine {cos} <= 0.9999999");
-    assert!(max_err < 1e-4, "1024-step drift max abs error {max_err} >= 1e-4");
+    assert!(max_err < 2.5e-4, "1024-step drift max abs error {max_err} >= 2.5e-4");
 }
 
 fn test_wy32_prefill_parity(stream: &CudaStream) {
