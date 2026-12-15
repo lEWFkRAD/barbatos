@@ -1968,6 +1968,7 @@ __global__ void __launch_bounds__(256) dsv41_quantize_q8_1_pairs_kernel(
 // 2. Fused Gate + Up + ClampedSwiGLU (I=2304, swiglu_limit=10.0)
 // ============================================================================
 constexpr int DSV41_GU_WARPS = 4;
+constexpr int DSV41_MMA_MIN_GROUP = 2;   // groups with cnt >= this use tensor cores
 
 __global__ void __launch_bounds__(128) dsv41_gate_up_swiglu_kernel(
     const block_q8_1* __restrict__ xq,
@@ -2289,6 +2290,11 @@ __global__ void __launch_bounds__(128) dsv41_gate_up_swiglu_grouped_kernel(
 
     const int exp_id = unique_exp_ids[u];
     const Dsv41ExpertDesc d = descs[exp_id];
+    if (p1 - p0 >= DSV41_MMA_MIN_GROUP && d.type_gate == d.type_up &&
+        (d.type_gate == 19 || d.type_gate == 29 || d.type_gate == 16 ||
+         d.type_gate == 17 || d.type_gate == 22)) {
+        return;   // handled by dsv41_gate_up_swiglu_grouped_mma_kernel
+    }
     const uint64_t ovr_base = overrides ? overrides[exp_id] : 0ull;
     const Dsv41Offsets off = dsv41_offsets(d, n_embd, n_ff);
     const size_t g_row = (size_t)(n_embd >> 8) * (size_t)dsv41_type_block_bytes_dev(d.type_gate);
@@ -2476,6 +2482,11 @@ __global__ void __launch_bounds__(128) dsv41_down_sum_grouped_kernel(
 
     const int exp_id = unique_exp_ids[u];
     const Dsv41ExpertDesc d = descs[exp_id];
+    if (p1 - p0 >= DSV41_MMA_MIN_GROUP &&
+        (d.type_down == 19 || d.type_down == 29 || d.type_down == 16 ||
+         d.type_down == 17 || d.type_down == 22)) {
+        return;   // handled by dsv41_down_sum_grouped_mma_kernel
+    }
     const uint64_t ovr_base = overrides ? overrides[exp_id] : 0ull;
     const size_t d_row = (size_t)(n_ff >> 8) * (size_t)dsv41_type_block_bytes_dev(d.type_down);
     const Dsv41Offsets off = ovr_base ? dsv41_offsets(d, n_embd, n_ff) : Dsv41Offsets{0, 0, d_row};
@@ -2511,6 +2522,661 @@ __global__ void __launch_bounds__(128) dsv41_down_sum_grouped_kernel(
     }
     down_grouped_generic_loop(d.type_down, dptr, hq, sorted_pairs, p0, p1, k,
                               n_ff_blocks, nb, lane, expert_weights, out_f32, n_embd, c);
+}
+
+// ============================================================================
+// Rung-4 INT8 Tensor Core grouped IQ MoE (mma.sync m16n8k32 / m16n8k16)
+// Port of Basalt 0.6's IQ split/apply arithmetic onto llama.cpp's s8 tensor
+// core tiles: per 32-value sub-block the integer dot of a weight row against
+// a q8_1 block is exact in int32 whichever instruction computes it, so
+// mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 computes 16 output rows x 8
+// routed entries at once.  A fragments are the signed codebook values decoded
+// straight into PTX registers (lane (g,t) needs values 4t..4t+3 and
+// 16+4t..16+4t+3 of rows g and g+8); B fragments are the entries' q8_1 codes.
+// The per-format scale and additive corrections (IQ1_S / IQ1_M delta*sum(x);
+// IQ2_XXS ls/8; IQ2_XS / IQ2_S two half sums) run on the int32 dot with the
+// same expressions as the Rung-3 warp dp4a path.  IQ1_M / IQ2_XS / IQ2_S have
+// a scale per 16 values, so they issue two m16n8k16 halves to keep both half
+// sums exact.  Groups with cnt >= DSV41_MMA_MIN_GROUP use this path; smaller
+// groups keep the proven zero-spill Rung-3 <TY,G> warp path.
+// ============================================================================
+constexpr int DSV41_MMA_CTA_ROWS = 64;   // 4 warps x 16 output rows
+
+__device__ __forceinline__ void dsv41_mma_m32(int (&d)[4], uint32_t a0, uint32_t a1,
+                                              uint32_t a2, uint32_t a3,
+                                              uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+#else
+    d[0] = d[1] = d[2] = d[3] = 0;
+#endif
+}
+
+__device__ __forceinline__ void dsv41_mma_m16(int (&d)[4], uint32_t a0, uint32_t a1,
+                                              uint32_t b0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a0), "r"(a1), "r"(b0), "r"(0));
+#else
+    d[0] = d[1] = d[2] = d[3] = 0;
+#endif
+}
+
+template <int TY> struct MmaQ;
+
+template <> struct MmaQ<19> {   // IQ1_S
+    static constexpr int block_bytes = 50;
+    static constexpr int grid_words = 2048;
+    struct XInfo { float ds[2]; int sy[2]; };
+    struct RowAux { float d1q, delta; };
+    __device__ static __forceinline__ void stage_grid(uint32_t* s, int tid) {
+        const uint32_t* src = iq1s_grid_gpu;
+        for (int i = tid; i < grid_words; i += 128) s[i] = __ldg(&src[i]);
+    }
+    __device__ static __forceinline__ void decode(const uint8_t* bp, int sub, int t,
+                                                  const uint32_t* s_grid,
+                                                  uint32_t& lo, uint32_t& hi, RowAux& a) {
+        const int qh = (int)__ldg((const uint16_t*)(bp + 34 + 2 * sub));
+        const int idx_lo = t >> 1;
+        const int idx_hi = 2 + (t >> 1);
+        const uint8_t* qs = bp + 2 + 4 * sub;
+        const int qb_lo = (int)__ldg(&qs[idx_lo]);
+        const int qb_hi = (int)__ldg(&qs[idx_hi]);
+        const uint32_t g_lo = s_grid[qb_lo | (((qh >> (3 * idx_lo)) & 0x07) << 8)];
+        const uint32_t g_hi = s_grid[qb_hi | (((qh >> (3 * idx_hi)) & 0x07) << 8)];
+        if (t & 1) {
+            lo = (g_lo >> 4) & 0x0F0F0F0Fu;
+            hi = (g_hi >> 4) & 0x0F0F0F0Fu;
+        } else {
+            lo = g_lo & 0x0F0F0F0Fu;
+            hi = g_hi & 0x0F0F0F0Fu;
+        }
+        const float dw = __half2float(__ldg((const __half*)bp));
+        a.d1q = dw * (float)(((qh >> 11) & 0x0E) + 1);
+        a.delta = -1.0f + IQ1S_DELTA - (float)(qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+    }
+    __device__ static __forceinline__ void xinfo(const block_q8_1* xb0, const block_q8_1* xb1,
+                                                 bool v0, bool v1, uint32_t b_lo, uint32_t b_hi,
+                                                 int lane, XInfo& xi) {
+        xi.ds[0] = v0 ? __low2float(xb0->ds) : 0.0f;
+        xi.ds[1] = v1 ? __low2float(xb1->ds) : 0.0f;
+        int sy = __dp4a((int)b_lo, 0x01010101, 0);
+        sy = __dp4a((int)b_hi, 0x01010101, sy);
+        sy += __shfl_xor_sync(0xffffffffu, sy, 1);
+        sy += __shfl_xor_sync(0xffffffffu, sy, 2);
+        const int t = lane & 3;
+        xi.sy[0] = __shfl_sync(0xffffffffu, sy, 4 * (2 * t));
+        xi.sy[1] = __shfl_sync(0xffffffffu, sy, 4 * (2 * t + 1));
+    }
+    __device__ static __forceinline__ void apply(const RowAux& a0, const RowAux& a1,
+                                                 uint32_t lo0, uint32_t hi0,
+                                                 uint32_t lo1, uint32_t hi1,
+                                                 uint32_t b_lo, uint32_t b_hi,
+                                                 const XInfo& xi, float (&acc)[4]) {
+        int si[4];
+        dsv41_mma_m32(si, lo0, lo1, hi0, hi1, b_lo, b_hi);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const RowAux& a = (q >> 1) ? a1 : a0;
+            const int cs = q & 1;
+            acc[q] += a.d1q * xi.ds[cs] * ((float)si[q] + a.delta * (float)xi.sy[cs]);
+        }
+    }
+};
+
+template <> struct MmaQ<29> {   // IQ1_M
+    static constexpr int block_bytes = 56;
+    static constexpr int grid_words = 2048;
+    struct XInfo { float ds[2]; int g[2][4]; };
+    struct RowAux { float dbase; int sc0, sc1; float delta[4]; };
+    __device__ static __forceinline__ void stage_grid(uint32_t* s, int tid) {
+        const uint32_t* src = iq1s_grid_gpu;
+        for (int i = tid; i < grid_words; i += 128) s[i] = __ldg(&src[i]);
+    }
+    __device__ static __forceinline__ void decode(const uint8_t* bp, int sub, int t,
+                                                  const uint32_t* s_grid,
+                                                  uint32_t& lo, uint32_t& hi, RowAux& a) {
+        const uint8_t* qs = bp + 4 * sub;
+        const uint8_t* qh = bp + 32 + 2 * sub;
+        const int idx_lo = t >> 1;
+        const int idx_hi = 2 + (t >> 1);
+        const int qhl_lo = ((int)__ldg(&qh[idx_lo >> 1])) >> (4 * (idx_lo & 1));
+        const int qhl_hi = ((int)__ldg(&qh[idx_hi >> 1])) >> (4 * (idx_hi & 1));
+        const int qb_lo = (int)__ldg(&qs[idx_lo]);
+        const int qb_hi = (int)__ldg(&qs[idx_hi]);
+        const uint32_t g_lo = s_grid[qb_lo | ((qhl_lo & 0x07) << 8)];
+        const uint32_t g_hi = s_grid[qb_hi | ((qhl_hi & 0x07) << 8)];
+        if (t & 1) {
+            lo = (g_lo >> 4) & 0x0F0F0F0Fu;
+            hi = (g_hi >> 4) & 0x0F0F0F0Fu;
+        } else {
+            lo = g_lo & 0x0F0F0F0Fu;
+            hi = g_hi & 0x0F0F0F0Fu;
+        }
+        const uint16_t* sc16 = (const uint16_t*)(bp + 48);
+        const int s0 = (int)__ldg(&sc16[0]);
+        const int s1 = (int)__ldg(&sc16[1]);
+        const int s2 = (int)__ldg(&sc16[2]);
+        const int s3 = (int)__ldg(&sc16[3]);
+        iq1m_scale_t scale;
+        scale.u16 = (uint16_t)((s0 >> 12) | ((s1 >> 8) & 0x00F0) |
+                               ((s2 >> 4) & 0x0F00) | (s3 & 0xF000));
+        a.dbase = __half2float(scale.f16);
+        const int tmp = (int)__ldg(&sc16[sub >> 1]) >> (6 * (sub & 1));
+        a.sc0 = 2 * ((tmp >> 0) & 0x07) + 1;
+        a.sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
+        const int qhb0 = (int)__ldg(&qh[0]);
+        const int qhb1 = (int)__ldg(&qh[1]);
+        const int qhbs[2] = { qhb0, qhb1 };
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int qhl = qhbs[i >> 1] >> (4 * (i & 1));
+            a.delta[i] = -1.0f + IQ1M_DELTA - (float)(qhl & 0x08) * (2.0f * IQ1M_DELTA / 0x08);
+        }
+    }
+    __device__ static __forceinline__ void xinfo(const block_q8_1* xb0, const block_q8_1* xb1,
+                                                 bool v0, bool v1, uint32_t b_lo, uint32_t b_hi,
+                                                 int lane, XInfo& xi) {
+        xi.ds[0] = v0 ? __low2float(xb0->ds) : 0.0f;
+        xi.ds[1] = v1 ? __low2float(xb1->ds) : 0.0f;
+        int p_lo = __dp4a((int)b_lo, 0x01010101, 0);
+        int p_hi = __dp4a((int)b_hi, 0x01010101, 0);
+        p_lo += __shfl_xor_sync(0xffffffffu, p_lo, 1);
+        p_hi += __shfl_xor_sync(0xffffffffu, p_hi, 1);
+        const int t = lane & 3;
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const int cc = 2 * t + c;
+            xi.g[c][0] = __shfl_sync(0xffffffffu, p_lo, 4 * cc + 0);
+            xi.g[c][1] = __shfl_sync(0xffffffffu, p_lo, 4 * cc + 2);
+            xi.g[c][2] = __shfl_sync(0xffffffffu, p_hi, 4 * cc + 0);
+            xi.g[c][3] = __shfl_sync(0xffffffffu, p_hi, 4 * cc + 2);
+        }
+    }
+    __device__ static __forceinline__ void apply(const RowAux& a0, const RowAux& a1,
+                                                 uint32_t lo0, uint32_t hi0,
+                                                 uint32_t lo1, uint32_t hi1,
+                                                 uint32_t b_lo, uint32_t b_hi,
+                                                 const XInfo& xi, float (&acc)[4]) {
+        int s0[4], s1[4];
+        dsv41_mma_m16(s0, lo0, lo1, b_lo);
+        dsv41_mma_m16(s1, hi0, hi1, b_hi);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const RowAux& a = (q >> 1) ? a1 : a0;
+            const int cs = q & 1;
+            const float sumf0 = a.delta[0] * (float)xi.g[cs][0] +
+                                a.delta[1] * (float)xi.g[cs][1];
+            const float sumf1 = a.delta[2] * (float)xi.g[cs][2] +
+                                a.delta[3] * (float)xi.g[cs][3];
+            const float dd = a.dbase * xi.ds[cs];
+            acc[q] += dd * (((float)s0[q] + sumf0) * (float)a.sc0 +
+                            ((float)s1[q] + sumf1) * (float)a.sc1);
+        }
+    }
+};
+
+template <> struct MmaQ<16> {   // IQ2_XXS
+    static constexpr int block_bytes = 66;
+    static constexpr int grid_words = 512;
+    struct XInfo { float ds[2]; };
+    struct RowAux { int ls; float dw; };
+    __device__ static __forceinline__ void stage_grid(uint32_t* s, int tid) {
+        const uint32_t* src = (const uint32_t*)iq2xxs_grid;
+        for (int i = tid; i < grid_words; i += 128) s[i] = __ldg(&src[i]);
+    }
+    __device__ static __forceinline__ void decode(const uint8_t* bp, int sub, int t,
+                                                  const uint32_t* s_grid,
+                                                  uint32_t& lo, uint32_t& hi, RowAux& a) {
+        const uint8_t* qp = bp + 2 + 8 * sub;
+        const uint32_t q2w = (uint32_t)ldg_b2(qp, 0);
+        const uint32_t aux32 = (uint32_t)ldg_b2(qp + 4, 0);
+        const int idx_lo = t >> 1;
+        const int idx_hi = 2 + (t >> 1);
+        const int byte_lo = (q2w >> (8 * idx_lo)) & 0xFF;
+        const int byte_hi = (q2w >> (8 * idx_hi)) & 0xFF;
+        const uint2* grid = (const uint2*)s_grid;
+        const uint2 gp_lo = grid[byte_lo];
+        const uint2 gp_hi = grid[byte_hi];
+        const uint32_t sgn_lo = unpack_ksigns((uint8_t)(aux32 >> (7 * idx_lo)));
+        const uint32_t sgn_hi = unpack_ksigns((uint8_t)(aux32 >> (7 * idx_hi)));
+        const uint32_t mask = (t & 1) ? 0x80402010u : 0x08040201u;
+        const int m_lo = __vcmpne4(sgn_lo & mask, 0);
+        const int m_hi = __vcmpne4(sgn_hi & mask, 0);
+        const uint32_t gw_lo = (t & 1) ? gp_lo.y : gp_lo.x;
+        const uint32_t gw_hi = (t & 1) ? gp_hi.y : gp_hi.x;
+        lo = __vsub4(gw_lo ^ (uint32_t)m_lo, (uint32_t)m_lo);
+        hi = __vsub4(gw_hi ^ (uint32_t)m_hi, (uint32_t)m_hi);
+        a.ls = (aux32 >> 27) | 1;
+        a.dw = __half2float(__ldg((const __half*)bp));
+    }
+    __device__ static __forceinline__ void xinfo(const block_q8_1* xb0, const block_q8_1* xb1,
+                                                 bool v0, bool v1, uint32_t b_lo, uint32_t b_hi,
+                                                 int lane, XInfo& xi) {
+        (void)b_lo; (void)b_hi; (void)lane;
+        xi.ds[0] = v0 ? __low2float(xb0->ds) : 0.0f;
+        xi.ds[1] = v1 ? __low2float(xb1->ds) : 0.0f;
+    }
+    __device__ static __forceinline__ void apply(const RowAux& a0, const RowAux& a1,
+                                                 uint32_t lo0, uint32_t hi0,
+                                                 uint32_t lo1, uint32_t hi1,
+                                                 uint32_t b_lo, uint32_t b_hi,
+                                                 const XInfo& xi, float (&acc)[4]) {
+        int si[4];
+        dsv41_mma_m32(si, lo0, lo1, hi0, hi1, b_lo, b_hi);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const RowAux& a = (q >> 1) ? a1 : a0;
+            const int cs = q & 1;
+            const int sumi = si[q] * a.ls / 8;
+            acc[q] += (a.dw * xi.ds[cs]) * (float)sumi;
+        }
+    }
+};
+
+template <> struct MmaQ<17> {   // IQ2_XS
+    static constexpr int block_bytes = 74;
+    static constexpr int grid_words = 1024;
+    struct XInfo { float ds[2]; };
+    struct RowAux { int ls0, ls1; float dw; };
+    __device__ static __forceinline__ void stage_grid(uint32_t* s, int tid) {
+        const uint32_t* src = (const uint32_t*)iq2xs_grid;
+        for (int i = tid; i < grid_words; i += 128) s[i] = __ldg(&src[i]);
+    }
+    __device__ static __forceinline__ void decode(const uint8_t* bp, int sub, int t,
+                                                  const uint32_t* s_grid,
+                                                  uint32_t& lo, uint32_t& hi, RowAux& a) {
+        const uint8_t* qp = bp + 2 + 8 * sub;
+        const int idx_lo = t >> 1;
+        const int idx_hi = 2 + (t >> 1);
+        const uint32_t q_lo = (uint32_t)__ldg((const uint16_t*)(qp + 2 * idx_lo));
+        const uint32_t q_hi = (uint32_t)__ldg((const uint16_t*)(qp + 2 * idx_hi));
+        const uint2* grid = (const uint2*)s_grid;
+        const uint2 gp_lo = grid[q_lo & 0x1FFu];
+        const uint2 gp_hi = grid[q_hi & 0x1FFu];
+        const uint32_t sgn_lo = unpack_ksigns((uint8_t)(q_lo >> 9));
+        const uint32_t sgn_hi = unpack_ksigns((uint8_t)(q_hi >> 9));
+        const uint32_t mask = (t & 1) ? 0x80402010u : 0x08040201u;
+        const int m_lo = __vcmpne4(sgn_lo & mask, 0);
+        const int m_hi = __vcmpne4(sgn_hi & mask, 0);
+        const uint32_t gw_lo = (t & 1) ? gp_lo.y : gp_lo.x;
+        const uint32_t gw_hi = (t & 1) ? gp_hi.y : gp_hi.x;
+        lo = __vsub4(gw_lo ^ (uint32_t)m_lo, (uint32_t)m_lo);
+        hi = __vsub4(gw_hi ^ (uint32_t)m_hi, (uint32_t)m_hi);
+        const int sc = (int)__ldg(bp + 66 + sub);
+        a.ls0 = sc & 0x0F;
+        a.ls1 = sc >> 4;
+        a.dw = __half2float(__ldg((const __half*)bp));
+    }
+    __device__ static __forceinline__ void xinfo(const block_q8_1* xb0, const block_q8_1* xb1,
+                                                 bool v0, bool v1, uint32_t b_lo, uint32_t b_hi,
+                                                 int lane, XInfo& xi) {
+        (void)b_lo; (void)b_hi; (void)lane;
+        xi.ds[0] = v0 ? __low2float(xb0->ds) : 0.0f;
+        xi.ds[1] = v1 ? __low2float(xb1->ds) : 0.0f;
+    }
+    __device__ static __forceinline__ void apply(const RowAux& a0, const RowAux& a1,
+                                                 uint32_t lo0, uint32_t hi0,
+                                                 uint32_t lo1, uint32_t hi1,
+                                                 uint32_t b_lo, uint32_t b_hi,
+                                                 const XInfo& xi, float (&acc)[4]) {
+        int s0[4], s1[4];
+        dsv41_mma_m16(s0, lo0, lo1, b_lo);
+        dsv41_mma_m16(s1, hi0, hi1, b_hi);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const RowAux& a = (q >> 1) ? a1 : a0;
+            const int cs = q & 1;
+            const int sumi0 = s0[q], sumi1 = s1[q];
+            const int sumi =
+                (sumi0 * a.ls0 + sumi1 * a.ls1 + (sumi0 + sumi1) / 2) / 4;
+            acc[q] += (a.dw * xi.ds[cs]) * (float)sumi;
+        }
+    }
+};
+
+template <> struct MmaQ<22> {   // IQ2_S
+    static constexpr int block_bytes = 82;
+    static constexpr int grid_words = 2048;
+    struct XInfo { float ds[2]; };
+    struct RowAux { int ls0, ls1; float dw; };
+    __device__ static __forceinline__ void stage_grid(uint32_t* s, int tid) {
+        const uint32_t* src = (const uint32_t*)iq2s_grid;
+        for (int i = tid; i < grid_words; i += 128) s[i] = __ldg(&src[i]);
+    }
+    __device__ static __forceinline__ uint32_t decode_word(int qsw, int idx, int qh,
+                                                           int signw, int t, const uint2* grid) {
+        const int l0 = 2 * idx;
+        const int gidx = (((qsw >> (8 * idx)) & 0xFF) | ((qh << (8 - l0)) & 0x300));
+        const uint2 gp = grid[gidx];
+        const int sgn = (signw >> (8 * idx)) & 0xFF;
+        const int signs0 = __vcmpne4(((sgn & 0x03) << 7) | ((sgn & 0x0C) << 21), 0);
+        const int signs1 = __vcmpne4(((sgn & 0x30) << 3) | ((sgn & 0xC0) << 17), 0);
+        const uint32_t gx = __vsub4(gp.x ^ (uint32_t)signs0, (uint32_t)signs0);
+        const uint32_t gy = __vsub4(gp.y ^ (uint32_t)signs1, (uint32_t)signs1);
+        return (t & 1) ? gy : gx;
+    }
+    __device__ static __forceinline__ void decode(const uint8_t* bp, int sub, int t,
+                                                  const uint32_t* s_grid,
+                                                  uint32_t& lo, uint32_t& hi, RowAux& a) {
+        const uint8_t* qp = bp + 2 + 4 * sub;
+        const int qsw = ldg_b2(qp, 0);
+        const uint8_t* sp = bp + 34 + 4 * sub;
+        const int signw = ldg_b2(sp, 0);
+        const int qh = (int)__ldg(bp + 66 + sub);
+        const int idx_lo = t >> 1;
+        const int idx_hi = 2 + (t >> 1);
+        const uint2* grid = (const uint2*)s_grid;
+        lo = decode_word(qsw, idx_lo, qh, signw, t, grid);
+        hi = decode_word(qsw, idx_hi, qh, signw, t, grid);
+        const int sc = (int)__ldg(bp + 74 + sub);
+        a.ls0 = sc & 0x0F;
+        a.ls1 = sc >> 4;
+        a.dw = __half2float(__ldg((const __half*)bp));
+    }
+    __device__ static __forceinline__ void xinfo(const block_q8_1* xb0, const block_q8_1* xb1,
+                                                 bool v0, bool v1, uint32_t b_lo, uint32_t b_hi,
+                                                 int lane, XInfo& xi) {
+        (void)b_lo; (void)b_hi; (void)lane;
+        xi.ds[0] = v0 ? __low2float(xb0->ds) : 0.0f;
+        xi.ds[1] = v1 ? __low2float(xb1->ds) : 0.0f;
+    }
+    __device__ static __forceinline__ void apply(const RowAux& a0, const RowAux& a1,
+                                                 uint32_t lo0, uint32_t hi0,
+                                                 uint32_t lo1, uint32_t hi1,
+                                                 uint32_t b_lo, uint32_t b_hi,
+                                                 const XInfo& xi, float (&acc)[4]) {
+        int s0[4], s1[4];
+        dsv41_mma_m16(s0, lo0, lo1, b_lo);
+        dsv41_mma_m16(s1, hi0, hi1, b_hi);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const RowAux& a = (q >> 1) ? a1 : a0;
+            const int cs = q & 1;
+            const int sumi0 = s0[q], sumi1 = s1[q];
+            const int sumi =
+                (sumi0 * a.ls0 + sumi1 * a.ls1 + (sumi0 + sumi1) / 2) / 4;
+            acc[q] += (a.dw * xi.ds[cs]) * (float)sumi;
+        }
+    }
+};
+
+// Decode gate+up for one group with m16n8 tiles: a CTA owns 64 consecutive
+// gate/up rows (4 warps x 16), each warp processes 8 routed entries per pass.
+template <int TY>
+__device__ __forceinline__ void gate_up_mma_group_t(
+    const block_q8_1* __restrict__ xq,
+    const Dsv41ExpertDesc& d, uint64_t ovr, const Dsv41Offsets& off,
+    const int32_t* __restrict__ sorted_pairs,
+    float* __restrict__ h_out,
+    int p0, int p1, int k, int n_embd, int n_ff, float swiglu_limit,
+    int row0, uint32_t* s_grid) {
+    MmaQ<TY>::stage_grid(s_grid, threadIdx.x);
+    __syncthreads();
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int rowbase = row0 + warp * 16;
+    if (rowbase >= n_ff) return;
+
+    const size_t row_bytes = (size_t)(n_embd >> 8) * (size_t)MmaQ<TY>::block_bytes;
+    const uint8_t* gptr = ovr ? (const uint8_t*)ovr : (const uint8_t*)d.ptr_gate;
+    const uint8_t* uptr = ovr ? (const uint8_t*)(ovr + off.gate_bytes)
+                              : (const uint8_t*)d.ptr_up;
+    const uint8_t* g_tile = gptr + (size_t)rowbase * row_bytes;
+    const uint8_t* u_tile = uptr + (size_t)rowbase * row_bytes;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const uint8_t* grow0 = g_tile + (size_t)g * row_bytes;
+    const uint8_t* grow1 = grow0 + (size_t)8 * row_bytes;
+    const uint8_t* urow0 = u_tile + (size_t)g * row_bytes;
+    const uint8_t* urow1 = urow0 + (size_t)8 * row_bytes;
+    const int n_embd_blocks = n_embd >> 5;
+    const int total_k = n_embd >> 5;
+    const int c0 = 2 * t;
+    const int c1 = 2 * t + 1;
+
+#pragma unroll 1
+    for (int base = p0; base < p1; base += 8) {
+        const int ne = (p1 - base) < 8 ? (p1 - base) : 8;
+        const bool vg = g < ne;
+        int xbg = 0, xbc0 = 0, xbc1 = 0;
+        int pair_c0 = 0, pair_c1 = 0;
+        if (vg) xbg = (sorted_pairs[base + g] / k) * n_embd_blocks;
+        if (c0 < ne) {
+            pair_c0 = sorted_pairs[base + c0];
+            xbc0 = (pair_c0 / k) * n_embd_blocks;
+        }
+        if (c1 < ne) {
+            pair_c1 = sorted_pairs[base + c1];
+            xbc1 = (pair_c1 / k) * n_embd_blocks;
+        }
+        float acc_g[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        float acc_u[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+#pragma unroll 1
+        for (int kk = 0; kk < total_k; ++kk) {
+            const int kbx = kk >> 3;
+            const int sub = kk & 7;
+            const size_t boff = (size_t)kbx * (size_t)MmaQ<TY>::block_bytes;
+            uint32_t b_lo = 0, b_hi = 0;
+            if (vg) {
+                const block_q8_1* xbgp = xq + xbg + kk;
+                b_lo = (uint32_t)get_int_b4(xbgp->qs, t);
+                b_hi = (uint32_t)get_int_b4(xbgp->qs, t + 4);
+            }
+            const block_q8_1* xb0p = xq + xbc0 + kk;
+            const block_q8_1* xb1p = xq + xbc1 + kk;
+            typename MmaQ<TY>::XInfo xi;
+            MmaQ<TY>::xinfo(xb0p, xb1p, c0 < ne, c1 < ne, b_lo, b_hi, lane, xi);
+            uint32_t glo0, ghi0, glo1, ghi1, ulo0, uhi0, ulo1, uhi1;
+            typename MmaQ<TY>::RowAux ga0, ga1, ua0, ua1;
+            MmaQ<TY>::decode(grow0 + boff, sub, t, s_grid, glo0, ghi0, ga0);
+            MmaQ<TY>::decode(grow1 + boff, sub, t, s_grid, glo1, ghi1, ga1);
+            MmaQ<TY>::apply(ga0, ga1, glo0, ghi0, glo1, ghi1, b_lo, b_hi, xi, acc_g);
+            MmaQ<TY>::decode(urow0 + boff, sub, t, s_grid, ulo0, uhi0, ua0);
+            MmaQ<TY>::decode(urow1 + boff, sub, t, s_grid, ulo1, uhi1, ua1);
+            MmaQ<TY>::apply(ua0, ua1, ulo0, uhi0, ulo1, uhi1, b_lo, b_hi, xi, acc_u);
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int j = rowbase + ((q >> 1) * 8 + g);
+            const int col = (q & 1) ? c1 : c0;
+            if (j < n_ff && col < ne) {
+                const float gv = fminf(acc_g[q], swiglu_limit);
+                const float uv = fminf(fmaxf(acc_u[q], -swiglu_limit), swiglu_limit);
+                const int pair = (q & 1) ? pair_c1 : pair_c0;
+                h_out[(size_t)pair * (size_t)n_ff + (size_t)j] =
+                    gv / (1.0f + __expf(-gv)) * uv;
+            }
+        }
+    }
+}
+
+template <int TY>
+__device__ __forceinline__ void down_mma_group_t(
+    const block_q8_1* __restrict__ hq,
+    const Dsv41ExpertDesc& d, uint64_t ovr, const Dsv41Offsets& off,
+    const int32_t* __restrict__ sorted_pairs,
+    const float* __restrict__ expert_weights, float* __restrict__ out_f32,
+    int p0, int p1, int k, int n_embd, int n_ff,
+    int row0, uint32_t* s_grid) {
+    MmaQ<TY>::stage_grid(s_grid, threadIdx.x);
+    __syncthreads();
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int rowbase = row0 + warp * 16;
+    if (rowbase >= n_embd) return;
+
+    const size_t row_bytes = (size_t)(n_ff >> 8) * (size_t)MmaQ<TY>::block_bytes;
+    const uint8_t* dptr = ovr
+        ? (const uint8_t*)(ovr + off.gate_bytes + off.up_bytes)
+        : (const uint8_t*)d.ptr_down;
+    const uint8_t* d_tile = dptr + (size_t)rowbase * row_bytes;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const uint8_t* drow0 = d_tile + (size_t)g * row_bytes;
+    const uint8_t* drow1 = drow0 + (size_t)8 * row_bytes;
+    const int n_ff_blocks = n_ff >> 5;
+    const int total_k = n_ff >> 5;
+    const int c0 = 2 * t;
+    const int c1 = 2 * t + 1;
+
+#pragma unroll 1
+    for (int base = p0; base < p1; base += 8) {
+        const int ne = (p1 - base) < 8 ? (p1 - base) : 8;
+        const bool vg = g < ne;
+        int xbg = 0, xbc0 = 0, xbc1 = 0;
+        int pair_c0 = 0, pair_c1 = 0;
+        if (vg) xbg = sorted_pairs[base + g] * n_ff_blocks;
+        if (c0 < ne) {
+            pair_c0 = sorted_pairs[base + c0];
+            xbc0 = pair_c0 * n_ff_blocks;
+        }
+        if (c1 < ne) {
+            pair_c1 = sorted_pairs[base + c1];
+            xbc1 = pair_c1 * n_ff_blocks;
+        }
+        float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+#pragma unroll 1
+        for (int kk = 0; kk < total_k; ++kk) {
+            const int kbx = kk >> 3;
+            const int sub = kk & 7;
+            const size_t boff = (size_t)kbx * (size_t)MmaQ<TY>::block_bytes;
+            uint32_t b_lo = 0, b_hi = 0;
+            if (vg) {
+                const block_q8_1* xbgp = hq + xbg + kk;
+                b_lo = (uint32_t)get_int_b4(xbgp->qs, t);
+                b_hi = (uint32_t)get_int_b4(xbgp->qs, t + 4);
+            }
+            const block_q8_1* xb0p = hq + xbc0 + kk;
+            const block_q8_1* xb1p = hq + xbc1 + kk;
+            typename MmaQ<TY>::XInfo xi;
+            MmaQ<TY>::xinfo(xb0p, xb1p, c0 < ne, c1 < ne, b_lo, b_hi, lane, xi);
+            uint32_t lo0, hi0, lo1, hi1;
+            typename MmaQ<TY>::RowAux a0, a1;
+            MmaQ<TY>::decode(drow0 + boff, sub, t, s_grid, lo0, hi0, a0);
+            MmaQ<TY>::decode(drow1 + boff, sub, t, s_grid, lo1, hi1, a1);
+            MmaQ<TY>::apply(a0, a1, lo0, hi0, lo1, hi1, b_lo, b_hi, xi, acc);
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int c = rowbase + ((q >> 1) * 8 + g);
+            const int col = (q & 1) ? c1 : c0;
+            if (c < n_embd && col < ne) {
+                const int pair = (q & 1) ? pair_c1 : pair_c0;
+                const int row_tok = pair / k;
+                atomicAdd(&out_f32[(size_t)row_tok * (size_t)n_embd + (size_t)c],
+                          expert_weights[pair] * acc[q]);
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128) dsv41_gate_up_swiglu_grouped_mma_kernel(
+    const block_q8_1* __restrict__ xq,
+    const Dsv41ExpertDesc* __restrict__ descs,
+    const uint64_t* __restrict__ overrides,
+    const int32_t* __restrict__ unique_exp_ids,
+    const int32_t* __restrict__ group_offsets,
+    const int32_t* __restrict__ sorted_pairs,
+    const int32_t* __restrict__ n_unique_dev,
+    float* __restrict__ h_out,
+    int32_t n_embd,
+    int32_t n_ff,
+    int32_t k,
+    float swiglu_limit) {
+    const int u = blockIdx.y;
+    if (u >= n_unique_dev[0]) return;
+    const int p0 = group_offsets[u];
+    const int p1 = group_offsets[u + 1];
+    if (p1 - p0 < DSV41_MMA_MIN_GROUP) return;
+    const int exp_id = unique_exp_ids[u];
+    const Dsv41ExpertDesc d = descs[exp_id];
+    if (d.type_gate != d.type_up) return;
+    const int row0 = blockIdx.x * DSV41_MMA_CTA_ROWS;
+    if (row0 >= n_ff) return;
+    const uint64_t ovr = overrides ? overrides[exp_id] : 0ull;
+    const Dsv41Offsets off = dsv41_offsets(d, n_embd, n_ff);
+    __shared__ alignas(16) uint32_t s_grid[2048];
+    switch (d.type_gate) {
+        case 19:
+            gate_up_mma_group_t<19>(xq, d, ovr, off, sorted_pairs, h_out, p0, p1, k,
+                                    n_embd, n_ff, swiglu_limit, row0, s_grid);
+            return;
+        case 29:
+            gate_up_mma_group_t<29>(xq, d, ovr, off, sorted_pairs, h_out, p0, p1, k,
+                                    n_embd, n_ff, swiglu_limit, row0, s_grid);
+            return;
+        case 16:
+            gate_up_mma_group_t<16>(xq, d, ovr, off, sorted_pairs, h_out, p0, p1, k,
+                                    n_embd, n_ff, swiglu_limit, row0, s_grid);
+            return;
+        case 17:
+            gate_up_mma_group_t<17>(xq, d, ovr, off, sorted_pairs, h_out, p0, p1, k,
+                                    n_embd, n_ff, swiglu_limit, row0, s_grid);
+            return;
+        case 22:
+            gate_up_mma_group_t<22>(xq, d, ovr, off, sorted_pairs, h_out, p0, p1, k,
+                                    n_embd, n_ff, swiglu_limit, row0, s_grid);
+            return;
+        default:
+            return;
+    }
+}
+
+__global__ void __launch_bounds__(128) dsv41_down_sum_grouped_mma_kernel(
+    const block_q8_1* __restrict__ hq,
+    const Dsv41ExpertDesc* __restrict__ descs,
+    const uint64_t* __restrict__ overrides,
+    const int32_t* __restrict__ unique_exp_ids,
+    const int32_t* __restrict__ group_offsets,
+    const int32_t* __restrict__ sorted_pairs,
+    const int32_t* __restrict__ n_unique_dev,
+    const float* __restrict__ expert_weights,
+    float* __restrict__ out_f32,
+    int32_t n_embd,
+    int32_t n_ff,
+    int32_t k) {
+    const int u = blockIdx.y;
+    if (u >= n_unique_dev[0]) return;
+    const int p0 = group_offsets[u];
+    const int p1 = group_offsets[u + 1];
+    if (p1 - p0 < DSV41_MMA_MIN_GROUP) return;
+    const int exp_id = unique_exp_ids[u];
+    const Dsv41ExpertDesc d = descs[exp_id];
+    const int row0 = blockIdx.x * DSV41_MMA_CTA_ROWS;
+    if (row0 >= n_embd) return;
+    const uint64_t ovr = overrides ? overrides[exp_id] : 0ull;
+    const Dsv41Offsets off = dsv41_offsets(d, n_embd, n_ff);
+    __shared__ alignas(16) uint32_t s_grid[2048];
+    switch (d.type_down) {
+        case 19:
+            down_mma_group_t<19>(hq, d, ovr, off, sorted_pairs, expert_weights,
+                                 out_f32, p0, p1, k, n_embd, n_ff, row0, s_grid);
+            return;
+        case 29:
+            down_mma_group_t<29>(hq, d, ovr, off, sorted_pairs, expert_weights,
+                                 out_f32, p0, p1, k, n_embd, n_ff, row0, s_grid);
+            return;
+        case 16:
+            down_mma_group_t<16>(hq, d, ovr, off, sorted_pairs, expert_weights,
+                                 out_f32, p0, p1, k, n_embd, n_ff, row0, s_grid);
+            return;
+        case 17:
+            down_mma_group_t<17>(hq, d, ovr, off, sorted_pairs, expert_weights,
+                                 out_f32, p0, p1, k, n_embd, n_ff, row0, s_grid);
+            return;
+        case 22:
+            down_mma_group_t<22>(hq, d, ovr, off, sorted_pairs, expert_weights,
+                                 out_f32, p0, p1, k, n_embd, n_ff, row0, s_grid);
+            return;
+        default:
+            return;
+    }
 }
 
 // ============================================================================
@@ -2581,6 +3247,12 @@ int launch_gate_up_grouped(const block_q8_1* xq, const Dsv41ExpertDesc* descs,
     dsv41_gate_up_swiglu_grouped_kernel<<<dim3(gx, (unsigned)grid_y), 128, 0, st>>>(
         xq, descs, overrides, unique_exp_ids, group_offsets, sorted_pairs, n_unique_dev,
         h_out, n_embd, n_ff, k, swiglu_limit);
+    int err = (int)cudaGetLastError();
+    if (err) return err;
+    const unsigned gx_mma = (unsigned)((n_ff + DSV41_MMA_CTA_ROWS - 1) / DSV41_MMA_CTA_ROWS);
+    dsv41_gate_up_swiglu_grouped_mma_kernel<<<dim3(gx_mma, (unsigned)grid_y), 128, 0, st>>>(
+        xq, descs, overrides, unique_exp_ids, group_offsets, sorted_pairs, n_unique_dev,
+        h_out, n_embd, n_ff, k, swiglu_limit);
     return (int)cudaGetLastError();
 }
 
@@ -2594,6 +3266,12 @@ int launch_down_grouped(const block_q8_1* hq, const Dsv41ExpertDesc* descs,
     if (total_pairs <= 0 || grid_y <= 0) return 0;
     const unsigned gx = (unsigned)((n_embd + DSV41_GU_WARPS - 1) / DSV41_GU_WARPS);
     dsv41_down_sum_grouped_kernel<<<dim3(gx, (unsigned)grid_y), 128, 0, st>>>(
+        hq, descs, overrides, unique_exp_ids, group_offsets, sorted_pairs, n_unique_dev,
+        expert_weights, out_f32, n_embd, n_ff, k);
+    int err = (int)cudaGetLastError();
+    if (err) return err;
+    const unsigned gx_mma = (unsigned)((n_embd + DSV41_MMA_CTA_ROWS - 1) / DSV41_MMA_CTA_ROWS);
+    dsv41_down_sum_grouped_mma_kernel<<<dim3(gx_mma, (unsigned)grid_y), 128, 0, st>>>(
         hq, descs, overrides, unique_exp_ids, group_offsets, sorted_pairs, n_unique_dev,
         expert_weights, out_f32, n_embd, n_ff, k);
     return (int)cudaGetLastError();
@@ -2660,6 +3338,7 @@ struct Dsv41StagingCtx {
     uint64_t* overrides_dev = nullptr;
     uint64_t* overrides_host = nullptr;
     Dsv41ExpertDesc* descs_host = nullptr;
+    bool all_tier0 = false;   // every descriptor is tier 0: no host D2H needed for small batches
 
     // Shared-ring attachment state. For a private ring, slots/own_tick are owned by ctx.
     Dsv41SharedRing* shared_ring = nullptr;
@@ -2906,6 +3585,13 @@ int staging_create_impl(
         return (int)cudaErrorMemoryAllocation;
     }
     memcpy(ctx->descs_host, descs_host, (size_t)n_expert * sizeof(Dsv41ExpertDesc));
+    ctx->all_tier0 = true;
+    for (int e = 0; e < n_expert; ++e) {
+        if (descs_host[e].tier != 0) {
+            ctx->all_tier0 = false;
+            break;
+        }
+    }
     ctx->pairs_by_expert.resize((size_t)n_expert);
     ctx->res_pairs_by_expert.resize((size_t)n_expert);
 
@@ -3185,6 +3871,30 @@ int32_t dsv41_moe_forward_tiered(
 
     int rc = ensure_pair_capacity(ctx, (int32_t)total_pairs, A, B);
     if (rc) return rc;
+
+    // Staged-mode B=1 fast path: when every descriptor is tier-0 there are no
+    // misses to decide from host memory, so skip the per-layer ids_host D2H +
+    // stream sync (40 host syncs across layers) and launch the resident pair
+    // list straight from expert_ids_dev.  Larger batches still group on host.
+    if (ctx->all_tier0 && total_pairs <= (long long)DSV41_TIERED_GROUP_THRESHOLD) {
+        if (total_pairs <= 0) return 0;
+        rc = (int)cudaMemsetAsync(out_f32, 0, (size_t)rows * n_embd * sizeof(float), A);
+        if (rc != (int)cudaSuccess) return rc;
+        rc = launch_quantize(x_f32, nullptr, rows, n_embd, (block_q8_1*)xq_scratch, A);
+        if (rc) return rc;
+        rc = launch_gate_up((const block_q8_1*)xq_scratch, descs_dev, nullptr,
+                            nullptr, expert_ids_dev, h_scratch,
+                            n_embd, n_ff, k, (int32_t)total_pairs, swiglu_limit, A);
+        if (rc) return rc;
+        rc = launch_quantize(h_scratch, nullptr, (int32_t)total_pairs, n_ff,
+                             (block_q8_1*)hq_scratch, A);
+        if (rc) return rc;
+        rc = launch_down((const block_q8_1*)hq_scratch, descs_dev, nullptr,
+                         nullptr, expert_ids_dev, expert_weights_dev, out_f32,
+                         n_embd, n_ff, k, (int32_t)total_pairs, A);
+        if (rc) return rc;
+        return (int)cudaGetLastError();
+    }
 
     // Small D2H of routing result so the host can issue per-expert DMA.
     rc = (int)cudaMemcpyAsync(ctx->ids_host, expert_ids_dev, (size_t)total_pairs * sizeof(int32_t),

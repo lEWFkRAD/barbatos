@@ -104,9 +104,7 @@ pub struct Dsv41ExecutorConfig {
     pub profile_path: Option<PathBuf>,
     /// Flush cadence in completed steps (`0` = never periodic; shutdown only).
     pub profile_flush_interval_steps: u64,
-    /// Allow cross-slot prefix hits to skip prefill. Disabled by default until
-    /// per-slot GPU KV / SWA / indexer / compressor-state copy is implemented:
-    /// a new slot's GPU buffers do not contain the reused prefix yet.
+    /// Enable verified physical donor reuse, including same-slot continuations.
     pub allow_cross_slot_prefix_reuse: bool,
 }
 
@@ -120,7 +118,7 @@ impl Default for Dsv41ExecutorConfig {
             stop_token_ids: Vec::new(),
             profile_path: None,
             profile_flush_interval_steps: 512,
-            allow_cross_slot_prefix_reuse: false,
+            allow_cross_slot_prefix_reuse: true,
         }
     }
 }
@@ -519,6 +517,38 @@ pub fn compute_sample_rows(plan: &Dsv41StepBatch) -> (Vec<usize>, Vec<Option<usi
     (rows, per_seg)
 }
 
+#[derive(Debug)]
+struct LivePrefix {
+    // Rewinding cannot resurrect overwritten rows, even across multiple forks.
+    ring_floor: usize,
+    ids: Vec<i32>,
+    snapshot: SlotEngramSnapshot,
+}
+
+impl LivePrefix {
+    fn verified(&self, prompt: &[i32]) -> Option<SlotEngramState> {
+        let end = self.ids.len();
+        if self.snapshot.prefix_len != end {
+            return None;
+        }
+        self.snapshot.restore(&self.ids).ok()?;
+        let mut p = self.ids.iter().zip(prompt).take(prompt.len().saturating_sub(1))
+            .take_while(|(a, b)| a == b).count();
+        if p == end && p != 0 {
+            return self.snapshot.restore(prompt).ok();
+        }
+        // A later ratio-2 partial cannot stand in for an earlier one.
+        // Replay from a complete pair, only if all 128 history rows survive.
+        p &= !1;
+        if p == 0 || self.ring_floor.max(end.saturating_sub(136)) > p.saturating_sub(128) {
+            return None;
+        }
+        let mut state = SlotEngramState::new();
+        state.set_from_prefix(prompt, p).ok()?;
+        Some(state)
+    }
+}
+
 /// FNV-1a 64-bit hash of a token prefix (used to key Engram snapshots).
 pub fn engram_prefix_hash(tokens: &[i32]) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -713,6 +743,7 @@ pub struct Dsv41Executor {
     pub config: Dsv41ExecutorConfig,
     pub runtimes: Vec<Dsv41SlotRuntime>,
     pub prefix_snapshots: HashMap<u64, SlotEngramSnapshot>,
+    live_prefixes: HashMap<usize, LivePrefix>,
     pub steps_run: u64,
     pub profile_dirty: bool,
     pub last_profile_flush_step: u64,
@@ -762,6 +793,7 @@ impl Dsv41Executor {
             config,
             runtimes,
             prefix_snapshots: HashMap::new(),
+            live_prefixes: HashMap::new(),
             steps_run: 0,
             profile_dirty: false,
             last_profile_flush_step: 0,
@@ -810,35 +842,42 @@ impl Dsv41Executor {
             .slot(slot_id)
             .ok_or_else(|| anyhow::anyhow!("slot {slot_id} missing after admit"))?
             .pos;
-        let (mut start_pos, forced_cold_restart) = admit_prefix_start_pos(
-            tokens.len(),
-            slot_pos,
-            self.pool.config().prefix_chunk_tokens,
-            self.config.allow_cross_slot_prefix_reuse,
-        );
-        let mut cold_restart = forced_cold_restart;
-        let state = if forced_cold_restart {
-            // Cross-slot prefix reuse is disabled: the newly assigned slot's
-            // GPU KV/SWA/indexer/compressor buffers do not contain the prefix,
-            // so always cold-prefill from position 0 with clean state.
-            self.zero_slot_compressor_state(slot_id)?;
-            self.prefix_snapshots.retain(|_, s| s.prefix_len <= 0);
-            SlotEngramState::new()
-        } else {
-            match resolve_engram_prefix(&self.prefix_snapshots, tokens, start_pos) {
-                Dsv41PrefixResolution::Snapshot(st) | Dsv41PrefixResolution::Derived(st) => st,
-                Dsv41PrefixResolution::ColdRestart => {
-                    cold_restart = true;
-                    start_pos = 0;
-                    // Stale compressor partial-group state must not leak into a
-                    // cold prefill; zero the slot's 4 compressor states.
-                    self.zero_slot_compressor_state(slot_id)?;
-                    self.prefix_snapshots
-                        .retain(|_, s| s.prefix_len <= start_pos);
-                    SlotEngramState::new()
-                }
+        // Pool hashes describe logical occupancy, not resident device bytes.
+        let enabled = self.config.allow_cross_slot_prefix_reuse;
+        let donor = self.live_prefixes.iter().filter(|_| enabled)
+            .filter_map(|(&src, live)| Some((src, live.verified(tokens)?, live.ids.len(), live.ring_floor)))
+            .max_by_key(|(src, st, _, _)| (st.next_pos, *src == slot_id));
+        self.live_prefixes.remove(&slot_id);
+        let mut state = SlotEngramState::new();
+        let had_donor = donor.is_some();
+        let mut ring_floor = 0;
+        if let Some((src, candidate, end, floor)) = donor {
+            let p = candidate.next_pos;
+            let copied = src == slot_id || self.weights.kv_pool.copy_prefix_from_slot(
+                src, slot_id, p, &self.weights.geometry, &self.stream_a,
+            ).is_ok();
+            if src != slot_id {
+                self.stream_a.sync()?;
             }
-        };
+            if copied && !matches!(resolve_engram_prefix(&self.prefix_snapshots, tokens, p),
+                Dsv41PrefixResolution::ColdRestart) {
+                if p < end {
+                    self.zero_slot_compressor_state(slot_id)?;
+                }
+                ring_floor = if src == slot_id { floor.max(end.saturating_sub(136)) } else { p.saturating_sub(128) };
+                state = candidate;
+            }
+        }
+        let start_pos = state.next_pos;
+        let cold_restart = start_pos == 0 && (!enabled || slot_pos != 0 || had_donor);
+        if start_pos == 0 {
+            self.zero_slot_compressor_state(slot_id)?;
+        } else {
+            let ids = tokens[..start_pos].to_vec();
+            let snapshot = SlotEngramSnapshot::capture(&state, &ids)
+                .map_err(|e| anyhow::anyhow!("donor snapshot: {e}"))?;
+            self.live_prefixes.insert(slot_id, LivePrefix { ids, snapshot, ring_floor });
+        }
         let rt = self
             .runtimes
             .get_mut(slot_id)
@@ -929,6 +968,13 @@ impl Dsv41Executor {
             sample_rows: Some(&sample_rows),
         };
         let skip_policy = prompt_skip_policy_for_segments(&plan.segments);
+        // Unpublish before any write, including a partially failed forward.
+        let mut previous = HashMap::new();
+        for seg in &plan.segments {
+            if let Some(live) = self.live_prefixes.remove(&seg.slot_id) {
+                previous.insert(seg.slot_id, (live.ids, live.ring_floor));
+            }
+        }
         let skip_stats = forward_batch_with_prompt_skip(
             &self.weights,
             &mut self.scratch,
@@ -1164,6 +1210,23 @@ impl Dsv41Executor {
             }
         }
 
+        // Release can clear pool tokens. Publish from the actual forwarded rows,
+        // never the newly sampled (pending) token.
+        if self.config.allow_cross_slot_prefix_reuse {
+            for seg in &plan.segments {
+                let id = seg.slot_id;
+                let state = &self.runtimes[id].engram_state;
+                let (mut ids, floor) = previous.remove(&id).unwrap_or_default();
+                if ids.len() + seg.row_count != state.next_pos {
+                    continue;
+                }
+                ids.extend_from_slice(&tokens[seg.row_start..seg.row_start + seg.row_count]);
+                if let Ok(snapshot) = SlotEngramSnapshot::capture(state, &ids) {
+                    let ring_floor = floor.max(ids.len().saturating_sub(136));
+                    self.live_prefixes.insert(id, LivePrefix { ids, snapshot, ring_floor });
+                }
+            }
+        }
         self.steps_run += 1;
         let mut profile_flushed = false;
         let interval = self.config.profile_flush_interval_steps;
@@ -1257,6 +1320,7 @@ impl Dsv41Executor {
                 slot.pos
             );
         }
+        self.live_prefixes.remove(&slot_id);
         self.pool
             .rewind(slot_id, to_pos)
             .map_err(|e| anyhow::anyhow!("SlotPool::rewind: {e}"))?;
@@ -1616,11 +1680,32 @@ mod tests {
     }
 
     #[test]
-    fn cross_slot_prefix_reuse_disabled_by_default_and_opt_in_restores_skip() {
-        let cfg = Dsv41ExecutorConfig::default();
-        assert!(!cfg.allow_cross_slot_prefix_reuse);
+    fn live_prefix_checks_history_ring_and_last_token() {
+        let ids: Vec<i32> = (1..=137).collect();
+        let mut state = SlotEngramState::new();
+        state.set_from_prefix(&ids, ids.len()).unwrap();
+        let snapshot = SlotEngramSnapshot::capture(&state, &ids).unwrap();
+        let mut live = LivePrefix { ids, snapshot, ring_floor: 1 };
+        let mut prompt = live.ids.clone();
+        assert_eq!(live.verified(&prompt).unwrap().next_pos, 136);
+        prompt.push(138);
+        assert_eq!(live.verified(&prompt).unwrap(), state);
+        prompt[131] = -1;
+        let replay = live.verified(&prompt).unwrap();
+        assert_eq!(replay.next_pos, 130);
+        assert_eq!(replay.last, [128, 129, 130]);
+        prompt[129] = -1;
+        assert!(live.verified(&prompt).is_none());
+        live.snapshot.state.last[0] ^= 1;
+        assert!(live.verified(&live.ids).is_none());
+    }
 
-        // Default mode: even a full prefix hit cold-prefills from position 0
+    #[test]
+    fn cross_slot_prefix_reuse_enabled_by_default_with_opt_out() {
+        let cfg = Dsv41ExecutorConfig::default();
+        assert!(cfg.allow_cross_slot_prefix_reuse);
+
+        // Opt-out: even a full prefix hit cold-prefills from position 0
         // and forces fresh compressor state.
         assert_eq!(admit_prefix_start_pos(1024, 512, 512, false), (0, true));
         assert_eq!(admit_prefix_start_pos(1024, 1024, 512, false), (0, true));

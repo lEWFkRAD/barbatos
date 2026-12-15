@@ -630,7 +630,68 @@ pub struct Dsv41KvPoolGpu {
     pub slot_state_score_ptrs_host: Vec<u64>,
 }
 
+impl Dsv41KvLayout {
+    // Buffer index, source offset, destination offset, bytes.
+    fn prefix_plan(&self, src: usize, dst: usize, p: usize, geom: &DeepSeek41ModelGeometry)
+        -> Result<Vec<(usize, u64, u64, u64)>>
+    {
+        if src >= self.max_slots || dst >= self.max_slots || p > self.context_len {
+            bail!("prefix slot or length out of bounds");
+        }
+        if self != &Self::compute(geom, self.max_slots, self.context_len, Dsv41KvFormat::Fp8)? {
+            bail!("unsupported prefix KV layout");
+        }
+        let mut plan = Vec::new();
+        if src == dst { return Ok(plan); }
+        let mut add = |buf, base: u64, stride: u64, bytes: u64| -> Result<()> {
+            if bytes > stride { bail!("prefix exceeds slot stride"); }
+            if bytes != 0 {
+                plan.push((buf, base + src as u64 * stride, base + dst as u64 * stride, bytes));
+            }
+            Ok(())
+        };
+        // Preserve all physical ring rows, including wrap and staging rows.
+        let stride = self.swa_layer_bytes;
+        for layer in 0..self.n_layers {
+            add(0, (layer * self.max_slots) as u64 * stride, stride, stride)?;
+        }
+        for (i, c) in self.comp_sources.iter().enumerate() {
+            let rows = (p / c.ratio) as u64;
+            add(1, self.comp_kv_offsets[i], c.kv_slot_stride, rows * self.comp_row_bytes as u64)?;
+            add(2, self.ik_offsets[i], c.ik_slot_stride, rows * self.idx_row_bytes as u64)?;
+            add(3, self.state_kv_offsets[i], c.state_slot_stride, c.state_slot_stride)?;
+            add(4, self.state_score_offsets[i], c.state_slot_stride, c.state_slot_stride)?;
+        }
+        Ok(plan)
+    }
+}
+
 impl Dsv41KvPoolGpu {
+    /// Caller pins an exact checkpoint and fences both slots through completion.
+    pub fn copy_prefix_from_slot(
+        &self, src: usize, dst: usize, prefix_len: usize,
+        geom: &DeepSeek41ModelGeometry, stream: &CudaStream,
+    ) -> Result<()> {
+        let buffers = [&self.swa, &self.comp_kv, &self.index_keys, &self.state_kv, &self.state_score];
+        let plan = self.layout.prefix_plan(src, dst, prefix_len, geom)?;
+        for &(i, from, to, n) in &plan {
+            let end = from.max(to).checked_add(n).context("prefix offset overflow")?;
+            if end > buffers[i].bytes() as u64 || buffers[i].device_addr().checked_add(end).is_none() {
+                bail!("prefix exceeds device buffer {i}");
+            }
+        }
+        for (i, from, to, n) in plan {
+            let base = buffers[i].device_addr();
+            // SAFETY: validated disjoint slots and all allocation bounds above.
+            check(unsafe {
+                ffi::barbatos_cuda_memcpy_d2d_async(
+                    (base + to) as *mut _, (base + from) as *const _, n as usize, stream.raw(),
+                )
+            }).context("copying prefix KV")?;
+        }
+        Ok(())
+    }
+
     pub fn new(layout: &Dsv41KvLayout, stream: &CudaStream) -> Result<Self> {
         let swa = alloc_zeroed_device(layout.swa_total_bytes, stream, "KV SWA rings")?;
         let comp_kv = alloc_zeroed_device(
@@ -3365,6 +3426,8 @@ fn open_engram_prefetcher(
     };
     let mut ecfg = EngramPrefetcherConfig::new(pack.path().to_path_buf(), offsets);
     ecfg.sector_bytes = cfg.engram_sector_bytes;
+    ecfg.l14_cache_mib = std::env::var("BARBATOS_DSV41_ENGRAM_L14_MIB")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(512);
     ecfg.prefer_direct = cfg.engram_prefer_direct;
     ecfg.workers_per_layer = cfg.engram_workers_per_layer;
     ecfg.bounce_slots = cfg.engram_bounce_slots;
@@ -3379,6 +3442,28 @@ fn open_engram_prefetcher(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prefix_copy_byte_bounds() {
+        let g = flash_1214_geometry();
+        let l = Dsv41KvLayout::compute(&g, 4, 8192, Dsv41KvFormat::Fp8).unwrap();
+        let limits = [l.swa_total_bytes, l.comp_kv_total_bytes, l.index_keys_total_bytes,
+                      l.state_kv_total_bytes, l.state_score_total_bytes];
+        for p in [0, 1, 2, 127, 128, 129, 135, 136, 137, 8191, 8192] {
+            let mut totals = [0u64; 5];
+            for (i, a, b, n) in l.prefix_plan(3, 0, p, &g).unwrap() {
+                assert!(b + n <= a && a + n <= limits[i]);
+                totals[i] += n;
+            }
+            let rows = (3 * (p / 2) + p) as u64;
+            let state = l.comp_sources.iter().map(|c| c.state_slot_stride).sum::<u64>();
+            assert_eq!(totals, [40 * 136 * 528, rows * 288, rows * 80, state, state]);
+        }
+        assert!(l.prefix_plan(0, 0, 1, &g).unwrap().is_empty());
+        assert!(l.prefix_plan(4, 0, 1, &g).is_err());
+        assert!(l.prefix_plan(0, 4, 1, &g).is_err());
+        assert!(l.prefix_plan(0, 1, 8193, &g).is_err());
+    }
+
     use super::*;
     use crate::dsv41::slots::fp8_kv_bytes_per_session;
     use crate::dsv41::tier_manager::{MIB, N_EXPERTS, N_LAYERS};
