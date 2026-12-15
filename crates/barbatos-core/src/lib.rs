@@ -30,8 +30,8 @@ pub use qwen4::{
     QWEN4_MAX_BATCH_DECODE, QWEN4_MAX_EXEC_ROWS,
 };
 pub use qwen4_dflash2::{
-    Qwen4Dflash2Config, Qwen4Dflash2Runtime, Qwen4Dflash2SlotState, Qwen4Dflash2Weights,
-    Qwen4TapMode, QDF2_BLOCK, QDF2_MAX_DRAFTS,
+    Qwen4Dflash2BatchStats, Qwen4Dflash2BucketStat, Qwen4Dflash2Config, Qwen4Dflash2Runtime,
+    Qwen4Dflash2SlotState, Qwen4Dflash2Weights, Qwen4TapMode, QDF2_BLOCK, QDF2_MAX_DRAFTS,
 };
 pub use qwen4_weights::{
     Qwen4GdnWeights, Qwen4HcWeights, Qwen4LayerWeights, Qwen4MixerWeights, Qwen4PleLayerWeights,

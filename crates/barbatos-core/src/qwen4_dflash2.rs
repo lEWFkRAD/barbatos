@@ -1243,11 +1243,88 @@ pub struct Qwen4Dflash2Runtime {
     pub graph_replays: u64,
     pub total_steps: u64,
     pub total_accepted_tokens: u64,
+    pub batch_stats: Qwen4Dflash2BatchStats,
+}
+
+/// Per-batch-size DFlash2 acceptance counters (`steps` = per-lane verified blocks,
+/// matching `total_steps` / `total_accepted_tokens` so sums across buckets equal global totals).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Qwen4Dflash2BucketStat {
+    pub steps: u64,
+    pub accepted: u64,
+}
+
+impl Qwen4Dflash2BucketStat {
+    #[inline]
+    pub fn record(&mut self, accepted_tokens: u64) {
+        self.steps += 1;
+        self.accepted += accepted_tokens;
+    }
+
+    #[inline]
+    pub fn mean_accept_len(&self) -> f64 {
+        if self.steps > 0 {
+            ((self.accepted as f64 / self.steps as f64) * 100.0).round() / 100.0
+        } else {
+            0.0
+        }
+    }
+
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "steps": self.steps,
+            "accepted": self.accepted,
+            "mean_accept_len": self.mean_accept_len(),
+        })
+    }
+}
+
+/// Additive per-batch-size DFlash2 acceptance telemetry buckets matching Blackwell's
+/// adaptive draft-cap tiers (`B=1`, `B=2..=6`, `B=7..=8`, `B=9..=12`, `B=13..=16`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Qwen4Dflash2BatchStats {
+    pub b1: Qwen4Dflash2BucketStat,
+    pub b2_6: Qwen4Dflash2BucketStat,
+    pub b7_8: Qwen4Dflash2BucketStat,
+    pub b9_12: Qwen4Dflash2BucketStat,
+    pub b13_16: Qwen4Dflash2BucketStat,
+}
+
+impl Qwen4Dflash2BatchStats {
+    /// Record one lane's verified block (`accepted_tokens` committed tokens) executed at batch width `b_len`.
+    #[inline]
+    pub fn record_lane(&mut self, b_len: usize, accepted_tokens: u64) {
+        match b_len {
+            0 => {}
+            1 => self.b1.record(accepted_tokens),
+            2..=6 => self.b2_6.record(accepted_tokens),
+            7..=8 => self.b7_8.record(accepted_tokens),
+            9..=12 => self.b9_12.record(accepted_tokens),
+            _ => self.b13_16.record(accepted_tokens),
+        }
+    }
+
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "b1": self.b1.to_json_value(),
+            "b2_6": self.b2_6.to_json_value(),
+            "b7_8": self.b7_8.to_json_value(),
+            "b9_12": self.b9_12.to_json_value(),
+            "b13_16": self.b13_16.to_json_value(),
+        })
+    }
 }
 
 const QDF2_MAX_BATCH_DRAFT_GRAPH_CACHE: usize = 24;
 
 impl Qwen4Dflash2Runtime {
+    /// Record one lane's verified DFlash2 block into both global and per-`B`-bucket counters.
+    #[inline]
+    pub fn record_accept(&mut self, b_len: usize, accepted_tokens: u64) {
+        self.total_steps += 1;
+        self.total_accepted_tokens += accepted_tokens;
+        self.batch_stats.record_lane(b_len, accepted_tokens);
+    }
     /// Clears cached DFlash2 slot-agnostic CUDA Graphs to reclaim driver memory.
     pub fn clear_cached_graphs(&mut self) -> usize {
         let n = self.draft_many_graphs.len();
@@ -1390,6 +1467,7 @@ impl Qwen4Dflash2Runtime {
             graph_replays: 0,
             total_steps: 0,
             total_accepted_tokens: 0,
+            batch_stats: Qwen4Dflash2BatchStats::default(),
         })
     }
 
@@ -2879,5 +2957,54 @@ impl Qwen4Dflash2Runtime {
             out.push((ids, confs));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod batch_stats_tests {
+    use super::*;
+
+    #[test]
+    fn dflash2_batch_stats_bucket_boundaries_and_json() {
+        let mut s = Qwen4Dflash2BatchStats::default();
+        // b_len=0 is ignored
+        s.record_lane(0, 5);
+        // B=1
+        s.record_lane(1, 5);
+        s.record_lane(1, 4);
+        // B=2..=6
+        s.record_lane(2, 3);
+        s.record_lane(6, 4);
+        // B=7..=8
+        s.record_lane(7, 2);
+        s.record_lane(8, 3);
+        // B=9..=12
+        s.record_lane(9, 2);
+        s.record_lane(12, 1);
+        // B=13..=16
+        s.record_lane(13, 2);
+        s.record_lane(16, 2);
+
+        assert_eq!(s.b1, Qwen4Dflash2BucketStat { steps: 2, accepted: 9 });
+        assert_eq!(s.b2_6, Qwen4Dflash2BucketStat { steps: 2, accepted: 7 });
+        assert_eq!(s.b7_8, Qwen4Dflash2BucketStat { steps: 2, accepted: 5 });
+        assert_eq!(s.b9_12, Qwen4Dflash2BucketStat { steps: 2, accepted: 3 });
+        assert_eq!(s.b13_16, Qwen4Dflash2BucketStat { steps: 2, accepted: 4 });
+
+        let j = s.to_json_value();
+        assert_eq!(j["b1"]["steps"], 2);
+        assert_eq!(j["b1"]["accepted"], 9);
+        assert_eq!(j["b1"]["mean_accept_len"], 4.5);
+        assert_eq!(j["b2_6"]["mean_accept_len"], 3.5);
+        assert_eq!(j["b7_8"]["mean_accept_len"], 2.5);
+        assert_eq!(j["b9_12"]["mean_accept_len"], 1.5);
+        assert_eq!(j["b13_16"]["mean_accept_len"], 2.0);
+
+        let empty = Qwen4Dflash2BatchStats::default().to_json_value();
+        for key in ["b1", "b2_6", "b7_8", "b9_12", "b13_16"] {
+            assert_eq!(empty[key]["steps"], 0);
+            assert_eq!(empty[key]["accepted"], 0);
+            assert_eq!(empty[key]["mean_accept_len"], 0.0);
+        }
     }
 }

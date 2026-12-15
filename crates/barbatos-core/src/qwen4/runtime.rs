@@ -122,6 +122,7 @@ pub struct Qwen4PeerRuntime {
     pub(super) worker_client: Mutex<Option<Arc<barbatos_tir::TirWorkerClient>>>,
     /// Lock-free / non-blocking snapshot of DFlash2 telemetry so `/v1/status` never stalls on `exec.lock()`.
     pub(super) dflash2_stats_cache: Mutex<Option<(u64, u64, u64, u64)>>,
+    pub(super) dflash2_batch_stats_cache: Mutex<Option<crate::qwen4_dflash2::Qwen4Dflash2BatchStats>>,
     /// Cached active `SpecMethod` (`SpecMethod::to_u8`) so `/v1/status` reads lock-free.
     pub(super) spec_method_cache: std::sync::atomic::AtomicU8,
     /// Active default loop passes (`1..=3`) cached lock-free for slot picking & `/v1/status`.
@@ -397,6 +398,7 @@ impl Qwen4PeerRuntime {
             platos_key: Mutex::new(None),
             worker_client: Mutex::new(None),
             dflash2_stats_cache: Mutex::new(None),
+            dflash2_batch_stats_cache: Mutex::new(None),
             spec_method_cache: std::sync::atomic::AtomicU8::new(init_spec_method),
             default_passes: std::sync::atomic::AtomicUsize::new(init_passes),
             max_passes,
@@ -451,6 +453,8 @@ impl Qwen4PeerRuntime {
         let mut exec = self.exec.lock();
         let vram = exec.attach_dflash2(dir)?;
         *self.dflash2_stats_cache.lock() = Some((0, 0, 0, 0));
+        *self.dflash2_batch_stats_cache.lock() =
+            Some(crate::qwen4_dflash2::Qwen4Dflash2BatchStats::default());
         self.spec_method_cache.store(
             exec.spec_method.to_u8(),
             std::sync::atomic::Ordering::Relaxed,
@@ -513,10 +517,31 @@ impl Qwen4PeerRuntime {
                     d.graph_replays,
                 )
             });
+            let fresh_by_batch = exec.dflash2.as_ref().map(|d| d.batch_stats);
             *self.dflash2_stats_cache.lock() = fresh;
+            *self.dflash2_batch_stats_cache.lock() = fresh_by_batch;
             fresh
         } else {
             *self.dflash2_stats_cache.lock()
+        }
+    }
+
+    pub fn dflash2_batch_stats(&self) -> Option<crate::qwen4_dflash2::Qwen4Dflash2BatchStats> {
+        if let Some(exec) = self.exec.try_lock() {
+            let fresh = exec.dflash2.as_ref().map(|d| d.batch_stats);
+            let fresh_totals = exec.dflash2.as_ref().map(|d| {
+                (
+                    d.total_steps,
+                    d.total_accepted_tokens,
+                    d.graph_captures,
+                    d.graph_replays,
+                )
+            });
+            *self.dflash2_batch_stats_cache.lock() = fresh;
+            *self.dflash2_stats_cache.lock() = fresh_totals;
+            fresh
+        } else {
+            *self.dflash2_batch_stats_cache.lock()
         }
     }
 

@@ -478,34 +478,14 @@ impl Qwen4PeerRuntime {
     where
         C: Fn() -> bool,
     {
-        const QWEN4_DF2_PREFILL_TAIL: usize = 512;
+        let df2_tail = qwen4_df2_prefill_tail();
         let df2_start = if capture_tail_df2 {
-            tokens.len().saturating_sub(QWEN4_DF2_PREFILL_TAIL)
+            tokens.len().saturating_sub(df2_tail)
         } else {
             usize::MAX
         };
-        static PIGGYBACK_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let piggyback_enabled = !*PIGGYBACK_DISABLED.get_or_init(|| {
-            std::env::var("BARBATOS_QWEN4_DISABLE_PIGGYBACK")
-                .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(false)
-        });
-        static PIGGYBACK_CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let interactive_piggyback_chunk = *PIGGYBACK_CHUNK.get_or_init(|| {
-            std::env::var("BARBATOS_QWEN4_PIGGYBACK_CHUNK")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .map(|v| v.clamp(16, 1024))
-                .unwrap_or(512)
-        });
-        static BG_PIGGYBACK_CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let bg_piggyback_chunk = *BG_PIGGYBACK_CHUNK.get_or_init(|| {
-            std::env::var("BARBATOS_QWEN4_BG_PIGGYBACK_CHUNK")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .map(|v| v.clamp(16, 1024))
-                .unwrap_or(256)
-        });
+        let piggyback_enabled = !qwen4_piggyback_disabled();
+        let (interactive_piggyback_chunk, bg_piggyback_chunk) = qwen4_piggyback_chunks();
         let exec_max_rows = self.exec.lock().max_exec_rows();
         let max_b = self
             .num_chat_lanes()
@@ -533,21 +513,30 @@ impl Qwen4PeerRuntime {
                 && dec_now > 0
                 && vision_cursor.is_none()
                 && overlay.is_none();
-            let chunk_cap = if can_piggyback {
+            let want_df2_tail = capture_tail_df2 && dec_now < self.df2_max_batch;
+            let remaining = tokens.len() - off;
+            let can_piggy_this_chunk = can_piggyback && (!want_df2_tail || off < df2_start);
+            let mut take = if can_piggy_this_chunk {
                 let target_p = if is_background {
                     bg_piggyback_chunk
                 } else {
                     interactive_piggyback_chunk
                 };
-                target_p.min(max_piggy_rows)
-            } else if interactive_busy {
-                256.min(exec_max_rows)
-            } else if busy {
-                256.min(exec_max_rows)
+                let piggy_rem = if want_df2_tail {
+                    (df2_start - off).min(remaining)
+                } else {
+                    remaining
+                };
+                aligned_piggyback_take(piggy_rem, target_p, max_piggy_rows, dec_now)
             } else {
-                exec_max_rows
+                let chunk_cap = if interactive_busy || busy {
+                    256.min(exec_max_rows)
+                } else {
+                    exec_max_rows
+                };
+                remaining.min(chunk_cap)
             };
-            let take = (tokens.len() - off).min(chunk_cap);
+            take = clip_take_before_df2_tail(off, take, df2_start, can_piggyback, want_df2_tail);
             // Skip throwaway DFlash2 tail taps when concurrency already exceeds `df2_max_batch`
             // (since B > df2_max_batch disables DFlash2 anyway), allowing 100% piggybacking.
             let need_df2 = (off + take > df2_start) && (dec_now < self.df2_max_batch);
@@ -2668,6 +2657,189 @@ mod qwen4_tir_dedup_tests {
             false,
             true
         ));
+    }
+}
+
+#[cfg(test)]
+mod piggyback_tile_tests {
+    use super::*;
+
+    #[test]
+    fn piggyback_env_parsers_handle_defaults_clamps_and_false_values() {
+        assert_eq!(parse_df2_prefill_tail(None), 2048);
+        assert_eq!(parse_df2_prefill_tail(Some("512")), 512);
+        assert_eq!(parse_df2_prefill_tail(Some(" 1024 ")), 1024);
+        assert_eq!(parse_df2_prefill_tail(Some("16")), 64);
+        assert_eq!(parse_df2_prefill_tail(Some("4096")), 2048);
+        assert_eq!(parse_df2_prefill_tail(Some("bogus")), 2048);
+
+        assert!(!parse_piggyback_disabled(None));
+        assert!(!parse_piggyback_disabled(Some("")));
+        assert!(!parse_piggyback_disabled(Some("   ")));
+        assert!(!parse_piggyback_disabled(Some("0")));
+        assert!(!parse_piggyback_disabled(Some(" 0 ")));
+        assert!(!parse_piggyback_disabled(Some("false")));
+        assert!(!parse_piggyback_disabled(Some("FALSE")));
+        assert!(parse_piggyback_disabled(Some("1")));
+        assert!(parse_piggyback_disabled(Some("true")));
+
+        assert_eq!(parse_piggyback_chunk(None, 512), 512);
+        assert_eq!(parse_piggyback_chunk(Some("256"), 512), 256);
+        assert_eq!(parse_piggyback_chunk(Some("4"), 512), 16);
+        assert_eq!(parse_piggyback_chunk(Some("4096"), 512), 1024);
+        assert_eq!(parse_piggyback_chunk(Some("bad"), 256), 256);
+    }
+
+    #[test]
+    fn aligned_piggyback_take_fits_tile_buckets_without_tail_wave() {
+        // Target 256 with dec_now in 1..=24 keeps M = take + dec_now == 256 when remaining > 256.
+        for dec in 1..=24usize {
+            let take = aligned_piggyback_take(1000, 256, 1000, dec);
+            assert_eq!(take + dec, 256, "dec={dec}");
+        }
+        // Target 512 and 128 buckets align identically.
+        assert_eq!(aligned_piggyback_take(2000, 512, 1000, 12), 500);
+        assert_eq!(aligned_piggyback_take(2000, 128, 1000, 24), 104);
+        // dec_now > QWEN4_MAX_BATCH_DECODE clamps to mixed piggyback's 24-lane decode cap.
+        assert_eq!(aligned_piggyback_take(2000, 256, 1000, 48), 232);
+        // Floor of 64 (or cap when target_chunk < 64) prevents tiny chunks.
+        assert_eq!(aligned_piggyback_take(2000, 72, 1000, 24), 64);
+        assert_eq!(aligned_piggyback_take(2000, 32, 1000, 8), 32);
+        // When remaining <= cap, take all remaining in one pass instead of splitting.
+        assert_eq!(aligned_piggyback_take(256, 256, 1000, 8), 256);
+        assert_eq!(aligned_piggyback_take(200, 256, 1000, 8), 200);
+        assert_eq!(aligned_piggyback_take(0, 256, 1000, 8), 0);
+        // Respects max_piggy_rows ceiling.
+        assert_eq!(aligned_piggyback_take(1000, 512, 300, 8), 300);
+    }
+
+    #[test]
+    fn clip_take_before_df2_tail_keeps_pre_tail_tokens_on_piggyback_path() {
+        // Crossing df2_start while piggybacking clips take to df2_start - off.
+        assert_eq!(clip_take_before_df2_tail(508, 508, 952, true, true), 444);
+        // Already ending at or before df2_start: unchanged.
+        assert_eq!(clip_take_before_df2_tail(0, 508, 952, true, true), 508);
+        assert_eq!(clip_take_before_df2_tail(508, 444, 952, true, true), 444);
+        // Already at or past df2_start: unchanged.
+        assert_eq!(clip_take_before_df2_tail(952, 256, 952, true, true), 256);
+        assert_eq!(clip_take_before_df2_tail(1000, 256, 952, true, true), 256);
+        // Not needing DF2 tail (e.g. dec_now >= df2_max_batch) or cannot piggyback: unchanged.
+        assert_eq!(clip_take_before_df2_tail(508, 508, 952, true, false), 508);
+        assert_eq!(clip_take_before_df2_tail(508, 508, 952, false, true), 508);
+    }
+}
+
+/// Default DFlash2 prefill tail length (fills the full 2,048-token sliding window from token 1).
+pub(super) const QWEN4_DF2_PREFILL_TAIL_DEFAULT: usize = 2048;
+
+#[inline]
+pub(super) fn parse_df2_prefill_tail(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(64, 2048))
+        .unwrap_or(QWEN4_DF2_PREFILL_TAIL_DEFAULT)
+}
+
+pub(super) fn qwen4_df2_prefill_tail() -> usize {
+    static DF2_PREFILL_TAIL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *DF2_PREFILL_TAIL.get_or_init(|| {
+        parse_df2_prefill_tail(
+            std::env::var("BARBATOS_QWEN4_DF2_PREFILL_TAIL")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+#[inline]
+pub(super) fn parse_piggyback_disabled(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(false)
+}
+
+pub(super) fn qwen4_piggyback_disabled() -> bool {
+    static PIGGYBACK_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PIGGYBACK_DISABLED.get_or_init(|| {
+        parse_piggyback_disabled(
+            std::env::var("BARBATOS_QWEN4_DISABLE_PIGGYBACK")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+#[inline]
+pub(super) fn parse_piggyback_chunk(raw: Option<&str>, default: usize) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(16, 1024))
+        .unwrap_or(default)
+}
+
+pub(super) fn qwen4_piggyback_chunks() -> (usize, usize) {
+    static PIGGYBACK_CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let interactive = *PIGGYBACK_CHUNK.get_or_init(|| {
+        parse_piggyback_chunk(
+            std::env::var("BARBATOS_QWEN4_PIGGYBACK_CHUNK")
+                .ok()
+                .as_deref(),
+            512,
+        )
+    });
+    static BG_PIGGYBACK_CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let bg = *BG_PIGGYBACK_CHUNK.get_or_init(|| {
+        parse_piggyback_chunk(
+            std::env::var("BARBATOS_QWEN4_BG_PIGGYBACK_CHUNK")
+                .ok()
+                .as_deref(),
+            256,
+        )
+    });
+    (interactive, bg)
+}
+
+/// Compute a tile-aligned piggyback prefill chunk size so `take + eff_dec` fits inside the
+/// target GEMM M-tile bucket (`128`, `256`, or `512`) and avoids a +50% CTA tail wave.
+///
+/// When `remaining` already fits within a single chunk (`<= target_chunk.min(max_piggy_rows)`),
+/// returns `remaining` directly so we never split into a tiny extra pass.
+#[inline]
+pub(super) fn aligned_piggyback_take(
+    remaining: usize,
+    target_chunk: usize,
+    max_piggy_rows: usize,
+    dec_now: usize,
+) -> usize {
+    if remaining == 0 {
+        return 0;
+    }
+    let cap = target_chunk.min(max_piggy_rows).max(1);
+    if remaining <= cap {
+        return remaining;
+    }
+    let eff_dec = dec_now.min(crate::qwen4::QWEN4_MAX_BATCH_DECODE);
+    let min_chunk = 64.min(cap);
+    let aligned = target_chunk
+        .saturating_sub(eff_dec)
+        .min(max_piggy_rows)
+        .max(min_chunk);
+    remaining.min(aligned)
+}
+
+/// Clip a piggybackable chunk that would cross `df2_start` back to `df2_start - off` so
+/// pre-tail tokens stay on the shared piggyback path instead of pushing up to ~1,023 tokens
+/// onto exclusive `exec.lock()`.
+#[inline]
+pub(super) fn clip_take_before_df2_tail(
+    off: usize,
+    take: usize,
+    df2_start: usize,
+    can_piggyback: bool,
+    want_df2_tail: bool,
+) -> usize {
+    if can_piggyback && want_df2_tail && off < df2_start && off.saturating_add(take) > df2_start {
+        df2_start - off
+    } else {
+        take
     }
 }
 

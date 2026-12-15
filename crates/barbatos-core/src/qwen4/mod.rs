@@ -182,6 +182,56 @@ pub(crate) fn batch_draft_limit(b: usize, max_b: usize) -> usize {
 
 static NEXT_QWEN4_EXEC_UID: AtomicU64 = AtomicU64::new(1);
 
+/// Layout tag distinguishing which pointer-table format is currently resident in
+/// `scratch.batch_{ple,gdn,qsa}_ptrs` on GPU so `Batch` (`k_steps = 1`) and `BatchSpec`
+/// (`k_steps >= 2`) never alias each other's `batch_qsa_ptrs` layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum BatchPtrsCacheKey {
+    /// Invalidated or overwritten by an uncached path (`Mixed`, `PackedSpec`, or eager `!ple_preloaded`).
+    None,
+    /// `forward_batch_1tok_sampled` (`Batch` 1-tok graph): `batch_qsa_ptrs` has `n_full * B` entries.
+    Batch {
+        eff_passes: usize,
+        slot_uids: Vec<u64>,
+    },
+    /// `speculative_batch_step_sampled` (`BatchSpec` verify graph): `batch_qsa_ptrs` has `n_full * B * k_steps` entries.
+    BatchSpec {
+        eff_passes: usize,
+        k_steps: usize,
+        slot_uids: Vec<u64>,
+    },
+}
+
+impl BatchPtrsCacheKey {
+    #[inline]
+    pub(super) fn matches_batch(&self, eff_passes: usize, slot_uids: &[u64]) -> bool {
+        matches!(
+            self,
+            Self::Batch {
+                eff_passes: p,
+                slot_uids: uids,
+            } if *p == eff_passes && uids.as_slice() == slot_uids
+        )
+    }
+
+    #[inline]
+    pub(super) fn matches_batch_spec(
+        &self,
+        eff_passes: usize,
+        k_steps: usize,
+        slot_uids: &[u64],
+    ) -> bool {
+        matches!(
+            self,
+            Self::BatchSpec {
+                eff_passes: p,
+                k_steps: k,
+                slot_uids: uids,
+            } if *p == eff_passes && *k == k_steps && uids.as_slice() == slot_uids
+        )
+    }
+}
+
 pub struct Qwen4Executor {
     executor_uid: u64,
     graph_probe: graph_probe::Probe,
@@ -224,8 +274,8 @@ pub struct Qwen4Executor {
     /// Cached Blackwell CUDA Graphs for continuous-batching `B=2..=24` 1-tok decode steps keyed by `(cfg_key, b_len)`!
     /// All per-slot GPU pointers (GDN, QSA, PLE) are passed via device pointer tables, so graphs are slot-UID-agnostic.
     batch_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, usize), CudaGraphExec>,
-    /// Last staged batch slot UID sequence + pass count (skips redundant pointer-table H2D copies in steady state).
-    last_batch_ptrs_key: (usize, Vec<u64>),
+    /// Last staged batch pointer-table layout + slot UID sequence (skips redundant H2D copies in steady state).
+    last_batch_ptrs_key: BatchPtrsCacheKey,
     /// Cached Blackwell CUDA Graphs for Batched DFlash2 verify (`B*K <= 32, K=2..=4`), slot-UID-agnostic,
     /// keyed by `(cfg_key, k_steps, b_len)`!
     batch_spec_graphs:
@@ -473,7 +523,7 @@ impl Qwen4Executor {
             last_spec_was_batch: false,
             ple_verify_host: Vec::new(),
             batch_graphs: std::collections::HashMap::new(),
-            last_batch_ptrs_key: (0, Vec::new()),
+            last_batch_ptrs_key: BatchPtrsCacheKey::None,
             batch_spec_graphs: std::collections::HashMap::new(),
             packed_spec_graphs: std::collections::HashMap::new(),
             packed_slot_ema: std::collections::HashMap::new(),
@@ -620,5 +670,34 @@ mod batch64_tests {
             32
         };
         assert_eq!(slots, expected_slots);
+    }
+
+    #[test]
+    fn batch_ptrs_cache_key_distinguishes_batch_batch_spec_and_none() {
+        let none = BatchPtrsCacheKey::None;
+        assert!(!none.matches_batch(1, &[10, 20]));
+        assert!(!none.matches_batch_spec(1, 4, &[10, 20]));
+
+        let batch = BatchPtrsCacheKey::Batch {
+            eff_passes: 1,
+            slot_uids: vec![10, 20],
+        };
+        assert!(batch.matches_batch(1, &[10, 20]));
+        assert!(!batch.matches_batch(2, &[10, 20]));
+        assert!(!batch.matches_batch(1, &[20, 10]));
+        assert!(!batch.matches_batch(1, &[10, 20, 30]));
+        assert!(!batch.matches_batch_spec(1, 1, &[10, 20]));
+        assert!(!batch.matches_batch_spec(1, 4, &[10, 20]));
+
+        let spec = BatchPtrsCacheKey::BatchSpec {
+            eff_passes: 1,
+            k_steps: 4,
+            slot_uids: vec![10, 20],
+        };
+        assert!(spec.matches_batch_spec(1, 4, &[10, 20]));
+        assert!(!spec.matches_batch_spec(1, 3, &[10, 20]));
+        assert!(!spec.matches_batch_spec(2, 4, &[10, 20]));
+        assert!(!spec.matches_batch_spec(1, 4, &[10, 21]));
+        assert!(!spec.matches_batch(1, &[10, 20]));
     }
 }

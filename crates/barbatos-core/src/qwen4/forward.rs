@@ -84,7 +84,11 @@ impl ForwardProf {
         static PROFILE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let enabled = *PROFILE_ON
             .get_or_init(|| std::env::var("BARBATOS_QWEN4_PROFILE").as_deref() == Ok("1"))
-            && (!ple_preloaded || matches!(target, Qwen4SlotTarget::Batch(_)));
+            && (!ple_preloaded
+                || matches!(
+                    target,
+                    Qwen4SlotTarget::Batch(_) | Qwen4SlotTarget::BatchSpec { .. }
+                ));
         if enabled {
             stream.sync()?;
         }
@@ -748,8 +752,10 @@ impl Qwen4Executor {
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(true)
         });
-        let capture_decode_df2 =
-            allow_piggyback_df2 && self.spec_method == SpecMethod::Dflash2 && self.dflash2.is_some();
+        let capture_decode_df2 = allow_piggyback_df2
+            && b_len <= self.df2_max_batch
+            && self.spec_method == SpecMethod::Dflash2
+            && self.dflash2.is_some();
 
         self.forward_chunk_inner(
             Qwen4SlotTarget::Mixed {
@@ -1260,7 +1266,7 @@ impl Qwen4Executor {
                 let b_len = slots.len();
                 // Invalidate cached graph pointer-table key so subsequent CUDA-Graphed batch steps
                 // refresh `batch_*_ptrs` if their slot set differs.
-                self.last_batch_ptrs_key.0 = 0;
+                self.last_batch_ptrs_key = super::BatchPtrsCacheKey::None;
                 if mixed_prefill_rows > 0 {
                     let ple_ptrs_p = unsafe {
                         std::slice::from_raw_parts_mut(

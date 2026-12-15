@@ -683,8 +683,7 @@ impl Qwen4Executor {
                 let df2 = self.dflash2.as_mut().unwrap();
                 df2.on_commit(&mut slot.spec, 0, n_committed, pos0, &backend)?;
                 df2.on_rollback(&mut slot.spec, pos0 + n_committed);
-                df2.total_steps += 1;
-                df2.total_accepted_tokens += n_committed as u64;
+                df2.record_accept(1, n_committed as u64);
             }
             SpecMethod::None => {}
         }
@@ -991,85 +990,110 @@ impl Qwen4Executor {
                 );
             }
         }
-        // Stage slot-agnostic PLE, GDN, and QSA pointer tables + per-row positions via pinned memory!
-        let ple_ptrs_p = unsafe {
-            std::slice::from_raw_parts_mut(
-                self.scratch.batch_ple_ptrs_pinned.as_mut_ptr() as *mut u64,
-                b_len,
-            )
-        };
-        for (bi, s) in slots.iter().enumerate() {
-            ple_ptrs_p[bi] = s.ple_conv_hist.as_ptr() as u64;
-        }
-        let ptrs_len = n_lin_visits * b_len * 2;
-        let ptrs_bytes = ptrs_len
-            .checked_mul(8)
-            .ok_or_else(|| anyhow::anyhow!("batch_gdn_ptrs size overflow"))?;
-        if ptrs_bytes > self.scratch.batch_gdn_ptrs.bytes() {
-            bail!(
-                "batch_gdn_ptrs overflow: need {ptrs_bytes} B > scratch {} B (n_lin={n_lin_visits}, B={b_len})",
-                self.scratch.batch_gdn_ptrs.bytes()
-            );
-        }
-        let ptrs_p = unsafe {
-            std::slice::from_raw_parts_mut(
-                self.scratch.batch_gdn_ptrs_pinned.as_mut_ptr() as *mut u64,
-                ptrs_len,
-            )
-        };
-        let mut p_idx = 0usize;
-        for lin_idx in 0..n_lin_visits {
-            for s in slots.iter() {
-                ptrs_p[p_idx] = s.gdn_conv[lin_idx].as_ptr() as u64;
-                p_idx += 1;
+        // Stage slot-agnostic PLE, GDN, and QSA pointer tables (cached across consecutive
+        // BatchSpec steps with identical `(eff_passes, k_steps, slot_uids)`) + per-row dynamic inputs!
+        let cur_uids: Vec<u64> = slots.iter().map(|s| s.slot_uid).collect();
+        let ptrs_dirty = !self
+            .last_batch_ptrs_key
+            .matches_batch_spec(eff_passes, k_steps, &cur_uids);
+        if ptrs_dirty {
+            self.last_batch_ptrs_key = super::BatchPtrsCacheKey::None;
+            let ple_ptrs_p = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.scratch.batch_ple_ptrs_pinned.as_mut_ptr() as *mut u64,
+                    b_len,
+                )
+            };
+            for (bi, s) in slots.iter().enumerate() {
+                ple_ptrs_p[bi] = s.ple_conv_hist.as_ptr() as u64;
             }
-        }
-        for lin_idx in 0..n_lin_visits {
-            for s in slots.iter() {
-                ptrs_p[p_idx] = s.gdn_ssm_visit_ptr(lin_idx) as u64;
-                p_idx += 1;
+            let ptrs_len = n_lin_visits * b_len * 2;
+            let ptrs_bytes = ptrs_len
+                .checked_mul(8)
+                .ok_or_else(|| anyhow::anyhow!("batch_gdn_ptrs size overflow"))?;
+            if ptrs_bytes > self.scratch.batch_gdn_ptrs.bytes() {
+                bail!(
+                    "batch_gdn_ptrs overflow: need {ptrs_bytes} B > scratch {} B (n_lin={n_lin_visits}, B={b_len})",
+                    self.scratch.batch_gdn_ptrs.bytes()
+                );
             }
-        }
-        let qsa_len = n_full_visits * total_rows;
-        let qsa_bytes = qsa_len * std::mem::size_of::<QsaBatchSlotGpu>();
-        if qsa_bytes > self.scratch.batch_qsa_ptrs.bytes() {
-            bail!(
-                "batch_qsa_ptrs overflow: need {qsa_bytes} B > scratch {} B (n_full={n_full_visits}, total_rows={total_rows})",
-                self.scratch.batch_qsa_ptrs.bytes()
-            );
-        }
-        let qsa_p = unsafe {
-            std::slice::from_raw_parts_mut(
-                self.scratch.batch_qsa_ptrs_pinned.as_mut_ptr() as *mut QsaBatchSlotGpu,
-                qsa_len,
-            )
-        };
-        let mut q_idx = 0usize;
-        for f_idx in 0..n_full_visits {
-            for s in slots.iter() {
-                let entry = QsaBatchSlotGpu {
-                    k_cache: s.qsa_k[f_idx].as_ptr() as u64,
-                    v_cache: s.qsa_v[f_idx].as_ptr() as u64,
-                    idx_k_raw_cache: s.qsa_idx_k_raw[f_idx].as_ptr() as u64,
-                    idx_k_blk_cache: s.qsa_idx_k_blk[f_idx].as_ptr() as u64,
-                    max_ctx: s.max_ctx as i32,
-                    pad: 0,
-                    k_scl: s
-                        .qsa_k_scl
-                        .get(f_idx)
-                        .map(|b| b.as_ptr() as u64)
-                        .unwrap_or(0),
-                    v_scl: s
-                        .qsa_v_scl
-                        .get(f_idx)
-                        .map(|b| b.as_ptr() as u64)
-                        .unwrap_or(0),
-                };
-                for _ in 0..k_steps {
-                    qsa_p[q_idx] = entry;
-                    q_idx += 1;
+            let ptrs_p = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.scratch.batch_gdn_ptrs_pinned.as_mut_ptr() as *mut u64,
+                    ptrs_len,
+                )
+            };
+            let mut p_idx = 0usize;
+            for lin_idx in 0..n_lin_visits {
+                for s in slots.iter() {
+                    ptrs_p[p_idx] = s.gdn_conv[lin_idx].as_ptr() as u64;
+                    p_idx += 1;
                 }
             }
+            for lin_idx in 0..n_lin_visits {
+                for s in slots.iter() {
+                    ptrs_p[p_idx] = s.gdn_ssm_visit_ptr(lin_idx) as u64;
+                    p_idx += 1;
+                }
+            }
+            let qsa_len = n_full_visits * total_rows;
+            let qsa_bytes = qsa_len * std::mem::size_of::<QsaBatchSlotGpu>();
+            if qsa_bytes > self.scratch.batch_qsa_ptrs.bytes() {
+                bail!(
+                    "batch_qsa_ptrs overflow: need {qsa_bytes} B > scratch {} B (n_full={n_full_visits}, total_rows={total_rows})",
+                    self.scratch.batch_qsa_ptrs.bytes()
+                );
+            }
+            let qsa_p = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.scratch.batch_qsa_ptrs_pinned.as_mut_ptr() as *mut QsaBatchSlotGpu,
+                    qsa_len,
+                )
+            };
+            let mut q_idx = 0usize;
+            for f_idx in 0..n_full_visits {
+                for s in slots.iter() {
+                    let entry = QsaBatchSlotGpu {
+                        k_cache: s.qsa_k[f_idx].as_ptr() as u64,
+                        v_cache: s.qsa_v[f_idx].as_ptr() as u64,
+                        idx_k_raw_cache: s.qsa_idx_k_raw[f_idx].as_ptr() as u64,
+                        idx_k_blk_cache: s.qsa_idx_k_blk[f_idx].as_ptr() as u64,
+                        max_ctx: s.max_ctx as i32,
+                        pad: 0,
+                        k_scl: s
+                            .qsa_k_scl
+                            .get(f_idx)
+                            .map(|b| b.as_ptr() as u64)
+                            .unwrap_or(0),
+                        v_scl: s
+                            .qsa_v_scl
+                            .get(f_idx)
+                            .map(|b| b.as_ptr() as u64)
+                            .unwrap_or(0),
+                    };
+                    for _ in 0..k_steps {
+                        qsa_p[q_idx] = entry;
+                        q_idx += 1;
+                    }
+                }
+            }
+            self.scratch.batch_ple_ptrs.copy_from_host_async(
+                &self.scratch.batch_ple_ptrs_pinned.as_slice()[..b_len * 8],
+                &self.stream,
+            )?;
+            self.scratch.batch_gdn_ptrs.copy_from_host_async(
+                &self.scratch.batch_gdn_ptrs_pinned.as_slice()[..ptrs_bytes],
+                &self.stream,
+            )?;
+            self.scratch.batch_qsa_ptrs.copy_from_host_async(
+                &self.scratch.batch_qsa_ptrs_pinned.as_slice()[..qsa_bytes],
+                &self.stream,
+            )?;
+            self.last_batch_ptrs_key = super::BatchPtrsCacheKey::BatchSpec {
+                eff_passes,
+                k_steps,
+                slot_uids: cur_uids,
+            };
         }
         let sp_bytes = total_rows * std::mem::size_of::<SampleTopKpParamsGpu>();
         unsafe {
@@ -1099,18 +1123,6 @@ impl Qwen4Executor {
                 }
             }
         }
-        self.scratch.batch_ple_ptrs.copy_from_host_async(
-            &self.scratch.batch_ple_ptrs_pinned.as_slice()[..b_len * 8],
-            &self.stream,
-        )?;
-        self.scratch.batch_gdn_ptrs.copy_from_host_async(
-            &self.scratch.batch_gdn_ptrs_pinned.as_slice()[..ptrs_bytes],
-            &self.stream,
-        )?;
-        self.scratch.batch_qsa_ptrs.copy_from_host_async(
-            &self.scratch.batch_qsa_ptrs_pinned.as_slice()[..qsa_bytes],
-            &self.stream,
-        )?;
         self.scratch.tok_ids.copy_from_host_async(
             &self.scratch.tok_ids_pinned.as_slice()[..total_rows * 4],
             &self.stream,
@@ -1123,7 +1135,6 @@ impl Qwen4Executor {
             &self.scratch.sample_params_pinned.as_slice()[..sp_bytes],
             &self.stream,
         )?;
-        self.last_batch_ptrs_key.1.clear();
         self.stage_penalties_for_batch_slots(slots, samplings, k_steps)?;
 
         // 3. Launch (or capture once) the ENTIRE 40-layer Batched Speculative Verify pass into ONE
@@ -1535,8 +1546,7 @@ impl Qwen4Executor {
             for (bi, spec) in spec_refs.iter_mut().enumerate() {
                 let keep_len = counts[bi];
                 df2.on_rollback(spec, pos0s[bi] + keep_len);
-                df2.total_steps += 1;
-                df2.total_accepted_tokens += keep_len as u64;
+                df2.record_accept(b_len, keep_len as u64);
             }
         }
         if prof_b {
