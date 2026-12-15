@@ -2102,7 +2102,10 @@ impl Qwen4Executor {
         let mut gpu_indices: Vec<usize> = Vec::with_capacity(b_len);
         for bi in 0..b_len {
             if allow_lookup {
-                if let Some(lkp) = Self::prompt_lookup_draft(histories[bi], anchors[bi], n_drafts) {
+                if let Some(lkp) = decode_slots[bi]
+                    .prompt_lookup_index
+                    .query_and_sync(histories[bi], anchors[bi], n_drafts)
+                {
                     if lkp.len() == n_drafts {
                         drafts_opt[bi] = Some(lkp);
                         continue;
