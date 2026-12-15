@@ -73,6 +73,8 @@ pub const DSV41_CAND_BLOCKS: usize = 2048;
 pub const DSV41_CAND_BLOCK_SIZE: usize = 8;
 /// One Q8_1 activation block: 32 int8 values + float scale, 16-byte aligned.
 pub const DSV41_Q8_1_BLOCK_BYTES: usize = 48;
+/// One 36-byte GGML `block_q8_1` activation block used by the NVFP4 dense kernels.
+pub const DSV41_Q8_1_36B_BLOCK_BYTES: usize = 36;
 
 /// Per-row sampling parameter block, layout-compatible with Barbatos
 /// `barbatos_sample_topkp_f32` (`SampleTopKpParams` in `cuda/src/device.cu`).
@@ -102,6 +104,13 @@ pub fn check_rc(what: &str, rc: i32) -> Result<()> {
 #[inline]
 pub fn q8_1_bytes(rows: usize, dim: usize) -> usize {
     rows * (dim / 32) * DSV41_Q8_1_BLOCK_BYTES
+}
+
+/// Bytes of a 36-byte `block_q8_1` activation matrix `[rows, dim]` for
+/// `dsv41_quantize_q8_1_36b_f32`.
+#[inline]
+pub fn q8_1_36_bytes(rows: usize, dim: usize) -> usize {
+    rows * (dim / 32) * DSV41_Q8_1_36B_BLOCK_BYTES
 }
 
 /// Plain RoPE angular steps for adjacent pairs over `rope_dim` dims
@@ -253,6 +262,12 @@ pub struct Dsv41Scratch {
     pub q8_h: DeviceBuf,
     pub q8_qlora: DeviceBuf,
     pub q8_ffn: DeviceBuf,
+    // ---- 36-byte GGML block_q8_1 activations (NVFP4 dense path) ----
+    pub q8_engram_36b: DeviceBuf,
+    pub q8_h_36b: DeviceBuf,
+    pub q8_qlora_36b: DeviceBuf,
+    pub q8_oa_36b: DeviceBuf,
+    pub q8_ffn_36b: DeviceBuf,
 
     // ---- Attention workspaces ----
     pub q_latent: DeviceBuf,
@@ -492,6 +507,14 @@ impl Dsv41Scratch {
             q8_h: DeviceBuf::alloc(q8_1_bytes(r, h))?,
             q8_qlora: DeviceBuf::alloc(q8_1_bytes(r, q_lora))?,
             q8_ffn: DeviceBuf::alloc(q8_1_bytes(r, n_ff))?,
+            q8_engram_36b: DeviceBuf::alloc(q8_1_36_bytes(
+                r,
+                engram_cols * DSV41_ENGRAM_ROW_VALUES,
+            ))?,
+            q8_h_36b: DeviceBuf::alloc(q8_1_36_bytes(r, h))?,
+            q8_qlora_36b: DeviceBuf::alloc(q8_1_36_bytes(r, q_lora))?,
+            q8_oa_36b: DeviceBuf::alloc(q8_1_36_bytes(r, o_width))?,
+            q8_ffn_36b: DeviceBuf::alloc(q8_1_36_bytes(r, n_ff))?,
 
             q_latent: DeviceBuf::alloc(r * q_lora * 4)?,
             q_a_normed: DeviceBuf::alloc(r * q_lora * 4)?,
@@ -668,6 +691,7 @@ pub fn estimated_scratch_bytes(
     let idx_scores_bytes =
         unsafe { ffi::dsv41_ops_indexer_scores_bytes(r as i32, score_cap as i32) } as u64;
     let q8 = |rows: u64, dim: u64| q8_1_bytes(rows as usize, dim as usize) as u64;
+    let q8_36 = |rows: u64, dim: u64| q8_1_36_bytes(rows as usize, dim as usize) as u64;
     let sample_size = std::mem::size_of::<Dsv41SampleParamsGpu>() as u64;
     let max_pairs = (r * top_k).max(DSV41_MIN_GROUPED_PAIRS as u64);
 
@@ -681,6 +705,12 @@ pub fn estimated_scratch_bytes(
         + q8(r, h)
         + q8(r, q_lora)
         + q8(r, n_ff)
+        // Rung-6 NVFP4 dense path: 36-byte block_q8_1 activations.
+        + q8_36(r, engram_cols * DSV41_ENGRAM_ROW_VALUES as u64)
+        + q8_36(r, h)
+        + q8_36(r, q_lora)
+        + q8_36(r, o_width)
+        + q8_36(r, n_ff)
         + 2 * r * q_lora * 4
         + r * n_head * head_dim * 4
         + 3 * r * head_dim * 4
@@ -882,10 +912,11 @@ mod tests {
             "128-row scratch = {:.2} MiB",
             b128 as f64 / MIB
         );
-        // Opt-in 256-row scratch fits inside the 1536 MiB reserve.
+        // Opt-in 256-row scratch fits inside the 1536 MiB reserve (~856 MiB
+        // with the Rung-6 36-byte NVFP4 activation buffers included).
         let b256 = estimated_scratch_bytes(&geom, 131_072, 256, 64).unwrap();
         assert!(
-            b256 as f64 / MIB > 780.0 && b256 as f64 / MIB < 850.0,
+            b256 as f64 / MIB > 780.0 && b256 as f64 / MIB < 880.0,
             "256-row scratch = {:.2} MiB",
             b256 as f64 / MIB
         );

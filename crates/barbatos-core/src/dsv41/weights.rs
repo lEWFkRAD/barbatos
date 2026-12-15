@@ -1738,6 +1738,11 @@ pub struct Dsv41WeightsConfig {
     /// Optional path to the Top-32 NVFP4 DSpark sidecar (`BARBATOS_DSV41_DSPARK`).
     /// `None` = DSpark off.
     pub dspark_sidecar_path: Option<PathBuf>,
+    /// Rung-6 native Blackwell NVFP4 dense layers (opt-in via
+    /// `BARBATOS_DSV41_NVFP4_DENSE=1`). Converts the large dense families
+    /// to 64-value / 36-byte NVFP4 blocks, freeing ~3.3 GiB VRAM and halving
+    /// dense weight reads per solo token. Default OFF until live A/B.
+    pub nvfp4_dense: bool,
 }
 
 impl Default for Dsv41WeightsConfig {
@@ -1759,6 +1764,7 @@ impl Default for Dsv41WeightsConfig {
             zipf_exponent: 1.0,
             zero_copy_grouped: false,
             dspark_sidecar_path: None,
+            nvfp4_dense: false,
         }
     }
 }
@@ -1893,7 +1899,7 @@ pub const Q5_K_BLOCK_VALUES: usize = 256;
 pub const Q5_K_BLOCK_BYTES: usize = 176;
 
 /// IEEE-754 binary32 -> binary16 conversion with exact round-to-nearest-even.
-fn f32_to_f16_bits(v: f32) -> u16 {
+pub(crate) fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32;
@@ -2208,6 +2214,34 @@ fn upload_dense_q8_0_soa(
     Ok((dev, len))
 }
 
+/// DSpark drafts through the LM head with the Q8_0 SoA GEMM
+/// (`barbatos_q8_0_soa_gemm_preq_f32`), so `output.weight` may only be uploaded
+/// as NVFP4 when no DSpark sidecar is loaded. The other seven dense families
+/// stay NVFP4 regardless, returning ~3.25 GiB to hot experts.
+#[inline]
+pub(crate) fn output_head_nvfp4_enabled(nvfp4_dense: bool, dspark_loaded: bool) -> bool {
+    nvfp4_dense && !dspark_loaded
+}
+
+fn upload_dense_nvfp4(
+    pack: &BasaltContainer,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    stream: &CudaStream,
+    what: &str,
+) -> Result<(DeviceBuf, usize, f32)> {
+    let elems = rows
+        .checked_mul(cols)
+        .ok_or_else(|| anyhow!("{what} tensor '{name}' element count overflow ({rows}x{cols})"))?;
+    let vals = read_dense_f32(pack, name, elems, what)?;
+    let (packed, gscale) = super::nvfp4_dense::f32_to_nvfp4_blocks(&vals, rows, cols)
+        .with_context(|| format!("quantizing {what} tensor '{name}' to NVFP4 ({rows}x{cols})"))?;
+    let len = packed.len();
+    let dev = upload_bytes(&packed, stream, &format!("{what} tensor '{name}'"))?;
+    Ok((dev, len, gscale))
+}
+
 fn upload_descriptors_dev(
     descs: &[ffi::Dsv41ExpertDesc],
     stream: &CudaStream,
@@ -2260,6 +2294,10 @@ pub struct Dsv41LayerWeights {
     pub attn_kv_type: i32,
     pub attn_output_a_type: i32,
     pub attn_output_b_type: i32,
+    /// NVFP4 global scales when `*_type == 40` (0.0 for other layouts).
+    pub attn_q_b_gscale: f32,
+    pub attn_output_a_gscale: f32,
+    pub attn_output_b_gscale: f32,
 
     // ---- optional KV-source compressor (layers 2, 8, 14, 20) ----
     pub attn_compressor_kv: Option<DeviceBuf>,
@@ -2282,6 +2320,7 @@ pub struct Dsv41LayerWeights {
     pub engram_kv: Option<DeviceBuf>,
     pub engram_gate: Option<DeviceBuf>,
     pub engram_kv_type: i32,
+    pub engram_kv_gscale: f32,
 
     // ---- shared expert ----
     pub ffn_gate_shexp: DeviceBuf,
@@ -2290,6 +2329,9 @@ pub struct Dsv41LayerWeights {
     pub ffn_gate_shexp_type: i32,
     pub ffn_up_shexp_type: i32,
     pub ffn_down_shexp_type: i32,
+    pub ffn_gate_shexp_gscale: f32,
+    pub ffn_up_shexp_gscale: f32,
+    pub ffn_down_shexp_gscale: f32,
 
     // ---- router (F32; gate widened from BF16 if needed) ----
     pub ffn_gate_inp: DeviceBuf,
@@ -2339,6 +2381,7 @@ fn upload_layer_dense(
     geom: &DeepSeek41ModelGeometry,
     layer: usize,
     names: &Dsv41LayerTensorNames,
+    nvfp4_dense: bool,
     stream: &CudaStream,
 ) -> Result<(Dsv41LayerWeights, usize)> {
     let mut vram = 0usize;
@@ -2382,14 +2425,27 @@ fn upload_layer_dense(
     take(b);
     let (attn_q_a_norm, b) = upload_dense_f32(pack, &names.attn_q_a_norm, q_lora, stream, "attn_q_a_norm")?;
     take(b);
-    let (attn_q_b, b) = upload_dense_q8_0_soa(
-        pack,
-        &names.attn_q_b,
-        n_head * head_dim,
-        q_lora,
-        stream,
-        "attn_q_b",
-    )?;
+    let (attn_q_b, b, attn_q_b_gscale, attn_q_b_type) = if nvfp4_dense {
+        let (d, b, g) = upload_dense_nvfp4(
+            pack,
+            &names.attn_q_b,
+            n_head * head_dim,
+            q_lora,
+            stream,
+            "attn_q_b",
+        )?;
+        (d, b, g, 40)
+    } else {
+        let (d, b) = upload_dense_q8_0_soa(
+            pack,
+            &names.attn_q_b,
+            n_head * head_dim,
+            q_lora,
+            stream,
+            "attn_q_b",
+        )?;
+        (d, b, 0.0, 8)
+    };
     take(b);
     let (attn_kv, b) = upload_dense_q8_0_soa(pack, &names.attn_kv, head_dim, h, stream, "attn_kv")?;
     take(b);
@@ -2397,23 +2453,49 @@ fn upload_layer_dense(
     take(b);
     let (attn_sinks, b) = upload_dense_f32(pack, &names.attn_sinks, n_head, stream, "attn_sinks")?;
     take(b);
-    let (attn_output_a, b) = upload_dense_q8_0_soa(
-        pack,
-        &names.attn_output_a,
-        o_groups * o_lora,
-        (n_head * head_dim) / o_groups,
-        stream,
-        "attn_output_a",
-    )?;
+    let (attn_output_a, b, attn_output_a_gscale, attn_output_a_type) = if nvfp4_dense {
+        let (d, b, g) = upload_dense_nvfp4(
+            pack,
+            &names.attn_output_a,
+            o_groups * o_lora,
+            (n_head * head_dim) / o_groups,
+            stream,
+            "attn_output_a",
+        )?;
+        (d, b, g, 40)
+    } else {
+        let (d, b) = upload_dense_q8_0_soa(
+            pack,
+            &names.attn_output_a,
+            o_groups * o_lora,
+            (n_head * head_dim) / o_groups,
+            stream,
+            "attn_output_a",
+        )?;
+        (d, b, 0.0, 30)
+    };
     take(b);
-    let (attn_output_b, b) = upload_dense_q8_0_soa(
-        pack,
-        &names.attn_output_b,
-        h,
-        o_groups * o_lora,
-        stream,
-        "attn_output_b",
-    )?;
+    let (attn_output_b, b, attn_output_b_gscale, attn_output_b_type) = if nvfp4_dense {
+        let (d, b, g) = upload_dense_nvfp4(
+            pack,
+            &names.attn_output_b,
+            h,
+            o_groups * o_lora,
+            stream,
+            "attn_output_b",
+        )?;
+        (d, b, g, 40)
+    } else {
+        let (d, b) = upload_dense_q8_0_soa(
+            pack,
+            &names.attn_output_b,
+            h,
+            o_groups * o_lora,
+            stream,
+            "attn_output_b",
+        )?;
+        (d, b, 0.0, 30)
+    };
     take(b);
 
     let (attn_compressor_kv, attn_compressor_norm, attn_compressor_gate, ckv_ty, cgate_ty) =
@@ -2506,34 +2588,69 @@ fn upload_layer_dense(
         (iqb, ik, ik_norm, ipj, iqb_ty, ik_ty, ipj_ty)
     };
 
-    let (engram_kv, engram_gate, engram_kv_type) = match (&names.engram_kv, &names.engram_gate) {
-        (Some(kv_name), Some(gate_name)) => {
-            let (kv, b) = upload_dense_q8_0_soa(
-                pack,
-                kv_name,
-                (hc_mult + 1) * h,
-                engram_cols * engram_head_dim,
-                stream,
-                "engram_kv",
-            )?;
-            take(b);
-            let (gate, b) =
-                upload_dense_f32(pack, gate_name, hc_mult * h, stream, "engram_gate")?;
-            take(b);
-            (Some(kv), Some(gate), 8)
-        }
-        (None, None) => (None, None, 0),
-        _ => bail!("layer {layer}: geometry declares inconsistent Engram tensor names"),
-    };
+    let (engram_kv, engram_gate, engram_kv_type, engram_kv_gscale) =
+        match (&names.engram_kv, &names.engram_gate) {
+            (Some(kv_name), Some(gate_name)) => {
+                let (kv, b, gs, ty) = if nvfp4_dense {
+                    let (d, b, g) = upload_dense_nvfp4(
+                        pack,
+                        kv_name,
+                        (hc_mult + 1) * h,
+                        engram_cols * engram_head_dim,
+                        stream,
+                        "engram_kv",
+                    )?;
+                    (d, b, g, 40)
+                } else {
+                    let (d, b) = upload_dense_q8_0_soa(
+                        pack,
+                        kv_name,
+                        (hc_mult + 1) * h,
+                        engram_cols * engram_head_dim,
+                        stream,
+                        "engram_kv",
+                    )?;
+                    (d, b, 0.0, 8)
+                };
+                take(b);
+                let (gate, b) =
+                    upload_dense_f32(pack, gate_name, hc_mult * h, stream, "engram_gate")?;
+                take(b);
+                (Some(kv), Some(gate), ty, gs)
+            }
+            (None, None) => (None, None, 0, 0.0),
+            _ => bail!("layer {layer}: geometry declares inconsistent Engram tensor names"),
+        };
 
-    let (ffn_gate_shexp, b) =
-        upload_dense_q8_0_soa(pack, &names.ffn_gate_shexp, n_ff, h, stream, "ffn_gate_shexp")?;
+    let (ffn_gate_shexp, b, ffn_gate_shexp_gscale, ffn_gate_shexp_type) = if nvfp4_dense {
+        let (d, b, g) =
+            upload_dense_nvfp4(pack, &names.ffn_gate_shexp, n_ff, h, stream, "ffn_gate_shexp")?;
+        (d, b, g, 40)
+    } else {
+        let (d, b) =
+            upload_dense_q8_0_soa(pack, &names.ffn_gate_shexp, n_ff, h, stream, "ffn_gate_shexp")?;
+        (d, b, 0.0, 8)
+    };
     take(b);
-    let (ffn_up_shexp, b) =
-        upload_dense_q8_0_soa(pack, &names.ffn_up_shexp, n_ff, h, stream, "ffn_up_shexp")?;
+    let (ffn_up_shexp, b, ffn_up_shexp_gscale, ffn_up_shexp_type) = if nvfp4_dense {
+        let (d, b, g) =
+            upload_dense_nvfp4(pack, &names.ffn_up_shexp, n_ff, h, stream, "ffn_up_shexp")?;
+        (d, b, g, 40)
+    } else {
+        let (d, b) =
+            upload_dense_q8_0_soa(pack, &names.ffn_up_shexp, n_ff, h, stream, "ffn_up_shexp")?;
+        (d, b, 0.0, 8)
+    };
     take(b);
-    let (ffn_down_shexp, b) =
-        upload_dense_q8_0_soa(pack, &names.ffn_down_shexp, h, n_ff, stream, "ffn_down_shexp")?;
+    let (ffn_down_shexp, b, ffn_down_shexp_gscale, ffn_down_shexp_type) = if nvfp4_dense {
+        let (d, b, g) =
+            upload_dense_nvfp4(pack, &names.ffn_down_shexp, h, n_ff, stream, "ffn_down_shexp")?;
+        (d, b, g, 40)
+    } else {
+        let (d, b) =
+            upload_dense_q8_0_soa(pack, &names.ffn_down_shexp, h, n_ff, stream, "ffn_down_shexp")?;
+        (d, b, 0.0, 8)
+    };
     take(b);
 
     let (ffn_gate_inp, b) =
@@ -2561,10 +2678,13 @@ fn upload_layer_dense(
         attn_output_a,
         attn_output_b,
         attn_q_a_type: 8,
-        attn_q_b_type: 8,
+        attn_q_b_type,
         attn_kv_type: 8,
-        attn_output_a_type: 30,
-        attn_output_b_type: 30,
+        attn_output_a_type,
+        attn_output_b_type,
+        attn_q_b_gscale,
+        attn_output_a_gscale,
+        attn_output_b_gscale,
         attn_compressor_kv,
         attn_compressor_gate,
         attn_compressor_norm,
@@ -2580,12 +2700,16 @@ fn upload_layer_dense(
         engram_kv,
         engram_gate,
         engram_kv_type,
+        engram_kv_gscale,
         ffn_gate_shexp,
         ffn_up_shexp,
         ffn_down_shexp,
-        ffn_gate_shexp_type: 8,
-        ffn_up_shexp_type: 8,
-        ffn_down_shexp_type: 8,
+        ffn_gate_shexp_type,
+        ffn_up_shexp_type,
+        ffn_down_shexp_type,
+        ffn_gate_shexp_gscale,
+        ffn_up_shexp_gscale,
+        ffn_down_shexp_gscale,
         ffn_gate_inp,
         exp_probs_b,
         experts_vram: DeviceBuf::alloc(0)?,
@@ -3088,8 +3212,14 @@ pub struct Dsv41Weights {
     pub config: Dsv41WeightsConfig,
     /// Token embedding table on GPU, BF16 `[n_vocab, n_embd]`.
     pub token_embd: DeviceBuf,
-    /// LM head (`output.weight`), quantized to Q8_0 SoA `[n_vocab, n_embd]`.
+    /// LM head (`output.weight`), Q8_0 SoA or NVFP4 `[n_vocab, n_embd]`.
     pub output_head: DeviceBuf,
+    pub output_head_gscale: f32,
+    /// True when the LM head itself was uploaded as NVFP4. Always false when a
+    /// DSpark sidecar is loaded (it reuses the Q8_0 SoA LM head for drafting).
+    pub output_head_nvfp4: bool,
+    /// True when the eight large dense families were uploaded as NVFP4.
+    pub nvfp4_dense: bool,
     pub output_norm: DeviceBuf,
     pub layers: Vec<Dsv41LayerWeights>,
     /// Shared single Copy-Engine staging ring (declared AFTER `layers` so every
@@ -3146,6 +3276,10 @@ impl Dsv41Weights {
         } else {
             0
         };
+        if let Ok(v) = std::env::var(super::nvfp4_dense::NVFP4_DENSE_ENV) {
+            let v = v.trim();
+            cfg.nvfp4_dense = v == "1" || v.eq_ignore_ascii_case("true");
+        }
         if cfg.vram_reserve_bytes == DSV41_DEFAULT_VRAM_RESERVE_BYTES {
             if let Ok(v) = std::env::var("BARBATOS_DSV41_VRAM_RESERVE_MIB") {
                 if let Ok(n) = v.trim().parse::<u64>() {
@@ -3165,14 +3299,33 @@ impl Dsv41Weights {
 
         // ---- Global dense tensors ----
         let mut dense_vram_bytes = 0usize;
-        let (output_head, b) = upload_dense_q8_0_soa(
-            &pack,
-            "output.weight",
-            geom.n_vocab,
-            geom.n_embd,
-            stream,
-            "output_head",
-        )?;
+        // DSpark drafts through `main_output_head` with the Q8_0 SoA GEMM
+        // (`barbatos_q8_0_soa_gemm_preq_f32`), so the LM head must stay Q8_0
+        // whenever a DSpark sidecar is loaded even if NVFP4 dense is on. The
+        // other seven dense families still convert and return their ~3.25 GiB
+        // to hot experts.
+        let output_head_nvfp4 = output_head_nvfp4_enabled(cfg.nvfp4_dense, dspark_path.is_some());
+        let (output_head, b, output_head_gscale) = if output_head_nvfp4 {
+            let (d, b, g) = upload_dense_nvfp4(
+                &pack,
+                "output.weight",
+                geom.n_vocab,
+                geom.n_embd,
+                stream,
+                "output_head",
+            )?;
+            (d, b, g)
+        } else {
+            let (d, b) = upload_dense_q8_0_soa(
+                &pack,
+                "output.weight",
+                geom.n_vocab,
+                geom.n_embd,
+                stream,
+                "output_head",
+            )?;
+            (d, b, 0.0)
+        };
         dense_vram_bytes += b;
         let (output_norm, b) = upload_dense_f32(
             &pack,
@@ -3199,8 +3352,9 @@ impl Dsv41Weights {
         let mut layers = Vec::with_capacity(geom.n_layers);
         for l in 0..geom.n_layers {
             let names = Dsv41LayerTensorNames::for_layer(&geom, l)?;
-            let (lw, layer_dense_bytes) = upload_layer_dense(&pack, &geom, l, &names, stream)
-                .with_context(|| format!("loading dense weights for layer {l}"))?;
+            let (lw, layer_dense_bytes) =
+                upload_layer_dense(&pack, &geom, l, &names, cfg.nvfp4_dense, stream)
+                    .with_context(|| format!("loading dense weights for layer {l}"))?;
             dense_vram_bytes += layer_dense_bytes;
             layers.push(lw);
         }
@@ -3388,12 +3542,16 @@ impl Dsv41Weights {
             live_probe
         );
 
+        let nvfp4_dense = cfg.nvfp4_dense;
         Ok(Self {
             pack,
             geometry: geom,
             config: cfg,
             token_embd,
             output_head,
+            output_head_gscale,
+            output_head_nvfp4,
+            nvfp4_dense,
             output_norm,
             layers,
             shared_ring,
