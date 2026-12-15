@@ -27,6 +27,24 @@ static std::atomic<int32_t> g_qsa_split_k{0};
 //  0 = legacy 3-pass 64-bin kernels; 1 = 1-pass split-B FP16-radix kernels.
 static std::atomic<int32_t> g_qsa_radix_decode{-1};
 
+// -1 = read BARBATOS_QWEN4_QSA_BATCH_SHARED_KV env (default enabled = 1);
+//  0 = legacy B*K independent Stage-1 rows; 1 = shared-KV BatchSpec Stage-1 (1x KV load per slot).
+static std::atomic<int32_t> g_qsa_batch_shared_kv{-1};
+
+static inline bool qsa_batch_shared_kv_enabled() {
+    const int32_t ov = g_qsa_batch_shared_kv.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_enabled = []() -> bool {
+        const char* v = std::getenv("BARBATOS_QWEN4_QSA_BATCH_SHARED_KV");
+        if (!v || !*v) return true;
+        if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0) {
+            return false;
+        }
+        return true;
+    }();
+    return env_enabled;
+}
+
 static inline bool qsa_radix_decode_enabled() {
     const int32_t ov = g_qsa_radix_decode.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
@@ -1187,9 +1205,11 @@ static constexpr size_t QSA_OFF_SEL_BLK  = QSA_OFF_PART_L + (size_t)QSA_MAX_SPLI
 static constexpr size_t QSA_OFF_SEL_CNT  = QSA_OFF_SEL_BLK + 512 * sizeof(int32_t);
 static constexpr size_t QSA_OFF_G_HIST   = (QSA_OFF_SEL_CNT + 255u) & ~size_t(255u);
 static constexpr size_t QSA_OFF_IDX_U16  = QSA_OFF_G_HIST + 256 * sizeof(int32_t);
+static constexpr size_t QSA_OFF_UNION_BLK = (QSA_OFF_IDX_U16 + (size_t)QSA_MAX_IDX_BLOCKS * sizeof(uint16_t) + 255u) & ~size_t(255u);
+static constexpr size_t QSA_OFF_UNION_CNT = QSA_OFF_UNION_BLK + 2048u * sizeof(uint32_t);
 static constexpr size_t QSA_OFF_IDX_SCR  = 0u; // Legacy FP32 idx_scores[131072] (512 KiB, Stage 0 only)
-static_assert(QSA_OFF_IDX_U16 + (size_t)QSA_MAX_IDX_BLOCKS * sizeof(uint16_t) <= QSA_ROW_SCRATCH,
-              "Radix QSA scratch exceeds 1.5 MiB/row budget");
+static_assert(QSA_OFF_UNION_CNT + sizeof(int32_t) <= QSA_ROW_SCRATCH,
+              "Radix + union QSA scratch exceeds 1.5 MiB/row budget");
 static_assert((QSA_OFF_IDX_U16 & 15u) == 0u && (QSA_OFF_G_HIST & 15u) == 0u,
               "Radix QSA scratch offsets must be 16-byte aligned");
 static_assert(QSA_OFF_IDX_SCR + (size_t)QSA_MAX_IDX_BLOCKS * sizeof(float) <= QSA_OFF_PART_M,
@@ -3388,6 +3408,402 @@ __global__ void __launch_bounds__(256) qwen4_qsa_decode_splitk_gqa8_batch_kernel
     barbatos_pdl_launch_dependents();
 }
 
+// 1-CTA-per-slot-group sparse block union deduplication for Shared-KV BatchSpec Stage-1 QSA.
+// Runs ONCE per `(slot, sub_grp)` (~1.5 us total) instead of redundantly inside all `2 * SPLIT_K` CTAs,
+// writing deterministic `((blk << 4) | row_mask)` entries into `r_base`'s scratch tail (`QSA_OFF_UNION_BLK`).
+// Grid: (b_slots * groups_per_slot), Block: 256.
+template <bool SORTED_SEL>
+__global__ void __launch_bounds__(256) qwen4_qsa_batch_union_sparse_kernel(
+    uint8_t* __restrict__ scratch_base,
+    const int32_t* __restrict__ pos_dev,
+    int32_t k_steps,
+    int32_t groups_per_slot,
+    int32_t budget
+) {
+    const int grp = blockIdx.x;
+    const int slot_idx = grp / groups_per_slot;
+    const int sub_grp = grp - slot_idx * groups_per_slot;
+    const int r_in_slot = sub_grp * 4;
+    const int n_rg = min(4, k_steps - r_in_slot);
+    if (n_rg <= 0) return;
+    const int r_base = slot_idx * k_steps + r_in_slot;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    barbatos_pdl_wait();
+    int32_t min_pos = 0x7fffffff;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        if (g < n_rg) {
+            min_pos = min(min_pos, pos_dev[r_base + g]);
+        }
+    }
+    if ((min_pos + 1) <= budget) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    __shared__ int32_t s_sel[4][512]; // 8 KiB
+    __shared__ int32_t s_w_cnt[8];
+
+    int n_sel_g[4];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        if (g < n_rg) {
+            uint8_t* rb = barbatos_pdl_coherent(scratch_base + (size_t)(r_base + g) * QSA_ROW_SCRATCH);
+            const int32_t* sel_ptr = reinterpret_cast<const int32_t*>(rb + QSA_OFF_SEL_BLK);
+            const int ns = min(512, max(0, *reinterpret_cast<const int32_t*>(rb + QSA_OFF_SEL_CNT)));
+            n_sel_g[g] = ns;
+            for (int i = tid; i < ns; i += 256) {
+                s_sel[g][i] = sel_ptr[i];
+            }
+            if constexpr (!SORTED_SEL) {
+                for (int i = ns + tid; i < 512; i += 256) {
+                    s_sel[g][i] = 0x7fffffff;
+                }
+            }
+        } else {
+            n_sel_g[g] = 0;
+        }
+    }
+    __syncthreads();
+
+    if constexpr (!SORTED_SEL) {
+        for (int g = 0; g < n_rg; ++g) {
+            if (n_sel_g[g] > 1) {
+                qsa_bitonic_sort_smem(s_sel[g], 512, tid);
+            }
+        }
+    }
+
+    auto smem_bsearch = [&](int g_idx, int32_t key) -> bool {
+        int lo = 0;
+        int hi = n_sel_g[g_idx];
+        const int32_t* arr = s_sel[g_idx];
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (arr[mid] < key) lo = mid + 1;
+            else hi = mid;
+        }
+        return (lo < n_sel_g[g_idx] && arr[lo] == key);
+    };
+
+    uint8_t* dst_rb = scratch_base + (size_t)r_base * QSA_ROW_SCRATCH;
+    uint32_t* u_blks_out = reinterpret_cast<uint32_t*>(dst_rb + QSA_OFF_UNION_BLK);
+    int32_t* u_cnt_out = reinterpret_cast<int32_t*>(dst_rb + QSA_OFF_UNION_CNT);
+
+    int n_unique = 0;
+    const uint32_t lane_lt = (1u << lane) - 1u;
+    for (int g = 0; g < n_rg; ++g) {
+        const int ns = n_sel_g[g];
+        for (int base_i = 0; base_i < ns; base_i += 256) {
+            const int i = base_i + tid;
+            bool emit = false;
+            uint32_t packed = 0u;
+            if (i < ns) {
+                const int32_t blk = s_sel[g][i];
+                bool seen_earlier = false;
+                for (int gp = 0; gp < g; ++gp) {
+                    if (smem_bsearch(gp, blk)) {
+                        seen_earlier = true;
+                        break;
+                    }
+                }
+                if (!seen_earlier) {
+                    emit = true;
+                    uint32_t mask = (1u << g);
+                    for (int gn = g + 1; gn < n_rg; ++gn) {
+                        if (smem_bsearch(gn, blk)) mask |= (1u << gn);
+                    }
+                    packed = ((uint32_t)blk << 4) | mask;
+                }
+            }
+            const uint32_t ballot = __ballot_sync(0xffffffffu, emit);
+            const int w_tot = __popc(ballot);
+            const int lane_off = __popc(ballot & lane_lt);
+            if (lane == 0) s_w_cnt[warp] = w_tot;
+            __syncthreads();
+            int w_off = 0;
+            int chunk_tot = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (w < warp) w_off += s_w_cnt[w];
+                chunk_tot += s_w_cnt[w];
+            }
+            if (emit) {
+                u_blks_out[n_unique + w_off + lane_off] = packed;
+            }
+            n_unique += chunk_tot;
+            __syncthreads();
+        }
+    }
+    if (tid == 0) {
+        *u_cnt_out = n_unique;
+    }
+    __syncthreads();
+    barbatos_pdl_launch_dependents();
+}
+
+// High-Occupancy Register-Resident Shared-KV BatchSpec Stage-1 QSA kernel (K_GRP in {2, 3, 4}, NVFP4 & FP8 KV):
+//   - Only 8 KiB SMEM (`s_k[4][256]` + `s_v[4][256]`) -> matches legacy SM occupancy!
+//   - Keeps `qd[K_GRP][8]` and `od[K_GRP][8]` in registers (zero SMEM Q reads!).
+//   - Loads each KV token's `kv[8]` and `vv[8]` ONCE from SMEM into registers and reuses them
+//     across all `K_GRP` verify rows (6x fewer SMEM loads than naive per-row attend!).
+//   - Reads pre-deduplicated sparse union `((blk << 4) | mask)` from L2 via `__ldg` (zero per-CTA merge!).
+// Grid: (n_head_kv=2, SPLIT_K, b_slots * groups_per_slot), Block: 256.
+template <int SPLIT_K, bool NVFP4, int K_GRP>
+__global__ void __launch_bounds__(256) qwen4_qsa_decode_splitk_gqa8_batch_multi_kernel(
+    const float* __restrict__ q,
+    const QsaBatchSlot* __restrict__ slots,
+    uint8_t* __restrict__ scratch_base,
+    const int32_t* __restrict__ pos_dev,
+    int32_t k_steps,
+    int32_t groups_per_slot,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget
+) {
+    const int hk = blockIdx.x;
+    const int sk = blockIdx.y;
+    const int grp = blockIdx.z;
+    const int slot_idx = grp / groups_per_slot;
+    const int sub_grp = grp - slot_idx * groups_per_slot;
+    const int r_in_slot = sub_grp * 4;
+    const int n_rg = min(K_GRP, k_steps - r_in_slot);
+    if (n_rg <= 0) return;
+    const int r_base = slot_idx * k_steps + r_in_slot;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;   // 0..7 -> Q-head in GQA group
+    const int lane = tid & 31;
+    const int h = hk * 8 + warp;
+    const float scale = rsqrtf(256.0f);
+
+    __shared__ float s_k[4][256]; // 4 KiB
+    __shared__ float s_v[4][256]; // 4 KiB -> 8 KiB total!
+
+    barbatos_pdl_wait();
+    const QsaBatchSlot sl = slots[r_base];
+    const uint8_t* k_cache = reinterpret_cast<const uint8_t*>(sl.k_cache);
+    const uint8_t* v_cache = reinterpret_cast<const uint8_t*>(sl.v_cache);
+    const uint8_t* k_scl = reinterpret_cast<const uint8_t*>(sl.k_scl);
+    const uint8_t* v_scl = reinterpret_cast<const uint8_t*>(sl.v_scl);
+
+    int32_t pos_g[K_GRP];
+    int32_t min_pos = 0x7fffffff;
+    int32_t max_pos = -1;
+    float qd[K_GRP][8];
+    float od[K_GRP][8];
+    float m_run[K_GRP];
+    float l_run[K_GRP];
+#pragma unroll
+    for (int g = 0; g < K_GRP; ++g) {
+        m_run[g] = -INFINITY;
+        l_run[g] = 0.0f;
+        if (g < n_rg) {
+            const int32_t p = pos_dev[r_base + g];
+            pos_g[g] = p;
+            min_pos = min(min_pos, p);
+            max_pos = max(max_pos, p);
+            const size_t q_base = ((size_t)(r_base + g) * n_head + h) * 256;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                qd[g][i] = q[q_base + lane + i * 32] * scale;
+                od[g][i] = 0.0f;
+            }
+        } else {
+            pos_g[g] = -1;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                qd[g][i] = 0.0f;
+                od[g][i] = 0.0f;
+            }
+        }
+    }
+
+    auto load_kv_tile = [&](int t0, int n_t) {
+        const int ld_u = tid >> 6;        // 0..3
+        const int ld_c = (tid & 63) << 2; // 0..252 step 4
+        if (ld_u < n_t) {
+            if constexpr (NVFP4) {
+                nvfp4_load4_kv_warp(
+                    k_cache, k_scl, v_cache, v_scl, t0 + ld_u, hk, n_head_kv, ld_c,
+                    reinterpret_cast<float4*>(&s_k[ld_u][ld_c]),
+                    reinterpret_cast<float4*>(&s_v[ld_u][ld_c]));
+            } else {
+                const size_t kv_base = ((size_t)(t0 + ld_u) * n_head_kv + hk) * 256 + ld_c;
+                const uint32_t k4 = *reinterpret_cast<const uint32_t*>(k_cache + kv_base);
+                const uint32_t v4 = *reinterpret_cast<const uint32_t*>(v_cache + kv_base);
+                const float2 kf0 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(k4 & 0xffffu)));
+                const float2 kf1 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(k4 >> 16)));
+                const float2 vf0 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(v4 & 0xffffu)));
+                const float2 vf1 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(v4 >> 16)));
+                *reinterpret_cast<float4*>(&s_k[ld_u][ld_c]) = make_float4(kf0.x, kf0.y, kf1.x, kf1.y);
+                *reinterpret_cast<float4*>(&s_v[ld_u][ld_c]) = make_float4(vf0.x, vf0.y, vf1.x, vf1.y);
+            }
+        }
+        __syncthreads();
+    };
+
+    // Load s_k[u] and s_v[u] ONCE into registers and reuse across all active rows in `mask`!
+    auto attend_mask_u = [&](uint32_t mask, int u) {
+        if (!mask) return;
+        float kv[8];
+        float vv[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            kv[i] = s_k[u][lane + i * 32];
+            vv[i] = s_v[u][lane + i * 32];
+        }
+#pragma unroll
+        for (int g = 0; g < K_GRP; ++g) {
+            if (mask & (1u << g)) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    dot = fmaf(qd[g][i], kv[i], dot);
+                }
+                const float score = warp_sum_qsa(dot);
+                const float m_new = fmaxf(m_run[g], score);
+                const float alpha = __expf(m_run[g] - m_new);
+                const float p = __expf(score - m_new);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    od[g][i] = fmaf(p, vv[i], od[g][i] * alpha);
+                }
+                l_run[g] = l_run[g] * alpha + p;
+                m_run[g] = m_new;
+            }
+        }
+    };
+
+    if ((max_pos + 1) <= budget) {
+        // Pure Dense mode: all rows share exact KV tiles 0..max_pos with causal mask tok_pos <= pos_g[g].
+        const int total_tiles = (max_pos + 1 + 3) >> 2;
+        const int tile_start = (total_tiles * sk) / SPLIT_K;
+        const int tile_end = (total_tiles * (sk + 1)) / SPLIT_K;
+        for (int ti = tile_start; ti < tile_end; ++ti) {
+            const int t0 = ti << 2;
+            const int n_t = min(4, max_pos - t0 + 1);
+            load_kv_tile(t0, n_t);
+            for (int u = 0; u < n_t; ++u) {
+                const int tok_pos = t0 + u;
+                uint32_t mask = 0u;
+#pragma unroll
+                for (int g = 0; g < K_GRP; ++g) {
+                    if (g < n_rg && tok_pos <= pos_g[g]) mask |= (1u << g);
+                }
+                attend_mask_u(mask, u);
+            }
+            __syncthreads();
+        }
+    } else if ((min_pos + 1) > budget) {
+        // Pure Sparse mode:
+        int local_start_g[K_GRP];
+        int min_local = 0x7fffffff;
+#pragma unroll
+        for (int g = 0; g < K_GRP; ++g) {
+            if (g < n_rg) {
+                const int seq_g = pos_g[g] + 1;
+                local_start_g[g] = (seq_g - (budget / 2)) & ~3;
+                min_local = min(min_local, local_start_g[g]);
+            } else {
+                local_start_g[g] = max_pos + 1;
+            }
+        }
+        // Phase A: Shared local window `[min_local .. max_pos]` (K_GRP x KV reuse!).
+        const int local_tiles = (max_pos - min_local + 1 + 3) >> 2;
+        const int loc_start = (local_tiles * sk) / SPLIT_K;
+        const int loc_end = (local_tiles * (sk + 1)) / SPLIT_K;
+        for (int ti = loc_start; ti < loc_end; ++ti) {
+            const int t0 = min_local + (ti << 2);
+            const int n_t = min(4, max_pos - t0 + 1);
+            load_kv_tile(t0, n_t);
+            for (int u = 0; u < n_t; ++u) {
+                const int tok_pos = t0 + u;
+                uint32_t mask = 0u;
+#pragma unroll
+                for (int g = 0; g < K_GRP; ++g) {
+                    if (g < n_rg && tok_pos >= local_start_g[g] && tok_pos <= pos_g[g]) {
+                        mask |= (1u << g);
+                    }
+                }
+                attend_mask_u(mask, u);
+            }
+            __syncthreads();
+        }
+
+        // Phase B: Deduplicated sparse blocks from pre-computed union in `r_base`'s scratch tail!
+        uint8_t* rb0 = barbatos_pdl_coherent(scratch_base + (size_t)r_base * QSA_ROW_SCRATCH);
+        const uint32_t* u_blks = reinterpret_cast<const uint32_t*>(rb0 + QSA_OFF_UNION_BLK);
+        const int n_unique = *reinterpret_cast<const int32_t*>(rb0 + QSA_OFF_UNION_CNT);
+        const int u_start = (n_unique * sk) / SPLIT_K;
+        const int u_end = (n_unique * (sk + 1)) / SPLIT_K;
+        for (int bi = u_start; bi < u_end; ++bi) {
+            const uint32_t packed = __ldg(u_blks + bi);
+            const int blk = (int)(packed >> 4);
+            const uint32_t mask = packed & 0xfu;
+            load_kv_tile(blk << 2, 4);
+            for (int u = 0; u < 4; ++u) {
+                attend_mask_u(mask, u);
+            }
+            __syncthreads();
+        }
+    } else {
+        // Rare boundary crossing where some rows <= budget and some > budget: exact per-row loop.
+        for (int g = 0; g < n_rg; ++g) {
+            const int pos = pos_g[g];
+            const int seq_len = pos + 1;
+            const bool is_sparse = (seq_len > budget);
+            const int local_start = is_sparse ? ((seq_len - (budget / 2)) & ~3) : 0;
+            uint8_t* rb = barbatos_pdl_coherent(scratch_base + (size_t)(r_base + g) * QSA_ROW_SCRATCH);
+            const int32_t* sel_blocks = reinterpret_cast<const int32_t*>(rb + QSA_OFF_SEL_BLK);
+            const int n_sel = is_sparse ? (*reinterpret_cast<const int32_t*>(rb + QSA_OFF_SEL_CNT)) : 0;
+            const int local_tiles = (pos - local_start + 1 + 3) >> 2;
+            const int total_tiles = is_sparse ? (n_sel + local_tiles) : ((seq_len + 3) >> 2);
+            const int tile_start = (total_tiles * sk) / SPLIT_K;
+            const int tile_end = (total_tiles * (sk + 1)) / SPLIT_K;
+            for (int ti = tile_start; ti < tile_end; ++ti) {
+                int t0, n_t;
+                if (is_sparse && ti < n_sel) {
+                    t0 = sel_blocks[ti] << 2;
+                    n_t = 4;
+                } else {
+                    t0 = local_start + ((ti - n_sel) << 2);
+                    n_t = min(4, pos - t0 + 1);
+                }
+                load_kv_tile(t0, n_t);
+                for (int u = 0; u < n_t; ++u) attend_mask_u(1u << g, u);
+                __syncthreads();
+            }
+        }
+    }
+
+    // Write split-K partial outputs for each row in this group
+#pragma unroll
+    for (int g = 0; g < K_GRP; ++g) {
+        if (g < n_rg) {
+            uint8_t* rb = scratch_base + (size_t)(r_base + g) * QSA_ROW_SCRATCH;
+            float* part_o = reinterpret_cast<float*>(rb);
+            float* part_m = reinterpret_cast<float*>(rb + QSA_OFF_PART_M);
+            float* part_l = reinterpret_cast<float*>(rb + QSA_OFF_PART_L);
+            const size_t out_off = ((size_t)sk * n_head + h) * 256;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                part_o[out_off + lane + i * 32] = od[g][i];
+            }
+            if (lane == 0) {
+                part_m[sk * n_head + h] = m_run[g];
+                part_l[sk * n_head + h] = l_run[g];
+            }
+        }
+    }
+    __syncthreads();
+    barbatos_pdl_launch_dependents();
+}
+
 // ============================================================================
 // Blackwell FP16 Tensor Core Prefill FlashAttention for QSA (BQ=16, BK=16, D=256)
 // Exact causal attention when (pos_start + rows) <= budget: 16x fewer KV reads + FP16 MMA!
@@ -5033,6 +5449,57 @@ static cudaError_t launch_batch_splitk_once(
         base, gate, (float*)nullptr, (QsaSmemQ8_1*)out_q8, n_head);
 }
 
+template <int SPLIT_K, bool NVFP4>
+static cudaError_t launch_batch_multi_splitk_once(
+    const float* q,
+    const QsaBatchSlot* slots,
+    uint8_t* base,
+    const float* gate,
+    void* out_q8,
+    const int32_t* pos_dev,
+    int32_t b_len,
+    int32_t k_steps,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    bool sorted_sel,
+    void* stream
+) {
+    const int32_t b_slots = b_len / k_steps;
+    const int32_t groups_per_slot = (k_steps + 3) / 4;
+    const unsigned n_groups = (unsigned)(b_slots * groups_per_slot);
+    cudaError_t err = sorted_sel
+        ? barbatos_launch_pdl(
+            qwen4_qsa_batch_union_sparse_kernel<true>,
+            dim3(n_groups), dim3(256), 0, stream,
+            base, pos_dev, k_steps, groups_per_slot, budget)
+        : barbatos_launch_pdl(
+            qwen4_qsa_batch_union_sparse_kernel<false>,
+            dim3(n_groups), dim3(256), 0, stream,
+            base, pos_dev, k_steps, groups_per_slot, budget);
+    if (err != cudaSuccess) return err;
+    if (k_steps == 2) {
+        err = barbatos_launch_pdl(
+            qwen4_qsa_decode_splitk_gqa8_batch_multi_kernel<SPLIT_K, NVFP4, 2>,
+            dim3((unsigned)n_head_kv, (unsigned)SPLIT_K, n_groups), dim3(256), 0, stream,
+            q, slots, base, pos_dev, k_steps, groups_per_slot, n_head, n_head_kv, budget);
+    } else if (k_steps == 3) {
+        err = barbatos_launch_pdl(
+            qwen4_qsa_decode_splitk_gqa8_batch_multi_kernel<SPLIT_K, NVFP4, 3>,
+            dim3((unsigned)n_head_kv, (unsigned)SPLIT_K, n_groups), dim3(256), 0, stream,
+            q, slots, base, pos_dev, k_steps, groups_per_slot, n_head, n_head_kv, budget);
+    } else {
+        err = barbatos_launch_pdl(
+            qwen4_qsa_decode_splitk_gqa8_batch_multi_kernel<SPLIT_K, NVFP4, 4>,
+            dim3((unsigned)n_head_kv, (unsigned)SPLIT_K, n_groups), dim3(256), 0, stream,
+            q, slots, base, pos_dev, k_steps, groups_per_slot, n_head, n_head_kv, budget);
+    }
+    if (err != cudaSuccess) return err;
+    return barbatos_launch_pdl(
+        qwen4_qsa_decode_splitk_reduce_kernel<SPLIT_K>, dim3((unsigned)n_head, 1u, (unsigned)b_len), dim3(256), 0, stream,
+        base, gate, (float*)nullptr, (QsaSmemQ8_1*)out_q8, n_head);
+}
+
 static inline unsigned compute_qsa_radix_split_b(int32_t group_count) {
     const int32_t g = (group_count > 0) ? group_count : 1;
     int32_t sb = (376 + g - 1) / g;
@@ -5165,6 +5632,22 @@ static int32_t qsa_attn_gate_splitk_q8_batch_impl(
     cudaError_t err = launch_qsa_sparse_stage0_batch(
         idx_q, slots, base, pos_dev, b_len, k_steps, budget, stream);
     if (err != cudaSuccess) return (int32_t)err;
+
+    if (k_steps >= 2 && qsa_batch_shared_kv_enabled()) {
+        const int32_t n_groups = (b_len / k_steps) * ((k_steps + 3) / 4);
+        const int32_t split_k = resolve_qsa_split_k(n_groups);
+        const bool sorted_sel = qsa_radix_decode_enabled();
+        if (split_k == 8) {
+            err = launch_batch_multi_splitk_once<8, NVFP4>(q, slots, base, gate, out_q8, pos_dev, b_len, k_steps, n_head, n_head_kv, budget, sorted_sel, stream);
+        } else if (split_k == 16) {
+            err = launch_batch_multi_splitk_once<16, NVFP4>(q, slots, base, gate, out_q8, pos_dev, b_len, k_steps, n_head, n_head_kv, budget, sorted_sel, stream);
+        } else if (split_k == 32) {
+            err = launch_batch_multi_splitk_once<32, NVFP4>(q, slots, base, gate, out_q8, pos_dev, b_len, k_steps, n_head, n_head_kv, budget, sorted_sel, stream);
+        } else {
+            err = launch_batch_multi_splitk_once<64, NVFP4>(q, slots, base, gate, out_q8, pos_dev, b_len, k_steps, n_head, n_head_kv, budget, sorted_sel, stream);
+        }
+        return (int32_t)err;
+    }
 
     const int32_t split_k = resolve_qsa_split_k(b_len);
     if (split_k == 8) {
@@ -6139,6 +6622,11 @@ void barbatos_set_qsa_split_k(int32_t split_k) {
 void barbatos_set_qsa_radix_decode(int32_t enabled) {
     // < 0 restores env default; 0 = legacy 64-bin; > 0 = 1-pass split-B FP16-radix
     g_qsa_radix_decode.store(enabled < 0 ? -1 : (enabled ? 1 : 0), std::memory_order_relaxed);
+}
+
+void barbatos_set_qsa_batch_shared_kv(int32_t enabled) {
+    // < 0 restores BARBATOS_QWEN4_QSA_BATCH_SHARED_KV env default; 0 = legacy B*K rows; > 0 = shared-KV BatchSpec
+    g_qsa_batch_shared_kv.store(enabled < 0 ? -1 : (enabled ? 1 : 0), std::memory_order_relaxed);
 }
 
 void barbatos_qwen4_qsa_scratch_sel_layout(

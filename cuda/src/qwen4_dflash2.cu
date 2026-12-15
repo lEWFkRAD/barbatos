@@ -1245,6 +1245,124 @@ __global__ void __launch_bounds__(512) qdf2_select_sampled_kernel(
     barbatos_pdl_launch_dependents();
 }
 
+// ---- 12. Mapped Draft Logit Penalties for SPECIAL_MAP=1 (<=256 special columns in SMEM) ----
+constexpr int kQdfMaxSpecialCols = 256;
+
+__global__ void __launch_bounds__(256) qdf2_apply_penalties_mapped_f32_kernel(
+    float* __restrict__ logits,
+    int32_t n_cols,
+    int32_t base_rows,
+    const int32_t* __restrict__ special_tok_ids,
+    const BarbatosLogitPenaltyDesc* __restrict__ descs,
+    const int32_t* __restrict__ token_ids,
+    const uint16_t* __restrict__ token_counts
+) {
+    __shared__ int32_t s_spec_tok[kQdfMaxSpecialCols];
+    __shared__ int32_t s_wmin[8];
+    __shared__ int32_t s_wmax[8];
+    __shared__ int32_t s_spec_min;
+    __shared__ int32_t s_spec_max;
+
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    barbatos_pdl_wait();
+    if (!descs || !token_ids || !token_counts) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+    const BarbatosLogitPenaltyDesc d = descs[r];
+    const int n = d.n_entries;
+    if (n <= 0) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+    const float pp = d.presence_penalty;
+    const float fp = d.frequency_penalty;
+    const float rp = d.repetition_penalty;
+    const bool has_rp = (rp > 0.0f && fabsf(rp - 1.0f) > 1e-6f);
+    const bool has_bans = (d.pad0 != 0);
+    if (pp == 0.0f && fp == 0.0f && !has_rp && !has_bans) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    const int n_special = n_cols - base_rows;
+    int32_t spec_min = 0x7fffffff;
+    int32_t spec_max = -0x7fffffff - 1;
+    if (n_special > 0) {
+        int32_t tmin = 0x7fffffff;
+        int32_t tmax = -0x7fffffff - 1;
+        if (tid < n_special) {
+            const int32_t st = __ldg(special_tok_ids + tid);
+            s_spec_tok[tid] = st;
+            tmin = st;
+            tmax = st;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            tmin = min(tmin, __shfl_xor_sync(0xffffffffu, tmin, o));
+            tmax = max(tmax, __shfl_xor_sync(0xffffffffu, tmax, o));
+        }
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        if (lane == 0) {
+            s_wmin[warp] = tmin;
+            s_wmax[warp] = tmax;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int32_t mn = s_wmin[0];
+            int32_t mx = s_wmax[0];
+#pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                mn = min(mn, s_wmin[w]);
+                mx = max(mx, s_wmax[w]);
+            }
+            s_spec_min = mn;
+            s_spec_max = mx;
+        }
+        __syncthreads();
+        spec_min = s_spec_min;
+        spec_max = s_spec_max;
+    }
+
+    float* row = logits + (size_t)r * (size_t)n_cols;
+    const int off = d.entry_offset;
+    for (int i = tid; i < n; i += blockDim.x) {
+        const int32_t tok = token_ids[off + i];
+        int32_t col = -1;
+        if ((uint32_t)tok < (uint32_t)base_rows) {
+            col = tok;
+        } else if (n_special > 0 && tok >= spec_min && tok <= spec_max) {
+            for (int j = 0; j < n_special; ++j) {
+                if (s_spec_tok[j] == tok) {
+                    col = base_rows + j;
+                    break;
+                }
+            }
+        }
+        if (col >= 0) {
+            const uint16_t cnt = token_counts[off + i];
+            if (cnt == 0xFFFFu) {
+                row[col] = -1e30f;
+            } else if (cnt > 0) {
+                float v = row[col];
+                if (has_rp) {
+                    v = (v > 0.0f) ? (v / rp) : (v * rp);
+                }
+                if (pp != 0.0f) {
+                    v -= pp;
+                }
+                if (fp != 0.0f) {
+                    v -= fp * (float)cnt;
+                }
+                row[col] = v;
+            }
+        }
+    }
+    barbatos_pdl_launch_dependents();
+}
+
 }  // namespace
 
 namespace barbatos_df2 {
@@ -1620,6 +1738,35 @@ int32_t barbatos_qdf2_top16_mapped(
 ) {
     return barbatos_df2::launch_top16(
         logits, n_drafts, n_vocab, n_cols, col_map, cap, scratch, cand_out, tail_lse_out, stream);
+}
+
+int32_t barbatos_qdf2_apply_penalties_mapped_f32(
+    float* logits,
+    int32_t rows,
+    int32_t n_cols,
+    int32_t base_rows,
+    const int32_t* special_tok_ids_dev,
+    const void* descs_dev,
+    const int32_t* token_ids_dev,
+    const uint16_t* token_counts_dev,
+    void* stream
+) {
+    if (rows < 0 || n_cols <= 0 || base_rows < 0 || base_rows > n_cols) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    const int32_t n_special = n_cols - base_rows;
+    if (n_special > kQdfMaxSpecialCols || (n_special > 0 && special_tok_ids_dev == nullptr)) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    if (rows == 0) return 0;
+    if (logits == nullptr) return (int32_t)cudaErrorInvalidValue;
+    if (!descs_dev || !token_ids_dev || !token_counts_dev) return 0;
+    return (int32_t)barbatos_launch_pdl(
+        qdf2_apply_penalties_mapped_f32_kernel,
+        dim3((unsigned)rows), dim3(256), 0, stream,
+        logits, n_cols, base_rows, special_tok_ids_dev,
+        (const BarbatosLogitPenaltyDesc*)descs_dev,
+        token_ids_dev, token_counts_dev);
 }
 
 int32_t barbatos_qdf2_pack_taps_q8_1_indexed(
