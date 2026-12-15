@@ -9,7 +9,7 @@ use crate::qwen4_dflash2::{QDF2_BLOCK, QDF2_MAX_DRAFTS};
 
 use super::graphs::{
     cuda_free_vram_bytes, evict_one_prefer_pred, graph_capture_min_free_bytes, has_free_vram_bytes,
-    qwen4_graphs_enabled, QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE, QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE,
+    max_batch_spec_graph_cache, qwen4_graphs_enabled, QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE,
 };
 use super::sampling::{Qwen4SamplingParams, SampleTopKpParamsGpu};
 use super::scratch::compute_ple_row_ids;
@@ -18,6 +18,38 @@ use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod};
 use super::{
     Qwen4Executor, QWEN4_BATCH_SPEC_MAX_B_EXTENDED, QWEN4_BATCH_SPEC_MAX_K, QWEN4_QSA_MAX_IDX_BLOCKS,
 };
+
+/// Steady-state small bucket for single-lane (`B=1`) speculative verification (`3` drafts -> `4` rows).
+/// Keeping single-lane verify widths bucketed to `{4, 8}` eliminates CUDA graph cache thrashing
+/// when `df2_draft_conf` trims across `1..=7` drafts.
+const QWEN4_SINGLE_VERIFY_SMALL_DRAFTS: usize = 3;
+const QWEN4_SINGLE_VERIFY_SMALL_ROWS: usize = 1 + QWEN4_SINGLE_VERIFY_SMALL_DRAFTS;
+
+/// Bucket a confidence-trimmed single-lane draft count into the two hot verify widths
+/// (`3` drafts -> `4` rows, or full `avail` -> `8` rows in steady state) so `slot.verify_graphs`
+/// never thrashes across intermediate widths `{2, 3, 5, 6, 7}`.
+#[inline]
+pub(super) fn bucket_single_verify_drafts(keep: usize, avail: usize) -> usize {
+    if avail <= QWEN4_SINGLE_VERIFY_SMALL_DRAFTS {
+        avail
+    } else if keep <= QWEN4_SINGLE_VERIFY_SMALL_DRAFTS {
+        QWEN4_SINGLE_VERIFY_SMALL_DRAFTS
+    } else {
+        avail
+    }
+}
+
+/// Bucket partial prompt-lookup matches onto the same `{small, full}` widths so occasional
+/// 4–6 token lookup continuations reuse the hot `rows = 4` verify graph instead of triggering
+/// a full 40-layer CUDA graph capture.
+#[inline]
+pub(super) fn bucket_prompt_lookup_drafts(lkp_len: usize, requested: usize) -> usize {
+    if lkp_len == requested || lkp_len <= QWEN4_SINGLE_VERIFY_SMALL_DRAFTS {
+        lkp_len
+    } else {
+        QWEN4_SINGLE_VERIFY_SMALL_DRAFTS
+    }
+}
 
 /// Result of one speculative block-8 draft+verify step on Qwen4Executor.
 #[derive(Debug, Clone)]
@@ -336,28 +368,13 @@ impl Qwen4Executor {
         let allow_lookup =
             !*DISABLE_LOOKUP.get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_LOOKUP").is_ok());
         let conf_thresh = self.df2_draft_conf;
-        let draft_ids: Vec<u32> = if allow_lookup {
-            if let Some(lkp) = Self::prompt_lookup_draft(history, anchor_token, n_drafts) {
-                lkp
-            } else {
-                let backend = Qwen4DraftBackend::gpu(&self.weights, &self.stream);
-                match self.spec_method {
-                    SpecMethod::Dflash2 => {
-                        let df2 = self.dflash2.as_mut().unwrap();
-                        let (mut ids, confs) =
-                            df2.draft_single(&mut slot.spec, anchor_token, pos0, n_drafts, &backend)?;
-                        if conf_thresh > 0.0 && ids.len() > 1 {
-                            let mut keep = 1usize;
-                            while keep < ids.len() && confs[keep] >= conf_thresh {
-                                keep += 1;
-                            }
-                            ids.truncate(keep);
-                        }
-                        ids
-                    }
-                    SpecMethod::None => unreachable!("can_spec is false for SpecMethod::None"),
-                }
-            }
+        let draft_ids: Vec<u32> = if let Some(mut lkp) = allow_lookup
+            .then(|| Self::prompt_lookup_draft(history, anchor_token, n_drafts))
+            .flatten()
+        {
+            let target_len = bucket_prompt_lookup_drafts(lkp.len(), n_drafts);
+            lkp.truncate(target_len);
+            lkp
         } else {
             let backend = Qwen4DraftBackend::gpu(&self.weights, &self.stream);
             match self.spec_method {
@@ -370,7 +387,8 @@ impl Qwen4Executor {
                         while keep < ids.len() && confs[keep] >= conf_thresh {
                             keep += 1;
                         }
-                        ids.truncate(keep);
+                        let bucketed = bucket_single_verify_drafts(keep, ids.len());
+                        ids.truncate(bucketed);
                     }
                     ids
                 }
@@ -558,7 +576,7 @@ impl Qwen4Executor {
                             evict_one_prefer_pred(
                                 &mut slot.verify_graphs,
                                 QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE,
-                                |k| k.2 != QDF2_BLOCK,
+                                |k| k.2 != QDF2_BLOCK && k.2 != QWEN4_SINGLE_VERIFY_SMALL_ROWS,
                             );
                             graph.launch(&self.stream)?;
                             slot.verify_graphs.insert(gkey, graph);
@@ -1174,7 +1192,7 @@ impl Qwen4Executor {
                             let before_insert = self.batch_spec_graphs.len().saturating_add(1);
                             evict_one_prefer_pred(
                                 &mut self.batch_spec_graphs,
-                                QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE,
+                                max_batch_spec_graph_cache(),
                                 // K=3 or K=2 is a steady-state graph at wide B, not a tail.
                                 |k| k.1 != 1 + super::batch_draft_limit(k.2, super::qwen4_batch_spec_max_b()),
                             );
@@ -1664,7 +1682,10 @@ fn common_width_trimmed_drafts(
 
 #[cfg(test)]
 mod bm_draft_tests {
-    use super::{common_width_trimmed_drafts, shadow_draft_keep, ShadowBatchSummary};
+    use super::{
+        bucket_prompt_lookup_drafts, bucket_single_verify_drafts, common_width_trimmed_drafts,
+        shadow_draft_keep, ShadowBatchSummary,
+    };
 
     #[test]
     fn bm_common_width_trimming_rules() {
@@ -1739,5 +1760,31 @@ mod bm_draft_tests {
         assert_eq!(lookup_only.lookup, 2);
         assert_eq!(lookup_only.invalid, 0);
         assert!(!lookup_only.all_gpu_invalid);
+    }
+
+    #[test]
+    fn single_verify_draft_bucketing_maps_steady_state_to_two_hot_shapes() {
+        // Full 7-draft steady state maps every trimmed keep in 1..=7 to {3, 7} (rows {4, 8}).
+        assert_eq!(bucket_single_verify_drafts(1, 7), 3);
+        assert_eq!(bucket_single_verify_drafts(2, 7), 3);
+        assert_eq!(bucket_single_verify_drafts(3, 7), 3);
+        assert_eq!(bucket_single_verify_drafts(4, 7), 7);
+        assert_eq!(bucket_single_verify_drafts(5, 7), 7);
+        assert_eq!(bucket_single_verify_drafts(6, 7), 7);
+        assert_eq!(bucket_single_verify_drafts(7, 7), 7);
+
+        // Near end-of-turn max_tokens cap (avail < 7): still respects avail ceiling.
+        assert_eq!(bucket_single_verify_drafts(1, 2), 2);
+        assert_eq!(bucket_single_verify_drafts(2, 3), 3);
+        assert_eq!(bucket_single_verify_drafts(2, 5), 3);
+        assert_eq!(bucket_single_verify_drafts(4, 5), 5);
+
+        // Prompt-lookup partial hits also land on {3, 7} (rows {4, 8}).
+        assert_eq!(bucket_prompt_lookup_drafts(7, 7), 7);
+        assert_eq!(bucket_prompt_lookup_drafts(6, 7), 3);
+        assert_eq!(bucket_prompt_lookup_drafts(5, 7), 3);
+        assert_eq!(bucket_prompt_lookup_drafts(4, 7), 3);
+        assert_eq!(bucket_prompt_lookup_drafts(3, 7), 3);
+        assert_eq!(bucket_prompt_lookup_drafts(2, 2), 2);
     }
 }
