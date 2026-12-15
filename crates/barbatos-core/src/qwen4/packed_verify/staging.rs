@@ -115,6 +115,7 @@ pub fn packed_row_start_len(layout: &PackedLayout) -> Vec<i32> {
 /// Graph cache key `(batch, total_rows, total_snaps)`.
 /// Invariant under lane permutation: depends only on lane count and the sums
 /// of `1 + depth` and `depth`, never on per-lane placement.
+#[cfg(test)]
 pub fn packed_graph_key(layout: &PackedLayout) -> (usize, usize, usize) {
     (layout.lanes().len(), layout.rows(), layout.snaps())
 }

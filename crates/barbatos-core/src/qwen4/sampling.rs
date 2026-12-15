@@ -341,6 +341,138 @@ impl Qwen4Executor {
         )?;
         Ok(())
     }
+
+    /// Packed adaptive-verification penalty staging: each lane owns a contiguous
+    /// row block `[row_start..row_start + row_len)` described by
+    /// `BarbatosPackedLaneDesc`. Mirrors `stage_penalties_for_batch_slots` but
+    /// indexes descriptors by the per-lane packed row range.
+    pub(super) fn stage_penalties_for_packed_slots(
+        &mut self,
+        slots: &[&mut Qwen4SlotStateGpu],
+        samplings: &[Qwen4SamplingParams],
+        lane_descs: &[super::packed_verify::staging::BarbatosPackedLaneDesc],
+        total_rows: usize,
+    ) -> Result<()> {
+        use anyhow::bail;
+        if lane_descs.len() != slots.len() {
+            bail!(
+                "packed penalty staging lane mismatch: descs={} slots={}",
+                lane_descs.len(),
+                slots.len()
+            );
+        }
+        if samplings.len() < slots.len() {
+            bail!(
+                "packed penalty staging sampling mismatch: samplings={} slots={}",
+                samplings.len(),
+                slots.len()
+            );
+        }
+        let desc_size = std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>();
+        if total_rows > self.scratch.pen_descs_pinned.bytes() / desc_size
+            || total_rows > self.scratch.pen_descs_dev.bytes() / desc_size
+        {
+            bail!(
+                "packed penalty staging rows={total_rows} exceeds penalty desc capacity"
+            );
+        }
+        let max_ids = self.scratch.pen_ids_pinned.bytes() / 4;
+        let descs_slice = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.scratch.pen_descs_pinned.as_mut_ptr()
+                    as *mut barbatos_cuda_sys::BarbatosLogitPenaltyDesc,
+                total_rows,
+            )
+        };
+        for d in descs_slice.iter_mut() {
+            *d = barbatos_cuda_sys::BarbatosLogitPenaltyDesc::default();
+        }
+        let ids_p = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.scratch.pen_ids_pinned.as_mut_ptr() as *mut i32,
+                max_ids,
+            )
+        };
+        let cnts_p = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.scratch.pen_counts_pinned.as_mut_ptr() as *mut u16,
+                max_ids,
+            )
+        };
+        let mut cursor = 0usize;
+        for (bi, (s, &sp)) in slots.iter().zip(samplings.iter()).enumerate() {
+            let d = &lane_descs[bi];
+            if d.row_start < 0 || d.row_len <= 0 {
+                bail!(
+                    "packed penalty staging lane {bi} invalid row range: start={} len={}",
+                    d.row_start,
+                    d.row_len
+                );
+            }
+            let row_start = d.row_start as usize;
+            let row_len = d.row_len as usize;
+            let row_end = row_start
+                .checked_add(row_len)
+                .ok_or_else(|| anyhow::anyhow!("packed penalty row range overflow"))?;
+            if row_end > total_rows || row_end > descs_slice.len() {
+                bail!(
+                    "packed penalty staging lane {bi} row range {row_start}..{row_end} exceeds total_rows={total_rows}"
+                );
+            }
+            let ban_n = (sp.banned_len as usize).min(sp.banned_tokens.len());
+            let has_pen = sp.has_penalties() && !s.gen_penalty_counts.is_empty();
+            if has_pen || ban_n > 0 {
+                let off = cursor;
+                let max_pen = QWEN4_PENALTY_MAX_UNIQUE.saturating_sub(ban_n);
+                if has_pen {
+                    let n_entries = s.gen_penalty_counts.len().min(max_pen);
+                    for (&tok, &cnt) in s.gen_penalty_counts.iter().take(n_entries) {
+                        if cursor < max_ids {
+                            ids_p[cursor] = tok as i32;
+                            cnts_p[cursor] = cnt.min(0xFFFE);
+                            cursor += 1;
+                        }
+                    }
+                }
+                for &btok in &sp.banned_tokens[..ban_n] {
+                    if cursor < max_ids {
+                        ids_p[cursor] = btok as i32;
+                        cnts_p[cursor] = 0xFFFFu16;
+                        cursor += 1;
+                    }
+                }
+                let n_total = cursor - off;
+                let desc = barbatos_cuda_sys::BarbatosLogitPenaltyDesc {
+                    presence_penalty: sp.presence_penalty,
+                    frequency_penalty: sp.frequency_penalty,
+                    repetition_penalty: sp.repetition_penalty,
+                    n_entries: n_total as i32,
+                    entry_offset: off as i32,
+                    pad0: if ban_n > 0 { 1 } else { 0 },
+                    pad1: 0,
+                    pad2: 0,
+                };
+                for r in row_start..row_end {
+                    descs_slice[r] = desc;
+                }
+            }
+        }
+        if cursor > 0 {
+            self.scratch.pen_ids_dev.copy_from_host_async(
+                &self.scratch.pen_ids_pinned.as_slice()[..cursor * 4],
+                &self.stream,
+            )?;
+            self.scratch.pen_counts_dev.copy_from_host_async(
+                &self.scratch.pen_counts_pinned.as_slice()[..cursor * 2],
+                &self.stream,
+            )?;
+        }
+        self.scratch.pen_descs_dev.copy_from_host_async(
+            &self.scratch.pen_descs_pinned.as_slice()[..total_rows * desc_size],
+            &self.stream,
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

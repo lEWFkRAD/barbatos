@@ -166,12 +166,15 @@ pub struct Qwen4GraphConfigKey {
 }
 
 impl Qwen4Executor {
-    /// Clears executor-owned CUDA graph caches (`batch_graphs`, `batch_spec_graphs`, and DFlash2
-    /// draft graphs) to reclaim CUDA driver memory under VRAM pressure.
+    /// Clears executor-owned CUDA graph caches (`batch_graphs`, `batch_spec_graphs`,
+    /// `packed_spec_graphs`, and DFlash2 draft graphs) to reclaim CUDA driver memory
+    /// under VRAM pressure.
     pub(super) fn evict_executor_graphs_for_vram(&mut self) -> usize {
-        let mut evicted = self.batch_graphs.len() + self.batch_spec_graphs.len();
+        let mut evicted =
+            self.batch_graphs.len() + self.batch_spec_graphs.len() + self.packed_spec_graphs.len();
         self.batch_graphs.clear();
         self.batch_spec_graphs.clear();
+        self.packed_spec_graphs.clear();
         if let Some(ref mut df2) = self.dflash2 {
             evicted += df2.clear_cached_graphs();
         }
@@ -1011,6 +1014,7 @@ impl Qwen4Executor {
                 .ensure_batch_lanes(b_len, self.weights.geometry.n_vocab)?;
             self.batch_graphs.clear();
             self.batch_spec_graphs.clear();
+            self.packed_spec_graphs.clear();
         }
         // Layer 1 PLE, GDN, and QSA all read per-slot GPU pointers via device pointer tables staged
         // above, so the captured CUDA Graph depends only on `(cfg_key, b_len)` — zero cache thrash!

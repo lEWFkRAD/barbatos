@@ -89,6 +89,7 @@ impl PackedLayout {
 
     /// Both flat vectors contain logical rows only. Graph padding has no lane
     /// and cannot reach acceptance. Materialize the result before state changes.
+    #[cfg(test)]
     pub fn commit_flat(
         &self,
         inputs: &[u32],
@@ -213,6 +214,7 @@ pub fn pack_layout(depths: &[u8], pos0s: &[u32]) -> Result<PackedLayout, &'stati
 
 /// Reversible lane/position index: row of `(lane, offset)` where
 /// `offset < 1 + depth`. Fail closed on out-of-range lane/offset.
+#[cfg(test)]
 pub fn row_of(layout: &PackedLayout, lane: usize, offset: usize) -> Result<usize, &'static str> {
     let lp = layout.lanes.get(lane).ok_or("lane out of range")?;
     if offset >= 1 + lp.depth {
@@ -222,6 +224,7 @@ pub fn row_of(layout: &PackedLayout, lane: usize, offset: usize) -> Result<usize
 }
 
 /// Reversible inverse of `row_of`: `(lane, offset)` for a packed row.
+#[cfg(test)]
 pub fn lane_of_row(layout: &PackedLayout, row: usize) -> Result<(usize, usize), &'static str> {
     if row >= layout.rows {
         return Err("row out of range");
@@ -239,6 +242,7 @@ pub fn lane_of_row(layout: &PackedLayout, row: usize) -> Result<(usize, usize), 
 // ---------------------------------------------------------------------------
 
 /// One lane's acceptance result, mirroring `Qwen4SpecStepResult`.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaneAccept {
     /// Committed tokens `[target[0], target[1], ...]`; the last element
@@ -272,6 +276,7 @@ pub struct LaneAccept {
 /// block per lane); acceptance reads only its prefix. Fail closed when
 /// `target` is shorter than the staged block, or when a fully accepted
 /// lane lacks the extra next-anchor token.
+#[cfg(test)]
 pub fn accept_lane(
     layout: &PackedLayout,
     lane: usize,
@@ -322,6 +327,7 @@ pub fn accept_lane(
 /// including zero-draft lanes (a zero-draft lane always commits its anchor
 /// and never rolls back). `target_per_lane[li]` is lane `li`'s full
 /// staged target block. Fail closed if any lane's acceptance is invalid.
+#[cfg(test)]
 pub fn commit_rollback_map(
     layout: &PackedLayout,
     anchors: &[u32],
@@ -358,6 +364,7 @@ pub fn commit_rollback_map(
 /// (`base = lane * k_steps`), exactly as `speculative.rs` does for the
 /// A/B legacy path. Used to prove the packed layout reproduces the same
 /// acceptance for uniform depths.
+#[cfg(test)]
 pub fn uniform_layout(k_steps: usize, b_len: usize) -> Result<PackedLayout, &'static str> {
     if !(1..=MAX_K).contains(&k_steps) {
         return Err("k_steps out of range");
