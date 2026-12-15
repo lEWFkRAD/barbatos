@@ -14,10 +14,41 @@
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 namespace {
 
-static std::atomic<int32_t> g_qsa_split_k{32};
+// 0 = batch-adaptive auto (B=1 -> 64, B=2..6 -> 32, B=7..16 -> 16, B>=17 -> 8);
+// explicit overrides: 8, 16, 32, 64.
+static std::atomic<int32_t> g_qsa_split_k{0};
+
+// -1 = read BARBATOS_QWEN4_QSA_RADIX_DECODE env (default enabled = 1);
+//  0 = legacy 3-pass 64-bin kernels; 1 = 1-pass split-B FP16-radix kernels.
+static std::atomic<int32_t> g_qsa_radix_decode{-1};
+
+static inline bool qsa_radix_decode_enabled() {
+    const int32_t ov = g_qsa_radix_decode.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_enabled = []() -> bool {
+        const char* v = std::getenv("BARBATOS_QWEN4_QSA_RADIX_DECODE");
+        if (!v || !*v) return true;
+        if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0) {
+            return false;
+        }
+        return true;
+    }();
+    return env_enabled;
+}
+
+static inline int32_t resolve_qsa_split_k(int32_t batch_rows) {
+    const int32_t cfg = g_qsa_split_k.load(std::memory_order_relaxed);
+    if (cfg > 0) return cfg;
+    if (batch_rows <= 1) return 64;
+    if (batch_rows <= 6) return 32;
+    if (batch_rows <= 16) return 16;
+    return 8;
+}
 
 struct __align__(16) QsaSmemQ8_1 {
     int32_t qs[8];
@@ -1098,22 +1129,35 @@ __global__ void __launch_bounds__(256) qwen4_qsa_attn_gate_gqa8_kernel(
 }
 
 // ============================================================================
-// Blackwell FlashDecoding Split-KV GQA-8 + Parallel 1-Pass Sparse QSA Indexer
-// Launches 64 CTAs (2 KV heads x 32 KV splits) instead of 2 CTAs on rows=1!
+// Blackwell FlashDecoding Split-KV GQA-8 + 1-Pass Split-B FP16-Radix QSA Indexer
+// Supports SPLIT_K up to 64 inside the existing 1.5 MiB/row scratch buffer!
 // Scratch layout (caller provides >= 1.5 MiB per row device buffer):
-//   [0 .. 512 KiB)    : float   part_o[32 * 16 * 256]
-//   [512 .. 516 KiB)  : float   part_m[32 * 16] + float part_l[32 * 16]
-//   [516 .. 520 KiB)  : int32_t sel_blocks[512] + int32_t sel_cnt[1]
-//   [520 .. 1032 KiB) : float   idx_scores[131072] (supports up to 524K ctx!)
+//   [0 .. 1024 KiB)       : float    part_o[64 * 16 * 256]
+//   [1024 .. 1028 KiB)    : float    part_m[64 * 16]
+//   [1028 .. 1032 KiB)    : float    part_l[64 * 16]
+//   [1032 .. 1034 KiB)    : int32_t  sel_blocks[512]
+//   [1034 .. 1034.25 KiB) : int32_t  sel_cnt[1] (padded to 256B)
+//   [1034.25 .. 1035.25)  : int32_t  g_hist[256] (radix coarse histogram)
+//   [1035.25 .. 1291.25)  : uint16_t idx_scores_u16[131072] (FP16, up to 524K ctx!)
+// Legacy FP32 fallback (BARBATOS_QWEN4_QSA_RADIX_DECODE=0) aliases [0 .. 512 KiB)
+// strictly during Stage 0a/0b (disjoint in time from Stage 1's part_o writes).
 // ============================================================================
-static constexpr int QSA_MAX_SPLIT_K = 32;
+static constexpr int QSA_MAX_SPLIT_K = 64;
 static constexpr int QSA_MAX_IDX_BLOCKS = 131072; // 524,288 tokens (512K ctx)
-static constexpr size_t QSA_ROW_SCRATCH  = 1536u * 1024u; // 1.5 MiB per row (supports rows <= 8 with 12 MiB buffer)
-static constexpr size_t QSA_OFF_PART_M   = (size_t)QSA_MAX_SPLIT_K * 16 * 256 * sizeof(float); // 524288
+static constexpr size_t QSA_ROW_SCRATCH  = 1536u * 1024u; // 1.5 MiB per row (unchanged!)
+static constexpr size_t QSA_OFF_PART_M   = (size_t)QSA_MAX_SPLIT_K * 16 * 256 * sizeof(float); // 1,048,576 (1024 KiB)
 static constexpr size_t QSA_OFF_PART_L   = QSA_OFF_PART_M + (size_t)QSA_MAX_SPLIT_K * 16 * sizeof(float);
 static constexpr size_t QSA_OFF_SEL_BLK  = QSA_OFF_PART_L + (size_t)QSA_MAX_SPLIT_K * 16 * sizeof(float);
 static constexpr size_t QSA_OFF_SEL_CNT  = QSA_OFF_SEL_BLK + 512 * sizeof(int32_t);
-static constexpr size_t QSA_OFF_IDX_SCR  = (QSA_OFF_SEL_CNT + 255u) & ~size_t(255u);
+static constexpr size_t QSA_OFF_G_HIST   = (QSA_OFF_SEL_CNT + 255u) & ~size_t(255u);
+static constexpr size_t QSA_OFF_IDX_U16  = QSA_OFF_G_HIST + 256 * sizeof(int32_t);
+static constexpr size_t QSA_OFF_IDX_SCR  = 0u; // Legacy FP32 idx_scores[131072] (512 KiB, Stage 0 only)
+static_assert(QSA_OFF_IDX_U16 + (size_t)QSA_MAX_IDX_BLOCKS * sizeof(uint16_t) <= QSA_ROW_SCRATCH,
+              "Radix QSA scratch exceeds 1.5 MiB/row budget");
+static_assert((QSA_OFF_IDX_U16 & 15u) == 0u && (QSA_OFF_G_HIST & 15u) == 0u,
+              "Radix QSA scratch offsets must be 16-byte aligned");
+static_assert(QSA_OFF_IDX_SCR + (size_t)QSA_MAX_IDX_BLOCKS * sizeof(float) <= QSA_OFF_PART_M,
+              "Legacy FP32 QSA idx_scores exceeds part_o region");
 
 // Step 0a (rows 1..=8, sparse only): 64 CTAs x 8 warps per row score all indexer blocks in ONE pass!
 __global__ void __launch_bounds__(256) qwen4_qsa_sparse_score_1row_kernel(
@@ -1187,7 +1231,7 @@ __global__ void __launch_bounds__(256) qwen4_qsa_sparse_select_1row_kernel(
         barbatos_pdl_launch_dependents();
         return;
     }
-    uint8_t* rbase = scratch_base + (size_t)r * QSA_ROW_SCRATCH;
+    uint8_t* rbase = barbatos_pdl_coherent(scratch_base + (size_t)r * QSA_ROW_SCRATCH);
     const float* idx_scores = reinterpret_cast<const float*>(rbase + QSA_OFF_IDX_SCR);
     int32_t* sel_blocks = reinterpret_cast<int32_t*>(rbase + QSA_OFF_SEL_BLK);
     int32_t* sel_cnt_out = reinterpret_cast<int32_t*>(rbase + QSA_OFF_SEL_CNT);
@@ -1933,13 +1977,31 @@ __global__ void __launch_bounds__(256) qwen4_qsa_decode_splitk_reduce_kernel(
 
     barbatos_pdl_wait();
     if (d < 32) {
-        const float mk = (d < SPLIT_K) ? part_m[d * n_head + h] : -INFINITY;
-        const float lk = (d < SPLIT_K) ? part_l[d * n_head + h] : 0.0f;
-        const float m_max = warp_max_qsa(mk);
-        const float wk = (lk > 0.0f) ? __expf(mk - m_max) : 0.0f;
-        const float l_tot = warp_sum_qsa(lk * wk);
-        if (d < SPLIT_K) {
-            s_scale[d] = (l_tot > 0.0f) ? (wk / l_tot) : 0.0f;
+        if constexpr (SPLIT_K <= 32) {
+            const float mk = (d < SPLIT_K) ? part_m[d * n_head + h] : -INFINITY;
+            const float lk = (d < SPLIT_K) ? part_l[d * n_head + h] : 0.0f;
+            const float m_max = warp_max_qsa(mk);
+            const float wk = (lk > 0.0f) ? __expf(mk - m_max) : 0.0f;
+            const float l_tot = warp_sum_qsa(lk * wk);
+            if (d < SPLIT_K) {
+                s_scale[d] = (l_tot > 0.0f) ? (wk / l_tot) : 0.0f;
+            }
+        } else {
+            // 2-step warp LSE for SPLIT_K in (32..=64]: lane d merges splits d and d + 32.
+            const float mk0 = part_m[d * n_head + h];
+            const float lk0 = part_l[d * n_head + h];
+            const int d1 = d + 32;
+            const float mk1 = (d1 < SPLIT_K) ? part_m[d1 * n_head + h] : -INFINITY;
+            const float lk1 = (d1 < SPLIT_K) ? part_l[d1 * n_head + h] : 0.0f;
+            const float m_max = warp_max_qsa(fmaxf(mk0, mk1));
+            const float wk0 = (lk0 > 0.0f) ? __expf(mk0 - m_max) : 0.0f;
+            const float wk1 = (lk1 > 0.0f) ? __expf(mk1 - m_max) : 0.0f;
+            const float l_tot = warp_sum_qsa(lk0 * wk0 + lk1 * wk1);
+            const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+            s_scale[d] = wk0 * inv_l;
+            if (d1 < SPLIT_K) {
+                s_scale[d1] = wk1 * inv_l;
+            }
         }
     }
     __syncthreads();
@@ -2450,7 +2512,7 @@ __global__ void __launch_bounds__(256) qwen4_qsa_sparse_select_batch_kernel(
         barbatos_pdl_launch_dependents();
         return;
     }
-    uint8_t* rbase = scratch_base + (size_t)r * QSA_ROW_SCRATCH;
+    uint8_t* rbase = barbatos_pdl_coherent(scratch_base + (size_t)r * QSA_ROW_SCRATCH);
     const float* idx_scores = reinterpret_cast<const float*>(rbase + QSA_OFF_IDX_SCR);
     int32_t* sel_blocks = reinterpret_cast<int32_t*>(rbase + QSA_OFF_SEL_BLK);
     int32_t* sel_cnt_out = reinterpret_cast<int32_t*>(rbase + QSA_OFF_SEL_CNT);
@@ -2601,6 +2663,571 @@ __global__ void __launch_bounds__(256) qwen4_qsa_sparse_select_batch_kernel(
     }
     __syncthreads();
     if (tid == 0) *sel_cnt_out = min(s_sel_cnt, keep_blocks);
+    __syncthreads();
+    barbatos_pdl_launch_dependents();
+}
+
+// ============================================================================
+// Track B: 1-Pass Split-B FP16-Radix QSA Indexer + K-Row idx_k_blk Sharing
+//   1) qwen4_qsa_zero_hist_kernel        : graph-safe 128-bit zero of g_hist[row][256]
+//   2) qwen4_qsa_sparse_score_hist_kernel: split-B over 188 SMs, uint4 streaming loads,
+//      K-row idx_k_blk reuse (1..=8), coalesced uint16_t FP16 scores, 256-bin coarse hist
+//   3) qwen4_qsa_sparse_select_radix_kernel: exact 15-bit FP16 top-K with vectorized
+//      uint4 fine 7-bit pass, warp-aggregated zero-barrier extraction, SMEM bitonic sort
+// ============================================================================
+
+__global__ void __launch_bounds__(256) qwen4_qsa_zero_hist_kernel(
+    uint8_t* __restrict__ scratch_base,
+    int32_t total_rows
+) {
+    barbatos_pdl_wait();
+    const int tid = threadIdx.x;
+    const int r = blockIdx.x * 4 + (tid >> 6);
+    const int vec = tid & 63; // 64 x uint4 = 1024 B = 256 int32 bins
+    if (r < total_rows) {
+        uint4* dst = reinterpret_cast<uint4*>(
+            scratch_base + (size_t)r * QSA_ROW_SCRATCH + QSA_OFF_G_HIST);
+        dst[vec] = make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+    barbatos_pdl_launch_dependents();
+}
+
+template <int MAX_K, bool BATCH_MODE>
+__global__ void __launch_bounds__(256, 4) qwen4_qsa_sparse_score_hist_kernel(
+    const float* __restrict__ idx_q,          // [total_rows, 4 * 128]
+    const uint8_t* __restrict__ idx_k_blk_1,  // BATCH_MODE=false: [max_ctx/4, 128] FP8
+    const QsaBatchSlot* __restrict__ slots,   // BATCH_MODE=true:  [total_rows]
+    uint8_t* __restrict__ scratch_base,       // [total_rows, QSA_ROW_SCRATCH]
+    int32_t k_rows,                           // 1..=MAX_K
+    int32_t pos_start,                        // BATCH_MODE=false fallback when pos_dev == nullptr
+    const int32_t* __restrict__ pos_dev,      // BATCH_MODE=false: scalar* (or nullptr); BATCH_MODE=true: [total_rows]
+    int32_t budget
+) {
+    barbatos_pdl_wait();
+    const int g = blockIdx.z;
+    const int r0 = g * k_rows;
+    const int keep_blocks = min(max(0, (budget / 2) >> 2), 512);
+    const int tid = threadIdx.x;
+
+    // Bank-conflict-free SMEM layout: s_idx_q[kr][ih][v][s] where s=0..7 spans banks 0..31!
+    __shared__ float4 s_idx_q[MAX_K][4][4][8];
+    __shared__ int32_t s_hist[MAX_K][256];
+    __shared__ int32_t s_nb[MAX_K];
+    __shared__ int32_t s_max_nb;
+
+    if (tid == 0) {
+        int32_t mx = 0;
+        const int32_t base_pos_single = (!BATCH_MODE)
+            ? ((pos_dev != nullptr) ? *pos_dev : pos_start)
+            : 0;
+        for (int kr = 0; kr < MAX_K; ++kr) {
+            int32_t nb_v = 0;
+            if (kr < k_rows) {
+                const int32_t pos = BATCH_MODE ? pos_dev[r0 + kr] : (base_pos_single + kr);
+                const int32_t seq_len = pos + 1;
+                if (seq_len > budget) {
+                    const int32_t local_start = ((seq_len - (budget / 2)) & ~3);
+                    nb_v = min(max(0, local_start >> 2), QSA_MAX_IDX_BLOCKS);
+                }
+            }
+            s_nb[kr] = nb_v;
+            mx = max(mx, nb_v);
+        }
+        s_max_nb = mx;
+    }
+    __syncthreads();
+
+    const int32_t max_nb = s_max_nb;
+    if (max_nb <= keep_blocks) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    // Partition [0, max_nb) into 8-block-aligned chunks across gridDim.x CTAs.
+    const int sp = blockIdx.x;
+    const int n_sp = gridDim.x;
+    const int total_chunks = (max_nb + 7) >> 3;
+    const int b_lo = ((total_chunks * sp) / n_sp) << 3;
+    const int b_hi = min(max_nb, ((total_chunks * (sp + 1)) / n_sp) << 3);
+    if (b_lo >= b_hi) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    const uint8_t* idx_k_blk = BATCH_MODE
+        ? reinterpret_cast<const uint8_t*>(slots[r0].idx_k_blk_cache)
+        : idx_k_blk_1;
+
+    const int warp = tid >> 5;   // 0..7
+    const int lane = tid & 31;   // 0..31
+    const int q_id = lane >> 3;  // 0..3 -> 4 blocks per warp, 32 blocks per CTA
+    const int s    = lane & 7;   // 0..7 -> 8 lanes per block (16 dims/lane = uint4)
+
+    const int total_q4 = k_rows * 128;
+    for (int idx = tid; idx < total_q4; idx += 256) {
+        const int kr = idx >> 7;
+        const int q128 = idx & 127;
+        const int ih = q128 >> 5;
+        const int vec32 = q128 & 31;
+        const int sub = vec32 >> 2;
+        const int v = vec32 & 3;
+        s_idx_q[kr][ih][v][sub] = reinterpret_cast<const float4*>(
+            idx_q + (size_t)(r0 + kr) * 512)[q128];
+    }
+    const int total_h = k_rows * 256;
+    for (int idx = tid; idx < total_h; idx += 256) {
+        s_hist[idx >> 8][idx & 255] = 0;
+    }
+    __syncthreads();
+
+    for (int b_base = b_lo; b_base < b_hi; b_base += 32) {
+        const int b_w = b_base + warp * 4;
+        const int b = b_w + q_id;
+        float kf[16];
+        if (b < b_hi) {
+            const uint4 k16 = barbatos_ld_stream_u4(idx_k_blk + (size_t)b * 128 + s * 16);
+            const uint32_t kw[4] = { k16.x, k16.y, k16.z, k16.w };
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const float2 f0 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(kw[w] & 0xffffu)));
+                const float2 f1 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(kw[w] >> 16)));
+                kf[w * 4 + 0] = f0.x;
+                kf[w * 4 + 1] = f0.y;
+                kf[w * 4 + 2] = f1.x;
+                kf[w * 4 + 3] = f1.y;
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 16; ++i) kf[i] = 0.0f;
+        }
+
+        // Reuse the unpacked 128-dim FP8 block across all k_rows of this slot!
+#pragma unroll 1
+        for (int kr = 0; kr < k_rows; ++kr) {
+            const int row_hi = min(b_hi, s_nb[kr]);
+            if (b_w >= row_hi) continue; // warp-uniform early skip
+            float sc = 0.0f;
+#pragma unroll 1
+            for (int ih = 0; ih < 4; ++ih) {
+                const float4 q0 = s_idx_q[kr][ih][0][s];
+                float dot = fmaf(q0.x, kf[0], fmaf(q0.y, kf[1], fmaf(q0.z, kf[2], q0.w * kf[3])));
+                const float4 q1 = s_idx_q[kr][ih][1][s];
+                dot = fmaf(q1.x, kf[4], fmaf(q1.y, kf[5], fmaf(q1.z, kf[6], fmaf(q1.w, kf[7], dot))));
+                const float4 q2 = s_idx_q[kr][ih][2][s];
+                dot = fmaf(q2.x, kf[8], fmaf(q2.y, kf[9], fmaf(q2.z, kf[10], fmaf(q2.w, kf[11], dot))));
+                const float4 q3 = s_idx_q[kr][ih][3][s];
+                dot = fmaf(q3.x, kf[12], fmaf(q3.y, kf[13], fmaf(q3.z, kf[14], fmaf(q3.w, kf[15], dot))));
+                // 8-lane quarter-warp reduction (3 shuffles, warp-convergent)
+                dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+                sc += fmaxf(dot, 0.0f);
+            }
+            const float sc_safe = isfinite(sc) ? fminf(fmaxf(sc, 0.0f), 65504.0f) : 0.0f;
+            const uint16_t hb = (b < row_hi)
+                ? (uint16_t)(__half_as_ushort(__float2half(sc_safe)) & 0x7fffu)
+                : 0u;
+
+            // Coalesced 8-byte store of 4 contiguous uint16_t FP16 scores per warp (b_w % 4 == 0).
+            const uint16_t h0 = __shfl_sync(0xffffffffu, hb, 0);
+            const uint16_t h1 = __shfl_sync(0xffffffffu, hb, 8);
+            const uint16_t h2 = __shfl_sync(0xffffffffu, hb, 16);
+            const uint16_t h3 = __shfl_sync(0xffffffffu, hb, 24);
+            if (lane == 0) {
+                uint16_t* dst = reinterpret_cast<uint16_t*>(
+                    scratch_base + (size_t)(r0 + kr) * QSA_ROW_SCRATCH + QSA_OFF_IDX_U16);
+                if (b_w + 4 <= row_hi) {
+                    uint2 packed;
+                    packed.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
+                    packed.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
+                    *reinterpret_cast<uint2*>(dst + b_w) = packed;
+                } else {
+                    if (b_w + 0 < row_hi) dst[b_w + 0] = h0;
+                    if (b_w + 1 < row_hi) dst[b_w + 1] = h1;
+                    if (b_w + 2 < row_hi) dst[b_w + 2] = h2;
+                }
+            }
+
+            // Warp-aggregated coarse 256-bin histogram update (s == 0 leaders only).
+            const int key = (s == 0 && b < row_hi) ? min(255, (int)(hb >> 7)) : -1;
+            const uint32_t peers = __match_any_sync(0xffffffffu, key);
+            if (key >= 0 && lane == (__ffs(peers) - 1)) {
+                atomicAdd(&s_hist[kr][key], __popc(peers));
+            }
+        }
+    }
+
+    __syncthreads();
+    for (int idx = tid; idx < total_h; idx += 256) {
+        const int kr = idx >> 8;
+        const int bin = idx & 255;
+        const int c = s_hist[kr][bin];
+        if (c > 0) {
+            int32_t* gh = reinterpret_cast<int32_t*>(
+                scratch_base + (size_t)(r0 + kr) * QSA_ROW_SCRATCH + QSA_OFF_G_HIST);
+            atomicAdd(&gh[bin], c);
+        }
+    }
+    __syncthreads();
+    barbatos_pdl_launch_dependents();
+}
+
+__device__ __forceinline__ void qsa_bitonic_sort_smem(int32_t* arr, int n_pow2, int tid) {
+    const int half = n_pow2 >> 1;
+    for (int size = 2; size <= n_pow2; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            if (tid < half) {
+                const int pos = 2 * tid - (tid & (stride - 1));
+                const int partner = pos + stride;
+                const bool asc = ((pos & size) == 0);
+                const int32_t a = arr[pos];
+                const int32_t b = arr[partner];
+                if ((a > b) == asc) {
+                    arr[pos] = b;
+                    arr[partner] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+template <bool BATCH_MODE>
+__global__ void __launch_bounds__(256) qwen4_qsa_sparse_select_radix_kernel(
+    uint8_t* __restrict__ scratch_base,
+    int32_t pos_start,
+    const int32_t* __restrict__ pos_dev,
+    int32_t budget
+) {
+    barbatos_pdl_wait();
+    const int r = blockIdx.z;
+    const int32_t pos = BATCH_MODE
+        ? pos_dev[r]
+        : (((pos_dev != nullptr) ? *pos_dev : pos_start) + r);
+    const int32_t seq_len = pos + 1;
+    if (seq_len <= budget) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    uint8_t* rbase = barbatos_pdl_coherent(scratch_base + (size_t)r * QSA_ROW_SCRATCH);
+    const uint16_t* idx_scores = reinterpret_cast<const uint16_t*>(rbase + QSA_OFF_IDX_U16);
+    const int32_t* g_hist = reinterpret_cast<const int32_t*>(rbase + QSA_OFF_G_HIST);
+    int32_t* sel_blocks = reinterpret_cast<int32_t*>(rbase + QSA_OFF_SEL_BLK);
+    int32_t* sel_cnt_out = reinterpret_cast<int32_t*>(rbase + QSA_OFF_SEL_CNT);
+
+    const int local_start = ((seq_len - (budget / 2)) & ~3);
+    const int n_blocks = min(max(0, local_start >> 2), QSA_MAX_IDX_BLOCKS);
+    const int keep_blocks = min(max(0, (budget / 2) >> 2), 512);
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    if (keep_blocks <= 0) {
+        if (tid == 0) *sel_cnt_out = 0;
+        __syncthreads();
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+    if (n_blocks <= keep_blocks) {
+        for (int b = tid; b < n_blocks; b += 256) {
+            sel_blocks[b] = b;
+        }
+        if (tid == 0) *sel_cnt_out = n_blocks;
+        __syncthreads();
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    __shared__ int32_t s_h[256];
+    __shared__ int32_t s_sub[128];
+    __shared__ int32_t s_sel[512];
+    __shared__ int32_t s_ties[512];
+    __shared__ int32_t s_wtie[8];
+    __shared__ int32_t s_cut_hi;
+    __shared__ int32_t s_above_hi;
+    __shared__ int32_t s_need_fine;
+    __shared__ uint16_t s_cut_u16;
+    __shared__ int32_t s_above;
+    __shared__ int32_t s_tie_budget;
+    __shared__ int32_t s_tie_mode; // 0: >cut only, 1: >=cut all, 2: <=512 ties via s_ties, 3: >512 ties det
+    __shared__ int32_t s_cnt;
+    __shared__ int32_t s_tie_cnt;
+
+    s_h[tid] = g_hist[tid];
+    if (tid < 128) s_sub[tid] = 0;
+    if (tid == 0) {
+        s_cnt = 0;
+        s_tie_cnt = 0;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int acc = 0;
+        int cut = 0;
+        int above = 0;
+        for (int bin = 255; bin >= 0; --bin) {
+            const int c = s_h[bin];
+            if (acc + c >= keep_blocks) {
+                above = acc;
+                cut = bin;
+                break;
+            }
+            acc += c;
+        }
+        s_cut_hi = cut;
+        s_above_hi = above;
+        if (above + s_h[cut] == keep_blocks && cut > 0) {
+            // Exact boundary on coarse bin: no fine pass needed!
+            s_need_fine = 0;
+            s_cut_u16 = (uint16_t)((cut << 7) - 1);
+            s_above = keep_blocks;
+            s_tie_budget = 0;
+            s_tie_mode = 0;
+        } else {
+            s_need_fine = 1;
+        }
+    }
+    __syncthreads();
+
+    const int n_vec = n_blocks >> 3;
+    const int tail_start = n_vec << 3;
+    const uint4* scores_u4 = reinterpret_cast<const uint4*>(idx_scores);
+
+    if (s_need_fine != 0) {
+        const int cut_hi = s_cut_hi;
+        auto accum_fine = [&](uint16_t hb, bool valid) {
+            const int sub = (valid && (min(255, (int)(hb >> 7)) == cut_hi)) ? (int)(hb & 127) : -1;
+            const uint32_t peers = __match_any_sync(0xffffffffu, sub);
+            if (sub >= 0 && lane == (__ffs(peers) - 1)) {
+                atomicAdd(&s_sub[sub], __popc(peers));
+            }
+        };
+        for (int v0 = 0; v0 < n_vec; v0 += 256) {
+            const int vi = v0 + tid;
+            const bool v_ok = (vi < n_vec);
+            const uint4 v = v_ok ? scores_u4[vi] : make_uint4(0u, 0u, 0u, 0u);
+            accum_fine((uint16_t)(v.x & 0xffffu), v_ok);
+            accum_fine((uint16_t)(v.x >> 16),     v_ok);
+            accum_fine((uint16_t)(v.y & 0xffffu), v_ok);
+            accum_fine((uint16_t)(v.y >> 16),     v_ok);
+            accum_fine((uint16_t)(v.z & 0xffffu), v_ok);
+            accum_fine((uint16_t)(v.z >> 16),     v_ok);
+            accum_fine((uint16_t)(v.w & 0xffffu), v_ok);
+            accum_fine((uint16_t)(v.w >> 16),     v_ok);
+        }
+        if (tail_start < n_blocks) {
+            const int b = tail_start + tid;
+            const bool ok = (b < n_blocks);
+            const uint16_t hb = ok ? idx_scores[b] : 0u;
+            accum_fine(hb, ok);
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int acc = s_above_hi;
+            int cut_lo = 0;
+            int above = acc;
+            for (int sub = 127; sub >= 0; --sub) {
+                const int c = s_sub[sub];
+                if (acc + c >= keep_blocks) {
+                    above = acc;
+                    cut_lo = sub;
+                    break;
+                }
+                acc += c;
+            }
+            const int tb = max(0, keep_blocks - above);
+            const int exact_ties = s_sub[cut_lo];
+            s_cut_u16 = (uint16_t)((cut_hi << 7) | cut_lo);
+            s_above = above;
+            s_tie_budget = tb;
+            if (tb == 0) {
+                s_tie_mode = 0;
+            } else if (exact_ties <= tb) {
+                s_tie_mode = 1;
+            } else if (exact_ties <= 512) {
+                s_tie_mode = 2;
+            } else {
+                s_tie_mode = 3;
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint16_t cut_u16 = s_cut_u16;
+    const int above = s_above;
+    const int tie_budget = s_tie_budget;
+    const int tie_mode = s_tie_mode;
+
+    auto emit_mask8 = [&](int base_b, uint32_t mask8, int32_t* dst, int32_t* cnt_ptr, int limit) {
+        if (!__any_sync(0xffffffffu, mask8 != 0u)) return;
+        const int cnt = __popc(mask8);
+        int incl = cnt;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, incl, off);
+            if (lane >= off) incl += up;
+        }
+        const int warp_tot = __shfl_sync(0xffffffffu, incl, 31);
+        int w_base = 0;
+        if (lane == 31 && warp_tot > 0) {
+            w_base = atomicAdd(cnt_ptr, warp_tot);
+        }
+        w_base = __shfl_sync(0xffffffffu, w_base, 31);
+        int out_idx = w_base + (incl - cnt);
+        while (mask8) {
+            const int j = __ffs(mask8) - 1;
+            mask8 &= mask8 - 1u;
+            if (out_idx < limit) {
+                dst[out_idx] = base_b + j;
+            }
+            ++out_idx;
+        }
+    };
+
+    auto emit_ties_det = [&](int base_b, uint32_t eq_mask8, int& tie_rem, int& tie_taken) {
+        const int cnt = __popc(eq_mask8);
+        int incl = cnt;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, incl, off);
+            if (lane >= off) incl += up;
+        }
+        if (lane == 31) s_wtie[warp] = incl;
+        __syncthreads();
+        int w_off = 0;
+        int tot_eq = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < warp) w_off += s_wtie[w];
+            tot_eq += s_wtie[w];
+        }
+        const int take_chunk = min(tot_eq, tie_rem);
+        int cta_off = w_off + (incl - cnt);
+        if (cta_off < take_chunk) {
+            uint32_t m = eq_mask8;
+            while (m && cta_off < take_chunk) {
+                const int j = __ffs(m) - 1;
+                m &= m - 1u;
+                const int idx = above + tie_taken + cta_off;
+                if (idx < keep_blocks) {
+                    s_sel[idx] = base_b + j;
+                }
+                ++cta_off;
+            }
+        }
+        tie_taken += take_chunk;
+        tie_rem -= take_chunk;
+        __syncthreads();
+    };
+
+    int tie_rem = tie_budget;
+    int tie_taken = 0;
+
+    // Vectorized uint4 extraction (8 FP16 scores/thread = 2048 blocks/iter).
+    // ZERO per-iteration __syncthreads() in modes 0, 1, 2 (and mode 3 once tie_rem == 0)!
+    for (int v0 = 0; v0 < n_vec; v0 += 256) {
+        const int vi = v0 + tid;
+        const bool v_ok = (vi < n_vec);
+        uint32_t sel_mask = 0u;
+        uint32_t eq_mask = 0u;
+        if (v_ok) {
+            const uint4 v = scores_u4[vi];
+            const uint16_t h[8] = {
+                (uint16_t)(v.x & 0xffffu), (uint16_t)(v.x >> 16),
+                (uint16_t)(v.y & 0xffffu), (uint16_t)(v.y >> 16),
+                (uint16_t)(v.z & 0xffffu), (uint16_t)(v.z >> 16),
+                (uint16_t)(v.w & 0xffffu), (uint16_t)(v.w >> 16),
+            };
+            if (tie_mode == 1) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    if (h[j] >= cut_u16) sel_mask |= (1u << j);
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    if (h[j] > cut_u16) sel_mask |= (1u << j);
+                    else if (tie_mode >= 2 && h[j] == cut_u16) eq_mask |= (1u << j);
+                }
+            }
+        }
+        const int base_b = vi << 3;
+        const int sel_lim = (tie_mode <= 1) ? keep_blocks : above;
+        emit_mask8(base_b, sel_mask, s_sel, &s_cnt, sel_lim);
+        if (tie_mode == 2) {
+            emit_mask8(base_b, eq_mask, s_ties, &s_tie_cnt, 512);
+        } else if (tie_mode == 3 && tie_rem > 0) {
+            emit_ties_det(base_b, eq_mask, tie_rem, tie_taken);
+            if (above == 0 && tie_rem == 0) break;
+        }
+    }
+
+    if (tail_start < n_blocks && !(tie_mode == 3 && above == 0 && tie_rem == 0)) {
+        const int b = tail_start + tid;
+        const bool ok = (b < n_blocks);
+        uint32_t sel_mask = 0u;
+        uint32_t eq_mask = 0u;
+        if (ok) {
+            const uint16_t hb = idx_scores[b];
+            if (tie_mode == 1) {
+                if (hb >= cut_u16) sel_mask = 1u;
+            } else {
+                if (hb > cut_u16) sel_mask = 1u;
+                else if (tie_mode >= 2 && hb == cut_u16) eq_mask = 1u;
+            }
+        }
+        const int sel_lim = (tie_mode <= 1) ? keep_blocks : above;
+        emit_mask8(b, sel_mask, s_sel, &s_cnt, sel_lim);
+        if (tie_mode == 2) {
+            emit_mask8(b, eq_mask, s_ties, &s_tie_cnt, 512);
+        } else if (tie_mode == 3 && tie_rem > 0) {
+            emit_ties_det(b, eq_mask, tie_rem, tie_taken);
+        }
+    }
+    __syncthreads();
+
+    int total_sel = 0;
+    if (tie_mode <= 1) {
+        total_sel = min(s_cnt, keep_blocks);
+    } else if (tie_mode == 2) {
+        const int n_ties = min(s_tie_cnt, 512);
+        for (int i = tid; i < 512; i += 256) {
+            if (i >= n_ties) s_ties[i] = 0x7fffffff;
+        }
+        __syncthreads();
+        qsa_bitonic_sort_smem(s_ties, 512, tid);
+        const int base_t = min(s_cnt, above);
+        const int take_t = min(tie_budget, n_ties);
+        for (int i = tid; i < take_t; i += 256) {
+            if (base_t + i < keep_blocks) {
+                s_sel[base_t + i] = s_ties[i];
+            }
+        }
+        __syncthreads();
+        total_sel = min(base_t + take_t, keep_blocks);
+    } else {
+        // tie_mode == 3: s_sel[0..above-1] holds >cut_u16, s_sel[above..above+tie_taken-1] holds ties.
+        total_sel = min(above + tie_taken, keep_blocks);
+    }
+
+    // Deterministic ascending sort of selected block IDs -> bit-exact CUDA Graph replay + L2 locality!
+    const int sort_n = (keep_blocks <= 256) ? 256 : 512;
+    for (int i = tid; i < sort_n; i += 256) {
+        if (i >= total_sel) s_sel[i] = 0x7fffffff;
+    }
+    __syncthreads();
+    qsa_bitonic_sort_smem(s_sel, sort_n, tid);
+
+    for (int i = tid; i < total_sel; i += 256) {
+        sel_blocks[i] = s_sel[i];
+    }
+    if (tid == 0) {
+        *sel_cnt_out = total_sel;
+    }
     __syncthreads();
     barbatos_pdl_launch_dependents();
 }
@@ -4218,6 +4845,111 @@ static cudaError_t launch_batch_splitk_once(
         base, gate, (float*)nullptr, (QsaSmemQ8_1*)out_q8, n_head);
 }
 
+static inline unsigned compute_qsa_radix_split_b(int32_t group_count) {
+    const int32_t g = (group_count > 0) ? group_count : 1;
+    int32_t sb = (376 + g - 1) / g;
+    if (sb < 16) sb = 16;
+    if (sb > 188) sb = 188;
+    return (unsigned)sb;
+}
+
+static cudaError_t launch_qsa_sparse_stage0_single(
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    uint8_t* base,
+    int32_t rows,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t budget,
+    void* stream
+) {
+    if (!qsa_radix_decode_enabled()) {
+        const unsigned score_ctas = (rows <= 2) ? 64u : 32u;
+        cudaError_t err = barbatos_launch_pdl(
+            qwen4_qsa_sparse_score_1row_kernel, dim3(score_ctas, 1u, (unsigned)rows), dim3(256), 0, stream,
+            idx_q, idx_k_blk, base, pos_start, pos_dev, budget);
+        if (err != cudaSuccess) return err;
+        return barbatos_launch_pdl(
+            qwen4_qsa_sparse_select_1row_kernel, dim3(1u, 1u, (unsigned)rows), dim3(256), 0, stream,
+            base, pos_start, pos_dev, budget);
+    }
+
+    const unsigned z_ctas = (unsigned)((rows + 3) / 4);
+    cudaError_t err = barbatos_launch_pdl(
+        qwen4_qsa_zero_hist_kernel, dim3(z_ctas), dim3(256), 0, stream,
+        base, rows);
+    if (err != cudaSuccess) return err;
+
+    const unsigned split_b = compute_qsa_radix_split_b(1);
+    if (rows == 1) {
+        err = barbatos_launch_pdl(
+            qwen4_qsa_sparse_score_hist_kernel<1, false>, dim3(split_b, 1u, 1u), dim3(256), 0, stream,
+            idx_q, idx_k_blk, (const QsaBatchSlot*)nullptr, base, rows, pos_start, pos_dev, budget);
+    } else if (rows <= 4) {
+        err = barbatos_launch_pdl(
+            qwen4_qsa_sparse_score_hist_kernel<4, false>, dim3(split_b, 1u, 1u), dim3(256), 0, stream,
+            idx_q, idx_k_blk, (const QsaBatchSlot*)nullptr, base, rows, pos_start, pos_dev, budget);
+    } else {
+        err = barbatos_launch_pdl(
+            qwen4_qsa_sparse_score_hist_kernel<8, false>, dim3(split_b, 1u, 1u), dim3(256), 0, stream,
+            idx_q, idx_k_blk, (const QsaBatchSlot*)nullptr, base, rows, pos_start, pos_dev, budget);
+    }
+    if (err != cudaSuccess) return err;
+
+    return barbatos_launch_pdl(
+        qwen4_qsa_sparse_select_radix_kernel<false>, dim3(1u, 1u, (unsigned)rows), dim3(256), 0, stream,
+        base, pos_start, pos_dev, budget);
+}
+
+static cudaError_t launch_qsa_sparse_stage0_batch(
+    const float* idx_q,
+    const QsaBatchSlot* slots,
+    uint8_t* base,
+    const int32_t* pos_dev,
+    int32_t total_rows,
+    int32_t k_steps,
+    int32_t budget,
+    void* stream
+) {
+    if (!qsa_radix_decode_enabled()) {
+        const unsigned score_ctas = (total_rows <= 2) ? 64u : 32u;
+        cudaError_t err = barbatos_launch_pdl(
+            qwen4_qsa_sparse_score_batch_kernel, dim3(score_ctas, 1u, (unsigned)total_rows), dim3(256), 0, stream,
+            idx_q, slots, base, pos_dev, budget);
+        if (err != cudaSuccess) return err;
+        return barbatos_launch_pdl(
+            qwen4_qsa_sparse_select_batch_kernel, dim3(1u, 1u, (unsigned)total_rows), dim3(256), 0, stream,
+            base, pos_dev, budget);
+    }
+
+    const unsigned z_ctas = (unsigned)((total_rows + 3) / 4);
+    cudaError_t err = barbatos_launch_pdl(
+        qwen4_qsa_zero_hist_kernel, dim3(z_ctas), dim3(256), 0, stream,
+        base, total_rows);
+    if (err != cudaSuccess) return err;
+
+    const int32_t group_count = total_rows / k_steps;
+    const unsigned split_b = compute_qsa_radix_split_b(group_count);
+    if (k_steps == 1) {
+        err = barbatos_launch_pdl(
+            qwen4_qsa_sparse_score_hist_kernel<1, true>, dim3(split_b, 1u, (unsigned)group_count), dim3(256), 0, stream,
+            idx_q, (const uint8_t*)nullptr, slots, base, k_steps, 0, pos_dev, budget);
+    } else if (k_steps <= 4) {
+        err = barbatos_launch_pdl(
+            qwen4_qsa_sparse_score_hist_kernel<4, true>, dim3(split_b, 1u, (unsigned)group_count), dim3(256), 0, stream,
+            idx_q, (const uint8_t*)nullptr, slots, base, k_steps, 0, pos_dev, budget);
+    } else {
+        err = barbatos_launch_pdl(
+            qwen4_qsa_sparse_score_hist_kernel<8, true>, dim3(split_b, 1u, (unsigned)group_count), dim3(256), 0, stream,
+            idx_q, (const uint8_t*)nullptr, slots, base, k_steps, 0, pos_dev, budget);
+    }
+    if (err != cudaSuccess) return err;
+
+    return barbatos_launch_pdl(
+        qwen4_qsa_sparse_select_radix_kernel<true>, dim3(1u, 1u, (unsigned)total_rows), dim3(256), 0, stream,
+        base, 0, pos_dev, budget);
+}
+
 template <bool NVFP4>
 static int32_t qsa_attn_gate_splitk_q8_batch_impl(
     const float* q,
@@ -4228,36 +4960,33 @@ static int32_t qsa_attn_gate_splitk_q8_batch_impl(
     void* split_scratch,
     const int32_t* pos_dev,
     int32_t b_len,
+    int32_t k_steps,
     int32_t n_head,
     int32_t n_head_kv,
     int32_t budget,
     void* stream
 ) {
     if (b_len <= 0) return 0;
-    if (b_len > 64 || n_head != 16 || n_head_kv != 2 || split_scratch == nullptr || slots_dev == nullptr || pos_dev == nullptr) {
+    if (b_len > 64 || k_steps <= 0 || k_steps > 8 || (b_len % k_steps) != 0
+        || n_head != 16 || n_head_kv != 2 || split_scratch == nullptr || slots_dev == nullptr || pos_dev == nullptr) {
         return (int32_t)cudaErrorInvalidValue;
     }
     uint8_t* base = static_cast<uint8_t*>(split_scratch);
     const QsaBatchSlot* slots = static_cast<const QsaBatchSlot*>(slots_dev);
-    const unsigned score_ctas = (b_len <= 2) ? 64u : 32u;
 
-    cudaError_t err = barbatos_launch_pdl(
-        qwen4_qsa_sparse_score_batch_kernel, dim3(score_ctas, 1u, (unsigned)b_len), dim3(256), 0, stream,
-        idx_q, slots, base, pos_dev, budget);
+    cudaError_t err = launch_qsa_sparse_stage0_batch(
+        idx_q, slots, base, pos_dev, b_len, k_steps, budget, stream);
     if (err != cudaSuccess) return (int32_t)err;
 
-    err = barbatos_launch_pdl(
-        qwen4_qsa_sparse_select_batch_kernel, dim3(1u, 1u, (unsigned)b_len), dim3(256), 0, stream,
-        base, pos_dev, budget);
-    if (err != cudaSuccess) return (int32_t)err;
-
-    const int32_t split_k = g_qsa_split_k.load(std::memory_order_relaxed);
+    const int32_t split_k = resolve_qsa_split_k(b_len);
     if (split_k == 8) {
         err = launch_batch_splitk_once<8, NVFP4>(q, slots, base, gate, out_q8, pos_dev, b_len, n_head, n_head_kv, budget, stream);
     } else if (split_k == 16) {
         err = launch_batch_splitk_once<16, NVFP4>(q, slots, base, gate, out_q8, pos_dev, b_len, n_head, n_head_kv, budget, stream);
-    } else {
+    } else if (split_k == 32) {
         err = launch_batch_splitk_once<32, NVFP4>(q, slots, base, gate, out_q8, pos_dev, b_len, n_head, n_head_kv, budget, stream);
+    } else {
+        err = launch_batch_splitk_once<64, NVFP4>(q, slots, base, gate, out_q8, pos_dev, b_len, n_head, n_head_kv, budget, stream);
     }
     return (int32_t)err;
 }
@@ -4562,33 +5291,30 @@ static int32_t launch_qsa_splitk_rows(
     bool nvfp4 = false
 ) {
     uint8_t* base = static_cast<uint8_t*>(split_scratch);
-    const unsigned score_ctas = (rows <= 2) ? 64u : 32u;
 
-    cudaError_t err = barbatos_launch_pdl(
-        qwen4_qsa_sparse_score_1row_kernel, dim3(score_ctas, 1, (unsigned)rows), dim3(256), 0, stream,
-        idx_q, idx_k_blk, base, pos_start, pos_dev, budget);
+    cudaError_t err = launch_qsa_sparse_stage0_single(
+        idx_q, idx_k_blk, base, rows, pos_start, pos_dev, budget, stream);
     if (err != cudaSuccess) return (int32_t)err;
 
-    err = barbatos_launch_pdl(
-        qwen4_qsa_sparse_select_1row_kernel, dim3(1, 1, (unsigned)rows), dim3(256), 0, stream,
-        base, pos_start, pos_dev, budget);
-    if (err != cudaSuccess) return (int32_t)err;
-
-    const int32_t split_k = g_qsa_split_k.load(std::memory_order_relaxed);
+    const int32_t split_k = resolve_qsa_split_k(1);
     if (nvfp4) {
         if (split_k == 8) {
             err = launch_splitk_once<8, true>(q, k_cache, v_cache, k_scl, v_scl, base, gate, out, out_q8, rows, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
         } else if (split_k == 16) {
             err = launch_splitk_once<16, true>(q, k_cache, v_cache, k_scl, v_scl, base, gate, out, out_q8, rows, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
-        } else {
+        } else if (split_k == 32) {
             err = launch_splitk_once<32, true>(q, k_cache, v_cache, k_scl, v_scl, base, gate, out, out_q8, rows, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
+        } else {
+            err = launch_splitk_once<64, true>(q, k_cache, v_cache, k_scl, v_scl, base, gate, out, out_q8, rows, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
         }
     } else if (split_k == 8) {
         err = launch_splitk_once<8, false>(q, k_cache, v_cache, nullptr, nullptr, base, gate, out, out_q8, rows, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
     } else if (split_k == 16) {
         err = launch_splitk_once<16, false>(q, k_cache, v_cache, nullptr, nullptr, base, gate, out, out_q8, rows, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
-    } else {
+    } else if (split_k == 32) {
         err = launch_splitk_once<32, false>(q, k_cache, v_cache, nullptr, nullptr, base, gate, out, out_q8, rows, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
+    } else {
+        err = launch_splitk_once<64, false>(q, k_cache, v_cache, nullptr, nullptr, base, gate, out, out_q8, rows, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
     }
     return (int32_t)err;
 }
@@ -4948,7 +5674,7 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32(
 ) {
     return qsa_attn_gate_splitk_q8_batch_impl<false>(
         q, gate, idx_q, slots_dev, out_q8, split_scratch, pos_dev,
-        b_len, n_head, n_head_kv, budget, stream);
+        b_len, 1, n_head, n_head_kv, budget, stream);
 }
 
 int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_nvfp4_f32(
@@ -4967,7 +5693,47 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_nvfp4_f32(
 ) {
     return qsa_attn_gate_splitk_q8_batch_impl<true>(
         q, gate, idx_q, slots_dev, out_q8, split_scratch, pos_dev,
-        b_len, n_head, n_head_kv, budget, stream);
+        b_len, 1, n_head, n_head_kv, budget, stream);
+}
+
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_multi_f32(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const void* slots_dev,
+    void* out_q8,
+    void* split_scratch,
+    const int32_t* pos_dev,
+    int32_t total_rows,
+    int32_t k_steps,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+) {
+    return qsa_attn_gate_splitk_q8_batch_impl<false>(
+        q, gate, idx_q, slots_dev, out_q8, split_scratch, pos_dev,
+        total_rows, k_steps, n_head, n_head_kv, budget, stream);
+}
+
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_multi_nvfp4_f32(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const void* slots_dev,
+    void* out_q8,
+    void* split_scratch,
+    const int32_t* pos_dev,
+    int32_t total_rows,
+    int32_t k_steps,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+) {
+    return qsa_attn_gate_splitk_q8_batch_impl<true>(
+        q, gate, idx_q, slots_dev, out_q8, split_scratch, pos_dev,
+        total_rows, k_steps, n_head, n_head_kv, budget, stream);
 }
 
 // NVFP4 -> FP8 dequantize for one layer's KV region [0, seq): used by the
@@ -5166,13 +5932,76 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_dpos_nvfp4_f32(
 }
 
 void barbatos_set_qsa_split_k(int32_t split_k) {
-    int32_t clamped = 32;
-    if (split_k <= 8) {
+    int32_t clamped = 0;
+    if (split_k <= 0) {
+        clamped = 0; // batch-adaptive auto
+    } else if (split_k <= 8) {
         clamped = 8;
     } else if (split_k <= 16) {
         clamped = 16;
+    } else if (split_k <= 32) {
+        clamped = 32;
+    } else {
+        clamped = 64;
     }
     g_qsa_split_k.store(clamped, std::memory_order_relaxed);
+}
+
+void barbatos_set_qsa_radix_decode(int32_t enabled) {
+    // < 0 restores env default; 0 = legacy 64-bin; > 0 = 1-pass split-B FP16-radix
+    g_qsa_radix_decode.store(enabled < 0 ? -1 : (enabled ? 1 : 0), std::memory_order_relaxed);
+}
+
+void barbatos_qwen4_qsa_scratch_sel_layout(
+    size_t* row_stride,
+    size_t* off_sel_blk,
+    size_t* off_sel_cnt
+) {
+    if (row_stride != nullptr) *row_stride = QSA_ROW_SCRATCH;
+    if (off_sel_blk != nullptr) *off_sel_blk = QSA_OFF_SEL_BLK;
+    if (off_sel_cnt != nullptr) *off_sel_cnt = QSA_OFF_SEL_CNT;
+}
+
+int32_t barbatos_qwen4_qsa_sparse_select_f32(
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    void* split_scratch,
+    int32_t rows,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t budget,
+    void* stream
+) {
+    if (rows <= 0) return 0;
+    if (rows > 8 || idx_q == nullptr || idx_k_blk == nullptr || split_scratch == nullptr
+        || budget <= 0 || (pos_dev == nullptr && pos_start < 0)) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    return (int32_t)launch_qsa_sparse_stage0_single(
+        idx_q, idx_k_blk, static_cast<uint8_t*>(split_scratch),
+        rows, pos_start, pos_dev, budget, stream);
+}
+
+int32_t barbatos_qwen4_qsa_sparse_select_batch_f32(
+    const float* idx_q,
+    const void* slots_dev,
+    void* split_scratch,
+    const int32_t* pos_dev,
+    int32_t total_rows,
+    int32_t k_steps,
+    int32_t budget,
+    void* stream
+) {
+    if (total_rows <= 0) return 0;
+    if (total_rows > 64 || k_steps <= 0 || k_steps > 8 || (total_rows % k_steps) != 0
+        || idx_q == nullptr || slots_dev == nullptr || split_scratch == nullptr
+        || pos_dev == nullptr || budget <= 0) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    return (int32_t)launch_qsa_sparse_stage0_batch(
+        idx_q, static_cast<const QsaBatchSlot*>(slots_dev),
+        static_cast<uint8_t*>(split_scratch),
+        pos_dev, total_rows, k_steps, budget, stream);
 }
 
 }  // extern "C"

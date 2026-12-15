@@ -1786,8 +1786,18 @@ void barbatos_set_moe_m_tile(int32_t m_tile) {
 }
 
 void barbatos_set_qsa_split_k(int32_t split_k) {
-    int32_t clamped = split_k <= 8 ? 8 : (split_k <= 16 ? 16 : 32);
+    int32_t clamped = split_k <= 0 ? 0 : (split_k <= 8 ? 8 : (split_k <= 16 ? 16 : (split_k <= 32 ? 32 : 64)));
     g_qsa_split_k.store(clamped, std::memory_order_relaxed);
+}
+
+void barbatos_set_qsa_radix_decode(int32_t enabled) {
+    (void)enabled;
+}
+
+void barbatos_qwen4_qsa_scratch_sel_layout(size_t* row_stride, size_t* off_sel_blk, size_t* off_sel_cnt) {
+    if (row_stride) *row_stride = 1536u * 1024u;
+    if (off_sel_blk) *off_sel_blk = 0;
+    if (off_sel_cnt) *off_sel_cnt = 0;
 }
 
 } // extern "C"

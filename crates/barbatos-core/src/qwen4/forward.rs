@@ -3025,10 +3025,10 @@ impl Qwen4Executor {
                 } else {
                     ffi::barbatos_qwen4_qsa_prep_all_batch_multi_f32
                 };
-                let attn_batch_fn = if kv4 {
-                    ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_nvfp4_f32
+                let attn_batch_multi_fn = if kv4 {
+                    ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_multi_nvfp4_f32
                 } else {
-                    ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32
+                    ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_multi_f32
                 };
                 let qsa_slots_visit = unsafe {
                     (self.scratch.batch_qsa_ptrs.as_ptr() as *const QsaBatchSlotGpu)
@@ -3064,7 +3064,7 @@ impl Qwen4Executor {
                 })?;
                 if !attn_nvfp4_on {
                     check(unsafe {
-                        attn_batch_fn(
+                        attn_batch_multi_fn(
                             self.scratch.gdn_out.as_ptr() as *const f32,
                             self.scratch.z_gate.as_ptr() as *const f32,
                             self.scratch.idx_q_out.as_ptr() as *const f32,
@@ -3073,6 +3073,7 @@ impl Qwen4Executor {
                             self.scratch.qsa_split_buf.as_mut_ptr(),
                             self.scratch.d_pos_batch.as_ptr() as *const i32,
                             total_rows as i32,
+                            k as i32,
                             g.n_head as i32,
                             g.n_head_kv as i32,
                             g.indexer_budget as i32,
