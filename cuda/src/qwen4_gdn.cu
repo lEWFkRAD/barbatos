@@ -14,11 +14,23 @@
 
 namespace {
 
-// Opt-in FP16 recurrent state storage (BARBATOS_QWEN4_GDN_STATE_FP16=1):
+// Opt-in scaled FP16 recurrent state storage (BARBATOS_QWEN4_GDN_STATE_FP16=1):
 // All decay/delta math stays in FP32 registers; only the HBM-resident GDN state
-// `S[num_v_heads, 128, 128]` is rounded/stored as __half, halving state traffic
-// (uint2 = 8 B instead of float4 = 16 B per 4 v-elements). Values are clamped to
-// the finite FP16 range before conversion so state cannot overflow to Inf.
+// `S[num_v_heads, 128, 128]` is stored as scaled __half. To avoid subnormal
+// underflow across long decode chains (plain FP16 loses precision below 6.1e-5)
+// every (head hv, k-row, 16-v-col block `v_blk` = 0..7) gets its own dynamic
+// FP32 scale:
+//   data  region: __half S_q[hv, k, v]              (num_v_heads * 128 * 128 * 2 B)
+//   scale region: float S_scale[hv, k, v_blk]       (num_v_heads * 128 * 8 * 4 B)
+// Quantized values use the full [-60000, +60000] FP16 normal range (10-bit
+// mantissa, never subnormal, never overflows 65504). A v_blk is exactly 16
+// v-elements = 4 lanes x float4, so its max is a 2-shuffle 4-lane butterfly and
+// matches the 16-v-col CTA tiling of wy16/wy32 with zero cross-CTA coordination.
+// Per visit at num_v_heads=32: 1,048,576 + 131,072 = 1,179,648 B (1.125 MiB).
+static constexpr int GDN_STATE_V_BLOCKS = 8;        // 128 v-cols / 16 per block
+static constexpr float GDN_STATE_MAX_Q = 60000.0f;  // < FP16 max 65504 with margin
+static constexpr float GDN_STATE_MIN_RMAX = 1e-35f; // track down to 1e-35 without flush
+
 __device__ __forceinline__ float4 gdn_load_state_fp16_vec4(const void* ptr) {
     const uint2 raw = *reinterpret_cast<const uint2*>(ptr);
     union { uint32_t u; __half2 h; } lo, hi;
@@ -30,40 +42,144 @@ __device__ __forceinline__ float4 gdn_load_state_fp16_vec4(const void* ptr) {
 }
 
 __device__ __forceinline__ void gdn_store_state_fp16_vec4(void* ptr, float4 v) {
-    v.x = fminf(fmaxf(v.x, -65504.0f), 65504.0f);
-    v.y = fminf(fmaxf(v.y, -65504.0f), 65504.0f);
-    v.z = fminf(fmaxf(v.z, -65504.0f), 65504.0f);
-    v.w = fminf(fmaxf(v.w, -65504.0f), 65504.0f);
+    v.x = fminf(fmaxf(v.x, -GDN_STATE_MAX_Q), GDN_STATE_MAX_Q);
+    v.y = fminf(fmaxf(v.y, -GDN_STATE_MAX_Q), GDN_STATE_MAX_Q);
+    v.z = fminf(fmaxf(v.z, -GDN_STATE_MAX_Q), GDN_STATE_MAX_Q);
+    v.w = fminf(fmaxf(v.w, -GDN_STATE_MAX_Q), GDN_STATE_MAX_Q);
     union { uint32_t u; __half2 h; } lo, hi;
     lo.h = __float22half2_rn(make_float2(v.x, v.y));
     hi.h = __float22half2_rn(make_float2(v.z, v.w));
     *reinterpret_cast<uint2*>(ptr) = make_uint2(lo.u, hi.u);
 }
 
-// `head` points at element 0 of head `hv`'s [128, 128] state matrix.
-// `elem` is the flattened element index of the first of 4 consecutive v-values
-// (always a multiple of 4, so both float4 and uint2 accesses are naturally aligned).
-template <bool STATE_FP16>
-__device__ __forceinline__ float4 gdn_state_load_vec4(const uint8_t* head, size_t elem) {
-    if constexpr (STATE_FP16) {
-        return gdn_load_state_fp16_vec4(head + elem * 2);
-    } else {
-        return *reinterpret_cast<const float4*>(head + elem * 4);
-    }
+__device__ __forceinline__ float gdn_vblk_absmax4(float4 v) {
+    return fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
 }
 
-template <bool STATE_FP16>
-__device__ __forceinline__ void gdn_state_store_vec4(uint8_t* head, size_t elem, float4 v) {
-    if constexpr (STATE_FP16) {
-        gdn_store_state_fp16_vec4(head + elem * 2, v);
-    } else {
-        *reinterpret_cast<float4*>(head + elem * 4) = v;
-    }
+// Max across the 4 lanes (lane & 3 = t4 = 0..3) that cover one 16-v-col block.
+__device__ __forceinline__ float gdn_vblk_max4(float v) {
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    return v;
 }
 
 template <bool STATE_FP16>
 __device__ __forceinline__ size_t gdn_state_elem_bytes() {
     return STATE_FP16 ? 2 : 4;
+}
+
+// Bytes per GDN visit buffer (all `num_v_heads` heads, FP16 data + scales when enabled).
+template <bool STATE_FP16>
+__device__ __forceinline__ size_t gdn_state_visit_bytes(int32_t num_v_heads) {
+    const size_t data_bytes =
+        (size_t)num_v_heads * 128 * 128 * (STATE_FP16 ? 2 : 4);
+    if constexpr (STATE_FP16) {
+        return data_bytes
+            + (size_t)num_v_heads * 128 * GDN_STATE_V_BLOCKS * sizeof(float);
+    } else {
+        return data_bytes;
+    }
+}
+
+// Per-head dynamic scale table pointer (append tail after all heads' FP16 data).
+template <bool STATE_FP16>
+__device__ __forceinline__ float* gdn_state_head_scales(
+    uint8_t* base, int32_t num_v_heads, int32_t hv) {
+    if constexpr (STATE_FP16) {
+        return reinterpret_cast<float*>(
+                   base + (size_t)num_v_heads * 128 * 128 * 2)
+            + (size_t)hv * 128 * GDN_STATE_V_BLOCKS;
+    } else {
+        (void)base; (void)num_v_heads; (void)hv;
+        return nullptr;
+    }
+}
+
+template <bool STATE_FP16>
+__device__ __forceinline__ const float* gdn_state_head_scales_const(
+    const uint8_t* base, int32_t num_v_heads, int32_t hv) {
+    if constexpr (STATE_FP16) {
+        return reinterpret_cast<const float*>(
+                   base + (size_t)num_v_heads * 128 * 128 * 2)
+            + (size_t)hv * 128 * GDN_STATE_V_BLOCKS;
+    } else {
+        (void)base; (void)num_v_heads; (void)hv;
+        return nullptr;
+    }
+}
+
+// `head` points at element 0 of head `hv`'s [128, 128] state matrix.
+// `head_scales` points at head `hv`'s [128, 8] FP32 scale table (FP16 only).
+// `elem` is the flattened element index of the first of 4 consecutive v-values
+// (always a multiple of 4, so both float4 and uint2 accesses are naturally aligned).
+template <bool STATE_FP16>
+__device__ __forceinline__ float4 gdn_state_load_vec4(
+    const uint8_t* head, const float* head_scales, size_t elem) {
+    if constexpr (STATE_FP16) {
+        const size_t k = elem >> 7;
+        const size_t v_blk = (elem & 127) >> 4;
+        const float scale = head_scales[k * GDN_STATE_V_BLOCKS + v_blk];
+        const float4 q = gdn_load_state_fp16_vec4(head + elem * 2);
+        return make_float4(q.x * scale, q.y * scale, q.z * scale, q.w * scale);
+    } else {
+        (void)head_scales;
+        return *reinterpret_cast<const float4*>(head + elem * 4);
+    }
+}
+
+template <bool STATE_FP16>
+__device__ __forceinline__ void gdn_state_store_vec4(
+    uint8_t* head, float* head_scales, size_t elem, float4 v) {
+    if constexpr (STATE_FP16) {
+        const size_t k = elem >> 7;
+        const size_t v_blk = (elem & 127) >> 4;
+        const float rmax = gdn_vblk_max4(gdn_vblk_absmax4(v));
+        const bool active = rmax > GDN_STATE_MIN_RMAX;
+        const float scale = active ? (rmax / GDN_STATE_MAX_Q) : 0.0f;
+        const float inv_scale = active ? (GDN_STATE_MAX_Q / rmax) : 0.0f;
+        if ((elem & 15) == 0) {
+            head_scales[k * GDN_STATE_V_BLOCKS + v_blk] = scale;
+        }
+        float4 q;
+        if (isfinite(inv_scale)) {
+            q.x = v.x * inv_scale;
+            q.y = v.y * inv_scale;
+            q.z = v.z * inv_scale;
+            q.w = v.w * inv_scale;
+        } else {
+            // Ultra-tiny rows where 60000/rmax overflows FP32: normalize first.
+            const float inv_r = 1.0f / rmax;
+            q.x = (v.x * inv_r) * GDN_STATE_MAX_Q;
+            q.y = (v.y * inv_r) * GDN_STATE_MAX_Q;
+            q.z = (v.z * inv_r) * GDN_STATE_MAX_Q;
+            q.w = (v.w * inv_r) * GDN_STATE_MAX_Q;
+        }
+        gdn_store_state_fp16_vec4(head + elem * 2, q);
+    } else {
+        (void)head_scales;
+        *reinterpret_cast<float4*>(head + elem * 4) = v;
+    }
+}
+
+// Exact raw copy for state snapshots (no re-quantization of already-scaled data).
+template <bool STATE_FP16>
+__device__ __forceinline__ void gdn_state_copy_vec4(
+    uint8_t* dst_head, float* dst_scales,
+    const uint8_t* src_head, const float* src_scales, size_t elem) {
+    if constexpr (STATE_FP16) {
+        *reinterpret_cast<uint2*>(dst_head + elem * 2) =
+            *reinterpret_cast<const uint2*>(src_head + elem * 2);
+        if ((elem & 15) == 0) {
+            const size_t k = elem >> 7;
+            const size_t v_blk = (elem & 127) >> 4;
+            dst_scales[k * GDN_STATE_V_BLOCKS + v_blk] =
+                src_scales[k * GDN_STATE_V_BLOCKS + v_blk];
+        }
+    } else {
+        (void)dst_scales; (void)src_scales;
+        *reinterpret_cast<float4*>(dst_head + elem * 4) =
+            *reinterpret_cast<const float4*>(src_head + elem * 4);
+    }
 }
 
 struct __align__(16) GdnSmemQ8_1 {
@@ -259,13 +375,17 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_recurrence_128_batch_log_ker
     __shared__ float s_k_inv;
 
     barbatos_pdl_wait();
-    const uint8_t* st_head = reinterpret_cast<const uint8_t*>(ssm_ptrs[b])
+    const uint8_t* st_base = reinterpret_cast<const uint8_t*>(ssm_ptrs[b]);
+    const uint8_t* st_head = st_base
         + (size_t)hv * 128 * 128 * gdn_state_elem_bytes<STATE_FP16>();
+    const float* st_scales =
+        gdn_state_head_scales_const<STATE_FP16>(st_base, num_v_heads, hv);
     float4 col[16];
 #pragma unroll
     for (int kk = 0; kk < 16; ++kk) {
         col[kk] = gdn_state_load_vec4<STATE_FP16>(
-            st_head, (size_t)(k_base + kk) * 128 + (size_t)lane * 4);
+            st_head, st_scales,
+            (size_t)(k_base + kk) * 128 + (size_t)lane * 4);
     }
 
     for (int r = 0; r < k_steps; ++r) {
@@ -410,8 +530,10 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_commit_batch_all_128_kernel(
     const int log_row_stride = log_k_elems + log_v_elems + 2 * num_v_heads;
     const size_t log_visit_stride = (size_t)batch * k_steps * log_row_stride;
 
-    uint8_t* st_dst = reinterpret_cast<uint8_t*>(ssm_ptrs_all[(size_t)lin * batch + b])
+    uint8_t* st_base = reinterpret_cast<uint8_t*>(ssm_ptrs_all[(size_t)lin * batch + b]);
+    uint8_t* st_dst = st_base
         + (size_t)hv * 128 * 128 * gdn_state_elem_bytes<STATE_FP16>();
+    float* st_scales = gdn_state_head_scales<STATE_FP16>(st_base, num_v_heads, hv);
     const float* log_lane = gdn_log_all + (size_t)lin * log_visit_stride + ((size_t)b * k_steps) * log_row_stride;
 
     __shared__ float s_k[128];
@@ -422,7 +544,7 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_commit_batch_all_128_kernel(
 #pragma unroll
     for (int kk = 0; kk < 16; ++kk) {
         col[kk] = gdn_state_load_vec4<STATE_FP16>(
-            st_dst, (size_t)(k_base + kk) * 128 + (size_t)lane * 4);
+            st_dst, st_scales, (size_t)(k_base + kk) * 128 + (size_t)lane * 4);
     }
 
     for (int r = 0; r < keep_len; ++r) {
@@ -477,7 +599,8 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_commit_batch_all_128_kernel(
 #pragma unroll
     for (int kk = 0; kk < 16; ++kk) {
         gdn_state_store_vec4<STATE_FP16>(
-            st_dst, (size_t)(k_base + kk) * 128 + (size_t)lane * 4, col[kk]);
+            st_dst, st_scales,
+            (size_t)(k_base + kk) * 128 + (size_t)lane * 4, col[kk]);
     }
     barbatos_pdl_launch_dependents();
 }
@@ -609,13 +732,16 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_recurrence_128_batch_kernel(
     __shared__ float s_k_inv;
 
     barbatos_pdl_wait();
-    uint8_t* st_head = reinterpret_cast<uint8_t*>(ssm_ptrs[b])
+    uint8_t* st_base = reinterpret_cast<uint8_t*>(ssm_ptrs[b]);
+    uint8_t* st_head = st_base
         + (size_t)hv * 128 * 128 * gdn_state_elem_bytes<STATE_FP16>();
+    float* st_scales = gdn_state_head_scales<STATE_FP16>(st_base, num_v_heads, hv);
     float4 col[16];
 #pragma unroll
     for (int kk = 0; kk < 16; ++kk) {
         col[kk] = gdn_state_load_vec4<STATE_FP16>(
-            st_head, (size_t)(k_base + kk) * 128 + (size_t)lane * 4);
+            st_head, st_scales,
+            (size_t)(k_base + kk) * 128 + (size_t)lane * 4);
     }
 
     const float* row_qkv = qkv_silu + (size_t)b * conv_dim;
@@ -703,7 +829,8 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_recurrence_128_batch_kernel(
 #pragma unroll
     for (int kk = 0; kk < 16; ++kk) {
         gdn_state_store_vec4<STATE_FP16>(
-            st_head, (size_t)(k_base + kk) * 128 + (size_t)lane * 4, col[kk]);
+            st_head, st_scales,
+            (size_t)(k_base + kk) * 128 + (size_t)lane * 4, col[kk]);
     }
 
     if (FUSE_NORM_GATE_Q8) {
@@ -894,13 +1021,16 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_recurrence_128_kernel(
     __shared__ float s_k_inv;
 
     barbatos_pdl_wait();
-    uint8_t* st_head = reinterpret_cast<uint8_t*>(ssm_state)
+    uint8_t* st_base = reinterpret_cast<uint8_t*>(ssm_state);
+    uint8_t* st_head = st_base
         + (size_t)hv * 128 * 128 * gdn_state_elem_bytes<STATE_FP16>();
+    float* st_scales = gdn_state_head_scales<STATE_FP16>(st_base, num_v_heads, hv);
     float4 col[16];
 #pragma unroll
     for (int kk = 0; kk < 16; ++kk) {
         col[kk] = gdn_state_load_vec4<STATE_FP16>(
-            st_head, (size_t)(k_base + kk) * 128 + (size_t)lane * 4);
+            st_head, st_scales,
+            (size_t)(k_base + kk) * 128 + (size_t)lane * 4);
     }
 
     for (int r = 0; r < rows; ++r) {
@@ -998,7 +1128,8 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_recurrence_128_kernel(
 #pragma unroll
     for (int kk = 0; kk < 16; ++kk) {
         gdn_state_store_vec4<STATE_FP16>(
-            st_head, (size_t)(k_base + kk) * 128 + (size_t)lane * 4, col[kk]);
+            st_head, st_scales,
+            (size_t)(k_base + kk) * 128 + (size_t)lane * 4, col[kk]);
     }
     barbatos_pdl_launch_dependents();
 }
@@ -1048,13 +1179,17 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_recurrence_128_log_kernel(
     __shared__ float s_k_inv;
 
     barbatos_pdl_wait();
-    const uint8_t* st_head = reinterpret_cast<const uint8_t*>(ssm_state)
+    const uint8_t* st_base = reinterpret_cast<const uint8_t*>(ssm_state);
+    const uint8_t* st_head = st_base
         + (size_t)hv * 128 * 128 * gdn_state_elem_bytes<STATE_FP16>();
+    const float* st_scales =
+        gdn_state_head_scales_const<STATE_FP16>(st_base, num_v_heads, hv);
     float4 col[16];
 #pragma unroll
     for (int kk = 0; kk < 16; ++kk) {
         col[kk] = gdn_state_load_vec4<STATE_FP16>(
-            st_head, (size_t)(k_base + kk) * 128 + (size_t)lane * 4);
+            st_head, st_scales,
+            (size_t)(k_base + kk) * 128 + (size_t)lane * 4);
     }
 
     for (int r = 0; r < rows; ++r) {
@@ -1189,20 +1324,30 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_commit_all_128_kernel(
     const int warp = tid >> 5;
     const int k_base = warp * 16;
 
-    const size_t state_stride_elems = (size_t)num_v_heads * 128 * 128;
+    const size_t visit_bytes = gdn_state_visit_bytes<STATE_FP16>(num_v_heads);
     const size_t state_elem_bytes = gdn_state_elem_bytes<STATE_FP16>();
     const int log_k_elems = num_k_heads * 128;
     const int log_v_elems = num_v_heads * 128;
     const int log_row_stride = log_k_elems + log_v_elems + 2 * num_v_heads;
     const size_t log_visit_stride = (size_t)max_rows * log_row_stride;
 
-    uint8_t* st_dst = reinterpret_cast<uint8_t*>(ssm_ptrs[lin])
-        + (size_t)hv * 128 * 128 * state_elem_bytes;
-    uint8_t* st_base = (ssm_base_all != nullptr)
-        ? reinterpret_cast<uint8_t*>(ssm_base_all)
-            + ((size_t)lin * state_stride_elems + (size_t)hv * 128 * 128) * state_elem_bytes
-        : nullptr;
-    const uint8_t* st_src = (from_base != 0 && st_base != nullptr) ? st_base : st_dst;
+    uint8_t* st_dst_base = reinterpret_cast<uint8_t*>(ssm_ptrs[lin]);
+    uint8_t* st_dst = st_dst_base + (size_t)hv * 128 * 128 * state_elem_bytes;
+    float* st_dst_scales =
+        gdn_state_head_scales<STATE_FP16>(st_dst_base, num_v_heads, hv);
+    uint8_t* st_base_head = nullptr;
+    float* st_base_scales = nullptr;
+    if (ssm_base_all != nullptr) {
+        uint8_t* base_lin = reinterpret_cast<uint8_t*>(ssm_base_all)
+            + (size_t)lin * visit_bytes;
+        st_base_head = base_lin + (size_t)hv * 128 * 128 * state_elem_bytes;
+        st_base_scales =
+            gdn_state_head_scales<STATE_FP16>(base_lin, num_v_heads, hv);
+    }
+    const uint8_t* st_src =
+        (from_base != 0 && st_base_head != nullptr) ? st_base_head : st_dst;
+    const float* st_src_scales =
+        (from_base != 0 && st_base_head != nullptr) ? st_base_scales : st_dst_scales;
     const float* log_visit = gdn_log_all + (size_t)lin * log_visit_stride;
 
     __shared__ float s_k[128];
@@ -1213,10 +1358,12 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_commit_all_128_kernel(
 #pragma unroll
     for (int kk = 0; kk < 16; ++kk) {
         const size_t elem = (size_t)(k_base + kk) * 128 + (size_t)lane * 4;
-        const float4 sv = gdn_state_load_vec4<STATE_FP16>(st_src, elem);
+        const float4 sv =
+            gdn_state_load_vec4<STATE_FP16>(st_src, st_src_scales, elem);
         col[kk] = sv;
-        if (from_base == 0 && st_base != nullptr) {
-            gdn_state_store_vec4<STATE_FP16>(st_base, elem, sv);
+        if (from_base == 0 && st_base_head != nullptr) {
+            gdn_state_copy_vec4<STATE_FP16>(
+                st_base_head, st_base_scales, st_src, st_src_scales, elem);
         }
     }
 
@@ -1272,7 +1419,8 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_commit_all_128_kernel(
 #pragma unroll
     for (int kk = 0; kk < 16; ++kk) {
         gdn_state_store_vec4<STATE_FP16>(
-            st_dst, (size_t)(k_base + kk) * 128 + (size_t)lane * 4, col[kk]);
+            st_dst, st_dst_scales,
+            (size_t)(k_base + kk) * 128 + (size_t)lane * 4, col[kk]);
     }
     barbatos_pdl_launch_dependents();
 }
@@ -1386,8 +1534,10 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_prefill_wy16_kernel(
     __shared__ float s_decay_end;     //      4 B: exp(G_{B-1})
 
     barbatos_pdl_wait();
-    uint8_t* st_head = reinterpret_cast<uint8_t*>(ssm_state)
+    uint8_t* st_base = reinterpret_cast<uint8_t*>(ssm_state);
+    uint8_t* st_head = st_base
         + (size_t)hv * 128 * 128 * gdn_state_elem_bytes<STATE_FP16>();
+    float* st_scales = gdn_state_head_scales<STATE_FP16>(st_base, num_v_heads, hv);
     // Vectorized float4 load of S[128, 16] (512 float4s = 2 per thread)
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
@@ -1395,7 +1545,7 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_prefill_wy16_kernel(
         const int kk = idx4 >> 2;
         const int c4 = (idx4 & 3) << 2;
         const float4 sv = gdn_state_load_vec4<STATE_FP16>(
-            st_head, (size_t)kk * 128 + v_blk * 16 + c4);
+            st_head, st_scales, (size_t)kk * 128 + v_blk * 16 + c4);
         *reinterpret_cast<float4*>(&s_S[kk][GDN_S_COL(kk, c4)]) = sv;
     }
     __syncthreads();
@@ -1685,7 +1835,7 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_prefill_wy16_kernel(
         const int c4 = (idx4 & 3) << 2;
         const float4 sv = *reinterpret_cast<const float4*>(&s_S[kk][GDN_S_COL(kk, c4)]);
         gdn_state_store_vec4<STATE_FP16>(
-            st_head, (size_t)kk * 128 + v_blk * 16 + c4, sv);
+            st_head, st_scales, (size_t)kk * 128 + v_blk * 16 + c4, sv);
     }
     barbatos_pdl_launch_dependents();
 }
@@ -1754,15 +1904,17 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_prefill_wy32_kernel(
     const float q_scale = rsqrtf(128.0f);
 
     barbatos_pdl_wait();
-    uint8_t* st_head = reinterpret_cast<uint8_t*>(ssm_state)
+    uint8_t* st_base = reinterpret_cast<uint8_t*>(ssm_state);
+    uint8_t* st_head = st_base
         + (size_t)hv * 128 * 128 * gdn_state_elem_bytes<STATE_FP16>();
+    float* st_scales = gdn_state_head_scales<STATE_FP16>(st_base, num_v_heads, hv);
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
         const int idx4 = tid + p * 256;
         const int kk = idx4 >> 2;
         const int c4 = (idx4 & 3) << 2;
         const float4 sv = gdn_state_load_vec4<STATE_FP16>(
-            st_head, (size_t)kk * 128 + v_blk * 16 + c4);
+            st_head, st_scales, (size_t)kk * 128 + v_blk * 16 + c4);
         *reinterpret_cast<float4*>(&sm.s_S[kk][GDN_S_COL(kk, c4)]) = sv;
     }
     __syncthreads();
@@ -2184,7 +2336,7 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_prefill_wy32_kernel(
         const int c4 = (idx4 & 3) << 2;
         const float4 sv = *reinterpret_cast<const float4*>(&sm.s_S[kk][GDN_S_COL(kk, c4)]);
         gdn_state_store_vec4<STATE_FP16>(
-            st_head, (size_t)kk * 128 + v_blk * 16 + c4, sv);
+            st_head, st_scales, (size_t)kk * 128 + v_blk * 16 + c4, sv);
     }
     barbatos_pdl_launch_dependents();
 }

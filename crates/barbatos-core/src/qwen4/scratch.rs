@@ -408,8 +408,14 @@ impl Qwen4SpecSnapBuf {
             base_lin.max(g.num_linear_visits).max(54)
         };
         let ssm_elem_bytes = if super::qwen4_gdn_state_fp16() { 2 } else { 4 };
-        let ssm_step_bytes =
-            g.ssm_val_heads * g.ssm_head_dim * g.ssm_head_dim * ssm_elem_bytes;
+        // Scaled FP16 appends one FP32 scale per (v_head, k_row, 16-v_col block):
+        // 1 MiB FP16 data + 128 KiB scales = 1.125 MiB/visit (vs 2 MiB FP32).
+        let ssm_step_bytes = if super::qwen4_gdn_state_fp16() {
+            g.ssm_val_heads * g.ssm_head_dim * g.ssm_head_dim * ssm_elem_bytes
+                + g.ssm_val_heads * g.ssm_head_dim * (g.ssm_head_dim / 16) * 4
+        } else {
+            g.ssm_val_heads * g.ssm_head_dim * g.ssm_head_dim * ssm_elem_bytes
+        };
         let log_row_elems =
             (g.ssm_key_heads + g.ssm_val_heads) * g.ssm_head_dim + 2 * g.ssm_val_heads;
         let conv_dim = (g.ssm_key_heads * 2 + g.ssm_val_heads) * g.ssm_head_dim;

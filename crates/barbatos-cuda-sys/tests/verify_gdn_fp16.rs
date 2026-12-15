@@ -13,8 +13,11 @@ const HEAD_DIM: usize = 128;
 const CONV_DIM: usize = (NUM_K_HEADS * 2 + NUM_V_HEADS) * HEAD_DIM; // 8192
 const V_DIM: usize = NUM_V_HEADS * HEAD_DIM; // 4096
 const STATE_ELEMS: usize = NUM_V_HEADS * HEAD_DIM * HEAD_DIM; // 524288
+const V_BLOCKS: usize = HEAD_DIM / 16; // 8 per-k-row 16-v-col dynamic scales
 const STATE_BYTES_F32: usize = STATE_ELEMS * 4; // 2 MiB
-const STATE_BYTES_F16: usize = STATE_ELEMS * 2; // 1 MiB
+// Scaled FP16 layout: 1 MiB __half data + num_v_heads*128*8 FP32 scales (128 KiB).
+const STATE_SCALE_BYTES: usize = NUM_V_HEADS * HEAD_DIM * V_BLOCKS * 4;
+const STATE_BYTES_F16: usize = STATE_ELEMS * 2 + STATE_SCALE_BYTES; // 1,179,648 B (1.125 MiB)
 const LOG_ROW_ELEMS: usize = (NUM_K_HEADS + NUM_V_HEADS) * HEAD_DIM + 2 * NUM_V_HEADS; // 6208
 
 const LAYERS: usize = 30;
@@ -110,10 +113,98 @@ fn f16_bytes_to_f32(b: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-fn round_via_f16(v: &[f32]) -> Vec<f32> {
-    v.iter()
-        .map(|&x| f16_bits_to_f32(f32_to_f16_bits(x)))
-        .collect()
+fn plain_f16_roundtrip(v: &[f32]) -> Vec<f32> {
+    f16_bytes_to_f32(&f32_to_f16_bytes(v))
+}
+
+fn max_rel_err(refv: &[f32], test: &[f32]) -> f64 {
+    assert_eq!(refv.len(), test.len());
+    let mut m = 0.0f64;
+    for (&a, &b) in refv.iter().zip(test.iter()) {
+        if a != 0.0 && a.is_finite() && b.is_finite() {
+            m = m.max(((a as f64) - (b as f64)).abs() / (a.abs() as f64));
+        }
+    }
+    m
+}
+
+fn cosine_subset(a: &[f32], b: &[f32], keep: impl Fn(usize) -> bool) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for i in 0..a.len() {
+        if !keep(i) {
+            continue;
+        }
+        let x = a[i] as f64;
+        let y = b[i] as f64;
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    if na == 0.0 && nb == 0.0 {
+        1.0
+    } else {
+        dot / (na.sqrt() * nb.sqrt())
+    }
+}
+
+// Encode an FP32 state tensor into the kernel's per-(head, k-row, 16-v-col)
+// dynamically-scaled FP16 layout: data region followed by FP32 scale table.
+fn encode_scaled_f16(v: &[f32]) -> Vec<u8> {
+    assert_eq!(v.len(), STATE_ELEMS);
+    const MAX_Q: f32 = 60000.0;
+    const MIN_RMAX: f32 = 1e-35;
+    let mut out = vec![0u8; STATE_BYTES_F16];
+    let scale_off = STATE_ELEMS * 2;
+    for hv in 0..NUM_V_HEADS {
+        for k in 0..HEAD_DIM {
+            for vb in 0..V_BLOCKS {
+                let base = (hv * HEAD_DIM + k) * HEAD_DIM + vb * 16;
+                let mut rmax = 0.0f32;
+                for j in 0..16 {
+                    rmax = rmax.max(v[base + j].abs());
+                }
+                let active = rmax > MIN_RMAX;
+                let scale = if active { rmax / MAX_Q } else { 0.0 };
+                let inv = if active { MAX_Q / rmax } else { 0.0 };
+                let si = scale_off + ((hv * HEAD_DIM + k) * V_BLOCKS + vb) * 4;
+                out[si..si + 4].copy_from_slice(&scale.to_le_bytes());
+                for j in 0..16 {
+                    let q = if inv.is_finite() {
+                        v[base + j] * inv
+                    } else {
+                        (v[base + j] / rmax) * MAX_Q
+                    };
+                    let bits = f32_to_f16_bits(q);
+                    let off = (base + j) * 2;
+                    out[off..off + 2].copy_from_slice(&bits.to_le_bytes());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn decode_scaled_f16(b: &[u8]) -> Vec<f32> {
+    assert_eq!(b.len(), STATE_BYTES_F16);
+    let scale_off = STATE_ELEMS * 2;
+    let mut out = vec![0.0f32; STATE_ELEMS];
+    for hv in 0..NUM_V_HEADS {
+        for k in 0..HEAD_DIM {
+            for vb in 0..V_BLOCKS {
+                let si = scale_off + ((hv * HEAD_DIM + k) * V_BLOCKS + vb) * 4;
+                let scale = f32::from_le_bytes([b[si], b[si + 1], b[si + 2], b[si + 3]]);
+                let base = (hv * HEAD_DIM + k) * HEAD_DIM + vb * 16;
+                for j in 0..16 {
+                    let idx = base + j;
+                    let off = idx * 2;
+                    let bits = u16::from_le_bytes([b[off], b[off + 1]]);
+                    out[idx] = f16_bits_to_f32(bits) * scale;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn upload_f32(stream: &CudaStream, data: &[f32]) -> DeviceBuf {
@@ -141,8 +232,8 @@ fn download_f32(stream: &CudaStream, buf: &DeviceBuf, len: usize) -> Vec<f32> {
     bytes_as_f32(&download_bytes(stream, buf, len * 4))
 }
 
-fn download_f16_as_f32(stream: &CudaStream, buf: &DeviceBuf, len: usize) -> Vec<f32> {
-    f16_bytes_to_f32(&download_bytes(stream, buf, len * 2))
+fn download_scaled_f16_as_f32(stream: &CudaStream, buf: &DeviceBuf) -> Vec<f32> {
+    decode_scaled_f16(&download_bytes(stream, buf, STATE_BYTES_F16))
 }
 
 fn all_finite(v: &[f32]) -> bool {
@@ -261,6 +352,50 @@ fn make_params(rows: usize, rng: &mut Rng) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec
 
 fn make_state_base(rng: &mut Rng) -> Vec<f32> {
     (0..STATE_ELEMS).map(|_| rng.normalish() * 0.1).collect()
+}
+
+fn make_qkv_with_v_scale(rows: usize, rng: &mut Rng, v_scale: f32) -> Vec<f32> {
+    let mut out = make_qkv(rows, rng);
+    let v_start = NUM_K_HEADS * 2 * HEAD_DIM;
+    for r in 0..rows {
+        let row = &mut out[r * CONV_DIM..(r + 1) * CONV_DIM];
+        for x in &mut row[v_start..] {
+            *x *= v_scale;
+        }
+    }
+    out
+}
+
+// Tiny state values spread across ~1e-6..1e-4 (subnormal in plain FP16 below 6.1e-5).
+fn make_tiny_state(rng: &mut Rng) -> Vec<f32> {
+    (0..STATE_ELEMS)
+        .map(|_| {
+            let mag = rng.uniform(1e-6, 1e-4);
+            if rng.next_u32() & 1 == 0 { mag } else { -mag }
+        })
+        .collect()
+}
+
+// Mixed outlier state: even 16-v-col blocks ~1e+5, odd blocks ~1e-5 in EVERY k-row.
+fn make_mixed_outlier_state(rng: &mut Rng) -> Vec<f32> {
+    let mut out = vec![0.0f32; STATE_ELEMS];
+    for hv in 0..NUM_V_HEADS {
+        for k in 0..HEAD_DIM {
+            for vb in 0..V_BLOCKS {
+                let large = (vb & 1) == 0;
+                let base = (hv * HEAD_DIM + k) * HEAD_DIM + vb * 16;
+                for j in 0..16 {
+                    let mag = if large {
+                        rng.uniform(5e4, 1e5)
+                    } else {
+                        rng.uniform(5e-6, 1e-5)
+                    };
+                    out[base + j] = if rng.next_u32() & 1 == 0 { mag } else { -mag };
+                }
+            }
+        }
+    }
+    out
 }
 
 fn lane_state(base: &[f32], lane: usize) -> Vec<f32> {
@@ -398,9 +533,9 @@ fn test_single_and_batch_parity(stream: &CudaStream) {
     let qkv = upload_f32(stream, &qkv_v);
 
     // --- Single-step (rows=1) ---
-    let s0 = round_via_f16(&lane_state(&base, 0));
+    let s0 = lane_state(&base, 0);
     let mut st32 = upload_f32(stream, &s0);
-    let mut st16 = upload_bytes(stream, &f32_to_f16_bytes(&s0));
+    let mut st16 = upload_bytes(stream, &encode_scaled_f16(&s0));
     let mut out32 = DeviceBuf::alloc(V_DIM * 4).unwrap();
     let mut out16 = DeviceBuf::alloc(V_DIM * 4).unwrap();
     launch_single(stream, false, &qkv, &alpha, &beta, &ssm_a, &dt_bias, &mut st32, &mut out32, 1);
@@ -409,7 +544,7 @@ fn test_single_and_batch_parity(stream: &CudaStream) {
     let o32 = download_f32(stream, &out32, V_DIM);
     let o16 = download_f32(stream, &out16, V_DIM);
     let r32 = download_f32(stream, &st32, STATE_ELEMS);
-    let r16 = download_f16_as_f32(stream, &st16, STATE_ELEMS);
+    let r16 = download_scaled_f16_as_f32(stream, &st16);
     assert!(all_finite(&o16) && all_finite(&r16), "single-step fp16 non-finite");
     let cos_o = cosine(&o32, &o16);
     let cos_s = cosine(&r32, &r16);
@@ -427,9 +562,9 @@ fn test_single_and_batch_parity(stream: &CudaStream) {
     let mut st16_lanes = Vec::with_capacity(B);
     let mut init_lanes: Vec<Vec<f32>> = Vec::with_capacity(B);
     for b in 0..B {
-        let s = round_via_f16(&lane_state(&base, b));
+        let s = lane_state(&base, b);
         st32_lanes.push(upload_f32(stream, &s));
-        st16_lanes.push(upload_bytes(stream, &f32_to_f16_bytes(&s)));
+        st16_lanes.push(upload_bytes(stream, &encode_scaled_f16(&s)));
         init_lanes.push(s);
     }
     let ptrs32 = make_ptr_table(&st32_lanes, stream);
@@ -445,7 +580,7 @@ fn test_single_and_batch_parity(stream: &CudaStream) {
     let mut bs16 = Vec::with_capacity(B * STATE_ELEMS);
     for b in 0..B {
         bs32.extend(download_f32(stream, &st32_lanes[b], STATE_ELEMS));
-        bs16.extend(download_f16_as_f32(stream, &st16_lanes[b], STATE_ELEMS));
+        bs16.extend(download_scaled_f16_as_f32(stream, &st16_lanes[b]));
     }
     assert!(
         all_finite(&bo16) && all_finite(&bs16),
@@ -483,8 +618,8 @@ fn test_batch_snap_commit_rollback(stream: &CudaStream) {
     let mut init_lanes = Vec::with_capacity(B);
     let mut init_bytes = Vec::with_capacity(B);
     for b in 0..B {
-        let s = round_via_f16(&lane_state(&base, b));
-        let bytes = f32_to_f16_bytes(&s);
+        let s = lane_state(&base, b);
+        let bytes = encode_scaled_f16(&s);
         states.push(upload_bytes(stream, &bytes));
         init_lanes.push(s);
         init_bytes.push(bytes);
@@ -543,7 +678,7 @@ fn test_batch_snap_commit_rollback(stream: &CudaStream) {
     let mut worst_err = 0.0f32;
     let mut min_cos = 1.0f64;
     for b in 0..B {
-        let commit_state = download_f16_as_f32(stream, &states[b], STATE_ELEMS);
+        let commit_state = download_scaled_f16_as_f32(stream, &states[b]);
         let keep = keep_lens_h[b] as usize;
         // Serial FP16 reference starting from the exact same initial lane state.
         let mut ref_state = upload_bytes(stream, &init_bytes[b]);
@@ -568,7 +703,7 @@ fn test_batch_snap_commit_rollback(stream: &CudaStream) {
         })
         .unwrap();
         stream.sync().unwrap();
-        let ref_s = download_f16_as_f32(stream, &ref_state, STATE_ELEMS);
+        let ref_s = download_scaled_f16_as_f32(stream, &ref_state);
         assert!(all_finite(&commit_state), "commit state non-finite lane {b}");
         assert!(all_finite(&ref_s), "serial ref state non-finite lane {b}");
         let c = cosine(&commit_state, &ref_s);
@@ -589,7 +724,7 @@ fn test_wy16_prefill_parity(stream: &CudaStream) {
     let mut rng = Rng::new(0x0d15_ca7e_2026_0002);
     let qkv_v = make_qkv(ROWS, &mut rng);
     let (ssm_a_v, dt_v, alpha_v, beta_v) = make_params(ROWS, &mut rng);
-    let s0 = round_via_f16(&lane_state(&make_state_base(&mut rng), 0));
+    let s0 = lane_state(&make_state_base(&mut rng), 0);
 
     let qkv = upload_f32(stream, &qkv_v);
     let ssm_a = upload_f32(stream, &ssm_a_v);
@@ -597,7 +732,7 @@ fn test_wy16_prefill_parity(stream: &CudaStream) {
     let alpha = upload_f32(stream, &alpha_v);
     let beta = upload_f32(stream, &beta_v);
     let mut st32 = upload_f32(stream, &s0);
-    let mut st16 = upload_bytes(stream, &f32_to_f16_bytes(&s0));
+    let mut st16 = upload_bytes(stream, &encode_scaled_f16(&s0));
     let mut out32 = DeviceBuf::alloc(ROWS * V_DIM * 4).unwrap();
     let mut out16 = DeviceBuf::alloc(ROWS * V_DIM * 4).unwrap();
 
@@ -640,7 +775,7 @@ fn test_wy16_prefill_parity(stream: &CudaStream) {
     let o32 = download_f32(stream, &out32, ROWS * V_DIM);
     let o16 = download_f32(stream, &out16, ROWS * V_DIM);
     let r32 = download_f32(stream, &st32, STATE_ELEMS);
-    let r16 = download_f16_as_f32(stream, &st16, STATE_ELEMS);
+    let r16 = download_scaled_f16_as_f32(stream, &st16);
     assert!(all_finite(&o16) && all_finite(&r16), "wy16 fp16 non-finite");
     let cos_o = cosine(&o32, &o16);
     let cos_s = cosine(&r32, &r16);
@@ -658,7 +793,7 @@ fn test_1024_step_drift(stream: &CudaStream) {
     let mut rng = Rng::new(0x1024_d1f7_2026_0003);
     let qkv_v = make_qkv(STEPS, &mut rng);
     let (ssm_a_v, dt_v, alpha_v, beta_v) = make_params(STEPS, &mut rng);
-    let s0 = round_via_f16(&lane_state(&make_state_base(&mut rng), 0));
+    let s0 = lane_state(&make_state_base(&mut rng), 0);
 
     let qkv = upload_f32(stream, &qkv_v);
     let ssm_a = upload_f32(stream, &ssm_a_v);
@@ -666,7 +801,7 @@ fn test_1024_step_drift(stream: &CudaStream) {
     let alpha = upload_f32(stream, &alpha_v);
     let beta = upload_f32(stream, &beta_v);
     let mut st32 = upload_f32(stream, &s0);
-    let mut st16 = upload_bytes(stream, &f32_to_f16_bytes(&s0));
+    let mut st16 = upload_bytes(stream, &encode_scaled_f16(&s0));
     let mut out = DeviceBuf::alloc(V_DIM * 4).unwrap();
 
     for step in 0..STEPS {
@@ -711,7 +846,7 @@ fn test_1024_step_drift(stream: &CudaStream) {
     stream.sync().unwrap();
 
     let r32 = download_f32(stream, &st32, STATE_ELEMS);
-    let r16 = download_f16_as_f32(stream, &st16, STATE_ELEMS);
+    let r16 = download_scaled_f16_as_f32(stream, &st16);
     let nonfinite = r16.iter().filter(|x| !x.is_finite()).count()
         + r32.iter().filter(|x| !x.is_finite()).count();
     let cos = cosine(&r32, &r16);
@@ -724,6 +859,227 @@ fn test_1024_step_drift(stream: &CudaStream) {
     assert_eq!(nonfinite, 0, "1024-step drift produced NaN/Inf");
     assert!(cos > 0.999, "1024-step drift cosine {cos} <= 0.999");
     assert!(max_state16 < 65504.0, "1024-step state overflowed FP16 range");
+}
+
+fn test_wy32_prefill_parity(stream: &CudaStream) {
+    const ROWS: usize = 128;
+    let mut rng = Rng::new(0x0d32_ca7e_2026_0006);
+    let qkv_v = make_qkv(ROWS, &mut rng);
+    let (ssm_a_v, dt_v, alpha_v, beta_v) = make_params(ROWS, &mut rng);
+    let s0 = lane_state(&make_state_base(&mut rng), 0);
+
+    let qkv = upload_f32(stream, &qkv_v);
+    let ssm_a = upload_f32(stream, &ssm_a_v);
+    let dt_bias = upload_f32(stream, &dt_v);
+    let alpha = upload_f32(stream, &alpha_v);
+    let beta = upload_f32(stream, &beta_v);
+    let mut st32 = upload_f32(stream, &s0);
+    let mut st16 = upload_bytes(stream, &encode_scaled_f16(&s0));
+    let mut out32 = DeviceBuf::alloc(ROWS * V_DIM * 4).unwrap();
+    let mut out16 = DeviceBuf::alloc(ROWS * V_DIM * 4).unwrap();
+
+    // ROWS=128 >= 64 dispatches the WY-32 fp32 kernel.
+    check(unsafe {
+        ffi::barbatos_qwen4_gdn_recurrence_f32(
+            qkv.as_ptr() as *const f32,
+            alpha.as_ptr() as *const f32,
+            beta.as_ptr() as *const f32,
+            ssm_a.as_ptr() as *const f32,
+            dt_bias.as_ptr() as *const f32,
+            st32.as_mut_ptr() as *mut f32,
+            out32.as_mut_ptr() as *mut f32,
+            ROWS as i32,
+            NUM_K_HEADS as i32,
+            NUM_V_HEADS as i32,
+            HEAD_DIM as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    check(unsafe {
+        ffi::barbatos_qwen4_gdn_prefill_wy32_fp16state_f32(
+            qkv.as_ptr() as *const f32,
+            alpha.as_ptr() as *const f32,
+            beta.as_ptr() as *const f32,
+            ssm_a.as_ptr() as *const f32,
+            dt_bias.as_ptr() as *const f32,
+            st16.as_mut_ptr() as *mut f32,
+            out16.as_mut_ptr() as *mut f32,
+            ROWS as i32,
+            NUM_K_HEADS as i32,
+            NUM_V_HEADS as i32,
+            HEAD_DIM as i32,
+            stream.raw(),
+        )
+    })
+    .unwrap();
+    stream.sync().unwrap();
+
+    let o32 = download_f32(stream, &out32, ROWS * V_DIM);
+    let o16 = download_f32(stream, &out16, ROWS * V_DIM);
+    let r32 = download_f32(stream, &st32, STATE_ELEMS);
+    let r16 = download_scaled_f16_as_f32(stream, &st16);
+    assert!(all_finite(&o16) && all_finite(&r16), "wy32 scaled fp16 non-finite");
+    let cos_o = cosine(&o32, &o16);
+    let cos_s = cosine(&r32, &r16);
+    println!(
+        "[gdn_scaled_fp16 wy32 rows=128] out_cos={cos_o:.9} state_cos={cos_s:.9}"
+    );
+    assert!(cos_o > 0.9999, "wy32 output cosine {cos_o} <= 0.9999");
+    assert!(cos_s > 0.9999, "wy32 state cosine {cos_s} <= 0.9999");
+}
+
+fn run_steps_pair(
+    stream: &CudaStream,
+    steps: usize,
+    qkv_v: &[f32],
+    ssm_a_v: &[f32],
+    dt_v: &[f32],
+    alpha_v: &[f32],
+    beta_v: &[f32],
+    state0: &[f32],
+) -> (Vec<f32>, Vec<f32>) {
+    let qkv = upload_f32(stream, qkv_v);
+    let ssm_a = upload_f32(stream, ssm_a_v);
+    let dt_bias = upload_f32(stream, dt_v);
+    let alpha = upload_f32(stream, alpha_v);
+    let beta = upload_f32(stream, beta_v);
+    let mut st32 = upload_f32(stream, state0);
+    let mut st16 = upload_bytes(stream, &encode_scaled_f16(state0));
+    let mut out = DeviceBuf::alloc(V_DIM * 4).unwrap();
+    for step in 0..steps {
+        let qkv_p = unsafe { (qkv.as_ptr() as *const f32).add(step * CONV_DIM) };
+        let alpha_p = unsafe { (alpha.as_ptr() as *const f32).add(step * NUM_V_HEADS) };
+        let beta_p = unsafe { (beta.as_ptr() as *const f32).add(step * NUM_V_HEADS) };
+        check(unsafe {
+            ffi::barbatos_qwen4_gdn_recurrence_f32(
+                qkv_p,
+                alpha_p,
+                beta_p,
+                ssm_a.as_ptr() as *const f32,
+                dt_bias.as_ptr() as *const f32,
+                st32.as_mut_ptr() as *mut f32,
+                out.as_mut_ptr() as *mut f32,
+                1,
+                NUM_K_HEADS as i32,
+                NUM_V_HEADS as i32,
+                HEAD_DIM as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+        check(unsafe {
+            ffi::barbatos_qwen4_gdn_recurrence_1row_fp16state_f32(
+                qkv_p,
+                alpha_p,
+                beta_p,
+                ssm_a.as_ptr() as *const f32,
+                dt_bias.as_ptr() as *const f32,
+                st16.as_mut_ptr() as *mut f32,
+                out.as_mut_ptr() as *mut f32,
+                1,
+                NUM_K_HEADS as i32,
+                NUM_V_HEADS as i32,
+                HEAD_DIM as i32,
+                stream.raw(),
+            )
+        })
+        .unwrap();
+    }
+    stream.sync().unwrap();
+    let r32 = download_f32(stream, &st32, STATE_ELEMS);
+    let r16 = download_scaled_f16_as_f32(stream, &st16);
+    (r32, r16)
+}
+
+fn test_tiny_and_mixed_1024_step_stress(stream: &CudaStream) {
+    const STEPS: usize = 1024;
+
+    // ---- Part A: tiny-magnitude state (~1e-6 .. 1e-4) ----
+    let mut rng = Rng::new(0x11a7_3e50_2026_0004);
+    let qkv_v = make_qkv_with_v_scale(STEPS, &mut rng, 1e-6);
+    // Faster decay (~0.57..0.82) keeps per-step quantization noise from accumulating
+    // over 1024 steps; tiny v injections keep the state alive around ~1e-7..1e-6.
+    let ssm_a_v: Vec<f32> = (0..NUM_V_HEADS)
+        .map(|h| -(0.5 + 0.5 * ((h % 8) as f32) / 7.0))
+        .collect();
+    let dt_v: Vec<f32> = vec![-0.5f32; NUM_V_HEADS];
+    let alpha_v: Vec<f32> = (0..STEPS * NUM_V_HEADS)
+        .map(|_| rng.uniform(-0.2, 0.2))
+        .collect();
+    let beta_v: Vec<f32> = (0..STEPS * NUM_V_HEADS)
+        .map(|_| rng.normalish() * 1.5)
+        .collect();
+    let tiny0 = make_tiny_state(&mut rng);
+
+    // Show the dynamic per-v_blk scale preserves tiny values where plain FP16
+    // quantization error explodes on subnormal magnitudes.
+    let scaled_tiny = decode_scaled_f16(&encode_scaled_f16(&tiny0));
+    let plain_tiny = plain_f16_roundtrip(&tiny0);
+    let scaled_rel = max_rel_err(&tiny0, &scaled_tiny);
+    let plain_rel = max_rel_err(&tiny0, &plain_tiny);
+    println!(
+        "[gdn_scaled_fp16 probe tiny] scaled_max_rel_err={scaled_rel:.6e} plain_fp16_max_rel_err={plain_rel:.6e}"
+    );
+    assert!(scaled_rel < 1e-3, "scaled fp16 tiny relative error {scaled_rel} >= 1e-3");
+    assert!(plain_rel > 1e-3, "plain fp16 tiny relative error {plain_rel} <= 1e-3");
+
+    let (r32, r16) = run_steps_pair(
+        stream, STEPS, &qkv_v, &ssm_a_v, &dt_v, &alpha_v, &beta_v, &tiny0,
+    );
+    let nonfinite = r16.iter().filter(|x| !x.is_finite()).count()
+        + r32.iter().filter(|x| !x.is_finite()).count();
+    let cos = cosine(&r32, &r16);
+    let max_err = max_abs_diff(&r32, &r16);
+    let max32 = max_abs(&r32);
+    let max16 = max_abs(&r16);
+    println!(
+        "[gdn_scaled_fp16 tiny 1024] cos={cos:.9} max_abs_err={max_err:.6e} max_state32={max32:.6e} max_state16={max16:.6e} nonfinite={nonfinite}"
+    );
+    assert_eq!(nonfinite, 0, "tiny 1024-step scaled fp16 produced NaN/Inf");
+    assert!(cos > 0.999999, "tiny 1024-step scaled fp16 cosine {cos} <= 0.999999");
+
+    // ---- Part B: mixed outlier ~1e+5 and tiny ~1e-5 blocks in every row ----
+    // beta=-100 makes beta==0, isolating pure 1024-step decay across a 1e10
+    // intra-row dynamic range (large and tiny 16-v-col blocks in every k-row).
+    let mut rng = Rng::new(0xa110_7e51_2026_0005);
+    let qkv_v = make_qkv_with_v_scale(STEPS, &mut rng, 1e-5);
+    let (ssm_a_v, dt_v, alpha_v, _) = make_params(STEPS, &mut rng);
+    let beta_v: Vec<f32> = vec![-100.0f32; STEPS * NUM_V_HEADS];
+    let mixed0 = make_mixed_outlier_state(&mut rng);
+    let (r32, r16) = run_steps_pair(
+        stream, STEPS, &qkv_v, &ssm_a_v, &dt_v, &alpha_v, &beta_v, &mixed0,
+    );
+
+    let tiny_blk = |idx: usize| (((idx & 127) >> 4) & 1) == 1;
+    let nonfinite = r16.iter().filter(|x| !x.is_finite()).count()
+        + r32.iter().filter(|x| !x.is_finite()).count();
+    let cos_all = cosine(&r32, &r16);
+    let cos_tiny = cosine_subset(&r32, &r16, tiny_blk);
+    let cos_large = cosine_subset(&r32, &r16, |i| !tiny_blk(i));
+    let mut max_tiny32 = 0.0f32;
+    let mut max_large32 = 0.0f32;
+    for i in 0..STATE_ELEMS {
+        if tiny_blk(i) {
+            max_tiny32 = max_tiny32.max(r32[i].abs());
+        } else {
+            max_large32 = max_large32.max(r32[i].abs());
+        }
+    }
+    println!(
+        "[gdn_scaled_fp16 mixed 1024] cos_all={cos_all:.9} cos_tiny={cos_tiny:.9} cos_large={cos_large:.9} max_tiny32={max_tiny32:.6e} max_large32={max_large32:.6e} nonfinite={nonfinite}"
+    );
+    assert_eq!(nonfinite, 0, "mixed 1024-step scaled fp16 produced NaN/Inf");
+    assert!(cos_all > 0.999999, "mixed 1024-step global cosine {cos_all} <= 0.999999");
+    assert!(cos_large > 0.999999, "mixed 1024-step large-block cosine {cos_large} <= 0.999999");
+    assert!(
+        max_tiny32 < 6.1e-5,
+        "mixed tiny blocks did not decay into subnormal range: max_tiny32={max_tiny32}"
+    );
+    assert!(
+        cos_tiny > 0.999999,
+        "mixed 1024-step tiny-block cosine {cos_tiny} <= 0.999999 (subnormal state collapsed)"
+    );
 }
 
 fn bench_one_b(stream: &CudaStream, b: usize, iters: usize) -> (f64, f64) {
@@ -740,7 +1096,7 @@ fn bench_one_b(stream: &CudaStream, b: usize, iters: usize) -> (f64, f64) {
         .map(|i| ((i as f32) * 0.0013).sin() * 0.1)
         .collect();
     let state32_bytes = f32_as_bytes(&base_state);
-    let state16_owned = f32_to_f16_bytes(&base_state);
+    let state16_owned = encode_scaled_f16(&base_state);
 
     let mut st32_lanes = Vec::with_capacity(b);
     let mut st16_lanes = Vec::with_capacity(b);
@@ -787,7 +1143,7 @@ fn bench_one_b(stream: &CudaStream, b: usize, iters: usize) -> (f64, f64) {
 
     // State traffic per 30-layer step: read + write full state for every lane/layer.
     let state_bytes_per_layer_lane_f32 = STATE_ELEMS * 4 * 2;
-    let state_bytes_per_layer_lane_f16 = STATE_ELEMS * 2 * 2;
+    let state_bytes_per_layer_lane_f16 = STATE_BYTES_F16 * 2;
     let gb_f32 = (LAYERS * b * state_bytes_per_layer_lane_f32) as f64 / 1e9;
     let gb_f16 = (LAYERS * b * state_bytes_per_layer_lane_f16) as f64 / 1e9;
     let speedup = if ms_fp32 > 0.0 {
@@ -830,6 +1186,8 @@ fn wide_verify_gdn_fp16_parity_and_bench() {
     test_single_and_batch_parity(&stream);
     test_batch_snap_commit_rollback(&stream);
     test_wy16_prefill_parity(&stream);
+    test_wy32_prefill_parity(&stream);
     test_1024_step_drift(&stream);
+    test_tiny_and_mixed_1024_step_stress(&stream);
     bench_bandwidth(&stream);
 }
