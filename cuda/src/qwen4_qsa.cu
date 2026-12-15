@@ -271,6 +271,17 @@ __device__ __forceinline__ void qsa_rope_sincos(
     sincosf((float)ang, &sv, &cv);
 }
 
+struct QsaBatchSlot {
+    uint64_t k_cache;
+    uint64_t v_cache;
+    uint64_t idx_k_raw_cache;
+    uint64_t idx_k_blk_cache;
+    int32_t max_ctx;
+    int32_t _pad;
+    uint64_t k_scl;  // NVFP4 block scales (0 for FP8 slots)
+    uint64_t v_scl;
+};
+
 // Prepare Q + Gate (split [q(256) | gate(256)] per head), RMSNorm Q, apply NEOX partial RoPE (n_rot=64).
 // Grid: (rows * n_head), Block: 256
 __global__ void __launch_bounds__(256) qwen4_qsa_q_prep_kernel(
@@ -347,8 +358,16 @@ __global__ void __launch_bounds__(256) qwen4_qsa_kv_commit_kernel(
     int32_t head_dim,
     int32_t n_rot,
     float rope_theta,
-    float eps
+    float eps,
+    const QsaBatchSlot* __restrict__ slot_dev = nullptr
 ) {
+    if (slot_dev != nullptr) {
+        k_cache = reinterpret_cast<uint8_t*>(slot_dev->k_cache);
+        v_cache = reinterpret_cast<uint8_t*>(slot_dev->v_cache);
+        k_scl = reinterpret_cast<uint8_t*>(slot_dev->k_scl);
+        v_scl = reinterpret_cast<uint8_t*>(slot_dev->v_scl);
+        max_ctx = slot_dev->max_ctx;
+    }
     const int32_t pos_base = (pos_dev != nullptr) ? *pos_dev : pos_start;
     const int rh = blockIdx.x;
     const int r = rh / n_head_kv;
@@ -419,8 +438,14 @@ __global__ void __launch_bounds__(128) qwen4_qsa_indexer_prep_kernel(
     int32_t max_ctx,
     int32_t n_rot,
     float rope_theta,
-    float eps
+    float eps,
+    const QsaBatchSlot* __restrict__ slot_dev = nullptr
 ) {
+    if (slot_dev != nullptr) {
+        idx_k_raw_cache = reinterpret_cast<float*>(slot_dev->idx_k_raw_cache);
+        idx_k_blk_cache = reinterpret_cast<uint8_t*>(slot_dev->idx_k_blk_cache);
+        max_ctx = slot_dev->max_ctx;
+    }
     const int32_t pos_base = (pos_dev != nullptr) ? *pos_dev : pos_start;
     const int d = threadIdx.x;  // 0..127
     const int lane = d & 31;
@@ -517,8 +542,14 @@ __global__ void __launch_bounds__(128) qwen4_qsa_indexer_prep_parallel_kernel(
     int32_t max_ctx,
     int32_t n_rot,
     float rope_theta,
-    float eps
+    float eps,
+    const QsaBatchSlot* __restrict__ slot_dev = nullptr
 ) {
+    if (slot_dev != nullptr) {
+        idx_k_raw_cache = reinterpret_cast<const float*>(slot_dev->idx_k_raw_cache);
+        idx_k_blk_cache = reinterpret_cast<uint8_t*>(slot_dev->idx_k_blk_cache);
+        max_ctx = slot_dev->max_ctx;
+    }
     const int32_t pos_base = (pos_dev != nullptr) ? *pos_dev : pos_start;
     const int d = threadIdx.x;  // 0..127
     const int lane = d & 31;
@@ -601,8 +632,13 @@ __global__ void __launch_bounds__(128) qwen4_qsa_indexer_ring_update_kernel(
     int32_t pos_start,
     const int32_t* __restrict__ pos_dev,
     int32_t rows,
-    int32_t max_ctx
+    int32_t max_ctx,
+    const QsaBatchSlot* __restrict__ slot_dev = nullptr
 ) {
+    if (slot_dev != nullptr) {
+        idx_k_raw_cache = reinterpret_cast<float*>(slot_dev->idx_k_raw_cache);
+        max_ctx = slot_dev->max_ctx;
+    }
     const int32_t pos_base = (pos_dev != nullptr) ? *pos_dev : pos_start;
     const int32_t r0 = max(0, rows - QSA_IDX_RAW_RING);
     const int32_t r = r0 + (int32_t)blockIdx.x;
@@ -2035,17 +2071,6 @@ __global__ void __launch_bounds__(256) qwen4_qsa_decode_splitk_reduce_kernel(
         out[q_base] = y;
     }
 }
-
-struct QsaBatchSlot {
-    uint64_t k_cache;
-    uint64_t v_cache;
-    uint64_t idx_k_raw_cache;
-    uint64_t idx_k_blk_cache;
-    int32_t max_ctx;
-    int32_t _pad;
-    uint64_t k_scl;  // NVFP4 block scales (0 for FP8 slots)
-    uint64_t v_scl;
-};
 
 // Batched multi-slot QSA prep: dim3(n_head + n_head_kv + 5, 1, b_len) -> 1 launch for all B slots!
 template <bool NVFP4>
@@ -3815,8 +3840,17 @@ __global__ void __launch_bounds__(128, 2) qwen4_qsa_prefill_exact_gqa8_bk32_mma_
     int32_t rows,
     int32_t pos_start,
     int32_t n_head,
-    int32_t n_head_kv
+    int32_t n_head_kv,
+    const QsaBatchSlot* __restrict__ slot_dev,
+    const int32_t* __restrict__ pos_dev
 ) {
+    if (slot_dev != nullptr) {
+        k_cache = reinterpret_cast<const uint8_t*>(slot_dev->k_cache);
+        v_cache = reinterpret_cast<const uint8_t*>(slot_dev->v_cache);
+        k_scl = reinterpret_cast<const uint8_t*>(slot_dev->k_scl);
+        v_scl = reinterpret_cast<const uint8_t*>(slot_dev->v_scl);
+    }
+    if (pos_dev != nullptr) pos_start = *pos_dev;
     const int hk = blockIdx.x;
     const int r0 = blockIdx.y * 2;
     if (hk >= n_head_kv || r0 >= rows) return;
@@ -4010,8 +4044,17 @@ __global__ void __launch_bounds__(128, 2) qwen4_qsa_prefill_local_gqa8_bk32_mma_
     int32_t pos_start,
     int32_t n_head,
     int32_t n_head_kv,
-    int32_t budget
+    int32_t budget,
+    const QsaBatchSlot* __restrict__ slot_dev,
+    const int32_t* __restrict__ pos_dev
 ) {
+    if (slot_dev != nullptr) {
+        k_cache = reinterpret_cast<const uint8_t*>(slot_dev->k_cache);
+        v_cache = reinterpret_cast<const uint8_t*>(slot_dev->v_cache);
+        k_scl = reinterpret_cast<const uint8_t*>(slot_dev->k_scl);
+        v_scl = reinterpret_cast<const uint8_t*>(slot_dev->v_scl);
+    }
+    if (pos_dev != nullptr) pos_start = *pos_dev;
     const int hk = blockIdx.x;
     const int r0 = blockIdx.y * 2;
     if (hk >= n_head_kv || r0 >= rows) return;
@@ -4264,8 +4307,18 @@ __global__ void __launch_bounds__(128, 2) qwen4_qsa_prefill_score_hist_mma_kerne
     int32_t wave_rows,
     int32_t pos_start,
     int32_t budget,
-    int32_t max_n_blocks
+    int32_t max_n_blocks,
+    const QsaBatchSlot* __restrict__ slot_dev = nullptr,
+    const int32_t* __restrict__ pos_dev = nullptr
 ) {
+    if (slot_dev != nullptr) {
+        idx_k_blk = reinterpret_cast<const uint8_t*>(slot_dev->idx_k_blk_cache);
+    }
+    if (pos_dev != nullptr) {
+        pos_start = *pos_dev;
+        const int32_t max_seq = pos_start + wave_rows;
+        max_n_blocks = max(0, ((max_seq - (budget / 2)) & ~3) >> 2);
+    }
     const int r_loc0 = blockIdx.x * 16;
     const int r0 = wave_r0 + r_loc0;
     const int n_q = min(16, wave_rows - r_loc0);
@@ -4400,8 +4453,15 @@ __global__ void __launch_bounds__(256) qwen4_qsa_prefill_select_bins_kernel(
     int32_t wave_r0,
     int32_t pos_start,
     int32_t budget,
-    int32_t max_n_blocks
+    int32_t max_n_blocks,
+    const int32_t* __restrict__ pos_dev = nullptr,
+    int32_t dpos_rows = 0
 ) {
+    if (pos_dev != nullptr) {
+        pos_start = *pos_dev;
+        const int32_t max_seq = pos_start + dpos_rows;
+        max_n_blocks = max(0, ((max_seq - (budget / 2)) & ~3) >> 2);
+    }
     const int r_loc = blockIdx.x;
     const int r_abs = wave_r0 + r_loc;
     const int tid = threadIdx.x;
@@ -4418,16 +4478,18 @@ __global__ void __launch_bounds__(256) qwen4_qsa_prefill_select_bins_kernel(
 
     __shared__ int32_t s_h[256];
     __shared__ int32_t s_sub[128];
+    __shared__ int32_t s_sel[512];
+    __shared__ int32_t s_wtie[8];
     __shared__ int32_t s_cut_hi;
     __shared__ int32_t s_above_hi;
     __shared__ uint16_t s_cut_u16;
+    __shared__ int32_t s_above;
     __shared__ int32_t s_tie_budget;
     __shared__ int32_t s_cnt;
-    __shared__ int32_t s_tie_cnt;
 
     s_h[tid] = g_hist[(size_t)r_loc * 256 + tid];
     if (tid < 128) s_sub[tid] = 0;
-    if (tid == 0) { s_cnt = 0; s_tie_cnt = 0; }
+    if (tid == 0) { s_cnt = 0; }
     __syncthreads();
 
     if (tid == 0) {
@@ -4471,27 +4533,67 @@ __global__ void __launch_bounds__(256) qwen4_qsa_prefill_select_bins_kernel(
             acc += s_sub[sub];
         }
         s_cut_u16 = (uint16_t)((cut_hi << 7) | cut_lo);
-        s_tie_budget = max(0, keep_blocks - above);
+        s_above = min(above, keep_blocks);
+        s_tie_budget = max(0, keep_blocks - s_above);
     }
     __syncthreads();
 
     const uint16_t cut_u16 = s_cut_u16;
+    const int above = s_above;
     const int tie_budget = s_tie_budget;
     for (int b = tid; b < nb; b += 256) {
-        const uint16_t hb = my_scores[b];
-        bool take = false;
-        if (hb > cut_u16) {
-            take = true;
-        } else if (hb == cut_u16) {
-            take = (atomicAdd(&s_tie_cnt, 1) < tie_budget);
-        }
-        if (take) {
+        if (my_scores[b] > cut_u16) {
             const int idx = atomicAdd(&s_cnt, 1);
-            if (idx < keep_blocks) dst[idx] = b;
+            if (idx < above) s_sel[idx] = b;
         }
     }
     __syncthreads();
-    if (tid == 0) sel_cnt_out[r_abs] = min(s_cnt, keep_blocks);
+
+    const int base_above = min(s_cnt, above);
+    int tie_taken = 0;
+    if (tie_budget > 0) {
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        int tie_rem = tie_budget;
+        for (int b0 = 0; b0 < nb && tie_rem > 0; b0 += 256) {
+            const int b = b0 + tid;
+            const int eq = (b < nb && my_scores[b] == cut_u16) ? 1 : 0;
+            const uint32_t m = __ballot_sync(0xffffffffu, eq != 0);
+            const int w_cnt = __popc(m);
+            const int l_off = __popc(m & ((1u << lane) - 1u));
+            if (lane == 0) s_wtie[warp] = w_cnt;
+            __syncthreads();
+            int w_off = 0;
+            int tot_eq = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (w < warp) w_off += s_wtie[w];
+                tot_eq += s_wtie[w];
+            }
+            const int take_chunk = min(tot_eq, tie_rem);
+            const int cta_off = w_off + l_off;
+            if (eq && cta_off < take_chunk) {
+                const int idx = base_above + tie_taken + cta_off;
+                if (idx < keep_blocks) s_sel[idx] = b;
+            }
+            tie_taken += take_chunk;
+            tie_rem -= take_chunk;
+            __syncthreads();
+        }
+    }
+
+    // Deterministic ascending sort of selected block IDs -> bit-exact CUDA Graph replay + L2 locality!
+    const int total_sel = min(base_above + tie_taken, keep_blocks);
+    const int sort_n = (keep_blocks <= 256) ? 256 : 512;
+    for (int i = tid; i < sort_n; i += 256) {
+        if (i >= total_sel) s_sel[i] = 0x7fffffff;
+    }
+    __syncthreads();
+    qsa_bitonic_sort_smem(s_sel, sort_n, tid);
+    for (int i = tid; i < total_sel; i += 256) {
+        dst[i] = s_sel[i];
+    }
+    if (tid == 0) sel_cnt_out[r_abs] = total_sel;
 }
 
 // Kernel 2: Blackwell FP16 Tensor Core GQA-8 Sparse Attention (BK=32 = 8 sparse blocks/tile, 128 threads = 4 warps)
@@ -4514,8 +4616,17 @@ __global__ void __launch_bounds__(128, 3) qwen4_qsa_prefill_sparse_merge_kernel(
     int32_t pos_start,
     int32_t n_head,
     int32_t n_head_kv,
-    int32_t budget
+    int32_t budget,
+    const QsaBatchSlot* __restrict__ slot_dev,
+    const int32_t* __restrict__ pos_dev
 ) {
+    if (slot_dev != nullptr) {
+        k_cache = reinterpret_cast<const uint8_t*>(slot_dev->k_cache);
+        v_cache = reinterpret_cast<const uint8_t*>(slot_dev->v_cache);
+        k_scl = reinterpret_cast<const uint8_t*>(slot_dev->k_scl);
+        v_scl = reinterpret_cast<const uint8_t*>(slot_dev->v_scl);
+    }
+    if (pos_dev != nullptr) pos_start = *pos_dev;
     const int r = blockIdx.x / n_head_kv;
     const int hk = blockIdx.x % n_head_kv;
     const int tid = threadIdx.x;    // 0..127
@@ -4720,7 +4831,8 @@ static int32_t launch_qsa_prefill_2stage(
             dim3 grid((unsigned)n_head_kv, (unsigned)((rows + 1) / 2));
             return (int32_t)barbatos_launch_pdl(
                 qwen4_qsa_prefill_exact_gqa8_bk32_mma_kernel<NVFP4>, grid, dim3(128), 0, stream,
-                q, gate, k_cache, v_cache, k_scl, v_scl, out, rows, pos_start, n_head, n_head_kv);
+                q, gate, k_cache, v_cache, k_scl, v_scl, out, rows, pos_start, n_head, n_head_kv,
+                (const QsaBatchSlot*)nullptr, (const int32_t*)nullptr);
         }
         // Fallback for non-GQA-8 shapes: 16-row per-head FP16 MMA
         dim3 grid((unsigned)n_head, (unsigned)((rows + 15) / 16));
@@ -4769,7 +4881,8 @@ static int32_t launch_qsa_prefill_2stage(
         dim3 g_loc((unsigned)n_head_kv, (unsigned)((rows + 1) / 2));
         err = barbatos_launch_pdl(
             qwen4_qsa_prefill_local_gqa8_bk32_mma_kernel<NVFP4>, g_loc, dim3(128), 0, stream,
-            q, k_cache, v_cache, k_scl, v_scl, out, ml_loc, rows, pos_start, n_head, n_head_kv, budget);
+            q, k_cache, v_cache, k_scl, v_scl, out, ml_loc, rows, pos_start, n_head, n_head_kv, budget,
+            (const QsaBatchSlot*)nullptr, (const int32_t*)nullptr);
     } else {
         dim3 g_loc((unsigned)n_head, (unsigned)((rows + 15) / 16));
         qwen4_qsa_prefill_local_mma_kernel<NVFP4><<<g_loc, 128, 0, (cudaStream_t)stream>>>(
@@ -4780,7 +4893,82 @@ static int32_t launch_qsa_prefill_2stage(
     return (int32_t)barbatos_launch_pdl(
         qwen4_qsa_prefill_sparse_merge_kernel<NVFP4>, dim3((unsigned)(rows * n_head_kv)), dim3(128), 0, stream,
         q, gate, k_cache, v_cache, k_scl, v_scl, sel_blocks, sel_cnt, ml_loc, out,
-        pos_start, n_head, n_head_kv, budget);
+        pos_start, n_head, n_head_kv, budget,
+        (const QsaBatchSlot*)nullptr, (const int32_t*)nullptr);
+}
+
+// Position-agnostic, slot-agnostic 2-stage QSA prefill launcher for CUDA-graphed piggyback:
+//   regime == 0: exact causal attention (pos_start + rows <= budget)
+//   regime == 1: single-wave sparse attention (pos_start + rows > budget and 1-wave scratch fits in 12 MiB)
+template <bool NVFP4>
+static int32_t launch_qsa_prefill_slot_dpos_2stage(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const QsaBatchSlot* slot_dev,
+    const int32_t* pos_dev,
+    float* out,
+    void* split_scratch,
+    int32_t rows,
+    int32_t regime,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t budget,
+    void* stream
+) {
+    if (rows <= 8 || rows > 2048 || head_dim != 256 || n_head != 16 || n_head_kv != 2
+        || budget < 8 || (regime != 0 && regime != 1)
+        || !q || !gate || !idx_q || !slot_dev || !pos_dev || !out || !split_scratch) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    if (regime == 0) {
+        dim3 grid((unsigned)n_head_kv, (unsigned)((rows + 1) / 2));
+        return (int32_t)barbatos_launch_pdl(
+            qwen4_qsa_prefill_exact_gqa8_bk32_mma_kernel<NVFP4>, grid, dim3(128), 0, stream,
+            q, gate, (const uint8_t*)nullptr, (const uint8_t*)nullptr,
+            (const uint8_t*)nullptr, (const uint8_t*)nullptr,
+            out, rows, 0, n_head, n_head_kv, slot_dev, pos_dev);
+    }
+    uint8_t* base = static_cast<uint8_t*>(split_scratch);
+    int32_t* sel_blocks = reinterpret_cast<int32_t*>(base);
+    int32_t* sel_cnt = reinterpret_cast<int32_t*>(base + QSA_PREFILL_OFF_SEL_CNT);
+    const size_t off_work = (QSA_PREFILL_OFF_SEL_CNT + 2048u * sizeof(int32_t) + 4095u) & ~size_t(4095u);
+    const size_t hist_bytes = (size_t)rows * 256u * sizeof(int32_t);
+    const size_t hist_aligned = (hist_bytes + 4095u) & ~size_t(4095u);
+    int32_t* g_hist = reinterpret_cast<int32_t*>(base + off_work);
+    uint16_t* score_u16_buf = reinterpret_cast<uint16_t*>(base + off_work + hist_aligned);
+    cudaError_t err = cudaMemsetAsync(g_hist, 0, hist_bytes, (cudaStream_t)stream);
+    if (err != cudaSuccess) return (int32_t)err;
+
+    const int32_t n_qt = (rows + 15) / 16;
+    int32_t split_b = max(1, (192 + n_qt - 1) / n_qt);
+    if (split_b > 16) split_b = 16;
+    dim3 g1((unsigned)n_qt, (unsigned)split_b);
+    qwen4_qsa_prefill_score_hist_mma_kernel<<<g1, 128, 0, (cudaStream_t)stream>>>(
+        idx_q, (const uint8_t*)nullptr, score_u16_buf, g_hist, 0, rows, 0, budget, 0, slot_dev, pos_dev);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return (int32_t)err;
+
+    qwen4_qsa_prefill_select_bins_kernel<<<(unsigned)rows, 256, 0, (cudaStream_t)stream>>>(
+        score_u16_buf, g_hist, sel_blocks, sel_cnt, 0, 0, budget, 0, pos_dev, rows);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return (int32_t)err;
+
+    float* ml_loc = reinterpret_cast<float*>(base + off_work);
+    dim3 g_loc((unsigned)n_head_kv, (unsigned)((rows + 1) / 2));
+    err = barbatos_launch_pdl(
+        qwen4_qsa_prefill_local_gqa8_bk32_mma_kernel<NVFP4>, g_loc, dim3(128), 0, stream,
+        q, (const uint8_t*)nullptr, (const uint8_t*)nullptr,
+        (const uint8_t*)nullptr, (const uint8_t*)nullptr,
+        out, ml_loc, rows, 0, n_head, n_head_kv, budget, slot_dev, pos_dev);
+    if (err != cudaSuccess) return (int32_t)err;
+
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_qsa_prefill_sparse_merge_kernel<NVFP4>, dim3((unsigned)(rows * n_head_kv)), dim3(128), 0, stream,
+        q, gate, (const uint8_t*)nullptr, (const uint8_t*)nullptr,
+        (const uint8_t*)nullptr, (const uint8_t*)nullptr,
+        sel_blocks, sel_cnt, ml_loc, out, 0, n_head, n_head_kv, budget, slot_dev, pos_dev);
 }
 
 template <int SPLIT_K, bool NVFP4>
@@ -5226,7 +5414,8 @@ int32_t barbatos_qwen4_qsa_attn_gate_f32(
             dim3 grid((unsigned)n_head_kv, (unsigned)((rows + 1) / 2));
             return (int32_t)barbatos_launch_pdl(
                 qwen4_qsa_prefill_exact_gqa8_bk32_mma_kernel<false>, grid, dim3(128), 0, stream,
-                q, gate, k_cache, v_cache, nullptr, nullptr, out, rows, pos_start, n_head, n_head_kv);
+                q, gate, k_cache, v_cache, nullptr, nullptr, out, rows, pos_start, n_head, n_head_kv,
+                (const QsaBatchSlot*)nullptr, (const int32_t*)nullptr);
         }
         qwen4_qsa_attn_gate_gqa8_kernel<<<(unsigned)((int64_t)rows * n_head_kv), 256, 0, (cudaStream_t)stream>>>(
             q, gate, k_cache, v_cache, idx_q, idx_k_blk, out,
@@ -6302,6 +6491,136 @@ int32_t barbatos_qwen4_qsa_prep_all_packed_nvfp4_f32(
         q_proj, k_proj, v_proj, q_norm, k_norm, idx_q_in, idx_k_in, idx_q_norm, idx_k_norm,
         q_out, gate_out, idx_q_out, (const QsaBatchSlot*)slots_dev, pos_dev, row_start_len,
         total_rows, n_head, n_head_kv, head_dim, n_rot, rope_theta, eps);
+}
+
+int32_t barbatos_qwen4_qsa_kv_commit_slot_dpos_f32(
+    const float* k_proj,
+    const float* v_proj,
+    const float* k_norm,
+    const void* slot_dev,
+    const int32_t* pos_dev,
+    int32_t rows,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+) {
+    if (rows < 0 || n_head_kv < 0) return (int32_t)cudaErrorInvalidValue;
+    if (rows == 0 || n_head_kv == 0) return 0;
+    if (head_dim != 256 || !k_proj || !v_proj || !k_norm || !slot_dev || !pos_dev) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    qwen4_qsa_kv_commit_kernel<false><<<(unsigned)((int64_t)rows * n_head_kv), 256, 0, (cudaStream_t)stream>>>(
+        k_proj, v_proj, k_norm, nullptr, nullptr, nullptr, nullptr, 0, pos_dev, 0,
+        n_head_kv, head_dim, n_rot, rope_theta, eps, (const QsaBatchSlot*)slot_dev);
+    return (int32_t)cudaGetLastError();
+}
+
+int32_t barbatos_qwen4_qsa_kv_commit_slot_dpos_nvfp4_f32(
+    const float* k_proj,
+    const float* v_proj,
+    const float* k_norm,
+    const void* slot_dev,
+    const int32_t* pos_dev,
+    int32_t rows,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+) {
+    if (rows < 0 || n_head_kv < 0) return (int32_t)cudaErrorInvalidValue;
+    if (rows == 0 || n_head_kv == 0) return 0;
+    if (head_dim != 256 || !k_proj || !v_proj || !k_norm || !slot_dev || !pos_dev) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    qwen4_qsa_kv_commit_kernel<true><<<(unsigned)((int64_t)rows * n_head_kv), 256, 0, (cudaStream_t)stream>>>(
+        k_proj, v_proj, k_norm, nullptr, nullptr, nullptr, nullptr, 0, pos_dev, 0,
+        n_head_kv, head_dim, n_rot, rope_theta, eps, (const QsaBatchSlot*)slot_dev);
+    return (int32_t)cudaGetLastError();
+}
+
+int32_t barbatos_qwen4_qsa_indexer_prep_slot_dpos_f32(
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    float* idx_q_out,
+    const void* slot_dev,
+    const int32_t* pos_dev,
+    int32_t rows,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+) {
+    if (rows < 0) return (int32_t)cudaErrorInvalidValue;
+    if (rows == 0) return 0;
+    if (!idx_q_in || !idx_k_in || !idx_q_norm || !idx_k_norm || !idx_q_out || !slot_dev || !pos_dev) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    const QsaBatchSlot* sd = (const QsaBatchSlot*)slot_dev;
+    if (rows > 4) {
+        const unsigned max_blocks = (unsigned)((rows + 3) / 4 + 1);
+        qwen4_qsa_indexer_prep_parallel_kernel<<<(unsigned)((int64_t)rows * 4 + max_blocks), 128, 0, (cudaStream_t)stream>>>(
+            idx_q_in, idx_k_in, idx_q_norm, idx_k_norm, idx_q_out, nullptr, nullptr,
+            0, pos_dev, rows, 0, n_rot, rope_theta, eps, sd);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return (int32_t)err;
+        const unsigned ring_ctas = (unsigned)min(rows, QSA_IDX_RAW_RING);
+        qwen4_qsa_indexer_ring_update_kernel<<<ring_ctas, 128, 0, (cudaStream_t)stream>>>(
+            idx_k_in, nullptr, 0, pos_dev, rows, 0, sd);
+        return (int32_t)cudaGetLastError();
+    }
+    qwen4_qsa_indexer_prep_kernel<<<(unsigned)((int64_t)rows * 4 + 1), 128, 0, (cudaStream_t)stream>>>(
+        idx_q_in, idx_k_in, idx_q_norm, idx_k_norm, idx_q_out, nullptr, nullptr,
+        0, pos_dev, rows, 0, n_rot, rope_theta, eps, sd);
+    return (int32_t)cudaGetLastError();
+}
+
+int32_t barbatos_qwen4_qsa_attn_gate_prefill_slot_dpos_f32(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const void* slot_dev,
+    const int32_t* pos_dev,
+    float* out,
+    void* split_scratch,
+    int32_t rows,
+    int32_t regime,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t budget,
+    void* stream
+) {
+    return launch_qsa_prefill_slot_dpos_2stage<false>(
+        q, gate, idx_q, (const QsaBatchSlot*)slot_dev, pos_dev, out, split_scratch,
+        rows, regime, n_head, n_head_kv, head_dim, budget, stream);
+}
+
+int32_t barbatos_qwen4_qsa_attn_gate_prefill_slot_dpos_nvfp4_f32(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const void* slot_dev,
+    const int32_t* pos_dev,
+    float* out,
+    void* split_scratch,
+    int32_t rows,
+    int32_t regime,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t budget,
+    void* stream
+) {
+    return launch_qsa_prefill_slot_dpos_2stage<true>(
+        q, gate, idx_q, (const QsaBatchSlot*)slot_dev, pos_dev, out, split_scratch,
+        rows, regime, n_head, n_head_kv, head_dim, budget, stream);
 }
 
 }  // extern "C"

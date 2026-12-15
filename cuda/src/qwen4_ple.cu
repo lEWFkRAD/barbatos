@@ -151,6 +151,7 @@ __global__ void qwen4_ple_dilated_conv_add_kernel(
     const float* __restrict__ gated_normed,    // [rows, C]
     const uint16_t* __restrict__ conv_w_f16,   // [C, 4] F16
     float* __restrict__ hist,                  // [C, 9] (in/out)
+    const uint64_t* __restrict__ hist_ptr_dev, // optional 1-elem device ptr table for slot-agnostic graphs
     int32_t rows,
     int32_t C
 ) {
@@ -163,7 +164,8 @@ __global__ void qwen4_ple_dilated_conv_add_kernel(
     const float w2 = __half2float(hw[2]);
     const float w3 = __half2float(hw[3]);
 
-    float* st = hist + (size_t)c * 9;
+    float* eff_hist = (hist_ptr_dev != nullptr) ? reinterpret_cast<float*>(*hist_ptr_dev) : hist;
+    float* st = eff_hist + (size_t)c * 9;
     float hbuf[9];
 #pragma unroll
     for (int i = 0; i < 9; ++i) hbuf[i] = st[i];
@@ -494,7 +496,26 @@ int32_t barbatos_qwen4_ple_dilated_conv_add_f32(
 ) {
     if (rows <= 0 || C <= 0) return 0;
     return (int32_t)barbatos_launch_pdl(qwen4_ple_dilated_conv_add_kernel, dim3((unsigned)(((int64_t)C + 255) / 256)), dim3(256), 0, stream,
-        h_inout, gated_raw, gated_normed, conv_w_f16, hist, rows, C);
+        h_inout, gated_raw, gated_normed, conv_w_f16, hist, (const uint64_t*)nullptr, rows, C);
+}
+
+int32_t barbatos_qwen4_ple_dilated_conv_add_indirect_f32(
+    float* h_inout,
+    const float* gated_raw,
+    const float* gated_normed,
+    const uint16_t* conv_w_f16,
+    const uint64_t* hist_ptr_dev,
+    int32_t rows,
+    int32_t C,
+    void* stream
+) {
+    if (rows < 0 || C < 0) return (int32_t)cudaErrorInvalidValue;
+    if (rows == 0 || C == 0) return 0;
+    if (!h_inout || !gated_raw || !gated_normed || !conv_w_f16 || !hist_ptr_dev) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    return (int32_t)barbatos_launch_pdl(qwen4_ple_dilated_conv_add_kernel, dim3((unsigned)(((int64_t)C + 255) / 256)), dim3(256), 0, stream,
+        h_inout, gated_raw, gated_normed, conv_w_f16, (float*)nullptr, hist_ptr_dev, rows, C);
 }
 
 int32_t barbatos_qwen4_ple_dilated_conv_add_snap_f32(

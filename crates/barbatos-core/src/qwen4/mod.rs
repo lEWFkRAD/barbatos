@@ -125,6 +125,19 @@ pub fn qwen4_mixed_spec_enabled() -> bool {
     })
 }
 
+/// Runtime toggle for CUDA-Graphed Bucketed Piggyback (`M = P + B ∈ {128, 256}`, Linux CUDA only).
+/// Default `true` on Linux CUDA (`BARBATOS_QWEN4_GRAPH_PIGGYBACK=0` or `false` to disable).
+#[inline]
+pub fn qwen4_graph_piggyback_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(target_os = "linux")
+            && std::env::var("BARBATOS_QWEN4_GRAPH_PIGGYBACK")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true)
+    })
+}
+
 pub(super) fn verify_row_capacity(max_b: usize) -> usize {
     if max_b > QWEN4_BATCH_SPEC_MAX_B_EXTENDED {
         SPEC24_VERIFY_ROWS
@@ -315,13 +328,20 @@ pub struct Qwen4Executor {
     /// Last staged batch pointer-table layout + slot UID sequence (skips redundant H2D copies in steady state).
     last_batch_ptrs_key: BatchPtrsCacheKey,
     /// Cached Blackwell CUDA Graphs for Batched DFlash2 verify (`B*K <= 48, K=2..=4`), slot-UID-agnostic,
-    /// keyed by `(cfg_key, k_steps, b_len)`!
+    /// keyed by `(cfg_key, k_steps, b_len, accept_mode)` where `accept_mode`:
+    /// `0` = verify-only (`!on_device_accept`), `1` = folded exact-match accept + GDN/PLE commits,
+    /// `2` = folded rejection-verify + GDN/PLE commits.
     batch_spec_graphs:
-        std::collections::HashMap<(Qwen4GraphConfigKey, usize, usize), CudaGraphExec>,
+        std::collections::HashMap<(Qwen4GraphConfigKey, usize, usize, u8), CudaGraphExec>,
     /// Cached Blackwell CUDA Graphs for packed nonuniform-lane verify (`BARBATOS_QWEN4_PACKED_VERIFY=1`),
     /// slot-UID-agnostic, keyed by `(cfg_key, b_len, total_rows, total_snaps)`.
     packed_spec_graphs:
         std::collections::HashMap<(Qwen4GraphConfigKey, usize, usize, usize), CudaGraphExec>,
+    /// Cached Blackwell CUDA Graphs for bucketed mixed piggyback (`M = P + B ∈ {128, 256}`),
+    /// 100% slot-UID-agnostic for both prefill and decode slots, keyed by
+    /// `(cfg_key, p_len, b_len, qsa_regime)` (`0` = exact `pos+P<=2048`, `1` = sparse 1-wave).
+    mixed_graphs:
+        std::collections::HashMap<(Qwen4GraphConfigKey, usize, usize, u8), CudaGraphExec>,
     /// Per-slot EMA draft acceptance rate feeding the packed lane selector.
     packed_slot_ema: std::collections::HashMap<u64, f32>,
     /// Executor-level graph capture/replay counters for `batch_graphs` & `batch_spec_graphs`.
@@ -564,6 +584,7 @@ impl Qwen4Executor {
             last_batch_ptrs_key: BatchPtrsCacheKey::None,
             batch_spec_graphs: std::collections::HashMap::new(),
             packed_spec_graphs: std::collections::HashMap::new(),
+            mixed_graphs: std::collections::HashMap::new(),
             packed_slot_ema: std::collections::HashMap::new(),
             batch_graph_captures: 0,
             batch_graph_replays: 0,
@@ -620,6 +641,7 @@ impl Qwen4Executor {
         self.batch_graphs.clear();
         self.batch_spec_graphs.clear();
         self.packed_spec_graphs.clear();
+        self.mixed_graphs.clear();
         Ok(vram)
     }
 
@@ -666,6 +688,7 @@ impl Qwen4Executor {
         self.batch_graphs.clear();
         self.batch_spec_graphs.clear();
         self.packed_spec_graphs.clear();
+        self.mixed_graphs.clear();
         Ok(())
     }
 
