@@ -270,7 +270,23 @@ impl Dsv41DsparkSidecar {
 
 pub const DSPARK_WARMUP_ROUNDS: u64 = 16;
 pub const DSPARK_AUTO_OFF_SESSIONS: usize = 4;
-#[derive(Default, Debug)]
+/// Opt-in Rung-9 DSpark acceptance fixes (default OFF keeps base behavior).
+pub const DSPARK_V2_ENV: &str = "BARBATOS_DSV41_DSPARK_V2";
+/// Parse `BARBATOS_DSV41_DSPARK_V2` (unset/off/0 -> false).
+pub fn dspark_v2_enabled() -> bool {
+    match std::env::var(DSPARK_V2_ENV) {
+        Err(_) => false,
+        Ok(v) => {
+            let t = v.trim();
+            !(t.is_empty()
+                || t == "0"
+                || t.eq_ignore_ascii_case("false")
+                || t.eq_ignore_ascii_case("off")
+                || t.eq_ignore_ascii_case("no"))
+        }
+    }
+}
+#[derive(Default, Debug, Clone)]
 pub struct Dsv41DsparkGate {
     pub auto_off: bool,
     pub auto_off_steps: u64,
@@ -281,10 +297,22 @@ pub struct Dsv41DsparkGate {
     pub drafted_tokens: u64,
     pub accepted_tokens: u64,
     pub mean_accept: f64,
-    guard: bool,
-    off: bool,
+    /// Per-position acceptance tallies for draft positions `0..4`.
+    pub pos_accept: [u64; 5],
+    pub pos_attempt: [u64; 5],
+    /// Rounds observed at each draft cap `k = 1..=5` (index `k - 1`).
+    pub rounds_by_k: [u64; 5],
+    pub last_k: usize,
+    pub last_batch: usize,
+    pub guard: bool,
+    pub off: bool,
     window: Option<usize>,
     pending: Option<(usize, usize)>,
+    /// Rolling rings of the most recent round (committed, accepted) values.
+    pub recent_committed_64: std::collections::VecDeque<f64>,
+    pub recent_accept_64: std::collections::VecDeque<f64>,
+    pub recent_committed_256: std::collections::VecDeque<f64>,
+    pub recent_accept_256: std::collections::VecDeque<f64>,
 }
 impl Dsv41DsparkGate {
     pub fn new() -> Self {
@@ -302,6 +330,47 @@ impl Dsv41DsparkGate {
         self.committed_per_round = 0.;
         self.guard = false;
         self.pending = None;
+        self.last_k = 0;
+        self.last_batch = 0;
+    }
+    /// Zero all phase counters (lifetime totals, per-position, per-k, rings)
+    /// and reset the adaptive gate state. Used by bench harnesses between
+    /// concurrency phases via `POST /v1/dspark/reset`.
+    pub fn reset_phase(&mut self) {
+        self.reset();
+        self.auto_off_steps = 0;
+        self.draft_rounds = 0;
+        self.drafted_tokens = 0;
+        self.accepted_tokens = 0;
+        self.mean_accept = 0.;
+        self.pos_accept = [0; 5];
+        self.pos_attempt = [0; 5];
+        self.rounds_by_k = [0; 5];
+        self.recent_committed_64.clear();
+        self.recent_accept_64.clear();
+        self.recent_committed_256.clear();
+        self.recent_accept_256.clear();
+    }
+    /// Lifetime accepted prefix tokens per draft round (excluding the anchor).
+    pub fn mean_accepted_prefix(&self) -> f64 {
+        if self.draft_rounds == 0 {
+            0.
+        } else {
+            self.accepted_tokens as f64 / self.draft_rounds as f64
+        }
+    }
+    /// Lifetime committed tokens per draft round (anchor + accepted prefix).
+    pub fn mean_committed_tokens(&self) -> f64 {
+        if self.draft_rounds == 0 {
+            0.
+        } else {
+            1. + self.accepted_tokens as f64 / self.draft_rounds as f64
+        }
+    }
+    /// Lifetime accepted prefix tokens per verify window (alias of
+    /// `mean_accepted_prefix`, directly comparable to Basalt tokens/window).
+    pub fn mean_accept_per_window(&self) -> f64 {
+        self.mean_accepted_prefix()
     }
     pub fn set_off(&mut self, off: bool) {
         if self.off != off {
@@ -311,6 +380,39 @@ impl Dsv41DsparkGate {
     }
     /// Call once per step. Each cap includes remaining context and output limits.
     pub fn n_drafts(&mut self, caps: &[usize], resident: bool, decode_only: bool) -> usize {
+        let v2 = dspark_v2_enabled();
+        let env_drafts = std::env::var("BARBATOS_DSV41_DSPARK_DRAFTS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| if v2 { (1..=5).contains(&v) } else { (1..=4).contains(&v) });
+        let unsafe_override = if v2 {
+            std::env::var("BARBATOS_DSV41_DSPARK_UNSAFE")
+                .ok()
+                .map(|v| {
+                    let t = v.trim();
+                    !(t.is_empty()
+                        || t == "0"
+                        || t.eq_ignore_ascii_case("false")
+                        || t.eq_ignore_ascii_case("off")
+                        || t.eq_ignore_ascii_case("no"))
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        self.n_drafts_resolved(caps, resident, decode_only, v2, env_drafts, unsafe_override)
+    }
+
+    /// Pure policy kernel used by `n_drafts` and unit tests (no env reads).
+    pub fn n_drafts_resolved(
+        &mut self,
+        caps: &[usize],
+        resident: bool,
+        decode_only: bool,
+        v2: bool,
+        env_drafts: Option<usize>,
+        unsafe_override: bool,
+    ) -> usize {
         self.pending = None;
         let b = caps.len();
         if b >= DSPARK_AUTO_OFF_SESSIONS {
@@ -329,38 +431,47 @@ impl Dsv41DsparkGate {
         let warm = self.measured_rounds < DSPARK_WARMUP_ROUNDS;
         let a = self.rolling_accept0;
         let limit = self.window.map(|w| w - 1).unwrap_or(5);
-        let env_k: Option<usize> = std::env::var("BARBATOS_DSV41_DSPARK_DRAFTS")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&v| (1..=4).contains(&v));
-        let k = if let Some(forced) = env_k {
-            forced
-        } else {
-            match b {
-                3 => usize::from(!warm && !self.guard && a >= 0.70),
-                2 if self.guard => 0,
-                _ if warm || self.guard => 1,
-                2 => {
-                    if a >= 0.90 && self.committed_per_round >= 2.5 {
-                        3
-                    } else {
-                        2
-                    }
-                }
-                _ => {
-                    if let Some(_) = self.window {
-                        limit
-                    } else if a >= 0.95 && self.committed_per_round >= 2.9 {
-                        5
-                    } else if a >= 0.90 && self.committed_per_round >= 2.7 {
-                        4
-                    } else if a >= 0.80 && self.committed_per_round >= 2.5 {
-                        3
-                    } else {
-                        2
-                    }
+        let env_drafts = env_drafts.filter(|&v| if v2 { (1..=5).contains(&v) } else { (1..=4).contains(&v) });
+        let k_auto = match b {
+            3 => usize::from(!warm && !self.guard && a >= 0.70),
+            2 if self.guard => 0,
+            _ if warm || self.guard => 1,
+            2 => {
+                if a >= 0.90 && self.committed_per_round >= 2.5 {
+                    3
+                } else {
+                    2
                 }
             }
+            _ => {
+                if let Some(_) = self.window {
+                    limit
+                } else if a >= 0.95 && self.committed_per_round >= 2.9 {
+                    5
+                } else if a >= 0.90 && self.committed_per_round >= 2.7 {
+                    4
+                } else if a >= 0.80 && self.committed_per_round >= 2.5 {
+                    3
+                } else {
+                    2
+                }
+            }
+        };
+        let k = if let Some(forced) = env_drafts {
+            if v2 {
+                // V2: the override is a debug cap, not a bypass of warmup,
+                // guard, B=2/B=3 safety or the adaptive selection. Raw override
+                // (including k=5 during warmup) needs explicit UNSAFE=1.
+                if unsafe_override {
+                    forced
+                } else {
+                    forced.min(k_auto.max(1))
+                }
+            } else {
+                forced
+            }
+        } else {
+            k_auto
         }
         .min(limit)
         .min(8 / b - 1)
@@ -383,6 +494,33 @@ impl Dsv41DsparkGate {
         self.drafted_tokens += (b * k) as u64;
         self.accepted_tokens += sum as u64;
         self.mean_accept = self.accepted_tokens as f64 / self.drafted_tokens as f64;
+        self.last_k = k;
+        self.last_batch = b;
+        if k >= 1 && k <= 5 {
+            self.rounds_by_k[k - 1] += 1;
+        }
+        for (i, slot) in self.pos_attempt.iter_mut().enumerate() {
+            if i < k {
+                *slot += b as u64;
+            }
+        }
+        for &n in accepted {
+            for i in 0..n.min(5) {
+                self.pos_accept[i] += 1;
+            }
+        }
+        let committed = 1. + sum as f64 / b as f64;
+        let accept = sum as f64 / b as f64;
+        let push_ring = |c: &mut std::collections::VecDeque<f64>, a: &mut std::collections::VecDeque<f64>, cap: usize| {
+            if c.len() == cap {
+                c.pop_front();
+                a.pop_front();
+            }
+            c.push_back(committed);
+            a.push_back(accept);
+        };
+        push_ring(&mut self.recent_committed_64, &mut self.recent_accept_64, 64);
+        push_ring(&mut self.recent_committed_256, &mut self.recent_accept_256, 256);
         let ema = |old: f64, x: f64| {
             if self.measured_rounds == 1 {
                 x
@@ -394,7 +532,7 @@ impl Dsv41DsparkGate {
             self.rolling_accept0,
             accepted.iter().filter(|&&n| n > 0).count() as f64 / b as f64,
         );
-        self.committed_per_round = ema(self.committed_per_round, 1. + sum as f64 / b as f64);
+        self.committed_per_round = ema(self.committed_per_round, committed);
         if self.measured_rounds >= 64 && self.measured_rounds % 32 == 0 {
             self.guard = self.rolling_accept0 < 0.55 || self.committed_per_round < 1.25;
         }
@@ -495,6 +633,13 @@ pub const DSPARK_FEATURE_DIM: usize = DSPARK_N_EMBD * DSPARK_STAGES;
 pub const DSPARK_MASK_TOKEN_ID: i32 = 128_799;
 /// Per-slot draft windows allocated on the GPU (B <= 3 drafting, plus slack).
 pub const DSPARK_MAX_SLOTS: usize = 4;
+/// DSpark hidden-state tap buffer stride per row: three target layers.
+pub const DSPARK_TAP_STRIDE: usize = DSPARK_STAGES;
+/// Row-major f32 offset into the `[rows][3][n_embd]` DSpark tap buffer.
+#[inline]
+pub fn dspark_tap_offset_floats(row: usize, slot: usize, n_embd: usize) -> usize {
+    (row * DSPARK_TAP_STRIDE + slot) * n_embd
+}
 /// Resident DRAM/VRAM budget reserved for `IQ1_M + DSpark-32` fit planning.
 pub const DSPARK_RESERVE_BYTES: u64 = 2_791_317_504; // 2.60 GiB
 const DSPARK_ROPE_STEPS: usize = DSPARK_ROPE_DIM / 2;
@@ -1922,6 +2067,83 @@ mod tests {
         g.rolling_accept0 = 0.70;
         assert_eq!(g.n_drafts(&[5; 3], true, true), 1);
     }
+    #[test]
+    fn telemetry_per_position_per_k_and_phase_reset() {
+        let mut g = Dsv41DsparkGate::default();
+        // One B=1 k=4 round accepted=2, one B=2 k=3 round accepted=[3,0].
+        assert_eq!(g.n_drafts_resolved(&[5], true, true, true, Some(4), true), 4);
+        g.record(&[2]).unwrap();
+        assert_eq!(g.n_drafts_resolved(&[5; 2], true, true, true, Some(3), true), 3);
+        g.record(&[3, 0]).unwrap();
+        assert_eq!(g.draft_rounds, 2);
+        assert_eq!(g.drafted_tokens, 4 + 6);
+        assert_eq!(g.accepted_tokens, 5);
+        assert_eq!(g.pos_attempt, [1 + 2, 1 + 2, 1 + 2, 1, 0]);
+        assert_eq!(g.pos_accept, [2, 2, 1, 0, 0]);
+        assert_eq!(g.rounds_by_k, [0, 0, 1, 1, 0]);
+        assert_eq!(g.last_k, 3);
+        assert_eq!(g.last_batch, 2);
+        assert_eq!(g.mean_accepted_prefix(), 2.5);
+        assert_eq!(g.mean_committed_tokens(), 3.5);
+        assert_eq!(g.mean_accept_per_window(), 2.5);
+        assert!((g.mean_accept - 5.0 / 10.0).abs() < 1e-12);
+        assert_eq!(g.recent_committed_64.len(), 2);
+        assert_eq!(g.recent_committed_64[0], 3.0);
+        assert_eq!(g.recent_accept_64[0], 2.0);
+        // Phase reset zeroes counters but keeps config fields.
+        g.reset_phase();
+        assert_eq!((g.draft_rounds, g.drafted_tokens, g.accepted_tokens), (0, 0, 0));
+        assert_eq!(g.pos_accept, [0; 5]);
+        assert_eq!(g.pos_attempt, [0; 5]);
+        assert_eq!(g.rounds_by_k, [0; 5]);
+        assert!(g.recent_committed_64.is_empty());
+        assert_eq!(g.mean_accept, 0.0);
+    }
+
+    #[test]
+    fn v2_env_override_is_a_cap_and_unlocks_five() {
+        // V2 off: raw override still bypasses warmup (base behavior).
+        let mut base = Dsv41DsparkGate::default();
+        assert_eq!(base.n_drafts_resolved(&[5], true, true, false, Some(4), false), 4);
+        // V2 on: warmup clamps DRAFTS=4 down to k=1.
+        let mut g = Dsv41DsparkGate::default();
+        assert_eq!(g.n_drafts_resolved(&[5; 2], true, true, true, Some(4), false), 1);
+        // Raw override requires UNSAFE=1.
+        assert_eq!(g.n_drafts_resolved(&[5], true, true, true, Some(4), false), 1);
+        assert_eq!(g.n_drafts_resolved(&[5], true, true, true, Some(4), true), 4);
+        // Filter accepts 5 under V2; 5/6 are rejected under base and 6 under V2.
+        let mut hi = Dsv41DsparkGate::default();
+        hi.measured_rounds = 100;
+        hi.rolling_accept0 = 0.99;
+        hi.committed_per_round = 3.0;
+        assert_eq!(hi.n_drafts_resolved(&[5], true, true, true, Some(5), false), 5);
+        // Out-of-range 6 is ignored -> adaptive k=5 at high state.
+        assert_eq!(hi.n_drafts_resolved(&[5], true, true, true, Some(6), false), 5);
+        // During warmup, accepted 5 with UNSAFE=1 gives 5; base ignores 5.
+        let mut warm_v2 = Dsv41DsparkGate::default();
+        assert_eq!(warm_v2.n_drafts_resolved(&[5], true, true, true, Some(5), true), 5);
+        let mut warm_base = Dsv41DsparkGate::default();
+        assert_eq!(warm_base.n_drafts_resolved(&[5], true, true, false, Some(5), true), 1);
+        // B>=4 auto-off survives override even under V2.
+        let mut af = Dsv41DsparkGate::default();
+        assert_eq!(af.n_drafts_resolved(&[5; 4], true, true, true, Some(5), true), 0);
+        assert!(af.auto_off);
+    }
+
+    #[test]
+    fn tap_offset_stride_math() {
+        assert_eq!(DSPARK_TAP_STRIDE, 3);
+        for &n in &[5120usize] {
+            for &rows in &[1usize, 5, 8] {
+                for &slot in &[0usize, 1, 2] {
+                    let off = dspark_tap_offset_floats(rows - 1, slot, n);
+                    assert_eq!(off, ((rows - 1) * 3 + slot) * n);
+                    assert!(off + n <= rows * 3 * n);
+                }
+            }
+        }
+    }
+
     #[test]
     fn disabled() {
         let mut g = Dsv41DsparkGate::default();

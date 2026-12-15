@@ -63,6 +63,13 @@ pub struct Dsv41GraphKey {
     /// True when any row's absolute position is at or beyond the compressed
     /// context threshold (`max_pos >= 128`).
     pub has_compressed_ctx: bool,
+    /// True when the DSpark hidden-state tap is active for this batch. Tap-on
+    /// and tap-off executions have distinct captured kernels and must never
+    /// share a graph entry.
+    pub dspark_tap: bool,
+    /// Tokens per Engram session step (`1` for plain decode, `k + 1` for a
+    /// homogeneous DSpark verify batch).
+    pub tokens_per_step: usize,
 }
 
 impl Dsv41GraphKey {
@@ -71,6 +78,8 @@ impl Dsv41GraphKey {
         Self {
             rows,
             has_compressed_ctx: max_pos >= DSV41_COMPRESSED_CTX_THRESHOLD,
+            dspark_tap: false,
+            tokens_per_step: 1,
         }
     }
 }
@@ -84,6 +93,20 @@ pub fn graph_key_for_batch(
     n_layers: usize,
     max_layer: usize,
 ) -> Option<Dsv41GraphKey> {
+    graph_key_for_batch_opts(batch, n_layers, max_layer, false, false)
+}
+
+/// Extended key builder used by the forward path: `dspark_tap` namespaces the
+/// captured graph by tap mode, and `allow_spec_verify` admits homogeneous
+/// multi-token verify batches (DSpark `Rung-9 V2`, all rows sampled, same
+/// token count per session step).
+pub fn graph_key_for_batch_opts(
+    batch: &ForwardBatch<'_>,
+    n_layers: usize,
+    max_layer: usize,
+    dspark_tap: bool,
+    allow_spec_verify: bool,
+) -> Option<Dsv41GraphKey> {
     let rows = batch.tokens.len();
     if rows == 0 || rows > DSV41_GRAPH_MAX_ROWS {
         return None;
@@ -94,13 +117,6 @@ pub fn graph_key_for_batch(
     if max_layer != n_layers || n_layers == 0 {
         return None;
     }
-    // Pure decode: one single-token session step per row.
-    if batch.engram_steps.len() != rows {
-        return None;
-    }
-    if !batch.engram_steps.iter().all(|s| s.tokens.len() == 1) {
-        return None;
-    }
     // All rows must be sampled in flat order so the captured LM-head tail is
     // shape-exact and needs no host-side gather.
     if let Some(sr) = batch.sample_rows {
@@ -108,8 +124,29 @@ pub fn graph_key_for_batch(
             return None;
         }
     }
+    let zero_tokens = batch.engram_steps.iter().any(|s| s.tokens.is_empty());
+    if zero_tokens || batch.engram_steps.is_empty() {
+        return None;
+    }
+    let tokens_per_step = batch.engram_steps[0].tokens.len();
+    let pure_decode = batch.engram_steps.len() == rows && tokens_per_step == 1;
+    let spec_verify = allow_spec_verify
+        && tokens_per_step > 1
+        && batch.engram_steps.len() * tokens_per_step == rows
+        && batch.engram_steps.iter().all(|s| s.tokens.len() == tokens_per_step)
+        && batch
+            .sample_rows
+            .map_or(false, |sr| sr.len() == rows && sr.iter().enumerate().all(|(k, &r)| k == r));
+    if !pure_decode && !spec_verify {
+        return None;
+    }
     let max_pos = batch.positions.iter().copied().max().unwrap_or(-1);
-    Some(Dsv41GraphKey::new(rows, max_pos))
+    Some(Dsv41GraphKey {
+        rows,
+        has_compressed_ctx: max_pos >= DSV41_COMPRESSED_CTX_THRESHOLD,
+        dspark_tap,
+        tokens_per_step,
+    })
 }
 
 /// Per-layer captured graph set for staged (Copy-Engine MoE) decode.
@@ -442,11 +479,63 @@ mod tests {
     }
 
     #[test]
+    fn graph_key_namespaces_tap_and_verify_shape() {
+        let (slot_ids, positions, tokens, steps) = make_decode_rows(4, 12);
+        let sample: Vec<usize> = (0..4).collect();
+        let b = decode_batch(&slot_ids, &positions, &tokens, &steps, Some(&sample));
+        let tap_off = graph_key_for_batch_opts(&b, 40, 40, false, true).unwrap();
+        let tap_on = graph_key_for_batch_opts(&b, 40, 40, true, true).unwrap();
+        assert_eq!(tap_off.rows, tap_on.rows);
+        assert!(!tap_off.dspark_tap && tap_on.dspark_tap);
+        assert_ne!(tap_off, tap_on);
+
+        // DSpark verify batch: B=1, k=3 -> 4 rows in one 4-token session step.
+        let step = SessionStep {
+            session_id: 0,
+            tokens: vec![1, 2, 3, 4],
+            pos0: 10,
+            prev: None,
+        };
+        let srow = [0i32, 0, 0, 0];
+        let sslot = [0i32, 0, 0, 0];
+        let _ = sslot;
+        let ppos = [10i32, 11, 12, 13];
+        let ptok = [1i32, 2, 3, 4];
+        let sample4 = [0usize, 1, 2, 3];
+        let strobe = [step];
+        let verify = decode_batch(&srow, &ppos, &ptok, &strobe, Some(&sample4));
+        // Rejected when verify shape is not allowed (base behavior).
+        assert_eq!(graph_key_for_batch(&verify, 40, 40), None);
+        let key = graph_key_for_batch_opts(&verify, 40, 40, true, true)
+            .expect("verify batch eligible under V2");
+        assert_eq!(key.rows, 4);
+        assert_eq!(key.tokens_per_step, 4);
+        assert!(key.dspark_tap);
+        // B=2, k=1 -> same 4 rows but two 2-token steps: distinct key.
+        let steps2 = vec![
+            SessionStep { session_id: 0, tokens: vec![1, 2], pos0: 10, prev: None },
+            SessionStep { session_id: 1, tokens: vec![3, 4], pos0: 20, prev: None },
+        ];
+        let b2 = decode_batch(
+            &[0i32, 0, 1, 1],
+            &[10i32, 11, 20, 21],
+            &[1i32, 2, 3, 4],
+            &steps2,
+            Some(&[0usize, 1, 2, 3]),
+        );
+        let key2 = graph_key_for_batch_opts(&b2, 40, 40, true, true).unwrap();
+        assert_eq!(key2.tokens_per_step, 2);
+        assert_ne!(key, key2);
+    }
+
+    #[test]
     fn lru_cache_evicts_least_recently_used_and_is_bounded() {
         let mut cache: Dsv41GraphCache<u32> = Dsv41GraphCache::new(2);
         let k = |rows: usize, far: bool| Dsv41GraphKey {
             rows,
             has_compressed_ctx: far,
+            dspark_tap: false,
+            tokens_per_step: 1,
         };
         let k1 = k(1, false);
         let k2 = k(2, false);

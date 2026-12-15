@@ -602,9 +602,42 @@ static inline float nvfp4_e2m1_host(uint8_t c) {
     return (c & 8u) ? -v : v;
 }
 
+// Fused hidden-state tap: mean of the four mHC residual streams written
+// straight into the drafter feature buffer at `target_slot`.
+__global__ void k_tap_hc_mean(const float* __restrict__ x, int rows, int n_embd,
+                              float* __restrict__ out, int out_stride, int target_slot) {
+    const size_t total = (size_t) rows * (size_t) n_embd;
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const size_t r = i / (size_t) n_embd;
+    const int c = (int) (i - r * (size_t) n_embd);
+    const float* p = x + r * 4 * (size_t) n_embd + (size_t) c;
+    const float v = (p[0] + p[n_embd] + p[2 * n_embd] + p[3 * n_embd]) * 0.25f;
+    out[r * (size_t) out_stride + (size_t) target_slot * n_embd + (size_t) c] = v;
+}
+
 }  // namespace
 
 extern "C" {
+
+int32_t barbatos_dspark_tap_hc_mean_f32(
+    const float* x_4streams,
+    int32_t rows,
+    int32_t n_embd,
+    float* out_tap,
+    int32_t out_stride_floats,
+    int32_t target_slot,
+    void* stream) {
+    if (!x_4streams || !out_tap) return DSPARK_ERR_ARG;
+    if (rows <= 0 || n_embd <= 0) return DSPARK_ERR_ARG;
+    if (target_slot < 0 || target_slot >= 3) return DSPARK_ERR_ARG;
+    if (out_stride_floats < 3 * n_embd) return DSPARK_ERR_ARG;
+    const size_t total = (size_t) rows * (size_t) n_embd;
+    const unsigned blocks = (unsigned) ((total + 255) / 256);
+    k_tap_hc_mean<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+        x_4streams, rows, n_embd, out_tap, out_stride_floats, target_slot);
+    return (int32_t) cudaGetLastError();
+}
 
 int32_t dspark_moe_gate_up_nvfp4_f32(
     const void* gate_w,

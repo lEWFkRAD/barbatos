@@ -236,6 +236,21 @@ int32_t dspark_moe_combine_f32(
     void* stream
 );
 
+// ---- Fused DSpark hidden-state tap (Basalt k_hc_mean) -----------------------------------------
+// x is [rows][4][n_embd] f32 (four mHC residual streams per row). For each
+// row r and column i, writes out[r*out_stride + target_slot*n_embd + i] =
+// (x[r][0][i] + x[r][1][i] + x[r][2][i] + x[r][3][i]) * 0.25f. One kernel per
+// target layer replaces the temporary collapse plus per-row D2D copy loop.
+int32_t barbatos_dspark_tap_hc_mean_f32(
+    const float* x_4streams,
+    int32_t rows,
+    int32_t n_embd,
+    float* out_tap,
+    int32_t out_stride_floats,
+    int32_t target_slot,
+    void* stream
+);
+
 // ---- Host reference decode (parity tests; no GPU required) -------------------------------------
 
 // Decodes a packed NVFP4 matrix [rows][cols/64][36] with its global scale into

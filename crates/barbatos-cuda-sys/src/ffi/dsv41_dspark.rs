@@ -145,6 +145,17 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    // ---- 6. Fused hidden-state tap (Basalt k_hc_mean) ----
+    pub fn barbatos_dspark_tap_hc_mean_f32(
+        x_4streams: *const f32,
+        rows: i32,
+        n_embd: i32,
+        out_tap: *mut f32,
+        out_stride_floats: i32,
+        target_slot: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     // ---- Host reference decode (parity tests; no GPU required) ----
     pub fn dspark_nvfp4_decode_matrix_f32(
         packed: *const c_void,

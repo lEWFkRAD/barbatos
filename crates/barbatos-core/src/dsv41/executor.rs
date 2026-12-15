@@ -34,7 +34,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Result};
 use barbatos_cuda_sys::{ffi, CudaStream, DeviceBuf};
 
-use super::dspark::{Dsv41DsparkGate, Dsv41SpecVerifyPlan};
+use super::dspark::{dspark_v2_enabled, Dsv41DsparkGate, Dsv41SpecVerifyPlan};
 use super::engram::{PrefetchStatsSnapshot, SessionStep, SlotEngramSnapshot, SlotEngramState};
 use super::forward::{forward_batch, forward_batch_with_graph_cache, ForwardBatch, PrefillPromptSkipPolicy};
 use super::graphs::{Dsv41GraphCache, Dsv41GraphEntry};
@@ -784,6 +784,93 @@ pub struct Dsv41Executor {
     /// Snapshot journal for `#30944`-safe speculative rollback (rejected KV rows
     /// and compressor partial state).
     dspark_kv_journal: DeviceBuf,
+    /// Per-slot flag: the drafter window must be reset before the next draft
+    /// (set after any gated-off / auto-off pure-decode interval, Rung-9 V2).
+    dspark_needs_reset: Vec<bool>,
+    /// Count of drafter window resets performed after gated-off intervals.
+    dspark_window_reset_count: u64,
+    /// Count of prefill chunks that injected features into the drafter ring.
+    dspark_prefill_inject_chunks: u64,
+}
+
+/// Full DSpark telemetry snapshot (server exports these with `dspark_*` keys).
+#[derive(Clone, Debug, Default)]
+pub struct Dsv41DsparkTelemetry {
+    pub loaded: bool,
+    pub v2: bool,
+    pub mode: String,
+    pub gate_enabled: bool,
+    pub draft_rounds: u64,
+    pub drafted_tokens: u64,
+    pub accepted_prefix_tokens: u64,
+    pub mean_accept: f64,
+    pub mean_accepted_prefix: f64,
+    pub mean_committed_tokens: f64,
+    pub mean_accept_per_window: f64,
+    pub pos_accept: [u64; 5],
+    pub pos_attempt: [u64; 5],
+    pub rounds_by_k: [u64; 5],
+    pub rolling_accept0: f64,
+    pub committed_per_round: f64,
+    pub guard: bool,
+    pub last_k: usize,
+    pub last_batch: usize,
+    pub auto_off: bool,
+    pub auto_off_steps: u64,
+    pub window_reset_count: u64,
+    pub prefill_inject_chunks: u64,
+    pub recent_committed_64: Vec<f64>,
+    pub recent_accept_64: Vec<f64>,
+    pub recent_committed_256: Vec<f64>,
+    pub recent_accept_256: Vec<f64>,
+}
+
+/// One prefill -> drafter-ring feature injection span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DSparkPrefillInject {
+    pub slot_id: usize,
+    pub pos0: i64,
+    pub row_offset: usize,
+    pub rows: usize,
+}
+
+/// Compute the prefill feature injection span for one segment.
+/// Base injects the whole final-prefill segment only; `v2` injects the
+/// trailing `min(row_count, 128)` rows of every prefill segment so chunks
+/// connect into a contiguous 128-token drafter window.
+pub fn dspark_prefill_inject_range(
+    seg: &Dsv41SlotSegment,
+    v2: bool,
+) -> Option<DSparkPrefillInject> {
+    if !seg.is_prefill || seg.row_count == 0 {
+        return None;
+    }
+    if !v2 && seg.next_pos < seg.prompt_len {
+        return None;
+    }
+    let (skip, rows) = if v2 {
+        let n = seg.row_count.min(128);
+        (seg.row_count - n, n)
+    } else {
+        (0, seg.row_count)
+    };
+    Some(DSparkPrefillInject {
+        slot_id: seg.slot_id,
+        pos0: seg.pos0 as i64 + skip as i64,
+        row_offset: seg.row_start + skip,
+        rows,
+    })
+}
+
+/// Whether this pure-decode step marks active slots for a drafter window
+/// reset (gated-off / auto-off / guard-off interval, V2 only).
+pub fn dspark_should_mark_reset(
+    v2: bool,
+    dspark_loaded: bool,
+    pure_decode: bool,
+    k_gate: usize,
+) -> bool {
+    v2 && dspark_loaded && pure_decode && k_gate == 0
 }
 
 /// One lane drafted for speculative verification.
@@ -881,6 +968,9 @@ impl Dsv41Executor {
             graphs: Dsv41GraphCache::with_default_capacity(),
             dspark_gate: Dsv41DsparkGate::new(),
             dspark_kv_journal: DeviceBuf::alloc(2 * 1024 * 1024)?,
+            dspark_needs_reset: vec![false; max_slots],
+            dspark_window_reset_count: 0,
+            dspark_prefill_inject_chunks: 0,
         })
     }
 
@@ -903,6 +993,59 @@ impl Dsv41Executor {
             self.dspark_gate.mean_accept,
             self.dspark_gate.auto_off_steps,
         )
+    }
+
+    /// Full DSpark telemetry snapshot including per-position/per-k tallies.
+    pub fn dspark_telemetry_full(&self) -> Dsv41DsparkTelemetry {
+        let loaded = self.weights.dspark.is_some();
+        let g = &self.dspark_gate;
+        let mode = if !loaded || g.off {
+            "off"
+        } else if g.auto_off {
+            "auto_off"
+        } else if g.guard {
+            "guard"
+        } else if g.measured_rounds < super::dspark::DSPARK_WARMUP_ROUNDS {
+            "warmup"
+        } else {
+            "active"
+        };
+        Dsv41DsparkTelemetry {
+            loaded,
+            v2: dspark_v2_enabled(),
+            mode: mode.to_string(),
+            gate_enabled: loaded && !g.off,
+            draft_rounds: g.draft_rounds,
+            drafted_tokens: g.drafted_tokens,
+            accepted_prefix_tokens: g.accepted_tokens,
+            mean_accept: g.mean_accept,
+            mean_accepted_prefix: g.mean_accepted_prefix(),
+            mean_committed_tokens: g.mean_committed_tokens(),
+            mean_accept_per_window: g.mean_accept_per_window(),
+            pos_accept: g.pos_accept,
+            pos_attempt: g.pos_attempt,
+            rounds_by_k: g.rounds_by_k,
+            rolling_accept0: g.rolling_accept0,
+            committed_per_round: g.committed_per_round,
+            guard: g.guard,
+            last_k: g.last_k,
+            last_batch: g.last_batch,
+            auto_off: g.auto_off,
+            auto_off_steps: g.auto_off_steps,
+            window_reset_count: self.dspark_window_reset_count,
+            prefill_inject_chunks: self.dspark_prefill_inject_chunks,
+            recent_committed_64: g.recent_committed_64.iter().copied().collect(),
+            recent_accept_64: g.recent_accept_64.iter().copied().collect(),
+            recent_committed_256: g.recent_committed_256.iter().copied().collect(),
+            recent_accept_256: g.recent_accept_256.iter().copied().collect(),
+        }
+    }
+
+    /// Zero phase counters between benchmark rows (`POST /v1/dspark/reset`).
+    pub fn dspark_reset_phase(&mut self) {
+        self.dspark_gate.reset_phase();
+        self.dspark_window_reset_count = 0;
+        self.dspark_prefill_inject_chunks = 0;
     }
 
     pub fn pool_stats(&self) -> PoolStats {
@@ -1069,11 +1212,18 @@ impl Dsv41Executor {
                     if let Some(d) = self.weights.dspark.as_mut() {
                         d.reset_slot(s);
                     }
+                    if let Some(flag) = self.dspark_needs_reset.get_mut(s) {
+                        *flag = false;
+                    }
                 }
             }
         }
         let pure_decode = !plan.segments.is_empty()
             && plan.segments.iter().all(|s| !s.is_prefill);
+        let any_prefill = plan
+            .segments
+            .iter()
+            .any(|s| s.is_prefill && s.row_count > 0);
         let any_final_prefill = plan
             .segments
             .iter()
@@ -1096,6 +1246,19 @@ impl Dsv41Executor {
                     true,
                     all_greedy && plan.segments.len() <= 3,
                 );
+                if dspark_should_mark_reset(dspark_v2_enabled(), dspark_loaded, pure_decode, k_gate) {
+                    // Gated-off / auto-off / guard-off pure-decode interval:
+                    // mark active slots so the next draft starts with a clean
+                    // drafter window instead of a position gap.
+                    let maxs = self.weights.kv_pool.max_slots;
+                    for s in 0..maxs {
+                        if self.pool.slot(s).map_or(false, |x| x.is_active()) {
+                            if let Some(flag) = self.dspark_needs_reset.get_mut(s) {
+                                *flag = true;
+                            }
+                        }
+                    }
+                }
                 if k_gate > 0 {
                     let mut new_rows = Vec::new();
                     let mut new_segments = Vec::new();
@@ -1111,8 +1274,16 @@ impl Dsv41Executor {
                         } else {
                             0
                         };
+                        let needs_reset = self
+                            .dspark_needs_reset
+                            .get(seg.slot_id)
+                            .copied()
+                            .unwrap_or(false);
                         let drafts = {
                             let d = self.weights.dspark.as_mut().unwrap();
+                            if needs_reset {
+                                d.reset_slot(seg.slot_id);
+                            }
                             d.draft_block(
                                 seg.slot_id,
                                 anchor_pos,
@@ -1122,6 +1293,12 @@ impl Dsv41Executor {
                                 &self.stream_a,
                             )?
                         };
+                        if needs_reset {
+                            if let Some(flag) = self.dspark_needs_reset.get_mut(seg.slot_id) {
+                                *flag = false;
+                            }
+                            self.dspark_window_reset_count += 1;
+                        }
                         let k = drafts.len();
                         if k == 0 {
                             bail!("DSpark: draft_block returned no drafts");
@@ -1182,8 +1359,15 @@ impl Dsv41Executor {
                 let _ = self.dspark_gate.n_drafts(&[], true, false);
             }
         }
-        self.scratch.dspark_tap_active = dspark_loaded && (pure_decode || any_final_prefill);
         let spec_mode = !draft_lanes.is_empty();
+        self.scratch.dspark_tap_active = if dspark_v2_enabled() {
+            // Rung-9 V2: only tap when a verify consumer or prefill window
+            // injection needs it. Auto-off/guard-off decode steps stay
+            // tap-off so CUDA graphs replay and no wasted tap copies run.
+            dspark_loaded && (spec_mode || any_prefill)
+        } else {
+            dspark_loaded && (pure_decode || any_final_prefill)
+        };
         let rows = plan.rows.len();
         let n_seg = plan.segments.len();
         let (sample_rows, seg_sample_idx) = if spec_mode {
@@ -1404,23 +1588,28 @@ impl Dsv41Executor {
                 .map_err(|e| anyhow::anyhow!(e))?;
             spec_accepted = accepted_counts;
             spec_emitted = Some(emitted_all);
-        } else if dspark_loaded && any_final_prefill {
-            // Commit the final prefill chunk's target-layer features so the
-            // first decode draft has a populated window.
+        } else if dspark_loaded && (if dspark_v2_enabled() { any_prefill } else { any_final_prefill }) {
+            // Commit prefill target-layer features so the first decode draft
+            // has a populated window. Base injects only the final prefill
+            // chunk; Rung-9 V2 injects the trailing <=128 rows of every
+            // prefill segment to keep chunk boundaries contiguous.
             let tap_ptr = self.scratch.dspark_tap_buf.as_ptr() as *const f32;
+            let v2_prefill = dspark_v2_enabled();
             for seg in &plan.segments {
-                if seg.is_prefill && seg.next_pos >= seg.prompt_len && seg.row_count > 0 {
-                    if let Some(d) = self.weights.dspark.as_mut() {
-                        d.inject_hidden_rows(
-                            seg.slot_id,
-                            seg.pos0 as i64,
-                            tap_ptr,
-                            seg.row_start,
-                            seg.row_count,
-                            &self.stream_a,
-                        )?;
-                    }
+                let Some(inject) = dspark_prefill_inject_range(seg, v2_prefill) else {
+                    continue;
+                };
+                if let Some(d) = self.weights.dspark.as_mut() {
+                    d.inject_hidden_rows(
+                        inject.slot_id,
+                        inject.pos0,
+                        tap_ptr,
+                        inject.row_offset,
+                        inject.rows,
+                        &self.stream_a,
+                    )?;
                 }
+                self.dspark_prefill_inject_chunks += 1;
             }
         }
 
@@ -2494,6 +2683,67 @@ mod tests {
         assert_eq!(per_seg, (0..64).map(Some).collect::<Vec<_>>());
         // 64 sample rows dispatch as two <=32-row slices.
         assert_eq!(sample_row_chunks(64), vec![(0, 32), (32, 64)]);
+    }
+
+    #[test]
+    fn dspark_prefill_chunks_connect_contiguous_window() {
+        // Two prefill chunks of 96 and 64 rows (positions 0..96, 96..160).
+        let c1 = Dsv41SlotSegment {
+            slot_id: 0,
+            row_start: 0,
+            row_count: 96,
+            is_prefill: true,
+            pos0: 0,
+            next_pos: 96,
+            prompt_len: 160,
+        };
+        let c2 = Dsv41SlotSegment {
+            slot_id: 0,
+            row_start: 0,
+            row_count: 64,
+            is_prefill: true,
+            pos0: 96,
+            next_pos: 160,
+            prompt_len: 160,
+        };
+        // Base: only the final chunk injects; earlier chunk features are lost.
+        assert_eq!(dspark_prefill_inject_range(&c1, false), None);
+        let base2 = dspark_prefill_inject_range(&c2, false).unwrap();
+        assert_eq!((base2.pos0, base2.rows), (96, 64));
+        // V2: every prefill chunk injects its trailing <=128 rows.
+        let a = dspark_prefill_inject_range(&c1, true).unwrap();
+        let b = dspark_prefill_inject_range(&c2, true).unwrap();
+        assert_eq!((a.pos0, a.rows), (0, 96));
+        assert_eq!((b.pos0, b.rows), (96, 64));
+        assert_eq!(a.pos0 + a.rows as i64, b.pos0); // no gap across boundary
+        // Anchor at pos 160 sees the full 128-token window 32..160.
+        let end = b.pos0 + b.rows as i64;
+        assert_eq!(end, 160);
+        let window_start = end - 128;
+        assert_eq!((window_start, end), (32, 160));
+        assert!(a.pos0 <= window_start && a.pos0 + a.rows as i64 >= window_start);
+        // A >128-row chunk trims its leading rows.
+        let big = Dsv41SlotSegment {
+            slot_id: 0,
+            row_start: 10,
+            row_count: 200,
+            is_prefill: true,
+            pos0: 32,
+            next_pos: 232,
+            prompt_len: 232,
+        };
+        let inj = dspark_prefill_inject_range(&big, true).unwrap();
+        assert_eq!((inj.pos0, inj.row_offset, inj.rows), (32 + 72, 10 + 72, 128));
+    }
+
+    #[test]
+    fn dspark_window_reset_mark_transitions() {
+        assert!(dspark_should_mark_reset(true, true, true, 0));
+        // Drafting active, prefill, base mode, or unloaded never mark.
+        assert!(!dspark_should_mark_reset(true, true, true, 1));
+        assert!(!dspark_should_mark_reset(true, true, false, 0));
+        assert!(!dspark_should_mark_reset(false, true, true, 0));
+        assert!(!dspark_should_mark_reset(true, false, true, 0));
     }
 
     #[test]
