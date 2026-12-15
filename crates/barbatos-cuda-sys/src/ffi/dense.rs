@@ -204,4 +204,63 @@ extern "C" {
         in_dim: i32,
         stream: *mut c_void,
     ) -> i32;
+    /// CUDA batch64 Q8_0 preq GEMM, 25..=64 rows (odd & even).
+    #[cfg(target_os = "linux")]
+    pub fn barbatos_qwen4_gemm_preq_batch64_f32(
+        w_q8_soa: *const c_void,
+        x_q8_1: *const c_void,
+        out_f32: *mut f32,
+        rows: i32,
+        out_dim: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    /// Alias for `barbatos_qwen4_gemm_preq_batch64_f32`.
+    #[cfg(target_os = "linux")]
+    pub fn barbatos_q8_0_soa_gemm_preq_batch64_f32(
+        w_q8_soa: *const c_void,
+        x_q8_1: *const c_void,
+        out_f32: *mut f32,
+        rows: i32,
+        out_dim: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    /// CUDA batch64 six-way Q6 preq GEMM, 25..=64 rows (odd & even).
+    #[cfg(target_os = "linux")]
+    pub fn barbatos_qwen4_gemm_q6_batch64_f32(
+        w0: *const c_void,
+        out0: *mut f32,
+        d0: i32,
+        w1: *const c_void,
+        out1: *mut f32,
+        d1: i32,
+        w2: *const c_void,
+        out2: *mut f32,
+        d2: i32,
+        w3: *const c_void,
+        out3: *mut f32,
+        d3: i32,
+        w4: *const c_void,
+        out4: *mut f32,
+        d4: i32,
+        w5: *const c_void,
+        out5: *mut f32,
+        d5: i32,
+        x_q8_1: *const c_void,
+        rows: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    /// CUDA 64-row BF16 GEMM, 25..=64 rows (odd & even), rows8 MMA split-K.
+    #[cfg(target_os = "linux")]
+    pub fn barbatos_bf16_gemm_64_f32(
+        w_bf16: *const u16,
+        x_f32: *const f32,
+        out_f32: *mut f32,
+        rows: i32,
+        out_dim: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
 }

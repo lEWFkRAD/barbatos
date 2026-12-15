@@ -4005,6 +4005,7 @@ int32_t barbatos_moe_forward_nvfp4_1row_prezeroed(
 }
 
 extern "C" int32_t barbatos_moe_prefill_fp4_enabled(void);
+extern "C" int32_t barbatos_moe_prefill_fp4_decode_enabled(void);
 extern "C" int32_t barbatos_moe_prefill_mxf4_f32(
     const float* x_f32,
     const int32_t* expert_ids,
@@ -4045,9 +4046,13 @@ int32_t barbatos_moe_forward_overlay(
 
     if (quant_type == 40) {
         if ((n_embd & 63) != 0 || (n_ff & 63) != 0) return (int32_t)cudaErrorInvalidValue;
-        if (rows > 64 && barbatos_moe_prefill_fp4_enabled()) {
-            // Opt-in native Blackwell OMMA.SF.16864 (mxf4nvf4) NVFP4 prefill path.
-            // Default OFF (BARBATOS_QWEN4_PREFILL_FP4=1); falls through on any unsupported shape/budget.
+        const bool fp4_prefill = rows > 64 && barbatos_moe_prefill_fp4_enabled();
+        const bool fp4_batch_decode = rows >= 32 && rows <= 64 && barbatos_moe_prefill_fp4_decode_enabled();
+        if (fp4_prefill || fp4_batch_decode) {
+            // Opt-in native Blackwell OMMA.SF.16864 (mxf4nvf4) NVFP4 prefill/decode path.
+            // Default OFF; BARBATOS_QWEN4_PREFILL_FP4=1 for rows > 64 and
+            // BARBATOS_QWEN4_MOE_FP4_DECODE=1 for rows 32..=64 (m_tile = 32 for <=4096 pairs).
+            // Falls through on any unsupported shape/budget.
             const int32_t mxf4_rc = barbatos_moe_prefill_mxf4_f32(
                 x_f32, expert_ids, expert_weights, expert_ptrs,
                 scratch_gu, out_f32, scratch_q8_1, 36u * 1024u * 1024u,

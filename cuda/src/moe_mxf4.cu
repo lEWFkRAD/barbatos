@@ -864,6 +864,17 @@ int32_t barbatos_moe_prefill_fp4_enabled(void) {
     return enabled;
 }
 
+// Opt-in batched-decode OMMA.SF.16864 access: lowers the native mxf4nvf4 MoE
+// threshold from rows > 64 to rows >= 32 (m_tile = 32 for <= 4096 expert pairs).
+int32_t barbatos_moe_prefill_fp4_decode_enabled(void) {
+    static const int32_t enabled = []() -> int32_t {
+        const char* v = std::getenv("BARBATOS_QWEN4_MOE_FP4_DECODE");
+        if (!v || v[0] == '\0') return 0;
+        return (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0) ? 1 : 0;
+    }();
+    return enabled;
+}
+
 // Standalone prefill entry point: native Blackwell OMMA.SF.16864 NVFP4 MoE.
 // scratch must provide 36 MiB; scratch_h_f32 must hold [rows * k * n_ff] floats (moe_scratch_gu).
 int32_t barbatos_moe_prefill_mxf4_f32(

@@ -11,7 +11,7 @@
 
 namespace {
 
-constexpr int32_t kSplitMaxRows = 32;
+constexpr int32_t kSplitMaxRows = 64;
 constexpr int32_t kSplitChunks = 64;
 constexpr int32_t kSplitMinVocab = 8192;
 

@@ -1947,6 +1947,60 @@ int32_t barbatos_q8_0_soa_gemm_preq_outproj32_f32(
     int32_t in_dim,
     void* stream
 );
+
+// ---- 64-lane helper entry points (rows 25..=64, odd and even; Linux CUDA only) ----
+// HC two-launch path, same signature as verify32 but accepts 25..=64 rows.
+int32_t barbatos_qwen4_hc_batch64_f32(
+    const void* down, const void* up, const uint16_t* inject,
+    const float* norm, void* acts, float* z, float* inj, float* mixed,
+    int32_t rows, void* stream);
+// Shared expert: hidden is FP32 [rows,512], sig is FP32 [rows]; widths 2048.
+int32_t barbatos_qwen4_shexp_batch64_f32(
+    const void* gate, const void* up, const void* down, const uint16_t* gate_inp,
+    const void* x_q8, const float* x, float* hidden, float* sig, float* out,
+    int32_t rows, int32_t out_dim, int32_t n_ff, int32_t in_dim, void* stream);
+// Q8_0 preq GEMM for 25..=64 rows (out_dim >= 4096: nosmem<4>; else <1,4>).
+int32_t barbatos_qwen4_gemm_preq_batch64_f32(
+    const void* w_q8_soa,
+    const void* x_q8_1,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
+int32_t barbatos_q8_0_soa_gemm_preq_batch64_f32(
+    const void* w_q8_soa,
+    const void* x_q8_1,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
+// Six-way Q6 preq GEMM for 25..=64 rows (q6<4,2> across blockIdx.y).
+int32_t barbatos_qwen4_gemm_q6_batch64_f32(
+    const void* w0, float* out0, int32_t d0,
+    const void* w1, float* out1, int32_t d1,
+    const void* w2, float* out2, int32_t d2,
+    const void* w3, float* out3, int32_t d3,
+    const void* w4, float* out4, int32_t d4,
+    const void* w5, float* out5, int32_t d5,
+    const void* x_q8_1,
+    int32_t rows,
+    int32_t in_dim,
+    void* stream
+);
+// Wide BF16 GEMM for 25..=64 rows using bf16_gemm_rows8_mma_splitk_kernel.
+int32_t barbatos_bf16_gemm_64_f32(
+    const uint16_t* w_bf16,
+    const float* x_f32,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
 #endif
 
 int32_t barbatos_qwen4_hc_up_q8_mix_preq_f32(

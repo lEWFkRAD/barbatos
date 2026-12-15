@@ -3543,7 +3543,7 @@ int32_t barbatos_quantize_q8_1_f32(
     if (rows <= 0) return 0;
     if (in_dim <= 0 || (in_dim & 31) != 0) return (int32_t)cudaErrorInvalidValue;
     const int32_t n_blocks = in_dim >> 5;
-    if (rows <= 32 && n_blocks > 8) {
+    if (rows <= 64 && n_blocks > 8) {
         dim3 grid((unsigned)((n_blocks + 7) / 8), (unsigned)rows);
         return (int32_t)barbatos_launch_pdl(quantize_q8_1_f32_2d_kernel, grid, dim3(256), 0, stream,
             x_f32, (SmemQ8_1*)x_q8_1, in_dim);
@@ -3890,6 +3890,136 @@ int32_t barbatos_qwen4_gemm_q6_verify32_f32(
         (const uint8_t*)w4, out4, d4, t[4],
         (const uint8_t*)w5, out5, d5, t[5],
         (const SmemQ8_1*)x_q8_1, rows, in_dim);
+}
+#endif
+
+#if defined(__linux__)
+// ---- 64-lane helper entry points (rows 25..=64, odd and even) ----
+// Every helper below keeps the <=32 dispatch of the generic entry points untouched.
+int32_t barbatos_qwen4_shexp_batch64_f32(
+    const void* gate, const void* up, const void* down, const uint16_t* gate_inp,
+    const void* x_q8, const float* x, float* hidden, float* sig, float* out,
+    int32_t rows, int32_t out_dim, int32_t n_ff, int32_t in_dim, void* stream
+) {
+    if (rows < 25 || rows > 64 || in_dim != 2048 || out_dim != 2048
+        || n_ff != 512 || !gate || !up || !down || !gate_inp || !x_q8 || !x
+        || !hidden || !sig || !out) return (int32_t)cudaErrorInvalidValue;
+    const unsigned tiles = (unsigned)((rows + 7) / 8);
+    const cudaError_t rc = barbatos_launch_pdl(
+        q8_0_soa_shexp_swiglu_parallel_f32_kernel<1>, dim3(33u, tiles), dim3(256), 0, stream,
+        (const uint8_t*)gate, (const uint8_t*)up, gate_inp, (const SmemQ8_1*)x_q8,
+        x, hidden, sig, rows, n_ff, in_dim);
+    if (rc != cudaSuccess) return (int32_t)rc;
+    return (int32_t)barbatos_launch_pdl(
+        q8_0_soa_shexp_down_gate_add_f32_split4_kernel<1>, dim3(128u, tiles), dim3(128), 0, stream,
+        (const uint8_t*)down, (const float*)hidden, (const float*)sig, out, rows, out_dim);
+}
+
+// Wide Q8_0 preq GEMM for 25..=64 rows: out_dim >= 4096 (LM head) uses the
+// 4-row-tiled nosmem<4> kernel across blockIdx.y = (rows+31)/32; narrower shapes
+// (attn_out) use the split-K <1,4> 8-row-tiled MMA kernel across (rows+7)/8.
+int32_t barbatos_qwen4_gemm_preq_batch64_f32(
+    const void* w_q8_soa,
+    const void* x_q8_1,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+) {
+    if (rows < 25 || rows > 64) return (int32_t)cudaErrorInvalidValue;
+    if (out_dim <= 0 || in_dim <= 0 || (in_dim & 127) != 0) return (int32_t)cudaErrorInvalidValue;
+    if (!w_q8_soa || !x_q8_1 || !out_f32) return (int32_t)cudaErrorInvalidValue;
+    if (out_dim >= 4096) {
+        dim3 grid((unsigned)(((int64_t)out_dim + 63) / 64), (unsigned)((rows + 31) / 32));
+        return (int32_t)barbatos_launch_pdl(
+            q8_0_soa_gemm_preq_mma_nosmem_kernel<4>, grid, dim3(128), 0, stream,
+            (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
+    }
+    dim3 grid((unsigned)((out_dim + 15) / 16), (unsigned)((rows + 7) / 8));
+    return (int32_t)barbatos_launch_pdl(
+        q8_0_soa_gemm_preq_mma_kernel<1, 4>, grid, dim3(128), 0, stream,
+        (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
+}
+
+// Alias with the Q8_0 SoA prefix used in some call sites.
+int32_t barbatos_q8_0_soa_gemm_preq_batch64_f32(
+    const void* w_q8_soa,
+    const void* x_q8_1,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+) {
+    return barbatos_qwen4_gemm_preq_batch64_f32(
+        w_q8_soa, x_q8_1, out_f32, rows, out_dim, in_dim, stream);
+}
+
+// Six-way Q6 preq GEMM for 25..=64 rows: q6<4,2> across blockIdx.y = (rows+31)/32.
+int32_t barbatos_qwen4_gemm_q6_batch64_f32(
+    const void* w0, float* out0, int32_t d0,
+    const void* w1, float* out1, int32_t d1,
+    const void* w2, float* out2, int32_t d2,
+    const void* w3, float* out3, int32_t d3,
+    const void* w4, float* out4, int32_t d4,
+    const void* w5, float* out5, int32_t d5,
+    const void* x_q8_1,
+    int32_t rows,
+    int32_t in_dim,
+    void* stream
+) {
+    if (rows < 25 || rows > 64) return (int32_t)cudaErrorInvalidValue;
+    if (in_dim <= 0 || (in_dim & 127) != 0 || !x_q8_1) return (int32_t)cudaErrorInvalidValue;
+
+    const void* w[6] = {w0, w1, w2, w3, w4, w5};
+    float* out[6] = {out0, out1, out2, out3, out4, out5};
+    const int32_t d[6] = {d0, d1, d2, d3, d4, d5};
+    int32_t t[6];
+    int64_t total_t = 0;
+    for (int i = 0; i < 6; ++i) {
+        if (d[i] < 0) return (int32_t)cudaErrorInvalidValue;
+        if (d[i] > 0 && (!w[i] || !out[i])) return (int32_t)cudaErrorInvalidValue;
+        t[i] = (int32_t)(((int64_t)d[i] + 15) / 16);
+        total_t += (int64_t)t[i];
+    }
+    if (total_t < 200 || total_t > 2147483647LL) return (int32_t)cudaErrorInvalidValue;
+    dim3 grid((unsigned)(int32_t)total_t, (unsigned)((rows + 31) / 32));
+    return (int32_t)barbatos_launch_pdl(
+        q8_0_soa_gemm_q6_preq_mma_kernel<4, 2>, grid, dim3(64), 0, stream,
+        (const uint8_t*)w0, out0, d0, t[0],
+        (const uint8_t*)w1, out1, d1, t[1],
+        (const uint8_t*)w2, out2, d2, t[2],
+        (const uint8_t*)w3, out3, d3, t[3],
+        (const uint8_t*)w4, out4, d4, t[4],
+        (const uint8_t*)w5, out5, d5, t[5],
+        (const SmemQ8_1*)x_q8_1, rows, in_dim);
+}
+
+// Wide BF16 GEMM for 25..=64 rows using the rows8 MMA split-K kernel
+// across blockIdx.y = (rows+7)/8 (proven 6.78x faster than tile32 at 26..32).
+int32_t barbatos_bf16_gemm_64_f32(
+    const uint16_t* w_bf16,
+    const float* x_f32,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+) {
+    if (rows < 25 || rows > 64) return (int32_t)cudaErrorInvalidValue;
+    if (out_dim < 32 || out_dim > 2048) return (int32_t)cudaErrorInvalidValue;
+    if (in_dim <= 0 || (in_dim & 63) != 0) return (int32_t)cudaErrorInvalidValue;
+    if (!w_bf16 || !x_f32 || !out_f32) return (int32_t)cudaErrorInvalidValue;
+    if ((((uintptr_t)w_bf16) & 15) != 0 || (((uintptr_t)x_f32) & 15) != 0)
+        return (int32_t)cudaErrorInvalidValue;
+    dim3 grid((out_dim + 15) / 16, (rows + 7) / 8);
+    if ((in_dim & 127) == 0 && out_dim <= 512) {
+        return (int32_t)barbatos_launch_pdl(bf16_gemm_rows8_mma_splitk_kernel<8>, grid, dim3(256), 0, stream,
+            w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
+    }
+    return (int32_t)barbatos_launch_pdl(bf16_gemm_rows8_mma_splitk_kernel<4>, grid, dim3(128), 0, stream,
+        w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
 }
 #endif
 
