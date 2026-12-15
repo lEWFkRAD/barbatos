@@ -21,10 +21,9 @@ use super::slot::{
 };
 use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod, SpecTapRequest};
 use super::{
-    Qwen4Executor, QWEN4_BATCH_SPEC_MAX_B, QWEN4_BATCH_SPEC_MAX_K, QWEN4_BATCH_SPEC_MAX_ROWS,
+    qwen4_batch_spec_max_b, Qwen4Executor, QWEN4_BATCH_SPEC_MAX_K, QWEN4_BATCH_SPEC_MAX_ROWS,
     QWEN4_MAX_BATCH_DECODE, QWEN4_MAX_EXEC_ROWS, QWEN4_QSA_MAX_IDX_BLOCKS,
 };
-
 
 struct ForwardCtx {
     rows: usize,
@@ -865,9 +864,11 @@ impl Qwen4Executor {
             Qwen4SlotTarget::BatchSpec { slots, k_steps } => {
                 let k = *k_steps;
                 if slots.is_empty()
-                    || slots.len() > QWEN4_BATCH_SPEC_MAX_B
+                    || slots.len() > qwen4_batch_spec_max_b()
                     || k < 2
                     || k > QWEN4_BATCH_SPEC_MAX_K
+                    || slots.len() * k > QWEN4_BATCH_SPEC_MAX_ROWS
+                    || slots.len() * (k - 1) > super::QWEN4_BATCH_SPEC_MAX_SNAPS
                     || slots.len() * k != rows
                 {
                     bail!(

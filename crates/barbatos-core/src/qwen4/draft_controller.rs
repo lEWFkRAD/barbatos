@@ -15,7 +15,8 @@
 //! adapts to workload and batch-size shifts with negligible overhead.
 
 /// Maximum batch size tracked by the controller (`1..=MAX_CTRL_B`).
-pub const MAX_CTRL_B: usize = 6;
+/// The latency prior for new widths is extrapolated, not a benchmark.
+pub const MAX_CTRL_B: usize = super::QWEN4_BATCH_SPEC_MAX_B_WIDE;
 /// Maximum draft count tracked (`0..=MAX_CTRL_DRAFTS`, i.e., `K = 1..=8`).
 pub const MAX_CTRL_DRAFTS: usize = 7;
 /// Maximum fraction of cumulative decode time spent on exploration probes (0.4%).
@@ -33,7 +34,7 @@ pub struct Qwen4DraftController {
     acc_prob: [f64; MAX_CTRL_DRAFTS],
     /// Number of observations per draft position (used for warm-start blending).
     acc_obs: [u64; MAX_CTRL_DRAFTS],
-    /// Learned step latency in ms indexed by `[b_len][k_steps]` (`b_len in 1..=6`, `k_steps in 1..=8`).
+    /// Learned step latency in ms indexed by `[b_len][k_steps]` (`b_len in 1..=MAX_CTRL_B`, `k_steps in 1..=8`).
     latency_ms: [[f64; MAX_CTRL_DRAFTS + 2]; MAX_CTRL_B + 1],
     /// Observation counts per `(b_len, k_steps)`.
     latency_obs: [[u64; MAX_CTRL_DRAFTS + 2]; MAX_CTRL_B + 1],

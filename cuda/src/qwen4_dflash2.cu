@@ -24,10 +24,21 @@ constexpr int kQdfTopK = kTopK;
 constexpr int kQdfTopChunk = kTopChunk;
 constexpr int kQdfBlocksPerRow = kQdfWidth / 32;          // 64
 constexpr int kQdfAttnWarps = 16;
-constexpr int kQdfMaxBatch = 8;
-constexpr int kQdfMaxSplitSlots = 16; // max (batch * split_k) across B=1..8 (16*1, 8*2, 4*4, 2*8)
+constexpr int kQdfMaxBatch = 12;
+// Preserve the reduction order at B=5..8 and use it for B=9..12 too.
+// This is the neural sub-batch, not necessarily the full verifier width.
+constexpr int qdf_splits(int b) {
+    return b == 1 ? 16 : (b <= 2 ? 8 : (b <= 4 ? 4 : 2));
+}
+constexpr int kQdfMaxSplitSlots = 24;
+static_assert([] {
+    for (int b = 1; b <= kQdfMaxBatch; ++b) {
+        if (b * qdf_splits(b) > kQdfMaxSplitSlots) return false;
+    }
+    return true;
+}(), "DFlash2 split-K workspace too small");
 
-// Static device split-K partial staging for GQA-8 shared-KV DFlash2 block attention (~800 KB total).
+// Static device split-K partial staging for GQA-8 shared-KV DFlash2 block attention.
 // Indexed as [b * split_k + sk][row][head] -> (m, l, acc[128]).
 __device__ float g_qdf_part_m[kQdfMaxSplitSlots * kQdfBlock * kQdfHeads];
 __device__ float g_qdf_part_l[kQdfMaxSplitSlots * kQdfBlock * kQdfHeads];
@@ -218,7 +229,7 @@ __global__ void __launch_bounds__(kQdfHeadDim) qdf2_kv_commit_all_layers_batch_k
 }
 
 // ---- 4. Block-8 inputs (row 0 = raw BF16 anchor embed, rows 1..7 = mask_vec) + fused L0 attn_norm + Q8_1 ----
-// Supports both B=1 and batched B=1..8 (`row = b * 8 + t`, `meta[b * 3]`).
+// Supports both B=1 and batched B=1..12 (`row = b * 8 + t`, `meta[b * 3]`).
 __global__ void __launch_bounds__(256) qdf2_block_inputs_norm_q8_kernel(
     const uint16_t* __restrict__ emb,
     const int32_t* __restrict__ meta, // [batch, 3]: [anchor_id, pos0, lo]
@@ -386,7 +397,7 @@ __global__ void __launch_bounds__(256) qdf2_conv2_post_add_norm_q8_kernel(
     }
 }
 
-// ---- 7. Block-8 QK per-head RMSNorm + NeoX RoPE + ring KV write (16 Q + 2 KV heads, B=1..8) ----
+// ---- 7. Block-8 QK per-head RMSNorm + NeoX RoPE + ring KV write (16 Q + 2 KV heads, B=1..12) ----
 __global__ void __launch_bounds__(kQdfHeadDim) qdf2_block_qk_prep_kernel(
     const float* __restrict__ q,
     const float* __restrict__ kb,
@@ -447,7 +458,7 @@ __global__ void __launch_bounds__(kQdfHeadDim) qdf2_block_qk_prep_kernel(
     vr[dst_off] = __half_as_ushort(__float2half_rn(vb[((int64_t)row * kQdfKvHeads + head) * kQdfHeadDim + d]));
 }
 
-// ---- 8. GQA-8 Shared-KV Split-K Non-Causal Sliding-Window FlashAttention + fused Q8_1 (B=1..8) ----
+// ---- 8. GQA-8 Shared-KV Split-K Non-Causal Sliding-Window FlashAttention + fused Q8_1 (B=1..12) ----
 // 16 warps per CTA = 2 rows x 8 GQA Q-heads sharing every K/V tile loaded cooperatively into SMEM ->
 // 16x fewer KV ring reads & FP16->FP32 unpacks!
 // Grid: (kQdfKvHeads=2, 4 row-pairs, batch * split_k), Block: 512.
@@ -1288,7 +1299,7 @@ static int32_t qdf2_block_attn_gqa8_impl(
     if (batch <= 0 || batch > kQdfMaxBatch || window <= 0 || cap <= 0 || (cap & (cap - 1)) != 0 || cap < window + kQdfBlock) {
         return (int32_t)cudaErrorInvalidValue;
     }
-    const int32_t split_k = (batch == 1) ? 16 : (batch <= 2 ? 8 : (batch <= 4 ? 4 : 2));
+    const int32_t split_k = qdf_splits(batch);
     dim3 grid_part(kQdfKvHeads, kQdfBlock / 2, (unsigned)(batch * split_k));
     cudaError_t err = barbatos_launch_pdl(
         qdf2_block_attn_gqa8_part_kernel, grid_part, dim3(512), 0, stream,
@@ -1340,7 +1351,9 @@ int32_t barbatos_qdf2_norm_draft_rows_batch(
     void* hd_q8_out,
     void* stream
 ) {
-    if (batch <= 0 || batch > kQdfMaxBatch || n_drafts <= 0) return 0;
+    if (batch <= 0 || batch > kQdfMaxBatch || n_drafts <= 0 || n_drafts >= kQdfBlock) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
     dim3 grid((unsigned)n_drafts, (unsigned)batch);
     return (int32_t)barbatos_launch_pdl(
         qdf2_norm_draft_rows_kernel, grid, dim3(256), 0, stream,

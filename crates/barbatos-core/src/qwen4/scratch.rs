@@ -8,7 +8,10 @@ use crate::qwen4_weights::{Qwen4PleLayerWeights, Qwen4Weights};
 
 use super::sampling::{SampleTopKpParamsGpu, QWEN4_PENALTY_MAX_UNIQUE};
 use super::slot::QsaBatchSlotGpu;
-use super::{QWEN4_BATCH_SPEC_MAX_B, QWEN4_BATCH_SPEC_MAX_K, QWEN4_BATCH_SPEC_MAX_ROWS, QWEN4_MAX_BATCH_DECODE};
+use super::{
+    QWEN4_BATCH_SPEC_MAX_K, QWEN4_BATCH_SPEC_MAX_ROWS, QWEN4_BATCH_SPEC_MAX_SNAPS,
+    QWEN4_MAX_BATCH_DECODE,
+};
 
 pub(super) struct Qwen4Scratch {
     pub(super) tok_ids: DeviceBuf,
@@ -292,13 +295,13 @@ pub(super) struct Qwen4SpecSnapBuf {
     pub(super) verify_argmax: DeviceBuf,
 }
 
-/// Compact multi-lane Batched DFlash2 scratch (`B <= 6, K <= 4 -> 24 rows`, ~95.5 MiB total VRAM!).
+/// Batched DFlash2 scratch: B*K <= 24 target rows; B*(K-1) <= 18 packed snapshots.
 pub(super) struct Qwen4BatchSpecBuf {
     /// `[n_lin, MAX_B * MAX_K, log_row_elems]` F32 (~17.1 MiB at n_lin=30)
     pub(super) gdn_log_all: DeviceBuf,
-    /// `[n_lin, MAX_B, MAX_K - 1, conv_step_elems]` F32 (~50.6 MiB at n_lin=30)
+    /// `[n_lin, MAX_SNAPS, conv_step_elems]`, packed with the actual K-1 per lane.
     pub(super) gdn_conv_snaps_all: DeviceBuf,
-    /// `[MAX_B, MAX_K - 1, 8192, 9]` F32 (~5.1 MiB)
+    /// `[lanes, MAX_K - 1, 8192, 9]` F32, fixed stride for host and device rollback.
     pub(super) ple_conv_snaps: DeviceBuf,
     /// `[MAX_B * MAX_K, n_vocab]` F32 (~22.7 MiB)
     pub(super) verify_logits: DeviceBuf,
@@ -335,15 +338,18 @@ impl Qwen4BatchSpecBuf {
         let conv_step_elems = conv_dim * (g.ssm_conv_kernel - 1);
         let gdn_log_all = DeviceBuf::alloc(n_lin * QWEN4_BATCH_SPEC_MAX_ROWS * log_row_elems * 4)?;
         let gdn_conv_snaps_all = DeviceBuf::alloc(
-            n_lin * QWEN4_BATCH_SPEC_MAX_B * (QWEN4_BATCH_SPEC_MAX_K - 1) * conv_step_elems * 4,
+            n_lin * QWEN4_BATCH_SPEC_MAX_SNAPS * conv_step_elems * 4,
         )?;
+        // GDN uses packed B*(K-1) above (at most 18). PLE uses a fixed
+        // stride of MAX_K-1 per lane; keep the default allocation when off.
+        let lanes = super::qwen4_batch_spec_max_b();
         let ple_conv_snaps = DeviceBuf::alloc(
-            QWEN4_BATCH_SPEC_MAX_B * (QWEN4_BATCH_SPEC_MAX_K - 1) * g.hc_count * g.n_embd * 9 * 4,
+            lanes * (QWEN4_BATCH_SPEC_MAX_K - 1) * g.hc_count * g.n_embd * 9 * 4,
         )?;
         let verify_logits = DeviceBuf::alloc(QWEN4_BATCH_SPEC_MAX_ROWS * g.n_vocab * 4)?;
         let verify_argmax = DeviceBuf::alloc(QWEN4_BATCH_SPEC_MAX_ROWS * 4)?;
-        let keep_lens_dev = DeviceBuf::alloc(QWEN4_BATCH_SPEC_MAX_B * 4)?;
-        let keep_lens_pinned = PinnedBuf::alloc(QWEN4_BATCH_SPEC_MAX_B * 4)?;
+        let keep_lens_dev = DeviceBuf::alloc(lanes * 4)?;
+        let keep_lens_pinned = PinnedBuf::alloc(lanes * 4)?;
         Ok(Self {
             gdn_log_all,
             gdn_conv_snaps_all,

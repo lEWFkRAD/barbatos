@@ -14,7 +14,9 @@ use super::sampling::{Qwen4SamplingParams, SampleTopKpParamsGpu};
 use super::scratch::compute_ple_row_ids;
 use super::slot::{QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, ACTIVE_QWEN4_LOOP_FP};
 use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod};
-use super::{Qwen4Executor, QWEN4_BATCH_SPEC_MAX_B, QWEN4_BATCH_SPEC_MAX_K, QWEN4_QSA_MAX_IDX_BLOCKS};
+use super::{
+    Qwen4Executor, QWEN4_BATCH_SPEC_MAX_B_WIDE, QWEN4_BATCH_SPEC_MAX_K, QWEN4_QSA_MAX_IDX_BLOCKS,
+};
 
 /// Result of one speculative block-8 draft+verify step on Qwen4Executor.
 #[derive(Debug, Clone)]
@@ -691,10 +693,14 @@ impl Qwen4Executor {
         self.last_spec_verify_rows = 0;
         self.last_spec_was_batch = true;
 
-        let mut n_drafts = n_drafts.clamp(1, QWEN4_BATCH_SPEC_MAX_K - 1);
+        // Readiness/context fallback must not reuse the previous batch's attribution.
+        self.last_batch_eff_drafts = 0;
+        self.last_batch_gpu_mask.fill(false);
+        let mut n_drafts = super::runtime::Qwen4PeerRuntime::adaptive_batch_draft_cap(
+            b_len, self.df2_max_batch, Some(n_drafts),
+        );
         let mut k_steps = 1 + n_drafts;
-        if b_len < 2
-            || b_len > QWEN4_BATCH_SPEC_MAX_B
+        if b_len < 2 || n_drafts == 0
             || self.spec_method != SpecMethod::Dflash2
             || self.dflash2.is_none()
         {
@@ -767,10 +773,9 @@ impl Qwen4Executor {
         let allow_lookup =
             !*DISABLE_LOOKUP.get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_LOOKUP").is_ok());
         // 1. Check prompt-lookup first; batch ALL remaining lanes into ONE DFlash2 `draft_batch` graph launch + 1 sync!
-        let mut shadow = [None; QWEN4_BATCH_SPEC_MAX_B];
+        let mut shadow = [None; QWEN4_BATCH_SPEC_MAX_B_WIDE];
         let mut drafts_opt: Vec<Option<Vec<u32>>> = vec![None; b_len];
         let mut gpu_indices: Vec<usize> = Vec::with_capacity(b_len);
-        self.last_batch_gpu_mask = [false; QWEN4_BATCH_SPEC_MAX_B];
         for bi in 0..b_len {
             if allow_lookup {
                 if let Some(lkp) = Self::prompt_lookup_draft(histories[bi], anchors[bi], n_drafts) {
@@ -806,6 +811,9 @@ impl Qwen4Executor {
                 }
                 let batch_drafts =
                     df2.draft_batch(&mut spec_refs, &gpu_anchors, &gpu_pos0s, n_drafts, &backend)?;
+                if batch_drafts.len() != gpu_indices.len() {
+                    bail!("DFlash2 returned {} lanes for {} inputs", batch_drafts.len(), gpu_indices.len());
+                }
                 for (&bi, (d_ids, scores)) in gpu_indices.iter().zip(batch_drafts.into_iter()) {
                     if need_shadow {
                         shadow[bi] = shadow_draft_keep(&scores, n_drafts, self.df2_batch_conf);
@@ -832,7 +840,10 @@ impl Qwen4Executor {
         let mut drafts_per_lane: Vec<Vec<u32>> = Vec::with_capacity(b_len);
         let mut flat_tokens: Vec<u32> = Vec::with_capacity(b_len * k_steps);
         for bi in 0..b_len {
-            let d_ids = drafts_opt[bi].take().unwrap();
+            let d_ids = drafts_opt[bi].take().ok_or_else(|| anyhow::anyhow!("missing draft for lane {bi}"))?;
+            if d_ids.len() != n_drafts {
+                bail!("DFlash2 lane {bi}: expected {n_drafts} proposals, got {}", d_ids.len());
+            }
             flat_tokens.push(anchors[bi]);
             flat_tokens.extend_from_slice(&d_ids);
             drafts_per_lane.push(d_ids);
@@ -1099,7 +1110,8 @@ impl Qwen4Executor {
                             evict_one_prefer_pred(
                                 &mut self.batch_spec_graphs,
                                 QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE,
-                                |k| k.1 != QWEN4_BATCH_SPEC_MAX_K,
+                                // K=3 or K=2 is a steady-state graph at wide B, not a tail.
+                                |k| k.1 != 1 + super::batch_draft_limit(k.2, super::qwen4_wide_spec_batch_enabled()),
                             );
                             exec.launch(&self.stream)?;
                             self.batch_spec_graphs.insert(graph_key, exec);

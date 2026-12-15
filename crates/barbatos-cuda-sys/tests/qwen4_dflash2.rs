@@ -531,18 +531,37 @@ fn qwen4_dflash2_batched_commit_and_mapped_top16_parity() {
     init_device(0).unwrap();
     let stream = CudaStream::new().unwrap();
 
+    check_tap_shape(&stream, 16, [0, 4, 8], [2, 1, 3], [10, 27, 62]);
+    check_mapped_top16(&stream);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires CUDA, no model or server"]
+fn wide_spec_taps_commit() {
+    init_device(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+    for counts in [[2; 12], std::array::from_fn(|b| 1 + b % 2)] {
+        check_tap_shape(&stream, 24, std::array::from_fn(|b| b * 2), counts,
+                        std::array::from_fn(|b| 63 + 7 * b));
+    }
+    check_tap_shape::<8>(&stream, 24, std::array::from_fn(|b| b * 3),
+                         std::array::from_fn(|b| 1 + b % 3), [62; 8]);
+}
+
+fn check_tap_shape<const BATCH: usize>(stream: &CudaStream, tap_stride: usize,
+    row0s: [usize; BATCH], counts: [usize; BATCH], pos0s: [usize; BATCH]) {
+    assert!((0..BATCH).all(|i| counts[i] <= 4 && row0s[i] + counts[i] <= tap_stride));
     const W: usize = 2048;
     const KV_HEADS: usize = 2;
     const HDIM: usize = 128;
     const KV_DIM: usize = KV_HEADS * HDIM;
     const N_LAYERS: usize = 5;
-    const BATCH: usize = 3;
     const CAP: usize = 64;
     const EPS: f32 = 1e-6;
     const ROPE_BASE: f32 = 10_000_000.0;
 
-    // 1. Parity: pack_taps_q8_1_indexed vs pack_taps_q8_1 across 3 lanes with variable counts [2, 1, 3]
-    let tap_stride = 16usize;
+    // Compare compacted tap packing to each lane's serial result.
     let mut taps_h = vec![0.0f32; 5 * tap_stride * W];
     for (i, v) in taps_h.iter_mut().enumerate() {
         *v = (((i * 31 + 7) % 113) as f32 - 56.0) * 0.017;
@@ -550,9 +569,6 @@ fn qwen4_dflash2_batched_commit_and_mapped_top16_parity() {
     let mut d_taps = DeviceBuf::alloc(taps_h.len() * 4).unwrap();
     d_taps.copy_from_host_async(f32_as_bytes(&taps_h), &stream).unwrap();
 
-    let row0s = [0usize, 4, 8];
-    let counts = [2usize, 1, 3];
-    let pos0s = [10usize, 27, 62]; // tests ring wraparound at CAP=64 too!
     let total_rows: usize = counts.iter().sum();
 
     let mut commit_meta_h: Vec<i32> = Vec::with_capacity(total_rows * 3);
@@ -600,7 +616,11 @@ fn qwen4_dflash2_batched_commit_and_mapped_top16_parity() {
         stream.sync().unwrap();
         ref_q8_all.extend_from_slice(&h_part);
     }
-    assert_eq!(h_idx_q8, ref_q8_all, "pack_taps_q8_1_indexed must be bit-identical to pack_taps_q8_1");
+    // Exclude the uninitialized 12-byte padding in SmemQ8_1.
+    assert_eq!(h_idx_q8.len(), ref_q8_all.len());
+    for (i, (x, y)) in h_idx_q8.chunks_exact(48).zip(ref_q8_all.chunks_exact(48)).enumerate() {
+        assert_eq!(&x[..36], &y[..36], "Q8 tap payload {i} at B={BATCH}");
+    }
 
     // 2. Parity: kv_commit_all_layers_batch vs per-layer per-lane kv_commit
     let mut kb_all_h = vec![0.0f32; N_LAYERS * total_rows * KV_DIM];
@@ -721,7 +741,11 @@ fn qwen4_dflash2_batched_commit_and_mapped_top16_parity() {
         assert_eq!(h_bv, h_rv, "v_ring mismatch at idx={idx}");
     }
 
-    // 3. Parity: barbatos_qdf2_top16_mapped maps special token columns to full vocab IDs (>= 248044)
+    eprintln!("PARITY tap pack and five-layer commit B={BATCH} rows={total_rows}");
+}
+
+fn check_mapped_top16(stream: &CudaStream) {
+    // Mapped top16 maps special token columns to full vocab IDs (>= 248044).
     const FULL_VOCAB: usize = 248_320;
     const COMPACT_COLS: usize = 4096;
     let mut col_map_h: Vec<i32> = (0..(COMPACT_COLS - 64) as i32).collect();
