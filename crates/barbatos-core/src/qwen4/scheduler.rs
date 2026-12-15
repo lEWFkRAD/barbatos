@@ -9,9 +9,182 @@ use super::spec_trait::{Qwen4Drafter, SpecMethod};
 use super::{Qwen4SamplingParams, Qwen4SlotStateGpu};
 
 
+/// Whether the zero-stampede dedicated batch-driver thread + async worker delta overlap
+/// is enabled (default ON; set `BARBATOS_QWEN4_ASYNC_OVERLAP=0` to revert to legacy
+/// caller-elected leader-follower scheduling and synchronous delta delivery).
+#[inline]
+pub(super) fn qwen4_async_overlap_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("BARBATOS_QWEN4_ASYNC_OVERLAP")
+            .map(|v| {
+                let t = v.trim();
+                t != "0" && !t.eq_ignore_ascii_case("false") && !t.eq_ignore_ascii_case("off")
+            })
+            .unwrap_or(true)
+    })
+}
+
+/// Optional microsecond cap for the batch driver's brief lock-free adaptive coalescing spin
+/// immediately after dispatching a multi-lane decode step (default 80 µs, clamped 0..=500;
+/// `0` disables spinning).
+#[inline]
+fn qwen4_coalesce_spin_us() -> u64 {
+    static SPIN_US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SPIN_US.get_or_init(|| {
+        std::env::var("BARBATOS_QWEN4_COALESCE_SPIN_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(80)
+            .min(500)
+    })
+}
+
+/// Per-request dedicated completion primitive using `std::thread::park` / `unpark`.
+/// Waking `B` completed lanes NEVER touches `batch_q` or `batch_cv` — eliminating
+/// the 64-thread thundering herd completely.
+pub(super) struct ReplySlot<T> {
+    ready: std::sync::atomic::AtomicBool,
+    val: parking_lot::Mutex<Option<std::result::Result<T, String>>>,
+    waiter: std::thread::Thread,
+}
+
+impl<T> ReplySlot<T> {
+    #[inline]
+    pub(super) fn new_for_current_thread() -> Arc<Self> {
+        Arc::new(Self {
+            ready: std::sync::atomic::AtomicBool::new(false),
+            val: parking_lot::Mutex::new(None),
+            waiter: std::thread::current(),
+        })
+    }
+
+    /// Populate the reply (if not already populated) and unpark ONLY this request's thread.
+    #[inline]
+    pub(super) fn complete(&self, res: std::result::Result<T, String>) {
+        {
+            let mut g = self.val.lock();
+            if g.is_none() {
+                *g = Some(res);
+            }
+        }
+        self.ready.store(true, std::sync::atomic::Ordering::Release);
+        self.waiter.unpark();
+    }
+
+    #[inline]
+    pub(super) fn is_ready(&self) -> bool {
+        self.ready.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn take_ready(&self) -> Result<T> {
+        let mut g = self.val.lock();
+        g.take()
+            .unwrap_or_else(|| Err("qwen4 reply slot ready with empty payload".to_string()))
+            .map_err(|e| anyhow::anyhow!(e))
+    }
+
+    /// Block the current thread until `complete()` is called (zero `batch_q` contention).
+    #[inline]
+    pub(super) fn wait(&self) -> Result<T> {
+        while !self.ready.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::park();
+        }
+        self.take_ready()
+    }
+}
+
+/// Reply payload for a batched decode step: avoids per-lane `Vec` allocations on the hot
+/// non-speculative `K=1` path (`B > df2_max_batch`, e.g. `B=64`).
+pub(super) enum Qwen4BatchReply {
+    SingleTok(u32),
+    Spec(crate::qwen4::Qwen4SpecStepResult),
+}
+
+impl Qwen4BatchReply {
+    #[inline]
+    pub(super) fn into_spec_result(
+        self,
+        input_tok: u32,
+        slot: &Qwen4SlotStateGpu,
+    ) -> crate::qwen4::Qwen4SpecStepResult {
+        match self {
+            Self::Spec(sr) => sr,
+            Self::SingleTok(tok) => crate::qwen4::Qwen4SpecStepResult {
+                tokens: vec![tok],
+                pos0: slot.pos.saturating_sub(1),
+                prev_ple_ctx: slot.ple_prev_tokens,
+                verified_block: vec![input_tok],
+                n_committed: 1,
+            },
+        }
+    }
+}
+
+/// Panic-safe in-flight handle for an asynchronously enqueued decode step.
+///
+/// The `PhantomData<(&'a mut Qwen4SlotStateGpu, &'a [u32])>` statically prevents the caller
+/// from touching `slot` or `history` while the GPU batch driver holds raw pointers to them,
+/// while allowing disjoint host work (e.g., `on_delta` SSE delivery) to execute concurrently
+/// with GPU step `N+1`. `Drop` guarantees synchronous completion even if an overlapping
+/// callback unwinds!
+pub(super) struct BatchStepHandle<'a> {
+    reply: Option<Arc<ReplySlot<Qwen4BatchReply>>>,
+    legacy_rt: Option<&'a Qwen4PeerRuntime>,
+    _borrow: std::marker::PhantomData<(&'a mut Qwen4SlotStateGpu, &'a [u32])>,
+}
+
+impl<'a> BatchStepHandle<'a> {
+    #[inline]
+    fn async_ready(reply: Arc<ReplySlot<Qwen4BatchReply>>) -> Self {
+        Self {
+            reply: Some(reply),
+            legacy_rt: None,
+            _borrow: std::marker::PhantomData,
+        }
+    }
+
+    #[inline]
+    fn legacy(rt: &'a Qwen4PeerRuntime, reply: Arc<ReplySlot<Qwen4BatchReply>>) -> Self {
+        Self {
+            reply: Some(reply),
+            legacy_rt: Some(rt),
+            _borrow: std::marker::PhantomData,
+        }
+    }
+
+    /// Block until the GPU step completes and return its reply.
+    #[inline]
+    pub(super) fn wait(mut self) -> Result<Qwen4BatchReply> {
+        let reply = self
+            .reply
+            .take()
+            .expect("BatchStepHandle::wait called with empty reply");
+        if let Some(rt) = self.legacy_rt.take() {
+            rt.wait_legacy_reply(&reply)
+        } else {
+            reply.wait()
+        }
+    }
+}
+
+impl Drop for BatchStepHandle<'_> {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            if let Some(rt) = self.legacy_rt.take() {
+                let _ = rt.wait_legacy_reply(&reply);
+            } else {
+                let _ = reply.wait();
+            }
+        }
+    }
+}
+
 pub(super) struct Qwen4BatchReq {
     // Safety: Submitting thread holds exclusive lock on `self.slots[slot_idx]` and blocks
-    // synchronously on `reply` until the leader releases `&mut Qwen4SlotStateGpu` and signals.
+    // (via `BatchStepHandle` / `ReplySlot::wait`) until the batch driver releases
+    // `&mut Qwen4SlotStateGpu` and signals completion.
     slot_ptr: *mut Qwen4SlotStateGpu,
     history_ptr: *const u32,
     history_len: usize,
@@ -22,44 +195,34 @@ pub(super) struct Qwen4BatchReq {
     sampling: Qwen4SamplingParams,
     passes: usize,
     is_background: bool,
-    reply: Arc<(
-        std::sync::atomic::AtomicBool,
-        std::sync::Mutex<Option<Result<crate::qwen4::Qwen4SpecStepResult, String>>>,
-    )>,
+    reply: Arc<ReplySlot<Qwen4BatchReply>>,
 }
 
 unsafe impl Send for Qwen4BatchReq {}
 
-/// RAII guard for a popped batch of `Qwen4BatchReq`: if the leader unwinds/panics before
-/// delivering replies, every remaining follower is immediately woken with an error instead
-/// of deadlocking indefinitely on its condvar.
+/// RAII guard for a popped batch of `Qwen4BatchReq`: if the driver/leader unwinds/panics before
+/// delivering replies, every remaining waiting thread is immediately unparked with an error
+/// instead of deadlocking indefinitely.
 pub(super) struct BatchReplyGuard(Vec<Qwen4BatchReq>);
 
 impl Drop for BatchReplyGuard {
     fn drop(&mut self) {
         for req in self.0.drain(..) {
-            let mut r = req.reply.1.lock().unwrap_or_else(|e| e.into_inner());
-            if r.is_none() {
-                *r = Some(Err("qwen4 batch leader panicked".to_string()));
-            }
-            drop(r);
-            req.reply.0.store(true, std::sync::atomic::Ordering::Release);
+            req.reply
+                .complete(Err("qwen4 batch leader panicked".to_string()));
         }
     }
 }
 
 pub(super) struct Qwen4PrefillChunkReq {
     // Safety: Submitting thread holds exclusive lock on `self.slots[slot_idx]` and blocks
-    // synchronously on `reply` until the leader finishes and signals.
+    // synchronously on `reply` until the batch driver finishes and signals.
     slot_ptr: *mut Qwen4SlotStateGpu,
     tokens_ptr: *const u32,
     tokens_len: usize,
     passes: usize,
     is_background: bool,
-    reply: Arc<(
-        std::sync::atomic::AtomicBool,
-        std::sync::Mutex<Option<Result<(), String>>>,
-    )>,
+    reply: Arc<ReplySlot<()>>,
 }
 
 unsafe impl Send for Qwen4PrefillChunkReq {}
@@ -69,24 +232,53 @@ struct PrefillReplyGuard(Option<Qwen4PrefillChunkReq>);
 impl Drop for PrefillReplyGuard {
     fn drop(&mut self) {
         if let Some(req) = self.0.take() {
-            let mut r = req.reply.1.lock().unwrap_or_else(|e| e.into_inner());
-            if r.is_none() {
-                *r = Some(Err("qwen4 batch leader panicked".to_string()));
-            }
-            drop(r);
-            req.reply.0.store(true, std::sync::atomic::Ordering::Release);
+            req.reply
+                .complete(Err("qwen4 batch leader panicked".to_string()));
         }
     }
 }
 
 pub(super) struct Qwen4BatchQueue {
     pub(super) leader_active: bool,
+    pub(super) driver_active: bool,
+    pub(super) driver_idle: bool,
+    pub(super) driver_coalescing: bool,
+    pub(super) wake_target: usize,
+    pub(super) shutdown: bool,
     pub(super) queue: std::collections::VecDeque<Qwen4BatchReq>,
     pub(super) prefill_queue: std::collections::VecDeque<Qwen4PrefillChunkReq>,
     /// Cooldown steps remaining before piggybacking another background prefill onto interactive decode.
     pub(super) bg_piggy_cd: u32,
     /// Cooldown steps remaining before piggybacking another interactive prefill onto interactive decode.
     pub(super) int_piggy_cd: u32,
+}
+
+impl Qwen4BatchQueue {
+    pub(super) fn new() -> Self {
+        Self {
+            leader_active: false,
+            driver_active: false,
+            driver_idle: false,
+            driver_coalescing: false,
+            wake_target: 0,
+            shutdown: false,
+            queue: std::collections::VecDeque::with_capacity(
+                crate::qwen4::QWEN4_MAX_BATCH_DECODE_64,
+            ),
+            prefill_queue: std::collections::VecDeque::with_capacity(16),
+            bg_piggy_cd: 0,
+            int_piggy_cd: 0,
+        }
+    }
+
+    pub(super) fn fail_all_queued(&mut self, msg: &str) {
+        for req in self.queue.drain(..) {
+            req.reply.complete(Err(msg.to_string()));
+        }
+        for req in self.prefill_queue.drain(..) {
+            req.reply.complete(Err(msg.to_string()));
+        }
+    }
 }
 
 
@@ -158,28 +350,172 @@ impl Qwen4PeerRuntime {
         env_override.unwrap_or(cap).min(cap)
     }
 
-    /// Submit one decode step from a concurrently decoding Qwen4 lane into the
-    /// leader-follower continuous batching coordinator (`B = 1..=24` lanes share 1 weight pass,
-    /// with Batched DFlash2 speculative decoding `K = 2..=4` up to `df2_max_batch` when idle of prefill,
-    /// or piggyback mixed prefill+decode when a prefill chunk is queued!).
+    /// Spawn the single dedicated background batch-driver thread for this runtime when
+    /// `BARBATOS_QWEN4_ASYNC_OVERLAP` is enabled (default ON).
+    ///
+    /// Uses `Weak<Self>` outside active steps so `Arc<Qwen4PeerRuntime>` drops cleanly with
+    /// zero reference cycles, and joins cleanly in `Qwen4PeerRuntime::drop`.
+    pub(super) fn start_batch_driver_if_enabled(self: &Arc<Self>) {
+        if !qwen4_async_overlap_enabled() {
+            return;
+        }
+        {
+            let mut st = self.batch_q.lock().unwrap_or_else(|e| e.into_inner());
+            if st.driver_active || st.shutdown {
+                return;
+            }
+            st.driver_active = true;
+        }
+        let weak = Arc::downgrade(self);
+        let batch_q = Arc::clone(&self.batch_q);
+        let batch_cv = Arc::clone(&self.batch_cv);
+        let queued_decode_len = Arc::clone(&self.queued_decode_len);
+        let queued_prefill_len = Arc::clone(&self.queued_prefill_len);
+        let shutdown_flag = Arc::clone(&self.batch_shutdown);
+        let max_b = self
+            .num_chat_lanes()
+            .clamp(1, crate::qwen4::qwen4_max_batch_decode());
+        let spawn_res = std::thread::Builder::new()
+            .name("qwen4-batch-driver".to_string())
+            .spawn(move || {
+                use std::sync::atomic::Ordering::Acquire;
+                let spin_us = qwen4_coalesce_spin_us();
+                let mut last_decode_batch_len: usize = 0;
+                loop {
+                    // Brief adaptive lock-free spin right after dispatching a multi-lane decode
+                    // batch so returning workers racing to re-enqueue step N+1 never pay a Linux
+                    // futex sleep+wakeup round-trip on the driver thread!
+                    if spin_us > 0
+                        && last_decode_batch_len >= 2
+                        && !shutdown_flag.load(Acquire)
+                        && queued_prefill_len.load(Acquire) == 0
+                    {
+                        if let Some(rt_probe) = weak.upgrade() {
+                            let spin_deadline = std::time::Instant::now()
+                                + std::time::Duration::from_micros(spin_us);
+                            loop {
+                                if shutdown_flag.load(Acquire)
+                                    || queued_prefill_len.load(Acquire) > 0
+                                {
+                                    break;
+                                }
+                                let dec_cur = rt_probe.decoding_turns.load(Acquire);
+                                if dec_cur < 2 {
+                                    break;
+                                }
+                                let target = dec_cur.clamp(1, max_b);
+                                if queued_decode_len.load(Acquire) >= target {
+                                    break;
+                                }
+                                if std::time::Instant::now() >= spin_deadline {
+                                    break;
+                                }
+                                std::hint::spin_loop();
+                            }
+                            drop(rt_probe);
+                        }
+                    }
+
+                    // Park cleanly without holding a strong `Arc<Qwen4PeerRuntime>` so `Drop` fires.
+                    {
+                        let mut st = batch_q.lock().unwrap_or_else(|e| e.into_inner());
+                        while !st.shutdown && st.queue.is_empty() && st.prefill_queue.is_empty() {
+                            st.driver_idle = true;
+                            st = batch_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        st.driver_idle = false;
+                        if st.shutdown {
+                            st.fail_all_queued("qwen4 batch driver shutting down");
+                            queued_decode_len.store(0, std::sync::atomic::Ordering::Release);
+                            queued_prefill_len.store(0, std::sync::atomic::Ordering::Release);
+                            st.driver_active = false;
+                            break;
+                        }
+                    }
+
+                    let Some(rt) = weak.upgrade() else {
+                        let mut st = batch_q.lock().unwrap_or_else(|e| e.into_inner());
+                        st.fail_all_queued("qwen4 runtime dropped");
+                        queued_decode_len.store(0, std::sync::atomic::Ordering::Release);
+                        queued_prefill_len.store(0, std::sync::atomic::Ordering::Release);
+                        st.driver_active = false;
+                        break;
+                    };
+
+                    let step_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        rt.execute_one_batch_step_inner(true, last_decode_batch_len)
+                    }));
+                    match step_res {
+                        Ok(n_decoded) => {
+                            last_decode_batch_len = n_decoded;
+                        }
+                        Err(_) => {
+                            last_decode_batch_len = 0;
+                            tracing::error!(
+                                "qwen4-batch-driver caught panic in batch step; recovering driver loop"
+                            );
+                        }
+                    }
+                    // Release strong `Arc` before looping back to wait.
+                    drop(rt);
+                }
+            });
+        match spawn_res {
+            Ok(handle) => {
+                *self.batch_driver.lock() = Some(handle);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "failed to spawn qwen4-batch-driver thread; falling back to leader-follower mode"
+                );
+                let mut st = self.batch_q.lock().unwrap_or_else(|e| e.into_inner());
+                st.driver_active = false;
+            }
+        }
+    }
+
+    /// Cleanly stop and join the dedicated background batch-driver thread (called from `Drop`).
+    pub(super) fn stop_batch_driver(&self) {
+        self.batch_shutdown
+            .store(true, std::sync::atomic::Ordering::Release);
+        {
+            let mut st = self.batch_q.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            st.fail_all_queued("qwen4 runtime shutting down");
+            self.queued_decode_len
+                .store(0, std::sync::atomic::Ordering::Release);
+            self.queued_prefill_len
+                .store(0, std::sync::atomic::Ordering::Release);
+            self.batch_cv.notify_all();
+        }
+        if let Some(handle) = self.batch_driver.lock().take() {
+            // Avoid self-join deadlock if `Drop` fired from the driver thread releasing the last Arc.
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Enqueue one decode step into the continuous-batching coordinator and return an in-flight
+    /// `BatchStepHandle` without blocking yet. When the dedicated batch driver is active, the GPU
+    /// begins step `N+1` immediately while the caller overlaps disjoint host work (e.g. `on_delta`
+    /// SSE delivery) before calling `handle.wait()`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn submit_batch_step(
-        &self,
-        slot: &mut Qwen4SlotStateGpu,
+    pub(super) fn enqueue_batch_step_async<'a>(
+        &'a self,
+        slot: &'a mut Qwen4SlotStateGpu,
         token: u32,
-        history: &[u32],
+        history: &'a [u32],
         max_drafts: usize,
         sampling: Qwen4SamplingParams,
         passes_override: Option<usize>,
         is_background: bool,
-    ) -> Result<crate::qwen4::Qwen4SpecStepResult> {
+    ) -> BatchStepHandle<'a> {
         let passes = passes_override
             .unwrap_or_else(|| self.default_loop_passes())
             .clamp(1, self.max_passes);
-        let reply = Arc::new((
-            std::sync::atomic::AtomicBool::new(false),
-            std::sync::Mutex::new(None),
-        ));
+        let reply = ReplySlot::new_for_current_thread();
         let req = Qwen4BatchReq {
             slot_ptr: slot as *mut Qwen4SlotStateGpu,
             history_ptr: history.as_ptr(),
@@ -193,8 +529,15 @@ impl Qwen4PeerRuntime {
             is_background,
             reply: Arc::clone(&reply),
         };
-        let mut st = self.batch_q.lock().unwrap();
-        if is_background {
+        let mut st = self.batch_q.lock().unwrap_or_else(|e| e.into_inner());
+        if st.shutdown {
+            drop(st);
+            reply.complete(Err("qwen4 runtime shutting down".to_string()));
+            return BatchStepHandle::async_ready(reply);
+        }
+        if is_background || st.queue.back().is_none_or(|r| !r.is_background) {
+            // O(1) fast path for background pushes and interactive pushes when no background
+            // lanes are queued ahead of the tail.
             st.queue.push_back(req);
         } else {
             // Insert interactive turns ahead of queued background turns while preserving FIFO among interactives.
@@ -205,22 +548,93 @@ impl Qwen4PeerRuntime {
                 .unwrap_or(st.queue.len());
             st.queue.insert(pos, req);
         }
-        self.batch_cv.notify_all();
+        let qlen = st.queue.len();
+        self.queued_decode_len
+            .store(qlen, std::sync::atomic::Ordering::Release);
+        if st.driver_active {
+            // Wake the single dedicated driver ONLY when idle or when hitting its wake_target!
+            if st.driver_idle || (st.driver_coalescing && qlen >= st.wake_target) {
+                self.batch_cv.notify_one();
+            }
+            drop(st);
+            BatchStepHandle::async_ready(reply)
+        } else {
+            self.batch_cv.notify_all();
+            drop(st);
+            BatchStepHandle::legacy(self, reply)
+        }
+    }
+
+    /// Synchronous helper returning `Qwen4BatchReply` directly (zero `Vec` allocations on `K=1`).
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub(super) fn submit_batch_step_fast(
+        &self,
+        slot: &mut Qwen4SlotStateGpu,
+        token: u32,
+        history: &[u32],
+        max_drafts: usize,
+        sampling: Qwen4SamplingParams,
+        passes_override: Option<usize>,
+        is_background: bool,
+    ) -> Result<Qwen4BatchReply> {
+        self.enqueue_batch_step_async(
+            slot,
+            token,
+            history,
+            max_drafts,
+            sampling,
+            passes_override,
+            is_background,
+        )
+        .wait()
+    }
+
+    /// Legacy caller-elected leader-follower wait loop (`BARBATOS_QWEN4_ASYNC_OVERLAP=0`).
+    fn wait_legacy_reply<T>(&self, reply: &ReplySlot<T>) -> Result<T> {
+        let mut st = self.batch_q.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if reply.0.load(std::sync::atomic::Ordering::Acquire) {
+            if reply.is_ready() {
                 drop(st);
-                let mut r = reply.1.lock().unwrap_or_else(|e| e.into_inner());
-                return r.take().unwrap().map_err(|e| anyhow::anyhow!(e));
+                return reply.take_ready();
             }
             if !st.leader_active {
                 st.leader_active = true;
                 drop(st);
-                self.execute_one_batch_step();
-                st = self.batch_q.lock().unwrap();
+                self.execute_one_batch_step_legacy();
+                st = self.batch_q.lock().unwrap_or_else(|e| e.into_inner());
             } else {
-                st = self.batch_cv.wait(st).unwrap();
+                st = self.batch_cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         }
+    }
+
+    /// Submit one decode step from a concurrently decoding Qwen4 lane into the
+    /// continuous batching coordinator (`B = 1..=64` lanes share 1 weight pass,
+    /// with Batched DFlash2 speculative decoding `K = 2..=4` up to `df2_max_batch` when idle of prefill,
+    /// or piggyback mixed prefill+decode when a prefill chunk is queued!).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn submit_batch_step(
+        &self,
+        slot: &mut Qwen4SlotStateGpu,
+        token: u32,
+        history: &[u32],
+        max_drafts: usize,
+        sampling: Qwen4SamplingParams,
+        passes_override: Option<usize>,
+        is_background: bool,
+    ) -> Result<crate::qwen4::Qwen4SpecStepResult> {
+        let reply = self
+            .enqueue_batch_step_async(
+                slot,
+                token,
+                history,
+                max_drafts,
+                sampling,
+                passes_override,
+                is_background,
+            )
+            .wait()?;
+        Ok(reply.into_spec_result(token, slot))
     }
 
     /// Submit one prefill chunk into the shared continuous-batching coordinator so it piggybacks
@@ -239,10 +653,7 @@ impl Qwen4PeerRuntime {
         let passes = passes_override
             .unwrap_or_else(|| self.default_loop_passes())
             .clamp(1, self.max_passes);
-        let reply = Arc::new((
-            std::sync::atomic::AtomicBool::new(false),
-            std::sync::Mutex::new(None),
-        ));
+        let reply = ReplySlot::new_for_current_thread();
         let req = Qwen4PrefillChunkReq {
             slot_ptr: slot as *mut Qwen4SlotStateGpu,
             tokens_ptr: tokens.as_ptr(),
@@ -251,8 +662,12 @@ impl Qwen4PeerRuntime {
             is_background,
             reply: Arc::clone(&reply),
         };
-        let mut st = self.batch_q.lock().unwrap();
-        if is_background {
+        let mut st = self.batch_q.lock().unwrap_or_else(|e| e.into_inner());
+        if st.shutdown {
+            drop(st);
+            return Err(anyhow::anyhow!("qwen4 runtime shutting down"));
+        }
+        if is_background || st.prefill_queue.back().is_none_or(|r| !r.is_background) {
             st.prefill_queue.push_back(req);
         } else {
             let pos = st
@@ -262,28 +677,26 @@ impl Qwen4PeerRuntime {
                 .unwrap_or(st.prefill_queue.len());
             st.prefill_queue.insert(pos, req);
         }
-        self.batch_cv.notify_all();
-        loop {
-            if reply.0.load(std::sync::atomic::Ordering::Acquire) {
-                drop(st);
-                let mut r = reply.1.lock().unwrap_or_else(|e| e.into_inner());
-                return r.take().unwrap().map_err(|e| anyhow::anyhow!(e));
+        self.queued_prefill_len.store(
+            st.prefill_queue.len(),
+            std::sync::atomic::Ordering::Release,
+        );
+        if st.driver_active {
+            if st.driver_idle || st.driver_coalescing {
+                self.batch_cv.notify_one();
             }
-            if !st.leader_active {
-                st.leader_active = true;
-                drop(st);
-                self.execute_one_batch_step();
-                st = self.batch_q.lock().unwrap();
-            } else {
-                st = self.batch_cv.wait(st).unwrap();
-            }
+            drop(st);
+            reply.wait()
+        } else {
+            self.batch_cv.notify_all();
+            drop(st);
+            self.wait_legacy_reply(&reply)
         }
     }
 
-    /// Execute EXACTLY ONE coalesced step (Mixed piggyback, Pure decode, or Pure prefill)
-    /// and then release leadership + wake all waiting threads so no caller thread can ever
-    /// be trapped serving other threads' work after its own request has completed.
-    fn execute_one_batch_step(&self) {
+    /// Execute EXACTLY ONE coalesced step under legacy caller-elected leader mode
+    /// (`BARBATOS_QWEN4_ASYNC_OVERLAP=0`), releasing leadership via `LeaderGuard` on return/panic.
+    fn execute_one_batch_step_legacy(&self) {
         struct LeaderGuard<'a> {
             rt: &'a Qwen4PeerRuntime,
         }
@@ -295,7 +708,13 @@ impl Qwen4PeerRuntime {
             }
         }
         let _leader_guard = LeaderGuard { rt: self };
+        let _ = self.execute_one_batch_step_inner(false, 0);
+    }
 
+    /// Execute EXACTLY ONE coalesced step (Mixed piggyback, Pure decode, or Pure prefill)
+    /// and return the number of decode lanes executed in this step (used by the dedicated driver
+    /// as the adaptive `expected_returning` hint for step `N+1`).
+    fn execute_one_batch_step_inner(&self, is_driver: bool, expected_returning: usize) -> usize {
         static DISABLE_BATCH_SPEC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let allow_batch_spec = !*DISABLE_BATCH_SPEC.get_or_init(|| {
             std::env::var("BARBATOS_QWEN4_DISABLE_BATCH_SPEC").is_ok()
@@ -305,9 +724,9 @@ impl Qwen4PeerRuntime {
             .clamp(1, crate::qwen4::qwen4_max_batch_decode());
 
         let (batch, prefill_req) = {
-            let mut st = self.batch_q.lock().unwrap();
+            let mut st = self.batch_q.lock().unwrap_or_else(|e| e.into_inner());
             if st.queue.is_empty() && st.prefill_queue.is_empty() {
-                return;
+                return 0;
             }
             // Mixed prefill+decode piggyback keeps the original 24-lane cap;
             // pure decode (including paced pure-DFlash2 steps when piggyback is on cooldown)
@@ -328,39 +747,63 @@ impl Qwen4PeerRuntime {
             } else {
                 max_b
             };
-            // Brief burst coalescing: wake immediately once all active decoders are queued;
-            // allow up to 1-2ms when sibling prompts are finishing prefill or >=4 lanes are active
-            // so Linux CFS wake jitter never splits C=12 into B=11+B=1, and so a prefill chunk
-            // always catches all active decoders for piggyback execution!
-            let dec_now = self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed);
+            // Adaptive burst coalescing: wake immediately once all active decoders are queued;
+            // allow up to 1-2ms safety ceiling when sibling prompts are finishing prefill or
+            // >=4 lanes are active so Linux CFS wake jitter never splits a full batch, while
+            // tracking `wake_target` so the dedicated driver wakes on the EXACT last arrival!
+            let dec_now = self.decoding_turns.load(std::sync::atomic::Ordering::Acquire);
+            let pref_now = self
+                .prefilling_turns
+                .load(std::sync::atomic::Ordering::Relaxed);
             let wait_cap = if dec_now >= 8 {
-                std::time::Duration::from_millis(2)
-            } else if self.prefilling_turns.load(std::sync::atomic::Ordering::Relaxed) > 0
-                || dec_now >= 4
-            {
+                if expected_returning >= 8 && pref_now == 0 {
+                    // Active steady-state high-B decode: all returning workers were just unparked;
+                    // use a tighter 1.5ms ceiling if a straggler occurs while still preventing splits.
+                    std::time::Duration::from_micros(1500)
+                } else {
+                    std::time::Duration::from_millis(2)
+                }
+            } else if pref_now > 0 || dec_now >= 4 {
                 std::time::Duration::from_millis(1)
             } else {
                 std::time::Duration::from_micros(250)
             };
-            let deadline = std::time::Instant::now() + wait_cap;
-            loop {
-                let dec_cur = self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed);
-                let target = if dec_cur == 0 && !st.prefill_queue.is_empty() {
-                    0
-                } else {
-                    dec_cur.clamp(1, batch_cap)
-                };
-                if st.queue.len() >= target {
-                    break;
+            let target_now = if dec_now == 0 && !st.prefill_queue.is_empty() {
+                0
+            } else {
+                dec_now.clamp(1, batch_cap)
+            };
+            if st.queue.len() < target_now {
+                let deadline = std::time::Instant::now() + wait_cap;
+                loop {
+                    let dec_cur = self.decoding_turns.load(std::sync::atomic::Ordering::Acquire);
+                    let target = if dec_cur == 0 && !st.prefill_queue.is_empty() {
+                        0
+                    } else {
+                        dec_cur.clamp(1, batch_cap)
+                    };
+                    if st.queue.len() >= target || st.shutdown {
+                        break;
+                    }
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    if is_driver {
+                        st.driver_coalescing = true;
+                        st.wake_target = target;
+                    }
+                    let (new_st, res) = self
+                        .batch_cv
+                        .wait_timeout(st, deadline - now)
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = new_st;
+                    if res.timed_out() {
+                        break;
+                    }
                 }
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let (new_st, res) = self.batch_cv.wait_timeout(st, deadline - now).unwrap();
-                st = new_st;
-                if res.timed_out() {
-                    break;
+                if is_driver {
+                    st.driver_coalescing = false;
                 }
             }
             // Optional fairness at selection only. Never detach a waiting caller.
@@ -377,7 +820,7 @@ impl Qwen4PeerRuntime {
             let bg_defer_max_b = *BG_DEFER_MAX_B.get_or_init(|| {
                 parse_bg_defer_max_b(std::env::var("BARBATOS_QWEN4_BG_DEFER_MAX_B").ok().as_deref())
             });
-            if !st.queue.is_empty() {
+            let picked = if !st.queue.is_empty() {
                 let st_ref = &mut *st;
                 let prefill_queue = &st_ref.prefill_queue;
                 let bg_cd_snap = st_ref.bg_piggy_cd;
@@ -446,19 +889,23 @@ impl Qwen4PeerRuntime {
             } else if let Some(pr) = st.prefill_queue.pop_front() {
                 (Vec::new(), Some(pr))
             } else {
-                return;
-            }
+                return 0;
+            };
+            self.queued_decode_len
+                .store(st.queue.len(), std::sync::atomic::Ordering::Release);
+            self.queued_prefill_len
+                .store(st.prefill_queue.len(), std::sync::atomic::Ordering::Release);
+            picked
         };
 
-        // Declared AFTER `_leader_guard` so on any panic, replies are populated and `done=true`
-        // BEFORE `_leader_guard` drops to clear `leader_active` and notify `batch_cv`!
+        // RAII guards guarantee every popped request is unparked with an error on any panic!
         let mut batch_guard = BatchReplyGuard(batch);
         let mut prefill_guard = PrefillReplyGuard(prefill_req);
 
         if batch_guard.0.is_empty() {
             // Case C: pure prefill chunk (no active decoders queued).
             let Some(pr) = prefill_guard.0.take() else {
-                return;
+                return 0;
             };
             let prefill_res: Result<()> = {
                 let mut exec = self.exec.lock();
@@ -480,20 +927,27 @@ impl Qwen4PeerRuntime {
                 exec.loop_cfg.passes = orig_passes;
                 r
             };
-            {
-                let mut r = pr.reply.1.lock().unwrap_or_else(|e| e.into_inner());
-                *r = Some(prefill_res.map_err(|e| format!("{e:#}")));
-            }
-            pr.reply.0.store(true, std::sync::atomic::Ordering::Release);
+            pr.reply
+                .complete(prefill_res.map_err(|e| format!("{e:#}")));
+            0
         } else if let Some(pr) = prefill_guard.0.take() {
             // Case A: PIGGYBACK MIXED PREFILL + DECODE in ONE shared forward pass!
             // When opt-in `BARBATOS_QWEN4_MIXED_SPEC=1` is enabled and all decode lanes are
             // DFlash2-ready, fuses `P` prefill + `B*K` speculative verify into the same pass.
             let key_passes = batch_guard.0[0].passes;
             let b_len = batch_guard.0.len();
-            let toks: Vec<u32> = batch_guard.0.iter().map(|r| r.token).collect();
-            let samplings: Vec<Qwen4SamplingParams> =
-                batch_guard.0.iter().map(|r| r.sampling).collect();
+            let mut toks = [0u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+            let mut samplings =
+                [Qwen4SamplingParams::greedy(); crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+            let mut min_req_drafts = usize::MAX;
+            for (bi, req) in batch_guard.0.iter().enumerate() {
+                toks[bi] = req.token;
+                samplings[bi] = req.sampling;
+                min_req_drafts = min_req_drafts.min(req.max_drafts);
+            }
+            if b_len == 0 {
+                min_req_drafts = 0;
+            }
             let p_len = pr.tokens_len;
             static MIXED_BATCH_DRAFTS_OVERRIDE: std::sync::OnceLock<Option<usize>> =
                 std::sync::OnceLock::new();
@@ -503,24 +957,27 @@ impl Qwen4PeerRuntime {
                     .and_then(|v| v.trim().parse::<usize>().ok())
                     .map(|d| d.min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_K - 1))
             });
-            let min_req_drafts = batch_guard
-                .0
-                .iter()
-                .map(|r| r.max_drafts)
-                .min()
-                .unwrap_or(0);
-            let mixed_res: Result<Vec<crate::qwen4::Qwen4SpecStepResult>> = {
+            enum MixedOut {
+                SingleToks(Vec<u32>),
+                Spec(Vec<crate::qwen4::Qwen4SpecStepResult>),
+            }
+            let mixed_res: Result<MixedOut> = {
                 let mut exec = self.exec.lock();
                 let orig_passes = exec.loop_cfg.passes;
                 exec.loop_cfg.passes = key_passes.clamp(1, self.max_passes);
                 let prefill_slot = unsafe { &mut *pr.slot_ptr };
                 let prefill_toks =
                     unsafe { std::slice::from_raw_parts(pr.tokens_ptr, pr.tokens_len) };
-                let mut slot_refs: Vec<&mut Qwen4SlotStateGpu> = batch_guard
-                    .0
-                    .iter()
-                    .map(|r| unsafe { &mut *r.slot_ptr })
-                    .collect();
+                let mut slot_refs_uninit: [std::mem::MaybeUninit<&mut Qwen4SlotStateGpu>;
+                    crate::qwen4::QWEN4_MAX_BATCH_DECODE_64] =
+                    [const { std::mem::MaybeUninit::uninit() };
+                        crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+                for (bi, r) in batch_guard.0.iter().enumerate() {
+                    slot_refs_uninit[bi].write(unsafe { &mut *r.slot_ptr });
+                }
+                let slot_refs: &mut [&mut Qwen4SlotStateGpu] = unsafe {
+                    std::slice::from_raw_parts_mut(slot_refs_uninit.as_mut_ptr() as *mut _, b_len)
+                };
                 let has_dflash2 =
                     exec.spec_method == SpecMethod::Dflash2 && exec.dflash2.is_some();
                 let all_can_draft = if let Some(ref df2_ref) = exec.dflash2 {
@@ -543,108 +1000,116 @@ impl Qwen4PeerRuntime {
                     all_can_draft,
                 );
                 let r = if mixed_drafts >= 1 {
-                    let histories: Vec<&[u32]> = batch_guard
-                        .0
-                        .iter()
-                        .map(|r| unsafe {
-                            std::slice::from_raw_parts(r.history_ptr, r.history_len)
-                        })
-                        .collect();
+                    let mut histories: [&[u32]; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64] =
+                        [&[]; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+                    for (bi, r) in batch_guard.0.iter().enumerate() {
+                        histories[bi] =
+                            unsafe { std::slice::from_raw_parts(r.history_ptr, r.history_len) };
+                    }
                     exec.forward_mixed_prefill_spec_sampled(
                         prefill_slot,
                         prefill_toks,
-                        &mut slot_refs,
-                        &toks,
-                        &histories,
-                        &samplings,
+                        slot_refs,
+                        &toks[..b_len],
+                        &histories[..b_len],
+                        &samplings[..b_len],
                         mixed_drafts,
                         None,
                     )
+                    .map(MixedOut::Spec)
                 } else {
                     exec.forward_mixed_prefill_decode_sampled(
                         prefill_slot,
                         prefill_toks,
-                        &mut slot_refs,
-                        &toks,
-                        &samplings,
+                        slot_refs,
+                        &toks[..b_len],
+                        &samplings[..b_len],
                         None,
                     )
-                    .map(|out_toks| {
-                        out_toks
-                            .into_iter()
-                            .enumerate()
-                            .map(|(bi, tok)| crate::qwen4::Qwen4SpecStepResult {
-                                tokens: vec![tok],
-                                pos0: slot_refs[bi].pos.saturating_sub(1),
-                                prev_ple_ctx: slot_refs[bi].ple_prev_tokens,
-                                verified_block: vec![toks[bi]],
-                                n_committed: 1,
-                            })
-                            .collect()
-                    })
+                    .map(MixedOut::SingleToks)
                 };
                 if r.is_ok() {
-                    self.maybe_sample_neural_pulse(&slot_refs, &exec.stream);
+                    self.maybe_sample_neural_pulse(slot_refs, &exec.stream);
                 }
-                drop(slot_refs);
                 exec.loop_cfg.passes = orig_passes;
                 self.publish_exec_telemetry(&exec);
                 r
             };
             match mixed_res {
-                Ok(out_res) => {
+                Ok(MixedOut::SingleToks(out_toks)) => {
+                    pr.reply.complete(Ok(()));
+                    let mut out_iter = out_toks.into_iter();
+                    for req in batch_guard.0.drain(..) {
+                        let res = match out_iter.next() {
+                            Some(tok) => Ok(Qwen4BatchReply::SingleTok(tok)),
+                            None => Err(
+                                "qwen4 mixed executor returned fewer results than requests"
+                                    .to_string(),
+                            ),
+                        };
+                        req.reply.complete(res);
+                    }
                     self.piggyback_steps
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.piggyback_prefill_tokens
                         .fetch_add(p_len as u64, std::sync::atomic::Ordering::Relaxed);
                     if b_len >= 2 {
-                        let tot_toks: u64 =
-                            out_res.iter().map(|r| r.tokens.len() as u64).sum();
+                        self.batch_steps
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.batch_tokens
+                            .fetch_add(b_len as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                Ok(MixedOut::Spec(out_res)) => {
+                    let tot_toks: u64 = out_res.iter().map(|r| r.tokens.len() as u64).sum();
+                    pr.reply.complete(Ok(()));
+                    let mut out_iter = out_res.into_iter();
+                    for req in batch_guard.0.drain(..) {
+                        let res = match out_iter.next() {
+                            Some(sr) => Ok(Qwen4BatchReply::Spec(sr)),
+                            None => Err(
+                                "qwen4 mixed executor returned fewer results than requests"
+                                    .to_string(),
+                            ),
+                        };
+                        req.reply.complete(res);
+                    }
+                    self.piggyback_steps
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.piggyback_prefill_tokens
+                        .fetch_add(p_len as u64, std::sync::atomic::Ordering::Relaxed);
+                    if b_len >= 2 {
                         self.batch_steps
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         self.batch_tokens
                             .fetch_add(tot_toks, std::sync::atomic::Ordering::Relaxed);
                     }
-                    {
-                        let mut rp = pr.reply.1.lock().unwrap_or_else(|e| e.into_inner());
-                        *rp = Some(Ok(()));
-                    }
-                    pr.reply.0.store(true, std::sync::atomic::Ordering::Release);
-                    let mut out_iter = out_res.into_iter();
-                    for req in batch_guard.0.drain(..) {
-                        {
-                            let mut r = req.reply.1.lock().unwrap_or_else(|e| e.into_inner());
-                            *r = Some(match out_iter.next() {
-                                Some(res) => Ok(res),
-                                None => Err("qwen4 mixed executor returned fewer results than requests".to_string()),
-                            });
-                        }
-                        req.reply.0.store(true, std::sync::atomic::Ordering::Release);
-                    }
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
-                    {
-                        let mut rp = pr.reply.1.lock().unwrap_or_else(|e| e.into_inner());
-                        *rp = Some(Err(msg.clone()));
-                    }
-                    pr.reply.0.store(true, std::sync::atomic::Ordering::Release);
+                    pr.reply.complete(Err(msg.clone()));
                     for req in batch_guard.0.drain(..) {
-                        {
-                            let mut r = req.reply.1.lock().unwrap_or_else(|e| e.into_inner());
-                            *r = Some(Err(msg.clone()));
-                        }
-                        req.reply.0.store(true, std::sync::atomic::Ordering::Release);
+                        req.reply.complete(Err(msg.clone()));
                     }
                 }
             }
+            b_len
         } else {
             // Case B: Pure decode batch (CUDA-Graphed continuous batch or DFlash2 speculative).
             let key_passes = batch_guard.0[0].passes;
             let b_len = batch_guard.0.len();
-            let toks: Vec<u32> = batch_guard.0.iter().map(|r| r.token).collect();
-            let samplings: Vec<Qwen4SamplingParams> =
-                batch_guard.0.iter().map(|r| r.sampling).collect();
+            let mut toks = [0u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+            let mut samplings =
+                [Qwen4SamplingParams::greedy(); crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+            let mut min_req_drafts = usize::MAX;
+            for (bi, req) in batch_guard.0.iter().enumerate() {
+                toks[bi] = req.token;
+                samplings[bi] = req.sampling;
+                min_req_drafts = min_req_drafts.min(req.max_drafts);
+            }
+            if b_len == 0 {
+                min_req_drafts = 0;
+            }
             static BATCH_DRAFTS_OVERRIDE: std::sync::OnceLock<Option<usize>> =
                 std::sync::OnceLock::new();
             let env_d_override = *BATCH_DRAFTS_OVERRIDE.get_or_init(|| {
@@ -659,31 +1124,34 @@ impl Qwen4PeerRuntime {
             });
             let policy_cap =
                 Self::adaptive_batch_draft_cap(b_len, self.df2_max_batch, env_d_override);
-            let min_drafts = batch_guard
-                .0
-                .iter()
-                .map(|r| r.max_drafts)
-                .min()
-                .unwrap_or(0)
-                .min(policy_cap);
-            let step_res: Result<Vec<crate::qwen4::Qwen4SpecStepResult>> = {
+            let min_drafts = min_req_drafts.min(policy_cap);
+            enum BatchExecOut {
+                SingleToks([u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64]),
+                Spec(Vec<crate::qwen4::Qwen4SpecStepResult>),
+            }
+            let step_res: Result<BatchExecOut> = {
                 let mut exec = self.exec.lock();
                 let orig_passes = exec.loop_cfg.passes;
                 exec.loop_cfg.passes = key_passes.clamp(1, self.max_passes);
-                let mut slot_refs: Vec<&mut Qwen4SlotStateGpu> = batch_guard
-                    .0
-                    .iter()
-                    .map(|r| unsafe { &mut *r.slot_ptr })
-                    .collect();
-                let histories: Vec<&[u32]> = batch_guard
-                    .0
-                    .iter()
-                    .map(|r| unsafe { std::slice::from_raw_parts(r.history_ptr, r.history_len) })
-                    .collect();
-                let t_ctrl = std::time::Instant::now();
+                let mut slot_refs_uninit: [std::mem::MaybeUninit<&mut Qwen4SlotStateGpu>;
+                    crate::qwen4::QWEN4_MAX_BATCH_DECODE_64] =
+                    [const { std::mem::MaybeUninit::uninit() };
+                        crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+                for (bi, r) in batch_guard.0.iter().enumerate() {
+                    slot_refs_uninit[bi].write(unsafe { &mut *r.slot_ptr });
+                }
+                let slot_refs: &mut [&mut Qwen4SlotStateGpu] = unsafe {
+                    std::slice::from_raw_parts_mut(slot_refs_uninit.as_mut_ptr() as *mut _, b_len)
+                };
+                let t_ctrl = if use_learned_draft {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
                 let mut ctrl_was_probe = false;
                 let mut ctrl_ran_drafts = 0usize;
-                let mut ctrl_gpu_mask: Option<[bool; crate::qwen4::QWEN4_BATCH_SPEC_MAX_B_SPEC24]> = None;
+                let mut ctrl_gpu_mask: Option<[bool; crate::qwen4::QWEN4_BATCH_SPEC_MAX_B_SPEC24]> =
+                    None;
 
                 let r = if b_len >= 2
                     && b_len <= exec.df2_max_batch.min(crate::qwen4::qwen4_batch_spec_max_b())
@@ -700,38 +1168,41 @@ impl Qwen4PeerRuntime {
                         min_drafts
                     };
                     if chosen_drafts >= 1 {
+                        let mut histories: [&[u32]; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64] =
+                            [&[]; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+                        for (bi, r) in batch_guard.0.iter().enumerate() {
+                            histories[bi] = unsafe {
+                                std::slice::from_raw_parts(r.history_ptr, r.history_len)
+                            };
+                        }
                         let out = exec.speculative_batch_step_sampled(
-                            &mut slot_refs,
-                            &toks,
-                            &histories,
-                            &samplings,
+                            slot_refs,
+                            &toks[..b_len],
+                            &histories[..b_len],
+                            &samplings[..b_len],
                             chosen_drafts,
                         );
                         ctrl_ran_drafts = exec.last_batch_eff_drafts;
                         ctrl_gpu_mask = Some(exec.last_batch_gpu_mask);
-                        out
+                        out.map(BatchExecOut::Spec)
                     } else {
-                        exec.forward_batch_1tok_sampled(&mut slot_refs, &toks, &samplings)
-                            .map(|out_toks| {
-                                out_toks
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(bi, tok)| crate::qwen4::Qwen4SpecStepResult {
-                                        tokens: vec![tok],
-                                        pos0: slot_refs[bi].pos.saturating_sub(1),
-                                        prev_ple_ctx: slot_refs[bi].ple_prev_tokens,
-                                        verified_block: vec![toks[bi]],
-                                        n_committed: 1,
-                                    })
-                                    .collect()
-                            })
+                        let mut out_toks = [0u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+                        exec.forward_batch_1tok_sampled_into(
+                            slot_refs,
+                            &toks[..b_len],
+                            &samplings[..b_len],
+                            None,
+                            &mut out_toks[..b_len],
+                        )
+                        .map(|()| BatchExecOut::SingleToks(out_toks))
                     }
                 } else if b_len == 1
                     && batch_guard.0[0].max_drafts >= 1
                     && exec.has_active_drafter()
                     && (!batch_guard.0[0].is_background
                         || (self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed) <= 1
-                            && self.prefilling_turns.load(std::sync::atomic::Ordering::Relaxed) == 0))
+                            && self.prefilling_turns.load(std::sync::atomic::Ordering::Relaxed)
+                                == 0))
                 {
                     let max_d = batch_guard.0[0]
                         .max_drafts
@@ -745,102 +1216,116 @@ impl Qwen4PeerRuntime {
                         max_d
                     };
                     if chosen_d >= 1 {
+                        let hist0 = unsafe {
+                            std::slice::from_raw_parts(
+                                batch_guard.0[0].history_ptr,
+                                batch_guard.0[0].history_len,
+                            )
+                        };
                         let out = exec.speculative_step_sampled(
                             slot_refs[0],
                             toks[0],
                             chosen_d,
                             samplings[0],
-                            histories[0],
+                            hist0,
                         );
                         if let Ok(ref res) = out {
                             ctrl_ran_drafts = effective_step_drafts(res);
                         }
-                        out.map(|res| vec![res])
+                        out.map(|res| BatchExecOut::Spec(vec![res]))
                     } else {
-                        exec.forward_batch_1tok_sampled(&mut slot_refs, &toks, &samplings)
-                            .map(|out_toks| {
-                                vec![crate::qwen4::Qwen4SpecStepResult {
-                                    tokens: vec![out_toks[0]],
-                                    pos0: slot_refs[0].pos.saturating_sub(1),
-                                    prev_ple_ctx: slot_refs[0].ple_prev_tokens,
-                                    verified_block: vec![toks[0]],
-                                    n_committed: 1,
-                                }]
-                            })
+                        let mut out_toks = [0u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+                        exec.forward_batch_1tok_sampled_into(
+                            slot_refs,
+                            &toks[..b_len],
+                            &samplings[..b_len],
+                            None,
+                            &mut out_toks[..b_len],
+                        )
+                        .map(|()| BatchExecOut::SingleToks(out_toks))
                     }
                 } else {
-                    exec.forward_batch_1tok_sampled(&mut slot_refs, &toks, &samplings)
-                        .map(|out_toks| {
-                            out_toks
-                                .into_iter()
-                                .enumerate()
-                                .map(|(bi, tok)| crate::qwen4::Qwen4SpecStepResult {
-                                    tokens: vec![tok],
-                                    pos0: slot_refs[bi].pos.saturating_sub(1),
-                                    prev_ple_ctx: slot_refs[bi].ple_prev_tokens,
-                                    verified_block: vec![toks[bi]],
-                                    n_committed: 1,
-                                })
-                                .collect()
-                        })
+                    let mut out_toks = [0u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+                    exec.forward_batch_1tok_sampled_into(
+                        slot_refs,
+                        &toks[..b_len],
+                        &samplings[..b_len],
+                        None,
+                        &mut out_toks[..b_len],
+                    )
+                    .map(|()| BatchExecOut::SingleToks(out_toks))
                 };
-                if use_learned_draft && b_len <= crate::qwen4::qwen4_batch_spec_max_b() {
-                    if let Ok(ref step_vec) = r {
-                        let elapsed_ms = t_ctrl.elapsed().as_secs_f64() * 1000.0;
-                        let keep_lens: Vec<usize> = step_vec.iter().map(|s| s.n_committed).collect();
-                        let mask_slice = ctrl_gpu_mask.as_ref().map(|m| &m[..b_len]);
-                        exec.draft_controller.observe_step(
-                            b_len,
-                            ctrl_ran_drafts,
-                            &keep_lens,
-                            elapsed_ms,
-                            ctrl_was_probe,
-                            mask_slice,
-                        );
+                if let Some(t_c) = t_ctrl {
+                    if b_len <= crate::qwen4::qwen4_batch_spec_max_b() {
+                        if let Ok(ref step_out) = r {
+                            let elapsed_ms = t_c.elapsed().as_secs_f64() * 1000.0;
+                            let mut keep_lens = [1usize; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+                            if let BatchExecOut::Spec(ref step_vec) = step_out {
+                                for (bi, s) in step_vec.iter().enumerate() {
+                                    keep_lens[bi] = s.n_committed;
+                                }
+                            }
+                            let mask_slice = ctrl_gpu_mask.as_ref().map(|m| &m[..b_len]);
+                            exec.draft_controller.observe_step(
+                                b_len,
+                                ctrl_ran_drafts,
+                                &keep_lens[..b_len],
+                                elapsed_ms,
+                                ctrl_was_probe,
+                                mask_slice,
+                            );
+                        }
                     }
                 }
                 if r.is_ok() {
-                    self.maybe_sample_neural_pulse(&slot_refs, &exec.stream);
+                    self.maybe_sample_neural_pulse(slot_refs, &exec.stream);
                 }
-                drop(slot_refs);
                 exec.loop_cfg.passes = orig_passes;
                 self.publish_exec_telemetry(&exec);
                 r
             };
-            if let Ok(ref res_vec) = step_res {
-                if b_len >= 2 {
-                    let tot_toks: u64 = res_vec.iter().map(|r| r.tokens.len() as u64).sum();
-                    self.batch_steps
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.batch_tokens
-                        .fetch_add(tot_toks, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
+            // Dispatch all per-lane replies FIRST (zero-alloc unpark!) before updating relaxed telemetry
+            // so all B workers begin decoding/re-submitting immediately!
             match step_res {
-                Ok(out_res) => {
+                Ok(BatchExecOut::SingleToks(out_toks)) => {
+                    for (bi, req) in batch_guard.0.drain(..).enumerate() {
+                        req.reply.complete(Ok(Qwen4BatchReply::SingleTok(out_toks[bi])));
+                    }
+                    if b_len >= 2 {
+                        self.batch_steps
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.batch_tokens
+                            .fetch_add(b_len as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                Ok(BatchExecOut::Spec(out_res)) => {
+                    let tot_toks: u64 = out_res.iter().map(|r| r.tokens.len() as u64).sum();
                     let mut out_iter = out_res.into_iter();
                     for req in batch_guard.0.drain(..) {
-                        {
-                            let mut r = req.reply.1.lock().unwrap_or_else(|e| e.into_inner());
-                            *r = Some(match out_iter.next() {
-                                Some(res) => Ok(res),
-                                None => Err("qwen4 batch executor returned fewer results than requests".to_string()),
-                            });
-                        }
-                        req.reply.0.store(true, std::sync::atomic::Ordering::Release);
+                        let res = match out_iter.next() {
+                            Some(sr) => Ok(Qwen4BatchReply::Spec(sr)),
+                            None => Err(
+                                "qwen4 batch executor returned fewer results than requests"
+                                    .to_string(),
+                            ),
+                        };
+                        req.reply.complete(res);
+                    }
+                    if b_len >= 2 {
+                        self.batch_steps
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.batch_tokens
+                            .fetch_add(tot_toks, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
                     for req in batch_guard.0.drain(..) {
-                        {
-                            let mut r = req.reply.1.lock().unwrap_or_else(|e| e.into_inner());
-                            *r = Some(Err(msg.clone()));
-                        }
-                        req.reply.0.store(true, std::sync::atomic::Ordering::Release);
+                        req.reply.complete(Err(msg.clone()));
                     }
                 }
             }
+            b_len
         }
     }
 
@@ -1476,10 +1961,7 @@ mod tests {
 
     #[test]
     fn batch_reply_guard_wakes_follower_with_error_on_leader_panic() {
-        let reply = Arc::new((
-            std::sync::atomic::AtomicBool::new(false),
-            std::sync::Mutex::new(None),
-        ));
+        let reply = ReplySlot::new_for_current_thread();
         let req = Qwen4BatchReq {
             slot_ptr: std::ptr::null_mut(),
             history_ptr: std::ptr::null(),
@@ -1499,11 +1981,10 @@ mod tests {
         }));
         assert!(panic_res.is_err());
 
-        assert!(reply.0.load(std::sync::atomic::Ordering::Acquire));
-        let guard = reply.1.lock().unwrap();
-        let res = guard.as_ref().expect("guard Drop must populate reply");
+        assert!(reply.is_ready());
+        let res = reply.take_ready();
         assert!(res.is_err());
-        assert!(res.as_ref().unwrap_err().contains("panicked"));
+        assert!(res.err().unwrap().to_string().contains("panicked"));
     }
 
     #[test]
@@ -1699,10 +2180,7 @@ mod tests {
 
     #[test]
     fn prefill_reply_guard_wakes_submitter_on_leader_panic() {
-        let reply = Arc::new((
-            std::sync::atomic::AtomicBool::new(false),
-            std::sync::Mutex::new(None),
-        ));
+        let reply = ReplySlot::new_for_current_thread();
         let req = Qwen4PrefillChunkReq {
             slot_ptr: std::ptr::null_mut(),
             tokens_ptr: std::ptr::null(),
@@ -1717,11 +2195,524 @@ mod tests {
         }));
         assert!(panic_res.is_err());
 
-        assert!(reply.0.load(std::sync::atomic::Ordering::Acquire));
-        let guard = reply.1.lock().unwrap();
-        let res = guard.as_ref().expect("guard Drop must populate prefill reply");
+        assert!(reply.is_ready());
+        let res = reply.take_ready();
         assert!(res.is_err());
-        assert!(res.as_ref().unwrap_err().contains("panicked"));
+        assert!(res.err().unwrap().to_string().contains("panicked"));
+    }
+
+    #[test]
+    fn prefill_reply_guard_unparks_blocked_worker_thread_on_leader_panic() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let reply = ReplySlot::<()>::new_for_current_thread();
+            let req = Qwen4PrefillChunkReq {
+                slot_ptr: std::ptr::null_mut(),
+                tokens_ptr: std::ptr::null(),
+                tokens_len: 0,
+                passes: 1,
+                is_background: false,
+                reply: Arc::clone(&reply),
+            };
+            tx.send(req).unwrap();
+            reply.wait()
+        });
+        let req = rx.recv().unwrap();
+        // Give the worker thread a moment to park before simulating leader panic.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = PrefillReplyGuard(Some(req));
+            panic!("simulated cross-thread leader panic");
+        }));
+        assert!(panic_res.is_err());
+        let worker_res = worker.join().unwrap();
+        assert!(worker_res.is_err());
+        assert!(worker_res.unwrap_err().to_string().contains("panicked"));
+    }
+
+    /// Lightweight CPU harness mirroring `Qwen4PeerRuntime`'s dedicated `"qwen4-batch-driver"`
+    /// state machine (`ReplySlot` park/unpark + selective `wake_target` + lock-free adaptive spin
+    /// + `catch_unwind` recovery + clean `Drop` join) so 64-thread concurrency, panic recovery,
+    /// thread-leak-free shutdown, and scheduling latency can be verified without loading a 35B model.
+    struct MockAsyncBatchDriver {
+        q: Arc<std::sync::Mutex<MockDriverQueue>>,
+        cv: Arc<std::sync::Condvar>,
+        queued_len: Arc<std::sync::atomic::AtomicUsize>,
+        decoding_turns: Arc<std::sync::atomic::AtomicUsize>,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+        driver_exited: Arc<std::sync::atomic::AtomicBool>,
+        steps_executed: Arc<std::sync::atomic::AtomicUsize>,
+        handle: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
+    }
+
+    struct MockDriverReq {
+        lane_id: u32,
+        token: u32,
+        reply: Arc<ReplySlot<u32>>,
+    }
+
+    struct MockReplyGuard(Vec<MockDriverReq>);
+    impl Drop for MockReplyGuard {
+        fn drop(&mut self) {
+            for req in self.0.drain(..) {
+                req.reply
+                    .complete(Err("qwen4 batch leader panicked".to_string()));
+            }
+        }
+    }
+
+    struct MockDriverQueue {
+        driver_idle: bool,
+        driver_coalescing: bool,
+        wake_target: usize,
+        shutdown: bool,
+        queue: std::collections::VecDeque<MockDriverReq>,
+    }
+
+    impl MockAsyncBatchDriver {
+        fn new(max_b: usize, panic_on_step: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+            let q = Arc::new(std::sync::Mutex::new(MockDriverQueue {
+                driver_idle: false,
+                driver_coalescing: false,
+                wake_target: 0,
+                shutdown: false,
+                queue: std::collections::VecDeque::with_capacity(max_b),
+            }));
+            let cv = Arc::new(std::sync::Condvar::new());
+            let queued_len = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let decoding_turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let driver_exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let steps_executed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+            let q_d = Arc::clone(&q);
+            let cv_d = Arc::clone(&cv);
+            let qlen_d = Arc::clone(&queued_len);
+            let dec_d = Arc::clone(&decoding_turns);
+            let shut_d = Arc::clone(&shutdown);
+            let exited_d = Arc::clone(&driver_exited);
+            let steps_d = Arc::clone(&steps_executed);
+            let handle = std::thread::Builder::new()
+                .name("qwen4-mock-driver".to_string())
+                .spawn(move || {
+                    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+                    let mut last_b = 0usize;
+                    loop {
+                        if last_b >= 2 && !shut_d.load(Acquire) {
+                            let spin_deadline = std::time::Instant::now()
+                                + std::time::Duration::from_micros(80);
+                            loop {
+                                if shut_d.load(Acquire) {
+                                    break;
+                                }
+                                let dec_cur = dec_d.load(Acquire);
+                                if dec_cur < 2 {
+                                    break;
+                                }
+                                let target = dec_cur.clamp(1, max_b);
+                                if qlen_d.load(Acquire) >= target {
+                                    break;
+                                }
+                                if std::time::Instant::now() >= spin_deadline {
+                                    break;
+                                }
+                                std::hint::spin_loop();
+                            }
+                        }
+
+                        let batch = {
+                            let mut st = q_d.lock().unwrap_or_else(|e| e.into_inner());
+                            while !st.shutdown && st.queue.is_empty() {
+                                st.driver_idle = true;
+                                st = cv_d.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            st.driver_idle = false;
+                            if st.shutdown {
+                                for r in st.queue.drain(..) {
+                                    r.reply.complete(Err("shutdown".to_string()));
+                                }
+                                qlen_d.store(0, Release);
+                                break;
+                            }
+                            let dec_now = dec_d.load(Acquire).clamp(1, max_b);
+                            if st.queue.len() < dec_now {
+                                let deadline = std::time::Instant::now()
+                                    + std::time::Duration::from_micros(1500);
+                                loop {
+                                    let target = dec_d.load(Acquire).clamp(1, max_b);
+                                    if st.queue.len() >= target || st.shutdown {
+                                        break;
+                                    }
+                                    let now = std::time::Instant::now();
+                                    if now >= deadline {
+                                        break;
+                                    }
+                                    st.driver_coalescing = true;
+                                    st.wake_target = target;
+                                    let (new_st, res) = cv_d
+                                        .wait_timeout(st, deadline - now)
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    st = new_st;
+                                    if res.timed_out() {
+                                        break;
+                                    }
+                                }
+                                st.driver_coalescing = false;
+                            }
+                            let take_n = st.queue.len().min(max_b);
+                            let b: Vec<MockDriverReq> = st.queue.drain(..take_n).collect();
+                            qlen_d.store(st.queue.len(), Release);
+                            b
+                        };
+
+                        let step_idx = steps_d.fetch_add(1, Relaxed) + 1;
+                        let b_len = batch.len();
+                        let should_panic = panic_on_step.load(Acquire) == step_idx;
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            let mut guard = MockReplyGuard(batch);
+                            if should_panic {
+                                panic!("simulated driver step panic at step {step_idx}");
+                            }
+                            for req in guard.0.drain(..) {
+                                let out = req.token.wrapping_mul(31).wrapping_add(req.lane_id);
+                                req.reply.complete(Ok(out));
+                            }
+                        }));
+                        last_b = if res.is_ok() { b_len } else { 0 };
+                    }
+                    exited_d.store(true, Release);
+                })
+                .unwrap();
+
+            Self {
+                q,
+                cv,
+                queued_len,
+                decoding_turns,
+                shutdown,
+                driver_exited,
+                steps_executed,
+                handle: parking_lot::Mutex::new(Some(handle)),
+            }
+        }
+
+        fn submit(&self, lane_id: u32, token: u32) -> Result<u32> {
+            use std::sync::atomic::Ordering::Release;
+            let reply = ReplySlot::new_for_current_thread();
+            {
+                let mut st = self.q.lock().unwrap_or_else(|e| e.into_inner());
+                if st.shutdown {
+                    return Err(anyhow::anyhow!("shutdown"));
+                }
+                st.queue.push_back(MockDriverReq {
+                    lane_id,
+                    token,
+                    reply: Arc::clone(&reply),
+                });
+                let qlen = st.queue.len();
+                self.queued_len.store(qlen, Release);
+                if st.driver_idle || (st.driver_coalescing && qlen >= st.wake_target) {
+                    self.cv.notify_one();
+                }
+            }
+            reply.wait()
+        }
+    }
+
+    impl Drop for MockAsyncBatchDriver {
+        fn drop(&mut self) {
+            self.shutdown
+                .store(true, std::sync::atomic::Ordering::Release);
+            {
+                let mut st = self.q.lock().unwrap_or_else(|e| e.into_inner());
+                st.shutdown = true;
+                for r in st.queue.drain(..) {
+                    r.reply.complete(Err("shutdown".to_string()));
+                }
+                self.queued_len
+                    .store(0, std::sync::atomic::Ordering::Release);
+                self.cv.notify_all();
+            }
+            if let Some(h) = self.handle.lock().take() {
+                if h.thread().id() != std::thread::current().id() {
+                    let _ = h.join();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn async_driver_64_threads_zero_deadlock_and_exact_per_lane_replies() {
+        const N_LANES: usize = 64;
+        const STEPS: u32 = 80;
+        let driver = Arc::new(MockAsyncBatchDriver::new(
+            N_LANES,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        ));
+        driver
+            .decoding_turns
+            .store(N_LANES, std::sync::atomic::Ordering::Release);
+        let barrier = Arc::new(std::sync::Barrier::new(N_LANES));
+
+        let mut handles = Vec::with_capacity(N_LANES);
+        for lane in 0..N_LANES as u32 {
+            let drv = Arc::clone(&driver);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                let mut tok = lane + 100;
+                for _ in 0..STEPS {
+                    let expected = tok.wrapping_mul(31).wrapping_add(lane);
+                    let got = drv.submit(lane, tok).expect("batch step must succeed");
+                    assert_eq!(got, expected);
+                    tok = got;
+                }
+                drv.decoding_turns
+                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                let _g = drv.q.lock().unwrap_or_else(|e| e.into_inner());
+                drv.cv.notify_all();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(driver.steps_executed.load(std::sync::atomic::Ordering::Relaxed) >= STEPS as usize);
+    }
+
+    #[test]
+    fn async_driver_recovers_from_leader_panic_and_wakes_all_64_waiters() {
+        const N_LANES: usize = 64;
+        let panic_step = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let driver = Arc::new(MockAsyncBatchDriver::new(N_LANES, Arc::clone(&panic_step)));
+        driver
+            .decoding_turns
+            .store(N_LANES, std::sync::atomic::Ordering::Release);
+        let bar1 = Arc::new(std::sync::Barrier::new(N_LANES));
+        let bar2 = Arc::new(std::sync::Barrier::new(N_LANES));
+        let err_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let mut handles = Vec::with_capacity(N_LANES);
+        for lane in 0..N_LANES as u32 {
+            let drv = Arc::clone(&driver);
+            let b1 = Arc::clone(&bar1);
+            let b2 = Arc::clone(&bar2);
+            let ec = Arc::clone(&err_count);
+            handles.push(std::thread::spawn(move || {
+                b1.wait();
+                // Round 1: step 1 panics; every follower in step 1 must wake with error (no hang!).
+                let r1 = drv.submit(lane, 7);
+                if let Err(e) = r1 {
+                    assert!(e.to_string().contains("panicked"));
+                    ec.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                // Wait for all 64 threads to clear round 1, then verify round 2 succeeds cleanly!
+                b2.wait();
+                let r2 = drv.submit(lane, 42).expect("driver must recover after panic");
+                assert_eq!(r2, 42u32.wrapping_mul(31).wrapping_add(lane));
+                drv.decoding_turns
+                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                let _g = drv.q.lock().unwrap_or_else(|e| e.into_inner());
+                drv.cv.notify_all();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(
+            err_count.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+            "at least one lane must observe the simulated step-1 panic"
+        );
+    }
+
+    #[test]
+    fn async_driver_clean_drop_shutdown_joins_without_thread_leak() {
+        for round in 0..8 {
+            let driver = MockAsyncBatchDriver::new(
+                64,
+                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            );
+            let exited = Arc::clone(&driver.driver_exited);
+            if round % 2 == 1 {
+                driver
+                    .decoding_turns
+                    .store(1, std::sync::atomic::Ordering::Release);
+                assert_eq!(driver.submit(3, 10).unwrap(), 10 * 31 + 3);
+                driver
+                    .decoding_turns
+                    .store(0, std::sync::atomic::Ordering::Release);
+            }
+            drop(driver);
+            assert!(
+                exited.load(std::sync::atomic::Ordering::Acquire),
+                "driver thread must exit and be joined cleanly on Drop (round {round})"
+            );
+        }
+    }
+
+    #[test]
+    fn bench_64_thread_scheduler_roundtrip_overhead() {
+        const N_LANES: usize = 64;
+        const STEPS: u32 = 120;
+
+        // 1. Legacy baseline: shared `batch_cv.notify_all()` on every enqueue + caller-elected
+        //    `LeaderGuard` re-election on every step + all 63 followers re-acquiring `batch_q`.
+        struct LegacyReq {
+            lane_id: u32,
+            token: u32,
+            reply: Arc<(
+                std::sync::atomic::AtomicBool,
+                std::sync::Mutex<Option<u32>>,
+            )>,
+        }
+        struct LegacyQueue {
+            leader_active: bool,
+            queue: std::collections::VecDeque<LegacyReq>,
+        }
+        let legacy_q = Arc::new(std::sync::Mutex::new(LegacyQueue {
+            leader_active: false,
+            queue: std::collections::VecDeque::with_capacity(N_LANES),
+        }));
+        let legacy_cv = Arc::new(std::sync::Condvar::new());
+        let legacy_dec = Arc::new(std::sync::atomic::AtomicUsize::new(N_LANES));
+        let bar_leg = Arc::new(std::sync::Barrier::new(N_LANES));
+        let t_leg_start = std::time::Instant::now();
+        {
+            let mut hs = Vec::with_capacity(N_LANES);
+            for lane in 0..N_LANES as u32 {
+                let q = Arc::clone(&legacy_q);
+                let cv = Arc::clone(&legacy_cv);
+                let dec = Arc::clone(&legacy_dec);
+                let bar = Arc::clone(&bar_leg);
+                hs.push(std::thread::spawn(move || {
+                    bar.wait();
+                    let mut tok = lane;
+                    for _ in 0..STEPS {
+                        let reply = Arc::new((
+                            std::sync::atomic::AtomicBool::new(false),
+                            std::sync::Mutex::new(None),
+                        ));
+                        let mut st = q.lock().unwrap();
+                        st.queue.push_back(LegacyReq {
+                            lane_id: lane,
+                            token: tok,
+                            reply: Arc::clone(&reply),
+                        });
+                        cv.notify_all();
+                        loop {
+                            if reply.0.load(std::sync::atomic::Ordering::Acquire) {
+                                drop(st);
+                                tok = reply.1.lock().unwrap().take().unwrap();
+                                break;
+                            }
+                            if !st.leader_active {
+                                st.leader_active = true;
+                                let target = dec.load(std::sync::atomic::Ordering::Relaxed).clamp(1, N_LANES);
+                                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
+                                while st.queue.len() < target {
+                                    let now = std::time::Instant::now();
+                                    if now >= deadline {
+                                        break;
+                                    }
+                                    let (nst, res) = cv.wait_timeout(st, deadline - now).unwrap();
+                                    st = nst;
+                                    if res.timed_out() {
+                                        break;
+                                    }
+                                }
+                                let batch: Vec<LegacyReq> = st.queue.drain(..).collect();
+                                drop(st);
+                                for r in batch {
+                                    let out = r.token.wrapping_mul(31).wrapping_add(r.lane_id);
+                                    *r.reply.1.lock().unwrap() = Some(out);
+                                    r.reply.0.store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                st = q.lock().unwrap();
+                                st.leader_active = false;
+                                cv.notify_all();
+                            } else {
+                                st = cv.wait(st).unwrap();
+                            }
+                        }
+                    }
+                    dec.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    cv.notify_all();
+                }));
+            }
+            for h in hs {
+                h.join().unwrap();
+            }
+        }
+        let legacy_us_per_step = t_leg_start.elapsed().as_secs_f64() * 1e6 / (STEPS as f64);
+
+        // 2. New dedicated batch driver + per-request `ReplySlot` park/unpark + selective wakeup.
+        let driver = Arc::new(MockAsyncBatchDriver::new(
+            N_LANES,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        ));
+        driver
+            .decoding_turns
+            .store(N_LANES, std::sync::atomic::Ordering::Release);
+        let bar_new = Arc::new(std::sync::Barrier::new(N_LANES));
+        let t_new_start = std::time::Instant::now();
+        {
+            let mut hs = Vec::with_capacity(N_LANES);
+            for lane in 0..N_LANES as u32 {
+                let drv = Arc::clone(&driver);
+                let bar = Arc::clone(&bar_new);
+                hs.push(std::thread::spawn(move || {
+                    bar.wait();
+                    let mut tok = lane;
+                    for _ in 0..STEPS {
+                        tok = drv.submit(lane, tok).unwrap();
+                    }
+                    drv.decoding_turns
+                        .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    let _g = drv.q.lock().unwrap_or_else(|e| e.into_inner());
+                    drv.cv.notify_all();
+                }));
+            }
+            for h in hs {
+                h.join().unwrap();
+            }
+        }
+        let new_us_per_step = t_new_start.elapsed().as_secs_f64() * 1e6 / (STEPS as f64);
+        let speedup = legacy_us_per_step / new_us_per_step.max(1e-3);
+        eprintln!(
+            "[qwen4-sched-bench C={N_LANES} steps={STEPS}] legacy={legacy_us_per_step:.1} us/step vs async_driver={new_us_per_step:.1} us/step ({speedup:.2}x faster)"
+        );
+        // Dedicated driver + per-request park/unpark must avoid the O(B^2) condvar stampede.
+        assert!(
+            new_us_per_step < legacy_us_per_step,
+            "expected async_driver ({new_us_per_step:.1} us/step) < legacy ({legacy_us_per_step:.1} us/step)"
+        );
+    }
+
+    #[test]
+    fn batch_step_handle_drop_waits_for_driver_completion_when_callback_panics() {
+        let reply = ReplySlot::<Qwen4BatchReply>::new_for_current_thread();
+        let driver_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reply_bg = Arc::clone(&reply);
+        let done_bg = Arc::clone(&driver_done);
+
+        // Simulate a GPU batch driver that finishes 8ms after enqueue, while the worker's
+        // overlapping `on_delta` callback panics immediately.
+        let bg = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            done_bg.store(true, std::sync::atomic::Ordering::Release);
+            reply_bg.complete(Ok(Qwen4BatchReply::SingleTok(77)));
+        });
+
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _handle = BatchStepHandle::async_ready(reply);
+            panic!("simulated on_delta callback panic during overlap");
+        }));
+        assert!(panic_res.is_err());
+        // `BatchStepHandle::drop` MUST have waited for the driver to finish before unwinding!
+        assert!(
+            driver_done.load(std::sync::atomic::Ordering::Acquire),
+            "BatchStepHandle::drop must block until GPU driver completes before releasing slot/history borrows"
+        );
+        bg.join().unwrap();
     }
 
 }
@@ -1941,10 +2932,7 @@ mod bm_queue_tests {
             sampling: Qwen4SamplingParams::greedy(),
             passes,
             is_background,
-            reply: Arc::new((
-                std::sync::atomic::AtomicBool::new(false),
-                std::sync::Mutex::new(None),
-            )),
+            reply: ReplySlot::new_for_current_thread(),
         }
     }
 
@@ -2105,10 +3093,7 @@ mod bm_queue_tests {
             tokens_len: 256,
             passes,
             is_background,
-            reply: Arc::new((
-                std::sync::atomic::AtomicBool::new(false),
-                std::sync::Mutex::new(None),
-            )),
+            reply: ReplySlot::new_for_current_thread(),
         };
 
         // Background prefill queued, but bg_cd = 2 (paced pure-DFlash2 step!):
@@ -2234,10 +3219,7 @@ mod bm_queue_tests {
             tokens_len,
             passes: 1,
             is_background,
-            reply: Arc::new((
-                std::sync::atomic::AtomicBool::new(false),
-                std::sync::Mutex::new(None),
-            )),
+            reply: ReplySlot::new_for_current_thread(),
         };
         let mut pq = VecDeque::from([mk_pf(true, 256), mk_pf(true, 256), mk_pf(true, 256)]);
         let (mut bg_cd, mut int_cd) = (0u32, 0u32);
