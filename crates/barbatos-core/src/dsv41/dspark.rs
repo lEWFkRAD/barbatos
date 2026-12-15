@@ -329,28 +329,36 @@ impl Dsv41DsparkGate {
         let warm = self.measured_rounds < DSPARK_WARMUP_ROUNDS;
         let a = self.rolling_accept0;
         let limit = self.window.map(|w| w - 1).unwrap_or(5);
-        let k = match b {
-            3 => usize::from(!warm && !self.guard && a >= 0.70),
-            2 if self.guard => 0,
-            _ if warm || self.guard => 1,
-            2 => {
-                if a >= 0.90 && self.committed_per_round >= 2.5 {
-                    3
-                } else {
-                    2
+        let env_k: Option<usize> = std::env::var("BARBATOS_DSV41_DSPARK_DRAFTS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| (1..=4).contains(&v));
+        let k = if let Some(forced) = env_k {
+            forced
+        } else {
+            match b {
+                3 => usize::from(!warm && !self.guard && a >= 0.70),
+                2 if self.guard => 0,
+                _ if warm || self.guard => 1,
+                2 => {
+                    if a >= 0.90 && self.committed_per_round >= 2.5 {
+                        3
+                    } else {
+                        2
+                    }
                 }
-            }
-            _ => {
-                if let Some(_) = self.window {
-                    limit
-                } else if a >= 0.95 && self.committed_per_round >= 2.9 {
-                    5
-                } else if a >= 0.90 && self.committed_per_round >= 2.7 {
-                    4
-                } else if a >= 0.80 && self.committed_per_round >= 2.5 {
-                    3
-                } else {
-                    2
+                _ => {
+                    if let Some(_) = self.window {
+                        limit
+                    } else if a >= 0.95 && self.committed_per_round >= 2.9 {
+                        5
+                    } else if a >= 0.90 && self.committed_per_round >= 2.7 {
+                        4
+                    } else if a >= 0.80 && self.committed_per_round >= 2.5 {
+                        3
+                    } else {
+                        2
+                    }
                 }
             }
         }
@@ -994,9 +1002,11 @@ impl Dsv41DsparkGpu {
         if n_rows == 0 {
             return Ok(());
         }
-        let w = self
-            .window_for(slot_id)
-            .ok_or_else(|| anyhow!("DSpark: no free draft window for slot {slot_id}"))?;
+        let Some(w) = self.window_for(slot_id) else {
+            // Slots beyond the active DSpark windows skip draft-KV injection
+            // cleanly; B >= 4 runs with DSpark auto-off anyway.
+            return Ok(());
+        };
         let ring_addrs = [
             self.ring_addr(w, 0) as usize as u64,
             self.ring_addr(w, 1) as usize as u64,
