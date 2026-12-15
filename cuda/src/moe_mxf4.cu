@@ -39,6 +39,20 @@ struct __align__(16) MoeExpertBucketsM {
     int32_t sorted_pairs[28672];
 };
 
+// Must stay layout-identical to MoeGroupMeta in moe_overlay.cu (12,816 bytes).
+struct __align__(16) MoeGroupMetaM {
+    int32_t n_groups;
+    int32_t _pad[3];
+    int32_t grp_exp[320];
+    int32_t grp_cnt[320];
+    int32_t grp_pairs[320][8];
+};
+
+__device__ __forceinline__ void mxf4_cp_async_cg_16(void* smem_ptr, const void* gmem_ptr) {
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr));
+}
+
 __device__ __forceinline__ float mxf4_sigmoid(float x) {
     return 1.0f / (1.0f + __expf(-x));
 }
@@ -789,6 +803,569 @@ __global__ void __launch_bounds__(256) moe_down_sum_mxf4_kernel(
     barbatos_pdl_launch_dependents();
 }
 
+// ============================================================================
+// Low-M Native Blackwell OMMA.SF.16864 (mxf4nvf4) Grouped MoE (rows = 1..64,
+// H = 2048, I = 512, k <= 8, total_pairs <= 512).
+//
+// Key Blackwell sm_120 optimizations vs the large-batch activation-in-A path:
+//   1. Fused 1-launch prep (group experts + vectorized float4 x->NVFP4 quant + zero out_f32).
+//   2. Weight-in-A (M=16 weight rows: 8 gate + 8 up, or 16 down rows) x Activation-in-B
+//      (N=8 tokens, cnt <= 8): 2x output channels/MMA, zero SwiGLU shuffles, zero A padding!
+//   3. 100% coalesced 128-bit cp.async.cg weight streaming (288 B = 18 uint4 = 9 exact L2
+//      sectors per row, zero L2 sector waste, double-buffered SMEM, 6 CTAs/SM!).
+//   4. Warp-per-row zero-SMEM Stage-1.5 quantizer for h_f32[total_pairs, 512] -> h_nvfp4.
+// ============================================================================
+
+__global__ void __launch_bounds__(256) mxf4_prep_grouped_kernel(
+    const float* __restrict__ x_f32,
+    uint8_t* __restrict__ x_nvfp4,
+    float* __restrict__ x_scale,
+    float* __restrict__ out_f32,
+    const int32_t* __restrict__ expert_ids,
+    int32_t rows,
+    int32_t dim,
+    int32_t total_pairs,
+    MoeGroupMetaM* __restrict__ meta
+) {
+    const int bx = blockIdx.x;
+    const int tid = threadIdx.x;
+    barbatos_pdl_wait();
+    if (bx == rows) {
+        __shared__ int32_t s_ids[512];
+        __shared__ int32_t s_ng;
+        if (tid == 0) s_ng = 0;
+        for (int p = tid; p < total_pairs; p += 256) {
+            s_ids[p] = expert_ids[p];
+        }
+        __syncthreads();
+        if (tid < 256) {
+            int32_t cur_p[8];
+            int cur_c = 0;
+            for (int p = 0; p < total_pairs; ++p) {
+                if (s_ids[p] == tid) {
+                    cur_p[cur_c++] = p;
+                    if (cur_c == 8) {
+                        const int g = atomicAdd(&s_ng, 1);
+                        if (g < 320) {
+                            meta->grp_exp[g] = tid;
+                            meta->grp_cnt[g] = 8;
+#pragma unroll
+                            for (int u = 0; u < 8; ++u) meta->grp_pairs[g][u] = cur_p[u];
+                        }
+                        cur_c = 0;
+                    }
+                }
+            }
+            if (cur_c > 0) {
+                const int g = atomicAdd(&s_ng, 1);
+                if (g < 320) {
+                    meta->grp_exp[g] = tid;
+                    meta->grp_cnt[g] = cur_c;
+                    for (int u = 0; u < cur_c; ++u) meta->grp_pairs[g][u] = cur_p[u];
+                }
+            }
+        }
+        __syncthreads();
+        barbatos_pdl_launch_dependents();
+        if (tid == 0) meta->n_groups = s_ng < 320 ? s_ng : 320;
+        return;
+    }
+
+    // Blocks 0..rows-1: vectorized float4 split-half NVFP4 quant + zero out_f32 in parallel.
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float s_wmax[8];
+
+    const float* __restrict__ row = x_f32 + (size_t)bx * dim;
+    const float4* __restrict__ row4 = reinterpret_cast<const float4*>(row);
+    const int n4 = dim >> 2;
+
+    float4* o4 = reinterpret_cast<float4*>(out_f32 + (size_t)bx * dim);
+    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float local_max = 0.0f;
+    for (int i = tid; i < n4; i += 256) {
+        const float4 v4 = row4[i];
+        o4[i] = z4;
+        local_max = fmaxf(local_max, fmaxf(fmaxf(fabsf(v4.x), fabsf(v4.y)), fmaxf(fabsf(v4.z), fabsf(v4.w))));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+    }
+    if (lane == 0) s_wmax[warp] = local_max;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? s_wmax[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+        }
+        if (lane == 0) s_wmax[0] = v;
+    }
+    __syncthreads();
+
+    const float row_max = s_wmax[0];
+    const float row_scale = (row_max > 1e-30f) ? (row_max / (6.0f * 448.0f)) : 1.0f;
+    if (tid == 0) x_scale[bx] = row_scale;
+
+    const int n_blocks = dim >> 6;
+    const int n_sub = dim >> 4;
+    for (int sb = tid; sb < n_sub; sb += 256) {
+        const int blk = sb >> 2;
+        const int s = sb & 3;
+        const float4* __restrict__ p4 = reinterpret_cast<const float4*>(row + (size_t)blk * 64 + s * 16);
+        const float4 q0 = p4[0], q1 = p4[1], q2 = p4[2], q3 = p4[3];
+        const float v[16] = {
+            q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w,
+            q2.x, q2.y, q2.z, q2.w, q3.x, q3.y, q3.z, q3.w
+        };
+        float smax = fmaxf(
+            fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)), fmaxf(fabsf(q0.z), fabsf(q0.w))),
+            fmaxf(fmaxf(fabsf(q1.x), fabsf(q1.y)), fmaxf(fabsf(q1.z), fabsf(q1.w)))
+        );
+        smax = fmaxf(smax, fmaxf(
+            fmaxf(fmaxf(fabsf(q2.x), fabsf(q2.y)), fmaxf(fabsf(q2.z), fabsf(q2.w))),
+            fmaxf(fmaxf(fabsf(q3.x), fabsf(q3.y)), fmaxf(fabsf(q3.z), fabsf(q3.w)))
+        ));
+
+        uint8_t sbyte = 0;
+        uint64_t packed = 0;
+        if (smax > 0.0f) {
+            float s_raw = smax / (row_scale * 6.0f);
+            if (s_raw > 448.0f) s_raw = 448.0f;
+            sbyte = (uint8_t)(mxf4_cvt_e4m3x2(s_raw, 0.0f) & 0xFFu);
+            const float s_dec = mxf4_e4m3_byte_to_f32(sbyte);
+            if (s_dec > 0.0f) {
+                const float inv = 1.0f / (row_scale * s_dec);
+#pragma unroll
+                for (int b = 0; b < 8; ++b) {
+                    const uint16_t pair = mxf4_cvt_e2m1x2(v[b] * inv, v[b + 8] * inv);
+                    packed |= ((uint64_t)(pair & 0xFFu)) << (b * 8);
+                }
+            } else {
+                sbyte = 0;
+            }
+        }
+        uint8_t* ob = x_nvfp4 + ((size_t)bx * n_blocks + blk) * 36;
+        ob[s] = sbyte;
+        *reinterpret_cast<uint32_t*>(ob + 4 + s * 8) = (uint32_t)(packed & 0xFFFFFFFFu);
+        *reinterpret_cast<uint32_t*>(ob + 8 + s * 8) = (uint32_t)(packed >> 32);
+    }
+    barbatos_pdl_launch_dependents();
+}
+
+// Warp-per-row zero-SMEM split-half NVFP4 quantizer for dim == 512 (32 sub-blocks = 1 warp!).
+__global__ void __launch_bounds__(128) mxf4_quant_split_512_warp_kernel(
+    const float* __restrict__ src,
+    uint8_t* __restrict__ dst_blocks,
+    float* __restrict__ dst_scale,
+    int32_t rows
+) {
+    barbatos_pdl_wait();
+    const float* __restrict__ src_coh = barbatos_pdl_coherent(src);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 4 + warp;
+    if (r >= rows) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    const float4* __restrict__ p4 = reinterpret_cast<const float4*>(src_coh + (size_t)r * 512 + lane * 16);
+    const float4 q0 = p4[0], q1 = p4[1], q2 = p4[2], q3 = p4[3];
+    const float v[16] = {
+        q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w,
+        q2.x, q2.y, q2.z, q2.w, q3.x, q3.y, q3.z, q3.w
+    };
+    float smax = fmaxf(
+        fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)), fmaxf(fabsf(q0.z), fabsf(q0.w))),
+        fmaxf(fmaxf(fabsf(q1.x), fabsf(q1.y)), fmaxf(fabsf(q1.z), fabsf(q1.w)))
+    );
+    smax = fmaxf(smax, fmaxf(
+        fmaxf(fmaxf(fabsf(q2.x), fabsf(q2.y)), fmaxf(fabsf(q2.z), fabsf(q2.w))),
+        fmaxf(fmaxf(fabsf(q3.x), fabsf(q3.y)), fmaxf(fabsf(q3.z), fabsf(q3.w)))
+    ));
+
+    float row_max = smax;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffu, row_max, off));
+    }
+    const float row_scale = (row_max > 1e-30f) ? (row_max / (6.0f * 448.0f)) : 1.0f;
+    if (lane == 0) dst_scale[r] = row_scale;
+
+    uint32_t sbyte = 0u;
+    uint64_t packed = 0;
+    if (smax > 0.0f) {
+        float s_raw = smax / (row_scale * 6.0f);
+        if (s_raw > 448.0f) s_raw = 448.0f;
+        sbyte = mxf4_cvt_e4m3x2(s_raw, 0.0f) & 0xFFu;
+        const float s_dec = mxf4_e4m3_byte_to_f32(sbyte);
+        if (s_dec > 0.0f) {
+            const float inv = 1.0f / (row_scale * s_dec);
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const uint16_t pair = mxf4_cvt_e2m1x2(v[b] * inv, v[b + 8] * inv);
+                packed |= ((uint64_t)(pair & 0xFFu)) << (b * 8);
+            }
+        } else {
+            sbyte = 0u;
+        }
+    }
+
+    const int blk = lane >> 2;
+    const int s = lane & 3;
+    const uint32_t sb1 = __shfl_xor_sync(0xffffffffu, sbyte, 1);
+    const uint32_t sb2 = __shfl_xor_sync(0xffffffffu, sbyte, 2);
+    const uint32_t sb3 = __shfl_xor_sync(0xffffffffu, sb1, 2);
+    uint8_t* ob = dst_blocks + ((size_t)r * 8 + blk) * 36;
+    if (s == 0) {
+        *reinterpret_cast<uint32_t*>(ob) = sbyte | (sb1 << 8) | (sb2 << 16) | (sb3 << 24);
+    }
+    *reinterpret_cast<uint32_t*>(ob + 4 + s * 8) = (uint32_t)(packed & 0xFFFFFFFFu);
+    *reinterpret_cast<uint32_t*>(ob + 8 + s * 8) = (uint32_t)(packed >> 32);
+    barbatos_pdl_launch_dependents();
+}
+
+// Stage 1: Weight-in-A (8 gate + 8 up rows) x Activation-in-B (up to 8 tokens) OMMA.SF.16864!
+// Grid: (I / 32 = 16, max_groups), Block: 128 (4 warps, 4 tiles = 32 gate + 32 up rows/CTA).
+template <int H, int I, int UP_WARPS>
+__global__ void __launch_bounds__(UP_WARPS * 32, 6)
+moe_up_mxf4_grouped_kernel(
+    const uint8_t* __restrict__ x_nvfp4,
+    const float* __restrict__ x_scale,
+    const MoeGroupMetaM* __restrict__ meta,
+    const uint64_t* __restrict__ expert_ptrs,
+    float* __restrict__ h_f32_out,
+    int32_t k,
+    float gate_softcap,
+    float up_softcap
+) {
+    constexpr int N_BLOCKS = H >> 6;
+    constexpr int UP_ITERS = (H / 128) / UP_WARPS;
+    constexpr int SLICE_B = 288; // 8 NVFP4 blocks (512 elems) = 288B = 18 uint4 (exact 9 L2 sectors!)
+    constexpr size_t ROW_B = (size_t)N_BLOCKS * 36;
+    constexpr size_t GU_B = (size_t)I * ROW_B;
+    constexpr size_t TAIL_OFF = 2 * GU_B + (size_t)H * (size_t)(I >> 6) * 36;
+
+    __shared__ union {
+        __align__(16) uint8_t s_w[2][16][SLICE_B];
+        float red[4][UP_WARPS][32][4];
+    } sm;
+    __shared__ int32_t s_rows[8];
+    __shared__ int32_t s_pairs[8];
+    __shared__ float s_xscale[8];
+
+    const int grp_idx = blockIdx.y;
+    barbatos_pdl_wait();
+    const MoeGroupMetaM* meta_coh = barbatos_pdl_coherent(meta);
+    if (grp_idx >= meta_coh->n_groups) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+    const uint8_t* x_coh = barbatos_pdl_coherent(x_nvfp4);
+    const float* xs_coh = barbatos_pdl_coherent(x_scale);
+
+    const int tid = threadIdx.x;
+    const int cnt = meta_coh->grp_cnt[grp_idx];
+    if (tid < cnt) {
+        const int p = meta_coh->grp_pairs[grp_idx][tid];
+        const int r = p / k;
+        s_pairs[tid] = p;
+        s_rows[tid] = r;
+        s_xscale[tid] = xs_coh[r];
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2;
+    const int t4 = lane & 3;
+    const int tile_base = blockIdx.x * 4;
+
+    const int e = meta_coh->grp_exp[grp_idx];
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(expert_ptrs[e]);
+    const float* tail = reinterpret_cast<const float*>(blob + TAIL_OFF);
+    const float tg = __ldg(&tail[0]);
+    const float tu = __ldg(&tail[1]);
+
+    const int r0_ld = tid / 18, u0_ld = tid % 18;
+    const int r1_ld = (tid + 128) / 18, u1_ld = (tid + 128) % 18;
+    const int r2_ld = (tid + 256) / 18, u2_ld = (tid + 256) % 18;
+    const size_t off0 = ((r0_ld & 8) ? GU_B : 0) + (size_t)(r0_ld & 7) * ROW_B + (size_t)u0_ld * 16;
+    const size_t off1 = ((r1_ld & 8) ? GU_B : 0) + (size_t)(r1_ld & 7) * ROW_B + (size_t)u1_ld * 16;
+    const size_t off2 = ((r2_ld & 8) ? GU_B : 0) + (size_t)(r2_ld & 7) * ROW_B + (size_t)u2_ld * 16;
+
+    auto issue_up_tile = [&](int buf, int it, int ti) {
+        const uint8_t* tbase = blob + (size_t)((tile_base + ti) * 8) * ROW_B + (size_t)it * SLICE_B;
+        uint4* dst = reinterpret_cast<uint4*>(&sm.s_w[buf][0][0]);
+        mxf4_cp_async_cg_16(dst + tid, tbase + off0);
+        mxf4_cp_async_cg_16(dst + tid + 128, tbase + off1);
+        if (tid < 32) mxf4_cp_async_cg_16(dst + tid + 256, tbase + off2);
+        mxf4_cp_async_commit();
+    };
+
+    const uint8_t* x_row_base = (group < cnt) ? (x_coh + (size_t)s_rows[group] * ROW_B) : nullptr;
+    auto load_x_2blk = [&](int it,
+                           uint32_t& b00, uint32_t& b01, uint32_t& sb0,
+                           uint32_t& b10, uint32_t& b11, uint32_t& sb1) {
+        if (x_row_base) {
+            const uint8_t* xp0 = x_row_base + (size_t)(it * 8 + warp * 2) * 36;
+            const uint8_t* xp1 = xp0 + 36;
+            b00 = __ldg(reinterpret_cast<const uint32_t*>(xp0 + 4 + t4 * 4));
+            b01 = __ldg(reinterpret_cast<const uint32_t*>(xp0 + 20 + t4 * 4));
+            sb0 = (t4 == 0) ? __ldg(reinterpret_cast<const uint32_t*>(xp0)) : 0u;
+            b10 = __ldg(reinterpret_cast<const uint32_t*>(xp1 + 4 + t4 * 4));
+            b11 = __ldg(reinterpret_cast<const uint32_t*>(xp1 + 20 + t4 * 4));
+            sb1 = (t4 == 0) ? __ldg(reinterpret_cast<const uint32_t*>(xp1)) : 0u;
+        } else {
+            b00 = b01 = sb0 = b10 = b11 = sb1 = 0u;
+        }
+    };
+
+    float d[4][4] = {{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f}};
+    uint32_t xb00, xb01, xsb0, xb10, xb11, xsb1;
+    issue_up_tile(0, 0, 0);
+    load_x_2blk(0, xb00, xb01, xsb0, xb10, xb11, xsb1);
+
+    const int w_off = (warp * 2) * 36;
+#pragma unroll 1
+    for (int it = 0; it < UP_ITERS; ++it) {
+#pragma unroll
+        for (int ti = 0; ti < 4; ++ti) {
+            const int cur = ti & 1;
+            const int nxt = cur ^ 1;
+            mxf4_cp_async_wait_0();
+            __syncthreads();
+            if (ti + 1 < 4) {
+                issue_up_tile(nxt, it, ti + 1);
+            } else if (it + 1 < UP_ITERS) {
+                issue_up_tile(nxt, it + 1, 0);
+            }
+
+            const uint8_t* wg = &sm.s_w[cur][group][w_off];
+            const uint8_t* wu = &sm.s_w[cur][group + 8][w_off];
+
+            {
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(wg + 4 + t4 * 4);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(wu + 4 + t4 * 4);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(wg + 20 + t4 * 4);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(wu + 20 + t4 * 4);
+                const uint32_t sa = (t4 == 0) ? *reinterpret_cast<const uint32_t*>(wg)
+                                  : ((t4 == 1) ? *reinterpret_cast<const uint32_t*>(wu) : 0u);
+                mxf4_mma(d[ti][0], d[ti][1], d[ti][2], d[ti][3],
+                         a0, a1, a2, a3, xb00, xb01, sa, xsb0);
+            }
+            {
+                const uint8_t* wg1 = wg + 36;
+                const uint8_t* wu1 = wu + 36;
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(wg1 + 4 + t4 * 4);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(wu1 + 4 + t4 * 4);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(wg1 + 20 + t4 * 4);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(wu1 + 20 + t4 * 4);
+                const uint32_t sa = (t4 == 0) ? *reinterpret_cast<const uint32_t*>(wg1)
+                                  : ((t4 == 1) ? *reinterpret_cast<const uint32_t*>(wu1) : 0u);
+                mxf4_mma(d[ti][0], d[ti][1], d[ti][2], d[ti][3],
+                         a0, a1, a2, a3, xb10, xb11, sa, xsb1);
+            }
+        }
+        if (it + 1 < UP_ITERS) {
+            load_x_2blk(it + 1, xb00, xb01, xsb0, xb10, xb11, xsb1);
+        }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int ti = 0; ti < 4; ++ti) {
+#pragma unroll
+        for (int v = 0; v < 4; ++v) sm.red[ti][warp][lane][v] = d[ti][v];
+    }
+    __syncthreads();
+    barbatos_pdl_launch_dependents();
+
+    float s[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int ww = 0; ww < UP_WARPS; ++ww) {
+#pragma unroll
+        for (int v = 0; v < 4; ++v) s[v] += sm.red[warp][ww][lane][v];
+    }
+
+    const int ch = (tile_base + warp) * 8 + group;
+    const int n0 = t4 * 2;
+    const int n1 = n0 + 1;
+    if (n0 < cnt) {
+        const float xs = s_xscale[n0];
+        h_f32_out[(size_t)s_pairs[n0] * I + ch] = mxf4_swiglu_softcap(
+            s[0] * (xs * tg), s[2] * (xs * tu), gate_softcap, up_softcap);
+    }
+    if (n1 < cnt) {
+        const float xs = s_xscale[n1];
+        h_f32_out[(size_t)s_pairs[n1] * I + ch] = mxf4_swiglu_softcap(
+            s[1] * (xs * tg), s[3] * (xs * tu), gate_softcap, up_softcap);
+    }
+}
+
+// Stage 2: Weight-in-A (16 down rows) x Activation-in-B (up to 8 tokens) OMMA.SF.16864!
+// Grid: (H / 64 = 32, max_groups), Block: 128 (4 warps, 4 tiles = 64 output rows/CTA).
+template <int H, int I>
+__global__ void __launch_bounds__((I / 128) * 32, 6)
+moe_down_mxf4_grouped_kernel(
+    const uint8_t* __restrict__ h_nvfp4,
+    const float* __restrict__ h_scale,
+    const MoeGroupMetaM* __restrict__ meta,
+    const float* __restrict__ expert_weights,
+    const uint64_t* __restrict__ expert_ptrs,
+    float* __restrict__ out_f32,
+    int32_t k
+) {
+    constexpr int DOWN_WARPS = I / 128;
+    constexpr size_t GU_ROW_B = (size_t)(H >> 6) * 36;
+    constexpr size_t D_ROW_B = (size_t)(I >> 6) * 36;
+    constexpr size_t DOWN_OFF = 2 * (size_t)I * GU_ROW_B;
+    constexpr size_t TAIL_OFF = DOWN_OFF + (size_t)H * D_ROW_B;
+
+    const int grp_idx = blockIdx.y;
+    if (grp_idx >= barbatos_pdl_load_settled_i32(&meta->n_groups)) {
+        barbatos_pdl_wait();
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    __shared__ union {
+        __align__(16) uint8_t s_w[2][16][D_ROW_B];
+        float red[4][DOWN_WARPS][32][4];
+    } sm;
+    __shared__ int32_t s_rows[8];
+    __shared__ int32_t s_pairs[8];
+    __shared__ float s_wts[8];
+
+    const int tid = threadIdx.x;
+    const int cnt = barbatos_pdl_load_settled_i32(&meta->grp_cnt[grp_idx]);
+    if (tid < cnt) {
+        const int p = barbatos_pdl_load_settled_i32(&meta->grp_pairs[grp_idx][tid]);
+        s_pairs[tid] = p;
+        s_rows[tid] = p / k;
+        s_wts[tid] = __ldg(&expert_weights[p]);
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2;
+    const int t4 = lane & 3;
+    const int tile_base = blockIdx.x * 4;
+
+    const int e = barbatos_pdl_load_settled_i32(&meta->grp_exp[grp_idx]);
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(expert_ptrs[e]);
+    const uint8_t* dbase = blob + DOWN_OFF;
+
+    auto issue_down_tile = [&](int buf, int ti) {
+        const uint4* src = reinterpret_cast<const uint4*>(dbase + (size_t)((tile_base + ti) * 16) * D_ROW_B);
+        uint4* dst = reinterpret_cast<uint4*>(&sm.s_w[buf][0][0]);
+        mxf4_cp_async_cg_16(dst + tid, src + tid);
+        mxf4_cp_async_cg_16(dst + tid + 128, src + tid + 128);
+        if (tid < 32) mxf4_cp_async_cg_16(dst + tid + 256, src + tid + 256);
+        mxf4_cp_async_commit();
+    };
+
+    issue_down_tile(0, 0);
+
+    barbatos_pdl_wait();
+    const uint8_t* h_coh = barbatos_pdl_coherent(h_nvfp4);
+    const float* hs_coh = barbatos_pdl_coherent(h_scale);
+
+    uint32_t hb00 = 0u, hb01 = 0u, hsb0 = 0u;
+    uint32_t hb10 = 0u, hb11 = 0u, hsb1 = 0u;
+    if (group < cnt) {
+        const uint8_t* hp0 = h_coh + (size_t)s_pairs[group] * D_ROW_B + (size_t)(warp * 2) * 36;
+        const uint8_t* hp1 = hp0 + 36;
+        hb00 = __ldg(reinterpret_cast<const uint32_t*>(hp0 + 4 + t4 * 4));
+        hb01 = __ldg(reinterpret_cast<const uint32_t*>(hp0 + 20 + t4 * 4));
+        hsb0 = (t4 == 0) ? __ldg(reinterpret_cast<const uint32_t*>(hp0)) : 0u;
+        hb10 = __ldg(reinterpret_cast<const uint32_t*>(hp1 + 4 + t4 * 4));
+        hb11 = __ldg(reinterpret_cast<const uint32_t*>(hp1 + 20 + t4 * 4));
+        hsb1 = (t4 == 0) ? __ldg(reinterpret_cast<const uint32_t*>(hp1)) : 0u;
+    }
+
+    float d[4][4] = {{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f},{0.f,0.f,0.f,0.f}};
+    const int w_off = (warp * 2) * 36;
+#pragma unroll
+    for (int ti = 0; ti < 4; ++ti) {
+        const int cur = ti & 1;
+        const int nxt = cur ^ 1;
+        mxf4_cp_async_wait_0();
+        __syncthreads();
+        if (ti + 1 < 4) issue_down_tile(nxt, ti + 1);
+
+        const uint8_t* w0 = &sm.s_w[cur][group][w_off];
+        const uint8_t* w1 = &sm.s_w[cur][group + 8][w_off];
+        {
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(w0 + 4 + t4 * 4);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(w1 + 4 + t4 * 4);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(w0 + 20 + t4 * 4);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(w1 + 20 + t4 * 4);
+            const uint32_t sa = (t4 == 0) ? *reinterpret_cast<const uint32_t*>(w0)
+                              : ((t4 == 1) ? *reinterpret_cast<const uint32_t*>(w1) : 0u);
+            mxf4_mma(d[ti][0], d[ti][1], d[ti][2], d[ti][3],
+                     a0, a1, a2, a3, hb00, hb01, sa, hsb0);
+        }
+        {
+            const uint8_t* w0b = w0 + 36;
+            const uint8_t* w1b = w1 + 36;
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(w0b + 4 + t4 * 4);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(w1b + 4 + t4 * 4);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(w0b + 20 + t4 * 4);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(w1b + 20 + t4 * 4);
+            const uint32_t sa = (t4 == 0) ? *reinterpret_cast<const uint32_t*>(w0b)
+                              : ((t4 == 1) ? *reinterpret_cast<const uint32_t*>(w1b) : 0u);
+            mxf4_mma(d[ti][0], d[ti][1], d[ti][2], d[ti][3],
+                     a0, a1, a2, a3, hb10, hb11, sa, hsb1);
+        }
+    }
+    __syncthreads();
+
+    if (tid < cnt) {
+        s_wts[tid] *= hs_coh[s_pairs[tid]];
+    }
+#pragma unroll
+    for (int ti = 0; ti < 4; ++ti) {
+#pragma unroll
+        for (int v = 0; v < 4; ++v) sm.red[ti][warp][lane][v] = d[ti][v];
+    }
+    __syncthreads();
+    barbatos_pdl_launch_dependents();
+
+    const float wf = __ldg(&reinterpret_cast<const float*>(blob + TAIL_OFF)[2]);
+    float s[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int ww = 0; ww < DOWN_WARPS; ++ww) {
+#pragma unroll
+        for (int v = 0; v < 4; ++v) s[v] += sm.red[warp][ww][lane][v];
+    }
+    const float s0_hi = __shfl_xor_sync(0xffffffffu, s[0], 4);
+    const float s1_hi = __shfl_xor_sync(0xffffffffu, s[1], 4);
+    const float s2_hi = __shfl_xor_sync(0xffffffffu, s[2], 4);
+    const float s3_hi = __shfl_xor_sync(0xffffffffu, s[3], 4);
+    if ((group & 1) == 0) {
+        const int n0 = t4 * 2;
+        const int n1 = n0 + 1;
+        const int ch0 = (tile_base + warp) * 16 + group;
+        const int ch1 = ch0 + 8;
+        if (n0 < cnt) {
+            const float w0 = wf * s_wts[n0];
+            float* dst = out_f32 + (size_t)s_rows[n0] * H;
+            barbatos_ptx::atomic_add_f32x2(&dst[ch0], s[0] * w0, s0_hi * w0);
+            barbatos_ptx::atomic_add_f32x2(&dst[ch1], s[2] * w0, s2_hi * w0);
+        }
+        if (n1 < cnt) {
+            const float w1 = wf * s_wts[n1];
+            float* dst = out_f32 + (size_t)s_rows[n1] * H;
+            barbatos_ptx::atomic_add_f32x2(&dst[ch0], s[1] * w1, s1_hi * w1);
+            barbatos_ptx::atomic_add_f32x2(&dst[ch1], s[3] * w1, s3_hi * w1);
+        }
+    }
+}
+
 // ---- Direct single-tile test kernel (used by verify_moe_mxf4 delta/identity test) ----
 __global__ void __launch_bounds__(32) mxf4_matmul_test_kernel(
     const uint8_t* __restrict__ a_nvfp4,
@@ -865,7 +1442,7 @@ int32_t barbatos_moe_prefill_fp4_enabled(void) {
 }
 
 // Opt-in batched-decode OMMA.SF.16864 access: lowers the native mxf4nvf4 MoE
-// threshold from rows > 64 to rows >= 32 (m_tile = 32 for <= 4096 expert pairs).
+// threshold from rows > 64 to rows >= 2 (Weight-in-A coalesced grouped OMMA for rows <= 64).
 int32_t barbatos_moe_prefill_fp4_decode_enabled(void) {
     static const int32_t enabled = []() -> int32_t {
         const char* v = std::getenv("BARBATOS_QWEN4_MOE_FP4_DECODE");
@@ -911,6 +1488,44 @@ int32_t barbatos_moe_prefill_mxf4_f32(
     const size_t x_scale_bytes = (size_t)rows * sizeof(float);
     const size_t h_blocks_bytes = (size_t)total_pairs * n_blocks_h * 36;
     const size_t h_scale_bytes = (size_t)total_pairs * sizeof(float);
+
+    // Low-M fast path (rows <= 64, Qwen4 2048x512, k <= 8): Weight-in-A coalesced 128-bit
+    // OMMA.SF.16864 grouped MoE (fused 1-launch prep + warp-per-row quant + 6-CTA/SM Stage 1/2).
+    if (rows <= 64 && n_embd == 2048 && n_ff == 512 && k <= 8 && total_pairs <= 512) {
+        const size_t off_meta = 0;
+        const size_t off_x_blocks = mxf4_align_up(off_meta + sizeof(MoeGroupMetaM), 256);
+        const size_t off_x_scale = mxf4_align_up(off_x_blocks + x_blocks_bytes, 256);
+        const size_t off_h_blocks = mxf4_align_up(off_x_scale + x_scale_bytes, 256);
+        const size_t off_h_scale = mxf4_align_up(off_h_blocks + h_blocks_bytes, 256);
+        const size_t needed = mxf4_align_up(off_h_scale + h_scale_bytes, 256);
+        if (needed > scratch_bytes) return (int32_t)cudaErrorInvalidValue;
+
+        uint8_t* aux = static_cast<uint8_t*>(scratch_aux);
+        auto* meta = reinterpret_cast<MoeGroupMetaM*>(aux + off_meta);
+        auto* x_nvfp4 = reinterpret_cast<uint8_t*>(aux + off_x_blocks);
+        auto* x_scale = reinterpret_cast<float*>(aux + off_x_scale);
+        auto* h_nvfp4 = reinterpret_cast<uint8_t*>(aux + off_h_blocks);
+        auto* h_scale = reinterpret_cast<float*>(aux + off_h_scale);
+
+        cudaError_t err = barbatos_launch_pdl(mxf4_prep_grouped_kernel, dim3((uint32_t)(rows + 1)), dim3(256), 0, stream,
+            x_f32, x_nvfp4, x_scale, out_f32, expert_ids, rows, n_embd, total_pairs, meta);
+        if (err != cudaSuccess) return (int32_t)err;
+
+        const int32_t max_groups = total_pairs < 320 ? total_pairs : 320;
+        const dim3 g1(512 / 32, max_groups);
+        err = barbatos_launch_pdl(moe_up_mxf4_grouped_kernel<2048, 512, 4>, g1, dim3(128), 0, stream,
+            x_nvfp4, x_scale, meta, expert_ptrs, scratch_h_f32, k, gate_softcap, up_softcap);
+        if (err != cudaSuccess) return (int32_t)err;
+
+        const dim3 gq((uint32_t)((total_pairs + 3) / 4));
+        err = barbatos_launch_pdl(mxf4_quant_split_512_warp_kernel, gq, dim3(128), 0, stream,
+            scratch_h_f32, h_nvfp4, h_scale, total_pairs);
+        if (err != cudaSuccess) return (int32_t)err;
+
+        const dim3 g2(2048 / 64, max_groups);
+        return (int32_t)barbatos_launch_pdl(moe_down_mxf4_grouped_kernel<2048, 512>, g2, dim3(128), 0, stream,
+            h_nvfp4, h_scale, meta, expert_weights, expert_ptrs, out_f32, k);
+    }
 
     const size_t off_bkt = 0;
     const size_t off_x_blocks = mxf4_align_up(off_bkt + 131072, 256);
