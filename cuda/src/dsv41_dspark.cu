@@ -559,6 +559,40 @@ __global__ void k_markov_unpack(const unsigned long long* __restrict__ keys, int
 
 __device__ unsigned long long barbatos_dspark_markov_keys[kMarkovMaxTokens];
 
+// Q8_1 quantization into the 36-byte Q81 layout the NVFP4 expert kernels consume.
+// One block of 32 threads per 32-value block; grid (dim/32, n_tokens).
+__global__ void k_quant_q8_1(const float* __restrict__ x, Q81* __restrict__ out, int dim) {
+    const int row = blockIdx.y;
+    const int b = blockIdx.x;
+    const int lane = threadIdx.x;
+    const float v = x[(size_t) row * dim + (size_t) b * 32 + lane];
+    float amax = fabsf(v);
+#pragma unroll
+    for (int m = 16; m; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+    const float d = amax / 127.0f;
+    const float inv = d > 0.0f ? (127.0f / amax) : 0.0f;
+    int q = (int) lrintf(v * inv);
+    q = max(-127, min(127, q));
+    Q81* dst = out + (size_t) row * (dim >> 5) + b;
+    dst->qs[lane] = (int8_t) q;
+    if (lane == 0) {
+        dst->ds = __halves2half2(__float2half(d), __float2half(0.f));
+    }
+}
+
+// Weighted sum of the top-k routed expert outputs plus the shared branch, in fixed order.
+__global__ void k_moe_combine(const float* __restrict__ moe_d, const float* __restrict__ rw,
+                              const float* __restrict__ sh_out, int n_tokens, int k, int n_out,
+                              float* __restrict__ out) {
+    const size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t) n_tokens * n_out;
+    if (idx >= total) return;
+    const int t = (int) (idx / n_out);
+    float s = sh_out[idx];
+    for (int j = 0; j < k; ++j) s += rw[(size_t) t * k + j] * moe_d[((size_t) t * k + j) * n_out + (idx % n_out)];
+    out[idx] = s;
+}
+
 namespace {
 
 // Host-only reference decode helpers.
@@ -738,6 +772,34 @@ int32_t dspark_markov_select_f32(
         if (e != cudaSuccess) return (int32_t) e;
     }
     k_markov_unpack<<<(n_tokens + 31) / 32, 32, 0, s>>>(ws, n_tokens, out_tokens);
+    return (int32_t) cudaGetLastError();
+}
+
+int32_t dspark_quantize_q8_1_f32(
+    const float* x,
+    void* out,
+    int32_t n_tokens,
+    int32_t dim,
+    void* stream) {
+    if (!x || !out || n_tokens <= 0 || dim <= 0 || (dim % 32) != 0) return DSPARK_ERR_ARG;
+    const dim3 grid((unsigned) (dim / 32), (unsigned) n_tokens);
+    k_quant_q8_1<<<grid, 32, 0, (cudaStream_t) stream>>>(x, static_cast<Q81*>(out), dim);
+    return (int32_t) cudaGetLastError();
+}
+
+int32_t dspark_moe_combine_f32(
+    const float* moe_d,
+    const float* rw,
+    const float* sh_out,
+    int32_t n_tokens,
+    int32_t k,
+    int32_t n_out,
+    float* out,
+    void* stream) {
+    if (!moe_d || !rw || !sh_out || !out || n_tokens <= 0 || k <= 0 || n_out <= 0) return DSPARK_ERR_ARG;
+    const size_t total = (size_t) n_tokens * n_out;
+    const unsigned blocks = (unsigned) ((total + 255) / 256);
+    k_moe_combine<<<blocks, 256, 0, (cudaStream_t) stream>>>(moe_d, rw, sh_out, n_tokens, k, n_out, out);
     return (int32_t) cudaGetLastError();
 }
 

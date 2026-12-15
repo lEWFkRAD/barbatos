@@ -305,6 +305,19 @@ pub struct Dsv41Scratch {
     pub rope_freq_win: DeviceBuf,
     pub rope_freq_comp: DeviceBuf,
 
+    // ---- DSpark target-layer hidden-state tap (layers 37/38/39) ----
+    /// `[max_rows, 3 * n_embd]` f32: post-layer collapsed stream input of the
+    /// three DSpark target layers, laid out as `slot * n_embd`.
+    pub dspark_tap_buf: DeviceBuf,
+    /// `[max_rows, 24]` f32 constant mHC collapse coefficients selecting the
+    /// mean of the four residual streams (`0.25` for streams 0..3).
+    pub dspark_tap_coef: DeviceBuf,
+    /// Enable the per-layer tap in `forward.rs` (set only when DSpark loads).
+    pub dspark_tap_active: bool,
+    /// `[max_rows]` i32 greedy argmax readback for speculative verify.
+    pub dspark_pred_ids_dev: DeviceBuf,
+    pub dspark_pred_ids_pinned: PinnedBuf,
+
     // ---- LM head + sampling ----
     pub logits: DeviceBuf,
     pub sample_params_dev: DeviceBuf,
@@ -400,6 +413,15 @@ impl Dsv41Scratch {
         rope_freq_win.copy_from_host_async(as_f32_bytes(&rope_steps_win), init_stream)?;
         let mut rope_freq_comp = DeviceBuf::alloc(DSV41_ROPE_STEPS * 4)?;
         rope_freq_comp.copy_from_host_async(as_f32_bytes(&rope_steps_comp), init_stream)?;
+        // DSpark tap coefficients: mean of the four mHC streams (0.25 each).
+        let mut tap_coef_host = vec![0f32; r * DSV41_HC_COEF];
+        for row in 0..r {
+            for s in 0..DSV41_HC_MULT {
+                tap_coef_host[row * DSV41_HC_COEF + s] = 0.25;
+            }
+        }
+        let mut dspark_tap_coef = DeviceBuf::alloc(r * DSV41_HC_COEF * 4)?;
+        dspark_tap_coef.copy_from_host_async(as_f32_bytes(&tap_coef_host), init_stream)?;
         // The source slices are stack-local; make the one-time upload complete
         // before they go out of scope.
         init_stream.sync()?;
@@ -497,6 +519,14 @@ impl Dsv41Scratch {
             rope_steps_comp,
             rope_freq_win,
             rope_freq_comp,
+
+            dspark_tap_buf: DeviceBuf::alloc(
+                r * 3 * h * 4,
+            )?,
+            dspark_tap_coef,
+            dspark_tap_active: false,
+            dspark_pred_ids_dev: DeviceBuf::alloc(r * 4)?,
+            dspark_pred_ids_pinned: PinnedBuf::alloc(r * 4)?,
 
             logits: DeviceBuf::alloc(r * n_vocab * 4)?,
             sample_params_dev: DeviceBuf::alloc(r * sample_size)?,

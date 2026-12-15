@@ -32,10 +32,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{bail, Result};
-use barbatos_cuda_sys::{ffi, CudaStream};
+use barbatos_cuda_sys::{ffi, CudaStream, DeviceBuf};
 
+use super::dspark::{Dsv41DsparkGate, Dsv41SpecVerifyPlan};
 use super::engram::{PrefetchStatsSnapshot, SessionStep, SlotEngramSnapshot, SlotEngramState};
-use super::forward::{forward_batch_with_graph_cache, ForwardBatch, PrefillPromptSkipPolicy};
+use super::forward::{forward_batch, forward_batch_with_graph_cache, ForwardBatch, PrefillPromptSkipPolicy};
 use super::graphs::{Dsv41GraphCache, Dsv41GraphEntry};
 use super::scratch::{
     check_rc, Dsv41SampleParamsGpu, Dsv41Scratch, DSV41_MAX_ROWS, DSV41_MAX_SLOTS,
@@ -753,6 +754,46 @@ pub struct Dsv41Executor {
     pub prompt_skip_steps: u64,
     /// Rung-5A CUDA Graph decode cache (pure decode `rows <= 16`).
     pub graphs: Dsv41GraphCache<Dsv41GraphEntry>,
+    /// DSpark speculative decode policy / telemetry gate.
+    pub dspark_gate: Dsv41DsparkGate,
+    /// Snapshot journal for `#30944`-safe speculative rollback (rejected KV rows
+    /// and compressor partial state).
+    dspark_kv_journal: DeviceBuf,
+}
+
+/// One lane drafted for speculative verification.
+struct DSparkSpecLane {
+    slot_id: usize,
+    anchor_pos: i64,
+    anchor: i32,
+    drafts: Vec<i32>,
+    row_start: usize,
+    k: usize,
+    before: SlotEngramState,
+    journal: Vec<JournalEntry>,
+}
+
+#[derive(Clone, Copy)]
+struct JournalEntry {
+    dst: u64,
+    off: usize,
+    bytes: usize,
+    /// SWA physical row position (restored only if rejected); `None` = compressor state (always restored on rejection).
+    pos: Option<i64>,
+}
+
+fn dspark_d2d(dst: u64, src: u64, bytes: usize, stream: &CudaStream) -> Result<()> {
+    check_rc(
+        "barbatos_cuda_memcpy_d2d_async(dspark_journal)",
+        unsafe {
+            ffi::barbatos_cuda_memcpy_d2d_async(
+                dst as *mut std::ffi::c_void,
+                src as *const std::ffi::c_void,
+                bytes,
+                stream.raw(),
+            )
+        },
+    )
 }
 
 impl Dsv41Executor {
@@ -803,6 +844,8 @@ impl Dsv41Executor {
             profile_flushes: 0,
             prompt_skip_steps: 0,
             graphs: Dsv41GraphCache::with_default_capacity(),
+            dspark_gate: Dsv41DsparkGate::new(),
+            dspark_kv_journal: DeviceBuf::alloc(2 * 1024 * 1024)?,
         })
     }
 
@@ -810,6 +853,21 @@ impl Dsv41Executor {
     /// or stream drain). Returns the number of evicted entries.
     pub fn invalidate_cuda_graphs(&mut self) -> usize {
         self.graphs.clear()
+    }
+
+    /// True when the live Top-32 NVFP4 DSpark drafter is loaded.
+    pub fn dspark_loaded(&self) -> bool {
+        self.weights.dspark.is_some()
+    }
+
+    /// `(loaded, draft_rounds, mean_accept, auto_off_steps)` for telemetry.
+    pub fn dspark_telemetry(&self) -> (bool, u64, f64, u64) {
+        (
+            self.weights.dspark.is_some(),
+            self.dspark_gate.draft_rounds,
+            self.dspark_gate.mean_accept,
+            self.dspark_gate.auto_off_steps,
+        )
     }
 
     pub fn pool_stats(&self) -> PoolStats {
@@ -901,6 +959,9 @@ impl Dsv41Executor {
             finished: false,
             cold_restart,
         };
+        if let Some(d) = self.weights.dspark.as_mut() {
+            d.reset_slot(slot_id);
+        }
         Ok(slot_id)
     }
 
@@ -948,7 +1009,7 @@ impl Dsv41Executor {
 
     /// Run one continuous-batching step.
     pub fn step(&mut self) -> Result<Dsv41StepOutput> {
-        let plan = plan_step_batch(&mut self.pool, &mut self.runtimes, &self.config)
+        let mut plan = plan_step_batch(&mut self.pool, &mut self.runtimes, &self.config)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         if plan.is_empty() {
             return Ok(Dsv41StepOutput {
@@ -962,9 +1023,139 @@ impl Dsv41Executor {
             self.weights.kv_pool.max_ctx,
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        // ---- DSpark gate + optional speculative draft expansion ----
+        let dspark_loaded = self.weights.dspark.is_some();
+        if dspark_loaded {
+            let maxs = self.weights.kv_pool.max_slots;
+            for s in 0..maxs {
+                let active = self.pool.slot(s).map_or(false, |x| x.is_active());
+                if !active {
+                    if let Some(d) = self.weights.dspark.as_mut() {
+                        d.reset_slot(s);
+                    }
+                }
+            }
+        }
+        let pure_decode = !plan.segments.is_empty()
+            && plan.segments.iter().all(|s| !s.is_prefill);
+        let any_final_prefill = plan
+            .segments
+            .iter()
+            .any(|s| s.is_prefill && s.next_pos >= s.prompt_len);
+        let all_greedy = plan.segments.iter().all(|s| {
+            let t = self.runtimes[s.slot_id].sampling;
+            !(t.temperature > 0.0 && t.temperature.is_finite())
+        });
+        let mut draft_lanes: Vec<DSparkSpecLane> = Vec::new();
+        if dspark_loaded {
+            if pure_decode {
+                let ctx = self.weights.kv_pool.max_ctx;
+                let caps: Vec<usize> = plan
+                    .segments
+                    .iter()
+                    .map(|s| ctx.saturating_sub(s.pos0 as usize + 1).min(5))
+                    .collect();
+                let k_gate = self.dspark_gate.n_drafts(
+                    &caps,
+                    true,
+                    all_greedy && plan.segments.len() <= 3,
+                );
+                if k_gate > 0 {
+                    let mut new_rows = Vec::new();
+                    let mut new_segments = Vec::new();
+                    let mut new_steps = Vec::new();
+                    for seg in &plan.segments {
+                        let anchor = plan.rows[seg.row_start].token;
+                        let anchor_pos = seg.pos0 as i64;
+                        let prev_token = if anchor_pos > 0 {
+                            self.pool
+                                .slot(seg.slot_id)
+                                .and_then(|s| s.tokens.get((anchor_pos - 1) as usize).copied())
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        let drafts = {
+                            let d = self.weights.dspark.as_mut().unwrap();
+                            d.draft_block(
+                                seg.slot_id,
+                                anchor_pos,
+                                anchor,
+                                prev_token,
+                                k_gate,
+                                &self.stream_a,
+                            )?
+                        };
+                        let k = drafts.len();
+                        if k == 0 {
+                            bail!("DSpark: draft_block returned no drafts");
+                        }
+                        let row_start = new_rows.len();
+                        let mut seg_tokens = Vec::with_capacity(k + 1);
+                        seg_tokens.push(anchor);
+                        seg_tokens.extend_from_slice(&drafts);
+                        for (j, &tok) in seg_tokens.iter().enumerate() {
+                            new_rows.push(Dsv41BatchRow {
+                                slot_id: seg.slot_id,
+                                token: tok,
+                                position: seg.pos0 + j as i32,
+                            });
+                        }
+                        let step = SessionStep::from_state(
+                            seg.slot_id,
+                            &self.runtimes[seg.slot_id].engram_state,
+                            &seg_tokens,
+                        );
+                        new_steps.push(step);
+                        new_segments.push(Dsv41SlotSegment {
+                            slot_id: seg.slot_id,
+                            row_start,
+                            row_count: k + 1,
+                            is_prefill: false,
+                            pos0: seg.pos0,
+                            next_pos: seg.pos0 as usize + k + 1,
+                            prompt_len: seg.prompt_len,
+                        });
+                        draft_lanes.push(DSparkSpecLane {
+                            slot_id: seg.slot_id,
+                            anchor_pos,
+                            anchor,
+                            drafts,
+                            row_start,
+                            k,
+                            before: self.runtimes[seg.slot_id].engram_state.clone(),
+                            journal: Vec::new(),
+                        });
+                    }
+                    plan = Dsv41StepBatch {
+                        tick: plan.tick,
+                        rows: new_rows,
+                        segments: new_segments,
+                        engram_steps: new_steps,
+                    };
+                    plan.validate(self.config.max_rows, self.config.max_batch_sessions)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    validate_step_batch_bounds(
+                        &plan.rows,
+                        self.weights.kv_pool.max_slots,
+                        self.weights.kv_pool.max_ctx,
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
+            } else {
+                let _ = self.dspark_gate.n_drafts(&[], true, false);
+            }
+        }
+        self.scratch.dspark_tap_active = dspark_loaded && (pure_decode || any_final_prefill);
+        let spec_mode = !draft_lanes.is_empty();
         let rows = plan.rows.len();
         let n_seg = plan.segments.len();
-        let (sample_rows, seg_sample_idx) = compute_sample_rows(&plan);
+        let (sample_rows, seg_sample_idx) = if spec_mode {
+            ((0..rows).collect::<Vec<_>>(), vec![None; n_seg])
+        } else {
+            compute_sample_rows(&plan)
+        };
         let n_sample = sample_rows.len();
         let slot_ids: Vec<i32> = plan.rows.iter().map(|r| r.slot_id as i32).collect();
         let positions: Vec<i32> = plan.rows.iter().map(|r| r.position).collect();
@@ -985,6 +1176,77 @@ impl Dsv41Executor {
                 previous.insert(seg.slot_id, (live.ids, live.ring_floor));
             }
         }
+
+        // Snapshot rejected-overwriting KV rows / compressor state for rollback.
+        if spec_mode {
+            let journal = &mut self.dspark_kv_journal;
+            let weights = &self.weights;
+            let stream = &self.stream_a;
+            let layout = &weights.kv_pool.layout;
+            let win_bytes = layout.win_row_bytes;
+            let ws = layout.window_slots;
+            let mut cursor = 0usize;
+            for lane in draft_lanes.iter_mut() {
+                for layer in 0..layout.n_layers {
+                    if let Some(ptrs) = weights.kv_pool.swa_ptrs_host(layer) {
+                        let base = ptrs.get(lane.slot_id).copied().unwrap_or(0);
+                        if base != 0 {
+                            for j in 0..=lane.k {
+                                let pos = lane.anchor_pos + j as i64;
+                                let phys = (pos as usize) % ws;
+                                let src = base + (phys * win_bytes) as u64;
+                                if cursor + win_bytes > journal.bytes() {
+                                    bail!("DSpark rollback journal full");
+                                }
+                                dspark_d2d(
+                                    journal.device_addr() + cursor as u64,
+                                    src,
+                                    win_bytes,
+                                    stream,
+                                )?;
+                                lane.journal.push(JournalEntry {
+                                    dst: src,
+                                    off: cursor,
+                                    bytes: win_bytes,
+                                    pos: Some(pos),
+                                });
+                                cursor += win_bytes;
+                            }
+                        }
+                    }
+                }
+                for (si, cs) in layout.comp_sources.iter().enumerate() {
+                    let bytes = cs.ratio * 512 * 4;
+                    for table in [
+                        weights.kv_pool.state_kv_ptrs_host(si),
+                        weights.kv_pool.state_score_ptrs_host(si),
+                    ] {
+                        if let Some(tbl) = table {
+                            let base = tbl.get(lane.slot_id).copied().unwrap_or(0);
+                            if base != 0 {
+                                if cursor + bytes > journal.bytes() {
+                                    bail!("DSpark rollback journal full");
+                                }
+                                dspark_d2d(
+                                    journal.device_addr() + cursor as u64,
+                                    base,
+                                    bytes,
+                                    stream,
+                                )?;
+                                lane.journal.push(JournalEntry {
+                                    dst: base,
+                                    off: cursor,
+                                    bytes,
+                                    pos: None,
+                                });
+                                cursor += bytes;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let skip_stats = forward_batch_with_graph_cache(
             &self.weights,
             &mut self.scratch,
@@ -998,12 +1260,140 @@ impl Dsv41Executor {
             self.prompt_skip_steps += 1;
         }
 
+        // ---- Speculative verify (argmax, exact rollback, DSpark inject) ----
+        let n_vocab = self.scratch.n_vocab;
+        let mut spec_emitted: Option<Vec<Vec<i32>>> = None;
+        let mut spec_accepted: Vec<usize> = Vec::new();
+        if spec_mode {
+            check_rc(
+                "barbatos_argmax_f32(dspark_verify)",
+                unsafe {
+                    ffi::barbatos_argmax_f32(
+                        self.scratch.logits.as_ptr() as *const f32,
+                        self.scratch.dspark_pred_ids_dev.as_mut_ptr() as *mut i32,
+                        rows as i32,
+                        n_vocab as i32,
+                        self.stream_a.raw(),
+                    )
+                },
+            )?;
+            check_rc(
+                "barbatos_cuda_memcpy_d2h_async(dspark_preds)",
+                unsafe {
+                    ffi::barbatos_cuda_memcpy_d2h_async(
+                        self.scratch.dspark_pred_ids_pinned.as_mut_ptr() as *mut std::ffi::c_void,
+                        self.scratch.dspark_pred_ids_dev.as_ptr(),
+                        rows * 4,
+                        self.stream_a.raw(),
+                    )
+                },
+            )?;
+            self.stream_a.sync()?;
+            let preds =
+                super::scratch::read_pinned_i32(&self.scratch.dspark_pred_ids_pinned, rows)?;
+            let eos = self.config.eos_token_ids.first().copied();
+            let mut accepted_counts = Vec::with_capacity(draft_lanes.len());
+            let mut emitted_all = Vec::with_capacity(draft_lanes.len());
+            for lane in draft_lanes.iter() {
+                let pred_lane = &preds[lane.row_start..lane.row_start + lane.k + 1];
+                let verify_plan =
+                    Dsv41SpecVerifyPlan::new(&lane.before, lane.anchor, &lane.drafts)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                let commit = {
+                    let st = &mut self.runtimes[lane.slot_id].engram_state;
+                    verify_plan
+                        .finish(st, lane.k + 1, eos, |i| pred_lane[i])
+                        .map_err(|e| anyhow::anyhow!(e))?
+                };
+                let accepted = commit.accepted;
+                accepted_counts.push(accepted);
+                if accepted < lane.k {
+                    // Restore rejected SWA rows and compressor partial state.
+                    for e in &lane.journal {
+                        let restore = e.pos.map_or(true, |p| p > lane.anchor_pos + accepted as i64);
+                        if restore {
+                            dspark_d2d(
+                                e.dst,
+                                self.dspark_kv_journal.device_addr() + e.off as u64,
+                                e.bytes,
+                                &self.stream_a,
+                            )?;
+                        }
+                    }
+                    // Replay retained inputs without emission to regenerate exact state.
+                    let mut r_tokens = vec![lane.anchor];
+                    r_tokens.extend_from_slice(&lane.drafts[..accepted]);
+                    let n_rep = r_tokens.len();
+                    let r_slots = vec![lane.slot_id as i32; n_rep];
+                    let r_pos: Vec<i32> = (0..n_rep)
+                        .map(|j| (lane.anchor_pos + j as i64) as i32)
+                        .collect();
+                    let r_steps =
+                        vec![SessionStep::from_state(lane.slot_id, &lane.before, &r_tokens)];
+                    let empty: [usize; 0] = [];
+                    let rbatch = ForwardBatch {
+                        slot_ids: &r_slots,
+                        positions: &r_pos,
+                        tokens: &r_tokens,
+                        engram_steps: &r_steps,
+                        engram_keep: None,
+                        sample_rows: Some(&empty),
+                    };
+                    let tap_was = self.scratch.dspark_tap_active;
+                    self.scratch.dspark_tap_active = false;
+                    forward_batch(
+                        &self.weights,
+                        &mut self.scratch,
+                        &self.stream_a,
+                        &self.stream_b,
+                        &rbatch,
+                    )?;
+                    self.scratch.dspark_tap_active = tap_was;
+                }
+                let inject_n = accepted + 1;
+                let tap_ptr = self.scratch.dspark_tap_buf.as_ptr() as *const f32;
+                if let Some(d) = self.weights.dspark.as_mut() {
+                    d.inject_hidden_rows(
+                        lane.slot_id,
+                        lane.anchor_pos,
+                        tap_ptr,
+                        lane.row_start,
+                        inject_n,
+                        &self.stream_a,
+                    )?;
+                }
+                emitted_all.push(commit.emitted);
+            }
+            self.dspark_gate
+                .record(&accepted_counts)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            spec_accepted = accepted_counts;
+            spec_emitted = Some(emitted_all);
+        } else if dspark_loaded && any_final_prefill {
+            // Commit the final prefill chunk's target-layer features so the
+            // first decode draft has a populated window.
+            let tap_ptr = self.scratch.dspark_tap_buf.as_ptr() as *const f32;
+            for seg in &plan.segments {
+                if seg.is_prefill && seg.next_pos >= seg.prompt_len && seg.row_count > 0 {
+                    if let Some(d) = self.weights.dspark.as_mut() {
+                        d.inject_hidden_rows(
+                            seg.slot_id,
+                            seg.pos0 as i64,
+                            tap_ptr,
+                            seg.row_start,
+                            seg.row_count,
+                            &self.stream_a,
+                        )?;
+                    }
+                }
+            }
+        }
+
         // ---- Stage per-segment sampling params + launch top-k/top-p ----
         // Only segments that produce a token are sampled; their logits live
         // compactly at rows `0..n_sample` (see `compute_sample_rows`).
-        let n_vocab = self.scratch.n_vocab;
         let param_size = std::mem::size_of::<Dsv41SampleParamsGpu>();
-        if n_sample > 0 {
+        if !spec_mode && n_sample > 0 {
             let mut params_host = vec![0u8; n_seg * param_size];
             for (si, seg) in plan.segments.iter().enumerate() {
                 let p = self.runtimes[seg.slot_id].sampling.to_gpu(false);
@@ -1060,7 +1450,7 @@ impl Dsv41Executor {
         }
 
         // ---- Async D2H of sampled ids + optional route ids, then one sync ----
-        if n_sample > 0 {
+        if !spec_mode && n_sample > 0 {
             let src = self.scratch.sample_out_ids_dev.as_ptr();
             let dst = self.scratch.sample_out_ids_pinned.as_mut_ptr() as *mut std::ffi::c_void;
             check_rc(
@@ -1080,7 +1470,7 @@ impl Dsv41Executor {
         // per-step host allocation entirely. When enabled, download only the
         // compact `layers_run * rows * top_k` prefix into the reused pinned
         // buffer (skipped prompt-skip layers are never read).
-        let routes_enabled = self.config.profile_path.is_some();
+        let routes_enabled = !spec_mode && self.config.profile_path.is_some();
         let mut route_elems = 0usize;
         if routes_enabled {
             route_elems = skip_stats.max_layer * rows * self.scratch.top_k;
@@ -1096,10 +1486,10 @@ impl Dsv41Executor {
                 },
             )?;
         }
-        if n_sample > 0 || routes_enabled {
+        if (!spec_mode && n_sample > 0) || routes_enabled {
             self.stream_a.sync()?;
         }
-        let sampled = if n_sample > 0 {
+        let sampled = if !spec_mode && n_sample > 0 {
             super::scratch::read_pinned_i32(&self.scratch.sample_out_ids_pinned, n_sample)?
         } else {
             Vec::new()
@@ -1131,6 +1521,36 @@ impl Dsv41Executor {
         // ---- Commit per-segment state, snapshots, EOS/stop ----
         let mut slot_outputs = Vec::with_capacity(n_seg);
         let ct = self.pool.config().prefix_chunk_tokens.max(1);
+        if let Some(ref emitted_all) = spec_emitted {
+            for (si, seg) in plan.segments.iter().enumerate() {
+                let slot_id = seg.slot_id;
+                let emitted = &emitted_all[si];
+                let mut generated = Vec::new();
+                let mut finished = false;
+                let mut stop_reason = None;
+                for &tok in emitted {
+                    let out = self.append_generated(slot_id, tok);
+                    generated.extend(out.generated);
+                    if out.finished {
+                        finished = true;
+                        stop_reason = out.stop_reason;
+                        break;
+                    }
+                }
+                if finished {
+                    if let Some(d) = self.weights.dspark.as_mut() {
+                        d.reset_slot(slot_id);
+                    }
+                }
+                slot_outputs.push(Dsv41SlotOutput {
+                    slot_id,
+                    sampled_token: emitted.last().copied(),
+                    generated_tokens: generated,
+                    finished,
+                    stop_reason,
+                });
+            }
+        } else {
         for (si, seg) in plan.segments.iter().enumerate() {
             let slot_id = seg.slot_id;
             let next_token = seg_sample_idx[si].map(|k| sampled[k]);
@@ -1220,10 +1640,27 @@ impl Dsv41Executor {
                 });
             }
         }
+        }
 
         // Release can clear pool tokens. Publish from the actual forwarded rows,
         // never the newly sampled (pending) token.
         if self.config.allow_cross_slot_prefix_reuse {
+            if spec_emitted.is_some() {
+                for (si, seg) in plan.segments.iter().enumerate() {
+                    let id = seg.slot_id;
+                    let n_acc = spec_accepted[si] + 1;
+                    let state = &self.runtimes[id].engram_state;
+                    let (mut ids, floor) = previous.remove(&id).unwrap_or_default();
+                    if ids.len() + n_acc != state.next_pos {
+                        continue;
+                    }
+                    ids.extend_from_slice(&tokens[seg.row_start..seg.row_start + n_acc]);
+                    if let Ok(snapshot) = SlotEngramSnapshot::capture(state, &ids) {
+                        let ring_floor = floor.max(ids.len().saturating_sub(136));
+                        self.live_prefixes.insert(id, LivePrefix { ids, snapshot, ring_floor });
+                    }
+                }
+            } else {
             for seg in &plan.segments {
                 let id = seg.slot_id;
                 let state = &self.runtimes[id].engram_state;
@@ -1236,6 +1673,7 @@ impl Dsv41Executor {
                     let ring_floor = floor.max(ids.len().saturating_sub(136));
                     self.live_prefixes.insert(id, LivePrefix { ids, snapshot, ring_floor });
                 }
+            }
             }
         }
         self.steps_run += 1;

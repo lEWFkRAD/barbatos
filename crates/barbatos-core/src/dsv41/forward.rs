@@ -851,6 +851,48 @@ impl<'a> ForwardCore<'a> {
             f32p(&scratch.rope_freq_comp)
         };
 
+        // 3a-bis. DSpark target-layer hidden-state tap (layers 37/38/39).
+        // The drafter consumes the mean over the four mHC residual streams at
+        // the input of each target layer, matching Basalt `dspark_hc_mean`.
+        if scratch.dspark_tap_active {
+            if let Some(dslot) = geom.dspark_target_slot(layer) {
+                if dslot < 3 {
+                    check_rc(
+                        "dsv41_hc_pre_f32(dspark_tap)",
+                        unsafe {
+                            ffi::dsv41_hc_pre_f32(
+                                f32m(&mut scratch.streams_a),
+                                f32p(&scratch.dspark_tap_coef),
+                                DSV41_HC_COEF as i32,
+                                f32m(&mut scratch.x_vec),
+                                rows as i32,
+                                h as i32,
+                                stream_a.raw(),
+                            )
+                        },
+                    )?;
+                    let row_bytes = h * 4;
+                    let tap_base = scratch.dspark_tap_buf.as_mut_ptr() as *mut u8;
+                    let src_base = scratch.x_vec.as_ptr() as *const u8;
+                    for r in 0..rows {
+                        let dst_off = (r * 3 + dslot) * row_bytes;
+                        let src_off = r * row_bytes;
+                        check_rc(
+                            "barbatos_cuda_memcpy_d2d_async(dspark_tap)",
+                            unsafe {
+                                ffi::barbatos_cuda_memcpy_d2d_async(
+                                    tap_base.add(dst_off) as *mut c_void,
+                                    src_base.add(src_off) as *const c_void,
+                                    row_bytes,
+                                    stream_a.raw(),
+                                )
+                            },
+                        )?;
+                    }
+                }
+            }
+        }
+
         // 3b. Attention sublayer: Sinkhorn-20 mHC mixes + collapse.
         let cur_ptr = f32m(&mut scratch.streams_a);
         let other_ptr = f32m(&mut scratch.streams_b);
@@ -1823,6 +1865,7 @@ fn run_staged_graph(
     let mut ran = false;
     if let Some(Dsv41GraphEntry::Staged(set)) = cache.get(key) {
         if set.pre.len() == n_layers && set.post.len() == n_layers {
+            core.embed()?;
             for entry in schedule {
                 let layer = entry.layer;
                 set.pre[layer].launch(core.stream_a)?;
@@ -1901,6 +1944,7 @@ fn run_staged_graph(
 
     // Execute this step through the freshly captured graphs.
     if let Some(Dsv41GraphEntry::Staged(set)) = cache.get(key) {
+        core.embed()?;
         for entry in schedule {
             let layer = entry.layer;
             set.pre[layer].launch(core.stream_a)?;
@@ -2112,8 +2156,11 @@ fn forward_inner(
     };
 
     // ---- 2c. Rung-5A CUDA Graph decode path (pure decode, rows <= 16) ----
+    // Skip graph capture when DSpark hidden-state tapping is active so tap-on
+    // steps always populate `dspark_tap_buf` cleanly.
     if let Some(cache) = graph_cache {
-        if graphs_allowed(cuda_graphs_enabled_by_env(), timing_enabled())
+        if !core.scratch.dspark_tap_active
+            && graphs_allowed(cuda_graphs_enabled_by_env(), timing_enabled())
             && !cache.capture_disabled()
         {
             if let Some(key) = graph_key_for_batch(batch, n_layers, max_layer) {

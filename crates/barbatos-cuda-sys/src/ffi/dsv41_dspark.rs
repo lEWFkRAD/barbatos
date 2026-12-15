@@ -125,6 +125,26 @@ extern "C" {
 
     pub fn dspark_markov_select_workspace_bytes(n_tokens: i32) -> u64;
 
+    // ---- 5. Helper quantize / combine ----
+    pub fn dspark_quantize_q8_1_f32(
+        x: *const f32,
+        out: *mut c_void,
+        n_tokens: i32,
+        dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn dspark_moe_combine_f32(
+        moe_d: *const f32,
+        rw: *const f32,
+        sh_out: *const f32,
+        n_tokens: i32,
+        k: i32,
+        n_out: i32,
+        out: *mut f32,
+        stream: *mut c_void,
+    ) -> i32;
+
     // ---- Host reference decode (parity tests; no GPU required) ----
     pub fn dspark_nvfp4_decode_matrix_f32(
         packed: *const c_void,

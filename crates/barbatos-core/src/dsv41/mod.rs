@@ -27,6 +27,7 @@
 
 #![allow(dead_code)]
 
+pub mod dspark;
 pub mod engram;
 pub mod executor;
 pub mod forward;
@@ -36,6 +37,11 @@ pub mod slots;
 pub mod tier_manager;
 pub mod weights;
 
+#[allow(unused_imports)]
+pub use dspark::{
+    Dsv41DsparkGate, Dsv41DsparkGpu, Dsv41DsparkSidecar, Dsv41SpecVerifyPlan, VerifyCommit,
+    DSPARK_AUTO_OFF_SESSIONS, DSPARK_RESERVE_BYTES, DSPARK_WARMUP_ROUNDS,
+};
 #[allow(unused_imports)]
 pub use engram::{
     dequantize_engram_row_iq4_nl, dequantize_iq4_nl_block, dequantize_iq4_nl_row,

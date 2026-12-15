@@ -28,6 +28,7 @@
 #![allow(dead_code)]
 
 use std::mem::size_of;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -37,6 +38,7 @@ use barbatos_loader::{
 };
 use serde_json::Value;
 
+use super::dspark::{dspark_env_path, Dsv41DsparkGpu, DSPARK_RESERVE_BYTES};
 use super::engram::{fp16_to_f32, EngramPrefetcher, EngramPrefetcherConfig};
 use super::slots::{default_max_slots_for_context, MAX_SLOTS_LIMIT};
 use super::tier_manager::{
@@ -1732,6 +1734,9 @@ pub struct Dsv41WeightsConfig {
     /// Rung-1 zero-sync expert-grouped MoE with UVA mapped pinned cold experts
     /// (zero staging rings, zero per-layer host syncs).
     pub zero_copy_grouped: bool,
+    /// Optional path to the Top-32 NVFP4 DSpark sidecar (`BARBATOS_DSV41_DSPARK`).
+    /// `None` = DSpark off.
+    pub dspark_sidecar_path: Option<PathBuf>,
 }
 
 impl Default for Dsv41WeightsConfig {
@@ -1752,6 +1757,7 @@ impl Default for Dsv41WeightsConfig {
             require_engram: true,
             zipf_exponent: 1.0,
             zero_copy_grouped: false,
+            dspark_sidecar_path: None,
         }
     }
 }
@@ -1787,6 +1793,11 @@ impl Dsv41WeightsConfig {
 
     pub fn with_profile(mut self, profile: ExpertProfile) -> Self {
         self.profile = Some(profile);
+        self
+    }
+
+    pub fn with_dspark_path(mut self, path: Option<PathBuf>) -> Self {
+        self.dspark_sidecar_path = path;
         self
     }
 
@@ -3095,6 +3106,9 @@ pub struct Dsv41Weights {
     pub staging_ring_bytes: u64,
     pub kv_bytes: u64,
     pub total_vram_bytes: usize,
+    /// Live Top-32 NVFP4 DSpark drafter (present when `BARBATOS_DSV41_DSPARK`
+    /// is set). Weights + scratch are already accounted in the expert budget.
+    pub dspark: Option<Dsv41DsparkGpu>,
 }
 
 impl Dsv41Weights {
@@ -3123,6 +3137,14 @@ impl Dsv41Weights {
             );
         }
         let mut cfg = cfg.resolve(&geom)?;
+        // DSpark sidecar: explicit config path wins, otherwise the env switch.
+        let dspark_path = cfg.dspark_sidecar_path.clone().or_else(dspark_env_path);
+        cfg.dspark_sidecar_path = dspark_path.clone();
+        let dspark_reserve_bytes = if dspark_path.is_some() {
+            DSPARK_RESERVE_BYTES
+        } else {
+            0
+        };
         if cfg.vram_reserve_bytes == DSV41_DEFAULT_VRAM_RESERVE_BYTES {
             if let Ok(v) = std::env::var("BARBATOS_DSV41_VRAM_RESERVE_MIB") {
                 if let Ok(n) = v.trim().parse::<u64>() {
@@ -3226,12 +3248,14 @@ impl Dsv41Weights {
                 let avail_live = free_now
                     .saturating_sub(rings_budget_bytes)
                     .saturating_sub(DSV41_SCRATCH_RESERVE_BYTES)
-                    .saturating_sub(cfg.vram_reserve_bytes);
+                    .saturating_sub(cfg.vram_reserve_bytes)
+                    .saturating_sub(dspark_reserve_bytes);
                 let avail_budget = nominal_total
                     .saturating_sub(measured_fixed_vram_bytes)
                     .saturating_sub(rings_budget_bytes)
                     .saturating_sub(DSV41_SCRATCH_RESERVE_BYTES)
-                    .saturating_sub(cfg.vram_reserve_bytes);
+                    .saturating_sub(cfg.vram_reserve_bytes)
+                    .saturating_sub(dspark_reserve_bytes);
                 let effective = measured_fixed_vram_bytes
                     .saturating_add(free_now)
                     .min(nominal_total);
@@ -3242,7 +3266,8 @@ impl Dsv41Weights {
                     .saturating_sub(measured_fixed_vram_bytes)
                     .saturating_sub(rings_budget_bytes)
                     .saturating_sub(DSV41_SCRATCH_RESERVE_BYTES)
-                    .saturating_sub(cfg.vram_reserve_bytes);
+                    .saturating_sub(cfg.vram_reserve_bytes)
+                    .saturating_sub(dspark_reserve_bytes);
                 (nominal_total, avail_budget)
             }
         };
@@ -3319,6 +3344,20 @@ impl Dsv41Weights {
             }
         };
 
+        let dspark = match &cfg.dspark_sidecar_path {
+            Some(path) => Some(
+                Dsv41DsparkGpu::load(
+                    path,
+                    output_head.as_ptr(),
+                    token_embd.as_ptr(),
+                    &geom,
+                    stream,
+                )
+                .with_context(|| format!("loading DSpark sidecar {}", path.display()))?,
+            ),
+            None => None,
+        };
+
         let total_vram_bytes = dense_vram_bytes
             .saturating_add(usize::try_from(experts_vram_bytes).unwrap_or(usize::MAX))
             .saturating_add(usize::try_from(kv_bytes).unwrap_or(usize::MAX))
@@ -3366,6 +3405,7 @@ impl Dsv41Weights {
             staging_ring_bytes,
             kv_bytes,
             total_vram_bytes,
+            dspark,
         })
     }
 

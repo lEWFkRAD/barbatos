@@ -54,6 +54,9 @@ pub struct Dsv41ServeConfig {
     pub ring_mib: usize,
     /// Enable optional DSpark speculative drafter when present in pack.
     pub enable_dspark: bool,
+    /// Optional path to the Top-32 NVFP4 DSpark sidecar
+    /// (`BARBATOS_DSV41_DSPARK`; unset = off).
+    pub dspark_path: Option<PathBuf>,
     /// VRAM headroom reserved for desktop / CUDA context (MiB).
     pub vram_reserve_mib: usize,
     /// MoE execution mode (`"staged"` default, or `"grouped_zerocopy"`).
@@ -72,6 +75,7 @@ impl Default for Dsv41ServeConfig {
             hot_profile_path: None,
             ring_mib: 64,
             enable_dspark: false,
+            dspark_path: None,
             vram_reserve_mib: 3072,
             moe_mode: "staged".to_string(),
             model_alias: "deepseek-v4.1-flash-1214".to_string(),
@@ -117,7 +121,24 @@ impl Dsv41ServeConfig {
             }
         }
         if let Ok(v) = std::env::var("BARBATOS_DSV41_DSPARK") {
-            cfg.enable_dspark = matches!(v.trim(), "1" | "true" | "on" | "yes");
+            let trimmed = v.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            match lower.as_str() {
+                "" | "0" | "false" | "off" | "no" | "none" => {
+                    cfg.enable_dspark = false;
+                    cfg.dspark_path = None;
+                }
+                "1" | "true" | "on" | "yes" | "auto" => {
+                    cfg.enable_dspark = true;
+                    cfg.dspark_path = Some(PathBuf::from(
+                        "/data/packs/dspark32-nvfp4.basalt",
+                    ));
+                }
+                _ => {
+                    cfg.enable_dspark = true;
+                    cfg.dspark_path = Some(PathBuf::from(trimmed));
+                }
+            }
         }
         if let Ok(v) = std::env::var("BARBATOS_DSV41_VRAM_RESERVE_MIB") {
             if let Ok(n) = v.trim().parse::<usize>() {
@@ -371,6 +392,10 @@ pub struct Dsv41TelemetrySnapshot {
     pub completed_turns: u64,
     pub total_decode_tokens: u64,
     pub agg_decode_tps: f64,
+    pub dspark_loaded: bool,
+    pub dspark_draft_rounds: u64,
+    pub dspark_mean_accept: f64,
+    pub dspark_auto_off_steps: u64,
 }
 
 pub trait Dsv41SessionEngine: Send + Sync {
@@ -407,6 +432,10 @@ struct LiveSharedCounters {
     hot_vram_experts: AtomicUsize,
     cold_ram_experts: AtomicUsize,
     prompt_skip_steps: AtomicU64,
+    dspark_loaded: AtomicBool,
+    dspark_draft_rounds: AtomicU64,
+    dspark_mean_accept_bits: AtomicU64,
+    dspark_auto_off_steps: AtomicU64,
     shutdown: AtomicBool,
 }
 
@@ -477,6 +506,7 @@ impl LiveDsv41Engine {
         };
         wcfg.profile = profile;
         wcfg.zero_copy_grouped = cfg.moe_mode == "grouped_zerocopy";
+        wcfg.dspark_sidecar_path = cfg.dspark_path.clone();
 
         let load_stream_cfg = (
             Arc::clone(&pack),
@@ -498,6 +528,10 @@ impl LiveDsv41Engine {
             hot_vram_experts: AtomicUsize::new(0),
             cold_ram_experts: AtomicUsize::new(0),
             prompt_skip_steps: AtomicU64::new(0),
+            dspark_loaded: AtomicBool::new(false),
+            dspark_draft_rounds: AtomicU64::new(0),
+            dspark_mean_accept_bits: AtomicU64::new(0),
+            dspark_auto_off_steps: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
         });
 
@@ -537,6 +571,19 @@ impl LiveDsv41Engine {
                         worker_counters
                             .cold_ram_experts
                             .store(cold_ram, Ordering::Relaxed);
+                        let (dspark_loaded, dr, ma, aoff) = executor.dspark_telemetry();
+                        worker_counters
+                            .dspark_loaded
+                            .store(dspark_loaded, Ordering::Relaxed);
+                        worker_counters
+                            .dspark_draft_rounds
+                            .store(dr, Ordering::Relaxed);
+                        worker_counters
+                            .dspark_mean_accept_bits
+                            .store(ma.to_bits(), Ordering::Relaxed);
+                        worker_counters
+                            .dspark_auto_off_steps
+                            .store(aoff, Ordering::Relaxed);
                         let _ = ready_tx.send(Ok((hot_vram, cold_ram)));
                         run_live_dsv41_worker(executor, worker_tok, job_rx, worker_counters);
                     }
@@ -608,6 +655,12 @@ impl Dsv41SessionEngine for LiveDsv41Engine {
             completed_turns: self.counters.completed_turns.load(Ordering::Relaxed),
             total_decode_tokens: total_tok,
             agg_decode_tps: total_tok as f64 / elapsed,
+            dspark_loaded: self.counters.dspark_loaded.load(Ordering::Relaxed),
+            dspark_draft_rounds: self.counters.dspark_draft_rounds.load(Ordering::Relaxed),
+            dspark_mean_accept: f64::from_bits(
+                self.counters.dspark_mean_accept_bits.load(Ordering::Relaxed),
+            ),
+            dspark_auto_off_steps: self.counters.dspark_auto_off_steps.load(Ordering::Relaxed),
         }
     }
 
@@ -694,6 +747,19 @@ fn run_live_dsv41_worker(
         // Update live telemetry counters.
         if step_out.prompt_skip_applied {
             counters.prompt_skip_steps.fetch_add(1, Ordering::Relaxed);
+        }
+        {
+            let (loaded, rounds, mean_accept, auto_off) = exec.dspark_telemetry();
+            counters.dspark_loaded.store(loaded, Ordering::Relaxed);
+            counters
+                .dspark_draft_rounds
+                .store(rounds, Ordering::Relaxed);
+            counters
+                .dspark_mean_accept_bits
+                .store(mean_accept.to_bits(), Ordering::Relaxed);
+            counters
+                .dspark_auto_off_steps
+                .store(auto_off, Ordering::Relaxed);
         }
         if let Some(ref pre) = exec.weights.engram_prefetcher {
             let es = pre.engram_stats();
@@ -1554,6 +1620,10 @@ mod tests {
                 completed_turns: self.completed.load(Ordering::Relaxed),
                 total_decode_tokens: 256,
                 agg_decode_tps: 210.0,
+                dspark_loaded: false,
+                dspark_draft_rounds: 0,
+                dspark_mean_accept: 0.0,
+                dspark_auto_off_steps: 0,
             }
         }
 

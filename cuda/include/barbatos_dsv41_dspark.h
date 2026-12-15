@@ -214,6 +214,28 @@ int32_t dspark_markov_select_f32(
 
 uint64_t dspark_markov_select_workspace_bytes(int32_t n_tokens);
 
+// Quantize `x` [n_tokens][dim] f32 into 36-byte Q8_1 blocks ([n_tokens][dim/32] Q81)
+// in the exact layout the NVFP4 MoE kernels stage. dim must be a multiple of 32.
+int32_t dspark_quantize_q8_1_f32(
+    const float* x,
+    void* out,
+    int32_t n_tokens,
+    int32_t dim,
+    void* stream
+);
+
+// out[t][i] = sh_out[t][i] + sum_j rw[t*k+j] * moe_d[(t*k+j)][i].
+int32_t dspark_moe_combine_f32(
+    const float* moe_d,
+    const float* rw,
+    const float* sh_out,
+    int32_t n_tokens,
+    int32_t k,
+    int32_t n_out,
+    float* out,
+    void* stream
+);
+
 // ---- Host reference decode (parity tests; no GPU required) -------------------------------------
 
 // Decodes a packed NVFP4 matrix [rows][cols/64][36] with its global scale into
