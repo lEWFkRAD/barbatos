@@ -3640,6 +3640,36 @@ int32_t barbatos_q8_0_soa_gemm_preq_f32(
         (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, out_dim, in_dim);
 }
 
+#if defined(__linux__)
+// Explicit 32-row (rows 25..=32) attn_out Q8_0 preq GEMM entry point (Linux CUDA only).
+// Audit finding: barbatos_q8_0_soa_gemm_preq_f32 already routes rows 25..=32 with
+// out_dim <= 4096 (n_tiles < 200) onto the same <1, 4> 8-row-tiled split-K MMA kernel
+// as rows 17..=24, so this entry point pins and validates that proven rectangle rather
+// than switching to the wide-out_dim nosmem kernel (which yields only 32-64 CTAs for
+// out_dim=2048, far below Blackwell's 188 SMs).
+int32_t barbatos_q8_0_soa_gemm_preq_outproj32_f32(
+    const void* w_q8_soa,
+    const void* x_q8_1,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+) {
+    if (rows < 25 || rows > 32) return (int32_t)cudaErrorInvalidValue;
+    if (out_dim < 512 || out_dim > 4096) return (int32_t)cudaErrorInvalidValue;
+    if (in_dim <= 0 || (in_dim & 127) != 0) return (int32_t)cudaErrorInvalidValue;
+    if (!w_q8_soa || !x_q8_1 || !out_f32) return (int32_t)cudaErrorInvalidValue;
+    if ((((uintptr_t)w_q8_soa) & 15) != 0 || (((uintptr_t)x_q8_1) & 15) != 0)
+        return (int32_t)cudaErrorInvalidValue;
+    const int32_t n_tiles = (out_dim + 15) / 16;
+    dim3 grid((unsigned)n_tiles, (unsigned)((rows + 7) / 8));
+    return (int32_t)barbatos_launch_pdl(
+        q8_0_soa_gemm_preq_mma_kernel<1, 4>, grid, dim3(128), 0, stream,
+        (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
+}
+#endif
+
 int32_t barbatos_q8_0_soa_swiglu_preq_f32(
     const void* w_gate_soa,
     const void* w_up_soa,
@@ -4077,6 +4107,37 @@ int32_t barbatos_bf16_gemm_f32(
             w_bf16, x_f32, out_f32, out_dim, in_dim);
     }
 }
+
+#if defined(__linux__)
+// Explicit 32-row (rows 25..=32) BF16 GEMM entry point (Linux CUDA only).
+// The rows8_mma_splitk_kernel is already shape-generic for any rows via
+// blockIdx.y = 0..ceil(rows/8) and tail guards nr = min(8, rows - row_base), so both
+// even and odd rows 25..=32 work. Previously rows > 24 fell out of the rows8 fast
+// branch into bf16_gemm_tile32_mma_kernel (only 8 CTAs for 256x2048 on 188 SMs).
+int32_t barbatos_bf16_gemm_32_f32(
+    const uint16_t* w_bf16,
+    const float* x_f32,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+) {
+    if (rows < 25 || rows > 32) return (int32_t)cudaErrorInvalidValue;
+    if (out_dim < 32 || out_dim > 2048) return (int32_t)cudaErrorInvalidValue;
+    if (in_dim <= 0 || (in_dim & 63) != 0) return (int32_t)cudaErrorInvalidValue;
+    if (!w_bf16 || !x_f32 || !out_f32) return (int32_t)cudaErrorInvalidValue;
+    if ((((uintptr_t)w_bf16) & 15) != 0 || (((uintptr_t)x_f32) & 15) != 0)
+        return (int32_t)cudaErrorInvalidValue;
+    dim3 grid((out_dim + 15) / 16, (rows + 7) / 8);
+    if ((in_dim & 127) == 0 && out_dim <= 512) {
+        return (int32_t)barbatos_launch_pdl(bf16_gemm_rows8_mma_splitk_kernel<8>, grid, dim3(256), 0, stream,
+            w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
+    }
+    return (int32_t)barbatos_launch_pdl(bf16_gemm_rows8_mma_splitk_kernel<4>, grid, dim3(128), 0, stream,
+        w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
+}
+#endif
 
 int32_t barbatos_f32_gemm_f32(
     const float* w_f32,

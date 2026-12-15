@@ -80,6 +80,50 @@ pub(super) fn lm_head_route(
     }
 }
 
+/// BF16 dense projection (MoE router): opt-in Linux rows 25..=32, out_dim 32..=2048,
+/// in_dim % 64 == 0. Default legacy dispatch is unchanged when the flag is off.
+pub(super) fn bf16_gemm32_route(
+    on_linux: bool,
+    enabled: bool,
+    rows: usize,
+    out_dim: usize,
+    in_dim: usize,
+) -> VerifyRoute {
+    if on_linux
+        && enabled
+        && (25..=32).contains(&rows)
+        && (32..=2048).contains(&out_dim)
+        && in_dim > 0
+        && (in_dim & 63) == 0
+    {
+        VerifyRoute::SinglePass32
+    } else {
+        VerifyRoute::Legacy24
+    }
+}
+
+/// Q8_0 preq attn_out projection: opt-in Linux rows 25..=32, out_dim 512..=4096,
+/// in_dim % 128 == 0.
+pub(super) fn q8_outproj32_route(
+    on_linux: bool,
+    enabled: bool,
+    rows: usize,
+    out_dim: usize,
+    in_dim: usize,
+) -> VerifyRoute {
+    if on_linux
+        && enabled
+        && (25..=32).contains(&rows)
+        && (512..=4096).contains(&out_dim)
+        && in_dim > 0
+        && (in_dim & 127) == 0
+    {
+        VerifyRoute::SinglePass32
+    } else {
+        VerifyRoute::Legacy24
+    }
+}
+
 /// Resolve the optional Q8 SoA HC matrices without panicking on missing weights.
 pub(super) fn require_hc_q8_ptrs(
     down: Option<*const c_void>,
@@ -313,6 +357,84 @@ pub(super) fn launch_verify_lm_head(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn launch_bf16_gemm(
+    route: VerifyRoute,
+    w_bf16: *const u16,
+    x_f32: *const f32,
+    out_f32: *mut f32,
+    rows: i32,
+    out_dim: i32,
+    in_dim: i32,
+    stream: *mut c_void,
+) -> Result<()> {
+    match route {
+        VerifyRoute::Legacy24 => {
+            check(unsafe {
+                ffi::barbatos_bf16_gemm_f32(
+                    w_bf16, x_f32, out_f32, rows, out_dim, in_dim, stream,
+                )
+            })?;
+            Ok(())
+        }
+        VerifyRoute::SinglePass32 => {
+            #[cfg(target_os = "linux")]
+            {
+                check(unsafe {
+                    ffi::barbatos_bf16_gemm_32_f32(
+                        w_bf16, x_f32, out_f32, rows, out_dim, in_dim, stream,
+                    )
+                })?;
+                Ok(())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (w_bf16, x_f32, out_f32, rows, out_dim, in_dim, stream);
+                anyhow::bail!("Qwen4 bf16 32-row GEMM route requires Linux")
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn launch_q8_outproj32(
+    route: VerifyRoute,
+    w_q8: *const c_void,
+    x_q8: *const c_void,
+    out_f32: *mut f32,
+    rows: i32,
+    out_dim: i32,
+    in_dim: i32,
+    stream: *mut c_void,
+) -> Result<()> {
+    match route {
+        VerifyRoute::Legacy24 => {
+            check(unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    w_q8, x_q8, out_f32, rows, out_dim, in_dim, stream,
+                )
+            })?;
+            Ok(())
+        }
+        VerifyRoute::SinglePass32 => {
+            #[cfg(target_os = "linux")]
+            {
+                check(unsafe {
+                    ffi::barbatos_q8_0_soa_gemm_preq_outproj32_f32(
+                        w_q8, x_q8, out_f32, rows, out_dim, in_dim, stream,
+                    )
+                })?;
+                Ok(())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (w_q8, x_q8, out_f32, rows, out_dim, in_dim, stream);
+                anyhow::bail!("Qwen4 q8 outproj32 route requires Linux")
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,6 +559,65 @@ mod tests {
             lm_head_route(true, true, 24, 2048, 248_320),
             VerifyRoute::Legacy24
         );
+    }
+
+    #[test]
+    fn bf16_gemm32_route_covers_rows_shapes_and_opt_in() {
+        for on_linux in [false, true] {
+            for enabled in [false, true] {
+                for rows in [1usize, 24, 25, 26, 28, 30, 31, 32, 33] {
+                    let expected_rows = (25..=32).contains(&rows);
+                    for (out_dim, in_dim) in [
+                        (256usize, 2048usize),
+                        (32, 2048),
+                        (2048, 2048),
+                        (2048, 4096),
+                        (24, 2048),
+                        (2064, 2048),
+                        (256, 1984),
+                    ] {
+                        let shape_ok =
+                            (32..=2048).contains(&out_dim) && in_dim > 0 && (in_dim & 63) == 0;
+                        let expected = on_linux && enabled && expected_rows && shape_ok;
+                        assert_eq!(
+                            bf16_gemm32_route(on_linux, enabled, rows, out_dim, in_dim),
+                            route(expected),
+                            "linux={on_linux} enabled={enabled} rows={rows} out={out_dim} in={in_dim}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn q8_outproj32_route_covers_rows_shapes_and_opt_in() {
+        for on_linux in [false, true] {
+            for enabled in [false, true] {
+                for rows in [1usize, 24, 25, 26, 28, 30, 31, 32, 33] {
+                    let expected_rows = (25..=32).contains(&rows);
+                    for (out_dim, in_dim) in [
+                        (2048usize, 2048usize),
+                        (2048, 4096),
+                        (512, 1024),
+                        (4096, 2048),
+                        (256, 2048),
+                        (4112, 2048),
+                        (2048, 3968),
+                    ] {
+                        let shape_ok = (512..=4096).contains(&out_dim)
+                            && in_dim > 0
+                            && (in_dim & 127) == 0;
+                        let expected = on_linux && enabled && expected_rows && shape_ok;
+                        assert_eq!(
+                            q8_outproj32_route(on_linux, enabled, rows, out_dim, in_dim),
+                            route(expected),
+                            "linux={on_linux} enabled={enabled} rows={rows} out={out_dim} in={in_dim}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

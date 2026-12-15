@@ -2637,17 +2637,23 @@ impl Qwen4Executor {
                 )
             })?;
         }
-        check(unsafe {
-            ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                gdn.ssm_out.as_ptr(),
-                self.scratch.q8_act.as_ptr(),
-                self.scratch.branch_out.as_mut_ptr() as *mut f32,
-                rows_i,
-                h_dim,
-                v_dim as i32,
-                st,
-            )
-        })?;
+        let outproj_route = super::verify_dispatch::q8_outproj32_route(
+            cfg!(target_os = "linux"),
+            super::verify_fast::bf16_gemm32_enabled(),
+            rows,
+            h_dim as usize,
+            v_dim as usize,
+        );
+        super::verify_dispatch::launch_q8_outproj32(
+            outproj_route,
+            gdn.ssm_out.as_ptr(),
+            self.scratch.q8_act.as_ptr(),
+            self.scratch.branch_out.as_mut_ptr() as *mut f32,
+            rows_i,
+            h_dim,
+            v_dim as i32,
+            st,
+        )?;
         prof.lap(ProfBucket::GdnProj, &self.stream)?;
         Ok(())
     }
@@ -3640,17 +3646,23 @@ impl Qwen4Executor {
                 prof.lap(ProfBucket::QsaAttn, &self.stream)?;
             }
         }
-        check(unsafe {
-            ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                qsa.attn_output.as_ptr(),
-                self.scratch.q8_act.as_ptr(),
-                self.scratch.branch_out.as_mut_ptr() as *mut f32,
-                rows_i,
-                h_dim,
-                q_dim,
-                st,
-            )
-        })?;
+        let outproj_route = super::verify_dispatch::q8_outproj32_route(
+            cfg!(target_os = "linux"),
+            super::verify_fast::bf16_gemm32_enabled(),
+            rows,
+            h_dim as usize,
+            q_dim as usize,
+        );
+        super::verify_dispatch::launch_q8_outproj32(
+            outproj_route,
+            qsa.attn_output.as_ptr(),
+            self.scratch.q8_act.as_ptr(),
+            self.scratch.branch_out.as_mut_ptr() as *mut f32,
+            rows_i,
+            h_dim,
+            q_dim,
+            st,
+        )?;
         prof.lap(ProfBucket::QsaProj, &self.stream)?;
         Ok(())
     }
@@ -3836,17 +3848,23 @@ impl Qwen4Executor {
         let st = self.stream.raw();
         let lw = &self.weights.layers[l];
         // Router consumes FP32 activations directly (Pitfall #6!)
-        check(unsafe {
-            ffi::barbatos_bf16_gemm_f32(
-                lw.ffn_gate_inp.as_ptr() as *const u16,
-                self.scratch.branch_in.as_ptr() as *const f32,
-                self.scratch.router_logits.as_mut_ptr() as *mut f32,
-                rows_i,
-                g.n_expert as i32,
-                h_dim,
-                st,
-            )
-        })?;
+        let router_route = super::verify_dispatch::bf16_gemm32_route(
+            cfg!(target_os = "linux"),
+            super::verify_fast::bf16_gemm32_enabled(),
+            rows,
+            g.n_expert,
+            h_dim as usize,
+        );
+        super::verify_dispatch::launch_bf16_gemm(
+            router_route,
+            lw.ffn_gate_inp.as_ptr() as *const u16,
+            self.scratch.branch_in.as_ptr() as *const f32,
+            self.scratch.router_logits.as_mut_ptr() as *mut f32,
+            rows_i,
+            g.n_expert as i32,
+            h_dim,
+            st,
+        )?;
         let layer_expert_ptrs = overlay
             .or(self.active_overlay.as_deref())
             .and_then(|ov| ov.layer_ptr_buf(lw.layer))

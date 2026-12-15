@@ -51,6 +51,13 @@ impl Paths {
     }
 }
 
+/// Latched opt-in for the rows 25..=32 dense BF16 router and Q8 attn_out GEMM routes
+/// (`BARBATOS_QWEN4_VERIFY_BF16_32=1`). Default OFF leaves all legacy paths untouched.
+pub(super) fn bf16_gemm32_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("BARBATOS_QWEN4_VERIFY_BF16_32").as_deref() == Ok("1"))
+}
+
 /// Latched snapshot of the process-wide Qwen4 speculative / wide-kernel flags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SpecFlagsSnapshot {
@@ -184,6 +191,10 @@ mod tests {
         assert_eq!(
             p.gemm,
             std::env::var("BARBATOS_QWEN4_VERIFY_GEMM32").as_deref() == Ok("1")
+        );
+        assert_eq!(
+            bf16_gemm32_enabled(),
+            std::env::var("BARBATOS_QWEN4_VERIFY_BF16_32").as_deref() == Ok("1")
         );
     }
 }

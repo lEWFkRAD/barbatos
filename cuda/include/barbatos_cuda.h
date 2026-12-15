@@ -1923,6 +1923,30 @@ int32_t barbatos_qwen4_qsa_prep_all_packed_nvfp4_f32(
     float eps,
     void* stream
 );
+
+// Opt-in 32-row (rows 25..=32, even or odd) BF16 GEMM entry point for wide dense
+// shapes (MoE router 256x2048, etc.): out_dim in 32..=2048, in_dim % 64 == 0,
+// 16-byte aligned w_bf16/x_f32. Default barbatos_bf16_gemm_f32 is unchanged.
+int32_t barbatos_bf16_gemm_32_f32(
+    const uint16_t* w_bf16,
+    const float* x_f32,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
+// Opt-in 32-row (rows 25..=32) Q8_0 preq attn_out GEMM entry point: out_dim in
+// 512..=4096, in_dim % 128 == 0, 16-byte aligned Q8_0 SoA / Q8_1 activations.
+int32_t barbatos_q8_0_soa_gemm_preq_outproj32_f32(
+    const void* w_q8_soa,
+    const void* x_q8_1,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
 #endif
 
 int32_t barbatos_qwen4_hc_up_q8_mix_preq_f32(

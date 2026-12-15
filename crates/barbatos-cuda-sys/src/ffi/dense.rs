@@ -106,6 +106,26 @@ extern "C" {
         in_dim: i32,
         stream: *mut c_void,
     ) -> i32;
+    #[cfg(target_os = "linux")]
+    pub fn barbatos_bf16_gemm_32_f32(
+        w_bf16: *const u16,
+        x_f32: *const f32,
+        out_f32: *mut f32,
+        rows: i32,
+        out_dim: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    #[cfg(target_os = "linux")]
+    pub fn barbatos_q8_0_soa_gemm_preq_outproj32_f32(
+        w_q8_soa: *const c_void,
+        x_q8_1: *const c_void,
+        out_f32: *mut f32,
+        rows: i32,
+        out_dim: i32,
+        in_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn barbatos_f32_gemm_f32(
         w_f32: *const f32,
         x_f32: *const f32,
