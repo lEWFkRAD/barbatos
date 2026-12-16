@@ -2113,10 +2113,10 @@ fn l39_batch64_output_hc_fusion_and_invalid_shape_checks() {
             ),
             0
         );
-        // Exceeding GDN_CONV_QK_MAX_SLOTS (batch=200 * nk=16 = 3200 > 2048)
+        // Exceeding GDN_CONV_QK_MAX_SLOTS (batch=300 * nk=16 = 4800 > 4096)
         assert_ne!(
             ffi::barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_batch_f32(
-                p_f, p_f, p_u64, p_f, p_f, p_f, p_f, p_u64, p_f, p_f, p_v, 1e-6, 200, 16, 32, 128,
+                p_f, p_f, p_u64, p_f, p_f, p_f, p_f, p_u64, p_f, p_f, p_v, 1e-6, 300, 16, 32, 128,
                 stream.raw()
             ),
             0
