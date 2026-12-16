@@ -10,7 +10,7 @@
 
 use std::fs::{self, DirBuilder};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,8 +24,6 @@ use tokio::task::JoinHandle;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
 
 pub const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(3);
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -119,7 +117,6 @@ impl Default for WorkerSupervisorConfig {
 pub struct TirWorkerSupervisor {
     socket_path: PathBuf,
     spawned: bool,
-    sync_child: Option<Child>,
     stop_tx: Option<watch::Sender<bool>>,
     current_pid: Arc<AtomicI32>,
     supervisor_task: Option<JoinHandle<()>>,
@@ -144,7 +141,6 @@ impl TirWorkerSupervisor {
             return Ok(Self {
                 socket_path,
                 spawned: false,
-                sync_child: None,
                 stop_tx: None,
                 current_pid: Arc::new(AtomicI32::new(0)),
                 supervisor_task: None,
@@ -209,104 +205,9 @@ impl TirWorkerSupervisor {
         Ok(Self {
             socket_path,
             spawned: true,
-            sync_child: None,
             stop_tx: Some(stop_tx),
             current_pid,
             supervisor_task: Some(supervisor_task),
-            owns_socket: true,
-            owns_dir,
-        })
-    }
-
-    /// Synchronous entry point for non-async callers / unit tests.
-    #[allow(dead_code)]
-    pub fn ensure_or_spawn(cfg: WorkerSupervisorConfig) -> Result<Self> {
-        let (socket_path, owns_socket, owns_dir) = resolve_socket_location(cfg.socket_path)?;
-
-        if probe_unix_socket(&socket_path) {
-            let _ = enforce_socket_0600(&socket_path);
-            tracing::info!(
-                socket = %socket_path.display(),
-                "TIR worker already running (reusing existing socket)"
-            );
-            return Ok(Self {
-                socket_path,
-                spawned: false,
-                sync_child: None,
-                stop_tx: None,
-                current_pid: Arc::new(AtomicI32::new(0)),
-                supervisor_task: None,
-                owns_socket: false,
-                owns_dir: None,
-            });
-        }
-
-        if !cfg.script_path.exists() {
-            cleanup_owned_paths(&socket_path, owns_socket, owns_dir.as_deref());
-            return Err(anyhow!(
-                "TIR worker script not found: {}",
-                cfg.script_path.display()
-            ));
-        }
-
-        if let Some(parent) = socket_path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                ensure_private_dir(parent)?;
-            }
-        }
-
-        if socket_path.exists() {
-            let _ = fs::remove_file(&socket_path);
-        }
-
-        let pythonpath = build_pythonpath(&cfg.script_path);
-        let mut child = spawn_sync_worker(&cfg.script_path, &socket_path, &pythonpath)?;
-
-        let deadline = Instant::now() + cfg.ready_timeout;
-        let mut ready = false;
-        while Instant::now() < deadline {
-            if let Some(status) = child.try_wait()? {
-                cleanup_owned_paths(&socket_path, owns_socket, owns_dir.as_deref());
-                return Err(anyhow!(
-                    "tir_worker.py exited prematurely before binding {} (status: {status})",
-                    socket_path.display()
-                ));
-            }
-            if socket_path.exists() {
-                enforce_socket_0600(&socket_path)?;
-                if probe_unix_socket(&socket_path) {
-                    enforce_socket_0600(&socket_path)?;
-                    ready = true;
-                    break;
-                }
-            }
-            std::thread::sleep(WORKER_POLL_INTERVAL);
-        }
-
-        if !ready {
-            terminate_sync_child(&mut child);
-            cleanup_owned_paths(&socket_path, true, owns_dir.as_deref());
-            return Err(anyhow!(
-                "tir_worker.py did not become ready at {} within {:.1}s",
-                socket_path.display(),
-                cfg.ready_timeout.as_secs_f64()
-            ));
-        }
-
-        let pid = child.id();
-        tracing::info!(
-            pid,
-            socket = %socket_path.display(),
-            "auto-spawned TIR worker (mode 0600)"
-        );
-
-        Ok(Self {
-            socket_path,
-            spawned: true,
-            sync_child: Some(child),
-            stop_tx: None,
-            current_pid: Arc::new(AtomicI32::new(pid as i32)),
-            supervisor_task: None,
             owns_socket: true,
             owns_dir,
         })
@@ -331,9 +232,6 @@ impl TirWorkerSupervisor {
         if let Some(handle) = self.supervisor_task.take() {
             let _ = handle.await;
         }
-        if let Some(mut child) = self.sync_child.take() {
-            terminate_sync_child(&mut child);
-        }
         self.current_pid.store(0, Ordering::SeqCst);
         cleanup_owned_paths(&self.socket_path, self.owns_socket, self.owns_dir.as_deref());
         self.owns_socket = false;
@@ -348,16 +246,12 @@ impl TirWorkerSupervisor {
         if let Some(handle) = self.supervisor_task.take() {
             handle.abort();
         }
-        if let Some(mut child) = self.sync_child.take() {
-            terminate_sync_child(&mut child);
-        } else {
-            let pid = self.current_pid.swap(0, Ordering::SeqCst);
-            #[cfg(unix)]
-            if pid > 0 {
-                // SAFETY: standard POSIX kill(pid, SIGTERM) on our own direct child PID.
-                unsafe {
-                    let _ = kill(pid, SIGTERM);
-                }
+        let pid = self.current_pid.swap(0, Ordering::SeqCst);
+        #[cfg(unix)]
+        if pid > 0 {
+            // SAFETY: standard POSIX kill(pid, SIGTERM) on our own direct child PID.
+            unsafe {
+                let _ = kill(pid, SIGTERM);
             }
         }
         cleanup_owned_paths(&self.socket_path, self.owns_socket, self.owns_dir.as_deref());
@@ -663,40 +557,6 @@ fn spawn_tokio_worker(script_path: &Path, socket_path: &Path, pythonpath: &str) 
     })
 }
 
-fn spawn_sync_worker(script_path: &Path, socket_path: &Path, pythonpath: &str) -> Result<Child> {
-    let mut cmd = Command::new("python3");
-    cmd.arg(script_path)
-        .arg("--socket")
-        .arg(socket_path)
-        .env_clear();
-    for key in CHILD_ENV_ALLOWLIST {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
-    cmd.env("PYTHONPATH", pythonpath)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
-    #[cfg(unix)]
-    {
-        // SAFETY: `umask(0o077)` is async-signal-safe per POSIX.1-2008.
-        unsafe {
-            cmd.pre_exec(|| {
-                umask(0o077);
-                Ok(())
-            });
-        }
-    }
-    cmd.spawn().with_context(|| {
-        format!(
-            "failed to spawn TIR worker: python3 {} --socket {}",
-            script_path.display(),
-            socket_path.display()
-        )
-    })
-}
-
 pub fn build_pythonpath(script_path: &Path) -> String {
     let kernel_root = script_path
         .parent()
@@ -789,31 +649,6 @@ async fn terminate_tokio_child(child: &mut TokioChild) {
     let _ = child.wait().await;
 }
 
-fn terminate_sync_child(child: &mut Child) {
-    if let Ok(Some(_)) = child.try_wait() {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        let pid = child.id() as i32;
-        if pid > 0 {
-            // SAFETY: standard POSIX kill(pid, SIGTERM) on our own direct child PID.
-            unsafe {
-                let _ = kill(pid, SIGTERM);
-            }
-        }
-        let deadline = Instant::now() + WORKER_STOP_GRACE;
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = child.try_wait() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -853,19 +688,20 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn reuses_already_running_socket_without_spawning() {
+    #[tokio::test]
+    async fn reuses_already_running_socket_without_spawning() {
         use std::os::unix::net::UnixListener;
 
         let dir = unique_temp_dir("reuse");
         let sock = dir.join("existing.sock");
         let _listener = UnixListener::bind(&sock).unwrap();
 
-        let sup = TirWorkerSupervisor::ensure_or_spawn(WorkerSupervisorConfig {
+        let sup = TirWorkerSupervisor::ensure_or_spawn_async(WorkerSupervisorConfig {
             socket_path: Some(sock.clone()),
             script_path: PathBuf::from("/nonexistent/should_not_be_invoked.py"),
             ready_timeout: Duration::from_secs(1),
         })
+        .await
         .expect("should reuse already listening socket");
 
         assert!(!sup.spawned_child());
@@ -878,8 +714,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn spawns_worker_enforces_0600_and_cleans_up_on_drop() {
+    #[tokio::test]
+    async fn spawns_worker_enforces_0600_and_cleans_up_on_drop() {
         let dir = unique_temp_dir("spawn");
         let sock = dir.join("worker.sock");
         let script = dir.join("mock_tir_worker.py");
@@ -909,11 +745,12 @@ sock.close()
         )
         .unwrap();
 
-        let sup = TirWorkerSupervisor::ensure_or_spawn(WorkerSupervisorConfig {
+        let sup = TirWorkerSupervisor::ensure_or_spawn_async(WorkerSupervisorConfig {
             socket_path: Some(sock.clone()),
             script_path: script.clone(),
             ready_timeout: Duration::from_secs(3),
         })
+        .await
         .expect("supervisor should spawn mock worker and wait for readiness");
 
         assert!(sup.spawned_child());

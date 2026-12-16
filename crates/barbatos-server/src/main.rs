@@ -9,14 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{anyhow, Result};
 use barbatos_core::{
-    sample_token, BarbatosEngine, Dflash2Runtime, Dflash2Weights, EngineConfig, Inkling2Executor,
-    Inkling2Weights, KvQuant, LoopScheduleMode, PagedKvArenaGpu, Qwen4Executor, Qwen4PeerRuntime,
-    Qwen4SlotStateGpu, Qwen4Weights, SlotMicroGpu, SpecMethod, DF2_MAX_DRAFTS,
+    KvQuant, Qwen4Executor, Qwen4PeerRuntime, Qwen4SlotStateGpu, Qwen4Weights, SpecMethod,
 };
-use barbatos_cuda_sys::{BarbatosKvEncoding, CudaStream, BARBATOS_PAGE_TOKENS};
+use barbatos_cuda_sys::CudaStream;
 use barbatos_loader::{
-    BasaltContainer, ChatMessage, ChatTemplateOptions, InklingTokenizer, ModelArch, ModelPack,
-    Qwen4Tokenizer,
+    BasaltContainer, ChatMessage, ChatTemplateOptions, ModelArch, ModelPack, Qwen4Tokenizer,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing::field::{Field, Visit};
@@ -210,8 +207,7 @@ enum Cmd {
         /// Speculative decoding method: `dflash2` | `none`.
         /// Bare `--spec` (no value) means `dflash2`, preserving the legacy
         /// boolean-flag behavior. Without `--spec`, the method is derived
-        /// from the legacy flags (Qwen4: `--qwen4-dflash2` dir present;
-        /// Inkling: profile `dflash2_enabled`).
+        /// from the legacy flags (`--qwen4-dflash2` dir present).
         #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "dflash2")]
         spec: Option<SpecMethodArg>,
         /// Optional loop pass override for Qwen4-35B-A3B (1, 2, or 3; defaults to pack's Gen-4 passes=2)
@@ -230,7 +226,7 @@ enum Cmd {
         #[arg(long)]
         profile_id: Option<String>,
     },
-    /// Start the Modesty-compatible HTTP/SSE + TIR + Live RSI + Dual-Motor inference server
+    /// Start the Modesty-compatible HTTP/SSE + TIR + Live RSI standalone Qwen4 inference server
     Serve {
         #[arg(long)]
         model: PathBuf,
@@ -242,17 +238,19 @@ enum Cmd {
         tir_worker_socket: Option<PathBuf>,
         #[arg(long)]
         tir_kernel_token_file: Option<PathBuf>,
-        #[arg(long)]
+        /// Deprecated no-op (retired KV slab tier).
+        #[arg(long, hide = true)]
         nvme_slab_path: Option<PathBuf>,
-        #[arg(long, default_value_t = false)]
+        /// Deprecated no-op (retired Inkling DFlash2 drafter).
+        #[arg(long, default_value_t = false, hide = true)]
         load_dflash2: bool,
         /// Speculative decoding method: `dflash2` | `none`.
-        /// Without `--spec`, the method is derived from the legacy flags
-        /// (`--qwen4-dflash2` / `BARBATOS_QWEN4_DFLASH2` for Qwen4,
-        /// `--load-dflash2` for Inkling), so existing launches are unchanged.
+        /// Without `--spec`, the method is derived from `--qwen4-dflash2` /
+        /// `BARBATOS_QWEN4_DFLASH2`, so existing launches are unchanged.
         #[arg(long, value_enum)]
         spec: Option<SpecMethodArg>,
-        #[arg(long, default_value_t = true)]
+        /// Deprecated no-op (retired Inkling KV compaction).
+        #[arg(long, default_value_t = true, hide = true)]
         auto_residual_compact: bool,
         /// Auto-spawn and supervise tir_worker.py if no worker is already running at the socket
         #[arg(long, default_value_t = false)]
@@ -260,16 +258,16 @@ enum Cmd {
         /// Optional custom path to tir_worker.py (used with --auto-spawn-tir-worker)
         #[arg(long)]
         tir_worker_script: Option<PathBuf>,
-        /// Optional co-resident Motor B (Qwen4-35B-A3B .basalt pack) for Barbatos Twin-Reactor
-        #[arg(long)]
+        /// Deprecated no-op (Dual-Motor retired).
+        #[arg(long, hide = true)]
         peer_model: Option<PathBuf>,
-        /// Optional JSONL path for version-pinned Level 1/2 paired journals (Level 3 Plato's Key data)
+        /// Optional JSONL path for version-pinned paired journals (retained for CLI compat)
         #[arg(long)]
         dual_journal: Option<PathBuf>,
-        /// Optional version-pinned `.pkey` Level-3 Plato's Key latent bridge (`2304 <-> 2048`)
-        #[arg(long)]
+        /// Deprecated no-op (Plato's Key retired).
+        #[arg(long, hide = true)]
         platos_key: Option<PathBuf>,
-        /// Optional Qwen4 DFlash2 speculative drafter directory (`RadixArk/Qwen4-35B-A3B-Dflash2`) for Motor B
+        /// Optional Qwen4 DFlash2 speculative drafter directory (`RadixArk/Qwen4-35B-A3B-Dflash2`)
         #[arg(long)]
         qwen4_dflash2: Option<PathBuf>,
         /// Optional hardware profile JSON path (standalone or registry; supports `path.json#profile_id`)
@@ -452,37 +450,33 @@ async fn main() -> Result<()> {
             }
 
             let assets = pack.tokenizer_assets()?;
-            if pack.arch() == ModelArch::Qwen4Moe {
-                let qg = pack
-                    .qwen4_geometry()
-                    .ok_or_else(|| anyhow!("Qwen4 pack missing qwen4_geometry metadata"))?;
-                println!(
-                    "Qwen4-35B-A3B: {}L (30 GDN + 10 QSA), H={}, HC={}, experts={} top-{}, loop=[{}, {})x{} alpha={}",
-                    qg.n_layers, qg.n_embd, qg.hc_count, qg.n_expert, qg.n_expert_used,
-                    qg.loop_start, qg.loop_end, qg.loop_passes, qg.loop_alpha
-                );
-                if let Some(ref ple) = qg.ple {
-                    println!(
-                        "Offloaded PLE: {} rows x {} ({} B/row, 0 GiB VRAM)",
-                        ple.total_rows, ple.dim, ple.row_bytes
-                    );
-                }
-                let qtok = Qwen4Tokenizer::from_assets(&assets)?;
-                println!(
-                    "Tokenizer (tiktoken): {} vocab tokens, eos={}, im_start={}",
-                    qtok.vocab_size(),
-                    qtok.eos_token_id,
-                    qtok.im_start_id
-                );
-            } else {
-                let tok = InklingTokenizer::from_assets(&assets)?;
-                println!(
-                    "Tokenizer: {} vocab tokens, eos={}, pad={}",
-                    tok.vocab_size(),
-                    tok.eos_token_id,
-                    tok.pad_token_id
+            if pack.arch() != ModelArch::Qwen4Moe {
+                anyhow::bail!(
+                    "unsupported pack arch {:?}: only Qwen4-35B-A3B packs are supported",
+                    pack.arch()
                 );
             }
+            let qg = pack
+                .qwen4_geometry()
+                .ok_or_else(|| anyhow!("Qwen4 pack missing qwen4_geometry metadata"))?;
+            println!(
+                "Qwen4-35B-A3B: {}L (30 GDN + 10 QSA), H={}, HC={}, experts={} top-{}, loop=[{}, {})x{} alpha={}",
+                qg.n_layers, qg.n_embd, qg.hc_count, qg.n_expert, qg.n_expert_used,
+                qg.loop_start, qg.loop_end, qg.loop_passes, qg.loop_alpha
+            );
+            if let Some(ref ple) = qg.ple {
+                println!(
+                    "Offloaded PLE: {} rows x {} ({} B/row, 0 GiB VRAM)",
+                    ple.total_rows, ple.dim, ple.row_bytes
+                );
+            }
+            let qtok = Qwen4Tokenizer::from_assets(&assets)?;
+            println!(
+                "Tokenizer (tiktoken): {} vocab tokens, eos={}, im_start={}",
+                qtok.vocab_size(),
+                qtok.eos_token_id,
+                qtok.im_start_id
+            );
 
             if verify_all_sha {
                 for name in pack.sections().keys() {
@@ -509,36 +503,19 @@ async fn main() -> Result<()> {
             profile,
             profile_id,
         } => {
+            let _ = temperature;
             let active_profile =
                 load_and_activate_profile(profile.as_deref(), profile_id.as_deref());
             // Speculative method resolution (see `resolve_spec_method`):
-            // Qwen4 derives DFlash2 from a supplied drafter dir/env;
-            // Inkling derives it from the profile's `dflash2_enabled`
-            // (the legacy `--spec` bool's exact fallback chain).
+            // Qwen4 derives DFlash2 from a supplied drafter dir/env.
             let qwen4_drafter_supplied = qwen4_dflash2.is_some()
                 || std::env::var("BARBATOS_QWEN4_DFLASH2")
                     .map(|v| !v.trim().is_empty())
                     .unwrap_or(false);
             let spec_qwen4 =
                 resolve_spec_method(spec, active_profile.as_ref(), qwen4_drafter_supplied)?;
-            let spec_inkling = resolve_spec_method(
-                spec,
-                active_profile.as_ref(),
-                active_profile
-                    .as_ref()
-                    .map(|p| p.runtime_config.dflash2_enabled)
-                    .unwrap_or(false),
-            )?;
             let kv_qwen4 = resolve_kv_quant(active_profile.as_ref(), spec_qwen4)?;
-            let residual_compact = if cli_arg_was_passed("--residual-compact") {
-                residual_compact
-            } else if let Some(ref p) = active_profile {
-                p.runtime_config
-                    .auto_residual_compact
-                    .unwrap_or(residual_compact)
-            } else {
-                residual_compact
-            };
+            let _ = residual_compact;
             let gpu = barbatos_cuda_sys::init_device(0)?;
             let stream = CudaStream::new()?;
             let pack = BasaltContainer::open(&model)?;
@@ -697,312 +674,10 @@ async fn main() -> Result<()> {
                 println!("Token IDs: {:?}", generated);
                 return Ok(());
             }
-            let tok = InklingTokenizer::from_assets(&pack.tokenizer_assets()?)?;
-            let weights = Inkling2Weights::load_from_pack(&pack, &stream)?;
-            println!(
-                "Loaded {} onto {} ({:.2} GiB VRAM in {} ms)",
-                weights.geo.model_name,
-                gpu.name,
-                weights.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                weights.load_elapsed_ms
-            );
-
-            let mut dflash2 = if spec_inkling == SpecMethod::Dflash2 {
-                match Dflash2Weights::load_if_present(&pack, &weights, &stream)? {
-                    Some(w) => {
-                        println!(
-                            "Loaded DFlash2 drafter ({} layers x block {}, head_cols={}, {:.2} GiB VRAM in {} ms)",
-                            w.geo.block_count,
-                            w.geo.block_size,
-                            w.head_cols,
-                            w.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                            w.load_elapsed_ms
-                        );
-                        Some(Dflash2Runtime::new(w, &stream)?)
-                    }
-                    None => {
-                        println!("Warning: --spec requested but pack has no DFlash2 weights; running standard decode");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-
-            let rendered = tok.render_chat(
-                &[ChatMessage {
-                    role: "user".to_string(),
-                    content: Some(prompt),
-                    reasoning_content: None,
-                    tool_calls: None,
-                    tool_call_id: None,
-                    name: None,
-                    images: Vec::new(),
-                }],
-                &[],
-                &ChatTemplateOptions {
-                    reasoning_effort,
-                    add_generation_prompt: true,
-                    preserve_thinking: false,
-                },
-            )?;
-            let prompt_ids = tok.encode(&rendered, true);
-            println!(
-                "Prompt ({} tok): {}",
-                prompt_ids.len(),
-                rendered.replace('\n', "\\n")
-            );
-
-            let g = weights.geo.clone();
-            let max_ctx = (prompt_ids.len() + max_tokens + 64).max(512);
-            let max_pages = (max_ctx + BARBATOS_PAGE_TOKENS - 1) / BARBATOS_PAGE_TOKENS + 2;
-            let mut micro = SlotMicroGpu::alloc(
-                g.num_swa_visits,
-                g.visits.len(),
-                g.sliding_window,
-                g.n_embd,
-                &stream,
-            )?;
-            let mut arena = PagedKvArenaGpu::alloc(max_pages, max_pages, &stream)?;
-            let mut exec = Inkling2Executor::new(weights, stream, max_ctx)?;
-
-            let page_ids: Vec<u32> = (0..max_pages as u32).collect();
-            let res2_ids: Vec<u32> = (0..max_pages as u32).collect();
-            let mut page_encs = vec![BarbatosKvEncoding::Fp8Exact as u8; max_pages];
-
-            let t_prefill = std::time::Instant::now();
-            let mut logits = exec
-                .forward_chunk(
-                    &prompt_ids,
-                    0,
-                    &mut micro,
-                    &mut arena,
-                    &page_ids,
-                    &res2_ids,
-                    &page_encs,
-                    None,
-                    LoopScheduleMode::Exact,
-                    true,
-                    dflash2.as_mut().map(|df| (df, 0usize)),
-                )?
-                .ok_or_else(|| anyhow!("prefill forward_chunk returned no logits"))?;
-            let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
-
-            if residual_compact {
-                let full_pages = prompt_ids.len() / BARBATOS_PAGE_TOKENS;
-                for pg in 0..full_pages {
-                    exec.compact_page_to_residual(&mut arena, page_ids[pg], res2_ids[pg])?;
-                    page_encs[pg] = BarbatosKvEncoding::LoopResidualInt2 as u8;
-                }
-                println!(
-                    "Compacted {full_pages} full prompt page(s) to Cross-Loop ResidualQuant INT2"
-                );
-            }
-
-            let mut pos = prompt_ids.len();
-            let mut generated = Vec::with_capacity(max_tokens);
-            let mut next_id = sample_token(&logits, temperature);
-            let t_dec = std::time::Instant::now();
-            let mut t_steady = None;
-            let mut steady_start_toks = 0usize;
-            let mut capture_ms = 0.0f64;
-
-            if temperature <= 0.0 && dflash2.is_some() {
-                let mut df2_blocks = 0usize;
-                let mut df2_proposed = 0usize;
-                let mut df2_accepted = 0usize;
-                let mut total_draft_ms = 0.0f64;
-                let mut total_verify_ms = 0.0f64;
-                let mut total_commit_ms = 0.0f64;
-
-                while generated.len() < max_tokens {
-                    generated.push(next_id);
-                    if next_id == tok.eos_token_id || generated.len() >= max_tokens {
-                        break;
-                    }
-                    let rem = max_tokens - generated.len();
-                    let n_draft = rem.min(DF2_MAX_DRAFTS);
-
-                    // Start steady-state timer after first speculative block (which captures both CUDA Graphs!)
-                    if df2_blocks == 1 && t_steady.is_none() {
-                        capture_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-                        t_steady = Some(std::time::Instant::now());
-                        steady_start_toks = generated.len();
-                    }
-
-                    if n_draft >= 1 {
-                        let td0 = std::time::Instant::now();
-                        let draft = dflash2
-                            .as_mut()
-                            .ok_or_else(|| anyhow!("DFlash2 runtime missing during draft_block"))?
-                            .draft_block(0, next_id, pos, n_draft, &exec.weights, &exec.stream)?;
-                        let td_ms = td0.elapsed().as_secs_f64() * 1000.0;
-
-                        let mut window = Vec::with_capacity(1 + draft.len());
-                        window.push(next_id);
-                        window.extend_from_slice(&draft);
-
-                        let tv0 = std::time::Instant::now();
-                        let verified = exec.verify_window_greedy(
-                            &window,
-                            pos,
-                            &mut micro,
-                            &mut arena,
-                            &page_ids,
-                            &res2_ids,
-                            &page_encs,
-                            None,
-                            LoopScheduleMode::Exact,
-                            dflash2.as_ref(),
-                        )?;
-                        let tv_ms = tv0.elapsed().as_secs_f64() * 1000.0;
-
-                        let mut accepted = 0usize;
-                        let mut hit_eos = false;
-                        for (i, &d_tok) in draft.iter().enumerate() {
-                            if verified[i] == d_tok {
-                                generated.push(d_tok);
-                                accepted += 1;
-                                if d_tok == tok.eos_token_id || generated.len() >= max_tokens {
-                                    hit_eos = true;
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                        let tc0 = std::time::Instant::now();
-                        dflash2
-                            .as_mut()
-                            .ok_or_else(|| anyhow!("DFlash2 runtime missing during commit_taps"))?
-                            .commit_taps(0, exec.pos_dev(), 0, 1 + accepted, pos, &exec.stream)?;
-                        let tc_ms = tc0.elapsed().as_secs_f64() * 1000.0;
-
-                        if df2_blocks >= 1 {
-                            total_draft_ms += td_ms;
-                            total_verify_ms += tv_ms;
-                            total_commit_ms += tc_ms;
-                        }
-                        df2_blocks += 1;
-                        df2_proposed += draft.len();
-                        df2_accepted += accepted;
-
-                        pos += 1 + accepted;
-                        if hit_eos {
-                            break;
-                        }
-                        next_id = verified[accepted];
-                    } else {
-                        next_id = exec.decode_step_greedy_graph(
-                            next_id,
-                            pos,
-                            &mut micro,
-                            &mut arena,
-                            &page_ids,
-                            &res2_ids,
-                            &page_encs,
-                            None,
-                            LoopScheduleMode::Exact,
-                            dflash2.as_mut().map(|df| (df, 0usize)),
-                        )?;
-                        pos += 1;
-                    }
-                }
-                let dec_s = t_dec.elapsed().as_secs_f64();
-                let steady_toks = generated.len().saturating_sub(steady_start_toks);
-                let steady_tps = t_steady
-                    .map(|ts| steady_toks as f64 / ts.elapsed().as_secs_f64().max(1e-6))
-                    .unwrap_or(generated.len() as f64 / dec_s.max(1e-6));
-                let steady_blocks = df2_blocks.saturating_sub(1).max(1) as f64;
-                let mean_accept = df2_accepted as f64 / df2_blocks.max(1) as f64;
-                let tok_per_step = (df2_accepted + df2_blocks) as f64 / df2_blocks.max(1) as f64;
-                let text = tok.decode(&generated, false);
-                println!(
-                    "Generated {} tok (prefill {:.1} ms, capture {:.1} ms, steady {:.1} tok/s [{:.2} ms/tok], overall {:.1} tok/s | DFlash2: {} blocks, accept={}/{} [mean +{:.2} draft -> {:.2} tok/step], avg draft={:.2}ms verify={:.2}ms commit={:.2}ms): {}",
-                    generated.len(),
-                    prefill_ms,
-                    capture_ms,
-                    steady_tps,
-                    1000.0 / steady_tps.max(1e-6),
-                    generated.len() as f64 / dec_s.max(1e-6),
-                    df2_blocks,
-                    df2_accepted,
-                    df2_proposed,
-                    mean_accept,
-                    tok_per_step,
-                    total_draft_ms / steady_blocks,
-                    total_verify_ms / steady_blocks,
-                    total_commit_ms / steady_blocks,
-                    text
-                );
-                println!("Token IDs: {:?}", generated);
-                return Ok(());
-            }
-
-            for step in 0..max_tokens {
-                generated.push(next_id);
-                if next_id == tok.eos_token_id {
-                    break;
-                }
-                if step + 1 < max_tokens {
-                    if step == 1 && t_steady.is_none() {
-                        capture_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-                        t_steady = Some(std::time::Instant::now());
-                    }
-                    if temperature <= 0.0 {
-                        next_id = exec.decode_step_greedy_graph(
-                            next_id,
-                            pos,
-                            &mut micro,
-                            &mut arena,
-                            &page_ids,
-                            &res2_ids,
-                            &page_encs,
-                            None,
-                            LoopScheduleMode::Exact,
-                            None,
-                        )?;
-                    } else {
-                        logits = exec
-                            .forward_chunk(
-                                &[next_id],
-                                pos,
-                                &mut micro,
-                                &mut arena,
-                                &page_ids,
-                                &res2_ids,
-                                &page_encs,
-                                None,
-                                LoopScheduleMode::Exact,
-                                true,
-                                None,
-                            )?
-                            .ok_or_else(|| anyhow!("decode forward_chunk returned no logits"))?;
-                        next_id = sample_token(&logits, temperature);
-                    }
-                    pos += 1;
-                }
-            }
-            let dec_s = t_dec.elapsed().as_secs_f64();
-            let steady_toks = generated.len().saturating_sub(2);
-            let steady_tps = t_steady
-                .map(|ts| steady_toks as f64 / ts.elapsed().as_secs_f64().max(1e-6))
-                .unwrap_or(generated.len() as f64 / dec_s.max(1e-6));
-            let text = tok.decode(&generated, false);
-            println!(
-                "Generated {} tok (prefill {:.1} ms, capture {:.1} ms, steady {:.1} tok/s [{:.2} ms/tok], overall {:.1} tok/s, cuda_graphs: {} cap / {} replay): {}",
-                generated.len(),
-                prefill_ms,
-                capture_ms,
-                steady_tps,
-                1000.0 / steady_tps.max(1e-6),
-                generated.len() as f64 / dec_s.max(1e-6),
-                exec.graph_captures,
-                exec.graph_replays,
-                text
-            );
-            println!("Token IDs: {:?}", generated);
-            Ok(())
+            anyhow::bail!(
+                "unsupported pack arch {:?}: only Qwen4-35B-A3B packs are supported",
+                pack.arch()
+            )
         }
         Cmd::Serve {
             model,
@@ -1032,34 +707,31 @@ async fn main() -> Result<()> {
             } else {
                 max_ctx
             };
-            let load_dflash2 = if cli_arg_was_passed("--load-dflash2") {
-                load_dflash2
-            } else if let Some(ref p) = active_profile {
-                p.runtime_config.dflash2_enabled
-            } else {
-                load_dflash2
-            };
-            let auto_residual_compact = if cli_arg_was_passed("--auto-residual-compact") {
-                auto_residual_compact
-            } else if let Some(ref p) = active_profile {
-                p.runtime_config
-                    .auto_residual_compact
-                    .unwrap_or(auto_residual_compact)
-            } else {
-                auto_residual_compact
-            };
+            let _ = (&nvme_slab_path, load_dflash2, auto_residual_compact, &peer_model, &platos_key);
+            let deprecated_flags: Vec<&str> = [
+                "--nvme-slab-path",
+                "--load-dflash2",
+                "--auto-residual-compact",
+                "--peer-model",
+                "--platos-key",
+            ]
+            .into_iter()
+            .filter(|flag| cli_arg_was_passed(flag))
+            .collect();
+            if !deprecated_flags.is_empty() {
+                tracing::warn!(
+                    flags = ?deprecated_flags,
+                    "ignoring deprecated no-op CLI flags (retired Inkling / Dual-Motor features)"
+                );
+            }
             // Speculative method resolution (see `resolve_spec_method`).
-            // Qwen4 derives from the drafter dir/env; Inkling derives from
-            // the resolved `--load-dflash2` (CLI or profile). With no
-            // `--spec` anywhere, both equal legacy behavior.
+            // Qwen4 derives from the drafter dir/env.
             let qwen4_drafter_supplied = qwen4_dflash2.is_some()
                 || std::env::var("BARBATOS_QWEN4_DFLASH2")
                     .map(|v| !v.trim().is_empty())
                     .unwrap_or(false);
             let spec_qwen4 =
                 resolve_spec_method(spec, active_profile.as_ref(), qwen4_drafter_supplied)?;
-            let spec_inkling =
-                resolve_spec_method(spec, active_profile.as_ref(), load_dflash2)?;
             let kv_qwen4 = resolve_kv_quant(active_profile.as_ref(), spec_qwen4)?;
             let mut worker_supervisor = if auto_spawn_tir_worker {
                 let script_path = tir_worker_script.unwrap_or_else(default_tir_worker_script);
@@ -1154,99 +826,12 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
 
-            let mut cfg = EngineConfig::default_for_model(model);
-            cfg.max_context_tokens = max_ctx;
-            // Reserve full max_ctx + 262K extra warm-tab FP8 KV tokens in VRAM (~590K total hot tokens!).
-            let extra_kv_pages: usize = std::env::var("BARBATOS_EXTRA_KV_PAGES")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(16384);
-            let min_gpu_pages =
-                (max_ctx + BARBATOS_PAGE_TOKENS - 1) / BARBATOS_PAGE_TOKENS + extra_kv_pages;
-            cfg.gpu_kv_pages = cfg.gpu_kv_pages.max(min_gpu_pages);
-            cfg.tir_worker_socket = resolved_worker_socket;
-            cfg.tir_kernel_token_file = tir_kernel_token_file;
-            cfg.nvme_slab_path = nvme_slab_path;
-            // With no explicit `--spec`, `spec_inkling` was derived from
-            // the resolved `load_dflash2`, so this matches legacy behavior;
-            // an explicit `--spec none`/`dflash2` overrides the legacy flag.
-            cfg.load_dflash2 = spec_inkling == SpecMethod::Dflash2;
-            cfg.auto_residual_compact = auto_residual_compact;
-            if peer_model.is_some() {
-                // With Qwen4 unlooped (reclaiming ~12 GiB VRAM), keep 12 micro slots at Inkling's
-                // FULL native sliding-window attention length (no 2048 truncation!).
-                cfg.micro_state_slots = 12;
-                cfg.dual_motor_swa_cap = std::env::var("BARBATOS_DUAL_SWA_CAP")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .filter(|&c| c > 0);
-            }
-            let engine = BarbatosEngine::load(cfg)?;
-            if let Some(peer_path) = peer_model {
-                let qwen4_max_passes = std::env::var("BARBATOS_QWEN4_DEFAULT_PASSES")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .map(|p| p.clamp(1, 3))
-                    .unwrap_or(1);
-                validate_spec_qwen4(spec_qwen4, qwen4_drafter_supplied)?;
-                println!(
-                    "Barbatos Twin-Reactor: loading co-resident Motor B from {} (max_ctx={}, max_passes={})...",
-                    peer_path.display(),
-                    max_ctx,
-                    qwen4_max_passes
-                );
-                if kv_qwen4 == KvQuant::Nvfp4 {
-                    anyhow::bail!(
-                        "kv_quant=nvfp4 is not supported in dual-motor mode in v1; \
-                         use the standalone Qwen4 path or kv_quant=fp8"
-                    );
-                }
-                let peer = Qwen4PeerRuntime::load_with_max_passes(
-                    &peer_path,
-                    max_ctx,
-                    qwen4_max_passes,
-                    engine.model_sha256.clone(),
-                    dual_journal,
-                )?;
-                if let Some(ref wc) = engine.worker_client {
-                    peer.attach_tir_worker(std::sync::Arc::clone(wc));
-                }
-                if spec_qwen4 == SpecMethod::Dflash2 {
-                    if let Some(df_dir) = qwen4_dflash2 {
-                        let vram = peer.attach_dflash2_dir(&df_dir)?;
-                        println!(
-                            "Qwen4 DFlash2 Block-8 Speculative Drafter loaded from {} ({:.2} MiB VRAM)",
-                            df_dir.display(),
-                            vram as f64 / (1024.0 * 1024.0)
-                        );
-                    }
-                }
-                peer.set_spec_method(spec_qwen4)?;
-                println!(
-                    "Speculative method: {} (Motor B Qwen4)",
-                    spec_qwen4.as_str()
-                );
-                if let Some(pkey_path) = platos_key {
-                    let vram = peer.attach_platos_key_file(&pkey_path)?;
-                    println!(
-                        "Level 3 Plato's Key loaded from {} ({:.2} MiB BF16 VRAM, SHA-pinned)",
-                        pkey_path.display(),
-                        vram as f64 / (1024.0 * 1024.0)
-                    );
-                }
-                println!(
-                    "Barbatos Twin-Reactor ready: Motor A = {} + Motor B = {}",
-                    engine.model_name, peer.model_name
-                );
-                engine.attach_qwen4_peer(peer);
-            }
-            let serve_res = server::serve(engine, &bind).await;
-            if let Some(mut sup) = worker_supervisor.take() {
-                sup.shutdown_async().await;
-            }
-            serve_res?;
-            Ok(())
+            anyhow::bail!(
+                "unsupported pack arch {:?}: only Qwen4-35B-A3B packs are supported",
+                primary_arch
+            )
         }
+
     }
 }
 

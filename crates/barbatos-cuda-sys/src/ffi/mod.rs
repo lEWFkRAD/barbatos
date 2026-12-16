@@ -3,17 +3,15 @@
 pub mod dense;
 pub mod device;
 pub mod dflash2;
-#[cfg(feature = "inkling2")]
-pub mod inkling;
 pub mod moe;
 pub mod qwen4;
+pub mod shared_ops;
 pub mod vision;
 
 pub use dense::*;
 pub use device::*;
 pub use dflash2::*;
-#[cfg(feature = "inkling2")]
-pub use inkling::*;
 pub use moe::*;
 pub use qwen4::*;
+pub use shared_ops::*;
 pub use vision::*;

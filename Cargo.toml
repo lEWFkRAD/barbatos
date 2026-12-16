@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/barbatos-loader",
     "crates/barbatos-cuda-sys",
-    "crates/barbatos-kv",
     "crates/barbatos-rsi",
     "crates/barbatos-tir",
     "crates/barbatos-core",

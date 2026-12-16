@@ -6,8 +6,6 @@ use std::ptr::NonNull;
 use thiserror::Error;
 
 use crate::ffi;
-#[cfg(feature = "inkling2")]
-use crate::{BARBATOS_FP8_PAGE_BYTES, BARBATOS_RES2_PAGE_BYTES};
 
 #[derive(Debug, Error)]
 pub enum CudaError {
@@ -894,50 +892,6 @@ pub fn vec_add_f32(
     })
 }
 
-#[cfg(feature = "inkling2")]
-pub fn residual_compact_page(
-    fp8_page_pool: &DeviceBuf,
-    src_fp8_page_id: u32,
-    res2_page_pool: &mut DeviceBuf,
-    dst_res2_page_id: u32,
-    stream: &CudaStream,
-) -> Result<()> {
-    let fp8_req = (src_fp8_page_id as usize)
-        .checked_add(1)
-        .and_then(|p| p.checked_mul(BARBATOS_FP8_PAGE_BYTES))
-        .ok_or(CudaError::SizeMismatch {
-            expected: usize::MAX,
-            actual: fp8_page_pool.bytes(),
-        })?;
-    if fp8_page_pool.bytes() < fp8_req {
-        return Err(CudaError::SizeMismatch {
-            expected: fp8_req,
-            actual: fp8_page_pool.bytes(),
-        });
-    }
-    let res2_req = (dst_res2_page_id as usize)
-        .checked_add(1)
-        .and_then(|p| p.checked_mul(BARBATOS_RES2_PAGE_BYTES))
-        .ok_or(CudaError::SizeMismatch {
-            expected: usize::MAX,
-            actual: res2_page_pool.bytes(),
-        })?;
-    if res2_page_pool.bytes() < res2_req {
-        return Err(CudaError::SizeMismatch {
-            expected: res2_req,
-            actual: res2_page_pool.bytes(),
-        });
-    }
-    check(unsafe {
-        ffi::barbatos_residual_compact_page(
-            fp8_page_pool.as_ptr() as *const u8,
-            src_fp8_page_id,
-            res2_page_pool.as_mut_ptr() as *mut u8,
-            dst_res2_page_id,
-            stream.raw(),
-        )
-    })
-}
 
 /// Refcounted physical GPU memory chunk allocated via CUDA VMM (`cuMemCreate`).
 ///

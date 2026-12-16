@@ -230,8 +230,6 @@ fn cuda_f32_and_ctrl_bf16_tile64_mma_parity() {
     const ROWS: usize = 73; // >= 32 triggers tile64 MMA; 73%64=9 exercises partial tail
     const IN_DIM: usize = 256;
     const OUT_DIM: usize = 128;
-    const RANK: usize = 64;
-    const CTRL_DIM: usize = 137; // non-64 multiple tail
 
     let mut rng: u64 = 0x7711_3399_aabb_ccdd;
     let mut next_f = || -> f32 {
@@ -246,9 +244,6 @@ fn cuda_f32_and_ctrl_bf16_tile64_mma_parity() {
     };
     let f32_as_bytes = |s: &[f32]| -> &[u8] {
         unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) }
-    };
-    let u16_as_bytes = |s: &[u16]| -> &[u8] {
-        unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 2) }
     };
 
     // ---- 1. barbatos_f32_gemm_f32 (TF32 tile64 MMA vs rows=1 F32 reference) ----
@@ -308,172 +303,6 @@ fn cuda_f32_and_ctrl_bf16_tile64_mma_parity() {
     assert!(
         max_err < 5e-3 * max_abs,
         "TF32 F32 GEMM err={max_err}, abs={max_abs}"
-    );
-
-    // ---- 2. barbatos_ctrl_down_bf16 (BF16 tile64 MMA vs rows=1 reference, 3 slots) ----
-    let d_h: Vec<Vec<u16>> = (0..3)
-        .map(|_| (0..RANK * IN_DIM).map(|_| f32_to_bf16(next_f())).collect())
-        .collect();
-    let pair_h: Vec<f32> = (0..3 * ROWS * IN_DIM).map(|_| next_f()).collect();
-    let mut d_devs: Vec<DeviceBuf> = Vec::new();
-    for s in 0..3 {
-        let mut b = DeviceBuf::alloc(d_h[s].len() * 2).unwrap();
-        b.copy_from_host_async(u16_as_bytes(&d_h[s]), &stream)
-            .unwrap();
-        d_devs.push(b);
-    }
-    let mut pair_dev = DeviceBuf::alloc(pair_h.len() * 4).unwrap();
-    pair_dev
-        .copy_from_host_async(f32_as_bytes(&pair_h), &stream)
-        .unwrap();
-    let mut z_mma = DeviceBuf::alloc(3 * ROWS * RANK * 4).unwrap();
-    let mut z_ref = DeviceBuf::alloc(3 * ROWS * RANK * 4).unwrap();
-
-    check(unsafe {
-        ffi::barbatos_ctrl_down_bf16(
-            d_devs[0].as_ptr() as *const u16,
-            d_devs[1].as_ptr() as *const u16,
-            d_devs[2].as_ptr() as *const u16,
-            pair_dev.as_ptr() as *const f32,
-            z_mma.as_mut_ptr() as *mut f32,
-            3,
-            ROWS as i32,
-            RANK as i32,
-            IN_DIM as i32,
-            stream.raw(),
-        )
-    })
-    .unwrap();
-    for s in 0..3 {
-        for r in 0..ROWS {
-            check(unsafe {
-                ffi::barbatos_ctrl_down_bf16(
-                    d_devs[s].as_ptr() as *const u16,
-                    d_devs[s].as_ptr() as *const u16,
-                    d_devs[s].as_ptr() as *const u16,
-                    (pair_dev.as_ptr() as *const f32).add((s * ROWS + r) * IN_DIM),
-                    (z_ref.as_mut_ptr() as *mut f32).add((s * ROWS + r) * RANK),
-                    1,
-                    1,
-                    RANK as i32,
-                    IN_DIM as i32,
-                    stream.raw(),
-                )
-            })
-            .unwrap();
-        }
-    }
-    let mut zmb = vec![0u8; 3 * ROWS * RANK * 4];
-    let mut zrb = vec![0u8; 3 * ROWS * RANK * 4];
-    z_mma.copy_to_host_async(&mut zmb, &stream).unwrap();
-    z_ref.copy_to_host_async(&mut zrb, &stream).unwrap();
-    stream.sync().unwrap();
-    let (zm, zr) = (bytes_as_f32(&zmb), bytes_as_f32(&zrb));
-    let mut z_err = 0.0f32;
-    let mut z_abs = 0.0f32;
-    for i in 0..zr.len() {
-        assert!(zr[i].is_finite() && zm[i].is_finite());
-        z_abs = z_abs.max(zr[i].abs());
-        z_err = z_err.max((zr[i] - zm[i]).abs());
-    }
-    assert!(z_abs > 1.0);
-    assert!(
-        z_err < 2e-2 * z_abs,
-        "ctrl_down BF16 MMA err={z_err}, abs={z_abs}"
-    );
-
-    // ---- 3. barbatos_ctrl_gfb_3x_bf16 (BF16 tile64 MMA vs rows=1 reference, non-64 dim=137) ----
-    let dest_h: Vec<f32> = (0..3 * ROWS * CTRL_DIM).map(|_| next_f()).collect();
-    let msg_h: Vec<f32> = (0..3 * ROWS * CTRL_DIM).map(|_| next_f()).collect();
-    let z_in_h: Vec<f32> = (0..3 * ROWS * RANK).map(|_| next_f() * 0.25).collect();
-    let mut dest_dev = DeviceBuf::alloc(dest_h.len() * 4).unwrap();
-    let mut msg_dev = DeviceBuf::alloc(msg_h.len() * 4).unwrap();
-    let mut zin_dev = DeviceBuf::alloc(z_in_h.len() * 4).unwrap();
-    dest_dev
-        .copy_from_host_async(f32_as_bytes(&dest_h), &stream)
-        .unwrap();
-    msg_dev
-        .copy_from_host_async(f32_as_bytes(&msg_h), &stream)
-        .unwrap();
-    zin_dev
-        .copy_from_host_async(f32_as_bytes(&z_in_h), &stream)
-        .unwrap();
-
-    let mut g_devs = Vec::new();
-    let mut f_devs = Vec::new();
-    for _ in 0..3 {
-        let gh: Vec<u16> = (0..CTRL_DIM * RANK)
-            .map(|_| f32_to_bf16(next_f() * 0.3))
-            .collect();
-        let fh: Vec<u16> = (0..CTRL_DIM * RANK)
-            .map(|_| f32_to_bf16(next_f() * 0.3))
-            .collect();
-        let mut gd = DeviceBuf::alloc(gh.len() * 2).unwrap();
-        let mut fd = DeviceBuf::alloc(fh.len() * 2).unwrap();
-        gd.copy_from_host_async(u16_as_bytes(&gh), &stream).unwrap();
-        fd.copy_from_host_async(u16_as_bytes(&fh), &stream).unwrap();
-        g_devs.push(gd);
-        f_devs.push(fd);
-    }
-    let mut gfb_mma = DeviceBuf::alloc(3 * ROWS * CTRL_DIM * 4).unwrap();
-    let mut gfb_ref = DeviceBuf::alloc(3 * ROWS * CTRL_DIM * 4).unwrap();
-
-    check(unsafe {
-        ffi::barbatos_ctrl_gfb_3x_bf16(
-            dest_dev.as_ptr() as *const f32,
-            1,
-            msg_dev.as_ptr() as *const f32,
-            zin_dev.as_ptr() as *const f32,
-            g_devs[0].as_ptr() as *const u16,
-            f_devs[0].as_ptr() as *const u16,
-            g_devs[1].as_ptr() as *const u16,
-            f_devs[1].as_ptr() as *const u16,
-            g_devs[2].as_ptr() as *const u16,
-            f_devs[2].as_ptr() as *const u16,
-            gfb_mma.as_mut_ptr() as *mut f32,
-            ROWS as i32,
-            CTRL_DIM as i32,
-            RANK as i32,
-            stream.raw(),
-        )
-    })
-    .unwrap();
-    for s in 0..3 {
-        for r in 0..ROWS {
-            check(unsafe {
-                ffi::barbatos_ctrl_gain_forget_blend_bf16(
-                    (dest_dev.as_ptr() as *const f32).add((s * ROWS + r) * CTRL_DIM),
-                    (msg_dev.as_ptr() as *const f32).add((s * ROWS + r) * CTRL_DIM),
-                    (zin_dev.as_ptr() as *const f32).add((s * ROWS + r) * RANK),
-                    g_devs[s].as_ptr() as *const u16,
-                    f_devs[s].as_ptr() as *const u16,
-                    (gfb_ref.as_mut_ptr() as *mut f32).add((s * ROWS + r) * CTRL_DIM),
-                    1,
-                    CTRL_DIM as i32,
-                    RANK as i32,
-                    stream.raw(),
-                )
-            })
-            .unwrap();
-        }
-    }
-    let mut gmb = vec![0u8; 3 * ROWS * CTRL_DIM * 4];
-    let mut grb = vec![0u8; 3 * ROWS * CTRL_DIM * 4];
-    gfb_mma.copy_to_host_async(&mut gmb, &stream).unwrap();
-    gfb_ref.copy_to_host_async(&mut grb, &stream).unwrap();
-    stream.sync().unwrap();
-    let (gm, gr) = (bytes_as_f32(&gmb), bytes_as_f32(&grb));
-    let mut g_err = 0.0f32;
-    let mut g_abs = 0.0f32;
-    for i in 0..gr.len() {
-        assert!(gr[i].is_finite() && gm[i].is_finite());
-        g_abs = g_abs.max(gr[i].abs());
-        g_err = g_err.max((gr[i] - gm[i]).abs());
-    }
-    assert!(g_abs > 0.1);
-    assert!(
-        g_err < 2e-2 * g_abs.max(1.0),
-        "ctrl_gfb_3x BF16 MMA err={g_err}, abs={g_abs}"
     );
 
     // 4. barbatos_bf16_gemm_f32 (lm_head tilek<4, 16> for rows=16, out_dim=4096, in_dim=256)

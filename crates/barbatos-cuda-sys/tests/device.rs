@@ -586,21 +586,6 @@ fn vec_add_and_residual_compact_bounds_checked() {
     // n = 0 succeeds
     vec_add_f32(&a, &b, &mut out, 0, &stream).unwrap();
 
-    // residual_compact_page bounds & overflow checks
-    let fp8_small = DeviceBuf::alloc(BARBATOS_FP8_PAGE_BYTES).unwrap();
-    let mut res2_small = DeviceBuf::alloc(BARBATOS_RES2_PAGE_BYTES).unwrap();
-    assert!(matches!(
-        residual_compact_page(&fp8_small, 1, &mut res2_small, 0, &stream),
-        Err(CudaError::SizeMismatch { .. })
-    ));
-    assert!(matches!(
-        residual_compact_page(&fp8_small, 0, &mut res2_small, 1, &stream),
-        Err(CudaError::SizeMismatch { .. })
-    ));
-    assert!(matches!(
-        residual_compact_page(&fp8_small, u32::MAX, &mut res2_small, 0, &stream),
-        Err(CudaError::SizeMismatch { .. })
-    ));
     stream.sync().unwrap();
 }
 
