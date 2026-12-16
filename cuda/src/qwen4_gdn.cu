@@ -1209,14 +1209,19 @@ __global__ void __launch_bounds__(256) qwen4_gdn_conv_commit_batch_all_kernel(
     const int lin = lin_b / batch;
     const int b = lin_b % batch;
     if (idx >= conv_elems || lin >= n_lin) return;
+    barbatos_pdl_wait();
     const int keep_len = keep_lens[b];
-    if (keep_len <= 0 || keep_len >= k_steps) return;
+    if (keep_len <= 0 || keep_len >= k_steps) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
     const int n_snaps = k_steps - 1;
     const int snap_idx = keep_len - 1;
     float* dst = reinterpret_cast<float*>(conv_ptrs_all[(size_t)lin * batch + b]);
     const float* src = conv_snaps_all
         + (((size_t)lin * batch + b) * n_snaps + snap_idx) * conv_elems;
     dst[idx] = src[idx];
+    barbatos_pdl_launch_dependents();
 }
 
 // On-device speculative batch acceptance (Wave B1, MOD-300):
@@ -1232,6 +1237,7 @@ __global__ void __launch_bounds__(32) qwen4_spec_accept_batch_kernel(
 ) {
     const int b = threadIdx.x;
     if (b >= batch) return;
+    barbatos_pdl_wait();
     const int base = b * k_steps;
     int keep = 1;
     for (int i = 0; i < k_steps - 1; ++i) {
@@ -1244,6 +1250,7 @@ __global__ void __launch_bounds__(32) qwen4_spec_accept_batch_kernel(
         }
     }
     keep_lens[b] = keep;
+    barbatos_pdl_launch_dependents();
 }
 
 // Device-side batched PLE conv history rollback (Wave B1, MOD-300):
@@ -1261,14 +1268,22 @@ __global__ void __launch_bounds__(256) qwen4_ple_conv_commit_batch_kernel(
     const int idx = blockIdx.x * 256 + threadIdx.x;
     const int b = blockIdx.y;
     if (idx >= ple_step_elems || b >= batch) return;
+    barbatos_pdl_wait();
     const int keep_len = keep_lens[b];
-    if (keep_len <= 0 || keep_len >= k_steps) return;
+    if (keep_len <= 0 || keep_len >= k_steps) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
     const int snap_idx = keep_len - 1;
-    if (snap_idx >= max_snaps) return;
+    if (snap_idx >= max_snaps) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
     float* dst = reinterpret_cast<float*>(ple_ptrs[b]);
     const float* src = ple_conv_snaps
         + ((size_t)b * max_snaps + snap_idx) * ple_step_elems;
     dst[idx] = src[idx];
+    barbatos_pdl_launch_dependents();
 }
 
 // Batched 1-token-per-slot Gated DeltaNet recurrence across `batch` independent Qwen4 slots!
@@ -2026,13 +2041,21 @@ __global__ void __launch_bounds__(256) qwen4_gdn_conv_commit_all_dev_keep_kernel
     const int idx = blockIdx.x * 256 + threadIdx.x;
     const int lin = blockIdx.y;
     if (idx >= conv_elems || lin >= n_lin) return;
+    barbatos_pdl_wait();
     const int keep_len = keep_len_dev[0];
-    if (keep_len <= 0 || keep_len >= k_steps) return;
+    if (keep_len <= 0 || keep_len >= k_steps) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
     const int snap_idx = keep_len - 1;
-    if (snap_idx >= max_snaps) return;
+    if (snap_idx >= max_snaps) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
     float* dst = reinterpret_cast<float*>(conv_ptrs[lin]);
     const float* src = conv_snaps_all + ((size_t)lin * max_snaps + (size_t)snap_idx) * conv_elems;
     dst[idx] = src[idx];
+    barbatos_pdl_launch_dependents();
 }
 
 // ============================================================================
