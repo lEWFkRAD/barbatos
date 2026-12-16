@@ -1,5 +1,10 @@
 //! Looped Qwen4-35B-A3B execution runtime, weights, and DFlash2 speculator.
 
+pub mod dsv41;
+// Simple tc_iq_parity.rs via path attribute
+#[cfg(test)]
+#[path = "tc_iq_parity.rs"]
+mod dsv41_tc_iq_parity;
 pub mod qwen4;
 pub mod qwen4_dflash2;
 pub mod qwen4_weights;

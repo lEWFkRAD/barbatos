@@ -235,7 +235,7 @@ fn parse_nvidia_smi_temp(stdout: &str) -> Option<f64> {
         .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
-fn configured_cors_layer() -> Option<CorsLayer> {
+pub(crate) fn configured_cors_layer() -> Option<CorsLayer> {
     let raw = std::env::var("BARBATOS_CORS_ORIGINS").ok()?;
     let mut saw_wildcard = false;
     let origins: Vec<HeaderValue> = raw
@@ -374,7 +374,7 @@ pub async fn serve_qwen4_standalone(state: Arc<StandaloneQwen4State>, bind: &str
     Ok(())
 }
 
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -402,7 +402,7 @@ async fn shutdown_signal() {
     }
 }
 
-fn openai_error(
+pub(crate) fn openai_error(
     status: StatusCode,
     err_type: &'static str,
     code: &str,
@@ -418,6 +418,78 @@ fn openai_error(
             }
         })),
     )
+}
+
+/// Current Unix timestamp in seconds (shared by all model servers).
+pub(crate) fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Build one OpenAI-compatible `chat.completion.chunk` JSON frame.
+pub(crate) fn sse_chunk_json(
+    req_id: &str,
+    created: u64,
+    model: &str,
+    delta: Value,
+    finish_reason: Option<&str>,
+) -> String {
+    json!({
+        "id": req_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish_reason,
+        }]
+    })
+    .to_string()
+}
+
+/// Build an OpenAI-compatible usage-only SSE chunk (`choices: []`).
+pub(crate) fn sse_usage_chunk_json(
+    req_id: &str,
+    created: u64,
+    model: &str,
+    usage: Value,
+) -> String {
+    json!({
+        "id": req_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [],
+        "usage": usage,
+    })
+    .to_string()
+}
+
+/// Wrap a channel of pre-framed SSE data payloads in an axum `Sse` response.
+pub(crate) fn sse_stream_response(rx: mpsc::UnboundedReceiver<String>) -> Response {
+    let stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|payload| (Ok::<Event, Infallible>(Event::default().data(payload)), rx))
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
+/// Minimal shared health payload for architecture-specific servers.
+pub(crate) fn health_ok_json(ok: bool, arch: &str, model: &str, extra: Value) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("ok".to_string(), json!(ok));
+    obj.insert("arch".to_string(), json!(arch));
+    obj.insert("model".to_string(), json!(model));
+    if let Value::Object(extra) = extra {
+        obj.extend(extra);
+    }
+    Value::Object(obj)
 }
 
 fn is_security_relevant_header(norm: &str) -> bool {

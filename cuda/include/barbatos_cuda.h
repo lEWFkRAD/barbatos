@@ -81,6 +81,14 @@ int32_t barbatos_vmm_unmap(uint64_t va, size_t offset, size_t chunk_bytes);
 
 int32_t barbatos_cuda_vec_add_f32(const float* a, const float* b, float* out, int32_t n, void* stream);
 
+// GPU-side batched argmax: out_ids[r] = argmax_j logits[r * vocab + j].
+int32_t barbatos_argmax_f32(
+    const float* logits,
+    int32_t* out_ids,
+    int32_t rows,
+    int32_t vocab,
+    void* stream
+);
 
 // 16-byte device parameter struct for barbatos_sample_gumbel_f32.
 // When per_row != 0, sample_params_dev points to an array of `rows` structs (one per row).

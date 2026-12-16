@@ -86,6 +86,13 @@ extern "C" {
         n: i32,
         stream: *mut c_void,
     ) -> i32;
+    pub fn barbatos_argmax_f32(
+        logits: *const f32,
+        out_ids: *mut i32,
+        rows: i32,
+        vocab: i32,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn barbatos_sample_gumbel_f32(
         logits: *const f32,
         out_ids: *mut i32,
