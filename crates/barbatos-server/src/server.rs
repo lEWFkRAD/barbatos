@@ -1200,6 +1200,123 @@ async fn kv_dump(
     Ok(resp)
 }
 
+// ---- JEPA-style decision probe: linear head on the last-token hidden state ----
+
+#[derive(Debug, Deserialize)]
+struct ProbeWeights {
+    dim: usize,
+    w: Vec<f32>,
+    b: f32,
+    mu: Vec<f32>,
+    sd: Vec<f32>,
+}
+
+fn load_probe_weights() -> Option<&'static ProbeWeights> {
+    static W: std::sync::OnceLock<Option<ProbeWeights>> = std::sync::OnceLock::new();
+    W.get_or_init(|| {
+        let path = std::env::var("BARBATOS_DECISION_PROBE_FILE").unwrap_or_else(|_| {
+            format!(
+                "{}/.config/barbatos/decision_probe.json",
+                std::env::var("HOME").unwrap_or_default()
+            )
+        });
+        let raw = std::fs::read_to_string(&path).ok()?;
+        let pw: ProbeWeights = serde_json::from_str(&raw).ok()?;
+        if pw.w.len() != pw.dim || pw.mu.len() != pw.dim || pw.sd.len() != pw.dim {
+            return None;
+        }
+        tracing::info!(path = %path, dim = pw.dim, "decision probe weights loaded");
+        Some(pw)
+    })
+    .as_ref()
+}
+
+fn score_probe(pw: &ProbeWeights, h: &[f32]) -> Option<f32> {
+    if h.len() != pw.dim {
+        return None;
+    }
+    let mut z = 0.0f32;
+    for i in 0..pw.dim {
+        z += ((h[i] - pw.mu[i]) / pw.sd[i]) * pw.w[i];
+    }
+    z += pw.b;
+    Some(1.0 / (1.0 + (-z).exp()))
+}
+
+fn decision_probe_tools_block(tools: &[Value]) -> String {
+    let mut blk = String::from(
+        "\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    );
+    for t in tools {
+        blk.push_str(&t.to_string());
+        blk.push('\n');
+    }
+    blk.push_str("</tools>\n");
+    blk
+}
+
+/// Score the prompt with the decision probe. Returns `(p_direct, enforced)`.
+/// When `enforce` is true and the probe predicts a direct answer while tools are
+/// present, tools and thinking are stripped from this request.
+async fn run_decision_probe(
+    qp: &Arc<Qwen4PeerRuntime>,
+    pw: &'static ProbeWeights,
+    req: &mut ChatCompletionReq,
+    enforce: bool,
+) -> Option<(f32, bool)> {
+    let mut msgs = normalize_messages(req.messages.clone());
+    let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+    if let Some(tools) = req.tools.as_ref().filter(|t| !t.is_empty()) {
+        let blk = decision_probe_tools_block(tools);
+        if let Some(sys) = msgs.iter_mut().find(|m| m.role == "system") {
+            let c = sys.content.get_or_insert_with(String::new);
+            if !c.contains("<tools>") {
+                if !c.is_empty() && !c.ends_with('\n') {
+                    c.push('\n');
+                }
+                c.push_str(&blk);
+            }
+        } else {
+            msgs.insert(
+                0,
+                barbatos_loader::ChatMessage {
+                    role: "system".to_string(),
+                    content: Some(format!("You are Barbatos Qwen4-35B-A3B.\n{blk}")),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    images: Vec::new(),
+                },
+            );
+        }
+    }
+    let opts = barbatos_loader::ChatTemplateOptions {
+        reasoning_effort: "none".to_string(),
+        add_generation_prompt: true,
+        preserve_thinking: false,
+    };
+    let text = qp.tokenizer.render_chat_prompt(&msgs, &opts);
+    let ids = qp.tokenizer.encode(&text, true);
+    if ids.is_empty() || ids.len() > qp.max_ctx.saturating_sub(64) {
+        return None;
+    }
+    let qp2 = Arc::clone(qp);
+    let summary = tokio::task::spawn_blocking(move || qp2.probe_hidden_tokens(&ids, 1))
+        .await
+        .ok()?
+        .ok()?;
+    let p_direct = score_probe(pw, summary.hidden_state.as_ref()?)?;
+    let mut enforced = false;
+    if enforce && p_direct > 0.5 && has_tools {
+        req.tools = None;
+        req.reasoning_effort = Some("none".to_string());
+        enforced = true;
+    }
+    Some((p_direct, enforced))
+}
+
 /// Request body for `POST /v1/hidden`.
 #[derive(Debug, Default, Deserialize)]
 struct HiddenProbeReq {
@@ -1962,7 +2079,7 @@ async fn chat_completions(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     State(st): State<AppState>,
-    Json(req): Json<ChatCompletionReq>,
+    Json(mut req): Json<ChatCompletionReq>,
 ) -> Response {
     if let Err((code, msg)) = validate_chat_request(&req) {
         return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", code, msg)
@@ -1991,6 +2108,30 @@ async fn chat_completions(
     };
 
     let is_stream = req.stream.unwrap_or(false);
+    // ---- JEPA-style decision gate (opt-in per request via x-barbatos-decision-gate) ----
+    // shadow  = score the prompt and log the predicted action, behavior unchanged
+    // enforce = when the probe says "answer directly", drop tools and thinking for this turn
+    if let Some(mode) = headers
+        .get("x-barbatos-decision-gate")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|m| m == "shadow" || m == "enforce")
+    {
+        if let (Some(qp), Some(pw)) = (st.backend.qwen4_peer(), load_probe_weights()) {
+            if let Some((p_direct, enforced)) =
+                run_decision_probe(&qp, pw, &mut req, mode == "enforce").await
+            {
+                let predicted = if p_direct > 0.5 { "direct" } else { "tool" };
+                tracing::info!(
+                    mode = %mode,
+                    p_direct,
+                    predicted,
+                    enforced,
+                    "decision gate"
+                );
+            }
+        }
+    }
     let want_logprobs = req.logprobs.unwrap_or(false)
         || (req.top_logprobs.is_some() && req.logprobs != Some(false));
     let top_logprobs_n = req.top_logprobs.unwrap_or(0).min(64);
