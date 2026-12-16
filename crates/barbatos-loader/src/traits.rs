@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelArch {
-    Inkling2Loop,
     Qwen4Moe,
     GlmLoop,
     CustomLooped,
@@ -138,26 +137,6 @@ impl LoopModelGeometry {
 
         (visits, full_count, swa_count)
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Dflash2Geometry {
-    pub block_count: usize,
-    pub block_size: usize,
-    pub head_count: usize,
-    pub head_count_kv: usize,
-    pub head_dim: usize,
-    pub feed_forward_length: usize,
-    pub sliding_window: usize,
-    pub mask_token_id: u32,
-    pub selector_rank: usize,
-    pub selector_top_k: usize,
-    pub conv_group: usize,
-    pub conv_kernel: usize,
-    pub rope_base: f32,
-    pub rms_eps: f32,
-    pub logit_softcap: f32,
-    pub target_layers: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -393,7 +372,6 @@ pub trait ModelPack: Send + Sync {
     fn vision_tower(&self) -> Option<&VisionTowerSpec> {
         None
     }
-    fn dflash2_geometry(&self) -> Option<&Dflash2Geometry>;
     fn tensor_meta(&self, name: &str) -> Option<&TensorSpec>;
     fn expert_layer(&self, layer: usize) -> Option<&ExpertLayerSpec>;
     fn read_tensor_into(&self, name: &str, dst: &mut [u8]) -> Result<()>;

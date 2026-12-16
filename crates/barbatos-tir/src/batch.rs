@@ -5,7 +5,7 @@
 //! - Only strictly read-only, independent calls (`Tier-0`, read-only `Tier-1` worker RPCs,
 //!   read-only `execute_code`) execute concurrently.
 //! - Mutating calls (`sandbox_patch`, `sandbox_test`, `sandbox_shell`), GPU/peer calls
-//!   (`fork_think`, `motor_consult`, `motor_delegate`), and unknown methods serialize strictly
+//!   (`fork_think`), and unknown methods serialize strictly
 //!   in emitted call order (ordered-wave prefix-split policy).
 //! - Identical read-only calls inside a parallel wave execute ONCE and fan results out to
 //!   all duplicate slots (mutating calls are never deduplicated).
@@ -23,8 +23,8 @@ use serde_json::{json, Value};
 use tokio::task::JoinSet;
 
 use crate::fsm::{
-    format_batch_header_marker, format_batch_hop_marker, format_hop_marker,
-    format_inkling2_tool_result, PassOutcome, TirDispatchDecision, ToolCall,
+    format_batch_header_marker, format_batch_hop_marker, format_hop_marker, PassOutcome,
+    TirDispatchDecision, ToolCall,
 };
 use crate::tier0::Tier0Engine;
 use crate::worker_client::{TirWorkerClient, DEFAULT_WORKER_TIMEOUT};
@@ -138,18 +138,6 @@ impl TirBatchExecution {
         self.entries.iter().map(|e| e.outcome.clone()).collect()
     }
 
-    /// Format Inkling-2 `<|message_tool|>` injection payload in exact call order.
-    pub fn format_inkling2_injection(&self) -> String {
-        let mut out = String::new();
-        for entry in &self.entries {
-            out.push_str(&format_inkling2_tool_result(
-                &entry.outcome.tool_name,
-                &entry.outcome.output,
-            ));
-        }
-        out
-    }
-
     /// Format Qwen4 tool-response body in exact call order.
     /// Single-call batches return the exact raw output (100% backwards-compatible).
     /// Multi-call batches wrap each slot clearly in call order with its call id and tool name.
@@ -182,8 +170,6 @@ pub fn is_decision_parallel_eligible(dec: &TirDispatchDecision) -> bool {
         }
         TirDispatchDecision::RefusedTier1 { .. } => true,
         TirDispatchDecision::ForkThink { .. }
-        | TirDispatchDecision::MotorConsult { .. }
-        | TirDispatchDecision::MotorDelegate { .. }
         | TirDispatchDecision::PassThroughToOuter { .. } => false,
     }
 }
@@ -333,7 +319,7 @@ pub fn parse_tool_batch_json(raw: &str, max_batch_size: usize) -> Option<Vec<Too
 }
 
 /// Execute a single Tier-0 or Tier-1 decision asynchronously with an explicit per-call timeout.
-/// Does NOT handle GPU/peer-specific decisions (`ForkThink`, `MotorConsult`, `MotorDelegate`),
+/// Does NOT handle GPU/peer-specific decisions (`ForkThink`),
 /// which return a clean error here unless handled by the caller's serial executor.
 pub async fn execute_single_kernel_decision(
     dec: TirDispatchDecision,
@@ -421,20 +407,6 @@ pub async fn execute_single_kernel_decision(
             summary,
             "ERROR: fork_think is not supported on this lane; reason step-by-step directly."
                 .to_string(),
-            false,
-            true,
-        ),
-        TirDispatchDecision::MotorConsult { summary, .. } => (
-            "motor_consult".to_string(),
-            summary,
-            "ERROR: motor_consult is unavailable on this lane.".to_string(),
-            false,
-            true,
-        ),
-        TirDispatchDecision::MotorDelegate { summary, .. } => (
-            "motor_delegate".to_string(),
-            summary,
-            "ERROR: motor_delegate is unavailable on this lane.".to_string(),
             false,
             true,
         ),
@@ -763,12 +735,6 @@ pub fn decision_name_and_summary(dec: &TirDispatchDecision) -> (String, String) 
         TirDispatchDecision::ForkThink { summary, .. } => {
             ("fork_think".to_string(), summary.clone())
         }
-        TirDispatchDecision::MotorConsult { summary, .. } => {
-            ("motor_consult".to_string(), summary.clone())
-        }
-        TirDispatchDecision::MotorDelegate { summary, .. } => {
-            ("motor_delegate".to_string(), summary.clone())
-        }
         TirDispatchDecision::PassThroughToOuter { call, .. } => {
             (call.name.clone(), "passthrough".to_string())
         }
@@ -778,10 +744,7 @@ pub fn decision_name_and_summary(dec: &TirDispatchDecision) -> (String, String) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fsm::{
-        Inkling2StreamEvent, Inkling2StreamParser, TirMode, TirSessionConfig, TirSessionFsm,
-        TAG_CONTENT_TOOL_BATCH, TAG_END_MESSAGE, TAG_MESSAGE_MODEL,
-    };
+    use crate::fsm::{TirMode, TirSessionConfig, TirSessionFsm};
     use crate::worker_client::TirWorkerConfig;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -913,48 +876,6 @@ mod tests {
                 TirBatchWave::Serial(5),
             ]
         );
-    }
-
-    #[test]
-    fn inkling2_batch_parser_handles_valid_capped_and_malformed_batches() {
-        let mut p = Inkling2StreamParser::new();
-        let payload = format!(
-            "{TAG_MESSAGE_MODEL}{TAG_CONTENT_TOOL_BATCH}[{{\"name\":\"fs_inspect\",\"args\":{{\"op\":\"ls\"}}}},{{\"name\":\"read_file\",\"args\":{{\"path\":\"a.rs\"}}}},{{\"name\":\"read_file\",\"args\":{{\"path\":\"b.rs\"}}}}]{TAG_END_MESSAGE}"
-        );
-        // Feed 3 bytes at a time to test arbitrary chunk boundaries.
-        let mut events = Vec::new();
-        for chunk in payload.as_bytes().chunks(3) {
-            events.extend(p.feed(std::str::from_utf8(chunk).unwrap()));
-        }
-        events.extend(p.finish());
-        let calls: Vec<&ToolCall> = events
-            .iter()
-            .filter_map(|e| match e {
-                Inkling2StreamEvent::ToolCall(tc) => Some(tc),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(calls.len(), 3);
-        assert_eq!(calls[0].name, "fs_inspect");
-        assert_eq!(calls[1].name, "read_file");
-        assert_eq!(calls[2].name, "read_file");
-
-        // Cap enforcement: parse_tool_batch_json respects max_batch_size.
-        let capped = parse_tool_batch_json(
-            r#"[{"name":"a","args":{}},{"name":"b","args":{}},{"name":"c","args":{}}]"#,
-            2,
-        )
-        .unwrap();
-        assert_eq!(capped.len(), 2);
-
-        // Malformed batch JSON must return None cleanly, never crash or leak.
-        assert!(parse_tool_batch_json("{not valid json", 8).is_none());
-        assert!(parse_tool_batch_json("[]", 8).is_none());
-        let mut p2 = Inkling2StreamParser::new();
-        let malformed = format!("{TAG_MESSAGE_MODEL}{TAG_CONTENT_TOOL_BATCH}[broken{{json{TAG_END_MESSAGE}");
-        let mut evs2 = p2.feed(&malformed);
-        evs2.extend(p2.finish());
-        assert!(evs2.is_empty(), "malformed batch must drop cleanly without leaking");
     }
 
     #[tokio::test]

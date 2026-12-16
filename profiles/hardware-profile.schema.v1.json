@@ -183,7 +183,6 @@
           "enum": [
             "twin_reactor",
             "single_qwen4",
-            "single_inkling",
             "turbofit_fallback"
           ]
         },
