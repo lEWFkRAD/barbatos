@@ -4,11 +4,33 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
 namespace {
+
+static std::atomic<int32_t> g_qwen4_dense_cta_fix_override{-1};
+
+// SM120 (188 SMs) dense Q8_0 SoA CTA occupancy fixes (ported from dsv41 r9+r10
+// + DFlash2 q6 tile64 CTA-count guard). Default ON; opt-out via
+// BARBATOS_QWEN4_DENSE_CTA_FIX=0.
+static inline bool qwen4_dense_cta_fix_enabled() {
+    const int32_t ov = g_qwen4_dense_cta_fix_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool enabled = []() {
+        const char* v = std::getenv("BARBATOS_QWEN4_DENSE_CTA_FIX");
+        if (!v) return true;
+        while (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r') ++v;
+        if (v[0] == '0' && v[1] == '\0') return false;
+        if ((v[0] == 'f' || v[0] == 'F') && (v[1] == 'a' || v[1] == 'A') &&
+            (v[2] == 'l' || v[2] == 'L') && (v[3] == 's' || v[3] == 'S') &&
+            (v[4] == 'e' || v[4] == 'E') && v[5] == '\0') return false;
+        return true;
+    }();
+    return enabled;
+}
 
 static inline bool q8_lowbatch_opt_enabled() {
     static const bool enabled = []() {
@@ -3542,6 +3564,11 @@ int32_t barbatos_rmsnorm_f32(
     return (int32_t)barbatos_launch_pdl(rmsnorm_f32_kernel, dim3(rows), dim3(256), 0, stream, x, w, out, dim, eps);
 }
 
+int32_t barbatos_qwen4_dense_cta_fix_set_override(int32_t mode) {
+    g_qwen4_dense_cta_fix_override.store(mode, std::memory_order_relaxed);
+    return 0;
+}
+
 int32_t barbatos_quantize_q8_1_f32(
     const float* x_f32,
     void* x_q8_1,
@@ -3552,7 +3579,7 @@ int32_t barbatos_quantize_q8_1_f32(
     if (rows <= 0) return 0;
     if (in_dim <= 0 || (in_dim & 31) != 0) return (int32_t)cudaErrorInvalidValue;
     const int32_t n_blocks = in_dim >> 5;
-    if (rows <= 64 && n_blocks > 8) {
+    if ((rows <= 64 || (qwen4_dense_cta_fix_enabled() && rows <= 65535)) && n_blocks > 8) {
         dim3 grid((unsigned)((n_blocks + 7) / 8), (unsigned)rows);
         return (int32_t)barbatos_launch_pdl(quantize_q8_1_f32_2d_kernel, grid, dim3(256), 0, stream,
             x_f32, (SmemQ8_1*)x_q8_1, in_dim);
@@ -3572,6 +3599,7 @@ int32_t barbatos_q8_0_soa_gemm_preq_f32(
 ) {
     if (rows <= 0 || out_dim <= 0) return 0;
     if (in_dim <= 0 || (in_dim & 31) != 0) return (int32_t)cudaErrorInvalidValue;
+    const bool cta_fix = qwen4_dense_cta_fix_enabled();
     const int32_t tile64_ctas = ((out_dim + 63) / 64) * ((rows + 127) / 128);
     if (rows >= 64 && tile64_ctas >= 188 && (in_dim & 127) == 0) {
         dim3 grid((out_dim + 63) / 64, (rows + 127) / 128);
@@ -3587,8 +3615,39 @@ int32_t barbatos_q8_0_soa_gemm_preq_f32(
     const bool lowbatch_opt = q8_lowbatch_opt_enabled();
     if (rows >= (lowbatch_opt ? 4 : 5) && (in_dim & 127) == 0) {
         const int32_t n_tiles = (out_dim + 15) / 16;
+        // SM120 occupancy fix: only take the 4-warp nosmem path when it actually
+        // supplies >= 188 CTAs; hc_up (out_dim=8192) would otherwise launch only
+        // 128 CTAs on 188 SMs!
+        const bool nosmem_wide = cta_fix
+            ? ((out_dim + 63) / 64) >= 188
+            : (out_dim >= 4096);
+        // SM120 rows=17..128 path when tile32_ctas < 188:
+        // - wide (nosmem_wide, >=188 CTAs): single-pass nosmem<4>/<8>.
+        // - narrow (n_tiles < 200): 8-row tiles x 16 output rows at 4 warps (SPLIT_K=4)
+        //   to fill all 188 SMs while hitting L2-hot weights.
+        // - medium (n_tiles >= 200, e.g. hc_up 512 tiles): 16-row tiles x 2 warps
+        //   already launches 1024+ CTAs with 2x fewer weight reads!
+        if (cta_fix && rows >= 17 && rows <= 128) {
+            if (nosmem_wide) {
+                const int nt = rows <= 32 ? 4 : 8;
+                dim3 grid((out_dim + 63) / 64, (rows + nt * 8 - 1) / (nt * 8));
+                if (nt == 4)
+                    return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_nosmem_kernel<4>, grid, dim3(128), 0, stream,
+                        (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
+                return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_nosmem_kernel<8>, grid, dim3(128), 0, stream,
+                    (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
+            }
+            if (n_tiles < 200) {
+                dim3 grid(n_tiles, (rows + 7) / 8);
+                return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_kernel<1, 4>, grid, dim3(128), 0, stream,
+                    (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
+            }
+            dim3 grid(n_tiles, (rows + 15) / 16);
+            return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_kernel<2, 2>, grid, dim3(64), 0, stream,
+                (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
+        }
         if (rows >= 17 && rows <= 24) {
-            if (out_dim >= 4096) {
+            if (nosmem_wide) {
                 dim3 grid((out_dim + 63) / 64, 1);
                 return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_nosmem_kernel<3>, grid, dim3(128), 0, stream,
                     (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
@@ -3605,7 +3664,7 @@ int32_t barbatos_q8_0_soa_gemm_preq_f32(
             }
         }
         if (rows >= 9) {
-            if (rows <= 16 && out_dim >= 4096) {
+            if (rows <= 16 && nosmem_wide) {
                 dim3 grid((out_dim + 63) / 64, 1);
                 return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_nosmem_kernel<2>, grid, dim3(128), 0, stream,
                     (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
@@ -3631,7 +3690,7 @@ int32_t barbatos_q8_0_soa_gemm_preq_f32(
             }
         }
         // rows = 4..8: SM 12.0 INT8 Tensor Core mma.sync.m16n8k32
-        if (out_dim >= 4096) {
+        if (nosmem_wide) {
             dim3 grid((out_dim + 63) / 64, 1);
             return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_preq_mma_nosmem_kernel<1>, grid, dim3(128), 0, stream,
                 (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
@@ -3706,7 +3765,9 @@ int32_t barbatos_q8_0_soa_swiglu_preq_f32(
 ) {
     if (rows <= 0 || n_ff <= 0) return 0;
     if (in_dim <= 0 || (in_dim & 31) != 0) return (int32_t)cudaErrorInvalidValue;
-    if (rows >= 64 && (in_dim & 127) == 0) {
+    const bool cta_fix = qwen4_dense_cta_fix_enabled();
+    const int32_t swiglu_tile32_ctas = ((n_ff + 31) / 32) * ((rows + 31) / 32);
+    if ((!cta_fix || swiglu_tile32_ctas >= 188) && rows >= 64 && (in_dim & 127) == 0) {
         dim3 grid((n_ff + 31) / 32, (rows + 31) / 32);
         return (int32_t)barbatos_launch_pdl(q8_0_soa_swiglu_preq_tile32_mma_kernel, grid, dim3(128), 0, stream,
             (const uint8_t*)w_gate_soa, (const uint8_t*)w_up_soa, (const SmemQ8_1*)x_q8_1,
@@ -3714,8 +3775,29 @@ int32_t barbatos_q8_0_soa_swiglu_preq_f32(
     }
     if (rows >= 5 && (in_dim & 127) == 0) {
         const int32_t n_tiles = (n_ff + 15) / 16;
+        if (cta_fix && rows >= 17 && rows <= 128) {
+            // When tile32_ctas < 188 (or rows=17..63), prefer 16-row tiles at SPLIT_K=4
+            // when they supply >= 188 CTAs (2x less weight traffic than 8-row tiles!),
+            // else 8-row tiles at SPLIT_K=4 for narrow n_ff (e.g. 512).
+            const int32_t ctas16 = n_tiles * ((rows + 15) / 16);
+            if (ctas16 >= 188) {
+                dim3 grid(n_tiles, (rows + 15) / 16);
+                return (int32_t)barbatos_launch_pdl(q8_0_soa_swiglu_preq_mma_kernel<2, 4>, grid, dim3(128), 0, stream,
+                    (const uint8_t*)w_gate_soa, (const uint8_t*)w_up_soa, (const SmemQ8_1*)x_q8_1,
+                    out_f32, rows, n_ff, in_dim);
+            }
+            dim3 grid(n_tiles, (rows + 7) / 8);
+            return (int32_t)barbatos_launch_pdl(q8_0_soa_swiglu_preq_mma_kernel<1, 4>, grid, dim3(128), 0, stream,
+                (const uint8_t*)w_gate_soa, (const uint8_t*)w_up_soa, (const SmemQ8_1*)x_q8_1,
+                out_f32, rows, n_ff, in_dim);
+        }
         if (rows >= 9) {
             dim3 grid(n_tiles, (rows + 15) / 16);
+            if (cta_fix) {
+                return (int32_t)barbatos_launch_pdl(q8_0_soa_swiglu_preq_mma_kernel<2, 4>, grid, dim3(128), 0, stream,
+                    (const uint8_t*)w_gate_soa, (const uint8_t*)w_up_soa, (const SmemQ8_1*)x_q8_1,
+                    out_f32, rows, n_ff, in_dim);
+            }
             return (int32_t)barbatos_launch_pdl(q8_0_soa_swiglu_preq_mma_kernel<2, 2>, grid, dim3(64), 0, stream,
                 (const uint8_t*)w_gate_soa, (const uint8_t*)w_up_soa, (const SmemQ8_1*)x_q8_1,
                 out_f32, rows, n_ff, in_dim);
@@ -3752,6 +3834,7 @@ int32_t barbatos_q8_0_soa_gemm_q6_preq_f32(
     int32_t total = d0 + d1 + d2 + d3 + d4 + d5;
     if (rows <= 0 || total <= 0) return 0;
     if (in_dim <= 0 || (in_dim & 31) != 0) return (int32_t)cudaErrorInvalidValue;
+    const bool cta_fix = qwen4_dense_cta_fix_enabled();
     if (rows >= 64 && (in_dim & 127) == 0) {
         const int32_t t0 = (d0 + 63) / 64;
         const int32_t t1 = (d1 + 63) / 64;
@@ -3760,12 +3843,17 @@ int32_t barbatos_q8_0_soa_gemm_q6_preq_f32(
         const int32_t t4 = (d4 + 63) / 64;
         const int32_t t5 = (d5 + 63) / 64;
         const int32_t total_t = t0 + t1 + t2 + t3 + t4 + t5;
-        dim3 grid(total_t, (rows + 127) / 128);
-        return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_tile64_mma_kernel, grid, dim3(256), 0, stream,
-            (const uint8_t*)w0, out0, d0, t0, (const uint8_t*)w1, out1, d1, t1,
-            (const uint8_t*)w2, out2, d2, t2, (const uint8_t*)w3, out3, d3, t3,
-            (const uint8_t*)w4, out4, d4, t4, (const uint8_t*)w5, out5, d5, t5,
-            (const SmemQ8_1*)x_q8_1, rows, in_dim);
+        const int32_t tile64_ctas = total_t * ((rows + 127) / 128);
+        // Critical DFlash2 SM120 occupancy guard: DFlash2 QKV has total_t=40
+        // (only 40/188 = 21.3% SM occupancy at rows=64..128 without this check!).
+        if (!cta_fix || tile64_ctas >= 188) {
+            dim3 grid(total_t, (rows + 127) / 128);
+            return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_tile64_mma_kernel, grid, dim3(256), 0, stream,
+                (const uint8_t*)w0, out0, d0, t0, (const uint8_t*)w1, out1, d1, t1,
+                (const uint8_t*)w2, out2, d2, t2, (const uint8_t*)w3, out3, d3, t3,
+                (const uint8_t*)w4, out4, d4, t4, (const uint8_t*)w5, out5, d5, t5,
+                (const SmemQ8_1*)x_q8_1, rows, in_dim);
+        }
     }
     if (rows >= 4 && (in_dim & 127) == 0) {
         const int32_t t0 = (d0 + 15) / 16;
