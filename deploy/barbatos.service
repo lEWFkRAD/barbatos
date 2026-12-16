@@ -1,19 +1,13 @@
-# Barbatos Looped-MoE + Native TIR + Surgical RSI Inference Server (User systemd unit)
+# Barbatos Standalone MoE + Native TIR Inference Server (User systemd unit)
 #
 # Install:
 #   mkdir -p ~/.config/systemd/user
 #   cp /home/jeffrey-watts/barbatos/deploy/barbatos.service ~/.config/systemd/user/barbatos.service
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now barbatos.service
-#
-# Staging (:8012) is the default so Barbatos can run alongside or shadow production Basalt (:8010).
-# To promote Barbatos to production :8010, either flip BARBATOS_BIND below to 127.0.0.1:8010
-# OR use the safe drop-in cutover helper:
-#   /home/jeffrey-watts/barbatos/deploy/switch_modesty.sh --mode barbatos-prod --dry-run
-#   /home/jeffrey-watts/barbatos/deploy/switch_modesty.sh --mode barbatos-prod --apply
 
 [Unit]
-Description=Barbatos Looped-MoE + Native TIR + Surgical RSI Inference Server
+Description=Barbatos MoE + Native TIR Inference Server
 Documentation=file:///home/jeffrey-watts/barbatos/README.md
 After=network-online.target
 Wants=network-online.target
@@ -22,32 +16,19 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=%h/barbatos
 
-# --- Core Runtime Configuration (override via ~/.config/systemd/user/barbatos.service.d/*.conf) ---
-Environment=BARBATOS_BIN=%h/barbatos/target/release/barbatos
-Environment=BARBATOS_MODEL=%h/model-tests/basalt-inkling-20261121/models/Inkling-2-Mini-Uncensored-Onyx-RSI-v7-TIR-s5-DFlash2-NVFP4-q8coda.basalt
+# --- Core Runtime Configuration (override via ~/.config/systemd/user/barbatos.service.d/10-qwen4-live.conf) ---
+Environment=BARBATOS_BIN=%h/.local/share/barbatos/releases/current/barbatos
+Environment=BARBATOS_MODEL=%h/models/Qwen4-35B-A3B-Obliterated-NVFP4-q8coda.basalt
 Environment=BARBATOS_BIND=127.0.0.1:8012
-Environment=BARBATOS_MAX_CTX=327680
-Environment=BARBATOS_NVME_SLAB=%h/.cache/barbatos/kv_slab.bin
+Environment=BARBATOS_MAX_CTX=262144
 Environment=BARBATOS_TOKEN_FILE=%h/model-tests/basalt-inkling-20261121/.tir_kernel_token
-# Optional hardware profile selection (generated/managed by `tools/barbatos_install.py bootstrap`; supports path.json#profile_id):
-# Environment=BARBATOS_PROFILE=%h/.config/barbatos/active-profile.json
-# Environment=BARBATOS_PROFILE_ID=
+Environment=BARBATOS_QWEN4_DFLASH2=%h/models/Qwen4-35B-A3B-Dflash2
+Environment=BARBATOS_QWEN4_SLOTS=64
+Environment=BARBATOS_QWEN4_TIR=1
 
-# --- Auto-Spawned Tier-1 TIR Worker (supervised natively by barbatos serve via 0600 Unix socket) ---
+# --- Auto-Spawned Tier-1 TIR Worker (0600 Unix socket) ---
 Environment=BARBATOS_TIR_WORKER=%h/basalt-tir-rsi/kernel/serve/tir_worker.py
 Environment=BARBATOS_TIR_SOCKET=%t/barbatos/tir_worker.sock
-
-# --- Co-Resident Motor B (Obliterated Qwen4-35B-A3B 40-layer unlooped + DFlash2 + Native TIR) ---
-Environment=BARBATOS_PEER_MODEL=%h/models/Qwen4-35B-A3B-Obliterated-NVFP4-q8coda.basalt
-# Uncomment to re-enable Open-Channel v4 T=3 looping (+~11.8 GiB VRAM, 72 layer visits):
-# Environment=BARBATOS_QWEN4_LOOP_ADAPTER=%h/models/qwen4-loop-v4-t3
-Environment=BARBATOS_QWEN4_DFLASH2=%h/models/Qwen4-35B-A3B-Dflash2
-# Speculative decoding selector (dflash2 | mtp | none). Leave UNSET to
-# derive from the legacy flags (DFlash2, as today). See barbatos-start.sh.
-# Environment=BARBATOS_SPEC=dflash2
-Environment=BARBATOS_PLATOS_KEY=%h/barbatos/platos_key_v2_obliterated.pkey
-Environment=BARBATOS_QWEN4_SLOTS=7
-Environment=BARBATOS_QWEN4_TIR=1
 
 # --- CUDA 13.0 / Blackwell SM 12.0 Runtime ---
 Environment=LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64
