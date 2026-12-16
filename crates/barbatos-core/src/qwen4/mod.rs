@@ -318,16 +318,38 @@ pub const QWEN4_TREE_SPEC_MIN_NODES: usize = 8;
 pub const QWEN4_TREE_SPEC_MAX_NODES: usize = 24;
 pub const QWEN4_TREE_SPEC_MAX_BRANCHES: usize = 4;
 
+/// Execution policy for DDTree + Twig hybrid tree speculative decoding (`BARBATOS_QWEN4_TREE_SPEC`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeSpecMode {
+    /// Disabled (default): linear B=1 path untouched.
+    Off,
+    /// Enabled strictly for sampled (`temperature > 0`) B=1 traffic; greedy (`temperature <= 0`)
+    /// stays on linear K=8.
+    SampledOnly,
+    /// Enabled for both greedy and sampled B=1 traffic.
+    All,
+}
+
+#[inline]
+pub(crate) fn parse_tree_spec_mode(on_linux: bool, raw: Option<&str>) -> TreeSpecMode {
+    if !on_linux {
+        return TreeSpecMode::Off;
+    }
+    match raw.map(str::trim) {
+        Some(s) if s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("all") => {
+            TreeSpecMode::All
+        }
+        Some(s) if s.eq_ignore_ascii_case("sampled") || s.eq_ignore_ascii_case("temp") => {
+            TreeSpecMode::SampledOnly
+        }
+        _ => TreeSpecMode::Off,
+    }
+}
+
+#[cfg(test)]
 #[inline]
 pub(crate) fn parse_tree_spec_enabled(on_linux: bool, raw: Option<&str>) -> bool {
-    if !on_linux {
-        return false;
-    }
-    raw.map(|v| {
-        let s = v.trim();
-        s == "1" || s.eq_ignore_ascii_case("true")
-    })
-    .unwrap_or(false)
+    parse_tree_spec_mode(on_linux, raw) != TreeSpecMode::Off
 }
 
 #[inline]
@@ -337,14 +359,29 @@ pub(crate) fn parse_tree_spec_nodes(raw: Option<&str>) -> usize {
         .clamp(QWEN4_TREE_SPEC_MIN_NODES, QWEN4_TREE_SPEC_MAX_NODES)
 }
 
-/// Opt-in DDTree + Twig hybrid tree speculative decoding for B=1 (`BARBATOS_QWEN4_TREE_SPEC=1`,
-/// Linux CUDA only). Default `false` leaves the existing linear B=1 path 100% untouched.
-pub fn qwen4_tree_spec_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
+/// Opt-in DDTree + Twig hybrid tree speculative decoding policy for B=1
+/// (`BARBATOS_QWEN4_TREE_SPEC=0|sampled|1`, Linux CUDA only).
+pub fn qwen4_tree_spec_mode() -> TreeSpecMode {
+    static MODE: std::sync::OnceLock<TreeSpecMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
         let raw = std::env::var("BARBATOS_QWEN4_TREE_SPEC").ok();
-        parse_tree_spec_enabled(cfg!(target_os = "linux"), raw.as_deref())
+        parse_tree_spec_mode(cfg!(target_os = "linux"), raw.as_deref())
     })
+}
+
+/// Returns true iff DDTree + Twig hybrid tree speculation is enabled in any mode (`sampled` or `1`).
+pub fn qwen4_tree_spec_enabled() -> bool {
+    qwen4_tree_spec_mode() != TreeSpecMode::Off
+}
+
+/// Returns true iff DDTree + Twig hybrid tree speculation should run for a B=1 step with `temperature`.
+#[inline]
+pub fn qwen4_tree_spec_active_for_sampling(temperature: f32) -> bool {
+    match qwen4_tree_spec_mode() {
+        TreeSpecMode::Off => false,
+        TreeSpecMode::SampledOnly => temperature > 0.0,
+        TreeSpecMode::All => true,
+    }
 }
 
 /// Tree node budget for DDTree + Twig hybrid tree speculation (`BARBATOS_QWEN4_TREE_NODES`,
@@ -1005,7 +1042,26 @@ mod batch64_tests {
         assert!(!parse_tree_spec_enabled(true, Some("false")));
         assert!(parse_tree_spec_enabled(true, Some("1")));
         assert!(parse_tree_spec_enabled(true, Some("true")));
+        assert!(parse_tree_spec_enabled(true, Some("sampled")));
         assert!(!parse_tree_spec_enabled(false, Some("1")));
+        assert!(!parse_tree_spec_enabled(false, Some("sampled")));
+
+        assert_eq!(parse_tree_spec_mode(true, None), TreeSpecMode::Off);
+        assert_eq!(parse_tree_spec_mode(true, Some("0")), TreeSpecMode::Off);
+        assert_eq!(
+            parse_tree_spec_mode(true, Some("sampled")),
+            TreeSpecMode::SampledOnly
+        );
+        assert_eq!(
+            parse_tree_spec_mode(true, Some("temp")),
+            TreeSpecMode::SampledOnly
+        );
+        assert_eq!(parse_tree_spec_mode(true, Some("1")), TreeSpecMode::All);
+        assert_eq!(parse_tree_spec_mode(true, Some("all")), TreeSpecMode::All);
+        assert_eq!(
+            parse_tree_spec_mode(false, Some("sampled")),
+            TreeSpecMode::Off
+        );
 
         assert_eq!(parse_tree_spec_nodes(None), 16);
         assert_eq!(parse_tree_spec_nodes(Some("")), 16);
