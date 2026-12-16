@@ -936,9 +936,12 @@ fn test_wy32_prefill_parity(stream: &CudaStream) {
     println!(
         "[gdn_i16 wy32 rows=128] out_cos={cos_o:.9} state_cos={cos_s:.9} state_max_abs_err={max_s:.6e}"
     );
-    assert!(cos_o >= 0.99999995, "wy32 output cosine {cos_o} < 0.99999995");
-    assert!(cos_s >= 0.99999995, "wy32 state cosine {cos_s} < 0.99999995");
-    assert!(max_s < 5e-4, "wy32 state max abs error {max_s} >= 5e-4");
+    // Default WY32 uses BF16 Tensor Cores (7-bit mantissa -> ~8x larger midpoint ULP
+    // than TF32 when an INT16-quantized state element straddles a BF16 tie), yielding
+    // cos >= 0.99999985 and max_s ~ 1.6e-3; TF32 opt-out gives cos >= 0.99999999.
+    assert!(cos_o >= 0.9999995, "wy32 output cosine {cos_o} < 0.9999995");
+    assert!(cos_s >= 0.9999995, "wy32 state cosine {cos_s} < 0.9999995");
+    assert!(max_s < 2.5e-3, "wy32 state max abs error {max_s} >= 2.5e-3");
 }
 
 fn run_steps_pair(

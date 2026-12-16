@@ -2966,6 +2966,226 @@ int32_t barbatos_qwen4_qsa_attn_gate_prefill_slot_dpos_nvfp4_f32(
     void* stream
 );
 
+// Runtime test/benchmark override for BARBATOS_QWEN4_DENSE_CTA_FIX (-1=env/default, 0=off, 1=on).
+int32_t barbatos_qwen4_dense_cta_fix_set_override(int32_t mode);
+
+// Direct TF32 vs BF16 Tensor Core WY32 GDN prefill entry points (parity & benchmarking).
+int32_t barbatos_qwen4_gdn_prefill_wy32_tf32_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_prefill_wy32_tf32_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_prefill_wy32_bf16_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_prefill_wy32_bf16_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+// Fused prefill WY32(BF16 TC)/WY16 + per-head RMSNorm + sigmoid(z) + Q8_1 quantization.
+int32_t barbatos_qwen4_gdn_prefill_norm_gate_q8_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* gdn_out_scratch,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_prefill_norm_gate_q8_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* gdn_out_scratch,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+// Fused conv1d_silu + GDN recurrence + per-head RMSNorm + sigmoid(z) + Q8_1 quantization
+// for Single (K=1), Batch (B=1..64), and BatchSpec (K=2..8).
+int32_t barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_f32(
+    const float* qkv_raw,
+    const float* conv_w,
+    float* conv_state,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_fp16state_f32(
+    const float* qkv_raw,
+    const float* conv_w,
+    float* conv_state,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_batch_f32(
+    const float* qkv_raw,
+    const float* conv_w,
+    const uint64_t* conv_ptrs,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t batch,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_batch_fp16state_f32(
+    const float* qkv_raw,
+    const float* conv_w,
+    const uint64_t* conv_ptrs,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t batch,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_conv_recurrence_batch_log_norm_gate_q8_f32(
+    const float* qkv_raw,
+    const float* conv_w,
+    const uint64_t* conv_ptrs,
+    float* conv_snaps_visit,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    float* gdn_log_visit,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_conv_recurrence_batch_log_norm_gate_q8_fp16state_f32(
+    const float* qkv_raw,
+    const float* conv_w,
+    const uint64_t* conv_ptrs,
+    float* conv_snaps_visit,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    float* gdn_log_visit,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
 #ifdef __cplusplus
 }
 #endif
