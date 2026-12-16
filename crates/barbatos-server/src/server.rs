@@ -371,6 +371,10 @@ fn build_router_with_backend(backend: ServerBackend) -> Router {
         .route("/v1/kv/telemetry", get(kv_telemetry))
         .route("/v1/kv/slots", get(kv_slots))
         .route("/v1/kv/dump", get(kv_dump))
+        .route(
+            "/v1/hidden",
+            post(hidden_probe).layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES)),
+        )
         .route("/v1/rsi/overlays", get(list_overlays))
         .route("/v1/rsi/overlays/load", post(load_overlay))
         .route("/v1/rsi/overlays/rollback", post(rollback_overlay))
@@ -1194,6 +1198,142 @@ async fn kv_dump(
         HeaderValue::from_static("application/octet-stream"),
     );
     Ok(resp)
+}
+
+/// Request body for `POST /v1/hidden`.
+#[derive(Debug, Default, Deserialize)]
+struct HiddenProbeReq {
+    /// Raw prompt text, encoded as-is (use this to send an exact rendered prompt).
+    #[serde(default)]
+    prompt: Option<String>,
+    /// Alternative to `prompt`: chat messages rendered with the Qwen4 chat template.
+    #[serde(default)]
+    messages: Option<Vec<FlexibleChatMessage>>,
+    /// Top-k next-token distribution to return (1..=64, default 8).
+    #[serde(default)]
+    k: Option<usize>,
+    /// Include the hidden-state vector in the response (default true).
+    #[serde(default)]
+    include_hidden: Option<bool>,
+    /// Reasoning effort used when rendering `messages` ("none" disables thinking).
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+}
+
+/// Diagnostic endpoint: one forward pass over the prompt on a fresh temporary slot,
+/// returning the next-token top-k and the final pre-lm_head hidden state at the last
+/// token. Control-plane auth required. Does not touch warm chat lanes or keep KV.
+async fn hidden_probe(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<AppState>,
+    Json(req): Json<HiddenProbeReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
+    let Some(qp) = st.backend.qwen4_peer() else {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "qwen4_not_loaded",
+            "Qwen4-35B-A3B runtime is not loaded",
+        ));
+    };
+    let text = if let Some(p) = req.prompt.as_ref().filter(|p| !p.trim().is_empty()) {
+        p.clone()
+    } else if let Some(msgs) = req.messages.as_ref().filter(|m| !m.is_empty()) {
+        let msgs = normalize_messages(msgs.clone());
+        let opts = barbatos_loader::ChatTemplateOptions {
+            reasoning_effort: req
+                .reasoning_effort
+                .clone()
+                .unwrap_or_else(|| "none".to_string()),
+            add_generation_prompt: true,
+            preserve_thinking: false,
+        };
+        qp.tokenizer.render_chat_prompt(&msgs, &opts)
+    } else {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing_prompt",
+            "provide either `prompt` (raw text) or `messages` (chat turns)",
+        ));
+    };
+    let tokens = qp.tokenizer.encode(&text, true);
+    if tokens.is_empty() {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "empty_prompt",
+            "prompt tokenized to zero tokens",
+        ));
+    }
+    let limit = qp.max_ctx.saturating_sub(64);
+    if tokens.len() > limit {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "prompt_too_long",
+            format!(
+                "prompt is {} tokens; the probe limit is {} tokens",
+                tokens.len(),
+                limit
+            ),
+        ));
+    }
+    let k = req.k.unwrap_or(8).clamp(1, 64);
+    let include_hidden = req.include_hidden.unwrap_or(true);
+    let prompt_tokens = tokens.len();
+    let probe_ids = tokens.clone();
+    let qp_for_probe = Arc::clone(&qp);
+    let t0 = Instant::now();
+    let summary = tokio::task::spawn_blocking(move || qp_for_probe.probe_hidden_tokens(&probe_ids, k))
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "hidden_probe blocking task failed");
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                "hidden probe task failed",
+            )
+        })?
+        .map_err(|e| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "probe_failed",
+                e.to_string(),
+            )
+        })?;
+    let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let top: Vec<Value> = summary
+        .token_ids
+        .iter()
+        .zip(summary.probs.iter())
+        .map(|(&id, &p)| {
+            json!({
+                "id": id,
+                "token": String::from_utf8_lossy(qp.tokenizer.token_bytes(id)).to_string(),
+                "prob": p,
+            })
+        })
+        .collect();
+    let mut out = json!({
+        "object": "hidden_probe",
+        "prompt_tokens": prompt_tokens,
+        "prefill_ms": prefill_ms,
+        "entropy": summary.entropy,
+        "margin": summary.margin,
+        "top": top,
+    });
+    if include_hidden {
+        if let Some(h) = summary.hidden_state.as_ref() {
+            out["hidden_dim"] = json!(h.len());
+            out["hidden"] = json!(h);
+        }
+    }
+    Ok(Json(out))
 }
 
 #[derive(Debug, Default, Deserialize)]
