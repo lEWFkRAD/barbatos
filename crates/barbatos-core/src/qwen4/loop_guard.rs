@@ -1,4 +1,4 @@
-//! Unified token-repetition & reasoning-budget loop guards (`Qwen4LoopGuard` + `ReasoningLoopGuard`)
+//! Qwen4 token-repetition & reasoning-budget loop guard (`Qwen4LoopGuard`)
 //! and incremental UTF-8 stream decoding.
 
 pub const QWEN4_LOOP_SINGLE_TOK_CAP: usize = 24;
@@ -6,11 +6,6 @@ pub const QWEN4_LOOP_WINDOW: usize = 512;
 pub const QWEN4_LOOP_MIN_SPAN: usize = 64;
 pub const QWEN4_LOOP_MAX_PERIOD: usize = 128;
 
-pub const REASONING_LOOP_MIN_SPAN: usize = 192;
-pub const REASONING_LOOP_WINDOW: usize = 512;
-pub const REASONING_LOOP_MAX_PERIOD: usize = 64;
-pub const REASONING_SINGLE_TOK_CAP: usize = 256;
-pub const REASONING_POST_WRAP_REOPEN_CAP: usize = 128;
 
 /// Incrementally decode valid UTF-8 prefixes from `buf` into `out`, replacing invalid byte
 /// sequences with U+FFFD and retaining only an incomplete trailing multibyte sequence.
@@ -72,8 +67,7 @@ pub enum RepetitionHit {
     TokenCycle(usize),
 }
 
-/// Parameterized token-repetition detector shared by Qwen4 (`Qwen4LoopGuard`) and Inkling-2
-/// (`ReasoningLoopGuard`).
+/// Parameterized token-repetition detector backing `Qwen4LoopGuard`.
 #[derive(Debug)]
 pub struct RepetitionLoopGuard {
     window: usize,
@@ -345,141 +339,6 @@ impl Qwen4LoopGuard {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ReasoningGuardAction {
-    None,
-    WrapToModelHeader { reason: &'static str, detail: usize },
-    ForceOpenAnswer { include_end_msg: bool, reason: &'static str },
-}
-
-#[derive(Debug)]
-pub(crate) struct ReasoningLoopGuard {
-    pub(crate) reasoning_tokens: usize,
-    post_wrap_reasoning_tokens: usize,
-    answered: bool,
-    wrapped: bool,
-    forced_answer_open: bool,
-    budget: Option<usize>,
-    detector: RepetitionLoopGuard,
-}
-
-impl ReasoningLoopGuard {
-    pub(crate) fn new(budget: Option<usize>) -> Self {
-        Self {
-            reasoning_tokens: 0,
-            post_wrap_reasoning_tokens: 0,
-            answered: false,
-            wrapped: false,
-            forced_answer_open: false,
-            budget: budget.filter(|&b| b > 0),
-            detector: RepetitionLoopGuard::new(
-                REASONING_LOOP_WINDOW,
-                REASONING_LOOP_MIN_SPAN,
-                REASONING_LOOP_MAX_PERIOD,
-                REASONING_SINGLE_TOK_CAP,
-            ),
-        }
-    }
-
-    pub(crate) fn note_content(&mut self, piece: &str) {
-        if !piece.trim().is_empty() {
-            self.answered = true;
-        }
-    }
-
-    pub(crate) fn note_tool_call(&mut self) {
-        self.answered = true;
-    }
-
-    pub(crate) fn note_left_thought(&mut self) {
-        self.detector.reset();
-    }
-
-    pub(crate) fn on_reasoning_token(&mut self, tok: u32, can_wrap: bool) -> ReasoningGuardAction {
-        self.reasoning_tokens += 1;
-        let rep_hit = self.detector.push_and_check(tok);
-        if !can_wrap {
-            if self.wrapped && !self.forced_answer_open {
-                self.post_wrap_reasoning_tokens += 1;
-            }
-            return ReasoningGuardAction::None;
-        }
-
-        if !self.wrapped && !self.forced_answer_open {
-            if let Some(hit) = rep_hit {
-                let (reason, detail) = match hit {
-                    RepetitionHit::SingleTokenRepeat(n) => ("single_token_repeat", n),
-                    RepetitionHit::TokenCycle(p) => ("token_cycle", p),
-                };
-                self.wrapped = true;
-                self.budget = None;
-                self.note_left_thought();
-                return ReasoningGuardAction::WrapToModelHeader { reason, detail };
-            }
-            if let Some(b) = self.budget {
-                if self.reasoning_tokens >= b {
-                    self.wrapped = true;
-                    self.budget = None;
-                    self.note_left_thought();
-                    return ReasoningGuardAction::WrapToModelHeader {
-                        reason: "budget",
-                        detail: self.reasoning_tokens,
-                    };
-                }
-            }
-        } else if self.wrapped && !self.forced_answer_open {
-            // If the model reopened thinking after a forced wrap, cap it and open content directly.
-            self.post_wrap_reasoning_tokens += 1;
-            if self.post_wrap_reasoning_tokens >= REASONING_POST_WRAP_REOPEN_CAP {
-                self.forced_answer_open = true;
-                self.note_left_thought();
-                return ReasoningGuardAction::ForceOpenAnswer {
-                    include_end_msg: true,
-                    reason: "reopened_thought_after_wrap",
-                };
-            }
-        }
-        ReasoningGuardAction::None
-    }
-
-    pub(crate) fn on_stop_token(
-        &mut self,
-        in_thought: bool,
-        is_end_msg: bool,
-    ) -> ReasoningGuardAction {
-        if self.answered || self.forced_answer_open {
-            return ReasoningGuardAction::None;
-        }
-        if in_thought {
-            if is_end_msg && !self.wrapped {
-                // Model closed its thought block with `<|end_message|>` before emitting an answer
-                // or tool call: open `<|message_model|>` so it can emit either text or a tool call.
-                self.wrapped = true;
-                self.note_left_thought();
-                return ReasoningGuardAction::WrapToModelHeader {
-                    reason: "thought_end_msg",
-                    detail: self.reasoning_tokens,
-                };
-            }
-            self.forced_answer_open = true;
-            self.note_left_thought();
-            return ReasoningGuardAction::ForceOpenAnswer {
-                include_end_msg: true,
-                reason: "ended_in_thought",
-            };
-        }
-        if self.wrapped && self.reasoning_tokens > 0 {
-            self.forced_answer_open = true;
-            self.note_left_thought();
-            return ReasoningGuardAction::ForceOpenAnswer {
-                include_end_msg: is_end_msg,
-                reason: "empty_after_wrap",
-            };
-        }
-        ReasoningGuardAction::None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,82 +606,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn detects_period_57_reasoning_cycle_and_wraps_then_catches_empty_stop() {
-        let mut g = ReasoningLoopGuard::new(None);
-        let unit: Vec<u32> = (1000..1057).collect();
-        let mut wrapped_act = None;
-        for _ in 0..5 {
-            for &t in &unit {
-                let act = g.on_reasoning_token(t, true);
-                if !matches!(act, ReasoningGuardAction::None) {
-                    wrapped_act = Some(act);
-                    break;
-                }
-            }
-            if wrapped_act.is_some() {
-                break;
-            }
-        }
-        assert_eq!(
-            wrapped_act,
-            Some(ReasoningGuardAction::WrapToModelHeader {
-                reason: "token_cycle",
-                detail: 57,
-            })
-        );
-        assert_eq!(
-            g.on_stop_token(false, false),
-            ReasoningGuardAction::ForceOpenAnswer {
-                include_end_msg: false,
-                reason: "empty_after_wrap",
-            }
-        );
-        assert_eq!(g.on_stop_token(false, false), ReasoningGuardAction::None);
-    }
-
-    #[test]
-    fn closes_thought_end_message_into_model_header_and_respects_answered() {
-        let mut g = ReasoningLoopGuard::new(None);
-        assert_eq!(g.on_reasoning_token(42, true), ReasoningGuardAction::None);
-        assert_eq!(
-            g.on_stop_token(true, true),
-            ReasoningGuardAction::WrapToModelHeader {
-                reason: "thought_end_msg",
-                detail: 1,
-            }
-        );
-        g.note_content("Top-3 plan ready.");
-        assert_eq!(g.on_stop_token(false, true), ReasoningGuardAction::None);
-    }
-
-    #[test]
-    fn enforces_reasoning_budget_and_caps_reopened_thought() {
-        let mut g = ReasoningLoopGuard::new(Some(10));
-        for i in 0..9 {
-            assert_eq!(g.on_reasoning_token(i, true), ReasoningGuardAction::None);
-        }
-        assert_eq!(
-            g.on_reasoning_token(9, true),
-            ReasoningGuardAction::WrapToModelHeader {
-                reason: "budget",
-                detail: 10,
-            }
-        );
-        let mut escalated = None;
-        for i in 0..REASONING_POST_WRAP_REOPEN_CAP {
-            let act = g.on_reasoning_token(500 + i as u32, true);
-            if !matches!(act, ReasoningGuardAction::None) {
-                escalated = Some(act);
-                break;
-            }
-        }
-        assert_eq!(
-            escalated,
-            Some(ReasoningGuardAction::ForceOpenAnswer {
-                include_end_msg: true,
-                reason: "reopened_thought_after_wrap",
-            })
-        );
-    }
 }

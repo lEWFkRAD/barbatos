@@ -32,16 +32,27 @@ fn verify64_rows(decode64: bool, rows: usize) -> bool {
     decode64 && (QWEN4_MAX_BATCH_DECODE + 1..=QWEN4_MAX_BATCH_DECODE_64).contains(&rows)
 }
 
-/// HC multi-row projection: Linux pure-decode rows 25..=64 use the batch64 kernel when
-/// `decode64` is active; rows 25..=32 keep the verify32 single-pass route.
-pub(super) fn hc_route(on_linux: bool, decode64: bool, rows: usize) -> VerifyRoute {
-    if on_linux && verify64_rows(decode64, rows) {
-        VerifyRoute::Batch64
-    } else if on_linux && verify32_rows(rows) {
-        VerifyRoute::SinglePass32
+/// Shared route selector: requires Linux gating and an eligible feature/shape gate, then
+/// prefers the batch64 kernel (25..=64 rows), else verify32 (25..=32 rows), else legacy.
+#[inline]
+fn select_route(on_linux: bool, eligible: bool, decode64: bool, rows: usize) -> VerifyRoute {
+    if on_linux && eligible {
+        if verify64_rows(decode64, rows) {
+            VerifyRoute::Batch64
+        } else if verify32_rows(rows) {
+            VerifyRoute::SinglePass32
+        } else {
+            VerifyRoute::Legacy24
+        }
     } else {
         VerifyRoute::Legacy24
     }
+}
+
+/// HC multi-row projection: Linux pure-decode rows 25..=64 use the batch64 kernel when
+/// `decode64` is active; rows 25..=32 keep the verify32 single-pass route.
+pub(super) fn hc_route(on_linux: bool, decode64: bool, rows: usize) -> VerifyRoute {
+    select_route(on_linux, true, decode64, rows)
 }
 
 /// Fused Q6 projection: Linux, enabled by `Paths`, aligned input, at least 200 tiles.
@@ -53,17 +64,12 @@ pub(super) fn gemm_q6_route(
     h_dim: usize,
     gemm_tiles: i32,
 ) -> VerifyRoute {
-    if on_linux && fast_gemm && (h_dim & 127) == 0 && gemm_tiles >= 200 {
-        if verify64_rows(decode64, rows) {
-            VerifyRoute::Batch64
-        } else if verify32_rows(rows) {
-            VerifyRoute::SinglePass32
-        } else {
-            VerifyRoute::Legacy24
-        }
-    } else {
-        VerifyRoute::Legacy24
-    }
+    select_route(
+        on_linux,
+        fast_gemm && (h_dim & 127) == 0 && gemm_tiles >= 200,
+        decode64,
+        rows,
+    )
 }
 
 /// Shared expert: the verify32/batch64 kernels only support width 2048 and FF width 512.
@@ -75,17 +81,12 @@ pub(super) fn shexp_route(
     h_dim: usize,
     n_ff_shared: usize,
 ) -> VerifyRoute {
-    if on_linux && fast_shared && h_dim == 2048 && n_ff_shared == 512 {
-        if verify64_rows(decode64, rows) {
-            VerifyRoute::Batch64
-        } else if verify32_rows(rows) {
-            VerifyRoute::SinglePass32
-        } else {
-            VerifyRoute::Legacy24
-        }
-    } else {
-        VerifyRoute::Legacy24
-    }
+    select_route(
+        on_linux,
+        fast_shared && h_dim == 2048 && n_ff_shared == 512,
+        decode64,
+        rows,
+    )
 }
 
 /// Verify LM head: Linux, enabled by `Paths`, vocab >= 4096, aligned input.
@@ -97,17 +98,12 @@ pub(super) fn lm_head_route(
     h_dim: usize,
     n_vocab: usize,
 ) -> VerifyRoute {
-    if on_linux && fast_gemm && (h_dim & 127) == 0 && n_vocab >= 4096 {
-        if verify64_rows(decode64, rows) {
-            VerifyRoute::Batch64
-        } else if verify32_rows(rows) {
-            VerifyRoute::SinglePass32
-        } else {
-            VerifyRoute::Legacy24
-        }
-    } else {
-        VerifyRoute::Legacy24
-    }
+    select_route(
+        on_linux,
+        fast_gemm && (h_dim & 127) == 0 && n_vocab >= 4096,
+        decode64,
+        rows,
+    )
 }
 
 /// BF16 dense projection (MoE router, PLE key/val): opt-in Linux rows 25..=64
@@ -121,22 +117,12 @@ pub(super) fn bf16_gemm32_route(
     out_dim: usize,
     in_dim: usize,
 ) -> VerifyRoute {
-    if on_linux
-        && enabled
-        && (32..=8192).contains(&out_dim)
-        && in_dim > 0
-        && (in_dim & 63) == 0
-    {
-        if verify64_rows(decode64, rows) {
-            VerifyRoute::Batch64
-        } else if verify32_rows(rows) {
-            VerifyRoute::SinglePass32
-        } else {
-            VerifyRoute::Legacy24
-        }
-    } else {
-        VerifyRoute::Legacy24
-    }
+    select_route(
+        on_linux,
+        enabled && (32..=8192).contains(&out_dim) && in_dim > 0 && (in_dim & 63) == 0,
+        decode64,
+        rows,
+    )
 }
 
 /// Q8_0 preq attn_out projection: opt-in Linux rows 25..=64 (batch64) or 25..=32
@@ -149,22 +135,12 @@ pub(super) fn q8_outproj32_route(
     out_dim: usize,
     in_dim: usize,
 ) -> VerifyRoute {
-    if on_linux
-        && enabled
-        && (512..=4096).contains(&out_dim)
-        && in_dim > 0
-        && (in_dim & 127) == 0
-    {
-        if verify64_rows(decode64, rows) {
-            VerifyRoute::Batch64
-        } else if verify32_rows(rows) {
-            VerifyRoute::SinglePass32
-        } else {
-            VerifyRoute::Legacy24
-        }
-    } else {
-        VerifyRoute::Legacy24
-    }
+    select_route(
+        on_linux,
+        enabled && (512..=4096).contains(&out_dim) && in_dim > 0 && (in_dim & 127) == 0,
+        decode64,
+        rows,
+    )
 }
 
 /// Resolve the optional Q8 SoA HC matrices without panicking on missing weights.
@@ -268,6 +244,39 @@ pub(super) fn project_multi_hc(
     }
 }
 
+/// Dispatch one route-selected verify launch: legacy kernel on `Legacy24`, Linux-only
+/// verify32/batch64 kernels otherwise (with the exact same argument list).
+macro_rules! launch_verify_route {
+    ($route:expr, $label:literal, [$($arg:expr),*],
+     legacy: $legacy:expr,
+     verify32: $verify32:expr,
+     batch64: $batch64:expr) => {{
+        match $route {
+            VerifyRoute::Legacy24 => {
+                check(unsafe { $legacy })?;
+                Ok(())
+            }
+            _ => {
+                #[cfg(target_os = "linux")]
+                {
+                    let code = match $route {
+                        VerifyRoute::SinglePass32 => unsafe { $verify32 },
+                        VerifyRoute::Batch64 => unsafe { $batch64 },
+                        VerifyRoute::Legacy24 => unreachable!(),
+                    };
+                    check(code)?;
+                    Ok(())
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = ($($arg,)*);
+                    anyhow::bail!(concat!($label, " verify32/batch64 route requires Linux"))
+                }
+            }
+        }
+    }};
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn launch_gemm_q6(
     route: VerifyRoute,
@@ -294,53 +303,23 @@ pub(super) fn launch_gemm_q6(
     in_dim: i32,
     stream: *mut c_void,
 ) -> Result<()> {
-    match route {
-        VerifyRoute::Legacy24 => {
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
-                    w0, out0, d0, w1, out1, d1, w2, out2, d2, w3, out3, d3, w4, out4, d4, w5, out5,
-                    d5, x_q8, rows, in_dim, stream,
-                )
-            })?;
-            Ok(())
-        }
-        VerifyRoute::SinglePass32 => {
-            #[cfg(target_os = "linux")]
-            {
-                check(unsafe {
-                    ffi::barbatos_qwen4_gemm_q6_verify32_f32(
-                        w0, out0, d0, w1, out1, d1, w2, out2, d2, w3, out3, d3, w4, out4, d4, w5,
-                        out5, d5, x_q8, rows, in_dim, stream,
-                    )
-                })?;
-                Ok(())
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                anyhow::bail!("Qwen4 gemm_q6 verify32 route requires Linux")
-            }
-        }
-        VerifyRoute::Batch64 => {
-            #[cfg(target_os = "linux")]
-            {
-                check(unsafe {
-                    ffi::barbatos_qwen4_gemm_q6_batch64_f32(
-                        w0, out0, d0, w1, out1, d1, w2, out2, d2, w3, out3, d3, w4, out4, d4, w5,
-                        out5, d5, x_q8, rows, in_dim, stream,
-                    )
-                })?;
-                Ok(())
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = (
-                    w0, out0, d0, w1, out1, d1, w2, out2, d2, w3, out3, d3, w4, out4, d4, w5, out5,
-                    d5, x_q8, rows, in_dim, stream,
-                );
-                anyhow::bail!("Qwen4 gemm_q6 batch64 route requires Linux")
-            }
-        }
-    }
+    launch_verify_route!(
+        route,
+        "Qwen4 gemm_q6",
+        [w0, out0, d0, w1, out1, d1, w2, out2, d2, w3, out3, d3, w4, out4, d4, w5, out5, d5, x_q8, rows, in_dim, stream],
+        legacy: ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
+            w0, out0, d0, w1, out1, d1, w2, out2, d2, w3, out3, d3, w4, out4, d4, w5, out5, d5,
+            x_q8, rows, in_dim, stream
+        ),
+        verify32: ffi::barbatos_qwen4_gemm_q6_verify32_f32(
+            w0, out0, d0, w1, out1, d1, w2, out2, d2, w3, out3, d3, w4, out4, d4, w5, out5, d5,
+            x_q8, rows, in_dim, stream
+        ),
+        batch64: ffi::barbatos_qwen4_gemm_q6_batch64_f32(
+            w0, out0, d0, w1, out1, d1, w2, out2, d2, w3, out3, d3, w4, out4, d4, w5, out5, d5,
+            x_q8, rows, in_dim, stream
+        )
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -361,77 +340,23 @@ pub(super) fn launch_shexp_multi(
     in_dim: i32,
     stream: *mut c_void,
 ) -> Result<()> {
-    match route {
-        VerifyRoute::Legacy24 => {
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_shexp_fused_multi_f32(
-                    gate, up, down, gate_inp, x_q8, x, hidden, sig, out, rows, out_dim, n_ff,
-                    in_dim, stream,
-                )
-            })?;
-            Ok(())
-        }
-        VerifyRoute::SinglePass32 => {
-            #[cfg(target_os = "linux")]
-            {
-                check(unsafe {
-                    ffi::barbatos_qwen4_shexp_verify32_f32(
-                        gate,
-                        up,
-                        down,
-                        gate_inp,
-                        x_q8,
-                        x,
-                        hidden as *mut f32,
-                        sig,
-                        out,
-                        rows,
-                        out_dim,
-                        n_ff,
-                        in_dim,
-                        stream,
-                    )
-                })?;
-                Ok(())
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                anyhow::bail!("Qwen4 shexp verify32 route requires Linux")
-            }
-        }
-        VerifyRoute::Batch64 => {
-            #[cfg(target_os = "linux")]
-            {
-                check(unsafe {
-                    ffi::barbatos_qwen4_shexp_batch64_f32(
-                        gate,
-                        up,
-                        down,
-                        gate_inp,
-                        x_q8,
-                        x,
-                        hidden as *mut f32,
-                        sig,
-                        out,
-                        rows,
-                        out_dim,
-                        n_ff,
-                        in_dim,
-                        stream,
-                    )
-                })?;
-                Ok(())
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = (
-                    gate, up, down, gate_inp, x_q8, x, hidden, sig, out, rows, out_dim, n_ff,
-                    in_dim, stream,
-                );
-                anyhow::bail!("Qwen4 shexp batch64 route requires Linux")
-            }
-        }
-    }
+    launch_verify_route!(
+        route,
+        "Qwen4 shexp",
+        [gate, up, down, gate_inp, x_q8, x, hidden, sig, out, rows, out_dim, n_ff, in_dim, stream],
+        legacy: ffi::barbatos_q8_0_soa_shexp_fused_multi_f32(
+            gate, up, down, gate_inp, x_q8, x, hidden, sig, out, rows, out_dim, n_ff, in_dim,
+            stream
+        ),
+        verify32: ffi::barbatos_qwen4_shexp_verify32_f32(
+            gate, up, down, gate_inp, x_q8, x, hidden as *mut f32, sig, out, rows, out_dim, n_ff,
+            in_dim, stream
+        ),
+        batch64: ffi::barbatos_qwen4_shexp_batch64_f32(
+            gate, up, down, gate_inp, x_q8, x, hidden as *mut f32, sig, out, rows, out_dim, n_ff,
+            in_dim, stream
+        )
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -445,47 +370,18 @@ pub(super) fn launch_verify_lm_head(
     h_dim: i32,
     stream: *mut c_void,
 ) -> Result<()> {
-    match route {
-        VerifyRoute::Legacy24 => {
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                    w_q8, x_q8, logits, rows, n_vocab, h_dim, stream,
-                )
-            })?;
-            Ok(())
-        }
-        VerifyRoute::SinglePass32 => {
-            #[cfg(target_os = "linux")]
-            {
-                check(unsafe {
-                    ffi::barbatos_qwen4_gemm_preq_verify32_f32(
-                        w_q8, x_q8, logits, rows, n_vocab, h_dim, stream,
-                    )
-                })?;
-                Ok(())
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                anyhow::bail!("Qwen4 lm_head verify32 route requires Linux")
-            }
-        }
-        VerifyRoute::Batch64 => {
-            #[cfg(target_os = "linux")]
-            {
-                check(unsafe {
-                    ffi::barbatos_qwen4_gemm_preq_batch64_f32(
-                        w_q8, x_q8, logits, rows, n_vocab, h_dim, stream,
-                    )
-                })?;
-                Ok(())
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = (w_q8, x_q8, logits, rows, n_vocab, h_dim, stream);
-                anyhow::bail!("Qwen4 lm_head batch64 route requires Linux")
-            }
-        }
-    }
+    launch_verify_route!(
+        route,
+        "Qwen4 lm_head",
+        [w_q8, x_q8, logits, rows, n_vocab, h_dim, stream],
+        legacy: ffi::barbatos_q8_0_soa_gemm_preq_f32(w_q8, x_q8, logits, rows, n_vocab, h_dim, stream),
+        verify32: ffi::barbatos_qwen4_gemm_preq_verify32_f32(
+            w_q8, x_q8, logits, rows, n_vocab, h_dim, stream
+        ),
+        batch64: ffi::barbatos_qwen4_gemm_preq_batch64_f32(
+            w_q8, x_q8, logits, rows, n_vocab, h_dim, stream
+        )
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -499,48 +395,14 @@ pub(super) fn launch_bf16_gemm(
     in_dim: i32,
     stream: *mut c_void,
 ) -> Result<()> {
-    match route {
-        VerifyRoute::Legacy24 => {
-            check(unsafe {
-                ffi::barbatos_bf16_gemm_f32(
-                    w_bf16, x_f32, out_f32, rows, out_dim, in_dim, stream,
-                )
-            })?;
-            Ok(())
-        }
-        VerifyRoute::SinglePass32 => {
-            #[cfg(target_os = "linux")]
-            {
-                check(unsafe {
-                    ffi::barbatos_bf16_gemm_32_f32(
-                        w_bf16, x_f32, out_f32, rows, out_dim, in_dim, stream,
-                    )
-                })?;
-                Ok(())
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = (w_bf16, x_f32, out_f32, rows, out_dim, in_dim, stream);
-                anyhow::bail!("Qwen4 bf16 32-row GEMM route requires Linux")
-            }
-        }
-        VerifyRoute::Batch64 => {
-            #[cfg(target_os = "linux")]
-            {
-                check(unsafe {
-                    ffi::barbatos_bf16_gemm_64_f32(
-                        w_bf16, x_f32, out_f32, rows, out_dim, in_dim, stream,
-                    )
-                })?;
-                Ok(())
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = (w_bf16, x_f32, out_f32, rows, out_dim, in_dim, stream);
-                anyhow::bail!("Qwen4 bf16 64-row GEMM route requires Linux")
-            }
-        }
-    }
+    launch_verify_route!(
+        route,
+        "Qwen4 bf16",
+        [w_bf16, x_f32, out_f32, rows, out_dim, in_dim, stream],
+        legacy: ffi::barbatos_bf16_gemm_f32(w_bf16, x_f32, out_f32, rows, out_dim, in_dim, stream),
+        verify32: ffi::barbatos_bf16_gemm_32_f32(w_bf16, x_f32, out_f32, rows, out_dim, in_dim, stream),
+        batch64: ffi::barbatos_bf16_gemm_64_f32(w_bf16, x_f32, out_f32, rows, out_dim, in_dim, stream)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -554,48 +416,18 @@ pub(super) fn launch_q8_outproj32(
     in_dim: i32,
     stream: *mut c_void,
 ) -> Result<()> {
-    match route {
-        VerifyRoute::Legacy24 => {
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                    w_q8, x_q8, out_f32, rows, out_dim, in_dim, stream,
-                )
-            })?;
-            Ok(())
-        }
-        VerifyRoute::SinglePass32 => {
-            #[cfg(target_os = "linux")]
-            {
-                check(unsafe {
-                    ffi::barbatos_q8_0_soa_gemm_preq_outproj32_f32(
-                        w_q8, x_q8, out_f32, rows, out_dim, in_dim, stream,
-                    )
-                })?;
-                Ok(())
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = (w_q8, x_q8, out_f32, rows, out_dim, in_dim, stream);
-                anyhow::bail!("Qwen4 q8 outproj32 route requires Linux")
-            }
-        }
-        VerifyRoute::Batch64 => {
-            #[cfg(target_os = "linux")]
-            {
-                check(unsafe {
-                    ffi::barbatos_qwen4_gemm_preq_batch64_f32(
-                        w_q8, x_q8, out_f32, rows, out_dim, in_dim, stream,
-                    )
-                })?;
-                Ok(())
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = (w_q8, x_q8, out_f32, rows, out_dim, in_dim, stream);
-                anyhow::bail!("Qwen4 q8 outproj batch64 route requires Linux")
-            }
-        }
-    }
+    launch_verify_route!(
+        route,
+        "Qwen4 q8 outproj",
+        [w_q8, x_q8, out_f32, rows, out_dim, in_dim, stream],
+        legacy: ffi::barbatos_q8_0_soa_gemm_preq_f32(w_q8, x_q8, out_f32, rows, out_dim, in_dim, stream),
+        verify32: ffi::barbatos_q8_0_soa_gemm_preq_outproj32_f32(
+            w_q8, x_q8, out_f32, rows, out_dim, in_dim, stream
+        ),
+        batch64: ffi::barbatos_qwen4_gemm_preq_batch64_f32(
+            w_q8, x_q8, out_f32, rows, out_dim, in_dim, stream
+        )
+    )
 }
 
 #[cfg(test)]
