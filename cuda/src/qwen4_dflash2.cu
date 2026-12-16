@@ -1683,6 +1683,447 @@ __global__ void __launch_bounds__(512) qdf2_select_sampled_kernel(
     barbatos_pdl_launch_dependents();
 }
 
+// ---- 11c. DDTree Zero-Extra-Forward-Pass Bilinear Beam Tree Selector (B=1, T<=24, L<=4, depth<=8) ----
+static_assert(sizeof(BarbatosQwen4TreeMeta) == 768, "BarbatosQwen4TreeMeta must be 768 bytes");
+
+struct Qdf2TreePoolCand {
+    int32_t tok;
+    float prob;
+    float cum_logp;
+    int8_t parent;
+    int8_t depth;
+    int8_t used;
+    int8_t _pad;
+};
+
+__global__ void __launch_bounds__(512) qdf2_select_tree_kernel(
+    const int32_t* __restrict__ meta_dev,
+    const int32_t* __restrict__ cand,
+    const float* __restrict__ tail_lse,
+    const float* __restrict__ g,
+    const uint16_t* __restrict__ pred,
+    const uint16_t* __restrict__ succ,
+    int32_t n_drafts,
+    int32_t tree_nodes,
+    int32_t max_branches,
+    float cap,
+    BarbatosQwen4TreeMeta* __restrict__ out_tree
+) {
+    constexpr int kPoolCap = 64;
+    __shared__ __align__(16) float pg[kQdfRank];
+    __shared__ float sc_sh[kQdfTopK];
+    __shared__ int32_t id_sh[kQdfTopK];
+    __shared__ float q_sh[kQdfTopK];
+    __shared__ int32_t s_top_w[4];
+    __shared__ int32_t s_top_n;
+    __shared__ int32_t s_tok[BARBATOS_QWEN4_TREE_MAX_NODES];
+    __shared__ int8_t s_parent[BARBATOS_QWEN4_TREE_MAX_NODES];
+    __shared__ int8_t s_depth[BARBATOS_QWEN4_TREE_MAX_NODES];
+    __shared__ int8_t s_has_child[BARBATOS_QWEN4_TREE_MAX_NODES];
+    __shared__ float s_prob[BARBATOS_QWEN4_TREE_MAX_NODES];
+    __shared__ float s_cum_logp[BARBATOS_QWEN4_TREE_MAX_NODES];
+    __shared__ Qdf2TreePoolCand s_pool[kPoolCap];
+    __shared__ int32_t s_pool_n;
+    __shared__ int32_t s_n_nodes;
+    __shared__ int32_t s_n_leaves;
+    __shared__ int32_t s_spine_len;
+    __shared__ int32_t s_cur_parent;
+    __shared__ int32_t s_cur_prev_tok;
+    __shared__ int32_t s_cur_d;
+    __shared__ int32_t s_stop;
+    __shared__ __align__(16) BarbatosQwen4TreeMeta s_out;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    barbatos_pdl_wait();
+
+    const int32_t anchor = meta_dev[0];
+    const bool use_bilinear = (pred != nullptr && succ != nullptr);
+
+    // Scores all 16 candidates for (prev_tok, d) in parallel across 16 warps,
+    // computes normalized q_sh[0..15] AND extracts top-`need_k` (<=4) unique indices in warp 0!
+    auto score_and_top = [&](int32_t prev_tok, int d, int need_k) {
+        if (tid < kQdfRank) {
+            pg[tid] = (use_bilinear && is_token_id(prev_tok))
+                ? bf16f(__ldg(pred + (int64_t)prev_tok * kQdfRank + tid)) * g[(int64_t)d * kQdfRank + tid]
+                : 0.0f;
+        }
+        __syncthreads();
+
+        const int32_t id = cand[d * 2 * kQdfTopK + warp];
+        float dot = 0.0f;
+        if (use_bilinear && is_token_id(id)) {
+            const uint4 sv = __ldg(reinterpret_cast<const uint4*>(succ + (int64_t)id * kQdfRank) + lane);
+            const float4 p0 = reinterpret_cast<const float4*>(pg)[2 * lane];
+            const float4 p1 = reinterpret_cast<const float4*>(pg)[2 * lane + 1];
+            dot = fmaf(p0.x, bf16f((uint16_t)(sv.x & 0xffffu)), dot);
+            dot = fmaf(p0.y, bf16f((uint16_t)(sv.x >> 16)), dot);
+            dot = fmaf(p0.z, bf16f((uint16_t)(sv.y & 0xffffu)), dot);
+            dot = fmaf(p0.w, bf16f((uint16_t)(sv.y >> 16)), dot);
+            dot = fmaf(p1.x, bf16f((uint16_t)(sv.z & 0xffffu)), dot);
+            dot = fmaf(p1.y, bf16f((uint16_t)(sv.z >> 16)), dot);
+            dot = fmaf(p1.z, bf16f((uint16_t)(sv.w & 0xffffu)), dot);
+            dot = fmaf(p1.w, bf16f((uint16_t)(sv.w >> 16)), dot);
+            dot = warp_sum(dot);
+        }
+        if (lane == 0) {
+            sc_sh[warp] = __int_as_float(cand[d * 2 * kQdfTopK + kQdfTopK + warp]) + dot;
+            id_sh[warp] = id;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            float my_sc = (lane < kQdfTopK) ? sc_sh[lane] : -INFINITY;
+            int32_t my_id = (lane < kQdfTopK) ? id_sh[lane] : 0x7fffffff;
+            const bool my_real = is_token_id(my_id);
+            float bv = my_sc;
+            int32_t bi = my_id;
+            int bw = lane;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                const int ow = __shfl_xor_sync(0xffffffffu, bw, o);
+                if (better_cand(ov, oi, bv, bi)) {
+                    bv = ov;
+                    bi = oi;
+                    bw = ow;
+                }
+            }
+            const float top = softcap_val(bv, cap);
+            float m_ref = top;
+            float tail_term = 0.0f;
+            if (tail_lse != nullptr) {
+                const float m_t = tail_lse[2 * d];
+                const float l_t = tail_lse[2 * d + 1];
+                if (isfinite(m_t) && l_t > 0.0f) {
+                    m_ref = fmaxf(top, m_t);
+                    tail_term = l_t * __expf(m_t - m_ref);
+                }
+            }
+            const float my_e = my_real ? __expf(softcap_val(my_sc, cap) - m_ref) : 0.0f;
+            const float z16 = warp_sum(my_e);
+            const float denom = z16 + tail_term;
+            if (lane < kQdfTopK) {
+                q_sh[lane] = (my_real && denom > 0.0f) ? (my_e / denom) : 0.0f;
+            }
+            // Extract top `need_k` unique candidates via full-warp shuffle (all 32 lanes uniform!)
+            bool alive = my_real;
+            int found = 0;
+            if (is_token_id(bi)) {
+                if (lane == 0) s_top_w[0] = bw;
+                found = 1;
+                if (my_id == bi) alive = false;
+            }
+            for (int k = 1; k < need_k; ++k) {
+                float kv = alive ? my_sc : -INFINITY;
+                int32_t ki = alive ? my_id : 0x7fffffff;
+                int kw = lane;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, kv, o);
+                    const int32_t oi = __shfl_xor_sync(0xffffffffu, ki, o);
+                    const int ow = __shfl_xor_sync(0xffffffffu, kw, o);
+                    if (better_cand(ov, oi, kv, ki)) {
+                        kv = ov;
+                        ki = oi;
+                        kw = ow;
+                    }
+                }
+                if (!is_token_id(ki)) break;
+                if (lane == 0) s_top_w[found] = kw;
+                ++found;
+                if (my_id == ki) alive = false;
+            }
+            if (lane == 0) s_top_n = found;
+        }
+        __syncthreads();
+    };
+
+    auto push_pool = [&](int32_t tok, float prob, float cum_logp, int8_t parent, int8_t depth) {
+        if (s_pool_n < kPoolCap) {
+            s_pool[s_pool_n++] = Qdf2TreePoolCand{tok, prob, cum_logp, parent, depth, 0, 0};
+            return;
+        }
+        int repl = -1;
+        float worst_lp = cum_logp;
+        for (int i = 0; i < kPoolCap; ++i) {
+            if (s_pool[i].used != 0) {
+                repl = i;
+                break;
+            }
+            if (s_pool[i].cum_logp < worst_lp) {
+                worst_lp = s_pool[i].cum_logp;
+                repl = i;
+            }
+        }
+        if (repl >= 0) {
+            s_pool[repl] = Qdf2TreePoolCand{tok, prob, cum_logp, parent, depth, 0, 0};
+        }
+    };
+
+    if (tid == 0) {
+        s_tok[0] = anchor;
+        s_parent[0] = -1;
+        s_depth[0] = 0;
+        s_has_child[0] = 0;
+        s_prob[0] = 1.0f;
+        s_cum_logp[0] = 0.0f;
+        s_n_nodes = 1;
+        s_n_leaves = 1;
+        s_pool_n = 0;
+        s_spine_len = min(tree_nodes, n_drafts + 1);
+        s_cur_parent = 0;
+        s_cur_prev_tok = anchor;
+        s_cur_d = 0;
+        s_stop = 0;
+    }
+    __syncthreads();
+
+    // Unified single-site scoring loop:
+    //   - Phase 1 (phase_step < spine_steps): builds exact greedy linear spine (Branch 0 = linear DFlash2!)
+    //   - Phase 2 (best-first DDTree beam expansion up to `tree_nodes`, `<= max_branches` leaves)
+    const int spine_steps = s_spine_len - 1;
+    int phase_step = 0;
+    while (true) {
+        const bool in_spine = (phase_step < spine_steps);
+        if (!in_spine) {
+            if (s_n_nodes >= tree_nodes || max_branches <= 1) break;
+            if (warp == 0) {
+                const int pool_n = s_pool_n;
+                const int n_leaves = s_n_leaves;
+                int my_pi = -1;
+                float my_lp = -INFINITY;
+                int my_key = 0x7fffffff;
+                int32_t my_tok = 0x7fffffff;
+                for (int i = lane; i < pool_n; i += 32) {
+                    const Qdf2TreePoolCand c = s_pool[i];
+                    if (c.used != 0 || (int)c.depth > n_drafts) continue;
+                    const bool starts_branch = (s_has_child[c.parent] != 0);
+                    if (starts_branch && n_leaves >= max_branches) continue;
+                    const int key = ((int)c.depth << 8) | (int)c.parent;
+                    const bool better = (my_pi < 0)
+                        || (c.cum_logp > my_lp)
+                        || (c.cum_logp == my_lp && (key < my_key || (key == my_key && c.tok < my_tok)));
+                    if (better) {
+                        my_pi = i;
+                        my_lp = c.cum_logp;
+                        my_key = key;
+                        my_tok = c.tok;
+                    }
+                }
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    const int opi = __shfl_xor_sync(0xffffffffu, my_pi, o);
+                    const float olp = __shfl_xor_sync(0xffffffffu, my_lp, o);
+                    const int okey = __shfl_xor_sync(0xffffffffu, my_key, o);
+                    const int32_t otok = __shfl_xor_sync(0xffffffffu, my_tok, o);
+                    const bool better = (opi >= 0) && (
+                        my_pi < 0 || olp > my_lp
+                        || (olp == my_lp && (okey < my_key || (okey == my_key && otok < my_tok))));
+                    if (better) {
+                        my_pi = opi;
+                        my_lp = olp;
+                        my_key = okey;
+                        my_tok = otok;
+                    }
+                }
+                if (lane == 0) {
+                    if (my_pi < 0) {
+                        s_stop = 1;
+                    } else {
+                        s_stop = 0;
+                        const Qdf2TreePoolCand chosen = s_pool[my_pi];
+                        s_pool[my_pi].used = 1;
+                        const int u = s_n_nodes++;
+                        s_tok[u] = chosen.tok;
+                        s_parent[u] = chosen.parent;
+                        s_depth[u] = chosen.depth;
+                        s_prob[u] = chosen.prob;
+                        s_cum_logp[u] = chosen.cum_logp;
+                        if (s_has_child[chosen.parent] != 0) {
+                            s_n_leaves++;
+                        }
+                        s_has_child[chosen.parent] = 1;
+                        s_has_child[u] = 0;
+                        s_cur_parent = u;
+                        s_cur_prev_tok = chosen.tok;
+                        s_cur_d = (int)chosen.depth;
+                    }
+                }
+            }
+            __syncthreads();
+            if (s_stop != 0) break;
+            if (s_cur_d >= n_drafts || s_n_nodes >= tree_nodes) {
+                ++phase_step;
+                continue;
+            }
+        }
+
+        const int cur_d = in_spine ? phase_step : s_cur_d;
+        const int32_t cur_prev = in_spine ? s_tok[phase_step] : s_cur_prev_tok;
+        const int need_k = in_spine ? ((max_branches > 1) ? 4 : 1) : 2;
+        score_and_top(cur_prev, cur_d, need_k);
+
+        if (tid == 0) {
+            if (in_spine) {
+                if (s_top_n > 0) {
+                    const int w0 = s_top_w[0];
+                    const int u = s_n_nodes++;
+                    s_tok[u] = id_sh[w0];
+                    s_parent[u] = (int8_t)cur_d;
+                    s_depth[u] = (int8_t)(cur_d + 1);
+                    s_has_child[cur_d] = 1;
+                    s_has_child[u] = 0;
+                    const float p0 = q_sh[w0];
+                    s_prob[u] = p0;
+                    s_cum_logp[u] = s_cum_logp[cur_d] + __logf(fmaxf(p0, 1e-30f));
+                    if (max_branches > 1) {
+                        for (int r = 1; r < s_top_n; ++r) {
+                            const int wr = s_top_w[r];
+                            const float pr = q_sh[wr];
+                            const float lp = s_cum_logp[cur_d] + __logf(fmaxf(pr, 1e-30f));
+                            push_pool(id_sh[wr], pr, lp, (int8_t)cur_d, (int8_t)(cur_d + 1));
+                        }
+                    }
+                }
+            } else {
+                const int u = s_cur_parent;
+                for (int r = 0; r < s_top_n; ++r) {
+                    const int wr = s_top_w[r];
+                    const float pr = q_sh[wr];
+                    const float lp = s_cum_logp[u] + __logf(fmaxf(pr, 1e-30f));
+                    push_pool(id_sh[wr], pr, lp, (int8_t)u, (int8_t)(cur_d + 1));
+                }
+            }
+        }
+        __syncthreads();
+        ++phase_step;
+    }
+
+    // Phase 3: Materialize exact `BarbatosQwen4TreeMeta` in SMEM (zero local stack!) then blast coalesced!
+    __shared__ int8_t s_c_cnt[BARBATOS_QWEN4_TREE_MAX_NODES];
+    __shared__ int8_t s_c_off[BARBATOS_QWEN4_TREE_MAX_NODES];
+    __shared__ int8_t s_c_cur[BARBATOS_QWEN4_TREE_MAX_NODES];
+    __shared__ int8_t s_leaves[BARBATOS_QWEN4_TREE_MAX_BRANCHES];
+    __shared__ int8_t s_rev[BARBATOS_QWEN4_TREE_MAX_DEPTH];
+
+    const int n_nodes = s_n_nodes;
+    if (tid < BARBATOS_QWEN4_TREE_MAX_NODES) {
+        s_c_cnt[tid] = 0;
+        s_c_off[tid] = 0;
+        s_c_cur[tid] = 0;
+        s_out.children[tid] = -1;
+        s_out.owner_branch[tid] = -1;
+    }
+    if (tid < BARBATOS_QWEN4_TREE_MAX_BRANCHES) {
+        s_out.branch_lens[tid] = 0;
+#pragma unroll
+        for (int k = 0; k < BARBATOS_QWEN4_TREE_MAX_DEPTH; ++k) {
+            s_out.branch_nodes[tid][k] = -1;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        s_out.n_nodes = n_nodes;
+        s_out._pad = 0;
+        for (int u = 1; u < n_nodes; ++u) {
+            s_c_cnt[s_parent[u]]++;
+        }
+        int8_t acc_off = 0;
+        for (int u = 0; u < n_nodes; ++u) {
+            s_c_off[u] = acc_off;
+            s_c_cur[u] = acc_off;
+            acc_off += s_c_cnt[u];
+        }
+        for (int u = 1; u < n_nodes; ++u) {
+            const int p = s_parent[u];
+            s_out.children[s_c_cur[p]++] = (int8_t)u;
+        }
+        const int spine_tip = min(s_spine_len, n_nodes) - 1;
+        int n_br = 0;
+        s_leaves[n_br++] = (int8_t)spine_tip;
+        for (int u = 0; u < n_nodes; ++u) {
+            if (s_c_cnt[u] == 0 && u != spine_tip && n_br < max_branches) {
+                s_leaves[n_br++] = (int8_t)u;
+            }
+        }
+        s_out.n_branches = n_br;
+        for (int b = 0; b < n_br; ++b) {
+            int len = 0;
+            int cur = (int)s_leaves[b];
+            while (cur >= 0 && len < BARBATOS_QWEN4_TREE_MAX_DEPTH) {
+                s_rev[len++] = (int8_t)cur;
+                cur = (int)s_parent[cur];
+            }
+            s_out.branch_lens[b] = (int8_t)len;
+            for (int i = 0; i < len; ++i) {
+                const int8_t node = s_rev[len - 1 - i];
+                s_out.branch_nodes[b][i] = node;
+                if (s_out.owner_branch[node] < 0) {
+                    s_out.owner_branch[node] = (int8_t)b;
+                }
+            }
+        }
+    }
+    // Parallelize per-node mask, anc3, anc9, and CSR header writes across 24 threads (tid 0..23)!
+    __syncthreads();
+    if (tid < BARBATOS_QWEN4_TREE_MAX_NODES) {
+        const int u = tid;
+        s_out.child_offset[u] = s_c_off[u];
+        s_out.child_count[u] = s_c_cnt[u];
+        if (u < n_nodes) {
+            s_out.tok_ids[u] = s_tok[u];
+            s_out.parent[u] = s_parent[u];
+            s_out.depth[u] = s_depth[u];
+            s_out.node_prob[u] = s_prob[u];
+            uint32_t mask = (1u << u);
+            int cur = (int)s_parent[u];
+            int8_t a9[9];
+#pragma unroll
+            for (int k = 8; k >= 0; --k) {
+                if (cur >= 0) {
+                    a9[k] = (int8_t)cur;
+                    mask |= (1u << cur);
+                    cur = (int)s_parent[cur];
+                } else {
+                    a9[k] = (int8_t)(cur);
+                    cur--;
+                }
+            }
+            s_out.tree_mask[u] = mask;
+            s_out.anc3[u][0] = a9[6];
+            s_out.anc3[u][1] = a9[7];
+            s_out.anc3[u][2] = a9[8];
+#pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                s_out.anc9[u][k] = a9[k];
+            }
+        } else {
+            s_out.tok_ids[u] = anchor;
+            s_out.parent[u] = -1;
+            s_out.depth[u] = 0;
+            s_out.tree_mask[u] = 1u;
+            s_out.node_prob[u] = 0.0f;
+            s_out.anc3[u][0] = -3;
+            s_out.anc3[u][1] = -2;
+            s_out.anc3[u][2] = -1;
+#pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                s_out.anc9[u][k] = (int8_t)(k - 9);
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < (int)(sizeof(BarbatosQwen4TreeMeta) / 4)) {
+        reinterpret_cast<uint32_t*>(out_tree)[tid] = reinterpret_cast<const uint32_t*>(&s_out)[tid];
+    }
+    __syncthreads();
+    barbatos_pdl_launch_dependents();
+}
+
 // ---- 12. Mapped Draft Logit Penalties for SPECIAL_MAP=1 (<=256 special columns in SMEM) ----
 constexpr int kQdfMaxSpecialCols = 256;
 
@@ -2601,6 +3042,32 @@ int32_t barbatos_qdf2_select(
 ) {
     return barbatos_df2::launch_select(
         meta_dev, cand, tail_lse, g, pred, succ, 1, n_drafts, cap, ids_out, conf_out, stream);
+}
+
+int32_t barbatos_qdf2_select_tree_f32(
+    const int32_t* meta_dev,
+    const int32_t* cand,
+    const float* tail_lse,
+    const float* g,
+    const uint16_t* pred,
+    const uint16_t* succ,
+    int32_t n_drafts,
+    int32_t tree_nodes,
+    int32_t max_branches,
+    float cap,
+    BarbatosQwen4TreeMeta* out_tree,
+    void* stream
+) {
+    if (n_drafts < 1 || n_drafts >= kQdfBlock
+        || tree_nodes < 1 || tree_nodes > BARBATOS_QWEN4_TREE_MAX_NODES
+        || max_branches < 1 || max_branches > BARBATOS_QWEN4_TREE_MAX_BRANCHES
+        || !meta_dev || !cand || !g || !out_tree
+        || ((pred == nullptr) != (succ == nullptr))) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    return (int32_t)barbatos_launch_pdl(
+        qdf2_select_tree_kernel, dim3(1), dim3(512), 0, stream,
+        meta_dev, cand, tail_lse, g, pred, succ, n_drafts, tree_nodes, max_branches, cap, out_tree);
 }
 
 }  // extern "C"

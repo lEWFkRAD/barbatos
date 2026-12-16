@@ -56,6 +56,7 @@ struct ForwardCtx {
     n_lin_visits: usize,
     is_batch: bool,
     is_batch_spec: bool,
+    is_tree_spec: bool,
     mixed_prefill_rows: usize,
     mixed_qsa_regime: u8,
     use_dpos: bool,
@@ -142,7 +143,8 @@ impl ProfPhase {
                     Self::Prefill
                 }
             }
-            Qwen4SlotTarget::Batch(_)
+            Qwen4SlotTarget::SingleTree { .. }
+            | Qwen4SlotTarget::Batch(_)
             | Qwen4SlotTarget::BatchSpec { .. }
             | Qwen4SlotTarget::PackedSpec { .. } => Self::Decode,
             Qwen4SlotTarget::Mixed { .. } | Qwen4SlotTarget::MixedSpec { .. } => Self::Mixed,
@@ -1681,6 +1683,7 @@ impl Qwen4Executor {
         self.validate_tokens(tokens, false)?;
         let max_supported_ctx = QWEN4_QSA_MAX_IDX_BLOCKS * 4;
         let is_batch = matches!(target, Qwen4SlotTarget::Batch(_));
+        let is_tree_spec = matches!(target, Qwen4SlotTarget::SingleTree { .. });
         let is_batch_spec = matches!(
             target,
             Qwen4SlotTarget::BatchSpec { .. }
@@ -1693,7 +1696,7 @@ impl Qwen4Executor {
             _ => 0,
         };
         let needed_lanes = match &target {
-            Qwen4SlotTarget::Single(_) => 1,
+            Qwen4SlotTarget::Single(_) | Qwen4SlotTarget::SingleTree { .. } => 1,
             Qwen4SlotTarget::Batch(slots)
             | Qwen4SlotTarget::BatchSpec { slots, .. }
             | Qwen4SlotTarget::PackedSpec { slots, .. } => slots.len(),
@@ -1709,7 +1712,7 @@ impl Qwen4Executor {
             self.mixed_graphs.clear();
         }
         let pos_start: i32 = match &target {
-            Qwen4SlotTarget::Single(slot) => {
+            Qwen4SlotTarget::Single(slot) | Qwen4SlotTarget::SingleTree { slot, .. } => {
                 let end = slot
                     .pos
                     .checked_add(rows)
@@ -1927,7 +1930,9 @@ impl Qwen4Executor {
         let cur_fp = self.loop_fingerprint();
         *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
         match &mut target {
-            Qwen4SlotTarget::Single(slot) => slot.last_loop_fp = cur_fp,
+            Qwen4SlotTarget::Single(slot) | Qwen4SlotTarget::SingleTree { slot, .. } => {
+                slot.last_loop_fp = cur_fp
+            }
             Qwen4SlotTarget::Batch(slots)
             | Qwen4SlotTarget::BatchSpec { slots, .. }
             | Qwen4SlotTarget::PackedSpec { slots, .. } => {
@@ -1967,7 +1972,7 @@ impl Qwen4Executor {
                 &g.full_pattern,
             );
         match &mut target {
-            Qwen4SlotTarget::Single(slot) => {
+            Qwen4SlotTarget::Single(slot) | Qwen4SlotTarget::SingleTree { slot, .. } => {
                 if n_lin_visits > slot.gdn_ssm_len()
                     || n_lin_visits > slot.gdn_conv.len()
                     || n_full_visits > slot.qsa_k.len()
@@ -2106,7 +2111,7 @@ impl Qwen4Executor {
                 }
                 Qwen4SlotTarget::Mixed { decode_slots, .. }
                 | Qwen4SlotTarget::MixedSpec { decode_slots, .. } => Some(&**decode_slots),
-                Qwen4SlotTarget::Single(_) => None,
+                Qwen4SlotTarget::Single(_) | Qwen4SlotTarget::SingleTree { .. } => None,
             };
             if let Some(slots) = batch_slots_opt {
                 let b_len = slots.len();
@@ -2281,6 +2286,7 @@ impl Qwen4Executor {
             n_lin_visits,
             is_batch,
             is_batch_spec,
+            is_tree_spec,
             mixed_prefill_rows,
             mixed_qsa_regime: match &target {
                 Qwen4SlotTarget::Mixed {
@@ -2424,6 +2430,9 @@ impl Qwen4Executor {
                         slot.pos += rows;
                     }
                 }
+                Qwen4SlotTarget::SingleTree { .. } => {
+                    // Tree speculation advances `slot.pos` by `keep_len` after acceptance & compaction.
+                }
                 Qwen4SlotTarget::Batch(slots) => {
                     if !use_dpos {
                         for s in slots.iter_mut() {
@@ -2548,6 +2557,9 @@ impl Qwen4Executor {
             let row_ids = match target {
                 Qwen4SlotTarget::Single(slot) => {
                     compute_ple_row_ids(tokens, &mut slot.ple_prev_tokens, slot.eos_token_id, ple_w)
+                }
+                Qwen4SlotTarget::SingleTree { .. } => {
+                    bail!("SingleTree requires ple_preloaded=true (GPU PLE tree row_ids)");
                 }
                 Qwen4SlotTarget::Batch(slots) => {
                     let mut all = Vec::with_capacity(rows * 16);
@@ -2983,6 +2995,34 @@ impl Qwen4Executor {
                             })?;
                         }
                     }
+                    Qwen4SlotTarget::SingleTree { slot, tree_nodes } => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let ts = self.tree_spec.as_mut().ok_or_else(|| {
+                                anyhow::anyhow!("Qwen4 PLE tree: tree_spec scratch is missing")
+                            })?;
+                            check(unsafe {
+                                ffi::barbatos_qwen4_ple_dilated_conv_add_tree_f32(
+                                    self.scratch.h_cur.as_mut_ptr() as *mut f32,
+                                    self.scratch.ple_gated.as_ptr() as *const f32,
+                                    self.scratch.h_norm.as_ptr() as *const f32,
+                                    ple_w.conv1d.as_ptr() as *const u16,
+                                    slot.ple_conv_hist.as_ptr() as *const f32,
+                                    ts.ple_conv_snaps.as_mut_ptr() as *mut f32,
+                                    ts.tree_meta_dev.as_ptr()
+                                        as *const ffi::BarbatosQwen4TreeMeta,
+                                    *tree_nodes as i32,
+                                    hc_dim,
+                                    st,
+                                )
+                            })?;
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let _ = (slot, tree_nodes);
+                            bail!("SingleTree is Linux CUDA only");
+                        }
+                    }
                     Qwen4SlotTarget::Batch(slots) => {
                         check(unsafe {
                             ffi::barbatos_qwen4_ple_dilated_conv_add_batch_f32(
@@ -3391,6 +3431,89 @@ impl Qwen4Executor {
         prof.lap(ProfBucket::GdnProj, &self.stream)?;
         let mut gdn_q8_fused = false;
         match target {
+            Qwen4SlotTarget::SingleTree { slot, tree_nodes } => {
+                #[cfg(target_os = "linux")]
+                {
+                    let ts = self.tree_spec.as_mut().ok_or_else(|| {
+                        anyhow::anyhow!("Qwen4 GDN tree: tree_spec scratch is missing")
+                    })?;
+                    let conv_snap_ptr = unsafe {
+                        (ts.gdn_conv_snaps_all.as_mut_ptr() as *mut f32)
+                            .add(lin_idx * ts.max_tree_nodes * ts.conv_step_elems)
+                    };
+                    let gdn_log_ptr = unsafe {
+                        (ts.gdn_log_all.as_mut_ptr() as *mut f32)
+                            .add(lin_idx * ts.max_tree_nodes * ts.log_row_elems)
+                    };
+                    let meta_ptr = ts.tree_meta_dev.as_ptr() as *const ffi::BarbatosQwen4TreeMeta;
+                    check(unsafe {
+                        ffi::barbatos_qwen4_gdn_conv1d_silu_tree_f32(
+                            self.scratch.qkv_buf.as_ptr() as *const f32,
+                            gdn.ssm_conv1d.as_ptr() as *const f32,
+                            slot.gdn_conv[lin_idx].as_ptr() as *const f32,
+                            meta_ptr,
+                            conv_snap_ptr,
+                            self.scratch.qkv_silu.as_mut_ptr() as *mut f32,
+                            *tree_nodes as i32,
+                            conv_dim as i32,
+                            st,
+                        )
+                    })?;
+                    check(unsafe {
+                        if gdn_fp16 {
+                            ffi::barbatos_qwen4_gdn_recurrence_tree_log_fp16state_f32(
+                                self.scratch.qkv_silu.as_ptr() as *const f32,
+                                self.scratch.gdn_alpha.as_ptr() as *const f32,
+                                self.scratch.gdn_beta.as_ptr() as *const f32,
+                                gdn.ssm_a.as_ptr() as *const f32,
+                                gdn.ssm_dt_bias.as_ptr() as *const f32,
+                                slot.gdn_ssm_visit_ptr(lin_idx) as *const f32,
+                                meta_ptr,
+                                gdn_log_ptr,
+                                std::ptr::null_mut(),
+                                self.scratch.z_gate.as_ptr() as *const f32,
+                                gdn.ssm_norm.as_ptr() as *const f32,
+                                self.scratch.q8_act.as_mut_ptr(),
+                                g.rms_eps,
+                                *tree_nodes as i32,
+                                super::QWEN4_TREE_SPEC_MAX_BRANCHES as i32,
+                                g.ssm_key_heads as i32,
+                                g.ssm_val_heads as i32,
+                                g.ssm_head_dim as i32,
+                                st,
+                            )
+                        } else {
+                            ffi::barbatos_qwen4_gdn_recurrence_tree_log_f32(
+                                self.scratch.qkv_silu.as_ptr() as *const f32,
+                                self.scratch.gdn_alpha.as_ptr() as *const f32,
+                                self.scratch.gdn_beta.as_ptr() as *const f32,
+                                gdn.ssm_a.as_ptr() as *const f32,
+                                gdn.ssm_dt_bias.as_ptr() as *const f32,
+                                slot.gdn_ssm_visit_ptr(lin_idx) as *const f32,
+                                meta_ptr,
+                                gdn_log_ptr,
+                                std::ptr::null_mut(),
+                                self.scratch.z_gate.as_ptr() as *const f32,
+                                gdn.ssm_norm.as_ptr() as *const f32,
+                                self.scratch.q8_act.as_mut_ptr(),
+                                g.rms_eps,
+                                *tree_nodes as i32,
+                                super::QWEN4_TREE_SPEC_MAX_BRANCHES as i32,
+                                g.ssm_key_heads as i32,
+                                g.ssm_val_heads as i32,
+                                g.ssm_head_dim as i32,
+                                st,
+                            )
+                        }
+                    })?;
+                    gdn_q8_fused = true;
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (slot, tree_nodes);
+                    bail!("SingleTree is Linux CUDA only");
+                }
+            }
             Qwen4SlotTarget::Single(slot) => {
                 if capture_spec_snaps && rows > 1 && self.spec_snap.is_some() {
                     let snap = self.spec_snap.as_mut().ok_or_else(|| {
@@ -4784,6 +4907,142 @@ impl Qwen4Executor {
                 {
                     let _ = (slots, total_rows);
                     bail!("PackedSpec is Linux CUDA only");
+                }
+            }
+            Qwen4SlotTarget::SingleTree { slot, tree_nodes } => {
+                #[cfg(target_os = "linux")]
+                {
+                    let ts = self.tree_spec.as_mut().ok_or_else(|| {
+                        anyhow::anyhow!("Qwen4 QSA tree: tree_spec scratch is missing")
+                    })?;
+                    let kv4 = slot.kv_quant == KvQuant::Nvfp4;
+                    let dpos_ptr = if use_dpos {
+                        self.scratch.d_pos.as_ptr() as *const i32
+                    } else {
+                        std::ptr::null()
+                    };
+                    let meta_ptr = ts.tree_meta_dev.as_ptr() as *const ffi::BarbatosQwen4TreeMeta;
+                    let idx_k_save_ptr = unsafe {
+                        (ts.qsa_idx_k_save_all.as_mut_ptr() as *mut f32)
+                            .add(f_idx * ts.max_tree_nodes * 128)
+                    };
+                    if kv4 {
+                        check(unsafe {
+                            ffi::barbatos_qwen4_qsa_prep_tree_nvfp4_f32(
+                                self.scratch.qkv_buf.as_ptr() as *const f32,
+                                self.scratch.qsa_k.as_ptr() as *const f32,
+                                self.scratch.qsa_v.as_ptr() as *const f32,
+                                qsa.attn_q_norm.as_ptr() as *const f32,
+                                qsa.attn_k_norm.as_ptr() as *const f32,
+                                self.scratch.idx_q_in.as_ptr() as *const f32,
+                                self.scratch.idx_k_in.as_ptr() as *const f32,
+                                qsa.idx_q_norm.as_ptr() as *const f32,
+                                self.scratch.gdn_out.as_mut_ptr() as *mut f32,
+                                self.scratch.z_gate.as_mut_ptr() as *mut f32,
+                                slot.qsa_k[f_idx].as_mut_ptr() as *mut u8,
+                                slot.qsa_v[f_idx].as_mut_ptr() as *mut u8,
+                                slot.qsa_k_scl[f_idx].as_mut_ptr() as *mut u8,
+                                slot.qsa_v_scl[f_idx].as_mut_ptr() as *mut u8,
+                                self.scratch.idx_q_out.as_mut_ptr() as *mut f32,
+                                idx_k_save_ptr,
+                                self.scratch.qsa_split_buf.as_mut_ptr(),
+                                meta_ptr,
+                                *tree_nodes as i32,
+                                pos_start,
+                                dpos_ptr,
+                                slot.max_ctx as i32,
+                                g.n_head as i32,
+                                g.n_head_kv as i32,
+                                g.head_dim as i32,
+                                g.rope_dim as i32,
+                                g.rope_theta,
+                                g.rms_eps,
+                                st,
+                            )
+                        })?;
+                        check(unsafe {
+                            ffi::barbatos_qwen4_qsa_attn_gate_tree_nvfp4_f32(
+                                self.scratch.gdn_out.as_ptr() as *const f32,
+                                self.scratch.z_gate.as_ptr() as *const f32,
+                                slot.qsa_k[f_idx].as_ptr() as *const u8,
+                                slot.qsa_v[f_idx].as_ptr() as *const u8,
+                                slot.qsa_k_scl[f_idx].as_ptr() as *const u8,
+                                slot.qsa_v_scl[f_idx].as_ptr() as *const u8,
+                                self.scratch.idx_q_out.as_ptr() as *const f32,
+                                slot.qsa_idx_k_blk[f_idx].as_ptr() as *const u8,
+                                std::ptr::null_mut(),
+                                self.scratch.q8_act.as_mut_ptr(),
+                                self.scratch.qsa_split_buf.as_mut_ptr(),
+                                meta_ptr,
+                                *tree_nodes as i32,
+                                pos_start,
+                                dpos_ptr,
+                                g.n_head as i32,
+                                g.n_head_kv as i32,
+                                g.indexer_budget as i32,
+                                st,
+                            )
+                        })?;
+                    } else {
+                        check(unsafe {
+                            ffi::barbatos_qwen4_qsa_prep_tree_f32(
+                                self.scratch.qkv_buf.as_ptr() as *const f32,
+                                self.scratch.qsa_k.as_ptr() as *const f32,
+                                self.scratch.qsa_v.as_ptr() as *const f32,
+                                qsa.attn_q_norm.as_ptr() as *const f32,
+                                qsa.attn_k_norm.as_ptr() as *const f32,
+                                self.scratch.idx_q_in.as_ptr() as *const f32,
+                                self.scratch.idx_k_in.as_ptr() as *const f32,
+                                qsa.idx_q_norm.as_ptr() as *const f32,
+                                self.scratch.gdn_out.as_mut_ptr() as *mut f32,
+                                self.scratch.z_gate.as_mut_ptr() as *mut f32,
+                                slot.qsa_k[f_idx].as_mut_ptr() as *mut u8,
+                                slot.qsa_v[f_idx].as_mut_ptr() as *mut u8,
+                                self.scratch.idx_q_out.as_mut_ptr() as *mut f32,
+                                idx_k_save_ptr,
+                                self.scratch.qsa_split_buf.as_mut_ptr(),
+                                meta_ptr,
+                                *tree_nodes as i32,
+                                pos_start,
+                                dpos_ptr,
+                                slot.max_ctx as i32,
+                                g.n_head as i32,
+                                g.n_head_kv as i32,
+                                g.head_dim as i32,
+                                g.rope_dim as i32,
+                                g.rope_theta,
+                                g.rms_eps,
+                                st,
+                            )
+                        })?;
+                        check(unsafe {
+                            ffi::barbatos_qwen4_qsa_attn_gate_tree_f32(
+                                self.scratch.gdn_out.as_ptr() as *const f32,
+                                self.scratch.z_gate.as_ptr() as *const f32,
+                                slot.qsa_k[f_idx].as_ptr() as *const u8,
+                                slot.qsa_v[f_idx].as_ptr() as *const u8,
+                                self.scratch.idx_q_out.as_ptr() as *const f32,
+                                slot.qsa_idx_k_blk[f_idx].as_ptr() as *const u8,
+                                std::ptr::null_mut(),
+                                self.scratch.q8_act.as_mut_ptr(),
+                                self.scratch.qsa_split_buf.as_mut_ptr(),
+                                meta_ptr,
+                                *tree_nodes as i32,
+                                pos_start,
+                                dpos_ptr,
+                                g.n_head as i32,
+                                g.n_head_kv as i32,
+                                g.indexer_budget as i32,
+                                st,
+                            )
+                        })?;
+                    }
+                    prof.lap(ProfBucket::QsaAttn, &self.stream)?;
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (slot, tree_nodes);
+                    bail!("SingleTree is Linux CUDA only");
                 }
             }
             Qwen4SlotTarget::Single(slot) => {
@@ -7273,7 +7532,8 @@ impl Qwen4Executor {
             }
             prof.lap(ProfBucket::Lm, &self.stream)?;
         } else if capture_spec_snaps
-            && ((is_batch_spec && self.batch_spec.is_some())
+            && ((ctx.is_tree_spec && self.tree_spec.is_some())
+                || (is_batch_spec && self.batch_spec.is_some())
                 || (!is_batch_spec && self.spec_snap.is_some()))
         {
             // Batched verification head (single-lane K<=8, multi-lane B*K<=48, OR MixedSpec
@@ -7367,7 +7627,15 @@ impl Qwen4Executor {
                 )?;
             }
             prof.lap(ProfBucket::Hc, &self.stream)?;
-            let (vlogits_ptr, vargmax_ptr) = if is_batch_spec {
+            let (vlogits_ptr, vargmax_ptr) = if ctx.is_tree_spec {
+                let ts = self.tree_spec.as_mut().ok_or_else(|| {
+                    anyhow::anyhow!("Qwen4 verify head: tree_spec scratch is missing")
+                })?;
+                (
+                    ts.verify_logits.as_mut_ptr() as *mut f32,
+                    ts.verify_argmax.as_mut_ptr() as *mut i32,
+                )
+            } else if is_batch_spec {
                 let bsnap = self.batch_spec.as_mut().ok_or_else(|| {
                     anyhow::anyhow!("Qwen4 verify head: batch_spec scratch is missing")
                 })?;

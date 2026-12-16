@@ -213,7 +213,6 @@ pub(crate) fn u01_from_u64(seed: u64) -> f64 {
 /// Compute the exact target sampling distribution `p(x)` from full-vocab penalized logits,
 /// matching `barbatos_sample_topkp_f32` and `barbatos_spec_reject_verify_f32` for both
 /// `eff_k > 0` (`top_k <= 64` or `top_p < 1.0`) and `eff_k == 0` (pure `temp + min_p`).
-#[cfg(test)]
 pub(crate) fn target_distribution_from_logits(
     logits: &[f32],
     sampling: Qwen4SamplingParams,
@@ -321,7 +320,6 @@ pub(crate) fn target_distribution_from_logits(
 }
 
 /// Sample directly from a normalized discrete distribution `p`.
-#[cfg(test)]
 pub(crate) fn sample_discrete(dist: &[(u32, f64)], seed: u64) -> u32 {
     let u = u01_from_u64(seed);
     let mut acc = 0.0f64;

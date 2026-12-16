@@ -3548,6 +3548,334 @@ int32_t barbatos_qwen4_gdn_conv_recurrence_batch_log_norm_gate_q8_fp16state_f32(
     void* stream
 );
 
+// ---- DDTree + Twig Hybrid Tree Speculative Decoding (Qwen4 B=1, T <= 24, branches <= 4, depth <= 8) ----
+#define BARBATOS_QWEN4_TREE_MAX_NODES 24
+#define BARBATOS_QWEN4_TREE_MAX_BRANCHES 4
+#define BARBATOS_QWEN4_TREE_MAX_DEPTH 8
+
+typedef struct BarbatosQwen4TreeMeta {
+    int32_t n_nodes;             // 1..=24
+    int32_t n_branches;          // 1..=4
+    int32_t tok_ids[24];         // tok_ids[0] = anchor
+    int8_t  parent[24];          // parent[0] = -1, parent[u] < u (topological order)
+    int8_t  depth[24];           // depth[0] = 0, depth[u] in 0..=7
+    uint32_t tree_mask[24];      // ancestor bitmask incl. self (bit v set iff v is ancestor of u or v == u)
+    int8_t  anc3[24][3];         // GDN 4-tap conv1d ancestor indices ({-3,-2,-1} pre-tree or [0..23] in-tree)
+    int8_t  anc9[24][9];         // PLE dilation-3 conv ancestor indices ({-9..-1} pre-tree or [0..23] in-tree)
+    int8_t  branch_nodes[4][8];  // root-to-leaf node sequence per branch (branch_nodes[b][0] = 0)
+    int8_t  branch_lens[4];      // length of each branch (1..=8)
+    int8_t  owner_branch[24];    // smallest branch index owning node u (zero write races)
+    int8_t  child_offset[24];    // start offset in children[] for node u's children
+    int8_t  child_count[24];     // number of children of node u
+    int8_t  children[24];        // packed child node indices
+    float   node_prob[24];       // conditional draft prob q(tok[u] | parent[u]), node_prob[0] = 1.0f
+    int32_t _pad;                // pad to exact 768 bytes (16-byte aligned)
+} BarbatosQwen4TreeMeta;
+
+int32_t barbatos_qdf2_select_tree_f32(
+    const int32_t* meta_dev,
+    const int32_t* cand,
+    const float* tail_lse,
+    const float* g,
+    const uint16_t* pred,
+    const uint16_t* succ,
+    int32_t n_drafts,
+    int32_t tree_nodes,
+    int32_t max_branches,
+    float cap,
+    BarbatosQwen4TreeMeta* out_tree,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_prep_tree_f32(
+    const float* q_proj,
+    const float* k_proj,
+    const float* v_proj,
+    const float* q_norm,
+    const float* k_norm,
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    float* q_out,
+    float* gate_out,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    float* idx_q_out,
+    float* idx_k_tree_save,
+    void* split_scratch,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    int32_t tree_nodes,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t max_ctx,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_prep_tree_nvfp4_f32(
+    const float* q_proj,
+    const float* k_proj,
+    const float* v_proj,
+    const float* q_norm,
+    const float* k_norm,
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    float* q_out,
+    float* gate_out,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    uint8_t* k_scl,
+    uint8_t* v_scl,
+    float* idx_q_out,
+    float* idx_k_tree_save,
+    void* split_scratch,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    int32_t tree_nodes,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t max_ctx,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_attn_gate_tree_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    float* out,
+    void* out_q8,
+    void* split_scratch,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    int32_t tree_nodes,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_attn_gate_tree_nvfp4_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const uint8_t* k_scl,
+    const uint8_t* v_scl,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    float* out,
+    void* out_q8,
+    void* split_scratch,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    int32_t tree_nodes,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_tree_compact_kv_f32(
+    const void* qsa_slots_dev,
+    const uint64_t* idx_k_norm_ptrs_dev,
+    const float* idx_k_tree_save_all,
+    const int32_t* accepted_nodes_dev,
+    const int32_t* keep_len_dev,
+    int32_t keep_len_host,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_qsa,
+    int32_t max_tree_nodes,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_tree_compact_kv_nvfp4_f32(
+    const void* qsa_slots_dev,
+    const uint64_t* idx_k_norm_ptrs_dev,
+    const float* idx_k_tree_save_all,
+    const int32_t* accepted_nodes_dev,
+    const int32_t* keep_len_dev,
+    int32_t keep_len_host,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_qsa,
+    int32_t max_tree_nodes,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_conv1d_silu_tree_f32(
+    const float* qkv_in,
+    const float* conv_w,
+    const float* conv_state,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    float* conv_snaps,
+    float* qkv_out,
+    int32_t tree_nodes,
+    int32_t C,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_tree_log_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const float* ssm_state,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    float* gdn_log_visit,
+    float* out,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t tree_nodes,
+    int32_t max_branches,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_tree_log_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const float* ssm_state,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    float* gdn_log_visit,
+    float* out,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t tree_nodes,
+    int32_t max_branches,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_commit_tree_all_f32(
+    const uint64_t* ssm_ptrs,
+    float* ssm_base_all,
+    const float* gdn_log_all,
+    const int32_t* accepted_nodes_dev,
+    const int32_t* keep_len_dev,
+    int32_t keep_len_host,
+    int32_t n_lin,
+    int32_t max_rows,
+    int32_t from_base,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_commit_tree_all_fp16state_f32(
+    const uint64_t* ssm_ptrs,
+    float* ssm_base_all,
+    const float* gdn_log_all,
+    const int32_t* accepted_nodes_dev,
+    const int32_t* keep_len_dev,
+    int32_t keep_len_host,
+    int32_t n_lin,
+    int32_t max_rows,
+    int32_t from_base,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_conv_commit_tree_all_f32(
+    const uint64_t* conv_ptrs,
+    const float* conv_snaps_all,
+    const int32_t* accepted_nodes_dev,
+    const int32_t* keep_len_dev,
+    int32_t keep_len_host,
+    int32_t n_lin,
+    int32_t max_nodes,
+    int32_t conv_elems,
+    void* stream
+);
+
+int32_t barbatos_qwen4_ple_tree_row_ids_u64(
+    const BarbatosQwen4TreeMeta* tree_meta,
+    const int32_t* prev_ctx_dev,
+    int32_t prev0_host,
+    int32_t prev1_host,
+    int32_t eos_id,
+    const BarbatosQwen4PleHashConst* ple_const,
+    int32_t tree_nodes,
+    int32_t n_vocab,
+    int32_t* tok_ids_out,
+    uint64_t* ple_row_ids_out,
+    void* stream
+);
+
+int32_t barbatos_qwen4_ple_dilated_conv_add_tree_f32(
+    float* h_inout,
+    const float* gated_raw,
+    const float* gated_normed,
+    const uint16_t* conv_w_f16,
+    const float* hist,
+    float* hist_snaps,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    int32_t tree_nodes,
+    int32_t C,
+    void* stream
+);
+
+int32_t barbatos_qwen4_ple_conv_commit_tree_f32(
+    float* hist,
+    const float* hist_snaps,
+    const int32_t* accepted_nodes_dev,
+    const int32_t* keep_len_dev,
+    int32_t keep_len_host,
+    int32_t max_nodes,
+    int32_t C,
+    void* stream
+);
+
+int32_t barbatos_spec_tree_accept_greedy_i32(
+    const BarbatosQwen4TreeMeta* tree_meta,
+    const int32_t* argmax_ids,
+    int32_t* accepted_nodes_out,
+    int32_t* accepted_tokens_out,
+    int32_t* keep_len_out,
+    void* stream
+);
+
 #ifdef __cplusplus
 }
 #endif

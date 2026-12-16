@@ -9,14 +9,21 @@ use crate::qwen4_dflash2::{
     DraftPenaltyPtrs, OverlapTapCommitSpec, QDF2_BLOCK, QDF2_MAX_DRAFTS, QDF2_RING_CAP,
 };
 
+#[cfg(target_os = "linux")]
+use crate::qwen4_weights::Qwen4MixerWeights;
 use super::forward::ForwardSpecOpts;
 use super::graphs::{
     cuda_free_vram_bytes, evict_one_prefer_pred, graph_capture_min_free_bytes, has_free_vram_bytes,
     max_batch_spec_graph_cache, qwen4_graphs_enabled, QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE,
 };
-use super::rejection::{spec_rejection_enabled, DraftTokenDist, DRAFT_DIST_TOPK};
+use super::rejection::{
+    sample_discrete, spec_rejection_enabled, target_distribution_from_logits, u01_from_u64,
+    DraftTokenDist, DRAFT_DIST_TOPK,
+};
 use super::sampling::{slot_has_active_penalties, Qwen4SamplingParams, SampleTopKpParamsGpu};
 use super::scratch::compute_ple_row_ids;
+#[cfg(target_os = "linux")]
+use super::slot::KvQuant;
 use super::slot::{QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, ACTIVE_QWEN4_LOOP_FP};
 use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod};
 use super::{
@@ -370,6 +377,659 @@ impl Qwen4Executor {
         Ok(())
     }
 
+    /// Enqueue the capture-safe GPU post-accept compaction & commit tail for DDTree + Twig
+    /// single-lane (`B=1`, `T <= 24`) tree speculative decoding:
+    /// 1. QSA KV + indexer compaction across all `n_qsa_visits` in 1 launch (`pos0 + accepted_nodes[r] -> pos0 + r`)
+    /// 2. GDN SSM replay across all `n_lin_visits` in 1 launch (preserving `ssm_base` when allocated)
+    /// 3. GDN conv1d snapshot commit across all `n_lin_visits` in 1 launch
+    /// 4. PLE dilated conv history snapshot commit in 1 launch
+    #[cfg(target_os = "linux")]
+    fn launch_single_tree_commit_tail(
+        &mut self,
+        slot: &mut Qwen4SlotStateGpu,
+        n_lin_visits: usize,
+        n_qsa_visits: usize,
+        use_dev_keep_len: bool,
+        keep_len_host: usize,
+        pos0: usize,
+    ) -> Result<()> {
+        let g = &self.weights.geometry;
+        let st = self.stream.raw();
+        let ts = self
+            .tree_spec
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("tree_spec scratch not allocated"))?;
+        let n_lin_active = n_lin_visits.min(ts.n_lin_alloc);
+        let n_qsa_active = n_qsa_visits.min(ts.n_qsa_alloc);
+        let max_nodes_i = ts.max_tree_nodes as i32;
+        let accepted_nodes_ptr = ts.accepted_nodes_dev.as_ptr() as *const i32;
+        let keep_len_dev_ptr = if use_dev_keep_len {
+            ts.keep_len_dev.as_ptr() as *const i32
+        } else {
+            std::ptr::null()
+        };
+        let keep_len_h_i = if use_dev_keep_len {
+            0
+        } else {
+            keep_len_host as i32
+        };
+        let pos_dev_ptr = self.scratch.d_pos.as_ptr() as *const i32;
+        let kv4 = slot.kv_quant == KvQuant::Nvfp4;
+        if n_qsa_active > 0 {
+            check(unsafe {
+                if kv4 {
+                    ffi::barbatos_qwen4_qsa_tree_compact_kv_nvfp4_f32(
+                        ts.qsa_slots_dev.as_ptr(),
+                        ts.qsa_idx_k_norm_ptrs_dev.as_ptr() as *const u64,
+                        ts.qsa_idx_k_save_all.as_ptr() as *const f32,
+                        accepted_nodes_ptr,
+                        keep_len_dev_ptr,
+                        keep_len_h_i,
+                        pos0 as i32,
+                        pos_dev_ptr,
+                        n_qsa_active as i32,
+                        max_nodes_i,
+                        g.n_head_kv as i32,
+                        g.head_dim as i32,
+                        g.rope_dim as i32,
+                        g.rope_theta,
+                        g.rms_eps,
+                        st,
+                    )
+                } else {
+                    ffi::barbatos_qwen4_qsa_tree_compact_kv_f32(
+                        ts.qsa_slots_dev.as_ptr(),
+                        ts.qsa_idx_k_norm_ptrs_dev.as_ptr() as *const u64,
+                        ts.qsa_idx_k_save_all.as_ptr() as *const f32,
+                        accepted_nodes_ptr,
+                        keep_len_dev_ptr,
+                        keep_len_h_i,
+                        pos0 as i32,
+                        pos_dev_ptr,
+                        n_qsa_active as i32,
+                        max_nodes_i,
+                        g.n_head_kv as i32,
+                        g.head_dim as i32,
+                        g.rope_dim as i32,
+                        g.rope_theta,
+                        g.rms_eps,
+                        st,
+                    )
+                }
+            })?;
+        }
+        let save_base_ptr = ts
+            .gdn_ssm_base
+            .as_mut()
+            .map_or(std::ptr::null_mut(), |b| b.as_mut_ptr() as *mut f32);
+        let gdn_fp16 = super::qwen4_gdn_state_fp16();
+        if n_lin_active > 0 {
+            check(unsafe {
+                if gdn_fp16 {
+                    ffi::barbatos_qwen4_gdn_commit_tree_all_fp16state_f32(
+                        slot.gdn_ssm_ptrs.as_ptr() as *const u64,
+                        save_base_ptr,
+                        ts.gdn_log_all.as_ptr() as *const f32,
+                        accepted_nodes_ptr,
+                        keep_len_dev_ptr,
+                        keep_len_h_i,
+                        n_lin_active as i32,
+                        max_nodes_i,
+                        0,
+                        g.ssm_key_heads as i32,
+                        g.ssm_val_heads as i32,
+                        g.ssm_head_dim as i32,
+                        st,
+                    )
+                } else {
+                    ffi::barbatos_qwen4_gdn_commit_tree_all_f32(
+                        slot.gdn_ssm_ptrs.as_ptr() as *const u64,
+                        save_base_ptr,
+                        ts.gdn_log_all.as_ptr() as *const f32,
+                        accepted_nodes_ptr,
+                        keep_len_dev_ptr,
+                        keep_len_h_i,
+                        n_lin_active as i32,
+                        max_nodes_i,
+                        0,
+                        g.ssm_key_heads as i32,
+                        g.ssm_val_heads as i32,
+                        g.ssm_head_dim as i32,
+                        st,
+                    )
+                }
+            })?;
+            check(unsafe {
+                ffi::barbatos_qwen4_gdn_conv_commit_tree_all_f32(
+                    slot.gdn_conv_ptrs.as_ptr() as *const u64,
+                    ts.gdn_conv_snaps_all.as_ptr() as *const f32,
+                    accepted_nodes_ptr,
+                    keep_len_dev_ptr,
+                    keep_len_h_i,
+                    n_lin_active as i32,
+                    max_nodes_i,
+                    ts.conv_step_elems as i32,
+                    st,
+                )
+            })?;
+        }
+        check(unsafe {
+            ffi::barbatos_qwen4_ple_conv_commit_tree_f32(
+                slot.ple_conv_hist.as_mut_ptr() as *mut f32,
+                ts.ple_conv_snaps.as_ptr() as *const f32,
+                accepted_nodes_ptr,
+                keep_len_dev_ptr,
+                keep_len_h_i,
+                max_nodes_i,
+                (g.hc_count * g.n_embd) as i32,
+                st,
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Execute ONE 100% lossless DDTree + Twig Hybrid Tree Speculative Decoding step (`B=1`, `T <= 24`,
+    /// up to `4` branches, depth `<= 8`), cleanly opt-in via `BARBATOS_QWEN4_TREE_SPEC=1`:
+    /// - Single DFlash2 forward pass + GPU DDTree bilinear beam selector (`barbatos_qdf2_select_tree_f32`).
+    /// - Single CUDA-Graphed target verification pass over all `T` tree nodes (PLE tree row IDs +
+    ///   PLE dilated conv tree + GDN Twig zero-snapshot multi-branch recurrence + QSA ancestor-mask
+    ///   attention + existing dense/HC/MoE/LM-head paths).
+    /// - Greedy (`temperature <= 0`): on-device `barbatos_spec_tree_accept_greedy_i32` + QSA/GDN/PLE
+    ///   compaction & commits ALL folded into ONE CUDA Graph (`slot.tree_verify_graphs`, 1 sync!).
+    /// - Sampled (`temperature > 0`): exact lossless SpecInfer multi-child sequential rejection sampling
+    ///   over visited winning-path target logits + GPU QSA/GDN/PLE compaction & commits!
+    /// - Non-contiguous winning DFlash2 tap commit via `commit_taps_indexed`.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn speculative_step_tree_sampled(
+        &mut self,
+        slot: &mut Qwen4SlotStateGpu,
+        anchor_token: u32,
+        n_drafts: usize,
+        tree_nodes: usize,
+        sampling: Qwen4SamplingParams,
+        overlay: Option<&barbatos_rsi::DynamicOverlayHandle>,
+    ) -> Result<Qwen4SpecStepResult> {
+        let pos0 = slot.pos;
+        let prev_ple_ctx = slot.ple_prev_tokens;
+        let eff_passes = self.effective_passes();
+        let (visits, n_lin_visits, n_qsa_visits) =
+            barbatos_loader::Qwen4ModelGeometry::build_visits(
+                self.weights.geometry.n_layers,
+                self.loop_cfg.loop_start,
+                self.loop_cfg.loop_end,
+                eff_passes,
+                &self.weights.geometry.full_pattern,
+            );
+        if self.tree_spec.is_none() {
+            self.tree_spec = Some(super::scratch::Qwen4TreeSpecBuf::alloc(
+                &self.weights,
+                self.max_passes,
+            )?);
+        }
+
+        // 1. Stage penalties (for both DFlash2 draft and all `tree_nodes` verify rows) + sampling params.
+        let is_sampled = sampling.temperature > 0.0;
+        let has_pen = slot_has_active_penalties(slot, sampling);
+        self.stage_penalties_for_single_slot(slot, sampling, tree_nodes)?;
+        let pen_ptrs = if has_pen {
+            let draft_desc_bytes =
+                n_drafts * std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>();
+            self.scratch.draft_pen_descs_dev.copy_from_host_async(
+                &self.scratch.pen_descs_pinned.as_slice()[..draft_desc_bytes],
+                &self.stream,
+            )?;
+            Some(DraftPenaltyPtrs {
+                descs_dev: self.scratch.draft_pen_descs_dev.as_ptr(),
+                ids_dev: self.scratch.pen_ids_dev.as_ptr() as *const i32,
+                counts_dev: self.scratch.pen_counts_dev.as_ptr() as *const u16,
+            })
+        } else {
+            None
+        };
+        if !is_sampled {
+            let sp_bytes = tree_nodes * std::mem::size_of::<SampleTopKpParamsGpu>();
+            unsafe {
+                let params_p = std::slice::from_raw_parts_mut(
+                    self.scratch.sample_params_pinned.as_mut_ptr() as *mut SampleTopKpParamsGpu,
+                    tree_nodes,
+                );
+                for i in 0..tree_nodes {
+                    params_p[i] = Self::make_sample_param_gpu(
+                        sampling,
+                        ((pos0 + i) as u64) ^ ((i as u64) << 40),
+                        true,
+                    );
+                }
+            }
+            self.scratch.sample_params_dev.copy_from_host_async(
+                &self.scratch.sample_params_pinned.as_slice()[..sp_bytes],
+                &self.stream,
+            )?;
+        }
+
+        // 2. Single DFlash2 forward pass + GPU DDTree bilinear beam selector -> `tree_meta_dev`.
+        let tree_meta_ptr = self
+            .tree_spec
+            .as_mut()
+            .unwrap()
+            .tree_meta_dev
+            .as_mut_ptr() as *mut ffi::BarbatosQwen4TreeMeta;
+        {
+            let df2_slot = slot.spec.dflash2.as_mut().ok_or_else(|| {
+                anyhow::anyhow!("DFlash2 slot state uninitialized during DDTree draft")
+            })?;
+            let df2 = self.dflash2.as_mut().unwrap();
+            df2.draft_tree_async_gpu(
+                df2_slot,
+                anchor_token,
+                pos0,
+                n_drafts,
+                tree_nodes,
+                super::QWEN4_TREE_SPEC_MAX_BRANCHES,
+                &self.weights,
+                pen_ptrs,
+                tree_meta_ptr,
+                &self.stream,
+            )?;
+        }
+
+        // 3. Stage dynamic `d_pos`, `prev_ple_ctx_dev`, and per-visit QSA compaction tables.
+        unsafe {
+            *(self.scratch.d_pos_pinned.as_mut_ptr() as *mut i32) = pos0 as i32;
+        }
+        self.scratch.d_pos.copy_from_host_async(
+            &self.scratch.d_pos_pinned.as_slice()[..4],
+            &self.stream,
+        )?;
+        {
+            let ts = self.tree_spec.as_mut().unwrap();
+            let n_qsa_active = n_qsa_visits.min(ts.n_qsa_alloc);
+            unsafe {
+                let ctx_p = std::slice::from_raw_parts_mut(
+                    ts.prev_ple_ctx_pinned.as_mut_ptr() as *mut i32,
+                    2,
+                );
+                ctx_p[0] = prev_ple_ctx[0] as i32;
+                ctx_p[1] = prev_ple_ctx[1] as i32;
+                let qsa_p = std::slice::from_raw_parts_mut(
+                    ts.qsa_slots_pinned.as_mut_ptr() as *mut QsaBatchSlotGpu,
+                    n_qsa_active,
+                );
+                let norm_p = std::slice::from_raw_parts_mut(
+                    ts.qsa_idx_k_norm_ptrs_pinned.as_mut_ptr() as *mut u64,
+                    n_qsa_active,
+                );
+                for v in &visits {
+                    if let Some(f_idx) = v.full_visit_idx {
+                        if f_idx < n_qsa_active {
+                            qsa_p[f_idx] = QsaBatchSlotGpu {
+                                k_cache: slot.qsa_k[f_idx].as_ptr() as u64,
+                                v_cache: slot.qsa_v[f_idx].as_ptr() as u64,
+                                idx_k_raw_cache: slot.qsa_idx_k_raw[f_idx].as_ptr() as u64,
+                                idx_k_blk_cache: slot.qsa_idx_k_blk[f_idx].as_ptr() as u64,
+                                max_ctx: slot.max_ctx as i32,
+                                pad: 0,
+                                k_scl: slot
+                                    .qsa_k_scl
+                                    .get(f_idx)
+                                    .map(|b| b.as_ptr() as u64)
+                                    .unwrap_or(0),
+                                v_scl: slot
+                                    .qsa_v_scl
+                                    .get(f_idx)
+                                    .map(|b| b.as_ptr() as u64)
+                                    .unwrap_or(0),
+                            };
+                            let norm_ptr = match &self.weights.layers[v.layer].mixer {
+                                Qwen4MixerWeights::Qsa(qsa) => qsa.idx_k_norm.as_ptr() as u64,
+                                Qwen4MixerWeights::Gdn(_) => 0,
+                            };
+                            norm_p[f_idx] = norm_ptr;
+                        }
+                    }
+                }
+            }
+            ts.prev_ple_ctx_dev.copy_from_host_async(
+                &ts.prev_ple_ctx_pinned.as_slice()[..8],
+                &self.stream,
+            )?;
+            if n_qsa_active > 0 {
+                let qsa_bytes = n_qsa_active * std::mem::size_of::<QsaBatchSlotGpu>();
+                let norm_bytes = n_qsa_active * 8;
+                ts.qsa_slots_dev.copy_from_host_async(
+                    &ts.qsa_slots_pinned.as_slice()[..qsa_bytes],
+                    &self.stream,
+                )?;
+                ts.qsa_idx_k_norm_ptrs_dev.copy_from_host_async(
+                    &ts.qsa_idx_k_norm_ptrs_pinned.as_slice()[..norm_bytes],
+                    &self.stream,
+                )?;
+            }
+        }
+
+        let ple_idx = self.ple_layer_idx()?;
+        let ple_const_opt: Option<ffi::BarbatosQwen4PleHashConst> = ple_idx
+            .and_then(|idx| self.weights.layers[idx].ple.as_ref())
+            .map(|ple_w| {
+                let mut vs = [0i64; 16];
+                let mut offs = [0i64; 16];
+                for h in 0..16 {
+                    vs[h] = ple_w.vocab_sizes[h];
+                    offs[h] = ple_w.offsets[h];
+                }
+                ffi::BarbatosQwen4PleHashConst {
+                    multipliers: ple_w.multipliers,
+                    vocab_sizes: vs,
+                    offsets: offs,
+                }
+            });
+
+        let cur_fp = self.loop_fingerprint();
+        *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
+        slot.last_loop_fp = cur_fp;
+        slot.ensure_kv_writable_range(pos0, pos0 + tree_nodes, &self.stream)?;
+        self.last_spec_slot_uid = None;
+        self.last_spec_verify_rows = 0;
+        self.last_spec_was_batch = false;
+
+        let dummy_tokens = [0u32; super::QWEN4_TREE_SPEC_MAX_NODES];
+        let spec_opts = ForwardSpecOpts {
+            skip_verify_sample_topkp: is_sampled,
+            overlap_tap_commit: None,
+        };
+        let use_verify_graph =
+            barbatos_cuda_sys::backend_caps().supports_graphs && qwen4_graphs_enabled();
+        let tree_mode = u8::from(is_sampled);
+        let gkey = (
+            self.graph_config_key_with_overlay(true, overlay),
+            slot.slot_uid,
+            tree_nodes,
+            tree_mode,
+        );
+        let shape = GraphShape::new(GraphBank::SlotVerify, 1, tree_nodes, true);
+
+        let launch_tree_verify_body = |exec: &mut Self, slot: &mut Qwen4SlotStateGpu| -> Result<()> {
+            let (ple_out_ptr, ple_const_ptr) = if let Some(ref pc) = ple_const_opt {
+                (
+                    exec.scratch.ple_row_ids.as_mut_ptr() as *mut u64,
+                    pc as *const ffi::BarbatosQwen4PleHashConst,
+                )
+            } else {
+                (std::ptr::null_mut(), std::ptr::null())
+            };
+            {
+                let ts = exec.tree_spec.as_ref().unwrap();
+                check(unsafe {
+                    ffi::barbatos_qwen4_ple_tree_row_ids_u64(
+                        ts.tree_meta_dev.as_ptr() as *const ffi::BarbatosQwen4TreeMeta,
+                        ts.prev_ple_ctx_dev.as_ptr() as *const i32,
+                        0,
+                        0,
+                        slot.eos_token_id as i32,
+                        ple_const_ptr,
+                        tree_nodes as i32,
+                        exec.weights.geometry.n_vocab as i32,
+                        exec.scratch.tok_ids.as_mut_ptr() as *mut i32,
+                        ple_out_ptr,
+                        exec.stream.raw(),
+                    )
+                })?;
+            }
+            exec.forward_chunk_inner_with_spec_opts(
+                Qwen4SlotTarget::SingleTree { slot, tree_nodes },
+                &dummy_tokens[..tree_nodes],
+                false,
+                true,
+                true,
+                None,
+                true,
+                true,
+                overlay,
+                None,
+                spec_opts,
+            )?;
+            if !is_sampled {
+                {
+                    let ts = exec.tree_spec.as_mut().unwrap();
+                    check(unsafe {
+                        ffi::barbatos_spec_tree_accept_greedy_i32(
+                            ts.tree_meta_dev.as_ptr() as *const ffi::BarbatosQwen4TreeMeta,
+                            ts.verify_argmax.as_ptr() as *const i32,
+                            ts.accepted_nodes_dev.as_mut_ptr() as *mut i32,
+                            ts.accepted_tokens_dev.as_mut_ptr() as *mut i32,
+                            ts.keep_len_dev.as_mut_ptr() as *mut i32,
+                            exec.stream.raw(),
+                        )
+                    })?;
+                }
+                exec.launch_single_tree_commit_tail(
+                    slot,
+                    n_lin_visits,
+                    n_qsa_visits,
+                    true,
+                    0,
+                    pos0,
+                )?;
+            }
+            Ok(())
+        };
+
+        // 4. Launch tree verify (+ folded greedy accept & commits) via CUDA Graph or eager fallback.
+        let mut ran_via_graph = false;
+        if use_verify_graph {
+            if let Some(graph) = slot.tree_verify_graphs.get(&gkey) {
+                graph.launch(&self.stream)?;
+                self.graph_probe.hit(shape);
+                slot.graph_replays += 1;
+                ran_via_graph = true;
+            } else {
+                self.graph_probe.miss(shape);
+                let min_free = graph_capture_min_free_bytes();
+                let mut can_capture = has_free_vram_bytes(min_free);
+                if !can_capture {
+                    let _ = self.evict_executor_graphs_for_vram() + slot.clear_cached_graphs();
+                    can_capture = has_free_vram_bytes(min_free);
+                }
+                if can_capture {
+                    let mut measurement = self.graph_probe.start();
+                    self.stream.sync()?;
+                    measurement.synced();
+                    CudaGraphExec::begin_capture(&self.stream)?;
+                    let cap_res = launch_tree_verify_body(self, slot);
+                    measurement.recorded();
+                    let graph = CudaGraphExec::end_capture(&self.stream);
+                    measurement.instantiated();
+                    cap_res?;
+                    match graph {
+                        Ok(graph) => {
+                            let before_insert = slot.tree_verify_graphs.len().saturating_add(1);
+                            evict_one_prefer_pred(
+                                &mut slot.tree_verify_graphs,
+                                QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE,
+                                |_| true,
+                            );
+                            graph.launch(&self.stream)?;
+                            slot.tree_verify_graphs.insert(gkey, graph);
+                            self.graph_probe.filled(
+                                shape,
+                                measurement,
+                                before_insert.saturating_sub(slot.tree_verify_graphs.len()),
+                            );
+                            slot.graph_captures += 1;
+                            ran_via_graph = true;
+                        }
+                        Err(e) => {
+                            let evicted =
+                                self.evict_executor_graphs_for_vram() + slot.clear_cached_graphs();
+                            tracing::warn!(
+                                slot_uid = slot.slot_uid,
+                                tree_nodes,
+                                evicted,
+                                error = %e,
+                                "tree speculative verify CUDA graph instantiate failed; falling back to eager"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !ran_via_graph {
+            launch_tree_verify_body(self, slot)?;
+        }
+
+        // 5. Read back acceptance result (Greedy: 1 sync total; Sampled: SpecInfer multi-child rejection + GPU commit).
+        let meta_bytes = std::mem::size_of::<ffi::BarbatosQwen4TreeMeta>();
+        let (tree_meta, accepted_nodes, accepted_tokens): (
+            ffi::BarbatosQwen4TreeMeta,
+            Vec<usize>,
+            Vec<u32>,
+        ) = if !is_sampled {
+            {
+                let ts = self.tree_spec.as_mut().unwrap();
+                ts.keep_len_dev.copy_to_host_async(
+                    &mut ts.keep_len_pinned.as_mut_slice()[..4],
+                    &self.stream,
+                )?;
+                ts.accepted_nodes_dev.copy_to_host_async(
+                    &mut ts.accepted_nodes_pinned.as_mut_slice()[..8 * 4],
+                    &self.stream,
+                )?;
+                ts.accepted_tokens_dev.copy_to_host_async(
+                    &mut ts.accepted_tokens_pinned.as_mut_slice()[..8 * 4],
+                    &self.stream,
+                )?;
+                ts.tree_meta_dev.copy_to_host_async(
+                    &mut ts.tree_meta_pinned.as_mut_slice()[..meta_bytes],
+                    &self.stream,
+                )?;
+            }
+            self.stream.sync()?;
+            let ts = self.tree_spec.as_ref().unwrap();
+            let tree_meta =
+                unsafe { *(ts.tree_meta_pinned.as_ptr() as *const ffi::BarbatosQwen4TreeMeta) };
+            let keep_len = unsafe { *(ts.keep_len_pinned.as_ptr() as *const i32) }
+                .clamp(1, ffi::BARBATOS_QWEN4_TREE_MAX_DEPTH as i32)
+                as usize;
+            let nodes_i32 = unsafe {
+                std::slice::from_raw_parts(
+                    ts.accepted_nodes_pinned.as_ptr() as *const i32,
+                    keep_len,
+                )
+            };
+            let toks_i32 = unsafe {
+                std::slice::from_raw_parts(
+                    ts.accepted_tokens_pinned.as_ptr() as *const i32,
+                    keep_len,
+                )
+            };
+            let nodes = nodes_i32
+                .iter()
+                .map(|&u| u.clamp(0, (tree_nodes - 1) as i32) as usize)
+                .collect();
+            let toks = toks_i32.iter().map(|&t| t.max(0) as u32).collect();
+            (tree_meta, nodes, toks)
+        } else {
+            {
+                let ts = self.tree_spec.as_mut().unwrap();
+                ts.tree_meta_dev.copy_to_host_async(
+                    &mut ts.tree_meta_pinned.as_mut_slice()[..meta_bytes],
+                    &self.stream,
+                )?;
+            }
+            self.stream.sync()?;
+            let tree_meta = {
+                let ts = self.tree_spec.as_ref().unwrap();
+                unsafe { *(ts.tree_meta_pinned.as_ptr() as *const ffi::BarbatosQwen4TreeMeta) }
+            };
+            let n_vocab = self.weights.geometry.n_vocab;
+            let verify_logits_base = self.tree_spec.as_ref().unwrap().verify_logits.as_ptr()
+                as *const f32;
+            let seed = ((pos0 as u64) ^ (slot.slot_uid.wrapping_mul(0x9e37_79b9_7f4a_7c15)))
+                ^ 0x5452_4545_5350_4543u64;
+            let stream_raw = self.stream.raw();
+            let stream_ref = &self.stream;
+            let verified = spec_tree_verify_sampled(
+                &tree_meta,
+                |u| {
+                    let mut row = vec![0.0f32; n_vocab];
+                    unsafe {
+                        let src = verify_logits_base.add(u * n_vocab) as *const std::ffi::c_void;
+                        check(ffi::barbatos_cuda_memcpy_d2h_async(
+                            row.as_mut_ptr() as *mut std::ffi::c_void,
+                            src,
+                            n_vocab * 4,
+                            stream_raw,
+                        ))?;
+                    }
+                    stream_ref.sync()?;
+                    Ok(row)
+                },
+                sampling,
+                None,
+                seed,
+            )?;
+            let keep_len = verified.accepted_nodes.len();
+            {
+                let ts = self.tree_spec.as_mut().unwrap();
+                unsafe {
+                    let nodes_p = std::slice::from_raw_parts_mut(
+                        ts.accepted_nodes_pinned.as_mut_ptr() as *mut i32,
+                        keep_len,
+                    );
+                    for (r, &u) in verified.accepted_nodes.iter().enumerate() {
+                        nodes_p[r] = u as i32;
+                    }
+                    *(ts.keep_len_pinned.as_mut_ptr() as *mut i32) = keep_len as i32;
+                }
+                ts.accepted_nodes_dev.copy_from_host_async(
+                    &ts.accepted_nodes_pinned.as_slice()[..keep_len * 4],
+                    &self.stream,
+                )?;
+                ts.keep_len_dev.copy_from_host_async(
+                    &ts.keep_len_pinned.as_slice()[..4],
+                    &self.stream,
+                )?;
+            }
+            self.launch_single_tree_commit_tail(
+                slot,
+                n_lin_visits,
+                n_qsa_visits,
+                false,
+                keep_len,
+                pos0,
+            )?;
+            (tree_meta, verified.accepted_nodes, verified.accepted_tokens)
+        };
+
+        // 6. Finalize slot position, PLE history, and non-contiguous DFlash2 tap commit!
+        let keep_len = accepted_nodes.len();
+        let verified_block: Vec<u32> = accepted_nodes
+            .iter()
+            .map(|&u| tree_meta.tok_ids[u].max(0) as u32)
+            .collect();
+        slot.pos = pos0 + keep_len;
+        slot.ple_prev_tokens = if keep_len >= 2 {
+            [verified_block[keep_len - 2], verified_block[keep_len - 1]]
+        } else {
+            [prev_ple_ctx[1], verified_block[0]]
+        };
+        if let (Some(ref mut df2), Some(ref mut df2_slot)) =
+            (self.dflash2.as_mut(), slot.spec.dflash2.as_mut())
+        {
+            df2.commit_taps_indexed(df2_slot, &accepted_nodes, pos0, &self.stream)?;
+            df2.record_accept(1, keep_len as u64);
+        }
+
+        Ok(Qwen4SpecStepResult {
+            tokens: accepted_tokens,
+            pos0,
+            prev_ple_ctx,
+            verified_block,
+            n_committed: keep_len,
+        })
+    }
+
     fn commit_verify_step(
         &mut self,
         slot: &mut Qwen4SlotStateGpu,
@@ -715,6 +1375,42 @@ impl Qwen4Executor {
                     .query_and_sync_b1(history, anchor_token, n_drafts)
             })
             .flatten();
+
+        // Opt-in DDTree + Twig Hybrid Tree Speculative Decoding (`BARBATOS_QWEN4_TREE_SPEC=1`, default OFF).
+        // Leaves linear B=1 path 100% untouched when disabled.
+        #[cfg(target_os = "linux")]
+        if super::qwen4_tree_spec_enabled()
+            && lkp_hit.is_none()
+            && n_drafts >= 2
+            && self.spec_method == SpecMethod::Dflash2
+            && self.weights.ple_table_gpu.is_some()
+            && self.weights.token_embd.is_some()
+            && self
+                .dflash2
+                .as_ref()
+                .map(|d| d.can_async_gpu_draft())
+                .unwrap_or(false)
+            && crate::qwen4_dflash2::draft_fits_one_launch(
+                1,
+                n_drafts,
+                super::qwen4_batch_spec_max_b(),
+            )
+        {
+            let tree_nodes = super::qwen4_tree_spec_nodes();
+            if pos0
+                .checked_add(tree_nodes)
+                .map_or(false, |end| end <= eff_max_ctx)
+            {
+                return self.speculative_step_tree_sampled(
+                    slot,
+                    anchor_token,
+                    n_drafts,
+                    tree_nodes,
+                    sampling,
+                    overlay,
+                );
+            }
+        }
 
         let can_zero_sync = cfg!(target_os = "linux")
             && lkp_hit.is_none()
@@ -3674,6 +4370,181 @@ fn common_width_trimmed_drafts(
     max_keep.clamp(1, requested)
 }
 
+/// Verified winning walk through a DDTree speculative token tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct SpecTreeVerifyResult {
+    /// Accepted tree node indices starting from root `0` (`accepted_nodes.len() == keep_len`).
+    pub accepted_nodes: Vec<usize>,
+    /// Emitted output tokens (`accepted_tokens.len() == keep_len`), ending with the bonus/residual token.
+    pub accepted_tokens: Vec<u32>,
+}
+
+/// Exact lossless SpecInfer multi-child sequential rejection sampling over a `BarbatosQwen4TreeMeta`
+/// tree (`T <= 24`, depth `<= 8`), lazily fetching target logits ONLY for visited nodes along the
+/// winning walk (`<= 8` nodes).
+///
+/// - When `sampling.temperature <= 0.0`, performs exact greedy argmax matching identical to
+///   `barbatos_spec_tree_accept_greedy_i32`.
+/// - When `sampling.temperature > 0.0`, at each node `u`:
+///   1. Computes exact penalized target distribution `p_res = p_target(logits[u])`.
+///   2. Iterates children `c_1 .. c_m` of `u`:
+///      - Uses per-child draft distribution `q_j` from `child_dists[c_j]` when provided (e.g.,
+///        stochastic SWOR / i.i.d. draft sampling), OR `DraftTokenDist::one_hot(tok[c_j])` for
+///        deterministic DDTree beam children.
+///      - Accepts child `c_j` with probability `min(1, p_res(tok[c_j]) / q_j(tok[c_j]))`.
+///        If accepted, emits `tok[c_j]` and advances `u = c_j`.
+///      - Otherwise updates `p_res(x) = max(0, p_res(x) - q_j(x))` and renormalizes before `c_{j+1}`.
+///   3. If all children reject (or `u` is a leaf), draws the final bonus/residual token from `p_res`.
+///
+/// By induction on child index `j`, `Pr[output_step = x] == p_target(x)` holds identically for
+/// every token `x` in the vocabulary for BOTH stochastic and deterministic multi-child trees!
+#[allow(dead_code)]
+pub(crate) fn spec_tree_verify_sampled<F>(
+    tree: &ffi::BarbatosQwen4TreeMeta,
+    mut fetch_node_logits: F,
+    sampling: Qwen4SamplingParams,
+    child_dists: Option<&[Option<DraftTokenDist>]>,
+    base_seed: u64,
+) -> Result<SpecTreeVerifyResult>
+where
+    F: FnMut(usize) -> Result<Vec<f32>>,
+{
+    let n_nodes = (tree.n_nodes as usize).min(ffi::BARBATOS_QWEN4_TREE_MAX_NODES);
+    if n_nodes == 0 {
+        bail!("spec_tree_verify_sampled called with empty tree (n_nodes=0)");
+    }
+
+    let mut accepted_nodes = Vec::with_capacity(ffi::BARBATOS_QWEN4_TREE_MAX_DEPTH);
+    let mut accepted_tokens = Vec::with_capacity(ffi::BARBATOS_QWEN4_TREE_MAX_DEPTH);
+    accepted_nodes.push(0usize);
+
+    let mut u = 0usize;
+    let mut step = 0usize;
+    while step < ffi::BARBATOS_QWEN4_TREE_MAX_DEPTH {
+        let logits = fetch_node_logits(u)?;
+        if logits.is_empty() {
+            bail!("spec_tree_verify_sampled received empty logits for node {u}");
+        }
+
+        let off = (tree.child_offset[u].max(0) as usize).min(ffi::BARBATOS_QWEN4_TREE_MAX_NODES);
+        let cnt = (tree.child_count[u].max(0) as usize)
+            .min(ffi::BARBATOS_QWEN4_TREE_MAX_NODES.saturating_sub(off));
+
+        if sampling.temperature <= 0.0 {
+            let mut best_v = f32::NEG_INFINITY;
+            let mut best_i = 0usize;
+            for (i, &v) in logits.iter().enumerate() {
+                if v > best_v || (v == best_v && i < best_i) {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            let argmax_tok = best_i as u32;
+            let mut matched_child: Option<usize> = None;
+            for j in 0..cnt {
+                let c = tree.children[off + j];
+                if c > 0 && (c as usize) < n_nodes && tree.tok_ids[c as usize] == argmax_tok as i32
+                {
+                    matched_child = Some(c as usize);
+                    break;
+                }
+            }
+            accepted_tokens.push(argmax_tok);
+            if let Some(c) = matched_child {
+                if accepted_nodes.len() < ffi::BARBATOS_QWEN4_TREE_MAX_DEPTH {
+                    accepted_nodes.push(c);
+                    u = c;
+                    step += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        let p_target = target_distribution_from_logits(&logits, sampling);
+        let mut p_res = p_target.clone();
+        let mut accepted_child: Option<(usize, u32)> = None;
+
+        for j in 0..cnt {
+            let c_raw = tree.children[off + j];
+            if c_raw <= 0 || (c_raw as usize) >= n_nodes {
+                continue;
+            }
+            let c = c_raw as usize;
+            let tok_c = tree.tok_ids[c].max(0) as u32;
+            let q_dist = child_dists
+                .and_then(|arr| arr.get(c))
+                .and_then(|opt| *opt)
+                .unwrap_or_else(|| DraftTokenDist::one_hot(tok_c));
+            let q_c = q_dist.prob_of(tok_c);
+            if q_c <= 0.0 {
+                continue;
+            }
+            let p_c = p_res
+                .iter()
+                .find(|&&(id, _)| id == tok_c)
+                .map(|&(_, p)| p)
+                .unwrap_or(0.0);
+            let accept_prob = (p_c / q_c).min(1.0);
+            let child_seed = base_seed
+                ^ ((step as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                ^ ((j as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+                ^ ((c as u64).wrapping_mul(0x94d0_49bb_1331_11eb));
+            let r = u01_from_u64(child_seed);
+            if r < accept_prob {
+                accepted_child = Some((c, tok_c));
+                break;
+            }
+            // Reject child c: update exact normalized residual p_res = norm(max(0, p_res - q_dist)).
+            let mut z_rem = 0.0f64;
+            let mut next_res: Vec<(u32, f64)> = Vec::with_capacity(p_res.len());
+            for &(id, p_x) in &p_res {
+                let rem = (p_x - q_dist.prob_of(id)).max(0.0);
+                if rem > 0.0 {
+                    next_res.push((id, rem));
+                    z_rem += rem;
+                }
+            }
+            if z_rem > 1e-15 {
+                let inv_z = 1.0 / z_rem;
+                for (_, w) in &mut next_res {
+                    *w *= inv_z;
+                }
+                p_res = next_res;
+            }
+        }
+
+        if let Some((c, tok_c)) = accepted_child {
+            accepted_tokens.push(tok_c);
+            if accepted_nodes.len() < ffi::BARBATOS_QWEN4_TREE_MAX_DEPTH {
+                accepted_nodes.push(c);
+                u = c;
+                step += 1;
+                continue;
+            }
+            break;
+        }
+
+        let bonus_seed = base_seed
+            ^ ((step as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95))
+            ^ ((u as u64 + 17).wrapping_mul(0x2545_f491_4f6c_dd1d));
+        let bonus_dist = if p_res.is_empty() {
+            &p_target
+        } else {
+            &p_res
+        };
+        let bonus_tok = sample_discrete(bonus_dist, bonus_seed);
+        accepted_tokens.push(bonus_tok);
+        break;
+    }
+
+    Ok(SpecTreeVerifyResult {
+        accepted_nodes,
+        accepted_tokens,
+    })
+}
+
 #[cfg(test)]
 mod bm_draft_tests {
     use super::{
@@ -3849,5 +4720,286 @@ mod bm_draft_tests {
         let (ids5, _) =
             super::pad_batch_lookup_drafts(vec![1, 2, 3, 4, 5, 6, 7], 5, eos).unwrap();
         assert_eq!(ids5, vec![1, 2, 3, 4, 5]);
+    }
+
+    fn build_test_tree_10nodes() -> barbatos_cuda_sys::ffi::BarbatosQwen4TreeMeta {
+        // 10-node, 3-branch tree (root 0 -> children {1, 2, 3}; 1 -> {4, 5}; 2 -> {6}; 4 -> {7}; 6 -> {8, 9})
+        // Tokens at root=0: 0; children of 0 have tokens 1, 2, 3; children of 1 have tokens 4, 5; etc.
+        let mut t = barbatos_cuda_sys::ffi::BarbatosQwen4TreeMeta::default();
+        t.n_nodes = 10;
+        t.n_branches = 4;
+        let parents: [i8; 10] = [-1, 0, 0, 0, 1, 1, 2, 4, 6, 6];
+        let toks: [i32; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        for u in 0..10 {
+            t.parent[u] = parents[u];
+            t.tok_ids[u] = toks[u];
+        }
+        // Build CSR children lists matching qdf2_select_tree_kernel.
+        let mut cursor = 0usize;
+        for u in 0..10 {
+            t.child_offset[u] = cursor as i8;
+            let mut cnt = 0i8;
+            for c in 1..10 {
+                if parents[c] == u as i8 {
+                    t.children[cursor] = c as i8;
+                    cursor += 1;
+                    cnt += 1;
+                }
+            }
+            t.child_count[u] = cnt;
+        }
+        t
+    }
+
+    #[test]
+    fn tree_spec_greedy_verify_matches_all_branches_and_bonus_tokens() {
+        let tree = build_test_tree_10nodes();
+        let greedy = super::Qwen4SamplingParams::greedy();
+
+        // Walk 0 -> 1 -> 4 -> 7 -> bonus 11
+        let mut logits = vec![vec![0.0f32; 16]; 10];
+        logits[0][1] = 5.0;
+        logits[1][4] = 5.0;
+        logits[4][7] = 5.0;
+        logits[7][11] = 5.0;
+        let mut visited = Vec::new();
+        let res = super::spec_tree_verify_sampled(
+            &tree,
+            |u| {
+                visited.push(u);
+                Ok(logits[u].clone())
+            },
+            greedy,
+            None,
+            1,
+        )
+        .unwrap();
+        assert_eq!(res.accepted_nodes, vec![0, 1, 4, 7]);
+        assert_eq!(res.accepted_tokens, vec![1, 4, 7, 11]);
+        assert_eq!(visited, vec![0, 1, 4, 7]);
+
+        // Walk 0 -> 2 -> 6 -> 9 -> bonus 13
+        let mut logits2 = vec![vec![0.0f32; 16]; 10];
+        logits2[0][2] = 9.0;
+        logits2[2][6] = 9.0;
+        logits2[6][9] = 9.0;
+        logits2[9][13] = 9.0;
+        let res2 = super::spec_tree_verify_sampled(
+            &tree,
+            |u| Ok(logits2[u].clone()),
+            greedy,
+            None,
+            1,
+        )
+        .unwrap();
+        assert_eq!(res2.accepted_nodes, vec![0, 2, 6, 9]);
+        assert_eq!(res2.accepted_tokens, vec![2, 6, 9, 13]);
+
+        // Immediate mismatch at root 0 -> bonus 15
+        let mut logits3 = vec![vec![0.0f32; 16]; 10];
+        logits3[0][15] = 4.0;
+        let res3 = super::spec_tree_verify_sampled(
+            &tree,
+            |u| Ok(logits3[u].clone()),
+            greedy,
+            None,
+            1,
+        )
+        .unwrap();
+        assert_eq!(res3.accepted_nodes, vec![0]);
+        assert_eq!(res3.accepted_tokens, vec![15]);
+    }
+
+    #[test]
+    fn tree_spec_specinfer_multi_child_swor_exact_distribution_and_chi_square() {
+        // Monte Carlo lossless target distribution proof for SpecInfer multi-child sequential
+        // rejection sampling with stochastic sampling-without-replacement (SWOR) children!
+        const VOCAB: usize = 8;
+        const N_TRIALS: usize = 120_000;
+        let target_logits_root = vec![1.6f32, 1.3, 0.9, 0.4, -0.1, -0.5, -0.9, -1.3];
+        let target_logits_child = vec![0.3f32, 1.8, 0.7, 1.1, -0.2, 0.5, -0.8, -1.0];
+        let draft_base = [0.26f64, 0.22, 0.18, 0.12, 0.08, 0.06, 0.05, 0.03];
+        let sampling = super::Qwen4SamplingParams {
+            temperature: 0.9,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            ..super::Qwen4SamplingParams::greedy()
+        };
+        let p_root = super::target_distribution_from_logits(&target_logits_root, sampling);
+        let p_child = super::target_distribution_from_logits(&target_logits_child, sampling);
+
+        let mut counts_pos0 = [0usize; VOCAB];
+        let mut counts_pos1_when_tok1 = [0usize; VOCAB];
+        let mut total_pos1_when_tok1 = 0usize;
+        let mut total_accepted_depth1 = 0usize;
+
+        for trial in 0..N_TRIALS {
+            // Draw 3 SWOR children at depth 1 from draft_base (recording exact q_j for each child!).
+            let mut rem = draft_base;
+            let mut tree = barbatos_cuda_sys::ffi::BarbatosQwen4TreeMeta::default();
+            tree.n_nodes = 4;
+            tree.n_branches = 3;
+            tree.child_offset[0] = 0;
+            tree.child_count[0] = 3;
+            let mut child_dists: [Option<super::DraftTokenDist>; 4] = [None; 4];
+
+            for j in 0..3 {
+                let z: f64 = rem.iter().sum();
+                let mut q = super::DraftTokenDist::default();
+                for x in 0..VOCAB {
+                    q.ids[x] = x as i32;
+                    q.probs[x] = (rem[x] / z) as f32;
+                }
+                let u = super::u01_from_u64(
+                    (trial as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ((j as u64 + 1) << 20),
+                );
+                let mut acc = 0.0f64;
+                let mut chosen = VOCAB - 1;
+                for x in 0..VOCAB {
+                    acc += q.probs[x] as f64;
+                    if u < acc {
+                        chosen = x;
+                        break;
+                    }
+                }
+                rem[chosen] = 0.0;
+                let node_id = j + 1;
+                tree.parent[node_id] = 0;
+                tree.tok_ids[node_id] = chosen as i32;
+                tree.children[j] = node_id as i8;
+                child_dists[node_id] = Some(q);
+            }
+
+            let res = super::spec_tree_verify_sampled(
+                &tree,
+                |u| {
+                    if u == 0 {
+                        Ok(target_logits_root.clone())
+                    } else {
+                        Ok(target_logits_child.clone())
+                    }
+                },
+                sampling,
+                Some(&child_dists),
+                (trial as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ 0x1234_5678,
+            )
+            .unwrap();
+
+            let tok0 = res.accepted_tokens[0] as usize;
+            counts_pos0[tok0] += 1;
+            if res.accepted_nodes.len() >= 2 {
+                total_accepted_depth1 += 1;
+                if tok0 == 1 {
+                    let tok1 = res.accepted_tokens[1] as usize;
+                    counts_pos1_when_tok1[tok1] += 1;
+                    total_pos1_when_tok1 += 1;
+                }
+            }
+        }
+
+        // Check TV distance and Pearson chi-square at depth 0 (df = 7, crit p=0.001 is 24.32).
+        let mut tv0 = 0.0f64;
+        let mut chi2_0 = 0.0f64;
+        for &(id, p) in &p_root {
+            let obs = counts_pos0[id as usize] as f64;
+            let exp = p * (N_TRIALS as f64);
+            tv0 += 0.5 * ((obs / (N_TRIALS as f64)) - p).abs();
+            chi2_0 += (obs - exp).powi(2) / exp;
+        }
+        assert!(
+            tv0 < 0.008 && chi2_0 < 24.32,
+            "SpecInfer SWOR depth-0 distribution mismatch: TV={tv0:.6}, chi2={chi2_0:.3}"
+        );
+
+        // Also check depth-1 bonus token distribution matches target_logits_child!
+        assert!(total_accepted_depth1 > N_TRIALS * 80 / 100);
+        assert!(total_pos1_when_tok1 > 10_000);
+        let mut tv1 = 0.0f64;
+        let mut chi2_1 = 0.0f64;
+        for &(id, p) in &p_child {
+            let obs = counts_pos1_when_tok1[id as usize] as f64;
+            let exp = p * (total_pos1_when_tok1 as f64);
+            tv1 += 0.5 * ((obs / (total_pos1_when_tok1 as f64)) - p).abs();
+            chi2_1 += (obs - exp).powi(2) / exp;
+        }
+        assert!(
+            tv1 < 0.015 && chi2_1 < 24.32,
+            "SpecInfer SWOR depth-1 bonus mismatch: TV={tv1:.6}, chi2={chi2_1:.3}"
+        );
+    }
+
+    #[test]
+    fn tree_spec_specinfer_deterministic_beam_exact_distribution_and_higher_accept() {
+        // Monte Carlo lossless target distribution proof for deterministic DDTree beam (`child_dists = None`
+        // -> exact `one_hot` multi-child SpecInfer rejection), verifying BOTH:
+        // 1. Exact target distribution recovery (TV < 0.008, chi2 < 24.32)
+        // 2. Strictly higher acceptance probability than 1-child linear (`sum_{c} p(c)` vs `p(c_0)`).
+        const VOCAB: usize = 8;
+        const N_TRIALS: usize = 120_000;
+        let target_logits = vec![1.2f32, 1.1, 0.95, 0.5, 0.1, -0.3, -0.7, -1.1];
+        let sampling = super::Qwen4SamplingParams {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            ..super::Qwen4SamplingParams::greedy()
+        };
+        let p_target = super::target_distribution_from_logits(&target_logits, sampling);
+
+        // 3-child deterministic beam at root proposing tokens {0, 1, 2}
+        let mut tree = barbatos_cuda_sys::ffi::BarbatosQwen4TreeMeta::default();
+        tree.n_nodes = 4;
+        tree.n_branches = 3;
+        tree.child_offset[0] = 0;
+        tree.child_count[0] = 3;
+        for j in 0..3 {
+            let c = j + 1;
+            tree.parent[c] = 0;
+            tree.tok_ids[c] = j as i32;
+            tree.children[j] = c as i8;
+        }
+
+        let mut counts = [0usize; VOCAB];
+        let mut accepted = 0usize;
+        for trial in 0..N_TRIALS {
+            let res = super::spec_tree_verify_sampled(
+                &tree,
+                |_| Ok(target_logits.clone()),
+                sampling,
+                None,
+                (trial as u64).wrapping_mul(0x94d0_49bb_1331_11eb) ^ 0xdead_beef,
+            )
+            .unwrap();
+            counts[res.accepted_tokens[0] as usize] += 1;
+            if res.accepted_nodes.len() >= 2 {
+                accepted += 1;
+            }
+        }
+
+        let mut tv = 0.0f64;
+        let mut chi2 = 0.0f64;
+        for &(id, p) in &p_target {
+            let obs = counts[id as usize] as f64;
+            let exp = p * (N_TRIALS as f64);
+            tv += 0.5 * ((obs / (N_TRIALS as f64)) - p).abs();
+            chi2 += (obs - exp).powi(2) / exp;
+        }
+        assert!(
+            tv < 0.008 && chi2 < 24.32,
+            "Deterministic beam SpecInfer distribution mismatch: TV={tv:.6}, chi2={chi2:.3}"
+        );
+
+        let p0 = p_target.iter().find(|&&(id, _)| id == 0).unwrap().1;
+        let p012: f64 = p_target
+            .iter()
+            .filter(|&&(id, _)| id <= 2)
+            .map(|&(_, p)| p)
+            .sum();
+        let emp_accept = (accepted as f64) / (N_TRIALS as f64);
+        assert!(
+            (emp_accept - p012).abs() < 0.008 && emp_accept > p0 + 0.25,
+            "Deterministic beam accept rate {emp_accept:.4} expected ~{p012:.4} (linear {p0:.4})"
+        );
     }
 }
