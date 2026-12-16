@@ -1516,7 +1516,7 @@ fn test_invalid_shapes_and_null_ptrs_fail_closed() {
         CUDA_ERROR_INVALID_VALUE
     );
 
-    // 2) prep_all_dpos_multi: rows=0 ok; rows>64, head_dim!=256, null k_scl -> error
+    // 2) prep_all_dpos_multi: rows=0 ok; rows>128, head_dim!=256, null k_scl -> error
     assert_eq!(
         unsafe {
             ffi::barbatos_qwen4_qsa_prep_all_dpos_multi_f32(
@@ -1532,7 +1532,7 @@ fn test_invalid_shapes_and_null_ptrs_fail_closed() {
             ffi::barbatos_qwen4_qsa_prep_all_dpos_multi_f32(
                 p_f, p_f, p_f, p_f, p_f, p_f, p_f, p_f, p_f,
                 pm_f, pm_f, pm_u, pm_u, pm_f, pm_f, pm_u, pm_v,
-                65, 0, p_i, 4096, 16, 2, 256, 64, ROPE_THETA, EPS, stream.raw(),
+                129, 0, p_i, 4096, 16, 2, 256, 64, ROPE_THETA, EPS, stream.raw(),
             )
         },
         CUDA_ERROR_INVALID_VALUE
