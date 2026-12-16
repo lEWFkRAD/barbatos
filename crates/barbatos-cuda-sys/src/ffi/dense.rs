@@ -173,17 +173,6 @@ extern "C" {
         k: i32,
         stream: *mut c_void,
     ) -> i32;
-    pub fn barbatos_platos_key_inject_f32(
-        h_inout: *mut f32,
-        peer_proj: *const f32,
-        gate_logit: *const f32,
-        rows: i32,
-        dim: i32,
-        g_max: f32,
-        bias_g: f32,
-        lambda_div: f32,
-        stream: *mut c_void,
-    ) -> i32;
     pub fn barbatos_q8_0_soa_shexp_fused_1row_f32(
         w_gate_soa: *const c_void,
         w_up_soa: *const c_void,
@@ -320,6 +309,17 @@ extern "C" {
         up: *const f32,
         out: *mut f32,
         n: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_platos_key_inject_f32(
+        h_inout: *mut f32,
+        peer_proj: *const f32,
+        gate_logit: *const f32,
+        rows: i32,
+        dim: i32,
+        g_max: f32,
+        bias_g: f32,
+        lambda_div: f32,
         stream: *mut c_void,
     ) -> i32;
 }
