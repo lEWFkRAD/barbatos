@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::bpe_common::{
     bpe_merge_spans, for_each_pretokenized_chunk, gpt2_bytes_to_unicode, MAX_VOCAB_ID,
 };
-use crate::tokenizer::{vision_image_sentinel, ChatImage, ChatMessage, ChatTemplateOptions};
+use crate::chat_types::{vision_image_sentinel, ChatImage, ChatMessage, ChatTemplateOptions};
 use crate::traits::TokenizerAssets;
 
 pub struct Qwen4Tokenizer {

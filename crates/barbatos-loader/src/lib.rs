@@ -2,18 +2,15 @@
 
 pub mod basalt_mf;
 mod bpe_common;
+pub mod chat_types;
 pub mod platform_io;
 pub mod qwen4_tokenizer;
-pub mod tokenizer;
 pub mod traits;
 
-pub use basalt_mf::{BasaltContainer, SectionEntry, VISION_SECTION};
+pub use basalt_mf::{BasaltContainer, PleNvmeReader, SectionEntry, VISION_SECTION};
+pub use chat_types::{vision_image_sentinel, ChatImage, ChatMessage, ChatTemplateOptions};
 pub use qwen4_tokenizer::{is_qwen4_thinking_disabled, Qwen4Tokenizer};
-pub use tokenizer::{
-    vision_image_sentinel, ChatImage, ChatMessage, ChatTemplateOptions, InklingTokenizer,
-};
 pub use traits::{
-    DenseI8TensorSpec, Dflash2Geometry, ExpertLayerSpec, LoopModelGeometry, ModelArch, ModelPack,
-    PleTableSpec, Qwen4ModelGeometry, Qwen4Visit, TensorSpec, TokenizerAssets, VisionTowerSpec,
-    Visit,
+    DenseI8TensorSpec, ExpertLayerSpec, LoopModelGeometry, ModelArch, ModelPack, PleTableSpec,
+    Qwen4ModelGeometry, Qwen4Visit, TensorSpec, TokenizerAssets, VisionTowerSpec, Visit,
 };
