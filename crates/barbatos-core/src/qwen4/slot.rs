@@ -100,6 +100,14 @@ impl KvSlotBuf {
         }
     }
 
+    #[inline]
+    pub fn is_range_mapped(&self, byte_offset: usize, len: usize) -> bool {
+        match self {
+            Self::Contiguous(b) => byte_offset.saturating_add(len) <= b.bytes(),
+            Self::Vmm(v) => v.is_range_mapped(byte_offset, len),
+        }
+    }
+
     pub fn copy_to_host_async(&self, dst: &mut [u8], stream: &CudaStream) -> Result<()> {
         match self {
             Self::Contiguous(b) => Ok(b.copy_to_host_async(dst, stream)?),
@@ -266,6 +274,11 @@ impl KvSlotBuf {
                         shared_bytes += chunk;
                     } else {
                         let off = ci * chunk;
+                        if !src_v.is_range_mapped(off, chunk) {
+                            anyhow::bail!(
+                                "share_prefix_and_copy_tail: source VMM chunk {ci} (off={off}, len={chunk}) is unmapped"
+                            );
+                        }
                         dst_v.ensure_writable_range(off, off + chunk, false, stream)?;
                         check(unsafe {
                             ffi::barbatos_cuda_memcpy_d2d_async(
@@ -280,6 +293,11 @@ impl KvSlotBuf {
                 let rem = total - full_chunks * chunk;
                 if rem > 0 {
                     let tail_off = full_chunks * chunk;
+                    if !src_v.is_range_mapped(tail_off, rem) {
+                        anyhow::bail!(
+                            "share_prefix_and_copy_tail: source VMM tail (off={tail_off}, len={rem}) is unmapped"
+                        );
+                    }
                     dst_v.ensure_writable_range(tail_off, tail_off + rem, false, stream)?;
                     check(unsafe {
                         ffi::barbatos_cuda_memcpy_d2d_async(
@@ -1153,6 +1171,14 @@ impl Qwen4SlotStateGpu {
             let idx_blk_copy_bytes = blk_count * src.idx_blk_row_bytes;
             let scl_copy_bytes = src.pos * src.scl_row_bytes;
 
+            // Invalidate private-writable watermarks BEFORE exporting CoW chunks so a mid-loop
+            // error can never leave either slot believing a now-PROT_READ chunk is still writable.
+            if self.vmm_paged {
+                self.priv_writable_lo = 0;
+                self.priv_writable_hi = 0;
+                src.priv_writable_lo = 0;
+                src.priv_writable_hi = 0;
+            }
             for i in 0..src.qsa_k.len() {
                 self.qsa_k[i].share_prefix_and_copy_tail(&mut src.qsa_k[i], kv_copy_bytes, stream)?;
                 self.qsa_v[i].share_prefix_and_copy_tail(&mut src.qsa_v[i], kv_copy_bytes, stream)?;
@@ -1185,12 +1211,6 @@ impl Qwen4SlotStateGpu {
                         stream,
                     )?;
                 }
-            }
-            if self.vmm_paged {
-                self.priv_writable_lo = 0;
-                self.priv_writable_hi = 0;
-                src.priv_writable_lo = 0;
-                src.priv_writable_hi = 0;
             }
         }
 
@@ -1434,6 +1454,14 @@ impl Qwen4SlotStateGpu {
         let idx_blk_copy_bytes = (sp / 4) * src.idx_blk_row_bytes;
         let scl_copy_bytes = sp * src.scl_row_bytes;
 
+        // Invalidate private-writable watermarks BEFORE exporting CoW chunks so a mid-loop
+        // error can never leave either slot believing a now-PROT_READ chunk is still writable.
+        if self.vmm_paged {
+            self.priv_writable_lo = 0;
+            self.priv_writable_hi = 0;
+            src.priv_writable_lo = 0;
+            src.priv_writable_hi = 0;
+        }
         for i in 0..src.qsa_k.len() {
             self.qsa_k[i].share_prefix_and_copy_tail(&mut src.qsa_k[i], kv_copy_bytes, stream)?;
             self.qsa_v[i].share_prefix_and_copy_tail(&mut src.qsa_v[i], kv_copy_bytes, stream)?;
@@ -1466,12 +1494,6 @@ impl Qwen4SlotStateGpu {
                     stream,
                 )?;
             }
-        }
-        if self.vmm_paged {
-            self.priv_writable_lo = 0;
-            self.priv_writable_hi = 0;
-            src.priv_writable_lo = 0;
-            src.priv_writable_hi = 0;
         }
 
         let ps = if use_conv {

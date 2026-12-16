@@ -23,6 +23,16 @@ pub(super) enum VerifyRoute {
 }
 
 #[inline]
+fn verify32_even_rows(rows: usize) -> bool {
+    (26..=32).contains(&rows) && (rows & 1) == 0
+}
+
+#[inline]
+fn verify32_odd_rows(rows: usize) -> bool {
+    (QWEN4_MAX_BATCH_DECODE + 1..=31).contains(&rows) && (rows & 1) == 1
+}
+
+#[inline]
 fn verify32_rows(rows: usize) -> bool {
     (QWEN4_MAX_BATCH_DECODE + 1..=32).contains(&rows)
 }
@@ -33,11 +43,12 @@ fn verify64_rows(decode64: bool, rows: usize) -> bool {
 }
 
 /// HC multi-row projection: Linux pure-decode rows 25..=128 use the batch64 kernel when
-/// `decode64` is active; rows 25..=32 keep the verify32 single-pass route.
+/// `decode64` is active. Even rows 26..=32 use the verify32 single-pass route; odd rows
+/// {25, 27, 29, 31} route to batch64 because `barbatos_qwen4_hc_verify32_f32` rejects odd rows.
 pub(super) fn hc_route(on_linux: bool, decode64: bool, rows: usize) -> VerifyRoute {
-    if on_linux && verify64_rows(decode64, rows) {
+    if on_linux && (verify64_rows(decode64, rows) || verify32_odd_rows(rows)) {
         VerifyRoute::Batch64
-    } else if on_linux && verify32_rows(rows) {
+    } else if on_linux && verify32_even_rows(rows) {
         VerifyRoute::SinglePass32
     } else {
         VerifyRoute::Legacy24
@@ -45,6 +56,8 @@ pub(super) fn hc_route(on_linux: bool, decode64: bool, rows: usize) -> VerifyRou
 }
 
 /// Fused Q6 projection: Linux, enabled by `Paths`, aligned input, at least 200 tiles.
+/// Odd rows {25, 27, 29, 31} route to batch64 because `barbatos_qwen4_gemm_q6_verify32_f32`
+/// rejects odd rows.
 pub(super) fn gemm_q6_route(
     on_linux: bool,
     fast_gemm: bool,
@@ -54,9 +67,9 @@ pub(super) fn gemm_q6_route(
     gemm_tiles: i32,
 ) -> VerifyRoute {
     if on_linux && fast_gemm && (h_dim & 127) == 0 && gemm_tiles >= 200 {
-        if verify64_rows(decode64, rows) {
+        if verify64_rows(decode64, rows) || verify32_odd_rows(rows) {
             VerifyRoute::Batch64
-        } else if verify32_rows(rows) {
+        } else if verify32_even_rows(rows) {
             VerifyRoute::SinglePass32
         } else {
             VerifyRoute::Legacy24
@@ -67,6 +80,8 @@ pub(super) fn gemm_q6_route(
 }
 
 /// Shared expert: the verify32/batch64 kernels only support width 2048 and FF width 512.
+/// Odd rows {25, 27, 29, 31} route to batch64 because `barbatos_qwen4_shexp_verify32_f32`
+/// rejects odd rows.
 pub(super) fn shexp_route(
     on_linux: bool,
     fast_shared: bool,
@@ -76,9 +91,9 @@ pub(super) fn shexp_route(
     n_ff_shared: usize,
 ) -> VerifyRoute {
     if on_linux && fast_shared && h_dim == 2048 && n_ff_shared == 512 {
-        if verify64_rows(decode64, rows) {
+        if verify64_rows(decode64, rows) || verify32_odd_rows(rows) {
             VerifyRoute::Batch64
-        } else if verify32_rows(rows) {
+        } else if verify32_even_rows(rows) {
             VerifyRoute::SinglePass32
         } else {
             VerifyRoute::Legacy24
@@ -89,6 +104,8 @@ pub(super) fn shexp_route(
 }
 
 /// Verify LM head: Linux, enabled by `Paths`, vocab >= 4096, aligned input.
+/// Odd rows {25, 27, 29, 31} route to batch64 because `barbatos_qwen4_gemm_preq_verify32_f32`
+/// rejects odd rows.
 pub(super) fn lm_head_route(
     on_linux: bool,
     fast_gemm: bool,
@@ -98,9 +115,9 @@ pub(super) fn lm_head_route(
     n_vocab: usize,
 ) -> VerifyRoute {
     if on_linux && fast_gemm && (h_dim & 127) == 0 && n_vocab >= 4096 {
-        if verify64_rows(decode64, rows) {
+        if verify64_rows(decode64, rows) || verify32_odd_rows(rows) {
             VerifyRoute::Batch64
-        } else if verify32_rows(rows) {
+        } else if verify32_even_rows(rows) {
             VerifyRoute::SinglePass32
         } else {
             VerifyRoute::Legacy24
@@ -248,7 +265,7 @@ pub(super) fn project_multi_hc(
         VerifyRoute::Batch64 => {
             #[cfg(target_os = "linux")]
             {
-                debug_assert!(fast.decode64);
+                debug_assert!(fast.decode64 || if inject { fast.hc } else { fast.head });
                 check(unsafe {
                     ffi::barbatos_qwen4_hc_batch64_f32(
                         down, up, weight, norm, acts, z, inj, mixed, rows_i, st,
@@ -602,11 +619,34 @@ pub(super) fn launch_q8_outproj32(
 mod tests {
     use super::*;
 
-    const ROWS: [usize; 10] = [24, 25, 32, 33, 64, 65, 96, 127, 128, 129];
+    const ROWS: [usize; 16] = [
+        24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 64, 65, 96, 127, 128, 129,
+    ];
     const H_DIMS: [usize; 2] = [1024, 2048];
     const VOCABS: [usize; 2] = [2048, 248_320];
     const GEMM_TILES: [i32; 2] = [199, 200];
     const N_FF_SHARED: usize = 512;
+
+    fn expected_verify32_route(
+        on_linux: bool,
+        enabled: bool,
+        shape_ok: bool,
+        decode64: bool,
+        rows: usize,
+    ) -> VerifyRoute {
+        if !(on_linux && enabled && shape_ok) {
+            return VerifyRoute::Legacy24;
+        }
+        if (decode64 && (QWEN4_MAX_BATCH_DECODE + 1..=QWEN4_MAX_BATCH_DECODE_128).contains(&rows))
+            || ((QWEN4_MAX_BATCH_DECODE + 1..=31).contains(&rows) && (rows & 1) == 1)
+        {
+            VerifyRoute::Batch64
+        } else if (26..=32).contains(&rows) && (rows & 1) == 0 {
+            VerifyRoute::SinglePass32
+        } else {
+            VerifyRoute::Legacy24
+        }
+    }
 
     fn expected_route(
         on_linux: bool,
@@ -628,6 +668,40 @@ mod tests {
     }
 
     #[test]
+    fn odd_rows_25_to_31_never_select_even_only_verify32() {
+        for rows in [25usize, 27, 29, 31] {
+            assert_eq!(hc_route(true, false, rows), VerifyRoute::Batch64);
+            assert_eq!(
+                gemm_q6_route(true, true, false, rows, 2048, 200),
+                VerifyRoute::Batch64
+            );
+            assert_eq!(
+                shexp_route(true, true, false, rows, 2048, 512),
+                VerifyRoute::Batch64
+            );
+            assert_eq!(
+                lm_head_route(true, true, false, rows, 2048, 248_320),
+                VerifyRoute::Batch64
+            );
+        }
+        for rows in [26usize, 28, 30, 32] {
+            assert_eq!(hc_route(true, false, rows), VerifyRoute::SinglePass32);
+            assert_eq!(
+                gemm_q6_route(true, true, false, rows, 2048, 200),
+                VerifyRoute::SinglePass32
+            );
+            assert_eq!(
+                shexp_route(true, true, false, rows, 2048, 512),
+                VerifyRoute::SinglePass32
+            );
+            assert_eq!(
+                lm_head_route(true, true, false, rows, 2048, 248_320),
+                VerifyRoute::SinglePass32
+            );
+        }
+    }
+
+    #[test]
     fn verify64_rows_boundaries() {
         for decode64 in [false, true] {
             for rows in ROWS {
@@ -645,7 +719,7 @@ mod tests {
         for on_linux in [false, true] {
             for decode64 in [false, true] {
                 for rows in ROWS {
-                    let expected = expected_route(on_linux, true, true, decode64, rows);
+                    let expected = expected_verify32_route(on_linux, true, true, decode64, rows);
                     assert_eq!(
                         hc_route(on_linux, decode64, rows),
                         expected,
@@ -665,7 +739,7 @@ mod tests {
                         for h_dim in H_DIMS {
                             for gemm_tiles in GEMM_TILES {
                                 let shape_ok = (h_dim & 127) == 0 && gemm_tiles >= 200;
-                                let expected = expected_route(
+                                let expected = expected_verify32_route(
                                     on_linux,
                                     fast_gemm,
                                     shape_ok,
@@ -708,7 +782,7 @@ mod tests {
                     for rows in ROWS {
                         for h_dim in H_DIMS {
                             let shape_ok = h_dim == 2048 && N_FF_SHARED == 512;
-                            let expected = expected_route(
+                            let expected = expected_verify32_route(
                                 on_linux,
                                 fast_shared,
                                 shape_ok,
@@ -751,7 +825,7 @@ mod tests {
                         for h_dim in H_DIMS {
                             for n_vocab in VOCABS {
                                 let shape_ok = (h_dim & 127) == 0 && n_vocab >= 4096;
-                                let expected = expected_route(
+                                let expected = expected_verify32_route(
                                     on_linux,
                                     fast_gemm,
                                     shape_ok,
