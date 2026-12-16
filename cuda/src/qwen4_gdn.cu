@@ -1838,6 +1838,7 @@ qwen4_gdn_commit_all_128_kernel(
     const uint64_t* __restrict__ ssm_ptrs,
     float* __restrict__ ssm_base_all,
     const float* __restrict__ gdn_log_all,
+    const int32_t* __restrict__ keep_len_dev,
     int32_t n_lin,
     int32_t max_rows,
     int32_t keep_len,
@@ -1852,6 +1853,8 @@ qwen4_gdn_commit_all_128_kernel(
     const int v_split = (V_SPLITS > 1) ? (int)blockIdx.y : 0;
     const int lin = blockIdx.z;
     if (hv >= num_v_heads || lin >= n_lin) return;
+    const int eff_keep_len = (keep_len_dev != nullptr) ? keep_len_dev[0] : keep_len;
+    if (eff_keep_len <= 0 || eff_keep_len > max_rows) return;
     const int hk = hv % num_k_heads;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -1902,7 +1905,7 @@ qwen4_gdn_commit_all_128_kernel(
         }
     }
 
-    for (int r = 0; r < keep_len; ++r) {
+    for (int r = 0; r < eff_keep_len; ++r) {
         const float* log_row = log_visit + (size_t)r * log_row_stride;
         if (tid < 128) s_k[tid] = log_row[hk * 128 + tid];
         const Vec vt = gdn_vec_load_f32_unaligned<V_SPLITS>(log_row + log_k_elems + hv * 128 + v_col);
@@ -1957,6 +1960,29 @@ __global__ void __launch_bounds__(256) qwen4_gdn_conv_commit_all_kernel(
     const int idx = blockIdx.x * 256 + threadIdx.x;
     const int lin = blockIdx.y;
     if (idx >= conv_elems || lin >= n_lin) return;
+    float* dst = reinterpret_cast<float*>(conv_ptrs[lin]);
+    const float* src = conv_snaps_all + ((size_t)lin * max_snaps + (size_t)snap_idx) * conv_elems;
+    dst[idx] = src[idx];
+}
+
+// Single-lane (B=1) device-keep_len GDN conv1d rollback across ALL `n_lin` visits.
+// No-op when `keep_len_dev[0] >= k_steps` (all drafts accepted); rolls back to `keep_len - 1` otherwise.
+__global__ void __launch_bounds__(256) qwen4_gdn_conv_commit_all_dev_keep_kernel(
+    const uint64_t* __restrict__ conv_ptrs,
+    const float* __restrict__ conv_snaps_all,
+    const int32_t* __restrict__ keep_len_dev,
+    int32_t n_lin,
+    int32_t k_steps,
+    int32_t max_snaps,
+    int32_t conv_elems
+) {
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    const int lin = blockIdx.y;
+    if (idx >= conv_elems || lin >= n_lin) return;
+    const int keep_len = keep_len_dev[0];
+    if (keep_len <= 0 || keep_len >= k_steps) return;
+    const int snap_idx = keep_len - 1;
+    if (snap_idx >= max_snaps) return;
     float* dst = reinterpret_cast<float*>(conv_ptrs[lin]);
     const float* src = conv_snaps_all + ((size_t)lin * max_snaps + (size_t)snap_idx) * conv_elems;
     dst[idx] = src[idx];
@@ -3128,18 +3154,53 @@ int32_t barbatos_qwen4_gdn_commit_all_f32(
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
             qwen4_gdn_commit_all_128_kernel<false, 4>, grid, dim3(256), 0, stream,
-            ssm_ptrs, ssm_base_all, gdn_log_all, n_lin, max_rows, keep_len, from_base,
+            ssm_ptrs, ssm_base_all, gdn_log_all, (const int32_t*)nullptr, n_lin, max_rows, keep_len, from_base,
             num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
             qwen4_gdn_commit_all_128_kernel<false, 2>, grid, dim3(256), 0, stream,
-            ssm_ptrs, ssm_base_all, gdn_log_all, n_lin, max_rows, keep_len, from_base,
+            ssm_ptrs, ssm_base_all, gdn_log_all, (const int32_t*)nullptr, n_lin, max_rows, keep_len, from_base,
             num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
         qwen4_gdn_commit_all_128_kernel<false, 1>, grid, dim3(256), 0, stream,
-        ssm_ptrs, ssm_base_all, gdn_log_all, n_lin, max_rows, keep_len, from_base,
+        ssm_ptrs, ssm_base_all, gdn_log_all, (const int32_t*)nullptr, n_lin, max_rows, keep_len, from_base,
+        num_k_heads, num_v_heads);
+}
+
+int32_t barbatos_qwen4_gdn_commit_all_dev_keep_f32(
+    const uint64_t* ssm_ptrs,
+    float* ssm_base_all,
+    const float* gdn_log_all,
+    const int32_t* keep_len_dev,
+    int32_t n_lin,
+    int32_t max_rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    void* stream
+) {
+    if (n_lin <= 0) return 0;
+    if (!ssm_ptrs || !gdn_log_all || !keep_len_dev || max_rows <= 0 || num_k_heads <= 0 || num_v_heads <= 0) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    const int32_t vs = gdn_choose_vsplits(n_lin * num_v_heads);
+    dim3 grid((unsigned)num_v_heads, (unsigned)vs, (unsigned)n_lin);
+    if (vs == 4) {
+        return (int32_t)barbatos_launch_pdl(
+            qwen4_gdn_commit_all_128_kernel<false, 4>, grid, dim3(256), 0, stream,
+            ssm_ptrs, ssm_base_all, gdn_log_all, keep_len_dev, n_lin, max_rows, 0, 0,
+            num_k_heads, num_v_heads);
+    }
+    if (vs == 2) {
+        return (int32_t)barbatos_launch_pdl(
+            qwen4_gdn_commit_all_128_kernel<false, 2>, grid, dim3(256), 0, stream,
+            ssm_ptrs, ssm_base_all, gdn_log_all, keep_len_dev, n_lin, max_rows, 0, 0,
+            num_k_heads, num_v_heads);
+    }
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_gdn_commit_all_128_kernel<false, 1>, grid, dim3(256), 0, stream,
+        ssm_ptrs, ssm_base_all, gdn_log_all, keep_len_dev, n_lin, max_rows, 0, 0,
         num_k_heads, num_v_heads);
 }
 
@@ -3157,6 +3218,26 @@ int32_t barbatos_qwen4_gdn_conv_commit_all_f32(
     return (int32_t)barbatos_launch_pdl(
         qwen4_gdn_conv_commit_all_kernel, grid, dim3(256), 0, stream,
         conv_ptrs, conv_snaps_all, n_lin, max_snaps, snap_idx, conv_elems);
+}
+
+int32_t barbatos_qwen4_gdn_conv_commit_all_dev_keep_f32(
+    const uint64_t* conv_ptrs,
+    const float* conv_snaps_all,
+    const int32_t* keep_len_dev,
+    int32_t n_lin,
+    int32_t k_steps,
+    int32_t max_snaps,
+    int32_t conv_elems,
+    void* stream
+) {
+    if (n_lin <= 0 || k_steps <= 1) return 0;
+    if (!conv_ptrs || !conv_snaps_all || !keep_len_dev || max_snaps <= 0 || conv_elems <= 0) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    dim3 grid((unsigned)((conv_elems + 255) / 256), (unsigned)n_lin);
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_gdn_conv_commit_all_dev_keep_kernel, grid, dim3(256), 0, stream,
+        conv_ptrs, conv_snaps_all, keep_len_dev, n_lin, k_steps, max_snaps, conv_elems);
 }
 
 int32_t barbatos_qwen4_gdn_recurrence_f32(
@@ -3688,18 +3769,53 @@ int32_t barbatos_qwen4_gdn_commit_all_fp16state_f32(
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
             qwen4_gdn_commit_all_128_kernel<true, 4>, grid, dim3(256), 0, stream,
-            ssm_ptrs, ssm_base_all, gdn_log_all, n_lin, max_rows, keep_len, from_base,
+            ssm_ptrs, ssm_base_all, gdn_log_all, (const int32_t*)nullptr, n_lin, max_rows, keep_len, from_base,
             num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
             qwen4_gdn_commit_all_128_kernel<true, 2>, grid, dim3(256), 0, stream,
-            ssm_ptrs, ssm_base_all, gdn_log_all, n_lin, max_rows, keep_len, from_base,
+            ssm_ptrs, ssm_base_all, gdn_log_all, (const int32_t*)nullptr, n_lin, max_rows, keep_len, from_base,
             num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
         qwen4_gdn_commit_all_128_kernel<true, 1>, grid, dim3(256), 0, stream,
-        ssm_ptrs, ssm_base_all, gdn_log_all, n_lin, max_rows, keep_len, from_base,
+        ssm_ptrs, ssm_base_all, gdn_log_all, (const int32_t*)nullptr, n_lin, max_rows, keep_len, from_base,
+        num_k_heads, num_v_heads);
+}
+
+int32_t barbatos_qwen4_gdn_commit_all_dev_keep_fp16state_f32(
+    const uint64_t* ssm_ptrs,
+    float* ssm_base_all,
+    const float* gdn_log_all,
+    const int32_t* keep_len_dev,
+    int32_t n_lin,
+    int32_t max_rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    void* stream
+) {
+    if (n_lin <= 0) return 0;
+    if (!ssm_ptrs || !gdn_log_all || !keep_len_dev || max_rows <= 0 || num_k_heads <= 0 || num_v_heads <= 0) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    const int32_t vs = gdn_choose_vsplits(n_lin * num_v_heads);
+    dim3 grid((unsigned)num_v_heads, (unsigned)vs, (unsigned)n_lin);
+    if (vs == 4) {
+        return (int32_t)barbatos_launch_pdl(
+            qwen4_gdn_commit_all_128_kernel<true, 4>, grid, dim3(256), 0, stream,
+            ssm_ptrs, ssm_base_all, gdn_log_all, keep_len_dev, n_lin, max_rows, 0, 0,
+            num_k_heads, num_v_heads);
+    }
+    if (vs == 2) {
+        return (int32_t)barbatos_launch_pdl(
+            qwen4_gdn_commit_all_128_kernel<true, 2>, grid, dim3(256), 0, stream,
+            ssm_ptrs, ssm_base_all, gdn_log_all, keep_len_dev, n_lin, max_rows, 0, 0,
+            num_k_heads, num_v_heads);
+    }
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_gdn_commit_all_128_kernel<true, 1>, grid, dim3(256), 0, stream,
+        ssm_ptrs, ssm_base_all, gdn_log_all, keep_len_dev, n_lin, max_rows, 0, 0,
         num_k_heads, num_v_heads);
 }
 

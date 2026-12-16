@@ -1758,6 +1758,43 @@ int32_t barbatos_qwen4_gdn_conv_commit_all_f32(
     void* stream
 );
 
+// Device-keep_len variants for single-lane (B=1) folded CUDA-Graph accept + commit
+// (saves pre-step ssm_base_all in-place when non-null for mid-block TIR rollback safety).
+int32_t barbatos_qwen4_gdn_commit_all_dev_keep_f32(
+    const uint64_t* ssm_ptrs,
+    float* ssm_base_all,
+    const float* gdn_log_all,
+    const int32_t* keep_len_dev,
+    int32_t n_lin,
+    int32_t max_rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_commit_all_dev_keep_fp16state_f32(
+    const uint64_t* ssm_ptrs,
+    float* ssm_base_all,
+    const float* gdn_log_all,
+    const int32_t* keep_len_dev,
+    int32_t n_lin,
+    int32_t max_rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_conv_commit_all_dev_keep_f32(
+    const uint64_t* conv_ptrs,
+    const float* conv_snaps_all,
+    const int32_t* keep_len_dev,
+    int32_t n_lin,
+    int32_t k_steps,
+    int32_t max_snaps,
+    int32_t conv_elems,
+    void* stream
+);
+
 int32_t barbatos_qwen4_hc_mean_f32(
     const float* h,
     float* out,

@@ -1516,6 +1516,38 @@ extern "C" {
 
 #[cfg(target_os = "linux")]
 extern "C" {
+    pub fn barbatos_qwen4_gdn_commit_all_dev_keep_f32(
+        ssm_ptrs: *const u64,
+        ssm_base_all: *mut f32,
+        gdn_log_all: *const f32,
+        keep_len_dev: *const i32,
+        n_lin: i32,
+        max_rows: i32,
+        num_k_heads: i32,
+        num_v_heads: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_gdn_commit_all_dev_keep_fp16state_f32(
+        ssm_ptrs: *const u64,
+        ssm_base_all: *mut f32,
+        gdn_log_all: *const f32,
+        keep_len_dev: *const i32,
+        n_lin: i32,
+        max_rows: i32,
+        num_k_heads: i32,
+        num_v_heads: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_gdn_conv_commit_all_dev_keep_f32(
+        conv_ptrs: *const u64,
+        conv_snaps_all: *const f32,
+        keep_len_dev: *const i32,
+        n_lin: i32,
+        k_steps: i32,
+        max_snaps: i32,
+        conv_elems: i32,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn barbatos_qwen4_ple_dilated_conv_add_indirect_f32(
         h_inout: *mut f32,
         gated_raw: *const f32,

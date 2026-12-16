@@ -5,8 +5,11 @@ use crate::qwen4::graph_probe::{Bank as GraphBank, Shape as GraphShape};
 use barbatos_cuda_sys::{check, ffi, CudaGraphExec};
 use barbatos_loader::ModelPack;
 
-use crate::qwen4_dflash2::{DraftPenaltyPtrs, QDF2_BLOCK, QDF2_MAX_DRAFTS};
+use crate::qwen4_dflash2::{
+    DraftPenaltyPtrs, OverlapTapCommitSpec, QDF2_BLOCK, QDF2_MAX_DRAFTS, QDF2_RING_CAP,
+};
 
+use super::forward::ForwardSpecOpts;
 use super::graphs::{
     cuda_free_vram_bytes, evict_one_prefer_pred, graph_capture_min_free_bytes, has_free_vram_bytes,
     max_batch_spec_graph_cache, qwen4_graphs_enabled, QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE,
@@ -17,8 +20,8 @@ use super::scratch::compute_ple_row_ids;
 use super::slot::{QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, ACTIVE_QWEN4_LOOP_FP};
 use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod};
 use super::{
-    Qwen4Executor, QWEN4_BATCH_SPEC_MAX_B_EXTENDED, QWEN4_BATCH_SPEC_MAX_B_SPEC24,
-    QWEN4_BATCH_SPEC_MAX_K, QWEN4_QSA_MAX_IDX_BLOCKS,
+    qwen4_batch_spec_max_k, Qwen4Executor, QWEN4_BATCH_SPEC_MAX_B_EXTENDED,
+    QWEN4_BATCH_SPEC_MAX_B_SPEC24, QWEN4_QSA_MAX_IDX_BLOCKS,
 };
 
 /// Steady-state small bucket for single-lane (`B=1`) speculative verification (`3` drafts -> `4` rows).
@@ -54,18 +57,74 @@ pub(super) fn plan_prompt_lookup_verify(lkp_len: usize, requested: usize) -> (us
     (valid, verify_drafts)
 }
 
-/// Mode tag for `batch_spec_graphs` distinguishing verify-only vs folded on-device
-/// accept/reject + GDN/PLE commit graphs (`0` = verify-only, `1` = folded exact-match,
-/// `2` = folded rejection-verify).
+/// Mode tag for `batch_spec_graphs` and `slot.verify_graphs` isolating all combinations of:
+/// - `on_device_accept` + `use_rejection` (bits 0..1: `0` = !oda&!rej, `1` = oda&!rej,
+///   `2` = oda&rej, `3` = !oda&rej; modes `2` and `3` skip redundant `barbatos_sample_topkp_f32`)
+/// - `overlap_tap_commit` (bit 2: `4` when `commit_taps_batch` forks onto `df2.side_stream`)
 #[inline]
-pub(super) fn batch_spec_accept_mode(on_device_accept: bool, use_rejection: bool) -> u8 {
-    if !on_device_accept {
-        0
-    } else if use_rejection {
-        2
-    } else {
-        1
+pub(super) fn spec_verify_mode(
+    on_device_accept: bool,
+    use_rejection: bool,
+    overlap_tap_commit: bool,
+) -> u8 {
+    let accept_bits = match (on_device_accept, use_rejection) {
+        (false, false) => 0u8,
+        (true, false) => 1u8,
+        (true, true) => 2u8,
+        (false, true) => 3u8,
+    };
+    accept_bits | if overlap_tap_commit { 4u8 } else { 0u8 }
+}
+
+/// Whether verify forward should skip the redundant 4-launch `barbatos_sample_topkp_f32`
+/// because `barbatos_spec_reject_verify_f32` samples directly from verify logits.
+#[inline]
+pub(super) fn should_skip_verify_sample_topkp(use_rejection: bool) -> bool {
+    use_rejection
+}
+
+/// Runtime toggle for on-device speculative accept + folded GDN/PLE commits
+/// (`BARBATOS_QWEN4_ON_DEVICE_ACCEPT=0` to disable). Default ON.
+#[inline]
+pub(crate) fn on_device_accept_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("BARBATOS_QWEN4_ON_DEVICE_ACCEPT")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
+/// Runtime toggle overlapping DFlash2 `commit_taps_batch` on `df2.side_stream` during target
+/// layers 36..39 + LM head (`BARBATOS_QWEN4_OVERLAP_TAP_COMMIT=0` to disable). Default ON on CUDA.
+#[inline]
+pub(crate) fn overlap_tap_commit_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("BARBATOS_QWEN4_OVERLAP_TAP_COMMIT")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
+/// Pad a partial prompt-lookup hit on `B >= 2` up to `n_drafts` using `pad_tok` (with one-hot
+/// `DraftTokenDist`) so shorter continuations (e.g. 3..6 tokens when `n_drafts == 7`) are
+/// preserved instead of discarded back to GPU drafting.
+#[inline]
+pub(super) fn pad_batch_lookup_drafts(
+    mut lkp: Vec<u32>,
+    n_drafts: usize,
+    pad_tok: u32,
+) -> Option<(Vec<u32>, Vec<DraftTokenDist>)> {
+    if lkp.is_empty() || n_drafts == 0 {
+        return None;
     }
+    lkp.truncate(n_drafts);
+    if lkp.len() < n_drafts {
+        lkp.resize(n_drafts, pad_tok);
+    }
+    let dists = lkp.iter().map(|&t| DraftTokenDist::one_hot(t)).collect();
+    Some((lkp, dists))
 }
 
 /// Runtime toggle for Zero-Sync GPU Draft->Verify handoff (`BARBATOS_QWEN4_ZERO_SYNC_SPEC=0` to disable).
@@ -196,7 +255,114 @@ impl Qwen4Executor {
                 bsnap.keep_lens_dev.as_ptr() as *const i32,
                 b_len as i32,
                 k_steps as i32,
-                (QWEN4_BATCH_SPEC_MAX_K - 1) as i32,
+                bsnap.ple_max_snaps as i32,
+                ple_step_elems as i32,
+                st,
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Enqueue the capture-safe on-device accept/reject + GDN SSM (saving `gdn_ssm_base` when
+    /// allocated for mid-block TIR rollback safety!) + GDN conv + PLE conv commit tail for
+    /// single-lane (`B=1`) speculative verification so all 4 fold directly into `slot.verify_graphs`.
+    #[cfg(target_os = "linux")]
+    fn launch_single_spec_on_device_accept_and_commit(
+        &mut self,
+        slot: &Qwen4SlotStateGpu,
+        rows: usize,
+        n_lin_visits: usize,
+        use_rejection: bool,
+    ) -> Result<()> {
+        let g = &self.weights.geometry;
+        let st = self.stream.raw();
+        let ple_step_elems = g.hc_count * g.n_embd * 9;
+        let snap = self
+            .spec_snap
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("single spec scratch not allocated"))?;
+        let n_lin_active = n_lin_visits.min(snap.n_lin_alloc);
+        let save_base_ptr = snap
+            .gdn_ssm_base
+            .as_mut()
+            .map_or(std::ptr::null_mut(), |b| b.as_mut_ptr() as *mut f32);
+        let gdn_fp16 = super::qwen4_gdn_state_fp16();
+        if use_rejection {
+            check(unsafe {
+                ffi::barbatos_spec_reject_verify_f32(
+                    snap.verify_logits.as_ptr() as *const f32,
+                    self.scratch.reject_draft_ids_dev.as_ptr() as *const i32,
+                    self.scratch.reject_q_ids_dev.as_ptr() as *const i32,
+                    self.scratch.reject_q_probs_dev.as_ptr() as *const f32,
+                    self.scratch.reject_valid_drafts_dev.as_ptr() as *const i32,
+                    self.scratch.sample_params_dev.as_ptr(),
+                    1,
+                    rows as i32,
+                    g.n_vocab as i32,
+                    self.scratch.reject_out_tokens_dev.as_mut_ptr() as *mut i32,
+                    self.scratch.reject_keep_lens_dev.as_mut_ptr() as *mut i32,
+                    st,
+                )
+            })?;
+        } else {
+            check(unsafe {
+                ffi::barbatos_qwen4_spec_accept_batch_i32(
+                    self.scratch.tok_ids.as_ptr() as *const i32,
+                    snap.verify_argmax.as_ptr() as *const i32,
+                    self.scratch.reject_keep_lens_dev.as_mut_ptr() as *mut i32,
+                    1,
+                    rows as i32,
+                    st,
+                )
+            })?;
+        }
+        check(unsafe {
+            if gdn_fp16 {
+                ffi::barbatos_qwen4_gdn_commit_all_dev_keep_fp16state_f32(
+                    slot.gdn_ssm_ptrs.as_ptr() as *const u64,
+                    save_base_ptr,
+                    snap.gdn_log_all.as_ptr() as *const f32,
+                    self.scratch.reject_keep_lens_dev.as_ptr() as *const i32,
+                    n_lin_active as i32,
+                    QDF2_BLOCK as i32,
+                    g.ssm_key_heads as i32,
+                    g.ssm_val_heads as i32,
+                    st,
+                )
+            } else {
+                ffi::barbatos_qwen4_gdn_commit_all_dev_keep_f32(
+                    slot.gdn_ssm_ptrs.as_ptr() as *const u64,
+                    save_base_ptr,
+                    snap.gdn_log_all.as_ptr() as *const f32,
+                    self.scratch.reject_keep_lens_dev.as_ptr() as *const i32,
+                    n_lin_active as i32,
+                    QDF2_BLOCK as i32,
+                    g.ssm_key_heads as i32,
+                    g.ssm_val_heads as i32,
+                    st,
+                )
+            }
+        })?;
+        check(unsafe {
+            ffi::barbatos_qwen4_gdn_conv_commit_all_dev_keep_f32(
+                slot.gdn_conv_ptrs.as_ptr() as *const u64,
+                snap.gdn_conv_snaps_all.as_ptr() as *const f32,
+                self.scratch.reject_keep_lens_dev.as_ptr() as *const i32,
+                n_lin_active as i32,
+                rows as i32,
+                QDF2_MAX_DRAFTS as i32,
+                snap.conv_step_elems as i32,
+                st,
+            )
+        })?;
+        check(unsafe {
+            ffi::barbatos_qwen4_ple_conv_commit_batch_f32(
+                self.scratch.batch_ple_ptrs.as_ptr() as *const u64,
+                snap.ple_conv_snaps.as_ptr() as *const f32,
+                self.scratch.reject_keep_lens_dev.as_ptr() as *const i32,
+                1,
+                rows as i32,
+                QDF2_MAX_DRAFTS as i32,
                 ple_step_elems as i32,
                 st,
             )
@@ -500,100 +666,301 @@ impl Qwen4Executor {
             .clamp(1, drafter_max_k.clamp(1, QDF2_MAX_DRAFTS))
             .min(eff_max_ctx.saturating_sub(pos0 + 1));
 
-        // 1. Full-262K O(1) Prompt-Lookup fast path (<2us CPU, skips entire GPU draft pass on repeating/copy/RAG/code spans!)
-        //    Fallback: active `Qwen4Drafter` (penalty-aware & optionally top-16 sampled CUDA-Graphed DFlash2).
+        // 1. Full-262K O(1) Prompt-Lookup fast path (+ fast L1-resident 3-gram tail fallback for B=1),
+        //    else active `Qwen4Drafter` (zero-sync GPU Draft->Verify bridge when hot, or synced fallback).
         static DISABLE_LOOKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let allow_lookup =
             !*DISABLE_LOOKUP.get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_LOOKUP").is_ok());
         let conf_thresh = self.df2_draft_conf;
         let use_rejection =
             cfg!(not(target_os = "macos")) && sampling.temperature > 0.0 && spec_rejection_enabled();
+        let use_verify_graph =
+            barbatos_cuda_sys::backend_caps().supports_graphs && qwen4_graphs_enabled();
+        let is_cuda = barbatos_cuda_sys::backend_caps().backend_kind
+            == barbatos_cuda_sys::GpuBackendKind::Cuda;
+        let single_on_device_accept = cfg!(target_os = "linux")
+            && on_device_accept_enabled()
+            && (use_verify_graph || self.weights.token_embd.is_some());
+        let capture_df2_taps = self.spec_method == SpecMethod::Dflash2;
+        let overlap_want = overlap_tap_commit_enabled()
+            && is_cuda
+            && capture_df2_taps
+            && self.dflash2.is_some()
+            && slot
+                .spec
+                .dflash2
+                .as_ref()
+                .map(|d| d.cap == QDF2_RING_CAP)
+                .unwrap_or(false);
+        let verify_mode_pre = spec_verify_mode(single_on_device_accept, use_rejection, overlap_want);
+        let rows_pre = 1 + n_drafts;
+        let gkey_pre = (
+            self.graph_config_key_with_overlay(capture_df2_taps, overlay),
+            slot.slot_uid,
+            rows_pre,
+            verify_mode_pre,
+        );
+
         let mut penalties_staged_for_rows = 0usize;
-        let (draft_ids, draft_dists, valid_drafts): (Vec<u32>, Vec<DraftTokenDist>, usize) =
-            if let Some(mut lkp) = allow_lookup
-                .then(|| slot.prompt_lookup_index.query_and_sync(history, anchor_token, n_drafts))
-                .flatten()
+        let mut zero_sync_used = false;
+        let mut draft_ids: Vec<u32> = Vec::new();
+        let mut draft_dists: Vec<DraftTokenDist> = Vec::new();
+        let valid_drafts: usize;
+        let rows: usize;
+        let mut block: Vec<u32> = Vec::new();
+
+        let lkp_hit = allow_lookup
+            .then(|| {
+                slot.prompt_lookup_index
+                    .query_and_sync_b1(history, anchor_token, n_drafts)
+            })
+            .flatten();
+
+        let can_zero_sync = cfg!(target_os = "linux")
+            && lkp_hit.is_none()
+            && zero_sync_spec_enabled()
+            && single_on_device_accept
+            && use_verify_graph
+            && slot.verify_graphs.contains_key(&gkey_pre)
+            && self.weights.ple_table_gpu.is_some()
+            && self.weights.token_embd.is_some()
+            && self
+                .dflash2
+                .as_ref()
+                .map(|d| d.can_async_gpu_draft())
+                .unwrap_or(false)
+            && crate::qwen4_dflash2::draft_fits_one_launch(
+                1,
+                n_drafts,
+                super::qwen4_batch_spec_max_b(),
+            );
+
+        if can_zero_sync {
+            #[cfg(target_os = "linux")]
             {
-                let (valid, verify_drafts) = plan_prompt_lookup_verify(lkp.len(), n_drafts);
-                lkp.truncate(valid);
-                let mut dists: Vec<DraftTokenDist> = lkp
-                    .iter()
-                    .map(|&t| DraftTokenDist::one_hot(t))
-                    .collect();
-                if verify_drafts > valid {
-                    let pad_tok = slot.eos_token_id;
-                    lkp.resize(verify_drafts, pad_tok);
-                    dists.resize(verify_drafts, DraftTokenDist::one_hot(pad_tok));
+                let has_pen = slot_has_active_penalties(slot, sampling);
+                let pen_ptrs = if has_pen {
+                    let stage_rows = 1 + n_drafts;
+                    self.stage_penalties_for_single_slot(slot, sampling, stage_rows)?;
+                    let draft_desc_bytes = n_drafts
+                        * std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>();
+                    self.scratch.draft_pen_descs_dev.copy_from_host_async(
+                        &self.scratch.pen_descs_pinned.as_slice()[..draft_desc_bytes],
+                        &self.stream,
+                    )?;
+                    penalties_staged_for_rows = stage_rows;
+                    Some(DraftPenaltyPtrs {
+                        descs_dev: self.scratch.draft_pen_descs_dev.as_ptr(),
+                        ids_dev: self.scratch.pen_ids_dev.as_ptr() as *const i32,
+                        counts_dev: self.scratch.pen_counts_dev.as_ptr() as *const u16,
+                    })
+                } else {
+                    None
+                };
+                let draft_sp_arr = use_rejection.then(|| {
+                    let gpu_p = Self::make_sample_param_gpu(
+                        sampling,
+                        (pos0 as u64) ^ 0x4446_3251_0000_0001u64,
+                        true,
+                    );
+                    [(sampling, gpu_p)]
+                });
+                let df2_slot = slot.spec.dflash2.as_mut().ok_or_else(|| {
+                    anyhow::anyhow!("DFlash2 slot state uninitialized during zero-sync B=1 draft")
+                })?;
+                let df2 = self.dflash2.as_mut().unwrap();
+                let mut df2_refs = [df2_slot];
+                let async_draft = df2.draft_block_many_async_gpu(
+                    &mut df2_refs,
+                    &[anchor_token],
+                    &[pos0],
+                    n_drafts,
+                    &self.weights,
+                    pen_ptrs,
+                    draft_sp_arr.as_ref().map(|a| a.as_slice()),
+                    &self.stream,
+                )?;
+                unsafe {
+                    let meta_p = std::slice::from_raw_parts_mut(
+                        self.scratch.bridge_meta_pinned.as_mut_ptr()
+                            as *mut ffi::BarbatosQwen4DraftBridgeMeta,
+                        1,
+                    );
+                    meta_p[0] = ffi::BarbatosQwen4DraftBridgeMeta {
+                        anchor: anchor_token as i32,
+                        prev0: slot.ple_prev_tokens[0] as i32,
+                        prev1: slot.ple_prev_tokens[1] as i32,
+                        eos_id: slot.eos_token_id as i32,
+                        gpu_lane_idx: 0,
+                        pad: 0,
+                    };
                 }
-                (lkp, dists, valid)
-            } else {
-                match self.spec_method {
-                    SpecMethod::Dflash2 => {
-                        let has_pen = slot_has_active_penalties(slot, sampling);
-                        let pen_ptrs = if has_pen {
-                            let stage_rows = 1 + n_drafts;
-                            self.stage_penalties_for_single_slot(slot, sampling, stage_rows)?;
-                            // Mirror into `draft_pen_descs_dev` so B=1 and B>=2 DFlash2 drafts
-                            // share ONE constant `cached_pen_ptrs` triple (zero graph evictions!).
-                            let draft_desc_bytes = n_drafts
-                                * std::mem::size_of::<barbatos_cuda_sys::BarbatosLogitPenaltyDesc>();
-                            self.scratch.draft_pen_descs_dev.copy_from_host_async(
-                                &self.scratch.pen_descs_pinned.as_slice()[..draft_desc_bytes],
+                let meta_bytes = std::mem::size_of::<ffi::BarbatosQwen4DraftBridgeMeta>();
+                self.scratch.bridge_meta_dev.copy_from_host_async(
+                    &self.scratch.bridge_meta_pinned.as_slice()[..meta_bytes],
+                    &self.stream,
+                )?;
+                let ple_idx = self.ple_layer_idx()?;
+                let ple_const_opt: Option<ffi::BarbatosQwen4PleHashConst> = ple_idx
+                    .and_then(|idx| self.weights.layers[idx].ple.as_ref())
+                    .map(|ple_w| {
+                        let mut vs = [0i64; 16];
+                        let mut offs = [0i64; 16];
+                        for h in 0..16 {
+                            vs[h] = ple_w.vocab_sizes[h];
+                            offs[h] = ple_w.offsets[h];
+                        }
+                        ffi::BarbatosQwen4PleHashConst {
+                            multipliers: ple_w.multipliers,
+                            vocab_sizes: vs,
+                            offsets: offs,
+                        }
+                    });
+                let (ple_out_ptr, ple_const_ptr) = if let Some(ref pc) = ple_const_opt {
+                    (
+                        self.scratch.ple_row_ids.as_mut_ptr() as *mut u64,
+                        pc as *const ffi::BarbatosQwen4PleHashConst,
+                    )
+                } else {
+                    (std::ptr::null_mut(), std::ptr::null())
+                };
+                check(unsafe {
+                    ffi::barbatos_qwen4_bridge_draft_to_verify(
+                        self.scratch.bridge_meta_dev.as_ptr()
+                            as *const ffi::BarbatosQwen4DraftBridgeMeta,
+                        async_draft.ids_dev,
+                        std::ptr::null(),
+                        async_draft.q_ids_dev,
+                        async_draft.q_probs_dev,
+                        self.scratch.tok_ids.as_mut_ptr() as *mut i32,
+                        ple_out_ptr,
+                        if use_rejection {
+                            self.scratch.reject_draft_ids_dev.as_mut_ptr() as *mut i32
+                        } else {
+                            std::ptr::null_mut()
+                        },
+                        if use_rejection {
+                            self.scratch.reject_q_ids_dev.as_mut_ptr() as *mut i32
+                        } else {
+                            std::ptr::null_mut()
+                        },
+                        if use_rejection {
+                            self.scratch.reject_q_probs_dev.as_mut_ptr() as *mut f32
+                        } else {
+                            std::ptr::null_mut()
+                        },
+                        ple_const_ptr,
+                        1,
+                        n_drafts as i32,
+                        self.weights.geometry.n_vocab as i32,
+                        i32::from(use_rejection),
+                        self.stream.raw(),
+                    )
+                })?;
+                if use_rejection {
+                    unsafe {
+                        *(self.scratch.reject_valid_drafts_pinned.as_mut_ptr() as *mut i32) =
+                            n_drafts as i32;
+                    }
+                    self.scratch.reject_valid_drafts_dev.copy_from_host_async(
+                        &self.scratch.reject_valid_drafts_pinned.as_slice()[..4],
+                        &self.stream,
+                    )?;
+                }
+                zero_sync_used = true;
+                valid_drafts = n_drafts;
+                rows = 1 + n_drafts;
+            }
+            #[cfg(not(target_os = "linux"))]
+            unreachable!("can_zero_sync requires Linux CUDA")
+        } else {
+            let (d_ids, d_dists, v_drafts): (Vec<u32>, Vec<DraftTokenDist>, usize) =
+                if let Some(mut lkp) = lkp_hit {
+                    let (valid, verify_drafts) = plan_prompt_lookup_verify(lkp.len(), n_drafts);
+                    lkp.truncate(valid);
+                    let mut dists: Vec<DraftTokenDist> = lkp
+                        .iter()
+                        .map(|&t| DraftTokenDist::one_hot(t))
+                        .collect();
+                    if verify_drafts > valid {
+                        let pad_tok = slot.eos_token_id;
+                        lkp.resize(verify_drafts, pad_tok);
+                        dists.resize(verify_drafts, DraftTokenDist::one_hot(pad_tok));
+                    }
+                    (lkp, dists, valid)
+                } else {
+                    match self.spec_method {
+                        SpecMethod::Dflash2 => {
+                            let has_pen = slot_has_active_penalties(slot, sampling);
+                            let pen_ptrs = if has_pen {
+                                let stage_rows = 1 + n_drafts;
+                                self.stage_penalties_for_single_slot(slot, sampling, stage_rows)?;
+                                // Mirror into `draft_pen_descs_dev` so B=1 and B>=2 DFlash2 drafts
+                                // share ONE constant `cached_pen_ptrs` triple (zero graph evictions!).
+                                let draft_desc_bytes = n_drafts
+                                    * std::mem::size_of::<
+                                        barbatos_cuda_sys::BarbatosLogitPenaltyDesc,
+                                    >();
+                                self.scratch.draft_pen_descs_dev.copy_from_host_async(
+                                    &self.scratch.pen_descs_pinned.as_slice()[..draft_desc_bytes],
+                                    &self.stream,
+                                )?;
+                                penalties_staged_for_rows = stage_rows;
+                                Some(DraftPenaltyPtrs {
+                                    descs_dev: self.scratch.draft_pen_descs_dev.as_ptr(),
+                                    ids_dev: self.scratch.pen_ids_dev.as_ptr() as *const i32,
+                                    counts_dev: self.scratch.pen_counts_dev.as_ptr() as *const u16,
+                                })
+                            } else {
+                                None
+                            };
+                            let draft_sp = use_rejection.then(|| {
+                                let gpu_p = Self::make_sample_param_gpu(
+                                    sampling,
+                                    (pos0 as u64) ^ 0x4446_3251_0000_0001u64,
+                                    true,
+                                );
+                                (sampling, gpu_p)
+                            });
+                            let df2_slot = slot.spec.dflash2.as_mut().ok_or_else(|| {
+                                anyhow::anyhow!("DFlash2 slot state uninitialized during draft")
+                            })?;
+                            let df2 = self.dflash2.as_mut().unwrap();
+                            let (mut ids, confs, mut dists) = df2.draft_block_with_opts(
+                                df2_slot,
+                                anchor_token,
+                                pos0,
+                                n_drafts,
+                                &self.weights,
+                                pen_ptrs,
+                                draft_sp,
                                 &self.stream,
                             )?;
-                            penalties_staged_for_rows = stage_rows;
-                            Some(DraftPenaltyPtrs {
-                                descs_dev: self.scratch.draft_pen_descs_dev.as_ptr(),
-                                ids_dev: self.scratch.pen_ids_dev.as_ptr() as *const i32,
-                                counts_dev: self.scratch.pen_counts_dev.as_ptr() as *const u16,
-                            })
-                        } else {
-                            None
-                        };
-                        let draft_sp = use_rejection.then(|| {
-                            let gpu_p = Self::make_sample_param_gpu(
-                                sampling,
-                                (pos0 as u64) ^ 0x4446_3251_0000_0001u64,
-                                true,
-                            );
-                            (sampling, gpu_p)
-                        });
-                        let df2_slot = slot.spec.dflash2.as_mut().ok_or_else(|| {
-                            anyhow::anyhow!("DFlash2 slot state uninitialized during draft")
-                        })?;
-                        let df2 = self.dflash2.as_mut().unwrap();
-                        let (mut ids, confs, mut dists) = df2.draft_block_with_opts(
-                            df2_slot,
-                            anchor_token,
-                            pos0,
-                            n_drafts,
-                            &self.weights,
-                            pen_ptrs,
-                            draft_sp,
-                            &self.stream,
-                        )?;
-                        if conf_thresh > 0.0 && ids.len() > 1 {
-                            let mut keep = 1usize;
-                            while keep < ids.len() && confs[keep] >= conf_thresh {
-                                keep += 1;
+                            if conf_thresh > 0.0 && ids.len() > 1 {
+                                let mut keep = 1usize;
+                                while keep < ids.len() && confs[keep] >= conf_thresh {
+                                    keep += 1;
+                                }
+                                let bucketed = bucket_single_verify_drafts(keep, ids.len());
+                                ids.truncate(bucketed);
+                                dists.truncate(bucketed);
                             }
-                            let bucketed = bucket_single_verify_drafts(keep, ids.len());
-                            ids.truncate(bucketed);
-                            dists.truncate(bucketed);
+                            let valid = ids.len();
+                            (ids, dists, valid)
                         }
-                        let valid = ids.len();
-                        (ids, dists, valid)
+                        SpecMethod::None => unreachable!("can_spec is false for SpecMethod::None"),
                     }
-                    SpecMethod::None => unreachable!("can_spec is false for SpecMethod::None"),
-                }
-            };
-        let n_drafts = draft_ids.len();
-
-        let mut block = Vec::with_capacity(1 + n_drafts);
-        block.push(anchor_token);
-        block.extend_from_slice(&draft_ids);
-        let rows = block.len();
-        self.validate_tokens(&block, false)?;
+                };
+            draft_ids = d_ids;
+            draft_dists = d_dists;
+            valid_drafts = v_drafts;
+            block.reserve(1 + draft_ids.len());
+            block.push(anchor_token);
+            block.extend_from_slice(&draft_ids);
+            rows = block.len();
+            self.validate_tokens(&block, false)?;
+        }
+        let n_drafts = rows - 1;
         let end = pos0
             .checked_add(rows)
             .ok_or_else(|| anyhow::anyhow!("speculative_step_sampled pos overflow"))?;
@@ -627,81 +994,181 @@ impl Qwen4Executor {
             self.stage_penalties_for_single_slot(slot, sampling, rows)?;
         }
 
+        // Stage rejection distributions BEFORE verify graph launch when folded on-device accept
+        // runs on a non-zero-sync step (e.g., first graph capture or prompt-lookup hit).
+        #[cfg(not(target_os = "macos"))]
+        if single_on_device_accept && use_rejection && !zero_sync_used {
+            let d_bytes = n_drafts * 4;
+            let q_bytes = n_drafts * DRAFT_DIST_TOPK * 4;
+            unsafe {
+                let dids_p = std::slice::from_raw_parts_mut(
+                    self.scratch.reject_draft_ids_pinned.as_mut_ptr() as *mut i32,
+                    n_drafts,
+                );
+                let qids_p = std::slice::from_raw_parts_mut(
+                    self.scratch.reject_q_ids_pinned.as_mut_ptr() as *mut i32,
+                    n_drafts * DRAFT_DIST_TOPK,
+                );
+                let qprobs_p = std::slice::from_raw_parts_mut(
+                    self.scratch.reject_q_probs_pinned.as_mut_ptr() as *mut f32,
+                    n_drafts * DRAFT_DIST_TOPK,
+                );
+                for i in 0..n_drafts {
+                    dids_p[i] = draft_ids[i] as i32;
+                    let off = i * DRAFT_DIST_TOPK;
+                    qids_p[off..off + DRAFT_DIST_TOPK].copy_from_slice(&draft_dists[i].ids);
+                    qprobs_p[off..off + DRAFT_DIST_TOPK].copy_from_slice(&draft_dists[i].probs);
+                }
+                *(self.scratch.reject_valid_drafts_pinned.as_mut_ptr() as *mut i32) =
+                    valid_drafts as i32;
+            }
+            self.scratch.reject_draft_ids_dev.copy_from_host_async(
+                &self.scratch.reject_draft_ids_pinned.as_slice()[..d_bytes],
+                &self.stream,
+            )?;
+            self.scratch.reject_q_ids_dev.copy_from_host_async(
+                &self.scratch.reject_q_ids_pinned.as_slice()[..q_bytes],
+                &self.stream,
+            )?;
+            self.scratch.reject_q_probs_dev.copy_from_host_async(
+                &self.scratch.reject_q_probs_pinned.as_slice()[..q_bytes],
+                &self.stream,
+            )?;
+            self.scratch.reject_valid_drafts_dev.copy_from_host_async(
+                &self.scratch.reject_valid_drafts_pinned.as_slice()[..4],
+                &self.stream,
+            )?;
+        }
+
+        if single_on_device_accept {
+            // Stage single-lane PLE history pointer into `batch_ple_ptrs[0]` for folded GPU PLE rollback.
+            self.last_batch_ptrs_key = super::BatchPtrsCacheKey::None;
+            unsafe {
+                *(self.scratch.batch_ple_ptrs_pinned.as_mut_ptr() as *mut u64) =
+                    slot.ple_conv_hist.as_ptr() as u64;
+            }
+            self.scratch.batch_ple_ptrs.copy_from_host_async(
+                &self.scratch.batch_ple_ptrs_pinned.as_slice()[..8],
+                &self.stream,
+            )?;
+        }
+
+        // Pre-stage DFlash2 tap commit metadata so `commit_taps_batch` overlaps on `df2.side_stream`
+        // during target layers 36..39 + LM head (100% hidden!).
+        let overlap_spec: Option<OverlapTapCommitSpec> = if overlap_want {
+            if let (Some(ref mut df2), Some(ref df2_slot)) =
+                (self.dflash2.as_mut(), slot.spec.dflash2.as_ref())
+            {
+                df2.stage_commit_taps_batch_meta(
+                    &[df2_slot],
+                    &[0],
+                    &[rows],
+                    &[pos0],
+                    &self.stream,
+                )?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let spec_opts = ForwardSpecOpts {
+            skip_verify_sample_topkp: should_skip_verify_sample_topkp(use_rejection),
+            overlap_tap_commit: overlap_spec,
+        };
+
+        let eff_passes = self.effective_passes();
+        let (_, n_lin_visits, _) = barbatos_loader::Qwen4ModelGeometry::build_visits(
+            self.weights.geometry.n_layers,
+            self.loop_cfg.loop_start,
+            self.loop_cfg.loop_end,
+            eff_passes,
+            &self.weights.geometry.full_pattern,
+        );
+
         self.last_spec_slot_uid = None;
         self.last_spec_verify_rows = 0;
         self.last_spec_was_batch = false;
 
-        // 2. Batched target verification pass with per-step GDN/PLE snapshots + 5-layer tap capture!
-        //    Capture the ENTIRE 72-visit verify pass into a Blackwell CUDA Graph per `(loop_cfg, rows)`!
-        let use_verify_graph =
-            barbatos_cuda_sys::backend_caps().supports_graphs && qwen4_graphs_enabled();
+        // 2. Batched target verification pass (+ overlapped DFlash2 tap commit + folded on-device
+        //    accept/GDN/PLE commits when enabled) in ONE Blackwell CUDA Graph per `(cfg, slot, rows, mode)`!
         if use_verify_graph {
-            // Stage host-gathered PLE embeddings (<= 64 KiB) + token IDs (<= 32 B) + d_pos (4 B) async H2D via pinned memory
-            let ple_idx = self.ple_layer_idx()?;
-            if let Some(ple_w) = ple_idx.and_then(|idx| self.weights.layers[idx].ple.as_ref()) {
-                let row_ids = compute_ple_row_ids(
-                    &block,
-                    &mut slot.ple_prev_tokens,
-                    slot.eos_token_id,
-                    ple_w,
-                );
-                if self.weights.ple_table_gpu.is_some() {
-                    self.stage_ple_row_ids(&row_ids)?;
-                } else {
-                    let n_floats = row_ids.len() * 128;
-                    let n_bytes = n_floats * 4;
-                    if n_bytes <= self.scratch.ple_host_pinned.bytes() {
-                        let raw = &mut self.scratch.ple_host_pinned.as_mut_slice()[..n_bytes];
-                        let ple_slice: &mut [f32] = unsafe {
-                            std::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut f32, n_floats)
-                        };
-                        self.weights.pack.read_ple_rows_q4_0(&row_ids, ple_slice)?;
-                        self.scratch.ple_emb.copy_from_host_async(
-                            &self.scratch.ple_host_pinned.as_slice()[..n_bytes],
-                            &self.stream,
-                        )?;
+            if !zero_sync_used {
+                // Stage host-gathered PLE embeddings (<= 64 KiB) + token IDs (<= 32 B) async H2D via pinned memory
+                let ple_idx = self.ple_layer_idx()?;
+                if let Some(ple_w) = ple_idx.and_then(|idx| self.weights.layers[idx].ple.as_ref()) {
+                    let row_ids = compute_ple_row_ids(
+                        &block,
+                        &mut slot.ple_prev_tokens,
+                        slot.eos_token_id,
+                        ple_w,
+                    );
+                    if self.weights.ple_table_gpu.is_some() {
+                        self.stage_ple_row_ids(&row_ids)?;
                     } else {
-                        if self.ple_verify_host.len() < n_floats {
-                            self.ple_verify_host.resize(n_floats, 0.0f32);
+                        let n_floats = row_ids.len() * 128;
+                        let n_bytes = n_floats * 4;
+                        if n_bytes <= self.scratch.ple_host_pinned.bytes() {
+                            let raw = &mut self.scratch.ple_host_pinned.as_mut_slice()[..n_bytes];
+                            let ple_slice: &mut [f32] = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    raw.as_mut_ptr() as *mut f32,
+                                    n_floats,
+                                )
+                            };
+                            self.weights.pack.read_ple_rows_q4_0(&row_ids, ple_slice)?;
+                            self.scratch.ple_emb.copy_from_host_async(
+                                &self.scratch.ple_host_pinned.as_slice()[..n_bytes],
+                                &self.stream,
+                            )?;
+                        } else {
+                            if self.ple_verify_host.len() < n_floats {
+                                self.ple_verify_host.resize(n_floats, 0.0f32);
+                            }
+                            let ple_slice = &mut self.ple_verify_host[..n_floats];
+                            self.weights.pack.read_ple_rows_q4_0(&row_ids, ple_slice)?;
+                            let ple_bytes: &[u8] = unsafe {
+                                std::slice::from_raw_parts(
+                                    ple_slice.as_ptr() as *const u8,
+                                    n_bytes,
+                                )
+                            };
+                            self.scratch
+                                .ple_emb
+                                .copy_from_host_async(ple_bytes, &self.stream)?;
                         }
-                        let ple_slice = &mut self.ple_verify_host[..n_floats];
-                        self.weights.pack.read_ple_rows_q4_0(&row_ids, ple_slice)?;
-                        let ple_bytes: &[u8] = unsafe {
-                            std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_bytes)
-                        };
-                        self.scratch
-                            .ple_emb
-                            .copy_from_host_async(ple_bytes, &self.stream)?;
                     }
                 }
-            }
-            if self.weights.token_embd.is_none() {
-                let h = self.weights.geometry.n_embd;
-                let mut x_vec = vec![0.0f32; rows * h];
-                self.weights
-                    .pack
-                    .read_token_embd_rows_f32(&block[..rows], &mut x_vec)?;
-                let x_bytes: &[u8] = unsafe {
-                    std::slice::from_raw_parts(x_vec.as_ptr() as *const u8, x_vec.len() * 4)
-                };
-                self.scratch
-                    .x_emb
-                    .copy_from_host_async(x_bytes, &self.stream)?;
+                if self.weights.token_embd.is_none() {
+                    let h = self.weights.geometry.n_embd;
+                    let mut x_vec = vec![0.0f32; rows * h];
+                    self.weights
+                        .pack
+                        .read_token_embd_rows_f32(&block[..rows], &mut x_vec)?;
+                    let x_bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(x_vec.as_ptr() as *const u8, x_vec.len() * 4)
+                    };
+                    self.scratch
+                        .x_emb
+                        .copy_from_host_async(x_bytes, &self.stream)?;
+                }
+                unsafe {
+                    let tok_p = std::slice::from_raw_parts_mut(
+                        self.scratch.tok_ids_pinned.as_mut_ptr() as *mut i32,
+                        rows,
+                    );
+                    for (i, &t) in block.iter().enumerate() {
+                        tok_p[i] = t as i32;
+                    }
+                }
+                self.scratch.tok_ids.copy_from_host_async(
+                    &self.scratch.tok_ids_pinned.as_slice()[..rows * 4],
+                    &self.stream,
+                )?;
             }
             unsafe {
-                let tok_p = std::slice::from_raw_parts_mut(
-                    self.scratch.tok_ids_pinned.as_mut_ptr() as *mut i32,
-                    rows,
-                );
-                for (i, &t) in block.iter().enumerate() {
-                    tok_p[i] = t as i32;
-                }
                 *(self.scratch.d_pos_pinned.as_mut_ptr() as *mut i32) = pos0 as i32;
             }
-            self.scratch.tok_ids.copy_from_host_async(
-                &self.scratch.tok_ids_pinned.as_slice()[..rows * 4],
-                &self.stream,
-            )?;
             self.scratch.d_pos.copy_from_host_async(
                 &self.scratch.d_pos_pinned.as_slice()[..4],
                 &self.stream,
@@ -711,11 +1178,13 @@ impl Qwen4Executor {
             *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
             slot.last_loop_fp = cur_fp;
             slot.ensure_kv_writable_range(slot.pos, slot.pos + rows, &self.stream)?;
-            let capture_df2_taps = self.spec_method == SpecMethod::Dflash2;
+            let verify_mode =
+                spec_verify_mode(single_on_device_accept, use_rejection, overlap_spec.is_some());
             let gkey = (
                 self.graph_config_key_with_overlay(capture_df2_taps, overlay),
                 slot.slot_uid,
                 rows,
+                verify_mode,
             );
             let shape = GraphShape::new(GraphBank::SlotVerify, 1, rows, capture_df2_taps);
             let mut ran_via_graph = false;
@@ -748,18 +1217,32 @@ impl Qwen4Executor {
                     self.stream.sync()?;
                     measurement.synced();
                     CudaGraphExec::begin_capture(&self.stream)?;
-                    let cap_res = self.forward_chunk_inner(
-                        Qwen4SlotTarget::Single(slot),
-                        &block,
-                        false,
-                        true,
-                        true,
-                        None,
-                        true,
-                        capture_df2_taps,
-                        overlay,
-                        None,
-                    );
+                    let cap_res = self
+                        .forward_chunk_inner_with_spec_opts(
+                            Qwen4SlotTarget::Single(slot),
+                            &block,
+                            false,
+                            true,
+                            true,
+                            None,
+                            true,
+                            capture_df2_taps,
+                            overlay,
+                            None,
+                            spec_opts,
+                        )
+                        .and_then(|()| {
+                            #[cfg(target_os = "linux")]
+                            if single_on_device_accept {
+                                self.launch_single_spec_on_device_accept_and_commit(
+                                    slot,
+                                    rows,
+                                    n_lin_visits,
+                                    use_rejection,
+                                )?;
+                            }
+                            Ok(())
+                        });
                     measurement.recorded();
                     let graph = CudaGraphExec::end_capture(&self.stream);
                     measurement.instantiated();
@@ -775,7 +1258,8 @@ impl Qwen4Executor {
                             graph.launch(&self.stream)?;
                             slot.verify_graphs.insert(gkey, graph);
                             self.graph_probe.filled(
-                                shape, measurement,
+                                shape,
+                                measurement,
                                 before_insert.saturating_sub(slot.verify_graphs.len()),
                             );
                             slot.graph_captures += 1;
@@ -796,7 +1280,7 @@ impl Qwen4Executor {
                 }
             }
             if !ran_via_graph {
-                self.forward_chunk_inner(
+                self.forward_chunk_inner_with_spec_opts(
                     Qwen4SlotTarget::Single(slot),
                     &block,
                     false,
@@ -807,12 +1291,21 @@ impl Qwen4Executor {
                     capture_df2_taps,
                     overlay,
                     None,
+                    spec_opts,
                 )?;
+                #[cfg(target_os = "linux")]
+                if single_on_device_accept {
+                    self.launch_single_spec_on_device_accept_and_commit(
+                        slot,
+                        rows,
+                        n_lin_visits,
+                        use_rejection,
+                    )?;
+                }
             }
             slot.pos += rows;
         } else {
-            let capture_df2_taps = self.spec_method == SpecMethod::Dflash2;
-            self.forward_chunk_inner(
+            self.forward_chunk_inner_with_spec_opts(
                 Qwen4SlotTarget::Single(slot),
                 &block,
                 false,
@@ -823,156 +1316,233 @@ impl Qwen4Executor {
                 capture_df2_taps,
                 overlay,
                 None,
+                spec_opts,
             )?;
+            #[cfg(target_os = "linux")]
+            if single_on_device_accept {
+                self.launch_single_spec_on_device_accept_and_commit(
+                    slot,
+                    rows,
+                    n_lin_visits,
+                    use_rejection,
+                )?;
+            }
         }
 
-        // 3 & 4. Verification acceptance:
-        // - For `temperature <= 0.0` (greedy) or `BARBATOS_QWEN4_SPEC_REJECTION=0`: 100% bit-identical
-        //   greedy / exact-match fast path reading `verify_argmax` (<= 32 bytes!).
-        // - For `temperature > 0.0` with `BARBATOS_QWEN4_SPEC_REJECTION=1` (CUDA): exact Leviathan et al.
-        //   speculative rejection sampling on `verify_logits` (hot in Blackwell L2, ~14 us!).
-        let (accepted, n_committed): (Vec<u32>, usize) = if use_rejection {
-            #[cfg(not(target_os = "macos"))]
+        // 3, 4 & 5. Verification acceptance + GDN/PLE commit readback.
+        let (accepted, n_committed): (Vec<u32>, usize) = if single_on_device_accept {
+            #[cfg(target_os = "linux")]
             {
-                let d_bytes = n_drafts * 4;
-                let q_bytes = n_drafts * DRAFT_DIST_TOPK * 4;
-                unsafe {
-                    let dids_p = std::slice::from_raw_parts_mut(
-                        self.scratch.reject_draft_ids_pinned.as_mut_ptr() as *mut i32,
-                        n_drafts,
-                    );
-                    let qids_p = std::slice::from_raw_parts_mut(
-                        self.scratch.reject_q_ids_pinned.as_mut_ptr() as *mut i32,
-                        n_drafts * DRAFT_DIST_TOPK,
-                    );
-                    let qprobs_p = std::slice::from_raw_parts_mut(
-                        self.scratch.reject_q_probs_pinned.as_mut_ptr() as *mut f32,
-                        n_drafts * DRAFT_DIST_TOPK,
-                    );
-                    for i in 0..n_drafts {
-                        dids_p[i] = draft_ids[i] as i32;
-                        let off = i * DRAFT_DIST_TOPK;
-                        qids_p[off..off + DRAFT_DIST_TOPK].copy_from_slice(&draft_dists[i].ids);
-                        qprobs_p[off..off + DRAFT_DIST_TOPK].copy_from_slice(&draft_dists[i].probs);
-                    }
-                    *(self.scratch.reject_valid_drafts_pinned.as_mut_ptr() as *mut i32) =
-                        valid_drafts as i32;
+                if use_rejection {
+                    self.scratch.reject_out_tokens_dev.copy_to_host_async(
+                        &mut self.scratch.sample_out_pinned.as_mut_slice()[..rows * 4],
+                        &self.stream,
+                    )?;
+                } else {
+                    self.spec_snap
+                        .as_ref()
+                        .unwrap()
+                        .verify_argmax
+                        .copy_to_host_async(
+                            &mut self.scratch.sample_out_pinned.as_mut_slice()[..rows * 4],
+                            &self.stream,
+                        )?;
                 }
-                self.scratch.reject_draft_ids_dev.copy_from_host_async(
-                    &self.scratch.reject_draft_ids_pinned.as_slice()[..d_bytes],
-                    &self.stream,
-                )?;
-                self.scratch.reject_q_ids_dev.copy_from_host_async(
-                    &self.scratch.reject_q_ids_pinned.as_slice()[..q_bytes],
-                    &self.stream,
-                )?;
-                self.scratch.reject_q_probs_dev.copy_from_host_async(
-                    &self.scratch.reject_q_probs_pinned.as_slice()[..q_bytes],
-                    &self.stream,
-                )?;
-                self.scratch.reject_valid_drafts_dev.copy_from_host_async(
-                    &self.scratch.reject_valid_drafts_pinned.as_slice()[..4],
-                    &self.stream,
-                )?;
-                let snap = self.spec_snap.as_ref().unwrap();
-                check(unsafe {
-                    ffi::barbatos_spec_reject_verify_f32(
-                        snap.verify_logits.as_ptr() as *const f32,
-                        self.scratch.reject_draft_ids_dev.as_ptr() as *const i32,
-                        self.scratch.reject_q_ids_dev.as_ptr() as *const i32,
-                        self.scratch.reject_q_probs_dev.as_ptr() as *const f32,
-                        self.scratch.reject_valid_drafts_dev.as_ptr() as *const i32,
-                        self.scratch.sample_params_dev.as_ptr(),
-                        1,
-                        rows as i32,
-                        self.weights.geometry.n_vocab as i32,
-                        self.scratch.reject_out_tokens_dev.as_mut_ptr() as *mut i32,
-                        self.scratch.reject_keep_lens_dev.as_mut_ptr() as *mut i32,
-                        self.stream.raw(),
-                    )
-                })?;
-                self.scratch.reject_out_tokens_dev.copy_to_host_async(
-                    &mut self.scratch.sample_out_pinned.as_mut_slice()[..rows * 4],
-                    &self.stream,
-                )?;
                 self.scratch.reject_keep_lens_dev.copy_to_host_async(
                     &mut self.scratch.reject_keep_lens_pinned.as_mut_slice()[..4],
                     &self.stream,
                 )?;
+                if zero_sync_used {
+                    self.scratch.tok_ids.copy_to_host_async(
+                        &mut self.scratch.tok_ids_pinned.as_mut_slice()[..rows * 4],
+                        &self.stream,
+                    )?;
+                }
+                // Single sync covers zero-sync draft + verify + overlapped tap commit + on-device accept & GDN/PLE commits!
                 self.stream.sync()?;
+                if zero_sync_used {
+                    let toks_i32 = unsafe {
+                        std::slice::from_raw_parts(
+                            self.scratch.tok_ids_pinned.as_ptr() as *const i32,
+                            rows,
+                        )
+                    };
+                    block = toks_i32.iter().map(|&x| x.max(0) as u32).collect();
+                }
                 let keep_len = unsafe {
                     *(self.scratch.reject_keep_lens_pinned.as_ptr() as *const i32)
                 }
-                .clamp(1, (valid_drafts + 1) as i32) as usize;
+                .clamp(1, rows as i32) as usize;
                 let out_i32 = unsafe {
                     std::slice::from_raw_parts(
                         self.scratch.sample_out_pinned.as_ptr() as *const i32,
                         keep_len,
                     )
                 };
-                let accepted = out_i32.iter().map(|&t| t.max(0) as u32).collect();
+                let accepted: Vec<u32> = out_i32.iter().map(|&t| t.max(0) as u32).collect();
+                slot.pos = pos0 + keep_len;
+                slot.ple_prev_tokens = if keep_len >= 2 {
+                    [block[keep_len - 2], block[keep_len - 1]]
+                } else {
+                    [prev_ple_ctx[1], block[0]]
+                };
                 (accepted, keep_len)
             }
-            #[cfg(target_os = "macos")]
-            {
-                let _ = &draft_dists;
-                unreachable!("use_rejection is false on macOS")
-            }
+            #[cfg(not(target_os = "linux"))]
+            unreachable!("single_on_device_accept requires Linux CUDA")
         } else {
-            let _ = &draft_dists;
-            self.spec_snap
-                .as_ref()
-                .unwrap()
-                .verify_argmax
-                .copy_to_host_async(
-                    &mut self.scratch.sample_out_pinned.as_mut_slice()[..rows * 4],
-                    &self.stream,
-                )?;
-            self.stream.sync()?;
-            let target_i32 = unsafe {
-                std::slice::from_raw_parts(
-                    self.scratch.sample_out_pinned.as_ptr() as *const i32,
-                    rows,
-                )
-            };
-            let mut target_next = [0u32; QDF2_BLOCK];
-            for i in 0..rows {
-                target_next[i] = target_i32[i].max(0) as u32;
-            }
-            let mut accepted = Vec::with_capacity(valid_drafts + 1);
-            accepted.push(target_next[0]);
-            let mut n_committed = 1usize;
-            for i in 0..valid_drafts {
-                if draft_ids[i] == target_next[i] {
-                    n_committed += 1;
-                    accepted.push(target_next[i + 1]);
-                } else {
-                    break;
+            let (accepted, n_committed): (Vec<u32>, usize) = if use_rejection {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let d_bytes = n_drafts * 4;
+                    let q_bytes = n_drafts * DRAFT_DIST_TOPK * 4;
+                    unsafe {
+                        let dids_p = std::slice::from_raw_parts_mut(
+                            self.scratch.reject_draft_ids_pinned.as_mut_ptr() as *mut i32,
+                            n_drafts,
+                        );
+                        let qids_p = std::slice::from_raw_parts_mut(
+                            self.scratch.reject_q_ids_pinned.as_mut_ptr() as *mut i32,
+                            n_drafts * DRAFT_DIST_TOPK,
+                        );
+                        let qprobs_p = std::slice::from_raw_parts_mut(
+                            self.scratch.reject_q_probs_pinned.as_mut_ptr() as *mut f32,
+                            n_drafts * DRAFT_DIST_TOPK,
+                        );
+                        for i in 0..n_drafts {
+                            dids_p[i] = draft_ids[i] as i32;
+                            let off = i * DRAFT_DIST_TOPK;
+                            qids_p[off..off + DRAFT_DIST_TOPK].copy_from_slice(&draft_dists[i].ids);
+                            qprobs_p[off..off + DRAFT_DIST_TOPK]
+                                .copy_from_slice(&draft_dists[i].probs);
+                        }
+                        *(self.scratch.reject_valid_drafts_pinned.as_mut_ptr() as *mut i32) =
+                            valid_drafts as i32;
+                    }
+                    self.scratch.reject_draft_ids_dev.copy_from_host_async(
+                        &self.scratch.reject_draft_ids_pinned.as_slice()[..d_bytes],
+                        &self.stream,
+                    )?;
+                    self.scratch.reject_q_ids_dev.copy_from_host_async(
+                        &self.scratch.reject_q_ids_pinned.as_slice()[..q_bytes],
+                        &self.stream,
+                    )?;
+                    self.scratch.reject_q_probs_dev.copy_from_host_async(
+                        &self.scratch.reject_q_probs_pinned.as_slice()[..q_bytes],
+                        &self.stream,
+                    )?;
+                    self.scratch.reject_valid_drafts_dev.copy_from_host_async(
+                        &self.scratch.reject_valid_drafts_pinned.as_slice()[..4],
+                        &self.stream,
+                    )?;
+                    let snap = self.spec_snap.as_ref().unwrap();
+                    check(unsafe {
+                        ffi::barbatos_spec_reject_verify_f32(
+                            snap.verify_logits.as_ptr() as *const f32,
+                            self.scratch.reject_draft_ids_dev.as_ptr() as *const i32,
+                            self.scratch.reject_q_ids_dev.as_ptr() as *const i32,
+                            self.scratch.reject_q_probs_dev.as_ptr() as *const f32,
+                            self.scratch.reject_valid_drafts_dev.as_ptr() as *const i32,
+                            self.scratch.sample_params_dev.as_ptr(),
+                            1,
+                            rows as i32,
+                            self.weights.geometry.n_vocab as i32,
+                            self.scratch.reject_out_tokens_dev.as_mut_ptr() as *mut i32,
+                            self.scratch.reject_keep_lens_dev.as_mut_ptr() as *mut i32,
+                            self.stream.raw(),
+                        )
+                    })?;
+                    self.scratch.reject_out_tokens_dev.copy_to_host_async(
+                        &mut self.scratch.sample_out_pinned.as_mut_slice()[..rows * 4],
+                        &self.stream,
+                    )?;
+                    self.scratch.reject_keep_lens_dev.copy_to_host_async(
+                        &mut self.scratch.reject_keep_lens_pinned.as_mut_slice()[..4],
+                        &self.stream,
+                    )?;
+                    self.stream.sync()?;
+                    let keep_len = unsafe {
+                        *(self.scratch.reject_keep_lens_pinned.as_ptr() as *const i32)
+                    }
+                    .clamp(1, (valid_drafts + 1) as i32) as usize;
+                    let out_i32 = unsafe {
+                        std::slice::from_raw_parts(
+                            self.scratch.sample_out_pinned.as_ptr() as *const i32,
+                            keep_len,
+                        )
+                    };
+                    let accepted = out_i32.iter().map(|&t| t.max(0) as u32).collect();
+                    (accepted, keep_len)
                 }
-            }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = &draft_dists;
+                    unreachable!("use_rejection is false on macOS")
+                }
+            } else {
+                let _ = &draft_dists;
+                self.spec_snap
+                    .as_ref()
+                    .unwrap()
+                    .verify_argmax
+                    .copy_to_host_async(
+                        &mut self.scratch.sample_out_pinned.as_mut_slice()[..rows * 4],
+                        &self.stream,
+                    )?;
+                self.stream.sync()?;
+                let target_i32 = unsafe {
+                    std::slice::from_raw_parts(
+                        self.scratch.sample_out_pinned.as_ptr() as *const i32,
+                        rows,
+                    )
+                };
+                let mut target_next = [0u32; QDF2_BLOCK];
+                for i in 0..rows {
+                    target_next[i] = target_i32[i].max(0) as u32;
+                }
+                let mut accepted = Vec::with_capacity(valid_drafts + 1);
+                accepted.push(target_next[0]);
+                let mut n_committed = 1usize;
+                for i in 0..valid_drafts {
+                    if draft_ids[i] == target_next[i] {
+                        n_committed += 1;
+                        accepted.push(target_next[i + 1]);
+                    } else {
+                        break;
+                    }
+                }
+                (accepted, n_committed)
+            };
+
+            // Legacy host-driven GPU commit/replay of GDN SSM (0..n_committed) + conv/PLE rollback
+            self.commit_verify_step(
+                slot,
+                pos0,
+                prev_ple_ctx,
+                &block[..n_committed],
+                n_committed < rows,
+                false,
+            )?;
             (accepted, n_committed)
         };
-
-        // 5. Single-launch GPU commit/replay of GDN SSM (0..n_committed) + conv/PLE rollback if any draft rejected
-        self.commit_verify_step(
-            slot,
-            pos0,
-            prev_ple_ctx,
-            &block[..n_committed],
-            n_committed < rows,
-            false,
-        )?;
         self.last_spec_slot_uid = Some(slot.slot_uid);
         self.last_spec_verify_rows = rows;
         self.last_spec_was_batch = false;
 
-        // 6. Commit the `n_committed` verified target state into the active drafter
+        // 6. Commit/finalize the `n_committed` verified target state into the active drafter
         match self.spec_method {
             SpecMethod::Dflash2 => {
-                let backend = Qwen4DraftBackend::stream_only(&self.stream);
                 let df2 = self.dflash2.as_mut().unwrap();
-                df2.on_commit(&mut slot.spec, 0, n_committed, pos0, &backend)?;
-                df2.on_rollback(&mut slot.spec, pos0 + n_committed);
+                if overlap_spec.is_some() {
+                    if let Some(ref mut df2_slot) = slot.spec.dflash2 {
+                        df2_slot.note(pos0, rows);
+                        df2_slot.truncate_hi(pos0 + n_committed);
+                    }
+                } else {
+                    let backend = Qwen4DraftBackend::stream_only(&self.stream);
+                    df2.on_commit(&mut slot.spec, 0, n_committed, pos0, &backend)?;
+                    df2.on_rollback(&mut slot.spec, pos0 + n_committed);
+                }
                 df2.record_accept(1, n_committed as u64);
             }
             SpecMethod::None => {}
@@ -1131,9 +1701,16 @@ impl Qwen4Executor {
         let use_rejection = cfg!(not(target_os = "macos"))
             && spec_rejection_enabled()
             && samplings.iter().any(|s| s.temperature > 0.0);
-        static ON_DEVICE_ACCEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on_device_accept = *ON_DEVICE_ACCEPT
-            .get_or_init(|| std::env::var("BARBATOS_QWEN4_ON_DEVICE_ACCEPT").as_deref() == Ok("1"));
+        let on_device_accept = on_device_accept_enabled();
+        let is_cuda = barbatos_cuda_sys::backend_caps().backend_kind
+            == barbatos_cuda_sys::GpuBackendKind::Cuda;
+        let overlap_want = overlap_tap_commit_enabled()
+            && is_cuda
+            && self.spec_method == SpecMethod::Dflash2
+            && self.dflash2.is_some()
+            && slots
+                .iter()
+                .all(|s| s.spec.dflash2.as_ref().map(|d| d.cap == QDF2_RING_CAP).unwrap_or(false));
         let mut shadow = [None; QWEN4_BATCH_SPEC_MAX_B_SPEC24];
         let mut drafts_opt: Vec<Option<Vec<u32>>> = vec![None; b_len];
         let mut draft_dists_opt: Vec<Option<Vec<DraftTokenDist>>> = vec![None; b_len];
@@ -1145,10 +1722,11 @@ impl Qwen4Executor {
                         .prompt_lookup_index
                         .query_and_sync(histories[bi], anchors[bi], n_drafts)
                 {
-                    if lkp.len() == n_drafts {
-                        let dists = lkp.iter().map(|&t| DraftTokenDist::one_hot(t)).collect();
-                        drafts_opt[bi] = Some(lkp);
-                        draft_dists_opt[bi] = Some(dists);
+                    if let Some((padded_ids, padded_dists)) =
+                        pad_batch_lookup_drafts(lkp, n_drafts, slots[bi].eos_token_id)
+                    {
+                        drafts_opt[bi] = Some(padded_ids);
+                        draft_dists_opt[bi] = Some(padded_dists);
                         continue;
                     }
                 }
@@ -1157,7 +1735,7 @@ impl Qwen4Executor {
             self.last_batch_gpu_mask[bi] = true;
         }
 
-        let accept_mode = batch_spec_accept_mode(on_device_accept, use_rejection);
+        let accept_mode = spec_verify_mode(on_device_accept, use_rejection, overlap_want);
         let graph_key_pre = (
             self.graph_config_key_with_overlay(true, overlay),
             k_steps,
@@ -1794,8 +2372,39 @@ impl Qwen4Executor {
         #[cfg(target_os = "macos")]
         let _ = &dists_per_lane;
 
-        // 3. Launch (or capture once) the ENTIRE 40-layer Batched Speculative Verify pass (+ folded
-        //    on-device accept/reject + GDN SSM/conv + PLE conv commits when ON_DEVICE_ACCEPT=1!)
+        // Pre-stage DFlash2 tap commit metadata so `commit_taps_batch` overlaps on `df2.side_stream`
+        // during target layers 36..39 + LM head (100% hidden!) for all `B * K` verify rows.
+        let overlap_spec: Option<OverlapTapCommitSpec> = if overlap_want {
+            if let Some(ref mut df2) = self.dflash2 {
+                let df2_slots_opt: Option<Vec<&crate::qwen4_dflash2::Qwen4Dflash2SlotState>> =
+                    slots.iter().map(|s| s.spec.dflash2.as_ref()).collect();
+                if let Some(df2_slots_ref) = df2_slots_opt {
+                    let row0s: Vec<usize> = (0..b_len).map(|bi| bi * k_steps).collect();
+                    let counts = vec![k_steps; b_len];
+                    df2.stage_commit_taps_batch_meta(
+                        &df2_slots_ref,
+                        &row0s,
+                        &counts,
+                        &pos0s,
+                        &self.stream,
+                    )?
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let spec_opts = ForwardSpecOpts {
+            skip_verify_sample_topkp: should_skip_verify_sample_topkp(use_rejection),
+            overlap_tap_commit: overlap_spec,
+        };
+        let accept_mode = spec_verify_mode(on_device_accept, use_rejection, overlap_spec.is_some());
+
+        // 3. Launch (or capture once) the ENTIRE 40-layer Batched Speculative Verify pass (+ overlapped
+        //    DFlash2 tap commit + folded on-device accept/reject & GDN/PLE commits when enabled!)
         //    into ONE slot-UID-agnostic CUDA Graph keyed by `(cfg_key, k_steps, b_len, accept_mode)`!
         let cur_fp = self.loop_fingerprint();
         *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
@@ -1842,7 +2451,7 @@ impl Qwen4Executor {
                     measurement.synced();
                     CudaGraphExec::begin_capture(&self.stream)?;
                     let cap_res = self
-                        .forward_chunk_inner(
+                        .forward_chunk_inner_with_spec_opts(
                             Qwen4SlotTarget::BatchSpec { slots, k_steps },
                             &flat_tokens,
                             false,
@@ -1853,6 +2462,7 @@ impl Qwen4Executor {
                             true,
                             overlay,
                             None,
+                            spec_opts,
                         )
                         .and_then(|()| {
                             if on_device_accept {
@@ -1902,7 +2512,7 @@ impl Qwen4Executor {
             }
         }
         if !ran_via_graph {
-            self.forward_chunk_inner(
+            self.forward_chunk_inner_with_spec_opts(
                 Qwen4SlotTarget::BatchSpec { slots, k_steps },
                 &flat_tokens,
                 false,
@@ -1913,6 +2523,7 @@ impl Qwen4Executor {
                 true,
                 overlay,
                 None,
+                spec_opts,
             )?;
             if on_device_accept {
                 self.launch_batch_spec_on_device_accept_and_commit(
@@ -1933,7 +2544,12 @@ impl Qwen4Executor {
         let st = self.stream.raw();
         let ple_step_elems = g.hc_count * g.n_embd * 9;
         let ple_step_bytes = ple_step_elems * 4;
-        let ple_lane_bytes = (QWEN4_BATCH_SPEC_MAX_K - 1) * ple_step_bytes;
+        let ple_lane_bytes = self
+            .batch_spec
+            .as_ref()
+            .map(|b| b.ple_max_snaps)
+            .unwrap_or(qwen4_batch_spec_max_k() - 1)
+            * ple_step_bytes;
 
         let (t_verify_ms, t_s2, keep_lens_h, results) = if on_device_accept {
             {
@@ -2237,23 +2853,35 @@ impl Qwen4Executor {
             (t_verify_ms, t_s2, keep_lens_h, results)
         };
 
-        // 7. Commit ALL lanes' `keep_len` verified target taps into their DFlash2 5-layer KV rings
-        //    in ONE batched 6-launch pass (reads fc & 5x wk/wv ONCE instead of B×!).
+        // 7. Commit/finalize ALL lanes' verified target taps into their DFlash2 5-layer KV rings
+        //    (when overlapped on `df2.side_stream`, taps for `0..k_steps` are already committed;
+        //     we simply advance `note(pos0, k_steps)` and `truncate_hi(pos0 + keep_len)`!).
         {
-            let backend = Qwen4DraftBackend::stream_only(&self.stream);
             let df2 = self
                 .dflash2
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("DFlash2 runtime not attached for commit"))?;
-            let start_idxs: Vec<usize> = (0..b_len).map(|bi| bi * k_steps).collect();
             let counts: Vec<usize> = keep_lens_h.iter().map(|&k| k as usize).collect();
-            let mut spec_refs: Vec<&mut super::slot::Qwen4SpecSlotState> =
-                slots.iter_mut().map(|s| &mut s.spec).collect();
-            df2.on_commit_batch(&mut spec_refs, &start_idxs, &counts, &pos0s, &backend)?;
-            for (bi, spec) in spec_refs.iter_mut().enumerate() {
-                let keep_len = counts[bi];
-                df2.on_rollback(spec, pos0s[bi] + keep_len);
-                df2.record_accept(b_len, keep_len as u64);
+            if overlap_spec.is_some() {
+                for (bi, s) in slots.iter_mut().enumerate() {
+                    let keep_len = counts[bi];
+                    if let Some(ref mut df2_slot) = s.spec.dflash2 {
+                        df2_slot.note(pos0s[bi], k_steps);
+                        df2_slot.truncate_hi(pos0s[bi] + keep_len);
+                    }
+                    df2.record_accept(b_len, keep_len as u64);
+                }
+            } else {
+                let backend = Qwen4DraftBackend::stream_only(&self.stream);
+                let start_idxs: Vec<usize> = (0..b_len).map(|bi| bi * k_steps).collect();
+                let mut spec_refs: Vec<&mut super::slot::Qwen4SpecSlotState> =
+                    slots.iter_mut().map(|s| &mut s.spec).collect();
+                df2.on_commit_batch(&mut spec_refs, &start_idxs, &counts, &pos0s, &backend)?;
+                for (bi, spec) in spec_refs.iter_mut().enumerate() {
+                    let keep_len = counts[bi];
+                    df2.on_rollback(spec, pos0s[bi] + keep_len);
+                    df2.record_accept(b_len, keep_len as u64);
+                }
             }
         }
         if prof_b {
@@ -2566,9 +3194,7 @@ impl Qwen4Executor {
         )?;
 
         // 4. Speculative acceptance + GDN/PLE commit/rollback (reusing the BatchSpec kernels!).
-        static ON_DEVICE_ACCEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on_device_accept = *ON_DEVICE_ACCEPT
-            .get_or_init(|| std::env::var("BARBATOS_QWEN4_ON_DEVICE_ACCEPT").as_deref() == Ok("1"));
+        let on_device_accept = on_device_accept_enabled();
         let eff_passes = self.effective_passes();
         let (_, n_lin_visits, _) = barbatos_loader::Qwen4ModelGeometry::build_visits(
             self.weights.geometry.n_layers,
@@ -2581,7 +3207,12 @@ impl Qwen4Executor {
         let st = self.stream.raw();
         let ple_step_elems = g.hc_count * g.n_embd * 9;
         let ple_step_bytes = ple_step_elems * 4;
-        let ple_lane_bytes = (QWEN4_BATCH_SPEC_MAX_K - 1) * ple_step_bytes;
+        let ple_lane_bytes = self
+            .batch_spec
+            .as_ref()
+            .map(|b| b.ple_max_snaps)
+            .unwrap_or(qwen4_batch_spec_max_k() - 1)
+            * ple_step_bytes;
 
         let (keep_lens_h, results) = if on_device_accept {
             // When `token_embd` is GPU-resident, `scratch.tok_ids[p_len..p_len+dec_rows]` already
@@ -2670,7 +3301,7 @@ impl Qwen4Executor {
                         bsnap.keep_lens_dev.as_ptr() as *const i32,
                         b_len as i32,
                         k_steps as i32,
-                        (QWEN4_BATCH_SPEC_MAX_K - 1) as i32,
+                        bsnap.ple_max_snaps as i32,
                         ple_step_elems as i32,
                         st,
                     )
@@ -2923,7 +3554,7 @@ pub(crate) fn mixed_spec_draft_count(
         return 0;
     }
     let policy = if b_len == 1 {
-        QWEN4_BATCH_SPEC_MAX_K - 1
+        qwen4_batch_spec_max_k() - 1
     } else {
         super::batch_draft_limit(b_len, spec_max_b)
     };
@@ -3171,10 +3802,52 @@ mod bm_draft_tests {
     }
 
     #[test]
-    fn batch_spec_accept_mode_distinguishes_disabled_exact_and_rejection() {
-        assert_eq!(super::batch_spec_accept_mode(false, false), 0);
-        assert_eq!(super::batch_spec_accept_mode(false, true), 0);
-        assert_eq!(super::batch_spec_accept_mode(true, false), 1);
-        assert_eq!(super::batch_spec_accept_mode(true, true), 2);
+    fn spec_verify_mode_distinguishes_all_eight_combinations_and_topkp_skip() {
+        let mut seen = std::collections::HashSet::new();
+        for oda in [false, true] {
+            for rej in [false, true] {
+                for ov in [false, true] {
+                    let m = super::spec_verify_mode(oda, rej, ov);
+                    assert!(
+                        seen.insert(m),
+                        "collision for oda={oda} rej={rej} ov={ov} -> {m}"
+                    );
+                    assert_eq!(super::should_skip_verify_sample_topkp(rej), rej);
+                }
+            }
+        }
+        assert_eq!(seen.len(), 8);
+        assert_eq!(super::spec_verify_mode(false, false, false), 0);
+        assert_eq!(super::spec_verify_mode(true, false, false), 1);
+        assert_eq!(super::spec_verify_mode(true, true, false), 2);
+        assert_eq!(super::spec_verify_mode(false, true, false), 3);
+        assert_eq!(super::spec_verify_mode(false, false, true), 4);
+        assert_eq!(super::spec_verify_mode(true, false, true), 5);
+        assert_eq!(super::spec_verify_mode(true, true, true), 6);
+        assert_eq!(super::spec_verify_mode(false, true, true), 7);
+    }
+
+    #[test]
+    fn pad_batch_lookup_drafts_preserves_partial_hits_and_pads_with_eos() {
+        let eos = 151_645u32;
+        assert!(super::pad_batch_lookup_drafts(vec![], 7, eos).is_none());
+        assert!(super::pad_batch_lookup_drafts(vec![10, 20], 0, eos).is_none());
+
+        // Partial 4-token hit for n_drafts=7 -> padded to 7 with eos (one-hot dists)
+        let (ids, dists) = super::pad_batch_lookup_drafts(vec![10, 20, 30, 40], 7, eos).unwrap();
+        assert_eq!(ids, vec![10, 20, 30, 40, eos, eos, eos]);
+        assert_eq!(dists.len(), 7);
+        for (tok, dist) in ids.iter().zip(dists.iter()) {
+            assert_eq!(dist.ids[0], *tok as i32);
+            assert!((dist.probs[0] - 1.0).abs() < 1e-6);
+        }
+
+        // Exact 7-token hit stays unchanged; oversized hit truncates cleanly.
+        let (ids7, _) =
+            super::pad_batch_lookup_drafts(vec![1, 2, 3, 4, 5, 6, 7], 7, eos).unwrap();
+        assert_eq!(ids7, vec![1, 2, 3, 4, 5, 6, 7]);
+        let (ids5, _) =
+            super::pad_batch_lookup_drafts(vec![1, 2, 3, 4, 5, 6, 7], 5, eos).unwrap();
+        assert_eq!(ids5, vec![1, 2, 3, 4, 5]);
     }
 }

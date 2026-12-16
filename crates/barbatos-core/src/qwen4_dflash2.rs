@@ -60,7 +60,7 @@ pub(crate) fn draft_fits_one_launch(b: usize, drafts: usize, max_b: usize) -> bo
         && (1..=QDF2_MAX_DRAFTS).contains(&drafts)
         && b * drafts <= QDF2_MAX_BATCH_DRAFTS
 }
-pub const QDF2_MAX_BATCH_DRAFTS: usize = 24;
+pub const QDF2_MAX_BATCH_DRAFTS: usize = 32;
 pub const QDF2_MAX_COMMIT_LANES: usize = 24;
 pub const QDF2_MAX_COMMIT_ROWS: usize = 409;
 
@@ -111,6 +111,64 @@ mod wide_spec_tests {
         assert!(!commit_taps_graph_eligible(false, true, 8));
         assert!(!commit_taps_graph_eligible(true, false, 8));
     }
+
+    #[test]
+    fn df2_min_warm_parsing_and_can_draft_bounds() {
+        assert_eq!(parse_df2_min_warm(None), QDF2_DEFAULT_MIN_WARM);
+        assert_eq!(parse_df2_min_warm(Some("")), QDF2_DEFAULT_MIN_WARM);
+        assert_eq!(parse_df2_min_warm(Some("bad")), QDF2_DEFAULT_MIN_WARM);
+        assert_eq!(parse_df2_min_warm(Some("0")), 1);
+        assert_eq!(parse_df2_min_warm(Some("16")), 16);
+        assert_eq!(parse_df2_min_warm(Some("64")), 64);
+        assert_eq!(parse_df2_min_warm(Some("99999")), QDF2_RING_CAP);
+
+        // From pos 0 (`lo == 0`): ready immediately at pos >= 1 regardless of min_warm.
+        assert!(!can_draft_bounds(0, 0, 0, 16));
+        assert!(can_draft_bounds(0, 1, 1, 16));
+        assert!(can_draft_bounds(0, 10, 10, 64));
+
+        // Post-reset (`lo > 0`): requires `hi - lo >= min_warm` (16 default instead of 64!).
+        assert!(!can_draft_bounds(500, 515, 515, 16));
+        assert!(can_draft_bounds(500, 516, 516, 16));
+        assert!(!can_draft_bounds(500, 516, 516, 64));
+        assert!(can_draft_bounds(500, 564, 564, 64));
+        // Out-of-window pos must return false.
+        assert!(!can_draft_bounds(500, 520, 521, 16));
+        assert!(!can_draft_bounds(500, 520, 500, 16));
+    }
+
+    #[test]
+    fn overlap_commit_note_and_truncate_hi_ring_invariants() {
+        let cap = QDF2_RING_CAP; // 4096
+        // 1. Start of conversation: pos0=0, verify K=8, keep_len=3
+        let (lo, hi) = ring_note_bounds(0, 0, cap, 0, 8);
+        assert_eq!((lo, hi), (0, 8));
+        let (lo, hi) = ring_truncate_hi_bounds(lo, hi, 3);
+        assert_eq!((lo, hi), (0, 3));
+        assert!(can_draft_bounds(lo, hi, 3, 16));
+
+        // 2. Post-reset warm-up: lo=100, hi=112, pos0=112, verify K=8, keep_len=4 -> 16 warm tokens!
+        let (lo, hi) = ring_note_bounds(100, 112, cap, 112, 8);
+        assert_eq!((lo, hi), (100, 120));
+        let (lo, hi) = ring_truncate_hi_bounds(lo, hi, 116);
+        assert_eq!((lo, hi), (100, 116));
+        assert!(can_draft_bounds(lo, hi, 116, 16));
+
+        // 3. Wraparound boundary: lo=0, hi=4092, pos0=4092, verify K=8 writes indices 0..4,
+        //    keep_len=2 -> lo advances to 4 (reflecting physical ring overwrite), hi truncates to 4094,
+        //    and live ring window is 4090 tokens (>> 2048 sliding window!).
+        let (lo, hi) = ring_note_bounds(0, 4092, cap, 4092, 8);
+        assert_eq!((lo, hi), (4, 4100));
+        let (lo, hi) = ring_truncate_hi_bounds(lo, hi, 4094);
+        assert_eq!((lo, hi), (4, 4094));
+        assert_eq!(hi - lo, 4090);
+        assert!(hi - lo >= 2048);
+        assert!(can_draft_bounds(lo, hi, 4094, 16));
+
+        // 4. Truncate below lo clamps cleanly without lo > hi inversion.
+        let (lo, hi) = ring_truncate_hi_bounds(200, 210, 150);
+        assert_eq!((lo, hi), (150, 150));
+    }
 }
 
 pub const QDF2_SPECIAL_START: usize = 248_044;
@@ -123,6 +181,78 @@ pub const QDF2_RANK: usize = 256;
 pub const QDF2_TOPK: usize = 16;
 pub const QDF2_TOP_CHUNK: usize = 4096;
 pub const QDF2_RING_CAP: usize = 4096;
+
+/// Default minimum warm-context tokens after a DFlash2 KV ring reset (`lo > 0`)
+/// before drafting resumes (`BARBATOS_QWEN4_DF2_MIN_WARM`, default `16`).
+pub const QDF2_DEFAULT_MIN_WARM: usize = 16;
+
+#[inline]
+pub(crate) fn parse_df2_min_warm(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(1, QDF2_RING_CAP))
+        .unwrap_or(QDF2_DEFAULT_MIN_WARM)
+}
+
+#[inline]
+pub fn qdf2_min_warm() -> usize {
+    static MIN_WARM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN_WARM.get_or_init(|| {
+        let raw = std::env::var("BARBATOS_QWEN4_DF2_MIN_WARM").ok();
+        parse_df2_min_warm(raw.as_deref())
+    })
+}
+
+/// Pure ring-window update for `note(pos0, rows)` on a ring of capacity `cap`.
+#[inline]
+pub(crate) fn ring_note_bounds(
+    lo: i64,
+    hi: i64,
+    cap: usize,
+    pos0: usize,
+    rows: usize,
+) -> (i64, i64) {
+    if rows == 0 {
+        return (lo, hi);
+    }
+    let cap_i = cap as i64;
+    let p0 = pos0 as i64;
+    let end = p0 + rows as i64;
+    let start = if rows as i64 > cap_i { end - cap_i } else { p0 };
+    let new_lo = if p0 == 0 || start > hi || end < lo {
+        start
+    } else {
+        lo.min(start).max(end - cap_i)
+    };
+    (new_lo, end)
+}
+
+/// Pure ring-window update for `truncate_hi(new_hi)`.
+#[inline]
+pub(crate) fn ring_truncate_hi_bounds(lo: i64, hi: i64, new_hi: usize) -> (i64, i64) {
+    let nh = new_hi as i64;
+    if nh < hi {
+        (lo.min(nh), nh)
+    } else {
+        (lo, hi)
+    }
+}
+
+/// Pure readiness check for `Qwen4Dflash2SlotState::can_draft`.
+#[inline]
+pub(crate) fn can_draft_bounds(lo: i64, hi: i64, pos: usize, min_warm: usize) -> bool {
+    let p = pos as i64;
+    let has_ctx = lo == 0 || (hi - lo) >= (min_warm as i64);
+    has_ctx && p >= 1 && p - 1 < hi && p - 1 >= lo
+}
+
+/// Pre-staged metadata descriptor for overlapped DFlash2 `commit_taps_batch` execution on
+/// `df2.side_stream` during target layers 36..39 + LM head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OverlapTapCommitSpec {
+    pub ring_stride: usize,
+    pub total_rows: usize,
+    pub cap0: usize,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Qwen4TapMode {
@@ -1146,35 +1276,19 @@ impl Qwen4Dflash2SlotState {
     }
 
     pub fn note(&mut self, pos0: usize, rows: usize) {
-        if rows == 0 {
-            return;
-        }
-        let cap = self.cap as i64;
-        let p0 = pos0 as i64;
-        let end = p0 + rows as i64;
-        let start = if rows as i64 > cap { end - cap } else { p0 };
-        if p0 == 0 || start > self.hi || end < self.lo {
-            self.lo = start;
-        } else {
-            self.lo = self.lo.min(start).max(end - cap);
-        }
-        self.hi = end;
+        let (lo, hi) = ring_note_bounds(self.lo, self.hi, self.cap, pos0, rows);
+        self.lo = lo;
+        self.hi = hi;
     }
 
     pub fn truncate_hi(&mut self, new_hi: usize) {
-        let nh = new_hi as i64;
-        if nh < self.hi {
-            self.hi = nh;
-            if self.lo > self.hi {
-                self.lo = self.hi;
-            }
-        }
+        let (lo, hi) = ring_truncate_hi_bounds(self.lo, self.hi, new_hi);
+        self.lo = lo;
+        self.hi = hi;
     }
 
     pub fn can_draft(&self, pos: usize) -> bool {
-        let p = pos as i64;
-        let has_ctx = self.lo == 0 || (self.hi - self.lo) >= 64;
-        has_ctx && p >= 1 && p - 1 < self.hi && p - 1 >= self.lo
+        can_draft_bounds(self.lo, self.hi, pos, qdf2_min_warm())
     }
 
     fn save_ring_snap(
@@ -2008,6 +2122,149 @@ impl Qwen4Dflash2Runtime {
         Ok(())
     }
 
+    /// Pre-stage `commit_meta_dev` and per-layer KV ring pointers onto `primary_stream` so
+    /// `fork_overlapped_commit_taps_batch` can launch the entire 5-layer tap commit on
+    /// `self.side_stream` right after tap #4 finishes (overlapped with target layers 36..39 + LM head).
+    /// Returns `Ok(None)` if the batch/rows are ineligible for fused commit (caller falls back to
+    /// post-accept `commit_taps_batch`).
+    pub(crate) fn stage_commit_taps_batch_meta(
+        &mut self,
+        df2_slots: &[&Qwen4Dflash2SlotState],
+        row0s: &[usize],
+        counts: &[usize],
+        pos0s: &[usize],
+        primary_stream: &CudaStream,
+    ) -> Result<Option<OverlapTapCommitSpec>> {
+        let batch = df2_slots.len();
+        if batch == 0
+            || batch != row0s.len()
+            || batch != counts.len()
+            || batch != pos0s.len()
+            || batch > QDF2_MAX_COMMIT_LANES
+        {
+            return Ok(None);
+        }
+        let total_rows = match counts
+            .iter()
+            .try_fold(0usize, |n, &count| n.checked_add(count))
+        {
+            Some(r) if r > 0 => r,
+            _ => return Ok(None),
+        };
+        let n_layers = self.weights.layers.len().max(1);
+        let max_fused = fused_commit_limit(self.max_exec_rows, n_layers);
+        let cap0 = df2_slots[0].cap;
+        let uniform_cap = df2_slots.iter().all(|s| s.cap == cap0);
+        if total_rows > max_fused || !uniform_cap || cap0 != QDF2_RING_CAP {
+            return Ok(None);
+        }
+        for bi in 0..batch {
+            let Some(end) = row0s[bi].checked_add(counts[bi]) else {
+                return Ok(None);
+            };
+            if end > self.max_exec_rows {
+                return Ok(None);
+            }
+        }
+        let is_cuda = barbatos_cuda_sys::backend_caps().backend_kind
+            == barbatos_cuda_sys::GpuBackendKind::Cuda;
+        if !is_cuda {
+            return Ok(None);
+        }
+        let meta_i32 = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.commit_meta_pinned.as_mut_ptr() as *mut i32,
+                total_rows * 3,
+            )
+        };
+        let mut r_idx = 0usize;
+        for bi in 0..batch {
+            for k in 0..counts[bi] {
+                meta_i32[r_idx * 3] = (row0s[bi] + k) as i32;
+                meta_i32[r_idx * 3 + 1] = (pos0s[bi] + k) as i32;
+                meta_i32[r_idx * 3 + 2] = bi as i32;
+                r_idx += 1;
+            }
+        }
+        let ring_stride = commit_taps_ring_stride(true, batch);
+        let half = n_layers * ring_stride;
+        let rings_u64 = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.commit_rings_pinned.as_mut_ptr() as *mut u64,
+                half * 2,
+            )
+        };
+        for l in 0..n_layers {
+            let k0 = df2_slots[0].k_ring[l].as_ptr() as u64;
+            let v0 = df2_slots[0].v_ring[l].as_ptr() as u64;
+            for bi in 0..ring_stride {
+                let (kr, vr) = if bi < batch {
+                    (
+                        df2_slots[bi].k_ring[l].as_ptr() as u64,
+                        df2_slots[bi].v_ring[l].as_ptr() as u64,
+                    )
+                } else {
+                    (k0, v0)
+                };
+                rings_u64[l * ring_stride + bi] = kr;
+                rings_u64[half + l * ring_stride + bi] = vr;
+            }
+        }
+        let meta_bytes = total_rows * 3 * 4;
+        let rings_bytes = half * 8;
+        self.commit_meta_dev.copy_from_host_async(
+            &self.commit_meta_pinned.as_slice()[..meta_bytes],
+            primary_stream,
+        )?;
+        self.commit_k_rings_dev.copy_from_host_async(
+            &self.commit_rings_pinned.as_slice()[..rings_bytes],
+            primary_stream,
+        )?;
+        self.commit_v_rings_dev.copy_from_host_async(
+            &self.commit_rings_pinned.as_slice()[rings_bytes..rings_bytes * 2],
+            primary_stream,
+        )?;
+        Ok(Some(OverlapTapCommitSpec {
+            ring_stride,
+            total_rows,
+            cap0,
+        }))
+    }
+
+    /// Fork `self.side_stream` from `primary_stream` after tap #4 completes and launch the
+    /// disjoint 5-layer DFlash2 tap commit in parallel with target layers 36..39 + LM head.
+    /// Capture-safe inside CUDA Graphs; caller MUST invoke [`Self::join_overlapped_commit_taps_batch`]
+    /// on `primary_stream` before graph capture ends.
+    pub(crate) fn fork_overlapped_commit_taps_batch(
+        &mut self,
+        spec: OverlapTapCommitSpec,
+        primary_stream: &CudaStream,
+    ) -> Result<()> {
+        self.ev_fork.record(primary_stream)?;
+        self.side_stream.wait_event(&self.ev_fork)?;
+        let side_raw = self.side_stream.raw();
+        let launch_res = self.launch_commit_taps_batch_kernels_raw(
+            spec.ring_stride,
+            spec.total_rows,
+            spec.cap0,
+            side_raw,
+        );
+        // Always record `ev_join` on `side_stream` so a subsequent join never waits on a stale event.
+        let rec_res = self.ev_join.record(&self.side_stream);
+        launch_res?;
+        rec_res?;
+        Ok(())
+    }
+
+    /// Join `self.side_stream` back into `primary_stream` before CUDA Graph end_capture / step exit.
+    pub(crate) fn join_overlapped_commit_taps_batch(
+        &self,
+        primary_stream: &CudaStream,
+    ) -> Result<()> {
+        primary_stream.wait_event(&self.ev_join)?;
+        Ok(())
+    }
+
     fn launch_commit_taps_batch_kernels(
         &mut self,
         ring_stride: usize,
@@ -2015,8 +2272,17 @@ impl Qwen4Dflash2Runtime {
         cap0: usize,
         stream: &CudaStream,
     ) -> Result<()> {
+        self.launch_commit_taps_batch_kernels_raw(ring_stride, total_rows, cap0, stream.raw())
+    }
+
+    fn launch_commit_taps_batch_kernels_raw(
+        &mut self,
+        ring_stride: usize,
+        total_rows: usize,
+        cap0: usize,
+        st: *mut std::ffi::c_void,
+    ) -> Result<()> {
         let n_layers = self.weights.layers.len().max(1);
-        let st = stream.raw();
         let eps = self.weights.cfg.rms_norm_eps;
         let rope_theta = self.weights.cfg.rope_theta;
         let kv_dim = (QDF2_KV_HEADS * QDF2_HEAD_DIM) as i32;
@@ -2980,8 +3246,8 @@ impl Qwen4Dflash2Runtime {
         let dst_qs_total = dv * qs_row_bytes;
         let dst_ds_total = dv * ds_row_bytes;
         let enable_special_map = std::env::var("BARBATOS_QWEN4_DFLASH2_SPECIAL_MAP")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
         let include_specials = enable_special_map
             && dv >= QDF2_SPECIAL_COUNT * 2
             && dv <= QDF2_SPECIAL_START
@@ -3334,7 +3600,7 @@ impl Qwen4Dflash2Runtime {
                                 |map, limit| {
                                     crate::qwen4::graphs::evict_one_prefer_pred(map, limit, |k| {
                                         let cap = crate::qwen4::qwen4_batch_spec_max_b();
-                                        let steady = if cap > QDF2_MAX_BATCH && k.0 > 1 {
+                                        let steady = if k.0 > 1 {
                                             crate::qwen4::batch_draft_limit(k.0, cap)
                                         } else {
                                             QDF2_MAX_DRAFTS
