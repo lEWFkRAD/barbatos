@@ -4,6 +4,7 @@
 
 #include "barbatos_cuda.h"
 #include "barbatos_pdl.cuh"
+#include "qwen4_common.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -12,6 +13,8 @@
 #include <cstdlib>
 
 namespace {
+
+using namespace barbatos_cuda;
 
 static inline bool q8_hc_lowbatch_opt_enabled() {
     static const bool enabled = []() {
@@ -26,18 +29,6 @@ struct __align__(16) HcSmemQ8_1 {
     float d;
     float _pad[3];
 };
-
-__device__ __forceinline__ float warp_max_hc(float v) {
-#pragma unroll
-    for (int m = 16; m > 0; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
-    return v;
-}
-
-__device__ __forceinline__ float warp_sum_hc(float v) {
-#pragma unroll
-    for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
-    return v;
-}
 
 __device__ __forceinline__ float sigmoid_exact(float x) {
     return 1.0f / (1.0f + expf(-x));
@@ -100,7 +91,7 @@ __global__ void qwen4_hc_group_rmsnorm_kernel(
             sum_sq += v * v;
         }
     }
-    sum_sq = warp_sum_hc(sum_sq);
+    sum_sq = warp_sum(sum_sq);
     __shared__ float s_warp[8];
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -108,7 +99,7 @@ __global__ void qwen4_hc_group_rmsnorm_kernel(
     __syncthreads();
     if (warp == 0) {
         float acc = (lane < (blockDim.x >> 5)) ? s_warp[lane] : 0.0f;
-        acc = warp_sum_hc(acc);
+        acc = warp_sum(acc);
         if (lane == 0) s_warp[0] = rsqrtf(acc / (float)h_dim + eps);
     }
     __syncthreads();
@@ -269,9 +260,9 @@ __global__ void __launch_bounds__(256) qwen4_loop_adaptive_blend_kernel(
         s_n1 += v1 * v1;
         s_dot += v0 * v1;
     }
-    s_n0 = warp_sum_hc(s_n0);
-    s_n1 = warp_sum_hc(s_n1);
-    s_dot = warp_sum_hc(s_dot);
+    s_n0 = warp_sum(s_n0);
+    s_n1 = warp_sum(s_n1);
+    s_dot = warp_sum(s_dot);
 
     __shared__ float sm_n0[8], sm_n1[8], sm_dot[8];
     __shared__ float s_alpha_eff, s_rho;
@@ -285,9 +276,9 @@ __global__ void __launch_bounds__(256) qwen4_loop_adaptive_blend_kernel(
         float tn0 = (lane < 8) ? sm_n0[lane] : 0.0f;
         float tn1 = (lane < 8) ? sm_n1[lane] : 0.0f;
         float tdot = (lane < 8) ? sm_dot[lane] : 0.0f;
-        tn0 = warp_sum_hc(tn0);
-        tn1 = warp_sum_hc(tn1);
-        tdot = warp_sum_hc(tdot);
+        tn0 = warp_sum(tn0);
+        tn1 = warp_sum(tn1);
+        tdot = warp_sum(tdot);
         if (lane == 0) {
             const float n0 = sqrtf(fmaxf(tn0, 1e-12f));
             const float n1 = sqrtf(fmaxf(tn1, 1e-12f));
@@ -368,7 +359,7 @@ __global__ void __launch_bounds__(128) qwen4_hc_down_silu_inject_1row_kernel(
         acc = fmaf(f3.x, x1.z, acc);
         acc = fmaf(f3.y, x1.w, acc);
     }
-    acc = warp_sum_hc(acc);
+    acc = warp_sum(acc);
     __shared__ float s_w[4];
     if (lane == 0) s_w[warp] = acc;
     __syncthreads();
@@ -437,10 +428,10 @@ __global__ void __launch_bounds__(128) qwen4_hc_up_mix_1row_kernel(
         acc_stream(w2, d2);
         acc_stream(w3, d3);
     }
-    d0 = warp_sum_hc(d0);
-    d1 = warp_sum_hc(d1);
-    d2 = warp_sum_hc(d2);
-    d3 = warp_sum_hc(d3);
+    d0 = warp_sum(d0);
+    d1 = warp_sum(d1);
+    d2 = warp_sum(d2);
+    d3 = warp_sum(d3);
     barbatos_pdl_launch_dependents();
     if (lane == 0) {
         const float m =
@@ -484,7 +475,7 @@ __global__ void __launch_bounds__(256) qwen4_hc_group_rmsnorm_q8_1row_kernel(
         sum_sq = fmaf(v.z, v.z, sum_sq);
         sum_sq = fmaf(v.w, v.w, sum_sq);
     }
-    sum_sq = warp_sum_hc(sum_sq);
+    sum_sq = warp_sum(sum_sq);
     __shared__ float s_warp[8];
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -492,7 +483,7 @@ __global__ void __launch_bounds__(256) qwen4_hc_group_rmsnorm_q8_1row_kernel(
     __syncthreads();
     if (warp == 0) {
         float acc = (lane < 8) ? s_warp[lane] : 0.0f;
-        acc = warp_sum_hc(acc);
+        acc = warp_sum(acc);
         if (lane == 0) s_warp[0] = rsqrtf(acc / (float)h_dim + eps);
     }
     __syncthreads();
@@ -503,7 +494,7 @@ __global__ void __launch_bounds__(256) qwen4_hc_group_rmsnorm_q8_1row_kernel(
         const int c = (b << 5) + lane;
         const float y = src[c] * inv_rms * ws[c];
         dst[c] = y;
-        const float amax = warp_max_hc(fabsf(y));
+        const float amax = warp_max(fabsf(y));
         const float d = (amax > 1e-30f) ? (amax * (1.0f / 127.0f)) : 0.0f;
         const float inv_d = (amax > 1e-30f) ? __fdividef(127.0f, amax) : 0.0f;
         const int32_t qi = max(-127, min(127, __float2int_rn(y * inv_d))) & 0xFF;
@@ -556,7 +547,7 @@ __global__ void __launch_bounds__(256) qwen4_hc_inject_rmsnorm_q8_1row_kernel(
         sum_sq = fmaf(hv.z, hv.z, sum_sq);
         sum_sq = fmaf(hv.w, hv.w, sum_sq);
     }
-    sum_sq = warp_sum_hc(sum_sq);
+    sum_sq = warp_sum(sum_sq);
     __shared__ float s_warp[8];
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -564,7 +555,7 @@ __global__ void __launch_bounds__(256) qwen4_hc_inject_rmsnorm_q8_1row_kernel(
     __syncthreads();
     if (warp == 0) {
         float acc = (lane < 8) ? s_warp[lane] : 0.0f;
-        acc = warp_sum_hc(acc);
+        acc = warp_sum(acc);
         if (lane == 0) s_warp[0] = rsqrtf(acc / (float)h_dim + eps);
     }
     __syncthreads();
@@ -575,7 +566,7 @@ __global__ void __launch_bounds__(256) qwen4_hc_inject_rmsnorm_q8_1row_kernel(
         const int c = (b << 5) + lane;
         const float y = h_s[c] * inv_rms * ws[c];
         dst[c] = y;
-        const float amax = warp_max_hc(fabsf(y));
+        const float amax = warp_max(fabsf(y));
         const float d = (amax > 1e-30f) ? (amax * (1.0f / 127.0f)) : 0.0f;
         const float inv_d = (amax > 1e-30f) ? __fdividef(127.0f, amax) : 0.0f;
         const int32_t qi = max(-127, min(127, __float2int_rn(y * inv_d))) & 0xFF;
@@ -636,7 +627,7 @@ __global__ void __launch_bounds__(128) qwen4_hc_down_q8_silu_inject_1row_kernel(
             acc = fmaf(f3.x, x1.z, acc);
             acc = fmaf(f3.y, x1.w, acc);
         }
-        acc = warp_sum_hc(acc);
+        acc = warp_sum(acc);
         __shared__ float s_w[4];
         if (lane == 0) s_w[warp] = acc;
         __syncthreads();
@@ -669,7 +660,7 @@ __global__ void __launch_bounds__(128) qwen4_hc_down_q8_silu_inject_1row_kernel(
             acc = fmaf(__half2float(dh) * dx, (float)dot, acc);
         }
     }
-    acc = warp_sum_hc(acc);
+    acc = warp_sum(acc);
     __shared__ float s_w[4];
     if (lane == 0) s_w[warp] = acc;
     __syncthreads();
@@ -698,7 +689,7 @@ __global__ void __launch_bounds__(128) qwen4_hc_up_q8_mix_1row_kernel(
     __shared__ HcSmemQ8_1 s_z[16]; // supports lowrank <= 512 (768 B SMEM!)
     for (int b = warp; b < n_blocks; b += 4) {
         const float v = hc_z[(b << 5) + lane];
-        const float amax = warp_max_hc(fabsf(v));
+        const float amax = warp_max(fabsf(v));
         const float d = (amax > 1e-30f) ? (amax * (1.0f / 127.0f)) : 0.0f;
         const float inv_d = (amax > 1e-30f) ? __fdividef(127.0f, amax) : 0.0f;
         const int32_t qi = max(-127, min(127, __float2int_rn(v * inv_d))) & 0xFF;
@@ -781,10 +772,10 @@ __global__ void __launch_bounds__(128) qwen4_hc_up_q8_mix_1row_kernel(
                 dot_stream(3, d3);
             }
         }
-        d0 = warp_sum_hc(d0);
-        d1 = warp_sum_hc(d1);
-        d2 = warp_sum_hc(d2);
-        d3 = warp_sum_hc(d3);
+        d0 = warp_sum(d0);
+        d1 = warp_sum(d1);
+        d2 = warp_sum(d2);
+        d3 = warp_sum(d3);
     }
     barbatos_pdl_launch_dependents();
     if (lane == 0) {
@@ -821,7 +812,7 @@ __global__ void __launch_bounds__(512) qwen4_hc_up_q8_mix_q8_1row_kernel(
     if (warp < n_blocks) {
         const int b = warp;
         const float v = hc_z[(b << 5) + lane];
-        const float amax = warp_max_hc(fabsf(v));
+        const float amax = warp_max(fabsf(v));
         const float d = (amax > 1e-30f) ? (amax * (1.0f / 127.0f)) : 0.0f;
         const float inv_d = (amax > 1e-30f) ? __fdividef(127.0f, amax) : 0.0f;
         const int32_t qi = max(-127, min(127, __float2int_rn(v * inv_d))) & 0xFF;
@@ -886,7 +877,7 @@ __global__ void __launch_bounds__(512) qwen4_hc_up_q8_mix_q8_1row_kernel(
     __syncthreads();
     if (warp == 0) {
         const float y = s_m[lane];
-        const float amax = warp_max_hc(fabsf(y));
+        const float amax = warp_max(fabsf(y));
         const float scale = (amax > 1e-30f) ? (amax * (1.0f / 127.0f)) : 0.0f;
         const float inv_s = (amax > 1e-30f) ? __fdividef(127.0f, amax) : 0.0f;
         const int32_t qi = max(-127, min(127, __float2int_rn(y * inv_s))) & 0xFF;
@@ -960,13 +951,13 @@ __global__ void __launch_bounds__(256) qwen4_hc_group_rmsnorm_q8_multi_kernel(
             sum_sq = fmaf(v.w, v.w, sum_sq);
         }
     }
-    sum_sq = warp_sum_hc(sum_sq);
+    sum_sq = warp_sum(sum_sq);
     __shared__ float s_warp[8];
     if (lane == 0) s_warp[warp] = sum_sq;
     __syncthreads();
     if (warp == 0) {
         float acc = (lane < 8) ? s_warp[lane] : 0.0f;
-        acc = warp_sum_hc(acc);
+        acc = warp_sum(acc);
         if (lane == 0) s_warp[0] = rsqrtf(acc / (float)h_dim + eps);
     }
     __syncthreads();
@@ -1012,7 +1003,7 @@ __global__ void __launch_bounds__(256) qwen4_hc_group_rmsnorm_q8_multi_kernel(
             const int c = (b << 5) + lane;
             const float y = src[c] * inv_rms * __ldg(&ws[c]);
             dst[c] = y;
-            const float amax = warp_max_hc(fabsf(y));
+            const float amax = warp_max(fabsf(y));
             const float d = (amax > 1e-30f) ? (amax * kInv127) : 0.0f;
             const float inv_d = (amax > 1e-30f) ? __fdividef(127.0f, amax) : 0.0f;
             const int32_t qi = max(-127, min(127, __float2int_rn(y * inv_d))) & 0xFF;
@@ -1102,13 +1093,13 @@ __global__ void __launch_bounds__(256) qwen4_hc_inject_rmsnorm_q8_multi_kernel(
             sum_sq = fmaf(hv.w, hv.w, sum_sq);
         }
     }
-    sum_sq = warp_sum_hc(sum_sq);
+    sum_sq = warp_sum(sum_sq);
     __shared__ float s_warp[8];
     if (lane == 0) s_warp[warp] = sum_sq;
     __syncthreads();
     if (warp == 0) {
         float acc = (lane < 8) ? s_warp[lane] : 0.0f;
-        acc = warp_sum_hc(acc);
+        acc = warp_sum(acc);
         if (lane == 0) s_warp[0] = rsqrtf(acc / (float)h_dim + eps);
     }
     __syncthreads();
@@ -1154,7 +1145,7 @@ __global__ void __launch_bounds__(256) qwen4_hc_inject_rmsnorm_q8_multi_kernel(
             const int c = (b << 5) + lane;
             const float y = h_s[c] * inv_rms * __ldg(&ws[c]);
             dst[c] = y;
-            const float amax = warp_max_hc(fabsf(y));
+            const float amax = warp_max(fabsf(y));
             const float d = (amax > 1e-30f) ? (amax * kInv127) : 0.0f;
             const float inv_d = (amax > 1e-30f) ? __fdividef(127.0f, amax) : 0.0f;
             const int32_t qi = max(-127, min(127, __float2int_rn(y * inv_d))) & 0xFF;
@@ -1217,7 +1208,7 @@ __global__ void __launch_bounds__(128) qwen4_hc_down_q8_silu_inject_multi_kernel
             acc = fmaf(f2.x, x1.x, acc); acc = fmaf(f2.y, x1.y, acc);
             acc = fmaf(f3.x, x1.z, acc); acc = fmaf(f3.y, x1.w, acc);
         }
-        acc = warp_sum_hc(acc);
+        acc = warp_sum(acc);
         __shared__ float s_w[4];
         if (lane == 0) s_w[warp] = acc;
         __syncthreads();
@@ -1252,7 +1243,7 @@ __global__ void __launch_bounds__(128) qwen4_hc_down_q8_silu_inject_multi_kernel
             acc = fmaf(__half2float(dh) * dx, (float)dot, acc);
         }
     }
-    acc = warp_sum_hc(acc);
+    acc = warp_sum(acc);
     __shared__ float s_w[4];
     if (lane == 0) s_w[warp] = acc;
     __syncthreads();
@@ -1321,7 +1312,7 @@ __global__ void __launch_bounds__(256) qwen4_hc_down_q8_silu_inject_multirow_ker
         __shared__ float s_w[R_MAX][8];
 #pragma unroll
         for (int ri = 0; ri < R_MAX; ++ri) {
-            const float v = warp_sum_hc(acc[ri]);
+            const float v = warp_sum(acc[ri]);
             if (lane == 0) s_w[ri][warp] = v;
         }
         __syncthreads();
@@ -1369,7 +1360,7 @@ __global__ void __launch_bounds__(256) qwen4_hc_down_q8_silu_inject_multirow_ker
     __shared__ float s_w[R_MAX][8];
 #pragma unroll
     for (int ri = 0; ri < R_MAX; ++ri) {
-        const float v = warp_sum_hc(acc[ri]);
+        const float v = warp_sum(acc[ri]);
         if (lane == 0) s_w[ri][warp] = v;
     }
     __syncthreads();
@@ -1450,7 +1441,7 @@ __global__ void __launch_bounds__(256) qwen4_hc_down_q8_silu_inject_mma_kernel(
         }
 #pragma unroll
         for (int ri = 0; ri < R_MAX; ++ri) {
-            const float v = warp_sum_hc(acc[ri]);
+            const float v = warp_sum(acc[ri]);
             if (lane == 0) sm.sm_inj[ri][warp] = v;
         }
         __syncthreads();
@@ -1663,7 +1654,7 @@ __global__ void __launch_bounds__(512) qwen4_hc_up_q8_mix_q8_multi_kernel(
     if (warp < n_blocks) {
         const int b = warp;
         const float v = hc_z[(size_t)r * lowrank + (b << 5) + lane];
-        const float amax = warp_max_hc(fabsf(v));
+        const float amax = warp_max(fabsf(v));
         const float d = (amax > 1e-30f) ? (amax * (1.0f / 127.0f)) : 0.0f;
         const float inv_d = (amax > 1e-30f) ? __fdividef(127.0f, amax) : 0.0f;
         const int32_t qi = max(-127, min(127, __float2int_rn(v * inv_d))) & 0xFF;
@@ -1730,7 +1721,7 @@ __global__ void __launch_bounds__(512) qwen4_hc_up_q8_mix_q8_multi_kernel(
         __syncthreads();
         if (warp == 0) {
             const float y = s_m[lane];
-            const float amax = warp_max_hc(fabsf(y));
+            const float amax = warp_max(fabsf(y));
             const float scale = (amax > 1e-30f) ? (amax * (1.0f / 127.0f)) : 0.0f;
             const float inv_s = (amax > 1e-30f) ? __fdividef(127.0f, amax) : 0.0f;
             const int32_t qi = max(-127, min(127, __float2int_rn(y * inv_s))) & 0xFF;
@@ -1783,7 +1774,7 @@ __global__ void __launch_bounds__(512) qwen4_hc_up_q8_mix_q8_4row_kernel(
         const int b = idx & 7;             // 0..7
         if (ri < nr) {
             const float v = hc_z[(size_t)(r0 + ri) * lowrank + (b << 5) + lane];
-            const float amax = warp_max_hc(fabsf(v));
+            const float amax = warp_max(fabsf(v));
             const float d = (amax > 1e-30f) ? (amax * (1.0f / 127.0f)) : 0.0f;
             const float inv_d = (amax > 1e-30f) ? __fdividef(127.0f, amax) : 0.0f;
             const int32_t qi = max(-127, min(127, __float2int_rn(v * inv_d))) & 0xFF;
@@ -1871,7 +1862,7 @@ __global__ void __launch_bounds__(512) qwen4_hc_up_q8_mix_q8_4row_kernel(
         __syncthreads();
         if (warp < nr) {
             const float y = s_m[warp][lane];
-            const float amax = warp_max_hc(fabsf(y));
+            const float amax = warp_max(fabsf(y));
             const float scale = (amax > 1e-30f) ? (amax * (1.0f / 127.0f)) : 0.0f;
             const float inv_s = (amax > 1e-30f) ? __fdividef(127.0f, amax) : 0.0f;
             const int32_t qi = max(-127, min(127, __float2int_rn(y * inv_s))) & 0xFF;
@@ -1933,7 +1924,7 @@ __global__ void __launch_bounds__(256) qwen4_hc_up_q8_mix_q8_mma_kernel(
         const int ri = idx >> 3;
         const int b = idx & 7;
         const float v = hc_z[(size_t)(r0 + ri) * lowrank + (b << 5) + lane];
-        const float amax = warp_max_hc(fabsf(v));
+        const float amax = warp_max(fabsf(v));
         const float d = (amax > 1e-30f) ? (amax * (1.0f / 127.0f)) : 0.0f;
         const float inv_d = (amax > 1e-30f) ? __fdividef(127.0f, amax) : 0.0f;
         const int32_t qi = max(-127, min(127, __float2int_rn(v * inv_d))) & 0xFF;
@@ -2087,7 +2078,7 @@ __global__ void __launch_bounds__(256) qwen4_hc_up_q8_mix_q8_mma_kernel(
             sm.s_sig[3][ri][lane] * hn[3 * h_dim + c]) * 0.25f;
         if (mixed_out != nullptr) mixed_out[(size_t)r * h_dim + c] = m;
         if (q8_out != nullptr) {
-            const float amax = warp_max_hc(fabsf(m));
+            const float amax = warp_max(fabsf(m));
             const float scale = (amax > 1e-30f) ? (amax * (1.0f / 127.0f)) : 0.0f;
             const float inv_s = (amax > 1e-30f) ? __fdividef(127.0f, amax) : 0.0f;
             const int32_t qi = max(-127, min(127, __float2int_rn(m * inv_s))) & 0xFF;

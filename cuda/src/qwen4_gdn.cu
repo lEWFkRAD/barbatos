@@ -7,6 +7,7 @@
 
 #include "barbatos_cuda.h"
 #include "barbatos_pdl.cuh"
+#include "qwen4_common.cuh"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -15,6 +16,8 @@
 #include <cstdlib>
 
 namespace {
+
+using namespace barbatos_cuda;
 
 // Opt-in scaled INT16 recurrent state storage (BARBATOS_QWEN4_GDN_STATE_FP16=1):
 // All decay/delta math stays in FP32 registers; only the HBM-resident GDN state
@@ -483,12 +486,6 @@ struct __align__(16) GdnSmemQ8_1 {
     float _pad[3];
 };
 
-__device__ __forceinline__ float warp_max_gdn(float v) {
-#pragma unroll
-    for (int m = 16; m > 0; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
-    return v;
-}
-
 __device__ __forceinline__ float silu_f(float x) {
     return x / (1.0f + __expf(-x));
 }
@@ -499,12 +496,6 @@ __device__ __forceinline__ float sigmoid_f(float x) {
 
 __device__ __forceinline__ float softplus_f(float x) {
     return (x > 20.0f) ? x : log1pf(__expf(x));
-}
-
-__device__ __forceinline__ float warp_sum_gdn(float v) {
-#pragma unroll
-    for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
-    return v;
 }
 
 // Fused per-head RMSNorm + sigmoid(z_gate) + Q8_1 quantization epilogue for GDN recurrence.
@@ -542,7 +533,7 @@ __device__ __forceinline__ void gdn_fused_norm_gate_q8_epilogue(
                 const float4 t = s_part_ov[w][lane];
                 o.x += t.x; o.y += t.y; o.z += t.z; o.w += t.w;
             }
-            const float sq = warp_sum_gdn(o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w);
+            const float sq = warp_sum(o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w);
             const float inv_rms = rsqrtf(sq * (1.0f / 128.0f) + rms_eps);
             const float4 nw = reinterpret_cast<const float4*>(norm_w)[lane];
             const float4 zv = reinterpret_cast<const float4*>(z_gate + head_base)[lane];
@@ -556,7 +547,7 @@ __device__ __forceinline__ void gdn_fused_norm_gate_q8_epilogue(
         __syncthreads();
         if (warp < 4) {
             const float y = s_scratch_128[warp * 32 + lane];
-            const float amax = warp_max_gdn(fabsf(y));
+            const float amax = warp_max(fabsf(y));
             const float scale = (amax > 1e-30f) ? (amax / 127.0f) : 0.0f;
             const float inv_s = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
             const int32_t qi = max(-127, min(127, __float2int_rn(y * inv_s))) & 0xFF;
@@ -590,7 +581,7 @@ __device__ __forceinline__ void gdn_fused_norm_gate_q8_epilogue(
             } else {
                 local_sq = o * o;
             }
-            const float part_sq = warp_sum_gdn(local_sq);
+            const float part_sq = warp_sum(local_sq);
             if (lane == 0) {
                 g_gdn_fused_part_sq[head_slot * 4 + v_split] = part_sq;
             }
@@ -618,7 +609,7 @@ __device__ __forceinline__ void gdn_fused_norm_gate_q8_epilogue(
                 const int d = warp * 32 + lane;
                 const float xv = gdn_ld_cg_f32(&g_gdn_fused_ov[head_base + d]);
                 const float y = (xv * inv_rms * norm_w[d]) * sigmoid_f(z_gate[head_base + d]);
-                const float amax = warp_max_gdn(fabsf(y));
+                const float amax = warp_max(fabsf(y));
                 const float scale = (amax > 1e-30f) ? (amax / 127.0f) : 0.0f;
                 const float inv_s = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
                 const int32_t qi = max(-127, min(127, __float2int_rn(y * inv_s))) & 0xFF;
@@ -671,7 +662,7 @@ __device__ __forceinline__ void gdn_fused_vsplit_stage_step(
         } else {
             local_sq = o * o;
         }
-        const float part_sq = warp_sum_gdn(local_sq);
+        const float part_sq = warp_sum(local_sq);
         if (lane == 0) {
             g_gdn_fused_part_sq[head_slot * 4 + v_split] = part_sq;
         }
@@ -727,7 +718,7 @@ __device__ __forceinline__ void gdn_fused_vsplit_finalize_steps(
                 const float inv_rms = rsqrtf(tot_sq * (1.0f / 128.0f) + rms_eps);
                 const float xv = gdn_ld_cg_f32(&g_gdn_fused_ov[head_base + d]);
                 const float y = (xv * inv_rms * nw) * sigmoid_f(z_gate[head_base + d]);
-                const float amax = warp_max_gdn(fabsf(y));
+                const float amax = warp_max(fabsf(y));
                 const float scale = (amax > 1e-30f) ? (amax / 127.0f) : 0.0f;
                 const float inv_s = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
                 const int32_t qi = max(-127, min(127, __float2int_rn(y * inv_s))) & 0xFF;
@@ -752,17 +743,23 @@ __device__ __forceinline__ void gdn_fused_vsplit_finalize_steps(
 // Causal depthwise conv1d (K=4) over `qkv[rows, C]` with persistent state `conv_state[C, 3]` (oldest..newest).
 // Weight `conv_w[C, 4]` where index 0 is oldest tap (t-3) and index 3 is current tap (t).
 // Applies SiLU after conv1d and updates `conv_state` to hold the last 3 pre-conv inputs.
-__global__ void qwen4_gdn_conv1d_silu_kernel(
-    const float* __restrict__ qkv_in,    // [rows, C]
-    const float* __restrict__ conv_w,    // [C, 4]
-    float* __restrict__ conv_state,      // [C, 3] (in/out)
-    const uint64_t* __restrict__ conv_state_ptr_dev, // optional 1-elem device ptr table
-    float* __restrict__ qkv_out,         // [rows, C]
+// Causal depthwise conv1d (K=4) + SiLU. PREFILL=false: one CTA per channel over all rows;
+// PREFILL=true: 2D-parallel 16-row tiles (same arithmetic, state race-free via r0==0 writer).
+template <bool PREFILL>
+__global__ void __launch_bounds__(256)
+qwen4_gdn_conv1d_silu_kernel(
+    const float* __restrict__ qkv_in,
+    const float* __restrict__ conv_w,
+    float* __restrict__ conv_state,
+    const uint64_t* __restrict__ conv_state_ptr_dev,
+    float* __restrict__ qkv_out,
     int32_t rows,
     int32_t C
 ) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= C) return;
+    const int c = PREFILL ? (blockIdx.x * 256 + (int)threadIdx.x)
+                          : (blockIdx.x * (int)blockDim.x + (int)threadIdx.x);
+    const int r0 = PREFILL ? ((int)blockIdx.y * 16) : 0;
+    if (c >= C || (PREFILL && r0 >= rows)) return;
 
     const float* w = conv_w + (size_t)c * 4;
     const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
@@ -771,64 +768,59 @@ __global__ void qwen4_gdn_conv1d_silu_kernel(
         : conv_state;
     float* st = eff_conv + (size_t)c * 3;
     barbatos_pdl_wait();
-    float s0 = st[0];
-    float s1 = st[1];
-    float s2 = st[2];
-    for (int r = 0; r < rows; ++r) {
+    float s0, s1, s2;
+    if constexpr (PREFILL) {
+        if (r0 == 0) {
+            s0 = st[0]; s1 = st[1]; s2 = st[2];
+        } else {
+            s0 = qkv_in[(size_t)(r0 - 3) * C + c];
+            s1 = qkv_in[(size_t)(r0 - 2) * C + c];
+            s2 = qkv_in[(size_t)(r0 - 1) * C + c];
+        }
+    } else {
+        s0 = st[0]; s1 = st[1]; s2 = st[2];
+    }
+    const int r_end = PREFILL ? min(rows, r0 + 16) : rows;
+    for (int r = r0; r < r_end; ++r) {
         const float x = qkv_in[(size_t)r * C + c];
-        const float y = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
+        float y;
+        if constexpr (PREFILL) {
+            y = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x * w3)));
+        } else {
+            y = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
+        }
         qkv_out[(size_t)r * C + c] = silu_f(y);
         s0 = s1;
         s1 = s2;
         s2 = x;
     }
-    barbatos_pdl_launch_dependents();
-    st[0] = s0;
-    st[1] = s1;
-    st[2] = s2;
+    if constexpr (PREFILL) {
+        if (r0 == 0) {
+            st[0] = qkv_in[(size_t)(rows - 3) * C + c];
+            st[1] = qkv_in[(size_t)(rows - 2) * C + c];
+            st[2] = qkv_in[(size_t)(rows - 1) * C + c];
+        }
+        barbatos_pdl_launch_dependents();
+    } else {
+        barbatos_pdl_launch_dependents();
+        st[0] = s0;
+        st[1] = s1;
+        st[2] = s2;
+    }
 }
+
 
 // Batched 1-token-per-slot causal depthwise conv1d + SiLU across `batch` independent Qwen4 slots!
 // Grid: ((C + 255) / 256, batch), Block: 256
+// Batched causal depthwise conv1d + SiLU via device pointer table. SNAP=false: 1 step per
+// lane; SNAP=true: k_steps per lane with intermediate history snapshots.
+template <bool SNAP>
 __global__ void __launch_bounds__(256) qwen4_gdn_conv1d_silu_batch_kernel(
-    const float* __restrict__ qkv_in,       // [batch, C]
-    const float* __restrict__ conv_w,       // [C, 4]
-    const uint64_t* __restrict__ conv_ptrs, // [batch] -> float[C, 3]
-    float* __restrict__ qkv_out,            // [batch, C]
-    int32_t batch,
-    int32_t C
-) {
-    const int c = blockIdx.x * 256 + threadIdx.x;
-    const int b = blockIdx.y;
-    if (c >= C || b >= batch) return;
-
-    const float* w = conv_w + (size_t)c * 4;
-    const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
-    float* st = reinterpret_cast<float*>(conv_ptrs[b]) + (size_t)c * 3;
-    barbatos_pdl_wait();
-    const float s0 = st[0];
-    const float s1 = st[1];
-    const float s2 = st[2];
-    const float x = qkv_in[(size_t)b * C + c];
-    const float y = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x * w3)));
-    qkv_out[(size_t)b * C + c] = silu_f(y);
-    st[0] = s1;
-    st[1] = s2;
-    st[2] = x;
-    barbatos_pdl_launch_dependents();
-}
-
-// Batched K-step causal depthwise conv1d + SiLU + snapshot capture across `batch` independent Qwen4 slots!
-// Input `qkv_in`: [batch, k_steps, C] (row = b * k_steps + r).
-// Updates `conv_ptrs[b]` in-place to post-(k_steps-1) state and writes intermediate snapshots
-// `r = 0..k_steps-2` into `conv_snaps_visit` with stride `((b * (k_steps-1) + r) * C + c) * 3`.
-// Grid: ((C + 255) / 256, batch), Block: 256
-__global__ void __launch_bounds__(256) qwen4_gdn_conv1d_silu_batch_snap_kernel(
-    const float* __restrict__ qkv_in,       // [batch * k_steps, C]
-    const float* __restrict__ conv_w,       // [C, 4]
-    const uint64_t* __restrict__ conv_ptrs, // [batch] -> float[C, 3]
-    float* __restrict__ conv_snaps_visit,   // [batch, k_steps - 1, C, 3]
-    float* __restrict__ qkv_out,            // [batch * k_steps, C]
+    const float* __restrict__ qkv_in,
+    const float* __restrict__ conv_w,
+    const uint64_t* __restrict__ conv_ptrs,
+    float* __restrict__ conv_snaps_visit,
+    float* __restrict__ qkv_out,
     int32_t batch,
     int32_t k_steps,
     int32_t C
@@ -841,7 +833,7 @@ __global__ void __launch_bounds__(256) qwen4_gdn_conv1d_silu_batch_snap_kernel(
     const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
     float* st = reinterpret_cast<float*>(conv_ptrs[b]) + (size_t)c * 3;
     const int n_snaps = k_steps - 1;
-    barbatos_pdl_wait();
+    if constexpr (SNAP) barbatos_pdl_wait();
     float s0 = st[0];
     float s1 = st[1];
     float s2 = st[2];
@@ -853,297 +845,21 @@ __global__ void __launch_bounds__(256) qwen4_gdn_conv1d_silu_batch_snap_kernel(
         s0 = s1;
         s1 = s2;
         s2 = x;
-        if (conv_snaps_visit != nullptr && r < n_snaps) {
-            float* sn = conv_snaps_visit + (((size_t)b * n_snaps + r) * C + c) * 3;
-            sn[0] = s0;
-            sn[1] = s1;
-            sn[2] = s2;
+        if constexpr (SNAP) {
+            if (conv_snaps_visit != nullptr && r < n_snaps) {
+                float* sn = conv_snaps_visit + (((size_t)b * n_snaps + r) * C + c) * 3;
+                sn[0] = s0;
+                sn[1] = s1;
+                sn[2] = s2;
+            }
         }
     }
     st[0] = s0;
     st[1] = s1;
     st[2] = s2;
-    barbatos_pdl_launch_dependents();
+    if constexpr (SNAP) barbatos_pdl_launch_dependents();
 }
 
-// Batched K-step Zero-Snapshot Log-Only Gated DeltaNet recurrence across `batch` independent Qwen4 slots!
-// Vectorized float4 (LDG.128) Batched Speculative Log-Only GDN Recurrence (zero-spill, STACK:0!)
-// Reads `ssm_ptrs[b]` READ-ONLY (zero SSM snapshot write storm!), writes `out[b*k_steps + r]` and
-// compact pre-normalized `gdn_log_visit[(b*k_steps + r) * log_row_stride]`.
-// Grid: (num_v_heads, V_SPLITS, batch), Block: 256 (8 warps x 16 k-rows, 32 lanes x (4/V_SPLITS) v-cols).
-template <bool FUSE_NORM_GATE_Q8, bool STATE_FP16, int V_SPLITS = 1>
-__global__ void __launch_bounds__(256, V_SPLITS == 1 ? 2 : (V_SPLITS == 2 ? 3 : 4))
-qwen4_gdn_recurrence_128_batch_log_kernel(
-    const float* __restrict__ qkv_silu,    // [batch * k_steps, conv_dim]
-    const float* __restrict__ alpha,       // [batch * k_steps, num_v_heads]
-    const float* __restrict__ beta_raw,    // [batch * k_steps, num_v_heads]
-    const float* __restrict__ ssm_a,       // [num_v_heads]
-    const float* __restrict__ dt_bias,     // [num_v_heads]
-    const uint64_t* __restrict__ ssm_ptrs, // [batch] -> const float[num_v_heads, 128, 128]
-    float* __restrict__ gdn_log_visit,     // [batch * k_steps, log_row_stride]
-    float* __restrict__ out,               // [batch * k_steps, num_v_heads * 128] (unused when FUSE_NORM_GATE_Q8)
-    const float* __restrict__ z_gate,      // [batch * k_steps, num_v_heads * 128] (used when FUSE_NORM_GATE_Q8)
-    const float* __restrict__ norm_w,      // [128] (used when FUSE_NORM_GATE_Q8)
-    GdnSmemQ8_1* __restrict__ out_q8,      // [batch * k_steps * num_v_heads * 4] (used when FUSE_NORM_GATE_Q8)
-    float rms_eps,
-    int32_t batch,
-    int32_t k_steps,
-    int32_t num_k_heads,
-    int32_t num_v_heads
-) {
-    using Vec = GdnVecT<V_SPLITS>;
-    constexpr int V_PER_LANE = GdnVecTraits<V_SPLITS>::kElems;
-    constexpr int V_PER_CTA = 128 / V_SPLITS;
-    const int hv = blockIdx.x;
-    const int v_split = (V_SPLITS > 1) ? (int)blockIdx.y : 0;
-    const int b = blockIdx.z;
-    if (hv >= num_v_heads || b >= batch) return;
-    const int v_base = v_split * V_PER_CTA;
-    const int hk = hv % num_k_heads;
-    const int tid = threadIdx.x;    // 0..255
-    const int lane = tid & 31;      // 0..31 -> v_vec index
-    const int warp = tid >> 5;      // 0..7  -> k_blk (16 k-rows per warp)
-    const int k_base = warp * 16;
-    const int v_col = v_base + lane * V_PER_LANE;
-    const int conv_dim = (num_k_heads * 2 + num_v_heads) * 128;
-    const int q_off = hk * 128;
-    const int k_off = num_k_heads * 128 + hk * 128;
-    const int v_off = num_k_heads * 2 * 128 + hv * 128;
-    const float a_val = ssm_a[hv];
-    const float dt_b = dt_bias[hv];
-    const float q_scale = rsqrtf(128.0f);
-
-    const int log_k_elems = num_k_heads * 128;
-    const int log_v_elems = num_v_heads * 128;
-    const int log_row_stride = log_k_elems + log_v_elems + 2 * num_v_heads;
-
-    __shared__ float s_q[128];
-    __shared__ float s_k[128];
-    __shared__ float s_red_q[4];
-    __shared__ float s_red_k[4];
-    __shared__ Vec s_part_kv[8][32];
-    __shared__ Vec s_part_ov[8][32];
-    __shared__ float s_q_inv;
-    __shared__ float s_k_inv;
-    __shared__ int s_is_last;
-
-    barbatos_pdl_wait();
-    const uint8_t* st_base = reinterpret_cast<const uint8_t*>(ssm_ptrs[b]);
-    const uint8_t* st_head = st_base
-        + (size_t)hv * 128 * 128 * gdn_state_elem_bytes<STATE_FP16>();
-    const float* st_scales =
-        gdn_state_head_scales_const<STATE_FP16>(st_base, num_v_heads, hv);
-    Vec col[16];
-#pragma unroll
-    for (int kk = 0; kk < 16; ++kk) {
-        col[kk] = gdn_state_load_v<STATE_FP16, V_SPLITS>(
-            st_head, st_scales,
-            (size_t)(k_base + kk) * 128 + (size_t)v_col);
-    }
-
-    for (int r = 0; r < k_steps; ++r) {
-        const size_t row = (size_t)b * k_steps + r;
-        const float* row_qkv = qkv_silu + row * conv_dim;
-        float qv = 0.0f, kv = 0.0f;
-        if (tid < 128) {
-            qv = row_qkv[q_off + tid];
-            kv = row_qkv[k_off + tid];
-            const float q_sq = warp_sum_gdn(qv * qv);
-            const float k_sq = warp_sum_gdn(kv * kv);
-            if (lane == 0) {
-                s_red_q[warp] = q_sq;
-                s_red_k[warp] = k_sq;
-            }
-        }
-        __syncthreads();
-        if (warp == 0) {
-            float tq = (lane < 4) ? s_red_q[lane] : 0.0f;
-            float tk = (lane < 4) ? s_red_k[lane] : 0.0f;
-            tq = warp_sum_gdn(tq);
-            tk = warp_sum_gdn(tk);
-            if (lane == 0) {
-                s_q_inv = rsqrtf(tq + 1e-6f) * q_scale;
-                s_k_inv = rsqrtf(tk + 1e-6f);
-            }
-        }
-        __syncthreads();
-        if (tid < 128) {
-            const float sk_val = kv * s_k_inv;
-            s_q[tid] = qv * s_q_inv;
-            s_k[tid] = sk_val;
-            if (hv < num_k_heads && v_split == 0) {
-                float* log_row = gdn_log_visit + row * log_row_stride;
-                log_row[hk * 128 + tid] = sk_val;
-            }
-        }
-        __syncthreads();
-
-        const float decay = __expf(a_val * softplus_f(alpha[row * num_v_heads + hv] + dt_b));
-        const float beta = sigmoid_f(beta_raw[row * num_v_heads + hv]);
-        const Vec vt = gdn_vec_load_f32_aligned<V_SPLITS>(row_qkv + v_off + v_base, lane);
-
-        if (warp == 0) {
-            float* log_row = gdn_log_visit + row * log_row_stride;
-            gdn_vec_store_f32_unaligned<V_SPLITS>(log_row + log_k_elems + hv * 128 + v_col, vt);
-            if (lane == 0 && v_split == 0) {
-                log_row[log_k_elems + log_v_elems + hv] = decay;
-                log_row[log_k_elems + log_v_elems + num_v_heads + hv] = beta;
-            }
-        }
-
-        Vec kv_p = gdn_vec_zero<V_SPLITS>();
-#pragma unroll
-        for (int kk = 0; kk < 16; ++kk) {
-            const float sk = s_k[k_base + kk];
-            Vec sv = gdn_vec_scale<V_SPLITS>(col[kk], decay);
-            col[kk] = sv;
-            kv_p = gdn_vec_fma_vs<V_SPLITS>(sv, sk, kv_p);
-        }
-        s_part_kv[warp][lane] = kv_p;
-        __syncthreads();
-        Vec kv_mem = s_part_kv[0][lane];
-#pragma unroll
-        for (int w = 1; w < 8; ++w) {
-            kv_mem = gdn_vec_add<V_SPLITS>(kv_mem, s_part_kv[w][lane]);
-        }
-
-        const Vec delta = gdn_vec_sub_scale<V_SPLITS>(vt, kv_mem, beta);
-        Vec ov_p = gdn_vec_zero<V_SPLITS>();
-#pragma unroll
-        for (int kk = 0; kk < 16; ++kk) {
-            const float sk = s_k[k_base + kk];
-            const float sq = s_q[k_base + kk];
-            Vec sv = gdn_vec_fma_sv<V_SPLITS>(sk, delta, col[kk]);
-            col[kk] = sv;
-            ov_p = gdn_vec_fma_vs<V_SPLITS>(sv, sq, ov_p);
-        }
-        s_part_ov[warp][lane] = ov_p;
-        __syncthreads();
-        if constexpr (FUSE_NORM_GATE_Q8) {
-            if constexpr (V_SPLITS == 1) {
-                gdn_fused_norm_gate_q8_epilogue<1>(
-                    s_part_ov, s_q, &s_is_last, z_gate, norm_w, out_q8, rms_eps,
-                    row, hv, num_v_heads, v_split, warp, lane);
-            } else {
-                gdn_fused_vsplit_stage_step<V_SPLITS>(
-                    s_part_ov, row, hv, num_v_heads, v_split, warp, lane);
-            }
-        } else {
-            if (warp == 0) {
-                Vec ov = s_part_ov[0][lane];
-#pragma unroll
-                for (int w = 1; w < 8; ++w) {
-                    ov = gdn_vec_add<V_SPLITS>(ov, s_part_ov[w][lane]);
-                }
-                gdn_vec_store_f32_aligned<V_SPLITS>(out + row * num_v_heads * 128 + hv * 128 + v_base, lane, ov);
-            }
-            __syncthreads();
-        }
-    }
-    if constexpr (FUSE_NORM_GATE_Q8 && V_SPLITS > 1) {
-        gdn_fused_vsplit_finalize_steps<V_SPLITS>(
-            &s_is_last, z_gate, norm_w, out_q8, rms_eps,
-            (size_t)b * (size_t)k_steps, k_steps, b, hv, num_v_heads, warp, lane);
-    }
-    barbatos_pdl_launch_dependents();
-}
-
-// Vectorized Single-launch GPU commit/replay across ALL `n_lin` visits x ALL `batch` lanes!
-// Grid: (num_v_heads, V_SPLITS, n_lin * batch), Block: 256
-template <bool STATE_FP16, int V_SPLITS = 1>
-__global__ void __launch_bounds__(256, V_SPLITS == 1 ? 2 : (V_SPLITS == 2 ? 3 : 4))
-qwen4_gdn_commit_batch_all_128_kernel(
-    const uint64_t* __restrict__ ssm_ptrs_all, // [n_lin * batch] indexed by lin * batch + b
-    const float* __restrict__ gdn_log_all,     // [n_lin, batch, k_steps, log_row_stride]
-    const int32_t* __restrict__ keep_lens,     // [batch] each in 1..=k_steps
-    int32_t n_lin,
-    int32_t batch,
-    int32_t k_steps,
-    int32_t num_k_heads,
-    int32_t num_v_heads
-) {
-    using Vec = GdnVecT<V_SPLITS>;
-    constexpr int V_PER_LANE = GdnVecTraits<V_SPLITS>::kElems;
-    constexpr int V_PER_CTA = 128 / V_SPLITS;
-    const int hv = blockIdx.x;
-    const int v_split = (V_SPLITS > 1) ? (int)blockIdx.y : 0;
-    const int lin_b = blockIdx.z;
-    const int lin = lin_b / batch;
-    const int b = lin_b % batch;
-    if (hv >= num_v_heads || lin >= n_lin) return;
-    const int keep_len = keep_lens[b];
-    if (keep_len <= 0) return;
-
-    const int hk = hv % num_k_heads;
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int k_base = warp * 16;
-    const int v_col = v_split * V_PER_CTA + lane * V_PER_LANE;
-
-    const int log_k_elems = num_k_heads * 128;
-    const int log_v_elems = num_v_heads * 128;
-    const int log_row_stride = log_k_elems + log_v_elems + 2 * num_v_heads;
-    const size_t log_visit_stride = (size_t)batch * k_steps * log_row_stride;
-
-    uint8_t* st_base = reinterpret_cast<uint8_t*>(ssm_ptrs_all[(size_t)lin * batch + b]);
-    uint8_t* st_dst = st_base
-        + (size_t)hv * 128 * 128 * gdn_state_elem_bytes<STATE_FP16>();
-    float* st_scales = gdn_state_head_scales<STATE_FP16>(st_base, num_v_heads, hv);
-    const float* log_lane = gdn_log_all + (size_t)lin * log_visit_stride + ((size_t)b * k_steps) * log_row_stride;
-
-    __shared__ float s_k[128];
-    __shared__ Vec s_part_kv[8][32];
-
-    barbatos_pdl_wait();
-    Vec col[16];
-#pragma unroll
-    for (int kk = 0; kk < 16; ++kk) {
-        col[kk] = gdn_state_load_v<STATE_FP16, V_SPLITS>(
-            st_dst, st_scales, (size_t)(k_base + kk) * 128 + (size_t)v_col);
-    }
-
-    for (int r = 0; r < keep_len; ++r) {
-        const float* log_row = log_lane + (size_t)r * log_row_stride;
-        if (tid < 128) s_k[tid] = log_row[hk * 128 + tid];
-        const Vec vt = gdn_vec_load_f32_unaligned<V_SPLITS>(log_row + log_k_elems + hv * 128 + v_col);
-        const float decay = log_row[log_k_elems + log_v_elems + hv];
-        const float beta = log_row[log_k_elems + log_v_elems + num_v_heads + hv];
-        __syncthreads();
-
-        Vec kv_p = gdn_vec_zero<V_SPLITS>();
-#pragma unroll
-        for (int kk = 0; kk < 16; ++kk) {
-            const float sk = s_k[k_base + kk];
-            Vec sv = gdn_vec_scale<V_SPLITS>(col[kk], decay);
-            col[kk] = sv;
-            kv_p = gdn_vec_fma_vs<V_SPLITS>(sv, sk, kv_p);
-        }
-        s_part_kv[warp][lane] = kv_p;
-        __syncthreads();
-        Vec kv_mem = s_part_kv[0][lane];
-#pragma unroll
-        for (int w = 1; w < 8; ++w) {
-            kv_mem = gdn_vec_add<V_SPLITS>(kv_mem, s_part_kv[w][lane]);
-        }
-
-        const Vec delta = gdn_vec_sub_scale<V_SPLITS>(vt, kv_mem, beta);
-#pragma unroll
-        for (int kk = 0; kk < 16; ++kk) {
-            const float sk = s_k[k_base + kk];
-            col[kk] = gdn_vec_fma_sv<V_SPLITS>(sk, delta, col[kk]);
-        }
-        __syncthreads();
-    }
-
-#pragma unroll
-    for (int kk = 0; kk < 16; ++kk) {
-        gdn_state_store_v<STATE_FP16, V_SPLITS>(
-            st_dst, st_scales,
-            (size_t)(k_base + kk) * 128 + (size_t)v_col, col[kk]);
-    }
-    barbatos_pdl_launch_dependents();
-}
 
 // Single-launch GPU conv1d rollback across ALL `n_lin` visits x ALL `batch` lanes!
 // Lanes where `keep_lens[b] >= k_steps` already have exact final conv state -> instant no-op!
@@ -1224,216 +940,6 @@ __global__ void __launch_bounds__(256) qwen4_ple_conv_commit_batch_kernel(
     dst[idx] = src[idx];
 }
 
-// Batched 1-token-per-slot Gated DeltaNet recurrence across `batch` independent Qwen4 slots!
-// Grid: (num_v_heads, 4, batch) = 512 CTAs at B=4 (100% SM saturation!), Block: 128
-// Vectorized float4 (LDG.128/STG.128) Batched GDN Recurrence (+ optional fused RMSNorm + Sigmoid-Gate + Q8_1 quant):
-// Grid: (num_v_heads, V_SPLITS, batch), Block: 256 (8 warps x 16 k-rows, 32 lanes x (4/V_SPLITS) v-cols).
-template <bool FUSE_NORM_GATE_Q8, bool STATE_FP16, int V_SPLITS = 1>
-__global__ void __launch_bounds__(256, V_SPLITS == 1 ? 2 : (V_SPLITS == 2 ? 3 : 4))
-qwen4_gdn_recurrence_128_batch_kernel(
-    const float* __restrict__ qkv_silu,    // [batch, conv_dim]
-    const float* __restrict__ alpha,       // [batch, num_v_heads]
-    const float* __restrict__ beta_raw,    // [batch, num_v_heads]
-    const float* __restrict__ ssm_a,       // [num_v_heads]
-    const float* __restrict__ dt_bias,     // [num_v_heads]
-    const uint64_t* __restrict__ ssm_ptrs, // [batch] -> float[num_v_heads, 128, 128]
-    float* __restrict__ out,               // [batch, num_v_heads * 128] (unused when FUSE_NORM_GATE_Q8)
-    const float* __restrict__ z_gate,      // [batch, num_v_heads * 128] (used when FUSE_NORM_GATE_Q8)
-    const float* __restrict__ norm_w,      // [128] (used when FUSE_NORM_GATE_Q8)
-    GdnSmemQ8_1* __restrict__ out_q8,      // [batch * num_v_heads * 4] (used when FUSE_NORM_GATE_Q8)
-    float rms_eps,
-    int32_t batch,
-    int32_t num_k_heads,
-    int32_t num_v_heads
-) {
-    using Vec = GdnVecT<V_SPLITS>;
-    constexpr int V_PER_LANE = GdnVecTraits<V_SPLITS>::kElems;
-    constexpr int V_PER_CTA = 128 / V_SPLITS;
-    const int hv = blockIdx.x;
-    const int v_split = (V_SPLITS > 1) ? (int)blockIdx.y : 0;
-    const int b = blockIdx.z;
-    if (hv >= num_v_heads || b >= batch) return;
-    const int v_base = v_split * V_PER_CTA;
-    const int hk = hv % num_k_heads;
-    const int tid = threadIdx.x;    // 0..255
-    const int lane = tid & 31;      // 0..31 -> v_vec index
-    const int warp = tid >> 5;      // 0..7  -> k_blk (16 k-rows per warp -> 8*16 = 128)
-    const int k_base = warp * 16;
-    const int v_col = v_base + lane * V_PER_LANE;
-    const int conv_dim = (num_k_heads * 2 + num_v_heads) * 128;
-    const int q_off = hk * 128;
-    const int k_off = num_k_heads * 128 + hk * 128;
-    const int v_off = num_k_heads * 2 * 128 + hv * 128;
-    const float a_val = ssm_a[hv];
-    const float dt_b = dt_bias[hv];
-    const float q_scale = rsqrtf(128.0f);
-
-    __shared__ float s_q[128];
-    __shared__ float s_k[128];
-    __shared__ float s_red_q[4];
-    __shared__ float s_red_k[4];
-    __shared__ Vec s_part_kv[8][32];
-    __shared__ Vec s_part_ov[8][32];
-    __shared__ float s_q_inv;
-    __shared__ float s_k_inv;
-    __shared__ int s_is_last;
-
-    barbatos_pdl_wait();
-    uint8_t* st_base = reinterpret_cast<uint8_t*>(ssm_ptrs[b]);
-    uint8_t* st_head = st_base
-        + (size_t)hv * 128 * 128 * gdn_state_elem_bytes<STATE_FP16>();
-    float* st_scales = gdn_state_head_scales<STATE_FP16>(st_base, num_v_heads, hv);
-    Vec col[16];
-#pragma unroll
-    for (int kk = 0; kk < 16; ++kk) {
-        col[kk] = gdn_state_load_v<STATE_FP16, V_SPLITS>(
-            st_head, st_scales,
-            (size_t)(k_base + kk) * 128 + (size_t)v_col);
-    }
-
-    const float* row_qkv = qkv_silu + (size_t)b * conv_dim;
-    float qv = 0.0f, kv = 0.0f;
-    if (tid < 128) {
-        qv = row_qkv[q_off + tid];
-        kv = row_qkv[k_off + tid];
-        const float q_sq = warp_sum_gdn(qv * qv);
-        const float k_sq = warp_sum_gdn(kv * kv);
-        if (lane == 0) {
-            s_red_q[warp] = q_sq;
-            s_red_k[warp] = k_sq;
-        }
-    }
-    __syncthreads();
-    if (warp == 0) {
-        float tq = (lane < 4) ? s_red_q[lane] : 0.0f;
-        float tk = (lane < 4) ? s_red_k[lane] : 0.0f;
-        tq = warp_sum_gdn(tq);
-        tk = warp_sum_gdn(tk);
-        if (lane == 0) {
-            s_q_inv = rsqrtf(tq + 1e-6f) * q_scale;
-            s_k_inv = rsqrtf(tk + 1e-6f);
-        }
-    }
-    __syncthreads();
-    if (tid < 128) {
-        s_q[tid] = qv * s_q_inv;
-        s_k[tid] = kv * s_k_inv;
-    }
-    __syncthreads();
-
-    const float decay = __expf(a_val * softplus_f(alpha[(size_t)b * num_v_heads + hv] + dt_b));
-    const float beta = sigmoid_f(beta_raw[(size_t)b * num_v_heads + hv]);
-    const Vec vt = gdn_vec_load_f32_aligned<V_SPLITS>(row_qkv + v_off + v_base, lane);
-
-    Vec kv_p = gdn_vec_zero<V_SPLITS>();
-#pragma unroll
-    for (int kk = 0; kk < 16; ++kk) {
-        const float sk = s_k[k_base + kk];
-        Vec sv = gdn_vec_scale<V_SPLITS>(col[kk], decay);
-        col[kk] = sv;
-        kv_p = gdn_vec_fma_vs<V_SPLITS>(sv, sk, kv_p);
-    }
-    s_part_kv[warp][lane] = kv_p;
-    __syncthreads();
-
-    Vec kv_mem = s_part_kv[0][lane];
-#pragma unroll
-    for (int w = 1; w < 8; ++w) {
-        kv_mem = gdn_vec_add<V_SPLITS>(kv_mem, s_part_kv[w][lane]);
-    }
-
-    const Vec delta = gdn_vec_sub_scale<V_SPLITS>(vt, kv_mem, beta);
-    Vec ov_p = gdn_vec_zero<V_SPLITS>();
-#pragma unroll
-    for (int kk = 0; kk < 16; ++kk) {
-        const float sk = s_k[k_base + kk];
-        const float sq = s_q[k_base + kk];
-        Vec sv = gdn_vec_fma_sv<V_SPLITS>(sk, delta, col[kk]);
-        col[kk] = sv;
-        ov_p = gdn_vec_fma_vs<V_SPLITS>(sv, sq, ov_p);
-    }
-    s_part_ov[warp][lane] = ov_p;
-    __syncthreads();
-
-    // Write updated state back to HBM first (overlaps with warp-0 output reduction!)
-#pragma unroll
-    for (int kk = 0; kk < 16; ++kk) {
-        gdn_state_store_v<STATE_FP16, V_SPLITS>(
-            st_head, st_scales,
-            (size_t)(k_base + kk) * 128 + (size_t)v_col, col[kk]);
-    }
-
-    if constexpr (FUSE_NORM_GATE_Q8) {
-        gdn_fused_norm_gate_q8_epilogue<V_SPLITS>(
-            s_part_ov, s_q, &s_is_last, z_gate, norm_w, out_q8, rms_eps,
-            (size_t)b, hv, num_v_heads, v_split, warp, lane);
-    } else {
-        if (warp == 0) {
-            Vec o = s_part_ov[0][lane];
-#pragma unroll
-            for (int w = 1; w < 8; ++w) {
-                o = gdn_vec_add<V_SPLITS>(o, s_part_ov[w][lane]);
-            }
-            gdn_vec_store_f32_aligned<V_SPLITS>(out + (size_t)b * num_v_heads * 128 + hv * 128 + v_base, lane, o);
-        }
-        __syncthreads();
-    }
-    barbatos_pdl_launch_dependents();
-}
-
-// 2D-parallel causal depthwise conv1d (K=4) + SiLU for prefill (rows >= 16):
-// Launches (C/256) * ceil(rows/16) = 1,024..4,096 CTAs instead of 32 CTAs!
-__global__ void __launch_bounds__(256) qwen4_gdn_conv1d_silu_prefill_kernel(
-    const float* __restrict__ qkv_in,    // [rows, C]
-    const float* __restrict__ conv_w,    // [C, 4]
-    float* __restrict__ conv_state,      // [C, 3] (in/out)
-    const uint64_t* __restrict__ conv_state_ptr_dev, // optional 1-elem device ptr table
-    float* __restrict__ qkv_out,         // [rows, C]
-    int32_t rows,
-    int32_t C
-) {
-    const int c = blockIdx.x * 256 + threadIdx.x;
-    const int r0 = blockIdx.y * 16;
-    if (c >= C || r0 >= rows) return;
-
-    const float* w = conv_w + (size_t)c * 4;
-    const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
-    float* eff_conv = (conv_state_ptr_dev != nullptr)
-        ? reinterpret_cast<float*>(*conv_state_ptr_dev)
-        : conv_state;
-    float* st = eff_conv + (size_t)c * 3;
-    barbatos_pdl_wait();
-
-    float s0, s1, s2;
-    if (r0 == 0) {
-        s0 = st[0];
-        s1 = st[1];
-        s2 = st[2];
-    } else {
-        // r0 >= 16, so r0-3, r0-2, r0-1 are strictly in [0, rows)
-        s0 = qkv_in[(size_t)(r0 - 3) * C + c];
-        s1 = qkv_in[(size_t)(r0 - 2) * C + c];
-        s2 = qkv_in[(size_t)(r0 - 1) * C + c];
-    }
-    const int r_end = min(rows, r0 + 16);
-    for (int r = r0; r < r_end; ++r) {
-        const float x = qkv_in[(size_t)r * C + c];
-        const float y = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, x * w3)));
-        qkv_out[(size_t)r * C + c] = silu_f(y);
-        s0 = s1;
-        s1 = s2;
-        s2 = x;
-    }
-    // Same thread in blockIdx.y == 0 that read st[0..2] writes the new tail state (rows >= 16 >= 3):
-    // eliminates any inter-CTA read/write race on conv_state!
-    if (r0 == 0) {
-        st[0] = qkv_in[(size_t)(rows - 3) * C + c];
-        st[1] = qkv_in[(size_t)(rows - 2) * C + c];
-        st[2] = qkv_in[(size_t)(rows - 1) * C + c];
-    }
-    barbatos_pdl_launch_dependents();
-}
-
 // Snapshot-capturing causal depthwise conv1d + SiLU for speculative block verify (rows <= 16).
 // Writes intermediate post-step state `r < rows - 1` into `conv_snaps[r * C * 3 + c * 3 .. +3]`
 // and final state `r == rows - 1` into `conv_state` (so full acceptance requires ZERO rollback copy!).
@@ -1477,9 +983,10 @@ __global__ void qwen4_gdn_conv1d_silu_snap_kernel(
     barbatos_pdl_launch_dependents();
 }
 
-// Vectorized float4 (LDG.128/STG.128) zero-spill Gated Delta Rule recurrence for head_dim == 128.
-// Grid: (num_v_heads, V_SPLITS), Block: 256 (8 warps x 16 k-rows, 32 lanes x (4/V_SPLITS) v-cols, STACK:0!).
-template <bool FUSE_NORM_GATE_Q8, bool STATE_FP16, int V_SPLITS = 1>
+// Unified Gated Delta Rule recurrence: single-row (IS_BATCH=false), batch slot
+// (IS_BATCH=true), and zero-snapshot log-only (IS_LOG=true). Exact arithmetic is
+// preserved per mode through `if constexpr`.
+template <bool FUSE_NORM_GATE_Q8, bool STATE_FP16, int V_SPLITS = 1, bool IS_BATCH = false, bool IS_LOG = false>
 __global__ void __launch_bounds__(256, V_SPLITS == 1 ? 2 : (V_SPLITS == 2 ? 3 : 4))
 qwen4_gdn_recurrence_128_kernel(
     const float* __restrict__ qkv_silu,
@@ -1488,13 +995,16 @@ qwen4_gdn_recurrence_128_kernel(
     const float* __restrict__ ssm_a,
     const float* __restrict__ dt_bias,
     float* __restrict__ ssm_state,
-    const uint64_t* __restrict__ ssm_state_ptr_dev,
+    const uint64_t* __restrict__ ssm_ptrs,
+    float* __restrict__ gdn_log_visit,
     float* __restrict__ out,
     const float* __restrict__ z_gate,
     const float* __restrict__ norm_w,
     GdnSmemQ8_1* __restrict__ out_q8,
     float rms_eps,
     int32_t rows,
+    int32_t batch,
+    int32_t k_steps,
     int32_t num_k_heads,
     int32_t num_v_heads
 ) {
@@ -1503,7 +1013,8 @@ qwen4_gdn_recurrence_128_kernel(
     constexpr int V_PER_CTA = 128 / V_SPLITS;
     const int hv = blockIdx.x;
     const int v_split = (V_SPLITS > 1) ? (int)blockIdx.y : 0;
-    if (hv >= num_v_heads) return;
+    const int b = IS_BATCH ? (int)blockIdx.z : 0;
+    if (hv >= num_v_heads || (IS_BATCH && b >= batch)) return;
     const int v_base = v_split * V_PER_CTA;
     const int hk = hv % num_k_heads;
     const int tid = threadIdx.x;    // 0..255
@@ -1519,183 +1030,6 @@ qwen4_gdn_recurrence_128_kernel(
     const float dt_b = dt_bias[hv];
     const float q_scale = rsqrtf(128.0f);
 
-    __shared__ float s_q[128];
-    __shared__ float s_k[128];
-    __shared__ float s_red_q[4];
-    __shared__ float s_red_k[4];
-    __shared__ Vec s_part_kv[8][32];
-    __shared__ Vec s_part_ov[8][32];
-    __shared__ float s_q_inv;
-    __shared__ float s_k_inv;
-    __shared__ int s_is_last;
-
-    barbatos_pdl_wait();
-    uint8_t* st_base = (ssm_state_ptr_dev != nullptr)
-        ? reinterpret_cast<uint8_t*>(*ssm_state_ptr_dev)
-        : reinterpret_cast<uint8_t*>(ssm_state);
-    uint8_t* st_head = st_base
-        + (size_t)hv * 128 * 128 * gdn_state_elem_bytes<STATE_FP16>();
-    float* st_scales = gdn_state_head_scales<STATE_FP16>(st_base, num_v_heads, hv);
-    Vec col[16];
-#pragma unroll
-    for (int kk = 0; kk < 16; ++kk) {
-        col[kk] = gdn_state_load_v<STATE_FP16, V_SPLITS>(
-            st_head, st_scales,
-            (size_t)(k_base + kk) * 128 + (size_t)v_col);
-    }
-
-    for (int r = 0; r < rows; ++r) {
-        const float* row_qkv = qkv_silu + (size_t)r * conv_dim;
-        float qv = 0.0f, kv = 0.0f;
-        if (tid < 128) {
-            qv = row_qkv[q_off + tid];
-            kv = row_qkv[k_off + tid];
-            const float q_sq = warp_sum_gdn(qv * qv);
-            const float k_sq = warp_sum_gdn(kv * kv);
-            if (lane == 0) {
-                s_red_q[warp] = q_sq;
-                s_red_k[warp] = k_sq;
-            }
-        }
-        __syncthreads();
-        if (warp == 0) {
-            float tq = (lane < 4) ? s_red_q[lane] : 0.0f;
-            float tk = (lane < 4) ? s_red_k[lane] : 0.0f;
-            tq = warp_sum_gdn(tq);
-            tk = warp_sum_gdn(tk);
-            if (lane == 0) {
-                s_q_inv = rsqrtf(tq + 1e-6f) * q_scale;
-                s_k_inv = rsqrtf(tk + 1e-6f);
-            }
-        }
-        __syncthreads();
-        if (tid < 128) {
-            s_q[tid] = qv * s_q_inv;
-            s_k[tid] = kv * s_k_inv;
-        }
-        __syncthreads();
-
-        const float decay = __expf(a_val * softplus_f(alpha[(size_t)r * num_v_heads + hv] + dt_b));
-        const float beta = sigmoid_f(beta_raw[(size_t)r * num_v_heads + hv]);
-        const Vec vt = gdn_vec_load_f32_aligned<V_SPLITS>(row_qkv + v_off + v_base, lane);
-
-        Vec kv_p = gdn_vec_zero<V_SPLITS>();
-#pragma unroll
-        for (int kk = 0; kk < 16; ++kk) {
-            const float sk = s_k[k_base + kk];
-            Vec sv = gdn_vec_scale<V_SPLITS>(col[kk], decay);
-            col[kk] = sv;
-            kv_p = gdn_vec_fma_vs<V_SPLITS>(sv, sk, kv_p);
-        }
-        s_part_kv[warp][lane] = kv_p;
-        __syncthreads();
-        Vec kv_mem = s_part_kv[0][lane];
-#pragma unroll
-        for (int w = 1; w < 8; ++w) {
-            kv_mem = gdn_vec_add<V_SPLITS>(kv_mem, s_part_kv[w][lane]);
-        }
-
-        const Vec delta = gdn_vec_sub_scale<V_SPLITS>(vt, kv_mem, beta);
-        Vec ov_p = gdn_vec_zero<V_SPLITS>();
-#pragma unroll
-        for (int kk = 0; kk < 16; ++kk) {
-            const float sk = s_k[k_base + kk];
-            const float sq = s_q[k_base + kk];
-            Vec sv = gdn_vec_fma_sv<V_SPLITS>(sk, delta, col[kk]);
-            col[kk] = sv;
-            ov_p = gdn_vec_fma_vs<V_SPLITS>(sv, sq, ov_p);
-        }
-        s_part_ov[warp][lane] = ov_p;
-        __syncthreads();
-        if constexpr (FUSE_NORM_GATE_Q8) {
-            if constexpr (V_SPLITS == 1) {
-                if (r + 1 == rows) {
-                    // Store final updated state before last-step epilogue (frees col[16] registers & overlaps HBM write!).
-#pragma unroll
-                    for (int kk = 0; kk < 16; ++kk) {
-                        gdn_state_store_v<STATE_FP16, V_SPLITS>(
-                            st_head, st_scales,
-                            (size_t)(k_base + kk) * 128 + (size_t)v_col, col[kk]);
-                    }
-                }
-                gdn_fused_norm_gate_q8_epilogue<1>(
-                    s_part_ov, s_q, &s_is_last, z_gate, norm_w, out_q8, rms_eps,
-                    (size_t)r, hv, num_v_heads, v_split, warp, lane);
-            } else {
-                gdn_fused_vsplit_stage_step<V_SPLITS>(
-                    s_part_ov, (size_t)r, hv, num_v_heads, v_split, warp, lane);
-            }
-        } else {
-            if (warp == 0) {
-                Vec ov = s_part_ov[0][lane];
-#pragma unroll
-                for (int w = 1; w < 8; ++w) {
-                    ov = gdn_vec_add<V_SPLITS>(ov, s_part_ov[w][lane]);
-                }
-                gdn_vec_store_f32_aligned<V_SPLITS>(out + (size_t)r * num_v_heads * 128 + hv * 128 + v_base, lane, ov);
-            }
-            __syncthreads();
-        }
-    }
-
-    if constexpr (!(FUSE_NORM_GATE_Q8 && V_SPLITS == 1)) {
-#pragma unroll
-        for (int kk = 0; kk < 16; ++kk) {
-            gdn_state_store_v<STATE_FP16, V_SPLITS>(
-                st_head, st_scales,
-                (size_t)(k_base + kk) * 128 + (size_t)v_col, col[kk]);
-        }
-    }
-    if constexpr (FUSE_NORM_GATE_Q8 && V_SPLITS > 1) {
-        gdn_fused_vsplit_finalize_steps<V_SPLITS>(
-            &s_is_last, z_gate, norm_w, out_q8, rms_eps,
-            0, rows, 0, hv, num_v_heads, warp, lane);
-    }
-    barbatos_pdl_launch_dependents();
-}
-
-// Vectorized Zero-snapshot Log-Only Gated Delta Rule recurrence for speculative block verify.
-// Grid: (num_v_heads, V_SPLITS), Block: 256 (8 warps x 16 k-rows, 32 lanes x (4/V_SPLITS) v-cols, STACK:0!)
-template <bool FUSE_NORM_GATE_Q8, bool STATE_FP16, int V_SPLITS = 1>
-__global__ void __launch_bounds__(256, V_SPLITS == 1 ? 2 : (V_SPLITS == 2 ? 3 : 4))
-qwen4_gdn_recurrence_128_log_kernel(
-    const float* __restrict__ qkv_silu,
-    const float* __restrict__ alpha,
-    const float* __restrict__ beta_raw,
-    const float* __restrict__ ssm_a,
-    const float* __restrict__ dt_bias,
-    const float* __restrict__ ssm_state,
-    float* __restrict__ gdn_log_visit,
-    float* __restrict__ out,
-    const float* __restrict__ z_gate,
-    const float* __restrict__ norm_w,
-    GdnSmemQ8_1* __restrict__ out_q8,
-    float rms_eps,
-    int32_t rows,
-    int32_t num_k_heads,
-    int32_t num_v_heads
-) {
-    using Vec = GdnVecT<V_SPLITS>;
-    constexpr int V_PER_LANE = GdnVecTraits<V_SPLITS>::kElems;
-    constexpr int V_PER_CTA = 128 / V_SPLITS;
-    const int hv = blockIdx.x;
-    const int v_split = (V_SPLITS > 1) ? (int)blockIdx.y : 0;
-    if (hv >= num_v_heads) return;
-    const int v_base = v_split * V_PER_CTA;
-    const int hk = hv % num_k_heads;
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int k_base = warp * 16;
-    const int v_col = v_base + lane * V_PER_LANE;
-    const int conv_dim = (num_k_heads * 2 + num_v_heads) * 128;
-    const int q_off = hk * 128;
-    const int k_off = num_k_heads * 128 + hk * 128;
-    const int v_off = num_k_heads * 2 * 128 + hv * 128;
-    const float a_val = ssm_a[hv];
-    const float dt_b = dt_bias[hv];
-    const float q_scale = rsqrtf(128.0f);
-
     const int log_k_elems = num_k_heads * 128;
     const int log_v_elems = num_v_heads * 128;
     const int log_row_stride = log_k_elems + log_v_elems + 2 * num_v_heads;
@@ -1711,27 +1045,76 @@ qwen4_gdn_recurrence_128_log_kernel(
     __shared__ int s_is_last;
 
     barbatos_pdl_wait();
-    const uint8_t* st_base = reinterpret_cast<const uint8_t*>(ssm_state);
-    const uint8_t* st_head = st_base
-        + (size_t)hv * 128 * 128 * gdn_state_elem_bytes<STATE_FP16>();
-    const float* st_scales =
-        gdn_state_head_scales_const<STATE_FP16>(st_base, num_v_heads, hv);
+    uint8_t* st_head_m = nullptr;
+    float* st_scales_m = nullptr;
+    const uint8_t* st_head_c = nullptr;
+    const float* st_scales_c = nullptr;
+    if constexpr (!IS_LOG) {
+        uint8_t* st_base;
+        if constexpr (IS_BATCH) {
+            st_base = reinterpret_cast<uint8_t*>(ssm_ptrs[b]);
+        } else {
+            st_base = (ssm_ptrs != nullptr)
+                ? reinterpret_cast<uint8_t*>(*ssm_ptrs)
+                : reinterpret_cast<uint8_t*>(ssm_state);
+        }
+        st_head_m = st_base
+            + (size_t)hv * 128 * 128 * gdn_state_elem_bytes<STATE_FP16>();
+        st_scales_m = gdn_state_head_scales<STATE_FP16>(st_base, num_v_heads, hv);
+        st_head_c = st_head_m;
+        st_scales_c = st_scales_m;
+    } else {
+        const uint8_t* st_base;
+        if constexpr (IS_BATCH) {
+            st_base = reinterpret_cast<const uint8_t*>(ssm_ptrs[b]);
+        } else {
+            st_base = reinterpret_cast<const uint8_t*>(ssm_state);
+        }
+        st_head_c = st_base
+            + (size_t)hv * 128 * 128 * gdn_state_elem_bytes<STATE_FP16>();
+        st_scales_c = gdn_state_head_scales_const<STATE_FP16>(st_base, num_v_heads, hv);
+    }
     Vec col[16];
 #pragma unroll
     for (int kk = 0; kk < 16; ++kk) {
         col[kk] = gdn_state_load_v<STATE_FP16, V_SPLITS>(
-            st_head, st_scales,
+            st_head_c, st_scales_c,
             (size_t)(k_base + kk) * 128 + (size_t)v_col);
     }
 
-    for (int r = 0; r < rows; ++r) {
+    int n_steps;
+    int row_base;
+    if constexpr (!IS_BATCH) {
+        n_steps = rows;
+        row_base = 0;
+    } else if constexpr (IS_LOG) {
+        n_steps = k_steps;
+        row_base = b * k_steps;
+    } else {
+        n_steps = 1;
+        row_base = b;
+    }
+
+    auto store_state = [&]() {
+        if constexpr (!IS_LOG) {
+#pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                gdn_state_store_v<STATE_FP16, V_SPLITS>(
+                    st_head_m, st_scales_m,
+                    (size_t)(k_base + kk) * 128 + (size_t)v_col, col[kk]);
+            }
+        }
+    };
+
+    for (int step = 0; step < n_steps; ++step) {
+        const int r = row_base + step;
         const float* row_qkv = qkv_silu + (size_t)r * conv_dim;
         float qv = 0.0f, kv = 0.0f;
         if (tid < 128) {
             qv = row_qkv[q_off + tid];
             kv = row_qkv[k_off + tid];
-            const float q_sq = warp_sum_gdn(qv * qv);
-            const float k_sq = warp_sum_gdn(kv * kv);
+            const float q_sq = warp_sum(qv * qv);
+            const float k_sq = warp_sum(kv * kv);
             if (lane == 0) {
                 s_red_q[warp] = q_sq;
                 s_red_k[warp] = k_sq;
@@ -1741,8 +1124,8 @@ qwen4_gdn_recurrence_128_log_kernel(
         if (warp == 0) {
             float tq = (lane < 4) ? s_red_q[lane] : 0.0f;
             float tk = (lane < 4) ? s_red_k[lane] : 0.0f;
-            tq = warp_sum_gdn(tq);
-            tk = warp_sum_gdn(tk);
+            tq = warp_sum(tq);
+            tk = warp_sum(tk);
             if (lane == 0) {
                 s_q_inv = rsqrtf(tq + 1e-6f) * q_scale;
                 s_k_inv = rsqrtf(tk + 1e-6f);
@@ -1753,9 +1136,11 @@ qwen4_gdn_recurrence_128_log_kernel(
             const float sk_val = kv * s_k_inv;
             s_q[tid] = qv * s_q_inv;
             s_k[tid] = sk_val;
-            if (hv < num_k_heads && v_split == 0) {
-                float* log_row = gdn_log_visit + (size_t)r * log_row_stride;
-                log_row[hk * 128 + tid] = sk_val;
+            if constexpr (IS_LOG) {
+                if (hv < num_k_heads && v_split == 0) {
+                    float* log_row = gdn_log_visit + (size_t)r * log_row_stride;
+                    log_row[hk * 128 + tid] = sk_val;
+                }
             }
         }
         __syncthreads();
@@ -1764,12 +1149,14 @@ qwen4_gdn_recurrence_128_log_kernel(
         const float beta = sigmoid_f(beta_raw[(size_t)r * num_v_heads + hv]);
         const Vec vt = gdn_vec_load_f32_aligned<V_SPLITS>(row_qkv + v_off + v_base, lane);
 
-        if (warp == 0) {
-            float* log_row = gdn_log_visit + (size_t)r * log_row_stride;
-            gdn_vec_store_f32_unaligned<V_SPLITS>(log_row + log_k_elems + hv * 128 + v_col, vt);
-            if (lane == 0 && v_split == 0) {
-                log_row[log_k_elems + log_v_elems + hv] = decay;
-                log_row[log_k_elems + log_v_elems + num_v_heads + hv] = beta;
+        if constexpr (IS_LOG) {
+            if (warp == 0) {
+                float* log_row = gdn_log_visit + (size_t)r * log_row_stride;
+                gdn_vec_store_f32_unaligned<V_SPLITS>(log_row + log_k_elems + hv * 128 + v_col, vt);
+                if (lane == 0 && v_split == 0) {
+                    log_row[log_k_elems + log_v_elems + hv] = decay;
+                    log_row[log_k_elems + log_v_elems + num_v_heads + hv] = beta;
+                }
             }
         }
 
@@ -1801,11 +1188,26 @@ qwen4_gdn_recurrence_128_log_kernel(
         }
         s_part_ov[warp][lane] = ov_p;
         __syncthreads();
+
+        if constexpr (!IS_LOG) {
+            if constexpr (!IS_BATCH) {
+                if constexpr (FUSE_NORM_GATE_Q8 && V_SPLITS == 1) {
+                    if (r + 1 == rows) store_state();
+                }
+            } else {
+                store_state();
+            }
+        }
+
         if constexpr (FUSE_NORM_GATE_Q8) {
             if constexpr (V_SPLITS == 1) {
                 gdn_fused_norm_gate_q8_epilogue<1>(
                     s_part_ov, s_q, &s_is_last, z_gate, norm_w, out_q8, rms_eps,
                     (size_t)r, hv, num_v_heads, v_split, warp, lane);
+            } else if constexpr (IS_BATCH && !IS_LOG) {
+                gdn_fused_norm_gate_q8_epilogue<V_SPLITS>(
+                    s_part_ov, s_q, &s_is_last, z_gate, norm_w, out_q8, rms_eps,
+                    (size_t)b, hv, num_v_heads, v_split, warp, lane);
             } else {
                 gdn_fused_vsplit_stage_step<V_SPLITS>(
                     s_part_ov, (size_t)r, hv, num_v_heads, v_split, warp, lane);
@@ -1822,25 +1224,41 @@ qwen4_gdn_recurrence_128_log_kernel(
             __syncthreads();
         }
     }
+
+    if constexpr (!IS_LOG) {
+        if constexpr (!IS_BATCH) {
+            if constexpr (!(FUSE_NORM_GATE_Q8 && V_SPLITS == 1)) {
+                store_state();
+            }
+        }
+    }
     if constexpr (FUSE_NORM_GATE_Q8 && V_SPLITS > 1) {
-        gdn_fused_vsplit_finalize_steps<V_SPLITS>(
-            &s_is_last, z_gate, norm_w, out_q8, rms_eps,
-            0, rows, 0, hv, num_v_heads, warp, lane);
+        if constexpr (!IS_BATCH) {
+            gdn_fused_vsplit_finalize_steps<V_SPLITS>(
+                &s_is_last, z_gate, norm_w, out_q8, rms_eps,
+                0, rows, 0, hv, num_v_heads, warp, lane);
+        } else if constexpr (IS_LOG) {
+            gdn_fused_vsplit_finalize_steps<V_SPLITS>(
+                &s_is_last, z_gate, norm_w, out_q8, rms_eps,
+                (size_t)b * (size_t)k_steps, k_steps, b, hv, num_v_heads, warp, lane);
+        }
     }
     barbatos_pdl_launch_dependents();
 }
 
-// Vectorized Single-launch GPU commit/replay of ALL `n_lin` GDN SSM states!
-// Grid: (num_v_heads, V_SPLITS, n_lin), Block: 256
-template <bool STATE_FP16, int V_SPLITS = 1>
+
+// Unified GPU commit/replay of GDN SSM states. IS_BATCH=false: n_lin visits with optional
+// base-state replay; IS_BATCH=true: n_lin * batch lanes (keep_lens per lane, k_steps log rows).
+template <bool STATE_FP16, int V_SPLITS = 1, bool IS_BATCH = false>
 __global__ void __launch_bounds__(256, V_SPLITS == 1 ? 2 : (V_SPLITS == 2 ? 3 : 4))
 qwen4_gdn_commit_all_128_kernel(
     const uint64_t* __restrict__ ssm_ptrs,
     float* __restrict__ ssm_base_all,
     const float* __restrict__ gdn_log_all,
+    const int32_t* __restrict__ keep_lens,
     int32_t n_lin,
-    int32_t max_rows,
-    int32_t keep_len,
+    int32_t batch_or_max_rows,
+    int32_t k_steps_or_keep_len,
     int32_t from_base,
     int32_t num_k_heads,
     int32_t num_v_heads
@@ -1850,8 +1268,17 @@ qwen4_gdn_commit_all_128_kernel(
     constexpr int V_PER_CTA = 128 / V_SPLITS;
     const int hv = blockIdx.x;
     const int v_split = (V_SPLITS > 1) ? (int)blockIdx.y : 0;
-    const int lin = blockIdx.z;
+    const int lin_b = blockIdx.z;
+    const int lin = IS_BATCH ? (lin_b / batch_or_max_rows) : lin_b;
+    const int lane_b = IS_BATCH ? (lin_b % batch_or_max_rows) : 0;
     if (hv >= num_v_heads || lin >= n_lin) return;
+    int keep_len;
+    if constexpr (IS_BATCH) {
+        keep_len = keep_lens[lane_b];
+        if (keep_len <= 0) return;
+    } else {
+        keep_len = k_steps_or_keep_len;
+    }
     const int hk = hv % num_k_heads;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -1864,26 +1291,40 @@ qwen4_gdn_commit_all_128_kernel(
     const int log_k_elems = num_k_heads * 128;
     const int log_v_elems = num_v_heads * 128;
     const int log_row_stride = log_k_elems + log_v_elems + 2 * num_v_heads;
-    const size_t log_visit_stride = (size_t)max_rows * log_row_stride;
+    const size_t log_visit_stride = IS_BATCH
+        ? (size_t)batch_or_max_rows * (size_t)k_steps_or_keep_len * log_row_stride
+        : (size_t)batch_or_max_rows * log_row_stride;
 
-    uint8_t* st_dst_base = reinterpret_cast<uint8_t*>(ssm_ptrs[lin]);
-    uint8_t* st_dst = st_dst_base + (size_t)hv * 128 * 128 * state_elem_bytes;
-    float* st_dst_scales =
-        gdn_state_head_scales<STATE_FP16>(st_dst_base, num_v_heads, hv);
+    uint8_t* st_dst_base;
+    uint8_t* st_dst;
+    float* st_dst_scales;
     uint8_t* st_base_head = nullptr;
     float* st_base_scales = nullptr;
-    if (ssm_base_all != nullptr) {
-        uint8_t* base_lin = reinterpret_cast<uint8_t*>(ssm_base_all)
-            + (size_t)lin * visit_bytes;
-        st_base_head = base_lin + (size_t)hv * 128 * 128 * state_elem_bytes;
-        st_base_scales =
-            gdn_state_head_scales<STATE_FP16>(base_lin, num_v_heads, hv);
+    const float* log_visit;
+    if constexpr (IS_BATCH) {
+        st_dst_base = reinterpret_cast<uint8_t*>(ssm_ptrs[(size_t)lin * batch_or_max_rows + lane_b]);
+        st_dst = st_dst_base + (size_t)hv * 128 * 128 * state_elem_bytes;
+        st_dst_scales = gdn_state_head_scales<STATE_FP16>(st_dst_base, num_v_heads, hv);
+        log_visit = gdn_log_all + (size_t)lin * log_visit_stride
+            + ((size_t)lane_b * (size_t)k_steps_or_keep_len) * log_row_stride;
+    } else {
+        st_dst_base = reinterpret_cast<uint8_t*>(ssm_ptrs[lin]);
+        st_dst = st_dst_base + (size_t)hv * 128 * 128 * state_elem_bytes;
+        st_dst_scales = gdn_state_head_scales<STATE_FP16>(st_dst_base, num_v_heads, hv);
+        if (ssm_base_all != nullptr) {
+            uint8_t* base_lin = reinterpret_cast<uint8_t*>(ssm_base_all)
+                + (size_t)lin * visit_bytes;
+            st_base_head = base_lin + (size_t)hv * 128 * 128 * state_elem_bytes;
+            st_base_scales = gdn_state_head_scales<STATE_FP16>(base_lin, num_v_heads, hv);
+        }
+        log_visit = gdn_log_all + (size_t)lin * log_visit_stride;
     }
-    const uint8_t* st_src =
-        (from_base != 0 && st_base_head != nullptr) ? st_base_head : st_dst;
-    const float* st_src_scales =
-        (from_base != 0 && st_base_head != nullptr) ? st_base_scales : st_dst_scales;
-    const float* log_visit = gdn_log_all + (size_t)lin * log_visit_stride;
+    const uint8_t* st_src = st_dst;
+    const float* st_src_scales = st_dst_scales;
+    if constexpr (!IS_BATCH) {
+        st_src = (from_base != 0 && st_base_head != nullptr) ? st_base_head : st_dst;
+        st_src_scales = (from_base != 0 && st_base_head != nullptr) ? st_base_scales : st_dst_scales;
+    }
 
     __shared__ float s_k[128];
     __shared__ Vec s_part_kv[8][32];
@@ -1896,9 +1337,11 @@ qwen4_gdn_commit_all_128_kernel(
         const Vec sv =
             gdn_state_load_v<STATE_FP16, V_SPLITS>(st_src, st_src_scales, elem);
         col[kk] = sv;
-        if (from_base == 0 && st_base_head != nullptr) {
-            gdn_state_copy_v<STATE_FP16, V_SPLITS>(
-                st_base_head, st_base_scales, st_src, st_src_scales, elem);
+        if constexpr (!IS_BATCH) {
+            if (from_base == 0 && st_base_head != nullptr) {
+                gdn_state_copy_v<STATE_FP16, V_SPLITS>(
+                    st_base_head, st_base_scales, st_src, st_src_scales, elem);
+            }
         }
     }
 
@@ -1943,6 +1386,7 @@ qwen4_gdn_commit_all_128_kernel(
     }
     barbatos_pdl_launch_dependents();
 }
+
 
 // Single-launch GPU rollback of ALL `n_lin` GDN conv1d states (replaces 54 cudaMemcpyD2DAsync calls!).
 // Grid: ((conv_elems + 255) / 256, n_lin), Block: 256
@@ -2085,8 +1529,8 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_prefill_wy16_kernel(
                 const float* rq = qkv_silu + (size_t)(c0 + i) * conv_dim;
                 const float4 qv = *reinterpret_cast<const float4*>(rq + q_off + (lane << 2));
                 const float4 kv = *reinterpret_cast<const float4*>(rq + k_off + (lane << 2));
-                const float q_inv = rsqrtf(warp_sum_gdn(qv.x*qv.x + qv.y*qv.y + qv.z*qv.z + qv.w*qv.w) + 1e-6f) * q_scale;
-                const float k_inv = rsqrtf(warp_sum_gdn(kv.x*kv.x + kv.y*kv.y + kv.z*kv.z + kv.w*kv.w) + 1e-6f);
+                const float q_inv = rsqrtf(warp_sum(qv.x*qv.x + qv.y*qv.y + qv.z*qv.z + qv.w*qv.w) + 1e-6f) * q_scale;
+                const float k_inv = rsqrtf(warp_sum(kv.x*kv.x + kv.y*kv.y + kv.z*kv.z + kv.w*kv.w) + 1e-6f);
                 *reinterpret_cast<float4*>(&s_qw[i][cs]) = make_float4(qv.x * q_inv, qv.y * q_inv, qv.z * q_inv, qv.w * q_inv);
                 *reinterpret_cast<float4*>(&s_k[i][cs])  = make_float4(kv.x * k_inv, kv.y * k_inv, kv.z * k_inv, kv.w * k_inv);
             } else {
@@ -2457,8 +1901,8 @@ __global__ void __launch_bounds__(256, 2) qwen4_gdn_prefill_wy32_kernel(
                 const float* rq = qkv_silu + (size_t)(c0 + i) * conv_dim;
                 const float4 qv = *reinterpret_cast<const float4*>(rq + q_off + (lane << 2));
                 const float4 kv = *reinterpret_cast<const float4*>(rq + k_off + (lane << 2));
-                const float q_inv = rsqrtf(warp_sum_gdn(qv.x*qv.x + qv.y*qv.y + qv.z*qv.z + qv.w*qv.w) + 1e-6f) * q_scale;
-                const float k_inv = rsqrtf(warp_sum_gdn(kv.x*kv.x + kv.y*kv.y + kv.z*kv.z + kv.w*kv.w) + 1e-6f);
+                const float q_inv = rsqrtf(warp_sum(qv.x*qv.x + qv.y*qv.y + qv.z*qv.z + qv.w*qv.w) + 1e-6f) * q_scale;
+                const float k_inv = rsqrtf(warp_sum(kv.x*kv.x + kv.y*kv.y + kv.z*kv.z + kv.w*kv.w) + 1e-6f);
                 *reinterpret_cast<float4*>(&sm.s_qw[i][cs]) = make_float4(qv.x * q_inv, qv.y * q_inv, qv.z * q_inv, qv.w * q_inv);
                 *reinterpret_cast<float4*>(&sm.s_k[i][cs])  = make_float4(kv.x * k_inv, kv.y * k_inv, kv.z * k_inv, kv.w * k_inv);
             } else {
@@ -2887,12 +2331,12 @@ __global__ void __launch_bounds__(128) qwen4_gdn_norm_gate_kernel(
     __shared__ float s_red[4];
     const int lane = d & 31;
     const int warp = d >> 5;
-    float sq = warp_sum_gdn(xv * xv);
+    float sq = warp_sum(xv * xv);
     if (lane == 0) s_red[warp] = sq;
     __syncthreads();
     if (warp == 0) {
         float tot = (lane < 4) ? s_red[lane] : 0.0f;
-        tot = warp_sum_gdn(tot);
+        tot = warp_sum(tot);
         if (lane == 0) s_red[0] = rsqrtf(tot / (float)head_dim + eps);
     }
     __syncthreads();
@@ -2919,17 +2363,17 @@ __global__ void __launch_bounds__(128) qwen4_gdn_norm_gate_q8_1row_kernel(
     __shared__ float s_red[4];
     const int lane = d & 31;
     const int warp = d >> 5;
-    float sq = warp_sum_gdn(xv * xv);
+    float sq = warp_sum(xv * xv);
     if (lane == 0) s_red[warp] = sq;
     __syncthreads();
     if (warp == 0) {
         float tot = (lane < 4) ? s_red[lane] : 0.0f;
-        tot = warp_sum_gdn(tot);
+        tot = warp_sum(tot);
         if (lane == 0) s_red[0] = rsqrtf(tot / 128.0f + eps);
     }
     __syncthreads();
     const float y = (xv * s_red[0] * norm_w[d]) * sigmoid_f(z[base + d]);
-    const float amax = warp_max_gdn(fabsf(y));
+    const float amax = warp_max(fabsf(y));
     const float scale = (amax > 1e-30f) ? (amax / 127.0f) : 0.0f;
     const float inv_s = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
     const int32_t qi = max(-127, min(127, __float2int_rn(y * inv_s))) & 0xFF;
@@ -2985,23 +2429,23 @@ static int32_t launch_gdn_recurrence_impl(
     dim3 grid((unsigned)num_v_heads, (unsigned)vs);
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_kernel<false, STATE_FP16, 4>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, ssm_state_ptr_dev, out,
+            qwen4_gdn_recurrence_128_kernel<false, STATE_FP16, 4, false, false>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, ssm_state_ptr_dev, (float*)nullptr, out,
             (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-            rows, num_k_heads, num_v_heads);
+            rows, 1, 1, num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_kernel<false, STATE_FP16, 2>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, ssm_state_ptr_dev, out,
+            qwen4_gdn_recurrence_128_kernel<false, STATE_FP16, 2, false, false>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, ssm_state_ptr_dev, (float*)nullptr, out,
             (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-            rows, num_k_heads, num_v_heads);
+            rows, 1, 1, num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_kernel<false, STATE_FP16, 1>, grid, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, ssm_state_ptr_dev, out,
+        qwen4_gdn_recurrence_128_kernel<false, STATE_FP16, 1, false, false>, grid, dim3(256), 0, stream,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, ssm_state_ptr_dev, (float*)nullptr, out,
         (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-        rows, num_k_heads, num_v_heads);
+        rows, 1, 1, num_k_heads, num_v_heads);
 }
 
 }  // namespace
@@ -3021,11 +2465,11 @@ int32_t barbatos_qwen4_gdn_conv1d_silu_f32(
     if (rows >= 16) {
         dim3 grid((unsigned)((conv_dim + 255) / 256), (unsigned)((rows + 15) / 16));
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_conv1d_silu_prefill_kernel, grid, dim3(256), 0, stream,
+            qwen4_gdn_conv1d_silu_kernel<true>, grid, dim3(256), 0, stream,
             qkv_in, conv_w, conv_state, (const uint64_t*)nullptr, qkv_out, rows, conv_dim);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_conv1d_silu_kernel, dim3((unsigned)((conv_dim + 255) / 256)), dim3(256), 0, stream,
+        qwen4_gdn_conv1d_silu_kernel<false>, dim3((unsigned)((conv_dim + 255) / 256)), dim3(256), 0, stream,
         qkv_in, conv_w, conv_state, (const uint64_t*)nullptr, qkv_out, rows, conv_dim);
 }
 
@@ -3046,11 +2490,11 @@ int32_t barbatos_qwen4_gdn_conv1d_silu_indirect_f32(
     if (rows >= 16) {
         dim3 grid((unsigned)((conv_dim + 255) / 256), (unsigned)((rows + 15) / 16));
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_conv1d_silu_prefill_kernel, grid, dim3(256), 0, stream,
+            qwen4_gdn_conv1d_silu_kernel<true>, grid, dim3(256), 0, stream,
             qkv_in, conv_w, (float*)nullptr, conv_state_ptr_dev, qkv_out, rows, conv_dim);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_conv1d_silu_kernel, dim3((unsigned)((conv_dim + 255) / 256)), dim3(256), 0, stream,
+        qwen4_gdn_conv1d_silu_kernel<false>, dim3((unsigned)((conv_dim + 255) / 256)), dim3(256), 0, stream,
         qkv_in, conv_w, (float*)nullptr, conv_state_ptr_dev, qkv_out, rows, conv_dim);
 }
 
@@ -3091,23 +2535,23 @@ int32_t barbatos_qwen4_gdn_recurrence_log_f32(
     dim3 grid((unsigned)num_v_heads, (unsigned)vs);
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_log_kernel<false, false, 4>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, gdn_log_visit, out,
+            qwen4_gdn_recurrence_128_kernel<false, false, 4, false, true>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)ssm_state, (const uint64_t*)nullptr, gdn_log_visit, out,
             (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-            rows, num_k_heads, num_v_heads);
+            rows, 1, 1, num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_log_kernel<false, false, 2>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, gdn_log_visit, out,
+            qwen4_gdn_recurrence_128_kernel<false, false, 2, false, true>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)ssm_state, (const uint64_t*)nullptr, gdn_log_visit, out,
             (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-            rows, num_k_heads, num_v_heads);
+            rows, 1, 1, num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_log_kernel<false, false, 1>, grid, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, gdn_log_visit, out,
+        qwen4_gdn_recurrence_128_kernel<false, false, 1, false, true>, grid, dim3(256), 0, stream,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)ssm_state, (const uint64_t*)nullptr, gdn_log_visit, out,
         (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-        rows, num_k_heads, num_v_heads);
+        rows, 1, 1, num_k_heads, num_v_heads);
 }
 
 int32_t barbatos_qwen4_gdn_commit_all_f32(
@@ -3127,20 +2571,17 @@ int32_t barbatos_qwen4_gdn_commit_all_f32(
     dim3 grid((unsigned)num_v_heads, (unsigned)vs, (unsigned)n_lin);
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_commit_all_128_kernel<false, 4>, grid, dim3(256), 0, stream,
-            ssm_ptrs, ssm_base_all, gdn_log_all, n_lin, max_rows, keep_len, from_base,
-            num_k_heads, num_v_heads);
+            qwen4_gdn_commit_all_128_kernel<false, 4, false>, grid, dim3(256), 0, stream,
+            ssm_ptrs, ssm_base_all, gdn_log_all, (const int32_t*)nullptr, n_lin, max_rows, keep_len, from_base, num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_commit_all_128_kernel<false, 2>, grid, dim3(256), 0, stream,
-            ssm_ptrs, ssm_base_all, gdn_log_all, n_lin, max_rows, keep_len, from_base,
-            num_k_heads, num_v_heads);
+            qwen4_gdn_commit_all_128_kernel<false, 2, false>, grid, dim3(256), 0, stream,
+            ssm_ptrs, ssm_base_all, gdn_log_all, (const int32_t*)nullptr, n_lin, max_rows, keep_len, from_base, num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_commit_all_128_kernel<false, 1>, grid, dim3(256), 0, stream,
-        ssm_ptrs, ssm_base_all, gdn_log_all, n_lin, max_rows, keep_len, from_base,
-        num_k_heads, num_v_heads);
+        qwen4_gdn_commit_all_128_kernel<false, 1, false>, grid, dim3(256), 0, stream,
+        ssm_ptrs, ssm_base_all, gdn_log_all, (const int32_t*)nullptr, n_lin, max_rows, keep_len, from_base, num_k_heads, num_v_heads);
 }
 
 int32_t barbatos_qwen4_gdn_conv_commit_all_f32(
@@ -3247,8 +2688,8 @@ int32_t barbatos_qwen4_gdn_conv1d_silu_batch_f32(
     if (batch <= 0 || conv_dim <= 0) return 0;
     dim3 grid((unsigned)((conv_dim + 255) / 256), (unsigned)batch);
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_conv1d_silu_batch_kernel, grid, dim3(256), 0, stream,
-        qkv_in, conv_w, conv_ptrs, qkv_out, batch, conv_dim);
+        qwen4_gdn_conv1d_silu_batch_kernel<false>, grid, dim3(256), 0, stream,
+        qkv_in, conv_w, conv_ptrs, (float*)nullptr, qkv_out, batch, 1, conv_dim);
 }
 
 int32_t barbatos_qwen4_gdn_recurrence_batch_f32(
@@ -3271,23 +2712,23 @@ int32_t barbatos_qwen4_gdn_recurrence_batch_f32(
     dim3 grid((unsigned)num_v_heads, (unsigned)vs, (unsigned)batch);
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_batch_kernel<false, false, 4>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, out,
+            qwen4_gdn_recurrence_128_kernel<false, false, 4, true, false>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, (float*)nullptr, out,
             (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-            batch, num_k_heads, num_v_heads);
+            batch, batch, 1, num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_batch_kernel<false, false, 2>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, out,
+            qwen4_gdn_recurrence_128_kernel<false, false, 2, true, false>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, (float*)nullptr, out,
             (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-            batch, num_k_heads, num_v_heads);
+            batch, batch, 1, num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_batch_kernel<false, false, 1>, grid, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, out,
+        qwen4_gdn_recurrence_128_kernel<false, false, 1, true, false>, grid, dim3(256), 0, stream,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, (float*)nullptr, out,
         (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-        batch, num_k_heads, num_v_heads);
+        batch, batch, 1, num_k_heads, num_v_heads);
 }
 
 int32_t barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_f32(
@@ -3316,23 +2757,23 @@ int32_t barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_f32(
     dim3 grid((unsigned)num_v_heads, (unsigned)vs, (unsigned)batch);
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_batch_kernel<true, false, 4>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, (float*)nullptr,
+            qwen4_gdn_recurrence_128_kernel<true, false, 4, true, false>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, (float*)nullptr, (float*)nullptr,
             z_gate, norm_w, (GdnSmemQ8_1*)out_q8, rms_eps,
-            batch, num_k_heads, num_v_heads);
+            batch, batch, 1, num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_batch_kernel<true, false, 2>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, (float*)nullptr,
+            qwen4_gdn_recurrence_128_kernel<true, false, 2, true, false>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, (float*)nullptr, (float*)nullptr,
             z_gate, norm_w, (GdnSmemQ8_1*)out_q8, rms_eps,
-            batch, num_k_heads, num_v_heads);
+            batch, batch, 1, num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_batch_kernel<true, false, 1>, grid, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, (float*)nullptr,
+        qwen4_gdn_recurrence_128_kernel<true, false, 1, true, false>, grid, dim3(256), 0, stream,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, (float*)nullptr, (float*)nullptr,
         z_gate, norm_w, (GdnSmemQ8_1*)out_q8, rms_eps,
-        batch, num_k_heads, num_v_heads);
+        batch, batch, 1, num_k_heads, num_v_heads);
 }
 
 int32_t barbatos_qwen4_gdn_conv1d_silu_batch_snap_f32(
@@ -3349,7 +2790,7 @@ int32_t barbatos_qwen4_gdn_conv1d_silu_batch_snap_f32(
     if (batch <= 0 || k_steps <= 0 || conv_dim <= 0) return 0;
     dim3 grid((unsigned)((conv_dim + 255) / 256), (unsigned)batch);
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_conv1d_silu_batch_snap_kernel, grid, dim3(256), 0, stream,
+        qwen4_gdn_conv1d_silu_batch_kernel<true>, grid, dim3(256), 0, stream,
         qkv_in, conv_w, conv_ptrs, conv_snaps_visit, qkv_out, batch, k_steps, conv_dim);
 }
 
@@ -3375,23 +2816,23 @@ int32_t barbatos_qwen4_gdn_recurrence_batch_log_f32(
     dim3 grid((unsigned)num_v_heads, (unsigned)vs, (unsigned)batch);
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_batch_log_kernel<false, false, 4>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, gdn_log_visit, out,
+            qwen4_gdn_recurrence_128_kernel<false, false, 4, true, true>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, gdn_log_visit, out,
             (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-            batch, k_steps, num_k_heads, num_v_heads);
+            batch, batch, k_steps, num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_batch_log_kernel<false, false, 2>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, gdn_log_visit, out,
+            qwen4_gdn_recurrence_128_kernel<false, false, 2, true, true>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, gdn_log_visit, out,
             (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-            batch, k_steps, num_k_heads, num_v_heads);
+            batch, batch, k_steps, num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_batch_log_kernel<false, false, 1>, grid, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, gdn_log_visit, out,
+        qwen4_gdn_recurrence_128_kernel<false, false, 1, true, true>, grid, dim3(256), 0, stream,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, gdn_log_visit, out,
         (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-        batch, k_steps, num_k_heads, num_v_heads);
+        batch, batch, k_steps, num_k_heads, num_v_heads);
 }
 
 int32_t barbatos_qwen4_gdn_commit_batch_all_f32(
@@ -3410,17 +2851,17 @@ int32_t barbatos_qwen4_gdn_commit_batch_all_f32(
     dim3 grid((unsigned)num_v_heads, (unsigned)vs, (unsigned)(n_lin * batch));
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_commit_batch_all_128_kernel<false, 4>, grid, dim3(256), 0, stream,
-            ssm_ptrs_all, gdn_log_all, keep_lens, n_lin, batch, k_steps, num_k_heads, num_v_heads);
+            qwen4_gdn_commit_all_128_kernel<false, 4, true>, grid, dim3(256), 0, stream,
+            ssm_ptrs_all, (float*)nullptr, gdn_log_all, keep_lens, n_lin, batch, k_steps, 0, num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_commit_batch_all_128_kernel<false, 2>, grid, dim3(256), 0, stream,
-            ssm_ptrs_all, gdn_log_all, keep_lens, n_lin, batch, k_steps, num_k_heads, num_v_heads);
+            qwen4_gdn_commit_all_128_kernel<false, 2, true>, grid, dim3(256), 0, stream,
+            ssm_ptrs_all, (float*)nullptr, gdn_log_all, keep_lens, n_lin, batch, k_steps, 0, num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_commit_batch_all_128_kernel<false, 1>, grid, dim3(256), 0, stream,
-        ssm_ptrs_all, gdn_log_all, keep_lens, n_lin, batch, k_steps, num_k_heads, num_v_heads);
+        qwen4_gdn_commit_all_128_kernel<false, 1, true>, grid, dim3(256), 0, stream,
+        ssm_ptrs_all, (float*)nullptr, gdn_log_all, keep_lens, n_lin, batch, k_steps, 0, num_k_heads, num_v_heads);
 }
 
 int32_t barbatos_qwen4_gdn_conv_commit_batch_all_f32(
@@ -3543,23 +2984,23 @@ int32_t barbatos_qwen4_gdn_recurrence_1row_fp16state_f32(
     dim3 grid((unsigned)num_v_heads, (unsigned)vs);
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_kernel<false, true, 4>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, (const uint64_t*)nullptr, out,
+            qwen4_gdn_recurrence_128_kernel<false, true, 4, false, false>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, (const uint64_t*)nullptr, (float*)nullptr, out,
             (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-            rows, num_k_heads, num_v_heads);
+            rows, 1, 1, num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_kernel<false, true, 2>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, (const uint64_t*)nullptr, out,
+            qwen4_gdn_recurrence_128_kernel<false, true, 2, false, false>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, (const uint64_t*)nullptr, (float*)nullptr, out,
             (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-            rows, num_k_heads, num_v_heads);
+            rows, 1, 1, num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_kernel<false, true, 1>, grid, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, (const uint64_t*)nullptr, out,
+        qwen4_gdn_recurrence_128_kernel<false, true, 1, false, false>, grid, dim3(256), 0, stream,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, (const uint64_t*)nullptr, (float*)nullptr, out,
         (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-        rows, num_k_heads, num_v_heads);
+        rows, 1, 1, num_k_heads, num_v_heads);
 }
 
 
@@ -3585,23 +3026,23 @@ int32_t barbatos_qwen4_gdn_recurrence_log_fp16state_f32(
     dim3 grid((unsigned)num_v_heads, (unsigned)vs);
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_log_kernel<false, true, 4>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, gdn_log_visit, out,
+            qwen4_gdn_recurrence_128_kernel<false, true, 4, false, true>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)ssm_state, (const uint64_t*)nullptr, gdn_log_visit, out,
             (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-            rows, num_k_heads, num_v_heads);
+            rows, 1, 1, num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_log_kernel<false, true, 2>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, gdn_log_visit, out,
+            qwen4_gdn_recurrence_128_kernel<false, true, 2, false, true>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)ssm_state, (const uint64_t*)nullptr, gdn_log_visit, out,
             (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-            rows, num_k_heads, num_v_heads);
+            rows, 1, 1, num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_log_kernel<false, true, 1>, grid, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, gdn_log_visit, out,
+        qwen4_gdn_recurrence_128_kernel<false, true, 1, false, true>, grid, dim3(256), 0, stream,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)ssm_state, (const uint64_t*)nullptr, gdn_log_visit, out,
         (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-        rows, num_k_heads, num_v_heads);
+        rows, 1, 1, num_k_heads, num_v_heads);
 }
 
 int32_t barbatos_qwen4_gdn_commit_all_fp16state_f32(
@@ -3621,20 +3062,17 @@ int32_t barbatos_qwen4_gdn_commit_all_fp16state_f32(
     dim3 grid((unsigned)num_v_heads, (unsigned)vs, (unsigned)n_lin);
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_commit_all_128_kernel<true, 4>, grid, dim3(256), 0, stream,
-            ssm_ptrs, ssm_base_all, gdn_log_all, n_lin, max_rows, keep_len, from_base,
-            num_k_heads, num_v_heads);
+            qwen4_gdn_commit_all_128_kernel<true, 4, false>, grid, dim3(256), 0, stream,
+            ssm_ptrs, ssm_base_all, gdn_log_all, (const int32_t*)nullptr, n_lin, max_rows, keep_len, from_base, num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_commit_all_128_kernel<true, 2>, grid, dim3(256), 0, stream,
-            ssm_ptrs, ssm_base_all, gdn_log_all, n_lin, max_rows, keep_len, from_base,
-            num_k_heads, num_v_heads);
+            qwen4_gdn_commit_all_128_kernel<true, 2, false>, grid, dim3(256), 0, stream,
+            ssm_ptrs, ssm_base_all, gdn_log_all, (const int32_t*)nullptr, n_lin, max_rows, keep_len, from_base, num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_commit_all_128_kernel<true, 1>, grid, dim3(256), 0, stream,
-        ssm_ptrs, ssm_base_all, gdn_log_all, n_lin, max_rows, keep_len, from_base,
-        num_k_heads, num_v_heads);
+        qwen4_gdn_commit_all_128_kernel<true, 1, false>, grid, dim3(256), 0, stream,
+        ssm_ptrs, ssm_base_all, gdn_log_all, (const int32_t*)nullptr, n_lin, max_rows, keep_len, from_base, num_k_heads, num_v_heads);
 }
 
 int32_t barbatos_qwen4_gdn_recurrence_batch_fp16state_f32(
@@ -3657,23 +3095,23 @@ int32_t barbatos_qwen4_gdn_recurrence_batch_fp16state_f32(
     dim3 grid((unsigned)num_v_heads, (unsigned)vs, (unsigned)batch);
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_batch_kernel<false, true, 4>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, out,
+            qwen4_gdn_recurrence_128_kernel<false, true, 4, true, false>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, (float*)nullptr, out,
             (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-            batch, num_k_heads, num_v_heads);
+            batch, batch, 1, num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_batch_kernel<false, true, 2>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, out,
+            qwen4_gdn_recurrence_128_kernel<false, true, 2, true, false>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, (float*)nullptr, out,
             (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-            batch, num_k_heads, num_v_heads);
+            batch, batch, 1, num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_batch_kernel<false, true, 1>, grid, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, out,
+        qwen4_gdn_recurrence_128_kernel<false, true, 1, true, false>, grid, dim3(256), 0, stream,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, (float*)nullptr, out,
         (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-        batch, num_k_heads, num_v_heads);
+        batch, batch, 1, num_k_heads, num_v_heads);
 }
 
 int32_t barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_fp16state_f32(
@@ -3702,23 +3140,23 @@ int32_t barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_fp16state_f32(
     dim3 grid((unsigned)num_v_heads, (unsigned)vs, (unsigned)batch);
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_batch_kernel<true, true, 4>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, (float*)nullptr,
+            qwen4_gdn_recurrence_128_kernel<true, true, 4, true, false>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, (float*)nullptr, (float*)nullptr,
             z_gate, norm_w, (GdnSmemQ8_1*)out_q8, rms_eps,
-            batch, num_k_heads, num_v_heads);
+            batch, batch, 1, num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_batch_kernel<true, true, 2>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, (float*)nullptr,
+            qwen4_gdn_recurrence_128_kernel<true, true, 2, true, false>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, (float*)nullptr, (float*)nullptr,
             z_gate, norm_w, (GdnSmemQ8_1*)out_q8, rms_eps,
-            batch, num_k_heads, num_v_heads);
+            batch, batch, 1, num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_batch_kernel<true, true, 1>, grid, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, (float*)nullptr,
+        qwen4_gdn_recurrence_128_kernel<true, true, 1, true, false>, grid, dim3(256), 0, stream,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, (float*)nullptr, (float*)nullptr,
         z_gate, norm_w, (GdnSmemQ8_1*)out_q8, rms_eps,
-        batch, num_k_heads, num_v_heads);
+        batch, batch, 1, num_k_heads, num_v_heads);
 }
 
 int32_t barbatos_qwen4_gdn_recurrence_batch_log_fp16state_f32(
@@ -3743,23 +3181,23 @@ int32_t barbatos_qwen4_gdn_recurrence_batch_log_fp16state_f32(
     dim3 grid((unsigned)num_v_heads, (unsigned)vs, (unsigned)batch);
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_batch_log_kernel<false, true, 4>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, gdn_log_visit, out,
+            qwen4_gdn_recurrence_128_kernel<false, true, 4, true, true>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, gdn_log_visit, out,
             (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-            batch, k_steps, num_k_heads, num_v_heads);
+            batch, batch, k_steps, num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_batch_log_kernel<false, true, 2>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, gdn_log_visit, out,
+            qwen4_gdn_recurrence_128_kernel<false, true, 2, true, true>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, gdn_log_visit, out,
             (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-            batch, k_steps, num_k_heads, num_v_heads);
+            batch, batch, k_steps, num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_batch_log_kernel<false, true, 1>, grid, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, gdn_log_visit, out,
+        qwen4_gdn_recurrence_128_kernel<false, true, 1, true, true>, grid, dim3(256), 0, stream,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, gdn_log_visit, out,
         (const float*)nullptr, (const float*)nullptr, (GdnSmemQ8_1*)nullptr, 0.0f,
-        batch, k_steps, num_k_heads, num_v_heads);
+        batch, batch, k_steps, num_k_heads, num_v_heads);
 }
 
 int32_t barbatos_qwen4_gdn_commit_batch_all_fp16state_f32(
@@ -3778,17 +3216,17 @@ int32_t barbatos_qwen4_gdn_commit_batch_all_fp16state_f32(
     dim3 grid((unsigned)num_v_heads, (unsigned)vs, (unsigned)(n_lin * batch));
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_commit_batch_all_128_kernel<true, 4>, grid, dim3(256), 0, stream,
-            ssm_ptrs_all, gdn_log_all, keep_lens, n_lin, batch, k_steps, num_k_heads, num_v_heads);
+            qwen4_gdn_commit_all_128_kernel<true, 4, true>, grid, dim3(256), 0, stream,
+            ssm_ptrs_all, (float*)nullptr, gdn_log_all, keep_lens, n_lin, batch, k_steps, 0, num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_commit_batch_all_128_kernel<true, 2>, grid, dim3(256), 0, stream,
-            ssm_ptrs_all, gdn_log_all, keep_lens, n_lin, batch, k_steps, num_k_heads, num_v_heads);
+            qwen4_gdn_commit_all_128_kernel<true, 2, true>, grid, dim3(256), 0, stream,
+            ssm_ptrs_all, (float*)nullptr, gdn_log_all, keep_lens, n_lin, batch, k_steps, 0, num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_commit_batch_all_128_kernel<true, 1>, grid, dim3(256), 0, stream,
-        ssm_ptrs_all, gdn_log_all, keep_lens, n_lin, batch, k_steps, num_k_heads, num_v_heads);
+        qwen4_gdn_commit_all_128_kernel<true, 1, true>, grid, dim3(256), 0, stream,
+        ssm_ptrs_all, (float*)nullptr, gdn_log_all, keep_lens, n_lin, batch, k_steps, 0, num_k_heads, num_v_heads);
 }
 
 }  // extern "C"
@@ -3825,23 +3263,23 @@ static int32_t gdn_recurrence_norm_gate_q8_single_impl(
     dim3 grid((unsigned)num_v_heads, (unsigned)vs);
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_kernel<true, STATE_FP16, 4>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, (const uint64_t*)nullptr, (float*)nullptr,
+            qwen4_gdn_recurrence_128_kernel<true, STATE_FP16, 4, false, false>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, (const uint64_t*)nullptr, (float*)nullptr, (float*)nullptr,
             z_gate, norm_w, (GdnSmemQ8_1*)out_q8, rms_eps,
-            rows, num_k_heads, num_v_heads);
+            rows, 1, 1, num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_kernel<true, STATE_FP16, 2>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, (const uint64_t*)nullptr, (float*)nullptr,
+            qwen4_gdn_recurrence_128_kernel<true, STATE_FP16, 2, false, false>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, (const uint64_t*)nullptr, (float*)nullptr, (float*)nullptr,
             z_gate, norm_w, (GdnSmemQ8_1*)out_q8, rms_eps,
-            rows, num_k_heads, num_v_heads);
+            rows, 1, 1, num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_kernel<true, STATE_FP16, 1>, grid, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, (const uint64_t*)nullptr, (float*)nullptr,
+        qwen4_gdn_recurrence_128_kernel<true, STATE_FP16, 1, false, false>, grid, dim3(256), 0, stream,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, (const uint64_t*)nullptr, (float*)nullptr, (float*)nullptr,
         z_gate, norm_w, (GdnSmemQ8_1*)out_q8, rms_eps,
-        rows, num_k_heads, num_v_heads);
+        rows, 1, 1, num_k_heads, num_v_heads);
 }
 
 template <bool STATE_FP16>
@@ -3873,23 +3311,23 @@ static int32_t gdn_recurrence_log_norm_gate_q8_single_impl(
     dim3 grid((unsigned)num_v_heads, (unsigned)vs);
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_log_kernel<true, STATE_FP16, 4>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, gdn_log_visit, (float*)nullptr,
+            qwen4_gdn_recurrence_128_kernel<true, STATE_FP16, 4, false, true>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)ssm_state, (const uint64_t*)nullptr, gdn_log_visit, (float*)nullptr,
             z_gate, norm_w, (GdnSmemQ8_1*)out_q8, rms_eps,
-            rows, num_k_heads, num_v_heads);
+            rows, 1, 1, num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_log_kernel<true, STATE_FP16, 2>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, gdn_log_visit, (float*)nullptr,
+            qwen4_gdn_recurrence_128_kernel<true, STATE_FP16, 2, false, true>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)ssm_state, (const uint64_t*)nullptr, gdn_log_visit, (float*)nullptr,
             z_gate, norm_w, (GdnSmemQ8_1*)out_q8, rms_eps,
-            rows, num_k_heads, num_v_heads);
+            rows, 1, 1, num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_log_kernel<true, STATE_FP16, 1>, grid, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_state, gdn_log_visit, (float*)nullptr,
+        qwen4_gdn_recurrence_128_kernel<true, STATE_FP16, 1, false, true>, grid, dim3(256), 0, stream,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)ssm_state, (const uint64_t*)nullptr, gdn_log_visit, (float*)nullptr,
         z_gate, norm_w, (GdnSmemQ8_1*)out_q8, rms_eps,
-        rows, num_k_heads, num_v_heads);
+        rows, 1, 1, num_k_heads, num_v_heads);
 }
 
 template <bool STATE_FP16>
@@ -3923,23 +3361,23 @@ static int32_t gdn_recurrence_batch_log_norm_gate_q8_impl(
     dim3 grid((unsigned)num_v_heads, (unsigned)vs, (unsigned)batch);
     if (vs == 4) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_batch_log_kernel<true, STATE_FP16, 4>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, gdn_log_visit, (float*)nullptr,
+            qwen4_gdn_recurrence_128_kernel<true, STATE_FP16, 4, true, true>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, gdn_log_visit, (float*)nullptr,
             z_gate, norm_w, (GdnSmemQ8_1*)out_q8, rms_eps,
-            batch, k_steps, num_k_heads, num_v_heads);
+            batch, batch, k_steps, num_k_heads, num_v_heads);
     }
     if (vs == 2) {
         return (int32_t)barbatos_launch_pdl(
-            qwen4_gdn_recurrence_128_batch_log_kernel<true, STATE_FP16, 2>, grid, dim3(256), 0, stream,
-            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, gdn_log_visit, (float*)nullptr,
+            qwen4_gdn_recurrence_128_kernel<true, STATE_FP16, 2, true, true>, grid, dim3(256), 0, stream,
+            qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, gdn_log_visit, (float*)nullptr,
             z_gate, norm_w, (GdnSmemQ8_1*)out_q8, rms_eps,
-            batch, k_steps, num_k_heads, num_v_heads);
+            batch, batch, k_steps, num_k_heads, num_v_heads);
     }
     return (int32_t)barbatos_launch_pdl(
-        qwen4_gdn_recurrence_128_batch_log_kernel<true, STATE_FP16, 1>, grid, dim3(256), 0, stream,
-        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, ssm_ptrs, gdn_log_visit, (float*)nullptr,
+        qwen4_gdn_recurrence_128_kernel<true, STATE_FP16, 1, true, true>, grid, dim3(256), 0, stream,
+        qkv_silu, alpha, beta_raw, ssm_a, dt_bias, (float*)nullptr, ssm_ptrs, gdn_log_visit, (float*)nullptr,
         z_gate, norm_w, (GdnSmemQ8_1*)out_q8, rms_eps,
-        batch, k_steps, num_k_heads, num_v_heads);
+        batch, batch, k_steps, num_k_heads, num_v_heads);
 }
 
 }  // namespace
