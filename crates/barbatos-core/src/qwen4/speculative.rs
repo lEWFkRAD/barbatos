@@ -568,8 +568,10 @@ impl Qwen4Executor {
             )?);
         }
 
-        // 1. Stage penalties (for both DFlash2 draft and all `tree_nodes` verify rows) + sampling params.
-        let is_sampled = sampling.temperature > 0.0;
+        // 1. Stage penalties (for both DFlash2 draft and all `tree_nodes` verify rows) + per-node
+        // independent GPU sampling params (exact greedy when temp<=0; exact lossless SpecInfer
+        // multi-child rejection coupling when temp>0 via distinct sibling children + independent
+        // per-node target draws `y_u ~ p(.|u)` folded into ONE CUDA Graph!).
         let has_pen = slot_has_active_penalties(slot, sampling);
         self.stage_penalties_for_single_slot(slot, sampling, tree_nodes)?;
         let pen_ptrs = if has_pen {
@@ -587,7 +589,7 @@ impl Qwen4Executor {
         } else {
             None
         };
-        if !is_sampled {
+        {
             let sp_bytes = tree_nodes * std::mem::size_of::<SampleTopKpParamsGpu>();
             unsafe {
                 let params_p = std::slice::from_raw_parts_mut(
@@ -597,7 +599,9 @@ impl Qwen4Executor {
                 for i in 0..tree_nodes {
                     params_p[i] = Self::make_sample_param_gpu(
                         sampling,
-                        ((pos0 + i) as u64) ^ ((i as u64) << 40),
+                        ((pos0 + i) as u64)
+                            ^ ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                            ^ (slot.slot_uid << 24),
                         true,
                     );
                 }
@@ -735,12 +739,15 @@ impl Qwen4Executor {
 
         let dummy_tokens = [0u32; super::QWEN4_TREE_SPEC_MAX_NODES];
         let spec_opts = ForwardSpecOpts {
-            skip_verify_sample_topkp: is_sampled,
+            skip_verify_sample_topkp: false,
             overlap_tap_commit: None,
         };
         let use_verify_graph =
             barbatos_cuda_sys::backend_caps().supports_graphs && qwen4_graphs_enabled();
-        let tree_mode = u8::from(is_sampled);
+        // Both greedy (temp<=0) and sampled (temp>0) execute the exact same 1-graph GPU pipeline
+        // (`apply_penalties_and_sample_topkp` -> `spec_tree_accept_greedy` -> folded commits),
+        // sharing a single captured CUDA Graph!
+        let tree_mode = 0u8;
         let gkey = (
             self.graph_config_key_with_overlay(true, overlay),
             slot.slot_uid,
@@ -789,29 +796,27 @@ impl Qwen4Executor {
                 None,
                 spec_opts,
             )?;
-            if !is_sampled {
-                {
-                    let ts = exec.tree_spec.as_mut().unwrap();
-                    check(unsafe {
-                        ffi::barbatos_spec_tree_accept_greedy_i32(
-                            ts.tree_meta_dev.as_ptr() as *const ffi::BarbatosQwen4TreeMeta,
-                            ts.verify_argmax.as_ptr() as *const i32,
-                            ts.accepted_nodes_dev.as_mut_ptr() as *mut i32,
-                            ts.accepted_tokens_dev.as_mut_ptr() as *mut i32,
-                            ts.keep_len_dev.as_mut_ptr() as *mut i32,
-                            exec.stream.raw(),
-                        )
-                    })?;
-                }
-                exec.launch_single_tree_commit_tail(
-                    slot,
-                    n_lin_visits,
-                    n_qsa_visits,
-                    true,
-                    0,
-                    pos0,
-                )?;
+            {
+                let ts = exec.tree_spec.as_mut().unwrap();
+                check(unsafe {
+                    ffi::barbatos_spec_tree_accept_greedy_i32(
+                        ts.tree_meta_dev.as_ptr() as *const ffi::BarbatosQwen4TreeMeta,
+                        ts.verify_argmax.as_ptr() as *const i32,
+                        ts.accepted_nodes_dev.as_mut_ptr() as *mut i32,
+                        ts.accepted_tokens_dev.as_mut_ptr() as *mut i32,
+                        ts.keep_len_dev.as_mut_ptr() as *mut i32,
+                        exec.stream.raw(),
+                    )
+                })?;
             }
+            exec.launch_single_tree_commit_tail(
+                slot,
+                n_lin_visits,
+                n_qsa_visits,
+                true,
+                0,
+                pos0,
+            )?;
             Ok(())
         };
 
@@ -878,33 +883,34 @@ impl Qwen4Executor {
             launch_tree_verify_body(self, slot)?;
         }
 
-        // 5. Read back acceptance result (Greedy: 1 sync total; Sampled: SpecInfer multi-child rejection + GPU commit).
+        // 5. Read back acceptance result (1 single 836-byte pinned D2H + 1 sync for BOTH greedy
+        // and sampled! Eliminates all 248K FP32 logits D2H copies and CPU softmax overhead).
         let meta_bytes = std::mem::size_of::<ffi::BarbatosQwen4TreeMeta>();
+        {
+            let ts = self.tree_spec.as_mut().unwrap();
+            ts.keep_len_dev.copy_to_host_async(
+                &mut ts.keep_len_pinned.as_mut_slice()[..4],
+                &self.stream,
+            )?;
+            ts.accepted_nodes_dev.copy_to_host_async(
+                &mut ts.accepted_nodes_pinned.as_mut_slice()[..8 * 4],
+                &self.stream,
+            )?;
+            ts.accepted_tokens_dev.copy_to_host_async(
+                &mut ts.accepted_tokens_pinned.as_mut_slice()[..8 * 4],
+                &self.stream,
+            )?;
+            ts.tree_meta_dev.copy_to_host_async(
+                &mut ts.tree_meta_pinned.as_mut_slice()[..meta_bytes],
+                &self.stream,
+            )?;
+        }
+        self.stream.sync()?;
         let (tree_meta, accepted_nodes, accepted_tokens): (
             ffi::BarbatosQwen4TreeMeta,
             Vec<usize>,
             Vec<u32>,
-        ) = if !is_sampled {
-            {
-                let ts = self.tree_spec.as_mut().unwrap();
-                ts.keep_len_dev.copy_to_host_async(
-                    &mut ts.keep_len_pinned.as_mut_slice()[..4],
-                    &self.stream,
-                )?;
-                ts.accepted_nodes_dev.copy_to_host_async(
-                    &mut ts.accepted_nodes_pinned.as_mut_slice()[..8 * 4],
-                    &self.stream,
-                )?;
-                ts.accepted_tokens_dev.copy_to_host_async(
-                    &mut ts.accepted_tokens_pinned.as_mut_slice()[..8 * 4],
-                    &self.stream,
-                )?;
-                ts.tree_meta_dev.copy_to_host_async(
-                    &mut ts.tree_meta_pinned.as_mut_slice()[..meta_bytes],
-                    &self.stream,
-                )?;
-            }
-            self.stream.sync()?;
+        ) = {
             let ts = self.tree_spec.as_ref().unwrap();
             let tree_meta =
                 unsafe { *(ts.tree_meta_pinned.as_ptr() as *const ffi::BarbatosQwen4TreeMeta) };
@@ -929,77 +935,6 @@ impl Qwen4Executor {
                 .collect();
             let toks = toks_i32.iter().map(|&t| t.max(0) as u32).collect();
             (tree_meta, nodes, toks)
-        } else {
-            {
-                let ts = self.tree_spec.as_mut().unwrap();
-                ts.tree_meta_dev.copy_to_host_async(
-                    &mut ts.tree_meta_pinned.as_mut_slice()[..meta_bytes],
-                    &self.stream,
-                )?;
-            }
-            self.stream.sync()?;
-            let tree_meta = {
-                let ts = self.tree_spec.as_ref().unwrap();
-                unsafe { *(ts.tree_meta_pinned.as_ptr() as *const ffi::BarbatosQwen4TreeMeta) }
-            };
-            let n_vocab = self.weights.geometry.n_vocab;
-            let verify_logits_base = self.tree_spec.as_ref().unwrap().verify_logits.as_ptr()
-                as *const f32;
-            let seed = ((pos0 as u64) ^ (slot.slot_uid.wrapping_mul(0x9e37_79b9_7f4a_7c15)))
-                ^ 0x5452_4545_5350_4543u64;
-            let stream_raw = self.stream.raw();
-            let stream_ref = &self.stream;
-            let verified = spec_tree_verify_sampled(
-                &tree_meta,
-                |u| {
-                    let mut row = vec![0.0f32; n_vocab];
-                    unsafe {
-                        let src = verify_logits_base.add(u * n_vocab) as *const std::ffi::c_void;
-                        check(ffi::barbatos_cuda_memcpy_d2h_async(
-                            row.as_mut_ptr() as *mut std::ffi::c_void,
-                            src,
-                            n_vocab * 4,
-                            stream_raw,
-                        ))?;
-                    }
-                    stream_ref.sync()?;
-                    Ok(row)
-                },
-                sampling,
-                None,
-                seed,
-            )?;
-            let keep_len = verified.accepted_nodes.len();
-            {
-                let ts = self.tree_spec.as_mut().unwrap();
-                unsafe {
-                    let nodes_p = std::slice::from_raw_parts_mut(
-                        ts.accepted_nodes_pinned.as_mut_ptr() as *mut i32,
-                        keep_len,
-                    );
-                    for (r, &u) in verified.accepted_nodes.iter().enumerate() {
-                        nodes_p[r] = u as i32;
-                    }
-                    *(ts.keep_len_pinned.as_mut_ptr() as *mut i32) = keep_len as i32;
-                }
-                ts.accepted_nodes_dev.copy_from_host_async(
-                    &ts.accepted_nodes_pinned.as_slice()[..keep_len * 4],
-                    &self.stream,
-                )?;
-                ts.keep_len_dev.copy_from_host_async(
-                    &ts.keep_len_pinned.as_slice()[..4],
-                    &self.stream,
-                )?;
-            }
-            self.launch_single_tree_commit_tail(
-                slot,
-                n_lin_visits,
-                n_qsa_visits,
-                false,
-                keep_len,
-                pos0,
-            )?;
-            (tree_meta, verified.accepted_nodes, verified.accepted_tokens)
         };
 
         // 6. Finalize slot position, PLE history, and non-contiguous DFlash2 tap commit!
@@ -1376,10 +1311,10 @@ impl Qwen4Executor {
             })
             .flatten();
 
-        // Opt-in DDTree + Twig Hybrid Tree Speculative Decoding (`BARBATOS_QWEN4_TREE_SPEC=1`, default OFF).
-        // Leaves linear B=1 path 100% untouched when disabled.
+        // Opt-in DDTree + Twig Hybrid Tree Speculative Decoding (`BARBATOS_QWEN4_TREE_SPEC=sampled|1`).
+        // Leaves linear B=1 path 100% untouched when disabled (or on greedy when set to `sampled`).
         #[cfg(target_os = "linux")]
-        if super::qwen4_tree_spec_enabled()
+        if super::qwen4_tree_spec_active_for_sampling(sampling.temperature)
             && lkp_hit.is_none()
             && n_drafts >= 2
             && self.spec_method == SpecMethod::Dflash2
