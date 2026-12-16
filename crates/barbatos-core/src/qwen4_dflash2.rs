@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
+use barbatos_loader::ModelPack;
 use crate::qwen4::graph_probe::{Bank as GraphBank, Shape as GraphShape};
 use barbatos_cuda_sys::{check, ffi, CudaEvent, CudaGraphExec, CudaStream, DeviceBuf, PinnedBuf};
 use serde::Deserialize;
@@ -23,7 +24,7 @@ use serde::Deserialize;
 use crate::qwen4::rejection::DraftTokenDist;
 use crate::qwen4::sampling::{Qwen4SamplingParams, SampleTopKpParamsGpu};
 use crate::qwen4::QWEN4_MAX_EXEC_ROWS;
-use crate::qwen4_weights::Qwen4Weights;
+use crate::qwen4_weights::{Nvfp4DenseMatrix, Qwen4Weights};
 
 /// Device pointers to pre-staged per-row logit penalties (reusing `Qwen4Scratch::pen_*_dev`).
 #[derive(Debug, Clone, Copy)]
@@ -185,6 +186,323 @@ pub const QDF2_RING_CAP: usize = 4096;
 /// Default minimum warm-context tokens after a DFlash2 KV ring reset (`lo > 0`)
 /// before drafting resumes (`BARBATOS_QWEN4_DF2_MIN_WARM`, default `16`).
 pub const QDF2_DEFAULT_MIN_WARM: usize = 16;
+
+#[inline]
+pub(crate) fn parse_bool_default_on(raw: Option<&str>) -> bool {
+    raw.map(|v| {
+        let s = v.trim();
+        !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false")
+    })
+    .unwrap_or(true)
+}
+
+#[inline]
+pub(crate) fn parse_bool_default_off(raw: Option<&str>) -> bool {
+    raw.map(|v| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("true")
+    })
+    .unwrap_or(false)
+}
+
+/// Gate for FP16 Tensor Core `m16n8k16` GQA-8 DFlash2 block attention
+/// (`BARBATOS_QWEN4_DFLASH2_TC_ATTN`, default ON; opt-out with `0`/`false`).
+#[inline]
+pub fn qdf2_tc_attn_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("BARBATOS_QWEN4_DFLASH2_TC_ATTN").ok();
+        parse_bool_default_on(raw.as_deref())
+    })
+}
+
+/// Gate for bit-exact Layer-4 dead-row pruning when `n_drafts < 7`
+/// (`BARBATOS_QWEN4_DFLASH2_PRUNE_L4`, default ON; opt-out with `0`/`false`).
+#[inline]
+pub fn qdf2_prune_l4_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("BARBATOS_QWEN4_DFLASH2_PRUNE_L4").ok();
+        parse_bool_default_on(raw.as_deref())
+    })
+}
+
+/// Opt-in gate for NVFP4 DFlash2 dense weights (`wq/wk/wv/wo/gate/up/down/fc`, 262 -> 139 MiB)
+/// and NVFP4 compact draft head (default 64K = 72 MiB in L2!)
+/// (`BARBATOS_QWEN4_DFLASH2_NVFP4`, default OFF for lossless production safety until A/B'd).
+#[inline]
+pub fn qdf2_nvfp4_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if !cfg!(target_os = "linux") {
+            return false;
+        }
+        let raw = std::env::var("BARBATOS_QWEN4_DFLASH2_NVFP4").ok();
+        parse_bool_default_off(raw.as_deref())
+    })
+}
+
+/// Pure helper selecting the active draft head vocab size (`BARBATOS_QWEN4_DFLASH2_DRAFT_VOCAB`).
+/// Defaults to `65_536` (~72 MiB in L2) when NVFP4 is enabled, else `32_768` (~68 MiB Q8_0).
+#[inline]
+pub(crate) fn resolve_draft_vocab(raw: Option<&str>, nvfp4_on: bool) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(if nvfp4_on { 65_536 } else { 32_768 })
+}
+
+/// True when `bytes` is a non-empty pure-ASCII printable / code / whitespace / punctuation piece.
+#[inline]
+pub(crate) fn is_ascii_code_or_punct(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes
+            .iter()
+            .all(|&b| (0x20..=0x7E).contains(&b) || b == b'\t' || b == b'\n' || b == b'\r')
+}
+
+/// Parse a token-frequency ranking file (`BARBATOS_QWEN4_DFLASH2_VOCAB_RANK_FILE`).
+/// Accepts:
+/// - JSON array of token IDs (`[12, 45, ...]`)
+/// - JSON object with `"token_ids"` or `"ids"` array
+/// - Plain text / TSV / CSV with one token ID per line (ignoring blank lines & `#` comments;
+///   optional count/metadata columns after whitespace or `,` are ignored).
+pub(crate) fn parse_vocab_rank_file(contents: &str) -> Result<Vec<u32>> {
+    let trimmed = contents.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        let ids: Vec<u32> = serde_json::from_str(trimmed)
+            .context("parsing JSON array vocab rank file")?;
+        return Ok(ids);
+    }
+    if trimmed.starts_with('{') {
+        let v: serde_json::Value = serde_json::from_str(trimmed)
+            .context("parsing JSON object vocab rank file")?;
+        let arr = v
+            .get("token_ids")
+            .or_else(|| v.get("ids"))
+            .and_then(|x| x.as_array())
+            .ok_or_else(|| anyhow!("vocab rank JSON object missing 'token_ids' or 'ids' array"))?;
+        let mut ids = Vec::with_capacity(arr.len());
+        for (idx, elem) in arr.iter().enumerate() {
+            let id = elem
+                .as_u64()
+                .and_then(|u| u32::try_from(u).ok())
+                .ok_or_else(|| anyhow!("invalid token ID at JSON index {idx}"))?;
+            ids.push(id);
+        }
+        return Ok(ids);
+    }
+    let mut ids = Vec::new();
+    for (line_no, raw_line) in contents.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let first = line
+            .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';')
+            .next()
+            .unwrap_or("");
+        if first.is_empty() {
+            continue;
+        }
+        let id = first.parse::<u32>().with_context(|| {
+            format!("invalid token ID '{first}' at vocab rank line {}", line_no + 1)
+        })?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+/// Bijective compact draft LM head column mapping (`col_map[0..dv] -> full vocab ID`)
+/// together with its exact O(1) inverse (`tok_to_col[0..n_vocab] -> col or -1`) for
+/// penalty-safe drafting with arbitrary frequency-ranked or ASCII-prioritized vocabularies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftColMap {
+    pub col_map: Vec<i32>,
+    pub tok_to_col: Vec<i32>,
+    pub special_count: usize,
+}
+
+impl DraftColMap {
+    /// True iff `col_map` is `[0, 1, ..., base_rows-1, QDF2_SPECIAL_START, ...]` (legacy layout).
+    pub fn is_legacy_contiguous_specials(&self) -> bool {
+        let dv = self.col_map.len();
+        let base_rows = dv.saturating_sub(self.special_count);
+        for i in 0..base_rows {
+            if self.col_map[i] != i as i32 {
+                return false;
+            }
+        }
+        for i in 0..self.special_count {
+            if self.col_map[base_rows + i] != (QDF2_SPECIAL_START + i) as i32 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Construct a strictly bijective `DraftColMap` of size `dv` out of `n_vocab`:
+/// - When `include_specials` is true, ALL Qwen4 special/control tokens
+///   (`248_044..248_108`, covering `<|endoftext|>`, `<|im_start|>`, `<|im_end|>`,
+///   `<think>`, `</think>`, `<tool_call>`, `</tool_call>`, etc.) plus any `extra_specials`
+///   are ALWAYS guaranteed present at the suffix of `col_map`.
+/// - When `ranked_ids` is provided (from `BARBATOS_QWEN4_DFLASH2_VOCAB_RANK_FILE`), fills
+///   the body in frequency-rank order (deduplicated & bounds-checked), backfilling any
+///   remaining slots with lowest unused BPE IDs.
+/// - Otherwise when `vocab_pieces` is provided, keeps a core low-ID BPE merge prefix
+///   (`min(base_slots / 2, 32_768)`) then prioritizes pure-ASCII / code / whitespace /
+///   punctuation BPE tokens in ascending ID order, backfilling remaining slots ascending.
+/// - Otherwise uses `[0..base_slots)` + specials (exact backward-compatible mapping).
+pub fn build_draft_col_map(
+    n_vocab: usize,
+    dv: usize,
+    include_specials: bool,
+    ranked_ids: Option<&[u32]>,
+    vocab_pieces: Option<&[Vec<u8>]>,
+    extra_specials: &[u32],
+) -> Result<DraftColMap> {
+    if dv == 0 || dv >= n_vocab {
+        bail!("invalid draft vocab size dv={dv} for n_vocab={n_vocab}");
+    }
+    let mut used = vec![false; n_vocab];
+    let mut specials: Vec<i32> = Vec::new();
+    if include_specials && QDF2_SPECIAL_START < n_vocab {
+        let spec_end = (QDF2_SPECIAL_START + QDF2_SPECIAL_COUNT).min(n_vocab);
+        let mut cand_specs: Vec<usize> = (QDF2_SPECIAL_START..spec_end).collect();
+        for &sid in extra_specials {
+            let s = sid as usize;
+            if s < n_vocab && !cand_specs.contains(&s) {
+                cand_specs.push(s);
+            }
+        }
+        if dv >= cand_specs.len() * 2 {
+            for s in cand_specs {
+                used[s] = true;
+                specials.push(s as i32);
+            }
+        }
+    }
+
+    let base_slots = dv - specials.len();
+    let mut col_map = Vec::with_capacity(dv);
+
+    if let Some(ranked) = ranked_ids {
+        for &tid in ranked {
+            if col_map.len() >= base_slots {
+                break;
+            }
+            let id = tid as usize;
+            if id < n_vocab && !used[id] {
+                used[id] = true;
+                col_map.push(id as i32);
+            }
+        }
+        for id in 0..n_vocab {
+            if col_map.len() >= base_slots {
+                break;
+            }
+            if !used[id] {
+                used[id] = true;
+                col_map.push(id as i32);
+            }
+        }
+    } else if let Some(pieces) = vocab_pieces {
+        // Core low-ID BPE prefix (includes all 256 byte tokens + highest-frequency merges)
+        let core_keep = (base_slots / 2).min(32_768);
+        for id in 0..n_vocab {
+            if col_map.len() >= core_keep {
+                break;
+            }
+            if !used[id] {
+                used[id] = true;
+                col_map.push(id as i32);
+            }
+        }
+        // Prioritize ASCII/code/whitespace/punctuation BPE merge tokens in ascending merge order
+        for id in 0..n_vocab {
+            if col_map.len() >= base_slots {
+                break;
+            }
+            if !used[id]
+                && pieces
+                    .get(id)
+                    .is_some_and(|p| is_ascii_code_or_punct(p))
+            {
+                used[id] = true;
+                col_map.push(id as i32);
+            }
+        }
+        // Backfill any remaining slots with lowest unused BPE IDs
+        for id in 0..n_vocab {
+            if col_map.len() >= base_slots {
+                break;
+            }
+            if !used[id] {
+                used[id] = true;
+                col_map.push(id as i32);
+            }
+        }
+    } else {
+        for id in 0..n_vocab {
+            if col_map.len() >= base_slots {
+                break;
+            }
+            if !used[id] {
+                used[id] = true;
+                col_map.push(id as i32);
+            }
+        }
+    }
+
+    let special_count = specials.len();
+    col_map.extend(specials);
+    debug_assert_eq!(col_map.len(), dv);
+
+    let mut tok_to_col = vec![-1i32; n_vocab];
+    for (col, &tok) in col_map.iter().enumerate() {
+        tok_to_col[tok as usize] = col as i32;
+    }
+
+    Ok(DraftColMap {
+        col_map,
+        tok_to_col,
+        special_count,
+    })
+}
+
+fn load_vocab_pieces_and_specials(
+    target_weights: &Qwen4Weights,
+    n_vocab: usize,
+) -> (Option<Vec<Vec<u8>>>, Vec<u32>) {
+    let Ok(assets) = target_weights.pack.tokenizer_assets() else {
+        return (None, Vec::new());
+    };
+    let Ok(tok) = barbatos_loader::Qwen4Tokenizer::from_assets(&assets) else {
+        return (None, Vec::new());
+    };
+    let pieces: Vec<Vec<u8>> = (0..n_vocab)
+        .map(|id| tok.token_bytes(id as u32).to_vec())
+        .collect();
+    let mut extras = Vec::new();
+    for name in [
+        "<|endoftext|>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+        "<tool_response>",
+        "</tool_response>",
+    ] {
+        if let Some(id) = tok.special_token_id(name) {
+            extras.push(id);
+        }
+    }
+    (Some(pieces), extras)
+}
 
 #[inline]
 pub(crate) fn parse_df2_min_warm(raw: Option<&str>) -> usize {
@@ -1006,22 +1324,91 @@ fn upload_bf16_as_q8_soa(
     Ok(dev)
 }
 
+/// DFlash2 dense weight representation: default 16B-aligned SoA `Q8_0` or opt-in
+/// native Blackwell 36B `NVFP4` (`BARBATOS_QWEN4_DFLASH2_NVFP4=1`, 262 -> 139 MiB).
+pub enum Qwen4Dflash2Linear {
+    Q8Soa(DeviceBuf),
+    Nvfp4(Nvfp4DenseMatrix),
+}
+
+impl Qwen4Dflash2Linear {
+    #[inline]
+    fn as_q8_ptr(&self) -> Option<*const std::ffi::c_void> {
+        match self {
+            Self::Q8Soa(buf) => Some(buf.as_ptr()),
+            Self::Nvfp4(_) => None,
+        }
+    }
+
+    #[inline]
+    fn as_nvfp4(&self) -> Option<&Nvfp4DenseMatrix> {
+        match self {
+            Self::Nvfp4(m) => Some(m),
+            Self::Q8Soa(_) => None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_bf16_as_linear(
+    st: &mut SafetensorsView,
+    name: &str,
+    n_rows: usize,
+    dim: usize,
+    use_nvfp4: bool,
+    staging: &mut Option<PinnedBuf>,
+    tmp_bf16: &mut Option<DeviceBuf>,
+    stream: &CudaStream,
+    total_vram: &mut u64,
+) -> Result<Qwen4Dflash2Linear> {
+    if !use_nvfp4 {
+        let dev = upload_bf16_as_q8_soa(
+            st, name, n_rows, dim, staging, tmp_bf16, stream, total_vram,
+        )?;
+        return Ok(Qwen4Dflash2Linear::Q8Soa(dev));
+    }
+    if dim == 0 || dim % 64 != 0 {
+        bail!("tensor '{name}' dim={dim} must be a positive multiple of 64 for NVFP4");
+    }
+    let (dtype, shape, raw) = st.read_tensor(name)?;
+    if dtype != "BF16" {
+        bail!("tensor '{name}' expected BF16, got {dtype}");
+    }
+    if shape != [n_rows, dim] {
+        bail!("tensor '{name}' shape {shape:?} != [{n_rows}, {dim}]");
+    }
+    let vals = bf16_bytes_to_f32_vec(&raw, &dtype)?;
+    let (nv_bytes, global_scale) =
+        crate::qwen4::nvfp4_dense::f32_to_nvfp4_blocks(&vals, n_rows, dim)
+            .map_err(|e| anyhow!("NVFP4 quantize '{name}': {e}"))?;
+    let mut buf = DeviceBuf::alloc(nv_bytes.len())?;
+    *total_vram += nv_bytes.len() as u64;
+    buf.copy_from_host_async(&nv_bytes, stream)?;
+    stream.sync()?;
+    Ok(Qwen4Dflash2Linear::Nvfp4(Nvfp4DenseMatrix {
+        buf,
+        global_scale,
+        out_dim: n_rows,
+        in_dim: dim,
+    }))
+}
+
 pub struct Qwen4Dflash2LayerWeights {
-    pub wq: DeviceBuf,       // SoA Q8_0 [2048, 2048]
-    pub wk: DeviceBuf,       // SoA Q8_0 [256, 2048]
-    pub wv: DeviceBuf,       // SoA Q8_0 [256, 2048]
-    pub wo: DeviceBuf,       // SoA Q8_0 [2048, 2048]
-    pub gate: DeviceBuf,     // SoA Q8_0 [6144, 2048]
-    pub up: DeviceBuf,       // SoA Q8_0 [6144, 2048]
-    pub down: DeviceBuf,     // SoA Q8_0 [2048, 6144]
-    pub conv_a: DeviceBuf,   // SoA Q8_0 [512, 2048]
-    pub conv_f: DeviceBuf,   // SoA Q8_0 [512, 2048]
-    pub base_a: DeviceBuf,   // F32 [4 * 2048]
-    pub base_f: DeviceBuf,   // F32 [4 * 2048]
-    pub attn_norm: DeviceBuf,// F32 [2048]
-    pub post_norm: DeviceBuf,// F32 [2048]
-    pub q_norm: DeviceBuf,   // F32 [128]
-    pub k_norm: DeviceBuf,   // F32 [128]
+    pub wq: Qwen4Dflash2Linear,   // Q8_0 SoA or NVFP4 [2048, 2048]
+    pub wk: Qwen4Dflash2Linear,   // Q8_0 SoA or NVFP4 [256, 2048]
+    pub wv: Qwen4Dflash2Linear,   // Q8_0 SoA or NVFP4 [256, 2048]
+    pub wo: Qwen4Dflash2Linear,   // Q8_0 SoA or NVFP4 [2048, 2048]
+    pub gate: Qwen4Dflash2Linear, // Q8_0 SoA or NVFP4 [6144, 2048]
+    pub up: Qwen4Dflash2Linear,   // Q8_0 SoA or NVFP4 [6144, 2048]
+    pub down: Qwen4Dflash2Linear, // Q8_0 SoA or NVFP4 [2048, 6144]
+    pub conv_a: DeviceBuf,        // SoA Q8_0 [512, 2048]
+    pub conv_f: DeviceBuf,        // SoA Q8_0 [512, 2048]
+    pub base_a: DeviceBuf,        // F32 [4 * 2048]
+    pub base_f: DeviceBuf,        // F32 [4 * 2048]
+    pub attn_norm: DeviceBuf,     // F32 [2048]
+    pub post_norm: DeviceBuf,     // F32 [2048]
+    pub q_norm: DeviceBuf,        // F32 [128]
+    pub k_norm: DeviceBuf,        // F32 [128]
 }
 
 pub struct Qwen4Dflash2Weights {
@@ -1029,8 +1416,9 @@ pub struct Qwen4Dflash2Weights {
     pub target_layers: [usize; QDF2_TAPS],
     pub total_vram_bytes: u64,
     pub load_elapsed_ms: u64,
+    pub nvfp4_enabled: bool,
 
-    pub fc: DeviceBuf,              // SoA Q8_0 [2048, 10240]
+    pub fc: Qwen4Dflash2Linear,     // Q8_0 SoA or NVFP4 [2048, 10240]
     pub hidden_norm: DeviceBuf,     // F32 [2048]
     pub norm: DeviceBuf,            // F32 [2048]
     pub mask_vec: DeviceBuf,        // F32 [2048]
@@ -1076,12 +1464,17 @@ impl Qwen4Dflash2Weights {
         }
 
         let mut st = SafetensorsView::open(&dir.join("model.safetensors"))?;
+        let nvfp4_enabled = qdf2_nvfp4_enabled();
         let use_cpu_quant = cfg!(target_os = "macos");
         let (mut staging, mut tmp_bf16) = if use_cpu_quant {
             (None, None)
         } else {
-            let max_bf16_elems =
-                (QDF2_WIDTH * (QDF2_TAPS * QDF2_WIDTH)).max(cfg.intermediate_size * QDF2_WIDTH);
+            let max_bf16_elems = if nvfp4_enabled {
+                // Only conv_a/conv_f [512, 2048] use GPU Q8_0 quant when NVFP4 is enabled.
+                QDF2_DYN * QDF2_WIDTH
+            } else {
+                (QDF2_WIDTH * (QDF2_TAPS * QDF2_WIDTH)).max(cfg.intermediate_size * QDF2_WIDTH)
+            };
             (
                 Some(PinnedBuf::alloc(32 * 1024 * 1024)?),
                 Some(DeviceBuf::alloc(max_bf16_elems * 2)?),
@@ -1089,11 +1482,12 @@ impl Qwen4Dflash2Weights {
         };
         let mut total_vram = 0u64;
 
-        let fc = upload_bf16_as_q8_soa(
+        let fc = upload_bf16_as_linear(
             &mut st,
             "fc.weight",
             QDF2_WIDTH,
             QDF2_TAPS * QDF2_WIDTH,
+            nvfp4_enabled,
             &mut staging,
             &mut tmp_bf16,
             stream,
@@ -1143,13 +1537,13 @@ impl Qwen4Dflash2Weights {
         for l in 0..cfg.num_hidden_layers {
             let p = format!("layers.{l}");
             layers.push(Qwen4Dflash2LayerWeights {
-                wq: upload_bf16_as_q8_soa(&mut st, &format!("{p}.self_attn.q_proj.weight"), q_dim, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                wk: upload_bf16_as_q8_soa(&mut st, &format!("{p}.self_attn.k_proj.weight"), kv_dim, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                wv: upload_bf16_as_q8_soa(&mut st, &format!("{p}.self_attn.v_proj.weight"), kv_dim, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                wo: upload_bf16_as_q8_soa(&mut st, &format!("{p}.self_attn.o_proj.weight"), QDF2_WIDTH, q_dim, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                gate: upload_bf16_as_q8_soa(&mut st, &format!("{p}.mlp.gate_proj.weight"), n_ff, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                up: upload_bf16_as_q8_soa(&mut st, &format!("{p}.mlp.up_proj.weight"), n_ff, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
-                down: upload_bf16_as_q8_soa(&mut st, &format!("{p}.mlp.down_proj.weight"), QDF2_WIDTH, n_ff, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
+                wq: upload_bf16_as_linear(&mut st, &format!("{p}.self_attn.q_proj.weight"), q_dim, QDF2_WIDTH, nvfp4_enabled, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
+                wk: upload_bf16_as_linear(&mut st, &format!("{p}.self_attn.k_proj.weight"), kv_dim, QDF2_WIDTH, nvfp4_enabled, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
+                wv: upload_bf16_as_linear(&mut st, &format!("{p}.self_attn.v_proj.weight"), kv_dim, QDF2_WIDTH, nvfp4_enabled, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
+                wo: upload_bf16_as_linear(&mut st, &format!("{p}.self_attn.o_proj.weight"), QDF2_WIDTH, q_dim, nvfp4_enabled, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
+                gate: upload_bf16_as_linear(&mut st, &format!("{p}.mlp.gate_proj.weight"), n_ff, QDF2_WIDTH, nvfp4_enabled, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
+                up: upload_bf16_as_linear(&mut st, &format!("{p}.mlp.up_proj.weight"), n_ff, QDF2_WIDTH, nvfp4_enabled, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
+                down: upload_bf16_as_linear(&mut st, &format!("{p}.mlp.down_proj.weight"), QDF2_WIDTH, n_ff, nvfp4_enabled, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
                 conv_a: upload_bf16_as_q8_soa(&mut st, &format!("{p}.attention_conv.kernel_projection.weight"), QDF2_DYN, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
                 conv_f: upload_bf16_as_q8_soa(&mut st, &format!("{p}.mlp_conv.kernel_projection.weight"), QDF2_DYN, QDF2_WIDTH, &mut staging, &mut tmp_bf16, stream, &mut total_vram)?,
                 base_a: upload_f32(&mut st, &format!("{p}.attention_conv.base_kernel"), 4 * QDF2_WIDTH, stream, &mut total_vram)?,
@@ -1184,11 +1578,20 @@ impl Qwen4Dflash2Weights {
         }
         stream.sync()?;
 
+        if nvfp4_enabled {
+            tracing::info!(
+                vram_mib = total_vram as f64 / (1024.0 * 1024.0),
+                elapsed_ms = t0.elapsed().as_millis() as u64,
+                "loaded Qwen4 DFlash2 weights in NVFP4 dense mode (BARBATOS_QWEN4_DFLASH2_NVFP4=1)"
+            );
+        }
+
         Ok(Self {
             cfg,
             target_layers,
             total_vram_bytes: total_vram,
             load_elapsed_ms: t0.elapsed().as_millis() as u64,
+            nvfp4_enabled,
             fc,
             hidden_norm,
             norm,
@@ -1460,6 +1863,8 @@ pub struct Qwen4Dflash2Runtime {
     kb: DeviceBuf,       // [QWEN4_MAX_EXEC_ROWS, 256] F32
     vb: DeviceBuf,       // [QWEN4_MAX_EXEC_ROWS, 256] F32
     mlp_h: DeviceBuf,    // [B*8, 6144] F32
+    mlp_up: Option<DeviceBuf>, // [B*8, 6144] F32 (allocated only when NVFP4 DFlash2 weights are active)
+    nvfp4_scratch: Option<DeviceBuf>, // NVFP4 activation quant scratch (allocated only when NVFP4 active)
     act_q8: DeviceBuf,   // [QWEN4_MAX_EXEC_ROWS, max_q8_blocks] SmemQ8_1
     hd: DeviceBuf,       // [MAX_BATCH_DRAFTS, 2048] F32
     g: DeviceBuf,        // [MAX_BATCH_DRAFTS, 256] F32
@@ -1504,10 +1909,12 @@ pub struct Qwen4Dflash2Runtime {
     ev_fork: CudaEvent,
     ev_join: CudaEvent,
 
-    // Optional L2-resident Q8_0 SoA draft head (68 MiB -> fits in Blackwell's 96 MB L2!)
-    // plus optional col_map mapping compact columns -> full vocab IDs (including Qwen4 special tokens).
+    // Optional L2-resident compact draft head (Q8_0 SoA 32K=68 MiB or NVFP4 64K=72 MiB!)
+    // plus optional col_map mapping compact columns -> full vocab IDs and O(1) inverse tok_to_col map.
     draft_head_q8_soa: Option<(DeviceBuf, usize)>,
+    draft_head_nvfp4: Option<(Nvfp4DenseMatrix, usize)>,
     draft_head_col_map: Option<DeviceBuf>,
+    draft_head_tok_to_col: Option<DeviceBuf>,
     draft_head_init_done: bool,
 
     // Slot-UID-agnostic draft CUDA Graphs keyed by `(batch, n_drafts, short_head, flags)` for all enabled batch widths.
@@ -1615,6 +2022,101 @@ pub(crate) fn commit_taps_graph_eligible(
     supports_graphs && graphs_enabled && total_rows > 0 && total_rows <= QDF2_COMMIT_GRAPH_MAX_ROWS
 }
 
+/// Dispatch `out_f32 = W * x_q8_1` for either Q8_0 SoA or NVFP4 DFlash2 linear weights.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn qdf2_linear_q8_1_f32(
+    w: &Qwen4Dflash2Linear,
+    x_q8_1: *const std::ffi::c_void,
+    out_f32: *mut f32,
+    rows: i32,
+    out_dim: i32,
+    in_dim: i32,
+    nvfp4_scratch: Option<&mut DeviceBuf>,
+    st: *mut std::ffi::c_void,
+) -> Result<()> {
+    match w {
+        Qwen4Dflash2Linear::Q8Soa(buf) => {
+            check(unsafe {
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    buf.as_ptr(),
+                    x_q8_1,
+                    out_f32,
+                    rows,
+                    out_dim,
+                    in_dim,
+                    st,
+                )
+            })?;
+        }
+        Qwen4Dflash2Linear::Nvfp4(mat) => {
+            #[cfg(target_os = "linux")]
+            {
+                let scr = nvfp4_scratch
+                    .ok_or_else(|| anyhow!("missing NVFP4 scratch buffer for DFlash2 GEMM"))?;
+                check(unsafe {
+                    ffi::barbatos_qwen4_nvfp4_dense_gemm_q8_1_f32(
+                        mat.buf.as_ptr(),
+                        mat.global_scale,
+                        x_q8_1,
+                        out_f32,
+                        rows,
+                        out_dim,
+                        in_dim,
+                        scr.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (mat, nvfp4_scratch);
+                bail!("NVFP4 DFlash2 dense weights are only supported on Linux CUDA");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Dispatch `out_f32 = W_nvfp4 * x_f32` (FP32 activations).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn qdf2_nvfp4_f32(
+    mat: &Nvfp4DenseMatrix,
+    x_f32: *const f32,
+    out_f32: *mut f32,
+    rows: i32,
+    out_dim: i32,
+    in_dim: i32,
+    nvfp4_scratch: Option<&mut DeviceBuf>,
+    st: *mut std::ffi::c_void,
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let scr = nvfp4_scratch
+            .ok_or_else(|| anyhow!("missing NVFP4 scratch buffer for DFlash2 FP32 GEMM"))?;
+        check(unsafe {
+            ffi::barbatos_qwen4_nvfp4_dense_gemm_f32(
+                mat.buf.as_ptr(),
+                mat.global_scale,
+                x_f32,
+                out_f32,
+                rows,
+                out_dim,
+                in_dim,
+                scr.as_mut_ptr(),
+                st,
+            )
+        })?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (mat, x_f32, out_f32, rows, out_dim, in_dim, nvfp4_scratch, st);
+        bail!("NVFP4 DFlash2 dense weights are only supported on Linux CUDA");
+    }
+}
+
 impl Qwen4Dflash2Runtime {
     /// Record one lane's verified DFlash2 block into both global and per-`B`-bucket counters.
     #[inline]
@@ -1662,6 +2164,34 @@ impl Qwen4Dflash2Runtime {
         let kb = DeviceBuf::alloc(kv_rows * (QDF2_KV_HEADS * QDF2_HEAD_DIM) * 4)?;
         let vb = DeviceBuf::alloc(kv_rows * (QDF2_KV_HEADS * QDF2_HEAD_DIM) * 4)?;
         let mlp_h = DeviceBuf::alloc(max_blk_rows * n_ff * 4)?;
+        let mlp_up = if weights.nvfp4_enabled {
+            Some(DeviceBuf::alloc(max_blk_rows * n_ff * 4)?)
+        } else {
+            None
+        };
+        let nvfp4_scratch = if weights.nvfp4_enabled || qdf2_nvfp4_enabled() {
+            #[cfg(target_os = "linux")]
+            let bytes = {
+                let b_fc = unsafe {
+                    ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(
+                        max_rows as i32,
+                        (QDF2_TAPS * QDF2_WIDTH) as i32,
+                    )
+                };
+                let b_ff = unsafe {
+                    ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(
+                        max_blk_rows as i32,
+                        n_ff as i32,
+                    )
+                };
+                b_fc.max(b_ff).max(256)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let bytes = 256usize;
+            Some(DeviceBuf::alloc(bytes)?)
+        } else {
+            None
+        };
         let act_q8 = DeviceBuf::alloc(work_rows * max_q8_blocks * 48)?;
         let hd = DeviceBuf::alloc(max_draft_rows * QDF2_WIDTH * 4)?;
         let g = DeviceBuf::alloc(max_draft_rows * QDF2_RANK * 4)?;
@@ -1736,6 +2266,8 @@ impl Qwen4Dflash2Runtime {
             kb,
             vb,
             mlp_h,
+            mlp_up,
+            nvfp4_scratch,
             act_q8,
             hd,
             g,
@@ -1771,7 +2303,9 @@ impl Qwen4Dflash2Runtime {
             ev_fork,
             ev_join,
             draft_head_q8_soa: None,
+            draft_head_nvfp4: None,
             draft_head_col_map: None,
+            draft_head_tok_to_col: None,
             draft_head_init_done: false,
             draft_many_graphs: DraftCache::new(
                 std::env::var("BARBATOS_QWEN4_DRAFT_LRU").as_deref() == Ok("1"),
@@ -1840,17 +2374,16 @@ impl Qwen4Dflash2Runtime {
             )
         })?;
 
-        check(unsafe {
-            ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                self.weights.fc.as_ptr(),
-                self.tap_q8.as_ptr(),
-                self.c_raw.as_mut_ptr() as *mut f32,
-                rows as i32,
-                QDF2_WIDTH as i32,
-                (QDF2_TAPS * QDF2_WIDTH) as i32,
-                st,
-            )
-        })?;
+        qdf2_linear_q8_1_f32(
+            &self.weights.fc,
+            self.tap_q8.as_ptr(),
+            self.c_raw.as_mut_ptr() as *mut f32,
+            rows as i32,
+            QDF2_WIDTH as i32,
+            (QDF2_TAPS * QDF2_WIDTH) as i32,
+            self.nvfp4_scratch.as_mut(),
+            st,
+        )?;
 
         check(unsafe {
             ffi::barbatos_rmsnorm_multi_f32(
@@ -1870,32 +2403,55 @@ impl Qwen4Dflash2Runtime {
 
         for l in 0..self.weights.layers.len() {
             let lw = &self.weights.layers[l];
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
-                    lw.wk.as_ptr(),
-                    self.kb.as_mut_ptr() as *mut f32,
-                    kv_dim,
-                    lw.wv.as_ptr(),
-                    self.vb.as_mut_ptr() as *mut f32,
-                    kv_dim,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
+            if let (Some(wk_q8), Some(wv_q8)) = (lw.wk.as_q8_ptr(), lw.wv.as_q8_ptr()) {
+                check(unsafe {
+                    ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
+                        wk_q8,
+                        self.kb.as_mut_ptr() as *mut f32,
+                        kv_dim,
+                        wv_q8,
+                        self.vb.as_mut_ptr() as *mut f32,
+                        kv_dim,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                        self.act_q8.as_ptr(),
+                        rows as i32,
+                        QDF2_WIDTH as i32,
+                        st,
+                    )
+                })?;
+            } else {
+                qdf2_linear_q8_1_f32(
+                    &lw.wk,
                     self.act_q8.as_ptr(),
+                    self.kb.as_mut_ptr() as *mut f32,
                     rows as i32,
+                    kv_dim,
                     QDF2_WIDTH as i32,
+                    self.nvfp4_scratch.as_mut(),
                     st,
-                )
-            })?;
+                )?;
+                qdf2_linear_q8_1_f32(
+                    &lw.wv,
+                    self.act_q8.as_ptr(),
+                    self.vb.as_mut_ptr() as *mut f32,
+                    rows as i32,
+                    kv_dim,
+                    QDF2_WIDTH as i32,
+                    self.nvfp4_scratch.as_mut(),
+                    st,
+                )?;
+            }
 
             check(unsafe {
                 ffi::barbatos_qdf2_kv_commit(
@@ -2301,18 +2857,17 @@ impl Qwen4Dflash2Runtime {
             )
         })?;
 
-        // 2. Single fc GEMM over all R rows (reads 22 MB fc weight ONCE!)
-        check(unsafe {
-            ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                self.weights.fc.as_ptr(),
-                self.tap_q8.as_ptr(),
-                self.c_raw.as_mut_ptr() as *mut f32,
-                total_rows_i,
-                QDF2_WIDTH as i32,
-                (QDF2_TAPS * QDF2_WIDTH) as i32,
-                st,
-            )
-        })?;
+        // 2. Single fc GEMM over all R rows (reads fc weight ONCE!)
+        qdf2_linear_q8_1_f32(
+            &self.weights.fc,
+            self.tap_q8.as_ptr(),
+            self.c_raw.as_mut_ptr() as *mut f32,
+            total_rows_i,
+            QDF2_WIDTH as i32,
+            (QDF2_TAPS * QDF2_WIDTH) as i32,
+            self.nvfp4_scratch.as_mut(),
+            st,
+        )?;
 
         // 3. Single hidden_norm + Q8_1 quantize over all R rows
         check(unsafe {
@@ -2331,89 +2886,115 @@ impl Qwen4Dflash2Runtime {
             )
         })?;
 
-        // 4. Fused multi-layer wk/wv Q6 GEMMs (up to 3 layers = 6 matrices per launch -> 2 launches for 5 layers!)
+        // 4. Multi-layer wk/wv projections (fused Q6 for Q8_0 SoA, or native NVFP4 GEMM)
         let layer_stride_f32 = total_rows * kv_dim_u;
         let kb_base = self.kb.as_mut_ptr() as *mut f32;
         let vb_base = self.vb.as_mut_ptr() as *mut f32;
-        let mut l0 = 0usize;
-        while l0 < n_layers {
-            let l1 = l0 + 1;
-            let l2 = l0 + 2;
-            let (w0, y0, n0) = (
-                self.weights.layers[l0].wk.as_ptr(),
-                unsafe { kb_base.add(l0 * layer_stride_f32) },
-                kv_dim,
-            );
-            let (w1, y1, n1) = (
-                self.weights.layers[l0].wv.as_ptr(),
-                unsafe { vb_base.add(l0 * layer_stride_f32) },
-                kv_dim,
-            );
-            let (w2, y2, n2, w3, y3, n3) = if l1 < n_layers {
-                (
-                    self.weights.layers[l1].wk.as_ptr(),
-                    unsafe { kb_base.add(l1 * layer_stride_f32) },
-                    kv_dim,
-                    self.weights.layers[l1].wv.as_ptr(),
-                    unsafe { vb_base.add(l1 * layer_stride_f32) },
-                    kv_dim,
-                )
-            } else {
-                (
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                )
-            };
-            let (w4, y4, n4, w5, y5, n5) = if l2 < n_layers {
-                (
-                    self.weights.layers[l2].wk.as_ptr(),
-                    unsafe { kb_base.add(l2 * layer_stride_f32) },
-                    kv_dim,
-                    self.weights.layers[l2].wv.as_ptr(),
-                    unsafe { vb_base.add(l2 * layer_stride_f32) },
-                    kv_dim,
-                )
-            } else {
-                (
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                )
-            };
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
-                    w0,
-                    y0,
-                    n0,
-                    w1,
-                    y1,
-                    n1,
-                    w2,
-                    y2,
-                    n2,
-                    w3,
-                    y3,
-                    n3,
-                    w4,
-                    y4,
-                    n4,
-                    w5,
-                    y5,
-                    n5,
+        if self.weights.nvfp4_enabled {
+            for l in 0..n_layers {
+                let lw = &self.weights.layers[l];
+                qdf2_linear_q8_1_f32(
+                    &lw.wk,
                     self.act_q8.as_ptr(),
+                    unsafe { kb_base.add(l * layer_stride_f32) },
                     total_rows_i,
+                    kv_dim,
                     QDF2_WIDTH as i32,
+                    self.nvfp4_scratch.as_mut(),
                     st,
-                )
-            })?;
-            l0 += 3;
+                )?;
+                qdf2_linear_q8_1_f32(
+                    &lw.wv,
+                    self.act_q8.as_ptr(),
+                    unsafe { vb_base.add(l * layer_stride_f32) },
+                    total_rows_i,
+                    kv_dim,
+                    QDF2_WIDTH as i32,
+                    self.nvfp4_scratch.as_mut(),
+                    st,
+                )?;
+            }
+        } else {
+            let mut l0 = 0usize;
+            while l0 < n_layers {
+                let l1 = l0 + 1;
+                let l2 = l0 + 2;
+                let (w0, y0, n0) = (
+                    self.weights.layers[l0].wk.as_q8_ptr().unwrap(),
+                    unsafe { kb_base.add(l0 * layer_stride_f32) },
+                    kv_dim,
+                );
+                let (w1, y1, n1) = (
+                    self.weights.layers[l0].wv.as_q8_ptr().unwrap(),
+                    unsafe { vb_base.add(l0 * layer_stride_f32) },
+                    kv_dim,
+                );
+                let (w2, y2, n2, w3, y3, n3) = if l1 < n_layers {
+                    (
+                        self.weights.layers[l1].wk.as_q8_ptr().unwrap(),
+                        unsafe { kb_base.add(l1 * layer_stride_f32) },
+                        kv_dim,
+                        self.weights.layers[l1].wv.as_q8_ptr().unwrap(),
+                        unsafe { vb_base.add(l1 * layer_stride_f32) },
+                        kv_dim,
+                    )
+                } else {
+                    (
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                let (w4, y4, n4, w5, y5, n5) = if l2 < n_layers {
+                    (
+                        self.weights.layers[l2].wk.as_q8_ptr().unwrap(),
+                        unsafe { kb_base.add(l2 * layer_stride_f32) },
+                        kv_dim,
+                        self.weights.layers[l2].wv.as_q8_ptr().unwrap(),
+                        unsafe { vb_base.add(l2 * layer_stride_f32) },
+                        kv_dim,
+                    )
+                } else {
+                    (
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                check(unsafe {
+                    ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
+                        w0,
+                        y0,
+                        n0,
+                        w1,
+                        y1,
+                        n1,
+                        w2,
+                        y2,
+                        n2,
+                        w3,
+                        y3,
+                        n3,
+                        w4,
+                        y4,
+                        n4,
+                        w5,
+                        y5,
+                        n5,
+                        self.act_q8.as_ptr(),
+                        total_rows_i,
+                        QDF2_WIDTH as i32,
+                        st,
+                    )
+                })?;
+                l0 += 3;
+            }
         }
 
         // 5. Single fused k_norm + RoPE + FP16 ring write across ALL layers x ALL R rows x ALL B lanes!
@@ -2483,8 +3064,12 @@ impl Qwen4Dflash2Runtime {
         })?;
 
         let n_layers = self.weights.layers.len();
+        let use_tc_attn = cfg!(not(target_os = "macos")) && qdf2_tc_attn_enabled();
+        let prune_l4_on = cfg!(not(target_os = "macos")) && qdf2_prune_l4_enabled();
         for l in 0..n_layers {
             let lw = &self.weights.layers[l];
+            let prune_l4 = prune_l4_on && (l + 1 == n_layers) && n_drafts < QDF2_MAX_DRAFTS;
+            let out_rows_per_blk = if prune_l4 { (n_drafts + 1) as i32 } else { blk };
 
             check(unsafe {
                 ffi::barbatos_q8_0_soa_gemm_preq_f32(
@@ -2507,32 +3092,67 @@ impl Qwen4Dflash2Runtime {
                 )
             })?;
 
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
-                    lw.wq.as_ptr(),
-                    self.q.as_mut_ptr() as *mut f32,
-                    q_dim,
-                    lw.wk.as_ptr(),
-                    self.kb.as_mut_ptr() as *mut f32,
-                    kv_dim,
-                    lw.wv.as_ptr(),
-                    self.vb.as_mut_ptr() as *mut f32,
-                    kv_dim,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
+            if let (Some(wq_q8), Some(wk_q8), Some(wv_q8)) =
+                (lw.wq.as_q8_ptr(), lw.wk.as_q8_ptr(), lw.wv.as_q8_ptr())
+            {
+                check(unsafe {
+                    ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
+                        wq_q8,
+                        self.q.as_mut_ptr() as *mut f32,
+                        q_dim,
+                        wk_q8,
+                        self.kb.as_mut_ptr() as *mut f32,
+                        kv_dim,
+                        wv_q8,
+                        self.vb.as_mut_ptr() as *mut f32,
+                        kv_dim,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                        self.act_q8.as_ptr(),
+                        blk,
+                        QDF2_WIDTH as i32,
+                        st,
+                    )
+                })?;
+            } else {
+                qdf2_linear_q8_1_f32(
+                    &lw.wq,
                     self.act_q8.as_ptr(),
+                    self.q.as_mut_ptr() as *mut f32,
                     blk,
+                    q_dim,
                     QDF2_WIDTH as i32,
+                    self.nvfp4_scratch.as_mut(),
                     st,
-                )
-            })?;
+                )?;
+                qdf2_linear_q8_1_f32(
+                    &lw.wk,
+                    self.act_q8.as_ptr(),
+                    self.kb.as_mut_ptr() as *mut f32,
+                    blk,
+                    kv_dim,
+                    QDF2_WIDTH as i32,
+                    self.nvfp4_scratch.as_mut(),
+                    st,
+                )?;
+                qdf2_linear_q8_1_f32(
+                    &lw.wv,
+                    self.act_q8.as_ptr(),
+                    self.vb.as_mut_ptr() as *mut f32,
+                    blk,
+                    kv_dim,
+                    QDF2_WIDTH as i32,
+                    self.nvfp4_scratch.as_mut(),
+                    st,
+                )?;
+            }
 
             check(unsafe {
                 ffi::barbatos_qdf2_block_qk_prep(
@@ -2552,56 +3172,153 @@ impl Qwen4Dflash2Runtime {
                 )
             })?;
 
-            check(unsafe {
-                ffi::barbatos_qdf2_block_attn_q8(
-                    self.q_rot.as_ptr() as *const f32,
-                    df2_slot.k_ring[l].as_ptr() as *const u16,
-                    df2_slot.v_ring[l].as_ptr() as *const u16,
-                    self.meta_dev.as_ptr() as *const i32,
-                    ring_cap,
-                    window,
-                    self.act_q8.as_mut_ptr(),
-                    st,
-                )
-            })?;
+            #[cfg(not(target_os = "macos"))]
+            if use_tc_attn {
+                check(unsafe {
+                    ffi::barbatos_qdf2_block_attn_q8_tc(
+                        self.q_rot.as_ptr() as *const f32,
+                        df2_slot.k_ring[l].as_ptr() as *const u16,
+                        df2_slot.v_ring[l].as_ptr() as *const u16,
+                        self.meta_dev.as_ptr() as *const i32,
+                        ring_cap,
+                        window,
+                        out_rows_per_blk,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            } else {
+                check(unsafe {
+                    ffi::barbatos_qdf2_block_attn_q8(
+                        self.q_rot.as_ptr() as *const f32,
+                        df2_slot.k_ring[l].as_ptr() as *const u16,
+                        df2_slot.v_ring[l].as_ptr() as *const u16,
+                        self.meta_dev.as_ptr() as *const i32,
+                        ring_cap,
+                        window,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = (use_tc_attn, out_rows_per_blk);
+                check(unsafe {
+                    ffi::barbatos_qdf2_block_attn_q8(
+                        self.q_rot.as_ptr() as *const f32,
+                        df2_slot.k_ring[l].as_ptr() as *const u16,
+                        df2_slot.v_ring[l].as_ptr() as *const u16,
+                        self.meta_dev.as_ptr() as *const i32,
+                        ring_cap,
+                        window,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            }
 
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                    lw.wo.as_ptr(),
-                    self.act_q8.as_ptr(),
-                    self.z.as_mut_ptr() as *mut f32,
-                    blk,
-                    QDF2_WIDTH as i32,
-                    q_dim,
-                    st,
-                )
-            })?;
+            let post_rows = if use_tc_attn && prune_l4 { out_rows_per_blk } else { blk };
+            let use_strided = use_tc_attn && prune_l4;
 
-            check(unsafe {
-                ffi::barbatos_qdf2_conv2_post_add_norm_q8(
-                    self.z.as_ptr() as *const f32,
-                    self.dyn_buf.as_ptr() as *const f32,
-                    lw.base_a.as_ptr() as *const f32,
-                    self.x.as_mut_ptr() as *mut f32,
-                    lw.post_norm.as_ptr() as *const f32,
-                    eps,
-                    self.xn.as_mut_ptr() as *mut f32,
-                    self.act_q8.as_mut_ptr(),
-                    st,
-                )
-            })?;
+            qdf2_linear_q8_1_f32(
+                &lw.wo,
+                self.act_q8.as_ptr(),
+                self.z.as_mut_ptr() as *mut f32,
+                post_rows,
+                QDF2_WIDTH as i32,
+                q_dim,
+                self.nvfp4_scratch.as_mut(),
+                st,
+            )?;
+
+            #[cfg(not(target_os = "macos"))]
+            if use_strided {
+                check(unsafe {
+                    ffi::barbatos_qdf2_conv2_post_add_norm_q8_strided(
+                        self.z.as_ptr() as *const f32,
+                        self.dyn_buf.as_ptr() as *const f32,
+                        lw.base_a.as_ptr() as *const f32,
+                        self.x.as_mut_ptr() as *mut f32,
+                        lw.post_norm.as_ptr() as *const f32,
+                        eps,
+                        1,
+                        post_rows,
+                        blk,
+                        self.xn.as_mut_ptr() as *mut f32,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            } else {
+                check(unsafe {
+                    ffi::barbatos_qdf2_conv2_post_add_norm_q8(
+                        self.z.as_ptr() as *const f32,
+                        self.dyn_buf.as_ptr() as *const f32,
+                        lw.base_a.as_ptr() as *const f32,
+                        self.x.as_mut_ptr() as *mut f32,
+                        lw.post_norm.as_ptr() as *const f32,
+                        eps,
+                        self.xn.as_mut_ptr() as *mut f32,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = use_strided;
+                check(unsafe {
+                    ffi::barbatos_qdf2_conv2_post_add_norm_q8(
+                        self.z.as_ptr() as *const f32,
+                        self.dyn_buf.as_ptr() as *const f32,
+                        lw.base_a.as_ptr() as *const f32,
+                        self.x.as_mut_ptr() as *mut f32,
+                        lw.post_norm.as_ptr() as *const f32,
+                        eps,
+                        self.xn.as_mut_ptr() as *mut f32,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            }
 
             check(unsafe {
                 ffi::barbatos_q8_0_soa_gemm_preq_f32(
                     lw.conv_f.as_ptr(),
                     self.act_q8.as_ptr(),
                     self.dyn_buf.as_mut_ptr() as *mut f32,
-                    blk,
+                    post_rows,
                     QDF2_DYN as i32,
                     QDF2_WIDTH as i32,
                     st,
                 )
             })?;
+            #[cfg(not(target_os = "macos"))]
+            if use_strided {
+                check(unsafe {
+                    ffi::barbatos_qdf2_conv2_pre_q8_strided(
+                        self.xn.as_ptr() as *const f32,
+                        self.dyn_buf.as_ptr() as *const f32,
+                        lw.base_f.as_ptr() as *const f32,
+                        1,
+                        post_rows,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            } else {
+                check(unsafe {
+                    ffi::barbatos_qdf2_conv2_pre_q8(
+                        self.xn.as_ptr() as *const f32,
+                        self.dyn_buf.as_ptr() as *const f32,
+                        lw.base_f.as_ptr() as *const f32,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            }
+            #[cfg(target_os = "macos")]
             check(unsafe {
                 ffi::barbatos_qdf2_conv2_pre_q8(
                     self.xn.as_ptr() as *const f32,
@@ -2612,44 +3329,132 @@ impl Qwen4Dflash2Runtime {
                 )
             })?;
 
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_swiglu_preq_f32(
-                    lw.gate.as_ptr(),
-                    lw.up.as_ptr(),
+            if let (Some(gate_q8), Some(up_q8), Some(down_q8)) =
+                (lw.gate.as_q8_ptr(), lw.up.as_q8_ptr(), lw.down.as_q8_ptr())
+            {
+                check(unsafe {
+                    ffi::barbatos_q8_0_soa_swiglu_preq_f32(
+                        gate_q8,
+                        up_q8,
+                        self.act_q8.as_ptr(),
+                        self.mlp_h.as_mut_ptr() as *mut f32,
+                        post_rows,
+                        n_ff,
+                        QDF2_WIDTH as i32,
+                        st,
+                    )
+                })?;
+                check(unsafe {
+                    ffi::barbatos_quantize_q8_1_f32(
+                        self.mlp_h.as_ptr() as *const f32,
+                        self.act_q8.as_mut_ptr(),
+                        post_rows,
+                        n_ff,
+                        st,
+                    )
+                })?;
+                check(unsafe {
+                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                        down_q8,
+                        self.act_q8.as_ptr(),
+                        self.z.as_mut_ptr() as *mut f32,
+                        post_rows,
+                        QDF2_WIDTH as i32,
+                        n_ff,
+                        st,
+                    )
+                })?;
+            } else {
+                let mlp_up_ptr = self
+                    .mlp_up
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("missing mlp_up buffer for NVFP4 DFlash2 MLP"))?
+                    .as_mut_ptr() as *mut f32;
+                qdf2_linear_q8_1_f32(
+                    &lw.gate,
                     self.act_q8.as_ptr(),
                     self.mlp_h.as_mut_ptr() as *mut f32,
-                    blk,
+                    post_rows,
                     n_ff,
                     QDF2_WIDTH as i32,
+                    self.nvfp4_scratch.as_mut(),
                     st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_quantize_q8_1_f32(
-                    self.mlp_h.as_ptr() as *const f32,
-                    self.act_q8.as_mut_ptr(),
-                    blk,
-                    n_ff,
-                    st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                    lw.down.as_ptr(),
+                )?;
+                qdf2_linear_q8_1_f32(
+                    &lw.up,
                     self.act_q8.as_ptr(),
+                    mlp_up_ptr,
+                    post_rows,
+                    n_ff,
+                    QDF2_WIDTH as i32,
+                    self.nvfp4_scratch.as_mut(),
+                    st,
+                )?;
+                #[cfg(target_os = "linux")]
+                check(unsafe {
+                    ffi::barbatos_qwen4_nvfp4_dense_swiglu_f32(
+                        self.mlp_h.as_ptr() as *const f32,
+                        mlp_up_ptr as *const f32,
+                        self.mlp_h.as_mut_ptr() as *mut f32,
+                        post_rows * n_ff,
+                        st,
+                    )
+                })?;
+                let down_mat = lw
+                    .down
+                    .as_nvfp4()
+                    .ok_or_else(|| anyhow!("mixed Q8/NVFP4 MLP down weight"))?;
+                qdf2_nvfp4_f32(
+                    down_mat,
+                    self.mlp_h.as_ptr() as *const f32,
                     self.z.as_mut_ptr() as *mut f32,
-                    blk,
+                    post_rows,
                     QDF2_WIDTH as i32,
                     n_ff,
+                    self.nvfp4_scratch.as_mut(),
                     st,
-                )
-            })?;
+                )?;
+            }
 
             let next_norm_ptr = if l + 1 < n_layers {
                 self.weights.layers[l + 1].attn_norm.as_ptr() as *const f32
             } else {
                 std::ptr::null()
             };
+            #[cfg(not(target_os = "macos"))]
+            if use_strided {
+                check(unsafe {
+                    ffi::barbatos_qdf2_conv2_post_add_norm_q8_strided(
+                        self.z.as_ptr() as *const f32,
+                        self.dyn_buf.as_ptr() as *const f32,
+                        lw.base_f.as_ptr() as *const f32,
+                        self.x.as_mut_ptr() as *mut f32,
+                        next_norm_ptr,
+                        eps,
+                        1,
+                        post_rows,
+                        post_rows,
+                        self.xn.as_mut_ptr() as *mut f32,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            } else {
+                check(unsafe {
+                    ffi::barbatos_qdf2_conv2_post_add_norm_q8(
+                        self.z.as_ptr() as *const f32,
+                        self.dyn_buf.as_ptr() as *const f32,
+                        lw.base_f.as_ptr() as *const f32,
+                        self.x.as_mut_ptr() as *mut f32,
+                        next_norm_ptr,
+                        eps,
+                        self.xn.as_mut_ptr() as *mut f32,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            }
+            #[cfg(target_os = "macos")]
             check(unsafe {
                 ffi::barbatos_qdf2_conv2_post_add_norm_q8(
                     self.z.as_ptr() as *const f32,
@@ -2666,7 +3471,8 @@ impl Qwen4Dflash2Runtime {
         }
 
         let nd = n_drafts as i32;
-        let use_q8_head = target_weights.output_q8_soa.is_some();
+        let use_q8_head = self.draft_head_nvfp4.is_none()
+            && (self.draft_head_q8_soa.is_some() || target_weights.output_q8_soa.is_some());
         check(unsafe {
             ffi::barbatos_qdf2_norm_draft_rows(
                 self.x.as_ptr() as *const f32,
@@ -2697,7 +3503,19 @@ impl Qwen4Dflash2Runtime {
         self.ev_join.record(&self.side_stream)?;
 
         let mut head_vocab = n_vocab;
-        if let Some((ref draft_q8, dv)) = self.draft_head_q8_soa {
+        if let Some((ref draft_nv, dv)) = self.draft_head_nvfp4 {
+            head_vocab = dv as i32;
+            qdf2_nvfp4_f32(
+                draft_nv,
+                self.hd.as_ptr() as *const f32,
+                self.logits.as_mut_ptr() as *mut f32,
+                nd,
+                head_vocab,
+                QDF2_WIDTH as i32,
+                self.nvfp4_scratch.as_mut(),
+                st,
+            )?;
+        } else if let Some((ref draft_q8, dv)) = self.draft_head_q8_soa {
             head_vocab = dv as i32;
             check(unsafe {
                 ffi::barbatos_q8_0_soa_gemm_preq_f32(
@@ -2722,6 +3540,17 @@ impl Qwen4Dflash2Runtime {
                     st,
                 )
             })?;
+        } else if let Some(ref out_nv) = target_weights.output_nvfp4 {
+            qdf2_nvfp4_f32(
+                out_nv,
+                self.hd.as_ptr() as *const f32,
+                self.logits.as_mut_ptr() as *mut f32,
+                nd,
+                n_vocab,
+                QDF2_WIDTH as i32,
+                self.nvfp4_scratch.as_mut(),
+                st,
+            )?;
         } else if let Some(ref out_bf) = target_weights.output {
             check(unsafe {
                 ffi::barbatos_bf16_gemm_f32(
@@ -2823,10 +3652,15 @@ impl Qwen4Dflash2Runtime {
         })?;
 
         let n_layers = self.weights.layers.len();
+        let use_tc_attn = cfg!(not(target_os = "macos")) && qdf2_tc_attn_enabled();
+        let prune_l4_on = cfg!(not(target_os = "macos")) && qdf2_prune_l4_enabled();
         for l in 0..n_layers {
             let lw = &self.weights.layers[l];
             let k_rings_l = unsafe { (self.k_rings_dev.as_ptr() as *const u64).add(l * batch) };
             let v_rings_l = unsafe { (self.v_rings_dev.as_ptr() as *const u64).add(l * batch) };
+            let prune_l4 = prune_l4_on && (l + 1 == n_layers) && n_drafts < QDF2_MAX_DRAFTS;
+            let out_rows_per_blk = if prune_l4 { (n_drafts + 1) as i32 } else { QDF2_BLOCK as i32 };
+            let post_rows = (batch as i32) * out_rows_per_blk;
 
             check(unsafe {
                 ffi::barbatos_q8_0_soa_gemm_preq_f32(
@@ -2849,32 +3683,67 @@ impl Qwen4Dflash2Runtime {
                     st,
                 )
             })?;
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
-                    lw.wq.as_ptr(),
-                    self.q.as_mut_ptr() as *mut f32,
-                    q_dim,
-                    lw.wk.as_ptr(),
-                    self.kb.as_mut_ptr() as *mut f32,
-                    kv_dim,
-                    lw.wv.as_ptr(),
-                    self.vb.as_mut_ptr() as *mut f32,
-                    kv_dim,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
+            if let (Some(wq_q8), Some(wk_q8), Some(wv_q8)) =
+                (lw.wq.as_q8_ptr(), lw.wk.as_q8_ptr(), lw.wv.as_q8_ptr())
+            {
+                check(unsafe {
+                    ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
+                        wq_q8,
+                        self.q.as_mut_ptr() as *mut f32,
+                        q_dim,
+                        wk_q8,
+                        self.kb.as_mut_ptr() as *mut f32,
+                        kv_dim,
+                        wv_q8,
+                        self.vb.as_mut_ptr() as *mut f32,
+                        kv_dim,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                        self.act_q8.as_ptr(),
+                        blk,
+                        QDF2_WIDTH as i32,
+                        st,
+                    )
+                })?;
+            } else {
+                qdf2_linear_q8_1_f32(
+                    &lw.wq,
                     self.act_q8.as_ptr(),
+                    self.q.as_mut_ptr() as *mut f32,
                     blk,
+                    q_dim,
                     QDF2_WIDTH as i32,
+                    self.nvfp4_scratch.as_mut(),
                     st,
-                )
-            })?;
+                )?;
+                qdf2_linear_q8_1_f32(
+                    &lw.wk,
+                    self.act_q8.as_ptr(),
+                    self.kb.as_mut_ptr() as *mut f32,
+                    blk,
+                    kv_dim,
+                    QDF2_WIDTH as i32,
+                    self.nvfp4_scratch.as_mut(),
+                    st,
+                )?;
+                qdf2_linear_q8_1_f32(
+                    &lw.wv,
+                    self.act_q8.as_ptr(),
+                    self.vb.as_mut_ptr() as *mut f32,
+                    blk,
+                    kv_dim,
+                    QDF2_WIDTH as i32,
+                    self.nvfp4_scratch.as_mut(),
+                    st,
+                )?;
+            }
             check(unsafe {
                 ffi::barbatos_qdf2_block_qk_prep_batch(
                     self.q.as_ptr() as *const f32,
@@ -2893,30 +3762,114 @@ impl Qwen4Dflash2Runtime {
                     st,
                 )
             })?;
-            check(unsafe {
-                ffi::barbatos_qdf2_block_attn_q8_batch(
-                    self.q_rot.as_ptr() as *const f32,
-                    k_rings_l,
-                    v_rings_l,
-                    self.meta_dev.as_ptr() as *const i32,
-                    b_i,
-                    ring_cap,
-                    window,
-                    self.act_q8.as_mut_ptr(),
-                    st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                    lw.wo.as_ptr(),
-                    self.act_q8.as_ptr(),
-                    self.z.as_mut_ptr() as *mut f32,
-                    blk,
-                    QDF2_WIDTH as i32,
-                    q_dim,
-                    st,
-                )
-            })?;
+            #[cfg(not(target_os = "macos"))]
+            if use_tc_attn {
+                check(unsafe {
+                    ffi::barbatos_qdf2_block_attn_q8_tc_batch(
+                        self.q_rot.as_ptr() as *const f32,
+                        k_rings_l,
+                        v_rings_l,
+                        self.meta_dev.as_ptr() as *const i32,
+                        b_i,
+                        ring_cap,
+                        window,
+                        out_rows_per_blk,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            } else if prune_l4 {
+                check(unsafe {
+                    ffi::barbatos_qdf2_block_attn_q8_batch_rows(
+                        self.q_rot.as_ptr() as *const f32,
+                        k_rings_l,
+                        v_rings_l,
+                        self.meta_dev.as_ptr() as *const i32,
+                        b_i,
+                        ring_cap,
+                        window,
+                        out_rows_per_blk,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            } else {
+                check(unsafe {
+                    ffi::barbatos_qdf2_block_attn_q8_batch(
+                        self.q_rot.as_ptr() as *const f32,
+                        k_rings_l,
+                        v_rings_l,
+                        self.meta_dev.as_ptr() as *const i32,
+                        b_i,
+                        ring_cap,
+                        window,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = (use_tc_attn, out_rows_per_blk);
+                check(unsafe {
+                    ffi::barbatos_qdf2_block_attn_q8_batch(
+                        self.q_rot.as_ptr() as *const f32,
+                        k_rings_l,
+                        v_rings_l,
+                        self.meta_dev.as_ptr() as *const i32,
+                        b_i,
+                        ring_cap,
+                        window,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            }
+            qdf2_linear_q8_1_f32(
+                &lw.wo,
+                self.act_q8.as_ptr(),
+                self.z.as_mut_ptr() as *mut f32,
+                post_rows,
+                QDF2_WIDTH as i32,
+                q_dim,
+                self.nvfp4_scratch.as_mut(),
+                st,
+            )?;
+            #[cfg(not(target_os = "macos"))]
+            if prune_l4 {
+                check(unsafe {
+                    ffi::barbatos_qdf2_conv2_post_add_norm_q8_strided(
+                        self.z.as_ptr() as *const f32,
+                        self.dyn_buf.as_ptr() as *const f32,
+                        lw.base_a.as_ptr() as *const f32,
+                        self.x.as_mut_ptr() as *mut f32,
+                        lw.post_norm.as_ptr() as *const f32,
+                        eps,
+                        b_i,
+                        out_rows_per_blk,
+                        QDF2_BLOCK as i32,
+                        self.xn.as_mut_ptr() as *mut f32,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            } else {
+                check(unsafe {
+                    ffi::barbatos_qdf2_conv2_post_add_norm_q8_batch(
+                        self.z.as_ptr() as *const f32,
+                        self.dyn_buf.as_ptr() as *const f32,
+                        lw.base_a.as_ptr() as *const f32,
+                        self.x.as_mut_ptr() as *mut f32,
+                        lw.post_norm.as_ptr() as *const f32,
+                        eps,
+                        b_i,
+                        self.xn.as_mut_ptr() as *mut f32,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            }
+            #[cfg(target_os = "macos")]
             check(unsafe {
                 ffi::barbatos_qdf2_conv2_post_add_norm_q8_batch(
                     self.z.as_ptr() as *const f32,
@@ -2936,12 +3889,38 @@ impl Qwen4Dflash2Runtime {
                     lw.conv_f.as_ptr(),
                     self.act_q8.as_ptr(),
                     self.dyn_buf.as_mut_ptr() as *mut f32,
-                    blk,
+                    post_rows,
                     QDF2_DYN as i32,
                     QDF2_WIDTH as i32,
                     st,
                 )
             })?;
+            #[cfg(not(target_os = "macos"))]
+            if prune_l4 {
+                check(unsafe {
+                    ffi::barbatos_qdf2_conv2_pre_q8_strided(
+                        self.xn.as_ptr() as *const f32,
+                        self.dyn_buf.as_ptr() as *const f32,
+                        lw.base_f.as_ptr() as *const f32,
+                        b_i,
+                        out_rows_per_blk,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            } else {
+                check(unsafe {
+                    ffi::barbatos_qdf2_conv2_pre_q8_batch(
+                        self.xn.as_ptr() as *const f32,
+                        self.dyn_buf.as_ptr() as *const f32,
+                        lw.base_f.as_ptr() as *const f32,
+                        b_i,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            }
+            #[cfg(target_os = "macos")]
             check(unsafe {
                 ffi::barbatos_qdf2_conv2_pre_q8_batch(
                     self.xn.as_ptr() as *const f32,
@@ -2952,43 +3931,132 @@ impl Qwen4Dflash2Runtime {
                     st,
                 )
             })?;
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_swiglu_preq_f32(
-                    lw.gate.as_ptr(),
-                    lw.up.as_ptr(),
+            if let (Some(gate_q8), Some(up_q8), Some(down_q8)) =
+                (lw.gate.as_q8_ptr(), lw.up.as_q8_ptr(), lw.down.as_q8_ptr())
+            {
+                check(unsafe {
+                    ffi::barbatos_q8_0_soa_swiglu_preq_f32(
+                        gate_q8,
+                        up_q8,
+                        self.act_q8.as_ptr(),
+                        self.mlp_h.as_mut_ptr() as *mut f32,
+                        post_rows,
+                        n_ff,
+                        QDF2_WIDTH as i32,
+                        st,
+                    )
+                })?;
+                check(unsafe {
+                    ffi::barbatos_quantize_q8_1_f32(
+                        self.mlp_h.as_ptr() as *const f32,
+                        self.act_q8.as_mut_ptr(),
+                        post_rows,
+                        n_ff,
+                        st,
+                    )
+                })?;
+                check(unsafe {
+                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                        down_q8,
+                        self.act_q8.as_ptr(),
+                        self.z.as_mut_ptr() as *mut f32,
+                        post_rows,
+                        QDF2_WIDTH as i32,
+                        n_ff,
+                        st,
+                    )
+                })?;
+            } else {
+                let mlp_up_ptr = self
+                    .mlp_up
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("missing mlp_up buffer for NVFP4 DFlash2 MLP"))?
+                    .as_mut_ptr() as *mut f32;
+                qdf2_linear_q8_1_f32(
+                    &lw.gate,
                     self.act_q8.as_ptr(),
                     self.mlp_h.as_mut_ptr() as *mut f32,
-                    blk,
+                    post_rows,
                     n_ff,
                     QDF2_WIDTH as i32,
+                    self.nvfp4_scratch.as_mut(),
                     st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_quantize_q8_1_f32(
-                    self.mlp_h.as_ptr() as *const f32,
-                    self.act_q8.as_mut_ptr(),
-                    blk,
-                    n_ff,
-                    st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                    lw.down.as_ptr(),
+                )?;
+                qdf2_linear_q8_1_f32(
+                    &lw.up,
                     self.act_q8.as_ptr(),
+                    mlp_up_ptr,
+                    post_rows,
+                    n_ff,
+                    QDF2_WIDTH as i32,
+                    self.nvfp4_scratch.as_mut(),
+                    st,
+                )?;
+                #[cfg(target_os = "linux")]
+                check(unsafe {
+                    ffi::barbatos_qwen4_nvfp4_dense_swiglu_f32(
+                        self.mlp_h.as_ptr() as *const f32,
+                        mlp_up_ptr as *const f32,
+                        self.mlp_h.as_mut_ptr() as *mut f32,
+                        post_rows * n_ff,
+                        st,
+                    )
+                })?;
+                let down_mat = lw
+                    .down
+                    .as_nvfp4()
+                    .ok_or_else(|| anyhow!("mixed Q8/NVFP4 MLP down weight"))?;
+                qdf2_nvfp4_f32(
+                    down_mat,
+                    self.mlp_h.as_ptr() as *const f32,
                     self.z.as_mut_ptr() as *mut f32,
-                    blk,
+                    post_rows,
                     QDF2_WIDTH as i32,
                     n_ff,
+                    self.nvfp4_scratch.as_mut(),
                     st,
-                )
-            })?;
+                )?;
+            }
             let next_norm_ptr = if l + 1 < n_layers {
                 self.weights.layers[l + 1].attn_norm.as_ptr() as *const f32
             } else {
                 std::ptr::null()
             };
+            #[cfg(not(target_os = "macos"))]
+            if prune_l4 {
+                check(unsafe {
+                    ffi::barbatos_qdf2_conv2_post_add_norm_q8_strided(
+                        self.z.as_ptr() as *const f32,
+                        self.dyn_buf.as_ptr() as *const f32,
+                        lw.base_f.as_ptr() as *const f32,
+                        self.x.as_mut_ptr() as *mut f32,
+                        next_norm_ptr,
+                        eps,
+                        b_i,
+                        out_rows_per_blk,
+                        out_rows_per_blk,
+                        self.xn.as_mut_ptr() as *mut f32,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            } else {
+                check(unsafe {
+                    ffi::barbatos_qdf2_conv2_post_add_norm_q8_batch(
+                        self.z.as_ptr() as *const f32,
+                        self.dyn_buf.as_ptr() as *const f32,
+                        lw.base_f.as_ptr() as *const f32,
+                        self.x.as_mut_ptr() as *mut f32,
+                        next_norm_ptr,
+                        eps,
+                        b_i,
+                        self.xn.as_mut_ptr() as *mut f32,
+                        self.act_q8.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+            }
+            #[cfg(target_os = "macos")]
             check(unsafe {
                 ffi::barbatos_qdf2_conv2_post_add_norm_q8_batch(
                     self.z.as_ptr() as *const f32,
@@ -3007,7 +4075,8 @@ impl Qwen4Dflash2Runtime {
 
         let nd = n_drafts as i32;
         let total_nd = (batch * n_drafts) as i32;
-        let use_q8_head = target_weights.output_q8_soa.is_some();
+        let use_q8_head = self.draft_head_nvfp4.is_none()
+            && (self.draft_head_q8_soa.is_some() || target_weights.output_q8_soa.is_some());
         check(unsafe {
             ffi::barbatos_qdf2_norm_draft_rows_batch(
                 self.x.as_ptr() as *const f32,
@@ -3037,7 +4106,19 @@ impl Qwen4Dflash2Runtime {
         self.ev_join.record(&self.side_stream)?;
 
         let mut head_vocab = n_vocab;
-        if let Some((ref draft_q8, dv)) = self.draft_head_q8_soa {
+        if let Some((ref draft_nv, dv)) = self.draft_head_nvfp4 {
+            head_vocab = dv as i32;
+            qdf2_nvfp4_f32(
+                draft_nv,
+                self.hd.as_ptr() as *const f32,
+                self.logits.as_mut_ptr() as *mut f32,
+                total_nd,
+                head_vocab,
+                QDF2_WIDTH as i32,
+                self.nvfp4_scratch.as_mut(),
+                st,
+            )?;
+        } else if let Some((ref draft_q8, dv)) = self.draft_head_q8_soa {
             head_vocab = dv as i32;
             check(unsafe {
                 ffi::barbatos_q8_0_soa_gemm_preq_f32(
@@ -3062,6 +4143,17 @@ impl Qwen4Dflash2Runtime {
                     st,
                 )
             })?;
+        } else if let Some(ref out_nv) = target_weights.output_nvfp4 {
+            qdf2_nvfp4_f32(
+                out_nv,
+                self.hd.as_ptr() as *const f32,
+                self.logits.as_mut_ptr() as *mut f32,
+                total_nd,
+                n_vocab,
+                QDF2_WIDTH as i32,
+                self.nvfp4_scratch.as_mut(),
+                st,
+            )?;
         } else if let Some(ref out_bf) = target_weights.output {
             check(unsafe {
                 ffi::barbatos_bf16_gemm_f32(
@@ -3078,11 +4170,55 @@ impl Qwen4Dflash2Runtime {
 
         // Penalty-aware drafting: apply pre-staged slot presence/frequency/repetition penalties
         // to draft logits BEFORE top-16 extraction (<10 us, zero overhead when `penalties` is None).
-        // When `draft_head_col_map` is Some (`SPECIAL_MAP=1`), columns `[0..base_rows)` map to
-        // `0..base_rows-1` and `[base_rows..head_vocab)` alias special tokens (e.g., `<think>`,
-        // `</think>`, `<tool_call>`, `<|im_end|>`) — `barbatos_qdf2_apply_penalties_mapped_f32`
-        // remaps special token penalties accurately without aliasing mid-vocab IDs.
+        // When `draft_head_tok_to_col` is Some (general O(1) inverse table for frequency-ranked /
+        // ASCII-prioritized / special-mapped draft vocabularies), every mapped token penalty lands
+        // on its exact column with zero mid-vocab aliasing!
         if let Some(pen) = penalties {
+            #[cfg(not(target_os = "macos"))]
+            if let Some(ref t2c) = self.draft_head_tok_to_col {
+                check(unsafe {
+                    ffi::barbatos_qdf2_apply_penalties_invmap_f32(
+                        self.logits.as_mut_ptr() as *mut f32,
+                        total_nd,
+                        head_vocab,
+                        n_vocab,
+                        t2c.as_ptr() as *const i32,
+                        pen.descs_dev,
+                        pen.ids_dev,
+                        pen.counts_dev,
+                        st,
+                    )
+                })?;
+            } else if let Some(ref cmap) = self.draft_head_col_map {
+                let base_rows = (head_vocab as usize).saturating_sub(QDF2_SPECIAL_COUNT);
+                let spec_ptr = unsafe { (cmap.as_ptr() as *const i32).add(base_rows) };
+                check(unsafe {
+                    ffi::barbatos_qdf2_apply_penalties_mapped_f32(
+                        self.logits.as_mut_ptr() as *mut f32,
+                        total_nd,
+                        head_vocab,
+                        base_rows as i32,
+                        spec_ptr,
+                        pen.descs_dev,
+                        pen.ids_dev,
+                        pen.counts_dev,
+                        st,
+                    )
+                })?;
+            } else {
+                check(unsafe {
+                    ffi::barbatos_apply_penalties_f32(
+                        self.logits.as_mut_ptr() as *mut f32,
+                        total_nd,
+                        head_vocab,
+                        pen.descs_dev,
+                        pen.ids_dev,
+                        pen.counts_dev,
+                        st,
+                    )
+                })?;
+            }
+            #[cfg(target_os = "macos")]
             if let Some(ref cmap) = self.draft_head_col_map {
                 let base_rows = (head_vocab as usize).saturating_sub(QDF2_SPECIAL_COUNT);
                 let spec_ptr = unsafe { (cmap.as_ptr() as *const i32).add(base_rows) };
@@ -3212,12 +4348,28 @@ impl Qwen4Dflash2Runtime {
         Ok(())
     }
 
-    /// Lazily slice the first `draft_vocab` rows (default 32,768 = 68 MiB, 100% L2-resident on Blackwell!)
-    /// from `target_weights.output_q8_soa`. Cuts DFlash2 LM head from ~488us (DRAM) -> ~65us (L2)!
+    /// Lazily build an L2-resident compact draft LM head (`draft_vocab` rows, default 32,768 Q8_0
+    /// = 68 MiB or 65,536 NVFP4 = 72 MiB when `BARBATOS_QWEN4_DFLASH2_NVFP4=1`) with smart
+    /// `col_map` construction (guaranteed Qwen4 special tokens + optional frequency rank file
+    /// `BARBATOS_QWEN4_DFLASH2_VOCAB_RANK_FILE` or low-ID BPE + ASCII/code/punct prioritization)
+    /// and an O(1) inverse `tok_to_col` map for exact penalty alignment.
     fn ensure_draft_head(&mut self, target_weights: &Qwen4Weights, stream: &CudaStream) -> Result<()> {
         if self.draft_head_init_done {
             return Ok(());
         }
+        // Ensure NVFP4 scratch exists whenever target LM head itself is NVFP4 (even under FULL_HEAD=1).
+        #[cfg(target_os = "linux")]
+        if self.nvfp4_scratch.is_none()
+            && (qdf2_nvfp4_enabled() || target_weights.output_nvfp4.is_some())
+        {
+            let max_draft_rows = QDF2_MAX_BATCH_DRAFTS.max(QDF2_MAX_DRAFTS) as i32;
+            let bytes = unsafe {
+                ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(max_draft_rows, QDF2_WIDTH as i32)
+            }
+            .max(256);
+            self.nvfp4_scratch = Some(DeviceBuf::alloc(bytes)?);
+        }
+
         let default_full_head = cfg!(target_os = "macos");
         if std::env::var("BARBATOS_QWEN4_DFLASH2_FULL_HEAD")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -3227,112 +4379,345 @@ impl Qwen4Dflash2Runtime {
             return Ok(());
         }
         let n_vocab = self.weights.cfg.vocab_size;
-        let dv = std::env::var("BARBATOS_QWEN4_DFLASH2_DRAFT_VOCAB")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(32_768);
+        let use_nvfp4_head = cfg!(target_os = "linux") && qdf2_nvfp4_enabled();
+        let dv_raw = std::env::var("BARBATOS_QWEN4_DFLASH2_DRAFT_VOCAB").ok();
+        let dv = resolve_draft_vocab(dv_raw.as_deref(), use_nvfp4_head);
         if dv == 0 || dv >= n_vocab || (dv & 63) != 0 {
             self.draft_head_init_done = true;
             return Ok(());
         }
-        let Some(ref out_q8) = target_weights.output_q8_soa else {
+        if target_weights.output_q8_soa.is_none()
+            && target_weights.output_nvfp4.is_none()
+            && (!use_nvfp4_head || target_weights.output.is_none())
+        {
             self.draft_head_init_done = true;
             return Ok(());
+        }
+
+        let enable_special_map = std::env::var("BARBATOS_QWEN4_DFLASH2_SPECIAL_MAP")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let rank_file_path = std::env::var("BARBATOS_QWEN4_DFLASH2_VOCAB_RANK_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let ranked_ids: Option<Vec<u32>> = if let Some(ref path) = rank_file_path {
+            let contents = std::fs::read_to_string(path)
+                .with_context(|| format!("reading BARBATOS_QWEN4_DFLASH2_VOCAB_RANK_FILE '{path}'"))?;
+            Some(parse_vocab_rank_file(&contents)?)
+        } else {
+            None
         };
+        let (vocab_pieces, extra_specials) = if enable_special_map && ranked_ids.is_none() {
+            load_vocab_pieces_and_specials(target_weights, n_vocab)
+        } else {
+            (None, Vec::new())
+        };
+
+        let cmap_opt = if enable_special_map || ranked_ids.is_some() {
+            Some(build_draft_col_map(
+                n_vocab,
+                dv,
+                enable_special_map,
+                ranked_ids.as_deref(),
+                vocab_pieces.as_deref(),
+                &extra_specials,
+            )?)
+        } else {
+            None
+        };
+
+        let mut col_map_dev: Option<DeviceBuf> = None;
+        let mut tok_to_col_dev: Option<DeviceBuf> = None;
+        if let Some(ref dcm) = cmap_opt {
+            let mut cm = DeviceBuf::alloc(dv * 4)?;
+            let cm_bytes = unsafe {
+                std::slice::from_raw_parts(dcm.col_map.as_ptr() as *const u8, dv * 4)
+            };
+            cm.copy_from_host_async(cm_bytes, stream)?;
+            let mut t2c = DeviceBuf::alloc(n_vocab * 4)?;
+            let t2c_bytes = unsafe {
+                std::slice::from_raw_parts(dcm.tok_to_col.as_ptr() as *const u8, n_vocab * 4)
+            };
+            t2c.copy_from_host_async(t2c_bytes, stream)?;
+            stream.sync()?;
+            col_map_dev = Some(cm);
+            tok_to_col_dev = Some(t2c);
+        }
+
+        let st = stream.raw();
         let blocks_per_row = QDF2_WIDTH / 32; // 64
         let qs_row_bytes = QDF2_WIDTH;        // 2048
         let ds_row_bytes = blocks_per_row * 2; // 128
         let src_qs_total = n_vocab * qs_row_bytes;
         let dst_qs_total = dv * qs_row_bytes;
         let dst_ds_total = dv * ds_row_bytes;
-        let enable_special_map = std::env::var("BARBATOS_QWEN4_DFLASH2_SPECIAL_MAP")
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true);
-        let include_specials = enable_special_map
-            && dv >= QDF2_SPECIAL_COUNT * 2
-            && dv <= QDF2_SPECIAL_START
-            && QDF2_SPECIAL_START + QDF2_SPECIAL_COUNT <= n_vocab;
-        let mut buf = DeviceBuf::alloc(dst_qs_total + dst_ds_total)?;
-        let st = stream.raw();
-        if include_specials {
-            let base_rows = dv - QDF2_SPECIAL_COUNT;
-            let base_qs_bytes = base_rows * qs_row_bytes;
-            let spec_qs_bytes = QDF2_SPECIAL_COUNT * qs_row_bytes;
-            let base_ds_bytes = base_rows * ds_row_bytes;
-            let spec_ds_bytes = QDF2_SPECIAL_COUNT * ds_row_bytes;
-            // Copy base [0..base_rows) qs + special [248044..248108) qs
-            check(unsafe {
-                ffi::barbatos_cuda_memcpy_d2d_async(
-                    buf.as_mut_ptr(),
-                    out_q8.as_ptr(),
-                    base_qs_bytes,
-                    st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_cuda_memcpy_d2d_async(
-                    (buf.as_mut_ptr() as *mut u8).add(base_qs_bytes) as *mut std::ffi::c_void,
-                    (out_q8.as_ptr() as *const u8).add(QDF2_SPECIAL_START * qs_row_bytes)
-                        as *const std::ffi::c_void,
-                    spec_qs_bytes,
-                    st,
-                )
-            })?;
-            // Copy base [0..base_rows) ds + special [248044..248108) ds
-            check(unsafe {
-                ffi::barbatos_cuda_memcpy_d2d_async(
-                    (buf.as_mut_ptr() as *mut u8).add(dst_qs_total) as *mut std::ffi::c_void,
-                    (out_q8.as_ptr() as *const u8).add(src_qs_total) as *const std::ffi::c_void,
-                    base_ds_bytes,
-                    st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_cuda_memcpy_d2d_async(
-                    (buf.as_mut_ptr() as *mut u8).add(dst_qs_total + base_ds_bytes)
-                        as *mut std::ffi::c_void,
-                    (out_q8.as_ptr() as *const u8)
-                        .add(src_qs_total + QDF2_SPECIAL_START * ds_row_bytes)
-                        as *const std::ffi::c_void,
-                    spec_ds_bytes,
-                    st,
-                )
-            })?;
-            let mut col_map_h = Vec::with_capacity(dv);
-            for i in 0..base_rows {
-                col_map_h.push(i as i32);
+
+        if use_nvfp4_head {
+            #[cfg(target_os = "linux")]
+            {
+                let nv_row_bytes = (QDF2_WIDTH / 64) * 36; // 1152 bytes/row -> 72 MiB at 64K
+                if let Some(ref out_nv) = target_weights.output_nvfp4 {
+                    let mut dst = DeviceBuf::alloc(dv * nv_row_bytes)?;
+                    if let Some(ref cm) = col_map_dev {
+                        check(unsafe {
+                            ffi::barbatos_qdf2_gather_nvfp4_rows(
+                                out_nv.buf.as_ptr(),
+                                n_vocab as i32,
+                                cm.as_ptr() as *const i32,
+                                dv as i32,
+                                nv_row_bytes as i32,
+                                dst.as_mut_ptr(),
+                                st,
+                            )
+                        })?;
+                    } else {
+                        check(unsafe {
+                            ffi::barbatos_cuda_memcpy_d2d_async(
+                                dst.as_mut_ptr(),
+                                out_nv.buf.as_ptr(),
+                                dv * nv_row_bytes,
+                                st,
+                            )
+                        })?;
+                    }
+                    stream.sync()?;
+                    self.draft_head_nvfp4 = Some((
+                        Nvfp4DenseMatrix {
+                            buf: dst,
+                            global_scale: out_nv.global_scale,
+                            out_dim: dv,
+                            in_dim: QDF2_WIDTH,
+                        },
+                        dv,
+                    ));
+                } else if let Some(ref out_q8) = target_weights.output_q8_soa {
+                    let mut tmp_q8 = DeviceBuf::alloc(dst_qs_total + dst_ds_total)?;
+                    if let Some(ref cm) = col_map_dev {
+                        check(unsafe {
+                            ffi::barbatos_qdf2_gather_q8_soa_rows(
+                                out_q8.as_ptr(),
+                                n_vocab as i32,
+                                cm.as_ptr() as *const i32,
+                                dv as i32,
+                                QDF2_WIDTH as i32,
+                                tmp_q8.as_mut_ptr(),
+                                st,
+                            )
+                        })?;
+                    } else {
+                        check(unsafe {
+                            ffi::barbatos_cuda_memcpy_d2d_async(
+                                tmp_q8.as_mut_ptr(),
+                                out_q8.as_ptr(),
+                                dst_qs_total,
+                                st,
+                            )
+                        })?;
+                        check(unsafe {
+                            ffi::barbatos_cuda_memcpy_d2d_async(
+                                (tmp_q8.as_mut_ptr() as *mut u8).add(dst_qs_total)
+                                    as *mut std::ffi::c_void,
+                                (out_q8.as_ptr() as *const u8).add(src_qs_total)
+                                    as *const std::ffi::c_void,
+                                dst_ds_total,
+                                st,
+                            )
+                        })?;
+                    }
+                    let mut q8_host = vec![0u8; dst_qs_total + dst_ds_total];
+                    tmp_q8.copy_to_host_async(&mut q8_host, stream)?;
+                    stream.sync()?;
+                    drop(tmp_q8);
+                    let (nv_bytes, global_scale) =
+                        crate::qwen4::nvfp4_dense::q8_0_soa_to_nvfp4_blocks(
+                            &q8_host, dv, QDF2_WIDTH,
+                        )
+                        .map_err(|e| anyhow!("NVFP4 draft head quantize: {e}"))?;
+                    let mut dst = DeviceBuf::alloc(nv_bytes.len())?;
+                    dst.copy_from_host_async(&nv_bytes, stream)?;
+                    stream.sync()?;
+                    self.draft_head_nvfp4 = Some((
+                        Nvfp4DenseMatrix {
+                            buf: dst,
+                            global_scale,
+                            out_dim: dv,
+                            in_dim: QDF2_WIDTH,
+                        },
+                        dv,
+                    ));
+                } else if let Some(ref out_bf16) = target_weights.output {
+                    // Fallback when target LM head is raw BF16: read selected rows, quantize to NVFP4.
+                    let mut bf16_all = vec![0u8; n_vocab * QDF2_WIDTH * 2];
+                    out_bf16.copy_to_host_async(&mut bf16_all, stream)?;
+                    stream.sync()?;
+                    let mut f32_sel = Vec::with_capacity(dv * QDF2_WIDTH);
+                    for c in 0..dv {
+                        let tok = cmap_opt
+                            .as_ref()
+                            .map(|m| m.col_map[c] as usize)
+                            .unwrap_or(c);
+                        let row = &bf16_all[tok * QDF2_WIDTH * 2..(tok + 1) * QDF2_WIDTH * 2];
+                        for ch in row.chunks_exact(2) {
+                            let u = u16::from_le_bytes([ch[0], ch[1]]);
+                            f32_sel.push(f32::from_bits((u as u32) << 16));
+                        }
+                    }
+                    let (nv_bytes, global_scale) =
+                        crate::qwen4::nvfp4_dense::f32_to_nvfp4_blocks(&f32_sel, dv, QDF2_WIDTH)
+                            .map_err(|e| anyhow!("NVFP4 draft head BF16 quantize: {e}"))?;
+                    let mut dst = DeviceBuf::alloc(nv_bytes.len())?;
+                    dst.copy_from_host_async(&nv_bytes, stream)?;
+                    stream.sync()?;
+                    self.draft_head_nvfp4 = Some((
+                        Nvfp4DenseMatrix {
+                            buf: dst,
+                            global_scale,
+                            out_dim: dv,
+                            in_dim: QDF2_WIDTH,
+                        },
+                        dv,
+                    ));
+                }
+                tracing::info!(
+                    draft_vocab = dv,
+                    mib = (dv * nv_row_bytes) as f64 / (1024.0 * 1024.0),
+                    ranked = rank_file_path.is_some(),
+                    specials = cmap_opt.as_ref().map(|m| m.special_count).unwrap_or(0),
+                    "initialized NVFP4 DFlash2 compact draft head"
+                );
             }
-            for i in 0..QDF2_SPECIAL_COUNT {
-                col_map_h.push((QDF2_SPECIAL_START + i) as i32);
+        } else if let Some(ref out_q8) = target_weights.output_q8_soa {
+            let mut buf = DeviceBuf::alloc(dst_qs_total + dst_ds_total)?;
+            #[cfg(not(target_os = "macos"))]
+            if let Some(ref cm) = col_map_dev {
+                check(unsafe {
+                    ffi::barbatos_qdf2_gather_q8_soa_rows(
+                        out_q8.as_ptr(),
+                        n_vocab as i32,
+                        cm.as_ptr() as *const i32,
+                        dv as i32,
+                        QDF2_WIDTH as i32,
+                        buf.as_mut_ptr(),
+                        st,
+                    )
+                })?;
+                stream.sync()?;
+            } else {
+                check(unsafe {
+                    ffi::barbatos_cuda_memcpy_d2d_async(
+                        buf.as_mut_ptr(),
+                        out_q8.as_ptr(),
+                        dst_qs_total,
+                        st,
+                    )
+                })?;
+                check(unsafe {
+                    ffi::barbatos_cuda_memcpy_d2d_async(
+                        (buf.as_mut_ptr() as *mut u8).add(dst_qs_total) as *mut std::ffi::c_void,
+                        (out_q8.as_ptr() as *const u8).add(src_qs_total) as *const std::ffi::c_void,
+                        dst_ds_total,
+                        st,
+                    )
+                })?;
+                stream.sync()?;
             }
-            let mut col_map_dev = DeviceBuf::alloc(dv * 4)?;
-            let cmap_bytes = unsafe {
-                std::slice::from_raw_parts(col_map_h.as_ptr() as *const u8, dv * 4)
-            };
-            col_map_dev.copy_from_host_async(cmap_bytes, stream)?;
-            stream.sync()?;
-            self.draft_head_col_map = Some(col_map_dev);
-        } else {
-            check(unsafe {
-                ffi::barbatos_cuda_memcpy_d2d_async(
-                    buf.as_mut_ptr(),
-                    out_q8.as_ptr(),
-                    dst_qs_total,
-                    st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_cuda_memcpy_d2d_async(
-                    (buf.as_mut_ptr() as *mut u8).add(dst_qs_total) as *mut std::ffi::c_void,
-                    (out_q8.as_ptr() as *const u8).add(src_qs_total) as *const std::ffi::c_void,
-                    dst_ds_total,
-                    st,
-                )
-            })?;
-            stream.sync()?;
-            self.draft_head_col_map = None;
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(ref dcm) = cmap_opt {
+                    if dcm.is_legacy_contiguous_specials() && dcm.special_count > 0 {
+                        let base_rows = dv - dcm.special_count;
+                        let base_qs_bytes = base_rows * qs_row_bytes;
+                        let spec_qs_bytes = dcm.special_count * qs_row_bytes;
+                        let base_ds_bytes = base_rows * ds_row_bytes;
+                        let spec_ds_bytes = dcm.special_count * ds_row_bytes;
+                        check(unsafe {
+                            ffi::barbatos_cuda_memcpy_d2d_async(
+                                buf.as_mut_ptr(),
+                                out_q8.as_ptr(),
+                                base_qs_bytes,
+                                st,
+                            )
+                        })?;
+                        check(unsafe {
+                            ffi::barbatos_cuda_memcpy_d2d_async(
+                                (buf.as_mut_ptr() as *mut u8).add(base_qs_bytes)
+                                    as *mut std::ffi::c_void,
+                                (out_q8.as_ptr() as *const u8)
+                                    .add(QDF2_SPECIAL_START * qs_row_bytes)
+                                    as *const std::ffi::c_void,
+                                spec_qs_bytes,
+                                st,
+                            )
+                        })?;
+                        check(unsafe {
+                            ffi::barbatos_cuda_memcpy_d2d_async(
+                                (buf.as_mut_ptr() as *mut u8).add(dst_qs_total)
+                                    as *mut std::ffi::c_void,
+                                (out_q8.as_ptr() as *const u8).add(src_qs_total)
+                                    as *const std::ffi::c_void,
+                                base_ds_bytes,
+                                st,
+                            )
+                        })?;
+                        check(unsafe {
+                            ffi::barbatos_cuda_memcpy_d2d_async(
+                                (buf.as_mut_ptr() as *mut u8).add(dst_qs_total + base_ds_bytes)
+                                    as *mut std::ffi::c_void,
+                                (out_q8.as_ptr() as *const u8)
+                                    .add(src_qs_total + QDF2_SPECIAL_START * ds_row_bytes)
+                                    as *const std::ffi::c_void,
+                                spec_ds_bytes,
+                                st,
+                            )
+                        })?;
+                    } else {
+                        check(unsafe {
+                            ffi::barbatos_cuda_memcpy_d2d_async(
+                                buf.as_mut_ptr(),
+                                out_q8.as_ptr(),
+                                dst_qs_total,
+                                st,
+                            )
+                        })?;
+                        check(unsafe {
+                            ffi::barbatos_cuda_memcpy_d2d_async(
+                                (buf.as_mut_ptr() as *mut u8).add(dst_qs_total)
+                                    as *mut std::ffi::c_void,
+                                (out_q8.as_ptr() as *const u8).add(src_qs_total)
+                                    as *const std::ffi::c_void,
+                                dst_ds_total,
+                                st,
+                            )
+                        })?;
+                    }
+                    stream.sync()?;
+                } else {
+                    check(unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            buf.as_mut_ptr(),
+                            out_q8.as_ptr(),
+                            dst_qs_total,
+                            st,
+                        )
+                    })?;
+                    check(unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            (buf.as_mut_ptr() as *mut u8).add(dst_qs_total)
+                                as *mut std::ffi::c_void,
+                            (out_q8.as_ptr() as *const u8).add(src_qs_total)
+                                as *const std::ffi::c_void,
+                            dst_ds_total,
+                            st,
+                        )
+                    })?;
+                    stream.sync()?;
+                }
+            }
+            self.draft_head_q8_soa = Some((buf, dv));
         }
-        self.draft_head_q8_soa = Some((buf, dv));
+
+        self.draft_head_col_map = col_map_dev;
+        self.draft_head_tok_to_col = tok_to_col_dev;
         self.draft_head_init_done = true;
         Ok(())
     }
@@ -3542,7 +4927,9 @@ impl Qwen4Dflash2Runtime {
         )?;
 
         let graph_flags: u8 = (if apply_pen { 1 } else { 0 }) | (if sampled_select { 2 } else { 0 });
-        let gkey = (batch, n_drafts, self.draft_head_q8_soa.is_some(), graph_flags);
+        let has_short_head =
+            self.draft_head_q8_soa.is_some() || self.draft_head_nvfp4.is_some();
+        let gkey = (batch, n_drafts, has_short_head, graph_flags);
         static DISABLE_QDF2_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let disable_graph = *DISABLE_QDF2_GRAPH.get_or_init(|| {
             std::env::var("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH")
@@ -3955,5 +5342,204 @@ mod batch_stats_tests {
             assert_eq!(empty[key]["accepted"], 0);
             assert_eq!(empty[key]["mean_accept_len"], 0.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod drafter_turbo_tests {
+    use super::*;
+
+    fn assert_bijective_and_aligned(m: &DraftColMap, n_vocab: usize, dv: usize) {
+        assert_eq!(m.col_map.len(), dv);
+        assert_eq!(m.tok_to_col.len(), n_vocab);
+        let mut seen = vec![false; n_vocab];
+        for (col, &tok) in m.col_map.iter().enumerate() {
+            assert!(tok >= 0 && (tok as usize) < n_vocab, "tok {tok} out of range");
+            let u = tok as usize;
+            assert!(!seen[u], "duplicate token {u} in col_map");
+            seen[u] = true;
+            assert_eq!(
+                m.tok_to_col[u], col as i32,
+                "inverse tok_to_col[{u}]={} != col {col}",
+                m.tok_to_col[u]
+            );
+        }
+        let mut mapped_count = 0usize;
+        for tok in 0..n_vocab {
+            if seen[tok] {
+                mapped_count += 1;
+                let col = m.tok_to_col[tok];
+                assert!(col >= 0 && (col as usize) < dv);
+                assert_eq!(m.col_map[col as usize], tok as i32);
+            } else {
+                assert_eq!(
+                    m.tok_to_col[tok], -1,
+                    "unmapped token {tok} must have tok_to_col=-1 (no penalty aliasing!)"
+                );
+            }
+        }
+        assert_eq!(mapped_count, dv);
+    }
+
+    #[test]
+    fn env_flag_parsers_and_vocab_defaults() {
+        assert!(parse_bool_default_on(None));
+        assert!(parse_bool_default_on(Some("1")));
+        assert!(parse_bool_default_on(Some("true")));
+        assert!(!parse_bool_default_on(Some("0")));
+        assert!(!parse_bool_default_on(Some("false")));
+        assert!(!parse_bool_default_on(Some("FALSE")));
+        assert!(!parse_bool_default_on(Some("")));
+
+        assert!(!parse_bool_default_off(None));
+        assert!(!parse_bool_default_off(Some("0")));
+        assert!(!parse_bool_default_off(Some("false")));
+        assert!(parse_bool_default_off(Some("1")));
+        assert!(parse_bool_default_off(Some("true")));
+        assert!(parse_bool_default_off(Some("TRUE")));
+
+        assert_eq!(resolve_draft_vocab(None, false), 32_768);
+        assert_eq!(resolve_draft_vocab(None, true), 65_536);
+        assert_eq!(resolve_draft_vocab(Some("32768"), true), 32_768);
+        assert_eq!(resolve_draft_vocab(Some("65536"), false), 65_536);
+        assert_eq!(resolve_draft_vocab(Some("98304"), true), 98_304);
+    }
+
+    #[test]
+    fn vocab_rank_file_parsers() {
+        assert_eq!(parse_vocab_rank_file("").unwrap(), Vec::<u32>::new());
+        assert_eq!(parse_vocab_rank_file("[10, 42, 7]").unwrap(), vec![10, 42, 7]);
+        assert_eq!(
+            parse_vocab_rank_file(r#"{"token_ids": [3, 1, 4]}"#).unwrap(),
+            vec![3, 1, 4]
+        );
+        assert_eq!(
+            parse_vocab_rank_file(r#"{"ids": [9, 8]}"#).unwrap(),
+            vec![9, 8]
+        );
+        let tsv = "# top tokens\n\n100\t50000\n200, 40000\n300 30000\n400\n";
+        assert_eq!(parse_vocab_rank_file(tsv).unwrap(), vec![100, 200, 300, 400]);
+        assert!(parse_vocab_rank_file("not_a_number").is_err());
+    }
+
+    #[test]
+    fn col_map_always_includes_qwen4_specials_across_sizes() {
+        const N_VOCAB: usize = 248_320;
+        // Key Qwen4 control/special token IDs in 248_044..248_108:
+        // <|endoftext|>=248044, <|im_start|>=248045, <|im_end|>=248046,
+        // <think>=248068, </think>=248069, <tool_call>=248070, </tool_call>=248071
+        let required_specials = [248_044i32, 248_045, 248_046, 248_068, 248_069, 248_070, 248_071];
+        for &dv in &[32_768usize, 65_536, 98_304] {
+            let m = build_draft_col_map(N_VOCAB, dv, true, None, None, &[]).unwrap();
+            assert_bijective_and_aligned(&m, N_VOCAB, dv);
+            assert!(m.is_legacy_contiguous_specials());
+            assert_eq!(m.special_count, QDF2_SPECIAL_COUNT);
+            for &sid in &required_specials {
+                let col = m.tok_to_col[sid as usize];
+                assert!(col >= (dv - QDF2_SPECIAL_COUNT) as i32, "special {sid} missing from dv={dv}");
+                assert_eq!(m.col_map[col as usize], sid);
+            }
+            // Mid-vocab token at index (dv - 64) must NOT alias onto special column!
+            assert_eq!(m.tok_to_col[dv - QDF2_SPECIAL_COUNT], -1);
+        }
+    }
+
+    #[test]
+    fn col_map_frequency_ranked_bijective_with_specials_and_dedup() {
+        const N_VOCAB: usize = 248_320;
+        const DV: usize = 32_768;
+        // Rank file intentionally omits specials, contains duplicates, out-of-range IDs,
+        // and high-ID frequent tokens (> 100_000).
+        let mut ranked: Vec<u32> = vec![
+            150_000, 150_000, // duplicate
+            999_999,          // out of range
+            248_068,          // special (must stay in special suffix without duplication!)
+            120_005, 80_001, 42, 7,
+        ];
+        for id in 50_000u32..60_000u32 {
+            ranked.push(id);
+        }
+        let m = build_draft_col_map(N_VOCAB, DV, true, Some(&ranked), None, &[]).unwrap();
+        assert_bijective_and_aligned(&m, N_VOCAB, DV);
+        assert!(!m.is_legacy_contiguous_specials());
+        // Top ranked non-special tokens land at the front of col_map
+        assert_eq!(m.col_map[0], 150_000);
+        assert_eq!(m.col_map[1], 120_005);
+        assert_eq!(m.col_map[2], 80_001);
+        assert_eq!(m.col_map[3], 42);
+        assert_eq!(m.col_map[4], 7);
+        // Backfill fills remaining body slots with lowest unused IDs (0, 1, 2, ...)
+        assert!(m.tok_to_col[0] >= 0);
+        // All 64 Qwen4 specials are still present and aligned
+        for s in QDF2_SPECIAL_START..(QDF2_SPECIAL_START + QDF2_SPECIAL_COUNT) {
+            let c = m.tok_to_col[s];
+            assert!(c >= (DV - QDF2_SPECIAL_COUNT) as i32);
+            assert_eq!(m.col_map[c as usize], s as i32);
+        }
+    }
+
+    #[test]
+    fn col_map_ascii_code_priority_promotes_ascii_over_non_ascii() {
+        const N_VOCAB: usize = 248_320;
+        const DV: usize = 65_536;
+        // Build synthetic vocab pieces:
+        // - 0..32_768: core low-ID BPE prefix (mix of ASCII & non-ASCII)
+        // - 32_768..120_000: even IDs are CJK/UTF-8 bytes, odd IDs are ASCII code/punct tokens
+        // - 120_000..248_320: non-ASCII
+        let mut pieces: Vec<Vec<u8>> = Vec::with_capacity(N_VOCAB);
+        for id in 0..N_VOCAB {
+            if id < 32_768 {
+                pieces.push(if id % 3 == 0 {
+                    b"fn ".to_vec()
+                } else {
+                    vec![0xE4, 0xB8, 0xAD] // UTF-8 CJK
+                });
+            } else if id < 120_000 {
+                if id % 2 == 1 {
+                    pieces.push(b"pub fn\n\t{};".to_vec());
+                } else {
+                    pieces.push(vec![0xE6, 0x97, 0xA5]); // non-ASCII
+                }
+            } else {
+                pieces.push(vec![0xF0, 0x9F, 0x9A, 0x80]); // emoji
+            }
+        }
+        let m = build_draft_col_map(N_VOCAB, DV, true, None, Some(&pieces), &[]).unwrap();
+        assert_bijective_and_aligned(&m, N_VOCAB, DV);
+        // Core low-ID BPE prefix 0..32_736 (base_slots / 2) is 100% preserved
+        for id in 0..32_736 {
+            assert_eq!(m.tok_to_col[id], id as i32);
+        }
+        // High-ID ASCII code token 95_001 (odd, well past naive 65K cutoff!) is promoted into 64K!
+        assert!(m.tok_to_col[95_001] >= 0, "ASCII code token 95_001 should be promoted");
+        // High-ID non-ASCII token 95_000 (even) is excluded in favor of ASCII code tokens!
+        assert_eq!(m.tok_to_col[95_000], -1, "non-ASCII token 95_000 should be excluded");
+        // All Qwen4 special tokens remain present!
+        assert!(m.tok_to_col[248_046] >= 0);
+        assert!(m.tok_to_col[248_068] >= 0);
+        assert!(m.tok_to_col[248_069] >= 0);
+        assert!(m.tok_to_col[248_070] >= 0);
+    }
+
+    #[test]
+    fn nvfp4_dflash2_footprint_matches_budget() {
+        // 5-layer weights (wq/wk/wv/wo/gate/up/down) + fc:
+        let layer_elems = (2048 * 2048) // wq
+            + (256 * 2048)              // wk
+            + (256 * 2048)              // wv
+            + (2048 * 2048)             // wo
+            + (6144 * 2048)             // gate
+            + (6144 * 2048)             // up
+            + (2048 * 6144);            // down
+        let fc_elems = 2048 * 10_240;
+        let total_elems = 5 * layer_elems + fc_elems;
+        let q8_mib = (total_elems / 32 * 34) as f64 / (1024.0 * 1024.0);
+        let nvfp4_mib = (total_elems / 64 * 36) as f64 / (1024.0 * 1024.0);
+        assert!((q8_mib - 262.0).abs() < 2.0, "q8_mib={q8_mib}");
+        assert!((nvfp4_mib - 139.0).abs() < 2.0, "nvfp4_mib={nvfp4_mib}");
+
+        // 64K NVFP4 draft head: 65536 * 2048 / 64 * 36 = 72.0 MiB!
+        let head_64k_nvfp4_mib = (65_536usize * (2048 / 64) * 36) as f64 / (1024.0 * 1024.0);
+        assert!((head_64k_nvfp4_mib - 72.0).abs() < 0.01, "head_64k_nvfp4_mib={head_64k_nvfp4_mib}");
     }
 }

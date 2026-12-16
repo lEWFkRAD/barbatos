@@ -2491,6 +2491,104 @@ int32_t barbatos_qdf2_apply_penalties_mapped_f32(
     void* stream
 );
 
+// FP16 Tensor Core m16n8k16 GQA-8 DFlash2 block attention (1 CTA per (kv_head, b, split_k),
+// 4x fewer KV ring reads than scalar) with configurable active output rows per block (1..=8).
+int32_t barbatos_qdf2_block_attn_q8_tc_batch(
+    const float* q_rot,
+    const uint64_t* k_rings_dev,
+    const uint64_t* v_rings_dev,
+    const int32_t* meta_dev,
+    int32_t batch,
+    int32_t cap,
+    int32_t window,
+    int32_t out_rows_per_blk,
+    void* out_q8,
+    void* stream
+);
+
+int32_t barbatos_qdf2_block_attn_q8_tc(
+    const float* q_rot,
+    const uint16_t* k_ring,
+    const uint16_t* v_ring,
+    const int32_t* meta_dev,
+    int32_t cap,
+    int32_t window,
+    int32_t out_rows_per_blk,
+    void* out_q8,
+    void* stream
+);
+
+int32_t barbatos_qdf2_block_attn_q8_batch_rows(
+    const float* q_rot,
+    const uint64_t* k_rings_dev,
+    const uint64_t* v_rings_dev,
+    const int32_t* meta_dev,
+    int32_t batch,
+    int32_t cap,
+    int32_t window,
+    int32_t out_rows_per_blk,
+    void* out_q8,
+    void* stream
+);
+
+int32_t barbatos_qdf2_conv2_pre_q8_strided(
+    const float* z,
+    const float* dyn,
+    const float* base,
+    int32_t batch,
+    int32_t rows_per_blk,
+    void* act_q8_out,
+    void* stream
+);
+
+int32_t barbatos_qdf2_conv2_post_add_norm_q8_strided(
+    const float* z,
+    const float* dyn,
+    const float* base,
+    float* x,
+    const float* norm_w,
+    float eps,
+    int32_t batch,
+    int32_t rows_per_blk,
+    int32_t dyn_stride_per_blk,
+    float* xn_out,
+    void* act_q8_out,
+    void* stream
+);
+
+// General O(1) inverse-mapped logit penalties for arbitrary frequency-ranked draft col_maps.
+int32_t barbatos_qdf2_apply_penalties_invmap_f32(
+    float* logits,
+    int32_t rows,
+    int32_t n_cols,
+    int32_t n_vocab,
+    const int32_t* tok_to_col_dev,
+    const void* descs_dev,
+    const int32_t* token_ids_dev,
+    const uint16_t* token_counts_dev,
+    void* stream
+);
+
+int32_t barbatos_qdf2_gather_q8_soa_rows(
+    const void* src_q8_soa,
+    int32_t src_rows,
+    const int32_t* col_map_dev,
+    int32_t dst_rows,
+    int32_t dim,
+    void* dst_q8_soa,
+    void* stream
+);
+
+int32_t barbatos_qdf2_gather_nvfp4_rows(
+    const void* src_nvfp4,
+    int32_t src_rows,
+    const int32_t* col_map_dev,
+    int32_t dst_rows,
+    int32_t row_bytes,
+    void* dst_nvfp4,
+    void* stream
+);
+
 
 // ---- Qwen3-VL Vision Tower (qwen4_vision.cu) ----
 // F32 activations, BF16 weights as stored in the pack's vision/mmproj section.
