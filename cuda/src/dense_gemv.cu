@@ -1,5 +1,6 @@
 #include "barbatos_cuda.h"
 #include "barbatos_pdl.cuh"
+#include "qwen4_common.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -10,28 +11,14 @@
 
 namespace {
 
+using namespace barbatos_cuda;
+
 static inline bool q8_lowbatch_opt_enabled() {
     static const bool enabled = []() {
         const char* v = std::getenv("BARBATOS_QWEN4_Q8_LOWBATCH_OPT");
         return !(v && v[0] == '0' && v[1] == '\0');
     }();
     return enabled;
-}
-
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, m);
-    }
-    return v;
-}
-
-__device__ __forceinline__ float warp_max(float v) {
-#pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
-    }
-    return v;
 }
 
 // 16-byte-aligned 32-element Q8_1 quantized activation block (48 bytes: 8x int32_t qs at offset 0 for int4 loads + float d)
@@ -362,52 +349,6 @@ __global__ void __launch_bounds__(64) q8_0_soa_gemm_preq_tile4_kernel(
     }
 }
 
-__global__ void __launch_bounds__(128) q8_0_soa_gemm_q6_preq_tile4_kernel(
-    const uint8_t* __restrict__ w0, float* __restrict__ out0, int32_t d0,
-    const uint8_t* __restrict__ w1, float* __restrict__ out1, int32_t d1,
-    const uint8_t* __restrict__ w2, float* __restrict__ out2, int32_t d2,
-    const uint8_t* __restrict__ w3, float* __restrict__ out3, int32_t d3,
-    const uint8_t* __restrict__ w4, float* __restrict__ out4, int32_t d4,
-    const uint8_t* __restrict__ w5, float* __restrict__ out5, int32_t d5,
-    const SmemQ8_1* __restrict__ x_q8_1,
-    int32_t rows,
-    int32_t in_dim
-) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int r0 = blockIdx.y * 4;
-    const int g_o = blockIdx.x * 4 + warp;
-    const int total = d0 + d1 + d2 + d3 + d4 + d5;
-    if (g_o >= total || r0 >= rows) return;
-
-    const uint8_t* w_base;
-    float* dst_base;
-    int32_t local_o, d_cur;
-    if (g_o < d0) { w_base = w0; dst_base = out0; local_o = g_o; d_cur = d0; }
-    else if (g_o < d0 + d1) { w_base = w1; dst_base = out1; local_o = g_o - d0; d_cur = d1; }
-    else if (g_o < d0 + d1 + d2) { w_base = w2; dst_base = out2; local_o = g_o - d0 - d1; d_cur = d2; }
-    else if (g_o < d0 + d1 + d2 + d3) { w_base = w3; dst_base = out3; local_o = g_o - d0 - d1 - d2; d_cur = d3; }
-    else if (g_o < d0 + d1 + d2 + d3 + d4) { w_base = w4; dst_base = out4; local_o = g_o - d0 - d1 - d2 - d3; d_cur = d4; }
-    else { w_base = w5; dst_base = out5; local_o = g_o - d0 - d1 - d2 - d3 - d4; d_cur = d5; }
-
-    const int n_blocks = in_dim >> 5;
-    const int8_t* qs_base = reinterpret_cast<const int8_t*>(w_base);
-    const uint16_t* ds_base = reinterpret_cast<const uint16_t*>(w_base + (size_t)d_cur * in_dim);
-    float acc[4];
-    warp_dot_q8_0_soa_tile4(
-        qs_base + (size_t)local_o * in_dim,
-        ds_base + (size_t)local_o * n_blocks,
-        x_q8_1, r0, rows, n_blocks, lane, acc
-    );
-    barbatos_pdl_launch_dependents();
-    if (lane == 0) {
-        const int r_cnt = min(4, rows - r0);
-        for (int ri = 0; ri < r_cnt; ++ri) {
-            dst_base[(size_t)(r0 + ri) * d_cur + local_o] = acc[ri];
-        }
-    }
-}
-
 // 8-Row Weight-Reuse Tiled SoA Q8_0 GEMM for 8-row Speculative Verify & DFlash2 Block-8 Draft!
 // Reads each 128-bit weight int4 ONCE and reuses it across up to 8 rows in registers -> 8x LESS HBM TRAFFIC!
 __device__ __forceinline__ void warp_dot_q8_0_soa_tile8(
@@ -491,7 +432,10 @@ __global__ void __launch_bounds__(64) q8_0_soa_gemm_preq_tile8_kernel(
     }
 }
 
-__global__ void __launch_bounds__(128) q8_0_soa_gemm_q6_preq_tile8_kernel(
+// Unified Q6 preq GEMM kernel: ROWS_PER_BLOCK=1 reproduces the former plain
+// q8_0_soa_gemm_q6_preq_kernel (1 row/block), 4 and 8 the former tile4/tile8 twins.
+template <int ROWS_PER_BLOCK>
+__global__ void __launch_bounds__(128) q8_0_soa_gemm_q6_preq_kernel(
     const uint8_t* __restrict__ w0, float* __restrict__ out0, int32_t d0,
     const uint8_t* __restrict__ w1, float* __restrict__ out1, int32_t d1,
     const uint8_t* __restrict__ w2, float* __restrict__ out2, int32_t d2,
@@ -504,7 +448,7 @@ __global__ void __launch_bounds__(128) q8_0_soa_gemm_q6_preq_tile8_kernel(
 ) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int r0 = blockIdx.y * 8;
+    const int r0 = blockIdx.y * ROWS_PER_BLOCK;
     const int g_o = blockIdx.x * 4 + warp;
     const int total = d0 + d1 + d2 + d3 + d4 + d5;
     if (g_o >= total || r0 >= rows) return;
@@ -522,17 +466,43 @@ __global__ void __launch_bounds__(128) q8_0_soa_gemm_q6_preq_tile8_kernel(
     const int n_blocks = in_dim >> 5;
     const int8_t* qs_base = reinterpret_cast<const int8_t*>(w_base);
     const uint16_t* ds_base = reinterpret_cast<const uint16_t*>(w_base + (size_t)d_cur * in_dim);
-    float acc[8];
-    warp_dot_q8_0_soa_tile8(
-        qs_base + (size_t)local_o * in_dim,
-        ds_base + (size_t)local_o * n_blocks,
-        x_q8_1, r0, rows, n_blocks, lane, acc
-    );
-    barbatos_pdl_launch_dependents();
-    if (lane == 0) {
-        const int r_cnt = min(8, rows - r0);
-        for (int ri = 0; ri < r_cnt; ++ri) {
-            dst_base[(size_t)(r0 + ri) * d_cur + local_o] = acc[ri];
+    if constexpr (ROWS_PER_BLOCK == 1) {
+        const float acc = warp_dot_q8_0_soa(
+            qs_base + (size_t)local_o * in_dim,
+            ds_base + (size_t)local_o * n_blocks,
+            x_q8_1 + (size_t)r0 * n_blocks,
+            n_blocks, lane);
+        barbatos_pdl_launch_dependents();
+        if (lane == 0) {
+            dst_base[(size_t)r0 * d_cur + local_o] = acc;
+        }
+    } else if constexpr (ROWS_PER_BLOCK == 4) {
+        float acc[4];
+        warp_dot_q8_0_soa_tile4(
+            qs_base + (size_t)local_o * in_dim,
+            ds_base + (size_t)local_o * n_blocks,
+            x_q8_1, r0, rows, n_blocks, lane, acc
+        );
+        barbatos_pdl_launch_dependents();
+        if (lane == 0) {
+            const int r_cnt = min(4, rows - r0);
+            for (int ri = 0; ri < r_cnt; ++ri) {
+                dst_base[(size_t)(r0 + ri) * d_cur + local_o] = acc[ri];
+            }
+        }
+    } else {
+        float acc[8];
+        warp_dot_q8_0_soa_tile8(
+            qs_base + (size_t)local_o * in_dim,
+            ds_base + (size_t)local_o * n_blocks,
+            x_q8_1, r0, rows, n_blocks, lane, acc
+        );
+        barbatos_pdl_launch_dependents();
+        if (lane == 0) {
+            const int r_cnt = min(8, rows - r0);
+            for (int ri = 0; ri < r_cnt; ++ri) {
+                dst_base[(size_t)(r0 + ri) * d_cur + local_o] = acc[ri];
+            }
         }
     }
 }
@@ -1736,57 +1706,6 @@ __global__ void __launch_bounds__(64) q8_0_soa_gemm_preq_kernel(
     }
 }
 
-// Fused up-to-6-way 128-bit int4 SoA Q8_0 projection (e.g. Q+Rel+Gate+Sink+K+V = 8,600 rows in ONE Blackwell launch!)
-__global__ void __launch_bounds__(128) q8_0_soa_gemm_q6_preq_kernel(
-    const uint8_t* __restrict__ w0, float* __restrict__ out0, int32_t d0,
-    const uint8_t* __restrict__ w1, float* __restrict__ out1, int32_t d1,
-    const uint8_t* __restrict__ w2, float* __restrict__ out2, int32_t d2,
-    const uint8_t* __restrict__ w3, float* __restrict__ out3, int32_t d3,
-    const uint8_t* __restrict__ w4, float* __restrict__ out4, int32_t d4,
-    const uint8_t* __restrict__ w5, float* __restrict__ out5, int32_t d5,
-    const SmemQ8_1* __restrict__ x_q8_1,
-    int32_t in_dim
-) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int r = blockIdx.y;
-    const int g_o = blockIdx.x * 4 + warp;
-    const int total = d0 + d1 + d2 + d3 + d4 + d5;
-    if (g_o >= total) return;
-
-    const uint8_t* w_base;
-    float* dst_base;
-    int32_t local_o, d_cur;
-    if (g_o < d0) {
-        w_base = w0; dst_base = out0; local_o = g_o; d_cur = d0;
-    } else if (g_o < d0 + d1) {
-        w_base = w1; dst_base = out1; local_o = g_o - d0; d_cur = d1;
-    } else if (g_o < d0 + d1 + d2) {
-        w_base = w2; dst_base = out2; local_o = g_o - d0 - d1; d_cur = d2;
-    } else if (g_o < d0 + d1 + d2 + d3) {
-        w_base = w3; dst_base = out3; local_o = g_o - d0 - d1 - d2; d_cur = d3;
-    } else if (g_o < d0 + d1 + d2 + d3 + d4) {
-        w_base = w4; dst_base = out4; local_o = g_o - d0 - d1 - d2 - d3; d_cur = d4;
-    } else {
-        w_base = w5; dst_base = out5; local_o = g_o - d0 - d1 - d2 - d3 - d4; d_cur = d5;
-    }
-
-    const int n_blocks = in_dim >> 5;
-    const int8_t* qs_base = reinterpret_cast<const int8_t*>(w_base);
-    const uint16_t* ds_base = reinterpret_cast<const uint16_t*>(w_base + (size_t)d_cur * in_dim);
-    const float acc = warp_dot_q8_0_soa(
-        qs_base + (size_t)local_o * in_dim,
-        ds_base + (size_t)local_o * n_blocks,
-        x_q8_1 + (size_t)r * n_blocks,
-        n_blocks,
-        lane
-    );
-    barbatos_pdl_launch_dependents();
-    if (lane == 0) {
-        dst_base[(size_t)r * d_cur + local_o] = acc;
-    }
-}
-
 // Vectorized SM 12.0 BF16 GEMV/GEMM (L1/L2 cached x_row, zero SMEM/barrier overhead, uint4 = 8 BF16 coalesced loads!)
 template <int WARPS_PER_BLOCK>
 __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_vec_kernel(
@@ -1903,8 +1822,9 @@ __global__ void __launch_bounds__(128) bf16_gemm_vec_splitk_kernel(
     }
 }
 
-// Specialized K-Row Weight-Reuse Tiled SM 12.0 BF16 GEMM (128-bit uint4 weight loads, zero branch/register waste for K=2,4,6,8!)
-template <int WARPS_PER_BLOCK, int K_ROWS>
+// Specialized K-Row Weight-Reuse Tiled SM 12.0 BF16 GEMM (128-bit uint4 weight loads, zero branch/register waste for K=2,4,6,8!).
+// Unified twin of the former bf16_gemm_tile8_kernel: <WARPS_PER_BLOCK, 8, false> reproduces it exactly.
+template <int WARPS_PER_BLOCK, int K_ROWS, bool LDG_WEIGHTS = true>
 __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_tilek_kernel(
     const uint16_t* __restrict__ w_bf16,
     const float* __restrict__ x,
@@ -1930,7 +1850,12 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_tilek_kernel(
 
     const float* x_coh = nullptr;
     for (int i = lane; i < n8; i += 32) {
-        const uint4 u = __ldg(&wv[i]);
+        uint4 u;
+        if constexpr (LDG_WEIGHTS) {
+            u = __ldg(&wv[i]);
+        } else {
+            u = wv[i];
+        }
         __nv_bfloat162 b0, b1, b2, b3;
         *reinterpret_cast<uint32_t*>(&b0) = u.x;
         *reinterpret_cast<uint32_t*>(&b1) = u.y;
@@ -1974,80 +1899,6 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_tilek_kernel(
 #pragma unroll
         for (int ri = 0; ri < K_ROWS; ++ri) {
             if (ri < r_cnt) out[(size_t)(r0 + ri) * out_dim + o] = acc[ri];
-        }
-    }
-}
-
-// 8-Row Weight-Reuse Tiled SM 12.0 BF16 GEMM (reads each 128-bit weight uint4 ONCE across up to 8 rows -> 7.5x faster LM Head!)
-template <int WARPS_PER_BLOCK>
-__global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemm_tile8_kernel(
-    const uint16_t* __restrict__ w_bf16,
-    const float* __restrict__ x,
-    float* __restrict__ out,
-    int32_t rows,
-    int32_t out_dim,
-    int32_t in_dim
-) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int r0 = blockIdx.y * 8;
-    const int o = blockIdx.x * WARPS_PER_BLOCK + warp;
-    if (o >= out_dim || r0 >= rows) return;
-
-    const int r_cnt = min(8, rows - r0);
-    const uint16_t* w_row = w_bf16 + (size_t)o * in_dim;
-    const uint4* wv = reinterpret_cast<const uint4*>(w_row);
-    const int n8 = in_dim >> 3;
-
-    float acc[8];
-#pragma unroll
-    for (int ri = 0; ri < 8; ++ri) acc[ri] = 0.0f;
-
-    const float* x_coh = nullptr;
-    for (int i = lane; i < n8; i += 32) {
-        const uint4 u = wv[i];
-        __nv_bfloat162 b0, b1, b2, b3;
-        *reinterpret_cast<uint32_t*>(&b0) = u.x;
-        *reinterpret_cast<uint32_t*>(&b1) = u.y;
-        *reinterpret_cast<uint32_t*>(&b2) = u.z;
-        *reinterpret_cast<uint32_t*>(&b3) = u.w;
-        const float2 f0 = __bfloat1622float2(b0);
-        const float2 f1 = __bfloat1622float2(b1);
-        const float2 f2 = __bfloat1622float2(b2);
-        const float2 f3 = __bfloat1622float2(b3);
-        if (i == lane) {
-            barbatos_pdl_wait();
-            x_coh = barbatos_pdl_coherent(x);
-        }
-#pragma unroll
-        for (int ri = 0; ri < 8; ++ri) {
-            if (ri < r_cnt) {
-                const float4* xv = reinterpret_cast<const float4*>(x_coh + (size_t)(r0 + ri) * in_dim);
-                const float4 x0 = xv[i * 2];
-                const float4 x1 = xv[i * 2 + 1];
-                float a = acc[ri];
-                a = fmaf(f0.x, x0.x, a);
-                a = fmaf(f0.y, x0.y, a);
-                a = fmaf(f1.x, x0.z, a);
-                a = fmaf(f1.y, x0.w, a);
-                a = fmaf(f2.x, x1.x, a);
-                a = fmaf(f2.y, x1.y, a);
-                a = fmaf(f3.x, x1.z, a);
-                a = fmaf(f3.y, x1.w, a);
-                acc[ri] = a;
-            }
-        }
-    }
-    if (lane >= n8) barbatos_pdl_wait();
-
-#pragma unroll
-    for (int ri = 0; ri < 8; ++ri) {
-        if (ri < r_cnt) acc[ri] = warp_sum(acc[ri]);
-    }
-    barbatos_pdl_launch_dependents();
-    if (lane == 0) {
-        for (int ri = 0; ri < r_cnt; ++ri) {
-            out[(size_t)(r0 + ri) * out_dim + o] = acc[ri];
         }
     }
 }
@@ -2285,6 +2136,8 @@ __device__ __forceinline__ uint32_t u32_from_bf162_dg(__nv_bfloat162 v) {
     return *reinterpret_cast<const uint32_t*>(&v);
 }
 
+// Unified twin of the former bf16_gemm_tile64x32_mma_kernel: <32> reproduces it exactly.
+template <int ROWS_PER_BLOCK>  // 64 (tile64) or 32 (tile64x32)
 __global__ void __launch_bounds__(128) bf16_gemm_tile64_mma_kernel(
     const uint16_t* __restrict__ w_bf16,
     const float* __restrict__ x_f32,
@@ -2293,11 +2146,12 @@ __global__ void __launch_bounds__(128) bf16_gemm_tile64_mma_kernel(
     int32_t out_dim,
     int32_t in_dim
 ) {
+    constexpr int NT = ROWS_PER_BLOCK / 16;  // 4 (tile64) or 2 (tile64x32)
     __shared__ __align__(16) uint32_t s_w[2][64][16]; // 8,192 B (2-stage cp.async.cg.L2::256B, XOR-swizzled)
-    __shared__ uint32_t s_x[2][64][17];               // 8,704 B (total 16.9 KiB -> 4 CTAs/SM!)
+    __shared__ uint32_t s_x[2][ROWS_PER_BLOCK][17];   // 8,704 B / 4,352 B (total 16.9 / 12.5 KiB -> 4 / 5+ CTAs/SM!)
 
     const int m0 = blockIdx.x * 64;
-    const int r0 = blockIdx.y * 64;
+    const int r0 = blockIdx.y * ROWS_PER_BLOCK;
     if (m0 >= out_dim || r0 >= rows) return;
 
     const int tid = threadIdx.x;
@@ -2306,17 +2160,17 @@ __global__ void __launch_bounds__(128) bf16_gemm_tile64_mma_kernel(
     const int grp = lane >> 2;
     const int t4 = lane & 3;
     const int wm_base = (warp >> 1) * 32;
-    const int wn_base = (warp & 1) * 32;
+    const int wn_base = (warp & 1) * (ROWS_PER_BLOCK / 2);
 
     const int ld_row = tid >> 2;      // 0..31
     const int ld_k8 = (tid & 3) << 3; // 0, 8, 16, 24
     const int ld_u4 = (tid & 3) << 2; // 0, 4, 8, 12
 
-    float acc[2][4][4];
+    float acc[2][NT][4];
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+        for (int nt = 0; nt < NT; ++nt) {
             acc[mt][nt][0] = 0.0f; acc[mt][nt][1] = 0.0f;
             acc[mt][nt][2] = 0.0f; acc[mt][nt][3] = 0.0f;
         }
@@ -2409,142 +2263,6 @@ __global__ void __launch_bounds__(128) bf16_gemm_tile64_mma_kernel(
         const bool v1 = (om1 < out_dim);
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
-            const int or0 = r0 + wn_base + nt * 8 + t4 * 2;
-            const int or1 = or0 + 1;
-            if (v0 && or0 < rows) out[(size_t)or0 * out_dim + om0] = acc[mt][nt][0];
-            if (v0 && or1 < rows) out[(size_t)or1 * out_dim + om0] = acc[mt][nt][1];
-            if (v1 && or0 < rows) out[(size_t)or0 * out_dim + om1] = acc[mt][nt][2];
-            if (v1 && or1 < rows) out[(size_t)or1 * out_dim + om1] = acc[mt][nt][3];
-        }
-    }
-}
-
-// 64x32 BF16 Tensor Core GEMM with 2-stage cp.async.cg.L2::256B weight prefetch:
-// Ideal for 248K LM-head at B=9..32 (BatchSpec / batched verify: 2x less padded MMA compute vs tile64!).
-__global__ void __launch_bounds__(128) bf16_gemm_tile64x32_mma_kernel(
-    const uint16_t* __restrict__ w_bf16,
-    const float* __restrict__ x_f32,
-    float* __restrict__ out,
-    int32_t rows,
-    int32_t out_dim,
-    int32_t in_dim
-) {
-    __shared__ __align__(16) uint32_t s_w[2][64][16]; // 8,192 B
-    __shared__ uint32_t s_x[2][32][17];               // 4,352 B (total 12.5 KiB -> 5+ CTAs/SM!)
-
-    const int m0 = blockIdx.x * 64;
-    const int r0 = blockIdx.y * 32;
-    if (m0 >= out_dim || r0 >= rows) return;
-
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int grp = lane >> 2;
-    const int t4 = lane & 3;
-    const int wm_base = (warp >> 1) * 32; // 0 or 32
-    const int wn_base = (warp & 1) * 16;  // 0 or 16
-
-    const int ld_row = tid >> 2;      // 0..31
-    const int ld_k8 = (tid & 3) << 3; // 0, 8, 16, 24
-    const int ld_u4 = (tid & 3) << 2; // 0, 4, 8, 12
-
-    float acc[2][2][4];
-#pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
-#pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
-            acc[mt][nt][0] = 0.0f; acc[mt][nt][1] = 0.0f;
-            acc[mt][nt][2] = 0.0f; acc[mt][nt][3] = 0.0f;
-        }
-    }
-
-    barbatos_pdl_wait();
-    const float* x_coh = barbatos_pdl_coherent(x_f32);
-    auto stage_load = [&](int stg, int k0) {
-        const bool k_valid = (k0 + ld_k8) < in_dim;
-#pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            const int idx = p * 32 + ld_row;
-            const int gm = m0 + idx;
-            const int swz_u4 = ld_u4 ^ ((idx & 3) << 2);
-            if (gm < out_dim && k_valid) {
-                dg_cp_async_cg_16(&s_w[stg][idx][swz_u4], w_bf16 + (size_t)gm * in_dim + k0 + ld_k8);
-            } else {
-                *reinterpret_cast<uint4*>(&s_w[stg][idx][swz_u4]) = make_uint4(0u, 0u, 0u, 0u);
-            }
-        }
-        const int gr = r0 + ld_row;
-        if (gr < rows && k_valid) {
-            const float* xp = x_coh + (size_t)gr * in_dim + k0 + ld_k8;
-            const float4 x0 = *reinterpret_cast<const float4*>(xp);
-            const float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
-            s_x[stg][ld_row][ld_u4 + 0] = u32_from_bf162_dg(__floats2bfloat162_rn(x0.x, x0.y));
-            s_x[stg][ld_row][ld_u4 + 1] = u32_from_bf162_dg(__floats2bfloat162_rn(x0.z, x0.w));
-            s_x[stg][ld_row][ld_u4 + 2] = u32_from_bf162_dg(__floats2bfloat162_rn(x1.x, x1.y));
-            s_x[stg][ld_row][ld_u4 + 3] = u32_from_bf162_dg(__floats2bfloat162_rn(x1.z, x1.w));
-        } else {
-            s_x[stg][ld_row][ld_u4 + 0] = 0u; s_x[stg][ld_row][ld_u4 + 1] = 0u;
-            s_x[stg][ld_row][ld_u4 + 2] = 0u; s_x[stg][ld_row][ld_u4 + 3] = 0u;
-        }
-        dg_cp_async_commit();
-    };
-
-    stage_load(0, 0);
-    dg_cp_async_wait_0();
-    __syncthreads();
-
-    const int sw = (grp & 3) << 2;
-    for (int k0 = 0; k0 < in_dim; k0 += 32) {
-        const int cur = (k0 >> 5) & 1;
-        const int nxt = cur ^ 1;
-        if (k0 + 32 < in_dim) {
-            stage_load(nxt, k0 + 32);
-        }
-
-#pragma unroll
-        for (int ks = 0; ks < 16; ks += 8) {
-            const int c0 = (ks ^ sw) + t4;
-            const int c1 = ((ks + 4) ^ sw) + t4;
-            uint32_t a0[2], a1[2], a2[2], a3[2];
-#pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
-                const int mr = wm_base + mt * 16;
-                a0[mt] = s_w[cur][mr + grp    ][c0];
-                a1[mt] = s_w[cur][mr + grp + 8][c0];
-                a2[mt] = s_w[cur][mr + grp    ][c1];
-                a3[mt] = s_w[cur][mr + grp + 8][c1];
-            }
-#pragma unroll
-            for (int nt = 0; nt < 2; ++nt) {
-                const int nr = wn_base + nt * 8;
-                const uint32_t b0 = s_x[cur][nr + grp][ks + t4    ];
-                const uint32_t b1 = s_x[cur][nr + grp][ks + t4 + 4];
-#pragma unroll
-                for (int mt = 0; mt < 2; ++mt) {
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-                        : "+f"(acc[mt][nt][0]), "+f"(acc[mt][nt][1]), "+f"(acc[mt][nt][2]), "+f"(acc[mt][nt][3])
-                        : "r"(a0[mt]), "r"(a1[mt]), "r"(a2[mt]), "r"(a3[mt]), "r"(b0), "r"(b1)
-                    );
-                }
-            }
-        }
-        if (k0 + 32 < in_dim) {
-            dg_cp_async_wait_0();
-            __syncthreads();
-        }
-    }
-
-    barbatos_pdl_launch_dependents();
-#pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
-        const int om0 = m0 + wm_base + mt * 16 + grp;
-        const int om1 = om0 + 8;
-        const bool v0 = (om0 < out_dim);
-        const bool v1 = (om1 < out_dim);
-#pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
             const int or0 = r0 + wn_base + nt * 8 + t4 * 2;
             const int or1 = or0 + 1;
             if (v0 && or0 < rows) out[(size_t)or0 * out_dim + om0] = acc[mt][nt][0];
@@ -3834,7 +3552,7 @@ int32_t barbatos_q8_0_soa_gemm_q6_preq_f32(
     }
     if (rows >= 5) {
         dim3 grid((total + 3) / 4, (rows + 7) / 8);
-        return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_tile8_kernel, grid, dim3(128), 0, stream,
+        return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_kernel<8>, grid, dim3(128), 0, stream,
             (const uint8_t*)w0, out0, d0, (const uint8_t*)w1, out1, d1,
             (const uint8_t*)w2, out2, d2, (const uint8_t*)w3, out3, d3,
             (const uint8_t*)w4, out4, d4, (const uint8_t*)w5, out5, d5,
@@ -3842,18 +3560,18 @@ int32_t barbatos_q8_0_soa_gemm_q6_preq_f32(
     }
     if (rows >= 2) {
         dim3 grid((total + 3) / 4, (rows + 3) / 4);
-        return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_tile4_kernel, grid, dim3(128), 0, stream,
+        return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_kernel<4>, grid, dim3(128), 0, stream,
             (const uint8_t*)w0, out0, d0, (const uint8_t*)w1, out1, d1,
             (const uint8_t*)w2, out2, d2, (const uint8_t*)w3, out3, d3,
             (const uint8_t*)w4, out4, d4, (const uint8_t*)w5, out5, d5,
             (const SmemQ8_1*)x_q8_1, rows, in_dim);
     }
     dim3 grid((total + 3) / 4, rows);
-    return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_kernel, grid, dim3(128), 0, stream,
+    return (int32_t)barbatos_launch_pdl(q8_0_soa_gemm_q6_preq_kernel<1>, grid, dim3(128), 0, stream,
         (const uint8_t*)w0, out0, d0, (const uint8_t*)w1, out1, d1,
         (const uint8_t*)w2, out2, d2, (const uint8_t*)w3, out3, d3,
         (const uint8_t*)w4, out4, d4, (const uint8_t*)w5, out5, d5,
-        (const SmemQ8_1*)x_q8_1, in_dim);
+        (const SmemQ8_1*)x_q8_1, rows, in_dim);
 }
 
 #if defined(__linux__)
@@ -4201,13 +3919,13 @@ int32_t barbatos_bf16_gemm_f32(
         && (((uintptr_t)w_bf16) & 15) == 0 && (((uintptr_t)x_f32) & 15) == 0) {
         if (rows <= 32 && out_dim >= 4096) {
             dim3 grid((out_dim + 63) / 64, 1);
-            return (int32_t)barbatos_launch_pdl(bf16_gemm_tile64x32_mma_kernel, grid, dim3(128), 0, stream,
+            return (int32_t)barbatos_launch_pdl(bf16_gemm_tile64_mma_kernel<32>, grid, dim3(128), 0, stream,
                 w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
         }
         const int32_t tile64_ctas = ((out_dim + 63) / 64) * ((rows + 63) / 64);
         if (tile64_ctas >= 128) {
             dim3 grid((out_dim + 63) / 64, (rows + 63) / 64);
-            return (int32_t)barbatos_launch_pdl(bf16_gemm_tile64_mma_kernel, grid, dim3(128), 0, stream,
+            return (int32_t)barbatos_launch_pdl(bf16_gemm_tile64_mma_kernel<64>, grid, dim3(128), 0, stream,
                 w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
         }
         dim3 grid((out_dim + 31) / 32, (rows + 31) / 32);
@@ -4217,7 +3935,7 @@ int32_t barbatos_bf16_gemm_f32(
     if (rows >= 2 && (in_dim & 7) == 0 && (((uintptr_t)w_bf16) & 15) == 0 && (((uintptr_t)x_f32) & 15) == 0) {
         if (out_dim <= 256) {
             dim3 grid(out_dim, (rows + 7) / 8);
-            return (int32_t)barbatos_launch_pdl(bf16_gemm_tile8_kernel<1>, grid, dim3(32), 0, stream,
+            return (int32_t)barbatos_launch_pdl(bf16_gemm_tilek_kernel<1, 8, false>, grid, dim3(32), 0, stream,
                 w_bf16, x_f32, out_f32, rows, out_dim, in_dim);
         } else if (rows <= 2) {
             dim3 grid((out_dim + 3) / 4, 1);
