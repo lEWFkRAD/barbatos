@@ -766,13 +766,13 @@ fn part_b_nvfp4_dense_edge_cases_and_exact_parity() {
                 dummy.as_mut_ptr() as *mut f32,
                 4,
                 64,
-                8256,
+                16448,
                 dummy.as_mut_ptr(),
                 stream.raw(),
             )
         },
         0,
-        "in_dim > 8192 must fail"
+        "in_dim > 16384 must fail"
     );
 
     // Exact FP32 reference parity (against dequantized NVFP4 weights) across tail shapes & regimes
