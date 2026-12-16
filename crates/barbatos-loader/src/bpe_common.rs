@@ -1,4 +1,4 @@
-//! Shared byte-level BPE primitives for `Qwen4Tokenizer`.
+//! Shared byte-level BPE primitives for `Qwen4Tokenizer` and `DeepSeek41Tokenizer`.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
