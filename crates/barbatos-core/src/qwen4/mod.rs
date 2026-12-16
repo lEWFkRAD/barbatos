@@ -99,39 +99,158 @@ fn spec_lane_cap(wide: bool, extended: bool, spec24: bool) -> usize {
     }
 }
 
+/// Parse an env var as an "enable token": present, non-empty trimmed value not in
+/// `{0, false, off}`. Missing or empty disables. Used by opt-in feature switches.
+pub(crate) fn parse_env_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| {
+            let t = v.trim();
+            !t.is_empty()
+                && t != "0"
+                && !t.eq_ignore_ascii_case("false")
+                && !t.eq_ignore_ascii_case("off")
+        })
+        .unwrap_or(false)
+}
+
+/// Parse an env var as a default-ON boolean (present empty still means ON; `0`/`false`/`off`
+/// disable). Missing uses `default`.
+pub(crate) fn parse_env_bool(name: &str, default: bool) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| {
+            let t = v.trim();
+            !(t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off"))
+        })
+        .unwrap_or(default)
+}
+
+/// Parse an env var equal to literal `"1"`.
+#[inline]
+pub(crate) fn parse_env_eq_one(name: &str) -> bool {
+    std::env::var(name).as_deref() == Ok("1")
+}
+
+/// Parse an env var as present (any value, including `"0"`).
+#[inline]
+pub(crate) fn parse_env_present(name: &str) -> bool {
+    std::env::var(name).is_ok()
+}
+
+/// Parse a trimmed env var as `usize`, returning `default` when missing/invalid.
+pub(crate) fn parse_env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+/// Parse a trimmed env var as `u64`, returning `default` when missing/invalid.
+pub(crate) fn parse_env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+/// Parse a trimmed env var as `u32`, returning `default` when missing/invalid.
+pub(crate) fn parse_env_u32(name: &str, default: u32) -> u32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(default)
+}
+
+/// Parse a trimmed env var as `Option<usize>`.
+pub(crate) fn parse_env_usize_opt(name: &str) -> Option<usize> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+}
+
+/// Process-wide latched Qwen4 runtime flags, parsed once on first access.
+#[derive(Debug, Clone)]
+pub(crate) struct Qwen4Flags {
+    pub(crate) batch_spec_max_b: usize,
+    pub(crate) mixed_spec: bool,
+    pub(crate) graph_piggyback: bool,
+    pub(crate) batch64: bool,
+    pub(crate) slots64: bool,
+    pub(crate) gdn_state_fp16: bool,
+    pub(crate) zero_sync_spec: bool,
+    pub(crate) disable_lookup: bool,
+    pub(crate) conf_trim: bool,
+    pub(crate) batch_prof: bool,
+    pub(crate) disable_spec: bool,
+    pub(crate) disable_batch_spec: bool,
+    pub(crate) isolate_zero_draft: bool,
+    pub(crate) learned_draft: bool,
+    pub(crate) async_overlap: bool,
+    pub(crate) coalesce_spin_us: u64,
+    pub(crate) bg_piggy_stride: u32,
+    pub(crate) int_piggy_stride: u32,
+    pub(crate) batch_drafts_override: Option<usize>,
+    pub(crate) dedup_tir_schemas: bool,
+    pub(crate) default_think_cap: usize,
+}
+
+impl Qwen4Flags {
+    pub(crate) fn get() -> &'static Self {
+        static FLAGS: std::sync::OnceLock<Qwen4Flags> = std::sync::OnceLock::new();
+        FLAGS.get_or_init(Self::parse)
+    }
+
+    fn parse() -> Self {
+        let linux = cfg!(target_os = "linux");
+        let wide = linux && parse_env_eq_one("BARBATOS_QWEN4_WIDE_SPEC_BATCH");
+        let spec16 = parse_env_eq_one("BARBATOS_QWEN4_SPEC16");
+        let spec24 = parse_env_eq_one("BARBATOS_QWEN4_SPEC24");
+        let batch64 = linux && parse_env_eq_one("BARBATOS_QWEN4_BATCH64");
+        Self {
+            batch_spec_max_b: spec_lane_cap(wide, spec16, spec24),
+            mixed_spec: linux && parse_env_eq_one("BARBATOS_QWEN4_MIXED_SPEC"),
+            graph_piggyback: linux && parse_env_bool("BARBATOS_QWEN4_GRAPH_PIGGYBACK", true),
+            batch64,
+            slots64: parse_env_eq_one("BARBATOS_QWEN4_SLOTS64"),
+            gdn_state_fp16: linux && parse_env_eq_one("BARBATOS_QWEN4_GDN_STATE_FP16"),
+            zero_sync_spec: parse_env_bool("BARBATOS_QWEN4_ZERO_SYNC_SPEC", true),
+            disable_lookup: parse_env_present("BARBATOS_QWEN4_DISABLE_LOOKUP"),
+            conf_trim: parse_env_eq_one("BARBATOS_QWEN4_CONF_TRIM"),
+            batch_prof: parse_env_eq_one("BARBATOS_QWEN4_BATCH_PROF"),
+            disable_spec: parse_env_present("BARBATOS_QWEN4_DISABLE_SPEC"),
+            disable_batch_spec: parse_env_present("BARBATOS_QWEN4_DISABLE_BATCH_SPEC"),
+            isolate_zero_draft: parse_env_eq_one("BARBATOS_QWEN4_ISOLATE_ZERO_DRAFT"),
+            learned_draft: parse_env_eq_one("BARBATOS_QWEN4_LEARNED_DRAFT"),
+            async_overlap: parse_env_bool("BARBATOS_QWEN4_ASYNC_OVERLAP", true),
+            coalesce_spin_us: parse_env_u64("BARBATOS_QWEN4_COALESCE_SPIN_US", 80).min(500),
+            bg_piggy_stride: parse_env_u32("BARBATOS_QWEN4_BG_PIGGYBACK_STRIDE", 3).min(32),
+            int_piggy_stride: parse_env_u32("BARBATOS_QWEN4_INT_PIGGYBACK_STRIDE", 1).min(16),
+            batch_drafts_override: parse_env_usize_opt("BARBATOS_QWEN4_BATCH_DRAFTS")
+                .map(|d| d.min(QWEN4_BATCH_SPEC_MAX_K - 1)),
+            dedup_tir_schemas: parse_env_bool("BARBATOS_QWEN4_DEDUP_TIR_SCHEMAS", true),
+            default_think_cap: parse_env_usize("BARBATOS_QWEN4_DEFAULT_THINK_CAP", 0),
+        }
+    }
+}
+
 /// Latch flags together before allocating scratch. A numeric cap alone must never open
 /// an unallocated shape, nor can SPEC16/SPEC24 enable lower opt-in tiers.
 pub fn qwen4_batch_spec_max_b() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| spec_lane_cap(
-        cfg!(target_os = "linux")
-            && std::env::var("BARBATOS_QWEN4_WIDE_SPEC_BATCH").as_deref() == Ok("1"),
-        std::env::var("BARBATOS_QWEN4_SPEC16").as_deref() == Ok("1"),
-        std::env::var("BARBATOS_QWEN4_SPEC24").as_deref() == Ok("1"),
-    ))
+    Qwen4Flags::get().batch_spec_max_b
 }
 
 /// Opt-in fused piggyback prefill + DFlash2 speculative verify (`BARBATOS_QWEN4_MIXED_SPEC=1`,
 /// Linux only). Default `false` keeps Case A piggyback on the existing `K=1` mixed path.
 pub fn qwen4_mixed_spec_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        cfg!(target_os = "linux")
-            && std::env::var("BARBATOS_QWEN4_MIXED_SPEC").as_deref() == Ok("1")
-    })
+    Qwen4Flags::get().mixed_spec
 }
 
 /// Runtime toggle for CUDA-Graphed Bucketed Piggyback (`M = P + B ∈ {128, 256}`, Linux CUDA only).
 /// Default `true` on Linux CUDA (`BARBATOS_QWEN4_GRAPH_PIGGYBACK=0` or `false` to disable).
 #[inline]
 pub fn qwen4_graph_piggyback_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        cfg!(target_os = "linux")
-            && std::env::var("BARBATOS_QWEN4_GRAPH_PIGGYBACK")
-                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(true)
-    })
+    Qwen4Flags::get().graph_piggyback
 }
 
 pub(super) fn verify_row_capacity(max_b: usize) -> usize {
@@ -156,42 +275,29 @@ pub(super) fn verify_snap_capacity(max_b: usize) -> usize {
 /// Default `24` preserves the exact allocated scratch sizes and kernel dispatch.
 /// Latched once so scratch sizing, slot clamping, graph caches and kernel routing agree.
 pub fn qwen4_max_batch_decode() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        if cfg!(target_os = "linux")
-            && std::env::var("BARBATOS_QWEN4_BATCH64").as_deref() == Ok("1")
-        {
-            QWEN4_MAX_BATCH_DECODE_64
-        } else {
-            QWEN4_MAX_BATCH_DECODE
-        }
-    })
+    if Qwen4Flags::get().batch64 {
+        QWEN4_MAX_BATCH_DECODE_64
+    } else {
+        QWEN4_MAX_BATCH_DECODE
+    }
 }
 
 /// Maximum concurrent lane pool size (`BARBATOS_QWEN4_BATCH64=1` or
 /// `BARBATOS_QWEN4_SLOTS64=1` -> 64, else 32). Latched once before slot allocation.
 pub fn qwen4_max_slots() -> usize {
-    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MAX.get_or_init(|| {
-        if std::env::var("BARBATOS_QWEN4_BATCH64").as_deref() == Ok("1")
-            || std::env::var("BARBATOS_QWEN4_SLOTS64").as_deref() == Ok("1")
-        {
-            QWEN4_MAX_BATCH_DECODE_64
-        } else {
-            QWEN4_MAX_SLOTS
-        }
-    })
+    let f = Qwen4Flags::get();
+    if f.batch64 || f.slots64 {
+        QWEN4_MAX_BATCH_DECODE_64
+    } else {
+        QWEN4_MAX_SLOTS
+    }
 }
 
 /// Opt-in FP16 GDN recurrent-state storage (`BARBATOS_QWEN4_GDN_STATE_FP16=1`, Linux only).
 /// Default `false` preserves the exact FP32 state layout and kernel path (zero VRAM/behavior change).
 /// Latched once so slot allocation, snapshot sizing and kernel dispatch always agree.
 pub fn qwen4_gdn_state_fp16() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        cfg!(target_os = "linux")
-            && std::env::var("BARBATOS_QWEN4_GDN_STATE_FP16").as_deref() == Ok("1")
-    })
+    Qwen4Flags::get().gdn_state_fp16
 }
 
 /// Keep B<=12 identical (and B<=16 identical when SPEC24 is enabled). Do not spend

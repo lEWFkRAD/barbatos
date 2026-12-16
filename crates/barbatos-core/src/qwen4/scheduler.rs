@@ -14,15 +14,7 @@ use super::{Qwen4SamplingParams, Qwen4SlotStateGpu};
 /// caller-elected leader-follower scheduling and synchronous delta delivery).
 #[inline]
 pub(super) fn qwen4_async_overlap_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("BARBATOS_QWEN4_ASYNC_OVERLAP")
-            .map(|v| {
-                let t = v.trim();
-                t != "0" && !t.eq_ignore_ascii_case("false") && !t.eq_ignore_ascii_case("off")
-            })
-            .unwrap_or(true)
-    })
+    super::Qwen4Flags::get().async_overlap
 }
 
 /// Optional microsecond cap for the batch driver's brief lock-free adaptive coalescing spin
@@ -30,14 +22,7 @@ pub(super) fn qwen4_async_overlap_enabled() -> bool {
 /// `0` disables spinning).
 #[inline]
 fn qwen4_coalesce_spin_us() -> u64 {
-    static SPIN_US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *SPIN_US.get_or_init(|| {
-        std::env::var("BARBATOS_QWEN4_COALESCE_SPIN_US")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(80)
-            .min(500)
-    })
+    super::Qwen4Flags::get().coalesce_spin_us
 }
 
 /// Per-request dedicated completion primitive using `std::thread::park` / `unpark`.
@@ -93,6 +78,12 @@ impl<T> ReplySlot<T> {
         }
         self.take_ready()
     }
+}
+
+/// Unified result envelope for a mixed-prefill or pure-decode batch step.
+pub(super) enum BatchExecOut {
+    SingleToks(Vec<u32>),
+    Spec(Vec<crate::qwen4::Qwen4SpecStepResult>),
 }
 
 /// Reply payload for a batched decode step: avoids per-lane `Vec` allocations on the hot
@@ -715,10 +706,8 @@ impl Qwen4PeerRuntime {
     /// and return the number of decode lanes executed in this step (used by the dedicated driver
     /// as the adaptive `expected_returning` hint for step `N+1`).
     fn execute_one_batch_step_inner(&self, is_driver: bool, expected_returning: usize) -> usize {
-        static DISABLE_BATCH_SPEC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let allow_batch_spec = !*DISABLE_BATCH_SPEC.get_or_init(|| {
-            std::env::var("BARBATOS_QWEN4_DISABLE_BATCH_SPEC").is_ok()
-        });
+        let flags = super::Qwen4Flags::get();
+        let allow_batch_spec = !flags.disable_batch_spec;
         let max_b = self
             .num_chat_lanes()
             .clamp(1, crate::qwen4::qwen4_max_batch_decode());
@@ -812,10 +801,7 @@ impl Qwen4PeerRuntime {
             let limit = *BYPASS_LIMIT.get_or_init(|| {
                 parse_bg_bypass_limit(std::env::var("BARBATOS_QWEN4_BG_BYPASS_LIMIT").ok().as_deref())
             });
-            static ISOLATE_ZERO_DRAFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let isolate_zero_draft = *ISOLATE_ZERO_DRAFT.get_or_init(|| {
-                std::env::var("BARBATOS_QWEN4_ISOLATE_ZERO_DRAFT").as_deref() == Ok("1")
-            });
+            let isolate_zero_draft = flags.isolate_zero_draft;
             static BG_DEFER_MAX_B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             let bg_defer_max_b = *BG_DEFER_MAX_B.get_or_init(|| {
                 parse_bg_defer_max_b(std::env::var("BARBATOS_QWEN4_BG_DEFER_MAX_B").ok().as_deref())
@@ -844,22 +830,8 @@ impl Qwen4PeerRuntime {
                 );
                 let key_passes = b[0].passes;
                 let has_interactive_decode = b.iter().any(|r| !r.is_background);
-                static BG_PIGGY_STRIDE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-                let bg_stride = *BG_PIGGY_STRIDE.get_or_init(|| {
-                    std::env::var("BARBATOS_QWEN4_BG_PIGGYBACK_STRIDE")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<u32>().ok())
-                        .unwrap_or(3)
-                        .min(32)
-                });
-                static INT_PIGGY_STRIDE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-                let int_stride = *INT_PIGGY_STRIDE.get_or_init(|| {
-                    std::env::var("BARBATOS_QWEN4_INT_PIGGYBACK_STRIDE")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<u32>().ok())
-                        .unwrap_or(1)
-                        .min(16)
-                });
+                let bg_stride = flags.bg_piggy_stride;
+                let int_stride = flags.int_piggy_stride;
                 // Pace eager mixed piggyback passes so interactive decode stays in CUDA-Graphed
                 // DFlash2 for `bg_stride` (default 3) consecutive steps between background prefill
                 // chunks instead of dropping every single token into eager non-speculative passes!
@@ -949,19 +921,8 @@ impl Qwen4PeerRuntime {
                 min_req_drafts = 0;
             }
             let p_len = pr.tokens_len;
-            static MIXED_BATCH_DRAFTS_OVERRIDE: std::sync::OnceLock<Option<usize>> =
-                std::sync::OnceLock::new();
-            let env_d_override = *MIXED_BATCH_DRAFTS_OVERRIDE.get_or_init(|| {
-                std::env::var("BARBATOS_QWEN4_BATCH_DRAFTS")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .map(|d| d.min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_K - 1))
-            });
-            enum MixedOut {
-                SingleToks(Vec<u32>),
-                Spec(Vec<crate::qwen4::Qwen4SpecStepResult>),
-            }
-            let mixed_res: Result<MixedOut> = {
+            let env_d_override = flags.batch_drafts_override;
+            let mixed_res: Result<BatchExecOut> = {
                 let mut exec = self.exec.lock();
                 let orig_passes = exec.loop_cfg.passes;
                 exec.loop_cfg.passes = key_passes.clamp(1, self.max_passes);
@@ -1016,7 +977,7 @@ impl Qwen4PeerRuntime {
                         mixed_drafts,
                         None,
                     )
-                    .map(MixedOut::Spec)
+                    .map(BatchExecOut::Spec)
                 } else {
                     exec.forward_mixed_prefill_decode_sampled(
                         prefill_slot,
@@ -1026,7 +987,7 @@ impl Qwen4PeerRuntime {
                         &samplings[..b_len],
                         None,
                     )
-                    .map(MixedOut::SingleToks)
+                    .map(|out| BatchExecOut::SingleToks(out))
                 };
                 if r.is_ok() {
                     self.maybe_sample_neural_pulse(slot_refs, &exec.stream);
@@ -1035,64 +996,13 @@ impl Qwen4PeerRuntime {
                 self.publish_exec_telemetry(&exec);
                 r
             };
-            match mixed_res {
-                Ok(MixedOut::SingleToks(out_toks)) => {
-                    pr.reply.complete(Ok(()));
-                    let mut out_iter = out_toks.into_iter();
-                    for req in batch_guard.0.drain(..) {
-                        let res = match out_iter.next() {
-                            Some(tok) => Ok(Qwen4BatchReply::SingleTok(tok)),
-                            None => Err(
-                                "qwen4 mixed executor returned fewer results than requests"
-                                    .to_string(),
-                            ),
-                        };
-                        req.reply.complete(res);
-                    }
-                    self.piggyback_steps
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.piggyback_prefill_tokens
-                        .fetch_add(p_len as u64, std::sync::atomic::Ordering::Relaxed);
-                    if b_len >= 2 {
-                        self.batch_steps
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        self.batch_tokens
-                            .fetch_add(b_len as u64, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-                Ok(MixedOut::Spec(out_res)) => {
-                    let tot_toks: u64 = out_res.iter().map(|r| r.tokens.len() as u64).sum();
-                    pr.reply.complete(Ok(()));
-                    let mut out_iter = out_res.into_iter();
-                    for req in batch_guard.0.drain(..) {
-                        let res = match out_iter.next() {
-                            Some(sr) => Ok(Qwen4BatchReply::Spec(sr)),
-                            None => Err(
-                                "qwen4 mixed executor returned fewer results than requests"
-                                    .to_string(),
-                            ),
-                        };
-                        req.reply.complete(res);
-                    }
-                    self.piggyback_steps
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.piggyback_prefill_tokens
-                        .fetch_add(p_len as u64, std::sync::atomic::Ordering::Relaxed);
-                    if b_len >= 2 {
-                        self.batch_steps
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        self.batch_tokens
-                            .fetch_add(tot_toks, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-                Err(e) => {
-                    let msg = format!("{e:#}");
-                    pr.reply.complete(Err(msg.clone()));
-                    for req in batch_guard.0.drain(..) {
-                        req.reply.complete(Err(msg.clone()));
-                    }
-                }
-            }
+            self.dispatch_batch_step_replies(
+                &mut batch_guard.0,
+                Some(&pr.reply),
+                mixed_res,
+                "qwen4 mixed executor returned fewer results than requests",
+                Some(p_len),
+            );
             b_len
         } else {
             // Case B: Pure decode batch (CUDA-Graphed continuous batch or DFlash2 speculative).
@@ -1110,25 +1020,11 @@ impl Qwen4PeerRuntime {
             if b_len == 0 {
                 min_req_drafts = 0;
             }
-            static BATCH_DRAFTS_OVERRIDE: std::sync::OnceLock<Option<usize>> =
-                std::sync::OnceLock::new();
-            let env_d_override = *BATCH_DRAFTS_OVERRIDE.get_or_init(|| {
-                std::env::var("BARBATOS_QWEN4_BATCH_DRAFTS")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .map(|d| d.min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_K - 1))
-            });
-            static LEARNED_DRAFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let use_learned_draft = *LEARNED_DRAFT.get_or_init(|| {
-                std::env::var("BARBATOS_QWEN4_LEARNED_DRAFT").as_deref() == Ok("1")
-            });
+            let env_d_override = flags.batch_drafts_override;
+            let use_learned_draft = flags.learned_draft;
             let policy_cap =
                 Self::adaptive_batch_draft_cap(b_len, self.df2_max_batch, env_d_override);
             let min_drafts = min_req_drafts.min(policy_cap);
-            enum BatchExecOut {
-                SingleToks([u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64]),
-                Spec(Vec<crate::qwen4::Qwen4SpecStepResult>),
-            }
             let step_res: Result<BatchExecOut> = {
                 let mut exec = self.exec.lock();
                 let orig_passes = exec.loop_cfg.passes;
@@ -1194,7 +1090,7 @@ impl Qwen4PeerRuntime {
                             None,
                             &mut out_toks[..b_len],
                         )
-                        .map(|()| BatchExecOut::SingleToks(out_toks))
+                        .map(|()| BatchExecOut::SingleToks(out_toks[..b_len].to_vec()))
                     }
                 } else if b_len == 1
                     && batch_guard.0[0].max_drafts >= 1
@@ -1242,7 +1138,7 @@ impl Qwen4PeerRuntime {
                             None,
                             &mut out_toks[..b_len],
                         )
-                        .map(|()| BatchExecOut::SingleToks(out_toks))
+                        .map(|()| BatchExecOut::SingleToks(out_toks[..b_len].to_vec()))
                     }
                 } else {
                     let mut out_toks = [0u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
@@ -1253,7 +1149,7 @@ impl Qwen4PeerRuntime {
                         None,
                         &mut out_toks[..b_len],
                     )
-                    .map(|()| BatchExecOut::SingleToks(out_toks))
+                    .map(|()| BatchExecOut::SingleToks(out_toks[..b_len].to_vec()))
                 };
                 if let Some(t_c) = t_ctrl {
                     if b_len <= crate::qwen4::qwen4_batch_spec_max_b() {
@@ -1286,46 +1182,80 @@ impl Qwen4PeerRuntime {
             };
             // Dispatch all per-lane replies FIRST (zero-alloc unpark!) before updating relaxed telemetry
             // so all B workers begin decoding/re-submitting immediately!
-            match step_res {
-                Ok(BatchExecOut::SingleToks(out_toks)) => {
-                    for (bi, req) in batch_guard.0.drain(..).enumerate() {
-                        req.reply.complete(Ok(Qwen4BatchReply::SingleTok(out_toks[bi])));
-                    }
-                    if b_len >= 2 {
-                        self.batch_steps
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        self.batch_tokens
-                            .fetch_add(b_len as u64, std::sync::atomic::Ordering::Relaxed);
-                    }
+            self.dispatch_batch_step_replies(
+                &mut batch_guard.0,
+                None,
+                step_res,
+                "qwen4 batch executor returned fewer results than requests",
+                None,
+            );
+            b_len
+        }
+    }
+
+    /// Common reply-dispatch + relaxed telemetry plumbing for mixed-prefill and pure-decode steps.
+    fn dispatch_batch_step_replies(
+        &self,
+        batch: &mut Vec<Qwen4BatchReq>,
+        prefill_reply: Option<&ReplySlot<()>>,
+        result: Result<BatchExecOut>,
+        fewer_err: &str,
+        piggyback_p_len: Option<usize>,
+    ) {
+        let b_len = batch.len();
+        let record_common = |tot_toks: u64| {
+            if let Some(p_len) = piggyback_p_len {
+                self.piggyback_steps
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.piggyback_prefill_tokens
+                    .fetch_add(p_len as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            if b_len >= 2 {
+                self.batch_steps
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.batch_tokens
+                    .fetch_add(tot_toks, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        match result {
+            Ok(BatchExecOut::SingleToks(out_toks)) => {
+                if let Some(reply) = prefill_reply {
+                    reply.complete(Ok(()));
                 }
-                Ok(BatchExecOut::Spec(out_res)) => {
-                    let tot_toks: u64 = out_res.iter().map(|r| r.tokens.len() as u64).sum();
-                    let mut out_iter = out_res.into_iter();
-                    for req in batch_guard.0.drain(..) {
-                        let res = match out_iter.next() {
-                            Some(sr) => Ok(Qwen4BatchReply::Spec(sr)),
-                            None => Err(
-                                "qwen4 batch executor returned fewer results than requests"
-                                    .to_string(),
-                            ),
-                        };
-                        req.reply.complete(res);
-                    }
-                    if b_len >= 2 {
-                        self.batch_steps
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        self.batch_tokens
-                            .fetch_add(tot_toks, std::sync::atomic::Ordering::Relaxed);
-                    }
+                let mut out_iter = out_toks.into_iter();
+                for req in batch.drain(..) {
+                    let res = match out_iter.next() {
+                        Some(tok) => Ok(Qwen4BatchReply::SingleTok(tok)),
+                        None => Err(fewer_err.to_string()),
+                    };
+                    req.reply.complete(res);
                 }
-                Err(e) => {
-                    let msg = format!("{e:#}");
-                    for req in batch_guard.0.drain(..) {
-                        req.reply.complete(Err(msg.clone()));
-                    }
+                record_common(b_len as u64);
+            }
+            Ok(BatchExecOut::Spec(out_res)) => {
+                if let Some(reply) = prefill_reply {
+                    reply.complete(Ok(()));
+                }
+                let tot_toks: u64 = out_res.iter().map(|r| r.tokens.len() as u64).sum();
+                let mut out_iter = out_res.into_iter();
+                for req in batch.drain(..) {
+                    let res = match out_iter.next() {
+                        Some(sr) => Ok(Qwen4BatchReply::Spec(sr)),
+                        None => Err(fewer_err.to_string()),
+                    };
+                    req.reply.complete(res);
+                }
+                record_common(tot_toks);
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if let Some(reply) = prefill_reply {
+                    reply.complete(Err(msg.clone()));
+                }
+                for req in batch.drain(..) {
+                    req.reply.complete(Err(msg.clone()));
                 }
             }
-            b_len
         }
     }
 

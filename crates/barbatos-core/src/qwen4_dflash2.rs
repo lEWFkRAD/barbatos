@@ -428,8 +428,8 @@ impl CpuSelectorTables {
         }
     }
 
-    /// Exact 1:1 CPU equivalent of `qdf2_select_kernel` (~10 us on Apple M4 Pro).
-    fn select(
+    /// Shared CPU selector core for both greedy (`select`) and sampled (`select_sampled`) paths.
+    fn select_impl(
         &self,
         anchor_id: i32,
         cand: &[i32],
@@ -437,110 +437,8 @@ impl CpuSelectorTables {
         g: &[f32],
         n_drafts: usize,
         cap: f32,
-    ) -> (Vec<u32>, Vec<f32>) {
-        #[inline]
-        fn softcap(v: f32, cap: f32) -> f32 {
-            if cap > 0.0 {
-                cap * (v / cap).tanh()
-            } else {
-                v
-            }
-        }
-        #[inline]
-        fn better(a: f32, ia: i32, b: f32, ib: i32) -> bool {
-            a > b || (a == b && ia < ib)
-        }
-        #[inline]
-        fn bf16_to_f32(lo: u8, hi: u8) -> f32 {
-            f32::from_bits((u16::from_le_bytes([lo, hi]) as u32) << 16)
-        }
-
-        let vocab = self.vocab_size;
-        let is_tok = |id: i32| id >= 0 && id != 0x7fff_ffff && (id as usize) < vocab;
-
-        let mut ids_out = Vec::with_capacity(n_drafts);
-        let mut conf_out = Vec::with_capacity(n_drafts);
-        let mut pg = [0.0f32; QDF2_RANK];
-        let mut sc = [f32::NEG_INFINITY; QDF2_TOPK];
-        let mut prev_s = anchor_id;
-
-        for d in 0..n_drafts {
-            let prev = if d == 0 { anchor_id } else { prev_s };
-            let g_row = &g[d * QDF2_RANK..(d + 1) * QDF2_RANK];
-            if is_tok(prev) {
-                let prow = self.pred_row(prev as usize);
-                for k in 0..QDF2_RANK {
-                    pg[k] = bf16_to_f32(prow[2 * k], prow[2 * k + 1]) * g_row[k];
-                }
-            } else {
-                pg.fill(0.0);
-            }
-
-            let cand_row = &cand[d * 2 * QDF2_TOPK..(d + 1) * 2 * QDF2_TOPK];
-            let mut bv = f32::NEG_INFINITY;
-            let mut bi = 0x7fff_ffffi32;
-            for w in 0..QDF2_TOPK {
-                let id = cand_row[w];
-                let base_logit = f32::from_bits(cand_row[QDF2_TOPK + w] as u32);
-                let mut dot = 0.0f32;
-                if is_tok(id) {
-                    let srow = self.succ_row(id as usize);
-                    for k in 0..QDF2_RANK {
-                        dot = pg[k].mul_add(bf16_to_f32(srow[2 * k], srow[2 * k + 1]), dot);
-                    }
-                }
-                let s = base_logit + dot;
-                sc[w] = s;
-                if better(s, id, bv, bi) {
-                    bv = s;
-                    bi = id;
-                }
-            }
-
-            let top = softcap(bv, cap);
-            let m_t = tail_lse[2 * d];
-            let l_t = tail_lse[2 * d + 1];
-            let (m_ref, tail_term) = if m_t.is_finite() && l_t > 0.0 {
-                let mr = top.max(m_t);
-                (mr, l_t * (m_t - mr).exp())
-            } else {
-                (top, 0.0)
-            };
-            let mut z16 = 0.0f32;
-            for w in 0..QDF2_TOPK {
-                if is_tok(cand_row[w]) {
-                    z16 += (softcap(sc[w], cap) - m_ref).exp();
-                }
-            }
-            let conf = if is_tok(bi) {
-                (top - m_ref).exp() / (z16 + tail_term)
-            } else {
-                0.0
-            };
-            ids_out.push(bi.max(0) as u32);
-            conf_out.push(conf);
-            prev_s = bi;
-        }
-        (ids_out, conf_out)
-    }
-
-    /// Sampled CPU equivalent of `qdf2_select_sampled_kernel` for exact speculative rejection.
-    fn select_sampled(
-        &self,
-        anchor_id: i32,
-        cand: &[i32],
-        tail_lse: &[f32],
-        g: &[f32],
-        n_drafts: usize,
-        cap: f32,
-        sampling: Qwen4SamplingParams,
-        lane_seed: u64,
+        sampled: Option<(Qwen4SamplingParams, u64)>,
     ) -> (Vec<u32>, Vec<f32>, Vec<DraftTokenDist>) {
-        if sampling.temperature <= 0.0 {
-            let (ids, confs) = self.select(anchor_id, cand, tail_lse, g, n_drafts, cap);
-            let dists = ids.iter().map(|&id| DraftTokenDist::one_hot(id)).collect();
-            return (ids, confs, dists);
-        }
         #[inline]
         fn softcap(v: f32, cap: f32) -> f32 {
             if cap > 0.0 {
@@ -626,15 +524,48 @@ impl CpuSelectorTables {
                 0.0
             };
 
-            let step_seed = lane_seed ^ (((d + 1) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-            let (chosen, dist) =
-                DraftTokenDist::sample_from_top16_logits(&cids, &sc, cap, sampling, step_seed);
+            let (chosen, dist) = if let Some((sampling, lane_seed)) = sampled {
+                let step_seed = lane_seed ^ (((d + 1) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                DraftTokenDist::sample_from_top16_logits(&cids, &sc, cap, sampling, step_seed)
+            } else {
+                let id = bi.max(0) as u32;
+                (id, DraftTokenDist::one_hot(id))
+            };
             ids_out.push(chosen);
             conf_out.push(conf);
             dists_out.push(dist);
             prev_s = chosen as i32;
         }
         (ids_out, conf_out, dists_out)
+    }
+
+    fn select(
+        &self,
+        anchor_id: i32,
+        cand: &[i32],
+        tail_lse: &[f32],
+        g: &[f32],
+        n_drafts: usize,
+        cap: f32,
+    ) -> (Vec<u32>, Vec<f32>) {
+        let (ids, confs, _) = self.select_impl(anchor_id, cand, tail_lse, g, n_drafts, cap, None);
+        (ids, confs)
+    }
+
+    /// Sampled CPU equivalent of `qdf2_select_sampled_kernel` for exact speculative rejection.
+    fn select_sampled(
+        &self,
+        anchor_id: i32,
+        cand: &[i32],
+        tail_lse: &[f32],
+        g: &[f32],
+        n_drafts: usize,
+        cap: f32,
+        sampling: Qwen4SamplingParams,
+        lane_seed: u64,
+    ) -> (Vec<u32>, Vec<f32>, Vec<DraftTokenDist>) {
+        let sampled = (sampling.temperature > 0.0).then_some((sampling, lane_seed));
+        self.select_impl(anchor_id, cand, tail_lse, g, n_drafts, cap, sampled)
     }
 }
 
@@ -1911,14 +1842,9 @@ impl Qwen4Dflash2Runtime {
 
         static DISABLE_COMMIT_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let graphs_enabled = !*DISABLE_COMMIT_GRAPH.get_or_init(|| {
-            let d1 = std::env::var("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH")
-                .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(false);
-            let d2 = std::env::var("BARBATOS_QWEN4_DISABLE_GRAPH")
-                .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(false);
-            let prof = std::env::var("BARBATOS_QWEN4_PROFILE").as_deref() == Ok("1");
-            d1 || d2 || prof
+            crate::qwen4::parse_env_enabled("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH")
+                || crate::qwen4::parse_env_enabled("BARBATOS_QWEN4_DISABLE_GRAPH")
+                || crate::qwen4::parse_env_eq_one("BARBATOS_QWEN4_PROFILE")
         });
         let use_graph = commit_taps_graph_eligible(
             barbatos_cuda_sys::backend_caps().supports_graphs,
@@ -2171,341 +2097,6 @@ impl Qwen4Dflash2Runtime {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    fn launch_draft_kernels(
-        &mut self,
-        df2_slot: &mut Qwen4Dflash2SlotState,
-        n_drafts: usize,
-        target_weights: &Qwen4Weights,
-        stream: &CudaStream,
-    ) -> Result<()> {
-        let st = stream.raw();
-        let eps = self.weights.cfg.rms_norm_eps;
-        let rope_theta = self.weights.cfg.rope_theta;
-        let window = self.weights.cfg.sliding_window as i32;
-        let n_ff = self.weights.cfg.intermediate_size as i32;
-        let n_vocab = self.weights.cfg.vocab_size as i32;
-        let cap = self.weights.cfg.dflash_config.final_logit_softcapping.unwrap_or(0.0);
-        let q_dim = (QDF2_HEADS * QDF2_HEAD_DIM) as i32;
-        let kv_dim = (QDF2_KV_HEADS * QDF2_HEAD_DIM) as i32;
-        let blk = QDF2_BLOCK as i32;
-        let ring_cap = df2_slot.cap as i32;
-
-        let (te_ptr, te_meta_ptr) = if let Some(ref te_dev) = target_weights.token_embd {
-            (
-                te_dev.as_ptr() as *const u16,
-                self.meta_dev.as_ptr() as *const i32,
-            )
-        } else {
-            (
-                self.anchor_embd_bf16.as_ptr() as *const u16,
-                self.anchor_zero_meta.as_ptr() as *const i32,
-            )
-        };
-        check(unsafe {
-            ffi::barbatos_qdf2_block_inputs_norm_q8(
-                te_ptr,
-                te_meta_ptr,
-                self.weights.mask_vec.as_ptr() as *const f32,
-                self.weights.layers[0].attn_norm.as_ptr() as *const f32,
-                eps,
-                self.x.as_mut_ptr() as *mut f32,
-                self.xn.as_mut_ptr() as *mut f32,
-                self.act_q8.as_mut_ptr(),
-                st,
-            )
-        })?;
-
-        let n_layers = self.weights.layers.len();
-        for l in 0..n_layers {
-            let lw = &self.weights.layers[l];
-
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                    lw.conv_a.as_ptr(),
-                    self.act_q8.as_ptr(),
-                    self.dyn_buf.as_mut_ptr() as *mut f32,
-                    blk,
-                    QDF2_DYN as i32,
-                    QDF2_WIDTH as i32,
-                    st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_qdf2_conv2_pre_q8(
-                    self.xn.as_ptr() as *const f32,
-                    self.dyn_buf.as_ptr() as *const f32,
-                    lw.base_a.as_ptr() as *const f32,
-                    self.act_q8.as_mut_ptr(),
-                    st,
-                )
-            })?;
-
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_q6_preq_f32(
-                    lw.wq.as_ptr(),
-                    self.q.as_mut_ptr() as *mut f32,
-                    q_dim,
-                    lw.wk.as_ptr(),
-                    self.kb.as_mut_ptr() as *mut f32,
-                    kv_dim,
-                    lw.wv.as_ptr(),
-                    self.vb.as_mut_ptr() as *mut f32,
-                    kv_dim,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    0,
-                    self.act_q8.as_ptr(),
-                    blk,
-                    QDF2_WIDTH as i32,
-                    st,
-                )
-            })?;
-
-            check(unsafe {
-                ffi::barbatos_qdf2_block_qk_prep(
-                    self.q.as_ptr() as *const f32,
-                    self.kb.as_ptr() as *const f32,
-                    self.vb.as_ptr() as *const f32,
-                    lw.q_norm.as_ptr() as *const f32,
-                    lw.k_norm.as_ptr() as *const f32,
-                    eps,
-                    rope_theta,
-                    self.meta_dev.as_ptr() as *const i32,
-                    self.q_rot.as_mut_ptr() as *mut f32,
-                    df2_slot.k_ring[l].as_mut_ptr() as *mut u16,
-                    df2_slot.v_ring[l].as_mut_ptr() as *mut u16,
-                    ring_cap,
-                    st,
-                )
-            })?;
-
-            check(unsafe {
-                ffi::barbatos_qdf2_block_attn_q8(
-                    self.q_rot.as_ptr() as *const f32,
-                    df2_slot.k_ring[l].as_ptr() as *const u16,
-                    df2_slot.v_ring[l].as_ptr() as *const u16,
-                    self.meta_dev.as_ptr() as *const i32,
-                    ring_cap,
-                    window,
-                    self.act_q8.as_mut_ptr(),
-                    st,
-                )
-            })?;
-
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                    lw.wo.as_ptr(),
-                    self.act_q8.as_ptr(),
-                    self.z.as_mut_ptr() as *mut f32,
-                    blk,
-                    QDF2_WIDTH as i32,
-                    q_dim,
-                    st,
-                )
-            })?;
-
-            check(unsafe {
-                ffi::barbatos_qdf2_conv2_post_add_norm_q8(
-                    self.z.as_ptr() as *const f32,
-                    self.dyn_buf.as_ptr() as *const f32,
-                    lw.base_a.as_ptr() as *const f32,
-                    self.x.as_mut_ptr() as *mut f32,
-                    lw.post_norm.as_ptr() as *const f32,
-                    eps,
-                    self.xn.as_mut_ptr() as *mut f32,
-                    self.act_q8.as_mut_ptr(),
-                    st,
-                )
-            })?;
-
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                    lw.conv_f.as_ptr(),
-                    self.act_q8.as_ptr(),
-                    self.dyn_buf.as_mut_ptr() as *mut f32,
-                    blk,
-                    QDF2_DYN as i32,
-                    QDF2_WIDTH as i32,
-                    st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_qdf2_conv2_pre_q8(
-                    self.xn.as_ptr() as *const f32,
-                    self.dyn_buf.as_ptr() as *const f32,
-                    lw.base_f.as_ptr() as *const f32,
-                    self.act_q8.as_mut_ptr(),
-                    st,
-                )
-            })?;
-
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_swiglu_preq_f32(
-                    lw.gate.as_ptr(),
-                    lw.up.as_ptr(),
-                    self.act_q8.as_ptr(),
-                    self.mlp_h.as_mut_ptr() as *mut f32,
-                    blk,
-                    n_ff,
-                    QDF2_WIDTH as i32,
-                    st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_quantize_q8_1_f32(
-                    self.mlp_h.as_ptr() as *const f32,
-                    self.act_q8.as_mut_ptr(),
-                    blk,
-                    n_ff,
-                    st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                    lw.down.as_ptr(),
-                    self.act_q8.as_ptr(),
-                    self.z.as_mut_ptr() as *mut f32,
-                    blk,
-                    QDF2_WIDTH as i32,
-                    n_ff,
-                    st,
-                )
-            })?;
-
-            let next_norm_ptr = if l + 1 < n_layers {
-                self.weights.layers[l + 1].attn_norm.as_ptr() as *const f32
-            } else {
-                std::ptr::null()
-            };
-            check(unsafe {
-                ffi::barbatos_qdf2_conv2_post_add_norm_q8(
-                    self.z.as_ptr() as *const f32,
-                    self.dyn_buf.as_ptr() as *const f32,
-                    lw.base_f.as_ptr() as *const f32,
-                    self.x.as_mut_ptr() as *mut f32,
-                    next_norm_ptr,
-                    eps,
-                    self.xn.as_mut_ptr() as *mut f32,
-                    self.act_q8.as_mut_ptr(),
-                    st,
-                )
-            })?;
-        }
-
-        let nd = n_drafts as i32;
-        let use_q8_head = target_weights.output_q8_soa.is_some();
-        check(unsafe {
-            ffi::barbatos_qdf2_norm_draft_rows(
-                self.x.as_ptr() as *const f32,
-                self.weights.norm.as_ptr() as *const f32,
-                eps,
-                nd,
-                self.hd.as_mut_ptr() as *mut f32,
-                if use_q8_head { self.act_q8.as_mut_ptr() } else { std::ptr::null_mut() },
-                st,
-            )
-        })?;
-
-        // Fork `side_stream` so `selector_hidden` runs IN PARALLEL with `lm_head` + `top16`
-        // inside the captured CUDA Graph DAG!
-        self.ev_fork.record(stream)?;
-        self.side_stream.wait_event(&self.ev_fork)?;
-        check(unsafe {
-            ffi::barbatos_bf16_gemm_f32(
-                self.weights.selector_hidden.as_ptr() as *const u16,
-                self.hd.as_ptr() as *const f32,
-                self.g.as_mut_ptr() as *mut f32,
-                nd,
-                QDF2_RANK as i32,
-                QDF2_WIDTH as i32,
-                self.side_stream.raw(),
-            )
-        })?;
-        self.ev_join.record(&self.side_stream)?;
-
-        let mut head_vocab = n_vocab;
-        if let Some((ref draft_q8, dv)) = self.draft_head_q8_soa {
-            head_vocab = dv as i32;
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                    draft_q8.as_ptr(),
-                    self.act_q8.as_ptr(),
-                    self.logits.as_mut_ptr() as *mut f32,
-                    nd,
-                    head_vocab,
-                    QDF2_WIDTH as i32,
-                    st,
-                )
-            })?;
-        } else if let Some(ref out_q8) = target_weights.output_q8_soa {
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                    out_q8.as_ptr(),
-                    self.act_q8.as_ptr(),
-                    self.logits.as_mut_ptr() as *mut f32,
-                    nd,
-                    n_vocab,
-                    QDF2_WIDTH as i32,
-                    st,
-                )
-            })?;
-        } else if let Some(ref out_bf) = target_weights.output {
-            check(unsafe {
-                ffi::barbatos_bf16_gemm_f32(
-                    out_bf.as_ptr() as *const u16,
-                    self.hd.as_ptr() as *const f32,
-                    self.logits.as_mut_ptr() as *mut f32,
-                    nd,
-                    n_vocab,
-                    QDF2_WIDTH as i32,
-                    st,
-                )
-            })?;
-        }
-
-        check(unsafe {
-            ffi::barbatos_qdf2_top16(
-                self.logits.as_ptr() as *const f32,
-                nd,
-                head_vocab,
-                cap,
-                self.top_scr.as_mut_ptr(),
-                self.cand.as_mut_ptr() as *mut i32,
-                self.tail_lse.as_mut_ptr() as *mut f32,
-                st,
-            )
-        })?;
-
-        stream.wait_event(&self.ev_join)?;
-
-        if let (Some(ref pred), Some(ref succ)) =
-            (&self.weights.selector_pred, &self.weights.selector_succ)
-        {
-            check(unsafe {
-                ffi::barbatos_qdf2_select(
-                    self.meta_dev.as_ptr() as *const i32,
-                    self.cand.as_ptr() as *const i32,
-                    self.tail_lse.as_ptr() as *const f32,
-                    self.g.as_ptr() as *const f32,
-                    pred.as_ptr() as *const u16,
-                    succ.as_ptr() as *const u16,
-                    nd,
-                    cap,
-                    self.ids_dev.as_mut_ptr() as *mut i32,
-                    self.conf_dev.as_mut_ptr() as *mut f32,
-                    st,
-                )
-            })?;
-        }
-        Ok(())
-    }
 
     /// Launch batched 5-layer Block-8 draft kernels across `batch` slots up to the active lane cap
     /// using slot-agnostic `k_rings_dev`/`v_rings_dev` indirection and parallel `lm_head || selector_hidden`!
@@ -3278,11 +2869,8 @@ impl Qwen4Dflash2Runtime {
         let graph_flags: u8 = (if apply_pen { 1 } else { 0 }) | (if sampled_select { 2 } else { 0 });
         let gkey = (batch, n_drafts, self.draft_head_q8_soa.is_some(), graph_flags);
         static DISABLE_QDF2_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let disable_graph = *DISABLE_QDF2_GRAPH.get_or_init(|| {
-            std::env::var("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH")
-                .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(false)
-        });
+        let disable_graph = *DISABLE_QDF2_GRAPH
+            .get_or_init(|| crate::qwen4::parse_env_enabled("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH"));
         let shape = GraphShape::new(GraphBank::Draft, batch, n_drafts, gkey.2);
         let mut ran_via_graph = false;
         if !disable_graph {

@@ -124,12 +124,7 @@ const QWEN4_MAX_TOOL_CALL_BUF_BYTES: usize = 65_536;
 /// already exposes the transparently intercepted equivalents (`read_file`/`search_files`,
 /// `hindsight_recall`). Defaults to `true` (`BARBATOS_QWEN4_DEDUP_TIR_SCHEMAS=0` disables).
 pub(crate) fn qwen4_dedup_tir_schemas_enabled() -> bool {
-    std::env::var("BARBATOS_QWEN4_DEDUP_TIR_SCHEMAS")
-        .map(|v| {
-            let t = v.trim();
-            t != "0" && !t.eq_ignore_ascii_case("false") && !t.eq_ignore_ascii_case("off")
-        })
-        .unwrap_or(true)
+    crate::qwen4::Qwen4Flags::get().dedup_tir_schemas
 }
 
 /// Returns `true` when `tir_tool_name` is redundant in `<tools>` because `intercept_enabled`
@@ -867,14 +862,9 @@ impl Qwen4PeerRuntime {
             .rsi_overlays
             .resolve_overlay(tir_opts.overlay_tag.as_deref())?;
         let use_overlay = overlay_handle.uid() != 0;
-                let env_tir_enabled = std::env::var("BARBATOS_QWEN4_TIR")
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"))
-            .unwrap_or(true);
+                let env_tir_enabled = crate::qwen4::parse_env_bool("BARBATOS_QWEN4_TIR", true);
         let calc_enabled = env_tir_enabled && tir_opts.calc_enabled;
-        let max_tir_hops: usize = std::env::var("BARBATOS_QWEN4_MAX_TIR_HOPS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(48);
+        let max_tir_hops: usize = crate::qwen4::parse_env_usize("BARBATOS_QWEN4_MAX_TIR_HOPS", 48);
 
         let client_tool_names: std::collections::HashSet<String> = tools
             .iter()
@@ -1580,19 +1570,19 @@ impl Qwen4PeerRuntime {
             stop_tail: String::new(),
             hit_stop_seq: false,
         };
+        macro_rules! flush_pending {
+            () => {{
+                pending_deltas.flush(&mut on_delta);
+                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+            }};
+        }
         // Always reserve answer tokens at the tail of `max_tokens` so `thinking_level=max`
         // (`reasoning_budget_tokens: None`) and multi-hop TIR turns cleanly close `</think>`
         // before hitting `finish_reason=length` with zero visible content (preventing empty retries).
         // Optional `BARBATOS_QWEN4_DEFAULT_THINK_CAP` sets the per-hop cap for unbounded callers
         // (`reasoning_budget_tokens: None`) while keeping the full turn ceiling (`max_tokens - reserve`)
         // for multi-hop TIR synthesis so post-TIR hops don't trip a 1-token cumulative-cap spiral.
-        static DEFAULT_THINK_CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let default_think_cap = *DEFAULT_THINK_CAP.get_or_init(|| {
-            std::env::var("BARBATOS_QWEN4_DEFAULT_THINK_CAP")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(0)
-        });
+        let default_think_cap = crate::qwen4::Qwen4Flags::get().default_think_cap;
         let hard_think_ceiling = effective_think_ceiling(max_tokens, Some(1), 0);
         let effective_per_hop_budget = prepared.reasoning_budget_tokens.or_else(|| {
             (hard_think_ceiling.is_some() && default_think_cap > 0)
@@ -1632,7 +1622,7 @@ impl Qwen4PeerRuntime {
         }
         let no_empty_stop_sampling =
             sampling.with_banned_tokens(&no_empty_stop_ids[..no_empty_stop_n]);
-        let spec_allowed = std::env::var("BARBATOS_QWEN4_DISABLE_SPEC").is_err();
+        let spec_allowed = !crate::qwen4::Qwen4Flags::get().disable_spec;
 
         let telemetry_slot_idx = prepared.parent_slot_idx;
         let telemetry_slot_base_pos = slot.pos;
@@ -2167,8 +2157,7 @@ impl Qwen4PeerRuntime {
                 &mut pending_outer_tcs,
             );
             if !async_overlap || want_logprobs {
-                pending_deltas.flush(&mut on_delta);
-                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+                flush_pending!();
             }
             if ps.has_visible_content {
                 loop_guard.note_content("x");
@@ -2189,9 +2178,8 @@ impl Qwen4PeerRuntime {
                     }
                 }
             }
-            if ps.step_toks >= max_tokens || is_cancelled() || ps.hit_stop_seq {
-                pending_deltas.flush(&mut on_delta);
-                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+            if qwen4_decode_should_stop(ps.step_toks, max_tokens, is_cancelled(), ps.hit_stop_seq) {
+                flush_pending!();
                 break;
             }
 
@@ -2199,8 +2187,7 @@ impl Qwen4PeerRuntime {
             // lanes don't stall on tool I/O), execute eligible read-only calls concurrently, emit Modesty-
             // compatible batch/hop telemetry, and inject the continuation directly onto the hot slot!
             if let Some(tir_batch) = pending_tir {
-                pending_deltas.flush(&mut on_delta);
-                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+                flush_pending!();
                 let _pause = DecodePauseGuard::pause(self);
                 let (marker, tool_out, call_cnt, _) = self.execute_qwen4_tir_step(
                     tir_batch,
@@ -2251,8 +2238,7 @@ impl Qwen4PeerRuntime {
             ) {
                 Qwen4GuardAction::None => {}
                 Qwen4GuardAction::ForceCloseThink { reason, detail } => {
-                    pending_deltas.flush(&mut on_delta);
-                    flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+                    flush_pending!();
                     tracing::warn!(reason, detail, step_toks = ps.step_toks, "qwen4 loop guard forcing </think> wrap-up");
                     if ps.in_tool_call || ps.in_tool_batch {
                         let mut aborted = String::from("<tool_call>");
@@ -2283,8 +2269,7 @@ impl Qwen4PeerRuntime {
                     continue;
                 }
                 Qwen4GuardAction::StopLoop { reason, detail } => {
-                    pending_deltas.flush(&mut on_delta);
-                    flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+                    flush_pending!();
                     tracing::warn!(reason, detail, step_toks = ps.step_toks, "qwen4 loop guard stopping degenerate repetition");
                     ps.hit_loop_stop = true;
                     break;
@@ -2359,8 +2344,7 @@ impl Qwen4PeerRuntime {
                     Some(active_passes),
                     is_background,
                 );
-                pending_deltas.flush(&mut on_delta);
-                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+                flush_pending!();
                 match handle.wait()? {
                     Qwen4BatchReply::SingleTok(tok) => {
                         next = tok;
@@ -2369,8 +2353,7 @@ impl Qwen4PeerRuntime {
                     Qwen4BatchReply::Spec(sr) => Some(sr),
                 }
             } else if grammar_active {
-                pending_deltas.flush(&mut on_delta);
-                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+                flush_pending!();
                 let gram = grammar_state.as_ref().unwrap();
                 let vocab = grammar_vocab.as_ref().unwrap();
                 let logits = {
@@ -2396,8 +2379,7 @@ impl Qwen4PeerRuntime {
                 next_topk = None;
                 None
             } else {
-                pending_deltas.flush(&mut on_delta);
-                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+                flush_pending!();
                 let mut exec = self.exec.lock();
                 let orig_passes = exec.loop_cfg.passes;
                 if let Some(p) = passes_override {
@@ -2606,15 +2588,14 @@ impl Qwen4PeerRuntime {
                         &mut pending_deltas,
                         &mut pending_outer_tcs,
                     );
-                    pending_deltas.flush(&mut on_delta);
-                    flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+                    flush_pending!();
                     if ps.has_visible_content {
                         loop_guard.note_content("x");
                     }
                     if ps.emitted_outer_tool_calls {
                         loop_guard.note_tool_call();
                     }
-                    if ps.step_toks >= max_tokens || is_cancelled() || ps.hit_stop_seq {
+                    if qwen4_decode_should_stop(ps.step_toks, max_tokens, is_cancelled(), ps.hit_stop_seq) {
                         break 'gen_loop;
                     }
                     if let Some(tir_batch) = mid_tir {
@@ -2719,8 +2700,7 @@ impl Qwen4PeerRuntime {
                 next = res.tokens[m - 1];
             }
         }
-        pending_deltas.flush(&mut on_delta);
-        flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+        flush_pending!();
         {
             let rem = (ps.out_ids.len() & 7) as u64;
             if rem > 0 {
@@ -2810,6 +2790,17 @@ impl Qwen4PeerRuntime {
             ps.hit_loop_stop || ps.had_truncated_tool_call,
         ))
     }
+}
+
+/// Shared stop condition for the single-token and mid-speculative decode paths.
+#[inline]
+fn qwen4_decode_should_stop(
+    step_toks: usize,
+    max_tokens: usize,
+    cancelled: bool,
+    hit_stop_seq: bool,
+) -> bool {
+    step_toks >= max_tokens || cancelled || hit_stop_seq
 }
 
 /// Compute the hard `</thinking>` token ceiling for a turn: reserves answer tokens from `max_tokens`,
@@ -3074,6 +3065,7 @@ mod piggyback_tile_tests {
 /// Default DFlash2 prefill tail length (fills the full 2,048-token sliding window from token 1).
 pub(super) const QWEN4_DF2_PREFILL_TAIL_DEFAULT: usize = 2048;
 
+#[cfg(test)]
 #[inline]
 pub(super) fn parse_df2_prefill_tail(raw: Option<&str>) -> usize {
     raw.and_then(|v| v.trim().parse::<usize>().ok())
@@ -3084,14 +3076,15 @@ pub(super) fn parse_df2_prefill_tail(raw: Option<&str>) -> usize {
 pub(super) fn qwen4_df2_prefill_tail() -> usize {
     static DF2_PREFILL_TAIL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *DF2_PREFILL_TAIL.get_or_init(|| {
-        parse_df2_prefill_tail(
-            std::env::var("BARBATOS_QWEN4_DF2_PREFILL_TAIL")
-                .ok()
-                .as_deref(),
+        crate::qwen4::parse_env_usize(
+            "BARBATOS_QWEN4_DF2_PREFILL_TAIL",
+            QWEN4_DF2_PREFILL_TAIL_DEFAULT,
         )
+        .clamp(64, 2048)
     })
 }
 
+#[cfg(test)]
 #[inline]
 pub(super) fn parse_piggyback_disabled(raw: Option<&str>) -> bool {
     raw.map(str::trim)
@@ -3101,15 +3094,11 @@ pub(super) fn parse_piggyback_disabled(raw: Option<&str>) -> bool {
 
 pub(super) fn qwen4_piggyback_disabled() -> bool {
     static PIGGYBACK_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PIGGYBACK_DISABLED.get_or_init(|| {
-        parse_piggyback_disabled(
-            std::env::var("BARBATOS_QWEN4_DISABLE_PIGGYBACK")
-                .ok()
-                .as_deref(),
-        )
-    })
+    *PIGGYBACK_DISABLED
+        .get_or_init(|| crate::qwen4::parse_env_enabled("BARBATOS_QWEN4_DISABLE_PIGGYBACK"))
 }
 
+#[cfg(test)]
 #[inline]
 pub(super) fn parse_piggyback_chunk(raw: Option<&str>, default: usize) -> usize {
     raw.and_then(|v| v.trim().parse::<usize>().ok())
@@ -3120,21 +3109,11 @@ pub(super) fn parse_piggyback_chunk(raw: Option<&str>, default: usize) -> usize 
 pub(super) fn qwen4_piggyback_chunks() -> (usize, usize) {
     static PIGGYBACK_CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let interactive = *PIGGYBACK_CHUNK.get_or_init(|| {
-        parse_piggyback_chunk(
-            std::env::var("BARBATOS_QWEN4_PIGGYBACK_CHUNK")
-                .ok()
-                .as_deref(),
-            512,
-        )
+        crate::qwen4::parse_env_usize("BARBATOS_QWEN4_PIGGYBACK_CHUNK", 512).clamp(16, 1024)
     });
     static BG_PIGGYBACK_CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let bg = *BG_PIGGYBACK_CHUNK.get_or_init(|| {
-        parse_piggyback_chunk(
-            std::env::var("BARBATOS_QWEN4_BG_PIGGYBACK_CHUNK")
-                .ok()
-                .as_deref(),
-            256,
-        )
+        crate::qwen4::parse_env_usize("BARBATOS_QWEN4_BG_PIGGYBACK_CHUNK", 256).clamp(16, 1024)
     });
     (interactive, bg)
 }
