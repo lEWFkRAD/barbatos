@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Result};
 use crate::qwen4::graph_probe::{Bank as GraphBank, Shape as GraphShape};
-use barbatos_cuda_sys::{check, ffi, CudaGraphExec};
+use barbatos_cuda_sys::CudaGraphExec;
 use barbatos_loader::ModelPack;
 
 use crate::qwen4_dflash2::Qwen4TapMode;
@@ -736,28 +736,7 @@ impl Qwen4Executor {
                             None,
                         )
                         .and_then(|()| {
-                            check(unsafe {
-                                ffi::barbatos_apply_penalties_f32(
-                                    self.scratch.logits.as_mut_ptr() as *mut f32,
-                                    1,
-                                    n_vocab,
-                                    self.scratch.pen_descs_dev.as_ptr(),
-                                    self.scratch.pen_ids_dev.as_ptr() as *const i32,
-                                    self.scratch.pen_counts_dev.as_ptr() as *const u16,
-                                    st,
-                                )
-                            })?;
-                            check(unsafe {
-                                ffi::barbatos_sample_topkp_f32(
-                                    self.scratch.logits.as_ptr() as *const f32,
-                                    self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
-                                    1,
-                                    n_vocab,
-                                    self.scratch.sample_params_dev.as_ptr(),
-                                    st,
-                                )
-                            })?;
-                            Ok(())
+                            self.apply_penalties_and_sample_single_logits(n_vocab, st)
                         });
                     measurement.recorded();
                     let exec = CudaGraphExec::end_capture(&self.stream);
@@ -808,27 +787,7 @@ impl Qwen4Executor {
                 overlay,
                 None,
             )?;
-            check(unsafe {
-                ffi::barbatos_apply_penalties_f32(
-                    self.scratch.logits.as_mut_ptr() as *mut f32,
-                    1,
-                    n_vocab,
-                    self.scratch.pen_descs_dev.as_ptr(),
-                    self.scratch.pen_ids_dev.as_ptr() as *const i32,
-                    self.scratch.pen_counts_dev.as_ptr() as *const u16,
-                    st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_sample_topkp_f32(
-                    self.scratch.logits.as_ptr() as *const f32,
-                    self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
-                    1,
-                    n_vocab,
-                    self.scratch.sample_params_dev.as_ptr(),
-                    st,
-                )
-            })?;
+            self.apply_penalties_and_sample_single_logits(n_vocab, st)?;
         }
         slot.pos += 1;
 
@@ -1240,28 +1199,7 @@ impl Qwen4Executor {
                             None,
                         )
                         .and_then(|()| {
-                            check(unsafe {
-                                ffi::barbatos_apply_penalties_f32(
-                                    self.scratch.batch_logits.as_mut_ptr() as *mut f32,
-                                    b_len as i32,
-                                    n_vocab,
-                                    self.scratch.pen_descs_dev.as_ptr(),
-                                    self.scratch.pen_ids_dev.as_ptr() as *const i32,
-                                    self.scratch.pen_counts_dev.as_ptr() as *const u16,
-                                    st,
-                                )
-                            })?;
-                            check(unsafe {
-                                ffi::barbatos_sample_topkp_f32(
-                                    self.scratch.batch_logits.as_ptr() as *const f32,
-                                    self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
-                                    b_len as i32,
-                                    n_vocab,
-                                    self.scratch.sample_params_dev.as_ptr(),
-                                    st,
-                                )
-                            })?;
-                            Ok(())
+                            self.apply_penalties_and_sample_batch_logits(b_len as i32, n_vocab, st)
                         });
                     measurement.recorded();
                     let exec = CudaGraphExec::end_capture(&self.stream);
@@ -1312,27 +1250,11 @@ impl Qwen4Executor {
                 None,
             )?;
             let t_samp0 = std::time::Instant::now();
-            check(unsafe {
-                ffi::barbatos_apply_penalties_f32(
-                    self.scratch.batch_logits.as_mut_ptr() as *mut f32,
-                    b_len as i32,
-                    self.weights.geometry.n_vocab as i32,
-                    self.scratch.pen_descs_dev.as_ptr(),
-                    self.scratch.pen_ids_dev.as_ptr() as *const i32,
-                    self.scratch.pen_counts_dev.as_ptr() as *const u16,
-                    self.stream.raw(),
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_sample_topkp_f32(
-                    self.scratch.batch_logits.as_ptr() as *const f32,
-                    self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
-                    b_len as i32,
-                    self.weights.geometry.n_vocab as i32,
-                    self.scratch.sample_params_dev.as_ptr(),
-                    self.stream.raw(),
-                )
-            })?;
+            self.apply_penalties_and_sample_batch_logits(
+                b_len as i32,
+                self.weights.geometry.n_vocab as i32,
+                self.stream.raw(),
+            )?;
             static BATCH_PROF_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *BATCH_PROF_ON
                 .get_or_init(|| std::env::var("BARBATOS_QWEN4_PROFILE").as_deref() == Ok("1"))

@@ -439,6 +439,230 @@ __global__ void apply_penalties_f32_kernel(
     barbatos_pdl_launch_dependents();
 }
 
+// Fused apply_penalties + split-vocab argmax_part kernel (Wave 3):
+// Each CTA `(split, r)` owns disjoint vocab range `[start, end)`, applies all penalties/bans
+// falling in `[start, end)` in-place in L1/L2, `__syncthreads()`, then runs vectorized float4
+// argmax reduction over `[start, end)` -> eliminates 1 launch + full logits HBM pass at B=64!
+// Bit-exact vs `apply_penalties_f32_kernel` + `argmax_f32_part_kernel`.
+__global__ void apply_penalties_and_argmax_part_f32_kernel(
+    float* __restrict__ logits,
+    int32_t vocab,
+    const LogitPenaltyDesc* __restrict__ descs,
+    const int32_t* __restrict__ token_ids,
+    const uint16_t* __restrict__ token_counts,
+    int32_t init_topkp_state,
+    int32_t n_splits
+) {
+    const int split = blockIdx.x;
+    const int r = blockIdx.y;
+    const int tid = threadIdx.x;
+
+    if (split == 0) {
+        if (init_topkp_state) {
+            if (tid == 0) g_topkp_cnt[r] = 1;
+            if (tid < 64) g_topkp_hist[r][tid] = (tid == 0) ? 1 : 0;
+        }
+        if (tid >= n_splits && tid < kSplitChunks) {
+            const int pad_slot = r * kSplitChunks + tid;
+            g_split_v[pad_slot] = -INFINITY;
+            g_split_i[pad_slot] = 0x7fffffff;
+        }
+    }
+
+    const int chunk = (vocab + n_splits - 1) / n_splits;
+    const int start = split * chunk;
+    const int end = min(vocab, start + chunk);
+
+    barbatos_pdl_wait();
+    float* row = barbatos_pdl_coherent(logits) + (size_t)r * vocab;
+
+    // Step 1: Apply in-place penalties/bans for entries belonging to `[start, end)`.
+    if (descs && token_ids && token_counts && start < end) {
+        const LogitPenaltyDesc d = descs[r];
+        const int n = d.n_entries;
+        if (n > 0) {
+            const float pp = d.presence_penalty;
+            const float fp = d.frequency_penalty;
+            const float rp = d.repetition_penalty;
+            const bool has_rp = (rp > 0.0f && fabsf(rp - 1.0f) > 1e-6f);
+            const bool has_bans = (d._pad0 != 0);
+            if (pp != 0.0f || fp != 0.0f || has_rp || has_bans) {
+                const int off = d.entry_offset;
+                for (int i = tid; i < n; i += blockDim.x) {
+                    const int32_t tok = token_ids[off + i];
+                    if (tok >= start && tok < end) {
+                        const uint16_t cnt = token_counts[off + i];
+                        if (cnt == 0xFFFFu) {
+                            row[tok] = -1e30f;
+                        } else if (cnt > 0) {
+                            float v = row[tok];
+                            if (has_rp) {
+                                v = (v > 0.0f) ? (v / rp) : (v * rp);
+                            }
+                            if (pp != 0.0f) {
+                                v -= pp;
+                            }
+                            if (fp != 0.0f) {
+                                v -= fp * (float)cnt;
+                            }
+                            row[tok] = v;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    // Step 2: Exact vectorized float4 argmax scan over `[start, end)`.
+    float best_v = -INFINITY;
+    int32_t best_i = 0x7fffffff;
+    if ((((uintptr_t)row) & 15u) == 0u) {
+        const int aligned_start = (start + 3) & ~3;
+        const int aligned_end = end & ~3;
+        for (int p = start + tid; p < min(aligned_start, end); p += blockDim.x) {
+            const float v = row[p];
+            if (v > best_v || (v == best_v && p < best_i)) { best_v = v; best_i = p; }
+        }
+        float4* row4 = reinterpret_cast<float4*>(row);
+        const int i4_start = aligned_start >> 2;
+        const int i4_end = aligned_end >> 2;
+        for (int i4 = i4_start + tid; i4 < i4_end; i4 += blockDim.x) {
+            const float4 v4 = row4[i4];
+            const int base = i4 << 2;
+            if (v4.x > best_v || (v4.x == best_v && base < best_i)) { best_v = v4.x; best_i = base; }
+            if (v4.y > best_v || (v4.y == best_v && base + 1 < best_i)) { best_v = v4.y; best_i = base + 1; }
+            if (v4.z > best_v || (v4.z == best_v && base + 2 < best_i)) { best_v = v4.z; best_i = base + 2; }
+            if (v4.w > best_v || (v4.w == best_v && base + 3 < best_i)) { best_v = v4.w; best_i = base + 3; }
+        }
+        for (int p = max(aligned_end, start) + tid; p < end; p += blockDim.x) {
+            const float v = row[p];
+            if (v > best_v || (v == best_v && p < best_i)) { best_v = v; best_i = p; }
+        }
+    } else {
+        for (int i = start + tid; i < end; i += blockDim.x) {
+            const float v = row[i];
+            if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
+        }
+    }
+
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, m);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, m);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+    if ((tid & 31) == 0) {
+        sm_v[tid >> 5] = best_v;
+        sm_i[tid >> 5] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = sm_v[0];
+        int32_t fi = sm_i[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                fv = sm_v[w];
+                fi = sm_i[w];
+            }
+        }
+        const int out_slot = r * kSplitChunks + split;
+        g_split_v[out_slot] = fv;
+        g_split_i[out_slot] = (fi == 0x7fffffff) ? 0 : fi;
+    }
+    barbatos_pdl_launch_dependents();
+}
+
+// Single-CTA fused apply_penalties + argmax fallback (for vocab < kSplitMinVocab or rows > kSplitMaxRows).
+__global__ void apply_penalties_and_argmax_single_cta_kernel(
+    float* __restrict__ logits,
+    int32_t* __restrict__ out_ids,
+    int32_t vocab,
+    const LogitPenaltyDesc* __restrict__ descs,
+    const int32_t* __restrict__ token_ids,
+    const uint16_t* __restrict__ token_counts
+) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    barbatos_pdl_wait();
+    float* row = barbatos_pdl_coherent(logits) + (size_t)r * vocab;
+
+    if (descs && token_ids && token_counts) {
+        const LogitPenaltyDesc d = descs[r];
+        const int n = d.n_entries;
+        if (n > 0) {
+            const float pp = d.presence_penalty;
+            const float fp = d.frequency_penalty;
+            const float rp = d.repetition_penalty;
+            const bool has_rp = (rp > 0.0f && fabsf(rp - 1.0f) > 1e-6f);
+            const bool has_bans = (d._pad0 != 0);
+            if (pp != 0.0f || fp != 0.0f || has_rp || has_bans) {
+                const int off = d.entry_offset;
+                for (int i = tid; i < n; i += blockDim.x) {
+                    const int32_t tok = token_ids[off + i];
+                    if ((uint32_t)tok < (uint32_t)vocab) {
+                        const uint16_t cnt = token_counts[off + i];
+                        if (cnt == 0xFFFFu) {
+                            row[tok] = -1e30f;
+                        } else if (cnt > 0) {
+                            float v = row[tok];
+                            if (has_rp) v = (v > 0.0f) ? (v / rp) : (v * rp);
+                            if (pp != 0.0f) v -= pp;
+                            if (fp != 0.0f) v -= fp * (float)cnt;
+                            row[tok] = v;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    float best_v = -INFINITY;
+    int32_t best_i = 0x7fffffff;
+    for (int i = tid; i < vocab; i += blockDim.x) {
+        const float v = row[i];
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, m);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, m);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float sm_v[8];
+    __shared__ int32_t sm_i[8];
+    if ((tid & 31) == 0) {
+        sm_v[tid >> 5] = best_v;
+        sm_i[tid >> 5] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = sm_v[0];
+        int32_t fi = sm_i[0];
+        for (int w = 1; w < (blockDim.x >> 5); ++w) {
+            if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                fv = sm_v[w];
+                fi = sm_i[w];
+            }
+        }
+        out_ids[r] = (fi == 0x7fffffff) ? 0 : fi;
+    }
+    barbatos_pdl_launch_dependents();
+}
+
 // Multi-CTA split-vocab Pass 2 for sample_gumbel_f32 (64 CTAs/row, float4 vectorized + PDL)
 __global__ void sample_gumbel_f32_pass2_part_kernel(
     const float* __restrict__ logits,
@@ -2544,6 +2768,76 @@ int32_t barbatos_apply_penalties_f32(
         (const LogitPenaltyDesc*)descs_dev,
         token_ids_dev,
         token_counts_dev), "apply_penalties_f32_kernel");
+}
+
+int32_t barbatos_apply_penalties_and_argmax_part_f32(
+    float* logits,
+    int32_t* out_ids,
+    int32_t rows,
+    int32_t vocab,
+    const void* descs_dev,
+    const int32_t* token_ids_dev,
+    const uint16_t* token_counts_dev,
+    const void* sample_params_dev,
+    void* stream
+) {
+    if (rows == 0 || vocab == 0) return 0;
+    if (rows < 0 || vocab < 0 || !logits || !out_ids) {
+        return set_err(cudaErrorInvalidValue, "barbatos_apply_penalties_and_argmax_part_f32 invalid args");
+    }
+    const auto* descs = (const LogitPenaltyDesc*)descs_dev;
+    // Adaptive splits keep total CTAs near ~256..512 (2-3 waves on 188 SMs) instead of 4096 CTAs at B=64,
+    // cutting redundant penalty-entry scans by 8x at B=64 while saturating GDDR7/L2 bandwidth!
+    const int32_t n_splits = (rows <= 4) ? kSplitChunks : ((rows <= 16) ? 32 : ((rows <= 32) ? 16 : 8));
+    if (sample_params_dev != nullptr) {
+        if (rows <= kSplitMaxRows && vocab >= kSplitMinVocab) {
+            cudaError_t err = barbatos_launch_pdl(
+                apply_penalties_and_argmax_part_f32_kernel,
+                dim3((uint32_t)n_splits, (uint32_t)rows), dim3(256), 0, stream,
+                logits, vocab, descs, token_ids_dev, token_counts_dev, (int32_t)1, n_splits);
+            if (err != cudaSuccess) return set_err(err, "apply_pen_argmax_part1");
+            err = barbatos_launch_pdl(
+                argmax_f32_merge_kernel, dim3((uint32_t)rows), dim3(64), 0, stream,
+                out_ids, (int32_t)0);
+            if (err != cudaSuccess) return set_err(err, "apply_pen_argmax_merge1");
+            err = barbatos_launch_pdl(
+                sample_topkp_f32_pass2_part_kernel,
+                dim3((uint32_t)kSplitChunks, (uint32_t)rows), dim3(256), 0, stream,
+                (const float*)logits, vocab, (const SampleTopKpParams*)sample_params_dev);
+            if (err != cudaSuccess) return set_err(err, "apply_pen_topkp_pass2_part");
+            err = barbatos_launch_pdl(
+                sample_topkp_f32_pass2_merge_kernel, dim3((uint32_t)rows), dim3(256), 0, stream,
+                (const float*)logits, out_ids, vocab, (const SampleTopKpParams*)sample_params_dev);
+            return set_err(err, "apply_pen_topkp_pass2_merge");
+        }
+        if (descs && token_ids_dev && token_counts_dev) {
+            cudaError_t err = barbatos_launch_pdl(
+                apply_penalties_f32_kernel, dim3((uint32_t)rows), dim3(256), 0, stream,
+                logits, vocab, descs, token_ids_dev, token_counts_dev);
+            if (err != cudaSuccess) return set_err(err, "apply_pen_small");
+        }
+        return set_err(barbatos_launch_pdl(
+            sample_topkp_f32_kernel, dim3((uint32_t)rows), dim3(256), 0, stream,
+            (const float*)logits, out_ids, vocab, (const SampleTopKpParams*)sample_params_dev),
+            "apply_pen_sample_topkp_small");
+    }
+
+    // Pure greedy argmax + penalties (sample_params_dev == nullptr)
+    if (rows <= kSplitMaxRows && vocab >= kSplitMinVocab) {
+        cudaError_t err = barbatos_launch_pdl(
+            apply_penalties_and_argmax_part_f32_kernel,
+            dim3((uint32_t)n_splits, (uint32_t)rows), dim3(256), 0, stream,
+            logits, vocab, descs, token_ids_dev, token_counts_dev, (int32_t)0, n_splits);
+        if (err != cudaSuccess) return set_err(err, "apply_pen_argmax_part_greedy");
+        err = barbatos_launch_pdl(
+            argmax_f32_merge_kernel, dim3((uint32_t)rows), dim3(64), 0, stream,
+            out_ids, (int32_t)1);
+        return set_err(err, "apply_pen_argmax_merge_greedy");
+    }
+    return set_err(barbatos_launch_pdl(
+        apply_penalties_and_argmax_single_cta_kernel, dim3((uint32_t)rows), dim3(256), 0, stream,
+        logits, out_ids, vocab, descs, token_ids_dev, token_counts_dev),
+        "apply_pen_argmax_single_cta");
 }
 
 int32_t barbatos_spec_reject_verify_f32(
