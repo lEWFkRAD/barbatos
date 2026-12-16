@@ -438,17 +438,6 @@ async fn main() -> Result<()> {
                 g.full_kv_bytes_per_token_fp8() as f64 / 1024.0,
                 g.micro_state_bytes_per_slot_fp8(8) as f64 / (1024.0 * 1024.0),
             );
-            if let Some(df) = pack.dflash2_geometry() {
-                println!(
-                    "DFlash2 Drafter: {} blocks x block_size {}, {} heads/{} KV, mask_id={}",
-                    df.block_count,
-                    df.block_size,
-                    df.head_count,
-                    df.head_count_kv,
-                    df.mask_token_id
-                );
-            }
-
             let assets = pack.tokenizer_assets()?;
             if pack.arch() != ModelArch::Qwen4Moe {
                 anyhow::bail!(
