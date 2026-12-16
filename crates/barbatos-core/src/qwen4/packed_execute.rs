@@ -17,7 +17,7 @@ use super::scratch::compute_ple_row_ids;
 use super::slot::{QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, ACTIVE_QWEN4_LOOP_FP};
 use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter};
 use super::speculative::Qwen4SpecStepResult;
-use super::{Qwen4Executor, QWEN4_BATCH_SPEC_MAX_K, QWEN4_QSA_MAX_IDX_BLOCKS};
+use super::{Qwen4Executor, QWEN4_QSA_MAX_IDX_BLOCKS};
 
 #[cfg(target_os = "linux")]
 impl Qwen4Executor {
@@ -635,7 +635,7 @@ impl Qwen4Executor {
                     bsnap.keep_lens_dev.as_ptr() as *const i32,
                     descs_ptr,
                     b_len as i32,
-                    (QWEN4_BATCH_SPEC_MAX_K - 1) as i32,
+                    super::packed_verify::layout::MAX_DRAFTS as i32,
                     ple_step_elems as i32,
                     st,
                 )

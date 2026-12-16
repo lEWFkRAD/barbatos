@@ -7,7 +7,10 @@ use barbatos_cuda_sys::{check, ffi, CudaEvent, CudaGraphExec, CudaStream, Device
 use barbatos_loader::ModelPack;
 
 use crate::qwen4::graph_probe::{Bank as GraphBank, Shape as GraphShape};
-use crate::qwen4_dflash2::{Qwen4TapMode, QDF2_BLOCK, QDF2_MAX_DRAFTS, QDF2_RING_CAP, QDF2_WIDTH};
+use crate::qwen4_dflash2::{
+    OverlapTapCommitSpec, Qwen4TapMode, QDF2_BLOCK, QDF2_MAX_DRAFTS, QDF2_RING_CAP, QDF2_TAPS,
+    QDF2_WIDTH,
+};
 use crate::qwen4_weights::{Nvfp4DenseMatrix, Qwen4HcWeights, Qwen4MixerWeights};
 
 use super::graphs::{
@@ -26,10 +29,20 @@ use super::slot::{
 };
 use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod, SpecTapRequest};
 use super::{
-    qwen4_batch_spec_max_b, qwen4_max_batch_decode, Qwen4Executor, QWEN4_BATCH_SPEC_MAX_K,
+    qwen4_batch_spec_max_b, qwen4_batch_spec_max_k, qwen4_max_batch_decode, Qwen4Executor,
     QWEN4_BATCH_SPEC_MAX_ROWS, QWEN4_MAX_BATCH_DECODE, QWEN4_MAX_EXEC_ROWS,
     QWEN4_QSA_MAX_IDX_BLOCKS,
 };
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ForwardSpecOpts {
+    /// Skip redundant 4-launch `barbatos_sample_topkp_f32` when exact rejection sampling
+    /// (`barbatos_spec_reject_verify_f32`) consumes verify logits directly.
+    pub skip_verify_sample_topkp: bool,
+    /// Optional pre-staged DFlash2 `commit_taps_batch` spec to fork onto `df2.side_stream`
+    /// right after tap #4 completes and join back before `forward_chunk_inner` exits.
+    pub overlap_tap_commit: Option<OverlapTapCommitSpec>,
+}
 
 struct ForwardCtx {
     fast: super::verify_fast::Paths,
@@ -50,6 +63,8 @@ struct ForwardCtx {
     compute_last_logits: bool,
     topk_in_stream: Option<usize>,
     capture_spec_snaps: bool,
+    skip_verify_sample_topkp: bool,
+    overlap_tap_commit: Option<OverlapTapCommitSpec>,
 }
 
 /// Returns `true` when `(p_len, b_len)` lands in one of the aligned bucketed piggyback
@@ -1524,6 +1539,35 @@ impl Qwen4Executor {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_chunk_inner(
         &mut self,
+        target: Qwen4SlotTarget<'_, '_>,
+        tokens: &[u32],
+        compute_last_logits: bool,
+        use_dpos: bool,
+        ple_preloaded: bool,
+        topk_in_stream: Option<usize>,
+        capture_spec_snaps: bool,
+        capture_dflash_taps: bool,
+        overlay: Option<&barbatos_rsi::DynamicOverlayHandle>,
+        vision: Option<&Qwen4VisionEmbeddings>,
+    ) -> Result<()> {
+        self.forward_chunk_inner_with_spec_opts(
+            target,
+            tokens,
+            compute_last_logits,
+            use_dpos,
+            ple_preloaded,
+            topk_in_stream,
+            capture_spec_snaps,
+            capture_dflash_taps,
+            overlay,
+            vision,
+            ForwardSpecOpts::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_chunk_inner_with_spec_opts(
+        &mut self,
         mut target: Qwen4SlotTarget<'_, '_>,
         tokens: &[u32],
         compute_last_logits: bool,
@@ -1534,6 +1578,7 @@ impl Qwen4Executor {
         capture_dflash_taps: bool,
         overlay: Option<&barbatos_rsi::DynamicOverlayHandle>,
         vision: Option<&Qwen4VisionEmbeddings>,
+        spec_opts: ForwardSpecOpts,
     ) -> Result<()> {
         let rows = tokens.len();
         if rows == 0 {
@@ -1620,7 +1665,7 @@ impl Qwen4Executor {
                 if slots.is_empty()
                     || slots.len() > max_b
                     || k < 2
-                    || k > QWEN4_BATCH_SPEC_MAX_K
+                    || k > qwen4_batch_spec_max_k()
                     || k - 1 > super::batch_draft_limit(slots.len(), max_b)
                     || slots.len() * (k - 1) > super::verify_snap_capacity(max_b)
                     || slots.len() * k != rows
@@ -1655,9 +1700,9 @@ impl Qwen4Executor {
                     || slots.len() > super::QWEN4_BATCH_SPEC_MAX_B_EXTENDED
                     || tr != rows
                     || tr < slots.len()
-                    || tr > QWEN4_BATCH_SPEC_MAX_ROWS
+                    || tr > super::packed_verify::layout::MAX_ROWS
                     || ts != tr - slots.len()
-                    || ts > super::QWEN4_BATCH_SPEC_MAX_SNAPS
+                    || ts > super::packed_verify::layout::MAX_SNAPS
                 {
                     bail!(
                         "Qwen4 packed-spec size mismatch: slots={} total_rows={tr} total_snaps={ts} rows={rows}",
@@ -1729,9 +1774,10 @@ impl Qwen4Executor {
                 let k = *k_steps;
                 let b_len = decode_slots.len();
                 let max_b = qwen4_batch_spec_max_b();
+                let max_k = qwen4_batch_spec_max_k();
                 let dec_rows = b_len.saturating_mul(k);
                 let draft_ok = if b_len == 1 {
-                    k - 1 < QWEN4_BATCH_SPEC_MAX_K
+                    k - 1 < max_k
                 } else {
                     k - 1 <= super::batch_draft_limit(b_len, max_b)
                 };
@@ -1739,7 +1785,7 @@ impl Qwen4Executor {
                     || b_len == 0
                     || b_len > max_b
                     || k < 2
-                    || k > QWEN4_BATCH_SPEC_MAX_K
+                    || k > max_k
                     || !draft_ok
                     || b_len * (k - 1) > super::verify_snap_capacity(max_b)
                     || dec_rows > super::verify_row_capacity(max_b)
@@ -2169,6 +2215,8 @@ impl Qwen4Executor {
             compute_last_logits,
             topk_in_stream,
             capture_spec_snaps,
+            skip_verify_sample_topkp: spec_opts.skip_verify_sample_topkp,
+            overlap_tap_commit: spec_opts.overlap_tap_commit,
         };
 
         let (mut ple_inline, mut ple_handle) =
@@ -2188,126 +2236,169 @@ impl Qwen4Executor {
         let loop_end = self.loop_cfg.loop_end;
 
         let mut next_hc_normed = false;
-        for (vi, v) in visits.iter().enumerate() {
-            let l = v.layer;
-            self.run_ple_layer_inject(
-                l,
-                &mut target,
-                &g,
-                &ctx,
-                &mut ple_inline,
-                &mut ple_handle,
-                &mut prof,
-            )?;
+        let all_taps_mask: u8 = (1u8 << QDF2_TAPS) - 1;
+        let mut taps_captured_mask: u8 = 0;
+        let mut tap_commit_forked = false;
 
-            let next_attn_tap_slot: Option<usize> =
-                tap_req.next_attn_tap_slot(l, v.pass, eff_passes, loop_start, loop_end);
-            let attn_q8_ready = self.run_attn_hc_pre(
-                l,
-                &g,
-                &ctx,
-                &mut next_hc_normed,
-                next_attn_tap_slot,
-                &mut prof,
-            )?;
+        let body_res: Result<()> = (|| {
+            for (vi, v) in visits.iter().enumerate() {
+                let l = v.layer;
+                self.run_ple_layer_inject(
+                    l,
+                    &mut target,
+                    &g,
+                    &ctx,
+                    &mut ple_inline,
+                    &mut ple_handle,
+                    &mut prof,
+                )?;
 
-            match &self.weights.layers[l].mixer {
-                Qwen4MixerWeights::Gdn(_) => {
-                    self.run_gdn_layer(
-                        l,
-                        v.linear_visit_idx.unwrap(),
-                        &mut target,
-                        &g,
-                        &ctx,
-                        attn_q8_ready,
-                        &mut prof,
-                    )?;
+                let next_attn_tap_slot: Option<usize> =
+                    tap_req.next_attn_tap_slot(l, v.pass, eff_passes, loop_start, loop_end);
+                let attn_q8_ready = self.run_attn_hc_pre(
+                    l,
+                    &g,
+                    &ctx,
+                    &mut next_hc_normed,
+                    next_attn_tap_slot,
+                    &mut prof,
+                )?;
+                if let Some(ti) = next_attn_tap_slot {
+                    taps_captured_mask |= 1u8 << ti;
+                    if !tap_commit_forked && taps_captured_mask == all_taps_mask {
+                        if let (Some(ov), Some(ref mut df2)) =
+                            (ctx.overlap_tap_commit, self.dflash2.as_mut())
+                        {
+                            df2.fork_overlapped_commit_taps_batch(ov, &self.stream)?;
+                            tap_commit_forked = true;
+                        }
+                    }
                 }
-                Qwen4MixerWeights::Qsa(_) => {
-                    self.run_qsa_layer(
-                        l,
-                        v.full_visit_idx.unwrap(),
-                        &mut target,
-                        &g,
-                        &ctx,
-                        attn_q8_ready,
-                        &mut prof,
-                    )?;
+
+                match &self.weights.layers[l].mixer {
+                    Qwen4MixerWeights::Gdn(_) => {
+                        self.run_gdn_layer(
+                            l,
+                            v.linear_visit_idx.unwrap(),
+                            &mut target,
+                            &g,
+                            &ctx,
+                            attn_q8_ready,
+                            &mut prof,
+                        )?;
+                    }
+                    Qwen4MixerWeights::Qsa(_) => {
+                        self.run_qsa_layer(
+                            l,
+                            v.full_visit_idx.unwrap(),
+                            &mut target,
+                            &g,
+                            &ctx,
+                            attn_q8_ready,
+                            &mut prof,
+                        )?;
+                    }
+                }
+
+                let ffn_q8_ready = self.run_hc_post(l, &g, &ctx, &mut prof)?;
+
+                let post_layer_tap: Option<(usize, Qwen4TapMode)> =
+                    tap_req.post_layer_tap(l, v.pass, eff_passes, loop_start, loop_end);
+                self.run_moe_layer(
+                    l,
+                    vi,
+                    &visits,
+                    &g,
+                    &ctx,
+                    ffn_q8_ready,
+                    post_layer_tap.is_some(),
+                    &mut next_hc_normed,
+                    overlay,
+                    &mut prof,
+                )?;
+                self.run_post_layer_hooks(v, &g, &ctx, post_layer_tap, &mut prof)?;
+                if let Some((ti, _)) = post_layer_tap {
+                    taps_captured_mask |= 1u8 << ti;
+                    if !tap_commit_forked && taps_captured_mask == all_taps_mask {
+                        if let (Some(ov), Some(ref mut df2)) =
+                            (ctx.overlap_tap_commit, self.dflash2.as_mut())
+                        {
+                            df2.fork_overlapped_commit_taps_batch(ov, &self.stream)?;
+                            tap_commit_forked = true;
+                        }
+                    }
                 }
             }
 
-            let ffn_q8_ready = self.run_hc_post(l, &g, &ctx, &mut prof)?;
+            match &mut target {
+                Qwen4SlotTarget::Single(slot) => {
+                    if !use_dpos {
+                        slot.pos += rows;
+                    }
+                }
+                Qwen4SlotTarget::Batch(slots) => {
+                    if !use_dpos {
+                        for s in slots.iter_mut() {
+                            s.pos += 1;
+                        }
+                    }
+                }
+                Qwen4SlotTarget::BatchSpec { slots, k_steps } => {
+                    if !use_dpos {
+                        for s in slots.iter_mut() {
+                            s.pos += *k_steps;
+                        }
+                    }
+                }
+                Qwen4SlotTarget::PackedSpec { .. } => {
+                    if !use_dpos {
+                        bail!("PackedSpec requires use_dpos=true");
+                    }
+                }
+                Qwen4SlotTarget::Mixed {
+                    prefill,
+                    prefill_rows,
+                    decode_slots,
+                } => {
+                    if !use_dpos {
+                        prefill.pos += *prefill_rows;
+                        for s in decode_slots.iter_mut() {
+                            s.pos += 1;
+                        }
+                    }
+                }
+                Qwen4SlotTarget::MixedSpec {
+                    prefill,
+                    prefill_rows,
+                    decode_slots,
+                    k_steps,
+                } => {
+                    if !use_dpos {
+                        prefill.pos += *prefill_rows;
+                        for s in decode_slots.iter_mut() {
+                            s.pos += *k_steps;
+                        }
+                    }
+                }
+            }
 
-            let post_layer_tap: Option<(usize, Qwen4TapMode)> =
-                tap_req.post_layer_tap(l, v.pass, eff_passes, loop_start, loop_end);
-            self.run_moe_layer(
-                l,
-                vi,
-                &visits,
-                &g,
-                &ctx,
-                ffn_q8_ready,
-                post_layer_tap.is_some(),
-                &mut next_hc_normed,
-                overlay,
-                &mut prof,
-            )?;
-            self.run_post_layer_hooks(v, &g, &ctx, post_layer_tap, &mut prof)?;
+            self.run_lm_head_and_verify(&g, &ctx, next_hc_normed, &mut prof)?;
+            Ok(())
+        })();
+
+        // Always join `df2.side_stream` back into `self.stream` if forked, even on error,
+        // so CUDA Graph capture never exits with an unjoined side stream.
+        if tap_commit_forked {
+            if let Some(ref df2) = self.dflash2 {
+                let join_res = df2.join_overlapped_commit_taps_batch(&self.stream);
+                body_res?;
+                join_res?;
+            } else {
+                body_res?;
+            }
+        } else {
+            body_res?;
         }
-
-        match &mut target {
-            Qwen4SlotTarget::Single(slot) => {
-                if !use_dpos {
-                    slot.pos += rows;
-                }
-            }
-            Qwen4SlotTarget::Batch(slots) => {
-                if !use_dpos {
-                    for s in slots.iter_mut() {
-                        s.pos += 1;
-                    }
-                }
-            }
-            Qwen4SlotTarget::BatchSpec { slots, k_steps } => {
-                if !use_dpos {
-                    for s in slots.iter_mut() {
-                        s.pos += *k_steps;
-                    }
-                }
-            }
-            Qwen4SlotTarget::PackedSpec { .. } => {
-                if !use_dpos {
-                    bail!("PackedSpec requires use_dpos=true");
-                }
-            }
-            Qwen4SlotTarget::Mixed {
-                prefill,
-                prefill_rows,
-                decode_slots,
-            } => {
-                if !use_dpos {
-                    prefill.pos += *prefill_rows;
-                    for s in decode_slots.iter_mut() {
-                        s.pos += 1;
-                    }
-                }
-            }
-            Qwen4SlotTarget::MixedSpec {
-                prefill,
-                prefill_rows,
-                decode_slots,
-                k_steps,
-            } => {
-                if !use_dpos {
-                    prefill.pos += *prefill_rows;
-                    for s in decode_slots.iter_mut() {
-                        s.pos += *k_steps;
-                    }
-                }
-            }
-        }
-
-        self.run_lm_head_and_verify(&g, &ctx, next_hc_normed, &mut prof)?;
         prof.report(rows, visits.len(), &self.stream);
         Ok(())
     }
@@ -2820,12 +2911,12 @@ impl Qwen4Executor {
                     }
                     Qwen4SlotTarget::BatchSpec { slots, k_steps } => {
                         let k = *k_steps;
-                        let ple_snaps_base = self
+                        let bsnap = self
                             .batch_spec
                             .as_mut()
-                            .expect("batch_spec allocated for BatchSpec")
-                            .ple_conv_snaps
-                            .as_mut_ptr() as *mut f32;
+                            .expect("batch_spec allocated for BatchSpec");
+                        let ple_snaps_base = bsnap.ple_conv_snaps.as_mut_ptr() as *mut f32;
+                        let ple_max_snaps = bsnap.ple_max_snaps as i32;
                         check(unsafe {
                             ffi::barbatos_qwen4_ple_dilated_conv_add_batch_snap_f32(
                                 self.scratch.h_cur.as_mut_ptr() as *mut f32,
@@ -2836,7 +2927,7 @@ impl Qwen4Executor {
                                 ple_snaps_base,
                                 slots.len() as i32,
                                 k as i32,
-                                (QWEN4_BATCH_SPEC_MAX_K - 1) as i32,
+                                ple_max_snaps,
                                 hc_dim,
                                 st,
                             )
@@ -2872,7 +2963,7 @@ impl Qwen4Executor {
                                         as *const ffi::BarbatosPackedLaneDesc,
                                     slots.len() as i32,
                                     *total_rows as i32,
-                                    (QWEN4_BATCH_SPEC_MAX_K - 1) as i32,
+                                    super::packed_verify::layout::MAX_DRAFTS as i32,
                                     hc_dim,
                                     st,
                                 )
@@ -2966,12 +3057,12 @@ impl Qwen4Executor {
                                 st,
                             )
                         })?;
-                        let ple_snaps_base = self
+                        let bsnap = self
                             .batch_spec
                             .as_mut()
-                            .ok_or_else(|| anyhow::anyhow!("batch_spec not allocated for MixedSpec"))?
-                            .ple_conv_snaps
-                            .as_mut_ptr() as *mut f32;
+                            .ok_or_else(|| anyhow::anyhow!("batch_spec not allocated for MixedSpec"))?;
+                        let ple_snaps_base = bsnap.ple_conv_snaps.as_mut_ptr() as *mut f32;
+                        let ple_max_snaps = bsnap.ple_max_snaps as i32;
                         check(unsafe {
                             ffi::barbatos_qwen4_ple_dilated_conv_add_batch_snap_f32(
                                 (self.scratch.h_cur.as_mut_ptr() as *mut f32).add(off),
@@ -2982,7 +3073,7 @@ impl Qwen4Executor {
                                 ple_snaps_base,
                                 decode_slots.len() as i32,
                                 k as i32,
-                                (QWEN4_BATCH_SPEC_MAX_K - 1) as i32,
+                                ple_max_snaps,
                                 hc_dim,
                                 st,
                             )
@@ -6963,16 +7054,20 @@ impl Qwen4Executor {
                     st,
                 )
             })?;
-            check(unsafe {
-                ffi::barbatos_sample_topkp_f32(
-                    vlogits_ptr as *const f32,
-                    vargmax_ptr,
-                    dec_rows_i,
-                    g.n_vocab as i32,
-                    self.scratch.sample_params_dev.as_ptr(),
-                    st,
-                )
-            })?;
+            // Skip redundant 4-launch `barbatos_sample_topkp_f32` when exact speculative rejection
+            // sampling (`barbatos_spec_reject_verify_f32`) consumes verify logits directly!
+            if !ctx.skip_verify_sample_topkp {
+                check(unsafe {
+                    ffi::barbatos_sample_topkp_f32(
+                        vlogits_ptr as *const f32,
+                        vargmax_ptr,
+                        dec_rows_i,
+                        g.n_vocab as i32,
+                        self.scratch.sample_params_dev.as_ptr(),
+                        st,
+                    )
+                })?;
+            }
             prof.lap(ProfBucket::Lm, &self.stream)?;
         } else if compute_last_logits {
             // Collapse 4 HC streams via `output_hc` for ONLY the final token row (`rows - 1`) -> direct Q8_1!

@@ -12,6 +12,11 @@ pub(super) struct Paths {
 }
 
 impl Paths {
+    #[inline]
+    pub(super) fn has_verify32(self) -> bool {
+        self.hc || self.shared || self.head || self.gemm
+    }
+
     pub(super) fn configured() -> Self {
         static CONFIG: OnceLock<Paths> = OnceLock::new();
         *CONFIG.get_or_init(|| {
@@ -27,6 +32,10 @@ impl Paths {
     }
 
     /// Geometry is (hidden width, HC count, low rank, shared FF width).
+    /// Routes ANY validated `BatchSpec { b, k }` rectangle (`2 <= b <= cap`, `2 <= k <= MAX_K`,
+    /// `rows == b * k`):
+    /// - `rows in 25..=32` -> `SinglePass32` (`verify32`, respecting per-path flags `self`)
+    /// - `rows in 33..=48` (with `SPEC24` cap) -> `Batch64` (`decode64 = true`, all fast paths on)
     pub(super) fn for_target(
         self,
         cuda: bool,
@@ -35,16 +44,20 @@ impl Paths {
         rows: usize,
         geom: (usize, usize, usize, usize),
     ) -> Self {
-        let Some((b, 2)) = spec else {
+        let Some((b, k)) = spec else {
             return Self::default();
         };
-        if !cuda || b.checked_mul(2) != Some(rows) || geom != (2048, 4, 256, 512) {
+        let eff_cap = cap.min(super::QWEN4_BATCH_SPEC_MAX_B_SPEC24);
+        if !cuda
+            || b < 2
+            || b > eff_cap
+            || !(2..=super::QWEN4_BATCH_SPEC_MAX_K).contains(&k)
+            || b.checked_mul(k) != Some(rows)
+            || geom != (2048, 4, 256, 512)
+        {
             return Self::default();
         }
-        if cap == super::QWEN4_BATCH_SPEC_MAX_B_SPEC24
-            && (super::QWEN4_BATCH_SPEC_MAX_B_EXTENDED + 1..=super::QWEN4_BATCH_SPEC_MAX_B_SPEC24)
-                .contains(&b)
-        {
+        if cap == super::QWEN4_BATCH_SPEC_MAX_B_SPEC24 && (33..=48).contains(&rows) {
             return Self {
                 hc: true,
                 shared: true,
@@ -53,12 +66,10 @@ impl Paths {
                 decode64: true,
             };
         }
-        if (cap == super::QWEN4_BATCH_SPEC_MAX_B_EXTENDED
-            || cap == super::QWEN4_BATCH_SPEC_MAX_B_SPEC24)
-            && (13..=super::QWEN4_BATCH_SPEC_MAX_B_EXTENDED).contains(&b)
-        {
+        if (25..=32).contains(&rows) {
             return Self {
                 head: self.hc && self.head,
+                decode64: false,
                 ..self
             };
         }
@@ -155,18 +166,27 @@ mod tests {
     #[test]
     fn only_supported_rectangles() {
         let off = Paths::default();
+        let decode64_all = Paths {
+            hc: true,
+            shared: true,
+            head: true,
+            gemm: true,
+            decode64: true,
+        };
         for b in 0..=32 {
-            for k in 0..=5 {
-                for cap in [6, 12, 16] {
-                    let got = ALL.for_target(true, cap, Some((b, k)), b * k, G);
-                    assert_eq!(
-                        got,
-                        if cap == 16 && k == 2 && (13..=16).contains(&b) {
-                            ALL
-                        } else {
-                            off
-                        }
-                    );
+            for k in 0..=10 {
+                for cap in [6, 12, 16, 24] {
+                    let rows = b * k;
+                    let got = ALL.for_target(true, cap, Some((b, k)), rows, G);
+                    let valid = b >= 2 && b <= cap && (2..=8).contains(&k);
+                    let expected = if valid && cap == 24 && (33..=48).contains(&rows) {
+                        decode64_all
+                    } else if valid && (25..=32).contains(&rows) {
+                        ALL
+                    } else {
+                        off
+                    };
+                    assert_eq!(got, expected, "b={b} k={k} cap={cap} rows={rows}");
                 }
             }
         }
@@ -177,6 +197,18 @@ mod tests {
                 ALL.for_target(true, 16, Some((16, 2)), r, G),
                 if r == 32 { ALL } else { off }
             );
+            assert_eq!(
+                ALL.for_target(true, 6, Some((4, 8)), r, G),
+                if r == 32 { ALL } else { off }
+            );
+            assert_eq!(
+                ALL.for_target(true, 6, Some((5, 6)), r, G),
+                if r == 30 { ALL } else { off }
+            );
+            assert_eq!(
+                ALL.for_target(true, 6, Some((6, 5)), r, G),
+                if r == 30 { ALL } else { off }
+            );
         }
         assert_eq!(ALL.for_target(true, 16, Some((usize::MAX, 2)), 32, G), off);
         for g in [
@@ -186,6 +218,7 @@ mod tests {
             (2048, 4, 256, 1024),
         ] {
             assert_eq!(ALL.for_target(true, 16, Some((13, 2)), 26, g), off);
+            assert_eq!(ALL.for_target(true, 6, Some((4, 8)), 32, g), off);
         }
     }
     #[test]
@@ -305,18 +338,26 @@ mod tests {
             decode64: true,
         };
         for b in 0..=28 {
-            for k in 0..=4 {
-                let got_off_base = off.for_target(true, 24, Some((b, k)), b * k, G);
-                let got_all_base = ALL.for_target(true, 24, Some((b, k)), b * k, G);
-                if k == 2 && (17..=24).contains(&b) {
-                    assert_eq!(got_off_base, decode64_all, "SPEC24 B={b} K=2 must force batch64");
-                    assert_eq!(got_all_base, decode64_all, "SPEC24 B={b} K=2 must force batch64");
-                } else if k == 2 && (13..=16).contains(&b) {
-                    assert_eq!(got_off_base, off);
-                    assert_eq!(got_all_base, ALL);
+            for k in 0..=8 {
+                let rows = b * k;
+                let got_off_base = off.for_target(true, 24, Some((b, k)), rows, G);
+                let got_all_base = ALL.for_target(true, 24, Some((b, k)), rows, G);
+                let valid = (2..=24).contains(&b) && (2..=8).contains(&k);
+                if valid && (33..=48).contains(&rows) {
+                    assert_eq!(
+                        got_off_base, decode64_all,
+                        "SPEC24 B={b} K={k} (rows={rows}) must force batch64"
+                    );
+                    assert_eq!(
+                        got_all_base, decode64_all,
+                        "SPEC24 B={b} K={k} (rows={rows}) must force batch64"
+                    );
+                } else if valid && (25..=32).contains(&rows) {
+                    assert_eq!(got_off_base, off, "B={b} K={k}");
+                    assert_eq!(got_all_base, ALL, "B={b} K={k}");
                 } else {
-                    assert_eq!(got_off_base, off);
-                    assert_eq!(got_all_base, off);
+                    assert_eq!(got_off_base, off, "B={b} K={k}");
+                    assert_eq!(got_all_base, off, "B={b} K={k}");
                 }
             }
         }

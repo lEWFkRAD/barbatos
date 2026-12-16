@@ -1468,7 +1468,17 @@ impl Qwen4Executor {
             let hist_dummy = [1u32, 2, 3, 4];
             for b in 2..=max_b {
                 let limit = super::batch_draft_limit(b, max_b);
-                for n_drafts in (1..=limit).rev() {
+                if limit == 0 {
+                    continue;
+                }
+                // Pre-warm the steady-state width for every B; for legacy K<=4 also warm smaller
+                // widths, while for K8 keep startup graph count compact so the cache doesn't thrash.
+                let widths: Vec<usize> = if limit > 3 {
+                    vec![limit]
+                } else {
+                    (1..=limit).rev().collect()
+                };
+                for n_drafts in widths {
                     if !has_free_vram_bytes(min_free) {
                         break;
                     }
