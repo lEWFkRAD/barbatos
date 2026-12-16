@@ -292,6 +292,28 @@ extern "C" {
     /// Safe scratch upper bound for `barbatos_qwen4_nvfp4_dense_gemm_f32`.
     #[cfg(target_os = "linux")]
     pub fn barbatos_qwen4_nvfp4_dense_scratch_bytes(rows: i32, in_dim: i32) -> usize;
+    /// Safe scratch upper bound for `barbatos_qwen4_nvfp4_shexp_fused_f32`.
+    #[cfg(target_os = "linux")]
+    pub fn barbatos_qwen4_nvfp4_shexp_scratch_bytes(rows: i32, in_dim: i32, n_ff: i32) -> usize;
+    /// Fused NVFP4 shared expert: gate + up + SwiGLU + scalar_gate + down + residual add.
+    #[cfg(target_os = "linux")]
+    pub fn barbatos_qwen4_nvfp4_shexp_fused_f32(
+        w_gate_nvfp4: *const c_void,
+        gs_gate: f32,
+        w_up_nvfp4: *const c_void,
+        gs_up: f32,
+        w_down_nvfp4: *const c_void,
+        gs_down: f32,
+        w_gate_inp_bf16: *const u16,
+        x_f32: *const f32,
+        branch_out_inout: *mut f32,
+        rows: i32,
+        out_dim: i32,
+        n_ff: i32,
+        in_dim: i32,
+        scratch: *mut c_void,
+        stream: *mut c_void,
+    ) -> i32;
     /// Elementwise FP32 SwiGLU: `out = silu(gate) * up`.
     #[cfg(target_os = "linux")]
     pub fn barbatos_qwen4_nvfp4_dense_swiglu_f32(
