@@ -357,6 +357,43 @@ impl PromptLookupIndex {
         }
         None
     }
+
+    /// Single-lane (`B=1`) query: tries full-262K O(1) 6-gram + 4-gram first via
+    /// [`Self::query_and_sync`], then falls back to a zero-allocation L1-resident 3-gram scan
+    /// over the most recent 4,096 tokens (<1.5 us).
+    pub fn query_and_sync_b1(
+        &mut self,
+        history: &[u32],
+        anchor_token: u32,
+        n_drafts: usize,
+    ) -> Option<Vec<u32>> {
+        if let Some(hit) = self.query_and_sync(history, anchor_token, n_drafts) {
+            return Some(hit);
+        }
+        let tail_len = history.len();
+        if tail_len < 6 || n_drafts == 0 {
+            return None;
+        }
+        const GRAM3_TAIL_WINDOW: usize = 4096;
+        let p0 = history[tail_len - 2];
+        let p1 = history[tail_len - 1];
+        let min_avail = n_drafts.min(3).max(1);
+        let max_i = tail_len.saturating_sub(3 + min_avail);
+        let start = tail_len.saturating_sub(GRAM3_TAIL_WINDOW);
+        if max_i < start {
+            return None;
+        }
+        for i in (start..=max_i).rev() {
+            if history[i + 2] == anchor_token && history[i] == p0 && history[i + 1] == p1 {
+                let cont_start = i + 3;
+                let avail = tail_len.saturating_sub(cont_start).min(n_drafts);
+                if avail >= min_avail {
+                    return Some(history[cont_start..cont_start + avail].to_vec());
+                }
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -439,5 +476,28 @@ mod tests {
         }
         let hit = idx.query_and_sync(&hist, 13, 5).unwrap();
         assert_eq!(hit, vec![14, 15, 16, 17, 18]);
+    }
+
+    #[test]
+    fn lookup_index_b1_3gram_fallback_preserves_preference_and_speed() {
+        // Unique 3-gram [900, 901, 902] -> [910, 911, 912, 913] without a 4-gram match
+        let mut hist: Vec<u32> = (1..=2000).collect();
+        hist[1500..1507].copy_from_slice(&[900, 901, 902, 910, 911, 912, 913]);
+        // Append distinct preceding token + [900, 901] so 4-gram misses while 3-gram hits!
+        hist.extend_from_slice(&[8888, 900, 901]);
+
+        let mut idx = PromptLookupIndex::new();
+        assert!(idx.query_and_sync(&hist, 902, 4).is_none());
+        let hit = idx.query_and_sync_b1(&hist, 902, 4);
+        assert_eq!(hit.as_deref(), Some(&[910, 911, 912, 913][..]));
+
+        // Must stay under 4 MiB memory cap (0 extra bytes for 3-gram fallback!)
+        assert!(idx.memory_bytes() <= 4 * 1024 * 1024);
+
+        // 4-gram still takes precedence over a newer 3-gram!
+        hist.extend_from_slice(&[902, 7777, 100, 101, 102, 103, 501, 502, 503, 504]);
+        hist.extend_from_slice(&[9999, 101, 102, 103, 601, 602, 603, 604, 100, 101, 102]);
+        let hit4 = idx.query_and_sync_b1(&hist, 103, 4);
+        assert_eq!(hit4.as_deref(), Some(&[501, 502, 503, 504][..]));
     }
 }

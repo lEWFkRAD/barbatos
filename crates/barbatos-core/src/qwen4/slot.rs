@@ -513,8 +513,9 @@ pub struct Qwen4SlotStateGpu {
     pub decode_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, u64, usize), CudaGraphExec>,
     /// Cached Blackwell CUDA Graphs for single-token sampled/penalized/overlay decode: keyed by `(cfg_key, slot_uid)`
     pub sampled_decode_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, u64), CudaGraphExec>,
-    /// Cached Blackwell CUDA Graphs for multi-row speculative verify (`rows = 2..=8`): keyed by `(cfg_key, slot_uid, rows)`
-    pub verify_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, u64, usize), CudaGraphExec>,
+    /// Cached Blackwell CUDA Graphs for multi-row speculative verify (`rows = 2..=8`):
+    /// keyed by `(cfg_key, slot_uid, rows, verify_mode)`.
+    pub verify_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, u64, usize, u8), CudaGraphExec>,
     pub graph_captures: u64,
     pub graph_replays: u64,
     /// Grouped per-slot speculative drafter state (DFlash2 KV ring).

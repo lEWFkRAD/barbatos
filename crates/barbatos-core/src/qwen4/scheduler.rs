@@ -1993,20 +1993,30 @@ mod tests {
         assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(1, 3, None), crate::QDF2_MAX_DRAFTS);
         assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(1, 5, Some(1)), crate::QDF2_MAX_DRAFTS);
 
-        // Default Blackwell df2_max_batch=6: B=2..=6 -> 3 drafts (K=4), B>=7 -> 0.
+        // Default Blackwell df2_max_batch=6 matches active batch_draft_limit(b, max_b); B>=7 -> 0.
+        let active_max_b = crate::qwen4::qwen4_batch_spec_max_b();
         for b in 2..=6 {
-            assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 6, None), 3);
+            assert_eq!(
+                Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 6, None),
+                crate::qwen4::batch_draft_limit(b, active_max_b)
+            );
         }
         assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap_for(7, 12, None, 6), 0);
 
         // Lower df2_max_batch=4 disables speculation at B=5..6.
         for b in 2..=4 {
-            assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 4, None), 3);
+            assert_eq!(
+                Qwen4PeerRuntime::adaptive_batch_draft_cap(b, 4, None),
+                crate::qwen4::batch_draft_limit(b, active_max_b)
+            );
         }
         assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(5, 4, None), 0);
 
         // Lower df2_max_batch=3 disables speculation at B=4..6.
-        assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(3, 3, None), 3);
+        assert_eq!(
+            Qwen4PeerRuntime::adaptive_batch_draft_cap(3, 3, None),
+            crate::qwen4::batch_draft_limit(3, active_max_b)
+        );
         assert_eq!(Qwen4PeerRuntime::adaptive_batch_draft_cap(4, 3, None), 0);
 
         // Explicit env override can further reduce the effective draft limit.
@@ -2017,27 +2027,93 @@ mod tests {
 
     #[test]
     fn wide_spec_caps_and_scratch_bounds() {
-        use crate::qwen4::{verify_row_capacity, verify_snap_capacity};
+        use crate::qwen4::{
+            batch_draft_limit_for, qwen4_batch_spec_k8_enabled, qwen4_verify32_available,
+            verify_row_capacity, verify_row_capacity_for, verify_snap_capacity,
+            verify_snap_capacity_for,
+        };
+        // Exhaustively verify pure policy across all (k8, verify32) combinations!
+        for (k8, verify32) in [(false, false), (false, true), (true, false), (true, true)] {
+            for max_b in [6, 12, 16, 24] {
+                for b in 0..=32 {
+                    let n = batch_draft_limit_for(b, max_b, k8, verify32);
+                    let expected = if !(2..=max_b).contains(&b) {
+                        0
+                    } else if !k8 {
+                        match b {
+                            2..=6 => 3,
+                            7..=8 => 2,
+                            _ => 1,
+                        }
+                    } else if verify32 {
+                        match b {
+                            2 => 7,
+                            3 => 7,
+                            4 => 7,
+                            5 => 5,
+                            6 => 4,
+                            7..=8 => 2,
+                            _ => 1,
+                        }
+                    } else {
+                        match b {
+                            2 => 7,
+                            3 => 7,
+                            4 => 5,
+                            5 => 3,
+                            6 => 3,
+                            7..=8 => 2,
+                            _ => 1,
+                        }
+                    };
+                    assert_eq!(
+                        n, expected,
+                        "k8={k8} verify32={verify32} max_b={max_b} b={b}"
+                    );
+                    if b < 2 || n == 0 {
+                        continue;
+                    }
+                    assert!(b * (1 + n) <= verify_row_capacity_for(max_b, k8, verify32));
+                    assert!(b * n <= verify_snap_capacity_for(max_b, k8, verify32));
+                    assert!(b <= crate::qwen4::draft_controller::MAX_CTRL_B);
+                    for gpu_lanes in 1..=b {
+                        assert!(
+                            crate::qwen4_dflash2::draft_fits_one_launch(gpu_lanes, n, max_b),
+                            "draft_fits_one_launch failed for gpu_lanes={gpu_lanes} n={n} max_b={max_b}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify live latched adaptive_batch_draft_cap_for matches active (k8, verify32).
+        let k8 = qwen4_batch_spec_k8_enabled();
+        let v32 = qwen4_verify32_available();
         for max_b in [6, 12, 16, 24] {
             for b in 0..=32 {
                 for configured in 1..=32 {
-                    for requested in [None, Some(0), Some(1), Some(2), Some(3), Some(usize::MAX)] {
-                        let n = Qwen4PeerRuntime::adaptive_batch_draft_cap_for(b, configured, requested, max_b);
-                        let expected = match b {
-                            1 => 7,
-                            2..=6 if b <= configured => requested.unwrap_or(3).min(3),
-                            7..=8 if max_b >= b && b <= configured => requested.unwrap_or(2).min(2),
-                            9..=24 if max_b >= b && b <= configured => requested.unwrap_or(1).min(1),
-                            _ => 0,
+                    for requested in [None, Some(0), Some(1), Some(3), Some(5), Some(7), Some(usize::MAX)] {
+                        let n = Qwen4PeerRuntime::adaptive_batch_draft_cap_for(
+                            b, configured, requested, max_b,
+                        );
+                        let cap = batch_draft_limit_for(b, max_b, k8, v32);
+                        let expected = if b == 1 {
+                            7
+                        } else if b >= 2 && b <= configured && cap > 0 {
+                            requested.unwrap_or(cap).min(cap)
+                        } else {
+                            0
                         };
-                        assert_eq!(n, expected, "B={b} cap={configured} override={requested:?} max_b={max_b}");
-                        if b < 2 || n == 0 { continue; }
+                        assert_eq!(
+                            n, expected,
+                            "B={b} cap={configured} override={requested:?} max_b={max_b}"
+                        );
+                        if b < 2 || n == 0 {
+                            continue;
+                        }
                         assert!(b * (1 + n) <= verify_row_capacity(max_b));
                         assert!(b * (1 + n) <= crate::qwen4::scratch::staged_rows(max_b));
-                        if b <= 12 { assert!(b * (1 + n) <= 24); }
-                        if b <= 16 { assert!(b * (1 + n) <= 32); }
                         assert!(b * n <= verify_snap_capacity(max_b));
-                        assert!(b <= crate::qwen4::draft_controller::MAX_CTRL_B);
                         for gpu_lanes in 1..=b {
                             assert!(crate::qwen4_dflash2::draft_fits_one_launch(gpu_lanes, n, max_b));
                         }
@@ -2081,12 +2157,18 @@ mod tests {
         assert!(!crate::qwen4_dflash2::draft_fits_one_launch(25, 1, 24));
         assert!(!crate::qwen4_dflash2::draft_fits_one_launch(17, 2, 24));
         assert!(!crate::qwen4_dflash2::draft_fits_one_launch(12, 3, 16));
-        assert!(!crate::qwen4_dflash2::draft_fits_one_launch(8, 4, 16));
+        assert!(crate::qwen4_dflash2::draft_fits_one_launch(4, 7, 6));
+        assert!(crate::qwen4_dflash2::draft_fits_one_launch(5, 5, 6));
+        assert!(crate::qwen4_dflash2::draft_fits_one_launch(6, 4, 6));
+        assert!(!crate::qwen4_dflash2::draft_fits_one_launch(9, 4, 16));
     }
 
     #[test]
     fn spec16_and_spec24_preserve_smaller_shapes_and_row_storage() {
-        use crate::qwen4::{batch_draft_limit, spec_lane_cap, verify_row_capacity, verify_snap_capacity};
+        use crate::qwen4::{
+            batch_draft_limit_for, spec_lane_cap, verify_row_capacity_for, verify_snap_capacity_for,
+        };
+        // Legacy K4 storage & row bounds (BARBATOS_QWEN4_BATCH_SPEC_K8=0)
         for (wide, extended, spec24, expected, exp_rows, exp_snaps) in [
             (false, false, false, 6, 24, 18),
             (false, true, false, 6, 24, 18),
@@ -2099,23 +2181,47 @@ mod tests {
         ] {
             let max_b = spec_lane_cap(wide, extended, spec24);
             assert_eq!(max_b, expected);
-            assert_eq!(verify_row_capacity(max_b), exp_rows);
-            assert_eq!(verify_snap_capacity(max_b), exp_snaps);
+            assert_eq!(verify_row_capacity_for(max_b, false, false), exp_rows);
+            assert_eq!(verify_snap_capacity_for(max_b, false, false), exp_snaps);
         }
-        for b in 2..=12 {
-            assert_eq!(batch_draft_limit(b, 16), batch_draft_limit(b, 12));
-            assert_eq!(batch_draft_limit(b, 24), batch_draft_limit(b, 12));
+        // K8 with verify32 available: >= 32 rows and 28 snaps (covers B=4, K=8 -> 32r / 28s)
+        assert_eq!(verify_row_capacity_for(6, true, true), 32);
+        assert_eq!(verify_row_capacity_for(12, true, true), 32);
+        assert_eq!(verify_row_capacity_for(16, true, true), 32);
+        assert_eq!(verify_row_capacity_for(24, true, true), 48);
+        for max_b in [6, 12, 16, 24] {
+            assert_eq!(verify_snap_capacity_for(max_b, true, true), 28);
         }
-        for b in 13..=16 {
-            assert_eq!(batch_draft_limit(b, 24), batch_draft_limit(b, 16));
-            assert_eq!(batch_draft_limit(b, 24), 1);
+        // K8 without verify32: 24r / 21s for max_b<=12, 32r / 21s for max_b=16, 48r / 24s for max_b=24
+        assert_eq!(verify_row_capacity_for(6, true, false), 24);
+        assert_eq!(verify_snap_capacity_for(6, true, false), 21);
+        assert_eq!(verify_snap_capacity_for(24, true, false), 24);
+
+        for (k8, v32) in [(false, false), (true, false), (true, true)] {
+            for b in 2..=12 {
+                assert_eq!(
+                    batch_draft_limit_for(b, 16, k8, v32),
+                    batch_draft_limit_for(b, 12, k8, v32)
+                );
+                assert_eq!(
+                    batch_draft_limit_for(b, 24, k8, v32),
+                    batch_draft_limit_for(b, 12, k8, v32)
+                );
+            }
+            for b in 13..=16 {
+                assert_eq!(
+                    batch_draft_limit_for(b, 24, k8, v32),
+                    batch_draft_limit_for(b, 16, k8, v32)
+                );
+                assert_eq!(batch_draft_limit_for(b, 24, k8, v32), 1);
+            }
+            for b in 17..=24 {
+                assert_eq!(batch_draft_limit_for(b, 16, k8, v32), 0);
+                assert_eq!(batch_draft_limit_for(b, 24, k8, v32), 1);
+            }
+            assert_eq!(batch_draft_limit_for(usize::MAX, usize::MAX, k8, v32), 0);
+            assert_eq!(batch_draft_limit_for(25, usize::MAX, k8, v32), 0);
         }
-        for b in 17..=24 {
-            assert_eq!(batch_draft_limit(b, 16), 0);
-            assert_eq!(batch_draft_limit(b, 24), 1);
-        }
-        assert_eq!(batch_draft_limit(usize::MAX, usize::MAX), 0);
-        assert_eq!(batch_draft_limit(25, usize::MAX), 0);
     }
 
     #[test]
@@ -2134,7 +2240,10 @@ mod tests {
         assert_eq!(mixed_spec_draft_count(true, 13, 256, 12, 16, 2048, 3, None, true, true), 0);
 
         // Eligible B=1..=24 tiers match policy caps.
-        assert_eq!(mixed_spec_draft_count(true, 1, 512, 6, 6, 2048, 7, None, true, true), 3);
+        assert_eq!(
+            mixed_spec_draft_count(true, 1, 512, 6, 6, 2048, 7, None, true, true),
+            crate::qwen4::qwen4_batch_spec_max_k() - 1
+        );
         assert_eq!(mixed_spec_draft_count(true, 1, 512, 6, 6, 2048, 2, None, true, true), 2);
         for b in 2..=6 {
             assert_eq!(mixed_spec_draft_count(true, b, 512, 6, 6, 2048, 3, None, true, true), 3);
