@@ -156,6 +156,20 @@ int32_t barbatos_apply_penalties_f32(
     void* stream
 );
 
+// Fused in-place penalties + split-vocab argmax_part (+ full top-k/p sampling when sample_params_dev != NULL).
+// Eliminates 1 launch and 1 full logits pass at B=64; bit-exact vs unfused penalties + argmax/sample_topkp.
+int32_t barbatos_apply_penalties_and_argmax_part_f32(
+    float* logits,
+    int32_t* out_ids,
+    int32_t rows,
+    int32_t vocab,
+    const void* descs_dev,
+    const int32_t* token_ids_dev,
+    const uint16_t* token_counts_dev,
+    const void* sample_params_dev,
+    void* stream
+);
+
 // GPU-side CUDA-Graph-capturable exact Leviathan et al. speculative rejection sampling verification.
 // Handles mixed-temperature batches (inv_temp <= 0 -> exact greedy; inv_temp > 0 -> exact
 // acceptance min(1, p(d_i)/q(d_i)) + exact residual max(0, p(x) - q(x)) / Z + exact bonus p(x)).
@@ -700,6 +714,45 @@ int32_t barbatos_moe_forward_overlay(
 
 // Runtime M_TILE override for large-batch NVFP4 MoE MMA (0 = auto heuristic, 32/64/128 = forced).
 void barbatos_set_moe_m_tile(int32_t m_tile);
+
+// Fused 1-launch MoE router BF16 GEMM + top-k softmax + grouped NVFP4/MXF4 prep (rows 1..=64).
+int32_t barbatos_moe_router_top8_prep_nvfp4_f32(
+    const uint16_t* w_router_bf16,
+    const float* x_f32,
+    float* router_logits_scratch,
+    int32_t* out_ids,
+    float* out_weights,
+    float* out_zero,
+    void* scratch_aux,
+    int32_t rows,
+    int32_t n_embd,
+    int32_t n_expert,
+    int32_t k,
+    int32_t prep_mode,
+    void* stream
+);
+
+// End-to-end fused Qwen4 NVFP4 MoE (router+top8+prep + up + down = 3 launches/layer, rows 1..=64).
+int32_t barbatos_moe_router_top8_forward_overlay_f32(
+    const uint16_t* w_router_bf16,
+    const float* x_f32,
+    float* router_logits_scratch,
+    int32_t* out_ids,
+    float* out_weights,
+    const uint64_t* expert_ptrs,
+    float* scratch_gu,
+    float* out_f32,
+    void* scratch_aux,
+    int32_t rows,
+    int32_t n_embd,
+    int32_t n_ff,
+    int32_t n_expert,
+    int32_t k,
+    int32_t quant_type,
+    float gate_softcap,
+    float up_softcap,
+    void* stream
+);
 
 // ---- DFlash2 Block-8 Speculative Drafter Kernels (dflash2.cu) ----
 
@@ -2169,6 +2222,25 @@ int32_t barbatos_qwen4_nvfp4_dense_gemm_q8_1_f32(
     void* stream
 );
 size_t barbatos_qwen4_nvfp4_dense_scratch_bytes(int32_t rows, int32_t in_dim);
+size_t barbatos_qwen4_nvfp4_shexp_scratch_bytes(int32_t rows, int32_t in_dim, int32_t n_ff);
+// Fused NVFP4 shared expert: gate + up + SwiGLU + scalar_gate + down + residual add (3-4 launches total).
+int32_t barbatos_qwen4_nvfp4_shexp_fused_f32(
+    const void* w_gate_nvfp4,
+    float gs_gate,
+    const void* w_up_nvfp4,
+    float gs_up,
+    const void* w_down_nvfp4,
+    float gs_down,
+    const uint16_t* w_gate_inp_bf16,
+    const float* x_f32,
+    float* branch_out_inout,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t n_ff,
+    int32_t in_dim,
+    void* scratch,
+    void* stream
+);
 // Elementwise SwiGLU: out[i] = silu(gate[i]) * up[i] over n FP32 elements.
 int32_t barbatos_qwen4_nvfp4_dense_swiglu_f32(
     const float* gate,

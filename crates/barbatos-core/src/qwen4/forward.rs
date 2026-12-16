@@ -235,6 +235,35 @@ fn qwen4_gdn_fuse_conv_enabled() -> bool {
     })
 }
 
+/// Opt-out env gate for Wave 3 fused 1-launch MoE `router + top8_softmax + grouped_prep`
+/// (`BARBATOS_QWEN4_FUSED_MOE_ROUTER=1`, default ON).
+#[inline]
+fn fused_moe_router_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let router_on = match std::env::var("BARBATOS_QWEN4_FUSED_MOE_ROUTER") {
+            Ok(v) => v != "0" && !v.eq_ignore_ascii_case("false"),
+            Err(_) => true,
+        };
+        let mma_on = match std::env::var("BARBATOS_DISABLE_MOE_MMA") {
+            Ok(v) => v.is_empty() || v == "0",
+            Err(_) => true,
+        };
+        router_on && mma_on
+    })
+}
+
+/// Opt-out env gate for Wave 3 fused `apply_penalties + argmax_part`
+/// (`BARBATOS_QWEN4_FUSED_PEN_ARGMAX=1`, default ON).
+#[inline]
+pub(super) fn fused_pen_argmax_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("BARBATOS_QWEN4_FUSED_PEN_ARGMAX") {
+        Ok(v) => v != "0" && !v.eq_ignore_ascii_case("false"),
+        Err(_) => true,
+    })
+}
+
 /// Decides whether the final layer's HC residual inject should fuse `output_hc.norm`
 /// + Q8_1 quantization (`hc_inject_rmsnorm_q8_*`) so `run_lm_head_and_verify` can skip
 /// the standalone `hc_group_rmsnorm_q8_multi_f32` launch.
@@ -245,7 +274,7 @@ fn should_fuse_last_layer_output_hc(
     compute_last_logits: bool,
     is_batch: bool,
     rows: usize,
-    has_output_q8_soa: bool,
+    has_fast_output_head: bool,
     has_output_hc_q8: bool,
 ) -> bool {
     if !has_output_hc_q8 {
@@ -255,7 +284,8 @@ fn should_fuse_last_layer_output_hc(
         return true;
     }
     compute_last_logits
-        && (rows == 1 || (is_batch && rows <= super::QWEN4_MAX_BATCH_DECODE_128 && has_output_q8_soa))
+        && (rows == 1
+            || (is_batch && rows <= super::QWEN4_MAX_BATCH_DECODE_128 && has_fast_output_head))
 }
 
 impl ForwardProf {
@@ -484,6 +514,81 @@ fn nvfp4_dense_dispatch_q8_1(
 }
 
 impl Qwen4Executor {
+    /// Apply in-place logit penalties + top-k/top-p/min-p sampling on `scratch.batch_logits` -> `scratch.sample_out_ids`.
+    pub(super) fn apply_penalties_and_sample_batch_logits(
+        &mut self,
+        rows: i32,
+        vocab: i32,
+        st: *mut std::ffi::c_void,
+    ) -> Result<()> {
+        let logits = self.scratch.batch_logits.as_mut_ptr() as *mut f32;
+        let out_ids = self.scratch.sample_out_ids.as_mut_ptr() as *mut i32;
+        self.apply_penalties_and_sample_topkp(logits, out_ids, rows, vocab, st)
+    }
+
+    /// Apply in-place logit penalties + top-k/top-p/min-p sampling on `scratch.logits` -> `scratch.sample_out_ids`.
+    pub(super) fn apply_penalties_and_sample_single_logits(
+        &mut self,
+        vocab: i32,
+        st: *mut std::ffi::c_void,
+    ) -> Result<()> {
+        let logits = self.scratch.logits.as_mut_ptr() as *mut f32;
+        let out_ids = self.scratch.sample_out_ids.as_mut_ptr() as *mut i32;
+        self.apply_penalties_and_sample_topkp(logits, out_ids, 1, vocab, st)
+    }
+
+    /// Apply in-place logit penalties + top-k/top-p/min-p sampling, using the fused
+    /// `barbatos_apply_penalties_and_argmax_part_f32` kernel by default (`BARBATOS_QWEN4_FUSED_PEN_ARGMAX=1`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_penalties_and_sample_topkp(
+        &self,
+        logits: *mut f32,
+        out_ids: *mut i32,
+        rows: i32,
+        vocab: i32,
+        st: *mut std::ffi::c_void,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if fused_pen_argmax_enabled() {
+            check(unsafe {
+                ffi::barbatos_apply_penalties_and_argmax_part_f32(
+                    logits,
+                    out_ids,
+                    rows,
+                    vocab,
+                    self.scratch.pen_descs_dev.as_ptr(),
+                    self.scratch.pen_ids_dev.as_ptr() as *const i32,
+                    self.scratch.pen_counts_dev.as_ptr() as *const u16,
+                    self.scratch.sample_params_dev.as_ptr(),
+                    st,
+                )
+            })?;
+            return Ok(());
+        }
+        check(unsafe {
+            ffi::barbatos_apply_penalties_f32(
+                logits,
+                rows,
+                vocab,
+                self.scratch.pen_descs_dev.as_ptr(),
+                self.scratch.pen_ids_dev.as_ptr() as *const i32,
+                self.scratch.pen_counts_dev.as_ptr() as *const u16,
+                st,
+            )
+        })?;
+        check(unsafe {
+            ffi::barbatos_sample_topkp_f32(
+                logits as *const f32,
+                out_ids,
+                rows,
+                vocab,
+                self.scratch.sample_params_dev.as_ptr(),
+                st,
+            )
+        })?;
+        Ok(())
+    }
+
     fn run_hc_pre(
         g: &barbatos_loader::Qwen4ModelGeometry,
         scratch: &mut Qwen4Scratch,
@@ -1312,28 +1417,7 @@ impl Qwen4Executor {
                             None,
                         )
                         .and_then(|()| {
-                            check(unsafe {
-                                ffi::barbatos_apply_penalties_f32(
-                                    self.scratch.batch_logits.as_mut_ptr() as *mut f32,
-                                    b_len as i32,
-                                    n_vocab,
-                                    self.scratch.pen_descs_dev.as_ptr(),
-                                    self.scratch.pen_ids_dev.as_ptr() as *const i32,
-                                    self.scratch.pen_counts_dev.as_ptr() as *const u16,
-                                    st,
-                                )
-                            })?;
-                            check(unsafe {
-                                ffi::barbatos_sample_topkp_f32(
-                                    self.scratch.batch_logits.as_ptr() as *const f32,
-                                    self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
-                                    b_len as i32,
-                                    n_vocab,
-                                    self.scratch.sample_params_dev.as_ptr(),
-                                    st,
-                                )
-                            })?;
-                            Ok(())
+                            self.apply_penalties_and_sample_batch_logits(b_len as i32, n_vocab, st)
                         });
                     measurement.recorded();
                     let exec = CudaGraphExec::end_capture(&self.stream);
@@ -1389,27 +1473,7 @@ impl Qwen4Executor {
                     overlay,
                     None,
                 )?;
-                check(unsafe {
-                    ffi::barbatos_apply_penalties_f32(
-                        self.scratch.batch_logits.as_mut_ptr() as *mut f32,
-                        b_len as i32,
-                        n_vocab,
-                        self.scratch.pen_descs_dev.as_ptr(),
-                        self.scratch.pen_ids_dev.as_ptr() as *const i32,
-                        self.scratch.pen_counts_dev.as_ptr() as *const u16,
-                        st,
-                    )
-                })?;
-                check(unsafe {
-                    ffi::barbatos_sample_topkp_f32(
-                        self.scratch.batch_logits.as_ptr() as *const f32,
-                        self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
-                        b_len as i32,
-                        n_vocab,
-                        self.scratch.sample_params_dev.as_ptr(),
-                        st,
-                    )
-                })?;
+                self.apply_penalties_and_sample_batch_logits(b_len as i32, n_vocab, st)?;
             }
             prefill_slot.pos += p_len;
             for s in decode_slots.iter_mut() {
@@ -1433,27 +1497,11 @@ impl Qwen4Executor {
                 None,
             )?;
 
-            check(unsafe {
-                ffi::barbatos_apply_penalties_f32(
-                    self.scratch.batch_logits.as_mut_ptr() as *mut f32,
-                    b_len as i32,
-                    self.weights.geometry.n_vocab as i32,
-                    self.scratch.pen_descs_dev.as_ptr(),
-                    self.scratch.pen_ids_dev.as_ptr() as *const i32,
-                    self.scratch.pen_counts_dev.as_ptr() as *const u16,
-                    self.stream.raw(),
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_sample_topkp_f32(
-                    self.scratch.batch_logits.as_ptr() as *const f32,
-                    self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
-                    b_len as i32,
-                    self.weights.geometry.n_vocab as i32,
-                    self.scratch.sample_params_dev.as_ptr(),
-                    self.stream.raw(),
-                )
-            })?;
+            self.apply_penalties_and_sample_batch_logits(
+                b_len as i32,
+                self.weights.geometry.n_vocab as i32,
+                self.stream.raw(),
+            )?;
         }
 
         self.scratch.sample_out_ids.copy_to_host_async(
@@ -6411,75 +6459,26 @@ impl Qwen4Executor {
         let compute_last_logits = ctx.compute_last_logits;
         let st = self.stream.raw();
         let lw = &self.weights.layers[l];
-        // Router consumes FP32 activations directly (Pitfall #6!)
-        let router_route = super::verify_dispatch::bf16_gemm32_route(
-            cfg!(target_os = "linux"),
-            ctx.fast.decode64 || super::verify_fast::bf16_gemm32_enabled(),
-            ctx.fast.decode64,
-            rows,
-            g.n_expert,
-            h_dim as usize,
-        );
-        super::verify_dispatch::launch_bf16_gemm(
-            router_route,
-            lw.ffn_gate_inp.as_ptr() as *const u16,
-            self.scratch.branch_in.as_ptr() as *const f32,
-            self.scratch.router_logits.as_mut_ptr() as *mut f32,
-            rows_i,
-            g.n_expert as i32,
-            h_dim,
-            st,
-        )?;
         let layer_expert_ptrs = overlay
             .or(self.active_overlay.as_deref())
             .and_then(|ov| ov.layer_ptr_buf(lw.layer))
             .unwrap_or(&lw.expert_ptrs);
-        if rows == 1 && lw.experts_quant_type == 40 {
+        #[cfg(target_os = "linux")]
+        let ran_fused_router = if fused_moe_router_enabled()
+            && lw.experts_quant_type == 40
+            && (1..=64).contains(&rows)
+            && h_dim == 2048
+            && g.n_ff_exp == 512
+            && g.n_expert == 256
+            && g.n_expert_used == 8
+        {
             check(unsafe {
-                ffi::barbatos_moe_route_softmax_zero_1row(
-                    self.scratch.router_logits.as_ptr() as *const f32,
+                ffi::barbatos_moe_router_top8_forward_overlay_f32(
+                    lw.ffn_gate_inp.as_ptr() as *const u16,
+                    self.scratch.branch_in.as_ptr() as *const f32,
+                    self.scratch.router_logits.as_mut_ptr() as *mut f32,
                     self.scratch.exp_ids.as_mut_ptr() as *mut i32,
                     self.scratch.exp_weights.as_mut_ptr() as *mut f32,
-                    self.scratch.branch_out.as_mut_ptr() as *mut f32,
-                    h_dim,
-                    g.n_expert as i32,
-                    g.n_expert_used as i32,
-                    st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_moe_forward_nvfp4_1row_prezeroed(
-                    self.scratch.branch_in.as_ptr() as *const f32,
-                    self.scratch.exp_ids.as_ptr() as *const i32,
-                    self.scratch.exp_weights.as_ptr() as *const f32,
-                    layer_expert_ptrs.as_ptr() as *const u64,
-                    self.scratch.moe_scratch_gu.as_mut_ptr() as *mut f32,
-                    self.scratch.branch_out.as_mut_ptr() as *mut f32,
-                    h_dim,
-                    g.n_ff_exp as i32,
-                    g.n_expert_used as i32,
-                    0.0,
-                    0.0,
-                    st,
-                )
-            })?;
-        } else {
-            check(unsafe {
-                ffi::barbatos_moe_route_softmax(
-                    self.scratch.router_logits.as_ptr() as *const f32,
-                    self.scratch.exp_ids.as_mut_ptr() as *mut i32,
-                    self.scratch.exp_weights.as_mut_ptr() as *mut f32,
-                    rows_i,
-                    g.n_expert as i32,
-                    g.n_expert_used as i32,
-                    st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_moe_forward_overlay(
-                    self.scratch.branch_in.as_ptr() as *const f32,
-                    self.scratch.exp_ids.as_ptr() as *const i32,
-                    self.scratch.exp_weights.as_ptr() as *const f32,
                     layer_expert_ptrs.as_ptr() as *const u64,
                     self.scratch.moe_scratch_gu.as_mut_ptr() as *mut f32,
                     self.scratch.branch_out.as_mut_ptr() as *mut f32,
@@ -6487,6 +6486,7 @@ impl Qwen4Executor {
                     rows_i,
                     h_dim,
                     g.n_ff_exp as i32,
+                    g.n_expert as i32,
                     g.n_expert_used as i32,
                     lw.experts_quant_type,
                     0.0, // NO softcaps in Qwen4!
@@ -6494,9 +6494,97 @@ impl Qwen4Executor {
                     st,
                 )
             })?;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let ran_fused_router = false;
+
+        if !ran_fused_router {
+            // Router consumes FP32 activations directly (Pitfall #6!)
+            let router_route = super::verify_dispatch::bf16_gemm32_route(
+                cfg!(target_os = "linux"),
+                ctx.fast.decode64 || super::verify_fast::bf16_gemm32_enabled(),
+                ctx.fast.decode64,
+                rows,
+                g.n_expert,
+                h_dim as usize,
+            );
+            super::verify_dispatch::launch_bf16_gemm(
+                router_route,
+                lw.ffn_gate_inp.as_ptr() as *const u16,
+                self.scratch.branch_in.as_ptr() as *const f32,
+                self.scratch.router_logits.as_mut_ptr() as *mut f32,
+                rows_i,
+                g.n_expert as i32,
+                h_dim,
+                st,
+            )?;
+            if rows == 1 && lw.experts_quant_type == 40 {
+                check(unsafe {
+                    ffi::barbatos_moe_route_softmax_zero_1row(
+                        self.scratch.router_logits.as_ptr() as *const f32,
+                        self.scratch.exp_ids.as_mut_ptr() as *mut i32,
+                        self.scratch.exp_weights.as_mut_ptr() as *mut f32,
+                        self.scratch.branch_out.as_mut_ptr() as *mut f32,
+                        h_dim,
+                        g.n_expert as i32,
+                        g.n_expert_used as i32,
+                        st,
+                    )
+                })?;
+                check(unsafe {
+                    ffi::barbatos_moe_forward_nvfp4_1row_prezeroed(
+                        self.scratch.branch_in.as_ptr() as *const f32,
+                        self.scratch.exp_ids.as_ptr() as *const i32,
+                        self.scratch.exp_weights.as_ptr() as *const f32,
+                        layer_expert_ptrs.as_ptr() as *const u64,
+                        self.scratch.moe_scratch_gu.as_mut_ptr() as *mut f32,
+                        self.scratch.branch_out.as_mut_ptr() as *mut f32,
+                        h_dim,
+                        g.n_ff_exp as i32,
+                        g.n_expert_used as i32,
+                        0.0,
+                        0.0,
+                        st,
+                    )
+                })?;
+            } else {
+                check(unsafe {
+                    ffi::barbatos_moe_route_softmax(
+                        self.scratch.router_logits.as_ptr() as *const f32,
+                        self.scratch.exp_ids.as_mut_ptr() as *mut i32,
+                        self.scratch.exp_weights.as_mut_ptr() as *mut f32,
+                        rows_i,
+                        g.n_expert as i32,
+                        g.n_expert_used as i32,
+                        st,
+                    )
+                })?;
+                check(unsafe {
+                    ffi::barbatos_moe_forward_overlay(
+                        self.scratch.branch_in.as_ptr() as *const f32,
+                        self.scratch.exp_ids.as_ptr() as *const i32,
+                        self.scratch.exp_weights.as_ptr() as *const f32,
+                        layer_expert_ptrs.as_ptr() as *const u64,
+                        self.scratch.moe_scratch_gu.as_mut_ptr() as *mut f32,
+                        self.scratch.branch_out.as_mut_ptr() as *mut f32,
+                        self.scratch.moe_scratch_aux.as_mut_ptr(),
+                        rows_i,
+                        h_dim,
+                        g.n_ff_exp as i32,
+                        g.n_expert_used as i32,
+                        lw.experts_quant_type,
+                        0.0, // NO softcaps in Qwen4!
+                        0.0,
+                        st,
+                    )
+                })?;
+            }
         }
         prof.lap(ProfBucket::MoeR, &self.stream)?;
-        // Shared expert: NVFP4 dense path when enabled, else fused Q8_0 paths.
+        // Shared expert: fused 3-4 launch NVFP4 dense path when enabled, else fused Q8_0 paths.
         if let (
             Some(gate_w),
             Some(up_w),
@@ -6506,73 +6594,108 @@ impl Qwen4Executor {
             lw.ffn_up_shexp_nvfp4.as_ref(),
             lw.ffn_down_shexp_nvfp4.as_ref(),
         ) {
-            // gate/up consume FP32 branch_in -> [rows, n_ff] FP32
-            nvfp4_dense_dispatch(
-                gate_w,
-                self.scratch.branch_in.as_ptr() as *const f32,
-                self.scratch.shexp_h.as_mut_ptr() as *mut f32,
-                rows_i,
-                self.scratch.moe_scratch_aux.as_mut_ptr(),
-                self.scratch.moe_scratch_aux.bytes(),
-                st,
-            )?;
-            let up_buf = self.scratch.qkv_silu.as_mut_ptr() as *mut f32;
-            nvfp4_dense_dispatch(
-                up_w,
-                self.scratch.branch_in.as_ptr() as *const f32,
-                up_buf,
-                rows_i,
-                self.scratch.moe_scratch_aux.as_mut_ptr(),
-                self.scratch.moe_scratch_aux.bytes(),
-                st,
-            )?;
             let n_ff = g.n_ff_shared as i32;
-            let n = rows_i * n_ff;
             #[cfg(target_os = "linux")]
-            check(unsafe {
-                ffi::barbatos_qwen4_nvfp4_dense_swiglu_f32(
-                    self.scratch.shexp_h.as_ptr() as *const f32,
-                    up_buf as *const f32,
-                    self.scratch.shexp_h.as_mut_ptr() as *mut f32,
-                    n,
-                    st,
-                )
-            })?;
+            let used_fused_nvfp4_shexp = {
+                let need = unsafe {
+                    ffi::barbatos_qwen4_nvfp4_shexp_scratch_bytes(rows_i, h_dim, n_ff)
+                };
+                if need <= self.scratch.moe_scratch_aux.bytes() {
+                    check(unsafe {
+                        ffi::barbatos_qwen4_nvfp4_shexp_fused_f32(
+                            gate_w.buf.as_ptr(),
+                            gate_w.global_scale,
+                            up_w.buf.as_ptr(),
+                            up_w.global_scale,
+                            down_w.buf.as_ptr(),
+                            down_w.global_scale,
+                            lw.ffn_gate_inp_shexp.as_ptr() as *const u16,
+                            self.scratch.branch_in.as_ptr() as *const f32,
+                            self.scratch.branch_out.as_mut_ptr() as *mut f32,
+                            rows_i,
+                            h_dim,
+                            n_ff,
+                            h_dim,
+                            self.scratch.moe_scratch_aux.as_mut_ptr(),
+                            st,
+                        )
+                    })?;
+                    true
+                } else {
+                    false
+                }
+            };
             #[cfg(not(target_os = "linux"))]
-            {
-                let _ = n;
-                anyhow::bail!("NVFP4 SwiGLU requires Linux CUDA");
-            }
-            nvfp4_dense_dispatch(
-                down_w,
-                self.scratch.shexp_h.as_ptr() as *const f32,
-                self.scratch.shexp_out.as_mut_ptr() as *mut f32,
-                rows_i,
-                self.scratch.moe_scratch_aux.as_mut_ptr(),
-                self.scratch.moe_scratch_aux.bytes(),
-                st,
-            )?;
-            check(unsafe {
-                ffi::barbatos_bf16_gemm_f32(
-                    lw.ffn_gate_inp_shexp.as_ptr() as *const u16,
+            let used_fused_nvfp4_shexp = false;
+
+            if !used_fused_nvfp4_shexp {
+                // Fallback when scratch is too small for fused shexp
+                nvfp4_dense_dispatch(
+                    gate_w,
                     self.scratch.branch_in.as_ptr() as *const f32,
-                    self.scratch.shexp_scalar.as_mut_ptr() as *mut f32,
+                    self.scratch.shexp_h.as_mut_ptr() as *mut f32,
                     rows_i,
-                    1,
-                    h_dim,
+                    self.scratch.moe_scratch_aux.as_mut_ptr(),
+                    self.scratch.moe_scratch_aux.bytes(),
                     st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_shared_expert_gate_add_f32(
-                    self.scratch.branch_out.as_mut_ptr() as *mut f32,
-                    self.scratch.shexp_out.as_ptr() as *const f32,
-                    self.scratch.shexp_scalar.as_ptr() as *const f32,
+                )?;
+                let up_buf = self.scratch.qkv_silu.as_mut_ptr() as *mut f32;
+                nvfp4_dense_dispatch(
+                    up_w,
+                    self.scratch.branch_in.as_ptr() as *const f32,
+                    up_buf,
                     rows_i,
-                    h_dim,
+                    self.scratch.moe_scratch_aux.as_mut_ptr(),
+                    self.scratch.moe_scratch_aux.bytes(),
                     st,
-                )
-            })?;
+                )?;
+                let n = rows_i * n_ff;
+                #[cfg(target_os = "linux")]
+                check(unsafe {
+                    ffi::barbatos_qwen4_nvfp4_dense_swiglu_f32(
+                        self.scratch.shexp_h.as_ptr() as *const f32,
+                        up_buf as *const f32,
+                        self.scratch.shexp_h.as_mut_ptr() as *mut f32,
+                        n,
+                        st,
+                    )
+                })?;
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = n;
+                    anyhow::bail!("NVFP4 SwiGLU requires Linux CUDA");
+                }
+                nvfp4_dense_dispatch(
+                    down_w,
+                    self.scratch.shexp_h.as_ptr() as *const f32,
+                    self.scratch.shexp_out.as_mut_ptr() as *mut f32,
+                    rows_i,
+                    self.scratch.moe_scratch_aux.as_mut_ptr(),
+                    self.scratch.moe_scratch_aux.bytes(),
+                    st,
+                )?;
+                check(unsafe {
+                    ffi::barbatos_bf16_gemm_f32(
+                        lw.ffn_gate_inp_shexp.as_ptr() as *const u16,
+                        self.scratch.branch_in.as_ptr() as *const f32,
+                        self.scratch.shexp_scalar.as_mut_ptr() as *mut f32,
+                        rows_i,
+                        1,
+                        h_dim,
+                        st,
+                    )
+                })?;
+                check(unsafe {
+                    ffi::barbatos_shared_expert_gate_add_f32(
+                        self.scratch.branch_out.as_mut_ptr() as *mut f32,
+                        self.scratch.shexp_out.as_ptr() as *const f32,
+                        self.scratch.shexp_scalar.as_ptr() as *const f32,
+                        rows_i,
+                        h_dim,
+                        st,
+                    )
+                })?;
+            }
         } else if rows == 1 && h_dim <= 2048 && g.n_ff_shared <= 1024 {
             let gate_q8 = lw
                 .ffn_gate_shexp
@@ -6760,7 +6883,7 @@ impl Qwen4Executor {
                 compute_last_logits,
                 ctx.is_batch,
                 rows,
-                self.weights.output_q8_soa.is_some(),
+                self.weights.output_q8_soa.is_some() || self.weights.output_nvfp4.is_some(),
                 self.weights.output_hc.down_q8_soa.is_some()
                     && self.weights.output_hc.up_q8_soa.is_some(),
             ) {
@@ -6963,12 +7086,15 @@ impl Qwen4Executor {
             let dec_h_cur_ptr = unsafe {
                 (self.scratch.h_cur.as_ptr() as *const f32).add(mixed_p * (hc_dim as usize))
             };
+            let has_fast_out =
+                self.weights.output_q8_soa.is_some() || self.weights.output_nvfp4.is_some();
+            let need_fp32_out = self.weights.output_nvfp4.is_some();
             let out_q8_multi = dec_rows >= 1
                 && (dec_rows <= QWEN4_MAX_BATCH_DECODE || ctx.fast.decode64)
                 && hc_c == 4
                 && (h_dim & 31) == 0
                 && g.hc_lowrank == 256
-                && self.weights.output_q8_soa.is_some()
+                && has_fast_out
                 && self.weights.output_hc.down_q8_soa.is_some()
                 && self.weights.output_hc.up_q8_soa.is_some();
             if out_q8_multi {
@@ -7001,7 +7127,7 @@ impl Qwen4Executor {
                         hc_c,
                         hc_dim,
                         false,
-                        false,
+                        need_fp32_out,
                     )?;
                 } else {
                     check(unsafe {
@@ -7019,12 +7145,17 @@ impl Qwen4Executor {
                             st,
                         )
                     })?;
+                    let mixed_dst = if need_fp32_out {
+                        self.scratch.branch_in.as_mut_ptr() as *mut f32
+                    } else {
+                        std::ptr::null_mut()
+                    };
                     check(unsafe {
                         ffi::barbatos_qwen4_hc_up_q8_mix_q8_multi_f32(
                             hc.up_q8_soa.as_ref().unwrap().as_ptr(),
                             self.scratch.hc_z.as_ptr() as *const f32,
                             self.scratch.h_norm.as_ptr() as *const f32,
-                            std::ptr::null_mut(),
+                            mixed_dst,
                             self.scratch.q8_act.as_mut_ptr(),
                             dec_rows_i,
                             h_dim,
@@ -7076,15 +7207,27 @@ impl Qwen4Executor {
             }
             prof.lap(ProfBucket::Hc, &self.stream)?;
             if let Some(ref out_nv) = self.weights.output_nvfp4 {
-                nvfp4_dense_dispatch(
-                    out_nv,
-                    self.scratch.branch_in.as_ptr() as *const f32,
-                    self.scratch.batch_logits.as_mut_ptr() as *mut f32,
-                    dec_rows_i,
-                    self.scratch.moe_scratch_aux.as_mut_ptr(),
-                    self.scratch.moe_scratch_aux.bytes(),
-                    st,
-                )?;
+                if out_q8_multi && dec_rows <= 3 {
+                    nvfp4_dense_dispatch_q8_1(
+                        out_nv,
+                        self.scratch.q8_act.as_ptr(),
+                        self.scratch.batch_logits.as_mut_ptr() as *mut f32,
+                        dec_rows_i,
+                        self.scratch.moe_scratch_aux.as_mut_ptr(),
+                        self.scratch.moe_scratch_aux.bytes(),
+                        st,
+                    )?;
+                } else {
+                    nvfp4_dense_dispatch(
+                        out_nv,
+                        self.scratch.branch_in.as_ptr() as *const f32,
+                        self.scratch.batch_logits.as_mut_ptr() as *mut f32,
+                        dec_rows_i,
+                        self.scratch.moe_scratch_aux.as_mut_ptr(),
+                        self.scratch.moe_scratch_aux.bytes(),
+                        st,
+                    )?;
+                }
             } else if let Some(ref out_q8) = self.weights.output_q8_soa {
                 if !out_q8_multi {
                     check(unsafe {
@@ -7141,12 +7284,15 @@ impl Qwen4Executor {
             let dec_h_cur_ptr = unsafe {
                 (self.scratch.h_cur.as_ptr() as *const f32).add(mixed_p * (hc_dim as usize))
             };
+            let has_fast_out =
+                self.weights.output_q8_soa.is_some() || self.weights.output_nvfp4.is_some();
+            let need_fp32_out = self.weights.output_nvfp4.is_some();
             let out_q8_multi = dec_rows >= 2
                 && (dec_rows <= QWEN4_MAX_BATCH_DECODE || ctx.fast.head || ctx.fast.decode64)
                 && hc_c == 4
                 && (h_dim & 31) == 0
                 && g.hc_lowrank == 256
-                && self.weights.output_q8_soa.is_some()
+                && has_fast_out
                 && self.weights.output_hc.down_q8_soa.is_some()
                 && self.weights.output_hc.up_q8_soa.is_some();
             if out_q8_multi {
@@ -7177,7 +7323,7 @@ impl Qwen4Executor {
                     ctx.hc_c,
                     ctx.hc_dim,
                     false,
-                    false,
+                    need_fp32_out,
                 )?;
             } else {
                 if mixed_p > 0 {
@@ -7239,15 +7385,27 @@ impl Qwen4Executor {
                 )
             };
             if let Some(ref out_nv) = self.weights.output_nvfp4 {
-                nvfp4_dense_dispatch(
-                    out_nv,
-                    self.scratch.branch_in.as_ptr() as *const f32,
-                    vlogits_ptr,
-                    dec_rows_i,
-                    self.scratch.moe_scratch_aux.as_mut_ptr(),
-                    self.scratch.moe_scratch_aux.bytes(),
-                    st,
-                )?;
+                if out_q8_multi && dec_rows <= 3 {
+                    nvfp4_dense_dispatch_q8_1(
+                        out_nv,
+                        self.scratch.q8_act.as_ptr(),
+                        vlogits_ptr,
+                        dec_rows_i,
+                        self.scratch.moe_scratch_aux.as_mut_ptr(),
+                        self.scratch.moe_scratch_aux.bytes(),
+                        st,
+                    )?;
+                } else {
+                    nvfp4_dense_dispatch(
+                        out_nv,
+                        self.scratch.branch_in.as_ptr() as *const f32,
+                        vlogits_ptr,
+                        dec_rows_i,
+                        self.scratch.moe_scratch_aux.as_mut_ptr(),
+                        self.scratch.moe_scratch_aux.bytes(),
+                        st,
+                    )?;
+                }
             } else if let Some(ref out_q8) = self.weights.output_q8_soa {
                 if !out_q8_multi {
                     check(unsafe {
@@ -7291,30 +7449,28 @@ impl Qwen4Executor {
                     )
                 })?;
             }
-            check(unsafe {
-                ffi::barbatos_apply_penalties_f32(
-                    vlogits_ptr,
-                    dec_rows_i,
-                    g.n_vocab as i32,
-                    self.scratch.pen_descs_dev.as_ptr(),
-                    self.scratch.pen_ids_dev.as_ptr() as *const i32,
-                    self.scratch.pen_counts_dev.as_ptr() as *const u16,
-                    st,
-                )
-            })?;
             // Skip redundant 4-launch `barbatos_sample_topkp_f32` when exact speculative rejection
             // sampling (`barbatos_spec_reject_verify_f32`) consumes verify logits directly!
-            if !ctx.skip_verify_sample_topkp {
+            if ctx.skip_verify_sample_topkp {
                 check(unsafe {
-                    ffi::barbatos_sample_topkp_f32(
-                        vlogits_ptr as *const f32,
-                        vargmax_ptr,
+                    ffi::barbatos_apply_penalties_f32(
+                        vlogits_ptr,
                         dec_rows_i,
                         g.n_vocab as i32,
-                        self.scratch.sample_params_dev.as_ptr(),
+                        self.scratch.pen_descs_dev.as_ptr(),
+                        self.scratch.pen_ids_dev.as_ptr() as *const i32,
+                        self.scratch.pen_counts_dev.as_ptr() as *const u16,
                         st,
                     )
                 })?;
+            } else {
+                self.apply_penalties_and_sample_topkp(
+                    vlogits_ptr,
+                    vargmax_ptr,
+                    dec_rows_i,
+                    g.n_vocab as i32,
+                    st,
+                )?;
             }
             prof.lap(ProfBucket::Lm, &self.stream)?;
         } else if compute_last_logits {
@@ -7322,7 +7478,7 @@ impl Qwen4Executor {
             let out_q8_ready = hc_c == 4
                 && (h_dim & 31) == 0
                 && g.hc_lowrank == 256
-                && self.weights.output_q8_soa.is_some()
+                && (self.weights.output_q8_soa.is_some() || self.weights.output_nvfp4.is_some())
                 && self.weights.output_hc.down_q8_soa.is_some()
                 && self.weights.output_hc.up_q8_soa.is_some();
             let last_h_ptr = if out_q8_ready {
@@ -7392,15 +7548,27 @@ impl Qwen4Executor {
             prof.lap(ProfBucket::Hc, &self.stream)?;
             // Compute logits for the final token row only (`rows - 1`)
             if let Some(ref out_nv) = self.weights.output_nvfp4 {
-                nvfp4_dense_dispatch(
-                    out_nv,
-                    last_h_ptr,
-                    self.scratch.logits.as_mut_ptr() as *mut f32,
-                    1,
-                    self.scratch.moe_scratch_aux.as_mut_ptr(),
-                    self.scratch.moe_scratch_aux.bytes(),
-                    st,
-                )?;
+                if out_q8_ready {
+                    nvfp4_dense_dispatch_q8_1(
+                        out_nv,
+                        self.scratch.q8_act.as_ptr(),
+                        self.scratch.logits.as_mut_ptr() as *mut f32,
+                        1,
+                        self.scratch.moe_scratch_aux.as_mut_ptr(),
+                        self.scratch.moe_scratch_aux.bytes(),
+                        st,
+                    )?;
+                } else {
+                    nvfp4_dense_dispatch(
+                        out_nv,
+                        last_h_ptr,
+                        self.scratch.logits.as_mut_ptr() as *mut f32,
+                        1,
+                        self.scratch.moe_scratch_aux.as_mut_ptr(),
+                        self.scratch.moe_scratch_aux.bytes(),
+                        st,
+                    )?;
+                }
             } else if let Some(ref out_q8) = self.weights.output_q8_soa {
                 if !out_q8_ready {
                     check(unsafe {
@@ -7701,27 +7869,10 @@ impl Qwen4Executor {
             )?;
         }
         self.stage_penalties_for_single_slot(slot, sampling, 1)?;
-        check(unsafe {
-            ffi::barbatos_apply_penalties_f32(
-                self.scratch.logits.as_mut_ptr() as *mut f32,
-                1,
-                self.weights.geometry.n_vocab as i32,
-                self.scratch.pen_descs_dev.as_ptr(),
-                self.scratch.pen_ids_dev.as_ptr() as *const i32,
-                self.scratch.pen_counts_dev.as_ptr() as *const u16,
-                self.stream.raw(),
-            )
-        })?;
-        check(unsafe {
-            ffi::barbatos_sample_topkp_f32(
-                self.scratch.logits.as_ptr() as *const f32,
-                self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
-                1,
-                self.weights.geometry.n_vocab as i32,
-                self.scratch.sample_params_dev.as_ptr(),
-                self.stream.raw(),
-            )
-        })?;
+        self.apply_penalties_and_sample_single_logits(
+            self.weights.geometry.n_vocab as i32,
+            self.stream.raw(),
+        )?;
         let mut out_id = [0i32; 1];
         unsafe {
             self.scratch.sample_out_ids.copy_to_host_async(
@@ -7894,27 +8045,10 @@ impl Qwen4Executor {
             )?;
         }
         self.stage_penalties_for_single_slot(slot, sampling, 1)?;
-        check(unsafe {
-            ffi::barbatos_apply_penalties_f32(
-                self.scratch.logits.as_mut_ptr() as *mut f32,
-                1,
-                self.weights.geometry.n_vocab as i32,
-                self.scratch.pen_descs_dev.as_ptr(),
-                self.scratch.pen_ids_dev.as_ptr() as *const i32,
-                self.scratch.pen_counts_dev.as_ptr() as *const u16,
-                self.stream.raw(),
-            )
-        })?;
-        check(unsafe {
-            ffi::barbatos_sample_topkp_f32(
-                self.scratch.logits.as_ptr() as *const f32,
-                self.scratch.sample_out_ids.as_mut_ptr() as *mut i32,
-                1,
-                self.weights.geometry.n_vocab as i32,
-                self.scratch.sample_params_dev.as_ptr(),
-                self.stream.raw(),
-            )
-        })?;
+        self.apply_penalties_and_sample_single_logits(
+            self.weights.geometry.n_vocab as i32,
+            self.stream.raw(),
+        )?;
         let mut out_id = [0i32; 1];
         unsafe {
             self.scratch.sample_out_ids.copy_to_host_async(
@@ -7975,6 +8109,13 @@ mod graphed_piggyback_tests {
         assert!(!should_fuse_last_layer_output_hc(
             false, 0, true, true, 128, true, false
         ));
+    }
+
+    #[test]
+    fn wave3_env_gates_default_enabled() {
+        // Default ON for opt-out Wave 3 gates (unless explicitly set to 0/false in env).
+        assert!(super::fused_moe_router_enabled());
+        assert!(super::fused_pen_argmax_enabled());
     }
 
     #[test]

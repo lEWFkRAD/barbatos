@@ -118,6 +118,18 @@ extern "C" {
         token_counts_dev: *const u16,
         stream: *mut c_void,
     ) -> i32;
+    #[cfg(target_os = "linux")]
+    pub fn barbatos_apply_penalties_and_argmax_part_f32(
+        logits: *mut f32,
+        out_ids: *mut i32,
+        rows: i32,
+        vocab: i32,
+        descs_dev: *const c_void,
+        token_ids_dev: *const i32,
+        token_counts_dev: *const u16,
+        sample_params_dev: *const c_void,
+        stream: *mut c_void,
+    ) -> i32;
     #[cfg(not(target_os = "macos"))]
     pub fn barbatos_spec_reject_verify_f32(
         verify_logits: *const f32,
