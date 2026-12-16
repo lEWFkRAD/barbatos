@@ -1,28 +1,12 @@
-//! Looped execution engine, weights, unified cognitive runtime, and DFlash2 speculator.
+//! Looped Qwen4-35B-A3B execution runtime, weights, and DFlash2 speculator.
 
-pub mod coupling;
-pub mod dflash2;
-pub mod dual_motor;
-pub mod executor;
 pub mod qwen4;
 pub mod qwen4_dflash2;
 pub mod qwen4_weights;
-pub mod runtime;
-pub mod weights;
+pub mod session_types;
 
-pub use coupling::{
-    BarycenterCommit, ByteTrieArena, EvoiAction, EvoiConfig, EvoiDecision, EvoiState,
-    PlatosKeyBridge,
-};
-pub use dflash2::{Dflash2Runtime, Dflash2Weights, SpeculationStats, DF2_MAX_DRAFTS};
-pub use dual_motor::{
-    DecodePauseGuard, DualCostLedger, DualMotorCoordinator, MotorId, Qwen4PeerRuntime,
-    Qwen4TirOptions, RequestJournalEntry, ThreePoolTokenBudget,
-};
-pub use executor::{
-    sample_token, BatchDecodeItem, Inkling2Executor, LoopScheduleMode,
-    MicroSlotTables, PagedKvArenaGpu, SlotMicroGpu, MAX_BATCH_DECODE, MAX_EXEC_ROWS,
-};
+pub use qwen4::runtime::Qwen4PeerRuntime;
+pub use qwen4::tir_runner::Qwen4TirOptions;
 pub use qwen4::{
     compute_ple_row_ids, KvQuant, Qwen4DraftBackend, Qwen4Drafter, Qwen4Executor, Qwen4LoopConfig,
     Qwen4SamplingParams, Qwen4SlotStateGpu, Qwen4SpecSlotState, Qwen4SpecStepResult,
@@ -37,5 +21,4 @@ pub use qwen4_weights::{
     Qwen4GdnWeights, Qwen4HcWeights, Qwen4LayerWeights, Qwen4MixerWeights, Qwen4PleLayerWeights,
     Qwen4QsaWeights, Qwen4Weights,
 };
-pub use runtime::{ChatTurnRequest, EngineConfig, EngineEvent, BarbatosEngine, TurnPriority};
-pub use weights::{Inkling2Weights, LayerWeights, LoopCtrlWeights};
+pub use session_types::{ChatTurnRequest, EngineEvent, TurnPriority};

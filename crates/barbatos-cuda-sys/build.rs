@@ -241,18 +241,10 @@ fn collect_cuda_sources(
         println!("cargo:rerun-if-changed={}", hdr.display());
     }
 
-    let inkling2_enabled = env::var_os("CARGO_FEATURE_INKLING2").is_some();
     let mut cu_files: Vec<PathBuf> = std::fs::read_dir(src_dir)
         .expect("read cuda/src")
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("cu"))
-        .filter(|p| {
-            if inkling2_enabled {
-                return true;
-            }
-            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            !matches!(stem, "inkling_ops" | "attention" | "dflash2")
-        })
         .collect();
     cu_files.sort();
 
@@ -314,9 +306,7 @@ fn is_strict_fp32_unit(stem: &str) -> bool {
             | "qwen4_gdn"
             | "qwen4_qsa"
             | "device"
-            | "attention"
-            | "dual_ops"
-            | "dflash2"
+            | "qwen4_shared_ops"
             | "qwen4_dflash2"
     )
 }

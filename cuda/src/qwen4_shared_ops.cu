@@ -1,9 +1,9 @@
-// barbatos/cuda/src/dual_ops.cu
-// Barbatos Twin-Reactor primitives:
-//   - barbatos_embed_bf16_f32:            plain BF16 token embedding gather (no RMSNorm, for Qwen4)
+// barbatos/cuda/src/qwen4_shared_ops.cu
+// Shared strict-FP32 Qwen4 primitives:
+//   - barbatos_rmsnorm_multi_f32:         multi-slot vectorized RMSNorm + fused Q8_1
+//   - barbatos_embed_bf16_f32:            plain BF16 token embedding gather
 //   - barbatos_shared_expert_gate_add_f32: out[r, c] += sigmoid(gate[r]) * shexp[r, c]
-//   - barbatos_topk_logits_f32:           <2 us GPU Top-K (K <= 64) + exact probs + Shannon entropy + top-2 margin
-//   - barbatos_platos_key_inject_f32:     Level 3 diversity-preserving zero-init orthogonal bridge injection
+//   - barbatos_topk_logits_f32:           <2 us GPU Top-K (K <= 64) + exact probs + entropy + margin
 
 #include "barbatos_cuda.h"
 #include "barbatos_pdl.cuh"
@@ -619,73 +619,105 @@ __global__ void __launch_bounds__(256) topk_logits_f32_kernel(
     }
 }
 
-// Level 3 Plato's Key diversity-preserving gated residual injection:
-//   g = g_max * sigmoid(gate_logit + bias_g) * (1 - lambda_div * max(0, cos(h, peer))^2)
-//   h_inout[r, c] += g * peer_proj[r, c]
-// Grid: (rows), Block: 256
-__global__ void __launch_bounds__(256) platos_key_inject_kernel(
-    float* __restrict__ h_inout,
-    const float* __restrict__ peer_proj,
-    const float* __restrict__ gate_logit,
-    int32_t dim,
-    float g_max,
-    float bias_g,
-    float lambda_div
-) {
-    const int r = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    float* h = h_inout + (size_t)r * dim;
-    const float* p = peer_proj + (size_t)r * dim;
 
-    float dot = 0.0f, nh = 0.0f, np = 0.0f;
-    for (int c = tid; c < dim; c += 256) {
-        const float hv = h[c];
-        const float pv = p[c];
-        dot = fmaf(hv, pv, dot);
-        nh = fmaf(hv, hv, nh);
-        np = fmaf(pv, pv, np);
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    return v;
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
+    return v;
+}
+
+struct __align__(16) SmemQ8_1 {
+    int32_t qs[8];
+    float d;
+    float _pad[3];
+};
+
+
+// Single-read multi-slot vectorized RMSNorm + fused in-register Q8_1 quantization (keeps x hot in SMEM!)
+__global__ void __launch_bounds__(256) rmsnorm_multi_f32_kernel(
+    const float* __restrict__ x_base,
+    const float* __restrict__ w0,
+    const float* __restrict__ w1,
+    const float* __restrict__ w2,
+    float* __restrict__ out_base,
+    SmemQ8_1* __restrict__ q8_out_base,
+    int32_t rows,
+    int32_t dim,
+    float eps
+) {
+    __shared__ float s_x[2304];
+    __shared__ float red[8];
+    const int r = blockIdx.x;
+    const int s = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const size_t slot_stride = (size_t)rows * dim;
+    const float* src = x_base + (size_t)s * slot_stride + (size_t)r * dim;
+    float* dst = out_base ? (out_base + (size_t)s * slot_stride + (size_t)r * dim) : nullptr;
+    const float* w = (s == 0) ? w0 : (s == 1 ? w1 : w2);
+
+    const int n4 = dim >> 2;
+    const float4* s4 = reinterpret_cast<const float4*>(src);
+    float4* sx4 = reinterpret_cast<float4*>(s_x);
+    barbatos_pdl_wait();
+    float ss = 0.0f;
+    for (int i = tid; i < n4; i += 256) {
+        const float4 v = s4[i];
+        if (dim <= 2304) sx4[i] = v;
+        ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
     }
-    dot = warp_sum_d(dot);
-    nh = warp_sum_d(nh);
-    np = warp_sum_d(np);
-    __shared__ float s_dot[8], s_nh[8], s_np[8], s_g;
-    if (lane == 0) {
-        s_dot[warp] = dot;
-        s_nh[warp] = nh;
-        s_np[warp] = np;
+    ss = warp_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.0f;
+#pragma unroll
+        for (int wi = 0; wi < 8; ++wi) t += red[wi];
+        red[0] = rsqrtf(t / (float)dim + eps);
     }
     __syncthreads();
-    if (warp == 0) {
-        float td = (lane < 8) ? s_dot[lane] : 0.0f;
-        float th = (lane < 8) ? s_nh[lane] : 0.0f;
-        float tp = (lane < 8) ? s_np[lane] : 0.0f;
-        td = warp_sum_d(td);
-        th = warp_sum_d(th);
-        tp = warp_sum_d(tp);
-        if (lane == 0) {
-            const float cos_sim = (th > 0.0f && tp > 0.0f)
-                ? fminf(1.0f, fmaxf(-1.0f, td * rsqrtf(th) * rsqrtf(tp)))
-                : 0.0f;
-            // Anti-aligned / contradictory peer vectors (cos < 0) must NOT be injected,
-            // while orthogonal complementary vectors (cos == 0) retain full injection weight!
-            if (cos_sim < -1e-4f) {
-                s_g = 0.0f;
-            } else {
-                const float pos_cos = fmaxf(0.0f, cos_sim);
-                const float div_damp = fmaxf(0.0f, 1.0f - lambda_div * pos_cos * pos_cos);
-                const float sig = 1.0f / (1.0f + expf(-(gate_logit[r] + bias_g)));
-                s_g = g_max * sig * div_damp;
-            }
+    const float inv = red[0];
+    const float* x_rd = (dim <= 2304) ? s_x : src;
+    barbatos_pdl_launch_dependents();
+
+    if (q8_out_base) {
+        const int n_blocks = dim >> 5;
+        SmemQ8_1* qdst = q8_out_base + ((size_t)s * rows + r) * n_blocks;
+        for (int b = warp; b < n_blocks; b += 8) {
+            const int c = (b << 5) + lane;
+            const float val = x_rd[c] * inv * w[c];
+            if (dst) dst[c] = val;
+            const float amax = warp_max(fabsf(val));
+            const float d = amax / 127.0f;
+            const float inv_d = d > 0.0f ? (127.0f / amax) : 0.0f;
+            int32_t qi = max(-127, min(127, __float2int_rn(val * inv_d))) & 0xFF;
+            int32_t q1 = __shfl_down_sync(0xffffffffu, qi, 1);
+            int32_t q2 = __shfl_down_sync(0xffffffffu, qi, 2);
+            int32_t q3 = __shfl_down_sync(0xffffffffu, qi, 3);
+            if ((lane & 3) == 0) qdst[b].qs[lane >> 2] = qi | (q1 << 8) | (q2 << 16) | (q3 << 24);
+            if (lane == 0) qdst[b].d = d;
+        }
+    } else if (dst) {
+        const float4* x4 = reinterpret_cast<const float4*>(x_rd);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        float4* d4 = reinterpret_cast<float4*>(dst);
+        for (int i = tid; i < n4; i += 256) {
+            const float4 v = x4[i];
+            const float4 wv = w4[i];
+            d4[i] = make_float4(v.x * inv * wv.x, v.y * inv * wv.y, v.z * inv * wv.z, v.w * inv * wv.w);
         }
     }
-    __syncthreads();
-    const float g = s_g;
-    for (int c = tid; c < dim; c += 256) {
-        h[c] = fmaf(g, p[c], h[c]);
-    }
 }
+
+// Prepares Q, R (clipped + optional log-scaled), and K, V (4-tap short conv + key clip / value RMSNorm)
+// and writes K, V directly into SWA Ring or Paged Full-Attention FP8 Page Pool.
 
 }  // namespace
 
@@ -758,21 +790,24 @@ int32_t barbatos_topk_logits_f32(
         logits, out_ids, out_probs, out_entropy, out_margin, vocab, k);
 }
 
-int32_t barbatos_platos_key_inject_f32(
-    float* h_inout,
-    const float* peer_proj,
-    const float* gate_logit,
+int32_t barbatos_rmsnorm_multi_f32(
+    const float* x_base,
+    const float* w0,
+    const float* w1,
+    const float* w2,
+    float* out_base,
+    void* q8_1_out_base,
+    int32_t n_slots,
     int32_t rows,
     int32_t dim,
-    float g_max,
-    float bias_g,
-    float lambda_div,
+    float eps,
     void* stream
 ) {
-    if (rows <= 0 || dim <= 0) return 0;
-    return (int32_t)barbatos_launch_pdl(
-        platos_key_inject_kernel, dim3((unsigned)rows), dim3(256), 0, stream,
-        h_inout, peer_proj, gate_logit, dim, g_max, bias_g, lambda_div);
+    if (rows <= 0 || n_slots <= 0) return 0;
+    if (n_slots > 3 || dim <= 0) return (int32_t)cudaErrorInvalidValue;
+    dim3 grid(rows, n_slots);
+    return (int32_t)barbatos_launch_pdl(rmsnorm_multi_f32_kernel, grid, dim3(256), 0, stream,
+        x_base, w0, w1, w2, out_base, (SmemQ8_1*)q8_1_out_base, rows, dim, eps);
 }
 
 }  // extern "C"

@@ -7,7 +7,6 @@ use anyhow::Result;
 use barbatos_loader::{BasaltContainer, ModelPack, Qwen4Tokenizer};
 use parking_lot::Mutex;
 
-use crate::dual_motor::DualMotorCoordinator;
 use crate::qwen4_weights::Qwen4Weights;
 
 use super::scheduler::Qwen4BatchQueue;
@@ -79,7 +78,6 @@ pub struct Qwen4PeerRuntime {
     pub pack_sha256: String,
     pub ink_sha256: String,
     pub tokenizer: Arc<Qwen4Tokenizer>,
-    pub coordinator: Arc<DualMotorCoordinator>,
     pub(super) exec: parking_lot::FairMutex<Qwen4Executor>,
     /// Multi-slot KV/recurrent pool (`BARBATOS_QWEN4_SLOTS`, default 5 dual / 12 standalone):
     /// concurrent Qwen4 chat lanes with independent GDN/QSA KV + true continuous batching!
@@ -125,8 +123,6 @@ pub struct Qwen4PeerRuntime {
     pub(super) neural_pulse: parking_lot::RwLock<Qwen4NeuralPulseState>,
     /// Cached `Qwen4Executor::df2_max_batch` (`BARBATOS_DF2_MAX_BATCH`) for lock-free batch policy lookup.
     pub(super) df2_max_batch: usize,
-    /// Optional Level-3 GPU-resident Plato's Key Bridge (`2304 <-> 2048`, ~18 MiB BF16 VRAM)
-    pub(super) platos_key: Mutex<Option<crate::coupling::PlatosKeyGpu>>,
     /// Optional isolated `0600` Unix-socket Tier-1 TIR worker client (`tir_worker.py`).
     pub(super) worker_client: Mutex<Option<Arc<barbatos_tir::TirWorkerClient>>>,
     /// Lock-free / non-blocking snapshot of DFlash2 & CUDA graph telemetry so `/v1/status`
@@ -143,9 +139,6 @@ pub struct Qwen4PeerRuntime {
     pub(super) default_passes: std::sync::atomic::AtomicUsize,
     /// Maximum loop passes (`1..=3`) that GPU slot & snapshot buffers were allocated for.
     pub(super) max_passes: usize,
-    /// When true (Dual-Motor mode), reserves `slots[n-1]` (capped at 65K ctx) for inter-motor calls.
-    /// When false (standalone Qwen4 mode), ALL `n` slots are full-context chat lanes!
-    pub(super) reserve_peer_slot: bool,
     /// Live zero-restart `BARBRSI2` surgical MoE expert overlay registry for Qwen4-35B-A3B.
     pub(super) rsi_overlays: Arc<barbatos_rsi::DynamicOverlayRegistry>,
     /// Immutable vision tower geometry cached lock-free at load time.
@@ -190,18 +183,25 @@ impl Qwen4PeerRuntime {
         ink_sha256: String,
         journal_path: Option<PathBuf>,
     ) -> Result<Arc<Self>> {
-        Self::load_inner(pack_path, max_ctx, max_passes, ink_sha256, journal_path, true)
+        Self::load_inner_kv(pack_path, max_ctx, max_passes, ink_sha256, journal_path, KvQuant::Fp8)
     }
 
-    /// Load standalone Qwen4-35B-A3B without Motor A (Inkling): allocates ALL `BARBATOS_QWEN4_SLOTS`
-    /// (default 12 in standalone mode, up to 32) at full `max_ctx` with zero reserved peer tail slot.
+    /// Load standalone Qwen4-35B-A3B: allocates ALL `BARBATOS_QWEN4_SLOTS`
+    /// (default 12 in standalone mode, up to 32) at full `max_ctx`.
     pub fn load_standalone_with_max_passes(
         pack_path: &Path,
         max_ctx: usize,
         max_passes: usize,
         journal_path: Option<PathBuf>,
     ) -> Result<Arc<Self>> {
-        Self::load_inner(pack_path, max_ctx, max_passes, String::new(), journal_path, false)
+        Self::load_inner_kv(
+            pack_path,
+            max_ctx,
+            max_passes,
+            String::new(),
+            journal_path,
+            KvQuant::Fp8,
+        )
     }
 
     /// Standalone load with an explicit KV storage format for the slot pool.
@@ -218,27 +218,7 @@ impl Qwen4PeerRuntime {
             max_passes,
             String::new(),
             journal_path,
-            false,
             kv_quant,
-        )
-    }
-
-    fn load_inner(
-        pack_path: &Path,
-        max_ctx: usize,
-        max_passes: usize,
-        ink_sha256: String,
-        journal_path: Option<PathBuf>,
-        reserve_peer_slot: bool,
-    ) -> Result<Arc<Self>> {
-        Self::load_inner_kv(
-            pack_path,
-            max_ctx,
-            max_passes,
-            ink_sha256,
-            journal_path,
-            reserve_peer_slot,
-            KvQuant::Fp8,
         )
     }
 
@@ -248,8 +228,7 @@ impl Qwen4PeerRuntime {
         max_ctx: usize,
         max_passes: usize,
         ink_sha256: String,
-        journal_path: Option<PathBuf>,
-        reserve_peer_slot: bool,
+        _journal_path: Option<PathBuf>,
         kv_quant: KvQuant,
     ) -> Result<Arc<Self>> {
         let max_passes = max_passes.clamp(1, 3);
@@ -282,8 +261,6 @@ impl Qwen4PeerRuntime {
         let caps = barbatos_cuda_sys::backend_caps();
         let default_slots = if caps.default_qwen4_slots <= 1 {
             1
-        } else if reserve_peer_slot {
-            5
         } else {
             caps.default_qwen4_slots
         };
@@ -303,16 +280,9 @@ impl Qwen4PeerRuntime {
         let mut slot_uids = Vec::with_capacity(n_slots);
         let mut chat_max_ctx = max_ctx;
         for idx in 0..n_slots {
-            // In Dual-Motor mode (reserve_peer_slot && n_slots >= 2), the last slot is dedicated
-            // exclusively to `eval_topk_sync` (Dual-Barycenter); capping it at 65K saves ~4.75 GiB VRAM!
-            let slot_ctx = if reserve_peer_slot && n_slots >= 2 && idx == n_slots - 1 {
-                max_ctx.min(65536)
-            } else {
-                max_ctx
-            };
             let s = Qwen4SlotStateGpu::alloc_for_passes_kv(
                 &weights,
-                slot_ctx,
+                max_ctx,
                 max_passes,
                 &stream,
                 kv_quant,
@@ -351,29 +321,12 @@ impl Qwen4PeerRuntime {
         let vision_cfg = exec.weights.vision.as_ref().map(|t| t.cfg);
         let n_embd = exec.weights.geometry.n_embd;
         let image_token_id = exec.weights.geometry.image_token_id.map(|i| i as u32);
-        // Match `ext_slots_b` and `callee_slots_b` to actual physical slots.
-        let ext_slots_b = if !reserve_peer_slot || n_slots <= 1 {
-            n_slots.max(1)
-        } else {
-            n_slots - 1
-        };
-        let callee_slots_b = 1;
-        let coordinator = Arc::new(DualMotorCoordinator::new(
-            10,
-            2,
-            ext_slots_b,
-            callee_slots_b,
-            ink_sha256.clone(),
-            qwen_sha.clone(),
-            journal_path,
-        ));
         let rt = Arc::new(Self {
             model_name,
             max_ctx: chat_max_ctx,
             pack_sha256: qwen_sha,
             ink_sha256,
             tokenizer,
-            coordinator,
             exec: parking_lot::FairMutex::new(exec),
             slots,
             slot_pick_mu: Mutex::new(()),
@@ -407,7 +360,6 @@ impl Qwen4PeerRuntime {
             last_neural_sample_ms: std::sync::atomic::AtomicU64::new(0),
             neural_pulse: parking_lot::RwLock::new(Qwen4NeuralPulseState::default()),
             df2_max_batch,
-            platos_key: Mutex::new(None),
             worker_client: Mutex::new(None),
             dflash2_stats_cache: Mutex::new(None),
             dflash2_batch_stats_cache: Mutex::new(None),
@@ -418,7 +370,6 @@ impl Qwen4PeerRuntime {
             spec_method_cache: std::sync::atomic::AtomicU8::new(init_spec_method),
             default_passes: std::sync::atomic::AtomicUsize::new(init_passes),
             max_passes,
-            reserve_peer_slot,
             rsi_overlays,
             vision_cfg,
             n_embd,
@@ -561,24 +512,6 @@ impl Qwen4PeerRuntime {
         } else {
             *self.dflash2_batch_stats_cache.lock()
         }
-    }
-
-    /// Load and upload a version-pinned `.pkey` Level-3 Plato's Key Bridge (`2304 <-> 2048`) to GPU.
-    pub fn attach_platos_key_file(&self, pkey_path: &Path) -> Result<usize> {
-        let bridge = crate::coupling::PlatosKeyBridge::load_file(
-            pkey_path,
-            Some(&self.ink_sha256),
-            Some(&self.pack_sha256),
-        )?;
-        let exec = self.exec.lock();
-        let gpu = crate::coupling::PlatosKeyGpu::upload(&bridge, &exec.stream)?;
-        let vram = gpu.vram_bytes();
-        *self.platos_key.lock() = Some(gpu);
-        Ok(vram)
-    }
-
-    pub fn platos_key_loaded(&self) -> bool {
-        self.platos_key.lock().is_some()
     }
 
     /// Attach an isolated `0600` Unix-socket Tier-1 TIR worker client (`tir_worker.py`) to Qwen4.

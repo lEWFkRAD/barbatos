@@ -1337,11 +1337,7 @@ impl Qwen4PeerRuntime {
     }
 
     pub fn num_chat_lanes(&self) -> usize {
-        if !self.reserve_peer_slot || self.slots.len() <= 1 {
-            self.slots.len()
-        } else {
-            self.slots.len() - 1
-        }
+        self.slots.len()
     }
 
     pub fn active_turns_count(&self) -> usize {

@@ -17,8 +17,8 @@ use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use barbatos_core::qwen4::ResponseFormatSpec;
 use barbatos_core::{
-    BarbatosEngine, ChatTurnRequest, EngineEvent, LoopScheduleMode, Qwen4PeerRuntime,
-    Qwen4SamplingParams, Qwen4TirOptions, TurnPriority,
+    ChatTurnRequest, EngineEvent, Qwen4PeerRuntime, Qwen4SamplingParams, Qwen4TirOptions,
+    TurnPriority,
 };
 use barbatos_cuda_sys::GpuInfo;
 use barbatos_rsi::OverlayId;
@@ -291,52 +291,27 @@ impl StandaloneQwen4State {
 }
 
 #[derive(Clone)]
-pub enum ServerBackend {
-    Engine(Arc<BarbatosEngine>),
-    Qwen4Standalone(Arc<StandaloneQwen4State>),
-}
+pub struct ServerBackend(Arc<StandaloneQwen4State>);
 
 impl ServerBackend {
     fn security_gate(&self) -> &TirSecurityGate {
-        match self {
-            ServerBackend::Engine(e) => &e.security_gate,
-            ServerBackend::Qwen4Standalone(q) => &q.security_gate,
-        }
+        &self.0.security_gate
     }
 
     fn device_id(&self) -> i32 {
-        match self {
-            ServerBackend::Engine(e) => e.gpu_info.device_id,
-            ServerBackend::Qwen4Standalone(q) => q.gpu_info.device_id,
-        }
+        self.0.gpu_info.device_id
     }
 
     fn primary_model_name(&self) -> &str {
-        match self {
-            ServerBackend::Engine(e) => &e.model_name,
-            ServerBackend::Qwen4Standalone(_) => "qwen4-35b-a3b",
-        }
+        "qwen4-35b-a3b"
     }
 
-    fn qwen4_peer(&self) -> Option<Arc<Qwen4PeerRuntime>> {
-        match self {
-            ServerBackend::Engine(e) => e.qwen4_peer(),
-            ServerBackend::Qwen4Standalone(q) => Some(Arc::clone(&q.qwen4)),
-        }
-    }
-
-    fn engine(&self) -> Option<&Arc<BarbatosEngine>> {
-        match self {
-            ServerBackend::Engine(e) => Some(e),
-            ServerBackend::Qwen4Standalone(_) => None,
-        }
+    fn qwen4_peer(&self) -> Arc<Qwen4PeerRuntime> {
+        Arc::clone(&self.0.qwen4)
     }
 
     fn exposed_model_count(&self) -> usize {
-        match self {
-            ServerBackend::Engine(e) => exposed_model_count(e),
-            ServerBackend::Qwen4Standalone(q) => 1 + usize::from(q.qwen4.default_loop_passes() > 1),
-        }
+        1 + usize::from(self.0.qwen4.default_loop_passes() > 1)
     }
 }
 
@@ -381,26 +356,8 @@ fn build_router_with_backend(backend: ServerBackend) -> Router {
     inference_routes.merge(control_routes).with_state(state)
 }
 
-pub fn build_router(engine: Arc<BarbatosEngine>) -> Router {
-    build_router_with_backend(ServerBackend::Engine(engine))
-}
-
 pub fn build_router_qwen4_standalone(state: Arc<StandaloneQwen4State>) -> Router {
-    build_router_with_backend(ServerBackend::Qwen4Standalone(state))
-}
-
-pub async fn serve(engine: Arc<BarbatosEngine>, bind: &str) -> Result<()> {
-    let addr: SocketAddr = bind.parse()?;
-    let app = build_router(engine);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    println!("barbatos serving OpenAI/Modesty SSE + TIR + Live RSI on http://{addr}");
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
-    Ok(())
+    build_router_with_backend(ServerBackend(state))
 }
 
 pub async fn serve_qwen4_standalone(state: Arc<StandaloneQwen4State>, bind: &str) -> Result<()> {
@@ -662,19 +619,6 @@ fn require_control_auth(
     }
 }
 
-fn require_engine(
-    st: &AppState,
-) -> std::result::Result<Arc<BarbatosEngine>, (StatusCode, Json<Value>)> {
-    st.backend.engine().cloned().ok_or_else(|| {
-        openai_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "invalid_request_error",
-            "standalone_qwen4_unsupported",
-            "endpoint is unavailable in standalone Qwen4 mode",
-        )
-    })
-}
-
 fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
     let (caps, reps) = p.graph_stats();
     let df2 = p.dflash2_stats();
@@ -736,18 +680,19 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
         "qwen4_dflash2_graph_captures": df_caps,
         "qwen4_dflash2_graph_replays": df_reps,
         "qwen4_dflash2_by_batch": df2_by_batch,
-        "platos_key_loaded": p.platos_key_loaded(),
         "qwen4_spec_flags": p.spec_flags_snapshot(),
     })
 }
 
-fn exposed_model_count(engine: &BarbatosEngine) -> usize {
-    if let Some(peer) = engine.qwen4_peer() {
-        // primary + qwen4 + optional qwen4-fast + 4 dual/barycenter aliases
-        1 + 1 + usize::from(peer.default_loop_passes() > 1) + 4
-    } else {
-        1
-    }
+fn status_base_envelope(st: &AppState, status: &str, ok: bool, loaded: bool) -> Value {
+    json!({
+        "status": status,
+        "ok": ok,
+        "loaded": loaded,
+        "engine": "barbatos",
+        "model": st.backend.primary_model_name(),
+        "models": st.backend.exposed_model_count(),
+    })
 }
 
 async fn health(State(st): State<AppState>) -> Json<Value> {
@@ -755,7 +700,7 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         "ok": true,
         "engine": "barbatos",
         "model": st.backend.primary_model_name(),
-        "standalone_qwen4": matches!(st.backend, ServerBackend::Qwen4Standalone(_)),
+        "standalone_qwen4": true,
         "build_git_sha": env!("BARBATOS_BUILD_GIT_SHA"),
         "build_commit_at": env!("BARBATOS_BUILD_COMMIT_AT"),
     }))
@@ -767,145 +712,63 @@ async fn status(
     State(st): State<AppState>,
 ) -> Json<Value> {
     if require_control_auth(st.backend.security_gate(), Some(peer), &headers).is_err() {
-        return Json(json!({
-            "status": "ok",
-            "ok": true,
-            "loaded": true,
-            "engine": "barbatos",
-            "model": st.backend.primary_model_name(),
-            "models": st.backend.exposed_model_count(),
-        }));
+        return Json(status_base_envelope(&st, "ok", true, true));
     }
 
-    match &st.backend {
-        ServerBackend::Qwen4Standalone(q) => {
-            let q_clone = Arc::clone(q);
-            let snap = tokio::task::spawn_blocking(move || q_clone.gpu_vram_mib()).await;
-            let temp_c = st.gpu_temp.get_temp_c(q.gpu_info.device_id).await;
-            let Ok((used_mib, total_mib)) = snap else {
-                return Json(json!({
-                    "status": "degraded",
-                    "ok": false,
-                    "loaded": true,
-                    "engine": "barbatos",
-                    "model": st.backend.primary_model_name(),
-                    "models": st.backend.exposed_model_count(),
-                }));
-            };
-            let mut q_json = qwen4_runtime_status_json(&q.qwen4);
-            // Only on the existing authorized standalone status branch, never on dashboards.
-            if let Some(rows) = q.qwen4.idle_graph_probe() {
-                q_json["qwen4_graph_probe"] = rows;
+    let q = st.backend.qwen4_peer();
+    let st_qwen = Arc::clone(&st.backend.0);
+    let snap = tokio::task::spawn_blocking(move || st_qwen.gpu_vram_mib()).await;
+    let temp_c = st.gpu_temp.get_temp_c(st.backend.device_id()).await;
+    let Ok((used_mib, total_mib)) = snap else {
+        return Json(status_base_envelope(&st, "degraded", false, true));
+    };
+    let mut q_json = qwen4_runtime_status_json(&q);
+    // Only on the existing authorized standalone status branch, never on dashboards.
+    if let Some(rows) = q.idle_graph_probe() {
+        q_json["qwen4_graph_probe"] = rows;
+    }
+    let (cb_steps, cb_toks) = q.continuous_batch_stats();
+    let (df_steps, df_acc, _, _) = q.dflash2_stats().unwrap_or((0, 0, 0, 0));
+    let gpu_info = &st.backend.0.gpu_info;
+    Json(json!({
+        "status": "ok",
+        "ok": true,
+        "loaded": true,
+        "engine": "barbatos",
+        "standalone_qwen4": true,
+        "model": "qwen4-35b-a3b",
+        "pack_name": q.model_name,
+        "models": st.backend.exposed_model_count(),
+        "cache_max_tokens": q.max_ctx(),
+        "ctx": q.max_ctx(),
+        "vram_used_mib": used_mib,
+        "vram_total_mib": total_mib,
+        "temp_c": temp_c,
+        "machine": {
+            "gpu": {
+                "name": gpu_info.name,
+                "sm": format!("{}.{}", gpu_info.compute_major, gpu_info.compute_minor),
+                "used_mib": used_mib,
+                "total_mib": total_mib,
+                "temp_c": temp_c,
             }
-            let (cb_steps, cb_toks) = q.qwen4.continuous_batch_stats();
-            let (df_steps, df_acc, _, _) = q.qwen4.dflash2_stats().unwrap_or((0, 0, 0, 0));
-            return Json(json!({
-                "status": "ok",
-                "ok": true,
-                "loaded": true,
-                "engine": "barbatos",
-                "standalone_qwen4": true,
-                "model": "qwen4-35b-a3b",
-                "pack_name": q.qwen4.model_name,
-                "models": st.backend.exposed_model_count(),
-                "cache_max_tokens": q.qwen4.max_ctx(),
-                "ctx": q.qwen4.max_ctx(),
-                "vram_used_mib": used_mib,
-                "vram_total_mib": total_mib,
-                "temp_c": temp_c,
-                "machine": {
-                    "gpu": {
-                        "name": q.gpu_info.name,
-                        "sm": format!("{}.{}", q.gpu_info.compute_major, q.gpu_info.compute_minor),
-                        "used_mib": used_mib,
-                        "total_mib": total_mib,
-                        "temp_c": temp_c,
-                    }
-                },
-                "barbatos": {
-                    "standalone_qwen4": true,
-                    "model_sha256": q.qwen4.pack_sha256,
-                    "bg_max_temp_c": bg_max_temp_c(),
-                    "spec_method": q.qwen4.spec_method().as_str(),
-                    "dflash2_loaded": q.qwen4.dflash2_stats().is_some(),
-                    "tir_worker_configured": q.qwen4.tir_worker_configured(),
-                    "dual_motor": q_json,
-                    "perf": {
-                        "dflash2_blocks": df_steps,
-                        "dflash2_accepted_tokens": df_acc,
-                        "continuous_batch_steps": cb_steps,
-                        "continuous_batch_tokens": cb_toks,
-                    }
-                }
-            }));
+        },
+        "barbatos": {
+            "standalone_qwen4": true,
+            "model_sha256": q.pack_sha256,
+            "bg_max_temp_c": bg_max_temp_c(),
+            "spec_method": q.spec_method().as_str(),
+            "dflash2_loaded": q.dflash2_stats().is_some(),
+            "tir_worker_configured": q.tir_worker_configured(),
+            "qwen4": q_json,
+            "perf": {
+                "dflash2_blocks": df_steps,
+                "dflash2_accepted_tokens": df_acc,
+                "continuous_batch_steps": cb_steps,
+                "continuous_batch_tokens": cb_toks,
+            }
         }
-        ServerBackend::Engine(engine) => {
-            let eng = Arc::clone(engine);
-            let snap = tokio::task::spawn_blocking(move || {
-                let (used_mib, total_mib) = eng.gpu_vram_mib();
-                let kv = eng.kv_telemetry();
-                let overlays = eng.overlays();
-                let perf = eng.engine_perf_stats();
-                (used_mib, total_mib, kv, overlays, perf)
-            })
-            .await;
-
-            let temp_c = st.gpu_temp.get_temp_c(engine.gpu_info.device_id).await;
-            let Ok((used_mib, total_mib, kv, overlays, perf)) = snap else {
-                return Json(json!({
-                    "status": "degraded",
-                    "ok": false,
-                    "loaded": true,
-                    "engine": "barbatos",
-                    "model": engine.model_name,
-                    "models": exposed_model_count(engine),
-                }));
-            };
-
-            let dual_motor_json = engine
-                .qwen4_peer()
-                .map(|p| qwen4_runtime_status_json(&p))
-                .unwrap_or_else(|| json!({"enabled": false}));
-
-            Json(json!({
-                "status": "ok",
-                "ok": true,
-                "loaded": true,
-                "engine": "barbatos",
-                "model": engine.model_name,
-                "models": exposed_model_count(engine),
-                "cache_max_tokens": engine.max_context_tokens,
-                "ctx": engine.max_context_tokens,
-                "vram_used_mib": used_mib,
-                "vram_total_mib": total_mib,
-                "temp_c": temp_c,
-                "machine": {
-                    "gpu": {
-                        "name": engine.gpu_info.name,
-                        "sm": format!("{}.{}", engine.gpu_info.compute_major, engine.gpu_info.compute_minor),
-                        "used_mib": used_mib,
-                        "total_mib": total_mib,
-                        "temp_c": temp_c,
-                    }
-                },
-                "barbatos": {
-                    "model_sha256": engine.model_sha256,
-                    "loop_config": engine.loop_config_desc,
-                    "quantization": engine.quantization_desc,
-                    "default_loop_mode": "exact",
-                    "kv_compaction": if engine.auto_residual_compact { "res2" } else { "fp8" },
-                    "bg_max_temp_c": bg_max_temp_c(),
-                    "spec_method": if engine.dflash2_loaded() { "dflash2" } else { "none" },
-                    "dflash2_loaded": engine.dflash2_loaded(),
-                    "tir_worker_configured": engine.worker_client.is_some(),
-                    "dual_motor": dual_motor_json,
-                    "kv": kv,
-                    "overlays": overlays,
-                    "perf": perf,
-                }
-            }))
-        }
-    }
+    }))
 }
 
 async fn models(State(st): State<AppState>) -> Json<Value> {
@@ -913,99 +776,23 @@ async fn models(State(st): State<AppState>) -> Json<Value> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut data = Vec::new();
-    match &st.backend {
-        ServerBackend::Qwen4Standalone(q) => {
-            let peer = &q.qwen4;
-            let peer_ctx = peer.max_ctx();
-            data.push(json!({
-                "id": "qwen4-35b-a3b",
-                "object": "model",
-                "created": now,
-                "owned_by": "barbatos-qwen4",
-                "max_model_len": peer_ctx,
-                "pack_name": peer.model_name,
-                "loop_passes": peer.default_loop_passes(),
-                "chat_lanes": peer.num_chat_lanes(),
-            }));
-            if peer.default_loop_passes() > 1 {
-                data.push(json!({
-                    "id": "qwen4-35b-a3b-fast",
-                    "object": "model",
-                    "created": now,
-                    "owned_by": "barbatos-qwen4-fast",
-                    "max_model_len": peer_ctx,
-                    "pack_name": peer.model_name,
-                    "loop_passes": 1,
-                    "chat_lanes": peer.num_chat_lanes(),
-                }));
-            }
-        }
-        ServerBackend::Engine(engine) => {
-            data.push(json!({
-                "id": engine.model_name,
-                "object": "model",
-                "created": now,
-                "owned_by": "barbatos",
-                "max_model_len": engine.max_context_tokens,
-            }));
-            if let Some(peer) = engine.qwen4_peer() {
-                let peer_ctx = peer.max_ctx();
-                let dual_ctx = engine.max_context_tokens.min(peer_ctx);
-                data.push(json!({
-                    "id": "qwen4-35b-a3b",
-                    "object": "model",
-                    "created": now,
-                    "owned_by": "barbatos-qwen4",
-                    "max_model_len": peer_ctx,
-                    "pack_name": peer.model_name,
-                    "loop_passes": peer.default_loop_passes(),
-                }));
-                if peer.default_loop_passes() > 1 {
-                    data.push(json!({
-                        "id": "qwen4-35b-a3b-fast",
-                        "object": "model",
-                        "created": now,
-                        "owned_by": "barbatos-qwen4-fast",
-                        "max_model_len": peer_ctx,
-                        "pack_name": peer.model_name,
-                        "loop_passes": 1,
-                    }));
-                }
-                data.push(json!({
-                    "id": "barbatos",
-                    "object": "model",
-                    "created": now,
-                    "owned_by": "barbatos-twin-reactor",
-                    "max_model_len": dual_ctx,
-                    "motors": [engine.model_name, peer.model_name],
-                }));
-                data.push(json!({
-                    "id": "barbatos-barycenter",
-                    "object": "model",
-                    "created": now,
-                    "owned_by": "barbatos-evoi-barycenter",
-                    "max_model_len": dual_ctx,
-                    "motors": [engine.model_name, peer.model_name],
-                }));
-                data.push(json!({
-                    "id": "dual-motor",
-                    "object": "model",
-                    "created": now,
-                    "owned_by": "barbatos-twin-reactor",
-                    "max_model_len": dual_ctx,
-                    "motors": [engine.model_name, peer.model_name],
-                }));
-                data.push(json!({
-                    "id": "dual-barycenter",
-                    "object": "model",
-                    "created": now,
-                    "owned_by": "barbatos-evoi-barycenter",
-                    "max_model_len": dual_ctx,
-                    "motors": [engine.model_name, peer.model_name],
-                }));
-            }
-        }
+    let peer = st.backend.qwen4_peer();
+    let peer_ctx = peer.max_ctx();
+    let entry = |id: &str, owned_by: &str, loop_passes: usize| {
+        json!({
+            "id": id,
+            "object": "model",
+            "created": now,
+            "owned_by": owned_by,
+            "max_model_len": peer_ctx,
+            "pack_name": peer.model_name,
+            "loop_passes": loop_passes,
+            "chat_lanes": peer.num_chat_lanes(),
+        })
+    };
+    let mut data = vec![entry("qwen4-35b-a3b", "barbatos-qwen4", peer.default_loop_passes())];
+    if peer.default_loop_passes() > 1 {
+        data.push(entry("qwen4-35b-a3b-fast", "barbatos-qwen4-fast", 1));
     }
     Json(json!({
         "object": "list",
@@ -1080,45 +867,24 @@ async fn kv_telemetry(
     State(st): State<AppState>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
-    match &st.backend {
-        ServerBackend::Qwen4Standalone(q) => {
-            let q_clone = Arc::clone(q);
-            let vram = tokio::task::spawn_blocking(move || q_clone.gpu_vram_mib())
-                .await
-                .map_err(|e| {
-                    tracing::error!(error = %e, "kv_telemetry blocking task failed");
-                    openai_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "server_error",
-                        "internal_error",
-                        "failed to query KV telemetry",
-                    )
-                })?;
-            Ok(Json(json!({
-                "standalone_qwen4": true,
-                "qwen4": qwen4_runtime_status_json(&q.qwen4),
-                "gpu_vram_mib": vram,
-            })))
-        }
-        ServerBackend::Engine(engine) => {
-            let eng = Arc::clone(engine);
-            let (kv, vram) = tokio::task::spawn_blocking(move || (eng.kv_telemetry(), eng.gpu_vram_mib()))
-                .await
-                .map_err(|e| {
-                    tracing::error!(error = %e, "kv_telemetry blocking task failed");
-                    openai_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "server_error",
-                        "internal_error",
-                        "failed to query KV telemetry",
-                    )
-                })?;
-            Ok(Json(json!({
-                "kv": kv,
-                "gpu_vram_mib": vram,
-            })))
-        }
-    }
+    let q = st.backend.qwen4_peer();
+    let st_qwen = Arc::clone(&st.backend.0);
+    let vram = tokio::task::spawn_blocking(move || st_qwen.gpu_vram_mib())
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "kv_telemetry blocking task failed");
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                "failed to query KV telemetry",
+            )
+        })?;
+    Ok(Json(json!({
+        "standalone_qwen4": true,
+        "qwen4": qwen4_runtime_status_json(&q),
+        "gpu_vram_mib": vram,
+    })))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1137,14 +903,7 @@ async fn kv_slots(
     State(st): State<AppState>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
-    let Some(qp) = st.backend.qwen4_peer() else {
-        return Err(openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "qwen4_not_loaded",
-            "Qwen4-35B-A3B runtime is not loaded",
-        ));
-    };
+    let qp = st.backend.qwen4_peer();
     let slots = qp.list_kv_slots();
     Ok(Json(json!({ "slots": slots })))
 }
@@ -1156,14 +915,7 @@ async fn kv_dump(
     State(st): State<AppState>,
 ) -> std::result::Result<Response, (StatusCode, Json<Value>)> {
     require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
-    let Some(qp) = st.backend.qwen4_peer() else {
-        return Err(openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "qwen4_not_loaded",
-            "Qwen4-35B-A3B runtime is not loaded",
-        ));
-    };
+    let qp = st.backend.qwen4_peer();
     let max_tokens = q.max_tokens.unwrap_or(8192).clamp(1, 32768);
     let include_gdn = q.include_gdn.unwrap_or(false);
     let slot_idx = q.slot;
@@ -1199,16 +951,8 @@ async fn kv_dump(
 #[derive(Debug, Default, Deserialize)]
 struct OverlayTargetQuery {
     #[serde(default)]
+    #[allow(dead_code)]
     model: Option<String>,
-}
-
-fn targets_qwen4_overlay(st: &AppState, model: Option<&str>) -> bool {
-    if matches!(st.backend, ServerBackend::Qwen4Standalone(_)) {
-        return true;
-    }
-    model
-        .map(|m| m.trim().to_ascii_lowercase().contains("qwen4"))
-        .unwrap_or(false)
 }
 
 async fn list_overlays(
@@ -1217,34 +961,15 @@ async fn list_overlays(
     State(st): State<AppState>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
-    let qwen4_overlays = st
-        .backend
-        .qwen4_peer()
-        .map(|p| p.list_rsi_overlays())
-        .unwrap_or_default();
-    if let Some(eng) = st.backend.engine() {
-        let eng = Arc::clone(eng);
-        let overlays = tokio::task::spawn_blocking(move || eng.overlays())
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "list_overlays blocking task failed");
-                openai_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "server_error",
-                    "internal_error",
-                    "failed to list RSI overlays",
-                )
-            })?;
-        Ok(Json(json!({ "overlays": overlays, "qwen4_overlays": qwen4_overlays })))
-    } else {
-        Ok(Json(json!({ "overlays": qwen4_overlays, "qwen4_overlays": qwen4_overlays })))
-    }
+    let overlays = st.backend.qwen4_peer().list_rsi_overlays();
+    Ok(Json(json!({ "overlays": overlays, "qwen4_overlays": overlays })))
 }
 
 #[derive(Debug, Deserialize)]
 struct LoadOverlayReq {
     path: PathBuf,
     #[serde(default)]
+    #[allow(dead_code)]
     model: Option<String>,
 }
 
@@ -1256,47 +981,19 @@ async fn load_overlay(
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
     let raw_path = body.path;
-    let explicit_qwen4 = targets_qwen4_overlay(&st, body.model.as_deref());
     let qwen4_peer = st.backend.qwen4_peer();
-    let engine = st.backend.engine().map(Arc::clone);
     let res = tokio::task::spawn_blocking(move || {
         let canon = validate_overlay_path(&raw_path)
             .map_err(|msg| (StatusCode::BAD_REQUEST, "invalid_overlay_path", msg))?;
-        let use_qwen4 = explicit_qwen4 || barbatos_rsi::is_barbrsi2_file(&canon);
-        if use_qwen4 {
-            let Some(peer) = qwen4_peer else {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "qwen4_not_loaded",
-                    "Qwen4-35B-A3B peer runtime is not loaded",
-                ));
-            };
-            let info = peer.load_rsi_overlay(&canon).map_err(|e| {
-                tracing::warn!(error = %e, path = %canon.display(), "failed to load Qwen4 BARBRSI2 overlay");
-                (
-                    StatusCode::BAD_REQUEST,
-                    "overlay_load_failed",
-                    "failed to load Qwen4 RSI overlay bundle",
-                )
-            })?;
-            return Ok((info, "qwen4-35b-a3b"));
-        }
-        let Some(eng) = engine else {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "engine_not_loaded",
-                "Motor A engine is not loaded",
-            ));
-        };
-        let info = eng.load_rsi_overlay(&canon).map_err(|e| {
-            tracing::warn!(error = %e, path = %canon.display(), "failed to load RSI overlay");
+        let info = qwen4_peer.load_rsi_overlay(&canon).map_err(|e| {
+            tracing::warn!(error = %e, path = %canon.display(), "failed to load Qwen4 BARBRSI2 overlay");
             (
                 StatusCode::BAD_REQUEST,
                 "overlay_load_failed",
-                "failed to load RSI overlay bundle",
+                "failed to load Qwen4 RSI overlay bundle",
             )
         })?;
-        Ok((info, "inkling2-mini"))
+        Ok::<_, (StatusCode, &'static str, &'static str)>((info, "qwen4-35b-a3b"))
     })
     .await
     .map_err(|e| {
@@ -1319,63 +1016,30 @@ async fn promote_overlay(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<u32>,
-    axum::extract::Query(q): axum::extract::Query<OverlayTargetQuery>,
+    axum::extract::Query(_q): axum::extract::Query<OverlayTargetQuery>,
     State(st): State<AppState>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
-    if targets_qwen4_overlay(&st, q.model.as_deref()) {
-        let Some(qp) = st.backend.qwen4_peer() else {
-            return Err(openai_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "qwen4_not_loaded",
-                "Qwen4-35B-A3B runtime is not loaded",
-            ));
-        };
-        let res = tokio::task::spawn_blocking(move || qp.promote_rsi_overlay(OverlayId(id)))
-            .await
-            .map_err(|_| {
-                openai_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "server_error",
-                    "internal_error",
-                    "internal error promoting Qwen4 RSI overlay",
-                )
-            })?;
-        return match res {
-            Ok(()) => Ok(Json(json!({ "ok": true, "model": "qwen4-35b-a3b", "promoted": id }))),
-            Err(e) => {
-                tracing::warn!(error = %e, id, "promote Qwen4 overlay failed");
-                Err(openai_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    "overlay_promote_failed",
-                    "failed to promote Qwen4 RSI overlay",
-                ))
-            }
-        };
-    }
-    let eng = require_engine(&st)?;
-    let res = tokio::task::spawn_blocking(move || eng.promote_rsi_overlay(OverlayId(id)))
+    let qp = st.backend.qwen4_peer();
+    let res = tokio::task::spawn_blocking(move || qp.promote_rsi_overlay(OverlayId(id)))
         .await
-        .map_err(|e| {
-            tracing::error!(error = %e, id, "promote_overlay blocking task failed");
+        .map_err(|_| {
             openai_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
                 "internal_error",
-                "internal error promoting RSI overlay",
+                "internal error promoting Qwen4 RSI overlay",
             )
         })?;
     match res {
-        Ok(()) => Ok(Json(json!({ "ok": true, "promoted": id }))),
+        Ok(()) => Ok(Json(json!({ "ok": true, "model": "qwen4-35b-a3b", "promoted": id }))),
         Err(e) => {
-            tracing::warn!(error = %e, id, "promote_overlay failed");
+            tracing::warn!(error = %e, id, "promote Qwen4 overlay failed");
             Err(openai_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "overlay_promote_failed",
-                "failed to promote RSI overlay",
+                "failed to promote Qwen4 RSI overlay",
             ))
         }
     }
@@ -1384,29 +1048,12 @@ async fn promote_overlay(
 async fn rollback_overlay(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    axum::extract::Query(q): axum::extract::Query<OverlayTargetQuery>,
+    axum::extract::Query(_q): axum::extract::Query<OverlayTargetQuery>,
     State(st): State<AppState>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
-    if targets_qwen4_overlay(&st, q.model.as_deref()) {
-        if let Some(qp) = st.backend.qwen4_peer() {
-            qp.rollback_rsi_to_base();
-        }
-        return Ok(Json(json!({ "ok": true, "model": "qwen4-35b-a3b", "active_overlay": 0 })));
-    }
-    let eng = require_engine(&st)?;
-    tokio::task::spawn_blocking(move || eng.rollback_rsi_to_base())
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "rollback_overlay blocking task failed");
-            openai_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "internal_error",
-                "internal error rolling back RSI overlay",
-            )
-        })?;
-    Ok(Json(json!({ "ok": true, "active_overlay": 0 })))
+    st.backend.qwen4_peer().rollback_rsi_to_base();
+    Ok(Json(json!({ "ok": true, "model": "qwen4-35b-a3b", "active_overlay": 0 })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1418,66 +1065,32 @@ async fn pin_overlay(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<u32>,
-    axum::extract::Query(q): axum::extract::Query<OverlayTargetQuery>,
+    axum::extract::Query(_q): axum::extract::Query<OverlayTargetQuery>,
     State(st): State<AppState>,
     Json(body): Json<OverlayPinReq>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
-    if targets_qwen4_overlay(&st, q.model.as_deref()) {
-        let Some(qp) = st.backend.qwen4_peer() else {
-            return Err(openai_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "qwen4_not_loaded",
-                "Qwen4-35B-A3B runtime is not loaded",
-            ));
-        };
-        let holder = body.holder.clone();
-        let res = tokio::task::spawn_blocking(move || qp.pin_rsi_overlay(OverlayId(id), &holder))
-            .await
-            .map_err(|_| {
-                openai_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "server_error",
-                    "internal_error",
-                    "internal error pinning Qwen4 RSI overlay",
-                )
-            })?;
-        return match res {
-            Ok(()) => Ok(Json(json!({ "ok": true, "model": "qwen4-35b-a3b", "pinned": id, "holder": body.holder }))),
-            Err(e) => {
-                tracing::warn!(error = %e, id, "pin Qwen4 overlay failed");
-                Err(openai_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    "overlay_pin_failed",
-                    "failed to pin Qwen4 RSI overlay",
-                ))
-            }
-        };
-    }
-    let eng = require_engine(&st)?;
+    let qp = st.backend.qwen4_peer();
     let holder = body.holder.clone();
-    let res = tokio::task::spawn_blocking(move || eng.pin_rsi_overlay(OverlayId(id), &holder))
+    let res = tokio::task::spawn_blocking(move || qp.pin_rsi_overlay(OverlayId(id), &holder))
         .await
-        .map_err(|e| {
-            tracing::error!(error = %e, id, "pin_overlay blocking task failed");
+        .map_err(|_| {
             openai_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
                 "internal_error",
-                "internal error pinning RSI overlay",
+                "internal error pinning Qwen4 RSI overlay",
             )
         })?;
     match res {
-        Ok(()) => Ok(Json(json!({ "ok": true, "pinned": id, "holder": body.holder }))),
+        Ok(()) => Ok(Json(json!({ "ok": true, "model": "qwen4-35b-a3b", "pinned": id, "holder": body.holder }))),
         Err(e) => {
-            tracing::warn!(error = %e, id, "pin_overlay failed");
+            tracing::warn!(error = %e, id, "pin Qwen4 overlay failed");
             Err(openai_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "overlay_pin_failed",
-                "failed to pin RSI overlay",
+                "failed to pin Qwen4 RSI overlay",
             ))
         }
     }
@@ -1487,110 +1100,54 @@ async fn unpin_overlay(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<u32>,
-    axum::extract::Query(q): axum::extract::Query<OverlayTargetQuery>,
+    axum::extract::Query(_q): axum::extract::Query<OverlayTargetQuery>,
     State(st): State<AppState>,
     Json(body): Json<OverlayPinReq>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
-    if targets_qwen4_overlay(&st, q.model.as_deref()) {
-        let Some(qp) = st.backend.qwen4_peer() else {
-            return Err(openai_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "qwen4_not_loaded",
-                "Qwen4-35B-A3B runtime is not loaded",
-            ));
-        };
-        let holder = body.holder.clone();
-        let removed = tokio::task::spawn_blocking(move || qp.unpin_rsi_overlay(OverlayId(id), &holder))
-            .await
-            .map_err(|_| {
-                openai_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "server_error",
-                    "internal_error",
-                    "internal error unpinning Qwen4 RSI overlay",
-                )
-            })?;
-        return Ok(Json(json!({ "ok": true, "model": "qwen4-35b-a3b", "unpinned": id, "holder": body.holder, "removed": removed })));
-    }
-    let eng = require_engine(&st)?;
+    let qp = st.backend.qwen4_peer();
     let holder = body.holder.clone();
-    let removed = tokio::task::spawn_blocking(move || eng.unpin_rsi_overlay(OverlayId(id), &holder))
+    let removed = tokio::task::spawn_blocking(move || qp.unpin_rsi_overlay(OverlayId(id), &holder))
         .await
-        .map_err(|e| {
-            tracing::error!(error = %e, id, "unpin_overlay blocking task failed");
+        .map_err(|_| {
             openai_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
                 "internal_error",
-                "internal error unpinning RSI overlay",
+                "internal error unpinning Qwen4 RSI overlay",
             )
         })?;
-    Ok(Json(json!({ "ok": true, "unpinned": id, "holder": body.holder, "removed": removed })))
+    Ok(Json(json!({ "ok": true, "model": "qwen4-35b-a3b", "unpinned": id, "holder": body.holder, "removed": removed })))
 }
 
 async fn unload_overlay(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<u32>,
-    axum::extract::Query(q): axum::extract::Query<OverlayTargetQuery>,
+    axum::extract::Query(_q): axum::extract::Query<OverlayTargetQuery>,
     State(st): State<AppState>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
-    if targets_qwen4_overlay(&st, q.model.as_deref()) {
-        let Some(qp) = st.backend.qwen4_peer() else {
-            return Err(openai_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "qwen4_not_loaded",
-                "Qwen4-35B-A3B runtime is not loaded",
-            ));
-        };
-        let res = tokio::task::spawn_blocking(move || qp.unload_rsi_overlay(OverlayId(id)))
-            .await
-            .map_err(|_| {
-                openai_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "server_error",
-                    "internal_error",
-                    "internal error unloading Qwen4 RSI overlay",
-                )
-            })?;
-        return match res {
-            Ok(()) => Ok(Json(json!({ "ok": true, "model": "qwen4-35b-a3b", "unloaded": id }))),
-            Err(e) => {
-                tracing::warn!(error = %e, id, "unload Qwen4 overlay failed");
-                Err(openai_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    "overlay_unload_failed",
-                    "failed to unload Qwen4 RSI overlay",
-                ))
-            }
-        };
-    }
-    let eng = require_engine(&st)?;
-    let res = tokio::task::spawn_blocking(move || eng.unload_rsi_overlay(OverlayId(id)))
+    let qp = st.backend.qwen4_peer();
+    let res = tokio::task::spawn_blocking(move || qp.unload_rsi_overlay(OverlayId(id)))
         .await
-        .map_err(|e| {
-            tracing::error!(error = %e, id, "unload_overlay blocking task failed");
+        .map_err(|_| {
             openai_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
                 "internal_error",
-                "internal error unloading RSI overlay",
+                "internal error unloading Qwen4 RSI overlay",
             )
         })?;
     match res {
-        Ok(()) => Ok(Json(json!({ "ok": true, "unloaded": id }))),
+        Ok(()) => Ok(Json(json!({ "ok": true, "model": "qwen4-35b-a3b", "unloaded": id }))),
         Err(e) => {
-            tracing::warn!(error = %e, id, "unload_overlay failed");
+            tracing::warn!(error = %e, id, "unload Qwen4 overlay failed");
             Err(openai_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "overlay_unload_failed",
-                "failed to unload RSI overlay",
+                "failed to unload Qwen4 RSI overlay",
             ))
         }
     }
@@ -1870,17 +1427,6 @@ async fn chat_completions(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let loop_mode = match headers
-        .get("x-barbatos-loop-mode")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("exact")
-    {
-        "contrastive" | "loopcd" => LoopScheduleMode::Contrastive { alpha: 0.5 },
-        "pass1" => LoopScheduleMode::Passes(1),
-        "pass2" => LoopScheduleMode::Passes(2),
-        _ => LoopScheduleMode::Exact,
-    };
-
     let priority = parse_turn_priority(&headers);
     let tir_readonly = parse_tir_readonly(&headers);
 
@@ -1944,19 +1490,10 @@ async fn chat_completions(
         .clone()
         .unwrap_or_else(|| st.backend.primary_model_name().to_string());
     let model_lc = model_id.to_ascii_lowercase();
-    let is_standalone_qwen4 = matches!(st.backend, ServerBackend::Qwen4Standalone(_));
     let mut messages = normalize_messages(req.messages);
-    // Phase 6: image parts route into the vision path only when the
-    // selected backend is the Qwen4 runtime AND the loaded pack has a
-    // vision tower. Every other backend receives the legacy placeholder
-    // downgrade, byte-for-byte the pre-vision flattened content.
-    let vision_capable =
-        (is_standalone_qwen4 || model_lc.contains("qwen4") || model_lc.contains("barycenter"))
-            && st
-                .backend
-                .qwen4_peer()
-                .map(|peer| peer.has_vision_tower())
-                .unwrap_or(false);
+    // Phase 6: image parts route into the vision path when the loaded pack has a vision tower;
+    // otherwise messages receive the legacy placeholder downgrade.
+    let vision_capable = st.backend.qwen4_peer().has_vision_tower();
     if !vision_capable {
         downgrade_vision_messages(&mut messages);
     }
@@ -1977,7 +1514,6 @@ async fn chat_completions(
         scope,
         session_id: basalt_session.clone(),
         overlay_tag,
-        loop_mode,
         priority,
         tir_readonly,
     };
@@ -1989,111 +1525,186 @@ async fn chat_completions(
         .unwrap_or(0);
 
     let (tx, mut rx) = mpsc::unbounded_channel::<EngineEvent>();
-    if !is_standalone_qwen4 && model_lc.contains("barycenter") && st.backend.qwen4_peer().is_some()
-    {
-        let eng = Arc::clone(st.backend.engine().unwrap());
-        let msgs = turn_req.messages.clone();
-        let tools = turn_req.tools.clone();
-        let max_tok = turn_req.max_tokens;
-        let effort = turn_req.reasoning_effort.clone();
-        tokio::spawn(async move {
-            let tx_err = tx.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                eng.run_dual_barycenter_sync(&msgs, &tools, max_tok, &effort, &tx)
-            })
-            .await;
-            match res {
-                Ok(Ok(_ledger)) => {}
-                Ok(Err(e)) => {
-                    let _ = tx_err.send(EngineEvent::ContentDelta(format!("\n[barbatos dual-barycenter error: {e}]")));
-                    let _ = tx_err.send(EngineEvent::Done {
-                        finish_reason: "error".to_string(),
+    let peer = st.backend.qwen4_peer();
+    let passes_override = resolve_qwen4_passes_override(&model_lc, req.loop_passes, &headers);
+    let has_tools = !turn_req.tools.is_empty();
+    let q_temp = req.temperature.unwrap_or_else(|| {
+        if has_tools {
+            qwen4_default_tool_temperature()
+        } else {
+            qwen4_default_temperature()
+        }
+    });
+    let q_presence = req.presence_penalty.unwrap_or_else(|| {
+        if q_temp <= 0.0 {
+            0.0
+        } else if has_tools {
+            qwen4_default_tool_presence_penalty()
+        } else {
+            qwen4_default_presence_penalty()
+        }
+    });
+    let q_freq = req.frequency_penalty.unwrap_or(0.0);
+    let q_rep = req.repetition_penalty.unwrap_or(1.0);
+    let q_sampling = Qwen4SamplingParams::for_qwen4(
+        q_temp,
+        turn_req.top_k,
+        turn_req.top_p,
+        turn_req.min_p,
+    )
+    .with_penalties(q_presence, q_freq, q_rep)
+    .with_seed(req.seed);
+    let stop_sequences = req.stop.map(StopParam::into_vec).unwrap_or_default();
+    let explicit_tir_off = headers
+        .get("x-basalt-tir")
+        .and_then(|v| v.to_str().ok())
+        .and_then(TirMode::parse_str)
+        .map(|m| m == TirMode::Off)
+        .unwrap_or(false);
+    let env_tir_enabled = std::env::var("BARBATOS_QWEN4_TIR")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"))
+        .unwrap_or(true);
+    // Wave C strict token-level grammar masking (`BARBATOS_QWEN4_GRAMMAR=1` or header
+    // `x-barbatos-grammar: strict`). Kept opt-in so high-concurrency background callers
+    // sending `response_format` (e.g. Hindsight extraction pools) stay on the full-speed
+    // CUDA-Graphed continuous-batching + DFlash2 path unless strict masking is requested.
+    let strict_grammar = std::env::var("BARBATOS_QWEN4_GRAMMAR").as_deref() == Ok("1")
+        || headers
+            .get("x-barbatos-grammar")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.eq_ignore_ascii_case("strict") || v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+    let parsed_response_format = if strict_grammar {
+        parse_response_format(req.response_format.as_ref()).ok().flatten()
+    } else {
+        None
+    };
+    let q_tir_opts = Qwen4TirOptions {
+        mode: turn_req.tir_mode,
+        tier1_authorized: turn_req.tier1_authorized,
+        cwd: turn_req.cwd.clone(),
+        readonly_only: turn_req.tir_readonly,
+        call_depth: 0,
+        calc_enabled: env_tir_enabled && !explicit_tir_off,
+        reasoning_budget_tokens: turn_req.reasoning_budget_tokens,
+        stop_sequences,
+        overlay_tag: turn_req.overlay_tag.clone(),
+        priority: turn_req.priority,
+        logprobs: want_logprobs,
+        top_logprobs: top_logprobs_n,
+        session_id: turn_req.session_id.clone(),
+        response_format: parsed_response_format,
+    };
+    spawn_qwen4_chat_stream(
+        peer,
+        tx,
+        turn_req.messages.clone(),
+        turn_req.tools.clone(),
+        turn_req.max_tokens,
+        turn_req.reasoning_effort.clone(),
+        passes_override,
+        q_sampling,
+        q_tir_opts,
+    );
+
+    if is_stream {
+        let sse_stream = build_sse_stream(rx, req_id, model_id, created, include_usage);
+        let resp = Sse::new(sse_stream)
+            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(2)))
+            .into_response();
+        attach_basalt_session_header(resp, basalt_session.as_deref())
+    } else {
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut tool_calls: Vec<Value> = Vec::new();
+        let mut token_logprobs: Vec<Value> = Vec::new();
+        let mut finish_reason = "stop".to_string();
+        let mut usage = json!({});
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                EngineEvent::ReasoningDelta(s) => reasoning.push_str(&s),
+                EngineEvent::ContentDelta(s) => content.push_str(&s),
+                EngineEvent::ToolCall(tc) => tool_calls.push(tc),
+                EngineEvent::TokenLogprob(lp) => token_logprobs.push(lp),
+                EngineEvent::Usage {
+                    prompt_tokens,
+                    completion_tokens,
+                    cached_prompt_tokens,
+                    decode_tps,
+                    tir_hops,
+                    kv_rollbacks,
+                    kv_folds,
+                    loop_passes,
+                    overlay_id,
+                    loop_mode,
+                } => {
+                    usage = json!({
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": prompt_tokens + completion_tokens,
+                        "prompt_tokens_details": { "cached_tokens": cached_prompt_tokens },
+                        "barbatos_decode_tps": decode_tps,
+                        "barbatos_tir_hops": tir_hops,
+                        "barbatos_kv_rollbacks": kv_rollbacks,
+                        "barbatos_kv_folds": kv_folds,
+                        "barbatos_loop_passes": loop_passes,
+                        "barbatos_overlay_id": overlay_id,
+                        "barbatos_loop_mode": loop_mode,
                     });
                 }
-                Err(e) => {
-                    let _ = tx_err.send(EngineEvent::ContentDelta(format!("\n[barbatos join error: {e}]")));
-                    let _ = tx_err.send(EngineEvent::Done {
-                        finish_reason: "error".to_string(),
-                    });
+                EngineEvent::Done { finish_reason: fr } => {
+                    finish_reason = fr;
+                    break;
                 }
             }
+        }
+        let content_val = if content.is_empty() && !tool_calls.is_empty() {
+            Value::Null
+        } else {
+            json!(content)
+        };
+        let mut msg = json!({
+            "role": "assistant",
+            "content": content_val,
         });
-    } else if is_standalone_qwen4 || model_lc.contains("qwen4") {
-        if let Some(peer) = st.backend.qwen4_peer() {
-            let msgs = turn_req.messages.clone();
-            let tools = turn_req.tools.clone();
-            let max_tok = turn_req.max_tokens;
-            let effort = turn_req.reasoning_effort.clone();
-            let passes_override =
-                resolve_qwen4_passes_override(&model_lc, req.loop_passes, &headers);
-            let has_tools = !tools.is_empty();
-            let q_temp = req.temperature.unwrap_or_else(|| {
-                if has_tools {
-                    qwen4_default_tool_temperature()
-                } else {
-                    qwen4_default_temperature()
-                }
-            });
-            let q_presence = req.presence_penalty.unwrap_or_else(|| {
-                if q_temp <= 0.0 {
-                    0.0
-                } else if has_tools {
-                    qwen4_default_tool_presence_penalty()
-                } else {
-                    qwen4_default_presence_penalty()
-                }
-            });
-            let q_freq = req.frequency_penalty.unwrap_or(0.0);
-            let q_rep = req.repetition_penalty.unwrap_or(1.0);
-            let q_sampling = Qwen4SamplingParams::for_qwen4(
-                q_temp,
-                turn_req.top_k,
-                turn_req.top_p,
-                turn_req.min_p,
-            )
-            .with_penalties(q_presence, q_freq, q_rep)
-            .with_seed(req.seed);
-            let stop_sequences = req.stop.map(StopParam::into_vec).unwrap_or_default();
-            let explicit_tir_off = headers
-                .get("x-basalt-tir")
-                .and_then(|v| v.to_str().ok())
-                .and_then(TirMode::parse_str)
-                .map(|m| m == TirMode::Off)
-                .unwrap_or(false);
-            let env_tir_enabled = std::env::var("BARBATOS_QWEN4_TIR")
-                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"))
-                .unwrap_or(true);
-            // Wave C strict token-level grammar masking (`BARBATOS_QWEN4_GRAMMAR=1` or header
-            // `x-barbatos-grammar: strict`). Kept opt-in so high-concurrency background callers
-            // sending `response_format` (e.g. Hindsight extraction pools) stay on the full-speed
-            // CUDA-Graphed continuous-batching + DFlash2 path unless strict masking is requested.
-            let strict_grammar = std::env::var("BARBATOS_QWEN4_GRAMMAR").as_deref() == Ok("1")
-                || headers
-                    .get("x-barbatos-grammar")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|v| v.eq_ignore_ascii_case("strict") || v == "1" || v.eq_ignore_ascii_case("true"))
-                    .unwrap_or(false);
-            let parsed_response_format = if strict_grammar {
-                parse_response_format(req.response_format.as_ref()).ok().flatten()
-            } else {
-                None
-            };
-            let q_tir_opts = Qwen4TirOptions {
-                mode: turn_req.tir_mode,
-                tier1_authorized: turn_req.tier1_authorized,
-                cwd: turn_req.cwd.clone(),
-                readonly_only: turn_req.tir_readonly,
-                call_depth: 0,
-                calc_enabled: env_tir_enabled && !explicit_tir_off,
-                reasoning_budget_tokens: turn_req.reasoning_budget_tokens,
-                stop_sequences,
-                overlay_tag: turn_req.overlay_tag.clone(),
-                priority: turn_req.priority,
-                logprobs: want_logprobs,
-                top_logprobs: top_logprobs_n,
-                session_id: turn_req.session_id.clone(),
-                response_format: parsed_response_format,
-            };
+        if !reasoning.is_empty() {
+            msg["reasoning_content"] = json!(reasoning);
+        }
+        if !tool_calls.is_empty() {
+            msg["tool_calls"] = json!(tool_calls);
+        }
+        let mut choice0 = json!({
+            "index": 0,
+            "message": msg,
+            "finish_reason": finish_reason,
+        });
+        if want_logprobs {
+            choice0["logprobs"] = json!({ "content": token_logprobs });
+        }
+        let resp = Json(json!({
+            "id": req_id,
+            "object": "chat.completion",
+            "created": created,
+            "model": model_id,
+            "choices": [choice0],
+            "usage": usage,
+        }))
+        .into_response();
+        attach_basalt_session_header(resp, basalt_session.as_deref())
+    }
+}
+
+fn spawn_qwen4_chat_stream(
+    peer: Arc<Qwen4PeerRuntime>,
+    tx: mpsc::UnboundedSender<EngineEvent>,
+    msgs: Vec<barbatos_loader::ChatMessage>,
+    tools: Vec<Value>,
+    max_tok: usize,
+    effort: String,
+    passes_override: Option<usize>,
+    q_sampling: Qwen4SamplingParams,
+    q_tir_opts: Qwen4TirOptions,
+) {
             tokio::spawn(async move {
                 if tx.is_closed() {
                     return;
@@ -2203,137 +1814,6 @@ async fn chat_completions(
                     }
                 }
             });
-        } else {
-            let eng = Arc::clone(st.backend.engine().unwrap());
-            tokio::spawn(async move {
-                if let Err(e) = eng.run_chat_turn(turn_req, tx.clone()).await {
-                    let _ = tx.send(EngineEvent::ContentDelta(format!("\n[barbatos error: {e}]")));
-                    let _ = tx.send(EngineEvent::Done {
-                        finish_reason: "error".to_string(),
-                    });
-                }
-            });
-        }
-    } else {
-        let mut turn_req = turn_req;
-        if (model_lc.contains("barbatos") || model_lc.contains("dual-motor")) && st.backend.qwen4_peer().is_some() {
-            const DUAL_HINT: &str = "\n[Barbatos Twin-Reactor active: you are Motor A (Inkling 2 Mini) co-resident with Motor B (Looped Qwen4-35B-A3B). For tricky math, verification, or independent second opinions, you may call native zero-HTTP TIR tools `motor_consult(query, budget_tokens)` or `motor_delegate(subproblem, budget_tokens)`. Answer seamlessly as one unified assistant.]";
-            if let Some(sys) = turn_req.messages.iter_mut().find(|m| m.role == "system") {
-                let c = sys.content.get_or_insert_with(String::new);
-                if !c.contains("motor_consult") {
-                    c.push_str(DUAL_HINT);
-                }
-            } else {
-                turn_req.messages.insert(
-                    0,
-                    barbatos_loader::ChatMessage {
-                        role: "system".to_string(),
-                        content: Some(DUAL_HINT.trim().to_string()),
-                        reasoning_content: None,
-                        tool_calls: None,
-                        tool_call_id: None,
-                        name: None,
-                        images: Vec::new(),
-                    },
-                );
-            }
-        }
-        let eng = Arc::clone(st.backend.engine().unwrap());
-        tokio::spawn(async move {
-            if let Err(e) = eng.run_chat_turn(turn_req, tx.clone()).await {
-                let _ = tx.send(EngineEvent::ContentDelta(format!("\n[barbatos error: {e}]")));
-                let _ = tx.send(EngineEvent::Done {
-                    finish_reason: "error".to_string(),
-                });
-            }
-        });
-    }
-
-    if is_stream {
-        let sse_stream = build_sse_stream(rx, req_id, model_id, created, include_usage);
-        let resp = Sse::new(sse_stream)
-            .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(2)))
-            .into_response();
-        attach_basalt_session_header(resp, basalt_session.as_deref())
-    } else {
-        let mut reasoning = String::new();
-        let mut content = String::new();
-        let mut tool_calls: Vec<Value> = Vec::new();
-        let mut token_logprobs: Vec<Value> = Vec::new();
-        let mut finish_reason = "stop".to_string();
-        let mut usage = json!({});
-        while let Some(ev) = rx.recv().await {
-            match ev {
-                EngineEvent::ReasoningDelta(s) => reasoning.push_str(&s),
-                EngineEvent::ContentDelta(s) => content.push_str(&s),
-                EngineEvent::ToolCall(tc) => tool_calls.push(tc),
-                EngineEvent::TokenLogprob(lp) => token_logprobs.push(lp),
-                EngineEvent::Usage {
-                    prompt_tokens,
-                    completion_tokens,
-                    cached_prompt_tokens,
-                    decode_tps,
-                    tir_hops,
-                    kv_rollbacks,
-                    kv_folds,
-                    loop_passes,
-                    overlay_id,
-                    loop_mode,
-                } => {
-                    usage = json!({
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": completion_tokens,
-                        "total_tokens": prompt_tokens + completion_tokens,
-                        "prompt_tokens_details": { "cached_tokens": cached_prompt_tokens },
-                        "barbatos_decode_tps": decode_tps,
-                        "barbatos_tir_hops": tir_hops,
-                        "barbatos_kv_rollbacks": kv_rollbacks,
-                        "barbatos_kv_folds": kv_folds,
-                        "barbatos_loop_passes": loop_passes,
-                        "barbatos_overlay_id": overlay_id,
-                        "barbatos_loop_mode": loop_mode,
-                    });
-                }
-                EngineEvent::Done { finish_reason: fr } => {
-                    finish_reason = fr;
-                    break;
-                }
-            }
-        }
-        let content_val = if content.is_empty() && !tool_calls.is_empty() {
-            Value::Null
-        } else {
-            json!(content)
-        };
-        let mut msg = json!({
-            "role": "assistant",
-            "content": content_val,
-        });
-        if !reasoning.is_empty() {
-            msg["reasoning_content"] = json!(reasoning);
-        }
-        if !tool_calls.is_empty() {
-            msg["tool_calls"] = json!(tool_calls);
-        }
-        let mut choice0 = json!({
-            "index": 0,
-            "message": msg,
-            "finish_reason": finish_reason,
-        });
-        if want_logprobs {
-            choice0["logprobs"] = json!({ "content": token_logprobs });
-        }
-        let resp = Json(json!({
-            "id": req_id,
-            "object": "chat.completion",
-            "created": created,
-            "model": model_id,
-            "choices": [choice0],
-            "usage": usage,
-        }))
-        .into_response();
-        attach_basalt_session_header(resp, basalt_session.as_deref())
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
