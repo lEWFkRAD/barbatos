@@ -1142,7 +1142,6 @@ qwen4_gdn_commit_batch_all_128_kernel(
     __shared__ float s_k[128];
     __shared__ Vec s_part_kv[8][32];
 
-    barbatos_pdl_wait();
     Vec col[16];
 #pragma unroll
     for (int kk = 0; kk < 16; ++kk) {
@@ -1915,8 +1914,14 @@ qwen4_gdn_commit_all_128_kernel(
     const int v_split = (V_SPLITS > 1) ? (int)blockIdx.y : 0;
     const int lin = blockIdx.z;
     if (hv >= num_v_heads || lin >= n_lin) return;
+    // Wait for upstream PDL producer (e.g., on-device accept kernel writing `keep_len_dev[0]`)
+    // BEFORE reading `keep_len_dev[0]`, and always signal downstream dependents even on early exit.
+    barbatos_pdl_wait();
     const int eff_keep_len = (keep_len_dev != nullptr) ? keep_len_dev[0] : keep_len;
-    if (eff_keep_len <= 0 || eff_keep_len > max_rows) return;
+    if (eff_keep_len <= 0 || eff_keep_len > max_rows) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
     const int hk = hv % num_k_heads;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -1953,7 +1958,6 @@ qwen4_gdn_commit_all_128_kernel(
     __shared__ float s_k[128];
     __shared__ Vec s_part_kv[8][32];
 
-    barbatos_pdl_wait();
     Vec col[16];
 #pragma unroll
     for (int kk = 0; kk < 16; ++kk) {

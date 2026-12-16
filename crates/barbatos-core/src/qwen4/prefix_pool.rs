@@ -409,6 +409,9 @@ impl PrefixCheckpoint<GpuPrefixPayload> {
             };
             let k_tail = kv_copy_bytes.saturating_sub(k_shared_bytes);
             debug_assert_eq!(k_tail, kv_tail_bytes);
+            if k_tail > 0 && !slot.qsa_k[i].is_range_mapped(k_shared_bytes, k_tail) {
+                return Ok(None);
+            }
             copy_tail(
                 &mut tail_slab,
                 k_tail_offs[i],
@@ -429,6 +432,9 @@ impl PrefixCheckpoint<GpuPrefixPayload> {
             };
             let v_tail = kv_copy_bytes.saturating_sub(v_shared_bytes);
             debug_assert_eq!(v_tail, kv_tail_bytes);
+            if v_tail > 0 && !slot.qsa_v[i].is_range_mapped(v_shared_bytes, v_tail) {
+                return Ok(None);
+            }
             copy_tail(
                 &mut tail_slab,
                 v_tail_offs[i],
@@ -452,6 +458,9 @@ impl PrefixCheckpoint<GpuPrefixPayload> {
                 };
                 let ks_tail = scl_copy_bytes.saturating_sub(ks_shared_bytes);
                 debug_assert_eq!(ks_tail, scl_tail_bytes);
+                if ks_tail > 0 && !slot.qsa_k_scl[i].is_range_mapped(ks_shared_bytes, ks_tail) {
+                    return Ok(None);
+                }
                 copy_tail(
                     &mut tail_slab,
                     ks_tail_offs[i],
@@ -474,6 +483,9 @@ impl PrefixCheckpoint<GpuPrefixPayload> {
                 };
                 let vs_tail = scl_copy_bytes.saturating_sub(vs_shared_bytes);
                 debug_assert_eq!(vs_tail, scl_tail_bytes);
+                if vs_tail > 0 && !slot.qsa_v_scl[i].is_range_mapped(vs_shared_bytes, vs_tail) {
+                    return Ok(None);
+                }
                 copy_tail(
                     &mut tail_slab,
                     vs_tail_offs[i],
@@ -497,6 +509,9 @@ impl PrefixCheckpoint<GpuPrefixPayload> {
             };
             let ib_tail = idx_blk_copy_bytes.saturating_sub(ib_shared_bytes);
             debug_assert_eq!(ib_tail, idx_blk_tail_bytes);
+            if ib_tail > 0 && !slot.qsa_idx_k_blk[i].is_range_mapped(ib_shared_bytes, ib_tail) {
+                return Ok(None);
+            }
             copy_tail(
                 &mut tail_slab,
                 ib_tail_offs[i],

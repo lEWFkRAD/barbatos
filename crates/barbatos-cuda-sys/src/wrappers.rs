@@ -1119,6 +1119,11 @@ impl VmmBuf {
                             0,
                         )
                     })?;
+                    // Record the live MMU mapping before any stream op so a later error can never
+                    // leave `self.mapped[ci]` out of sync with the CUDA virtual address table.
+                    self.mapped[ci] = Some(chunk);
+                    self.writable[ci] = true;
+                    newly_mapped_bytes += self.chunk_bytes;
                     check(unsafe {
                         ffi::barbatos_cuda_memset_async(
                             (self.va + offset as u64) as *mut c_void,
@@ -1127,9 +1132,6 @@ impl VmmBuf {
                             stream.raw(),
                         )
                     })?;
-                    self.mapped[ci] = Some(chunk);
-                    self.writable[ci] = true;
-                    newly_mapped_bytes += self.chunk_bytes;
                 }
                 Some(existing) if std::sync::Arc::strong_count(existing) > 1 => {
                     // Hardware Copy-on-Write split!
@@ -1174,6 +1176,10 @@ impl VmmBuf {
                         stream.sync()?;
                     }
                     check(unsafe { ffi::barbatos_vmm_unmap(self.va, offset, self.chunk_bytes) })?;
+                    // Immediately mirror the unmap so a failed remap or memset never leaves a
+                    // stale chunk handle pretending this VA slice is still mapped.
+                    self.mapped[ci] = None;
+                    self.writable[ci] = false;
                     check(unsafe {
                         ffi::barbatos_vmm_map(
                             self.va,
@@ -1184,6 +1190,10 @@ impl VmmBuf {
                             0,
                         )
                     })?;
+                    self.mapped[ci] = Some(new_chunk);
+                    self.writable[ci] = true;
+                    self.cow_splits += 1;
+                    newly_mapped_bytes += self.chunk_bytes;
                     if copy_bytes == 0 {
                         check(unsafe {
                             ffi::barbatos_cuda_memset_async(
@@ -1194,10 +1204,6 @@ impl VmmBuf {
                             )
                         })?;
                     }
-                    self.mapped[ci] = Some(new_chunk);
-                    self.writable[ci] = true;
-                    self.cow_splits += 1;
-                    newly_mapped_bytes += self.chunk_bytes;
                 }
                 Some(_) if !self.writable[ci] => {
                     check(unsafe {

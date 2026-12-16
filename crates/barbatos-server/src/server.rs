@@ -1930,6 +1930,45 @@ fn qwen4_default_tool_presence_penalty() -> f32 {
     })
 }
 
+fn qwen4_default_frequency_penalty() -> f32 {
+    static DEF_FP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *DEF_FP.get_or_init(|| {
+        std::env::var("BARBATOS_QWEN4_DEFAULT_FREQUENCY_PENALTY")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|p| p.is_finite() && *p >= -2.0 && *p <= 2.0)
+            .unwrap_or(0.05)
+    })
+}
+
+fn qwen4_default_tool_frequency_penalty() -> f32 {
+    static DEF_TOOL_FP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *DEF_TOOL_FP.get_or_init(|| {
+        std::env::var("BARBATOS_QWEN4_TOOL_FREQUENCY_PENALTY")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|p| p.is_finite() && *p >= -2.0 && *p <= 2.0)
+            .unwrap_or(0.03)
+    })
+}
+
+#[inline]
+fn resolve_qwen4_frequency_penalty(
+    req_frequency_penalty: Option<f32>,
+    q_temp: f32,
+    has_tools: bool,
+) -> f32 {
+    req_frequency_penalty.unwrap_or_else(|| {
+        if q_temp <= 0.0 {
+            0.0
+        } else if has_tools {
+            qwen4_default_tool_frequency_penalty()
+        } else {
+            qwen4_default_frequency_penalty()
+        }
+    })
+}
+
 #[derive(Debug, Deserialize)]
 struct ChatCompletionReq {
     #[serde(default)]
@@ -2334,7 +2373,7 @@ async fn chat_completions(
                     qwen4_default_presence_penalty()
                 }
             });
-            let q_freq = req.frequency_penalty.unwrap_or(0.0);
+            let q_freq = resolve_qwen4_frequency_penalty(req.frequency_penalty, q_temp, has_tools);
             let q_rep = req.repetition_penalty.unwrap_or(1.0);
             let q_sampling = Qwen4SamplingParams::for_qwen4(
                 q_temp,
@@ -2481,12 +2520,14 @@ async fn chat_completions(
                         let _ = tx.send(EngineEvent::Done { finish_reason });
                     }
                     Ok(Err(e)) => {
+                        tracing::error!(error = %e, "barbatos qwen4 generation error");
                         let _ = tx.send(EngineEvent::ContentDelta(format!("\n[barbatos qwen4 error: {e}]")));
                         let _ = tx.send(EngineEvent::Done {
                             finish_reason: "error".to_string(),
                         });
                     }
                     Err(e) => {
+                        tracing::error!(error = %e, "barbatos qwen4 join error");
                         let _ = tx.send(EngineEvent::ContentDelta(format!("\n[barbatos join error: {e}]")));
                         let _ = tx.send(EngineEvent::Done {
                             finish_reason: "error".to_string(),
@@ -2498,6 +2539,7 @@ async fn chat_completions(
             let eng = Arc::clone(st.backend.engine().unwrap());
             tokio::spawn(async move {
                 if let Err(e) = eng.run_chat_turn(turn_req, tx.clone()).await {
+                    tracing::error!(error = %e, "barbatos engine error");
                     let _ = tx.send(EngineEvent::ContentDelta(format!("\n[barbatos error: {e}]")));
                     let _ = tx.send(EngineEvent::Done {
                         finish_reason: "error".to_string(),
@@ -3393,5 +3435,18 @@ mod tests {
         assert_eq!(v["b9_12"], json!({"steps": 1, "accepted": 2, "mean_accept_len": 2.0}));
         assert_eq!(v["b13_16"], json!({"steps": 1, "accepted": 1, "mean_accept_len": 1.0}));
         assert_eq!(v["b17_24"], json!({"steps": 1, "accepted": 2, "mean_accept_len": 2.0}));
+    }
+
+    #[test]
+    fn qwen4_frequency_penalty_defaults_and_overrides() {
+        // Greedy stays strictly unpenalized unless caller explicitly passes a penalty.
+        assert_eq!(resolve_qwen4_frequency_penalty(None, 0.0, false), 0.0);
+        assert_eq!(resolve_qwen4_frequency_penalty(None, 0.0, true), 0.0);
+        // Sampled chat and tool calls receive light anti-loop frequency penalty defaults.
+        assert!((resolve_qwen4_frequency_penalty(None, 0.7, false) - 0.05).abs() < 1e-6);
+        assert!((resolve_qwen4_frequency_penalty(None, 0.35, true) - 0.03).abs() < 1e-6);
+        // Caller-supplied frequency_penalty always wins (including explicit 0.0).
+        assert_eq!(resolve_qwen4_frequency_penalty(Some(0.0), 0.7, false), 0.0);
+        assert!((resolve_qwen4_frequency_penalty(Some(0.25), 0.0, true) - 0.25).abs() < 1e-6);
     }
 }

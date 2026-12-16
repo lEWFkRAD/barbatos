@@ -251,7 +251,11 @@ fn fused_moe_router_enabled() -> bool {
             Ok(v) => v.is_empty() || v == "0",
             Err(_) => true,
         };
-        router_on && mma_on
+        let mma_enabled = match std::env::var("BARBATOS_MOE_MMA") {
+            Ok(v) => v != "0" && !v.eq_ignore_ascii_case("false"),
+            Err(_) => true,
+        };
+        router_on && mma_on && mma_enabled
     })
 }
 
@@ -7438,7 +7442,7 @@ impl Qwen4Executor {
                     } else {
                         check(unsafe {
                             ffi::barbatos_cuda_memcpy_d2d_async(
-                                self.scratch.h_pass0.as_mut_ptr(),
+                                self.scratch.qkv_buf.as_mut_ptr(),
                                 dec_h_cur_ptr as *const std::ffi::c_void,
                                 dec_bytes,
                                 st,
@@ -7447,7 +7451,7 @@ impl Qwen4Executor {
                         check(unsafe {
                             ffi::barbatos_cuda_memcpy_d2d_async(
                                 self.scratch.h_cur.as_mut_ptr(),
-                                self.scratch.h_pass0.as_ptr(),
+                                self.scratch.qkv_buf.as_ptr(),
                                 dec_bytes,
                                 st,
                             )
