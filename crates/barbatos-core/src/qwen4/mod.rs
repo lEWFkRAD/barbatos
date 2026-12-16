@@ -67,7 +67,12 @@ pub const QWEN4_QSA_MAX_IDX_BLOCKS: usize = 131_072;
 pub const QWEN4_MAX_BATCH_DECODE: usize = 24;
 /// Opt-in 64-lane continuous-batch decode width (`BARBATOS_QWEN4_BATCH64=1`, Linux only).
 pub const QWEN4_MAX_BATCH_DECODE_64: usize = 64;
-/// Default maximum concurrent lane pool size (`BARBATOS_QWEN4_SLOTS64=1` / `BATCH64=1` lifts to 64).
+/// Opt-in 128-lane continuous-batch decode width (`BARBATOS_QWEN4_BATCH128=1`, Linux only).
+pub const QWEN4_MAX_BATCH_DECODE_128: usize = 128;
+/// Upper bound for stack-allocated batch decode arrays across scheduler & graph paths.
+pub const QWEN4_MAX_BATCH_DECODE_CAP: usize = QWEN4_MAX_BATCH_DECODE_128;
+/// Default maximum concurrent lane pool size (`BARBATOS_QWEN4_SLOTS64=1` / `BATCH64=1` -> 64,
+/// `BARBATOS_QWEN4_SLOTS128=1` / `BATCH128=1` -> 128).
 pub const QWEN4_MAX_SLOTS: usize = 32;
 /// Default batched verifier width. Also defines the original packed scratch budget.
 pub const QWEN4_BATCH_SPEC_MAX_B: usize = 6;
@@ -218,34 +223,60 @@ pub(super) fn verify_snap_capacity(max_b: usize) -> usize {
     verify_snap_capacity_for(max_b, qwen4_batch_spec_k8_enabled(), qwen4_verify32_available())
 }
 
-/// Opt-in 64-lane continuous batch decode (`BARBATOS_QWEN4_BATCH64=1`, Linux CUDA only).
+#[inline]
+pub(crate) fn qwen4_max_batch_decode_for(on_linux: bool, batch64: bool, batch128: bool) -> usize {
+    if on_linux && batch128 {
+        QWEN4_MAX_BATCH_DECODE_128
+    } else if on_linux && batch64 {
+        QWEN4_MAX_BATCH_DECODE_64
+    } else {
+        QWEN4_MAX_BATCH_DECODE
+    }
+}
+
+/// Opt-in wide continuous batch decode (`BARBATOS_QWEN4_BATCH64=1` -> 64,
+/// `BARBATOS_QWEN4_BATCH128=1` -> 128, Linux CUDA only).
 /// Default `24` preserves the exact allocated scratch sizes and kernel dispatch.
 /// Latched once so scratch sizing, slot clamping, graph caches and kernel routing agree.
 pub fn qwen4_max_batch_decode() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        if cfg!(target_os = "linux")
-            && std::env::var("BARBATOS_QWEN4_BATCH64").as_deref() == Ok("1")
-        {
-            QWEN4_MAX_BATCH_DECODE_64
-        } else {
-            QWEN4_MAX_BATCH_DECODE
-        }
+        qwen4_max_batch_decode_for(
+            cfg!(target_os = "linux"),
+            std::env::var("BARBATOS_QWEN4_BATCH64").as_deref() == Ok("1"),
+            std::env::var("BARBATOS_QWEN4_BATCH128").as_deref() == Ok("1"),
+        )
     })
 }
 
-/// Maximum concurrent lane pool size (`BARBATOS_QWEN4_BATCH64=1` or
-/// `BARBATOS_QWEN4_SLOTS64=1` -> 64, else 32). Latched once before slot allocation.
+#[inline]
+pub(crate) fn qwen4_max_slots_for(
+    batch64: bool,
+    slots64: bool,
+    batch128: bool,
+    slots128: bool,
+) -> usize {
+    if batch128 || slots128 {
+        QWEN4_MAX_BATCH_DECODE_128
+    } else if batch64 || slots64 {
+        QWEN4_MAX_BATCH_DECODE_64
+    } else {
+        QWEN4_MAX_SLOTS
+    }
+}
+
+/// Maximum concurrent lane pool size (`BARBATOS_QWEN4_BATCH128=1` or
+/// `BARBATOS_QWEN4_SLOTS128=1` -> 128; `BARBATOS_QWEN4_BATCH64=1` or
+/// `BARBATOS_QWEN4_SLOTS64=1` -> 64; else 32). Latched once before slot allocation.
 pub fn qwen4_max_slots() -> usize {
     static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
-        if std::env::var("BARBATOS_QWEN4_BATCH64").as_deref() == Ok("1")
-            || std::env::var("BARBATOS_QWEN4_SLOTS64").as_deref() == Ok("1")
-        {
-            QWEN4_MAX_BATCH_DECODE_64
-        } else {
-            QWEN4_MAX_SLOTS
-        }
+        qwen4_max_slots_for(
+            std::env::var("BARBATOS_QWEN4_BATCH64").as_deref() == Ok("1"),
+            std::env::var("BARBATOS_QWEN4_SLOTS64").as_deref() == Ok("1"),
+            std::env::var("BARBATOS_QWEN4_BATCH128").as_deref() == Ok("1"),
+            std::env::var("BARBATOS_QWEN4_SLOTS128").as_deref() == Ok("1"),
+        )
     })
 }
 
@@ -418,9 +449,10 @@ pub struct Qwen4Executor {
     last_spec_was_batch: bool,
     /// Reusable host buffer for block-verify PLE gather (zero heap alloc per verify step).
     ple_verify_host: Vec<f32>,
-    /// Cached Blackwell CUDA Graphs for continuous-batching `B=2..=24` 1-tok decode steps keyed by `(cfg_key, b_len)`!
+    /// Cached Blackwell CUDA Graphs for continuous-batching `B=2..=128` 1-tok decode steps keyed by `(cfg_key, b_len)`!
     /// All per-slot GPU pointers (GDN, QSA, PLE) are passed via device pointer tables, so graphs are slot-UID-agnostic.
-    batch_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, usize), CudaGraphExec>,
+    /// Bounded with LRU eviction (`max_batch_graph_cache()`, configurable via `BARBATOS_QWEN4_MAX_BATCH_GRAPHS`).
+    batch_graphs: graphs::LruGraphCache<(Qwen4GraphConfigKey, usize), CudaGraphExec>,
     /// Last staged batch pointer-table layout + slot UID sequence (skips redundant H2D copies in steady state).
     last_batch_ptrs_key: BatchPtrsCacheKey,
     /// Cached Blackwell CUDA Graphs for Batched DFlash2 verify (`B*K <= 48, K=2..=8`), slot-UID-agnostic,
@@ -549,7 +581,7 @@ impl Qwen4Executor {
                 None => {
                     tracing::warn!(
                         raw = %raw,
-                        "Ignoring invalid BARBATOS_QSA_SPLIT_K (expected auto, 0, 8, 16, 32, or 64)"
+                        "Ignoring invalid BARBATOS_QSA_SPLIT_K (expected auto, 0, 4, 8, 16, 32, or 64)"
                     );
                     None
                 }
@@ -675,7 +707,7 @@ impl Qwen4Executor {
             last_spec_verify_rows: 0,
             last_spec_was_batch: false,
             ple_verify_host: Vec::new(),
-            batch_graphs: std::collections::HashMap::new(),
+            batch_graphs: graphs::LruGraphCache::new(),
             last_batch_ptrs_key: BatchPtrsCacheKey::None,
             batch_spec_graphs: std::collections::HashMap::new(),
             packed_spec_graphs: std::collections::HashMap::new(),
@@ -806,7 +838,7 @@ pub(crate) fn parse_qsa_split_k_value(raw: &str) -> Option<i32> {
         return Some(0);
     }
     match trimmed.parse::<i32>() {
-        Ok(sk) if matches!(sk, 8 | 16 | 32 | 64) => Some(sk),
+        Ok(sk) if matches!(sk, 4 | 8 | 16 | 32 | 64) => Some(sk),
         _ => None,
     }
 }
@@ -820,6 +852,7 @@ mod batch64_tests {
         assert_eq!(parse_qsa_split_k_value("auto"), Some(0));
         assert_eq!(parse_qsa_split_k_value(" AUTO "), Some(0));
         assert_eq!(parse_qsa_split_k_value("0"), Some(0));
+        assert_eq!(parse_qsa_split_k_value("4"), Some(4));
         assert_eq!(parse_qsa_split_k_value("8"), Some(8));
         assert_eq!(parse_qsa_split_k_value("16"), Some(16));
         assert_eq!(parse_qsa_split_k_value("32"), Some(32));
@@ -835,27 +868,57 @@ mod batch64_tests {
     fn batch64_constants_and_latches_consistent() {
         assert_eq!(QWEN4_MAX_BATCH_DECODE, 24);
         assert_eq!(QWEN4_MAX_BATCH_DECODE_64, 64);
+        assert_eq!(QWEN4_MAX_BATCH_DECODE_128, 128);
+        assert_eq!(QWEN4_MAX_BATCH_DECODE_CAP, 128);
         assert_eq!(QWEN4_MAX_SLOTS, 32);
         let cap = qwen4_max_batch_decode();
-        assert!(cap == QWEN4_MAX_BATCH_DECODE || cap == QWEN4_MAX_BATCH_DECODE_64);
+        assert!(
+            cap == QWEN4_MAX_BATCH_DECODE
+                || cap == QWEN4_MAX_BATCH_DECODE_64
+                || cap == QWEN4_MAX_BATCH_DECODE_128
+        );
         let slots = qwen4_max_slots();
-        assert!(slots == QWEN4_MAX_SLOTS || slots == QWEN4_MAX_BATCH_DECODE_64);
-        let expected_cap = if cfg!(target_os = "linux")
-            && std::env::var("BARBATOS_QWEN4_BATCH64").as_deref() == Ok("1")
-        {
-            64
-        } else {
-            24
-        };
+        assert!(
+            slots == QWEN4_MAX_SLOTS
+                || slots == QWEN4_MAX_BATCH_DECODE_64
+                || slots == QWEN4_MAX_BATCH_DECODE_128
+        );
+        let expected_cap = qwen4_max_batch_decode_for(
+            cfg!(target_os = "linux"),
+            std::env::var("BARBATOS_QWEN4_BATCH64").as_deref() == Ok("1"),
+            std::env::var("BARBATOS_QWEN4_BATCH128").as_deref() == Ok("1"),
+        );
         assert_eq!(cap, expected_cap);
-        let expected_slots = if std::env::var("BARBATOS_QWEN4_BATCH64").as_deref() == Ok("1")
-            || std::env::var("BARBATOS_QWEN4_SLOTS64").as_deref() == Ok("1")
-        {
-            64
-        } else {
-            32
-        };
+        let expected_slots = qwen4_max_slots_for(
+            std::env::var("BARBATOS_QWEN4_BATCH64").as_deref() == Ok("1"),
+            std::env::var("BARBATOS_QWEN4_SLOTS64").as_deref() == Ok("1"),
+            std::env::var("BARBATOS_QWEN4_BATCH128").as_deref() == Ok("1"),
+            std::env::var("BARBATOS_QWEN4_SLOTS128").as_deref() == Ok("1"),
+        );
         assert_eq!(slots, expected_slots);
+    }
+
+    #[test]
+    fn batch128_and_slots128_policy_matrix() {
+        // Default OFF -> 24 decode, 32 slots.
+        assert_eq!(qwen4_max_batch_decode_for(true, false, false), 24);
+        assert_eq!(qwen4_max_slots_for(false, false, false, false), 32);
+
+        // BATCH64 / SLOTS64 unchanged.
+        assert_eq!(qwen4_max_batch_decode_for(true, true, false), 64);
+        assert_eq!(qwen4_max_slots_for(true, false, false, false), 64);
+        assert_eq!(qwen4_max_slots_for(false, true, false, false), 64);
+
+        // BATCH128 lifts decode to 128 on Linux only; non-Linux stays 24.
+        assert_eq!(qwen4_max_batch_decode_for(true, false, true), 128);
+        assert_eq!(qwen4_max_batch_decode_for(true, true, true), 128);
+        assert_eq!(qwen4_max_batch_decode_for(false, true, true), 24);
+        assert_eq!(qwen4_max_batch_decode_for(false, false, true), 24);
+
+        // SLOTS128 or BATCH128 lifts slot pool cap to 128.
+        assert_eq!(qwen4_max_slots_for(false, false, true, false), 128);
+        assert_eq!(qwen4_max_slots_for(false, false, false, true), 128);
+        assert_eq!(qwen4_max_slots_for(true, true, false, true), 128);
     }
 
     #[test]

@@ -125,13 +125,13 @@ __device__ unsigned int g_gdn_fused_done[GDN_FUSED_VSPLIT_MAX_SLOTS];
 // Lock-free last-CTA-wins counters for:
 //   1) Fused WY32/WY16 prefill norm_gate_q8 epilogue (64 KiB in L2, covers up to
 //      16,384 chunks * heads -> rows <= 16,384 @ WY32 / 8,192 @ WY16 for 32 v-heads).
-//   2) Fused conv1d_silu + recurrence Q/K conv_state writeback (8 KiB in L2, covers
-//      batch * num_k_heads <= 2,048 -> batch <= 128 for 16 k-heads).
+//   2) Fused conv1d_silu + recurrence Q/K conv_state writeback (16 KiB in L2, covers
+//      batch * num_k_heads <= 4,096 -> batch <= 256 for 16 k-heads; 2x headroom at B=128).
 // Both are self-resetting to 0 before kernel completion (CUDA Graph + PDL safe!).
 static constexpr int GDN_WY_DONE_MAX_SLOTS = 16384;
 __device__ unsigned int g_gdn_wy_done[GDN_WY_DONE_MAX_SLOTS];
 
-static constexpr int GDN_CONV_QK_MAX_SLOTS = 2048;
+static constexpr int GDN_CONV_QK_MAX_SLOTS = 4096;
 __device__ unsigned int g_gdn_conv_qk_done[GDN_CONV_QK_MAX_SLOTS];
 
 // Opt-out flag for BF16 Tensor Core WY32 prefill (BARBATOS_QWEN4_GDN_WY32_BF16=0 disables).
