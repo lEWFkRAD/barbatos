@@ -1,51 +1,16 @@
+//! Qwen4 DFlash2 speculative-decoding kernel parity suite.
+//!
+//! Covers every `barbatos_qdf2_*` entry point (quantize, mask, taps, KV commit,
+//! conv2, QK prep, attention, draft-row norm, top-16/mapped select, mapped
+//! penalties) against CPU/GPU references with invalid-shape rejection, tail
+//! canaries and bit-exact CUDA Graph replay.
+
+#![cfg(not(target_os = "macos"))]
+
 mod common;
 
 use barbatos_cuda_sys::*;
-#[allow(unused_imports)]
-use common::{bytes_as_f32, bytes_as_i32, f32_as_bytes};
-
-fn f32_to_bf16(x: f32) -> u16 {
-    let u = x.to_bits();
-    let rb = 0x7fffu32 + ((u >> 16) & 1);
-    ((u.wrapping_add(rb)) >> 16) as u16
-}
-
-fn bf16_to_f32(h: u16) -> f32 {
-    f32::from_bits((h as u32) << 16)
-}
-
-fn f16_to_f32(h: u16) -> f32 {
-    let sign = ((h >> 15) & 1) as u32;
-    let exp = ((h >> 10) & 0x1f) as i32;
-    let mant = (h & 0x3ff) as u32;
-    let bits = if exp == 0 {
-        if mant == 0 {
-            sign << 31
-        } else {
-            let mut m = mant;
-            let mut e = -14i32;
-            while (m & 0x400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x3ff;
-            (sign << 31) | (((e + 127) as u32) << 23) | (m << 13)
-        }
-    } else if exp == 31 {
-        (sign << 31) | (0xffu32 << 23) | (mant << 13)
-    } else {
-        (sign << 31) | (((exp - 15 + 127) as u32) << 23) | (mant << 13)
-    };
-    f32::from_bits(bits)
-}
-
-fn u16_as_bytes(s: &[u16]) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 2) }
-}
-
-fn i32_as_bytes(s: &[i32]) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) }
-}
+use common::*;
 
 #[test]
 fn qwen4_dflash2_all_12_kernels_hardware_parity() {
@@ -72,7 +37,7 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
     let mut emb_bf16 = vec![0u16; 16 * W];
     for (i, slot) in emb_bf16.iter_mut().enumerate() {
         let v = (((i * 37 + 11) % 251) as f32 - 125.0) * 0.015;
-        *slot = f32_to_bf16(v);
+        *slot = f32_to_bf16_bits(v);
     }
     let mut d_emb = DeviceBuf::alloc(emb_bf16.len() * 2).unwrap();
     d_emb.copy_from_host_async(u16_as_bytes(&emb_bf16), &stream).unwrap();
@@ -109,7 +74,7 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
     let h_mask = bytes_as_f32(&h_mask_b);
     let mut mask_err = 0.0f32;
     for c in 0..W {
-        mask_err = mask_err.max((h_mask[c] - bf16_to_f32(emb_bf16[5 * W + c])).abs());
+        mask_err = mask_err.max((h_mask[c] - bf16_bits_to_f32(emb_bf16[5 * W + c])).abs());
     }
     assert_eq!(mask_err, 0.0, "make_mask err={mask_err}");
 
@@ -121,10 +86,10 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
                 h_q8_soa[ds_off + (r * (W / 32) + b) * 2],
                 h_q8_soa[ds_off + (r * (W / 32) + b) * 2 + 1],
             ]);
-            let d_val = f16_to_f32(d_u16);
+            let d_val = f16_bits_to_f32(d_u16);
             for l in 0..32 {
                 let q = h_q8_soa[r * W + b * 32 + l] as i8;
-                let ref_v = bf16_to_f32(emb_bf16[r * W + b * 32 + l]);
+                let ref_v = bf16_bits_to_f32(emb_bf16[r * W + b * 32 + l]);
                 q8_err = q8_err.max((q as f32 * d_val - ref_v).abs());
             }
         }
@@ -350,7 +315,7 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
     let read_ring_f16 = |buf: &[u8], pos: usize, kvh: usize, d: usize| -> f32 {
         let cell = pos & (CAP - 1);
         let idx = ((cell * KV_HEADS + kvh) * HDIM + d) * 2;
-        f16_to_f32(u16::from_le_bytes([buf[idx], buf[idx + 1]]))
+        f16_bits_to_f32(u16::from_le_bytes([buf[idx], buf[idx + 1]]))
     };
     let mut attn_err = 0.0f32;
     let scale = (HDIM as f32).sqrt().recip();
@@ -430,10 +395,10 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
         .map(|i| (((i * 23 + 3) % 59) as f32 - 29.0) * 0.01)
         .collect();
     let pred_h: Vec<u16> = (0..VOCAB * RANK)
-        .map(|i| f32_to_bf16((((i * 7 + 1) % 37) as f32 - 18.0) * 0.01))
+        .map(|i| f32_to_bf16_bits((((i * 7 + 1) % 37) as f32 - 18.0) * 0.01))
         .collect();
     let succ_h: Vec<u16> = (0..VOCAB * RANK)
-        .map(|i| f32_to_bf16((((i * 11 + 5) % 43) as f32 - 21.0) * 0.01))
+        .map(|i| f32_to_bf16_bits((((i * 11 + 5) % 43) as f32 - 21.0) * 0.01))
         .collect();
     let mut d_g = DeviceBuf::alloc(g_h.len() * 4).unwrap();
     let mut d_pred = DeviceBuf::alloc(pred_h.len() * 2).unwrap();
@@ -496,8 +461,8 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
             let id = pairs[k].0 as i32;
             let mut dot = 0.0f32;
             for j in 0..RANK {
-                let pg = bf16_to_f32(pred_h[prev as usize * RANK + j]) * g_h[d * RANK + j];
-                dot += pg * bf16_to_f32(succ_h[id as usize * RANK + j]);
+                let pg = bf16_bits_to_f32(pred_h[prev as usize * RANK + j]) * g_h[d * RANK + j];
+                dot += pg * bf16_bits_to_f32(succ_h[id as usize * RANK + j]);
             }
             let sc = pairs[k].1 + dot;
             sc16[k] = sc;
@@ -533,24 +498,6 @@ fn qwen4_dflash2_batched_commit_and_mapped_top16_parity() {
 
     check_tap_shape(&stream, 16, [0, 4, 8], [2, 1, 3], [10, 27, 62]);
     check_mapped_top16(&stream);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires CUDA, no model or server"]
-fn wide_spec_taps_commit() {
-    init_device(0).unwrap();
-    let stream = CudaStream::new().unwrap();
-    for counts in [[2; 16], [1; 16], std::array::from_fn(|b| 1 + b % 2)] {
-        check_tap_shape(&stream, 32, std::array::from_fn(|b| b * 2), counts,
-                        std::array::from_fn(|b| 63 + 7 * b));
-    }
-    for counts in [[2; 12], std::array::from_fn(|b| 1 + b % 2)] {
-        check_tap_shape(&stream, 24, std::array::from_fn(|b| b * 2), counts,
-                        std::array::from_fn(|b| 63 + 7 * b));
-    }
-    check_tap_shape::<8>(&stream, 24, std::array::from_fn(|b| b * 3),
-                         std::array::from_fn(|b| 1 + b % 3), [62; 8]);
 }
 
 fn check_tap_shape<const BATCH: usize>(stream: &CudaStream, tap_stride: usize,
@@ -796,7 +743,6 @@ fn check_mapped_top16(stream: &CudaStream) {
     eprintln!("PARITY qwen4_dflash2 batched commit + mapped top16: BIT-EXACT PASS!");
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn qwen4_dflash2_spec24_batch_parity_graph_and_invalid_shape() {
     if device_count().unwrap_or(0) <= 0 {
@@ -819,7 +765,7 @@ fn qwen4_dflash2_spec24_batch_parity_graph_and_invalid_shape() {
 
     // Shared small weights (<= 1 MiB)
     let emb_bf16: Vec<u16> = (0..32 * W)
-        .map(|i| f32_to_bf16((((i * 37 + 11) % 251) as f32 - 125.0) * 0.015))
+        .map(|i| f32_to_bf16_bits((((i * 37 + 11) % 251) as f32 - 125.0) * 0.015))
         .collect();
     let norm_w_h: Vec<f32> = (0..W).map(|i| 0.8 + 0.0002 * (i as f32)).collect();
     let base_h: Vec<f32> = (0..4 * W)
