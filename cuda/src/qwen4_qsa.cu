@@ -7935,3 +7935,836 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_dpos_prezeroed_nvfp4_f32(
 
 }  // extern "C"
 #endif
+
+// ---- DDTree + Twig Hybrid Tree QSA Kernels (B=1, T <= 24, FP8 & NVFP4) ----
+namespace {
+
+template <bool NVFP4>
+__global__ void __launch_bounds__(256) qwen4_qsa_prep_tree_kernel(
+    const float* __restrict__ q_proj,
+    const float* __restrict__ k_proj,
+    const float* __restrict__ v_proj,
+    const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm,
+    const float* __restrict__ idx_q_in,
+    const float* __restrict__ idx_k_in,
+    const float* __restrict__ idx_q_norm,
+    float* __restrict__ q_out,
+    float* __restrict__ gate_out,
+    uint8_t* __restrict__ k_cache,
+    uint8_t* __restrict__ v_cache,
+    uint8_t* __restrict__ k_scl,
+    uint8_t* __restrict__ v_scl,
+    float* __restrict__ idx_q_out,
+    float* __restrict__ idx_k_tree_save,
+    uint8_t* __restrict__ split_scratch,
+    const BarbatosQwen4TreeMeta* __restrict__ tree_meta,
+    int32_t tree_nodes,
+    int32_t pos_start,
+    const int32_t* __restrict__ pos_dev,
+    int32_t max_ctx,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps
+) {
+    barbatos_pdl_wait();
+    const int u = (int)blockIdx.z;
+    if (u >= tree_nodes) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+    const int32_t pos0 = (pos_dev != nullptr) ? *pos_dev : pos_start;
+    const int32_t rope_pos = pos0 + (int32_t)tree_meta->depth[u];
+    const int32_t kv_slot = pos0 + u;
+    const int d = threadIdx.x;
+    const int lane = d & 31;
+    const int warp = d >> 5;
+    const int half = n_rot >> 1;
+    __shared__ float s_v[256];
+    __shared__ float s_red[8];
+
+    const int bid = blockIdx.x;
+    if (bid < n_head) {
+        const int h = bid;
+        const float* q_proj_u = q_proj + (size_t)u * (size_t)(n_head * 2 * head_dim);
+        float* q_out_u = q_out + (size_t)u * (size_t)(n_head * head_dim);
+        float* gate_out_u = gate_out + (size_t)u * (size_t)(n_head * head_dim);
+        const size_t src_base = (size_t)h * (2 * head_dim);
+        const size_t dst_base = (size_t)h * head_dim;
+        const float qv = q_proj_u[src_base + d];
+        gate_out_u[dst_base + d] = q_proj_u[src_base + head_dim + d];
+        float sq = warp_sum_qsa(qv * qv);
+        if (lane == 0) s_red[warp] = sq;
+        __syncthreads();
+        if (warp == 0) {
+            float tot = (lane < 8) ? s_red[lane] : 0.0f;
+            tot = warp_sum_qsa(tot);
+            if (lane == 0) s_red[0] = rsqrtf(tot / (float)head_dim + eps);
+        }
+        __syncthreads();
+        s_v[d] = qv * s_red[0] * q_norm[d];
+        __syncthreads();
+        float out_v = s_v[d];
+        if (d < n_rot) {
+            const int i = (d < half) ? d : (d - half);
+            float sv, cv;
+            qsa_rope_sincos(rope_pos, i, n_rot, rope_theta, sv, cv);
+            out_v = (d < half) ? (s_v[i] * cv - s_v[i + half] * sv)
+                               : (s_v[i + half] * cv + s_v[i] * sv);
+        }
+        barbatos_pdl_launch_dependents();
+        q_out_u[dst_base + d] = out_v;
+        return;
+    }
+
+    if (bid < n_head + n_head_kv) {
+        if (kv_slot < 0 || kv_slot >= max_ctx) {
+            barbatos_pdl_launch_dependents();
+            return;
+        }
+        const int hk = bid - n_head;
+        const float* k_proj_u = k_proj + (size_t)u * (size_t)(n_head_kv * head_dim);
+        const float* v_proj_u = v_proj + (size_t)u * (size_t)(n_head_kv * head_dim);
+        const size_t src_base = (size_t)hk * head_dim;
+        const size_t dst_base = ((size_t)kv_slot * n_head_kv + hk) * head_dim;
+        const float kv = k_proj_u[src_base + d];
+        if (NVFP4) {
+            nvfp4_store_elem(v_cache, v_scl, v_proj_u[src_base + d], kv_slot, hk, n_head_kv, d);
+        } else {
+            v_cache[dst_base + d] = f32_to_fp8_e4m3(v_proj_u[src_base + d]);
+        }
+        float sq = warp_sum_qsa(kv * kv);
+        if (lane == 0) s_red[warp] = sq;
+        __syncthreads();
+        if (warp == 0) {
+            float tot = (lane < 8) ? s_red[lane] : 0.0f;
+            tot = warp_sum_qsa(tot);
+            if (lane == 0) s_red[0] = rsqrtf(tot / (float)head_dim + eps);
+        }
+        __syncthreads();
+        s_v[d] = kv * s_red[0] * k_norm[d];
+        __syncthreads();
+        float out_v = s_v[d];
+        if (d < n_rot) {
+            const int i = (d < half) ? d : (d - half);
+            float sv, cv;
+            qsa_rope_sincos(rope_pos, i, n_rot, rope_theta, sv, cv);
+            out_v = (d < half) ? (s_v[i] * cv - s_v[i + half] * sv)
+                               : (s_v[i + half] * cv + s_v[i] * sv);
+        }
+        barbatos_pdl_launch_dependents();
+        if (NVFP4) {
+            nvfp4_store_elem(k_cache, k_scl, out_v, kv_slot, hk, n_head_kv, d);
+        } else {
+            k_cache[dst_base + d] = f32_to_fp8_e4m3(out_v);
+        }
+        return;
+    }
+
+    const int ibid = bid - (n_head + n_head_kv);
+    if (ibid < 4) {
+        const float* idx_q_in_u = idx_q_in + (size_t)u * 512;
+        float* idx_q_out_u = idx_q_out + (size_t)u * 512;
+        const float qv = (d < 128) ? idx_q_in_u[(size_t)ibid * 128 + d] : 0.0f;
+        float sq = warp_sum_qsa(qv * qv);
+        if (lane == 0) s_red[warp] = sq;
+        __syncthreads();
+        if (warp == 0) {
+            float tot = (lane < 4) ? s_red[lane] : 0.0f;
+            tot = warp_sum_qsa(tot);
+            if (lane == 0) s_red[0] = rsqrtf(tot / 128.0f + eps);
+        }
+        __syncthreads();
+        if (d < 128) s_v[d] = qv * s_red[0] * idx_q_norm[d];
+        __syncthreads();
+        if (d < 128) {
+            float out_v = s_v[d];
+            if (d < n_rot) {
+                const int i = (d < half) ? d : (d - half);
+                float sv, cv;
+                qsa_rope_sincos(rope_pos, i, n_rot, rope_theta, sv, cv);
+                out_v = (d < half) ? (s_v[i] * cv - s_v[i + half] * sv)
+                                   : (s_v[i + half] * cv + s_v[i] * sv);
+            }
+            idx_q_out_u[(size_t)ibid * 128 + d] = out_v;
+        }
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    // ibid == 4: save raw idx_k[u] for post-accept compaction (do NOT mutate prefix idx_k_raw/idx_k_blk!)
+    if (idx_k_tree_save != nullptr && idx_k_in != nullptr && d < 128) {
+        idx_k_tree_save[(size_t)u * 128 + d] = idx_k_in[(size_t)u * 128 + d];
+    }
+    if (split_scratch != nullptr && u == 0) {
+        int32_t* gh = reinterpret_cast<int32_t*>(split_scratch + QSA_OFF_G_HIST);
+        gh[d] = 0;
+    }
+    barbatos_pdl_launch_dependents();
+}
+
+template <int SPLIT_K, bool NVFP4>
+__global__ void __launch_bounds__(256, 2) qwen4_qsa_decode_splitk_gqa8_tree_kernel(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    const uint8_t* __restrict__ k_scl,
+    const uint8_t* __restrict__ v_scl,
+    uint8_t* __restrict__ scratch_base,
+    const BarbatosQwen4TreeMeta* __restrict__ tree_meta,
+    int32_t tree_nodes,
+    int32_t pos_start,
+    const int32_t* __restrict__ pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget
+) {
+    const int hk = blockIdx.x;
+    const int sk = blockIdx.y;
+    const int r_base = blockIdx.z * 4;
+    const int n_rg = min(4, tree_nodes - r_base);
+    if (n_rg <= 0) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int h = hk * 8 + warp;
+    const float scale = rsqrtf(256.0f);
+
+    __shared__ float s_q[4][8][256];
+    __shared__ float s_k[4][256];
+    __shared__ float s_v[4][256];
+
+    barbatos_pdl_wait();
+    const int32_t pos0 = (pos_dev != nullptr) ? *pos_dev : pos_start;
+    const int32_t n_nodes = max(1, min(tree_nodes, tree_meta->n_nodes));
+
+    uint32_t mask_g[4];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        if (g < n_rg) {
+            mask_g[g] = tree_meta->tree_mask[r_base + g];
+            const size_t q_base = ((size_t)(r_base + g) * n_head + h) * 256;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                s_q[g][warp][lane + i * 32] = q[q_base + lane + i * 32] * scale;
+            }
+        } else {
+            mask_g[g] = 0u;
+        }
+    }
+
+    float od[4][8];
+    float m_run[4];
+    float l_run[4];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        m_run[g] = -INFINITY;
+        l_run[g] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) od[g][i] = 0.0f;
+    }
+
+    auto load_kv_tile = [&](int t0, int n_t) {
+        const int ld_u = tid >> 6;
+        const int ld_c = (tid & 63) << 2;
+        if (ld_u < n_t) {
+            if (NVFP4) {
+                nvfp4_load4_kv_warp(
+                    k_cache, k_scl, v_cache, v_scl, t0 + ld_u, hk, n_head_kv, ld_c,
+                    reinterpret_cast<float4*>(&s_k[ld_u][ld_c]),
+                    reinterpret_cast<float4*>(&s_v[ld_u][ld_c]));
+            } else {
+                const size_t kv_base = ((size_t)(t0 + ld_u) * n_head_kv + hk) * 256 + ld_c;
+                const uint32_t k4 = *reinterpret_cast<const uint32_t*>(k_cache + kv_base);
+                const uint32_t v4 = *reinterpret_cast<const uint32_t*>(v_cache + kv_base);
+                const float2 kf0 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(k4 & 0xffffu)));
+                const float2 kf1 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(k4 >> 16)));
+                const float2 vf0 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(v4 & 0xffffu)));
+                const float2 vf1 = __half22float2(fp8x2_e4m3_to_half2((uint16_t)(v4 >> 16)));
+                *reinterpret_cast<float4*>(&s_k[ld_u][ld_c]) = make_float4(kf0.x, kf0.y, kf1.x, kf1.y);
+                *reinterpret_cast<float4*>(&s_v[ld_u][ld_c]) = make_float4(vf0.x, vf0.y, vf1.x, vf1.y);
+            }
+        }
+        __syncthreads();
+    };
+
+    auto attend_row_u = [&](int g, int u) {
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            dot = fmaf(s_q[g][warp][lane + i * 32], s_k[u][lane + i * 32], dot);
+        }
+        const float score = warp_sum_qsa(dot);
+        const float m_new = fmaxf(m_run[g], score);
+        const float alpha = __expf(m_run[g] - m_new);
+        const float p = __expf(score - m_new);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            od[g][i] = fmaf(p, s_v[u][lane + i * 32], od[g][i] * alpha);
+        }
+        l_run[g] = l_run[g] * alpha + p;
+        m_run[g] = m_new;
+    };
+
+    const int tree_tiles = (n_nodes + 3) >> 2;
+    if ((pos0 + 1) <= budget) {
+        // Dense prefix [0..pos0-1] + ancestor-masked in-tree slots [pos0..pos0+n_nodes-1]
+        const int prefix_tiles = (pos0 + 3) >> 2;
+        const int total_tiles = prefix_tiles + tree_tiles;
+        const int tile_start = (total_tiles * sk) / SPLIT_K;
+        const int tile_end = (total_tiles * (sk + 1)) / SPLIT_K;
+        for (int ti = tile_start; ti < tile_end; ++ti) {
+            if (ti < prefix_tiles) {
+                const int t0 = ti << 2;
+                const int n_t = min(4, pos0 - t0);
+                load_kv_tile(t0, n_t);
+                for (int u_t = 0; u_t < n_t; ++u_t) {
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        if (g < n_rg) attend_row_u(g, u_t);
+                    }
+                }
+            } else {
+                const int v0 = (ti - prefix_tiles) << 2;
+                const int n_t = min(4, n_nodes - v0);
+                load_kv_tile(pos0 + v0, n_t);
+                for (int u_t = 0; u_t < n_t; ++u_t) {
+                    const int v = v0 + u_t;
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        if (g < n_rg && ((mask_g[g] >> v) & 1u)) {
+                            attend_row_u(g, u_t);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    } else {
+        // Sparse prefix [0..pos0-1] (shared Stage-0 root selection + local window) + masked in-tree slots
+        const int seq0 = pos0 + 1;
+        const int local_start0 = max(0, min(pos0, (seq0 - (budget / 2)) & ~3));
+        const int32_t* sel_blocks = reinterpret_cast<const int32_t*>(scratch_base + QSA_OFF_SEL_BLK);
+        const int n_sel = *reinterpret_cast<const int32_t*>(scratch_base + QSA_OFF_SEL_CNT);
+        const int local_tiles = (pos0 - local_start0 + 3) >> 2;
+        const int total_tiles = n_sel + local_tiles + tree_tiles;
+        const int tile_start = (total_tiles * sk) / SPLIT_K;
+        const int tile_end = (total_tiles * (sk + 1)) / SPLIT_K;
+        for (int ti = tile_start; ti < tile_end; ++ti) {
+            if (ti < n_sel) {
+                load_kv_tile(sel_blocks[ti] << 2, 4);
+                for (int u_t = 0; u_t < 4; ++u_t) {
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        if (g < n_rg) attend_row_u(g, u_t);
+                    }
+                }
+            } else if (ti < n_sel + local_tiles) {
+                const int t0 = local_start0 + ((ti - n_sel) << 2);
+                const int n_t = min(4, pos0 - t0);
+                load_kv_tile(t0, n_t);
+                for (int u_t = 0; u_t < n_t; ++u_t) {
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        if (g < n_rg) attend_row_u(g, u_t);
+                    }
+                }
+            } else {
+                const int v0 = (ti - n_sel - local_tiles) << 2;
+                const int n_t = min(4, n_nodes - v0);
+                load_kv_tile(pos0 + v0, n_t);
+                for (int u_t = 0; u_t < n_t; ++u_t) {
+                    const int v = v0 + u_t;
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        if (g < n_rg && ((mask_g[g] >> v) & 1u)) {
+                            attend_row_u(g, u_t);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        if (g < n_rg) {
+            uint8_t* rb = scratch_base + (size_t)(r_base + g) * QSA_ROW_SCRATCH;
+            float* part_o = reinterpret_cast<float*>(rb);
+            float* part_m = reinterpret_cast<float*>(rb + QSA_OFF_PART_M);
+            float* part_l = reinterpret_cast<float*>(rb + QSA_OFF_PART_L);
+            const size_t out_off = ((size_t)sk * n_head + h) * 256;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                part_o[out_off + lane + i * 32] = od[g][i];
+            }
+            if (lane == 0) {
+                part_m[sk * n_head + h] = m_run[g];
+                part_l[sk * n_head + h] = l_run[g];
+            }
+        }
+    }
+    __syncthreads();
+    barbatos_pdl_launch_dependents();
+}
+
+template <int SPLIT_K, bool NVFP4>
+static cudaError_t launch_qsa_tree_splitk_once(
+    const float* q,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const uint8_t* k_scl,
+    const uint8_t* v_scl,
+    uint8_t* scratch_base,
+    const float* gate,
+    float* out,
+    void* out_q8,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    int32_t tree_nodes,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+) {
+    const unsigned row_groups = (unsigned)((tree_nodes + 3) / 4);
+    cudaError_t err = barbatos_launch_pdl(
+        qwen4_qsa_decode_splitk_gqa8_tree_kernel<SPLIT_K, NVFP4>,
+        dim3((unsigned)n_head_kv, (unsigned)SPLIT_K, row_groups),
+        dim3(256), 0, stream,
+        q, k_cache, v_cache, k_scl, v_scl, scratch_base,
+        tree_meta, tree_nodes, pos_start, pos_dev, n_head, n_head_kv, budget);
+    if (err != cudaSuccess) return err;
+    return barbatos_launch_pdl(
+        qwen4_qsa_decode_splitk_reduce_kernel<SPLIT_K>,
+        dim3((unsigned)n_head, 1u, (unsigned)tree_nodes),
+        dim3(256), 0, stream,
+        scratch_base, gate, out, static_cast<QsaSmemQ8_1*>(out_q8), n_head);
+}
+
+static int32_t launch_qsa_attn_gate_tree_impl(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const uint8_t* k_scl,
+    const uint8_t* v_scl,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    float* out,
+    void* out_q8,
+    void* split_scratch,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    int32_t tree_nodes,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    bool nvfp4,
+    void* stream
+) {
+    if (tree_nodes <= 0 || tree_nodes > BARBATOS_QWEN4_TREE_MAX_NODES
+        || n_head != 16 || n_head_kv != 2 || budget <= 0
+        || (pos_dev == nullptr && pos_start < 0)
+        || !q || !gate || !k_cache || !v_cache || !idx_q || !idx_k_blk
+        || (!out && !out_q8) || !split_scratch || !tree_meta
+        || (nvfp4 && (!k_scl || !v_scl))) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    uint8_t* base = static_cast<uint8_t*>(split_scratch);
+    // Stage 0 ONCE on root u=0 over prefix [0..pos0-1]
+    cudaError_t err = launch_qsa_sparse_stage0_single(
+        idx_q, idx_k_blk, base, /*rows=*/1, pos_start, pos_dev, budget, stream,
+        /*hist_prezeroed=*/false);
+    if (err != cudaSuccess) return (int32_t)err;
+
+    const int32_t split_k = resolve_qsa_split_k(min(tree_nodes, 16));
+    if (nvfp4) {
+        if (split_k == 4) {
+            err = launch_qsa_tree_splitk_once<4, true>(q, k_cache, v_cache, k_scl, v_scl, base, gate, out, out_q8, tree_meta, tree_nodes, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
+        } else if (split_k == 8) {
+            err = launch_qsa_tree_splitk_once<8, true>(q, k_cache, v_cache, k_scl, v_scl, base, gate, out, out_q8, tree_meta, tree_nodes, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
+        } else if (split_k == 16) {
+            err = launch_qsa_tree_splitk_once<16, true>(q, k_cache, v_cache, k_scl, v_scl, base, gate, out, out_q8, tree_meta, tree_nodes, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
+        } else if (split_k == 32) {
+            err = launch_qsa_tree_splitk_once<32, true>(q, k_cache, v_cache, k_scl, v_scl, base, gate, out, out_q8, tree_meta, tree_nodes, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
+        } else {
+            err = launch_qsa_tree_splitk_once<64, true>(q, k_cache, v_cache, k_scl, v_scl, base, gate, out, out_q8, tree_meta, tree_nodes, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
+        }
+    } else if (split_k == 4) {
+        err = launch_qsa_tree_splitk_once<4, false>(q, k_cache, v_cache, nullptr, nullptr, base, gate, out, out_q8, tree_meta, tree_nodes, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
+    } else if (split_k == 8) {
+        err = launch_qsa_tree_splitk_once<8, false>(q, k_cache, v_cache, nullptr, nullptr, base, gate, out, out_q8, tree_meta, tree_nodes, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
+    } else if (split_k == 16) {
+        err = launch_qsa_tree_splitk_once<16, false>(q, k_cache, v_cache, nullptr, nullptr, base, gate, out, out_q8, tree_meta, tree_nodes, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
+    } else if (split_k == 32) {
+        err = launch_qsa_tree_splitk_once<32, false>(q, k_cache, v_cache, nullptr, nullptr, base, gate, out, out_q8, tree_meta, tree_nodes, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
+    } else {
+        err = launch_qsa_tree_splitk_once<64, false>(q, k_cache, v_cache, nullptr, nullptr, base, gate, out, out_q8, tree_meta, tree_nodes, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
+    }
+    return (int32_t)err;
+}
+
+// Single-launch post-accept QSA KV compaction + indexer raw/blk update across ALL `n_qsa` visits!
+// Grid: dim3(n_head_kv + 1, n_qsa), Block: 256.
+// Topological ordering (`parent < child`) guarantees `accepted_nodes[r] >= r` strictly increasing,
+// so ascending copy `pos0 + accepted_nodes[r] -> pos0 + r` is 100% in-place hazard-free!
+template <bool NVFP4>
+__global__ void __launch_bounds__(256) qwen4_qsa_tree_compact_kv_kernel(
+    const QsaBatchSlot* __restrict__ qsa_slots,
+    const uint64_t* __restrict__ idx_k_norm_ptrs,
+    const float* __restrict__ idx_k_tree_save_all,
+    const int32_t* __restrict__ accepted_nodes,
+    const int32_t* __restrict__ keep_len_dev,
+    int32_t keep_len_host,
+    int32_t pos_start,
+    const int32_t* __restrict__ pos_dev,
+    int32_t n_qsa,
+    int32_t max_tree_nodes,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps
+) {
+    barbatos_pdl_wait();
+    const int visit = (int)blockIdx.y;
+    const int bid = (int)blockIdx.x;
+    if (visit >= n_qsa) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+    const int keep_len = (keep_len_dev != nullptr) ? keep_len_dev[0] : keep_len_host;
+    if (keep_len <= 0 || keep_len > BARBATOS_QWEN4_TREE_MAX_DEPTH) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+    const int32_t pos0 = (pos_dev != nullptr) ? *pos_dev : pos_start;
+    const QsaBatchSlot s = qsa_slots[visit];
+    const int d = threadIdx.x;
+    const int lane = d & 31;
+    const int warp = d >> 5;
+    const int half = n_rot >> 1;
+
+    if (bid < n_head_kv) {
+        const int hk = bid;
+        uint8_t* k_cache = reinterpret_cast<uint8_t*>(s.k_cache);
+        uint8_t* v_cache = reinterpret_cast<uint8_t*>(s.v_cache);
+        uint8_t* k_scl = NVFP4 ? reinterpret_cast<uint8_t*>(s.k_scl) : nullptr;
+        uint8_t* v_scl = NVFP4 ? reinterpret_cast<uint8_t*>(s.v_scl) : nullptr;
+        for (int r = 0; r < keep_len; ++r) {
+            const int src_node = accepted_nodes[r];
+            if (src_node < 0 || src_node >= max_tree_nodes) break;
+            if (src_node != r) {
+                const int dst_pos = pos0 + r;
+                const int src_pos = pos0 + src_node;
+                if (dst_pos >= 0 && dst_pos < s.max_ctx && src_pos >= 0 && src_pos < s.max_ctx) {
+                    const size_t dst_row = (size_t)dst_pos * (size_t)n_head_kv + (size_t)hk;
+                    const size_t src_row = (size_t)src_pos * (size_t)n_head_kv + (size_t)hk;
+                    if (NVFP4) {
+                        if (d < 128) {
+                            k_cache[dst_row * 128 + d] = k_cache[src_row * 128 + d];
+                            v_cache[dst_row * 128 + d] = v_cache[src_row * 128 + d];
+                        }
+                        if (d < 32) {
+                            k_scl[dst_row * 32 + d] = k_scl[src_row * 32 + d];
+                            v_scl[dst_row * 32 + d] = v_scl[src_row * 32 + d];
+                        }
+                    } else {
+                        k_cache[dst_row * (size_t)head_dim + d] = k_cache[src_row * (size_t)head_dim + d];
+                        v_cache[dst_row * (size_t)head_dim + d] = v_cache[src_row * (size_t)head_dim + d];
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+
+    // bid == n_head_kv: replay accepted raw indexer keys into ring & recompute completed 4-tok blocks!
+    __shared__ float s_v[128];
+    __shared__ float s_red[4];
+    float* idx_k_raw = reinterpret_cast<float*>(s.idx_k_raw_cache);
+    uint8_t* idx_k_blk = reinterpret_cast<uint8_t*>(s.idx_k_blk_cache);
+    const float* idx_k_norm = reinterpret_cast<const float*>(idx_k_norm_ptrs[visit]);
+    const float* idx_k_save = idx_k_tree_save_all + (size_t)visit * (size_t)max_tree_nodes * 128;
+
+    for (int r = 0; r < keep_len; ++r) {
+        const int src_node = accepted_nodes[r];
+        if (src_node < 0 || src_node >= max_tree_nodes) break;
+        const int32_t pos_cur = pos0 + r;
+        if (pos_cur >= 0 && pos_cur < s.max_ctx && d < 128) {
+            idx_k_raw[(size_t)(pos_cur & (QSA_IDX_RAW_RING - 1)) * 128 + d] =
+                idx_k_save[(size_t)src_node * 128 + d];
+        }
+        __syncthreads();
+        if (pos_cur >= 0 && (pos_cur & 3) == 3 && pos_cur < s.max_ctx) {
+            const int b = pos_cur >> 2;
+            const int p0 = b << 2;
+            const int rb = p0 & (QSA_IDX_RAW_RING - 1);
+            const float mean_k = (d < 128) ? (0.25f * (
+                idx_k_raw[(size_t)(rb + 0) * 128 + d] +
+                idx_k_raw[(size_t)(rb + 1) * 128 + d] +
+                idx_k_raw[(size_t)(rb + 2) * 128 + d] +
+                idx_k_raw[(size_t)(rb + 3) * 128 + d])) : 0.0f;
+            float sq = warp_sum_qsa(mean_k * mean_k);
+            if (d < 128 && lane == 0) s_red[warp] = sq;
+            __syncthreads();
+            if (warp == 0) {
+                float tot = (lane < 4) ? s_red[lane] : 0.0f;
+                tot = warp_sum_qsa(tot);
+                if (lane == 0) s_red[0] = rsqrtf(tot / 128.0f + eps);
+            }
+            __syncthreads();
+            if (d < 128) s_v[d] = mean_k * s_red[0] * idx_k_norm[d];
+            __syncthreads();
+            if (d < 128) {
+                float out_v = s_v[d];
+                if (d < n_rot) {
+                    const int i = (d < half) ? d : (d - half);
+                    float sv, cv;
+                    qsa_rope_sincos(p0, i, n_rot, rope_theta, sv, cv);
+                    out_v = (d < half) ? (s_v[i] * cv - s_v[i + half] * sv)
+                                       : (s_v[i + half] * cv + s_v[i] * sv);
+                }
+                idx_k_blk[(size_t)b * 128 + d] = f32_to_fp8_e4m3(out_v);
+            }
+            __syncthreads();
+        }
+    }
+    barbatos_pdl_launch_dependents();
+}
+
+}  // namespace
+
+extern "C" {
+
+int32_t barbatos_qwen4_qsa_prep_tree_f32(
+    const float* q_proj,
+    const float* k_proj,
+    const float* v_proj,
+    const float* q_norm,
+    const float* k_norm,
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    float* q_out,
+    float* gate_out,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    float* idx_q_out,
+    float* idx_k_tree_save,
+    void* split_scratch,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    int32_t tree_nodes,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t max_ctx,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+) {
+    if (tree_nodes <= 0 || tree_nodes > BARBATOS_QWEN4_TREE_MAX_NODES
+        || head_dim != 256 || n_head <= 0 || n_head_kv <= 0 || max_ctx <= 0
+        || (pos_dev == nullptr && pos_start < 0)
+        || !q_proj || !k_proj || !v_proj || !q_norm || !k_norm
+        || !idx_q_in || !idx_q_norm || !q_out || !gate_out
+        || !k_cache || !v_cache || !idx_q_out || !tree_meta) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    const unsigned gx = (unsigned)(n_head + n_head_kv + 5);
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_qsa_prep_tree_kernel<false>,
+        dim3(gx, 1u, (unsigned)tree_nodes), dim3(256), 0, stream,
+        q_proj, k_proj, v_proj, q_norm, k_norm, idx_q_in, idx_k_in, idx_q_norm,
+        q_out, gate_out, k_cache, v_cache, (uint8_t*)nullptr, (uint8_t*)nullptr,
+        idx_q_out, idx_k_tree_save, static_cast<uint8_t*>(split_scratch),
+        tree_meta, tree_nodes, pos_start, pos_dev, max_ctx,
+        n_head, n_head_kv, head_dim, n_rot, rope_theta, eps);
+}
+
+int32_t barbatos_qwen4_qsa_prep_tree_nvfp4_f32(
+    const float* q_proj,
+    const float* k_proj,
+    const float* v_proj,
+    const float* q_norm,
+    const float* k_norm,
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    float* q_out,
+    float* gate_out,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    uint8_t* k_scl,
+    uint8_t* v_scl,
+    float* idx_q_out,
+    float* idx_k_tree_save,
+    void* split_scratch,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    int32_t tree_nodes,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t max_ctx,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+) {
+    if (tree_nodes <= 0 || tree_nodes > BARBATOS_QWEN4_TREE_MAX_NODES
+        || head_dim != 256 || n_head <= 0 || n_head_kv <= 0 || max_ctx <= 0
+        || (pos_dev == nullptr && pos_start < 0)
+        || !q_proj || !k_proj || !v_proj || !q_norm || !k_norm
+        || !idx_q_in || !idx_q_norm || !q_out || !gate_out
+        || !k_cache || !v_cache || !k_scl || !v_scl || !idx_q_out || !tree_meta) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    const unsigned gx = (unsigned)(n_head + n_head_kv + 5);
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_qsa_prep_tree_kernel<true>,
+        dim3(gx, 1u, (unsigned)tree_nodes), dim3(256), 0, stream,
+        q_proj, k_proj, v_proj, q_norm, k_norm, idx_q_in, idx_k_in, idx_q_norm,
+        q_out, gate_out, k_cache, v_cache, k_scl, v_scl,
+        idx_q_out, idx_k_tree_save, static_cast<uint8_t*>(split_scratch),
+        tree_meta, tree_nodes, pos_start, pos_dev, max_ctx,
+        n_head, n_head_kv, head_dim, n_rot, rope_theta, eps);
+}
+
+int32_t barbatos_qwen4_qsa_attn_gate_tree_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    float* out,
+    void* out_q8,
+    void* split_scratch,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    int32_t tree_nodes,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+) {
+    return launch_qsa_attn_gate_tree_impl(
+        q, gate, k_cache, v_cache, nullptr, nullptr, idx_q, idx_k_blk,
+        out, out_q8, split_scratch, tree_meta, tree_nodes, pos_start, pos_dev,
+        n_head, n_head_kv, budget, false, stream);
+}
+
+int32_t barbatos_qwen4_qsa_attn_gate_tree_nvfp4_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const uint8_t* k_scl,
+    const uint8_t* v_scl,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    float* out,
+    void* out_q8,
+    void* split_scratch,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    int32_t tree_nodes,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+) {
+    return launch_qsa_attn_gate_tree_impl(
+        q, gate, k_cache, v_cache, k_scl, v_scl, idx_q, idx_k_blk,
+        out, out_q8, split_scratch, tree_meta, tree_nodes, pos_start, pos_dev,
+        n_head, n_head_kv, budget, true, stream);
+}
+
+int32_t barbatos_qwen4_qsa_tree_compact_kv_f32(
+    const void* qsa_slots_dev,
+    const uint64_t* idx_k_norm_ptrs_dev,
+    const float* idx_k_tree_save_all,
+    const int32_t* accepted_nodes_dev,
+    const int32_t* keep_len_dev,
+    int32_t keep_len_host,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_qsa,
+    int32_t max_tree_nodes,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+) {
+    if (n_qsa <= 0 || max_tree_nodes <= 0 || max_tree_nodes > BARBATOS_QWEN4_TREE_MAX_NODES
+        || n_head_kv <= 0 || head_dim != 256
+        || (pos_dev == nullptr && pos_start < 0)
+        || (keep_len_dev == nullptr && (keep_len_host <= 0 || keep_len_host > BARBATOS_QWEN4_TREE_MAX_DEPTH))
+        || !qsa_slots_dev || !idx_k_norm_ptrs_dev || !idx_k_tree_save_all || !accepted_nodes_dev) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    dim3 grid((unsigned)(n_head_kv + 1), (unsigned)n_qsa);
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_qsa_tree_compact_kv_kernel<false>, grid, dim3(256), 0, stream,
+        static_cast<const QsaBatchSlot*>(qsa_slots_dev),
+        idx_k_norm_ptrs_dev, idx_k_tree_save_all,
+        accepted_nodes_dev, keep_len_dev, keep_len_host,
+        pos_start, pos_dev, n_qsa, max_tree_nodes,
+        n_head_kv, head_dim, n_rot, rope_theta, eps);
+}
+
+int32_t barbatos_qwen4_qsa_tree_compact_kv_nvfp4_f32(
+    const void* qsa_slots_dev,
+    const uint64_t* idx_k_norm_ptrs_dev,
+    const float* idx_k_tree_save_all,
+    const int32_t* accepted_nodes_dev,
+    const int32_t* keep_len_dev,
+    int32_t keep_len_host,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_qsa,
+    int32_t max_tree_nodes,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+) {
+    if (n_qsa <= 0 || max_tree_nodes <= 0 || max_tree_nodes > BARBATOS_QWEN4_TREE_MAX_NODES
+        || n_head_kv <= 0 || head_dim != 256
+        || (pos_dev == nullptr && pos_start < 0)
+        || (keep_len_dev == nullptr && (keep_len_host <= 0 || keep_len_host > BARBATOS_QWEN4_TREE_MAX_DEPTH))
+        || !qsa_slots_dev || !idx_k_norm_ptrs_dev || !idx_k_tree_save_all || !accepted_nodes_dev) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    dim3 grid((unsigned)(n_head_kv + 1), (unsigned)n_qsa);
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_qsa_tree_compact_kv_kernel<true>, grid, dim3(256), 0, stream,
+        static_cast<const QsaBatchSlot*>(qsa_slots_dev),
+        idx_k_norm_ptrs_dev, idx_k_tree_save_all,
+        accepted_nodes_dev, keep_len_dev, keep_len_host,
+        pos_start, pos_dev, n_qsa, max_tree_nodes,
+        n_head_kv, head_dim, n_rot, rope_theta, eps);
+}
+
+}  // extern "C"

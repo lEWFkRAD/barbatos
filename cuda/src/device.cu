@@ -2555,6 +2555,45 @@ __global__ void contrastive_blend_apply_f32_kernel(float* __restrict__ dst,
     barbatos_pdl_launch_dependents();
 }
 
+__global__ void __launch_bounds__(32) spec_tree_accept_greedy_kernel(
+    const BarbatosQwen4TreeMeta* __restrict__ tree_meta,
+    const int32_t* __restrict__ argmax_ids,
+    int32_t* __restrict__ accepted_nodes_out,
+    int32_t* __restrict__ accepted_tokens_out,
+    int32_t* __restrict__ keep_len_out
+) {
+    barbatos_pdl_wait();
+    if (threadIdx.x == 0) {
+        const int n_nodes = max(1, min(tree_meta->n_nodes, BARBATOS_QWEN4_TREE_MAX_NODES));
+        int u = 0;
+        int keep = 0;
+        while (keep < BARBATOS_QWEN4_TREE_MAX_DEPTH) {
+            accepted_nodes_out[keep] = u;
+            const int32_t pred_tok = argmax_ids[u];
+            accepted_tokens_out[keep] = pred_tok;
+            ++keep;
+
+            const int off = (int)tree_meta->child_offset[u];
+            const int cnt = (int)tree_meta->child_count[u];
+            int next_u = -1;
+            for (int j = 0; j < cnt; ++j) {
+                const int idx = off + j;
+                if (idx >= 0 && idx < BARBATOS_QWEN4_TREE_MAX_NODES) {
+                    const int c = (int)tree_meta->children[idx];
+                    if (c > u && c < n_nodes && tree_meta->tok_ids[c] == pred_tok) {
+                        next_u = c;
+                        break;
+                    }
+                }
+            }
+            if (next_u < 0) break;
+            u = next_u;
+        }
+        keep_len_out[0] = keep;
+    }
+    barbatos_pdl_launch_dependents();
+}
+
 } // namespace
 
 extern "C" {
@@ -2895,6 +2934,23 @@ int32_t barbatos_spec_reject_verify_f32(
         spec_reject_merge_lanes_kernel, dim3(merge_blocks), dim3(64), 0, stream,
         draft_ids, valid_drafts_dev, batch, k_steps, out_tokens, out_keep_lens);
     return set_err(err, "spec_reject_merge_lanes");
+}
+
+int32_t barbatos_spec_tree_accept_greedy_i32(
+    const BarbatosQwen4TreeMeta* tree_meta,
+    const int32_t* argmax_ids,
+    int32_t* accepted_nodes_out,
+    int32_t* accepted_tokens_out,
+    int32_t* keep_len_out,
+    void* stream
+) {
+    if (!tree_meta || !argmax_ids || !accepted_nodes_out || !accepted_tokens_out || !keep_len_out) {
+        return set_err(cudaErrorInvalidValue, "spec_tree_accept_greedy_args");
+    }
+    cudaError_t err = barbatos_launch_pdl(
+        spec_tree_accept_greedy_kernel, dim3(1), dim3(32), 0, stream,
+        tree_meta, argmax_ids, accepted_nodes_out, accepted_tokens_out, keep_len_out);
+    return set_err(err, "spec_tree_accept_greedy");
 }
 
 int32_t barbatos_graph_begin_capture(void* stream) {

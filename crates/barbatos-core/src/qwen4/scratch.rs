@@ -537,6 +537,102 @@ impl Qwen4SpecSnapBuf {
     }
 }
 
+/// Lazily allocated scratch for DDTree + Twig Hybrid Tree Speculative Decoding (B=1, T <= 24).
+/// Allocated ONLY when `BARBATOS_QWEN4_TREE_SPEC=1` (0 extra VRAM when default OFF).
+#[allow(dead_code)]
+pub(super) struct Qwen4TreeSpecBuf {
+    pub(super) tree_meta_dev: DeviceBuf,
+    pub(super) tree_meta_pinned: PinnedBuf,
+    pub(super) prev_ple_ctx_dev: DeviceBuf,
+    pub(super) prev_ple_ctx_pinned: PinnedBuf,
+    pub(super) accepted_nodes_dev: DeviceBuf,
+    pub(super) accepted_nodes_pinned: PinnedBuf,
+    pub(super) accepted_tokens_dev: DeviceBuf,
+    pub(super) accepted_tokens_pinned: PinnedBuf,
+    pub(super) keep_len_dev: DeviceBuf,
+    pub(super) keep_len_pinned: PinnedBuf,
+    pub(super) gdn_ssm_base: Option<DeviceBuf>,
+    pub(super) gdn_log_all: DeviceBuf,
+    pub(super) gdn_conv_snaps_all: DeviceBuf,
+    pub(super) ple_conv_snaps: DeviceBuf,
+    pub(super) qsa_idx_k_save_all: DeviceBuf,
+    pub(super) qsa_slots_dev: DeviceBuf,
+    pub(super) qsa_slots_pinned: PinnedBuf,
+    pub(super) qsa_idx_k_norm_ptrs_dev: DeviceBuf,
+    pub(super) qsa_idx_k_norm_ptrs_pinned: PinnedBuf,
+    pub(super) verify_logits: DeviceBuf,
+    pub(super) verify_argmax: DeviceBuf,
+    pub(super) n_lin_alloc: usize,
+    pub(super) n_qsa_alloc: usize,
+    pub(super) ssm_step_bytes: usize,
+    pub(super) log_row_elems: usize,
+    pub(super) conv_step_elems: usize,
+    pub(super) max_tree_nodes: usize,
+}
+
+impl Qwen4TreeSpecBuf {
+    #[allow(dead_code)]
+    pub(super) fn alloc(w: &Qwen4Weights, max_passes: usize) -> Result<Self> {
+        let g = &w.geometry;
+        let max_passes = max_passes.clamp(1, 3);
+        let (_, base_lin, base_qsa) = barbatos_loader::Qwen4ModelGeometry::build_visits(
+            g.n_layers,
+            g.loop_start,
+            g.loop_end,
+            max_passes,
+            &g.full_pattern,
+        );
+        let n_lin = if max_passes <= 1 {
+            base_lin
+        } else {
+            base_lin.max(g.num_linear_visits).max(54)
+        };
+        let n_qsa = base_qsa.max(g.num_full_visits).max(18);
+        let max_tree_nodes = super::QWEN4_TREE_SPEC_MAX_NODES;
+        let ssm_elem_bytes = if super::qwen4_gdn_state_fp16() { 2 } else { 4 };
+        let ssm_step_bytes = if super::qwen4_gdn_state_fp16() {
+            g.ssm_val_heads * g.ssm_head_dim * g.ssm_head_dim * ssm_elem_bytes
+                + g.ssm_val_heads * g.ssm_head_dim * (g.ssm_head_dim / 16) * 4
+        } else {
+            g.ssm_val_heads * g.ssm_head_dim * g.ssm_head_dim * ssm_elem_bytes
+        };
+        let log_row_elems =
+            (g.ssm_key_heads + g.ssm_val_heads) * g.ssm_head_dim + 2 * g.ssm_val_heads;
+        let conv_dim = (g.ssm_key_heads * 2 + g.ssm_val_heads) * g.ssm_head_dim;
+        let conv_step_elems = conv_dim * (g.ssm_conv_kernel - 1);
+        let meta_bytes = std::mem::size_of::<barbatos_cuda_sys::ffi::BarbatosQwen4TreeMeta>();
+        Ok(Self {
+            tree_meta_dev: DeviceBuf::alloc(meta_bytes)?,
+            tree_meta_pinned: PinnedBuf::alloc(meta_bytes)?,
+            prev_ple_ctx_dev: DeviceBuf::alloc(8)?,
+            prev_ple_ctx_pinned: PinnedBuf::alloc(8)?,
+            accepted_nodes_dev: DeviceBuf::alloc(8 * 4)?,
+            accepted_nodes_pinned: PinnedBuf::alloc(8 * 4)?,
+            accepted_tokens_dev: DeviceBuf::alloc(8 * 4)?,
+            accepted_tokens_pinned: PinnedBuf::alloc(8 * 4)?,
+            keep_len_dev: DeviceBuf::alloc(4)?,
+            keep_len_pinned: PinnedBuf::alloc(4)?,
+            gdn_ssm_base: None,
+            gdn_log_all: DeviceBuf::alloc(n_lin * max_tree_nodes * log_row_elems * 4)?,
+            gdn_conv_snaps_all: DeviceBuf::alloc(n_lin * max_tree_nodes * conv_step_elems * 4)?,
+            ple_conv_snaps: DeviceBuf::alloc(max_tree_nodes * g.hc_count * g.n_embd * 9 * 4)?,
+            qsa_idx_k_save_all: DeviceBuf::alloc(n_qsa * max_tree_nodes * 128 * 4)?,
+            qsa_slots_dev: DeviceBuf::alloc(n_qsa * std::mem::size_of::<QsaBatchSlotGpu>())?,
+            qsa_slots_pinned: PinnedBuf::alloc(n_qsa * std::mem::size_of::<QsaBatchSlotGpu>())?,
+            qsa_idx_k_norm_ptrs_dev: DeviceBuf::alloc(n_qsa * 8)?,
+            qsa_idx_k_norm_ptrs_pinned: PinnedBuf::alloc(n_qsa * 8)?,
+            verify_logits: DeviceBuf::alloc(max_tree_nodes * g.n_vocab * 4)?,
+            verify_argmax: DeviceBuf::alloc(max_tree_nodes * 4)?,
+            n_lin_alloc: n_lin,
+            n_qsa_alloc: n_qsa,
+            ssm_step_bytes,
+            log_row_elems,
+            conv_step_elems,
+            max_tree_nodes,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

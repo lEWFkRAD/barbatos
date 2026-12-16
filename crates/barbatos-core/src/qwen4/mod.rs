@@ -57,7 +57,7 @@ pub use slot::{
 pub use spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod, SpecTapRequest};
 pub use speculative::Qwen4SpecStepResult;
 
-use scratch::{Qwen4BatchSpecBuf, Qwen4Scratch, Qwen4SpecSnapBuf};
+use scratch::{Qwen4BatchSpecBuf, Qwen4Scratch, Qwen4SpecSnapBuf, Qwen4TreeSpecBuf};
 use slot::ACTIVE_QWEN4_LOOP_FP;
 
 pub const QWEN4_MAX_EXEC_ROWS: usize = 2048;
@@ -312,6 +312,51 @@ pub fn qwen4_nvfp4_dense_lm_head() -> bool {
     })
 }
 
+/// DDTree + Twig hybrid tree speculative decoding bounds (B=1, T <= 24, branches <= 4, depth <= 8).
+pub const QWEN4_TREE_SPEC_DEFAULT_NODES: usize = 16;
+pub const QWEN4_TREE_SPEC_MIN_NODES: usize = 8;
+pub const QWEN4_TREE_SPEC_MAX_NODES: usize = 24;
+pub const QWEN4_TREE_SPEC_MAX_BRANCHES: usize = 4;
+
+#[inline]
+pub(crate) fn parse_tree_spec_enabled(on_linux: bool, raw: Option<&str>) -> bool {
+    if !on_linux {
+        return false;
+    }
+    raw.map(|v| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("true")
+    })
+    .unwrap_or(false)
+}
+
+#[inline]
+pub(crate) fn parse_tree_spec_nodes(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(QWEN4_TREE_SPEC_DEFAULT_NODES)
+        .clamp(QWEN4_TREE_SPEC_MIN_NODES, QWEN4_TREE_SPEC_MAX_NODES)
+}
+
+/// Opt-in DDTree + Twig hybrid tree speculative decoding for B=1 (`BARBATOS_QWEN4_TREE_SPEC=1`,
+/// Linux CUDA only). Default `false` leaves the existing linear B=1 path 100% untouched.
+pub fn qwen4_tree_spec_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = std::env::var("BARBATOS_QWEN4_TREE_SPEC").ok();
+        parse_tree_spec_enabled(cfg!(target_os = "linux"), raw.as_deref())
+    })
+}
+
+/// Tree node budget for DDTree + Twig hybrid tree speculation (`BARBATOS_QWEN4_TREE_NODES`,
+/// default `16`, clamped to `8..=24`, max `4` branches).
+pub fn qwen4_tree_spec_nodes() -> usize {
+    static NODES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *NODES.get_or_init(|| {
+        let raw = std::env::var("BARBATOS_QWEN4_TREE_NODES").ok();
+        parse_tree_spec_nodes(raw.as_deref())
+    })
+}
+
 /// Pure batched draft limit for `(b, max_b, k8, verify32)`:
 /// - `B=2..=6` with `k8 && verify32`: `B=2 -> 7 (16r)`, `B=3 -> 7 (24r)`, `B=4 -> 7 (32r)`,
 ///   `B=5 -> 5 (30r)`, `B=6 -> 4 (30r)`.
@@ -443,6 +488,8 @@ pub struct Qwen4Executor {
     spec_snap: Option<Qwen4SpecSnapBuf>,
     /// Multi-lane Batched DFlash2 verify/commit scratch (~95.5 MiB).
     batch_spec: Option<Qwen4BatchSpecBuf>,
+    /// Lazily allocated DDTree + Twig hybrid tree speculation scratch (0 B when TREE_SPEC=0).
+    tree_spec: Option<Qwen4TreeSpecBuf>,
     /// Ownership & bounds tracking for `rollback_to_verify_step` safety.
     last_spec_slot_uid: Option<u64>,
     last_spec_verify_rows: usize,
@@ -703,6 +750,7 @@ impl Qwen4Executor {
             kv4_shadow_v: None,
             spec_snap: None,
             batch_spec: None,
+            tree_spec: None,
             last_spec_slot_uid: None,
             last_spec_verify_rows: 0,
             last_spec_was_batch: false,
@@ -948,5 +996,24 @@ mod batch64_tests {
         assert!(!spec.matches_batch_spec(2, 4, &[10, 20]));
         assert!(!spec.matches_batch_spec(1, 4, &[10, 21]));
         assert!(!spec.matches_batch(1, &[10, 20]));
+    }
+
+    #[test]
+    fn tree_spec_env_parsers_default_off_and_clamp_nodes() {
+        assert!(!parse_tree_spec_enabled(true, None));
+        assert!(!parse_tree_spec_enabled(true, Some("0")));
+        assert!(!parse_tree_spec_enabled(true, Some("false")));
+        assert!(parse_tree_spec_enabled(true, Some("1")));
+        assert!(parse_tree_spec_enabled(true, Some("true")));
+        assert!(!parse_tree_spec_enabled(false, Some("1")));
+
+        assert_eq!(parse_tree_spec_nodes(None), 16);
+        assert_eq!(parse_tree_spec_nodes(Some("")), 16);
+        assert_eq!(parse_tree_spec_nodes(Some("bad")), 16);
+        assert_eq!(parse_tree_spec_nodes(Some("4")), 8);
+        assert_eq!(parse_tree_spec_nodes(Some("8")), 8);
+        assert_eq!(parse_tree_spec_nodes(Some("16")), 16);
+        assert_eq!(parse_tree_spec_nodes(Some("24")), 24);
+        assert_eq!(parse_tree_spec_nodes(Some("64")), 24);
     }
 }

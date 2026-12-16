@@ -809,3 +809,220 @@ int32_t barbatos_qwen4_ple_dilated_conv_add_packed_snap_f32(
 
 }  // extern "C"
 #endif
+
+// ---- DDTree + Twig Hybrid Tree PLE Kernels (B=1, T <= 24) ----
+namespace {
+
+__global__ void __launch_bounds__(32) qwen4_ple_tree_row_ids_kernel(
+    const BarbatosQwen4TreeMeta* __restrict__ tree_meta,
+    const int32_t* __restrict__ prev_ctx_dev,
+    int32_t prev0_host,
+    int32_t prev1_host,
+    int32_t eos_id,
+    BarbatosQwen4PleHashConst ple_const,
+    int32_t tree_nodes,
+    int32_t n_vocab,
+    int32_t* __restrict__ tok_ids_out,
+    uint64_t* __restrict__ ple_row_ids_out
+) {
+    const int u = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    if (u >= tree_nodes) return;
+    barbatos_pdl_wait();
+
+    auto clamp_tok = [n_vocab](int32_t t) -> int32_t {
+        if (t < 0) return 0;
+        if (t >= n_vocab) return n_vocab - 1;
+        return t;
+    };
+
+    const int32_t prev0 = (prev_ctx_dev != nullptr) ? prev_ctx_dev[0] : prev0_host;
+    const int32_t prev1 = (prev_ctx_dev != nullptr) ? prev_ctx_dev[1] : prev1_host;
+    const int32_t tok_cur = clamp_tok(tree_meta->tok_ids[u]);
+
+    if (tok_ids_out != nullptr && tid == 0) {
+        tok_ids_out[u] = tok_cur;
+    }
+
+    if (ple_row_ids_out != nullptr && tid < 16) {
+        const int p1 = (int)tree_meta->parent[u];
+        const int32_t tok_m1 = (p1 >= 0 && p1 < tree_nodes)
+            ? clamp_tok(tree_meta->tok_ids[p1])
+            : prev1;
+        const int p2 = (p1 >= 0 && p1 < tree_nodes) ? (int)tree_meta->parent[p1] : -2;
+        const int32_t tok_m2 = (p2 >= 0 && p2 < tree_nodes)
+            ? clamp_tok(tree_meta->tok_ids[p2])
+            : ((p1 >= 0 && p1 < tree_nodes) ? prev1 : prev0);
+
+        const uint64_t s0 = (uint64_t)(uint32_t)tok_cur;
+        const uint64_t s1 = (uint64_t)(uint32_t)tok_m1;
+        const uint64_t s2 = (uint64_t)((tok_m1 == eos_id || tok_m2 == eos_id)
+            ? (uint32_t)eos_id
+            : (uint32_t)tok_m2);
+
+        const uint64_t m0 = (uint64_t)ple_const.multipliers[0];
+        const uint64_t m1 = (uint64_t)ple_const.multipliers[1];
+        const uint64_t m2 = (uint64_t)ple_const.multipliers[2];
+        const uint64_t h2_u = (s0 * m0) ^ (s1 * m1);
+        const uint64_t h3_u = h2_u ^ (s2 * m2);
+        const int64_t h = (tid < 8) ? (int64_t)h2_u : (int64_t)h3_u;
+        const int64_t row_id = ple_rem_euclid_i64(h, ple_const.vocab_sizes[tid]) + ple_const.offsets[tid];
+        ple_row_ids_out[(size_t)u * 16 + (size_t)tid] = (uint64_t)row_id;
+    }
+    barbatos_pdl_launch_dependents();
+}
+
+// Tree dilated causal conv1d (k=4, d=3, history=9) + residual add using `tree_meta->anc9[u][0..8]`.
+// Keeps `hist` READ-ONLY and writes ALL post-node snapshots `hist_snaps[0..tree_nodes-1]`.
+// Grid: dim3((C + 255) / 256, tree_nodes), Block: 256.
+__global__ void __launch_bounds__(256) qwen4_ple_dilated_conv_add_tree_kernel(
+    float* __restrict__ h_inout,
+    const float* __restrict__ gated_raw,
+    const float* __restrict__ gated_normed,
+    const uint16_t* __restrict__ conv_w_f16,
+    const float* __restrict__ hist,
+    float* __restrict__ hist_snaps,
+    const BarbatosQwen4TreeMeta* __restrict__ tree_meta,
+    int32_t tree_nodes,
+    int32_t C
+) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    const int u = (int)blockIdx.y;
+    if (c >= C || u >= tree_nodes) return;
+    barbatos_pdl_wait();
+
+    const __half* hw = reinterpret_cast<const __half*>(conv_w_f16 + (size_t)c * 4);
+    const float w0 = __half2float(hw[0]);
+    const float w1 = __half2float(hw[1]);
+    const float w2 = __half2float(hw[2]);
+    const float w3 = __half2float(hw[3]);
+    const float* st = hist + (size_t)c * 9;
+
+    auto fetch_tap = [&](int8_t idx) -> float {
+        return (idx < 0) ? st[9 + (int)idx] : gated_normed[(size_t)idx * (size_t)C + (size_t)c];
+    };
+
+    const size_t cur_idx = (size_t)u * (size_t)C + (size_t)c;
+    const float xn = gated_normed[cur_idx];
+    const float t9 = fetch_tap(tree_meta->anc9[u][0]);
+    const float t6 = fetch_tap(tree_meta->anc9[u][3]);
+    const float t3 = fetch_tap(tree_meta->anc9[u][6]);
+    const float conv_v = t9 * w0 + t6 * w1 + t3 * w2 + xn * w3;
+    const float conv_silu = conv_v / (1.0f + __expf(-conv_v));
+    h_inout[cur_idx] += gated_raw[cur_idx] + conv_silu;
+
+    if (hist_snaps != nullptr) {
+        float* sn = hist_snaps + ((size_t)u * (size_t)C + (size_t)c) * 9;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            sn[k] = fetch_tap(tree_meta->anc9[u][k + 1]);
+        }
+        sn[8] = xn;
+    }
+    barbatos_pdl_launch_dependents();
+}
+
+// Single-launch post-accept PLE dilated conv history commit: copies `hist_snaps[accepted_nodes[keep_len-1]] -> hist`.
+__global__ void __launch_bounds__(256) qwen4_ple_conv_commit_tree_kernel(
+    float* __restrict__ hist,
+    const float* __restrict__ hist_snaps,
+    const int32_t* __restrict__ accepted_nodes_dev,
+    const int32_t* __restrict__ keep_len_dev,
+    int32_t keep_len_host,
+    int32_t max_nodes,
+    int32_t total_elems
+) {
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    if (idx >= total_elems) return;
+    barbatos_pdl_wait();
+    const int eff_keep_len = (keep_len_dev != nullptr) ? keep_len_dev[0] : keep_len_host;
+    if (eff_keep_len <= 0 || eff_keep_len > BARBATOS_QWEN4_TREE_MAX_DEPTH) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+    const int win_node = accepted_nodes_dev[eff_keep_len - 1];
+    if (win_node < 0 || win_node >= max_nodes) {
+        barbatos_pdl_launch_dependents();
+        return;
+    }
+    hist[idx] = hist_snaps[(size_t)win_node * (size_t)total_elems + (size_t)idx];
+    barbatos_pdl_launch_dependents();
+}
+
+}  // namespace
+
+extern "C" {
+
+int32_t barbatos_qwen4_ple_tree_row_ids_u64(
+    const BarbatosQwen4TreeMeta* tree_meta,
+    const int32_t* prev_ctx_dev,
+    int32_t prev0_host,
+    int32_t prev1_host,
+    int32_t eos_id,
+    const BarbatosQwen4PleHashConst* ple_const,
+    int32_t tree_nodes,
+    int32_t n_vocab,
+    int32_t* tok_ids_out,
+    uint64_t* ple_row_ids_out,
+    void* stream
+) {
+    if (tree_nodes <= 0 || tree_nodes > BARBATOS_QWEN4_TREE_MAX_NODES || n_vocab <= 0
+        || !tree_meta || (!tok_ids_out && !ple_row_ids_out)
+        || (ple_row_ids_out != nullptr && ple_const == nullptr)) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    BarbatosQwen4PleHashConst pc{};
+    if (ple_const != nullptr) {
+        pc = *ple_const;
+    }
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_ple_tree_row_ids_kernel, dim3((unsigned)tree_nodes), dim3(32), 0, stream,
+        tree_meta, prev_ctx_dev, prev0_host, prev1_host, eos_id, pc,
+        tree_nodes, n_vocab, tok_ids_out, ple_row_ids_out);
+}
+
+int32_t barbatos_qwen4_ple_dilated_conv_add_tree_f32(
+    float* h_inout,
+    const float* gated_raw,
+    const float* gated_normed,
+    const uint16_t* conv_w_f16,
+    const float* hist,
+    float* hist_snaps,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    int32_t tree_nodes,
+    int32_t C,
+    void* stream
+) {
+    if (tree_nodes <= 0 || tree_nodes > BARBATOS_QWEN4_TREE_MAX_NODES || C <= 0
+        || !h_inout || !gated_raw || !gated_normed || !conv_w_f16 || !hist || !tree_meta) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    dim3 grid((unsigned)(((int64_t)C + 255) / 256), (unsigned)tree_nodes);
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_ple_dilated_conv_add_tree_kernel, grid, dim3(256), 0, stream,
+        h_inout, gated_raw, gated_normed, conv_w_f16, hist, hist_snaps,
+        tree_meta, tree_nodes, C);
+}
+
+int32_t barbatos_qwen4_ple_conv_commit_tree_f32(
+    float* hist,
+    const float* hist_snaps,
+    const int32_t* accepted_nodes_dev,
+    const int32_t* keep_len_dev,
+    int32_t keep_len_host,
+    int32_t max_nodes,
+    int32_t C,
+    void* stream
+) {
+    if (max_nodes <= 0 || max_nodes > BARBATOS_QWEN4_TREE_MAX_NODES || C <= 0
+        || (keep_len_dev == nullptr && (keep_len_host <= 0 || keep_len_host > BARBATOS_QWEN4_TREE_MAX_DEPTH))
+        || !hist || !hist_snaps || !accepted_nodes_dev) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    const int32_t total_elems = C * 9;
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_ple_conv_commit_tree_kernel, dim3((unsigned)((total_elems + 255) / 256)), dim3(256), 0, stream,
+        hist, hist_snaps, accepted_nodes_dev, keep_len_dev, keep_len_host, max_nodes, total_elems);
+}
+
+}  // extern "C"

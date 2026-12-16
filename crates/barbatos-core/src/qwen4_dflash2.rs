@@ -2678,6 +2678,82 @@ impl Qwen4Dflash2Runtime {
         Ok(())
     }
 
+    /// Commit non-contiguous accepted tree tap rows `src_rows[0..keep_len-1]` into a single
+    /// DFlash2 slot's KV ring at contiguous target positions `pos0 .. pos0 + keep_len - 1`,
+    /// reusing `qdf2_pack_taps_q8_1_indexed_kernel` and the existing `commit_taps_graphs` cache!
+    #[cfg(target_os = "linux")]
+    pub(crate) fn commit_taps_indexed(
+        &mut self,
+        df2_slot: &mut Qwen4Dflash2SlotState,
+        src_rows: &[usize],
+        pos0: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let total_rows = src_rows.len();
+        if total_rows == 0 {
+            return Ok(());
+        }
+        for &r in src_rows {
+            if r >= self.max_exec_rows {
+                bail!(
+                    "DFlash2 commit_taps_indexed out of bounds: src_row={r} >= {}",
+                    self.max_exec_rows
+                );
+            }
+        }
+        let n_layers = self.weights.layers.len().max(1);
+        let cap0 = df2_slot.cap;
+        let meta_i32 = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.commit_meta_pinned.as_mut_ptr() as *mut i32,
+                total_rows * 3,
+            )
+        };
+        for (k, &src_row) in src_rows.iter().enumerate() {
+            meta_i32[k * 3] = src_row as i32;
+            meta_i32[k * 3 + 1] = (pos0 + k) as i32;
+            meta_i32[k * 3 + 2] = 0;
+        }
+        let is_cuda = barbatos_cuda_sys::backend_caps().backend_kind
+            == barbatos_cuda_sys::GpuBackendKind::Cuda;
+        let ring_stride = commit_taps_ring_stride(is_cuda, 1);
+        let half = n_layers * ring_stride;
+        let rings_u64 = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.commit_rings_pinned.as_mut_ptr() as *mut u64,
+                half * 2,
+            )
+        };
+        for l in 0..n_layers {
+            let k0 = df2_slot.k_ring[l].as_ptr() as u64;
+            let v0 = df2_slot.v_ring[l].as_ptr() as u64;
+            for bi in 0..ring_stride {
+                rings_u64[l * ring_stride + bi] = k0;
+                rings_u64[half + l * ring_stride + bi] = v0;
+            }
+        }
+        let meta_bytes = total_rows * 3 * 4;
+        let rings_bytes = half * 8;
+        self.commit_meta_dev
+            .copy_from_host_async(&self.commit_meta_pinned.as_slice()[..meta_bytes], stream)?;
+        self.commit_k_rings_dev
+            .copy_from_host_async(&self.commit_rings_pinned.as_slice()[..rings_bytes], stream)?;
+        self.commit_v_rings_dev.copy_from_host_async(
+            &self.commit_rings_pinned.as_slice()[rings_bytes..rings_bytes * 2],
+            stream,
+        )?;
+
+        let gkey = (ring_stride, total_rows, cap0);
+        if let Some(graph) = self.commit_taps_graphs.get(&gkey) {
+            graph.launch(stream)?;
+            self.graph_replays += 1;
+        } else {
+            self.launch_commit_taps_batch_kernels(ring_stride, total_rows, cap0, stream)?;
+        }
+        df2_slot.note(pos0, total_rows);
+        Ok(())
+    }
+
     /// Pre-stage `commit_meta_dev` and per-layer KV ring pointers onto `primary_stream` so
     /// `fork_overlapped_commit_taps_batch` can launch the entire 5-layer tap commit on
     /// `self.side_stream` right after tap #4 finishes (overlapped with target layers 36..39 + LM head).
@@ -5093,6 +5169,64 @@ impl Qwen4Dflash2Runtime {
                 std::ptr::null()
             },
         })
+    }
+
+    /// Zero-extra-forward-pass DDTree bilinear beam draft for B=1:
+    /// runs the SINGLE cached DFlash2 forward pass to produce top-16 `cand` + `tail_lse` + `g`,
+    /// then immediately launches `barbatos_qdf2_select_tree_f32` into `out_tree_dev`.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_tree_async_gpu(
+        &mut self,
+        df2_slot: &mut Qwen4Dflash2SlotState,
+        anchor_token: u32,
+        pos0: usize,
+        n_drafts: usize,
+        tree_nodes: usize,
+        max_branches: usize,
+        target_weights: &Qwen4Weights,
+        penalties: Option<DraftPenaltyPtrs>,
+        out_tree_dev: *mut ffi::BarbatosQwen4TreeMeta,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let mut slot_refs = [df2_slot];
+        let _ = self.draft_block_many_async_gpu(
+            &mut slot_refs,
+            &[anchor_token],
+            &[pos0],
+            n_drafts,
+            target_weights,
+            penalties,
+            None,
+            stream,
+        )?;
+        let cap = self
+            .weights
+            .cfg
+            .dflash_config
+            .final_logit_softcapping
+            .unwrap_or(0.0);
+        let (pred_ptr, succ_ptr) = match (&self.weights.selector_pred, &self.weights.selector_succ) {
+            (Some(p), Some(s)) => (p.as_ptr() as *const u16, s.as_ptr() as *const u16),
+            _ => (std::ptr::null(), std::ptr::null()),
+        };
+        check(unsafe {
+            ffi::barbatos_qdf2_select_tree_f32(
+                self.meta_dev.as_ptr() as *const i32,
+                self.cand.as_ptr() as *const i32,
+                self.tail_lse.as_ptr() as *const f32,
+                self.g.as_ptr() as *const f32,
+                pred_ptr,
+                succ_ptr,
+                n_drafts as i32,
+                tree_nodes as i32,
+                max_branches as i32,
+                cap,
+                out_tree_dev,
+                stream.raw(),
+            )
+        })?;
+        Ok(())
     }
 
     /// Batched DFlash2 drafting with optional GPU logit penalties and optional top-16 sampled

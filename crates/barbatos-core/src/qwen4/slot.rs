@@ -384,6 +384,12 @@ pub(super) struct QsaBatchSlotGpu {
 
 pub(super) enum Qwen4SlotTarget<'a, 'b> {
     Single(&'a mut Qwen4SlotStateGpu),
+    /// DDTree + Twig hybrid tree speculative verify for a single slot (`T <= 24`, up to 4 branches, depth <= 8).
+    #[allow(dead_code)]
+    SingleTree {
+        slot: &'a mut Qwen4SlotStateGpu,
+        tree_nodes: usize,
+    },
     Batch(&'a mut [&'b mut Qwen4SlotStateGpu]),
     BatchSpec {
         slots: &'a mut [&'b mut Qwen4SlotStateGpu],
@@ -623,6 +629,10 @@ pub struct Qwen4SlotStateGpu {
     /// Cached Blackwell CUDA Graphs for multi-row speculative verify (`rows = 2..=8`):
     /// keyed by `(cfg_key, slot_uid, rows, verify_mode)`.
     pub verify_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, u64, usize, u8), CudaGraphExec>,
+    /// Cached Blackwell CUDA Graphs for DDTree + Twig hybrid tree verify (`T in 8..=24`):
+    /// keyed by `(cfg_key, slot_uid, tree_nodes, tree_mode)`.
+    pub tree_verify_graphs:
+        std::collections::HashMap<(Qwen4GraphConfigKey, u64, usize, u8), CudaGraphExec>,
     pub graph_captures: u64,
     pub graph_replays: u64,
     /// Grouped per-slot speculative drafter state (DFlash2 KV ring).
@@ -865,6 +875,7 @@ impl Qwen4SlotStateGpu {
             decode_graphs: std::collections::HashMap::new(),
             sampled_decode_graphs: std::collections::HashMap::new(),
             verify_graphs: std::collections::HashMap::new(),
+            tree_verify_graphs: std::collections::HashMap::new(),
             graph_captures: 0,
             graph_replays: 0,
             spec: Qwen4SpecSlotState::new(),
@@ -1498,10 +1509,12 @@ impl Qwen4SlotStateGpu {
     pub fn clear_cached_graphs(&mut self) -> usize {
         let n = self.decode_graphs.len()
             + self.sampled_decode_graphs.len()
-            + self.verify_graphs.len();
+            + self.verify_graphs.len()
+            + self.tree_verify_graphs.len();
         self.decode_graphs.clear();
         self.sampled_decode_graphs.clear();
         self.verify_graphs.clear();
+        self.tree_verify_graphs.clear();
         n
     }
 
