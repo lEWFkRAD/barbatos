@@ -263,7 +263,7 @@ impl Qwen4BatchQueue {
             wake_target: 0,
             shutdown: false,
             queue: std::collections::VecDeque::with_capacity(
-                crate::qwen4::QWEN4_MAX_BATCH_DECODE_64,
+                crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP,
             ),
             prefill_queue: std::collections::VecDeque::with_capacity(16),
             bg_piggy_cd: 0,
@@ -936,9 +936,9 @@ impl Qwen4PeerRuntime {
             // DFlash2-ready, fuses `P` prefill + `B*K` speculative verify into the same pass.
             let key_passes = batch_guard.0[0].passes;
             let b_len = batch_guard.0.len();
-            let mut toks = [0u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+            let mut toks = [0u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP];
             let mut samplings =
-                [Qwen4SamplingParams::greedy(); crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+                [Qwen4SamplingParams::greedy(); crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP];
             let mut min_req_drafts = usize::MAX;
             for (bi, req) in batch_guard.0.iter().enumerate() {
                 toks[bi] = req.token;
@@ -969,9 +969,9 @@ impl Qwen4PeerRuntime {
                 let prefill_toks =
                     unsafe { std::slice::from_raw_parts(pr.tokens_ptr, pr.tokens_len) };
                 let mut slot_refs_uninit: [std::mem::MaybeUninit<&mut Qwen4SlotStateGpu>;
-                    crate::qwen4::QWEN4_MAX_BATCH_DECODE_64] =
+                    crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP] =
                     [const { std::mem::MaybeUninit::uninit() };
-                        crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+                        crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP];
                 for (bi, r) in batch_guard.0.iter().enumerate() {
                     slot_refs_uninit[bi].write(unsafe { &mut *r.slot_ptr });
                 }
@@ -1000,8 +1000,8 @@ impl Qwen4PeerRuntime {
                     all_can_draft,
                 );
                 let r = if mixed_drafts >= 1 {
-                    let mut histories: [&[u32]; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64] =
-                        [&[]; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+                    let mut histories: [&[u32]; crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP] =
+                        [&[]; crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP];
                     for (bi, r) in batch_guard.0.iter().enumerate() {
                         histories[bi] =
                             unsafe { std::slice::from_raw_parts(r.history_ptr, r.history_len) };
@@ -1098,9 +1098,9 @@ impl Qwen4PeerRuntime {
             // Case B: Pure decode batch (CUDA-Graphed continuous batch or DFlash2 speculative).
             let key_passes = batch_guard.0[0].passes;
             let b_len = batch_guard.0.len();
-            let mut toks = [0u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+            let mut toks = [0u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP];
             let mut samplings =
-                [Qwen4SamplingParams::greedy(); crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+                [Qwen4SamplingParams::greedy(); crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP];
             let mut min_req_drafts = usize::MAX;
             for (bi, req) in batch_guard.0.iter().enumerate() {
                 toks[bi] = req.token;
@@ -1126,7 +1126,7 @@ impl Qwen4PeerRuntime {
                 Self::adaptive_batch_draft_cap(b_len, self.df2_max_batch, env_d_override);
             let min_drafts = min_req_drafts.min(policy_cap);
             enum BatchExecOut {
-                SingleToks([u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64]),
+                SingleToks([u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP]),
                 Spec(Vec<crate::qwen4::Qwen4SpecStepResult>),
             }
             let step_res: Result<BatchExecOut> = {
@@ -1134,9 +1134,9 @@ impl Qwen4PeerRuntime {
                 let orig_passes = exec.loop_cfg.passes;
                 exec.loop_cfg.passes = key_passes.clamp(1, self.max_passes);
                 let mut slot_refs_uninit: [std::mem::MaybeUninit<&mut Qwen4SlotStateGpu>;
-                    crate::qwen4::QWEN4_MAX_BATCH_DECODE_64] =
+                    crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP] =
                     [const { std::mem::MaybeUninit::uninit() };
-                        crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+                        crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP];
                 for (bi, r) in batch_guard.0.iter().enumerate() {
                     slot_refs_uninit[bi].write(unsafe { &mut *r.slot_ptr });
                 }
@@ -1168,8 +1168,8 @@ impl Qwen4PeerRuntime {
                         min_drafts
                     };
                     if chosen_drafts >= 1 {
-                        let mut histories: [&[u32]; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64] =
-                            [&[]; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+                        let mut histories: [&[u32]; crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP] =
+                            [&[]; crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP];
                         for (bi, r) in batch_guard.0.iter().enumerate() {
                             histories[bi] = unsafe {
                                 std::slice::from_raw_parts(r.history_ptr, r.history_len)
@@ -1186,7 +1186,7 @@ impl Qwen4PeerRuntime {
                         ctrl_gpu_mask = Some(exec.last_batch_gpu_mask);
                         out.map(BatchExecOut::Spec)
                     } else {
-                        let mut out_toks = [0u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+                        let mut out_toks = [0u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP];
                         exec.forward_batch_1tok_sampled_into(
                             slot_refs,
                             &toks[..b_len],
@@ -1234,7 +1234,7 @@ impl Qwen4PeerRuntime {
                         }
                         out.map(|res| BatchExecOut::Spec(vec![res]))
                     } else {
-                        let mut out_toks = [0u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+                        let mut out_toks = [0u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP];
                         exec.forward_batch_1tok_sampled_into(
                             slot_refs,
                             &toks[..b_len],
@@ -1245,7 +1245,7 @@ impl Qwen4PeerRuntime {
                         .map(|()| BatchExecOut::SingleToks(out_toks))
                     }
                 } else {
-                    let mut out_toks = [0u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+                    let mut out_toks = [0u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP];
                     exec.forward_batch_1tok_sampled_into(
                         slot_refs,
                         &toks[..b_len],
@@ -1259,7 +1259,7 @@ impl Qwen4PeerRuntime {
                     if b_len <= crate::qwen4::qwen4_batch_spec_max_b() {
                         if let Ok(ref step_out) = r {
                             let elapsed_ms = t_c.elapsed().as_secs_f64() * 1000.0;
-                            let mut keep_lens = [1usize; crate::qwen4::QWEN4_MAX_BATCH_DECODE_64];
+                            let mut keep_lens = [1usize; crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP];
                             if let BatchExecOut::Spec(ref step_vec) = step_out {
                                 for (bi, s) in step_vec.iter().enumerate() {
                                     keep_lens[bi] = s.n_committed;

@@ -14,8 +14,17 @@ use super::slot::QsaBatchSlotGpu;
 // not per request. Keep its address stable when decode logits grow.
 const QSA_SPLIT_BYTES_PER_ROW: usize = 1536 * 1024;
 
+pub(super) fn staged_rows_for(decode_cap: usize, max_b: usize, k8: bool, verify32: bool) -> usize {
+    decode_cap.max(super::verify_row_capacity_for(max_b, k8, verify32))
+}
+
 pub(super) fn staged_rows(max_b: usize) -> usize {
-    super::qwen4_max_batch_decode().max(super::verify_row_capacity(max_b))
+    staged_rows_for(
+        super::qwen4_max_batch_decode(),
+        max_b,
+        super::qwen4_batch_spec_k8_enabled(),
+        super::qwen4_verify32_available(),
+    )
 }
 
 pub(super) struct Qwen4Scratch {
@@ -525,5 +534,28 @@ impl Qwen4SpecSnapBuf {
             self.gdn_ssm_base = Some(DeviceBuf::alloc(self.n_lin_alloc * self.ssm_step_bytes)?);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scratch_staged_rows_scales_proportionally_without_overhead_at_batch64() {
+        // Default BATCH24: 24 rows (or 32/48 with wide spec).
+        assert_eq!(staged_rows_for(24, 6, false, false), 24);
+        assert_eq!(staged_rows_for(24, 16, true, true), 32);
+        assert_eq!(staged_rows_for(24, 24, true, true), 48);
+
+        // BATCH64 pays 0 extra QSA split VRAM vs before (exactly 64 * 1.5 MiB = 96 MiB).
+        let rows64 = staged_rows_for(64, 24, true, true);
+        assert_eq!(rows64, 64);
+        assert_eq!(rows64 * QSA_SPLIT_BYTES_PER_ROW, 96 * 1024 * 1024);
+
+        // BATCH128 lifts cleanly to 128 rows (128 * 1.5 MiB = 192 MiB).
+        let rows128 = staged_rows_for(128, 24, true, true);
+        assert_eq!(rows128, 128);
+        assert_eq!(rows128 * QSA_SPLIT_BYTES_PER_ROW, 192 * 1024 * 1024);
     }
 }

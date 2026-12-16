@@ -21,7 +21,9 @@
 namespace {
 
 // 0 = batch-adaptive auto (B=1 -> 64, B=2..6 -> 32, B=7..16 -> 16, B>=17 -> 8);
-// explicit overrides: 8, 16, 32, 64.
+// explicit overrides: 4, 8, 16, 32, 64.
+// Benchmarked on RTX PRO 6000 Blackwell (sm_120): split_k=8 beats split_k=4 by 6-20% at B=96, 128
+// for both FP8 and NVFP4 KV while keeping part_o compact (128 KiB/row inside 1.5 MiB scratch).
 static std::atomic<int32_t> g_qsa_split_k{0};
 
 // -1 = read BARBATOS_QWEN4_QSA_RADIX_DECODE env (default enabled = 1);
@@ -6197,7 +6199,7 @@ static int32_t qsa_attn_gate_splitk_q8_batch_impl(
     void* stream
 ) {
     if (b_len <= 0) return 0;
-    if (b_len > 64 || k_steps <= 0 || k_steps > 8 || (b_len % k_steps) != 0
+    if (b_len > 128 || k_steps <= 0 || k_steps > 8 || (b_len % k_steps) != 0
         || n_head != 16 || n_head_kv != 2 || split_scratch == nullptr || slots_dev == nullptr || pos_dev == nullptr) {
         return (int32_t)cudaErrorInvalidValue;
     }
@@ -6212,7 +6214,9 @@ static int32_t qsa_attn_gate_splitk_q8_batch_impl(
         const int32_t n_groups = (b_len / k_steps) * ((k_steps + 3) / 4);
         const int32_t split_k = resolve_qsa_split_k(n_groups);
         const bool sorted_sel = qsa_radix_decode_enabled();
-        if (split_k == 8) {
+        if (split_k == 4) {
+            err = launch_batch_multi_splitk_once<4, NVFP4>(q, slots, base, gate, out_q8, pos_dev, b_len, k_steps, n_head, n_head_kv, budget, sorted_sel, stream);
+        } else if (split_k == 8) {
             err = launch_batch_multi_splitk_once<8, NVFP4>(q, slots, base, gate, out_q8, pos_dev, b_len, k_steps, n_head, n_head_kv, budget, sorted_sel, stream);
         } else if (split_k == 16) {
             err = launch_batch_multi_splitk_once<16, NVFP4>(q, slots, base, gate, out_q8, pos_dev, b_len, k_steps, n_head, n_head_kv, budget, sorted_sel, stream);
@@ -6225,7 +6229,9 @@ static int32_t qsa_attn_gate_splitk_q8_batch_impl(
     }
 
     const int32_t split_k = resolve_qsa_split_k(b_len);
-    if (split_k == 8) {
+    if (split_k == 4) {
+        err = launch_batch_splitk_once<4, NVFP4>(q, slots, base, gate, out_q8, pos_dev, b_len, n_head, n_head_kv, budget, stream);
+    } else if (split_k == 8) {
         err = launch_batch_splitk_once<8, NVFP4>(q, slots, base, gate, out_q8, pos_dev, b_len, n_head, n_head_kv, budget, stream);
     } else if (split_k == 16) {
         err = launch_batch_splitk_once<16, NVFP4>(q, slots, base, gate, out_q8, pos_dev, b_len, n_head, n_head_kv, budget, stream);
@@ -6546,7 +6552,9 @@ static int32_t launch_qsa_splitk_rows(
 
     const int32_t split_k = resolve_qsa_split_k(1);
     if (nvfp4) {
-        if (split_k == 8) {
+        if (split_k == 4) {
+            err = launch_splitk_once<4, true>(q, k_cache, v_cache, k_scl, v_scl, base, gate, out, out_q8, rows, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
+        } else if (split_k == 8) {
             err = launch_splitk_once<8, true>(q, k_cache, v_cache, k_scl, v_scl, base, gate, out, out_q8, rows, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
         } else if (split_k == 16) {
             err = launch_splitk_once<16, true>(q, k_cache, v_cache, k_scl, v_scl, base, gate, out, out_q8, rows, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
@@ -6555,6 +6563,8 @@ static int32_t launch_qsa_splitk_rows(
         } else {
             err = launch_splitk_once<64, true>(q, k_cache, v_cache, k_scl, v_scl, base, gate, out, out_q8, rows, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
         }
+    } else if (split_k == 4) {
+        err = launch_splitk_once<4, false>(q, k_cache, v_cache, nullptr, nullptr, base, gate, out, out_q8, rows, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
     } else if (split_k == 8) {
         err = launch_splitk_once<8, false>(q, k_cache, v_cache, nullptr, nullptr, base, gate, out, out_q8, rows, pos_start, pos_dev, n_head, n_head_kv, budget, stream);
     } else if (split_k == 16) {
@@ -6785,7 +6795,7 @@ int32_t barbatos_qwen4_qsa_prep_all_batch_f32(
     void* stream
 ) {
     if (b_len <= 0) return 0;
-    if (b_len > 64 || head_dim != 256 || n_head <= 0 || n_head_kv <= 0 || slots_dev == nullptr || pos_dev == nullptr) {
+    if (b_len > 128 || head_dim != 256 || n_head <= 0 || n_head_kv <= 0 || slots_dev == nullptr || pos_dev == nullptr) {
         return (int32_t)cudaErrorInvalidValue;
     }
     const unsigned gx = (unsigned)(n_head + n_head_kv + 5);
@@ -6821,7 +6831,7 @@ int32_t barbatos_qwen4_qsa_prep_all_batch_nvfp4_f32(
     void* stream
 ) {
     if (b_len <= 0) return 0;
-    if (b_len > 64 || head_dim != 256 || n_head <= 0 || n_head_kv <= 0 || slots_dev == nullptr || pos_dev == nullptr) {
+    if (b_len > 128 || head_dim != 256 || n_head <= 0 || n_head_kv <= 0 || slots_dev == nullptr || pos_dev == nullptr) {
         return (int32_t)cudaErrorInvalidValue;
     }
     const unsigned gx = (unsigned)(n_head + n_head_kv + 5);
@@ -6858,7 +6868,7 @@ int32_t barbatos_qwen4_qsa_prep_all_batch_multi_f32(
     void* stream
 ) {
     if (total_rows <= 0) return 0;
-    if (total_rows > 64 || k_steps <= 0 || head_dim != 256 || n_head <= 0 || n_head_kv <= 0 || slots_dev == nullptr || pos_dev == nullptr) {
+    if (total_rows > 128 || k_steps <= 0 || head_dim != 256 || n_head <= 0 || n_head_kv <= 0 || slots_dev == nullptr || pos_dev == nullptr) {
         return (int32_t)cudaErrorInvalidValue;
     }
     const unsigned gx = (unsigned)(n_head + n_head_kv + 5);
@@ -6895,7 +6905,7 @@ int32_t barbatos_qwen4_qsa_prep_all_batch_multi_nvfp4_f32(
     void* stream
 ) {
     if (total_rows <= 0) return 0;
-    if (total_rows > 64 || k_steps <= 0 || head_dim != 256 || n_head <= 0 || n_head_kv <= 0 || slots_dev == nullptr || pos_dev == nullptr) {
+    if (total_rows > 128 || k_steps <= 0 || head_dim != 256 || n_head <= 0 || n_head_kv <= 0 || slots_dev == nullptr || pos_dev == nullptr) {
         return (int32_t)cudaErrorInvalidValue;
     }
     const unsigned gx = (unsigned)(n_head + n_head_kv + 5);
@@ -7184,6 +7194,8 @@ void barbatos_set_qsa_split_k(int32_t split_k) {
     int32_t clamped = 0;
     if (split_k <= 0) {
         clamped = 0; // batch-adaptive auto
+    } else if (split_k <= 4) {
+        clamped = 4;
     } else if (split_k <= 8) {
         clamped = 8;
     } else if (split_k <= 16) {
@@ -7252,7 +7264,7 @@ int32_t barbatos_qwen4_qsa_sparse_select_batch_f32(
     void* stream
 ) {
     if (total_rows <= 0) return 0;
-    if (total_rows > 64 || k_steps <= 0 || k_steps > 8 || (total_rows % k_steps) != 0
+    if (total_rows > 128 || k_steps <= 0 || k_steps > 8 || (total_rows % k_steps) != 0
         || idx_q == nullptr || slots_dev == nullptr || split_scratch == nullptr
         || pos_dev == nullptr || budget <= 0) {
         return (int32_t)cudaErrorInvalidValue;
@@ -7789,7 +7801,7 @@ int32_t barbatos_qwen4_qsa_prep_all_dpos_multi_f32(
 ) {
     if (rows < 0) return (int32_t)cudaErrorInvalidValue;
     if (rows == 0) return 0;
-    if (rows > 64 || head_dim != 256 || n_head <= 0 || n_head_kv <= 0
+    if (rows > 128 || head_dim != 256 || n_head <= 0 || n_head_kv <= 0
         || (pos_dev == nullptr && pos_start < 0) || max_ctx <= 0
         || !q_proj || !k_proj || !v_proj || !q_norm || !k_norm
         || !idx_q_in || !idx_k_in || !idx_q_norm || !idx_k_norm
@@ -7842,7 +7854,7 @@ int32_t barbatos_qwen4_qsa_prep_all_dpos_multi_nvfp4_f32(
 ) {
     if (rows < 0) return (int32_t)cudaErrorInvalidValue;
     if (rows == 0) return 0;
-    if (rows > 64 || head_dim != 256 || n_head <= 0 || n_head_kv <= 0
+    if (rows > 128 || head_dim != 256 || n_head <= 0 || n_head_kv <= 0
         || (pos_dev == nullptr && pos_start < 0) || max_ctx <= 0
         || !q_proj || !k_proj || !v_proj || !q_norm || !k_norm
         || !idx_q_in || !idx_k_in || !idx_q_norm || !idx_k_norm
