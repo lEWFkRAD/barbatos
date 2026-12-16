@@ -3966,19 +3966,6 @@ int32_t barbatos_qwen4_gemm_preq_batch64_f32(
         (const uint8_t*)w_q8_soa, (const SmemQ8_1*)x_q8_1, out_f32, rows, out_dim, in_dim);
 }
 
-// Alias with the Q8_0 SoA prefix used in some call sites.
-int32_t barbatos_q8_0_soa_gemm_preq_batch64_f32(
-    const void* w_q8_soa,
-    const void* x_q8_1,
-    float* out_f32,
-    int32_t rows,
-    int32_t out_dim,
-    int32_t in_dim,
-    void* stream
-) {
-    return barbatos_qwen4_gemm_preq_batch64_f32(
-        w_q8_soa, x_q8_1, out_f32, rows, out_dim, in_dim, stream);
-}
 
 // Six-way Q6 preq GEMM for 25..=64 rows: q6<4,2> across blockIdx.y = (rows+31)/32.
 int32_t barbatos_qwen4_gemm_q6_batch64_f32(

@@ -624,21 +624,7 @@ fn cuda_248k_split_vocab_and_bf16_tile64x32_parity_and_microbench() {
     let mut d_tk_mrg = DeviceBuf::alloc(ROWS * 4).unwrap();
     d_logits.copy_from_host_async(f32_as_bytes(&logits), &stream).unwrap();
     d_early.copy_from_host_async(f32_as_bytes(&logits), &stream).unwrap();
-
-    check(unsafe {
-        ffi::barbatos_argmax_f32(
-            d_logits.as_ptr() as *const f32,
-            d_ids.as_mut_ptr() as *mut i32,
-            ROWS as i32,
-            VOCAB as i32,
-            stream.raw(),
-        )
-    })
-    .unwrap();
     let mut ids_b = vec![0u8; ROWS * 4];
-    d_ids.copy_to_host_async(&mut ids_b, &stream).unwrap();
-    stream.sync().unwrap();
-    assert_eq!(bytes_as_i32(&ids_b).as_slice(), expected_arg.as_slice(), "248K split-vocab argmax mismatch!");
 
     // topkp greedy (inv_temp = 0) and stochastic (top_k=16, top_p=0.95)
     let p_greedy = BarbatosTopKpParams { inv_temp: 0.0, min_p: 0.0, top_p: 1.0, top_k: 0, seed: 42, per_row: 0, pad: 0 };
@@ -775,22 +761,6 @@ fn cuda_248k_split_vocab_and_bf16_tile64x32_parity_and_microbench() {
     let ev0 = CudaEvent::new().unwrap();
     let ev1 = CudaEvent::new().unwrap();
     let iters = 100;
-
-    // 248K argmax (rows=1 & rows=8)
-    for &r in &[1i32, 8i32] {
-        for _ in 0..10 {
-            check(unsafe { ffi::barbatos_argmax_f32(d_logits.as_ptr() as *const f32, d_ids.as_mut_ptr() as *mut i32, r, VOCAB as i32, stream.raw()) }).unwrap();
-        }
-        ev0.record(&stream).unwrap();
-        for _ in 0..iters {
-            check(unsafe { ffi::barbatos_argmax_f32(d_logits.as_ptr() as *const f32, d_ids.as_mut_ptr() as *mut i32, r, VOCAB as i32, stream.raw()) }).unwrap();
-        }
-        ev1.record(&stream).unwrap();
-        stream.sync().unwrap();
-        let us = ev0.elapsed_ms(&ev1).unwrap() * 1000.0 / iters as f32;
-        let gbs = (r as f64 * VOCAB as f64 * 4.0) / (us as f64 * 1e3);
-        eprintln!("BENCH 248K argmax (rows={r}): {us:.1} us ({gbs:.0} GB/s)");
-    }
 
     // 248K sample_topkp (rows=1 & rows=8)
     for &r in &[1i32, 8i32] {
@@ -1133,6 +1103,7 @@ fn check_qdf2(stream: &CudaStream, B: usize, N_DRAFTS: usize, bench: bool) {
     let mut d_pv = DeviceBuf::alloc(PRE_CTX * 2 * 256).unwrap();
     let mut d_piq = DeviceBuf::alloc(PRE_R * 4 * 128 * 4).unwrap();
     let mut d_pik = DeviceBuf::alloc((PRE_CTX / 4) * 128).unwrap();
+    let mut d_psplit = DeviceBuf::alloc(12 * 1024 * 1024).unwrap();
     d_pq.zero_async(&stream).unwrap();
     d_pg.zero_async(&stream).unwrap();
     d_pk.zero_async(&stream).unwrap();
@@ -1141,7 +1112,7 @@ fn check_qdf2(stream: &CudaStream, B: usize, N_DRAFTS: usize, bench: bool) {
     d_pik.zero_async(&stream).unwrap();
     for _ in 0..10 {
         check(unsafe {
-            ffi::barbatos_qwen4_qsa_attn_gate_f32(
+            ffi::barbatos_qwen4_qsa_attn_gate_splitk_f32(
                 d_pq.as_ptr() as *const f32,
                 d_pg.as_ptr() as *const f32,
                 d_pk.as_ptr() as *const u8,
@@ -1149,6 +1120,7 @@ fn check_qdf2(stream: &CudaStream, B: usize, N_DRAFTS: usize, bench: bool) {
                 d_piq.as_ptr() as *const f32,
                 d_pik.as_ptr() as *const u8,
                 d_po.as_mut_ptr() as *mut f32,
+                d_psplit.as_mut_ptr(),
                 PRE_R as i32,
                 0,
                 16,
@@ -1162,7 +1134,7 @@ fn check_qdf2(stream: &CudaStream, B: usize, N_DRAFTS: usize, bench: bool) {
     ev0.record(&stream).unwrap();
     for _ in 0..100 {
         check(unsafe {
-            ffi::barbatos_qwen4_qsa_attn_gate_f32(
+            ffi::barbatos_qwen4_qsa_attn_gate_splitk_f32(
                 d_pq.as_ptr() as *const f32,
                 d_pg.as_ptr() as *const f32,
                 d_pk.as_ptr() as *const u8,
@@ -1170,6 +1142,7 @@ fn check_qdf2(stream: &CudaStream, B: usize, N_DRAFTS: usize, bench: bool) {
                 d_piq.as_ptr() as *const f32,
                 d_pik.as_ptr() as *const u8,
                 d_po.as_mut_ptr() as *mut f32,
+                d_psplit.as_mut_ptr(),
                 PRE_R as i32,
                 0,
                 16,

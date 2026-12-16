@@ -17,7 +17,7 @@ use super::scratch::compute_ple_row_ids;
 use super::slot::{QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, ACTIVE_QWEN4_LOOP_FP};
 use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod};
 use super::{
-    Qwen4Executor, QWEN4_BATCH_SPEC_MAX_B_EXTENDED, QWEN4_BATCH_SPEC_MAX_B_SPEC24,
+    Qwen4Executor, QWEN4_BATCH_SPEC_MAX_B_SPEC24,
     QWEN4_BATCH_SPEC_MAX_K, QWEN4_QSA_MAX_IDX_BLOCKS,
 };
 
@@ -54,14 +54,12 @@ pub(super) fn plan_prompt_lookup_verify(lkp_len: usize, requested: usize) -> (us
     (valid, verify_drafts)
 }
 
-/// Mode tag for `batch_spec_graphs` distinguishing verify-only vs folded on-device
-/// accept/reject + GDN/PLE commit graphs (`0` = verify-only, `1` = folded exact-match,
-/// `2` = folded rejection-verify).
+/// Mode tag for `batch_spec_graphs` distinguishing folded on-device exact-match
+/// accept/reject + GDN/PLE commit graphs (`1` = folded exact-match, `2` = folded
+/// rejection-verify).
 #[inline]
-pub(super) fn batch_spec_accept_mode(on_device_accept: bool, use_rejection: bool) -> u8 {
-    if !on_device_accept {
-        0
-    } else if use_rejection {
+pub(super) fn batch_spec_accept_mode(use_rejection: bool) -> u8 {
+    if use_rejection {
         2
     } else {
         1
@@ -69,7 +67,6 @@ pub(super) fn batch_spec_accept_mode(on_device_accept: bool, use_rejection: bool
 }
 
 /// Runtime toggle for Zero-Sync GPU Draft->Verify handoff (`BARBATOS_QWEN4_ZERO_SYNC_SPEC=0` to disable).
-/// Default ON on CUDA when `ON_DEVICE_ACCEPT=1`, GPU-resident PLE & token_embd, and hot verify graph!
 #[inline]
 pub(crate) fn zero_sync_spec_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -645,35 +642,33 @@ impl Qwen4Executor {
                     slot.eos_token_id,
                     ple_w,
                 );
-                if self.weights.ple_table_gpu.is_some() {
-                    self.stage_ple_row_ids(&row_ids)?;
+                let n_floats = row_ids.len() * 128;
+                let n_bytes = n_floats * 4;
+                if n_bytes <= self.scratch.ple_host_pinned.bytes() {
+                    let raw = &mut self.scratch.ple_host_pinned.as_mut_slice()[..n_bytes];
+                    let ple_slice: &mut [f32] = unsafe {
+                        std::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut f32, n_floats)
+                    };
+                    self.weights.pack.read_ple_rows_q4_0(&row_ids, ple_slice)?;
+                    self.scratch.ple_emb.copy_from_host_async(
+                        &self.scratch.ple_host_pinned.as_slice()[..n_bytes],
+                        &self.stream,
+                    )?;
                 } else {
-                    let n_floats = row_ids.len() * 128;
-                    let n_bytes = n_floats * 4;
-                    if n_bytes <= self.scratch.ple_host_pinned.bytes() {
-                        let raw = &mut self.scratch.ple_host_pinned.as_mut_slice()[..n_bytes];
-                        let ple_slice: &mut [f32] = unsafe {
-                            std::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut f32, n_floats)
-                        };
-                        self.weights.pack.read_ple_rows_q4_0(&row_ids, ple_slice)?;
-                        self.scratch.ple_emb.copy_from_host_async(
-                            &self.scratch.ple_host_pinned.as_slice()[..n_bytes],
-                            &self.stream,
-                        )?;
-                    } else {
-                        if self.ple_verify_host.len() < n_floats {
-                            self.ple_verify_host.resize(n_floats, 0.0f32);
-                        }
-                        let ple_slice = &mut self.ple_verify_host[..n_floats];
-                        self.weights.pack.read_ple_rows_q4_0(&row_ids, ple_slice)?;
-                        let ple_bytes: &[u8] = unsafe {
-                            std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_bytes)
-                        };
-                        self.scratch
-                            .ple_emb
-                            .copy_from_host_async(ple_bytes, &self.stream)?;
+                    if self.ple_verify_host.len() < n_floats {
+                        self.ple_verify_host.resize(n_floats, 0.0f32);
                     }
+                    let ple_slice = &mut self.ple_verify_host[..n_floats];
+                    self.weights.pack.read_ple_rows_q4_0(&row_ids, ple_slice)?;
+                    let ple_bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_bytes)
+                    };
+                    self.scratch
+                        .ple_emb
+                        .copy_from_host_async(ple_bytes, &self.stream)?;
                 }
+            
+                
             }
             if self.weights.token_embd.is_none() {
                 let h = self.weights.geometry.n_embd;
@@ -1066,21 +1061,7 @@ impl Qwen4Executor {
                 .ensure_batch_lanes(b_len, self.weights.geometry.n_vocab)?;
             self.batch_graphs.clear();
             self.batch_spec_graphs.clear();
-            self.packed_spec_graphs.clear();
             self.mixed_graphs.clear();
-        }
-
-        // Opt-in packed nonuniform-lane verification (13..=16 lanes, at most 24 rows).
-        // Must run BEFORE the rectangular `all_ready` gate so one lane without context
-        // headroom cannot force plain 1-token decode for the whole batch.
-        #[cfg(target_os = "linux")]
-        if super::packed_verify::packed_verify_enabled()
-            && super::qwen4_batch_spec_max_b() == QWEN4_BATCH_SPEC_MAX_B_EXTENDED
-            && (13..=QWEN4_BATCH_SPEC_MAX_B_EXTENDED).contains(&b_len)
-        {
-            return self.speculative_packed_batch_step_sampled(
-                slots, anchors, histories, samplings, overlay,
-            );
         }
 
         // Check every lane is DFlash2-ready and has context headroom for k_steps
@@ -1131,9 +1112,6 @@ impl Qwen4Executor {
         let use_rejection = cfg!(not(target_os = "macos"))
             && spec_rejection_enabled()
             && samplings.iter().any(|s| s.temperature > 0.0);
-        static ON_DEVICE_ACCEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on_device_accept = *ON_DEVICE_ACCEPT
-            .get_or_init(|| std::env::var("BARBATOS_QWEN4_ON_DEVICE_ACCEPT").as_deref() == Ok("1"));
         let mut shadow = [None; QWEN4_BATCH_SPEC_MAX_B_SPEC24];
         let mut drafts_opt: Vec<Option<Vec<u32>>> = vec![None; b_len];
         let mut draft_dists_opt: Vec<Option<Vec<DraftTokenDist>>> = vec![None; b_len];
@@ -1157,7 +1135,7 @@ impl Qwen4Executor {
             self.last_batch_gpu_mask[bi] = true;
         }
 
-        let accept_mode = batch_spec_accept_mode(on_device_accept, use_rejection);
+        let accept_mode = batch_spec_accept_mode(use_rejection);
         let graph_key_pre = (
             self.graph_config_key_with_overlay(true, overlay),
             k_steps,
@@ -1169,12 +1147,11 @@ impl Qwen4Executor {
         let total_rows_pre = b_len * k_steps;
         let can_zero_sync = cfg!(not(target_os = "macos"))
             && zero_sync_spec_enabled()
-            && on_device_accept
             && !need_shadow
             && !gpu_indices.is_empty()
             && use_graph_pre
             && self.batch_spec_graphs.contains_key(&graph_key_pre)
-            && self.weights.ple_table_gpu.is_some()
+            && false
             && self.weights.token_embd.is_some()
             && total_rows_pre <= self.max_exec_rows
             && total_rows_pre <= super::verify_row_capacity(super::qwen4_batch_spec_max_b())
@@ -1537,22 +1514,20 @@ impl Qwen4Executor {
                 );
                 all_ids.extend_from_slice(&r_ids);
             }
-            if self.weights.ple_table_gpu.is_some() {
-                self.stage_ple_row_ids(&all_ids)?;
-            } else {
-                let n_floats = all_ids.len() * 128;
-                if self.ple_verify_host.len() < n_floats {
-                    self.ple_verify_host.resize(n_floats, 0.0f32);
-                }
-                let ple_slice = &mut self.ple_verify_host[..n_floats];
-                self.weights.pack.read_ple_rows_q4_0(&all_ids, ple_slice)?;
-                let ple_bytes: &[u8] = unsafe {
-                    std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_floats * 4)
-                };
-                self.scratch
-                    .ple_emb
-                    .copy_from_host_async(ple_bytes, &self.stream)?;
+            let n_floats = all_ids.len() * 128;
+            if self.ple_verify_host.len() < n_floats {
+                self.ple_verify_host.resize(n_floats, 0.0f32);
             }
+            let ple_slice = &mut self.ple_verify_host[..n_floats];
+            self.weights.pack.read_ple_rows_q4_0(&all_ids, ple_slice)?;
+            let ple_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_floats * 4)
+            };
+            self.scratch
+                .ple_emb
+                .copy_from_host_async(ple_bytes, &self.stream)?;
+        
+            
         }
         if self.weights.token_embd.is_none() {
             let h = self.weights.geometry.n_embd;
@@ -1855,7 +1830,7 @@ impl Qwen4Executor {
                             None,
                         )
                         .and_then(|()| {
-                            if on_device_accept {
+                            {
                                 self.launch_batch_spec_on_device_accept_and_commit(
                                     b_len,
                                     k_steps,
@@ -1914,7 +1889,7 @@ impl Qwen4Executor {
                 overlay,
                 None,
             )?;
-            if on_device_accept {
+            {
                 self.launch_batch_spec_on_device_accept_and_commit(
                     b_len,
                     k_steps,
@@ -1929,13 +1904,8 @@ impl Qwen4Executor {
         // PLE conv commits already executed inside the single `batch_spec_graphs` CUDA Graph
         // (or immediately above on eager fallback), so we only enqueue D2H copies and perform
         // ONE stream.sync()!
-        let g = &self.weights.geometry;
-        let st = self.stream.raw();
-        let ple_step_elems = g.hc_count * g.n_embd * 9;
-        let ple_step_bytes = ple_step_elems * 4;
-        let ple_lane_bytes = (QWEN4_BATCH_SPEC_MAX_K - 1) * ple_step_bytes;
 
-        let (t_verify_ms, t_s2, keep_lens_h, results) = if on_device_accept {
+        let (t_verify_ms, t_s2, keep_lens_h, results) = {
             {
                 let bsnap = self
                     .batch_spec
@@ -2017,222 +1987,6 @@ impl Qwen4Executor {
                     verified_block,
                     n_committed: keep_len,
                 });
-            }
-            (t_verify_ms, t_s2, keep_lens_h, results)
-        } else {
-            let (target_i32, precomputed_keep_lens): (Vec<i32>, Option<Vec<i32>>) = if use_rejection {
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let bsnap = self
-                        .batch_spec
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("batch spec scratch not allocated"))?;
-                    check(unsafe {
-                        ffi::barbatos_spec_reject_verify_f32(
-                            bsnap.verify_logits.as_ptr() as *const f32,
-                            self.scratch.reject_draft_ids_dev.as_ptr() as *const i32,
-                            self.scratch.reject_q_ids_dev.as_ptr() as *const i32,
-                            self.scratch.reject_q_probs_dev.as_ptr() as *const f32,
-                            std::ptr::null(),
-                            self.scratch.sample_params_dev.as_ptr(),
-                            b_len as i32,
-                            k_steps as i32,
-                            g.n_vocab as i32,
-                            self.scratch.reject_out_tokens_dev.as_mut_ptr() as *mut i32,
-                            self.scratch.reject_keep_lens_dev.as_mut_ptr() as *mut i32,
-                            st,
-                        )
-                    })?;
-                    self.scratch.reject_out_tokens_dev.copy_to_host_async(
-                        &mut self.scratch.sample_out_pinned.as_mut_slice()[..total_rows * 4],
-                        &self.stream,
-                    )?;
-                    self.scratch.reject_keep_lens_dev.copy_to_host_async(
-                        &mut self.scratch.reject_keep_lens_pinned.as_mut_slice()[..b_len * 4],
-                        &self.stream,
-                    )?;
-                    self.stream.sync()?;
-                    let out_toks = unsafe {
-                        std::slice::from_raw_parts(
-                            self.scratch.sample_out_pinned.as_ptr() as *const i32,
-                            total_rows,
-                        )
-                    }
-                    .to_vec();
-                    let kls = unsafe {
-                        std::slice::from_raw_parts(
-                            self.scratch.reject_keep_lens_pinned.as_ptr() as *const i32,
-                            b_len,
-                        )
-                    }
-                    .to_vec();
-                    (out_toks, Some(kls))
-                }
-                #[cfg(target_os = "macos")]
-                unreachable!("use_rejection is false on macOS")
-            } else {
-                // Legacy host-side exact-match path (default for greedy / A/B).
-                self.batch_spec
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("batch spec scratch not allocated"))?
-                    .verify_argmax
-                    .copy_to_host_async(
-                        &mut self.scratch.sample_out_pinned.as_mut_slice()[..total_rows * 4],
-                        &self.stream,
-                    )?;
-                self.stream.sync()?;
-                let out_toks = unsafe {
-                    std::slice::from_raw_parts(
-                        self.scratch.sample_out_pinned.as_ptr() as *const i32,
-                        total_rows,
-                    )
-                }
-                .to_vec();
-                (out_toks, None)
-            };
-            let t_verify_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
-            let t_s2 = std::time::Instant::now();
-            let mut keep_lens_h = Vec::with_capacity(b_len);
-            let mut results = Vec::with_capacity(b_len);
-            let mut any_rollback = false;
-            if let Some(kls) = precomputed_keep_lens {
-                for bi in 0..b_len {
-                    let base = bi * k_steps;
-                    let keep_len = (kls[bi] as usize).clamp(1, k_steps);
-                    let mut accepted = Vec::with_capacity(keep_len);
-                    for i in 0..keep_len {
-                        accepted.push(target_i32[base + i].max(0) as u32);
-                    }
-                    if keep_len < k_steps {
-                        any_rollback = true;
-                    }
-                    keep_lens_h.push(keep_len as i32);
-                    results.push(Qwen4SpecStepResult {
-                        tokens: accepted,
-                        pos0: pos0s[bi],
-                        prev_ple_ctx: prev_ple_ctxs[bi],
-                        verified_block: flat_tokens[base..base + k_steps].to_vec(),
-                        n_committed: keep_len,
-                    });
-                }
-            } else {
-                for bi in 0..b_len {
-                    let base = bi * k_steps;
-                    let t0 = target_i32[base].max(0) as u32;
-                    let mut accepted = Vec::with_capacity(k_steps);
-                    accepted.push(t0);
-                    let mut keep_len = 1usize;
-                    for i in 0..n_drafts {
-                        let tgt = target_i32[base + i].max(0) as u32;
-                        if drafts_per_lane[bi][i] == tgt {
-                            keep_len += 1;
-                            accepted.push(target_i32[base + i + 1].max(0) as u32);
-                        } else {
-                            break;
-                        }
-                    }
-                    if keep_len < k_steps {
-                        any_rollback = true;
-                    }
-                    keep_lens_h.push(keep_len as i32);
-                    results.push(Qwen4SpecStepResult {
-                        tokens: accepted,
-                        pos0: pos0s[bi],
-                        prev_ple_ctx: prev_ple_ctxs[bi],
-                        verified_block: flat_tokens[base..base + k_steps].to_vec(),
-                        n_committed: keep_len,
-                    });
-                }
-            }
-
-            // 6. Commit/rollback ALL `B` lanes x ALL `n_lin` GDN visits in 2 single GPU launches!
-            {
-                let bsnap = self
-                    .batch_spec
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("batch spec scratch not allocated"))?;
-                let n_lin_active = n_lin_visits.min(bsnap.n_lin_alloc);
-                unsafe {
-                    let kl_p = std::slice::from_raw_parts_mut(
-                        bsnap.keep_lens_pinned.as_mut_ptr() as *mut i32,
-                        b_len,
-                    );
-                    kl_p.copy_from_slice(&keep_lens_h);
-                }
-                bsnap.keep_lens_dev.copy_from_host_async(
-                    &bsnap.keep_lens_pinned.as_slice()[..b_len * 4],
-                    &self.stream,
-                )?;
-                let conv_ptrs_all = self.scratch.batch_gdn_ptrs.as_ptr() as *const u64;
-                let ssm_ptrs_all = unsafe { conv_ptrs_all.add(n_lin_visits * b_len) };
-                let gdn_fp16 = super::qwen4_gdn_state_fp16();
-                check(unsafe {
-                    if gdn_fp16 {
-                        ffi::barbatos_qwen4_gdn_commit_batch_all_fp16state_f32(
-                            ssm_ptrs_all,
-                            bsnap.gdn_log_all.as_ptr() as *const f32,
-                            bsnap.keep_lens_dev.as_ptr() as *const i32,
-                            n_lin_active as i32,
-                            b_len as i32,
-                            k_steps as i32,
-                            g.ssm_key_heads as i32,
-                            g.ssm_val_heads as i32,
-                            st,
-                        )
-                    } else {
-                        ffi::barbatos_qwen4_gdn_commit_batch_all_f32(
-                            ssm_ptrs_all,
-                            bsnap.gdn_log_all.as_ptr() as *const f32,
-                            bsnap.keep_lens_dev.as_ptr() as *const i32,
-                            n_lin_active as i32,
-                            b_len as i32,
-                            k_steps as i32,
-                            g.ssm_key_heads as i32,
-                            g.ssm_val_heads as i32,
-                            st,
-                        )
-                    }
-                })?;
-                if any_rollback {
-                    check(unsafe {
-                        ffi::barbatos_qwen4_gdn_conv_commit_batch_all_f32(
-                            conv_ptrs_all,
-                            bsnap.gdn_conv_snaps_all.as_ptr() as *const f32,
-                            bsnap.keep_lens_dev.as_ptr() as *const i32,
-                            n_lin_active as i32,
-                            b_len as i32,
-                            k_steps as i32,
-                            bsnap.conv_step_elems as i32,
-                            st,
-                        )
-                    })?;
-                }
-                for (bi, s) in slots.iter_mut().enumerate() {
-                    let keep_len = keep_lens_h[bi] as usize;
-                    s.pos = pos0s[bi] + keep_len;
-                    if keep_len < k_steps {
-                        let snap_idx = keep_len - 1;
-                        let ple_src = unsafe {
-                            (bsnap.ple_conv_snaps.as_ptr() as *const u8)
-                                .add(bi * ple_lane_bytes + snap_idx * ple_step_bytes)
-                                as *const std::ffi::c_void
-                        };
-                        check(unsafe {
-                            ffi::barbatos_cuda_memcpy_d2d_async(
-                                s.ple_conv_hist.as_mut_ptr(),
-                                ple_src,
-                                ple_step_bytes,
-                                st,
-                            )
-                        })?;
-                        let blk = &results[bi].verified_block;
-                        s.ple_prev_tokens = if keep_len >= 2 {
-                            [blk[keep_len - 2], blk[keep_len - 1]]
-                        } else {
-                            [prev_ple_ctxs[bi][1], blk[0]]
-                        };
-                    }
-                }
             }
             (t_verify_ms, t_s2, keep_lens_h, results)
         };
@@ -2410,7 +2164,6 @@ impl Qwen4Executor {
                 .ensure_batch_lanes(b_len, self.weights.geometry.n_vocab)?;
             self.batch_graphs.clear();
             self.batch_spec_graphs.clear();
-            self.packed_spec_graphs.clear();
             self.mixed_graphs.clear();
         }
 
@@ -2566,9 +2319,6 @@ impl Qwen4Executor {
         )?;
 
         // 4. Speculative acceptance + GDN/PLE commit/rollback (reusing the BatchSpec kernels!).
-        static ON_DEVICE_ACCEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on_device_accept = *ON_DEVICE_ACCEPT
-            .get_or_init(|| std::env::var("BARBATOS_QWEN4_ON_DEVICE_ACCEPT").as_deref() == Ok("1"));
         let eff_passes = self.effective_passes();
         let (_, n_lin_visits, _) = barbatos_loader::Qwen4ModelGeometry::build_visits(
             self.weights.geometry.n_layers,
@@ -2580,10 +2330,8 @@ impl Qwen4Executor {
         let g = &self.weights.geometry;
         let st = self.stream.raw();
         let ple_step_elems = g.hc_count * g.n_embd * 9;
-        let ple_step_bytes = ple_step_elems * 4;
-        let ple_lane_bytes = (QWEN4_BATCH_SPEC_MAX_K - 1) * ple_step_bytes;
 
-        let (keep_lens_h, results) = if on_device_accept {
+        let (keep_lens_h, results) = {
             // When `token_embd` is GPU-resident, `scratch.tok_ids[p_len..p_len+dec_rows]` already
             // holds `flat_decode_tokens`. When embeddings are host-mmap, upload `flat_decode_tokens`
             // into `scratch.tok_ids[0..dec_rows]` for the on-device accept kernel.
@@ -2726,142 +2474,6 @@ impl Qwen4Executor {
                     verified_block,
                     n_committed: keep_len,
                 });
-            }
-            (keep_lens_h, results)
-        } else {
-            self.batch_spec
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("batch spec scratch not allocated"))?
-                .verify_argmax
-                .copy_to_host_async(
-                    &mut self.scratch.sample_out_pinned.as_mut_slice()[..dec_rows * 4],
-                    &self.stream,
-                )?;
-            self.stream.sync()?;
-            let target_i32: Vec<i32> = unsafe {
-                std::slice::from_raw_parts(
-                    self.scratch.sample_out_pinned.as_ptr() as *const i32,
-                    dec_rows,
-                )
-            }
-            .to_vec();
-            let mut keep_lens_h = Vec::with_capacity(b_len);
-            let mut results = Vec::with_capacity(b_len);
-            let mut any_rollback = false;
-            for bi in 0..b_len {
-                let base = bi * k_steps;
-                let t0 = target_i32[base].max(0) as u32;
-                let mut accepted = Vec::with_capacity(k_steps);
-                accepted.push(t0);
-                let mut keep_len = 1usize;
-                for i in 0..n_drafts {
-                    let tgt = target_i32[base + i].max(0) as u32;
-                    if drafts_per_lane[bi][i] == tgt {
-                        keep_len += 1;
-                        accepted.push(target_i32[base + i + 1].max(0) as u32);
-                    } else {
-                        break;
-                    }
-                }
-                if keep_len < k_steps {
-                    any_rollback = true;
-                }
-                keep_lens_h.push(keep_len as i32);
-                results.push(Qwen4SpecStepResult {
-                    tokens: accepted,
-                    pos0: pos0s[bi],
-                    prev_ple_ctx: prev_ple_ctxs[bi],
-                    verified_block: flat_decode_tokens[base..base + k_steps].to_vec(),
-                    n_committed: keep_len,
-                });
-            }
-            {
-                let bsnap = self
-                    .batch_spec
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("batch spec scratch not allocated"))?;
-                let n_lin_active = n_lin_visits.min(bsnap.n_lin_alloc);
-                unsafe {
-                    let kl_p = std::slice::from_raw_parts_mut(
-                        bsnap.keep_lens_pinned.as_mut_ptr() as *mut i32,
-                        b_len,
-                    );
-                    kl_p.copy_from_slice(&keep_lens_h);
-                }
-                bsnap.keep_lens_dev.copy_from_host_async(
-                    &bsnap.keep_lens_pinned.as_slice()[..b_len * 4],
-                    &self.stream,
-                )?;
-                let conv_ptrs_all = self.scratch.batch_gdn_ptrs.as_ptr() as *const u64;
-                let ssm_ptrs_all = unsafe { conv_ptrs_all.add(n_lin_visits * b_len) };
-                let gdn_fp16 = super::qwen4_gdn_state_fp16();
-                check(unsafe {
-                    if gdn_fp16 {
-                        ffi::barbatos_qwen4_gdn_commit_batch_all_fp16state_f32(
-                            ssm_ptrs_all,
-                            bsnap.gdn_log_all.as_ptr() as *const f32,
-                            bsnap.keep_lens_dev.as_ptr() as *const i32,
-                            n_lin_active as i32,
-                            b_len as i32,
-                            k_steps as i32,
-                            g.ssm_key_heads as i32,
-                            g.ssm_val_heads as i32,
-                            st,
-                        )
-                    } else {
-                        ffi::barbatos_qwen4_gdn_commit_batch_all_f32(
-                            ssm_ptrs_all,
-                            bsnap.gdn_log_all.as_ptr() as *const f32,
-                            bsnap.keep_lens_dev.as_ptr() as *const i32,
-                            n_lin_active as i32,
-                            b_len as i32,
-                            k_steps as i32,
-                            g.ssm_key_heads as i32,
-                            g.ssm_val_heads as i32,
-                            st,
-                        )
-                    }
-                })?;
-                if any_rollback {
-                    check(unsafe {
-                        ffi::barbatos_qwen4_gdn_conv_commit_batch_all_f32(
-                            conv_ptrs_all,
-                            bsnap.gdn_conv_snaps_all.as_ptr() as *const f32,
-                            bsnap.keep_lens_dev.as_ptr() as *const i32,
-                            n_lin_active as i32,
-                            b_len as i32,
-                            k_steps as i32,
-                            bsnap.conv_step_elems as i32,
-                            st,
-                        )
-                    })?;
-                }
-                for (bi, s) in decode_slots.iter_mut().enumerate() {
-                    let keep_len = keep_lens_h[bi] as usize;
-                    s.pos = pos0s[bi] + keep_len;
-                    if keep_len < k_steps {
-                        let snap_idx = keep_len - 1;
-                        let ple_src = unsafe {
-                            (bsnap.ple_conv_snaps.as_ptr() as *const u8)
-                                .add(bi * ple_lane_bytes + snap_idx * ple_step_bytes)
-                                as *const std::ffi::c_void
-                        };
-                        check(unsafe {
-                            ffi::barbatos_cuda_memcpy_d2d_async(
-                                s.ple_conv_hist.as_mut_ptr(),
-                                ple_src,
-                                ple_step_bytes,
-                                st,
-                            )
-                        })?;
-                        let blk = &results[bi].verified_block;
-                        s.ple_prev_tokens = if keep_len >= 2 {
-                            [blk[keep_len - 2], blk[keep_len - 1]]
-                        } else {
-                            [prev_ple_ctxs[bi][1], blk[0]]
-                        };
-                    }
-                }
             }
             (keep_lens_h, results)
         };
@@ -3171,10 +2783,8 @@ mod bm_draft_tests {
     }
 
     #[test]
-    fn batch_spec_accept_mode_distinguishes_disabled_exact_and_rejection() {
-        assert_eq!(super::batch_spec_accept_mode(false, false), 0);
-        assert_eq!(super::batch_spec_accept_mode(false, true), 0);
-        assert_eq!(super::batch_spec_accept_mode(true, false), 1);
-        assert_eq!(super::batch_spec_accept_mode(true, true), 2);
+    fn batch_spec_accept_mode_distinguishes_exact_and_rejection() {
+        assert_eq!(super::batch_spec_accept_mode(false), 1);
+        assert_eq!(super::batch_spec_accept_mode(true), 2);
     }
 }

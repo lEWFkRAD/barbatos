@@ -69,7 +69,6 @@ pub(super) struct Qwen4Scratch {
     pub(super) loop_drift: DeviceBuf,   // [R * 4] f32 per-stream pass-0->pass-1 L2 drift telemetry
     // Continuous-batching & GPU top-k/top-p sampling scratch (supports up to B=24 lanes)
     pub(super) ple_host_pinned: PinnedBuf, // [row_cap * 16 * 128] f32 pinned host staging
-    pub(super) ple_ids_pinned: PinnedBuf,  // [row_cap * 16] u64 pinned staging for GPU-resident PLE gather
     pub(super) batch_ple_ptrs: DeviceBuf, // [QWEN4_MAX_BATCH_DECODE] u64 (slot ple_conv_hist ptrs)
     pub(super) batch_gdn_ptrs: DeviceBuf, // [64 * QWEN4_MAX_BATCH_DECODE * 2] u64 (conv_ptrs + ssm_ptrs)
     pub(super) batch_qsa_ptrs: DeviceBuf, // [32 * row_cap] QsaBatchSlotGpu
@@ -98,13 +97,6 @@ pub(super) struct Qwen4Scratch {
     pub(super) prefill_gdn_ptrs_pinned: PinnedBuf,   // [64 * 2] u64
     pub(super) prefill_qsa_ptrs: DeviceBuf,          // [32] QsaBatchSlotGpu
     pub(super) prefill_qsa_ptrs_pinned: PinnedBuf,   // [32] QsaBatchSlotGpu
-    // Packed adaptive-verification staging: fixed max 16 lanes (16 B descs) and
-    // max 24 rows (i32 row_len table). Sizes are fixed, so ensure_batch_lanes
-    // never reallocates these.
-    pub(super) packed_lanes_dev: DeviceBuf,          // [16] BarbatosPackedLaneDesc (256 B)
-    pub(super) packed_lanes_pinned: PinnedBuf,       // [16] BarbatosPackedLaneDesc (256 B)
-    pub(super) packed_row_start_len_dev: DeviceBuf,  // [24] i32 (96 B)
-    pub(super) packed_row_start_len_pinned: PinnedBuf, // [24] i32 (96 B)
     // Speculative rejection verification staging (~10 KiB total, zero realloc)
     pub(super) reject_draft_ids_dev: DeviceBuf,       // [row_cap] i32
     pub(super) reject_draft_ids_pinned: PinnedBuf,    // [row_cap] i32
@@ -186,7 +178,6 @@ impl Qwen4Scratch {
             topk_margin: DeviceBuf::alloc(4)?,
             loop_drift: DeviceBuf::alloc(r * 4 * 4)?,
             ple_host_pinned: PinnedBuf::alloc(row_cap * 16 * 128 * 4)?,
-            ple_ids_pinned: PinnedBuf::alloc(r.max(row_cap) * 16 * 8)?,
             batch_ple_ptrs: DeviceBuf::alloc(cap * 8)?,
             batch_gdn_ptrs: DeviceBuf::alloc(64 * cap * 2 * 8)?,
             batch_qsa_ptrs: DeviceBuf::alloc(
@@ -239,10 +230,6 @@ impl Qwen4Scratch {
             prefill_qsa_ptrs_pinned: PinnedBuf::alloc(
                 32 * std::mem::size_of::<QsaBatchSlotGpu>(),
             )?,
-            packed_lanes_dev: DeviceBuf::alloc(16 * 16)?,
-            packed_lanes_pinned: PinnedBuf::alloc(16 * 16)?,
-            packed_row_start_len_dev: DeviceBuf::alloc(24 * 4)?,
-            packed_row_start_len_pinned: PinnedBuf::alloc(24 * 4)?,
             reject_draft_ids_dev: DeviceBuf::alloc(row_cap * 4)?,
             reject_draft_ids_pinned: PinnedBuf::alloc(row_cap * 4)?,
             reject_q_ids_dev: DeviceBuf::alloc(row_cap * DRAFT_DIST_TOPK * 4)?,

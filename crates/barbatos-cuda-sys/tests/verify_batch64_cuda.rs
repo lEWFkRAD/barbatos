@@ -10,7 +10,6 @@
 //!   - barbatos_bf16_gemm_64_f32
 //! Each is checked at rows = [33, 48, 63, 64] against a 1-row reference,
 //! with bit-exact CUDA graph replay, tail canaries, and rows = 24/65 rejection.
-//! It also times native OMMA.SF.16864 MoE vs FP16-dequant MoE at B = 32, 48, 64.
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -24,25 +23,6 @@ const INVALID_ROWS: [i32; 2] = [24, 65];
 const TAIL_BYTES: usize = 256;
 const POISON: u8 = 0xff;
 
-extern "C" {
-    fn barbatos_moe_prefill_mxf4_f32(
-        x_f32: *const f32,
-        expert_ids: *const i32,
-        expert_weights: *const f32,
-        expert_ptrs: *const u64,
-        scratch_h_f32: *mut f32,
-        out_f32: *mut f32,
-        scratch_aux: *mut c_void,
-        scratch_bytes: usize,
-        rows: i32,
-        n_embd: i32,
-        n_ff: i32,
-        k: i32,
-        gate_softcap: f32,
-        up_softcap: f32,
-        stream: *mut c_void,
-    ) -> i32;
-}
 
 fn next_u32(st: &mut u64) -> u32 {
     *st = st
@@ -937,133 +917,6 @@ fn make_nvfp4_experts(
     (bufs, ptrs_d)
 }
 
-fn test_moe_decode_bench(stream: &CudaStream) {
-    // Overlay must be on the FP16-dequant path for the baseline timing.
-    if let Ok(v) = std::env::var("BARBATOS_QWEN4_MOE_FP4_DECODE") {
-        if v == "1" || v.eq_ignore_ascii_case("true") {
-            eprintln!(
-                "NOTE: BARBATOS_QWEN4_MOE_FP4_DECODE={v}; overlay baseline may route to mxf4"
-            );
-        }
-    }
-
-    const N_EMBD: usize = 2048;
-    const N_FF: usize = 512;
-    const N_EXPERT: usize = 256;
-    const K: usize = 8;
-    let mut rng: u64 = 0x1357_9bdf_2468_ace0;
-    let (_bufs, ptrs_d) = make_nvfp4_experts(N_EMBD, N_FF, 8, N_EXPERT, &mut rng, stream);
-
-    for &rows in &[32usize, 48, 64] {
-        let mut st = rng ^ (rows as u64).wrapping_mul(0x9e37_79b9);
-        let x_h: Vec<f32> = (0..rows * N_EMBD).map(|_| next_f32(&mut st) * 1.5).collect();
-        let mut ids_h = Vec::with_capacity(rows * K);
-        let mut wts_h = Vec::with_capacity(rows * K);
-        for r in 0..rows {
-            let mut chosen = Vec::with_capacity(K);
-            while chosen.len() < K {
-                let e = ((r * 3 + chosen.len() * 31 + next_u32(&mut st) as usize) % N_EXPERT) as i32;
-                if !chosen.contains(&e) {
-                    chosen.push(e);
-                }
-            }
-            for e in chosen {
-                ids_h.push(e);
-                wts_h.push(1.0f32 / K as f32);
-            }
-        }
-        let mut d_x = DeviceBuf::alloc(x_h.len() * 4).unwrap();
-        let mut d_ids = DeviceBuf::alloc(ids_h.len() * 4).unwrap();
-        let mut d_wts = DeviceBuf::alloc(wts_h.len() * 4).unwrap();
-        let mut d_out_ref = DeviceBuf::alloc(rows * N_EMBD * 4).unwrap();
-        let mut d_out_mxf = DeviceBuf::alloc(rows * N_EMBD * 4).unwrap();
-        let mut scratch_gu = DeviceBuf::alloc(rows * K * N_FF * 4).unwrap();
-        let mut scratch_aux = DeviceBuf::alloc(36 * 1024 * 1024).unwrap();
-        d_x.copy_from_host_async(common::f32_as_bytes(&x_h), stream).unwrap();
-        d_ids
-            .copy_from_host_async(
-                unsafe { std::slice::from_raw_parts(ids_h.as_ptr() as *const u8, ids_h.len() * 4) },
-                stream,
-            )
-            .unwrap();
-        d_wts.copy_from_host_async(common::f32_as_bytes(&wts_h), stream).unwrap();
-        scratch_gu.zero_async(stream).unwrap();
-        scratch_aux.zero_async(stream).unwrap();
-        stream.sync().unwrap();
-
-        let raw_st = stream.raw();
-        let x = d_x.as_ptr() as *const f32;
-        let ids = d_ids.as_ptr() as *const i32;
-        let wts = d_wts.as_ptr() as *const f32;
-        let ptrs = ptrs_d.as_ptr() as *const u64;
-
-        let run_ref = |out: &mut DeviceBuf, gu: &mut DeviceBuf, aux: &mut DeviceBuf| {
-            check(unsafe {
-                ffi::barbatos_moe_forward_overlay(
-                    x, ids, wts, ptrs,
-                    gu.as_mut_ptr() as *mut f32,
-                    out.as_mut_ptr() as *mut f32,
-                    aux.as_mut_ptr(),
-                    rows as i32, N_EMBD as i32, N_FF as i32, K as i32,
-                    40, 0.0, 0.0, raw_st,
-                )
-            })
-            .unwrap();
-        };
-        let run_mxf = |out: &mut DeviceBuf, gu: &mut DeviceBuf, aux: &mut DeviceBuf| {
-            check(unsafe {
-                barbatos_moe_prefill_mxf4_f32(
-                    x, ids, wts, ptrs,
-                    gu.as_mut_ptr() as *mut f32,
-                    out.as_mut_ptr() as *mut f32,
-                    aux.as_mut_ptr(),
-                    36 * 1024 * 1024,
-                    rows as i32, N_EMBD as i32, N_FF as i32, K as i32,
-                    0.0, 0.0, raw_st,
-                )
-            })
-            .unwrap();
-        };
-
-        // Parity sanity at batched-decode B.
-        run_ref(&mut d_out_ref, &mut scratch_gu, &mut scratch_aux);
-        run_mxf(&mut d_out_mxf, &mut scratch_gu, &mut scratch_aux);
-        stream.sync().unwrap();
-        let ref_h = read_f32(&d_out_ref, rows * N_EMBD, stream);
-        let mxf_h = read_f32(&d_out_mxf, rows * N_EMBD, stream);
-        let mut dot = 0.0f64;
-        let mut na = 0.0f64;
-        let mut nb = 0.0f64;
-        for (&a, &b) in ref_h.iter().zip(mxf_h.iter()) {
-            assert!(a.is_finite() && b.is_finite(), "MoE rows={rows}: non-finite");
-            dot += a as f64 * b as f64;
-            na += a as f64 * a as f64;
-            nb += b as f64 * b as f64;
-        }
-        let cos = dot / (na.sqrt() * nb.sqrt());
-        assert!(cos >= 0.98, "MoE rows={rows}: cos={cos} < 0.98");
-
-        // Timings (events, stream.sync() before elapsed_ms inside time_ms).
-        let ref_ms = time_ms(stream, 3, 25, || {
-            run_ref(&mut d_out_ref, &mut scratch_gu, &mut scratch_aux)
-        });
-        let mxf_ms = time_ms(stream, 3, 25, || {
-            run_mxf(&mut d_out_mxf, &mut scratch_gu, &mut scratch_aux)
-        });
-        let flops = (rows * K) as f64 * 6.0 * N_EMBD as f64 * N_FF as f64;
-        eprintln!(
-            "BENCH MoE rows={rows:2} (B=64 batch): FP16-dequant={ref_ms:.4}ms ({:.1} TFLOPs) | \
-             OMMA.SF.16864={mxf_ms:.4}ms ({:.1} TFLOPs) | speedup={:.3}x | cos={cos:.6} | \
-             40-layer equiv={:.2}ms vs {:.2}ms",
-            flops / (ref_ms as f64 * 1e-3) / 1e12,
-            flops / (mxf_ms as f64 * 1e-3) / 1e12,
-            ref_ms / mxf_ms,
-            ref_ms * 40.0,
-            mxf_ms * 40.0,
-        );
-    }
-}
-
 #[test]
 #[ignore]
 fn wide_verify_batch64_cuda_parity_and_bench() {
@@ -1076,6 +929,5 @@ fn wide_verify_batch64_cuda_parity_and_bench() {
     test_gemm_preq_batch64(&stream);
     test_gemm_q6_batch64(&stream);
     test_bf16_gemm_64(&stream);
-    test_moe_decode_bench(&stream);
     eprintln!("PASS all batch64 CUDA parity + bench");
 }

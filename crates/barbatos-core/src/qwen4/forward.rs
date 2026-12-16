@@ -8,7 +8,7 @@ use barbatos_loader::ModelPack;
 
 use crate::qwen4::graph_probe::{Bank as GraphBank, Shape as GraphShape};
 use crate::qwen4_dflash2::{Qwen4TapMode, QDF2_BLOCK, QDF2_MAX_DRAFTS, QDF2_RING_CAP, QDF2_WIDTH};
-use crate::qwen4_weights::{Nvfp4DenseMatrix, Qwen4HcWeights, Qwen4MixerWeights};
+use crate::qwen4_weights::{Qwen4HcWeights, Qwen4MixerWeights};
 
 use super::graphs::{
     cuda_free_vram_bytes, evict_one_prefer_pred, graph_capture_min_free_bytes, has_free_vram_bytes,
@@ -215,95 +215,6 @@ fn kv4_shadow_ptrs(
         k.as_mut().unwrap().as_mut_ptr() as *mut u8,
         v.as_mut().unwrap().as_mut_ptr() as *mut u8,
     ))
-}
-
-/// Dispatch one NVFP4 dense GEMM (`out = W_nvfp4 * x_f32`, FP32 activations).
-#[allow(clippy::too_many_arguments)]
-fn nvfp4_dense_dispatch(
-    m: &Nvfp4DenseMatrix,
-    x_f32: *const f32,
-    out_f32: *mut f32,
-    rows: i32,
-    scratch: *mut std::ffi::c_void,
-    scratch_bytes: usize,
-    stream: *mut std::ffi::c_void,
-) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        let need =
-            unsafe { ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(rows, m.in_dim as i32) };
-        if need > scratch_bytes {
-            bail!(
-                "NVFP4 dense scratch {need} B exceeds moe_scratch_aux {scratch_bytes} B \
-                 (rows={rows}, in_dim={})",
-                m.in_dim
-            );
-        }
-        check(unsafe {
-            ffi::barbatos_qwen4_nvfp4_dense_gemm_f32(
-                m.buf.as_ptr(),
-                m.global_scale,
-                x_f32,
-                out_f32,
-                rows,
-                m.out_dim as i32,
-                m.in_dim as i32,
-                scratch,
-                stream,
-            )
-        })?;
-        Ok(())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (m, x_f32, out_f32, rows, scratch, scratch_bytes, stream);
-        anyhow::bail!("NVFP4 dense GEMM requires Linux CUDA")
-    }
-}
-
-/// Dispatch one NVFP4 dense GEMM consuming pre-quantized 48-byte `SmemQ8_1` activations
-/// (`out = W_nvfp4 * x_q8_1`), preserving fused CUDA-Graph-safe QSA and GDN fast paths.
-#[allow(clippy::too_many_arguments)]
-fn nvfp4_dense_dispatch_q8_1(
-    m: &Nvfp4DenseMatrix,
-    x_q8_1: *const std::ffi::c_void,
-    out_f32: *mut f32,
-    rows: i32,
-    scratch: *mut std::ffi::c_void,
-    scratch_bytes: usize,
-    stream: *mut std::ffi::c_void,
-) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        let need =
-            unsafe { ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(rows, m.in_dim as i32) };
-        if need > scratch_bytes {
-            bail!(
-                "NVFP4 dense scratch {need} B exceeds moe_scratch_aux {scratch_bytes} B \
-                 (rows={rows}, in_dim={})",
-                m.in_dim
-            );
-        }
-        check(unsafe {
-            ffi::barbatos_qwen4_nvfp4_dense_gemm_q8_1_f32(
-                m.buf.as_ptr(),
-                m.global_scale,
-                x_q8_1,
-                out_f32,
-                rows,
-                m.out_dim as i32,
-                m.in_dim as i32,
-                scratch,
-                stream,
-            )
-        })?;
-        Ok(())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (m, x_q8_1, out_f32, rows, scratch, scratch_bytes, stream);
-        anyhow::bail!("NVFP4 dense GEMM requires Linux CUDA")
-    }
 }
 
 impl Qwen4Executor {
@@ -773,9 +684,6 @@ impl Qwen4Executor {
         );
         let qsa_regime_opt =
             classify_mixed_qsa_regime(prefill_slot.pos, p_len, self.weights.geometry.indexer_budget);
-        let any_qsa_attn_nvfp4 = self.weights.layers.iter().any(|lw| {
-            matches!(lw.mixer, Qwen4MixerWeights::Qsa(ref q) if q.attn_output_nvfp4.is_some())
-        });
         let ple_idx = self.ple_layer_idx()?;
         let can_graph_piggyback = cfg!(target_os = "linux")
             && super::qwen4_graph_piggyback_enabled()
@@ -784,11 +692,10 @@ impl Qwen4Executor {
             && is_graphed_piggyback_bucket(p_len, b_len)
             && qsa_regime_opt.is_some()
             && self.weights.token_embd.is_some()
-            && (ple_idx.is_none() || self.weights.ple_table_gpu.is_some())
+            && ple_idx.is_none()
             && self.weights.geometry.n_head == 16
             && self.weights.geometry.n_head_kv == 2
             && self.weights.geometry.head_dim == 256
-            && !any_qsa_attn_nvfp4
             && prefill_slot.kv_quant == self.kv_quant
             && decode_slots.iter().all(|s| s.kv_quant == self.kv_quant)
             && (p_len + b_len) * 4 <= self.scratch.tok_ids_pinned.bytes()
@@ -851,7 +758,6 @@ impl Qwen4Executor {
                     .ensure_batch_lanes(b_len, self.weights.geometry.n_vocab)?;
                 self.batch_graphs.clear();
                 self.batch_spec_graphs.clear();
-                self.packed_spec_graphs.clear();
                 self.mixed_graphs.clear();
             }
             prefill_slot.ensure_kv_writable_range(
@@ -861,28 +767,6 @@ impl Qwen4Executor {
             )?;
             for s in decode_slots.iter_mut() {
                 s.ensure_kv_writable_range(s.pos, s.pos + 1, &self.stream)?;
-            }
-
-            // Stage PLE row IDs via pinned memory.
-            if let Some(ple_w) = ple_idx.and_then(|idx| self.weights.layers[idx].ple.as_ref()) {
-                let mut all_ids = Vec::with_capacity((p_len + b_len) * 16);
-                let p_ids = compute_ple_row_ids(
-                    prefill_tokens,
-                    &mut prefill_slot.ple_prev_tokens,
-                    prefill_slot.eos_token_id,
-                    ple_w,
-                );
-                all_ids.extend_from_slice(&p_ids);
-                for (bi, s) in decode_slots.iter_mut().enumerate() {
-                    let r_ids = compute_ple_row_ids(
-                        &[decode_tokens[bi]],
-                        &mut s.ple_prev_tokens,
-                        s.eos_token_id,
-                        ple_w,
-                    );
-                    all_ids.extend_from_slice(&r_ids);
-                }
-                self.stage_ple_row_ids(&all_ids)?;
             }
 
             // Stage token IDs + dynamic positions (decode slots in d_pos_pinned[..b_len], prefill pos at [b_len]).
@@ -1429,7 +1313,6 @@ impl Qwen4Executor {
         let is_batch_spec = matches!(
             target,
             Qwen4SlotTarget::BatchSpec { .. }
-                | Qwen4SlotTarget::PackedSpec { .. }
                 | Qwen4SlotTarget::MixedSpec { .. }
         );
         let mixed_prefill_rows = match &target {
@@ -1439,9 +1322,9 @@ impl Qwen4Executor {
         };
         let needed_lanes = match &target {
             Qwen4SlotTarget::Single(_) => 1,
-            Qwen4SlotTarget::Batch(slots)
-            | Qwen4SlotTarget::BatchSpec { slots, .. }
-            | Qwen4SlotTarget::PackedSpec { slots, .. } => slots.len(),
+            Qwen4SlotTarget::Batch(slots) | Qwen4SlotTarget::BatchSpec { slots, .. } => {
+                slots.len()
+            }
             Qwen4SlotTarget::Mixed { decode_slots, .. }
             | Qwen4SlotTarget::MixedSpec { decode_slots, .. } => decode_slots.len(),
         };
@@ -1450,7 +1333,6 @@ impl Qwen4Executor {
                 .ensure_batch_lanes(needed_lanes, self.weights.geometry.n_vocab)?;
             self.batch_graphs.clear();
             self.batch_spec_graphs.clear();
-            self.packed_spec_graphs.clear();
             self.mixed_graphs.clear();
         }
         let pos_start: i32 = match &target {
@@ -1515,37 +1397,6 @@ impl Qwen4Executor {
                     if end > s.max_ctx || end > max_supported_ctx {
                         bail!(
                             "Qwen4SlotStateGpu[batch-spec {bi}] context overflow: pos={} + k={k} > max_ctx={} (limit={max_supported_ctx})",
-                            s.pos,
-                            s.max_ctx
-                        );
-                    }
-                }
-                0
-            }
-            Qwen4SlotTarget::PackedSpec {
-                slots,
-                total_rows,
-                total_snaps,
-            } => {
-                let tr = *total_rows;
-                let ts = *total_snaps;
-                if slots.is_empty()
-                    || slots.len() > super::QWEN4_BATCH_SPEC_MAX_B_EXTENDED
-                    || tr != rows
-                    || tr < slots.len()
-                    || tr > QWEN4_BATCH_SPEC_MAX_ROWS
-                    || ts != tr - slots.len()
-                    || ts > super::QWEN4_BATCH_SPEC_MAX_SNAPS
-                {
-                    bail!(
-                        "Qwen4 packed-spec size mismatch: slots={} total_rows={tr} total_snaps={ts} rows={rows}",
-                        slots.len()
-                    );
-                }
-                for (bi, s) in slots.iter().enumerate() {
-                    if s.pos >= s.max_ctx || s.pos >= max_supported_ctx {
-                        bail!(
-                            "Qwen4SlotStateGpu[packed-spec {bi}] context overflow: pos={} >= max_ctx={} (limit={max_supported_ctx})",
                             s.pos,
                             s.max_ctx
                         );
@@ -1672,9 +1523,7 @@ impl Qwen4Executor {
         *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
         match &mut target {
             Qwen4SlotTarget::Single(slot) => slot.last_loop_fp = cur_fp,
-            Qwen4SlotTarget::Batch(slots)
-            | Qwen4SlotTarget::BatchSpec { slots, .. }
-            | Qwen4SlotTarget::PackedSpec { slots, .. } => {
+            Qwen4SlotTarget::Batch(slots) | Qwen4SlotTarget::BatchSpec { slots, .. } => {
                 for s in slots.iter_mut() {
                     s.last_loop_fp = cur_fp;
                 }
@@ -1755,20 +1604,6 @@ impl Qwen4Executor {
                     s.ensure_kv_writable_range(s.pos, s.pos + ks, &self.stream)?;
                 }
             }
-            Qwen4SlotTarget::PackedSpec { slots, .. } => {
-                for (bi, s) in slots.iter_mut().enumerate() {
-                    if n_lin_visits > s.gdn_ssm_len()
-                        || n_lin_visits > s.gdn_conv.len()
-                        || n_full_visits > s.qsa_k.len()
-                    {
-                        bail!(
-                            "Qwen4SlotStateGpu[packed-spec {bi}] capacity exceeded (passes={eff_passes}: need {n_lin_visits} lin / {n_full_visits} full, allocated {} / {})",
-                            s.gdn_ssm_len(),
-                            s.qsa_k.len()
-                        );
-                    }
-                }
-            }
             Qwen4SlotTarget::Mixed {
                 prefill,
                 decode_slots,
@@ -1845,9 +1680,6 @@ impl Qwen4Executor {
             let batch_slots_opt = match &target {
                 Qwen4SlotTarget::Batch(slots) => Some(&**slots),
                 Qwen4SlotTarget::BatchSpec { slots, .. } => Some(&**slots),
-                Qwen4SlotTarget::PackedSpec { .. } => {
-                    bail!("PackedSpec requires ple_preloaded=true")
-                }
                 Qwen4SlotTarget::Mixed { decode_slots, .. }
                 | Qwen4SlotTarget::MixedSpec { decode_slots, .. } => Some(&**decode_slots),
                 Qwen4SlotTarget::Single(_) => None,
@@ -2148,11 +1980,6 @@ impl Qwen4Executor {
                     }
                 }
             }
-            Qwen4SlotTarget::PackedSpec { .. } => {
-                if !use_dpos {
-                    bail!("PackedSpec requires use_dpos=true");
-                }
-            }
             Qwen4SlotTarget::Mixed {
                 prefill,
                 prefill_rows,
@@ -2270,9 +2097,6 @@ impl Qwen4Executor {
                     }
                     all
                 }
-                Qwen4SlotTarget::PackedSpec { .. } => {
-                    bail!("PackedSpec requires ple_preloaded=true");
-                }
                 Qwen4SlotTarget::Mixed {
                     prefill,
                     prefill_rows,
@@ -2326,10 +2150,7 @@ impl Qwen4Executor {
                     all
                 }
             };
-            if self.weights.ple_table_gpu.is_some() {
-                self.stage_ple_row_ids(&row_ids)?;
-                None
-            } else if rows <= QWEN4_BATCH_SPEC_MAX_ROWS {
+            if rows <= QWEN4_BATCH_SPEC_MAX_ROWS {
                 let mut buf = vec![0.0f32; row_ids.len() * 128];
                 self.weights.pack.read_ple_rows_q4_0(&row_ids, &mut buf)?;
                 ple_inline = Some(buf);
@@ -2428,38 +2249,6 @@ impl Qwen4Executor {
         Ok((ple_inline, ple_handle))
     }
 
-    /// Stage PLE row IDs onto device (`scratch.ple_row_ids`) via pinned async H2D when small
-    /// (`<= 24 * 16` rows = 3 KiB) or direct async H2D for large prefill chunks (`<= 256 KiB`).
-    pub(super) fn stage_ple_row_ids(&mut self, row_ids: &[u64]) -> Result<()> {
-        let n_bytes = row_ids
-            .len()
-            .checked_mul(8)
-            .ok_or_else(|| anyhow::anyhow!("PLE row_ids byte length overflow"))?;
-        if n_bytes == 0 {
-            return Ok(());
-        }
-        if n_bytes > self.scratch.ple_row_ids.bytes() {
-            bail!(
-                "PLE row_ids overflow: need {n_bytes} B > scratch {} B",
-                self.scratch.ple_row_ids.bytes()
-            );
-        }
-        let src_bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(row_ids.as_ptr() as *const u8, n_bytes) };
-        if n_bytes <= self.scratch.ple_ids_pinned.bytes() {
-            self.scratch.ple_ids_pinned.as_mut_slice()[..n_bytes].copy_from_slice(src_bytes);
-            let pinned_slice = &self.scratch.ple_ids_pinned.as_slice()[..n_bytes];
-            self.scratch
-                .ple_row_ids
-                .copy_from_host_async(pinned_slice, &self.stream)?;
-        } else {
-            self.scratch
-                .ple_row_ids
-                .copy_from_host_async(src_bytes, &self.stream)?;
-        }
-        Ok(())
-    }
-
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn run_ple_layer_inject(
         &mut self,
@@ -2482,20 +2271,7 @@ impl Qwen4Executor {
         let lw = &self.weights.layers[l];
         // Optional PLE injection at Layer 1 (before attn_hyper_connection, exact HF order!)
         if let Some(ref ple_w) = lw.ple {
-            let run_ple = if let Some(ref ple_gpu) = self.weights.ple_table_gpu {
-                check(unsafe {
-                    ffi::barbatos_qwen4_ple_gather_f32(
-                        ple_gpu.buf.as_ptr() as *const u8,
-                        self.scratch.ple_row_ids.as_ptr() as *const u64,
-                        self.scratch.ple_emb.as_mut_ptr() as *mut f32,
-                        (rows * 16) as i32,
-                        ple_gpu.total_rows,
-                        ple_gpu.format as i32,
-                        st,
-                    )
-                })?;
-                true
-            } else if ple_preloaded {
+            let run_ple = if ple_preloaded {
                 true
             } else {
                 let host_ple_opt = if let Some(buf) = ple_inline.take() {
@@ -2689,48 +2465,6 @@ impl Qwen4Executor {
                                 st,
                             )
                         })?;
-                    }
-                    Qwen4SlotTarget::PackedSpec {
-                        slots,
-                        total_rows,
-                        total_snaps,
-                    } => {
-                        #[cfg(target_os = "linux")]
-                        {
-                            let ple_snaps_base = if *total_snaps == 0 {
-                                std::ptr::null_mut()
-                            } else {
-                                self.batch_spec
-                                    .as_mut()
-                                    .ok_or_else(|| {
-                                        anyhow::anyhow!("batch_spec not allocated for PackedSpec")
-                                    })?
-                                    .ple_conv_snaps
-                                    .as_mut_ptr() as *mut f32
-                            };
-                            check(unsafe {
-                                ffi::barbatos_qwen4_ple_dilated_conv_add_packed_snap_f32(
-                                    self.scratch.h_cur.as_mut_ptr() as *mut f32,
-                                    self.scratch.ple_gated.as_ptr() as *const f32,
-                                    self.scratch.h_norm.as_ptr() as *const f32,
-                                    ple_w.conv1d.as_ptr() as *const u16,
-                                    self.scratch.batch_ple_ptrs.as_ptr() as *const u64,
-                                    ple_snaps_base,
-                                    self.scratch.packed_lanes_dev.as_ptr()
-                                        as *const ffi::BarbatosPackedLaneDesc,
-                                    slots.len() as i32,
-                                    *total_rows as i32,
-                                    (QWEN4_BATCH_SPEC_MAX_K - 1) as i32,
-                                    hc_dim,
-                                    st,
-                                )
-                            })?;
-                        }
-                        #[cfg(not(target_os = "linux"))]
-                        {
-                            let _ = (slots, total_rows, total_snaps);
-                            bail!("PackedSpec is Linux CUDA only");
-                        }
                     }
                     Qwen4SlotTarget::Mixed {
                         prefill,
@@ -3474,81 +3208,6 @@ impl Qwen4Executor {
                     })?;
                 }
             }
-            Qwen4SlotTarget::PackedSpec {
-                slots,
-                total_rows,
-                total_snaps,
-            } => {
-                #[cfg(target_os = "linux")]
-                {
-                    let b_len = slots.len();
-                    let conv_ptrs = unsafe {
-                        (self.scratch.batch_gdn_ptrs.as_ptr() as *const u64)
-                            .add(lin_idx * b_len)
-                    };
-                    let ssm_ptrs = unsafe {
-                        (self.scratch.batch_gdn_ptrs.as_ptr() as *const u64)
-                            .add((n_lin_visits + lin_idx) * b_len)
-                    };
-                    let bsnap = self
-                        .batch_spec
-                        .as_mut()
-                        .ok_or_else(|| anyhow::anyhow!("batch_spec not allocated for PackedSpec"))?;
-                    let conv_snap_visit = if *total_snaps == 0 {
-                        std::ptr::null_mut()
-                    } else {
-                        unsafe {
-                            (bsnap.gdn_conv_snaps_all.as_mut_ptr() as *mut f32)
-                                .add(lin_idx * (*total_snaps) * bsnap.conv_step_elems)
-                        }
-                    };
-                    let gdn_log_visit = unsafe {
-                        (bsnap.gdn_log_all.as_mut_ptr() as *mut f32)
-                            .add(lin_idx * (*total_rows) * bsnap.log_row_elems)
-                    };
-                    check(unsafe {
-                        ffi::barbatos_qwen4_gdn_conv1d_silu_packed_snap_f32(
-                            self.scratch.qkv_buf.as_ptr() as *const f32,
-                            gdn.ssm_conv1d.as_ptr() as *const f32,
-                            conv_ptrs,
-                            conv_snap_visit,
-                            self.scratch.qkv_silu.as_mut_ptr() as *mut f32,
-                            self.scratch.packed_lanes_dev.as_ptr()
-                                as *const ffi::BarbatosPackedLaneDesc,
-                            b_len as i32,
-                            *total_rows as i32,
-                            *total_snaps as i32,
-                            conv_dim as i32,
-                            st,
-                        )
-                    })?;
-                    check(unsafe {
-                        ffi::barbatos_qwen4_gdn_recurrence_packed_log_f32(
-                            self.scratch.qkv_silu.as_ptr() as *const f32,
-                            self.scratch.gdn_alpha.as_ptr() as *const f32,
-                            self.scratch.gdn_beta.as_ptr() as *const f32,
-                            gdn.ssm_a.as_ptr() as *const f32,
-                            gdn.ssm_dt_bias.as_ptr() as *const f32,
-                            ssm_ptrs,
-                            gdn_log_visit,
-                            self.scratch.gdn_out.as_mut_ptr() as *mut f32,
-                            self.scratch.packed_lanes_dev.as_ptr()
-                                as *const ffi::BarbatosPackedLaneDesc,
-                            b_len as i32,
-                            *total_rows as i32,
-                            g.ssm_key_heads as i32,
-                            g.ssm_val_heads as i32,
-                            g.ssm_head_dim as i32,
-                            st,
-                        )
-                    })?;
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let _ = (slots, total_rows, total_snaps);
-                    bail!("PackedSpec is Linux CUDA only");
-                }
-            }
             Qwen4SlotTarget::Mixed {
                 prefill,
                 prefill_rows,
@@ -3928,40 +3587,30 @@ impl Qwen4Executor {
                 )
             })?;
         }
-        if let Some(ref ssm_out_nvfp4) = gdn.ssm_out_nvfp4 {
-            nvfp4_dense_dispatch_q8_1(
-                ssm_out_nvfp4,
-                self.scratch.q8_act.as_ptr(),
-                self.scratch.branch_out.as_mut_ptr() as *mut f32,
-                rows_i,
-                self.scratch.moe_scratch_aux.as_mut_ptr(),
-                self.scratch.moe_scratch_aux.bytes(),
-                st,
-            )?;
-        } else {
-            let ssm_out_q8 = gdn
-                .ssm_out
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("Qwen4 GDN ssm_out weight missing"))?;
-            let outproj_route = super::verify_dispatch::q8_outproj32_route(
-                cfg!(target_os = "linux"),
-                ctx.fast.decode64 || super::verify_fast::bf16_gemm32_enabled(),
-                ctx.fast.decode64,
-                rows,
-                h_dim as usize,
-                v_dim as usize,
-            );
-            super::verify_dispatch::launch_q8_outproj32(
-                outproj_route,
-                ssm_out_q8.as_ptr(),
-                self.scratch.q8_act.as_ptr(),
-                self.scratch.branch_out.as_mut_ptr() as *mut f32,
-                rows_i,
-                h_dim,
-                v_dim as i32,
-                st,
-            )?;
-        }
+        let ssm_out_q8 = gdn
+            .ssm_out
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Qwen4 GDN ssm_out weight missing"))?;
+        let outproj_route = super::verify_dispatch::q8_outproj32_route(
+            cfg!(target_os = "linux"),
+            ctx.fast.decode64 || super::verify_fast::bf16_gemm32_enabled(),
+            ctx.fast.decode64,
+            rows,
+            h_dim as usize,
+            v_dim as usize,
+        );
+        super::verify_dispatch::launch_q8_outproj32(
+            outproj_route,
+            ssm_out_q8.as_ptr(),
+            self.scratch.q8_act.as_ptr(),
+            self.scratch.branch_out.as_mut_ptr() as *mut f32,
+            rows_i,
+            h_dim,
+            v_dim as i32,
+            st,
+        )?;
+    
+        
         prof.lap(ProfBucket::GdnProj, &self.stream)?;
         Ok(())
     }
@@ -4174,84 +3823,6 @@ impl Qwen4Executor {
                     )
                 })?;
                 prof.lap(ProfBucket::QsaAttn, &self.stream)?;
-            }
-            Qwen4SlotTarget::PackedSpec {
-                slots,
-                total_rows,
-                ..
-            } => {
-                #[cfg(target_os = "linux")]
-                {
-                    let kv4 = slots[0].kv_quant == KvQuant::Nvfp4;
-                    if slots.iter().any(|s| (s.kv_quant == KvQuant::Nvfp4) != kv4) {
-                        bail!("mixed kv_quant formats in one PackedSpec target");
-                    }
-                    let tr = *total_rows;
-                    let prep_batch_fn = if kv4 {
-                        ffi::barbatos_qwen4_qsa_prep_all_packed_nvfp4_f32
-                    } else {
-                        ffi::barbatos_qwen4_qsa_prep_all_packed_f32
-                    };
-                    let attn_batch_fn = if kv4 {
-                        ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_nvfp4_f32
-                    } else {
-                        ffi::barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32
-                    };
-                    let qsa_slots_visit = unsafe {
-                        (self.scratch.batch_qsa_ptrs.as_ptr() as *const QsaBatchSlotGpu)
-                            .add(f_idx * tr)
-                            as *const std::ffi::c_void
-                    };
-                    check(unsafe {
-                        prep_batch_fn(
-                            self.scratch.qkv_buf.as_ptr() as *const f32,
-                            self.scratch.qsa_k.as_ptr() as *const f32,
-                            self.scratch.qsa_v.as_ptr() as *const f32,
-                            qsa.attn_q_norm.as_ptr() as *const f32,
-                            qsa.attn_k_norm.as_ptr() as *const f32,
-                            self.scratch.idx_q_in.as_ptr() as *const f32,
-                            self.scratch.idx_k_in.as_ptr() as *const f32,
-                            qsa.idx_q_norm.as_ptr() as *const f32,
-                            qsa.idx_k_norm.as_ptr() as *const f32,
-                            self.scratch.gdn_out.as_mut_ptr() as *mut f32,
-                            self.scratch.z_gate.as_mut_ptr() as *mut f32,
-                            self.scratch.idx_q_out.as_mut_ptr() as *mut f32,
-                            qsa_slots_visit,
-                            self.scratch.d_pos_batch.as_ptr() as *const i32,
-                            self.scratch.packed_row_start_len_dev.as_ptr() as *const i32,
-                            tr as i32,
-                            g.n_head as i32,
-                            g.n_head_kv as i32,
-                            g.head_dim as i32,
-                            g.rope_dim as i32,
-                            g.rope_theta,
-                            g.rms_eps,
-                            st,
-                        )
-                    })?;
-                    check(unsafe {
-                        attn_batch_fn(
-                            self.scratch.gdn_out.as_ptr() as *const f32,
-                            self.scratch.z_gate.as_ptr() as *const f32,
-                            self.scratch.idx_q_out.as_ptr() as *const f32,
-                            qsa_slots_visit,
-                            self.scratch.q8_act.as_mut_ptr(),
-                            self.scratch.qsa_split_buf.as_mut_ptr(),
-                            self.scratch.d_pos_batch.as_ptr() as *const i32,
-                            tr as i32,
-                            g.n_head as i32,
-                            g.n_head_kv as i32,
-                            g.indexer_budget as i32,
-                            st,
-                        )
-                    })?;
-                    prof.lap(ProfBucket::QsaAttn, &self.stream)?;
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let _ = (slots, total_rows);
-                    bail!("PackedSpec is Linux CUDA only");
-                }
             }
             Qwen4SlotTarget::Single(slot) => {
                 let kv4 = slot.kv_quant == KvQuant::Nvfp4;
@@ -5298,40 +4869,30 @@ impl Qwen4Executor {
                 prof.lap(ProfBucket::QsaAttn, &self.stream)?;
             }
         }
-        if let Some(ref attn_output_nvfp4) = qsa.attn_output_nvfp4 {
-            nvfp4_dense_dispatch_q8_1(
-                attn_output_nvfp4,
-                self.scratch.q8_act.as_ptr(),
-                self.scratch.branch_out.as_mut_ptr() as *mut f32,
-                rows_i,
-                self.scratch.moe_scratch_aux.as_mut_ptr(),
-                self.scratch.moe_scratch_aux.bytes(),
-                st,
-            )?;
-        } else {
-            let attn_output_q8 = qsa
-                .attn_output
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("Qwen4 QSA attn_output weight missing"))?;
-            let outproj_route = super::verify_dispatch::q8_outproj32_route(
-                cfg!(target_os = "linux"),
-                ctx.fast.decode64 || super::verify_fast::bf16_gemm32_enabled(),
-                ctx.fast.decode64,
-                rows,
-                h_dim as usize,
-                q_dim as usize,
-            );
-            super::verify_dispatch::launch_q8_outproj32(
-                outproj_route,
-                attn_output_q8.as_ptr(),
-                self.scratch.q8_act.as_ptr(),
-                self.scratch.branch_out.as_mut_ptr() as *mut f32,
-                rows_i,
-                h_dim,
-                q_dim,
-                st,
-            )?;
-        }
+        let attn_output_q8 = qsa
+            .attn_output
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Qwen4 QSA attn_output weight missing"))?;
+        let outproj_route = super::verify_dispatch::q8_outproj32_route(
+            cfg!(target_os = "linux"),
+            ctx.fast.decode64 || super::verify_fast::bf16_gemm32_enabled(),
+            ctx.fast.decode64,
+            rows,
+            h_dim as usize,
+            q_dim as usize,
+        );
+        super::verify_dispatch::launch_q8_outproj32(
+            outproj_route,
+            attn_output_q8.as_ptr(),
+            self.scratch.q8_act.as_ptr(),
+            self.scratch.branch_out.as_mut_ptr() as *mut f32,
+            rows_i,
+            h_dim,
+            q_dim,
+            st,
+        )?;
+    
+        
         prof.lap(ProfBucket::QsaProj, &self.stream)?;
         Ok(())
     }
@@ -5602,83 +5163,7 @@ impl Qwen4Executor {
         }
         prof.lap(ProfBucket::MoeR, &self.stream)?;
         // Shared expert: NVFP4 dense path when enabled, else fused Q8_0 paths.
-        if let (
-            Some(gate_w),
-            Some(up_w),
-            Some(down_w),
-        ) = (
-            lw.ffn_gate_shexp_nvfp4.as_ref(),
-            lw.ffn_up_shexp_nvfp4.as_ref(),
-            lw.ffn_down_shexp_nvfp4.as_ref(),
-        ) {
-            // gate/up consume FP32 branch_in -> [rows, n_ff] FP32
-            nvfp4_dense_dispatch(
-                gate_w,
-                self.scratch.branch_in.as_ptr() as *const f32,
-                self.scratch.shexp_h.as_mut_ptr() as *mut f32,
-                rows_i,
-                self.scratch.moe_scratch_aux.as_mut_ptr(),
-                self.scratch.moe_scratch_aux.bytes(),
-                st,
-            )?;
-            let up_buf = self.scratch.qkv_silu.as_mut_ptr() as *mut f32;
-            nvfp4_dense_dispatch(
-                up_w,
-                self.scratch.branch_in.as_ptr() as *const f32,
-                up_buf,
-                rows_i,
-                self.scratch.moe_scratch_aux.as_mut_ptr(),
-                self.scratch.moe_scratch_aux.bytes(),
-                st,
-            )?;
-            let n_ff = g.n_ff_shared as i32;
-            let n = rows_i * n_ff;
-            #[cfg(target_os = "linux")]
-            check(unsafe {
-                ffi::barbatos_qwen4_nvfp4_dense_swiglu_f32(
-                    self.scratch.shexp_h.as_ptr() as *const f32,
-                    up_buf as *const f32,
-                    self.scratch.shexp_h.as_mut_ptr() as *mut f32,
-                    n,
-                    st,
-                )
-            })?;
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = n;
-                anyhow::bail!("NVFP4 SwiGLU requires Linux CUDA");
-            }
-            nvfp4_dense_dispatch(
-                down_w,
-                self.scratch.shexp_h.as_ptr() as *const f32,
-                self.scratch.shexp_out.as_mut_ptr() as *mut f32,
-                rows_i,
-                self.scratch.moe_scratch_aux.as_mut_ptr(),
-                self.scratch.moe_scratch_aux.bytes(),
-                st,
-            )?;
-            check(unsafe {
-                ffi::barbatos_bf16_gemm_f32(
-                    lw.ffn_gate_inp_shexp.as_ptr() as *const u16,
-                    self.scratch.branch_in.as_ptr() as *const f32,
-                    self.scratch.shexp_scalar.as_mut_ptr() as *mut f32,
-                    rows_i,
-                    1,
-                    h_dim,
-                    st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_shared_expert_gate_add_f32(
-                    self.scratch.branch_out.as_mut_ptr() as *mut f32,
-                    self.scratch.shexp_out.as_ptr() as *const f32,
-                    self.scratch.shexp_scalar.as_ptr() as *const f32,
-                    rows_i,
-                    h_dim,
-                    st,
-                )
-            })?;
-        } else if rows == 1 && h_dim <= 2048 && g.n_ff_shared <= 1024 {
+if rows == 1 && h_dim <= 2048 && g.n_ff_shared <= 1024 {
             let gate_q8 = lw
                 .ffn_gate_shexp
                 .as_ref()
@@ -6174,17 +5659,7 @@ impl Qwen4Executor {
                 )?;
             }
             prof.lap(ProfBucket::Hc, &self.stream)?;
-            if let Some(ref out_nv) = self.weights.output_nvfp4 {
-                nvfp4_dense_dispatch(
-                    out_nv,
-                    self.scratch.branch_in.as_ptr() as *const f32,
-                    self.scratch.batch_logits.as_mut_ptr() as *mut f32,
-                    dec_rows_i,
-                    self.scratch.moe_scratch_aux.as_mut_ptr(),
-                    self.scratch.moe_scratch_aux.bytes(),
-                    st,
-                )?;
-            } else if let Some(ref out_q8) = self.weights.output_q8_soa {
+if let Some(ref out_q8) = self.weights.output_q8_soa {
                 if !out_q8_multi {
                     check(unsafe {
                         ffi::barbatos_quantize_q8_1_f32(
@@ -6337,17 +5812,7 @@ impl Qwen4Executor {
                     snap.verify_argmax.as_mut_ptr() as *mut i32,
                 )
             };
-            if let Some(ref out_nv) = self.weights.output_nvfp4 {
-                nvfp4_dense_dispatch(
-                    out_nv,
-                    self.scratch.branch_in.as_ptr() as *const f32,
-                    vlogits_ptr,
-                    dec_rows_i,
-                    self.scratch.moe_scratch_aux.as_mut_ptr(),
-                    self.scratch.moe_scratch_aux.bytes(),
-                    st,
-                )?;
-            } else if let Some(ref out_q8) = self.weights.output_q8_soa {
+if let Some(ref out_q8) = self.weights.output_q8_soa {
                 if !out_q8_multi {
                     check(unsafe {
                         ffi::barbatos_quantize_q8_1_f32(
@@ -6486,17 +5951,7 @@ impl Qwen4Executor {
             };
             prof.lap(ProfBucket::Hc, &self.stream)?;
             // Compute logits for the final token row only (`rows - 1`)
-            if let Some(ref out_nv) = self.weights.output_nvfp4 {
-                nvfp4_dense_dispatch(
-                    out_nv,
-                    last_h_ptr,
-                    self.scratch.logits.as_mut_ptr() as *mut f32,
-                    1,
-                    self.scratch.moe_scratch_aux.as_mut_ptr(),
-                    self.scratch.moe_scratch_aux.bytes(),
-                    st,
-                )?;
-            } else if let Some(ref out_q8) = self.weights.output_q8_soa {
+if let Some(ref out_q8) = self.weights.output_q8_soa {
                 if !out_q8_ready {
                     check(unsafe {
                         ffi::barbatos_quantize_q8_1_f32(

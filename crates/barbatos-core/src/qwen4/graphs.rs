@@ -294,16 +294,14 @@ pub struct Qwen4GraphConfigKey {
 
 impl Qwen4Executor {
     /// Clears executor-owned CUDA graph caches (`batch_graphs`, `batch_spec_graphs`,
-    /// `packed_spec_graphs`, `mixed_graphs`, and DFlash2 draft/commit graphs) to reclaim CUDA driver memory
+    /// `mixed_graphs`, and DFlash2 draft/commit graphs) to reclaim CUDA driver memory
     /// under VRAM pressure.
     pub(super) fn evict_executor_graphs_for_vram(&mut self) -> usize {
         let mut evicted = self.batch_graphs.len()
             + self.batch_spec_graphs.len()
-            + self.packed_spec_graphs.len()
             + self.mixed_graphs.len();
         self.batch_graphs.clear();
         self.batch_spec_graphs.clear();
-        self.packed_spec_graphs.clear();
         self.mixed_graphs.clear();
         if let Some(ref mut df2) = self.dflash2 {
             evicted += df2.clear_cached_graphs();
@@ -389,20 +387,16 @@ impl Qwen4Executor {
                 ple_w,
                 &mut row_ids,
             );
-            if self.weights.ple_table_gpu.is_some() {
-                self.stage_ple_row_ids(&row_ids)?;
-            } else {
-                let mut ple_stack = [0.0f32; 16 * 128];
-                let n_floats = row_ids.len() * 128;
-                let ple_slice = &mut ple_stack[..n_floats];
-                self.weights.pack.read_ple_rows_q4_0(&row_ids, ple_slice)?;
-                let ple_bytes: &[u8] = unsafe {
-                    std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_floats * 4)
-                };
-                self.scratch
-                    .ple_emb
-                    .copy_from_host_async(ple_bytes, &self.stream)?;
-            }
+            let mut ple_stack = [0.0f32; 16 * 128];
+            let n_floats = row_ids.len() * 128;
+            let ple_slice = &mut ple_stack[..n_floats];
+            self.weights.pack.read_ple_rows_q4_0(&row_ids, ple_slice)?;
+            let ple_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_floats * 4)
+            };
+            self.scratch
+                .ple_emb
+                .copy_from_host_async(ple_bytes, &self.stream)?;
         }
         if self.weights.token_embd.is_none() {
             let mut x_stack = [0.0f32; 2048];
@@ -631,21 +625,17 @@ impl Qwen4Executor {
                 ple_w,
                 &mut row_ids,
             );
-            if self.weights.ple_table_gpu.is_some() {
-                self.stage_ple_row_ids(&row_ids)?;
-            } else {
-                let n_floats = row_ids.len() * 128;
-                let n_bytes = n_floats * 4;
-                let raw = &mut self.scratch.ple_host_pinned.as_mut_slice()[..n_bytes];
-                let ple_slice: &mut [f32] = unsafe {
-                    std::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut f32, n_floats)
-                };
-                self.weights.pack.read_ple_rows_q4_0(&row_ids, ple_slice)?;
-                self.scratch.ple_emb.copy_from_host_async(
-                    &self.scratch.ple_host_pinned.as_slice()[..n_bytes],
-                    &self.stream,
-                )?;
-            }
+            let n_floats = row_ids.len() * 128;
+            let n_bytes = n_floats * 4;
+            let raw = &mut self.scratch.ple_host_pinned.as_mut_slice()[..n_bytes];
+            let ple_slice: &mut [f32] = unsafe {
+                std::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut f32, n_floats)
+            };
+            self.weights.pack.read_ple_rows_q4_0(&row_ids, ple_slice)?;
+            self.scratch.ple_emb.copy_from_host_async(
+                &self.scratch.ple_host_pinned.as_slice()[..n_bytes],
+                &self.stream,
+            )?;
         }
         if self.weights.token_embd.is_none() {
             let h = self.weights.geometry.n_embd;
@@ -967,34 +957,30 @@ impl Qwen4Executor {
                 );
             }
             let ids_slice = &all_ids[..b_len * 16];
-            if self.weights.ple_table_gpu.is_some() {
-                self.stage_ple_row_ids(ids_slice)?;
+            let n_floats = ids_slice.len() * 128;
+            let n_bytes = n_floats * 4;
+            if n_bytes <= self.scratch.ple_host_pinned.bytes() {
+                let raw = &mut self.scratch.ple_host_pinned.as_mut_slice()[..n_bytes];
+                let ple_slice: &mut [f32] = unsafe {
+                    std::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut f32, n_floats)
+                };
+                self.weights.pack.read_ple_rows_q4_0(ids_slice, ple_slice)?;
+                let ple_bytes = &self.scratch.ple_host_pinned.as_slice()[..n_bytes];
+                self.scratch
+                    .ple_emb
+                    .copy_from_host_async(ple_bytes, &self.stream)?;
             } else {
-                let n_floats = ids_slice.len() * 128;
-                let n_bytes = n_floats * 4;
-                if n_bytes <= self.scratch.ple_host_pinned.bytes() {
-                    let raw = &mut self.scratch.ple_host_pinned.as_mut_slice()[..n_bytes];
-                    let ple_slice: &mut [f32] = unsafe {
-                        std::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut f32, n_floats)
-                    };
-                    self.weights.pack.read_ple_rows_q4_0(ids_slice, ple_slice)?;
-                    let ple_bytes = &self.scratch.ple_host_pinned.as_slice()[..n_bytes];
-                    self.scratch
-                        .ple_emb
-                        .copy_from_host_async(ple_bytes, &self.stream)?;
-                } else {
-                    if self.ple_verify_host.len() < n_floats {
-                        self.ple_verify_host.resize(n_floats, 0.0f32);
-                    }
-                    let ple_slice = &mut self.ple_verify_host[..n_floats];
-                    self.weights.pack.read_ple_rows_q4_0(ids_slice, ple_slice)?;
-                    let ple_bytes: &[u8] = unsafe {
-                        std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_bytes)
-                    };
-                    self.scratch
-                        .ple_emb
-                        .copy_from_host_async(ple_bytes, &self.stream)?;
+                if self.ple_verify_host.len() < n_floats {
+                    self.ple_verify_host.resize(n_floats, 0.0f32);
                 }
+                let ple_slice = &mut self.ple_verify_host[..n_floats];
+                self.weights.pack.read_ple_rows_q4_0(ids_slice, ple_slice)?;
+                let ple_bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(ple_slice.as_ptr() as *const u8, n_bytes)
+                };
+                self.scratch
+                    .ple_emb
+                    .copy_from_host_async(ple_bytes, &self.stream)?;
             }
         }
         let t_after_ple = if batch_timing { Some(std::time::Instant::now()) } else { None };
@@ -1180,7 +1166,6 @@ impl Qwen4Executor {
                 .ensure_batch_lanes(b_len, self.weights.geometry.n_vocab)?;
             self.batch_graphs.clear();
             self.batch_spec_graphs.clear();
-            self.packed_spec_graphs.clear();
             self.mixed_graphs.clear();
         }
         // Layer 1 PLE, GDN, and QSA all read per-slot GPU pointers via device pointer tables staged

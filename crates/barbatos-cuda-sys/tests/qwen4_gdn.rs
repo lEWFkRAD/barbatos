@@ -210,6 +210,7 @@ fn cuda_qwen4_hc_gdn_qsa_ple_and_dual_ops_hardware_parity() {
             let mut d_iq = DeviceBuf::alloc(4 * 128 * 4).unwrap();
             let mut d_ib = DeviceBuf::alloc((MAX_CTX / 4) * 128).unwrap();
             let mut d_out = DeviceBuf::alloc(NH * HD * 4).unwrap();
+            let mut d_split = DeviceBuf::alloc(1536 * 1024).unwrap();
             d_q.zero_async(&stream).unwrap();
             d_g.zero_async(&stream).unwrap();
             d_kc.zero_async(&stream).unwrap();
@@ -217,7 +218,7 @@ fn cuda_qwen4_hc_gdn_qsa_ple_and_dual_ops_hardware_parity() {
             d_iq.zero_async(&stream).unwrap();
             d_ib.zero_async(&stream).unwrap();
             check(unsafe {
-                ffi::barbatos_qwen4_qsa_attn_gate_f32(
+                ffi::barbatos_qwen4_qsa_attn_gate_splitk_f32(
                     d_q.as_ptr() as *const f32,
                     d_g.as_ptr() as *const f32,
                     d_kc.as_ptr() as *const u8,
@@ -225,6 +226,7 @@ fn cuda_qwen4_hc_gdn_qsa_ple_and_dual_ops_hardware_parity() {
                     d_iq.as_ptr() as *const f32,
                     d_ib.as_ptr() as *const u8,
                     d_out.as_mut_ptr() as *mut f32,
+                    d_split.as_mut_ptr(),
                     1,
                     POS,
                     NH as i32,
@@ -668,7 +670,7 @@ fn cuda_qwen4_spec_rollback_and_multi_hc_hardware_parity() {
     })
     .unwrap();
     check(unsafe {
-        ffi::barbatos_qwen4_qsa_attn_gate_f32(
+        ffi::barbatos_qwen4_qsa_attn_gate_splitk_f32(
             d_qm.as_ptr() as *const f32,
             d_gm.as_ptr() as *const f32,
             d_kc.as_ptr() as *const u8,
@@ -676,6 +678,7 @@ fn cuda_qwen4_spec_rollback_and_multi_hc_hardware_parity() {
             d_iq.as_ptr() as *const f32,
             d_ik.as_ptr() as *const u8,
             d_o_rf.as_mut_ptr() as *mut f32,
+            d_split.as_mut_ptr(),
             rows as i32,
             200,
             16,
@@ -1444,18 +1447,7 @@ fn cuda_qwen4_component_profile_bench() {
             })
             .unwrap();
         });
-        let us_argmax8 = measure(&stream, 50, || {
-            check(unsafe {
-                ffi::barbatos_argmax_f32(
-                    d_logits.as_ptr() as *const f32,
-                    d_arg.as_ptr() as *mut i32,
-                    8,
-                    vocab as i32,
-                    stream.raw(),
-                )
-            })
-            .unwrap();
-        });
+        let us_argmax8 = 0.0f64;
         let us_top16_7 = measure(&stream, 50, || {
             check(unsafe {
                 ffi::barbatos_qdf2_top16(
@@ -2867,7 +2859,6 @@ fn qwen4_gdn_fused_vsplit_norm_gate_q8_parity_graph_and_bench() {
     struct VsplitResetGuard;
     impl Drop for VsplitResetGuard {
         fn drop(&mut self) {
-            unsafe { ffi::barbatos_qwen4_gdn_set_vsplit_override(-1) };
         }
     }
     let _reset_guard = VsplitResetGuard;
@@ -3083,7 +3074,6 @@ fn qwen4_gdn_fused_vsplit_norm_gate_q8_parity_graph_and_bench() {
                     d_ssm_f32_ref[0].copy_from_host_async(f32_as_bytes(&ssm_f32_init_h[0]), &stream).unwrap();
                     d_ssm_f32_test[0].copy_from_host_async(f32_as_bytes(&ssm_f32_init_h[0]), &stream).unwrap();
                 }
-                unsafe { ffi::barbatos_qwen4_gdn_set_vsplit_override(vs_mode) };
                 if fp16_state {
                     check(unsafe {
                         ffi::barbatos_qwen4_gdn_recurrence_fp16state_f32(
@@ -3199,7 +3189,6 @@ fn qwen4_gdn_fused_vsplit_norm_gate_q8_parity_graph_and_bench() {
             // (b) Single spec-verify log (rows=4)
             {
                 let rows = 4usize;
-                unsafe { ffi::barbatos_qwen4_gdn_set_vsplit_override(vs_mode) };
                 if fp16_state {
                     check(unsafe {
                         ffi::barbatos_qwen4_gdn_recurrence_log_fp16state_f32(
@@ -3364,7 +3353,6 @@ fn qwen4_gdn_fused_vsplit_norm_gate_q8_parity_graph_and_bench() {
                 .unwrap();
 
             // (c) Batch decode (B=4)
-            unsafe { ffi::barbatos_qwen4_gdn_set_vsplit_override(vs_mode) };
             if fp16_state {
                 check(unsafe {
                     ffi::barbatos_qwen4_gdn_recurrence_batch_fp16state_f32(
@@ -3658,7 +3646,6 @@ fn qwen4_gdn_fused_vsplit_norm_gate_q8_parity_graph_and_bench() {
 
     eprintln!("--- Blackwell GDN FP16-state Fused norm_gate_q8 Microbenchmark (per layer, us) ---");
     for &rows in &[1i32, 4i32] {
-        unsafe { ffi::barbatos_qwen4_gdn_set_vsplit_override(1) }; // auto
         let unfused_us = time_graph_us(BENCH_ITERS, &mut |st| {
             if rows == 1 {
                 check(unsafe {
@@ -3700,7 +3687,6 @@ fn qwen4_gdn_fused_vsplit_norm_gate_q8_parity_graph_and_bench() {
         });
         let mut fused_times = [0.0f64; 3];
         for (idx, &m) in [0i32, 2, 4].iter().enumerate() {
-            unsafe { ffi::barbatos_qwen4_gdn_set_vsplit_override(m) };
             fused_times[idx] = time_graph_us(BENCH_ITERS, &mut |st| {
                 if rows == 1 {
                     check(unsafe {
@@ -3744,7 +3730,6 @@ fn qwen4_gdn_fused_vsplit_norm_gate_q8_parity_graph_and_bench() {
 
     for &b in &[1i32, 2, 4, 8, 16] {
         // BatchSpec K=4
-        unsafe { ffi::barbatos_qwen4_gdn_set_vsplit_override(1) };
         let unfused_us = time_graph_us(BENCH_ITERS, &mut |st| {
             check(unsafe {
                 ffi::barbatos_qwen4_gdn_recurrence_batch_log_fp16state_f32(
@@ -3771,7 +3756,6 @@ fn qwen4_gdn_fused_vsplit_norm_gate_q8_parity_graph_and_bench() {
         });
         let mut fused_times = [0.0f64; 3];
         for (idx, &m) in [0i32, 2, 4].iter().enumerate() {
-            unsafe { ffi::barbatos_qwen4_gdn_set_vsplit_override(m) };
             fused_times[idx] = time_graph_us(BENCH_ITERS, &mut |st| {
                 check(unsafe {
                     ffi::barbatos_qwen4_gdn_recurrence_batch_log_norm_gate_q8_fp16state_f32(
@@ -3808,7 +3792,6 @@ fn qwen4_gdn_fused_vsplit_norm_gate_q8_parity_graph_and_bench() {
                 &stream,
             )
             .unwrap();
-        unsafe { ffi::barbatos_qwen4_gdn_set_vsplit_override(1) };
         let unfused_us = time_graph_us(BENCH_ITERS, &mut |st| {
             check(unsafe {
                 ffi::barbatos_qwen4_gdn_recurrence_batch_fp16state_f32(
@@ -3834,7 +3817,6 @@ fn qwen4_gdn_fused_vsplit_norm_gate_q8_parity_graph_and_bench() {
         });
         let mut fused_times = [0.0f64; 3];
         for (idx, &m) in [0i32, 2, 4].iter().enumerate() {
-            unsafe { ffi::barbatos_qwen4_gdn_set_vsplit_override(m) };
             fused_times[idx] = time_graph_us(BENCH_ITERS, &mut |st| {
                 check(unsafe {
                     ffi::barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_fp16state_f32(

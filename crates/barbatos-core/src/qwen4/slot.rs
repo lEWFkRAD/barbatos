@@ -285,14 +285,6 @@ pub(super) enum Qwen4SlotTarget<'a, 'b> {
         slots: &'a mut [&'b mut Qwen4SlotStateGpu],
         k_steps: usize,
     },
-    /// Packed adaptive verification: variable per-lane row blocks
-    /// (anchor + 0..=3 drafts) laid out contiguously across `total_rows`,
-    /// with `total_snaps = total_rows - slots.len()` packed GDN/PLE snapshots.
-    PackedSpec {
-        slots: &'a mut [&'b mut Qwen4SlotStateGpu],
-        total_rows: usize,
-        total_snaps: usize,
-    },
     /// Piggyback mixed prefill + decode in ONE shared 40-layer forward pass:
     /// rows `[0..prefill_rows]` advance `prefill`, while rows `[prefill_rows..prefill_rows+B]`
     /// advance `decode_slots` by 1 token each and compute logits/sampling ONLY for the `B` decode rows.

@@ -215,17 +215,6 @@ extern "C" {
         in_dim: i32,
         stream: *mut c_void,
     ) -> i32;
-    /// Alias for `barbatos_qwen4_gemm_preq_batch64_f32`.
-    #[cfg(target_os = "linux")]
-    pub fn barbatos_q8_0_soa_gemm_preq_batch64_f32(
-        w_q8_soa: *const c_void,
-        x_q8_1: *const c_void,
-        out_f32: *mut f32,
-        rows: i32,
-        out_dim: i32,
-        in_dim: i32,
-        stream: *mut c_void,
-    ) -> i32;
     /// CUDA batch64 six-way Q6 preq GEMM, 25..=64 rows (odd & even).
     #[cfg(target_os = "linux")]
     pub fn barbatos_qwen4_gemm_q6_batch64_f32(
@@ -261,44 +250,6 @@ extern "C" {
         rows: i32,
         out_dim: i32,
         in_dim: i32,
-        stream: *mut c_void,
-    ) -> i32;
-    /// Native Blackwell NVFP4 dense GEMM (36-byte blocks, FP32 activations).
-    #[cfg(target_os = "linux")]
-    pub fn barbatos_qwen4_nvfp4_dense_gemm_f32(
-        w_nvfp4: *const c_void,
-        w_gscale: f32,
-        x_f32: *const f32,
-        out_f32: *mut f32,
-        rows: i32,
-        out_dim: i32,
-        in_dim: i32,
-        scratch: *mut c_void,
-        stream: *mut c_void,
-    ) -> i32;
-    /// Native Blackwell NVFP4 dense GEMM consuming pre-quantized 48-byte Barbatos SmemQ8_1 activations.
-    #[cfg(target_os = "linux")]
-    pub fn barbatos_qwen4_nvfp4_dense_gemm_q8_1_f32(
-        w_nvfp4: *const c_void,
-        w_gscale: f32,
-        x_q8_1: *const c_void,
-        out_f32: *mut f32,
-        rows: i32,
-        out_dim: i32,
-        in_dim: i32,
-        scratch: *mut c_void,
-        stream: *mut c_void,
-    ) -> i32;
-    /// Safe scratch upper bound for `barbatos_qwen4_nvfp4_dense_gemm_f32`.
-    #[cfg(target_os = "linux")]
-    pub fn barbatos_qwen4_nvfp4_dense_scratch_bytes(rows: i32, in_dim: i32) -> usize;
-    /// Elementwise FP32 SwiGLU: `out = silu(gate) * up`.
-    #[cfg(target_os = "linux")]
-    pub fn barbatos_qwen4_nvfp4_dense_swiglu_f32(
-        gate: *const f32,
-        up: *const f32,
-        out: *mut f32,
-        n: i32,
         stream: *mut c_void,
     ) -> i32;
 }

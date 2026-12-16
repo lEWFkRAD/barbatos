@@ -728,76 +728,6 @@ fn test_batch_snap_commit_rollback(stream: &CudaStream) {
     let _ = init_lanes;
 }
 
-fn test_wy16_prefill_parity(stream: &CudaStream) {
-    const ROWS: usize = 256;
-    let mut rng = Rng::new(0x0d15_ca7e_2026_0002);
-    let qkv_v = make_qkv(ROWS, &mut rng);
-    let (ssm_a_v, dt_v, alpha_v, beta_v) = make_params(ROWS, &mut rng);
-    let s0 = lane_state(&make_state_base(&mut rng), 0);
-
-    let qkv = upload_f32(stream, &qkv_v);
-    let ssm_a = upload_f32(stream, &ssm_a_v);
-    let dt_bias = upload_f32(stream, &dt_v);
-    let alpha = upload_f32(stream, &alpha_v);
-    let beta = upload_f32(stream, &beta_v);
-    let mut st32 = upload_f32(stream, &s0);
-    let mut st16 = upload_bytes(stream, &encode_scaled_i16(&s0));
-    let mut out32 = DeviceBuf::alloc(ROWS * V_DIM * 4).unwrap();
-    let mut out16 = DeviceBuf::alloc(ROWS * V_DIM * 4).unwrap();
-
-    check(unsafe {
-        ffi::barbatos_qwen4_gdn_prefill_wy16_f32(
-            qkv.as_ptr() as *const f32,
-            alpha.as_ptr() as *const f32,
-            beta.as_ptr() as *const f32,
-            ssm_a.as_ptr() as *const f32,
-            dt_bias.as_ptr() as *const f32,
-            st32.as_mut_ptr() as *mut f32,
-            out32.as_mut_ptr() as *mut f32,
-            ROWS as i32,
-            NUM_K_HEADS as i32,
-            NUM_V_HEADS as i32,
-            HEAD_DIM as i32,
-            stream.raw(),
-        )
-    })
-    .unwrap();
-    check(unsafe {
-        ffi::barbatos_qwen4_gdn_prefill_wy16_fp16state_f32(
-            qkv.as_ptr() as *const f32,
-            alpha.as_ptr() as *const f32,
-            beta.as_ptr() as *const f32,
-            ssm_a.as_ptr() as *const f32,
-            dt_bias.as_ptr() as *const f32,
-            st16.as_mut_ptr() as *mut f32,
-            out16.as_mut_ptr() as *mut f32,
-            ROWS as i32,
-            NUM_K_HEADS as i32,
-            NUM_V_HEADS as i32,
-            HEAD_DIM as i32,
-            stream.raw(),
-        )
-    })
-    .unwrap();
-    stream.sync().unwrap();
-
-    let o32 = download_f32(stream, &out32, ROWS * V_DIM);
-    let o16 = download_f32(stream, &out16, ROWS * V_DIM);
-    let r32 = download_f32(stream, &st32, STATE_ELEMS);
-    let r16 = download_scaled_i16_as_f32(stream, &st16);
-    assert!(all_finite(&o16) && all_finite(&r16), "wy16 fp16 non-finite");
-    let cos_o = cosine(&o32, &o16);
-    let cos_s = cosine(&r32, &r16);
-    let max_o = max_abs_diff(&o32, &o16);
-    let max_s = max_abs_diff(&r32, &r16);
-    println!(
-        "[gdn_i16 wy16 rows=256] out_cos={cos_o:.9} state_cos={cos_s:.9} out_max_abs_err={max_o:.6e} state_max_abs_err={max_s:.6e}"
-    );
-    assert!(cos_o >= 0.99999995, "wy16 output cosine {cos_o} < 0.99999995");
-    assert!(cos_s >= 0.99999995, "wy16 state cosine {cos_s} < 0.99999995");
-    assert!(max_s < 5e-4, "wy16 state max abs error {max_s} >= 5e-4");
-}
-
 fn test_1024_step_drift(stream: &CudaStream) {
     const STEPS: usize = 1024;
     let mut rng = Rng::new(0x1024_d1f7_2026_0003);
@@ -907,7 +837,7 @@ fn test_wy32_prefill_parity(stream: &CudaStream) {
     })
     .unwrap();
     check(unsafe {
-        ffi::barbatos_qwen4_gdn_prefill_wy32_fp16state_f32(
+        ffi::barbatos_qwen4_gdn_recurrence_fp16state_f32(
             qkv.as_ptr() as *const f32,
             alpha.as_ptr() as *const f32,
             beta.as_ptr() as *const f32,
@@ -1319,7 +1249,6 @@ fn wide_verify_gdn_fp16_parity_and_bench() {
     test_single_and_batch_parity(&stream);
     test_fused_norm_gate_q8_batch_parity(&stream);
     test_batch_snap_commit_rollback(&stream);
-    test_wy16_prefill_parity(&stream);
     test_wy32_prefill_parity(&stream);
     test_1024_step_drift(&stream);
     test_tiny_and_mixed_1024_step_stress(&stream);

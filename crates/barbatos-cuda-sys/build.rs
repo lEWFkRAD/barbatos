@@ -312,7 +312,6 @@ fn is_strict_fp32_unit(stem: &str) -> bool {
         stem,
         "qwen4_hc"
             | "qwen4_gdn"
-            | "qwen4_nvfp4_dense"
             | "qwen4_qsa"
             | "device"
             | "attention"
@@ -538,7 +537,6 @@ fn build_cuda_msvc() {
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-changed={}", src_dir.display());
     println!("cargo:rerun-if-changed={}", include_dir.display());
-    println!("cargo:rerun-if-changed={}", src_dir.join("moe_mxf4.cu").display());
 
     let cuda_path = env::var("CUDA_PATH").unwrap_or_default();
     let nvcc = env::var("NVCC").unwrap_or_else(|_| {

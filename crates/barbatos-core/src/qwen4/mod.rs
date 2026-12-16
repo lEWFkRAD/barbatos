@@ -12,9 +12,6 @@ pub mod graphs;
 pub(crate) mod graph_probe;
 pub mod loop_guard;
 pub mod lookup_index;
-#[cfg(target_os = "linux")]
-mod packed_execute;
-pub(crate) mod packed_verify;
 pub mod rejection;
 pub mod runtime;
 pub mod sampling;
@@ -26,7 +23,6 @@ pub mod speculative;
 pub mod tir_runner;
 mod verify_dispatch;
 mod verify_fast;
-pub(crate) mod nvfp4_dense;
 pub mod vision;
 pub mod vision_preprocess;
 pub mod vision_splice;
@@ -198,27 +194,6 @@ pub fn qwen4_gdn_state_fp16() -> bool {
     })
 }
 
-/// Opt-in Blackwell NVFP4 dense weights (`BARBATOS_QWEN4_NVFP4_DENSE=1`, Linux only).
-/// Default `false` keeps the exact Q8_0 SoA load path and VRAM footprint.
-/// Latched once so weight loading and forward dispatch always agree.
-pub fn qwen4_nvfp4_dense() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        cfg!(target_os = "linux")
-            && std::env::var("BARBATOS_QWEN4_NVFP4_DENSE").as_deref() == Ok("1")
-    })
-}
-
-/// Opt-in NVFP4 LM head (`BARBATOS_QWEN4_NVFP4_LM_HEAD=1`, Linux only), independent
-/// of `qwen4_nvfp4_dense()` so the LM head can be A/B tested on its own.
-pub fn qwen4_nvfp4_dense_lm_head() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        cfg!(target_os = "linux")
-            && std::env::var("BARBATOS_QWEN4_NVFP4_LM_HEAD").as_deref() == Ok("1")
-    })
-}
-
 /// Keep B<=12 identical (and B<=16 identical when SPEC24 is enabled). Do not spend
 /// extra rows on deeper drafts at B=7..10: wide tiers extend width only. Solo has a separate policy.
 pub(crate) fn batch_draft_limit(b: usize, max_b: usize) -> usize {
@@ -238,7 +213,7 @@ static NEXT_QWEN4_EXEC_UID: AtomicU64 = AtomicU64::new(1);
 /// (`k_steps >= 2`) never alias each other's `batch_qsa_ptrs` layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum BatchPtrsCacheKey {
-    /// Invalidated or overwritten by an uncached path (`Mixed`, `PackedSpec`, or eager `!ple_preloaded`).
+    /// Invalidated or overwritten by an uncached path (`Mixed` or eager `!ple_preloaded`).
     None,
     /// `forward_batch_1tok_sampled` (`Batch` 1-tok graph): `batch_qsa_ptrs` has `n_full * B` entries.
     Batch {
@@ -333,17 +308,11 @@ pub struct Qwen4Executor {
     /// `2` = folded rejection-verify + GDN/PLE commits.
     batch_spec_graphs:
         std::collections::HashMap<(Qwen4GraphConfigKey, usize, usize, u8), CudaGraphExec>,
-    /// Cached Blackwell CUDA Graphs for packed nonuniform-lane verify (`BARBATOS_QWEN4_PACKED_VERIFY=1`),
-    /// slot-UID-agnostic, keyed by `(cfg_key, b_len, total_rows, total_snaps)`.
-    packed_spec_graphs:
-        std::collections::HashMap<(Qwen4GraphConfigKey, usize, usize, usize), CudaGraphExec>,
     /// Cached Blackwell CUDA Graphs for bucketed mixed piggyback (`M = P + B ∈ {128, 256}`),
     /// 100% slot-UID-agnostic for both prefill and decode slots, keyed by
     /// `(cfg_key, p_len, b_len, qsa_regime)` (`0` = exact `pos+P<=2048`, `1` = sparse 1-wave).
     mixed_graphs:
         std::collections::HashMap<(Qwen4GraphConfigKey, usize, usize, u8), CudaGraphExec>,
-    /// Per-slot EMA draft acceptance rate feeding the packed lane selector.
-    packed_slot_ema: std::collections::HashMap<u64, f32>,
     /// Executor-level graph capture/replay counters for `batch_graphs` & `batch_spec_graphs`.
     pub batch_graph_captures: u64,
     pub batch_graph_replays: u64,
@@ -583,9 +552,7 @@ impl Qwen4Executor {
             batch_graphs: std::collections::HashMap::new(),
             last_batch_ptrs_key: BatchPtrsCacheKey::None,
             batch_spec_graphs: std::collections::HashMap::new(),
-            packed_spec_graphs: std::collections::HashMap::new(),
             mixed_graphs: std::collections::HashMap::new(),
-            packed_slot_ema: std::collections::HashMap::new(),
             batch_graph_captures: 0,
             batch_graph_replays: 0,
             df2_max_batch,
@@ -640,7 +607,6 @@ impl Qwen4Executor {
         self.spec_method = SpecMethod::Dflash2;
         self.batch_graphs.clear();
         self.batch_spec_graphs.clear();
-        self.packed_spec_graphs.clear();
         self.mixed_graphs.clear();
         Ok(vram)
     }
@@ -687,7 +653,6 @@ impl Qwen4Executor {
         }
         self.batch_graphs.clear();
         self.batch_spec_graphs.clear();
-        self.packed_spec_graphs.clear();
         self.mixed_graphs.clear();
         Ok(())
     }
