@@ -69,12 +69,7 @@ pub(super) fn batch_spec_accept_mode(use_rejection: bool) -> u8 {
 /// Runtime toggle for Zero-Sync GPU Draft->Verify handoff (`BARBATOS_QWEN4_ZERO_SYNC_SPEC=0` to disable).
 #[inline]
 pub(crate) fn zero_sync_spec_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("BARBATOS_QWEN4_ZERO_SYNC_SPEC")
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true)
-    })
+    super::Qwen4Flags::get().zero_sync_spec
 }
 
 /// Result of one speculative block-8 draft+verify step on Qwen4Executor.
@@ -105,6 +100,7 @@ impl Qwen4Executor {
         k_steps: usize,
         n_lin_visits: usize,
         use_rejection: bool,
+        tok_ids_dev: *const i32,
     ) -> Result<()> {
         let g = &self.weights.geometry;
         let st = self.stream.raw();
@@ -138,7 +134,7 @@ impl Qwen4Executor {
         } else {
             check(unsafe {
                 ffi::barbatos_qwen4_spec_accept_batch_i32(
-                    self.scratch.tok_ids.as_ptr() as *const i32,
+                    tok_ids_dev,
                     bsnap.verify_argmax.as_ptr() as *const i32,
                     bsnap.keep_lens_dev.as_mut_ptr() as *mut i32,
                     b_len as i32,
@@ -198,6 +194,52 @@ impl Qwen4Executor {
                 st,
             )
         })?;
+        Ok(())
+    }
+
+    /// Evict cached graphs when free VRAM is below the capture threshold; returns
+    /// `(can_capture, evicted_count)`.
+    fn capture_headroom_or_evict(
+        &mut self,
+        slot: Option<&mut Qwen4SlotStateGpu>,
+        min_free: u64,
+    ) -> (bool, usize) {
+        let mut can_capture = has_free_vram_bytes(min_free);
+        let mut evicted = 0usize;
+        if !can_capture {
+            evicted = self.evict_executor_graphs_for_vram();
+            if let Some(slot) = slot {
+                evicted += slot.clear_cached_graphs();
+            }
+            can_capture = has_free_vram_bytes(min_free);
+        }
+        (can_capture, evicted)
+    }
+
+    fn commit_batch_verify_taps(
+        &mut self,
+        slots: &mut [&mut Qwen4SlotStateGpu],
+        pos0s: &[usize],
+        k_steps: usize,
+        keep_lens_h: &[i32],
+        context: &'static str,
+    ) -> Result<()> {
+        let backend = Qwen4DraftBackend::stream_only(&self.stream);
+        let df2 = self
+            .dflash2
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("DFlash2 runtime not attached for {context}"))?;
+        let b_len = slots.len();
+        let start_idxs: Vec<usize> = (0..b_len).map(|bi| bi * k_steps).collect();
+        let counts: Vec<usize> = keep_lens_h.iter().map(|&k| k as usize).collect();
+        let mut spec_refs: Vec<&mut super::slot::Qwen4SpecSlotState> =
+            slots.iter_mut().map(|s| &mut s.spec).collect();
+        df2.on_commit_batch(&mut spec_refs, &start_idxs, &counts, pos0s, &backend)?;
+        for (bi, spec) in spec_refs.iter_mut().enumerate() {
+            let keep_len = counts[bi];
+            df2.on_rollback(spec, pos0s[bi] + keep_len);
+            df2.record_accept(b_len, keep_len as u64);
+        }
         Ok(())
     }
 
@@ -499,9 +541,7 @@ impl Qwen4Executor {
 
         // 1. Full-262K O(1) Prompt-Lookup fast path (<2us CPU, skips entire GPU draft pass on repeating/copy/RAG/code spans!)
         //    Fallback: active `Qwen4Drafter` (penalty-aware & optionally top-16 sampled CUDA-Graphed DFlash2).
-        static DISABLE_LOOKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let allow_lookup =
-            !*DISABLE_LOOKUP.get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_LOOKUP").is_ok());
+        let allow_lookup = !super::Qwen4Flags::get().disable_lookup;
         let conf_thresh = self.df2_draft_conf;
         let use_rejection =
             cfg!(not(target_os = "macos")) && sampling.temperature > 0.0 && spec_rejection_enabled();
@@ -722,21 +762,16 @@ impl Qwen4Executor {
             } else {
                 self.graph_probe.miss(shape);
                 let min_free = graph_capture_min_free_bytes();
-                let mut can_capture = has_free_vram_bytes(min_free);
+                let (can_capture, evicted) = self.capture_headroom_or_evict(Some(slot), min_free);
                 if !can_capture {
-                    let evicted =
-                        self.evict_executor_graphs_for_vram() + slot.clear_cached_graphs();
-                    can_capture = has_free_vram_bytes(min_free);
-                    if !can_capture {
-                        tracing::warn!(
-                            slot_uid = slot.slot_uid,
-                            rows,
-                            evicted,
-                            free_mib = cuda_free_vram_bytes().unwrap_or(0) / (1024 * 1024),
-                            min_free_mib = min_free / (1024 * 1024),
-                            "skipping speculative verify CUDA graph capture due to low free VRAM; running eager"
-                        );
-                    }
+                    tracing::warn!(
+                        slot_uid = slot.slot_uid,
+                        rows,
+                        evicted,
+                        free_mib = cuda_free_vram_bytes().unwrap_or(0) / (1024 * 1024),
+                        min_free_mib = min_free / (1024 * 1024),
+                        "skipping speculative verify CUDA graph capture due to low free VRAM; running eager"
+                    );
                 }
                 if can_capture {
                     let mut measurement = self.graph_probe.start();
@@ -1038,17 +1073,7 @@ impl Qwen4Executor {
             let toks = self.forward_batch_1tok_sampled_with_overlay(
                 slots, anchors, samplings, overlay,
             )?;
-            let mut out = Vec::with_capacity(b_len);
-            for bi in 0..b_len {
-                out.push(Qwen4SpecStepResult {
-                    tokens: vec![toks[bi]],
-                    pos0: pos0s[bi],
-                    prev_ple_ctx: prev_ple_ctxs[bi],
-                    verified_block: vec![anchors[bi]],
-                    n_committed: 1,
-                });
-            }
-            return Ok(out);
+            return Ok(single_token_spec_results(anchors, &toks, &pos0s, &prev_ple_ctxs));
         }
         if self.batch_spec.is_none() {
             self.batch_spec = Some(super::scratch::Qwen4BatchSpecBuf::alloc(
@@ -1080,33 +1105,18 @@ impl Qwen4Executor {
             let toks = self.forward_batch_1tok_sampled_with_overlay(
                 slots, anchors, samplings, overlay,
             )?;
-            let mut out = Vec::with_capacity(b_len);
-            for bi in 0..b_len {
-                out.push(Qwen4SpecStepResult {
-                    tokens: vec![toks[bi]],
-                    pos0: pos0s[bi],
-                    prev_ple_ctx: prev_ple_ctxs[bi],
-                    verified_block: vec![anchors[bi]],
-                    n_committed: 1,
-                });
-            }
-            return Ok(out);
+            return Ok(single_token_spec_results(anchors, &toks, &pos0s, &prev_ple_ctxs));
         }
 
         let pos0s_i32: Vec<i32> = pos0s.iter().map(|&p| p as i32).collect();
 
         // 1. Draft exactly `n_drafts` tokens per lane (Prompt-Lookup fast path -> CUDA-Graphed DFlash2!)
         let t_s0 = std::time::Instant::now();
-        static BATCH_PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let prof_b = *BATCH_PROF
-            .get_or_init(|| std::env::var("BARBATOS_QWEN4_BATCH_PROF").as_deref() == Ok("1"));
-        static CONF_TRIM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let conf_trim = *CONF_TRIM
-            .get_or_init(|| std::env::var("BARBATOS_QWEN4_CONF_TRIM").as_deref() == Ok("1"));
+        let flags = super::Qwen4Flags::get();
+        let prof_b = flags.batch_prof;
+        let conf_trim = flags.conf_trim;
         let need_shadow = prof_b || conf_trim;
-        static DISABLE_LOOKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let allow_lookup =
-            !*DISABLE_LOOKUP.get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_LOOKUP").is_ok());
+        let allow_lookup = !flags.disable_lookup;
         // 1. Check full-262K O(1) prompt-lookup first; batch ALL remaining lanes into ONE
         //    penalty-aware & optionally sampled DFlash2 `draft_block_many_with_opts` launch + 1 sync!
         let use_rejection = cfg!(not(target_os = "macos"))
@@ -1796,20 +1806,16 @@ impl Qwen4Executor {
             } else {
                 self.graph_probe.miss(shape);
                 let min_free = graph_capture_min_free_bytes();
-                let mut can_capture = has_free_vram_bytes(min_free);
+                let (can_capture, evicted) = self.capture_headroom_or_evict(None, min_free);
                 if !can_capture {
-                    let evicted = self.evict_executor_graphs_for_vram();
-                    can_capture = has_free_vram_bytes(min_free);
-                    if !can_capture {
-                        tracing::warn!(
-                            b_len,
-                            k_steps,
-                            evicted,
-                            free_mib = cuda_free_vram_bytes().unwrap_or(0) / (1024 * 1024),
-                            min_free_mib = min_free / (1024 * 1024),
-                            "skipping batch spec verify CUDA graph capture due to low free VRAM; running eager"
-                        );
-                    }
+                    tracing::warn!(
+                        b_len,
+                        k_steps,
+                        evicted,
+                        free_mib = cuda_free_vram_bytes().unwrap_or(0) / (1024 * 1024),
+                        min_free_mib = min_free / (1024 * 1024),
+                        "skipping batch spec verify CUDA graph capture due to low free VRAM; running eager"
+                    );
                 }
                 if can_capture {
                     let mut measurement = self.graph_probe.start();
@@ -1836,6 +1842,7 @@ impl Qwen4Executor {
                                     k_steps,
                                     n_lin_visits,
                                     use_rejection,
+                                    self.scratch.tok_ids.as_ptr() as *const i32,
                                 )?;
                             }
                             Ok(())
@@ -1895,6 +1902,7 @@ impl Qwen4Executor {
                     k_steps,
                     n_lin_visits,
                     use_rejection,
+                    self.scratch.tok_ids.as_ptr() as *const i32,
                 )?;
             }
         }
@@ -1963,53 +1971,22 @@ impl Qwen4Executor {
                 }
                 .to_vec()
             };
-            let mut results = Vec::with_capacity(b_len);
-            for (bi, s) in slots.iter_mut().enumerate() {
-                let base = bi * k_steps;
-                let keep_len = (keep_lens_h[bi] as usize).clamp(1, k_steps);
-                let mut accepted = Vec::with_capacity(keep_len);
-                for i in 0..keep_len {
-                    accepted.push(target_i32[base + i].max(0) as u32);
-                }
-                let verified_block = flat_tokens[base..base + k_steps].to_vec();
-                s.pos = pos0s[bi] + keep_len;
-                if zero_sync_used || keep_len < k_steps {
-                    s.ple_prev_tokens = if keep_len >= 2 {
-                        [verified_block[keep_len - 2], verified_block[keep_len - 1]]
-                    } else {
-                        [prev_ple_ctxs[bi][1], verified_block[0]]
-                    };
-                }
-                results.push(Qwen4SpecStepResult {
-                    tokens: accepted,
-                    pos0: pos0s[bi],
-                    prev_ple_ctx: prev_ple_ctxs[bi],
-                    verified_block,
-                    n_committed: keep_len,
-                });
-            }
+            let results = finalize_batch_spec_results(
+                slots,
+                &pos0s,
+                &prev_ple_ctxs,
+                k_steps,
+                &flat_tokens,
+                &target_i32,
+                &keep_lens_h,
+                zero_sync_used,
+            );
             (t_verify_ms, t_s2, keep_lens_h, results)
         };
 
         // 7. Commit ALL lanes' `keep_len` verified target taps into their DFlash2 5-layer KV rings
         //    in ONE batched 6-launch pass (reads fc & 5x wk/wv ONCE instead of B×!).
-        {
-            let backend = Qwen4DraftBackend::stream_only(&self.stream);
-            let df2 = self
-                .dflash2
-                .as_mut()
-                .ok_or_else(|| anyhow::anyhow!("DFlash2 runtime not attached for commit"))?;
-            let start_idxs: Vec<usize> = (0..b_len).map(|bi| bi * k_steps).collect();
-            let counts: Vec<usize> = keep_lens_h.iter().map(|&k| k as usize).collect();
-            let mut spec_refs: Vec<&mut super::slot::Qwen4SpecSlotState> =
-                slots.iter_mut().map(|s| &mut s.spec).collect();
-            df2.on_commit_batch(&mut spec_refs, &start_idxs, &counts, &pos0s, &backend)?;
-            for (bi, spec) in spec_refs.iter_mut().enumerate() {
-                let keep_len = counts[bi];
-                df2.on_rollback(spec, pos0s[bi] + keep_len);
-                df2.record_accept(b_len, keep_len as u64);
-            }
-        }
+        self.commit_batch_verify_taps(slots, &pos0s, k_steps, &keep_lens_h, "commit")?;
         if prof_b {
             self.stream.sync()?;
             let t_commit_ms = t_s2.elapsed().as_secs_f64() * 1000.0;
@@ -2105,17 +2082,7 @@ impl Qwen4Executor {
                 samplings,
                 overlay,
             )?;
-            let mut out = Vec::with_capacity(b_len);
-            for bi in 0..b_len {
-                out.push(Qwen4SpecStepResult {
-                    tokens: vec![toks[bi]],
-                    pos0: pos0s[bi],
-                    prev_ple_ctx: prev_ple_ctxs[bi],
-                    verified_block: vec![anchors[bi]],
-                    n_committed: 1,
-                });
-            }
-            Ok(out)
+            Ok(single_token_spec_results(anchors, &toks, &pos0s, &prev_ple_ctxs))
         };
 
         let has_df2 = self.spec_method == SpecMethod::Dflash2 && self.dflash2.is_some();
@@ -2168,12 +2135,8 @@ impl Qwen4Executor {
         }
 
         // 1. Draft `n_drafts` tokens per decode lane (Prompt-Lookup -> DFlash2 single/batch graph).
-        static CONF_TRIM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let conf_trim = *CONF_TRIM
-            .get_or_init(|| std::env::var("BARBATOS_QWEN4_CONF_TRIM").as_deref() == Ok("1"));
-        static DISABLE_LOOKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let allow_lookup =
-            !*DISABLE_LOOKUP.get_or_init(|| std::env::var("BARBATOS_QWEN4_DISABLE_LOOKUP").is_ok());
+        let conf_trim = super::Qwen4Flags::get().conf_trim;
+        let allow_lookup = !super::Qwen4Flags::get().disable_lookup;
 
         let mut shadow = [None; QWEN4_BATCH_SPEC_MAX_B_SPEC24];
         let mut drafts_opt: Vec<Option<Vec<u32>>> = vec![None; b_len];
@@ -2327,9 +2290,6 @@ impl Qwen4Executor {
             eff_passes,
             &self.weights.geometry.full_pattern,
         );
-        let g = &self.weights.geometry;
-        let st = self.stream.raw();
-        let ple_step_elems = g.hc_count * g.n_embd * 9;
 
         let (keep_lens_h, results) = {
             // When `token_embd` is GPU-resident, `scratch.tok_ids[p_len..p_len+dec_rows]` already
@@ -2353,76 +2313,18 @@ impl Qwen4Executor {
                 )?;
                 self.scratch.tok_ids.as_ptr() as *const i32
             };
+            self.launch_batch_spec_on_device_accept_and_commit(
+                b_len,
+                k_steps,
+                n_lin_visits,
+                false,
+                flat_toks_dev_ptr,
+            )?;
             {
                 let bsnap = self
                     .batch_spec
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("batch spec scratch not allocated"))?;
-                let n_lin_active = n_lin_visits.min(bsnap.n_lin_alloc);
-                let conv_ptrs_all = self.scratch.batch_gdn_ptrs.as_ptr() as *const u64;
-                let ssm_ptrs_all = unsafe { conv_ptrs_all.add(n_lin_visits * b_len) };
-                let gdn_fp16 = super::qwen4_gdn_state_fp16();
-                check(unsafe {
-                    ffi::barbatos_qwen4_spec_accept_batch_i32(
-                        flat_toks_dev_ptr,
-                        bsnap.verify_argmax.as_ptr() as *const i32,
-                        bsnap.keep_lens_dev.as_mut_ptr() as *mut i32,
-                        b_len as i32,
-                        k_steps as i32,
-                        st,
-                    )
-                })?;
-                check(unsafe {
-                    if gdn_fp16 {
-                        ffi::barbatos_qwen4_gdn_commit_batch_all_fp16state_f32(
-                            ssm_ptrs_all,
-                            bsnap.gdn_log_all.as_ptr() as *const f32,
-                            bsnap.keep_lens_dev.as_ptr() as *const i32,
-                            n_lin_active as i32,
-                            b_len as i32,
-                            k_steps as i32,
-                            g.ssm_key_heads as i32,
-                            g.ssm_val_heads as i32,
-                            st,
-                        )
-                    } else {
-                        ffi::barbatos_qwen4_gdn_commit_batch_all_f32(
-                            ssm_ptrs_all,
-                            bsnap.gdn_log_all.as_ptr() as *const f32,
-                            bsnap.keep_lens_dev.as_ptr() as *const i32,
-                            n_lin_active as i32,
-                            b_len as i32,
-                            k_steps as i32,
-                            g.ssm_key_heads as i32,
-                            g.ssm_val_heads as i32,
-                            st,
-                        )
-                    }
-                })?;
-                check(unsafe {
-                    ffi::barbatos_qwen4_gdn_conv_commit_batch_all_f32(
-                        conv_ptrs_all,
-                        bsnap.gdn_conv_snaps_all.as_ptr() as *const f32,
-                        bsnap.keep_lens_dev.as_ptr() as *const i32,
-                        n_lin_active as i32,
-                        b_len as i32,
-                        k_steps as i32,
-                        bsnap.conv_step_elems as i32,
-                        st,
-                    )
-                })?;
-                check(unsafe {
-                    ffi::barbatos_qwen4_ple_conv_commit_batch_f32(
-                        self.scratch.batch_ple_ptrs.as_ptr() as *const u64,
-                        bsnap.ple_conv_snaps.as_ptr() as *const f32,
-                        bsnap.keep_lens_dev.as_ptr() as *const i32,
-                        b_len as i32,
-                        k_steps as i32,
-                        (QWEN4_BATCH_SPEC_MAX_K - 1) as i32,
-                        ple_step_elems as i32,
-                        st,
-                    )
-                })?;
                 bsnap.verify_argmax.copy_to_host_async(
                     &mut self.scratch.sample_out_pinned.as_mut_slice()[..dec_rows * 4],
                     &self.stream,
@@ -2450,31 +2352,16 @@ impl Qwen4Executor {
                 }
                 .to_vec()
             };
-            let mut results = Vec::with_capacity(b_len);
-            for (bi, s) in decode_slots.iter_mut().enumerate() {
-                let base = bi * k_steps;
-                let keep_len = (keep_lens_h[bi] as usize).clamp(1, k_steps);
-                let mut accepted = Vec::with_capacity(keep_len);
-                for i in 0..keep_len {
-                    accepted.push(target_i32[base + i].max(0) as u32);
-                }
-                let verified_block = flat_decode_tokens[base..base + k_steps].to_vec();
-                s.pos = pos0s[bi] + keep_len;
-                if keep_len < k_steps {
-                    s.ple_prev_tokens = if keep_len >= 2 {
-                        [verified_block[keep_len - 2], verified_block[keep_len - 1]]
-                    } else {
-                        [prev_ple_ctxs[bi][1], verified_block[0]]
-                    };
-                }
-                results.push(Qwen4SpecStepResult {
-                    tokens: accepted,
-                    pos0: pos0s[bi],
-                    prev_ple_ctx: prev_ple_ctxs[bi],
-                    verified_block,
-                    n_committed: keep_len,
-                });
-            }
+            let results = finalize_batch_spec_results(
+                decode_slots,
+                &pos0s,
+                &prev_ple_ctxs,
+                k_steps,
+                &flat_decode_tokens,
+                &target_i32,
+                &keep_lens_h,
+                false,
+            );
             (keep_lens_h, results)
         };
 
@@ -2483,27 +2370,74 @@ impl Qwen4Executor {
         if let Some(ref mut df2_slot) = prefill_slot.spec.dflash2 {
             df2_slot.reset();
         }
-        {
-            let backend = Qwen4DraftBackend::stream_only(&self.stream);
-            let df2 = self
-                .dflash2
-                .as_mut()
-                .ok_or_else(|| anyhow::anyhow!("DFlash2 runtime not attached for mixed-spec commit"))?;
-            let start_idxs: Vec<usize> = (0..b_len).map(|bi| bi * k_steps).collect();
-            let counts: Vec<usize> = keep_lens_h.iter().map(|&k| k as usize).collect();
-            let mut spec_refs: Vec<&mut super::slot::Qwen4SpecSlotState> =
-                decode_slots.iter_mut().map(|s| &mut s.spec).collect();
-            df2.on_commit_batch(&mut spec_refs, &start_idxs, &counts, &pos0s, &backend)?;
-            for (bi, spec) in spec_refs.iter_mut().enumerate() {
-                let keep_len = counts[bi];
-                df2.on_rollback(spec, pos0s[bi] + keep_len);
-                df2.record_accept(b_len, keep_len as u64);
-            }
-        }
+        self.commit_batch_verify_taps(
+            decode_slots,
+            &pos0s,
+            k_steps,
+            &keep_lens_h,
+            "mixed-spec commit",
+        )?;
 
         Ok(results)
     }
 
+}
+
+/// Wrap per-lane single-token fallback outputs into speculative step results.
+fn single_token_spec_results(
+    anchors: &[u32],
+    toks: &[u32],
+    pos0s: &[usize],
+    prev_ple_ctxs: &[[u32; 2]],
+) -> Vec<Qwen4SpecStepResult> {
+    (0..anchors.len())
+        .map(|bi| Qwen4SpecStepResult {
+            tokens: vec![toks[bi]],
+            pos0: pos0s[bi],
+            prev_ple_ctx: prev_ple_ctxs[bi],
+            verified_block: vec![anchors[bi]],
+            n_committed: 1,
+        })
+        .collect()
+}
+
+/// Apply verified per-lane keep lengths and token readback to slots, producing results.
+fn finalize_batch_spec_results(
+    slots: &mut [&mut Qwen4SlotStateGpu],
+    pos0s: &[usize],
+    prev_ple_ctxs: &[[u32; 2]],
+    k_steps: usize,
+    verified_tokens: &[u32],
+    target_i32: &[i32],
+    keep_lens_h: &[i32],
+    update_ple_always: bool,
+) -> Vec<Qwen4SpecStepResult> {
+    let mut results = Vec::with_capacity(slots.len());
+    for (bi, s) in slots.iter_mut().enumerate() {
+        let base = bi * k_steps;
+        let keep_len = (keep_lens_h[bi] as usize).clamp(1, k_steps);
+        let mut accepted = Vec::with_capacity(keep_len);
+        for i in 0..keep_len {
+            accepted.push(target_i32[base + i].max(0) as u32);
+        }
+        let verified_block = verified_tokens[base..base + k_steps].to_vec();
+        s.pos = pos0s[bi] + keep_len;
+        if update_ple_always || keep_len < k_steps {
+            s.ple_prev_tokens = if keep_len >= 2 {
+                [verified_block[keep_len - 2], verified_block[keep_len - 1]]
+            } else {
+                [prev_ple_ctxs[bi][1], verified_block[0]]
+            };
+        }
+        results.push(Qwen4SpecStepResult {
+            tokens: accepted,
+            pos0: pos0s[bi],
+            prev_ple_ctx: prev_ple_ctxs[bi],
+            verified_block,
+            n_committed: keep_len,
+        });
+    }
+    results
 }
 
 /// Pure eligibility and draft-count decision for opt-in fused `MixedSpec` piggyback steps

@@ -937,6 +937,80 @@ impl Qwen4SlotStateGpu {
             + self.qsa_idx_k_blk.iter().map(|b| b.shared_chunks()).sum::<usize>()
     }
 
+    /// Reset per-fork cache affinity so temporary clones never reuse unrelated prefix state.
+    fn reset_fork_cache_affinity(&mut self, clear_prefix_snap: bool) {
+        self.prefix_tokens.clear();
+        self.prefix_passes = 0;
+        self.reset_gen_penalty_window();
+        self.prompt_lookup_index.clear();
+        if clear_prefix_snap {
+            if let Some(ref mut s) = self.prefix_snap {
+                s.pos = 0;
+                s.tokens.clear();
+            }
+        }
+        if let Some(ref mut s) = self.conv_snap {
+            s.pos = 0;
+            s.tokens.clear();
+        }
+        self.spec.reset_and_invalidate();
+    }
+
+    /// Copy `[0..pos)` of the QSA KV prefix from `src` into `self` (CoW page-sharing) and
+    /// clear VMM private-range bookkeeping when either slot is page-paged.
+    fn copy_qsa_kv_prefix_from(
+        &mut self,
+        src: &mut Qwen4SlotStateGpu,
+        pos: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let st = stream.raw();
+        let kv_copy_bytes = pos * src.kv_row_bytes;
+        let idx_blk_copy_bytes = pos.div_ceil(4) * src.idx_blk_row_bytes;
+        let scl_copy_bytes = pos * src.scl_row_bytes;
+
+        for i in 0..src.qsa_k.len() {
+            self.qsa_k[i].share_prefix_and_copy_tail(&mut src.qsa_k[i], kv_copy_bytes, stream)?;
+            self.qsa_v[i].share_prefix_and_copy_tail(&mut src.qsa_v[i], kv_copy_bytes, stream)?;
+            if !src.qsa_k_scl.is_empty() {
+                self.qsa_k_scl[i].share_prefix_and_copy_tail(
+                    &mut src.qsa_k_scl[i],
+                    scl_copy_bytes,
+                    stream,
+                )?;
+                self.qsa_v_scl[i].share_prefix_and_copy_tail(
+                    &mut src.qsa_v_scl[i],
+                    scl_copy_bytes,
+                    stream,
+                )?;
+            }
+            check(unsafe {
+                ffi::barbatos_cuda_memcpy_d2d_async(
+                    self.qsa_idx_k_raw[i].as_mut_ptr(),
+                    src.qsa_idx_k_raw[i].as_ptr(),
+                    src.qsa_idx_k_raw[i]
+                        .bytes()
+                        .min(self.qsa_idx_k_raw[i].bytes()),
+                    st,
+                )
+            })?;
+            if idx_blk_copy_bytes > 0 {
+                self.qsa_idx_k_blk[i].share_prefix_and_copy_tail(
+                    &mut src.qsa_idx_k_blk[i],
+                    idx_blk_copy_bytes,
+                    stream,
+                )?;
+            }
+        }
+        if self.vmm_paged {
+            self.priv_writable_lo = 0;
+            self.priv_writable_hi = 0;
+            src.priv_writable_lo = 0;
+            src.priv_writable_hi = 0;
+        }
+        Ok(())
+    }
+
     /// Deep-clone the live GPU KV + GDN SSM + PLE recurrent state from `src` into `self`
     /// (with zero-copy CoW 2 MiB VMM page sharing when `BARBATOS_QWEN4_PAGED_KV=1`!).
     /// Used by `fork_think` to launch simultaneous parallel thought branches across sibling GPU slots.
@@ -973,19 +1047,7 @@ impl Qwen4SlotStateGpu {
         }
         // Invalidate child's prefix/conv cache affinity so temporary forked branches never falsely
         // match a future unrelated chat turn, while keeping allocated snapshot buffers reusable.
-        self.prefix_tokens.clear();
-        self.prefix_passes = 0;
-        self.reset_gen_penalty_window();
-        self.prompt_lookup_index.clear();
-        if let Some(ref mut s) = self.prefix_snap {
-            s.pos = 0;
-            s.tokens.clear();
-        }
-        if let Some(ref mut s) = self.conv_snap {
-            s.pos = 0;
-            s.tokens.clear();
-        }
-        self.spec.reset_and_invalidate();
+        self.reset_fork_cache_affinity(true);
 
         let st = stream.raw();
         let ssm_copy_bytes = src.gdn_ssm_total_bytes().min(self.gdn_ssm_total_bytes());
@@ -1018,50 +1080,7 @@ impl Qwen4SlotStateGpu {
                 // Ensure no in-flight GPU kernel is still touching `src` or `self` before VMM MMU updates.
                 stream.sync()?;
             }
-            let kv_copy_bytes = src.pos * src.kv_row_bytes;
-            let blk_count = src.pos.div_ceil(4);
-            let idx_blk_copy_bytes = blk_count * src.idx_blk_row_bytes;
-            let scl_copy_bytes = src.pos * src.scl_row_bytes;
-
-            for i in 0..src.qsa_k.len() {
-                self.qsa_k[i].share_prefix_and_copy_tail(&mut src.qsa_k[i], kv_copy_bytes, stream)?;
-                self.qsa_v[i].share_prefix_and_copy_tail(&mut src.qsa_v[i], kv_copy_bytes, stream)?;
-                if !src.qsa_k_scl.is_empty() {
-                    self.qsa_k_scl[i].share_prefix_and_copy_tail(
-                        &mut src.qsa_k_scl[i],
-                        scl_copy_bytes,
-                        stream,
-                    )?;
-                    self.qsa_v_scl[i].share_prefix_and_copy_tail(
-                        &mut src.qsa_v_scl[i],
-                        scl_copy_bytes,
-                        stream,
-                    )?;
-                }
-                check(unsafe {
-                    ffi::barbatos_cuda_memcpy_d2d_async(
-                        self.qsa_idx_k_raw[i].as_mut_ptr(),
-                        src.qsa_idx_k_raw[i].as_ptr(),
-                        src.qsa_idx_k_raw[i]
-                            .bytes()
-                            .min(self.qsa_idx_k_raw[i].bytes()),
-                        st,
-                    )
-                })?;
-                if idx_blk_copy_bytes > 0 {
-                    self.qsa_idx_k_blk[i].share_prefix_and_copy_tail(
-                        &mut src.qsa_idx_k_blk[i],
-                        idx_blk_copy_bytes,
-                        stream,
-                    )?;
-                }
-            }
-            if self.vmm_paged {
-                self.priv_writable_lo = 0;
-                self.priv_writable_hi = 0;
-                src.priv_writable_lo = 0;
-                src.priv_writable_hi = 0;
-            }
+            self.copy_qsa_kv_prefix_from(src, src.pos, stream)?;
         }
 
         self.pos = src.pos;
@@ -1113,63 +1132,12 @@ impl Qwen4SlotStateGpu {
         }
 
         self.pos = 0;
-        self.prefix_tokens.clear();
-        self.prefix_passes = 0;
-        self.reset_gen_penalty_window();
-        self.prompt_lookup_index.clear();
-        if let Some(ref mut cs) = self.conv_snap {
-            cs.pos = 0;
-            cs.tokens.clear();
-        }
-        self.spec.reset_and_invalidate();
+        self.reset_fork_cache_affinity(false);
 
         if self.vmm_paged || src.vmm_paged {
             stream.sync()?;
         }
-        let st = stream.raw();
-        let kv_copy_bytes = sp * src.kv_row_bytes;
-        let idx_blk_copy_bytes = (sp / 4) * src.idx_blk_row_bytes;
-        let scl_copy_bytes = sp * src.scl_row_bytes;
-
-        for i in 0..src.qsa_k.len() {
-            self.qsa_k[i].share_prefix_and_copy_tail(&mut src.qsa_k[i], kv_copy_bytes, stream)?;
-            self.qsa_v[i].share_prefix_and_copy_tail(&mut src.qsa_v[i], kv_copy_bytes, stream)?;
-            if !src.qsa_k_scl.is_empty() {
-                self.qsa_k_scl[i].share_prefix_and_copy_tail(
-                    &mut src.qsa_k_scl[i],
-                    scl_copy_bytes,
-                    stream,
-                )?;
-                self.qsa_v_scl[i].share_prefix_and_copy_tail(
-                    &mut src.qsa_v_scl[i],
-                    scl_copy_bytes,
-                    stream,
-                )?;
-            }
-            check(unsafe {
-                ffi::barbatos_cuda_memcpy_d2d_async(
-                    self.qsa_idx_k_raw[i].as_mut_ptr(),
-                    src.qsa_idx_k_raw[i].as_ptr(),
-                    src.qsa_idx_k_raw[i]
-                        .bytes()
-                        .min(self.qsa_idx_k_raw[i].bytes()),
-                    st,
-                )
-            })?;
-            if idx_blk_copy_bytes > 0 {
-                self.qsa_idx_k_blk[i].share_prefix_and_copy_tail(
-                    &mut src.qsa_idx_k_blk[i],
-                    idx_blk_copy_bytes,
-                    stream,
-                )?;
-            }
-        }
-        if self.vmm_paged {
-            self.priv_writable_lo = 0;
-            self.priv_writable_hi = 0;
-            src.priv_writable_lo = 0;
-            src.priv_writable_hi = 0;
-        }
+        self.copy_qsa_kv_prefix_from(src, sp, stream)?;
 
         let ps = src.prefix_snap.as_ref().unwrap();
         let saved = Self::save_snap_into(
