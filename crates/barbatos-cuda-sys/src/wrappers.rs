@@ -1217,6 +1217,89 @@ impl VmmBuf {
         Ok(newly_mapped_bytes)
     }
 
+    /// Export physical chunk `chunk_idx` as an immutable Read-Only CoW `Arc<VmmPhysicalChunk>`.
+    ///
+    /// Marks `self`'s mapping at `chunk_idx` hardware `PROT_READ` (`writable = false`) so any
+    /// subsequent write on `self` will trigger a Copy-on-Write split (`Arc::strong_count > 1`)
+    /// rather than mutating the shared physical page.
+    ///
+    /// Caller MUST ensure all in-flight GPU writes to `self` have completed (`stream.sync()`)
+    /// before calling this method.
+    pub fn export_chunk_ro(
+        &mut self,
+        chunk_idx: usize,
+    ) -> Result<Option<std::sync::Arc<VmmPhysicalChunk>>> {
+        if chunk_idx >= self.mapped.len() {
+            return Ok(None);
+        }
+        let Some(chunk) = self.mapped[chunk_idx].as_ref().cloned() else {
+            return Ok(None);
+        };
+        if self.writable[chunk_idx] {
+            let offset = chunk_idx * self.chunk_bytes;
+            check(unsafe {
+                ffi::barbatos_vmm_set_access(
+                    self.va,
+                    offset,
+                    self.chunk_bytes,
+                    self.device_id,
+                    1,
+                )
+            })?;
+            self.writable[chunk_idx] = false;
+        }
+        Ok(Some(chunk))
+    }
+
+    /// Map an externally held `Arc<VmmPhysicalChunk>` at `chunk_idx` as Read-Only CoW (`PROT_READ`).
+    ///
+    /// Unmaps any previously mapped chunk at `chunk_idx` (or skips the remap entirely when `self`
+    /// already maps the exact same `VmmPhysicalChunk` allocation). Caller MUST ensure no in-flight
+    /// GPU kernel is accessing `self` at `chunk_idx` (`stream.sync()`) before calling.
+    pub fn map_shared_chunk_ro(
+        &mut self,
+        chunk_idx: usize,
+        chunk: std::sync::Arc<VmmPhysicalChunk>,
+    ) -> Result<bool> {
+        if chunk_idx >= self.mapped.len() || chunk.bytes() != self.chunk_bytes {
+            return Ok(false);
+        }
+        let offset = chunk_idx * self.chunk_bytes;
+        if let Some(existing) = self.mapped[chunk_idx].as_ref() {
+            if std::sync::Arc::ptr_eq(existing, &chunk) {
+                if self.writable[chunk_idx] {
+                    check(unsafe {
+                        ffi::barbatos_vmm_set_access(
+                            self.va,
+                            offset,
+                            self.chunk_bytes,
+                            self.device_id,
+                            1,
+                        )
+                    })?;
+                    self.writable[chunk_idx] = false;
+                }
+                return Ok(true);
+            }
+            check(unsafe { ffi::barbatos_vmm_unmap(self.va, offset, self.chunk_bytes) })?;
+            self.mapped[chunk_idx] = None;
+            self.writable[chunk_idx] = false;
+        }
+        check(unsafe {
+            ffi::barbatos_vmm_map(
+                self.va,
+                offset,
+                self.chunk_bytes,
+                chunk.handle(),
+                self.device_id,
+                1,
+            )
+        })?;
+        self.mapped[chunk_idx] = Some(chunk);
+        self.writable[chunk_idx] = false;
+        Ok(true)
+    }
+
     /// Share physical chunk `chunk_idx` zero-copy from `src` into `self` as Read-Only CoW.
     ///
     /// Both `src` and `self` point to the exact same `Arc<VmmPhysicalChunk>` with hardware
@@ -1228,42 +1311,10 @@ impl VmmBuf {
         {
             return Ok(false);
         }
-        let Some(src_chunk) = src.mapped[chunk_idx].as_ref().cloned() else {
+        let Some(src_chunk) = src.export_chunk_ro(chunk_idx)? else {
             return Ok(false);
         };
-        let offset = chunk_idx * self.chunk_bytes;
-        // Mark source read-only so any subsequent write on source also triggers CoW.
-        if src.writable[chunk_idx] {
-            check(unsafe {
-                ffi::barbatos_vmm_set_access(
-                    src.va,
-                    offset,
-                    src.chunk_bytes,
-                    src.device_id,
-                    1,
-                )
-            })?;
-            src.writable[chunk_idx] = false;
-        }
-        // Unmap any existing chunk in `self` at `chunk_idx` before mapping the shared handle.
-        if self.mapped[chunk_idx].is_some() {
-            check(unsafe { ffi::barbatos_vmm_unmap(self.va, offset, self.chunk_bytes) })?;
-            self.mapped[chunk_idx] = None;
-            self.writable[chunk_idx] = false;
-        }
-        check(unsafe {
-            ffi::barbatos_vmm_map(
-                self.va,
-                offset,
-                self.chunk_bytes,
-                src_chunk.handle(),
-                self.device_id,
-                1,
-            )
-        })?;
-        self.mapped[chunk_idx] = Some(src_chunk);
-        self.writable[chunk_idx] = false;
-        Ok(true)
+        self.map_shared_chunk_ro(chunk_idx, src_chunk)
     }
 
     /// Return true iff every VMM chunk overlapping `[byte_offset, byte_offset + len)` is mapped.

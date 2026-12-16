@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
+use super::prefix_pool::PrefixCheckpoint;
 use super::runtime::Qwen4PeerRuntime;
+use super::slot::Qwen4LoopFingerprint;
 use super::spec_trait::{Qwen4Drafter, SpecMethod};
 use super::{Qwen4SamplingParams, Qwen4SlotStateGpu};
 
@@ -1390,14 +1392,14 @@ impl Qwen4PeerRuntime {
     /// Pick and exclusively lock the best Qwen4 KV/GDN slot for an incoming turn.
     /// Interactive-first slot reservation ensures background bursts cannot monopolize all slots
     /// ahead of an incoming interactive chat turn.
-    pub(super) fn pick_and_lock_slot(
-        &self,
+    pub(super) fn pick_and_lock_slot<'a>(
+        &'a self,
         prompt_ids: &[u32],
         target_passes: usize,
         forced_slot: Option<usize>,
         is_background: bool,
         session_id: Option<&str>,
-    ) -> (usize, parking_lot::MutexGuard<'_, Qwen4SlotStateGpu>) {
+    ) -> (usize, parking_lot::MutexGuard<'a, Qwen4SlotStateGpu>) {
         if let Some(f) = forced_slot {
             let idx = f.min(self.slots.len() - 1);
             return (idx, self.slots[idx].lock());
@@ -1427,43 +1429,63 @@ impl Qwen4PeerRuntime {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        // True multi-turn conversation affinity with cost-aware eviction and prefix-cache preservation:
-        // 1) Exact `conv_snap` continuation (longest match) -> ~99% cache hit.
+        // True multi-turn conversation affinity with cost-aware eviction and lock-free pooled seeding:
+        // 0) Query `PrefixCheckpointPool` lock-free for the longest exact-token matching checkpoint
+        //    (msg-0 `prefix_snap` OR 40K multi-turn `conv_snap`) — completely independent of whether
+        //    the original slot is currently locked/generating!
+        // 1) Exact `conv_snap` / `pooled_seed_snap` continuation (longest match) -> ~99% cache hit.
         // 2) Same-conversation fallback when a chat's history was edited/compacted (matches
         //    `prefix_snap` AND shares >=64 tokens beyond `prefix_snap` with `conv_snap`) ->
         //    reuses the chat's own slot so it hits `prefix_snap` without leaking slots.
-        // 2.5) Same `session_id` idle slot (e.g., after aggressive compaction/rewrite where
-        //    history diverged before +64 tokens) -> reuses its own slot instead of leaking a
-        //    stale zombie slot and evicting another active conversation.
-        // 3) Empty slot (never evicting unrelated active chats), seeded from any warm sibling's
-        //    matching `prefix_snap` via ~0.2 ms D2D memcpy so new chats skip cold system-prompt prefill.
-        // 4) Background victim (lowest eviction score), D2D-seeded from `best_prefix_seed` if needed.
-        // 5) Lowest-cost idle victim (tiny/stale slots first, then lowest `tokens / (age + 30)`),
-        //    D2D-seeded from `best_prefix_seed` if another idle slot holds the matching system prompt.
-        //    This protects hot 100K-150K conversations from blind round-robin clobbering.
-        // 6) Only if ALL slots are currently locked/busy: round-robin blocking fallback.
+        // 2.5) Same `session_id` idle slot -> reuses its own slot, upgraded from pool/sibling if longer.
+        // 3) Empty slot (never evicting unrelated active chats), seeded from `PrefixCheckpointPool`
+        //    or an idle sibling's `conv_snap`/`prefix_snap` via zero-copy 2 MiB VMM CoW sharing!
+        // 4) Background victim (lowest eviction score), seeded from pool/sibling if strictly longer.
+        // 5) Lowest-cost idle victim, seeded from pool/sibling if strictly longer.
+        // 6) Only if ALL slots are currently locked/busy: round-robin blocking fallback, STILL
+        //    seeded from `PrefixCheckpointPool` once unlocked if `pool_seed` beats the slot's local hit.
         const SAME_CONV_MIN_EXTRA_TOKENS: usize = 64;
-        let mut seed_pair: Option<(
-            usize,
-            parking_lot::MutexGuard<'_, Qwen4SlotStateGpu>,
-            parking_lot::MutexGuard<'_, Qwen4SlotStateGpu>,
-        )> = None;
+        let target_loop_fp = self.active_loop_fp_for_passes(target_passes);
+        let pool_seed = if !prompt_ids.is_empty() {
+            self.prefix_pool
+                .lookup_longest(prompt_ids, target_loop_fp, self.kv_quant)
+        } else {
+            None
+        };
+        let pool_seed_pos = pool_seed.as_ref().map(|c| c.pos).unwrap_or(0);
+
+        enum PendingSeed<'a> {
+            Pool {
+                idx: usize,
+                dst: parking_lot::MutexGuard<'a, Qwen4SlotStateGpu>,
+                cp: Arc<PrefixCheckpoint>,
+            },
+            Sibling {
+                idx: usize,
+                dst: parking_lot::MutexGuard<'a, Qwen4SlotStateGpu>,
+                src: parking_lot::MutexGuard<'a, Qwen4SlotStateGpu>,
+                use_conv: bool,
+            },
+        }
+
+        let mut pending_seed: Option<PendingSeed<'a>> = None;
         let fallback_idx = {
             let _pick_guard = self.slot_pick_mu.lock();
             let mut best_conv_match: Option<(usize, usize)> = None;
-            let mut best_same_conv_fallback: Option<(usize, usize)> = None;
+            let mut best_same_conv_fallback: Option<(usize, usize, usize)> = None;
             let mut best_session_match: Option<(usize, usize, usize)> = None;
-            let mut best_prefix_seed: Option<(usize, usize)> = None;
+            // Best idle sibling seed across BOTH `conv_snap` and `prefix_snap`: (slot_idx, hit_pos, use_conv)
+            let mut best_sibling_seed: Option<(usize, usize, bool)> = None;
             let mut prefix_seed_count: usize = 0;
             let mut first_empty: Option<usize> = None;
-            // Candidate list for cost-aware victim selection: (idx, is_bg, conv_tokens, age_secs, prefix_hit_pos)
+            // Candidate list for cost-aware victim selection: (idx, is_bg, conv_tokens, age_secs, local_hit_pos)
             let mut idle_candidates: Vec<(usize, bool, usize, u64, usize)> =
                 Vec::with_capacity(pool);
 
             for i in 0..pool {
                 let eligible = i >= bg_slot_start;
                 if let Some(g) = self.slots[i].try_lock() {
-                    if g.prefix_tokens.is_empty() {
+                    if g.prefix_tokens.is_empty() && g.pooled_seed_snap.is_none() {
                         if eligible && first_empty.is_none() {
                             first_empty = Some(i);
                         }
@@ -1476,7 +1498,9 @@ impl Qwen4PeerRuntime {
                             .filter(|ps| {
                                 ps.pos > 0
                                     && ps.passes == target_passes
+                                    && ps.loop_fp == target_loop_fp
                                     && prompt_ids.len() > ps.pos
+                                    && ps.tokens.len() == ps.pos
                                     && prompt_ids[..ps.pos] == ps.tokens[..]
                             })
                             .map(|ps| ps.pos)
@@ -1484,11 +1508,53 @@ impl Qwen4PeerRuntime {
                     } else {
                         0
                     };
-                    if prefix_hit_pos > 0 {
+                    let conv_hit_pos = if pass_compatible {
+                        g.conv_snap
+                            .as_ref()
+                            .filter(|cs| {
+                                cs.pos > 0
+                                    && cs.passes == target_passes
+                                    && cs.loop_fp == target_loop_fp
+                                    && prompt_ids.len() > cs.pos
+                                    && cs.tokens.len() == cs.pos
+                                    && prompt_ids[..cs.pos] == cs.tokens[..]
+                            })
+                            .map(|cs| cs.pos)
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let (pooled_sys_hit_pos, pooled_conv_hit_pos) = if pass_compatible {
+                        g.pooled_seed_snap
+                            .as_ref()
+                            .filter(|cp| {
+                                cp.matches_strict_prefix(prompt_ids, target_loop_fp, g.kv_quant)
+                            })
+                            .map(|cp| if cp.is_conv { (0, cp.pos) } else { (cp.pos, 0) })
+                            .unwrap_or((0, 0))
+                    } else {
+                        (0, 0)
+                    };
+                    let eff_prefix_hit_pos = prefix_hit_pos.max(pooled_sys_hit_pos);
+                    let eff_conv_hit_pos = conv_hit_pos.max(pooled_conv_hit_pos);
+                    let slot_local_hit = eff_prefix_hit_pos.max(eff_conv_hit_pos);
+
+                    if eff_prefix_hit_pos > 0 {
                         prefix_seed_count += 1;
-                        if best_prefix_seed.map(|(_, p)| prefix_hit_pos > p).unwrap_or(true) {
-                            best_prefix_seed = Some((i, prefix_hit_pos));
-                        }
+                    }
+                    // Extend idle sibling seeding to consider BOTH `conv_snap` and `prefix_snap`
+                    // whenever `conv_snap` gives a strictly longer exact prefix match!
+                    let (sib_hit, sib_use_conv) = if conv_hit_pos > prefix_hit_pos {
+                        (conv_hit_pos, true)
+                    } else {
+                        (prefix_hit_pos, false)
+                    };
+                    if sib_hit > 0
+                        && best_sibling_seed
+                            .map(|(_, p, _)| sib_hit > p)
+                            .unwrap_or(true)
+                    {
+                        best_sibling_seed = Some((i, sib_hit, sib_use_conv));
                     }
                     if !eligible {
                         continue;
@@ -1498,19 +1564,20 @@ impl Qwen4PeerRuntime {
                         .as_ref()
                         .map(|cs| cs.pos)
                         .unwrap_or(0)
+                        .max(g.pooled_seed_snap.as_ref().map(|cp| cp.pos).unwrap_or(0))
                         .max(g.pos);
                     let age_secs = if g.last_used_unix > 0 {
                         now_unix.saturating_sub(g.last_used_unix)
                     } else {
                         3600
                     };
-                    idle_candidates.push((i, g.is_background, conv_tokens, age_secs, prefix_hit_pos));
+                    idle_candidates.push((i, g.is_background, conv_tokens, age_secs, slot_local_hit));
 
                     if let Some(sid) = session_id {
                         if g.session_id.as_deref() == Some(sid) {
-                            let cand = (i, prefix_hit_pos, conv_tokens);
+                            let cand = (i, slot_local_hit, conv_tokens);
                             if best_session_match
-                                .map(|(_, hp, ct)| (prefix_hit_pos, conv_tokens) > (hp, ct))
+                                .map(|(_, hp, ct)| (slot_local_hit, conv_tokens) > (hp, ct))
                                 .unwrap_or(true)
                             {
                                 best_session_match = Some(cand);
@@ -1520,147 +1587,249 @@ impl Qwen4PeerRuntime {
                     if !pass_compatible {
                         continue;
                     }
-                    if let Some(ref cs) = g.conv_snap {
-                        if cs.pos > 0 && cs.passes == target_passes {
-                            if prompt_ids.len() > cs.pos && prompt_ids[..cs.pos] == cs.tokens[..] {
-                                if best_conv_match.map(|(_, c)| cs.pos > c).unwrap_or(true) {
-                                    best_conv_match = Some((i, cs.pos));
-                                }
-                            } else if prefix_hit_pos > 0
-                                && cs.pos >= prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS
-                                && prompt_ids.len() >= prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS
-                                && prompt_ids[prefix_hit_pos..prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS]
-                                    == cs.tokens[prefix_hit_pos..prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS]
+                    if eff_conv_hit_pos > 0 {
+                        if best_conv_match
+                            .map(|(_, c)| eff_conv_hit_pos > c)
+                            .unwrap_or(true)
+                        {
+                            best_conv_match = Some((i, eff_conv_hit_pos));
+                        }
+                    } else if let Some(ref cs) = g.conv_snap {
+                        if cs.pos > 0
+                            && cs.passes == target_passes
+                            && cs.loop_fp == target_loop_fp
+                            && eff_prefix_hit_pos > 0
+                            && cs.pos >= eff_prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS
+                            && prompt_ids.len() >= eff_prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS
+                            && prompt_ids
+                                [eff_prefix_hit_pos..eff_prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS]
+                                == cs.tokens[eff_prefix_hit_pos
+                                    ..eff_prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS]
+                        {
+                            let common = eff_prefix_hit_pos
+                                + SAME_CONV_MIN_EXTRA_TOKENS
+                                + prompt_ids[eff_prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS..]
+                                    .iter()
+                                    .zip(&cs.tokens[eff_prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS..])
+                                    .take_while(|(a, b)| a == b)
+                                    .count();
+                            if best_same_conv_fallback
+                                .map(|(_, c, _)| common > c)
+                                .unwrap_or(true)
                             {
-                                let common = prefix_hit_pos
-                                    + SAME_CONV_MIN_EXTRA_TOKENS
-                                    + prompt_ids[prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS..]
-                                        .iter()
-                                        .zip(&cs.tokens[prefix_hit_pos + SAME_CONV_MIN_EXTRA_TOKENS..])
-                                        .take_while(|(a, b)| a == b)
-                                        .count();
-                                if best_same_conv_fallback
-                                    .map(|(_, c)| common > c)
-                                    .unwrap_or(true)
-                                {
-                                    best_same_conv_fallback = Some((i, common));
-                                }
+                                best_same_conv_fallback = Some((i, common, slot_local_hit));
                             }
                         }
                     }
                 }
             }
-            if let Some((idx, _)) = best_conv_match {
-                if let Some(g) = self.slots[idx].try_lock() {
-                    return (idx, g);
-                }
-            }
-            if let Some((idx, _)) = best_same_conv_fallback {
-                if let Some(g) = self.slots[idx].try_lock() {
-                    return (idx, g);
-                }
-            }
-            if let Some((idx, hit_pos, _)) = best_session_match {
-                if let Some(dst) = self.slots[idx].try_lock() {
-                    if let Some((seed_idx, _seed_pos)) =
-                        best_prefix_seed.filter(|&(si, sp)| si != idx && sp > hit_pos)
-                    {
-                        if let Some(src) = self.slots[seed_idx].try_lock() {
-                            seed_pair = Some((idx, dst, src));
+
+            let resolve_with_seed = |idx: usize,
+                                     dst: parking_lot::MutexGuard<'a, Qwen4SlotStateGpu>,
+                                     dst_local_hit: usize,
+                                     pending: &mut Option<PendingSeed<'a>>|
+             -> Option<(usize, parking_lot::MutexGuard<'a, Qwen4SlotStateGpu>)> {
+                match choose_external_seed(idx, dst_local_hit, pool_seed_pos, best_sibling_seed) {
+                    ExternalSeedChoice::Pool => {
+                        *pending = Some(PendingSeed::Pool {
+                            idx,
+                            dst,
+                            cp: Arc::clone(pool_seed.as_ref().unwrap()),
+                        });
+                        None
+                    }
+                    ExternalSeedChoice::Sibling { slot_idx, use_conv } => {
+                        if let Some(src) = self.slots[slot_idx].try_lock() {
+                            *pending = Some(PendingSeed::Sibling {
+                                idx,
+                                dst,
+                                src,
+                                use_conv,
+                            });
+                            None
+                        } else if pool_seed_pos > dst_local_hit {
+                            *pending = Some(PendingSeed::Pool {
+                                idx,
+                                dst,
+                                cp: Arc::clone(pool_seed.as_ref().unwrap()),
+                            });
+                            None
                         } else {
-                            return (idx, dst);
+                            Some((idx, dst))
                         }
-                    } else {
-                        return (idx, dst);
+                    }
+                    ExternalSeedChoice::None => Some((idx, dst)),
+                }
+            };
+
+            if let Some((idx, hit_pos)) = best_conv_match {
+                if let Some(dst) = self.slots[idx].try_lock() {
+                    if let Some(ready) = resolve_with_seed(idx, dst, hit_pos, &mut pending_seed) {
+                        return ready;
                     }
                 }
             }
-            if seed_pair.is_some() {
-                0
-            } else {
+            if pending_seed.is_none() {
+                if let Some((idx, _, hit_pos)) = best_same_conv_fallback {
+                    if let Some(dst) = self.slots[idx].try_lock() {
+                        if let Some(ready) =
+                            resolve_with_seed(idx, dst, hit_pos, &mut pending_seed)
+                        {
+                            return ready;
+                        }
+                    }
+                }
+            }
+            if pending_seed.is_none() {
+                if let Some((idx, hit_pos, _)) = best_session_match {
+                    if let Some(dst) = self.slots[idx].try_lock() {
+                        if let Some(ready) =
+                            resolve_with_seed(idx, dst, hit_pos, &mut pending_seed)
+                        {
+                            return ready;
+                        }
+                    }
+                }
+            }
+            if pending_seed.is_none() {
                 if let Some(idx) = first_empty {
                     if let Some(dst) = self.slots[idx].try_lock() {
-                        if let Some((seed_idx, _)) = best_prefix_seed.filter(|&(si, _)| si != idx) {
-                            if let Some(src) = self.slots[seed_idx].try_lock() {
-                                seed_pair = Some((idx, dst, src));
-                            } else {
-                                return (idx, dst);
-                            }
-                        } else {
-                            return (idx, dst);
+                        if let Some(ready) = resolve_with_seed(idx, dst, 0, &mut pending_seed) {
+                            return ready;
                         }
                     }
                 }
-                if seed_pair.is_some() {
-                    0
-                } else {
-                    // Pick best background victim first (if any), else best interactive idle victim,
-                    // using cost-aware LRU/size scoring instead of blind round-robin.
-                    let pick_best = |bg_only: bool| -> Option<(usize, usize)> {
-                        idle_candidates
-                            .iter()
-                            .filter(|c| !bg_only || c.1)
-                            .min_by_key(|&&(idx, _, conv_tokens, age_secs, prefix_hit_pos)| {
-                                let has_seed_elsewhere = best_prefix_seed
-                                    .map(|(si, sp)| {
-                                        sp > prefix_hit_pos
-                                            || (si != idx && sp > 0)
-                                            || (prefix_seed_count > 1 && prefix_hit_pos > 0)
-                                    })
-                                    .unwrap_or(false);
-                                Self::eviction_victim_score(
-                                    conv_tokens,
-                                    age_secs,
-                                    prefix_hit_pos,
-                                    has_seed_elsewhere,
-                                )
-                            })
-                            .map(|&(idx, _, _, _, prefix_hit_pos)| (idx, prefix_hit_pos))
-                    };
-                    if let Some((idx, hit_pos)) = pick_best(true).or_else(|| pick_best(false)) {
-                        if let Some(dst) = self.slots[idx].try_lock() {
-                            if let Some((seed_idx, _seed_pos)) =
-                                best_prefix_seed.filter(|&(si, sp)| si != idx && sp > hit_pos)
-                            {
-                                if let Some(src) = self.slots[seed_idx].try_lock() {
-                                    seed_pair = Some((idx, dst, src));
-                                } else {
-                                    return (idx, dst);
-                                }
-                            } else {
-                                return (idx, dst);
-                            }
+            }
+            if pending_seed.is_none() {
+                // Pick best background victim first (if any), else best interactive idle victim,
+                // using cost-aware LRU/size scoring instead of blind round-robin.
+                let pick_best = |bg_only: bool| -> Option<(usize, usize)> {
+                    idle_candidates
+                        .iter()
+                        .filter(|c| !bg_only || c.1)
+                        .min_by_key(|&&(idx, _, conv_tokens, age_secs, local_hit_pos)| {
+                            let has_seed_elsewhere =
+                                (pool_seed_pos >= local_hit_pos && pool_seed_pos > 0)
+                                    || best_sibling_seed
+                                        .map(|(si, sp, _)| {
+                                            sp > local_hit_pos
+                                                || (si != idx && sp > 0)
+                                                || (prefix_seed_count > 1 && local_hit_pos > 0)
+                                        })
+                                        .unwrap_or(false);
+                            Self::eviction_victim_score(
+                                conv_tokens,
+                                age_secs,
+                                local_hit_pos,
+                                has_seed_elsewhere,
+                            )
+                        })
+                        .map(|&(idx, _, _, _, local_hit_pos)| (idx, local_hit_pos))
+                };
+                if let Some((idx, hit_pos)) = pick_best(true).or_else(|| pick_best(false)) {
+                    if let Some(dst) = self.slots[idx].try_lock() {
+                        if let Some(ready) =
+                            resolve_with_seed(idx, dst, hit_pos, &mut pending_seed)
+                        {
+                            return ready;
                         }
-                    }
-                    if seed_pair.is_some() {
-                        0
-                    } else {
-                        let start = bg_slot_start
-                            + (self
-                                .next_slot_rr
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                                % search_len);
-                        for step in 0..search_len {
-                            let idx = bg_slot_start + ((start - bg_slot_start + step) % search_len);
-                            if let Some(g) = self.slots[idx].try_lock() {
-                                return (idx, g);
-                            }
-                        }
-                        start
                     }
                 }
+            }
+            if pending_seed.is_some() {
+                0
+            } else {
+                let start = bg_slot_start
+                    + (self
+                        .next_slot_rr
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        % search_len);
+                for step in 0..search_len {
+                    let idx = bg_slot_start + ((start - bg_slot_start + step) % search_len);
+                    if let Some(dst) = self.slots[idx].try_lock() {
+                        let local_hit = slot_exact_local_hit(&dst, prompt_ids, target_loop_fp);
+                        if let Some(ready) =
+                            resolve_with_seed(idx, dst, local_hit, &mut pending_seed)
+                        {
+                            return ready;
+                        }
+                        break;
+                    }
+                }
+                start
             }
         };
-        if let Some((idx, mut dst, mut src)) = seed_pair {
-            let exec = self.exec.lock();
-            if let Err(e) = dst.clone_prefix_snap_from(&mut src, &exec.stream) {
-                tracing::warn!(slot = idx, "failed to seed prefix_snap from sibling slot: {e:#}");
+        match pending_seed {
+            Some(PendingSeed::Pool {
+                idx,
+                mut dst,
+                cp,
+            }) => {
+                let exec = self.exec.lock();
+                match dst.seed_from_prefix_checkpoint(&cp, &exec.stream) {
+                    Ok(true) => {
+                        self.prefix_pool.record_hit(cp.pos);
+                    }
+                    Ok(false) => {
+                        tracing::debug!(
+                            slot = idx,
+                            pos = cp.pos,
+                            "skipped incompatible PrefixCheckpointPool seed"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            slot = idx,
+                            pos = cp.pos,
+                            "failed to seed slot from PrefixCheckpointPool: {e:#}"
+                        );
+                    }
+                }
+                drop(exec);
+                return (idx, dst);
             }
-            drop(exec);
-            drop(src);
-            return (idx, dst);
+            Some(PendingSeed::Sibling {
+                idx,
+                mut dst,
+                mut src,
+                use_conv,
+            }) => {
+                let exec = self.exec.lock();
+                if let Err(e) = dst.clone_snap_from(&mut src, use_conv, &exec.stream) {
+                    tracing::warn!(
+                        slot = idx,
+                        use_conv,
+                        "failed to seed snap from sibling slot: {e:#}"
+                    );
+                }
+                drop(exec);
+                drop(src);
+                return (idx, dst);
+            }
+            None => {}
         }
-        (fallback_idx, self.slots[fallback_idx].lock())
+        let mut dst = self.slots[fallback_idx].lock();
+        if let Some(cp) = pool_seed {
+            let local_hit = slot_exact_local_hit(&dst, prompt_ids, target_loop_fp);
+            if cp.pos > local_hit {
+                let exec = self.exec.lock();
+                match dst.seed_from_prefix_checkpoint(&cp, &exec.stream) {
+                    Ok(true) => {
+                        self.prefix_pool.record_hit(cp.pos);
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            slot = fallback_idx,
+                            pos = cp.pos,
+                            "failed to seed fallback slot from PrefixCheckpointPool: {e:#}"
+                        );
+                    }
+                }
+                drop(exec);
+            }
+        }
+        (fallback_idx, dst)
     }
 
     /// Wave D low-VRAM safeguard + proactive stateless idle KV hygiene:
@@ -1691,6 +1860,9 @@ impl Qwen4PeerRuntime {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
+            let plenty_vram = super::graphs::has_free_vram_bytes(
+                super::prefix_pool::prefix_pool_min_free_bytes(),
+            );
             let mut stale_idxs: Vec<usize> = Vec::new();
             for i in 0..pool.min(self.slots.len()) {
                 if let Some(g) = self.slots[i].try_lock() {
@@ -1703,7 +1875,21 @@ impl Qwen4PeerRuntime {
                             stateless_ttl,
                         )
                     {
-                        stale_idxs.push(i);
+                        // When plenty of VRAM is free, don't wipe the sole surviving copy of a
+                        // warm system-prompt `prefix_snap` if it isn't safely held in `prefix_pool`.
+                        let unpooled_sys_snap = plenty_vram
+                            && g.prefix_snap.as_ref().is_some_and(|ps| {
+                                ps.pos > 0
+                                    && ps.tokens.len() == ps.pos
+                                    && !self.prefix_pool.contains_exact_and_touch(
+                                        &ps.tokens,
+                                        ps.loop_fp,
+                                        g.kv_quant,
+                                    )
+                            });
+                        if !unpooled_sys_snap {
+                            stale_idxs.push(i);
+                        }
                     }
                 }
             }
@@ -1816,7 +2002,107 @@ impl Qwen4PeerRuntime {
                 "Wave D VMM reclaimed idle slot KV pages under GPU VRAM pressure"
             );
         }
+        // If VRAM is still below `target_free` after reclaiming idle slots, shed LRU checkpoints
+        // from `PrefixCheckpointPool` so pooled snapshots never cause an OOM under extreme load.
+        if self.prefix_pool.is_enabled()
+            && super::graphs::cuda_free_vram_bytes().is_some_and(|f| f < target_free)
+        {
+            let mut pool_evicted = 0usize;
+            while let Some(evicted) = self.prefix_pool.evict_lru() {
+                drop(evicted);
+                pool_evicted += 1;
+                if super::graphs::cuda_free_vram_bytes().is_some_and(|f| f >= target_free) {
+                    break;
+                }
+            }
+            if pool_evicted > 0 {
+                tracing::info!(
+                    pool_evicted,
+                    pool_remaining = self.prefix_pool.len(),
+                    free_after_mib =
+                        super::graphs::cuda_free_vram_bytes().unwrap_or(0) / (1024 * 1024),
+                    "evicted PrefixCheckpointPool LRU entries under GPU VRAM pressure"
+                );
+            }
+        }
     }
+}
+
+/// External seed choice returned by `choose_external_seed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExternalSeedChoice {
+    None,
+    Pool,
+    Sibling { slot_idx: usize, use_conv: bool },
+}
+
+/// Decide whether destination slot `dst_idx` (already holding `dst_local_hit` exact prefix tokens)
+/// should be seeded from `PrefixCheckpointPool` (`pool_seed_pos`) or an idle sibling slot
+/// (`best_sibling_seed = Some((slot_idx, hit_pos, use_conv))`).
+///
+/// Prefers `Pool` whenever `pool_seed_pos >= sibling_pos` (lock-free, zero contention against
+/// busy or idle slots, and zero extra per-slot recurrent VRAM).
+#[inline]
+pub(super) fn choose_external_seed(
+    dst_idx: usize,
+    dst_local_hit: usize,
+    pool_seed_pos: usize,
+    best_sibling_seed: Option<(usize, usize, bool)>,
+) -> ExternalSeedChoice {
+    let sib = best_sibling_seed.filter(|&(si, sp, _)| si != dst_idx && sp > dst_local_hit);
+    let sib_pos = sib.map(|(_, sp, _)| sp).unwrap_or(0);
+    let pool_ok = pool_seed_pos > dst_local_hit;
+    if pool_ok && pool_seed_pos >= sib_pos {
+        ExternalSeedChoice::Pool
+    } else if let Some((slot_idx, _, use_conv)) = sib {
+        ExternalSeedChoice::Sibling { slot_idx, use_conv }
+    } else {
+        ExternalSeedChoice::None
+    }
+}
+
+/// Longest exact-token local snapshot match currently resident on `slot`.
+fn slot_exact_local_hit(
+    slot: &Qwen4SlotStateGpu,
+    prompt_ids: &[u32],
+    target_loop_fp: Qwen4LoopFingerprint,
+) -> usize {
+    if prompt_ids.is_empty() {
+        return 0;
+    }
+    let prefix_hit = slot
+        .prefix_snap
+        .as_ref()
+        .filter(|ps| {
+            ps.pos > 0
+                && ps.passes == target_loop_fp.passes
+                && ps.loop_fp == target_loop_fp
+                && prompt_ids.len() > ps.pos
+                && ps.tokens.len() == ps.pos
+                && prompt_ids[..ps.pos] == ps.tokens[..]
+        })
+        .map(|ps| ps.pos)
+        .unwrap_or(0);
+    let conv_hit = slot
+        .conv_snap
+        .as_ref()
+        .filter(|cs| {
+            cs.pos > 0
+                && cs.passes == target_loop_fp.passes
+                && cs.loop_fp == target_loop_fp
+                && prompt_ids.len() > cs.pos
+                && cs.tokens.len() == cs.pos
+                && prompt_ids[..cs.pos] == cs.tokens[..]
+        })
+        .map(|cs| cs.pos)
+        .unwrap_or(0);
+    let pooled_hit = slot
+        .pooled_seed_snap
+        .as_ref()
+        .filter(|cp| cp.matches_strict_prefix(prompt_ids, target_loop_fp, slot.kv_quant))
+        .map(|cp| cp.pos)
+        .unwrap_or(0);
+    prefix_hit.max(conv_hit).max(pooled_hit)
 }
 
 /// Eviction sort key for Wave D VMM low-VRAM reclaim:
@@ -3409,5 +3695,54 @@ mod bm_queue_tests {
         let b = select_decode_batch_with_isolation(&mut q, |_, _| false, 64, 16, 3, true);
         assert_eq!(b.len(), 17, "B=17 > df2_max_batch must keep zero-draft lane in the same batch");
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn external_seed_policy_prefers_pool_when_busy_and_supports_sibling_conv_snap() {
+        // 1) Busy-slot case: no idle sibling (slot 0 is locked), pool holds 40K conv_snap -> Pool!
+        assert_eq!(
+            choose_external_seed(1, 0, 40_000, None),
+            ExternalSeedChoice::Pool
+        );
+
+        // 2) Equal length between pool and idle sibling -> Pool preferred (lock-free, 0 extra recurrent VRAM).
+        assert_eq!(
+            choose_external_seed(2, 0, 40_000, Some((0, 40_000, true))),
+            ExternalSeedChoice::Pool
+        );
+
+        // 3) Pool disabled (0) or shorter (12K sys), idle sibling holds 40K conv_snap -> Sibling conv_snap!
+        assert_eq!(
+            choose_external_seed(3, 0, 12_000, Some((0, 40_000, true))),
+            ExternalSeedChoice::Sibling {
+                slot_idx: 0,
+                use_conv: true
+            }
+        );
+        assert_eq!(
+            choose_external_seed(3, 0, 0, Some((0, 40_000, true))),
+            ExternalSeedChoice::Sibling {
+                slot_idx: 0,
+                use_conv: true
+            }
+        );
+
+        // 4) Destination slot already owns >= external match (40K local) -> None (zero copy!).
+        assert_eq!(
+            choose_external_seed(1, 40_000, 40_000, Some((0, 40_000, true))),
+            ExternalSeedChoice::None
+        );
+
+        // 5) Destination slot has 12K sys locally, pool has 40K parent conv_snap -> upgrades from Pool!
+        assert_eq!(
+            choose_external_seed(1, 12_000, 40_000, Some((1, 12_000, false))),
+            ExternalSeedChoice::Pool
+        );
+
+        // 6) Sibling cannot seed itself (`si == dst_idx`), falls back to None when pool is empty.
+        assert_eq!(
+            choose_external_seed(0, 0, 0, Some((0, 12_000, false))),
+            ExternalSeedChoice::None
+        );
     }
 }

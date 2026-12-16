@@ -10,8 +10,9 @@ use parking_lot::Mutex;
 use crate::dual_motor::DualMotorCoordinator;
 use crate::qwen4_weights::Qwen4Weights;
 
+use super::prefix_pool::{PrefixCheckpoint, PrefixCheckpointPool};
 use super::scheduler::Qwen4BatchQueue;
-use super::slot::KvQuant;
+use super::slot::{KvQuant, Qwen4LoopFingerprint, ACTIVE_QWEN4_LOOP_FP};
 use super::spec_trait::SpecMethod;
 use super::vision::Qwen4VisionConfig;
 use super::{Qwen4Executor, Qwen4SlotStateGpu};
@@ -158,6 +159,13 @@ pub struct Qwen4PeerRuntime {
     pub(super) vision_cache: Mutex<VisionEmbeddingCache>,
     /// Lazily initialized first-byte-bucketed vocab index for grammar-constrained generation (MOD-301 Wave C).
     pub(super) grammar_vocab: std::sync::OnceLock<Arc<super::VocabGrammarIndex>>,
+    /// Immutable lock-free-readable global prefix checkpoint pool (msg-0 `prefix_snap` + multi-turn
+    /// `conv_snap`) with zero-copy 2 MiB VMM CoW chunk sharing.
+    pub(super) prefix_pool: PrefixCheckpointPool,
+    /// Uniform KV storage format across this runtime's slot pool (`Fp8` or `Nvfp4`), cached lock-free.
+    pub(super) kv_quant: KvQuant,
+    /// Initial loop-configuration fingerprint cached lock-free for `PrefixCheckpointPool` lookups.
+    pub(super) init_loop_fp: Qwen4LoopFingerprint,
 }
 
 impl Qwen4PeerRuntime {
@@ -346,7 +354,14 @@ impl Qwen4PeerRuntime {
         let mut exec = Qwen4Executor::new_with_max_passes(weights, max_passes)?;
         exec.set_kv_quant(kv_quant)?;
         let init_passes = exec.loop_cfg.passes.clamp(1, max_passes);
+        let init_loop_fp = exec.loop_fingerprint();
         let init_spec_method = exec.spec_method.to_u8();
+        let prefix_pool = PrefixCheckpointPool::from_env();
+        tracing::info!(
+            prefix_pool_max = prefix_pool.max_entries(),
+            prefix_pool_enabled = prefix_pool.is_enabled(),
+            "Qwen4 PrefixCheckpointPool initialized"
+        );
         let df2_max_batch = exec.df2_max_batch;
         let vision_cfg = exec.weights.vision.as_ref().map(|t| t.cfg);
         let n_embd = exec.weights.geometry.n_embd;
@@ -425,6 +440,9 @@ impl Qwen4PeerRuntime {
             image_token_id,
             vision_cache: Mutex::new(VisionEmbeddingCache::default()),
             grammar_vocab: std::sync::OnceLock::new(),
+            prefix_pool,
+            kv_quant,
+            init_loop_fp,
         });
         rt.start_batch_driver_if_enabled();
         Ok(rt)
@@ -689,6 +707,72 @@ impl Qwen4PeerRuntime {
     pub fn decoding_turns_count(&self) -> usize {
         self.decoding_turns
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Lock-free `PrefixCheckpointPool` telemetry `(entries, hits, saved_tokens)` for `/v1/status`.
+    pub fn prefix_pool_stats(&self) -> (usize, u64, u64) {
+        self.prefix_pool.stats_snapshot()
+    }
+
+    /// Resolve the active `Qwen4LoopFingerprint` for `passes` without locking `self.exec`.
+    #[inline]
+    pub(super) fn active_loop_fp_for_passes(&self, passes: usize) -> Qwen4LoopFingerprint {
+        let mut fp = ACTIVE_QWEN4_LOOP_FP.lock().unwrap_or(self.init_loop_fp);
+        fp.passes = passes;
+        fp
+    }
+
+    /// Capture and publish `slot`'s current 4-aligned prefix (`prefix_snap` or `conv_snap`) into
+    /// `self.prefix_pool` so concurrent requests can seed zero-copy even while `slot` is busy.
+    ///
+    /// Deduplicates by exact `(tokens, loop_fp, kv_quant)` BEFORE allocating any GPU buffers,
+    /// enforces the 4 GiB free-VRAM reserve guard, and never fails the caller's active turn.
+    pub(super) fn publish_slot_prefix_checkpoint(
+        &self,
+        slot: &mut Qwen4SlotStateGpu,
+        tokens: &[u32],
+        active_passes: usize,
+        is_conv: bool,
+        stream: &barbatos_cuda_sys::CudaStream,
+    ) {
+        if !self.prefix_pool.is_enabled() || tokens.is_empty() || (tokens.len() & 3) != 0 {
+            return;
+        }
+        let mut fp = slot.last_loop_fp;
+        fp.passes = active_passes;
+        if self
+            .prefix_pool
+            .contains_exact_and_touch(tokens, fp, slot.kv_quant)
+        {
+            return;
+        }
+        match PrefixCheckpoint::capture_from_slot(slot, tokens, fp, is_conv, stream) {
+            Ok(Some(cp)) => {
+                let pos = cp.pos;
+                let shared_chunks = cp.payload.shared_vmm_chunks_total;
+                let priv_mib = cp.payload.private_vram_bytes / (1024 * 1024);
+                if self.prefix_pool.insert(cp) {
+                    tracing::debug!(
+                        slot_uid = slot.slot_uid,
+                        pos,
+                        is_conv,
+                        shared_chunks,
+                        priv_mib,
+                        pool_entries = self.prefix_pool.len(),
+                        "published checkpoint to PrefixCheckpointPool"
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(
+                    slot_uid = slot.slot_uid,
+                    pos = tokens.len(),
+                    is_conv,
+                    "failed to publish checkpoint to PrefixCheckpointPool: {e:#}"
+                );
+            }
+        }
     }
 
     /// Lock-free aggregate token & throughput counters:
