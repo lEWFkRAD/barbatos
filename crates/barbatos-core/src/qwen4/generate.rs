@@ -2858,6 +2858,31 @@ impl Qwen4PeerRuntime {
         exec.forward_tokens_topk(&mut slot, tokens, k, capture_hidden)
     }
 
+    /// Diagnostic probe for decision-head experiments: run one forward pass over
+    /// `tokens` on a fresh temporary slot (warm chat lanes are never touched, no
+    /// KV is kept) and return the top-k next-token distribution plus the final
+    /// pre-lm_head hidden state at the last token. Exposed by `POST /v1/hidden`.
+    pub fn probe_hidden_tokens(&self, tokens: &[u32], k: usize) -> Result<TopKLogitSummary> {
+        if tokens.is_empty() {
+            bail!("probe_hidden_tokens: empty token list");
+        }
+        let k = k.clamp(1, 64);
+        let mut exec = self.exec.lock();
+        let alloc_passes = self
+            .default_passes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .clamp(1, self.max_passes.max(1));
+        let max_ctx = (tokens.len() + 64).max(512);
+        let mut slot = Qwen4SlotStateGpu::alloc_for_passes_kv(
+            &exec.weights,
+            max_ctx,
+            alloc_passes,
+            &exec.stream,
+            exec.kv_quant,
+        )?;
+        exec.forward_tokens_topk(&mut slot, tokens, k, true)
+    }
+
     /// Service a deadlock-free depth-1 `motor_consult` or `motor_delegate` call from Motor A!
     pub async fn handle_peer_call(
         self: &Arc<Self>,
