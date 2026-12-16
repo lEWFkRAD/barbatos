@@ -687,6 +687,7 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
     };
     let (cb_steps, cb_toks) = p.continuous_batch_stats();
     let (pb_steps, pb_prefill_toks) = p.piggyback_stats();
+    let (pool_entries, pool_hits, pool_saved_tokens) = p.prefix_pool_stats();
     let (
         tok_read,
         tok_prefill_eval,
@@ -698,7 +699,7 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
         uptime_secs,
     ) = p.live_token_telemetry();
     let slots_summary = p.aggregate_slots_summary();
-    json!({
+    let mut out = json!({
         "enabled": true,
         "peer_model": p.model_name,
         "peer_sha256": p.pack_sha256,
@@ -738,7 +739,16 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
         "qwen4_dflash2_by_batch": df2_by_batch,
         "platos_key_loaded": p.platos_key_loaded(),
         "qwen4_spec_flags": p.spec_flags_snapshot(),
-    })
+    });
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("qwen4_prefix_pool_entries".to_string(), json!(pool_entries));
+        obj.insert("qwen4_prefix_pool_hits".to_string(), json!(pool_hits));
+        obj.insert(
+            "qwen4_prefix_pool_saved_tokens".to_string(),
+            json!(pool_saved_tokens),
+        );
+    }
+    out
 }
 
 fn exposed_model_count(engine: &BarbatosEngine) -> usize {

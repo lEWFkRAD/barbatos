@@ -15,6 +15,7 @@ pub mod lookup_index;
 #[cfg(target_os = "linux")]
 mod packed_execute;
 pub(crate) mod packed_verify;
+pub mod prefix_pool;
 pub mod rejection;
 pub mod runtime;
 pub mod sampling;
@@ -44,6 +45,7 @@ pub use generate::{Qwen4TokenLogprob, Qwen4TopLogprob};
 pub use grammar::{JsonGrammarState, ResponseFormatSpec, VocabGrammarIndex};
 pub use graphs::Qwen4GraphConfigKey;
 pub use lookup_index::PromptLookupIndex;
+pub use prefix_pool::{PrefixCheckpoint, PrefixCheckpointPool};
 pub use rejection::DraftTokenDist;
 pub use sampling::Qwen4SamplingParams;
 pub use verify_fast::SpecFlagsSnapshot;

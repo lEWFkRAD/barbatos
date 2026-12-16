@@ -2,9 +2,10 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use anyhow::{bail, Result};
-use barbatos_cuda_sys::{check, ffi, CudaGraphExec, CudaStream, DeviceBuf, VmmBuf};
+use barbatos_cuda_sys::{check, ffi, CudaGraphExec, CudaStream, DeviceBuf, VmmBuf, VmmPhysicalChunk};
 
 /// Alignment of each visit inside the pooled GDN SSM slab. 256-byte alignment keeps every
 /// FP32/FP16/scale access vectorized while avoiding CUDA's 2 MiB `cudaMalloc` rounding waste.
@@ -138,6 +139,108 @@ impl KvSlotBuf {
         }
     }
 
+    /// Export all complete 2 MiB VMM physical chunks strictly inside `[0..copy_bytes)` as
+    /// read-only CoW `Arc<VmmPhysicalChunk>` handles, returning `(shared_chunks, shared_prefix_bytes)`.
+    ///
+    /// - For `Vmm`: marks every exported chunk `PROT_READ` on `self`; returns `Ok(None)` if any
+    ///   expected full chunk is unmapped (never produces a partial/corrupt checkpoint).
+    /// - For `Contiguous`: returns `Ok(Some((Vec::new(), 0)))` so the full range is stored in the
+    ///   checkpoint's `tail_slab`.
+    ///
+    /// Caller MUST synchronize `stream` before calling when `self` is VMM-backed.
+    pub fn export_vmm_chunks_ro(
+        &mut self,
+        copy_bytes: usize,
+    ) -> Result<Option<(Vec<Arc<VmmPhysicalChunk>>, usize)>> {
+        let total = copy_bytes.min(self.bytes());
+        match self {
+            Self::Vmm(v) => {
+                let chunk = v.chunk_bytes();
+                if chunk == 0 {
+                    return Ok(None);
+                }
+                let full_chunks = total / chunk;
+                let mut out = Vec::with_capacity(full_chunks);
+                for ci in 0..full_chunks {
+                    let Some(handle) = v.export_chunk_ro(ci)? else {
+                        return Ok(None);
+                    };
+                    out.push(handle);
+                }
+                Ok(Some((out, full_chunks * chunk)))
+            }
+            Self::Contiguous(_) => Ok(Some((Vec::new(), 0))),
+        }
+    }
+
+    /// Restore `[0..tail_dst_off + tail_bytes)` from an immutable pooled checkpoint slice:
+    /// maps all complete 2 MiB `shared_chunks` zero-copy RO via hardware CoW, copies any trailing
+    /// partial slice (`< 2 MiB`) from `tail_src_ptr` into a private writable chunk, and unmaps
+    /// stale VMM chunks strictly beyond the restored prefix.
+    ///
+    /// Caller MUST synchronize `stream` before calling when `self` is VMM-backed.
+    pub fn restore_from_pooled(
+        &mut self,
+        shared_chunks: &[Arc<VmmPhysicalChunk>],
+        tail_src_ptr: *const c_void,
+        tail_dst_off: usize,
+        tail_bytes: usize,
+        stream: &CudaStream,
+    ) -> Result<bool> {
+        let total = tail_dst_off.saturating_add(tail_bytes);
+        if total > self.bytes() {
+            return Ok(false);
+        }
+        match self {
+            Self::Vmm(dst_v) => {
+                let chunk = dst_v.chunk_bytes();
+                if chunk == 0 || tail_dst_off != shared_chunks.len().saturating_mul(chunk) {
+                    return Ok(false);
+                }
+                for (ci, ch) in shared_chunks.iter().enumerate() {
+                    if !dst_v.map_shared_chunk_ro(ci, Arc::clone(ch))? {
+                        return Ok(false);
+                    }
+                }
+                if tail_bytes > 0 {
+                    dst_v.ensure_writable_range(
+                        tail_dst_off,
+                        tail_dst_off + tail_bytes,
+                        false,
+                        stream,
+                    )?;
+                    check(unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            (dst_v.as_mut_ptr() as *mut u8).add(tail_dst_off) as *mut c_void,
+                            tail_src_ptr,
+                            tail_bytes,
+                            stream.raw(),
+                        )
+                    })?;
+                }
+                let used_chunks = shared_chunks.len() + tail_bytes.div_ceil(chunk);
+                dst_v.unmap_from_chunk(used_chunks);
+                Ok(true)
+            }
+            Self::Contiguous(dst_c) => {
+                if !shared_chunks.is_empty() || tail_dst_off != 0 {
+                    return Ok(false);
+                }
+                if tail_bytes > 0 {
+                    check(unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            dst_c.as_mut_ptr(),
+                            tail_src_ptr,
+                            tail_bytes,
+                            stream.raw(),
+                        )
+                    })?;
+                }
+                Ok(true)
+            }
+        }
+    }
+
     /// Copy `[0..copy_bytes)` from `src` into `self`.
     /// When both buffers are VMM-backed, all complete 2 MiB chunks strictly inside `copy_bytes`
     /// are shared ZERO-COPY via `VmmBuf::share_chunk_from` (hardware CoW), and only the
@@ -210,6 +313,7 @@ use crate::qwen4_weights::Qwen4Weights;
 
 use super::graphs::Qwen4GraphConfigKey;
 use super::lookup_index::PromptLookupIndex;
+use super::prefix_pool::PrefixCheckpoint;
 use super::sampling::QWEN4_PENALTY_WINDOW;
 use super::QWEN4_QSA_MAX_IDX_BLOCKS;
 
@@ -509,6 +613,9 @@ pub struct Qwen4SlotStateGpu {
     pub prefix_snap: Option<Qwen4RecurrentSnap>,
     /// Lazily allocated rolling full-conversation prefix snapshot (4-aligned end of last prompt)
     pub conv_snap: Option<Qwen4RecurrentSnap>,
+    /// Immutable pooled checkpoint currently seeded into this slot's QSA KV buffers (zero extra
+    /// per-slot recurrent VRAM allocation; restored directly on `try_restore_prefix_snap`).
+    pub pooled_seed_snap: Option<Arc<PrefixCheckpoint>>,
     /// Cached Blackwell CUDA Graphs for single-token decode: keyed by `(cfg_key, slot_uid, topk_k)`
     pub decode_graphs: std::collections::HashMap<(Qwen4GraphConfigKey, u64, usize), CudaGraphExec>,
     /// Cached Blackwell CUDA Graphs for single-token sampled/penalized/overlay decode: keyed by `(cfg_key, slot_uid)`
@@ -754,6 +861,7 @@ impl Qwen4SlotStateGpu {
             prefix_passes: 0,
             prefix_snap: None,
             conv_snap: None,
+            pooled_seed_snap: None,
             decode_graphs: std::collections::HashMap::new(),
             sampled_decode_graphs: std::collections::HashMap::new(),
             verify_graphs: std::collections::HashMap::new(),
@@ -808,6 +916,7 @@ impl Qwen4SlotStateGpu {
             s.pos = 0;
             s.tokens.clear();
         }
+        self.pooled_seed_snap = None;
         self.spec.reset_and_invalidate();
         self.gdn_ssm_slab.zero_async(stream)?;
         for b in &mut self.gdn_conv {
@@ -994,6 +1103,7 @@ impl Qwen4SlotStateGpu {
             s.pos = 0;
             s.tokens.clear();
         }
+        self.pooled_seed_snap = None;
         self.spec.reset_and_invalidate();
 
         let st = stream.raw();
@@ -1080,6 +1190,146 @@ impl Qwen4SlotStateGpu {
         Ok(())
     }
 
+    /// Seed this slot's QSA KV prefix `[0..cp.pos)` and immutable recurrent anchor directly from
+    /// a shared `PrefixCheckpoint` in `PrefixCheckpointPool` (zero contention on any busy slot!).
+    ///
+    /// - Full 2 MiB VMM chunks are mapped zero-copy Read-Only CoW (`Arc<VmmPhysicalChunk>`).
+    /// - Trailing partial slices (`< 2 MiB`) and the 16 KiB/visit indexer raw ring are D2D-copied
+    ///   from the checkpoint's immutable `tail_slab` into private writable chunks.
+    /// - Recurrent state (`gdn_ssm`, `gdn_conv`, `ple_conv`) is referenced via `self.pooled_seed_snap`
+    ///   with ZERO extra per-slot recurrent VRAM allocation and restored directly on `try_restore_prefix_snap`.
+    pub fn seed_from_prefix_checkpoint(
+        &mut self,
+        cp: &Arc<PrefixCheckpoint>,
+        stream: &CudaStream,
+    ) -> Result<bool> {
+        let p = &cp.payload;
+        let sp = cp.pos;
+        let n_full = p.qsa_k.len();
+        let has_scl = !p.qsa_k_scl.is_empty();
+        if sp == 0
+            || (sp & 3) != 0
+            || cp.tokens.len() != sp
+            || sp > self.max_ctx
+            || n_full == 0
+            || p.gdn_ssm_n_lin > self.gdn_ssm_len()
+            || p.gdn_ssm_visit_bytes != self.gdn_ssm_visit_bytes
+            || n_full > self.qsa_k.len()
+            || cp.kv_quant != self.kv_quant
+            || p.kv_row_bytes != self.kv_row_bytes
+            || p.scl_row_bytes != self.scl_row_bytes
+            || p.idx_blk_row_bytes != self.idx_blk_row_bytes
+            || self.vmm_paged != (p.vmm_chunk_bytes > 0)
+            || has_scl != !self.qsa_k_scl.is_empty()
+        {
+            return Ok(false);
+        }
+
+        self.pos = 0;
+        self.prefix_tokens.clear();
+        self.prefix_passes = 0;
+        self.reset_gen_penalty_window();
+        self.prompt_lookup_index.clear();
+        if let Some(ref mut ps) = self.prefix_snap {
+            ps.pos = 0;
+            ps.tokens.clear();
+        }
+        if let Some(ref mut cs) = self.conv_snap {
+            cs.pos = 0;
+            cs.tokens.clear();
+        }
+        self.pooled_seed_snap = None;
+        self.spec.reset_and_invalidate();
+
+        if self.vmm_paged {
+            // Ensure no in-flight GPU work touches `self`'s VA range before VMM MMU updates.
+            stream.sync()?;
+            self.priv_writable_lo = 0;
+            self.priv_writable_hi = 0;
+        }
+
+        let st = stream.raw();
+        let slice_ptr = |tail_bytes: usize, slab_off: usize| -> *const c_void {
+            if tail_bytes > 0 {
+                p.tail_ptr(slab_off)
+            } else {
+                std::ptr::null()
+            }
+        };
+
+        for i in 0..n_full {
+            let ks = &p.qsa_k[i];
+            if !self.qsa_k[i].restore_from_pooled(
+                &ks.shared_chunks,
+                slice_ptr(ks.tail_bytes, ks.tail_slab_off),
+                ks.tail_dst_off,
+                ks.tail_bytes,
+                stream,
+            )? {
+                return Ok(false);
+            }
+            let vs = &p.qsa_v[i];
+            if !self.qsa_v[i].restore_from_pooled(
+                &vs.shared_chunks,
+                slice_ptr(vs.tail_bytes, vs.tail_slab_off),
+                vs.tail_dst_off,
+                vs.tail_bytes,
+                stream,
+            )? {
+                return Ok(false);
+            }
+            if has_scl {
+                let kss = &p.qsa_k_scl[i];
+                if !self.qsa_k_scl[i].restore_from_pooled(
+                    &kss.shared_chunks,
+                    slice_ptr(kss.tail_bytes, kss.tail_slab_off),
+                    kss.tail_dst_off,
+                    kss.tail_bytes,
+                    stream,
+                )? {
+                    return Ok(false);
+                }
+                let vss = &p.qsa_v_scl[i];
+                if !self.qsa_v_scl[i].restore_from_pooled(
+                    &vss.shared_chunks,
+                    slice_ptr(vss.tail_bytes, vss.tail_slab_off),
+                    vss.tail_dst_off,
+                    vss.tail_bytes,
+                    stream,
+                )? {
+                    return Ok(false);
+                }
+            }
+            let ibs = &p.qsa_idx_k_blk[i];
+            if !self.qsa_idx_k_blk[i].restore_from_pooled(
+                &ibs.shared_chunks,
+                slice_ptr(ibs.tail_bytes, ibs.tail_slab_off),
+                ibs.tail_dst_off,
+                ibs.tail_bytes,
+                stream,
+            )? {
+                return Ok(false);
+            }
+            if p.idx_raw_bytes > 0 {
+                let raw_n = p.idx_raw_bytes.min(self.qsa_idx_k_raw[i].bytes());
+                check(unsafe {
+                    ffi::barbatos_cuda_memcpy_d2d_async(
+                        self.qsa_idx_k_raw[i].as_mut_ptr(),
+                        p.tail_ptr(p.qsa_idx_k_raw_offsets[i]),
+                        raw_n,
+                        st,
+                    )
+                })?;
+            }
+        }
+
+        self.pooled_seed_snap = Some(Arc::clone(cp));
+        self.last_loop_fp = cp.loop_fp;
+        self.eos_token_id = cp.eos_token_id;
+        stream.sync()?;
+        Ok(true)
+    }
+
     /// Seed this slot's system-prompt `prefix_snap` and QSA KV prefix `[0..snap.pos)` from a
     /// sibling slot via async D2D memcpys (~0.2 ms for a 21K system prompt vs ~3.5 s cold prefill).
     /// Synchronizes `stream` before returning so `src` may be unlocked safely immediately after.
@@ -1088,7 +1338,24 @@ impl Qwen4SlotStateGpu {
         src: &mut Qwen4SlotStateGpu,
         stream: &CudaStream,
     ) -> Result<bool> {
-        let Some(ps) = src.prefix_snap.as_ref().map(|p| (p.pos, p.tokens.len())) else {
+        self.clone_snap_from(src, false, stream)
+    }
+
+    /// Seed this slot's `prefix_snap` (`use_conv = false`) OR `conv_snap` (`use_conv = true`) and
+    /// QSA KV prefix `[0..snap.pos)` from an idle sibling slot via zero-copy VMM CoW sharing +
+    /// async tail D2D memcpy. Synchronizes `stream` before returning so `src` may be unlocked safely.
+    pub fn clone_snap_from(
+        &mut self,
+        src: &mut Qwen4SlotStateGpu,
+        use_conv: bool,
+        stream: &CudaStream,
+    ) -> Result<bool> {
+        let src_snap_meta = if use_conv {
+            src.conv_snap.as_ref().map(|p| (p.pos, p.tokens.len()))
+        } else {
+            src.prefix_snap.as_ref().map(|p| (p.pos, p.tokens.len()))
+        };
+        let Some(ps) = src_snap_meta else {
             return Ok(false);
         };
         let sp = ps.0;
@@ -1104,18 +1371,28 @@ impl Qwen4SlotStateGpu {
             return Ok(false);
         }
 
-        if self.prefix_snap.is_none() {
-            let ps_ref = src.prefix_snap.as_ref().unwrap();
+        let target_missing = if use_conv {
+            self.conv_snap.is_none()
+        } else {
+            self.prefix_snap.is_none()
+        };
+        if target_missing {
+            let ps_ref = if use_conv {
+                src.conv_snap.as_ref().unwrap()
+            } else {
+                src.prefix_snap.as_ref().unwrap()
+            };
             let needed =
                 Self::snap_alloc_bytes(&ps_ref.gdn_ssm_slab, &ps_ref.gdn_conv, &ps_ref.ple_conv_hist);
             let min_free = super::graphs::snap_alloc_min_free_bytes();
             if !super::graphs::has_free_vram_for_alloc(needed, min_free) {
                 tracing::warn!(
                     slot_uid = self.slot_uid,
+                    use_conv,
                     needed_mib = needed / (1024 * 1024),
                     free_mib = super::graphs::cuda_free_vram_bytes().unwrap_or(0) / (1024 * 1024),
                     min_free_mib = min_free / (1024 * 1024),
-                    "skipping sibling prefix_snap seed to preserve GPU VRAM reserve"
+                    "skipping sibling snap seed to preserve GPU VRAM reserve"
                 );
                 return Ok(false);
             }
@@ -1126,10 +1403,16 @@ impl Qwen4SlotStateGpu {
         self.prefix_passes = 0;
         self.reset_gen_penalty_window();
         self.prompt_lookup_index.clear();
-        if let Some(ref mut cs) = self.conv_snap {
+        if use_conv {
+            if let Some(ref mut ps) = self.prefix_snap {
+                ps.pos = 0;
+                ps.tokens.clear();
+            }
+        } else if let Some(ref mut cs) = self.conv_snap {
             cs.pos = 0;
             cs.tokens.clear();
         }
+        self.pooled_seed_snap = None;
         self.spec.reset_and_invalidate();
 
         if self.vmm_paged || src.vmm_paged {
@@ -1180,9 +1463,18 @@ impl Qwen4SlotStateGpu {
             src.priv_writable_hi = 0;
         }
 
-        let ps = src.prefix_snap.as_ref().unwrap();
+        let ps = if use_conv {
+            src.conv_snap.as_ref().unwrap()
+        } else {
+            src.prefix_snap.as_ref().unwrap()
+        };
+        let target_slot = if use_conv {
+            &mut self.conv_snap
+        } else {
+            &mut self.prefix_snap
+        };
         let saved = Self::save_snap_into(
-            &mut self.prefix_snap,
+            target_slot,
             sp,
             ps.ple_prev_tokens,
             &ps.gdn_ssm_slab,
@@ -1193,7 +1485,7 @@ impl Qwen4SlotStateGpu {
             &mut self.spec.dflash2,
             &ps.tokens,
             ps.loop_fp,
-            false,
+            use_conv,
             stream,
         )?;
         self.last_loop_fp = ps.loop_fp;
@@ -1445,82 +1737,169 @@ impl Qwen4SlotStateGpu {
             .prefix_snap
             .as_ref()
             .map(|s| (s.pos, s.passes, s.loop_fp, s.tokens.as_slice()));
-        let Some((use_conv, chosen_pos)) =
-            select_recurrent_snap_hit(conv_meta, prefix_meta, prompt_ids, loop_fp)
-        else {
+        let pooled_meta = self
+            .pooled_seed_snap
+            .as_ref()
+            .filter(|cp| cp.kv_quant == self.kv_quant)
+            .map(|cp| (cp.pos, cp.loop_fp.passes, cp.loop_fp, &*cp.tokens));
+        let Some((hit_src, chosen_pos)) = select_recurrent_snap_hit_with_pooled(
+            conv_meta,
+            prefix_meta,
+            pooled_meta,
+            prompt_ids,
+            loop_fp,
+        ) else {
             return Ok(None);
         };
-        // If we branch from `prefix_snap` (earlier than `conv_snap`), positions `>= sys_hit` will
-        // be overwritten, so invalidate `conv_snap` immediately to preserve KV/recurrent consistency.
-        if !use_conv {
+        // Invalidate any local/pooled snapshot strictly beyond `chosen_pos`, since KV positions
+        // `>= chosen_pos` will be overwritten as prefill/decode continues.
+        if self.conv_snap.as_ref().is_some_and(|cs| cs.pos > chosen_pos) {
             if let Some(ref mut cs) = self.conv_snap {
                 cs.pos = 0;
                 cs.tokens.clear();
             }
             self.spec.invalidate_conv_snap();
         }
-        let snap = if use_conv {
-            self.conv_snap.as_ref().unwrap()
-        } else {
-            self.prefix_snap.as_ref().unwrap()
-        };
+        if self.prefix_snap.as_ref().is_some_and(|ps| ps.pos > chosen_pos) {
+            if let Some(ref mut ps) = self.prefix_snap {
+                ps.pos = 0;
+                ps.tokens.clear();
+            }
+        }
+        if self
+            .pooled_seed_snap
+            .as_ref()
+            .is_some_and(|cp| cp.pos > chosen_pos)
+        {
+            self.pooled_seed_snap = None;
+        }
         let st = stream.raw();
-        if snap.gdn_ssm_visit_bytes != self.gdn_ssm_visit_bytes {
-            bail!(
-                "cannot restore recurrent snapshot: GDN SSM visit stride mismatch (snap={}, slot={})",
-                snap.gdn_ssm_visit_bytes,
-                self.gdn_ssm_visit_bytes
-            );
-        }
-        let ssm_copy_bytes = snap.gdn_ssm_total_bytes().min(self.gdn_ssm_total_bytes());
-        check(unsafe {
-            ffi::barbatos_cuda_memcpy_d2d_async(
-                self.gdn_ssm_slab.as_mut_ptr(),
-                snap.gdn_ssm_slab.as_ptr(),
-                ssm_copy_bytes,
-                st,
-            )
-        })?;
-        for (dst, src) in self.gdn_conv.iter_mut().zip(snap.gdn_conv.iter()) {
-            check(unsafe {
-                ffi::barbatos_cuda_memcpy_d2d_async(dst.as_mut_ptr(), src.as_ptr(), src.bytes(), st)
-            })?;
-        }
-        check(unsafe {
-            ffi::barbatos_cuda_memcpy_d2d_async(
-                self.ple_conv_hist.as_mut_ptr(),
-                snap.ple_conv_hist.as_ptr(),
-                snap.ple_conv_hist.bytes(),
-                st,
-            )
-        })?;
-        let restored_ple_prev = snap.ple_prev_tokens;
-        let restored_tokens = snap.tokens.clone();
-        let restored_passes = snap.passes;
-        let restored_fp = snap.loop_fp;
+        let (restored_ple_prev, restored_tokens, restored_passes, restored_fp) = match hit_src {
+            SnapHitSource::Conv | SnapHitSource::Prefix => {
+                let snap = if hit_src == SnapHitSource::Conv {
+                    self.conv_snap.as_ref().unwrap()
+                } else {
+                    self.prefix_snap.as_ref().unwrap()
+                };
+                if snap.gdn_ssm_visit_bytes != self.gdn_ssm_visit_bytes {
+                    bail!(
+                        "cannot restore recurrent snapshot: GDN SSM visit stride mismatch (snap={}, slot={})",
+                        snap.gdn_ssm_visit_bytes,
+                        self.gdn_ssm_visit_bytes
+                    );
+                }
+                let ssm_copy_bytes = snap.gdn_ssm_total_bytes().min(self.gdn_ssm_total_bytes());
+                check(unsafe {
+                    ffi::barbatos_cuda_memcpy_d2d_async(
+                        self.gdn_ssm_slab.as_mut_ptr(),
+                        snap.gdn_ssm_slab.as_ptr(),
+                        ssm_copy_bytes,
+                        st,
+                    )
+                })?;
+                for (dst, src) in self.gdn_conv.iter_mut().zip(snap.gdn_conv.iter()) {
+                    check(unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            dst.as_mut_ptr(),
+                            src.as_ptr(),
+                            src.bytes(),
+                            st,
+                        )
+                    })?;
+                }
+                check(unsafe {
+                    ffi::barbatos_cuda_memcpy_d2d_async(
+                        self.ple_conv_hist.as_mut_ptr(),
+                        snap.ple_conv_hist.as_ptr(),
+                        snap.ple_conv_hist.bytes(),
+                        st,
+                    )
+                })?;
+                (
+                    snap.ple_prev_tokens,
+                    snap.tokens.clone(),
+                    snap.passes,
+                    snap.loop_fp,
+                )
+            }
+            SnapHitSource::Pooled => {
+                let cp = self.pooled_seed_snap.as_ref().unwrap();
+                let p = &cp.payload;
+                if p.gdn_ssm_visit_bytes != self.gdn_ssm_visit_bytes {
+                    bail!(
+                        "cannot restore pooled checkpoint: GDN SSM visit stride mismatch (snap={}, slot={})",
+                        p.gdn_ssm_visit_bytes,
+                        self.gdn_ssm_visit_bytes
+                    );
+                }
+                let ssm_copy_bytes = p.gdn_ssm_total_bytes().min(self.gdn_ssm_total_bytes());
+                check(unsafe {
+                    ffi::barbatos_cuda_memcpy_d2d_async(
+                        self.gdn_ssm_slab.as_mut_ptr(),
+                        p.gdn_ssm_slab.as_ptr(),
+                        ssm_copy_bytes,
+                        st,
+                    )
+                })?;
+                for (dst, src) in self.gdn_conv.iter_mut().zip(p.gdn_conv.iter()) {
+                    check(unsafe {
+                        ffi::barbatos_cuda_memcpy_d2d_async(
+                            dst.as_mut_ptr(),
+                            src.as_ptr(),
+                            src.bytes(),
+                            st,
+                        )
+                    })?;
+                }
+                check(unsafe {
+                    ffi::barbatos_cuda_memcpy_d2d_async(
+                        self.ple_conv_hist.as_mut_ptr(),
+                        p.ple_conv_hist.as_ptr(),
+                        p.ple_conv_hist.bytes(),
+                        st,
+                    )
+                })?;
+                (
+                    cp.ple_prev_tokens,
+                    cp.tokens.to_vec(),
+                    cp.loop_fp.passes,
+                    cp.loop_fp,
+                )
+            }
+        };
         self.pos = chosen_pos;
         self.ple_prev_tokens = restored_ple_prev;
         self.prefix_tokens = restored_tokens;
         self.prefix_passes = restored_passes;
         self.last_loop_fp = restored_fp;
         self.prompt_lookup_index.truncate(chosen_pos);
-        self.spec.restore_snap(use_conv, chosen_pos, stream)?;
+        match hit_src {
+            SnapHitSource::Conv => self.spec.restore_snap(true, chosen_pos, stream)?,
+            SnapHitSource::Prefix => self.spec.restore_snap(false, chosen_pos, stream)?,
+            SnapHitSource::Pooled => self.spec.reset_and_invalidate(),
+        }
         Ok(Some(chosen_pos))
     }
 }
 
-/// Pure prefix-snapshot selection helper shared by `try_restore_prefix_snap_with_fp`
-/// and offline boundary tests (MOD-288).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapHitSource {
+    Conv,
+    Prefix,
+    Pooled,
+}
+
+/// Pure prefix-snapshot selection helper across `conv_snap`, `prefix_snap`, and `pooled_seed_snap`.
 ///
-/// Returns `Some((use_conv, chosen_pos))` only when `prompt_ids` is a **strict**
-/// extension (`prompt_ids.len() > snap.pos`) with byte/token-identical prefix AND
-/// identical `passes` and full `Qwen4LoopFingerprint`.
-fn select_recurrent_snap_hit(
+/// Picks the strictly longest exact-token match (`prompt_ids.len() > pos`), breaking ties in
+/// favor of `Conv > Prefix > Pooled` so local snapshots with warm DFlash2 rings win ties.
+fn select_recurrent_snap_hit_with_pooled(
     conv_snap: Option<(usize, usize, Qwen4LoopFingerprint, &[u32])>,
     prefix_snap: Option<(usize, usize, Qwen4LoopFingerprint, &[u32])>,
+    pooled_snap: Option<(usize, usize, Qwen4LoopFingerprint, &[u32])>,
     prompt_ids: &[u32],
     loop_fp: Qwen4LoopFingerprint,
-) -> Option<(bool, usize)> {
+) -> Option<(SnapHitSource, usize)> {
     let matches = |opt: Option<(usize, usize, Qwen4LoopFingerprint, &[u32])>| -> usize {
         match opt {
             Some((pos, passes, fp, tokens))
@@ -1538,11 +1917,30 @@ fn select_recurrent_snap_hit(
     };
     let conv_hit = matches(conv_snap);
     let sys_hit = matches(prefix_snap);
-    if conv_hit == 0 && sys_hit == 0 {
+    let pooled_hit = matches(pooled_snap);
+    let best = conv_hit.max(sys_hit).max(pooled_hit);
+    if best == 0 {
         return None;
     }
-    let use_conv = conv_hit >= sys_hit;
-    Some((use_conv, if use_conv { conv_hit } else { sys_hit }))
+    if conv_hit == best {
+        Some((SnapHitSource::Conv, conv_hit))
+    } else if sys_hit == best {
+        Some((SnapHitSource::Prefix, sys_hit))
+    } else {
+        Some((SnapHitSource::Pooled, pooled_hit))
+    }
+}
+
+/// Pure prefix-snapshot selection helper shared by offline boundary tests (MOD-288).
+#[cfg(test)]
+fn select_recurrent_snap_hit(
+    conv_snap: Option<(usize, usize, Qwen4LoopFingerprint, &[u32])>,
+    prefix_snap: Option<(usize, usize, Qwen4LoopFingerprint, &[u32])>,
+    prompt_ids: &[u32],
+    loop_fp: Qwen4LoopFingerprint,
+) -> Option<(bool, usize)> {
+    select_recurrent_snap_hit_with_pooled(conv_snap, prefix_snap, None, prompt_ids, loop_fp)
+        .map(|(src, pos)| (src == SnapHitSource::Conv, pos))
 }
 
 #[cfg(test)]
@@ -1594,6 +1992,43 @@ mod bm_prefix_snap_tests {
         // Overlay or loop-pass mismatch cannot spuriously match even with identical tokens.
         assert_eq!(select_recurrent_snap_hit(conv, sys, &warm, fp_overlay), None);
         assert_eq!(select_recurrent_snap_hit(conv, sys, &warm, fp_passes2), None);
+    }
+
+    #[test]
+    fn pooled_seed_snap_selection_prefers_longest_and_breaks_ties_to_local_snaps() {
+        let sys_toks = [10u32, 20, 30, 40];
+        let conv_toks = [10u32, 20, 30, 40, 50, 60, 70, 80];
+        let deep_pooled = [10u32, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        let fp1 = fp(1, 0);
+
+        let sys = Some((4, 1, fp1, sys_toks.as_slice()));
+        let conv = Some((8, 1, fp1, conv_toks.as_slice()));
+        let pooled_4 = Some((4, 1, fp1, sys_toks.as_slice()));
+        let pooled_8 = Some((8, 1, fp1, conv_toks.as_slice()));
+        let pooled_12 = Some((12, 1, fp1, deep_pooled.as_slice()));
+
+        let prompt = [10u32, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130];
+
+        // Strictly longer pooled seed wins over local snaps.
+        assert_eq!(
+            select_recurrent_snap_hit_with_pooled(conv, sys, pooled_12, &prompt, fp1),
+            Some((SnapHitSource::Pooled, 12))
+        );
+        // Equal-length tie prefers local Conv over Pooled.
+        assert_eq!(
+            select_recurrent_snap_hit_with_pooled(conv, sys, pooled_8, &prompt, fp1),
+            Some((SnapHitSource::Conv, 8))
+        );
+        // Equal-length tie prefers local Prefix over Pooled.
+        assert_eq!(
+            select_recurrent_snap_hit_with_pooled(None, sys, pooled_4, &prompt, fp1),
+            Some((SnapHitSource::Prefix, 4))
+        );
+        // Pooled-only slot restores cleanly from Pooled.
+        assert_eq!(
+            select_recurrent_snap_hit_with_pooled(None, None, pooled_12, &prompt, fp1),
+            Some((SnapHitSource::Pooled, 12))
+        );
     }
 }
 

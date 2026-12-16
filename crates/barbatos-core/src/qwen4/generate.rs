@@ -1162,7 +1162,9 @@ impl Qwen4PeerRuntime {
         let target_passes = passes_override
             .map(|p| p.clamp(1, self.max_passes))
             .unwrap_or_else(|| self.default_loop_passes());
-        let pick_prefix_ids: &[u32] = if vision_embeddings.is_some() {
+        let pick_prefix_ids: &[u32] = if use_overlay {
+            &[]
+        } else if vision_embeddings.is_some() {
             let lim = self.vision_text_prefix_limit(&prompt_ids);
             &prompt_ids[..lim]
         } else {
@@ -1314,6 +1316,13 @@ impl Qwen4PeerRuntime {
                 if !use_overlay && conv_pos <= text_prefix_limit {
                     let exec = self.exec.lock();
                     slot.save_conv_snap(&prompt_ids[..conv_pos], active_passes, &exec.stream)?;
+                    self.publish_slot_prefix_checkpoint(
+                        slot,
+                        &prompt_ids[..conv_pos],
+                        active_passes,
+                        true,
+                        &exec.stream,
+                    );
                 }
                 conv_pos
             } else {
@@ -1352,6 +1361,13 @@ impl Qwen4PeerRuntime {
                 if !use_overlay && sp <= text_prefix_limit {
                     let exec = self.exec.lock();
                     slot.save_prefix_snap(&prompt_ids[..sp], active_passes, &exec.stream)?;
+                    self.publish_slot_prefix_checkpoint(
+                        slot,
+                        &prompt_ids[..sp],
+                        active_passes,
+                        false,
+                        &exec.stream,
+                    );
                 }
                 cur = sp;
             }
@@ -1376,6 +1392,13 @@ impl Qwen4PeerRuntime {
                 if !use_overlay && conv_pos <= text_prefix_limit {
                     let exec = self.exec.lock();
                     slot.save_conv_snap(&prompt_ids[..conv_pos], active_passes, &exec.stream)?;
+                    self.publish_slot_prefix_checkpoint(
+                        slot,
+                        &prompt_ids[..conv_pos],
+                        active_passes,
+                        true,
+                        &exec.stream,
+                    );
                 }
                 cur = conv_pos;
             }
