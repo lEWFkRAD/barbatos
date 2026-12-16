@@ -15,14 +15,139 @@ use super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod};
 use super::{Qwen4Executor, QWEN4_QSA_MAX_IDX_BLOCKS};
 
 pub(super) const QWEN4_MAX_BATCH_GRAPH_CACHE: usize = 24;
+/// Default bounded LRU cap for 128-lane continuous batch decode (`BARBATOS_QWEN4_BATCH128=1`).
+/// Override in any mode via `BARBATOS_QWEN4_MAX_BATCH_GRAPHS`.
+pub(super) const QWEN4_MAX_BATCH_GRAPH_CACHE_128: usize = 40;
 
-/// Batch decode CUDA graph cache cap: default 24, lifted to 64 when `BARBATOS_QWEN4_BATCH64=1`.
 #[inline]
-pub(super) fn max_batch_graph_cache() -> usize {
-    if super::qwen4_max_batch_decode() == super::QWEN4_MAX_BATCH_DECODE_64 {
+pub(super) fn parse_max_batch_graphs_env(raw: Option<&str>) -> Option<usize> {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+}
+
+#[inline]
+pub(super) fn max_batch_graph_cache_for(decode_cap: usize, env_override: Option<usize>) -> usize {
+    if let Some(ov) = env_override {
+        return ov;
+    }
+    if decode_cap == super::QWEN4_MAX_BATCH_DECODE_128 {
+        QWEN4_MAX_BATCH_GRAPH_CACHE_128
+    } else if decode_cap == super::QWEN4_MAX_BATCH_DECODE_64 {
         super::QWEN4_MAX_BATCH_DECODE_64
     } else {
         QWEN4_MAX_BATCH_GRAPH_CACHE
+    }
+}
+
+/// Batch decode CUDA graph cache cap: default 24 (or 64 for `BATCH64=1`, 40 for `BATCH128=1`),
+/// overrideable via `BARBATOS_QWEN4_MAX_BATCH_GRAPHS`.
+#[inline]
+pub(super) fn max_batch_graph_cache() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        max_batch_graph_cache_for(
+            super::qwen4_max_batch_decode(),
+            parse_max_batch_graphs_env(std::env::var("BARBATOS_QWEN4_MAX_BATCH_GRAPHS").ok().as_deref()),
+        )
+    })
+}
+
+/// Bounded LRU cache for slot-agnostic continuous-batching CUDA Graphs (`B = 2..=128`).
+/// Lookups are O(1) hash hits that bump a monotonic tick; eviction selects the exact
+/// least-recently-used key so hot steady-state widths stay resident while rare tail widths
+/// age out cleanly without dummy-slot padding or unbounded CUDA Graph VRAM growth.
+pub(super) struct LruGraphCache<K, V> {
+    entries: std::collections::HashMap<K, (V, u64)>,
+    tick: u64,
+}
+
+impl<K: Eq + std::hash::Hash + Copy, V> LruGraphCache<K, V> {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.tick = 0;
+    }
+
+    #[inline]
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.saturating_add(1);
+        self.tick
+    }
+
+    /// Look up `key` and promote it to most-recently-used on hit.
+    #[inline]
+    pub(super) fn get_touch(&mut self, key: &K) -> Option<&V> {
+        let now = self.tick.saturating_add(1);
+        if let Some((val, last_used)) = self.entries.get_mut(key) {
+            self.tick = now;
+            *last_used = now;
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    /// Evict strictly least-recently-used entries until `len() < max_entries`
+    /// (or empty if `max_entries == 0`). Returns the number of evicted entries.
+    pub(super) fn evict_lru_for_insert(&mut self, key: &K, max_entries: usize) -> usize {
+        if max_entries == 0 {
+            let n = self.entries.len();
+            self.entries.clear();
+            return n;
+        }
+        if self.entries.contains_key(key) {
+            return 0;
+        }
+        let mut evicted = 0usize;
+        while self.entries.len() >= max_entries {
+            let victim = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| *k);
+            match victim {
+                Some(k) => {
+                    self.entries.remove(&k);
+                    evicted += 1;
+                }
+                None => break,
+            }
+        }
+        evicted
+    }
+
+    /// Insert `key` as most-recently-used (caller should run `evict_lru_for_insert` first
+    /// if bounding capacity, or call `insert_bounded`).
+    #[inline]
+    pub(super) fn insert_mru(&mut self, key: K, val: V, max_entries: usize) {
+        if max_entries == 0 {
+            return;
+        }
+        let now = self.next_tick();
+        self.entries.insert(key, (val, now));
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_bounded(&mut self, key: K, val: V, max_entries: usize) -> usize {
+        let evicted = self.evict_lru_for_insert(&key, max_entries);
+        self.insert_mru(key, val, max_entries);
+        evicted
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains_key(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
     }
 }
 pub(super) const QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE: usize = 16;
@@ -878,7 +1003,7 @@ impl Qwen4Executor {
     }
 
     /// Zero-allocation hot continuous-batching 1-token decode step writing sampled token IDs
-    /// directly into caller-provided `out_tokens` (stack array `[u32; QWEN4_MAX_BATCH_DECODE_64]`).
+    /// directly into caller-provided `out_tokens` (stack array `[u32; QWEN4_MAX_BATCH_DECODE_CAP]`).
     pub(super) fn forward_batch_1tok_sampled_into(
         &mut self,
         slots: &mut [&mut Qwen4SlotStateGpu],
@@ -904,7 +1029,7 @@ impl Qwen4Executor {
             || b_len != sampling.len()
             || b_len != out_tokens.len()
             || b_len > max_batch
-            || b_len > super::QWEN4_MAX_BATCH_DECODE_64
+            || b_len > super::QWEN4_MAX_BATCH_DECODE_CAP
         {
             bail!(
                 "forward_batch_1tok_sampled invalid lengths: slots={b_len} tokens={} sampling={} out={} (max={max_batch})",
@@ -924,8 +1049,8 @@ impl Qwen4Executor {
             return Ok(());
         }
         let max_supported_ctx = QWEN4_QSA_MAX_IDX_BLOCKS * 4;
-        let mut pos0s = [0i32; super::QWEN4_MAX_BATCH_DECODE_64];
-        let mut cur_uids = [0u64; super::QWEN4_MAX_BATCH_DECODE_64];
+        let mut pos0s = [0i32; super::QWEN4_MAX_BATCH_DECODE_CAP];
+        let mut cur_uids = [0u64; super::QWEN4_MAX_BATCH_DECODE_CAP];
         for (bi, s) in slots.iter().enumerate() {
             let end = s
                 .pos
@@ -953,7 +1078,7 @@ impl Qwen4Executor {
         // Stage ALL dynamic per-step inputs async H2D BEFORE CUDA Graph launch using zero-alloc stack buffers!
         let ple_idx = self.ple_layer_idx()?;
         if let Some(ple_w) = ple_idx.and_then(|idx| self.weights.layers[idx].ple.as_ref()) {
-            let mut all_ids = [0u64; super::QWEN4_MAX_BATCH_DECODE_64 * 16];
+            let mut all_ids = [0u64; super::QWEN4_MAX_BATCH_DECODE_CAP * 16];
             for (bi, s) in slots.iter_mut().enumerate() {
                 let dst: &mut [u64; 16] = (&mut all_ids[bi * 16..(bi + 1) * 16])
                     .try_into()
@@ -1197,7 +1322,7 @@ impl Qwen4Executor {
         let shape = GraphShape::new(GraphBank::Decode, b_len, 1, do_df2);
         let mut ran_via_graph = false;
         if use_graph {
-            if let Some(graph) = self.batch_graphs.get(&graph_key) {
+            if let Some(graph) = self.batch_graphs.get_touch(&graph_key) {
                 graph.launch(&self.stream)?;
                 self.graph_probe.hit(shape);
                 self.batch_graph_replays += 1;
@@ -1269,18 +1394,13 @@ impl Qwen4Executor {
                     cap_res?;
                     match exec {
                         Ok(exec) => {
-                            let before_insert = self.batch_graphs.len().saturating_add(1);
-                            evict_one_prefer_pred(
-                                &mut self.batch_graphs,
-                                max_batch_graph_cache(),
-                                |_| false,
-                            );
+                            let max_entries = max_batch_graph_cache();
+                            let evicted = self
+                                .batch_graphs
+                                .evict_lru_for_insert(&graph_key, max_entries);
                             exec.launch(&self.stream)?;
-                            self.batch_graphs.insert(graph_key, exec);
-                            self.graph_probe.filled(
-                                shape, measurement,
-                                before_insert.saturating_sub(self.batch_graphs.len()),
-                            );
+                            self.batch_graphs.insert_mru(graph_key, exec, max_entries);
+                            self.graph_probe.filled(shape, measurement, evicted);
                             self.batch_graph_captures += 1;
                             ran_via_graph = true;
                         }
@@ -1369,17 +1489,17 @@ impl Qwen4Executor {
         if do_df2 {
             let backend = Qwen4DraftBackend::stream_only(&self.stream);
             if let Some(ref mut df2) = self.dflash2 {
-                let mut start_idxs = [0usize; super::QWEN4_MAX_BATCH_DECODE_64];
-                let mut counts = [1usize; super::QWEN4_MAX_BATCH_DECODE_64];
-                let mut pos0s_u = [0usize; super::QWEN4_MAX_BATCH_DECODE_64];
+                let mut start_idxs = [0usize; super::QWEN4_MAX_BATCH_DECODE_CAP];
+                let mut counts = [1usize; super::QWEN4_MAX_BATCH_DECODE_CAP];
+                let mut pos0s_u = [0usize; super::QWEN4_MAX_BATCH_DECODE_CAP];
                 for bi in 0..b_len {
                     start_idxs[bi] = bi;
                     counts[bi] = 1;
                     pos0s_u[bi] = pos0s[bi] as usize;
                 }
                 let mut spec_refs: [std::mem::MaybeUninit<&mut super::slot::Qwen4SpecSlotState>;
-                    super::QWEN4_MAX_BATCH_DECODE_64] =
-                    [const { std::mem::MaybeUninit::uninit() }; super::QWEN4_MAX_BATCH_DECODE_64];
+                    super::QWEN4_MAX_BATCH_DECODE_CAP] =
+                    [const { std::mem::MaybeUninit::uninit() }; super::QWEN4_MAX_BATCH_DECODE_CAP];
                 for (bi, s) in slots.iter_mut().enumerate() {
                     spec_refs[bi].write(&mut s.spec);
                 }
@@ -1538,13 +1658,76 @@ mod tests {
     }
 
     #[test]
-    fn max_batch_graph_cache_matches_batch64_latch() {
-        let cap = max_batch_graph_cache();
-        if crate::qwen4::qwen4_max_batch_decode() == crate::qwen4::QWEN4_MAX_BATCH_DECODE_64 {
-            assert_eq!(cap, 64);
-        } else {
-            assert_eq!(cap, 24);
+    fn max_batch_graph_cache_matches_batch_latch_and_env_override() {
+        assert_eq!(max_batch_graph_cache_for(24, None), 24);
+        assert_eq!(max_batch_graph_cache_for(64, None), 64);
+        assert_eq!(max_batch_graph_cache_for(128, None), 40);
+        assert_eq!(max_batch_graph_cache_for(128, Some(40)), 40);
+        assert_eq!(max_batch_graph_cache_for(128, Some(64)), 64);
+        assert_eq!(max_batch_graph_cache_for(64, Some(32)), 32);
+        assert_eq!(max_batch_graph_cache_for(24, Some(0)), 0);
+        assert_eq!(parse_max_batch_graphs_env(None), None);
+        assert_eq!(parse_max_batch_graphs_env(Some("")), None);
+        assert_eq!(parse_max_batch_graphs_env(Some(" 40 ")), Some(40));
+        assert_eq!(parse_max_batch_graphs_env(Some("invalid")), None);
+        let expected = max_batch_graph_cache_for(
+            crate::qwen4::qwen4_max_batch_decode(),
+            parse_max_batch_graphs_env(
+                std::env::var("BARBATOS_QWEN4_MAX_BATCH_GRAPHS")
+                    .ok()
+                    .as_deref(),
+            ),
+        );
+        assert_eq!(max_batch_graph_cache(), expected);
+    }
+
+    #[test]
+    fn batch_graphs_lru_evicts_least_recently_used_and_bounds_b128() {
+        let mut cache: LruGraphCache<usize, usize> = LruGraphCache::new();
+        // Fill to cap=3: keys 10, 20, 30.
+        assert_eq!(cache.insert_bounded(10, 100, 3), 0);
+        assert_eq!(cache.insert_bounded(20, 200, 3), 0);
+        assert_eq!(cache.insert_bounded(30, 300, 3), 0);
+        assert_eq!(cache.len(), 3);
+
+        // Touch key 10 so key 20 becomes strictly LRU.
+        assert_eq!(cache.get_touch(&10), Some(&100));
+        assert_eq!(cache.insert_bounded(40, 400, 3), 1);
+        assert_eq!(cache.len(), 3);
+        assert!(cache.contains_key(&10));
+        assert!(!cache.contains_key(&20));
+        assert!(cache.contains_key(&30));
+        assert!(cache.contains_key(&40));
+
+        // Re-inserting an existing key updates recency without spurious eviction.
+        assert_eq!(cache.insert_bounded(30, 301, 3), 0);
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.insert_bounded(50, 500, 3), 1);
+        assert!(!cache.contains_key(&10));
+        assert!(cache.contains_key(&30));
+        assert!(cache.contains_key(&40));
+        assert!(cache.contains_key(&50));
+
+        // Sweep B = 2..=128 under default cap 40: stays strictly bounded at 40,
+        // keeping the 40 most recently used widths (89..=128) plus any pinned hot widths.
+        let mut cache128: LruGraphCache<usize, usize> = LruGraphCache::new();
+        for b in 2..=128 {
+            let _ = cache128.insert_bounded(b, b * 10, QWEN4_MAX_BATCH_GRAPH_CACHE_128);
+            // Keep steady-state B=96 hot once inserted.
+            if b >= 96 {
+                assert_eq!(cache128.get_touch(&96), Some(&960));
+            }
+            assert!(cache128.len() <= QWEN4_MAX_BATCH_GRAPH_CACHE_128);
         }
+        assert_eq!(cache128.len(), QWEN4_MAX_BATCH_GRAPH_CACHE_128);
+        assert!(cache128.contains_key(&96));
+        assert!(cache128.contains_key(&128));
+        assert!(!cache128.contains_key(&2));
+
+        // Cap 0 clears and disables caching cleanly.
+        let evicted = cache128.insert_bounded(128, 1280, 0);
+        assert_eq!(evicted, QWEN4_MAX_BATCH_GRAPH_CACHE_128);
+        assert_eq!(cache128.len(), 0);
     }
 
     #[test]

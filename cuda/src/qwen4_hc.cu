@@ -2721,15 +2721,15 @@ int32_t barbatos_qwen4_hc_verify32_f32(
         (const uint8_t*)up, z, norm, mixed, (HcSmemQ8_1*)acts, rows, 2048, 256);
 }
 
-// Linux CUDA 64-slot entry point: same two-launch HC path as verify32, but accepts
-// any row count in 25..=64 (odd and even). Eight-row tiles use nr=min(8,rows-r0);
+// Linux CUDA 64/128-slot entry point: same two-launch HC path as verify32, but accepts
+// any row count in 25..=128 (odd and even). Eight-row tiles use nr=min(8,rows-r0);
 // no per-CTA storage scales with grid.y.
 int32_t barbatos_qwen4_hc_batch64_f32(
     const void* down, const void* up, const uint16_t* inject,
     const float* norm, void* acts, float* z, float* inj, float* mixed,
     int32_t rows, void* stream
 ) {
-    if (rows < 25 || rows > 64 || !down || !up || !norm || !acts || !z
+    if (rows < 25 || rows > 128 || !down || !up || !norm || !acts || !z
         || (inject && !inj)) return (int32_t)cudaErrorInvalidValue;
     const unsigned tiles = (unsigned)((rows + 7) / 8);
     // Input [rows,8192] Q8_1 is dead after the down projection. As in the
