@@ -254,7 +254,8 @@ fn should_fuse_last_layer_output_hc(
     if capture_spec_snaps && mixed_prefill_rows == 0 {
         return true;
     }
-    compute_last_logits && (rows == 1 || (is_batch && rows <= 64 && has_output_q8_soa))
+    compute_last_logits
+        && (rows == 1 || (is_batch && rows <= super::QWEN4_MAX_BATCH_DECODE_128 && has_output_q8_soa))
 }
 
 impl ForwardProf {
@@ -7939,28 +7940,28 @@ mod graphed_piggyback_tests {
     };
 
     #[test]
-    fn last_layer_output_hc_fusion_enables_batch_decode_up_to_64() {
+    fn last_layer_output_hc_fusion_enables_batch_decode_up_to_128() {
         // Single decode (rows=1) with compute_last_logits -> fuse!
         assert!(should_fuse_last_layer_output_hc(
             false, 0, true, false, 1, true, true
         ));
-        // Batch decode B=2..=64 with output_q8_soa -> fuse!
-        for b in [2usize, 4, 8, 16, 32, 48, 64] {
+        // Batch decode B=2..=128 with output_q8_soa -> fuse!
+        for b in [2usize, 4, 8, 16, 32, 48, 64, 96, 128] {
             assert!(
                 should_fuse_last_layer_output_hc(false, 0, true, true, b, true, true),
                 "Batch B={b} should fuse L39 output_hc"
             );
         }
-        // Batch > 64 or missing output_q8_soa -> do not fuse multi-row batch.
+        // Batch > 128 or missing output_q8_soa -> do not fuse multi-row batch.
         assert!(!should_fuse_last_layer_output_hc(
-            false, 0, true, true, 65, true, true
+            false, 0, true, true, 129, true, true
         ));
         assert!(!should_fuse_last_layer_output_hc(
-            false, 0, true, true, 64, false, true
+            false, 0, true, true, 128, false, true
         ));
-        // Single prefill (rows=64, !is_batch, !capture_spec_snaps) -> only computes row rows-1, must NOT fuse all rows!
+        // Single prefill (rows=128, !is_batch, !capture_spec_snaps) -> only computes row rows-1, must NOT fuse all rows!
         assert!(!should_fuse_last_layer_output_hc(
-            false, 0, true, false, 64, true, true
+            false, 0, true, false, 128, true, true
         ));
         // Spec verify (capture_spec_snaps, mixed_p=0) -> fuse!
         assert!(should_fuse_last_layer_output_hc(
@@ -7972,7 +7973,7 @@ mod graphed_piggyback_tests {
         ));
         // Missing output_hc Q8 weights -> never fuse.
         assert!(!should_fuse_last_layer_output_hc(
-            false, 0, true, true, 64, true, false
+            false, 0, true, true, 128, true, false
         ));
     }
 

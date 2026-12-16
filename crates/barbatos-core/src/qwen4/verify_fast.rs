@@ -76,9 +76,10 @@ impl Paths {
         Self::default()
     }
 
-    /// Pure opt-in activation for the 64-lane batch decode kernels
-    /// (`BARBATOS_QWEN4_BATCH64=1`, Linux CUDA, rows 25..=64 odd or even).
-    /// Requires the latched decode cap to be 64 and the Qwen4-35B-A3B geometry.
+    /// Pure opt-in activation for the wide batch decode kernels
+    /// (`BARBATOS_QWEN4_BATCH64=1` -> rows 25..=64, `BARBATOS_QWEN4_BATCH128=1` -> rows 25..=128,
+    /// Linux CUDA, odd or even).
+    /// Requires the latched decode cap to be 64 or 128 and the Qwen4-35B-A3B geometry.
     pub(super) fn for_batch_decode64(
         cuda: bool,
         decode_cap: usize,
@@ -86,9 +87,9 @@ impl Paths {
         geom: (usize, usize, usize, usize),
     ) -> Self {
         if !cuda
-            || decode_cap != super::QWEN4_MAX_BATCH_DECODE_64
-            || !(super::QWEN4_MAX_BATCH_DECODE + 1..=super::QWEN4_MAX_BATCH_DECODE_64)
-                .contains(&rows)
+            || !(decode_cap == super::QWEN4_MAX_BATCH_DECODE_64
+                || decode_cap == super::QWEN4_MAX_BATCH_DECODE_128)
+            || !(super::QWEN4_MAX_BATCH_DECODE + 1..=decode_cap).contains(&rows)
             || geom != (2048, 4, 256, 512)
         {
             return Self::default();
@@ -296,10 +297,11 @@ mod tests {
             decode64: true,
         };
         for cuda in [false, true] {
-            for decode_cap in [24usize, 64] {
-                for rows in [24usize, 25, 32, 33, 64, 65] {
-                    let expected =
-                        cuda && decode_cap == 64 && (25..=64).contains(&rows);
+            for decode_cap in [24usize, 64, 128] {
+                for rows in [24usize, 25, 32, 33, 64, 65, 96, 127, 128, 129] {
+                    let expected = cuda
+                        && (decode_cap == 64 || decode_cap == 128)
+                        && (25..=decode_cap).contains(&rows);
                     let got = Paths::for_batch_decode64(cuda, decode_cap, rows, G);
                     assert_eq!(
                         got,
@@ -317,6 +319,8 @@ mod tests {
         ] {
             assert_eq!(Paths::for_batch_decode64(true, 64, 25, g), off);
             assert_eq!(Paths::for_batch_decode64(true, 64, 64, g), off);
+            assert_eq!(Paths::for_batch_decode64(true, 128, 96, g), off);
+            assert_eq!(Paths::for_batch_decode64(true, 128, 128, g), off);
         }
     }
 

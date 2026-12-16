@@ -13,7 +13,7 @@ use crate::qwen4_weights::Qwen4HcWeights;
 
 use super::scratch::Qwen4Scratch;
 use super::verify_fast::Paths;
-use super::{QWEN4_MAX_BATCH_DECODE, QWEN4_MAX_BATCH_DECODE_64};
+use super::{QWEN4_MAX_BATCH_DECODE, QWEN4_MAX_BATCH_DECODE_128};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum VerifyRoute {
@@ -29,10 +29,10 @@ fn verify32_rows(rows: usize) -> bool {
 
 #[inline]
 fn verify64_rows(decode64: bool, rows: usize) -> bool {
-    decode64 && (QWEN4_MAX_BATCH_DECODE + 1..=QWEN4_MAX_BATCH_DECODE_64).contains(&rows)
+    decode64 && (QWEN4_MAX_BATCH_DECODE + 1..=QWEN4_MAX_BATCH_DECODE_128).contains(&rows)
 }
 
-/// HC multi-row projection: Linux pure-decode rows 25..=64 use the batch64 kernel when
+/// HC multi-row projection: Linux pure-decode rows 25..=128 use the batch64 kernel when
 /// `decode64` is active; rows 25..=32 keep the verify32 single-pass route.
 pub(super) fn hc_route(on_linux: bool, decode64: bool, rows: usize) -> VerifyRoute {
     if on_linux && verify64_rows(decode64, rows) {
@@ -602,7 +602,7 @@ pub(super) fn launch_q8_outproj32(
 mod tests {
     use super::*;
 
-    const ROWS: [usize; 6] = [24, 25, 32, 33, 64, 65];
+    const ROWS: [usize; 10] = [24, 25, 32, 33, 64, 65, 96, 127, 128, 129];
     const H_DIMS: [usize; 2] = [1024, 2048];
     const VOCABS: [usize; 2] = [2048, 248_320];
     const GEMM_TILES: [i32; 2] = [199, 200];
@@ -612,15 +612,13 @@ mod tests {
         on_linux: bool,
         enabled: bool,
         shape_ok: bool,
-        decode_cap: usize,
+        decode64: bool,
         rows: usize,
     ) -> VerifyRoute {
         if !(on_linux && enabled && shape_ok) {
             return VerifyRoute::Legacy24;
         }
-        if decode_cap == QWEN4_MAX_BATCH_DECODE_64
-            && (QWEN4_MAX_BATCH_DECODE + 1..=QWEN4_MAX_BATCH_DECODE_64).contains(&rows)
-        {
+        if decode64 && (QWEN4_MAX_BATCH_DECODE + 1..=QWEN4_MAX_BATCH_DECODE_128).contains(&rows) {
             VerifyRoute::Batch64
         } else if (QWEN4_MAX_BATCH_DECODE + 1..=32).contains(&rows) {
             VerifyRoute::SinglePass32
@@ -635,7 +633,7 @@ mod tests {
             for rows in ROWS {
                 assert_eq!(
                     verify64_rows(decode64, rows),
-                    decode64 && (25..=64).contains(&rows),
+                    decode64 && (25..=128).contains(&rows),
                     "decode64={decode64} rows={rows}"
                 );
             }
@@ -645,13 +643,13 @@ mod tests {
     #[test]
     fn hc_route_covers_rows_decode_cap_and_linux() {
         for on_linux in [false, true] {
-            for decode_cap in [24usize, 64] {
+            for decode64 in [false, true] {
                 for rows in ROWS {
-                    let expected = expected_route(on_linux, true, true, decode_cap, rows);
+                    let expected = expected_route(on_linux, true, true, decode64, rows);
                     assert_eq!(
-                        hc_route(on_linux, decode_cap == 64, rows),
+                        hc_route(on_linux, decode64, rows),
                         expected,
-                        "linux={on_linux} cap={decode_cap} rows={rows}"
+                        "linux={on_linux} decode64={decode64} rows={rows}"
                     );
                 }
             }
@@ -662,7 +660,7 @@ mod tests {
     fn gemm_q6_route_covers_rows_decode_cap_dims_tiles_and_linux() {
         for on_linux in [false, true] {
             for fast_gemm in [false, true] {
-                for decode_cap in [24usize, 64] {
+                for decode64 in [false, true] {
                     for rows in ROWS {
                         for h_dim in H_DIMS {
                             for gemm_tiles in GEMM_TILES {
@@ -671,20 +669,20 @@ mod tests {
                                     on_linux,
                                     fast_gemm,
                                     shape_ok,
-                                    decode_cap,
+                                    decode64,
                                     rows,
                                 );
                                 assert_eq!(
                                     gemm_q6_route(
                                         on_linux,
                                         fast_gemm,
-                                        decode_cap == 64,
+                                        decode64,
                                         rows,
                                         h_dim,
                                         gemm_tiles,
                                     ),
                                     expected,
-                                    "linux={on_linux} fast={fast_gemm} cap={decode_cap} rows={rows} h_dim={h_dim} tiles={gemm_tiles}"
+                                    "linux={on_linux} fast={fast_gemm} decode64={decode64} rows={rows} h_dim={h_dim} tiles={gemm_tiles}"
                                 );
                             }
                         }
@@ -706,7 +704,7 @@ mod tests {
     fn shexp_route_covers_rows_decode_cap_dims_and_linux() {
         for on_linux in [false, true] {
             for fast_shared in [false, true] {
-                for decode_cap in [24usize, 64] {
+                for decode64 in [false, true] {
                     for rows in ROWS {
                         for h_dim in H_DIMS {
                             let shape_ok = h_dim == 2048 && N_FF_SHARED == 512;
@@ -714,20 +712,20 @@ mod tests {
                                 on_linux,
                                 fast_shared,
                                 shape_ok,
-                                decode_cap,
+                                decode64,
                                 rows,
                             );
                             assert_eq!(
                                 shexp_route(
                                     on_linux,
                                     fast_shared,
-                                    decode_cap == 64,
+                                    decode64,
                                     rows,
                                     h_dim,
                                     N_FF_SHARED,
                                 ),
                                 expected,
-                                "linux={on_linux} fast={fast_shared} cap={decode_cap} rows={rows} h_dim={h_dim}"
+                                "linux={on_linux} fast={fast_shared} decode64={decode64} rows={rows} h_dim={h_dim}"
                             );
                         }
                     }
@@ -748,7 +746,7 @@ mod tests {
     fn lm_head_route_covers_rows_decode_cap_vocab_dims_and_linux() {
         for on_linux in [false, true] {
             for fast_gemm in [false, true] {
-                for decode_cap in [24usize, 64] {
+                for decode64 in [false, true] {
                     for rows in ROWS {
                         for h_dim in H_DIMS {
                             for n_vocab in VOCABS {
@@ -757,20 +755,20 @@ mod tests {
                                     on_linux,
                                     fast_gemm,
                                     shape_ok,
-                                    decode_cap,
+                                    decode64,
                                     rows,
                                 );
                                 assert_eq!(
                                     lm_head_route(
                                         on_linux,
                                         fast_gemm,
-                                        decode_cap == 64,
+                                        decode64,
                                         rows,
                                         h_dim,
                                         n_vocab,
                                     ),
                                     expected,
-                                    "linux={on_linux} fast={fast_gemm} cap={decode_cap} rows={rows} h_dim={h_dim} vocab={n_vocab}"
+                                    "linux={on_linux} fast={fast_gemm} decode64={decode64} rows={rows} h_dim={h_dim} vocab={n_vocab}"
                                 );
                             }
                         }
@@ -792,7 +790,7 @@ mod tests {
     fn bf16_gemm32_route_covers_rows_decode_cap_shapes_and_linux() {
         for on_linux in [false, true] {
             for enabled in [false, true] {
-                for decode_cap in [24usize, 64] {
+                for decode64 in [false, true] {
                     for rows in ROWS {
                         for (out_dim, in_dim) in [
                             (256usize, 2048usize),
@@ -808,18 +806,18 @@ mod tests {
                             let shape_ok =
                                 (32..=8192).contains(&out_dim) && in_dim > 0 && (in_dim & 63) == 0;
                             let expected =
-                                expected_route(on_linux, enabled, shape_ok, decode_cap, rows);
+                                expected_route(on_linux, enabled, shape_ok, decode64, rows);
                             assert_eq!(
                                 bf16_gemm32_route(
                                     on_linux,
                                     enabled,
-                                    decode_cap == 64,
+                                    decode64,
                                     rows,
                                     out_dim,
                                     in_dim,
                                 ),
                                 expected,
-                                "linux={on_linux} enabled={enabled} cap={decode_cap} rows={rows} out={out_dim} in={in_dim}"
+                                "linux={on_linux} enabled={enabled} decode64={decode64} rows={rows} out={out_dim} in={in_dim}"
                             );
                         }
                     }
@@ -832,7 +830,7 @@ mod tests {
     fn q8_outproj32_route_covers_rows_decode_cap_shapes_and_linux() {
         for on_linux in [false, true] {
             for enabled in [false, true] {
-                for decode_cap in [24usize, 64] {
+                for decode64 in [false, true] {
                     for rows in ROWS {
                         for (out_dim, in_dim) in [
                             (2048usize, 2048usize),
@@ -847,18 +845,18 @@ mod tests {
                                 && in_dim > 0
                                 && (in_dim & 127) == 0;
                             let expected =
-                                expected_route(on_linux, enabled, shape_ok, decode_cap, rows);
+                                expected_route(on_linux, enabled, shape_ok, decode64, rows);
                             assert_eq!(
                                 q8_outproj32_route(
                                     on_linux,
                                     enabled,
-                                    decode_cap == 64,
+                                    decode64,
                                     rows,
                                     out_dim,
                                     in_dim,
                                 ),
                                 expected,
-                                "linux={on_linux} enabled={enabled} cap={decode_cap} rows={rows} out={out_dim} in={in_dim}"
+                                "linux={on_linux} enabled={enabled} decode64={decode64} rows={rows} out={out_dim} in={in_dim}"
                             );
                         }
                     }

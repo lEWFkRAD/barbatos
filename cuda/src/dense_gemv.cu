@@ -4006,14 +4006,14 @@ int32_t barbatos_qwen4_gemm_q6_verify32_f32(
 #endif
 
 #if defined(__linux__)
-// ---- 64-lane helper entry points (rows 25..=64, odd and even) ----
+// ---- 64/128-lane helper entry points (rows 25..=128, odd and even) ----
 // Every helper below keeps the <=32 dispatch of the generic entry points untouched.
 int32_t barbatos_qwen4_shexp_batch64_f32(
     const void* gate, const void* up, const void* down, const uint16_t* gate_inp,
     const void* x_q8, const float* x, float* hidden, float* sig, float* out,
     int32_t rows, int32_t out_dim, int32_t n_ff, int32_t in_dim, void* stream
 ) {
-    if (rows < 25 || rows > 64 || in_dim != 2048 || out_dim != 2048
+    if (rows < 25 || rows > 128 || in_dim != 2048 || out_dim != 2048
         || n_ff != 512 || !gate || !up || !down || !gate_inp || !x_q8 || !x
         || !hidden || !sig || !out) return (int32_t)cudaErrorInvalidValue;
     const unsigned tiles = (unsigned)((rows + 7) / 8);
@@ -4027,7 +4027,7 @@ int32_t barbatos_qwen4_shexp_batch64_f32(
         (const uint8_t*)down, (const float*)hidden, (const float*)sig, out, rows, out_dim);
 }
 
-// Wide Q8_0 preq GEMM for 25..=64 rows: out_dim >= 4096 (LM head) uses the
+// Wide Q8_0 preq GEMM for 25..=128 rows: out_dim >= 4096 (LM head) uses the
 // 4-row-tiled nosmem<4> kernel across blockIdx.y = (rows+31)/32; narrower shapes
 // (attn_out) use the split-K <1,4> 8-row-tiled MMA kernel across (rows+7)/8.
 int32_t barbatos_qwen4_gemm_preq_batch64_f32(
@@ -4039,7 +4039,7 @@ int32_t barbatos_qwen4_gemm_preq_batch64_f32(
     int32_t in_dim,
     void* stream
 ) {
-    if (rows < 25 || rows > 64) return (int32_t)cudaErrorInvalidValue;
+    if (rows < 25 || rows > 128) return (int32_t)cudaErrorInvalidValue;
     if (out_dim <= 0 || in_dim <= 0 || (in_dim & 127) != 0) return (int32_t)cudaErrorInvalidValue;
     if (!w_q8_soa || !x_q8_1 || !out_f32) return (int32_t)cudaErrorInvalidValue;
     if (out_dim >= 4096) {
@@ -4068,7 +4068,7 @@ int32_t barbatos_q8_0_soa_gemm_preq_batch64_f32(
         w_q8_soa, x_q8_1, out_f32, rows, out_dim, in_dim, stream);
 }
 
-// Six-way Q6 preq GEMM for 25..=64 rows: q6<4,2> across blockIdx.y = (rows+31)/32.
+// Six-way Q6 preq GEMM for 25..=128 rows: q6<4,2> across blockIdx.y = (rows+31)/32.
 int32_t barbatos_qwen4_gemm_q6_batch64_f32(
     const void* w0, float* out0, int32_t d0,
     const void* w1, float* out1, int32_t d1,
@@ -4081,7 +4081,7 @@ int32_t barbatos_qwen4_gemm_q6_batch64_f32(
     int32_t in_dim,
     void* stream
 ) {
-    if (rows < 25 || rows > 64) return (int32_t)cudaErrorInvalidValue;
+    if (rows < 25 || rows > 128) return (int32_t)cudaErrorInvalidValue;
     if (in_dim <= 0 || (in_dim & 127) != 0 || !x_q8_1) return (int32_t)cudaErrorInvalidValue;
 
     const void* w[6] = {w0, w1, w2, w3, w4, w5};
@@ -4108,7 +4108,7 @@ int32_t barbatos_qwen4_gemm_q6_batch64_f32(
         (const SmemQ8_1*)x_q8_1, rows, in_dim);
 }
 
-// Wide BF16 GEMM for 25..=64 rows using the rows8 MMA split-K kernel
+// Wide BF16 GEMM for 25..=128 rows using the rows8 MMA split-K kernel
 // across blockIdx.y = (rows+7)/8 (proven 6.78x faster than tile32 at 26..32).
 int32_t barbatos_bf16_gemm_64_f32(
     const uint16_t* w_bf16,
@@ -4119,7 +4119,7 @@ int32_t barbatos_bf16_gemm_64_f32(
     int32_t in_dim,
     void* stream
 ) {
-    if (rows < 25 || rows > 64) return (int32_t)cudaErrorInvalidValue;
+    if (rows < 25 || rows > 128) return (int32_t)cudaErrorInvalidValue;
     if (out_dim < 32 || out_dim > 8192) return (int32_t)cudaErrorInvalidValue;
     if (in_dim <= 0 || (in_dim & 63) != 0) return (int32_t)cudaErrorInvalidValue;
     if (!w_bf16 || !x_f32 || !out_f32) return (int32_t)cudaErrorInvalidValue;
