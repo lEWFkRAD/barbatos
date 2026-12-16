@@ -1597,6 +1597,24 @@ int32_t barbatos_qwen4_ple_gather_f32(
     void* stream
 );
 
+int32_t barbatos_qwen4_ple_gather_q8_0_f32(
+    const uint8_t* table,
+    const uint64_t* row_ids,
+    float* out,
+    int32_t n_rows,
+    uint64_t total_rows,
+    void* stream
+);
+
+int32_t barbatos_qwen4_ple_gather_nvfp4_f32(
+    const uint8_t* table,
+    const uint64_t* row_ids,
+    float* out,
+    int32_t n_rows,
+    uint64_t total_rows,
+    void* stream
+);
+
 int32_t barbatos_qwen4_ple_gate_f32(
     const float* key_normed,
     const float* query_normed,

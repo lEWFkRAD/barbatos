@@ -158,6 +158,14 @@ int32_t barbatos_qwen4_ple_gather_f32(const uint8_t* table, const uint64_t* row_
     return barbatos_metal::set_error(-1, "barbatos_qwen4_ple_gather_f32: not yet implemented on Metal backend");
 }
 
+int32_t barbatos_qwen4_ple_gather_q8_0_f32(const uint8_t* table, const uint64_t* row_ids, float* out, int32_t n_rows, uint64_t total_rows, void* stream) {
+    return barbatos_metal::set_error(-1, "barbatos_qwen4_ple_gather_q8_0_f32: not yet implemented on Metal backend");
+}
+
+int32_t barbatos_qwen4_ple_gather_nvfp4_f32(const uint8_t* table, const uint64_t* row_ids, float* out, int32_t n_rows, uint64_t total_rows, void* stream) {
+    return barbatos_metal::set_error(-1, "barbatos_qwen4_ple_gather_nvfp4_f32: not yet implemented on Metal backend");
+}
+
 int32_t barbatos_qwen4_ple_dilated_conv_add_batch_snap_f32(float* h_inout, const float* gated_raw, const float* gated_normed, const uint16_t* conv_w_f16, const uint64_t* hist_ptrs, float* hist_snaps_all, int32_t batch, int32_t k_steps, int32_t max_snaps, int32_t C, void* stream) {
     return barbatos_metal::set_error(-1, "barbatos_qwen4_ple_dilated_conv_add_batch_snap_f32: not yet implemented on Metal backend");
 }

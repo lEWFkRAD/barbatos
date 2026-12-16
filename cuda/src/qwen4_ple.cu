@@ -4,6 +4,7 @@
 
 #include "barbatos_cuda.h"
 #include "barbatos_pdl.cuh"
+#include "barbatos_ptx_compat.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -95,6 +96,40 @@ __global__ void __launch_bounds__(128) qwen4_ple_gather_bf16_kernel(
     }
     const uint16_t bf_bits = __ldg(reinterpret_cast<const uint16_t*>(table + rid * 256ULL) + d);
     out[(size_t)r * 128 + d] = __uint_as_float((uint32_t)bf_bits << 16);
+}
+
+// GPU-resident PLE table gather + dequantize (NVFP4: 72 B/row = 2 blocks x 36 B -> 128 f32).
+// Each 36-byte NVFP4-64 block matches Barbatos's Blackwell dense/MoE convention:
+//   bytes 0..3 : 4 x UE4M3 positive block-16 scales (codes 0..126; bit 7 masked)
+//   bytes 4..35: 4 sub-blocks x 8 bytes of split-half packed E2M1 nibbles
+//                (byte 4 + 8*s + j: low nibble -> elem 16*s + j, high nibble -> elem 16*s + j + 8).
+// Direct UE4M3 scale (global_scale = 1.0) -> exact 72 B/row = 10.729 GiB for 160M rows.
+// Grid: (n_rows), Block: (128). 100% CUDA-Graph capture safe.
+__global__ void __launch_bounds__(128) qwen4_ple_gather_nvfp4_kernel(
+    const uint8_t* __restrict__ table,
+    const uint64_t* __restrict__ row_ids,
+    float* __restrict__ out,
+    int32_t n_rows,
+    uint64_t total_rows
+) {
+    const int r = blockIdx.x;
+    if (r >= n_rows) return;
+    const int d = threadIdx.x;  // 0..127
+    const uint64_t rid = __ldg(row_ids + r);
+    if (rid >= total_rows) {
+        out[(size_t)r * 128 + d] = 0.0f;
+        return;
+    }
+    const int blk = d >> 6;        // 0..1 (64-element NVFP4 block)
+    const int sub = (d >> 4) & 3;  // 0..3 (16-element sub-block)
+    const int lane = d & 15;       // 0..15 within sub-block
+    const uint8_t* bptr = table + rid * 72ULL + (size_t)blk * 36ULL;
+    const uint8_t sc_code = __ldg(bptr + sub) & 0x7fu;
+    const float scale = __low2float(barbatos_ptx::fp8x2_e4m3_to_half2((uint16_t)sc_code));
+    const uint8_t code_byte = __ldg(bptr + 4 + sub * 8 + (lane & 7));
+    const float2 f2 = __half22float2(barbatos_ptx::fp4x2_to_half2(code_byte));
+    const float q = (lane < 8) ? f2.x : f2.y;
+    out[(size_t)r * 128 + d] = q * scale;
 }
 
 // Compute gated_value[r, s, c] = sigmoid(sign(dot) * sqrt(max(|dot|, 1e-6))) * value[r, c]
@@ -453,9 +488,16 @@ int32_t barbatos_qwen4_ple_gather_f32(
     int32_t is_q8,
     void* stream
 ) {
-    if (n_rows <= 0) return 0;
+    if (n_rows < 0 || is_q8 < 0 || is_q8 > 3) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    if (n_rows == 0) return 0;
     if (table == nullptr || row_ids == nullptr || out == nullptr) {
         return (int32_t)cudaErrorInvalidValue;
+    }
+    if (is_q8 == 3) {
+        return (int32_t)barbatos_launch_pdl(qwen4_ple_gather_nvfp4_kernel, dim3((unsigned)n_rows), dim3(128), 0, stream,
+            table, row_ids, out, n_rows, total_rows);
     }
     if (is_q8 == 2) {
         return (int32_t)barbatos_launch_pdl(qwen4_ple_gather_bf16_kernel, dim3((unsigned)n_rows), dim3(128), 0, stream,
@@ -466,6 +508,40 @@ int32_t barbatos_qwen4_ple_gather_f32(
             table, row_ids, out, n_rows, total_rows);
     }
     return (int32_t)barbatos_launch_pdl(qwen4_ple_gather_q4_0_kernel, dim3((unsigned)n_rows), dim3(128), 0, stream,
+        table, row_ids, out, n_rows, total_rows);
+}
+
+int32_t barbatos_qwen4_ple_gather_q8_0_f32(
+    const uint8_t* table,
+    const uint64_t* row_ids,
+    float* out,
+    int32_t n_rows,
+    uint64_t total_rows,
+    void* stream
+) {
+    if (n_rows < 0) return (int32_t)cudaErrorInvalidValue;
+    if (n_rows == 0) return 0;
+    if (table == nullptr || row_ids == nullptr || out == nullptr) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    return (int32_t)barbatos_launch_pdl(qwen4_ple_gather_q8_0_kernel, dim3((unsigned)n_rows), dim3(128), 0, stream,
+        table, row_ids, out, n_rows, total_rows);
+}
+
+int32_t barbatos_qwen4_ple_gather_nvfp4_f32(
+    const uint8_t* table,
+    const uint64_t* row_ids,
+    float* out,
+    int32_t n_rows,
+    uint64_t total_rows,
+    void* stream
+) {
+    if (n_rows < 0) return (int32_t)cudaErrorInvalidValue;
+    if (n_rows == 0) return 0;
+    if (table == nullptr || row_ids == nullptr || out == nullptr) {
+        return (int32_t)cudaErrorInvalidValue;
+    }
+    return (int32_t)barbatos_launch_pdl(qwen4_ple_gather_nvfp4_kernel, dim3((unsigned)n_rows), dim3(128), 0, stream,
         table, row_ids, out, n_rows, total_rows);
 }
 

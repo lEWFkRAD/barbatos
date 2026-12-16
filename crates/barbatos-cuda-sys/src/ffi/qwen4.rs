@@ -771,6 +771,22 @@ extern "C" {
         is_q8: i32,
         stream: *mut c_void,
     ) -> i32;
+    pub fn barbatos_qwen4_ple_gather_q8_0_f32(
+        table: *const u8,
+        row_ids: *const u64,
+        out: *mut f32,
+        n_rows: i32,
+        total_rows: u64,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_ple_gather_nvfp4_f32(
+        table: *const u8,
+        row_ids: *const u64,
+        out: *mut f32,
+        n_rows: i32,
+        total_rows: u64,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn barbatos_qwen4_ple_gate_f32(
         key_normed: *const f32,
         query_normed: *const f32,

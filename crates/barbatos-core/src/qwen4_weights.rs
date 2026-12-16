@@ -233,9 +233,484 @@ pub enum PleGpuFormat {
     Q4_0 = 0,
     Q8_0 = 1,
     Bf16 = 2,
+    Nvfp4 = 3,
 }
 
-/// Optional GPU-resident Q4_0 / Q8_0 / BF16 PLE n-gram table (`BARBATOS_QWEN4_PLE_VRAM=1` or `BARBATOS_QWEN4_PLE_BF16_FILE`).
+impl PleGpuFormat {
+    /// Bytes per 128-element PLE row for this GPU storage format.
+    pub const fn row_bytes_128(self) -> usize {
+        match self {
+            PleGpuFormat::Q4_0 => 72,
+            PleGpuFormat::Q8_0 => 136,
+            PleGpuFormat::Bf16 => 256,
+            PleGpuFormat::Nvfp4 => 72,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            PleGpuFormat::Q4_0 => "Q4_0",
+            PleGpuFormat::Q8_0 => "Q8_0",
+            PleGpuFormat::Bf16 => "BF16",
+            PleGpuFormat::Nvfp4 => "NVFP4",
+        }
+    }
+}
+
+/// Parse `BARBATOS_QWEN4_PLE_VRAM_FMT` (`bf16` | `q8_0` | `nvfp4` | `q4_0`).
+pub fn parse_ple_vram_fmt(raw: &str) -> Result<PleGpuFormat> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bf16" => Ok(PleGpuFormat::Bf16),
+        "q8_0" | "q8" => Ok(PleGpuFormat::Q8_0),
+        "nvfp4" | "fp4" => Ok(PleGpuFormat::Nvfp4),
+        "q4_0" | "q4" => Ok(PleGpuFormat::Q4_0),
+        other => anyhow::bail!(
+            "unsupported BARBATOS_QWEN4_PLE_VRAM_FMT='{other}' (expected bf16 | q8_0 | nvfp4 | q4_0)"
+        ),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PleVramPlan {
+    DirectFile { path: String, format: PleGpuFormat },
+    QuantizeBf16File { path: String, format: PleGpuFormat },
+    PackDirect { format: PleGpuFormat },
+    PackQuantizeBf16 { format: PleGpuFormat },
+}
+
+fn resolve_ple_vram_plan(
+    ple_nvme_active: bool,
+    ple_vram_flag: bool,
+    vram_fmt: Option<PleGpuFormat>,
+    bf16_file: Option<String>,
+    q8_file: Option<String>,
+    nvfp4_file: Option<String>,
+    pack_row_bytes: usize,
+) -> Result<Option<PleVramPlan>> {
+    if ple_nvme_active {
+        return Ok(None);
+    }
+    if !ple_vram_flag && bf16_file.is_none() && q8_file.is_none() && nvfp4_file.is_none() {
+        return Ok(None);
+    }
+    if let Some(fmt) = vram_fmt {
+        let plan = match fmt {
+            PleGpuFormat::Nvfp4 => {
+                if let Some(path) = nvfp4_file {
+                    PleVramPlan::DirectFile { path, format: PleGpuFormat::Nvfp4 }
+                } else if let Some(path) = bf16_file {
+                    PleVramPlan::QuantizeBf16File { path, format: PleGpuFormat::Nvfp4 }
+                } else if pack_row_bytes == 256 {
+                    PleVramPlan::PackQuantizeBf16 { format: PleGpuFormat::Nvfp4 }
+                } else {
+                    anyhow::bail!(
+                        "BARBATOS_QWEN4_PLE_VRAM_FMT=nvfp4 requires BARBATOS_QWEN4_PLE_NVFP4_FILE, \
+                         BARBATOS_QWEN4_PLE_BF16_FILE, or a BF16 pack PLE section (pack has {pack_row_bytes} B/row)"
+                    );
+                }
+            }
+            PleGpuFormat::Q8_0 => {
+                if let Some(path) = q8_file {
+                    PleVramPlan::DirectFile { path, format: PleGpuFormat::Q8_0 }
+                } else if let Some(path) = bf16_file {
+                    PleVramPlan::QuantizeBf16File { path, format: PleGpuFormat::Q8_0 }
+                } else if pack_row_bytes == 136 {
+                    PleVramPlan::PackDirect { format: PleGpuFormat::Q8_0 }
+                } else if pack_row_bytes == 256 {
+                    PleVramPlan::PackQuantizeBf16 { format: PleGpuFormat::Q8_0 }
+                } else {
+                    anyhow::bail!(
+                        "BARBATOS_QWEN4_PLE_VRAM_FMT=q8_0 requires BARBATOS_QWEN4_PLE_Q8_FILE, \
+                         BARBATOS_QWEN4_PLE_BF16_FILE, or a Q8_0/BF16 pack PLE section (pack has {pack_row_bytes} B/row)"
+                    );
+                }
+            }
+            PleGpuFormat::Bf16 => {
+                if let Some(path) = bf16_file {
+                    PleVramPlan::DirectFile { path, format: PleGpuFormat::Bf16 }
+                } else if pack_row_bytes == 256 {
+                    PleVramPlan::PackDirect { format: PleGpuFormat::Bf16 }
+                } else {
+                    anyhow::bail!(
+                        "BARBATOS_QWEN4_PLE_VRAM_FMT=bf16 requires BARBATOS_QWEN4_PLE_BF16_FILE \
+                         or a BF16 pack PLE section (pack has {pack_row_bytes} B/row)"
+                    );
+                }
+            }
+            PleGpuFormat::Q4_0 => {
+                if let Some(path) = bf16_file {
+                    PleVramPlan::QuantizeBf16File { path, format: PleGpuFormat::Q4_0 }
+                } else if pack_row_bytes == 72 {
+                    PleVramPlan::PackDirect { format: PleGpuFormat::Q4_0 }
+                } else if pack_row_bytes == 256 {
+                    PleVramPlan::PackQuantizeBf16 { format: PleGpuFormat::Q4_0 }
+                } else {
+                    anyhow::bail!(
+                        "BARBATOS_QWEN4_PLE_VRAM_FMT=q4_0 requires a Q4_0/BF16 pack PLE section \
+                         or BARBATOS_QWEN4_PLE_BF16_FILE (pack has {pack_row_bytes} B/row)"
+                    );
+                }
+            }
+        };
+        return Ok(Some(plan));
+    }
+
+    if let Some(path) = nvfp4_file {
+        return Ok(Some(PleVramPlan::DirectFile {
+            path,
+            format: PleGpuFormat::Nvfp4,
+        }));
+    }
+    if let Some(path) = q8_file {
+        return Ok(Some(PleVramPlan::DirectFile {
+            path,
+            format: PleGpuFormat::Q8_0,
+        }));
+    }
+    if let Some(path) = bf16_file {
+        return Ok(Some(PleVramPlan::DirectFile {
+            path,
+            format: PleGpuFormat::Bf16,
+        }));
+    }
+    let pack_fmt = match pack_row_bytes {
+        256 => PleGpuFormat::Bf16,
+        136 => PleGpuFormat::Q8_0,
+        72 => PleGpuFormat::Q4_0,
+        _ => return Ok(None),
+    };
+    Ok(Some(PleVramPlan::PackDirect { format: pack_fmt }))
+}
+
+const PLE_NVFP4_UE4M3: [f32; 127] = {
+    let mut t = [0.0f32; 127];
+    let mut b = 0usize;
+    while b < 127 {
+        let e = (b >> 3) & 15;
+        let m = b & 7;
+        t[b] = if e == 0 {
+            (m as f32) * (1.0f32 / 512.0f32)
+        } else {
+            f32::from_bits(((e as u32 + 120u32) << 23) | ((m as u32) << 20))
+        };
+        b += 1;
+    }
+    t
+};
+
+const PLE_NVFP4_INV_UE4M3: [f32; 127] = {
+    let mut t = [0.0f32; 127];
+    let mut b = 1usize;
+    while b < 127 {
+        t[b] = 1.0f32 / PLE_NVFP4_UE4M3[b];
+        b += 1;
+    }
+    t
+};
+
+const PLE_NVFP4_E2M1_MAG: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+const PLE_NVFP4_CAND_OFFSETS: [i32; 8] = [0, 1, -1, 2, 3, 4, 5, -2];
+
+#[inline]
+fn ple_quant_worker_count(n_rows: usize) -> usize {
+    if n_rows < 256 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 24)
+        .min((n_rows / 64).max(1))
+}
+
+#[inline]
+fn bf16_le_to_f32(lo: u8, hi: u8) -> f32 {
+    f32::from_bits((u16::from_le_bytes([lo, hi]) as u32) << 16)
+}
+
+fn quantize_ple_bf16_slice_to_q8_0(bf16_bytes: &[u8], out_q8: &mut [u8]) {
+    let n_rows = bf16_bytes.len() / 256;
+    for r in 0..n_rows {
+        let src_row = &bf16_bytes[r * 256..(r + 1) * 256];
+        let dst_row = &mut out_q8[r * 136..(r + 1) * 136];
+        for blk in 0..4usize {
+            let mut vals = [0.0f32; 32];
+            let mut amax = 0.0f32;
+            let src_b = &src_row[blk * 64..(blk + 1) * 64];
+            for j in 0..32usize {
+                let v = bf16_le_to_f32(src_b[j * 2], src_b[j * 2 + 1]);
+                vals[j] = v;
+                let a = v.abs();
+                if a > amax {
+                    amax = a;
+                }
+            }
+            let d_bits = f32_to_f16_bits(amax / 127.0);
+            let d_f16 = nvfp4_dense::fp16_to_f32(d_bits);
+            let inv_d = if d_f16 > 0.0 && d_f16.is_finite() {
+                1.0 / d_f16
+            } else {
+                0.0
+            };
+            let dst_b = &mut dst_row[blk * 34..(blk + 1) * 34];
+            let db = d_bits.to_le_bytes();
+            dst_b[0] = db[0];
+            dst_b[1] = db[1];
+            for j in 0..32usize {
+                let q = (vals[j] * inv_d).round().clamp(-127.0, 127.0) as i8;
+                dst_b[2 + j] = q as u8;
+            }
+        }
+    }
+}
+
+/// Quantize raw BF16 PLE rows (`[n_rows, 128]` = `n_rows * 256` bytes) into Q8_0
+/// (`[n_rows, 4 blocks x 34 B]` = `n_rows * 136` bytes), matching `qwen4_ple_gather_q8_0_kernel`.
+pub fn quantize_ple_bf16_rows_to_q8_0(bf16_bytes: &[u8], out_q8: &mut [u8]) -> Result<()> {
+    if bf16_bytes.len() % 256 != 0 {
+        anyhow::bail!(
+            "PLE BF16 input len {} not a multiple of 256 bytes/row",
+            bf16_bytes.len()
+        );
+    }
+    let n_rows = bf16_bytes.len() / 256;
+    if out_q8.len() != n_rows * 136 {
+        anyhow::bail!(
+            "PLE Q8_0 output len {} != {} rows * 136",
+            out_q8.len(),
+            n_rows
+        );
+    }
+    let workers = ple_quant_worker_count(n_rows);
+    if workers <= 1 {
+        quantize_ple_bf16_slice_to_q8_0(bf16_bytes, out_q8);
+        return Ok(());
+    }
+    let chunk_rows = (n_rows + workers - 1) / workers;
+    std::thread::scope(|s| {
+        let mut out_rem = out_q8;
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let take = (n_rows - r0).min(chunk_rows);
+            let src = &bf16_bytes[r0 * 256..(r0 + take) * 256];
+            let (dst, next) = out_rem.split_at_mut(take * 136);
+            out_rem = next;
+            r0 += take;
+            s.spawn(move || quantize_ple_bf16_slice_to_q8_0(src, dst));
+        }
+    });
+    Ok(())
+}
+
+fn quantize_ple_bf16_slice_to_nvfp4(bf16_bytes: &[u8], out_nvfp4: &mut [u8]) {
+    let n_rows = bf16_bytes.len() / 256;
+    for r in 0..n_rows {
+        let src_row = &bf16_bytes[r * 256..(r + 1) * 256];
+        let dst_row = &mut out_nvfp4[r * 72..(r + 1) * 72];
+        for blk in 0..2usize {
+            let dst_b = &mut dst_row[blk * 36..(blk + 1) * 36];
+            for sub in 0..4usize {
+                let mut v = [0.0f32; 16];
+                let mut abmax = 0.0f32;
+                let src_s = &src_row[(blk * 64 + sub * 16) * 2..(blk * 64 + sub * 16 + 16) * 2];
+                for j in 0..16usize {
+                    let x = bf16_le_to_f32(src_s[j * 2], src_s[j * 2 + 1]);
+                    v[j] = x;
+                    let a = x.abs();
+                    if a > abmax {
+                        abmax = a;
+                    }
+                }
+                if !(abmax > 0.0) || !abmax.is_finite() {
+                    dst_b[sub] = 0;
+                    dst_b[4 + sub * 8..4 + sub * 8 + 8].fill(0);
+                    continue;
+                }
+                let c0 = nvfp4_dense::ue4m3_round(abmax / 6.0) as i32;
+                let mut best_err = f32::INFINITY;
+                let mut best_code = c0.clamp(0, 126) as u8;
+                for &delta in &PLE_NVFP4_CAND_OFFSETS {
+                    let c = (c0 + delta).clamp(0, 126) as u8;
+                    let sd = PLE_NVFP4_UE4M3[c as usize];
+                    let inv = PLE_NVFP4_INV_UE4M3[c as usize];
+                    let mut err = 0.0f32;
+                    for &x in &v {
+                        let q = nvfp4_dense::e2m1_round(x * inv);
+                        let mag = PLE_NVFP4_E2M1_MAG[(q & 7) as usize] * sd;
+                        let rec = if q & 8 != 0 { -mag } else { mag };
+                        let diff = rec - x;
+                        err += diff * diff;
+                        if err >= best_err {
+                            break;
+                        }
+                    }
+                    if err < best_err {
+                        best_err = err;
+                        best_code = c;
+                    }
+                }
+                dst_b[sub] = best_code;
+                let inv = PLE_NVFP4_INV_UE4M3[best_code as usize];
+                let mut q = [0u8; 16];
+                for j in 0..16usize {
+                    q[j] = nvfp4_dense::e2m1_round(v[j] * inv);
+                }
+                for j in 0..8usize {
+                    dst_b[4 + sub * 8 + j] = (q[j] & 0x0f) | ((q[j + 8] & 0x0f) << 4);
+                }
+            }
+        }
+    }
+}
+
+/// Quantize raw BF16 PLE rows (`[n_rows, 128]` = `n_rows * 256` bytes) into NVFP4
+/// (`[n_rows, 2 blocks x 36 B]` = `n_rows * 72` bytes, direct UE4M3 block-16 scales + E2M1 nibbles),
+/// matching `qwen4_ple_gather_nvfp4_kernel`.
+pub fn quantize_ple_bf16_rows_to_nvfp4(bf16_bytes: &[u8], out_nvfp4: &mut [u8]) -> Result<()> {
+    if bf16_bytes.len() % 256 != 0 {
+        anyhow::bail!(
+            "PLE BF16 input len {} not a multiple of 256 bytes/row",
+            bf16_bytes.len()
+        );
+    }
+    let n_rows = bf16_bytes.len() / 256;
+    if out_nvfp4.len() != n_rows * 72 {
+        anyhow::bail!(
+            "PLE NVFP4 output len {} != {} rows * 72",
+            out_nvfp4.len(),
+            n_rows
+        );
+    }
+    let workers = ple_quant_worker_count(n_rows);
+    if workers <= 1 {
+        quantize_ple_bf16_slice_to_nvfp4(bf16_bytes, out_nvfp4);
+        return Ok(());
+    }
+    let chunk_rows = (n_rows + workers - 1) / workers;
+    std::thread::scope(|s| {
+        let mut out_rem = out_nvfp4;
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let take = (n_rows - r0).min(chunk_rows);
+            let src = &bf16_bytes[r0 * 256..(r0 + take) * 256];
+            let (dst, next) = out_rem.split_at_mut(take * 72);
+            out_rem = next;
+            r0 += take;
+            s.spawn(move || quantize_ple_bf16_slice_to_nvfp4(src, dst));
+        }
+    });
+    Ok(())
+}
+
+fn quantize_ple_bf16_slice_to_q4_0(bf16_bytes: &[u8], out_q4: &mut [u8]) {
+    let n_rows = bf16_bytes.len() / 256;
+    for r in 0..n_rows {
+        let src_row = &bf16_bytes[r * 256..(r + 1) * 256];
+        let dst_row = &mut out_q4[r * 72..(r + 1) * 72];
+        for blk in 0..4usize {
+            let mut vals = [0.0f32; 32];
+            let mut amax = 0.0f32;
+            let src_b = &src_row[blk * 64..(blk + 1) * 64];
+            for j in 0..32usize {
+                let v = bf16_le_to_f32(src_b[j * 2], src_b[j * 2 + 1]);
+                vals[j] = v;
+                let a = v.abs();
+                if a > amax {
+                    amax = a;
+                }
+            }
+            let d_bits = f32_to_f16_bits(amax / 7.0);
+            let d_f16 = nvfp4_dense::fp16_to_f32(d_bits);
+            let inv_d = if d_f16 > 0.0 && d_f16.is_finite() {
+                1.0 / d_f16
+            } else {
+                0.0
+            };
+            let dst_b = &mut dst_row[blk * 18..(blk + 1) * 18];
+            let db = d_bits.to_le_bytes();
+            dst_b[0] = db[0];
+            dst_b[1] = db[1];
+            for j in 0..16usize {
+                let lo = ((vals[j] * inv_d).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                let hi = ((vals[j + 16] * inv_d).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                dst_b[2 + j] = (lo & 0x0f) | ((hi & 0x0f) << 4);
+            }
+        }
+    }
+}
+
+/// Quantize raw BF16 PLE rows (`n_rows * 256` bytes) into Q4_0 (`n_rows * 72` bytes),
+/// matching `qwen4_ple_gather_q4_0_kernel`.
+pub fn quantize_ple_bf16_rows_to_q4_0(bf16_bytes: &[u8], out_q4: &mut [u8]) -> Result<()> {
+    if bf16_bytes.len() % 256 != 0 {
+        anyhow::bail!(
+            "PLE BF16 input len {} not a multiple of 256 bytes/row",
+            bf16_bytes.len()
+        );
+    }
+    let n_rows = bf16_bytes.len() / 256;
+    if out_q4.len() != n_rows * 72 {
+        anyhow::bail!(
+            "PLE Q4_0 output len {} != {} rows * 72",
+            out_q4.len(),
+            n_rows
+        );
+    }
+    let workers = ple_quant_worker_count(n_rows);
+    if workers <= 1 {
+        quantize_ple_bf16_slice_to_q4_0(bf16_bytes, out_q4);
+        return Ok(());
+    }
+    let chunk_rows = (n_rows + workers - 1) / workers;
+    std::thread::scope(|s| {
+        let mut out_rem = out_q4;
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let take = (n_rows - r0).min(chunk_rows);
+            let src = &bf16_bytes[r0 * 256..(r0 + take) * 256];
+            let (dst, next) = out_rem.split_at_mut(take * 72);
+            out_rem = next;
+            r0 += take;
+            s.spawn(move || quantize_ple_bf16_slice_to_q4_0(src, dst));
+        }
+    });
+    Ok(())
+}
+
+/// Decode one 136-byte Q8_0 PLE row into 128 f32 elements (bit-exact match to GPU kernel).
+pub fn dequantize_ple_q8_0_row(row_bytes: &[u8], out: &mut [f32; 128]) {
+    debug_assert_eq!(row_bytes.len(), 136);
+    for blk in 0..4usize {
+        let b = &row_bytes[blk * 34..(blk + 1) * 34];
+        let d = nvfp4_dense::fp16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+        let base = blk * 32;
+        for j in 0..32usize {
+            out[base + j] = (b[2 + j] as i8) as f32 * d;
+        }
+    }
+}
+
+/// Decode one 72-byte NVFP4 PLE row into 128 f32 elements (bit-exact match to GPU kernel).
+pub fn dequantize_ple_nvfp4_row(row_bytes: &[u8], out: &mut [f32; 128]) {
+    debug_assert_eq!(row_bytes.len(), 72);
+    for blk in 0..2usize {
+        let b = &row_bytes[blk * 36..(blk + 1) * 36];
+        let blk_base = blk * 64;
+        for sub in 0..4usize {
+            let sc = nvfp4_dense::ue4m3_to_f32(b[sub] & 0x7f);
+            let sub_base = blk_base + sub * 16;
+            for j in 0..8usize {
+                let byte = b[4 + sub * 8 + j];
+                out[sub_base + j] = nvfp4_dense::e2m1_to_f32(byte & 0x0f) * sc;
+                out[sub_base + j + 8] = nvfp4_dense::e2m1_to_f32(byte >> 4) * sc;
+            }
+        }
+    }
+}
+
+/// Optional GPU-resident Q4_0 / Q8_0 / BF16 / NVFP4 PLE n-gram table
+/// (`BARBATOS_QWEN4_PLE_VRAM=1`, `BARBATOS_QWEN4_PLE_BF16_FILE`, `BARBATOS_QWEN4_PLE_Q8_FILE`,
+/// or `BARBATOS_QWEN4_PLE_NVFP4_FILE`, with optional `BARBATOS_QWEN4_PLE_VRAM_FMT`).
 /// Eliminates CPU random DRAM gathers + pageable H2D copies on every decode/Batch/BatchSpec/prefill step
 /// and frees the 10.73 GiB anonymous host RAM PLE cache.
 pub struct Qwen4PleGpuTable {
@@ -1160,59 +1635,92 @@ impl Qwen4Weights {
         pack.drop_weights_page_cache();
 
         // Optional GPU-resident PLE table:
-        // 1. `BARBATOS_QWEN4_PLE_BF16_FILE=<path>`: streams an unquantized raw BF16 PLE table
-        //    (`total_rows * 256` bytes, 38.15 GiB for Qwen4-35B) straight to GPU VRAM via a 16 MiB
-        //    pinned staging buffer, overriding the pack's quantized Q4_0/Q8_0 PLE section!
-        // 2. `BARBATOS_QWEN4_PLE_VRAM=1`: streams the pack's own Q4_0/Q8_0/BF16 PLE section to VRAM.
-        let ple_bf16_file = std::env::var("BARBATOS_QWEN4_PLE_BF16_FILE")
+        // 1. `BARBATOS_QWEN4_PLE_NVME_FILE=<path>` takes precedence over everything below:
+        //    the PLE table stays on NVMe and never enters VRAM.
+        // 2. `BARBATOS_QWEN4_PLE_NVFP4_FILE=<path>` / `BARBATOS_QWEN4_PLE_Q8_FILE=<path>`:
+        //    instant sequential upload of pre-quantized NVFP4 (72 B/row, 10.73 GiB) or Q8_0 (136 B/row, 20.27 GiB).
+        // 3. `BARBATOS_QWEN4_PLE_BF16_FILE=<path>`: raw BF16 PLE table (`total_rows * 256` B, 38.15 GiB);
+        //    combined with `BARBATOS_QWEN4_PLE_VRAM_FMT=bf16|q8_0|nvfp4|q4_0` (default `bf16`), either streams
+        //    raw BF16 or stream-quantizes in chunks on the fly directly to VRAM!
+        // 4. `BARBATOS_QWEN4_PLE_VRAM=1`: streams the pack's own Q4_0/Q8_0/BF16 PLE section to VRAM.
+        let env_nonempty = |key: &str| -> Option<String> {
+            std::env::var(key)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let ple_bf16_file = env_nonempty("BARBATOS_QWEN4_PLE_BF16_FILE");
+        let ple_q8_file = env_nonempty("BARBATOS_QWEN4_PLE_Q8_FILE");
+        let ple_nvfp4_file = env_nonempty("BARBATOS_QWEN4_PLE_NVFP4_FILE");
+        let ple_vram_fmt = match env_nonempty("BARBATOS_QWEN4_PLE_VRAM_FMT") {
+            Some(raw) => Some(parse_ple_vram_fmt(&raw)?),
+            None => None,
+        };
+        let ple_vram_flag = std::env::var("BARBATOS_QWEN4_PLE_VRAM")
             .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        // 3. `BARBATOS_QWEN4_PLE_NVME_FILE=<path>` takes precedence over both above: the PLE
-        //    table stays on NVMe (streamed on demand by the pack reader) and never enters VRAM.
-        let ple_vram_requested = !pack.ple_nvme_active()
-            && (ple_bf16_file.is_some()
-                || std::env::var("BARBATOS_QWEN4_PLE_VRAM")
-                    .ok()
-                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")));
-        let ple_table_gpu = if ple_vram_requested {
-            if let Some(ref ple_spec) = g.ple {
-                if let Some(ref bf16_path) = ple_bf16_file {
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
+        let ple_table_gpu = if let Some(ref ple_spec) = g.ple {
+            let plan = resolve_ple_vram_plan(
+                pack.ple_nvme_active(),
+                ple_vram_flag,
+                ple_vram_fmt,
+                ple_bf16_file,
+                ple_q8_file,
+                ple_nvfp4_file,
+                ple_spec.row_bytes,
+            )?;
+            match plan {
+                None => {
+                    if !pack.ple_nvme_active() && ple_vram_flag {
+                        eprintln!(
+                            "[ple-vram] unsupported PLE shape dim={} row_bytes={} n_embd={}; falling back to host RAM",
+                            ple_spec.dim, ple_spec.row_bytes, g.n_embd
+                        );
+                    }
+                    None
+                }
+                Some(PleVramPlan::DirectFile { path, format }) => {
                     if ple_spec.dim != 128 || g.n_embd != 16 * 128 {
                         anyhow::bail!(
-                            "BARBATOS_QWEN4_PLE_BF16_FILE requires PLE dim=128 and n_embd=2048 (got dim={}, n_embd={})",
+                            "GPU-resident {} PLE file requires PLE dim=128 and n_embd=2048 (got dim={}, n_embd={})",
+                            format.label(),
                             ple_spec.dim,
                             g.n_embd
                         );
                     }
+                    let row_bytes = format.row_bytes_128();
                     let expected_bytes = usize::try_from(
                         ple_spec
                             .total_rows
-                            .checked_mul(256)
-                            .ok_or_else(|| anyhow!("BF16 PLE VRAM size overflow"))?,
+                            .checked_mul(row_bytes as u64)
+                            .ok_or_else(|| anyhow!("{} PLE VRAM size overflow", format.label()))?,
                     )?;
-                    let meta = std::fs::metadata(bf16_path).with_context(|| {
-                        format!("reading metadata for BARBATOS_QWEN4_PLE_BF16_FILE={bf16_path}")
+                    let meta = std::fs::metadata(&path).with_context(|| {
+                        format!("reading metadata for {} PLE file={path}", format.label())
                     })?;
                     if meta.len() as usize != expected_bytes {
                         anyhow::bail!(
-                            "BARBATOS_QWEN4_PLE_BF16_FILE={bf16_path} size {} != expected {} ({} rows x 256 B)",
+                            "{} PLE file={path} size {} != expected {} ({} rows x {} B)",
+                            format.label(),
                             meta.len(),
                             expected_bytes,
-                            ple_spec.total_rows
+                            ple_spec.total_rows,
+                            row_bytes
                         );
                     }
                     let t0 = std::time::Instant::now();
                     let mut dev_buf = DeviceBuf::alloc(expected_bytes).with_context(|| {
                         format!(
-                            "allocating {:.2} GiB VRAM for GPU-resident BF16 PLE table",
-                            expected_bytes as f64 / GIB
+                            "allocating {:.2} GiB VRAM for GPU-resident {} PLE table",
+                            expected_bytes as f64 / GIB,
+                            format.label()
                         )
                     })?;
                     const CHUNK: usize = 16 * 1024 * 1024;
                     let mut pinned = PinnedBuf::alloc(CHUNK.min(expected_bytes.max(1)))?;
-                    let mut file = std::fs::File::open(bf16_path).with_context(|| {
-                        format!("opening BARBATOS_QWEN4_PLE_BF16_FILE={bf16_path}")
+                    let mut file = std::fs::File::open(&path).with_context(|| {
+                        format!("opening {} PLE file={path}", format.label())
                     })?;
                     let base_ptr = dev_buf.as_mut_ptr() as *mut u8;
                     let st = stream.raw();
@@ -1235,8 +1743,9 @@ impl Qwen4Weights {
                     let secs = t0.elapsed().as_secs_f64();
                     let gib = expected_bytes as f64 / GIB;
                     eprintln!(
-                        "[ple-vram] loaded {gib:.2} GiB PLE table ({} rows, BF16 from {bf16_path}) directly to GPU VRAM in {secs:.2}s ({:.2} GiB/s)",
+                        "[ple-vram] loaded {gib:.2} GiB PLE table ({} rows, {} from {path}) directly to GPU VRAM in {secs:.2}s ({:.2} GiB/s)",
                         ple_spec.total_rows,
+                        format.label(),
                         gib / secs.max(1e-6),
                     );
                     vram += expected_bytes;
@@ -1244,35 +1753,210 @@ impl Qwen4Weights {
                         buf: dev_buf,
                         total_rows: ple_spec.total_rows,
                         dim: ple_spec.dim,
-                        row_bytes: 256,
-                        format: PleGpuFormat::Bf16,
+                        row_bytes,
+                        format,
                     })
-                } else if ple_spec.dim == 128
-                    && (ple_spec.row_bytes == 72
-                        || ple_spec.row_bytes == 136
-                        || ple_spec.row_bytes == 256)
-                    && g.n_embd == 16 * 128
-                {
-                    let total_bytes = usize::try_from(
+                }
+                Some(PleVramPlan::QuantizeBf16File { path, format }) => {
+                    if ple_spec.dim != 128 || g.n_embd != 16 * 128 {
+                        anyhow::bail!(
+                            "BARBATOS_QWEN4_PLE_BF16_FILE requires PLE dim=128 and n_embd=2048 (got dim={}, n_embd={})",
+                            ple_spec.dim,
+                            g.n_embd
+                        );
+                    }
+                    let expected_src_bytes = ple_spec
+                        .total_rows
+                        .checked_mul(256)
+                        .ok_or_else(|| anyhow!("BF16 PLE source size overflow"))?;
+                    let dst_row_bytes = format.row_bytes_128();
+                    let total_dst_bytes = usize::try_from(
                         ple_spec
                             .total_rows
-                            .checked_mul(ple_spec.row_bytes as u64)
-                            .ok_or_else(|| anyhow!("PLE VRAM size overflow"))?,
+                            .checked_mul(dst_row_bytes as u64)
+                            .ok_or_else(|| anyhow!("{} PLE VRAM size overflow", format.label()))?,
                     )?;
+                    let meta = std::fs::metadata(&path).with_context(|| {
+                        format!("reading metadata for BARBATOS_QWEN4_PLE_BF16_FILE={path}")
+                    })?;
+                    if meta.len() != expected_src_bytes {
+                        anyhow::bail!(
+                            "BARBATOS_QWEN4_PLE_BF16_FILE={path} size {} != expected {} ({} rows x 256 B)",
+                            meta.len(),
+                            expected_src_bytes,
+                            ple_spec.total_rows
+                        );
+                    }
                     let t0 = std::time::Instant::now();
-                    let mut dev_buf = DeviceBuf::alloc(total_bytes)
-                        .with_context(|| format!("allocating {:.2} GiB VRAM for GPU-resident PLE table", total_bytes as f64 / GIB))?;
-                    const CHUNK: usize = 16 * 1024 * 1024;
-                    let mut pinned = PinnedBuf::alloc(CHUNK.min(total_bytes.max(1)))?;
+                    let mut dev_buf = DeviceBuf::alloc(total_dst_bytes).with_context(|| {
+                        format!(
+                            "allocating {:.2} GiB VRAM for GPU-resident {} PLE table",
+                            total_dst_bytes as f64 / GIB,
+                            format.label()
+                        )
+                    })?;
+                    const CHUNK_ROWS: usize = 131_072; // 32 MiB raw BF16 per streaming chunk
+                    let max_chunk_rows = CHUNK_ROWS.min(usize::try_from(ple_spec.total_rows)?.max(1));
+                    let mut src_chunk = vec![0u8; max_chunk_rows * 256];
+                    let mut pinned = PinnedBuf::alloc((max_chunk_rows * dst_row_bytes).max(1))?;
+                    let mut file = std::fs::File::open(&path).with_context(|| {
+                        format!("opening BARBATOS_QWEN4_PLE_BF16_FILE={path}")
+                    })?;
                     let base_ptr = dev_buf.as_mut_ptr() as *mut u8;
                     let st = stream.raw();
-                    pack.stream_ple_section_chunks(CHUNK, |off, slice| {
-                        pinned.as_mut_slice()[..slice.len()].copy_from_slice(slice);
+                    let mut rows_done = 0u64;
+                    while rows_done < ple_spec.total_rows {
+                        let take_rows = ((ple_spec.total_rows - rows_done) as usize).min(max_chunk_rows);
+                        let src_slice = &mut src_chunk[..take_rows * 256];
+                        use std::io::Read as _;
+                        file.read_exact(src_slice)?;
+                        let dst_bytes = take_rows * dst_row_bytes;
+                        let dst_slice = &mut pinned.as_mut_slice()[..dst_bytes];
+                        match format {
+                            PleGpuFormat::Q8_0 => quantize_ple_bf16_rows_to_q8_0(src_slice, dst_slice)?,
+                            PleGpuFormat::Nvfp4 => quantize_ple_bf16_rows_to_nvfp4(src_slice, dst_slice)?,
+                            PleGpuFormat::Q4_0 => quantize_ple_bf16_rows_to_q4_0(src_slice, dst_slice)?,
+                            PleGpuFormat::Bf16 => dst_slice.copy_from_slice(src_slice),
+                        }
+                        let dst_off = (rows_done as usize) * dst_row_bytes;
                         check(unsafe {
                             ffi::barbatos_cuda_memcpy_h2d_async(
-                                base_ptr.add(off) as *mut std::ffi::c_void,
+                                base_ptr.add(dst_off) as *mut std::ffi::c_void,
                                 pinned.as_slice().as_ptr() as *const std::ffi::c_void,
-                                slice.len(),
+                                dst_bytes,
+                                st,
+                            )
+                        })?;
+                        stream.sync()?;
+                        rows_done += take_rows as u64;
+                    }
+                    let secs = t0.elapsed().as_secs_f64();
+                    let gib = total_dst_bytes as f64 / GIB;
+                    let src_gib = expected_src_bytes as f64 / GIB;
+                    eprintln!(
+                        "[ple-vram] stream-quantized {src_gib:.2} GiB BF16 -> {gib:.2} GiB {} ({} rows, {} B/row from {path}) to GPU VRAM in {secs:.2}s ({:.2} GiB/s src)",
+                        format.label(),
+                        ple_spec.total_rows,
+                        dst_row_bytes,
+                        src_gib / secs.max(1e-6),
+                    );
+                    vram += total_dst_bytes;
+                    Some(Qwen4PleGpuTable {
+                        buf: dev_buf,
+                        total_rows: ple_spec.total_rows,
+                        dim: ple_spec.dim,
+                        row_bytes: dst_row_bytes,
+                        format,
+                    })
+                }
+                Some(PleVramPlan::PackDirect { format }) => {
+                    if ple_spec.dim != 128 || g.n_embd != 16 * 128 {
+                        eprintln!(
+                            "[ple-vram] unsupported PLE shape dim={} row_bytes={} n_embd={}; falling back to host RAM",
+                            ple_spec.dim, ple_spec.row_bytes, g.n_embd
+                        );
+                        None
+                    } else {
+                        let total_bytes = usize::try_from(
+                            ple_spec
+                                .total_rows
+                                .checked_mul(ple_spec.row_bytes as u64)
+                                .ok_or_else(|| anyhow!("PLE VRAM size overflow"))?,
+                        )?;
+                        let t0 = std::time::Instant::now();
+                        let mut dev_buf = DeviceBuf::alloc(total_bytes).with_context(|| {
+                            format!(
+                                "allocating {:.2} GiB VRAM for GPU-resident PLE table",
+                                total_bytes as f64 / GIB
+                            )
+                        })?;
+                        const CHUNK: usize = 16 * 1024 * 1024;
+                        let mut pinned = PinnedBuf::alloc(CHUNK.min(total_bytes.max(1)))?;
+                        let base_ptr = dev_buf.as_mut_ptr() as *mut u8;
+                        let st = stream.raw();
+                        pack.stream_ple_section_chunks(CHUNK, |off, slice| {
+                            pinned.as_mut_slice()[..slice.len()].copy_from_slice(slice);
+                            check(unsafe {
+                                ffi::barbatos_cuda_memcpy_h2d_async(
+                                    base_ptr.add(off) as *mut std::ffi::c_void,
+                                    pinned.as_slice().as_ptr() as *const std::ffi::c_void,
+                                    slice.len(),
+                                    st,
+                                )
+                            })?;
+                            stream.sync()?;
+                            Ok(())
+                        })?;
+                        let secs = t0.elapsed().as_secs_f64();
+                        let gib = total_bytes as f64 / GIB;
+                        eprintln!(
+                            "[ple-vram] loaded {gib:.2} GiB PLE table ({} rows, {}) directly to GPU VRAM in {secs:.2}s ({:.2} GiB/s)",
+                            ple_spec.total_rows,
+                            format.label(),
+                            gib / secs.max(1e-6),
+                        );
+                        vram += total_bytes;
+                        Some(Qwen4PleGpuTable {
+                            buf: dev_buf,
+                            total_rows: ple_spec.total_rows,
+                            dim: ple_spec.dim,
+                            row_bytes: ple_spec.row_bytes,
+                            format,
+                        })
+                    }
+                }
+                Some(PleVramPlan::PackQuantizeBf16 { format }) => {
+                    if ple_spec.dim != 128 || g.n_embd != 16 * 128 {
+                        anyhow::bail!(
+                            "GPU-resident {} PLE stream-quantization requires PLE dim=128 and n_embd=2048 (got dim={}, n_embd={})",
+                            format.label(),
+                            ple_spec.dim,
+                            g.n_embd
+                        );
+                    }
+                    let dst_row_bytes = format.row_bytes_128();
+                    let total_dst_bytes = usize::try_from(
+                        ple_spec
+                            .total_rows
+                            .checked_mul(dst_row_bytes as u64)
+                            .ok_or_else(|| anyhow!("{} PLE VRAM size overflow", format.label()))?,
+                    )?;
+                    let t0 = std::time::Instant::now();
+                    let mut dev_buf = DeviceBuf::alloc(total_dst_bytes).with_context(|| {
+                        format!(
+                            "allocating {:.2} GiB VRAM for GPU-resident {} PLE table",
+                            total_dst_bytes as f64 / GIB,
+                            format.label()
+                        )
+                    })?;
+                    const CHUNK_ROWS: usize = 131_072; // 32 MiB BF16 (exact multiple of 256 B/row)
+                    const CHUNK_SRC_BYTES: usize = CHUNK_ROWS * 256;
+                    let mut pinned = PinnedBuf::alloc((CHUNK_ROWS * dst_row_bytes).max(1))?;
+                    let base_ptr = dev_buf.as_mut_ptr() as *mut u8;
+                    let st = stream.raw();
+                    pack.stream_ple_section_chunks(CHUNK_SRC_BYTES, |src_off, slice| {
+                        if src_off % 256 != 0 || slice.len() % 256 != 0 {
+                            anyhow::bail!(
+                                "pack BF16 PLE chunk misaligned: off={src_off} len={}",
+                                slice.len()
+                            );
+                        }
+                        let row_off = src_off / 256;
+                        let take_rows = slice.len() / 256;
+                        let dst_bytes = take_rows * dst_row_bytes;
+                        let dst_slice = &mut pinned.as_mut_slice()[..dst_bytes];
+                        match format {
+                            PleGpuFormat::Q8_0 => quantize_ple_bf16_rows_to_q8_0(slice, dst_slice)?,
+                            PleGpuFormat::Nvfp4 => quantize_ple_bf16_rows_to_nvfp4(slice, dst_slice)?,
+                            PleGpuFormat::Q4_0 => quantize_ple_bf16_rows_to_q4_0(slice, dst_slice)?,
+                            PleGpuFormat::Bf16 => dst_slice.copy_from_slice(slice),
+                        }
+                        let dst_off = row_off * dst_row_bytes;
+                        check(unsafe {
+                            ffi::barbatos_cuda_memcpy_h2d_async(
+                                base_ptr.add(dst_off) as *mut std::ffi::c_void,
+                                pinned.as_slice().as_ptr() as *const std::ffi::c_void,
+                                dst_bytes,
                                 st,
                             )
                         })?;
@@ -1280,34 +1964,22 @@ impl Qwen4Weights {
                         Ok(())
                     })?;
                     let secs = t0.elapsed().as_secs_f64();
-                    let gib = total_bytes as f64 / GIB;
-                    let (format, label) = match ple_spec.row_bytes {
-                        256 => (PleGpuFormat::Bf16, "BF16"),
-                        136 => (PleGpuFormat::Q8_0, "Q8_0"),
-                        _ => (PleGpuFormat::Q4_0, "Q4_0"),
-                    };
+                    let gib = total_dst_bytes as f64 / GIB;
                     eprintln!(
-                        "[ple-vram] loaded {gib:.2} GiB PLE table ({} rows, {label}) directly to GPU VRAM in {secs:.2}s ({:.2} GiB/s)",
+                        "[ple-vram] stream-quantized pack BF16 -> {gib:.2} GiB {} ({} rows, {} B/row) to GPU VRAM in {secs:.2}s",
+                        format.label(),
                         ple_spec.total_rows,
-                        gib / secs.max(1e-6),
+                        dst_row_bytes,
                     );
-                    vram += total_bytes;
+                    vram += total_dst_bytes;
                     Some(Qwen4PleGpuTable {
                         buf: dev_buf,
                         total_rows: ple_spec.total_rows,
                         dim: ple_spec.dim,
-                        row_bytes: ple_spec.row_bytes,
+                        row_bytes: dst_row_bytes,
                         format,
                     })
-                } else {
-                    eprintln!(
-                        "[ple-vram] unsupported PLE shape dim={} row_bytes={} n_embd={}; falling back to host RAM",
-                        ple_spec.dim, ple_spec.row_bytes, g.n_embd
-                    );
-                    None
                 }
-            } else {
-                None
             }
         } else {
             None
@@ -1390,8 +2062,10 @@ pub(crate) fn load_hc_weights(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_expert_pointer_table, expert_is_resident, expert_residency_plan,
-        ExpertResidencyPlan,
+        build_expert_pointer_table, dequantize_ple_nvfp4_row, dequantize_ple_q8_0_row,
+        expert_is_resident, expert_residency_plan, parse_ple_vram_fmt,
+        quantize_ple_bf16_rows_to_nvfp4, quantize_ple_bf16_rows_to_q8_0, resolve_ple_vram_plan,
+        ExpertResidencyPlan, PleGpuFormat, PleVramPlan,
     };
 
     #[test]
@@ -1523,5 +2197,170 @@ mod tests {
     fn degenerate_inputs_do_not_panic() {
         assert!(build_expert_pointer_table(0, 0, 100, 1000, 5000).is_empty());
         assert!(build_expert_pointer_table(2, 0, 100, 1000, 5000).is_empty());
+    }
+
+    fn gaussian_bf16_rows(n_rows: usize, sigma: f32) -> (Vec<u8>, Vec<f32>) {
+        // Deterministic Box-Muller Gaussian samples rounded to BF16.
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_u01 = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32 + 0.5) / ((1u32 << 24) as f32);
+            u.clamp(1e-7, 1.0 - 1e-7)
+        };
+        let mut raw_bf16 = Vec::with_capacity(n_rows * 256);
+        let mut ref_f32 = Vec::with_capacity(n_rows * 128);
+        for _ in 0..(n_rows * 64) {
+            let u1 = next_u01();
+            let u2 = next_u01();
+            let r = (-2.0 * u1.ln()).sqrt() * sigma;
+            let theta = 2.0 * std::f32::consts::PI * u2;
+            for v in [r * theta.cos(), r * theta.sin()] {
+                let bf_bits = (v.to_bits() >> 16) as u16;
+                raw_bf16.extend_from_slice(&bf_bits.to_le_bytes());
+                ref_f32.push(f32::from_bits((bf_bits as u32) << 16));
+            }
+        }
+        (raw_bf16, ref_f32)
+    }
+
+    fn cosine_and_snr_db(reference: &[f32], approx: &[f32]) -> (f64, f64) {
+        let mut dot = 0.0f64;
+        let mut ref_sq = 0.0f64;
+        let mut app_sq = 0.0f64;
+        let mut err_sq = 0.0f64;
+        for (&r, &a) in reference.iter().zip(approx.iter()) {
+            let rf = r as f64;
+            let af = a as f64;
+            dot += rf * af;
+            ref_sq += rf * rf;
+            app_sq += af * af;
+            let d = rf - af;
+            err_sq += d * d;
+        }
+        let cos = dot / (ref_sq.sqrt() * app_sq.sqrt());
+        let snr = 10.0 * (ref_sq / err_sq.max(1e-30)).log10();
+        (cos, snr)
+    }
+
+    #[test]
+    fn ple_bf16_to_q8_0_high_snr_and_exact_edges() {
+        let n_rows = 512usize; // exercises multi-threaded path (>= 256 rows)
+        for sigma in [1.0f32, 0.1, 0.02] {
+            let (raw_bf16, ref_f32) = gaussian_bf16_rows(n_rows, sigma);
+            let mut q8 = vec![0u8; n_rows * 136];
+            quantize_ple_bf16_rows_to_q8_0(&raw_bf16, &mut q8).unwrap();
+            let mut dec = Vec::with_capacity(n_rows * 128);
+            let mut row_out = [0.0f32; 128];
+            for r in 0..n_rows {
+                dequantize_ple_q8_0_row(&q8[r * 136..(r + 1) * 136], &mut row_out);
+                dec.extend_from_slice(&row_out);
+            }
+            let (cos, snr) = cosine_and_snr_db(&ref_f32, &dec);
+            assert!(
+                cos >= 0.9999,
+                "Q8_0 PLE cosine {cos:.6} < 0.9999 for sigma={sigma} (SNR={snr:.2} dB)"
+            );
+            assert!(
+                snr >= 35.0,
+                "Q8_0 PLE SNR {snr:.2} dB < 35.0 dB for sigma={sigma}"
+            );
+        }
+        // Zero row + length mismatch validation
+        let zero_bf16 = vec![0u8; 256];
+        let mut zero_q8 = vec![0xAAu8; 136];
+        quantize_ple_bf16_rows_to_q8_0(&zero_bf16, &mut zero_q8).unwrap();
+        let mut row_out = [1.0f32; 128];
+        dequantize_ple_q8_0_row(&zero_q8, &mut row_out);
+        assert!(row_out.iter().all(|&v| v == 0.0));
+        assert!(quantize_ple_bf16_rows_to_q8_0(&[0u8; 128], &mut [0u8; 136]).is_err());
+        assert!(quantize_ple_bf16_rows_to_q8_0(&[0u8; 256], &mut [0u8; 135]).is_err());
+    }
+
+    #[test]
+    fn ple_bf16_to_nvfp4_high_snr_and_exact_edges() {
+        let n_rows = 512usize; // exercises multi-threaded path (>= 256 rows)
+        for sigma in [1.0f32, 0.25, 0.05, 0.02] {
+            let (raw_bf16, ref_f32) = gaussian_bf16_rows(n_rows, sigma);
+            let mut nvfp4 = vec![0u8; n_rows * 72];
+            quantize_ple_bf16_rows_to_nvfp4(&raw_bf16, &mut nvfp4).unwrap();
+            let mut dec = Vec::with_capacity(n_rows * 128);
+            let mut row_out = [0.0f32; 128];
+            for r in 0..n_rows {
+                dequantize_ple_nvfp4_row(&nvfp4[r * 72..(r + 1) * 72], &mut row_out);
+                dec.extend_from_slice(&row_out);
+            }
+            let (cos, snr) = cosine_and_snr_db(&ref_f32, &dec);
+            assert!(
+                cos >= 0.996,
+                "NVFP4 PLE cosine {cos:.6} < 0.996 for sigma={sigma} (SNR={snr:.2} dB)"
+            );
+            assert!(
+                snr >= 20.5,
+                "NVFP4 PLE SNR {snr:.2} dB < 20.5 dB for sigma={sigma}"
+            );
+        }
+        // Zero row + length mismatch validation
+        let zero_bf16 = vec![0u8; 256];
+        let mut zero_nv = vec![0xAAu8; 72];
+        quantize_ple_bf16_rows_to_nvfp4(&zero_bf16, &mut zero_nv).unwrap();
+        let mut row_out = [1.0f32; 128];
+        dequantize_ple_nvfp4_row(&zero_nv, &mut row_out);
+        assert!(row_out.iter().all(|&v| v == 0.0));
+        assert!(quantize_ple_bf16_rows_to_nvfp4(&[0u8; 255], &mut [0u8; 72]).is_err());
+        assert!(quantize_ple_bf16_rows_to_nvfp4(&[0u8; 256], &mut [0u8; 71]).is_err());
+    }
+
+    #[test]
+    fn ple_vram_format_parsing_and_plan_resolution() {
+        assert_eq!(parse_ple_vram_fmt("bf16").unwrap(), PleGpuFormat::Bf16);
+        assert_eq!(parse_ple_vram_fmt("Q8_0").unwrap(), PleGpuFormat::Q8_0);
+        assert_eq!(parse_ple_vram_fmt("nvfp4").unwrap(), PleGpuFormat::Nvfp4);
+        assert_eq!(parse_ple_vram_fmt("q4_0").unwrap(), PleGpuFormat::Q4_0);
+        assert!(parse_ple_vram_fmt("fp16").is_err());
+        assert_eq!(PleGpuFormat::Q4_0.row_bytes_128(), 72);
+        assert_eq!(PleGpuFormat::Nvfp4.row_bytes_128(), 72);
+        assert_eq!(PleGpuFormat::Q8_0.row_bytes_128(), 136);
+        assert_eq!(PleGpuFormat::Bf16.row_bytes_128(), 256);
+
+        // NVMe always takes precedence over VRAM flags/files.
+        assert_eq!(
+            resolve_ple_vram_plan(true, true, Some(PleGpuFormat::Nvfp4), Some("bf16.bin".into()), None, None, 72).unwrap(),
+            None
+        );
+        // BF16 file alone defaults to Bf16 direct.
+        assert_eq!(
+            resolve_ple_vram_plan(false, false, None, Some("bf16.bin".into()), None, None, 72).unwrap(),
+            Some(PleVramPlan::DirectFile { path: "bf16.bin".into(), format: PleGpuFormat::Bf16 })
+        );
+        // BF16 file + VRAM_FMT=q8_0 -> stream-quantize BF16 -> Q8_0.
+        assert_eq!(
+            resolve_ple_vram_plan(false, false, Some(PleGpuFormat::Q8_0), Some("bf16.bin".into()), None, None, 72).unwrap(),
+            Some(PleVramPlan::QuantizeBf16File { path: "bf16.bin".into(), format: PleGpuFormat::Q8_0 })
+        );
+        // BF16 file + VRAM_FMT=nvfp4 -> stream-quantize BF16 -> NVFP4.
+        assert_eq!(
+            resolve_ple_vram_plan(false, false, Some(PleGpuFormat::Nvfp4), Some("bf16.bin".into()), None, None, 72).unwrap(),
+            Some(PleVramPlan::QuantizeBf16File { path: "bf16.bin".into(), format: PleGpuFormat::Nvfp4 })
+        );
+        // Pre-quantized NVFP4 / Q8 files load directly even without VRAM_FMT.
+        assert_eq!(
+            resolve_ple_vram_plan(false, false, None, None, None, Some("ple.nvfp4".into()), 72).unwrap(),
+            Some(PleVramPlan::DirectFile { path: "ple.nvfp4".into(), format: PleGpuFormat::Nvfp4 })
+        );
+        assert_eq!(
+            resolve_ple_vram_plan(false, false, None, None, Some("ple.q8".into()), None, 72).unwrap(),
+            Some(PleVramPlan::DirectFile { path: "ple.q8".into(), format: PleGpuFormat::Q8_0 })
+        );
+        // PLE_VRAM=1 alone defaults to pack's Q4_0.
+        assert_eq!(
+            resolve_ple_vram_plan(false, true, None, None, None, None, 72).unwrap(),
+            Some(PleVramPlan::PackDirect { format: PleGpuFormat::Q4_0 })
+        );
+        // PLE_VRAM=1 + VRAM_FMT=nvfp4 on a Q4_0 pack errors cleanly instead of silently loading Q4_0.
+        assert!(
+            resolve_ple_vram_plan(false, true, Some(PleGpuFormat::Nvfp4), None, None, None, 72).is_err()
+        );
     }
 }

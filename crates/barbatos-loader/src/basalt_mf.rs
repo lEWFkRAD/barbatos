@@ -77,11 +77,11 @@ fn ple_mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// One shard of the direct-mapped row cache (fixed capacity, tag + raw row bytes).
+/// One shard of the direct-mapped row cache (fixed exact capacity, tag + raw row bytes).
 struct PleRowCacheShard {
     tags: Vec<u64>,
     rows: Vec<u8>,
-    mask: usize,
+    cap: usize,
 }
 
 /// NVMe-backed Qwen4 PLE n-gram table (`BARBATOS_QWEN4_PLE_NVME_FILE=<path>`).
@@ -121,6 +121,19 @@ impl std::fmt::Debug for PleNvmeReader {
 
 impl PleNvmeReader {
     pub fn open(path: &Path, total_rows: u64, dim: usize) -> Result<Self> {
+        let cache_mib: u64 = std::env::var(ENV_QWEN4_PLE_NVME_CACHE_MIB)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(512);
+        Self::open_with_cache_mib(path, total_rows, dim, cache_mib)
+    }
+
+    pub fn open_with_cache_mib(
+        path: &Path,
+        total_rows: u64,
+        dim: usize,
+        cache_mib: u64,
+    ) -> Result<Self> {
         let meta = std::fs::metadata(path)
             .with_context(|| format!("reading metadata for {ENV_QWEN4_PLE_NVME_FILE}={}", path.display()))?;
         let file_bytes = meta.len();
@@ -156,29 +169,30 @@ impl PleNvmeReader {
         let plain_file = File::open(path)
             .with_context(|| format!("opening {ENV_QWEN4_PLE_NVME_FILE}={}", path.display()))?;
 
-        let cache_mib: u64 = std::env::var(ENV_QWEN4_PLE_NVME_CACHE_MIB)
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(512);
         let n_shards = 16usize;
-        let cache_bytes = cache_mib.saturating_mul(1024 * 1024) as usize;
-        let per_shard_rows = (cache_bytes / n_shards / row_bytes.max(1)).max(16);
-        let cache = if cache_bytes >= row_bytes * 64 {
-            let mut cap = 1usize;
-            while cap * 2 <= per_shard_rows {
-                cap *= 2;
-            }
+        let entry_bytes = row_bytes + std::mem::size_of::<u64>();
+        let cache_bytes = usize::try_from(cache_mib.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
+        // Use exact non-power-of-2 shard capacity (indexed via Lemire fast range reduction)
+        // so Q4_0 (72 B) and Q8_0 (136 B) rows do not lose ~44-47% of cache budget to Po2 truncation.
+        let per_shard_rows = (cache_bytes / n_shards) / entry_bytes;
+        let cache = if per_shard_rows >= 1 {
+            let cap = per_shard_rows;
             (0..n_shards)
                 .map(|_| {
                     Mutex::new(PleRowCacheShard {
                         tags: vec![u64::MAX; cap],
                         rows: vec![0u8; cap * row_bytes],
-                        mask: cap - 1,
+                        cap,
                     })
                 })
                 .collect()
         } else {
             Vec::new()
+        };
+        let actual_cache_mib = if cache.is_empty() {
+            0.0
+        } else {
+            (per_shard_rows * n_shards * entry_bytes) as f64 / (1024.0 * 1024.0)
         };
 
         let reader = Self {
@@ -196,14 +210,15 @@ impl PleNvmeReader {
             cache_hits: AtomicU64::new(0),
         };
         eprintln!(
-            "[ple-nvme] streaming PLE n-gram table from {} ({} rows x {} B = {:.2} GiB, dim={}, direct_io={}, row_cache={} MiB)",
+            "[ple-nvme] streaming PLE n-gram table from {} ({} rows x {} B = {:.2} GiB, dim={}, direct_io={}, row_cache={:.1} MiB / {} rows)",
             path.display(),
             total_rows,
             row_bytes,
             file_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             dim,
             direct,
-            if cache_mib == 0 || reader.cache.is_empty() { 0 } else { cache_mib as usize }
+            actual_cache_mib,
+            reader.cache_capacity_rows()
         );
         Ok(reader)
     }
@@ -253,6 +268,18 @@ impl PleNvmeReader {
         self.cache_hits.load(Ordering::Relaxed)
     }
 
+    pub fn cache_capacity_rows(&self) -> usize {
+        self.cache
+            .first()
+            .and_then(|s| s.lock().ok().map(|g| g.cap * self.cache.len()))
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    fn shard_slot_index(h: u64, cap: usize) -> usize {
+        ((((h >> 32) as u128) * (cap as u128)) >> 32) as usize
+    }
+
     fn cache_get(&self, rid: u64, out: &mut [u8; MAX_PLE_ROW_BYTES]) -> bool {
         if self.cache.is_empty() {
             return false;
@@ -263,7 +290,7 @@ impl PleNvmeReader {
             Ok(g) => g,
             Err(_) => return false,
         };
-        let idx = ((h >> 32) as usize) & g.mask;
+        let idx = Self::shard_slot_index(h, g.cap);
         if g.tags[idx] == rid {
             out[..self.row_bytes]
                 .copy_from_slice(&g.rows[idx * self.row_bytes..(idx + 1) * self.row_bytes]);
@@ -283,7 +310,7 @@ impl PleNvmeReader {
             Ok(g) => g,
             Err(_) => return,
         };
-        let idx = ((h >> 32) as usize) & g.mask;
+        let idx = Self::shard_slot_index(h, g.cap);
         g.tags[idx] = rid;
         g.rows[idx * self.row_bytes..(idx + 1) * self.row_bytes]
             .copy_from_slice(&row[..self.row_bytes]);
@@ -385,28 +412,53 @@ impl PleNvmeReader {
         }
     }
 
-    fn decode_slice(&self, row_ids: &[u64], dst_f32: &mut [f32]) -> Result<()> {
+    fn miss_thread_count(n_misses: usize) -> usize {
+        if n_misses >= 64 {
+            std::thread::available_parallelism()
+                .map(|n| n.get().min(16))
+                .unwrap_or(8)
+                .min(n_misses)
+        } else if n_misses >= 8 {
+            let max_t = std::thread::available_parallelism()
+                .map(|n| n.get().min(16))
+                .unwrap_or(8);
+            (n_misses / 4).clamp(2, max_t.min(8))
+        } else {
+            1
+        }
+    }
+
+    fn decode_miss_indices(
+        &self,
+        row_ids: &[u64],
+        miss_indices: &[usize],
+        out_base_row: usize,
+        dst_f32: &mut [f32],
+    ) -> Result<()> {
         let dim = self.dim;
         let row_bytes = self.row_bytes;
         let mut scratch = AlignedIoBuf::new(PLE_NVME_IO_BYTES)?;
         let mut raw = [0u8; MAX_PLE_ROW_BYTES];
-        for (i, &rid) in row_ids.iter().enumerate() {
+        for &row_idx in miss_indices {
+            let rid = row_ids[row_idx];
             self.read_raw_row(rid, &mut scratch, &mut raw)?;
+            let rel = row_idx - out_base_row;
             Self::decode_row_to_f32(
                 &raw[..row_bytes],
                 dim,
                 row_bytes,
-                &mut dst_f32[i * dim..(i + 1) * dim],
+                &mut dst_f32[rel * dim..(rel + 1) * dim],
             );
         }
         Ok(())
     }
 
-    /// Gather `row_ids` (each `dim` f32s) from the NVMe table. Small decode batches fan out
-    /// over a few threads so the per-token sector reads overlap; large prefill batches use up
-    /// to 16 threads.
+    /// Gather `row_ids` (each `dim` f32s) from the NVMe table. Probes the in-RAM row cache
+    /// inline first (zero thread spawns and zero `AlignedIoBuf` allocations on cache hits) and
+    /// fans out only actual cache misses across up to `min(nproc, 16)` threads for `>= 64` misses.
     pub fn read_rows_f32(&self, row_ids: &[u64], dst_f32: &mut [f32]) -> Result<()> {
         let dim = self.dim;
+        let row_bytes = self.row_bytes;
         let expected = row_ids
             .len()
             .checked_mul(dim)
@@ -423,32 +475,57 @@ impl PleNvmeReader {
         if total == 0 {
             return Ok(());
         }
-        let n_threads = if total >= 512 {
-            std::thread::available_parallelism()
-                .map(|n| n.get().min(16))
-                .unwrap_or(8)
-                .min(total)
-        } else if total >= 8 {
-            (total / 4).min(4).max(2)
+
+        let mut miss_indices: Vec<usize> = Vec::new();
+        if !self.cache.is_empty() {
+            let mut raw = [0u8; MAX_PLE_ROW_BYTES];
+            for (i, &rid) in row_ids.iter().enumerate() {
+                if rid >= self.total_rows {
+                    bail!("PLE row_id {rid} >= total_rows {}", self.total_rows);
+                }
+                if self.cache_get(rid, &mut raw) {
+                    Self::decode_row_to_f32(
+                        &raw[..row_bytes],
+                        dim,
+                        row_bytes,
+                        &mut dst_f32[i * dim..(i + 1) * dim],
+                    );
+                } else {
+                    miss_indices.push(i);
+                }
+            }
+            if miss_indices.is_empty() {
+                return Ok(());
+            }
         } else {
-            1
-        };
-        if n_threads <= 1 {
-            return self.decode_slice(row_ids, dst_f32);
+            miss_indices.extend(0..total);
         }
-        let chunk_rows = (total + n_threads - 1) / n_threads;
+
+        let n_misses = miss_indices.len();
+        let n_threads = Self::miss_thread_count(n_misses);
+        if n_threads <= 1 {
+            return self.decode_miss_indices(row_ids, &miss_indices, 0, dst_f32);
+        }
+        let chunk_misses = (n_misses + n_threads - 1) / n_threads;
         let mut results: Vec<Result<()>> = Vec::with_capacity(n_threads);
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(n_threads);
             let mut out_rem = dst_f32;
-            let mut idx = 0usize;
-            while idx < total {
-                let take = (total - idx).min(chunk_rows);
-                let r_chunk = &row_ids[idx..idx + take];
-                let (o_chunk, o_next) = out_rem.split_at_mut(take * dim);
+            let mut out_base_row = 0usize;
+            let mut m_idx = 0usize;
+            while m_idx < n_misses {
+                let take = (n_misses - m_idx).min(chunk_misses);
+                let m_chunk = &miss_indices[m_idx..m_idx + take];
+                let last_row = m_chunk[take - 1];
+                let take_rows = (last_row + 1) - out_base_row;
+                let (o_chunk, o_next) = out_rem.split_at_mut(take_rows * dim);
+                let chunk_base_row = out_base_row;
                 out_rem = o_next;
-                idx += take;
-                handles.push(s.spawn(move || self.decode_slice(r_chunk, o_chunk)));
+                out_base_row = last_row + 1;
+                m_idx += take;
+                handles.push(s.spawn(move || {
+                    self.decode_miss_indices(row_ids, m_chunk, chunk_base_row, o_chunk)
+                }));
             }
             for h in handles {
                 results.push(
@@ -2984,6 +3061,79 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ple_nvme_cache_no_po2_truncation_and_inline_hit_fastpath() {
+        let dim = 128usize;
+        let total_rows = 200u64;
+
+        // 1. Q8_0 (136 B/row) and Q4_0 (72 B/row) cache capacity must not lose ~44-47% to Po2 truncation.
+        for (tag, row_bytes) in [("q8", 136usize), ("q4", 72usize)] {
+            let path = unique_tmp_basalt(&format!("ple_nvme_{tag}"));
+            let mut bytes = vec![0u8; total_rows as usize * row_bytes];
+            for r in 0..total_rows as usize {
+                // Valid f16 scale = 1.0 (0x3C00) in each block so decoded values are finite & distinct.
+                let blk_bytes = if row_bytes == 136 { 34 } else { 18 };
+                for b in 0..4usize {
+                    let off = r * row_bytes + b * blk_bytes;
+                    bytes[off] = 0x00;
+                    bytes[off + 1] = 0x3C;
+                    for j in 2..blk_bytes {
+                        bytes[off + j] = ((r * 13 + b * 7 + j) & 0x7f) as u8;
+                    }
+                }
+            }
+            std::fs::write(&path, &bytes).unwrap();
+            let cache_mib = 4u64;
+            let reader = PleNvmeReader::open_with_cache_mib(&path, total_rows, dim, cache_mib).unwrap();
+            let entry_bytes = row_bytes + std::mem::size_of::<u64>();
+            let budget = (cache_mib as usize) * 1024 * 1024;
+            let actual_bytes = reader.cache_capacity_rows() * entry_bytes;
+            assert!(
+                actual_bytes * 100 >= budget * 98,
+                "{tag} cache utilized only {actual_bytes}/{budget} B (Po2 truncation regression)"
+            );
+
+            // Cold batch of 80 rows (exercises >= 64 misses fan-out).
+            let ids_cold: Vec<u64> = (0..80).collect();
+            let mut out_cold = vec![0.0f32; ids_cold.len() * dim];
+            reader.read_rows_f32(&ids_cold, &mut out_cold).unwrap();
+            let reads_after_cold = reader.rows_read();
+            assert_eq!(reads_after_cold, 80);
+
+            // Warm batch of 64 rows (all hits -> inline cache fast-path, zero disk reads).
+            let ids_warm: Vec<u64> = (0..64).collect();
+            let mut out_warm = vec![0.0f32; ids_warm.len() * dim];
+            let hits_before = reader.cache_hits();
+            reader.read_rows_f32(&ids_warm, &mut out_warm).unwrap();
+            assert_eq!(reader.rows_read(), reads_after_cold, "warm cache must perform 0 disk reads");
+            assert_eq!(reader.cache_hits(), hits_before + 64);
+            assert_eq!(&out_warm[..], &out_cold[..64 * dim]);
+
+            // Mixed hits + misses (128 rows: even indices warm 0..64, odd indices cold 80..144).
+            let mut ids_mix = Vec::with_capacity(128);
+            for i in 0..64u64 {
+                ids_mix.push(i);
+                ids_mix.push(80 + i);
+            }
+            let mut out_mix = vec![0.0f32; ids_mix.len() * dim];
+            reader.read_rows_f32(&ids_mix, &mut out_mix).unwrap();
+            assert_eq!(reader.rows_read(), reads_after_cold + 64);
+            // Verify every row in mixed output matches single-row reference read with cache disabled.
+            let uncached = PleNvmeReader::open_with_cache_mib(&path, total_rows, dim, 0).unwrap();
+            let mut out_ref = vec![0.0f32; ids_mix.len() * dim];
+            uncached.read_rows_f32(&ids_mix, &mut out_ref).unwrap();
+            assert_eq!(out_mix, out_ref);
+
+            let _ = std::fs::remove_file(&path);
+        }
+
+        // Verify thread-cap scaling for >= 64 misses is not throttled to 4 when host has > 4 cores.
+        let nproc = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        assert_eq!(PleNvmeReader::miss_thread_count(1), 1);
+        assert_eq!(PleNvmeReader::miss_thread_count(7), 1);
+        assert_eq!(PleNvmeReader::miss_thread_count(64), nproc.min(16));
     }
 
     #[test]

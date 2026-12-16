@@ -2484,15 +2484,40 @@ impl Qwen4Executor {
         if let Some(ref ple_w) = lw.ple {
             let run_ple = if let Some(ref ple_gpu) = self.weights.ple_table_gpu {
                 check(unsafe {
-                    ffi::barbatos_qwen4_ple_gather_f32(
-                        ple_gpu.buf.as_ptr() as *const u8,
-                        self.scratch.ple_row_ids.as_ptr() as *const u64,
-                        self.scratch.ple_emb.as_mut_ptr() as *mut f32,
-                        (rows * 16) as i32,
-                        ple_gpu.total_rows,
-                        ple_gpu.format as i32,
-                        st,
-                    )
+                    match ple_gpu.format {
+                        crate::qwen4_weights::PleGpuFormat::Nvfp4 => {
+                            ffi::barbatos_qwen4_ple_gather_nvfp4_f32(
+                                ple_gpu.buf.as_ptr() as *const u8,
+                                self.scratch.ple_row_ids.as_ptr() as *const u64,
+                                self.scratch.ple_emb.as_mut_ptr() as *mut f32,
+                                (rows * 16) as i32,
+                                ple_gpu.total_rows,
+                                st,
+                            )
+                        }
+                        crate::qwen4_weights::PleGpuFormat::Q8_0 => {
+                            ffi::barbatos_qwen4_ple_gather_q8_0_f32(
+                                ple_gpu.buf.as_ptr() as *const u8,
+                                self.scratch.ple_row_ids.as_ptr() as *const u64,
+                                self.scratch.ple_emb.as_mut_ptr() as *mut f32,
+                                (rows * 16) as i32,
+                                ple_gpu.total_rows,
+                                st,
+                            )
+                        }
+                        crate::qwen4_weights::PleGpuFormat::Q4_0
+                        | crate::qwen4_weights::PleGpuFormat::Bf16 => {
+                            ffi::barbatos_qwen4_ple_gather_f32(
+                                ple_gpu.buf.as_ptr() as *const u8,
+                                self.scratch.ple_row_ids.as_ptr() as *const u64,
+                                self.scratch.ple_emb.as_mut_ptr() as *mut f32,
+                                (rows * 16) as i32,
+                                ple_gpu.total_rows,
+                                ple_gpu.format as i32,
+                                st,
+                            )
+                        }
+                    }
                 })?;
                 true
             } else if ple_preloaded {
