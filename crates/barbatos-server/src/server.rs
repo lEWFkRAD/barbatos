@@ -1233,6 +1233,25 @@ fn load_probe_weights() -> Option<&'static ProbeWeights> {
         let raw = std::fs::read_to_string(&path).ok()?;
         let pw: ProbeWeights = serde_json::from_str(&raw).ok()?;
         if pw.w.len() != pw.dim || pw.mu.len() != pw.dim || pw.sd.len() != pw.dim {
+            tracing::warn!(
+                path = %path,
+                dim = pw.dim,
+                w_len = pw.w.len(),
+                mu_len = pw.mu.len(),
+                sd_len = pw.sd.len(),
+                "decision probe weights rejected: dimension mismatch"
+            );
+            return None;
+        }
+        if !pw.b.is_finite()
+            || pw.w.iter().any(|x| !x.is_finite())
+            || pw.mu.iter().any(|x| !x.is_finite())
+            || pw.sd.iter().any(|x| !x.is_finite() || x.abs() < 1e-12)
+        {
+            tracing::warn!(
+                path = %path,
+                "decision probe weights rejected: non-finite value or near-zero sd"
+            );
             return None;
         }
         tracing::info!(path = %path, dim = pw.dim, "decision probe weights loaded");
@@ -1247,9 +1266,16 @@ fn score_probe(pw: &ProbeWeights, h: &[f32]) -> Option<f32> {
     }
     let mut z = 0.0f32;
     for i in 0..pw.dim {
-        z += ((h[i] - pw.mu[i]) / pw.sd[i]) * pw.w[i];
+        let sd = pw.sd[i];
+        if !sd.is_finite() || sd.abs() < 1e-12 {
+            return None;
+        }
+        z += ((h[i] - pw.mu[i]) / sd) * pw.w[i];
     }
     z += pw.b;
+    if !z.is_finite() {
+        return None;
+    }
     Some(1.0 / (1.0 + (-z).exp()))
 }
 
@@ -2166,17 +2192,36 @@ async fn chat_completions(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|m| m == "shadow" || m == "enforce")
     {
-        if let (Some(qp), Some(pw)) = (st.backend.qwen4_peer(), load_probe_weights()) {
-            if let Some((p_direct, enforced)) =
-                run_decision_probe(&qp, pw, &mut req, mode == "enforce").await
-            {
-                let predicted = if p_direct > 0.5 { "direct" } else { "tool" };
-                tracing::info!(
+        match (st.backend.qwen4_peer(), load_probe_weights()) {
+            (Some(qp), Some(pw)) => {
+                if let Some((p_direct, enforced)) =
+                    run_decision_probe(&qp, pw, &mut req, mode == "enforce").await
+                {
+                    let predicted = if p_direct > 0.5 { "direct" } else { "tool" };
+                    tracing::info!(
+                        mode = %mode,
+                        p_direct,
+                        predicted,
+                        enforced,
+                        "decision gate"
+                    );
+                } else {
+                    tracing::warn!(
+                        mode = %mode,
+                        "decision gate skipped: probe returned no score (prompt too long or probe error)"
+                    );
+                }
+            }
+            (None, _) => {
+                tracing::warn!(
                     mode = %mode,
-                    p_direct,
-                    predicted,
-                    enforced,
-                    "decision gate"
+                    "decision gate skipped: qwen4 peer runtime unavailable"
+                );
+            }
+            (Some(_), None) => {
+                tracing::warn!(
+                    mode = %mode,
+                    "decision gate skipped: decision probe weights not loaded (restart required after placing weights file)"
                 );
             }
         }
@@ -3448,5 +3493,36 @@ mod tests {
         // Caller-supplied frequency_penalty always wins (including explicit 0.0).
         assert_eq!(resolve_qwen4_frequency_penalty(Some(0.0), 0.7, false), 0.0);
         assert!((resolve_qwen4_frequency_penalty(Some(0.25), 0.0, true) - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn decision_probe_rejects_zero_or_nonfinite_sd() {
+        let valid = ProbeWeights {
+            dim: 2,
+            w: vec![1.0, -1.0],
+            b: 0.0,
+            mu: vec![0.0, 0.0],
+            sd: vec![1.0, 2.0],
+        };
+        let p = score_probe(&valid, &[1.0, 0.0]).expect("valid probe scores");
+        assert!(p > 0.5 && p < 1.0);
+
+        let zero_sd = ProbeWeights {
+            dim: 2,
+            w: vec![1.0, -1.0],
+            b: 0.0,
+            mu: vec![0.0, 0.0],
+            sd: vec![0.0, 1.0],
+        };
+        assert!(score_probe(&zero_sd, &[1.0, 0.0]).is_none());
+
+        let nan_sd = ProbeWeights {
+            dim: 2,
+            w: vec![1.0, -1.0],
+            b: 0.0,
+            mu: vec![0.0, 0.0],
+            sd: vec![f32::NAN, 1.0],
+        };
+        assert!(score_probe(&nan_sd, &[1.0, 0.0]).is_none());
     }
 }
