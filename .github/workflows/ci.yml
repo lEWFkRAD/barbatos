@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - fleet/live
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-cpu-crates:
+    name: Rust CPU-safe crates (loader + tir)
+    # Note: `barbatos-cuda-sys` (and crates that link against it: `barbatos-kv`,
+    # `barbatos-rsi`, `barbatos-core`, `barbatos-server`) invokes `nvcc` from
+    # `build.rs` on Linux and requires a CUDA-equipped runner.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting (advisory)
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: Cargo check (CPU-safe crates)
+        run: cargo check --locked -p barbatos-loader -p barbatos-tir --all-targets
+
+      - name: Cargo clippy (CPU-safe crates)
+        run: cargo clippy --locked -p barbatos-loader -p barbatos-tir --all-targets -- -D warnings
+
+      - name: Cargo test (CPU-safe crates)
+        run: cargo test --locked -p barbatos-loader -p barbatos-tir
+
+  python-and-shell:
+    name: Python tests & deploy script checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run MOD-19 installer unit tests
+        run: python3 -m unittest tests/test_mod19_installer.py -v
+
+      - name: Validate deploy shell scripts
+        run: bash -n deploy/barbatos-start.sh deploy/verify-live.sh

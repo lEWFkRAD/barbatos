@@ -1,12 +1,9 @@
-# Barbatos Native Vision for Qwen4 — Design (Phase 0) + Loader Support (Phase 1)
+# Barbatos Native Vision for Qwen4 — Design & Loader Specification
 
-Date: 2026-12-08. Branch: `feat/qwen4-vision` (off Gitea main `5f479ce`).
+> **Status: Shipped.** Native Qwen4 vision is live end-to-end on main (BASALTMF `vision/mmproj` loader, Pillow-exact bicubic image preprocessor, 27-block GPU ViT vision tower, LM prefill embedding splice, and OpenAI multimodal `/v1/chat/completions` image handling). The sections below preserve the original Phase 0/1 design inventory and tensor specification.
+
+Original design date: 2026-12-08 (branch `feat/qwen4-vision`, off `5f479ce`).
 Direction (Jeff, 2026-12-08): "Barbatos absolutely needs to give images to Qwen."
-
-Ground rules: production Barbatos (:8012) is never touched, restarted, or
-reconfigured by this work. Everything happens in a branch/worktree on onyx.
-This document covers Phase 0 (inventory + design) and Phase 1 (loader
-support). Phases 2+ are planned here, not built.
 
 ---
 
