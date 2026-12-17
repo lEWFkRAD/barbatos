@@ -305,6 +305,17 @@ enum PrefillOutcome {
 }
 
 impl Qwen4PeerRuntime {
+    /// Whether a mid-block rollback to the verify step would currently be
+    /// accepted by the executor for `slot` with `keep_len` kept tokens.
+    /// Tree-spec and batched-spec blocks commit through their own graph
+    /// paths and record no single-lane verify step, so a rollback against
+    /// one of their blocks is always rejected by
+    /// `rollback_to_verify_step` — callers must check this first and take
+    /// their no-rollback path instead of aborting the whole generation.
+    fn mid_spec_rollback_available(&self, slot: &Qwen4SlotStateGpu, keep_len: usize) -> bool {
+        self.exec.lock().rollback_available(slot, keep_len)
+    }
+
     /// Returns `(generated_text, tokens_generated, tok_per_sec, loop_passes_used)`.
     pub fn generate_chat_sync(
         &self,
@@ -2485,7 +2496,10 @@ impl Qwen4PeerRuntime {
                             let _pause = DecodePauseGuard::pause(self);
                             let boundary_tok = self.tokenizer.im_end_id;
                             let keep_len = ti + 1;
-                            let rollback = if allow_mid_tir_rollback && keep_len < res.n_committed {
+                            let rollback = if allow_mid_tir_rollback
+                                && keep_len < res.n_committed
+                                && self.mid_spec_rollback_available(slot, keep_len)
+                            {
                                 Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
                             } else {
                                 None
@@ -2562,6 +2576,15 @@ impl Qwen4PeerRuntime {
                                 }
                                 let _pause = DecodePauseGuard::pause(self);
                                 let keep_len = ti + 1;
+                                if keep_len < res.n_committed
+                                    && !self.mid_spec_rollback_available(slot, keep_len)
+                                {
+                                    // This block (tree/batched spec) cannot be
+                                    // rolled back; the rescue is optional, so
+                                    // take the plain stop instead of aborting
+                                    // the generation on a rejected rollback.
+                                    break 'gen_loop;
+                                }
                                 let rollback = if keep_len < res.n_committed {
                                     Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
                                 } else {
@@ -2601,6 +2624,14 @@ impl Qwen4PeerRuntime {
                                 }
                                 let _pause = DecodePauseGuard::pause(self);
                                 let keep_len = ti + 1;
+                                if keep_len < res.n_committed
+                                    && !self.mid_spec_rollback_available(slot, keep_len)
+                                {
+                                    // See the premature-EOS rescue above:
+                                    // no rollback is possible for this block,
+                                    // so take the plain stop.
+                                    break 'gen_loop;
+                                }
                                 let rollback = if keep_len < res.n_committed {
                                     Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
                                 } else {
@@ -2644,7 +2675,10 @@ impl Qwen4PeerRuntime {
                     if let Some(tir_batch) = mid_tir {
                         let _pause = DecodePauseGuard::pause(self);
                         let keep_len = ti + 1;
-                        let rollback = if allow_mid_tir_rollback && keep_len < res.n_committed {
+                        let rollback = if allow_mid_tir_rollback
+                            && keep_len < res.n_committed
+                            && self.mid_spec_rollback_available(slot, keep_len)
+                        {
                             Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
                         } else {
                             None
@@ -2699,6 +2733,23 @@ impl Qwen4PeerRuntime {
                         Qwen4GuardAction::None => {}
                         Qwen4GuardAction::ForceCloseThink { reason, detail } => {
                             tracing::warn!(reason, detail, step_toks = ps.step_toks, "qwen4 loop guard forcing </think> wrap-up (mid-spec)");
+                            if ti + 1 < res.n_committed
+                                && !self.mid_spec_rollback_available(slot, ti + 1)
+                            {
+                                // This block (tree/batched spec) cannot be
+                                // rolled back to the guard point, and feeding
+                                // the close ids without a rollback would
+                                // desync slot state from the emitted history.
+                                // Defer instead: stop consuming this block
+                                // here; the single-token guard at the top of
+                                // the loop re-fires on the block's last token
+                                // and applies the wrap-up with no rollback.
+                                tracing::warn!(
+                                    step_toks = ps.step_toks,
+                                    "qwen4 loop guard deferring </think> wrap-up to spec block boundary (mid-block rollback unavailable)"
+                                );
+                                break;
+                            }
                             if ps.in_tool_call || ps.in_tool_batch {
                                 let mut aborted = String::from("<tool_call>");
                                 aborted.push_str(&ps.tool_call_buf);
