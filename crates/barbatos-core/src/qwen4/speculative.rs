@@ -1110,6 +1110,26 @@ impl Qwen4Executor {
     /// Roll back `slot` recurrent states (GDN SSM from `gdn_ssm_base`, GDN conv1d, PLE conv1d, `ple_prev_tokens`, `pos`,
     /// and DFlash2 KV ring `hi`) to the exact post-step state after `keep_block` (`1 <= keep_block.len() < rows`)
     /// from the immediately preceding speculative verification pass (e.g. mid-block TIR tool call)!
+    /// Whether `rollback_to_verify_step` would currently be accepted for
+    /// `slot` with a keep_block of `keep_len` tokens. Mirrors every rejection
+    /// condition in `commit_verify_step(from_base=true)` so callers can check
+    /// BEFORE constructing a rollback: tree-spec and batched-spec steps commit
+    /// through their own graph paths and never record a single-lane verify
+    /// step here (`last_spec_slot_uid` stays `None` / `last_spec_was_batch`),
+    /// so a mid-block rollback against one of their blocks is ALWAYS rejected
+    /// and must never be attempted.
+    pub fn rollback_available(&self, slot: &Qwen4SlotStateGpu, keep_len: usize) -> bool {
+        !self.last_spec_was_batch
+            && self.last_spec_slot_uid == Some(slot.slot_uid)
+            && keep_len >= 1
+            && keep_len < QDF2_BLOCK
+            && keep_len < self.last_spec_verify_rows
+            && self
+                .spec_snap
+                .as_ref()
+                .map_or(false, |s| s.gdn_ssm_base.is_some())
+    }
+
     pub fn rollback_to_verify_step(
         &mut self,
         slot: &mut Qwen4SlotStateGpu,
