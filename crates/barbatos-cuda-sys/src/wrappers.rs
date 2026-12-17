@@ -186,9 +186,14 @@ pub fn set_moe_m_tile(m_tile: i32) {
     unsafe { ffi::barbatos_set_moe_m_tile(m_tile) };
 }
 
-/// Set runtime QSA decode split-K count (clamped to `8`, `16`, or `32`; default `32`).
+/// Set runtime QSA decode split-K count (`0` = batch-adaptive auto; explicit `8`, `16`, `32`, or `64`).
 pub fn set_qsa_split_k(split_k: i32) {
     unsafe { ffi::barbatos_set_qsa_split_k(split_k) };
+}
+
+/// Set runtime QSA decode radix indexer override (`<0` = env default, `0` = legacy 64-bin, `>0` = 1-pass FP16-radix).
+pub fn set_qsa_radix_decode(enabled: i32) {
+    unsafe { ffi::barbatos_set_qsa_radix_decode(enabled) };
 }
 
 pub fn check(code: i32) -> Result<()> {
@@ -932,5 +937,481 @@ pub fn residual_compact_page(
             stream.raw(),
         )
     })
+}
+
+/// Refcounted physical GPU memory chunk allocated via CUDA VMM (`cuMemCreate`).
+///
+/// Wrapped in `Arc<VmmPhysicalChunk>` so multiple `VmmBuf` virtual address ranges
+/// can share the exact same physical 2 MiB GPU page with hardware-enforced Copy-on-Write
+/// (`Arc::strong_count > 1`). Automatically releases the physical allocation when the
+/// last mapping drops.
+#[derive(Debug)]
+pub struct VmmPhysicalChunk {
+    handle: u64,
+    bytes: usize,
+}
+
+impl VmmPhysicalChunk {
+    pub fn alloc(device_id: i32, chunk_bytes: usize) -> Result<std::sync::Arc<Self>> {
+        let mut handle = 0u64;
+        check(unsafe { ffi::barbatos_vmm_alloc_chunk(device_id, chunk_bytes, &mut handle) })?;
+        Ok(std::sync::Arc::new(Self {
+            handle,
+            bytes: chunk_bytes,
+        }))
+    }
+
+    #[inline]
+    pub fn handle(&self) -> u64 {
+        self.handle
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for VmmPhysicalChunk {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            let _ = unsafe { ffi::barbatos_vmm_release_chunk(self.handle) };
+        }
+    }
+}
+
+/// Dynamically-mapped CUDA Virtual Memory buffer with Copy-on-Write page sharing (MOD-302 Wave D).
+///
+/// Reserves a contiguous virtual address range of `reserved_bytes` at creation (`0` physical VRAM)
+/// and maps 2 MiB physical chunks (`VmmPhysicalChunk`) on demand as `ensure_writable_range` is called.
+/// Because the virtual base address `va` is immutable for the buffer's lifetime, all GPU kernels
+/// and captured CUDA Graphs see a standard contiguous device pointer.
+pub struct VmmBuf {
+    va: u64,
+    reserved_bytes: usize,
+    logical_bytes: usize,
+    chunk_bytes: usize,
+    device_id: i32,
+    mapped: Vec<Option<std::sync::Arc<VmmPhysicalChunk>>>,
+    writable: Vec<bool>,
+    cow_splits: u64,
+}
+
+unsafe impl Send for VmmBuf {}
+unsafe impl Sync for VmmBuf {}
+
+impl VmmBuf {
+    /// Query hardware VMM allocation granularity (typically 2 MiB on NVIDIA GPUs).
+    pub fn granularity(device_id: i32) -> Result<usize> {
+        let mut gran = 0usize;
+        check(unsafe { ffi::barbatos_vmm_granularity(device_id, &mut gran) })?;
+        if gran == 0 {
+            return Err(CudaError::Runtime {
+                code: -1,
+                message: "CUDA VMM returned zero granularity".into(),
+            });
+        }
+        Ok(gran)
+    }
+
+    /// Reserve a contiguous virtual address range of at least `logical_bytes` with 0 physical VRAM.
+    pub fn reserve(logical_bytes: usize) -> Result<Self> {
+        let device_id = active_device_id();
+        let gran = Self::granularity(device_id)?;
+        let n_chunks = logical_bytes.div_ceil(gran).max(1);
+        let reserved_bytes = n_chunks * gran;
+        let mut va = 0u64;
+        check(unsafe { ffi::barbatos_vmm_reserve(reserved_bytes, gran, &mut va) })?;
+        Ok(Self {
+            va,
+            reserved_bytes,
+            logical_bytes,
+            chunk_bytes: gran,
+            device_id,
+            mapped: vec![None; n_chunks],
+            writable: vec![false; n_chunks],
+            cow_splits: 0,
+        })
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const c_void {
+        self.va as *const c_void
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&mut self) -> *mut c_void {
+        self.va as *mut c_void
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        self.logical_bytes
+    }
+
+    #[inline]
+    pub fn chunk_bytes(&self) -> usize {
+        self.chunk_bytes
+    }
+
+    #[inline]
+    pub fn num_chunks(&self) -> usize {
+        self.mapped.len()
+    }
+
+    #[inline]
+    pub fn mapped_physical_bytes(&self) -> usize {
+        self.mapped.iter().filter(|c| c.is_some()).count() * self.chunk_bytes
+    }
+
+    #[inline]
+    pub fn shared_chunk_count(&self) -> usize {
+        self.mapped
+            .iter()
+            .filter_map(|c| c.as_ref())
+            .filter(|arc| std::sync::Arc::strong_count(arc) > 1)
+            .count()
+    }
+
+    #[inline]
+    pub fn cow_splits(&self) -> u64 {
+        self.cow_splits
+    }
+
+    /// Ensure every chunk overlapping `[byte_start, byte_end)` is mapped AND privately writable.
+    ///
+    /// - Unmapped chunks are allocated on demand and zeroed async.
+    /// - Shared CoW chunks (`Arc::strong_count > 1`) are transparently split: a fresh private
+    ///   physical chunk is allocated, existing bytes before `byte_start` (when `preserve_prefix`
+    ///   is true) are copied D2D via a temporary staging VA, and the new chunk is mapped RW at
+    ///   the exact same virtual offset.
+    /// - Private read-only chunks (`strong_count == 1 && !writable`) are upgraded to RW in-place.
+    pub fn ensure_writable_range(
+        &mut self,
+        byte_start: usize,
+        byte_end: usize,
+        preserve_prefix: bool,
+        stream: &CudaStream,
+    ) -> Result<usize> {
+        let clamped_end = byte_end.min(self.reserved_bytes);
+        if clamped_end <= byte_start {
+            return Ok(0);
+        }
+        let first_chunk = byte_start / self.chunk_bytes;
+        let last_chunk = (clamped_end - 1) / self.chunk_bytes;
+        let mut newly_mapped_bytes = 0usize;
+
+        for ci in first_chunk..=last_chunk {
+            if ci >= self.mapped.len() {
+                break;
+            }
+            let offset = ci * self.chunk_bytes;
+            match self.mapped[ci].as_ref() {
+                None => {
+                    let chunk = VmmPhysicalChunk::alloc(self.device_id, self.chunk_bytes)?;
+                    check(unsafe {
+                        ffi::barbatos_vmm_map(
+                            self.va,
+                            offset,
+                            self.chunk_bytes,
+                            chunk.handle(),
+                            self.device_id,
+                            0,
+                        )
+                    })?;
+                    // Record the live MMU mapping before any stream op so a later error can never
+                    // leave `self.mapped[ci]` out of sync with the CUDA virtual address table.
+                    self.mapped[ci] = Some(chunk);
+                    self.writable[ci] = true;
+                    newly_mapped_bytes += self.chunk_bytes;
+                    check(unsafe {
+                        ffi::barbatos_cuda_memset_async(
+                            (self.va + offset as u64) as *mut c_void,
+                            0,
+                            self.chunk_bytes,
+                            stream.raw(),
+                        )
+                    })?;
+                }
+                Some(existing) if std::sync::Arc::strong_count(existing) > 1 => {
+                    // Hardware Copy-on-Write split!
+                    let new_chunk = VmmPhysicalChunk::alloc(self.device_id, self.chunk_bytes)?;
+                    let copy_bytes = if preserve_prefix { self.chunk_bytes } else { 0 };
+                    if copy_bytes > 0 {
+                        // Reserve a transient VA to D2D-copy the prefix from the shared chunk
+                        // before unmapping the shared chunk at `self.va + offset`.
+                        let mut tmp_va = 0u64;
+                        check(unsafe {
+                            ffi::barbatos_vmm_reserve(self.chunk_bytes, self.chunk_bytes, &mut tmp_va)
+                        })?;
+                        let map_res = unsafe {
+                            ffi::barbatos_vmm_map(
+                                tmp_va,
+                                0,
+                                self.chunk_bytes,
+                                new_chunk.handle(),
+                                self.device_id,
+                                0,
+                            )
+                        };
+                        if map_res != 0 {
+                            let _ = unsafe { ffi::barbatos_vmm_free_va(tmp_va, self.chunk_bytes) };
+                            check(map_res)?;
+                        }
+                        let copy_res = unsafe {
+                            ffi::barbatos_cuda_memcpy_d2d_async(
+                                tmp_va as *mut c_void,
+                                (self.va + offset as u64) as *const c_void,
+                                copy_bytes,
+                                stream.raw(),
+                            )
+                        };
+                        let sync_res = stream.sync();
+                        let _ = unsafe { ffi::barbatos_vmm_unmap(tmp_va, 0, self.chunk_bytes) };
+                        let _ = unsafe { ffi::barbatos_vmm_free_va(tmp_va, self.chunk_bytes) };
+                        check(copy_res)?;
+                        sync_res?;
+                    } else {
+                        // Overwriting from start of chunk: synchronize before remapping VA.
+                        stream.sync()?;
+                    }
+                    check(unsafe { ffi::barbatos_vmm_unmap(self.va, offset, self.chunk_bytes) })?;
+                    // Immediately mirror the unmap so a failed remap or memset never leaves a
+                    // stale chunk handle pretending this VA slice is still mapped.
+                    self.mapped[ci] = None;
+                    self.writable[ci] = false;
+                    check(unsafe {
+                        ffi::barbatos_vmm_map(
+                            self.va,
+                            offset,
+                            self.chunk_bytes,
+                            new_chunk.handle(),
+                            self.device_id,
+                            0,
+                        )
+                    })?;
+                    self.mapped[ci] = Some(new_chunk);
+                    self.writable[ci] = true;
+                    self.cow_splits += 1;
+                    newly_mapped_bytes += self.chunk_bytes;
+                    if copy_bytes == 0 {
+                        check(unsafe {
+                            ffi::barbatos_cuda_memset_async(
+                                (self.va + offset as u64) as *mut c_void,
+                                0,
+                                self.chunk_bytes,
+                                stream.raw(),
+                            )
+                        })?;
+                    }
+                }
+                Some(_) if !self.writable[ci] => {
+                    check(unsafe {
+                        ffi::barbatos_vmm_set_access(
+                            self.va,
+                            offset,
+                            self.chunk_bytes,
+                            self.device_id,
+                            0,
+                        )
+                    })?;
+                    self.writable[ci] = true;
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(newly_mapped_bytes)
+    }
+
+    /// Export physical chunk `chunk_idx` as an immutable Read-Only CoW `Arc<VmmPhysicalChunk>`.
+    ///
+    /// Marks `self`'s mapping at `chunk_idx` hardware `PROT_READ` (`writable = false`) so any
+    /// subsequent write on `self` will trigger a Copy-on-Write split (`Arc::strong_count > 1`)
+    /// rather than mutating the shared physical page.
+    ///
+    /// Caller MUST ensure all in-flight GPU writes to `self` have completed (`stream.sync()`)
+    /// before calling this method.
+    pub fn export_chunk_ro(
+        &mut self,
+        chunk_idx: usize,
+    ) -> Result<Option<std::sync::Arc<VmmPhysicalChunk>>> {
+        if chunk_idx >= self.mapped.len() {
+            return Ok(None);
+        }
+        let Some(chunk) = self.mapped[chunk_idx].as_ref().cloned() else {
+            return Ok(None);
+        };
+        if self.writable[chunk_idx] {
+            let offset = chunk_idx * self.chunk_bytes;
+            check(unsafe {
+                ffi::barbatos_vmm_set_access(
+                    self.va,
+                    offset,
+                    self.chunk_bytes,
+                    self.device_id,
+                    1,
+                )
+            })?;
+            self.writable[chunk_idx] = false;
+        }
+        Ok(Some(chunk))
+    }
+
+    /// Map an externally held `Arc<VmmPhysicalChunk>` at `chunk_idx` as Read-Only CoW (`PROT_READ`).
+    ///
+    /// Unmaps any previously mapped chunk at `chunk_idx` (or skips the remap entirely when `self`
+    /// already maps the exact same `VmmPhysicalChunk` allocation). Caller MUST ensure no in-flight
+    /// GPU kernel is accessing `self` at `chunk_idx` (`stream.sync()`) before calling.
+    pub fn map_shared_chunk_ro(
+        &mut self,
+        chunk_idx: usize,
+        chunk: std::sync::Arc<VmmPhysicalChunk>,
+    ) -> Result<bool> {
+        if chunk_idx >= self.mapped.len() || chunk.bytes() != self.chunk_bytes {
+            return Ok(false);
+        }
+        let offset = chunk_idx * self.chunk_bytes;
+        if let Some(existing) = self.mapped[chunk_idx].as_ref() {
+            if std::sync::Arc::ptr_eq(existing, &chunk) {
+                if self.writable[chunk_idx] {
+                    check(unsafe {
+                        ffi::barbatos_vmm_set_access(
+                            self.va,
+                            offset,
+                            self.chunk_bytes,
+                            self.device_id,
+                            1,
+                        )
+                    })?;
+                    self.writable[chunk_idx] = false;
+                }
+                return Ok(true);
+            }
+            check(unsafe { ffi::barbatos_vmm_unmap(self.va, offset, self.chunk_bytes) })?;
+            self.mapped[chunk_idx] = None;
+            self.writable[chunk_idx] = false;
+        }
+        check(unsafe {
+            ffi::barbatos_vmm_map(
+                self.va,
+                offset,
+                self.chunk_bytes,
+                chunk.handle(),
+                self.device_id,
+                1,
+            )
+        })?;
+        self.mapped[chunk_idx] = Some(chunk);
+        self.writable[chunk_idx] = false;
+        Ok(true)
+    }
+
+    /// Share physical chunk `chunk_idx` zero-copy from `src` into `self` as Read-Only CoW.
+    ///
+    /// Both `src` and `self` point to the exact same `Arc<VmmPhysicalChunk>` with hardware
+    /// `PROT_READ`, consuming 0 extra physical VRAM and 0 D2D copy bytes!
+    pub fn share_chunk_from(&mut self, chunk_idx: usize, src: &mut VmmBuf) -> Result<bool> {
+        if chunk_idx >= self.mapped.len()
+            || chunk_idx >= src.mapped.len()
+            || self.chunk_bytes != src.chunk_bytes
+        {
+            return Ok(false);
+        }
+        let Some(src_chunk) = src.export_chunk_ro(chunk_idx)? else {
+            return Ok(false);
+        };
+        self.map_shared_chunk_ro(chunk_idx, src_chunk)
+    }
+
+    /// Return true iff every VMM chunk overlapping `[byte_offset, byte_offset + len)` is mapped.
+    pub fn is_range_mapped(&self, byte_offset: usize, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = byte_offset.checked_add(len) else {
+            return false;
+        };
+        if end > self.logical_bytes {
+            return false;
+        }
+        let first_chunk = byte_offset / self.chunk_bytes;
+        let last_chunk = (end - 1) / self.chunk_bytes;
+        (first_chunk..=last_chunk).all(|ci| ci < self.mapped.len() && self.mapped[ci].is_some())
+    }
+
+    /// Asynchronously copy `[byte_offset, byte_offset + dst.len())` to host memory.
+    /// Any unmapped VMM chunks in the requested range are zero-filled on the host so callers
+    /// (e.g. KV dumps or neural-pulse telemetry) never fault on unmapped virtual addresses.
+    pub fn copy_range_to_host_async(
+        &self,
+        byte_offset: usize,
+        dst: &mut [u8],
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let end = byte_offset.checked_add(dst.len()).ok_or(CudaError::SizeMismatch {
+            expected: self.logical_bytes,
+            actual: usize::MAX,
+        })?;
+        if end > self.logical_bytes {
+            return Err(CudaError::SizeMismatch {
+                expected: self.logical_bytes,
+                actual: end,
+            });
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let mut cur = byte_offset;
+        let mut dst_off = 0usize;
+        while cur < end {
+            let ci = cur / self.chunk_bytes;
+            let chunk_end = ((ci + 1) * self.chunk_bytes).min(end);
+            let seg_len = chunk_end - cur;
+            if ci < self.mapped.len() && self.mapped[ci].is_some() {
+                check(unsafe {
+                    ffi::barbatos_cuda_memcpy_d2h_async(
+                        dst[dst_off..dst_off + seg_len].as_mut_ptr() as *mut c_void,
+                        (self.va + cur as u64) as *const c_void,
+                        seg_len,
+                        stream.raw(),
+                    )
+                })?;
+            } else {
+                dst[dst_off..dst_off + seg_len].fill(0);
+            }
+            cur = chunk_end;
+            dst_off += seg_len;
+        }
+        Ok(())
+    }
+
+    /// Asynchronously copy `dst.len()` bytes starting at offset 0 to host memory.
+    pub fn copy_to_host_async(&self, dst: &mut [u8], stream: &CudaStream) -> Result<()> {
+        self.copy_range_to_host_async(0, dst, stream)
+    }
+
+    /// Unmap and release physical chunks `start_chunk..num_chunks`, reclaiming physical VRAM.
+    pub fn unmap_from_chunk(&mut self, start_chunk: usize) -> usize {
+        let mut freed = 0usize;
+        for ci in start_chunk..self.mapped.len() {
+            if self.mapped[ci].is_some() {
+                let offset = ci * self.chunk_bytes;
+                let _ = unsafe { ffi::barbatos_vmm_unmap(self.va, offset, self.chunk_bytes) };
+                self.mapped[ci] = None;
+                self.writable[ci] = false;
+                freed += self.chunk_bytes;
+            }
+        }
+        freed
+    }
+}
+
+impl Drop for VmmBuf {
+    fn drop(&mut self) {
+        self.unmap_from_chunk(0);
+        if self.va != 0 && self.reserved_bytes > 0 {
+            let _ = unsafe { ffi::barbatos_vmm_free_va(self.va, self.reserved_bytes) };
+        }
+    }
 }
 

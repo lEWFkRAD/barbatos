@@ -312,6 +312,7 @@ fn is_strict_fp32_unit(stem: &str) -> bool {
         stem,
         "qwen4_hc"
             | "qwen4_gdn"
+            | "qwen4_nvfp4_dense"
             | "qwen4_qsa"
             | "device"
             | "attention"
@@ -321,8 +322,59 @@ fn is_strict_fp32_unit(stem: &str) -> bool {
     )
 }
 
+#[cfg(not(target_os = "macos"))]
+fn unit_header_mtime(cu: &Path, include_dir: &Path, src_dir: &Path) -> Option<std::time::SystemTime> {
+    let mut visited = std::collections::HashSet::<PathBuf>::new();
+    let mut stack = vec![cu.to_path_buf()];
+    let mut max_mt: Option<std::time::SystemTime> = None;
+    while let Some(path) = stack.pop() {
+        let Ok(canon) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if !visited.insert(canon.clone()) {
+            continue;
+        }
+        if canon != std::fs::canonicalize(cu).unwrap_or_else(|_| cu.to_path_buf()) {
+            if let Ok(mt) = std::fs::metadata(&canon).and_then(|m| m.modified()) {
+                max_mt = Some(match max_mt {
+                    Some(prev) => prev.max(mt),
+                    None => mt,
+                });
+            }
+        }
+        let Ok(text) = std::fs::read_to_string(&canon) else {
+            continue;
+        };
+        let parent = canon.parent().unwrap_or(src_dir);
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            let Some(rest) = trimmed.strip_prefix("#include") else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let Some(rest) = rest.strip_prefix('"') else {
+                continue;
+            };
+            let Some(end) = rest.find('"') else {
+                continue;
+            };
+            let inc = &rest[..end];
+            for base in [parent, include_dir, src_dir] {
+                let candidate = base.join(inc);
+                if candidate.is_file() {
+                    stack.push(candidate);
+                    break;
+                }
+            }
+        }
+    }
+    max_mt
+}
+
 #[cfg(all(not(target_os = "macos"), not(target_env = "msvc")))]
 fn build_cuda_unix() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
     let cuda_dir = workspace_root.join("cuda");
@@ -333,11 +385,12 @@ fn build_cuda_unix() {
     println!("cargo:rerun-if-env-changed=BARBATOS_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=BARBATOS_CUDA_ARCH_LIST");
     println!("cargo:rerun-if-env-changed=BARBATOS_CUDA_EMBED_PTX");
+    println!("cargo:rerun-if-env-changed=BARBATOS_NVCC_JOBS");
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-changed={}", src_dir.display());
     println!("cargo:rerun-if-changed={}", include_dir.display());
 
-    let (_header_files, cu_files, header_mtime) = collect_cuda_sources(&include_dir, &src_dir);
+    let (_header_files, cu_files, _global_header_mtime) = collect_cuda_sources(&include_dir, &src_dir);
     let nvcc = env::var("NVCC").unwrap_or_else(|_| {
         if PathBuf::from("/usr/local/cuda/bin/nvcc").exists() {
             "/usr/local/cuda/bin/nvcc".to_string()
@@ -350,51 +403,91 @@ fn build_cuda_unix() {
     let prev_arch = std::fs::read_to_string(&arch_marker).unwrap_or_default();
     let arch_changed = prev_arch.trim() != arch_key;
 
-    let mut objs = Vec::new();
-    let mut any_rebuilt = arch_changed;
+    let mut objs = Vec::with_capacity(cu_files.len());
+    let mut to_compile: Vec<(PathBuf, PathBuf, String)> = Vec::new();
     for cu in &cu_files {
         println!("cargo:rerun-if-changed={}", cu.display());
-        let stem = cu.file_stem().unwrap().to_string_lossy();
+        let stem = cu.file_stem().unwrap().to_string_lossy().into_owned();
         let obj = out_dir.join(format!("{stem}.o"));
+        let unit_hdr_mt = unit_header_mtime(cu, &include_dir, &src_dir);
         let needs_rebuild = arch_changed
             || match (
                 std::fs::metadata(&obj).and_then(|m| m.modified()).ok(),
                 std::fs::metadata(cu).and_then(|m| m.modified()).ok(),
             ) {
                 (Some(o_mt), Some(c_mt)) => {
-                    c_mt > o_mt || header_mtime.is_some_and(|h_mt| h_mt > o_mt)
+                    c_mt > o_mt || unit_hdr_mt.is_some_and(|h_mt| h_mt > o_mt)
                 }
                 _ => true,
             };
         if needs_rebuild {
-            any_rebuilt = true;
-            let mut args = vec![
-                "-c".to_string(),
-                "-std=c++20".to_string(),
-                "-O3".to_string(),
-                "--compress-mode=size".to_string(),
-                "--extra-device-vectorization".to_string(),
-            ];
-            if !is_strict_fp32_unit(stem.as_ref()) {
-                args.push("--use_fast_math".to_string());
-            }
-            args.extend(arch_flags.iter().cloned());
-            args.extend([
-                "-Xcompiler".to_string(),
-                "-fPIC".to_string(),
-                "-I".to_string(),
-                include_dir.to_str().unwrap().to_string(),
-                cu.to_str().unwrap().to_string(),
-                "-o".to_string(),
-                obj.to_str().unwrap().to_string(),
-            ]);
-            let status = Command::new(&nvcc)
-                .args(&args)
-                .status()
-                .expect("failed to invoke nvcc");
-            assert!(status.success(), "nvcc failed compiling {}", cu.display());
+            to_compile.push((cu.clone(), obj.clone(), stem));
         }
         objs.push(obj);
+    }
+
+    let any_rebuilt = arch_changed || !to_compile.is_empty();
+    if !to_compile.is_empty() {
+        let jobs = env::var("BARBATOS_NVCC_JOBS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(8)
+            })
+            .min(to_compile.len());
+
+        let next_idx = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(jobs);
+            for _ in 0..jobs {
+                let next_idx = &next_idx;
+                let to_compile = &to_compile;
+                let nvcc = &nvcc;
+                let arch_flags = &arch_flags;
+                let include_dir = &include_dir;
+                handles.push(scope.spawn(move || {
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= to_compile.len() {
+                            break;
+                        }
+                        let (cu, obj, stem) = &to_compile[i];
+                        let mut args = vec![
+                            "-c".to_string(),
+                            "-std=c++20".to_string(),
+                            "-O3".to_string(),
+                            "--compress-mode=size".to_string(),
+                            "--extra-device-vectorization".to_string(),
+                        ];
+                        if !is_strict_fp32_unit(stem.as_str()) {
+                            args.push("--use_fast_math".to_string());
+                        }
+                        args.extend(arch_flags.iter().cloned());
+                        args.extend([
+                            "-Xcompiler".to_string(),
+                            "-fPIC".to_string(),
+                            "-I".to_string(),
+                            include_dir.to_str().unwrap().to_string(),
+                            cu.to_str().unwrap().to_string(),
+                            "-o".to_string(),
+                            obj.to_str().unwrap().to_string(),
+                        ]);
+                        let status = Command::new(nvcc)
+                            .args(&args)
+                            .status()
+                            .expect("failed to invoke nvcc");
+                        assert!(status.success(), "nvcc failed compiling {}", cu.display());
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("nvcc worker thread panicked");
+            }
+        });
     }
 
     if arch_changed {
@@ -445,6 +538,7 @@ fn build_cuda_msvc() {
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-changed={}", src_dir.display());
     println!("cargo:rerun-if-changed={}", include_dir.display());
+    println!("cargo:rerun-if-changed={}", src_dir.join("moe_mxf4.cu").display());
 
     let cuda_path = env::var("CUDA_PATH").unwrap_or_default();
     let nvcc = env::var("NVCC").unwrap_or_else(|_| {

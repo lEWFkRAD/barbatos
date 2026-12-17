@@ -43,6 +43,8 @@ pub struct Qwen4TirOptions {
     pub top_logprobs: usize,
     /// Optional client session ID (`X-Basalt-Session`) for slot/session observability.
     pub session_id: Option<String>,
+    /// Optional grammar-constrained response format (`json_object` / `json_schema`, MOD-301 Wave C).
+    pub response_format: Option<super::ResponseFormatSpec>,
 }
 
 impl Default for Qwen4TirOptions {
@@ -64,6 +66,7 @@ impl Default for Qwen4TirOptions {
             logprobs: false,
             top_logprobs: 0,
             session_id: None,
+            response_format: None,
         }
     }
 }
@@ -201,7 +204,7 @@ impl Qwen4PeerRuntime {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_qwen4_fork_think<C: Fn() -> bool>(
         &self,
-        parent_slot: &Qwen4SlotStateGpu,
+        parent_slot: &mut Qwen4SlotStateGpu,
         parent_slot_idx: usize,
         boundary_tok: u32,
         boundary_already_im_end: bool,
@@ -584,13 +587,32 @@ impl Qwen4PeerRuntime {
         sampling: Qwen4SamplingParams,
         rollback: Option<(usize, [u32; 2], &[u32])>,
         overlay: Option<&Arc<barbatos_rsi::DynamicOverlayHandle>>,
+        is_background: bool,
     ) -> Result<u32> {
         if delta_ids.is_empty() {
             bail!("empty TIR continuation delta_ids");
         }
+        let piggyback_enabled = !super::generate::qwen4_piggyback_disabled();
+        let (interactive_piggyback_chunk, bg_piggyback_chunk) =
+            super::generate::qwen4_piggyback_chunks();
+        let target_piggy_chunk = if is_background {
+            bg_piggyback_chunk
+        } else {
+            interactive_piggyback_chunk
+        };
+        let df2_tail = super::generate::qwen4_df2_prefill_tail();
+        let df2_start = delta_ids.len().saturating_sub(df2_tail);
         let max_chunk = self.exec.lock().max_exec_rows();
+        let max_b = self
+            .num_chat_lanes()
+            .clamp(1, crate::qwen4::qwen4_max_batch_decode());
+        let max_piggy_rows = max_chunk.saturating_sub(max_b).max(16);
         let busy = self.active_turns.load(std::sync::atomic::Ordering::Relaxed) > 1;
-        let chunk_cap = if busy { 512.min(max_chunk) } else { max_chunk };
+        let tail_cap = if busy {
+            target_piggy_chunk.min(max_piggy_rows)
+        } else {
+            max_chunk
+        };
 
         // Step 1: apply optional mid-block rollback atomically before feeding any continuation tokens.
         if let Some((pos0, prev_ple, keep_block)) = rollback {
@@ -605,10 +627,51 @@ impl Qwen4PeerRuntime {
         }
 
         // Step 2: if delta_ids exceeds one chunk, prefill all leading chunks cooperatively!
+        // When sibling lanes are decoding and DFlash2 tail taps are not needed yet, piggyback
+        // leading chunks onto the shared continuous-batching pass (tile-aligned to `dec_now`)
+        // instead of holding `exec.lock()` exclusively and stalling concurrent interactive chats.
         let mut off = 0usize;
-        while delta_ids.len() - off > chunk_cap {
-            let take = chunk_cap;
-            let need_df2 = delta_ids.len() - (off + take) <= 512;
+        while delta_ids.len() - off > tail_cap {
+            let rem_lead = (delta_ids.len() - off).saturating_sub(1);
+            let dec_now = self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed);
+            let can_piggyback = piggyback_enabled && dec_now > 0 && overlay.is_none();
+            let want_df2_tail = dec_now < self.df2_max_batch;
+            let can_piggy_this_chunk = can_piggyback && (!want_df2_tail || off < df2_start);
+            let mut take = if can_piggy_this_chunk {
+                let piggy_rem = if want_df2_tail {
+                    (df2_start - off).min(rem_lead)
+                } else {
+                    rem_lead
+                };
+                super::generate::aligned_piggyback_take(
+                    piggy_rem,
+                    target_piggy_chunk,
+                    max_piggy_rows,
+                    dec_now,
+                )
+            } else {
+                rem_lead.min(tail_cap)
+            };
+            take = super::generate::clip_take_before_df2_tail(
+                off,
+                take,
+                df2_start,
+                can_piggyback,
+                want_df2_tail,
+            )
+            .min(rem_lead)
+            .max(1);
+            let need_df2 = (off + take > df2_start) && want_df2_tail;
+            if can_piggyback && !need_df2 {
+                self.submit_prefill_chunk(
+                    slot,
+                    &delta_ids[off..off + take],
+                    passes_override,
+                    is_background,
+                )?;
+                off += take;
+                continue;
+            }
             {
                 let mut exec = self.exec.lock();
                 let orig_passes = exec.loop_cfg.passes;
@@ -836,66 +899,119 @@ pub fn qwen4_tir_system_tools_block() -> &'static str {
     )
 }
 
+fn parse_qwen4_xml_params(body: &str) -> serde_json::Value {
+    let body = body.split("</function>").next().unwrap_or(body);
+    let mut map = serde_json::Map::new();
+    let mut cursor = body;
+    while let Some(p_start) = cursor.find("<parameter=") {
+        let after_peq = &cursor[p_start + "<parameter=".len()..];
+        let Some(p_gt) = after_peq.find('>') else {
+            break;
+        };
+        let key = after_peq[..p_gt].trim().to_string();
+        let val_rest = &after_peq[p_gt + 1..];
+        let Some(p_close) = val_rest.find("</parameter>") else {
+            break;
+        };
+        let raw_val = val_rest[..p_close].trim();
+        // Keep string-typed arguments verbatim; parse JSON numbers/bools/objects/arrays for typed keys
+        let val = if matches!(
+            key.as_str(),
+            "code"
+                | "pattern"
+                | "query"
+                | "command"
+                | "cmd"
+                | "path"
+                | "file_path"
+                | "content"
+                | "patch"
+                | "diff"
+                | "expression"
+                | "symbol"
+                | "glob"
+                | "dir"
+                | "cwd"
+                | "name"
+                | "text"
+                | "op"
+                | "probe"
+                | "unit"
+                | "source"
+        ) {
+            serde_json::Value::String(raw_val.to_string())
+        } else {
+            serde_json::from_str::<serde_json::Value>(raw_val)
+                .unwrap_or_else(|_| serde_json::Value::String(raw_val.to_string()))
+        };
+        map.insert(key, val);
+        cursor = &val_rest[p_close + "</parameter>".len()..];
+    }
+    serde_json::Value::Object(map)
+}
+
+fn is_valid_qwen4_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('/')
+        && !name.eq_ignore_ascii_case("parameter")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+}
+
 /// Parse either Qwen4's native XML `<function=NAME><parameter=K>V</parameter></function>` format
+/// (including minor dropped-prefix variants like `NAME>\n<parameter=...` or `<NAME>\n<parameter=...`),
 /// or OpenAI/Qwen JSON `{"name": ..., "arguments": {...}}` inside `<tool_call>...</tool_call>`.
 pub fn parse_qwen4_tool_call(raw: &str) -> Option<(String, serde_json::Value)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    // 1. Qwen4 native XML `<function=NAME>...</function>`
+    // 1. Qwen4 native XML `<function=NAME>...</function>` (and `<function="NAME">` / `<function name="NAME">`)
     if let Some(fn_start) = trimmed.find("<function=") {
         let after_eq = &trimmed[fn_start + "<function=".len()..];
         let fn_end = after_eq.find('>')?;
-        let name = after_eq[..fn_end].trim().to_string();
+        let name = after_eq[..fn_end]
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .trim()
+            .to_string();
         if name.is_empty() {
             return None;
         }
         let body = &after_eq[fn_end + 1..];
-        let body = body.split("</function>").next().unwrap_or(body);
-        let mut map = serde_json::Map::new();
-        let mut cursor = body;
-        while let Some(p_start) = cursor.find("<parameter=") {
-            let after_peq = &cursor[p_start + "<parameter=".len()..];
-            let Some(p_gt) = after_peq.find('>') else { break; };
-            let key = after_peq[..p_gt].trim().to_string();
-            let val_rest = &after_peq[p_gt + 1..];
-            let Some(p_close) = val_rest.find("</parameter>") else { break; };
-            let raw_val = val_rest[..p_close].trim();
-            // Keep string-typed arguments verbatim; parse JSON numbers/bools/objects/arrays for typed keys
-            let val = if matches!(
-                key.as_str(),
-                "code"
-                    | "pattern"
-                    | "query"
-                    | "command"
-                    | "cmd"
-                    | "path"
-                    | "file_path"
-                    | "content"
-                    | "patch"
-                    | "diff"
-                    | "expression"
-                    | "symbol"
-                    | "glob"
-                    | "dir"
-                    | "cwd"
-                    | "name"
-                    | "text"
-                    | "op"
-                    | "probe"
-                    | "unit"
-                    | "source"
-            ) {
-                serde_json::Value::String(raw_val.to_string())
-            } else {
-                serde_json::from_str::<serde_json::Value>(raw_val)
-                    .unwrap_or_else(|_| serde_json::Value::String(raw_val.to_string()))
-            };
-            map.insert(key, val);
-            cursor = &val_rest[p_close + "</parameter>".len()..];
+        return Some((name, parse_qwen4_xml_params(body)));
+    }
+    if let Some(fn_start) = trimmed.find("<function ") {
+        let after_fn = &trimmed[fn_start + "<function ".len()..];
+        if let Some(fn_end) = after_fn.find('>') {
+            let header = &after_fn[..fn_end];
+            if let Some(eq) = header.find('=') {
+                let attr_val = header[eq + 1..]
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .trim();
+                if is_valid_qwen4_tool_name(attr_val) {
+                    let body = &after_fn[fn_end + 1..];
+                    return Some((attr_val.to_string(), parse_qwen4_xml_params(body)));
+                }
+            }
         }
-        return Some((name, serde_json::Value::Object(map)));
+    }
+    // 1b. Near-miss XML header where Qwen4 dropped `<function=` or `function=` (e.g. `search_files>\n<parameter=...`
+    //     or `<search_files>\n<parameter=...</function>`). Require `<parameter=` or `</function>` or `</NAME>`
+    //     in the body so ordinary prose is never misparsed as a tool call.
+    if let Some(gt) = trimmed.find('>') {
+        let head = trimmed[..gt].trim();
+        let candidate = head.strip_prefix('<').unwrap_or(head).trim();
+        let body = &trimmed[gt + 1..];
+        if is_valid_qwen4_tool_name(candidate)
+            && (body.contains("<parameter=")
+                || body.contains("</function>")
+                || body.contains(&format!("</{candidate}>")))
+        {
+            return Some((candidate.to_string(), parse_qwen4_xml_params(body)));
+        }
     }
     // 2. JSON fallback `{"name": "...", "arguments": {...}}`
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
@@ -1155,5 +1271,40 @@ mod tests {
             }
             other => panic!("expected RefusedTier1 when fork_enabled=false, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_qwen4_tool_call_handles_dropped_function_prefix_and_xml_variants() {
+        // Exact live failure captured in Modesty session 737e2d8d (missing `<function=`):
+        let dropped_prefix = "\nsearch_files>\n<parameter=path>\n/home/jeffrey-watts/modesty/crates/modesty-desktop/src/main.rs\n</parameter>\n<parameter=pattern>\nglassWindow|glass_window\n</parameter>\n</function>\n";
+        let (name, args) =
+            parse_qwen4_tool_call(dropped_prefix).expect("dropped `<function=` variant must parse");
+        assert_eq!(name, "search_files");
+        assert_eq!(
+            args["path"].as_str(),
+            Some("/home/jeffrey-watts/modesty/crates/modesty-desktop/src/main.rs")
+        );
+        assert_eq!(args["pattern"].as_str(), Some("glassWindow|glass_window"));
+
+        // Bare `<NAME>` tag with `<parameter=...>`
+        let bare_tag = "<read_file>\n<parameter=path>\nCargo.toml\n</parameter>\n<parameter=limit>\n50\n</parameter>\n</read_file>";
+        let (n2, a2) = parse_qwen4_tool_call(bare_tag).expect("bare `<NAME>` variant must parse");
+        assert_eq!(n2, "read_file");
+        assert_eq!(a2["path"].as_str(), Some("Cargo.toml"));
+        assert_eq!(a2["limit"].as_i64(), Some(50));
+
+        // Attribute form `<function name="terminal">` and quoted `<function="terminal">`
+        let attr_form = "<function name=\"terminal\">\n<parameter=command>\nls -la\n</parameter>\n</function>";
+        let (n3, a3) = parse_qwen4_tool_call(attr_form).expect("attribute form must parse");
+        assert_eq!(n3, "terminal");
+        assert_eq!(a3["command"].as_str(), Some("ls -la"));
+
+        let quoted_eq = "<function=\"sys_probe\">\n<parameter=probe>\ngpu\n</parameter>\n</function>";
+        let (n4, a4) = parse_qwen4_tool_call(quoted_eq).expect("quoted `<function=` must parse");
+        assert_eq!(n4, "sys_probe");
+        assert_eq!(a4["probe"].as_str(), Some("gpu"));
+
+        // Plain prose containing `>` must NOT be misparsed as a tool call.
+        assert!(parse_qwen4_tool_call("x > 5 means we continue").is_none());
     }
 }

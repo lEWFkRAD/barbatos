@@ -58,6 +58,27 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
     pub fn barbatos_cuda_last_error() -> *const c_char;
+    pub fn barbatos_vmm_granularity(device_id: i32, out_granularity: *mut usize) -> i32;
+    pub fn barbatos_vmm_reserve(aligned_bytes: usize, alignment: usize, out_va: *mut u64) -> i32;
+    pub fn barbatos_vmm_free_va(va: u64, aligned_bytes: usize) -> i32;
+    pub fn barbatos_vmm_alloc_chunk(device_id: i32, chunk_bytes: usize, out_handle: *mut u64) -> i32;
+    pub fn barbatos_vmm_release_chunk(handle: u64) -> i32;
+    pub fn barbatos_vmm_map(
+        va: u64,
+        offset: usize,
+        chunk_bytes: usize,
+        handle: u64,
+        device_id: i32,
+        read_only: i32,
+    ) -> i32;
+    pub fn barbatos_vmm_set_access(
+        va: u64,
+        offset: usize,
+        chunk_bytes: usize,
+        device_id: i32,
+        read_only: i32,
+    ) -> i32;
+    pub fn barbatos_vmm_unmap(va: u64, offset: usize, chunk_bytes: usize) -> i32;
     pub fn barbatos_cuda_vec_add_f32(
         a: *const f32,
         b: *const f32,
@@ -95,6 +116,33 @@ extern "C" {
         descs_dev: *const c_void,
         token_ids_dev: *const i32,
         token_counts_dev: *const u16,
+        stream: *mut c_void,
+    ) -> i32;
+    #[cfg(target_os = "linux")]
+    pub fn barbatos_apply_penalties_and_argmax_part_f32(
+        logits: *mut f32,
+        out_ids: *mut i32,
+        rows: i32,
+        vocab: i32,
+        descs_dev: *const c_void,
+        token_ids_dev: *const i32,
+        token_counts_dev: *const u16,
+        sample_params_dev: *const c_void,
+        stream: *mut c_void,
+    ) -> i32;
+    #[cfg(not(target_os = "macos"))]
+    pub fn barbatos_spec_reject_verify_f32(
+        verify_logits: *const f32,
+        draft_ids: *const i32,
+        draft_q_ids: *const i32,
+        draft_q_probs: *const f32,
+        valid_drafts_dev: *const i32,
+        sample_params_dev: *const c_void,
+        batch: i32,
+        k_steps: i32,
+        vocab: i32,
+        out_tokens: *mut i32,
+        out_keep_lens: *mut i32,
         stream: *mut c_void,
     ) -> i32;
     pub fn barbatos_graph_begin_capture(stream: *mut c_void) -> i32;

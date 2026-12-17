@@ -10,8 +10,9 @@ use parking_lot::Mutex;
 use crate::dual_motor::DualMotorCoordinator;
 use crate::qwen4_weights::Qwen4Weights;
 
+use super::prefix_pool::{PrefixCheckpoint, PrefixCheckpointPool};
 use super::scheduler::Qwen4BatchQueue;
-use super::slot::KvQuant;
+use super::slot::{KvQuant, Qwen4LoopFingerprint, ACTIVE_QWEN4_LOOP_FP};
 use super::spec_trait::SpecMethod;
 use super::vision::Qwen4VisionConfig;
 use super::{Qwen4Executor, Qwen4SlotStateGpu};
@@ -90,8 +91,17 @@ pub struct Qwen4PeerRuntime {
     pub(super) interactive_turns: std::sync::atomic::AtomicUsize,
     pub(super) prefilling_turns: std::sync::atomic::AtomicUsize,
     pub(super) decoding_turns: std::sync::atomic::AtomicUsize,
-    pub(super) batch_q: std::sync::Mutex<Qwen4BatchQueue>,
-    pub(super) batch_cv: std::sync::Condvar,
+    pub(super) batch_q: Arc<std::sync::Mutex<Qwen4BatchQueue>>,
+    pub(super) batch_cv: Arc<std::sync::Condvar>,
+    /// Lock-free mirrors of `batch_q.{queue,prefill_queue}.len()` so the dedicated batch driver
+    /// can perform a brief lock-free coalescing spin between consecutive steps without contending
+    /// on `batch_q` while returning workers race to re-enqueue step `N+1`.
+    pub(super) queued_decode_len: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) queued_prefill_len: Arc<std::sync::atomic::AtomicUsize>,
+    /// Lock-free shutdown flag observed by the dedicated batch-driver thread on `Drop`.
+    pub(super) batch_shutdown: Arc<std::sync::atomic::AtomicBool>,
+    /// Optional dedicated background batch-driver thread handle (joined cleanly in `Drop`).
+    pub(super) batch_driver: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub(super) batch_steps: std::sync::atomic::AtomicU64,
     pub(super) batch_tokens: std::sync::atomic::AtomicU64,
     pub(super) piggyback_steps: std::sync::atomic::AtomicU64,
@@ -120,8 +130,14 @@ pub struct Qwen4PeerRuntime {
     pub(super) platos_key: Mutex<Option<crate::coupling::PlatosKeyGpu>>,
     /// Optional isolated `0600` Unix-socket Tier-1 TIR worker client (`tir_worker.py`).
     pub(super) worker_client: Mutex<Option<Arc<barbatos_tir::TirWorkerClient>>>,
-    /// Lock-free / non-blocking snapshot of DFlash2 telemetry so `/v1/status` never stalls on `exec.lock()`.
+    /// Lock-free / non-blocking snapshot of DFlash2 & CUDA graph telemetry so `/v1/status`
+    /// never stalls or drops counters on `exec.lock()` contention during continuous bursts.
     pub(super) dflash2_stats_cache: Mutex<Option<(u64, u64, u64, u64)>>,
+    pub(super) dflash2_batch_stats_cache: Mutex<Option<crate::qwen4_dflash2::Qwen4Dflash2BatchStats>>,
+    pub(super) exec_graph_caps_cache: std::sync::atomic::AtomicU64,
+    pub(super) exec_graph_reps_cache: std::sync::atomic::AtomicU64,
+    pub(super) total_graph_caps_hwm: std::sync::atomic::AtomicU64,
+    pub(super) total_graph_reps_hwm: std::sync::atomic::AtomicU64,
     /// Cached active `SpecMethod` (`SpecMethod::to_u8`) so `/v1/status` reads lock-free.
     pub(super) spec_method_cache: std::sync::atomic::AtomicU8,
     /// Active default loop passes (`1..=3`) cached lock-free for slot picking & `/v1/status`.
@@ -141,9 +157,24 @@ pub struct Qwen4PeerRuntime {
     /// Bounded content-hash LRU cache of post-merger vision embeddings (avoids re-decoding &
     /// re-running the 27-layer ViT tower across multi-turn chat history with images).
     pub(super) vision_cache: Mutex<VisionEmbeddingCache>,
+    /// Lazily initialized first-byte-bucketed vocab index for grammar-constrained generation (MOD-301 Wave C).
+    pub(super) grammar_vocab: std::sync::OnceLock<Arc<super::VocabGrammarIndex>>,
+    /// Immutable lock-free-readable global prefix checkpoint pool (msg-0 `prefix_snap` + multi-turn
+    /// `conv_snap`) with zero-copy 2 MiB VMM CoW chunk sharing.
+    pub(super) prefix_pool: PrefixCheckpointPool,
+    /// Uniform KV storage format across this runtime's slot pool (`Fp8` or `Nvfp4`), cached lock-free.
+    pub(super) kv_quant: KvQuant,
+    /// Initial loop-configuration fingerprint cached lock-free for `PrefixCheckpointPool` lookups.
+    pub(super) init_loop_fp: Qwen4LoopFingerprint,
 }
 
 impl Qwen4PeerRuntime {
+    /// Returns (and lazily initializes once) the vocabulary index for JSON/Schema grammar masking.
+    pub fn vocab_grammar_index(&self) -> Arc<super::VocabGrammarIndex> {
+        Arc::clone(self.grammar_vocab.get_or_init(|| {
+            Arc::new(super::VocabGrammarIndex::from_qwen4_tokenizer(&self.tokenizer))
+        }))
+    }
     /// Whether the loaded pack's vision tower was uploaded at load
     /// time (Phase 6). Lock-free: immutable after load so HTTP request
     /// routing never stalls behind an active prefill/vision pass.
@@ -268,7 +299,14 @@ impl Qwen4PeerRuntime {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(default_slots)
-            .clamp(1, 32);
+            .clamp(1, super::qwen4_max_slots());
+        if n_slots > super::QWEN4_MAX_SLOTS && !super::qwen4_gdn_state_fp16() {
+            tracing::warn!(
+                n_slots,
+                "BARBATOS_QWEN4_SLOTS={n_slots} > {} without FP16 GDN state; set BARBATOS_QWEN4_GDN_STATE_FP16=1 to save ~1.9 GiB VRAM",
+                super::QWEN4_MAX_SLOTS
+            );
+        }
         let mut slots = Vec::with_capacity(n_slots);
         let mut slot_uids = Vec::with_capacity(n_slots);
         let mut chat_max_ctx = max_ctx;
@@ -293,10 +331,37 @@ impl Qwen4PeerRuntime {
             slot_uids.push(s.slot_uid);
             slots.push(Mutex::new(s));
         }
+        {
+            let mut tot_reserved = 0usize;
+            let mut tot_physical = 0usize;
+            let mut any_vmm = false;
+            for sm in &slots {
+                let s = sm.lock();
+                any_vmm |= s.vmm_paged;
+                tot_reserved += s.kv_reserved_bytes();
+                tot_physical += s.kv_physical_bytes();
+            }
+            tracing::info!(
+                n_slots,
+                max_ctx = chat_max_ctx,
+                kv_quant = kv_quant.as_str(),
+                vmm_paged = any_vmm,
+                kv_reserved_mib = tot_reserved / (1024 * 1024),
+                kv_physical_mib = tot_physical / (1024 * 1024),
+                "Qwen4 slot pool initialized"
+            );
+        }
         let mut exec = Qwen4Executor::new_with_max_passes(weights, max_passes)?;
         exec.set_kv_quant(kv_quant)?;
         let init_passes = exec.loop_cfg.passes.clamp(1, max_passes);
+        let init_loop_fp = exec.loop_fingerprint();
         let init_spec_method = exec.spec_method.to_u8();
+        let prefix_pool = PrefixCheckpointPool::from_env();
+        tracing::info!(
+            prefix_pool_max = prefix_pool.max_entries(),
+            prefix_pool_enabled = prefix_pool.is_enabled(),
+            "Qwen4 PrefixCheckpointPool initialized"
+        );
         let df2_max_batch = exec.df2_max_batch;
         let vision_cfg = exec.weights.vision.as_ref().map(|t| t.cfg);
         let n_embd = exec.weights.geometry.n_embd;
@@ -317,7 +382,7 @@ impl Qwen4PeerRuntime {
             qwen_sha.clone(),
             journal_path,
         ));
-        Ok(Arc::new(Self {
+        let rt = Arc::new(Self {
             model_name,
             max_ctx: chat_max_ctx,
             pack_sha256: qwen_sha,
@@ -332,12 +397,12 @@ impl Qwen4PeerRuntime {
             interactive_turns: std::sync::atomic::AtomicUsize::new(0),
             prefilling_turns: std::sync::atomic::AtomicUsize::new(0),
             decoding_turns: std::sync::atomic::AtomicUsize::new(0),
-            batch_q: std::sync::Mutex::new(Qwen4BatchQueue {
-                leader_active: false,
-                queue: std::collections::VecDeque::with_capacity(16),
-                prefill_queue: std::collections::VecDeque::with_capacity(8),
-            }),
-            batch_cv: std::sync::Condvar::new(),
+            batch_q: Arc::new(std::sync::Mutex::new(Qwen4BatchQueue::new())),
+            batch_cv: Arc::new(std::sync::Condvar::new()),
+            queued_decode_len: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            queued_prefill_len: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            batch_shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            batch_driver: Mutex::new(None),
             batch_steps: std::sync::atomic::AtomicU64::new(0),
             batch_tokens: std::sync::atomic::AtomicU64::new(0),
             piggyback_steps: std::sync::atomic::AtomicU64::new(0),
@@ -360,6 +425,11 @@ impl Qwen4PeerRuntime {
             platos_key: Mutex::new(None),
             worker_client: Mutex::new(None),
             dflash2_stats_cache: Mutex::new(None),
+            dflash2_batch_stats_cache: Mutex::new(None),
+            exec_graph_caps_cache: std::sync::atomic::AtomicU64::new(0),
+            exec_graph_reps_cache: std::sync::atomic::AtomicU64::new(0),
+            total_graph_caps_hwm: std::sync::atomic::AtomicU64::new(0),
+            total_graph_reps_hwm: std::sync::atomic::AtomicU64::new(0),
             spec_method_cache: std::sync::atomic::AtomicU8::new(init_spec_method),
             default_passes: std::sync::atomic::AtomicUsize::new(init_passes),
             max_passes,
@@ -369,7 +439,13 @@ impl Qwen4PeerRuntime {
             n_embd,
             image_token_id,
             vision_cache: Mutex::new(VisionEmbeddingCache::default()),
-        }))
+            grammar_vocab: std::sync::OnceLock::new(),
+            prefix_pool,
+            kv_quant,
+            init_loop_fp,
+        });
+        rt.start_batch_driver_if_enabled();
+        Ok(rt)
     }
 
     /// List all mounted Qwen4 `BARBRSI2` surgical MoE expert overlays.
@@ -413,10 +489,29 @@ impl Qwen4PeerRuntime {
         let mut exec = self.exec.lock();
         let vram = exec.attach_dflash2(dir)?;
         *self.dflash2_stats_cache.lock() = Some((0, 0, 0, 0));
+        *self.dflash2_batch_stats_cache.lock() =
+            Some(crate::qwen4_dflash2::Qwen4Dflash2BatchStats::default());
         self.spec_method_cache.store(
             exec.spec_method.to_u8(),
             std::sync::atomic::Ordering::Relaxed,
         );
+        if std::env::var("BARBATOS_QWEN4_PREWARM_GRAPHS").as_deref() == Ok("1") {
+            let prewarm_b = self
+                .df2_max_batch
+                .min(self.slots.len())
+                .min(crate::qwen4::qwen4_batch_spec_max_b());
+            if prewarm_b >= 2 {
+                let mut guards: Vec<parking_lot::MutexGuard<'_, Qwen4SlotStateGpu>> = self
+                    .slots
+                    .iter()
+                    .take(prewarm_b)
+                    .map(|m| m.lock())
+                    .collect();
+                let mut refs: Vec<&mut Qwen4SlotStateGpu> =
+                    guards.iter_mut().map(|g| &mut **g).collect();
+                let _ = exec.prewarm_hot_cuda_graphs_refs(&mut refs);
+            }
+        }
         Ok(vram)
     }
 
@@ -427,6 +522,11 @@ impl Qwen4PeerRuntime {
             self.spec_method_cache
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
+    }
+
+    /// Latched process-wide Qwen4 speculative / wide-kernel flags for status reporting.
+    pub fn spec_flags_snapshot(&self) -> super::SpecFlagsSnapshot {
+        super::SpecFlagsSnapshot::current()
     }
 
     /// Apply an explicit speculative-method selection (see
@@ -453,10 +553,31 @@ impl Qwen4PeerRuntime {
                     d.graph_replays,
                 )
             });
+            let fresh_by_batch = exec.dflash2.as_ref().map(|d| d.batch_stats);
             *self.dflash2_stats_cache.lock() = fresh;
+            *self.dflash2_batch_stats_cache.lock() = fresh_by_batch;
             fresh
         } else {
             *self.dflash2_stats_cache.lock()
+        }
+    }
+
+    pub fn dflash2_batch_stats(&self) -> Option<crate::qwen4_dflash2::Qwen4Dflash2BatchStats> {
+        if let Some(exec) = self.exec.try_lock() {
+            let fresh = exec.dflash2.as_ref().map(|d| d.batch_stats);
+            let fresh_totals = exec.dflash2.as_ref().map(|d| {
+                (
+                    d.total_steps,
+                    d.total_accepted_tokens,
+                    d.graph_captures,
+                    d.graph_replays,
+                )
+            });
+            *self.dflash2_batch_stats_cache.lock() = fresh;
+            *self.dflash2_stats_cache.lock() = fresh_totals;
+            fresh
+        } else {
+            *self.dflash2_batch_stats_cache.lock()
         }
     }
 
@@ -504,23 +625,75 @@ impl Qwen4PeerRuntime {
         self.max_passes
     }
 
+    /// Private diagnostic only. Never block the executor for status polling.
+    /// Absence means disabled or busy, never a valid zero-valued sample.
+    pub fn idle_graph_probe(&self) -> Option<serde_json::Value> {
+        if self.active_turns_count() != 0 {
+            return None;
+        }
+        let exec = self.exec.try_lock()?;
+        let mut rows = exec.graph_probe.snapshot()?;
+        if let Some(df) = exec.dflash2.as_ref() {
+            rows.extend(df.graph_probe.snapshot()?);
+        }
+        drop(exec);
+        if self.active_turns_count() != 0 {
+            return None;
+        }
+        serde_json::to_value(rows).ok()
+    }
+
+    /// Publish executor-owned graph and DFlash2 counters while `exec` is already locked at the
+    /// end of a step so `/v1/status` reads strictly fresh, monotonic telemetry without `try_lock()` misses.
+    pub(super) fn publish_exec_telemetry(&self, exec: &Qwen4Executor) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut caps = exec.batch_graph_captures;
+        let mut reps = exec.batch_graph_replays;
+        if let Some(ref df2) = exec.dflash2 {
+            caps += df2.graph_captures;
+            reps += df2.graph_replays;
+            *self.dflash2_stats_cache.lock() = Some((
+                df2.total_steps,
+                df2.total_accepted_tokens,
+                df2.graph_captures,
+                df2.graph_replays,
+            ));
+            *self.dflash2_batch_stats_cache.lock() = Some(df2.batch_stats);
+        }
+        self.exec_graph_caps_cache.fetch_max(caps, Relaxed);
+        self.exec_graph_reps_cache.fetch_max(reps, Relaxed);
+    }
+
     pub fn graph_stats(&self) -> (u64, u64) {
-        let mut caps = 0u64;
-        let mut reps = 0u64;
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut slot_caps = 0u64;
+        let mut slot_reps = 0u64;
         for s in &self.slots {
             if let Some(g) = s.try_lock() {
-                caps += g.graph_captures;
-                reps += g.graph_replays;
+                slot_caps += g.graph_captures;
+                slot_reps += g.graph_replays;
             }
         }
-        if let Some(exec) = self.exec.try_lock() {
-            caps += exec.batch_graph_captures;
-            reps += exec.batch_graph_replays;
-            if let Some(ref df2) = exec.dflash2 {
-                caps += df2.graph_captures;
-                reps += df2.graph_replays;
-            }
-        }
+        let (exec_caps, exec_reps) = if let Some(exec) = self.exec.try_lock() {
+            self.publish_exec_telemetry(&exec);
+            (
+                self.exec_graph_caps_cache.load(Relaxed),
+                self.exec_graph_reps_cache.load(Relaxed),
+            )
+        } else {
+            (
+                self.exec_graph_caps_cache.load(Relaxed),
+                self.exec_graph_reps_cache.load(Relaxed),
+            )
+        };
+        let caps = self
+            .total_graph_caps_hwm
+            .fetch_max(slot_caps.saturating_add(exec_caps), Relaxed)
+            .max(slot_caps.saturating_add(exec_caps));
+        let reps = self
+            .total_graph_reps_hwm
+            .fetch_max(slot_reps.saturating_add(exec_reps), Relaxed)
+            .max(slot_reps.saturating_add(exec_reps));
         (caps, reps)
     }
 
@@ -534,6 +707,72 @@ impl Qwen4PeerRuntime {
     pub fn decoding_turns_count(&self) -> usize {
         self.decoding_turns
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Lock-free `PrefixCheckpointPool` telemetry `(entries, hits, saved_tokens)` for `/v1/status`.
+    pub fn prefix_pool_stats(&self) -> (usize, u64, u64) {
+        self.prefix_pool.stats_snapshot()
+    }
+
+    /// Resolve the active `Qwen4LoopFingerprint` for `passes` without locking `self.exec`.
+    #[inline]
+    pub(super) fn active_loop_fp_for_passes(&self, passes: usize) -> Qwen4LoopFingerprint {
+        let mut fp = ACTIVE_QWEN4_LOOP_FP.lock().unwrap_or(self.init_loop_fp);
+        fp.passes = passes;
+        fp
+    }
+
+    /// Capture and publish `slot`'s current 4-aligned prefix (`prefix_snap` or `conv_snap`) into
+    /// `self.prefix_pool` so concurrent requests can seed zero-copy even while `slot` is busy.
+    ///
+    /// Deduplicates by exact `(tokens, loop_fp, kv_quant)` BEFORE allocating any GPU buffers,
+    /// enforces the 4 GiB free-VRAM reserve guard, and never fails the caller's active turn.
+    pub(super) fn publish_slot_prefix_checkpoint(
+        &self,
+        slot: &mut Qwen4SlotStateGpu,
+        tokens: &[u32],
+        active_passes: usize,
+        is_conv: bool,
+        stream: &barbatos_cuda_sys::CudaStream,
+    ) {
+        if !self.prefix_pool.is_enabled() || tokens.is_empty() || (tokens.len() & 3) != 0 {
+            return;
+        }
+        let mut fp = slot.last_loop_fp;
+        fp.passes = active_passes;
+        if self
+            .prefix_pool
+            .contains_exact_and_touch(tokens, fp, slot.kv_quant)
+        {
+            return;
+        }
+        match PrefixCheckpoint::capture_from_slot(slot, tokens, fp, is_conv, stream) {
+            Ok(Some(cp)) => {
+                let pos = cp.pos;
+                let shared_chunks = cp.payload.shared_vmm_chunks_total;
+                let priv_mib = cp.payload.private_vram_bytes / (1024 * 1024);
+                if self.prefix_pool.insert(cp) {
+                    tracing::debug!(
+                        slot_uid = slot.slot_uid,
+                        pos,
+                        is_conv,
+                        shared_chunks,
+                        priv_mib,
+                        pool_entries = self.prefix_pool.len(),
+                        "published checkpoint to PrefixCheckpointPool"
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(
+                    slot_uid = slot.slot_uid,
+                    pos = tokens.len(),
+                    is_conv,
+                    "failed to publish checkpoint to PrefixCheckpointPool: {e:#}"
+                );
+            }
+        }
     }
 
     /// Lock-free aggregate token & throughput counters:
@@ -639,7 +878,7 @@ impl Qwen4PeerRuntime {
                     max_ctx: s.max_ctx,
                     prefix_len: s.prefix_tokens.len(),
                     n_full_visits: s.qsa_k.len(),
-                    n_lin_visits: s.gdn_ssm.len(),
+                    n_lin_visits: s.gdn_ssm_len(),
                     busy: false,
                     is_background: s.is_background,
                     session_id: s.session_id.clone(),
@@ -735,8 +974,12 @@ impl Qwen4PeerRuntime {
         let head_dim: u32 = (kv_row_bytes / n_head_kv as usize).max(1) as u32;
         let per_layer_kv_bytes = pos_dumped * kv_row_bytes;
 
-        let n_lin_dumped = if include_gdn { slot.gdn_ssm.len() } else { 0 };
-        let ssm_bytes = if n_lin_dumped > 0 { slot.gdn_ssm[0].bytes() } else { 0 };
+        let n_lin_dumped = if include_gdn { slot.gdn_ssm_len() } else { 0 };
+        let ssm_bytes = if n_lin_dumped > 0 {
+            slot.gdn_ssm_visit_bytes
+        } else {
+            0
+        };
         let ssm_val_heads: u32 = 32;
         let ssm_head_dim: u32 = 128;
 
@@ -768,10 +1011,9 @@ impl Qwen4PeerRuntime {
             off += per_layer_kv_bytes;
         }
         if include_gdn {
-            for buf in &slot.gdn_ssm {
-                buf.copy_to_host_async(&mut out[off..off + ssm_bytes], &stream)?;
-                off += ssm_bytes;
-            }
+            let dump_bytes = n_lin_dumped * ssm_bytes;
+            slot.gdn_ssm_slab
+                .copy_to_host_async(&mut out[off..off + dump_bytes], &stream)?;
         }
         stream.sync()?;
         Ok(out)
@@ -955,6 +1197,12 @@ impl Qwen4PeerRuntime {
             out.age_ms = now_ms.saturating_sub(st.sample_ms);
         }
         out
+    }
+}
+
+impl Drop for Qwen4PeerRuntime {
+    fn drop(&mut self) {
+        self.stop_batch_driver();
     }
 }
 

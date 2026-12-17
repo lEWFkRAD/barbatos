@@ -210,6 +210,36 @@ int32_t barbatos_qwen4_hc_group_rmsnorm_q8_multi_f32(
     float eps,
     void* stream
 ) {
+    if (rows <= 0 || h_dim <= 0 || hc_count <= 0) return 0;
+    if (h_dim <= 2048 && (h_dim & 31) == 0) {
+        auto& rt = MetalRuntime::instance();
+        BufferSlice sh, sw, so, sq, dummy;
+        if (!rt.resolve(h, &sh) || !rt.resolve(w, &sw) || !rt.resolve(out_f32, &so) ||
+            !rt.resolve_or_dummy(out_q8, &sq) || !rt.resolve_or_dummy(nullptr, &dummy)) {
+            return set_error(-1, "qwen4_hc_group_rmsnorm_q8_multi_f32: untracked pointer");
+        }
+        uint32_t has_inject = 0u;
+        uint32_t has_q8 = out_q8 ? 1u : 0u;
+        return dispatch_kernel(
+            stream,
+            "qwen4_hc_inject_rmsnorm_q8_fused_kernel",
+            MTLSizeMake(static_cast<NSUInteger>(rows) * static_cast<NSUInteger>(hc_count), 1, 1),
+            MTLSizeMake(256, 1, 1),
+            {
+                MetalArg::buffer(0, sh),
+                MetalArg::buffer(1, dummy),
+                MetalArg::buffer(2, dummy),
+                MetalArg::buffer(3, sw),
+                MetalArg::buffer(4, so),
+                MetalArg::buffer(5, sq),
+                MetalArg::value(6, h_dim),
+                MetalArg::value(7, hc_count),
+                MetalArg::value(8, eps),
+                MetalArg::value(9, has_inject),
+                MetalArg::value(10, has_q8),
+            }
+        );
+    }
     int32_t rc = barbatos_qwen4_hc_group_rmsnorm_f32(h, w, out_f32, rows, h_dim, hc_count, eps, stream);
     if (rc != 0) return rc;
     if (out_q8) {
@@ -248,6 +278,36 @@ int32_t barbatos_qwen4_hc_inject_rmsnorm_q8_multi_f32(
     float eps,
     void* stream
 ) {
+    if (rows <= 0 || h_dim <= 0 || hc_count <= 0) return 0;
+    if (h_dim <= 2048 && (h_dim & 31) == 0) {
+        auto& rt = MetalRuntime::instance();
+        BufferSlice sh, sb, si, sw, so, sq;
+        if (!rt.resolve(h_inout, &sh) || !rt.resolve(branch_out, &sb) || !rt.resolve(inj_logits, &si) ||
+            !rt.resolve(next_norm_w, &sw) || !rt.resolve(out_f32, &so) || !rt.resolve_or_dummy(out_q8, &sq)) {
+            return set_error(-1, "qwen4_hc_inject_rmsnorm_q8_multi_f32: untracked pointer");
+        }
+        uint32_t has_inject = 1u;
+        uint32_t has_q8 = out_q8 ? 1u : 0u;
+        return dispatch_kernel(
+            stream,
+            "qwen4_hc_inject_rmsnorm_q8_fused_kernel",
+            MTLSizeMake(static_cast<NSUInteger>(rows) * static_cast<NSUInteger>(hc_count), 1, 1),
+            MTLSizeMake(256, 1, 1),
+            {
+                MetalArg::buffer(0, sh),
+                MetalArg::buffer(1, sb),
+                MetalArg::buffer(2, si),
+                MetalArg::buffer(3, sw),
+                MetalArg::buffer(4, so),
+                MetalArg::buffer(5, sq),
+                MetalArg::value(6, h_dim),
+                MetalArg::value(7, hc_count),
+                MetalArg::value(8, eps),
+                MetalArg::value(9, has_inject),
+                MetalArg::value(10, has_q8),
+            }
+        );
+    }
     int32_t rc = barbatos_qwen4_hc_inject_add_f32(h_inout, branch_out, inj_logits, rows, h_dim, hc_count, stream);
     if (rc != 0) return rc;
     return barbatos_qwen4_hc_group_rmsnorm_q8_multi_f32(h_inout, next_norm_w, out_f32, out_q8, rows, h_dim, hc_count, eps, stream);
@@ -304,6 +364,66 @@ int32_t barbatos_qwen4_hc_down_q8_silu_inject_multi_f32(
     int32_t hc_count,
     void* stream
 ) {
+    if (rows <= 0 || lowrank <= 0 || hc_dim <= 0) return 0;
+    if (rows == 1 && (hc_dim & 31) == 0) {
+        auto& rt = MetalRuntime::instance();
+        BufferSlice sd, si, sq, sh, sz, sio;
+        if (!rt.resolve(down_q8_soa, &sd) || !rt.resolve_or_dummy(inject_bf16, &si) ||
+            !rt.resolve(h_q8, &sq) || !rt.resolve_or_dummy(h_norm, &sh) ||
+            !rt.resolve(z_out, &sz) || !rt.resolve_or_dummy(inj_out, &sio)) {
+            return set_error(-1, "qwen4_hc_down_q8_silu_inject_multi_f32: untracked pointer");
+        }
+        uint32_t has_inj = (inject_bf16 && inj_out) ? 1u : 0u;
+        NSUInteger gx = static_cast<NSUInteger>((lowrank + 7) >> 3) + (has_inj ? static_cast<NSUInteger>(hc_count) : 0);
+        return dispatch_kernel(
+            stream,
+            "qwen4_hc_down_q8_silu_inject_1row_kernel",
+            MTLSizeMake(gx, 1, 1),
+            MTLSizeMake(128, 1, 1),
+            {
+                MetalArg::buffer(0, sd),
+                MetalArg::buffer(1, si),
+                MetalArg::buffer(2, sq),
+                MetalArg::buffer(3, sh),
+                MetalArg::buffer(4, sz),
+                MetalArg::buffer(5, sio),
+                MetalArg::value(6, lowrank),
+                MetalArg::value(7, hc_dim),
+                MetalArg::value(8, hc_count),
+                MetalArg::value(9, has_inj),
+            }
+        );
+    }
+    if (rows <= 8 && (lowrank & 7) == 0 && (hc_dim & 31) == 0) {
+        auto& rt = MetalRuntime::instance();
+        BufferSlice sd, si, sq, sh, sz, sio;
+        if (!rt.resolve(down_q8_soa, &sd) || !rt.resolve_or_dummy(inject_bf16, &si) ||
+            !rt.resolve(h_q8, &sq) || !rt.resolve_or_dummy(h_norm, &sh) ||
+            !rt.resolve(z_out, &sz) || !rt.resolve_or_dummy(inj_out, &sio)) {
+            return set_error(-1, "qwen4_hc_down_q8_silu_inject_multi_f32: untracked pointer");
+        }
+        uint32_t has_inj = (inject_bf16 && inj_out) ? 1u : 0u;
+        NSUInteger gx = static_cast<NSUInteger>(lowrank >> 3) + (has_inj ? static_cast<NSUInteger>(hc_count) : 0);
+        return dispatch_kernel(
+            stream,
+            "qwen4_hc_down_q8_silu_inject_fused_kernel",
+            MTLSizeMake(gx, 1, 1),
+            MTLSizeMake(128, 1, 1),
+            {
+                MetalArg::buffer(0, sd),
+                MetalArg::buffer(1, si),
+                MetalArg::buffer(2, sq),
+                MetalArg::buffer(3, sh),
+                MetalArg::buffer(4, sz),
+                MetalArg::buffer(5, sio),
+                MetalArg::value(6, rows),
+                MetalArg::value(7, lowrank),
+                MetalArg::value(8, hc_dim),
+                MetalArg::value(9, hc_count),
+                MetalArg::value(10, has_inj),
+            }
+        );
+    }
     int32_t rc = barbatos_q8_0_soa_gemm_preq_f32(down_q8_soa, h_q8, z_out, rows, lowrank, hc_dim, stream);
     if (rc != 0) return rc;
     rc = barbatos_qwen4_hc_silu_div_f32(z_out, rows, lowrank, hc_count, stream);
@@ -397,6 +517,44 @@ int32_t barbatos_qwen4_hc_up_q8_mix_q8_multi_f32(
     uint32_t has_mixed = mixed_out ? 1u : 0u;
     uint32_t has_q8 = q8_out ? 1u : 0u;
     NSUInteger gx = static_cast<NSUInteger>((h_dim + 31) / 32);
+    if (rows == 1 && lowrank == 256) {
+        return dispatch_kernel(
+            stream,
+            "qwen4_hc_up_q8_mix_q8_1row_kernel",
+            MTLSizeMake(gx, 1, 1),
+            MTLSizeMake(128, 1, 1),
+            {
+                MetalArg::buffer(0, su),
+                MetalArg::buffer(1, sz),
+                MetalArg::buffer(2, sh),
+                MetalArg::buffer(3, so),
+                MetalArg::buffer(4, sq),
+                MetalArg::value(5, h_dim),
+                MetalArg::value(6, has_mixed),
+                MetalArg::value(7, has_q8),
+            }
+        );
+    }
+    if (lowrank == 256) {
+        NSUInteger gy = static_cast<NSUInteger>((rows + 7) / 8);
+        return dispatch_kernel(
+            stream,
+            "qwen4_hc_up_q8_mix_q8_multirow_kernel",
+            MTLSizeMake(gx, gy, 1),
+            MTLSizeMake(128, 1, 1),
+            {
+                MetalArg::buffer(0, su),
+                MetalArg::buffer(1, sz),
+                MetalArg::buffer(2, sh),
+                MetalArg::buffer(3, so),
+                MetalArg::buffer(4, sq),
+                MetalArg::value(5, rows),
+                MetalArg::value(6, h_dim),
+                MetalArg::value(7, has_mixed),
+                MetalArg::value(8, has_q8),
+            }
+        );
+    }
     return dispatch_kernel(
         stream,
         "qwen4_hc_up_q8_mix_q8_kernel",

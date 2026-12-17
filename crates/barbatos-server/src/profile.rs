@@ -347,9 +347,9 @@ impl HardwareProfile {
         let rc = &self.runtime_config;
 
         if let Some(split_k) = rc.qsa_split_k {
-            if ![4, 8, 16, 32].contains(&split_k) {
+            if ![4, 8, 16, 32, 64].contains(&split_k) {
                 bail!(
-                    "invalid runtime_config.qsa_split_k={} (allowed: 4, 8, 16, 32)",
+                    "invalid runtime_config.qsa_split_k={} (allowed: 4, 8, 16, 32, 64)",
                     split_k
                 );
             }

@@ -99,6 +99,7 @@ int32_t barbatos_qwen4_gdn_conv1d_silu_batch_snap_f32(
     }
     std::vector<uint64_t> addrs;
     std::vector<id<MTLBuffer>> rw_res;
+    if (stream_sync_if_h2d_pending(stream, conv_ptrs) != 0) return -1;
     if (!rt.resolve_ptr_array(conv_ptrs, batch, addrs, rw_res)) return -1;
     uint32_t has_snaps = (conv_snaps_visit && k_steps > 1) ? 1u : 0u;
     return dispatch_kernel(
@@ -145,6 +146,26 @@ int32_t barbatos_qwen4_gdn_recurrence_f32(
         !rt.resolve(ssm_a, &ssma) || !rt.resolve(dt_bias, &sdt) || !rt.resolve(ssm_state, &sst) ||
         !rt.resolve_or_dummy(nullptr, &saux) || !rt.resolve(out, &so)) {
         return set_error(-1, "qwen4_gdn_recurrence_f32: untracked pointer");
+    }
+    if (rows >= 32) {
+        return dispatch_kernel(
+            stream,
+            "qwen4_gdn_recurrence_128_wy16_kernel",
+            MTLSizeMake(static_cast<NSUInteger>(num_v_heads), 4, 1),
+            MTLSizeMake(128, 1, 1),
+            {
+                MetalArg::buffer(0, sqkv),
+                MetalArg::buffer(1, sa),
+                MetalArg::buffer(2, sb),
+                MetalArg::buffer(3, ssma),
+                MetalArg::buffer(4, sdt),
+                MetalArg::buffer(5, sst),
+                MetalArg::buffer(6, so),
+                MetalArg::value(7, rows),
+                MetalArg::value(8, num_k_heads),
+                MetalArg::value(9, num_v_heads),
+            }
+        );
     }
     int32_t mode = 0;
     return dispatch_kernel(
@@ -241,6 +262,7 @@ int32_t barbatos_qwen4_gdn_recurrence_batch_f32(
     }
     std::vector<uint64_t> addrs;
     std::vector<id<MTLBuffer>> rw_res;
+    if (stream_sync_if_h2d_pending(stream, ssm_ptrs) != 0) return -1;
     if (!rt.resolve_ptr_array(ssm_ptrs, batch, addrs, rw_res)) return -1;
     int32_t k_steps = 1;
     int32_t write_log = 0;
@@ -331,6 +353,7 @@ int32_t barbatos_qwen4_gdn_recurrence_batch_log_f32(
     }
     std::vector<uint64_t> addrs;
     std::vector<id<MTLBuffer>> ro_res;
+    if (stream_sync_if_h2d_pending(stream, ssm_ptrs) != 0) return -1;
     if (!rt.resolve_ptr_array(ssm_ptrs, batch, addrs, ro_res)) return -1;
     int32_t write_log = 1;
     return dispatch_kernel(
@@ -421,6 +444,7 @@ int32_t barbatos_qwen4_gdn_commit_batch_all_f32(
     }
     std::vector<uint64_t> addrs;
     std::vector<id<MTLBuffer>> rw_res;
+    if (stream_sync_if_h2d_pending(stream, ssm_ptrs_all) != 0) return -1;
     if (!rt.resolve_ptr_array(ssm_ptrs_all, n_lin * batch, addrs, rw_res)) return -1;
     return dispatch_kernel(
         stream,
@@ -498,6 +522,7 @@ int32_t barbatos_qwen4_gdn_conv_commit_batch_all_f32(
     }
     std::vector<uint64_t> addrs;
     std::vector<id<MTLBuffer>> rw_res;
+    if (stream_sync_if_h2d_pending(stream, conv_ptrs_all) != 0) return -1;
     if (!rt.resolve_ptr_array(conv_ptrs_all, n_lin * batch, addrs, rw_res)) return -1;
     return dispatch_kernel(
         stream,
