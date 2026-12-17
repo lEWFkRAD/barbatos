@@ -53,6 +53,8 @@ pub const TIER1_KERNEL_NAMES: &[&str] = &[
     "kb_recall",
     "sys_probe",
     "cua_inspect",
+    "sight_pointer",
+    "sight_read_region",
     "fork_think",
     "motor_consult",
     "motor_delegate",
