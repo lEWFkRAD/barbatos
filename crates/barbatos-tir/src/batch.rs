@@ -41,6 +41,8 @@ pub const READONLY_WORKER_METHODS: &[&str] = &[
     "kb_recall",
     "sys_probe",
     "cua_inspect",
+    "sight_pointer",
+    "sight_read_region",
     "sandbox_diff",
     "ws_read",
     "ws_stat",
