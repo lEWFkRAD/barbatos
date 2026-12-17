@@ -16,6 +16,7 @@ constexpr int32_t kQdfHeadDim = 128;
 constexpr int32_t kQdfTopK = 16;
 constexpr int32_t kQdfTopChunk = 4096;
 constexpr int32_t kQdfBlocksPerRow = kQdfWidth / 32; // 64
+constexpr int32_t kQdfMaxBatch = 8;
 
 struct QdfRopeTurns {
     float hi[64];
@@ -125,6 +126,35 @@ int32_t barbatos_qdf2_pack_taps_q8_1(
     );
 }
 
+int32_t barbatos_qdf2_pack_taps_q8_1_indexed(
+    const float* tap,
+    int32_t tap_stride_rows,
+    const int32_t* commit_meta,
+    int32_t total_rows,
+    void* out_q8_1,
+    void* stream
+) {
+    if (total_rows <= 0) return 0;
+    auto& rt = MetalRuntime::instance();
+    BufferSlice st, sm, so;
+    if (!rt.resolve(tap, &st) || !rt.resolve(commit_meta, &sm) || !rt.resolve(out_q8_1, &so)) {
+        return set_error(-1, "qdf2_pack_taps_q8_1_indexed: untracked pointer");
+    }
+    constexpr int32_t kTotalBlocks = kQdfTaps * kQdfBlocksPerRow; // 320
+    return dispatch_kernel(
+        stream,
+        "qdf2_pack_taps_q8_1_indexed_kernel",
+        MTLSizeMake(static_cast<NSUInteger>(total_rows), static_cast<NSUInteger>((kTotalBlocks + 7) / 8), 1),
+        MTLSizeMake(256, 1, 1),
+        {
+            MetalArg::buffer(0, st),
+            MetalArg::buffer(1, sm),
+            MetalArg::buffer(2, so),
+            MetalArg::value(3, tap_stride_rows),
+        }
+    );
+}
+
 int32_t barbatos_qdf2_kv_commit(
     const float* kb,
     const float* vb,
@@ -169,28 +199,80 @@ int32_t barbatos_qdf2_kv_commit(
     );
 }
 
-int32_t barbatos_qdf2_block_inputs_norm_q8(
+int32_t barbatos_qdf2_kv_commit_all_layers_batch(
+    const float* kb,
+    const float* vb,
+    const uint64_t* k_norm_ptrs,
+    float eps,
+    float rope_base,
+    const int32_t* commit_meta,
+    const uint64_t* k_rings_dev,
+    const uint64_t* v_rings_dev,
+    int32_t n_layers,
+    int32_t batch,
+    int32_t total_rows,
+    int32_t cap,
+    void* stream
+) {
+    if (total_rows <= 0 || n_layers <= 0 || batch <= 0) return 0;
+    if (batch > kQdfMaxBatch || cap <= 0 || (cap & (cap - 1)) != 0 || cap < kQdfBlock) {
+        return set_error(-1, "qdf2_kv_commit_all_layers_batch: invalid batch=%d cap=%d", batch, cap);
+    }
+    auto& rt = MetalRuntime::instance();
+    BufferSlice skb, svb, sm;
+    if (!rt.resolve(kb, &skb) || !rt.resolve(vb, &svb) || !rt.resolve(commit_meta, &sm)) {
+        return set_error(-1, "qdf2_kv_commit_all_layers_batch: untracked pointer");
+    }
+    QdfRopeTurns turns = make_qdf_rope_turns(rope_base);
+    int32_t cap_mask = cap - 1;
+    int32_t n_rings = n_layers * batch;
+    return dispatch_kernel(
+        stream,
+        "qdf2_kv_commit_all_layers_batch_kernel",
+        MTLSizeMake(static_cast<NSUInteger>(total_rows), static_cast<NSUInteger>(n_layers * kQdfKvHeads), 1),
+        MTLSizeMake(static_cast<NSUInteger>(kQdfHeadDim), 1, 1),
+        {
+            MetalArg::buffer(0, skb),
+            MetalArg::buffer(1, svb),
+            MetalArg::ptr_array(2, k_norm_ptrs, n_layers, false),
+            MetalArg::buffer(3, sm),
+            MetalArg::ptr_array(4, k_rings_dev, n_rings, true),
+            MetalArg::ptr_array(5, v_rings_dev, n_rings, true),
+            MetalArg::value(6, turns),
+            MetalArg::value(7, eps),
+            MetalArg::value(8, batch),
+            MetalArg::value(9, total_rows),
+            MetalArg::value(10, cap_mask),
+        }
+    );
+}
+
+int32_t barbatos_qdf2_block_inputs_norm_q8_batch(
     const uint16_t* emb_bf16,
     const int32_t* meta_dev,
     const float* mask_vec,
     const float* l0_attn_norm,
     float df2_eps,
+    int32_t batch,
     float* x_out,
     float* xn_out,
     void* act_q8_out,
     void* stream
 ) {
+    if (batch <= 0 || batch > kQdfMaxBatch) {
+        return set_error(-1, "qdf2_block_inputs_norm_q8_batch: invalid batch %d", batch);
+    }
     auto& rt = MetalRuntime::instance();
     BufferSlice se, sm, smv, snw, sx, sxn, sq;
     if (!rt.resolve(emb_bf16, &se) || !rt.resolve(meta_dev, &sm) || !rt.resolve(mask_vec, &smv) ||
         !rt.resolve(l0_attn_norm, &snw) || !rt.resolve(x_out, &sx) || !rt.resolve(xn_out, &sxn) ||
         !rt.resolve(act_q8_out, &sq)) {
-        return set_error(-1, "qdf2_block_inputs_norm_q8: untracked pointer");
+        return set_error(-1, "qdf2_block_inputs_norm_q8_batch: untracked pointer");
     }
     return dispatch_kernel(
         stream,
         "qdf2_block_inputs_norm_q8_kernel",
-        MTLSizeMake(static_cast<NSUInteger>(kQdfBlock), 1, 1),
+        MTLSizeMake(static_cast<NSUInteger>(batch * kQdfBlock), 1, 1),
         MTLSizeMake(256, 1, 1),
         {
             MetalArg::buffer(0, se),
@@ -205,6 +287,52 @@ int32_t barbatos_qdf2_block_inputs_norm_q8(
     );
 }
 
+int32_t barbatos_qdf2_block_inputs_norm_q8(
+    const uint16_t* emb_bf16,
+    const int32_t* meta_dev,
+    const float* mask_vec,
+    const float* l0_attn_norm,
+    float df2_eps,
+    float* x_out,
+    float* xn_out,
+    void* act_q8_out,
+    void* stream
+) {
+    return barbatos_qdf2_block_inputs_norm_q8_batch(
+        emb_bf16, meta_dev, mask_vec, l0_attn_norm, df2_eps, 1, x_out, xn_out, act_q8_out, stream
+    );
+}
+
+int32_t barbatos_qdf2_conv2_pre_q8_batch(
+    const float* z,
+    const float* dyn,
+    const float* base,
+    int32_t batch,
+    void* act_q8_out,
+    void* stream
+) {
+    if (batch <= 0 || batch > kQdfMaxBatch) {
+        return set_error(-1, "qdf2_conv2_pre_q8_batch: invalid batch %d", batch);
+    }
+    auto& rt = MetalRuntime::instance();
+    BufferSlice sz, sd, sb, sq;
+    if (!rt.resolve(z, &sz) || !rt.resolve(dyn, &sd) || !rt.resolve(base, &sb) || !rt.resolve(act_q8_out, &sq)) {
+        return set_error(-1, "qdf2_conv2_pre_q8_batch: untracked pointer");
+    }
+    return dispatch_kernel(
+        stream,
+        "qdf2_conv2_pre_q8_kernel",
+        MTLSizeMake(static_cast<NSUInteger>(batch * kQdfBlock), 1, 1),
+        MTLSizeMake(256, 1, 1),
+        {
+            MetalArg::buffer(0, sz),
+            MetalArg::buffer(1, sd),
+            MetalArg::buffer(2, sb),
+            MetalArg::buffer(3, sq),
+        }
+    );
+}
+
 int32_t barbatos_qdf2_conv2_pre_q8(
     const float* z,
     const float* dyn,
@@ -212,21 +340,46 @@ int32_t barbatos_qdf2_conv2_pre_q8(
     void* act_q8_out,
     void* stream
 ) {
-    auto& rt = MetalRuntime::instance();
-    BufferSlice sz, sd, sb, sq;
-    if (!rt.resolve(z, &sz) || !rt.resolve(dyn, &sd) || !rt.resolve(base, &sb) || !rt.resolve(act_q8_out, &sq)) {
-        return set_error(-1, "qdf2_conv2_pre_q8: untracked pointer");
+    return barbatos_qdf2_conv2_pre_q8_batch(z, dyn, base, 1, act_q8_out, stream);
+}
+
+int32_t barbatos_qdf2_conv2_post_add_norm_q8_batch(
+    const float* z,
+    const float* dyn,
+    const float* base,
+    float* x,
+    const float* norm_w,
+    float eps,
+    int32_t batch,
+    float* xn_out,
+    void* act_q8_out,
+    void* stream
+) {
+    if (batch <= 0 || batch > kQdfMaxBatch) {
+        return set_error(-1, "qdf2_conv2_post_add_norm_q8_batch: invalid batch %d", batch);
     }
+    auto& rt = MetalRuntime::instance();
+    BufferSlice sz, sd, sb, sx, snw, sxn, sq;
+    if (!rt.resolve(z, &sz) || !rt.resolve(dyn, &sd) || !rt.resolve(base, &sb) || !rt.resolve(x, &sx) ||
+        !rt.resolve_or_dummy(norm_w, &snw) || !rt.resolve_or_dummy(xn_out, &sxn) || !rt.resolve_or_dummy(act_q8_out, &sq)) {
+        return set_error(-1, "qdf2_conv2_post_add_norm_q8_batch: untracked pointer");
+    }
+    uint32_t has_norm = norm_w ? 1u : 0u;
     return dispatch_kernel(
         stream,
-        "qdf2_conv2_pre_q8_kernel",
-        MTLSizeMake(static_cast<NSUInteger>(kQdfBlock), 1, 1),
+        "qdf2_conv2_post_add_norm_q8_kernel",
+        MTLSizeMake(static_cast<NSUInteger>(batch * kQdfBlock), 1, 1),
         MTLSizeMake(256, 1, 1),
         {
             MetalArg::buffer(0, sz),
             MetalArg::buffer(1, sd),
             MetalArg::buffer(2, sb),
-            MetalArg::buffer(3, sq),
+            MetalArg::buffer(3, sx),
+            MetalArg::buffer(4, snw),
+            MetalArg::buffer(5, sxn),
+            MetalArg::buffer(6, sq),
+            MetalArg::value(7, eps),
+            MetalArg::value(8, has_norm),
         }
     );
 }
@@ -242,28 +395,61 @@ int32_t barbatos_qdf2_conv2_post_add_norm_q8(
     void* act_q8_out,
     void* stream
 ) {
-    auto& rt = MetalRuntime::instance();
-    BufferSlice sz, sd, sb, sx, snw, sxn, sq;
-    if (!rt.resolve(z, &sz) || !rt.resolve(dyn, &sd) || !rt.resolve(base, &sb) || !rt.resolve(x, &sx) ||
-        !rt.resolve_or_dummy(norm_w, &snw) || !rt.resolve_or_dummy(xn_out, &sxn) || !rt.resolve_or_dummy(act_q8_out, &sq)) {
-        return set_error(-1, "qdf2_conv2_post_add_norm_q8: untracked pointer");
+    return barbatos_qdf2_conv2_post_add_norm_q8_batch(
+        z, dyn, base, x, norm_w, eps, 1, xn_out, act_q8_out, stream
+    );
+}
+
+int32_t barbatos_qdf2_block_qk_prep_batch(
+    const float* q,
+    const float* kb,
+    const float* vb,
+    const float* q_norm,
+    const float* k_norm,
+    float eps,
+    float rope_base,
+    const int32_t* meta_dev,
+    float* q_rot_out,
+    const uint64_t* k_rings_dev,
+    const uint64_t* v_rings_dev,
+    int32_t batch,
+    int32_t cap,
+    void* stream
+) {
+    if (batch <= 0 || batch > kQdfMaxBatch || cap <= 0 || (cap & (cap - 1)) != 0 || cap < kQdfBlock) {
+        return set_error(-1, "qdf2_block_qk_prep_batch: invalid batch=%d cap=%d", batch, cap);
     }
-    uint32_t has_norm = norm_w ? 1u : 0u;
+    auto& rt = MetalRuntime::instance();
+    BufferSlice sq, skb, svb, sqn, skn, sm, sqr, dummy;
+    if (!rt.resolve(q, &sq) || !rt.resolve(kb, &skb) || !rt.resolve(vb, &svb) ||
+        !rt.resolve(q_norm, &sqn) || !rt.resolve(k_norm, &skn) || !rt.resolve(meta_dev, &sm) ||
+        !rt.resolve(q_rot_out, &sqr) || !rt.resolve_or_dummy(nullptr, &dummy)) {
+        return set_error(-1, "qdf2_block_qk_prep_batch: untracked pointer");
+    }
+    QdfRopeTurns turns = make_qdf_rope_turns(rope_base);
+    int32_t cap_mask = cap - 1;
+    uint32_t use_rings_dev = 1u;
     return dispatch_kernel(
         stream,
-        "qdf2_conv2_post_add_norm_q8_kernel",
-        MTLSizeMake(static_cast<NSUInteger>(kQdfBlock), 1, 1),
-        MTLSizeMake(256, 1, 1),
+        "qdf2_block_qk_prep_kernel",
+        MTLSizeMake(static_cast<NSUInteger>(batch * kQdfBlock), static_cast<NSUInteger>(kQdfHeads + kQdfKvHeads), 1),
+        MTLSizeMake(static_cast<NSUInteger>(kQdfHeadDim), 1, 1),
         {
-            MetalArg::buffer(0, sz),
-            MetalArg::buffer(1, sd),
-            MetalArg::buffer(2, sb),
-            MetalArg::buffer(3, sx),
-            MetalArg::buffer(4, snw),
-            MetalArg::buffer(5, sxn),
-            MetalArg::buffer(6, sq),
-            MetalArg::value(7, eps),
-            MetalArg::value(8, has_norm),
+            MetalArg::buffer(0, sq),
+            MetalArg::buffer(1, skb),
+            MetalArg::buffer(2, svb),
+            MetalArg::buffer(3, sqn),
+            MetalArg::buffer(4, skn),
+            MetalArg::buffer(5, sm),
+            MetalArg::buffer(6, sqr),
+            MetalArg::buffer(7, dummy),
+            MetalArg::buffer(8, dummy),
+            MetalArg::value(9, turns),
+            MetalArg::value(10, eps),
+            MetalArg::value(11, cap_mask),
+            MetalArg::ptr_array(12, k_rings_dev, batch, true),
+            MetalArg::ptr_array(13, v_rings_dev, batch, true),
+            MetalArg::value(14, use_rings_dev),
         }
     );
 }
@@ -295,6 +481,7 @@ int32_t barbatos_qdf2_block_qk_prep(
     }
     QdfRopeTurns turns = make_qdf_rope_turns(rope_base);
     int32_t cap_mask = cap - 1;
+    uint32_t use_rings_dev = 0u;
     return dispatch_kernel(
         stream,
         "qdf2_block_qk_prep_kernel",
@@ -313,6 +500,51 @@ int32_t barbatos_qdf2_block_qk_prep(
             MetalArg::value(9, turns),
             MetalArg::value(10, eps),
             MetalArg::value(11, cap_mask),
+            MetalArg::ptr_array(12, nullptr, 0, false),
+            MetalArg::ptr_array(13, nullptr, 0, false),
+            MetalArg::value(14, use_rings_dev),
+        }
+    );
+}
+
+int32_t barbatos_qdf2_block_attn_q8_batch(
+    const float* q_rot,
+    const uint64_t* k_rings_dev,
+    const uint64_t* v_rings_dev,
+    const int32_t* meta_dev,
+    int32_t batch,
+    int32_t cap,
+    int32_t window,
+    void* out_q8,
+    void* stream
+) {
+    if (batch <= 0 || batch > kQdfMaxBatch || window <= 0 || cap <= 0 || (cap & (cap - 1)) != 0 || cap < window + kQdfBlock) {
+        return set_error(-1, "qdf2_block_attn_q8_batch: invalid batch=%d cap=%d window=%d", batch, cap, window);
+    }
+    auto& rt = MetalRuntime::instance();
+    BufferSlice sqr, sm, so, dummy;
+    if (!rt.resolve(q_rot, &sqr) || !rt.resolve(meta_dev, &sm) ||
+        !rt.resolve(out_q8, &so) || !rt.resolve_or_dummy(nullptr, &dummy)) {
+        return set_error(-1, "qdf2_block_attn_q8_batch: untracked pointer");
+    }
+    int32_t cap_mask = cap - 1;
+    uint32_t use_rings_dev = 1u;
+    return dispatch_kernel(
+        stream,
+        "qdf2_block_attn_q8_kernel",
+        MTLSizeMake(static_cast<NSUInteger>(kQdfHeads), static_cast<NSUInteger>(kQdfBlock), static_cast<NSUInteger>(batch)),
+        MTLSizeMake(512, 1, 1),
+        {
+            MetalArg::buffer(0, sqr),
+            MetalArg::buffer(1, dummy),
+            MetalArg::buffer(2, dummy),
+            MetalArg::buffer(3, sm),
+            MetalArg::buffer(4, so),
+            MetalArg::value(5, cap_mask),
+            MetalArg::value(6, window),
+            MetalArg::ptr_array(7, k_rings_dev, batch, false),
+            MetalArg::ptr_array(8, v_rings_dev, batch, false),
+            MetalArg::value(9, use_rings_dev),
         }
     );
 }
@@ -337,6 +569,7 @@ int32_t barbatos_qdf2_block_attn_q8(
         return set_error(-1, "qdf2_block_attn_q8: untracked pointer");
     }
     int32_t cap_mask = cap - 1;
+    uint32_t use_rings_dev = 0u;
     return dispatch_kernel(
         stream,
         "qdf2_block_attn_q8_kernel",
@@ -350,6 +583,44 @@ int32_t barbatos_qdf2_block_attn_q8(
             MetalArg::buffer(4, so),
             MetalArg::value(5, cap_mask),
             MetalArg::value(6, window),
+            MetalArg::ptr_array(7, nullptr, 0, false),
+            MetalArg::ptr_array(8, nullptr, 0, false),
+            MetalArg::value(9, use_rings_dev),
+        }
+    );
+}
+
+int32_t barbatos_qdf2_norm_draft_rows_batch(
+    const float* x,
+    const float* norm_w,
+    float eps,
+    int32_t batch,
+    int32_t n_drafts,
+    float* hd_out,
+    void* hd_q8_out,
+    void* stream
+) {
+    if (batch <= 0 || batch > kQdfMaxBatch || n_drafts <= 0) return 0;
+    auto& rt = MetalRuntime::instance();
+    BufferSlice sx, snw, shd, sq;
+    if (!rt.resolve(x, &sx) || !rt.resolve(norm_w, &snw) || !rt.resolve(hd_out, &shd) ||
+        !rt.resolve_or_dummy(hd_q8_out, &sq)) {
+        return set_error(-1, "qdf2_norm_draft_rows_batch: untracked pointer");
+    }
+    uint32_t has_q8 = hd_q8_out ? 1u : 0u;
+    return dispatch_kernel(
+        stream,
+        "qdf2_norm_draft_rows_kernel",
+        MTLSizeMake(static_cast<NSUInteger>(n_drafts), static_cast<NSUInteger>(batch), 1),
+        MTLSizeMake(256, 1, 1),
+        {
+            MetalArg::buffer(0, sx),
+            MetalArg::buffer(1, snw),
+            MetalArg::buffer(2, shd),
+            MetalArg::buffer(3, sq),
+            MetalArg::value(4, eps),
+            MetalArg::value(5, has_q8),
+            MetalArg::value(6, n_drafts),
         }
     );
 }
@@ -363,49 +634,31 @@ int32_t barbatos_qdf2_norm_draft_rows(
     void* hd_q8_out,
     void* stream
 ) {
-    if (n_drafts <= 0) return 0;
-    auto& rt = MetalRuntime::instance();
-    BufferSlice sx, snw, shd, sq;
-    if (!rt.resolve(x, &sx) || !rt.resolve(norm_w, &snw) || !rt.resolve(hd_out, &shd) ||
-        !rt.resolve_or_dummy(hd_q8_out, &sq)) {
-        return set_error(-1, "qdf2_norm_draft_rows: untracked pointer");
-    }
-    uint32_t has_q8 = hd_q8_out ? 1u : 0u;
-    return dispatch_kernel(
-        stream,
-        "qdf2_norm_draft_rows_kernel",
-        MTLSizeMake(static_cast<NSUInteger>(n_drafts), 1, 1),
-        MTLSizeMake(256, 1, 1),
-        {
-            MetalArg::buffer(0, sx),
-            MetalArg::buffer(1, snw),
-            MetalArg::buffer(2, shd),
-            MetalArg::buffer(3, sq),
-            MetalArg::value(4, eps),
-            MetalArg::value(5, has_q8),
-        }
-    );
+    return barbatos_qdf2_norm_draft_rows_batch(x, norm_w, eps, 1, n_drafts, hd_out, hd_q8_out, stream);
 }
 
-int32_t barbatos_qdf2_top16(
+static int32_t qdf2_top16_impl(
     const float* logits,
     int32_t n_drafts,
     int32_t n_vocab,
+    int32_t n_cols,
+    const int32_t* col_map,
     float cap,
     void* scratch,
     int32_t* cand_out,
     float* tail_lse_out,
     void* stream
 ) {
-    if (n_drafts <= 0 || n_vocab <= 0) return 0;
-    int32_t chunks = (n_vocab + kQdfTopChunk - 1) / kQdfTopChunk;
+    if (n_drafts <= 0 || n_cols <= 0) return 0;
+    int32_t chunks = (n_cols + kQdfTopChunk - 1) / kQdfTopChunk;
     if (chunks > 64) {
-        return set_error(-1, "qdf2_top16: chunks %d > 64 (n_vocab=%d)", chunks, n_vocab);
+        return set_error(-1, "qdf2_top16: chunks %d > 64 (n_cols=%d)", chunks, n_cols);
     }
     auto& rt = MetalRuntime::instance();
-    BufferSlice sl, spart, scand, stail;
+    BufferSlice sl, spart, scand, stail, scol;
     if (!rt.resolve(logits, &sl) || !rt.resolve(scratch, &spart) ||
-        !rt.resolve(cand_out, &scand) || !rt.resolve(tail_lse_out, &stail)) {
+        !rt.resolve(cand_out, &scand) || !rt.resolve(tail_lse_out, &stail) ||
+        !rt.resolve_or_dummy(col_map, &scol)) {
         return set_error(-1, "qdf2_top16: untracked pointer");
     }
     size_t lse_byte_off = static_cast<size_t>(n_drafts) * static_cast<size_t>(chunks) * static_cast<size_t>(kQdfTopK) * 8;
@@ -422,13 +675,14 @@ int32_t barbatos_qdf2_top16(
             MetalArg::buffer(0, sl),
             MetalArg::buffer(1, spart),
             MetalArg::buffer(2, splse),
-            MetalArg::value(3, n_vocab),
+            MetalArg::value(3, n_cols),
             MetalArg::value(4, cap),
             MetalArg::value(5, chunks),
         }
     );
     if (rc != 0) return rc;
 
+    uint32_t has_col_map = col_map ? 1u : 0u;
     return dispatch_kernel(
         stream,
         "qdf2_top16_merge_kernel",
@@ -442,6 +696,81 @@ int32_t barbatos_qdf2_top16(
             MetalArg::value(4, chunks),
             MetalArg::value(5, n_vocab),
             MetalArg::value(6, cap),
+            MetalArg::buffer(7, scol),
+            MetalArg::value(8, n_cols),
+            MetalArg::value(9, has_col_map),
+        }
+    );
+}
+
+int32_t barbatos_qdf2_top16(
+    const float* logits,
+    int32_t n_drafts,
+    int32_t n_vocab,
+    float cap,
+    void* scratch,
+    int32_t* cand_out,
+    float* tail_lse_out,
+    void* stream
+) {
+    return qdf2_top16_impl(logits, n_drafts, n_vocab, n_vocab, nullptr, cap, scratch, cand_out, tail_lse_out, stream);
+}
+
+int32_t barbatos_qdf2_top16_mapped(
+    const float* logits,
+    int32_t n_drafts,
+    int32_t n_vocab,
+    int32_t n_cols,
+    const int32_t* col_map,
+    float cap,
+    void* scratch,
+    int32_t* cand_out,
+    float* tail_lse_out,
+    void* stream
+) {
+    return qdf2_top16_impl(logits, n_drafts, n_vocab, n_cols, col_map, cap, scratch, cand_out, tail_lse_out, stream);
+}
+
+int32_t barbatos_qdf2_select_batch(
+    const int32_t* meta_dev,
+    const int32_t* cand,
+    const float* tail_lse,
+    const float* g,
+    const uint16_t* pred,
+    const uint16_t* succ,
+    int32_t batch,
+    int32_t n_drafts,
+    float cap,
+    int32_t* ids_out,
+    float* conf_out,
+    void* stream
+) {
+    if (batch <= 0 || n_drafts <= 0) return 0;
+    auto& rt = MetalRuntime::instance();
+    BufferSlice sm, scand, stail, sg, spred, ssucc, sids, sconf;
+    if (!rt.resolve(meta_dev, &sm) || !rt.resolve(cand, &scand) || !rt.resolve_or_dummy(tail_lse, &stail) ||
+        !rt.resolve(g, &sg) || !rt.resolve(pred, &spred) || !rt.resolve(succ, &ssucc) ||
+        !rt.resolve(ids_out, &sids) || !rt.resolve(conf_out, &sconf)) {
+        return set_error(-1, "qdf2_select_batch: untracked pointer");
+    }
+    uint32_t has_tail = tail_lse ? 1u : 0u;
+    return dispatch_kernel(
+        stream,
+        "qdf2_select_kernel",
+        MTLSizeMake(static_cast<NSUInteger>(batch), 1, 1),
+        MTLSizeMake(512, 1, 1),
+        {
+            MetalArg::buffer(0, sm),
+            MetalArg::buffer(1, scand),
+            MetalArg::buffer(2, stail),
+            MetalArg::buffer(3, sg),
+            MetalArg::buffer(4, spred),
+            MetalArg::buffer(5, ssucc),
+            MetalArg::buffer(6, sids),
+            MetalArg::buffer(7, sconf),
+            MetalArg::value(8, n_drafts),
+            MetalArg::value(9, cap),
+            MetalArg::value(10, has_tail),
         }
     );
 }
@@ -459,33 +788,8 @@ int32_t barbatos_qdf2_select(
     float* conf_out,
     void* stream
 ) {
-    if (n_drafts <= 0) return 0;
-    auto& rt = MetalRuntime::instance();
-    BufferSlice sm, scand, stail, sg, spred, ssucc, sids, sconf;
-    if (!rt.resolve(meta_dev, &sm) || !rt.resolve(cand, &scand) || !rt.resolve_or_dummy(tail_lse, &stail) ||
-        !rt.resolve(g, &sg) || !rt.resolve(pred, &spred) || !rt.resolve(succ, &ssucc) ||
-        !rt.resolve(ids_out, &sids) || !rt.resolve(conf_out, &sconf)) {
-        return set_error(-1, "qdf2_select: untracked pointer");
-    }
-    uint32_t has_tail = tail_lse ? 1u : 0u;
-    return dispatch_kernel(
-        stream,
-        "qdf2_select_kernel",
-        MTLSizeMake(1, 1, 1),
-        MTLSizeMake(512, 1, 1),
-        {
-            MetalArg::buffer(0, sm),
-            MetalArg::buffer(1, scand),
-            MetalArg::buffer(2, stail),
-            MetalArg::buffer(3, sg),
-            MetalArg::buffer(4, spred),
-            MetalArg::buffer(5, ssucc),
-            MetalArg::buffer(6, sids),
-            MetalArg::buffer(7, sconf),
-            MetalArg::value(8, n_drafts),
-            MetalArg::value(9, cap),
-            MetalArg::value(10, has_tail),
-        }
+    return barbatos_qdf2_select_batch(
+        meta_dev, cand, tail_lse, g, pred, succ, 1, n_drafts, cap, ids_out, conf_out, stream
     );
 }
 

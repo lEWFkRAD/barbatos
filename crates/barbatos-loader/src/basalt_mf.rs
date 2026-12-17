@@ -1,10 +1,10 @@
 //! Byte-exact reader for `BASALTMF` v2 monolithic model packs (`.basalt`).
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
@@ -28,7 +28,519 @@ pub const SECTION_ALIGN: u64 = 2 << 20;
 pub const VISION_SECTION: &str = "vision/mmproj";
 const MAX_SECTIONS: usize = 4096;
 const MAX_METADATA_SECTION_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_PLE_ROW_BYTES: usize = 136;
+const MAX_PLE_ROW_BYTES: usize = 256;
+
+/// Env var selecting a raw NVMe-resident Qwen4 PLE n-gram table file streamed on demand
+/// (rows read straight from the file, never loaded into VRAM or anonymous RAM).
+pub const ENV_QWEN4_PLE_NVME_FILE: &str = "BARBATOS_QWEN4_PLE_NVME_FILE";
+/// Env var sizing the optional in-RAM direct-mapped row cache for the NVMe PLE table (MiB).
+pub const ENV_QWEN4_PLE_NVME_CACHE_MIB: &str = "BARBATOS_QWEN4_PLE_NVME_CACHE_MIB";
+/// NVMe sector size used for aligned direct reads.
+const PLE_NVME_SECTOR: usize = 512;
+/// Largest aligned staging read for one PLE row (one sector plus one max row).
+const PLE_NVME_IO_BYTES: usize = 1024;
+
+/// Aligned heap buffer for O_DIRECT positional reads.
+struct AlignedIoBuf {
+    ptr: *mut u8,
+    layout: std::alloc::Layout,
+}
+
+unsafe impl Send for AlignedIoBuf {}
+
+impl AlignedIoBuf {
+    fn new(len: usize) -> Result<Self> {
+        let layout = std::alloc::Layout::from_size_align(len, 4096)
+            .map_err(|e| anyhow!("PLE NVMe aligned buffer layout: {e}"))?;
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            bail!("out of memory allocating {len}-byte aligned PLE NVMe buffer");
+        }
+        Ok(Self { ptr, layout })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
+    }
+}
+
+impl Drop for AlignedIoBuf {
+    fn drop(&mut self) {
+        unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+    }
+}
+
+fn ple_mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// One shard of the direct-mapped row cache (fixed exact capacity, tag + raw row bytes).
+struct PleRowCacheShard {
+    tags: Vec<u64>,
+    rows: Vec<u8>,
+    cap: usize,
+}
+
+/// NVMe-backed Qwen4 PLE n-gram table (`BARBATOS_QWEN4_PLE_NVME_FILE=<path>`).
+///
+/// Streams PLE rows on demand from a raw row-major table file (BF16 / Q8_0 / Q4_0 rows in
+/// the same layout as the GPU BF16 file), so the 38 GiB table never occupies VRAM or
+/// anonymous host RAM. Reads use O_DIRECT on Linux when the filesystem supports it (no page
+/// cache pollution) and fall back to buffered positional reads otherwise. A small optional
+/// direct-mapped row cache (`BARBATOS_QWEN4_PLE_NVME_CACHE_MIB`, default 512 MiB) absorbs
+/// hot n-gram rows.
+pub struct PleNvmeReader {
+    path: PathBuf,
+    file: File,
+    plain_file: File,
+    direct: bool,
+    total_rows: u64,
+    row_bytes: usize,
+    dim: usize,
+    file_bytes: u64,
+    cache: Vec<Mutex<PleRowCacheShard>>,
+    cache_shard_mask: usize,
+    rows_read: AtomicU64,
+    cache_hits: AtomicU64,
+}
+
+impl std::fmt::Debug for PleNvmeReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PleNvmeReader")
+            .field("path", &self.path)
+            .field("direct", &self.direct)
+            .field("total_rows", &self.total_rows)
+            .field("row_bytes", &self.row_bytes)
+            .field("dim", &self.dim)
+            .finish()
+    }
+}
+
+impl PleNvmeReader {
+    pub fn open(path: &Path, total_rows: u64, dim: usize) -> Result<Self> {
+        let cache_mib: u64 = std::env::var(ENV_QWEN4_PLE_NVME_CACHE_MIB)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(512);
+        Self::open_with_cache_mib(path, total_rows, dim, cache_mib)
+    }
+
+    pub fn open_with_cache_mib(
+        path: &Path,
+        total_rows: u64,
+        dim: usize,
+        cache_mib: u64,
+    ) -> Result<Self> {
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("reading metadata for {ENV_QWEN4_PLE_NVME_FILE}={}", path.display()))?;
+        let file_bytes = meta.len();
+        if total_rows == 0 {
+            bail!("{ENV_QWEN4_PLE_NVME_FILE}: PLE total_rows is 0");
+        }
+        if dim == 0 || dim % 32 != 0 {
+            bail!("{ENV_QWEN4_PLE_NVME_FILE}: invalid PLE dim {dim}");
+        }
+        if file_bytes % total_rows != 0 {
+            bail!(
+                "{ENV_QWEN4_PLE_NVME_FILE}={} size {} is not a whole number of rows ({} rows)",
+                path.display(),
+                file_bytes,
+                total_rows
+            );
+        }
+        let row_bytes = usize::try_from(file_bytes / total_rows)?;
+        let q4_row = (dim / 32) * 18;
+        let q8_row = (dim / 32) * 34;
+        let bf16_row = dim * 2;
+        if row_bytes == 0
+            || row_bytes > MAX_PLE_ROW_BYTES
+            || (row_bytes != q4_row && row_bytes != q8_row && row_bytes != bf16_row)
+        {
+            bail!(
+                "{ENV_QWEN4_PLE_NVME_FILE}={} row size {row_bytes} B not supported for dim {dim} \
+                 (expected {q4_row} Q4_0, {q8_row} Q8_0, or {bf16_row} BF16)",
+                path.display()
+            );
+        }
+        let (file, direct) = Self::open_best(path)?;
+        let plain_file = File::open(path)
+            .with_context(|| format!("opening {ENV_QWEN4_PLE_NVME_FILE}={}", path.display()))?;
+
+        let n_shards = 16usize;
+        let entry_bytes = row_bytes + std::mem::size_of::<u64>();
+        let cache_bytes = usize::try_from(cache_mib.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
+        // Use exact non-power-of-2 shard capacity (indexed via Lemire fast range reduction)
+        // so Q4_0 (72 B) and Q8_0 (136 B) rows do not lose ~44-47% of cache budget to Po2 truncation.
+        let per_shard_rows = (cache_bytes / n_shards) / entry_bytes;
+        let cache = if per_shard_rows >= 1 {
+            let cap = per_shard_rows;
+            (0..n_shards)
+                .map(|_| {
+                    Mutex::new(PleRowCacheShard {
+                        tags: vec![u64::MAX; cap],
+                        rows: vec![0u8; cap * row_bytes],
+                        cap,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let actual_cache_mib = if cache.is_empty() {
+            0.0
+        } else {
+            (per_shard_rows * n_shards * entry_bytes) as f64 / (1024.0 * 1024.0)
+        };
+
+        let reader = Self {
+            path: path.to_path_buf(),
+            file,
+            plain_file,
+            direct,
+            total_rows,
+            row_bytes,
+            dim,
+            file_bytes,
+            cache,
+            cache_shard_mask: n_shards - 1,
+            rows_read: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+        };
+        eprintln!(
+            "[ple-nvme] streaming PLE n-gram table from {} ({} rows x {} B = {:.2} GiB, dim={}, direct_io={}, row_cache={:.1} MiB / {} rows)",
+            path.display(),
+            total_rows,
+            row_bytes,
+            file_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            dim,
+            direct,
+            actual_cache_mib,
+            reader.cache_capacity_rows()
+        );
+        Ok(reader)
+    }
+
+    /// Open O_DIRECT when available (probed with a real aligned read); otherwise plain buffered.
+    fn open_best(path: &Path) -> Result<(File, bool)> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::{FileExt, OpenOptionsExt};
+            const O_DIRECT_FLAG: i32 = 0o40000;
+            if let Ok(f) = OpenOptions::new()
+                .read(true)
+                .custom_flags(O_DIRECT_FLAG)
+                .open(path)
+            {
+                if let Ok(mut probe) = AlignedIoBuf::new(PLE_NVME_IO_BYTES) {
+                    if f.read_at(&mut probe.as_mut_slice()[..PLE_NVME_SECTOR], 0)
+                        .is_ok()
+                    {
+                        return Ok((f, true));
+                    }
+                }
+            }
+        }
+        let f = File::open(path)
+            .with_context(|| format!("opening {ENV_QWEN4_PLE_NVME_FILE}={}", path.display()))?;
+        Ok((f, false))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn total_rows(&self) -> u64 {
+        self.total_rows
+    }
+
+    pub fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
+    pub fn rows_read(&self) -> u64 {
+        self.rows_read.load(Ordering::Relaxed)
+    }
+
+    pub fn cache_hits(&self) -> u64 {
+        self.cache_hits.load(Ordering::Relaxed)
+    }
+
+    pub fn cache_capacity_rows(&self) -> usize {
+        self.cache
+            .first()
+            .and_then(|s| s.lock().ok().map(|g| g.cap * self.cache.len()))
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    fn shard_slot_index(h: u64, cap: usize) -> usize {
+        ((((h >> 32) as u128) * (cap as u128)) >> 32) as usize
+    }
+
+    fn cache_get(&self, rid: u64, out: &mut [u8; MAX_PLE_ROW_BYTES]) -> bool {
+        if self.cache.is_empty() {
+            return false;
+        }
+        let h = ple_mix64(rid);
+        let shard = &self.cache[(h as usize) & self.cache_shard_mask];
+        let g = match shard.lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        let idx = Self::shard_slot_index(h, g.cap);
+        if g.tags[idx] == rid {
+            out[..self.row_bytes]
+                .copy_from_slice(&g.rows[idx * self.row_bytes..(idx + 1) * self.row_bytes]);
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    fn cache_put(&self, rid: u64, row: &[u8]) {
+        if self.cache.is_empty() {
+            return;
+        }
+        let h = ple_mix64(rid);
+        let shard = &self.cache[(h as usize) & self.cache_shard_mask];
+        let mut g = match shard.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let idx = Self::shard_slot_index(h, g.cap);
+        g.tags[idx] = rid;
+        g.rows[idx * self.row_bytes..(idx + 1) * self.row_bytes]
+            .copy_from_slice(&row[..self.row_bytes]);
+    }
+
+    /// Read one raw PLE row (cache -> O_DIRECT sector read -> buffered read fallback).
+    fn read_raw_row(
+        &self,
+        rid: u64,
+        scratch: &mut AlignedIoBuf,
+        out: &mut [u8; MAX_PLE_ROW_BYTES],
+    ) -> Result<()> {
+        if rid >= self.total_rows {
+            bail!("PLE row_id {rid} >= total_rows {}", self.total_rows);
+        }
+        if self.cache_get(rid, out) {
+            return Ok(());
+        }
+        let row_bytes = self.row_bytes;
+        let row_off = rid
+            .checked_mul(row_bytes as u64)
+            .ok_or_else(|| anyhow!("PLE row_id {rid} byte offset overflow"))?;
+        let aligned_off = row_off & !((PLE_NVME_SECTOR as u64) - 1);
+        let within = (row_off - aligned_off) as usize;
+        let want = within + row_bytes;
+        let mut read_len = (want + PLE_NVME_SECTOR - 1) & !(PLE_NVME_SECTOR - 1);
+        let avail = (self.file_bytes - aligned_off) as usize;
+        if read_len > avail {
+            read_len = avail.min(PLE_NVME_IO_BYTES);
+        }
+        if read_len < want || read_len > PLE_NVME_IO_BYTES {
+            bail!(
+                "PLE row_id {rid} read window {}..{} invalid (offset {aligned_off}, file {} B)",
+                within,
+                want,
+                self.file_bytes
+            );
+        }
+        let buf = &mut scratch.as_mut_slice()[..read_len];
+        let mut done = false;
+        #[cfg(unix)]
+        if self.direct && read_len % PLE_NVME_SECTOR == 0 {
+            use std::os::unix::fs::FileExt;
+            if self.file.read_exact_at(buf, aligned_off).is_ok() {
+                done = true;
+            }
+        }
+        if !done {
+            use std::os::unix::fs::FileExt;
+            self.plain_file
+                .read_exact_at(buf, aligned_off)
+                .with_context(|| {
+                    format!(
+                        "reading PLE row {rid} at offset {aligned_off} from {}",
+                        self.path.display()
+                    )
+                })?;
+        }
+        let row = &buf[within..within + row_bytes];
+        out[..row_bytes].copy_from_slice(row);
+        self.cache_put(rid, row);
+        self.rows_read.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn decode_row_to_f32(
+        src: &[u8],
+        dim: usize,
+        row_bytes: usize,
+        out: &mut [f32],
+    ) {
+        if row_bytes == dim * 2 {
+            for j in 0..dim {
+                let bits = u16::from_le_bytes([src[j * 2], src[j * 2 + 1]]);
+                out[j] = f32::from_bits((bits as u32) << 16);
+            }
+        } else if row_bytes == (dim / 32) * 34 {
+            for b in 0..(dim / 32) {
+                let blk = &src[b * 34..(b + 1) * 34];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let base = b * 32;
+                for j in 0..32 {
+                    out[base + j] = (blk[2 + j] as i8) as f32 * d;
+                }
+            }
+        } else {
+            for b in 0..(dim / 32) {
+                let blk = &src[b * 18..(b + 1) * 18];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let base = b * 32;
+                for j in 0..16 {
+                    let byte = blk[2 + j];
+                    let lo = ((byte & 0x0f) as i32) - 8;
+                    let hi = ((byte >> 4) as i32) - 8;
+                    out[base + j] = (lo as f32) * d;
+                    out[base + j + 16] = (hi as f32) * d;
+                }
+            }
+        }
+    }
+
+    fn miss_thread_count(n_misses: usize) -> usize {
+        if n_misses >= 64 {
+            std::thread::available_parallelism()
+                .map(|n| n.get().min(16))
+                .unwrap_or(8)
+                .min(n_misses)
+        } else if n_misses >= 8 {
+            let max_t = std::thread::available_parallelism()
+                .map(|n| n.get().min(16))
+                .unwrap_or(8);
+            (n_misses / 4).clamp(2, max_t.min(8))
+        } else {
+            1
+        }
+    }
+
+    fn decode_miss_indices(
+        &self,
+        row_ids: &[u64],
+        miss_indices: &[usize],
+        out_base_row: usize,
+        dst_f32: &mut [f32],
+    ) -> Result<()> {
+        let dim = self.dim;
+        let row_bytes = self.row_bytes;
+        let mut scratch = AlignedIoBuf::new(PLE_NVME_IO_BYTES)?;
+        let mut raw = [0u8; MAX_PLE_ROW_BYTES];
+        for &row_idx in miss_indices {
+            let rid = row_ids[row_idx];
+            self.read_raw_row(rid, &mut scratch, &mut raw)?;
+            let rel = row_idx - out_base_row;
+            Self::decode_row_to_f32(
+                &raw[..row_bytes],
+                dim,
+                row_bytes,
+                &mut dst_f32[rel * dim..(rel + 1) * dim],
+            );
+        }
+        Ok(())
+    }
+
+    /// Gather `row_ids` (each `dim` f32s) from the NVMe table. Probes the in-RAM row cache
+    /// inline first (zero thread spawns and zero `AlignedIoBuf` allocations on cache hits) and
+    /// fans out only actual cache misses across up to `min(nproc, 16)` threads for `>= 64` misses.
+    pub fn read_rows_f32(&self, row_ids: &[u64], dst_f32: &mut [f32]) -> Result<()> {
+        let dim = self.dim;
+        let row_bytes = self.row_bytes;
+        let expected = row_ids
+            .len()
+            .checked_mul(dim)
+            .ok_or_else(|| anyhow!("PLE dst_f32 length overflow"))?;
+        if dst_f32.len() != expected {
+            bail!(
+                "PLE dst_f32 len {} != {} * {}",
+                dst_f32.len(),
+                row_ids.len(),
+                dim
+            );
+        }
+        let total = row_ids.len();
+        if total == 0 {
+            return Ok(());
+        }
+
+        let mut miss_indices: Vec<usize> = Vec::new();
+        if !self.cache.is_empty() {
+            let mut raw = [0u8; MAX_PLE_ROW_BYTES];
+            for (i, &rid) in row_ids.iter().enumerate() {
+                if rid >= self.total_rows {
+                    bail!("PLE row_id {rid} >= total_rows {}", self.total_rows);
+                }
+                if self.cache_get(rid, &mut raw) {
+                    Self::decode_row_to_f32(
+                        &raw[..row_bytes],
+                        dim,
+                        row_bytes,
+                        &mut dst_f32[i * dim..(i + 1) * dim],
+                    );
+                } else {
+                    miss_indices.push(i);
+                }
+            }
+            if miss_indices.is_empty() {
+                return Ok(());
+            }
+        } else {
+            miss_indices.extend(0..total);
+        }
+
+        let n_misses = miss_indices.len();
+        let n_threads = Self::miss_thread_count(n_misses);
+        if n_threads <= 1 {
+            return self.decode_miss_indices(row_ids, &miss_indices, 0, dst_f32);
+        }
+        let chunk_misses = (n_misses + n_threads - 1) / n_threads;
+        let mut results: Vec<Result<()>> = Vec::with_capacity(n_threads);
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(n_threads);
+            let mut out_rem = dst_f32;
+            let mut out_base_row = 0usize;
+            let mut m_idx = 0usize;
+            while m_idx < n_misses {
+                let take = (n_misses - m_idx).min(chunk_misses);
+                let m_chunk = &miss_indices[m_idx..m_idx + take];
+                let last_row = m_chunk[take - 1];
+                let take_rows = (last_row + 1) - out_base_row;
+                let (o_chunk, o_next) = out_rem.split_at_mut(take_rows * dim);
+                let chunk_base_row = out_base_row;
+                out_rem = o_next;
+                out_base_row = last_row + 1;
+                m_idx += take;
+                handles.push(s.spawn(move || {
+                    self.decode_miss_indices(row_ids, m_chunk, chunk_base_row, o_chunk)
+                }));
+            }
+            for h in handles {
+                results.push(
+                    h.join()
+                        .map_err(|_| anyhow!("PLE NVMe reader thread panicked"))
+                        .and_then(|r| r),
+                );
+            }
+        });
+        for r in results {
+            r?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SectionEntry {
@@ -329,6 +841,9 @@ pub struct BasaltContainer {
     rsi_patch_tag: Option<String>,
     ple_mmap: Option<Arc<MmapRegion>>,
     ple_ram: Arc<OnceLock<AnonRegion>>,
+    /// NVMe-backed PLE table reader (`BARBATOS_QWEN4_PLE_NVME_FILE`); when set, PLE rows are
+    /// streamed from this file instead of the pack's `ple` section or GPU VRAM.
+    ple_nvme: Option<Arc<PleNvmeReader>>,
     token_embd_mmap: Option<MmapRegion>,
     vision: Option<VisionTowerSpec>,
     vision_tensors: BTreeMap<String, TensorSpec>,
@@ -618,12 +1133,17 @@ impl BasaltContainer {
                 let q8_row_bytes = (dim / 32)
                     .checked_mul(34)
                     .ok_or_else(|| anyhow!("PLE Q8_0 row byte calculation overflow"))?;
+                let bf16_row_bytes = dim
+                    .checked_mul(2)
+                    .ok_or_else(|| anyhow!("PLE BF16 row byte calculation overflow"))?;
                 if row_bytes == 0
                     || row_bytes > MAX_PLE_ROW_BYTES
-                    || (row_bytes != q4_row_bytes && row_bytes != q8_row_bytes)
+                    || (row_bytes != q4_row_bytes
+                        && row_bytes != q8_row_bytes
+                        && row_bytes != bf16_row_bytes)
                 {
                     bail!(
-                        "invalid PLE row_bytes {row_bytes} (expected {q4_row_bytes} for Q4_0 or {q8_row_bytes} for Q8_0, max {MAX_PLE_ROW_BYTES})"
+                        "invalid PLE row_bytes {row_bytes} (expected {q4_row_bytes} for Q4_0, {q8_row_bytes} for Q8_0, or {bf16_row_bytes} for BF16, max {MAX_PLE_ROW_BYTES})"
                     );
                 }
                 let total_rows = kv
@@ -675,6 +1195,7 @@ impl BasaltContainer {
                 let row_bytes = match type_id {
                     2 => (dim / 32) * 18,  // Q4_0
                     8 => (dim / 32) * 34,  // Q8_0
+                    30 => dim * 2,         // BF16
                     other => bail!("unsupported per_layer_token_embd.weight type_id {other}"),
                 };
                 if row_bytes > MAX_PLE_ROW_BYTES {
@@ -1221,6 +1742,26 @@ impl BasaltContainer {
             .get("token_embd.weight")
             .and_then(|spec| MmapRegion::map_section(&file, spec.file_offset, spec.bytes));
 
+        // Optional NVMe-backed PLE n-gram table: `BARBATOS_QWEN4_PLE_NVME_FILE=<path>`.
+        // The file is a raw row-major table (`total_rows` rows) streamed on demand so the
+        // table occupies neither VRAM nor anonymous RAM.
+        let ple_nvme = match std::env::var(ENV_QWEN4_PLE_NVME_FILE) {
+            Ok(p) if !p.trim().is_empty() => {
+                let p = p.trim().to_string();
+                let ple_spec = qwen4_geometry
+                    .as_ref()
+                    .and_then(|qg| qg.ple.as_ref())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "{ENV_QWEN4_PLE_NVME_FILE}={p} set, but pack has no Qwen4 PLE geometry"
+                        )
+                    })?;
+                let reader = PleNvmeReader::open(Path::new(&p), ple_spec.total_rows, ple_spec.dim)?;
+                Some(Arc::new(reader))
+            }
+            _ => None,
+        };
+
         Ok(Self {
             path,
             file,
@@ -1235,6 +1776,7 @@ impl BasaltContainer {
             rsi_patch_tag,
             ple_mmap,
             ple_ram,
+            ple_nvme,
             token_embd_mmap,
             vision,
             vision_tensors,
@@ -1391,7 +1933,23 @@ impl BasaltContainer {
         Ok(ple_bytes)
     }
 
+    /// True when the PLE table is streamed on demand from `BARBATOS_QWEN4_PLE_NVME_FILE`.
+    pub fn ple_nvme_active(&self) -> bool {
+        self.ple_nvme.is_some()
+    }
+
+    /// NVMe PLE table stats `(rows_read, cache_hits)` when the NVMe reader is active.
+    pub fn ple_nvme_stats(&self) -> Option<(u64, u64)> {
+        self.ple_nvme
+            .as_ref()
+            .map(|r| (r.rows_read(), r.cache_hits()))
+    }
+
     pub fn start_ple_ram_cache(&self) {
+        if self.ple_nvme.is_some() {
+            // NVMe-backed table: never load the pack's PLE section into anonymous RAM.
+            return;
+        }
         if self.ple_ram_started.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -1788,6 +2346,9 @@ impl ModelPack for BasaltContainer {
     }
 
     fn read_ple_rows_q4_0(&self, row_ids: &[u64], dst_f32: &mut [f32]) -> Result<()> {
+        if let Some(ref nvme) = self.ple_nvme {
+            return nvme.read_rows_f32(row_ids, dst_f32);
+        }
         let qg = self
             .qwen4_geometry
             .as_ref()
@@ -1807,14 +2368,20 @@ impl ModelPack for BasaltContainer {
         let q8_row_bytes = (dim / 32)
             .checked_mul(34)
             .ok_or_else(|| anyhow!("PLE Q8_0 row bytes overflow"))?;
+        let bf16_row_bytes = dim
+            .checked_mul(2)
+            .ok_or_else(|| anyhow!("PLE BF16 row bytes overflow"))?;
         if row_bytes == 0
             || row_bytes > MAX_PLE_ROW_BYTES
-            || (row_bytes != q4_row_bytes && row_bytes != q8_row_bytes)
+            || (row_bytes != q4_row_bytes
+                && row_bytes != q8_row_bytes
+                && row_bytes != bf16_row_bytes)
         {
             bail!(
-                "invalid PLE row_bytes {row_bytes} (expected {q4_row_bytes} for Q4_0 or {q8_row_bytes} for Q8_0)"
+                "invalid PLE row_bytes {row_bytes} (expected {q4_row_bytes} for Q4_0, {q8_row_bytes} for Q8_0, or {bf16_row_bytes} for BF16)"
             );
         }
+        let is_bf16 = row_bytes == bf16_row_bytes;
         let is_q8 = row_bytes == q8_row_bytes;
         let expected_dst = row_ids
             .len()
@@ -1899,7 +2466,12 @@ impl ModelPack for BasaltContainer {
                     &raw[..row_bytes]
                 };
                 let out = &mut out_slice[i * dim..(i + 1) * dim];
-                if is_q8 {
+                if is_bf16 {
+                    for j in 0..dim {
+                        let bits = u16::from_le_bytes([src[j * 2], src[j * 2 + 1]]);
+                        out[j] = f32::from_bits((bits as u32) << 16);
+                    }
+                } else if is_q8 {
                     for b in 0..(dim / 32) {
                         let blk = &src[b * 34..(b + 1) * 34];
                         let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
@@ -2461,5 +3033,142 @@ mod tests {
             .expect("open live pack without enumerated vision tensors");
         assert!(pack.vision_tower().is_none());
         assert!(pack.vision_tensors().is_empty());
+    }
+
+    #[test]
+    fn ple_nvme_reader_roundtrip_bf16() {
+        let path = unique_tmp_basalt("ple_nvme");
+        let total_rows = 37u64;
+        let dim = 32usize;
+        let mut bytes = Vec::new();
+        for r in 0..total_rows {
+            for j in 0..dim {
+                let v = ((r as u16).wrapping_mul(131).wrapping_add(j as u16)) as u16;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let reader = PleNvmeReader::open(&path, total_rows, dim).unwrap();
+        assert_eq!(reader.row_bytes(), dim * 2);
+        let ids = [0u64, 36, 17, 5, 17, 36, 0, 2];
+        let mut out = vec![0.0f32; ids.len() * dim];
+        reader.read_rows_f32(&ids, &mut out).unwrap();
+        for (i, &rid) in ids.iter().enumerate() {
+            for j in 0..dim {
+                let v = ((rid as u16).wrapping_mul(131).wrapping_add(j as u16)) as u16;
+                let expect = f32::from_bits((v as u32) << 16);
+                assert_eq!(out[i * dim + j].to_bits(), expect.to_bits());
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ple_nvme_cache_no_po2_truncation_and_inline_hit_fastpath() {
+        let dim = 128usize;
+        let total_rows = 200u64;
+
+        // 1. Q8_0 (136 B/row) and Q4_0 (72 B/row) cache capacity must not lose ~44-47% to Po2 truncation.
+        for (tag, row_bytes) in [("q8", 136usize), ("q4", 72usize)] {
+            let path = unique_tmp_basalt(&format!("ple_nvme_{tag}"));
+            let mut bytes = vec![0u8; total_rows as usize * row_bytes];
+            for r in 0..total_rows as usize {
+                // Valid f16 scale = 1.0 (0x3C00) in each block so decoded values are finite & distinct.
+                let blk_bytes = if row_bytes == 136 { 34 } else { 18 };
+                for b in 0..4usize {
+                    let off = r * row_bytes + b * blk_bytes;
+                    bytes[off] = 0x00;
+                    bytes[off + 1] = 0x3C;
+                    for j in 2..blk_bytes {
+                        bytes[off + j] = ((r * 13 + b * 7 + j) & 0x7f) as u8;
+                    }
+                }
+            }
+            std::fs::write(&path, &bytes).unwrap();
+            let cache_mib = 4u64;
+            let reader = PleNvmeReader::open_with_cache_mib(&path, total_rows, dim, cache_mib).unwrap();
+            let entry_bytes = row_bytes + std::mem::size_of::<u64>();
+            let budget = (cache_mib as usize) * 1024 * 1024;
+            let actual_bytes = reader.cache_capacity_rows() * entry_bytes;
+            assert!(
+                actual_bytes * 100 >= budget * 98,
+                "{tag} cache utilized only {actual_bytes}/{budget} B (Po2 truncation regression)"
+            );
+
+            // Cold batch of 80 rows (exercises >= 64 misses fan-out).
+            let ids_cold: Vec<u64> = (0..80).collect();
+            let mut out_cold = vec![0.0f32; ids_cold.len() * dim];
+            reader.read_rows_f32(&ids_cold, &mut out_cold).unwrap();
+            let reads_after_cold = reader.rows_read();
+            assert_eq!(reads_after_cold, 80);
+
+            // Warm batch of 64 rows (all hits -> inline cache fast-path, zero disk reads).
+            let ids_warm: Vec<u64> = (0..64).collect();
+            let mut out_warm = vec![0.0f32; ids_warm.len() * dim];
+            let hits_before = reader.cache_hits();
+            reader.read_rows_f32(&ids_warm, &mut out_warm).unwrap();
+            assert_eq!(reader.rows_read(), reads_after_cold, "warm cache must perform 0 disk reads");
+            assert_eq!(reader.cache_hits(), hits_before + 64);
+            assert_eq!(&out_warm[..], &out_cold[..64 * dim]);
+
+            // Mixed hits + misses (128 rows: even indices warm 0..64, odd indices cold 80..144).
+            let mut ids_mix = Vec::with_capacity(128);
+            for i in 0..64u64 {
+                ids_mix.push(i);
+                ids_mix.push(80 + i);
+            }
+            let mut out_mix = vec![0.0f32; ids_mix.len() * dim];
+            reader.read_rows_f32(&ids_mix, &mut out_mix).unwrap();
+            assert_eq!(reader.rows_read(), reads_after_cold + 64);
+            // Verify every row in mixed output matches single-row reference read with cache disabled.
+            let uncached = PleNvmeReader::open_with_cache_mib(&path, total_rows, dim, 0).unwrap();
+            let mut out_ref = vec![0.0f32; ids_mix.len() * dim];
+            uncached.read_rows_f32(&ids_mix, &mut out_ref).unwrap();
+            assert_eq!(out_mix, out_ref);
+
+            let _ = std::fs::remove_file(&path);
+        }
+
+        // Verify thread-cap scaling for >= 64 misses is not throttled to 4 when host has > 4 cores.
+        let nproc = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        assert_eq!(PleNvmeReader::miss_thread_count(1), 1);
+        assert_eq!(PleNvmeReader::miss_thread_count(7), 1);
+        assert_eq!(PleNvmeReader::miss_thread_count(64), nproc.min(16));
+    }
+
+    #[test]
+    fn ple_nvme_reader_real_file_matches_plain_read() {
+        let Ok(path) = std::env::var("BARBATOS_PLE_NVME_TEST_FILE") else {
+            return;
+        };
+        let path = PathBuf::from(path);
+        let meta = std::fs::metadata(&path).unwrap();
+        let dim = 128usize;
+        let row_bytes = 256usize;
+        let total_rows = meta.len() / row_bytes as u64;
+        let reader = PleNvmeReader::open(&path, total_rows, dim).unwrap();
+        let f = File::open(&path).unwrap();
+        let ids = [
+            0u64,
+            1,
+            15999,
+            total_rows / 2,
+            total_rows - 2,
+            total_rows - 1,
+            777_777,
+            42,
+        ];
+        let mut out = vec![0.0f32; ids.len() * dim];
+        reader.read_rows_f32(&ids, &mut out).unwrap();
+        use std::os::unix::fs::FileExt;
+        let mut buf = vec![0u8; row_bytes];
+        for (i, &rid) in ids.iter().enumerate() {
+            f.read_exact_at(&mut buf, rid * row_bytes as u64).unwrap();
+            for j in 0..dim {
+                let bits = u16::from_le_bytes([buf[j * 2], buf[j * 2 + 1]]);
+                let expect = f32::from_bits((bits as u32) << 16);
+                assert_eq!(out[i * dim + j].to_bits(), expect.to_bits());
+            }
+        }
     }
 }

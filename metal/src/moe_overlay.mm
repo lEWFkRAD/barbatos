@@ -328,7 +328,7 @@ int32_t barbatos_moe_forward_overlay(
     const char* k2 = (quant_type == 40) ? "moe_down_sum_nvfp4_kernel" : "moe_down_sum_q8_0_kernel";
 
     NSUInteger gx1 = (quant_type == 40)
-        ? static_cast<NSUInteger>((n_ff + 7) / 8)
+        ? static_cast<NSUInteger>((n_ff + 15) / 16)
         : static_cast<NSUInteger>((n_ff + 3) / 4);
     NSUInteger gy1 = static_cast<NSUInteger>(rows) * static_cast<NSUInteger>(k);
     rc = dispatch_kernel(

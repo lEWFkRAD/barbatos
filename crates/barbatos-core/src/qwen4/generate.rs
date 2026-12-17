@@ -7,8 +7,11 @@ use barbatos_loader::{ChatMessage, ChatTemplateOptions};
 
 use crate::dual_motor::MotorId;
 
-use super::loop_guard::{decode_utf8_incremental, Qwen4GuardAction, Qwen4LoopGuard};
+use super::loop_guard::{
+    decode_utf8_incremental, Qwen4GuardAction, Qwen4LoopGuard, Qwen4StopAction,
+};
 use super::runtime::Qwen4PeerRuntime;
+use super::scheduler::{qwen4_async_overlap_enabled, Qwen4BatchReply};
 use super::tir_runner::{
     parse_qwen4_tool_call, qwen4_fork_think_enabled, qwen4_tier0_tool_schemas,
     qwen4_tier1_kernel_tool_schemas, qwen4_tool_batch_prompt_suffix, Qwen4TirOptions,
@@ -158,36 +161,104 @@ impl Drop for TurnGuard<'_> {
     }
 }
 
-struct DecodePauseGuard<'a> {
-    decoding_turns: &'a std::sync::atomic::AtomicUsize,
-    prefilling_turns: &'a std::sync::atomic::AtomicUsize,
-    batch_cv: &'a std::sync::Condvar,
+/// Decrements `decoding_turns` on turn exit AND notifies `batch_cv` under a brief `batch_q`
+/// lock so the batch driver never stalls up to `wait_cap` waiting for a finished lane.
+struct DecodeTurnGuard<'a>(&'a Qwen4PeerRuntime);
+impl Drop for DecodeTurnGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .decoding_turns
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        let _g = self.0.batch_q.lock().unwrap_or_else(|e| e.into_inner());
+        self.0.batch_cv.notify_all();
+    }
 }
 
+struct DecodePauseGuard<'a>(&'a Qwen4PeerRuntime);
+
 impl<'a> DecodePauseGuard<'a> {
-    fn pause(
-        decoding_turns: &'a std::sync::atomic::AtomicUsize,
-        prefilling_turns: &'a std::sync::atomic::AtomicUsize,
-        batch_cv: &'a std::sync::Condvar,
-    ) -> Self {
-        decoding_turns.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        prefilling_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        batch_cv.notify_all();
-        Self {
-            decoding_turns,
-            prefilling_turns,
-            batch_cv,
+    fn pause(rt: &'a Qwen4PeerRuntime) -> Self {
+        rt.decoding_turns
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        rt.prefilling_turns
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        {
+            let _g = rt.batch_q.lock().unwrap_or_else(|e| e.into_inner());
+            rt.batch_cv.notify_all();
         }
+        Self(rt)
     }
 }
 
 impl Drop for DecodePauseGuard<'_> {
     fn drop(&mut self) {
-        self.prefilling_turns
+        self.0
+            .prefilling_turns
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        self.decoding_turns
+        self.0
+            .decoding_turns
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.batch_cv.notify_all();
+        let _g = self.0.batch_q.lock().unwrap_or_else(|e| e.into_inner());
+        self.0.batch_cv.notify_all();
+    }
+}
+
+/// Reusable zero-allocation (after warmup) delta staging buffer allowing a decode worker to
+/// enqueue step `N+1` onto the GPU batch driver BEFORE invoking potentially allocating/blocking
+/// `on_delta` SSE callbacks (SGLang-style async overlap).
+struct DeltaBatchBuf {
+    buf: String,
+    spans: Vec<(usize, usize, bool)>,
+}
+
+impl DeltaBatchBuf {
+    fn with_capacity(bytes: usize) -> Self {
+        Self {
+            buf: String::with_capacity(bytes),
+            spans: Vec::with_capacity(8),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, text: &str, is_reasoning: bool) {
+        if text.is_empty() {
+            return;
+        }
+        let start = self.buf.len();
+        self.buf.push_str(text);
+        let end = self.buf.len();
+        if let Some(last) = self.spans.last_mut() {
+            if last.2 == is_reasoning && last.1 == start {
+                last.1 = end;
+                return;
+            }
+        }
+        self.spans.push((start, end, is_reasoning));
+    }
+
+    #[inline]
+    fn flush<F: FnMut(&str, bool)>(&mut self, on_delta: &mut F) {
+        if self.spans.is_empty() {
+            return;
+        }
+        for &(start, end, is_reasoning) in &self.spans {
+            on_delta(&self.buf[start..end], is_reasoning);
+        }
+        self.spans.clear();
+        self.buf.clear();
+    }
+}
+
+#[inline]
+fn flush_pending_tool_calls<G: FnMut(String, serde_json::Value)>(
+    pending: &mut Vec<(String, serde_json::Value)>,
+    on_tool_call: &mut G,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    for (name, args) in pending.drain(..) {
+        on_tool_call(name, args);
     }
 }
 
@@ -215,6 +286,7 @@ struct PreparedTurn<'a> {
     is_background: bool,
     logprobs: bool,
     top_logprobs: usize,
+    response_format: Option<super::ResponseFormatSpec>,
 }
 
 enum PrefillOutcome {
@@ -301,20 +373,22 @@ impl Qwen4PeerRuntime {
         F: FnMut(&str, bool),
         G: FnMut(String, serde_json::Value),
     {
-        self.generate_chat_with_tools_inner(
-            messages,
-            tools,
-            max_tokens,
-            reasoning_effort,
-            passes_override,
-            Qwen4SamplingParams::greedy(),
-            Qwen4TirOptions::default(),
-            None,
-            on_delta,
-            on_tool_call,
-            |_| {},
-            || false,
-        )
+        let (ntok, tps, passes, prompt_len, cached, tir_hops, loop_mode, has_tc, _truncated) = self
+            .generate_chat_with_tools_inner(
+                messages,
+                tools,
+                max_tokens,
+                reasoning_effort,
+                passes_override,
+                Qwen4SamplingParams::greedy(),
+                Qwen4TirOptions::default(),
+                None,
+                on_delta,
+                on_tool_call,
+                |_| {},
+                || false,
+            )?;
+        Ok((ntok, tps, passes, prompt_len, cached, tir_hops, loop_mode, has_tc))
     }
 
     /// Streaming chat generation with OpenAI `tools`, native TIR, AND full GPU sampling (`temp/top_k/top_p/min_p`).
@@ -334,20 +408,22 @@ impl Qwen4PeerRuntime {
         F: FnMut(&str, bool),
         G: FnMut(String, serde_json::Value),
     {
-        self.generate_chat_with_tools_inner(
-            messages,
-            tools,
-            max_tokens,
-            reasoning_effort,
-            passes_override,
-            sampling,
-            Qwen4TirOptions::default(),
-            None,
-            on_delta,
-            on_tool_call,
-            |_| {},
-            || false,
-        )
+        let (ntok, tps, passes, prompt_len, cached, tir_hops, loop_mode, has_tc, _truncated) = self
+            .generate_chat_with_tools_inner(
+                messages,
+                tools,
+                max_tokens,
+                reasoning_effort,
+                passes_override,
+                sampling,
+                Qwen4TirOptions::default(),
+                None,
+                on_delta,
+                on_tool_call,
+                |_| {},
+                || false,
+            )?;
+        Ok((ntok, tps, passes, prompt_len, cached, tir_hops, loop_mode, has_tc))
     }
 
     /// Streaming chat generation with OpenAI `tools`, native Tier-0 TIR, GPU sampling,
@@ -370,20 +446,22 @@ impl Qwen4PeerRuntime {
         G: FnMut(String, serde_json::Value),
         C: Fn() -> bool,
     {
-        self.generate_chat_with_tools_inner(
-            messages,
-            tools,
-            max_tokens,
-            reasoning_effort,
-            passes_override,
-            sampling,
-            Qwen4TirOptions::default(),
-            None,
-            on_delta,
-            on_tool_call,
-            |_| {},
-            is_cancelled,
-        )
+        let (ntok, tps, passes, prompt_len, cached, tir_hops, loop_mode, has_tc, _truncated) = self
+            .generate_chat_with_tools_inner(
+                messages,
+                tools,
+                max_tokens,
+                reasoning_effort,
+                passes_override,
+                sampling,
+                Qwen4TirOptions::default(),
+                None,
+                on_delta,
+                on_tool_call,
+                |_| {},
+                is_cancelled,
+            )?;
+        Ok((ntok, tps, passes, prompt_len, cached, tir_hops, loop_mode, has_tc))
     }
 
     /// Streaming chat generation with full Tier-0 + Tier-1 TIR (`TirSessionFsm` + `TirWorkerClient`),
@@ -407,24 +485,27 @@ impl Qwen4PeerRuntime {
         G: FnMut(String, serde_json::Value),
         C: Fn() -> bool,
     {
-        self.generate_chat_with_tools_inner(
-            messages,
-            tools,
-            max_tokens,
-            reasoning_effort,
-            passes_override,
-            sampling,
-            tir_opts,
-            None,
-            on_delta,
-            on_tool_call,
-            |_| {},
-            is_cancelled,
-        )
+        let (ntok, tps, passes, prompt_len, cached, tir_hops, loop_mode, has_tc, _truncated) = self
+            .generate_chat_with_tools_inner(
+                messages,
+                tools,
+                max_tokens,
+                reasoning_effort,
+                passes_override,
+                sampling,
+                tir_opts,
+                None,
+                on_delta,
+                on_tool_call,
+                |_| {},
+                is_cancelled,
+            )?;
+        Ok((ntok, tps, passes, prompt_len, cached, tir_hops, loop_mode, has_tc))
     }
 
     /// Streaming chat generation with full TIR, GPU sampling, OpenAI-compatible per-token logprobs,
     /// and cooperative client-disconnect cancellation.
+    /// Final bool is `truncated` (true when loop-guard stop or an unclosed tool call aborted generation).
     #[allow(clippy::too_many_arguments)]
     pub fn generate_chat_with_tools_tir_sampled_logprobs_cancellable_sync<F, G, L, C>(
         &self,
@@ -439,7 +520,7 @@ impl Qwen4PeerRuntime {
         on_tool_call: G,
         on_logprob: L,
         is_cancelled: C,
-    ) -> Result<(usize, f64, usize, usize, usize, usize, String, bool)>
+    ) -> Result<(usize, f64, usize, usize, usize, usize, String, bool, bool)>
     where
         F: FnMut(&str, bool),
         G: FnMut(String, serde_json::Value),
@@ -477,30 +558,18 @@ impl Qwen4PeerRuntime {
     where
         C: Fn() -> bool,
     {
-        const QWEN4_DF2_PREFILL_TAIL: usize = 512;
+        let df2_tail = qwen4_df2_prefill_tail();
         let df2_start = if capture_tail_df2 {
-            tokens.len().saturating_sub(QWEN4_DF2_PREFILL_TAIL)
+            tokens.len().saturating_sub(df2_tail)
         } else {
             usize::MAX
         };
-        static PIGGYBACK_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let piggyback_enabled = !*PIGGYBACK_DISABLED.get_or_init(|| {
-            std::env::var("BARBATOS_QWEN4_DISABLE_PIGGYBACK")
-                .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(false)
-        });
-        static PIGGYBACK_CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let piggyback_chunk = *PIGGYBACK_CHUNK.get_or_init(|| {
-            std::env::var("BARBATOS_QWEN4_PIGGYBACK_CHUNK")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .map(|v| v.clamp(16, 512))
-                .unwrap_or(64)
-        });
+        let piggyback_enabled = !qwen4_piggyback_disabled();
+        let (interactive_piggyback_chunk, bg_piggyback_chunk) = qwen4_piggyback_chunks();
         let exec_max_rows = self.exec.lock().max_exec_rows();
         let max_b = self
             .num_chat_lanes()
-            .clamp(1, crate::qwen4::QWEN4_MAX_BATCH_DECODE);
+            .clamp(1, crate::qwen4::qwen4_max_batch_decode());
         let max_piggy_rows = exec_max_rows.saturating_sub(max_b).max(16);
         let mut off = 0usize;
         while off < tokens.len() {
@@ -524,21 +593,30 @@ impl Qwen4PeerRuntime {
                 && dec_now > 0
                 && vision_cursor.is_none()
                 && overlay.is_none();
-            let chunk_cap = if can_piggyback {
-                let target_p = if interactive_busy {
-                    (piggyback_chunk / 2).max(16)
+            let want_df2_tail = capture_tail_df2 && dec_now < self.df2_max_batch;
+            let remaining = tokens.len() - off;
+            let can_piggy_this_chunk = can_piggyback && (!want_df2_tail || off < df2_start);
+            let mut take = if can_piggy_this_chunk {
+                let target_p = if is_background {
+                    bg_piggyback_chunk
                 } else {
-                    piggyback_chunk
+                    interactive_piggyback_chunk
                 };
-                target_p.min(max_piggy_rows)
-            } else if interactive_busy {
-                256.min(exec_max_rows)
-            } else if busy {
-                256.min(exec_max_rows)
+                let piggy_rem = if want_df2_tail {
+                    (df2_start - off).min(remaining)
+                } else {
+                    remaining
+                };
+                aligned_piggyback_take(piggy_rem, target_p, max_piggy_rows, dec_now)
             } else {
-                exec_max_rows
+                let chunk_cap = if interactive_busy || busy {
+                    256.min(exec_max_rows)
+                } else {
+                    exec_max_rows
+                };
+                remaining.min(chunk_cap)
             };
-            let take = (tokens.len() - off).min(chunk_cap);
+            take = clip_take_before_df2_tail(off, take, df2_start, can_piggyback, want_df2_tail);
             // Skip throwaway DFlash2 tail taps when concurrency already exceeds `df2_max_batch`
             // (since B > df2_max_batch disables DFlash2 anyway), allowing 100% piggybacking.
             let need_df2 = (off + take > df2_start) && (dec_now < self.df2_max_batch);
@@ -613,7 +691,7 @@ impl Qwen4PeerRuntime {
         on_tool_call: G,
         on_logprob: L,
         is_cancelled: C,
-    ) -> Result<(usize, f64, usize, usize, usize, usize, String, bool)>
+    ) -> Result<(usize, f64, usize, usize, usize, usize, String, bool, bool)>
     where
         F: FnMut(&str, bool),
         G: FnMut(String, serde_json::Value),
@@ -636,7 +714,7 @@ impl Qwen4PeerRuntime {
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
             if is_cancelled() {
-                return Ok((0, 0.0, 1, 0, 0, 0, "cancelled".to_string(), false));
+                return Ok((0, 0.0, 1, 0, 0, 0, "cancelled".to_string(), false, false));
             }
         }
 
@@ -663,7 +741,17 @@ impl Qwen4PeerRuntime {
         )? {
             Ok(p) => p,
             Err(prompt_len) => {
-                return Ok((0, 0.0, 1, prompt_len, 0, 0, "cancelled".to_string(), false));
+                return Ok((
+                    0,
+                    0.0,
+                    1,
+                    prompt_len,
+                    0,
+                    0,
+                    "cancelled".to_string(),
+                    false,
+                    false,
+                ));
             }
         };
 
@@ -672,6 +760,15 @@ impl Qwen4PeerRuntime {
         let prefill_topk_k = prepared
             .logprobs
             .then_some(prepared.top_logprobs.clamp(1, 64));
+        let prefill_grammar = prepared
+            .thinking_disabled
+            .then(|| {
+                prepared
+                    .response_format
+                    .as_ref()
+                    .and_then(super::JsonGrammarState::from_spec)
+            })
+            .flatten();
         let t_prefill = std::time::Instant::now();
         let (next_tok, first_topk, active_passes, cached_prompt_tokens, loop_mode) = match self
             .prefill_turn(
@@ -684,6 +781,7 @@ impl Qwen4PeerRuntime {
                 prepared.is_background,
                 prefill_topk_k,
                 prepared.vision.as_ref(),
+                prefill_grammar.as_ref(),
                 &is_cancelled,
             )? {
             PrefillOutcome::Cancelled {
@@ -699,6 +797,7 @@ impl Qwen4PeerRuntime {
                     cached_prompt_tokens,
                     0,
                     loop_mode,
+                    false,
                     false,
                 ));
             }
@@ -1063,7 +1162,9 @@ impl Qwen4PeerRuntime {
         let target_passes = passes_override
             .map(|p| p.clamp(1, self.max_passes))
             .unwrap_or_else(|| self.default_loop_passes());
-        let pick_prefix_ids: &[u32] = if vision_embeddings.is_some() {
+        let pick_prefix_ids: &[u32] = if use_overlay {
+            &[]
+        } else if vision_embeddings.is_some() {
             let lim = self.vision_text_prefix_limit(&prompt_ids);
             &prompt_ids[..lim]
         } else {
@@ -1103,6 +1204,7 @@ impl Qwen4PeerRuntime {
             is_background,
             logprobs: tir_opts.logprobs,
             top_logprobs: tir_opts.top_logprobs.min(64),
+            response_format: tir_opts.response_format,
         }))
     }
 
@@ -1131,6 +1233,7 @@ impl Qwen4PeerRuntime {
         is_background: bool,
         top_logprobs_k: Option<usize>,
         vision: Option<&Qwen4VisionEmbeddings>,
+        prefill_grammar: Option<&super::JsonGrammarState>,
         is_cancelled: &C,
     ) -> Result<PrefillOutcome> {
         self.prefilling_turns
@@ -1213,6 +1316,13 @@ impl Qwen4PeerRuntime {
                 if !use_overlay && conv_pos <= text_prefix_limit {
                     let exec = self.exec.lock();
                     slot.save_conv_snap(&prompt_ids[..conv_pos], active_passes, &exec.stream)?;
+                    self.publish_slot_prefix_checkpoint(
+                        slot,
+                        &prompt_ids[..conv_pos],
+                        active_passes,
+                        true,
+                        &exec.stream,
+                    );
                 }
                 conv_pos
             } else {
@@ -1251,6 +1361,13 @@ impl Qwen4PeerRuntime {
                 if !use_overlay && sp <= text_prefix_limit {
                     let exec = self.exec.lock();
                     slot.save_prefix_snap(&prompt_ids[..sp], active_passes, &exec.stream)?;
+                    self.publish_slot_prefix_checkpoint(
+                        slot,
+                        &prompt_ids[..sp],
+                        active_passes,
+                        false,
+                        &exec.stream,
+                    );
                 }
                 cur = sp;
             }
@@ -1275,6 +1392,13 @@ impl Qwen4PeerRuntime {
                 if !use_overlay && conv_pos <= text_prefix_limit {
                     let exec = self.exec.lock();
                     slot.save_conv_snap(&prompt_ids[..conv_pos], active_passes, &exec.stream)?;
+                    self.publish_slot_prefix_checkpoint(
+                        slot,
+                        &prompt_ids[..conv_pos],
+                        active_passes,
+                        true,
+                        &exec.stream,
+                    );
                 }
                 cur = conv_pos;
             }
@@ -1294,7 +1418,31 @@ impl Qwen4PeerRuntime {
             }
             _ => None,
         };
-        let (next_tok, first_topk) = {
+        let (next_tok, first_topk) = if let Some(gram) = prefill_grammar {
+            let vocab = self.vocab_grammar_index();
+            let logits = {
+                let mut exec = self.exec.lock();
+                let orig_passes = exec.loop_cfg.passes;
+                if let Some(p) = passes_override {
+                    exec.loop_cfg.passes = p.clamp(1, self.max_passes);
+                }
+                let res = exec.forward_tokens_logits(slot, &prompt_ids[tail_start..]);
+                if res.is_ok() && !use_overlay && text_prefix_limit > 0 {
+                    slot.prefix_tokens = prompt_ids[..text_prefix_limit].to_vec();
+                    slot.prefix_passes = active_passes;
+                }
+                exec.loop_cfg.passes = orig_passes;
+                res?
+            };
+            // Sample on CPU strictly AFTER releasing `self.exec.lock()` so other GPU lanes never stall.
+            let tok = gram.sample_valid_token(
+                &logits,
+                &vocab,
+                sampling,
+                (slot.pos as u64) ^ 0x517c_c1b7,
+            );
+            (tok, None)
+        } else {
             let mut exec = self.exec.lock();
             let orig_passes = exec.loop_cfg.passes;
             if let Some(p) = passes_override {
@@ -1366,7 +1514,7 @@ impl Qwen4PeerRuntime {
         mut on_tool_call: G,
         mut on_logprob: L,
         is_cancelled: &C,
-    ) -> Result<(usize, f64, usize, usize, usize, usize, String, bool)>
+    ) -> Result<(usize, f64, usize, usize, usize, usize, String, bool, bool)>
     where
         F: FnMut(&str, bool),
         G: FnMut(String, serde_json::Value),
@@ -1392,9 +1540,20 @@ impl Qwen4PeerRuntime {
         let want_logprobs = prepared.logprobs;
         let top_logprobs_limit = prepared.top_logprobs.min(64);
         let logprobs_fetch_k = want_logprobs.then_some(top_logprobs_limit.clamp(1, 64));
+        let mut grammar_state = prepared
+            .response_format
+            .as_ref()
+            .and_then(super::JsonGrammarState::from_spec);
+        let grammar_vocab = grammar_state
+            .as_ref()
+            .map(|_| self.vocab_grammar_index());
         self.decoding_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let _decode_guard = TurnGuard(&self.decoding_turns);
+        let _decode_guard = DecodeTurnGuard(self);
         self.batch_cv.notify_all();
+        let async_overlap = qwen4_async_overlap_enabled();
+        let track_penalties = sampling.has_penalties();
+        let mut pending_deltas = DeltaBatchBuf::with_capacity(128);
+        let mut pending_outer_tcs: Vec<(String, serde_json::Value)> = Vec::new();
         let t_dec = std::time::Instant::now();
         struct StreamParseState {
             out_ids: Vec<u32>,
@@ -1410,13 +1569,19 @@ impl Qwen4PeerRuntime {
             tag_buf: String,
             step_toks: usize,
             emitted_outer_tool_calls: bool,
+            has_visible_content: bool,
+            hit_loop_stop: bool,
+            had_truncated_tool_call: bool,
             stop_tail: String,
             hit_stop_seq: bool,
         }
+        const QWEN4_LOOKUP_HISTORY_CAP: usize = 262_144;
         let max_batch_size = tir_fsm.max_batch_size();
-        let mut history_init = Vec::with_capacity(prompt_ids.len().min(8192) + max_tokens);
-        let h_start = prompt_ids.len().saturating_sub(8192);
+        let h_start = prompt_ids.len().saturating_sub(QWEN4_LOOKUP_HISTORY_CAP);
+        let mut history_init =
+            Vec::with_capacity((prompt_ids.len() - h_start).saturating_add(max_tokens));
         history_init.extend_from_slice(&prompt_ids[h_start..]);
+        slot.prompt_lookup_index.sync_history(&history_init);
         let stop_sequences = prepared.stop_sequences;
         let max_stop_len = stop_sequences.iter().map(|s| s.len()).max().unwrap_or(0);
         let mut ps = StreamParseState {
@@ -1433,10 +1598,35 @@ impl Qwen4PeerRuntime {
             tag_buf: String::with_capacity(64),
             step_toks: 0,
             emitted_outer_tool_calls: false,
+            has_visible_content: false,
+            hit_loop_stop: false,
+            had_truncated_tool_call: false,
             stop_tail: String::new(),
             hit_stop_seq: false,
         };
-        let mut loop_guard = Qwen4LoopGuard::new(prepared.reasoning_budget_tokens, !thinking_disabled);
+        // Always reserve answer tokens at the tail of `max_tokens` so `thinking_level=max`
+        // (`reasoning_budget_tokens: None`) and multi-hop TIR turns cleanly close `</think>`
+        // before hitting `finish_reason=length` with zero visible content (preventing empty retries).
+        // Optional `BARBATOS_QWEN4_DEFAULT_THINK_CAP` sets the per-hop cap for unbounded callers
+        // (`reasoning_budget_tokens: None`) while keeping the full turn ceiling (`max_tokens - reserve`)
+        // for multi-hop TIR synthesis so post-TIR hops don't trip a 1-token cumulative-cap spiral.
+        static DEFAULT_THINK_CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let default_think_cap = *DEFAULT_THINK_CAP.get_or_init(|| {
+            std::env::var("BARBATOS_QWEN4_DEFAULT_THINK_CAP")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+        });
+        let hard_think_ceiling = effective_think_ceiling(max_tokens, Some(1), 0);
+        let effective_per_hop_budget = prepared.reasoning_budget_tokens.or_else(|| {
+            (hard_think_ceiling.is_some() && default_think_cap > 0)
+                .then(|| default_think_cap.max(128))
+        });
+        let mut loop_guard = Qwen4LoopGuard::new_with_ceiling(
+            effective_per_hop_budget,
+            hard_think_ceiling,
+            !thinking_disabled,
+        );
         let is_qwen4_stop_tok = |tok: u32| -> bool {
             tok == self.tokenizer.eos_token_id
                 || tok == self.tokenizer.im_end_id
@@ -1448,23 +1638,44 @@ impl Qwen4PeerRuntime {
             ids.extend(self.tokenizer.encode("\n</think>\n\n", true));
             ids
         };
+        let mut no_empty_stop_ids = [0u32; 4];
+        let mut no_empty_stop_n = 0usize;
+        for tid in [
+            Some(self.tokenizer.eos_token_id),
+            Some(self.tokenizer.im_end_id),
+            Some(self.tokenizer.bos_token_id),
+            self.tokenizer.think_start_id,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !no_empty_stop_ids[..no_empty_stop_n].contains(&tid) && no_empty_stop_n < 4 {
+                no_empty_stop_ids[no_empty_stop_n] = tid;
+                no_empty_stop_n += 1;
+            }
+        }
+        let no_empty_stop_sampling =
+            sampling.with_banned_tokens(&no_empty_stop_ids[..no_empty_stop_n]);
         let spec_allowed = std::env::var("BARBATOS_QWEN4_DISABLE_SPEC").is_err();
 
         let telemetry_slot_idx = prepared.parent_slot_idx;
         let telemetry_slot_base_pos = slot.pos;
-        let mut emit_and_parse = |ps: &mut StreamParseState,
+        let emit_and_parse = |ps: &mut StreamParseState,
                                       tok: u32,
                                       tir_fsm: &barbatos_tir::TirSessionFsm,
-                                      on_delta: &mut F|
+                                      delta_buf: &mut DeltaBatchBuf,
+                                      outer_tcs: &mut Vec<(String, serde_json::Value)>|
          -> Option<Vec<barbatos_tir::TirDispatchDecision>> {
             ps.out_ids.push(tok);
             ps.history_ids.push(tok);
             ps.step_toks += 1;
             {
                 use std::sync::atomic::Ordering::Relaxed;
-                self.total_generated_tokens.fetch_add(1, Relaxed);
                 let n = ps.out_ids.len();
+                // Batch-flush shared `total_generated_tokens` every 8 tokens (+ remainder on exit)
+                // to cut 64-thread atomic cache-line contention by 8x.
                 if (n & 7) == 0 {
+                    self.total_generated_tokens.fetch_add(8, Relaxed);
                     if let Some(hint) = self.slot_pos_hints.get(telemetry_slot_idx) {
                         hint.store(telemetry_slot_base_pos.saturating_add(n).min(self.max_ctx), Relaxed);
                     }
@@ -1504,65 +1715,82 @@ impl Qwen4PeerRuntime {
                                         arguments: targs.clone(),
                                         raw_payload: raw_tc.clone(),
                                     };
-                                    let dec = if budget_left == 0 {
-                                        barbatos_tir::TirDispatchDecision::RefusedTier1 {
+                                    let decisions = if budget_left == 0 {
+                                        vec![barbatos_tir::TirDispatchDecision::RefusedTier1 {
                                             tool_name: tname.clone(),
                                             reason: format!(
                                                 "per-round native TIR hop cap reached ({}/{max_tir_hops}); use declared outer tools or finish your current pass so the harness can continue with a fresh TIR budget",
                                                 ps.tir_hops
                                             ),
+                                        }]
+                                    } else {
+                                        let many = tir_fsm.decide_many(&tc);
+                                        if many.len() <= budget_left {
+                                            many
+                                        } else {
+                                            vec![tir_fsm.decide(&tc)]
+                                        }
+                                    };
+                                    let is_passthrough = decisions.len() == 1
+                                        && matches!(
+                                            decisions[0],
+                                            barbatos_tir::TirDispatchDecision::PassThroughToOuter { .. }
+                                        );
+                                    if is_passthrough {
+                                        // If we already queued TIR calls in a batch before hitting an outer call,
+                                        // append an explicit deferral response for the outer slot and flush the
+                                        // TIR batch so we never mix outer + TIR in one step and never silently drop
+                                        // the outer tool call.
+                                        if !ps.pending_tir_batch.is_empty() {
+                                            ps.pending_tir_batch.push(
+                                                barbatos_tir::TirDispatchDecision::RefusedTier1 {
+                                                    tool_name: tname.clone(),
+                                                    reason: "outer tool call deferred: cannot be batched in the same step as internal TIR calls; re-emit in the next step after reviewing these results".to_string(),
+                                                },
+                                            );
+                                            ready_batch = Some(std::mem::take(&mut ps.pending_tir_batch));
+                                            ps.in_tool_batch = false;
+                                            ps.awaiting_batch_cont = false;
+                                            ps.tag_buf.clear();
+                                            break;
                                         }
                                     } else {
-                                        tir_fsm.decide(&tc)
-                                    };
-                                    match dec {
-                                        barbatos_tir::TirDispatchDecision::PassThroughToOuter { .. } => {
-                                            // If we already queued TIR calls in a batch before hitting an outer call,
-                                            // append an explicit deferral response for the outer slot and flush the
-                                            // TIR batch so we never mix outer + TIR in one step and never silently drop
-                                            // the outer tool call.
-                                            if !ps.pending_tir_batch.is_empty() {
-                                                ps.pending_tir_batch.push(
-                                                    barbatos_tir::TirDispatchDecision::RefusedTier1 {
-                                                        tool_name: tname.clone(),
-                                                        reason: "outer tool call deferred: cannot be batched in the same step as internal TIR calls; re-emit in the next step after reviewing these results".to_string(),
-                                                    },
-                                                );
-                                                ready_batch = Some(std::mem::take(&mut ps.pending_tir_batch));
-                                                ps.in_tool_batch = false;
-                                                ps.awaiting_batch_cont = false;
-                                                ps.tag_buf.clear();
-                                                break;
-                                            }
+                                        let expanded_chain = decisions.len() > 1;
+                                        let all_eligible = decisions
+                                            .iter()
+                                            .all(barbatos_tir::is_decision_parallel_eligible);
+                                        ps.pending_tir_batch.extend(decisions);
+                                        let hit_cap = ps.pending_tir_batch.len() >= max_batch_size
+                                            || ps.tir_hops + ps.pending_tir_batch.len() >= max_tir_hops;
+                                        if hit_cap
+                                            || (!ps.in_tool_batch
+                                                && (expanded_chain
+                                                    || !all_eligible
+                                                    || max_batch_size <= 1))
+                                        {
+                                            ready_batch = Some(std::mem::take(&mut ps.pending_tir_batch));
+                                            ps.in_tool_batch = false;
+                                            ps.awaiting_batch_cont = false;
+                                            ps.tag_buf.clear();
+                                            break;
                                         }
-                                        other => {
-                                            let eligible = barbatos_tir::is_decision_parallel_eligible(&other);
-                                            ps.pending_tir_batch.push(other);
-                                            let hit_cap = ps.pending_tir_batch.len() >= max_batch_size
-                                                || ps.tir_hops + ps.pending_tir_batch.len() >= max_tir_hops;
-                                            if hit_cap || (!ps.in_tool_batch && (!eligible || max_batch_size <= 1)) {
-                                                ready_batch = Some(std::mem::take(&mut ps.pending_tir_batch));
-                                                ps.in_tool_batch = false;
-                                                ps.awaiting_batch_cont = false;
-                                                ps.tag_buf.clear();
-                                                break;
-                                            }
-                                            if !ps.in_tool_batch {
-                                                ps.awaiting_batch_cont = true;
-                                            }
-                                            continue;
+                                        if !ps.in_tool_batch {
+                                            ps.awaiting_batch_cont = true;
                                         }
+                                        continue;
                                     }
                                 }
                                 if !is_internal_tir_only
                                     && (is_client_tool || (has_outer_tools && client_tool_names.is_empty()))
                                 {
-                                    on_tool_call(tname, targs);
+                                    outer_tcs.push((tname, targs));
                                     ps.emitted_outer_tool_calls = true;
                                     continue;
                                 }
                             }
-                            on_delta(&format!("<tool_call>{raw_tc}</tool_call>"), false);
+                            let fallback_tc = format!("<tool_call>{raw_tc}</tool_call>");
+                            ps.has_visible_content = true;
+                            delta_buf.push(&fallback_tc, false);
                             continue;
                         }
                         let needle = "</tool_call>";
@@ -1586,7 +1814,10 @@ impl Qwen4PeerRuntime {
                             flushed.push_str(&ps.tool_call_buf);
                             ps.tool_call_buf.clear();
                             ps.in_tool_call = false;
-                            on_delta(&flushed, ps.in_think);
+                            if !ps.in_think && !flushed.trim().is_empty() {
+                                ps.has_visible_content = true;
+                            }
+                            delta_buf.push(&flushed, ps.in_think);
                         }
                         break;
                     }
@@ -1669,6 +1900,40 @@ impl Qwen4PeerRuntime {
                         }
                     }
 
+                    // Fast path (99.5% of prose/code tokens): all tag needles (`</think>`,
+                    // `<think>`, `<tool_call>`, `<tool_batch>`) begin with `'<'`. When `tag_buf`
+                    // contains no `'<'`, no tag can match and no partial prefix can be held back!
+                    if !ps.tag_buf.as_bytes().contains(&b'<') {
+                        if !ps.tag_buf.is_empty() {
+                            let piece = ps.tag_buf.as_str();
+                            if !ps.in_think && !piece.trim().is_empty() {
+                                ps.has_visible_content = true;
+                            }
+                            delta_buf.push(piece, ps.in_think);
+                            if !stop_sequences.is_empty() && !ps.in_think {
+                                ps.stop_tail.push_str(piece);
+                                let keep = max_stop_len.saturating_add(128);
+                                if ps.stop_tail.len() > keep * 2 {
+                                    let mut cut = ps.stop_tail.len() - keep;
+                                    while cut < ps.stop_tail.len()
+                                        && !ps.stop_tail.is_char_boundary(cut)
+                                    {
+                                        cut += 1;
+                                    }
+                                    ps.stop_tail.drain(..cut);
+                                }
+                                if stop_sequences
+                                    .iter()
+                                    .any(|s| !s.is_empty() && ps.stop_tail.contains(s.as_str()))
+                                {
+                                    ps.hit_stop_seq = true;
+                                }
+                            }
+                            ps.tag_buf.clear();
+                        }
+                        break;
+                    }
+
                     let think_needle = if ps.in_think { "</think>" } else { "<think>" };
                     let tc_needle = "<tool_call>";
                     let tb_needle = "<tool_batch>";
@@ -1695,7 +1960,11 @@ impl Qwen4PeerRuntime {
                     match earliest {
                         Some((ic, 1)) => {
                             if ic > 0 {
-                                on_delta(&ps.tag_buf[..ic], ps.in_think);
+                                let before = &ps.tag_buf[..ic];
+                                if !ps.in_think && !before.trim().is_empty() {
+                                    ps.has_visible_content = true;
+                                }
+                                delta_buf.push(before, ps.in_think);
                             }
                             ps.tag_buf.drain(..ic + tc_needle.len());
                             ps.in_tool_call = true;
@@ -1704,7 +1973,11 @@ impl Qwen4PeerRuntime {
                         }
                         Some((ib, 2)) => {
                             if ib > 0 {
-                                on_delta(&ps.tag_buf[..ib], ps.in_think);
+                                let before = &ps.tag_buf[..ib];
+                                if !ps.in_think && !before.trim().is_empty() {
+                                    ps.has_visible_content = true;
+                                }
+                                delta_buf.push(before, ps.in_think);
                             }
                             ps.tag_buf.drain(..ib + tb_needle.len());
                             ps.in_tool_batch = true;
@@ -1713,7 +1986,10 @@ impl Qwen4PeerRuntime {
                         Some((idx, 0)) => {
                             let before = &ps.tag_buf[..idx];
                             if !before.is_empty() {
-                                on_delta(before, ps.in_think);
+                                if !ps.in_think && !before.trim().is_empty() {
+                                    ps.has_visible_content = true;
+                                }
+                                delta_buf.push(before, ps.in_think);
                             }
                             ps.in_think = !ps.in_think;
                             let mut rest_start = idx + think_needle.len();
@@ -1743,7 +2019,10 @@ impl Qwen4PeerRuntime {
                             let emit_len = ps.tag_buf.len() - hold;
                             if emit_len > 0 {
                                 let piece = &ps.tag_buf[..emit_len];
-                                on_delta(piece, ps.in_think);
+                                if !ps.in_think && !piece.trim().is_empty() {
+                                    ps.has_visible_content = true;
+                                }
+                                delta_buf.push(piece, ps.in_think);
                                 if !stop_sequences.is_empty() && !ps.in_think {
                                     ps.stop_tail.push_str(piece);
                                     let keep = max_stop_len.saturating_add(128);
@@ -1778,11 +2057,7 @@ impl Qwen4PeerRuntime {
                     ps.in_tool_batch = false;
                     ps.awaiting_batch_cont = false;
                     ps.tag_buf.clear();
-                    let _pause = DecodePauseGuard::pause(
-                        &self.decoding_turns,
-                        &self.prefilling_turns,
-                        &self.batch_cv,
-                    );
+                    let _pause = DecodePauseGuard::pause(self);
                     let boundary_tok = self.tokenizer.im_end_id;
                     let (marker, tool_out, call_cnt, _) = self.execute_qwen4_tir_step(
                         tir_batch,
@@ -1801,11 +2076,13 @@ impl Qwen4PeerRuntime {
                     )?;
                     ps.tir_hops += call_cnt;
                     on_delta(&marker, true);
+                    let post_tir_think_disabled =
+                        thinking_disabled || loop_guard.is_cumulative_budget_exhausted();
                     let delta_ids = self.encode_tir_continuation_ids(
                         boundary_tok,
                         true,
                         &tool_out,
-                        thinking_disabled,
+                        post_tir_think_disabled,
                     );
                     ps.history_ids.extend_from_slice(&delta_ids);
                     next = self.prefill_tir_delta_and_sample(
@@ -1815,21 +2092,114 @@ impl Qwen4PeerRuntime {
                         sampling,
                         None,
                         overlay_opt,
+                        is_background,
                     )?;
-                    ps.in_think = !thinking_disabled;
+                    ps.in_think = !post_tir_think_disabled;
                     ps.utf8_buf.clear();
                     loop_guard.reset_for_tir_hop();
                     continue;
                 }
-                break;
+                let can_recover_stop =
+                    grammar_state.is_none() && max_tokens.saturating_sub(ps.step_toks) >= 8;
+                match loop_guard.on_stop_token(
+                    ps.in_think,
+                    ps.in_tool_call || ps.in_tool_batch,
+                    ps.tir_hops > 0,
+                    can_recover_stop,
+                ) {
+                    Qwen4StopAction::AllowStop => break,
+                    Qwen4StopAction::ForceCloseThink { reason } => {
+                        tracing::warn!(
+                            reason,
+                            step_toks = ps.step_toks,
+                            tir_hops = ps.tir_hops,
+                            "qwen4 loop guard rescuing premature EOS inside <think>"
+                        );
+                        if !ps.utf8_buf.is_empty() {
+                            ps.tag_buf.push_str(&String::from_utf8_lossy(&ps.utf8_buf));
+                            ps.utf8_buf.clear();
+                        }
+                        if !ps.tag_buf.is_empty() {
+                            on_delta(&ps.tag_buf, true);
+                            ps.tag_buf.clear();
+                        }
+                        let rescue_ids = self.tokenizer.encode("\n</think>\n\n", true);
+                        if rescue_ids.is_empty() {
+                            break;
+                        }
+                        let _pause = DecodePauseGuard::pause(self);
+                        ps.history_ids.extend_from_slice(&rescue_ids);
+                        next = self.prefill_tir_delta_and_sample(
+                            slot,
+                            &rescue_ids,
+                            passes_override,
+                            no_empty_stop_sampling,
+                            None,
+                            overlay_opt,
+                            is_background,
+                        )?;
+                        ps.in_think = false;
+                        continue;
+                    }
+                    Qwen4StopAction::ForceOpenAnswer { reason } => {
+                        tracing::warn!(
+                            reason,
+                            step_toks = ps.step_toks,
+                            tir_hops = ps.tir_hops,
+                            "qwen4 loop guard rescuing empty EOS after </think>"
+                        );
+                        if !ps.utf8_buf.is_empty() {
+                            ps.tag_buf.push_str(&String::from_utf8_lossy(&ps.utf8_buf));
+                            ps.utf8_buf.clear();
+                        }
+                        if !ps.tag_buf.is_empty() {
+                            on_delta(&ps.tag_buf, false);
+                            ps.tag_buf.clear();
+                        }
+                        let rescue_ids = self.tokenizer.encode("\n", true);
+                        if rescue_ids.is_empty() {
+                            break;
+                        }
+                        let _pause = DecodePauseGuard::pause(self);
+                        ps.history_ids.extend_from_slice(&rescue_ids);
+                        next = self.prefill_tir_delta_and_sample(
+                            slot,
+                            &rescue_ids,
+                            passes_override,
+                            no_empty_stop_sampling,
+                            None,
+                            overlay_opt,
+                            is_background,
+                        )?;
+                        continue;
+                    }
+                }
             }
-            slot.record_gen_token(next);
+            if track_penalties {
+                slot.record_gen_token(next);
+            }
             let was_content_tok = !ps.in_think
                 && !ps.in_tool_call
                 && !ps.in_tool_batch
                 && Some(next) != self.tokenizer.think_start_id
                 && Some(next) != self.tokenizer.think_end_id;
-            let pending_tir = emit_and_parse(&mut ps, next, &*tir_fsm, &mut on_delta);
+            let pending_tir = emit_and_parse(
+                &mut ps,
+                next,
+                &*tir_fsm,
+                &mut pending_deltas,
+                &mut pending_outer_tcs,
+            );
+            if !async_overlap || want_logprobs {
+                pending_deltas.flush(&mut on_delta);
+                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+            }
+            if ps.has_visible_content {
+                loop_guard.note_content("x");
+            }
+            if ps.emitted_outer_tool_calls {
+                loop_guard.note_tool_call();
+            }
             if want_logprobs {
                 if let Some(summary) = next_topk.take() {
                     if was_content_tok && !ps.in_think && !ps.in_tool_call && !ps.in_tool_batch {
@@ -1844,6 +2214,8 @@ impl Qwen4PeerRuntime {
                 }
             }
             if ps.step_toks >= max_tokens || is_cancelled() || ps.hit_stop_seq {
+                pending_deltas.flush(&mut on_delta);
+                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
                 break;
             }
 
@@ -1851,11 +2223,9 @@ impl Qwen4PeerRuntime {
             // lanes don't stall on tool I/O), execute eligible read-only calls concurrently, emit Modesty-
             // compatible batch/hop telemetry, and inject the continuation directly onto the hot slot!
             if let Some(tir_batch) = pending_tir {
-                let _pause = DecodePauseGuard::pause(
-                    &self.decoding_turns,
-                    &self.prefilling_turns,
-                    &self.batch_cv,
-                );
+                pending_deltas.flush(&mut on_delta);
+                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+                let _pause = DecodePauseGuard::pause(self);
                 let (marker, tool_out, call_cnt, _) = self.execute_qwen4_tir_step(
                     tir_batch,
                     slot,
@@ -1873,8 +2243,14 @@ impl Qwen4PeerRuntime {
                 )?;
                 ps.tir_hops += call_cnt;
                 on_delta(&marker, true);
-                let delta_ids =
-                    self.encode_tir_continuation_ids(next, false, &tool_out, thinking_disabled);
+                let post_tir_think_disabled =
+                    thinking_disabled || loop_guard.is_cumulative_budget_exhausted();
+                let delta_ids = self.encode_tir_continuation_ids(
+                    next,
+                    false,
+                    &tool_out,
+                    post_tir_think_disabled,
+                );
                 ps.history_ids.extend_from_slice(&delta_ids[1..]);
                 next = self.prefill_tir_delta_and_sample(
                     slot,
@@ -1883,31 +2259,47 @@ impl Qwen4PeerRuntime {
                     sampling,
                     None,
                     overlay_opt,
+                    is_background,
                 )?;
-                ps.in_think = !thinking_disabled;
+                ps.in_think = !post_tir_think_disabled;
                 ps.utf8_buf.clear();
                 loop_guard.reset_for_tir_hop();
                 continue;
             }
 
-            match loop_guard.on_token(next, ps.in_think, true) {
+            match loop_guard.on_token_with_tool_state(
+                next,
+                ps.in_think,
+                ps.in_tool_call || ps.in_tool_batch,
+                true,
+            ) {
                 Qwen4GuardAction::None => {}
                 Qwen4GuardAction::ForceCloseThink { reason, detail } => {
+                    pending_deltas.flush(&mut on_delta);
+                    flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
                     tracing::warn!(reason, detail, step_toks = ps.step_toks, "qwen4 loop guard forcing </think> wrap-up");
-                    let _pause = DecodePauseGuard::pause(
-                        &self.decoding_turns,
-                        &self.prefilling_turns,
-                        &self.batch_cv,
-                    );
+                    if ps.in_tool_call || ps.in_tool_batch {
+                        let mut aborted = String::from("<tool_call>");
+                        aborted.push_str(&ps.tool_call_buf);
+                        aborted.push_str(&ps.tag_buf);
+                        on_delta(&aborted, true);
+                        ps.in_tool_call = false;
+                        ps.in_tool_batch = false;
+                        ps.awaiting_batch_cont = false;
+                        ps.tool_call_buf.clear();
+                        ps.pending_tir_batch.clear();
+                    }
+                    let _pause = DecodePauseGuard::pause(self);
                     let close_ids = build_think_close_ids(next);
                     ps.history_ids.extend_from_slice(&close_ids[1..]);
                     next = self.prefill_tir_delta_and_sample(
                         slot,
                         &close_ids,
                         passes_override,
-                        sampling,
+                        no_empty_stop_sampling,
                         None,
                         overlay_opt,
+                        is_background,
                     )?;
                     ps.in_think = false;
                     ps.tag_buf.clear();
@@ -1915,39 +2307,74 @@ impl Qwen4PeerRuntime {
                     continue;
                 }
                 Qwen4GuardAction::StopLoop { reason, detail } => {
+                    pending_deltas.flush(&mut on_delta);
+                    flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
                     tracing::warn!(reason, detail, step_toks = ps.step_toks, "qwen4 loop guard stopping degenerate repetition");
+                    ps.hit_loop_stop = true;
                     break;
                 }
             }
 
-            // Continuous Batching + Batched DFlash2 (`B=2..=6`, `K=2..=4`) when >= 2 Qwen4 lanes are active!
+            // Advance grammar state for emitted visible tokens (outside `<think>`).
+            if let (Some(ref mut gram), Some(ref vocab)) = (&mut grammar_state, &grammar_vocab) {
+                if !ps.in_think {
+                    gram.advance_token(next, vocab);
+                }
+            }
+            // Batched DFlash2 for eligible multi-lane steps (B*K <= 32 with SPEC16).
             // Single-lane (`C=1`): full DFlash2 Block-8 + Prompt-Lookup for BOTH greedy AND temp>0!
             let remaining = max_tokens.saturating_sub(ps.step_toks);
+            let grammar_active = grammar_state.is_some() && !ps.in_think;
             let use_c_batch = !use_overlay
                 && !want_logprobs
+                && !grammar_active
                 && (self.decoding_turns.load(std::sync::atomic::Ordering::Relaxed) >= 2
-                    || self.active_turns.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+                    || self.prefilling_turns.load(std::sync::atomic::Ordering::Relaxed) > 0);
             let mut allow_mid_tir_rollback = true;
             let lookup_hist = &ps.history_ids[..ps.history_ids.len().saturating_sub(1)];
             let spec_res = if use_c_batch {
                 allow_mid_tir_rollback = false;
-                // Keep multi-lane batched speculation active whenever we are NOT inside or opening
-                // a `<tool_call>` block: any valid `<tool_call><function=...>...</tool_call>` spans
-                // >= 7 tokens while batched verify commits at most 3 tokens (K<=4), so `</tool_call>`
-                // can never commit mid-block before `ps.in_tool_call` drops `max_d` to 0.
-                let max_d = if spec_allowed
-                    && !ps.in_tool_call
-                    && !ps.in_tool_batch
-                    && !ps.awaiting_batch_cont
-                    && ps.pending_tir_batch.is_empty()
-                    && !ps.tag_buf.contains('<')
-                    && remaining >= 2
+                // Keep multi-lane batched speculation active whenever `</tool_call>` cannot trigger
+                // an in-loop TIR interception:
+                // - When TIR is disabled or an outer tool call already streamed, TIR can never fire,
+                //   so full single-lane K=8 (clamped by `adaptive_batch_draft_cap` for B>=2)
+                //   stays enabled even inside large `write_file`/`edit_file` payloads.
+                // - Inside `<tool_call>` while TIR is active, once `<function=NAME>` closes we check
+                //   whether `NAME` is a TIR/intercept candidate; pure outer tools (`write_file`,
+                //   `edit_file`, `web_fetch`, `mcp_plugin`, etc.) keep full DFlash2 speculation
+                //   instead of dropping `max_d` to 0 and poisoning sibling lanes!
+                // - Outside `<tool_call>` while TIR is active, cap `max_d` to 4 (K=5, commits <= 5
+                //   tokens; clamped to 3/K=4 for B>=2) so a minimal `<tool_call><function=x></function></tool_call>`
+                //   (>= 6 tokens) can never open and close inside one non-rollbackable verify block.
+                let tir_could_fire = any_tir_enabled && !ps.emitted_outer_tool_calls;
+                let in_tir_risk_tool = ps.in_tool_call
+                    && tool_call_may_intercept_tir(
+                        &ps.tool_call_buf,
+                        any_tir_enabled,
+                        ps.emitted_outer_tool_calls,
+                        !ps.pending_tir_batch.is_empty(),
+                    );
+                let tag_tir_risk = tir_could_fire && ps.tag_buf.contains('<');
+                let max_d = if !spec_allowed
+                    || remaining < 2
+                    || in_tir_risk_tool
+                    || ps.in_tool_batch
+                    || ps.awaiting_batch_cont
+                    || !ps.pending_tir_batch.is_empty()
+                    || tag_tir_risk
                 {
-                    (remaining - 1).min(crate::qwen4::QWEN4_BATCH_SPEC_MAX_K - 1)
-                } else {
                     0
+                } else if !tir_could_fire || ps.in_tool_call {
+                    // Either TIR cannot fire in this turn, or we are inside a confirmed pure-outer
+                    // `<tool_call>` (closing it flips `emitted_outer_tool_calls = true`).
+                    (remaining - 1).min(crate::QDF2_MAX_DRAFTS)
+                } else {
+                    (remaining - 1).min(4)
                 };
-                Some(self.submit_batch_step(
+                // SGLang-style async overlap: enqueue step N+1 onto the GPU batch driver FIRST,
+                // then deliver step N's SSE deltas / outer tool calls CONCURRENTLY while the GPU
+                // executes step N+1, and finally park on the per-request `ReplySlot`!
+                let handle = self.enqueue_batch_step_async(
                     slot,
                     next,
                     lookup_hist,
@@ -1955,8 +2382,46 @@ impl Qwen4PeerRuntime {
                     sampling,
                     Some(active_passes),
                     is_background,
-                )?)
+                );
+                pending_deltas.flush(&mut on_delta);
+                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+                match handle.wait()? {
+                    Qwen4BatchReply::SingleTok(tok) => {
+                        next = tok;
+                        None
+                    }
+                    Qwen4BatchReply::Spec(sr) => Some(sr),
+                }
+            } else if grammar_active {
+                pending_deltas.flush(&mut on_delta);
+                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+                let gram = grammar_state.as_ref().unwrap();
+                let vocab = grammar_vocab.as_ref().unwrap();
+                let logits = {
+                    let mut exec = self.exec.lock();
+                    let orig_passes = exec.loop_cfg.passes;
+                    if let Some(p) = passes_override {
+                        exec.loop_cfg.passes = p.clamp(1, self.max_passes);
+                    }
+                    let res = exec.forward_tokens_logits(slot, &[next]);
+                    if res.is_ok() {
+                        self.maybe_sample_neural_pulse_single(slot, &exec.stream);
+                    }
+                    exec.loop_cfg.passes = orig_passes;
+                    res?
+                };
+                // Sample on CPU strictly AFTER releasing `self.exec.lock()` so concurrent GPU lanes never stall.
+                next = gram.sample_valid_token(
+                    &logits,
+                    vocab,
+                    sampling,
+                    (slot.pos as u64) ^ ((ps.step_toks as u64) << 16),
+                );
+                next_topk = None;
+                None
             } else {
+                pending_deltas.flush(&mut on_delta);
+                flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
                 let mut exec = self.exec.lock();
                 let orig_passes = exec.loop_cfg.passes;
                 if let Some(p) = passes_override {
@@ -1973,6 +2438,9 @@ impl Qwen4PeerRuntime {
                     let max_d = (remaining - 1)
                         .min(exec.active_max_drafts())
                         .min(crate::QDF2_MAX_DRAFTS);
+                    if allow_mid_tir_rollback {
+                        exec.ensure_spec_ssm_base()?;
+                    }
                     exec.speculative_step_sampled_with_overlay(
                         slot,
                         next,
@@ -2014,11 +2482,7 @@ impl Qwen4PeerRuntime {
                             ps.in_tool_batch = false;
                             ps.awaiting_batch_cont = false;
                             ps.tag_buf.clear();
-                            let _pause = DecodePauseGuard::pause(
-                                &self.decoding_turns,
-                                &self.prefilling_turns,
-                                &self.batch_cv,
-                            );
+                            let _pause = DecodePauseGuard::pause(self);
                             let boundary_tok = self.tokenizer.im_end_id;
                             let keep_len = ti + 1;
                             let rollback = if allow_mid_tir_rollback && keep_len < res.n_committed {
@@ -2044,11 +2508,13 @@ impl Qwen4PeerRuntime {
                                 )?;
                             ps.tir_hops += call_cnt;
                             on_delta(&marker, true);
+                            let post_tir_think_disabled =
+                                thinking_disabled || loop_guard.is_cumulative_budget_exhausted();
                             let delta_ids = self.encode_tir_continuation_ids(
                                 boundary_tok,
                                 true,
                                 &tool_out,
-                                thinking_disabled,
+                                post_tir_think_disabled,
                             );
                             ps.history_ids.extend_from_slice(&delta_ids);
                             next = self.prefill_tir_delta_and_sample(
@@ -2058,25 +2524,125 @@ impl Qwen4PeerRuntime {
                                 sampling,
                                 if rb_consumed { None } else { rollback },
                                 overlay_opt,
+                                is_background,
                             )?;
-                            ps.in_think = !thinking_disabled;
+                            ps.in_think = !post_tir_think_disabled;
                             ps.utf8_buf.clear();
                             loop_guard.reset_for_tir_hop();
                             continue 'gen_loop;
                         }
-                        break 'gen_loop;
+                        let can_recover_stop = allow_mid_tir_rollback
+                            && grammar_state.is_none()
+                            && max_tokens.saturating_sub(ps.step_toks) >= 8;
+                        match loop_guard.on_stop_token(
+                            ps.in_think,
+                            ps.in_tool_call || ps.in_tool_batch,
+                            ps.tir_hops > 0,
+                            can_recover_stop,
+                        ) {
+                            Qwen4StopAction::AllowStop => break 'gen_loop,
+                            Qwen4StopAction::ForceCloseThink { reason } => {
+                                tracing::warn!(
+                                    reason,
+                                    step_toks = ps.step_toks,
+                                    tir_hops = ps.tir_hops,
+                                    "qwen4 loop guard rescuing premature EOS inside <think> (mid-spec)"
+                                );
+                                if !ps.utf8_buf.is_empty() {
+                                    ps.tag_buf.push_str(&String::from_utf8_lossy(&ps.utf8_buf));
+                                    ps.utf8_buf.clear();
+                                }
+                                if !ps.tag_buf.is_empty() {
+                                    on_delta(&ps.tag_buf, true);
+                                    ps.tag_buf.clear();
+                                }
+                                let rescue_ids = self.tokenizer.encode("\n</think>\n\n", true);
+                                if rescue_ids.is_empty() {
+                                    break 'gen_loop;
+                                }
+                                let _pause = DecodePauseGuard::pause(self);
+                                let keep_len = ti + 1;
+                                let rollback = if keep_len < res.n_committed {
+                                    Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
+                                } else {
+                                    None
+                                };
+                                ps.history_ids.extend_from_slice(&rescue_ids);
+                                next = self.prefill_tir_delta_and_sample(
+                                    slot,
+                                    &rescue_ids,
+                                    passes_override,
+                                    no_empty_stop_sampling,
+                                    rollback,
+                                    overlay_opt,
+                                    is_background,
+                                )?;
+                                ps.in_think = false;
+                                continue 'gen_loop;
+                            }
+                            Qwen4StopAction::ForceOpenAnswer { reason } => {
+                                tracing::warn!(
+                                    reason,
+                                    step_toks = ps.step_toks,
+                                    tir_hops = ps.tir_hops,
+                                    "qwen4 loop guard rescuing empty EOS after </think> (mid-spec)"
+                                );
+                                if !ps.utf8_buf.is_empty() {
+                                    ps.tag_buf.push_str(&String::from_utf8_lossy(&ps.utf8_buf));
+                                    ps.utf8_buf.clear();
+                                }
+                                if !ps.tag_buf.is_empty() {
+                                    on_delta(&ps.tag_buf, false);
+                                    ps.tag_buf.clear();
+                                }
+                                let rescue_ids = self.tokenizer.encode("\n", true);
+                                if rescue_ids.is_empty() {
+                                    break 'gen_loop;
+                                }
+                                let _pause = DecodePauseGuard::pause(self);
+                                let keep_len = ti + 1;
+                                let rollback = if keep_len < res.n_committed {
+                                    Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
+                                } else {
+                                    None
+                                };
+                                ps.history_ids.extend_from_slice(&rescue_ids);
+                                next = self.prefill_tir_delta_and_sample(
+                                    slot,
+                                    &rescue_ids,
+                                    passes_override,
+                                    no_empty_stop_sampling,
+                                    rollback,
+                                    overlay_opt,
+                                    is_background,
+                                )?;
+                                continue 'gen_loop;
+                            }
+                        }
                     }
-                    slot.record_gen_token(tok);
-                    let mid_tir = emit_and_parse(&mut ps, tok, &*tir_fsm, &mut on_delta);
+                    if track_penalties {
+                        slot.record_gen_token(tok);
+                    }
+                    let mid_tir = emit_and_parse(
+                        &mut ps,
+                        tok,
+                        &*tir_fsm,
+                        &mut pending_deltas,
+                        &mut pending_outer_tcs,
+                    );
+                    pending_deltas.flush(&mut on_delta);
+                    flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+                    if ps.has_visible_content {
+                        loop_guard.note_content("x");
+                    }
+                    if ps.emitted_outer_tool_calls {
+                        loop_guard.note_tool_call();
+                    }
                     if ps.step_toks >= max_tokens || is_cancelled() || ps.hit_stop_seq {
                         break 'gen_loop;
                     }
                     if let Some(tir_batch) = mid_tir {
-                        let _pause = DecodePauseGuard::pause(
-                            &self.decoding_turns,
-                            &self.prefilling_turns,
-                            &self.batch_cv,
-                        );
+                        let _pause = DecodePauseGuard::pause(self);
                         let keep_len = ti + 1;
                         let rollback = if allow_mid_tir_rollback && keep_len < res.n_committed {
                             Some((res.pos0, res.prev_ple_ctx, &res.verified_block[..keep_len]))
@@ -2101,11 +2667,13 @@ impl Qwen4PeerRuntime {
                             )?;
                         ps.tir_hops += call_cnt;
                         on_delta(&marker, true);
+                        let post_tir_think_disabled =
+                            thinking_disabled || loop_guard.is_cumulative_budget_exhausted();
                         let delta_ids = self.encode_tir_continuation_ids(
                             tok,
                             false,
                             &tool_out,
-                            thinking_disabled,
+                            post_tir_think_disabled,
                         );
                         ps.history_ids.extend_from_slice(&delta_ids[1..]);
                         next = self.prefill_tir_delta_and_sample(
@@ -2115,21 +2683,34 @@ impl Qwen4PeerRuntime {
                             sampling,
                             if rb_consumed { None } else { rollback },
                             overlay_opt,
+                            is_background,
                         )?;
-                        ps.in_think = !thinking_disabled;
+                        ps.in_think = !post_tir_think_disabled;
                         ps.utf8_buf.clear();
-                        loop_guard.reset_window();
+                        loop_guard.reset_for_tir_hop();
                         continue 'gen_loop;
                     }
-                    match loop_guard.on_token(tok, ps.in_think, allow_mid_tir_rollback) {
+                    match loop_guard.on_token_with_tool_state(
+                        tok,
+                        ps.in_think,
+                        ps.in_tool_call || ps.in_tool_batch,
+                        allow_mid_tir_rollback,
+                    ) {
                         Qwen4GuardAction::None => {}
                         Qwen4GuardAction::ForceCloseThink { reason, detail } => {
                             tracing::warn!(reason, detail, step_toks = ps.step_toks, "qwen4 loop guard forcing </think> wrap-up (mid-spec)");
-                            let _pause = DecodePauseGuard::pause(
-                                &self.decoding_turns,
-                                &self.prefilling_turns,
-                                &self.batch_cv,
-                            );
+                            if ps.in_tool_call || ps.in_tool_batch {
+                                let mut aborted = String::from("<tool_call>");
+                                aborted.push_str(&ps.tool_call_buf);
+                                aborted.push_str(&ps.tag_buf);
+                                on_delta(&aborted, true);
+                                ps.in_tool_call = false;
+                                ps.in_tool_batch = false;
+                                ps.awaiting_batch_cont = false;
+                                ps.tool_call_buf.clear();
+                                ps.pending_tir_batch.clear();
+                            }
+                            let _pause = DecodePauseGuard::pause(self);
                             let close_ids = build_think_close_ids(tok);
                             ps.history_ids.extend_from_slice(&close_ids[1..]);
                             let keep_len = ti + 1;
@@ -2142,9 +2723,10 @@ impl Qwen4PeerRuntime {
                                 slot,
                                 &close_ids,
                                 passes_override,
-                                sampling,
+                                no_empty_stop_sampling,
                                 rollback,
                                 overlay_opt,
+                                is_background,
                             )?;
                             ps.in_think = false;
                             ps.tag_buf.clear();
@@ -2153,6 +2735,7 @@ impl Qwen4PeerRuntime {
                         }
                         Qwen4GuardAction::StopLoop { reason, detail } => {
                             tracing::warn!(reason, detail, step_toks = ps.step_toks, "qwen4 loop guard stopping degenerate repetition (mid-spec)");
+                            ps.hit_loop_stop = true;
                             break 'gen_loop;
                         }
                     }
@@ -2160,29 +2743,74 @@ impl Qwen4PeerRuntime {
                 next = res.tokens[m - 1];
             }
         }
-        drop(emit_and_parse);
+        pending_deltas.flush(&mut on_delta);
+        flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
+        {
+            let rem = (ps.out_ids.len() & 7) as u64;
+            if rem > 0 {
+                self.total_generated_tokens
+                    .fetch_add(rem, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         if !ps.utf8_buf.is_empty() {
             ps.tag_buf.push_str(&String::from_utf8_lossy(&ps.utf8_buf));
             ps.utf8_buf.clear();
         }
         if !is_cancelled() {
             if ps.in_tool_call {
-                // Unclosed `<tool_call>` hit max_tokens/EOS: route truncated markup to reasoning
-                // instead of leaking broken `<tool_call><function=...` XML into user-visible `content`.
-                let mut unclosed = String::from("<tool_call>");
-                unclosed.push_str(&ps.tool_call_buf);
-                unclosed.push_str(&ps.tag_buf);
-                on_delta(&unclosed, true);
+                let mut raw_body = std::mem::take(&mut ps.tool_call_buf);
+                raw_body.push_str(&ps.tag_buf);
+                ps.tag_buf.clear();
+                // If EOS arrived right after `</function>` (only missing the closing `</tool_call>`),
+                // recover the complete outer tool call instead of discarding it.
+                let looks_closed =
+                    raw_body.contains("</function>") || raw_body.trim_end().ends_with('}');
+                if !ps.hit_loop_stop && looks_closed {
+                    if let Some((tname, targs)) = parse_qwen4_tool_call(&raw_body) {
+                        let is_client_tool = client_tool_names.contains(&tname);
+                        let is_internal_tir_only = !is_client_tool
+                            && (barbatos_tir::TIER0_TOOL_NAMES.contains(&tname.as_str())
+                                || barbatos_tir::TIER1_KERNEL_NAMES.contains(&tname.as_str()));
+                        if !is_internal_tir_only
+                            && (is_client_tool || (has_outer_tools && client_tool_names.is_empty()))
+                        {
+                            on_tool_call(tname, targs);
+                            ps.emitted_outer_tool_calls = true;
+                            ps.in_tool_call = false;
+                        }
+                    }
+                }
+                if ps.in_tool_call {
+                    // Unclosed `<tool_call>` hit max_tokens/EOS/StopLoop: route truncated markup to
+                    // reasoning instead of leaking broken `<tool_call><function=...` XML into content,
+                    // and flag truncation so the server reports `finish_reason="length"`.
+                    ps.had_truncated_tool_call = true;
+                    let mut unclosed = String::from("<tool_call>");
+                    unclosed.push_str(&raw_body);
+                    on_delta(&unclosed, true);
+                }
             } else if !ps.tag_buf.is_empty() {
                 on_delta(&ps.tag_buf, ps.in_think);
             }
         }
         let elapsed = t_dec.elapsed().as_secs_f64().max(1e-6);
         let final_tps = ps.out_ids.len() as f64 / elapsed;
-        slot.last_used_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(slot.last_used_unix);
+        let stateless_vision =
+            prepared.vision.is_some() && slot.session_id.is_none() && slot.vmm_paged;
+        if stateless_vision {
+            // One-shot vision turns embed unique image patch KV that will never get a prefix hit.
+            // Release VMM pages non-blockingly if the executor is free; otherwise mark `last_used_unix = 0`
+            // so the next stateless TTL sweep reclaims the slot immediately without stalling this reply.
+            if let Some(exec) = self.exec.try_lock() {
+                let _ = slot.reset(&exec.stream);
+            }
+            slot.last_used_unix = 0;
+        } else {
+            slot.last_used_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(slot.last_used_unix);
+        }
         {
             use std::sync::atomic::Ordering::Relaxed;
             self.total_completed_turns.fetch_add(1, Relaxed);
@@ -2203,6 +2831,7 @@ impl Qwen4PeerRuntime {
             ps.tir_hops,
             loop_mode,
             ps.emitted_outer_tool_calls,
+            ps.hit_loop_stop || ps.had_truncated_tool_call,
         ))
     }
 
@@ -2227,6 +2856,31 @@ impl Qwen4PeerRuntime {
             slot.reset(&exec.stream)?;
         }
         exec.forward_tokens_topk(&mut slot, tokens, k, capture_hidden)
+    }
+
+    /// Diagnostic probe for decision-head experiments: run one forward pass over
+    /// `tokens` on a fresh temporary slot (warm chat lanes are never touched, no
+    /// KV is kept) and return the top-k next-token distribution plus the final
+    /// pre-lm_head hidden state at the last token. Exposed by `POST /v1/hidden`.
+    pub fn probe_hidden_tokens(&self, tokens: &[u32], k: usize) -> Result<TopKLogitSummary> {
+        if tokens.is_empty() {
+            bail!("probe_hidden_tokens: empty token list");
+        }
+        let k = k.clamp(1, 64);
+        let mut exec = self.exec.lock();
+        let alloc_passes = self
+            .default_passes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .clamp(1, self.max_passes.max(1));
+        let max_ctx = (tokens.len() + 64).max(512);
+        let mut slot = Qwen4SlotStateGpu::alloc_for_passes_kv(
+            &exec.weights,
+            max_ctx,
+            alloc_passes,
+            &exec.stream,
+            exec.kv_quant,
+        )?;
+        exec.forward_tokens_topk(&mut slot, tokens, k, true)
     }
 
     /// Service a deadlock-free depth-1 `motor_consult` or `motor_delegate` call from Motor A!
@@ -2318,6 +2972,25 @@ impl Qwen4PeerRuntime {
     }
 }
 
+/// Compute the hard `<think>` token ceiling for a turn: reserves answer tokens from `max_tokens`,
+/// and when the caller left `reasoning_budget_tokens` unset (`None`), applies optional server-side
+/// `default_think_cap` (`BARBATOS_QWEN4_DEFAULT_THINK_CAP`) so runaway unbounded thinking wraps up
+/// cleanly instead of burning 14K+ tokens.
+#[inline]
+pub(super) fn effective_think_ceiling(
+    max_tokens: usize,
+    explicit_budget: Option<usize>,
+    default_think_cap: usize,
+) -> Option<usize> {
+    let answer_reserve = (max_tokens / 4).min(2048);
+    let base = (max_tokens > 256).then(|| max_tokens.saturating_sub(answer_reserve).max(128));
+    if explicit_budget.is_none() && default_think_cap > 0 {
+        base.map(|c| c.min(default_think_cap.max(128)))
+    } else {
+        base
+    }
+}
+
 #[cfg(test)]
 mod logprob_tests {
     use super::*;
@@ -2365,6 +3038,21 @@ mod logprob_tests {
         assert!(lp.logprob <= (0.05f64 + 1e-6).ln());
         assert!(lp.top_logprobs.is_empty());
     }
+
+    #[test]
+    fn effective_think_ceiling_caps_unbounded_only_when_configured() {
+        use super::effective_think_ceiling;
+
+        // Default (cap=0) matches legacy `max_tokens - min(max_tokens/4, 2048)`.
+        assert_eq!(effective_think_ceiling(16384, None, 0), Some(14336));
+        assert_eq!(effective_think_ceiling(256, None, 6144), None);
+
+        // Configured default cap applies to unbounded callers (`None`), never overrides explicit budget.
+        assert_eq!(effective_think_ceiling(16384, None, 6144), Some(6144));
+        assert_eq!(effective_think_ceiling(4096, None, 6144), Some(3072));
+        assert_eq!(effective_think_ceiling(16384, Some(12288), 6144), Some(14336));
+        assert_eq!(effective_think_ceiling(16384, None, 32), Some(128));
+    }
 }
 
 #[cfg(test)]
@@ -2399,5 +3087,338 @@ mod qwen4_tir_dedup_tests {
         let empty = HashSet::new();
         assert!(!is_redundant_tir_tool_schema("fs_inspect", true, &empty, true));
         assert!(!is_redundant_tir_tool_schema("kb_recall", true, &empty, true));
+    }
+
+    #[test]
+    fn tool_call_may_intercept_tir_preserves_dflash2_for_outer_tools() {
+        use super::tool_call_may_intercept_tir;
+
+        // TIR disabled or outer tool already emitted -> never blocks speculation.
+        assert!(!tool_call_may_intercept_tir("", false, false, false));
+        assert!(!tool_call_may_intercept_tir("<function=read_file>", true, true, false));
+
+        // Before `<function=...>` header closes, stay conservative.
+        assert!(tool_call_may_intercept_tir("\n<function=write_fi", true, false, false));
+
+        // Confirmed pure outer tools stay in full DFlash2 speculation!
+        assert!(!tool_call_may_intercept_tir(
+            "\n<function=write_file>\n<parameter=path>",
+            true,
+            false,
+            false
+        ));
+        assert!(!tool_call_may_intercept_tir(
+            "\n<function=edit_file>\n<parameter=path>",
+            true,
+            false,
+            false
+        ));
+        assert!(!tool_call_may_intercept_tir(
+            "\n<function=web_fetch>\n<parameter=url>",
+            true,
+            false,
+            false
+        ));
+        assert!(!tool_call_may_intercept_tir(
+            "\n<function=mcp_plugin>\n<parameter=plugin>",
+            true,
+            false,
+            false
+        ));
+
+        // TIR Tier-0, Tier-1, and transparent-intercept candidates still guard rollback safety.
+        assert!(tool_call_may_intercept_tir(
+            "\n<function=python_calc>\n",
+            true,
+            false,
+            false
+        ));
+        assert!(tool_call_may_intercept_tir(
+            "\n<function=sys_probe>\n",
+            true,
+            false,
+            false
+        ));
+        assert!(tool_call_may_intercept_tir(
+            "\n<function=read_file>\n",
+            true,
+            false,
+            false
+        ));
+        assert!(tool_call_may_intercept_tir(
+            "\n<function=terminal>\n",
+            true,
+            false,
+            false
+        ));
+
+        // Pending TIR batch always stays conservative because closing an outer call flushes it.
+        assert!(tool_call_may_intercept_tir(
+            "\n<function=write_file>\n",
+            true,
+            false,
+            true
+        ));
+    }
+}
+
+#[cfg(test)]
+mod piggyback_tile_tests {
+    use super::*;
+
+    #[test]
+    fn piggyback_env_parsers_handle_defaults_clamps_and_false_values() {
+        assert_eq!(parse_df2_prefill_tail(None), 2048);
+        assert_eq!(parse_df2_prefill_tail(Some("512")), 512);
+        assert_eq!(parse_df2_prefill_tail(Some(" 1024 ")), 1024);
+        assert_eq!(parse_df2_prefill_tail(Some("16")), 64);
+        assert_eq!(parse_df2_prefill_tail(Some("4096")), 2048);
+        assert_eq!(parse_df2_prefill_tail(Some("bogus")), 2048);
+
+        assert!(!parse_piggyback_disabled(None));
+        assert!(!parse_piggyback_disabled(Some("")));
+        assert!(!parse_piggyback_disabled(Some("   ")));
+        assert!(!parse_piggyback_disabled(Some("0")));
+        assert!(!parse_piggyback_disabled(Some(" 0 ")));
+        assert!(!parse_piggyback_disabled(Some("false")));
+        assert!(!parse_piggyback_disabled(Some("FALSE")));
+        assert!(parse_piggyback_disabled(Some("1")));
+        assert!(parse_piggyback_disabled(Some("true")));
+
+        assert_eq!(parse_piggyback_chunk(None, 512), 512);
+        assert_eq!(parse_piggyback_chunk(Some("256"), 512), 256);
+        assert_eq!(parse_piggyback_chunk(Some("4"), 512), 16);
+        assert_eq!(parse_piggyback_chunk(Some("4096"), 512), 1024);
+        assert_eq!(parse_piggyback_chunk(Some("bad"), 256), 256);
+    }
+
+    #[test]
+    fn aligned_piggyback_take_fits_tile_buckets_without_tail_wave() {
+        // Target 256 with dec_now in 1..=24 keeps M = take + dec_now == 256 when remaining > 256.
+        for dec in 1..=24usize {
+            let take = aligned_piggyback_take(1000, 256, 1000, dec);
+            assert_eq!(take + dec, 256, "dec={dec}");
+        }
+        // Target 512 and 128 buckets align identically.
+        assert_eq!(aligned_piggyback_take(2000, 512, 1000, 12), 500);
+        assert_eq!(aligned_piggyback_take(2000, 128, 1000, 24), 104);
+        // dec_now > QWEN4_MAX_BATCH_DECODE clamps to mixed piggyback's 24-lane decode cap.
+        assert_eq!(aligned_piggyback_take(2000, 256, 1000, 48), 232);
+        // Floor of 64 (or cap when target_chunk < 64) prevents tiny chunks.
+        assert_eq!(aligned_piggyback_take(2000, 72, 1000, 24), 64);
+        assert_eq!(aligned_piggyback_take(2000, 32, 1000, 8), 32);
+        // When remaining <= cap, take all remaining in one pass instead of splitting.
+        assert_eq!(aligned_piggyback_take(256, 256, 1000, 8), 256);
+        assert_eq!(aligned_piggyback_take(200, 256, 1000, 8), 200);
+        assert_eq!(aligned_piggyback_take(0, 256, 1000, 8), 0);
+        // Respects max_piggy_rows ceiling.
+        assert_eq!(aligned_piggyback_take(1000, 512, 300, 8), 300);
+    }
+
+    #[test]
+    fn clip_take_before_df2_tail_keeps_pre_tail_tokens_on_piggyback_path() {
+        // Crossing df2_start while piggybacking clips take to df2_start - off.
+        assert_eq!(clip_take_before_df2_tail(508, 508, 952, true, true), 444);
+        // Already ending at or before df2_start: unchanged.
+        assert_eq!(clip_take_before_df2_tail(0, 508, 952, true, true), 508);
+        assert_eq!(clip_take_before_df2_tail(508, 444, 952, true, true), 444);
+        // Already at or past df2_start: unchanged.
+        assert_eq!(clip_take_before_df2_tail(952, 256, 952, true, true), 256);
+        assert_eq!(clip_take_before_df2_tail(1000, 256, 952, true, true), 256);
+        // Not needing DF2 tail (e.g. dec_now >= df2_max_batch) or cannot piggyback: unchanged.
+        assert_eq!(clip_take_before_df2_tail(508, 508, 952, true, false), 508);
+        assert_eq!(clip_take_before_df2_tail(508, 508, 952, false, true), 508);
+    }
+}
+
+/// Default DFlash2 prefill tail length (fills the full 2,048-token sliding window from token 1).
+pub(super) const QWEN4_DF2_PREFILL_TAIL_DEFAULT: usize = 2048;
+
+#[inline]
+pub(super) fn parse_df2_prefill_tail(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(64, 2048))
+        .unwrap_or(QWEN4_DF2_PREFILL_TAIL_DEFAULT)
+}
+
+pub(super) fn qwen4_df2_prefill_tail() -> usize {
+    static DF2_PREFILL_TAIL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *DF2_PREFILL_TAIL.get_or_init(|| {
+        parse_df2_prefill_tail(
+            std::env::var("BARBATOS_QWEN4_DF2_PREFILL_TAIL")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+#[inline]
+pub(super) fn parse_piggyback_disabled(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(false)
+}
+
+pub(super) fn qwen4_piggyback_disabled() -> bool {
+    static PIGGYBACK_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PIGGYBACK_DISABLED.get_or_init(|| {
+        parse_piggyback_disabled(
+            std::env::var("BARBATOS_QWEN4_DISABLE_PIGGYBACK")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+#[inline]
+pub(super) fn parse_piggyback_chunk(raw: Option<&str>, default: usize) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(16, 1024))
+        .unwrap_or(default)
+}
+
+pub(super) fn qwen4_piggyback_chunks() -> (usize, usize) {
+    static PIGGYBACK_CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let interactive = *PIGGYBACK_CHUNK.get_or_init(|| {
+        parse_piggyback_chunk(
+            std::env::var("BARBATOS_QWEN4_PIGGYBACK_CHUNK")
+                .ok()
+                .as_deref(),
+            512,
+        )
+    });
+    static BG_PIGGYBACK_CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let bg = *BG_PIGGYBACK_CHUNK.get_or_init(|| {
+        parse_piggyback_chunk(
+            std::env::var("BARBATOS_QWEN4_BG_PIGGYBACK_CHUNK")
+                .ok()
+                .as_deref(),
+            256,
+        )
+    });
+    (interactive, bg)
+}
+
+/// Compute a tile-aligned piggyback prefill chunk size so `take + eff_dec` fits inside the
+/// target GEMM M-tile bucket (`128`, `256`, or `512`) and avoids a +50% CTA tail wave.
+///
+/// When `remaining` already fits within a single chunk (`<= target_chunk.min(max_piggy_rows)`),
+/// returns `remaining` directly so we never split into a tiny extra pass.
+#[inline]
+pub(super) fn aligned_piggyback_take(
+    remaining: usize,
+    target_chunk: usize,
+    max_piggy_rows: usize,
+    dec_now: usize,
+) -> usize {
+    if remaining == 0 {
+        return 0;
+    }
+    let cap = target_chunk.min(max_piggy_rows).max(1);
+    if remaining <= cap {
+        return remaining;
+    }
+    let eff_dec = dec_now.min(crate::qwen4::QWEN4_MAX_BATCH_DECODE);
+    let min_chunk = 64.min(cap);
+    let aligned = target_chunk
+        .saturating_sub(eff_dec)
+        .min(max_piggy_rows)
+        .max(min_chunk);
+    remaining.min(aligned)
+}
+
+/// Clip a piggybackable chunk that would cross `df2_start` back to `df2_start - off` so
+/// pre-tail tokens stay on the shared piggyback path instead of pushing up to ~1,023 tokens
+/// onto exclusive `exec.lock()`.
+#[inline]
+pub(super) fn clip_take_before_df2_tail(
+    off: usize,
+    take: usize,
+    df2_start: usize,
+    can_piggyback: bool,
+    want_df2_tail: bool,
+) -> usize {
+    if can_piggyback && want_df2_tail && off < df2_start && off.saturating_add(take) > df2_start {
+        df2_start - off
+    } else {
+        take
+    }
+}
+
+/// Returns `true` only when an in-progress `<tool_call>` block could trigger in-loop TIR
+/// interception (or flush a pending TIR batch) when `</tool_call>` closes.
+/// Pure outer tools (`write_file`, `edit_file`, `web_fetch`, `mcp_plugin`, `loop_track`, etc.)
+/// never trigger TIR interception and therefore keep full batched DFlash2 speculation active
+/// instead of dropping `max_d` to 0 and poisoning sibling concurrent lanes.
+pub(crate) fn tool_call_may_intercept_tir(
+    tool_call_buf: &str,
+    any_tir_enabled: bool,
+    emitted_outer_tool_calls: bool,
+    has_pending_tir_batch: bool,
+) -> bool {
+    if !any_tir_enabled || emitted_outer_tool_calls {
+        return false;
+    }
+    if has_pending_tir_batch {
+        return true;
+    }
+    let Some(fn_start) = tool_call_buf.find("<function=") else {
+        return true;
+    };
+    let after = &tool_call_buf[fn_start + "<function=".len()..];
+    let Some(fn_end) = after.find('>') else {
+        return true;
+    };
+    let name = after[..fn_end].trim();
+    if name.is_empty() {
+        return true;
+    }
+    barbatos_tir::TIER0_TOOL_NAMES.contains(&name)
+        || barbatos_tir::TIER1_KERNEL_NAMES.contains(&name)
+        || barbatos_tir::INTERCEPT_CANDIDATE_TOOLS.contains(&name)
+}
+
+#[cfg(test)]
+mod async_overlap_tests {
+    use super::*;
+
+    #[test]
+    fn delta_batch_buf_coalesces_adjacent_same_mode_and_preserves_order() {
+        let mut buf = DeltaBatchBuf::with_capacity(64);
+        buf.push("Hel", true);
+        buf.push("lo", true);
+        buf.push(" ", true);
+        buf.push("world", false);
+        buf.push("!", false);
+        buf.push("", false);
+        buf.push("again", true);
+
+        let mut seen: Vec<(String, bool)> = Vec::new();
+        buf.flush(&mut |s, r| seen.push((s.to_string(), r)));
+        assert_eq!(
+            seen,
+            vec![
+                ("Hello ".to_string(), true),
+                ("world!".to_string(), false),
+                ("again".to_string(), true),
+            ]
+        );
+        // Second flush is a no-op and buffers are reused cleanly.
+        seen.clear();
+        buf.flush(&mut |s, r| seen.push((s.to_string(), r)));
+        assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn no_lt_fast_path_condition_is_exact_for_all_tag_prefixes() {
+        let needles = ["</think>", "<think>", "<tool_call>", "<tool_batch>"];
+        for needle in needles {
+            for k in 1..=needle.len() {
+                assert!(
+                    needle[..k].as_bytes().contains(&b'<'),
+                    "every non-empty prefix of {needle} must contain '<'"
+                );
+            }
+        }
     }
 }

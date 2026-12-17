@@ -43,12 +43,16 @@ struct MetalArg {
     enum class Kind : uint8_t {
         Buffer,
         Bytes,
+        PtrArray,
     };
     Kind kind = Kind::Buffer;
     uint32_t index = 0;
     id<MTLBuffer> buf = nil;
     NSUInteger offset = 0;
     std::vector<uint8_t> bytes;
+    const uint64_t* ptr_src = nullptr;
+    int32_t ptr_count = 0;
+    bool ptr_rw = false;
 
     static MetalArg buffer(uint32_t idx, const BufferSlice& slice) {
         MetalArg a;
@@ -66,6 +70,16 @@ struct MetalArg {
         a.index = idx;
         a.bytes.resize(sizeof(T));
         std::memcpy(a.bytes.data(), &val, sizeof(T));
+        return a;
+    }
+
+    static MetalArg ptr_array(uint32_t idx, const uint64_t* src, int32_t count, bool rw) {
+        MetalArg a;
+        a.kind = Kind::PtrArray;
+        a.index = idx;
+        a.ptr_src = src;
+        a.ptr_count = count;
+        a.ptr_rw = rw;
         return a;
     }
 };
@@ -140,6 +154,7 @@ int32_t dispatch_kernel_indirect(
 int32_t stream_blit_copy(void* stream, const BufferSlice& dst, const BufferSlice& src, size_t bytes);
 int32_t stream_blit_fill(void* stream, const BufferSlice& dst, uint8_t value, size_t bytes);
 int32_t stream_sync_internal(void* stream);
+int32_t stream_sync_if_h2d_pending(void* stream, const void* ptr);
 
 #endif // __OBJC__
 

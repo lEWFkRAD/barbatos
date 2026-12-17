@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
+use barbatos_core::qwen4::ResponseFormatSpec;
 use barbatos_core::{
     BarbatosEngine, ChatTurnRequest, EngineEvent, LoopScheduleMode, Qwen4PeerRuntime,
     Qwen4SamplingParams, Qwen4TirOptions, TurnPriority,
@@ -370,6 +371,10 @@ fn build_router_with_backend(backend: ServerBackend) -> Router {
         .route("/v1/kv/telemetry", get(kv_telemetry))
         .route("/v1/kv/slots", get(kv_slots))
         .route("/v1/kv/dump", get(kv_dump))
+        .route(
+            "/v1/hidden",
+            post(hidden_probe).layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES)),
+        )
         .route("/v1/rsi/overlays", get(list_overlays))
         .route("/v1/rsi/overlays/load", post(load_overlay))
         .route("/v1/rsi/overlays/rollback", post(rollback_overlay))
@@ -677,6 +682,7 @@ fn require_engine(
 fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
     let (caps, reps) = p.graph_stats();
     let df2 = p.dflash2_stats();
+    let df2_by_batch = p.dflash2_batch_stats().unwrap_or_default().to_json_value();
     let (df_steps, df_acc, df_caps, df_reps) = df2.unwrap_or((0, 0, 0, 0));
     let df_al = if df_steps > 0 {
         ((df_acc as f64 / df_steps as f64) * 100.0).round() / 100.0
@@ -685,6 +691,7 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
     };
     let (cb_steps, cb_toks) = p.continuous_batch_stats();
     let (pb_steps, pb_prefill_toks) = p.piggyback_stats();
+    let (pool_entries, pool_hits, pool_saved_tokens) = p.prefix_pool_stats();
     let (
         tok_read,
         tok_prefill_eval,
@@ -696,7 +703,7 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
         uptime_secs,
     ) = p.live_token_telemetry();
     let slots_summary = p.aggregate_slots_summary();
-    json!({
+    let mut out = json!({
         "enabled": true,
         "peer_model": p.model_name,
         "peer_sha256": p.pack_sha256,
@@ -733,8 +740,19 @@ fn qwen4_runtime_status_json(p: &Qwen4PeerRuntime) -> Value {
         "qwen4_dflash2_mean_accept_len": df_al,
         "qwen4_dflash2_graph_captures": df_caps,
         "qwen4_dflash2_graph_replays": df_reps,
+        "qwen4_dflash2_by_batch": df2_by_batch,
         "platos_key_loaded": p.platos_key_loaded(),
-    })
+        "qwen4_spec_flags": p.spec_flags_snapshot(),
+    });
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("qwen4_prefix_pool_entries".to_string(), json!(pool_entries));
+        obj.insert("qwen4_prefix_pool_hits".to_string(), json!(pool_hits));
+        obj.insert(
+            "qwen4_prefix_pool_saved_tokens".to_string(),
+            json!(pool_saved_tokens),
+        );
+    }
+    out
 }
 
 fn exposed_model_count(engine: &BarbatosEngine) -> usize {
@@ -788,7 +806,11 @@ async fn status(
                     "models": st.backend.exposed_model_count(),
                 }));
             };
-            let q_json = qwen4_runtime_status_json(&q.qwen4);
+            let mut q_json = qwen4_runtime_status_json(&q.qwen4);
+            // Only on the existing authorized standalone status branch, never on dashboards.
+            if let Some(rows) = q.qwen4.idle_graph_probe() {
+                q_json["qwen4_graph_probe"] = rows;
+            }
             let (cb_steps, cb_toks) = q.qwen4.continuous_batch_stats();
             let (df_steps, df_acc, _, _) = q.qwen4.dflash2_stats().unwrap_or((0, 0, 0, 0));
             return Json(json!({
@@ -1186,6 +1208,285 @@ async fn kv_dump(
         HeaderValue::from_static("application/octet-stream"),
     );
     Ok(resp)
+}
+
+// ---- JEPA-style decision probe: linear head on the last-token hidden state ----
+
+#[derive(Debug, Deserialize)]
+struct ProbeWeights {
+    dim: usize,
+    w: Vec<f32>,
+    b: f32,
+    mu: Vec<f32>,
+    sd: Vec<f32>,
+}
+
+fn load_probe_weights() -> Option<&'static ProbeWeights> {
+    static W: std::sync::OnceLock<Option<ProbeWeights>> = std::sync::OnceLock::new();
+    W.get_or_init(|| {
+        let path = std::env::var("BARBATOS_DECISION_PROBE_FILE").unwrap_or_else(|_| {
+            format!(
+                "{}/.config/barbatos/decision_probe.json",
+                std::env::var("HOME").unwrap_or_default()
+            )
+        });
+        let raw = std::fs::read_to_string(&path).ok()?;
+        let pw: ProbeWeights = serde_json::from_str(&raw).ok()?;
+        if pw.w.len() != pw.dim || pw.mu.len() != pw.dim || pw.sd.len() != pw.dim {
+            tracing::warn!(
+                path = %path,
+                dim = pw.dim,
+                w_len = pw.w.len(),
+                mu_len = pw.mu.len(),
+                sd_len = pw.sd.len(),
+                "decision probe weights rejected: dimension mismatch"
+            );
+            return None;
+        }
+        if !pw.b.is_finite()
+            || pw.w.iter().any(|x| !x.is_finite())
+            || pw.mu.iter().any(|x| !x.is_finite())
+            || pw.sd.iter().any(|x| !x.is_finite() || x.abs() < 1e-12)
+        {
+            tracing::warn!(
+                path = %path,
+                "decision probe weights rejected: non-finite value or near-zero sd"
+            );
+            return None;
+        }
+        tracing::info!(path = %path, dim = pw.dim, "decision probe weights loaded");
+        Some(pw)
+    })
+    .as_ref()
+}
+
+fn score_probe(pw: &ProbeWeights, h: &[f32]) -> Option<f32> {
+    if h.len() != pw.dim {
+        return None;
+    }
+    let mut z = 0.0f32;
+    for i in 0..pw.dim {
+        let sd = pw.sd[i];
+        if !sd.is_finite() || sd.abs() < 1e-12 {
+            return None;
+        }
+        z += ((h[i] - pw.mu[i]) / sd) * pw.w[i];
+    }
+    z += pw.b;
+    if !z.is_finite() {
+        return None;
+    }
+    Some(1.0 / (1.0 + (-z).exp()))
+}
+
+fn decision_probe_tools_block(tools: &[Value]) -> String {
+    let mut blk = String::from(
+        "\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    );
+    for t in tools {
+        blk.push_str(&t.to_string());
+        blk.push('\n');
+    }
+    blk.push_str("</tools>\n");
+    blk
+}
+
+/// Score the prompt with the decision probe. Returns `(p_direct, enforced)`.
+/// When `enforce` is true and the probe predicts a direct answer while tools are
+/// present, tools and thinking are stripped from this request.
+async fn run_decision_probe(
+    qp: &Arc<Qwen4PeerRuntime>,
+    pw: &'static ProbeWeights,
+    req: &mut ChatCompletionReq,
+    enforce: bool,
+) -> Option<(f32, bool)> {
+    let mut msgs = normalize_messages(req.messages.clone());
+    let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+    if let Some(tools) = req.tools.as_ref().filter(|t| !t.is_empty()) {
+        let blk = decision_probe_tools_block(tools);
+        if let Some(sys) = msgs.iter_mut().find(|m| m.role == "system") {
+            let c = sys.content.get_or_insert_with(String::new);
+            if !c.contains("<tools>") {
+                if !c.is_empty() && !c.ends_with('\n') {
+                    c.push('\n');
+                }
+                c.push_str(&blk);
+            }
+        } else {
+            msgs.insert(
+                0,
+                barbatos_loader::ChatMessage {
+                    role: "system".to_string(),
+                    content: Some(format!("You are Barbatos Qwen4-35B-A3B.\n{blk}")),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    images: Vec::new(),
+                },
+            );
+        }
+    }
+    let opts = barbatos_loader::ChatTemplateOptions {
+        reasoning_effort: "none".to_string(),
+        add_generation_prompt: true,
+        preserve_thinking: false,
+    };
+    let text = qp.tokenizer.render_chat_prompt(&msgs, &opts);
+    let ids = qp.tokenizer.encode(&text, true);
+    if ids.is_empty() || ids.len() > qp.max_ctx.saturating_sub(64) {
+        return None;
+    }
+    let qp2 = Arc::clone(qp);
+    let summary = tokio::task::spawn_blocking(move || qp2.probe_hidden_tokens(&ids, 1))
+        .await
+        .ok()?
+        .ok()?;
+    let p_direct = score_probe(pw, summary.hidden_state.as_ref()?)?;
+    let mut enforced = false;
+    if enforce && p_direct > 0.5 && has_tools {
+        req.tools = None;
+        req.reasoning_effort = Some("none".to_string());
+        enforced = true;
+    }
+    Some((p_direct, enforced))
+}
+
+/// Request body for `POST /v1/hidden`.
+#[derive(Debug, Default, Deserialize)]
+struct HiddenProbeReq {
+    /// Raw prompt text, encoded as-is (use this to send an exact rendered prompt).
+    #[serde(default)]
+    prompt: Option<String>,
+    /// Alternative to `prompt`: chat messages rendered with the Qwen4 chat template.
+    #[serde(default)]
+    messages: Option<Vec<FlexibleChatMessage>>,
+    /// Top-k next-token distribution to return (1..=64, default 8).
+    #[serde(default)]
+    k: Option<usize>,
+    /// Include the hidden-state vector in the response (default true).
+    #[serde(default)]
+    include_hidden: Option<bool>,
+    /// Reasoning effort used when rendering `messages` ("none" disables thinking).
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+}
+
+/// Diagnostic endpoint: one forward pass over the prompt on a fresh temporary slot,
+/// returning the next-token top-k and the final pre-lm_head hidden state at the last
+/// token. Control-plane auth required. Does not touch warm chat lanes or keep KV.
+async fn hidden_probe(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(st): State<AppState>,
+    Json(req): Json<HiddenProbeReq>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_control_auth(st.backend.security_gate(), Some(peer), &headers)?;
+    let Some(qp) = st.backend.qwen4_peer() else {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "qwen4_not_loaded",
+            "Qwen4-35B-A3B runtime is not loaded",
+        ));
+    };
+    let text = if let Some(p) = req.prompt.as_ref().filter(|p| !p.trim().is_empty()) {
+        p.clone()
+    } else if let Some(msgs) = req.messages.as_ref().filter(|m| !m.is_empty()) {
+        let msgs = normalize_messages(msgs.clone());
+        let opts = barbatos_loader::ChatTemplateOptions {
+            reasoning_effort: req
+                .reasoning_effort
+                .clone()
+                .unwrap_or_else(|| "none".to_string()),
+            add_generation_prompt: true,
+            preserve_thinking: false,
+        };
+        qp.tokenizer.render_chat_prompt(&msgs, &opts)
+    } else {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing_prompt",
+            "provide either `prompt` (raw text) or `messages` (chat turns)",
+        ));
+    };
+    let tokens = qp.tokenizer.encode(&text, true);
+    if tokens.is_empty() {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "empty_prompt",
+            "prompt tokenized to zero tokens",
+        ));
+    }
+    let limit = qp.max_ctx.saturating_sub(64);
+    if tokens.len() > limit {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "prompt_too_long",
+            format!(
+                "prompt is {} tokens; the probe limit is {} tokens",
+                tokens.len(),
+                limit
+            ),
+        ));
+    }
+    let k = req.k.unwrap_or(8).clamp(1, 64);
+    let include_hidden = req.include_hidden.unwrap_or(true);
+    let prompt_tokens = tokens.len();
+    let probe_ids = tokens.clone();
+    let qp_for_probe = Arc::clone(&qp);
+    let t0 = Instant::now();
+    let summary = tokio::task::spawn_blocking(move || qp_for_probe.probe_hidden_tokens(&probe_ids, k))
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "hidden_probe blocking task failed");
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                "hidden probe task failed",
+            )
+        })?
+        .map_err(|e| {
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "probe_failed",
+                e.to_string(),
+            )
+        })?;
+    let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let top: Vec<Value> = summary
+        .token_ids
+        .iter()
+        .zip(summary.probs.iter())
+        .map(|(&id, &p)| {
+            json!({
+                "id": id,
+                "token": String::from_utf8_lossy(qp.tokenizer.token_bytes(id)).to_string(),
+                "prob": p,
+            })
+        })
+        .collect();
+    let mut out = json!({
+        "object": "hidden_probe",
+        "prompt_tokens": prompt_tokens,
+        "prefill_ms": prefill_ms,
+        "entropy": summary.entropy,
+        "margin": summary.margin,
+        "top": top,
+    });
+    if include_hidden {
+        if let Some(h) = summary.hidden_state.as_ref() {
+            out["hidden_dim"] = json!(h.len());
+            out["hidden"] = json!(h);
+        }
+    }
+    Ok(Json(out))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1655,6 +1956,45 @@ fn qwen4_default_tool_presence_penalty() -> f32 {
     })
 }
 
+fn qwen4_default_frequency_penalty() -> f32 {
+    static DEF_FP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *DEF_FP.get_or_init(|| {
+        std::env::var("BARBATOS_QWEN4_DEFAULT_FREQUENCY_PENALTY")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|p| p.is_finite() && *p >= -2.0 && *p <= 2.0)
+            .unwrap_or(0.05)
+    })
+}
+
+fn qwen4_default_tool_frequency_penalty() -> f32 {
+    static DEF_TOOL_FP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *DEF_TOOL_FP.get_or_init(|| {
+        std::env::var("BARBATOS_QWEN4_TOOL_FREQUENCY_PENALTY")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|p| p.is_finite() && *p >= -2.0 && *p <= 2.0)
+            .unwrap_or(0.03)
+    })
+}
+
+#[inline]
+fn resolve_qwen4_frequency_penalty(
+    req_frequency_penalty: Option<f32>,
+    q_temp: f32,
+    has_tools: bool,
+) -> f32 {
+    req_frequency_penalty.unwrap_or_else(|| {
+        if q_temp <= 0.0 {
+            0.0
+        } else if has_tools {
+            qwen4_default_tool_frequency_penalty()
+        } else {
+            qwen4_default_frequency_penalty()
+        }
+    })
+}
+
 #[derive(Debug, Deserialize)]
 struct ChatCompletionReq {
     #[serde(default)]
@@ -1683,6 +2023,8 @@ struct ChatCompletionReq {
     #[serde(default, alias = "repeat_penalty")]
     repetition_penalty: Option<f32>,
     #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
     stop: Option<StopParam>,
     #[serde(default)]
     reasoning_effort: Option<String>,
@@ -1694,11 +2036,47 @@ struct ChatCompletionReq {
     logprobs: Option<bool>,
     #[serde(default)]
     top_logprobs: Option<usize>,
+    #[serde(default)]
+    response_format: Option<Value>,
+}
+
+fn parse_response_format(val: Option<&Value>) -> std::result::Result<Option<ResponseFormatSpec>, (&'static str, String)> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    let Some(ty) = v.get("type").and_then(|t| t.as_str()) else {
+        return Err(("invalid_response_format", "response_format.type must be a string".to_string()));
+    };
+    match ty {
+        "text" => Ok(Some(ResponseFormatSpec::Text)),
+        "json_object" => Ok(Some(ResponseFormatSpec::JsonObject)),
+        "json_schema" => {
+            let js = v.get("json_schema").ok_or_else(|| {
+                ("invalid_response_format", "response_format.json_schema is required for type=json_schema".to_string())
+            })?;
+            let name = js
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("response")
+                .to_string();
+            let schema = js.get("schema").cloned().ok_or_else(|| {
+                ("invalid_response_format", "response_format.json_schema.schema is required".to_string())
+            })?;
+            Ok(Some(ResponseFormatSpec::JsonSchema { name, schema }))
+        }
+        other => Err((
+            "invalid_response_format",
+            format!("unsupported response_format.type '{other}' (expected text, json_object, or json_schema)"),
+        )),
+    }
 }
 
 fn validate_chat_request(req: &ChatCompletionReq) -> std::result::Result<(), (&'static str, String)> {
     if req.messages.is_empty() {
         return Err(("empty_messages", "messages must not be empty".to_string()));
+    }
+    if let Err(e) = parse_response_format(req.response_format.as_ref()) {
+        return Err(e);
     }
     if let Some(temp) = req.temperature {
         if !temp.is_finite() || temp < 0.0 {
@@ -1776,7 +2154,7 @@ async fn chat_completions(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     State(st): State<AppState>,
-    Json(req): Json<ChatCompletionReq>,
+    Json(mut req): Json<ChatCompletionReq>,
 ) -> Response {
     if let Err((code, msg)) = validate_chat_request(&req) {
         return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", code, msg)
@@ -1805,6 +2183,49 @@ async fn chat_completions(
     };
 
     let is_stream = req.stream.unwrap_or(false);
+    // ---- JEPA-style decision gate (opt-in per request via x-barbatos-decision-gate) ----
+    // shadow  = score the prompt and log the predicted action, behavior unchanged
+    // enforce = when the probe says "answer directly", drop tools and thinking for this turn
+    if let Some(mode) = headers
+        .get("x-barbatos-decision-gate")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|m| m == "shadow" || m == "enforce")
+    {
+        match (st.backend.qwen4_peer(), load_probe_weights()) {
+            (Some(qp), Some(pw)) => {
+                if let Some((p_direct, enforced)) =
+                    run_decision_probe(&qp, pw, &mut req, mode == "enforce").await
+                {
+                    let predicted = if p_direct > 0.5 { "direct" } else { "tool" };
+                    tracing::info!(
+                        mode = %mode,
+                        p_direct,
+                        predicted,
+                        enforced,
+                        "decision gate"
+                    );
+                } else {
+                    tracing::warn!(
+                        mode = %mode,
+                        "decision gate skipped: probe returned no score (prompt too long or probe error)"
+                    );
+                }
+            }
+            (None, _) => {
+                tracing::warn!(
+                    mode = %mode,
+                    "decision gate skipped: qwen4 peer runtime unavailable"
+                );
+            }
+            (Some(_), None) => {
+                tracing::warn!(
+                    mode = %mode,
+                    "decision gate skipped: decision probe weights not loaded (restart required after placing weights file)"
+                );
+            }
+        }
+    }
     let want_logprobs = req.logprobs.unwrap_or(false)
         || (req.top_logprobs.is_some() && req.logprobs != Some(false));
     let top_logprobs_n = req.top_logprobs.unwrap_or(0).min(64);
@@ -1997,7 +2418,7 @@ async fn chat_completions(
                     qwen4_default_presence_penalty()
                 }
             });
-            let q_freq = req.frequency_penalty.unwrap_or(0.0);
+            let q_freq = resolve_qwen4_frequency_penalty(req.frequency_penalty, q_temp, has_tools);
             let q_rep = req.repetition_penalty.unwrap_or(1.0);
             let q_sampling = Qwen4SamplingParams::for_qwen4(
                 q_temp,
@@ -2005,7 +2426,8 @@ async fn chat_completions(
                 turn_req.top_p,
                 turn_req.min_p,
             )
-            .with_penalties(q_presence, q_freq, q_rep);
+            .with_penalties(q_presence, q_freq, q_rep)
+            .with_seed(req.seed);
             let stop_sequences = req.stop.map(StopParam::into_vec).unwrap_or_default();
             let explicit_tir_off = headers
                 .get("x-basalt-tir")
@@ -2016,6 +2438,21 @@ async fn chat_completions(
             let env_tir_enabled = std::env::var("BARBATOS_QWEN4_TIR")
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"))
                 .unwrap_or(true);
+            // Wave C strict token-level grammar masking (`BARBATOS_QWEN4_GRAMMAR=1` or header
+            // `x-barbatos-grammar: strict`). Kept opt-in so high-concurrency background callers
+            // sending `response_format` (e.g. Hindsight extraction pools) stay on the full-speed
+            // CUDA-Graphed continuous-batching + DFlash2 path unless strict masking is requested.
+            let strict_grammar = std::env::var("BARBATOS_QWEN4_GRAMMAR").as_deref() == Ok("1")
+                || headers
+                    .get("x-barbatos-grammar")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.eq_ignore_ascii_case("strict") || v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+            let parsed_response_format = if strict_grammar {
+                parse_response_format(req.response_format.as_ref()).ok().flatten()
+            } else {
+                None
+            };
             let q_tir_opts = Qwen4TirOptions {
                 mode: turn_req.tir_mode,
                 tier1_authorized: turn_req.tier1_authorized,
@@ -2030,6 +2467,7 @@ async fn chat_completions(
                 logprobs: want_logprobs,
                 top_logprobs: top_logprobs_n,
                 session_id: turn_req.session_id.clone(),
+                response_format: parsed_response_format,
             };
             tokio::spawn(async move {
                 if tx.is_closed() {
@@ -2041,7 +2479,17 @@ async fn chat_completions(
                 let tx_cancel = tx.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     if tx_cancel.is_closed() {
-                        return Ok((0usize, 0.0f64, 0usize, 0usize, 0usize, 0usize, String::new(), false));
+                        return Ok((
+                            0usize,
+                            0.0f64,
+                            0usize,
+                            0usize,
+                            0usize,
+                            0usize,
+                            String::new(),
+                            false,
+                            false,
+                        ));
                     }
                     peer.generate_chat_with_tools_tir_sampled_logprobs_cancellable_sync(
                         &msgs,
@@ -2093,11 +2541,11 @@ async fn chat_completions(
                     return;
                 }
                 match res {
-                    Ok(Ok((ntok, tps, passes, prompt_toks, cached_toks, tir_hops, loop_mode, has_tool_calls))) => {
+                    Ok(Ok((ntok, tps, passes, prompt_toks, cached_toks, tir_hops, loop_mode, has_tool_calls, truncated))) => {
                         let hit_max_tokens = max_tok > 0 && ntok >= max_tok;
                         let finish_reason = if has_tool_calls {
                             "tool_calls".to_string()
-                        } else if hit_max_tokens {
+                        } else if hit_max_tokens || truncated {
                             "length".to_string()
                         } else {
                             "stop".to_string()
@@ -2117,12 +2565,14 @@ async fn chat_completions(
                         let _ = tx.send(EngineEvent::Done { finish_reason });
                     }
                     Ok(Err(e)) => {
+                        tracing::error!(error = %e, "barbatos qwen4 generation error");
                         let _ = tx.send(EngineEvent::ContentDelta(format!("\n[barbatos qwen4 error: {e}]")));
                         let _ = tx.send(EngineEvent::Done {
                             finish_reason: "error".to_string(),
                         });
                     }
                     Err(e) => {
+                        tracing::error!(error = %e, "barbatos qwen4 join error");
                         let _ = tx.send(EngineEvent::ContentDelta(format!("\n[barbatos join error: {e}]")));
                         let _ = tx.send(EngineEvent::Done {
                             finish_reason: "error".to_string(),
@@ -2134,6 +2584,7 @@ async fn chat_completions(
             let eng = Arc::clone(st.backend.engine().unwrap());
             tokio::spawn(async move {
                 if let Err(e) = eng.run_chat_turn(turn_req, tx.clone()).await {
+                    tracing::error!(error = %e, "barbatos engine error");
                     let _ = tx.send(EngineEvent::ContentDelta(format!("\n[barbatos error: {e}]")));
                     let _ = tx.send(EngineEvent::Done {
                         finish_reason: "error".to_string(),
@@ -2583,6 +3034,9 @@ mod tests {
         assert_eq!(f4["usage"]["completion_tokens"], 34);
         assert_eq!(f4["usage"]["total_tokens"], 154);
         assert_eq!(f4["usage"]["prompt_tokens_details"]["cached_tokens"], 64);
+        assert_eq!(f4["usage"]["barbatos_tir_hops"], 1);
+        assert_eq!(f4["usage"]["barbatos_loop_passes"], 270);
+        assert!(f4["usage"].get("kiln_loop_passes").is_none());
 
         assert_eq!(frames[5], "[DONE]");
     }
@@ -3002,5 +3456,73 @@ mod tests {
         let rows = vec![0.0f32; (count + 1) * cfg.out_dim];
         let emb = Qwen4VisionEmbeddings::new(rows, cfg.out_dim).unwrap();
         assert!(validate_vision_splice(&tokens, Some(IMG), cfg.out_dim, Some(&emb)).is_err());
+    }
+
+    #[test]
+    fn dflash2_by_batch_status_json_schema() {
+        let mut stats = barbatos_core::Qwen4Dflash2BatchStats::default();
+        stats.record_lane(1, 5);
+        stats.record_lane(4, 3);
+        stats.record_lane(8, 2);
+        stats.record_lane(12, 2);
+        stats.record_lane(16, 1);
+        stats.record_lane(24, 2);
+        let v = stats.to_json_value();
+        for key in ["b1", "b2_6", "b7_8", "b9_12", "b13_16", "b17_24"] {
+            assert!(v.get(key).is_some(), "missing bucket {key}");
+            assert!(v[key].get("steps").and_then(|x| x.as_u64()).is_some());
+            assert!(v[key].get("accepted").and_then(|x| x.as_u64()).is_some());
+            assert!(v[key].get("mean_accept_len").and_then(|x| x.as_f64()).is_some());
+        }
+        assert_eq!(v["b1"], json!({"steps": 1, "accepted": 5, "mean_accept_len": 5.0}));
+        assert_eq!(v["b2_6"], json!({"steps": 1, "accepted": 3, "mean_accept_len": 3.0}));
+        assert_eq!(v["b7_8"], json!({"steps": 1, "accepted": 2, "mean_accept_len": 2.0}));
+        assert_eq!(v["b9_12"], json!({"steps": 1, "accepted": 2, "mean_accept_len": 2.0}));
+        assert_eq!(v["b13_16"], json!({"steps": 1, "accepted": 1, "mean_accept_len": 1.0}));
+        assert_eq!(v["b17_24"], json!({"steps": 1, "accepted": 2, "mean_accept_len": 2.0}));
+    }
+
+    #[test]
+    fn qwen4_frequency_penalty_defaults_and_overrides() {
+        // Greedy stays strictly unpenalized unless caller explicitly passes a penalty.
+        assert_eq!(resolve_qwen4_frequency_penalty(None, 0.0, false), 0.0);
+        assert_eq!(resolve_qwen4_frequency_penalty(None, 0.0, true), 0.0);
+        // Sampled chat and tool calls receive light anti-loop frequency penalty defaults.
+        assert!((resolve_qwen4_frequency_penalty(None, 0.7, false) - 0.05).abs() < 1e-6);
+        assert!((resolve_qwen4_frequency_penalty(None, 0.35, true) - 0.03).abs() < 1e-6);
+        // Caller-supplied frequency_penalty always wins (including explicit 0.0).
+        assert_eq!(resolve_qwen4_frequency_penalty(Some(0.0), 0.7, false), 0.0);
+        assert!((resolve_qwen4_frequency_penalty(Some(0.25), 0.0, true) - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn decision_probe_rejects_zero_or_nonfinite_sd() {
+        let valid = ProbeWeights {
+            dim: 2,
+            w: vec![1.0, -1.0],
+            b: 0.0,
+            mu: vec![0.0, 0.0],
+            sd: vec![1.0, 2.0],
+        };
+        let p = score_probe(&valid, &[1.0, 0.0]).expect("valid probe scores");
+        assert!(p > 0.5 && p < 1.0);
+
+        let zero_sd = ProbeWeights {
+            dim: 2,
+            w: vec![1.0, -1.0],
+            b: 0.0,
+            mu: vec![0.0, 0.0],
+            sd: vec![0.0, 1.0],
+        };
+        assert!(score_probe(&zero_sd, &[1.0, 0.0]).is_none());
+
+        let nan_sd = ProbeWeights {
+            dim: 2,
+            w: vec![1.0, -1.0],
+            b: 0.0,
+            mu: vec![0.0, 0.0],
+            sd: vec![f32::NAN, 1.0],
+        };
+        assert!(score_probe(&nan_sd, &[1.0, 0.0]).is_none());
     }
 }

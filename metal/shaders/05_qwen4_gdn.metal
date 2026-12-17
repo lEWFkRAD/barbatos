@@ -231,6 +231,257 @@ kernel void qwen4_gdn_recurrence_128_kernel(
     }
 }
 
+// Chunked V-Split WY-8 Exact FP32 simdgroup_float8x8 GDN Prefill Recurrence (rows >= 32, head_dim == 128)
+// Only ~11 KB TG memory (3x higher occupancy!), 5 barriers per 8 tokens, ZERO sPart/sO/sDelta reductions!
+// Grid: (num_v_heads, 4, 1), TG: 128 (4 warps; warp w holds S[0..127][v_base + w*8 .. +7] in 16 float8x8 regs!)
+kernel void qwen4_gdn_recurrence_128_wy16_kernel(
+    device const float* qkv_silu [[buffer(0)]],
+    device const float* alpha [[buffer(1)]],
+    device const float* beta_raw [[buffer(2)]],
+    device const float* ssm_a [[buffer(3)]],
+    device const float* dt_bias [[buffer(4)]],
+    device float* ssm_state [[buffer(5)]],
+    device float* out [[buffer(6)]],
+    constant int32_t& rows [[buffer(7)]],
+    constant int32_t& num_k_heads [[buffer(8)]],
+    constant int32_t& num_v_heads [[buffer(9)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    int32_t hv = int32_t(tgp.x);
+    int32_t v_blk = int32_t(tgp.y);
+    if (hv >= num_v_heads || v_blk >= 4) return;
+    int32_t hk = hv % num_k_heads;
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    int32_t v_base = v_blk * 32;
+    int32_t vc = int32_t(warp) * 8;
+    int32_t conv_dim = (num_k_heads * 2 + num_v_heads) * 128;
+    int32_t q_off = hk * 128;
+    int32_t k_off = num_k_heads * 128 + hk * 128;
+    int32_t v_off = num_k_heads * 2 * 128 + hv * 128;
+    float a_val = ssm_a[hv];
+    float dt_b = dt_bias[hv];
+    float q_scale = rsqrt(128.0f);
+
+    // Total TG memory: 4224*2 + 1152 + 256*8 + 64 = 11,712 B (< 12 KB, zero bank conflicts!)
+    threadgroup float sQ[8][132];
+    threadgroup float sK[8][132];
+    threadgroup float sV[8][36];
+    threadgroup float sGram[4][8][8]; // [0,1]=K@K^T halves, [2,3]=Q@K^T halves -> reused for T_bk, T_bv, A_qk, DiagK!
+    threadgroup float sL[8][8];
+    threadgroup float sDiag[8][8];
+    threadgroup float sDiagQ[8][8];
+    threadgroup float sG[8];
+    threadgroup float sBeta[8];
+
+    // Each warp holds S[0..127][v_base + warp*8 .. +7] in 16 simdgroup_float8x8 regs (32 floats/thread!)
+    device float* st_head = ssm_state + ulong(hv) * 16384ul;
+    simdgroup_float8x8 S_reg[16];
+    for (int ik = 0; ik < 16; ++ik) {
+        simdgroup_load(S_reg[ik], st_head + ulong(ik * 8) * 128ul + ulong(v_base + vc), 128ul);
+    }
+
+    for (int32_t r0 = 0; r0 < rows; r0 += 8) {
+        int32_t C = min(8, rows - r0);
+
+        // Step 1: Load & L2-normalize 8 rows of q, k (2 rows/warp, zero barriers!), plus v, g, beta
+        if (warp == 0u && lane < 8u) {
+            int32_t rl = int32_t(lane);
+            float g_val = 0.0f;
+            float b_val = 0.0f;
+            if (rl < C) {
+                ulong idx = ulong(r0 + rl) * ulong(num_v_heads) + ulong(hv);
+                g_val = a_val * softplus_exact(alpha[idx] + dt_b);
+                b_val = sigmoid_exact(beta_raw[idx]);
+            }
+            sG[rl] = simd_prefix_inclusive_sum(g_val);
+            sBeta[rl] = b_val;
+        }
+        for (int i = 0; i < 2; ++i) {
+            int32_t rl = int32_t(warp) * 2 + i;
+            if (rl < C) {
+                device const float* row_qkv = qkv_silu + ulong(r0 + rl) * ulong(conv_dim);
+                uint c0 = lane, c1 = lane + 32u, c2 = lane + 64u, c3 = lane + 96u;
+                float q0 = row_qkv[q_off + int32_t(c0)], q1 = row_qkv[q_off + int32_t(c1)];
+                float q2 = row_qkv[q_off + int32_t(c2)], q3 = row_qkv[q_off + int32_t(c3)];
+                float k0 = row_qkv[k_off + int32_t(c0)], k1 = row_qkv[k_off + int32_t(c1)];
+                float k2 = row_qkv[k_off + int32_t(c2)], k3 = row_qkv[k_off + int32_t(c3)];
+                float q_inv = rsqrt(simd_sum(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3) + 1e-6f) * q_scale;
+                float k_inv = rsqrt(simd_sum(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3) + 1e-6f);
+                sQ[rl][c0] = q0 * q_inv; sQ[rl][c1] = q1 * q_inv;
+                sQ[rl][c2] = q2 * q_inv; sQ[rl][c3] = q3 * q_inv;
+                sK[rl][c0] = k0 * k_inv; sK[rl][c1] = k1 * k_inv;
+                sK[rl][c2] = k2 * k_inv; sK[rl][c3] = k3 * k_inv;
+                sV[rl][lane] = row_qkv[v_off + v_base + int32_t(lane)];
+            } else {
+                sQ[rl][lane + 0u] = 0.0f; sQ[rl][lane + 32u] = 0.0f;
+                sQ[rl][lane + 64u] = 0.0f; sQ[rl][lane + 96u] = 0.0f;
+                sK[rl][lane + 0u] = 0.0f; sK[rl][lane + 32u] = 0.0f;
+                sK[rl][lane + 64u] = 0.0f; sK[rl][lane + 96u] = 0.0f;
+                sV[rl][lane] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup); // Barrier 1
+
+        // Step 2: 4 warps compute 8x8 Gram matrices + o_acc = Q @ S_reg (kept in registers!)
+        {
+            int32_t k0 = int32_t(warp & 1u) * 64;
+            simdgroup_float8x8 g_acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (int ks = 0; ks < 64; ks += 8) {
+                simdgroup_float8x8 ma, mb;
+                if (warp < 2u) {
+                    simdgroup_load(ma, &sK[0][k0 + ks], 132);
+                } else {
+                    simdgroup_load(ma, &sQ[0][k0 + ks], 132);
+                }
+                simdgroup_load(mb, &sK[0][k0 + ks], 132, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(g_acc, ma, mb, g_acc);
+            }
+            simdgroup_store(g_acc, &sGram[warp][0][0], 8);
+        }
+
+        simdgroup_float8x8 o_acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (int ik = 0; ik < 16; ++ik) {
+            simdgroup_float8x8 mq;
+            simdgroup_load(mq, &sQ[0][ik * 8], 132);
+            simdgroup_multiply_accumulate(o_acc, mq, S_reg[ik], o_acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup); // Barrier 2
+
+        // Step 3 (Zero inner TG barrier!):
+        // Warp 0 reduces sL, inverts T=(I+L)^{-1}, writes -T_bk (sGram[0]) & T_bv (sGram[1])
+        // Warp 1 reduces sAqk (sGram[2])
+        // Warp 2 fills sDiag, sDiagQ, sGram[3]=DiagK (Wait: wait until Warp 1 reads sGram[3]!)
+        // -> Even cleaner: Warp 0 does sL + T + T_bk + T_bv; Warp 1 does sAqk + DiagK (after reading sGram[3]); Warp 2 does sDiag + sDiagQ!
+        if (warp == 0u) {
+            for (int k = 0; k < 2; ++k) {
+                uint idx = lane + uint(k * 32);
+                int32_t ti = int32_t(idx >> 3);
+                int32_t tj = int32_t(idx & 7u);
+                float kk = sGram[0][ti][tj] + sGram[1][ti][tj];
+                sL[ti][tj] = (ti > tj && ti < C) ? (kk * sBeta[ti] * exp(sG[ti] - sG[tj])) : 0.0f;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane < 8u) {
+                int32_t j = int32_t(lane);
+                float t_col[8];
+                for (int i = 0; i < 8; ++i) t_col[i] = (i == j) ? 1.0f : 0.0f;
+                for (int i = 1; i < 8; ++i) {
+                    float sum = 0.0f;
+                    for (int m = j; m < i; ++m) sum = fma(sL[i][m], t_col[m], sum);
+                    if (i > j) t_col[i] = -sum;
+                }
+                float bj = sBeta[j];
+                float egj = exp(sG[j]);
+                for (int i = 0; i < 8; ++i) {
+                    float tv = t_col[i] * bj;
+                    sGram[0][i][j] = -tv * egj; // -T_bk
+                    sGram[1][i][j] = tv;        //  T_bv
+                }
+            }
+        } else if (warp == 1u) {
+            float g_end = sG[7];
+            for (int k = 0; k < 2; ++k) {
+                uint idx = lane + uint(k * 32);
+                int32_t ti = int32_t(idx >> 3);
+                int32_t tj = int32_t(idx & 7u);
+                float qk = sGram[2][ti][tj] + sGram[3][ti][tj];
+                if (ti > tj && ti < C) {
+                    sGram[2][ti][tj] = qk * exp(sG[ti] - sG[tj]);
+                } else if (ti == tj && ti < C) {
+                    sGram[2][ti][tj] = qk;
+                } else {
+                    sGram[2][ti][tj] = 0.0f;
+                }
+                sGram[3][ti][tj] = (ti == tj) ? exp(g_end - sG[ti]) : 0.0f; // DiagK
+            }
+        } else if (warp == 2u) {
+            float g_end = sG[7];
+            float e_end = exp(g_end);
+            for (int k = 0; k < 2; ++k) {
+                uint idx = lane + uint(k * 32);
+                uint dr = idx >> 3;
+                uint dc = idx & 7u;
+                sDiag[dr][dc] = (dr == dc) ? e_end : 0.0f;
+                sDiagQ[dr][dc] = (dr == dc) ? exp(sG[dr]) : 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup); // Barrier 3
+
+        // Step 4: 4 warps compute W_neg = (-T_bk) @ sK -> overwrite sQ[8][132]
+        {
+            simdgroup_float8x8 mtbk;
+            simdgroup_load(mtbk, &sGram[0][0][0], 8);
+            int32_t k_w = int32_t(warp) * 32;
+            for (int ik = 0; ik < 4; ++ik) {
+                simdgroup_float8x8 mk;
+                simdgroup_load(mk, &sK[0][k_w + ik * 8], 132);
+                simdgroup_float8x8 mw = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_multiply_accumulate(mw, mtbk, mk, mw);
+                simdgroup_store(mw, &sQ[0][k_w + ik * 8], 132);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup); // Barrier 4
+
+        // Step 5: 100% Warp-independent MMA! ZERO BARRIERS!
+        simdgroup_float8x8 mtbv, mv;
+        simdgroup_load(mtbv, &sGram[1][0][0], 8);
+        simdgroup_load(mv, &sV[0][vc], 36);
+        simdgroup_float8x8 d_acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_multiply_accumulate(d_acc, mtbv, mv, d_acc);
+        for (int ik = 0; ik < 16; ++ik) {
+            simdgroup_float8x8 mw;
+            simdgroup_load(mw, &sQ[0][ik * 8], 132);
+            simdgroup_multiply_accumulate(d_acc, mw, S_reg[ik], d_acc);
+        }
+
+        simdgroup_float8x8 mDiagQ, mAqk;
+        simdgroup_load(mDiagQ, &sDiagQ[0][0], 8);
+        simdgroup_load(mAqk, &sGram[2][0][0], 8);
+        simdgroup_float8x8 o_final = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_multiply_accumulate(o_final, mDiagQ, o_acc, o_final);
+        simdgroup_multiply_accumulate(o_final, mAqk, d_acc, o_final);
+
+        if (C == 8) {
+            ulong out_stride = ulong(num_v_heads) * 128ul;
+            device float* dst = out + ulong(r0) * out_stride + ulong(hv) * 128ul + ulong(v_base + vc);
+            simdgroup_store(o_final, dst, out_stride);
+        } else {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_store(o_final, &sV[0][vc], 36);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (int i = 0; i < 2; ++i) {
+                int32_t rl = int32_t(lane >> 3) + i * 4;
+                int32_t col = int32_t(lane & 7u);
+                if (rl < C) {
+                    out[(ulong(r0 + rl) * ulong(num_v_heads) + ulong(hv)) * 128ul + ulong(v_base + vc + col)] = sV[rl][vc + col];
+                }
+            }
+        }
+
+        simdgroup_float8x8 mDiag, mDiagK;
+        simdgroup_load(mDiag, &sDiag[0][0], 8);
+        simdgroup_load(mDiagK, &sGram[3][0][0], 8);
+        simdgroup_float8x8 d_scaled = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_multiply_accumulate(d_scaled, mDiagK, d_acc, d_scaled);
+        for (int ik = 0; ik < 16; ++ik) {
+            simdgroup_float8x8 mk_t;
+            simdgroup_load(mk_t, &sK[0][ik * 8], 132, ulong2(0, 0), true);
+            simdgroup_float8x8 s_new = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_multiply_accumulate(s_new, mDiag, S_reg[ik], s_new);
+            simdgroup_multiply_accumulate(s_new, mk_t, d_scaled, s_new);
+            S_reg[ik] = s_new;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup); // Barrier 5
+    }
+
+    // Store final S_reg back to ssm_state
+    for (int ik = 0; ik < 16; ++ik) {
+        simdgroup_store(S_reg[ik], st_head + ulong(ik * 8) * 128ul + ulong(v_base + vc), 128ul);
+    }
+}
+
 // Batched GDN recurrence across `batch` slots (write_back=1 for 1-step decode, write_back=0 + log for batch_log)
 // Grid: (num_v_heads, 4, batch), TG: 128
 kernel void qwen4_gdn_recurrence_128_batch_kernel(

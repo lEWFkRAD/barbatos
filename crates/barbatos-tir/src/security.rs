@@ -4,8 +4,8 @@
 //! Security invariants:
 //! - Tier 0 (`python_calc`, `calc`, `ctx_grep`, `ctx_lines`, `ctx_info`)
 //!   is stateless/public and safe for remote callers.
-//! - Tier 1 (`fs_inspect`, `kb_recall`, `sys_probe`, `fork_think`, `sandbox_*`, and
-//!   read-only interception of outer tools) STRICTLY requires ALL THREE locks:
+//! - Tier 1 (`fs_inspect`, `kb_recall`, `sys_probe`, `cua_inspect`, `fork_think`, `sandbox_*`,
+//!   and read-only interception of outer tools) STRICTLY requires ALL THREE locks:
 //!   1. A configured local kernel token (non-empty, loaded from `0600` file or config).
 //!   2. Strict loopback peer IP (`127.0.0.0/8`, `::1`, or IPv4-mapped `::ffff:127.x`)
 //!      AND zero proxy/forwarding headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`,
@@ -804,9 +804,332 @@ pub struct ReadOnlyRpc {
     pub params: Value,
 }
 
-fn shell_meta_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[;&><`\n\r]|\|\||\$\(|\$\{").unwrap())
+// ---------------------------------------------------------------------------
+// Read-only CUA inspection allowlist (matches tir_policy.py / tir_worker.py)
+// ---------------------------------------------------------------------------
+
+/// Strictly read-only CUA inspection tools permitted through the `cua_inspect`
+/// Tier-1 TIR syscall. Mirrors `TirWorker.ALLOWED_CUA_READ_TOOLS` in
+/// `kernel/serve/tir_worker.py`; any mutating or unknown CUA tool is refused.
+pub const CUA_INSPECT_READONLY_TOOLS: &[&str] = &[
+    "get_screen_size",
+    "list_windows",
+    "list_apps",
+    "get_window_state",
+    "get_cursor_position",
+    "verify_state",
+    "parse_visual_regions",
+];
+
+/// Default output character budget for `cua_inspect` when `max_chars` is omitted/invalid.
+pub const CUA_INSPECT_DEFAULT_MAX_CHARS: usize = 8000;
+
+/// Hard upper bound on caller-supplied `cua_inspect.max_chars`.
+pub const CUA_INSPECT_MAX_CHARS_LIMIT: usize = 64_000;
+
+/// Returns true iff `tool` is an allowlisted strictly read-only CUA inspection tool.
+pub fn is_allowed_cua_inspect_tool(tool: &str) -> bool {
+    CUA_INSPECT_READONLY_TOOLS.contains(&tool)
+}
+
+/// Parse and sanitize `cua_inspect` arguments into the worker RPC payload shape:
+/// `{ "tool": <allowlisted read-only tool>, "args": <JSON object>, "max_chars": <clamped int> }`.
+///
+/// Unknown keys are dropped; empty or non-allowlisted `tool`, and non-object `args`,
+/// are rejected so a caller can never smuggle a mutating CUA action into the worker.
+pub fn build_cua_inspect_params(params: &Value) -> std::result::Result<Value, String> {
+    let tool = params
+        .get("tool")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if tool.is_empty() {
+        return Err(format!(
+            "cua_inspect requires a non-empty 'tool' (allowed: {})",
+            CUA_INSPECT_READONLY_TOOLS.join(", ")
+        ));
+    }
+    if !is_allowed_cua_inspect_tool(tool) {
+        return Err(format!(
+            "cua_inspect tool '{tool}' is not an allowlisted read-only CUA tool (allowed: {})",
+            CUA_INSPECT_READONLY_TOOLS.join(", ")
+        ));
+    }
+    let args = match params.get("args") {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::Object(obj)) => Value::Object(obj.clone()),
+        Some(_) => return Err("cua_inspect 'args' must be a JSON object".to_string()),
+    };
+    let max_chars = params
+        .get("max_chars")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .filter(|n| *n > 0)
+        .unwrap_or(CUA_INSPECT_DEFAULT_MAX_CHARS)
+        .min(CUA_INSPECT_MAX_CHARS_LIMIT);
+    Ok(json!({
+        "tool": tool,
+        "args": args,
+        "max_chars": max_chars,
+    }))
+}
+
+/// Quote-aware shell metacharacter check for strictly read-only single commands.
+///
+/// Rejects:
+/// - Any newline (`\n`, `\r`) anywhere.
+/// - Any backtick (`` ` ``) or parameter/command expansion (`$(`, `${`) outside single quotes.
+/// - Any unquoted shell control/redirect operator (`;`, `&`, `>`, `<`, `||`) outside quotes.
+///
+/// Allows `<`, `>`, `&`, `;`, `||` *inside* single or double quotes so read-only `rg`/`grep`
+/// searches for Rust signatures (`-> Result<T>`, `&mut`), HTML/JSX (`<div`), or C/JS statements
+/// (`;`, `&&`) are not falsely rejected (and `tir_worker` executes argv directly without a shell).
+fn has_unquoted_shell_meta(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut in_squote = false;
+    let mut in_dquote = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            return true;
+        }
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && !in_squote {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_dquote {
+            in_squote = !in_squote;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_squote {
+            in_dquote = !in_dquote;
+            i += 1;
+            continue;
+        }
+        if !in_squote {
+            if b == b'`' {
+                return true;
+            }
+            if b == b'$' && matches!(bytes.get(i + 1), Some(b'(' | b'{')) {
+                return true;
+            }
+        }
+        if !in_squote && !in_dquote {
+            if matches!(b, b';' | b'&' | b'>' | b'<') {
+                return true;
+            }
+            if b == b'|' && bytes.get(i + 1) == Some(&b'|') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    in_squote || in_dquote || escaped
+}
+
+/// Split a compound shell command on top-level `;` or `&&` outside quotes.
+/// Returns `None` if the command contains newlines, unbalanced quotes, `||`, single background `&`,
+/// backticks/`$(`/`${` outside single quotes, or more than 8 segments.
+fn split_chain_outside_quotes(cmd: &str) -> Option<Vec<String>> {
+    let bytes = cmd.as_bytes();
+    let mut parts = Vec::new();
+    let mut buf = String::new();
+    let mut in_squote = false;
+    let mut in_dquote = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if escaped {
+            let c = cmd[i..].chars().next()?;
+            buf.push(c);
+            escaped = false;
+            i += c.len_utf8();
+            continue;
+        }
+        if b == b'\\' && !in_squote {
+            buf.push('\\');
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_dquote {
+            in_squote = !in_squote;
+            buf.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_squote {
+            in_dquote = !in_dquote;
+            buf.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_squote {
+            if b == b'`' || (b == b'$' && matches!(bytes.get(i + 1), Some(b'(' | b'{'))) {
+                return None;
+            }
+        }
+        if !in_squote && !in_dquote {
+            if b == b';' {
+                let seg = std::mem::take(&mut buf).trim().to_string();
+                if !seg.is_empty() {
+                    parts.push(seg);
+                    if parts.len() > 8 {
+                        return None;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'&' {
+                if bytes.get(i + 1) == Some(&b'&') {
+                    let seg = std::mem::take(&mut buf).trim().to_string();
+                    if seg.is_empty() {
+                        return None;
+                    }
+                    parts.push(seg);
+                    if parts.len() > 8 {
+                        return None;
+                    }
+                    i += 2;
+                    continue;
+                }
+                // Allow `2>&1` inside a segment; reject background `&` anywhere else.
+                let is_stderr_dup = i >= 2
+                    && bytes[i - 2] == b'2'
+                    && bytes[i - 1] == b'>'
+                    && bytes.get(i + 1) == Some(&b'1');
+                if !is_stderr_dup {
+                    return None;
+                }
+            }
+            if b == b'|' && bytes.get(i + 1) == Some(&b'|') {
+                return None;
+            }
+        }
+        let c = cmd[i..].chars().next()?;
+        buf.push(c);
+        i += c.len_utf8();
+    }
+    if in_squote || in_dquote || escaped {
+        return None;
+    }
+    let tail = buf.trim().to_string();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    if parts.is_empty() || parts.len() > 8 {
+        return None;
+    }
+    Some(parts)
+}
+
+/// Returns `true` if a chain segment is a harmless literal separator `echo` (e.g. `echo ---`,
+/// `echo "=== assets ==="`, `echo`) with no redirections, pipes, or expansions.
+fn is_harmless_echo_separator(seg: &str) -> bool {
+    if has_unquoted_shell_meta(seg) || seg.contains('|') {
+        return false;
+    }
+    let Some(toks) = shlex_split(seg) else {
+        return false;
+    };
+    if toks.is_empty() || basename(&toks[0]) != "echo" {
+        return false;
+    }
+    toks[1..].iter().all(|a| !a.contains('$') && !a.contains('`'))
+}
+
+/// Parse a standalone safe `cd <dir>` segment and return the resolved effective cwd.
+fn parse_safe_cd_segment(seg: &str, base_cwd: Option<&str>) -> Option<String> {
+    if has_unquoted_shell_meta(seg) || seg.contains('|') {
+        return None;
+    }
+    let toks = shlex_split(seg)?;
+    if toks.len() != 2 || toks[0] != "cd" {
+        return None;
+    }
+    let dir = toks[1].as_str();
+    if dir.is_empty()
+        || dir.starts_with('-')
+        || dir.contains('*')
+        || dir.contains('?')
+        || dir.contains('$')
+        || is_denied_sensitive_path_in_cwd(dir, base_cwd)
+    {
+        return None;
+    }
+    let effective = if dir.starts_with('/') || dir == "~" || dir.starts_with("~/") {
+        dir.to_string()
+    } else if let Some(base) = base_cwd {
+        Path::new(base).join(dir).to_string_lossy().into_owned()
+    } else {
+        dir.to_string()
+    };
+    if is_denied_sensitive_path(&effective) {
+        return None;
+    }
+    Some(effective)
+}
+
+fn rg_type_to_glob(ty: &str) -> Option<&'static str> {
+    match ty.trim().to_ascii_lowercase().as_str() {
+        "rust" | "rs" => Some("*.rs"),
+        "py" | "python" => Some("*.py"),
+        "ts" | "typescript" => Some("*.ts"),
+        "tsx" => Some("*.tsx"),
+        "js" | "javascript" => Some("*.js"),
+        "jsx" => Some("*.jsx"),
+        "md" | "markdown" => Some("*.md"),
+        "json" => Some("*.json"),
+        "toml" => Some("*.toml"),
+        "yaml" | "yml" => Some("*.yml"),
+        "sh" | "bash" => Some("*.sh"),
+        "css" => Some("*.css"),
+        "html" => Some("*.html"),
+        "c" => Some("*.c"),
+        "cpp" | "cxx" => Some("*.cpp"),
+        "h" | "header" => Some("*.h"),
+        "cuda" | "cu" => Some("*.cu"),
+        "go" => Some("*.go"),
+        "sql" => Some("*.sql"),
+        _ => None,
+    }
+}
+
+fn is_standard_vendor_exclude_path(pat: &str) -> bool {
+    let lower = pat.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "*node_modules*"
+            | "*/node_modules/*"
+            | "*target*"
+            | "*/target/*"
+            | "*.git*"
+            | "*/.git/*"
+            | "*venv*"
+            | "*/venv/*"
+            | "*.venv*"
+            | "*/.venv/*"
+            | "*__pycache__*"
+            | "*/__pycache__/*"
+            | "*dist*"
+            | "*/dist/*"
+            | "*build*"
+            | "*/build/*"
+    )
 }
 
 fn unit_name_re() -> &'static Regex {
@@ -934,7 +1257,10 @@ fn parse_pipe_filter(stage2_cmd: &str) -> Option<Value> {
                 {
                     n = args[i + 1].parse::<usize>().ok()?.min(200);
                     i += 2;
-                } else if let Some(rest) = a.strip_prefix("-n") {
+                } else if let Some(rest) = a
+                    .strip_prefix("--lines=")
+                    .or_else(|| a.strip_prefix("-n"))
+                {
                     if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
                         n = rest.parse::<usize>().ok()?.min(200);
                         i += 1;
@@ -969,31 +1295,58 @@ fn parse_pipe_filter(stage2_cmd: &str) -> Option<Value> {
             }
         }
         "sort" => {
-            if args
-                .iter()
-                .all(|a| matches!(a.as_str(), "-r" | "-u" | "-f" | "-n"))
-            {
-                Some(json!({
-                    "op": "sort",
-                    "reverse": args.iter().any(|a| a == "-r"),
-                    "unique": args.iter().any(|a| a == "-u"),
-                    "ignore_case": args.iter().any(|a| a == "-f"),
-                    "numeric": args.iter().any(|a| a == "-n"),
-                }))
-            } else {
-                None
+            let mut reverse = false;
+            let mut unique = false;
+            let mut ignore_case = false;
+            let mut numeric = false;
+            for a in args {
+                let Some(short) = a.strip_prefix('-') else {
+                    return None;
+                };
+                if short.is_empty() || short.starts_with('-') {
+                    return None;
+                }
+                for ch in short.chars() {
+                    match ch {
+                        'r' => reverse = true,
+                        'u' => unique = true,
+                        'f' => ignore_case = true,
+                        'n' => numeric = true,
+                        _ => return None,
+                    }
+                }
             }
+            Some(json!({
+                "op": "sort",
+                "reverse": reverse,
+                "unique": unique,
+                "ignore_case": ignore_case,
+                "numeric": numeric,
+            }))
         }
         "uniq" => {
-            if args.iter().all(|a| matches!(a.as_str(), "-c" | "-i")) {
-                Some(json!({
-                    "op": "uniq",
-                    "count": args.iter().any(|a| a == "-c"),
-                    "ignore_case": args.iter().any(|a| a == "-i"),
-                }))
-            } else {
-                None
+            let mut count = false;
+            let mut ignore_case = false;
+            for a in args {
+                let Some(short) = a.strip_prefix('-') else {
+                    return None;
+                };
+                if short.is_empty() || short.starts_with('-') {
+                    return None;
+                }
+                for ch in short.chars() {
+                    match ch {
+                        'c' => count = true,
+                        'i' => ignore_case = true,
+                        _ => return None,
+                    }
+                }
             }
+            Some(json!({
+                "op": "uniq",
+                "count": count,
+                "ignore_case": ignore_case,
+            }))
         }
         "grep" | "rg" => {
             if args
@@ -1005,14 +1358,51 @@ fn parse_pipe_filter(stage2_cmd: &str) -> Option<Value> {
             let mut ignore_case = false;
             let mut invert = false;
             let mut pos = Vec::new();
-            for a in args {
-                match a.as_str() {
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                match a {
                     "-i" | "--ignore-case" => ignore_case = true,
                     "-v" | "--invert-match" => invert = true,
-                    "-E" | "-F" | "-n" | "-H" | "--color=never" => {}
+                    "-e" | "--regexp" if i + 1 < args.len() => {
+                        pos.push(args[i + 1].as_str());
+                        i += 2;
+                        continue;
+                    }
+                    "-E"
+                    | "--extended-regexp"
+                    | "-F"
+                    | "--fixed-strings"
+                    | "-n"
+                    | "--line-number"
+                    | "-H"
+                    | "--with-filename"
+                    | "-h"
+                    | "--no-filename"
+                    | "-s"
+                    | "--no-messages"
+                    | "-w"
+                    | "--word-regexp"
+                    | "--color=never"
+                    | "--color=auto" => {}
+                    s if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 => {
+                        let short = &s[1..];
+                        if !short.chars().all(|c| {
+                            matches!(c, 'i' | 'v' | 'E' | 'F' | 'n' | 'H' | 'h' | 's' | 'w')
+                        }) {
+                            return None;
+                        }
+                        if short.contains('i') {
+                            ignore_case = true;
+                        }
+                        if short.contains('v') {
+                            invert = true;
+                        }
+                    }
                     s if s.starts_with('-') => return None,
-                    _ => pos.push(a.as_str()),
+                    _ => pos.push(a),
                 }
+                i += 1;
             }
             if pos.len() != 1 {
                 return None;
@@ -1083,7 +1473,7 @@ fn peel_leading_cd<'a>(cmd: &'a str, base_cwd: Option<&str>) -> Option<(Option<S
     let idx = split_idx?;
     let cd_part = trimmed[..idx].trim();
     let rest = trimmed[idx + 2..].trim();
-    if rest.is_empty() || shell_meta_re().is_match(cd_part) {
+    if rest.is_empty() || has_unquoted_shell_meta(cd_part) {
         return None;
     }
     let cd_toks = shlex_split(cd_part)?;
@@ -1201,12 +1591,12 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
 
     let cleaned = strip_safe_stderr_redirects(after_cd)?;
     let cmd_clean = cleaned.trim();
-    if cmd_clean.is_empty() || shell_meta_re().is_match(cmd_clean) {
+    if cmd_clean.is_empty() || has_unquoted_shell_meta(cmd_clean) {
         return None;
     }
 
     let parts = split_pipe_outside_quotes(cmd_clean)?;
-    if parts.len() > 3 {
+    if parts.len() > 4 {
         return None;
     }
     let (stage1, pipe_filter) = if parts.len() == 2 {
@@ -1216,14 +1606,16 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
             return None;
         }
         (s1, Some(pf))
-    } else if parts.len() == 3 {
-        let pf1 = parse_pipe_filter(&parts[1])?;
-        let pf2 = parse_pipe_filter(&parts[2])?;
+    } else if parts.len() >= 3 {
+        let mut pfs = Vec::with_capacity(parts.len() - 1);
+        for p in &parts[1..] {
+            pfs.push(parse_pipe_filter(p)?);
+        }
         let s1 = parts[0].trim();
         if s1.is_empty() {
             return None;
         }
-        (s1, Some(json!([pf1, pf2])))
+        (s1, Some(Value::Array(pfs)))
     } else {
         (cmd_clean, None)
     };
@@ -1426,31 +1818,109 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                 return None;
             }
             let mut ignore_case = false;
+            let mut smart_case = false;
             let mut fixed = false;
-            let mut glob: Option<&str> = None;
+            let mut glob: Option<String> = None;
+            let mut explicit_pattern: Option<&str> = None;
             let mut positional: Vec<&str> = Vec::new();
             let mut i = 0;
             while i < args.len() {
                 let a = args[i].as_str();
                 match a {
                     "-i" | "--ignore-case" => ignore_case = true,
+                    "-S" | "--smart-case" => smart_case = true,
                     "-F" | "--fixed-strings" => fixed = true,
-                    "-E" | "--extended-regexp" | "--line-number" | "--no-heading" => {}
-                    "-g" | "--glob" | "--include" if i + 1 < args.len() => {
-                        glob = Some(args[i + 1].as_str());
+                    "-E"
+                    | "--extended-regexp"
+                    | "-n"
+                    | "--line-number"
+                    | "--no-heading"
+                    | "-H"
+                    | "--with-filename"
+                    | "-h"
+                    | "--no-filename"
+                    | "-s"
+                    | "--no-messages"
+                    | "-w"
+                    | "--word-regexp"
+                    | "--color=never"
+                    | "--color=auto" => {}
+                    "-e" | "--regexp" if i + 1 < args.len() && explicit_pattern.is_none() => {
+                        explicit_pattern = Some(args[i + 1].as_str());
                         i += 2;
                         continue;
                     }
+                    "-g" | "--glob" | "--include" if i + 1 < args.len() => {
+                        let g = args[i + 1].as_str();
+                        // Prefer positive inclusion globs over vendor negative globs (`!target`, `!*.lock`)
+                        // which `tir_worker` already excludes.
+                        if !g.starts_with('!') || glob.is_none() {
+                            glob = Some(g.to_string());
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    s if s.starts_with("--glob=") || s.starts_with("--include=") => {
+                        let g = s.split_once('=').map(|(_, v)| v).unwrap_or("");
+                        if g.is_empty() {
+                            return None;
+                        }
+                        if !g.starts_with('!') || glob.is_none() {
+                            glob = Some(g.to_string());
+                        }
+                    }
+                    "-t" | "--type" if i + 1 < args.len() => {
+                        let mapped = rg_type_to_glob(args[i + 1].as_str())?;
+                        if glob.is_none() {
+                            glob = Some(mapped.to_string());
+                        } else {
+                            return None;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    s if s.starts_with("--type=") => {
+                        let ty = s.split_once('=').map(|(_, v)| v).unwrap_or("");
+                        let mapped = rg_type_to_glob(ty)?;
+                        if glob.is_none() {
+                            glob = Some(mapped.to_string());
+                        } else {
+                            return None;
+                        }
+                    }
+                    "-m" | "--max-count"
+                        if i + 1 < args.len()
+                            && !args[i + 1].is_empty()
+                            && args[i + 1].bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    s if s.starts_with("--max-count=") => {
+                        let v = s.split_once('=').map(|(_, v)| v).unwrap_or("");
+                        if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                            return None;
+                        }
+                    }
+                    "--" => {
+                        positional.extend(args[i + 1..].iter().map(String::as_str));
+                        break;
+                    }
                     s if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 => {
                         let short = &s[1..];
-                        if !short
-                            .chars()
-                            .all(|c| matches!(c, 'r' | 'R' | 'n' | 'i' | 'H' | 'E' | 'F'))
-                        {
+                        if !short.chars().all(|c| {
+                            matches!(
+                                c,
+                                'r' | 'R' | 'n' | 'i' | 'H' | 'h' | 'E' | 'F' | 's' | 'w' | 'S'
+                            )
+                        }) {
                             return None;
                         }
                         if short.contains('i') {
                             ignore_case = true;
+                        }
+                        if short.contains('S') {
+                            smart_case = true;
                         }
                         if short.contains('F') {
                             fixed = true;
@@ -1461,11 +1931,23 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                 }
                 i += 1;
             }
-            if positional.is_empty() || positional.len() > 2 {
-                return None;
+            let (pattern, target) = if let Some(pat) = explicit_pattern {
+                if positional.len() > 1 {
+                    return None;
+                }
+                (pat, positional.first().copied().unwrap_or(default_target))
+            } else {
+                if positional.is_empty() || positional.len() > 2 {
+                    return None;
+                }
+                (
+                    positional[0],
+                    positional.get(1).copied().unwrap_or(default_target),
+                )
+            };
+            if smart_case && !pattern.chars().any(|c| c.is_uppercase()) {
+                ignore_case = true;
             }
-            let pattern = positional[0];
-            let target = positional.get(1).copied().unwrap_or(default_target);
             if is_denied_sensitive_path_in_cwd(target, cwd) {
                 return None;
             }
@@ -1516,6 +1998,13 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
                 {
                     file_type = Some(args[i + 1].as_str());
                     i += 2;
+                } else if matches!(a, "-not" | "!")
+                    && i + 2 < args.len()
+                    && args[i + 1] == "-path"
+                    && is_standard_vendor_exclude_path(args[i + 2].as_str())
+                {
+                    // `tir_worker` `find` already skips standard vendor/build directories.
+                    i += 3;
                 } else {
                     return None;
                 }
@@ -1844,6 +2333,51 @@ pub fn classify_readonly_terminal(command: &str, cwd: Option<&str>) -> Option<Re
         }
         _ => None,
     }
+}
+
+/// Classify a single or compound (`;` / `&&`) strictly read-only `terminal` command into 1..=4
+/// parallelizable Tier-1 worker RPCs.
+///
+/// Harmless literal separator `echo` segments (`echo ---`, `echo "=== ..."`) are skipped and safe
+/// `cd <dir>` segments update `effective_cwd` for subsequent commands. If ANY non-separator
+/// segment is mutating, unknown, sensitive, or fails `classify_readonly_terminal`, returns `None`
+/// so the entire compound command passes cleanly through to the outer harness.
+pub fn classify_readonly_terminal_chain(
+    command: &str,
+    cwd: Option<&str>,
+) -> Option<Vec<(String, ReadOnlyRpc)>> {
+    let cmd_trimmed = command.trim();
+    if cmd_trimmed.is_empty() || cmd_trimmed.len() > 2000 {
+        return None;
+    }
+    // Fast path for single commands (including single `cd <dir> && <cmd>`).
+    if let Some(rpc) = classify_readonly_terminal(cmd_trimmed, cwd) {
+        return Some(vec![(cmd_trimmed.to_string(), rpc)]);
+    }
+    let segments = split_chain_outside_quotes(cmd_trimmed)?;
+    if segments.len() < 2 {
+        return None;
+    }
+    let mut effective_cwd: Option<String> = cwd.map(String::from);
+    let mut out: Vec<(String, ReadOnlyRpc)> = Vec::new();
+    for seg in segments {
+        if let Some(next_cwd) = parse_safe_cd_segment(&seg, effective_cwd.as_deref()) {
+            effective_cwd = Some(next_cwd);
+            continue;
+        }
+        if is_harmless_echo_separator(&seg) {
+            continue;
+        }
+        let rpc = classify_readonly_terminal(&seg, effective_cwd.as_deref())?;
+        out.push((seg, rpc));
+        if out.len() > 4 {
+            return None;
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------

@@ -18,8 +18,8 @@ use serde_json::{json, Value};
 
 use crate::batch::{default_max_batch_size, parse_tool_batch_json, TirBatchJournalEntry};
 use crate::security::{
-    classify_readonly_terminal, is_denied_sensitive_path, is_denied_sensitive_path_in_cwd,
-    is_readonly_execute_code,
+    build_cua_inspect_params, classify_readonly_terminal, classify_readonly_terminal_chain,
+    is_denied_sensitive_path, is_denied_sensitive_path_in_cwd, is_readonly_execute_code,
 };
 use crate::tier0::extract_calc_arg;
 use crate::worker_client::DEFAULT_WORKER_TIMEOUT;
@@ -52,6 +52,7 @@ pub const TIER1_KERNEL_NAMES: &[&str] = &[
     "fs_inspect",
     "kb_recall",
     "sys_probe",
+    "cua_inspect",
     "fork_think",
     "motor_consult",
     "motor_delegate",
@@ -948,7 +949,7 @@ impl TirSessionFsm {
             };
         }
 
-        // 2. Tier-1 native kernel syscalls (fs_inspect, kb_recall, sys_probe, fork_think, sandbox_*)
+        // 2. Tier-1 native kernel syscalls (fs_inspect, kb_recall, sys_probe, cua_inspect, fork_think, sandbox_*)
         if TIER1_KERNEL_NAMES.contains(&name) && !client_owned {
             if !self.config.kernel_enabled() {
                 return TirDispatchDecision::RefusedTier1 {
@@ -1072,6 +1073,25 @@ impl TirSessionFsm {
                 };
             }
 
+            if name == "cua_inspect" {
+                let params = match build_cua_inspect_params(&call.arguments) {
+                    Ok(p) => p,
+                    Err(reason) => {
+                        return TirDispatchDecision::RefusedTier1 {
+                            tool_name: call.name.clone(),
+                            reason,
+                        };
+                    }
+                };
+                let cua_tool = params["tool"].as_str().unwrap_or("").to_string();
+                return TirDispatchDecision::InterceptTier1 {
+                    tool_name: call.name.clone(),
+                    worker_method: "cua_inspect".to_string(),
+                    worker_params: params,
+                    summary: format!("cua_inspect({cua_tool})"),
+                };
+            }
+
             let mut params = call.arguments.clone();
             if !params.is_object() {
                 params = json!({});
@@ -1167,6 +1187,46 @@ impl TirSessionFsm {
                 "outer harness tool".to_string()
             },
         }
+    }
+
+    /// Like [`Self::decide`], but expands compound strictly read-only `terminal` chains
+    /// (`cmd1; echo ---; cmd2` or `cd dir && cmd1 && cmd2`, up to 4 commands) into multiple
+    /// parallel-eligible [`TirDispatchDecision::InterceptTier1`] decisions when all segments are
+    /// provably read-only and fit within remaining TIR call budget.
+    pub fn decide_many(&self, call: &ToolCall) -> Vec<TirDispatchDecision> {
+        let name = call.name.trim();
+        if name == "terminal" && self.config.intercept_enabled() {
+            let budget_left = self.config.max_tir_calls.saturating_sub(self.total_calls);
+            if budget_left > 0 {
+                if let Some(args) = call.arguments.as_object() {
+                    if let Some(cmd) = args.get("command").and_then(Value::as_str) {
+                        let cmd_cwd = args
+                            .get("workdir")
+                            .or_else(|| args.get("cwd"))
+                            .and_then(Value::as_str)
+                            .or(self.config.cwd.as_deref());
+                        if let Some(chain) = classify_readonly_terminal_chain(cmd, cmd_cwd) {
+                            if chain.len() <= budget_left {
+                                return chain
+                                    .into_iter()
+                                    .map(|(seg, rpc)| {
+                                        let seg_short: String =
+                                            seg.trim().chars().take(60).collect();
+                                        TirDispatchDecision::InterceptTier1 {
+                                            tool_name: call.name.clone(),
+                                            worker_method: rpc.method,
+                                            worker_params: rpc.params,
+                                            summary: format!("terminal[RO]({seg_short})"),
+                                        }
+                                    })
+                                    .collect();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        vec![self.decide(call)]
     }
 
     /// Record the results of a TIR pass (1 or more tool calls executed in the same speculative hop)

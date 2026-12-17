@@ -56,6 +56,29 @@ int32_t barbatos_cuda_memcpy_d2h_async(void* dst, const void* src, size_t bytes,
 int32_t barbatos_cuda_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream);
 const char* barbatos_cuda_last_error(void);
 
+// ---- CUDA Virtual Memory Management (VMM) for Dynamic Paged KV + CoW Sharing ----
+int32_t barbatos_vmm_granularity(int32_t device_id, size_t* out_granularity);
+int32_t barbatos_vmm_reserve(size_t aligned_bytes, size_t alignment, uint64_t* out_va);
+int32_t barbatos_vmm_free_va(uint64_t va, size_t aligned_bytes);
+int32_t barbatos_vmm_alloc_chunk(int32_t device_id, size_t chunk_bytes, uint64_t* out_handle);
+int32_t barbatos_vmm_release_chunk(uint64_t handle);
+int32_t barbatos_vmm_map(
+    uint64_t va,
+    size_t offset,
+    size_t chunk_bytes,
+    uint64_t handle,
+    int32_t device_id,
+    int32_t read_only
+);
+int32_t barbatos_vmm_set_access(
+    uint64_t va,
+    size_t offset,
+    size_t chunk_bytes,
+    int32_t device_id,
+    int32_t read_only
+);
+int32_t barbatos_vmm_unmap(uint64_t va, size_t offset, size_t chunk_bytes);
+
 int32_t barbatos_cuda_vec_add_f32(const float* a, const float* b, float* out, int32_t n, void* stream);
 
 // GPU-side batched argmax: out_ids[r] = argmax_j logits[r * vocab + j] (eliminates 800 KiB D2H on greedy decode!)
@@ -130,6 +153,39 @@ int32_t barbatos_apply_penalties_f32(
     const void* descs_dev,
     const int32_t* token_ids_dev,
     const uint16_t* token_counts_dev,
+    void* stream
+);
+
+// Fused in-place penalties + split-vocab argmax_part (+ full top-k/p sampling when sample_params_dev != NULL).
+// Eliminates 1 launch and 1 full logits pass at B=64; bit-exact vs unfused penalties + argmax/sample_topkp.
+int32_t barbatos_apply_penalties_and_argmax_part_f32(
+    float* logits,
+    int32_t* out_ids,
+    int32_t rows,
+    int32_t vocab,
+    const void* descs_dev,
+    const int32_t* token_ids_dev,
+    const uint16_t* token_counts_dev,
+    const void* sample_params_dev,
+    void* stream
+);
+
+// GPU-side CUDA-Graph-capturable exact Leviathan et al. speculative rejection sampling verification.
+// Handles mixed-temperature batches (inv_temp <= 0 -> exact greedy; inv_temp > 0 -> exact
+// acceptance min(1, p(d_i)/q(d_i)) + exact residual max(0, p(x) - q(x)) / Z + exact bonus p(x)).
+// `valid_drafts_dev`: optional [batch] i32 capping verifiable drafts per lane (nullable -> all k_steps-1).
+int32_t barbatos_spec_reject_verify_f32(
+    const float* verify_logits,
+    const int32_t* draft_ids,
+    const int32_t* draft_q_ids,
+    const float* draft_q_probs,
+    const int32_t* valid_drafts_dev,
+    const void* sample_params_dev,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t vocab,
+    int32_t* out_tokens,
+    int32_t* out_keep_lens,
     void* stream
 );
 
@@ -659,6 +715,45 @@ int32_t barbatos_moe_forward_overlay(
 // Runtime M_TILE override for large-batch NVFP4 MoE MMA (0 = auto heuristic, 32/64/128 = forced).
 void barbatos_set_moe_m_tile(int32_t m_tile);
 
+// Fused 1-launch MoE router BF16 GEMM + top-k softmax + grouped NVFP4/MXF4 prep (rows 1..=64).
+int32_t barbatos_moe_router_top8_prep_nvfp4_f32(
+    const uint16_t* w_router_bf16,
+    const float* x_f32,
+    float* router_logits_scratch,
+    int32_t* out_ids,
+    float* out_weights,
+    float* out_zero,
+    void* scratch_aux,
+    int32_t rows,
+    int32_t n_embd,
+    int32_t n_expert,
+    int32_t k,
+    int32_t prep_mode,
+    void* stream
+);
+
+// End-to-end fused Qwen4 NVFP4 MoE (router+top8+prep + up + down = 3 launches/layer, rows 1..=64).
+int32_t barbatos_moe_router_top8_forward_overlay_f32(
+    const uint16_t* w_router_bf16,
+    const float* x_f32,
+    float* router_logits_scratch,
+    int32_t* out_ids,
+    float* out_weights,
+    const uint64_t* expert_ptrs,
+    float* scratch_gu,
+    float* out_f32,
+    void* scratch_aux,
+    int32_t rows,
+    int32_t n_embd,
+    int32_t n_ff,
+    int32_t n_expert,
+    int32_t k,
+    int32_t quant_type,
+    float gate_softcap,
+    float up_softcap,
+    void* stream
+);
+
 // ---- DFlash2 Block-8 Speculative Drafter Kernels (dflash2.cu) ----
 
 int32_t barbatos_dflash2_make_mask(
@@ -1072,6 +1167,26 @@ int32_t barbatos_qwen4_gdn_conv_commit_batch_all_f32(
     void* stream
 );
 
+int32_t barbatos_qwen4_spec_accept_batch_i32(
+    const int32_t* flat_tokens,    // [batch * k_steps]
+    const int32_t* sample_out,     // [batch * k_steps]
+    int32_t* keep_lens,            // [batch]
+    int32_t batch,
+    int32_t k_steps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_ple_conv_commit_batch_f32(
+    const uint64_t* ple_ptrs,      // [batch]
+    const float* ple_conv_snaps,   // [batch, max_snaps, ple_step_elems]
+    const int32_t* keep_lens,      // [batch]
+    int32_t batch,
+    int32_t k_steps,
+    int32_t max_snaps,
+    int32_t ple_step_elems,
+    void* stream
+);
+
 int32_t barbatos_qwen4_qsa_prep_all_1row_f32(
     const float* q_proj,
     const float* k_proj,
@@ -1158,8 +1273,74 @@ int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_f32(
     void* stream
 );
 
-// Runtime QSA decode split-K selector (clamped to 8, 16, or 32; default 32).
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_multi_f32(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const void* slots_dev,
+    void* out_q8,
+    void* split_scratch,
+    const int32_t* pos_dev,
+    int32_t total_rows,
+    int32_t k_steps,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_multi_nvfp4_f32(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const void* slots_dev,
+    void* out_q8,
+    void* split_scratch,
+    const int32_t* pos_dev,
+    int32_t total_rows,
+    int32_t k_steps,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+);
+
+// Standalone Stage-0 sparse indexer entrypoints + scratch layout introspection (parity & bench).
+void barbatos_qwen4_qsa_scratch_sel_layout(
+    size_t* row_stride,
+    size_t* off_sel_blk,
+    size_t* off_sel_cnt
+);
+
+int32_t barbatos_qwen4_qsa_sparse_select_f32(
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    void* split_scratch,
+    int32_t rows,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t budget,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_sparse_select_batch_f32(
+    const float* idx_q,
+    const void* slots_dev,
+    void* split_scratch,
+    const int32_t* pos_dev,
+    int32_t total_rows,
+    int32_t k_steps,
+    int32_t budget,
+    void* stream
+);
+
+// Runtime QSA decode split-K selector (0 = batch-adaptive auto; explicit 8, 16, 32, or 64).
 void barbatos_set_qsa_split_k(int32_t split_k);
+
+// Runtime QSA decode radix indexer override (<0 = env default, 0 = legacy 64-bin, >0 = 1-pass FP16-radix).
+void barbatos_set_qsa_radix_decode(int32_t enabled);
+void barbatos_set_qsa_batch_shared_kv(int32_t enabled);
+void barbatos_set_qsa_prefill_sparse_2row(int32_t enabled);
 
 int32_t barbatos_moe_route_softmax_zero_1row(
     const float* logits,
@@ -1470,6 +1651,24 @@ int32_t barbatos_qwen4_ple_gather_f32(
     void* stream
 );
 
+int32_t barbatos_qwen4_ple_gather_q8_0_f32(
+    const uint8_t* table,
+    const uint64_t* row_ids,
+    float* out,
+    int32_t n_rows,
+    uint64_t total_rows,
+    void* stream
+);
+
+int32_t barbatos_qwen4_ple_gather_nvfp4_f32(
+    const uint8_t* table,
+    const uint64_t* row_ids,
+    float* out,
+    int32_t n_rows,
+    uint64_t total_rows,
+    void* stream
+);
+
 int32_t barbatos_qwen4_ple_gate_f32(
     const float* key_normed,
     const float* query_normed,
@@ -1631,6 +1830,43 @@ int32_t barbatos_qwen4_gdn_conv_commit_all_f32(
     void* stream
 );
 
+// Device-keep_len variants for single-lane (B=1) folded CUDA-Graph accept + commit
+// (saves pre-step ssm_base_all in-place when non-null for mid-block TIR rollback safety).
+int32_t barbatos_qwen4_gdn_commit_all_dev_keep_f32(
+    const uint64_t* ssm_ptrs,
+    float* ssm_base_all,
+    const float* gdn_log_all,
+    const int32_t* keep_len_dev,
+    int32_t n_lin,
+    int32_t max_rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_commit_all_dev_keep_fp16state_f32(
+    const uint64_t* ssm_ptrs,
+    float* ssm_base_all,
+    const float* gdn_log_all,
+    const int32_t* keep_len_dev,
+    int32_t n_lin,
+    int32_t max_rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_conv_commit_all_dev_keep_f32(
+    const uint64_t* conv_ptrs,
+    const float* conv_snaps_all,
+    const int32_t* keep_len_dev,
+    int32_t n_lin,
+    int32_t k_steps,
+    int32_t max_snaps,
+    int32_t conv_elems,
+    void* stream
+);
+
 int32_t barbatos_qwen4_hc_mean_f32(
     const float* h,
     float* out,
@@ -1691,6 +1927,329 @@ int32_t barbatos_qwen4_hc_up_q8_mix_q8_multi_f32(
     int32_t lowrank,
     void* stream
 );
+
+#if defined(__linux__)
+// CUDA BatchSpec only: 26,28,30,32 rows. HC dimensions 2048 x 4, rank 256.
+// acts: 256 x 48 bytes/row in, 64 x 48 bytes/row out; mixed and inject optional.
+int32_t barbatos_qwen4_hc_verify32_f32(
+    const void* down, const void* up, const uint16_t* inject,
+    const float* norm, void* acts, float* z, float* inj, float* mixed,
+    int32_t rows, void* stream);
+// hidden is FP32 [rows,512], NOT Q8_1. sig is FP32 [rows]. in/out widths 2048.
+int32_t barbatos_qwen4_shexp_verify32_f32(
+    const void* gate, const void* up, const void* down, const uint16_t* gate_inp,
+    const void* x_q8, const float* x, float* hidden, float* sig, float* out,
+    int32_t rows, int32_t out_dim, int32_t n_ff, int32_t in_dim, void* stream);
+// Single-pass 32-row Q8_0 preq verification GEMM (rows in {26,28,30,32}; out_dim >= 4096; in_dim % 128 == 0).
+int32_t barbatos_qwen4_gemm_preq_verify32_f32(
+    const void* w_q8_soa,
+    const void* x_q8_1,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
+// Single-pass 32-row 6-way Q6 verification GEMM (rows in {26,28,30,32}; in_dim % 128 == 0; d_i >= 0; total_t >= 200).
+int32_t barbatos_qwen4_gemm_q6_verify32_f32(
+    const void* w0, float* out0, int32_t d0,
+    const void* w1, float* out1, int32_t d1,
+    const void* w2, float* out2, int32_t d2,
+    const void* w3, float* out3, int32_t d3,
+    const void* w4, float* out4, int32_t d4,
+    const void* w5, float* out5, int32_t d5,
+    const void* x_q8_1,
+    int32_t rows,
+    int32_t in_dim,
+    void* stream
+);
+
+// ---- Packed 24-row speculative verification kernels (Linux CUDA only) ----
+typedef struct {
+    int32_t row_start;  // anchor row index in [0, total_rows)
+    int32_t row_len;    // 1 + depth_b in [1, 4] (1 => anchor-only)
+    int32_t snap_base;  // GDN conv snapshot offset in [0, total_snaps]; unused when row_len == 1
+    int32_t _pad;
+} BarbatosPackedLaneDesc; // 16 bytes, align 16
+
+int32_t barbatos_qwen4_ple_dilated_conv_add_packed_snap_f32(
+    float* h_inout,
+    const float* gated_raw,
+    const float* gated_normed,
+    const uint16_t* conv_w_f16,
+    const uint64_t* hist_ptrs,
+    float* hist_snaps_all,
+    const BarbatosPackedLaneDesc* lane_descs,
+    int32_t batch,
+    int32_t total_rows,
+    int32_t max_snaps,
+    int32_t C,
+    void* stream
+);
+
+int32_t barbatos_qwen4_ple_conv_commit_packed_f32(
+    const uint64_t* ple_ptrs,
+    const float* ple_conv_snaps,
+    const int32_t* keep_lens,
+    const BarbatosPackedLaneDesc* lane_descs,
+    int32_t batch,
+    int32_t max_snaps,
+    int32_t ple_step_elems,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_conv1d_silu_packed_snap_f32(
+    const float* qkv_in,
+    const float* conv_w,
+    const uint64_t* conv_ptrs,
+    float* conv_snaps_visit,
+    float* qkv_out,
+    const BarbatosPackedLaneDesc* lane_descs,
+    int32_t batch,
+    int32_t total_rows,
+    int32_t total_snaps,
+    int32_t conv_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_packed_log_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    float* gdn_log_visit,
+    float* out,
+    const BarbatosPackedLaneDesc* lane_descs,
+    int32_t batch,
+    int32_t total_rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_spec_accept_packed_i32(
+    const int32_t* flat_tokens,
+    const int32_t* sample_out,
+    int32_t* keep_lens,
+    const BarbatosPackedLaneDesc* lane_descs,
+    int32_t batch,
+    int32_t total_rows,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_commit_packed_all_f32(
+    const uint64_t* ssm_ptrs_all,
+    const float* gdn_log_all,
+    const int32_t* keep_lens,
+    const BarbatosPackedLaneDesc* lane_descs,
+    int32_t n_lin,
+    int32_t batch,
+    int32_t total_rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_conv_commit_packed_all_f32(
+    const uint64_t* conv_ptrs_all,
+    const float* conv_snaps_all,
+    const int32_t* keep_lens,
+    const BarbatosPackedLaneDesc* lane_descs,
+    int32_t n_lin,
+    int32_t batch,
+    int32_t total_snaps,
+    int32_t conv_elems,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_prep_all_packed_f32(
+    const float* q_proj,
+    const float* k_proj,
+    const float* v_proj,
+    const float* q_norm,
+    const float* k_norm,
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    float* q_out,
+    float* gate_out,
+    float* idx_q_out,
+    const void* slots_dev,
+    const int32_t* pos_dev,
+    const int32_t* row_start_len,
+    int32_t total_rows,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_prep_all_packed_nvfp4_f32(
+    const float* q_proj,
+    const float* k_proj,
+    const float* v_proj,
+    const float* q_norm,
+    const float* k_norm,
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    float* q_out,
+    float* gate_out,
+    float* idx_q_out,
+    const void* slots_dev,
+    const int32_t* pos_dev,
+    const int32_t* row_start_len,
+    int32_t total_rows,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+// Opt-in 32-row (rows 25..=32, even or odd) BF16 GEMM entry point for wide dense
+// shapes (MoE router 256x2048, PLE key 8192x2048, etc.): out_dim in 32..=8192, in_dim % 64 == 0,
+// 16-byte aligned w_bf16/x_f32. Default barbatos_bf16_gemm_f32 is unchanged.
+int32_t barbatos_bf16_gemm_32_f32(
+    const uint16_t* w_bf16,
+    const float* x_f32,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
+// Opt-in 32-row (rows 25..=32) Q8_0 preq attn_out GEMM entry point: out_dim in
+// 512..=4096, in_dim % 128 == 0, 16-byte aligned Q8_0 SoA / Q8_1 activations.
+int32_t barbatos_q8_0_soa_gemm_preq_outproj32_f32(
+    const void* w_q8_soa,
+    const void* x_q8_1,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
+
+// ---- 64-lane helper entry points (rows 25..=64, odd and even; Linux CUDA only) ----
+// HC two-launch path, same signature as verify32 but accepts 25..=64 rows.
+int32_t barbatos_qwen4_hc_batch64_f32(
+    const void* down, const void* up, const uint16_t* inject,
+    const float* norm, void* acts, float* z, float* inj, float* mixed,
+    int32_t rows, void* stream);
+// Shared expert: hidden is FP32 [rows,512], sig is FP32 [rows]; widths 2048.
+int32_t barbatos_qwen4_shexp_batch64_f32(
+    const void* gate, const void* up, const void* down, const uint16_t* gate_inp,
+    const void* x_q8, const float* x, float* hidden, float* sig, float* out,
+    int32_t rows, int32_t out_dim, int32_t n_ff, int32_t in_dim, void* stream);
+// Q8_0 preq GEMM for 25..=64 rows (out_dim >= 4096: nosmem<4>; else <1,4>).
+int32_t barbatos_qwen4_gemm_preq_batch64_f32(
+    const void* w_q8_soa,
+    const void* x_q8_1,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
+int32_t barbatos_q8_0_soa_gemm_preq_batch64_f32(
+    const void* w_q8_soa,
+    const void* x_q8_1,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
+// Six-way Q6 preq GEMM for 25..=64 rows (q6<4,2> across blockIdx.y).
+int32_t barbatos_qwen4_gemm_q6_batch64_f32(
+    const void* w0, float* out0, int32_t d0,
+    const void* w1, float* out1, int32_t d1,
+    const void* w2, float* out2, int32_t d2,
+    const void* w3, float* out3, int32_t d3,
+    const void* w4, float* out4, int32_t d4,
+    const void* w5, float* out5, int32_t d5,
+    const void* x_q8_1,
+    int32_t rows,
+    int32_t in_dim,
+    void* stream
+);
+// Wide BF16 GEMM for 25..=64 rows using bf16_gemm_rows8_mma_splitk_kernel.
+int32_t barbatos_bf16_gemm_64_f32(
+    const uint16_t* w_bf16,
+    const float* x_f32,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* stream
+);
+
+// Native Blackwell NVFP4 dense GEMM (qwen4_nvfp4_dense.cu).
+// w_nvfp4: [out_dim][in_dim/64][36] 36-byte NVFP4 blocks; x_f32: [rows, in_dim] FP32.
+// scratch: see barbatos_qwen4_nvfp4_dense_scratch_bytes(rows, in_dim).
+int32_t barbatos_qwen4_nvfp4_dense_gemm_f32(
+    const void* w_nvfp4,
+    float w_gscale,
+    const float* x_f32,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* scratch,
+    void* stream
+);
+// Same NVFP4 dense GEMM consuming pre-quantized 48-byte Barbatos SmemQ8_1 activations.
+int32_t barbatos_qwen4_nvfp4_dense_gemm_q8_1_f32(
+    const void* w_nvfp4,
+    float w_gscale,
+    const void* x_q8_1,
+    float* out_f32,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t in_dim,
+    void* scratch,
+    void* stream
+);
+size_t barbatos_qwen4_nvfp4_dense_scratch_bytes(int32_t rows, int32_t in_dim);
+size_t barbatos_qwen4_nvfp4_shexp_scratch_bytes(int32_t rows, int32_t in_dim, int32_t n_ff);
+// Fused NVFP4 shared expert: gate + up + SwiGLU + scalar_gate + down + residual add (3-4 launches total).
+int32_t barbatos_qwen4_nvfp4_shexp_fused_f32(
+    const void* w_gate_nvfp4,
+    float gs_gate,
+    const void* w_up_nvfp4,
+    float gs_up,
+    const void* w_down_nvfp4,
+    float gs_down,
+    const uint16_t* w_gate_inp_bf16,
+    const float* x_f32,
+    float* branch_out_inout,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t n_ff,
+    int32_t in_dim,
+    void* scratch,
+    void* stream
+);
+// Elementwise SwiGLU: out[i] = silu(gate[i]) * up[i] over n FP32 elements.
+int32_t barbatos_qwen4_nvfp4_dense_swiglu_f32(
+    const float* gate,
+    const float* up,
+    float* out,
+    int32_t n,
+    void* stream
+);
+#endif
 
 int32_t barbatos_qwen4_hc_up_q8_mix_preq_f32(
     const void* up_q8_soa,
@@ -1927,6 +2486,28 @@ int32_t barbatos_qdf2_select_batch(
     void* stream
 );
 
+// Sampled variant of barbatos_qdf2_select_batch for exact speculative rejection sampling.
+// `sample_params_dev`: [batch] array of BarbatosTopKpParams (32B each). When inv_temp > 0,
+// samples each draft token autoregressively from normalized top-16 q_d and writes the exact
+// 16-entry (token_id, q_prob) distribution to draft_q_ids_out / draft_q_probs_out.
+int32_t barbatos_qdf2_select_sampled_batch(
+    const int32_t* meta_dev,
+    const int32_t* cand,
+    const float* tail_lse,
+    const float* g,
+    const uint16_t* pred,
+    const uint16_t* succ,
+    const void* sample_params_dev,
+    int32_t batch,
+    int32_t n_drafts,
+    float cap,
+    int32_t* ids_out,
+    float* conf_out,
+    int32_t* draft_q_ids_out,
+    float* draft_q_probs_out,
+    void* stream
+);
+
 int32_t barbatos_qdf2_pack_taps_q8_1_indexed(
     const float* tap,
     int32_t tap_stride_rows,
@@ -1962,6 +2543,121 @@ int32_t barbatos_qdf2_top16_mapped(
     void* scratch,
     int32_t* cand_out,
     float* tail_lse_out,
+    void* stream
+);
+
+// Penalty-safe mapped draft logit penalty pass for `BARBATOS_QWEN4_DFLASH2_SPECIAL_MAP=1`.
+// Columns `[0, base_rows)` identity-map to token IDs `0..base_rows-1`; columns `[base_rows, n_cols)`
+// (up to 256 entries) map via `special_tok_ids_dev[0 .. n_cols - base_rows - 1]` (e.g., `col_map + base_rows`).
+// Applies identical ban/repetition/presence/frequency penalties as `barbatos_apply_penalties_f32`
+// without aliasing unmapped mid-vocab IDs onto special-token columns.
+int32_t barbatos_qdf2_apply_penalties_mapped_f32(
+    float* logits,
+    int32_t rows,
+    int32_t n_cols,
+    int32_t base_rows,
+    const int32_t* special_tok_ids_dev,
+    const void* descs_dev,
+    const int32_t* token_ids_dev,
+    const uint16_t* token_counts_dev,
+    void* stream
+);
+
+// FP16 Tensor Core m16n8k16 GQA-8 DFlash2 block attention (1 CTA per (kv_head, b, split_k),
+// 4x fewer KV ring reads than scalar) with configurable active output rows per block (1..=8).
+int32_t barbatos_qdf2_block_attn_q8_tc_batch(
+    const float* q_rot,
+    const uint64_t* k_rings_dev,
+    const uint64_t* v_rings_dev,
+    const int32_t* meta_dev,
+    int32_t batch,
+    int32_t cap,
+    int32_t window,
+    int32_t out_rows_per_blk,
+    void* out_q8,
+    void* stream
+);
+
+int32_t barbatos_qdf2_block_attn_q8_tc(
+    const float* q_rot,
+    const uint16_t* k_ring,
+    const uint16_t* v_ring,
+    const int32_t* meta_dev,
+    int32_t cap,
+    int32_t window,
+    int32_t out_rows_per_blk,
+    void* out_q8,
+    void* stream
+);
+
+int32_t barbatos_qdf2_block_attn_q8_batch_rows(
+    const float* q_rot,
+    const uint64_t* k_rings_dev,
+    const uint64_t* v_rings_dev,
+    const int32_t* meta_dev,
+    int32_t batch,
+    int32_t cap,
+    int32_t window,
+    int32_t out_rows_per_blk,
+    void* out_q8,
+    void* stream
+);
+
+int32_t barbatos_qdf2_conv2_pre_q8_strided(
+    const float* z,
+    const float* dyn,
+    const float* base,
+    int32_t batch,
+    int32_t rows_per_blk,
+    void* act_q8_out,
+    void* stream
+);
+
+int32_t barbatos_qdf2_conv2_post_add_norm_q8_strided(
+    const float* z,
+    const float* dyn,
+    const float* base,
+    float* x,
+    const float* norm_w,
+    float eps,
+    int32_t batch,
+    int32_t rows_per_blk,
+    int32_t dyn_stride_per_blk,
+    float* xn_out,
+    void* act_q8_out,
+    void* stream
+);
+
+// General O(1) inverse-mapped logit penalties for arbitrary frequency-ranked draft col_maps.
+int32_t barbatos_qdf2_apply_penalties_invmap_f32(
+    float* logits,
+    int32_t rows,
+    int32_t n_cols,
+    int32_t n_vocab,
+    const int32_t* tok_to_col_dev,
+    const void* descs_dev,
+    const int32_t* token_ids_dev,
+    const uint16_t* token_counts_dev,
+    void* stream
+);
+
+int32_t barbatos_qdf2_gather_q8_soa_rows(
+    const void* src_q8_soa,
+    int32_t src_rows,
+    const int32_t* col_map_dev,
+    int32_t dst_rows,
+    int32_t dim,
+    void* dst_q8_soa,
+    void* stream
+);
+
+int32_t barbatos_qdf2_gather_nvfp4_rows(
+    const void* src_nvfp4,
+    int32_t src_rows,
+    const int32_t* col_map_dev,
+    int32_t dst_rows,
+    int32_t row_bytes,
+    void* dst_nvfp4,
     void* stream
 );
 
@@ -2045,6 +2741,1140 @@ int32_t barbatos_vit_sdpa_f32(
     void* stream
 );
 
+
+// Explicit FP32 WY-16 prefill entry (reference/parity testing only; same math as
+// barbatos_qwen4_gdn_recurrence_f32's rows>=32 branch).
+int32_t barbatos_qwen4_gdn_prefill_wy16_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+// Opt-in FP16 recurrent-state entry points (BARBATOS_QWEN4_GDN_STATE_FP16=1).
+// They read/write the GDN state matrix as packed __half (2 bytes/element) while
+// keeping all recurrence math in FP32 registers. Existing FP32 entry points above
+// are unchanged. `ssm_state`/`ssm_ptrs` buffers must be allocated at half size
+// (`num_v_heads * 128 * 128 * 2` bytes per visit/head).
+int32_t barbatos_qwen4_gdn_recurrence_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_1row_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_prefill_wy16_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_prefill_wy32_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_log_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const float* ssm_state,
+    float* gdn_log_visit,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_commit_all_fp16state_f32(
+    const uint64_t* ssm_ptrs,
+    float* ssm_base_all,
+    const float* gdn_log_all,
+    int32_t n_lin,
+    int32_t max_rows,
+    int32_t keep_len,
+    int32_t from_base,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_batch_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    float* out,
+    int32_t batch,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t batch,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_batch_log_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    float* gdn_log_visit,
+    float* out,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_commit_batch_all_fp16state_f32(
+    const uint64_t* ssm_ptrs_all,
+    const float* gdn_log_all,
+    const int32_t* keep_lens,
+    int32_t n_lin,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    void* stream
+);
+
+// Runtime V_SPLITS override for GDN testing/benchmarking: -1 = env/default, 0 = force 1, 1 = auto, 2/4 = force.
+void barbatos_qwen4_gdn_set_vsplit_override(int32_t mode);
+
+// Fused single-slot GDN recurrence + per-head RMSNorm + sigmoid(z_gate) + Q8_1 quantization (supports V_SPLITS=4/2/1).
+int32_t barbatos_qwen4_gdn_recurrence_norm_gate_q8_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_norm_gate_q8_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+// Fused single-slot speculative log-only GDN recurrence + RMSNorm + sigmoid(z_gate) + Q8_1.
+int32_t barbatos_qwen4_gdn_recurrence_log_norm_gate_q8_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const float* ssm_state,
+    float* gdn_log_visit,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_log_norm_gate_q8_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const float* ssm_state,
+    float* gdn_log_visit,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+// Fused BatchSpec log-only GDN recurrence + RMSNorm + sigmoid(z_gate) + Q8_1 (supports V_SPLITS=4/2/1).
+int32_t barbatos_qwen4_gdn_recurrence_batch_log_norm_gate_q8_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    float* gdn_log_visit,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_batch_log_norm_gate_q8_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    float* gdn_log_visit,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+typedef struct BarbatosQwen4DraftBridgeMeta {
+    int32_t anchor;
+    int32_t prev0;
+    int32_t prev1;
+    int32_t eos_id;
+    int32_t gpu_lane_idx;
+    int32_t pad;
+} BarbatosQwen4DraftBridgeMeta;
+
+typedef struct BarbatosQwen4PleHashConst {
+    int64_t multipliers[3];
+    int64_t vocab_sizes[16];
+    int64_t offsets[16];
+} BarbatosQwen4PleHashConst;
+
+int32_t barbatos_qwen4_bridge_draft_to_verify(
+    const BarbatosQwen4DraftBridgeMeta* meta,
+    const int32_t* df2_ids,
+    const int32_t* lkp_drafts,
+    const int32_t* df2_q_ids,
+    const float* df2_q_probs,
+    int32_t* tok_ids_out,
+    uint64_t* ple_row_ids_out,
+    int32_t* reject_draft_ids_out,
+    int32_t* reject_q_ids_out,
+    float* reject_q_probs_out,
+    const BarbatosQwen4PleHashConst* ple_const,
+    int32_t batch,
+    int32_t n_drafts,
+    int32_t n_vocab,
+    int32_t use_rejection,
+    void* stream
+);
+
+// Slot-agnostic / dynamic-position indirect prefill helpers for CUDA-Graphed Bucketed Piggyback.
+int32_t barbatos_qwen4_ple_dilated_conv_add_indirect_f32(
+    float* h_inout,
+    const float* gated_raw,
+    const float* gated_normed,
+    const uint16_t* conv_w_f16,
+    const uint64_t* hist_ptr_dev,
+    int32_t rows,
+    int32_t C,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_conv1d_silu_indirect_f32(
+    const float* qkv_in,
+    const float* conv_w,
+    const uint64_t* conv_state_ptr_dev,
+    float* qkv_out,
+    int32_t rows,
+    int32_t conv_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_recurrence_indirect_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_state_ptr_dev,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_recurrence_fp16state_indirect_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_state_ptr_dev,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_qsa_kv_commit_slot_dpos_f32(
+    const float* k_proj,
+    const float* v_proj,
+    const float* k_norm,
+    const void* slot_dev,
+    const int32_t* pos_dev,
+    int32_t rows,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+int32_t barbatos_qwen4_qsa_kv_commit_slot_dpos_nvfp4_f32(
+    const float* k_proj,
+    const float* v_proj,
+    const float* k_norm,
+    const void* slot_dev,
+    const int32_t* pos_dev,
+    int32_t rows,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+int32_t barbatos_qwen4_qsa_indexer_prep_slot_dpos_f32(
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    float* idx_q_out,
+    const void* slot_dev,
+    const int32_t* pos_dev,
+    int32_t rows,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+int32_t barbatos_qwen4_qsa_attn_gate_prefill_slot_dpos_f32(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const void* slot_dev,
+    const int32_t* pos_dev,
+    float* out,
+    void* split_scratch,
+    int32_t rows,
+    int32_t regime,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t budget,
+    void* stream
+);
+int32_t barbatos_qwen4_qsa_attn_gate_prefill_slot_dpos_nvfp4_f32(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const void* slot_dev,
+    const int32_t* pos_dev,
+    float* out,
+    void* split_scratch,
+    int32_t rows,
+    int32_t regime,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t budget,
+    void* stream
+);
+int32_t barbatos_qwen4_qsa_prefill_2stage_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    float* out,
+    void* split_scratch,
+    size_t split_scratch_bytes,
+    int32_t rows,
+    int32_t pos_start,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t budget,
+    void* stream
+);
+int32_t barbatos_qwen4_qsa_prefill_2stage_nvfp4_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const uint8_t* k_scl,
+    const uint8_t* v_scl,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    float* out,
+    void* split_scratch,
+    size_t split_scratch_bytes,
+    int32_t rows,
+    int32_t pos_start,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t budget,
+    void* stream
+);
+int32_t barbatos_qwen4_qsa_prep_all_dpos_multi_f32(
+    const float* q_proj,
+    const float* k_proj,
+    const float* v_proj,
+    const float* q_norm,
+    const float* k_norm,
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    float* q_out,
+    float* gate_out,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    float* idx_q_out,
+    float* idx_k_raw_cache,
+    uint8_t* idx_k_blk_cache,
+    void* split_scratch,
+    int32_t rows,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t max_ctx,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+int32_t barbatos_qwen4_qsa_prep_all_dpos_multi_nvfp4_f32(
+    const float* q_proj,
+    const float* k_proj,
+    const float* v_proj,
+    const float* q_norm,
+    const float* k_norm,
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    float* q_out,
+    float* gate_out,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    uint8_t* k_scl,
+    uint8_t* v_scl,
+    float* idx_q_out,
+    float* idx_k_raw_cache,
+    uint8_t* idx_k_blk_cache,
+    void* split_scratch,
+    int32_t rows,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t max_ctx,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_dpos_prezeroed_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    void* out_q8,
+    void* split_scratch,
+    int32_t rows,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+);
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_dpos_prezeroed_nvfp4_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const uint8_t* k_scl,
+    const uint8_t* v_scl,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    void* out_q8,
+    void* split_scratch,
+    int32_t rows,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+);
+
+// Runtime test/benchmark override for BARBATOS_QWEN4_DENSE_CTA_FIX (-1=env/default, 0=off, 1=on).
+int32_t barbatos_qwen4_dense_cta_fix_set_override(int32_t mode);
+
+// Direct TF32 vs BF16 Tensor Core WY32 GDN prefill entry points (parity & benchmarking).
+int32_t barbatos_qwen4_gdn_prefill_wy32_tf32_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_prefill_wy32_tf32_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_prefill_wy32_bf16_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_prefill_wy32_bf16_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+// Fused prefill WY32(BF16 TC)/WY16 + per-head RMSNorm + sigmoid(z) + Q8_1 quantization.
+int32_t barbatos_qwen4_gdn_prefill_norm_gate_q8_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* gdn_out_scratch,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_prefill_norm_gate_q8_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    float* gdn_out_scratch,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+// Fused conv1d_silu + GDN recurrence + per-head RMSNorm + sigmoid(z) + Q8_1 quantization
+// for Single (K=1), Batch (B=1..64), and BatchSpec (K=2..8).
+int32_t barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_f32(
+    const float* qkv_raw,
+    const float* conv_w,
+    float* conv_state,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_fp16state_f32(
+    const float* qkv_raw,
+    const float* conv_w,
+    float* conv_state,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    float* ssm_state,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_batch_f32(
+    const float* qkv_raw,
+    const float* conv_w,
+    const uint64_t* conv_ptrs,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t batch,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_batch_fp16state_f32(
+    const float* qkv_raw,
+    const float* conv_w,
+    const uint64_t* conv_ptrs,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t batch,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_conv_recurrence_batch_log_norm_gate_q8_f32(
+    const float* qkv_raw,
+    const float* conv_w,
+    const uint64_t* conv_ptrs,
+    float* conv_snaps_visit,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    float* gdn_log_visit,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+int32_t barbatos_qwen4_gdn_conv_recurrence_batch_log_norm_gate_q8_fp16state_f32(
+    const float* qkv_raw,
+    const float* conv_w,
+    const uint64_t* conv_ptrs,
+    float* conv_snaps_visit,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const uint64_t* ssm_ptrs,
+    float* gdn_log_visit,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t batch,
+    int32_t k_steps,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+// ---- DDTree + Twig Hybrid Tree Speculative Decoding (Qwen4 B=1, T <= 24, branches <= 4, depth <= 8) ----
+#define BARBATOS_QWEN4_TREE_MAX_NODES 24
+#define BARBATOS_QWEN4_TREE_MAX_BRANCHES 4
+#define BARBATOS_QWEN4_TREE_MAX_DEPTH 8
+
+typedef struct BarbatosQwen4TreeMeta {
+    int32_t n_nodes;             // 1..=24
+    int32_t n_branches;          // 1..=4
+    int32_t tok_ids[24];         // tok_ids[0] = anchor
+    int8_t  parent[24];          // parent[0] = -1, parent[u] < u (topological order)
+    int8_t  depth[24];           // depth[0] = 0, depth[u] in 0..=7
+    uint32_t tree_mask[24];      // ancestor bitmask incl. self (bit v set iff v is ancestor of u or v == u)
+    int8_t  anc3[24][3];         // GDN 4-tap conv1d ancestor indices ({-3,-2,-1} pre-tree or [0..23] in-tree)
+    int8_t  anc9[24][9];         // PLE dilation-3 conv ancestor indices ({-9..-1} pre-tree or [0..23] in-tree)
+    int8_t  branch_nodes[4][8];  // root-to-leaf node sequence per branch (branch_nodes[b][0] = 0)
+    int8_t  branch_lens[4];      // length of each branch (1..=8)
+    int8_t  owner_branch[24];    // smallest branch index owning node u (zero write races)
+    int8_t  child_offset[24];    // start offset in children[] for node u's children
+    int8_t  child_count[24];     // number of children of node u
+    int8_t  children[24];        // packed child node indices
+    float   node_prob[24];       // conditional draft prob q(tok[u] | parent[u]), node_prob[0] = 1.0f
+    int32_t _pad;                // pad to exact 768 bytes (16-byte aligned)
+} BarbatosQwen4TreeMeta;
+
+int32_t barbatos_qdf2_select_tree_f32(
+    const int32_t* meta_dev,
+    const int32_t* cand,
+    const float* tail_lse,
+    const float* g,
+    const uint16_t* pred,
+    const uint16_t* succ,
+    int32_t n_drafts,
+    int32_t tree_nodes,
+    int32_t max_branches,
+    float cap,
+    BarbatosQwen4TreeMeta* out_tree,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_prep_tree_f32(
+    const float* q_proj,
+    const float* k_proj,
+    const float* v_proj,
+    const float* q_norm,
+    const float* k_norm,
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    float* q_out,
+    float* gate_out,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    float* idx_q_out,
+    float* idx_k_tree_save,
+    void* split_scratch,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    int32_t tree_nodes,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t max_ctx,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_prep_tree_nvfp4_f32(
+    const float* q_proj,
+    const float* k_proj,
+    const float* v_proj,
+    const float* q_norm,
+    const float* k_norm,
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    float* q_out,
+    float* gate_out,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    uint8_t* k_scl,
+    uint8_t* v_scl,
+    float* idx_q_out,
+    float* idx_k_tree_save,
+    void* split_scratch,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    int32_t tree_nodes,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t max_ctx,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_attn_gate_tree_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    float* out,
+    void* out_q8,
+    void* split_scratch,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    int32_t tree_nodes,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_attn_gate_tree_nvfp4_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const uint8_t* k_scl,
+    const uint8_t* v_scl,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    float* out,
+    void* out_q8,
+    void* split_scratch,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    int32_t tree_nodes,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_tree_compact_kv_f32(
+    const void* qsa_slots_dev,
+    const uint64_t* idx_k_norm_ptrs_dev,
+    const float* idx_k_tree_save_all,
+    const int32_t* accepted_nodes_dev,
+    const int32_t* keep_len_dev,
+    int32_t keep_len_host,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_qsa,
+    int32_t max_tree_nodes,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_tree_compact_kv_nvfp4_f32(
+    const void* qsa_slots_dev,
+    const uint64_t* idx_k_norm_ptrs_dev,
+    const float* idx_k_tree_save_all,
+    const int32_t* accepted_nodes_dev,
+    const int32_t* keep_len_dev,
+    int32_t keep_len_host,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_qsa,
+    int32_t max_tree_nodes,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_conv1d_silu_tree_f32(
+    const float* qkv_in,
+    const float* conv_w,
+    const float* conv_state,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    float* conv_snaps,
+    float* qkv_out,
+    int32_t tree_nodes,
+    int32_t C,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_tree_log_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const float* ssm_state,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    float* gdn_log_visit,
+    float* out,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t tree_nodes,
+    int32_t max_branches,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_recurrence_tree_log_fp16state_f32(
+    const float* qkv_silu,
+    const float* alpha,
+    const float* beta_raw,
+    const float* ssm_a,
+    const float* dt_bias,
+    const float* ssm_state,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    float* gdn_log_visit,
+    float* out,
+    const float* z_gate,
+    const float* norm_w,
+    void* out_q8,
+    float rms_eps,
+    int32_t tree_nodes,
+    int32_t max_branches,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_commit_tree_all_f32(
+    const uint64_t* ssm_ptrs,
+    float* ssm_base_all,
+    const float* gdn_log_all,
+    const int32_t* accepted_nodes_dev,
+    const int32_t* keep_len_dev,
+    int32_t keep_len_host,
+    int32_t n_lin,
+    int32_t max_rows,
+    int32_t from_base,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_commit_tree_all_fp16state_f32(
+    const uint64_t* ssm_ptrs,
+    float* ssm_base_all,
+    const float* gdn_log_all,
+    const int32_t* accepted_nodes_dev,
+    const int32_t* keep_len_dev,
+    int32_t keep_len_host,
+    int32_t n_lin,
+    int32_t max_rows,
+    int32_t from_base,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t head_dim,
+    void* stream
+);
+
+int32_t barbatos_qwen4_gdn_conv_commit_tree_all_f32(
+    const uint64_t* conv_ptrs,
+    const float* conv_snaps_all,
+    const int32_t* accepted_nodes_dev,
+    const int32_t* keep_len_dev,
+    int32_t keep_len_host,
+    int32_t n_lin,
+    int32_t max_nodes,
+    int32_t conv_elems,
+    void* stream
+);
+
+int32_t barbatos_qwen4_ple_tree_row_ids_u64(
+    const BarbatosQwen4TreeMeta* tree_meta,
+    const int32_t* prev_ctx_dev,
+    int32_t prev0_host,
+    int32_t prev1_host,
+    int32_t eos_id,
+    const BarbatosQwen4PleHashConst* ple_const,
+    int32_t tree_nodes,
+    int32_t n_vocab,
+    int32_t* tok_ids_out,
+    uint64_t* ple_row_ids_out,
+    void* stream
+);
+
+int32_t barbatos_qwen4_ple_dilated_conv_add_tree_f32(
+    float* h_inout,
+    const float* gated_raw,
+    const float* gated_normed,
+    const uint16_t* conv_w_f16,
+    const float* hist,
+    float* hist_snaps,
+    const BarbatosQwen4TreeMeta* tree_meta,
+    int32_t tree_nodes,
+    int32_t C,
+    void* stream
+);
+
+int32_t barbatos_qwen4_ple_conv_commit_tree_f32(
+    float* hist,
+    const float* hist_snaps,
+    const int32_t* accepted_nodes_dev,
+    const int32_t* keep_len_dev,
+    int32_t keep_len_host,
+    int32_t max_nodes,
+    int32_t C,
+    void* stream
+);
+
+int32_t barbatos_spec_tree_accept_greedy_i32(
+    const BarbatosQwen4TreeMeta* tree_meta,
+    const int32_t* argmax_ids,
+    int32_t* accepted_nodes_out,
+    int32_t* accepted_tokens_out,
+    int32_t* keep_len_out,
+    void* stream
+);
 
 #ifdef __cplusplus
 }
