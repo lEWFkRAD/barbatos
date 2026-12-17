@@ -116,7 +116,7 @@ The background hillclimber is off by default. It runs only under one of two trig
 The atomic swap of `~/.config/barbatos/active-profile.json` happens only if both conditions hold:
 
 1. The parity canary passes against the live serving instance. The canary is the same parity check `barbatos_tune.py verify-live` runs.
-2. The composite score improves by at least 1 percent over the current active profile. The composite score is the weighted scorecard output from `scripts/barbatos-scorecard.py` under the installed preset weights.
+2. The composite score improves by at least 1 percent over the current active profile. The composite score is the weighted micro-scorecard output from `tools/barbatos_tune.py` under the installed preset weights.
 
 If either condition fails, the trial artifacts are discarded. The active profile is left byte-identical. The swap is written atomically via temp file plus rename, same as the installer flow. A winning trial writes a new receipt with `provenance.source` set to `background-hillclimb:<date>` and `provenance.status` set per the promotion rule in section 4.
 
