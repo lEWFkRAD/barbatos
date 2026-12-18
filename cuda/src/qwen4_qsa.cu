@@ -344,6 +344,7 @@ __global__ void __launch_bounds__(256) qwen4_qsa_q_prep_kernel(
     const size_t src_base = ((size_t)r * n_head + h) * (2 * head_dim);
     const size_t dst_base = ((size_t)r * n_head + h) * head_dim;
 
+    barbatos_pdl_wait();
     const float qv = q_proj[src_base + d];
     gate_out[dst_base + d] = q_proj[src_base + head_dim + d];
 
@@ -375,6 +376,7 @@ __global__ void __launch_bounds__(256) qwen4_qsa_q_prep_kernel(
         out_v = (d < half) ? (x0 * cv - x1 * sv) : (x1 * cv + x0 * sv);
     }
     q_out[dst_base + d] = out_v;
+    barbatos_pdl_launch_dependents();
 }
 
 // Prepare K & V and commit to contiguous KV buffer `k_cache/v_cache[max_ctx, n_head_kv, head_dim]`.
@@ -418,6 +420,7 @@ __global__ void __launch_bounds__(256) qwen4_qsa_kv_commit_kernel(
     const size_t src_base = ((size_t)r * n_head_kv + hk) * head_dim;
     const size_t dst_base = ((size_t)pos * n_head_kv + hk) * head_dim;
 
+    barbatos_pdl_wait();
     const float kv = k_proj[src_base + d];
     if (NVFP4) {
         nvfp4_store_elem(v_cache, v_scl, v_proj[src_base + d], pos, hk, n_head_kv, d);
@@ -456,6 +459,7 @@ __global__ void __launch_bounds__(256) qwen4_qsa_kv_commit_kernel(
     } else {
         k_cache[dst_base + d] = f32_to_fp8_e4m3(out_v);
     }
+    barbatos_pdl_launch_dependents();
 }
 
 // QSA Indexer key compression + query prep:
@@ -6262,9 +6266,9 @@ int32_t barbatos_qwen4_qsa_q_prep_f32(
 ) {
     if (rows <= 0 || n_head <= 0) return 0;
     if (head_dim != 256 || pos_start < 0) return (int32_t)cudaErrorInvalidValue;
-    qwen4_qsa_q_prep_kernel<<<(unsigned)((int64_t)rows * n_head), 256, 0, (cudaStream_t)stream>>>(
-        q_proj, q_norm, q_out, gate_out, pos_start, nullptr, n_head, head_dim, n_rot, rope_theta, eps);
-    return (int32_t)cudaGetLastError();
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_qsa_q_prep_kernel, dim3((unsigned)((int64_t)rows * n_head)), dim3(256), 0, stream,
+        q_proj, q_norm, q_out, gate_out, pos_start, (const int32_t*)nullptr, n_head, head_dim, n_rot, rope_theta, eps);
 }
 
 int32_t barbatos_qwen4_qsa_q_prep_dpos_f32(
@@ -6283,9 +6287,9 @@ int32_t barbatos_qwen4_qsa_q_prep_dpos_f32(
 ) {
     if (rows <= 0 || n_head <= 0) return 0;
     if (head_dim != 256) return (int32_t)cudaErrorInvalidValue;
-    qwen4_qsa_q_prep_kernel<<<(unsigned)((int64_t)rows * n_head), 256, 0, (cudaStream_t)stream>>>(
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_qsa_q_prep_kernel, dim3((unsigned)((int64_t)rows * n_head)), dim3(256), 0, stream,
         q_proj, q_norm, q_out, gate_out, 0, pos_dev, n_head, head_dim, n_rot, rope_theta, eps);
-    return (int32_t)cudaGetLastError();
 }
 
 int32_t barbatos_qwen4_qsa_kv_commit_f32(
@@ -6306,9 +6310,9 @@ int32_t barbatos_qwen4_qsa_kv_commit_f32(
 ) {
     if (rows <= 0 || n_head_kv <= 0) return 0;
     if (head_dim != 256 || pos_start < 0) return (int32_t)cudaErrorInvalidValue;
-    qwen4_qsa_kv_commit_kernel<false><<<(unsigned)((int64_t)rows * n_head_kv), 256, 0, (cudaStream_t)stream>>>(
-        k_proj, v_proj, k_norm, k_cache, v_cache, nullptr, nullptr, pos_start, nullptr, max_ctx, n_head_kv, head_dim, n_rot, rope_theta, eps);
-    return (int32_t)cudaGetLastError();
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_qsa_kv_commit_kernel<false>, dim3((unsigned)((int64_t)rows * n_head_kv)), dim3(256), 0, stream,
+        k_proj, v_proj, k_norm, k_cache, v_cache, (uint8_t*)nullptr, (uint8_t*)nullptr, pos_start, (const int32_t*)nullptr, max_ctx, n_head_kv, head_dim, n_rot, rope_theta, eps, (const QsaBatchSlot*)nullptr);
 }
 
 int32_t barbatos_qwen4_qsa_kv_commit_nvfp4_f32(
@@ -6331,9 +6335,9 @@ int32_t barbatos_qwen4_qsa_kv_commit_nvfp4_f32(
 ) {
     if (rows <= 0 || n_head_kv <= 0) return 0;
     if (head_dim != 256 || pos_start < 0 || k_scl == nullptr || v_scl == nullptr) return (int32_t)cudaErrorInvalidValue;
-    qwen4_qsa_kv_commit_kernel<true><<<(unsigned)((int64_t)rows * n_head_kv), 256, 0, (cudaStream_t)stream>>>(
-        k_proj, v_proj, k_norm, k_cache, v_cache, k_scl, v_scl, pos_start, nullptr, max_ctx, n_head_kv, head_dim, n_rot, rope_theta, eps);
-    return (int32_t)cudaGetLastError();
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_qsa_kv_commit_kernel<true>, dim3((unsigned)((int64_t)rows * n_head_kv)), dim3(256), 0, stream,
+        k_proj, v_proj, k_norm, k_cache, v_cache, k_scl, v_scl, pos_start, (const int32_t*)nullptr, max_ctx, n_head_kv, head_dim, n_rot, rope_theta, eps, (const QsaBatchSlot*)nullptr);
 }
 
 int32_t barbatos_qwen4_qsa_kv_commit_dpos_f32(
@@ -6354,9 +6358,9 @@ int32_t barbatos_qwen4_qsa_kv_commit_dpos_f32(
 ) {
     if (rows <= 0 || n_head_kv <= 0) return 0;
     if (head_dim != 256) return (int32_t)cudaErrorInvalidValue;
-    qwen4_qsa_kv_commit_kernel<false><<<(unsigned)((int64_t)rows * n_head_kv), 256, 0, (cudaStream_t)stream>>>(
-        k_proj, v_proj, k_norm, k_cache, v_cache, nullptr, nullptr, 0, pos_dev, max_ctx, n_head_kv, head_dim, n_rot, rope_theta, eps);
-    return (int32_t)cudaGetLastError();
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_qsa_kv_commit_kernel<false>, dim3((unsigned)((int64_t)rows * n_head_kv)), dim3(256), 0, stream,
+        k_proj, v_proj, k_norm, k_cache, v_cache, (uint8_t*)nullptr, (uint8_t*)nullptr, 0, pos_dev, max_ctx, n_head_kv, head_dim, n_rot, rope_theta, eps, (const QsaBatchSlot*)nullptr);
 }
 
 int32_t barbatos_qwen4_qsa_kv_commit_dpos_nvfp4_f32(
@@ -6379,9 +6383,9 @@ int32_t barbatos_qwen4_qsa_kv_commit_dpos_nvfp4_f32(
 ) {
     if (rows <= 0 || n_head_kv <= 0) return 0;
     if (head_dim != 256 || k_scl == nullptr || v_scl == nullptr) return (int32_t)cudaErrorInvalidValue;
-    qwen4_qsa_kv_commit_kernel<true><<<(unsigned)((int64_t)rows * n_head_kv), 256, 0, (cudaStream_t)stream>>>(
-        k_proj, v_proj, k_norm, k_cache, v_cache, k_scl, v_scl, 0, pos_dev, max_ctx, n_head_kv, head_dim, n_rot, rope_theta, eps);
-    return (int32_t)cudaGetLastError();
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_qsa_kv_commit_kernel<true>, dim3((unsigned)((int64_t)rows * n_head_kv)), dim3(256), 0, stream,
+        k_proj, v_proj, k_norm, k_cache, v_cache, k_scl, v_scl, 0, pos_dev, max_ctx, n_head_kv, head_dim, n_rot, rope_theta, eps, (const QsaBatchSlot*)nullptr);
 }
 
 int32_t barbatos_qwen4_qsa_indexer_prep_f32(
@@ -7594,10 +7598,10 @@ int32_t barbatos_qwen4_qsa_kv_commit_slot_dpos_f32(
     if (head_dim != 256 || !k_proj || !v_proj || !k_norm || !slot_dev || !pos_dev) {
         return (int32_t)cudaErrorInvalidValue;
     }
-    qwen4_qsa_kv_commit_kernel<false><<<(unsigned)((int64_t)rows * n_head_kv), 256, 0, (cudaStream_t)stream>>>(
-        k_proj, v_proj, k_norm, nullptr, nullptr, nullptr, nullptr, 0, pos_dev, 0,
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_qsa_kv_commit_kernel<false>, dim3((unsigned)((int64_t)rows * n_head_kv)), dim3(256), 0, stream,
+        k_proj, v_proj, k_norm, (uint8_t*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr, 0, pos_dev, 0,
         n_head_kv, head_dim, n_rot, rope_theta, eps, (const QsaBatchSlot*)slot_dev);
-    return (int32_t)cudaGetLastError();
 }
 
 int32_t barbatos_qwen4_qsa_kv_commit_slot_dpos_nvfp4_f32(
@@ -7619,10 +7623,10 @@ int32_t barbatos_qwen4_qsa_kv_commit_slot_dpos_nvfp4_f32(
     if (head_dim != 256 || !k_proj || !v_proj || !k_norm || !slot_dev || !pos_dev) {
         return (int32_t)cudaErrorInvalidValue;
     }
-    qwen4_qsa_kv_commit_kernel<true><<<(unsigned)((int64_t)rows * n_head_kv), 256, 0, (cudaStream_t)stream>>>(
-        k_proj, v_proj, k_norm, nullptr, nullptr, nullptr, nullptr, 0, pos_dev, 0,
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_qsa_kv_commit_kernel<true>, dim3((unsigned)((int64_t)rows * n_head_kv)), dim3(256), 0, stream,
+        k_proj, v_proj, k_norm, (uint8_t*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr, 0, pos_dev, 0,
         n_head_kv, head_dim, n_rot, rope_theta, eps, (const QsaBatchSlot*)slot_dev);
-    return (int32_t)cudaGetLastError();
 }
 
 int32_t barbatos_qwen4_qsa_indexer_prep_slot_dpos_f32(

@@ -398,6 +398,7 @@ __global__ void __launch_bounds__(32) qwen4_bridge_draft_to_verify_kernel(
 
     const BarbatosQwen4DraftBridgeMeta m = meta[bi];
     const int gpu_lane = m.gpu_lane_idx;
+    barbatos_pdl_wait();
 
     if (tid == 0) {
         s_hist[0] = m.prev0;
@@ -473,6 +474,7 @@ __global__ void __launch_bounds__(32) qwen4_bridge_draft_to_verify_kernel(
             }
         }
     }
+    barbatos_pdl_launch_dependents();
 }
 
 }  // namespace
@@ -682,7 +684,12 @@ int32_t barbatos_qwen4_bridge_draft_to_verify(
     if (ple_const != nullptr) {
         pc = *ple_const;
     }
-    qwen4_bridge_draft_to_verify_kernel<<<dim3((unsigned)batch), dim3(32), 0, (cudaStream_t)stream>>>(
+    return (int32_t)barbatos_launch_pdl(
+        qwen4_bridge_draft_to_verify_kernel,
+        dim3((unsigned)batch),
+        dim3(32),
+        0,
+        stream,
         meta,
         df2_ids,
         lkp_drafts,
@@ -699,7 +706,6 @@ int32_t barbatos_qwen4_bridge_draft_to_verify(
         n_vocab,
         use_rejection
     );
-    return (int32_t)cudaGetLastError();
 }
 
 }  // extern "C"
