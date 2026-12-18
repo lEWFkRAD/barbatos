@@ -879,10 +879,8 @@ impl Qwen4PeerRuntime {
                 let toks_slice =
                     unsafe { std::slice::from_raw_parts(pr.tokens_ptr, pr.tokens_len) };
                 let r = exec
-                    .forward_chunk_with_taps_and_overlay(slot_ref, toks_slice, false, false, None);
-                if r.is_ok() {
-                    let _ = exec.stream.sync();
-                }
+                    .forward_chunk_with_taps_and_overlay(slot_ref, toks_slice, false, false, None)
+                    .and_then(|()| exec.stream.sync().map_err(anyhow::Error::from));
                 exec.loop_cfg.passes = orig_passes;
                 r
             };
@@ -1808,16 +1806,20 @@ impl Qwen4PeerRuntime {
                 if let Some(g) = self.slots[i].try_lock() {
                     if g.vmm_paged
                         && g.kv_physical_bytes() > 0
-                        && is_stale_stateless_slot(
-                            g.session_id.is_some(),
-                            g.last_used_unix,
-                            now_unix,
-                            stateless_ttl,
-                        )
+                        && (g.stateless_vision
+                            || is_stale_stateless_slot(
+                                g.session_id.is_some(),
+                                g.last_used_unix,
+                                now_unix,
+                                stateless_ttl,
+                            ))
                     {
                         // When plenty of VRAM is free, don't wipe the sole surviving copy of a
                         // warm system-prompt `prefix_snap` if it isn't safely held in `prefix_pool`.
-                        let unpooled_sys_snap = plenty_vram
+                        // Stateless vision turns are always reclaimed because their unique image KV
+                        // never produces prefix hits.
+                        let unpooled_sys_snap = !g.stateless_vision
+                            && plenty_vram
                             && g.prefix_snap.as_ref().is_some_and(|ps| {
                                 ps.pos > 0
                                     && ps.tokens.len() == ps.pos
@@ -1841,7 +1843,7 @@ impl Qwen4PeerRuntime {
                             continue;
                         }
                         if let Some(exec) = self.exec.try_lock() {
-                            if slot.reset(&exec.stream).is_ok() {
+                            if slot.reset_for_reclaim(&exec.stream).is_ok() {
                                 reclaimed_slots += 1;
                                 reclaimed_bytes += phys;
                                 if let Some(hint) = self.slot_pos_hints.get(idx) {
@@ -1910,7 +1912,7 @@ impl Qwen4PeerRuntime {
                     continue;
                 }
                 let exec = self.exec.lock();
-                if slot.reset(&exec.stream).is_ok() {
+                if slot.reset_for_reclaim(&exec.stream).is_ok() {
                     reclaimed_slots += 1;
                     reclaimed_bytes += phys;
                     if let Some(hint) = self.slot_pos_hints.get(idx) {
