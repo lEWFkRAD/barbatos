@@ -790,6 +790,11 @@ impl Qwen4Executor {
             } => {
                 #[cfg(target_os = "linux")]
                 {
+                    if gdn_fp16 {
+                        anyhow::bail!(
+                            "PackedSpec GDN recurrence is incompatible with BARBATOS_QWEN4_GDN_STATE_FP16=1"
+                        );
+                    }
                     let b_len = slots.len();
                     let conv_ptrs = unsafe {
                         (self.scratch.batch_gdn_ptrs.as_ptr() as *const u64).add(lin_idx * b_len)

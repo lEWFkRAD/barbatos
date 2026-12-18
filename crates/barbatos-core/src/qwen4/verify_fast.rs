@@ -251,27 +251,13 @@ mod tests {
 
     #[test]
     fn latched_mode_matches_process() {
+        let cfg = super::super::runtime_config::global();
         let p = Paths::configured();
-        assert_eq!(
-            p.hc,
-            std::env::var("BARBATOS_QWEN4_VERIFY_HC32").as_deref() == Ok("1")
-        );
-        assert_eq!(
-            p.shared,
-            std::env::var("BARBATOS_QWEN4_VERIFY_SHEXP32").as_deref() == Ok("1")
-        );
-        assert_eq!(
-            p.head,
-            std::env::var("BARBATOS_QWEN4_VERIFY_HEAD32").as_deref() == Ok("1")
-        );
-        assert_eq!(
-            p.gemm,
-            std::env::var("BARBATOS_QWEN4_VERIFY_GEMM32").as_deref() == Ok("1")
-        );
-        assert_eq!(
-            bf16_gemm32_enabled(),
-            std::env::var("BARBATOS_QWEN4_VERIFY_BF16_32").as_deref() == Ok("1")
-        );
+        assert_eq!(p.hc, cfg.verify_hc32);
+        assert_eq!(p.shared, cfg.verify_shexp32);
+        assert_eq!(p.head, cfg.verify_head32);
+        assert_eq!(p.gemm, cfg.verify_gemm32);
+        assert_eq!(bf16_gemm32_enabled(), cfg.verify_bf16_32);
     }
 
     #[test]

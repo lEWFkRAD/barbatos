@@ -6,8 +6,8 @@ use barbatos_cuda_sys::CudaGraphExec;
 use crate::qwen4::graph_probe::{Bank as GraphBank, Shape as GraphShape};
 
 use super::super::graphs::{
-    cuda_free_vram_bytes, evict_one_prefer_pred, graph_capture_min_free_bytes, has_free_vram_bytes,
-    needs_batch_lane_grow, qwen4_graphs_enabled, QWEN4_MAX_MIXED_GRAPH_CACHE,
+    cuda_free_vram_bytes, graph_capture_min_free_bytes, has_free_vram_bytes, needs_batch_lane_grow,
+    qwen4_graphs_enabled, QWEN4_MAX_MIXED_GRAPH_CACHE,
 };
 use super::super::sampling::{Qwen4SamplingParams, SampleTopKpParamsGpu};
 use super::super::scratch::compute_ple_row_ids;
@@ -19,10 +19,10 @@ use super::super::{Qwen4Executor, QWEN4_MAX_BATCH_DECODE, QWEN4_QSA_MAX_IDX_BLOC
 use super::ForwardChunkOpts;
 
 /// Returns `true` when `(p_len, b_len)` lands in one of the aligned bucketed piggyback
-/// shapes (`M = P + B ∈ {128, 256}`, with `p_len > 8` so prefill takes the 2-stage QSA path).
+/// shapes (`M = P + B ∈ {128, 256, 512}`, with `p_len > 8` so prefill takes the 2-stage QSA path).
 #[inline]
 pub(crate) fn is_graphed_piggyback_bucket(p_len: usize, b_len: usize) -> bool {
-    p_len > 8 && b_len >= 1 && matches!(p_len.saturating_add(b_len), 128 | 256)
+    p_len > 8 && b_len >= 1 && matches!(p_len.saturating_add(b_len), 128 | 256 | 512)
 }
 
 /// Classify QSA prefill regime for a CUDA-Graphed bucketed piggyback step:
@@ -460,7 +460,7 @@ impl Qwen4Executor {
                 GraphShape::new(GraphBank::Piggyback, p_len + b_len, b_len, qsa_regime != 0);
             let n_vocab = self.weights.geometry.n_vocab as i32;
             let mut ran_via_graph = false;
-            if let Some(graph) = self.mixed_graphs.get(&graph_key) {
+            if let Some(graph) = self.mixed_graphs.get_touch(&graph_key) {
                 graph.launch(&self.stream)?;
                 self.graph_probe.hit(shape);
                 self.batch_graph_replays += 1;
@@ -517,13 +517,13 @@ impl Qwen4Executor {
                     match exec {
                         Ok(exec) => {
                             let before_insert = self.mixed_graphs.len().saturating_add(1);
-                            evict_one_prefer_pred(
-                                &mut self.mixed_graphs,
+                            self.mixed_graphs.evict_lru_for_insert(
+                                &graph_key,
                                 QWEN4_MAX_MIXED_GRAPH_CACHE,
-                                |_| false,
                             );
                             exec.launch(&self.stream)?;
-                            self.mixed_graphs.insert(graph_key, exec);
+                            self.mixed_graphs
+                                .insert_mru(graph_key, exec, QWEN4_MAX_MIXED_GRAPH_CACHE);
                             self.graph_probe.filled(
                                 shape,
                                 measurement,
