@@ -150,6 +150,7 @@ pub(crate) struct Qwen4LoopGuard {
     budget: Option<usize>,
     per_hop_budget: Option<usize>,
     cumulative_budget: Option<usize>,
+    reopened: usize,
     wrapped_think: bool,
     last_in_think: bool,
     answered: bool,
@@ -192,6 +193,7 @@ impl Qwen4LoopGuard {
             budget: clean,
             per_hop_budget: clean,
             cumulative_budget: cum_budget,
+            reopened: 0,
             wrapped_think: false,
             last_in_think: initial_in_think,
             answered: false,
@@ -206,6 +208,22 @@ impl Qwen4LoopGuard {
         }
     }
 
+    pub(crate) fn draft_room(&self, thinking: bool) -> usize {
+        if !thinking {
+            return usize::MAX;
+        }
+        if self.wrapped_think {
+            return REASONING_POST_WRAP_REOPEN_CAP.saturating_sub(self.reopened);
+        }
+        self.budget
+            .unwrap_or(usize::MAX)
+            .saturating_sub(self.reasoning_tokens)
+            .min(
+                self.cumulative_budget
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(self.total_reasoning_tokens),
+            )
+    }
     pub(crate) fn note_content(&mut self, piece: &str) {
         if !piece.trim().is_empty() {
             self.answered = true;
@@ -235,6 +253,7 @@ impl Qwen4LoopGuard {
     pub(crate) fn reset_for_tir_hop(&mut self) {
         self.reset_window();
         self.reasoning_tokens = 0;
+        self.reopened = 0;
         self.wrapped_think = false;
         self.budget = self.per_hop_budget;
     }
@@ -301,6 +320,18 @@ impl Qwen4LoopGuard {
         if in_think {
             self.reasoning_tokens += 1;
             self.total_reasoning_tokens += 1;
+            if self.wrapped_think {
+                self.reopened += 1;
+                if self.reopened >= REASONING_POST_WRAP_REOPEN_CAP && !in_tool_call && allow_wrap {
+                    self.reset_window();
+                    self.reopened = 0;
+                    self.last_in_think = false;
+                    return Qwen4GuardAction::ForceCloseThink {
+                        reason: "reopened_thought_after_wrap",
+                        detail: REASONING_POST_WRAP_REOPEN_CAP,
+                    };
+                }
+            }
         }
         let rep_hit = self.detector.push_and_check(tok);
         let hop_budget_hit = in_think
@@ -348,8 +379,14 @@ impl Qwen4LoopGuard {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReasoningGuardAction {
     None,
-    WrapToModelHeader { reason: &'static str, detail: usize },
-    ForceOpenAnswer { include_end_msg: bool, reason: &'static str },
+    WrapToModelHeader {
+        reason: &'static str,
+        detail: usize,
+    },
+    ForceOpenAnswer {
+        include_end_msg: bool,
+        reason: &'static str,
+    },
 }
 
 #[derive(Debug)]
@@ -536,6 +573,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reopened_think_is_bounded() {
+        let mut g = Qwen4LoopGuard::new(Some(1), true);
+        assert!(matches!(
+            g.on_token(1, true, true),
+            Qwen4GuardAction::ForceCloseThink { .. }
+        ));
+        for i in 0..REASONING_POST_WRAP_REOPEN_CAP {
+            assert_eq!(
+                g.on_token(10 + i as u32, true, false),
+                Qwen4GuardAction::None
+            );
+        }
+        assert!(matches!(
+            g.on_token(999, true, true),
+            Qwen4GuardAction::ForceCloseThink {
+                reason: "reopened_thought_after_wrap",
+                ..
+            }
+        ));
+    }
     #[test]
     fn forces_think_close_on_budget_and_stops_on_post_wrap_loop() {
         let mut g = Qwen4LoopGuard::new(Some(10), true);

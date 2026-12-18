@@ -28,6 +28,40 @@ use crate::security::redact_secrets;
 /// Default RPC call timeout (2.5 seconds).
 pub const DEFAULT_WORKER_TIMEOUT: Duration = Duration::from_millis(2500);
 
+/// Default worker-side subprocess budgets for the sandbox execution methods
+/// (mirroring `tir_shadow.py`: `sandbox_test` default 6s / cap 10s;
+/// `sandbox_shell` default 8s / cap 15s).
+pub const SANDBOX_TEST_DEFAULT_TIMEOUT_S: f64 = 6.0;
+pub const SANDBOX_SHELL_DEFAULT_TIMEOUT_S: f64 = 8.0;
+/// Upper bound on any client-side method-aware timeout.
+pub const MAX_METHOD_AWARE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Grace period added on top of the requested sandbox subprocess timeout.
+pub const SANDBOX_TIMEOUT_GRACE: Duration = Duration::from_secs(3);
+
+/// Compute the effective RPC timeout for a worker method. Mutating sandbox execution methods
+/// (`sandbox_test`, `sandbox_shell`) are allowed to run for `requested_timeout_s + 3s`
+/// (capped at 20s) so the client does not abandon an execution the worker is still running.
+pub fn method_aware_timeout(method: &str, params: &Value, base: Duration) -> Duration {
+    match method {
+        "sandbox_test" | "sandbox_shell" => {
+            let default_s = if method == "sandbox_test" {
+                SANDBOX_TEST_DEFAULT_TIMEOUT_S
+            } else {
+                SANDBOX_SHELL_DEFAULT_TIMEOUT_S
+            };
+            let requested_s = params
+                .get("timeout_s")
+                .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+                .filter(|v| *v > 0.0)
+                .unwrap_or(default_s);
+            let requested = Duration::from_secs_f64(requested_s.min(30.0));
+            let with_grace = requested.saturating_add(SANDBOX_TIMEOUT_GRACE);
+            base.max(with_grace).min(MAX_METHOD_AWARE_TIMEOUT)
+        }
+        _ => base,
+    }
+}
+
 /// Default maximum pooled concurrent Unix-socket connections to `tir_worker.py`.
 pub const DEFAULT_WORKER_POOL_SIZE: usize = 8;
 
@@ -417,6 +451,7 @@ impl TirWorkerClient {
         } else {
             json!({})
         };
+        let timeout = method_aware_timeout(method, &params_obj, timeout);
         let mut payload = serde_json::to_vec(&json!({
             "method": method,
             "params": params_obj,
@@ -663,6 +698,35 @@ mod pool_tests {
     use tokio::net::TcpListener;
     #[cfg(unix)]
     use tokio::net::UnixListener;
+
+    #[test]
+    fn method_aware_timeout_extends_sandbox_calls_only() {
+        let base = Duration::from_millis(2500);
+        assert_eq!(
+            method_aware_timeout("fs_inspect", &json!({}), base),
+            base
+        );
+        // No timeout_s given: sandbox_test uses 6s + 3s grace = 9s.
+        assert_eq!(
+            method_aware_timeout("sandbox_test", &json!({}), base),
+            Duration::from_secs(9)
+        );
+        // No timeout_s given: sandbox_shell uses 8s + 3s grace = 11s.
+        assert_eq!(
+            method_aware_timeout("sandbox_shell", &json!({}), base),
+            Duration::from_secs(11)
+        );
+        // Explicit timeout_s is honored plus grace.
+        assert_eq!(
+            method_aware_timeout("sandbox_test", &json!({"timeout_s": 10}), base),
+            Duration::from_secs(13)
+        );
+        // Capped at 20s.
+        assert_eq!(
+            method_aware_timeout("sandbox_shell", &json!({"timeout_s": 60}), base),
+            MAX_METHOD_AWARE_TIMEOUT
+        );
+    }
 
     #[tokio::test]
     async fn loopback_tcp_transport_roundtrip_and_rejects_non_loopback() {

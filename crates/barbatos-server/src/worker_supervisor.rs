@@ -41,6 +41,7 @@ const CHILD_ENV_ALLOWLIST: &[&str] = &[
     "LANG",
     "LC_ALL",
     "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
     "TMPDIR",
 ];
 
@@ -94,6 +95,42 @@ pub fn default_tir_pythonpath() -> String {
             .into_owned();
     }
     "basalt-tir-rsi/kernel".to_string()
+}
+
+/// Default local Hindsight API URL handed to `tir_worker.py` when no override is set.
+pub const DEFAULT_HINDSIGHT_URL: &str = "http://127.0.0.1:9177";
+
+/// Resolve the `--hindsight-url` passed to `tir_worker.py` from `BARBATOS_HINDSIGHT_URL`
+/// or `HINDSIGHT_URL`, defaulting to `http://127.0.0.1:9177`. Explicit disable values
+/// (`0`, `off`, `false`, `none`, `disabled`) suppress the flag.
+pub fn resolve_hindsight_url() -> Option<String> {
+    for key in ["BARBATOS_HINDSIGHT_URL", "HINDSIGHT_URL"] {
+        if let Ok(v) = std::env::var(key) {
+            let t = v.trim();
+            if !t.is_empty() {
+                let low = t.to_ascii_lowercase();
+                if matches!(low.as_str(), "0" | "off" | "false" | "none" | "disabled") {
+                    return None;
+                }
+                return Some(t.trim_end_matches('/').to_string());
+            }
+        }
+    }
+    Some(DEFAULT_HINDSIGHT_URL.to_string())
+}
+
+/// Resolve the optional `--hindsight-bank` from `BARBATOS_HINDSIGHT_BANK` or
+/// `HINDSIGHT_BANK`; omitted when unset so the worker uses its own default bank.
+pub fn resolve_hindsight_bank() -> Option<String> {
+    for key in ["BARBATOS_HINDSIGHT_BANK", "HINDSIGHT_BANK"] {
+        if let Ok(v) = std::env::var(key) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Configuration for `TirWorkerSupervisor`.
@@ -631,8 +668,14 @@ fn spawn_tokio_worker(script_path: &Path, socket_path: &Path, pythonpath: &str) 
     let mut cmd = TokioCommand::new("python3");
     cmd.arg(script_path)
         .arg("--socket")
-        .arg(socket_path)
-        .env_clear();
+        .arg(socket_path);
+    if let Some(url) = resolve_hindsight_url() {
+        cmd.arg("--hindsight-url").arg(url);
+    }
+    if let Some(bank) = resolve_hindsight_bank() {
+        cmd.arg("--hindsight-bank").arg(bank);
+    }
+    cmd.env_clear();
     for key in CHILD_ENV_ALLOWLIST {
         if let Some(val) = std::env::var_os(key) {
             cmd.env(key, val);
@@ -667,8 +710,14 @@ fn spawn_sync_worker(script_path: &Path, socket_path: &Path, pythonpath: &str) -
     let mut cmd = Command::new("python3");
     cmd.arg(script_path)
         .arg("--socket")
-        .arg(socket_path)
-        .env_clear();
+        .arg(socket_path);
+    if let Some(url) = resolve_hindsight_url() {
+        cmd.arg("--hindsight-url").arg(url);
+    }
+    if let Some(bank) = resolve_hindsight_bank() {
+        cmd.arg("--hindsight-bank").arg(bank);
+    }
+    cmd.env_clear();
     for key in CHILD_ENV_ALLOWLIST {
         if let Some(val) = std::env::var_os(key) {
             cmd.env(key, val);
@@ -852,6 +901,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn hindsight_url_and_bank_resolution_defaults() {
+        // Default URL is always passed when no explicit override is configured.
+        if std::env::var("BARBATOS_HINDSIGHT_URL").is_err() && std::env::var("HINDSIGHT_URL").is_err() {
+            assert_eq!(
+                resolve_hindsight_url().as_deref(),
+                Some(DEFAULT_HINDSIGHT_URL)
+            );
+            assert_eq!(DEFAULT_HINDSIGHT_URL, "http://127.0.0.1:9177");
+        }
+        // Bank is optional and absent unless configured.
+        if std::env::var("BARBATOS_HINDSIGHT_BANK").is_err() && std::env::var("HINDSIGHT_BANK").is_err() {
+            assert!(resolve_hindsight_bank().is_none());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn reuses_already_running_socket_without_spawning() {
@@ -888,7 +953,7 @@ mod tests {
             r#"import argparse, os, signal, socket, sys, time
 ap = argparse.ArgumentParser()
 ap.add_argument("--socket", required=True)
-args = ap.parse_args()
+args, _ = ap.parse_known_args()
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.bind(args.socket)
 sock.listen(4)
@@ -945,7 +1010,7 @@ sock.close()
                 r#"import argparse, os, signal, socket
 ap = argparse.ArgumentParser()
 ap.add_argument("--socket", required=True)
-args = ap.parse_args()
+args, _ = ap.parse_known_args()
 with open({starts_path:?}, "a") as f:
     f.write(f"{{os.getpid()}}\n")
 with open({leaked_path:?}, "w") as f:

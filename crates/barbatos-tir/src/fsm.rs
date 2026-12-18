@@ -11,6 +11,7 @@
 //! - Modesty-compatible inline SSE telemetry formatting matching `TirEventParser` in `modesty-core`.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,8 @@ pub const TIER1_KERNEL_NAMES: &[&str] = &[
     "kb_recall",
     "sys_probe",
     "cua_inspect",
+    "sight_pointer",
+    "sight_read_region",
     "fork_think",
     "motor_consult",
     "motor_delegate",
@@ -240,6 +243,11 @@ pub struct TirSessionConfig {
     pub mode: TirMode,
     pub tier1_authorized: bool,
     pub cwd: Option<String>,
+    /// Roots that read-only outer-tool interception is allowed to touch. When empty,
+    /// `BARBATOS_TIR_ALLOWED_ROOTS` (`:`-separated) or `$HOME` is used, matching
+    /// `tir_policy.TirPolicy`'s default root. Calls resolving outside these roots are
+    /// passed through to the outer harness instead of being intercepted.
+    pub allowed_roots: Vec<PathBuf>,
     pub client_tool_names: HashSet<String>,
     pub calc_enabled: bool,
     pub kv_rollback_enabled: bool,
@@ -273,6 +281,7 @@ impl Default for TirSessionConfig {
             mode: TirMode::Off,
             tier1_authorized: false,
             cwd: None,
+            allowed_roots: Vec::new(),
             client_tool_names: HashSet::new(),
             calc_enabled: true,
             kv_rollback_enabled: true,
@@ -860,6 +869,38 @@ impl TirSessionFsm {
         }
     }
 
+    /// Effective allowed-root set for read-only outer-tool interception.
+    /// Explicit config roots win; otherwise `BARBATOS_TIR_ALLOWED_ROOTS` (`:`-separated),
+    /// otherwise `$HOME` (matching the Python worker's `TirPolicy` default).
+    pub fn effective_allowed_roots(&self) -> Vec<PathBuf> {
+        if !self.config.allowed_roots.is_empty() {
+            return self
+                .config
+                .allowed_roots
+                .iter()
+                .map(|p| resolve_path_best_effort(p, None))
+                .collect();
+        }
+        if let Ok(raw) = std::env::var("BARBATOS_TIR_ALLOWED_ROOTS") {
+            let roots: Vec<PathBuf> = raw
+                .split(':')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| resolve_path_best_effort(Path::new(s), None))
+                .collect();
+            if !roots.is_empty() {
+                return roots;
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return vec![resolve_path_best_effort(Path::new(trimmed), None)];
+            }
+        }
+        Vec::new()
+    }
+
     pub fn config(&self) -> &TirSessionConfig {
         &self.config
     }
@@ -1168,8 +1209,9 @@ impl TirSessionFsm {
                     ),
                 };
             }
+            let allowed_roots = self.effective_allowed_roots();
             if let Some(decision) =
-                plan_readonly_intercept(call, self.config.cwd.as_deref())
+                plan_readonly_intercept(call, self.config.cwd.as_deref(), &allowed_roots)
             {
                 return decision;
             }
@@ -1206,7 +1248,11 @@ impl TirSessionFsm {
                             .and_then(Value::as_str)
                             .or(self.config.cwd.as_deref());
                         if let Some(chain) = classify_readonly_terminal_chain(cmd, cmd_cwd) {
-                            if chain.len() <= budget_left {
+                            let allowed_roots = self.effective_allowed_roots();
+                            let all_in_roots = chain
+                                .iter()
+                                .all(|(_, rpc)| worker_params_within_allowed_roots(&rpc.params, cmd_cwd, &allowed_roots));
+                            if chain.len() <= budget_left && all_in_roots {
                                 return chain
                                     .into_iter()
                                     .map(|(seg, rpc)| {
@@ -1405,7 +1451,103 @@ impl TirSessionFsm {
     }
 }
 
-fn plan_readonly_intercept(call: &ToolCall, cwd: Option<&str>) -> Option<TirDispatchDecision> {
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolve a path against an optional cwd, canonicalizing the deepest existing ancestor so
+/// symlinks (`/tmp` -> `/private/tmp`, `~/link -> /etc`) cannot escape the allowed roots.
+fn resolve_path_best_effort(path: &Path, cwd: Option<&str>) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(c) = cwd.map(str::trim).filter(|c| !c.is_empty()) {
+        Path::new(c).join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let lexical = normalize_lexical(&absolute);
+    let mut probe = lexical.clone();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(&probe) {
+            let mut out = canon;
+            for part in suffix.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = probe.file_name().map(|n| n.to_os_string()) else {
+            break;
+        };
+        suffix.push(name);
+        if !probe.pop() {
+            break;
+        }
+    }
+    lexical
+}
+
+fn path_within_allowed_roots(raw: &str, cwd: Option<&str>, allowed_roots: &[PathBuf]) -> bool {
+    if allowed_roots.is_empty() {
+        return true;
+    }
+    let candidate = resolve_path_best_effort(Path::new(raw), cwd);
+    allowed_roots
+        .iter()
+        .any(|root| candidate == *root || candidate.starts_with(root))
+}
+
+/// Check every path-bearing field (`path`, `target`, `repo`, `cwd`) of a worker RPC against
+/// the configured allowed roots so out-of-root reads pass through to the outer harness.
+fn worker_params_within_allowed_roots(
+    params: &Value,
+    default_cwd: Option<&str>,
+    allowed_roots: &[PathBuf],
+) -> bool {
+    if allowed_roots.is_empty() {
+        return true;
+    }
+    let cwd = params
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(default_cwd);
+    if let Some(c) = cwd {
+        if !path_within_allowed_roots(c, None, allowed_roots) {
+            return false;
+        }
+    }
+    for key in ["path", "file_path", "target", "repo"] {
+        if let Some(raw) = params.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "." {
+                continue;
+            }
+            if !path_within_allowed_roots(trimmed, cwd, allowed_roots) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn plan_readonly_intercept(
+    call: &ToolCall,
+    cwd: Option<&str>,
+    allowed_roots: &[PathBuf],
+) -> Option<TirDispatchDecision> {
     let args = call.arguments.as_object()?;
     let name = call.name.as_str();
 
@@ -1417,6 +1559,9 @@ fn plan_readonly_intercept(call: &ToolCall, cwd: Option<&str>) -> Option<TirDisp
                 .or_else(|| args.get("target"))
                 .and_then(Value::as_str)?;
             if is_denied_sensitive_path_in_cwd(path, cwd) {
+                return None;
+            }
+            if !path_within_allowed_roots(path, cwd, allowed_roots) {
                 return None;
             }
             let offset = args
@@ -1460,6 +1605,9 @@ fn plan_readonly_intercept(call: &ToolCall, cwd: Option<&str>) -> Option<TirDisp
                 .or(cwd)
                 .unwrap_or(".");
             if is_denied_sensitive_path_in_cwd(path, cwd) {
+                return None;
+            }
+            if !path_within_allowed_roots(path, cwd, allowed_roots) {
                 return None;
             }
             let target_kind = args
@@ -1595,6 +1743,9 @@ fn plan_readonly_intercept(call: &ToolCall, cwd: Option<&str>) -> Option<TirDisp
                 .and_then(Value::as_str)
                 .or(cwd);
             let rpc = classify_readonly_terminal(cmd, cmd_cwd)?;
+            if !worker_params_within_allowed_roots(&rpc.params, cmd_cwd, allowed_roots) {
+                return None;
+            }
             let cmd_short: String = cmd.trim().chars().take(60).collect();
             Some(TirDispatchDecision::InterceptTier1 {
                 tool_name: call.name.clone(),
@@ -2579,6 +2730,78 @@ mod readonly_policy_tests {
             fsm.decide(&fork_call),
             TirDispatchDecision::ForkThink { .. }
         ));
+    }
+
+    #[test]
+    fn allowed_root_precheck_passes_out_of_root_reads_and_sight_tools_dispatch() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/jeffrey-watts".to_string());
+        let root = PathBuf::from(&home);
+        let fsm = TirSessionFsm::new(TirSessionConfig {
+            mode: TirMode::KernelMerge,
+            tier1_authorized: true,
+            cwd: Some(root.join("project").to_string_lossy().into_owned()),
+            allowed_roots: vec![root],
+            ..TirSessionConfig::default()
+        });
+
+        // Out-of-root reads pass through instead of being intercepted and POLICY_DENIED.
+        for path in ["/etc/hosts", "/etc/hostname", "/usr/share/doc"] {
+            let dec = fsm.decide(&ToolCall {
+                name: "read_file".into(),
+                arguments: json!({"path": path}),
+                raw_payload: String::new(),
+            });
+            assert!(
+                matches!(dec, TirDispatchDecision::PassThroughToOuter { .. }),
+                "read_file({path}) must pass through, got {dec:?}"
+            );
+        }
+        let dec = fsm.decide(&ToolCall {
+            name: "search_files".into(),
+            arguments: json!({"pattern": "root", "path": "/etc"}),
+            raw_payload: String::new(),
+        });
+        assert!(matches!(dec, TirDispatchDecision::PassThroughToOuter { .. }));
+        let dec = fsm.decide(&ToolCall {
+            name: "terminal".into(),
+            arguments: json!({"command": "cat /etc/hostname"}),
+            raw_payload: String::new(),
+        });
+        assert!(
+            matches!(dec, TirDispatchDecision::PassThroughToOuter { .. }),
+            "out-of-root terminal must pass through, got {dec:?}"
+        );
+
+        // In-root relative read is still intercepted.
+        let dec = fsm.decide(&ToolCall {
+            name: "read_file".into(),
+            arguments: json!({"path": "Cargo.toml"}),
+            raw_payload: String::new(),
+        });
+        assert!(matches!(dec, TirDispatchDecision::InterceptTier1 { .. }));
+        let dec = fsm.decide(&ToolCall {
+            name: "terminal".into(),
+            arguments: json!({"command": "cat Cargo.toml"}),
+            raw_payload: String::new(),
+        });
+        assert!(matches!(dec, TirDispatchDecision::InterceptTier1 { .. }));
+
+        // sight_* tools are now native Tier-1 syscalls.
+        for tool in ["sight_pointer", "sight_read_region"] {
+            let dec = fsm.decide(&ToolCall {
+                name: tool.into(),
+                arguments: json!({}),
+                raw_payload: String::new(),
+            });
+            assert!(
+                matches!(
+                    dec,
+                    TirDispatchDecision::InterceptTier1 { ref worker_method, .. }
+                        if worker_method == tool
+                ),
+                "{tool} must dispatch to the worker, got {dec:?}"
+            );
+        }
     }
 
     #[test]

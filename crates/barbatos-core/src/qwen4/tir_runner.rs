@@ -123,6 +123,20 @@ fn fork_branch_workspace_facts(cwd: Option<&str>) -> Option<String> {
     Some(facts)
 }
 
+/// Approximate token count for a TIR text payload (~4 chars/token) used when an exact
+/// tokenizer count is not threaded from the decode loop.
+fn estimate_tir_tokens(text: &str) -> usize {
+    (text.chars().count() + 3) / 4
+}
+
+/// Estimate speculative tokens burned generating a batch's tool calls from the serialized
+/// decision payload (tool names + arguments).
+fn estimate_tir_batch_tokens(decisions: &[barbatos_tir::TirDispatchDecision]) -> usize {
+    serde_json::to_string(decisions)
+        .map(|s| estimate_tir_tokens(&s))
+        .unwrap_or(0)
+}
+
 impl Qwen4PeerRuntime {
     /// When `closing_is_im_end` is true, `closing_tok` is already `<|im_end|>` so we avoid emitting a duplicate `<|im_end|>`.
     pub(super) fn encode_tir_continuation_ids(
@@ -163,6 +177,10 @@ impl Qwen4PeerRuntime {
     ) -> (String, String, usize) {
         let batch_id = tir_fsm.next_batch_id();
         let per_call_timeout = tir_fsm.per_call_timeout();
+        // Estimate the speculative tokens burned generating this batch's tool calls from the
+        // serialized decision payload so KV rollback/folding thresholds see real magnitudes
+        // (previously hardcoded `0`, which made both paths dead on Qwen4).
+        let tokens_burned = estimate_tir_batch_tokens(&decisions);
         let t0_arc = Arc::clone(tier0);
         let wc_opt = worker_client.cloned();
 
@@ -192,7 +210,7 @@ impl Qwen4PeerRuntime {
 
         let call_count = exec.entries.len();
         let outcomes = exec.pass_outcomes();
-        let _ = tir_fsm.record_pass(&outcomes, 0);
+        let _ = tir_fsm.record_pass(&outcomes, tokens_burned);
         tir_fsm.record_batch_journal(exec.journal_entry.clone());
         let injection = exec.format_qwen4_injection();
         (exec.telemetry_block, injection, call_count)
@@ -283,7 +301,8 @@ impl Qwen4PeerRuntime {
                 is_tier0: false,
                 is_error: true,
             };
-            let _ = tir_fsm.record_pass(&[outcome], 0);
+            let tokens_burned = estimate_tir_tokens(&format!("{summary}\n{}", tasks.join("\n")));
+            let _ = tir_fsm.record_pass(&[outcome], tokens_burned);
             return (marker, out, 1);
         }
 
@@ -507,7 +526,8 @@ impl Qwen4PeerRuntime {
             is_tier0: false,
             is_error: false,
         };
-        let _ = tir_fsm.record_pass(&[outcome], 0);
+        let tokens_burned = estimate_tir_tokens(&out);
+        let _ = tir_fsm.record_pass(&[outcome], tokens_burned);
         (marker, out, 1)
     }
 
@@ -848,17 +868,17 @@ pub fn qwen4_tier1_kernel_tool_schemas() -> &'static [(&'static str, bool, &'sta
         (
             "sys_probe",
             false,
-            r#"{"type":"function","function":{"name":"sys_probe","description":"Fast read-only host probe (probes: git_status, git_branch, git_show, git_log, git_diff, systemctl_status, journalctl_tail, nvidia_smi, ps, df, free, ss_listen).","parameters":{"type":"object","properties":{"probe":{"type":"string"},"unit":{"type":"string"},"lines":{"type":"integer"},"cwd":{"type":"string"}},"required":["probe"]}}}"#,
+            r#"{"type":"function","function":{"name":"sys_probe","description":"Fast read-only host probe (probes: git_status, git_branch, git_show, git_log, git_diff, systemctl_status, journalctl_tail, nvidia_smi, ps, df, free, ss_listen). Set target to the repo path (git_*) or systemd unit name (systemctl_status/journalctl_tail).","parameters":{"type":"object","properties":{"probe":{"type":"string"},"target":{"type":"string"},"lines":{"type":"integer"},"cwd":{"type":"string"}},"required":["probe"]}}}"#,
         ),
         (
             "sandbox_patch",
             true,
-            r#"{"type":"function","function":{"name":"sandbox_patch","description":"Apply a unified diff inside an isolated copy-on-write shadow workspace without mutating the real repo.","parameters":{"type":"object","properties":{"patch":{"type":"string"},"cwd":{"type":"string"}},"required":["patch"]}}}"#,
+            r#"{"type":"function","function":{"name":"sandbox_patch","description":"Apply an in-place text replacement inside an isolated copy-on-write shadow workspace without mutating the real repo. Use old_text='' to create/overwrite the file content with new_text.","parameters":{"type":"object","properties":{"repo":{"type":"string","description":"Repository root path (defaults to cwd)."},"file_path":{"type":"string","description":"File path relative to the repo root."},"old_text":{"type":"string","description":"Exact existing text to replace (omit or empty to overwrite whole file)."},"new_text":{"type":"string","description":"Replacement text."}},"required":["file_path","new_text"]}}}"#,
         ),
         (
             "sandbox_test",
             true,
-            r#"{"type":"function","function":{"name":"sandbox_test","description":"Run a test command inside the isolated shadow workspace.","parameters":{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"}},"required":["command"]}}}"#,
+            r#"{"type":"function","function":{"name":"sandbox_test","description":"Run a test runner (unittest, pytest, py_compile, beancount) inside the isolated shadow workspace.","parameters":{"type":"object","properties":{"repo":{"type":"string","description":"Repository root path."},"runner":{"type":"string","description":"Test runner (unittest, pytest, py_compile, beancount)."},"target":{"type":"string","description":"Test path/module/target token."},"timeout_s":{"type":"integer","description":"Subprocess timeout in seconds (worker caps at 10s)."}},"required":["repo","runner"]}}}"#,
         ),
         (
             "sandbox_diff",
@@ -937,6 +957,10 @@ fn parse_qwen4_xml_params(body: &str) -> serde_json::Value {
                 | "op"
                 | "probe"
                 | "unit"
+                | "target"
+                | "repo"
+                | "rev"
+                | "runner"
                 | "source"
         ) {
             serde_json::Value::String(raw_val.to_string())
@@ -1248,6 +1272,82 @@ mod tests {
         assert!(!facts.contains(".hidden"), "dotfiles must be excluded: {facts}");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn qwen4_tier1_schemas_match_worker_and_estimate_revives_kv_rollback() {
+        let schemas = qwen4_tier1_kernel_tool_schemas();
+        let by_name = |n: &str| -> serde_json::Value {
+            let raw = schemas
+                .iter()
+                .find(|(name, _, _)| *name == n)
+                .map(|(_, _, s)| *s)
+                .unwrap_or_else(|| panic!("missing schema for {n}"));
+            serde_json::from_str(raw).expect("schema must be valid JSON")
+        };
+        let props = |v: &serde_json::Value| -> Vec<String> {
+            v["function"]["parameters"]["properties"]
+                .as_object()
+                .expect("properties object")
+                .keys()
+                .cloned()
+                .collect()
+        };
+
+        let sys = by_name("sys_probe");
+        let p = props(&sys);
+        assert!(p.contains(&"target".to_string()) && !p.contains(&"unit".to_string()));
+        assert_eq!(sys["function"]["parameters"]["required"], serde_json::json!(["probe"]));
+
+        let patch = by_name("sandbox_patch");
+        let p = props(&patch);
+        for k in ["repo", "file_path", "old_text", "new_text"] {
+            assert!(p.contains(&k.to_string()), "sandbox_patch missing {k}: {p:?}");
+        }
+        assert!(!p.contains(&"patch".to_string()));
+
+        let test = by_name("sandbox_test");
+        let p = props(&test);
+        for k in ["repo", "runner", "target", "timeout_s"] {
+            assert!(p.contains(&k.to_string()), "sandbox_test missing {k}: {p:?}");
+        }
+        assert!(!p.contains(&"command".to_string()));
+
+        // Estimated tokens burned for a realistic failed tool-call decision revive rollback.
+        let decisions = vec![barbatos_tir::TirDispatchDecision::InterceptTier1 {
+            tool_name: "fs_inspect".to_string(),
+            worker_method: "fs_inspect".to_string(),
+            worker_params: serde_json::json!({
+                "op": "read_lines",
+                "path": "/home/jeffrey-watts/project/src/very_long_module_name.rs",
+                "cwd": "/home/jeffrey-watts/project"
+            }),
+            summary: "fs_inspect(read_lines src/very_long_module_name.rs)".to_string(),
+        }];
+        let tokens_burned = estimate_tir_batch_tokens(&decisions);
+        assert!(tokens_burned >= 32, "unexpected estimate: {tokens_burned}");
+
+        let mut fsm = barbatos_tir::TirSessionFsm::new(barbatos_tir::TirSessionConfig {
+            mode: barbatos_tir::TirMode::Kernel,
+            tier1_authorized: true,
+            kv_rollback_enabled: true,
+            rollback_min_tokens: 32,
+            ..Default::default()
+        });
+        let outcome = barbatos_tir::PassOutcome {
+            tool_name: "fs_inspect".to_string(),
+            summary: "fs_inspect(read_lines missing.rs)".to_string(),
+            output: "ERROR: FileNotFoundError: missing.rs".to_string(),
+            latency_ms: 1.0,
+            is_tier0: false,
+            is_error: true,
+        };
+        let act = fsm.record_pass(&[outcome], tokens_burned);
+        assert!(
+            matches!(act, barbatos_tir::KvAction::Rollback { tokens_reclaimed, .. } if tokens_reclaimed == tokens_burned),
+            "expected rollback with estimated tokens, got {act:?}"
+        );
+        assert_eq!(fsm.rollback_count(), 1);
     }
 
     #[test]
