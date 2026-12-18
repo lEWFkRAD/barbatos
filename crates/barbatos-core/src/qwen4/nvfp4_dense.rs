@@ -514,7 +514,10 @@ impl<'a> Q8View<'a> {
             let ds = self.ds_off + bi * 2;
             let d = u16::from_le_bytes([self.buf[ds], self.buf[ds + 1]]);
             let q0 = bi * Q8_0_BLOCK_ELEMS;
-            (d, &self.buf[self.qs_off + q0..self.qs_off + q0 + Q8_0_BLOCK_ELEMS])
+            (
+                d,
+                &self.buf[self.qs_off + q0..self.qs_off + q0 + Q8_0_BLOCK_ELEMS],
+            )
         } else {
             let off = bi * Q8_0_BLOCK_BYTES;
             let d = u16::from_le_bytes([self.buf[off], self.buf[off + 1]]);
@@ -599,7 +602,10 @@ impl<'a> Q8View<'a> {
             let ds = self.ds_off + bi * 2;
             let d = u16::from_le_bytes([self.buf[ds], self.buf[ds + 1]]);
             let q0 = bi * Q8_0_BLOCK_ELEMS;
-            (d, &self.buf[self.qs_off + q0..self.qs_off + q0 + Q8_0_BLOCK_ELEMS])
+            (
+                d,
+                &self.buf[self.qs_off + q0..self.qs_off + q0 + Q8_0_BLOCK_ELEMS],
+            )
         } else {
             let off = bi * Q8_0_BLOCK_BYTES;
             let d = u16::from_le_bytes([self.buf[off], self.buf[off + 1]]);
@@ -651,10 +657,12 @@ fn q8_to_nvfp4(view: &Q8View<'_>) -> Result<(Vec<u8>, f32)> {
     let gs = fp4q_global(amax);
     let nb = view.cols / NVFP4_BLOCK_ELEMS;
     let row_bytes = nb * NVFP4_BLOCK_BYTES;
-    let total = view
-        .rows
-        .checked_mul(row_bytes)
-        .ok_or_else(|| Nvfp4Error(format!("NVFP4 packed size overflow ({}x{})", view.rows, view.cols)))?;
+    let total = view.rows.checked_mul(row_bytes).ok_or_else(|| {
+        Nvfp4Error(format!(
+            "NVFP4 packed size overflow ({}x{})",
+            view.rows, view.cols
+        ))
+    })?;
     let mut out = vec![0u8; total];
 
     let nthreads = worker_count(view.rows);
@@ -683,7 +691,11 @@ fn q8_to_nvfp4(view: &Q8View<'_>) -> Result<(Vec<u8>, f32)> {
 /// into NVFP4 `[rows][cols/64][36]` plus its global scale.
 ///
 /// `cols` must be a positive multiple of 64.
-pub fn q8_0_aos_to_nvfp4_blocks(raw_aos: &[u8], rows: usize, cols: usize) -> Result<(Vec<u8>, f32)> {
+pub fn q8_0_aos_to_nvfp4_blocks(
+    raw_aos: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Result<(Vec<u8>, f32)> {
     let view = Q8View::aos(raw_aos, rows, cols)?;
     q8_to_nvfp4(&view)
 }
@@ -693,7 +705,11 @@ pub fn q8_0_aos_to_nvfp4_blocks(raw_aos: &[u8], rows: usize, cols: usize) -> Res
 /// into NVFP4 `[rows][cols/64][36]` plus its global scale.
 ///
 /// `cols` must be a positive multiple of 64.
-pub fn q8_0_soa_to_nvfp4_blocks(raw_soa: &[u8], rows: usize, cols: usize) -> Result<(Vec<u8>, f32)> {
+pub fn q8_0_soa_to_nvfp4_blocks(
+    raw_soa: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Result<(Vec<u8>, f32)> {
     let view = Q8View::soa(raw_soa, rows, cols)?;
     q8_to_nvfp4(&view)
 }
@@ -726,7 +742,10 @@ pub fn nvfp4_dequant_row(
         .and_then(|n| n.checked_mul(NVFP4_BLOCK_BYTES))
         .ok_or_else(|| Nvfp4Error("NVFP4 packed size overflow".into()))?;
     if packed.len() != need {
-        return err(format!("NVFP4 packed len {} != expected {need}", packed.len()));
+        return err(format!(
+            "NVFP4 packed len {} != expected {need}",
+            packed.len()
+        ));
     }
     let row_base = row * nb * NVFP4_BLOCK_BYTES;
     let mut out = vec![0.0f32; cols];
@@ -810,7 +829,11 @@ mod tests {
         }
         // Outlier row exercises the per-subblock UE4M3 search.
         for (c, v) in vals.iter_mut().enumerate().take(cols) {
-            *v = if c % 7 == 0 { 0.9 } else { 0.01 * (c as f32 % 13.0) };
+            *v = if c % 7 == 0 {
+                0.9
+            } else {
+                0.01 * (c as f32 % 13.0)
+            };
         }
         vals
     }

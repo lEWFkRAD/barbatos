@@ -36,7 +36,6 @@ fn cuda_blackwell_smoke_vec_add() {
     }
 }
 
-
 #[test]
 fn cuda_pdl_chain_coherency_parity() {
     if device_count().unwrap_or(0) == 0 {
@@ -204,7 +203,6 @@ fn cuda_pdl_chain_coherency_parity() {
     }
 }
 
-
 #[test]
 fn cuda_sample_gumbel_parity() {
     if device_count().unwrap_or(0) == 0 {
@@ -346,7 +344,6 @@ fn cuda_sample_gumbel_parity() {
     );
 }
 
-
 #[test]
 fn cuda_apply_penalties_f32_parity() {
     if device_count().unwrap_or(0) == 0 {
@@ -460,7 +457,6 @@ fn cuda_apply_penalties_f32_parity() {
     );
 }
 
-
 #[test]
 fn sampler_param_structs_abi_layout() {
     assert_eq!(std::mem::size_of::<BarbatosGumbelParams>(), 16);
@@ -469,21 +465,18 @@ fn sampler_param_structs_abi_layout() {
     assert_eq!(std::mem::size_of::<BarbatosKvEncoding>(), 1);
 }
 
-
 #[test]
 fn zero_sized_device_and_pinned_buf_alloc_and_drop() {
     let dev = DeviceBuf::alloc(0).expect("DeviceBuf::alloc(0) should succeed without panic");
     assert_eq!(dev.bytes(), 0);
     drop(dev);
 
-    let mut pinned =
-        PinnedBuf::alloc(0).expect("PinnedBuf::alloc(0) should succeed without panic");
+    let mut pinned = PinnedBuf::alloc(0).expect("PinnedBuf::alloc(0) should succeed without panic");
     assert_eq!(pinned.bytes(), 0);
     assert!(pinned.as_slice().is_empty());
     assert!(pinned.as_mut_slice().is_empty());
     drop(pinned);
 }
-
 
 #[test]
 fn copy_range_overflow_overlap_and_size_mismatch_rejected() {
@@ -558,7 +551,6 @@ fn copy_range_overflow_overlap_and_size_mismatch_rejected() {
     stream.sync().unwrap();
 }
 
-
 #[test]
 fn vec_add_and_residual_compact_bounds_checked() {
     if device_count().unwrap_or(0) <= 0 {
@@ -603,4 +595,3 @@ fn vec_add_and_residual_compact_bounds_checked() {
     ));
     stream.sync().unwrap();
 }
-

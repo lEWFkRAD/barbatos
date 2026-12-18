@@ -597,9 +597,7 @@ impl Qwen4Executor {
         if total_rows > self.scratch.pen_descs_pinned.bytes() / desc_size
             || total_rows > self.scratch.pen_descs_dev.bytes() / desc_size
         {
-            bail!(
-                "packed penalty staging rows={total_rows} exceeds penalty desc capacity"
-            );
+            bail!("packed penalty staging rows={total_rows} exceeds penalty desc capacity");
         }
         let max_ids = self.scratch.pen_ids_pinned.bytes() / 4;
         let descs_slice = unsafe {
@@ -704,8 +702,7 @@ mod tests {
 
     #[test]
     fn explicit_seed_is_deterministic_and_salt_sensitive() {
-        let p = Qwen4SamplingParams::for_qwen4(0.8, None, None, None)
-            .with_seed(Some(0xDEAD_BEEF));
+        let p = Qwen4SamplingParams::for_qwen4(0.8, None, None, None).with_seed(Some(0xDEAD_BEEF));
         let a = Qwen4Executor::make_sample_param_gpu(p, 42, true).seed;
         let b = Qwen4Executor::make_sample_param_gpu(p, 42, true).seed;
         assert_eq!(a, b);

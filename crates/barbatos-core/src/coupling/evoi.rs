@@ -209,7 +209,8 @@ impl EvoiState {
         let u4 = u2 * u2;
         let ev_byte = (cfg.lift_byte * u2) * cfg.v_task - cfg.lambda_lat * cfg.tau_byte_ms;
         let ev_consult = (cfg.lift_consult * u3) * cfg.v_task - cfg.lambda_lat * cfg.tau_consult_ms;
-        let ev_delegate = (cfg.lift_delegate * u4) * cfg.v_task - cfg.lambda_lat * cfg.tau_delegate_ms;
+        let ev_delegate =
+            (cfg.lift_delegate * u4) * cfg.v_task - cfg.lambda_lat * cfg.tau_delegate_ms;
 
         let mut best_action = EvoiAction::None;
         let mut best_ev = 0.0f32;
@@ -229,7 +230,10 @@ impl EvoiState {
             }
         }
 
-        if matches!(best_action, EvoiAction::MotorConsult | EvoiAction::MotorDelegate) {
+        if matches!(
+            best_action,
+            EvoiAction::MotorConsult | EvoiAction::MotorDelegate
+        ) {
             self.cooldown_remaining = cfg.cooldown_tokens;
             // Heavyweight intervention resolves the step; clear barycenter latch so subsequent
             // deadband tokens (theta_lo < u < theta_hi) are not trapped in ByteBarycenter.
@@ -270,7 +274,11 @@ mod tests {
         assert!(st.active_barycenter);
         // Stay active in deadband (theta_lo < u < theta_hi)
         let d2 = st.step(&cfg, 0.9, 64, 0.55, 0.15);
-        assert!(d2.uncertainty > cfg.theta_lo && d2.uncertainty < cfg.theta_hi, "u={}", d2.uncertainty);
+        assert!(
+            d2.uncertainty > cfg.theta_lo && d2.uncertainty < cfg.theta_hi,
+            "u={}",
+            d2.uncertainty
+        );
         assert_eq!(d2.action, EvoiAction::ByteBarycenter);
         // Drop below theta_lo -> cleanly exits
         let d3 = st.step(&cfg, 0.2, 64, 0.90, 0.02);
@@ -283,7 +291,10 @@ mod tests {
         let cfg = EvoiConfig::default();
         let mut st = EvoiState::default();
         let d1 = st.step(&cfg, 3.6, 64, 0.04, 0.55);
-        assert!(matches!(d1.action, EvoiAction::MotorConsult | EvoiAction::MotorDelegate));
+        assert!(matches!(
+            d1.action,
+            EvoiAction::MotorConsult | EvoiAction::MotorDelegate
+        ));
         assert_eq!(st.cooldown_remaining, cfg.cooldown_tokens);
         assert!(!st.active_barycenter);
         // Next step cannot re-trigger consult/delegate while cooling down
@@ -307,11 +318,20 @@ mod tests {
 
         // Verify all 3 escalation actions are strictly reachable under default config
         let mut sb = EvoiState::default();
-        assert_eq!(sb.step(&cfg, 2.4, 64, 0.35, 0.0).action, EvoiAction::ByteBarycenter);
+        assert_eq!(
+            sb.step(&cfg, 2.4, 64, 0.35, 0.0).action,
+            EvoiAction::ByteBarycenter
+        );
         let mut sc = EvoiState::default();
-        assert_eq!(sc.step(&cfg, 3.8, 64, 0.05, 0.0).action, EvoiAction::MotorConsult);
+        assert_eq!(
+            sc.step(&cfg, 3.8, 64, 0.05, 0.0).action,
+            EvoiAction::MotorConsult
+        );
         let mut sd = EvoiState::default();
-        assert_eq!(sd.step(&cfg, 4.1, 64, 0.01, 0.65).action, EvoiAction::MotorDelegate);
+        assert_eq!(
+            sd.step(&cfg, 4.1, 64, 0.01, 0.65).action,
+            EvoiAction::MotorDelegate
+        );
     }
 
     #[test]
@@ -326,7 +346,10 @@ mod tests {
         ] {
             let mut st = EvoiState::default();
             let d = st.step(&cfg, ent, 64, mar, div);
-            assert_eq!(d.uncertainty, 1.0, "expected fail-safe u=1.0 for ({ent}, {mar}, {div})");
+            assert_eq!(
+                d.uncertainty, 1.0,
+                "expected fail-safe u=1.0 for ({ent}, {mar}, {div})"
+            );
             assert_eq!(
                 d.action,
                 EvoiAction::MotorDelegate,

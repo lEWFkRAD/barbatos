@@ -1,7 +1,7 @@
 //! Blackwell CUDA Graph configuration keys, capture/replay cache, and batched 1-token graph decode.
 
-use anyhow::{bail, Result};
 use crate::qwen4::graph_probe::{Bank as GraphBank, Shape as GraphShape};
+use anyhow::{bail, Result};
 use barbatos_cuda_sys::CudaGraphExec;
 use barbatos_loader::ModelPack;
 
@@ -594,7 +594,8 @@ impl Qwen4Executor {
                             graph.launch(&self.stream)?;
                             slot.decode_graphs.insert(gkey, graph);
                             self.graph_probe.filled(
-                                shape, measurement,
+                                shape,
+                                measurement,
                                 before_insert.saturating_sub(slot.decode_graphs.len()),
                             );
                             slot.graph_captures += 1;
@@ -635,9 +636,7 @@ impl Qwen4Executor {
         let mut ent = [0.0f32; 1];
         let mut mar = [0.0f32; 1];
         let mut drift4 = [0.0f32; 4];
-        let has_drift = eff_passes > 1
-            && self.loop_cfg.adaptive_blend
-            && self.loop_cfg.alpha < 1.0;
+        let has_drift = eff_passes > 1 && self.loop_cfg.adaptive_blend && self.loop_cfg.alpha < 1.0;
         unsafe {
             self.scratch.topk_ids.copy_to_host_async(
                 std::slice::from_raw_parts_mut(ids_i32.as_mut_ptr() as *mut u8, k * 4),
@@ -822,9 +821,7 @@ impl Qwen4Executor {
                                 ..Default::default()
                             },
                         )
-                        .and_then(|()| {
-                            self.apply_penalties_and_sample_single_logits(n_vocab, st)
-                        });
+                        .and_then(|()| self.apply_penalties_and_sample_single_logits(n_vocab, st));
                     measurement.recorded();
                     let exec = CudaGraphExec::end_capture(&self.stream);
                     measurement.instantiated();
@@ -840,7 +837,8 @@ impl Qwen4Executor {
                             exec.launch(&self.stream)?;
                             slot.sampled_decode_graphs.insert(gkey, exec);
                             self.graph_probe.filled(
-                                shape, measurement,
+                                shape,
+                                measurement,
                                 before_insert.saturating_sub(slot.sampled_decode_graphs.len()),
                             );
                             slot.graph_captures += 1;
@@ -999,9 +997,8 @@ impl Qwen4Executor {
         if let Some(ple_w) = ple_idx.and_then(|idx| self.weights.layers[idx].ple.as_ref()) {
             let mut all_ids = [0u64; super::QWEN4_MAX_BATCH_DECODE_CAP * 16];
             for (bi, s) in slots.iter_mut().enumerate() {
-                let dst: &mut [u64; 16] = (&mut all_ids[bi * 16..(bi + 1) * 16])
-                    .try_into()
-                    .unwrap();
+                let dst: &mut [u64; 16] =
+                    (&mut all_ids[bi * 16..(bi + 1) * 16]).try_into().unwrap();
                 compute_ple_row_ids_1tok(
                     tokens[bi],
                     &mut s.ple_prev_tokens,
@@ -1041,7 +1038,11 @@ impl Qwen4Executor {
                 }
             }
         }
-        let t_after_ple = if batch_timing { Some(std::time::Instant::now()) } else { None };
+        let t_after_ple = if batch_timing {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         if self.weights.token_embd.is_none() {
             let h = self.weights.geometry.n_embd;
             let mut x_vec = vec![0.0f32; b_len * h];
@@ -1210,7 +1211,11 @@ impl Qwen4Executor {
             &self.stream,
         )?;
         self.stage_penalties_for_batch_slots(slots, sampling, 1)?;
-        let t_after_stage = if batch_timing { Some(std::time::Instant::now()) } else { None };
+        let t_after_stage = if batch_timing {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
 
         let cur_fp = self.loop_fingerprint();
         *ACTIVE_QWEN4_LOOP_FP.lock() = Some(cur_fp);
@@ -1232,10 +1237,7 @@ impl Qwen4Executor {
         let do_df2 = self.spec_method == SpecMethod::Dflash2
             && self.dflash2.is_some()
             && b_len <= self.df2_max_batch;
-        let graph_key = (
-            self.graph_config_key_with_overlay(do_df2, overlay),
-            b_len,
-        );
+        let graph_key = (self.graph_config_key_with_overlay(do_df2, overlay), b_len);
         let use_graph = qwen4_graphs_enabled();
 
         let shape = GraphShape::new(GraphBank::Decode, b_len, 1, do_df2);
@@ -1424,14 +1426,14 @@ impl Qwen4Executor {
     ///
     /// Respects `graph_capture_min_free_bytes()` before each capture and resets all
     /// touched dummy slots cleanly on return. Gated by `BARBATOS_QWEN4_PREWARM_GRAPHS=1`.
-    pub fn prewarm_hot_cuda_graphs_refs(
-        &mut self,
-        slots: &mut [&mut Qwen4SlotStateGpu],
-    ) -> usize {
+    pub fn prewarm_hot_cuda_graphs_refs(&mut self, slots: &mut [&mut Qwen4SlotStateGpu]) -> usize {
         if !qwen4_graphs_enabled() || slots.len() < 2 {
             return 0;
         }
-        let max_b = slots.len().min(self.df2_max_batch).min(super::qwen4_batch_spec_max_b());
+        let max_b = slots
+            .len()
+            .min(self.df2_max_batch)
+            .min(super::qwen4_batch_spec_max_b());
         let t0 = std::time::Instant::now();
         let before = self.batch_graph_captures;
         let min_free = graph_capture_min_free_bytes();
@@ -1634,11 +1636,9 @@ mod tests {
         cache.insert((1, 8), 100);
         cache.insert((1, 4), 200);
         cache.insert((1, 3), 300);
-        let evicted = evict_one_prefer_pred(
-            &mut cache,
-            QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE,
-            |k| k.1 != 8 && k.1 != 4,
-        );
+        let evicted = evict_one_prefer_pred(&mut cache, QWEN4_MAX_SLOT_VERIFY_GRAPH_CACHE, |k| {
+            k.1 != 8 && k.1 != 4
+        });
         assert_eq!(evicted, 1);
         assert_eq!(cache.len(), 2);
         assert!(cache.contains_key(&(1, 8)));
@@ -1648,10 +1648,22 @@ mod tests {
 
     #[test]
     fn max_batch_spec_graph_cache_lifts_for_wide_spec() {
-        assert_eq!(max_batch_spec_graph_cache_for(6), QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE);
-        assert_eq!(max_batch_spec_graph_cache_for(12), QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE_WIDE);
-        assert_eq!(max_batch_spec_graph_cache_for(16), QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE_WIDE);
-        assert_eq!(max_batch_spec_graph_cache_for(24), QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE_SPEC24);
+        assert_eq!(
+            max_batch_spec_graph_cache_for(6),
+            QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE
+        );
+        assert_eq!(
+            max_batch_spec_graph_cache_for(12),
+            QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE_WIDE
+        );
+        assert_eq!(
+            max_batch_spec_graph_cache_for(16),
+            QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE_WIDE
+        );
+        assert_eq!(
+            max_batch_spec_graph_cache_for(24),
+            QWEN4_MAX_BATCH_SPEC_GRAPH_CACHE_SPEC24
+        );
         assert_eq!(
             max_batch_spec_graph_cache(),
             max_batch_spec_graph_cache_for(crate::qwen4::qwen4_batch_spec_max_b())
@@ -1694,7 +1706,18 @@ mod tests {
         };
 
         let seq = [
-            eos_id, 42, 99, 12345, eos_id, eos_id, 7, 0, u32::MAX / 2, 151_644, eos_id, 88,
+            eos_id,
+            42,
+            99,
+            12345,
+            eos_id,
+            eos_id,
+            7,
+            0,
+            u32::MAX / 2,
+            151_644,
+            eos_id,
+            88,
         ];
         let mut ctx_a = [eos_id, eos_id];
         let mut ctx_b = [eos_id, eos_id];

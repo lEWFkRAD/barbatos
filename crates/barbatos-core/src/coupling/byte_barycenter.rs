@@ -55,10 +55,8 @@ impl Default for ByteTrieArena {
 
 #[inline]
 fn is_resync_boundary(n: &TrieNode) -> bool {
-    let a_stops_b_continues =
-        n.mass_a > 0.0 && n.term_a >= 0.5 * n.mass_a && n.mass_b > n.term_b;
-    let b_stops_a_continues =
-        n.mass_b > 0.0 && n.term_b >= 0.5 * n.mass_b && n.mass_a > n.term_a;
+    let a_stops_b_continues = n.mass_a > 0.0 && n.term_a >= 0.5 * n.mass_a && n.mass_b > n.term_b;
+    let b_stops_a_continues = n.mass_b > 0.0 && n.term_b >= 0.5 * n.mass_b && n.mass_a > n.term_a;
     a_stops_b_continues || b_stops_a_continues
 }
 
@@ -232,16 +230,13 @@ impl ByteTrieArena {
             let n = self.nodes[u];
             let resync = n.utf8_valid && is_resync_boundary(&n);
             let leaf = if n.utf8_valid && (n.term_a > 0.0 || n.term_b > 0.0) {
-                let mut s =
-                    n.term_a.max(floor_a).powf(pi_a) * n.term_b.max(floor_b).powf(pi_b);
+                let mut s = n.term_a.max(floor_a).powf(pi_a) * n.term_b.max(floor_b).powf(pi_b);
                 if n.mass_a > 0.0 && n.term_a >= 0.5 * n.mass_a && n.mass_b > n.term_b {
-                    let s_a =
-                        n.term_a.max(floor_a).powf(pi_a) * n.mass_b.max(floor_b).powf(pi_b);
+                    let s_a = n.term_a.max(floor_a).powf(pi_a) * n.mass_b.max(floor_b).powf(pi_b);
                     s = s.max(s_a);
                 }
                 if n.mass_b > 0.0 && n.term_b >= 0.5 * n.mass_b && n.mass_a > n.term_a {
-                    let s_b =
-                        n.mass_a.max(floor_a).powf(pi_a) * n.term_b.max(floor_b).powf(pi_b);
+                    let s_b = n.mass_a.max(floor_a).powf(pi_a) * n.term_b.max(floor_b).powf(pi_b);
                     s = s.max(s_b);
                 }
                 s
@@ -340,7 +335,8 @@ impl ByteTrieArena {
                 .or_else(|| best_valid_utf8_token(secondary, max_len))
             {
                 let b = tok_bytes.to_vec();
-                let t = String::from_utf8(b.clone()).expect("fallback token is verified valid UTF-8");
+                let t =
+                    String::from_utf8(b.clone()).expect("fallback token is verified valid UTF-8");
                 (b, t, tok_prob.clamp(0.0, 1.0))
             } else {
                 (Vec::new(), String::new(), 0.0)
@@ -396,7 +392,10 @@ mod tests {
         let a: Vec<(&[u8], f32)> = vec![(b"419", 0.90), (b"418", 0.10)];
         let b: Vec<(&[u8], f32)> = vec![(b"4194", 0.95), (b"4200", 0.05)];
         let res = arena.fuse(&a, 0.35, &b, 0.25, 16);
-        assert_eq!(res.text, "419", "should commit shared boundary '419' cleanly");
+        assert_eq!(
+            res.text, "419",
+            "should commit shared boundary '419' cleanly"
+        );
     }
 
     #[test]
@@ -407,7 +406,11 @@ mod tests {
         let a: Vec<(&[u8], f32)> = vec![(b"cat", 0.55), (b"dog", 0.45)];
         let b: Vec<(&[u8], f32)> = vec![(b"car", 0.55), (b"dog", 0.45)];
         let res = arena.fuse(&a, 0.688, &b, 0.688, 16);
-        assert_eq!(res.text, "dog", "exact bottom-up DP must select 'dog', got '{}'", res.text);
+        assert_eq!(
+            res.text, "dog",
+            "exact bottom-up DP must select 'dog', got '{}'",
+            res.text
+        );
         assert_eq!(res.bytes, res.text.as_bytes());
     }
 
@@ -419,7 +422,11 @@ mod tests {
         let a: Vec<(&[u8], f32)> = vec![(b"41", 0.90), (b"418", 0.09)];
         let b: Vec<(&[u8], f32)> = vec![(b"419", 0.90), (b"418", 0.10)];
         let res = arena.fuse(&a, 0.33, &b, 0.33, 16);
-        assert_eq!(res.text, "41", "must re-sync at shared prefix '41', got '{}'", res.text);
+        assert_eq!(
+            res.text, "41",
+            "must re-sync at shared prefix '41', got '{}'",
+            res.text
+        );
         assert_eq!(res.bytes, res.text.as_bytes());
     }
 
@@ -447,7 +454,9 @@ mod tests {
     fn arena_handles_128_distinct_long_multibyte_tokens_without_overflow() {
         let mut arena = ByteTrieArena::new();
         let toks_a: Vec<String> = (0..64).map(|i| format!("αβγ_{i:02}_calculation")).collect();
-        let toks_b: Vec<String> = (0..64).map(|i| format!("δϵζ_{i:02}_verification")).collect();
+        let toks_b: Vec<String> = (0..64)
+            .map(|i| format!("δϵζ_{i:02}_verification"))
+            .collect();
         let a: Vec<(&[u8], f32)> = toks_a
             .iter()
             .enumerate()
@@ -459,7 +468,11 @@ mod tests {
             .map(|(i, s)| (s.as_bytes(), if i == 0 { 0.5 } else { 0.5 / 63.0 }))
             .collect();
         let res = arena.fuse(&a, 0.6, &b, 0.6, 24);
-        assert!(arena.len < MAX_TRIE_NODES, "arena overflowed: len={}", arena.len);
+        assert!(
+            arena.len < MAX_TRIE_NODES,
+            "arena overflowed: len={}",
+            arena.len
+        );
         assert!(!res.text.is_empty());
         assert_eq!(res.bytes, res.text.as_bytes());
     }
@@ -469,10 +482,22 @@ mod tests {
         let mut arena = ByteTrieArena::new();
         let sym = "π≈3.14".as_bytes();
         let a: Vec<(&[u8], f32)> = (0..64)
-            .map(|i| if i == 0 { (sym, 0.6) } else { (&b"alpha"[..], 0.4 / 63.0) })
+            .map(|i| {
+                if i == 0 {
+                    (sym, 0.6)
+                } else {
+                    (&b"alpha"[..], 0.4 / 63.0)
+                }
+            })
             .collect();
         let b: Vec<(&[u8], f32)> = (0..64)
-            .map(|i| if i == 0 { ("π".as_bytes(), 0.7) } else { (&b"beta"[..], 0.3 / 63.0) })
+            .map(|i| {
+                if i == 0 {
+                    ("π".as_bytes(), 0.7)
+                } else {
+                    (&b"beta"[..], 0.3 / 63.0)
+                }
+            })
             .collect();
         // Warmup
         let _ = arena.fuse(&a, 0.8, &b, 0.7, 16);

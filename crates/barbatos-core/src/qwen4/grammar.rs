@@ -26,10 +26,7 @@ pub enum ResponseFormatSpec {
     /// Must output a single valid RFC 8259 JSON object (`{ ... }`).
     JsonObject,
     /// Must output a single valid JSON value conforming to the given JSON Schema.
-    JsonSchema {
-        name: String,
-        schema: Value,
-    },
+    JsonSchema { name: String, schema: Value },
 }
 
 /// Pre-bucketed vocabulary lookup table for fast grammar token masking.
@@ -386,65 +383,63 @@ impl JsonGrammarState {
             AutomatonPhase::InNumber {
                 phase,
                 integer_only,
-            } => {
-                match phase {
-                    NumPhase::AfterMinus => {
-                        for b in b'0'..=b'9' {
-                            mask[b as usize] = true;
-                        }
-                    }
-                    NumPhase::LeadingZero => {
-                        if !*integer_only {
-                            mask[b'.' as usize] = true;
-                            mask[b'e' as usize] = true;
-                            mask[b'E' as usize] = true;
-                        }
-                        self.mark_post_value_bytes(&mut mask);
-                    }
-                    NumPhase::IntDigits => {
-                        for b in b'0'..=b'9' {
-                            mask[b as usize] = true;
-                        }
-                        if !*integer_only {
-                            mask[b'.' as usize] = true;
-                            mask[b'e' as usize] = true;
-                            mask[b'E' as usize] = true;
-                        }
-                        self.mark_post_value_bytes(&mut mask);
-                    }
-                    NumPhase::AfterDot => {
-                        for b in b'0'..=b'9' {
-                            mask[b as usize] = true;
-                        }
-                    }
-                    NumPhase::FracDigits => {
-                        for b in b'0'..=b'9' {
-                            mask[b as usize] = true;
-                        }
-                        mask[b'e' as usize] = true;
-                        mask[b'E' as usize] = true;
-                        self.mark_post_value_bytes(&mut mask);
-                    }
-                    NumPhase::AfterExp => {
-                        mask[b'+' as usize] = true;
-                        mask[b'-' as usize] = true;
-                        for b in b'0'..=b'9' {
-                            mask[b as usize] = true;
-                        }
-                    }
-                    NumPhase::AfterExpSign => {
-                        for b in b'0'..=b'9' {
-                            mask[b as usize] = true;
-                        }
-                    }
-                    NumPhase::ExpDigits => {
-                        for b in b'0'..=b'9' {
-                            mask[b as usize] = true;
-                        }
-                        self.mark_post_value_bytes(&mut mask);
+            } => match phase {
+                NumPhase::AfterMinus => {
+                    for b in b'0'..=b'9' {
+                        mask[b as usize] = true;
                     }
                 }
-            }
+                NumPhase::LeadingZero => {
+                    if !*integer_only {
+                        mask[b'.' as usize] = true;
+                        mask[b'e' as usize] = true;
+                        mask[b'E' as usize] = true;
+                    }
+                    self.mark_post_value_bytes(&mut mask);
+                }
+                NumPhase::IntDigits => {
+                    for b in b'0'..=b'9' {
+                        mask[b as usize] = true;
+                    }
+                    if !*integer_only {
+                        mask[b'.' as usize] = true;
+                        mask[b'e' as usize] = true;
+                        mask[b'E' as usize] = true;
+                    }
+                    self.mark_post_value_bytes(&mut mask);
+                }
+                NumPhase::AfterDot => {
+                    for b in b'0'..=b'9' {
+                        mask[b as usize] = true;
+                    }
+                }
+                NumPhase::FracDigits => {
+                    for b in b'0'..=b'9' {
+                        mask[b as usize] = true;
+                    }
+                    mask[b'e' as usize] = true;
+                    mask[b'E' as usize] = true;
+                    self.mark_post_value_bytes(&mut mask);
+                }
+                NumPhase::AfterExp => {
+                    mask[b'+' as usize] = true;
+                    mask[b'-' as usize] = true;
+                    for b in b'0'..=b'9' {
+                        mask[b as usize] = true;
+                    }
+                }
+                NumPhase::AfterExpSign => {
+                    for b in b'0'..=b'9' {
+                        mask[b as usize] = true;
+                    }
+                }
+                NumPhase::ExpDigits => {
+                    for b in b'0'..=b'9' {
+                        mask[b as usize] = true;
+                    }
+                    self.mark_post_value_bytes(&mut mask);
+                }
+            },
             AutomatonPhase::InLiteral { target, pos } => {
                 if let Some(&b) = target.get(*pos) {
                     mask[b as usize] = true;
@@ -887,126 +882,124 @@ impl JsonGrammarState {
             AutomatonPhase::InNumber {
                 phase,
                 integer_only,
-            } => {
-                match phase {
-                    NumPhase::AfterMinus => {
-                        if b == b'0' {
-                            self.phase = AutomatonPhase::InNumber {
-                                phase: NumPhase::LeadingZero,
-                                integer_only,
-                            };
-                            true
-                        } else if (b'1'..=b'9').contains(&b) {
-                            self.phase = AutomatonPhase::InNumber {
-                                phase: NumPhase::IntDigits,
-                                integer_only,
-                            };
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    NumPhase::LeadingZero => {
-                        if !integer_only && b == b'.' {
-                            self.phase = AutomatonPhase::InNumber {
-                                phase: NumPhase::AfterDot,
-                                integer_only,
-                            };
-                            true
-                        } else if !integer_only && (b == b'e' || b == b'E') {
-                            self.phase = AutomatonPhase::InNumber {
-                                phase: NumPhase::AfterExp,
-                                integer_only,
-                            };
-                            true
-                        } else {
-                            self.finish_value();
-                            self.step_byte(b)
-                        }
-                    }
-                    NumPhase::IntDigits => {
-                        if b.is_ascii_digit() {
-                            true
-                        } else if !integer_only && b == b'.' {
-                            self.phase = AutomatonPhase::InNumber {
-                                phase: NumPhase::AfterDot,
-                                integer_only,
-                            };
-                            true
-                        } else if !integer_only && (b == b'e' || b == b'E') {
-                            self.phase = AutomatonPhase::InNumber {
-                                phase: NumPhase::AfterExp,
-                                integer_only,
-                            };
-                            true
-                        } else {
-                            self.finish_value();
-                            self.step_byte(b)
-                        }
-                    }
-                    NumPhase::AfterDot => {
-                        if b.is_ascii_digit() {
-                            self.phase = AutomatonPhase::InNumber {
-                                phase: NumPhase::FracDigits,
-                                integer_only,
-                            };
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    NumPhase::FracDigits => {
-                        if b.is_ascii_digit() {
-                            true
-                        } else if b == b'e' || b == b'E' {
-                            self.phase = AutomatonPhase::InNumber {
-                                phase: NumPhase::AfterExp,
-                                integer_only,
-                            };
-                            true
-                        } else {
-                            self.finish_value();
-                            self.step_byte(b)
-                        }
-                    }
-                    NumPhase::AfterExp => {
-                        if b == b'+' || b == b'-' {
-                            self.phase = AutomatonPhase::InNumber {
-                                phase: NumPhase::AfterExpSign,
-                                integer_only,
-                            };
-                            true
-                        } else if b.is_ascii_digit() {
-                            self.phase = AutomatonPhase::InNumber {
-                                phase: NumPhase::ExpDigits,
-                                integer_only,
-                            };
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    NumPhase::AfterExpSign => {
-                        if b.is_ascii_digit() {
-                            self.phase = AutomatonPhase::InNumber {
-                                phase: NumPhase::ExpDigits,
-                                integer_only,
-                            };
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    NumPhase::ExpDigits => {
-                        if b.is_ascii_digit() {
-                            true
-                        } else {
-                            self.finish_value();
-                            self.step_byte(b)
-                        }
+            } => match phase {
+                NumPhase::AfterMinus => {
+                    if b == b'0' {
+                        self.phase = AutomatonPhase::InNumber {
+                            phase: NumPhase::LeadingZero,
+                            integer_only,
+                        };
+                        true
+                    } else if (b'1'..=b'9').contains(&b) {
+                        self.phase = AutomatonPhase::InNumber {
+                            phase: NumPhase::IntDigits,
+                            integer_only,
+                        };
+                        true
+                    } else {
+                        false
                     }
                 }
-            }
+                NumPhase::LeadingZero => {
+                    if !integer_only && b == b'.' {
+                        self.phase = AutomatonPhase::InNumber {
+                            phase: NumPhase::AfterDot,
+                            integer_only,
+                        };
+                        true
+                    } else if !integer_only && (b == b'e' || b == b'E') {
+                        self.phase = AutomatonPhase::InNumber {
+                            phase: NumPhase::AfterExp,
+                            integer_only,
+                        };
+                        true
+                    } else {
+                        self.finish_value();
+                        self.step_byte(b)
+                    }
+                }
+                NumPhase::IntDigits => {
+                    if b.is_ascii_digit() {
+                        true
+                    } else if !integer_only && b == b'.' {
+                        self.phase = AutomatonPhase::InNumber {
+                            phase: NumPhase::AfterDot,
+                            integer_only,
+                        };
+                        true
+                    } else if !integer_only && (b == b'e' || b == b'E') {
+                        self.phase = AutomatonPhase::InNumber {
+                            phase: NumPhase::AfterExp,
+                            integer_only,
+                        };
+                        true
+                    } else {
+                        self.finish_value();
+                        self.step_byte(b)
+                    }
+                }
+                NumPhase::AfterDot => {
+                    if b.is_ascii_digit() {
+                        self.phase = AutomatonPhase::InNumber {
+                            phase: NumPhase::FracDigits,
+                            integer_only,
+                        };
+                        true
+                    } else {
+                        false
+                    }
+                }
+                NumPhase::FracDigits => {
+                    if b.is_ascii_digit() {
+                        true
+                    } else if b == b'e' || b == b'E' {
+                        self.phase = AutomatonPhase::InNumber {
+                            phase: NumPhase::AfterExp,
+                            integer_only,
+                        };
+                        true
+                    } else {
+                        self.finish_value();
+                        self.step_byte(b)
+                    }
+                }
+                NumPhase::AfterExp => {
+                    if b == b'+' || b == b'-' {
+                        self.phase = AutomatonPhase::InNumber {
+                            phase: NumPhase::AfterExpSign,
+                            integer_only,
+                        };
+                        true
+                    } else if b.is_ascii_digit() {
+                        self.phase = AutomatonPhase::InNumber {
+                            phase: NumPhase::ExpDigits,
+                            integer_only,
+                        };
+                        true
+                    } else {
+                        false
+                    }
+                }
+                NumPhase::AfterExpSign => {
+                    if b.is_ascii_digit() {
+                        self.phase = AutomatonPhase::InNumber {
+                            phase: NumPhase::ExpDigits,
+                            integer_only,
+                        };
+                        true
+                    } else {
+                        false
+                    }
+                }
+                NumPhase::ExpDigits => {
+                    if b.is_ascii_digit() {
+                        true
+                    } else {
+                        self.finish_value();
+                        self.step_byte(b)
+                    }
+                }
+            },
             AutomatonPhase::InLiteral { target, pos } => {
                 if target.get(pos) == Some(&b) {
                     if pos + 1 == target.len() {
@@ -1370,7 +1363,11 @@ impl JsonGrammarState {
         }
         if sampling.min_p > 0.0 {
             let cutoff = probs[0].1 * sampling.min_p;
-            let keep = probs.iter().take_while(|(_, p)| *p >= cutoff).count().max(1);
+            let keep = probs
+                .iter()
+                .take_while(|(_, p)| *p >= cutoff)
+                .count()
+                .max(1);
             probs.truncate(keep);
         }
         if sampling.top_p > 0.0 && sampling.top_p < 1.0 {
@@ -1457,22 +1454,26 @@ mod tests {
         // Undeclared property -> rejected when additionalProperties=false.
         assert!(g.try_advance_bytes(br#"{"extra":1}"#).is_none());
         // Invalid enum value -> rejected.
-        assert!(g.try_advance_bytes(br#"{"status":"maybe","count":1}"#).is_none());
+        assert!(g
+            .try_advance_bytes(br#"{"status":"maybe","count":1}"#)
+            .is_none());
         // Float for integer property -> rejected.
-        assert!(g.try_advance_bytes(br#"{"status":"ok","count":1.5}"#).is_none());
+        assert!(g
+            .try_advance_bytes(br#"{"status":"ok","count":1.5}"#)
+            .is_none());
     }
 
     #[test]
     fn constrained_sampling_blocks_adversarial_prose_and_emits_valid_json() {
         let pieces: &[&[u8]] = &[
-            b"",                // 0 = EOS
-            b"Sure! Here is ",  // 1 = adversarial prose (highest logit!)
-            b"{",               // 2
-            b"\"ok\"",          // 3
-            b":",               // 4
-            b"true",            // 5
-            b"}",               // 6
-            b",",               // 7
+            b"",               // 0 = EOS
+            b"Sure! Here is ", // 1 = adversarial prose (highest logit!)
+            b"{",              // 2
+            b"\"ok\"",         // 3
+            b":",              // 4
+            b"true",           // 5
+            b"}",              // 6
+            b",",              // 7
         ];
         let vocab = VocabGrammarIndex::from_pieces(pieces, vec![0]);
         let schema = json!({

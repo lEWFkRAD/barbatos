@@ -174,7 +174,6 @@ fn cuda_residual_compact_and_paged_full_attn_parity() {
     assert!(mae < 0.015, "ResidualQuant attention MAE too high: {mae}");
 }
 
-
 #[test]
 fn cuda_gqa3_splitk_paged_full_attn_parity() {
     let count = device_count().unwrap_or(0);
@@ -276,8 +275,7 @@ fn cuda_gqa3_splitk_paged_full_attn_parity() {
                 (q_dev.as_ptr() as *const f32).add(row * BARBATOS_Q_HEADS * BARBATOS_HEAD_DIM),
                 (r_dev.as_ptr() as *const f32).add(row * BARBATOS_Q_HEADS * 16),
                 (sink_dev.as_ptr() as *const f32).add(row * BARBATOS_Q_HEADS),
-                (gate_dev.as_ptr() as *const f32)
-                    .add(row * BARBATOS_Q_HEADS * BARBATOS_HEAD_DIM),
+                (gate_dev.as_ptr() as *const f32).add(row * BARBATOS_Q_HEADS * BARBATOS_HEAD_DIM),
                 rel_dev.as_ptr() as *const f32,
                 fp8_dev.as_ptr() as *const u8,
                 std::ptr::null(),
@@ -436,7 +434,6 @@ fn cuda_gqa3_splitk_paged_full_attn_parity() {
     }
 }
 
-
 #[test]
 fn cuda_prefill_attn_mma_parity() {
     if device_count().unwrap_or(0) == 0 {
@@ -556,8 +553,7 @@ fn cuda_prefill_attn_mma_parity() {
                 (q_dev.as_ptr() as *const f32).add(row * BARBATOS_Q_HEADS * BARBATOS_HEAD_DIM),
                 (r_dev.as_ptr() as *const f32).add(row * BARBATOS_Q_HEADS * 16),
                 (sink_dev.as_ptr() as *const f32).add(row * BARBATOS_Q_HEADS),
-                (gate_dev.as_ptr() as *const f32)
-                    .add(row * BARBATOS_Q_HEADS * BARBATOS_HEAD_DIM),
+                (gate_dev.as_ptr() as *const f32).add(row * BARBATOS_Q_HEADS * BARBATOS_HEAD_DIM),
                 rel_dev.as_ptr() as *const f32,
                 k_ring_dev.as_ptr() as *const u8,
                 v_ring_dev.as_ptr() as *const u8,
@@ -662,8 +658,7 @@ fn cuda_prefill_attn_mma_parity() {
                 (q_dev.as_ptr() as *const f32).add(row * BARBATOS_Q_HEADS * BARBATOS_HEAD_DIM),
                 (r_dev.as_ptr() as *const f32).add(row * BARBATOS_Q_HEADS * 16),
                 (sink_dev.as_ptr() as *const f32).add(row * BARBATOS_Q_HEADS),
-                (gate_dev.as_ptr() as *const f32)
-                    .add(row * BARBATOS_Q_HEADS * BARBATOS_HEAD_DIM),
+                (gate_dev.as_ptr() as *const f32).add(row * BARBATOS_Q_HEADS * BARBATOS_HEAD_DIM),
                 rel_dev.as_ptr() as *const f32,
                 fp8_dev.as_ptr() as *const u8,
                 res2_dev.as_ptr() as *const u8,
@@ -709,4 +704,3 @@ fn cuda_prefill_attn_mma_parity() {
         "Paged Full FlashAttention MMA parity err too high: max_err={full_err}, max_abs={full_abs}"
     );
 }
-

@@ -480,8 +480,7 @@ pub async fn execute_tir_batch(
     let mut deduped_count = 0usize;
 
     // Move decisions into Option slots so each wave can take ownership cleanly.
-    let mut dec_slots: Vec<Option<TirDispatchDecision>> =
-        decisions.into_iter().map(Some).collect();
+    let mut dec_slots: Vec<Option<TirDispatchDecision>> = decisions.into_iter().map(Some).collect();
 
     for wave in waves {
         match wave {
@@ -586,14 +585,16 @@ pub async fn execute_tir_batch(
                 }
                 // Guarantee 1:1 call-slot alignment even if a spawned JoinSet task panicked or aborted.
                 for (leader_idx, tool_name, summary, is_tier0) in leader_meta {
-                    leader_outcomes.entry(leader_idx).or_insert_with(|| PassOutcome {
-                        tool_name,
-                        summary,
-                        output: "ERROR: internal TIR batch task aborted".to_string(),
-                        latency_ms: 0.0,
-                        is_tier0,
-                        is_error: true,
-                    });
+                    leader_outcomes
+                        .entry(leader_idx)
+                        .or_insert_with(|| PassOutcome {
+                            tool_name,
+                            summary,
+                            output: "ERROR: internal TIR batch task aborted".to_string(),
+                            latency_ms: 0.0,
+                            is_tier0,
+                            is_error: true,
+                        });
                 }
 
                 // Populate leader slots and fan out to duplicate slots.
@@ -972,10 +973,14 @@ mod tests {
         assert!(parse_tool_batch_json("{not valid json", 8).is_none());
         assert!(parse_tool_batch_json("[]", 8).is_none());
         let mut p2 = Inkling2StreamParser::new();
-        let malformed = format!("{TAG_MESSAGE_MODEL}{TAG_CONTENT_TOOL_BATCH}[broken{{json{TAG_END_MESSAGE}");
+        let malformed =
+            format!("{TAG_MESSAGE_MODEL}{TAG_CONTENT_TOOL_BATCH}[broken{{json{TAG_END_MESSAGE}");
         let mut evs2 = p2.feed(&malformed);
         evs2.extend(p2.finish());
-        assert!(evs2.is_empty(), "malformed batch must drop cleanly without leaking");
+        assert!(
+            evs2.is_empty(),
+            "malformed batch must drop cleanly without leaking"
+        );
     }
 
     #[tokio::test]
@@ -1064,9 +1069,15 @@ mod tests {
         assert!(exec.entries[3].deduped);
 
         // Telemetry matches Modesty MOD-76 wire contract.
-        assert!(exec.telemetry_block.contains("[tir:batch:b1 count=4 parallel=4 serialized=0"));
-        assert!(exec.telemetry_block.contains("[tir:read_file batch=b1 idx=0 call=b1-0 mode=parallel]"));
-        assert!(exec.telemetry_block.contains("[tir:read_file batch=b1 idx=3 call=b1-3 mode=parallel]"));
+        assert!(exec
+            .telemetry_block
+            .contains("[tir:batch:b1 count=4 parallel=4 serialized=0"));
+        assert!(exec
+            .telemetry_block
+            .contains("[tir:read_file batch=b1 idx=0 call=b1-0 mode=parallel]"));
+        assert!(exec
+            .telemetry_block
+            .contains("[tir:read_file batch=b1 idx=3 call=b1-3 mode=parallel]"));
     }
 
     #[tokio::test]
@@ -1123,7 +1134,11 @@ mod tests {
         let _ = std::fs::remove_file(&sock);
 
         // One timed-out call must NOT hang the whole batch past its per-call timeout.
-        assert!(exec.wall_ms < 250.0, "batch hung on slow call: {:.1}ms", exec.wall_ms);
+        assert!(
+            exec.wall_ms < 250.0,
+            "batch hung on slow call: {:.1}ms",
+            exec.wall_ms
+        );
         assert!(!exec.entries[0].outcome.is_error);
         assert_eq!(exec.entries[0].outcome.output, "OK-1");
         assert!(exec.entries[1].outcome.is_error);

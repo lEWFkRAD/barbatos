@@ -546,7 +546,9 @@ async fn main() -> Result<()> {
                 validate_spec_qwen4(spec_qwen4, qwen4_drafter_supplied)?;
                 let pack = std::sync::Arc::new(pack);
                 let tok = Qwen4Tokenizer::from_assets(&pack.tokenizer_assets()?)?;
-                if qwen4_dflash2.is_some() && std::env::var_os("BARBATOS_QWEN4_DFLASH2_RESERVE").is_none() {
+                if qwen4_dflash2.is_some()
+                    && std::env::var_os("BARBATOS_QWEN4_DFLASH2_RESERVE").is_none()
+                {
                     std::env::set_var("BARBATOS_QWEN4_DFLASH2_RESERVE", "1");
                 }
                 let t_load = std::time::Instant::now();
@@ -596,10 +598,9 @@ async fn main() -> Result<()> {
                 if spec_qwen4 == SpecMethod::Dflash2 {
                     if let Some(ref df_dir) = qwen4_dflash2 {
                         let vram = exec.attach_dflash2(df_dir)?;
-                        let df = exec
-                            .dflash2
-                            .as_ref()
-                            .ok_or_else(|| anyhow!("DFlash2 drafter missing after attach_dflash2"))?;
+                        let df = exec.dflash2.as_ref().ok_or_else(|| {
+                            anyhow!("DFlash2 drafter missing after attach_dflash2")
+                        })?;
                         println!(
                             "Attached Qwen4 DFlash2 drafter {} ({:.2} MiB VRAM, tap_mode={:?}, tap_first_pass={}, layers={:?})",
                             df_dir.display(),
@@ -1058,8 +1059,7 @@ async fn main() -> Result<()> {
                     .unwrap_or(false);
             let spec_qwen4 =
                 resolve_spec_method(spec, active_profile.as_ref(), qwen4_drafter_supplied)?;
-            let spec_inkling =
-                resolve_spec_method(spec, active_profile.as_ref(), load_dflash2)?;
+            let spec_inkling = resolve_spec_method(spec, active_profile.as_ref(), load_dflash2)?;
             let kv_qwen4 = resolve_kv_quant(active_profile.as_ref(), spec_qwen4)?;
             let mut worker_supervisor = if auto_spawn_tir_worker {
                 let script_path = tir_worker_script.unwrap_or_else(default_tir_worker_script);
@@ -1161,8 +1161,7 @@ async fn main() -> Result<()> {
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(16384);
-            let min_gpu_pages =
-                max_ctx.div_ceil(BARBATOS_PAGE_TOKENS) + extra_kv_pages;
+            let min_gpu_pages = max_ctx.div_ceil(BARBATOS_PAGE_TOKENS) + extra_kv_pages;
             cfg.gpu_kv_pages = cfg.gpu_kv_pages.max(min_gpu_pages);
             cfg.tir_worker_socket = resolved_worker_socket;
             cfg.tir_kernel_token_file = tir_kernel_token_file;
@@ -1456,7 +1455,12 @@ mod tests {
             _ => panic!("expected Cmd::Generate"),
         }
         let cli = Cli::try_parse_from([
-            "barbatos", "generate", "--model", "/tmp/test.basalt", "--prompt", "hi",
+            "barbatos",
+            "generate",
+            "--model",
+            "/tmp/test.basalt",
+            "--prompt",
+            "hi",
         ])
         .expect("generate without --spec must parse");
         match cli.cmd {

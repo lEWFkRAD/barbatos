@@ -224,7 +224,12 @@ fn run_bf16_case(rows: usize, case: &mut Bf16Case, stream: &CudaStream) {
     stream.sync().unwrap();
     let eager = read_f32(&case.d_out, rows * out_dim, stream);
     check_vs_ref(&format!("{label} eager"), &eager, &reference);
-    check_tail(&format!("{label} eager"), &case.d_out, rows * out_dim * 4, stream);
+    check_tail(
+        &format!("{label} eager"),
+        &case.d_out,
+        rows * out_dim * 4,
+        stream,
+    );
 
     // CUDA graph capture + replay must be bit-exact vs eager.
     stream.sync().unwrap();
@@ -248,7 +253,12 @@ fn run_bf16_case(rows: usize, case: &mut Bf16Case, stream: &CudaStream) {
     stream.sync().unwrap();
     let replay = read_f32(&case.d_out, rows * out_dim, stream);
     check_vs_ref(&format!("{label} replay"), &replay, &reference);
-    check_tail(&format!("{label} replay"), &case.d_out, rows * out_dim * 4, stream);
+    check_tail(
+        &format!("{label} replay"),
+        &case.d_out,
+        rows * out_dim * 4,
+        stream,
+    );
     check_bits(&format!("{label} replay vs eager"), &replay, &eager);
     eprintln!("PASS {label} eager+graph-replay");
 }
@@ -306,7 +316,8 @@ fn run_q8_outproj32_case(rows: usize, case: &mut Q8Case, stream: &CudaStream) {
     let label = format!("q8_outproj32 rows={rows} out_dim={out_dim} in_dim={in_dim}");
 
     for r in 0..rows {
-        let x_row = unsafe { (case.d_q8.as_ptr() as *const u8).add(r * row_bytes) } as *const c_void;
+        let x_row =
+            unsafe { (case.d_q8.as_ptr() as *const u8).add(r * row_bytes) } as *const c_void;
         let out_row = unsafe { (case.d_ref.as_mut_ptr() as *mut f32).add(r * out_dim) };
         check(unsafe {
             ffi::barbatos_q8_0_soa_gemm_preq_f32(
@@ -340,7 +351,12 @@ fn run_q8_outproj32_case(rows: usize, case: &mut Q8Case, stream: &CudaStream) {
     stream.sync().unwrap();
     let eager = read_f32(&case.d_out, rows * out_dim, stream);
     check_vs_ref(&format!("{label} eager"), &eager, &reference);
-    check_tail(&format!("{label} eager"), &case.d_out, rows * out_dim * 4, stream);
+    check_tail(
+        &format!("{label} eager"),
+        &case.d_out,
+        rows * out_dim * 4,
+        stream,
+    );
 
     stream.sync().unwrap();
     poison_one(&mut case.d_out, stream);
@@ -363,7 +379,12 @@ fn run_q8_outproj32_case(rows: usize, case: &mut Q8Case, stream: &CudaStream) {
     stream.sync().unwrap();
     let replay = read_f32(&case.d_out, rows * out_dim, stream);
     check_vs_ref(&format!("{label} replay"), &replay, &reference);
-    check_tail(&format!("{label} replay"), &case.d_out, rows * out_dim * 4, stream);
+    check_tail(
+        &format!("{label} replay"),
+        &case.d_out,
+        rows * out_dim * 4,
+        stream,
+    );
     check_bits(&format!("{label} replay vs eager"), &replay, &eager);
     eprintln!("PASS {label} eager+graph-replay");
 }
@@ -423,20 +444,36 @@ fn wide_verify_bf16_gemm32_parity_and_bench() {
             ("bf16 out=24", 26, 24, ROUTER_IN, w_bf, x_bf, o_bf),
             ("bf16 out=8208", 26, 8208, ROUTER_IN, w_bf, x_bf, o_bf),
             ("bf16 in=2016", 26, ROUTER_OUT, 2016, w_bf, x_bf, o_bf),
-            ("bf16 null w", 26, ROUTER_OUT, ROUTER_IN, std::ptr::null(), x_bf, o_bf),
-            ("bf16 null x", 26, ROUTER_OUT, ROUTER_IN, w_bf, std::ptr::null(), o_bf),
-            ("bf16 null out", 26, ROUTER_OUT, ROUTER_IN, w_bf, x_bf, std::ptr::null_mut()),
+            (
+                "bf16 null w",
+                26,
+                ROUTER_OUT,
+                ROUTER_IN,
+                std::ptr::null(),
+                x_bf,
+                o_bf,
+            ),
+            (
+                "bf16 null x",
+                26,
+                ROUTER_OUT,
+                ROUTER_IN,
+                w_bf,
+                std::ptr::null(),
+                o_bf,
+            ),
+            (
+                "bf16 null out",
+                26,
+                ROUTER_OUT,
+                ROUTER_IN,
+                w_bf,
+                x_bf,
+                std::ptr::null_mut(),
+            ),
         ] {
             let rc = unsafe {
-                ffi::barbatos_bf16_gemm_32_f32(
-                    w,
-                    x,
-                    o,
-                    rows,
-                    out_dim as i32,
-                    in_dim as i32,
-                    st,
-                )
+                ffi::barbatos_bf16_gemm_32_f32(w, x, o, rows, out_dim as i32, in_dim as i32, st)
             };
             assert_ne!(rc, 0, "expected rejection for {label}, got rc={rc}");
         }
@@ -450,9 +487,33 @@ fn wide_verify_bf16_gemm32_parity_and_bench() {
             ("q8 out=256", 26, 256, ATTN_OUT_IN, w_q, x_q, o_q),
             ("q8 out=4112", 26, 4112, ATTN_OUT_IN, w_q, x_q, o_q),
             ("q8 in=4032", 26, ATTN_OUT_OUT, 4032, w_q, x_q, o_q),
-            ("q8 null w", 26, ATTN_OUT_OUT, ATTN_OUT_IN, std::ptr::null(), x_q, o_q),
-            ("q8 null x", 26, ATTN_OUT_OUT, ATTN_OUT_IN, w_q, std::ptr::null(), o_q),
-            ("q8 null out", 26, ATTN_OUT_OUT, ATTN_OUT_IN, w_q, x_q, std::ptr::null_mut()),
+            (
+                "q8 null w",
+                26,
+                ATTN_OUT_OUT,
+                ATTN_OUT_IN,
+                std::ptr::null(),
+                x_q,
+                o_q,
+            ),
+            (
+                "q8 null x",
+                26,
+                ATTN_OUT_OUT,
+                ATTN_OUT_IN,
+                w_q,
+                std::ptr::null(),
+                o_q,
+            ),
+            (
+                "q8 null out",
+                26,
+                ATTN_OUT_OUT,
+                ATTN_OUT_IN,
+                w_q,
+                x_q,
+                std::ptr::null_mut(),
+            ),
         ] {
             let rc = unsafe {
                 ffi::barbatos_q8_0_soa_gemm_preq_outproj32_f32(
@@ -488,7 +549,13 @@ fn wide_verify_bf16_gemm32_parity_and_bench() {
             for _ in 0..ROUTER_CALLS_PER_STEP {
                 check(unsafe {
                     ffi::barbatos_bf16_gemm_f32(
-                        rw, rx, ro, rows_i, ROUTER_OUT as i32, ROUTER_IN as i32, raw_st,
+                        rw,
+                        rx,
+                        ro,
+                        rows_i,
+                        ROUTER_OUT as i32,
+                        ROUTER_IN as i32,
+                        raw_st,
                     )
                 })
                 .unwrap();
@@ -498,7 +565,13 @@ fn wide_verify_bf16_gemm32_parity_and_bench() {
             for _ in 0..ROUTER_CALLS_PER_STEP {
                 check(unsafe {
                     ffi::barbatos_bf16_gemm_32_f32(
-                        rw, rx, ro, rows_i, ROUTER_OUT as i32, ROUTER_IN as i32, raw_st,
+                        rw,
+                        rx,
+                        ro,
+                        rows_i,
+                        ROUTER_OUT as i32,
+                        ROUTER_IN as i32,
+                        raw_st,
                     )
                 })
                 .unwrap();
@@ -509,7 +582,13 @@ fn wide_verify_bf16_gemm32_parity_and_bench() {
             for _ in 0..ALPHA_BETA_CALLS_PER_STEP {
                 check(unsafe {
                     ffi::barbatos_bf16_gemm_f32(
-                        aw, ax, ao, rows_i, ALPHA_OUT as i32, ALPHA_IN as i32, raw_st,
+                        aw,
+                        ax,
+                        ao,
+                        rows_i,
+                        ALPHA_OUT as i32,
+                        ALPHA_IN as i32,
+                        raw_st,
                     )
                 })
                 .unwrap();
@@ -519,7 +598,13 @@ fn wide_verify_bf16_gemm32_parity_and_bench() {
             for _ in 0..ALPHA_BETA_CALLS_PER_STEP {
                 check(unsafe {
                     ffi::barbatos_bf16_gemm_32_f32(
-                        aw, ax, ao, rows_i, ALPHA_OUT as i32, ALPHA_IN as i32, raw_st,
+                        aw,
+                        ax,
+                        ao,
+                        rows_i,
+                        ALPHA_OUT as i32,
+                        ALPHA_IN as i32,
+                        raw_st,
                     )
                 })
                 .unwrap();
@@ -530,7 +615,13 @@ fn wide_verify_bf16_gemm32_parity_and_bench() {
             for _ in 0..ATTN_OUT_CALLS_PER_STEP {
                 check(unsafe {
                     ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                        qw, qx, qo, rows_i, ATTN_OUT_OUT as i32, ATTN_OUT_IN as i32, raw_st,
+                        qw,
+                        qx,
+                        qo,
+                        rows_i,
+                        ATTN_OUT_OUT as i32,
+                        ATTN_OUT_IN as i32,
+                        raw_st,
                     )
                 })
                 .unwrap();
@@ -540,7 +631,13 @@ fn wide_verify_bf16_gemm32_parity_and_bench() {
             for _ in 0..ATTN_OUT_CALLS_PER_STEP {
                 check(unsafe {
                     ffi::barbatos_q8_0_soa_gemm_preq_outproj32_f32(
-                        qw, qx, qo, rows_i, ATTN_OUT_OUT as i32, ATTN_OUT_IN as i32, raw_st,
+                        qw,
+                        qx,
+                        qo,
+                        rows_i,
+                        ATTN_OUT_OUT as i32,
+                        ATTN_OUT_IN as i32,
+                        raw_st,
                     )
                 })
                 .unwrap();

@@ -23,9 +23,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::quant::{
-    pack_f32_expert_for_layer, pack_nvfp4_expert_blob, pack_q8_0_expert_blob,
-    EXPERTS_PER_LAYER, EXPERT_MATRIX_ELEMS, F32_EXPERT_BLOB_BYTES, NUM_LAYERS,
-    NVFP4_EXPERT_BLOB_BYTES, NVFP4_LAYER_END, Q8_0_EXPERT_BLOB_BYTES,
+    pack_f32_expert_for_layer, pack_nvfp4_expert_blob, pack_q8_0_expert_blob, EXPERTS_PER_LAYER,
+    EXPERT_MATRIX_ELEMS, F32_EXPERT_BLOB_BYTES, NUM_LAYERS, NVFP4_EXPERT_BLOB_BYTES,
+    NVFP4_LAYER_END, Q8_0_EXPERT_BLOB_BYTES,
 };
 
 /// Magic bytes for the single-file binary RSI delta bundle format.
@@ -250,7 +250,10 @@ impl DeltaBundle {
 
     /// Validate tag, patch uniqueness, layer/expert bounds, and optionally exact Inkling 2 sizes.
     pub fn validate(&self, check_exact_bytes: bool) -> Result<()> {
-        ensure!(!self.tag.trim().is_empty(), "DeltaBundle tag must not be empty");
+        ensure!(
+            !self.tag.trim().is_empty(),
+            "DeltaBundle tag must not be empty"
+        );
         ensure!(
             self.tag != "base",
             "DeltaBundle tag 'base' is reserved for OverlayId(0)"
@@ -349,7 +352,10 @@ impl DeltaBundle {
         for entry in manifest.patches {
             let layer = entry.layer as usize;
             let expert = entry.expert as usize;
-            ensure!(layer < NUM_LAYERS, "layer {layer} out of range 0..{NUM_LAYERS}");
+            ensure!(
+                layer < NUM_LAYERS,
+                "layer {layer} out of range 0..{NUM_LAYERS}"
+            );
             ensure!(
                 expert < EXPERTS_PER_LAYER,
                 "expert {expert} out of range 0..{EXPERTS_PER_LAYER}"
@@ -551,18 +557,29 @@ impl DeltaBundle {
         let meta_len = read_u32_le(reader)? as usize;
         let num_patches = read_u32_le(reader)? as usize;
 
-        ensure!(tag_len > 0 && tag_len <= 4096, "invalid BARBRSI1 tag_len {tag_len}");
-        ensure!(meta_len <= 16 * 1024 * 1024, "BARBRSI1 meta_len too large: {meta_len}");
+        ensure!(
+            tag_len > 0 && tag_len <= 4096,
+            "invalid BARBRSI1 tag_len {tag_len}"
+        );
+        ensure!(
+            meta_len <= 16 * 1024 * 1024,
+            "BARBRSI1 meta_len too large: {meta_len}"
+        );
         ensure!(
             num_patches <= NUM_LAYERS * EXPERTS_PER_LAYER,
             "BARBRSI1 num_patches {num_patches} exceeds total experts"
         );
 
         let mut tag_buf = vec![0u8; tag_len];
-        reader.read_exact(&mut tag_buf).context("reading BARBRSI1 tag")?;
+        reader
+            .read_exact(&mut tag_buf)
+            .context("reading BARBRSI1 tag")?;
         let tag = String::from_utf8(tag_buf).context("BARBRSI1 tag is not valid UTF-8")?;
         ensure!(!tag.trim().is_empty(), "BARBRSI1 tag must not be empty");
-        ensure!(tag != "base", "BARBRSI1 tag 'base' is reserved for OverlayId(0)");
+        ensure!(
+            tag != "base",
+            "BARBRSI1 tag 'base' is reserved for OverlayId(0)"
+        );
 
         let metadata = if meta_len > 0 {
             let mut meta_buf = vec![0u8; meta_len];
@@ -610,9 +627,7 @@ impl DeltaBundle {
                 );
             }
             if !seen.insert((layer, expert)) {
-                bail!(
-                    "duplicate expert patch for (layer={layer}, expert={expert}) at index {idx}"
-                );
+                bail!("duplicate expert patch for (layer={layer}, expert={expert}) at index {idx}");
             }
             if check_exact_bytes {
                 let expected = format.expected_blob_bytes() as u64;
@@ -769,7 +784,10 @@ fn resolve_safe_relative(base_dir: &Path, rel: &str) -> Result<PathBuf> {
     for comp in p.components() {
         match comp {
             Component::Normal(_) | Component::CurDir => {}
-            _ => bail!("manifest path '{}' contains disallowed traversal component", rel),
+            _ => bail!(
+                "manifest path '{}' contains disallowed traversal component",
+                rel
+            ),
         }
     }
     let canon_base = fs::canonicalize(base_dir)
@@ -794,8 +812,8 @@ fn resolve_safe_relative(base_dir: &Path, rel: &str) -> Result<PathBuf> {
 
 fn read_f32_matrix(path: &Path) -> Result<Vec<f32>> {
     let expected = EXPERT_MATRIX_ELEMS * 4;
-    let meta = fs::metadata(path)
-        .with_context(|| format!("stat FP32 matrix {}", path.display()))?;
+    let meta =
+        fs::metadata(path).with_context(|| format!("stat FP32 matrix {}", path.display()))?;
     ensure!(
         meta.is_file(),
         "FP32 matrix {} is not a regular file",
@@ -807,8 +825,8 @@ fn read_f32_matrix(path: &Path) -> Result<Vec<f32>> {
         path.display(),
         meta.len()
     );
-    let bytes = fs::read(path)
-        .with_context(|| format!("reading FP32 matrix {}", path.display()))?;
+    let bytes =
+        fs::read(path).with_context(|| format!("reading FP32 matrix {}", path.display()))?;
     ensure!(
         bytes.len() == expected,
         "FP32 matrix {} expected {expected} bytes ({EXPERT_MATRIX_ELEMS} f32), got {}",
@@ -830,19 +848,22 @@ fn read_f32_matrix(path: &Path) -> Result<Vec<f32>> {
 
 fn read_u16_le<R: Read>(r: &mut R) -> Result<u16> {
     let mut b = [0u8; 2];
-    r.read_exact(&mut b).map_err(|e| anyhow!("unexpected EOF reading u16: {e}"))?;
+    r.read_exact(&mut b)
+        .map_err(|e| anyhow!("unexpected EOF reading u16: {e}"))?;
     Ok(u16::from_le_bytes(b))
 }
 
 fn read_u32_le<R: Read>(r: &mut R) -> Result<u32> {
     let mut b = [0u8; 4];
-    r.read_exact(&mut b).map_err(|e| anyhow!("unexpected EOF reading u32: {e}"))?;
+    r.read_exact(&mut b)
+        .map_err(|e| anyhow!("unexpected EOF reading u32: {e}"))?;
     Ok(u32::from_le_bytes(b))
 }
 
 fn read_u64_le<R: Read>(r: &mut R) -> Result<u64> {
     let mut b = [0u8; 8];
-    r.read_exact(&mut b).map_err(|e| anyhow!("unexpected EOF reading u64: {e}"))?;
+    r.read_exact(&mut b)
+        .map_err(|e| anyhow!("unexpected EOF reading u64: {e}"))?;
     Ok(u64::from_le_bytes(b))
 }
 
@@ -882,13 +903,12 @@ mod tests {
             ExpertFormat::Q8_0,
             make_pattern_blob(Q8_0_EXPERT_BLOB_BYTES, 0x7A),
         );
-        let bundle = DeltaBundle::new("rsi-v8-math", vec![p_nvfp4, p_q8]).with_metadata(
-            serde_json::json!({
+        let bundle =
+            DeltaBundle::new("rsi-v8-math", vec![p_nvfp4, p_q8]).with_metadata(serde_json::json!({
                 "step": 1400,
                 "benchmark": "aime-2026",
                 "delta_experts": 2
-            }),
-        );
+            }));
 
         let path = unique_temp_path("bin_rt", ".barbatosrsi");
         bundle.save_binary(&path).expect("save BARBRSI1");
@@ -950,8 +970,18 @@ mod tests {
         let dup = DeltaBundle::new(
             "dup",
             vec![
-                ExpertPatch::new(1, 5, ExpertFormat::Nvfp4, vec![0u8; NVFP4_EXPERT_BLOB_BYTES]),
-                ExpertPatch::new(1, 5, ExpertFormat::Nvfp4, vec![1u8; NVFP4_EXPERT_BLOB_BYTES]),
+                ExpertPatch::new(
+                    1,
+                    5,
+                    ExpertFormat::Nvfp4,
+                    vec![0u8; NVFP4_EXPERT_BLOB_BYTES],
+                ),
+                ExpertPatch::new(
+                    1,
+                    5,
+                    ExpertFormat::Nvfp4,
+                    vec![1u8; NVFP4_EXPERT_BLOB_BYTES],
+                ),
             ],
         );
         assert!(dup.validate(true).is_err());
@@ -975,7 +1005,9 @@ mod tests {
                 ExpertPatch::new(22, 5, ExpertFormat::F32, f32_bytes),
             ],
         );
-        let preq = bundle.into_prequantized_patches().expect("quantize F32 bundle");
+        let preq = bundle
+            .into_prequantized_patches()
+            .expect("quantize F32 bundle");
         assert_eq!(preq.len(), 2);
         assert_eq!(preq[0].format, ExpertFormat::Nvfp4);
         assert_eq!(preq[0].data.len(), NVFP4_EXPERT_BLOB_BYTES);
@@ -1042,7 +1074,10 @@ mod tests {
         raw[100] ^= 0xFF;
         fs::write(&bin_path, &raw).unwrap();
         let err = DeltaBundle::load(&dir).unwrap_err();
-        assert!(err.to_string().contains("SHA-256"), "unexpected error: {err}");
+        assert!(
+            err.to_string().contains("SHA-256"),
+            "unexpected error: {err}"
+        );
         let _ = fs::remove_dir_all(&dir);
 
         // 2. Binary bundle with invalid layer/format fails BEFORE allocating 64 MiB payload.
@@ -1060,6 +1095,9 @@ mod tests {
         forged.extend_from_slice(&(64u64 * 1024 * 1024).to_le_bytes());
         let mut cursor = std::io::Cursor::new(&forged);
         let err = DeltaBundle::from_binary_reader(&mut cursor, false).unwrap_err();
-        assert!(err.to_string().contains("out of range"), "unexpected error: {err}");
+        assert!(
+            err.to_string().contains("out of range"),
+            "unexpected error: {err}"
+        );
     }
 }

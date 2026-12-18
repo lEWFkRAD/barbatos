@@ -14,7 +14,9 @@ fn f32_as_bytes(s: &[f32]) -> &[u8] {
 }
 
 fn bytes_as_f32(b: &[u8]) -> Vec<f32> {
-    b.as_chunks::<4>().0.iter()
+    b.as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
@@ -300,8 +302,18 @@ fn dense_q8_cta_fixes_parity_and_bench() {
 
     // 1a. hc_up (out_dim=8192, in_dim=256) and out_proj (out_dim=2048, in_dim=2048)
     for &(label, out_dim, in_dim, rows_list) in &[
-        ("hc_up[8192x256]", 8192usize, 256usize, &[4usize, 12, 32, 64, 128][..]),
-        ("out_proj[2048x2048]", 2048usize, 2048usize, &[4usize, 12, 32, 64, 128][..]),
+        (
+            "hc_up[8192x256]",
+            8192usize,
+            256usize,
+            &[4usize, 12, 32, 64, 128][..],
+        ),
+        (
+            "out_proj[2048x2048]",
+            2048usize,
+            2048usize,
+            &[4usize, 12, 32, 64, 128][..],
+        ),
     ] {
         let w = upload_bytes(&stream, &encode_q8_0_soa(out_dim, in_dim, &mut rng));
         let max_rows = 128usize;
@@ -528,7 +540,10 @@ fn dense_q8_cta_fixes_parity_and_bench() {
             let h_off = download_f32(&stream, &out_off, rows * n_ff);
             let h_on = download_f32(&stream, &out_on, rows * n_ff);
             let err = max_abs_diff(&h_off, &h_on);
-            assert!(err < 1e-4, "swiglu[512] rows={rows} parity failed: err={err}");
+            assert!(
+                err < 1e-4,
+                "swiglu[512] rows={rows} parity failed: err={err}"
+            );
 
             unsafe { check(ffi::barbatos_qwen4_dense_cta_fix_set_override(0)).unwrap() };
             let us_off = bench_us(&stream, 10, 60, || unsafe {
@@ -1224,23 +1239,25 @@ fn gdn_fused_conv_recurrence_parity_bench_and_graph() {
                 ))
                 .unwrap();
                 if fp16_state {
-                    check(ffi::barbatos_qwen4_gdn_recurrence_norm_gate_q8_fp16state_f32(
-                        d_qkv_silu.as_ptr() as *const f32,
-                        d_alpha.as_ptr() as *const f32,
-                        d_beta.as_ptr() as *const f32,
-                        d_ssm_a.as_ptr() as *const f32,
-                        d_dt.as_ptr() as *const f32,
-                        d_ssm_states.as_mut_ptr() as *mut f32,
-                        d_z.as_ptr() as *const f32,
-                        d_nw.as_ptr() as *const f32,
-                        d_q8_unfused.as_mut_ptr(),
-                        1e-6,
-                        1,
-                        nk as i32,
-                        nv as i32,
-                        HEAD_DIM as i32,
-                        stream.raw(),
-                    ))
+                    check(
+                        ffi::barbatos_qwen4_gdn_recurrence_norm_gate_q8_fp16state_f32(
+                            d_qkv_silu.as_ptr() as *const f32,
+                            d_alpha.as_ptr() as *const f32,
+                            d_beta.as_ptr() as *const f32,
+                            d_ssm_a.as_ptr() as *const f32,
+                            d_dt.as_ptr() as *const f32,
+                            d_ssm_states.as_mut_ptr() as *mut f32,
+                            d_z.as_ptr() as *const f32,
+                            d_nw.as_ptr() as *const f32,
+                            d_q8_unfused.as_mut_ptr(),
+                            1e-6,
+                            1,
+                            nk as i32,
+                            nv as i32,
+                            HEAD_DIM as i32,
+                            stream.raw(),
+                        ),
+                    )
                     .unwrap();
                 } else {
                     check(ffi::barbatos_qwen4_gdn_recurrence_norm_gate_q8_f32(
@@ -1274,23 +1291,25 @@ fn gdn_fused_conv_recurrence_parity_bench_and_graph() {
                 ))
                 .unwrap();
                 if fp16_state {
-                    check(ffi::barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_fp16state_f32(
-                        d_qkv_silu.as_ptr() as *const f32,
-                        d_alpha.as_ptr() as *const f32,
-                        d_beta.as_ptr() as *const f32,
-                        d_ssm_a.as_ptr() as *const f32,
-                        d_dt.as_ptr() as *const f32,
-                        d_ssm_ptrs.as_ptr() as *const u64,
-                        d_z.as_ptr() as *const f32,
-                        d_nw.as_ptr() as *const f32,
-                        d_q8_unfused.as_mut_ptr(),
-                        1e-6,
-                        batch as i32,
-                        nk as i32,
-                        nv as i32,
-                        HEAD_DIM as i32,
-                        stream.raw(),
-                    ))
+                    check(
+                        ffi::barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_fp16state_f32(
+                            d_qkv_silu.as_ptr() as *const f32,
+                            d_alpha.as_ptr() as *const f32,
+                            d_beta.as_ptr() as *const f32,
+                            d_ssm_a.as_ptr() as *const f32,
+                            d_dt.as_ptr() as *const f32,
+                            d_ssm_ptrs.as_ptr() as *const u64,
+                            d_z.as_ptr() as *const f32,
+                            d_nw.as_ptr() as *const f32,
+                            d_q8_unfused.as_mut_ptr(),
+                            1e-6,
+                            batch as i32,
+                            nk as i32,
+                            nv as i32,
+                            HEAD_DIM as i32,
+                            stream.raw(),
+                        ),
+                    )
                     .unwrap();
                 } else {
                     check(ffi::barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_f32(
@@ -1327,24 +1346,26 @@ fn gdn_fused_conv_recurrence_parity_bench_and_graph() {
         let launch_fused = |d_cs: &mut DeviceBuf, d_ss: &mut DeviceBuf, d_q8: &mut DeviceBuf| unsafe {
             if batch == 1 {
                 if fp16_state {
-                    check(ffi::barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_fp16state_f32(
-                        d_qkv_raw.as_ptr() as *const f32,
-                        d_conv_w.as_ptr() as *const f32,
-                        d_cs.as_mut_ptr() as *mut f32,
-                        d_alpha.as_ptr() as *const f32,
-                        d_beta.as_ptr() as *const f32,
-                        d_ssm_a.as_ptr() as *const f32,
-                        d_dt.as_ptr() as *const f32,
-                        d_ss.as_mut_ptr() as *mut f32,
-                        d_z.as_ptr() as *const f32,
-                        d_nw.as_ptr() as *const f32,
-                        d_q8.as_mut_ptr(),
-                        1e-6,
-                        nk as i32,
-                        nv as i32,
-                        HEAD_DIM as i32,
-                        stream.raw(),
-                    ))
+                    check(
+                        ffi::barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_fp16state_f32(
+                            d_qkv_raw.as_ptr() as *const f32,
+                            d_conv_w.as_ptr() as *const f32,
+                            d_cs.as_mut_ptr() as *mut f32,
+                            d_alpha.as_ptr() as *const f32,
+                            d_beta.as_ptr() as *const f32,
+                            d_ssm_a.as_ptr() as *const f32,
+                            d_dt.as_ptr() as *const f32,
+                            d_ss.as_mut_ptr() as *mut f32,
+                            d_z.as_ptr() as *const f32,
+                            d_nw.as_ptr() as *const f32,
+                            d_q8.as_mut_ptr(),
+                            1e-6,
+                            nk as i32,
+                            nv as i32,
+                            HEAD_DIM as i32,
+                            stream.raw(),
+                        ),
+                    )
                     .unwrap();
                 } else {
                     check(ffi::barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_f32(
@@ -1368,46 +1389,50 @@ fn gdn_fused_conv_recurrence_parity_bench_and_graph() {
                     .unwrap();
                 }
             } else if fp16_state {
-                check(ffi::barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_batch_fp16state_f32(
-                    d_qkv_raw.as_ptr() as *const f32,
-                    d_conv_w.as_ptr() as *const f32,
-                    d_conv_ptrs.as_ptr() as *const u64,
-                    d_alpha.as_ptr() as *const f32,
-                    d_beta.as_ptr() as *const f32,
-                    d_ssm_a.as_ptr() as *const f32,
-                    d_dt.as_ptr() as *const f32,
-                    d_ssm_ptrs.as_ptr() as *const u64,
-                    d_z.as_ptr() as *const f32,
-                    d_nw.as_ptr() as *const f32,
-                    d_q8.as_mut_ptr(),
-                    1e-6,
-                    batch as i32,
-                    nk as i32,
-                    nv as i32,
-                    HEAD_DIM as i32,
-                    stream.raw(),
-                ))
+                check(
+                    ffi::barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_batch_fp16state_f32(
+                        d_qkv_raw.as_ptr() as *const f32,
+                        d_conv_w.as_ptr() as *const f32,
+                        d_conv_ptrs.as_ptr() as *const u64,
+                        d_alpha.as_ptr() as *const f32,
+                        d_beta.as_ptr() as *const f32,
+                        d_ssm_a.as_ptr() as *const f32,
+                        d_dt.as_ptr() as *const f32,
+                        d_ssm_ptrs.as_ptr() as *const u64,
+                        d_z.as_ptr() as *const f32,
+                        d_nw.as_ptr() as *const f32,
+                        d_q8.as_mut_ptr(),
+                        1e-6,
+                        batch as i32,
+                        nk as i32,
+                        nv as i32,
+                        HEAD_DIM as i32,
+                        stream.raw(),
+                    ),
+                )
                 .unwrap();
             } else {
-                check(ffi::barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_batch_f32(
-                    d_qkv_raw.as_ptr() as *const f32,
-                    d_conv_w.as_ptr() as *const f32,
-                    d_conv_ptrs.as_ptr() as *const u64,
-                    d_alpha.as_ptr() as *const f32,
-                    d_beta.as_ptr() as *const f32,
-                    d_ssm_a.as_ptr() as *const f32,
-                    d_dt.as_ptr() as *const f32,
-                    d_ssm_ptrs.as_ptr() as *const u64,
-                    d_z.as_ptr() as *const f32,
-                    d_nw.as_ptr() as *const f32,
-                    d_q8.as_mut_ptr(),
-                    1e-6,
-                    batch as i32,
-                    nk as i32,
-                    nv as i32,
-                    HEAD_DIM as i32,
-                    stream.raw(),
-                ))
+                check(
+                    ffi::barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_batch_f32(
+                        d_qkv_raw.as_ptr() as *const f32,
+                        d_conv_w.as_ptr() as *const f32,
+                        d_conv_ptrs.as_ptr() as *const u64,
+                        d_alpha.as_ptr() as *const f32,
+                        d_beta.as_ptr() as *const f32,
+                        d_ssm_a.as_ptr() as *const f32,
+                        d_dt.as_ptr() as *const f32,
+                        d_ssm_ptrs.as_ptr() as *const u64,
+                        d_z.as_ptr() as *const f32,
+                        d_nw.as_ptr() as *const f32,
+                        d_q8.as_mut_ptr(),
+                        1e-6,
+                        batch as i32,
+                        nk as i32,
+                        nv as i32,
+                        HEAD_DIM as i32,
+                        stream.raw(),
+                    ),
+                )
                 .unwrap();
             }
         };
@@ -1451,11 +1476,8 @@ fn gdn_fused_conv_recurrence_parity_bench_and_graph() {
             for _ in 0..3 {
                 launch_fused(&mut d_conv_states, &mut d_ssm_states, &mut d_q8_unfused);
             }
-            let eager_3_q8 = download_bytes(
-                &stream,
-                &d_q8_unfused,
-                batch * nv * 4 * Q8_1_BLOCK_BYTES,
-            );
+            let eager_3_q8 =
+                download_bytes(&stream, &d_q8_unfused, batch * nv * 4 * Q8_1_BLOCK_BYTES);
             let eager_3_conv = download_f32(&stream, &d_conv_states, batch * conv_state_elems);
 
             // Capture 1-step CUDA Graph and replay 3 times from identical initial state
@@ -1503,23 +1525,25 @@ fn gdn_fused_conv_recurrence_parity_bench_and_graph() {
                 ))
                 .unwrap();
                 if fp16_state {
-                    check(ffi::barbatos_qwen4_gdn_recurrence_norm_gate_q8_fp16state_f32(
-                        d_qkv_silu.as_ptr() as *const f32,
-                        d_alpha.as_ptr() as *const f32,
-                        d_beta.as_ptr() as *const f32,
-                        d_ssm_a.as_ptr() as *const f32,
-                        d_dt.as_ptr() as *const f32,
-                        d_ssm_states.as_mut_ptr() as *mut f32,
-                        d_z.as_ptr() as *const f32,
-                        d_nw.as_ptr() as *const f32,
-                        d_q8_unfused.as_mut_ptr(),
-                        1e-6,
-                        1,
-                        nk as i32,
-                        nv as i32,
-                        HEAD_DIM as i32,
-                        stream.raw(),
-                    ))
+                    check(
+                        ffi::barbatos_qwen4_gdn_recurrence_norm_gate_q8_fp16state_f32(
+                            d_qkv_silu.as_ptr() as *const f32,
+                            d_alpha.as_ptr() as *const f32,
+                            d_beta.as_ptr() as *const f32,
+                            d_ssm_a.as_ptr() as *const f32,
+                            d_dt.as_ptr() as *const f32,
+                            d_ssm_states.as_mut_ptr() as *mut f32,
+                            d_z.as_ptr() as *const f32,
+                            d_nw.as_ptr() as *const f32,
+                            d_q8_unfused.as_mut_ptr(),
+                            1e-6,
+                            1,
+                            nk as i32,
+                            nv as i32,
+                            HEAD_DIM as i32,
+                            stream.raw(),
+                        ),
+                    )
                     .unwrap();
                 } else {
                     check(ffi::barbatos_qwen4_gdn_recurrence_norm_gate_q8_f32(
@@ -1553,23 +1577,25 @@ fn gdn_fused_conv_recurrence_parity_bench_and_graph() {
                 ))
                 .unwrap();
                 if fp16_state {
-                    check(ffi::barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_fp16state_f32(
-                        d_qkv_silu.as_ptr() as *const f32,
-                        d_alpha.as_ptr() as *const f32,
-                        d_beta.as_ptr() as *const f32,
-                        d_ssm_a.as_ptr() as *const f32,
-                        d_dt.as_ptr() as *const f32,
-                        d_ssm_ptrs.as_ptr() as *const u64,
-                        d_z.as_ptr() as *const f32,
-                        d_nw.as_ptr() as *const f32,
-                        d_q8_unfused.as_mut_ptr(),
-                        1e-6,
-                        batch as i32,
-                        nk as i32,
-                        nv as i32,
-                        HEAD_DIM as i32,
-                        stream.raw(),
-                    ))
+                    check(
+                        ffi::barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_fp16state_f32(
+                            d_qkv_silu.as_ptr() as *const f32,
+                            d_alpha.as_ptr() as *const f32,
+                            d_beta.as_ptr() as *const f32,
+                            d_ssm_a.as_ptr() as *const f32,
+                            d_dt.as_ptr() as *const f32,
+                            d_ssm_ptrs.as_ptr() as *const u64,
+                            d_z.as_ptr() as *const f32,
+                            d_nw.as_ptr() as *const f32,
+                            d_q8_unfused.as_mut_ptr(),
+                            1e-6,
+                            batch as i32,
+                            nk as i32,
+                            nv as i32,
+                            HEAD_DIM as i32,
+                            stream.raw(),
+                        ),
+                    )
                     .unwrap();
                 } else {
                     check(ffi::barbatos_qwen4_gdn_recurrence_norm_gate_q8_batch_f32(
@@ -1638,10 +1664,8 @@ fn gdn_fused_conv_recurrence_parity_bench_and_graph() {
         let d_nw = upload_f32(&stream, &nw_h);
         let mut d_log_ref = DeviceBuf::alloc(batch * k_steps * log_row_elems * 4).unwrap();
         let mut d_log_fus = DeviceBuf::alloc(batch * k_steps * log_row_elems * 4).unwrap();
-        let mut d_q8_ref =
-            DeviceBuf::alloc(batch * k_steps * nv * 4 * Q8_1_BLOCK_BYTES).unwrap();
-        let mut d_q8_fus =
-            DeviceBuf::alloc(batch * k_steps * nv * 4 * Q8_1_BLOCK_BYTES).unwrap();
+        let mut d_q8_ref = DeviceBuf::alloc(batch * k_steps * nv * 4 * Q8_1_BLOCK_BYTES).unwrap();
+        let mut d_q8_fus = DeviceBuf::alloc(batch * k_steps * nv * 4 * Q8_1_BLOCK_BYTES).unwrap();
 
         let conv_ptrs_h: Vec<u64> = (0..batch)
             .map(|b| (d_conv_states.as_ptr() as u64) + (b * conv_state_elems * 4) as u64)
@@ -1688,46 +1712,50 @@ fn gdn_fused_conv_recurrence_parity_bench_and_graph() {
                 ))
                 .unwrap();
                 if fp16_state {
-                    check(ffi::barbatos_qwen4_gdn_recurrence_batch_log_norm_gate_q8_fp16state_f32(
-                        d_qkv_silu.as_ptr() as *const f32,
-                        d_alpha.as_ptr() as *const f32,
-                        d_beta.as_ptr() as *const f32,
-                        d_ssm_a.as_ptr() as *const f32,
-                        d_dt.as_ptr() as *const f32,
-                        d_ssm_ptrs.as_ptr() as *const u64,
-                        d_log_ref.as_mut_ptr() as *mut f32,
-                        d_z.as_ptr() as *const f32,
-                        d_nw.as_ptr() as *const f32,
-                        d_q8_ref.as_mut_ptr(),
-                        1e-6,
-                        batch as i32,
-                        k_steps as i32,
-                        nk as i32,
-                        nv as i32,
-                        HEAD_DIM as i32,
-                        stream.raw(),
-                    ))
+                    check(
+                        ffi::barbatos_qwen4_gdn_recurrence_batch_log_norm_gate_q8_fp16state_f32(
+                            d_qkv_silu.as_ptr() as *const f32,
+                            d_alpha.as_ptr() as *const f32,
+                            d_beta.as_ptr() as *const f32,
+                            d_ssm_a.as_ptr() as *const f32,
+                            d_dt.as_ptr() as *const f32,
+                            d_ssm_ptrs.as_ptr() as *const u64,
+                            d_log_ref.as_mut_ptr() as *mut f32,
+                            d_z.as_ptr() as *const f32,
+                            d_nw.as_ptr() as *const f32,
+                            d_q8_ref.as_mut_ptr(),
+                            1e-6,
+                            batch as i32,
+                            k_steps as i32,
+                            nk as i32,
+                            nv as i32,
+                            HEAD_DIM as i32,
+                            stream.raw(),
+                        ),
+                    )
                     .unwrap();
                 } else {
-                    check(ffi::barbatos_qwen4_gdn_recurrence_batch_log_norm_gate_q8_f32(
-                        d_qkv_silu.as_ptr() as *const f32,
-                        d_alpha.as_ptr() as *const f32,
-                        d_beta.as_ptr() as *const f32,
-                        d_ssm_a.as_ptr() as *const f32,
-                        d_dt.as_ptr() as *const f32,
-                        d_ssm_ptrs.as_ptr() as *const u64,
-                        d_log_ref.as_mut_ptr() as *mut f32,
-                        d_z.as_ptr() as *const f32,
-                        d_nw.as_ptr() as *const f32,
-                        d_q8_ref.as_mut_ptr(),
-                        1e-6,
-                        batch as i32,
-                        k_steps as i32,
-                        nk as i32,
-                        nv as i32,
-                        HEAD_DIM as i32,
-                        stream.raw(),
-                    ))
+                    check(
+                        ffi::barbatos_qwen4_gdn_recurrence_batch_log_norm_gate_q8_f32(
+                            d_qkv_silu.as_ptr() as *const f32,
+                            d_alpha.as_ptr() as *const f32,
+                            d_beta.as_ptr() as *const f32,
+                            d_ssm_a.as_ptr() as *const f32,
+                            d_dt.as_ptr() as *const f32,
+                            d_ssm_ptrs.as_ptr() as *const u64,
+                            d_log_ref.as_mut_ptr() as *mut f32,
+                            d_z.as_ptr() as *const f32,
+                            d_nw.as_ptr() as *const f32,
+                            d_q8_ref.as_mut_ptr(),
+                            1e-6,
+                            batch as i32,
+                            k_steps as i32,
+                            nk as i32,
+                            nv as i32,
+                            HEAD_DIM as i32,
+                            stream.raw(),
+                        ),
+                    )
                     .unwrap();
                 }
             }
@@ -1774,28 +1802,30 @@ fn gdn_fused_conv_recurrence_parity_bench_and_graph() {
                     ))
                     .unwrap();
                 } else {
-                    check(ffi::barbatos_qwen4_gdn_conv_recurrence_batch_log_norm_gate_q8_f32(
-                        d_qkv_raw.as_ptr() as *const f32,
-                        d_conv_w.as_ptr() as *const f32,
-                        d_conv_ptrs.as_ptr() as *const u64,
-                        d_conv_snaps_fus.as_mut_ptr() as *mut f32,
-                        d_alpha.as_ptr() as *const f32,
-                        d_beta.as_ptr() as *const f32,
-                        d_ssm_a.as_ptr() as *const f32,
-                        d_dt.as_ptr() as *const f32,
-                        d_ssm_ptrs.as_ptr() as *const u64,
-                        d_log_fus.as_mut_ptr() as *mut f32,
-                        d_z.as_ptr() as *const f32,
-                        d_nw.as_ptr() as *const f32,
-                        d_q8_fus.as_mut_ptr(),
-                        1e-6,
-                        batch as i32,
-                        k_steps as i32,
-                        nk as i32,
-                        nv as i32,
-                        HEAD_DIM as i32,
-                        stream.raw(),
-                    ))
+                    check(
+                        ffi::barbatos_qwen4_gdn_conv_recurrence_batch_log_norm_gate_q8_f32(
+                            d_qkv_raw.as_ptr() as *const f32,
+                            d_conv_w.as_ptr() as *const f32,
+                            d_conv_ptrs.as_ptr() as *const u64,
+                            d_conv_snaps_fus.as_mut_ptr() as *mut f32,
+                            d_alpha.as_ptr() as *const f32,
+                            d_beta.as_ptr() as *const f32,
+                            d_ssm_a.as_ptr() as *const f32,
+                            d_dt.as_ptr() as *const f32,
+                            d_ssm_ptrs.as_ptr() as *const u64,
+                            d_log_fus.as_mut_ptr() as *mut f32,
+                            d_z.as_ptr() as *const f32,
+                            d_nw.as_ptr() as *const f32,
+                            d_q8_fus.as_mut_ptr(),
+                            1e-6,
+                            batch as i32,
+                            k_steps as i32,
+                            nk as i32,
+                            nv as i32,
+                            HEAD_DIM as i32,
+                            stream.raw(),
+                        ),
+                    )
                     .unwrap();
                 }
             }
@@ -1833,46 +1863,50 @@ fn gdn_fused_conv_recurrence_parity_bench_and_graph() {
                 ))
                 .unwrap();
                 if fp16_state {
-                    check(ffi::barbatos_qwen4_gdn_recurrence_batch_log_norm_gate_q8_fp16state_f32(
-                        d_qkv_silu.as_ptr() as *const f32,
-                        d_alpha.as_ptr() as *const f32,
-                        d_beta.as_ptr() as *const f32,
-                        d_ssm_a.as_ptr() as *const f32,
-                        d_dt.as_ptr() as *const f32,
-                        d_ssm_ptrs.as_ptr() as *const u64,
-                        d_log_ref.as_mut_ptr() as *mut f32,
-                        d_z.as_ptr() as *const f32,
-                        d_nw.as_ptr() as *const f32,
-                        d_q8_ref.as_mut_ptr(),
-                        1e-6,
-                        batch as i32,
-                        k_steps as i32,
-                        nk as i32,
-                        nv as i32,
-                        HEAD_DIM as i32,
-                        stream.raw(),
-                    ))
+                    check(
+                        ffi::barbatos_qwen4_gdn_recurrence_batch_log_norm_gate_q8_fp16state_f32(
+                            d_qkv_silu.as_ptr() as *const f32,
+                            d_alpha.as_ptr() as *const f32,
+                            d_beta.as_ptr() as *const f32,
+                            d_ssm_a.as_ptr() as *const f32,
+                            d_dt.as_ptr() as *const f32,
+                            d_ssm_ptrs.as_ptr() as *const u64,
+                            d_log_ref.as_mut_ptr() as *mut f32,
+                            d_z.as_ptr() as *const f32,
+                            d_nw.as_ptr() as *const f32,
+                            d_q8_ref.as_mut_ptr(),
+                            1e-6,
+                            batch as i32,
+                            k_steps as i32,
+                            nk as i32,
+                            nv as i32,
+                            HEAD_DIM as i32,
+                            stream.raw(),
+                        ),
+                    )
                     .unwrap();
                 } else {
-                    check(ffi::barbatos_qwen4_gdn_recurrence_batch_log_norm_gate_q8_f32(
-                        d_qkv_silu.as_ptr() as *const f32,
-                        d_alpha.as_ptr() as *const f32,
-                        d_beta.as_ptr() as *const f32,
-                        d_ssm_a.as_ptr() as *const f32,
-                        d_dt.as_ptr() as *const f32,
-                        d_ssm_ptrs.as_ptr() as *const u64,
-                        d_log_ref.as_mut_ptr() as *mut f32,
-                        d_z.as_ptr() as *const f32,
-                        d_nw.as_ptr() as *const f32,
-                        d_q8_ref.as_mut_ptr(),
-                        1e-6,
-                        batch as i32,
-                        k_steps as i32,
-                        nk as i32,
-                        nv as i32,
-                        HEAD_DIM as i32,
-                        stream.raw(),
-                    ))
+                    check(
+                        ffi::barbatos_qwen4_gdn_recurrence_batch_log_norm_gate_q8_f32(
+                            d_qkv_silu.as_ptr() as *const f32,
+                            d_alpha.as_ptr() as *const f32,
+                            d_beta.as_ptr() as *const f32,
+                            d_ssm_a.as_ptr() as *const f32,
+                            d_dt.as_ptr() as *const f32,
+                            d_ssm_ptrs.as_ptr() as *const u64,
+                            d_log_ref.as_mut_ptr() as *mut f32,
+                            d_z.as_ptr() as *const f32,
+                            d_nw.as_ptr() as *const f32,
+                            d_q8_ref.as_mut_ptr(),
+                            1e-6,
+                            batch as i32,
+                            k_steps as i32,
+                            nk as i32,
+                            nv as i32,
+                            HEAD_DIM as i32,
+                            stream.raw(),
+                        ),
+                    )
                     .unwrap();
                 }
             });
@@ -1902,28 +1936,30 @@ fn gdn_fused_conv_recurrence_parity_bench_and_graph() {
                     ))
                     .unwrap();
                 } else {
-                    check(ffi::barbatos_qwen4_gdn_conv_recurrence_batch_log_norm_gate_q8_f32(
-                        d_qkv_raw.as_ptr() as *const f32,
-                        d_conv_w.as_ptr() as *const f32,
-                        d_conv_ptrs.as_ptr() as *const u64,
-                        d_conv_snaps_fus.as_mut_ptr() as *mut f32,
-                        d_alpha.as_ptr() as *const f32,
-                        d_beta.as_ptr() as *const f32,
-                        d_ssm_a.as_ptr() as *const f32,
-                        d_dt.as_ptr() as *const f32,
-                        d_ssm_ptrs.as_ptr() as *const u64,
-                        d_log_fus.as_mut_ptr() as *mut f32,
-                        d_z.as_ptr() as *const f32,
-                        d_nw.as_ptr() as *const f32,
-                        d_q8_fus.as_mut_ptr(),
-                        1e-6,
-                        batch as i32,
-                        k_steps as i32,
-                        nk as i32,
-                        nv as i32,
-                        HEAD_DIM as i32,
-                        stream.raw(),
-                    ))
+                    check(
+                        ffi::barbatos_qwen4_gdn_conv_recurrence_batch_log_norm_gate_q8_f32(
+                            d_qkv_raw.as_ptr() as *const f32,
+                            d_conv_w.as_ptr() as *const f32,
+                            d_conv_ptrs.as_ptr() as *const u64,
+                            d_conv_snaps_fus.as_mut_ptr() as *mut f32,
+                            d_alpha.as_ptr() as *const f32,
+                            d_beta.as_ptr() as *const f32,
+                            d_ssm_a.as_ptr() as *const f32,
+                            d_dt.as_ptr() as *const f32,
+                            d_ssm_ptrs.as_ptr() as *const u64,
+                            d_log_fus.as_mut_ptr() as *mut f32,
+                            d_z.as_ptr() as *const f32,
+                            d_nw.as_ptr() as *const f32,
+                            d_q8_fus.as_mut_ptr(),
+                            1e-6,
+                            batch as i32,
+                            k_steps as i32,
+                            nk as i32,
+                            nv as i32,
+                            HEAD_DIM as i32,
+                            stream.raw(),
+                        ),
+                    )
                     .unwrap();
                 }
             });
@@ -2086,13 +2122,38 @@ fn l39_batch64_output_hc_fusion_and_invalid_shape_checks() {
         // Bad head_dim != 128
         assert_ne!(
             ffi::barbatos_qwen4_gdn_prefill_wy32_bf16_f32(
-                p_f, p_f, p_f, p_f, p_f, p_fm, p_fm, 64, 16, 32, 64, stream.raw()
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_fm,
+                p_fm,
+                64,
+                16,
+                32,
+                64,
+                stream.raw()
             ),
             0
         );
         assert_ne!(
             ffi::barbatos_qwen4_gdn_prefill_norm_gate_q8_f32(
-                p_f, p_f, p_f, p_f, p_f, p_fm, p_fm, p_f, p_f, p_v, 1e-6, 64, 16, 32, 64,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_fm,
+                p_fm,
+                p_f,
+                p_f,
+                p_v,
+                1e-6,
+                64,
+                16,
+                32,
+                64,
                 stream.raw()
             ),
             0
@@ -2101,14 +2162,42 @@ fn l39_batch64_output_hc_fusion_and_invalid_shape_checks() {
         assert_ne!(
             ffi::barbatos_qwen4_gdn_prefill_norm_gate_q8_f32(
                 std::ptr::null(),
-                p_f, p_f, p_f, p_f, p_fm, p_fm, p_f, p_f, p_v, 1e-6, 64, 16, 32, 128, stream.raw()
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_fm,
+                p_fm,
+                p_f,
+                p_f,
+                p_v,
+                1e-6,
+                64,
+                16,
+                32,
+                128,
+                stream.raw()
             ),
             0
         );
         // Non-divisible GQA ratio (nv=30 % nk=16 != 0)
         assert_ne!(
             ffi::barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_f32(
-                p_f, p_f, p_fm, p_f, p_f, p_f, p_f, p_fm, p_f, p_f, p_v, 1e-6, 16, 30, 128,
+                p_f,
+                p_f,
+                p_fm,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_fm,
+                p_f,
+                p_f,
+                p_v,
+                1e-6,
+                16,
+                30,
+                128,
                 stream.raw()
             ),
             0
@@ -2116,7 +2205,22 @@ fn l39_batch64_output_hc_fusion_and_invalid_shape_checks() {
         // Exceeding GDN_CONV_QK_MAX_SLOTS (batch=300 * nk=16 = 4800 > 4096)
         assert_ne!(
             ffi::barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_batch_f32(
-                p_f, p_f, p_u64, p_f, p_f, p_f, p_f, p_u64, p_f, p_f, p_v, 1e-6, 300, 16, 32, 128,
+                p_f,
+                p_f,
+                p_u64,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_u64,
+                p_f,
+                p_f,
+                p_v,
+                1e-6,
+                300,
+                16,
+                32,
+                128,
                 stream.raw()
             ),
             0
@@ -2124,21 +2228,65 @@ fn l39_batch64_output_hc_fusion_and_invalid_shape_checks() {
         // BatchSpec bad head_dim
         assert_ne!(
             ffi::barbatos_qwen4_gdn_conv_recurrence_batch_log_norm_gate_q8_f32(
-                p_f, p_f, p_u64, p_fm, p_f, p_f, p_f, p_f, p_u64, p_fm, p_f, p_f, p_v, 1e-6, 4, 4,
-                16, 32, 64, stream.raw()
+                p_f,
+                p_f,
+                p_u64,
+                p_fm,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_u64,
+                p_fm,
+                p_f,
+                p_f,
+                p_v,
+                1e-6,
+                4,
+                4,
+                16,
+                32,
+                64,
+                stream.raw()
             ),
             0
         );
         // Zero-row no-op returns 0 cleanly
         assert_eq!(
             ffi::barbatos_qwen4_gdn_prefill_wy32_bf16_f32(
-                p_f, p_f, p_f, p_f, p_f, p_fm, p_fm, 0, 16, 32, 128, stream.raw()
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_fm,
+                p_fm,
+                0,
+                16,
+                32,
+                128,
+                stream.raw()
             ),
             0
         );
         assert_eq!(
             ffi::barbatos_qwen4_gdn_conv_recurrence_norm_gate_q8_batch_f32(
-                p_f, p_f, p_u64, p_f, p_f, p_f, p_f, p_u64, p_f, p_f, p_v, 1e-6, 0, 16, 32, 128,
+                p_f,
+                p_f,
+                p_u64,
+                p_f,
+                p_f,
+                p_f,
+                p_f,
+                p_u64,
+                p_f,
+                p_f,
+                p_v,
+                1e-6,
+                0,
+                16,
+                32,
+                128,
                 stream.raw()
             ),
             0

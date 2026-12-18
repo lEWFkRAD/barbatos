@@ -43,7 +43,12 @@ impl VisionEmbeddingCache {
         Some(res)
     }
 
-    pub(super) fn insert(&mut self, key: ([u8; 32], i64), token_count: usize, embeddings: Arc<Vec<f32>>) {
+    pub(super) fn insert(
+        &mut self,
+        key: ([u8; 32], i64),
+        token_count: usize,
+        embeddings: Arc<Vec<f32>>,
+    ) {
         let bytes = embeddings.len().saturating_mul(std::mem::size_of::<f32>());
         if bytes > VISION_CACHE_MAX_BYTES {
             return;
@@ -133,7 +138,8 @@ pub struct Qwen4PeerRuntime {
     /// Lock-free / non-blocking snapshot of DFlash2 & CUDA graph telemetry so `/v1/status`
     /// never stalls or drops counters on `exec.lock()` contention during continuous bursts.
     pub(super) dflash2_stats_cache: Mutex<Option<(u64, u64, u64, u64)>>,
-    pub(super) dflash2_batch_stats_cache: Mutex<Option<crate::qwen4_dflash2::Qwen4Dflash2BatchStats>>,
+    pub(super) dflash2_batch_stats_cache:
+        Mutex<Option<crate::qwen4_dflash2::Qwen4Dflash2BatchStats>>,
     pub(super) exec_graph_caps_cache: std::sync::atomic::AtomicU64,
     pub(super) exec_graph_reps_cache: std::sync::atomic::AtomicU64,
     pub(super) total_graph_caps_hwm: std::sync::atomic::AtomicU64,
@@ -172,7 +178,9 @@ impl Qwen4PeerRuntime {
     /// Returns (and lazily initializes once) the vocabulary index for JSON/Schema grammar masking.
     pub fn vocab_grammar_index(&self) -> Arc<super::VocabGrammarIndex> {
         Arc::clone(self.grammar_vocab.get_or_init(|| {
-            Arc::new(super::VocabGrammarIndex::from_qwen4_tokenizer(&self.tokenizer))
+            Arc::new(super::VocabGrammarIndex::from_qwen4_tokenizer(
+                &self.tokenizer,
+            ))
         }))
     }
     /// Whether the loaded pack's vision tower was uploaded at load
@@ -198,7 +206,14 @@ impl Qwen4PeerRuntime {
         ink_sha256: String,
         journal_path: Option<PathBuf>,
     ) -> Result<Arc<Self>> {
-        Self::load_inner(pack_path, max_ctx, max_passes, ink_sha256, journal_path, true)
+        Self::load_inner(
+            pack_path,
+            max_ctx,
+            max_passes,
+            ink_sha256,
+            journal_path,
+            true,
+        )
     }
 
     /// Load standalone Qwen4-35B-A3B without Motor A (Inkling): allocates ALL `BARBATOS_QWEN4_SLOTS`
@@ -209,7 +224,14 @@ impl Qwen4PeerRuntime {
         max_passes: usize,
         journal_path: Option<PathBuf>,
     ) -> Result<Arc<Self>> {
-        Self::load_inner(pack_path, max_ctx, max_passes, String::new(), journal_path, false)
+        Self::load_inner(
+            pack_path,
+            max_ctx,
+            max_passes,
+            String::new(),
+            journal_path,
+            false,
+        )
     }
 
     /// Standalone load with an explicit KV storage format for the slot pool.
@@ -317,11 +339,7 @@ impl Qwen4PeerRuntime {
                 max_ctx
             };
             let s = Qwen4SlotStateGpu::alloc_for_passes_kv(
-                &weights,
-                slot_ctx,
-                max_passes,
-                &stream,
-                kv_quant,
+                &weights, slot_ctx, max_passes, &stream, kv_quant,
             )?;
             if idx == 0 {
                 chat_max_ctx = s.max_ctx;
@@ -540,7 +558,6 @@ impl Qwen4PeerRuntime {
         Ok(())
     }
 
-
     pub fn dflash2_stats(&self) -> Option<(u64, u64, u64, u64)> {
         if let Some(exec) = self.exec.try_lock() {
             let fresh = exec.dflash2.as_ref().map(|d| {
@@ -605,7 +622,6 @@ impl Qwen4PeerRuntime {
     pub fn tir_worker_configured(&self) -> bool {
         self.worker_client.lock().is_some()
     }
-
 
     pub fn max_ctx(&self) -> usize {
         self.max_ctx
@@ -863,7 +879,14 @@ impl Qwen4PeerRuntime {
                         let body = after.split("<|im_end|>").next().unwrap_or(after).trim();
                         body.chars().take(120).collect::<String>()
                     } else {
-                        txt.trim().chars().rev().take(120).collect::<String>().chars().rev().collect()
+                        txt.trim()
+                            .chars()
+                            .rev()
+                            .take(120)
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect()
                     };
                     snip.replace('\n', " ")
                 } else {
@@ -945,8 +968,9 @@ impl Qwen4PeerRuntime {
                         }
                     }
                 }
-                best.map(|(i, _)| i)
-                    .ok_or_else(|| anyhow::anyhow!("no populated Qwen4 KV slot found (all slots empty or busy)"))?
+                best.map(|(i, _)| i).ok_or_else(|| {
+                    anyhow::anyhow!("no populated Qwen4 KV slot found (all slots empty or busy)")
+                })?
             }
         };
 
@@ -981,9 +1005,7 @@ impl Qwen4PeerRuntime {
         let ssm_val_heads: u32 = 32;
         let ssm_head_dim: u32 = 128;
 
-        let total_bytes = 64
-            + n_full * per_layer_kv_bytes * 2
-            + n_lin_dumped * ssm_bytes;
+        let total_bytes = 64 + n_full * per_layer_kv_bytes * 2 + n_lin_dumped * ssm_bytes;
         let mut out = vec![0u8; total_bytes];
 
         out[0..8].copy_from_slice(b"BQKV0001");

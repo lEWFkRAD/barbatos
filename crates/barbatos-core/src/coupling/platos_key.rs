@@ -210,7 +210,10 @@ impl PlatosKeyBridge {
             bail!("PlatosKeyBridge dimensions must be > 0");
         }
         if !self.g_max.is_finite() || self.g_max < 0.0 {
-            bail!("PlatosKeyBridge g_max must be finite and >= 0, got {}", self.g_max);
+            bail!(
+                "PlatosKeyBridge g_max must be finite and >= 0, got {}",
+                self.g_max
+            );
         }
         if !self.bias_g.is_finite() {
             bail!("PlatosKeyBridge bias_g must be finite, got {}", self.bias_g);
@@ -286,7 +289,11 @@ impl PlatosKeyBridge {
         let mut raw = Vec::new();
         File::open(path)?.read_to_end(&mut raw)?;
         if raw.len() < 160 + 32 {
-            bail!("{} is too small to be a valid .pkey file ({} bytes)", path.display(), raw.len());
+            bail!(
+                "{} is too small to be a valid .pkey file ({} bytes)",
+                path.display(),
+                raw.len()
+            );
         }
         let payload = &raw[..raw.len() - 32];
         let footer = &raw[raw.len() - 32..];
@@ -295,10 +302,15 @@ impl PlatosKeyBridge {
             bail!("{} failed SHA-256 integrity check", path.display());
         }
         if &payload[0..8] != PKEY_MAGIC {
-            bail!("{} has invalid magic header (expected PKEY0001)", path.display());
+            bail!(
+                "{} has invalid magic header (expected PKEY0001)",
+                path.display()
+            );
         }
-        let rd_u32 = |off: usize| -> u32 { u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) };
-        let rd_f32 = |off: usize| -> f32 { f32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) };
+        let rd_u32 =
+            |off: usize| -> u32 { u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) };
+        let rd_f32 =
+            |off: usize| -> f32 { f32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) };
         let dim_a = rd_u32(8) as usize;
         let dim_b = rd_u32(12) as usize;
         let g_max = rd_f32(16);
@@ -313,7 +325,10 @@ impl PlatosKeyBridge {
             );
         }
         if !g_max.is_finite() || g_max < 0.0 {
-            bail!("{} has invalid g_max={g_max} (must be finite and >= 0)", path.display());
+            bail!(
+                "{} has invalid g_max={g_max} (must be finite and >= 0)",
+                path.display()
+            );
         }
         if !bias_g.is_finite() {
             bail!("{} has non-finite bias_g={bias_g}", path.display());
@@ -345,7 +360,9 @@ impl PlatosKeyBridge {
             }
         }
 
-        let n_elems = dim_a.checked_mul(dim_b).ok_or_else(|| anyhow!("dim overflow"))?;
+        let n_elems = dim_a
+            .checked_mul(dim_b)
+            .ok_or_else(|| anyhow!("dim overflow"))?;
         let use_bf16 = (flags & PKEY_FLAG_BF16) != 0;
         let elem_bytes: usize = if use_bf16 { 2 } else { 4 };
         let expected_data_bytes = n_elems
@@ -418,12 +435,22 @@ impl PlatosKeyGpu {
         if bridge.dim_a == 0 || bridge.dim_b == 0 {
             bail!("PlatosKeyGpu requires non-zero dimensions");
         }
-        let a2b_u16: Vec<u16> = bridge.w_a_to_b.iter().map(|&v| f32_to_bf16_bits(v)).collect();
-        let b2a_u16: Vec<u16> = bridge.w_b_to_a.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+        let a2b_u16: Vec<u16> = bridge
+            .w_a_to_b
+            .iter()
+            .map(|&v| f32_to_bf16_bits(v))
+            .collect();
+        let b2a_u16: Vec<u16> = bridge
+            .w_b_to_a
+            .iter()
+            .map(|&v| f32_to_bf16_bits(v))
+            .collect();
         let mut w_a_to_b_bf16 = DeviceBuf::alloc(a2b_u16.len() * 2)?;
         let mut w_b_to_a_bf16 = DeviceBuf::alloc(b2a_u16.len() * 2)?;
-        let a2b_bytes = unsafe { std::slice::from_raw_parts(a2b_u16.as_ptr() as *const u8, a2b_u16.len() * 2) };
-        let b2a_bytes = unsafe { std::slice::from_raw_parts(b2a_u16.as_ptr() as *const u8, b2a_u16.len() * 2) };
+        let a2b_bytes =
+            unsafe { std::slice::from_raw_parts(a2b_u16.as_ptr() as *const u8, a2b_u16.len() * 2) };
+        let b2a_bytes =
+            unsafe { std::slice::from_raw_parts(b2a_u16.as_ptr() as *const u8, b2a_u16.len() * 2) };
         w_a_to_b_bf16.copy_from_host_async(a2b_bytes, stream)?;
         w_b_to_a_bf16.copy_from_host_async(b2a_bytes, stream)?;
         let max_dim = bridge.dim_a.max(bridge.dim_b);
@@ -614,7 +641,10 @@ mod tests {
         let mut h3 = vec![1.0f32, 0.0, 0.0, 0.0];
         let p_opp = vec![-1.0f32, 0.0, 0.0, 0.0];
         let g_opp = br.inject_cpu(&mut h3, &p_opp, 8.0);
-        assert_eq!(g_opp, 0.0, "anti-aligned peer should be blocked, got g_opp={g_opp}");
+        assert_eq!(
+            g_opp, 0.0,
+            "anti-aligned peer should be blocked, got g_opp={g_opp}"
+        );
         assert_eq!(h3, vec![1.0f32, 0.0, 0.0, 0.0]);
     }
 
@@ -670,7 +700,8 @@ mod tests {
         )
         .unwrap();
 
-        gpu.inject_a_into_b_gpu(&mut d_hb, &d_ha, 7.5, &stream).unwrap();
+        gpu.inject_a_into_b_gpu(&mut d_hb, &d_ha, 7.5, &stream)
+            .unwrap();
         let mut h_b_gpu = vec![0.0f32; 32];
         d_hb.copy_to_host_async(
             unsafe { std::slice::from_raw_parts_mut(h_b_gpu.as_mut_ptr() as *mut u8, 32 * 4) },
@@ -693,14 +724,22 @@ mod tests {
         if !p.exists() {
             return;
         }
-        let br = PlatosKeyBridge::load_file(p, None, None).expect("load trained platos_key_v1.pkey");
+        let br =
+            PlatosKeyBridge::load_file(p, None, None).expect("load trained platos_key_v1.pkey");
         assert_eq!(br.dim_a, 2304);
         assert_eq!(br.dim_b, 2048);
         assert_eq!(br.pack_sha256_a.len(), 64);
         assert_eq!(br.pack_sha256_b.len(), 64);
         // Spot-check row-0 unit norm (Stiefel isometry!)
-        let norm0: f32 = br.w_a_to_b[..2304].iter().map(|v| v * v).sum::<f32>().sqrt();
-        assert!((norm0 - 1.0).abs() < 0.02, "expected unit-norm row, got {norm0}");
+        let norm0: f32 = br.w_a_to_b[..2304]
+            .iter()
+            .map(|v| v * v)
+            .sum::<f32>()
+            .sqrt();
+        assert!(
+            (norm0 - 1.0).abs() < 0.02,
+            "expected unit-norm row, got {norm0}"
+        );
         if let Ok(stream) = CudaStream::new() {
             let gpu = PlatosKeyGpu::upload(&br, &stream).expect("upload 18 MiB PlatosKeyGpu");
             assert!(gpu.vram_bytes() < 20 * 1024 * 1024);
@@ -759,7 +798,18 @@ mod tests {
         assert!(PlatosKeyBridge::load_file(&tmp, None, None).is_err());
         write_crafted_pkey(&tmp, 4, 4, -0.1, -6.0, 0.75, 0, "a", "b", &valid_body);
         assert!(PlatosKeyBridge::load_file(&tmp, None, None).is_err());
-        write_crafted_pkey(&tmp, 4, 4, 0.25, f32::INFINITY, 0.75, 0, "a", "b", &valid_body);
+        write_crafted_pkey(
+            &tmp,
+            4,
+            4,
+            0.25,
+            f32::INFINITY,
+            0.75,
+            0,
+            "a",
+            "b",
+            &valid_body,
+        );
         assert!(PlatosKeyBridge::load_file(&tmp, None, None).is_err());
         write_crafted_pkey(&tmp, 4, 4, 0.25, -6.0, -0.5, 0, "a", "b", &valid_body);
         assert!(PlatosKeyBridge::load_file(&tmp, None, None).is_err());
@@ -787,7 +837,10 @@ mod tests {
         let qnan = f32::NAN;
         for v in [pos_snan, neg_snan, qnan] {
             let bits = f32_to_bf16_bits(v);
-            assert_eq!(bits, 0x7FC0, "NaN must map to quiet BF16 NaN 0x7FC0, got 0x{bits:04X}");
+            assert_eq!(
+                bits, 0x7FC0,
+                "NaN must map to quiet BF16 NaN 0x7FC0, got 0x{bits:04X}"
+            );
             assert!(bf16_bits_to_f32(bits).is_nan());
         }
         // Infinities must remain infinities

@@ -205,28 +205,26 @@ impl Qwen4Executor {
             None
         };
         let eff_passes = self.effective_passes();
-        let mean_drift = if eff_passes > 1
-            && self.loop_cfg.adaptive_blend
-            && self.loop_cfg.alpha < 1.0
-        {
-            let mut drift4 = [0.0f32; 4];
-            let off = (last_rows - 1) * 4;
-            unsafe {
-                let src = (self.scratch.loop_drift.as_ptr() as *const f32).add(off)
-                    as *const std::ffi::c_void;
-                check(ffi::barbatos_cuda_memcpy_d2h_async(
-                    drift4.as_mut_ptr() as *mut std::ffi::c_void,
-                    src,
-                    16,
-                    st,
-                ))?;
-            }
-            self.stream.sync()?;
-            (drift4[0] + drift4[1] + drift4[2] + drift4[3]) * 0.25
-        } else {
-            self.stream.sync()?;
-            0.0
-        };
+        let mean_drift =
+            if eff_passes > 1 && self.loop_cfg.adaptive_blend && self.loop_cfg.alpha < 1.0 {
+                let mut drift4 = [0.0f32; 4];
+                let off = (last_rows - 1) * 4;
+                unsafe {
+                    let src = (self.scratch.loop_drift.as_ptr() as *const f32).add(off)
+                        as *const std::ffi::c_void;
+                    check(ffi::barbatos_cuda_memcpy_d2h_async(
+                        drift4.as_mut_ptr() as *mut std::ffi::c_void,
+                        src,
+                        16,
+                        st,
+                    ))?;
+                }
+                self.stream.sync()?;
+                (drift4[0] + drift4[1] + drift4[2] + drift4[3]) * 0.25
+            } else {
+                self.stream.sync()?;
+                0.0
+            };
         Ok(TopKLogitSummary {
             token_ids: ids_i32.into_iter().map(|x| x.max(0) as u32).collect(),
             probs,
@@ -256,9 +254,8 @@ impl Qwen4Executor {
         sampling: Qwen4SamplingParams,
         overlay: Option<&barbatos_rsi::DynamicOverlayHandle>,
     ) -> Result<u32> {
-        let (tok, _) = self.forward_tokens_sampled_with_overlay_and_topk(
-            slot, tokens, sampling, overlay, None,
-        )?;
+        let (tok, _) = self
+            .forward_tokens_sampled_with_overlay_and_topk(slot, tokens, sampling, overlay, None)?;
         Ok(tok)
     }
 

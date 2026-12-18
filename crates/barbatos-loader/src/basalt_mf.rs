@@ -134,8 +134,12 @@ impl PleNvmeReader {
         dim: usize,
         cache_mib: u64,
     ) -> Result<Self> {
-        let meta = std::fs::metadata(path)
-            .with_context(|| format!("reading metadata for {ENV_QWEN4_PLE_NVME_FILE}={}", path.display()))?;
+        let meta = std::fs::metadata(path).with_context(|| {
+            format!(
+                "reading metadata for {ENV_QWEN4_PLE_NVME_FILE}={}",
+                path.display()
+            )
+        })?;
         let file_bytes = meta.len();
         if total_rows == 0 {
             bail!("{ENV_QWEN4_PLE_NVME_FILE}: PLE total_rows is 0");
@@ -171,7 +175,8 @@ impl PleNvmeReader {
 
         let n_shards = 16usize;
         let entry_bytes = row_bytes + std::mem::size_of::<u64>();
-        let cache_bytes = usize::try_from(cache_mib.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
+        let cache_bytes =
+            usize::try_from(cache_mib.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
         // Use exact non-power-of-2 shard capacity (indexed via Lemire fast range reduction)
         // so Q4_0 (72 B) and Q8_0 (136 B) rows do not lose ~44-47% of cache budget to Po2 truncation.
         let per_shard_rows = (cache_bytes / n_shards) / entry_bytes;
@@ -376,12 +381,7 @@ impl PleNvmeReader {
         Ok(())
     }
 
-    fn decode_row_to_f32(
-        src: &[u8],
-        dim: usize,
-        row_bytes: usize,
-        out: &mut [f32],
-    ) {
+    fn decode_row_to_f32(src: &[u8], dim: usize, row_bytes: usize, out: &mut [f32]) {
         if row_bytes == dim * 2 {
             for j in 0..dim {
                 let bits = u16::from_le_bytes([src[j * 2], src[j * 2 + 1]]);
@@ -561,11 +561,7 @@ impl SectionEntry {
     }
 }
 
-fn read_section_verified_file(
-    file: &File,
-    sec: &SectionEntry,
-    max_bytes: u64,
-) -> Result<Vec<u8>> {
+fn read_section_verified_file(file: &File, sec: &SectionEntry, max_bytes: u64) -> Result<Vec<u8>> {
     if sec.bytes > max_bytes {
         bail!(
             "section '{}' size {} exceeds limit {} bytes",
@@ -577,8 +573,12 @@ fn read_section_verified_file(
     let len = usize::try_from(sec.bytes)
         .map_err(|_| anyhow!("section '{}' size {} overflows usize", sec.name, sec.bytes))?;
     let mut buf = vec![0u8; len];
-    file_read_exact_at(file, &mut buf, sec.offset)
-        .with_context(|| format!("reading section '{}' ({len} bytes at {})", sec.name, sec.offset))?;
+    file_read_exact_at(file, &mut buf, sec.offset).with_context(|| {
+        format!(
+            "reading section '{}' ({len} bytes at {})",
+            sec.name, sec.offset
+        )
+    })?;
     let digest: [u8; 32] = Sha256::digest(&buf).into();
     if digest != sec.sha256 {
         bail!(
@@ -871,8 +871,7 @@ impl BasaltContainer {
         }
 
         let mut hdr = [0u8; HEADER_SIZE];
-        file_read_exact_at(&file, &mut hdr, 0)
-            .context("reading BASALTMF 64-byte header")?;
+        file_read_exact_at(&file, &mut hdr, 0).context("reading BASALTMF 64-byte header")?;
 
         if &hdr[0..8] != BASALTMF_MAGIC {
             bail!("invalid magic in {} (expected BASALTMF)", path.display());
@@ -899,9 +898,7 @@ impl BasaltContainer {
             .checked_add(toc_bytes)
             .ok_or_else(|| anyhow!("BASALTMF TOC end offset overflow"))?;
         if toc_end > actual_len {
-            bail!(
-                "BASALTMF TOC end ({toc_end} B) exceeds file size ({actual_len} B)"
-            );
+            bail!("BASALTMF TOC end ({toc_end} B) exceeds file size ({actual_len} B)");
         }
 
         let mut sections = BTreeMap::new();
@@ -927,9 +924,7 @@ impl BasaltContainer {
                 bail!("section '{name}' offset {offset} is not 2 MiB aligned");
             }
             if offset < toc_end {
-                bail!(
-                    "section '{name}' offset {offset} overlaps header/TOC (ends at {toc_end})"
-                );
+                bail!("section '{name}' offset {offset} overlaps header/TOC (ends at {toc_end})");
             }
             let end = offset
                 .checked_add(bytes)
@@ -1193,9 +1188,9 @@ impl BasaltContainer {
                     bail!("invalid gguf PLE dim {dim} (must be positive multiple of 32)");
                 }
                 let row_bytes = match type_id {
-                    2 => (dim / 32) * 18,  // Q4_0
-                    8 => (dim / 32) * 34,  // Q8_0
-                    30 => dim * 2,         // BF16
+                    2 => (dim / 32) * 18, // Q4_0
+                    8 => (dim / 32) * 34, // Q8_0
+                    30 => dim * 2,        // BF16
                     other => bail!("unsupported per_layer_token_embd.weight type_id {other}"),
                 };
                 if row_bytes > MAX_PLE_ROW_BYTES {
@@ -1394,140 +1389,145 @@ impl BasaltContainer {
             };
             (compat_geom, Some(qg), None, n_layers)
         } else {
-        let get_u = |suffix: &str| -> Result<usize> {
-            let key = format!("inkling2.{suffix}");
-            kv.get(&key)
-                .and_then(|v| v.as_u64())
-                .map(|x| x as usize)
-                .ok_or_else(|| anyhow!("missing gguf_kv '{key}'"))
-        };
-        let get_f = |suffix: &str, default: f32| -> f32 {
-            let key = format!("inkling2.{suffix}");
-            kv.get(&key)
-                .and_then(|v| v.as_f64())
-                .map(|x| x as f32)
-                .unwrap_or(default)
-        };
+            let get_u = |suffix: &str| -> Result<usize> {
+                let key = format!("inkling2.{suffix}");
+                kv.get(&key)
+                    .and_then(|v| v.as_u64())
+                    .map(|x| x as usize)
+                    .ok_or_else(|| anyhow!("missing gguf_kv '{key}'"))
+            };
+            let get_f = |suffix: &str, default: f32| -> f32 {
+                let key = format!("inkling2.{suffix}");
+                kv.get(&key)
+                    .and_then(|v| v.as_f64())
+                    .map(|x| x as f32)
+                    .unwrap_or(default)
+            };
 
-        let n_layers = get_u("block_count")?;
-        let n_embd = get_u("embedding_length")?;
-        let n_head = get_u("attention.head_count")?;
-        let n_head_kv = get_u("attention.head_count_kv")?;
-        let head_dim = get_u("attention.key_length")?;
-        let sliding_window = get_u("attention.sliding_window")?;
-        let loop_start = get_u("loop.start")?;
-        let loop_end = get_u("loop.end")?;
-        let loop_passes = get_u("loop.count")?;
-        let gate_rank = get_u("loop.gate_rank")?;
-        let n_expert = get_u("expert_count")?;
-        let n_expert_used = get_u("expert_used_count")?;
-        let n_ff_exp = get_u("expert_feed_forward_length")?;
-        let context_length = get_u("context_length")?;
-        let n_vocab = get_u("vocab_size").unwrap_or(201024);
-        let unpadded_vocab = kv
-            .get("tokenizer.ggml.tokens")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(200058);
+            let n_layers = get_u("block_count")?;
+            let n_embd = get_u("embedding_length")?;
+            let n_head = get_u("attention.head_count")?;
+            let n_head_kv = get_u("attention.head_count_kv")?;
+            let head_dim = get_u("attention.key_length")?;
+            let sliding_window = get_u("attention.sliding_window")?;
+            let loop_start = get_u("loop.start")?;
+            let loop_end = get_u("loop.end")?;
+            let loop_passes = get_u("loop.count")?;
+            let gate_rank = get_u("loop.gate_rank")?;
+            let n_expert = get_u("expert_count")?;
+            let n_expert_used = get_u("expert_used_count")?;
+            let n_ff_exp = get_u("expert_feed_forward_length")?;
+            let context_length = get_u("context_length")?;
+            let n_vocab = get_u("vocab_size").unwrap_or(201024);
+            let unpadded_vocab = kv
+                .get("tokenizer.ggml.tokens")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(200058);
 
-        let swa_pattern: Vec<bool> = kv
-            .get("inkling2.attention.sliding_window_pattern")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| anyhow!("missing sliding_window_pattern"))?
-            .iter()
-            .map(|x| x.as_bool().unwrap_or_else(|| x.as_u64().unwrap_or(0) != 0))
-            .collect();
-        if swa_pattern.len() != n_layers {
-            bail!(
-                "sliding_window_pattern length {} != n_layers {}",
-                swa_pattern.len(),
-                n_layers
+            let swa_pattern: Vec<bool> = kv
+                .get("inkling2.attention.sliding_window_pattern")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow!("missing sliding_window_pattern"))?
+                .iter()
+                .map(|x| x.as_bool().unwrap_or_else(|| x.as_u64().unwrap_or(0) != 0))
+                .collect();
+            if swa_pattern.len() != n_layers {
+                bail!(
+                    "sliding_window_pattern length {} != n_layers {}",
+                    swa_pattern.len(),
+                    n_layers
+                );
+            }
+
+            let (visits, num_full_visits, num_swa_visits) = LoopModelGeometry::build_visits(
+                n_layers,
+                loop_start,
+                loop_end,
+                loop_passes,
+                &swa_pattern,
             );
-        }
 
-        let (visits, num_full_visits, num_swa_visits) =
-            LoopModelGeometry::build_visits(n_layers, loop_start, loop_end, loop_passes, &swa_pattern);
+            let model_name = meta
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Inkling 2 Mini")
+                .to_string();
 
-        let model_name = meta
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Inkling 2 Mini")
-            .to_string();
+            let geometry = LoopModelGeometry {
+                arch: ModelArch::Inkling2Loop,
+                model_name,
+                n_layers,
+                n_embd,
+                n_vocab,
+                unpadded_vocab,
+                n_head,
+                n_head_kv,
+                head_dim,
+                sliding_window,
+                swa_pattern,
+                rel_len: get_u("attention.relative_length").unwrap_or(16),
+                rel_extent: get_u("attention.relative_extent").unwrap_or(1024),
+                conv_len: get_u("shortconv.l_cache").unwrap_or(4),
+                attn_res_block_size: get_u("attn_res.block_size").unwrap_or(6),
+                qk_clip: get_f("attention.qk_clip", 22.627417),
+                rel_clip: get_f("attention.relative_clip", 8.0),
+                log_floor: get_f("attention.log_scale_floor", 8192.0),
+                log_alpha: get_f("attention.log_scale_alpha", 0.1),
+                rms_eps: get_f("attention.layer_norm_rms_epsilon", 1e-6),
+                n_expert,
+                n_expert_used,
+                n_ff_exp,
+                expert_scale: get_f("expert_weights_scale", 8.0),
+                gate_softcap: get_f("expert_gate_softcap", 4.0),
+                up_softcap: get_f("expert_up_softcap", 25.0),
+                logit_softcap: get_f("final_logit_softcapping", 30.0),
+                loop_start,
+                loop_end,
+                loop_passes,
+                gate_rank,
+                context_length,
+                image_token_id: kv
+                    .get("inkling2.image_token_id")
+                    .and_then(|v| v.as_i64())
+                    .map(|x| x as i32),
+                visits,
+                num_full_visits,
+                num_swa_visits,
+            };
 
-        let geometry = LoopModelGeometry {
-            arch: ModelArch::Inkling2Loop,
-            model_name,
-            n_layers,
-            n_embd,
-            n_vocab,
-            unpadded_vocab,
-            n_head,
-            n_head_kv,
-            head_dim,
-            sliding_window,
-            swa_pattern,
-            rel_len: get_u("attention.relative_length").unwrap_or(16),
-            rel_extent: get_u("attention.relative_extent").unwrap_or(1024),
-            conv_len: get_u("shortconv.l_cache").unwrap_or(4),
-            attn_res_block_size: get_u("attn_res.block_size").unwrap_or(6),
-            qk_clip: get_f("attention.qk_clip", 22.627417),
-            rel_clip: get_f("attention.relative_clip", 8.0),
-            log_floor: get_f("attention.log_scale_floor", 8192.0),
-            log_alpha: get_f("attention.log_scale_alpha", 0.1),
-            rms_eps: get_f("attention.layer_norm_rms_epsilon", 1e-6),
-            n_expert,
-            n_expert_used,
-            n_ff_exp,
-            expert_scale: get_f("expert_weights_scale", 8.0),
-            gate_softcap: get_f("expert_gate_softcap", 4.0),
-            up_softcap: get_f("expert_up_softcap", 25.0),
-            logit_softcap: get_f("final_logit_softcapping", 30.0),
-            loop_start,
-            loop_end,
-            loop_passes,
-            gate_rank,
-            context_length,
-            image_token_id: kv
-                .get("inkling2.image_token_id")
-                .and_then(|v| v.as_i64())
-                .map(|x| x as i32),
-            visits,
-            num_full_visits,
-            num_swa_visits,
-        };
-
-        let dflash2 = if kv.contains_key("inkling2.dflash2.block_count") {
-            Some(Dflash2Geometry {
-                block_count: get_u("dflash2.block_count")?,
-                block_size: get_u("dflash2.block_size").unwrap_or(8),
-                head_count: get_u("dflash2.attention.head_count").unwrap_or(32),
-                head_count_kv: get_u("dflash2.attention.head_count_kv").unwrap_or(8),
-                head_dim: get_u("dflash2.attention.key_length").unwrap_or(128),
-                feed_forward_length: get_u("dflash2.feed_forward_length").unwrap_or(6912),
-                sliding_window: get_u("dflash2.sliding_window").unwrap_or(2048),
-                mask_token_id: get_u("dflash2.mask_token_id").unwrap_or(200056) as u32,
-                selector_rank: get_u("dflash2.selector_rank").unwrap_or(256),
-                selector_top_k: get_u("dflash2.selector_top_k").unwrap_or(16),
-                conv_group: get_u("dflash2.conv_group").unwrap_or(16),
-                conv_kernel: get_u("dflash2.conv_kernel").unwrap_or(2),
-                rope_base: get_f("dflash2.rope.freq_base", 10000.0),
-                rms_eps: get_f("dflash2.attention.layer_norm_rms_epsilon", 1e-6),
-                logit_softcap: get_f("dflash2.logit_softcap", 30.0),
-                target_layers: kv
-                    .get("inkling2.dflash2.target_layers")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_u64().map(|u| u as usize))
-                            .collect::<Vec<_>>()
-                    })
-                    .filter(|v| v.len() == 4)
-                    .unwrap_or_else(|| vec![5, 23, 41, 48]),
-            })
-        } else {
-            None
-        };
-        (geometry, None, dflash2, n_layers)
+            let dflash2 = if kv.contains_key("inkling2.dflash2.block_count") {
+                Some(Dflash2Geometry {
+                    block_count: get_u("dflash2.block_count")?,
+                    block_size: get_u("dflash2.block_size").unwrap_or(8),
+                    head_count: get_u("dflash2.attention.head_count").unwrap_or(32),
+                    head_count_kv: get_u("dflash2.attention.head_count_kv").unwrap_or(8),
+                    head_dim: get_u("dflash2.attention.key_length").unwrap_or(128),
+                    feed_forward_length: get_u("dflash2.feed_forward_length").unwrap_or(6912),
+                    sliding_window: get_u("dflash2.sliding_window").unwrap_or(2048),
+                    mask_token_id: get_u("dflash2.mask_token_id").unwrap_or(200056) as u32,
+                    selector_rank: get_u("dflash2.selector_rank").unwrap_or(256),
+                    selector_top_k: get_u("dflash2.selector_top_k").unwrap_or(16),
+                    conv_group: get_u("dflash2.conv_group").unwrap_or(16),
+                    conv_kernel: get_u("dflash2.conv_kernel").unwrap_or(2),
+                    rope_base: get_f("dflash2.rope.freq_base", 10000.0),
+                    rms_eps: get_f("dflash2.attention.layer_norm_rms_epsilon", 1e-6),
+                    logit_softcap: get_f("dflash2.logit_softcap", 30.0),
+                    target_layers: kv
+                        .get("inkling2.dflash2.target_layers")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_u64().map(|u| u as usize))
+                                .collect::<Vec<_>>()
+                        })
+                        .filter(|v| v.len() == 4)
+                        .unwrap_or_else(|| vec![5, 23, 41, 48]),
+                })
+            } else {
+                None
+            };
+            (geometry, None, dflash2, n_layers)
         };
 
         // Parse meta.tensors with strict section bounds & checked arithmetic
@@ -1667,8 +1667,7 @@ impl BasaltContainer {
         let layout_sec = sections
             .get("experts.layout")
             .ok_or_else(|| anyhow!("missing 'experts.layout' section"))?;
-        let layout_buf =
-            read_section_verified_file(&file, layout_sec, MAX_METADATA_SECTION_BYTES)?;
+        let layout_buf = read_section_verified_file(&file, layout_sec, MAX_METADATA_SECTION_BYTES)?;
         let layout_str = String::from_utf8(layout_buf).context("decoding experts.layout")?;
         let n_expert_u64 = geometry.n_expert as u64;
         let mut experts = vec![None; n_layers];
@@ -1735,7 +1734,11 @@ impl BasaltContainer {
             .and_then(|qg| qg.ple.as_ref())
             .and_then(|ple_spec| {
                 let ple_bytes = ple_spec.total_rows.checked_mul(ple_spec.row_bytes as u64)?;
-                Some(Arc::new(MmapRegion::map_section(&file, ple_spec.file_offset, ple_bytes)?))
+                Some(Arc::new(MmapRegion::map_section(
+                    &file,
+                    ple_spec.file_offset,
+                    ple_bytes,
+                )?))
             });
 
         let token_embd_mmap = tensors
@@ -1874,11 +1877,7 @@ impl BasaltContainer {
     /// slices to `on_chunk(byte_offset, bytes)`, evicting each chunk from Linux page cache via
     /// `POSIX_FADV_DONTNEED` immediately after read so uploading the 10.73 GiB table straight to
     /// GPU VRAM keeps peak host RAM at ~1 chunk (~16 MiB).
-    pub fn stream_ple_section_chunks<F>(
-        &self,
-        chunk_bytes: usize,
-        mut on_chunk: F,
-    ) -> Result<usize>
+    pub fn stream_ple_section_chunks<F>(&self, chunk_bytes: usize, mut on_chunk: F) -> Result<usize>
     where
         F: FnMut(usize, &[u8]) -> Result<()>,
     {
@@ -1891,8 +1890,8 @@ impl BasaltContainer {
             .total_rows
             .checked_mul(ple_spec.row_bytes as u64)
             .ok_or_else(|| anyhow!("PLE table byte size overflow"))?;
-        let ple_bytes = usize::try_from(ple_bytes_u64)
-            .map_err(|_| anyhow!("PLE table size exceeds usize"))?;
+        let ple_bytes =
+            usize::try_from(ple_bytes_u64).map_err(|_| anyhow!("PLE table size exceeds usize"))?;
         let end = ple_spec
             .file_offset
             .checked_add(ple_bytes_u64)
@@ -2318,7 +2317,10 @@ impl ModelPack for BasaltContainer {
             .get(layer)
             .ok_or_else(|| anyhow!("layer {layer} out of range"))?;
         if expert >= self.geometry.n_expert {
-            bail!("expert {expert} out of range (n_expert={})", self.geometry.n_expert);
+            bail!(
+                "expert {expert} out of range (n_expert={})",
+                self.geometry.n_expert
+            );
         }
         if dst.len() as u64 != spec.blob_bytes {
             bail!(
@@ -2581,7 +2583,11 @@ mod tests {
         ))
     }
 
-    fn write_synthetic_basalt(path: &Path, sections: &[(&str, Vec<u8>)], tamper_section: Option<&str>) {
+    fn write_synthetic_basalt(
+        path: &Path,
+        sections: &[(&str, Vec<u8>)],
+        tamper_section: Option<&str>,
+    ) {
         let mut file_bytes = Vec::new();
         // Reserve header + TOC rounded up to 2 MiB alignment
         let mut cursor = SECTION_ALIGN as usize;
@@ -2593,7 +2599,8 @@ mod tests {
                 sha[0] ^= 0xff;
             }
             entries.push((*name, off, data.len() as u64, sha));
-            let padded = (data.len() + (SECTION_ALIGN as usize) - 1) & !((SECTION_ALIGN as usize) - 1);
+            let padded =
+                (data.len() + (SECTION_ALIGN as usize) - 1) & !((SECTION_ALIGN as usize) - 1);
             cursor += padded.max(SECTION_ALIGN as usize);
         }
         file_bytes.resize(cursor, 0u8);
@@ -2649,8 +2656,13 @@ mod tests {
             ],
             Some("meta"),
         );
-        let err = BasaltContainer::open(&p_tamper).err().expect("tampered meta must fail");
-        assert!(err.to_string().contains("SHA-256"), "unexpected error: {err}");
+        let err = BasaltContainer::open(&p_tamper)
+            .err()
+            .expect("tampered meta must fail");
+        assert!(
+            err.to_string().contains("SHA-256"),
+            "unexpected error: {err}"
+        );
         let _ = std::fs::remove_file(&p_tamper);
 
         // 2. Out-of-bounds PLE total_rows * row_bytes > ple section bytes must fail at open().
@@ -2665,8 +2677,13 @@ mod tests {
             ],
             None,
         );
-        let err = BasaltContainer::open(&p_ple_oob).err().expect("OOB PLE must fail");
-        assert!(err.to_string().contains("PLE table size"), "unexpected error: {err}");
+        let err = BasaltContainer::open(&p_ple_oob)
+            .err()
+            .expect("OOB PLE must fail");
+        assert!(
+            err.to_string().contains("PLE table size"),
+            "unexpected error: {err}"
+        );
         let _ = std::fs::remove_file(&p_ple_oob);
 
         // 3. PLE row_bytes > 72 must fail at open() (preventing stack buffer OOB).
@@ -2683,8 +2700,13 @@ mod tests {
             ],
             None,
         );
-        let err = BasaltContainer::open(&p_ple_rb).err().expect("row_bytes > 72 must fail");
-        assert!(err.to_string().contains("row_bytes"), "unexpected error: {err}");
+        let err = BasaltContainer::open(&p_ple_rb)
+            .err()
+            .expect("row_bytes > 72 must fail");
+        assert!(
+            err.to_string().contains("row_bytes"),
+            "unexpected error: {err}"
+        );
         let _ = std::fs::remove_file(&p_ple_rb);
     }
 
@@ -2738,15 +2760,24 @@ mod tests {
         assert_eq!(pack.expert_layer(20).unwrap().blob_bytes, 8_460_288);
 
         // Verify SHA-256 on metadata & tokenizer sections (fast)
-        for sec in ["meta", "experts.layout", "tokenizer/chat_template.jinja", "tokenizer/tokenizer.json"] {
-            assert!(pack.verify_section_sha256(sec).unwrap(), "SHA-256 mismatch on {sec}");
+        for sec in [
+            "meta",
+            "experts.layout",
+            "tokenizer/chat_template.jinja",
+            "tokenizer/tokenizer.json",
+        ] {
+            assert!(
+                pack.verify_section_sha256(sec).unwrap(),
+                "SHA-256 mismatch on {sec}"
+            );
         }
 
         // Verify reading one expert blob & one dense tensor works
         let mut exp0 = vec![0u8; 4_478_992];
         pack.read_expert_blob_into(0, 0, &mut exp0).unwrap();
         let mut norm0 = vec![0u8; 2304 * 4];
-        pack.read_tensor_into("blk.0.attn_norm.weight", &mut norm0).unwrap();
+        pack.read_tensor_into("blk.0.attn_norm.weight", &mut norm0)
+            .unwrap();
         assert!(pack.dflash2_geometry().is_some());
     }
 
@@ -2783,15 +2814,38 @@ mod tests {
         assert_eq!(pack.expert_layer(36).unwrap().blob_bytes, 3_342_336);
 
         // Verify SHA-256 on metadata, experts.layout, and tokenizer sections
-        for sec in ["meta", "experts.layout", "tokenizer/tiktoken.model", "tokenizer/tokenizer_config.json"] {
-            assert!(pack.verify_section_sha256(sec).unwrap(), "SHA-256 mismatch on {sec}");
+        for sec in [
+            "meta",
+            "experts.layout",
+            "tokenizer/tiktoken.model",
+            "tokenizer/tokenizer_config.json",
+        ] {
+            assert!(
+                pack.verify_section_sha256(sec).unwrap(),
+                "SHA-256 mismatch on {sec}"
+            );
         }
 
         // Verify offloaded PLE Q4_0 row read (16 rows = 2048 floats, 0 VRAM!)
         let mut ple_vec = vec![0.0f32; 16 * 128];
-        let row_ids: [u64; 16] = [0, 1, 42, 1000, 123456, 999999, 5_000_000, 10_000_000,
-                                  25_000_000, 50_000_000, 75_000_000, 100_000_000,
-                                  120_000_000, 140_000_000, 155_000_000, 160_003_583];
+        let row_ids: [u64; 16] = [
+            0,
+            1,
+            42,
+            1000,
+            123456,
+            999999,
+            5_000_000,
+            10_000_000,
+            25_000_000,
+            50_000_000,
+            75_000_000,
+            100_000_000,
+            120_000_000,
+            140_000_000,
+            155_000_000,
+            160_003_583,
+        ];
         pack.read_ple_rows_q4_0(&row_ids, &mut ple_vec).unwrap();
         assert!(ple_vec.iter().all(|v| v.is_finite()));
         assert!(ple_vec.iter().any(|&v| v.abs() > 1e-5));
@@ -3087,7 +3141,8 @@ mod tests {
             }
             std::fs::write(&path, &bytes).unwrap();
             let cache_mib = 4u64;
-            let reader = PleNvmeReader::open_with_cache_mib(&path, total_rows, dim, cache_mib).unwrap();
+            let reader =
+                PleNvmeReader::open_with_cache_mib(&path, total_rows, dim, cache_mib).unwrap();
             let entry_bytes = row_bytes + std::mem::size_of::<u64>();
             let budget = (cache_mib as usize) * 1024 * 1024;
             let actual_bytes = reader.cache_capacity_rows() * entry_bytes;
@@ -3108,7 +3163,11 @@ mod tests {
             let mut out_warm = vec![0.0f32; ids_warm.len() * dim];
             let hits_before = reader.cache_hits();
             reader.read_rows_f32(&ids_warm, &mut out_warm).unwrap();
-            assert_eq!(reader.rows_read(), reads_after_cold, "warm cache must perform 0 disk reads");
+            assert_eq!(
+                reader.rows_read(),
+                reads_after_cold,
+                "warm cache must perform 0 disk reads"
+            );
             assert_eq!(reader.cache_hits(), hits_before + 64);
             assert_eq!(&out_warm[..], &out_cold[..64 * dim]);
 
@@ -3131,7 +3190,9 @@ mod tests {
         }
 
         // Verify thread-cap scaling for >= 64 misses is not throttled to 4 when host has > 4 cores.
-        let nproc = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let nproc = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
         assert_eq!(PleNvmeReader::miss_thread_count(1), 1);
         assert_eq!(PleNvmeReader::miss_thread_count(7), 1);
         assert_eq!(PleNvmeReader::miss_thread_count(64), nproc.min(16));

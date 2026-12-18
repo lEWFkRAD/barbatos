@@ -75,7 +75,9 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
         *slot = f32_to_bf16(v);
     }
     let mut d_emb = DeviceBuf::alloc(emb_bf16.len() * 2).unwrap();
-    d_emb.copy_from_host_async(u16_as_bytes(&emb_bf16), &stream).unwrap();
+    d_emb
+        .copy_from_host_async(u16_as_bytes(&emb_bf16), &stream)
+        .unwrap();
 
     let mut d_q8_soa = DeviceBuf::alloc(16 * W + 16 * (W / 32) * 2).unwrap();
     check(unsafe {
@@ -129,7 +131,10 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
             }
         }
     }
-    assert!(q8_err < 0.03, "quantize_bf16_to_q8_soa dequant err={q8_err}");
+    assert!(
+        q8_err < 0.03,
+        "quantize_bf16_to_q8_soa dequant err={q8_err}"
+    );
 
     // 2. pack_taps_q8_1
     let tap_stride = 4usize;
@@ -138,7 +143,9 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
         *v = (((i * 29 + 3) % 97) as f32 - 48.0) * 0.02;
     }
     let mut d_taps = DeviceBuf::alloc(taps_h.len() * 4).unwrap();
-    d_taps.copy_from_host_async(f32_as_bytes(&taps_h), &stream).unwrap();
+    d_taps
+        .copy_from_host_async(f32_as_bytes(&taps_h), &stream)
+        .unwrap();
     let mut d_taps_q8 = DeviceBuf::alloc(2 * 320 * 48).unwrap();
     check(unsafe {
         ffi::barbatos_qdf2_pack_taps_q8_1(
@@ -155,10 +162,14 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
     // 3. block_inputs_norm_q8 + conv2_pre_q8 + conv2_post_add_norm_q8 + norm_draft_rows
     let meta_h: [i32; 3] = [3, 10, 0]; // anchor=3, pos0=10, lo=0
     let mut d_meta = DeviceBuf::alloc(12).unwrap();
-    d_meta.copy_from_host_async(i32_as_bytes(&meta_h), &stream).unwrap();
+    d_meta
+        .copy_from_host_async(i32_as_bytes(&meta_h), &stream)
+        .unwrap();
     let norm_w_h: Vec<f32> = (0..W).map(|i| 0.8 + 0.0002 * (i as f32)).collect();
     let mut d_norm_w = DeviceBuf::alloc(W * 4).unwrap();
-    d_norm_w.copy_from_host_async(f32_as_bytes(&norm_w_h), &stream).unwrap();
+    d_norm_w
+        .copy_from_host_async(f32_as_bytes(&norm_w_h), &stream)
+        .unwrap();
     let mut d_x = DeviceBuf::alloc(BLK * W * 4).unwrap();
     let mut d_xn = DeviceBuf::alloc(BLK * W * 4).unwrap();
     let mut d_act_q8 = DeviceBuf::alloc(BLK * 64 * 48).unwrap();
@@ -177,12 +188,20 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
     })
     .unwrap();
 
-    let dyn_h: Vec<f32> = (0..BLK * 512).map(|i| (((i * 13) % 41) as f32 - 20.0) * 0.01).collect();
-    let base_h: Vec<f32> = (0..4 * W).map(|i| (((i * 17) % 31) as f32 - 15.0) * 0.01).collect();
+    let dyn_h: Vec<f32> = (0..BLK * 512)
+        .map(|i| (((i * 13) % 41) as f32 - 20.0) * 0.01)
+        .collect();
+    let base_h: Vec<f32> = (0..4 * W)
+        .map(|i| (((i * 17) % 31) as f32 - 15.0) * 0.01)
+        .collect();
     let mut d_dyn = DeviceBuf::alloc(dyn_h.len() * 4).unwrap();
     let mut d_base = DeviceBuf::alloc(base_h.len() * 4).unwrap();
-    d_dyn.copy_from_host_async(f32_as_bytes(&dyn_h), &stream).unwrap();
-    d_base.copy_from_host_async(f32_as_bytes(&base_h), &stream).unwrap();
+    d_dyn
+        .copy_from_host_async(f32_as_bytes(&dyn_h), &stream)
+        .unwrap();
+    d_base
+        .copy_from_host_async(f32_as_bytes(&base_h), &stream)
+        .unwrap();
     check(unsafe {
         ffi::barbatos_qdf2_conv2_pre_q8(
             d_xn.as_ptr() as *const f32,
@@ -262,10 +281,16 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
     let mut d_vb_ctx = DeviceBuf::alloc(vb_ctx.len() * 4).unwrap();
     let mut d_qn = DeviceBuf::alloc(HDIM * 4).unwrap();
     let mut d_kn = DeviceBuf::alloc(HDIM * 4).unwrap();
-    d_kb_ctx.copy_from_host_async(f32_as_bytes(&kb_ctx), &stream).unwrap();
-    d_vb_ctx.copy_from_host_async(f32_as_bytes(&vb_ctx), &stream).unwrap();
-    d_qn.copy_from_host_async(f32_as_bytes(&qn_h), &stream).unwrap();
-    d_kn.copy_from_host_async(f32_as_bytes(&kn_h), &stream).unwrap();
+    d_kb_ctx
+        .copy_from_host_async(f32_as_bytes(&kb_ctx), &stream)
+        .unwrap();
+    d_vb_ctx
+        .copy_from_host_async(f32_as_bytes(&vb_ctx), &stream)
+        .unwrap();
+    d_qn.copy_from_host_async(f32_as_bytes(&qn_h), &stream)
+        .unwrap();
+    d_kn.copy_from_host_async(f32_as_bytes(&kn_h), &stream)
+        .unwrap();
 
     check(unsafe {
         ffi::barbatos_qdf2_kv_commit(
@@ -298,9 +323,15 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
     let mut d_vb_blk = DeviceBuf::alloc(vb_blk.len() * 4).unwrap();
     let mut d_q_rot = DeviceBuf::alloc(q_blk.len() * 4).unwrap();
     let mut d_attn_q8 = DeviceBuf::alloc(BLK * HEADS * 4 * 48).unwrap();
-    d_q_blk.copy_from_host_async(f32_as_bytes(&q_blk), &stream).unwrap();
-    d_kb_blk.copy_from_host_async(f32_as_bytes(&kb_blk), &stream).unwrap();
-    d_vb_blk.copy_from_host_async(f32_as_bytes(&vb_blk), &stream).unwrap();
+    d_q_blk
+        .copy_from_host_async(f32_as_bytes(&q_blk), &stream)
+        .unwrap();
+    d_kb_blk
+        .copy_from_host_async(f32_as_bytes(&kb_blk), &stream)
+        .unwrap();
+    d_vb_blk
+        .copy_from_host_async(f32_as_bytes(&vb_blk), &stream)
+        .unwrap();
 
     check(unsafe {
         ffi::barbatos_qdf2_block_qk_prep(
@@ -341,9 +372,15 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
     let mut h_v_ring_b = vec![0u8; CAP * KV_HEADS * HDIM * 2];
     let mut h_attn_q8 = vec![0u8; BLK * HEADS * 4 * 48];
     d_q_rot.copy_to_host_async(&mut h_q_rot_b, &stream).unwrap();
-    d_k_ring.copy_to_host_async(&mut h_k_ring_b, &stream).unwrap();
-    d_v_ring.copy_to_host_async(&mut h_v_ring_b, &stream).unwrap();
-    d_attn_q8.copy_to_host_async(&mut h_attn_q8, &stream).unwrap();
+    d_k_ring
+        .copy_to_host_async(&mut h_k_ring_b, &stream)
+        .unwrap();
+    d_v_ring
+        .copy_to_host_async(&mut h_v_ring_b, &stream)
+        .unwrap();
+    d_attn_q8
+        .copy_to_host_async(&mut h_attn_q8, &stream)
+        .unwrap();
     stream.sync().unwrap();
 
     let h_q_rot = bytes_as_f32(&h_q_rot_b);
@@ -410,7 +447,9 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
     let mut d_scratch = DeviceBuf::alloc(N_DRAFTS * 64 * 17 * 8).unwrap();
     let mut d_cand = DeviceBuf::alloc(N_DRAFTS * 32 * 4).unwrap();
     let mut d_tail = DeviceBuf::alloc(N_DRAFTS * 2 * 4).unwrap();
-    d_logits.copy_from_host_async(f32_as_bytes(&logits_h), &stream).unwrap();
+    d_logits
+        .copy_from_host_async(f32_as_bytes(&logits_h), &stream)
+        .unwrap();
 
     check(unsafe {
         ffi::barbatos_qdf2_top16(
@@ -440,9 +479,14 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
     let mut d_succ = DeviceBuf::alloc(succ_h.len() * 2).unwrap();
     let mut d_ids_out = DeviceBuf::alloc(N_DRAFTS * 4).unwrap();
     let mut d_conf_out = DeviceBuf::alloc(N_DRAFTS * 4).unwrap();
-    d_g.copy_from_host_async(f32_as_bytes(&g_h), &stream).unwrap();
-    d_pred.copy_from_host_async(u16_as_bytes(&pred_h), &stream).unwrap();
-    d_succ.copy_from_host_async(u16_as_bytes(&succ_h), &stream).unwrap();
+    d_g.copy_from_host_async(f32_as_bytes(&g_h), &stream)
+        .unwrap();
+    d_pred
+        .copy_from_host_async(u16_as_bytes(&pred_h), &stream)
+        .unwrap();
+    d_succ
+        .copy_from_host_async(u16_as_bytes(&succ_h), &stream)
+        .unwrap();
 
     check(unsafe {
         ffi::barbatos_qdf2_select(
@@ -468,7 +512,9 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
     d_cand.copy_to_host_async(&mut h_cand_b, &stream).unwrap();
     d_tail.copy_to_host_async(&mut h_tail_b, &stream).unwrap();
     d_ids_out.copy_to_host_async(&mut h_ids_b, &stream).unwrap();
-    d_conf_out.copy_to_host_async(&mut h_conf_b, &stream).unwrap();
+    d_conf_out
+        .copy_to_host_async(&mut h_conf_b, &stream)
+        .unwrap();
     stream.sync().unwrap();
 
     let h_cand = bytes_as_i32(&h_cand_b);
@@ -484,9 +530,16 @@ fn qwen4_dflash2_all_12_kernels_hardware_parity() {
         let mut pairs: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
         pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         for k in 0..16 {
-            assert_eq!(h_cand[d * 32 + k] as usize, pairs[k].0, "top16 id mismatch d={d} k={k}");
+            assert_eq!(
+                h_cand[d * 32 + k] as usize,
+                pairs[k].0,
+                "top16 id mismatch d={d} k={k}"
+            );
             let gv = f32::from_bits(h_cand[d * 32 + 16 + k] as u32);
-            assert!((gv - pairs[k].1).abs() < 1e-6, "top16 val mismatch d={d} k={k}");
+            assert!(
+                (gv - pairs[k].1).abs() < 1e-6,
+                "top16 val mismatch d={d} k={k}"
+            );
         }
         // CPU bilinear selector check
         let mut best_v = f32::NEG_INFINITY;
@@ -542,19 +595,39 @@ fn wide_spec_taps_commit() {
     init_device(0).unwrap();
     let stream = CudaStream::new().unwrap();
     for counts in [[2; 16], [1; 16], std::array::from_fn(|b| 1 + b % 2)] {
-        check_tap_shape(&stream, 32, std::array::from_fn(|b| b * 2), counts,
-                        std::array::from_fn(|b| 63 + 7 * b));
+        check_tap_shape(
+            &stream,
+            32,
+            std::array::from_fn(|b| b * 2),
+            counts,
+            std::array::from_fn(|b| 63 + 7 * b),
+        );
     }
     for counts in [[2; 12], std::array::from_fn(|b| 1 + b % 2)] {
-        check_tap_shape(&stream, 24, std::array::from_fn(|b| b * 2), counts,
-                        std::array::from_fn(|b| 63 + 7 * b));
+        check_tap_shape(
+            &stream,
+            24,
+            std::array::from_fn(|b| b * 2),
+            counts,
+            std::array::from_fn(|b| 63 + 7 * b),
+        );
     }
-    check_tap_shape::<8>(&stream, 24, std::array::from_fn(|b| b * 3),
-                         std::array::from_fn(|b| 1 + b % 3), [62; 8]);
+    check_tap_shape::<8>(
+        &stream,
+        24,
+        std::array::from_fn(|b| b * 3),
+        std::array::from_fn(|b| 1 + b % 3),
+        [62; 8],
+    );
 }
 
-fn check_tap_shape<const BATCH: usize>(stream: &CudaStream, tap_stride: usize,
-    row0s: [usize; BATCH], counts: [usize; BATCH], pos0s: [usize; BATCH]) {
+fn check_tap_shape<const BATCH: usize>(
+    stream: &CudaStream,
+    tap_stride: usize,
+    row0s: [usize; BATCH],
+    counts: [usize; BATCH],
+    pos0s: [usize; BATCH],
+) {
     assert!((0..BATCH).all(|i| counts[i] <= 4 && row0s[i] + counts[i] <= tap_stride));
     const W: usize = 2048;
     const KV_HEADS: usize = 2;
@@ -571,7 +644,9 @@ fn check_tap_shape<const BATCH: usize>(stream: &CudaStream, tap_stride: usize,
         *v = (((i * 31 + 7) % 113) as f32 - 56.0) * 0.017;
     }
     let mut d_taps = DeviceBuf::alloc(taps_h.len() * 4).unwrap();
-    d_taps.copy_from_host_async(f32_as_bytes(&taps_h), stream).unwrap();
+    d_taps
+        .copy_from_host_async(f32_as_bytes(&taps_h), stream)
+        .unwrap();
 
     let total_rows: usize = counts.iter().sum();
 
@@ -584,7 +659,9 @@ fn check_tap_shape<const BATCH: usize>(stream: &CudaStream, tap_stride: usize,
         }
     }
     let mut d_commit_meta = DeviceBuf::alloc(commit_meta_h.len() * 4).unwrap();
-    d_commit_meta.copy_from_host_async(i32_as_bytes(&commit_meta_h), stream).unwrap();
+    d_commit_meta
+        .copy_from_host_async(i32_as_bytes(&commit_meta_h), stream)
+        .unwrap();
 
     let mut d_idx_q8 = DeviceBuf::alloc(total_rows * 320 * 48).unwrap();
     check(unsafe {
@@ -622,7 +699,13 @@ fn check_tap_shape<const BATCH: usize>(stream: &CudaStream, tap_stride: usize,
     }
     // Exclude the uninitialized 12-byte padding in SmemQ8_1.
     assert_eq!(h_idx_q8.len(), ref_q8_all.len());
-    for (i, (x, y)) in h_idx_q8.as_chunks::<48>().0.iter().zip(ref_q8_all.as_chunks::<48>().0.iter()).enumerate() {
+    for (i, (x, y)) in h_idx_q8
+        .as_chunks::<48>()
+        .0
+        .iter()
+        .zip(ref_q8_all.as_chunks::<48>().0.iter())
+        .enumerate()
+    {
         assert_eq!(&x[..36], &y[..36], "Q8 tap payload {i} at B={BATCH}");
     }
 
@@ -637,21 +720,28 @@ fn check_tap_shape<const BATCH: usize>(stream: &CudaStream, tap_stride: usize,
     }
     let mut d_kb = DeviceBuf::alloc(kb_all_h.len() * 4).unwrap();
     let mut d_vb = DeviceBuf::alloc(vb_all_h.len() * 4).unwrap();
-    d_kb.copy_from_host_async(f32_as_bytes(&kb_all_h), stream).unwrap();
-    d_vb.copy_from_host_async(f32_as_bytes(&vb_all_h), stream).unwrap();
+    d_kb.copy_from_host_async(f32_as_bytes(&kb_all_h), stream)
+        .unwrap();
+    d_vb.copy_from_host_async(f32_as_bytes(&vb_all_h), stream)
+        .unwrap();
 
     let mut d_knorms = Vec::with_capacity(N_LAYERS);
     let mut knorm_ptrs_h = Vec::with_capacity(N_LAYERS);
     for l in 0..N_LAYERS {
-        let kn: Vec<f32> = (0..HDIM).map(|d| 0.75 + 0.01 * (l as f32) + 0.002 * (d as f32)).collect();
+        let kn: Vec<f32> = (0..HDIM)
+            .map(|d| 0.75 + 0.01 * (l as f32) + 0.002 * (d as f32))
+            .collect();
         let mut buf = DeviceBuf::alloc(HDIM * 4).unwrap();
         buf.copy_from_host_async(f32_as_bytes(&kn), stream).unwrap();
         knorm_ptrs_h.push(buf.as_ptr() as u64);
         d_knorms.push(buf);
     }
     let mut d_knorm_ptrs = DeviceBuf::alloc(N_LAYERS * 8).unwrap();
-    let knp_bytes = unsafe { std::slice::from_raw_parts(knorm_ptrs_h.as_ptr() as *const u8, N_LAYERS * 8) };
-    d_knorm_ptrs.copy_from_host_async(knp_bytes, stream).unwrap();
+    let knp_bytes =
+        unsafe { std::slice::from_raw_parts(knorm_ptrs_h.as_ptr() as *const u8, N_LAYERS * 8) };
+    d_knorm_ptrs
+        .copy_from_host_async(knp_bytes, stream)
+        .unwrap();
 
     let ring_bytes = CAP * KV_DIM * 2;
     let mut batch_k_rings = Vec::new();
@@ -676,14 +766,22 @@ fn check_tap_shape<const BATCH: usize>(stream: &CudaStream, tap_stride: usize,
     let vr_ptrs_h: Vec<u64> = batch_v_rings.iter().map(|b| b.as_ptr() as u64).collect();
     let mut d_kr_ptrs = DeviceBuf::alloc(kr_ptrs_h.len() * 8).unwrap();
     let mut d_vr_ptrs = DeviceBuf::alloc(vr_ptrs_h.len() * 8).unwrap();
-    d_kr_ptrs.copy_from_host_async(
-        unsafe { std::slice::from_raw_parts(kr_ptrs_h.as_ptr() as *const u8, kr_ptrs_h.len() * 8) },
-        stream,
-    ).unwrap();
-    d_vr_ptrs.copy_from_host_async(
-        unsafe { std::slice::from_raw_parts(vr_ptrs_h.as_ptr() as *const u8, vr_ptrs_h.len() * 8) },
-        stream,
-    ).unwrap();
+    d_kr_ptrs
+        .copy_from_host_async(
+            unsafe {
+                std::slice::from_raw_parts(kr_ptrs_h.as_ptr() as *const u8, kr_ptrs_h.len() * 8)
+            },
+            stream,
+        )
+        .unwrap();
+    d_vr_ptrs
+        .copy_from_host_async(
+            unsafe {
+                std::slice::from_raw_parts(vr_ptrs_h.as_ptr() as *const u8, vr_ptrs_h.len() * 8)
+            },
+            stream,
+        )
+        .unwrap();
 
     check(unsafe {
         ffi::barbatos_qdf2_kv_commit_all_layers_batch(
@@ -736,10 +834,18 @@ fn check_tap_shape<const BATCH: usize>(stream: &CudaStream, tap_stride: usize,
         let mut h_rk = vec![0u8; ring_bytes];
         let mut h_bv = vec![0u8; ring_bytes];
         let mut h_rv = vec![0u8; ring_bytes];
-        batch_k_rings[idx].copy_to_host_async(&mut h_bk, stream).unwrap();
-        ref_k_rings[idx].copy_to_host_async(&mut h_rk, stream).unwrap();
-        batch_v_rings[idx].copy_to_host_async(&mut h_bv, stream).unwrap();
-        ref_v_rings[idx].copy_to_host_async(&mut h_rv, stream).unwrap();
+        batch_k_rings[idx]
+            .copy_to_host_async(&mut h_bk, stream)
+            .unwrap();
+        ref_k_rings[idx]
+            .copy_to_host_async(&mut h_rk, stream)
+            .unwrap();
+        batch_v_rings[idx]
+            .copy_to_host_async(&mut h_bv, stream)
+            .unwrap();
+        ref_v_rings[idx]
+            .copy_to_host_async(&mut h_rv, stream)
+            .unwrap();
         stream.sync().unwrap();
         assert_eq!(h_bk, h_rk, "k_ring mismatch at idx={idx}");
         assert_eq!(h_bv, h_rv, "v_ring mismatch at idx={idx}");
@@ -769,8 +875,12 @@ fn check_mapped_top16(stream: &CudaStream) {
     let mut d_scr = DeviceBuf::alloc(64 * 17 * 8).unwrap();
     let mut d_cand = DeviceBuf::alloc(32 * 4).unwrap();
     let mut d_tail = DeviceBuf::alloc(2 * 4).unwrap();
-    d_logits.copy_from_host_async(f32_as_bytes(&logits_h), stream).unwrap();
-    d_col_map.copy_from_host_async(i32_as_bytes(&col_map_h), stream).unwrap();
+    d_logits
+        .copy_from_host_async(f32_as_bytes(&logits_h), stream)
+        .unwrap();
+    d_col_map
+        .copy_from_host_async(i32_as_bytes(&col_map_h), stream)
+        .unwrap();
     check(unsafe {
         ffi::barbatos_qdf2_top16_mapped(
             d_logits.as_ptr() as *const f32,
@@ -791,7 +901,10 @@ fn check_mapped_top16(stream: &CudaStream) {
     stream.sync().unwrap();
     let h_cand = bytes_as_i32(&h_cand_b);
     assert_eq!(h_cand[0], 248_069, "mapped top-1 must be </think> (248069)");
-    assert_eq!(h_cand[1], 248_046, "mapped top-2 must be <|im_end|> (248046)");
+    assert_eq!(
+        h_cand[1], 248_046,
+        "mapped top-2 must be <|im_end|> (248046)"
+    );
     assert_eq!(h_cand[2], 42, "mapped top-3 must be 42");
     eprintln!("PARITY qwen4_dflash2 batched commit + mapped top16: BIT-EXACT PASS!");
 }
@@ -834,11 +947,19 @@ fn qwen4_dflash2_spec24_batch_parity_graph_and_invalid_shape() {
     let mut d_base = DeviceBuf::alloc(base_h.len() * 4).unwrap();
     let mut d_qn = DeviceBuf::alloc(HDIM * 4).unwrap();
     let mut d_kn = DeviceBuf::alloc(HDIM * 4).unwrap();
-    d_emb.copy_from_host_async(u16_as_bytes(&emb_bf16), &stream).unwrap();
-    d_norm_w.copy_from_host_async(f32_as_bytes(&norm_w_h), &stream).unwrap();
-    d_base.copy_from_host_async(f32_as_bytes(&base_h), &stream).unwrap();
-    d_qn.copy_from_host_async(f32_as_bytes(&qn_h), &stream).unwrap();
-    d_kn.copy_from_host_async(f32_as_bytes(&kn_h), &stream).unwrap();
+    d_emb
+        .copy_from_host_async(u16_as_bytes(&emb_bf16), &stream)
+        .unwrap();
+    d_norm_w
+        .copy_from_host_async(f32_as_bytes(&norm_w_h), &stream)
+        .unwrap();
+    d_base
+        .copy_from_host_async(f32_as_bytes(&base_h), &stream)
+        .unwrap();
+    d_qn.copy_from_host_async(f32_as_bytes(&qn_h), &stream)
+        .unwrap();
+    d_kn.copy_from_host_async(f32_as_bytes(&kn_h), &stream)
+        .unwrap();
     check(unsafe {
         ffi::barbatos_qdf2_make_mask(
             d_emb.as_ptr() as *const u16,
@@ -867,7 +988,10 @@ fn qwen4_dflash2_spec24_batch_parity_graph_and_invalid_shape() {
                 stream.raw(),
             )
         };
-        assert_ne!(e1, 0, "block_inputs_norm_q8_batch must reject batch={bad_batch}");
+        assert_ne!(
+            e1, 0,
+            "block_inputs_norm_q8_batch must reject batch={bad_batch}"
+        );
         let e2 = unsafe {
             ffi::barbatos_qdf2_conv2_pre_q8_batch(
                 d_dummy.as_ptr() as *const f32,
@@ -893,7 +1017,10 @@ fn qwen4_dflash2_spec24_batch_parity_graph_and_invalid_shape() {
                 stream.raw(),
             )
         };
-        assert_ne!(e3, 0, "conv2_post_add_norm_q8_batch must reject batch={bad_batch}");
+        assert_ne!(
+            e3, 0,
+            "conv2_post_add_norm_q8_batch must reject batch={bad_batch}"
+        );
         let e4 = unsafe {
             ffi::barbatos_qdf2_block_qk_prep_batch(
                 d_dummy.as_ptr() as *const f32,
@@ -951,11 +1078,13 @@ fn qwen4_dflash2_spec24_batch_parity_graph_and_invalid_shape() {
         let mut meta_h = vec![0i32; batch * 3];
         for b in 0..batch {
             meta_h[b * 3] = ((b * 3 + 1) % 32) as i32; // anchor id
-            meta_h[b * 3 + 1] = (12 + b * 3) as i32;   // pos0 (spans 12..81, crossing CAP=64)
+            meta_h[b * 3 + 1] = (12 + b * 3) as i32; // pos0 (spans 12..81, crossing CAP=64)
             meta_h[b * 3 + 2] = if b % 3 == 0 { (b * 2) as i32 } else { 0 }; // lo
         }
         let mut d_meta = DeviceBuf::alloc(meta_h.len() * 4).unwrap();
-        d_meta.copy_from_host_async(i32_as_bytes(&meta_h), &stream).unwrap();
+        d_meta
+            .copy_from_host_async(i32_as_bytes(&meta_h), &stream)
+            .unwrap();
 
         let dyn_h: Vec<f32> = (0..blk_rows * 512)
             .map(|i| (((i * 13 + 5) % 41) as f32 - 20.0) * 0.01)
@@ -974,10 +1103,15 @@ fn qwen4_dflash2_spec24_batch_parity_graph_and_invalid_shape() {
         let mut d_q = DeviceBuf::alloc(q_h.len() * 4).unwrap();
         let mut d_kb = DeviceBuf::alloc(kb_h.len() * 4).unwrap();
         let mut d_vb = DeviceBuf::alloc(vb_h.len() * 4).unwrap();
-        d_dyn.copy_from_host_async(f32_as_bytes(&dyn_h), &stream).unwrap();
-        d_q.copy_from_host_async(f32_as_bytes(&q_h), &stream).unwrap();
-        d_kb.copy_from_host_async(f32_as_bytes(&kb_h), &stream).unwrap();
-        d_vb.copy_from_host_async(f32_as_bytes(&vb_h), &stream).unwrap();
+        d_dyn
+            .copy_from_host_async(f32_as_bytes(&dyn_h), &stream)
+            .unwrap();
+        d_q.copy_from_host_async(f32_as_bytes(&q_h), &stream)
+            .unwrap();
+        d_kb.copy_from_host_async(f32_as_bytes(&kb_h), &stream)
+            .unwrap();
+        d_vb.copy_from_host_async(f32_as_bytes(&vb_h), &stream)
+            .unwrap();
 
         // Populate identical initial KV rings for batched and B=1 reference lanes.
         let mut batch_k_rings = Vec::with_capacity(batch);
@@ -993,7 +1127,11 @@ fn qwen4_dflash2_spec24_batch_parity_graph_and_invalid_shape() {
                     let s = ((i * 19 + b * 37) % 101) as i32 - 50;
                     let sign = if s < 0 { 0x8000u16 } else { 0u16 };
                     let mag = (s.unsigned_abs() as u16).min(50);
-                    if mag == 0 { 0 } else { sign | (12u16 << 10) | (mag * 16) }
+                    if mag == 0 {
+                        0
+                    } else {
+                        sign | (12u16 << 10) | (mag * 16)
+                    }
                 })
                 .collect();
             let v_seed: Vec<u16> = (0..CAP * KV_DIM)
@@ -1001,7 +1139,11 @@ fn qwen4_dflash2_spec24_batch_parity_graph_and_invalid_shape() {
                     let s = ((i * 23 + b * 41) % 97) as i32 - 48;
                     let sign = if s < 0 { 0x8000u16 } else { 0u16 };
                     let mag = (s.unsigned_abs() as u16).min(48);
-                    if mag == 0 { 0 } else { sign | (12u16 << 10) | (mag * 16) }
+                    if mag == 0 {
+                        0
+                    } else {
+                        sign | (12u16 << 10) | (mag * 16)
+                    }
                 })
                 .collect();
             let kb_b = u16_as_bytes(&k_seed).to_vec();
@@ -1158,8 +1300,12 @@ fn qwen4_dflash2_spec24_batch_parity_graph_and_invalid_shape() {
         let mut h_eager_qrot_b = vec![0u8; q_h.len() * 4];
         let mut h_eager_attn_q8 = vec![0u8; blk_rows * HEADS * 4 * 48];
         d_hd.copy_to_host_async(&mut h_eager_hd_b, &stream).unwrap();
-        d_q_rot.copy_to_host_async(&mut h_eager_qrot_b, &stream).unwrap();
-        d_attn_q8.copy_to_host_async(&mut h_eager_attn_q8, &stream).unwrap();
+        d_q_rot
+            .copy_to_host_async(&mut h_eager_qrot_b, &stream)
+            .unwrap();
+        d_attn_q8
+            .copy_to_host_async(&mut h_eager_attn_q8, &stream)
+            .unwrap();
         stream.sync().unwrap();
 
         // Run B=1 reference pass for every lane and check parity!
@@ -1274,12 +1420,24 @@ fn qwen4_dflash2_spec24_batch_parity_graph_and_invalid_shape() {
             let mut h_bv = vec![0u8; ring_bytes];
             let mut h_rv = vec![0u8; ring_bytes];
             d_rhd.copy_to_host_async(&mut h_rhd_b, &stream).unwrap();
-            d_rq_rot.copy_to_host_async(&mut h_rqrot_b, &stream).unwrap();
-            d_rattn_q8.copy_to_host_async(&mut h_rattn_q8, &stream).unwrap();
-            batch_k_rings[b].copy_to_host_async(&mut h_bk, &stream).unwrap();
-            ref_k_rings[b].copy_to_host_async(&mut h_rk, &stream).unwrap();
-            batch_v_rings[b].copy_to_host_async(&mut h_bv, &stream).unwrap();
-            ref_v_rings[b].copy_to_host_async(&mut h_rv, &stream).unwrap();
+            d_rq_rot
+                .copy_to_host_async(&mut h_rqrot_b, &stream)
+                .unwrap();
+            d_rattn_q8
+                .copy_to_host_async(&mut h_rattn_q8, &stream)
+                .unwrap();
+            batch_k_rings[b]
+                .copy_to_host_async(&mut h_bk, &stream)
+                .unwrap();
+            ref_k_rings[b]
+                .copy_to_host_async(&mut h_rk, &stream)
+                .unwrap();
+            batch_v_rings[b]
+                .copy_to_host_async(&mut h_bv, &stream)
+                .unwrap();
+            ref_v_rings[b]
+                .copy_to_host_async(&mut h_rv, &stream)
+                .unwrap();
             stream.sync().unwrap();
 
             assert_eq!(h_bk, h_rk, "k_ring mismatch at B={batch} lane={b}");
@@ -1309,13 +1467,23 @@ fn qwen4_dflash2_spec24_batch_parity_graph_and_invalid_shape() {
             }
         }
         assert!(max_hd_err < 1e-6, "SPEC24 B={batch} hd err={max_hd_err}");
-        assert!(max_qrot_err < 1e-6, "SPEC24 B={batch} q_rot err={max_qrot_err}");
-        assert!(max_attn_err < 0.01, "SPEC24 B={batch} block_attn_q8 err={max_attn_err}");
+        assert!(
+            max_qrot_err < 1e-6,
+            "SPEC24 B={batch} q_rot err={max_qrot_err}"
+        );
+        assert!(
+            max_attn_err < 0.01,
+            "SPEC24 B={batch} block_attn_q8 err={max_attn_err}"
+        );
 
         // 3. CUDA Graph capture + replay parity (bit-exact vs eager!).
         for b in 0..batch {
-            batch_k_rings[b].copy_from_host_async(&init_k_bytes[b], &stream).unwrap();
-            batch_v_rings[b].copy_from_host_async(&init_v_bytes[b], &stream).unwrap();
+            batch_k_rings[b]
+                .copy_from_host_async(&init_k_bytes[b], &stream)
+                .unwrap();
+            batch_v_rings[b]
+                .copy_from_host_async(&init_v_bytes[b], &stream)
+                .unwrap();
         }
         d_x.zero_async(&stream).unwrap();
         d_xn.zero_async(&stream).unwrap();
@@ -1342,18 +1510,34 @@ fn qwen4_dflash2_spec24_batch_parity_graph_and_invalid_shape() {
         let mut h_graph_qrot_b = vec![0u8; q_h.len() * 4];
         let mut h_graph_attn_q8 = vec![0u8; blk_rows * HEADS * 4 * 48];
         d_hd.copy_to_host_async(&mut h_graph_hd_b, &stream).unwrap();
-        d_q_rot.copy_to_host_async(&mut h_graph_qrot_b, &stream).unwrap();
-        d_attn_q8.copy_to_host_async(&mut h_graph_attn_q8, &stream).unwrap();
+        d_q_rot
+            .copy_to_host_async(&mut h_graph_qrot_b, &stream)
+            .unwrap();
+        d_attn_q8
+            .copy_to_host_async(&mut h_graph_attn_q8, &stream)
+            .unwrap();
         stream.sync().unwrap();
 
-        assert_eq!(h_graph_hd_b, h_eager_hd_b, "Graph replay hd mismatch at B={batch}");
-        assert_eq!(h_graph_qrot_b, h_eager_qrot_b, "Graph replay q_rot mismatch at B={batch}");
+        assert_eq!(
+            h_graph_hd_b, h_eager_hd_b,
+            "Graph replay hd mismatch at B={batch}"
+        );
+        assert_eq!(
+            h_graph_qrot_b, h_eager_qrot_b,
+            "Graph replay q_rot mismatch at B={batch}"
+        );
         for (i, (x, y)) in h_graph_attn_q8
-            .as_chunks::<48>().0.iter()
+            .as_chunks::<48>()
+            .0
+            .iter()
             .zip(h_eager_attn_q8.as_chunks::<48>().0.iter())
             .enumerate()
         {
-            assert_eq!(&x[..36], &y[..36], "Graph replay attn_q8 block {i} mismatch at B={batch}");
+            assert_eq!(
+                &x[..36],
+                &y[..36],
+                "Graph replay attn_q8 block {i} mismatch at B={batch}"
+            );
         }
 
         eprintln!(
@@ -1551,19 +1735,19 @@ fn qwen4_dflash2_special_map_penalties_parity_graph_and_invalid_shape() {
         (0, 2),
         (42, 5),
         (1000, 3),
-        (32_703, 1),          // last base col
-        (32_704, 0xFFFF),     // unmapped! would wrongly ban col 32704 (248044) if unmapped!
-        (32_728, 0xFFFF),     // unmapped! would wrongly ban col 32728 (<think>) if unmapped!
-        (32_729, 4),          // unmapped! would wrongly penalize col 32729 (</think>)!
-        (248_044, 1),         // first special col
-        (248_046, 3),         // <|im_end|>
-        (248_068, 0xFFFF),    // <think> banned!
-        (248_069, 2),         // </think>
-        (248_070, 4),         // <tool_call> (negative logit)
-        (248_107, 2),         // last special col
-        (248_108, 7),         // just past special range (unmapped)
-        (-5, 3),              // negative invalid ID
-        (248_319, 1),         // unmapped high vocab
+        (32_703, 1),       // last base col
+        (32_704, 0xFFFF),  // unmapped! would wrongly ban col 32704 (248044) if unmapped!
+        (32_728, 0xFFFF),  // unmapped! would wrongly ban col 32728 (<think>) if unmapped!
+        (32_729, 4),       // unmapped! would wrongly penalize col 32729 (</think>)!
+        (248_044, 1),      // first special col
+        (248_046, 3),      // <|im_end|>
+        (248_068, 0xFFFF), // <think> banned!
+        (248_069, 2),      // </think>
+        (248_070, 4),      // <tool_call> (negative logit)
+        (248_107, 2),      // last special col
+        (248_108, 7),      // just past special range (unmapped)
+        (-5, 3),           // negative invalid ID
+        (248_319, 1),      // unmapped high vocab
     ];
     for &(id, cnt) in r0_entries {
         pen_ids_h.push(id);
@@ -1589,7 +1773,7 @@ fn qwen4_dflash2_special_map_penalties_parity_graph_and_invalid_shape() {
         (248_046, 2),
         (248_069, 5),
         (248_070, 3),
-        (248_068, 0),     // cnt == 0 must be ignored
+        (248_068, 0), // cnt == 0 must be ignored
     ];
     for &(id, cnt) in r1_entries {
         pen_ids_h.push(id);
@@ -1640,14 +1824,23 @@ fn qwen4_dflash2_special_map_penalties_parity_graph_and_invalid_shape() {
     let mut d_mapped = DeviceBuf::alloc(mapped_logits_init.len() * 4).unwrap();
     let mut d_mapped_gr = DeviceBuf::alloc(mapped_logits_init.len() * 4).unwrap();
     let mut d_col_map = DeviceBuf::alloc(COMPACT_COLS * 4).unwrap();
-    let mut d_descs = DeviceBuf::alloc(descs_h.len() * std::mem::size_of::<TestLogitPenaltyDesc>()).unwrap();
+    let mut d_descs =
+        DeviceBuf::alloc(descs_h.len() * std::mem::size_of::<TestLogitPenaltyDesc>()).unwrap();
     let mut d_ids = DeviceBuf::alloc(pen_ids_h.len() * 4).unwrap();
     let mut d_cnts = DeviceBuf::alloc(pen_cnt_h.len() * 2).unwrap();
 
-    d_full.copy_from_host_async(f32_as_bytes(&full_logits_h), &stream).unwrap();
-    d_mapped.copy_from_host_async(f32_as_bytes(&mapped_logits_init), &stream).unwrap();
-    d_mapped_gr.copy_from_host_async(f32_as_bytes(&mapped_logits_init), &stream).unwrap();
-    d_col_map.copy_from_host_async(i32_as_bytes(&col_map_h), &stream).unwrap();
+    d_full
+        .copy_from_host_async(f32_as_bytes(&full_logits_h), &stream)
+        .unwrap();
+    d_mapped
+        .copy_from_host_async(f32_as_bytes(&mapped_logits_init), &stream)
+        .unwrap();
+    d_mapped_gr
+        .copy_from_host_async(f32_as_bytes(&mapped_logits_init), &stream)
+        .unwrap();
+    d_col_map
+        .copy_from_host_async(i32_as_bytes(&col_map_h), &stream)
+        .unwrap();
     d_descs
         .copy_from_host_async(
             unsafe {
@@ -1659,8 +1852,12 @@ fn qwen4_dflash2_special_map_penalties_parity_graph_and_invalid_shape() {
             &stream,
         )
         .unwrap();
-    d_ids.copy_from_host_async(i32_as_bytes(&pen_ids_h), &stream).unwrap();
-    d_cnts.copy_from_host_async(u16_as_bytes(&pen_cnt_h), &stream).unwrap();
+    d_ids
+        .copy_from_host_async(i32_as_bytes(&pen_ids_h), &stream)
+        .unwrap();
+    d_cnts
+        .copy_from_host_async(u16_as_bytes(&pen_cnt_h), &stream)
+        .unwrap();
 
     // 3. Run full-vocab reference penalty pass + SPECIAL_MAP=1 mapped penalty pass.
     check(unsafe {
@@ -1716,7 +1913,9 @@ fn qwen4_dflash2_special_map_penalties_parity_graph_and_invalid_shape() {
     let mut mapped_out_b = vec![0u8; mapped_logits_init.len() * 4];
     let mut cand_b = vec![0u8; ROWS * 32 * 4];
     d_full.copy_to_host_async(&mut full_out_b, &stream).unwrap();
-    d_mapped.copy_to_host_async(&mut mapped_out_b, &stream).unwrap();
+    d_mapped
+        .copy_to_host_async(&mut mapped_out_b, &stream)
+        .unwrap();
     d_cand.copy_to_host_async(&mut cand_b, &stream).unwrap();
     stream.sync().unwrap();
 
@@ -1741,10 +1940,19 @@ fn qwen4_dflash2_special_map_penalties_parity_graph_and_invalid_shape() {
     // Sanity check key behavioral guarantees:
     // Row 0: <think> (248068) was banned -> must NOT be top-1; </think> (248069) penalized but still top!
     assert_ne!(cand[0], 248_068, "Row 0: banned <think> must not be top-1");
-    assert_eq!(cand[0], 248_069, "Row 0: </think> must remain top-1 after <think> ban");
+    assert_eq!(
+        cand[0], 248_069,
+        "Row 0: </think> must remain top-1 after <think> ban"
+    );
     // Row 1: unmapped 32728 ban must NOT touch <think> (248068), and rp=0.85 boosts </think> (12.3/0.85 - 1.25 = 13.22 > 12.8)!
-    assert_eq!(cand[32], 248_069, "Row 1: rp=0.85 must boost </think> to top-1");
-    assert_eq!(cand[33], 248_068, "Row 1: unmapped 32728 ban must not corrupt <think> (#2)");
+    assert_eq!(
+        cand[32], 248_069,
+        "Row 1: rp=0.85 must boost </think> to top-1"
+    );
+    assert_eq!(
+        cand[33], 248_068,
+        "Row 1: unmapped 32728 ban must not corrupt <think> (#2)"
+    );
     assert_eq!(
         mapped_out[COMPACT_COLS + (BASE_ROWS + (248_068 - SPECIAL_START))],
         12.8f32,
@@ -1777,9 +1985,14 @@ fn qwen4_dflash2_special_map_penalties_parity_graph_and_invalid_shape() {
     let graph = CudaGraphExec::end_capture(&stream).unwrap();
     graph.launch(&stream).unwrap();
     let mut graph_out_b = vec![0u8; mapped_logits_init.len() * 4];
-    d_mapped_gr.copy_to_host_async(&mut graph_out_b, &stream).unwrap();
+    d_mapped_gr
+        .copy_to_host_async(&mut graph_out_b, &stream)
+        .unwrap();
     stream.sync().unwrap();
-    assert_eq!(graph_out_b, mapped_out_b, "CUDA Graph replay mismatch for SPECIAL_MAP penalties");
+    assert_eq!(
+        graph_out_b, mapped_out_b,
+        "CUDA Graph replay mismatch for SPECIAL_MAP penalties"
+    );
 
     eprintln!(
         "PARITY SPECIAL_MAP=1 mapped penalties (ROWS={ROWS}, FULL={FULL_VOCAB}, COMPACT={COMPACT_COLS}, SPEC={SPECIAL_COUNT}): max_err={max_err:.8} (BIT-EXACT) + CUDA Graph PASS!"

@@ -127,7 +127,6 @@ pub(super) fn fused_pen_argmax_enabled() -> bool {
     super::runtime_config::global().fused_pen_argmax
 }
 
-
 /// Dispatch one NVFP4 dense GEMM (`out = W_nvfp4 * x_f32`, FP32 activations).
 fn nvfp4_dense_dispatch(
     m: &Nvfp4DenseMatrix,
@@ -140,8 +139,7 @@ fn nvfp4_dense_dispatch(
 ) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        let need =
-            unsafe { ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(rows, m.in_dim as i32) };
+        let need = unsafe { ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(rows, m.in_dim as i32) };
         if need > scratch_bytes {
             bail!(
                 "NVFP4 dense scratch {need} B exceeds moe_scratch_aux {scratch_bytes} B \
@@ -184,8 +182,7 @@ fn nvfp4_dense_dispatch_q8_1(
 ) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        let need =
-            unsafe { ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(rows, m.in_dim as i32) };
+        let need = unsafe { ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(rows, m.in_dim as i32) };
         if need > scratch_bytes {
             bail!(
                 "NVFP4 dense scratch {need} B exceeds moe_scratch_aux {scratch_bytes} B \
@@ -297,15 +294,30 @@ mod graphed_piggyback_tests {
         // Sparse 1-wave regime with legacy 12 MiB split scratch.
         assert_eq!(classify_mixed_qsa_regime(2048, 120, 2048, MIB_12), Some(1));
         assert_eq!(classify_mixed_qsa_regime(4096, 248, 2048, MIB_12), Some(1));
-        assert_eq!(classify_mixed_qsa_regime(60_000, 248, 2048, MIB_12), Some(1));
-        assert_eq!(classify_mixed_qsa_regime(120_000, 120, 2048, MIB_12), Some(1));
+        assert_eq!(
+            classify_mixed_qsa_regime(60_000, 248, 2048, MIB_12),
+            Some(1)
+        );
+        assert_eq!(
+            classify_mixed_qsa_regime(120_000, 120, 2048, MIB_12),
+            Some(1)
+        );
 
         // Ultra-long contexts exceed 12 MiB (fail closed to eager), but fit cleanly in 96 MiB up to 262K!
         assert_eq!(classify_mixed_qsa_regime(100_000, 248, 2048, MIB_12), None);
         assert_eq!(classify_mixed_qsa_regime(200_000, 120, 2048, MIB_12), None);
-        assert_eq!(classify_mixed_qsa_regime(100_000, 248, 2048, MIB_96), Some(1));
-        assert_eq!(classify_mixed_qsa_regime(200_000, 120, 2048, MIB_96), Some(1));
-        assert_eq!(classify_mixed_qsa_regime(261_888, 255, 2048, MIB_96), Some(1));
+        assert_eq!(
+            classify_mixed_qsa_regime(100_000, 248, 2048, MIB_96),
+            Some(1)
+        );
+        assert_eq!(
+            classify_mixed_qsa_regime(200_000, 120, 2048, MIB_96),
+            Some(1)
+        );
+        assert_eq!(
+            classify_mixed_qsa_regime(261_888, 255, 2048, MIB_96),
+            Some(1)
+        );
 
         // Undersized scratch (< OFF_WORK) fails closed cleanly for sparse mode without underflow.
         assert_eq!(classify_mixed_qsa_regime(4096, 120, 2048, MIB_4), None);
@@ -315,7 +327,10 @@ mod graphed_piggyback_tests {
         assert_eq!(classify_mixed_qsa_regime(0, 8, 2048, MIB_96), None);
         assert_eq!(classify_mixed_qsa_regime(0, 2049, 2048, MIB_96), None);
         assert_eq!(classify_mixed_qsa_regime(0, 120, 4, MIB_96), None);
-        assert_eq!(classify_mixed_qsa_regime(usize::MAX, 120, 2048, MIB_96), None);
+        assert_eq!(
+            classify_mixed_qsa_regime(usize::MAX, 120, 2048, MIB_96),
+            None
+        );
     }
 
     #[test]

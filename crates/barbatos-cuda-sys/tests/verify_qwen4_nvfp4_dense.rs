@@ -420,9 +420,8 @@ fn wide_verify_qwen4_nvfp4_dense_parity_and_bench() {
             .unwrap();
 
             // ---- New NVFP4 dense GEMM (rows<=16 dp4a decode; >=17 OMMA.SF.16864) ----
-            let want_scratch = unsafe {
-                barbatos_qwen4_nvfp4_dense_scratch_bytes(rows as i32, in_dim as i32)
-            };
+            let want_scratch =
+                unsafe { barbatos_qwen4_nvfp4_dense_scratch_bytes(rows as i32, in_dim as i32) };
             assert!(
                 max_scratch >= want_scratch,
                 "{label} rows={rows}: test scratch {max_scratch} < kernel {want_scratch}"

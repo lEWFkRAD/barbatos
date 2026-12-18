@@ -100,7 +100,10 @@ use crate::{KvError, PageEncoding, PageId, Result, NVME_ALIGNMENT};
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
 const O_NOFOLLOW_FLAG: i32 = 0o100000;
-#[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
 const O_NOFOLLOW_FLAG: i32 = 0o400000;
 #[cfg(target_os = "macos")]
 const O_NOFOLLOW_FLAG: i32 = 0x0100;
@@ -203,7 +206,11 @@ impl CompactionLayout {
     /// Creates a custom scaled layout (e.g., for compact unit/fuzz tests) while preserving
     /// the exact Inkling 2 Mini 4-anchor + 4-residual topology.
     pub fn custom_inkling_scaled(visit_bytes: usize, hadamard_group: usize) -> Result<Self> {
-        if visit_bytes == 0 || !hadamard_group.is_power_of_two() || !visit_bytes.is_multiple_of(hadamard_group) || !visit_bytes.is_multiple_of(4) {
+        if visit_bytes == 0
+            || !hadamard_group.is_power_of_two()
+            || !visit_bytes.is_multiple_of(hadamard_group)
+            || !visit_bytes.is_multiple_of(4)
+        {
             return Err(KvError::InvalidConfig(format!(
                 "visit_bytes ({visit_bytes}) must be non-zero, divisible by 4 and by power-of-two hadamard_group ({hadamard_group})"
             )));
@@ -218,7 +225,10 @@ impl CompactionLayout {
     }
 
     /// Derives a compaction layout directly from [`barbatos_loader::LoopModelGeometry`].
-    pub fn from_geometry(geom: &barbatos_loader::LoopModelGeometry, page_tokens: usize) -> Result<Self> {
+    pub fn from_geometry(
+        geom: &barbatos_loader::LoopModelGeometry,
+        page_tokens: usize,
+    ) -> Result<Self> {
         let num_full_visits = geom.num_full_visits;
         if num_full_visits == 0 {
             return Err(KvError::InvalidConfig(
@@ -358,9 +368,7 @@ impl CompactionLayout {
                 // Orthogonal Walsh-Hadamard rotation spreads outlier spikes across the head.
                 fwht_inplace(&mut group_buf);
 
-                let max_abs = group_buf
-                    .iter()
-                    .fold(0.0f32, |acc, &x| acc.max(x.abs()));
+                let max_abs = group_buf.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
                 if max_abs <= 1e-8 || !max_abs.is_finite() {
                     // Exact zero residual: emit scale = 0.0 and zero codes to avoid +0.5*scale bias.
                     scales.push(0.0f32);
@@ -1104,10 +1112,11 @@ impl NvmeSlabStore {
         encoding: PageEncoding,
         data: &[u8],
     ) -> Result<u64> {
-        let payload_len_u32 = u32::try_from(data.len()).map_err(|_| KvError::PayloadSizeMismatch {
-            expected: u32::MAX as usize,
-            actual: data.len(),
-        })?;
+        let payload_len_u32 =
+            u32::try_from(data.len()).map_err(|_| KvError::PayloadSizeMismatch {
+                expected: u32::MAX as usize,
+                actual: data.len(),
+            })?;
         let payload_checksum = page_checksum(data);
         let total_len = SLAB_HEADER_BYTES
             .checked_add(data.len())
@@ -1246,7 +1255,9 @@ impl std::fmt::Debug for GpuTierBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             GpuTierBackend::Simulated(p) => f.debug_tuple("Simulated").field(p).finish(),
-            GpuTierBackend::ExternalMetaOnly(p) => f.debug_tuple("ExternalMetaOnly").field(p).finish(),
+            GpuTierBackend::ExternalMetaOnly(p) => {
+                f.debug_tuple("ExternalMetaOnly").field(p).finish()
+            }
             GpuTierBackend::Cuda(p) => f.debug_tuple("Cuda").field(p).finish(),
         }
     }
@@ -1439,7 +1450,8 @@ impl GpuTierBackend {
                     }
                     c.stream.sync()?;
                     Ok(())
-                })();
+                })(
+                );
                 if let Err(err) = res {
                     c.free_slots.push(slot);
                     return Err(err.into());
@@ -1484,7 +1496,11 @@ impl GpuTierBackend {
                         actual: data.len(),
                     });
                 }
-                if e.occupied_lens.get(slot as usize).and_then(|o| *o).is_none() {
+                if e.occupied_lens
+                    .get(slot as usize)
+                    .and_then(|o| *o)
+                    .is_none()
+                {
                     return Err(KvError::Internal(format!("GPU slot {slot} not allocated")));
                 }
                 e.occupied_lens[slot as usize] = Some(data.len());
@@ -1497,18 +1513,27 @@ impl GpuTierBackend {
                         actual: data.len(),
                     });
                 }
-                if c.occupied_lens.get(slot as usize).and_then(|o| *o).is_none() {
-                    return Err(KvError::Internal(format!("CUDA GPU slot {slot} not allocated")));
+                if c.occupied_lens
+                    .get(slot as usize)
+                    .and_then(|o| *o)
+                    .is_none()
+                {
+                    return Err(KvError::Internal(format!(
+                        "CUDA GPU slot {slot} not allocated"
+                    )));
                 }
                 let offset = (slot as usize) * c.page_stride;
                 unsafe {
-                    let dst = (c.device_buf.as_mut_ptr() as *mut u8).add(offset) as *mut std::ffi::c_void;
-                    barbatos_cuda_sys::check(barbatos_cuda_sys::ffi::barbatos_cuda_memcpy_h2d_async(
-                        dst,
-                        data.as_ptr() as *const std::ffi::c_void,
-                        data.len(),
-                        c.stream.raw(),
-                    ))?;
+                    let dst =
+                        (c.device_buf.as_mut_ptr() as *mut u8).add(offset) as *mut std::ffi::c_void;
+                    barbatos_cuda_sys::check(
+                        barbatos_cuda_sys::ffi::barbatos_cuda_memcpy_h2d_async(
+                            dst,
+                            data.as_ptr() as *const std::ffi::c_void,
+                            data.len(),
+                            c.stream.raw(),
+                        ),
+                    )?;
                 }
                 c.stream.sync()?;
                 c.occupied_lens[slot as usize] = Some(data.len());
@@ -1540,17 +1565,22 @@ impl GpuTierBackend {
                     .occupied_lens
                     .get(slot as usize)
                     .and_then(|o| *o)
-                    .ok_or_else(|| KvError::Internal(format!("CUDA GPU slot {slot} not allocated")))?;
+                    .ok_or_else(|| {
+                        KvError::Internal(format!("CUDA GPU slot {slot} not allocated"))
+                    })?;
                 let mut out = vec![0u8; len];
                 let offset = (slot as usize) * c.page_stride;
                 unsafe {
-                    let src = (c.device_buf.as_ptr() as *const u8).add(offset) as *const std::ffi::c_void;
-                    barbatos_cuda_sys::check(barbatos_cuda_sys::ffi::barbatos_cuda_memcpy_d2h_async(
-                        out.as_mut_ptr() as *mut std::ffi::c_void,
-                        src,
-                        len,
-                        c.stream.raw(),
-                    ))?;
+                    let src =
+                        (c.device_buf.as_ptr() as *const u8).add(offset) as *const std::ffi::c_void;
+                    barbatos_cuda_sys::check(
+                        barbatos_cuda_sys::ffi::barbatos_cuda_memcpy_d2h_async(
+                            out.as_mut_ptr() as *mut std::ffi::c_void,
+                            src,
+                            len,
+                            c.stream.raw(),
+                        ),
+                    )?;
                 }
                 c.stream.sync()?;
                 Ok(out)
@@ -1622,7 +1652,8 @@ impl GpuTierBackend {
                     }
                     c.stream.sync()?;
                     Ok(())
-                })();
+                })(
+                );
                 if let Err(err) = res {
                     c.free_slots.push(dst_slot);
                     return Err(err.into());
@@ -1654,12 +1685,13 @@ impl GpuTierBackend {
                     let bytes_per_tok = (buf.len() / page_tokens).max(1);
                     let start = (token_pos * bytes_per_tok).min(buf.len());
                     let end = (start + bytes_per_tok).min(buf.len());
-                    let mut state = (token as u64)
-                        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    let mut state = (token as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
                         ^ overlay_id.rotate_left(13)
                         ^ (token_pos as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
                     for b in &mut buf[start..end] {
-                        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        state = state
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
                         // Keep values in a mild signed range so residual tests are clean.
                         *b = ((state >> 56) as i8 / 2) as u8;
                     }
@@ -1695,10 +1727,9 @@ impl GpuTierBackend {
                 Ok(())
             }
             GpuTierBackend::Cuda(c) => {
-                let entry = c
-                    .occupied_lens
-                    .get_mut(slot as usize)
-                    .ok_or_else(|| KvError::Internal(format!("CUDA GPU slot {slot} out of range")))?;
+                let entry = c.occupied_lens.get_mut(slot as usize).ok_or_else(|| {
+                    KvError::Internal(format!("CUDA GPU slot {slot} out of range"))
+                })?;
                 if entry.take().is_none() {
                     return Err(KvError::Internal(format!(
                         "double-free of CUDA GPU slot {slot}"
@@ -1787,7 +1818,11 @@ mod tests {
 
         // Reverse compaction must fail.
         assert!(matches!(
-            layout.compact_payload(&shared, PageEncoding::LoopAnchorShared, PageEncoding::Fp8Exact),
+            layout.compact_payload(
+                &shared,
+                PageEncoding::LoopAnchorShared,
+                PageEncoding::Fp8Exact
+            ),
             Err(KvError::InvalidCompaction { .. })
         ));
     }
@@ -1842,7 +1877,10 @@ mod tests {
             }
             let f = fp8_e4m3_to_f32(bits);
             let rt = f32_to_fp8_e4m3(f);
-            assert_eq!(rt, bits, "FP8 E4M3FN roundtrip failed for {bits:#04x} ({f})");
+            assert_eq!(
+                rt, bits,
+                "FP8 E4M3FN roundtrip failed for {bits:#04x} ({f})"
+            );
         }
     }
 
@@ -1894,7 +1932,10 @@ mod tests {
         let (slab_reused, _) = store
             .write_page(PageId(12), PageEncoding::LoopResidualInt2, &p2)
             .unwrap();
-        assert_eq!(slab_reused, slab0, "freed slab should be recycled immediately");
+        assert_eq!(
+            slab_reused, slab0,
+            "freed slab should be recycled immediately"
+        );
         assert_eq!(store.read_page(slab_reused).unwrap(), p2);
 
         // Corrupt a single payload byte on disk and assert ChecksumMismatch is caught.

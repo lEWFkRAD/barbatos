@@ -138,12 +138,7 @@ pub(super) fn bf16_gemm32_route(
     out_dim: usize,
     in_dim: usize,
 ) -> VerifyRoute {
-    if on_linux
-        && enabled
-        && (32..=8192).contains(&out_dim)
-        && in_dim > 0
-        && (in_dim & 63) == 0
-    {
+    if on_linux && enabled && (32..=8192).contains(&out_dim) && in_dim > 0 && (in_dim & 63) == 0 {
         if verify64_rows(decode64, rows) {
             VerifyRoute::Batch64
         } else if verify32_rows(rows) {
@@ -166,12 +161,7 @@ pub(super) fn q8_outproj32_route(
     out_dim: usize,
     in_dim: usize,
 ) -> VerifyRoute {
-    if on_linux
-        && enabled
-        && (512..=4096).contains(&out_dim)
-        && in_dim > 0
-        && (in_dim & 127) == 0
-    {
+    if on_linux && enabled && (512..=4096).contains(&out_dim) && in_dim > 0 && (in_dim & 127) == 0 {
         if verify64_rows(decode64, rows) {
             VerifyRoute::Batch64
         } else if verify32_rows(rows) {
@@ -519,9 +509,7 @@ pub(super) fn launch_bf16_gemm(
     match route {
         VerifyRoute::Legacy24 => {
             check(unsafe {
-                ffi::barbatos_bf16_gemm_f32(
-                    w_bf16, x_f32, out_f32, rows, out_dim, in_dim, stream,
-                )
+                ffi::barbatos_bf16_gemm_f32(w_bf16, x_f32, out_f32, rows, out_dim, in_dim, stream)
             })?;
             Ok(())
         }
@@ -740,11 +728,7 @@ mod tests {
                             for gemm_tiles in GEMM_TILES {
                                 let shape_ok = (h_dim & 127) == 0 && gemm_tiles >= 200;
                                 let expected = expected_verify32_route(
-                                    on_linux,
-                                    fast_gemm,
-                                    shape_ok,
-                                    decode64,
-                                    rows,
+                                    on_linux, fast_gemm, shape_ok, decode64, rows,
                                 );
                                 assert_eq!(
                                     gemm_q6_route(
@@ -826,11 +810,7 @@ mod tests {
                             for n_vocab in VOCABS {
                                 let shape_ok = (h_dim & 127) == 0 && n_vocab >= 4096;
                                 let expected = expected_verify32_route(
-                                    on_linux,
-                                    fast_gemm,
-                                    shape_ok,
-                                    decode64,
-                                    rows,
+                                    on_linux, fast_gemm, shape_ok, decode64, rows,
                                 );
                                 assert_eq!(
                                     lm_head_route(

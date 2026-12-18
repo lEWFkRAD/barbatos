@@ -71,26 +71,27 @@ fn build_metal() {
         }
     }
 
-    let emit_byte_array = |cpp: &mut String, arr_name: &str, sym_ptr: &str, sym_len: &str, data: &str| {
-        cpp.push_str(&format!("static const unsigned char {arr_name}[] = {{\n"));
-        for (i, b) in data.as_bytes().iter().enumerate() {
-            if i % 24 == 0 {
-                cpp.push_str("  ");
+    let emit_byte_array =
+        |cpp: &mut String, arr_name: &str, sym_ptr: &str, sym_len: &str, data: &str| {
+            cpp.push_str(&format!("static const unsigned char {arr_name}[] = {{\n"));
+            for (i, b) in data.as_bytes().iter().enumerate() {
+                if i % 24 == 0 {
+                    cpp.push_str("  ");
+                }
+                cpp.push_str(&format!("{b},"));
+                if i % 24 == 23 {
+                    cpp.push('\n');
+                }
             }
-            cpp.push_str(&format!("{b},"));
-            if i % 24 == 23 {
-                cpp.push('\n');
-            }
-        }
-        cpp.push_str("  0\n};\n");
-        cpp.push_str(&format!(
-            "extern \"C\" const char* {sym_ptr} = reinterpret_cast<const char*>({arr_name});\n"
-        ));
-        cpp.push_str(&format!(
-            "extern \"C\" const size_t {sym_len} = {};\n",
-            data.len()
-        ));
-    };
+            cpp.push_str("  0\n};\n");
+            cpp.push_str(&format!(
+                "extern \"C\" const char* {sym_ptr} = reinterpret_cast<const char*>({arr_name});\n"
+            ));
+            cpp.push_str(&format!(
+                "extern \"C\" const size_t {sym_len} = {};\n",
+                data.len()
+            ));
+        };
 
     let shaders_cpp = out_dir.join("barbatos_metal_shaders.cpp");
     let mut cpp = String::with_capacity((strict_msl.len() + fast_msl.len()) * 5 + 512);
@@ -170,9 +171,7 @@ fn build_metal() {
             std::fs::metadata(&obj).and_then(|m| m.modified()).ok(),
             std::fs::metadata(mm).and_then(|m| m.modified()).ok(),
         ) {
-            (Some(o_mt), Some(s_mt)) => {
-                s_mt > o_mt || header_mtime.is_some_and(|h_mt| h_mt > o_mt)
-            }
+            (Some(o_mt), Some(s_mt)) => s_mt > o_mt || header_mtime.is_some_and(|h_mt| h_mt > o_mt),
             _ => true,
         };
         if needs_rebuild {
@@ -197,7 +196,11 @@ fn build_metal() {
                 ])
                 .status()
                 .expect("invoke clang++ for Metal .mm");
-            assert!(status.success(), "clang++ failed compiling {}", mm.display());
+            assert!(
+                status.success(),
+                "clang++ failed compiling {}",
+                mm.display()
+            );
         }
         objs.push(obj);
     }
@@ -323,7 +326,11 @@ fn is_strict_fp32_unit(stem: &str) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn unit_header_mtime(cu: &Path, include_dir: &Path, src_dir: &Path) -> Option<std::time::SystemTime> {
+fn unit_header_mtime(
+    cu: &Path,
+    include_dir: &Path,
+    src_dir: &Path,
+) -> Option<std::time::SystemTime> {
     let mut visited = std::collections::HashSet::<PathBuf>::new();
     let mut stack = vec![cu.to_path_buf()];
     let mut max_mt: Option<std::time::SystemTime> = None;
@@ -390,7 +397,8 @@ fn build_cuda_unix() {
     println!("cargo:rerun-if-changed={}", src_dir.display());
     println!("cargo:rerun-if-changed={}", include_dir.display());
 
-    let (_header_files, cu_files, _global_header_mtime) = collect_cuda_sources(&include_dir, &src_dir);
+    let (_header_files, cu_files, _global_header_mtime) =
+        collect_cuda_sources(&include_dir, &src_dir);
     let nvcc = env::var("NVCC").unwrap_or_else(|_| {
         if PathBuf::from("/usr/local/cuda/bin/nvcc").exists() {
             "/usr/local/cuda/bin/nvcc".to_string()
@@ -449,39 +457,37 @@ fn build_cuda_unix() {
                 let nvcc = &nvcc;
                 let arch_flags = &arch_flags;
                 let include_dir = &include_dir;
-                handles.push(scope.spawn(move || {
-                    loop {
-                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if i >= to_compile.len() {
-                            break;
-                        }
-                        let (cu, obj, stem) = &to_compile[i];
-                        let mut args = vec![
-                            "-c".to_string(),
-                            "-std=c++20".to_string(),
-                            "-O3".to_string(),
-                            "--compress-mode=size".to_string(),
-                            "--extra-device-vectorization".to_string(),
-                        ];
-                        if !is_strict_fp32_unit(stem.as_str()) {
-                            args.push("--use_fast_math".to_string());
-                        }
-                        args.extend(arch_flags.iter().cloned());
-                        args.extend([
-                            "-Xcompiler".to_string(),
-                            "-fPIC".to_string(),
-                            "-I".to_string(),
-                            include_dir.to_str().unwrap().to_string(),
-                            cu.to_str().unwrap().to_string(),
-                            "-o".to_string(),
-                            obj.to_str().unwrap().to_string(),
-                        ]);
-                        let status = Command::new(nvcc)
-                            .args(&args)
-                            .status()
-                            .expect("failed to invoke nvcc");
-                        assert!(status.success(), "nvcc failed compiling {}", cu.display());
+                handles.push(scope.spawn(move || loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= to_compile.len() {
+                        break;
                     }
+                    let (cu, obj, stem) = &to_compile[i];
+                    let mut args = vec![
+                        "-c".to_string(),
+                        "-std=c++20".to_string(),
+                        "-O3".to_string(),
+                        "--compress-mode=size".to_string(),
+                        "--extra-device-vectorization".to_string(),
+                    ];
+                    if !is_strict_fp32_unit(stem.as_str()) {
+                        args.push("--use_fast_math".to_string());
+                    }
+                    args.extend(arch_flags.iter().cloned());
+                    args.extend([
+                        "-Xcompiler".to_string(),
+                        "-fPIC".to_string(),
+                        "-I".to_string(),
+                        include_dir.to_str().unwrap().to_string(),
+                        cu.to_str().unwrap().to_string(),
+                        "-o".to_string(),
+                        obj.to_str().unwrap().to_string(),
+                    ]);
+                    let status = Command::new(nvcc)
+                        .args(&args)
+                        .status()
+                        .expect("failed to invoke nvcc");
+                    assert!(status.success(), "nvcc failed compiling {}", cu.display());
                 }));
             }
             for h in handles {
@@ -538,7 +544,10 @@ fn build_cuda_msvc() {
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-changed={}", src_dir.display());
     println!("cargo:rerun-if-changed={}", include_dir.display());
-    println!("cargo:rerun-if-changed={}", src_dir.join("moe_mxf4.cu").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        src_dir.join("moe_mxf4.cu").display()
+    );
 
     let cuda_path = env::var("CUDA_PATH").unwrap_or_default();
     let nvcc = env::var("NVCC").unwrap_or_else(|_| {

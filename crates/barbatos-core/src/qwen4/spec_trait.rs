@@ -301,11 +301,7 @@ pub trait Qwen4Drafter: Send {
             );
         }
         let mut out = Vec::with_capacity(slot_states.len());
-        for ((st, &anchor), &pos0) in slot_states
-            .iter_mut()
-            .zip(anchors.iter())
-            .zip(pos0s.iter())
-        {
+        for ((st, &anchor), &pos0) in slot_states.iter_mut().zip(anchors.iter()).zip(pos0s.iter()) {
             out.push(self.draft_single(st, anchor, pos0, n_drafts, backend)?);
         }
         Ok(out)
@@ -406,7 +402,9 @@ impl Qwen4Drafter for Qwen4Dflash2Runtime {
             anyhow::anyhow!("Qwen4Dflash2Runtime::draft_single requires CudaStream")
         })?;
         let df2_slot = slot_state.dflash2.as_mut().ok_or_else(|| {
-            anyhow::anyhow!("Qwen4Dflash2Runtime::draft_single called with uninitialized slot state")
+            anyhow::anyhow!(
+                "Qwen4Dflash2Runtime::draft_single called with uninitialized slot state"
+            )
         })?;
         self.draft_block(df2_slot, anchor_token, pos0, n_drafts, weights, stream)
     }
@@ -428,7 +426,9 @@ impl Qwen4Drafter for Qwen4Dflash2Runtime {
         let mut df2_slots: Vec<&mut Qwen4Dflash2SlotState> = Vec::with_capacity(slot_states.len());
         for s in slot_states.iter_mut() {
             let ds = s.dflash2.as_mut().ok_or_else(|| {
-                anyhow::anyhow!("Qwen4Dflash2Runtime::draft_batch called with uninitialized slot state")
+                anyhow::anyhow!(
+                    "Qwen4Dflash2Runtime::draft_batch called with uninitialized slot state"
+                )
             })?;
             df2_slots.push(ds);
         }
@@ -526,10 +526,7 @@ mod tests {
 
     #[test]
     fn spec_method_display_fromstr_and_serde_roundtrip() {
-        for (m, s) in [
-            (SpecMethod::None, "none"),
-            (SpecMethod::Dflash2, "dflash2"),
-        ] {
+        for (m, s) in [(SpecMethod::None, "none"), (SpecMethod::Dflash2, "dflash2")] {
             assert_eq!(m.to_string(), s);
             assert_eq!(SpecMethod::from_str(s).unwrap(), m);
             let json = serde_json::to_string(&m).unwrap();
@@ -594,9 +591,7 @@ mod tests {
         assert!(drafter.can_draft(&s0, 16));
 
         // Single-lane draft (capped to max_drafts=3)
-        let (ids, confs) = drafter
-            .draft_single(&mut s0, 100, 16, 7, &backend)
-            .unwrap();
+        let (ids, confs) = drafter.draft_single(&mut s0, 100, 16, 7, &backend).unwrap();
         assert_eq!(ids, vec![101, 102, 103]);
         assert_eq!(confs.len(), 3);
 

@@ -15,7 +15,7 @@ const V_DIM: usize = NUM_V_HEADS * HEAD_DIM; // 4096
 const STATE_ELEMS: usize = NUM_V_HEADS * HEAD_DIM * HEAD_DIM; // 524288
 const V_BLOCKS: usize = HEAD_DIM / 16; // 8 per-k-row 16-v-col dynamic scales
 const STATE_BYTES_F32: usize = STATE_ELEMS * 4; // 2 MiB
-// Scaled INT16 layout: 1 MiB int16 data + num_v_heads*128*8 FP32 scales (128 KiB).
+                                                // Scaled INT16 layout: 1 MiB int16 data + num_v_heads*128*8 FP32 scales (128 KiB).
 const STATE_SCALE_BYTES: usize = NUM_V_HEADS * HEAD_DIM * V_BLOCKS * 4;
 const STATE_BYTES_I16: usize = STATE_ELEMS * 2 + STATE_SCALE_BYTES; // 1,179,648 B (1.125 MiB)
 const LOG_ROW_ELEMS: usize = (NUM_K_HEADS + NUM_V_HEADS) * HEAD_DIM + 2 * NUM_V_HEADS; // 6208
@@ -27,7 +27,9 @@ fn f32_as_bytes(s: &[f32]) -> &[u8] {
 }
 
 fn bytes_as_f32(b: &[u8]) -> Vec<f32> {
-    b.as_chunks::<4>().0.iter()
+    b.as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
@@ -108,7 +110,9 @@ fn f32_to_f16_bytes(v: &[f32]) -> Vec<u8> {
 }
 
 fn f16_bytes_to_f32(b: &[u8]) -> Vec<f32> {
-    b.as_chunks::<2>().0.iter()
+    b.as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
         .collect()
 }
@@ -380,7 +384,11 @@ fn make_tiny_state(rng: &mut Rng) -> Vec<f32> {
     (0..STATE_ELEMS)
         .map(|_| {
             let mag = rng.uniform(1e-6, 1e-4);
-            if rng.next_u32() & 1 == 0 { mag } else { -mag }
+            if rng.next_u32() & 1 == 0 {
+                mag
+            } else {
+                -mag
+            }
         })
         .collect()
 }
@@ -418,9 +426,7 @@ fn make_ptr_table(bufs: &[DeviceBuf], stream: &CudaStream) -> DeviceBuf {
     for b in bufs {
         ptrs.push(b.as_ptr() as u64);
     }
-    let bytes = unsafe {
-        std::slice::from_raw_parts(ptrs.as_ptr() as *const u8, ptrs.len() * 8)
-    };
+    let bytes = unsafe { std::slice::from_raw_parts(ptrs.as_ptr() as *const u8, ptrs.len() * 8) };
     let mut out = DeviceBuf::alloc(ptrs.len() * 8).unwrap();
     out.copy_from_host_async(bytes, stream).unwrap();
     stream.sync().unwrap();
@@ -549,23 +555,39 @@ fn test_single_and_batch_parity(stream: &CudaStream) {
     let mut st16 = upload_bytes(stream, &encode_scaled_i16(&s0));
     let mut out32 = DeviceBuf::alloc(V_DIM * 4).unwrap();
     let mut out16 = DeviceBuf::alloc(V_DIM * 4).unwrap();
-    launch_single(stream, false, &qkv, &alpha, &beta, &ssm_a, &dt_bias, &mut st32, &mut out32, 1);
-    launch_single(stream, true, &qkv, &alpha, &beta, &ssm_a, &dt_bias, &mut st16, &mut out16, 1);
+    launch_single(
+        stream, false, &qkv, &alpha, &beta, &ssm_a, &dt_bias, &mut st32, &mut out32, 1,
+    );
+    launch_single(
+        stream, true, &qkv, &alpha, &beta, &ssm_a, &dt_bias, &mut st16, &mut out16, 1,
+    );
     stream.sync().unwrap();
     let o32 = download_f32(stream, &out32, V_DIM);
     let o16 = download_f32(stream, &out16, V_DIM);
     let r32 = download_f32(stream, &st32, STATE_ELEMS);
     let r16 = download_scaled_i16_as_f32(stream, &st16);
-    assert!(all_finite(&o16) && all_finite(&r16), "single-step fp16 non-finite");
+    assert!(
+        all_finite(&o16) && all_finite(&r16),
+        "single-step fp16 non-finite"
+    );
     let cos_o = cosine(&o32, &o16);
     let cos_s = cosine(&r32, &r16);
     let max_e = max_abs_diff(&r32, &r16);
     println!(
         "[gdn_i16 single] out_cos={cos_o:.9} state_cos={cos_s:.9} state_max_abs_err={max_e:.6e}"
     );
-    assert!(cos_o >= 0.99999999, "single-step output cosine {cos_o} < 0.99999999");
-    assert!(cos_s >= 0.99999999, "single-step state cosine {cos_s} < 0.99999999");
-    assert!(max_e < 2e-5, "single-step state max abs error {max_e} >= 2e-5");
+    assert!(
+        cos_o >= 0.99999999,
+        "single-step output cosine {cos_o} < 0.99999999"
+    );
+    assert!(
+        cos_s >= 0.99999999,
+        "single-step state cosine {cos_s} < 0.99999999"
+    );
+    assert!(
+        max_e < 2e-5,
+        "single-step state max abs error {max_e} >= 2e-5"
+    );
 
     // --- Batched B=24 ---
     const B: usize = 24;
@@ -582,8 +604,30 @@ fn test_single_and_batch_parity(stream: &CudaStream) {
     let ptrs16 = make_ptr_table(&st16_lanes, stream);
     let mut bout32 = DeviceBuf::alloc(B * V_DIM * 4).unwrap();
     let mut bout16 = DeviceBuf::alloc(B * V_DIM * 4).unwrap();
-    launch_batch(stream, false, &qkv, &alpha, &beta, &ssm_a, &dt_bias, &ptrs32, &mut bout32, B);
-    launch_batch(stream, true, &qkv, &alpha, &beta, &ssm_a, &dt_bias, &ptrs16, &mut bout16, B);
+    launch_batch(
+        stream,
+        false,
+        &qkv,
+        &alpha,
+        &beta,
+        &ssm_a,
+        &dt_bias,
+        &ptrs32,
+        &mut bout32,
+        B,
+    );
+    launch_batch(
+        stream,
+        true,
+        &qkv,
+        &alpha,
+        &beta,
+        &ssm_a,
+        &dt_bias,
+        &ptrs16,
+        &mut bout16,
+        B,
+    );
     stream.sync().unwrap();
     let bo32 = download_f32(stream, &bout32, B * V_DIM);
     let bo16 = download_f32(stream, &bout16, B * V_DIM);
@@ -603,9 +647,18 @@ fn test_single_and_batch_parity(stream: &CudaStream) {
     println!(
         "[gdn_i16 batch B=24] out_cos={cos_bo:.9} state_cos={cos_bs:.9} state_max_abs_err={max_bs:.6e}"
     );
-    assert!(cos_bo >= 0.99999999, "batched B=24 output cosine {cos_bo} < 0.99999999");
-    assert!(cos_bs >= 0.99999999, "batched B=24 state cosine {cos_bs} < 0.99999999");
-    assert!(max_bs < 2e-5, "batched B=24 state max abs error {max_bs} >= 2e-5");
+    assert!(
+        cos_bo >= 0.99999999,
+        "batched B=24 output cosine {cos_bo} < 0.99999999"
+    );
+    assert!(
+        cos_bs >= 0.99999999,
+        "batched B=24 state cosine {cos_bs} < 0.99999999"
+    );
+    assert!(
+        max_bs < 2e-5,
+        "batched B=24 state max abs error {max_bs} >= 2e-5"
+    );
     drop(init_lanes);
 }
 
@@ -660,15 +713,9 @@ fn test_batch_snap_commit_rollback(stream: &CudaStream) {
     .unwrap();
 
     let keep_lens_h: Vec<i32> = (0..B).map(|b| (b + 1) as i32).collect();
-    let keep_lens = upload_bytes(
-        stream,
-        unsafe {
-            std::slice::from_raw_parts(
-                keep_lens_h.as_ptr() as *const u8,
-                keep_lens_h.len() * 4,
-            )
-        },
-    );
+    let keep_lens = upload_bytes(stream, unsafe {
+        std::slice::from_raw_parts(keep_lens_h.as_ptr() as *const u8, keep_lens_h.len() * 4)
+    });
 
     check(unsafe {
         ffi::barbatos_qwen4_gdn_commit_batch_all_fp16state_f32(
@@ -715,7 +762,10 @@ fn test_batch_snap_commit_rollback(stream: &CudaStream) {
         .unwrap();
         stream.sync().unwrap();
         let ref_s = download_scaled_i16_as_f32(stream, &ref_state);
-        assert!(all_finite(&commit_state), "commit state non-finite lane {b}");
+        assert!(
+            all_finite(&commit_state),
+            "commit state non-finite lane {b}"
+        );
         assert!(all_finite(&ref_s), "serial ref state non-finite lane {b}");
         let c = cosine(&commit_state, &ref_s);
         let e = max_abs_diff(&commit_state, &ref_s);
@@ -725,7 +775,10 @@ fn test_batch_snap_commit_rollback(stream: &CudaStream) {
     println!(
         "[gdn_fp16 batch_snap/commit B=6 K=6] min_state_cos={min_cos:.9} worst_max_abs_err={worst_err:.6e}"
     );
-    assert!(min_cos > 0.9999, "rollback state cosine {min_cos} <= 0.9999");
+    assert!(
+        min_cos > 0.9999,
+        "rollback state cosine {min_cos} <= 0.9999"
+    );
     assert!(worst_err < 1e-2, "rollback worst max abs error {worst_err}");
     let _ = init_lanes;
 }
@@ -795,8 +848,14 @@ fn test_wy16_prefill_parity(stream: &CudaStream) {
     println!(
         "[gdn_i16 wy16 rows=256] out_cos={cos_o:.9} state_cos={cos_s:.9} out_max_abs_err={max_o:.6e} state_max_abs_err={max_s:.6e}"
     );
-    assert!(cos_o >= 0.99999995, "wy16 output cosine {cos_o} < 0.99999995");
-    assert!(cos_s >= 0.99999995, "wy16 state cosine {cos_s} < 0.99999995");
+    assert!(
+        cos_o >= 0.99999995,
+        "wy16 output cosine {cos_o} < 0.99999995"
+    );
+    assert!(
+        cos_s >= 0.99999995,
+        "wy16 state cosine {cos_s} < 0.99999995"
+    );
     assert!(max_s < 5e-4, "wy16 state max abs error {max_s} >= 5e-4");
 }
 
@@ -870,7 +929,10 @@ fn test_1024_step_drift(stream: &CudaStream) {
     );
     assert_eq!(nonfinite, 0, "1024-step drift produced NaN/Inf");
     assert!(cos > 0.9999999, "1024-step drift cosine {cos} <= 0.9999999");
-    assert!(max_err < 2.5e-4, "1024-step drift max abs error {max_err} >= 2.5e-4");
+    assert!(
+        max_err < 2.5e-4,
+        "1024-step drift max abs error {max_err} >= 2.5e-4"
+    );
 }
 
 fn test_wy32_prefill_parity(stream: &CudaStream) {
@@ -931,7 +993,10 @@ fn test_wy32_prefill_parity(stream: &CudaStream) {
     let o16 = download_f32(stream, &out16, ROWS * V_DIM);
     let r32 = download_f32(stream, &st32, STATE_ELEMS);
     let r16 = download_scaled_i16_as_f32(stream, &st16);
-    assert!(all_finite(&o16) && all_finite(&r16), "wy32 scaled fp16 non-finite");
+    assert!(
+        all_finite(&o16) && all_finite(&r16),
+        "wy32 scaled fp16 non-finite"
+    );
     let cos_o = cosine(&o32, &o16);
     let cos_s = cosine(&r32, &r16);
     let max_s = max_abs_diff(&r32, &r16);
@@ -1039,9 +1104,18 @@ fn test_tiny_and_mixed_1024_step_stress(stream: &CudaStream) {
     println!(
         "[gdn_scaled_i16 probe tiny] scaled_max_rel_err={scaled_rel:.6e} plain_fp16_max_rel_err={plain_rel:.6e}"
     );
-    assert!(scaled_rel < 2e-3, "scaled int16 tiny relative error {scaled_rel} >= 2e-3");
-    assert!(scaled_rel * 10.0 < plain_rel, "scaled int16 tiny relative error {scaled_rel} not << plain fp16 {plain_rel}");
-    assert!(plain_rel > 1e-3, "plain fp16 tiny relative error {plain_rel} <= 1e-3");
+    assert!(
+        scaled_rel < 2e-3,
+        "scaled int16 tiny relative error {scaled_rel} >= 2e-3"
+    );
+    assert!(
+        scaled_rel * 10.0 < plain_rel,
+        "scaled int16 tiny relative error {scaled_rel} not << plain fp16 {plain_rel}"
+    );
+    assert!(
+        plain_rel > 1e-3,
+        "plain fp16 tiny relative error {plain_rel} <= 1e-3"
+    );
 
     let (r32, r16) = run_steps_pair(
         stream, STEPS, &qkv_v, &ssm_a_v, &dt_v, &alpha_v, &beta_v, &tiny0,
@@ -1056,7 +1130,10 @@ fn test_tiny_and_mixed_1024_step_stress(stream: &CudaStream) {
         "[gdn_scaled_i16 tiny 1024] cos={cos:.9} max_abs_err={max_err:.6e} max_state32={max32:.6e} max_state16={max16:.6e} nonfinite={nonfinite}"
     );
     assert_eq!(nonfinite, 0, "tiny 1024-step scaled int16 produced NaN/Inf");
-    assert!(cos > 0.99999999, "tiny 1024-step scaled int16 cosine {cos} <= 0.99999999");
+    assert!(
+        cos > 0.99999999,
+        "tiny 1024-step scaled int16 cosine {cos} <= 0.99999999"
+    );
 
     // ---- Part B: mixed outlier ~1e+5 and tiny ~1e-5 blocks in every row ----
     // beta=-100 makes beta==0, isolating pure 1024-step decay across a 1e10
@@ -1088,9 +1165,18 @@ fn test_tiny_and_mixed_1024_step_stress(stream: &CudaStream) {
     println!(
         "[gdn_scaled_i16 mixed 1024] cos_all={cos_all:.9} cos_tiny={cos_tiny:.9} cos_large={cos_large:.9} max_tiny32={max_tiny32:.6e} max_large32={max_large32:.6e} nonfinite={nonfinite}"
     );
-    assert_eq!(nonfinite, 0, "mixed 1024-step scaled int16 produced NaN/Inf");
-    assert!(cos_all > 0.99999999, "mixed 1024-step global cosine {cos_all} <= 0.99999999");
-    assert!(cos_large > 0.99999999, "mixed 1024-step large-block cosine {cos_large} <= 0.99999999");
+    assert_eq!(
+        nonfinite, 0,
+        "mixed 1024-step scaled int16 produced NaN/Inf"
+    );
+    assert!(
+        cos_all > 0.99999999,
+        "mixed 1024-step global cosine {cos_all} <= 0.99999999"
+    );
+    assert!(
+        cos_large > 0.99999999,
+        "mixed 1024-step large-block cosine {cos_large} <= 0.99999999"
+    );
     assert!(
         max_tiny32 < 6.1e-5,
         "mixed tiny blocks did not decay into subnormal range: max_tiny32={max_tiny32}"
@@ -1185,7 +1271,12 @@ fn test_fused_norm_gate_q8_batch_parity(stream: &CudaStream) {
     let mut max_d_rel = 0.0f32;
     let mut dq32 = Vec::with_capacity((q8_bytes / Q8_BLOCK) * 32);
     let mut dq16 = Vec::with_capacity((q8_bytes / Q8_BLOCK) * 32);
-    for (b32, b16) in q8_32.as_chunks::<Q8_BLOCK>().0.iter().zip(q8_16.as_chunks::<Q8_BLOCK>().0.iter()) {
+    for (b32, b16) in q8_32
+        .as_chunks::<Q8_BLOCK>()
+        .0
+        .iter()
+        .zip(q8_16.as_chunks::<Q8_BLOCK>().0.iter())
+    {
         let d32 = f32::from_le_bytes(b32[32..36].try_into().unwrap());
         let d16 = f32::from_le_bytes(b16[32..36].try_into().unwrap());
         max_d_rel = max_d_rel.max((d32 - d16).abs() / d32.abs().max(1e-30));
@@ -1214,11 +1305,26 @@ fn test_fused_norm_gate_q8_batch_parity(stream: &CudaStream) {
     println!(
         "[gdn_i16 fused norm_gate_q8 batch B=24] q8_cos={cos_q:.9} max_q_diff={max_q_diff} max_d_rel={max_d_rel:.6e} state_cos={cos_s:.9} state_max_abs_err={max_s:.6e}"
     );
-    assert!(cos_q > 0.999999, "fused q8 batch B=24 dequantized output cosine {cos_q} <= 0.999999");
-    assert!(max_q_diff <= 1, "fused q8 batch B=24 max int8 diff {max_q_diff} > 1");
-    assert!(max_d_rel < 1e-3, "fused q8 batch B=24 max scale rel diff {max_d_rel} >= 1e-3");
-    assert!(cos_s >= 0.99999999, "fused q8 batch B=24 state cosine {cos_s} < 0.99999999");
-    assert!(max_s < 2e-5, "fused q8 batch B=24 state max abs error {max_s} >= 2e-5");
+    assert!(
+        cos_q > 0.999999,
+        "fused q8 batch B=24 dequantized output cosine {cos_q} <= 0.999999"
+    );
+    assert!(
+        max_q_diff <= 1,
+        "fused q8 batch B=24 max int8 diff {max_q_diff} > 1"
+    );
+    assert!(
+        max_d_rel < 1e-3,
+        "fused q8 batch B=24 max scale rel diff {max_d_rel} >= 1e-3"
+    );
+    assert!(
+        cos_s >= 0.99999999,
+        "fused q8 batch B=24 state cosine {cos_s} < 0.99999999"
+    );
+    assert!(
+        max_s < 2e-5,
+        "fused q8 batch B=24 state max abs error {max_s} >= 2e-5"
+    );
 }
 
 fn bench_one_b(stream: &CudaStream, b: usize, iters: usize) -> (f64, f64) {
@@ -1243,7 +1349,8 @@ fn bench_one_b(stream: &CudaStream, b: usize, iters: usize) -> (f64, f64) {
         let mut s32 = DeviceBuf::alloc(STATE_BYTES_F32).unwrap();
         s32.copy_from_host_async(state32_bytes, stream).unwrap();
         let mut s16 = DeviceBuf::alloc(STATE_BYTES_I16).unwrap();
-        s16.copy_from_host_async(&state16_owned[..], stream).unwrap();
+        s16.copy_from_host_async(&state16_owned[..], stream)
+            .unwrap();
         st32_lanes.push(s32);
         st16_lanes.push(s16);
     }
@@ -1256,8 +1363,12 @@ fn bench_one_b(stream: &CudaStream, b: usize, iters: usize) -> (f64, f64) {
     // Warmup (compiles/caches pointer tables and TLB entries).
     for _ in 0..2 {
         for _ in 0..LAYERS {
-            launch_batch(stream, false, &qkv, &alpha, &beta, &ssm_a, &dt_bias, &ptrs32, &mut out32, b);
-            launch_batch(stream, true, &qkv, &alpha, &beta, &ssm_a, &dt_bias, &ptrs16, &mut out16, b);
+            launch_batch(
+                stream, false, &qkv, &alpha, &beta, &ssm_a, &dt_bias, &ptrs32, &mut out32, b,
+            );
+            launch_batch(
+                stream, true, &qkv, &alpha, &beta, &ssm_a, &dt_bias, &ptrs16, &mut out16, b,
+            );
         }
     }
     stream.sync().unwrap();
@@ -1265,7 +1376,9 @@ fn bench_one_b(stream: &CudaStream, b: usize, iters: usize) -> (f64, f64) {
     let t0 = Instant::now();
     for _ in 0..iters {
         for _ in 0..LAYERS {
-            launch_batch(stream, false, &qkv, &alpha, &beta, &ssm_a, &dt_bias, &ptrs32, &mut out32, b);
+            launch_batch(
+                stream, false, &qkv, &alpha, &beta, &ssm_a, &dt_bias, &ptrs32, &mut out32, b,
+            );
         }
     }
     stream.sync().unwrap();
@@ -1274,7 +1387,9 @@ fn bench_one_b(stream: &CudaStream, b: usize, iters: usize) -> (f64, f64) {
     let t1 = Instant::now();
     for _ in 0..iters {
         for _ in 0..LAYERS {
-            launch_batch(stream, true, &qkv, &alpha, &beta, &ssm_a, &dt_bias, &ptrs16, &mut out16, b);
+            launch_batch(
+                stream, true, &qkv, &alpha, &beta, &ssm_a, &dt_bias, &ptrs16, &mut out16, b,
+            );
         }
     }
     stream.sync().unwrap();

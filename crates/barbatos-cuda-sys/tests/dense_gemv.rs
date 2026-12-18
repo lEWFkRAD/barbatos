@@ -218,7 +218,6 @@ fn cuda_q8_0_soa_tile64_mma_parity() {
     }
 }
 
-
 #[test]
 fn cuda_f32_and_ctrl_bf16_tile64_mma_parity() {
     if device_count().unwrap_or(0) == 0 {
@@ -495,9 +494,8 @@ fn cuda_f32_and_ctrl_bf16_tile64_mma_parity() {
     let mut lm_w_dev = DeviceBuf::alloc(LM_OUT * LM_IN * 2).unwrap();
     let mut lm_x_dev = DeviceBuf::alloc(LM_ROWS * LM_IN * 4).unwrap();
     let mut lm_out_dev = DeviceBuf::alloc(LM_ROWS * LM_OUT * 4).unwrap();
-    let lm_w_bytes = unsafe {
-        std::slice::from_raw_parts(lm_w_bf16.as_ptr() as *const u8, lm_w_bf16.len() * 2)
-    };
+    let lm_w_bytes =
+        unsafe { std::slice::from_raw_parts(lm_w_bf16.as_ptr() as *const u8, lm_w_bf16.len() * 2) };
     let lm_x_bytes =
         unsafe { std::slice::from_raw_parts(lm_x.as_ptr() as *const u8, lm_x.len() * 4) };
     lm_w_dev.copy_from_host_async(lm_w_bytes, &stream).unwrap();
@@ -538,7 +536,6 @@ fn cuda_f32_and_ctrl_bf16_tile64_mma_parity() {
         "lm_head BF16 MMA err={lm_err}, abs={lm_abs}"
     );
 }
-
 
 #[test]
 fn cuda_q8_0_soa_swiglu_mma_parity() {
@@ -659,7 +656,6 @@ fn cuda_q8_0_soa_swiglu_mma_parity() {
     }
 }
 
-
 #[test]
 fn cuda_q8_0_aos_and_bf16_tile64_mma_parity() {
     if device_count().unwrap_or(0) <= 0 {
@@ -709,9 +705,7 @@ fn cuda_q8_0_aos_and_bf16_tile64_mma_parity() {
             let mut d_out_mma = DeviceBuf::alloc(rows * out_dim * 4).unwrap();
             let mut mma_b = vec![0u8; rows * out_dim * 4];
             d_x.copy_from_host_async(
-                unsafe {
-                    std::slice::from_raw_parts(x_f32.as_ptr() as *const u8, x_f32.len() * 4)
-                },
+                unsafe { std::slice::from_raw_parts(x_f32.as_ptr() as *const u8, x_f32.len() * 4) },
                 &stream,
             )
             .unwrap();
@@ -719,10 +713,7 @@ fn cuda_q8_0_aos_and_bf16_tile64_mma_parity() {
             d_wbf
                 .copy_from_host_async(
                     unsafe {
-                        std::slice::from_raw_parts(
-                            w_bf16.as_ptr() as *const u8,
-                            w_bf16.len() * 2,
-                        )
+                        std::slice::from_raw_parts(w_bf16.as_ptr() as *const u8, w_bf16.len() * 2)
                     },
                     &stream,
                 )
@@ -748,9 +739,8 @@ fn cuda_q8_0_aos_and_bf16_tile64_mma_parity() {
                     let mut acc = 0.0f64;
                     for k in 0..in_dim {
                         // match bf16 activation truncation tolerance
-                        let xbf = f32::from_bits(
-                            (x_f32[r * in_dim + k].to_bits() + 0x7fff) & 0xffff0000,
-                        );
+                        let xbf =
+                            f32::from_bits((x_f32[r * in_dim + k].to_bits() + 0x7fff) & 0xffff0000);
                         acc += (w_f32[m * in_dim + k] as f64) * (xbf as f64);
                     }
                     max_bf_err = max_bf_err.max((y_bf[r * out_dim + m] - acc as f32).abs());
@@ -763,7 +753,6 @@ fn cuda_q8_0_aos_and_bf16_tile64_mma_parity() {
         }
     }
 }
-
 
 #[test]
 fn cuda_dense_gemv_rows4to8_bench_and_parity() {
@@ -797,34 +786,33 @@ fn cuda_dense_gemv_rows4to8_bench_and_parity() {
     let f32_to_bf16 = |v: f32| -> u16 {
         ((v.to_bits().wrapping_add(0x7fff + ((v.to_bits() >> 16) & 1))) >> 16) as u16
     };
-    let make_q8_soa =
-        |rows_w: usize, in_dim: usize, rng_fn: &mut dyn FnMut() -> f32| -> Vec<u8> {
-            let n_blocks = in_dim / 32;
-            let qs_bytes = rows_w * in_dim;
-            let ds_bytes = rows_w * n_blocks * 2;
-            let mut buf = vec![0u8; qs_bytes + ds_bytes];
-            for o in 0..rows_w {
-                for b in 0..n_blocks {
-                    let mut blk = [0.0f32; 32];
-                    let mut amax = 0.0f32;
-                    for slot in &mut blk {
-                        *slot = rng_fn();
-                        amax = amax.max(slot.abs());
-                    }
-                    let d = amax / 127.0;
-                    let inv = if d > 0.0 { 127.0 / amax } else { 0.0 };
-                    for k in 0..32 {
-                        let q = (blk[k] * inv).round().clamp(-127.0, 127.0) as i8;
-                        buf[o * in_dim + b * 32 + k] = q as u8;
-                    }
-                    let d16 = f32_to_f16(d).to_le_bytes();
-                    let off = qs_bytes + (o * n_blocks + b) * 2;
-                    buf[off] = d16[0];
-                    buf[off + 1] = d16[1];
+    let make_q8_soa = |rows_w: usize, in_dim: usize, rng_fn: &mut dyn FnMut() -> f32| -> Vec<u8> {
+        let n_blocks = in_dim / 32;
+        let qs_bytes = rows_w * in_dim;
+        let ds_bytes = rows_w * n_blocks * 2;
+        let mut buf = vec![0u8; qs_bytes + ds_bytes];
+        for o in 0..rows_w {
+            for b in 0..n_blocks {
+                let mut blk = [0.0f32; 32];
+                let mut amax = 0.0f32;
+                for slot in &mut blk {
+                    *slot = rng_fn();
+                    amax = amax.max(slot.abs());
                 }
+                let d = amax / 127.0;
+                let inv = if d > 0.0 { 127.0 / amax } else { 0.0 };
+                for k in 0..32 {
+                    let q = (blk[k] * inv).round().clamp(-127.0, 127.0) as i8;
+                    buf[o * in_dim + b * 32 + k] = q as u8;
+                }
+                let d16 = f32_to_f16(d).to_le_bytes();
+                let off = qs_bytes + (o * n_blocks + b) * 2;
+                buf[off] = d16[0];
+                buf[off + 1] = d16[1];
             }
-            buf
-        };
+        }
+        buf
+    };
 
     // 1. Hardware parity check for rows=4, 5, 7, 8 on q8_0_soa_gemm_preq & swiglu & bf16_gemm(out_dim=1,4)
     for &rows in &[4usize, 5, 7, 8] {
@@ -1279,7 +1267,6 @@ fn cuda_dense_gemv_rows4to8_bench_and_parity() {
     }
 }
 
-
 #[test]
 #[ignore = "heavy GPU microbenchmark (>1.8 GiB VRAM)"]
 fn cuda_dense_gemv_rows4to8_bench() {
@@ -1536,7 +1523,6 @@ fn cuda_dense_gemv_rows4to8_bench() {
     }
 }
 
-
 #[test]
 fn cuda_q8_0_soa_shexp_fused_multi_parity_and_bench() {
     if device_count().unwrap_or(0) == 0 {
@@ -1554,9 +1540,8 @@ fn cuda_q8_0_soa_shexp_fused_multi_parity_and_bench() {
             .wrapping_add(1442695040888963407);
         (*st >> 32) as u32
     };
-    let next_f = |st: &mut u64| -> f32 {
-        ((next_u32(st) >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.8
-    };
+    let next_f =
+        |st: &mut u64| -> f32 { ((next_u32(st) >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.8 };
     let make_soa = |out_d: usize, in_d: usize, st: &mut u64| -> DeviceBuf {
         let nb = in_d / 32;
         let mut h = vec![0u8; out_d * in_d + out_d * nb * 2];
@@ -1746,7 +1731,6 @@ fn cuda_q8_0_soa_shexp_fused_multi_parity_and_bench() {
     }
 }
 
-
 #[test]
 #[ignore = "heavy GPU microbenchmark (>1.8 GiB VRAM)"]
 fn cuda_q8_0_soa_shexp_fused_multi_bench() {
@@ -1883,4 +1867,3 @@ fn cuda_q8_0_soa_shexp_fused_multi_bench() {
     eprintln!("BENCH shexp r=8 (x72/step): 5-launch={us_5:.2}us ({:.2}ms) vs 2-launch fused={us_2:.2}us ({:.2}ms) -> {:.2}x",
         us_5 * 72.0 / 1000.0, us_2 * 72.0 / 1000.0, us_5 / us_2);
 }
-

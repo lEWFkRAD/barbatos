@@ -37,21 +37,21 @@ pub const DF2_TOP_CHUNK: usize = 4096;
 pub const DF2_RING_CAP: usize = 4096; // Power-of-2 > window(2048) + block(8) for 1-cycle bitmask indexing!
 
 pub struct Dflash2LayerWeights {
-    pub wq: DeviceBuf,       // SoA Q8_0 [4096, 2304]
-    pub wk: DeviceBuf,       // SoA Q8_0 [1024, 2304]
-    pub wv: DeviceBuf,       // SoA Q8_0 [1024, 2304]
-    pub wo: DeviceBuf,       // SoA Q8_0 [2304, 4096]
-    pub gate: DeviceBuf,     // SoA Q8_0 [n_ff, 2304]
-    pub up: DeviceBuf,       // SoA Q8_0 [n_ff, 2304]
-    pub down: DeviceBuf,     // SoA Q8_0 [2304, n_ff]
-    pub conv_a: DeviceBuf,   // SoA Q8_0 [576, 2304]
-    pub conv_f: DeviceBuf,   // SoA Q8_0 [576, 2304]
-    pub base_a: DeviceBuf,   // F32 [4 * 2304]
-    pub base_f: DeviceBuf,   // F32 [4 * 2304]
+    pub wq: DeviceBuf,        // SoA Q8_0 [4096, 2304]
+    pub wk: DeviceBuf,        // SoA Q8_0 [1024, 2304]
+    pub wv: DeviceBuf,        // SoA Q8_0 [1024, 2304]
+    pub wo: DeviceBuf,        // SoA Q8_0 [2304, 4096]
+    pub gate: DeviceBuf,      // SoA Q8_0 [n_ff, 2304]
+    pub up: DeviceBuf,        // SoA Q8_0 [n_ff, 2304]
+    pub down: DeviceBuf,      // SoA Q8_0 [2304, n_ff]
+    pub conv_a: DeviceBuf,    // SoA Q8_0 [576, 2304]
+    pub conv_f: DeviceBuf,    // SoA Q8_0 [576, 2304]
+    pub base_a: DeviceBuf,    // F32 [4 * 2304]
+    pub base_f: DeviceBuf,    // F32 [4 * 2304]
     pub attn_norm: DeviceBuf, // F32 [2304]
     pub post_norm: DeviceBuf, // F32 [2304]
-    pub q_norm: DeviceBuf,   // F32 [128]
-    pub k_norm: DeviceBuf,   // F32 [128]
+    pub q_norm: DeviceBuf,    // F32 [128]
+    pub k_norm: DeviceBuf,    // F32 [128]
 }
 
 pub struct Dflash2Weights {
@@ -87,7 +87,8 @@ fn upload_raw(
         .tensor_meta(name)
         .ok_or_else(|| anyhow!("missing dflash2 tensor '{name}'"))?;
     let bytes = spec.bytes as usize;
-    let mut dev = DeviceBuf::alloc(bytes).with_context(|| format!("alloc VRAM for {name} ({bytes} B)"))?;
+    let mut dev =
+        DeviceBuf::alloc(bytes).with_context(|| format!("alloc VRAM for {name} ({bytes} B)"))?;
     *total_vram += bytes as u64;
     if bytes <= staging.bytes() {
         pack.read_tensor_into(name, &mut staging.as_mut_slice()[..bytes])?;
@@ -137,7 +138,8 @@ fn upload_q8_soa(
         qs_dst[b * 32..(b + 1) * 32].copy_from_slice(&s[2..34]);
     }
 
-    let mut dev = DeviceBuf::alloc(bytes).with_context(|| format!("alloc VRAM for SoA {name} ({bytes} B)"))?;
+    let mut dev = DeviceBuf::alloc(bytes)
+        .with_context(|| format!("alloc VRAM for SoA {name} ({bytes} B)"))?;
     *total_vram += bytes as u64;
     let chunk = staging.bytes();
     let mut off = 0usize;
@@ -287,32 +289,158 @@ impl Dflash2Weights {
         let mut staging = PinnedBuf::alloc(64 * 1024 * 1024)?;
         let mut total_vram = 0u64;
 
-        let fc = upload_q8_soa(pack, "dflash2.fc.weight", &mut staging, stream, &mut total_vram)?;
-        let hidden_norm = upload_raw(pack, "dflash2.hidden_norm.weight", &mut staging, stream, &mut total_vram)?;
-        let norm = upload_raw(pack, "dflash2.norm.weight", &mut staging, stream, &mut total_vram)?;
-        let selector_hidden = upload_raw(pack, "dflash2.selector.hidden.weight", &mut staging, stream, &mut total_vram)?;
-        let selector_pred = upload_raw(pack, "dflash2.selector.pred", &mut staging, stream, &mut total_vram)?;
-        let selector_succ = upload_raw(pack, "dflash2.selector.succ", &mut staging, stream, &mut total_vram)?;
+        let fc = upload_q8_soa(
+            pack,
+            "dflash2.fc.weight",
+            &mut staging,
+            stream,
+            &mut total_vram,
+        )?;
+        let hidden_norm = upload_raw(
+            pack,
+            "dflash2.hidden_norm.weight",
+            &mut staging,
+            stream,
+            &mut total_vram,
+        )?;
+        let norm = upload_raw(
+            pack,
+            "dflash2.norm.weight",
+            &mut staging,
+            stream,
+            &mut total_vram,
+        )?;
+        let selector_hidden = upload_raw(
+            pack,
+            "dflash2.selector.hidden.weight",
+            &mut staging,
+            stream,
+            &mut total_vram,
+        )?;
+        let selector_pred = upload_raw(
+            pack,
+            "dflash2.selector.pred",
+            &mut staging,
+            stream,
+            &mut total_vram,
+        )?;
+        let selector_succ = upload_raw(
+            pack,
+            "dflash2.selector.succ",
+            &mut staging,
+            stream,
+            &mut total_vram,
+        )?;
 
         let mut layers = Vec::with_capacity(geo.block_count);
         for l in 0..geo.block_count {
             let b = format!("dflash2.blk.{l}");
             layers.push(Dflash2LayerWeights {
-                wq: upload_q8_soa(pack, &format!("{b}.attn_q.weight"), &mut staging, stream, &mut total_vram)?,
-                wk: upload_q8_soa(pack, &format!("{b}.attn_k.weight"), &mut staging, stream, &mut total_vram)?,
-                wv: upload_q8_soa(pack, &format!("{b}.attn_v.weight"), &mut staging, stream, &mut total_vram)?,
-                wo: upload_q8_soa(pack, &format!("{b}.attn_output.weight"), &mut staging, stream, &mut total_vram)?,
-                gate: upload_q8_soa(pack, &format!("{b}.ffn_gate.weight"), &mut staging, stream, &mut total_vram)?,
-                up: upload_q8_soa(pack, &format!("{b}.ffn_up.weight"), &mut staging, stream, &mut total_vram)?,
-                down: upload_q8_soa(pack, &format!("{b}.ffn_down.weight"), &mut staging, stream, &mut total_vram)?,
-                conv_a: upload_q8_soa(pack, &format!("{b}.attn_conv.weight"), &mut staging, stream, &mut total_vram)?,
-                conv_f: upload_q8_soa(pack, &format!("{b}.ffn_conv.weight"), &mut staging, stream, &mut total_vram)?,
-                base_a: upload_raw(pack, &format!("{b}.attn_conv.base"), &mut staging, stream, &mut total_vram)?,
-                base_f: upload_raw(pack, &format!("{b}.ffn_conv.base"), &mut staging, stream, &mut total_vram)?,
-                attn_norm: upload_raw(pack, &format!("{b}.attn_norm.weight"), &mut staging, stream, &mut total_vram)?,
-                post_norm: upload_raw(pack, &format!("{b}.post_attention_norm.weight"), &mut staging, stream, &mut total_vram)?,
-                q_norm: upload_raw(pack, &format!("{b}.attn_q_norm.weight"), &mut staging, stream, &mut total_vram)?,
-                k_norm: upload_raw(pack, &format!("{b}.attn_k_norm.weight"), &mut staging, stream, &mut total_vram)?,
+                wq: upload_q8_soa(
+                    pack,
+                    &format!("{b}.attn_q.weight"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?,
+                wk: upload_q8_soa(
+                    pack,
+                    &format!("{b}.attn_k.weight"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?,
+                wv: upload_q8_soa(
+                    pack,
+                    &format!("{b}.attn_v.weight"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?,
+                wo: upload_q8_soa(
+                    pack,
+                    &format!("{b}.attn_output.weight"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?,
+                gate: upload_q8_soa(
+                    pack,
+                    &format!("{b}.ffn_gate.weight"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?,
+                up: upload_q8_soa(
+                    pack,
+                    &format!("{b}.ffn_up.weight"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?,
+                down: upload_q8_soa(
+                    pack,
+                    &format!("{b}.ffn_down.weight"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?,
+                conv_a: upload_q8_soa(
+                    pack,
+                    &format!("{b}.attn_conv.weight"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?,
+                conv_f: upload_q8_soa(
+                    pack,
+                    &format!("{b}.ffn_conv.weight"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?,
+                base_a: upload_raw(
+                    pack,
+                    &format!("{b}.attn_conv.base"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?,
+                base_f: upload_raw(
+                    pack,
+                    &format!("{b}.ffn_conv.base"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?,
+                attn_norm: upload_raw(
+                    pack,
+                    &format!("{b}.attn_norm.weight"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?,
+                post_norm: upload_raw(
+                    pack,
+                    &format!("{b}.post_attention_norm.weight"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?,
+                q_norm: upload_raw(
+                    pack,
+                    &format!("{b}.attn_q_norm.weight"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?,
+                k_norm: upload_raw(
+                    pack,
+                    &format!("{b}.attn_k_norm.weight"),
+                    &mut staging,
+                    stream,
+                    &mut total_vram,
+                )?,
             });
         }
 
@@ -338,9 +466,8 @@ impl Dflash2Weights {
                     let n_short = ids.len();
                     let ids_bytes = n_short * 4;
                     let mut ids_dev = DeviceBuf::alloc(ids_bytes)?;
-                    let raw_ids = unsafe {
-                        std::slice::from_raw_parts(ids.as_ptr() as *const u8, ids_bytes)
-                    };
+                    let raw_ids =
+                        unsafe { std::slice::from_raw_parts(ids.as_ptr() as *const u8, ids_bytes) };
                     ids_dev.copy_from_host_async(raw_ids, stream)?;
 
                     let head_bytes = n_short * (DF2_WIDTH / 32) * 34;
@@ -477,28 +604,28 @@ pub struct Dflash2Runtime {
     c_raw: DeviceBuf,  // [MAX_EXEC_ROWS, 2304] F32
 
     // Batched Block-8 draft scratch (supports up to DF2_MAX_BATCH = 4 concurrent slots in ONE graph!)
-    x: DeviceBuf,       // [DF2_MAX_BATCH * 8, 2304] F32
-    xn: DeviceBuf,      // [DF2_MAX_BATCH * 8, 2304] F32
-    z: DeviceBuf,       // [DF2_MAX_BATCH * 8, 2304] F32
-    dyn_buf: DeviceBuf, // [DF2_MAX_BATCH * 8, 576] F32
-    q: DeviceBuf,       // [DF2_MAX_BATCH * 8, 4096] F32
-    q_rot: DeviceBuf,   // [DF2_MAX_BATCH * 8, 4096] F32
-    kb: DeviceBuf,      // [MAX_EXEC_ROWS, 1024] F32
-    vb: DeviceBuf,      // [MAX_EXEC_ROWS, 1024] F32
-    mlp_h: DeviceBuf,   // [DF2_MAX_BATCH * 8, n_ff] F32
-    act_q8: DeviceBuf,  // [MAX_EXEC_ROWS, max_q8_blocks] SmemQ8_1
-    hd: DeviceBuf,      // [DF2_MAX_BATCH * 7, 2304] F32
-    g: DeviceBuf,       // [DF2_MAX_BATCH * 7, 256] F32
-    logits: DeviceBuf,  // [DF2_MAX_BATCH * 7, head_cols] F32
-    top_scr: DeviceBuf, // [DF2_MAX_BATCH * 7, chunks, 17] float2
-    cand: DeviceBuf,    // [DF2_MAX_BATCH * 7, 32] i32
+    x: DeviceBuf,        // [DF2_MAX_BATCH * 8, 2304] F32
+    xn: DeviceBuf,       // [DF2_MAX_BATCH * 8, 2304] F32
+    z: DeviceBuf,        // [DF2_MAX_BATCH * 8, 2304] F32
+    dyn_buf: DeviceBuf,  // [DF2_MAX_BATCH * 8, 576] F32
+    q: DeviceBuf,        // [DF2_MAX_BATCH * 8, 4096] F32
+    q_rot: DeviceBuf,    // [DF2_MAX_BATCH * 8, 4096] F32
+    kb: DeviceBuf,       // [MAX_EXEC_ROWS, 1024] F32
+    vb: DeviceBuf,       // [MAX_EXEC_ROWS, 1024] F32
+    mlp_h: DeviceBuf,    // [DF2_MAX_BATCH * 8, n_ff] F32
+    act_q8: DeviceBuf,   // [MAX_EXEC_ROWS, max_q8_blocks] SmemQ8_1
+    hd: DeviceBuf,       // [DF2_MAX_BATCH * 7, 2304] F32
+    g: DeviceBuf,        // [DF2_MAX_BATCH * 7, 256] F32
+    logits: DeviceBuf,   // [DF2_MAX_BATCH * 7, head_cols] F32
+    top_scr: DeviceBuf,  // [DF2_MAX_BATCH * 7, chunks, 17] float2
+    cand: DeviceBuf,     // [DF2_MAX_BATCH * 7, 32] i32
     tail_lse: DeviceBuf, // [DF2_MAX_BATCH * 7, 2] f32
 
     // Device/pinned control & output I/O
-    meta_dev: DeviceBuf,      // [DF2_MAX_BATCH * 3] i32: {anchor_id, pos0, lo} per slot
+    meta_dev: DeviceBuf, // [DF2_MAX_BATCH * 3] i32: {anchor_id, pos0, lo} per slot
     ring_ptrs_dev: DeviceBuf, // [n_layers * 2 * DF2_MAX_BATCH] u64: per-layer K/V ring addresses
-    ids_dev: DeviceBuf,       // [DF2_MAX_BATCH * 7] i32
-    conf_dev: DeviceBuf,      // [DF2_MAX_BATCH * 7] f32
+    ids_dev: DeviceBuf,  // [DF2_MAX_BATCH * 7] i32
+    conf_dev: DeviceBuf, // [DF2_MAX_BATCH * 7] f32
     pinned_io: PinnedBuf,
 
     // Slot-agnostic full-block CUDA Graphs keyed ONLY by (batch, n_drafts) — zero recaptures across slot rotations!
@@ -611,11 +738,7 @@ impl Dflash2Runtime {
         if src_idx == dst_idx {
             return Ok(());
         }
-        let has_src = self
-            .slots
-            .get(src_idx)
-            .and_then(|s| s.as_ref())
-            .is_some();
+        let has_src = self.slots.get(src_idx).and_then(|s| s.as_ref()).is_some();
         if !has_src {
             self.reset_slot(dst_idx);
             return Ok(());
@@ -663,7 +786,8 @@ impl Dflash2Runtime {
             return Ok(());
         }
         ensure!(
-            row0.checked_add(rows).is_some_and(|end| end <= MAX_EXEC_ROWS),
+            row0.checked_add(rows)
+                .is_some_and(|end| end <= MAX_EXEC_ROWS),
             "DFlash2 commit_taps row range {row0}..{} exceeds MAX_EXEC_ROWS ({MAX_EXEC_ROWS})",
             row0.saturating_add(rows)
         );
@@ -1150,8 +1274,11 @@ impl Dflash2Runtime {
         }
         self.meta_dev
             .copy_range_h2d_async(0, &self.pinned_io.as_slice()[..12], stream)?;
-        self.ring_ptrs_dev
-            .copy_range_h2d_async(0, &self.pinned_io.as_slice()[1024..1024 + rp_bytes], stream)?;
+        self.ring_ptrs_dev.copy_range_h2d_async(
+            0,
+            &self.pinned_io.as_slice()[1024..1024 + rp_bytes],
+            stream,
+        )?;
 
         let key = (1usize, n);
         if let Some(graph) = self.draft_graphs.get(&key) {
@@ -1168,10 +1295,16 @@ impl Dflash2Runtime {
         }
 
         let ids_bytes = n * 4;
-        self.ids_dev
-            .copy_range_d2h_async(0, &mut self.pinned_io.as_mut_slice()[64..64 + ids_bytes], stream)?;
-        self.conf_dev
-            .copy_range_d2h_async(0, &mut self.pinned_io.as_mut_slice()[128..128 + ids_bytes], stream)?;
+        self.ids_dev.copy_range_d2h_async(
+            0,
+            &mut self.pinned_io.as_mut_slice()[64..64 + ids_bytes],
+            stream,
+        )?;
+        self.conf_dev.copy_range_d2h_async(
+            0,
+            &mut self.pinned_io.as_mut_slice()[128..128 + ids_bytes],
+            stream,
+        )?;
         stream.sync()?;
 
         let p = self.pinned_io.as_slice();
@@ -1185,14 +1318,19 @@ impl Dflash2Runtime {
             }
             let c = f32::from_le_bytes(p[128 + i * 4..128 + (i + 1) * 4].try_into().unwrap());
             out.push(id as u32);
-            confs.push(if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
+            confs.push(if c.is_finite() {
+                c.clamp(0.0, 1.0)
+            } else {
+                0.0
+            });
         }
 
         // Confidence-gated adaptive verify window for sparse 128-expert MoE:
         // Maximize E[accepted_tokens(d)] / T_step(1 + d) across CUDA-Graph-cached buckets d in {1, 3, 5, 7}
         // (verify window K in {2, 4, 6, 8}) so uncertain tokens skip expensive 51-expert HBM sweeps!
         static FIXED_DRAFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let fixed_draft = *FIXED_DRAFT.get_or_init(|| std::env::var_os("BARBATOS_DF2_FIXED").is_some());
+        let fixed_draft =
+            *FIXED_DRAFT.get_or_init(|| std::env::var_os("BARBATOS_DF2_FIXED").is_some());
         if !fixed_draft && out.len() >= 3 {
             // Calibrated post-PDL total step latency (draft 0.95ms + sparse-MoE verify(1+d)) for K = 2, 4, 6, 8,
             // plus context-dependent full-attention cost so long contexts (6K+) don't truncate prematurely:
@@ -1361,7 +1499,9 @@ impl Dflash2Runtime {
                 let mut out = Vec::with_capacity(orig_n);
                 for j in 0..orig_n {
                     let id = i32::from_le_bytes(
-                        p[row_off + j * 4..row_off + (j + 1) * 4].try_into().unwrap(),
+                        p[row_off + j * 4..row_off + (j + 1) * 4]
+                            .try_into()
+                            .unwrap(),
                     );
                     if id < 0 || id >= n_vocab {
                         break;

@@ -434,9 +434,12 @@ impl Qwen4VisionTower {
         // -- Permute into spatial-merge order.
         let perm = merge_permutation(grid_w, grid_h, m);
         let (pos_x, pos_y) = permuted_grid_coords(grid_w, grid_h, m);
-        scr.perm_dev.copy_from_host_async(i32_bytes(&perm), stream)?;
-        scr.posx_dev.copy_from_host_async(i32_bytes(&pos_x), stream)?;
-        scr.posy_dev.copy_from_host_async(i32_bytes(&pos_y), stream)?;
+        scr.perm_dev
+            .copy_from_host_async(i32_bytes(&perm), stream)?;
+        scr.posx_dev
+            .copy_from_host_async(i32_bytes(&pos_x), stream)?;
+        scr.posy_dev
+            .copy_from_host_async(i32_bytes(&pos_y), stream)?;
         check(unsafe {
             ffi::barbatos_vit_permute_rows_f32(
                 scr.x.as_ptr() as *const f32,
@@ -996,7 +999,9 @@ mod tests {
         ];
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut next_f32 = || -> f32 {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u = ((seed >> 33) as u32) as f32 / (u32::MAX as f32 * 0.5);
             (u - 1.0) * 1.5
         };
@@ -1044,9 +1049,8 @@ mod tests {
 
             // GPU FlashAttention-2 BF16 kernel.
             let mut qkv_dev = DeviceBuf::alloc(qkv.len() * 4).unwrap();
-            let qkv_bytes = unsafe {
-                std::slice::from_raw_parts(qkv.as_ptr() as *const u8, qkv.len() * 4)
-            };
+            let qkv_bytes =
+                unsafe { std::slice::from_raw_parts(qkv.as_ptr() as *const u8, qkv.len() * 4) };
             qkv_dev.copy_from_host_async(qkv_bytes, &stream).unwrap();
             let mut out_dev = DeviceBuf::alloc(rows * hidden * 4).unwrap();
             check(unsafe {
@@ -1073,7 +1077,10 @@ mod tests {
             let mut nr = 0.0f64;
             let mut ng = 0.0f64;
             for (&a, &b) in ref_out.iter().zip(gpu_out.iter()) {
-                assert!(b.is_finite(), "non-finite output for case ({rows},{n_heads},{head_dim})");
+                assert!(
+                    b.is_finite(),
+                    "non-finite output for case ({rows},{n_heads},{head_dim})"
+                );
                 max_abs = max_abs.max((a - b).abs());
                 dot += (a as f64) * (b as f64);
                 nr += (a as f64) * (a as f64);
@@ -1081,8 +1088,14 @@ mod tests {
             }
             let cos = dot / (nr.sqrt() * ng.sqrt() + 1e-30);
             eprintln!("SDPA case ({rows}x{n_heads}x{head_dim}): cos={cos:.6} max_abs={max_abs:.6}");
-            assert!(cos > 0.9999, "cosine too low ({cos}) for ({rows},{n_heads},{head_dim})");
-            assert!(max_abs < 0.02, "max_abs too high ({max_abs}) for ({rows},{n_heads},{head_dim})");
+            assert!(
+                cos > 0.9999,
+                "cosine too low ({cos}) for ({rows},{n_heads},{head_dim})"
+            );
+            assert!(
+                max_abs < 0.02,
+                "max_abs too high ({max_abs}) for ({rows},{n_heads},{head_dim})"
+            );
         }
     }
 
@@ -1103,19 +1116,28 @@ mod tests {
         };
         let w_bf16: Vec<u16> = (0..out_dim * in_dim).map(|_| next_bf16()).collect();
         let x_bf16: Vec<u16> = (0..rows * in_dim).map(|_| next_bf16()).collect();
-        let x_f32: Vec<f32> = x_bf16.iter().map(|&u| f32::from_bits((u as u32) << 16)).collect();
+        let x_f32: Vec<f32> = x_bf16
+            .iter()
+            .map(|&u| f32::from_bits((u as u32) << 16))
+            .collect();
 
         let mut w_dev = DeviceBuf::alloc(w_bf16.len() * 2).unwrap();
         let mut x_dev = DeviceBuf::alloc(x_f32.len() * 4).unwrap();
         let mut o_dev = DeviceBuf::alloc(rows * out_dim * 4).unwrap();
-        w_dev.copy_from_host_async(
-            unsafe { std::slice::from_raw_parts(w_bf16.as_ptr() as *const u8, w_bf16.len() * 2) },
-            &stream,
-        ).unwrap();
-        x_dev.copy_from_host_async(
-            unsafe { std::slice::from_raw_parts(x_f32.as_ptr() as *const u8, x_f32.len() * 4) },
-            &stream,
-        ).unwrap();
+        w_dev
+            .copy_from_host_async(
+                unsafe {
+                    std::slice::from_raw_parts(w_bf16.as_ptr() as *const u8, w_bf16.len() * 2)
+                },
+                &stream,
+            )
+            .unwrap();
+        x_dev
+            .copy_from_host_async(
+                unsafe { std::slice::from_raw_parts(x_f32.as_ptr() as *const u8, x_f32.len() * 4) },
+                &stream,
+            )
+            .unwrap();
         check(unsafe {
             ffi::barbatos_bf16_gemm_f32(
                 w_dev.as_ptr() as *const u16,
@@ -1129,10 +1151,14 @@ mod tests {
         })
         .unwrap();
         let mut gpu = vec![0.0f32; rows * out_dim];
-        o_dev.copy_to_host_async(
-            unsafe { std::slice::from_raw_parts_mut(gpu.as_mut_ptr() as *mut u8, gpu.len() * 4) },
-            &stream,
-        ).unwrap();
+        o_dev
+            .copy_to_host_async(
+                unsafe {
+                    std::slice::from_raw_parts_mut(gpu.as_mut_ptr() as *mut u8, gpu.len() * 4)
+                },
+                &stream,
+            )
+            .unwrap();
         stream.sync().unwrap();
 
         let mut max_abs = 0.0f32;

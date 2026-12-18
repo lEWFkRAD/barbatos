@@ -116,7 +116,11 @@ fn calc_parity(reference: &[f32], got: &[f32]) -> Parity {
     } else {
         0.0
     };
-    let max_rel = if max_ref > 0.0 { max_abs / max_ref } else { 0.0 };
+    let max_rel = if max_ref > 0.0 {
+        max_abs / max_ref
+    } else {
+        0.0
+    };
     Parity {
         cos,
         max_abs,
@@ -466,7 +470,9 @@ fn part_a_moe_sweep_parity_graph_and_bench() {
         assert_ne!(rc_small, 0, "insufficient scratch_bytes must fail");
     }
 
-    eprintln!("\n=== PART A: MoE NVFP4 SWEEP (2048x512, k=8, 256 experts / {N_DISTINCT} unique) ===");
+    eprintln!(
+        "\n=== PART A: MoE NVFP4 SWEEP (2048x512, k=8, 256 experts / {N_DISTINCT} unique) ==="
+    );
     eprintln!(
         "{:>4} | {:>9} | {:>9} | {:>7} | {:>10} | {:>9} | {:>9} | {:>9}",
         "rows", "overlay_us", "mxf4_us", "speedup", "mxf4_cos", "max_abs", "max_rel", "graph_err"
@@ -503,10 +509,12 @@ fn part_a_moe_sweep_parity_graph_and_bench() {
         let mut d_out_mxf = DeviceBuf::alloc(rows * N_EMBD * 4).unwrap();
         let mut d_out_graph = DeviceBuf::alloc(rows * N_EMBD * 4).unwrap();
 
-        d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream).unwrap();
+        d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream)
+            .unwrap();
         let ids_b: Vec<u8> = ids_h.iter().flat_map(|v| v.to_le_bytes()).collect();
         d_ids.copy_from_host_async(&ids_b, &stream).unwrap();
-        d_ws.copy_from_host_async(f32_as_bytes(&ws_h), &stream).unwrap();
+        d_ws.copy_from_host_async(f32_as_bytes(&ws_h), &stream)
+            .unwrap();
 
         // FP32 reference (scratch_q8_1 = null)
         check(unsafe {
@@ -602,7 +610,8 @@ fn part_a_moe_sweep_parity_graph_and_bench() {
                 ids2_h[r * K + j] = e as i32;
             }
         }
-        d_x.copy_from_host_async(f32_as_bytes(&x2_h), &stream).unwrap();
+        d_x.copy_from_host_async(f32_as_bytes(&x2_h), &stream)
+            .unwrap();
         let ids2_b: Vec<u8> = ids2_h.iter().flat_map(|v| v.to_le_bytes()).collect();
         d_ids.copy_from_host_async(&ids2_b, &stream).unwrap();
         graph.launch(&stream).unwrap();
@@ -830,14 +839,14 @@ fn part_b_nvfp4_dense_edge_cases_and_exact_parity() {
         let mut d_out_f32 = DeviceBuf::alloc(rows * out_dim * 4).unwrap();
         let mut d_out_q8 = DeviceBuf::alloc(rows * out_dim * 4).unwrap();
         let mut d_out_gr = DeviceBuf::alloc(rows * out_dim * 4).unwrap();
-        let sb = unsafe {
-            ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(rows as i32, in_dim as i32)
-        }
-        .max(256);
+        let sb =
+            unsafe { ffi::barbatos_qwen4_nvfp4_dense_scratch_bytes(rows as i32, in_dim as i32) }
+                .max(256);
         let mut d_sc = DeviceBuf::alloc(sb).unwrap();
 
         d_w.copy_from_host_async(&nv_host, &stream).unwrap();
-        d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream).unwrap();
+        d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream)
+            .unwrap();
         check(unsafe {
             ffi::barbatos_quantize_q8_1_f32(
                 d_x.as_ptr() as *const f32,
@@ -918,7 +927,8 @@ fn part_b_nvfp4_dense_edge_cases_and_exact_parity() {
         let graph = guard.finish().unwrap();
 
         let x2_h: Vec<f32> = (0..rows * in_dim).map(|_| lcg_f32(&mut rng, 1.0)).collect();
-        d_x.copy_from_host_async(f32_as_bytes(&x2_h), &stream).unwrap();
+        d_x.copy_from_host_async(f32_as_bytes(&x2_h), &stream)
+            .unwrap();
         check(unsafe {
             ffi::barbatos_quantize_q8_1_f32(
                 d_x.as_ptr() as *const f32,
@@ -1004,12 +1014,21 @@ fn part_b_nvfp4_dense_sweep_parity_and_bench() {
         eprintln!("\n=== PART B: NVFP4 DENSE SWEEP {label} ({out_dim}x{in_dim}) ===");
         eprintln!(
             "{:>4} | {:>9} | {:>9} | {:>9} | {:>7} | {:>7} | {:>10} | {:>10} | {:>8}",
-            "rows", "q8_preq", "nv_f32", "nv_q8_1", "f32_sp", "q81_sp", "cos_vs_q8", "q81_cos", "max_abs"
+            "rows",
+            "q8_preq",
+            "nv_f32",
+            "nv_q8_1",
+            "f32_sp",
+            "q81_sp",
+            "cos_vs_q8",
+            "q81_cos",
+            "max_abs"
         );
 
         for &rows in &[1usize, 2, 4, 8, 12, 16, 24, 32, 48, 64] {
             let x_h: Vec<f32> = (0..rows * in_dim).map(|_| lcg_f32(&mut rng, 1.0)).collect();
-            d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream).unwrap();
+            d_x.copy_from_host_async(f32_as_bytes(&x_h), &stream)
+                .unwrap();
 
             check(unsafe {
                 ffi::barbatos_quantize_q8_1_f32(
@@ -1074,7 +1093,11 @@ fn part_b_nvfp4_dense_sweep_parity_and_bench() {
             assert_eq!(p.nonfinite, 0);
             assert_eq!(pq.nonfinite, 0);
             assert!(p.cos >= 0.990, "{label} rows={rows} cos too low: {}", p.cos);
-            assert!(pq.cos >= 0.990, "{label} rows={rows} q81 cos too low: {}", pq.cos);
+            assert!(
+                pq.cos >= 0.990,
+                "{label} rows={rows} q81 cos too low: {}",
+                pq.cos
+            );
 
             let q8_us = bench_graph_us(&stream, 20, 10, |st| {
                 check(unsafe {

@@ -57,11 +57,7 @@ pub(crate) fn prefix_pool_min_free_bytes() -> u64 {
 
 /// Fast deterministic 64-bit hash over `(tokens, loop_fp, kv_quant)` used for duplicate screening.
 /// Never trusted alone: all deduplication and lookup hits verify exact token-slice equality.
-pub fn prefix_tokens_hash(
-    tokens: &[u32],
-    loop_fp: Qwen4LoopFingerprint,
-    kv_quant: KvQuant,
-) -> u64 {
+pub fn prefix_tokens_hash(tokens: &[u32], loop_fp: Qwen4LoopFingerprint, kv_quant: KvQuant) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |acc: &mut u64, v: u64| {
         *acc ^= v;
@@ -252,11 +248,7 @@ impl PrefixCheckpoint<GpuPrefixPayload> {
             0
         };
         let idx_blk_copy_bytes = (pos / 4).saturating_mul(slot.idx_blk_row_bytes);
-        let idx_raw_bytes = slot
-            .qsa_idx_k_raw
-            .first()
-            .map(|b| b.bytes())
-            .unwrap_or(0);
+        let idx_raw_bytes = slot.qsa_idx_k_raw.first().map(|b| b.bytes()).unwrap_or(0);
 
         let tail_len_for = |total: usize| -> usize {
             if vmm_chunk_bytes > 0 {
@@ -369,7 +361,9 @@ impl PrefixCheckpoint<GpuPrefixPayload> {
             if len == 0 {
                 return Ok(());
             }
-            let slab_buf = slab.as_mut().expect("tail_slab allocated for non-zero tail");
+            let slab_buf = slab
+                .as_mut()
+                .expect("tail_slab allocated for non-zero tail");
             check(unsafe {
                 ffi::barbatos_cuda_memcpy_d2d_async(
                     (slab_buf.as_mut_ptr() as *mut u8).add(slab_off) as *mut c_void,
@@ -396,7 +390,9 @@ impl PrefixCheckpoint<GpuPrefixPayload> {
         let mut shared_vmm_chunks_total = 0usize;
 
         for i in 0..n_full {
-            let Some((k_chunks, k_shared_bytes)) = slot.qsa_k[i].export_vmm_chunks_ro(kv_copy_bytes)? else {
+            let Some((k_chunks, k_shared_bytes)) =
+                slot.qsa_k[i].export_vmm_chunks_ro(kv_copy_bytes)?
+            else {
                 return Ok(None);
             };
             let k_tail = kv_copy_bytes.saturating_sub(k_shared_bytes);
@@ -419,7 +415,9 @@ impl PrefixCheckpoint<GpuPrefixPayload> {
                 tail_bytes: k_tail,
             });
 
-            let Some((v_chunks, v_shared_bytes)) = slot.qsa_v[i].export_vmm_chunks_ro(kv_copy_bytes)? else {
+            let Some((v_chunks, v_shared_bytes)) =
+                slot.qsa_v[i].export_vmm_chunks_ro(kv_copy_bytes)?
+            else {
                 return Ok(None);
             };
             let v_tail = kv_copy_bytes.saturating_sub(v_shared_bytes);
@@ -950,8 +948,12 @@ mod tests {
         assert_eq!(hit_sys.payload.label, "sys_12");
 
         // Mismatched loop_fp or kv_quant never matches.
-        assert!(pool.lookup_longest(&child_prompt, fp2, KvQuant::Nvfp4).is_none());
-        assert!(pool.lookup_longest(&child_prompt, fp, KvQuant::Fp8).is_none());
+        assert!(pool
+            .lookup_longest(&child_prompt, fp2, KvQuant::Nvfp4)
+            .is_none());
+        assert!(pool
+            .lookup_longest(&child_prompt, fp, KvQuant::Fp8)
+            .is_none());
 
         // Forced hash collision test: two distinct 16-token prefixes assigned the EXACT SAME hash.
         let collided_a: Vec<u32> = (200..216).collect();
@@ -1056,9 +1058,9 @@ mod tests {
                 // Confirm Slot 0 is indeed locked/busy!
                 assert!(slot0_c.try_lock().is_none(), "slot 0 must be busy");
                 assert!(flag_c.load(Ordering::Acquire));
-                let hit = pool_c
-                    .lookup_longest(&prompt, fp, KvQuant::Nvfp4)
-                    .expect("parallel worker must seed from PrefixCheckpointPool while slot 0 is busy");
+                let hit = pool_c.lookup_longest(&prompt, fp, KvQuant::Nvfp4).expect(
+                    "parallel worker must seed from PrefixCheckpointPool while slot 0 is busy",
+                );
                 pool_c.record_hit(hit.pos);
                 (worker_id, hit.pos, hit.payload.label)
             }));
@@ -1087,7 +1089,10 @@ mod tests {
         assert_eq!(parse_prefix_pool_max(Some("0")), 0);
         assert_eq!(parse_prefix_pool_max(Some("64")), 64);
         assert_eq!(parse_prefix_pool_max(None), QWEN4_PREFIX_POOL_MAX_DEFAULT);
-        assert_eq!(parse_prefix_pool_max(Some("invalid")), QWEN4_PREFIX_POOL_MAX_DEFAULT);
+        assert_eq!(
+            parse_prefix_pool_max(Some("invalid")),
+            QWEN4_PREFIX_POOL_MAX_DEFAULT
+        );
 
         let disabled: PrefixCheckpointPool<MockPayload> = PrefixCheckpointPool::with_capacity(0);
         let fp = test_fp(1, 0);
@@ -1106,14 +1111,22 @@ mod tests {
         assert!(lru_pool.insert(mk_cp(&a, false, fp, KvQuant::Nvfp4, "a")));
         assert!(lru_pool.insert(mk_cp(&b, false, fp, KvQuant::Nvfp4, "b")));
         // Touch `a` so `b` becomes LRU
-        assert!(lru_pool.lookup_longest(&[10, 11, 12, 13, 99], fp, KvQuant::Nvfp4).is_some());
+        assert!(lru_pool
+            .lookup_longest(&[10, 11, 12, 13, 99], fp, KvQuant::Nvfp4)
+            .is_some());
         // Inserting `c` must evict `b`, keeping `a` and `c`
         assert!(lru_pool.insert(mk_cp(&c, false, fp, KvQuant::Nvfp4, "c")));
         assert_eq!(lru_pool.len(), 2);
         assert_eq!(lru_pool.evictions_count(), 1);
-        assert!(lru_pool.lookup_longest(&[10, 11, 12, 13, 99], fp, KvQuant::Nvfp4).is_some());
-        assert!(lru_pool.lookup_longest(&[20, 21, 22, 23, 99], fp, KvQuant::Nvfp4).is_none());
-        assert!(lru_pool.lookup_longest(&[30, 31, 32, 33, 99], fp, KvQuant::Nvfp4).is_some());
+        assert!(lru_pool
+            .lookup_longest(&[10, 11, 12, 13, 99], fp, KvQuant::Nvfp4)
+            .is_some());
+        assert!(lru_pool
+            .lookup_longest(&[20, 21, 22, 23, 99], fp, KvQuant::Nvfp4)
+            .is_none());
+        assert!(lru_pool
+            .lookup_longest(&[30, 31, 32, 33, 99], fp, KvQuant::Nvfp4)
+            .is_some());
 
         // 3) Conv-snap churn cannot flush protected msg-0 system prompt (25% floor at max>=4)
         let cap4: PrefixCheckpointPool<MockPayload> = PrefixCheckpointPool::with_capacity(4);
@@ -1193,10 +1206,8 @@ mod tests {
         let Ok(gran) = barbatos_cuda_sys::VmmBuf::granularity(dev) else {
             return;
         };
-        if !crate::qwen4::graphs::has_free_vram_for_alloc(
-            (gran * 4) as u64,
-            4096u64 * 1024 * 1024,
-        ) {
+        if !crate::qwen4::graphs::has_free_vram_for_alloc((gran * 4) as u64, 4096u64 * 1024 * 1024)
+        {
             return;
         }
         let stream = CudaStream::new().expect("cuda stream");
@@ -1273,6 +1284,9 @@ mod tests {
         dst.copy_range_to_host_async(0, &mut readback, &stream)
             .unwrap();
         stream.sync().unwrap();
-        assert_eq!(readback, pat0, "pooled VMM chunk must remain untouched after source CoW & drop");
+        assert_eq!(
+            readback, pat0,
+            "pooled VMM chunk must remain untouched after source CoW & drop"
+        );
     }
 }

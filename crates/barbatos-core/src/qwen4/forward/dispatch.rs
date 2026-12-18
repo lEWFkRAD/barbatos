@@ -6,7 +6,9 @@ use barbatos_cuda_sys::{check, ffi};
 use crate::qwen4_dflash2::{Qwen4TapMode, QDF2_TAPS, QDF2_WIDTH};
 use crate::qwen4_weights::Qwen4MixerWeights;
 
-use super::super::slot::{QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, ACTIVE_QWEN4_LOOP_FP};
+use super::super::slot::{
+    QsaBatchSlotGpu, Qwen4SlotStateGpu, Qwen4SlotTarget, ACTIVE_QWEN4_LOOP_FP,
+};
 use super::super::spec_trait::{Qwen4DraftBackend, Qwen4Drafter, SpecMethod, SpecTapRequest};
 use super::super::{
     batch_draft_limit, packed_verify, qwen4_batch_spec_max_b, qwen4_batch_spec_max_k,
@@ -109,10 +111,7 @@ impl Qwen4Executor {
             return Ok(());
         }
         if rows > self.max_exec_rows {
-            bail!(
-                "chunk rows {rows} > max_exec_rows {}",
-                self.max_exec_rows
-            );
+            bail!("chunk rows {rows} > max_exec_rows {}", self.max_exec_rows);
         }
         self.validate_tokens(tokens, false)?;
         let max_supported_ctx = QWEN4_QSA_MAX_IDX_BLOCKS * 4;
@@ -261,10 +260,9 @@ impl Qwen4Executor {
                         decode_slots.len()
                     );
                 }
-                let p_end = prefill
-                    .pos
-                    .checked_add(p)
-                    .ok_or_else(|| anyhow::anyhow!("Qwen4SlotStateGpu[mixed prefill] pos overflow"))?;
+                let p_end = prefill.pos.checked_add(p).ok_or_else(|| {
+                    anyhow::anyhow!("Qwen4SlotStateGpu[mixed prefill] pos overflow")
+                })?;
                 if p_end > prefill.max_ctx || p_end > max_supported_ctx {
                     bail!(
                         "Qwen4SlotStateGpu[mixed prefill] context overflow: pos={} + p={p} > max_ctx={} (limit={max_supported_ctx})",
@@ -320,10 +318,9 @@ impl Qwen4Executor {
                         "Qwen4 mixed-spec size mismatch: prefill_rows={p} decode_slots={b_len} k={k} rows={rows}"
                     );
                 }
-                let p_end = prefill
-                    .pos
-                    .checked_add(p)
-                    .ok_or_else(|| anyhow::anyhow!("Qwen4SlotStateGpu[mixed-spec prefill] pos overflow"))?;
+                let p_end = prefill.pos.checked_add(p).ok_or_else(|| {
+                    anyhow::anyhow!("Qwen4SlotStateGpu[mixed-spec prefill] pos overflow")
+                })?;
                 if p_end > prefill.max_ctx || p_end > max_supported_ctx {
                     bail!(
                         "Qwen4SlotStateGpu[mixed-spec prefill] context overflow: pos={} + p={p} > max_ctx={} (limit={max_supported_ctx})",
@@ -480,7 +477,11 @@ impl Qwen4Executor {
                         prefill.qsa_k.len()
                     );
                 }
-                prefill.ensure_kv_writable_range(prefill.pos, prefill.pos + pf_rows, &self.stream)?;
+                prefill.ensure_kv_writable_range(
+                    prefill.pos,
+                    prefill.pos + pf_rows,
+                    &self.stream,
+                )?;
                 for (bi, s) in decode_slots.iter_mut().enumerate() {
                     if n_lin_visits > s.gdn_ssm_len()
                         || n_lin_visits > s.gdn_conv.len()
@@ -513,7 +514,11 @@ impl Qwen4Executor {
                         prefill.qsa_k.len()
                     );
                 }
-                prefill.ensure_kv_writable_range(prefill.pos, prefill.pos + pf_rows, &self.stream)?;
+                prefill.ensure_kv_writable_range(
+                    prefill.pos,
+                    prefill.pos + pf_rows,
+                    &self.stream,
+                )?;
                 for (bi, s) in decode_slots.iter_mut().enumerate() {
                     if n_lin_visits > s.gdn_ssm_len()
                         || n_lin_visits > s.gdn_conv.len()
@@ -683,7 +688,6 @@ impl Qwen4Executor {
             }
         }
 
-
         let ctx = ForwardCtx {
             #[cfg(not(target_os = "linux"))]
             fast: Default::default(),
@@ -727,15 +731,13 @@ impl Qwen4Executor {
                     prefill,
                     prefill_rows,
                     ..
-                } if use_dpos => {
-                    classify_mixed_qsa_regime(
-                        prefill.pos,
-                        *prefill_rows,
-                        g.indexer_budget,
-                        self.scratch.qsa_split_buf.bytes(),
-                    )
-                    .unwrap_or(0)
-                }
+                } if use_dpos => classify_mixed_qsa_regime(
+                    prefill.pos,
+                    *prefill_rows,
+                    g.indexer_budget,
+                    self.scratch.qsa_split_buf.bytes(),
+                )
+                .unwrap_or(0),
                 _ => 0,
             },
             use_dpos,
@@ -771,14 +773,7 @@ impl Qwen4Executor {
         let body_res: Result<()> = (|| {
             for (vi, v) in visits.iter().enumerate() {
                 let l = v.layer;
-                self.run_ple_layer_inject(
-                    l,
-                    &mut target,
-                    &g,
-                    &ctx,
-                    &mut ple_prefetch,
-                    &mut prof,
-                )?;
+                self.run_ple_layer_inject(l, &mut target, &g, &ctx, &mut ple_prefetch, &mut prof)?;
 
                 let next_attn_tap_slot: Option<usize> =
                     tap_req.next_attn_tap_slot(l, v.pass, eff_passes, loop_start, loop_end);
@@ -1019,9 +1014,7 @@ impl Qwen4Executor {
                                 as *const std::ffi::c_void
                         };
                         let bytes = tap_rows * QDF2_WIDTH * 4;
-                        check(unsafe {
-                            ffi::barbatos_cuda_memcpy_d2d_async(dst, src, bytes, st)
-                        })?;
+                        check(unsafe { ffi::barbatos_cuda_memcpy_d2d_async(dst, src, bytes, st) })?;
                     }
                 }
                 Qwen4TapMode::HcMean => {
@@ -1034,14 +1027,7 @@ impl Qwen4Executor {
                                 .add(tap_row_off * (hc_c as usize) * (h_dim as usize))
                         };
                         check(unsafe {
-                            ffi::barbatos_qwen4_hc_mean_f32(
-                                src,
-                                dst,
-                                tap_rows,
-                                h_dim,
-                                hc_c,
-                                st,
-                            )
+                            ffi::barbatos_qwen4_hc_mean_f32(src, dst, tap_rows, h_dim, hc_c, st)
                         })?;
                     }
                 }

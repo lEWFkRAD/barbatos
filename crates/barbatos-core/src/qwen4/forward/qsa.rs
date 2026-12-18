@@ -128,8 +128,7 @@ impl Qwen4Executor {
                 };
                 let qsa_slots_visit = unsafe {
                     (self.scratch.batch_qsa_ptrs.as_ptr() as *const QsaBatchSlotGpu)
-                        .add(f_idx * b_len)
-                        as *const std::ffi::c_void
+                        .add(f_idx * b_len) as *const std::ffi::c_void
                 };
                 check(unsafe {
                     prep_batch_fn(
@@ -194,8 +193,7 @@ impl Qwen4Executor {
                 };
                 let qsa_slots_visit = unsafe {
                     (self.scratch.batch_qsa_ptrs.as_ptr() as *const QsaBatchSlotGpu)
-                        .add(f_idx * total_rows)
-                        as *const std::ffi::c_void
+                        .add(f_idx * total_rows) as *const std::ffi::c_void
                 };
                 check(unsafe {
                     prep_batch_multi_fn(
@@ -244,9 +242,7 @@ impl Qwen4Executor {
                 prof.lap(ProfBucket::QsaAttn, &self.stream)?;
             }
             Qwen4SlotTarget::PackedSpec {
-                slots,
-                total_rows,
-                ..
+                slots, total_rows, ..
             } => {
                 #[cfg(target_os = "linux")]
                 {
@@ -267,8 +263,7 @@ impl Qwen4Executor {
                     };
                     let qsa_slots_visit = unsafe {
                         (self.scratch.batch_qsa_ptrs.as_ptr() as *const QsaBatchSlotGpu)
-                            .add(f_idx * tr)
-                            as *const std::ffi::c_void
+                            .add(f_idx * tr) as *const std::ffi::c_void
                     };
                     check(unsafe {
                         prep_batch_fn(
@@ -1012,7 +1007,7 @@ impl Qwen4Executor {
                                 self.scratch.qkv_buf.as_ptr() as *const f32,
                                 qsa.attn_q_norm.as_ptr() as *const f32,
                                 self.scratch.gdn_out.as_mut_ptr() as *mut f32, // Q [R, 4096]
-                                self.scratch.z_gate.as_mut_ptr() as *mut f32, // gate [R, 4096]
+                                self.scratch.z_gate.as_mut_ptr() as *mut f32,  // gate [R, 4096]
                                 rows_i,
                                 pos_start,
                                 g.n_head as i32,
@@ -1137,16 +1132,17 @@ impl Qwen4Executor {
                         }
                         if !use_native_2stage {
                             if kv4 {
-                                let (sh_k, sh_v) = if rows <= 8 && g.n_head == 16 && g.n_head_kv == 2 {
-                                    (std::ptr::null_mut(), std::ptr::null_mut())
-                                } else {
-                                    kv4_shadow_ptrs(
-                                        &mut self.kv4_shadow_k,
-                                        &mut self.kv4_shadow_v,
-                                        g,
-                                        slot.max_ctx,
-                                    )?
-                                };
+                                let (sh_k, sh_v) =
+                                    if rows <= 8 && g.n_head == 16 && g.n_head_kv == 2 {
+                                        (std::ptr::null_mut(), std::ptr::null_mut())
+                                    } else {
+                                        kv4_shadow_ptrs(
+                                            &mut self.kv4_shadow_k,
+                                            &mut self.kv4_shadow_v,
+                                            g,
+                                            slot.max_ctx,
+                                        )?
+                                    };
                                 check(unsafe {
                                     ffi::barbatos_qwen4_qsa_attn_gate_splitk_nvfp4_f32(
                                         self.scratch.gdn_out.as_ptr() as *const f32,
@@ -1562,8 +1558,7 @@ impl Qwen4Executor {
                 };
                 let qsa_slots_visit = unsafe {
                     (self.scratch.batch_qsa_ptrs.as_ptr() as *const QsaBatchSlotGpu)
-                        .add(f_idx * b_len)
-                        as *const std::ffi::c_void
+                        .add(f_idx * b_len) as *const std::ffi::c_void
                 };
                 let q_proj_u = q_proj_dim as usize;
                 let kv_dim_u = kv_dim as usize;
@@ -1855,8 +1850,7 @@ impl Qwen4Executor {
                 };
                 let qsa_slots_visit = unsafe {
                     (self.scratch.batch_qsa_ptrs.as_ptr() as *const QsaBatchSlotGpu)
-                        .add(f_idx * dec_rows)
-                        as *const std::ffi::c_void
+                        .add(f_idx * dec_rows) as *const std::ffi::c_void
                 };
                 let q_proj_u = q_proj_dim as usize;
                 let kv_dim_u = kv_dim as usize;
