@@ -116,6 +116,20 @@ pub struct RuntimeConfig {
     pub tir_enabled: Option<bool>,
     #[serde(default)]
     pub nvme_kv_slab: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ple_vram: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gdn_state_fp16: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nvfp4_dense: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch64: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_spec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prewarm_graphs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_pool_max: Option<usize>,
     #[serde(default)]
     pub extra_env: BTreeMap<String, String>,
 }
@@ -463,6 +477,45 @@ impl HardwareProfile {
         }
         if let Some(ref spec) = rc.spec_method {
             entries.push(("BARBATOS_SPEC".into(), spec.clone()));
+        }
+        if let Some(ref kvq) = rc.kv_quant {
+            entries.push(("BARBATOS_QWEN4_KV_QUANT".into(), kvq.clone()));
+        }
+        if let Some(ple) = rc.ple_vram {
+            entries.push((
+                "BARBATOS_QWEN4_PLE_VRAM".into(),
+                if ple { "1" } else { "0" }.into(),
+            ));
+        }
+        if let Some(fp16) = rc.gdn_state_fp16 {
+            entries.push((
+                "BARBATOS_QWEN4_GDN_STATE_FP16".into(),
+                if fp16 { "1" } else { "0" }.into(),
+            ));
+        }
+        if let Some(nv4) = rc.nvfp4_dense {
+            entries.push((
+                "BARBATOS_QWEN4_NVFP4_DENSE".into(),
+                if nv4 { "1" } else { "0" }.into(),
+            ));
+        }
+        if let Some(b64) = rc.batch64 {
+            entries.push((
+                "BARBATOS_QWEN4_BATCH64".into(),
+                if b64 { "1" } else { "0" }.into(),
+            ));
+        }
+        if let Some(ref ts) = rc.tree_spec {
+            entries.push(("BARBATOS_QWEN4_TREE_SPEC".into(), ts.clone()));
+        }
+        if let Some(pw) = rc.prewarm_graphs {
+            entries.push((
+                "BARBATOS_QWEN4_PREWARM_GRAPHS".into(),
+                if pw { "1" } else { "0" }.into(),
+            ));
+        }
+        if let Some(pp) = rc.prefix_pool_max {
+            entries.push(("BARBATOS_QWEN4_PREFIX_POOL_MAX".into(), pp.to_string()));
         }
 
         for (k, v) in &rc.extra_env {
