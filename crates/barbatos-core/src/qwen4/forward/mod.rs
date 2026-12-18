@@ -1145,4 +1145,85 @@ mod wave5a_cuda_kernel_tests {
             eprintln!("[Wave 5A hc_down HBM-cold x80] rows={rows:2} -> {ms80:.3} ms");
         }
     }
+
+    #[test]
+    fn wave5c_swiglu_preq_q8_parity() {
+        let Ok(stream) = CudaStream::new() else {
+            return;
+        };
+        let st = stream.raw();
+        let in_dim = 2048usize;
+        let n_ff = 512usize;
+        let wg_f = deterministic_f32(n_ff * in_dim, 701, 0.05);
+        let wu_f = deterministic_f32(n_ff * in_dim, 702, 0.05);
+        let wg_q8 = quantize_q8_0_soa(&wg_f, n_ff, in_dim);
+        let wu_q8 = quantize_q8_0_soa(&wu_f, n_ff, in_dim);
+        let mut d_wg = DeviceBuf::alloc(wg_q8.len()).unwrap();
+        let mut d_wu = DeviceBuf::alloc(wu_q8.len()).unwrap();
+        d_wg.copy_from_host_async(&wg_q8, &stream).unwrap();
+        d_wu.copy_from_host_async(&wu_q8, &stream).unwrap();
+
+        for rows in [385usize, 512, 2048] {
+            let x_f = deterministic_f32(rows * in_dim, 703 + rows as u64, 0.6);
+            let mut d_x = DeviceBuf::alloc(x_f.len() * 4).unwrap();
+            let mut d_xq8 = DeviceBuf::alloc(rows * (in_dim / 32) * 48).unwrap();
+            let mut d_h_f32 = DeviceBuf::alloc(rows * n_ff * 4).unwrap();
+            let mut d_q8_ref = DeviceBuf::alloc(rows * (n_ff / 32) * 48).unwrap();
+            let mut d_q8_new = DeviceBuf::alloc(rows * (n_ff / 32) * 48).unwrap();
+            d_q8_ref.zero_async(&stream).unwrap();
+            d_q8_new.zero_async(&stream).unwrap();
+            upload_f32(&mut d_x, &x_f, &stream);
+            unsafe {
+                assert_eq!(
+                    ffi::barbatos_quantize_q8_1_f32(
+                        d_x.as_ptr() as *const f32,
+                        d_xq8.as_mut_ptr() as *mut c_void,
+                        rows as i32,
+                        in_dim as i32,
+                        st,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    ffi::barbatos_q8_0_soa_swiglu_preq_f32(
+                        d_wg.as_ptr() as *const c_void,
+                        d_wu.as_ptr() as *const c_void,
+                        d_xq8.as_ptr() as *const c_void,
+                        d_h_f32.as_mut_ptr() as *mut f32,
+                        rows as i32,
+                        n_ff as i32,
+                        in_dim as i32,
+                        st,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    ffi::barbatos_quantize_q8_1_f32(
+                        d_h_f32.as_ptr() as *const f32,
+                        d_q8_ref.as_mut_ptr() as *mut c_void,
+                        rows as i32,
+                        n_ff as i32,
+                        st,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    ffi::barbatos_q8_0_soa_swiglu_preq_q8_f32(
+                        d_wg.as_ptr() as *const c_void,
+                        d_wu.as_ptr() as *const c_void,
+                        d_xq8.as_ptr() as *const c_void,
+                        d_q8_new.as_mut_ptr() as *mut c_void,
+                        rows as i32,
+                        n_ff as i32,
+                        in_dim as i32,
+                        st,
+                    ),
+                    0
+                );
+            }
+            let q_ref = download_u8(&d_q8_ref, rows * (n_ff / 32) * 48, &stream);
+            let q_new = download_u8(&d_q8_new, rows * (n_ff / 32) * 48, &stream);
+            assert_eq!(q_ref, q_new, "rows={rows} swiglu_preq_q8 mismatch");
+        }
+    }
 }

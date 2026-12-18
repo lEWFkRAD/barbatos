@@ -371,38 +371,72 @@ impl Qwen4Executor {
                     )
                 })?;
             }
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_swiglu_preq_f32(
-                    gate_q8.as_ptr(),
-                    up_q8.as_ptr(),
-                    self.scratch.q8_act.as_ptr(),
-                    self.scratch.shexp_h.as_mut_ptr() as *mut f32,
-                    rows_i,
-                    g.n_ff_shared as i32,
-                    h_dim,
-                    st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_quantize_q8_1_f32(
-                    self.scratch.shexp_h.as_ptr() as *const f32,
-                    self.scratch.q8_act.as_mut_ptr(),
-                    rows_i,
-                    g.n_ff_shared as i32,
-                    st,
-                )
-            })?;
-            check(unsafe {
-                ffi::barbatos_q8_0_soa_gemm_preq_f32(
-                    down_q8.as_ptr(),
-                    self.scratch.q8_act.as_ptr(),
-                    self.scratch.shexp_out.as_mut_ptr() as *mut f32,
-                    rows_i,
-                    h_dim,
-                    g.n_ff_shared as i32,
-                    st,
-                )
-            })?;
+            let swiglu_tile32_ctas = (g.n_ff_shared / 32) * rows.div_ceil(32);
+            if cfg!(not(target_os = "macos"))
+                && rows >= 64
+                && swiglu_tile32_ctas >= 188
+                && (g.n_ff_shared & 31) == 0
+                && (h_dim & 127) == 0
+            {
+                // Disjoint scratch.shexp_h (rows*n_ff*4 B >= rows*(n_ff/32)*48 B) holds Q8_1 directly,
+                // eliminating FP32 shexp_h HBM round-trip + 40x quantize_q8_1 launches per prefill!
+                check(unsafe {
+                    ffi::barbatos_q8_0_soa_swiglu_preq_q8_f32(
+                        gate_q8.as_ptr(),
+                        up_q8.as_ptr(),
+                        self.scratch.q8_act.as_ptr(),
+                        self.scratch.shexp_h.as_mut_ptr(),
+                        rows_i,
+                        g.n_ff_shared as i32,
+                        h_dim,
+                        st,
+                    )
+                })?;
+                check(unsafe {
+                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                        down_q8.as_ptr(),
+                        self.scratch.shexp_h.as_ptr(),
+                        self.scratch.shexp_out.as_mut_ptr() as *mut f32,
+                        rows_i,
+                        h_dim,
+                        g.n_ff_shared as i32,
+                        st,
+                    )
+                })?;
+            } else {
+                check(unsafe {
+                    ffi::barbatos_q8_0_soa_swiglu_preq_f32(
+                        gate_q8.as_ptr(),
+                        up_q8.as_ptr(),
+                        self.scratch.q8_act.as_ptr(),
+                        self.scratch.shexp_h.as_mut_ptr() as *mut f32,
+                        rows_i,
+                        g.n_ff_shared as i32,
+                        h_dim,
+                        st,
+                    )
+                })?;
+                check(unsafe {
+                    ffi::barbatos_quantize_q8_1_f32(
+                        self.scratch.shexp_h.as_ptr() as *const f32,
+                        self.scratch.q8_act.as_mut_ptr(),
+                        rows_i,
+                        g.n_ff_shared as i32,
+                        st,
+                    )
+                })?;
+                check(unsafe {
+                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                        down_q8.as_ptr(),
+                        self.scratch.q8_act.as_ptr(),
+                        self.scratch.shexp_out.as_mut_ptr() as *mut f32,
+                        rows_i,
+                        h_dim,
+                        g.n_ff_shared as i32,
+                        st,
+                    )
+                })?;
+            }
             check(unsafe {
                 ffi::barbatos_bf16_gemm_f32(
                     lw.ffn_gate_inp_shexp.as_ptr() as *const u16,

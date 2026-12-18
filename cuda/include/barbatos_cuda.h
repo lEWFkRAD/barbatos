@@ -283,6 +283,18 @@ int32_t barbatos_q8_0_soa_swiglu_preq_f32(
     void* stream
 );
 
+// Fused SoA Q8_0 SwiGLU directly emitting quantized Q8_1 blocks (eliminates intermediate FP32 HBM + quantize_q8_1).
+int32_t barbatos_q8_0_soa_swiglu_preq_q8_f32(
+    const void* w_gate_soa,
+    const void* w_up_soa,
+    const void* x_q8_1,
+    void* out_q8_1,
+    int32_t rows,
+    int32_t n_ff,
+    int32_t in_dim,
+    void* stream
+);
+
 // Fused 6-way (or 4-way when d4=d5=0) SoA Q8_0 projection sharing a single pre-quantized Q8_1 activation!
 int32_t barbatos_q8_0_soa_gemm_q6_preq_f32(
     const void* w0, float* out0, int32_t d0,
