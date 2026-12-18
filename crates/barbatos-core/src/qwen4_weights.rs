@@ -507,7 +507,7 @@ fn quantize_ple_bf16_slice_to_q8_0(bf16_bytes: &[u8], out_q8: &mut [u8]) {
 /// Quantize raw BF16 PLE rows (`[n_rows, 128]` = `n_rows * 256` bytes) into Q8_0
 /// (`[n_rows, 4 blocks x 34 B]` = `n_rows * 136` bytes), matching `qwen4_ple_gather_q8_0_kernel`.
 pub fn quantize_ple_bf16_rows_to_q8_0(bf16_bytes: &[u8], out_q8: &mut [u8]) -> Result<()> {
-    if bf16_bytes.len() % 256 != 0 {
+    if !bf16_bytes.len().is_multiple_of(256) {
         anyhow::bail!(
             "PLE BF16 input len {} not a multiple of 256 bytes/row",
             bf16_bytes.len()
@@ -526,7 +526,7 @@ pub fn quantize_ple_bf16_rows_to_q8_0(bf16_bytes: &[u8], out_q8: &mut [u8]) -> R
         quantize_ple_bf16_slice_to_q8_0(bf16_bytes, out_q8);
         return Ok(());
     }
-    let chunk_rows = (n_rows + workers - 1) / workers;
+    let chunk_rows = n_rows.div_ceil(workers);
     std::thread::scope(|s| {
         let mut out_rem = out_q8;
         let mut r0 = 0usize;
@@ -561,7 +561,7 @@ fn quantize_ple_bf16_slice_to_nvfp4(bf16_bytes: &[u8], out_nvfp4: &mut [u8]) {
                         abmax = a;
                     }
                 }
-                if !(abmax > 0.0) || !abmax.is_finite() {
+                if abmax.is_nan() || abmax <= 0.0 || !abmax.is_finite() {
                     dst_b[sub] = 0;
                     dst_b[4 + sub * 8..4 + sub * 8 + 8].fill(0);
                     continue;
@@ -607,7 +607,7 @@ fn quantize_ple_bf16_slice_to_nvfp4(bf16_bytes: &[u8], out_nvfp4: &mut [u8]) {
 /// (`[n_rows, 2 blocks x 36 B]` = `n_rows * 72` bytes, direct UE4M3 block-16 scales + E2M1 nibbles),
 /// matching `qwen4_ple_gather_nvfp4_kernel`.
 pub fn quantize_ple_bf16_rows_to_nvfp4(bf16_bytes: &[u8], out_nvfp4: &mut [u8]) -> Result<()> {
-    if bf16_bytes.len() % 256 != 0 {
+    if !bf16_bytes.len().is_multiple_of(256) {
         anyhow::bail!(
             "PLE BF16 input len {} not a multiple of 256 bytes/row",
             bf16_bytes.len()
@@ -626,7 +626,7 @@ pub fn quantize_ple_bf16_rows_to_nvfp4(bf16_bytes: &[u8], out_nvfp4: &mut [u8]) 
         quantize_ple_bf16_slice_to_nvfp4(bf16_bytes, out_nvfp4);
         return Ok(());
     }
-    let chunk_rows = (n_rows + workers - 1) / workers;
+    let chunk_rows = n_rows.div_ceil(workers);
     std::thread::scope(|s| {
         let mut out_rem = out_nvfp4;
         let mut r0 = 0usize;
@@ -682,7 +682,7 @@ fn quantize_ple_bf16_slice_to_q4_0(bf16_bytes: &[u8], out_q4: &mut [u8]) {
 /// Quantize raw BF16 PLE rows (`n_rows * 256` bytes) into Q4_0 (`n_rows * 72` bytes),
 /// matching `qwen4_ple_gather_q4_0_kernel`.
 pub fn quantize_ple_bf16_rows_to_q4_0(bf16_bytes: &[u8], out_q4: &mut [u8]) -> Result<()> {
-    if bf16_bytes.len() % 256 != 0 {
+    if !bf16_bytes.len().is_multiple_of(256) {
         anyhow::bail!(
             "PLE BF16 input len {} not a multiple of 256 bytes/row",
             bf16_bytes.len()
@@ -701,7 +701,7 @@ pub fn quantize_ple_bf16_rows_to_q4_0(bf16_bytes: &[u8], out_q4: &mut [u8]) -> R
         quantize_ple_bf16_slice_to_q4_0(bf16_bytes, out_q4);
         return Ok(());
     }
-    let chunk_rows = (n_rows + workers - 1) / workers;
+    let chunk_rows = n_rows.div_ceil(workers);
     std::thread::scope(|s| {
         let mut out_rem = out_q4;
         let mut r0 = 0usize;
@@ -823,7 +823,7 @@ fn f32_to_f16_bits(v: f32) -> u16 {
 pub(crate) fn upload_q8_0_soa_tensor(pack: &BasaltContainer, name: &str, stream: &CudaStream) -> Result<(DeviceBuf, usize)> {
     let soa = if let Some(spec) = pack.tensor_meta(name) {
         let bytes = spec.bytes as usize;
-        if bytes % 34 != 0 {
+        if !bytes.is_multiple_of(34) {
             anyhow::bail!("Q8_0 tensor '{name}' byte len {bytes} not divisible by 34");
         }
         let mut raw = vec![0u8; bytes];
@@ -888,7 +888,7 @@ fn upload_nvfp4_dense_tensor(
             pack.read_tensor_into(name, &mut raw)
                 .with_context(|| format!("reading BF16 tensor '{name}'"))?;
             let mut vals = Vec::with_capacity(rows * cols);
-            vals.extend(raw.chunks_exact(2).map(|c| {
+            vals.extend(raw.as_chunks::<2>().0.iter().map(|c| {
                 f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)
             }));
             nvfp4_dense::f32_to_nvfp4_blocks(&vals, rows, cols)
@@ -906,7 +906,7 @@ fn upload_nvfp4_dense_tensor(
             pack.read_tensor_into(name, &mut raw)
                 .with_context(|| format!("reading F32 tensor '{name}'"))?;
             let vals: Vec<f32> = raw
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
             nvfp4_dense::f32_to_nvfp4_blocks(&vals, rows, cols)
@@ -972,7 +972,7 @@ pub(crate) fn upload_bf16_as_q8_0_soa(
     cols: usize,
     stream: &CudaStream,
 ) -> Result<(DeviceBuf, usize)> {
-    if cols == 0 || cols % 32 != 0 {
+    if cols == 0 || !cols.is_multiple_of(32) {
         anyhow::bail!(
             "tensor '{name}' cols={cols} must be a positive multiple of 32 for Q8_0 SoA"
         );
@@ -1006,7 +1006,7 @@ pub(crate) fn upload_bf16_as_q8_0_soa(
     let n_threads = std::thread::available_parallelism()
         .map(|n| n.get().min(24))
         .unwrap_or(8);
-    let rows_per_chunk = (rows + n_threads - 1) / n_threads;
+    let rows_per_chunk = rows.div_ceil(n_threads);
     let raw_ref = &raw;
     let has_non_finite = AtomicBool::new(false);
     let has_non_finite_ref = &has_non_finite;
@@ -1036,7 +1036,7 @@ pub(crate) fn upload_bf16_as_q8_0_soa(
                         let c0 = b * 32;
                         let mut vals = [0.0f32; 32];
                         let mut amax = 0.0f32;
-                        for j in 0..32 {
+                        for (j, slot) in vals.iter_mut().enumerate() {
                             let idx = (c0 + j) * 2;
                             let u = u16::from_le_bytes([src_row[idx], src_row[idx + 1]]);
                             let f = f32::from_bits((u as u32) << 16);
@@ -1044,7 +1044,7 @@ pub(crate) fn upload_bf16_as_q8_0_soa(
                                 has_non_finite_ref.store(true, Ordering::Relaxed);
                                 return;
                             }
-                            vals[j] = f;
+                            *slot = f;
                             let af = f.abs();
                             if af > amax {
                                 amax = af;
@@ -1101,8 +1101,8 @@ fn read_i64_vec(pack: &BasaltContainer, name: &str, expected: usize) -> Result<V
         anyhow::bail!("tensor '{name}' byte len {} != {}", raw.len(), expected * 8);
     }
     let mut out = Vec::with_capacity(expected);
-    for c in raw.chunks_exact(8) {
-        out.push(i64::from_le_bytes(c.try_into().unwrap()));
+    for c in raw.as_chunks::<8>().0 {
+        out.push(i64::from_le_bytes(*c));
     }
     Ok(out)
 }

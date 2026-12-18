@@ -30,7 +30,7 @@ pub(crate) fn gpt2_bytes_to_unicode() -> ([char; 256], HashMap<char, u8>) {
     }
     let mut enc = ['\0'; 256];
     let mut dec = HashMap::with_capacity(256);
-    for (b, c) in bs.into_iter().zip(cs.into_iter()) {
+    for (b, c) in bs.into_iter().zip(cs) {
         let ch = char::from_u32(c).unwrap();
         enc[b as usize] = ch;
         dec.insert(ch, b as u8);

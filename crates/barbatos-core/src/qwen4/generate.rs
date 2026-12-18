@@ -416,6 +416,7 @@ impl Qwen4PeerRuntime {
 
     /// Streaming chat generation with OpenAI `tools` support + native TIR (greedy default).
     /// Returns `(tokens_generated, decode_tok_per_sec, loop_passes_used, prompt_tokens, cached_prompt_tokens, tir_hops, loop_mode, has_tool_calls)`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn generate_chat_with_tools_sync<F, G>(
         &self,
         messages: &[ChatMessage],
@@ -451,7 +452,7 @@ impl Qwen4PeerRuntime {
     }
 
     /// Streaming chat generation with OpenAI `tools`, native TIR, AND full GPU sampling (`temp/top_k/top_p/min_p`).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn generate_chat_with_tools_sampled_sync<F, G>(
         &self,
         messages: &[ChatMessage],
@@ -489,7 +490,7 @@ impl Qwen4PeerRuntime {
 
     /// Streaming chat generation with OpenAI `tools`, native Tier-0 TIR, GPU sampling,
     /// AND cooperative client-disconnect cancellation (`is_cancelled`).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn generate_chat_with_tools_sampled_cancellable_sync<F, G, C>(
         &self,
         messages: &[ChatMessage],
@@ -529,7 +530,7 @@ impl Qwen4PeerRuntime {
 
     /// Streaming chat generation with full Tier-0 + Tier-1 TIR (`TirSessionFsm` + `TirWorkerClient`),
     /// OpenAI `tools`, GPU sampling, and cooperative client-disconnect cancellation.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn generate_chat_with_tools_tir_sampled_cancellable_sync<F, G, C>(
         &self,
         messages: &[ChatMessage],
@@ -571,7 +572,7 @@ impl Qwen4PeerRuntime {
     /// Streaming chat generation with full TIR, GPU sampling, OpenAI-compatible per-token logprobs,
     /// and cooperative client-disconnect cancellation.
     /// Final bool is `truncated` (true when loop-guard stop or an unclosed tool call aborted generation).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn generate_chat_with_tools_tir_sampled_logprobs_cancellable_sync<F, G, L, C>(
         &self,
         messages: &[ChatMessage],
@@ -733,10 +734,7 @@ impl Qwen4PeerRuntime {
         Ok(false)
     }
 
-    /// Encode an injection-safe Qwen4 TIR tool-response continuation:
-    /// fixed ChatML framing uses `allow_special = true`, while untrusted `tool_out` uses `allow_special = false`.
-
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn generate_chat_with_tools_inner<F, G, L, C>(
         &self,
         messages: &[ChatMessage],
@@ -1307,10 +1305,7 @@ impl Qwen4PeerRuntime {
         } else {
             prompt_ids.len()
         };
-        let mut vision_cursor = match vision {
-            Some(v) => Some(VisionChunkCursor::new(v, self.image_token_id)),
-            None => None,
-        };
+        let mut vision_cursor = vision.map(|v| VisionChunkCursor::new(v, self.image_token_id));
         // Rolling 4-token-aligned conversation checkpoint anchored at the last `<|im_end|>`
         // (strictly BEFORE the ephemeral `<|im_start|>assistant\n<think>\n` suffix that gets
         // replaced once the assistant reply is added on the next turn) -> guaranteed hit every turn!
@@ -1553,7 +1548,7 @@ impl Qwen4PeerRuntime {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn run_decode_loop<F, G, L, C>(
         &self,
         mut prepared: PreparedTurn<'_>,
@@ -3761,7 +3756,7 @@ mod async_overlap_tests {
         for needle in needles {
             for k in 1..=needle.len() {
                 assert!(
-                    needle[..k].as_bytes().contains(&b'<'),
+                    needle.as_bytes()[..k].contains(&b'<'),
                     "every non-empty prefix of {needle} must contain '<'"
                 );
             }

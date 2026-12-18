@@ -74,8 +74,10 @@ fn as_bytes_mut<T>(s: &mut [T]) -> &mut [u8] {
 /// with topological order `parent[u] < u` and Branch 0 = spine of length 8.
 fn build_synthetic_tree(n_nodes: usize, anchor: i32, tok_seed: i32) -> BarbatosQwen4TreeMeta {
     assert!((8..=24).contains(&n_nodes));
-    let mut m = BarbatosQwen4TreeMeta::default();
-    m.n_nodes = n_nodes as i32;
+    let mut m = BarbatosQwen4TreeMeta {
+        n_nodes: n_nodes as i32,
+        ..Default::default()
+    };
     let mut parents = vec![-1i8; n_nodes];
     let mut depths = vec![0i8; n_nodes];
     let mut toks = vec![0i32; n_nodes];
@@ -138,8 +140,8 @@ fn build_synthetic_tree(n_nodes: usize, anchor: i32, tok_seed: i32) -> BarbatosQ
         c_cur[u] = acc;
         acc += c_cnt[u];
     }
-    for u in 1..n_nodes {
-        let p = parents[u] as usize;
+    for (u, &p_i8) in parents.iter().enumerate().take(n_nodes).skip(1) {
+        let p = p_i8 as usize;
         m.children[c_cur[p] as usize] = u as i8;
         c_cur[p] += 1;
     }
@@ -149,8 +151,8 @@ fn build_synthetic_tree(n_nodes: usize, anchor: i32, tok_seed: i32) -> BarbatosQ
     // Collect leaves: spine tip (7) first, then all other leaves
     let mut leaves = Vec::new();
     leaves.push(7i8);
-    for u in 0..n_nodes {
-        if c_cnt[u] == 0 && u != 7 {
+    for (u, &cnt) in c_cnt.iter().enumerate().take(n_nodes) {
+        if cnt == 0 && u != 7 {
             leaves.push(u as i8);
         }
     }
@@ -1623,7 +1625,7 @@ fn test_ple_tree_row_ids_conv_and_commit_parity() {
             d_rids.copy_to_host_async(&mut rids_b, &stream).unwrap();
             d_toks.copy_to_host_async(&mut toks_b, &stream).unwrap();
             stream.sync().unwrap();
-            let rids: Vec<u64> = rids_b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+            let rids: Vec<u64> = rids_b.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
             let toks = bytes_as_i32(&toks_b);
             for u in 0..t_nodes {
                 assert_eq!(toks[u], tree.tok_ids[u]);

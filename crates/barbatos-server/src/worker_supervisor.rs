@@ -10,7 +10,9 @@
 
 use std::fs::{self, DirBuilder};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
+#[cfg(test)]
+use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,7 +26,7 @@ use tokio::task::JoinHandle;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 use std::os::unix::process::CommandExt;
 
 pub const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -155,7 +157,6 @@ impl Default for WorkerSupervisorConfig {
 /// and its private Unix socket.
 pub struct TirWorkerSupervisor {
     socket_path: PathBuf,
-    spawned: bool,
     sync_child: Option<Child>,
     stop_tx: Option<watch::Sender<bool>>,
     current_pid: Arc<AtomicI32>,
@@ -180,7 +181,6 @@ impl TirWorkerSupervisor {
             );
             return Ok(Self {
                 socket_path,
-                spawned: false,
                 sync_child: None,
                 stop_tx: None,
                 current_pid: Arc::new(AtomicI32::new(0)),
@@ -245,7 +245,6 @@ impl TirWorkerSupervisor {
 
         Ok(Self {
             socket_path,
-            spawned: true,
             sync_child: None,
             stop_tx: Some(stop_tx),
             current_pid,
@@ -256,7 +255,7 @@ impl TirWorkerSupervisor {
     }
 
     /// Synchronous entry point for non-async callers / unit tests.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn ensure_or_spawn(cfg: WorkerSupervisorConfig) -> Result<Self> {
         let (socket_path, owns_socket, owns_dir) = resolve_socket_location(cfg.socket_path)?;
 
@@ -268,7 +267,6 @@ impl TirWorkerSupervisor {
             );
             return Ok(Self {
                 socket_path,
-                spawned: false,
                 sync_child: None,
                 stop_tx: None,
                 current_pid: Arc::new(AtomicI32::new(0)),
@@ -339,7 +337,6 @@ impl TirWorkerSupervisor {
 
         Ok(Self {
             socket_path,
-            spawned: true,
             sync_child: Some(child),
             stop_tx: None,
             current_pid: Arc::new(AtomicI32::new(pid as i32)),
@@ -354,9 +351,9 @@ impl TirWorkerSupervisor {
     }
 
     /// Returns `true` if this supervisor spawned and owns a child process.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn spawned_child(&self) -> bool {
-        self.spawned
+        self.sync_child.is_some() || self.supervisor_task.is_some()
     }
 
     /// Gracefully stop the background supervision task and child process asynchronously without
@@ -706,6 +703,7 @@ fn spawn_tokio_worker(script_path: &Path, socket_path: &Path, pythonpath: &str) 
     })
 }
 
+#[cfg(test)]
 fn spawn_sync_worker(script_path: &Path, socket_path: &Path, pythonpath: &str) -> Result<Child> {
     let mut cmd = Command::new("python3");
     cmd.arg(script_path)

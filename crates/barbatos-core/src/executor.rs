@@ -454,7 +454,7 @@ const BUF_H1: usize = 7;
 impl Inkling2Executor {
     pub fn new(weights: Inkling2Weights, stream: CudaStream, max_context_tokens: usize) -> Result<Self> {
         let g = &weights.geo;
-        let max_pages = (max_context_tokens + BARBATOS_PAGE_TOKENS - 1) / BARBATOS_PAGE_TOKENS + 8;
+        let max_pages = max_context_tokens.div_ceil(BARBATOS_PAGE_TOKENS) + 8;
         let mut scratch = ExecScratch::alloc(
             MAX_EXEC_ROWS,
             g.n_embd,
@@ -1529,7 +1529,7 @@ impl KernelCtx<'_> {
                         mix_ptrs.as_ptr(),
                         n_states as i32,
                         lw.attn_res_query.as_ref().unwrap().as_ptr() as *const f32,
-                        n_in as i32,
+                        n_in,
                         q_norm_w.as_ptr() as *const f32,
                         k_norm_w.as_ptr() as *const f32,
                         v_norm_w.as_ptr() as *const f32,
@@ -1554,7 +1554,7 @@ impl KernelCtx<'_> {
                         mix_ptrs.as_ptr(),
                         n_states as i32,
                         lw.attn_res_query.as_ref().unwrap().as_ptr() as *const f32,
-                        n_in as i32,
+                        n_in,
                         self.scratch.msgs.as_mut_ptr() as *mut f32,
                         self.scratch.mix.as_mut_ptr() as *mut f32,
                         self.scratch.ctrl_pair.as_mut_ptr() as *mut f32,
@@ -1622,7 +1622,7 @@ impl KernelCtx<'_> {
                         v_norm_w.as_ptr() as *const f32,
                         std::ptr::null_mut(),
                         self.scratch.q8_act.as_mut_ptr(),
-                        n_in as i32,
+                        n_in,
                         rows as i32,
                         e as i32,
                         g.rms_eps,
@@ -1966,7 +1966,7 @@ impl KernelCtx<'_> {
             })?;
             rec_ev(3); // attn_o
 
-            let is_boundary = (l % g.attn_res_block_size) == 0;
+            let is_boundary = l.is_multiple_of(g.attn_res_block_size);
             let resid_add = if is_boundary {
                 std::ptr::null()
             } else {

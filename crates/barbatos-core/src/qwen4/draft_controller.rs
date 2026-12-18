@@ -64,10 +64,10 @@ impl Qwen4DraftController {
         // Moderate per-position acceptance decay and realistic Blackwell step latencies.
         let acc_prob = [0.78, 0.72, 0.66, 0.60, 0.54, 0.48, 0.42];
         let mut latency_ms = [[0.0f64; MAX_CTRL_DRAFTS + 2]; MAX_CTRL_B + 1];
-        for b in 1..=MAX_CTRL_B {
+        for (b, lat_row) in latency_ms.iter_mut().enumerate().skip(1) {
             // Base 1-token step latency (ms) scales gently with batch size in memory-bound decode.
             let base = 4.5 + 0.35 * ((b - 1) as f64);
-            for k_steps in 1..=(MAX_CTRL_DRAFTS + 1) {
+            for (k_steps, cell) in lat_row.iter_mut().enumerate().skip(1) {
                 let n_drafts = (k_steps - 1) as f64;
                 // Draft + extra verify rows scale slightly steeper with batch size B.
                 let verify_scale = 1.0 + (0.075 + 0.032 * ((b - 1) as f64)) * n_drafts;
@@ -76,7 +76,7 @@ impl Qwen4DraftController {
                 } else {
                     0.0
                 };
-                latency_ms[b][k_steps] = base * verify_scale + draft_overhead;
+                *cell = base * verify_scale + draft_overhead;
             }
         }
         Self {
@@ -99,8 +99,8 @@ impl Qwen4DraftController {
         let k = k.min(MAX_CTRL_DRAFTS);
         let mut expected = 1.0f64;
         let mut prefix_prob = 1.0f64;
-        for j in 0..k {
-            prefix_prob *= self.acc_prob[j].clamp(0.01, 0.995);
+        for &p in self.acc_prob.iter().take(k) {
+            prefix_prob *= p.clamp(0.01, 0.995);
             expected += prefix_prob;
         }
         expected

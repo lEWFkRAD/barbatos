@@ -368,17 +368,17 @@ impl PlatosKeyBridge {
             .checked_mul(elem_bytes)
             .ok_or_else(|| anyhow!("weight split overflow"))?;
         if use_bf16 {
-            for ch in data[..split].chunks_exact(2) {
+            for ch in data[..split].as_chunks::<2>().0 {
                 w_a_to_b.push(bf16_bits_to_f32(u16::from_le_bytes([ch[0], ch[1]])));
             }
-            for ch in data[split..].chunks_exact(2) {
+            for ch in data[split..].as_chunks::<2>().0 {
                 w_b_to_a.push(bf16_bits_to_f32(u16::from_le_bytes([ch[0], ch[1]])));
             }
         } else {
-            for ch in data[..split].chunks_exact(4) {
+            for ch in data[..split].as_chunks::<4>().0 {
                 w_a_to_b.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
             }
-            for ch in data[split..].chunks_exact(4) {
+            for ch in data[split..].as_chunks::<4>().0 {
                 w_b_to_a.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
             }
         }
@@ -707,6 +707,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_crafted_pkey(
         path: &Path,
         dim_a: u32,

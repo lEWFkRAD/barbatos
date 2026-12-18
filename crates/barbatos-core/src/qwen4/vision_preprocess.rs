@@ -513,16 +513,16 @@ mod tests {
 
     #[test]
     fn resize_solid_color_is_invariant() {
-        let src = vec![77u8, 150, 201].repeat(7 * 5);
+        let src = [77u8, 150, 201].repeat(7 * 5);
         let out = resize_bicubic_pillow(&src, 7, 5, 13, 11);
         assert_eq!(out.len(), 13 * 11 * 3);
-        for px in out.chunks_exact(3) {
-            assert_eq!(px, [77, 150, 201]);
+        for px in out.as_chunks::<3>().0 {
+            assert_eq!(*px, [77, 150, 201]);
         }
         // Downscale too.
         let out = resize_bicubic_pillow(&src, 7, 5, 3, 2);
-        for px in out.chunks_exact(3) {
-            assert_eq!(px, [77, 150, 201]);
+        for px in out.as_chunks::<3>().0 {
+            assert_eq!(*px, [77, 150, 201]);
         }
     }
 
@@ -530,7 +530,7 @@ mod tests {
     fn resize_single_pixel_fills() {
         let src = vec![10u8, 20, 30];
         let out = resize_bicubic_pillow(&src, 1, 1, 32, 32);
-        assert!(out.chunks_exact(3).all(|px| px == [10, 20, 30]));
+        assert!(out.as_chunks::<3>().0.iter().all(|px| *px == [10, 20, 30]));
     }
 
     // ---- patchify -------------------------------------------------------
@@ -542,17 +542,17 @@ mod tests {
             max_pixels: 0,
             ..test_preprocessor()
         };
-        let rgb = vec![200u8, 100, 50].repeat(32 * 32);
+        let rgb = [200u8, 100, 50].repeat(32 * 32);
         let out = pp.preprocess_rgb8(&rgb, 32, 32).expect("preprocess");
         assert_eq!((out.grid_w, out.grid_h), (2, 2));
         assert_eq!(out.patches.len(), 4 * pp.patch_dim());
         let expect = [norm(200), norm(100), norm(50)];
         for patch in out.patches.chunks_exact(pp.patch_dim()) {
-            for c in 0..3 {
+            for (c, &exp) in expect.iter().enumerate() {
                 for t in 0..2 {
                     for i in 0..256 {
                         let off = (c * 2 + t) * 256 + i;
-                        assert_eq!(patch[off], expect[c], "c={c} t={t} i={i}");
+                        assert_eq!(patch[off], exp, "c={c} t={t} i={i}");
                     }
                 }
             }
@@ -587,7 +587,7 @@ mod tests {
                 for dy in 0..16 {
                     for dx in 0..16 {
                         let x = 2 * 16 + dx;
-                        let y = 1 * 16 + dy;
+                        let y = 16 + dy;
                         let want = norm(((x + 64 * y + 7 * c) % 256) as u8);
                         let off = ((c * 2 + t) * 16 + dy) * 16 + dx;
                         assert_eq!(patch[off], want, "c={c} t={t} dy={dy} dx={dx}");
@@ -697,7 +697,7 @@ mod tests {
         let out = pp.preprocess_image_bytes(&png).expect("preprocess png");
         assert_eq!((out.grid_w, out.grid_h), (2, 2));
         // Patch (0,0), c=0, t=0, dy=3, dx=5 -> pixel (5,3) red = 40.
-        assert_eq!(out.patches[(0 * 2 + 0) * 256 + 3 * 16 + 5], norm(40));
+        assert_eq!(out.patches[3 * 16 + 5], norm(40));
         // Truncated PNG must error, not panic.
         assert!(pp.preprocess_image_bytes(&png[..24]).is_err());
     }

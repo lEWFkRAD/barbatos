@@ -478,7 +478,7 @@ mod tests {
         let n_img_tokens = (img.grid_w / cfg.spatial_merge) * (img.grid_h / cfg.spatial_merge);
         let tower_weights =
             Qwen4VisionWeights::load(&pack, &cfg, &stream).expect("upload tower weights");
-        let tower = Qwen4VisionTower::new(cfg.clone(), tower_weights).expect("tower");
+        let tower = Qwen4VisionTower::new(cfg, tower_weights).expect("tower");
         let tower_out = tower
             .forward_host(&img.patches, img.grid_w, img.grid_h, &stream)
             .expect("tower forward");

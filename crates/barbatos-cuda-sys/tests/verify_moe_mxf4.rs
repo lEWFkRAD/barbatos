@@ -274,6 +274,7 @@ fn make_nvfp4_experts(
     (bufs, ptrs_d)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_moe_case(
     rows: usize,
     n_embd: usize,
@@ -449,6 +450,7 @@ fn parity_report(label: &str, rows: usize, n_embd: usize, n_ff: usize, a: &[f32]
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bench_one(
     label: &str,
     rows: usize,

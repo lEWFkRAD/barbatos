@@ -669,9 +669,9 @@ fn qwen4_gdn_commit_all_dev_keep_parity_graph_and_invalid_args() {
     }
     keep_len_dev.copy_from_host_async(as_bytes(&[2i32]), &stream).unwrap();
     conv_graph.launch(&stream).unwrap();
-    for lin in 0..n_lin {
+    for (lin, conv_buf) in conv_bufs.iter().enumerate().take(n_lin) {
         let mut got = vec![0.0f32; conv_elems];
-        conv_bufs[lin].copy_to_host_async(as_bytes_mut(&mut got), &stream).unwrap();
+        conv_buf.copy_to_host_async(as_bytes_mut(&mut got), &stream).unwrap();
         stream.sync().unwrap();
         let exp = &snaps_h[(lin * max_snaps + 1) * conv_elems..(lin * max_snaps + 2) * conv_elems];
         assert_eq!(got.as_slice(), exp, "conv dev_keep rollback mismatch lin={lin}");
@@ -683,9 +683,9 @@ fn qwen4_gdn_commit_all_dev_keep_parity_graph_and_invalid_args() {
     }
     keep_len_dev.copy_from_host_async(as_bytes(&[4i32]), &stream).unwrap();
     conv_graph.launch(&stream).unwrap();
-    for lin in 0..n_lin {
+    for (lin, conv_buf) in conv_bufs.iter().enumerate().take(n_lin) {
         let mut got = vec![0.0f32; conv_elems];
-        conv_bufs[lin].copy_to_host_async(as_bytes_mut(&mut got), &stream).unwrap();
+        conv_buf.copy_to_host_async(as_bytes_mut(&mut got), &stream).unwrap();
         stream.sync().unwrap();
         assert_eq!(got, sentinel, "conv dev_keep full-accept must not overwrite lin={lin}");
     }

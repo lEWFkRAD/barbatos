@@ -140,7 +140,7 @@ impl PleNvmeReader {
         if total_rows == 0 {
             bail!("{ENV_QWEN4_PLE_NVME_FILE}: PLE total_rows is 0");
         }
-        if dim == 0 || dim % 32 != 0 {
+        if dim == 0 || !dim.is_multiple_of(32) {
             bail!("{ENV_QWEN4_PLE_NVME_FILE}: invalid PLE dim {dim}");
         }
         if file_bytes % total_rows != 0 {
@@ -352,7 +352,7 @@ impl PleNvmeReader {
         let buf = &mut scratch.as_mut_slice()[..read_len];
         let mut done = false;
         #[cfg(unix)]
-        if self.direct && read_len % PLE_NVME_SECTOR == 0 {
+        if self.direct && read_len.is_multiple_of(PLE_NVME_SECTOR) {
             use std::os::unix::fs::FileExt;
             if self.file.read_exact_at(buf, aligned_off).is_ok() {
                 done = true;
@@ -506,7 +506,7 @@ impl PleNvmeReader {
         if n_threads <= 1 {
             return self.decode_miss_indices(row_ids, &miss_indices, 0, dst_f32);
         }
-        let chunk_misses = (n_misses + n_threads - 1) / n_threads;
+        let chunk_misses = n_misses.div_ceil(n_threads);
         let mut results: Vec<Result<()>> = Vec::with_capacity(n_threads);
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(n_threads);
@@ -1189,7 +1189,7 @@ impl BasaltContainer {
                 let dim = shape.first().copied().unwrap_or(128) as usize;
                 let total_rows = shape.get(1).copied().unwrap_or(0);
                 let type_id = ple_t.get("type_id").and_then(|v| v.as_i64()).unwrap_or(8) as i32;
-                if dim == 0 || dim % 32 != 0 {
+                if dim == 0 || !dim.is_multiple_of(32) {
                     bail!("invalid gguf PLE dim {dim} (must be positive multiple of 32)");
                 }
                 let row_bytes = match type_id {
@@ -1869,6 +1869,7 @@ impl BasaltContainer {
     /// - `"0"` / `"false"`: disabled (stays on `ple_mmap`)
     /// - `"1"` / `"true"`: forced on
     /// - unset (default): auto-enabled on Linux when `MemAvailable >= ple_bytes + 12 GiB`
+    ///
     /// Streams the raw offloaded Qwen4 PLE table (`"ple"` section) sequentially in `chunk_bytes`
     /// slices to `on_chunk(byte_offset, bytes)`, evicting each chunk from Linux page cache via
     /// `POSIX_FADV_DONTNEED` immediately after read so uploading the 10.73 GiB table straight to
@@ -2501,7 +2502,7 @@ impl ModelPack for BasaltContainer {
             let n_threads = std::thread::available_parallelism()
                 .map(|n| n.get().min(16))
                 .unwrap_or(8);
-            let chunk_rows = (row_ids.len() + n_threads - 1) / n_threads;
+            let chunk_rows = row_ids.len().div_ceil(n_threads);
             let mut results: Vec<Result<()>> = Vec::with_capacity(n_threads);
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(n_threads);
@@ -3043,7 +3044,7 @@ mod tests {
         let mut bytes = Vec::new();
         for r in 0..total_rows {
             for j in 0..dim {
-                let v = ((r as u16).wrapping_mul(131).wrapping_add(j as u16)) as u16;
+                let v = (r as u16).wrapping_mul(131).wrapping_add(j as u16);
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
         }
@@ -3055,7 +3056,7 @@ mod tests {
         reader.read_rows_f32(&ids, &mut out).unwrap();
         for (i, &rid) in ids.iter().enumerate() {
             for j in 0..dim {
-                let v = ((rid as u16).wrapping_mul(131).wrapping_add(j as u16)) as u16;
+                let v = (rid as u16).wrapping_mul(131).wrapping_add(j as u16);
                 let expect = f32::from_bits((v as u32) << 16);
                 assert_eq!(out[i * dim + j].to_bits(), expect.to_bits());
             }

@@ -162,9 +162,9 @@ impl OverlayHandle {
     /// ready to upload directly to GPU `slot_expert_ptrs`.
     pub fn device_ptr_table_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(EXPERT_PTR_TABLE_BYTES);
-        for layer in 0..NUM_LAYERS {
-            for expert in 0..EXPERTS_PER_LAYER {
-                out.extend_from_slice(&self.ptrs[layer][expert].to_le_bytes());
+        for layer_ptrs in &self.ptrs {
+            for &ptr in layer_ptrs {
+                out.extend_from_slice(&ptr.to_le_bytes());
             }
         }
         debug_assert_eq!(out.len(), EXPERT_PTR_TABLE_BYTES);
@@ -179,9 +179,9 @@ impl OverlayHandle {
             dst.len()
         );
         let mut off = 0;
-        for layer in 0..NUM_LAYERS {
-            for expert in 0..EXPERTS_PER_LAYER {
-                dst[off..off + 8].copy_from_slice(&self.ptrs[layer][expert].to_le_bytes());
+        for layer_ptrs in &self.ptrs {
+            for &ptr in layer_ptrs {
+                dst[off..off + 8].copy_from_slice(&ptr.to_le_bytes());
                 off += 8;
             }
         }
@@ -749,10 +749,10 @@ mod tests {
 
     fn make_base_ptrs() -> [[u64; EXPERTS_PER_LAYER]; NUM_LAYERS] {
         let mut table = [[0u64; EXPERTS_PER_LAYER]; NUM_LAYERS];
-        for l in 0..NUM_LAYERS {
-            for e in 0..EXPERTS_PER_LAYER {
+        for (l, row) in table.iter_mut().enumerate() {
+            for (e, cell) in row.iter_mut().enumerate() {
                 // Distinct deterministic non-zero base addresses.
-                table[l][e] = 0x1000_0000_0000 + ((l as u64) << 24) + ((e as u64) << 12);
+                *cell = 0x1000_0000_0000 + ((l as u64) << 24) + ((e as u64) << 12);
             }
         }
         table

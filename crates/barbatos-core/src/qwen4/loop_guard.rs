@@ -160,7 +160,7 @@ pub(crate) struct Qwen4LoopGuard {
 }
 
 impl Qwen4LoopGuard {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn new(budget: Option<usize>, initial_in_think: bool) -> Self {
         Self::new_with_ceiling(budget, None, initial_in_think)
     }
@@ -336,12 +336,12 @@ impl Qwen4LoopGuard {
         let rep_hit = self.detector.push_and_check(tok);
         let hop_budget_hit = in_think
             && !self.wrapped_think
-            && self.budget.map_or(false, |b| self.reasoning_tokens >= b);
+            && self.budget.is_some_and(|b| self.reasoning_tokens >= b);
         let cum_budget_hit = in_think
             && !self.wrapped_think
             && self
                 .cumulative_budget
-                .map_or(false, |cb| self.total_reasoning_tokens >= cb);
+                .is_some_and(|cb| self.total_reasoning_tokens >= cb);
         let budget_hit = hop_budget_hit || cum_budget_hit;
 
         // Never slice an active non-repeating `<tool_call>` in half solely due to a thinking budget tick;

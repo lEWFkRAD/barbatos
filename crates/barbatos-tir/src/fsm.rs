@@ -2806,10 +2806,12 @@ mod readonly_policy_tests {
 
     #[test]
     fn motor_consult_and_delegate_enforce_depth1_bipartite_dag() {
-        let mut cfg = TirSessionConfig::default();
-        cfg.mode = TirMode::Kernel;
-        cfg.tier1_authorized = true;
-        cfg.readonly_only = true;
+        let mut cfg = TirSessionConfig {
+            mode: TirMode::Kernel,
+            tier1_authorized: true,
+            readonly_only: true,
+            ..Default::default()
+        };
         let fsm = TirSessionFsm::new(cfg.clone());
         let c = ToolCall {
             name: "motor_consult".into(),

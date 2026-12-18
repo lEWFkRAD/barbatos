@@ -88,7 +88,7 @@ fn lane_desc_as_bytes(s: &[BarbatosPackedLaneDesc]) -> &[u8] {
     unsafe {
         std::slice::from_raw_parts(
             s.as_ptr() as *const u8,
-            s.len() * std::mem::size_of::<BarbatosPackedLaneDesc>(),
+            std::mem::size_of_val(s),
         )
     }
 }
@@ -218,7 +218,7 @@ fn make_lanes(depths: &[usize]) -> (Vec<BarbatosPackedLaneDesc>, usize) {
     let mut row = 0usize;
     for &depth in depths {
         let row_len = 1 + depth;
-        assert!(row_len >= 1 && row_len <= 4, "depth out of range");
+        assert!((1..=4).contains(&row_len), "depth out of range");
         lanes.push(BarbatosPackedLaneDesc {
             row_start: row as i32,
             row_len: row_len as i32,
@@ -1184,7 +1184,7 @@ fn check_desc_guard(stream: &CudaStream) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires CUDA GPU (wide packed PLE parity test)"]
 fn wide_verify_packed_ple_parity() {
     assert!(device_count().unwrap_or(0) > 0, "no CUDA device available");
     init_device(0).unwrap();
@@ -1199,7 +1199,7 @@ fn wide_verify_packed_ple_parity() {
             if d == 0 {
                 0
             } else {
-                let k = if j % 2 == 0 { 1 } else { 2 };
+                let k = if j.is_multiple_of(2) { 1 } else { 2 };
                 j += 1;
                 k
             }

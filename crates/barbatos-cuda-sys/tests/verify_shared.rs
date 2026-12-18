@@ -89,7 +89,7 @@ fn check_canary(label: &str, got: &[f32], n: usize) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires CUDA GPU (wide shared expert parity test)"]
 fn wide_verify_shared_parity() {
     let devs = device_count().unwrap_or(0);
     assert!(devs > 0, "no CUDA device available");
@@ -210,7 +210,7 @@ fn wide_verify_shared_parity() {
         let x_h: Vec<f32> = (0..rows * H_DIM).map(|_| next_f(&mut rng)).collect();
         let base_h: Vec<f32> = (0..rows * H_DIM).map(|_| next_f(&mut rng)).collect();
         let mut base_full = base_h.clone();
-        base_full.extend(std::iter::repeat(CANARY_VAL).take(CANARY));
+        base_full.extend(std::iter::repeat_n(CANARY_VAL, CANARY));
 
         let d_x = upload_f32(&x_h, &stream);
         stream.sync().unwrap();

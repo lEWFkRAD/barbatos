@@ -95,7 +95,7 @@ fn upload_q8_0_soa_tensor(
         .ok_or_else(|| anyhow!("missing tensor '{name}'"))?;
     let bytes = spec.bytes as usize;
     ensure!(
-        bytes % 34 == 0,
+        bytes.is_multiple_of(34),
         "Q8_0 tensor '{name}' has invalid byte length {bytes} (must be a multiple of 34)"
     );
     let mut raw = vec![0u8; bytes];
@@ -343,8 +343,8 @@ impl Inkling2Weights {
 
             let base_addr = experts_slab.device_addr();
             let mut ptrs = [0u64; 128];
-            for e in 0..geo.n_expert.min(128) {
-                ptrs[e] = base_addr + (e as u64) * exp_spec.blob_bytes;
+            for (e, slot) in ptrs.iter_mut().enumerate().take(geo.n_expert.min(128)) {
+                *slot = base_addr + (e as u64) * exp_spec.blob_bytes;
             }
             let ptr_bytes: &[u8] = unsafe {
                 std::slice::from_raw_parts(ptrs.as_ptr() as *const u8, ptrs.len() * 8)

@@ -33,7 +33,7 @@ fn read_f32(buf: &DeviceBuf, n: usize, stream: &CudaStream) -> Vec<f32> {
     buf.copy_to_host_async(&mut bytes, stream).unwrap();
     stream.sync().unwrap();
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
@@ -156,6 +156,7 @@ fn time_ms<F: FnMut()>(stream: &CudaStream, warmup: usize, iters: usize, mut f: 
     best
 }
 
+#[allow(clippy::too_many_arguments)]
 fn populate_kv_and_idx_caches(
     stream: &CudaStream,
     max_ctx: usize,

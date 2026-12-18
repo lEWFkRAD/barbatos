@@ -104,7 +104,7 @@ pub fn e2m1_to_f32(nib: u8) -> f32 {
 #[inline]
 pub fn ue4m3_round(x: f32) -> u8 {
     let x = if x > 448.0 { 448.0 } else { x };
-    if !(x > 0.0) {
+    if x.is_nan() || x <= 0.0 {
         return 0;
     }
     // lower_bound: first index i with UE4M3[i] >= x.
@@ -121,7 +121,7 @@ pub fn ue4m3_round(x: f32) -> u8 {
     let i = lo.clamp(1, 126);
     let d_lo = x - UE4M3[i - 1];
     let d_hi = UE4M3[i] - x;
-    let up = d_lo > d_hi || (d_lo == d_hi && i % 2 == 0);
+    let up = d_lo > d_hi || (d_lo == d_hi && i.is_multiple_of(2));
     if up {
         i as u8
     } else {
@@ -279,8 +279,8 @@ pub fn fp16_to_f32(h: u16) -> f32 {
 }
 
 /// Encode f32 to IEEE binary16 bits (round-to-nearest, matches Q8_0 `d` storage).
+#[cfg(test)]
 #[inline]
-#[allow(dead_code)]
 pub fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
@@ -309,7 +309,7 @@ pub fn f32_to_f16_bits(v: f32) -> u16 {
 
 /// Byte footprint of a `[rows, cols]` matrix in Q8_0 (AoS or SoA: same size).
 pub fn q8_0_bytes(rows: usize, cols: usize) -> Result<u64> {
-    if cols == 0 || cols % Q8_0_BLOCK_ELEMS != 0 {
+    if cols == 0 || !cols.is_multiple_of(Q8_0_BLOCK_ELEMS) {
         return err(format!(
             "Q8_0 cols={cols} must be a positive multiple of {Q8_0_BLOCK_ELEMS}"
         ));
@@ -320,22 +320,8 @@ pub fn q8_0_bytes(rows: usize, cols: usize) -> Result<u64> {
     Ok(blocks * Q8_0_BLOCK_BYTES as u64)
 }
 
-/// Byte footprint of a `[rows, cols]` matrix in NVFP4 (`36 B / 64 values`).
-#[allow(dead_code)]
-pub fn nvfp4_bytes(rows: usize, cols: usize) -> Result<u64> {
-    if cols == 0 || cols % NVFP4_BLOCK_ELEMS != 0 {
-        return err(format!(
-            "NVFP4 cols={cols} must be a positive multiple of {NVFP4_BLOCK_ELEMS}"
-        ));
-    }
-    let blocks = (rows as u64)
-        .checked_mul((cols / NVFP4_BLOCK_ELEMS) as u64)
-        .ok_or_else(|| Nvfp4Error("NVFP4 byte size overflow".into()))?;
-    Ok(blocks * NVFP4_BLOCK_BYTES as u64)
-}
-
 /// Exact compression ratio as the irreducible fraction `nvfp4/q8 = 9/17 ≈ 0.5294`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn nvfp4_over_q8_0_ratio() -> (u64, u64) {
     (9, 17)
 }
@@ -346,7 +332,7 @@ pub fn nvfp4_over_q8_0_ratio() -> (u64, u64) {
 /// Byte-identical to Barbatos's reference packer. Rows are encoded in parallel
 /// across available CPU cores (std threads).
 pub fn f32_to_nvfp4_blocks(vals: &[f32], rows: usize, cols: usize) -> Result<(Vec<u8>, f32)> {
-    if cols == 0 || cols % NVFP4_BLOCK_ELEMS != 0 {
+    if cols == 0 || !cols.is_multiple_of(NVFP4_BLOCK_ELEMS) {
         return err(format!(
             "NVFP4 cols={cols} must be a positive multiple of {NVFP4_BLOCK_ELEMS}"
         ));
@@ -462,7 +448,7 @@ struct Q8View<'a> {
 
 impl<'a> Q8View<'a> {
     fn aos(raw: &'a [u8], rows: usize, cols: usize) -> Result<Self> {
-        if cols == 0 || cols % Q8_0_BLOCK_ELEMS != 0 {
+        if cols == 0 || !cols.is_multiple_of(Q8_0_BLOCK_ELEMS) {
             return err(format!(
                 "Q8_0 cols={cols} must be a positive multiple of {Q8_0_BLOCK_ELEMS}"
             ));
@@ -490,7 +476,7 @@ impl<'a> Q8View<'a> {
     }
 
     fn soa(raw: &'a [u8], rows: usize, cols: usize) -> Result<Self> {
-        if cols == 0 || cols % Q8_0_BLOCK_ELEMS != 0 {
+        if cols == 0 || !cols.is_multiple_of(Q8_0_BLOCK_ELEMS) {
             return err(format!(
                 "Q8_0 cols={cols} must be a positive multiple of {Q8_0_BLOCK_ELEMS}"
             ));
@@ -647,7 +633,7 @@ impl<'a> Q8View<'a> {
 }
 
 fn q8_to_nvfp4(view: &Q8View<'_>) -> Result<(Vec<u8>, f32)> {
-    if view.cols % NVFP4_BLOCK_ELEMS != 0 {
+    if !view.cols.is_multiple_of(NVFP4_BLOCK_ELEMS) {
         return err(format!(
             "Q8_0->NVFP4 cols={} must be a multiple of {NVFP4_BLOCK_ELEMS}",
             view.cols
@@ -718,7 +704,7 @@ pub fn q8_0_soa_to_nvfp4_blocks(raw_soa: &[u8], rows: usize, cols: usize) -> Res
 
 /// Decode one row of a packed NVFP4 matrix `[rows][cols/64][36]` with its global
 /// scale into `cols` f32 values. Host reference matching the CUDA decoder.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn nvfp4_dequant_row(
     packed: &[u8],
     rows: usize,
@@ -726,7 +712,7 @@ pub fn nvfp4_dequant_row(
     row: usize,
     global_scale: f32,
 ) -> Result<Vec<f32>> {
-    if cols == 0 || cols % NVFP4_BLOCK_ELEMS != 0 {
+    if cols == 0 || !cols.is_multiple_of(NVFP4_BLOCK_ELEMS) {
         return err(format!(
             "NVFP4 cols={cols} must be a positive multiple of {NVFP4_BLOCK_ELEMS}"
         ));
@@ -760,7 +746,7 @@ pub fn nvfp4_dequant_row(
 }
 
 /// Decode a whole packed NVFP4 matrix to row-major f32 `[rows, cols]`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn nvfp4_dequant_matrix(
     packed: &[u8],
     rows: usize,
@@ -782,7 +768,7 @@ pub fn nvfp4_dequant_matrix(
 /// Qwen4 dense-family byte savings: exact per-tensor sums for the 40-layer model
 /// (given `n_qsa` full-attention/QSA layers, the rest GDN). Returns
 /// `(q8_0_soa_bytes, nvfp4_bytes)` for the dense + LM-head set that should convert.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn qwen4_dense_byte_footprint(n_qsa: usize) -> (u64, u64) {
     let n_layers = 40u64;
     let n_gdn = n_layers - n_qsa as u64;
@@ -823,8 +809,8 @@ mod tests {
             *v = (u - 0.5) * 0.002 + g * 0.03;
         }
         // Outlier row exercises the per-subblock UE4M3 search.
-        for c in 0..cols {
-            vals[c] = if c % 7 == 0 { 0.9 } else { 0.01 * (c as f32 % 13.0) };
+        for (c, v) in vals.iter_mut().enumerate().take(cols) {
+            *v = if c % 7 == 0 { 0.9 } else { 0.01 * (c as f32 % 13.0) };
         }
         vals
     }
@@ -954,7 +940,7 @@ mod tests {
         let cols = 128usize;
         let nb = cols / 64;
         let mut packed = vec![0u8; rows * nb * 36];
-        let base = (1 * nb + 0) * 36;
+        let base = nb * 36;
         packed[base..base + 4].copy_from_slice(&[0x38, 0x40, 0x00, 126]);
         for s in 0..4usize {
             for j in 0..8usize {
@@ -1026,7 +1012,7 @@ mod tests {
         assert_eq!(NVFP4_BLOCK_BYTES, 36);
         assert_eq!(Q8_0_BLOCK_ELEMS, 32);
         assert_eq!(Q8_0_BLOCK_BYTES, 34);
-        let elems = 1_000_000usize - (1_000_000usize % 64);
+        let elems = 1_000_000usize;
         let q8 = (elems + (elems / 32) * 2) as u64;
         let nvfp4 = ((elems / 64) * 36) as u64;
         assert_eq!(nvfp4 * 17, q8 * 9);

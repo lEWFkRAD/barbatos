@@ -14,7 +14,7 @@ fn f32_as_bytes(s: &[f32]) -> &[u8] {
 }
 
 fn bytes_as_f32(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(4)
+    b.as_chunks::<4>().0.iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
@@ -96,9 +96,9 @@ fn encode_q8_0_soa(out_dim: usize, in_dim: usize, rng: &mut Rng) -> Vec<u8> {
         for b in 0..n_blocks {
             let mut vals = [0.0f32; 32];
             let mut amax = 0.0f32;
-            for i in 0..32 {
+            for slot in &mut vals {
                 let v = rng.next_f32(0.08);
-                vals[i] = v;
+                *slot = v;
                 amax = amax.max(v.abs());
             }
             let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };

@@ -48,7 +48,7 @@ fn e2m1_to_f32(nib: u8) -> f32 {
 
 fn ue4m3_round(x: f32) -> u8 {
     let x = x.min(448.0);
-    if !(x > 0.0) {
+    if x.is_nan() || x <= 0.0 {
         return 0;
     }
     let (mut lo, mut hi) = (0usize, 127usize);
@@ -183,7 +183,7 @@ fn encode_nvfp4_table(bf16_f32: &[f32], total_rows: usize) -> Vec<u8> {
             for sub in 0..4usize {
                 let v = &src[blk * 64 + sub * 16..blk * 64 + sub * 16 + 16];
                 let abmax = v.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-                if !(abmax > 0.0) {
+                if abmax.is_nan() || abmax <= 0.0 {
                     continue;
                 }
                 let c0 = ue4m3_round(abmax / 6.0) as i32;

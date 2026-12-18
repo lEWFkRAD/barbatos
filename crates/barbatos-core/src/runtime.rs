@@ -502,11 +502,11 @@ impl BarbatosEngine {
             let dummy_pages = [0u32];
             let dummy_encs = [0u8];
             let dummy_win = [1u32; 8];
-            for m_idx in 0..warm_slots {
+            for (m_idx, micro) in micro_pool.iter_mut().enumerate().take(warm_slots) {
                 let _ = exec.decode_step_sampled_graph(
                     1,
                     0,
-                    &mut micro_pool[m_idx],
+                    micro,
                     &mut arena,
                     &dummy_pages,
                     &dummy_pages,
@@ -520,7 +520,7 @@ impl BarbatosEngine {
                     let _ = exec.verify_window_sampled(
                         &dummy_win[..k_win],
                         0,
-                        &mut micro_pool[m_idx],
+                        micro,
                         &mut arena,
                         &dummy_pages,
                         &dummy_pages,
@@ -561,8 +561,8 @@ impl BarbatosEngine {
                 );
             }
             // Zero warmed micro-state slots so dummy warmup data never leaks into real turns.
-            for m_idx in 0..warm_slots {
-                let _ = micro_pool[m_idx].zero_all(&exec.stream);
+            for micro in micro_pool.iter_mut().take(warm_slots) {
+                let _ = micro.zero_all(&exec.stream);
             }
             let _ = exec.stream.sync();
         }
@@ -1715,7 +1715,7 @@ impl BarbatosEngine {
                             match step_res {
                                 Ok(preds) => {
                                     for ((batch_idx, _, _), pred) in
-                                        prepared.into_iter().zip(preds.into_iter())
+                                        prepared.into_iter().zip(preds)
                                     {
                                         results[batch_idx] = Some(Ok(BatchDecodeReply {
                                             accepted_drafts: Vec::new(),
@@ -1739,7 +1739,7 @@ impl BarbatosEngine {
                         .collect()
                 });
 
-            for (item, rep) in batch.into_iter().zip(per_item_results.into_iter()) {
+            for (item, rep) in batch.into_iter().zip(per_item_results) {
                 let _ = item.reply.send(rep);
             }
 
@@ -1845,8 +1845,9 @@ impl BarbatosEngine {
         // 2. Longest prefix match across ALL warm sessions & `__pfx__:` snapshots -> O(1) CoW fork + D2D micro copy!
         let effective_sid = req.session_id.clone().unwrap_or_else(|| "__auto__".to_string());
         let mut cached_prompt_tokens = 0usize;
+        type TurnSlotSetup = (u64, usize, usize, Option<Arc<Vec<DeviceBuf>>>);
         let (slot_id, micro_idx, prefill_start, overlay_table) =
-            tokio::task::block_in_place(|| -> Result<(u64, usize, usize, Option<Arc<Vec<DeviceBuf>>>)> {
+            tokio::task::block_in_place(|| -> Result<TurnSlotSetup> {
                 let mut gpu = self.gpu.lock();
                 let overlay_table = gpu.overlay_dev_tables.get(&overlay_id).cloned();
                 if overlay_id != BASE_OVERLAY_ID && overlay_table.is_none() {
@@ -3535,11 +3536,11 @@ impl BarbatosEngine {
 
         let end_msg = self.tokenizer.special_token_id("<|end_message|>");
         let eos = self.tokenizer.eos_token_id;
-        let mut pos = parent_tokens.len() + suffix_ids.len();
-        let branch_steps = max_tokens.min(self.max_context_tokens.saturating_sub(pos));
+        let pos0 = parent_tokens.len() + suffix_ids.len();
+        let branch_steps = max_tokens.min(self.max_context_tokens.saturating_sub(pos0));
         let mut out_ids = Vec::with_capacity(branch_steps);
 
-        for _ in 0..branch_steps {
+        for pos in (pos0..).take(branch_steps) {
             if cur_tok == eos || Some(cur_tok) == end_msg {
                 break;
             }
@@ -3570,7 +3571,6 @@ impl BarbatosEngine {
                 LoopScheduleMode::Exact,
                 None,
             )?;
-            pos += 1;
         }
         Ok(self.tokenizer.decode(&out_ids, true).trim().to_string())
     }

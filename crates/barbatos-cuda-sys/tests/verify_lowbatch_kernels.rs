@@ -208,6 +208,7 @@ fn softplus_f32(x: f32) -> f32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gdn_cpu_step(
     state: &mut [f32], // [num_v_heads, 128, 128]
     qkv: &[f32],       // [conv_dim]

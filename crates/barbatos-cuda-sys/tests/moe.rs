@@ -704,7 +704,7 @@ fn cuda_moe_nvfp4_microbench() {
 
 
 #[test]
-#[ignore]
+#[ignore = "heavy GPU microbenchmark (cold C=12 NVFP4 MoE)"]
 fn cuda_moe_nvfp4_cold_c12_bench() {
     if device_count().unwrap_or(0) <= 0 {
         return;
@@ -840,13 +840,13 @@ fn cuda_moe_nvfp4_cold_c12_bench() {
             )
             .unwrap();
         stream.sync().unwrap();
-        for li in 0..n_layers {
+        for layer_ptr in layer_ptrs.iter().take(n_layers) {
             check(unsafe {
                 ffi::barbatos_moe_forward_overlay(
                     d_x.as_ptr() as *const f32,
                     d_ids.as_ptr() as *const i32,
                     d_wts.as_ptr() as *const f32,
-                    layer_ptrs[li].as_ptr() as *const u64,
+                    layer_ptr.as_ptr() as *const u64,
                     scratch_gu.as_mut_ptr() as *mut f32,
                     d_out.as_mut_ptr() as *mut f32,
                     scratch_q8.as_mut_ptr(),
@@ -867,13 +867,13 @@ fn cuda_moe_nvfp4_cold_c12_bench() {
         let total_calls = rounds * n_layers;
         let t0 = std::time::Instant::now();
         for _ in 0..rounds {
-            for li in 0..n_layers {
+            for layer_ptr in layer_ptrs.iter().take(n_layers) {
                 check(unsafe {
                     ffi::barbatos_moe_forward_overlay(
                         d_x.as_ptr() as *const f32,
                         d_ids.as_ptr() as *const i32,
                         d_wts.as_ptr() as *const f32,
-                        layer_ptrs[li].as_ptr() as *const u64,
+                        layer_ptr.as_ptr() as *const u64,
                         scratch_gu.as_mut_ptr() as *mut f32,
                         d_out.as_mut_ptr() as *mut f32,
                         scratch_q8.as_mut_ptr(),
@@ -900,7 +900,7 @@ fn cuda_moe_nvfp4_cold_c12_bench() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "heavy GPU microbenchmark (cold C=18 MoE)"]
 fn cuda_moe_cold_c18_bench() {
     if device_count().unwrap_or(0) <= 0 {
         return;
@@ -1074,11 +1074,11 @@ fn cuda_moe_cold_c18_bench() {
         stream.sync().unwrap();
 
         // Bench NVFP4 (36 layers)
-        for li in 0..n_layers {
+        for nv_ptr in nv_ptrs.iter().take(n_layers) {
             check(unsafe {
                 ffi::barbatos_moe_forward_overlay(
                     d_x.as_ptr() as *const f32, d_ids.as_ptr() as *const i32,
-                    d_wts.as_ptr() as *const f32, nv_ptrs[li].as_ptr() as *const u64,
+                    d_wts.as_ptr() as *const f32, nv_ptr.as_ptr() as *const u64,
                     scratch_gu.as_mut_ptr() as *mut f32, d_out.as_mut_ptr() as *mut f32,
                     scratch_q8.as_mut_ptr(), rows as i32, n_embd as i32, n_ff as i32,
                     k as i32, 40, 0.0, 0.0, stream.raw(),
@@ -1089,11 +1089,11 @@ fn cuda_moe_cold_c18_bench() {
         let rounds = 15usize;
         let t0 = std::time::Instant::now();
         for _ in 0..rounds {
-            for li in 0..n_layers {
+            for nv_ptr in nv_ptrs.iter().take(n_layers) {
                 check(unsafe {
                     ffi::barbatos_moe_forward_overlay(
                         d_x.as_ptr() as *const f32, d_ids.as_ptr() as *const i32,
-                        d_wts.as_ptr() as *const f32, nv_ptrs[li].as_ptr() as *const u64,
+                        d_wts.as_ptr() as *const f32, nv_ptr.as_ptr() as *const u64,
                         scratch_gu.as_mut_ptr() as *mut f32, d_out.as_mut_ptr() as *mut f32,
                         scratch_q8.as_mut_ptr(), rows as i32, n_embd as i32, n_ff as i32,
                         k as i32, 40, 0.0, 0.0, stream.raw(),
@@ -1106,11 +1106,11 @@ fn cuda_moe_cold_c18_bench() {
         let nv_bw = (uniq.len() as f64 * nv_blob_bytes as f64) / (nv_us * 1e-6) / 1e9;
 
         // Bench Q8_0 coda (4 layers)
-        for li in 0..2 {
+        for q8_ptr in q8_ptrs.iter().take(2) {
             check(unsafe {
                 ffi::barbatos_moe_forward_overlay(
                     d_x.as_ptr() as *const f32, d_ids.as_ptr() as *const i32,
-                    d_wts.as_ptr() as *const f32, q8_ptrs[li].as_ptr() as *const u64,
+                    d_wts.as_ptr() as *const f32, q8_ptr.as_ptr() as *const u64,
                     scratch_gu.as_mut_ptr() as *mut f32, d_out.as_mut_ptr() as *mut f32,
                     scratch_q8.as_mut_ptr(), rows as i32, n_embd as i32, n_ff as i32,
                     k as i32, 8, 0.0, 0.0, stream.raw(),
@@ -1120,11 +1120,11 @@ fn cuda_moe_cold_c18_bench() {
         stream.sync().unwrap();
         let t1 = std::time::Instant::now();
         for _ in 0..rounds {
-            for li in 0..2 {
+            for q8_ptr in q8_ptrs.iter().take(2) {
                 check(unsafe {
                     ffi::barbatos_moe_forward_overlay(
                         d_x.as_ptr() as *const f32, d_ids.as_ptr() as *const i32,
-                        d_wts.as_ptr() as *const f32, q8_ptrs[li].as_ptr() as *const u64,
+                        d_wts.as_ptr() as *const f32, q8_ptr.as_ptr() as *const u64,
                         scratch_gu.as_mut_ptr() as *mut f32, d_out.as_mut_ptr() as *mut f32,
                         scratch_q8.as_mut_ptr(), rows as i32, n_embd as i32, n_ff as i32,
                         k as i32, 8, 0.0, 0.0, stream.raw(),

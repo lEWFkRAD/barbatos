@@ -80,7 +80,7 @@ impl RsiGeometry {
         let elems = self.expert_matrix_elems();
         ensure!(elems > 0, "empty expert matrix");
         ensure!(
-            elems % QK_NVFP4 == 0 && elems % QK8_0 == 0,
+            elems.is_multiple_of(QK_NVFP4) && elems.is_multiple_of(QK8_0),
             "expert_matrix_elems {elems} must be divisible by 64 and 32"
         );
         Ok(())
@@ -153,8 +153,8 @@ pub fn pack_f32_expert_for_geometry(
     );
     let m_elems = geom.expert_matrix_elems();
     let mut vals = vec![0.0f32; 3 * m_elems];
-    for (dst, chunk) in vals.iter_mut().zip(f32_bytes.chunks_exact(4)) {
-        *dst = f32::from_le_bytes(chunk.try_into().unwrap());
+    for (dst, chunk) in vals.iter_mut().zip(f32_bytes.as_chunks::<4>().0) {
+        *dst = f32::from_le_bytes(*chunk);
     }
     let gate = &vals[0..m_elems];
     let up = &vals[m_elems..2 * m_elems];
@@ -228,8 +228,8 @@ pub fn unpack_expert_for_geometry(
             let exp = geom.f32_expert_blob_bytes();
             ensure!(blob.len() == exp, "F32 blob expected {exp} bytes, got {}", blob.len());
             let mut vals = vec![0.0f32; 3 * m_elems];
-            for (dst, ch) in vals.iter_mut().zip(blob.chunks_exact(4)) {
-                *dst = f32::from_le_bytes(ch.try_into().unwrap());
+            for (dst, ch) in vals.iter_mut().zip(blob.as_chunks::<4>().0) {
+                *dst = f32::from_le_bytes(*ch);
             }
             Ok((
                 vals[0..m_elems].to_vec(),

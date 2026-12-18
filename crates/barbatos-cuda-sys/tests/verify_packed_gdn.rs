@@ -1662,7 +1662,7 @@ fn invalid_args_check(pipe: &mut Pipe, stream: &CudaStream) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires CUDA GPU (wide packed GDN parity test)"]
 fn wide_verify_packed_gdn_parity() {
     assert!(device_count().unwrap() > 0, "no CUDA device available");
     init_device(0).unwrap();

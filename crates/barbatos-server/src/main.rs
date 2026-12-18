@@ -58,7 +58,7 @@ impl StderrSubscriber {
                 default_level = parsed;
             }
         }
-        targets.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        targets.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
         Self {
             default_level,
             targets,
@@ -755,7 +755,7 @@ async fn main() -> Result<()> {
 
             let g = weights.geo.clone();
             let max_ctx = (prompt_ids.len() + max_tokens + 64).max(512);
-            let max_pages = (max_ctx + BARBATOS_PAGE_TOKENS - 1) / BARBATOS_PAGE_TOKENS + 2;
+            let max_pages = max_ctx.div_ceil(BARBATOS_PAGE_TOKENS) + 2;
             let mut micro = SlotMicroGpu::alloc(
                 g.num_swa_visits,
                 g.visits.len(),
@@ -1162,7 +1162,7 @@ async fn main() -> Result<()> {
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(16384);
             let min_gpu_pages =
-                (max_ctx + BARBATOS_PAGE_TOKENS - 1) / BARBATOS_PAGE_TOKENS + extra_kv_pages;
+                max_ctx.div_ceil(BARBATOS_PAGE_TOKENS) + extra_kv_pages;
             cfg.gpu_kv_pages = cfg.gpu_kv_pages.max(min_gpu_pages);
             cfg.tir_worker_socket = resolved_worker_socket;
             cfg.tir_kernel_token_file = tir_kernel_token_file;

@@ -478,7 +478,7 @@ fn run_q6_case(
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires CUDA GPU (wide GEMM32 parity test)"]
 fn wide_verify_gemm32_parity() {
     assert!(device_count().unwrap() > 0, "no CUDA device available");
     init_device(0).unwrap();

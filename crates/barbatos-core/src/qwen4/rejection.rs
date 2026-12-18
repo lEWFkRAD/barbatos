@@ -169,8 +169,8 @@ impl DraftTokenDist {
             let inv_s = 1.0 / w_sum;
             let mut cum = 0.0f64;
             n_keep = 1;
-            for j in 0..k_filt {
-                cum += w_arr[j] * inv_s;
+            for (j, &w) in w_arr.iter().enumerate().take(k_filt) {
+                cum += w * inv_s;
                 n_keep = j + 1;
                 if cum >= top_p as f64 {
                     break;
@@ -189,8 +189,8 @@ impl DraftTokenDist {
         let u = u01_from_u64(seed);
         let mut acc = 0.0f64;
         let mut chosen_j = n_keep - 1;
-        for j in 0..n_keep {
-            acc += dist.probs[j] as f64;
+        for (j, &p) in dist.probs.iter().enumerate().take(n_keep) {
+            acc += p as f64;
             if u < acc {
                 chosen_j = j;
                 break;
@@ -488,7 +488,7 @@ mod tests {
         let p_exact = target_distribution_from_logits(&target_logits, sampling);
 
         // Verify full vocab includes tokens outside draft top-16 (tokens 16..19)!
-        assert!(p_exact.iter().any(|&(id, p)| id >= 16 && id < 20 && p > 0.005));
+        assert!(p_exact.iter().any(|&(id, p)| (16..20).contains(&id) && p > 0.005));
 
         const N_TRIALS: usize = 100_000;
         let mut counts = vec![0usize; target_logits.len()];

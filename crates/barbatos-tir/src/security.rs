@@ -977,10 +977,10 @@ fn split_chain_outside_quotes(cmd: &str) -> Option<Vec<String>> {
             i += 1;
             continue;
         }
-        if !in_squote {
-            if b == b'`' || (b == b'$' && matches!(bytes.get(i + 1), Some(b'(' | b'{'))) {
-                return None;
-            }
+        if !in_squote
+            && (b == b'`' || (b == b'$' && matches!(bytes.get(i + 1), Some(b'(' | b'{'))))
+        {
+            return None;
         }
         if !in_squote && !in_dquote {
             if b == b';' {
@@ -1300,9 +1300,7 @@ fn parse_pipe_filter(stage2_cmd: &str) -> Option<Value> {
             let mut ignore_case = false;
             let mut numeric = false;
             for a in args {
-                let Some(short) = a.strip_prefix('-') else {
-                    return None;
-                };
+                let short = a.strip_prefix('-')?;
                 if short.is_empty() || short.starts_with('-') {
                     return None;
                 }
@@ -1328,9 +1326,7 @@ fn parse_pipe_filter(stage2_cmd: &str) -> Option<Value> {
             let mut count = false;
             let mut ignore_case = false;
             for a in args {
-                let Some(short) = a.strip_prefix('-') else {
-                    return None;
-                };
+                let short = a.strip_prefix('-')?;
                 if short.is_empty() || short.starts_with('-') {
                     return None;
                 }
@@ -2459,7 +2455,7 @@ pub fn validate_python_code(code: &str, allow_tier1_ro: bool) -> std::result::Re
     let stripped_strings = mask_python_strings(&code_no_comments);
 
     // Reject non-ASCII identifiers / code tokens outside string literals (blocks PEP 3131 NFKC bypasses).
-    if stripped_strings.chars().any(|c| !c.is_ascii()) {
+    if !stripped_strings.is_ascii() {
         return Err("non-ASCII identifiers are not allowed".to_string());
     }
 

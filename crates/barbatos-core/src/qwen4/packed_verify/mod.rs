@@ -100,14 +100,14 @@ pub fn select_packed_draft_lanes(
     let budget = layout::MAX_ROWS.saturating_sub(b_len);
     let mut used = 0usize;
     // Priority 1: prompt-lookup hits among eligible lanes, ascending lane index.
-    for i in 0..b_len {
+    for (i, depth) in depths.iter_mut().enumerate().take(b_len) {
         if used >= budget {
             break;
         }
         if eligible.get(i).copied().unwrap_or(false)
             && lookup_hit.get(i).copied().unwrap_or(false)
         {
-            depths[i] = 1;
+            *depth = 1;
             used += 1;
         }
     }
@@ -367,20 +367,22 @@ mod tests {
         ema[0] = 0.10;
         lookup_hit[1] = true;
         ema[1] = 0.05;
-        for lane in 2..=9 {
-            ema[lane] = 0.90 - 0.03 * (lane - 2) as f32;
+        for (offset, slot) in ema[2..=9].iter_mut().enumerate() {
+            *slot = 0.90 - 0.03 * offset as f32;
         }
-        for lane in 10..=15 {
-            ema[lane] = 0.20 - 0.01 * (lane - 10) as f32;
+        for (offset, slot) in ema[10..=15].iter_mut().enumerate() {
+            *slot = 0.20 - 0.01 * offset as f32;
         }
         let depths = select_packed_draft_lanes(b_len, &eligible, &lookup_hit, &ema);
         assert_eq!(depths[0], 1);
         assert_eq!(depths[1], 1);
-        for lane in 2..=7 {
-            assert_eq!(depths[lane], 1, "lane {lane} should be selected");
+        for (offset, &d) in depths[2..=7].iter().enumerate() {
+            let lane = offset + 2;
+            assert_eq!(d, 1, "lane {lane} should be selected");
         }
-        for lane in 8..16 {
-            assert_eq!(depths[lane], 0, "lane {lane} should not be selected");
+        for (offset, &d) in depths[8..16].iter().enumerate() {
+            let lane = offset + 8;
+            assert_eq!(d, 0, "lane {lane} should not be selected");
         }
         assert_eq!(depths.iter().map(|&d| d as usize).sum::<usize>(), 8);
         assert_eq!(b_len + depths.iter().map(|&d| d as usize).sum::<usize>(), 24);
@@ -394,12 +396,8 @@ mod tests {
         // Distinct EMA; lane 15 highest, lane 0 lowest: top 8 = lanes 8..16.
         let ema: Vec<f32> = (0..b_len).map(|i| i as f32 / 10.0).collect();
         let depths = select_packed_draft_lanes(b_len, &eligible, &lookup_hit, &ema);
-        for lane in 0..8 {
-            assert_eq!(depths[lane], 0);
-        }
-        for lane in 8..16 {
-            assert_eq!(depths[lane], 1);
-        }
+        assert!(depths[..8].iter().all(|&d| d == 0));
+        assert!(depths[8..16].iter().all(|&d| d == 1));
         assert_eq!(depths.iter().map(|&d| d as usize).sum::<usize>(), 8);
         assert_eq!(24, b_len + depths.iter().map(|&d| d as usize).sum::<usize>());
     }
@@ -411,12 +409,8 @@ mod tests {
         let lookup_hit = vec![false; b_len];
         let ema = vec![0.5f32; b_len];
         let depths = select_packed_draft_lanes(b_len, &eligible, &lookup_hit, &ema);
-        for lane in 0..8 {
-            assert_eq!(depths[lane], 1);
-        }
-        for lane in 8..16 {
-            assert_eq!(depths[lane], 0);
-        }
+        assert!(depths[..8].iter().all(|&d| d == 1));
+        assert!(depths[8..16].iter().all(|&d| d == 0));
         assert_eq!(
             depths,
             select_packed_draft_lanes(b_len, &eligible, &lookup_hit, &ema)
@@ -460,19 +454,13 @@ mod tests {
         let mut ema = vec![0.5f32; b_len];
         ema[0] = f32::NAN;
         ema[1] = f32::NAN;
-        for lane in 2..10 {
-            ema[lane] = 0.9;
-        }
+        ema[2..10].fill(0.9);
         // NaN treated as 0.0 < 0.5, so top 8 are lanes 2..=9.
         let depths = select_packed_draft_lanes(b_len, &eligible, &lookup_hit, &ema);
         assert_eq!(depths[0], 0);
         assert_eq!(depths[1], 0);
-        for lane in 2..10 {
-            assert_eq!(depths[lane], 1);
-        }
-        for lane in 10..16 {
-            assert_eq!(depths[lane], 0);
-        }
+        assert!(depths[2..10].iter().all(|&d| d == 1));
+        assert!(depths[10..16].iter().all(|&d| d == 0));
         // All-NaN still deterministic: ascending lane index.
         let all_nan = vec![f32::NAN; b_len];
         let d2 = select_packed_draft_lanes(b_len, &eligible, &lookup_hit, &all_nan);
@@ -490,12 +478,8 @@ mod tests {
             let snaps: usize = depths.iter().map(|&d| d as usize).sum();
             assert_eq!(snaps, expected, "B={b_len}");
             assert_eq!(b_len + snaps, 24, "B={b_len}");
-            for lane in 0..expected {
-                assert_eq!(depths[lane], 1);
-            }
-            for lane in expected..b_len {
-                assert_eq!(depths[lane], 0);
-            }
+            assert!(depths[..expected].iter().all(|&d| d == 1));
+            assert!(depths[expected..b_len].iter().all(|&d| d == 0));
         }
         // Out-of-range batch sizes return all zeros.
         for b_len in [0usize, 17, 24, 32] {

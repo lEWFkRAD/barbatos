@@ -596,8 +596,8 @@ impl Qwen4Executor {
                     self.scratch.sample_params_pinned.as_mut_ptr() as *mut SampleTopKpParamsGpu,
                     tree_nodes,
                 );
-                for i in 0..tree_nodes {
-                    params_p[i] = Self::make_sample_param_gpu(
+                for (i, slot_p) in params_p.iter_mut().enumerate().take(tree_nodes) {
+                    *slot_p = Self::make_sample_param_gpu(
                         sampling,
                         ((pos0 + i) as u64)
                             ^ ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
@@ -718,10 +718,8 @@ impl Qwen4Executor {
             .map(|ple_w| {
                 let mut vs = [0i64; 16];
                 let mut offs = [0i64; 16];
-                for h in 0..16 {
-                    vs[h] = ple_w.vocab_sizes[h];
-                    offs[h] = ple_w.offsets[h];
-                }
+                vs.copy_from_slice(&ple_w.vocab_sizes);
+                offs.copy_from_slice(&ple_w.offsets);
                 ffi::BarbatosQwen4PleHashConst {
                     multipliers: ple_w.multipliers,
                     vocab_sizes: vs,
@@ -1121,13 +1119,12 @@ impl Qwen4Executor {
     pub fn rollback_available(&self, slot: &Qwen4SlotStateGpu, keep_len: usize) -> bool {
         !self.last_spec_was_batch
             && self.last_spec_slot_uid == Some(slot.slot_uid)
-            && keep_len >= 1
-            && keep_len < QDF2_BLOCK
+            && (1..QDF2_BLOCK).contains(&keep_len)
             && keep_len < self.last_spec_verify_rows
             && self
                 .spec_snap
                 .as_ref()
-                .map_or(false, |s| s.gdn_ssm_base.is_some())
+                .is_some_and(|s| s.gdn_ssm_base.is_some())
     }
 
     pub fn rollback_to_verify_step(
@@ -1176,7 +1173,7 @@ impl Qwen4Executor {
                 if history[i + pre_len] == anchor_token && &history[i..i + pre_len] == pre {
                     let cont_start = i + gram;
                     let avail = tail_len.saturating_sub(cont_start).min(n_drafts);
-                    let min_avail = n_drafts.min(3).max(1);
+                    let min_avail = n_drafts.clamp(1, 3);
                     if avail >= min_avail {
                         return Some(history[cont_start..cont_start + avail].to_vec());
                     }
@@ -1242,7 +1239,7 @@ impl Qwen4Executor {
             SpecMethod::Dflash2 => {
                 let ready = self.spec_snap.is_some()
                     && max_drafts > 0
-                    && pos0.checked_add(2).map_or(false, |end| end <= eff_max_ctx)
+                    && pos0.checked_add(2).is_some_and(|end| end <= eff_max_ctx)
                     && self
                         .dflash2
                         .as_ref()
@@ -1354,7 +1351,7 @@ impl Qwen4Executor {
             let tree_nodes = super::qwen4_tree_spec_nodes();
             if pos0
                 .checked_add(tree_nodes)
-                .map_or(false, |end| end <= eff_max_ctx)
+                .is_some_and(|end| end <= eff_max_ctx)
             {
                 return self.speculative_step_tree_sampled(
                     slot,
@@ -1457,10 +1454,8 @@ impl Qwen4Executor {
                     .map(|ple_w| {
                         let mut vs = [0i64; 16];
                         let mut offs = [0i64; 16];
-                        for h in 0..16 {
-                            vs[h] = ple_w.vocab_sizes[h];
-                            offs[h] = ple_w.offsets[h];
-                        }
+                        vs.copy_from_slice(&ple_w.vocab_sizes);
+                        offs.copy_from_slice(&ple_w.offsets);
                         ffi::BarbatosQwen4PleHashConst {
                             multipliers: ple_w.multipliers,
                             vocab_sizes: vs,
@@ -1629,8 +1624,8 @@ impl Qwen4Executor {
                 self.scratch.sample_params_pinned.as_mut_ptr() as *mut SampleTopKpParamsGpu,
                 rows,
             );
-            for i in 0..rows {
-                params_p[i] = Self::make_sample_param_gpu(
+            for (i, slot_p) in params_p.iter_mut().enumerate().take(rows) {
+                *slot_p = Self::make_sample_param_gpu(
                     sampling,
                     ((pos0 + i) as u64) ^ ((i as u64) << 40),
                     true,
@@ -1707,7 +1702,7 @@ impl Qwen4Executor {
         // Pre-stage DFlash2 tap commit metadata so `commit_taps_batch` overlaps on `df2.side_stream`
         // during target layers 36..39 + LM head (100% hidden!).
         let overlap_spec: Option<OverlapTapCommitSpec> = if overlap_want {
-            if let (Some(ref mut df2), Some(ref df2_slot)) =
+            if let (Some(ref mut df2), Some(df2_slot)) =
                 (self.dflash2.as_mut(), slot.spec.dflash2.as_ref())
             {
                 df2.stage_commit_taps_batch_meta(
@@ -2313,7 +2308,7 @@ impl Qwen4Executor {
         let all_ready = slots.iter().all(|s| {
             s.pos
                 .checked_add(k_steps)
-                .map_or(false, |end| end <= s.max_ctx && end <= max_supported_ctx)
+                .is_some_and(|end| end <= s.max_ctx && end <= max_supported_ctx)
                 && df2_ref.can_draft(&s.spec, s.pos)
         });
         if !all_ready {
@@ -2544,10 +2539,8 @@ impl Qwen4Executor {
                     .map(|ple_w| {
                         let mut vs = [0i64; 16];
                         let mut offs = [0i64; 16];
-                        for h in 0..16 {
-                            vs[h] = ple_w.vocab_sizes[h];
-                            offs[h] = ple_w.offsets[h];
-                        }
+                        vs.copy_from_slice(&ple_w.vocab_sizes);
+                        offs.copy_from_slice(&ple_w.offsets);
                         ffi::BarbatosQwen4PleHashConst {
                             multipliers: ple_w.multipliers,
                             vocab_sizes: vs,
@@ -2689,7 +2682,7 @@ impl Qwen4Executor {
                     );
                 }
                 for (&bi, (d_ids, scores, d_dists)) in
-                    gpu_indices.iter().zip(batch_drafts.into_iter())
+                    gpu_indices.iter().zip(batch_drafts)
                 {
                     if need_shadow {
                         shadow[bi] = shadow_draft_keep(&scores, n_drafts, self.df2_batch_conf);
@@ -3757,7 +3750,7 @@ impl Qwen4Executor {
                         gpu_indices.len()
                     );
                 }
-                for (&bi, (d_ids, scores)) in gpu_indices.iter().zip(batch_drafts.into_iter()) {
+                for (&bi, (d_ids, scores)) in gpu_indices.iter().zip(batch_drafts) {
                     if conf_trim {
                         shadow[bi] = shadow_draft_keep(&scores, n_drafts, self.df2_batch_conf);
                     }
@@ -4680,22 +4673,22 @@ mod bm_draft_tests {
     fn build_test_tree_10nodes() -> barbatos_cuda_sys::ffi::BarbatosQwen4TreeMeta {
         // 10-node, 3-branch tree (root 0 -> children {1, 2, 3}; 1 -> {4, 5}; 2 -> {6}; 4 -> {7}; 6 -> {8, 9})
         // Tokens at root=0: 0; children of 0 have tokens 1, 2, 3; children of 1 have tokens 4, 5; etc.
-        let mut t = barbatos_cuda_sys::ffi::BarbatosQwen4TreeMeta::default();
-        t.n_nodes = 10;
-        t.n_branches = 4;
+        let mut t = barbatos_cuda_sys::ffi::BarbatosQwen4TreeMeta {
+            n_nodes: 10,
+            n_branches: 4,
+            ..Default::default()
+        };
         let parents: [i8; 10] = [-1, 0, 0, 0, 1, 1, 2, 4, 6, 6];
         let toks: [i32; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-        for u in 0..10 {
-            t.parent[u] = parents[u];
-            t.tok_ids[u] = toks[u];
-        }
+        t.parent[..10].copy_from_slice(&parents);
+        t.tok_ids[..10].copy_from_slice(&toks);
         // Build CSR children lists matching qdf2_select_tree_kernel.
         let mut cursor = 0usize;
         for u in 0..10 {
             t.child_offset[u] = cursor as i8;
             let mut cnt = 0i8;
-            for c in 1..10 {
-                if parents[c] == u as i8 {
+            for (c, &p) in parents.iter().enumerate().take(10).skip(1) {
+                if p == u as i8 {
                     t.children[cursor] = c as i8;
                     cursor += 1;
                     cnt += 1;
@@ -4792,9 +4785,11 @@ mod bm_draft_tests {
         for trial in 0..N_TRIALS {
             // Draw 3 SWOR children at depth 1 from draft_base (recording exact q_j for each child!).
             let mut rem = draft_base;
-            let mut tree = barbatos_cuda_sys::ffi::BarbatosQwen4TreeMeta::default();
-            tree.n_nodes = 4;
-            tree.n_branches = 3;
+            let mut tree = barbatos_cuda_sys::ffi::BarbatosQwen4TreeMeta {
+                n_nodes: 4,
+                n_branches: 3,
+                ..Default::default()
+            };
             tree.child_offset[0] = 0;
             tree.child_count[0] = 3;
             let mut child_dists: [Option<super::DraftTokenDist>; 4] = [None; 4];
@@ -4811,8 +4806,8 @@ mod bm_draft_tests {
                 );
                 let mut acc = 0.0f64;
                 let mut chosen = VOCAB - 1;
-                for x in 0..VOCAB {
-                    acc += q.probs[x] as f64;
+                for (x, &prob) in q.probs.iter().enumerate().take(VOCAB) {
+                    acc += prob as f64;
                     if u < acc {
                         chosen = x;
                         break;
@@ -4903,9 +4898,11 @@ mod bm_draft_tests {
         let p_target = super::target_distribution_from_logits(&target_logits, sampling);
 
         // 3-child deterministic beam at root proposing tokens {0, 1, 2}
-        let mut tree = barbatos_cuda_sys::ffi::BarbatosQwen4TreeMeta::default();
-        tree.n_nodes = 4;
-        tree.n_branches = 3;
+        let mut tree = barbatos_cuda_sys::ffi::BarbatosQwen4TreeMeta {
+            n_nodes: 4,
+            n_branches: 3,
+            ..Default::default()
+        };
         tree.child_offset[0] = 0;
         tree.child_count[0] = 3;
         for j in 0..3 {

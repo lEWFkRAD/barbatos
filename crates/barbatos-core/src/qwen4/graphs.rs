@@ -934,8 +934,6 @@ impl Qwen4Executor {
         Ok(tok)
     }
 
-    /// Forward arbitrary token sequence (prefill or single decode step) and return full last-token logits.
-
     /// True multi-slot continuous-batching step for `1 <= B <= 16` concurrent Qwen4 lanes!
     /// Captures the ENTIRE 72-visit + LM_HEAD + GPU `top_k/top_p/min_p` forward pass into ONE
     /// Blackwell CUDA Graph per `(passes, slot_tuple)` -> 1 `cudaGraphLaunch` replacing ~1,080 CPU launches!

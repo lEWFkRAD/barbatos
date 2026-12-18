@@ -52,7 +52,7 @@ struct Counts {
 }
 
 #[derive(Default)]
-pub(crate) struct Probe(Option<Box<BTreeMap<Shape, Counts>>>);
+pub(crate) struct Probe(Option<BTreeMap<Shape, Counts>>);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Sample {
@@ -91,7 +91,7 @@ impl Probe {
         Self::new(std::env::var("BARBATOS_QWEN4_GRAPH_PROBE").as_deref() == Ok("1"))
     }
     fn new(enabled: bool) -> Self {
-        Self(enabled.then(Box::default))
+        Self(enabled.then(BTreeMap::new))
     }
     #[inline]
     pub(crate) fn hit(&mut self, shape: Shape) {

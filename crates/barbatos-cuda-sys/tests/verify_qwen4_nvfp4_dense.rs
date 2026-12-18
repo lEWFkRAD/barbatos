@@ -53,7 +53,7 @@ fn ue4m3_to_f32(code: u8) -> f32 {
 
 fn ue4m3_round(x: f32) -> u8 {
     let x = x.min(448.0);
-    if !(x > 0.0) {
+    if x.is_nan() || x <= 0.0 {
         return 0;
     }
     let (mut lo, mut hi) = (0usize, 127usize);

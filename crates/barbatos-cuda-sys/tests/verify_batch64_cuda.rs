@@ -8,6 +8,7 @@
 //!   - barbatos_qwen4_gemm_preq_batch64_f32
 //!   - barbatos_qwen4_gemm_q6_batch64_f32
 //!   - barbatos_bf16_gemm_64_f32
+//!
 //! Each is checked at rows = [33, 48, 63, 64] against a 1-row reference,
 //! with bit-exact CUDA graph replay, tail canaries, and rows = 24/65 rejection.
 //! It also times native OMMA.SF.16864 MoE vs FP16-dequant MoE at B = 32, 48, 64.
@@ -1065,7 +1066,7 @@ fn test_moe_decode_bench(stream: &CudaStream) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires CUDA GPU (batch64 parity and microbenchmark)"]
 fn wide_verify_batch64_cuda_parity_and_bench() {
     assert!(device_count().unwrap_or(0) > 0, "no CUDA device available");
     init_device(0).unwrap();

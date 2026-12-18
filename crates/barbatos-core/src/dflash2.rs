@@ -121,7 +121,7 @@ fn upload_q8_soa(
         .ok_or_else(|| anyhow!("missing dflash2 Q8_0 tensor '{name}'"))?;
     let bytes = spec.bytes as usize;
     ensure!(
-        bytes % 34 == 0,
+        bytes.is_multiple_of(34),
         "dflash2 Q8_0 tensor '{name}' byte length {bytes} is not a multiple of 34"
     );
     let mut raw = vec![0u8; bytes];
@@ -459,7 +459,7 @@ impl Dflash2SlotState {
     pub fn can_draft(&self, pos: usize) -> bool {
         let p = pos as i64;
         let has_ctx = self.lo == 0 || (self.hi - self.lo) >= 64;
-        has_ctx && p >= 1 && p - 1 < self.hi && p - 1 >= self.lo
+        has_ctx && p >= 1 && p - 1 < self.hi && p > self.lo
     }
 }
 
@@ -1202,8 +1202,8 @@ impl Dflash2Runtime {
             let mut best_tps = -1.0f32;
             let mut cum = 1.0f32;
             let mut exp_toks = 1.0f32;
-            for i in 0..out.len() {
-                cum *= confs[i];
+            for (i, &conf) in confs.iter().enumerate().take(out.len()) {
+                cum *= conf;
                 exp_toks += cum;
                 let d = i + 1;
                 for &(bd, base_ms) in &BUCKETS {

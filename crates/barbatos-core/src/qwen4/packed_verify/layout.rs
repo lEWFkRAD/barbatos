@@ -217,7 +217,7 @@ pub fn pack_layout(depths: &[u8], pos0s: &[u32]) -> Result<PackedLayout, &'stati
 #[cfg(test)]
 pub fn row_of(layout: &PackedLayout, lane: usize, offset: usize) -> Result<usize, &'static str> {
     let lp = layout.lanes.get(lane).ok_or("lane out of range")?;
-    if offset >= 1 + lp.depth {
+    if offset > lp.depth {
         return Err("offset out of range");
     }
     Ok(lp.anchor_row + offset)
@@ -369,7 +369,7 @@ pub fn uniform_layout(k_steps: usize, b_len: usize) -> Result<PackedLayout, &'st
     if !(1..=MAX_K).contains(&k_steps) {
         return Err("k_steps out of range");
     }
-    if b_len < 1 || b_len > MAX_B {
+    if !(1..=MAX_B).contains(&b_len) {
         return Err("b_len out of range");
     }
     let depths = vec![(k_steps - 1) as u8; b_len];
@@ -395,9 +395,9 @@ mod tests {
         let need = 1 + drafts.len();
         let mut t = Vec::with_capacity(need);
         let mut all = true;
-        for i in 0..drafts.len() {
+        for (i, &d) in drafts.iter().enumerate() {
             if mask & (1 << i) != 0 {
-                t.push(drafts[i]);
+                t.push(d);
             } else {
                 t.push(999);
                 all = false;
@@ -574,14 +574,14 @@ mod tests {
         // with zero drafts still exceeds 24 rows.
         let mut v = vec![1u8; 12];
         v.push(0);
-        assert!(pack_layout(&v, &vec![0u32; 13]).is_err());
+        assert!(pack_layout(&v, &[0u32; 13]).is_err());
     }
 
     #[test]
     fn rejection_and_mixed_lengths() {
         // Mixed lengths: lane 0 depth 3, lane 1 depth 0, lane 2 depth 1.
         let layout = pack_layout(&[3u8, 0u8, 1u8], &[0u32, 100u32, 200u32]).unwrap();
-        assert_eq!(layout.rows, (1 + 3) + (1 + 0) + (1 + 1));
+        assert_eq!(layout.rows, (1 + 3) + 1 + (1 + 1));
         assert_eq!(layout.snaps, 4);
         assert_eq!(row_of(&layout, 0, 0).unwrap(), 0);
         assert_eq!(row_of(&layout, 1, 0).unwrap(), 4);

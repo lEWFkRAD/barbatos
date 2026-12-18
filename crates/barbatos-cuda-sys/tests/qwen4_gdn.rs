@@ -1648,7 +1648,7 @@ fn cuda_qwen4_component_profile_bench() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "heavy GPU microbenchmark (C=18 GDN components)"]
 fn cuda_qwen4_c18_component_bench() {
     if device_count().unwrap_or(0) <= 0 {
         return;
@@ -1934,9 +1934,9 @@ fn cuda_qwen4_hc_c18_mma_parity() {
         let nb = in_d / 32;
         let mut buf = vec![0u8; out_d * in_d + out_d * nb * 2];
         let mut st = seed;
-        for i in 0..(out_d * in_d) {
+        for slot in buf.iter_mut().take(out_d * in_d) {
             st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
-            buf[i] = (((st >> 56) as i8) / 3) as u8;
+            *slot = (((st >> 56) as i8) / 3) as u8;
         }
         let d_off = out_d * in_d;
         let scales: [u16; 4] = [0x2400, 0x2600, 0x2800, 0x2A00]; // small positive FP16 scales
@@ -2447,7 +2447,7 @@ fn cuda_sample_topkp_and_batch_gdn_parity() {
         )
     })
     .unwrap();
-    for b in 0..batch {
+    for (b, ssm_slot) in ssm_ref.iter_mut().enumerate().take(batch) {
         check(unsafe {
             ffi::barbatos_qwen4_gdn_recurrence_f32(
                 (d_silu_r.as_ptr() as *const f32).add(b * cdim),
@@ -2455,7 +2455,7 @@ fn cuda_sample_topkp_and_batch_gdn_parity() {
                 (d_beta.as_ptr() as *const f32).add(b * nv),
                 d_a.as_ptr() as *const f32,
                 d_dt.as_ptr() as *const f32,
-                ssm_ref[b].as_mut_ptr() as *mut f32,
+                ssm_slot.as_mut_ptr() as *mut f32,
                 (d_out_r.as_mut_ptr() as *mut f32).add(b * nv * hd),
                 1,
                 nk as i32,
@@ -2553,7 +2553,7 @@ fn check_gdn_commit_shape(stream: &CudaStream, batch: usize, k_steps: usize) {
         let mut d = DeviceBuf::alloc(v.len() * 4).unwrap();
         d.copy_from_host_async(
             unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) },
-            &stream,
+            stream,
         )
         .unwrap();
         d
@@ -2596,19 +2596,19 @@ fn check_gdn_commit_shape(stream: &CudaStream, batch: usize, k_steps: usize) {
                     conv_ptrs_h.as_ptr() as *const u8,
                     n_lin * batch * 8,
                 ),
-                &stream,
+                stream,
             )
             .unwrap();
         d_ssm_ptrs
             .copy_from_host_async(
                 std::slice::from_raw_parts(ssm_ptrs_h.as_ptr() as *const u8, n_lin * batch * 8),
-                &stream,
+                stream,
             )
             .unwrap();
         d_keep
             .copy_from_host_async(
                 std::slice::from_raw_parts(keep_lens.as_ptr() as *const u8, batch * 4),
-                &stream,
+                stream,
             )
             .unwrap();
     }
@@ -2664,8 +2664,8 @@ fn check_gdn_commit_shape(stream: &CudaStream, batch: usize, k_steps: usize) {
             let idx = lin * batch + b;
             let mut tmp_c = DeviceBuf::alloc(conv_elems * 4).unwrap();
             let mut tmp_s = DeviceBuf::alloc(ssm_elems * 4).unwrap();
-            tmp_c.copy_from_device_async(&conv_r[idx], &stream).unwrap();
-            tmp_s.copy_from_device_async(&ssm_r[idx], &stream).unwrap();
+            tmp_c.copy_from_device_async(&conv_r[idx], stream).unwrap();
+            tmp_s.copy_from_device_async(&ssm_r[idx], stream).unwrap();
             unsafe {
                 check(ffi::barbatos_qwen4_gdn_conv1d_silu_f32(
                     (d_qkv.as_ptr() as *const f32).add(b * k_steps * cdim),
@@ -2700,13 +2700,13 @@ fn check_gdn_commit_shape(stream: &CudaStream, batch: usize, k_steps: usize) {
             d_out_b
                 .copy_to_host_async(
                     std::slice::from_raw_parts_mut(hb.as_mut_ptr() as *mut u8, hb.len() * 4),
-                    &stream,
+                    stream,
                 )
                 .unwrap();
             d_out_r
                 .copy_to_host_async(
                     std::slice::from_raw_parts_mut(hr.as_mut_ptr() as *mut u8, hr.len() * 4),
-                    &stream,
+                    stream,
                 )
                 .unwrap();
         }
@@ -2753,9 +2753,9 @@ fn check_gdn_commit_shape(stream: &CudaStream, batch: usize, k_steps: usize) {
     let mut max_ssm_err = 0.0f32;
     let mut max_conv_err = 0.0f32;
     for lin in 0..n_lin {
-        for b in 0..batch {
+        for (b, &kl_i32) in keep_lens.iter().enumerate().take(batch) {
             let idx = lin * batch + b;
-            let kl = keep_lens[b] as usize;
+            let kl = kl_i32 as usize;
             unsafe {
                 check(ffi::barbatos_qwen4_gdn_conv1d_silu_f32(
                     (d_qkv.as_ptr() as *const f32).add(b * k_steps * cdim),
@@ -2794,7 +2794,7 @@ fn check_gdn_commit_shape(stream: &CudaStream, batch: usize, k_steps: usize) {
                             sb.as_mut_ptr() as *mut u8,
                             ssm_elems * 4,
                         ),
-                        &stream,
+                        stream,
                     )
                     .unwrap();
                 ssm_r[idx]
@@ -2803,7 +2803,7 @@ fn check_gdn_commit_shape(stream: &CudaStream, batch: usize, k_steps: usize) {
                             sr.as_mut_ptr() as *mut u8,
                             ssm_elems * 4,
                         ),
-                        &stream,
+                        stream,
                     )
                     .unwrap();
                 conv_b[idx]
@@ -2812,7 +2812,7 @@ fn check_gdn_commit_shape(stream: &CudaStream, batch: usize, k_steps: usize) {
                             cb.as_mut_ptr() as *mut u8,
                             conv_elems * 4,
                         ),
-                        &stream,
+                        stream,
                     )
                     .unwrap();
                 conv_r[idx]
@@ -2821,7 +2821,7 @@ fn check_gdn_commit_shape(stream: &CudaStream, batch: usize, k_steps: usize) {
                             cr.as_mut_ptr() as *mut u8,
                             conv_elems * 4,
                         ),
-                        &stream,
+                        stream,
                     )
                     .unwrap();
             }
@@ -2885,7 +2885,7 @@ fn qwen4_gdn_fused_vsplit_norm_gate_q8_parity_graph_and_bench() {
 
     let dequant_q8 = |raw: &[u8]| -> Vec<f32> {
         let mut out = Vec::with_capacity((raw.len() / 48) * 32);
-        for blk in raw.chunks_exact(48) {
+        for blk in raw.as_chunks::<48>().0 {
             let d = f32::from_le_bytes(blk[32..36].try_into().unwrap());
             for &b in &blk[..32] {
                 out.push((b as i8 as f32) * d);
@@ -3604,7 +3604,7 @@ fn qwen4_gdn_fused_vsplit_norm_gate_q8_parity_graph_and_bench() {
                 max_err_bs < 1e-5,
                 "BatchSpec log fp16={fp16_state} {vs_label}: max_err={max_err_bs}"
             );
-            for (i, (a, b)) in hf_bs.chunks_exact(48).zip(hg_bs.chunks_exact(48)).enumerate() {
+            for (i, (a, b)) in hf_bs.as_chunks::<48>().0.iter().zip(hg_bs.as_chunks::<48>().0.iter()).enumerate() {
                 assert_eq!(
                     &a[..36],
                     &b[..36],

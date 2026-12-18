@@ -825,7 +825,7 @@ async fn status(
             }
             let (cb_steps, cb_toks) = q.qwen4.continuous_batch_stats();
             let (df_steps, df_acc, _, _) = q.qwen4.dflash2_stats().unwrap_or((0, 0, 0, 0));
-            return Json(json!({
+            Json(json!({
                 "status": "ok",
                 "ok": true,
                 "loaded": true,
@@ -863,7 +863,7 @@ async fn status(
                         "continuous_batch_tokens": cb_toks,
                     }
                 }
-            }));
+            }))
         }
         ServerBackend::Engine(engine) => {
             let eng = Arc::clone(engine);
@@ -2120,9 +2120,7 @@ fn validate_chat_request(
     if req.messages.is_empty() {
         return Err(("empty_messages", "messages must not be empty".to_string()));
     }
-    if let Err(e) = parse_response_format(req.response_format.as_ref()) {
-        return Err(e);
-    }
+    parse_response_format(req.response_format.as_ref())?;
     if let Some(temp) = req.temperature {
         if !temp.is_finite() || temp < 0.0 {
             return Err((
@@ -2451,7 +2449,7 @@ async fn chat_completions(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "invalid_image",
-                &e.to_string(),
+                e.to_string(),
             )
             .into_response();
         }

@@ -33,9 +33,9 @@ fn build_q8_soa(out_d: usize, in_d: usize, seed: u64) -> Vec<u8> {
     let nb = in_d / 32;
     let mut buf = vec![0u8; out_d * in_d + out_d * nb * 2];
     let mut st = seed;
-    for i in 0..(out_d * in_d) {
+    for slot in buf.iter_mut().take(out_d * in_d) {
         st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
-        buf[i] = (((st >> 56) as i8) / 3) as u8;
+        *slot = (((st >> 56) as i8) / 3) as u8;
     }
     let d_off = out_d * in_d;
     let scales: [u16; 4] = [0x2400, 0x2600, 0x2800, 0x2A00];
@@ -167,6 +167,7 @@ fn check_f32_exact(label: &str, got: &[f32], exp: &[f32]) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_outputs(
     label: &str,
     rows: usize,
@@ -201,6 +202,7 @@ fn check_outputs(
     check_q8_vs_ref(&format!("{label} q8"), &q, &qr, blocks);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch(
     verify: bool,
     rows: usize,
@@ -360,9 +362,8 @@ fn run_case(
             untouched(legacy, if verify { 0 } else { written }, stream);
             let after = read_bytes(acts, acts0.len(), stream);
             let bound = if verify { written } else { 0 };
-            assert_eq!(
-                &after[bound..] == &acts0[bound..],
-                true,
+            assert!(
+                after[bound..] == acts0[bound..],
                 "{base} activation tail changed"
             );
         };
@@ -493,7 +494,7 @@ fn run_case(
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires CUDA GPU (HC wide parity test)"]
 fn wide_verify_hc_parity() {
     assert!(device_count().unwrap() > 0, "no CUDA device available");
     init_device(0).unwrap();

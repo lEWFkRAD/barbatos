@@ -60,9 +60,7 @@ impl NgramTable {
             // Release multi-MiB backing memory back to the allocator on slot reset.
             self.buckets = Vec::new();
         } else {
-            for b in &mut self.buckets {
-                *b = [0; 4];
-            }
+            self.buckets.fill([0; 4]);
         }
     }
 
@@ -163,7 +161,7 @@ impl NgramTable {
         let tail_len = history.len();
         let pre_len = gram - 1;
         let max_i = tail_len.saturating_sub(gram + 1);
-        let min_avail = n_drafts.min(3).max(1);
+        let min_avail = n_drafts.clamp(1, 3);
         let mask = self.buckets.len() - 1;
         let bucket = &self.buckets[(h64 as usize) & mask];
         let tag = h64 >> 24;
@@ -300,14 +298,10 @@ impl PromptLookupIndex {
 
         if need_rebuild {
             if !grew6 {
-                for b in &mut self.gram6.buckets {
-                    *b = [0; 4];
-                }
+                self.gram6.buckets.fill([0; 4]);
             }
             if !grew4 {
-                for b in &mut self.gram4.buckets {
-                    *b = [0; 4];
-                }
+                self.gram4.buckets.fill([0; 4]);
             }
             self.index_range(history, 0);
         } else if new_len > self.indexed_len {
@@ -377,7 +371,7 @@ impl PromptLookupIndex {
         const GRAM3_TAIL_WINDOW: usize = 4096;
         let p0 = history[tail_len - 2];
         let p1 = history[tail_len - 1];
-        let min_avail = n_drafts.min(3).max(1);
+        let min_avail = n_drafts.clamp(1, 3);
         let max_i = tail_len.saturating_sub(3 + min_avail);
         let start = tail_len.saturating_sub(GRAM3_TAIL_WINDOW);
         if max_i < start {

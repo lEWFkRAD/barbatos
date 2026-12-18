@@ -320,6 +320,7 @@ impl Qwen4PeerRuntime {
     ///   - `B = 7..=8` (opt-in only): 2 drafts, K=3; overrides respect the row cap.
     ///   - `B = 2..=6`: 3 drafts (`K=4`, peak aggregate + per-lane tok/s across C=2..6 with fused 6-launch tap commit)
     /// - `B > df2_max_batch` -> 0 drafts (`K=1`, no tap commit overhead)
+    ///
     /// Explicit `BARBATOS_QWEN4_BATCH_DRAFTS=0..3` still overrides `B >= 2` when `B <= df2_max_batch`.
     pub(crate) fn adaptive_batch_draft_cap(
         b_len: usize,
@@ -1127,6 +1128,7 @@ impl Qwen4PeerRuntime {
             let policy_cap =
                 Self::adaptive_batch_draft_cap(b_len, self.df2_max_batch, env_d_override);
             let min_drafts = min_req_drafts.min(policy_cap);
+            #[allow(clippy::large_enum_variant)]
             enum BatchExecOut {
                 SingleToks([u32; crate::qwen4::QWEN4_MAX_BATCH_DECODE_CAP]),
                 Spec(Vec<crate::qwen4::Qwen4SpecStepResult>),
@@ -1331,9 +1333,6 @@ impl Qwen4PeerRuntime {
         }
     }
 
-    /// Return `(total_steps, total_accepted_tokens, graph_captures, graph_replays)` if DFlash2 is attached.
-
-
     pub fn num_slots(&self) -> usize {
         self.slots.len()
     }
@@ -1482,9 +1481,9 @@ impl Qwen4PeerRuntime {
             let mut idle_candidates: Vec<(usize, bool, usize, u64, usize)> =
                 Vec::with_capacity(pool);
 
-            for i in 0..pool {
+            for (i, slot_mutex) in self.slots.iter().enumerate().take(pool) {
                 let eligible = i >= bg_slot_start;
-                if let Some(g) = self.slots[i].try_lock() {
+                if let Some(g) = slot_mutex.try_lock() {
                     if g.prefix_tokens.is_empty() && g.pooled_seed_snap.is_none() {
                         if eligible && first_empty.is_none() {
                             first_empty = Some(i);
@@ -1947,8 +1946,8 @@ impl Qwen4PeerRuntime {
         }
         let target_free = min_free.saturating_add(1024 * 1024 * 1024);
         let mut victims: Vec<(usize, bool, bool, u64, usize)> = Vec::new();
-        for i in 0..pool.min(self.slots.len()) {
-            if let Some(g) = self.slots[i].try_lock() {
+        for (i, slot_mutex) in self.slots.iter().enumerate().take(pool) {
+            if let Some(g) = slot_mutex.try_lock() {
                 let phys = g.kv_physical_bytes();
                 if g.vmm_paged && phys > 0 {
                     victims.push((
@@ -2626,8 +2625,8 @@ mod tests {
     }
 
     /// Lightweight CPU harness mirroring `Qwen4PeerRuntime`'s dedicated `"qwen4-batch-driver"`
-    /// state machine (`ReplySlot` park/unpark + selective `wake_target` + lock-free adaptive spin
-    /// + `catch_unwind` recovery + clean `Drop` join) so 64-thread concurrency, panic recovery,
+    /// state machine (`ReplySlot` park/unpark + selective `wake_target` + lock-free adaptive spin +
+    /// `catch_unwind` recovery + clean `Drop` join) so 64-thread concurrency, panic recovery,
     /// thread-leak-free shutdown, and scheduling latency can be verified without loading a 35B model.
     struct MockAsyncBatchDriver {
         q: Arc<std::sync::Mutex<MockDriverQueue>>,
@@ -3254,9 +3253,7 @@ fn select_decode_batch_with_policy(
     let bg_defer_cap = bg_defer_max_b.min(df2_max_batch);
     let defer_bg = if has_matching_prefill {
         false
-    } else if interactive_head {
-        (1 + interactive_compatible) <= bg_defer_cap
-    } else if promoted_due_bg && interactive_compatible > 0 {
+    } else if interactive_head || (promoted_due_bg && interactive_compatible > 0) {
         (1 + interactive_compatible) <= bg_defer_cap
     } else {
         false

@@ -677,9 +677,7 @@ impl Qwen4Executor {
                     pad1: 0,
                     pad2: 0,
                 };
-                for r in row_start..row_end {
-                    descs_slice[r] = desc;
-                }
+                descs_slice[row_start..row_end].fill(desc);
             }
         }
         if cursor > 0 {

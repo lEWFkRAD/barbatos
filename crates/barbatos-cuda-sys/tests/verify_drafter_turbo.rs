@@ -74,8 +74,8 @@ fn dequant_smem_q8_1(buf: &[u8]) -> Vec<f32> {
     for blk in 0..n_blks {
         let b = &buf[blk * 48..(blk + 1) * 48];
         let d = f32::from_le_bytes([b[32], b[33], b[34], b[35]]);
-        for j in 0..32 {
-            out.push((b[j] as i8) as f32 * d);
+        for &byte in b.iter().take(32) {
+            out.push((byte as i8) as f32 * d);
         }
     }
     out
@@ -137,13 +137,13 @@ fn tc_gqa8_attn_parity_graph_invalid_and_bench() {
         // Shift starting position per lane so every lane has distinct KV data without allocating 64 MiB on host.
         let shift = (b * 257 * KV_HEADS * HDIM) % ring_elems;
         let split_b = (ring_elems - shift) * 2;
-        kr.copy_range_h2d_async(0, &u16_as_bytes(&k_host[shift..]), &stream).unwrap();
+        kr.copy_range_h2d_async(0, u16_as_bytes(&k_host[shift..]), &stream).unwrap();
         if shift > 0 {
-            kr.copy_range_h2d_async(split_b, &u16_as_bytes(&k_host[..shift]), &stream).unwrap();
+            kr.copy_range_h2d_async(split_b, u16_as_bytes(&k_host[..shift]), &stream).unwrap();
         }
-        vr.copy_range_h2d_async(0, &u16_as_bytes(&v_host[shift..]), &stream).unwrap();
+        vr.copy_range_h2d_async(0, u16_as_bytes(&v_host[shift..]), &stream).unwrap();
         if shift > 0 {
-            vr.copy_range_h2d_async(split_b, &u16_as_bytes(&v_host[..shift]), &stream).unwrap();
+            vr.copy_range_h2d_async(split_b, u16_as_bytes(&v_host[..shift]), &stream).unwrap();
         }
         k_rings.push(kr);
         v_rings.push(vr);
@@ -789,14 +789,14 @@ fn invmap_penalties_gather_and_nvfp4_fc10240_parity() {
     const ROWS: usize = 3;
     let mut col_map = vec![0i32; N_COLS];
     let mut tok_to_col = vec![-1i32; N_VOCAB];
-    for c in 0..N_COLS {
+    for (c, col_slot) in col_map.iter_mut().enumerate().take(N_COLS) {
         // Non-trivial permutation mixing low IDs, mid IDs, and high "special" IDs
         let tok = if c >= N_COLS - 32 {
             (N_VOCAB - 32) + (c - (N_COLS - 32))
         } else {
             (c * 7 + 3) % (N_VOCAB - 32)
         };
-        col_map[c] = tok as i32;
+        *col_slot = tok as i32;
         tok_to_col[tok] = c as i32;
     }
 
