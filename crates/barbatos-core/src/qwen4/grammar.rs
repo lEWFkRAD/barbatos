@@ -116,10 +116,97 @@ enum SchemaKind {
         additional_properties: bool,
     },
     EnumLiterals(Vec<String>),
+    /// Nullable wrapper (`"type": ["T", "null"]` or `anyOf`/`oneOf` with `null`).
+    Nullable(Arc<SchemaKind>),
+}
+
+fn resolve_local_json_pointer<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> {
+    let rest = pointer.strip_prefix("#/")?;
+    let mut cur = root;
+    for raw_seg in rest.split('/') {
+        let seg = raw_seg.replace("~1", "/").replace("~0", "~");
+        cur = cur.get(&seg)?;
+    }
+    Some(cur)
 }
 
 impl SchemaKind {
     fn from_value(v: &Value) -> Arc<Self> {
+        Self::from_value_with_root(v, v, 0)
+    }
+
+    fn from_value_with_root(v: &Value, root: &Value, depth: usize) -> Arc<Self> {
+        if depth > 16 {
+            return Arc::new(SchemaKind::Any);
+        }
+        // Resolve local JSON Pointer `$ref` (`#/$defs/...` or `#/definitions/...`).
+        if let Some(ref_ptr) = v.get("$ref").and_then(|r| r.as_str()) {
+            if let Some(target) = resolve_local_json_pointer(root, ref_ptr) {
+                return Self::from_value_with_root(target, root, depth + 1);
+            }
+            return Arc::new(SchemaKind::Any);
+        }
+        // Handle `"const": <literal>`.
+        if let Some(c) = v.get("const") {
+            if let Some(s) = c.as_str() {
+                return Arc::new(SchemaKind::String {
+                    enum_values: Some(vec![s.to_string()]),
+                });
+            }
+            return Arc::new(SchemaKind::EnumLiterals(vec![c.to_string()]));
+        }
+        // Handle `"anyOf"` / `"oneOf"` (especially nullable `[T, {"type": "null"}]` and enum unions).
+        if let Some(branches) = v
+            .get("anyOf")
+            .or_else(|| v.get("oneOf"))
+            .and_then(|b| b.as_array())
+        {
+            let mut has_null = false;
+            let mut non_null: Vec<Arc<SchemaKind>> = Vec::new();
+            for b in branches {
+                let compiled = Self::from_value_with_root(b, root, depth + 1);
+                if matches!(compiled.as_ref(), SchemaKind::Null) {
+                    has_null = true;
+                } else {
+                    non_null.push(compiled);
+                }
+            }
+            if non_null.len() == 1 && has_null {
+                return Arc::new(SchemaKind::Nullable(non_null.remove(0)));
+            }
+            if non_null.len() == 1 && !has_null {
+                return non_null.remove(0);
+            }
+            if !non_null.is_empty()
+                && non_null.iter().all(|s| {
+                    matches!(
+                        s.as_ref(),
+                        SchemaKind::String {
+                            enum_values: Some(_)
+                        }
+                    )
+                })
+            {
+                let mut merged = Vec::new();
+                for s in &non_null {
+                    if let SchemaKind::String {
+                        enum_values: Some(vals),
+                    } = s.as_ref()
+                    {
+                        merged.extend(vals.iter().cloned());
+                    }
+                }
+                let inner = Arc::new(SchemaKind::String {
+                    enum_values: Some(merged),
+                });
+                return if has_null {
+                    Arc::new(SchemaKind::Nullable(inner))
+                } else {
+                    inner
+                };
+            }
+            return Arc::new(SchemaKind::Any);
+        }
         if let Some(arr) = v.get("enum").and_then(|e| e.as_array()) {
             let all_strings = arr.iter().all(|x| x.is_string());
             if all_strings && !arr.is_empty() {
@@ -136,6 +223,25 @@ impl SchemaKind {
                 return Arc::new(SchemaKind::EnumLiterals(lits));
             }
         }
+        // Handle nullable array type: `"type": ["string", "null"]`.
+        if let Some(ty_arr) = v.get("type").and_then(|t| t.as_array()) {
+            let strs: Vec<&str> = ty_arr.iter().filter_map(|x| x.as_str()).collect();
+            let has_null = strs.contains(&"null");
+            let non_null: Vec<&str> = strs.into_iter().filter(|&t| t != "null").collect();
+            if non_null.len() == 1 {
+                let mut clone = v.clone();
+                if let Some(m) = clone.as_object_mut() {
+                    m.insert("type".to_string(), Value::String(non_null[0].to_string()));
+                }
+                let inner = Self::from_value_with_root(&clone, root, depth + 1);
+                return if has_null {
+                    Arc::new(SchemaKind::Nullable(inner))
+                } else {
+                    inner
+                };
+            }
+            return Arc::new(SchemaKind::Any);
+        }
         let ty = v.get("type").and_then(|t| t.as_str());
         match ty {
             Some("null") => Arc::new(SchemaKind::Null),
@@ -146,7 +252,7 @@ impl SchemaKind {
             Some("array") => {
                 let items = v
                     .get("items")
-                    .map(Self::from_value)
+                    .map(|item| Self::from_value_with_root(item, root, depth + 1))
                     .unwrap_or_else(|| Arc::new(SchemaKind::Any));
                 Arc::new(SchemaKind::Array { items })
             }
@@ -154,7 +260,10 @@ impl SchemaKind {
                 let mut properties = Vec::new();
                 if let Some(obj) = v.get("properties").and_then(|p| p.as_object()) {
                     for (k, prop_v) in obj {
-                        properties.push((k.clone(), Self::from_value(prop_v)));
+                        properties.push((
+                            k.clone(),
+                            Self::from_value_with_root(prop_v, root, depth + 1),
+                        ));
                     }
                 }
                 let required = v
@@ -182,7 +291,7 @@ impl SchemaKind {
                     if let Some(m) = clone.as_object_mut() {
                         m.insert("type".to_string(), Value::String("object".to_string()));
                     }
-                    return Self::from_value(&clone);
+                    return Self::from_value_with_root(&clone, root, depth + 1);
                 }
                 Arc::new(SchemaKind::Any)
             }
@@ -496,6 +605,10 @@ impl JsonGrammarState {
                         mask[b as usize] = true;
                     }
                 }
+            }
+            SchemaKind::Nullable(inner) => {
+                mask[b'n' as usize] = true;
+                self.mark_value_start_bytes(inner, mask);
             }
         }
     }
@@ -1019,6 +1132,16 @@ impl JsonGrammarState {
     }
 
     fn start_value_byte(&mut self, b: u8, schema: Arc<SchemaKind>) -> bool {
+        if let SchemaKind::Nullable(inner) = schema.as_ref() {
+            if b == b'n' {
+                self.phase = AutomatonPhase::InLiteral {
+                    target: b"null",
+                    pos: 1,
+                };
+                return true;
+            }
+            return self.start_value_byte(b, Arc::clone(inner));
+        }
         let can_nest = self.stack.len() < MAX_JSON_DEPTH;
         let allow_obj = matches!(schema.as_ref(), SchemaKind::Any | SchemaKind::Object { .. });
         let allow_arr = matches!(schema.as_ref(), SchemaKind::Any | SchemaKind::Array { .. });
@@ -1530,5 +1653,50 @@ mod tests {
             assert!(g.step_byte(b));
         }
         assert!(g.is_complete());
+    }
+
+    #[test]
+    fn json_schema_supports_refs_defs_const_and_nullable_unions() {
+        let schema = json!({
+            "$defs": {
+                "Item": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "const": "widget" },
+                        "note": { "type": ["string", "null"] }
+                    },
+                    "required": ["kind", "note"],
+                    "additionalProperties": false
+                }
+            },
+            "type": "object",
+            "properties": {
+                "primary": { "anyOf": [{ "$ref": "#/$defs/Item" }, { "type": "null" }] }
+            },
+            "required": ["primary"],
+            "additionalProperties": false
+        });
+        let spec = ResponseFormatSpec::JsonSchema {
+            name: "s".into(),
+            schema,
+        };
+        let mut g1 = JsonGrammarState::from_spec(&spec).unwrap();
+        for &b in br#"{"primary":{"kind":"widget","note":null}}"# {
+            assert!(g1.step_byte(b), "failed at byte {}", b as char);
+        }
+        assert!(g1.is_complete());
+
+        let mut g2 = JsonGrammarState::from_spec(&spec).unwrap();
+        for &b in br#"{"primary":null}"# {
+            assert!(g2.step_byte(b), "failed at byte {}", b as char);
+        }
+        assert!(g2.is_complete());
+
+        // Wrong const value must be rejected.
+        let mut g3 = JsonGrammarState::from_spec(&spec).unwrap();
+        let ok = br#"{"primary":{"kind":"other","note":null}}"#
+            .iter()
+            .all(|&b| g3.step_byte(b));
+        assert!(!ok, "const mismatch must be rejected");
     }
 }
