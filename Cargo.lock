@@ -223,7 +223,6 @@ dependencies = [
  "axum",
  "barbatos-core",
  "barbatos-cuda-sys",
- "barbatos-kv",
  "barbatos-loader",
  "barbatos-rsi",
  "barbatos-tir",

@@ -5083,39 +5083,7 @@ int32_t barbatos_moe_forward_nvfp4_1row_prezeroed(
         n_embd, n_ff, k);
 }
 
-extern "C" int32_t barbatos_moe_prefill_fp4_enabled(void);
-extern "C" int32_t barbatos_moe_prefill_fp4_decode_enabled(void);
-extern "C" int32_t barbatos_moe_prefill_mxf4_f32(
-    const float* x_f32,
-    const int32_t* expert_ids,
-    const float* expert_weights,
-    const uint64_t* expert_ptrs,
-    float* scratch_h_f32,
-    float* out_f32,
-    void* scratch_aux,
-    size_t scratch_bytes,
-    int32_t rows,
-    int32_t n_embd,
-    int32_t n_ff,
-    int32_t k,
-    float gate_softcap,
-    float up_softcap,
-    void* stream
-);
-extern "C" int32_t barbatos_moe_prefill_mxf4_prepped_f32(
-    const float* expert_weights,
-    const uint64_t* expert_ptrs,
-    float* out_f32,
-    void* scratch_aux,
-    size_t scratch_bytes,
-    int32_t rows,
-    int32_t n_embd,
-    int32_t n_ff,
-    int32_t k,
-    float gate_softcap,
-    float up_softcap,
-    void* stream
-);
+#include "moe_mxf4_internal.cuh"
 
 int32_t barbatos_moe_forward_overlay(
     const float* x_f32,
