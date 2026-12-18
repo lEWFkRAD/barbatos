@@ -176,12 +176,12 @@ mod tests {
         let layout = layout_of(&depths);
         assert_eq!(packed_graph_key(&layout), (16, 24, 8));
         let descs = packed_lane_descs(&layout);
-        for i in 0..8 {
-            assert_eq!(descs[i], desc((2 * i) as i32, 2, i as i32));
+        for (i, &d) in descs.iter().enumerate().take(8) {
+            assert_eq!(d, desc((2 * i) as i32, 2, i as i32));
         }
-        for i in 8..16 {
+        for (i, &d) in descs.iter().enumerate().take(16).skip(8) {
             // Zero-draft lanes: row_len 1, snapshot base pinned at end of snaps.
-            assert_eq!(descs[i], desc((8 + i) as i32, 1, 8));
+            assert_eq!(d, desc((8 + i) as i32, 1, 8));
         }
         assert_eq!(
             packed_row_start_len(&layout),

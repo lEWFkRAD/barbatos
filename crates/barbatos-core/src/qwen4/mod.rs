@@ -814,9 +814,10 @@ impl Qwen4Executor {
         let _ = barbatos_cuda_sys::set_l2_persist_limit(32 * 1024 * 1024);
         let q8_bytes = exec.scratch.q8_act.bytes().min(16 * 1024 * 1024);
         if q8_bytes > 0 {
-            let _ = exec
-                .stream
-                .set_l2_persist(exec.scratch.q8_act.as_mut_ptr(), q8_bytes, 0.75);
+            let _ = unsafe {
+                exec.stream
+                    .set_l2_persist(exec.scratch.q8_act.as_mut_ptr(), q8_bytes, 0.75)
+            };
         }
         if let Ok(df_path) = std::env::var("BARBATOS_QWEN4_DFLASH2") {
             let trimmed = df_path.trim();

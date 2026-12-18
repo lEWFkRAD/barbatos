@@ -942,7 +942,7 @@ impl Qwen4PeerRuntime {
                 let mut best: Option<(usize, usize)> = None;
                 for (i, m) in self.slots.iter().enumerate() {
                     if let Some(s) = m.try_lock() {
-                        if s.pos > 0 && best.map_or(true, |(_, bp)| s.pos > bp) {
+                        if s.pos > 0 && best.is_none_or(|(_, bp)| s.pos > bp) {
                             best = Some((i, s.pos));
                         }
                     }
@@ -1022,6 +1022,7 @@ impl Qwen4PeerRuntime {
     /// Reads only the latest token row across the 10 base QSA full-attention layers (`L03..L39`):
     /// - NVFP4 KV: 10 layers × 64 B × 2 (K & V per-16-dim `[min, scale]` envelopes) = 1,280 bytes total.
     /// - FP8 KV:   10 layers × 512 B × 2 = 10,240 bytes total.
+    ///
     /// Reduces all activations across heads & 16-dim blocks into normalized `0..=100` / `-100..=100`
     /// neural energy/polarity bands (zero text, zero token IDs, zero reconstructible KV state).
     /// Single-lane (`C=1`) convenience wrapper for `maybe_sample_neural_pulse`.
@@ -1030,8 +1031,8 @@ impl Qwen4PeerRuntime {
         slot: &mut Qwen4SlotStateGpu,
         stream: &barbatos_cuda_sys::CudaStream,
     ) {
-        let mut refs = [slot];
-        self.maybe_sample_neural_pulse(&mut refs, stream);
+        let refs = [slot];
+        self.maybe_sample_neural_pulse(&refs, stream);
     }
 
     pub(super) fn maybe_sample_neural_pulse(

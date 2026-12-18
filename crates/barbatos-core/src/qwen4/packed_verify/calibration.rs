@@ -39,7 +39,7 @@ impl Key {
             Route::Plain => s == Shape::plain(b),
             Route::Packed => s.physical_rows > b && s.valid(b),
             Route::Uniform => {
-                if b < 2 || s.physical_rows % b != 0 || s.neural_lanes > b {
+                if b < 2 || !s.physical_rows.is_multiple_of(b) || s.neural_lanes > b {
                     return false;
                 }
                 let Some(d) = (s.physical_rows / b).checked_sub(1) else {

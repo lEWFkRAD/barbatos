@@ -167,7 +167,7 @@ impl Qwen4Tokenizer {
         } else {
             bail!("missing tokenizer/tiktoken.model and tokenizer/vocab.json in Qwen4 pack");
         }
-        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
         // Exact Qwen4 pat_str without lookahead (`\s+(?!\S)` is applied cleanly in `pretokenize_piece`).
         let pre_regex = Regex::new(

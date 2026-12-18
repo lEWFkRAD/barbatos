@@ -1241,7 +1241,7 @@ impl JsonGrammarState {
                 for &stop_id in &vocab.stop_tokens {
                     if (stop_id as usize) < n_logits {
                         let l = logits[stop_id as usize];
-                        if l.is_finite() && fallback_best.map_or(true, |(_, bl)| l > bl) {
+                        if l.is_finite() && fallback_best.is_none_or(|(_, bl)| l > bl) {
                             fallback_best = Some((stop_id, l));
                         }
                     }
@@ -1256,7 +1256,7 @@ impl JsonGrammarState {
                         continue;
                     }
                     let l = logits[tok_id as usize];
-                    if !l.is_finite() || fallback_best.map_or(false, |(_, bl)| l <= bl) {
+                    if !l.is_finite() || fallback_best.is_some_and(|(_, bl)| l <= bl) {
                         continue;
                     }
                     if self.is_valid_piece(vocab.bytes(tok_id)) {

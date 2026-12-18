@@ -816,7 +816,7 @@ fn read_f32_matrix(path: &Path) -> Result<Vec<f32>> {
         bytes.len()
     );
     let mut out = Vec::with_capacity(EXPERT_MATRIX_ELEMS);
-    for (idx, c) in bytes.chunks_exact(4).enumerate() {
+    for (idx, c) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
         ensure!(
             v.is_finite(),

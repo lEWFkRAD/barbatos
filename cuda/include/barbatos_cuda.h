@@ -47,6 +47,16 @@ int32_t barbatos_cuda_stream_destroy(void* stream);
 int32_t barbatos_cuda_stream_sync(void* stream);
 
 int32_t barbatos_cuda_malloc(void** out_ptr, size_t bytes);
+#ifdef __APPLE__
+int32_t barbatos_metal_mmap_file_buf(int32_t fd, uint64_t file_offset, size_t bytes, void** out_ptr);
+int32_t barbatos_metal_mmap_expert_slab(
+    int32_t fd,
+    uint64_t file_offset,
+    size_t n_expert,
+    size_t blob_bytes,
+    void** out_ptr
+);
+#endif
 int32_t barbatos_cuda_free(void* ptr);
 int32_t barbatos_cuda_malloc_pinned(void** out_ptr, size_t bytes);
 int32_t barbatos_cuda_free_pinned(void* ptr);
@@ -1780,6 +1790,198 @@ int32_t barbatos_qwen4_qsa_prep_all_batch_multi_nvfp4_f32(
     void* stream
 );
 
+int32_t barbatos_qwen4_qsa_kv_commit_nvfp4_f32(
+    const float* k_proj,
+    const float* v_proj,
+    const float* k_norm,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    uint8_t* k_scl,
+    uint8_t* v_scl,
+    int32_t rows,
+    int32_t pos_start,
+    int32_t max_ctx,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_kv_commit_dpos_nvfp4_f32(
+    const float* k_proj,
+    const float* v_proj,
+    const float* k_norm,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    uint8_t* k_scl,
+    uint8_t* v_scl,
+    int32_t rows,
+    const int32_t* pos_dev,
+    int32_t max_ctx,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_prep_all_1row_nvfp4_f32(
+    const float* q_proj,
+    const float* k_proj,
+    const float* v_proj,
+    const float* q_norm,
+    const float* k_norm,
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    float* q_out,
+    float* gate_out,
+    uint8_t* k_cache,
+    uint8_t* v_cache,
+    uint8_t* k_scl,
+    uint8_t* v_scl,
+    float* idx_q_out,
+    float* idx_k_raw_cache,
+    uint8_t* idx_k_blk_cache,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t max_ctx,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_prep_all_batch_nvfp4_f32(
+    const float* q_proj,
+    const float* k_proj,
+    const float* v_proj,
+    const float* q_norm,
+    const float* k_norm,
+    const float* idx_q_in,
+    const float* idx_k_in,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    float* q_out,
+    float* gate_out,
+    float* idx_q_out,
+    const void* slots_dev,
+    const int32_t* pos_dev,
+    int32_t b_len,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t n_rot,
+    float rope_theta,
+    float eps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_batch_nvfp4_f32(
+    const float* q,
+    const float* gate,
+    const float* idx_q,
+    const void* slots_dev,
+    void* out_q8,
+    void* split_scratch,
+    const int32_t* pos_dev,
+    int32_t b_len,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_1row_nvfp4_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const uint8_t* k_scl,
+    const uint8_t* v_scl,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    void* out_q8,
+    void* split_scratch,
+    int32_t pos_start,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_q8_dpos_nvfp4_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const uint8_t* k_scl,
+    const uint8_t* v_scl,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    void* out_q8,
+    void* split_scratch,
+    int32_t rows,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t budget,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_nvfp4_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const uint8_t* k_scl,
+    const uint8_t* v_scl,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    float* out,
+    void* split_scratch,
+    uint8_t* shadow_k,
+    uint8_t* shadow_v,
+    int32_t rows,
+    int32_t pos_start,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t budget,
+    void* stream
+);
+
+int32_t barbatos_qwen4_qsa_attn_gate_splitk_dpos_nvfp4_f32(
+    const float* q,
+    const float* gate,
+    const uint8_t* k_cache,
+    const uint8_t* v_cache,
+    const uint8_t* k_scl,
+    const uint8_t* v_scl,
+    const float* idx_q,
+    const uint8_t* idx_k_blk,
+    float* out,
+    void* split_scratch,
+    uint8_t* shadow_k,
+    uint8_t* shadow_v,
+    int32_t rows,
+    const int32_t* pos_dev,
+    int32_t n_head,
+    int32_t n_head_kv,
+    int32_t head_dim,
+    int32_t budget,
+    int32_t seq_cap,
+    void* stream
+);
+
 int32_t barbatos_qwen4_gdn_conv1d_silu_snap_f32(
     const float* qkv_in,
     const float* conv_w,
@@ -2154,15 +2356,6 @@ int32_t barbatos_qwen4_shexp_batch64_f32(
     int32_t rows, int32_t out_dim, int32_t n_ff, int32_t in_dim, void* stream);
 // Q8_0 preq GEMM for 25..=64 rows (out_dim >= 4096: nosmem<4>; else <1,4>).
 int32_t barbatos_qwen4_gemm_preq_batch64_f32(
-    const void* w_q8_soa,
-    const void* x_q8_1,
-    float* out_f32,
-    int32_t rows,
-    int32_t out_dim,
-    int32_t in_dim,
-    void* stream
-);
-int32_t barbatos_q8_0_soa_gemm_preq_batch64_f32(
     const void* w_q8_soa,
     const void* x_q8_1,
     float* out_f32,

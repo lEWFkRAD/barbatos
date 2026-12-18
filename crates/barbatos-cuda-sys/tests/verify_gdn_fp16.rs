@@ -27,7 +27,7 @@ fn f32_as_bytes(s: &[f32]) -> &[u8] {
 }
 
 fn bytes_as_f32(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(4)
+    b.as_chunks::<4>().0.iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
@@ -108,7 +108,7 @@ fn f32_to_f16_bytes(v: &[f32]) -> Vec<u8> {
 }
 
 fn f16_bytes_to_f32(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(2)
+    b.as_chunks::<2>().0.iter()
         .map(|c| f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
         .collect()
 }
@@ -427,6 +427,7 @@ fn make_ptr_table(bufs: &[DeviceBuf], stream: &CudaStream) -> DeviceBuf {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch_single(
     stream: &CudaStream,
     fp16: bool,
@@ -478,6 +479,7 @@ fn launch_single(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch_batch(
     stream: &CudaStream,
     fp16: bool,
@@ -944,6 +946,7 @@ fn test_wy32_prefill_parity(stream: &CudaStream) {
     assert!(max_s < 2.5e-3, "wy32 state max abs error {max_s} >= 2.5e-3");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_steps_pair(
     stream: &CudaStream,
     steps: usize,
@@ -1075,11 +1078,11 @@ fn test_tiny_and_mixed_1024_step_stress(stream: &CudaStream) {
     let cos_large = cosine_subset(&r32, &r16, |i| !tiny_blk(i));
     let mut max_tiny32 = 0.0f32;
     let mut max_large32 = 0.0f32;
-    for i in 0..STATE_ELEMS {
+    for (i, &val) in r32.iter().enumerate().take(STATE_ELEMS) {
         if tiny_blk(i) {
-            max_tiny32 = max_tiny32.max(r32[i].abs());
+            max_tiny32 = max_tiny32.max(val.abs());
         } else {
-            max_large32 = max_large32.max(r32[i].abs());
+            max_large32 = max_large32.max(val.abs());
         }
     }
     println!(
@@ -1182,7 +1185,7 @@ fn test_fused_norm_gate_q8_batch_parity(stream: &CudaStream) {
     let mut max_d_rel = 0.0f32;
     let mut dq32 = Vec::with_capacity((q8_bytes / Q8_BLOCK) * 32);
     let mut dq16 = Vec::with_capacity((q8_bytes / Q8_BLOCK) * 32);
-    for (b32, b16) in q8_32.chunks_exact(Q8_BLOCK).zip(q8_16.chunks_exact(Q8_BLOCK)) {
+    for (b32, b16) in q8_32.as_chunks::<Q8_BLOCK>().0.iter().zip(q8_16.as_chunks::<Q8_BLOCK>().0.iter()) {
         let d32 = f32::from_le_bytes(b32[32..36].try_into().unwrap());
         let d16 = f32::from_le_bytes(b16[32..36].try_into().unwrap());
         max_d_rel = max_d_rel.max((d32 - d16).abs() / d32.abs().max(1e-30));
@@ -1311,7 +1314,7 @@ fn bench_bandwidth(stream: &CudaStream) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires CUDA GPU (GDN FP16 state parity and microbenchmark)"]
 fn wide_verify_gdn_fp16_parity_and_bench() {
     if device_count().unwrap_or(0) <= 0 {
         eprintln!("no CUDA device available; skipping");

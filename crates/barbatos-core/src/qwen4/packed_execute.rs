@@ -53,7 +53,7 @@ impl Qwen4Executor {
             eligible[bi] = s
                 .pos
                 .checked_add(2)
-                .map_or(false, |end| end <= s.max_ctx && end <= max_supported_ctx)
+                .is_some_and(|end| end <= s.max_ctx && end <= max_supported_ctx)
                 && df2_ref.can_draft(&s.spec, s.pos);
         }
 
@@ -165,7 +165,7 @@ impl Qwen4Executor {
                         gpu_indices.len()
                     );
                 }
-                for (&bi, (d_ids, _scores)) in gpu_indices.iter().zip(batch_drafts.into_iter()) {
+                for (&bi, (d_ids, _scores)) in gpu_indices.iter().zip(batch_drafts) {
                     if d_ids.len() != 1 {
                         bail!(
                             "DFlash2 packed lane {bi}: expected 1 proposal, got {}",

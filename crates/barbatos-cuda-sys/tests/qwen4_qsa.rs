@@ -1059,8 +1059,8 @@ fn cuda_qwen4_qsa_c18_longctx_bench() {
         ("all18_150K", 150_000i32, 18usize),
     ] {
         let mut pos_h = vec![200i32; b_len];
-        for i in 0..n_long {
-            pos_h[i] = pos_long;
+        for pos_slot in pos_h.iter_mut().take(n_long) {
+            *pos_slot = pos_long;
         }
         d_pos
             .copy_from_host_async(
@@ -1304,7 +1304,7 @@ fn cuda_qwen4_qsa_nvfp4_storage_and_attention_parity() {
             d_v8.as_ptr() as *const u8,
             d_idx_q_out.as_ptr() as *const f32,
             d_blk8.as_ptr() as *const u8,
-            d_q8_a.as_mut_ptr() as *mut std::ffi::c_void,
+            d_q8_a.as_mut_ptr(),
             d_split.as_mut_ptr(),
             0,
             pos_last,
@@ -1325,7 +1325,7 @@ fn cuda_qwen4_qsa_nvfp4_storage_and_attention_parity() {
             d_vscl.as_ptr() as *const u8,
             d_idx_q_out.as_ptr() as *const f32,
             d_blk8.as_ptr() as *const u8,
-            d_q8_b.as_mut_ptr() as *mut std::ffi::c_void,
+            d_q8_b.as_mut_ptr(),
             d_split.as_mut_ptr(),
             0,
             pos_last,
@@ -2656,8 +2656,7 @@ fn cuda_qwen4_qsa_radix_topk_exact_parity() {
                     check(unsafe {
                         ffi::barbatos_cuda_memcpy_d2h_async(
                             raw_row.as_mut_ptr() as *mut std::ffi::c_void,
-                            d_split.as_ptr().add(r * row_stride + off_sel_blk)
-                                as *const std::ffi::c_void,
+                            d_split.as_ptr().add(r * row_stride + off_sel_blk),
                             raw_row.len(),
                             stream.raw(),
                         )
@@ -2752,7 +2751,7 @@ fn cuda_qwen4_qsa_radix_topk_exact_parity() {
             check(unsafe {
                 ffi::barbatos_cuda_memcpy_d2h_async(
                     raw_row.as_mut_ptr() as *mut std::ffi::c_void,
-                    d_split.as_ptr().add(r * row_stride + off_sel_blk) as *const std::ffi::c_void,
+                    d_split.as_ptr().add(r * row_stride + off_sel_blk),
                     raw_row.len(),
                     stream.raw(),
                 )
@@ -3168,7 +3167,7 @@ fn cuda_qwen4_qsa_splitk_64_parity_and_graph_replay() {
             d_q8_ref.copy_to_host_async(&mut b_eager, &stream).unwrap();
             d_q8_gr.copy_to_host_async(&mut b_gr, &stream).unwrap();
             stream.sync().unwrap();
-            for (bi, (ea, gr)) in b_eager.chunks_exact(48).zip(b_gr.chunks_exact(48)).enumerate() {
+            for (bi, (ea, gr)) in b_eager.as_chunks::<48>().0.iter().zip(b_gr.as_chunks::<48>().0.iter()).enumerate() {
                 assert_eq!(
                     &ea[..36], &gr[..36],
                     "BatchSpec K-row shared graph replay != eager batch_multi at blk={bi}!"
@@ -3176,7 +3175,7 @@ fn cuda_qwen4_qsa_splitk_64_parity_and_graph_replay() {
             }
             let mut max_scale_err = 0.0f32;
             let mut max_q_diff = 0i32;
-            for (rf, gr) in b_ref.chunks_exact(48).zip(b_gr.chunks_exact(48)) {
+            for (rf, gr) in b_ref.as_chunks::<48>().0.iter().zip(b_gr.as_chunks::<48>().0.iter()) {
                 let dr = f32::from_le_bytes(rf[32..36].try_into().unwrap());
                 let dg = f32::from_le_bytes(gr[32..36].try_into().unwrap());
                 max_scale_err = max_scale_err.max((dr - dg).abs());
@@ -3249,12 +3248,12 @@ fn cuda_qwen4_qsa_radix_indexer_microbench() {
     let mut d_pos = DeviceBuf::alloc(total_batch_rows * 4).unwrap();
 
     let mut slots_h = Vec::with_capacity(total_batch_rows);
-    for s in 0..b_slots {
+    for d_k_slot in d_k_slots.iter().take(b_slots) {
         let sl = QsaBatchSlot {
             k_cache: 0,
             v_cache: 0,
             idx_k_raw_cache: 0,
-            idx_k_blk_cache: d_k_slots[s].as_ptr() as u64,
+            idx_k_blk_cache: d_k_slot.as_ptr() as u64,
             max_ctx: max_ctx as i32,
             pad: 0,
             k_scl: 0,
@@ -3689,7 +3688,7 @@ fn qwen4_qsa_batch_spec_shared_kv_parity_graph_and_bench() {
                     let mut q_diff_count = 0usize;
                     let mut sum_sq = 0.0f64;
                     let mut n_elems = 0usize;
-                    for (bl, bs) in h_leg.chunks_exact(48).zip(h_shr.chunks_exact(48)) {
+                    for (bl, bs) in h_leg.as_chunks::<48>().0.iter().zip(h_shr.as_chunks::<48>().0.iter()) {
                         let dl = f32::from_le_bytes(bl[32..36].try_into().unwrap());
                         let ds = f32::from_le_bytes(bs[32..36].try_into().unwrap());
                         assert!(dl.is_finite() && ds.is_finite(), "non-finite Q8_1 scale!");
@@ -3817,7 +3816,7 @@ fn qwen4_qsa_batch_spec_shared_kv_parity_graph_and_bench() {
             d_q8_shr.copy_to_host_async(&mut h_e, &stream).unwrap();
             d_q8_gr.copy_to_host_async(&mut h_g, &stream).unwrap();
             stream.sync().unwrap();
-            for (bi, (a, b)) in h_e.chunks_exact(48).zip(h_g.chunks_exact(48)).enumerate() {
+            for (bi, (a, b)) in h_e.as_chunks::<48>().0.iter().zip(h_g.as_chunks::<48>().0.iter()).enumerate() {
                 assert_eq!(&a[..36], &b[..36], "CUDA Graph replay mismatch pset={pi} blk={bi}");
             }
         }
@@ -3833,6 +3832,7 @@ fn qwen4_qsa_batch_spec_shared_kv_parity_graph_and_bench() {
     eprintln!("--- Blackwell NVFP4 BatchSpec Shared-KV QSA Microbenchmark (per layer, us) ---");
     // Pass A: ctx = 32768 (21 MiB KV) + up to 32 rows (48 MiB scratch) => ~71 MiB; plus B=16,K=4 at ctx=16384 (~107 MiB)
     // Pass B: ctx = 131072 (84 MiB KV) + up to 16 rows (24 MiB scratch) => ~109 MiB
+    #[allow(clippy::type_complexity)]
     let bench_configs: &[(usize, usize, &[(usize, usize)])] = &[
         (
             16_384,

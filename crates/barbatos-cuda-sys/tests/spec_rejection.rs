@@ -18,12 +18,12 @@ fn u16_as_bytes(s: &[u16]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 2) }
 }
 fn bytes_to_i32(b: &[u8]) -> Vec<i32> {
-    b.chunks_exact(4)
+    b.as_chunks::<4>().0.iter()
         .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
 fn bytes_to_f32(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(4)
+    b.as_chunks::<4>().0.iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
@@ -472,8 +472,8 @@ fn spec_reject_verify_small_and_split_vocab_and_graph_replay() {
         stream.sync().unwrap();
 
         assert_eq!(bytes_to_i32(&b_keep_graph), keep_eager);
-        for bi in 0..BATCH {
-            let kl = keep_eager[bi] as usize;
+        for (bi, &kl_i32) in keep_eager.iter().enumerate().take(BATCH) {
+            let kl = kl_i32 as usize;
             let base = bi * K_STEPS;
             assert_eq!(
                 &bytes_to_i32(&b_toks_graph)[base..base + kl],

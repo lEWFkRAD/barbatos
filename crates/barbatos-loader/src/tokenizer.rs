@@ -140,7 +140,7 @@ impl InklingTokenizer {
             }
         }
         // Longest match first for greedy special-token splitting
-        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
         let mut merges = HashMap::new();
         for (rank, line) in assets.merges_txt.lines().enumerate() {

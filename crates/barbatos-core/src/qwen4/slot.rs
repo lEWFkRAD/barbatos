@@ -187,7 +187,12 @@ impl KvSlotBuf {
     /// stale VMM chunks strictly beyond the restored prefix.
     ///
     /// Caller MUST synchronize `stream` before calling when `self` is VMM-backed.
-    pub fn restore_from_pooled(
+    /// Restore KV buffer from a pooled checkpoint.
+    ///
+    /// # Safety
+    /// If `tail_bytes > 0`, `tail_src_ptr` must be a valid CUDA device pointer to at least
+    /// `tail_bytes` readable bytes that remain valid until `stream` completes the copy.
+    pub unsafe fn restore_from_pooled(
         &mut self,
         shared_chunks: &[Arc<VmmPhysicalChunk>],
         tail_src_ptr: *const c_void,
@@ -1029,11 +1034,11 @@ impl Qwen4SlotStateGpu {
             let last_chunk = (kv_end.saturating_sub(1)) / c;
             safe_hi = safe_hi.min(((last_chunk + 1) * c) / self.kv_row_bytes.max(1));
         }
-        if self.scl_row_bytes > 0 {
-            if let Some(b) = self.qsa_k_scl.first() {
-                let c = b.chunk_bytes().max(1);
-                let last_chunk = (scl_end.saturating_sub(1)) / c;
-                safe_hi = safe_hi.min(((last_chunk + 1) * c) / self.scl_row_bytes);
+        if let Some(b) = self.qsa_k_scl.first() {
+            let c = b.chunk_bytes().max(1);
+            let last_chunk = (scl_end.saturating_sub(1)) / c;
+            if let Some(hi) = ((last_chunk + 1) * c).checked_div(self.scl_row_bytes) {
+                safe_hi = safe_hi.min(hi);
             }
         }
         if let Some(b) = self.qsa_idx_k_blk.first() {
@@ -1290,55 +1295,65 @@ impl Qwen4SlotStateGpu {
 
         for i in 0..n_full {
             let ks = &p.qsa_k[i];
-            if !self.qsa_k[i].restore_from_pooled(
-                &ks.shared_chunks,
-                slice_ptr(ks.tail_bytes, ks.tail_slab_off),
-                ks.tail_dst_off,
-                ks.tail_bytes,
-                stream,
-            )? {
+            if !unsafe {
+                self.qsa_k[i].restore_from_pooled(
+                    &ks.shared_chunks,
+                    slice_ptr(ks.tail_bytes, ks.tail_slab_off),
+                    ks.tail_dst_off,
+                    ks.tail_bytes,
+                    stream,
+                )
+            }? {
                 return Ok(false);
             }
             let vs = &p.qsa_v[i];
-            if !self.qsa_v[i].restore_from_pooled(
-                &vs.shared_chunks,
-                slice_ptr(vs.tail_bytes, vs.tail_slab_off),
-                vs.tail_dst_off,
-                vs.tail_bytes,
-                stream,
-            )? {
+            if !unsafe {
+                self.qsa_v[i].restore_from_pooled(
+                    &vs.shared_chunks,
+                    slice_ptr(vs.tail_bytes, vs.tail_slab_off),
+                    vs.tail_dst_off,
+                    vs.tail_bytes,
+                    stream,
+                )
+            }? {
                 return Ok(false);
             }
             if has_scl {
                 let kss = &p.qsa_k_scl[i];
-                if !self.qsa_k_scl[i].restore_from_pooled(
-                    &kss.shared_chunks,
-                    slice_ptr(kss.tail_bytes, kss.tail_slab_off),
-                    kss.tail_dst_off,
-                    kss.tail_bytes,
-                    stream,
-                )? {
+                if !unsafe {
+                    self.qsa_k_scl[i].restore_from_pooled(
+                        &kss.shared_chunks,
+                        slice_ptr(kss.tail_bytes, kss.tail_slab_off),
+                        kss.tail_dst_off,
+                        kss.tail_bytes,
+                        stream,
+                    )
+                }? {
                     return Ok(false);
                 }
                 let vss = &p.qsa_v_scl[i];
-                if !self.qsa_v_scl[i].restore_from_pooled(
-                    &vss.shared_chunks,
-                    slice_ptr(vss.tail_bytes, vss.tail_slab_off),
-                    vss.tail_dst_off,
-                    vss.tail_bytes,
-                    stream,
-                )? {
+                if !unsafe {
+                    self.qsa_v_scl[i].restore_from_pooled(
+                        &vss.shared_chunks,
+                        slice_ptr(vss.tail_bytes, vss.tail_slab_off),
+                        vss.tail_dst_off,
+                        vss.tail_bytes,
+                        stream,
+                    )
+                }? {
                     return Ok(false);
                 }
             }
             let ibs = &p.qsa_idx_k_blk[i];
-            if !self.qsa_idx_k_blk[i].restore_from_pooled(
-                &ibs.shared_chunks,
-                slice_ptr(ibs.tail_bytes, ibs.tail_slab_off),
-                ibs.tail_dst_off,
-                ibs.tail_bytes,
-                stream,
-            )? {
+            if !unsafe {
+                self.qsa_idx_k_blk[i].restore_from_pooled(
+                    &ibs.shared_chunks,
+                    slice_ptr(ibs.tail_bytes, ibs.tail_slab_off),
+                    ibs.tail_dst_off,
+                    ibs.tail_bytes,
+                    stream,
+                )
+            }? {
                 return Ok(false);
             }
             if p.idx_raw_bytes > 0 {

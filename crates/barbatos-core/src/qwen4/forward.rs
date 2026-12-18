@@ -204,7 +204,7 @@ impl ProfPhaseBucket {
         for (dst, src) in self.totals.iter_mut().zip(totals.iter()) {
             *dst += *src;
         }
-        self.steps % 32 == 0
+        self.steps.is_multiple_of(32)
     }
 }
 
@@ -270,8 +270,8 @@ pub(super) fn fused_pen_argmax_enabled() -> bool {
     })
 }
 
-/// Decides whether the final layer's HC residual inject should fuse `output_hc.norm`
-/// + Q8_1 quantization (`hc_inject_rmsnorm_q8_*`) so `run_lm_head_and_verify` can skip
+/// Decides whether the final layer's HC residual inject should fuse `output_hc.norm` +
+/// Q8_1 quantization (`hc_inject_rmsnorm_q8_*`) so `run_lm_head_and_verify` can skip
 /// the standalone `hc_group_rmsnorm_q8_multi_f32` launch.
 #[inline]
 fn should_fuse_last_layer_output_hc(
@@ -420,7 +420,7 @@ fn kv4_shadow_ptrs(
     max_ctx: usize,
 ) -> Result<(*mut u8, *mut u8)> {
     let bytes = max_ctx * g.n_head_kv * g.head_dim;
-    if k.as_ref().map_or(true, |b| b.bytes() < bytes) {
+    if k.as_ref().is_none_or(|b| b.bytes() < bytes) {
         *k = Some(DeviceBuf::alloc(bytes)?);
         *v = Some(DeviceBuf::alloc(bytes)?);
     }
@@ -893,8 +893,6 @@ impl Qwen4Executor {
     }
 
     /// Execute one chunk (`rows <= QWEN4_MAX_EXEC_ROWS`) through all visits (40 layers w/ loop),
-
-    /// Execute one chunk (`rows <= QWEN4_MAX_EXEC_ROWS`) through all visits (40 layers w/ loop),
     /// leaving final `[rows, 2048]` hidden states in `scratch.branch_in` and last-token logits in `scratch.logits`.
     /// When DFlash2 is attached, captures the 5 target taps and commits them into `slot.dflash2`.
     pub fn forward_chunk(
@@ -1187,9 +1185,7 @@ impl Qwen4Executor {
                     self.scratch.d_pos_pinned.as_mut_ptr() as *mut i32,
                     b_len + 1,
                 );
-                for bi in 0..b_len {
-                    pos_p[bi] = pos0s[bi];
-                }
+                pos_p[..b_len].copy_from_slice(&pos0s[..b_len]);
                 pos_p[b_len] = prefill_slot.pos as i32;
             }
             self.scratch.tok_ids.copy_from_host_async(
@@ -3626,7 +3622,7 @@ impl Qwen4Executor {
                 } else if rows == 1
                     && g.ssm_head_dim == 128
                     && g.ssm_key_heads > 0
-                    && g.ssm_val_heads % g.ssm_key_heads == 0
+                    && g.ssm_val_heads.is_multiple_of(g.ssm_key_heads)
                     && qwen4_gdn_fuse_conv_enabled()
                 {
                     check(unsafe {
@@ -3816,7 +3812,7 @@ impl Qwen4Executor {
                 };
                 if g.ssm_head_dim == 128
                     && g.ssm_key_heads > 0
-                    && g.ssm_val_heads % g.ssm_key_heads == 0
+                    && g.ssm_val_heads.is_multiple_of(g.ssm_key_heads)
                     && b_len * g.ssm_key_heads <= 2048
                     && qwen4_gdn_fuse_conv_enabled()
                 {
@@ -3980,7 +3976,7 @@ impl Qwen4Executor {
                 if g.ssm_head_dim == 128
                     && k <= 8
                     && g.ssm_key_heads > 0
-                    && g.ssm_val_heads % g.ssm_key_heads == 0
+                    && g.ssm_val_heads.is_multiple_of(g.ssm_key_heads)
                     && b_len * g.ssm_key_heads <= 2048
                     && qwen4_gdn_fuse_conv_enabled()
                 {
@@ -4609,7 +4605,7 @@ impl Qwen4Executor {
                 ctx.fast.decode64,
                 rows,
                 h_dim as usize,
-                v_dim as usize,
+                v_dim,
             );
             super::verify_dispatch::launch_q8_outproj32(
                 outproj_route,
@@ -6558,14 +6554,17 @@ impl Qwen4Executor {
         // ---- Fused post-attn HC inject-add + pre-FFN HC group RMSNorm/Q8_1 (rows = 1..=16)! ----
         let hc_ffn = &self.weights.layers[l].hc_ffn;
         let mut ffn_q8_ready = false;
-        if rows >= 1
+        let hc_fast_pair = if rows >= 1
             && (rows <= QWEN4_MAX_BATCH_DECODE || ctx.fast.hc || ctx.fast.decode64)
             && hc_c == 4
             && (hc_dim & 31) == 0
             && g.hc_lowrank == 256
-            && hc_ffn.down_q8_soa.is_some()
-            && hc_ffn.up_q8_soa.is_some()
         {
+            hc_ffn.down_q8_soa.as_ref().zip(hc_ffn.up_q8_soa.as_ref())
+        } else {
+            None
+        };
+        if let Some((down_q8_soa, up_q8_soa)) = hc_fast_pair {
             let lr = g.hc_lowrank as i32;
             let inj_ptr = hc_ffn
                 .inject
@@ -6589,7 +6588,7 @@ impl Qwen4Executor {
                 })?;
                 check(unsafe {
                     ffi::barbatos_qwen4_hc_down_q8_silu_inject_1row_f32(
-                        hc_ffn.down_q8_soa.as_ref().unwrap().as_ptr(),
+                        down_q8_soa.as_ptr(),
                         inj_ptr,
                         self.scratch.q8_act.as_ptr(),
                         self.scratch.h_norm.as_ptr() as *const f32,
@@ -6603,7 +6602,7 @@ impl Qwen4Executor {
                 })?;
                 check(unsafe {
                     ffi::barbatos_qwen4_hc_up_q8_mix_1row_f32(
-                        hc_ffn.up_q8_soa.as_ref().unwrap().as_ptr(),
+                        up_q8_soa.as_ptr(),
                         self.scratch.hc_z.as_ptr() as *const f32,
                         self.scratch.h_norm.as_ptr() as *const f32,
                         self.scratch.branch_in.as_mut_ptr() as *mut f32,
@@ -7953,7 +7952,7 @@ impl Qwen4Executor {
             std::env::var("BARBATOS_QWEN4_PREFILL_CHUNK")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
-                .filter(|&v| v >= 1 && v <= QWEN4_MAX_EXEC_ROWS)
+                .filter(|&v| (1..=QWEN4_MAX_EXEC_ROWS).contains(&v))
                 .unwrap_or(QWEN4_MAX_EXEC_ROWS)
         }))
         .min(self.max_exec_rows);
@@ -8053,10 +8052,6 @@ impl Qwen4Executor {
             hidden_state,
         })
     }
-
-    /// Commit (or roll back) `slot` recurrent states (GDN SSM via 1-launch GPU replay of `gdn_log_all`,
-    /// plus 1-launch GPU GDN conv1d rollback & PLE conv1d rollback when `rollback_conv_ple` is true).
-
 
     /// Forward `tokens` on a single slot and sample the next token on GPU using exact
     /// `temperature + min_p + top_k + top_p` (`barbatos_sample_topkp_f32`).

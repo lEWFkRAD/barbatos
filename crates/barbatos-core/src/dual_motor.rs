@@ -3,8 +3,8 @@
 //!
 //! Deadlock Freedom Proof (Bipartite Acyclicity):
 //! - Each motor partitions slots into TWO disjoint semaphores:
-//!     `external_slots`: client HTTP/RPC turns
-//!     `callee_slots`:   inter-motor TIR `motor_consult` / `motor_delegate` turns (reserved >= 2)
+//!   `external_slots`: client HTTP/RPC turns
+//!   `callee_slots`:   inter-motor TIR `motor_consult` / `motor_delegate` turns (reserved >= 2)
 //! - Every inter-motor call strictly requires `call_depth == 0` and enters the callee with `call_depth == 1`,
 //!   where `motor_consult` and `motor_delegate` are masked out of the callee's TIR FSM.
 //! - Wait-for edges exist ONLY from `external_slots -> callee_slots` (max path length = 1),

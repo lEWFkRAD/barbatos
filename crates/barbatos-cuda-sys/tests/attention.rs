@@ -31,7 +31,7 @@ fn cuda_residual_compact_and_paged_full_attn_parity() {
                         kv * kv_stride + ((t * BARBATOS_KV_HEADS + h) * BARBATOS_HEAD_DIM + d);
                     let sel = ((t * 7 + h * 13 + d * 3) ^ (d >> 2)) & 3;
                     fp8_host[5 * visit_stride + off] = anc_pal[sel];
-                    fp8_host[1 * visit_stride + off] = if (d & 3) == 0 {
+                    fp8_host[visit_stride + off] = if (d & 3) == 0 {
                         p0_pal[sel]
                     } else {
                         anc_pal[sel]

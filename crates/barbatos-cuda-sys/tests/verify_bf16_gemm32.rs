@@ -393,7 +393,7 @@ fn time_ms<F: FnMut()>(stream: &CudaStream, warmup: usize, reps: usize, mut f: F
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires CUDA GPU (wide BF16 GEMM32 parity and microbenchmark)"]
 fn wide_verify_bf16_gemm32_parity_and_bench() {
     let devs = device_count().unwrap_or(0);
     assert!(devs > 0, "no CUDA device available");
@@ -432,7 +432,7 @@ fn wide_verify_bf16_gemm32_parity_and_bench() {
                     w,
                     x,
                     o,
-                    rows as i32,
+                    rows,
                     out_dim as i32,
                     in_dim as i32,
                     st,
@@ -459,7 +459,7 @@ fn wide_verify_bf16_gemm32_parity_and_bench() {
                     w,
                     x,
                     o,
-                    rows as i32,
+                    rows,
                     out_dim as i32,
                     in_dim as i32,
                     st,

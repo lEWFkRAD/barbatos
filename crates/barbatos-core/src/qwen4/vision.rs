@@ -870,7 +870,7 @@ mod tests {
             n_heads: 4,
             head_dim: 16,
             mlp: 128,
-            patch_dim: 3 * 1 * 2 * 2,
+            patch_dim: 3 * 2 * 2,
             patch_size: 2,
             temporal_patch: 1,
             in_channels: 3,

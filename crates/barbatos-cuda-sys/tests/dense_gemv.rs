@@ -316,9 +316,9 @@ fn cuda_f32_and_ctrl_bf16_tile64_mma_parity() {
         .collect();
     let pair_h: Vec<f32> = (0..3 * ROWS * IN_DIM).map(|_| next_f()).collect();
     let mut d_devs: Vec<DeviceBuf> = Vec::new();
-    for s in 0..3 {
-        let mut b = DeviceBuf::alloc(d_h[s].len() * 2).unwrap();
-        b.copy_from_host_async(u16_as_bytes(&d_h[s]), &stream)
+    for d_row in d_h.iter().take(3) {
+        let mut b = DeviceBuf::alloc(d_row.len() * 2).unwrap();
+        b.copy_from_host_async(u16_as_bytes(d_row), &stream)
             .unwrap();
         d_devs.push(b);
     }
@@ -344,13 +344,13 @@ fn cuda_f32_and_ctrl_bf16_tile64_mma_parity() {
         )
     })
     .unwrap();
-    for s in 0..3 {
+    for (s, d_dev) in d_devs.iter().enumerate().take(3) {
         for r in 0..ROWS {
             check(unsafe {
                 ffi::barbatos_ctrl_down_bf16(
-                    d_devs[s].as_ptr() as *const u16,
-                    d_devs[s].as_ptr() as *const u16,
-                    d_devs[s].as_ptr() as *const u16,
+                    d_dev.as_ptr() as *const u16,
+                    d_dev.as_ptr() as *const u16,
+                    d_dev.as_ptr() as *const u16,
                     (pair_dev.as_ptr() as *const f32).add((s * ROWS + r) * IN_DIM),
                     (z_ref.as_mut_ptr() as *mut f32).add((s * ROWS + r) * RANK),
                     1,
@@ -489,8 +489,8 @@ fn cuda_f32_and_ctrl_bf16_tile64_mma_parity() {
         lm_w_f32[i] = f32::from_bits((b as u32) << 16);
     }
     let mut lm_x = vec![0.0f32; LM_ROWS * LM_IN];
-    for i in 0..lm_x.len() {
-        lm_x[i] = (((i * 19 + 5) % 23) as f32 - 11.0) * 0.04;
+    for (i, slot) in lm_x.iter_mut().enumerate() {
+        *slot = (((i * 19 + 5) % 23) as f32 - 11.0) * 0.04;
     }
     let mut lm_w_dev = DeviceBuf::alloc(LM_OUT * LM_IN * 2).unwrap();
     let mut lm_x_dev = DeviceBuf::alloc(LM_ROWS * LM_IN * 4).unwrap();
@@ -807,9 +807,9 @@ fn cuda_dense_gemv_rows4to8_bench_and_parity() {
                 for b in 0..n_blocks {
                     let mut blk = [0.0f32; 32];
                     let mut amax = 0.0f32;
-                    for k in 0..32 {
-                        blk[k] = rng_fn();
-                        amax = amax.max(blk[k].abs());
+                    for slot in &mut blk {
+                        *slot = rng_fn();
+                        amax = amax.max(slot.abs());
                     }
                     let d = amax / 127.0;
                     let inv = if d > 0.0 { 127.0 / amax } else { 0.0 };

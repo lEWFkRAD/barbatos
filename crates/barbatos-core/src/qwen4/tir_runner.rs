@@ -126,7 +126,7 @@ fn fork_branch_workspace_facts(cwd: Option<&str>) -> Option<String> {
 /// Approximate token count for a TIR text payload (~4 chars/token) used when an exact
 /// tokenizer count is not threaded from the decode loop.
 fn estimate_tir_tokens(text: &str) -> usize {
-    (text.chars().count() + 3) / 4
+    text.chars().count().div_ceil(4)
 }
 
 /// Estimate speculative tokens burned generating a batch's tool calls from the serialized
@@ -277,11 +277,11 @@ impl Qwen4PeerRuntime {
         // active user lanes.
         let mut free_slots: Vec<(usize, parking_lot::MutexGuard<'_, Qwen4SlotStateGpu>)> =
             Vec::with_capacity(tasks.len());
-        for idx in 0..self.slots.len() {
+        for (idx, slot_mutex) in self.slots.iter().enumerate() {
             if idx == parent_slot_idx {
                 continue;
             }
-            if let Some(g) = self.slots[idx].try_lock() {
+            if let Some(g) = slot_mutex.try_lock() {
                 free_slots.push((idx, g));
                 if free_slots.len() >= tasks.len() {
                     break;
@@ -401,7 +401,7 @@ impl Qwen4PeerRuntime {
                 let mut slot_iter = free_slots.iter_mut();
                 for (local_i, first_res) in first_toks.into_iter().enumerate() {
                     let (_, child_guard) = slot_iter.next().unwrap();
-                    let child_slot: &mut Qwen4SlotStateGpu = &mut **child_guard;
+                    let child_slot: &mut Qwen4SlotStateGpu = child_guard;
                     let cancel_ref = &cancel_flag;
                     let done_ref = &done_count;
                     let handle = scope.spawn(move || {

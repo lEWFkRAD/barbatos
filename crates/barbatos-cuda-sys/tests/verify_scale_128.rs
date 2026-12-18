@@ -1763,7 +1763,7 @@ fn scale_128_sample_topkp_parity_graph_and_bench() {
     // Inject distinct dominant peaks per row so both greedy and top-k/top-p sampling are well-defined.
     let mut expected_argmax = vec![0i32; MAX_R];
     for r in 0..MAX_R {
-        let peak = ((r * 251 + 17) % VOCAB) as usize;
+        let peak = (r * 251 + 17) % VOCAB;
         logits_h[r * VOCAB + peak] = 12.0 + (r as f32) * 0.01;
         // Add a few strong runner-ups for top-k/top-p stochastic rows.
         for k in 1..6 {

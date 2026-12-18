@@ -375,7 +375,7 @@ impl ModeHarness {
 
     fn load_case(&mut self, case: &Case, stream: &CudaStream) {
         let rows = case.total_rows();
-        assert!(rows >= 1 && rows <= MAX_ROWS, "case rows out of bounds");
+        assert!((1..=MAX_ROWS).contains(&rows), "case rows out of bounds");
         assert!(case.n_lanes() <= N_LANES, "case lanes out of bounds");
         let seed = seed_from_tag(case.name);
         let q_proj = gen_f32(derived(seed, 1), rows * Q_ROW);
@@ -423,8 +423,7 @@ impl ModeHarness {
             .unwrap();
 
         let mut slots = Vec::with_capacity(rows);
-        for r in 0..rows {
-            let lane = case.lane_of_row[r];
+        for &lane in case.lane_of_row.iter().take(rows) {
             let k_scl = if self.nvfp4 {
                 self.d_ks.device_addr() + (lane * self.scl_bytes) as u64
             } else {

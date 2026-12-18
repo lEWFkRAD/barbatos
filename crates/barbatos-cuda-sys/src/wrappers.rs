@@ -303,7 +303,17 @@ impl CudaStream {
     }
 
     /// Configure Blackwell L2 cache persisting access policy window for `[base_ptr, base_ptr + num_bytes)`.
-    pub fn set_l2_persist(&self, base_ptr: *mut c_void, num_bytes: usize, hit_ratio: f32) -> Result<()> {
+    ///
+    /// # Safety
+    /// `base_ptr` must either be null (with `num_bytes == 0` to clear the window) or point to a
+    /// valid CUDA device allocation of at least `num_bytes` bytes that remains valid while this
+    /// stream executes kernels using the persisting policy.
+    pub unsafe fn set_l2_persist(
+        &self,
+        base_ptr: *mut c_void,
+        num_bytes: usize,
+        hit_ratio: f32,
+    ) -> Result<()> {
         check(unsafe {
             ffi::barbatos_cuda_set_l2_persist(self.raw.as_ptr(), base_ptr, num_bytes, hit_ratio)
         })

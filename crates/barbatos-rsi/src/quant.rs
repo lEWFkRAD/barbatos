@@ -208,7 +208,7 @@ pub fn validate_nvfp4_scales(blob: &[u8]) -> Result<()> {
             );
         }
         &blob[..3 * NVFP4_MATRIX_BYTES]
-    } else if blob.len() % NVFP4_BLOCK_BYTES == 0 {
+    } else if blob.len().is_multiple_of(NVFP4_BLOCK_BYTES) {
         blob
     } else {
         bail!(
@@ -217,9 +217,8 @@ pub fn validate_nvfp4_scales(blob: &[u8]) -> Result<()> {
         );
     };
 
-    for (blk_idx, blk) in blocks.chunks_exact(NVFP4_BLOCK_BYTES).enumerate() {
-        for s in 0..4 {
-            let code = blk[s];
+    for (blk_idx, blk) in blocks.as_chunks::<NVFP4_BLOCK_BYTES>().0.iter().enumerate() {
+        for (s, &code) in blk.iter().take(4).enumerate() {
             ensure!(
                 code < 0x7F,
                 "invalid NVFP4 UE4M3 scale byte 0x{code:02X} at block {blk_idx} sub-block {s} (must be < 0x7F)"
@@ -232,11 +231,11 @@ pub fn validate_nvfp4_scales(blob: &[u8]) -> Result<()> {
 /// Validate that every 34-byte `block_q8_0` block in `blob` has a finite FP16 scale.
 pub fn validate_q8_0_scales(blob: &[u8]) -> Result<()> {
     ensure!(
-        blob.len() % Q8_0_BLOCK_BYTES == 0,
+        blob.len().is_multiple_of(Q8_0_BLOCK_BYTES),
         "invalid Q8_0 buffer length {}: must be a multiple of {Q8_0_BLOCK_BYTES}",
         blob.len()
     );
-    for (blk_idx, blk) in blob.chunks_exact(Q8_0_BLOCK_BYTES).enumerate() {
+    for (blk_idx, blk) in blob.as_chunks::<Q8_0_BLOCK_BYTES>().0.iter().enumerate() {
         let d_bits = u16::from_le_bytes([blk[0], blk[1]]);
         let d = f16_bits_to_f32(d_bits);
         ensure!(
@@ -318,7 +317,7 @@ pub fn quantize_e2m1(v: f32) -> u8 {
 /// Fallible variant of [`quantize_q8_0`] that rejects non-finite inputs and bad lengths.
 pub fn try_quantize_q8_0(src: &[f32]) -> Result<Vec<u8>> {
     ensure!(
-        src.len() % QK8_0 == 0,
+        src.len().is_multiple_of(QK8_0),
         "quantize_q8_0 requires input length divisible by {QK8_0}, got {}",
         src.len()
     );
@@ -402,7 +401,7 @@ pub fn dequantize_q8_0(src: &[u8], n: usize) -> Vec<f32> {
 /// Fallible variant of [`quantize_nvfp4_matrix`] that rejects non-finite inputs and bad lengths.
 pub fn try_quantize_nvfp4_matrix(src: &[f32]) -> Result<(Vec<u8>, f32)> {
     ensure!(
-        src.len() % QK_NVFP4 == 0,
+        src.len().is_multiple_of(QK_NVFP4),
         "quantize_nvfp4_matrix requires input length divisible by {QK_NVFP4}, got {}",
         src.len()
     );
@@ -547,9 +546,12 @@ pub fn pack_nvfp4_expert_blob(gate: &[f32], up: &[f32], down: &[f32]) -> Vec<u8>
     blob
 }
 
+/// Unpacked Inkling 2 NVFP4 expert `(gate, up, down)` FP32 matrices plus outer scales `(s_gate, s_up, s_down)`.
+pub type UnpackedNvfp4Expert = (Vec<f32>, Vec<f32>, Vec<f32>, [f32; 3]);
+
 /// Unpack a `4,478,992`-byte Inkling 2 NVFP4 expert blob into `(gate, up, down)` FP32 vectors
 /// plus the 3 outer scales `(s_gate, s_up, s_down)`.
-pub fn unpack_nvfp4_expert_blob(blob: &[u8]) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, [f32; 3])> {
+pub fn unpack_nvfp4_expert_blob(blob: &[u8]) -> Result<UnpackedNvfp4Expert> {
     ensure!(
         blob.len() == NVFP4_EXPERT_BLOB_BYTES,
         "NVFP4 expert blob must be {NVFP4_EXPERT_BLOB_BYTES} bytes, got {}",
@@ -627,7 +629,7 @@ pub fn pack_f32_expert_for_layer(layer: usize, f32_bytes: &[u8]) -> Result<Vec<u
         f32_bytes.len()
     );
     let mut vals = Vec::with_capacity(EXPERT_TOTAL_ELEMS);
-    for (idx, chunk) in f32_bytes.chunks_exact(4).enumerate() {
+    for (idx, chunk) in f32_bytes.as_chunks::<4>().0.iter().enumerate() {
         let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         ensure!(
             v.is_finite(),

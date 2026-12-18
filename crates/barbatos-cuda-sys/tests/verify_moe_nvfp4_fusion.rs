@@ -89,7 +89,7 @@ fn ue4m3_to_f32(code: u8) -> f32 {
 
 fn ue4m3_round(x: f32) -> u8 {
     let x = x.min(448.0);
-    if !(x > 0.0) {
+    if x.is_nan() || x <= 0.0 {
         return 0;
     }
     let (mut lo, mut hi) = (0usize, 127usize);
@@ -1582,7 +1582,7 @@ fn test_d_fused_apply_penalties_and_argmax_part_bit_exact_graph_and_bench() {
         }
         // Plant strong spikes so penalties/bans genuinely flip argmax and top-k order!
         for s in 0..16usize {
-            let tok = ((r * 3877 + s * 15493 + 17) % VOCAB) as usize;
+            let tok = (r * 3877 + s * 15493 + 17) % VOCAB;
             logits_h[r * VOCAB + tok] = 9.0 + (s as f32) * 0.45;
         }
     }
@@ -1967,9 +1967,9 @@ fn test_d_fused_apply_penalties_and_argmax_part_bit_exact_graph_and_bench() {
     const SMALL_V: usize = 1024;
     let small_logits: Vec<f32> = (0..4 * SMALL_V).map(|_| lcg_f32(&mut rng, 3.0)).collect();
     let mut d_small = DeviceBuf::alloc(4 * SMALL_V * 4).unwrap();
-    let mut small_descs = vec![LogitPenaltyDescGpu::default(); 4];
+    let mut small_descs = [LogitPenaltyDescGpu::default(); 4];
     let mut small_ids = vec![0i32; 4 * 16];
-    let mut small_cnts = vec![0u16; 4 * 16];
+    let mut small_cnts = [0u16; 4 * 16];
     for r in 0..4 {
         small_descs[r] = LogitPenaltyDescGpu {
             presence_penalty: 0.5,
