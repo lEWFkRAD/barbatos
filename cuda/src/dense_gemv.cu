@@ -1531,10 +1531,15 @@ __device__ __forceinline__ void q8_0_soa_gemm_tile64_mma_body(
     int32_t rows,
     int32_t in_dim
 ) {
-    __shared__ __align__(16) int32_t s_wq[2][2][64][8];   // 8,192 B (16B-aligned for cp.async, XOR-swizzled!)
-    __shared__ float s_wd[2][2][64];                      // 1,024 B
-    __shared__ __align__(16) int32_t s_xq[2][2][128][8];  // 16,384 B
-    __shared__ float s_xd[2][2][128];                     // 2,048 B (total 27.6 KiB -> 3 CTAs/SM!)
+    __shared__ union {
+        struct {
+            __align__(16) int32_t wq[2][2][64][8];   // 8,192 B (16B-aligned for cp.async, XOR-swizzled!)
+            float wd[2][2][64];                      // 1,024 B
+            __align__(16) int32_t xq[2][2][128][8];  // 16,384 B
+            float xd[2][2][128];                     // 2,048 B (total 27.6 KiB -> 3 CTAs/SM!)
+        } st;
+        float out_tile[64][65];                      // 16,640 B (stride 65 = bank-conflict-free coalesced epilogue)
+    } sm;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1579,31 +1584,31 @@ __device__ __forceinline__ void q8_0_soa_gemm_tile64_mma_body(
     barbatos_pdl_wait();
     auto stage_load = [&](int stg, int b0) {
         if (vm) {
-            dg_cp_async_cg_16(&s_wq[stg][w_kb][w_r][swz_w], &wq_row[b0 * 2 + w_c]);
+            dg_cp_async_cg_16(&sm.st.wq[stg][w_kb][w_r][swz_w], &wq_row[b0 * 2 + w_c]);
         } else {
-            *reinterpret_cast<int4*>(&s_wq[stg][w_kb][w_r][swz_w]) = make_int4(0, 0, 0, 0);
+            *reinterpret_cast<int4*>(&sm.st.wq[stg][w_kb][w_r][swz_w]) = make_int4(0, 0, 0, 0);
         }
         if (w_c == 0) {
             const uint32_t d2 = vm ? __ldg(&wd2_row[b0 >> 1]) : 0u;
             __half h0, h1;
             *reinterpret_cast<uint16_t*>(&h0) = (uint16_t)(d2 & 0xffffu);
             *reinterpret_cast<uint16_t*>(&h1) = (uint16_t)(d2 >> 16);
-            s_wd[stg][0][w_r] = vm ? __half2float(h0) : 0.0f;
-            s_wd[stg][1][w_r] = vm ? __half2float(h1) : 0.0f;
+            sm.st.wd[stg][0][w_r] = vm ? __half2float(h0) : 0.0f;
+            sm.st.wd[stg][1][w_r] = vm ? __half2float(h1) : 0.0f;
         }
         if (vr0) {
-            dg_cp_async_cg_16(&s_xq[stg][w_kb][w_r][swz_w], &xb0_row[b0 + w_kb].qs[w_q0]);
-            if (w_h == 0) s_xd[stg][w_kb][w_r] = __ldg(&xb0_row[b0 + w_kb].d);
+            dg_cp_async_cg_16(&sm.st.xq[stg][w_kb][w_r][swz_w], &xb0_row[b0 + w_kb].qs[w_q0]);
+            if (w_h == 0) sm.st.xd[stg][w_kb][w_r] = __ldg(&xb0_row[b0 + w_kb].d);
         } else {
-            *reinterpret_cast<int4*>(&s_xq[stg][w_kb][w_r][swz_w]) = make_int4(0, 0, 0, 0);
-            if (w_h == 0) s_xd[stg][w_kb][w_r] = 0.0f;
+            *reinterpret_cast<int4*>(&sm.st.xq[stg][w_kb][w_r][swz_w]) = make_int4(0, 0, 0, 0);
+            if (w_h == 0) sm.st.xd[stg][w_kb][w_r] = 0.0f;
         }
         if (vr1) {
-            dg_cp_async_cg_16(&s_xq[stg][w_kb][64 + w_r][swz_w], &xb1_row[b0 + w_kb].qs[w_q0]);
-            if (w_h == 0) s_xd[stg][w_kb][64 + w_r] = __ldg(&xb1_row[b0 + w_kb].d);
+            dg_cp_async_cg_16(&sm.st.xq[stg][w_kb][64 + w_r][swz_w], &xb1_row[b0 + w_kb].qs[w_q0]);
+            if (w_h == 0) sm.st.xd[stg][w_kb][64 + w_r] = __ldg(&xb1_row[b0 + w_kb].d);
         } else {
-            *reinterpret_cast<int4*>(&s_xq[stg][w_kb][64 + w_r][swz_w]) = make_int4(0, 0, 0, 0);
-            if (w_h == 0) s_xd[stg][w_kb][64 + w_r] = 0.0f;
+            *reinterpret_cast<int4*>(&sm.st.xq[stg][w_kb][64 + w_r][swz_w]) = make_int4(0, 0, 0, 0);
+            if (w_h == 0) sm.st.xd[stg][w_kb][64 + w_r] = 0.0f;
         }
         dg_cp_async_commit();
     };
@@ -1629,20 +1634,20 @@ __device__ __forceinline__ void q8_0_soa_gemm_tile64_mma_body(
 #pragma unroll
             for (int mt = 0; mt < 2; ++mt) {
                 const int mr = wm_base + mt * 16;
-                a0[mt] = (uint32_t)s_wq[cur][k][mr + grp    ][tg + s0];
-                a1[mt] = (uint32_t)s_wq[cur][k][mr + grp + 8][tg + s0];
-                a2[mt] = (uint32_t)s_wq[cur][k][mr + grp    ][tg + s1];
-                a3[mt] = (uint32_t)s_wq[cur][k][mr + grp + 8][tg + s1];
-                dw0[mt] = s_wd[cur][k][mr + grp];
-                dw1[mt] = s_wd[cur][k][mr + grp + 8];
+                a0[mt] = (uint32_t)sm.st.wq[cur][k][mr + grp    ][tg + s0];
+                a1[mt] = (uint32_t)sm.st.wq[cur][k][mr + grp + 8][tg + s0];
+                a2[mt] = (uint32_t)sm.st.wq[cur][k][mr + grp    ][tg + s1];
+                a3[mt] = (uint32_t)sm.st.wq[cur][k][mr + grp + 8][tg + s1];
+                dw0[mt] = sm.st.wd[cur][k][mr + grp];
+                dw1[mt] = sm.st.wd[cur][k][mr + grp + 8];
             }
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 const int nr = wn_base + nt * 8;
-                const uint32_t b0v = (uint32_t)s_xq[cur][k][nr + grp][tg + s0];
-                const uint32_t b1v = (uint32_t)s_xq[cur][k][nr + grp][tg + s1];
-                const float dx0 = s_xd[cur][k][nr + tg * 2];
-                const float dx1 = s_xd[cur][k][nr + tg * 2 + 1];
+                const uint32_t b0v = (uint32_t)sm.st.xq[cur][k][nr + grp][tg + s0];
+                const uint32_t b1v = (uint32_t)sm.st.xq[cur][k][nr + grp][tg + s1];
+                const float dx0 = sm.st.xd[cur][k][nr + tg * 2];
+                const float dx1 = sm.st.xd[cur][k][nr + tg * 2 + 1];
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
                     int32_t d0, d1, d2, d3;
@@ -1667,23 +1672,43 @@ __device__ __forceinline__ void q8_0_soa_gemm_tile64_mma_body(
         }
     }
 
-    barbatos_pdl_launch_dependents();
+    // Coalesced SMEM epilogue: union-reuse dead K-loop SMEM for 100% coalesced 128B global stores!
+    __syncthreads();
+    const int wn_idx = warp & 3;
+    const int om_c0 = m0 + lane;
+    const int om_c1 = m0 + lane + 32;
+    const bool vc0 = (om_c0 < out_dim);
+    const bool vc1 = (om_c1 < out_dim);
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
-        const int om0 = m0 + wm_base + mt * 16 + grp;
-        const int om1 = om0 + 8;
-        const bool v0 = (om0 < out_dim);
-        const bool v1 = (om1 < out_dim);
+    for (int half_n = 0; half_n < 2; ++half_n) {
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            const int or0 = r0 + wn_base + nt * 8 + tg * 2;
-            const int or1 = or0 + 1;
-            if (v0 && or0 < rows) out[(size_t)or0 * out_dim + om0] = acc[mt][nt][0];
-            if (v0 && or1 < rows) out[(size_t)or1 * out_dim + om0] = acc[mt][nt][1];
-            if (v1 && or0 < rows) out[(size_t)or0 * out_dim + om1] = acc[mt][nt][2];
-            if (v1 && or1 < rows) out[(size_t)or1 * out_dim + om1] = acc[mt][nt][3];
+        for (int mt = 0; mt < 2; ++mt) {
+            const int lc0 = wm_base + mt * 16 + grp;
+            const int lc1 = lc0 + 8;
+#pragma unroll
+            for (int nt_i = 0; nt_i < 2; ++nt_i) {
+                const int nt = half_n * 2 + nt_i;
+                const int rl0 = wn_idx * 16 + nt_i * 8 + tg * 2;
+                sm.out_tile[rl0    ][lc0] = acc[mt][nt][0];
+                sm.out_tile[rl0 + 1][lc0] = acc[mt][nt][1];
+                sm.out_tile[rl0    ][lc1] = acc[mt][nt][2];
+                sm.out_tile[rl0 + 1][lc1] = acc[mt][nt][3];
+            }
         }
+        __syncthreads();
+        for (int wr = warp; wr < 64; wr += 8) {
+            const int w_n = wr >> 4;
+            const int r_in_w = wr & 15;
+            const int gr = r0 + w_n * 32 + half_n * 16 + r_in_w;
+            if (gr < rows) {
+                float* dst_row = out + (size_t)gr * out_dim;
+                if (vc0) dst_row[om_c0] = sm.out_tile[wr][lane];
+                if (vc1) dst_row[om_c1] = sm.out_tile[wr][lane + 32];
+            }
+        }
+        if (half_n == 0) __syncthreads();
     }
+    barbatos_pdl_launch_dependents();
 }
 
 __global__ void __launch_bounds__(256) q8_0_soa_gemm_preq_tile64_mma_kernel(

@@ -984,6 +984,17 @@ int32_t barbatos_qwen4_hc_silu_div_f32(
     void* stream
 );
 
+int32_t barbatos_qwen4_hc_silu_div_q8_f32(
+    const float* z_in,
+    void* z_q8_out,
+    const float* inj_partials,
+    float* inj_out,
+    int32_t rows,
+    int32_t lowrank,
+    int32_t hc_count,
+    void* stream
+);
+
 int32_t barbatos_qwen4_hc_mix_f32(
     const float* h_norm,
     const float* up_logits,
@@ -2090,6 +2101,20 @@ int32_t barbatos_qwen4_hc_group_rmsnorm_q8_multi_f32(
     void* stream
 );
 
+int32_t barbatos_qwen4_hc_group_rmsnorm_q8_inj_multi_f32(
+    const float* h,
+    const float* w,
+    float* out_f32,
+    void* out_q8,
+    const uint16_t* inject_bf16,
+    float* inj_partials,
+    int32_t rows,
+    int32_t h_dim,
+    int32_t hc_count,
+    float eps,
+    void* stream
+);
+
 int32_t barbatos_qwen4_hc_inject_rmsnorm_q8_multi_f32(
     float* h_inout,
     const float* branch_out,
@@ -2097,6 +2122,22 @@ int32_t barbatos_qwen4_hc_inject_rmsnorm_q8_multi_f32(
     const float* next_norm_w,
     float* out_f32,
     void* out_q8,
+    int32_t rows,
+    int32_t h_dim,
+    int32_t hc_count,
+    float eps,
+    void* stream
+);
+
+int32_t barbatos_qwen4_hc_inject_rmsnorm_q8_inj_multi_f32(
+    float* h_inout,
+    const float* branch_out,
+    const float* inj_logits,
+    const float* next_norm_w,
+    float* out_f32,
+    void* out_q8,
+    const uint16_t* next_inject_bf16,
+    float* inj_partials,
     int32_t rows,
     int32_t h_dim,
     int32_t hc_count,
@@ -2449,6 +2490,18 @@ int32_t barbatos_qwen4_hc_up_q8_mix_preq_f32(
     const void* z_q8_1,
     const float* h_norm,
     float* mixed_out,
+    int32_t rows,
+    int32_t h_dim,
+    int32_t lowrank,
+    void* stream
+);
+
+int32_t barbatos_qwen4_hc_up_q8_mix_q8_preq_f32(
+    const void* up_q8_soa,
+    const void* z_q8_1,
+    const float* h_norm,
+    float* mixed_out,
+    void* q8_out,
     int32_t rows,
     int32_t h_dim,
     int32_t lowrank,
