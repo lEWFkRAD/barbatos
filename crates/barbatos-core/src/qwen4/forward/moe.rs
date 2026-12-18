@@ -15,6 +15,7 @@ impl Qwen4Executor {
         g: &barbatos_loader::Qwen4ModelGeometry,
         ctx: &ForwardCtx,
         next_hc_normed: &mut bool,
+        next_hc_inj_ready: &mut bool,
         prof: &mut ForwardProf,
     ) -> Result<()> {
         let l = step.layer;
@@ -427,7 +428,7 @@ impl Qwen4Executor {
         prof.lap(ProfBucket::MoeS, &self.stream)?;
         let has_post_exit =
             (eff_passes > 1 && l + 1 == self.loop_cfg.loop_end) || has_post_layer_tap;
-        let next_norm_ptr: Option<*const f32> =
+        let (next_norm_ptr, next_inj_ptr): (Option<*const f32>, Option<*const u16>) =
             if rows >= 1 && hc_c == 4 && (h_dim & 31) == 0 && g.hc_lowrank == 256 && !has_post_exit
             {
                 if vi + 1 < visits.len() {
@@ -438,9 +439,27 @@ impl Qwen4Executor {
                         && self.weights.layers[nl].hc_attn.down_q8_soa.is_some()
                         && self.weights.layers[nl].hc_attn.up_q8_soa.is_some()
                     {
-                        Some(self.weights.layers[nl].hc_attn.norm.as_ptr() as *const f32)
+                        let next_inj = if cfg!(not(target_os = "macos"))
+                            && rows >= 32
+                            && rows > QWEN4_MAX_BATCH_DECODE
+                            && !ctx.fast.hc
+                            && !ctx.fast.decode64
+                            && h_dim == 2048
+                        {
+                            self.weights.layers[nl]
+                                .hc_attn
+                                .inject
+                                .as_ref()
+                                .map(|b| b.as_ptr() as *const u16)
+                        } else {
+                            None
+                        };
+                        (
+                            Some(self.weights.layers[nl].hc_attn.norm.as_ptr() as *const f32),
+                            next_inj,
+                        )
                     } else {
-                        None
+                        (None, None)
                     }
                 } else if should_fuse_last_layer_output_hc(
                     capture_spec_snaps,
@@ -452,12 +471,15 @@ impl Qwen4Executor {
                     self.weights.output_hc.down_q8_soa.is_some()
                         && self.weights.output_hc.up_q8_soa.is_some(),
                 ) {
-                    Some(self.weights.output_hc.norm.as_ptr() as *const f32)
+                    (
+                        Some(self.weights.output_hc.norm.as_ptr() as *const f32),
+                        None,
+                    )
                 } else {
-                    None
+                    (None, None)
                 }
             } else {
-                None
+                (None, None)
             };
         if let Some(nn_ptr) = next_norm_ptr {
             if rows == 1 {
@@ -475,6 +497,26 @@ impl Qwen4Executor {
                         st,
                     )
                 })?;
+                *next_hc_inj_ready = false;
+            } else if let Some(ni_ptr) = next_inj_ptr {
+                check(unsafe {
+                    ffi::barbatos_qwen4_hc_inject_rmsnorm_q8_inj_multi_f32(
+                        self.scratch.h_cur.as_mut_ptr() as *mut f32,
+                        self.scratch.branch_out.as_ptr() as *const f32,
+                        self.scratch.hc_inj.as_ptr() as *const f32,
+                        nn_ptr,
+                        self.scratch.h_norm.as_mut_ptr() as *mut f32,
+                        self.scratch.q8_act.as_mut_ptr(),
+                        ni_ptr,
+                        self.scratch.hc_up.as_mut_ptr() as *mut f32,
+                        rows_i,
+                        h_dim,
+                        hc_c,
+                        g.rms_eps,
+                        st,
+                    )
+                })?;
+                *next_hc_inj_ready = true;
             } else {
                 check(unsafe {
                     ffi::barbatos_qwen4_hc_inject_rmsnorm_q8_multi_f32(
@@ -491,9 +533,11 @@ impl Qwen4Executor {
                         st,
                     )
                 })?;
+                *next_hc_inj_ready = false;
             }
             *next_hc_normed = true;
         } else {
+            *next_hc_inj_ready = false;
             check(unsafe {
                 ffi::barbatos_qwen4_hc_inject_add_f32(
                     self.scratch.h_cur.as_mut_ptr() as *mut f32,

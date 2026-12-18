@@ -356,3 +356,793 @@ mod graphed_piggyback_tests {
         assert!((b.totals[0] - 32.0).abs() < 1e-9);
     }
 }
+
+#[cfg(test)]
+mod wave5a_cuda_kernel_tests {
+    use barbatos_cuda_sys::{ffi, CudaStream, DeviceBuf};
+    use std::ffi::c_void;
+
+    fn f32_to_bf16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let lsb = (bits >> 16) & 1;
+        ((bits.wrapping_add(0x7fff + lsb)) >> 16) as u16
+    }
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32;
+        let mant = bits & 0x7fffff;
+        if exp == 255 {
+            return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+        }
+        let h_exp = exp - 127 + 15;
+        if h_exp >= 31 {
+            return sign | 0x7c00;
+        }
+        if h_exp <= 0 {
+            return sign;
+        }
+        sign | ((h_exp as u16) << 10) | ((mant >> 13) as u16)
+    }
+
+    fn quantize_q8_0_soa(vals: &[f32], rows: usize, cols: usize) -> Vec<u8> {
+        let nb = cols / 32;
+        let total_blocks = rows * nb;
+        let mut out = vec![0u8; total_blocks * 34];
+        let (qs_all, ds_all) = out.split_at_mut(total_blocks * 32);
+        for r in 0..rows {
+            for b in 0..nb {
+                let src = &vals[r * cols + b * 32..r * cols + b * 32 + 32];
+                let amax = src.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let d = amax / 127.0;
+                let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                let blk = r * nb + b;
+                ds_all[blk * 2..blk * 2 + 2].copy_from_slice(&f32_to_f16_bits(d).to_le_bytes());
+                for j in 0..32 {
+                    qs_all[blk * 32 + j] = (src[j] * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+                }
+            }
+        }
+        out
+    }
+
+    fn deterministic_f32(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut s = seed;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((s >> 40) as i32) - (1 << 23);
+            out.push((u as f32 / (1u32 << 23) as f32) * scale);
+        }
+        out
+    }
+
+    fn upload_f32(buf: &mut DeviceBuf, data: &[f32], stream: &CudaStream) {
+        let bytes =
+            unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+        buf.copy_from_host_async(bytes, stream).expect("upload f32");
+    }
+
+    fn upload_u16(buf: &mut DeviceBuf, data: &[u16], stream: &CudaStream) {
+        let bytes =
+            unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2) };
+        buf.copy_from_host_async(bytes, stream).expect("upload u16");
+    }
+
+    fn download_f32(buf: &DeviceBuf, len: usize, stream: &CudaStream) -> Vec<f32> {
+        let mut out = vec![0.0f32; len];
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, len * 4) };
+        buf.copy_to_host_async(bytes, stream).expect("download f32");
+        stream.sync().expect("sync");
+        out
+    }
+
+    fn download_u8(buf: &DeviceBuf, len: usize, stream: &CudaStream) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        buf.copy_to_host_async(&mut out, stream).expect("download u8");
+        stream.sync().expect("sync");
+        out
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .fold(0.0f32, |m, (&x, &y)| m.max((x - y).abs()))
+    }
+
+    #[test]
+    fn wave5a_hc_fused_rmsnorm_inj_silu_up_mix_q8_parity() {
+        let Ok(stream) = CudaStream::new() else {
+            return;
+        };
+        let st = stream.raw();
+        let h_dim = 2048usize;
+        let hc_c = 4usize;
+        let hc_dim = h_dim * hc_c;
+        let lr = 256usize;
+        let eps = 1e-6f32;
+        let max_rows = 2048usize;
+
+        let norm_w_f = deterministic_f32(hc_dim, 11, 1.0)
+            .into_iter()
+            .map(|v| 0.8 + 0.3 * v)
+            .collect::<Vec<_>>();
+        let inj_w_f = deterministic_f32(hc_c * hc_dim, 22, 0.05);
+        let inj_w_bf16: Vec<u16> = inj_w_f.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+        let down_w_f = deterministic_f32(lr * hc_dim, 33, 0.04);
+        let down_q8 = quantize_q8_0_soa(&down_w_f, lr, hc_dim);
+        let up_w_f = deterministic_f32(hc_dim * lr, 44, 0.04);
+        let up_q8 = quantize_q8_0_soa(&up_w_f, hc_dim, lr);
+
+        let mut d_norm_w = DeviceBuf::alloc(hc_dim * 4).unwrap();
+        let mut d_inj_w = DeviceBuf::alloc(inj_w_bf16.len() * 2).unwrap();
+        let mut d_down_q8 = DeviceBuf::alloc(down_q8.len()).unwrap();
+        let mut d_up_q8 = DeviceBuf::alloc(up_q8.len()).unwrap();
+        upload_f32(&mut d_norm_w, &norm_w_f, &stream);
+        upload_u16(&mut d_inj_w, &inj_w_bf16, &stream);
+        d_down_q8.copy_from_host_async(&down_q8, &stream).unwrap();
+        d_up_q8.copy_from_host_async(&up_q8, &stream).unwrap();
+
+        let h_in_f = deterministic_f32(max_rows * hc_dim, 55, 1.0);
+        let branch_f = deterministic_f32(max_rows * h_dim, 66, 0.5);
+        let inj_in_f = deterministic_f32(max_rows * hc_c, 77, 0.3);
+        let mut d_h_in = DeviceBuf::alloc(max_rows * hc_dim * 4).unwrap();
+        let mut d_h_ref = DeviceBuf::alloc(max_rows * hc_dim * 4).unwrap();
+        let mut d_h_new = DeviceBuf::alloc(max_rows * hc_dim * 4).unwrap();
+        let mut d_branch_in = DeviceBuf::alloc(max_rows * h_dim * 4).unwrap();
+        let mut d_inj_in = DeviceBuf::alloc(max_rows * hc_c * 4).unwrap();
+        upload_f32(&mut d_h_in, &h_in_f, &stream);
+        upload_f32(&mut d_branch_in, &branch_f, &stream);
+        upload_f32(&mut d_inj_in, &inj_in_f, &stream);
+
+        let mut d_h_norm_ref = DeviceBuf::alloc(max_rows * hc_dim * 4).unwrap();
+        let mut d_h_norm_new = DeviceBuf::alloc(max_rows * hc_dim * 4).unwrap();
+        let mut d_q8_hc_ref = DeviceBuf::alloc(max_rows * (hc_dim / 32) * 48).unwrap();
+        let mut d_q8_hc_new = DeviceBuf::alloc(max_rows * (hc_dim / 32) * 48).unwrap();
+        let mut d_hc_z_ref = DeviceBuf::alloc(max_rows * lr * 4).unwrap();
+        let mut d_hc_z_new = DeviceBuf::alloc(max_rows * lr * 4).unwrap();
+        let mut d_z_q8_ref = DeviceBuf::alloc(max_rows * (lr / 32) * 48).unwrap();
+        let mut d_z_q8_new = DeviceBuf::alloc(max_rows * (lr / 32) * 48).unwrap();
+        let mut d_inj_partials = DeviceBuf::alloc(max_rows * 16 * 4).unwrap();
+        let mut d_hc_inj_ref = DeviceBuf::alloc(max_rows * hc_c * 4).unwrap();
+        let mut d_hc_inj_new = DeviceBuf::alloc(max_rows * hc_c * 4).unwrap();
+        let mut d_mixed_ref = DeviceBuf::alloc(max_rows * h_dim * 4).unwrap();
+        let mut d_mixed_new = DeviceBuf::alloc(max_rows * h_dim * 4).unwrap();
+        let mut d_q8_out_ref = DeviceBuf::alloc(max_rows * (h_dim / 32) * 48).unwrap();
+        let mut d_q8_out_new = DeviceBuf::alloc(max_rows * (h_dim / 32) * 48).unwrap();
+        let mut d_q8_out_null = DeviceBuf::alloc(max_rows * (h_dim / 32) * 48).unwrap();
+
+        for rows in [1usize, 7, 16, 65, 256, 2048] {
+            let r_i = rows as i32;
+            // ---- Test 1: group_rmsnorm_q8_inj + silu_div_q8 + up_q8_mix_q8_preq ----
+            unsafe {
+                // Legacy path
+                assert_eq!(
+                    ffi::barbatos_qwen4_hc_group_rmsnorm_q8_multi_f32(
+                        d_h_in.as_ptr() as *const f32,
+                        d_norm_w.as_ptr() as *const f32,
+                        d_h_norm_ref.as_mut_ptr() as *mut f32,
+                        d_q8_hc_ref.as_mut_ptr() as *mut c_void,
+                        r_i,
+                        h_dim as i32,
+                        hc_c as i32,
+                        eps,
+                        st,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    ffi::barbatos_bf16_gemm_f32(
+                        d_inj_w.as_ptr() as *const u16,
+                        d_h_norm_ref.as_ptr() as *const f32,
+                        d_hc_inj_ref.as_mut_ptr() as *mut f32,
+                        r_i,
+                        hc_c as i32,
+                        hc_dim as i32,
+                        st,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                        d_down_q8.as_ptr() as *const c_void,
+                        d_q8_hc_ref.as_ptr() as *const c_void,
+                        d_hc_z_ref.as_mut_ptr() as *mut f32,
+                        r_i,
+                        lr as i32,
+                        hc_dim as i32,
+                        st,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    ffi::barbatos_qwen4_hc_silu_div_f32(
+                        d_hc_z_ref.as_mut_ptr() as *mut f32,
+                        r_i,
+                        lr as i32,
+                        hc_c as i32,
+                        st,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    ffi::barbatos_quantize_q8_1_f32(
+                        d_hc_z_ref.as_ptr() as *const f32,
+                        d_z_q8_ref.as_mut_ptr() as *mut c_void,
+                        r_i,
+                        lr as i32,
+                        st,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    ffi::barbatos_qwen4_hc_up_q8_mix_preq_f32(
+                        d_up_q8.as_ptr() as *const c_void,
+                        d_z_q8_ref.as_ptr() as *const c_void,
+                        d_h_norm_ref.as_ptr() as *const f32,
+                        d_mixed_ref.as_mut_ptr() as *mut f32,
+                        r_i,
+                        h_dim as i32,
+                        lr as i32,
+                        st,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    ffi::barbatos_quantize_q8_1_f32(
+                        d_mixed_ref.as_ptr() as *const f32,
+                        d_q8_out_ref.as_mut_ptr() as *mut c_void,
+                        r_i,
+                        h_dim as i32,
+                        st,
+                    ),
+                    0
+                );
+
+                // Fused Wave 5A path
+                assert_eq!(
+                    ffi::barbatos_qwen4_hc_group_rmsnorm_q8_inj_multi_f32(
+                        d_h_in.as_ptr() as *const f32,
+                        d_norm_w.as_ptr() as *const f32,
+                        d_h_norm_new.as_mut_ptr() as *mut f32,
+                        d_q8_hc_new.as_mut_ptr() as *mut c_void,
+                        d_inj_w.as_ptr() as *const u16,
+                        d_inj_partials.as_mut_ptr() as *mut f32,
+                        r_i,
+                        h_dim as i32,
+                        hc_c as i32,
+                        eps,
+                        st,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                        d_down_q8.as_ptr() as *const c_void,
+                        d_q8_hc_new.as_ptr() as *const c_void,
+                        d_hc_z_new.as_mut_ptr() as *mut f32,
+                        r_i,
+                        lr as i32,
+                        hc_dim as i32,
+                        st,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    ffi::barbatos_qwen4_hc_silu_div_q8_f32(
+                        d_hc_z_new.as_mut_ptr() as *mut f32,
+                        d_z_q8_new.as_mut_ptr() as *mut c_void,
+                        d_inj_partials.as_ptr() as *const f32,
+                        d_hc_inj_new.as_mut_ptr() as *mut f32,
+                        r_i,
+                        lr as i32,
+                        hc_c as i32,
+                        st,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    ffi::barbatos_qwen4_hc_up_q8_mix_q8_preq_f32(
+                        d_up_q8.as_ptr() as *const c_void,
+                        d_z_q8_new.as_ptr() as *const c_void,
+                        d_h_norm_new.as_ptr() as *const f32,
+                        d_mixed_new.as_mut_ptr() as *mut f32,
+                        d_q8_out_new.as_mut_ptr() as *mut c_void,
+                        r_i,
+                        h_dim as i32,
+                        lr as i32,
+                        st,
+                    ),
+                    0
+                );
+                // Also verify mixed_out == NULL produces bit-identical q8_out!
+                assert_eq!(
+                    ffi::barbatos_qwen4_hc_up_q8_mix_q8_preq_f32(
+                        d_up_q8.as_ptr() as *const c_void,
+                        d_z_q8_new.as_ptr() as *const c_void,
+                        d_h_norm_new.as_ptr() as *const f32,
+                        std::ptr::null_mut(),
+                        d_q8_out_null.as_mut_ptr() as *mut c_void,
+                        r_i,
+                        h_dim as i32,
+                        lr as i32,
+                        st,
+                    ),
+                    0
+                );
+            }
+
+            let hn_err = max_abs_diff(
+                &download_f32(&d_h_norm_ref, rows * hc_dim, &stream),
+                &download_f32(&d_h_norm_new, rows * hc_dim, &stream),
+            );
+            let inj_err = max_abs_diff(
+                &download_f32(&d_hc_inj_ref, rows * hc_c, &stream),
+                &download_f32(&d_hc_inj_new, rows * hc_c, &stream),
+            );
+            let mix_err = max_abs_diff(
+                &download_f32(&d_mixed_ref, rows * h_dim, &stream),
+                &download_f32(&d_mixed_new, rows * h_dim, &stream),
+            );
+            let q8_ref = download_u8(&d_q8_out_ref, rows * (h_dim / 32) * 48, &stream);
+            let q8_new = download_u8(&d_q8_out_new, rows * (h_dim / 32) * 48, &stream);
+            let q8_null = download_u8(&d_q8_out_null, rows * (h_dim / 32) * 48, &stream);
+            assert!(hn_err < 1e-6, "rows={rows} h_norm err={hn_err}");
+            assert!(inj_err < 1e-3, "rows={rows} hc_inj err={inj_err}");
+            assert!(mix_err < 1e-4, "rows={rows} mixed_out err={mix_err}");
+            assert_eq!(q8_ref, q8_new, "rows={rows} q8_out mismatch vs legacy");
+            assert_eq!(q8_new, q8_null, "rows={rows} q8_out null-mixed mismatch");
+
+            // ---- Test 2: inject_rmsnorm_q8_inj ----
+            d_h_ref.copy_from_device_async(&d_h_in, &stream).unwrap();
+            d_h_new.copy_from_device_async(&d_h_in, &stream).unwrap();
+            unsafe {
+                assert_eq!(
+                    ffi::barbatos_qwen4_hc_inject_rmsnorm_q8_multi_f32(
+                        d_h_ref.as_mut_ptr() as *mut f32,
+                        d_branch_in.as_ptr() as *const f32,
+                        d_inj_in.as_ptr() as *const f32,
+                        d_norm_w.as_ptr() as *const f32,
+                        d_h_norm_ref.as_mut_ptr() as *mut f32,
+                        d_q8_hc_ref.as_mut_ptr() as *mut c_void,
+                        r_i,
+                        h_dim as i32,
+                        hc_c as i32,
+                        eps,
+                        st,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    ffi::barbatos_bf16_gemm_f32(
+                        d_inj_w.as_ptr() as *const u16,
+                        d_h_norm_ref.as_ptr() as *const f32,
+                        d_hc_inj_ref.as_mut_ptr() as *mut f32,
+                        r_i,
+                        hc_c as i32,
+                        hc_dim as i32,
+                        st,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    ffi::barbatos_qwen4_hc_inject_rmsnorm_q8_inj_multi_f32(
+                        d_h_new.as_mut_ptr() as *mut f32,
+                        d_branch_in.as_ptr() as *const f32,
+                        d_inj_in.as_ptr() as *const f32,
+                        d_norm_w.as_ptr() as *const f32,
+                        d_h_norm_new.as_mut_ptr() as *mut f32,
+                        d_q8_hc_new.as_mut_ptr() as *mut c_void,
+                        d_inj_w.as_ptr() as *const u16,
+                        d_inj_partials.as_mut_ptr() as *mut f32,
+                        r_i,
+                        h_dim as i32,
+                        hc_c as i32,
+                        eps,
+                        st,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    ffi::barbatos_qwen4_hc_silu_div_q8_f32(
+                        d_hc_z_new.as_mut_ptr() as *mut f32,
+                        d_z_q8_new.as_mut_ptr() as *mut c_void,
+                        d_inj_partials.as_ptr() as *const f32,
+                        d_hc_inj_new.as_mut_ptr() as *mut f32,
+                        r_i,
+                        lr as i32,
+                        hc_c as i32,
+                        st,
+                    ),
+                    0
+                );
+            }
+            let h_err = max_abs_diff(
+                &download_f32(&d_h_ref, rows * hc_dim, &stream),
+                &download_f32(&d_h_new, rows * hc_dim, &stream),
+            );
+            let inj2_err = max_abs_diff(
+                &download_f32(&d_hc_inj_ref, rows * hc_c, &stream),
+                &download_f32(&d_hc_inj_new, rows * hc_c, &stream),
+            );
+            assert!(h_err < 1e-6, "rows={rows} inject h err={h_err}");
+            assert!(inj2_err < 1e-3, "rows={rows} inject hc_inj err={inj2_err}");
+        }
+
+        // Microbenchmark at rows=2048 (80 HC stages = 1 full 40-layer prefill!)
+        let rows = 2048i32;
+        let iters = 80;
+        stream.sync().unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            unsafe {
+                ffi::barbatos_qwen4_hc_group_rmsnorm_q8_multi_f32(
+                    d_h_in.as_ptr() as *const f32,
+                    d_norm_w.as_ptr() as *const f32,
+                    d_h_norm_ref.as_mut_ptr() as *mut f32,
+                    d_q8_hc_ref.as_mut_ptr() as *mut c_void,
+                    rows,
+                    h_dim as i32,
+                    hc_c as i32,
+                    eps,
+                    st,
+                );
+                ffi::barbatos_bf16_gemm_f32(
+                    d_inj_w.as_ptr() as *const u16,
+                    d_h_norm_ref.as_ptr() as *const f32,
+                    d_hc_inj_ref.as_mut_ptr() as *mut f32,
+                    rows,
+                    hc_c as i32,
+                    hc_dim as i32,
+                    st,
+                );
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    d_down_q8.as_ptr() as *const c_void,
+                    d_q8_hc_ref.as_ptr() as *const c_void,
+                    d_hc_z_ref.as_mut_ptr() as *mut f32,
+                    rows,
+                    lr as i32,
+                    hc_dim as i32,
+                    st,
+                );
+                ffi::barbatos_qwen4_hc_silu_div_f32(
+                    d_hc_z_ref.as_mut_ptr() as *mut f32,
+                    rows,
+                    lr as i32,
+                    hc_c as i32,
+                    st,
+                );
+                ffi::barbatos_quantize_q8_1_f32(
+                    d_hc_z_ref.as_ptr() as *const f32,
+                    d_z_q8_ref.as_mut_ptr() as *mut c_void,
+                    rows,
+                    lr as i32,
+                    st,
+                );
+                ffi::barbatos_qwen4_hc_up_q8_mix_preq_f32(
+                    d_up_q8.as_ptr() as *const c_void,
+                    d_z_q8_ref.as_ptr() as *const c_void,
+                    d_h_norm_ref.as_ptr() as *const f32,
+                    d_mixed_ref.as_mut_ptr() as *mut f32,
+                    rows,
+                    h_dim as i32,
+                    lr as i32,
+                    st,
+                );
+                ffi::barbatos_quantize_q8_1_f32(
+                    d_mixed_ref.as_ptr() as *const f32,
+                    d_q8_out_ref.as_mut_ptr() as *mut c_void,
+                    rows,
+                    h_dim as i32,
+                    st,
+                );
+            }
+        }
+        stream.sync().unwrap();
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            unsafe {
+                ffi::barbatos_qwen4_hc_group_rmsnorm_q8_inj_multi_f32(
+                    d_h_in.as_ptr() as *const f32,
+                    d_norm_w.as_ptr() as *const f32,
+                    d_h_norm_new.as_mut_ptr() as *mut f32,
+                    d_q8_hc_new.as_mut_ptr() as *mut c_void,
+                    d_inj_w.as_ptr() as *const u16,
+                    d_inj_partials.as_mut_ptr() as *mut f32,
+                    rows,
+                    h_dim as i32,
+                    hc_c as i32,
+                    eps,
+                    st,
+                );
+                ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                    d_down_q8.as_ptr() as *const c_void,
+                    d_q8_hc_new.as_ptr() as *const c_void,
+                    d_hc_z_new.as_mut_ptr() as *mut f32,
+                    rows,
+                    lr as i32,
+                    hc_dim as i32,
+                    st,
+                );
+                ffi::barbatos_qwen4_hc_silu_div_q8_f32(
+                    d_hc_z_new.as_mut_ptr() as *mut f32,
+                    d_z_q8_new.as_mut_ptr() as *mut c_void,
+                    d_inj_partials.as_ptr() as *const f32,
+                    d_hc_inj_new.as_mut_ptr() as *mut f32,
+                    rows,
+                    lr as i32,
+                    hc_c as i32,
+                    st,
+                );
+                ffi::barbatos_qwen4_hc_up_q8_mix_q8_preq_f32(
+                    d_up_q8.as_ptr() as *const c_void,
+                    d_z_q8_new.as_ptr() as *const c_void,
+                    d_h_norm_new.as_ptr() as *const f32,
+                    std::ptr::null_mut(),
+                    d_q8_out_new.as_mut_ptr() as *mut c_void,
+                    rows,
+                    h_dim as i32,
+                    lr as i32,
+                    st,
+                );
+            }
+        }
+        stream.sync().unwrap();
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[Wave 5A HC 2048-row x80] legacy={old_ms:.2} ms -> fused={new_ms:.2} ms (speedup={:.2}x, saved={:.2} ms)",
+            old_ms / new_ms,
+            old_ms - new_ms
+        );
+    }
+
+    #[test]
+    fn wave5a_q8_0_soa_gemm_coalesced_epilogue_parity() {
+        let Ok(stream) = CudaStream::new() else {
+            return;
+        };
+        let st = stream.raw();
+        for &(rows, out_dim, in_dim) in &[
+            (65usize, 67usize, 256usize),
+            (128, 512, 1024),
+            (193, 195, 512),
+            (1024, 1536, 256), // 192 CTAs -> hits q8_0_soa_gemm_tile64_mma_body!
+            (1025, 1539, 256), // 225 CTAs + non-aligned M & N tails -> hits tile64_mma tail bounds!
+        ] {
+            let w_f = deterministic_f32(out_dim * in_dim, 101 + rows as u64, 0.2);
+            let x_f = deterministic_f32(rows * in_dim, 202 + out_dim as u64, 0.5);
+            let w_q8 = quantize_q8_0_soa(&w_f, out_dim, in_dim);
+
+            let mut d_w = DeviceBuf::alloc(w_q8.len()).unwrap();
+            let mut d_x = DeviceBuf::alloc(x_f.len() * 4).unwrap();
+            let mut d_q8 = DeviceBuf::alloc(rows * (in_dim / 32) * 48).unwrap();
+            let mut d_out = DeviceBuf::alloc(rows * out_dim * 4).unwrap();
+            d_w.copy_from_host_async(&w_q8, &stream).unwrap();
+            upload_f32(&mut d_x, &x_f, &stream);
+
+            unsafe {
+                assert_eq!(
+                    ffi::barbatos_quantize_q8_1_f32(
+                        d_x.as_ptr() as *const f32,
+                        d_q8.as_mut_ptr() as *mut c_void,
+                        rows as i32,
+                        in_dim as i32,
+                        st,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                        d_w.as_ptr() as *const c_void,
+                        d_q8.as_ptr() as *const c_void,
+                        d_out.as_mut_ptr() as *mut f32,
+                        rows as i32,
+                        out_dim as i32,
+                        in_dim as i32,
+                        st,
+                    ),
+                    0
+                );
+            }
+            let got = download_f32(&d_out, rows * out_dim, &stream);
+
+            // CPU FP32 reference (Q8_0/Q8_1 quantization noise is ~0.01-0.04 on K=256..1024).
+            let mut max_abs = 0.0f32;
+            let mut sum_sq_err = 0.0f64;
+            let mut sum_sq_ref = 0.0f64;
+            for r in 0..rows {
+                for o in 0..out_dim {
+                    let mut acc = 0.0f32;
+                    for k in 0..in_dim {
+                        acc += x_f[r * in_dim + k] * w_f[o * in_dim + k];
+                    }
+                    let err = (got[r * out_dim + o] - acc).abs();
+                    max_abs = max_abs.max(err);
+                    sum_sq_err += (err as f64) * (err as f64);
+                    sum_sq_ref += (acc as f64) * (acc as f64);
+                }
+            }
+            let rel_l2 = (sum_sq_err / sum_sq_ref.max(1e-12)).sqrt();
+            assert!(
+                max_abs < 0.08 && rel_l2 < 0.01,
+                "shape=({rows},{out_dim},{in_dim}) max_abs={max_abs} rel_l2={rel_l2}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave5a_hc_down_decode_rows_parity_and_timing() {
+        let Ok(stream) = CudaStream::new() else {
+            return;
+        };
+        let st = stream.raw();
+        let hc_dim = 8192usize;
+        let lr = 256usize;
+        let hc_c = 4usize;
+        let max_rows = 32usize;
+
+        let down_w_f = deterministic_f32(lr * hc_dim, 303, 0.04);
+        let down_q8 = quantize_q8_0_soa(&down_w_f, lr, hc_dim);
+        let inj_w_f = deterministic_f32(hc_c * hc_dim, 404, 0.04);
+        let inj_w_bf16: Vec<u16> = inj_w_f.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+        let x_f = deterministic_f32(max_rows * hc_dim, 505, 0.7);
+
+        let mut d_down = DeviceBuf::alloc(down_q8.len()).unwrap();
+        let mut d_inj = DeviceBuf::alloc(inj_w_bf16.len() * 2).unwrap();
+        let mut d_x = DeviceBuf::alloc(x_f.len() * 4).unwrap();
+        let mut d_xq8 = DeviceBuf::alloc(max_rows * (hc_dim / 32) * 48).unwrap();
+        let mut d_z_ref = DeviceBuf::alloc(max_rows * lr * 4).unwrap();
+        let mut d_z_new = DeviceBuf::alloc(max_rows * lr * 4).unwrap();
+        let mut d_i_ref = DeviceBuf::alloc(max_rows * hc_c * 4).unwrap();
+        let mut d_i_new = DeviceBuf::alloc(max_rows * hc_c * 4).unwrap();
+        d_down.copy_from_host_async(&down_q8, &stream).unwrap();
+        upload_u16(&mut d_inj, &inj_w_bf16, &stream);
+        upload_f32(&mut d_x, &x_f, &stream);
+        unsafe {
+            assert_eq!(
+                ffi::barbatos_quantize_q8_1_f32(
+                    d_x.as_ptr() as *const f32,
+                    d_xq8.as_mut_ptr() as *mut c_void,
+                    max_rows as i32,
+                    hc_dim as i32,
+                    st,
+                ),
+                0
+            );
+        }
+
+        for rows in [4usize, 5, 8, 9, 12, 16, 17, 24, 32] {
+            unsafe {
+                // Reference: separate gemm + silu_div + bf16_gemm
+                assert_eq!(
+                    ffi::barbatos_q8_0_soa_gemm_preq_f32(
+                        d_down.as_ptr() as *const c_void,
+                        d_xq8.as_ptr() as *const c_void,
+                        d_z_ref.as_mut_ptr() as *mut f32,
+                        rows as i32,
+                        lr as i32,
+                        hc_dim as i32,
+                        st,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    ffi::barbatos_qwen4_hc_silu_div_f32(
+                        d_z_ref.as_mut_ptr() as *mut f32,
+                        rows as i32,
+                        lr as i32,
+                        hc_c as i32,
+                        st,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    ffi::barbatos_bf16_gemm_f32(
+                        d_inj.as_ptr() as *const u16,
+                        d_x.as_ptr() as *const f32,
+                        d_i_ref.as_mut_ptr() as *mut f32,
+                        rows as i32,
+                        hc_c as i32,
+                        hc_dim as i32,
+                        st,
+                    ),
+                    0
+                );
+                // Fused kernel under test
+                assert_eq!(
+                    ffi::barbatos_qwen4_hc_down_q8_silu_inject_multi_f32(
+                        d_down.as_ptr() as *const c_void,
+                        d_inj.as_ptr() as *const u16,
+                        d_xq8.as_ptr() as *const c_void,
+                        d_x.as_ptr() as *const f32,
+                        d_z_new.as_mut_ptr() as *mut f32,
+                        d_i_new.as_mut_ptr() as *mut f32,
+                        rows as i32,
+                        lr as i32,
+                        hc_dim as i32,
+                        hc_c as i32,
+                        st,
+                    ),
+                    0
+                );
+            }
+            let z_ref_v = download_f32(&d_z_ref, rows * lr, &stream);
+            let z_new_v = download_f32(&d_z_new, rows * lr, &stream);
+            let z_err = max_abs_diff(&z_ref_v, &z_new_v);
+            if z_err >= 1e-4 {
+                if let Some((idx, (&a, &b))) = z_ref_v
+                    .iter()
+                    .zip(z_new_v.iter())
+                    .enumerate()
+                    .find(|(_, (&a, &b))| (a - b).abs() >= 1e-4)
+                {
+                    eprintln!(
+                        "MISMATCH rows={rows} idx={idx} (r={}, o={}) ref={a} new={b}",
+                        idx / lr,
+                        idx % lr
+                    );
+                }
+            }
+            let i_err = max_abs_diff(
+                &download_f32(&d_i_ref, rows * hc_c, &stream),
+                &download_f32(&d_i_new, rows * hc_c, &stream),
+            );
+            assert!(z_err < 1e-4, "rows={rows} z_err={z_err}");
+            assert!(i_err < 1e-3, "rows={rows} i_err={i_err}");
+        }
+
+        // Measure 80 calls across 40 distinct weight buffers (88 MiB > 72 MiB L2 -> real HBM-cold 40-layer cost!)
+        let mut d_downs: Vec<DeviceBuf> = Vec::with_capacity(40);
+        for _ in 0..40 {
+            let mut b = DeviceBuf::alloc(down_q8.len()).unwrap();
+            b.copy_from_device_async(&d_down, &stream).unwrap();
+            d_downs.push(b);
+        }
+        stream.sync().unwrap();
+        for rows in [4usize, 5, 8, 9, 12, 16, 17, 24] {
+            // Warm up once
+            unsafe {
+                ffi::barbatos_qwen4_hc_down_q8_silu_inject_multi_f32(
+                    d_downs[0].as_ptr() as *const c_void,
+                    d_inj.as_ptr() as *const u16,
+                    d_xq8.as_ptr() as *const c_void,
+                    d_x.as_ptr() as *const f32,
+                    d_z_new.as_mut_ptr() as *mut f32,
+                    d_i_new.as_mut_ptr() as *mut f32,
+                    rows as i32,
+                    lr as i32,
+                    hc_dim as i32,
+                    hc_c as i32,
+                    st,
+                );
+            }
+            stream.sync().unwrap();
+            let t0 = std::time::Instant::now();
+            for it in 0..80usize {
+                unsafe {
+                    ffi::barbatos_qwen4_hc_down_q8_silu_inject_multi_f32(
+                        d_downs[it % 40].as_ptr() as *const c_void,
+                        d_inj.as_ptr() as *const u16,
+                        d_xq8.as_ptr() as *const c_void,
+                        d_x.as_ptr() as *const f32,
+                        d_z_new.as_mut_ptr() as *mut f32,
+                        d_i_new.as_mut_ptr() as *mut f32,
+                        rows as i32,
+                        lr as i32,
+                        hc_dim as i32,
+                        hc_c as i32,
+                        st,
+                    );
+                }
+            }
+            stream.sync().unwrap();
+            let ms80 = t0.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("[Wave 5A hc_down HBM-cold x80] rows={rows:2} -> {ms80:.3} ms");
+        }
+    }
+}

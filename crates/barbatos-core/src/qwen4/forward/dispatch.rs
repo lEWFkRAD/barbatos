@@ -766,6 +766,7 @@ impl Qwen4Executor {
         let loop_end = self.loop_cfg.loop_end;
 
         let mut next_hc_normed = false;
+        let mut next_hc_inj_ready = false;
         let all_taps_mask: u8 = (1u8 << QDF2_TAPS) - 1;
         let mut taps_captured_mask: u8 = 0;
         let mut tap_commit_forked = false;
@@ -782,6 +783,7 @@ impl Qwen4Executor {
                     &g,
                     &ctx,
                     &mut next_hc_normed,
+                    &mut next_hc_inj_ready,
                     next_attn_tap_slot,
                     &mut prof,
                 )?;
@@ -842,6 +844,7 @@ impl Qwen4Executor {
                     &g,
                     &ctx,
                     &mut next_hc_normed,
+                    &mut next_hc_inj_ready,
                     &mut prof,
                 )?;
                 self.run_post_layer_hooks(v, &g, &ctx, post_layer_tap, &mut prof)?;

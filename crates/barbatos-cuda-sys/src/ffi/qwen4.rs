@@ -1068,6 +1068,55 @@ extern "C" {
         lowrank: i32,
         stream: *mut c_void,
     ) -> i32;
+    pub fn barbatos_qwen4_hc_up_q8_mix_q8_preq_f32(
+        up_q8_soa: *const c_void,
+        z_q8_1: *const c_void,
+        h_norm: *const f32,
+        mixed_out: *mut f32,
+        q8_out: *mut c_void,
+        rows: i32,
+        h_dim: i32,
+        lowrank: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_hc_silu_div_q8_f32(
+        z_in: *const f32,
+        z_q8_out: *mut c_void,
+        inj_partials: *const f32,
+        inj_out: *mut f32,
+        rows: i32,
+        lowrank: i32,
+        hc_count: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_hc_group_rmsnorm_q8_inj_multi_f32(
+        h: *const f32,
+        w: *const f32,
+        out_f32: *mut f32,
+        out_q8: *mut c_void,
+        inject_bf16: *const u16,
+        inj_partials: *mut f32,
+        rows: i32,
+        h_dim: i32,
+        hc_count: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn barbatos_qwen4_hc_inject_rmsnorm_q8_inj_multi_f32(
+        h_inout: *mut f32,
+        branch_out: *const f32,
+        inj_logits: *const f32,
+        next_norm_w: *const f32,
+        out_f32: *mut f32,
+        out_q8: *mut c_void,
+        next_inject_bf16: *const u16,
+        inj_partials: *mut f32,
+        rows: i32,
+        h_dim: i32,
+        hc_count: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn barbatos_qwen4_gdn_prefill_wy16_f32(
         qkv_silu: *const f32,
         alpha: *const f32,
