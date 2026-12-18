@@ -469,6 +469,14 @@ impl Qwen4PeerRuntime {
         self.rsi_overlays.list_overlays()
     }
 
+    /// Resolve the active overlay numeric ID for a request's optional overlay tag (`0` = base).
+    pub fn resolve_rsi_overlay_id(&self, tag: Option<&str>) -> u32 {
+        self.rsi_overlays
+            .resolve_overlay(tag)
+            .map(|h| h.uid() as u32)
+            .unwrap_or(0)
+    }
+
     /// Load and mount a live Qwen4 `BARBRSI2` bundle onto GPU without restarting Barbatos.
     pub fn load_rsi_overlay(&self, bundle_path: &Path) -> Result<barbatos_rsi::OverlayInfo> {
         let bundle = barbatos_rsi::DynamicDeltaBundle::load_binary(bundle_path)?;

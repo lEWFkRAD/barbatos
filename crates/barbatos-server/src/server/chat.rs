@@ -231,6 +231,10 @@ pub(super) struct ChatCompletionReq {
     #[serde(default)]
     pub(super) tools: Option<Vec<Value>>,
     #[serde(default)]
+    pub(super) tool_choice: Option<Value>,
+    #[serde(default)]
+    pub(super) parallel_tool_calls: Option<bool>,
+    #[serde(default)]
     pub(super) stream: Option<bool>,
     #[serde(default)]
     pub(super) stream_options: Option<StreamOptions>,
@@ -268,6 +272,94 @@ pub(super) struct ChatCompletionReq {
     pub(super) top_logprobs: Option<usize>,
     #[serde(default)]
     pub(super) response_format: Option<Value>,
+}
+
+fn apply_tool_choice(
+    tool_choice: Option<&Value>,
+    parallel_tool_calls: Option<bool>,
+    tools: &mut Vec<Value>,
+) -> std::result::Result<Option<String>, (&'static str, String)> {
+    let mut hints: Vec<String> = Vec::new();
+    if let Some(choice) = tool_choice {
+        if let Some(s) = choice.as_str() {
+            match s.trim() {
+                "none" => {
+                    tools.clear();
+                }
+                "auto" => {}
+                "required" => {
+                    if tools.is_empty() {
+                        return Err((
+                            "invalid_tool_choice",
+                            "tool_choice='required' requires a non-empty `tools` array".to_string(),
+                        ));
+                    }
+                    hints.push(
+                        "Tool-calling requirement: you MUST invoke at least one of the provided tools in this turn instead of answering without a tool call.".to_string(),
+                    );
+                }
+                other => {
+                    return Err((
+                        "invalid_tool_choice",
+                        format!("unsupported tool_choice '{other}' (expected 'none', 'auto', 'required', or function selector)"),
+                    ));
+                }
+            }
+        } else if let Some(obj) = choice.as_object() {
+            let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
+            let fn_name = obj
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|n| !n.is_empty());
+            if ty != "function" || fn_name.is_none() {
+                return Err((
+                    "invalid_tool_choice",
+                    "object tool_choice must have {\"type\":\"function\",\"function\":{\"name\":\"...\"}}"
+                        .to_string(),
+                ));
+            }
+            let target_name = fn_name.unwrap();
+            let matched: Vec<Value> = tools
+                .iter()
+                .filter(|t| {
+                    t.get("function")
+                        .unwrap_or(t)
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        == Some(target_name)
+                })
+                .cloned()
+                .collect();
+            if matched.is_empty() {
+                return Err((
+                    "invalid_tool_choice",
+                    format!("tool_choice requested unknown function '{target_name}'"),
+                ));
+            }
+            *tools = matched;
+            hints.push(format!(
+                "Tool-calling requirement: you MUST call the function `{target_name}` in this turn."
+            ));
+        } else {
+            return Err((
+                "invalid_tool_choice",
+                "tool_choice must be a string or function selector object".to_string(),
+            ));
+        }
+    }
+    if parallel_tool_calls == Some(false) && !tools.is_empty() {
+        hints.push(
+            "Call at most ONE tool per turn (parallel_tool_calls=false).".to_string(),
+        );
+    }
+    if hints.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(hints.join("\n")))
+    }
 }
 
 fn parse_response_format(
@@ -662,6 +754,40 @@ pub(super) async fn chat_completions(
     let model_lc = model_id.to_ascii_lowercase();
     let is_standalone_qwen4 = matches!(st.backend, ServerBackend::Qwen4Standalone(_));
     let mut messages = normalize_messages(req.messages);
+    let mut tools = req.tools.unwrap_or_default();
+    let tool_choice_hint = match apply_tool_choice(
+        req.tool_choice.as_ref(),
+        req.parallel_tool_calls,
+        &mut tools,
+    ) {
+        Ok(hint) => hint,
+        Err((code, msg)) => {
+            return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", code, msg)
+                .into_response();
+        }
+    };
+    if let Some(hint) = tool_choice_hint {
+        if let Some(sys) = messages.iter_mut().find(|m| m.role == "system") {
+            let c = sys.content.get_or_insert_with(String::new);
+            if !c.is_empty() && !c.ends_with('\n') {
+                c.push('\n');
+            }
+            c.push_str(&hint);
+        } else {
+            messages.insert(
+                0,
+                barbatos_loader::ChatMessage {
+                    role: "system".to_string(),
+                    content: Some(hint),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                    images: Vec::new(),
+                },
+            );
+        }
+    }
     // Phase 6: image parts route into the vision path only when the
     // selected backend is the Qwen4 runtime AND the loaded pack has a
     // vision tower. Every other backend receives the legacy placeholder
@@ -723,7 +849,7 @@ pub(super) async fn chat_completions(
 
     let turn_req = ChatTurnRequest {
         messages,
-        tools: req.tools.unwrap_or_default(),
+        tools,
         max_tokens: resolve_max_tokens(req.max_tokens),
         temperature: req.temperature.unwrap_or(0.0),
         top_p: req.top_p,
@@ -859,6 +985,8 @@ pub(super) async fn chat_completions(
                 session_id: turn_req.session_id.clone(),
                 response_format: parsed_response_format,
             };
+            let resolved_overlay_id =
+                peer.resolve_rsi_overlay_id(q_tir_opts.overlay_tag.as_deref());
             tokio::spawn(async move {
                 if tx.is_closed() {
                     return;
@@ -961,7 +1089,7 @@ pub(super) async fn chat_completions(
                             kv_rollbacks: 0,
                             kv_folds: 0,
                             loop_passes: passes,
-                            overlay_id: 0,
+                            overlay_id: resolved_overlay_id,
                             loop_mode,
                         });
                         let _ = tx.send(EngineEvent::Done { finish_reason });

@@ -18,6 +18,97 @@ use super::logprobs::{build_qwen4_token_logprob, Qwen4TokenLogprob};
 use super::prepare::PreparedTurn;
 use super::{effective_think_ceiling, hop_budget, require_room};
 
+/// Emit visible content while holding back any suffix that could be a prefix of a stop sequence.
+/// Returns `true` if a stop sequence matched (emitting ONLY the text strictly before the match
+/// and discarding the stop sequence plus any same-token suffix).
+pub(crate) fn push_content_with_stop_filter(
+    piece: &str,
+    stop_pending: &mut String,
+    stop_sequences: &[String],
+    delta_buf: &mut DeltaBatchBuf,
+) -> bool {
+    if piece.is_empty() {
+        return false;
+    }
+    if stop_sequences.is_empty() {
+        delta_buf.push(piece, false);
+        return false;
+    }
+    stop_pending.push_str(piece);
+    // Find earliest occurrence of any non-empty stop sequence.
+    let earliest_match = stop_sequences
+        .iter()
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| stop_pending.find(s.as_str()))
+        .min();
+    if let Some(idx) = earliest_match {
+        if idx > 0 {
+            delta_buf.push(&stop_pending[..idx], false);
+        }
+        stop_pending.clear();
+        return true;
+    }
+    // Hold back the longest suffix that is a strict prefix of any stop sequence.
+    let mut hold = 0usize;
+    for s in stop_sequences {
+        if s.len() <= 1 {
+            continue;
+        }
+        let max_p = (s.len() - 1).min(stop_pending.len());
+        for k in (1..=max_p).rev() {
+            if stop_pending.is_char_boundary(stop_pending.len() - k)
+                && stop_pending.ends_with(&s[..k])
+            {
+                hold = hold.max(k);
+                break;
+            }
+        }
+    }
+    let emit_len = stop_pending.len() - hold;
+    if emit_len > 0 {
+        delta_buf.push(&stop_pending[..emit_len], false);
+        stop_pending.drain(..emit_len);
+    }
+    false
+}
+
+fn apply_cpu_sampling_penalties(
+    logits: &mut [f32],
+    counts: &std::collections::HashMap<u32, u16>,
+    sampling: Qwen4SamplingParams,
+) {
+    let has_rep = (sampling.repetition_penalty - 1.0).abs() > 1e-6;
+    let has_pres = sampling.presence_penalty.abs() > 1e-6;
+    let has_freq = sampling.frequency_penalty.abs() > 1e-6;
+    if has_rep || has_pres || has_freq {
+        for (&tok_id, &cnt) in counts {
+            if cnt == 0 {
+                continue;
+            }
+            if let Some(l) = logits.get_mut(tok_id as usize) {
+                if has_rep {
+                    if *l > 0.0 {
+                        *l /= sampling.repetition_penalty;
+                    } else {
+                        *l *= sampling.repetition_penalty;
+                    }
+                }
+                if has_pres {
+                    *l -= sampling.presence_penalty;
+                }
+                if has_freq {
+                    *l -= sampling.frequency_penalty * (cnt as f32);
+                }
+            }
+        }
+    }
+    for &tok_id in &sampling.banned_tokens[..(sampling.banned_len as usize).min(sampling.banned_tokens.len())] {
+        if let Some(l) = logits.get_mut(tok_id as usize) {
+            *l = f32::NEG_INFINITY;
+        }
+    }
+}
+
 impl Qwen4PeerRuntime {
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(super) fn run_decode_loop<F, G, L, C>(
@@ -105,7 +196,6 @@ impl Qwen4PeerRuntime {
         history_init.extend_from_slice(&prompt_ids[h_start..]);
         slot.prompt_lookup_index.sync_history(&history_init);
         let stop_sequences = &prepared.stop_sequences;
-        let max_stop_len = stop_sequences.iter().map(|s| s.len()).max().unwrap_or(0);
         let mut ps = StreamParseState {
             out_ids: Vec::with_capacity(max_tokens),
             history_ids: history_init,
@@ -439,25 +529,15 @@ impl Qwen4PeerRuntime {
                             if !ps.in_think && !piece.trim().is_empty() {
                                 ps.has_visible_content = true;
                             }
-                            delta_buf.push(piece, ps.in_think);
-                            if !stop_sequences.is_empty() && !ps.in_think {
-                                ps.stop_tail.push_str(piece);
-                                let keep = max_stop_len.saturating_add(128);
-                                if ps.stop_tail.len() > keep * 2 {
-                                    let mut cut = ps.stop_tail.len() - keep;
-                                    while cut < ps.stop_tail.len()
-                                        && !ps.stop_tail.is_char_boundary(cut)
-                                    {
-                                        cut += 1;
-                                    }
-                                    ps.stop_tail.drain(..cut);
-                                }
-                                if stop_sequences
-                                    .iter()
-                                    .any(|s| !s.is_empty() && ps.stop_tail.contains(s.as_str()))
-                                {
-                                    ps.hit_stop_seq = true;
-                                }
+                            if ps.in_think {
+                                delta_buf.push(piece, true);
+                            } else if push_content_with_stop_filter(
+                                piece,
+                                &mut ps.stop_tail,
+                                stop_sequences,
+                                delta_buf,
+                            ) {
+                                ps.hit_stop_seq = true;
                             }
                             ps.tag_buf.clear();
                         }
@@ -552,25 +632,15 @@ impl Qwen4PeerRuntime {
                                 if !ps.in_think && !piece.trim().is_empty() {
                                     ps.has_visible_content = true;
                                 }
-                                delta_buf.push(piece, ps.in_think);
-                                if !stop_sequences.is_empty() && !ps.in_think {
-                                    ps.stop_tail.push_str(piece);
-                                    let keep = max_stop_len.saturating_add(128);
-                                    if ps.stop_tail.len() > keep * 2 {
-                                        let mut cut = ps.stop_tail.len() - keep;
-                                        while cut < ps.stop_tail.len()
-                                            && !ps.stop_tail.is_char_boundary(cut)
-                                        {
-                                            cut += 1;
-                                        }
-                                        ps.stop_tail.drain(..cut);
-                                    }
-                                    if stop_sequences
-                                        .iter()
-                                        .any(|s| !s.is_empty() && ps.stop_tail.contains(s.as_str()))
-                                    {
-                                        ps.hit_stop_seq = true;
-                                    }
+                                if ps.in_think {
+                                    delta_buf.push(piece, true);
+                                } else if push_content_with_stop_filter(
+                                    piece,
+                                    &mut ps.stop_tail,
+                                    stop_sequences,
+                                    delta_buf,
+                                ) {
+                                    ps.hit_stop_seq = true;
                                 }
                                 ps.tag_buf.drain(..emit_len);
                             }
@@ -1003,7 +1073,7 @@ impl Qwen4PeerRuntime {
                 flush_pending_tool_calls(&mut pending_outer_tcs, &mut on_tool_call);
                 let gram = grammar_state.as_ref().unwrap();
                 let vocab = grammar_vocab.as_ref().unwrap();
-                let logits = {
+                let mut logits = {
                     let mut exec = self.exec.lock();
                     let orig_passes = exec.loop_cfg.passes;
                     if let Some(p) = passes_override {
@@ -1017,12 +1087,14 @@ impl Qwen4PeerRuntime {
                     res?
                 };
                 // Sample on CPU strictly AFTER releasing `self.exec.lock()` so concurrent GPU lanes never stall.
-                next = gram.sample_valid_token(
-                    &logits,
-                    vocab,
-                    sampling,
-                    (slot.pos as u64) ^ ((ps.step_toks as u64) << 16),
-                );
+                if track_penalties {
+                    apply_cpu_sampling_penalties(&mut logits, &slot.gen_penalty_counts, sampling);
+                }
+                let gram_seed = sampling
+                    .seed
+                    .unwrap_or(0)
+                    .wrapping_add((slot.pos as u64) ^ ((ps.step_toks as u64) << 16));
+                next = gram.sample_valid_token(&logits, vocab, sampling, gram_seed);
                 next_topk = None;
                 None
             } else {
@@ -1524,7 +1596,25 @@ impl Qwen4PeerRuntime {
                     on_delta(&unclosed, true);
                 }
             } else if !ps.tag_buf.is_empty() {
-                on_delta(&ps.tag_buf, ps.in_think);
+                if ps.in_think || stop_sequences.is_empty() {
+                    on_delta(&ps.tag_buf, ps.in_think);
+                } else {
+                    let mut tail_buf = DeltaBatchBuf::with_capacity(64);
+                    if !push_content_with_stop_filter(
+                        &ps.tag_buf,
+                        &mut ps.stop_tail,
+                        stop_sequences,
+                        &mut tail_buf,
+                    ) && !ps.stop_tail.is_empty()
+                    {
+                        tail_buf.push(&ps.stop_tail, false);
+                        ps.stop_tail.clear();
+                    }
+                    tail_buf.flush(&mut on_delta);
+                }
+            } else if !ps.hit_stop_seq && !ps.stop_tail.is_empty() {
+                on_delta(&ps.stop_tail, false);
+                ps.stop_tail.clear();
             }
         }
         let elapsed = t_dec.elapsed().as_secs_f64().max(1e-6);
