@@ -4641,9 +4641,10 @@ impl Qwen4Dflash2Runtime {
         let gkey = (batch, n_drafts, has_short_head, graph_flags);
         static DISABLE_QDF2_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let disable_graph = *DISABLE_QDF2_GRAPH.get_or_init(|| {
-            std::env::var("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH")
+            let d1 = std::env::var("BARBATOS_QWEN4_DFLASH2_DISABLE_GRAPH")
                 .map(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(false)
+                .unwrap_or(false);
+            d1 || !crate::qwen4::runtime_config::global().graphs_enabled
         });
         let shape = GraphShape::new(GraphBank::Draft, batch, n_drafts, gkey.2);
         let mut ran_via_graph = false;
